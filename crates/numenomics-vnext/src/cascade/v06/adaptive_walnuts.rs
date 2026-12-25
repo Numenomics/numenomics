@@ -103,10 +103,11 @@ impl<T: Target + ?Sized> Target for RefTarget<'_, T> {
 }
 
 /// Optional Stage-1 white-box partial non-centering hook invoked with exclusive `&mut T`
-/// at the end of Stage 1 (when no worker thread holds `&T`). Returns `true` if `target`
-/// was reparameterized and all chains were atomically remapped.
+/// at the end of Stage 1 (when no worker thread holds `&T`). Returns the coordinate indices
+/// of all newly whitened children (non-empty iff `target` was reparameterized and all chains
+/// were atomically remapped; untouched coordinates retain their existing parameterization).
 pub(crate) type Stage1RecenterFn<T> =
-    fn(&mut T, &mut [PooledChainState], &EvalBudget, u64, Option<Deadline>, bool) -> bool;
+    fn(&mut T, &mut [PooledChainState], &EvalBudget, u64, Option<Deadline>, bool) -> Vec<usize>;
 
 /// Transport that rescales Gaussian children given the coordinates that drive their precision.
 #[derive(Clone, Debug)]
@@ -1171,6 +1172,7 @@ fn install_child_funnels<T: Target + Sync>(
     per_chain_allowance: u64,
     deadline: Option<Deadline>,
     parallel: bool,
+    tried_initial_fit: &mut bool,
 ) -> Option<(Vec<WindowChainStat>, String)> {
     let d = target.dim();
     let left = stop.saturating_sub(budget.used()).min(work);
@@ -1181,6 +1183,9 @@ fn install_child_funnels<T: Target + Sync>(
         || v06_child_fit_affordable(micros(time_left), micros(cost as f64 * seconds_per_eval)) == 0
     {
         return None;
+    }
+    if cond_gaussian.is_none() {
+        *tried_initial_fit = true;
     }
     let to_target = |transport: Option<&ConditionalTransport>, u: &[f64]| match transport {
         Some(t) => {
@@ -1400,6 +1405,7 @@ fn undo_funnels<T: Target + Sync>(
     per_chain_allowance: u64,
     deadline: Option<Deadline>,
     parallel: bool,
+    tried_initial_fit: &mut bool,
 ) -> Option<FunnelsUndone> {
     let many =
         |t: &Option<ConditionalTransport>| matches!(t, Some(ConditionalTransport::ManyChildren(_)));
@@ -1445,6 +1451,7 @@ fn undo_funnels<T: Target + Sync>(
                 per_chain_allowance,
                 deadline,
                 parallel,
+                tried_initial_fit,
             ) else {
                 break;
             };
@@ -1946,6 +1953,7 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
     let mut symmetry_connected = false;
     let mut stage1_metric_symmetrized = false;
     let mut stage1_late_divs = 0_u64;
+    let mut stage1_child_funnels_tried = false;
 
     // ------------------------------------------------------------------------
     // Stage 0: Fast equilibration (`0..s0`, max_tree_depth = 5) -> Diagonal Fisher metric.
@@ -2107,59 +2115,83 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
         // Optional Stage-1 white-box partial non-centering (exclusive `&mut T` barrier).
         if let Some(recenter) = stage1_recenter
             && symmetry.is_none()
-            && recenter(
+        {
+            let whitened_coords = recenter(
                 target,
                 &mut states,
                 budget,
                 warm_stop,
                 warm_deadline,
                 parallel,
-            )
-        {
-            metric = LowRankDiagMetric::diagonal(&vec![1.0; metric.dim()]);
-            for st in &mut states {
-                st.reset_adapter_after_reparam();
-                st.clear_late_divergences();
+            );
+            if !whitened_coords.is_empty() {
+                let rq_t0 = clock.elapsed();
+                let rq_e0 = budget.used();
+                // Preserve the Stage-1 diagonal Fisher scales of all untouched coordinates
+                // (global parameters, hyperparameters, and non-whitened children) and reset only
+                // the newly whitened child coordinates to unit scale (1.0), avoiding an
+                // unpreconditioned 120-step re-equilibration window on anisotropic models.
+                let old_ld = metric.log_det_inv_mass();
+                let s1_diag = fit_v06_metric(&states, &metric, false, 0, true, None, None, None);
+                let mut diag_scales = s1_diag.diag_scales().to_vec();
+                for &c_idx in &whitened_coords {
+                    if c_idx < diag_scales.len() {
+                        diag_scales[c_idx] = 1.0;
+                    }
+                }
+                metric = LowRankDiagMetric::from_diag_scales(&diag_scales);
+                let scale = metric_scale_ratio(old_ld, metric.log_det_inv_mass(), d);
+                for st in &mut states {
+                    st.reset_adapter_after_reparam();
+                    st.clear_late_divergences();
+                }
+                refresh_steps_across_chains(
+                    &*target,
+                    cond_gaussian.as_ref(),
+                    &funnels,
+                    &mut states,
+                    &metric,
+                    scale,
+                    true,
+                    warm_seed,
+                    2,
+                    &base_cfg,
+                    budget,
+                    warm_stop,
+                    warm_deadline,
+                    parallel,
+                );
+                let mut cfg_rq = base_cfg.clone();
+                cfg_rq.max_tree_depth = 7;
+                let end = step_cursor + FUNNEL_REEQUIL_STEPS;
+                let _ = run_window_across_chains(
+                    &*target,
+                    cond_gaussian.as_ref(),
+                    &funnels,
+                    &mut states,
+                    &metric,
+                    step_cursor,
+                    end,
+                    step_cursor + 30,
+                    end,
+                    step_cursor + 20,
+                    mix(warm_seed, 203, 1),
+                    &cfg_rq,
+                    budget,
+                    warm_stop,
+                    allow1,
+                    warm_deadline,
+                    parallel,
+                );
+                step_cursor = end;
+                trace::event(cfg.trace.as_ref(), "stage1_recenter", || {
+                    serde_json::json!({
+                        "whitened": whitened_coords.len(),
+                        "evals": budget.used().saturating_sub(rq_e0),
+                        "seconds": clock.elapsed() - rq_t0,
+                    })
+                });
             }
-            refresh_steps_across_chains(
-                &*target,
-                cond_gaussian.as_ref(),
-                &funnels,
-                &mut states,
-                &metric,
-                1.0,
-                true,
-                warm_seed,
-                2,
-                &base_cfg,
-                budget,
-                warm_stop,
-                warm_deadline,
-                parallel,
-            );
-            let mut cfg_rq = base_cfg.clone();
-            cfg_rq.max_tree_depth = 7;
-            let end = step_cursor + FUNNEL_REEQUIL_STEPS;
-            let _ = run_window_across_chains(
-                &*target,
-                cond_gaussian.as_ref(),
-                &funnels,
-                &mut states,
-                &metric,
-                step_cursor,
-                end,
-                step_cursor + 30,
-                end,
-                step_cursor + 20,
-                mix(warm_seed, 203, 1),
-                &cfg_rq,
-                budget,
-                warm_stop,
-                allow1,
-                warm_deadline,
-                parallel,
-            );
-            step_cursor = end;
         }
 
         if cfg.enable_funnel {
@@ -2173,7 +2205,10 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
                 && v06_cond_gauss_affordable(d as u64, cg_warm_left) != 0
                 && cond_gaussian.is_none()
                 && funnels.is_empty()
-                && let Some((_ws_cg, note)) = try_install_cond_gaussian(
+            {
+                let cg_t0 = clock.elapsed();
+                let cg_e0 = budget.used();
+                let cg_res = try_install_cond_gaussian(
                     &*target,
                     &mut cond_gaussian,
                     &funnels,
@@ -2188,14 +2223,24 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
                     warm_deadline,
                     parallel,
                     uncapped,
-                )
-            {
-                cg_note = Some(note);
-                step_cursor += FUNNEL_REEQUIL_STEPS;
-                transform_installed = true;
+                );
+                trace::event(cfg.trace.as_ref(), "stage1_cond_gaussian", || {
+                    serde_json::json!({
+                        "installed": cg_res.is_some(),
+                        "evals": budget.used().saturating_sub(cg_e0),
+                        "seconds": clock.elapsed() - cg_t0,
+                    })
+                });
+                if let Some((_ws_cg, note)) = cg_res {
+                    cg_note = Some(note);
+                    step_cursor += FUNNEL_REEQUIL_STEPS;
+                    transform_installed = true;
+                }
             }
-            if !transform_installed
-                && let Some(undone) = undo_funnels(
+            if !transform_installed {
+                let uf_t0 = clock.elapsed();
+                let uf_e0 = budget.used();
+                let uf_res = undo_funnels(
                     &*target,
                     &mut cond_gaussian,
                     &mut funnels,
@@ -2214,10 +2259,19 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
                     allow1,
                     warm_deadline,
                     parallel,
-                )
-            {
-                step_cursor += undone.steps;
-                cg_note = undone.note;
+                    &mut stage1_child_funnels_tried,
+                );
+                trace::event(cfg.trace.as_ref(), "stage1_undo_funnels", || {
+                    serde_json::json!({
+                        "installed": uf_res.is_some(),
+                        "evals": budget.used().saturating_sub(uf_e0),
+                        "seconds": clock.elapsed() - uf_t0,
+                    })
+                });
+                if let Some(undone) = uf_res {
+                    step_cursor += undone.steps;
+                    cg_note = undone.note;
+                }
             }
         }
 
@@ -2635,16 +2689,25 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
             );
 
             // Stage 1 can be too short to resolve a funnel that Stage 2 shows. If so, what matters
-            // is how rough the target still is in the new coordinates.
+            // is how rough the target still is in the new coordinates. Skip a redundant second
+            // from-scratch ChildFunnels search when Stage 1 already searched and declined and
+            // Stage 2 is smooth and cheap (zero divergences and low tree depth).
             let undone = if cfg.enable_funnel {
-                undo_funnels(
+                let uf2_t0 = clock.elapsed();
+                let uf2_e0 = budget.used();
+                let s2_divs_pre: u64 = s2_ws.iter().map(|w| w.stats.divergences).sum();
+                let s2_cost_pre = mean_cost(&s2_ws);
+                let search_children_s2 = diag.whitebox_funnel_edges == 0
+                    && (!stage1_child_funnels_tried || s2_divs_pre > 0 || s2_cost_pre > 32.0);
+                let mut stage2_tried = false;
+                let res = undo_funnels(
                     &*target,
                     &mut cond_gaussian,
                     &mut funnels,
                     &mut states,
                     &mut metric,
-                    diag.whitebox_funnel_edges == 0,
-                    mean_cost(&s2_ws),
+                    search_children_s2,
+                    s2_cost_pre,
                     n + s3.saturating_sub(s2),
                     step_cursor,
                     warm_seed,
@@ -2656,7 +2719,16 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
                     allow2,
                     warm_deadline,
                     parallel,
-                )
+                    &mut stage2_tried,
+                );
+                trace::event(cfg.trace.as_ref(), "stage2_undo_funnels", || {
+                    serde_json::json!({
+                        "installed": res.is_some(),
+                        "evals": budget.used().saturating_sub(uf2_e0),
+                        "seconds": clock.elapsed() - uf2_t0,
+                    })
+                });
+                res
             } else {
                 None
             };

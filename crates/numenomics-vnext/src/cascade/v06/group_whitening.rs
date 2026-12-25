@@ -46,8 +46,9 @@ const MAX_NEG_LOSS_FRAC: f64 = 0.25;
 
 /// Fit and validate white-box group-effect whitening at the Stage-1 warmup barrier.
 ///
-/// Returns `true` iff a validated transform was installed and every chain was cleanly remapped
-/// and re-evaluated; returns `false` with `pulled` and `states` unchanged otherwise.
+/// Returns the coordinate indices of all whitened children (non-empty) iff a validated transform
+/// was installed and every chain was cleanly remapped and re-evaluated; returns an empty `Vec`
+/// with `pulled` and `states` unchanged otherwise.
 pub(super) fn whiten_groups<T: Target + Sync>(
     pulled: &mut StructuralPulledTarget<'_, T>,
     states: &mut [PooledChainState],
@@ -55,10 +56,10 @@ pub(super) fn whiten_groups<T: Target + Sync>(
     stop: u64,
     deadline: Option<Deadline>,
     parallel: bool,
-) -> bool {
+) -> Vec<usize> {
     let m = pulled.n_funnel_edges();
     if m == 0 || states.is_empty() {
-        return false;
+        return Vec::new();
     }
     let children: Vec<usize> = pulled.children().collect();
     let d = pulled.dim();
@@ -99,7 +100,7 @@ pub(super) fn whiten_groups<T: Target + Sync>(
     }
 
     let Some(evidence) = select_child_evidence(&train_obs, &test_obs) else {
-        return false;
+        return Vec::new();
     };
 
     // Map every chain's current position u -> v_new before mutating `pulled`.
@@ -115,11 +116,11 @@ pub(super) fn whiten_groups<T: Target + Sync>(
         .iter()
         .any(|v| v.len() != d || !simd::all_finite(v))
     {
-        return false;
+        return Vec::new();
     }
 
     if !pulled.set_evidence(&evidence) {
-        return false;
+        return Vec::new();
     }
 
     let eval_one = |k: usize| -> Option<(f64, Vec<f64>)> {
@@ -142,13 +143,17 @@ pub(super) fn whiten_groups<T: Target + Sync>(
     let Some(mapped) = mapped else {
         let restored = pulled.set_evidence(&old_evidence);
         debug_assert!(restored, "previous evidence must always remain valid");
-        return false;
+        return Vec::new();
     };
 
     for ((st, v_new), (lp, g)) in states.iter_mut().zip(new_thetas).zip(mapped) {
         st.set_state_after_reparam(v_new, lp, g);
     }
-    true
+    children
+        .iter()
+        .zip(&evidence)
+        .filter_map(|(&c, ev)| ev.is_active().then_some(c))
+        .collect()
 }
 
 /// Fit per-child evidence on `train_obs` and apply per-child and aggregate held-out validation
@@ -556,14 +561,10 @@ mod tests {
 
         // 1. Force non-finite evaluation during re-eval: must roll back cleanly without panic.
         target.fail.store(true, Ordering::Relaxed);
-        assert!(!whiten_groups(
-            &mut pulled,
-            &mut states,
-            &budget,
-            10_000,
-            None,
-            false
-        ));
+        assert_eq!(
+            whiten_groups(&mut pulled, &mut states, &budget, 10_000, None, false),
+            Vec::<usize>::new()
+        );
         assert!(pulled.all_evidence_zero());
         for (st, orig) in states.iter().zip(&orig_thetas) {
             assert_eq!(&st.theta, orig);
@@ -572,14 +573,10 @@ mod tests {
         // 2. Force budget exhaustion (stop = 1 for 2 chains): must also roll back cleanly.
         target.fail.store(false, Ordering::Relaxed);
         let tiny_budget = EvalBudget::new(1);
-        assert!(!whiten_groups(
-            &mut pulled,
-            &mut states,
-            &tiny_budget,
-            1,
-            None,
-            false
-        ));
+        assert_eq!(
+            whiten_groups(&mut pulled, &mut states, &tiny_budget, 1, None, false),
+            Vec::<usize>::new()
+        );
         assert!(pulled.all_evidence_zero());
         for (st, orig) in states.iter().zip(&orig_thetas) {
             assert_eq!(&st.theta, orig);
@@ -590,22 +587,18 @@ mod tests {
         let mut states_par = make_states(&pulled_par);
         let budget_s = EvalBudget::new(10_000);
         let budget_p = EvalBudget::new(10_000);
-        assert!(whiten_groups(
-            &mut pulled,
-            &mut states,
-            &budget_s,
-            10_000,
-            None,
-            false
-        ));
-        assert!(whiten_groups(
+        let whitened_s = whiten_groups(&mut pulled, &mut states, &budget_s, 10_000, None, false);
+        let whitened_p = whiten_groups(
             &mut pulled_par,
             &mut states_par,
             &budget_p,
             10_000,
             None,
-            true
-        ));
+            true,
+        );
+        assert_ne!(whitened_s, Vec::<usize>::new());
+        assert_eq!(whitened_s, whitened_p);
+        assert_eq!(whitened_s.len(), pulled.n_whitened_children());
         assert_eq!(pulled.evidence(), pulled_par.evidence());
         assert!(pulled.n_whitened_children() > 0);
         for (a, b) in states.iter().zip(&states_par) {
@@ -811,7 +804,7 @@ mod tests {
 
         let base_cfg = V06RunConfig {
             n_chains: 4,
-            draws_per_chain: 300,
+            draws_per_chain: 600,
             seed: 11,
             parallel_chains: false,
             enable_whitebox_schur: false,
@@ -850,5 +843,128 @@ mod tests {
             out_base.diagnostics.sampling_evals,
             out.diagnostics.whitebox_group_whitened
         );
+    }
+
+    /// Regression test: when Stage-1 group whitening partially centers hierarchical children
+    /// alongside tightly constrained global covariates (`sd ~ 0.03`, 30x narrower than whitened
+    /// children), preserving non-child diagonal metric scales prevents the 120-step Stage-1
+    /// re-equilibration window from hitting `max_tree_depth` and inflating warmup evals.
+    #[test]
+    fn group_whitening_preserves_anisotropic_global_scales_without_warmup_explosion() {
+        struct AnisoHierTarget {
+            n_global: usize,
+            n_groups: usize,
+            y: Vec<f64>,
+            sigma_y: f64,
+            global_sd: f64,
+        }
+        impl Target for AnisoHierTarget {
+            fn dim(&self) -> usize {
+                self.n_global + 1 + self.n_groups
+            }
+            fn log_density(&self, u: &[f64]) -> f64 {
+                let mut g = vec![0.0; self.dim()];
+                self.log_density_grad(u, &mut g)
+            }
+            fn log_density_grad(&self, u: &[f64], g: &mut [f64]) -> f64 {
+                g.fill(0.0);
+                let mut lp = 0.0;
+                // Narrow global parameters: sd = global_sd (e.g. 0.03 -> var = 9e-4).
+                let inv_gv = 1.0 / (self.global_sd * self.global_sd);
+                for k in 0..self.n_global {
+                    let target_k = 0.2 * ((k as f64) - 1.5);
+                    let diff = u[k] - target_k;
+                    lp -= 0.5 * diff * diff * inv_gv;
+                    g[k] = -diff * inv_gv;
+                }
+                let phi_idx = self.n_global;
+                let phi = u[phi_idx];
+                lp -= 0.5 * phi * phi / (0.6 * 0.6);
+                g[phi_idx] = -phi / (0.6 * 0.6);
+                let inv_tau2 = (-2.0 * phi).exp();
+                let inv_sy2 = 1.0 / (self.sigma_y * self.sigma_y);
+                for j in 0..self.n_groups {
+                    let c = self.n_global + 1 + j;
+                    let th = u[c];
+                    lp -= 0.5 * th * th * inv_tau2 + phi;
+                    g[c] -= th * inv_tau2;
+                    g[phi_idx] += th * th * inv_tau2 - 1.0;
+                    let r = th - self.y[j];
+                    lp -= 0.5 * r * r * inv_sy2;
+                    g[c] -= r * inv_sy2;
+                }
+                lp
+            }
+        }
+
+        let n_global = 6;
+        let n_groups = 16;
+        let y: Vec<f64> = (0..n_groups)
+            .map(|j| 0.35 + 0.5 * ((j as f64 + 0.5) * 0.7).sin())
+            .collect();
+        let target = AnisoHierTarget {
+            n_global,
+            n_groups,
+            y,
+            sigma_y: 0.12,
+            global_sd: 0.03,
+        };
+        let mut fg = FactorGraph::new();
+        let d = target.dim();
+        let blk = fg.add_block("u", VarType::Continuous, &[d], false).unwrap();
+        let phi = fg.var(blk, n_global);
+        fg.add_factor(
+            "p_phi",
+            FactorKind::Normal,
+            &[phi.clone(), Expr::c(0.0), Expr::c(0.6)],
+        )
+        .unwrap();
+        for j in 0..n_groups {
+            let th = fg.var(blk, n_global + 1 + j);
+            fg.add_factor(
+                format!("p_th_{j}"),
+                FactorKind::Normal,
+                &[th, Expr::c(0.0), phi.clone().exp()],
+            )
+            .unwrap();
+        }
+        let mg = ModelGraph::from_factor_graph("aniso_hier_gw", fg);
+
+        let base_cfg = V06RunConfig {
+            n_chains: 4,
+            draws_per_chain: 250,
+            seed: 19,
+            parallel_chains: false,
+            enable_whitebox_schur: false,
+            enable_compiled_density: false,
+            enable_group_whitening: false,
+            ..V06RunConfig::default()
+        };
+        let gw_cfg = V06RunConfig {
+            enable_group_whitening: true,
+            ..base_cfg.clone()
+        };
+        let out_base = run_cascade_v06_with_model(&target, Some(&mg), &base_cfg);
+        let out_gw = run_cascade_v06_with_model(&target, Some(&mg), &gw_cfg);
+        assert!(!out_base.abstained && !out_gw.abstained);
+        assert_eq!(out_gw.diagnostics.n_divergent, 0);
+        assert!(
+            out_gw.diagnostics.whitebox_group_whitened >= n_groups / 2,
+            "expected group whitening to activate, got {}",
+            out_gw.diagnostics.whitebox_group_whitened
+        );
+        // Before preserving non-child diagonal scales, resetting the 6 narrow global coordinates
+        // (sd=0.03) to 1.0 caused the 120-step Stage-1 re-equilibration window to burn ~45k extra
+        // warmup evals (>2.2x baseline warmup). With preserved scales, warmup must stay compact.
+        assert!(
+            out_gw.diagnostics.warmup_evals <= out_base.diagnostics.warmup_evals * 4 / 3 + 12_000,
+            "anisotropic group whitening warmup explosion: gw={} vs base={}",
+            out_gw.diagnostics.warmup_evals,
+            out_base.diagnostics.warmup_evals
+        );
+        for k in 0..n_global {
+            let rhat = split_rhat(&out_gw.chains, k);
+            assert!(rhat < 1.05, "global coord {k} rhat={rhat}");
+        }
     }
 }

@@ -31,13 +31,14 @@
 //! than one nat reduced the effective sample size per gradient of that coordinate by 30%. Later
 //! fits only replace a transport that has passed, and need not pass again.
 
+use faer::linalg::solvers::DenseSolveCore;
 use numenomics_core::simd;
 use numenomics_kernels::child_funnels::{
     v06_child_funnels_admit, v06_child_funnels_worthwhile, v06_probe_evals,
 };
 
 use crate::linalg;
-use crate::par::par_map;
+use crate::par::{par_for_each_mut, par_map};
 
 /// Points at which full Hessians are taken to find the children. Later they check the fit.
 const HESSIAN_POINTS: usize = 24;
@@ -52,6 +53,13 @@ const MAX_CHILDREN: usize = 512;
 const PURE_COUPLING: f64 = 0.05;
 /// Points at which the children are probed.
 const PROBE_POINTS: usize = 40;
+/// Initial subset of [`PROBE_POINTS`] used in round 0 to screen out clearly non-Gaussian or
+/// constant-scale candidate directions before probing all 40 points.
+const SCREEN_PROBE_POINTS: usize = 8;
+/// Conservative pre-probe lower bound on Hessian log-scale standard deviation (25% below
+/// [`MIN_LOG_SCALE_SD`]) to avoid probing directions whose curvature barely varies across the
+/// 24 Hessians already computed.
+const HESS_PREFILTER_SD: f64 = 0.15;
 /// A child whose scale law fails is dropped if its error is this many times the typical one.
 /// Before the children are well separated, all laws fail a little.
 const OUTLIER: f64 = 4.0;
@@ -393,6 +401,7 @@ impl<'a> Search<'a> {
         g.iter().all(|v| v.is_finite()).then_some(g)
     }
 
+    #[allow(clippy::cast_precision_loss)]
     fn run(&self, known: Option<&ChildFunnels>) -> Option<ChildFunnels> {
         let d = self.d;
         let hessians = |at: &[Vec<f64>]| -> Option<Vec<Vec<f64>>> {
@@ -412,6 +421,30 @@ impl<'a> Search<'a> {
             None => find_children(&hess, &mean_hess, d)?,
         };
 
+        // Drop candidates whose log-scale barely varies across the 24 Hessians already computed
+        // before spending 40-point probe evaluations on them.
+        if known.is_none() {
+            let keep: Vec<bool> = par_map(children.n, |j| {
+                let dir = &children.directions[j * d..(j + 1) * d];
+                let mut log_scale = Vec::with_capacity(hess.len());
+                for h in &hess {
+                    let w = quad_form(h, dir);
+                    if !w.is_finite() || w <= 0.0 {
+                        return false;
+                    }
+                    log_scale.push(0.5 * w.ln());
+                }
+                sd_of(&log_scale) > HESS_PREFILTER_SD
+            });
+            if keep.iter().any(|&k| !k) {
+                children.retain(&keep, d);
+                if children.n == 0 || children.n >= d {
+                    return None;
+                }
+                children.normalize(d)?;
+            }
+        }
+
         let mut step: Vec<f64> = (0..children.n)
             .map(|j| {
                 let dir = &children.directions[j * d..(j + 1) * d];
@@ -421,7 +454,11 @@ impl<'a> Search<'a> {
         let mut probes = Vec::new();
         let mut error = f64::INFINITY;
         for round in 0..MAX_ROUNDS {
-            probes = self.probe(&children, &step)?;
+            if round == 0 && known.is_none() && children.n > 8 {
+                probes = self.probe_screened(&mut children, &mut step)?;
+            } else {
+                probes = self.probe(&children, &step)?;
+            }
             for gate in [is_funnel_child, is_no_mixture] {
                 let keep = gate(&probes, &children, d);
                 retain(&mut children, &mut probes, &keep, d)?;
@@ -430,6 +467,23 @@ impl<'a> Search<'a> {
             let scales = self.fit_scales(&children, &probes, &[]);
             let fits = self.check(&children, &scales, &hess);
             let last = std::mem::replace(&mut error, median(fits.iter().map(|f| f.1).collect()));
+            if round == 0 && known.is_none() {
+                // Exact upper bound on `k * median(S)^2` over all non-empty subsets `S` of
+                // `children`. Since `v06_child_funnels_worthwhile` requires `>= 1.0`, any
+                // candidate set below `0.5` cannot repay further rounds or neck probes.
+                let mut sds: Vec<f64> = fits
+                    .iter()
+                    .map(|f| f.0)
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .collect();
+                sds.sort_by(|a, b| b.total_cmp(a));
+                let max_subset_score = (1..=sds.len())
+                    .map(|k| (k as f64) * sds[(k - 1) / 2].powi(2))
+                    .fold(0.0_f64, f64::max);
+                if max_subset_score < 0.5 {
+                    return None;
+                }
+            }
             if round > 0 {
                 // What a child without a scale law leaks into the others would spoil them too.
                 let keep: Vec<bool> = (fits.iter())
@@ -512,11 +566,16 @@ impl<'a> Search<'a> {
         Some(children)
     }
 
-    /// Probe all children at all probe points, with steps of about one conditional sd.
-    fn probe(&self, children: &Children, precision: &[f64]) -> Option<Vec<Probe>> {
+    /// Probe all children at `indices` of `self.probe_at`, with steps of about one conditional sd.
+    fn probe_indices(
+        &self,
+        children: &Children,
+        precision: &[f64],
+        indices: &[usize],
+    ) -> Option<Vec<Probe>> {
         let (d, p) = (self.d, children.n);
-        par_map(self.probe_at.len(), |i| {
-            let z = &self.probe_at[i];
+        par_map(indices.len(), |idx| {
+            let z = &self.probe_at[indices[idx]];
             let grad = self.grad(z)?;
             let mut out = Probe {
                 precision: vec![0.0; p],
@@ -536,6 +595,71 @@ impl<'a> Search<'a> {
         })
         .into_iter()
         .collect()
+    }
+
+    /// Probe all children at all probe points, with steps of about one conditional sd.
+    fn probe(&self, children: &Children, precision: &[f64]) -> Option<Vec<Probe>> {
+        let all: Vec<usize> = (0..self.probe_at.len()).collect();
+        self.probe_indices(children, precision, &all)
+    }
+
+    /// Two-stage round-0 probe: evaluate [`SCREEN_PROBE_POINTS`] evenly spaced points first,
+    /// prune directions that clearly fail Gaussianity or scale variation (with generous margins
+    /// around [`MIN_LOG_SCALE_SD`] and [`MAX_SKEW`]), then complete the remaining probe points
+    /// only for the surviving directions and return all [`PROBE_POINTS`] in original order.
+    fn probe_screened(
+        &self,
+        children: &mut Children,
+        precision: &mut Vec<f64>,
+    ) -> Option<Vec<Probe>> {
+        let n_pts = self.probe_at.len();
+        let d = self.d;
+        let mut is_screen = vec![false; n_pts];
+        let mut screen_idx = Vec::with_capacity(SCREEN_PROBE_POINTS);
+        for k in 0..SCREEN_PROBE_POINTS {
+            let idx = k * n_pts / SCREEN_PROBE_POINTS;
+            is_screen[idx] = true;
+            screen_idx.push(idx);
+        }
+        let rest_idx: Vec<usize> = (0..n_pts).filter(|&i| !is_screen[i]).collect();
+
+        let mut screen_probes = self.probe_indices(children, precision, &screen_idx)?;
+        let keep: Vec<bool> = (0..children.n)
+            .map(|j| {
+                let w: Vec<f64> = screen_probes.iter().map(|b| b.precision[j]).collect();
+                if !w.iter().all(|&w| w.is_finite() && w > 0.0) {
+                    return false;
+                }
+                let log_scale: Vec<f64> = w.iter().map(|w| 0.5 * w.ln()).collect();
+                let skew: Vec<f64> = screen_probes
+                    .iter()
+                    .zip(&w)
+                    .map(|(b, w)| {
+                        let dir = &children.directions[j * d..(j + 1) * d];
+                        (linalg::dot(&b.dlog_precision[j * d..(j + 1) * d], dir) / w.sqrt()).abs()
+                    })
+                    .collect();
+                sd_of(&log_scale) > 0.65 * MIN_LOG_SCALE_SD && median(skew) < 1.2 * MAX_SKEW
+            })
+            .collect();
+        if keep.iter().any(|&k| !k) {
+            retain(children, &mut screen_probes, &keep, d)?;
+            *precision = precision
+                .iter()
+                .zip(&keep)
+                .filter_map(|(&p, &k)| k.then_some(p))
+                .collect();
+        }
+
+        let rest_probes = self.probe_indices(children, precision, &rest_idx)?;
+        let mut slots: Vec<Option<Probe>> = (0..n_pts).map(|_| None).collect();
+        for (idx, p) in screen_idx.into_iter().zip(screen_probes) {
+            slots[idx] = Some(p);
+        }
+        for (idx, p) in rest_idx.into_iter().zip(rest_probes) {
+            slots[idx] = Some(p);
+        }
+        slots.into_iter().collect()
     }
 
     /// What the gradients at `z ± h dir` say about the child that `dir` moves.
@@ -1240,8 +1364,31 @@ fn log_abs(a: &[f64], n: usize) -> Vec<f64> {
     })
 }
 
+/// Cache-blocked transpose of a `p x p` row-major square matrix `src` into `dst`.
+fn transpose_square_into(src: &[f64], dst: &mut [f64], p: usize) {
+    const TILE: usize = 16;
+    for ii in (0..p).step_by(TILE) {
+        let i_end = (ii + TILE).min(p);
+        for jj in (0..p).step_by(TILE) {
+            let j_end = (jj + TILE).min(p);
+            for i in ii..i_end {
+                let row_i = &src[i * p..];
+                for j in jj..j_end {
+                    dst[j * p + i] = row_i[j];
+                }
+            }
+        }
+    }
+}
+
 /// Jacobi rotations that make all `mats` (symmetric, `p x p`) as diagonal as possible at once.
 /// Returns the common eigenvectors as rows.
+///
+/// Uses a round-robin (Brent–Luk) cyclic schedule so each round applies up to `p / 2` mutually
+/// disjoint Givens rotations per matrix. For `p >= 32`, exploits symmetry via
+/// `R m R^T = R (R m)^T` using contiguous SIMD-vectorizable row rotations and tiled transposes,
+/// and parallelizes across the independent matrices for `p >= 64` (preserving bit-exact
+/// determinism because rotation angles and `basis` are updated deterministically in order).
 fn joint_diagonalize(mats: &mut [Vec<f64>], p: usize) -> Vec<f64> {
     /// Below this angle a rotation changes less than the refinement that follows.
     const MIN_ANGLE: f64 = 1e-3;
@@ -1250,10 +1397,30 @@ fn joint_diagonalize(mats: &mut [Vec<f64>], p: usize) -> Vec<f64> {
     for j in 0..p {
         basis[j * p + j] = 1.0;
     }
+    if p < 2 {
+        return basis;
+    }
+    let n_slots = p + (p & 1);
+    let half = n_slots / 2;
+    let mut order: Vec<usize> = (0..n_slots).collect();
+    let mut active: Vec<(usize, usize, f64, f64)> = Vec::with_capacity(half);
+    let mut scratches: Vec<Vec<f64>> = if p >= 32 {
+        (0..mats.len()).map(|_| vec![0.0; p * p]).collect()
+    } else {
+        Vec::new()
+    };
+
     for _ in 0..SWEEPS {
         let mut rotated = false;
-        for i in 0..p {
-            for j in i + 1..p {
+        for _ in 0..n_slots - 1 {
+            active.clear();
+            for k in 0..half {
+                let u = order[k];
+                let v = order[n_slots - 1 - k];
+                if u >= p || v >= p {
+                    continue;
+                }
+                let (i, j) = if u < v { (u, v) } else { (v, u) };
                 let (mut ab, mut aa, mut bb) = (0.0, 0.0, 0.0);
                 for m in mats.iter() {
                     let a = m[i * p + i] - m[j * p + j];
@@ -1266,18 +1433,55 @@ fn joint_diagonalize(mats: &mut [Vec<f64>], p: usize) -> Vec<f64> {
                 if angle.abs() < MIN_ANGLE {
                     continue;
                 }
-                rotated = true;
                 let (s, c) = angle.sin_cos();
-                rotate_rows(&mut basis, p, i, j, c, s);
-                for m in mats.iter_mut() {
-                    rotate_rows(m, p, i, j, c, s);
-                    for row in m.chunks_exact_mut(p) {
-                        let (a, b) = (row[i], row[j]);
-                        row[i] = c * a + s * b;
-                        row[j] = c * b - s * a;
+                active.push((i, j, c, s));
+            }
+            if !active.is_empty() {
+                rotated = true;
+                for &(i, j, c, s) in &active {
+                    rotate_rows(&mut basis, p, i, j, c, s);
+                }
+                if p >= 64 {
+                    let active_ref = &active;
+                    let mut pairs: Vec<(&mut Vec<f64>, &mut Vec<f64>)> =
+                        mats.iter_mut().zip(scratches.iter_mut()).collect();
+                    par_for_each_mut(&mut pairs, |_, (m, scratch)| {
+                        for &(i, j, c, s) in active_ref {
+                            rotate_rows(m, p, i, j, c, s);
+                        }
+                        transpose_square_into(m, scratch, p);
+                        for &(i, j, c, s) in active_ref {
+                            rotate_rows(scratch, p, i, j, c, s);
+                        }
+                        core::mem::swap(*m, *scratch);
+                    });
+                } else if p >= 32 {
+                    for (m, scratch) in mats.iter_mut().zip(scratches.iter_mut()) {
+                        for &(i, j, c, s) in &active {
+                            rotate_rows(m, p, i, j, c, s);
+                        }
+                        transpose_square_into(m, scratch, p);
+                        for &(i, j, c, s) in &active {
+                            rotate_rows(scratch, p, i, j, c, s);
+                        }
+                        core::mem::swap(m, scratch);
+                    }
+                } else {
+                    for m in mats.iter_mut() {
+                        for &(i, j, c, s) in &active {
+                            rotate_rows(m, p, i, j, c, s);
+                        }
+                        for row in m.chunks_exact_mut(p) {
+                            for &(i, j, c, s) in &active {
+                                let (a, b) = (row[i], row[j]);
+                                row[i] = c * a + s * b;
+                                row[j] = c * b - s * a;
+                            }
+                        }
                     }
                 }
             }
+            order[1..].rotate_right(1);
         }
         if !rotated {
             break;
@@ -1445,6 +1649,23 @@ fn fit_floor_exp(
 /// `a b` for `a` of `rows x inner` and `b` of `inner x cols`.
 fn matmul(a: &[f64], b: &[f64], rows: usize, inner: usize, cols: usize) -> Vec<f64> {
     let mut out = vec![0.0; rows * cols];
+    if rows == 0 || inner == 0 || cols == 0 {
+        return out;
+    }
+    if rows.saturating_mul(inner).saturating_mul(cols) >= 4096 {
+        let a_ref = faer::MatRef::from_row_major_slice(a, rows, inner);
+        let b_ref = faer::MatRef::from_row_major_slice(b, inner, cols);
+        let out_mut = faer::MatMut::from_row_major_slice_mut(&mut out, rows, cols);
+        faer::linalg::matmul::matmul(
+            out_mut,
+            faer::Accum::Replace,
+            a_ref,
+            b_ref,
+            1.0,
+            faer::Par::Seq,
+        );
+        return out;
+    }
     for (row, ar) in out.chunks_exact_mut(cols).zip(a.chunks_exact(inner)) {
         for (&v, br) in ar.iter().zip(b.chunks_exact(cols)) {
             simd::axpy(row, v, br);
@@ -1456,6 +1677,23 @@ fn matmul(a: &[f64], b: &[f64], rows: usize, inner: usize, cols: usize) -> Vec<f
 /// `a bᵀ` for `a` of `rows x inner` and `b` of `cols x inner`.
 fn matmul_t(a: &[f64], b: &[f64], rows: usize, inner: usize, cols: usize) -> Vec<f64> {
     let mut out = vec![0.0; rows * cols];
+    if rows == 0 || inner == 0 || cols == 0 {
+        return out;
+    }
+    if rows.saturating_mul(inner).saturating_mul(cols) >= 4096 {
+        let a_ref = faer::MatRef::from_row_major_slice(a, rows, inner);
+        let b_ref = faer::MatRef::from_row_major_slice(b, cols, inner);
+        let out_mut = faer::MatMut::from_row_major_slice_mut(&mut out, rows, cols);
+        faer::linalg::matmul::matmul(
+            out_mut,
+            faer::Accum::Replace,
+            a_ref,
+            b_ref.transpose(),
+            1.0,
+            faer::Par::Seq,
+        );
+        return out;
+    }
     for (row, ar) in out.chunks_exact_mut(cols).zip(a.chunks_exact(inner)) {
         simd::gemv_row_major(b, cols, inner, ar, row);
     }
@@ -1484,12 +1722,44 @@ fn eigenvectors(a: &[f64], n: usize) -> (Vec<f64>, Vec<f64>) {
     (order.iter().map(|&k| vals[k]).collect(), rows)
 }
 
-/// Gauss-Jordan elimination with partial pivoting.
+/// Dense square matrix inverse: `faer` partial-pivoting LU (`Par::Seq`) for `n >= 16`,
+/// allocation-free Gauss–Jordan elimination with partial pivoting for tiny matrices.
 fn inverse(mut a: Vec<f64>, n: usize) -> Option<Vec<f64>> {
+    if n == 0 {
+        return Some(Vec::new());
+    }
+    if n >= 16 {
+        if !a.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        let mat = faer::Mat::from_fn(n, n, |i, j| a[i * n + j]);
+        let lu = mat.partial_piv_lu();
+        let u = lu.U();
+        for i in 0..n {
+            let piv = u[(i, i)];
+            if !piv.is_finite() || piv == 0.0 {
+                return None;
+            }
+        }
+        let inv_mat = lu.inverse();
+        let mut inv = vec![0.0; n * n];
+        for i in 0..n {
+            for j in 0..n {
+                let v = inv_mat[(i, j)];
+                if !v.is_finite() {
+                    return None;
+                }
+                inv[i * n + j] = v;
+            }
+        }
+        return Some(inv);
+    }
     let mut inv = vec![0.0; n * n];
     for i in 0..n {
         inv[i * n + i] = 1.0;
     }
+    let mut pivot_row = vec![0.0; n];
+    let mut factors = vec![0.0; n];
     for c in 0..n {
         let pivot = (c..n).max_by(|&i, &j| a[i * n + c].abs().total_cmp(&a[j * n + c].abs()))?;
         let v = a[pivot * n + c];
@@ -1502,12 +1772,14 @@ fn inverse(mut a: Vec<f64>, n: usize) -> Option<Vec<f64>> {
             }
             m[c * n..(c + 1) * n].iter_mut().for_each(|x| *x /= v);
         }
-        for r in (0..n).filter(|&r| r != c) {
-            let f = a[r * n + c];
-            if f != 0.0 {
-                for m in [&mut a, &mut inv] {
-                    let source = m[c * n..(c + 1) * n].to_vec();
-                    simd::axpy(&mut m[r * n..(r + 1) * n], -f, &source);
+        for (r, slot) in factors.iter_mut().enumerate() {
+            *slot = if r != c { a[r * n + c] } else { 0.0 };
+        }
+        for m in [&mut a, &mut inv] {
+            pivot_row.copy_from_slice(&m[c * n..(c + 1) * n]);
+            for (r, &f) in factors.iter().enumerate() {
+                if r != c && f != 0.0 {
+                    simd::axpy(&mut m[r * n..(r + 1) * n], -f, &pivot_row);
                 }
             }
         }
@@ -1825,6 +2097,159 @@ mod tests {
             });
             assert!(found.is_none(), "limit {limit} of {all}");
         }
+    }
+
+    #[test]
+    fn faer_matmul_and_inverse_match_reference_across_thresholds() {
+        let mut rng = stream(42);
+        for &(m, k, n) in &[(7, 5, 6), (24, 20, 18), (40, 36, 32)] {
+            let a: Vec<f64> = (0..m * k).map(|_| rng.normal_f64()).collect();
+            let b: Vec<f64> = (0..k * n).map(|_| rng.normal_f64()).collect();
+            let got = matmul(&a, &b, m, k, n);
+            for i in 0..m {
+                for j in 0..n {
+                    let expected: f64 = (0..k).map(|t| a[i * k + t] * b[t * n + j]).sum();
+                    assert!((got[i * n + j] - expected).abs() < 1e-11);
+                }
+            }
+            let bt = transpose(&b, k, n);
+            let got_t = matmul_t(&a, &bt, m, k, n);
+            for (x, y) in got.iter().zip(&got_t) {
+                assert!((x - y).abs() < 1e-11);
+            }
+        }
+        for &n in &[5, 16, 36] {
+            let mut a: Vec<f64> = (0..n * n).map(|_| 0.1 * rng.normal_f64()).collect();
+            for i in 0..n {
+                a[i * n + i] += 3.0;
+            }
+            let inv = inverse(a.clone(), n).expect("invertible");
+            let prod = matmul(&a, &inv, n, n, n);
+            for i in 0..n {
+                for j in 0..n {
+                    let target = if i == j { 1.0 } else { 0.0 };
+                    assert!((prod[i * n + j] - target).abs() < 1e-10);
+                }
+            }
+            // Singular matrix must return None on both paths.
+            let mut sing = a;
+            for j in 0..n {
+                sing[j] = 0.0;
+            }
+            assert!(inverse(sing, n).is_none());
+        }
+    }
+
+    #[test]
+    fn round_robin_joint_diagonalize_recovers_shared_eigenbasis_all_paths() {
+        let mut rng = stream(99);
+        for &p in &[6_usize, 35, 68] {
+            // Random orthogonal Q via Householder reflections.
+            let mut q = vec![0.0; p * p];
+            for i in 0..p {
+                q[i * p + i] = 1.0;
+            }
+            for _ in 0..p {
+                let v: Vec<f64> = (0..p).map(|_| rng.normal_f64()).collect();
+                let scale = 2.0 / linalg::dot(&v, &v);
+                let qv = linalg::matvec(&q, p, p, &v);
+                for (row, &qvi) in q.chunks_exact_mut(p).zip(&qv) {
+                    simd::axpy(row, -scale * qvi, &v);
+                }
+            }
+            let qt = transpose(&q, p, p);
+            let mut mats: Vec<Vec<f64>> = (0..8)
+                .map(|m_idx| {
+                    let mut qd = q.clone();
+                    for j in 0..p {
+                        let lam = 0.5 + (((m_idx * 31 + j * 17) % 97) as f64) * 0.07;
+                        for i in 0..p {
+                            qd[i * p + j] *= lam;
+                        }
+                    }
+                    let mut a = matmul(&qd, &qt, p, p, p);
+                    for i in 0..p {
+                        for j in 0..i {
+                            let avg = 0.5 * (a[i * p + j] + a[j * p + i]);
+                            a[i * p + j] = avg;
+                            a[j * p + i] = avg;
+                        }
+                    }
+                    a
+                })
+                .collect();
+            let orig = mats.clone();
+            let basis = joint_diagonalize(&mut mats, p);
+            // Basis must be orthogonal.
+            let bbt = matmul_t(&basis, &basis, p, p, p);
+            for i in 0..p {
+                for j in 0..p {
+                    let target = if i == j { 1.0 } else { 0.0 };
+                    assert!(
+                        (bbt[i * p + j] - target).abs() < 1e-10,
+                        "p={p} non-orthogonal at ({i},{j}): {}",
+                        bbt[i * p + j]
+                    );
+                }
+            }
+            // Transformed matrices must match `basis * orig * basis^T` and be near-diagonal.
+            for (k, m_orig) in orig.iter().enumerate() {
+                let bm = matmul(&basis, m_orig, p, p, p);
+                let diag_m = matmul_t(&bm, &basis, p, p, p);
+                let mut off_sq = 0.0;
+                let mut diag_sq = 0.0;
+                for i in 0..p {
+                    for j in 0..p {
+                        assert!(
+                            (diag_m[i * p + j] - mats[k][i * p + j]).abs() < 1e-8,
+                            "p={p} k={k} mismatch at ({i},{j})"
+                        );
+                        if i == j {
+                            diag_sq += diag_m[i * p + j].powi(2);
+                        } else {
+                            off_sq += diag_m[i * p + j].powi(2);
+                        }
+                    }
+                }
+                assert!(
+                    off_sq < 1e-4 * diag_sq,
+                    "p={p} k={k} off-diagonal residual too large: off_sq={off_sq} diag_sq={diag_sq}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn skewed_non_gaussian_rejects_early_under_fit_budget() {
+        // Independent Poisson-log factors `y_j * x_j - exp(x_j) - 0.5 * x_j^2`: Hessian varies
+        // strongly (`1 + exp(x_j)`) so the 4-Hessian screen passes, yet third-derivative skew
+        // rejects every coordinate during the 8-point round-0 screen without burning 40-point
+        // probes across all directions.
+        let d = 24;
+        let evals = AtomicUsize::new(0);
+        let mut rng = stream(77);
+        let points: Vec<Vec<f64>> = (0..200)
+            .map(|_| (0..d).map(|_| 0.9 * rng.normal_f64()).collect())
+            .collect();
+        let found = ChildFunnels::fit(&points, &|x| {
+            evals.fetch_add(1, Ordering::Relaxed);
+            Some(
+                x.iter()
+                    .enumerate()
+                    .map(|(j, &xi)| {
+                        let y = 1.0 + (j % 3) as f64;
+                        y - xi.clamp(-10.0, 10.0).exp() - xi
+                    })
+                    .collect(),
+            )
+        });
+        assert!(found.is_none());
+        let spent = evals.into_inner() as u64;
+        assert!(
+            spent < fit_evals(d),
+            "skewed non-Gaussian spent {spent} evals (budget estimate {})",
+            fit_evals(d)
+        );
     }
 
     /// The whole engine, checked against quadrature of the marginals of the log-scales.
