@@ -4,6 +4,8 @@ use super::{
     Substream, check_values, dimension, finite, invalid, positive, size, ticket,
 };
 use numenomics_core::special::log_sum_exp;
+#[cfg(feature = "parallel")]
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -162,6 +164,10 @@ impl Grid {
                 variance: Some((b - a).powi(2) / 12.),
             }
         }
+    }
+
+    pub(super) fn cell_moments(&self) -> Vec<LinearMoments> {
+        (0..self.cells()).map(|i| self.cell(i)).collect()
     }
 
     fn precompute_cells(&self) -> (Vec<f64>, Vec<f64>, Option<Vec<f64>>, bool) {
@@ -351,19 +357,39 @@ impl JointPrediction {
         let (cell_means, cell_means_over_m, cell_vars, can_defer_inv_m) =
             table.grid.precompute_cells();
         let cell_vars_slice = cell_vars.as_deref();
-        let mut conditional = Vec::with_capacity(r * m);
-        for state in 0..r {
-            for j in 0..m {
-                conditional.push(Grid::moments_cached(
+        #[cfg(feature = "parallel")]
+        let conditional: Vec<LinearMoments> = (0..(r * m))
+            .into_par_iter()
+            .map(|idx| {
+                let state = idx / m;
+                let j = idx % m;
+                Grid::moments_cached(
                     &cell_means,
                     &cell_means_over_m,
                     cell_vars_slice,
                     can_defer_inv_m,
                     table.scale(j),
                     table.row(state, j),
-                )?);
+                )
+            })
+            .collect::<Result<Vec<_>>>()?;
+        #[cfg(not(feature = "parallel"))]
+        let conditional: Vec<LinearMoments> = {
+            let mut out = Vec::with_capacity(r * m);
+            for state in 0..r {
+                for j in 0..m {
+                    out.push(Grid::moments_cached(
+                        &cell_means,
+                        &cell_means_over_m,
+                        cell_vars_slice,
+                        can_defer_inv_m,
+                        table.scale(j),
+                        table.row(state, j),
+                    )?);
+                }
             }
-        }
+            out
+        };
         Ok(Self {
             table,
             conditional,
