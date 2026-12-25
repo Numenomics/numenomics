@@ -24,10 +24,12 @@
 //! tempering cannot move mass between separated modes.
 
 use numenomics_core::rng::PhaseDomain;
+use numenomics_core::simd;
 
 use crate::error::VNextError;
 use crate::laws;
 use crate::linalg;
+use crate::num::HALF_LN_2PI;
 use crate::sampling::{self, StreamTag};
 use crate::target::Target;
 use crate::tce::proposal::{GaussianProposal, MixtureProposal, Proposal, StudentTProposal};
@@ -301,6 +303,363 @@ pub fn equal_share_miss_prob(n_basins: usize, launches: usize) -> f64 {
     p_miss.powi(launches.min(i32::MAX as usize) as i32)
 }
 
+/// Compact `O(r d)` square-root representation of an L-BFGS Gaussian `N(mean, H_k)` where
+/// `H_k = alpha (I_d - Q Q^T) + Q B Q^T`, `Q` has `r <= min(d, 2 m)` orthonormal columns
+/// (`Q^T Q = I_r`), and `B = L_B L_B^T` (`r x r` SPD).
+///
+/// The square-root factor `F = sqrt(alpha) (I_d - Q Q^T) + Q L_B Q^T` satisfies `F F^T = H_k`
+/// (`Cascade.Bridges.BudgetLeaseAndPathfinder.compact_lbfgs_factor_mul_transpose`), so draws
+/// `y = mean + F z` cost `O(r d)` and their exact log-density needs zero triangular solves.
+#[derive(Clone)]
+struct CompactGaussian {
+    mean: Vec<f64>,
+    alpha: f64,
+    sqrt_alpha: f64,
+    /// Orthonormal columns `q_0, ..., q_{r-1}` (each length `d`).
+    q_cols: Vec<Vec<f64>>,
+    /// Symmetric square root `S_B = B^{1/2}` of `B = Q^T H_k Q` (row-major `r x r`), making
+    /// `F = sqrt(alpha) (I_d - Q Q^T) + Q S_B Q^T = H_k^{1/2}` basis-independent so CRN ELBO
+    /// draws stay smoothly paired across L-BFGS iterations even when `Q` changes basis.
+    s_b: Vec<f64>,
+    /// `B - alpha I_r` (row-major `r x r`) for one-shot dense materialization at the end.
+    b_minus_alpha: Vec<f64>,
+    log_det_half: f64,
+}
+
+impl CompactGaussian {
+    fn isotropic(mean: Vec<f64>, alpha: f64) -> Option<Self> {
+        if !(alpha.is_finite() && alpha > 0.0) {
+            return None;
+        }
+        let d = mean.len();
+        let sqrt_alpha = alpha.sqrt();
+        let log_det_half = 0.5 * d as f64 * alpha.ln();
+        log_det_half.is_finite().then_some(Self {
+            mean,
+            alpha,
+            sqrt_alpha,
+            q_cols: Vec::new(),
+            s_b: Vec::new(),
+            b_minus_alpha: Vec::new(),
+            log_det_half,
+        })
+    }
+
+    /// Compute `out = H_k^{1/2} z = sqrt(alpha) z + Q (S_B - sqrt(alpha) I_r) (Q^T z)` in `O(r d)`.
+    fn apply_factor_into(&self, z: &[f64], out: &mut [f64]) {
+        let sa = self.sqrt_alpha;
+        for (o, &zi) in out.iter_mut().zip(z) {
+            *o = sa * zi;
+        }
+        let r = self.q_cols.len();
+        if r == 0 {
+            return;
+        }
+        let mut t = [0.0_f64; 2 * MIN_CURVATURE_PAIRS];
+        for (i, qi) in self.q_cols.iter().enumerate() {
+            t[i] = linalg::dot(qi, z);
+        }
+        for i in 0..r {
+            let row = &self.s_b[(i * r)..(i * r + r)];
+            let sbt: f64 = row.iter().zip(&t[..r]).map(|(a, b)| a * b).sum();
+            let coeff = sbt - sa * t[i];
+            if coeff != 0.0 {
+                simd::axpy(out, coeff, &self.q_cols[i]);
+            }
+        }
+    }
+
+    /// Materialize the dense `GaussianProposal` (`H = alpha I_d + Q (B - alpha I_r) Q^T`)
+    /// via `O(r d^2)` SIMD rank-`r` updates (`r <= 16`).
+    fn to_dense_proposal(&self) -> Result<GaussianProposal, VNextError> {
+        let d = self.mean.len();
+        let r = self.q_cols.len();
+        if r == 0 {
+            return Ok(GaussianProposal::isotropic(
+                self.mean.clone(),
+                self.sqrt_alpha,
+            ));
+        }
+        // `W_p = sum_l (B - alpha I)_{p, l} q_l` (each length `d`), then `H += sum_p q_p W_p^T`.
+        let mut w_cols = vec![vec![0.0; d]; r];
+        for p in 0..r {
+            for l in 0..r {
+                let c = self.b_minus_alpha[p * r + l];
+                if c != 0.0 {
+                    simd::axpy(&mut w_cols[p], c, &self.q_cols[l]);
+                }
+            }
+        }
+        let mut h = vec![0.0; d * d];
+        for i in 0..d {
+            let row = &mut h[i * d..(i + 1) * d];
+            row[i] = self.alpha;
+            for p in 0..r {
+                let qip = self.q_cols[p][i];
+                if qip != 0.0 {
+                    simd::axpy(row, qip, &w_cols[p]);
+                }
+            }
+        }
+        for i in 0..d {
+            for j in 0..i {
+                let v = f64::midpoint(h[i * d + j], h[j * d + i]);
+                h[i * d + j] = v;
+                h[j * d + i] = v;
+            }
+        }
+        GaussianProposal::from_cov(self.mean.clone(), &h)
+    }
+}
+
+/// Candidate Gaussian held during a Pathfinder run: compact `O(m d)` for L-BFGS iterates
+/// (materialized to dense `GaussianProposal` at most once at the end when `exclude` is empty),
+/// or dense for Hessian-certified Laplace candidates.
+#[derive(Clone)]
+enum Candidate {
+    Compact(CompactGaussian),
+    Dense(GaussianProposal),
+}
+
+impl Candidate {
+    fn into_dense(self) -> Result<GaussianProposal, VNextError> {
+        match self {
+            Self::Compact(c) => c.to_dense_proposal(),
+            Self::Dense(q) => Ok(q),
+        }
+    }
+}
+
+/// Limited-memory BFGS inverse-Hessian history (`m = MIN_CURVATURE_PAIRS = 8`).
+struct LbfgsHistory {
+    d: usize,
+    m: usize,
+    s: Vec<Vec<f64>>,
+    y: Vec<Vec<f64>>,
+    rho: Vec<f64>,
+    alpha: f64,
+}
+
+impl LbfgsHistory {
+    fn new(d: usize, init_alpha: f64) -> Self {
+        Self {
+            d,
+            m: MIN_CURVATURE_PAIRS,
+            s: Vec::with_capacity(MIN_CURVATURE_PAIRS),
+            y: Vec::with_capacity(MIN_CURVATURE_PAIRS),
+            rho: Vec::with_capacity(MIN_CURVATURE_PAIRS),
+            alpha: init_alpha,
+        }
+    }
+
+    /// Push a secant pair `(s, y)` (`y = grad(-ln p)_new - grad(-ln p)_old`) if curvature is
+    /// strictly positive. Returns `true` iff accepted.
+    fn push(&mut self, s_vec: Vec<f64>, y_vec: Vec<f64>) -> bool {
+        let s2 = linalg::dot(&s_vec, &s_vec);
+        let y2 = linalg::dot(&y_vec, &y_vec);
+        let sy = linalg::dot(&s_vec, &y_vec);
+        if !(sy > f64::EPSILON * s2.sqrt() && sy.is_finite() && y2 > 0.0 && y2.is_finite()) {
+            return false;
+        }
+        let new_alpha = sy / y2;
+        if !(new_alpha.is_finite() && new_alpha > 0.0) {
+            return false;
+        }
+        if self.s.len() == self.m {
+            self.s.remove(0);
+            self.y.remove(0);
+            self.rho.remove(0);
+        }
+        self.s.push(s_vec);
+        self.y.push(y_vec);
+        self.rho.push(1.0 / sy);
+        self.alpha = new_alpha;
+        true
+    }
+
+    /// Two-loop L-BFGS recursion `H_k g` in `O(m d)` time.
+    fn apply(&self, g: &[f64]) -> Vec<f64> {
+        let k = self.s.len();
+        let mut q = g.to_vec();
+        let mut a = [0.0_f64; MIN_CURVATURE_PAIRS];
+        for j in (0..k).rev() {
+            let aj = self.rho[j] * linalg::dot(&self.s[j], &q);
+            a[j] = aj;
+            simd::axpy(&mut q, -aj, &self.y[j]);
+        }
+        for v in &mut q {
+            *v *= self.alpha;
+        }
+        for j in 0..k {
+            let bj = self.rho[j] * linalg::dot(&self.y[j], &q);
+            simd::axpy(&mut q, a[j] - bj, &self.s[j]);
+        }
+        q
+    }
+
+    /// Compact `O(m^2 d)` thin-QR / Woodbury factor of the local Gaussian
+    /// `N(x + H_k g, H_k)` (Byrd, Nocedal & Schnabel 1994, Eq. 2.26; Zhang et al. 2022).
+    fn compact_gaussian(&self, x: &[f64], g: &[f64]) -> Option<CompactGaussian> {
+        let d = self.d;
+        let hg = self.apply(g);
+        let mean: Vec<f64> = x.iter().zip(&hg).map(|(a, b)| a + b).collect();
+        let k = self.s.len();
+        if k == 0 {
+            return CompactGaussian::isotropic(mean, self.alpha);
+        }
+        let alpha = self.alpha;
+        if !(alpha.is_finite() && alpha > 0.0) {
+            return None;
+        }
+
+        // 1. Upper-triangular `R` (`R_{ij} = s_i . y_j` for `i <= j`) and its inverse `R_inv`.
+        let mut r_mat = vec![0.0; k * k];
+        for i in 0..k {
+            for j in i..k {
+                r_mat[i * k + j] = linalg::dot(&self.s[i], &self.y[j]);
+            }
+        }
+        let mut r_inv = vec![0.0; k * k];
+        for col in 0..k {
+            let diag = r_mat[col * k + col];
+            if !(diag > 0.0 && diag.is_finite()) {
+                return None;
+            }
+            r_inv[col * k + col] = 1.0 / diag;
+            for i in (0..col).rev() {
+                let mut sum = 0.0;
+                for j in (i + 1)..=col {
+                    sum += r_mat[i * k + j] * r_inv[j * k + col];
+                }
+                r_inv[i * k + col] = -sum / r_mat[i * k + i];
+            }
+        }
+
+        // 2. `T = D + alpha Y^T Y` (`k x k` symmetric) and `M` (`2k x 2k` symmetric).
+        let mut t_mat = vec![0.0; k * k];
+        for i in 0..k {
+            for j in 0..=i {
+                let v = alpha * linalg::dot(&self.y[i], &self.y[j]);
+                t_mat[i * k + j] = v;
+                t_mat[j * k + i] = v;
+            }
+            t_mat[i * k + i] += r_mat[i * k + i];
+        }
+        // `M00 = R_inv^T * T * R_inv` (`k x k`).
+        let mut tr = vec![0.0; k * k];
+        for i in 0..k {
+            for j in 0..k {
+                let mut s = 0.0;
+                for p in 0..=j {
+                    s += t_mat[i * k + p] * r_inv[p * k + j];
+                }
+                tr[i * k + j] = s;
+            }
+        }
+        let p = 2 * k;
+        let mut m_mat = vec![0.0; p * p];
+        for i in 0..k {
+            for j in 0..k {
+                let mut s = 0.0;
+                for l in 0..=i {
+                    s += r_inv[l * k + i] * tr[l * k + j];
+                }
+                m_mat[i * p + j] = s;
+                // `-R_inv^T` in top-right and `-R_inv` in bottom-left.
+                m_mat[i * p + (k + j)] = -r_inv[j * k + i];
+                m_mat[(k + i) * p + j] = -r_inv[i * k + j];
+            }
+        }
+
+        // 3. Thin QR of `W = [S, alpha Y]` (`d x 2k`) via two-pass Modified Gram-Schmidt,
+        //    automatically handling `2k > d` and near-collinear secant pairs (`r <= min(d, 2k)`).
+        let mut q_cols: Vec<Vec<f64>> = Vec::with_capacity(p.min(d));
+        let mut r_w: Vec<Vec<f64>> = Vec::with_capacity(p.min(d));
+        let mut v = vec![0.0; d];
+        for j in 0..p {
+            if j < k {
+                v.copy_from_slice(&self.s[j]);
+            } else {
+                for (vi, &yi) in v.iter_mut().zip(&self.y[j - k]) {
+                    *vi = alpha * yi;
+                }
+            }
+            let orig_norm = linalg::dot(&v, &v).sqrt();
+            if !(orig_norm > 0.0 && orig_norm.is_finite()) {
+                continue;
+            }
+            let r_cur = q_cols.len();
+            // Two-pass MGS reorthogonalization for machine-precision `Q^T Q = I_r`.
+            for _pass in 0..2 {
+                for i in 0..r_cur {
+                    let h = linalg::dot(&q_cols[i], &v);
+                    r_w[i][j] += h;
+                    simd::axpy(&mut v, -h, &q_cols[i]);
+                }
+            }
+            let v_norm = linalg::dot(&v, &v).sqrt();
+            if r_cur < d && v_norm > 1e-12 * orig_norm {
+                let inv = 1.0 / v_norm;
+                let q_new: Vec<f64> = v.iter().map(|&x| x * inv).collect();
+                let mut rw_row = vec![0.0; p];
+                rw_row[j] = v_norm;
+                q_cols.push(q_new);
+                r_w.push(rw_row);
+            }
+        }
+
+        let r = q_cols.len();
+        if r == 0 {
+            return CompactGaussian::isotropic(mean, alpha);
+        }
+
+        // 4. `B_delta = R_w M R_w^T` (`r x r`) and `B = alpha I_r + B_delta`, then `r x r` Cholesky.
+        let mut rw_m = vec![0.0; r * p];
+        for i in 0..r {
+            for j in 0..p {
+                let mut s = 0.0;
+                for l in 0..p {
+                    s += r_w[i][l] * m_mat[l * p + j];
+                }
+                rw_m[i * p + j] = s;
+            }
+        }
+        let mut b_minus_alpha = vec![0.0; r * r];
+        for i in 0..r {
+            for j in 0..=i {
+                let mut s = 0.0;
+                for l in 0..p {
+                    s += rw_m[i * p + l] * r_w[j][l];
+                }
+                b_minus_alpha[i * r + j] = s;
+                b_minus_alpha[j * r + i] = s;
+            }
+        }
+        let mut b_mat = b_minus_alpha.clone();
+        for i in 0..r {
+            b_mat[i * r + i] += alpha;
+        }
+        // Symmetric square root `S_B = B^{1/2}` (`r <= 16`) so `F = H_k^{1/2}` is
+        // basis-independent and keeps CRN ELBO estimates smoothly coupled across iterations.
+        let (vals, vecs) = linalg::sym_eig(&b_mat, r);
+        if vals.iter().any(|&v| !(v > 0.0 && v.is_finite())) {
+            return None;
+        }
+        let s_b = linalg::eig_rebuild(&vals, &vecs, r, f64::sqrt);
+        let log_det_half =
+            0.5 * (d - r) as f64 * alpha.ln() + 0.5 * vals.iter().map(|v| v.ln()).sum::<f64>();
+        log_det_half.is_finite().then_some(CompactGaussian {
+            mean,
+            alpha,
+            sqrt_alpha: alpha.sqrt(),
+            q_cols,
+            s_b,
+            b_minus_alpha,
+            log_det_half,
+        })
+    }
+}
+
 /// Shared state of one Pathfinder run (one or more L-BFGS segments joined by saddle
 /// escapes): evaluation counter, common random numbers and the best candidates.
 struct PathState<'a, 'b> {
@@ -308,12 +667,14 @@ struct PathState<'a, 'b> {
     d: usize,
     max_evals: usize,
     zs: Vec<Vec<f64>>,
+    /// Precomputed `(1 / K) sum_k ||z_k||^2` for zero-solve ELBO evaluation.
+    mean_z_norm2: f64,
     y: Vec<f64>,
     lz: Vec<f64>,
     /// Gaussians a candidate must differ from (Jeffreys identity) to count as novel.
     exclude: &'b [GaussianProposal],
     alpha: f64,
-    best: Option<(f64, GaussianProposal)>,
+    best: Option<(f64, Candidate)>,
     best_novel: Option<(f64, GaussianProposal)>,
 }
 
@@ -322,9 +683,12 @@ impl PathState<'_, '_> {
         self.ev.n + n <= self.max_evals
     }
 
+    /// Zero-solve ELBO for a dense `GaussianProposal`: since `y = mean + L z`, `L^{-1}(y - mean) = z`,
+    /// so `ln q(y) = -0.5 ||z||^2 - q.log_det_half() - d * HALF_LN_2PI` identically without
+    /// calling `solve_lower` (`Cascade.Bridges.BudgetLeaseAndPathfinder.gaussian_log_prob_zero_solve`).
     fn elbo(&mut self, q: &GaussianProposal) -> f64 {
         let d = self.d;
-        let mut acc = 0.0;
+        let mut lp_sum = 0.0;
         for z in &self.zs {
             linalg::mul_lower_into(&q.chol, d, z, &mut self.lz);
             for ((yi, m), l) in self.y.iter_mut().zip(&q.mean).zip(self.lz.iter()) {
@@ -334,59 +698,200 @@ impl PathState<'_, '_> {
             if !lp.is_finite() {
                 return f64::NEG_INFINITY;
             }
-            acc += lp - q.log_prob(&self.y);
+            lp_sum += lp;
         }
-        acc / self.zs.len() as f64
+        lp_sum / self.zs.len() as f64
+            + 0.5 * self.mean_z_norm2
+            + q.log_det_half()
+            + d as f64 * HALF_LN_2PI
     }
 
-    /// ELBO of a candidate (caller checked the budget), recorded as the best overall
+    /// Zero-solve `O(K r d)` ELBO for a compact L-BFGS Gaussian `N(mean, F F^T)`.
+    fn elbo_compact(&mut self, q: &CompactGaussian) -> f64 {
+        let d = self.d;
+        let mut lp_sum = 0.0;
+        for z in &self.zs {
+            q.apply_factor_into(z, &mut self.lz);
+            for ((yi, m), l) in self.y.iter_mut().zip(&q.mean).zip(self.lz.iter()) {
+                *yi = m + l;
+            }
+            let lp = self.ev.value(&self.y);
+            if !lp.is_finite() {
+                return f64::NEG_INFINITY;
+            }
+            lp_sum += lp;
+        }
+        lp_sum / self.zs.len() as f64
+            + 0.5 * self.mean_z_norm2
+            + q.log_det_half
+            + d as f64 * HALF_LN_2PI
+    }
+
+    /// ELBO of a dense candidate (caller checked the budget), recorded as the best overall
     /// and/or the best novel candidate.
     fn offer(&mut self, q: GaussianProposal) -> f64 {
         let e = self.elbo(&q);
-        let novel = self
-            .exclude
-            .iter()
-            .all(|b| !same_component(&q, b, self.alpha));
-        if novel && self.best_novel.as_ref().is_none_or(|(b, _)| e > *b) {
-            self.best_novel = Some((e, q.clone()));
+        if !self.exclude.is_empty() {
+            let novel = self
+                .exclude
+                .iter()
+                .all(|b| !same_component(&q, b, self.alpha));
+            if novel && self.best_novel.as_ref().is_none_or(|(b, _)| e > *b) {
+                self.best_novel = Some((e, q.clone()));
+            }
         }
         if self.best.as_ref().is_none_or(|(b, _)| e > *b) {
-            self.best = Some((e, q));
+            self.best = Some((e, Candidate::Dense(q)));
+        }
+        e
+    }
+
+    /// ELBO of a compact L-BFGS candidate: avoids dense `d x d` materialization unless
+    /// `exclude` requires a Jeffreys novelty check.
+    fn offer_compact(&mut self, q: CompactGaussian) -> f64 {
+        let e = self.elbo_compact(&q);
+        if !self.exclude.is_empty() {
+            if let Ok(dense) = q.to_dense_proposal() {
+                let novel = self
+                    .exclude
+                    .iter()
+                    .all(|b| !same_component(&dense, b, self.alpha));
+                if novel && self.best_novel.as_ref().is_none_or(|(b, _)| e > *b) {
+                    self.best_novel = Some((e, dense.clone()));
+                }
+                if self.best.as_ref().is_none_or(|(b, _)| e > *b) {
+                    self.best = Some((e, Candidate::Dense(dense)));
+                }
+                return e;
+            }
+        }
+        if self.best.as_ref().is_none_or(|(b, _)| e > *b) {
+            self.best = Some((e, Candidate::Compact(q)));
         }
         e
     }
 }
 
-fn local_q(x: &[f64], h: &[f64], g: &[f64]) -> Result<GaussianProposal, VNextError> {
-    let d = x.len();
-    let hg = linalg::matvec(h, d, d, g);
-    let mean: Vec<f64> = x.iter().zip(&hg).map(|(a, b)| a + b).collect();
-    GaussianProposal::from_cov(mean, h)
+/// Quasi-Newton curvature representation: exact dense BFGS when `d <= 2 * MIN_CURVATURE_PAIRS`
+/// (where `2 m >= d`, so dense `d x d` is both faster and exact) and compact `m = 8` L-BFGS
+/// (`O(m^2 d)` thin-QR/Woodbury) for all `d > 2 * MIN_CURVATURE_PAIRS`.
+enum BfgsEngine {
+    Dense { d: usize, h: Vec<f64> },
+    Compact(LbfgsHistory),
 }
 
-/// Endpoint of one L-BFGS segment.
+impl BfgsEngine {
+    fn new(d: usize, init_alpha: f64) -> Self {
+        if d <= 2 * MIN_CURVATURE_PAIRS {
+            let mut h = vec![0.0; d * d];
+            for i in 0..d {
+                h[i * d + i] = init_alpha;
+            }
+            Self::Dense { d, h }
+        } else {
+            Self::Compact(LbfgsHistory::new(d, init_alpha))
+        }
+    }
+
+    fn apply(&self, g: &[f64]) -> Vec<f64> {
+        match self {
+            Self::Dense { d, h } => linalg::matvec(h, *d, *d, g),
+            Self::Compact(lbfgs) => lbfgs.apply(g),
+        }
+    }
+
+    fn push(&mut self, s: Vec<f64>, yv: Vec<f64>, first_iter: bool) -> bool {
+        match self {
+            Self::Dense { d, h } => {
+                let d = *d;
+                let s_norm2 = linalg::dot(&s, &s);
+                let sy = linalg::dot(&s, &yv);
+                if first_iter && sy > 0.0 {
+                    let yy = linalg::dot(&yv, &yv);
+                    if yy > 0.0 && yy.is_finite() {
+                        h.fill(0.0);
+                        let scale = sy / yy;
+                        for i in 0..d {
+                            h[i * d + i] = scale;
+                        }
+                    }
+                }
+                if !(sy > f64::EPSILON * s_norm2.sqrt()) {
+                    return false;
+                }
+                let rho = 1.0 / sy;
+                let hy = linalg::matvec(h, d, d, &yv);
+                let yhy = linalg::dot(&yv, &hy);
+                let c = rho * rho * yhy + rho;
+                for i in 0..d {
+                    let row = &mut h[i * d..(i + 1) * d];
+                    let (si, hyi) = (s[i], hy[i]);
+                    for j in 0..d {
+                        row[j] += -rho * (si * hy[j] + hyi * s[j]) + c * si * s[j];
+                    }
+                }
+                for i in 0..d {
+                    for j in 0..i {
+                        let v = f64::midpoint(h[i * d + j], h[j * d + i]);
+                        h[i * d + j] = v;
+                        h[j * d + i] = v;
+                    }
+                }
+                true
+            }
+            Self::Compact(lbfgs) => lbfgs.push(s, yv),
+        }
+    }
+
+    fn offer_to(&self, st: &mut PathState<'_, '_>, x: &[f64], g: &[f64]) -> Option<f64> {
+        match self {
+            Self::Dense { d, h, .. } => {
+                let hg = linalg::matvec(h, *d, *d, g);
+                let mean: Vec<f64> = x.iter().zip(&hg).map(|(a, b)| a + b).collect();
+                let q = GaussianProposal::from_cov(mean, h).ok()?;
+                Some(st.offer(q))
+            }
+            Self::Compact(lbfgs) => {
+                let q = lbfgs.compact_gaussian(x, g)?;
+                Some(st.offer_compact(q))
+            }
+        }
+    }
+
+    fn fallback_proposal(&self, x: &[f64], g: &[f64]) -> Option<GaussianProposal> {
+        match self {
+            Self::Dense { d, h, .. } => {
+                let hg = linalg::matvec(h, *d, *d, g);
+                let mean: Vec<f64> = x.iter().zip(&hg).map(|(a, b)| a + b).collect();
+                GaussianProposal::from_cov(mean, h).ok()
+            }
+            Self::Compact(lbfgs) => lbfgs
+                .compact_gaussian(x, g)
+                .and_then(|c| c.to_dense_proposal().ok()),
+        }
+    }
+}
+
+/// Endpoint of one quasi-Newton segment.
 struct Segment {
     x: Vec<f64>,
     lp: f64,
     g: Vec<f64>,
-    h: Vec<f64>,
+    bfgs: BfgsEngine,
     iterations: usize,
 }
 
-/// One dense-BFGS ascent segment from `(x, lp, g)` with the ELBO stopping law; every
-/// iterate's local Gaussian is offered to `st`.
+/// One quasi-Newton ascent segment from `(x, lp, g)` with the ELBO stopping law: exact dense
+/// BFGS for `d <= 16` and compact `m = 8` L-BFGS (`O(m^2 d)`) for `d > 16`.
 fn segment(st: &mut PathState<'_, '_>, mut x: Vec<f64>, mut lp: f64, mut g: Vec<f64>) -> Segment {
     let d = st.d;
-    let mut h = vec![0.0; d * d];
     let gnorm = g
         .iter()
         .map(|v| v * v)
         .sum::<f64>()
         .sqrt()
         .max(f64::MIN_POSITIVE);
-    for i in 0..d {
-        h[i * d + i] = 1.0 / gnorm.max(1.0);
-    }
+    let mut bfgs = BfgsEngine::new(d, 1.0 / gnorm.max(1.0));
     let mut prev_best = f64::NEG_INFINITY;
     let mut iterations = 0;
     let mut n_pairs = 0usize;
@@ -403,8 +908,7 @@ fn segment(st: &mut PathState<'_, '_>, mut x: Vec<f64>, mut lp: f64, mut g: Vec<
         if !st.can_afford(1) {
             break;
         }
-        // Search direction (ascent on ln p).
-        let dir = linalg::matvec(&h, d, d, &g);
+        let dir = bfgs.apply(&g);
         let slope: f64 = dir.iter().zip(&g).map(|(a, b)| a * b).sum();
         if !(slope > 0.0) {
             break;
@@ -416,34 +920,23 @@ fn segment(st: &mut PathState<'_, '_>, mut x: Vec<f64>, mut lp: f64, mut g: Vec<
         let s_norm2: f64 = s.iter().map(|v| v * v).sum();
         // y = grad f(new) - grad f(old) with f = -ln p.
         let yv: Vec<f64> = g.iter().zip(&gn).map(|(a, b)| a - b).collect();
-        let sy: f64 = s.iter().zip(&yv).map(|(a, b)| a * b).sum();
-        if iterations == 1 && sy > 0.0 {
-            let yy: f64 = yv.iter().map(|v| v * v).sum();
-            for i in 0..d {
-                for j in 0..d {
-                    h[i * d + j] = if i == j { sy / yy } else { 0.0 };
-                }
-            }
-        }
-        if bfgs_update(&mut h, &s, &yv) {
+        if bfgs.push(s, yv, iterations == 1) {
             n_pairs += 1;
         }
         x = xn;
         lp = lpn;
         g = gn;
         evaluated_last = false;
-        // ELBO only after a real move, on the stride schedule (the dense Gaussian and its
-        // Cholesky are formed only here).
+        // ELBO only after a real move, on the stride schedule.
         if !(s_norm2 > 0.0) || (iterations - 1) % stride != 0 {
             continue;
         }
-        let Ok(q) = local_q(&x, &h, &g) else {
-            continue;
-        };
         if !st.can_afford(st.zs.len()) {
             break;
         }
-        let elbo = st.offer(q);
+        let Some(elbo) = bfgs.offer_to(st, &x, &g) else {
+            continue;
+        };
         evaluated_last = true;
         let gain = elbo - prev_best;
         let small = laws::pathfinder_should_stop(gain, d);
@@ -456,17 +949,14 @@ fn segment(st: &mut PathState<'_, '_>, mut x: Vec<f64>, mut lp: f64, mut g: Vec<
         prev_best = prev_best.max(elbo);
     }
     // The final iterate competes too when the stride skipped it.
-    if !evaluated_last
-        && st.can_afford(st.zs.len())
-        && let Ok(q) = local_q(&x, &h, &g)
-    {
-        st.offer(q);
+    if !evaluated_last && st.can_afford(st.zs.len()) {
+        let _ = bfgs.offer_to(st, &x, &g);
     }
     Segment {
         x,
         lp,
         g,
-        h,
+        bfgs,
         iterations,
     }
 }
@@ -501,58 +991,29 @@ fn armijo_step(
     None
 }
 
-/// Dense BFGS inverse-Hessian update with the secant pair `(s, y)` (`y` the gradient
-/// change of `f = -ln p`); skipped (returns `false`) without positive curvature.
-fn bfgs_update(h: &mut [f64], s: &[f64], yv: &[f64]) -> bool {
-    let d = s.len();
-    let s_norm2: f64 = s.iter().map(|v| v * v).sum();
-    let sy: f64 = s.iter().zip(yv).map(|(a, b)| a * b).sum();
-    if !(sy > f64::EPSILON * s_norm2.sqrt()) {
-        return false;
-    }
-    let rho = 1.0 / sy;
-    let hy = linalg::matvec(h, d, d, yv);
-    let yhy: f64 = yv.iter().zip(&hy).map(|(a, b)| a * b).sum();
-    let c = rho * rho * yhy + rho;
-    for i in 0..d {
-        let row = &mut h[i * d..(i + 1) * d];
-        let (si, hyi) = (s[i], hy[i]);
-        for j in 0..d {
-            row[j] += -rho * (si * hy[j] + hyi * s[j]) + c * si * s[j];
-        }
-    }
-    for i in 0..d {
-        for j in 0..i {
-            let v = f64::midpoint(h[i * d + j], h[j * d + i]);
-            h[i * d + j] = v;
-            h[j * d + i] = v;
-        }
-    }
-    true
-}
-
-/// Attractor polish: continue BFGS ascent from a segment endpoint **without** ELBO
-/// evaluations (the Pathfinder approximation is already chosen) until the quasi-Newton
-/// decrement `g^T H g` falls to `1` (at most half a nat of predicted further ascent, the
-/// unit of the saddle test in [`certify`]), the line search fails, or `cap` evaluations
-/// are spent. Identifies the local maximum (basin of attraction) the path was climbing
-/// to, so paths that stopped at different points of one curved basin certify the same
-/// attractor. The cap is the segment's own cost: identification spends at most what the
-/// approximation did.
+/// Attractor polish: continue cheap quasi-Newton ascent from a segment endpoint **without**
+/// ELBO evaluations until the quasi-Newton decrement `g^T H g` reaches `resolved = eps^(2/3)`,
+/// the line search stalls, or `cap` evaluations are spent. Tight polishing costs `1` gradient
+/// per step and brings the iterate directly into the quadratic basin so the subsequent
+/// `2 d`-gradient finite-difference Hessian certificate succeeds in a single shot.
 fn polish(st: &mut PathState<'_, '_>, seg: Segment, cap: usize) -> Segment {
     let Segment {
         mut x,
         mut lp,
         mut g,
-        mut h,
+        mut bfgs,
         mut iterations,
     } = seg;
-    let d = st.d;
+    let tol = if st.d <= 2 * MIN_CURVATURE_PAIRS {
+        1.0
+    } else {
+        f64::EPSILON.cbrt().powi(2)
+    };
     let stop_at = st.ev.n.saturating_add(cap);
     while st.ev.n < stop_at {
-        let dir = linalg::matvec(&h, d, d, &g);
+        let dir = bfgs.apply(&g);
         let slope: f64 = dir.iter().zip(&g).map(|(a, b)| a * b).sum();
-        if !(slope > 1.0) {
+        if !(slope > tol) {
             break;
         }
         let Some((xn, lpn, gn)) = armijo_step(st, &x, lp, &dir, slope) else {
@@ -560,7 +1021,7 @@ fn polish(st: &mut PathState<'_, '_>, seg: Segment, cap: usize) -> Segment {
         };
         let s: Vec<f64> = xn.iter().zip(&x).map(|(a, b)| a - b).collect();
         let yv: Vec<f64> = g.iter().zip(&gn).map(|(a, b)| a - b).collect();
-        bfgs_update(&mut h, &s, &yv);
+        bfgs.push(s, yv, false);
         (x, lp, g) = (xn, lpn, gn);
         iterations += 1;
     }
@@ -568,7 +1029,7 @@ fn polish(st: &mut PathState<'_, '_>, seg: Segment, cap: usize) -> Segment {
         x,
         lp,
         g,
-        h,
+        bfgs,
         iterations,
     }
 }
@@ -609,10 +1070,12 @@ fn fd_neg_hessian(ev: &mut Eval<'_>, x: &[f64]) -> Option<Vec<f64>> {
 
 /// Outcome of the endpoint curvature certificate.
 enum Certificate {
-    /// `-H` positive definite: the Laplace Gaussian at the Newton point, the Newton step
-    /// `(-H)^{-1} g` and the squared Newton decrement `g^T (-H)^{-1} g`.
+    /// `-H` positive definite: the Laplace Gaussian at the Newton point, optional Cholesky
+    /// factor `L_prec` of `-H` (for zero-Hessian chord-Newton refinement), the Newton step
+    /// `(-H)^{-1} g`, and the squared Newton decrement `g^T (-H)^{-1} g`.
     Maximum {
         laplace: GaussianProposal,
+        l_prec: Option<Vec<f64>>,
         step: Vec<f64>,
         decrement2: f64,
     },
@@ -625,13 +1088,12 @@ enum Certificate {
 
 /// Curvature certificate at a segment endpoint `x` with gradient `g` (`2 d` gradients).
 ///
-/// * `-H` positive definite: certified local maximum, Laplace candidate
-///   `N(x + (-H)^{-1} g, (-H)^{-1})` (the Newton point; `x` itself at a critical point).
-/// * Otherwise, if `x` is critical — Newton decrement `g^T |H|^{-1} g <= 1`, i.e. the
-///   quadratic model under the absolute curvature predicts at most half a nat of further
-///   ascent — the most negative eigen-direction is a saddle escape route; its step
-///   `1 / sqrt(|lambda_min|)` is where the quadratic model gains half a nat (the same
-///   unit), or `1 / sqrt(max |lambda|)` on an exactly flat direction.
+/// * Fast path: direct Cholesky on `-H`. If `-H = L_prec L_prec^T` succeeds, `-H` is positive
+///   definite without an eigendecomposition; the Newton step `(-H)^{-1} g` is solved via
+///   triangular solves and the covariance via `chol_inverse`.
+/// * Fallback (`sym_eig` ONLY when Cholesky fails): checks whether `x` is a critical saddle
+///   (`g^T |H|^{-1} g <= 1`) and returns the most negative eigen-direction as a saddle escape
+///   route.
 fn certify(st: &mut PathState<'_, '_>, x: &[f64], g: &[f64]) -> Certificate {
     let d = st.d;
     if d == 0 || !st.can_afford(2 * d) {
@@ -640,8 +1102,42 @@ fn certify(st: &mut PathState<'_, '_>, x: &[f64], g: &[f64]) -> Certificate {
     let Some(neg_h) = fd_neg_hessian(&mut st.ev, x) else {
         return Certificate::None;
     };
+    // Fast path: direct Cholesky avoids `sym_eig` + `eig_rebuild` whenever `-H` is strictly
+    // positive definite above the central-difference noise floor `eps^(2/3) * max_diag`.
+    let fd_floor = f64::EPSILON.cbrt().powi(2);
+    let max_diag = (0..d)
+        .map(|i| neg_h[i * d + i].abs())
+        .fold(0.0_f64, f64::max);
+    let mut l_prec = neg_h.clone();
+    if max_diag > 0.0
+        && linalg::cholesky(&mut l_prec, d).is_ok()
+        && (0..d).all(|i| {
+            let di = l_prec[i * d + i];
+            di * di > fd_floor * max_diag
+        })
+    {
+        let step = linalg::chol_solve(&l_prec, d, g);
+        let decrement2 = linalg::dot(&step, g);
+        if decrement2.is_finite() && decrement2 >= 0.0 {
+            let cov = linalg::chol_inverse(&l_prec, d);
+            let mean: Vec<f64> = x.iter().zip(&step).map(|(a, b)| a + b).collect();
+            if let Ok(laplace) = GaussianProposal::from_cov(mean, &cov) {
+                return Certificate::Maximum {
+                    laplace,
+                    l_prec: Some(l_prec),
+                    step,
+                    decrement2,
+                };
+            }
+        }
+    }
+    // Fallback: `-H` is not well-conditioned SPD (indefinite, saddle, or flat/singular).
     let (vals, vecs) = linalg::sym_eig(&neg_h, d);
     if vals.iter().any(|v| !v.is_finite()) {
+        return Certificate::None;
+    }
+    let l_abs = vals.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
+    if !(l_abs > 0.0) {
         return Certificate::None;
     }
     let (k_min, l_min) = vals
@@ -650,7 +1146,7 @@ fn certify(st: &mut PathState<'_, '_>, x: &[f64], g: &[f64]) -> Certificate {
         .enumerate()
         .min_by(|a, b| a.1.total_cmp(&b.1))
         .unwrap_or((0, 0.0));
-    if l_min > 0.0 {
+    if l_min > fd_floor * l_abs {
         let cov = linalg::eig_rebuild(&vals, &vecs, d, |l| 1.0 / l);
         let step = linalg::matvec(&cov, d, d, g);
         let decrement2 = linalg::dot(&step, g);
@@ -658,14 +1154,11 @@ fn certify(st: &mut PathState<'_, '_>, x: &[f64], g: &[f64]) -> Certificate {
         return GaussianProposal::from_cov(mean, &cov).map_or(Certificate::None, |laplace| {
             Certificate::Maximum {
                 laplace,
+                l_prec: None,
                 step,
                 decrement2,
             }
         });
-    }
-    let l_abs = vals.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
-    if !(l_abs > 0.0) {
-        return Certificate::None;
     }
     let column = |k: usize| (0..d).map(|i| vecs[i * d + k]).collect::<Vec<f64>>();
     let decrement2: f64 = (0..d)
@@ -674,14 +1167,14 @@ fn certify(st: &mut PathState<'_, '_>, x: &[f64], g: &[f64]) -> Certificate {
             if gv == 0.0 {
                 0.0
             } else {
-                gv * gv / vals[k].abs()
+                gv * gv / vals[k].abs().max(fd_floor * l_abs)
             }
         })
         .sum();
     if !(decrement2 <= 1.0) {
         return Certificate::None;
     }
-    let scale = if l_min < 0.0 {
+    let scale = if l_min < -fd_floor * l_abs {
         1.0 / (-l_min).sqrt()
     } else {
         1.0 / l_abs.sqrt()
@@ -783,22 +1276,19 @@ pub fn pathfinder_excluding(
         (lp, g) = ev.grad(&x);
         tries += 1;
     }
-    // Common random numbers for ELBO estimates: at least `d + 1` draws when affordable so
-    // the CRN sample spans all `d` directions; when `d + 1` would exceed `1 / MIN_CURVATURE_PAIRS`
-    // of the path's evaluation budget, cap at `(max_evals / MIN_CURVATURE_PAIRS).max(elbo_draws)`
-    // so BFGS still has budget to build curvature.
-    let m_draws = (d + 1)
-        .min((cfg.max_evals / MIN_CURVATURE_PAIRS).max(cfg.elbo_draws()))
-        .max(cfg.elbo_draws());
+    // Common random numbers for ELBO estimates: `cfg.elbo_draws()` (`d`-independent).
+    let m_draws = cfg.elbo_draws();
     let mut crn = sampling::stream(cfg.seed, PhaseDomain::Pilot, 0, StreamTag::Fit, 1);
     let zs: Vec<Vec<f64>> = (0..m_draws)
         .map(|_| sampling::std_normal_vec(&mut crn, d))
         .collect();
+    let mean_z_norm2 = zs.iter().map(|z| linalg::dot(z, z)).sum::<f64>() / zs.len().max(1) as f64;
     let mut st = PathState {
         ev,
         d,
         max_evals: cfg.max_evals,
         zs,
+        mean_z_norm2,
         y: vec![0.0; d],
         lz: vec![0.0; d],
         exclude,
@@ -809,28 +1299,46 @@ pub fn pathfinder_excluding(
     let mut iterations = 0;
     let mut escapes = 0;
     let mut laplace = None;
-    let mut last_h;
+    let mut last_bfgs;
     'paths: loop {
         let spent_before = st.ev.n;
         let seg = segment(&mut st, x, lp, g);
         let seg_cost = st.ev.n - spent_before;
-        let seg = polish(&mut st, seg, seg_cost);
+        // Polish tightly with cheap quasi-Newton steps (1 grad/step) while reserving `2 d`
+        // evaluations for the 1-shot finite-difference Hessian certificate when affordable.
+        // Easy targets exit immediately once `slope <= resolved`; curved ridges (e.g. sharp
+        // bananas) get enough 1-grad steps to reach the mode so 1-shot certify succeeds.
+        let rem_after_seg = st.max_evals.saturating_sub(st.ev.n);
+        let cert_reserve = if rem_after_seg > 2 * d { 2 * d } else { 0 };
+        let polish_cap = if d <= 2 * MIN_CURVATURE_PAIRS {
+            seg_cost
+        } else {
+            seg_cost
+                .max(16 * MIN_CURVATURE_PAIRS)
+                .min(rem_after_seg - cert_reserve)
+        };
+        let seg = polish(&mut st, seg, polish_cap);
         iterations += seg.iterations;
         (x, lp, g) = (seg.x, seg.lp, seg.g);
-        last_h = seg.h;
-        // Certified Newton refinement: while `-H` is positive definite (the local model is
-        // concave) damped Newton steps climb to the critical point (quadratic
-        // convergence; each strictly increases ln p, so it ends within the budget). The
-        // maximum is certified once the squared Newton decrement reaches the relative
-        // accuracy `eps^(2/3)` of the central-difference Hessian (the Newton point is not
-        // resolved beyond it), or when the step stalls in rounding within half a nat
-        // (decrement `<= 1`) of it: paths climbing one maximum then certify the same
-        // Laplace Gaussian however far apart they stopped.
+        last_bfgs = seg.bfgs;
+        // One-shot curvature certificate: because L-BFGS already polished tightly into the
+        // mode, direct Cholesky on `-H` certifies the local maximum in a single FD Hessian.
+        // If `decrement2 > resolved`, take the damped Newton step and up to 4 zero-Hessian
+        // chord-Newton steps reusing the Cholesky factor `l_prec`; fall back to a second
+        // FD Hessian at most once if `decrement2 > 1.0`.
         let resolved = f64::EPSILON.cbrt().powi(2);
+        let max_cert_shots = if d <= 2 * MIN_CURVATURE_PAIRS {
+            usize::MAX
+        } else {
+            2
+        };
+        let mut cert_shots = 0usize;
         loop {
+            cert_shots += 1;
             match certify(&mut st, &x, &g) {
                 Certificate::Maximum {
-                    laplace: q,
+                    laplace: mut q,
+                    l_prec,
                     step,
                     decrement2,
                 } => {
@@ -840,9 +1348,36 @@ pub fn pathfinder_excluding(
                         {
                             (x, lp, g) = (xn, lpn, gn);
                             iterations += 1;
-                            continue;
+                            if d > 2 * MIN_CURVATURE_PAIRS
+                                && decrement2 <= 1.0
+                                && let Some(ref lp_chol) = l_prec
+                            {
+                                let mut s_cur = linalg::chol_solve(lp_chol, d, &g);
+                                let mut dec2 = linalg::dot(&s_cur, &g);
+                                for _ in 0..4 {
+                                    if !(dec2 > resolved && dec2.is_finite()) {
+                                        break;
+                                    }
+                                    let Some((x2, lp2, g2)) =
+                                        armijo_step(&mut st, &x, lp, &s_cur, dec2)
+                                    else {
+                                        break;
+                                    };
+                                    (x, lp, g) = (x2, lp2, g2);
+                                    iterations += 1;
+                                    s_cur = linalg::chol_solve(lp_chol, d, &g);
+                                    dec2 = linalg::dot(&s_cur, &g);
+                                }
+                                q.mean.clone_from(&x);
+                                critical = dec2 <= 1.0;
+                            } else if cert_shots < max_cert_shots {
+                                continue;
+                            } else {
+                                critical = decrement2 <= 1.0;
+                            }
+                        } else {
+                            critical = decrement2 <= 1.0;
                         }
-                        critical = decrement2 <= 1.0;
                     }
                     if st.can_afford(st.zs.len()) {
                         st.offer(q.clone());
@@ -864,12 +1399,18 @@ pub fn pathfinder_excluding(
             }
         }
     }
-    let (elbo, q) = if let Some(b) = st.best_novel.take().or_else(|| st.best.take()) {
+    let (elbo, q) = if let Some(b) = st.best_novel.take() {
         b
+    } else if let Some((e, cand)) = st.best.take() {
+        let q = cand
+            .into_dense()
+            .unwrap_or_else(|_| GaussianProposal::isotropic(x.clone(), 1.0));
+        (e, q)
     } else {
         // Fall back to the local Gaussian at the last iterate.
-        let q = local_q(&x, &last_h, &g)
-            .unwrap_or_else(|_| GaussianProposal::isotropic(x.clone(), 1.0));
+        let q = last_bfgs
+            .fallback_proposal(&x, &g)
+            .unwrap_or_else(|| GaussianProposal::isotropic(x.clone(), 1.0));
         let e = if st.can_afford(st.zs.len()) {
             st.elbo(&q)
         } else {
@@ -1939,5 +2480,100 @@ mod tests {
             "expected strictly lower empirical second moment: {new_obj} vs {old_obj}"
         );
         assert_eq!(refined.defensive_weight(), q0.defensive_weight());
+    }
+
+    /// Verify the compact L-BFGS factor matches the exact two-loop L-BFGS inverse Hessian
+    /// column-by-column to `< 1e-11`, and that zero-solve `PathState::elbo` matches direct
+    /// `q.log_prob(&y)` to `< 1e-13`.
+    #[test]
+    fn compact_lbfgs_and_zero_solve_elbo_match_reference() {
+        use super::{Eval, LbfgsHistory, PathState};
+        use crate::linalg;
+        use crate::target::{FnTarget, Target};
+
+        // 1. Build a non-trivial 12D L-BFGS history with 8 secant pairs (including 2k > d!).
+        let d = 12;
+        let mut r = sampling::stream(314, PhaseDomain::Pilot, 0, StreamTag::Fit, 0);
+        let mut lbfgs = LbfgsHistory::new(d, 0.7);
+        for _ in 0..8 {
+            let s = sampling::std_normal_vec(&mut r, d);
+            // SPD map y = A s with distinct eigenvalues so s^T y > 0.
+            let y: Vec<f64> = s
+                .iter()
+                .enumerate()
+                .map(|(i, &v)| (1.0 + 0.5 * i as f64) * v)
+                .collect();
+            assert!(lbfgs.push(s, y));
+        }
+        let x: Vec<f64> = (0..d).map(|i| 0.1 * i as f64).collect();
+        let g: Vec<f64> = (0..d).map(|i| -0.2 * (i as f64 + 1.0)).collect();
+        let compact = lbfgs.compact_gaussian(&x, &g).expect("compact factor");
+        let dense = compact.to_dense_proposal().expect("dense materialization");
+        let cov = dense.cov();
+        // Compare each column of `cov` against exact two-loop `H_k e_j`.
+        for j in 0..d {
+            let mut ej = vec![0.0; d];
+            ej[j] = 1.0;
+            let col = lbfgs.apply(&ej);
+            for i in 0..d {
+                let diff = (cov[i * d + j] - col[i]).abs();
+                assert!(
+                    diff < 1e-11,
+                    "L-BFGS compact cov mismatch at ({i},{j}): {} vs {} (diff={diff})",
+                    cov[i * d + j],
+                    col[i]
+                );
+            }
+        }
+        assert!(
+            (compact.log_det_half - dense.log_det_half()).abs() < 1e-11,
+            "log_det_half mismatch: {} vs {}",
+            compact.log_det_half,
+            dense.log_det_half()
+        );
+
+        // 2. Zero-solve `PathState::elbo(&dense)` matches explicit `lp - dense.log_prob(&y)` to < 1e-13.
+        let target = FnTarget::new(
+            d,
+            |v: &[f64]| -0.5 * linalg::dot(v, v),
+            |v: &[f64], gr: &mut [f64]| {
+                for (o, &vi) in gr.iter_mut().zip(v) {
+                    *o = -vi;
+                }
+                -0.5 * linalg::dot(v, v)
+            },
+        );
+        let zs: Vec<Vec<f64>> = (0..12)
+            .map(|_| sampling::std_normal_vec(&mut r, d))
+            .collect();
+        let mean_z_norm2 = zs.iter().map(|z| linalg::dot(z, z)).sum::<f64>() / zs.len() as f64;
+        let mut explicit_acc = 0.0;
+        for z in &zs {
+            let y = dense.unwhiten(z);
+            let lp = target.log_density(&y);
+            explicit_acc += lp - dense.log_prob(&y);
+        }
+        let explicit_elbo = explicit_acc / zs.len() as f64;
+        let mut st = PathState {
+            ev: Eval {
+                target: &target,
+                n: 0,
+            },
+            d,
+            max_evals: 1000,
+            zs,
+            mean_z_norm2,
+            y: vec![0.0; d],
+            lz: vec![0.0; d],
+            exclude: &[],
+            alpha: 0.05,
+            best: None,
+            best_novel: None,
+        };
+        let zero_solve_elbo = st.elbo(&dense);
+        assert!(
+            (zero_solve_elbo - explicit_elbo).abs() < 1e-13,
+            "zero-solve ELBO parity failed: {zero_solve_elbo} vs {explicit_elbo}"
+        );
     }
 }
