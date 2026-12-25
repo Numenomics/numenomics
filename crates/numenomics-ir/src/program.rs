@@ -241,7 +241,7 @@ fn next_program_id() -> u64 {
 pub(crate) struct ProgramScratch {
     pub(crate) vals: Vec<f64>,
     pub(crate) adj: Vec<f64>,
-    aux: Vec<f64>,
+    pub(crate) aux: Vec<f64>,
     pub(crate) ta: Vec<f64>,
     pub(crate) tb: Vec<f64>,
     /// Identifier of the [`Program`] whose constants are currently loaded in `vals`.
@@ -272,6 +272,16 @@ impl Program {
     /// Number of input slots expected by this program.
     pub(crate) const fn n_slots(&self) -> usize {
         self.n_slots
+    }
+
+    /// Total value buffer length needed by this program.
+    pub(crate) const fn n_vals(&self) -> usize {
+        self.n_vals
+    }
+
+    /// Auxiliary forward-to-reverse buffer length needed by this program.
+    pub(crate) const fn n_aux(&self) -> usize {
+        self.n_aux
     }
 
     /// Scalar operations per evaluation.

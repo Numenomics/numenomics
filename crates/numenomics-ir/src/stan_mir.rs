@@ -40,7 +40,7 @@ use crate::graph::{
 };
 use crate::schema::{SupportConstraint, VarType};
 use crate::wiener::Boundary;
-use density::Curved;
+use density::{CondEval, Curved};
 
 // =======================================================================================
 // S-expressions
@@ -1129,7 +1129,7 @@ pub(crate) fn lift_density_peeled(
         .lift_density_peeled(expected_peel)
 }
 
-const WHITELIST: [&str; 25] = [
+const WHITELIST: [&str; 28] = [
     "bernoulli",
     "normal",
     "std_normal",
@@ -1138,6 +1138,9 @@ const WHITELIST: [&str; 25] = [
     "bernoulli_logit",
     "poisson",
     "poisson_log",
+    "poisson_log_glm",
+    "neg_binomial_2_log",
+    "neg_binomial_2_log_glm",
     "gamma",
     "beta",
     "ordered_logistic",
@@ -2652,10 +2655,21 @@ impl Exec {
 
     fn exec_block(&mut self, stmts: &Sexp) -> IrResult<()> {
         self.scopes.push(BTreeMap::new());
+        let list = stmts.list().unwrap_or(&[]);
         let mut r = Ok(());
-        for s in stmts.list().unwrap_or(&[]) {
+        for (idx, s) in list.iter().enumerate() {
             if self.return_val.is_some() {
                 break;
+            }
+            if self.in_user_fn && self.density.is_some() && s.head() == Some("IfElse") {
+                match self.try_exec_dynamic_if(s, &list[idx + 1..]) {
+                    Ok(Some(())) => break,
+                    Ok(None) => continue,
+                    Err(e) => {
+                        r = Err(e);
+                        break;
+                    }
+                }
             }
             r = self.exec(s);
             if r.is_err() {
@@ -2991,14 +3005,17 @@ impl Exec {
                 Ok(t)
             }
             Some("TernaryIf") => {
-                let c = self.eval(l.get(1).ok_or_else(|| unsupported("TernaryIf"))?)?;
-                let c = c
-                    .as_const()
-                    .map_err(|_| unsupported("parameter-dependent ternary"))?;
-                self.eval(
-                    l.get(if c.abs() > 0.0 { 2 } else { 3 })
-                        .ok_or_else(|| unsupported("TernaryIf"))?,
-                )
+                let cond = l.get(1).ok_or_else(|| unsupported("TernaryIf"))?;
+                let then_e = l.get(2).ok_or_else(|| unsupported("TernaryIf"))?;
+                let else_e = l.get(3).ok_or_else(|| unsupported("TernaryIf"))?;
+                match self.eval_cond(cond)? {
+                    CondEval::Static(take_then) => {
+                        self.eval(if take_then { then_e } else { else_e })
+                    }
+                    CondEval::Dynamic(cmp, lhs, rhs) => {
+                        self.density_ternary(cmp, lhs, rhs, then_e, else_e)
+                    }
+                }
             }
             Some("EAnd" | "EOr") => {
                 let a = self
@@ -3220,9 +3237,19 @@ impl Exec {
         let saved_ret = self.return_val.take();
         let saved_unrolling = self.unrolling.take();
         let mut result = Ok(());
-        for stmt in &uf.body {
+        for (idx, stmt) in uf.body.iter().enumerate() {
             if self.return_val.is_some() {
                 break;
+            }
+            if self.density.is_some() && stmt.head() == Some("IfElse") {
+                match self.try_exec_dynamic_if(stmt, &uf.body[idx + 1..]) {
+                    Ok(Some(())) => break,
+                    Ok(None) => continue,
+                    Err(e) => {
+                        result = Err(e);
+                        break;
+                    }
+                }
             }
             result = self.exec(stmt);
             if result.is_err() {
@@ -3557,6 +3584,18 @@ impl Exec {
             need(4)?;
             return self.bernoulli_logit_glm(vals, index);
         }
+        if d == "poisson_log_glm" {
+            need(4)?;
+            return self.poisson_log_glm(vals, index);
+        }
+        if d == "neg_binomial_2_log" {
+            need(3)?;
+            return self.neg_binomial_2_log(vals, index);
+        }
+        if d == "neg_binomial_2_log_glm" {
+            need(5)?;
+            return self.neg_binomial_2_log_glm(vals, index);
+        }
         let arity = match d {
             "normal" | "gamma" | "beta" | "cauchy" | "lognormal" | "inv_gamma" => 3,
             "std_normal" => 1,
@@ -3644,7 +3683,9 @@ impl Exec {
                 sigma.numel()
             )));
         }
-        if let (Ok(ys), Ok(xs), true) = (y.consts(), x.consts(), k > 0) {
+        if let (Ok(ys), Ok(xs), true) = (y.consts(), x.consts(), k > 0)
+            && !(self.density_only && sigma.numel() > 1)
+        {
             let mut design = vec![0.0; n * k];
             for r in 0..n {
                 for j in 0..k {
@@ -3683,13 +3724,11 @@ impl Exec {
             )?;
             return Ok(());
         }
-        let specs = (0..n)
-            .map(|r| {
-                (
-                    FactorKind::Normal,
-                    vec![bcast(y, r), glm_eta(x, n, alpha, beta, r), bcast(sigma, r)],
-                )
-            })
+        let etas = self.glm_etas(x, n, alpha, beta)?;
+        let specs = etas
+            .into_iter()
+            .enumerate()
+            .map(|(r, eta)| (FactorKind::Normal, vec![bcast(y, r), eta, bcast(sigma, r)]))
             .collect();
         self.add_all("normal_id_glm", index, specs)
     }
@@ -3759,14 +3798,15 @@ impl Exec {
     }
 
     /// `y ~ bernoulli_logit_glm(x, alpha, beta)`: one [`FactorKind::BernoulliLogit`] per row
-    /// with the white-box linear predictor `alpha_i + x_i . beta`.
+    /// with the linear predictor `alpha_i + (X beta)_i` (via `ConstMatMul` in density mode).
     fn bernoulli_logit_glm(&mut self, vals: &[Tensor], index: usize) -> IrResult<()> {
         let (y, x, alpha, beta) = (&vals[0], &vals[1], &vals[2], &vals[3]);
         let (n, k) = glm_shape(x)?;
         glm_check("bernoulli_logit_glm", n, k, y, alpha, beta)?;
         let ys = y.consts()?;
+        let etas = self.glm_etas(x, n, alpha, beta)?;
         let mut specs = Vec::with_capacity(n);
-        for r in 0..n {
+        for (r, eta) in etas.into_iter().enumerate() {
             let yr = ys[if ys.len() == 1 { 0 } else { r }];
             let success = (yr - 1.0).abs() == 0.0;
             if !(success || yr == 0.0) {
@@ -3774,12 +3814,80 @@ impl Exec {
                     "bernoulli_logit_glm outcome {yr} outside {{0, 1}}"
                 )));
             }
-            specs.push((
-                FactorKind::BernoulliLogit { y: success },
-                vec![glm_eta(x, n, alpha, beta, r)],
-            ));
+            specs.push((FactorKind::BernoulliLogit { y: success }, vec![eta]));
         }
         self.add_all("bernoulli_logit_glm", index, specs)
+    }
+
+    /// `y ~ poisson_log_glm(x, alpha, beta)`: one [`FactorKind::Poisson`] per row with
+    /// log-rate `alpha_i + (X beta)_i` (via `ConstMatMul` in density mode).
+    fn poisson_log_glm(&mut self, vals: &[Tensor], index: usize) -> IrResult<()> {
+        let (y, x, alpha, beta) = (&vals[0], &vals[1], &vals[2], &vals[3]);
+        let (n, k) = glm_shape(x)?;
+        glm_check("poisson_log_glm", n, k, y, alpha, beta)?;
+        let ys = y.consts()?;
+        let etas = self.glm_etas(x, n, alpha, beta)?;
+        let mut specs = Vec::with_capacity(n);
+        for (r, eta) in etas.into_iter().enumerate() {
+            let yr = ys[if ys.len() == 1 { 0 } else { r }];
+            if yr < 0.0 || yr.fract().abs() > 0.0 {
+                return Err(IrError::Data(format!("poisson_log_glm count {yr}")));
+            }
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let k_cnt = yr as u64;
+            specs.push((FactorKind::Poisson { k: k_cnt }, vec![eta.exp()]));
+        }
+        self.add_all("poisson_log_glm", index, specs)
+    }
+
+    /// `y ~ neg_binomial_2_log(eta, phi)`: stable log-space negative binomial likelihood.
+    fn neg_binomial_2_log(&mut self, vals: &[Tensor], index: usize) -> IrResult<()> {
+        let (y, eta, phi) = (&vals[0], &vals[1], &vals[2]);
+        let ys = y.consts()?;
+        let n = ys.len().max(eta.numel()).max(phi.numel());
+        if (ys.len() != 1 && ys.len() != n)
+            || (eta.numel() != 1 && eta.numel() != n)
+            || (phi.numel() != 1 && phi.numel() != n)
+        {
+            return Err(IrError::Data(format!(
+                "neg_binomial_2_log: mismatched argument sizes vs {n}"
+            )));
+        }
+        let mut specs = Vec::with_capacity(n);
+        for r in 0..n {
+            let yr = ys[if ys.len() == 1 { 0 } else { r }];
+            if yr < 0.0 || yr.fract().abs() > 0.0 {
+                return Err(IrError::Data(format!("neg_binomial_2_log count {yr}")));
+            }
+            let term = neg_binomial_2_log_term(yr, bcast(eta, r), bcast(phi, r));
+            specs.push((FactorKind::Expression, vec![term]));
+        }
+        self.add_all("neg_binomial_2_log", index, specs)
+    }
+
+    /// `y ~ neg_binomial_2_log_glm(x, alpha, beta, phi)`: negative binomial GLM via `glm_etas`.
+    fn neg_binomial_2_log_glm(&mut self, vals: &[Tensor], index: usize) -> IrResult<()> {
+        let (y, x, alpha, beta, phi) = (&vals[0], &vals[1], &vals[2], &vals[3], &vals[4]);
+        let (n, k) = glm_shape(x)?;
+        glm_check("neg_binomial_2_log_glm", n, k, y, alpha, beta)?;
+        if phi.numel() != 1 && phi.numel() != n {
+            return Err(IrError::Data(format!(
+                "neg_binomial_2_log_glm: phi size {} vs {n}",
+                phi.numel()
+            )));
+        }
+        let ys = y.consts()?;
+        let etas = self.glm_etas(x, n, alpha, beta)?;
+        let mut specs = Vec::with_capacity(n);
+        for (r, eta) in etas.into_iter().enumerate() {
+            let yr = ys[if ys.len() == 1 { 0 } else { r }];
+            if yr < 0.0 || yr.fract().abs() > 0.0 {
+                return Err(IrError::Data(format!("neg_binomial_2_log_glm count {yr}")));
+            }
+            let term = neg_binomial_2_log_term(yr, eta, bcast(phi, r));
+            specs.push((FactorKind::Expression, vec![term]));
+        }
+        self.add_all("neg_binomial_2_log_glm", index, specs)
     }
 
     /// One opaque leaf per element of a vectorized statement whose arguments are white-box
@@ -3946,6 +4054,23 @@ fn log_add_exp(a: Expr, b: Expr) -> Expr {
     a.log_add_exp(b)
 }
 
+/// Stable log-PMF of `neg_binomial_2_log(y | eta, phi)` for integer count `y >= 0`:
+/// `lgamma(y + phi) - lgamma(phi) - lgamma(y + 1) + y * eta + phi * ln(phi) - (y + phi) * log_add_exp(eta, ln(phi))`.
+fn neg_binomial_2_log_term(y: f64, eta: Expr, phi: Expr) -> Expr {
+    let c = Expr::c;
+    let lg = |e: Expr| e.apply(UnOp::Lgamma);
+    let log_phi = phi.clone().ln();
+    let lse = log_add_exp(eta.clone(), log_phi.clone());
+    let y_plus_phi = c(y) + phi.clone();
+    let base =
+        phi.clone() * log_phi - y_plus_phi.clone() * lse - c(crate::special::lgamma(y + 1.0));
+    if y == 0.0 {
+        base
+    } else {
+        lg(y_plus_phi) - lg(phi) + c(y) * eta + base
+    }
+}
+
 /// Expression-valued (summed, vectorized) log-density for use inside other expressions
 /// (`log_mix(theta, normal_lpdf(..), ..)`, `log_sum_exp`, user arithmetic on densities).
 /// Normalizing constants are always kept (`_lupdf` equals `_lpdf`, as for `~` statements).
@@ -3956,7 +4081,8 @@ fn lpdf_expr(name: &str, v: &[Tensor]) -> Option<IrResult<Tensor>> {
     let arity = match base {
         "std_normal" => 1,
         "exponential" | "bernoulli_logit" | "poisson_log" => 2,
-        "normal" | "cauchy" | "lognormal" | "gamma" | "inv_gamma" | "beta" => 3,
+        "normal" | "cauchy" | "lognormal" | "gamma" | "inv_gamma" | "beta"
+        | "neg_binomial_2_log" => 3,
         "student_t" => 4,
         _ => return None,
     };
@@ -4020,6 +4146,20 @@ fn lpdf_sum(name: &str, base: &str, arity: usize, v: &[Tensor]) -> IrResult<Tens
                     + lg(a(1) + a(2))
                     - lg(a(1))
                     - lg(a(2))
+            }
+            "neg_binomial_2_log" => {
+                let (y, eta, phi) = (a(0), a(1), a(2));
+                if let Some(yv) = y.as_const() {
+                    neg_binomial_2_log_term(yv, eta, phi)
+                } else {
+                    let log_phi = phi.clone().ln();
+                    let lse = log_add_exp(eta.clone(), log_phi.clone());
+                    let y_plus_phi = y.clone() + phi.clone();
+                    lg(y_plus_phi.clone()) - lg(phi.clone()) - lg(y.clone() + c(1.0))
+                        + y * eta
+                        + phi * log_phi
+                        - y_plus_phi * lse
+                }
             }
             // student_t(x | nu, mu, sigma)
             _ => {
@@ -4613,10 +4753,7 @@ fn stanlib(name: &str, v: &[Tensor]) -> IrResult<Tensor> {
         "logit" => Ok(arg(0)?.map(&|e| e.clone().ln() - (-e).apply(UnOp::Ln1p))),
         "erf" => un(UnOp::Erf),
         "lgamma" => un(UnOp::Lgamma),
-        "Phi" => Ok(arg(0)?.map(&|e| {
-            Expr::c(0.5)
-                * (Expr::c(1.0) + (e * Expr::c(core::f64::consts::FRAC_1_SQRT_2)).apply(UnOp::Erf))
-        })),
+        "Phi" => Ok(arg(0)?.map(&|e| e.normal_lcdf().exp())),
         "fma" => {
             let ab = zip(arg(0)?, arg(1)?, &mul_e, false)?;
             zip(&ab, arg(2)?, &|x, y| x + y, false)
@@ -4641,6 +4778,65 @@ fn stanlib(name: &str, v: &[Tensor]) -> IrResult<Tensor> {
             &|a, b| Expr::c(0.5) * (a.clone() + b.clone() + (a - b).apply(UnOp::Abs)),
             false,
         ),
+        "hypot" => {
+            let (a, b) = (arg(0)?, arg(1)?);
+            if a.consts().is_ok() && b.consts().is_ok() {
+                zip(
+                    a,
+                    b,
+                    &|x, y| {
+                        Expr::c(
+                            x.as_const()
+                                .unwrap_or(f64::NAN)
+                                .hypot(y.as_const().unwrap_or(f64::NAN)),
+                        )
+                    },
+                    false,
+                )
+            } else {
+                Err(unsupported("function `hypot`"))
+            }
+        }
+        "softmax" | "log_softmax" => {
+            let x = arg(0)?;
+            if x.numel() == 0 {
+                return Err(unsupported(format!("{name} of an empty container")));
+            }
+            let lse = x
+                .data
+                .iter()
+                .cloned()
+                .reduce(log_add_exp)
+                .expect("non-empty");
+            let data = x
+                .data
+                .iter()
+                .map(|xi| {
+                    let d = xi.clone() - lse.clone();
+                    if name == "softmax" { d.exp() } else { d }
+                })
+                .collect();
+            Ok(Tensor::vector(Kind::Vector, data, false))
+        }
+        "quad_form" | "quad_form_sym" => {
+            let (a, b) = (arg(0)?, arg(1)?);
+            if a.kind != Kind::Matrix || a.shape[0] != a.shape[1] {
+                return Err(unsupported(format!("{name} requires a square matrix")));
+            }
+            let ab = matmul(a, b)?;
+            match b.kind {
+                Kind::Vector if b.numel() == a.shape[0] => {
+                    let dot =
+                        sum_e((0..b.numel()).map(|i| mul_e(b.data[i].clone(), ab.data[i].clone())));
+                    Ok(Tensor::scalar(dot, false))
+                }
+                Kind::Matrix if b.shape[0] == a.shape[0] => {
+                    let bt = transpose(b)?;
+                    matmul(&bt, &ab)
+                }
+                _ => Err(unsupported(format!("{name} shape mismatch"))),
+            }
+        }
         "abs" | "fabs" => un(UnOp::Abs),
         "sum" => {
             let t = arg(0)?;
@@ -4704,17 +4900,43 @@ fn stanlib(name: &str, v: &[Tensor]) -> IrResult<Tensor> {
             Ok(Tensor::scalar(product, t.int))
         }
         "min" | "max" => {
-            let vals: Vec<f64> = if v.len() == 1 {
-                arg(0)?.consts()?
+            let all_const = if v.len() == 1 {
+                arg(0)?.consts().ok()
             } else {
-                vec![arg(0)?.as_const()?, arg(1)?.as_const()?]
+                arg(0)?
+                    .as_const()
+                    .ok()
+                    .zip(arg(1)?.as_const().ok())
+                    .map(|(a, b)| vec![a, b])
             };
-            let r = if name == "min" {
-                vals.iter().copied().fold(f64::INFINITY, f64::min)
+            if let Some(vals) = all_const {
+                let r = if name == "min" {
+                    vals.iter().copied().fold(f64::INFINITY, f64::min)
+                } else {
+                    vals.iter().copied().fold(f64::NEG_INFINITY, f64::max)
+                };
+                Ok(Tensor::scalar(Expr::Const(r), v.iter().all(|t| t.int)))
             } else {
-                vals.iter().copied().fold(f64::NEG_INFINITY, f64::max)
-            };
-            Ok(Tensor::scalar(Expr::Const(r), v.iter().all(|t| t.int)))
+                let items: Vec<Expr> = if v.len() == 1 {
+                    arg(0)?.data.clone()
+                } else if v.len() == 2 && arg(0)?.is_scalar() && arg(1)?.is_scalar() {
+                    vec![arg(0)?.data[0].clone(), arg(1)?.data[0].clone()]
+                } else {
+                    return Err(unsupported(format!("{name} signature")));
+                };
+                let combine = |a: Expr, b: Expr| {
+                    if name == "min" {
+                        Expr::c(0.5) * (a.clone() + b.clone() - (a - b).apply(UnOp::Abs))
+                    } else {
+                        Expr::c(0.5) * (a.clone() + b.clone() + (a - b).apply(UnOp::Abs))
+                    }
+                };
+                let val = items
+                    .into_iter()
+                    .reduce(combine)
+                    .ok_or_else(|| unsupported(format!("{name} of an empty container")))?;
+                Ok(Tensor::scalar(val, false))
+            }
         }
         "to_vector" | "to_row_vector" | "to_array_1d" => {
             let t = arg(0)?;
