@@ -27,6 +27,7 @@ use numenomics_core::oracle::{
 };
 use numenomics_ir::graph::FactorGraph;
 use numenomics_ir::schema::VarType;
+use numenomics_ir::{CompiledDensity, DensityScratch};
 
 /// Log-density target on unconstrained coordinates.
 pub trait Target: Send + Sync {
@@ -328,10 +329,46 @@ where
     }
 }
 
-/// [`FactorGraph`]-backed target (exact forward-mode gradients from the IR).
+thread_local! {
+    static GRAPH_TARGET_SCRATCH: RefCell<DensityScratch> = RefCell::default();
+}
+
+#[inline]
+fn with_graph_scratch<R>(f: impl FnOnce(&mut DensityScratch) -> R) -> R {
+    let mut f = Some(f);
+    if let Ok(r) = GRAPH_TARGET_SCRATCH.try_with(|cell| {
+        let f = f.take().expect("closure invoked once");
+        if let Ok(mut guard) = cell.try_borrow_mut() {
+            f(&mut guard)
+        } else {
+            let mut local = DensityScratch::default();
+            f(&mut local)
+        }
+    }) {
+        return r;
+    }
+    let mut local = DensityScratch::default();
+    (f.expect("closure not invoked"))(&mut local)
+}
+
+fn compile_continuous(graph: &FactorGraph) -> Option<Arc<CompiledDensity>> {
+    if graph.n_discrete() > 0 {
+        return None;
+    }
+    CompiledDensity::compile(graph).ok().map(Arc::new)
+}
+
+/// [`FactorGraph`]-backed target.
+///
+/// Purely continuous graphs supported by [`CompiledDensity`] are compiled once on construction
+/// so concurrent [`Target::log_density`] and [`Target::log_density_grad`] calls run batched
+/// SIMD reverse-mode / QR-reduced evaluations using per-thread [`DensityScratch`] buffers
+/// (with re-entrant local fallback). Discrete graphs, uncovered factor kinds, and non-finite /
+/// out-of-support cold-path evaluations fall back identically to [`FactorGraph`].
 #[derive(Clone, Debug)]
 pub struct GraphTarget {
     graph: Arc<FactorGraph>,
+    compiled: Option<Arc<CompiledDensity>>,
     disc: Vec<i64>,
 }
 
@@ -340,12 +377,20 @@ impl GraphTarget {
     /// their support for the [`Target`] view (use [`MixedTarget`] to sample them).
     pub fn new(graph: Arc<FactorGraph>) -> Self {
         let disc = default_discrete(&graph);
-        Self { graph, disc }
+        let compiled = compile_continuous(&graph);
+        Self {
+            graph,
+            compiled,
+            disc,
+        }
     }
 
     /// Hold the discrete variables at `disc`.
     #[must_use]
     pub fn with_discrete(mut self, disc: Vec<i64>) -> Self {
+        if !disc.is_empty() || self.graph.n_discrete() > 0 {
+            self.compiled = None;
+        }
         self.disc = disc;
         self
     }
@@ -358,6 +403,12 @@ impl GraphTarget {
     /// Shared graph handle.
     pub fn graph_arc(&self) -> Arc<FactorGraph> {
         Arc::clone(&self.graph)
+    }
+
+    /// Whether continuous evaluations use the compiled [`CompiledDensity`] fast path.
+    #[must_use]
+    pub fn is_compiled(&self) -> bool {
+        self.compiled.is_some()
     }
 }
 
@@ -386,9 +437,26 @@ impl Target for GraphTarget {
         self.graph.dim()
     }
     fn log_density(&self, x: &[f64]) -> f64 {
+        if let Some(compiled) = &self.compiled
+            && x.len() == compiled.dim()
+        {
+            let lp = with_graph_scratch(|scratch| compiled.log_density(x, scratch));
+            if lp.is_finite() {
+                return lp;
+            }
+        }
         sanitize(&self.graph.eval_log_density_mixed(x, &self.disc))
     }
     fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
+        if let Some(compiled) = &self.compiled
+            && x.len() == compiled.dim()
+            && grad.len() == compiled.dim()
+        {
+            let lp = with_graph_scratch(|scratch| compiled.log_density_grad(x, grad, scratch));
+            if lp.is_finite() {
+                return lp;
+            }
+        }
         let v = sanitize(&self.graph.eval_log_density_grad_mixed(x, &self.disc, grad));
         if v.is_finite() && grad.iter().any(|g| !g.is_finite()) {
             return f64::NEG_INFINITY;
@@ -967,5 +1035,36 @@ impl Target for TransformedTarget<'_> {
 
     fn param_names(&self) -> Vec<String> {
         self.inner.param_names()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use numenomics_ir::graph::{Expr, FactorKind};
+
+    #[test]
+    fn graph_target_reentrant_scratch_never_panics() {
+        let mut g = FactorGraph::new();
+        let x = g.add_block("x", VarType::Continuous, &[2], false).unwrap();
+        let args = [g.var(x, 0), g.var(x, 1), Expr::c(1.5)];
+        g.add_factor("n", FactorKind::Normal, &args).unwrap();
+        let target = GraphTarget::new(Arc::new(g));
+        assert!(target.is_compiled());
+
+        let pt = [0.4, -0.7];
+        let mut want_grad = [0.0; 2];
+        let want_lp = target.log_density_grad(&pt, &mut want_grad);
+
+        // Hold a mutable borrow of GRAPH_TARGET_SCRATCH and invoke GraphTarget re-entrantly.
+        with_graph_scratch(|_held| {
+            let re_lp = target.log_density(&pt);
+            assert_eq!(re_lp.to_bits(), want_lp.to_bits());
+            let mut re_grad = [0.0; 2];
+            let re_lp_g = target.log_density_grad(&pt, &mut re_grad);
+            assert_eq!(re_lp_g.to_bits(), want_lp.to_bits());
+            assert_eq!(re_grad[0].to_bits(), want_grad[0].to_bits());
+            assert_eq!(re_grad[1].to_bits(), want_grad[1].to_bits());
+        });
     }
 }
