@@ -1052,11 +1052,28 @@ impl CondGaussianTransport {
         &self.diagnostics
     }
 
-    /// `t_tilde = B_t tanh(t / B_t)` and `dt_tilde / dt = sech^2(t / B_t)`.
+    /// Smooth `C^2` flat-top saturation map `t -> (t_tilde, dt_tilde / dt)` bounded strictly by
+    /// `|t_tilde| < B_t` while remaining the exact identity `t_tilde = t` on `|t| <= 0.75 B_t`.
+    ///
+    /// Using bare `B_t tanh(t / B_t)` introduces cubic distortion `t^3 / (3 B_t^2)` even at
+    /// moderate `t` (e.g. when warmup anchors `x_0` in a funnel neck so the opposite tail sits at
+    /// `|t| ~ 0.5 B_t`), re-creating an artificial funnel across all `d - 1` child coordinates.
+    /// Matching `t` identically on `[-0.75 B_t, +0.75 B_t]` and joining
+    /// `sign(t) * (0.75 B_t + 0.25 B_t * tanh((|t| - 0.75 B_t) / (0.25 B_t)))` preserves `C^2`
+    /// continuity (`t_tilde'' = 0` at `|t| = 0.75 B_t`), keeps `|2 k t_tilde| < 26 ln 2`, and
+    /// eliminates all typical-set distortion.
     #[inline]
     fn smooth_t(&self, t: f64) -> (f64, f64) {
-        let th = (t / self.bound_t).tanh();
-        (self.bound_t * th, 1.0 - th * th)
+        let lin = 0.75 * self.bound_t;
+        let abs_t = t.abs();
+        if abs_t <= lin {
+            (t, 1.0)
+        } else {
+            let wing = self.bound_t - lin;
+            let th = ((abs_t - lin) / wing).tanh();
+            let mag = lin + wing * th;
+            (mag.copysign(t), 1.0 - th * th)
+        }
     }
 
     /// Stable evaluation of `p_j(t)`, `log p_j(t)`, `m_j(t)`, and exact derivatives w.r.t. `t`.
@@ -2084,5 +2101,125 @@ mod tests {
             opt.is_none(),
             "low-contrast BLR-like model should not deploy: {diag:?}"
         );
+    }
+
+    #[test]
+    fn neck_anchored_funnel_stays_exact_in_opposite_tail_and_smooth_t_is_c2() {
+        // Warmup draws anchored deep in the funnel neck (v in [-9, -5], x0[0] ~ -7).
+        // Exploring the opposite wide tail v = +5 requires t = v - x0[0] ~ +12, which must
+        // remain free of tanh-saturation distortion so the flattened target stays exact N(0, I).
+        let d = 70_usize;
+        let eval_funnel = |x: &[f64]| -> (f64, Vec<f64>) {
+            let v = x[0];
+            let inv_var = (-v).exp();
+            let mut g = vec![0.0_f64; d];
+            let mut sum_sq = 0.0_f64;
+            for j in 1..d {
+                sum_sq += x[j] * x[j];
+                g[j] = -x[j] * inv_var;
+            }
+            let m = (d - 1) as f64;
+            let lp = -0.5 * (v * v) / 9.0 - 0.5 * m * v - 0.5 * sum_sq * inv_var;
+            g[0] = -v / 9.0 - 0.5 * m + 0.5 * sum_sq * inv_var;
+            (lp, g)
+        };
+        let mut rng = Substream::new(707, PhaseDomain::Pilot, 0, 0);
+        let warmup: Vec<Vec<f64>> = (0..120)
+            .map(|_| {
+                let v = -9.0 + 4.0 * rng.uniform_f64();
+                let s = (0.5 * v).exp();
+                let mut x = vec![0.0_f64; d];
+                x[0] = v;
+                for xj in &mut x[1..] {
+                    *xj = s * rng.normal_f64();
+                }
+                x
+            })
+            .collect();
+
+        let (opt, diag) =
+            CondGaussianTransport::discover_and_fit(&warmup, &mut |x| Some(eval_funnel(x)));
+        let transport = opt.unwrap_or_else(|| panic!("neck-anchored funnel rejected: {diag:?}"));
+        let bt = transport.bound_t();
+
+        // Check exact identity on |t| <= 0.75 * B_t, C^2 continuity across the junction, and
+        // strict bound |t_tilde| <= B_t in the extreme tails.
+        let lin = 0.75 * bt;
+        for &t in &[-lin, -0.5 * bt, 0.0, 0.5 * bt, lin] {
+            let (tt, dtt) = transport.smooth_t(t);
+            assert_eq!(tt, t);
+            assert_eq!(dtt, 1.0);
+        }
+        let eps = 1e-6 * bt;
+        let (tt_l, dtt_l) = transport.smooth_t(lin - eps);
+        let (tt_r, dtt_r) = transport.smooth_t(lin + eps);
+        assert!((tt_r - tt_l - 2.0 * eps).abs() < 1e-10 * bt);
+        assert!((dtt_l - 1.0).abs() < 1e-12);
+        assert!((dtt_r - 1.0).abs() < 1e-9);
+        // Second derivative d(dtt)/dt vanishes at the junction (`C^2` join).
+        let d2_right = (dtt_r - 1.0) / eps;
+        assert!(
+            d2_right.abs() < 1e-4,
+            "expected C^2 join, got d2={d2_right}"
+        );
+        for &t_ext in &[-100.0 * bt, 100.0 * bt] {
+            let (tt, dtt) = transport.smooth_t(t_ext);
+            assert!(tt.is_finite() && tt.abs() <= bt);
+            assert!(dtt.is_finite() && (0.0..=1.0).contains(&dtt));
+        }
+
+        // At v = +5.0 (t = v - x0[0] ~ +12.0), the flattened target must still be exact
+        // N(0, 9) x N(0, I_{d-1}) with zero conditional variance inflation or driver coupling.
+        let v_wide = 5.0_f64;
+        let s_wide = (0.5 * v_wide).exp();
+        let mut x_wide = vec![0.0_f64; d];
+        x_wide[0] = v_wide;
+        for xj in &mut x_wide[1..] {
+            *xj = s_wide * rng.normal_f64();
+        }
+        let u_wide = transport.inverse(&x_wide);
+        assert!(
+            u_wide[0].abs() > 10.0 && u_wide[0].abs() < lin,
+            "expected off-center wide-tail t in (10, {lin:.2}), got {:.2}",
+            u_wide[0]
+        );
+        let (_, gx_wide) = eval_funnel(&x_wide);
+        let grad_u = transport.log_density_grad_pullback(&u_wide, &gx_wide);
+        assert!(
+            (grad_u[0] - (-v_wide / 9.0)).abs() < 1e-7,
+            "driver gradient distorted at v={v_wide}: got {}, expected {}",
+            grad_u[0],
+            -v_wide / 9.0
+        );
+        for j in 1..d {
+            assert!(
+                (grad_u[j] - (-u_wide[j])).abs() < 1e-7 * (1.0 + u_wide[j].abs()),
+                "child j={j} distorted at v={v_wide}: got {}, expected {}",
+                grad_u[j],
+                -u_wide[j]
+            );
+        }
+
+        // Verify exact VJP pullback across the smooth_t junction and saturation shoulder.
+        for frac in [-1.5, -0.9, -0.76, -0.75, -0.74, 0.74, 0.75, 0.76, 0.9, 1.5] {
+            let mut u = normals(&mut rng, d);
+            u[0] = frac * bt;
+            let (x, _) = transport.forward(&u);
+            let (_, gx) = eval_funnel(&x);
+            let gu = transport.log_density_grad_pullback(&u, &gx);
+            let h = 1e-6 * (1.0 + u[0].abs());
+            let mut up = u.clone();
+            let mut um = u.clone();
+            up[0] += h;
+            um[0] -= h;
+            let (xp, ldp) = transport.forward(&up);
+            let (xm, ldm) = transport.forward(&um);
+            let num = ((eval_funnel(&xp).0 + ldp) - (eval_funnel(&xm).0 + ldm)) / (2.0 * h);
+            assert!(
+                (gu[0] - num).abs() < 1e-4 * (1.0 + num.abs()),
+                "VJP across smooth_t at frac={frac}: {} vs {num}",
+                gu[0]
+            );
+        }
     }
 }
