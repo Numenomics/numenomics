@@ -7,6 +7,7 @@
 pub mod cert;
 pub mod dense;
 pub mod golden;
+pub mod hmm;
 pub mod oracle;
 pub mod plan;
 pub mod result;

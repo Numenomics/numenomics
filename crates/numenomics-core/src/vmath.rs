@@ -27,7 +27,7 @@ pub(crate) fn madd<const FMA: bool>(a: f64, b: f64, c: f64) -> f64 {
 }
 
 #[inline(always)]
-fn exp_one<const FMA: bool>(x: f64) -> f64 {
+pub(crate) fn exp_one<const FMA: bool>(x: f64) -> f64 {
     let shifted = madd::<FMA>(x, core::f64::consts::LOG2_E, ROUND_MAGIC);
     let k = shifted - ROUND_MAGIC;
     let hi = madd::<FMA>(-k, LN2_HI, x);
@@ -73,7 +73,7 @@ fn ln_reduced<const FMA: bool>(k: f64, f: f64) -> f64 {
 }
 
 #[inline(always)]
-fn ln_one<const FMA: bool>(x: f64) -> f64 {
+pub(crate) fn ln_one<const FMA: bool>(x: f64) -> f64 {
     const TWO_54: f64 = 18_014_398_509_481_984.0;
     let subnormal = x < f64::MIN_POSITIVE;
     let y = if subnormal { x * TWO_54 } else { x };
@@ -100,7 +100,7 @@ fn ln_loop<const FMA: bool>(x: &[f64], out: &mut [f64]) {
 }
 
 #[inline(always)]
-fn exp_loop<const FMA: bool>(x: &[f64], out: &mut [f64]) {
+pub(crate) fn exp_loop<const FMA: bool>(x: &[f64], out: &mut [f64]) {
     for (o, &xi) in out.iter_mut().zip(x) {
         *o = exp_one::<FMA>(xi);
     }

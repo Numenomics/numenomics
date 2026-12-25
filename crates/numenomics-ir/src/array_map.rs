@@ -8,6 +8,7 @@
 use core::cell::RefCell;
 
 use numenomics_core::dense::{gemm_add, symmetric_eigen, transpose};
+use numenomics_core::hmm::Bundle;
 use numenomics_core::{simd, vmath};
 
 use crate::ode::Rk45;
@@ -194,6 +195,8 @@ pub(crate) enum ArrayMap {
     LogSumExpRows { rows: usize, cols: usize },
     /// `c_i + sum_j k_ij x[a_ij]` for many rows of a few terms.
     SparseRows(Box<SparseRows>),
+    /// Log-likelihoods of a [`Bundle`] of hidden Markov chains.
+    Hmm(Bundle),
     /// States at the output times, by time, of an initial value problem.
     Rk45(Box<Rk45>),
 }
@@ -213,6 +216,7 @@ impl ArrayMap {
             Self::Recurrence { n } => *n + 2,
             Self::LogSumExpRows { rows, cols } => *rows * *cols,
             Self::SparseRows(rows) => rows.n_in(),
+            Self::Hmm(chains) => chains.n_in(),
             Self::Rk45(ode) => ode.n_in(),
         }
     }
@@ -229,6 +233,7 @@ impl ArrayMap {
             Self::ConstMatMul { m, c } => m.rows * *c,
             Self::LogSumExpRows { rows, .. } => *rows,
             Self::SparseRows(rows) => rows.n_out(),
+            Self::Hmm(chains) => chains.lanes(),
             Self::Rk45(ode) => ode.n_out(),
         }
     }
@@ -256,6 +261,7 @@ impl ArrayMap {
             #[cfg(not(feature = "faer"))]
             Self::MatMul { r, k, c, .. } => (*r + *c) * *k,
             Self::LogSumExpRows { rows, cols } if *cols >= 2 => *rows * *cols,
+            Self::Hmm(chains) => chains.n_work(),
             Self::Rk45(ode) => ode.n_work(),
             _ => 0,
         }
@@ -357,6 +363,10 @@ impl ArrayMap {
             }
             Self::SparseRows(rows) => {
                 rows.forward(x, out);
+                true
+            }
+            Self::Hmm(chains) => {
+                chains.forward(x, out, work);
                 true
             }
             Self::Rk45(ode) => ode.solve(x, out, work),
@@ -474,6 +484,7 @@ impl ArrayMap {
                 log_sum_exp_rows_vjp(*rows, *cols, work, g_out, g_in);
             }
             Self::SparseRows(rows) => rows.vjp(g_out, g_in),
+            Self::Hmm(chains) => chains.vjp(x, work, g_out, g_in),
             Self::Rk45(ode) => ode.vjp(work, g_out, g_in),
         }
     }
