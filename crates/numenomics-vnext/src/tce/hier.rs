@@ -578,22 +578,24 @@ impl FunnelTransform {
     }
 }
 
+std::thread_local! {
+    /// Per-thread scratch pool for [`FunnelTarget`]: zero cross-thread lock contention and
+    /// re-entrant-safe when one `FunnelTarget` wraps another.
+    static FUNNEL_SCRATCH_POOL: core::cell::RefCell<Vec<(Vec<f64>, Vec<f64>)>> =
+        const { core::cell::RefCell::new(Vec::new()) };
+}
+
 /// A [`Target`] wrapped by an exact [`FunnelTransform`] $x = T(z)$.
 #[derive(Debug)]
 pub struct FunnelTarget<'a, T: Target + ?Sized> {
     inner: &'a T,
     transform: FunnelTransform,
-    pool: std::sync::Mutex<Vec<(Vec<f64>, Vec<f64>)>>,
 }
 
 impl<'a, T: Target + ?Sized> FunnelTarget<'a, T> {
     /// Wrap `inner` with `transform`.
     pub fn new(inner: &'a T, transform: FunnelTransform) -> Self {
-        Self {
-            inner,
-            transform,
-            pool: std::sync::Mutex::new(Vec::new()),
-        }
+        Self { inner, transform }
     }
 
     /// Access the underlying transform.
@@ -601,12 +603,9 @@ impl<'a, T: Target + ?Sized> FunnelTarget<'a, T> {
         &self.transform
     }
 
-    fn with_scratch<R>(&self, d: usize, f: impl FnOnce(&mut [f64], &mut [f64]) -> R) -> R {
-        let (mut x, mut gx) = self
-            .pool
-            .lock()
-            .ok()
-            .and_then(|mut p| p.pop())
+    fn with_scratch<R>(d: usize, f: impl FnOnce(&mut [f64], &mut [f64]) -> R) -> R {
+        let (mut x, mut gx) = FUNNEL_SCRATCH_POOL
+            .with(|pool| pool.borrow_mut().pop())
             .unwrap_or_else(|| (vec![0.0_f64; d], vec![0.0_f64; d]));
         if x.len() != d {
             x.resize(d, 0.0);
@@ -615,9 +614,12 @@ impl<'a, T: Target + ?Sized> FunnelTarget<'a, T> {
             gx.resize(d, 0.0);
         }
         let r = f(&mut x, &mut gx);
-        if let Ok(mut p) = self.pool.lock() {
-            p.push((x, gx));
-        }
+        FUNNEL_SCRATCH_POOL.with(|pool| {
+            let mut p = pool.borrow_mut();
+            if p.len() < 8 {
+                p.push((x, gx));
+            }
+        });
         r
     }
 }
@@ -628,7 +630,7 @@ impl<T: Target + ?Sized> Target for FunnelTarget<'_, T> {
     }
 
     fn log_density(&self, z: &[f64]) -> f64 {
-        self.with_scratch(z.len(), |x, _| {
+        Self::with_scratch(z.len(), |x, _| {
             let log_det = self.transform.forward(z, x);
             if !log_det.is_finite() {
                 return f64::NEG_INFINITY;
@@ -643,7 +645,7 @@ impl<T: Target + ?Sized> Target for FunnelTarget<'_, T> {
     }
 
     fn log_density_grad(&self, z: &[f64], grad: &mut [f64]) -> f64 {
-        self.with_scratch(z.len(), |x, gx| {
+        Self::with_scratch(z.len(), |x, gx| {
             let log_det = self.transform.forward(z, x);
             if !log_det.is_finite() {
                 grad.fill(0.0);

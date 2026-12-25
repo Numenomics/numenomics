@@ -15,7 +15,17 @@
 //! frozen production pass replays ladder, surrogates and step sizes with fresh randomness,
 //! so the evidence estimate is unbiased.
 
+use core::cell::RefCell;
+
+use faer::dyn_stack::{MemBuffer, MemStack};
+use faer::linalg::cholesky::llt::factor::{
+    LltRegularization, cholesky_in_place, cholesky_in_place_scratch,
+};
+use faer::linalg::cholesky::llt::solve::{solve_in_place, solve_in_place_scratch};
+use faer::linalg::matmul::matmul as faer_matmul;
+use faer::{Accum, Mat, MatRef, Par, Spec};
 use numenomics_core::rng::PhaseDomain;
+use numenomics_core::simd;
 
 use crate::linalg;
 use crate::num::{cess_fraction, logsumexp, normalize_log_weights};
@@ -39,52 +49,151 @@ pub struct QuadSurrogate {
     pub h: Vec<f64>,
 }
 
+std::thread_local! {
+    /// Per-thread scratch for [`QuadSurrogate`] evaluation inside [`SurPot::eval`].
+    static SUR_HX: RefCell<Vec<f64>> = const { RefCell::new(Vec::new()) };
+}
+
 impl QuadSurrogate {
-    fn eval(&self, x: &[f64], grad: &mut [f64]) -> f64 {
+    /// Evaluate `a_hat(x)` and accumulate `beta * grad a_hat(x)` into `grad` (zero alloc).
+    fn eval_add(&self, x: &[f64], beta: f64, grad: &mut [f64]) -> f64 {
         let d = x.len();
-        let hx = linalg::matvec(&self.h, d, d, x);
-        for i in 0..d {
-            grad[i] = self.g[i] + hx[i];
-        }
-        self.c
-            + self.g.iter().zip(x).map(|(a, b)| a * b).sum::<f64>()
-            + 0.5 * x.iter().zip(&hx).map(|(a, b)| a * b).sum::<f64>()
+        SUR_HX.with_borrow_mut(|hx| {
+            hx.resize(d, 0.0);
+            simd::gemv_row_major(&self.h, d, d, x, hx);
+            for i in 0..d {
+                grad[i] += beta * (self.g[i] + hx[i]);
+            }
+            self.c + simd::dot(&self.g, x) + 0.5 * simd::dot(x, hx)
+        })
     }
 
-    /// Weighted least-squares fit of `aux` on quadratic features.
+    /// Evaluate `a_hat(x)` without computing a gradient (zero alloc).
+    fn eval_value(&self, x: &[f64]) -> f64 {
+        let d = x.len();
+        SUR_HX.with_borrow_mut(|hx| {
+            hx.resize(d, 0.0);
+            simd::gemv_row_major(&self.h, d, d, x, hx);
+            self.c + simd::dot(&self.g, x) + 0.5 * simd::dot(x, hx)
+        })
+    }
+
+    /// Weighted least-squares fit of `aux` on quadratic features using `faer` `Par::Seq`
+    /// BLAS-3 Gram assembly `F^T F` and LLT solve (with symmetric pseudoinverse fallback).
     pub fn fit(xs: &[&[f64]], aux: &[f64], w: &[f64]) -> Option<Self> {
         let d = xs.first()?.len();
         let pairs: Vec<(usize, usize)> = (0..d).flat_map(|a| (a..d).map(move |b| (a, b))).collect();
         let np = 1 + d + pairs.len();
-        let mut xtx = vec![0.0; np * np];
-        let mut xty = vec![0.0; np];
-        let mut n_eff = 0usize;
-        for ((x, &y), &wi) in xs.iter().zip(aux).zip(w) {
-            if !(y.is_finite() && wi > 0.0) {
-                continue;
-            }
-            n_eff += 1;
-            let mut f = Vec::with_capacity(np);
-            f.push(1.0);
-            f.extend_from_slice(x);
-            for &(a, b) in &pairs {
-                f.push(if a == b {
-                    0.5 * x[a] * x[a]
-                } else {
-                    x[a] * x[b]
-                });
-            }
-            for u in 0..np {
-                xty[u] += wi * f[u] * y;
-                for v in 0..np {
-                    xtx[u * np + v] += wi * f[u] * f[v];
-                }
-            }
-        }
+
+        let valid: Vec<usize> = aux
+            .iter()
+            .zip(w)
+            .enumerate()
+            .filter_map(|(i, (&y, &wi))| (y.is_finite() && wi > 0.0).then_some(i))
+            .collect();
+        let n_eff = valid.len();
         if n_eff <= np {
             return None;
         }
-        let sol = linalg::spd_solve_or_pinv(&xtx, np, &xty);
+
+        // Build row-major weighted design matrix F (n_eff x np) with rows sqrt(w_k) * f(x_k)
+        // and RHS xty = F^T (sqrt(w) * y) in one cache-friendly pass.
+        let mut feat = vec![0.0_f64; n_eff * np];
+        let mut xty = vec![0.0_f64; np];
+        for (row_idx, &src) in valid.iter().enumerate() {
+            let x = xs[src];
+            let wi = w[src];
+            let sw = wi.sqrt();
+            let wy = sw * aux[src];
+            let row = &mut feat[row_idx * np..(row_idx + 1) * np];
+            row[0] = sw;
+            for j in 0..d {
+                row[1 + j] = sw * x[j];
+            }
+            for (c, &(a, b)) in pairs.iter().enumerate() {
+                row[1 + d + c] = if a == b {
+                    0.5 * sw * x[a] * x[a]
+                } else {
+                    sw * x[a] * x[b]
+                };
+            }
+            simd::axpy(&mut xty, wy, row);
+        }
+
+        // Gram matrix X^T W X = F^T F via faer Par::Seq GEMM into column-major Mat.
+        let f_ref = MatRef::from_row_major_slice(&feat, n_eff, np);
+        let mut gram = Mat::<f64>::zeros(np, np);
+        faer_matmul(
+            gram.as_mut(),
+            Accum::Replace,
+            f_ref.transpose(),
+            f_ref,
+            1.0,
+            Par::Seq,
+        );
+
+        let mut max_diag = 0.0_f64;
+        for i in 0..np {
+            max_diag = max_diag.max(gram[(i, i)].abs());
+        }
+        let pivot_floor = ((np as f64) * f64::EPSILON * max_diag).sqrt();
+
+        // Try faer Par::Seq LLT Cholesky solve; fall back to symmetric pinv if singular or
+        // numerically rank-deficient.
+        let sol = {
+            let mut llt_mat = gram.clone();
+            let mut factor_mem = MemBuffer::new(cholesky_in_place_scratch::<f64>(
+                np,
+                Par::Seq,
+                Spec::default(),
+            ));
+            let llt_ok = cholesky_in_place(
+                llt_mat.as_mut(),
+                LltRegularization::default(),
+                Par::Seq,
+                MemStack::new(&mut factor_mem),
+                Spec::default(),
+            )
+            .is_ok()
+                && (0..np).all(|i| {
+                    let diag = llt_mat[(i, i)];
+                    diag.is_finite() && diag > pivot_floor
+                });
+
+            if llt_ok {
+                let mut rhs = Mat::<f64>::from_fn(np, 1, |i, _| xty[i]);
+                let mut solve_mem = MemBuffer::new(solve_in_place_scratch::<f64>(np, 1, Par::Seq));
+                solve_in_place(
+                    llt_mat.as_ref(),
+                    rhs.as_mut(),
+                    Par::Seq,
+                    MemStack::new(&mut solve_mem),
+                );
+                let s: Vec<f64> = (0..np).map(|i| rhs[(i, 0)]).collect();
+                if s.iter().all(|v| v.is_finite()) {
+                    s
+                } else {
+                    let mut xtx = vec![0.0_f64; np * np];
+                    for i in 0..np {
+                        for j in 0..np {
+                            xtx[i * np + j] = gram[(i, j)];
+                        }
+                    }
+                    let pinv = linalg::sym_pinv(&xtx, np);
+                    linalg::matvec(&pinv, np, np, &xty)
+                }
+            } else {
+                let mut xtx = vec![0.0_f64; np * np];
+                for i in 0..np {
+                    for j in 0..np {
+                        xtx[i * np + j] = gram[(i, j)];
+                    }
+                }
+                let pinv = linalg::sym_pinv(&xtx, np);
+                linalg::matvec(&pinv, np, np, &xty)
+            }
+        };
+
         if sol.iter().any(|v| !v.is_finite()) {
             return None;
         }
@@ -129,11 +238,7 @@ impl Potential for SurPot<'_> {
     fn eval(&self, x: &[f64], grad: &mut [f64]) -> (f64, f64) {
         let lq = self.q0.log_prob_grad(x, grad);
         if let Some(s) = self.s {
-            let mut gs = vec![0.0; x.len()];
-            let a = s.eval(x, &mut gs);
-            for (g, v) in grad.iter_mut().zip(&gs) {
-                *g += self.beta * v;
-            }
+            let a = s.eval_add(x, self.beta, grad);
             (lq + self.beta * a, 0.0)
         } else {
             (lq, 0.0)
@@ -271,10 +376,6 @@ pub fn surrogate_smc_pass(
             s: sp.surrogate.as_ref(),
             beta: new_beta,
         };
-        let s_log = |x: &[f64]| {
-            let mut g = vec![0.0; x.len()];
-            pot.eval(x, &mut g).0
-        };
         let p_steps = settings.steps_per_lane;
         let lanes: Vec<(Vec<SurParticle>, f64, f64)> = par_map(settings.lanes, |m| {
             let mut rng = sampling::stream(
@@ -305,8 +406,11 @@ pub fn surrogate_smc_pass(
                     acc1 += o.accept_prob / inner_steps.max(1) as f64;
                     sp_pt = o.next;
                 }
-                let s1 = s_log(&sp_pt.x);
                 let lq1 = q0.log_prob(&sp_pt.x);
+                let s1 = lq1
+                    + sp.surrogate
+                        .as_ref()
+                        .map_or(0.0, |s| new_beta * s.eval_value(&sp_pt.x));
                 let lp1 = tgt.log_density(&sp_pt.x);
                 let aux1 = lp1 - lq1;
                 let lpi0 = cur.lq + new_beta * cur.aux;
@@ -366,19 +470,17 @@ pub fn surrogate_smc(
     islands: usize,
 ) -> (f64, Vec<SurrogateRun>) {
     let (frozen, _) = surrogate_smc_pass(target, q0, settings, inner_steps, None, 0);
-    let runs: Vec<SurrogateRun> = (0..islands.max(1))
-        .map(|i| {
-            surrogate_smc_pass(
-                target,
-                q0,
-                settings,
-                inner_steps,
-                Some(&frozen),
-                i as u64 + 1,
-            )
-            .1
-        })
-        .collect();
+    let runs: Vec<SurrogateRun> = par_map(islands.max(1), |i| {
+        surrogate_smc_pass(
+            target,
+            q0,
+            settings,
+            inner_steps,
+            Some(&frozen),
+            i as u64 + 1,
+        )
+        .1
+    });
     let lz: Vec<f64> = runs.iter().map(|r| r.log_z).collect();
     (logsumexp(&lz) - (lz.len() as f64).ln(), runs)
 }

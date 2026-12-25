@@ -31,6 +31,17 @@
 //! than one nat reduced the effective sample size per gradient of that coordinate by 30%. Later
 //! fits only replace a transport that has passed, and need not pass again.
 
+use core::cell::RefCell;
+
+use faer::dyn_stack::{MemBuffer, MemStack};
+use faer::linalg::lu::partial_pivoting::factor::{lu_in_place, lu_in_place_scratch};
+use faer::linalg::lu::partial_pivoting::solve::{
+    solve_in_place as lu_solve_in_place, solve_in_place_scratch as lu_solve_in_place_scratch,
+};
+use faer::linalg::matmul::matmul as faer_matmul;
+use faer::linalg::triangular_solve::solve_lower_triangular_in_place;
+use faer::{Accum, Mat, MatMut, MatRef, Par, Spec};
+use numenomics_core::rng::{PhaseDomain, Substream};
 use numenomics_core::simd;
 use numenomics_kernels::child_funnels::{
     v06_child_funnels_admit, v06_child_funnels_worthwhile, v06_probe_evals,
@@ -85,6 +96,8 @@ pub struct ChildFunnels {
     offset: Vec<f64>,
     /// `dim x dim`. Row `k` is the direction in `x` of coordinate `k` of `(s, t)`.
     directions: Vec<f64>,
+    /// Cached transpose of `directions` (`dim x dim`, row-major) for single-GEMV `forward_into`.
+    directions_t: Vec<f64>,
     /// `dim x dim`. Row `k` is the covector that reads coordinate `k` off `x - offset`.
     covectors: Vec<f64>,
     floor: Vec<f64>,
@@ -120,6 +133,12 @@ fn log_scale(floor: f64, u: f64) -> (f64, f64) {
     let share = 1.0 / (1.0 + (floor - u).exp());
     let log_sum = floor.max(u) + (-(floor - u).abs()).exp().ln_1p();
     (-0.5 * log_sum, share)
+}
+
+std::thread_local! {
+    /// Per-thread scratch vector for zero-alloc [`ChildFunnels::forward_into`] and
+    /// [`ChildFunnels::pullback_grad_into`].
+    static CF_SCRATCH: RefCell<Vec<f64>> = const { RefCell::new(Vec::new()) };
 }
 
 impl ChildFunnels {
@@ -172,18 +191,22 @@ impl ChildFunnels {
     /// `x = T(u)`; returns `ln|det DT(u)|` up to a constant.
     pub fn forward_into(&self, u: &[f64], x: &mut [f64]) -> f64 {
         let (d, p) = (self.dim, self.n_children);
+        let q = d - p;
         let (y, t) = u.split_at(p);
-        let mut log_det = 0.0;
-        x.copy_from_slice(&self.offset);
-        for j in 0..p {
-            let (phi, _) = self.log_scale(j, t);
-            log_det += phi;
-            simd::axpy(x, phi.exp() * y[j], &self.directions[j * d..(j + 1) * d]);
-        }
-        for (k, &tk) in t.iter().enumerate() {
-            simd::axpy(x, tk, &self.directions[(p + k) * d..(p + k + 1) * d]);
-        }
-        log_det
+        CF_SCRATCH.with_borrow_mut(|s| {
+            s.resize(d, 0.0);
+            simd::gemv_row_major(&self.slopes[..p * q], p, q, t, &mut s[..p]);
+            let mut log_det = 0.0;
+            for j in 0..p {
+                let (phi, _) = log_scale(self.floor[j], self.intercept[j] + s[j]);
+                log_det += phi;
+                s[j] = phi.exp() * y[j];
+            }
+            s[p..d].copy_from_slice(t);
+            simd::gemv_row_major(&self.directions_t, d, d, &s[..d], x);
+            simd::axpy(x, 1.0, &self.offset);
+            log_det
+        })
     }
 
     /// `u = T⁻¹(x)`.
@@ -202,14 +225,20 @@ impl ChildFunnels {
     /// Gradient of `lp(T(u)) + ln|det DT(u)|` in `u`, given the gradient of `lp` at `T(u)`.
     pub fn pullback_grad_into(&self, u: &[f64], grad_x: &[f64], grad_u: &mut [f64]) {
         let (d, p) = (self.dim, self.n_children);
+        let q = d - p;
         let (y, t) = u.split_at(p);
         simd::gemv_row_major(&self.directions, d, d, grad_x, grad_u);
         let (gy, gt) = grad_u.split_at_mut(p);
-        for j in 0..p {
-            let (phi, share) = self.log_scale(j, t);
-            gy[j] *= phi.exp();
-            simd::axpy(gt, -0.5 * share * (gy[j] * y[j] + 1.0), self.slope(j));
-        }
+        CF_SCRATCH.with_borrow_mut(|buf| {
+            buf.resize(p, 0.0);
+            simd::gemv_row_major(&self.slopes[..p * q], p, q, t, &mut buf[..p]);
+            for j in 0..p {
+                let (phi, share) = log_scale(self.floor[j], self.intercept[j] + buf[j]);
+                gy[j] *= phi.exp();
+                buf[j] = -0.5 * share * (gy[j] * y[j] + 1.0);
+            }
+            simd::gemv_t_accum_strided(&self.slopes[..p * q], p, q, q, &buf[..p], gt);
+        });
     }
 
     fn slope(&self, j: usize) -> &[f64] {
@@ -668,39 +697,126 @@ impl<'a> Search<'a> {
             }
             (matmul_t(g, &driver_dir, p, d, q), c)
         });
+        // Assemble normal = T_all^T T_all + DUAL_RIDGE * I and rhs = C_all^T T_all via faer Par::Seq.
+        let total_rows = n * p;
+        let mut t_all = vec![0.0; total_rows * q];
+        let mut c_all = vec![0.0; total_rows * p];
+        for (i, (t, c)) in along.iter().enumerate() {
+            t_all[i * p * q..(i + 1) * p * q].copy_from_slice(t);
+            c_all[i * p * p..(i + 1) * p * p].copy_from_slice(c);
+        }
         let mut normal = vec![0.0; q * q];
         let mut rhs = vec![0.0; p * q];
-        for (t, c) in &along {
-            for j in 0..p {
-                let row = &t[j * q..(j + 1) * q];
-                for (a, &v) in row.iter().enumerate() {
-                    simd::axpy(&mut normal[a * q..(a + 1) * q], v, row);
-                }
-                for k in 0..p {
-                    simd::axpy(&mut rhs[k * q..(k + 1) * q], c[j * p + k], row);
-                }
-            }
+        if total_rows > 0 && q > 0 {
+            let t_ref = MatRef::from_row_major_slice(&t_all, total_rows, q);
+            let c_ref = MatRef::from_row_major_slice(&c_all, total_rows, p);
+            faer_matmul(
+                MatMut::from_row_major_slice_mut(&mut normal, q, q),
+                Accum::Replace,
+                t_ref.transpose(),
+                t_ref,
+                1.0,
+                Par::Seq,
+            );
+            faer_matmul(
+                MatMut::from_row_major_slice_mut(&mut rhs, p, q),
+                Accum::Replace,
+                c_ref.transpose(),
+                t_ref,
+                1.0,
+                Par::Seq,
+            );
         }
         for a in 0..q {
             normal[a * q + a] += DUAL_RIDGE;
         }
-        let shares: Option<Vec<Vec<f64>>> = par_map(p, |k| {
-            // Its own precision shows the share of child k three times: 3² = 1 + 8, 3 = 1 + 2.
-            let mut a = normal.clone();
-            let mut b = rhs[k * q..(k + 1) * q].to_vec();
-            for (t, c) in &along {
-                let row = &t[k * q..(k + 1) * q];
-                for (r, &v) in row.iter().enumerate() {
-                    simd::axpy(&mut a[r * q..(r + 1) * q], 8.0 * v, row);
+        // 1-Cholesky + exact Woodbury when n < q: (L L^T + 8 U_k^T U_k)^{-1} b_k
+        // = L^{-T} (z_b - Z (I_n / 8 + Z^T Z)^{-1} Z^T z_b) with L Z = U_k^T, L z_b = b_k.
+        let shares: Option<Vec<Vec<f64>>> = if n < q && n > 0 {
+            let mut l_normal = normal.clone();
+            linalg::cholesky(&mut l_normal, q).ok()?;
+            let l_col =
+                Mat::<f64>::from_fn(q, q, |i, j| if i >= j { l_normal[i * q + j] } else { 0.0 });
+            par_map(p, |k| {
+                let mut b = rhs[k * q..(k + 1) * q].to_vec();
+                // U_k^T is q x n (column-major): column i is along[i].t[k * q..(k + 1) * q].
+                let mut z_mat = Mat::<f64>::zeros(q, n);
+                for (i, (t, c)) in along.iter().enumerate() {
+                    let row = &t[k * q..(k + 1) * q];
+                    for r in 0..q {
+                        z_mat[(r, i)] = row[r];
+                    }
+                    simd::axpy(&mut b, 2.0 * c[k * p + k], row);
                 }
-                simd::axpy(&mut b, 2.0 * c[k * p + k], row);
-            }
-            linalg::cholesky(&mut a, q).ok()?;
-            linalg::chol_solve_in_place(&a, q, &mut b);
-            Some(b)
-        })
-        .into_iter()
-        .collect();
+                // Solve L Z = U_k^T in place via BLAS-3 TRSM (Par::Seq).
+                solve_lower_triangular_in_place(l_col.as_ref(), z_mat.as_mut(), Par::Seq);
+                // Solve L z_b = b in place.
+                linalg::solve_lower(&l_normal, q, &mut b);
+                // Form M = (1/8) I_n + Z^T Z (n x n, row-major) and v = Z^T z_b.
+                let mut m_wood = vec![0.0; n * n];
+                faer_matmul(
+                    MatMut::from_row_major_slice_mut(&mut m_wood, n, n),
+                    Accum::Replace,
+                    z_mat.as_ref().transpose(),
+                    z_mat.as_ref(),
+                    1.0,
+                    Par::Seq,
+                );
+                for i in 0..n {
+                    m_wood[i * n + i] += 0.125;
+                }
+                let mut v = vec![0.0; n];
+                for i in 0..n {
+                    let mut s = 0.0;
+                    for r in 0..q {
+                        s += z_mat[(r, i)] * b[r];
+                    }
+                    v[i] = s;
+                }
+                linalg::cholesky(&mut m_wood, n).ok()?;
+                linalg::chol_solve_in_place(&m_wood, n, &mut v);
+                // y = z_b - Z v
+                for i in 0..n {
+                    let vi = v[i];
+                    for r in 0..q {
+                        b[r] -= z_mat[(r, i)] * vi;
+                    }
+                }
+                // Solve L^T x = y in place.
+                linalg::solve_upper_t(&l_normal, q, &mut b);
+                Some(b)
+            })
+            .into_iter()
+            .collect()
+        } else {
+            par_map(p, |k| {
+                // Its own precision shows the share of child k three times: 3² = 1 + 8, 3 = 1 + 2.
+                let mut a = normal.clone();
+                let mut b = rhs[k * q..(k + 1) * q].to_vec();
+                let mut u_k = vec![0.0; n * q];
+                for (i, (t, c)) in along.iter().enumerate() {
+                    let row = &t[k * q..(k + 1) * q];
+                    u_k[i * q..(i + 1) * q].copy_from_slice(row);
+                    simd::axpy(&mut b, 2.0 * c[k * p + k], row);
+                }
+                if n > 0 && q > 0 {
+                    let u_ref = MatRef::from_row_major_slice(&u_k, n, q);
+                    faer_matmul(
+                        MatMut::from_row_major_slice_mut(&mut a, q, q),
+                        Accum::Add,
+                        u_ref.transpose(),
+                        u_ref,
+                        8.0,
+                        Par::Seq,
+                    );
+                }
+                linalg::cholesky(&mut a, q).ok()?;
+                linalg::chol_solve_in_place(&a, q, &mut b);
+                Some(b)
+            })
+            .into_iter()
+            .collect()
+        };
         for (k, share) in shares?.iter().enumerate() {
             let row = &mut children.directions[k * d..(k + 1) * d];
             for (a, &v) in share.iter().enumerate() {
@@ -868,11 +984,14 @@ impl<'a> Search<'a> {
             return None;
         }
 
+        let directions = [children.directions.as_slice(), &scales.driver_dir].concat();
+        let directions_t = transpose(&directions, d, d);
         let mut out = ChildFunnels {
             dim: d,
             n_children: p,
             offset: vec![0.0; d],
-            directions: [children.directions.as_slice(), &scales.driver_dir].concat(),
+            directions,
+            directions_t,
             covectors: [children.covectors.as_slice(), &scales.driver_cov].concat(),
             floor: Vec::with_capacity(p),
             intercept: Vec::with_capacity(p),
@@ -905,6 +1024,7 @@ impl<'a> Search<'a> {
         for row in out.directions.chunks_exact_mut(d) {
             row.iter_mut().zip(&self.sd).for_each(|(v, s)| *v *= s);
         }
+        out.directions_t = transpose(&out.directions, d, d);
         for row in out.covectors.chunks_exact_mut(d) {
             row.iter_mut().zip(&self.sd).for_each(|(v, s)| *v /= s);
         }
@@ -986,6 +1106,7 @@ impl<'a> Search<'a> {
         out.slopes = matmul_t(&out.slopes, &from_new, p, q, q);
         out.covectors[p * d..].copy_from_slice(&covectors);
         out.directions[p * d..].copy_from_slice(&directions);
+        out.directions_t = transpose(&out.directions, d, d);
         Some(())
     }
 }
@@ -1242,13 +1363,65 @@ fn log_abs(a: &[f64], n: usize) -> Vec<f64> {
 
 /// Jacobi rotations that make all `mats` (symmetric, `p x p`) as diagonal as possible at once.
 /// Returns the common eigenvectors as rows.
+///
+/// Warmstarts with the orthogonal eigenbasis of a deterministic random linear combination of
+/// `mats` (via `sym_eig` + `faer` `Par::Seq` conjugation), which preserves the Frobenius
+/// objective identically (`DiscoverAndPoeIdentities.frobSq_orth_conj`) and reduces Jacobi
+/// work to residual off-diagonal cleanup.
 fn joint_diagonalize(mats: &mut [Vec<f64>], p: usize) -> Vec<f64> {
     /// Below this angle a rotation changes less than the refinement that follows.
     const MIN_ANGLE: f64 = 1e-3;
     const SWEEPS: usize = 6;
+    /// Dimension threshold above which `sym_eig` warmstart + `faer` conjugation beats direct
+    /// Jacobi from the identity basis.
+    const WARMSTART_MIN_P: usize = 16;
+    if p == 0 {
+        return Vec::new();
+    }
+    if p == 1 {
+        return vec![1.0];
+    }
     let mut basis = vec![0.0; p * p];
-    for j in 0..p {
-        basis[j * p + j] = 1.0;
+    if p >= WARMSTART_MIN_P && !mats.is_empty() {
+        let mut rng = Substream::new(0x4A44_5741_524D, PhaseDomain::Pilot, p as u32, 0);
+        let mut combo = vec![0.0; p * p];
+        for m in mats.iter() {
+            let w = rng.normal_f64();
+            simd::axpy(&mut combo, w, m);
+        }
+        let norm2 = linalg::dot(&combo, &combo);
+        if norm2 > 0.0 && norm2.is_finite() {
+            let (_, vecs_col) = linalg::sym_eig(&combo, p);
+            basis = transpose(&vecs_col, p, p);
+            let b_ref = MatRef::from_row_major_slice(&basis, p, p);
+            let mut tmp = vec![0.0; p * p];
+            for m in mats.iter_mut() {
+                faer_matmul(
+                    MatMut::from_row_major_slice_mut(&mut tmp, p, p),
+                    Accum::Replace,
+                    b_ref,
+                    MatRef::from_row_major_slice(m, p, p),
+                    1.0,
+                    Par::Seq,
+                );
+                faer_matmul(
+                    MatMut::from_row_major_slice_mut(m, p, p),
+                    Accum::Replace,
+                    MatRef::from_row_major_slice(&tmp, p, p),
+                    b_ref.transpose(),
+                    1.0,
+                    Par::Seq,
+                );
+            }
+        } else {
+            for j in 0..p {
+                basis[j * p + j] = 1.0;
+            }
+        }
+    } else {
+        for j in 0..p {
+            basis[j * p + j] = 1.0;
+        }
     }
     for _ in 0..SWEEPS {
         let mut rotated = false;
@@ -1442,23 +1615,37 @@ fn fit_floor_exp(
 
 // Small dense helpers on row-major matrices.
 
-/// `a b` for `a` of `rows x inner` and `b` of `inner x cols`.
+/// `a b` for `a` of `rows x inner` and `b` of `inner x cols` via `faer` `Par::Seq` GEMM.
 fn matmul(a: &[f64], b: &[f64], rows: usize, inner: usize, cols: usize) -> Vec<f64> {
     let mut out = vec![0.0; rows * cols];
-    for (row, ar) in out.chunks_exact_mut(cols).zip(a.chunks_exact(inner)) {
-        for (&v, br) in ar.iter().zip(b.chunks_exact(cols)) {
-            simd::axpy(row, v, br);
-        }
+    if rows == 0 || inner == 0 || cols == 0 {
+        return out;
     }
+    faer_matmul(
+        MatMut::from_row_major_slice_mut(&mut out, rows, cols),
+        Accum::Replace,
+        MatRef::from_row_major_slice(a, rows, inner),
+        MatRef::from_row_major_slice(b, inner, cols),
+        1.0,
+        Par::Seq,
+    );
     out
 }
 
-/// `a bᵀ` for `a` of `rows x inner` and `b` of `cols x inner`.
+/// `a bᵀ` for `a` of `rows x inner` and `b` of `cols x inner` via `faer` `Par::Seq` GEMM.
 fn matmul_t(a: &[f64], b: &[f64], rows: usize, inner: usize, cols: usize) -> Vec<f64> {
     let mut out = vec![0.0; rows * cols];
-    for (row, ar) in out.chunks_exact_mut(cols).zip(a.chunks_exact(inner)) {
-        simd::gemv_row_major(b, cols, inner, ar, row);
+    if rows == 0 || inner == 0 || cols == 0 {
+        return out;
     }
+    faer_matmul(
+        MatMut::from_row_major_slice_mut(&mut out, rows, cols),
+        Accum::Replace,
+        MatRef::from_row_major_slice(a, rows, inner),
+        MatRef::from_row_major_slice(b, cols, inner).transpose(),
+        1.0,
+        Par::Seq,
+    );
     out
 }
 
@@ -1484,32 +1671,67 @@ fn eigenvectors(a: &[f64], n: usize) -> (Vec<f64>, Vec<f64>) {
     (order.iter().map(|&k| vals[k]).collect(), rows)
 }
 
-/// Gauss-Jordan elimination with partial pivoting.
-fn inverse(mut a: Vec<f64>, n: usize) -> Option<Vec<f64>> {
-    let mut inv = vec![0.0; n * n];
-    for i in 0..n {
-        inv[i * n + i] = 1.0;
+/// Matrix inverse via `faer` `Par::Seq` partial-pivoting LU factorization (zero per-row
+/// scratch allocations); returns `None` for non-finite or singular matrices.
+fn inverse(a: Vec<f64>, n: usize) -> Option<Vec<f64>> {
+    if n == 0 {
+        return Some(Vec::new());
     }
-    for c in 0..n {
-        let pivot = (c..n).max_by(|&i, &j| a[i * n + c].abs().total_cmp(&a[j * n + c].abs()))?;
-        let v = a[pivot * n + c];
-        if !(v.is_finite() && v != 0.0) {
+    if !a.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let mut lu = Mat::<f64>::from_fn(n, n, |i, j| a[i * n + j]);
+    let mut perm_fwd = vec![0usize; n];
+    let mut perm_inv = vec![0usize; n];
+    let mut factor_mem = MemBuffer::new(lu_in_place_scratch::<usize, f64>(
+        n,
+        n,
+        Par::Seq,
+        Spec::default(),
+    ));
+    let (_, perm) = lu_in_place(
+        lu.as_mut(),
+        &mut perm_fwd,
+        &mut perm_inv,
+        Par::Seq,
+        MemStack::new(&mut factor_mem),
+        Spec::default(),
+    );
+    let mut max_u = 0.0_f64;
+    for i in 0..n {
+        let v = lu[(i, i)].abs();
+        if !v.is_finite() {
             return None;
         }
-        for m in [&mut a, &mut inv] {
-            for k in 0..n {
-                m.swap(c * n + k, pivot * n + k);
-            }
-            m[c * n..(c + 1) * n].iter_mut().for_each(|x| *x /= v);
+        max_u = max_u.max(v);
+    }
+    if !(max_u > 0.0) {
+        return None;
+    }
+    let tol = (n as f64) * f64::EPSILON * max_u;
+    for i in 0..n {
+        if lu[(i, i)].abs() <= tol {
+            return None;
         }
-        for r in (0..n).filter(|&r| r != c) {
-            let f = a[r * n + c];
-            if f != 0.0 {
-                for m in [&mut a, &mut inv] {
-                    let source = m[c * n..(c + 1) * n].to_vec();
-                    simd::axpy(&mut m[r * n..(r + 1) * n], -f, &source);
-                }
+    }
+    let mut rhs = Mat::<f64>::identity(n, n);
+    let mut solve_mem = MemBuffer::new(lu_solve_in_place_scratch::<usize, f64>(n, n, Par::Seq));
+    lu_solve_in_place(
+        lu.as_ref(),
+        lu.as_ref(),
+        perm,
+        rhs.as_mut(),
+        Par::Seq,
+        MemStack::new(&mut solve_mem),
+    );
+    let mut inv = vec![0.0; n * n];
+    for i in 0..n {
+        for j in 0..n {
+            let v = rhs[(i, j)];
+            if !v.is_finite() {
+                return None;
             }
+            inv[i * n + j] = v;
         }
     }
     Some(inv)
@@ -1873,6 +2095,162 @@ mod tests {
                 "{j}: {} {sd}",
                 sd_of(&seen)
             );
+        }
+    }
+
+    #[test]
+    #[ignore = "Win #13 benchmark: run with --release -- --ignored --nocapture"]
+    fn bench_joint_diagonalize_win13() {
+        use std::time::Instant;
+
+        for &p in &[50_usize, 100, 200] {
+            let mut rng = stream(9000 + p as u64);
+            // Random orthogonal Q via Householder reflections
+            let mut q = vec![0.0; p * p];
+            for i in 0..p {
+                q[i * p + i] = 1.0;
+            }
+            for _ in 0..p {
+                let v: Vec<f64> = (0..p).map(|_| rng.normal_f64()).collect();
+                let vq = linalg::matvec_t(&q, p, p, &v);
+                let sc = 2.0 / linalg::dot(&v, &v);
+                for (row, vi) in q.chunks_exact_mut(p).zip(&v) {
+                    simd::axpy(row, -sc * vi, &vq);
+                }
+            }
+            // Build 24 symmetric matrices approximately sharing eigenbasis Q
+            let mut mats: Vec<Vec<f64>> = (0..HESSIAN_POINTS)
+                .map(|_| {
+                    let eigs: Vec<f64> = (0..p).map(|_| (-2.0 * rng.normal_f64()).exp()).collect();
+                    let mut m = linalg::eig_rebuild(&eigs, &q, p, |x| x);
+                    for i in 0..p {
+                        for j in 0..=i {
+                            let eps = 1e-3 * rng.normal_f64();
+                            m[i * p + j] += eps;
+                            if i != j {
+                                m[j * p + i] += eps;
+                            }
+                        }
+                    }
+                    let tr: f64 = (0..p).map(|j| m[j * p + j]).sum();
+                    m.iter_mut().for_each(|v| *v /= tr);
+                    m
+                })
+                .collect();
+            let t0 = Instant::now();
+            let basis = joint_diagonalize(&mut mats, p);
+            let ms = t0.elapsed().as_secs_f64() * 1e3;
+            let off: f64 = mats
+                .iter()
+                .map(|m| {
+                    let mut s = 0.0;
+                    for i in 0..p {
+                        for j in (i + 1)..p {
+                            s += m[i * p + j] * m[i * p + j];
+                        }
+                    }
+                    s
+                })
+                .sum();
+            println!(
+                "  joint_diagonalize p={p:3} (K={HESSIAN_POINTS}): {ms:10.2} ms | off_frob2={off:.3e} | basis0={:.4}",
+                basis[0]
+            );
+        }
+    }
+
+    #[test]
+    fn joint_diagonalize_edge_sizes_and_repeated_eigenvalues() {
+        // p = 1
+        let mut m1 = vec![vec![3.5]];
+        let b1 = joint_diagonalize(&mut m1, 1);
+        assert_eq!(b1, vec![1.0]);
+
+        // p = 2
+        let mut m2 = vec![vec![2.0, 1.0, 1.0, 2.0], vec![3.0, 0.5, 0.5, 3.0]];
+        let b2 = joint_diagonalize(&mut m2, 2);
+        assert_eq!(b2.len(), 4);
+        for m in &m2 {
+            assert!(
+                m[1].abs() < 1e-12,
+                "p=2 off-diag not diagonalized: {}",
+                m[1]
+            );
+        }
+
+        // p = 50 with repeated/degenerate eigenvalues across blocks
+        let p = 50;
+        let mut rng = stream(777);
+        let mut q = vec![0.0; p * p];
+        for i in 0..p {
+            q[i * p + i] = 1.0;
+        }
+        for _ in 0..p {
+            let v: Vec<f64> = (0..p).map(|_| rng.normal_f64()).collect();
+            let vq = linalg::matvec_t(&q, p, p, &v);
+            let sc = 2.0 / linalg::dot(&v, &v);
+            for (row, vi) in q.chunks_exact_mut(p).zip(&v) {
+                simd::axpy(row, -sc * vi, &vq);
+            }
+        }
+        // First 10 eigenvalues identical in every matrix; rest distinct across matrices.
+        let mut mats: Vec<Vec<f64>> = (0..12)
+            .map(|k| {
+                let mut eigs = vec![1.0 + 0.5 * (k as f64); 10];
+                for j in 10..p {
+                    eigs.push(0.2 + ((j * 7 + k * 13) % 29) as f64 * 0.15);
+                }
+                linalg::eig_rebuild(&eigs, &q, p, |x| x)
+            })
+            .collect();
+        let basis = joint_diagonalize(&mut mats, p);
+        assert!(basis.iter().all(|v| v.is_finite()));
+        // Check orthogonality B B^T = I
+        let bbt = matmul_t(&basis, &basis, p, p, p);
+        for i in 0..p {
+            for j in 0..p {
+                let want = if i == j { 1.0 } else { 0.0 };
+                assert!(
+                    (bbt[i * p + j] - want).abs() < 1e-11,
+                    "orthogonality error at ({i},{j}): {}",
+                    bbt[i * p + j]
+                );
+            }
+        }
+        // Off-diagonal energy should vanish to numerical precision.
+        let off: f64 = mats
+            .iter()
+            .map(|m| {
+                let mut s = 0.0;
+                for i in 0..p {
+                    for j in (i + 1)..p {
+                        s += m[i * p + j] * m[i * p + j];
+                    }
+                }
+                s
+            })
+            .sum();
+        assert!(
+            off < 1e-12,
+            "repeated-eig off-diagonal residual too large: {off:.3e}"
+        );
+    }
+
+    #[test]
+    fn inverse_rejects_singular_and_non_finite_and_inverts_regular() {
+        assert!(inverse(vec![1.0, 2.0, 2.0, 4.0], 2).is_none());
+        assert!(inverse(vec![0.0; 9], 3).is_none());
+        assert!(inverse(vec![1.0, 1.0, 2.0, 2.0, 3.0, 5.0, 3.0, 4.0, 7.0], 3).is_none());
+        assert!(inverse(vec![1.0, f64::NAN, 0.0, 1.0], 2).is_none());
+
+        let a = vec![2.0, 1.0, 0.0, 1.0, 3.0, 1.0, 0.0, 1.0, 2.0];
+        let a_inv = inverse(a.clone(), 3).expect("regular 3x3 inverse");
+        let prod = matmul(&a, &a_inv, 3, 3, 3);
+        for i in 0..3 {
+            for j in 0..3 {
+                let want = if i == j { 1.0 } else { 0.0 };
+                assert!((prod[i * 3 + j] - want).abs() < 1e-12);
+            }
         }
     }
 }
