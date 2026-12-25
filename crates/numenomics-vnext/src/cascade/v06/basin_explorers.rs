@@ -34,7 +34,8 @@ use super::basin_evidence::{
 };
 use super::coordinate_symmetry::CoordinateSymmetry;
 use super::scout::DiscoveredBasin;
-use crate::cascade::plan::{BudgetedTarget, Deadline, EvalBudget};
+use super::warmup_split::WarmupWindow;
+use crate::cascade::plan::{BudgetedTarget, EvalBudget};
 use crate::par::{par_for_each_mut, par_map};
 use crate::sampling::{self, StreamTag};
 use crate::target::Target;
@@ -70,6 +71,14 @@ pub(super) struct BasinReport {
     pub(super) n_basins: usize,
     /// Basins dropped because they hold a negligible share of the mass.
     pub(super) n_negligible: usize,
+    /// The budget ended the search before the bounds settled which basins hold the mass. What is
+    /// reported here is what the last complete round showed.
+    pub(super) cut_short: bool,
+    /// Basins that a search cut short had not weighed, or not well enough. None of them was
+    /// dropped.
+    pub(super) n_undecided: usize,
+    /// Basins that remained, but in which no chain starts, for want of chains or of mass.
+    pub(super) n_without_chain: usize,
     /// Latest estimate of the log-mass gap between the heaviest basin and the next.
     pub(super) runner_up_gap: Option<f64>,
     /// Estimated bound on the probability that one more dispersed start would end in a basin
@@ -100,8 +109,32 @@ impl Round {
     }
 }
 
+impl BasinReport {
+    /// Count the basins, given how many dispersed starts ended in each. The first `n_negligible`
+    /// were dropped.
+    #[allow(clippy::cast_precision_loss)]
+    fn count(&mut self, starts_by_basin: &[usize], n_negligible: usize) {
+        self.n_negligible = n_negligible;
+        self.n_basins = starts_by_basin.len();
+        // For exchangeable starts, start `n + 1` reaches a new basin exactly if it ends up as the
+        // only one there. The chance of that is the expected number of such starts among `n + 1`,
+        // divided by `n + 1`, and one more start adds at most one to their number (Good-Turing).
+        let singletons = starts_by_basin.iter().filter(|n| **n == 1).count();
+        let n_starts: usize = starts_by_basin.iter().sum();
+        self.undiscovered = (singletons + 1) as f64 / (n_starts + 1) as f64;
+    }
+}
+
 impl std::fmt::Display for BasinReport {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.cut_short && self.n_basins == 0 {
+            return write!(
+                f,
+                "Basin search: the budget ended it before any basin was weighed ({} explorers); \
+                 the chains start in the basins of the scout",
+                self.n_explorers
+            );
+        }
         write!(
             f,
             "Basin search: {} explorers ended in {} basin(s), {} of negligible mass",
@@ -114,7 +147,16 @@ impl std::fmt::Display for BasinReport {
             f,
             "; a further start would find a new basin with probability at most about {:.2}",
             self.undiscovered
-        )
+        )?;
+        if self.cut_short {
+            write!(
+                f,
+                "; the budget ended the search with {} basin(s) undecided, none of which was \
+                 dropped; no chain starts in {} of those that remain",
+                self.n_undecided, self.n_without_chain
+            )?;
+        }
+        Ok(())
     }
 }
 
@@ -205,8 +247,7 @@ struct Tournament<'a, T: Target + Sync> {
     target: &'a T,
     seed: u64,
     budget: &'a EvalBudget,
-    stop: u64,
-    deadline: Option<Deadline>,
+    window: WarmupWindow,
     parallel: bool,
     nuts: NutsConfig,
     symmetry: Option<&'a CoordinateSymmetry>,
@@ -217,10 +258,15 @@ impl<T: Target + Sync> Tournament<'_, T> {
         BudgetedTarget::new(
             &self.target,
             self.budget,
-            self.stop,
+            self.window.stop,
             u64::MAX,
-            self.deadline,
+            self.window.deadline,
         )
+    }
+
+    /// The search has spent its budget, so that the density reads as zero from here on.
+    fn spent(&self) -> bool {
+        self.window.over(self.budget)
     }
 
     fn map<R: Send>(&self, n: usize, f: impl Fn(usize) -> R + Sync + Send) -> Vec<R> {
@@ -444,10 +490,16 @@ impl<T: Target + Sync> Tournament<'_, T> {
     }
 
     /// Group explorers by basin and weigh each one, with all its copies.
-    fn weigh(&self, explorers: &[Explorer], round: u64) -> Vec<Basin> {
+    ///
+    /// `None` if the budget ran out before they were grouped: without a density, every explorer
+    /// seems to be in a basin of its own. If it runs out later, some basins have no mass.
+    fn weigh(&self, explorers: &[Explorer], round: u64) -> Option<Vec<Basin>> {
         let guard = self.guard();
         let chains: Vec<Chain<'_>> = explorers.iter().map(Explorer::chain).collect();
         let groups = group_chains(&chains, |x| guard.log_density(x));
+        if guard.exhausted() {
+            return None;
+        }
         let n = groups.iter().max().map_or(0, |g| g + 1);
         let mut basins: Vec<Basin> = vec![Basin::default(); n];
         for (explorer, g) in groups.into_iter().enumerate() {
@@ -481,7 +533,7 @@ impl<T: Target + Sync> Tournament<'_, T> {
                 basin.mass = mass;
             }
         }
-        basins
+        Some(basins)
     }
 }
 
@@ -520,6 +572,10 @@ impl Basin {
 /// Find where the mass is, starting from `scouted` basins and dispersed positions.
 ///
 /// Returns no starts if no explorer moved or no basin could be weighed.
+///
+/// If `window` ends the search, the last complete round stands. A basin is dropped on the evidence
+/// of [`negligible`] and for no other reason: the round that was cut short drops none, and those
+/// without a mass share the chains with the others.
 #[allow(clippy::too_many_arguments, clippy::cast_precision_loss)]
 pub(super) fn explore_basins<T: Target + Sync>(
     target: &T,
@@ -527,8 +583,7 @@ pub(super) fn explore_basins<T: Target + Sync>(
     scouted: &[&DiscoveredBasin],
     n_chains: usize,
     budget: &EvalBudget,
-    stop: u64,
-    deadline: Option<Deadline>,
+    window: WarmupWindow,
     parallel: bool,
     symmetry: Option<&CoordinateSymmetry>,
 ) -> (Option<BasinStarts>, BasinReport) {
@@ -537,8 +592,7 @@ pub(super) fn explore_basins<T: Target + Sync>(
         target,
         seed,
         budget,
-        stop,
-        deadline,
+        window,
         parallel,
         nuts: NutsConfig {
             target_accept: 0.80,
@@ -604,12 +658,16 @@ pub(super) fn explore_basins<T: Target + Sync>(
     };
     let mut explorers: Vec<Explorer> = started.into_iter().flatten().collect();
     if explorers.is_empty() {
+        report.cut_short = run.spent();
         return (None, report);
     }
 
     let explored = budget.used();
     run.align(&mut explorers);
-    let mut basins = run.weigh(&explorers, 0);
+    let Some(mut basins) = run.weigh(&explorers, 0) else {
+        report.cut_short = true;
+        return (None, report);
+    };
     report.rounds.push(Round::new(
         &basins,
         explored - before,
@@ -617,9 +675,11 @@ pub(super) fn explore_basins<T: Target + Sync>(
     ));
     // Dispersed starts that ended in each basin that was dropped.
     let mut dropped: Vec<usize> = Vec::new();
+    let mut last_complete: Option<BasinStarts> = None;
     let starts_in = |explorers: &[Explorer], b: &Basin| -> usize {
         b.members.iter().map(|&i| explorers[i].starts).sum()
     };
+    let limited = window.stop != u64::MAX || window.deadline.is_some();
 
     for round in 1..=MAX_FURTHER_ROUNDS + 1 {
         let masses: Vec<Option<LogMass>> = basins.iter().map(|b| b.mass).collect();
@@ -639,8 +699,23 @@ pub(super) fn explore_basins<T: Target + Sync>(
             .collect();
         let masses: Vec<Option<LogMass>> = basins.iter().map(|b| b.mass).collect();
         let needs = needs_draws(&masses);
-        if !needs.contains(&true) || round > MAX_FURTHER_ROUNDS || run.guard().exhausted() {
+        let spent = run.spent();
+        if !needs.contains(&true) || (round > MAX_FURTHER_ROUNDS && !spent) {
             break;
+        }
+        // Another round spends the explorers, so what stands if it is cut short comes first.
+        if limited {
+            report.n_undecided = needs.iter().filter(|n| **n).count();
+            let found: Vec<usize> = (dropped.iter().copied())
+                .chain(basins.iter().map(|b| starts_in(&explorers, b)))
+                .collect();
+            report.count(&found, dropped.len());
+            (last_complete, report.n_without_chain) =
+                starts(&run, &explorers, &basins, n_chains, true);
+        }
+        if spent {
+            report.cut_short = true;
+            return (last_complete, report);
         }
 
         let before = budget.used();
@@ -695,6 +770,10 @@ pub(super) fn explore_basins<T: Target + Sync>(
                 extend(lane, job);
             }
         }
+        if run.spent() {
+            report.cut_short = true;
+            return (last_complete, report);
+        }
         explorers = jobs.into_iter().map(|(e, _, _)| e).chain(rest).collect();
         explorers.retain(|e| !e.draws.is_empty());
         if explorers.is_empty() {
@@ -703,7 +782,11 @@ pub(super) fn explore_basins<T: Target + Sync>(
         let explored = budget.used();
         run.drop_burn_in(&mut explorers);
         run.align(&mut explorers);
-        basins = run.weigh(&explorers, round as u64);
+        let Some(weighed) = run.weigh(&explorers, round as u64) else {
+            report.cut_short = true;
+            return (last_complete, report);
+        };
+        basins = weighed;
         report.rounds.push(Round::new(
             &basins,
             explored - before,
@@ -711,30 +794,35 @@ pub(super) fn explore_basins<T: Target + Sync>(
         ));
     }
 
-    let mut starts_by_basin = dropped.clone();
-    starts_by_basin.extend(basins.iter().map(|b| starts_in(&explorers, b)));
-    report.n_negligible = dropped.len();
-    report.n_basins = starts_by_basin.len();
-    // For exchangeable starts, start `n + 1` reaches a new basin exactly if it ends up as the
-    // only one there. The chance of that is the expected number of such starts among `n + 1`,
-    // divided by `n + 1`, and one more start adds at most one to their number (Good-Turing).
-    let singletons = starts_by_basin.iter().filter(|n| **n == 1).count();
-    let n_starts: usize = starts_by_basin.iter().sum();
-    report.undiscovered = (singletons + 1) as f64 / (n_starts + 1) as f64;
-
-    (starts(&run, &explorers, &basins, n_chains), report)
+    let mut found = dropped.clone();
+    found.extend(basins.iter().map(|b| starts_in(&explorers, b)));
+    report.count(&found, dropped.len());
+    report.n_undecided = 0;
+    let starts;
+    (starts, report.n_without_chain) = self::starts(&run, &explorers, &basins, n_chains, false);
+    (starts, report)
 }
 
 /// Spread `n_chains` chains over `basins` in proportion to mass, each at the latest draw of
-/// another explorer as far as they go, and at an earlier one after that.
+/// another explorer as far as they go, and at an earlier one after that. Also returns the number of
+/// basins in which no chain starts.
+///
+/// If the search was `cut_short` before all basins were weighed, there are no proportions, and the
+/// chains take turns.
 fn starts<T: Target + Sync>(
     run: &Tournament<'_, T>,
     explorers: &[Explorer],
     basins: &[Basin],
     n_chains: usize,
-) -> Option<BasinStarts> {
+    cut_short: bool,
+) -> (Option<BasinStarts>, usize) {
     let assigned = if basins.len() == 1 {
         vec![0; n_chains]
+    } else if cut_short && basins.iter().any(|b| b.mass.is_none()) {
+        // The basins that most explorers ended in come first, if there are too few chains.
+        let mut order: Vec<usize> = (0..basins.len()).collect();
+        order.sort_by_key(|&g| std::cmp::Reverse(basins[g].members.len()));
+        order.into_iter().cycle().take(n_chains).collect()
     } else {
         let masses: Vec<Option<LogMass>> = basins.iter().map(|b| b.mass).collect();
         let mut rng = sampling::stream(run.seed, PhaseDomain::Pilot, 0, StreamTag::Resample, 0);
@@ -752,11 +840,15 @@ fn starts<T: Target + Sync>(
             draws[(draws.len() - 1).saturating_sub(back)].clone()
         })
         .collect();
-    let (busiest, _) = in_basin.iter().enumerate().max_by_key(|(_, n)| **n)?;
-    (positions.len() == n_chains).then(|| BasinStarts {
-        positions,
-        metric: basins[busiest].fit_metric(explorers),
-    })
+    let empty = in_basin.iter().filter(|n| **n == 0).count();
+    let busiest = in_basin.iter().enumerate().max_by_key(|(_, n)| **n);
+    let starts = busiest
+        .filter(|_| positions.len() == n_chains)
+        .map(|(g, _)| BasinStarts {
+            positions,
+            metric: basins[g].fit_metric(explorers),
+        });
+    (starts, empty)
 }
 
 /// Difference between the two largest log masses.
@@ -865,7 +957,10 @@ pub(super) fn rescue_plan(
 
 #[cfg(test)]
 mod tests {
+    use super::super::adaptive_walnuts::run_adaptive_walnuts_with_counter;
+    use super::super::{V06Diagnostics, V06RunConfig};
     use super::*;
+    use crate::cascade::plan::Stopwatch;
     use crate::linalg;
 
     /// A round unit Gaussian, and a ridge `N(0, I + c 1 1ᵀ)` that is `gap` nats lighter. The
@@ -963,11 +1058,94 @@ mod tests {
             &scouted.iter().collect::<Vec<_>>(),
             4,
             &EvalBudget::new(u64::MAX),
-            u64::MAX,
-            None,
+            WarmupWindow {
+                stop: u64::MAX,
+                deadline: None,
+            },
             true,
             None,
         )
+    }
+
+    /// Two basins of equal mass: whenever the budget ends the search, both keep chains, or the
+    /// search says that it knows nothing.
+    #[test]
+    fn a_search_cut_short_drops_no_basin() {
+        let target = RidgeTrap {
+            d: 8,
+            c: 4.0,
+            gap: 0.0,
+            distance: 14.0,
+        };
+        let scouted = target.scouted();
+        let search = |stop: u64| {
+            let budget = EvalBudget::new(u64::MAX);
+            let window = WarmupWindow {
+                stop,
+                deadline: None,
+            };
+            let scouted: Vec<_> = scouted.iter().collect();
+            let found = explore_basins(&target, 3, &scouted, 4, &budget, window, false, None);
+            (found, budget.used())
+        };
+        let ((whole, report), cost) = search(u64::MAX);
+        assert!(whole.is_some() && !report.cut_short, "{report}");
+        let (mut unweighed, mut partly) = (0, 0);
+        for part in 1..48 {
+            let ((starts, report), used) = search(cost * part / 48);
+            assert!(used <= cost * part / 48);
+            assert!(report.cut_short, "{part}: {report}");
+            assert!(report.to_string().contains("the budget ended"), "{report}");
+            assert_eq!(report.n_negligible, 0, "{part}: {report}");
+            let Some(starts) = starts else {
+                assert_eq!(report.n_basins, 0, "{part}: {report}");
+                unweighed += 1;
+                continue;
+            };
+            partly += 1;
+            let round = (starts.positions.iter())
+                .filter(|x| target.in_round_basin(x))
+                .count();
+            assert!((1..4).contains(&round), "{part}: {round} {report}");
+        }
+        assert!(unweighed > 0 && partly > 0, "{unweighed} {partly}");
+    }
+
+    /// A search that uses up the warmup leaves the kernel enough to adapt, and the run says so.
+    #[test]
+    fn the_kernel_warms_up_after_a_search_cut_short() {
+        let target = RidgeTrap {
+            d: 8,
+            c: 4.0,
+            gap: 0.0,
+            distance: 3.0,
+        };
+        let cfg = V06RunConfig {
+            max_evals: 0,
+            n_chains: 4,
+            draws_per_chain: 200,
+            seed: 5,
+            parallel_chains: false,
+            ..V06RunConfig::default()
+        };
+        for warm_stop in [300, 3_000, 30_000] {
+            let out = run_adaptive_walnuts_with_counter(
+                &target,
+                &cfg,
+                &target.scouted(),
+                &EvalBudget::new(1_000_000),
+                None,
+                Stopwatch::start(),
+                None,
+                None,
+                warm_stop,
+                V06Diagnostics::default(),
+            );
+            let diag = &out.diagnostics;
+            assert_eq!(out.abstain_reason, None, "{warm_stop}");
+            assert_eq!(diag.draws_per_chain, 200, "{warm_stop}");
+            assert!(diag.step_size > 0.05, "{warm_stop}: {}", diag.step_size);
+        }
     }
 
     /// The score puts the ridge 25 nats ahead although it is 30 nats lighter.

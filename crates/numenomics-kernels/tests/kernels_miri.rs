@@ -787,3 +787,39 @@ fn v08_envelope_gates_exact_and_overflow_free() {
         }
     }
 }
+
+/// The split of a budget between search and kernel over every combination of edge values, in
+/// integers that cannot wrap.
+#[test]
+fn warmup_split_contracts() {
+    use numenomics_kernels::warmup_split::{v06_kernel_warmup_share, v06_search_share};
+    let edges = [
+        0,
+        1,
+        4,
+        5,
+        9,
+        10,
+        9_000_000,
+        30_000_000,
+        u64::MAX / 2,
+        u64::MAX - 1,
+        u64::MAX,
+    ];
+    for left in edges {
+        let floor = |left: u64| u128::from(left / 5) * 2;
+        for window in edges {
+            let most = v06_search_share(window, left);
+            assert!(most <= window && u128::from(most) + floor(left) <= u128::from(left));
+            for spent in [0, most / 2, most] {
+                let rest = left - spent;
+                let kernel = v06_kernel_warmup_share(window - spent, rest);
+                assert!(kernel <= rest && u128::from(kernel) >= floor(rest));
+                assert!(kernel >= (window - spent).min(rest));
+            }
+        }
+    }
+    // A search that used up the 9 s of warmup in a run of 30 s leaves the kernel 8.4 s.
+    assert_eq!(v06_search_share(9_000_000, 30_000_000), 9_000_000);
+    assert_eq!(v06_kernel_warmup_share(0, 21_000_000), 8_400_000);
+}
