@@ -51,6 +51,9 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use numenomics_algo::nuts::{MAX_DENSE_SPD_DIM, PooledChainState};
 use numenomics_core::oracle::NormalizationProvenance;
 use numenomics_core::rng::{PhaseDomain, Substream};
+use numenomics_core::simd;
+use numenomics_ir::graph::{FactorGraph, FactorKind, SlotSource};
+use numenomics_ir::planner::{self, CompiledModelPlan, PlannerConfig, Restorer};
 use numenomics_ir::{CertifiedSchurBlock, ModelGraph, WoodburyLinearBlock};
 use numenomics_kernels::v06_checkers::v06_output_contract_allows_rqmc;
 use numenomics_kernels::v06_density_gate::{v06_gate_affordable, v06_remaining_evals};
@@ -2119,6 +2122,346 @@ fn run_frozen_student_imh<T: Target + Sync>(
     Some((chains, None, None))
 }
 
+/// Opt-out kill switch for Stage-0 exact `GaussianMarginal` collapse in `v06`
+/// (`NUMENOMICS_V06_STAGE0_COLLAPSE=0` disables it).
+fn stage0_gaussian_collapse_enabled() -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if let Ok(v) = std::env::var("NUMENOMICS_V06_STAGE0_COLLAPSE") {
+            let trimmed = v.trim();
+            if trimmed == "0"
+                || trimmed.eq_ignore_ascii_case("false")
+                || trimmed.eq_ignore_ascii_case("off")
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Zero-overhead [`Target`] adapter over the reduced marginal [`FactorGraph`] produced by
+/// Stage-0 exact `GaussianMarginal` elimination.
+struct Stage0ReducedTarget<'a> {
+    graph: &'a FactorGraph,
+}
+
+impl Target for Stage0ReducedTarget<'_> {
+    #[inline]
+    fn dim(&self) -> usize {
+        self.graph.dim()
+    }
+
+    #[inline]
+    fn log_density(&self, x: &[f64]) -> f64 {
+        self.graph.eval_log_density(x).unwrap_or(f64::NEG_INFINITY)
+    }
+
+    #[inline]
+    fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
+        match self.graph.eval_log_density_grad(x, grad) {
+            Ok(lp) if lp.is_finite() => lp,
+            _ => {
+                grad.fill(0.0);
+                f64::NEG_INFINITY
+            }
+        }
+    }
+
+    #[inline]
+    fn normalization(&self) -> NormalizationProvenance {
+        if self.graph.has_opaque() {
+            NormalizationProvenance::Unknown
+        } else {
+            NormalizationProvenance::Exact
+        }
+    }
+
+    fn param_names(&self) -> Vec<String> {
+        self.graph.coord_names()
+    }
+}
+
+struct Stage0SlotSource<'a> {
+    slots: &'a [f64],
+}
+
+impl SlotSource<f64> for Stage0SlotSource<'_> {
+    #[inline]
+    fn slot(&self, s: usize) -> f64 {
+        self.slots[s]
+    }
+    #[inline]
+    fn disc(&self, _s: usize) -> i64 {
+        0
+    }
+}
+
+/// Exact conditional back-sampling through `plan` using the pre-hoisted `GaussianMarginal`
+/// fast samplers (`SpectralTwoGroup` `O(d^2)`, `BlockArrowhead` `O(J b^3 + H^3)`,
+/// `HoistedMultiGroup`), falling back to `BackSampler::sample` for any non-Gaussian pass.
+fn back_sample_stage0_draw(
+    plan: &CompiledModelPlan,
+    theta: &[f64],
+    rng: &mut Substream,
+) -> Option<Vec<f64>> {
+    let mut th = theta.to_vec();
+    for (k, pass) in plan.passes.iter().enumerate().rev() {
+        let g_out = &plan.graphs[k + 1];
+        let g_in = &plan.graphs[k];
+        if g_out.n_discrete() != 0 || g_in.n_discrete() != 0 {
+            let (full, _) = plan.back_sampler().sample(theta, &[], rng).ok()?;
+            return Some(full);
+        }
+        let (slots_out, _) = g_out.constrain_generic::<f64>(&th, &[]).ok()?;
+        let mut slots_in = vec![0.0; g_in.n_slots()];
+        for &(o, i) in &pass.slot_map {
+            slots_in[i] = slots_out[o];
+        }
+        let src = Stage0SlotSource { slots: &slots_out };
+        for r in &pass.restorers {
+            match r {
+                Restorer::Gaussian { factor, in_slots } => {
+                    let FactorKind::GaussianMarginal(spec) = &g_out.factors()[*factor].kind else {
+                        return None;
+                    };
+                    let w = planner::gaussian::sample_conditional(spec, &src, rng).ok()?;
+                    for (k2, &s) in in_slots.iter().enumerate() {
+                        slots_in[s] = w[k2];
+                    }
+                }
+                Restorer::Substitution { in_slot, expr } => {
+                    slots_in[*in_slot] = expr.eval_f64(&|s| slots_out[s]);
+                }
+                Restorer::Discrete { .. } | Restorer::Ordinal { .. } => {
+                    let (full, _) = plan.back_sampler().sample(theta, &[], rng).ok()?;
+                    return Some(full);
+                }
+            }
+        }
+        th = g_in.unconstrain(&slots_in).ok()?;
+    }
+    Some(th)
+}
+
+/// Attempt Stage-0 exact `GaussianMarginal` collapse strictly after `CompiledTarget::certify`.
+///
+/// Returns `Some(output)` when Stage-0 eliminates a meaningful conditionally Gaussian block
+/// (`elim_dim >= 4`) using pre-hoisted fast paths, verifies 2-point graph/compiled parity and
+/// reduced-graph soundness, samples the low-dimensional reduced target, and lifts every draw
+/// back to full coordinates via deterministic parallel back-sampling. Returns `None` on any
+/// ineligibility or soundness failure so the caller falls straight through to `run_on_target`.
+#[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
+fn try_run_stage0_gaussian_collapse(
+    compiled: &CompiledTarget<'_>,
+    mg: &ModelGraph,
+    cfg: &V06RunConfig,
+    clock: Stopwatch,
+    peeled_compiled: bool,
+) -> Option<V06RunOutput> {
+    if !stage0_gaussian_collapse_enabled()
+        || !cfg.enable_whitebox_schur
+        || cfg.output_contract != OutputContract::IndependentBatch
+        || cfg.force_kernel.is_some()
+    {
+        return None;
+    }
+    let full_dim = mg.dim;
+    if full_dim < 5
+        || mg.graph.dim() != full_dim
+        || mg.graph.has_opaque()
+        || mg.graph.factors().is_empty()
+        || mg.graph.n_discrete() != 0
+    {
+        return None;
+    }
+    // Bind graph coordinates to the certified compiled target's coordinate frame.
+    let peel_for_unmap = if mg.requires_affine_peel || mg.affine_peel.is_some() {
+        if !peeled_compiled {
+            return None;
+        }
+        mg.affine_peel.as_ref()
+    } else {
+        None
+    };
+
+    // Compile Stage-0 Gaussian pass only. Keep `hoist_sufficient_statistics: false` so
+    // `hoist_pass` does not split repeated-cell Normal factors into hundreds of leftover `#ss`
+    // Expression factors; `gaussian.rs`'s pre-hoisted fast paths already hoist all `Normal`
+    // and `LinearGaussian` sufficient statistics directly into O(1) per-group constants.
+    let pcfg = PlannerConfig {
+        apply_wall_charts: false,
+        hoist_sufficient_statistics: false,
+        contract_discrete: false,
+        integrate_cutpoints: false,
+        eliminate_gaussian: true,
+        ..PlannerConfig::default()
+    };
+    let plan = planner::compile(&mg.graph, &pcfg).ok()?;
+    let red = plan.reduced();
+    let red_dim = red.dim();
+    let elim_dim = full_dim.saturating_sub(red_dim);
+    if red_dim == 0 || elim_dim < 4 || red.n_discrete() != 0 {
+        return None;
+    }
+
+    // Require at least one GaussianMarginal block and confirm every eliminated GaussianMarginal
+    // uses a pre-hoisted fast path (prevents naive-collapse wall-clock regressions).
+    let mut n_gauss_blocks = 0usize;
+    let mut fast_path_tags: Vec<&'static str> = Vec::new();
+    for f in red.factors() {
+        if let FactorKind::GaussianMarginal(spec) = &f.kind {
+            n_gauss_blocks += 1;
+            let kind = planner::gaussian::fast_path_kind(spec)?;
+            if !fast_path_tags.contains(&kind) {
+                fast_path_tags.push(kind);
+            }
+        }
+    }
+    if n_gauss_blocks == 0 {
+        return None;
+    }
+
+    // Soundness check 1 (0 oracle evals): verify `mg.graph` agrees with the already-certified
+    // `compiled` target at 2 deterministic probe points (guards against partial-lift mismatch).
+    // Value-only probes take < 0.1 ms even on high-dimensional models; full gradient accuracy is
+    // audited at 16 draws/chain by `compiled.audit(&full_chains, true)` before releasing draws.
+    let mut probe_rng = sampling::stream(cfg.seed, PhaseDomain::Pilot, 0, StreamTag::Fit, 0x5330);
+    let x0 = vec![0.0; full_dim];
+    let x1: Vec<f64> = (0..full_dim)
+        .map(|_| 0.25 * probe_rng.normal_f64())
+        .collect();
+    let mut offsets = [0.0_f64; 2];
+    for (pi, x) in [&x0, &x1].into_iter().enumerate() {
+        let lp_g = mg.graph.eval_log_density(x).ok()?;
+        let lp_c = compiled.log_density(x);
+        if !lp_g.is_finite() || !lp_c.is_finite() {
+            return None;
+        }
+        offsets[pi] = lp_g - lp_c;
+    }
+    if (offsets[1] - offsets[0]).abs() > 1e-4 * (1.0 + offsets[0].abs()) {
+        return None;
+    }
+
+    // Soundness check 2 (also warms the pre-hoisted fast-path cache once before parallel chains):
+    // verify `plan.reduced()` evaluates cleanly at 2 probe points.
+    let r0 = vec![0.0; red_dim];
+    let r1: Vec<f64> = (0..red_dim)
+        .map(|_| 0.25 * probe_rng.normal_f64())
+        .collect();
+    let mut r_grad = vec![0.0; red_dim];
+    for r in [&r0, &r1] {
+        let lp = red.eval_log_density_grad(r, &mut r_grad).ok()?;
+        if !lp.is_finite() || !simd::all_finite(&r_grad) {
+            return None;
+        }
+    }
+
+    let n_req = cfg.draws_per_chain.max(2);
+    let mut diag = V06Diagnostics {
+        cascade_version: "0.8.0".to_owned(),
+        output_contract: cfg.output_contract,
+        dim: full_dim,
+        whitebox_active: true,
+        whitebox_source_ppl: Some(mg.source_ppl.clone()),
+        whitebox_lift_level: Some(format!("{:?}", mg.lift_level)),
+        whitebox_affine_peeled: peeled_compiled,
+        whitebox_schur_eliminated: elim_dim,
+        whitebox_has_log_sum_exp: mg.has_log_sum_exp,
+        whitebox_hoisted_linear_predictors: mg.hoisted_linear_predictors,
+        max_evals: cfg.max_evals as u64,
+        requested_draws_per_chain: n_req,
+        ..V06Diagnostics::default()
+    };
+    diag.notes.push(format!(
+        "Stage-0 exact GaussianMarginal collapse active: dim={}->{} elim={} blocks={} fast_paths={}",
+        full_dim,
+        red_dim,
+        elim_dim,
+        n_gauss_blocks,
+        fast_path_tags.join(",")
+    ));
+
+    let cap = if cfg.max_evals == 0 {
+        u64::MAX
+    } else {
+        cfg.max_evals as u64
+    };
+    let budget = EvalBudget::new(cap);
+    let reduced_target = Stage0ReducedTarget { graph: red };
+    let (red_chains, log_weights, abstain_reason, mut diag) =
+        run_v06_core(&reduced_target, cfg, &budget, None, clock, diag);
+    if abstain_reason.is_some() || red_chains.is_empty() || red_chains.iter().any(|ch| ch.len() < 2)
+    {
+        return None;
+    }
+
+    // Parallel deterministic exact conditional back-sampling (one Rayon task per chain,
+    // per-draw Philox substreams -> bit-identical serial vs parallel with minimal scheduling overhead).
+    let n_chains = red_chains.len();
+    let lift_chain = |ci: usize| -> Option<Vec<Vec<f64>>> {
+        let ch = &red_chains[ci];
+        let mut out_ch = Vec::with_capacity(ch.len());
+        let mut u_diff = if peel_for_unmap.is_some() {
+            vec![0.0; full_dim]
+        } else {
+            Vec::new()
+        };
+        for (di, red_draw) in ch.iter().enumerate() {
+            let mut rng = sampling::stream(
+                cfg.seed,
+                PhaseDomain::Production,
+                ci as u64,
+                StreamTag::BackSample,
+                0x5354_4730_u64.wrapping_add(di as u64),
+            );
+            let u_full = back_sample_stage0_draw(&plan, red_draw, &mut rng)?;
+            let z_full = if let Some(peel) = peel_for_unmap {
+                for c in 0..full_dim {
+                    u_diff[c] = u_full[c] - peel.shift_b[c];
+                }
+                let mut z = vec![0.0; full_dim];
+                simd::gemv_row_major(&peel.matrix_a_inv, full_dim, full_dim, &u_diff, &mut z);
+                z
+            } else {
+                u_full
+            };
+            if z_full.len() != full_dim || !simd::all_finite(&z_full) {
+                return None;
+            }
+            out_ch.push(z_full);
+        }
+        Some(out_ch)
+    };
+
+    let lifted_chains: Vec<Option<Vec<Vec<f64>>>> = if cfg.parallel_chains {
+        par_map(n_chains, lift_chain)
+    } else {
+        (0..n_chains).map(lift_chain).collect()
+    };
+
+    let mut full_chains: Vec<Vec<Vec<f64>>> = Vec::with_capacity(n_chains);
+    for ch_opt in lifted_chains {
+        full_chains.push(ch_opt?);
+    }
+
+    diag.dim = full_dim;
+    diag.total_seconds = clock.elapsed();
+    diag.sampling_seconds = (diag.total_seconds - diag.warmup_seconds).max(0.0);
+    diag.n_chains = full_chains.len();
+    diag.draws_per_chain = full_chains.first().map_or(0, Vec::len);
+
+    Some(V06RunOutput {
+        chains: full_chains,
+        log_weights,
+        integral_estimate: None,
+        abstained: false,
+        abstain_reason: None,
+        diagnostics: diag,
+    })
+}
+
 /// Run Cascade v0.6 Layer-1 Black-Box inference on `target` (equivalent to
 /// [`run_cascade_v06_with_model`] with `model_graph = None`).
 pub fn run_cascade_v06<T: Target + Sync>(target: &T, cfg: &V06RunConfig) -> V06RunOutput {
@@ -2255,8 +2598,16 @@ pub fn run_cascade_v06_with_model<T: Target + Sync>(
     let mut discarded = None;
     let rejected = match remaining_cfg(prior_check_evals.saturating_add(reserve)) {
         Some(checked_cfg) => {
-            let mut out =
-                run_on_target(&compiled, model_graph, &checked_cfg, clock, peeled_compiled);
+            let mut out = try_run_stage0_gaussian_collapse(
+                &compiled,
+                mg,
+                &checked_cfg,
+                clock,
+                peeled_compiled,
+            )
+            .unwrap_or_else(|| {
+                run_on_target(&compiled, model_graph, &checked_cfg, clock, peeled_compiled)
+            });
             // Without draws there is nothing to audit or release.
             let audit = if out.chains.iter().all(Vec::is_empty) {
                 Ok(())
