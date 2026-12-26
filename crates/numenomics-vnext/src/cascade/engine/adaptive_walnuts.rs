@@ -2058,6 +2058,27 @@ pub fn run_adaptive_walnuts_with_counter<T: Target + Sync>(
     )
 }
 
+/// The scouted basins to weigh before the chains commit to any, or none if the scout showed that
+/// there is only one.
+///
+/// Pruned ones take part if they converged. The others are stalls in the tail, which every
+/// heavy-tailed target has. A start that did not converge does not show which basin it is in, so it
+/// counts as one of its own when the chance of an unseen basin is bounded (`BasinReport`). If none
+/// converged, that bound is one, and a single candidate is no sign of a single basin.
+fn basins_to_weigh<'a>(
+    kept: &'a [DiscoveredBasin],
+    pruned: &'a [DiscoveredBasin],
+) -> Vec<&'a DiscoveredBasin> {
+    let scouted: Vec<&DiscoveredBasin> = kept
+        .iter()
+        .chain(pruned.iter().filter(|b| b.converged))
+        .collect();
+    if scouted.len() == 1 && scouted[0].converged {
+        return Vec::new();
+    }
+    scouted
+}
+
 /// Full internal entry point supporting exchangeable `plate_blocks` and an optional Stage-1
 /// white-box partial non-centering hook invoked with exclusive `&mut T`.
 ///
@@ -2094,13 +2115,7 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
 
     diag.kernel = Some(CascadeKernel::AdaptiveWalnuts);
 
-    // If the scout saw more than one converged basin, weigh them before committing the chains to
-    // any. Unconverged pruned tail stalls are excluded so strictly unimodal heavy-tailed targets
-    // do not launch a multi-basin explorer tournament.
-    let scouted: Vec<&DiscoveredBasin> = basins
-        .iter()
-        .chain(pruned_basins.iter().filter(|b| b.converged))
-        .collect();
+    let scouted = basins_to_weigh(basins, pruned_basins);
     let n_converged_unpruned = basins.iter().filter(|b| b.converged).count();
     let ln_copies = symmetry.map_or(0.0, CoordinateSymmetry::ln_order);
     let window = WarmupWindow {
@@ -2112,7 +2127,7 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
         clock,
         deadline,
     };
-    let searches = uncapped && scouted.len() >= 2 && d <= MAX_EXPLORED_DIM && !window.over(budget);
+    let searches = uncapped && !scouted.is_empty() && d <= MAX_EXPLORED_DIM && !window.over(budget);
     let (starts, multi_basin_warmup) = if searches {
         let (starts, report) = explore_basins(
             &*target,
@@ -3741,6 +3756,31 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
 mod tests {
     use super::*;
     use crate::cascade::engine::subspace_funnel::FunnelBlock;
+
+    #[test]
+    fn one_scouted_basin_is_trusted_only_if_it_converged() {
+        let basin = |converged| DiscoveredBasin {
+            mode: vec![0.0],
+            diag_scale: vec![1.0],
+            mode_lp: 0.0,
+            elbo: 0.0,
+            weight: 1.0,
+            hit_count: 1,
+            converged,
+            local_chol: None,
+        };
+        let n = |kept: &[bool], pruned: &[bool]| {
+            let make = |flags: &[bool]| flags.iter().map(|c| basin(*c)).collect::<Vec<_>>();
+            basins_to_weigh(&make(kept), &make(pruned)).len()
+        };
+        assert_eq!(n(&[true], &[]), 0);
+        assert_eq!(n(&[true], &[false, false]), 0, "stalls in the tail");
+        assert_eq!(n(&[false], &[false, false]), 1, "no start converged");
+        assert_eq!(n(&[false], &[]), 1);
+        assert_eq!(n(&[true], &[true]), 2);
+        assert_eq!(n(&[true, false], &[false]), 2);
+        assert_eq!(n(&[], &[]), 0);
+    }
 
     struct IsoGauss2;
     impl Target for IsoGauss2 {
