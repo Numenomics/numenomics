@@ -131,10 +131,18 @@ fn eval_point_log_target(target: &dyn IntervalBoundTarget, x: &[f64]) -> Option<
     if v.is_finite() { Some(v) } else { None }
 }
 
-/// Estimate local slope `a_k` at the midpoint of `[lower, upper]` via central finite differences.
-fn estimate_cell_slope(target: &dyn IntervalBoundTarget, lower: &[f64], upper: &[f64]) -> Vec<f64> {
+/// Estimate local slope `a_k` at the midpoint of `[lower, upper]` via central finite differences,
+/// reusing `mid` scratch buffer across cells.
+fn estimate_cell_slope(
+    target: &dyn IntervalBoundTarget,
+    lower: &[f64],
+    upper: &[f64],
+    mid: &mut [f64],
+) -> Vec<f64> {
     let d = lower.len();
-    let mut mid: Vec<f64> = (0..d).map(|j| f64::midpoint(lower[j], upper[j])).collect();
+    for j in 0..d {
+        mid[j] = f64::midpoint(lower[j], upper[j]);
+    }
     let mut slope = vec![0.0; d];
 
     for j in 0..d {
@@ -145,10 +153,10 @@ fn estimate_cell_slope(target: &dyn IntervalBoundTarget, lower: &[f64], upper: &
         }
         let orig = mid[j];
         mid[j] = (orig + h).min(upper[j]);
-        let f_plus = eval_point_log_target(target, &mid);
+        let f_plus = eval_point_log_target(target, mid);
         let x_plus = mid[j];
         mid[j] = (orig - h).max(lower[j]);
-        let f_minus = eval_point_log_target(target, &mid);
+        let f_minus = eval_point_log_target(target, mid);
         let x_minus = mid[j];
         mid[j] = orig;
 
@@ -188,26 +196,65 @@ fn log_tilted_1d_integral(lo: f64, hi: f64, a: f64) -> f64 {
     }
 }
 
-/// Sample `X ~ density proportional to exp(a * x)` on `[lo, hi]` using inverse CDF.
-#[must_use]
-fn sample_tilted_1d(lo: f64, hi: f64, a: f64, u: f64) -> f64 {
-    let w = hi - lo;
-    let aw = a * w;
-    if aw.abs() < 1e-7 {
-        // Small-tilt Taylor inverse CDF: x = lo + w * (u + 0.5 * aw * u * (1 - u))
-        let frac = (u + 0.5 * aw * u * (1.0 - u)).clamp(0.0, 1.0);
-        return (lo + frac * w).clamp(lo, hi);
+/// Precomputed per-cell, per-axis parameters for fast box-truncated tilted inverse-CDF sampling.
+#[derive(Clone, Copy, Debug)]
+struct TiltedAxisPrecomp {
+    lo: f64,
+    hi: f64,
+    slope: f64,
+    w: f64,
+    aw: f64,
+    inv_a: f64,
+    /// `exp(-aw)` when `slope > 0.0`, `exp_m1(aw)` when `slope < 0.0`, unused when `small_tilt`.
+    exp_factor: f64,
+    small_tilt: bool,
+}
+
+impl TiltedAxisPrecomp {
+    #[inline]
+    fn new(lo: f64, hi: f64, a: f64) -> Self {
+        let w = hi - lo;
+        let aw = a * w;
+        let small_tilt = aw.abs() < 1e-7;
+        let (inv_a, exp_factor) = if small_tilt {
+            (0.0, 0.0)
+        } else if a > 0.0 {
+            (1.0 / a, (-aw).exp())
+        } else {
+            (1.0 / a, aw.exp_m1())
+        };
+        Self {
+            lo,
+            hi,
+            slope: a,
+            w,
+            aw,
+            inv_a,
+            exp_factor,
+            small_tilt,
+        }
     }
-    let x = if a > 0.0 {
-        // x = hi + (1/a) * ln(u + (1 - u) * exp(-a * w))
-        let inner = (1.0 - u).mul_add((-aw).exp(), u);
-        hi + inner.ln() / a
-    } else {
-        // a < 0: x = lo + (1/a) * ln(1 - u * (1 - exp(a * w)))
-        let inner = 1.0 + u * aw.exp_m1();
-        lo + inner.ln() / a
-    };
-    x.clamp(lo, hi)
+
+    /// Sample `X ~ density proportional to exp(a * x)` on `[lo, hi]` using precomputed inverse CDF.
+    #[inline]
+    #[must_use]
+    fn sample(self, u: f64) -> f64 {
+        if self.small_tilt {
+            // Small-tilt Taylor inverse CDF: x = lo + w * (u + 0.5 * aw * u * (1 - u))
+            let frac = (u + 0.5 * self.aw * u * (1.0 - u)).clamp(0.0, 1.0);
+            return (self.lo + frac * self.w).clamp(self.lo, self.hi);
+        }
+        let x = if self.slope > 0.0 {
+            // x = hi + (1/a) * ln(u + (1 - u) * exp(-a * w))
+            let inner = (1.0 - u).mul_add(self.exp_factor, u);
+            self.hi + inner.ln() * self.inv_a
+        } else {
+            // a < 0: x = lo + (1/a) * ln(1 + u * expm1(a * w))
+            let inner = 1.0 + u * self.exp_factor;
+            self.lo + inner.ln() * self.inv_a
+        };
+        x.clamp(self.lo, self.hi)
+    }
 }
 
 /// Construct a sound [`BspCellState`] with outward-rounded mass bounds matching `CrownOsVerifier`.
@@ -217,10 +264,11 @@ fn build_cell_state(
     upper: Vec<f64>,
     transcendental_env: f64,
     use_tilted: bool,
+    mid_scratch: &mut [f64],
 ) -> Result<BspCellState, OracleError> {
     let dim = lower.len();
     let slope = if use_tilted {
-        estimate_cell_slope(target, &lower, &upper)
+        estimate_cell_slope(target, &lower, &upper, mid_scratch)
     } else {
         vec![0.0; dim]
     };
@@ -311,42 +359,44 @@ fn build_cell_state(
     })
 }
 
-/// Evaluate a single exact rejection-sampling proposal indexed by `proposal_idx`.
+/// Evaluate a single exact rejection-sampling proposal indexed by `proposal_idx`
+/// into caller-owned scratch buffer `x_buf` (zero heap allocations per proposal).
 ///
-/// Returns `Some(x)` if accepted, or `None` if rejected or outside target support.
-fn eval_rejection_proposal(
+/// Returns `true` if accepted (leaving the accepted draw in `x_buf`), or `false` if rejected.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn eval_rejection_proposal_into(
     target: &dyn IntervalBoundTarget,
-    cells: &[BspCellState],
+    intercepts: &[f64],
+    axes_flat: &[TiltedAxisPrecomp],
     cdf: &[f64],
     dim: usize,
     seed: u64,
     proposal_idx: usize,
-) -> Option<Vec<f64>> {
+    x_buf: &mut [f64],
+) -> bool {
     let mut rng = Substream::new(seed, PhaseDomain::Production, 0, proposal_idx as u64);
 
     let u_cell = rng.uniform_f64();
     let cell_idx = cdf
         .partition_point(|&p| p < u_cell)
-        .min(cells.len().saturating_sub(1));
-    let cell = &cells[cell_idx];
+        .min(intercepts.len().saturating_sub(1));
 
-    let mut x_buf = vec![0.0; dim];
-    let mut linear_env = cell.linear_intercept;
-    for (j, x_slot) in x_buf.iter_mut().enumerate().take(dim) {
+    let axes = &axes_flat[cell_idx * dim..(cell_idx + 1) * dim];
+    let mut linear_env = intercepts[cell_idx];
+    for (x_slot, ax) in x_buf.iter_mut().zip(axes.iter()) {
         let u_j = rng.uniform_f64();
-        let xj = sample_tilted_1d(cell.lower[j], cell.upper[j], cell.linear_slope[j], u_j);
+        let xj = ax.sample(u_j);
         *x_slot = xj;
-        linear_env += cell.linear_slope[j] * xj;
+        linear_env += ax.slope * xj;
     }
 
-    let log_p = eval_point_log_target(target, &x_buf)?;
+    let Some(log_p) = eval_point_log_target(target, x_buf) else {
+        return false;
+    };
     let log_alpha = (log_p - linear_env).min(0.0);
     let u_acc = rng.uniform_f64();
-    if u_acc.ln() <= log_alpha {
-        Some(x_buf)
-    } else {
-        None
-    }
+    u_acc.ln() <= log_alpha
 }
 
 /// Execute Paper 05 CROWN-OS\*: adaptive guillotine BSP refinement, independent certification via
@@ -400,12 +450,14 @@ pub fn run_crown_os(
         });
     }
 
+    let mut mid_scratch = vec![0.0; dim];
     let root_cell = build_cell_state(
         spec.target.as_ref(),
         spec.domain_lower.clone(),
         spec.domain_upper.clone(),
         config.transcendental_error_envelope,
         config.use_tilted_envelopes,
+        &mut mid_scratch,
     )?;
     let mut total_lo = root_cell.mass_lo;
     let mut total_hi = exterior_tail + root_cell.mass_hi;
@@ -455,48 +507,24 @@ pub fn run_crown_os(
         let left_lo = parent.lower.clone();
         let right_hi = parent.upper.clone();
 
-        #[cfg(feature = "parallel")]
-        let (left_cell, right_cell) = {
-            let (left_res, right_res) = rayon::join(
-                || {
-                    build_cell_state(
-                        spec.target.as_ref(),
-                        left_lo,
-                        left_hi,
-                        config.transcendental_error_envelope,
-                        config.use_tilted_envelopes,
-                    )
-                },
-                || {
-                    build_cell_state(
-                        spec.target.as_ref(),
-                        right_lo,
-                        right_hi,
-                        config.transcendental_error_envelope,
-                        config.use_tilted_envelopes,
-                    )
-                },
-            );
-            (left_res?, right_res?)
-        };
-
-        #[cfg(not(feature = "parallel"))]
-        let (left_cell, right_cell) = (
-            build_cell_state(
-                spec.target.as_ref(),
-                left_lo,
-                left_hi,
-                config.transcendental_error_envelope,
-                config.use_tilted_envelopes,
-            )?,
-            build_cell_state(
-                spec.target.as_ref(),
-                right_lo,
-                right_hi,
-                config.transcendental_error_envelope,
-                config.use_tilted_envelopes,
-            )?,
-        );
+        // Build child states directly in-thread: each ~300 ns evaluation is far below
+        // Rayon join overhead, keeping the BSP refinement fast and bit-identical.
+        let left_cell = build_cell_state(
+            spec.target.as_ref(),
+            left_lo,
+            left_hi,
+            config.transcendental_error_envelope,
+            config.use_tilted_envelopes,
+            &mut mid_scratch,
+        )?;
+        let right_cell = build_cell_state(
+            spec.target.as_ref(),
+            right_lo,
+            right_hi,
+            config.transcendental_error_envelope,
+            config.use_tilted_envelopes,
+            &mut mid_scratch,
+        )?;
 
         total_lo =
             (total_lo - cells[worst_idx].mass_lo + left_cell.mass_lo + right_cell.mass_lo).max(0.0);
@@ -583,40 +611,121 @@ pub fn run_crown_os(
             *last = 1.0;
         }
 
+        let mut intercepts = Vec::with_capacity(cells.len());
+        let mut axes_flat = Vec::with_capacity(cells.len() * dim);
+        for c in &cells {
+            intercepts.push(c.linear_intercept);
+            for j in 0..dim {
+                axes_flat.push(TiltedAxisPrecomp::new(
+                    c.lower[j],
+                    c.upper[j],
+                    c.linear_slope[j],
+                ));
+            }
+        }
+
         accepted_samples = Vec::with_capacity(config.n_exact_samples * dim);
+        let mut local_x = vec![0.0_f64; dim];
 
         #[cfg(feature = "parallel")]
         {
+            const PAR_THRESHOLD: usize = 512;
+            const CHUNK_SIZE: usize = 256;
+
             while n_accepted < config.n_exact_samples
                 && n_proposals < config.max_rejection_proposals
             {
                 let remaining_needed = config.n_exact_samples - n_accepted;
                 let remaining_budget = config.max_rejection_proposals - n_proposals;
-                let batch_len = remaining_needed.min(remaining_budget);
-                let batch_start = n_proposals;
 
-                let batch_results: Vec<Option<Vec<f64>>> = (0..batch_len)
-                    .into_par_iter()
-                    .map(|offset| {
-                        eval_rejection_proposal(
+                // Adaptive batch size from prior cell-mass ratio (wave 1) or empirical acceptance
+                // rate (wave 2+), clamped to avoid excessive overshoot while minimizing Rayon waves.
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let est_props = if n_proposals == 0 {
+                    let rate_est = if total_lo > 0.0 && log_total_mass.is_finite() {
+                        (total_lo / log_total_mass.exp()).clamp(0.15, 1.0)
+                    } else {
+                        0.5
+                    };
+                    (((remaining_needed as f64) * 1.05 / rate_est).ceil() as usize)
+                        .max(remaining_needed)
+                        .min(remaining_needed.saturating_mul(8).max(4096))
+                } else {
+                    let est_rate = ((n_accepted as f64) + 1.0) / ((n_proposals as f64) + 2.0);
+                    (((remaining_needed as f64) * 1.15 / est_rate).ceil() as usize)
+                        .max(remaining_needed)
+                        .min(65_536)
+                };
+                let batch_len = est_props.min(remaining_budget);
+
+                if batch_len < PAR_THRESHOLD {
+                    for _ in 0..batch_len {
+                        let prop_idx = n_proposals;
+                        n_proposals += 1;
+                        if eval_rejection_proposal_into(
                             spec.target.as_ref(),
-                            &cells,
+                            &intercepts,
+                            &axes_flat,
                             &cdf,
                             dim,
                             config.seed,
-                            batch_start + offset,
-                        )
-                    })
+                            prop_idx,
+                            &mut local_x,
+                        ) {
+                            accepted_samples.extend_from_slice(&local_x);
+                            n_accepted += 1;
+                            if n_accepted == config.n_exact_samples {
+                                break;
+                            }
+                        }
+                    }
+                    continue;
+                }
+
+                let batch_start = n_proposals;
+                let n_chunks = batch_len.div_ceil(CHUNK_SIZE);
+                let chunk_results: Vec<(usize, Vec<f64>, Vec<u16>)> = (0..n_chunks)
+                    .into_par_iter()
+                    .map_init(
+                        || vec![0.0_f64; dim],
+                        |worker_x, chunk_idx| {
+                            let rel_start = chunk_idx * CHUNK_SIZE;
+                            let len = (batch_len - rel_start).min(CHUNK_SIZE);
+                            let mut chunk_samples = Vec::new();
+                            let mut chunk_rel_idx = Vec::new();
+                            for rel in 0..len {
+                                if eval_rejection_proposal_into(
+                                    spec.target.as_ref(),
+                                    &intercepts,
+                                    &axes_flat,
+                                    &cdf,
+                                    dim,
+                                    config.seed,
+                                    batch_start + rel_start + rel,
+                                    worker_x,
+                                ) {
+                                    chunk_samples.extend_from_slice(worker_x);
+                                    #[allow(clippy::cast_possible_truncation)]
+                                    chunk_rel_idx.push(rel as u16);
+                                }
+                            }
+                            (len, chunk_samples, chunk_rel_idx)
+                        },
+                    )
                     .collect();
 
-                for res in batch_results {
-                    n_proposals += 1;
-                    if let Some(sample) = res {
-                        accepted_samples.extend_from_slice(&sample);
-                        n_accepted += 1;
-                        if n_accepted == config.n_exact_samples {
-                            break;
-                        }
+                for (len, chunk_samples, chunk_rel_idx) in chunk_results {
+                    let needed = config.n_exact_samples - n_accepted;
+                    if chunk_rel_idx.len() < needed {
+                        accepted_samples.extend_from_slice(&chunk_samples);
+                        n_accepted += chunk_rel_idx.len();
+                        n_proposals += len;
+                    } else {
+                        let last_rel = usize::from(chunk_rel_idx[needed - 1]);
+                        accepted_samples.extend_from_slice(&chunk_samples[..needed * dim]);
+                        n_accepted += needed;
+                        n_proposals += last_rel + 1;
+                        break;
                     }
                 }
             }
@@ -629,15 +738,17 @@ pub fn run_crown_os(
             {
                 let prop_idx = n_proposals;
                 n_proposals += 1;
-                if let Some(sample) = eval_rejection_proposal(
+                if eval_rejection_proposal_into(
                     spec.target.as_ref(),
-                    &cells,
+                    &intercepts,
+                    &axes_flat,
                     &cdf,
                     dim,
                     config.seed,
                     prop_idx,
+                    &mut local_x,
                 ) {
-                    accepted_samples.extend_from_slice(&sample);
+                    accepted_samples.extend_from_slice(&local_x);
                     n_accepted += 1;
                 }
             }
