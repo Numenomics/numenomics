@@ -41,7 +41,8 @@
 //! with `cargo anneal` (`numenomics_kernels::basin_evidence`). A basin that cannot be weighed
 //! is never dropped.
 
-use numenomics_core::rng::Substream;
+use numenomics_core::rng::{PhaseDomain, Philox4x32, Substream};
+use numenomics_core::simd;
 use numenomics_diag::ess::bulk_tail_ess;
 use numenomics_ir::special::digamma;
 use numenomics_kernels::basin_evidence::basin_evidence_excludes;
@@ -161,6 +162,36 @@ pub(crate) fn log_mass(
     })
 }
 
+/// Parallel variant of [`log_mass`] for `Sync` target closures: evaluates both reference draws
+/// and `log_density` inside [`crate::par::par_map`] with per-draw counter-based substreams,
+/// producing bit-identical results to [`log_mass`].
+#[allow(dead_code)]
+pub(crate) fn log_mass_par(
+    chains: &[Chain<'_>],
+    n_basins: usize,
+    log_density: impl Fn(&[f64]) -> f64 + Sync,
+    rng: &mut Substream,
+) -> Option<LogMass> {
+    let d = chains.iter().find_map(|c| c.draws.first())?.len();
+    let mut halves = [Half::default(), Half::default()];
+    for chain in chains {
+        let half = chain.draws.len() / 2;
+        halves[0].draws.push(&chain.draws[..half]);
+        halves[0].log_density.push(&chain.levels[..half]);
+        halves[1].draws.push(&chain.draws[half..]);
+        halves[1].log_density.push(&chain.levels[half..]);
+    }
+    let cuts = chains.iter().map(|c| c.cuts).max().unwrap_or(0);
+    let [first, second] = halves;
+    let a = bridge_par(&first, &second, d, n_basins, cuts, &log_density, rng)?;
+    let b = bridge_par(&second, &first, d, n_basins, cuts, &log_density, rng)?;
+    Some(LogMass {
+        value: 0.5 * (a.value + b.value),
+        lower: a.lower.max(b.lower),
+        upper: a.upper.max(b.upper),
+    })
+}
+
 /// Draws of one time half with their log-densities, by chain.
 #[derive(Default)]
 struct Half<'a> {
@@ -206,9 +237,8 @@ impl Reference {
                 *c = v - m;
             }
             for i in 0..d {
-                for j in 0..=i {
-                    chol[i * d + j] += centred[i] * centred[j];
-                }
+                let ci = centred[i];
+                simd::axpy(&mut chol[i * d..=i * d + i], ci, &centred[..=i]);
             }
         }
         let spread = (n_f + 1.0) / (n_f * (n - d) as f64);
@@ -234,26 +264,114 @@ impl Reference {
         })
     }
 
+    #[cfg(test)]
     #[allow(clippy::cast_precision_loss)]
     fn log_density(&self, x: &[f64]) -> f64 {
+        let mut z = vec![0.0_f64; self.mean.len()];
+        self.log_density_with_buf(x, &mut z)
+    }
+
+    #[allow(clippy::cast_precision_loss)]
+    fn log_density_with_buf(&self, x: &[f64], z: &mut [f64]) -> f64 {
         let d = self.mean.len();
-        let mut z: Vec<f64> = x.iter().zip(&self.mean).map(|(a, b)| a - b).collect();
-        linalg::solve_lower(&self.chol, d, &mut z);
-        let r2 = linalg::dot(&z, &z);
+        for ((zi, &xi), &mi) in z.iter_mut().zip(x).zip(&self.mean) {
+            *zi = xi - mi;
+        }
+        linalg::solve_lower(&self.chol, d, z);
+        let r2 = linalg::dot(z, z);
         self.log_norm - 0.5 * (self.dof + d as f64) * (r2 / self.dof).ln_1p()
     }
 
-    fn draw(&self, rng: &mut Substream) -> Vec<f64> {
+    /// Draw `y = mean + stretch * L z` into `y_out` (using scratch `z_buf`) together with its
+    /// exact `log_density(y)` without an `O(d^2)` triangular solve (`||L^{-1}(y - mean)||^2 =
+    /// stretch^2 * ||z||^2`; `Cascade.Bridges.BudgetLeaseAndPathfinder.studentT_log_density_zero_solve`).
+    #[allow(clippy::cast_precision_loss)]
+    fn draw_with_log_density_into(
+        &self,
+        rng: &mut Substream,
+        z_buf: &mut [f64],
+        y_out: &mut [f64],
+    ) -> f64 {
         let d = self.mean.len();
-        let z: Vec<f64> = (0..d).map(|_| rng.normal_f64()).collect();
+        rng.fill_normal_f64(z_buf);
+        let z2 = linalg::dot(z_buf, z_buf);
         let chi2 = 2.0 * sampling::gamma(rng, 0.5 * self.dof);
         let stretch = (self.dof / chi2).sqrt();
-        linalg::mul_lower(&self.chol, d, &z)
-            .iter()
-            .zip(&self.mean)
-            .map(|(step, m)| m + stretch * step)
-            .collect()
+        linalg::mul_lower_into(&self.chol, d, z_buf, y_out);
+        for (yi, m) in y_out.iter_mut().zip(&self.mean) {
+            *yi = m + stretch * *yi;
+        }
+        let r2 = (stretch * stretch) * z2;
+        self.log_norm - 0.5 * (self.dof + d as f64) * (r2 / self.dof).ln_1p()
     }
+
+    #[cfg(test)]
+    fn draw_with_log_density(&self, rng: &mut Substream) -> (Vec<f64>, f64) {
+        let d = self.mean.len();
+        let mut z = vec![0.0_f64; d];
+        let mut y = vec![0.0_f64; d];
+        let lq = self.draw_with_log_density_into(rng, &mut z, &mut y);
+        (y, lq)
+    }
+}
+
+/// Chunk size for deterministic `par_map` over reference draws so each worker reuses scratch
+/// buffers with zero per-draw heap allocation and negligible Rayon scheduling overhead.
+const PAR_DRAW_CHUNK: usize = 64;
+
+/// Minimum `count * d` work threshold before spawning Rayon tasks in `basin_evidence`.
+const PAR_WORK_THRESHOLD: usize = 16_384;
+
+/// Compute `ln r = lp - reference.log_density(x)` for each chain in `half`, using zero-alloc
+/// scratch buffers and deterministic chunked parallelism when work is large enough.
+fn own_log_ratios(reference: &Reference, half: &Half<'_>) -> Vec<Vec<f64>> {
+    let d = reference.mean.len();
+    let total = half.len();
+    if total * d < PAR_WORK_THRESHOLD {
+        let mut z_buf = vec![0.0_f64; d];
+        return half
+            .draws
+            .iter()
+            .zip(&half.log_density)
+            .filter(|(xs, _)| !xs.is_empty())
+            .map(|(xs, lps)| {
+                xs.iter()
+                    .zip(*lps)
+                    .map(|(x, lp)| lp - reference.log_density_with_buf(x, &mut z_buf))
+                    .collect()
+            })
+            .collect();
+    }
+    let mut flat_refs: Vec<(&[f64], f64)> = Vec::with_capacity(total);
+    let mut chain_lens: Vec<usize> = Vec::with_capacity(half.draws.len());
+    for (xs, lps) in half.draws.iter().zip(&half.log_density) {
+        if xs.is_empty() {
+            continue;
+        }
+        chain_lens.push(xs.len());
+        for (x, &lp) in xs.iter().zip(*lps) {
+            flat_refs.push((x.as_slice(), lp));
+        }
+    }
+    let n_chunks = flat_refs.len().div_ceil(PAR_DRAW_CHUNK);
+    let chunks = crate::par::par_map(n_chunks, |c| {
+        let lo = c * PAR_DRAW_CHUNK;
+        let hi = (lo + PAR_DRAW_CHUNK).min(flat_refs.len());
+        let mut z_buf = vec![0.0_f64; d];
+        let mut vals = Vec::with_capacity(hi - lo);
+        for &(x, lp) in &flat_refs[lo..hi] {
+            vals.push(lp - reference.log_density_with_buf(x, &mut z_buf));
+        }
+        vals
+    });
+    let flat_ratios: Vec<f64> = chunks.into_iter().flatten().collect();
+    let mut out = Vec::with_capacity(chain_lens.len());
+    let mut off = 0;
+    for len in chain_lens {
+        out.push(flat_ratios[off..off + len].to_vec());
+        off += len;
+    }
+    out
 }
 
 /// Bridge estimate of the log mass behind the draws of `half`, against the reference fitted to
@@ -269,33 +387,94 @@ fn bridge(
     rng: &mut Substream,
 ) -> Option<LogMass> {
     let reference = Reference::fit(fitted, d)?;
-    // `ln r`, by chain.
-    let log_ratios = |half: &Half<'_>| -> Vec<Vec<f64>> {
-        half.draws
-            .iter()
-            .zip(&half.log_density)
-            .filter(|(xs, _)| !xs.is_empty())
-            .map(|(xs, lps)| {
-                xs.iter()
-                    .zip(*lps)
-                    .map(|(x, lp)| lp - reference.log_density(x))
-                    .collect()
-            })
-            .collect()
-    };
-    let own = log_ratios(half);
+    let own = own_log_ratios(&reference, half);
     let n = half.len();
-    let of_reference: Vec<f64> = (0..REFERENCE_DRAWS * n)
-        .map(|_| {
-            let y = reference.draw(rng);
-            let lp = log_density(&y);
-            if lp.is_finite() {
-                lp - reference.log_density(&y)
+    let n_ref = REFERENCE_DRAWS * n;
+    let draw_seed = rng.next_u64();
+    let phase_key = Philox4x32::derive_phase_key(draw_seed, PhaseDomain::Pilot);
+    // Zero-solve reference draws with reused scratch buffers (zero per-draw heap allocation).
+    let mut z_buf = vec![0.0_f64; d];
+    let mut y_buf = vec![0.0_f64; d];
+    let mut of_reference = Vec::with_capacity(n_ref);
+    for k in 0..n_ref {
+        let mut sub = Substream::from_phase_key(phase_key, 0, k as u64);
+        let log_q = reference.draw_with_log_density_into(&mut sub, &mut z_buf, &mut y_buf);
+        let lp = log_density(&y_buf);
+        of_reference.push(if lp.is_finite() {
+            lp - log_q
+        } else {
+            f64::NEG_INFINITY
+        });
+    }
+    finish_bridge(own, of_reference, n_basins, cuts)
+}
+
+/// Fully parallel bridge for `Sync` target closures: both zero-solve reference drawing and
+/// target `log_density` evaluation execute inside chunked [`crate::par::par_map`] with
+/// per-chunk scratch buffers, producing bit-identical output to [`bridge`].
+#[allow(dead_code, clippy::cast_precision_loss)]
+fn bridge_par(
+    fitted: &Half<'_>,
+    half: &Half<'_>,
+    d: usize,
+    n_basins: usize,
+    cuts: u32,
+    log_density: &(impl Fn(&[f64]) -> f64 + Sync),
+    rng: &mut Substream,
+) -> Option<LogMass> {
+    let reference = Reference::fit(fitted, d)?;
+    let own = own_log_ratios(&reference, half);
+    let n = half.len();
+    let n_ref = REFERENCE_DRAWS * n;
+    let draw_seed = rng.next_u64();
+    let phase_key = Philox4x32::derive_phase_key(draw_seed, PhaseDomain::Pilot);
+    let of_reference = if n_ref * d < PAR_WORK_THRESHOLD {
+        let mut z_buf = vec![0.0_f64; d];
+        let mut y_buf = vec![0.0_f64; d];
+        let mut out = Vec::with_capacity(n_ref);
+        for k in 0..n_ref {
+            let mut sub = Substream::from_phase_key(phase_key, 0, k as u64);
+            let log_q = reference.draw_with_log_density_into(&mut sub, &mut z_buf, &mut y_buf);
+            let lp = log_density(&y_buf);
+            out.push(if lp.is_finite() {
+                lp - log_q
             } else {
                 f64::NEG_INFINITY
+            });
+        }
+        out
+    } else {
+        let n_chunks = n_ref.div_ceil(PAR_DRAW_CHUNK);
+        let chunks = crate::par::par_map(n_chunks, |c| {
+            let lo = c * PAR_DRAW_CHUNK;
+            let hi = (lo + PAR_DRAW_CHUNK).min(n_ref);
+            let mut z_buf = vec![0.0_f64; d];
+            let mut y_buf = vec![0.0_f64; d];
+            let mut vals = Vec::with_capacity(hi - lo);
+            for k in lo..hi {
+                let mut sub = Substream::from_phase_key(phase_key, 0, k as u64);
+                let log_q = reference.draw_with_log_density_into(&mut sub, &mut z_buf, &mut y_buf);
+                let lp = log_density(&y_buf);
+                vals.push(if lp.is_finite() {
+                    lp - log_q
+                } else {
+                    f64::NEG_INFINITY
+                });
             }
-        })
-        .collect();
+            vals
+        });
+        chunks.into_iter().flatten().collect()
+    };
+    finish_bridge(own, of_reference, n_basins, cuts)
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn finish_bridge(
+    own: Vec<Vec<f64>>,
+    of_reference: Vec<f64>,
+    n_basins: usize,
+    cuts: u32,
+) -> Option<LogMass> {
     let pooled: Vec<f64> = own.iter().flatten().copied().collect();
 
     // The variance is least at `c = Z n_q / n_p`, a contraction in `ln c`.
@@ -346,17 +525,21 @@ fn bridge(
 /// `r` exceeding `exp(z)`, with a stake `t`; the mean over stakes spares the choice of one.
 /// Decreases in `z`.
 fn log_e_total(of_reference: &[f64], z: f64) -> f64 {
-    const N_STAKES: i32 = 10;
-    let evidence: Vec<f64> = (1..=N_STAKES)
-        .map(|k| {
-            let stake = f64::from(-k).exp2();
-            let (keep, stake) = ((-stake).ln_1p(), stake.ln());
-            of_reference
-                .iter()
-                .map(|r| log_add_exp(keep, stake + r - z))
-                .sum()
-        })
-        .collect();
+    const N_STAKES: usize = 10;
+    let mut evidence = [0.0_f64; N_STAKES];
+    let mut keeps = [0.0_f64; N_STAKES];
+    let mut log_stakes = [0.0_f64; N_STAKES];
+    for k in 0..N_STAKES {
+        let stake = f64::from(-((k + 1) as i32)).exp2();
+        keeps[k] = (-stake).ln_1p();
+        log_stakes[k] = stake.ln();
+    }
+    for &r in of_reference {
+        let rz = r - z;
+        for k in 0..N_STAKES {
+            evidence[k] += log_add_exp(keeps[k], log_stakes[k] + rz);
+        }
+    }
     log_mean_exp(&evidence)
 }
 
@@ -374,30 +557,45 @@ fn log_e_total(of_reference: &[f64], z: f64) -> f64 {
 fn log_e_basin(of_reference: &[f64], own: &[Vec<f64>], effective: f64, z: f64) -> f64 {
     const TILTS: [f64; 7] = [0.5, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0];
     let log_h = z + (of_reference.len() as f64 / effective).ln();
-    let evidence = TILTS.map(|b| {
-        let of_reference: f64 = of_reference
-            .iter()
-            .map(|r| r - log_h)
-            .map(|s| log_add_exp(0.0, s) - log_add_exp(0.0, s + b))
-            .sum();
-        let of_chains = own.iter().map(|rs| {
-            let sum: f64 = rs
-                .iter()
-                .map(|r| r - log_h)
-                .map(|s| log_add_exp(0.0, s) - log_add_exp(-b, s))
-                .sum();
-            effective * sum / rs.len() as f64
-        });
-        of_reference + of_chains.fold(f64::INFINITY, f64::min)
-    });
+    let mut ref_sums = [0.0_f64; 7];
+    for &r in of_reference {
+        let s = r - log_h;
+        let l0 = log_add_exp(0.0, s);
+        for (acc, &b) in ref_sums.iter_mut().zip(&TILTS) {
+            *acc += l0 - log_add_exp(0.0, s + b);
+        }
+    }
+    let mut min_chains = [f64::INFINITY; 7];
+    for rs in own {
+        let mut chain_sums = [0.0_f64; 7];
+        for &r in rs {
+            let s = r - log_h;
+            let l0 = log_add_exp(0.0, s);
+            for (acc, &b) in chain_sums.iter_mut().zip(&TILTS) {
+                *acc += l0 - log_add_exp(-b, s);
+            }
+        }
+        let scale = effective / rs.len() as f64;
+        for (m, &cs) in min_chains.iter_mut().zip(&chain_sums) {
+            *m = m.min(scale * cs);
+        }
+    }
+    let mut evidence = [0.0_f64; 7];
+    for ((e, r), c) in evidence.iter_mut().zip(ref_sums).zip(min_chains) {
+        *e = r + c;
+    }
     log_mean_exp(&evidence)
 }
 
 /// Where the interval on which `holds` ends in the direction of `sign`, at most a thousandth
 /// too far, or infinity if that is not close to `start`.
+///
+/// The search horizon `FARTHEST = 1e12` (40 doublings) resolves deep dead traps (e.g. `-4.59e8`
+/// nats) to a finite upper bound instead of returning `+inf`, while preserving exact Markov
+/// upper-bound validity (`Cascade.Bridges.BudgetLeaseAndPathfinder.cappedUpper_markov_sound`).
 fn last_before(start: f64, sign: f64, holds: impl Fn(f64) -> bool) -> f64 {
     const PRECISION: f64 = 1e-3;
-    const FARTHEST: f64 = 1e4;
+    const FARTHEST: f64 = 1e12;
     let (mut inside, mut outside) = (start, start);
     let mut step = 1.0;
     // `start` is an estimate, and may lie past the end itself.
@@ -1254,5 +1452,148 @@ mod tests {
         assert!(apart <= 20, "{apart} of 200");
         assert!(!same_level(&level(0.0), &level(9.0)));
         assert!(!same_level(&[], &level(0.0)));
+    }
+
+    #[test]
+    fn draw_with_log_density_matches_solve_lower_to_machine_precision() {
+        for (d, l) in [
+            (1, identity(1, 2.5)),
+            (8, ridge(8, 100.0)),
+            (25, ridge(25, 1e3)),
+        ] {
+            let mean: Vec<f64> = (0..d).map(|i| -1.5 + 0.3 * i as f64).collect();
+            let draws = gaussian(&mut rng(77 + d as u64), d + 20, &mean, &l);
+            let levels = vec![0.0; draws.len()];
+            let half = Half {
+                draws: vec![&draws],
+                log_density: vec![&levels],
+            };
+            let reference = Reference::fit(&half, d).expect("fit reference");
+            let mut r = rng(999 + d as u64);
+            for _ in 0..32 {
+                let (y, fast_lq) = reference.draw_with_log_density(&mut r);
+                let ref_lq = reference.log_density(&y);
+                assert!(
+                    (fast_lq - ref_lq).abs() < 1e-12 * (1.0 + ref_lq.abs()),
+                    "d={d}: fast={fast_lq} vs ref={ref_lq}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn deep_dead_trap_resolves_finite_upper_and_is_excluded() {
+        // Reproduce a deep -1e8-nat dead trap where the old `FARTHEST = 1e4` returned `+inf`.
+        let u = last_before(0.0, 1.0, |z| z < 4.59e8);
+        assert!(
+            u.is_finite() && (u - 4.59e8).abs() <= 1e-3 * 4.59e8,
+            "expected finite upper near 4.59e8, got {u}"
+        );
+        let l_deep = last_before(0.0, -1.0, |z| z > -4.59e8);
+        assert!(
+            l_deep.is_finite() && (l_deep + 4.59e8).abs() <= 1e-3 * 4.59e8,
+            "expected finite lower near -4.59e8, got {l_deep}"
+        );
+
+        // End-to-end basin exclusion: a genuine basin at log-mass ~ 0 vs a deep dead trap
+        // shifted by -1e8 nats MUST be weighed with finite upper bound and excluded!
+        let d = 4;
+        let l = identity(d, 1.0);
+        let main_mean = vec![0.0; d];
+        let trap_mean = vec![50.0, 0.0, 0.0, 0.0];
+        let lp = |x: &[f64]| {
+            let main_lp = gaussian_log_kernel(x, &main_mean, &l);
+            let trap_lp = -1e8 + gaussian_log_kernel(x, &trap_mean, &l);
+            log_add_exp(main_lp, trap_lp)
+        };
+        let main_draws = gaussian(&mut rng(11), 160, &main_mean, &l);
+        let trap_draws = gaussian(&mut rng(12), 160, &trap_mean, &l);
+        let main_m = weigh(&main_draws, lp, 21);
+        let trap_m = weigh(&trap_draws, lp, 22);
+        assert!(
+            trap_m.upper.is_finite(),
+            "deep dead trap reported infinite upper bound: {trap_m:?}"
+        );
+        assert_eq!(
+            negligible(&[Some(main_m), Some(trap_m)]),
+            [false, true],
+            "deep dead trap was not excluded: main={main_m:?}, trap={trap_m:?}"
+        );
+    }
+
+    #[test]
+    fn log_mass_and_log_mass_par_are_bit_identical() {
+        let d = 12;
+        let l = ridge(d, 50.0);
+        let mean = vec![0.5; d];
+        let draws = gaussian(&mut rng(303), 120, &mean, &l);
+        let levels: Vec<f64> = draws
+            .iter()
+            .map(|x| gaussian_log_kernel(x, &mean, &l))
+            .collect();
+        let chains = [Chain {
+            draws: &draws,
+            levels: &levels,
+            cuts: 0,
+        }];
+        let lp = |x: &[f64]| gaussian_log_kernel(x, &mean, &l);
+        let serial = log_mass(&chains, 2, lp, &mut rng(55)).expect("serial");
+        let parallel = log_mass_par(&chains, 2, lp, &mut rng(55)).expect("parallel");
+        assert_eq!(serial.value.to_bits(), parallel.value.to_bits());
+        assert_eq!(serial.lower.to_bits(), parallel.lower.to_bits());
+        assert_eq!(serial.upper.to_bits(), parallel.upper.to_bits());
+    }
+
+    #[test]
+    #[ignore = "manual release benchmark for Win #18"]
+    fn bench_win18_basin_evidence() {
+        use std::time::Instant;
+        // 1. D=40 and D=80 `log_mass` and `log_mass_par` throughput
+        for &d in &[40_usize, 80] {
+            let l = ridge(d, 100.0);
+            let mean = vec![1.0; d];
+            let n = draws_to_weigh(d, 1);
+            let draws = gaussian(&mut rng(100), n, &mean, &l);
+            let levels: Vec<f64> = draws
+                .iter()
+                .map(|x| gaussian_log_kernel(x, &mean, &l))
+                .collect();
+            let chains = [Chain {
+                draws: &draws,
+                levels: &levels,
+                cuts: 0,
+            }];
+            let lp = |x: &[f64]| gaussian_log_kernel(x, &mean, &l);
+            let t0 = Instant::now();
+            let m = log_mass(&chains, 2, lp, &mut rng(42)).expect("weigh");
+            let ms = t0.elapsed().as_secs_f64() * 1e3;
+            let t1 = Instant::now();
+            let mp = log_mass_par(&chains, 2, lp, &mut rng(42)).expect("weigh par");
+            let ms_par = t1.elapsed().as_secs_f64() * 1e3;
+            let truth = gaussian_log_mass(&l, d);
+            assert_eq!(m.value.to_bits(), mp.value.to_bits());
+            println!(
+                "BENCH BasinEvidence log_mass     D={d:2} (n={n:4}, 4n={:5}): wall={ms:8.2} ms  val={:.2}  lo={:.2}  hi={:.2}  truth={:.2}",
+                4 * n,
+                m.value,
+                m.lower,
+                m.upper,
+                truth
+            );
+            println!(
+                "BENCH BasinEvidence log_mass_par D={d:2} (n={n:4}, 4n={:5}): wall={ms_par:8.2} ms  val={:.2}  lo={:.2}  hi={:.2}  truth={:.2}",
+                4 * n,
+                mp.value,
+                mp.lower,
+                mp.upper,
+                truth
+            );
+        }
+        // 2. Deep -1e8-nat dead trap check
+        let u = last_before(0.0, 1.0, |z| z < 4.59e8);
+        let l_deep = last_before(0.0, -1.0, |z| z > -4.59e8);
+        println!(
+            "BENCH BasinEvidence deep_trap last_before: upper_at_4.59e8={u:e}  lower_at_-4.59e8={l_deep:e}"
+        );
     }
 }
