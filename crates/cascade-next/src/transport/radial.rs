@@ -2,7 +2,8 @@
 
 pub(in crate::transport) mod search;
 use super::{Density, Substream, norm2};
-use numenomics_ir::linalg::{cholesky_f64, solve_upper_t};
+use crate::shell::transpose_lower;
+use numenomics_core::simd;
 
 pub(super) struct Radial {
     modes: Vec<Mode>,
@@ -18,7 +19,8 @@ pub(super) enum Tails {
 
 struct Mode {
     center: Vec<f64>,
-    lower: Vec<f64>, // negative Hessian = L Lᵀ
+    lower: Vec<f64>,   // negative Hessian = L Lᵀ
+    upper_t: Vec<f64>, // cached Lᵀ for contiguous upper_tri_matvec_norm_sq
     log_peak: f64,
     weight: f64,
     power: Option<f64>, // df + dimension, None for a Gaussian
@@ -51,11 +53,13 @@ impl Mode {
                 lower[i * d + j] = lower[i * d + j].midpoint(lower[j * d + i]);
             }
         }
-        cholesky_f64(&mut lower, d).ok()?;
+        simd::cholesky_in_place(&mut lower, d).ok()?;
         let log_det: f64 = (0..d).map(|i| lower[i * d + i].ln()).sum();
+        let upper_t = transpose_lower(&lower, d);
         Some(Self {
             center,
             lower,
+            upper_t,
             log_peak,
             weight: log_peak - log_det,
             power: None,
@@ -69,7 +73,7 @@ impl Mode {
     }
 
     fn decode(&self, mut z: Vec<f64>) -> Vec<f64> {
-        solve_upper_t(&self.lower, z.len(), &mut z);
+        simd::solve_upper_t_in_place(&self.lower, z.len(), &mut z);
         for (x, m) in z.iter_mut().zip(&self.center) {
             *x += m;
         }
@@ -77,16 +81,20 @@ impl Mode {
     }
 
     fn radius2(&self, x: &[f64]) -> f64 {
-        // ||Lᵀ(x - center)||²
+        // ||Lᵀ(x - center)||² via cached contiguous upper_t = Lᵀ
         let d = self.center.len();
-        (0..d)
-            .map(|j| {
-                let z: f64 = (j..d)
-                    .map(|i| self.lower[i * d + j] * (x[i] - self.center[i]))
-                    .sum();
-                z * z
-            })
-            .sum()
+        let mut diff_stack = [0.0; 128];
+        let mut diff_heap = Vec::new();
+        let diff: &mut [f64] = if d <= diff_stack.len() {
+            &mut diff_stack[..d]
+        } else {
+            diff_heap.resize(d, 0.0);
+            &mut diff_heap
+        };
+        for ((dst, &xi), &ci) in diff.iter_mut().zip(x).zip(&self.center) {
+            *dst = xi - ci;
+        }
+        simd::upper_tri_matvec_norm_sq(&self.upper_t, d, diff)
     }
 
     fn student_power(&self, target: &impl Density, rng: &mut Substream) -> Option<f64> {
@@ -381,6 +389,7 @@ mod tests {
         let mode = |center, scale| Mode {
             center: vec![center],
             lower: vec![scale],
+            upper_t: vec![scale],
             log_peak: -1000.,
             weight: 2. / (3. * scale),
             power: None,
@@ -398,6 +407,7 @@ mod tests {
                 Mode {
                     center: vec![-3.],
                     lower: vec![0.5],
+                    upper_t: vec![0.5],
                     log_peak: 0.,
                     weight: 0.8,
                     power: Some(4.),
@@ -405,6 +415,7 @@ mod tests {
                 Mode {
                     center: vec![2.],
                     lower: vec![1.],
+                    upper_t: vec![1.],
                     log_peak: -2_f64.ln(),
                     weight: 0.2,
                     power: Some(4.),
@@ -421,6 +432,7 @@ mod tests {
         let make = |power| Mode {
             center: vec![0., 0.],
             lower: vec![1., 0., 0., 1.],
+            upper_t: vec![1., 0., 0., 1.],
             log_peak: 0.,
             weight: 0.,
             power,
@@ -456,5 +468,59 @@ mod tests {
         assert!((q.modes[0].power.unwrap() - 2.).abs() < 1e-5);
         let (x, lp) = q.propose(&mut rng);
         assert!((lp - Cauchy.evaluate(&x, None)).abs() < 1e-5);
+    }
+
+    #[test]
+    fn win27_mode_radius2_and_decode_parity() {
+        use numenomics_ir::linalg::solve_upper_t;
+
+        for &d in &[1_usize, 2, 16, 64, 128] {
+            let mut rng = Substream::new(27, PhaseDomain::Pilot, 15, d as u64);
+            let center: Vec<f64> = (0..d).map(|_| rng.normal_f64()).collect();
+            let mut lower = vec![0.0; d * d];
+            for i in 0..d {
+                for j in 0..i {
+                    lower[i * d + j] = 0.05 * rng.normal_f64();
+                }
+                // Mix large and small pivots to stress ill-conditioning.
+                lower[i * d + i] = if i % 3 == 0 { 10.0 } else { 0.1 };
+            }
+            let mode = Mode {
+                center: center.clone(),
+                upper_t: transpose_lower(&lower, d),
+                lower: lower.clone(),
+                log_peak: 0.0,
+                weight: 1.0,
+                power: None,
+            };
+            for _ in 0..16 {
+                let x: Vec<f64> = (0..d).map(|_| rng.normal_f64()).collect();
+                let got_r2 = mode.radius2(&x);
+                let ref_r2: f64 = (0..d)
+                    .map(|j| {
+                        let z: f64 = (j..d).map(|i| lower[i * d + j] * (x[i] - center[i])).sum();
+                        z * z
+                    })
+                    .sum();
+                assert!(
+                    (got_r2 - ref_r2).abs() <= 1e-12 * (1.0 + ref_r2),
+                    "radius2 mismatch at d={d}: got={got_r2}, ref={ref_r2}"
+                );
+
+                let z: Vec<f64> = (0..d).map(|_| rng.normal_f64()).collect();
+                let got_dec = mode.decode(z.clone());
+                let mut ref_dec = z;
+                solve_upper_t(&lower, d, &mut ref_dec);
+                for (dst, m) in ref_dec.iter_mut().zip(&center) {
+                    *dst += m;
+                }
+                for (a, b) in got_dec.iter().zip(&ref_dec) {
+                    assert!(
+                        (a - b).abs() <= 1e-12 * (1.0 + b.abs()),
+                        "decode mismatch at d={d}: got={a}, ref={b}"
+                    );
+                }
+            }
+        }
     }
 }

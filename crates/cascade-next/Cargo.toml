@@ -8,6 +8,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
+faer = { workspace = true }
 numenomics-core = { path = "../numenomics-core" }
 numenomics-ir = { path = "../numenomics-ir", default-features = false }
 

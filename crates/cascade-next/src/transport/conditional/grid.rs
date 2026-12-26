@@ -1,7 +1,7 @@
 //! Numerical scalar marginal with Gaussian conditional proposals.
-use super::super::{check, dimension, norm2, normal};
+use super::super::{check, dimension, normal};
 use super::{Density, Frame, Slice, Substream};
-use numenomics_ir::linalg::solve_upper_t;
+use numenomics_core::simd;
 
 const BINS: usize = 128;
 
@@ -35,8 +35,8 @@ fn fiber(
         .map(|(x, y)| mix(x, y))
         .collect();
     let log_det: f64 = (0..n).map(|i| lower[i * (n + 1)].ln()).sum();
-    let log_q = log_det - 0.5 * norm2(&z);
-    solve_upper_t(&lower, n, &mut z);
+    let log_q = log_det - 0.5 * simd::norm_sq(&z);
+    simd::solve_upper_t_in_place(&lower, n, &mut z);
     for (i, value) in z.iter_mut().enumerate() {
         *value += mix(&left.mean[i], &right.mean[i]);
     }
@@ -178,7 +178,7 @@ impl Grid {
                 let t = start + step * dimension(index);
                 let node = &nodes[index];
                 for _ in 0..12 {
-                    let mut z = normal(rng, frame.basis.len());
+                    let mut z = normal(rng, frame.fiber_dim());
                     for v in &mut z {
                         *v *= 5.;
                     }
@@ -246,7 +246,7 @@ impl Grid {
         self.draw(
             rng.uniform_f64(),
             rng.uniform_f64(),
-            normal(rng, self.frame.basis.len()),
+            normal(rng, self.frame.fiber_dim()),
         )
     }
 
@@ -282,7 +282,7 @@ impl Grid {
         (
             x,
             marginal - self.log_area + conditional
-                - 0.5 * dimension(self.frame.basis.len()) * std::f64::consts::TAU.ln(),
+                - 0.5 * dimension(self.frame.fiber_dim()) * std::f64::consts::TAU.ln(),
         )
     }
 }
