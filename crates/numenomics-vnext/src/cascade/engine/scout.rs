@@ -1,5 +1,5 @@
 //! Fast parallel multi-start basin discovery, entropy-adjusted Laplace ELBO filtering,
-//! and constant-Hessian screening for Cascade v0.6 Layer-1.
+//! and constant-Hessian screening for Cascade Layer-1.
 //!
 //! Strictly warmup-only (before the frozen-plan barrier):
 //! - Runs `M` short parallel L-BFGS scouts across Rayon workers (bit-identical in WASM serial mode).

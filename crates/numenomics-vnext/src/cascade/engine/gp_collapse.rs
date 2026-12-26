@@ -1,5 +1,5 @@
 //! Exact uncollapsed-GP marginal collapse and certified conditional back-sampling
-//! (`UncollapsedGpCollapse.lean`, Cascade v0.8 Win #48).
+//! (`UncollapsedGpCollapse.lean`).
 //!
 //! For an uncollapsed Gaussian process latent block:
 //! - Prior: `z_gp ~ N(0, I_N)`
@@ -905,7 +905,7 @@ impl<'a, T: Target + ?Sized> GpCollapsedTarget<'a, T> {
     }
 
     /// Exact conditional moments `(E[u_full | u_core], Cov(z_gp | u_core))` for
-    /// Rao-Blackwellized [`crate::cascade::v06::OutputContract::IntegralEstimate`].
+    /// Rao-Blackwellized [`crate::cascade::engine::OutputContract::IntegralEstimate`].
     #[must_use]
     pub fn conditional_full_moments(&self, u_core: &[f64]) -> Option<(Vec<f64>, Vec<f64>)> {
         let n = self.spec.n_obs;
@@ -952,7 +952,7 @@ impl<T: Target + ?Sized> Target for GpCollapsedTarget<'_, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cascade::v06::{V06RunConfig, run_cascade_v06_with_model};
+    use crate::cascade::engine::{CascadeConfig, run_cascade_with_model};
     use numenomics_ir::ModelGraph;
 
     /// Synthetic uncollapsed GP target matching `gp_funnel27` (with optional adversarial
@@ -1280,16 +1280,16 @@ mod tests {
 
         // 3. Full Cascade run on the quartic-perturbed target with forged ModelGraph must
         //    reject collapse and fall back cleanly to uncollapsed sampling without panicking.
-        let cfg = V06RunConfig {
+        let cfg = CascadeConfig {
             max_evals: 600,
             n_chains: 2,
             draws_per_chain: 20,
             seed: 7,
             parallel_chains: false,
             enable_compiled_density: false,
-            ..V06RunConfig::default()
+            ..CascadeConfig::default()
         };
-        let out = run_cascade_v06_with_model(&quartic, Some(&mg), &cfg);
+        let out = run_cascade_with_model(&quartic, Some(&mg), &cfg);
         assert_eq!(out.diagnostics.whitebox_schur_eliminated, 0);
         assert!(out.diagnostics.total_evals <= cfg.max_evals as u64);
     }
@@ -1300,15 +1300,15 @@ mod tests {
         let (mir, data) = model.mir_and_data();
         let mg = ModelGraph::from_stan_mir(&mir, None, &data).expect("MIR lift");
 
-        let cfg = V06RunConfig {
+        let cfg = CascadeConfig {
             max_evals: 1500,
             n_chains: 2,
             draws_per_chain: 40,
             seed: 11,
             parallel_chains: false,
-            ..V06RunConfig::default()
+            ..CascadeConfig::default()
         };
-        let out = run_cascade_v06_with_model(&model, Some(&mg), &cfg);
+        let out = run_cascade_with_model(&model, Some(&mg), &cfg);
         assert!(
             !out.abstained,
             "run should succeed: {:?}",
@@ -1330,26 +1330,26 @@ mod tests {
         assert_eq!(out.chains[0][0].len(), 11);
 
         // Uncapped run returns all 40 requested draws per chain.
-        let cfg_full = V06RunConfig {
+        let cfg_full = CascadeConfig {
             max_evals: 0,
             ..cfg
         };
-        let out_full = run_cascade_v06_with_model(&model, Some(&mg), &cfg_full);
+        let out_full = run_cascade_with_model(&model, Some(&mg), &cfg_full);
         assert!(!out_full.abstained);
         assert_eq!(out_full.diagnostics.whitebox_schur_eliminated, 8);
         assert_eq!(out_full.draws_per_chain(), 40);
 
         // Kill switch (`enable_whitebox_schur = false`) must cleanly disable GP collapse.
-        let cfg_off = V06RunConfig {
+        let cfg_off = CascadeConfig {
             enable_whitebox_schur: false,
             max_evals: 400,
             n_chains: 2,
             draws_per_chain: 10,
             seed: 11,
             parallel_chains: false,
-            ..V06RunConfig::default()
+            ..CascadeConfig::default()
         };
-        let out_off = run_cascade_v06_with_model(&model, Some(&mg), &cfg_off);
+        let out_off = run_cascade_with_model(&model, Some(&mg), &cfg_off);
         assert_eq!(out_off.diagnostics.whitebox_schur_eliminated, 0);
     }
 

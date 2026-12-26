@@ -1128,40 +1128,6 @@ impl Prepared {
     }
 }
 
-/// Compile the log-density of a Stan model for evaluation alone.
-///
-/// [`lift_stan_mir`] keeps a model symbolic, because structural passes read its expressions.
-/// Here only the value matters, so results are computed once and referred to by name. That
-/// covers what has no symbolic form of useful size: matrix factorizations, initial value
-/// problems and long recurrences.
-///
-/// # Errors
-/// Returns what the compiled density does not cover. Nothing is approximated.
-#[allow(dead_code)]
-pub(crate) fn lift_density(mir: &str, data_json: &str) -> Result<CompiledDensity, String> {
-    Prepared::new(mir, data_json)
-        .map_err(|e| e.to_string())?
-        .into_density()
-}
-
-/// Compile the log-density of a Stan model directly in peeled coordinates `u = A * z + b`,
-/// skipping the leading affine map `A * z + b` and verifying that the peeled transform
-/// matches `expected_peel` identically.
-///
-/// # Errors
-/// Returns why the model could not be compiled in peeled coordinates or why its leading
-/// affine map did not match `expected_peel`.
-#[allow(dead_code)]
-pub(crate) fn lift_density_peeled(
-    mir: &str,
-    data_json: &str,
-    expected_peel: &AffinePeel,
-) -> Result<CompiledDensity, String> {
-    Prepared::new(mir, data_json)
-        .map_err(|e| e.to_string())?
-        .lift_density_peeled(expected_peel)
-}
-
 const WHITELIST: [&str; 28] = [
     "bernoulli",
     "normal",

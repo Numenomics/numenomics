@@ -334,6 +334,9 @@ fn run_worker(
         fs::write(&cfg_path, cfg_text).expect("write config json");
         cmd.arg("--config").arg(&cfg_path);
     }
+    cmd.env_remove("NUMENOMICS_CASCADE_PARALLEL_COMPILED");
+    cmd.env_remove("NUMENOMICS_CASCADE_COMPILED");
+    cmd.env_remove("NUMENOMICS_CASCADE_WHITEBOX");
     cmd.env_remove("NUMENOMICS_V06_PARALLEL_COMPILED");
     cmd.env_remove("NUMENOMICS_V06_COMPILED");
     cmd.env_remove("NUMENOMICS_V06_WHITEBOX");
@@ -376,17 +379,17 @@ fn nonthreaded_bridgestan_worker_compiled_parallel_is_bit_identical_and_respects
         "expected compiled sampling to avoid FFI calls: oracle={oracle_evals} total={total_evals}"
     );
 
-    // 3. Kill switch `NUMENOMICS_V06_PARALLEL_COMPILED=0` with `--threads 4`.
-    let (draws_kill, diag_kill) = run_worker(
-        f,
-        "kill",
-        Some(&f.mir_path),
-        Some(4),
-        None,
-        &[("NUMENOMICS_V06_PARALLEL_COMPILED", "0")],
-    );
-    assert_eq!(diag_kill["compiled_density_active"], true);
-    assert_eq!(draws_kill, draws_t1);
+    // 3. Kill switch (both clean `NUMENOMICS_CASCADE_PARALLEL_COMPILED=0` and legacy
+    //    `NUMENOMICS_V06_PARALLEL_COMPILED=0`) with `--threads 4`.
+    for (tag, env_key) in [
+        ("kill_clean", "NUMENOMICS_CASCADE_PARALLEL_COMPILED"),
+        ("kill_legacy", "NUMENOMICS_V06_PARALLEL_COMPILED"),
+    ] {
+        let (draws_kill, diag_kill) =
+            run_worker(f, tag, Some(&f.mir_path), Some(4), None, &[(env_key, "0")]);
+        assert_eq!(diag_kill["compiled_density_active"], true);
+        assert_eq!(draws_kill, draws_t1);
+    }
 
     // 4. Config file `{"parallel_chains": false}` with `--threads 4`.
     let (draws_cfg_false, diag_cfg_false) = run_worker(

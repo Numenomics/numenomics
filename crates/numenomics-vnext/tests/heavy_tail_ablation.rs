@@ -23,7 +23,7 @@
 
 use std::sync::Arc;
 
-use numenomics_vnext::cascade::v06::{V06Kernel, V06RunConfig, run_cascade_v06};
+use numenomics_vnext::cascade::engine::{CascadeConfig, CascadeKernel, run_cascade};
 use numenomics_vnext::num::{lgamma, logsumexp};
 use numenomics_vnext::target::{FnTarget, Target};
 
@@ -46,7 +46,7 @@ struct BenchCase {
     name: &'static str,
     category: TargetCategory,
     expect_imh: bool,
-    arm_a_kernel: V06Kernel,
+    arm_a_kernel: CascadeKernel,
     max_evals_override: Option<usize>,
     ref_stats: Option<RefStats>,
     mix_centers: Option<Vec<Vec<f64>>>,
@@ -693,7 +693,7 @@ fn build_suite() -> Vec<BenchCase> {
             name: "4D t_1.5 (AR1 rho=0.5)",
             category: TargetCategory::EllipticalStudentT,
             expect_imh: true,
-            arm_a_kernel: V06Kernel::AdaptiveWalnuts,
+            arm_a_kernel: CascadeKernel::AdaptiveWalnuts,
             max_evals_override: None,
             ref_stats: Some(RefStats {
                 med0: 0.0,
@@ -708,7 +708,7 @@ fn build_suite() -> Vec<BenchCase> {
             name: "10D t_3",
             category: TargetCategory::EllipticalStudentT,
             expect_imh: true,
-            arm_a_kernel: V06Kernel::AdaptiveWalnuts,
+            arm_a_kernel: CascadeKernel::AdaptiveWalnuts,
             max_evals_override: None,
             ref_stats: Some(RefStats {
                 med0: 0.0,
@@ -723,7 +723,7 @@ fn build_suite() -> Vec<BenchCase> {
             name: "50D t_3",
             category: TargetCategory::EllipticalStudentT,
             expect_imh: true,
-            arm_a_kernel: V06Kernel::AdaptiveWalnuts,
+            arm_a_kernel: CascadeKernel::AdaptiveWalnuts,
             max_evals_override: None,
             ref_stats: Some(RefStats {
                 med0: 0.0,
@@ -738,7 +738,7 @@ fn build_suite() -> Vec<BenchCase> {
             name: "10D t_8",
             category: TargetCategory::EllipticalStudentT,
             expect_imh: true,
-            arm_a_kernel: V06Kernel::AdaptiveWalnuts,
+            arm_a_kernel: CascadeKernel::AdaptiveWalnuts,
             max_evals_override: None,
             ref_stats: Some(RefStats {
                 med0: 0.0,
@@ -753,7 +753,7 @@ fn build_suite() -> Vec<BenchCase> {
             name: "10D t_30 (near-Gauss)",
             category: TargetCategory::EllipticalStudentT,
             expect_imh: false,
-            arm_a_kernel: V06Kernel::AdaptiveWalnuts,
+            arm_a_kernel: CascadeKernel::AdaptiveWalnuts,
             max_evals_override: None,
             ref_stats: Some(RefStats {
                 med0: 0.0,
@@ -769,7 +769,7 @@ fn build_suite() -> Vec<BenchCase> {
             name: "10D 3-mode t_3 mix",
             category: TargetCategory::MultimodalStudentT,
             expect_imh: true,
-            arm_a_kernel: V06Kernel::MultiChartBridge,
+            arm_a_kernel: CascadeKernel::MultiChartBridge,
             max_evals_override: None,
             ref_stats: Some(RefStats {
                 med0: -0.50832066,
@@ -784,7 +784,7 @@ fn build_suite() -> Vec<BenchCase> {
             name: "Uncapped sym 2-mode 4D t_3",
             category: TargetCategory::MultimodalStudentT,
             expect_imh: true,
-            arm_a_kernel: V06Kernel::AdaptiveWalnuts,
+            arm_a_kernel: CascadeKernel::AdaptiveWalnuts,
             max_evals_override: Some(0),
             ref_stats: None,
             mix_centers: Some(sym_centers),
@@ -795,7 +795,7 @@ fn build_suite() -> Vec<BenchCase> {
             name: "4D het-nu 2-mode (t_5 s=1, t_1.5 s=2.5)",
             category: TargetCategory::MultimodalStudentT,
             expect_imh: true,
-            arm_a_kernel: V06Kernel::MultiChartBridge,
+            arm_a_kernel: CascadeKernel::MultiChartBridge,
             max_evals_override: None,
             ref_stats: None,
             mix_centers: Some(het_centers),
@@ -807,7 +807,7 @@ fn build_suite() -> Vec<BenchCase> {
             name: "4D corr k=100 + 1500-nat lapse trap",
             category: TargetCategory::TailTrap,
             expect_imh: false,
-            arm_a_kernel: V06Kernel::AdaptiveWalnuts,
+            arm_a_kernel: CascadeKernel::AdaptiveWalnuts,
             max_evals_override: None,
             ref_stats: None,
             mix_centers: None,
@@ -818,7 +818,7 @@ fn build_suite() -> Vec<BenchCase> {
             name: "Product-t_3 10D (trap)",
             category: TargetCategory::TailTrap,
             expect_imh: false,
-            arm_a_kernel: V06Kernel::AdaptiveWalnuts,
+            arm_a_kernel: CascadeKernel::AdaptiveWalnuts,
             max_evals_override: None,
             ref_stats: Some(RefStats {
                 med0: 0.0,
@@ -833,7 +833,7 @@ fn build_suite() -> Vec<BenchCase> {
             name: "Rot Product-t_3 10D (trap)",
             category: TargetCategory::TailTrap,
             expect_imh: false,
-            arm_a_kernel: V06Kernel::AdaptiveWalnuts,
+            arm_a_kernel: CascadeKernel::AdaptiveWalnuts,
             max_evals_override: None,
             ref_stats: None,
             mix_centers: None,
@@ -844,7 +844,7 @@ fn build_suite() -> Vec<BenchCase> {
             name: "2D Product-t_1 rot 45 (trap)",
             category: TargetCategory::TailTrap,
             expect_imh: false,
-            arm_a_kernel: V06Kernel::AdaptiveWalnuts,
+            arm_a_kernel: CascadeKernel::AdaptiveWalnuts,
             max_evals_override: None,
             ref_stats: None,
             mix_centers: None,
@@ -855,7 +855,7 @@ fn build_suite() -> Vec<BenchCase> {
             name: "2D Product-t_1.5 rot 45 (trap)",
             category: TargetCategory::TailTrap,
             expect_imh: false,
-            arm_a_kernel: V06Kernel::AdaptiveWalnuts,
+            arm_a_kernel: CascadeKernel::AdaptiveWalnuts,
             max_evals_override: None,
             ref_stats: None,
             mix_centers: None,
@@ -866,7 +866,7 @@ fn build_suite() -> Vec<BenchCase> {
             name: "4D Product-t_2 Hadamard (trap)",
             category: TargetCategory::TailTrap,
             expect_imh: false,
-            arm_a_kernel: V06Kernel::AdaptiveWalnuts,
+            arm_a_kernel: CascadeKernel::AdaptiveWalnuts,
             max_evals_override: None,
             ref_stats: None,
             mix_centers: None,
@@ -877,7 +877,7 @@ fn build_suite() -> Vec<BenchCase> {
             name: "10D mixed (x1~t_1.5, 9D t_5)",
             category: TargetCategory::TailTrap,
             expect_imh: false,
-            arm_a_kernel: V06Kernel::AdaptiveWalnuts,
+            arm_a_kernel: CascadeKernel::AdaptiveWalnuts,
             max_evals_override: None,
             ref_stats: None,
             mix_centers: None,
@@ -888,7 +888,7 @@ fn build_suite() -> Vec<BenchCase> {
             name: "20D mixed (x1~t_2, 19D t_8)",
             category: TargetCategory::TailTrap,
             expect_imh: false,
-            arm_a_kernel: V06Kernel::AdaptiveWalnuts,
+            arm_a_kernel: CascadeKernel::AdaptiveWalnuts,
             max_evals_override: None,
             ref_stats: None,
             mix_centers: None,
@@ -899,7 +899,7 @@ fn build_suite() -> Vec<BenchCase> {
             name: "4D t_0.3 (ultra-heavy trap)",
             category: TargetCategory::TailTrap,
             expect_imh: false,
-            arm_a_kernel: V06Kernel::AdaptiveWalnuts,
+            arm_a_kernel: CascadeKernel::AdaptiveWalnuts,
             max_evals_override: None,
             ref_stats: None,
             mix_centers: None,
@@ -910,7 +910,7 @@ fn build_suite() -> Vec<BenchCase> {
             name: "Hyperbolic 10D (trap)",
             category: TargetCategory::TailTrap,
             expect_imh: false,
-            arm_a_kernel: V06Kernel::AdaptiveWalnuts,
+            arm_a_kernel: CascadeKernel::AdaptiveWalnuts,
             max_evals_override: None,
             ref_stats: None,
             mix_centers: None,
@@ -921,7 +921,7 @@ fn build_suite() -> Vec<BenchCase> {
             name: "Stretched-Exp 10D (trap)",
             category: TargetCategory::TailTrap,
             expect_imh: false,
-            arm_a_kernel: V06Kernel::AdaptiveWalnuts,
+            arm_a_kernel: CascadeKernel::AdaptiveWalnuts,
             max_evals_override: None,
             ref_stats: None,
             mix_centers: None,
@@ -933,7 +933,7 @@ fn build_suite() -> Vec<BenchCase> {
             name: "4D Banana",
             category: TargetCategory::Regression,
             expect_imh: false,
-            arm_a_kernel: V06Kernel::AdaptiveWalnuts,
+            arm_a_kernel: CascadeKernel::AdaptiveWalnuts,
             max_evals_override: None,
             ref_stats: None,
             mix_centers: None,
@@ -944,7 +944,7 @@ fn build_suite() -> Vec<BenchCase> {
             name: "10D Neal's Funnel",
             category: TargetCategory::Regression,
             expect_imh: false,
-            arm_a_kernel: V06Kernel::AdaptiveWalnuts,
+            arm_a_kernel: CascadeKernel::AdaptiveWalnuts,
             max_evals_override: None,
             ref_stats: None,
             mix_centers: None,
@@ -955,7 +955,7 @@ fn build_suite() -> Vec<BenchCase> {
             name: "10D Gaussian",
             category: TargetCategory::Regression,
             expect_imh: false,
-            arm_a_kernel: V06Kernel::RowMhmc,
+            arm_a_kernel: CascadeKernel::RowMhmc,
             max_evals_override: None,
             ref_stats: Some(RefStats {
                 med0: 0.0,
@@ -970,7 +970,7 @@ fn build_suite() -> Vec<BenchCase> {
             name: "100D Ill-Cond Gaussian",
             category: TargetCategory::Regression,
             expect_imh: false,
-            arm_a_kernel: V06Kernel::RowMhmc,
+            arm_a_kernel: CascadeKernel::RowMhmc,
             max_evals_override: None,
             ref_stats: None,
             mix_centers: None,
@@ -1009,12 +1009,12 @@ fn parse_prod_imh_acc(notes: &[String]) -> Option<f64> {
     None
 }
 
-fn kernel_short(k: Option<V06Kernel>) -> &'static str {
+fn kernel_short(k: Option<CascadeKernel>) -> &'static str {
     match k {
-        Some(V06Kernel::AdaptiveWalnuts) => "AdaptiveWalnuts",
-        Some(V06Kernel::RowMhmc) => "RowMhmc",
-        Some(V06Kernel::MultiChartBridge) => "MultiChartBridge",
-        Some(V06Kernel::FrozenStudentImh) => "FrozenStudentImh",
+        Some(CascadeKernel::AdaptiveWalnuts) => "AdaptiveWalnuts",
+        Some(CascadeKernel::RowMhmc) => "RowMhmc",
+        Some(CascadeKernel::MultiChartBridge) => "MultiChartBridge",
+        Some(CascadeKernel::FrozenStudentImh) => "FrozenStudentImh",
         None => "None",
     }
 }
@@ -1037,14 +1037,14 @@ fn heavy_tail_routing_and_trap_regression() {
     let suite = build_suite();
     for case in &suite {
         let tgt = ArcTarget(Arc::clone(&case.target));
-        let cfg = V06RunConfig {
+        let cfg = CascadeConfig {
             n_chains: 2,
             draws_per_chain: 200,
             max_evals: case.max_evals_override.unwrap_or(50_000),
             seed: 0,
-            ..V06RunConfig::default()
+            ..CascadeConfig::default()
         };
-        let out = run_cascade_v06(&tgt, &cfg);
+        let out = run_cascade(&tgt, &cfg);
         assert!(
             !out.abstained,
             "{}: unexpectedly abstained: {:?}",
@@ -1053,7 +1053,7 @@ fn heavy_tail_routing_and_trap_regression() {
         if case.expect_imh {
             assert_eq!(
                 out.diagnostics.kernel,
-                Some(V06Kernel::FrozenStudentImh),
+                Some(CascadeKernel::FrozenStudentImh),
                 "{}: expected FrozenStudentImh, got {:?}, notes={:?}",
                 case.name,
                 out.diagnostics.kernel,
@@ -1062,7 +1062,7 @@ fn heavy_tail_routing_and_trap_regression() {
         } else {
             assert_ne!(
                 out.diagnostics.kernel,
-                Some(V06Kernel::FrozenStudentImh),
+                Some(CascadeKernel::FrozenStudentImh),
                 "{}: MUST NOT route to FrozenStudentImh, notes={:?}",
                 case.name,
                 out.diagnostics.notes
@@ -1098,31 +1098,31 @@ fn heavy_tail_paired_ablation_8_seeds() {
         let mut f_abstain_count = 0_usize;
 
         for &seed in &seeds {
-            let cfg_a = V06RunConfig {
+            let cfg_a = CascadeConfig {
                 n_chains: 4,
                 draws_per_chain: 1000,
                 max_evals,
                 seed,
                 force_kernel: Some(case.arm_a_kernel),
-                ..V06RunConfig::default()
+                ..CascadeConfig::default()
             };
-            let out_a = run_cascade_v06(&tgt, &cfg_a);
+            let out_a = run_cascade(&tgt, &cfg_a);
             a_route_label = kernel_short(out_a.diagnostics.kernel);
             a_evals.push(out_a.diagnostics.total_evals as f64);
 
-            let cfg_f = V06RunConfig {
+            let cfg_f = CascadeConfig {
                 n_chains: 4,
                 draws_per_chain: 1000,
                 max_evals,
                 seed,
                 force_kernel: None,
-                ..V06RunConfig::default()
+                ..CascadeConfig::default()
             };
-            let out_f = run_cascade_v06(&tgt, &cfg_f);
+            let out_f = run_cascade(&tgt, &cfg_f);
             if out_f.abstained {
                 f_abstain_count += 1;
             }
-            if out_f.diagnostics.kernel == Some(V06Kernel::FrozenStudentImh) {
+            if out_f.diagnostics.kernel == Some(CascadeKernel::FrozenStudentImh) {
                 f_imh_count += 1;
             }
             f_last_route = kernel_short(out_f.diagnostics.kernel);
@@ -1274,14 +1274,14 @@ fn heavy_tail_paired_ablation_8_seeds() {
 fn capped_imh_rejection_does_not_abstain() {
     let tgt = ArcTarget(contaminated_t3_10d());
     for max_evals in [6_000_usize, 10_000_usize] {
-        let cfg = V06RunConfig {
+        let cfg = CascadeConfig {
             n_chains: 4,
             draws_per_chain: 200,
             max_evals,
             seed: 0,
-            ..V06RunConfig::default()
+            ..CascadeConfig::default()
         };
-        let out = run_cascade_v06(&tgt, &cfg);
+        let out = run_cascade(&tgt, &cfg);
         assert!(
             !out.abstained,
             "max_evals={max_evals}: unexpectedly abstained: {:?}",
@@ -1289,7 +1289,7 @@ fn capped_imh_rejection_does_not_abstain() {
         );
         assert_ne!(
             out.diagnostics.kernel,
-            Some(V06Kernel::FrozenStudentImh),
+            Some(CascadeKernel::FrozenStudentImh),
             "max_evals={max_evals}: contaminated 10D t_3 + 1% scale-100 MUST reject IMH, notes={:?}",
             out.diagnostics.notes
         );
@@ -1307,14 +1307,14 @@ fn capped_imh_rejection_does_not_abstain() {
 #[test]
 fn short_4x5_student_t_routes_to_imh() {
     let tgt = ArcTarget(iso_student_t(10, 3.0));
-    let cfg = V06RunConfig {
+    let cfg = CascadeConfig {
         n_chains: 4,
         draws_per_chain: 5,
         max_evals: 50_000,
         seed: 0,
-        ..V06RunConfig::default()
+        ..CascadeConfig::default()
     };
-    let out = run_cascade_v06(&tgt, &cfg);
+    let out = run_cascade(&tgt, &cfg);
     assert!(
         !out.abstained,
         "short 4x5 10D t_3 unexpectedly abstained: {:?}",
@@ -1322,7 +1322,7 @@ fn short_4x5_student_t_routes_to_imh() {
     );
     assert_eq!(
         out.diagnostics.kernel,
-        Some(V06Kernel::FrozenStudentImh),
+        Some(CascadeKernel::FrozenStudentImh),
         "short 4x5 10D t_3 must route to FrozenStudentImh, got {:?}, notes={:?}",
         out.diagnostics.kernel,
         out.diagnostics.notes
@@ -1338,14 +1338,14 @@ fn short_4x5_student_t_routes_to_imh() {
 #[test]
 fn uncapped_isotropic_50d_symmetry_evals_bounded() {
     let tgt = ArcTarget(hyperbolic_nd(50));
-    let cfg = V06RunConfig {
+    let cfg = CascadeConfig {
         n_chains: 2,
         draws_per_chain: 50,
         max_evals: 0,
         seed: 0,
-        ..V06RunConfig::default()
+        ..CascadeConfig::default()
     };
-    let out = run_cascade_v06(&tgt, &cfg);
+    let out = run_cascade(&tgt, &cfg);
     assert!(
         !out.abstained,
         "uncapped isotropic 50D hyperbolic abstained: {:?}",
@@ -1353,7 +1353,7 @@ fn uncapped_isotropic_50d_symmetry_evals_bounded() {
     );
     assert_ne!(
         out.diagnostics.kernel,
-        Some(V06Kernel::FrozenStudentImh),
+        Some(CascadeKernel::FrozenStudentImh),
         "uncapped isotropic 50D hyperbolic must not route to FrozenStudentImh, notes={:?}",
         out.diagnostics.notes
     );
@@ -1368,14 +1368,14 @@ fn uncapped_isotropic_50d_symmetry_evals_bounded() {
 fn heterogeneous_nu_scale_2mode_t_routes_and_recovers_tails() {
     let (target, centers, weights) = heterogeneous_2mode_t_4d();
     let tgt = ArcTarget(target);
-    let cfg = V06RunConfig {
+    let cfg = CascadeConfig {
         n_chains: 4,
         draws_per_chain: 1000,
         max_evals: 100_000,
         seed: 0,
-        ..V06RunConfig::default()
+        ..CascadeConfig::default()
     };
-    let out = run_cascade_v06(&tgt, &cfg);
+    let out = run_cascade(&tgt, &cfg);
     assert!(
         !out.abstained,
         "heterogeneous 2-mode t mixture abstained: {:?}",
@@ -1383,7 +1383,7 @@ fn heterogeneous_nu_scale_2mode_t_routes_and_recovers_tails() {
     );
     assert_eq!(
         out.diagnostics.kernel,
-        Some(V06Kernel::FrozenStudentImh),
+        Some(CascadeKernel::FrozenStudentImh),
         "expected FrozenStudentImh on heterogeneous 2-mode t mixture, got {:?}, notes={:?}",
         out.diagnostics.kernel,
         out.diagnostics.notes
@@ -1435,14 +1435,14 @@ fn heterogeneous_nu_scale_2mode_t_routes_and_recovers_tails() {
 #[test]
 fn correlated_k100_high_lapse_trap_rejects_imh_and_prunes_trap() {
     let tgt = ArcTarget(correlated_k100_high_lapse_trap_4d());
-    let cfg = V06RunConfig {
+    let cfg = CascadeConfig {
         n_chains: 4,
         draws_per_chain: 400,
         max_evals: 120_000,
         seed: 0,
-        ..V06RunConfig::default()
+        ..CascadeConfig::default()
     };
-    let out = run_cascade_v06(&tgt, &cfg);
+    let out = run_cascade(&tgt, &cfg);
     assert!(
         !out.abstained,
         "correlated k=100 + high-lapse trap abstained: {:?}",
@@ -1450,7 +1450,7 @@ fn correlated_k100_high_lapse_trap_rejects_imh_and_prunes_trap() {
     );
     assert_eq!(
         out.diagnostics.kernel,
-        Some(V06Kernel::AdaptiveWalnuts),
+        Some(CascadeKernel::AdaptiveWalnuts),
         "expected AdaptiveWalnuts (must NOT admit FrozenStudentImh), got {:?}, notes={:?}",
         out.diagnostics.kernel,
         out.diagnostics.notes

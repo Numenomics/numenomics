@@ -6,8 +6,8 @@
 //! shifts, without adding false positives on unimodal targets.
 
 use numenomics_core::rng::PhaseDomain;
-use numenomics_vnext::cascade::v06::scout::{ScoutConfig, run_parallel_scout};
-use numenomics_vnext::cascade::v06::{V06Kernel, V06RunConfig, run_cascade_v06};
+use numenomics_vnext::cascade::engine::scout::{ScoutConfig, run_parallel_scout};
+use numenomics_vnext::cascade::engine::{CascadeConfig, CascadeKernel, run_cascade};
 use numenomics_vnext::sampling::{self, StreamTag};
 use numenomics_vnext::target::Target;
 
@@ -336,14 +336,14 @@ fn e2e_salted_student_t_mix_10d_recovers_all_three_mode_weights() {
     let mut imh_count = 0_usize;
     for i in 0..8_u64 {
         let target = SaltedTarget::from_seed(StudentTMix::three_mode_10d(), 1000 + i, 2.0);
-        let cfg = V06RunConfig {
+        let cfg = CascadeConfig {
             n_chains: 4,
             draws_per_chain: 500,
             seed: i,
             parallel_chains: false,
-            ..V06RunConfig::default()
+            ..CascadeConfig::default()
         };
-        let out = run_cascade_v06(&target, &cfg);
+        let out = run_cascade(&target, &cfg);
         assert!(
             out.abstain_reason.is_none(),
             "seed {i}: {:?}",
@@ -354,7 +354,7 @@ fn e2e_salted_student_t_mix_10d_recovers_all_three_mode_weights() {
             out.diagnostics.n_basins_effective, 3,
             "seed {i} effective basins"
         );
-        if out.diagnostics.kernel == Some(V06Kernel::FrozenStudentImh) {
+        if out.diagnostics.kernel == Some(CascadeKernel::FrozenStudentImh) {
             imh_count += 1;
         }
         let mut counts = [0_usize; 3];

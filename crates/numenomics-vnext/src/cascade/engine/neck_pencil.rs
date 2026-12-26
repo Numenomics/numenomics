@@ -3476,7 +3476,7 @@ mod tests {
 
     #[test]
     fn salted_two_driver_bnn_end_to_end_adaptive_walnuts_rhat() {
-        use crate::cascade::v06::{V06RunConfig, run_cascade_v06};
+        use crate::cascade::engine::{CascadeConfig, run_cascade};
         use crate::target::Target;
         use numenomics_diag::rhat::rank_split_rhat;
 
@@ -3510,16 +3510,16 @@ mod tests {
 
         // Stage-1 centered warmup (disable SubspaceFunnel/ChildFunnels so we explicitly exercise
         // NeckPencil discovery from real centered NUTS draws!).
-        let cfg_stage1 = V06RunConfig {
+        let cfg_stage1 = CascadeConfig {
             n_chains: 4,
             draws_per_chain: 40,
             seed: 0xC0DE_4242,
             parallel_chains: true,
             enable_funnel: false,
             enable_symmetry: false,
-            ..V06RunConfig::default()
+            ..CascadeConfig::default()
         };
-        let warm_out = run_cascade_v06(&target, &cfg_stage1);
+        let warm_out = run_cascade(&target, &cfg_stage1);
         assert!(warm_out.abstain_reason.is_none());
         let mut stage1_pos: Vec<Vec<f64>> = Vec::new();
         let mut stage1_grad: Vec<Vec<f64>> = Vec::new();
@@ -3570,16 +3570,16 @@ mod tests {
             base: &target.0,
             t: &transport,
         };
-        let cfg_prod = V06RunConfig {
+        let cfg_prod = CascadeConfig {
             n_chains: 4,
             draws_per_chain: 300,
             seed: 0xC0DE_7272,
             parallel_chains: true,
             enable_funnel: false,
             enable_symmetry: false,
-            ..V06RunConfig::default()
+            ..CascadeConfig::default()
         };
-        let out = run_cascade_v06(&trans_target, &cfg_prod);
+        let out = run_cascade(&trans_target, &cfg_prod);
         assert!(
             out.abstain_reason.is_none(),
             "abstained: {:?}, notes={:?}",

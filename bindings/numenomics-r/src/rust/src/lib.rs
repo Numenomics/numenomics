@@ -24,7 +24,7 @@ use numenomics_core::oracle::{
 use numenomics_core::plan::{ExecutionDevice, InferencePlan};
 use numenomics_core::result::{InferenceResult, ResultPayload};
 use numenomics_core::rng::{PhaseDomain, Substream};
-use numenomics_engine::cascade::{V06RunConfig, V06RunOutput, run_cascade_v06_with_model};
+use numenomics_engine::cascade::{CascadeConfig, CascadeOutput, run_cascade_with_model};
 use numenomics_engine::ir::ModelGraph;
 use numenomics_engine::stan::{gq_seed_from_root, model_construction_seed_from_root};
 use numenomics_engine::stan_lift::{StanSource, lift_stan_model};
@@ -230,7 +230,7 @@ fn build_cascade_config(
     max_seconds: Nullable<f64>,
     seed: f64,
     parallel_chains: bool,
-) -> extendr_api::Result<V06RunConfig> {
+) -> extendr_api::Result<CascadeConfig> {
     let n_chains_u =
         usize::try_from(n_chains).map_err(|_| Error::Other("n_chains must be >= 1".to_owned()))?;
     if n_chains_u == 0 {
@@ -266,7 +266,7 @@ fn build_cascade_config(
         return Err(Error::Other("seed must be a finite number >= 0".to_owned()));
     }
 
-    Ok(V06RunConfig {
+    Ok(CascadeConfig {
         max_evals: max_evals as usize,
         max_seconds: max_seconds_opt,
         n_chains: n_chains_u,
@@ -274,16 +274,16 @@ fn build_cascade_config(
         warmup_frac,
         seed: seed as u64,
         parallel_chains,
-        ..V06RunConfig::default()
+        ..CascadeConfig::default()
     })
 }
 
 fn execute_cascade<T: Target + Sync>(
     target: &T,
     model: Option<&ModelGraph>,
-    cfg: &V06RunConfig,
+    cfg: &CascadeConfig,
     n_threads: i32,
-) -> extendr_api::Result<V06RunOutput> {
+) -> extendr_api::Result<CascadeOutput> {
     if cfg.parallel_chains && n_threads > 0 {
         let threads = (n_threads as usize).clamp(1, cfg.n_chains.max(1));
         if threads > 1 {
@@ -291,10 +291,10 @@ fn execute_cascade<T: Target + Sync>(
                 .num_threads(threads)
                 .build()
                 .map_err(|e| Error::Other(format!("failed to create Rayon thread pool: {e}")))?;
-            return Ok(pool.install(|| run_cascade_v06_with_model(target, model, cfg)));
+            return Ok(pool.install(|| run_cascade_with_model(target, model, cfg)));
         }
     }
-    Ok(run_cascade_v06_with_model(target, model, cfg))
+    Ok(run_cascade_with_model(target, model, cfg))
 }
 
 fn cascade_log_weights_col_major(
@@ -321,7 +321,7 @@ fn cascade_result_to_r_list(
     n_chains: usize,
     param_names: Vec<String>,
     model_name: &str,
-    out: &V06RunOutput,
+    out: &CascadeOutput,
 ) -> extendr_api::Result<List> {
     let n_params = param_names.len();
     let diag_json = serde_json::to_string(&out.diagnostics)
@@ -354,7 +354,7 @@ fn run_cascade_on_target<T: Target + Sync>(
     target: &T,
     base_param_names: &[String],
     model_name: &str,
-    cfg: &V06RunConfig,
+    cfg: &CascadeConfig,
     n_threads: i32,
     include_lp: bool,
 ) -> extendr_api::Result<List> {

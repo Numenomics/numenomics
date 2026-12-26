@@ -1,4 +1,4 @@
-//! Layer-1 Black-Box **Adaptive-WALNUTS** engine (`Cascade v0.7.0`).
+//! Layer-1 Black-Box **Adaptive-WALNUTS** engine.
 //!
 //! Combines:
 //! - Expanding-window synchronized multi-chain warmup governed by `cargo-anneal` verified
@@ -29,9 +29,7 @@ use numenomics_algo::nuts::{
     pooled_fisher_diag_with_incumbent, run_pooled_production_until,
     run_pooled_warmup_window_stats_until,
 };
-use numenomics_core::oracle::{
-    DensityEvaluator, EvalOutcome, GradEvaluator, NormalizationProvenance, OracleError,
-};
+use numenomics_core::oracle::{DensityEvaluator, EvalOutcome, GradEvaluator, OracleError};
 use numenomics_core::rng::PhaseDomain;
 use numenomics_core::simd;
 use numenomics_kernels::child_funnels::v06_child_fit_affordable;
@@ -41,19 +39,19 @@ use numenomics_kernels::v06_schedule::{
 };
 use numenomics_kernels::v08_envelope::v06_cond_gauss_affordable;
 
-use crate::cascade::plan::{BudgetedTarget, Deadline, EvalBudget, Stopwatch};
-use crate::cascade::v06::basin_evidence::align_chains;
-use crate::cascade::v06::basin_explorers::{MAX_EXPLORED_DIM, explore_basins, rescue_plan};
-use crate::cascade::v06::child_funnels::{self, ChildFunnels};
-use crate::cascade::v06::cond_gaussian::CondGaussianTransport;
+use crate::cascade::engine::basin_evidence::align_chains;
+use crate::cascade::engine::basin_explorers::{MAX_EXPLORED_DIM, explore_basins, rescue_plan};
+use crate::cascade::engine::child_funnels::{self, ChildFunnels};
+use crate::cascade::engine::cond_gaussian::CondGaussianTransport;
 #[doc(hidden)]
-pub use crate::cascade::v06::coordinate_symmetry::{CoordinateSymmetry, SignedPermutation};
-use crate::cascade::v06::neck_pencil::{self, NeckPencilTransport};
-use crate::cascade::v06::scout::DiscoveredBasin;
-use crate::cascade::v06::subspace_funnel::SubspaceFunnel;
-use crate::cascade::v06::trace;
-use crate::cascade::v06::warmup_split::{RunLeft, WarmupWindow};
-use crate::cascade::v06::{V06Diagnostics, V06Kernel, V06RunConfig};
+pub use crate::cascade::engine::coordinate_symmetry::{CoordinateSymmetry, SignedPermutation};
+use crate::cascade::engine::neck_pencil::{self, NeckPencilTransport};
+use crate::cascade::engine::scout::DiscoveredBasin;
+use crate::cascade::engine::subspace_funnel::SubspaceFunnel;
+use crate::cascade::engine::trace;
+use crate::cascade::engine::warmup_split::{RunLeft, WarmupWindow};
+use crate::cascade::engine::{CascadeConfig, CascadeDiagnostics, CascadeKernel, RefTarget};
+use crate::cascade::plan::{BudgetedTarget, Deadline, EvalBudget, Stopwatch};
 use crate::linalg;
 use crate::par::{par_for_each_mut, par_map};
 use crate::sampling::{self, StreamTag};
@@ -70,37 +68,11 @@ pub struct AdaptiveWalnutsOutput {
     /// Draws `[C][N][D]` pushed forward into original `theta` coordinates.
     pub chains: Vec<Vec<Vec<f64>>>,
     /// Updated diagnostics.
-    pub diagnostics: V06Diagnostics,
+    pub diagnostics: CascadeDiagnostics,
     /// Honest abstention reason if production failed to yield >= 2 draws/chain.
     pub abstain_reason: Option<String>,
     /// True if draws of the warmup refute the symmetry. There are no chains then.
     pub symmetry_refuted: bool,
-}
-
-/// Zero-overhead wrapper allowing an immutable `&T` to be passed into `run_adaptive_walnuts_mut`.
-struct RefTarget<'a, T: ?Sized>(&'a T);
-
-impl<T: Target + ?Sized> Target for RefTarget<'_, T> {
-    #[inline]
-    fn dim(&self) -> usize {
-        self.0.dim()
-    }
-    #[inline]
-    fn log_density(&self, x: &[f64]) -> f64 {
-        self.0.log_density(x)
-    }
-    #[inline]
-    fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
-        self.0.log_density_grad(x, grad)
-    }
-    #[inline]
-    fn normalization(&self) -> NormalizationProvenance {
-        self.0.normalization()
-    }
-    #[inline]
-    fn param_names(&self) -> Vec<String> {
-        self.0.param_names()
-    }
 }
 
 /// Optional Stage-1 white-box partial non-centering hook invoked with exclusive `&mut T`
@@ -159,7 +131,7 @@ impl ConditionalTransport {
 /// `cond_gaussian` (outermost, optional) and `funnels` (`x = T_cg(T_0(T_1(...(w))))`).
 ///
 /// Restores the direct identity SIMD fast path when `funnels.is_empty() && cond_gaussian.is_none()`.
-pub(super) struct V06TargetEval<'a, T: Target + ?Sized> {
+pub(super) struct CascadeTargetEval<'a, T: Target + ?Sized> {
     target: &'a T,
     cond_gaussian: Option<&'a ConditionalTransport>,
     funnels: &'a [SubspaceFunnel],
@@ -170,7 +142,7 @@ pub(super) struct V06TargetEval<'a, T: Target + ?Sized> {
     grad: Vec<f64>,
 }
 
-impl<'a, T: Target + ?Sized> V06TargetEval<'a, T> {
+impl<'a, T: Target + ?Sized> CascadeTargetEval<'a, T> {
     pub(super) fn new(
         target: &'a T,
         cond_gaussian: Option<&'a ConditionalTransport>,
@@ -197,7 +169,7 @@ impl<'a, T: Target + ?Sized> V06TargetEval<'a, T> {
     }
 }
 
-impl<T: Target + ?Sized> V06TargetEval<'_, T> {
+impl<T: Target + ?Sized> CascadeTargetEval<'_, T> {
     /// Log-density at `w`, `-inf` outside the support.
     fn log_density_or_neg_inf(&mut self, w: &[f64]) -> f64 {
         match self.log_density(w) {
@@ -207,7 +179,7 @@ impl<T: Target + ?Sized> V06TargetEval<'_, T> {
     }
 }
 
-/// Fill `points` as in [`V06TargetEval`]; returns the total `ln|det|`.
+/// Fill `points` as in [`CascadeTargetEval`]; returns the total `ln|det|`.
 fn unflatten(funnels: &[SubspaceFunnel], w: &[f64], points: &mut [Vec<f64>]) -> f64 {
     let mut log_det = 0.0;
     for k in (0..funnels.len()).rev() {
@@ -218,7 +190,7 @@ fn unflatten(funnels: &[SubspaceFunnel], w: &[f64], points: &mut [Vec<f64>]) -> 
     log_det
 }
 
-impl<T: Target + ?Sized> DensityEvaluator for V06TargetEval<'_, T> {
+impl<T: Target + ?Sized> DensityEvaluator for CascadeTargetEval<'_, T> {
     fn dim(&self) -> usize {
         self.target.dim()
     }
@@ -259,7 +231,7 @@ impl<T: Target + ?Sized> DensityEvaluator for V06TargetEval<'_, T> {
     }
 }
 
-impl<T: Target + ?Sized> GradEvaluator for V06TargetEval<'_, T> {
+impl<T: Target + ?Sized> GradEvaluator for CascadeTargetEval<'_, T> {
     fn log_density_grad(
         &mut self,
         w: &[f64],
@@ -399,7 +371,7 @@ pub(super) fn clamp_relative_scales(scales: &[f64]) -> Vec<f64> {
         .collect()
 }
 
-/// Fit the v0.7 Fisher geometric-mean metric (no `d > 64` diagonal cliff!):
+/// Fit the Fisher geometric-mean metric (no `d > 64` diagonal cliff!):
 /// - `d <= max_dense_dim` (default `100`, capped at `MAX_DENSE_SPD_DIM`) AND `n >= (6 * d).max(64)` ->
 ///   regularized Dense Fisher SPD (`d / n <= 0.167` keeps off-diagonals clean and well-conditioned),
 /// - `d > 100` with uniform exchangeable `plate_blocks` -> plate-shared block metric
@@ -407,7 +379,7 @@ pub(super) fn clamp_relative_scales(scales: &[f64]) -> Vec<f64> {
 /// - otherwise -> balanced high-rank `BdLr` (`fit_block_diag_low_rank_with_budget`,
 ///   `max_rank = 36` for `d <= 100`, `48` for `d > 100`, 50/50 stiff/wide split).
 #[allow(clippy::too_many_arguments)]
-fn fit_v06_metric(
+fn fit_cascade_metric(
     states: &[PooledChainState],
     incumbent: &LowRankDiagMetric,
     allow_dense: bool,
@@ -881,14 +853,16 @@ fn symmetrize_plate_metric(
     let mut base_sorted = base.clone();
     base_sorted.sort_unstable();
     let uniform_block_flip =
-        crate::cascade::v06::minimal_pure_sign_flip_support(symmetry, d, base[0])
+        crate::cascade::engine::minimal_pure_sign_flip_support(symmetry, d, base[0])
             .is_some_and(|sup| sup == base_sorted);
     let sign_supports: Option<Vec<Option<Vec<usize>>>> = if uniform_block_flip {
         None
     } else {
         Some(
             base.iter()
-                .map(|&idx| crate::cascade::v06::minimal_pure_sign_flip_support(symmetry, d, idx))
+                .map(|&idx| {
+                    crate::cascade::engine::minimal_pure_sign_flip_support(symmetry, d, idx)
+                })
                 .collect(),
         )
     };
@@ -1055,7 +1029,7 @@ fn execute_rescue_plan<T: Target + Sync>(
         if let Some((donor_idx, proposed)) = &plan[k] {
             let (d_theta, d_lp, d_grad) = &donor_snapshots[*donor_idx];
             let guard = BudgetedTarget::new(target, budget, stop, u64::MAX, deadline);
-            let mut eval = V06TargetEval::new(&guard, cond_gaussian, funnels);
+            let mut eval = CascadeTargetEval::new(&guard, cond_gaussian, funnels);
             if apply_chain_rescue(st, d_theta, *d_lp, d_grad, proposed, healthy_eps, &mut eval)
                 .is_ok()
             {
@@ -1114,7 +1088,7 @@ fn run_window_across_chains<T: Target + Sync>(
 
     let run_one = |k: usize, st: &mut PooledChainState| {
         let guard = BudgetedTarget::new(target, budget, stop, per_chain_allowance, deadline);
-        let mut eval = V06TargetEval::new(&guard, cond_gaussian, funnels);
+        let mut eval = CascadeTargetEval::new(&guard, cond_gaussian, funnels);
         let ws = run_pooled_warmup_window_stats_until(
             st,
             &mut eval,
@@ -1193,7 +1167,7 @@ fn refresh_steps_across_chains<T: Target + Sync>(
             return;
         }
         let guard = BudgetedTarget::new(target, budget, stop, u64::MAX, deadline);
-        let mut eval = V06TargetEval::new(&guard, cond_gaussian, funnels);
+        let mut eval = CascadeTargetEval::new(&guard, cond_gaussian, funnels);
         let _ = adjust_step_size_after_metric_update_until(
             st,
             &mut eval,
@@ -1720,7 +1694,7 @@ fn map_chains_into_cond_gaussian<T: Target + Sync>(
             return None;
         }
         let guard = BudgetedTarget::new(target, budget, stop, u64::MAX, deadline);
-        let mut eval = V06TargetEval::new(&guard, Some(cg), funnels);
+        let mut eval = CascadeTargetEval::new(&guard, Some(cg), funnels);
         let mut gu = vec![0.0_f64; u.len()];
         match eval.log_density_grad(&u, &mut gu) {
             Ok(EvalOutcome::Finite(lp_u)) => Some((u, lp_u, gu)),
@@ -1952,7 +1926,7 @@ fn map_chains_into_funnels<T: Target + Sync>(
             .iter()
             .fold(states[k].theta.clone(), |z, f| f.inverse(&z));
         let guard = BudgetedTarget::new(target, budget, stop, u64::MAX, deadline);
-        let mut eval = V06TargetEval::new(&guard, cond_gaussian, funnels);
+        let mut eval = CascadeTargetEval::new(&guard, cond_gaussian, funnels);
         let mut gw = vec![0.0_f64; w.len()];
         match eval.log_density_grad(&w, &mut gw) {
             Ok(EvalOutcome::Finite(lp_w)) => Some((w, lp_w, gw)),
@@ -2026,14 +2000,14 @@ fn divergences_escalate(divergences: u64, stats: &[(usize, u64)]) -> bool {
 #[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
 pub fn run_adaptive_walnuts<T: Target + Sync>(
     target: &T,
-    cfg: &V06RunConfig,
+    cfg: &CascadeConfig,
     basins: &[DiscoveredBasin],
     budget: &EvalBudget,
     clock: Stopwatch,
     deadline: Option<Deadline>,
     warm_deadline: Option<Deadline>,
     warm_stop: u64,
-    diag: V06Diagnostics,
+    diag: CascadeDiagnostics,
 ) -> AdaptiveWalnutsOutput {
     run_adaptive_walnuts_with_counter(
         target,
@@ -2055,7 +2029,7 @@ pub fn run_adaptive_walnuts<T: Target + Sync>(
 #[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
 pub fn run_adaptive_walnuts_with_counter<T: Target + Sync>(
     target: &T,
-    cfg: &V06RunConfig,
+    cfg: &CascadeConfig,
     basins: &[DiscoveredBasin],
     budget: &EvalBudget,
     inner_counter: Option<&EvalCounter>,
@@ -2063,7 +2037,7 @@ pub fn run_adaptive_walnuts_with_counter<T: Target + Sync>(
     deadline: Option<Deadline>,
     warm_deadline: Option<Deadline>,
     warm_stop: u64,
-    diag: V06Diagnostics,
+    diag: CascadeDiagnostics,
 ) -> AdaptiveWalnutsOutput {
     let mut wrapped = RefTarget(target);
     run_adaptive_walnuts_mut(
@@ -2096,7 +2070,7 @@ pub fn run_adaptive_walnuts_with_counter<T: Target + Sync>(
 )]
 pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
     target: &mut T,
-    cfg: &V06RunConfig,
+    cfg: &CascadeConfig,
     basins: &[DiscoveredBasin],
     pruned_basins: &[DiscoveredBasin],
     budget: &EvalBudget,
@@ -2108,7 +2082,7 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
     plate_blocks: Option<&[Vec<usize>]>,
     stage1_recenter: Option<Stage1RecenterFn<T>>,
     symmetry: Option<&CoordinateSymmetry>,
-    mut diag: V06Diagnostics,
+    mut diag: CascadeDiagnostics,
 ) -> AdaptiveWalnutsOutput {
     let d = target.dim();
     let c = cfg.n_chains.max(1);
@@ -2118,7 +2092,7 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
     let kernel_warm_start = clock.elapsed();
     let kernel_warm_evals_start = budget.used();
 
-    diag.kernel = Some(V06Kernel::AdaptiveWalnuts);
+    diag.kernel = Some(CascadeKernel::AdaptiveWalnuts);
 
     // If the scout saw more than one converged basin, weigh them before committing the chains to
     // any. Unconverged pruned tail stalls are excluded so strictly unimodal heavy-tailed targets
@@ -2267,7 +2241,7 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
         let m_ref = &metric;
         let init_one = |k: usize| -> Result<PooledChainState, String> {
             let guard = BudgetedTarget::new(t_ref, budget, warm_stop, u64::MAX, warm_deadline);
-            let mut eval = V06TargetEval::new(&guard, None, &[]);
+            let mut eval = CascadeTargetEval::new(&guard, None, &[]);
             let cand: &[f64] = &init_starts[k];
             let fallback_zero = vec![0.0; d];
             let cands: [&[f64]; 2] = [cand, &fallback_zero];
@@ -2373,7 +2347,7 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
         let new_metric = if explored {
             metric.clone()
         } else {
-            fit_v06_metric(&states, &metric, false, 0, true, None, None, None)
+            fit_cascade_metric(&states, &metric, false, 0, true, None, None, None)
         };
         let scale = metric_scale_ratio(old_ld, new_metric.log_det_inv_mass(), d);
         metric = new_metric;
@@ -2463,7 +2437,7 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
 
         let rplan = {
             let guard = BudgetedTarget::new(&*target, budget, warm_stop, u64::MAX, warm_deadline);
-            let mut eval = V06TargetEval::new(&guard, cond_gaussian.as_ref(), &funnels);
+            let mut eval = CascadeTargetEval::new(&guard, cond_gaussian.as_ref(), &funnels);
             rescue_plan(
                 &states,
                 &metric,
@@ -2510,7 +2484,8 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
                 // the newly whitened child coordinates to unit scale (1.0), avoiding an
                 // unpreconditioned 120-step re-equilibration window on anisotropic models.
                 let old_ld = metric.log_det_inv_mass();
-                let s1_diag = fit_v06_metric(&states, &metric, false, 0, true, None, None, None);
+                let s1_diag =
+                    fit_cascade_metric(&states, &metric, false, 0, true, None, None, None);
                 let mut diag_scales = s1_diag.diag_scales().to_vec();
                 for &c_idx in &whitened_coords {
                     if c_idx < diag_scales.len() {
@@ -2714,7 +2689,7 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
         let old_rank = metric.rank();
         let s1_divs: u64 = states.iter().map(|s| s.late_warmup_divergences).sum();
         stage1_late_divs = s1_divs;
-        let mut new_metric = fit_v06_metric(
+        let mut new_metric = fit_cascade_metric(
             &states,
             &metric,
             cfg.allow_dense_metric,
@@ -2952,7 +2927,7 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
                     }
                 }
             } else {
-                let mut cand_metric = fit_v06_metric(
+                let mut cand_metric = fit_cascade_metric(
                     &states,
                     &metric,
                     cfg.allow_dense_metric,
@@ -3101,7 +3076,7 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
             let rplan2 = {
                 let guard =
                     BudgetedTarget::new(&*target, budget, warm_stop, u64::MAX, warm_deadline);
-                let mut eval = V06TargetEval::new(&guard, cond_gaussian.as_ref(), &funnels);
+                let mut eval = CascadeTargetEval::new(&guard, cond_gaussian.as_ref(), &funnels);
                 rescue_plan(
                     &states,
                     &metric,
@@ -3330,7 +3305,7 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
                     plate_blocks,
                 )
             } else {
-                fit_v06_metric(
+                fit_cascade_metric(
                     &states,
                     &metric,
                     cfg.allow_dense_metric,
@@ -3632,7 +3607,7 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
         )| {
             let guard =
                 BudgetedTarget::new(t_ref, budget, u64::MAX, per_chain_prod_allowance, deadline);
-            let mut eval = V06TargetEval::new(&guard, cg_ref, &funnels);
+            let mut eval = CascadeTargetEval::new(&guard, cg_ref, &funnels);
             let res = run_pooled_production_until(
                 pair.0,
                 &mut eval,
@@ -3737,7 +3712,7 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
         ));
     }
     diag.notes.push(format!(
-        "v0.7 Adaptive-WALNUTS: dense={} plate={} blocks={} rank={} funnel={} sub={} cg={} exp={} halvings={} max_depth={} rescues={} early_exit={} smooth_disable={} sym_connected={}",
+        "Adaptive-WALNUTS: dense={} plate={} blocks={} rank={} funnel={} sub={} cg={} exp={} halvings={} max_depth={} rescues={} early_exit={} smooth_disable={} sym_connected={}",
         diag.metric_dense,
         metric.has_plate(),
         diag.metric_num_blocks,
@@ -3765,7 +3740,7 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cascade::v06::subspace_funnel::FunnelBlock;
+    use crate::cascade::engine::subspace_funnel::FunnelBlock;
 
     struct IsoGauss2;
     impl Target for IsoGauss2 {
@@ -3793,7 +3768,7 @@ mod tests {
             .enumerate()
             .map(|(k, q)| {
                 let guard = BudgetedTarget::new(&target, &init_budget, u64::MAX, u64::MAX, None);
-                let mut eval = V06TargetEval::new(&guard, None, &[]);
+                let mut eval = CascadeTargetEval::new(&guard, None, &[]);
                 numenomics_algo::nuts::init_pooled_chain(
                     &mut eval,
                     2,
@@ -3836,7 +3811,7 @@ mod tests {
     fn a_refresh_without_evaluations_keeps_the_step_size() {
         let target = IsoGauss2;
         let cfg = NutsConfig::default();
-        let mut eval = V06TargetEval::new(&target, None, &[]);
+        let mut eval = CascadeTargetEval::new(&target, None, &[]);
         let state =
             numenomics_algo::nuts::init_pooled_chain(&mut eval, 2, 0, 42, &cfg, &[&[0.5, -0.5]])
                 .expect("init ok");
@@ -3885,7 +3860,7 @@ mod tests {
         let (mut mid, mut z) = (vec![0.0; 2], vec![0.0; 2]);
         let log_det = funnels[1].forward_into(&w, &mut mid) + funnels[0].forward_into(&mid, &mut z);
 
-        let mut eval = V06TargetEval::new(&target, None, &funnels);
+        let mut eval = CascadeTargetEval::new(&target, None, &funnels);
         let mut grad = [0.0; 2];
         let value = |out| match out {
             Ok(EvalOutcome::Finite(v)) => v,
@@ -4040,7 +4015,7 @@ mod tests {
 
         let sym = CoordinateSymmetry::find(d, &[], |u, g| eval_bnn(u, g, false), &mut rng)
             .expect("S_8 ⋉ (Z/2)^8 symmetry");
-        let blocks = crate::cascade::v06::select_symmetry_plate_blocks(&sym, d)
+        let blocks = crate::cascade::engine::select_symmetry_plate_blocks(&sym, d)
             .expect("plate blocks from S_8 ⋉ (Z/2)^8");
         assert_eq!(blocks.len(), h);
         assert!(blocks.iter().all(|b| b.len() == d_in + 2));
@@ -4102,7 +4077,7 @@ mod tests {
         // Broken symmetry on unit 0: unit 0 must NOT be included in the symmetric plate blocks.
         let broken_sym = CoordinateSymmetry::find(d, &[], |u, g| eval_bnn(u, g, true), &mut rng);
         if let Some(bsym) = broken_sym
-            && let Some(bblocks) = crate::cascade::v06::select_symmetry_plate_blocks(&bsym, d)
+            && let Some(bblocks) = crate::cascade::engine::select_symmetry_plate_blocks(&bsym, d)
         {
             assert!(
                 bblocks.len() < h,
@@ -4158,7 +4133,7 @@ mod tests {
             let target = ShiftedIsoGauss2 { shift };
             let cfg = NutsConfig::default();
             let metric = LowRankDiagMetric::diagonal(&[1.0, 1.0]);
-            let mut eval = V06TargetEval::new(&target, None, &[]);
+            let mut eval = CascadeTargetEval::new(&target, None, &[]);
             let mut st = numenomics_algo::nuts::init_pooled_chain(
                 &mut eval,
                 2,

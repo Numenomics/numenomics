@@ -1,4 +1,4 @@
-//! Affine-equivariant black-box funnel flattening (Cascade v0.6 Layer-1).
+//! Affine-equivariant black-box funnel flattening (Cascade Layer-1).
 //!
 //! In a funnel some directions (the children) are Gaussian given the others, with a scale
 //! `exp(phi)` that varies along a driver direction. Seen through an affine map this is one

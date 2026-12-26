@@ -1,4 +1,4 @@
-//! Layer-2 White-Box structural diffeomorphism wrapper (`Cascade v0.6`).
+//! Layer-2 White-Box structural diffeomorphism wrapper.
 //!
 //! Composes Pass 0 (leading affine peeling `u = A * z + b`) and Pass 1 (acyclic
 //! triangular hierarchical non-centering / Regularized Horseshoe / bivariate Cholesky

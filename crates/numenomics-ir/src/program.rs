@@ -387,7 +387,6 @@ impl Program {
     }
 
     /// Compute every result from the slots in `scratch.vals`, after [`Self::prepare`].
-    #[allow(dead_code)]
     pub(crate) fn run(&self, scratch: &mut ProgramScratch) {
         self.run_mode::<true>(scratch);
     }
