@@ -108,3 +108,28 @@ pub const fn v06_walnuts_smooth_disable(
         0
     }
 }
+
+pub const fn v06_production_max_tree_depth(
+    dim: u32,
+    s2_saturated: u32,
+    s2_mix_clean: u32,
+    s3_rhat_clean: u32,
+    s3_ess_ok: u32,
+    stage3_rough: u32,
+    uneven_depth: u32,
+) -> u32 {
+    if dim > 200
+        && s2_saturated == 1
+        && s2_mix_clean == 1
+        && s3_rhat_clean == 1
+        && stage3_rough == 0
+    {
+        if s3_ess_ok == 1 && uneven_depth == 0 {
+            7
+        } else {
+            8
+        }
+    } else {
+        10
+    }
+}
