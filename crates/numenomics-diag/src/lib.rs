@@ -9,6 +9,7 @@ pub mod cascade_audit;
 pub mod ess;
 pub mod psis;
 pub mod rhat;
+mod split;
 pub mod straggler;
 
 /// Acklam's rational approximation to the standard normal inverse CDF `Phi^{-1}(p)` (`ndtri`)
@@ -70,45 +71,36 @@ pub(crate) fn ndtri(p: f64) -> f64 {
     }
 }
 
-/// Compute average-rank (midrank) Blom normal scores `Phi^{-1}((r - 3/8) / (N + 1/4))`
-/// across all values in `flat`. Strictly scale-invariant because it depends only on ordering!
-#[allow(clippy::cast_precision_loss)]
-pub(crate) fn rank_normalize(flat: &[f64]) -> Vec<f64> {
+/// Average-rank (midrank) Blom normal scores `Phi^{-1}((r - 3/8) / (N + 1/4))` of the values in
+/// `flat`, and their two middle order statistics (see [`median_pair`]). The scores depend only on
+/// the order of the values, so they are strictly scale-invariant.
+#[allow(clippy::cast_precision_loss, clippy::float_cmp)]
+pub(crate) fn rank_normalize(flat: &[f64]) -> (Vec<f64>, (f64, f64)) {
     let n = flat.len();
-    let mut order: Vec<usize> = (0..n).collect();
-    order.sort_by(|&a, &b| flat[a].total_cmp(&flat[b]));
+    let mut sorted: Vec<(f64, usize)> = flat.iter().copied().zip(0..).collect();
+    sorted.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
 
     let mut scores = vec![0.0; n];
     let denom = (n as f64) + 0.25;
     let mut i = 0;
-    while i < n {
-        let mut j = i + 1;
-        while j < n && flat[order[j]].to_bits() == flat[order[i]].to_bits() {
-            j += 1;
-        }
-        // Average 1-based rank over tied range [i..j).
-        let avg_rank = 0.5 * ((i + 1 + j) as f64);
+    for tied in sorted.chunk_by(|a, b| a.0 == b.0) {
+        // Average 1-based rank of the tied range.
+        let avg_rank = i as f64 + 0.5 * (tied.len() + 1) as f64;
         let z = ndtri((avg_rank - 0.375) / denom);
-        for &idx in &order[i..j] {
+        for &(_, idx) in tied {
             scores[idx] = z;
         }
-        i = j;
+        i += tied.len();
     }
-    scores
+    (scores, (sorted[(n - 1) / 2].0, sorted[n / 2].0))
 }
 
-/// Return the two middle order statistics `(lo, hi)` of a non-empty slice without mutating the
-/// input (`lo == hi` when `values.len()` is odd; `median = (lo + hi) / 2` when even).
+/// The two middle order statistics `(lo, hi)` of a non-empty slice (`lo == hi` when
+/// `values.len()` is odd; `median = (lo + hi) / 2` when even).
 pub(crate) fn median_pair(values: &[f64]) -> (f64, f64) {
     let mut sorted = values.to_vec();
-    sorted.sort_by(f64::total_cmp);
-    let n = sorted.len();
-    if n % 2 == 1 {
-        let m = sorted[n / 2];
-        (m, m)
-    } else {
-        (sorted[n / 2 - 1], sorted[n / 2])
-    }
+    sorted.sort_unstable_by(f64::total_cmp);
+    (sorted[(sorted.len() - 1) / 2], sorted[sorted.len() / 2])
 }
 
 /// Exact constancy check: returns `true` iff every element equals `slice[0]` bitwise/numerically.

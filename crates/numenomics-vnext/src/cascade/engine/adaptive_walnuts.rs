@@ -637,8 +637,8 @@ fn measure_stage2_mixing(
         return None;
     }
     let lp_refs: Vec<&[f64]> = lp_tails.iter().map(Vec::as_slice).collect();
-    let lp_rhat = numenomics_diag::rhat::rank_split_rhat(&lp_refs).value;
-    let lp_ess = numenomics_diag::ess::bulk_tail_ess(&lp_refs).ess_bulk;
+    let (lp_rhat, lp_ess) = numenomics_diag::rhat::rank_split_rhat_and_bulk_ess(&lp_refs);
+    let lp_rhat = lp_rhat.value;
 
     let min_len = states
         .iter()
@@ -668,8 +668,8 @@ fn measure_stage2_mixing(
             return false;
         }
         let refs: Vec<&[f64]> = vals.iter().map(Vec::as_slice).collect();
-        let rh = numenomics_diag::rhat::rank_split_rhat(&refs).value;
-        let es = numenomics_diag::ess::bulk_tail_ess(&refs).ess_bulk;
+        let (rh, es) = numenomics_diag::rhat::rank_split_rhat_and_bulk_ess(&refs);
+        let rh = rh.value;
         if !rh.is_finite() || !es.is_finite() {
             return false;
         }
@@ -735,8 +735,8 @@ fn measure_window_lp_mixing(states: &[PooledChainState]) -> Option<(f64, f64, us
         return None;
     }
     let refs: Vec<&[f64]> = tails.iter().map(Vec::as_slice).collect();
-    let rhat = numenomics_diag::rhat::rank_split_rhat(&refs).value;
-    let ess = numenomics_diag::ess::bulk_tail_ess(&refs).ess_bulk;
+    let (rhat, ess) = numenomics_diag::rhat::rank_split_rhat_and_bulk_ess(&refs);
+    let rhat = rhat.value;
     if rhat.is_finite() && ess.is_finite() {
         Some((rhat, ess, min_len * states.len()))
     } else {
