@@ -79,16 +79,21 @@ opt-level = 2
 opt-level = 2
 debug = "line-tables-only"
 
-# Fast release-speed iteration profile without cross-crate ThinLTO or single-CU serialization.
-[profile.release-fast]
-inherits = "release"
+# Fast parallel release builds for local development, profiling, and release tests.
+# Use `--profile dist` for final distribution and official bake-off binaries.
+[profile.release]
 lto = "off"
 codegen-units = 16
 incremental = true
 
-[profile.release]
+[profile.release-fast]
+inherits = "release"
+
+[profile.dist]
+inherits = "release"
 lto = "thin"
 codegen-units = 1
+incremental = false
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
