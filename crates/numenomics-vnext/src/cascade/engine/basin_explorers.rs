@@ -139,9 +139,10 @@ impl BasinReport {
     fn count(&mut self, starts_by_basin: &[usize], n_negligible: usize) {
         self.n_negligible = n_negligible;
         self.n_basins = starts_by_basin.len();
-        // For exchangeable starts (`Cascade.Certificates.UndiscoveredBasins`), start `n + 1` reaches a new basin exactly if it ends up as the
+        // For exchangeable starts, start `n + 1` reaches a new basin exactly if it ends up as the
         // only one there. The chance of that is the expected number of such starts among `n + 1`,
-        // divided by `n + 1`, and one more start adds at most one to their number (Good-Turing).
+        // divided by `n + 1`, and one more start adds at most one to their number (Good-Turing,
+        // `Cascade.Certificates.UndiscoveredBasins`).
         let singletons = starts_by_basin.iter().filter(|n| **n == 1).count();
         let n_starts: usize = starts_by_basin.iter().sum();
         self.undiscovered = (singletons + 1) as f64 / (n_starts + 1) as f64;
@@ -645,9 +646,9 @@ impl Basin {
 /// When Phase-0 scout found fewer than two converged surviving modes (`n_converged_unpruned < 2`),
 /// runs a Stage-A progressive screen first (`STAGE_A_DISPERSED` plus all scouted starts,
 /// including converged pruned traps). If no scouted start converged, the screen also runs every
-/// [`pair_search`] lane: one lane alone misses the heaviest mode too often. If Stage A confirms at most one surviving basin with at
-/// least two moving dispersed starts, stops early and reports the exact Good-Turing bound for
-/// the explorers that actually ran. Otherwise escalates unconditionally to the full
+/// [`pair_search`] lane: one lane alone misses the heaviest mode too often. If Stage A confirms at
+/// most one surviving basin with at least two moving dispersed starts, stops early and reports the
+/// exact Good-Turing bound for the explorers that actually ran. Otherwise escalates unconditionally to the full
 /// `N_DISPERSED + scouted.len()` explorer fleet.
 ///
 /// Returns no starts if no explorer moved or no basin could be weighed.
