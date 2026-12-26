@@ -137,19 +137,28 @@ impl Metric {
         if n == 0 || d == 0 {
             return Self::identity(d);
         }
-        let uniform = vec![1.0 / n as f64; n];
-        let w = weights.unwrap_or(&uniform);
         let mut mean = vec![0.0; d];
-        for (s, &wi) in samples.iter().zip(w) {
-            for j in 0..d {
-                mean[j] += wi * s[j];
+        match weights {
+            None => {
+                let inv_n = 1.0 / n as f64;
+                for s in samples {
+                    for (m, &x) in mean.iter_mut().zip(*s) {
+                        *m += x;
+                    }
+                }
+                for m in &mut mean {
+                    *m *= inv_n;
+                }
+            }
+            Some(w) => {
+                for (s, &wi) in samples.iter().zip(w) {
+                    for (m, &x) in mean.iter_mut().zip(*s) {
+                        *m += wi * x;
+                    }
+                }
             }
         }
-        let devs: Vec<Vec<f64>> = samples
-            .iter()
-            .map(|s| s.iter().zip(&mean).map(|(x, m)| x - m).collect())
-            .collect();
-        Self::from_deviations(&devs, w, corr)
+        Self::from_centered_samples(samples, weights, &[mean.as_slice()], None, d, corr)
     }
 
     /// Pooled **within-cluster** metric: each sample is centred on the weighted mean of its
@@ -176,83 +185,123 @@ impl Metric {
         if n == 0 || d == 0 || labels.len() != n {
             return Self::from_samples_with_corr(samples, weights, corr);
         }
-        let uniform = vec![1.0 / n as f64; n];
-        let w = weights.unwrap_or(&uniform);
         let k = labels.iter().copied().max().map_or(1, |m| m + 1);
         let mut means = vec![vec![0.0; d]; k];
         let mut mass = vec![0.0; k];
-        for ((s, &wi), &c) in samples.iter().zip(w).zip(labels) {
-            mass[c] += wi;
-            for j in 0..d {
-                means[c][j] += wi * s[j];
+        match weights {
+            None => {
+                for (s, &c) in samples.iter().zip(labels) {
+                    mass[c] += 1.0;
+                    for (m, &x) in means[c].iter_mut().zip(*s) {
+                        *m += x;
+                    }
+                }
+            }
+            Some(w) => {
+                for ((s, &wi), &c) in samples.iter().zip(w).zip(labels) {
+                    mass[c] += wi;
+                    for (m, &x) in means[c].iter_mut().zip(*s) {
+                        *m += wi * x;
+                    }
+                }
             }
         }
         for (m, &z) in means.iter_mut().zip(&mass) {
             if z > 0.0 {
+                let inv_z = 1.0 / z;
                 for v in m.iter_mut() {
-                    *v /= z;
+                    *v *= inv_z;
                 }
             }
         }
-        let devs: Vec<Vec<f64>> = samples
-            .iter()
-            .zip(labels)
-            .map(|(s, &c)| s.iter().zip(&means[c]).map(|(x, m)| x - m).collect())
-            .collect();
-        Self::from_deviations(&devs, w, corr)
+        let center_refs: Vec<&[f64]> = means.iter().map(Vec::as_slice).collect();
+        Self::from_centered_samples(samples, weights, &center_refs, Some(labels), d, corr)
     }
 
-    /// Covariance law from centred deviations `y_n` with normalized weights `w_n`.
+    /// Covariance law from samples centred on `centers` (either shared `centers[0]` when
+    /// `center_idx` is `None`, or per-cluster `centers[center_idx[t]]`), with normalized
+    /// weights `weights` (`None` = uniform `1 / n`).
     ///
     /// Exact degrees-of-freedom guard: a symmetric `d x d` covariance matrix has
     /// `p_cov = d * (d + 1) / 2` free parameters; when `ess_indep < p_cov` (or
     /// `ess_indep <= d + 1`), dense estimation is rank-deficient/underdetermined, so we
     /// fall back directly to `O(N d)` diagonal variances without forming `d x d` or
     /// running `O(d^3)` Cholesky.
-    fn from_deviations(devs: &[Vec<f64>], w: &[f64], corr: f64) -> Self {
-        let d = devs.first().map_or(0, Vec::len);
-        let ess = 1.0 / w.iter().map(|x| x * x).sum::<f64>();
+    fn from_centered_samples(
+        samples: &[&[f64]],
+        weights: Option<&[f64]>,
+        centers: &[&[f64]],
+        center_idx: Option<&[usize]>,
+        d: usize,
+        corr: f64,
+    ) -> Self {
+        let n = samples.len();
+        let ess = match weights {
+            None => n as f64,
+            Some(w) => 1.0 / w.iter().map(|x| x * x).sum::<f64>(),
+        };
         let ess_indep = ess / corr.max(1.0);
         if ess_indep <= (d + 1) as f64
             || dense_cov_dof(d).is_none_or(|p_cov| ess_indep < p_cov as f64)
         {
             let mut diag = vec![0.0; d];
-            for (y, &wi) in devs.iter().zip(w) {
-                for j in 0..d {
-                    diag[j] += wi * y[j] * y[j];
+            match weights {
+                None => {
+                    let inv_n = 1.0 / n as f64;
+                    for (t, &s) in samples.iter().enumerate() {
+                        let mu = match center_idx {
+                            None => centers[0],
+                            Some(idx) => centers[idx[t]],
+                        };
+                        for j in 0..d {
+                            let y = s[j] - mu[j];
+                            diag[j] += y * y;
+                        }
+                    }
+                    for v in &mut diag {
+                        *v *= inv_n;
+                        if !(*v > 0.0 && v.is_finite()) {
+                            *v = 1.0;
+                        }
+                    }
                 }
-            }
-            for v in &mut diag {
-                if !(*v > 0.0 && v.is_finite()) {
-                    *v = 1.0;
+                Some(w) => {
+                    for (t, (&s, &wi)) in samples.iter().zip(w).enumerate() {
+                        let mu = match center_idx {
+                            None => centers[0],
+                            Some(idx) => centers[idx[t]],
+                        };
+                        for j in 0..d {
+                            let y = s[j] - mu[j];
+                            diag[j] += wi * y * y;
+                        }
+                    }
+                    for v in &mut diag {
+                        if !(*v > 0.0 && v.is_finite()) {
+                            *v = 1.0;
+                        }
+                    }
                 }
             }
             return Self::Diag(diag);
         }
-        let mut cov = vec![0.0; d * d];
-        for (y, &wi) in devs.iter().zip(w) {
-            for i in 0..d {
-                let wy = wi * y[i];
-                for (c, yj) in cov[(i * d)..=(i * d + i)].iter_mut().zip(&y[..=i]) {
-                    *c += wy * yj;
-                }
-            }
-        }
-        for i in 0..d {
-            for j in 0..i {
-                cov[j * d + i] = cov[i * d + j];
-            }
-        }
-        let mut l = cov.clone();
-        if linalg::cholesky(&mut l, d).is_ok() {
-            return Self::Dense(l);
+
+        let scale = if weights.is_none() {
+            1.0 / n as f64
+        } else {
+            1.0
+        };
+        let mut cov =
+            crate::num::weighted_cov_syrk(samples, weights, centers, center_idx, d, scale);
+        // Save the diagonal before in-place Cholesky so failure falls back without `cov.clone()`.
+        let diag_backup: Vec<f64> = (0..d).map(|i| cov[i * d + i]).collect();
+        if linalg::cholesky(&mut cov, d).is_ok() {
+            return Self::Dense(cov);
         }
         Self::Diag(
-            (0..d)
-                .map(|i| {
-                    let v = cov[i * d + i];
-                    if v > 0.0 && v.is_finite() { v } else { 1.0 }
-                })
+            diag_backup
+                .into_iter()
+                .map(|v| if v > 0.0 && v.is_finite() { v } else { 1.0 })
                 .collect(),
         )
     }

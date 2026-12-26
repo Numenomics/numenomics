@@ -2723,22 +2723,31 @@ fn fit_row(
 
 /// Fit `A = a I + V diag(lambda) V^T` to the inverse sample covariance, keeping the
 /// `k <= min(4, d)` eigen-directions whose variance deviates most from the bulk.
-fn fit_dplr(draws: &[&Vec<f64>], d: usize) -> Option<(FrozenDplrHarmonic, usize)> {
+#[doc(hidden)]
+pub fn fit_dplr(draws: &[&Vec<f64>], d: usize) -> Option<(FrozenDplrHarmonic, usize)> {
+    if d == 0 || draws.len() < 2 {
+        return None;
+    }
     let n = draws.len() as f64;
+    let inv_n = 1.0 / n;
     let mut mean = vec![0.0; d];
     for x in draws {
-        for (m, v) in mean.iter_mut().zip(x.iter()) {
-            *m += v / n;
+        for (m, &v) in mean.iter_mut().zip(x.iter()) {
+            *m += v;
         }
     }
-    let mut cov = vec![0.0; d * d];
-    for x in draws {
-        for i in 0..d {
-            for j in 0..d {
-                cov[i * d + j] += (x[i] - mean[i]) * (x[j] - mean[j]) / (n - 1.0);
-            }
-        }
+    for m in &mut mean {
+        *m *= inv_n;
     }
+    let sample_refs: Vec<&[f64]> = draws.iter().map(|x| x.as_slice()).collect();
+    let cov = crate::num::weighted_cov_syrk(
+        &sample_refs,
+        None,
+        &[mean.as_slice()],
+        None,
+        d,
+        1.0 / (n - 1.0),
+    );
     let (vals, vecs) = linalg::sym_eig(&cov, d);
     if vals.iter().any(|v| !(v.is_finite() && *v > 0.0)) {
         return None;
