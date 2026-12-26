@@ -279,6 +279,28 @@ fn legendre_with_derivative(n: usize, x: f64) -> (f64, f64) {
     (p1, d)
 }
 
+/// Cached 15- and 30-point Gauss–Legendre nodes and weights on `[-1, 1]`.
+///
+/// Pure mathematical constants computed once via [`gauss_legendre`] (bit-exact with
+/// uncached evaluation, zero per-call Newton/trig/heap work).
+fn gl15_30() -> &'static (([f64; 15], [f64; 15]), ([f64; 30], [f64; 30])) {
+    static CACHE: std::sync::OnceLock<(([f64; 15], [f64; 15]), ([f64; 30], [f64; 30]))> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| {
+        let (x15v, w15v) = gauss_legendre(15);
+        let (x30v, w30v) = gauss_legendre(30);
+        let mut x15 = [0.0; 15];
+        let mut w15 = [0.0; 15];
+        let mut x30 = [0.0; 30];
+        let mut w30 = [0.0; 30];
+        x15.copy_from_slice(&x15v);
+        w15.copy_from_slice(&w15v);
+        x30.copy_from_slice(&x30v);
+        w30.copy_from_slice(&w30v);
+        ((x15, w15), (x30, w30))
+    })
+}
+
 /// Globally adaptive Gauss–Legendre quadrature of `f` on `[a, b]`.
 ///
 /// Each panel carries a 30-point estimate and the 15/30-point discrepancy as a
@@ -313,33 +335,39 @@ pub fn integrate_adaptive<F: FnMut(f64) -> f64>(mut f: F, a: f64, b: f64, rel_to
         }
     }
     const MAX_PANELS: usize = 20_000;
-    let (x15, w15) = gauss_legendre(15);
-    let (x30, w30) = gauss_legendre(30);
+    let ((x15, w15), (x30, w30)) = gl15_30();
     let mut eval = |lo: f64, hi: f64| {
         let c = f64::midpoint(lo, hi);
         let h = 0.5 * (hi - lo);
-        let coarse = x15
-            .iter()
-            .zip(&w15)
-            .map(|(&x, &w)| w * f(c + h * x))
-            .sum::<f64>()
-            * h;
+        let mut coarse_sum = 0.0;
+        for i in 0..15 {
+            coarse_sum += w15[i] * f(c + h * x15[i]);
+        }
+        let coarse = coarse_sum * h;
         let (mut fine, mut l1) = (0.0, 0.0);
-        for (&x, &w) in x30.iter().zip(&w30) {
-            let v = w * f(c + h * x);
+        for i in 0..30 {
+            let v = w30[i] * f(c + h * x30[i]);
             fine += v;
             l1 += v.abs();
         }
+        let val = fine * h;
         Panel {
             lo,
             hi,
-            val: fine * h,
-            err: (fine * h - coarse).abs(),
+            val,
+            err: (val - coarse).abs(),
             l1: l1 * h.abs(),
         }
     };
-    let mut heap = std::collections::BinaryHeap::new();
     let first = eval(a, b);
+    // Single-panel fast path: when the initial panel already meets tolerance, skip all
+    // heap/Vec/sort allocations (Lean `IrQuadratureAndIntervalIdentities.single_panel_sorted_sum_eq_val`).
+    if !(first.err.is_finite()
+        && first.err > (rel_tol * first.val.abs()).max(64.0 * f64::EPSILON * first.l1))
+    {
+        return first.val;
+    }
+    let mut heap = std::collections::BinaryHeap::new();
     let (mut total, mut err, mut l1) = (first.val, first.err, first.l1);
     heap.push(ByErr(first));
     let mut panels = 1usize;
