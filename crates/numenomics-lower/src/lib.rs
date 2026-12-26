@@ -1,0 +1,22 @@
+//! Tier 2 fused L1-tiled CPU megakernel lowering, compact `vec4<u32>` GPU-ready
+//! bytecode, Blood-style evidence-passing PPL effect handlers, and the Cascade /
+//! NUTS sampling bridge for `ModelGraph` v2.
+
+pub mod arena;
+pub mod bytecode;
+pub mod cascade;
+pub mod effects;
+
+pub use arena::BumpArena;
+pub use bytecode::{
+    BytecodeProgram, BytecodeScratch, DEFAULT_TILE, FusedGlmmEvaluator, FusedGlmmPosterior,
+    GlmmData, GlmmFusedPlan, GlmmLikelihood, GlmmSpec, INSTR_WORDS, bernoulli_logit_val_sig,
+    compile_glmm_bytecode, gaussian_val_deriv,
+};
+pub use cascade::{
+    ParamSummary, PosteriorEvalAdapter, PosteriorOracle, SampleConfig, SampleOutput,
+    sample_posterior,
+};
+pub use effects::{
+    Condition, PointwiseLogLik, PointwiseLogLikResult, PriorPredictive, PriorPredictiveSample,
+};

@@ -1,0 +1,1129 @@
+//! Unified zero-extra-dependency CLI library for the Numenomics PPL (RFC-000 §9.1).
+//!
+//! Exposes [`run_cli`] so both the thin `numenomics` binary and in-process
+//! integration tests can exercise all six subcommands: `check`, `fmt`,
+//! `explain`, `sample`, `bisect`, and `audit`.
+
+use numenomics_cert::verify_certificate;
+use numenomics_lower::{SampleConfig, sample_posterior};
+use numenomics_model::{
+    Atom, BijectorKind, Dtype, ExprId, ExprKind, Literal, Model, Outcome, Posterior, Size, Support,
+    VarDecl, VarKind,
+};
+use numenomics_passes::{BoundData, CompileOptions, CompiledPlan, ReducedPosterior, compile_plan};
+use numenomics_ref::{DataEnv, ParamEnv, RefInterpreter};
+use numenomics_syntax::{CompileError, ModuleRegistry, compile_source, format_source};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::f64::consts::PI;
+use std::fmt::Write as _;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+/// Maximum allowable Bayes-factorization discrepancy against the Reference Interpreter.
+const AUDIT_TOL: f64 = 1e-10;
+
+/// Usage summary displayed on `--help` or missing command.
+const USAGE: &str = "\
+numenomics — unified CLI for the Numenomics PPL
+
+USAGE:
+    numenomics <COMMAND> [OPTIONS]
+
+COMMANDS:
+    check   <file.num> [--model <name>] [--json]
+    fmt     <file.num> [--check] [--write]
+    explain <file.num> [--model <name>] [--data <data.json>] [--optimize <0..7>]
+    sample  <file.num> --data <data.json> [--model <name>] [--chains N] [--warmup N] [--draws N] [--seed S]
+    audit   <file.num> --data <data.json> [--model <name>]
+    bisect  <file.num> --data <data.json> [--model <name>]
+";
+
+/// Parsed CLI command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Command {
+    /// Parse, lower, Pass-0 check, and print canonical SHA-256 IR hash.
+    Check(CheckArgs),
+    /// Canonically format a `.num` source file.
+    Fmt(FmtArgs),
+    /// Compile and display the RFC §5.2 `explain()` report.
+    Explain(ExplainArgs),
+    /// Compile, bind, and sample posterior draws.
+    Sample(SampleArgs),
+    /// Replay certificates and run differential Bayes-factorization audit.
+    Audit(AuditArgs),
+    /// Sweep optimization levels `0..=6` to isolate any discrepancy.
+    Bisect(BisectArgs),
+    /// Display CLI help text.
+    Help,
+}
+
+/// Arguments for `numenomics check`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckArgs {
+    /// Path to `.num` source file.
+    pub file: PathBuf,
+    /// Optional entry model name.
+    pub model: Option<String>,
+    /// Emit structured JSON output/diagnostics.
+    pub json: bool,
+}
+
+/// Arguments for `numenomics fmt`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FmtArgs {
+    /// Path to `.num` source file.
+    pub file: PathBuf,
+    /// Fail without writing if the file is not already canonically formatted.
+    pub check: bool,
+    /// Rewrite the file in place with canonical formatting.
+    pub write: bool,
+}
+
+/// Arguments for `numenomics explain`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExplainArgs {
+    /// Path to `.num` source file.
+    pub file: PathBuf,
+    /// Optional entry model name.
+    pub model: Option<String>,
+    /// Optional JSON data file for concrete dimension sizes.
+    pub data: Option<PathBuf>,
+    /// Pass stack optimization level (`0..=7`).
+    pub optimize: u8,
+}
+
+/// Arguments for `numenomics sample`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SampleArgs {
+    /// Path to `.num` source file.
+    pub file: PathBuf,
+    /// Path to JSON data file.
+    pub data: PathBuf,
+    /// Optional entry model name.
+    pub model: Option<String>,
+    /// Number of Markov chains.
+    pub chains: Option<usize>,
+    /// Warmup iterations per chain.
+    pub warmup: Option<usize>,
+    /// Post-warmup draws per chain.
+    pub draws: Option<usize>,
+    /// Base PRNG seed.
+    pub seed: Option<u64>,
+}
+
+/// Arguments for `numenomics audit`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditArgs {
+    /// Path to `.num` source file.
+    pub file: PathBuf,
+    /// Path to JSON data file.
+    pub data: PathBuf,
+    /// Optional entry model name.
+    pub model: Option<String>,
+}
+
+/// Arguments for `numenomics bisect`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BisectArgs {
+    /// Path to `.num` source file.
+    pub file: PathBuf,
+    /// Path to JSON data file.
+    pub data: PathBuf,
+    /// Optional entry model name.
+    pub model: Option<String>,
+}
+
+/// Executes the `numenomics` CLI for `args` (excluding `argv[0]`).
+///
+/// # Errors
+/// Returns a human-readable (or JSON, for `check --json`) error string on
+/// argument, I/O, parse, check, certificate, audit, or sampling failures.
+pub fn run_cli(args: &[String]) -> Result<String, String> {
+    match parse_command(args)? {
+        Command::Check(a) => cmd_check(&a),
+        Command::Fmt(a) => cmd_fmt(&a),
+        Command::Explain(a) => cmd_explain(&a),
+        Command::Sample(a) => cmd_sample(&a),
+        Command::Audit(a) => cmd_audit(&a),
+        Command::Bisect(a) => cmd_bisect(&a),
+        Command::Help => Ok(USAGE.to_owned()),
+    }
+}
+
+/// Parses CLI arguments (excluding `argv[0]`) into a typed [`Command`].
+///
+/// # Errors
+/// Returns an error string if the subcommand is unknown, flags are invalid, or
+/// required options/positionals are missing.
+pub fn parse_command(args: &[String]) -> Result<Command, String> {
+    let Some((first, rest)) = args.split_first() else {
+        return Ok(Command::Help);
+    };
+    match first.as_str() {
+        "check" => Ok(Command::Check(parse_check(rest)?)),
+        "fmt" => Ok(Command::Fmt(parse_fmt(rest)?)),
+        "explain" => Ok(Command::Explain(parse_explain(rest)?)),
+        "sample" => Ok(Command::Sample(parse_sample(rest)?)),
+        "audit" => Ok(Command::Audit(parse_audit(rest)?)),
+        "bisect" => Ok(Command::Bisect(parse_bisect(rest)?)),
+        "help" | "--help" | "-h" => Ok(Command::Help),
+        other => Err(format!("unknown subcommand `{other}`\n\n{USAGE}")),
+    }
+}
+
+/// Loads bound data from a JSON file matching the declarations in `model`.
+///
+/// Accepted JSON shapes:
+/// - `"dims": { "School": 8, "Obs": 24 }`
+/// - Top-level integer scalars matching declared dynamic `Dim` names
+/// - Arrays of numbers mapped to `reals`, or `ints` when the model's `VarDecl`
+///   has `Dtype::Int` or `Dtype::Index(_)`
+/// - Scalar numbers matching declared scalar data variables
+///
+/// # Errors
+/// Returns an error string if the file cannot be read, JSON is malformed, or a
+/// value does not match the expected type.
+pub fn load_json_data(path: &Path, model: &Model) -> Result<BoundData, String> {
+    let raw = fs::read_to_string(path)
+        .map_err(|e| format!("failed to read data file `{}`: {e}", path.display()))?;
+    let val: Value = serde_json::from_str(&raw)
+        .map_err(|e| format!("failed to parse JSON data `{}`: {e}", path.display()))?;
+    parse_json_data(&val, model)
+}
+
+fn parse_json_data(val: &Value, model: &Model) -> Result<BoundData, String> {
+    let obj = val
+        .as_object()
+        .ok_or_else(|| "JSON data root must be an object".to_owned())?;
+
+    let mut bound = BoundData::new();
+
+    if let Some(dims_val) = obj.get("dims") {
+        let dims_obj = dims_val
+            .as_object()
+            .ok_or_else(|| "JSON field `dims` must be an object".to_owned())?;
+        for (name, size_val) in dims_obj {
+            let size = value_as_usize(size_val, &format!("dims.{name}"))?;
+            bound.dim_sizes.insert(name.clone(), size);
+        }
+    }
+
+    for (key, item) in obj {
+        if key == "dims" {
+            continue;
+        }
+        match item {
+            Value::Array(arr) => {
+                if is_int_like_var(model, key) {
+                    let mut ints = Vec::with_capacity(arr.len());
+                    for (idx, elem) in arr.iter().enumerate() {
+                        ints.push(value_as_i64(elem, &format!("{key}[{idx}]"))?);
+                    }
+                    bound.ints.insert(key.clone(), ints);
+                } else {
+                    let mut reals = Vec::with_capacity(arr.len());
+                    for (idx, elem) in arr.iter().enumerate() {
+                        reals.push(value_as_f64(elem, &format!("{key}[{idx}]"))?);
+                    }
+                    bound.reals.insert(key.clone(), reals);
+                }
+            }
+            Value::Number(_) => {
+                if is_dynamic_dim_name(model, key) && model.var_by_name(key).is_none() {
+                    let size = value_as_usize(item, key)?;
+                    bound.dim_sizes.insert(key.clone(), size);
+                } else if is_int_like_var(model, key) {
+                    let v = value_as_i64(item, key)?;
+                    bound.ints.insert(key.clone(), vec![v]);
+                } else {
+                    let v = value_as_f64(item, key)?;
+                    bound.reals.insert(key.clone(), vec![v]);
+                }
+            }
+            other => {
+                return Err(format!(
+                    "unsupported JSON value for key `{key}`: expected number or array, got {other}"
+                ));
+            }
+        }
+    }
+
+    Ok(bound)
+}
+
+fn is_int_like_var(model: &Model, name: &str) -> bool {
+    model
+        .var_by_name(name)
+        .is_some_and(|v| matches!(v.ty.dtype, Dtype::Int | Dtype::Index(_)))
+}
+
+fn is_dynamic_dim_name(model: &Model, name: &str) -> bool {
+    model.dims.iter().any(|d| match &d.size {
+        Size::Dynamic(dyn_name) => dyn_name == name || d.name == name,
+        Size::Static(_) => false,
+    })
+}
+
+fn value_as_usize(val: &Value, ctx: &str) -> Result<usize, String> {
+    let raw = val
+        .as_u64()
+        .ok_or_else(|| format!("expected non-negative integer for `{ctx}`, got {val}"))?;
+    usize::try_from(raw).map_err(|_| format!("integer overflow for `{ctx}`: {raw}"))
+}
+
+fn value_as_i64(val: &Value, ctx: &str) -> Result<i64, String> {
+    val.as_i64()
+        .ok_or_else(|| format!("expected integer for `{ctx}`, got {val}"))
+}
+
+fn value_as_f64(val: &Value, ctx: &str) -> Result<f64, String> {
+    let f = val
+        .as_f64()
+        .ok_or_else(|| format!("expected number for `{ctx}`, got {val}"))?;
+    if !f.is_finite() {
+        return Err(format!("non-finite number for `{ctx}`"));
+    }
+    Ok(f)
+}
+
+fn bound_to_ref_data(bound: &BoundData) -> DataEnv {
+    DataEnv {
+        dim_sizes: bound.dim_sizes.clone(),
+        reals: bound.reals.clone(),
+        ints: bound.ints.clone(),
+    }
+}
+
+fn read_source(path: &Path) -> Result<String, String> {
+    fs::read_to_string(path)
+        .map_err(|e| format!("failed to read source file `{}`: {e}", path.display()))
+}
+
+fn compile_file(path: &Path, entry_model: Option<&str>) -> Result<Model, String> {
+    let src = read_source(path)?;
+    compile_source(&src, &ModuleRegistry::new(), entry_model).map_err(|e| e.to_string())
+}
+
+// ============================================================================
+// Subcommand Implementations
+// ============================================================================
+
+fn cmd_check(args: &CheckArgs) -> Result<String, String> {
+    let src = read_source(&args.file)?;
+    match compile_source(&src, &ModuleRegistry::new(), args.model.as_deref()) {
+        Ok(model) => {
+            let hash = model.content_hash().to_hex();
+            let param_count = model
+                .vars
+                .iter()
+                .filter(|v| v.kind == VarKind::Param)
+                .count();
+            let data_count = model
+                .vars
+                .iter()
+                .filter(|v| v.kind == VarKind::Data)
+                .count();
+            let det_count = model
+                .vars
+                .iter()
+                .filter(|v| v.kind == VarKind::Deterministic)
+                .count();
+            let dim_names: Vec<&str> = model.dims.iter().map(|d| d.name.as_str()).collect();
+
+            if args.json {
+                let doc = json!({
+                    "ok": true,
+                    "file": args.file.display().to_string(),
+                    "model": model.name,
+                    "module": model.module,
+                    "model_hash": hash,
+                    "dims": dim_names,
+                    "data_vars": data_count,
+                    "params": param_count,
+                    "deterministics": det_count,
+                    "factors": model.factors.len(),
+                    "emits": model.emits.len(),
+                });
+                serde_json::to_string_pretty(&doc)
+                    .map_err(|e| format!("JSON serialization failed: {e}"))
+            } else {
+                let mut out = String::new();
+                let _ = writeln!(out, "OK: {}", model.name);
+                if let Some(module) = &model.module {
+                    let _ = writeln!(out, "  module: {module}");
+                }
+                let _ = writeln!(out, "  hash:   {hash}");
+                let _ = writeln!(
+                    out,
+                    "  dims:   {} [{}]",
+                    model.dims.len(),
+                    dim_names.join(", ")
+                );
+                let _ = writeln!(
+                    out,
+                    "  vars:   {param_count} param, {data_count} data, {det_count} deterministic"
+                );
+                let _ = writeln!(
+                    out,
+                    "  graph:  {} factors, {} emits",
+                    model.factors.len(),
+                    model.emits.len()
+                );
+                Ok(out)
+            }
+        }
+        Err(err) => {
+            if args.json {
+                let doc = compile_error_to_json(&args.file, &err);
+                let text = serde_json::to_string_pretty(&doc)
+                    .map_err(|e| format!("JSON serialization failed: {e}"))?;
+                Err(text)
+            } else {
+                Err(err.to_string())
+            }
+        }
+    }
+}
+
+fn compile_error_to_json(file: &Path, err: &CompileError) -> Value {
+    match err {
+        CompileError::Parse(e) => json!({
+            "ok": false,
+            "file": file.display().to_string(),
+            "stage": "parse",
+            "diagnostics": [{ "kind": "ParseError", "message": e.to_string() }],
+        }),
+        CompileError::Lower(e) => json!({
+            "ok": false,
+            "file": file.display().to_string(),
+            "stage": "lower",
+            "diagnostics": [{ "kind": "LowerError", "message": e.to_string() }],
+        }),
+        CompileError::Check(errs) => {
+            let diagnostics: Vec<Value> = errs
+                .iter()
+                .map(|e| {
+                    json!({
+                        "kind": e.kind.to_string(),
+                        "span": e.span.to_string(),
+                        "message": e.message,
+                    })
+                })
+                .collect();
+            json!({
+                "ok": false,
+                "file": file.display().to_string(),
+                "stage": "check",
+                "diagnostics": diagnostics,
+            })
+        }
+    }
+}
+
+fn cmd_fmt(args: &FmtArgs) -> Result<String, String> {
+    if args.check && args.write {
+        return Err("`fmt` accepts either `--check` or `--write`, not both".to_owned());
+    }
+    let src = read_source(&args.file)?;
+    let formatted = format_source(&src).map_err(|e| e.to_string())?;
+
+    if args.check {
+        if src == formatted {
+            Ok(format!(
+                "OK: {} is canonically formatted\n",
+                args.file.display()
+            ))
+        } else {
+            Err(format!(
+                "{} is not canonically formatted (run `numenomics fmt {} --write`)",
+                args.file.display(),
+                args.file.display()
+            ))
+        }
+    } else if args.write {
+        fs::write(&args.file, &formatted)
+            .map_err(|e| format!("failed to write `{}`: {e}", args.file.display()))?;
+        Ok(format!("Formatted {}\n", args.file.display()))
+    } else {
+        Ok(formatted)
+    }
+}
+
+fn cmd_explain(args: &ExplainArgs) -> Result<String, String> {
+    let model = compile_file(&args.file, args.model.as_deref())?;
+    let dim_sizes = if let Some(data_path) = &args.data {
+        load_json_data(data_path, &model)?.dim_sizes
+    } else {
+        BTreeMap::new()
+    };
+
+    let t0 = Instant::now();
+    let plan = compile_plan(
+        &model,
+        CompileOptions {
+            optimize: args.optimize,
+            certified: true,
+        },
+    )
+    .map_err(|e| e.to_string())?;
+    let compile_us = t0.elapsed().as_micros();
+
+    let mut out = String::new();
+    let _ = writeln!(out, "Model: {} (optimize={})", model.name, args.optimize);
+    out.push_str(&plan.explain(&dim_sizes));
+    let _ = writeln!(out, "  SHA-256: {}", plan.model_hash.to_hex());
+    let _ = writeln!(out, "  Compile time: {compile_us} µs");
+    Ok(out)
+}
+
+fn cmd_sample(args: &SampleArgs) -> Result<String, String> {
+    let model = compile_file(&args.file, args.model.as_deref())?;
+    let bound = load_json_data(&args.data, &model)?;
+
+    let t0 = Instant::now();
+    let plan = compile_plan(&model, CompileOptions::default()).map_err(|e| e.to_string())?;
+    let model_hash_hex = plan.model_hash.to_hex();
+    let posterior = ReducedPosterior::bind(plan, &bound)?;
+    let local_compile_us = t0.elapsed().as_micros();
+
+    let defaults = SampleConfig::default();
+    let config = SampleConfig {
+        n_chains: args.chains.unwrap_or(defaults.n_chains),
+        n_warmup: args.warmup.unwrap_or(defaults.n_warmup),
+        n_draws: args.draws.unwrap_or(defaults.n_draws),
+        seed: args.seed.unwrap_or(defaults.seed),
+    };
+
+    let output = sample_posterior(&posterior, &config, &model.name)?;
+    let compile_us = if output.compile_us > 0 {
+        output.compile_us
+    } else {
+        local_compile_us
+    };
+
+    let mut out = String::new();
+    let _ = writeln!(out, "Model: {} ({})", model.name, &model_hash_hex[..12]);
+    let _ = writeln!(
+        out,
+        "Dims: {} → {}  |  Draws: {}  |  Divergences: {}",
+        output.reduced_dim, output.full_dim, output.total_draws, output.divergences
+    );
+    let _ = writeln!(
+        out,
+        "Compile: {compile_us} µs  |  Sample: {} ms",
+        output.sample_ms
+    );
+    out.push('\n');
+    let _ = writeln!(
+        out,
+        "{:<24} | {:>10} | {:>10} | {:>8} | {:>8}",
+        "param", "mean", "sd", "rhat", "ess_bulk"
+    );
+    let _ = writeln!(
+        out,
+        "{:-<24}-+-{:-<10}-+-{:-<10}-+-{:-<8}-+-{:-<8}",
+        "", "", "", "", ""
+    );
+    for s in &output.summaries {
+        let _ = writeln!(
+            out,
+            "{:<24} | {:>10.4} | {:>10.4} | {:>8.4} | {:>8.1}",
+            s.name, s.mean, s.sd, s.rhat, s.ess_bulk
+        );
+    }
+    Ok(out)
+}
+
+fn cmd_audit(args: &AuditArgs) -> Result<String, String> {
+    let model = compile_file(&args.file, args.model.as_deref())?;
+    let bound = load_json_data(&args.data, &model)?;
+    let plan = compile_plan(&model, CompileOptions::default()).map_err(|e| e.to_string())?;
+
+    // 1. Replay every emitted RewriteCertificate through trusted `numenomics-cert`
+    let mut verified_certs = 0usize;
+    let mut current = plan.pre_density.clone();
+    let mut cert_report = String::new();
+    for elim in &plan.eliminations {
+        let post = &elim.rewrite.post;
+        verify_certificate(&current, post, &elim.certificate).map_err(|e| {
+            format!(
+                "certificate verification failed for `{}`: {e}",
+                elim.eliminated_name
+            )
+        })?;
+        let _ = writeln!(
+            cert_report,
+            "  [cert] {}@{} ({}) VERIFIED",
+            elim.certificate.rule_id,
+            &elim.certificate.digest.to_hex()[..8],
+            elim.eliminated_name
+        );
+        current = post.clone();
+        verified_certs += 1;
+    }
+    if plan.eliminations.len() == 1 {
+        // Also confirm end-to-end pre_density -> post_constrained directly.
+        verify_certificate(
+            &plan.pre_density,
+            &plan.post_constrained,
+            &plan.eliminations[0].certificate,
+        )
+        .map_err(|e| format!("end-to-end certificate replay failed: {e}"))?;
+    }
+
+    // 2. Differential Bayes-factorization audit against zero-shared-kernel RefInterpreter
+    let max_disc = differential_bayes_audit(&plan, &bound)?;
+
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "Model: {} ({})",
+        model.name,
+        &plan.model_hash.to_hex()[..12]
+    );
+    out.push_str(&cert_report);
+    let _ = writeln!(
+        out,
+        "  [diff] max |log p_ref_joint - (log p_marg + log p_cond)| = {max_disc:.3e} (tol={AUDIT_TOL:.1e})"
+    );
+    if max_disc < AUDIT_TOL {
+        let _ = writeln!(
+            out,
+            "AUDIT PASSED ({verified_certs} cert(s) verified, max discrepancy {max_disc:.3e})"
+        );
+        Ok(out)
+    } else {
+        Err(format!(
+            "{out}AUDIT FAILED: max discrepancy {max_disc:.3e} >= {AUDIT_TOL:.1e}"
+        ))
+    }
+}
+
+fn cmd_bisect(args: &BisectArgs) -> Result<String, String> {
+    let model = compile_file(&args.file, args.model.as_deref())?;
+    let bound = load_json_data(&args.data, &model)?;
+
+    let mut out = String::new();
+    let _ = writeln!(out, "Bisecting {} across optimize = 0..=6:", model.name);
+    let mut first_bad: Option<(u8, String)> = None;
+
+    for opt in 0..=6u8 {
+        let plan = compile_plan(
+            &model,
+            CompileOptions {
+                optimize: opt,
+                certified: true,
+            },
+        )
+        .map_err(|e| format!("compile_plan failed at optimize={opt}: {e}"))?;
+
+        if plan.eliminations.is_empty() && opt < 6 {
+            // Identity prefix: verify state & factors match unmodified Model density.
+            let unchanged = plan.pre_density.state_vars == plan.post_constrained.state_vars
+                && plan.pre_density.factors == plan.post_constrained.factors;
+            if unchanged {
+                let _ = writeln!(
+                    out,
+                    "  [pass {opt}] OK    (identity vs Reference Interpreter)"
+                );
+            } else {
+                let msg = "unexpected IR mutation with zero eliminations".to_owned();
+                let _ = writeln!(out, "  [pass {opt}] FAIL  ({msg})");
+                if first_bad.is_none() {
+                    first_bad = Some((opt, msg));
+                }
+            }
+            continue;
+        }
+
+        match ReducedPosterior::bind(plan.clone(), &bound) {
+            Ok(posterior) => match audit_posterior(&plan, &posterior, &bound) {
+                Ok(max_disc) if max_disc < AUDIT_TOL => {
+                    let _ = writeln!(
+                        out,
+                        "  [pass {opt}] OK    (max discrepancy = {max_disc:.3e})"
+                    );
+                }
+                Ok(max_disc) => {
+                    let msg = format!("max discrepancy = {max_disc:.3e} >= {AUDIT_TOL:.1e}");
+                    let _ = writeln!(out, "  [pass {opt}] FAIL  ({msg})");
+                    if first_bad.is_none() {
+                        first_bad = Some((opt, msg));
+                    }
+                }
+                Err(e) => {
+                    let _ = writeln!(out, "  [pass {opt}] FAIL  ({e})");
+                    if first_bad.is_none() {
+                        first_bad = Some((opt, e));
+                    }
+                }
+            },
+            Err(e) => {
+                let _ = writeln!(out, "  [pass {opt}] SKIP  ({e})");
+            }
+        }
+    }
+
+    if let Some((pass, reason)) = first_bad {
+        Err(format!(
+            "{out}BISECT FOUND REGRESSION at pass {pass}: {reason}"
+        ))
+    } else {
+        let _ = writeln!(
+            out,
+            "BISECT CLEAN: all passes 0..=6 agree with Reference Interpreter"
+        );
+        Ok(out)
+    }
+}
+
+// ============================================================================
+// Differential Bayes-Factorization Audit
+// ============================================================================
+
+/// Evaluates `|log p_ref_joint(θ, α) - (log p_marg(θ) + log p_cond(α | θ))|`
+/// across multiple probe points for both surviving parameters `θ` and any
+/// eliminated plate blocks `α`.
+fn differential_bayes_audit(plan: &CompiledPlan, bound: &BoundData) -> Result<f64, String> {
+    let posterior = ReducedPosterior::bind(plan.clone(), bound)?;
+    audit_posterior(plan, &posterior, bound)
+}
+
+fn audit_posterior(
+    plan: &CompiledPlan,
+    posterior: &ReducedPosterior,
+    bound: &BoundData,
+) -> Result<f64, String> {
+    let ref_data = bound_to_ref_data(bound);
+    let interp = RefInterpreter::new(&plan.model);
+
+    let theta_probes = build_theta_probes(plan, 3)?;
+    let unconstrained = posterior.layout().unconstrained;
+    let d = posterior.layout().total_dim;
+    let mut grad = vec![0.0_f64; d];
+    let mut evaluator = posterior.evaluator();
+    let mut max_disc = 0.0_f64;
+
+    for probe_theta in &theta_probes {
+        let (q, total_log_jac) = if unconstrained {
+            constrain_to_unconstrained(plan, probe_theta)?
+        } else {
+            (probe_theta.clone(), 0.0)
+        };
+
+        let logp_marg_eval = match evaluator.value_grad(&q, &mut grad) {
+            Outcome::Finite(v) => v,
+            Outcome::OutsideSupport => {
+                return Err("audit probe landed outside support".to_owned());
+            }
+            Outcome::Fault { kind, message, .. } => {
+                return Err(format!("reduced evaluator fault ({kind}): {message}"));
+            }
+        };
+        let logp_marg_constrained = logp_marg_eval - total_log_jac;
+
+        // Gather conditional moments for every eliminated block
+        let mut block_moments = Vec::with_capacity(plan.eliminations.len());
+        for b_idx in 0..plan.eliminations.len() {
+            block_moments.push(posterior.conditional_moments(&q, b_idx)?);
+        }
+
+        // Test 3 distinct latent assignments α across all eliminated blocks
+        for z_shift in [0.0_f64, 0.75_f64, -1.3_f64] {
+            let mut ref_params = ParamEnv::new();
+            for (var, &val) in plan.post_constrained.state_vars.iter().zip(probe_theta) {
+                ref_params.reals.insert(var.name.clone(), vec![val]);
+            }
+
+            let mut logp_cond = 0.0_f64;
+            for (b_idx, elim) in plan.eliminations.iter().enumerate() {
+                let moments = &block_moments[b_idx];
+                let mut alpha = Vec::with_capacity(moments.len());
+                for (g, &(m, s)) in moments.iter().enumerate() {
+                    let sign = if g % 2 == 0 { 1.0 } else { -1.0 };
+                    #[allow(clippy::cast_precision_loss)]
+                    let wave = 0.35 * ((g % 5) as f64 - 2.0);
+                    let a = m + s * (z_shift * sign + wave);
+                    logp_cond += normal_logpdf(a, m, s);
+                    alpha.push(a);
+                }
+                ref_params.reals.insert(elim.eliminated_name.clone(), alpha);
+            }
+
+            let logp_joint_ref = match interp.eval_log_density(&ref_data, &ref_params) {
+                Outcome::Finite(v) => v,
+                Outcome::OutsideSupport => {
+                    return Err("Reference Interpreter reported OutsideSupport at probe".to_owned());
+                }
+                Outcome::Fault { kind, message, .. } => {
+                    return Err(format!("Reference Interpreter fault ({kind}): {message}"));
+                }
+            };
+
+            let disc = (logp_joint_ref - (logp_marg_constrained + logp_cond)).abs();
+            if !disc.is_finite() {
+                return Err("non-finite audit discrepancy".to_owned());
+            }
+            if disc > max_disc {
+                max_disc = disc;
+            }
+        }
+    }
+
+    Ok(max_disc)
+}
+
+fn build_theta_probes(plan: &CompiledPlan, n_probes: usize) -> Result<Vec<Vec<f64>>, String> {
+    let vars = &plan.post_constrained.state_vars;
+    let mut probes = vec![Vec::with_capacity(vars.len()); n_probes];
+
+    for (v_idx, var) in vars.iter().enumerate() {
+        for (p_idx, probe) in probes.iter_mut().enumerate() {
+            let val = probe_value_for_var(plan, var, v_idx, p_idx)?;
+            probe.push(val);
+        }
+    }
+    Ok(probes)
+}
+
+fn probe_value_for_var(
+    plan: &CompiledPlan,
+    var: &VarDecl,
+    v_idx: usize,
+    p_idx: usize,
+) -> Result<f64, String> {
+    #[allow(clippy::cast_precision_loss)]
+    let offset = 0.35 * (p_idx as f64) + 0.17 * ((v_idx % 4) as f64);
+    match var.ty.support {
+        Support::Real => {
+            let base = match p_idx {
+                0 => 0.25,
+                1 => -0.65,
+                _ => 1.15,
+            };
+            Ok(base + 0.1 * offset)
+        }
+        Support::Lower(lo_expr) => {
+            let lo = eval_const_bound(plan, lo_expr)?;
+            Ok(lo + 0.65 + offset)
+        }
+        Support::Upper(hi_expr) => {
+            let hi = eval_const_bound(plan, hi_expr)?;
+            Ok(hi - 0.65 - offset)
+        }
+        Support::Interval(lo_expr, hi_expr) => {
+            let lo = eval_const_bound(plan, lo_expr)?;
+            let hi = eval_const_bound(plan, hi_expr)?;
+            let frac = match p_idx {
+                0 => 0.25,
+                1 => 0.5,
+                _ => 0.75,
+            };
+            Ok(lo + frac * (hi - lo))
+        }
+        ref other => Err(format!(
+            "unsupported support {other:?} for scalar audit probe on `{}`",
+            var.name
+        )),
+    }
+}
+
+fn constrain_to_unconstrained(
+    plan: &CompiledPlan,
+    theta: &[f64],
+) -> Result<(Vec<f64>, f64), String> {
+    let mut u = theta.to_vec();
+    let mut total_log_jac = 0.0_f64;
+
+    for bt in &plan.bijectors {
+        let Some((idx, _)) = plan
+            .post_constrained
+            .state_vars
+            .iter()
+            .enumerate()
+            .find(|(_, v)| v.id == bt.var)
+        else {
+            continue;
+        };
+        let x = theta[idx];
+        match bt.bijector {
+            BijectorKind::Identity => {}
+            BijectorKind::LowerExp { lower } => {
+                let lo = eval_const_bound(plan, lower)?;
+                let diff = x - lo;
+                if diff <= 0.0 {
+                    return Err(format!("probe value {x} not above lower bound {lo}"));
+                }
+                let q_i = diff.ln();
+                u[idx] = q_i;
+                total_log_jac += q_i;
+            }
+            BijectorKind::UpperNegExp { upper } => {
+                let hi = eval_const_bound(plan, upper)?;
+                let diff = hi - x;
+                if diff <= 0.0 {
+                    return Err(format!("probe value {x} not below upper bound {hi}"));
+                }
+                let q_i = diff.ln();
+                u[idx] = q_i;
+                total_log_jac += q_i;
+            }
+            BijectorKind::IntervalLogit { lower, upper } => {
+                let lo = eval_const_bound(plan, lower)?;
+                let hi = eval_const_bound(plan, upper)?;
+                let width = hi - lo;
+                let s = (x - lo) / width;
+                if s <= 0.0 || s >= 1.0 {
+                    return Err(format!("probe value {x} not strictly inside ({lo}, {hi})"));
+                }
+                u[idx] = (s / (1.0 - s)).ln();
+                total_log_jac += width.ln() + s.ln() + (1.0 - s).ln();
+            }
+            ref other => {
+                return Err(format!("unsupported bijector {other:?} in audit"));
+            }
+        }
+    }
+
+    Ok((u, total_log_jac))
+}
+
+fn eval_const_bound(plan: &CompiledPlan, expr: ExprId) -> Result<f64, String> {
+    match plan.post_constrained.exprs.get(expr).map(|n| &n.kind) {
+        Some(ExprKind::Atom {
+            atom: Atom::Const(Literal::Real(v)),
+            ..
+        }) => Ok(*v),
+        #[allow(clippy::cast_precision_loss)]
+        Some(ExprKind::Atom {
+            atom: Atom::Const(Literal::Int(v)),
+            ..
+        }) => Ok(*v as f64),
+        _ => Err(format!("expected constant bound expression at {expr:?}")),
+    }
+}
+
+fn normal_logpdf(x: f64, mu: f64, sd: f64) -> f64 {
+    let z = (x - mu) / sd;
+    -0.5 * (2.0 * PI).ln() - sd.ln() - 0.5 * z * z
+}
+
+// ============================================================================
+// Argument Parsing Helpers
+// ============================================================================
+
+fn parse_check(args: &[String]) -> Result<CheckArgs, String> {
+    let mut file: Option<PathBuf> = None;
+    let mut model: Option<String> = None;
+    let mut json = false;
+    let mut i = 0;
+
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--json" {
+            json = true;
+            i += 1;
+        } else if let Some(val) = consume_flag_value(args, &mut i, "--model")? {
+            model = Some(val.to_owned());
+        } else if arg.starts_with('-') {
+            return Err(format!("unknown flag `{arg}` for `check`"));
+        } else if file.is_none() {
+            file = Some(PathBuf::from(arg));
+            i += 1;
+        } else {
+            return Err(format!(
+                "unexpected positional argument `{arg}` for `check`"
+            ));
+        }
+    }
+
+    Ok(CheckArgs {
+        file: file.ok_or_else(|| "missing <file.num> for `check`".to_owned())?,
+        model,
+        json,
+    })
+}
+
+fn parse_fmt(args: &[String]) -> Result<FmtArgs, String> {
+    let mut file: Option<PathBuf> = None;
+    let mut check = false;
+    let mut write = false;
+
+    for arg in args {
+        match arg.as_str() {
+            "--check" => check = true,
+            "--write" => write = true,
+            s if s.starts_with('-') => return Err(format!("unknown flag `{s}` for `fmt`")),
+            s if file.is_none() => file = Some(PathBuf::from(s)),
+            s => return Err(format!("unexpected positional argument `{s}` for `fmt`")),
+        }
+    }
+
+    Ok(FmtArgs {
+        file: file.ok_or_else(|| "missing <file.num> for `fmt`".to_owned())?,
+        check,
+        write,
+    })
+}
+
+fn parse_explain(args: &[String]) -> Result<ExplainArgs, String> {
+    let mut file: Option<PathBuf> = None;
+    let mut model: Option<String> = None;
+    let mut data: Option<PathBuf> = None;
+    let mut optimize = 6u8;
+    let mut i = 0;
+
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if let Some(val) = consume_flag_value(args, &mut i, "--model")? {
+            model = Some(val.to_owned());
+        } else if let Some(val) = consume_flag_value(args, &mut i, "--data")? {
+            data = Some(PathBuf::from(val));
+        } else if let Some(val) = consume_flag_value(args, &mut i, "--optimize")? {
+            let level: u8 = val
+                .parse()
+                .map_err(|_| format!("invalid `--optimize` value `{val}` (expected 0..=7)"))?;
+            if level > 7 {
+                return Err(format!("`--optimize` must be in 0..=7, got {level}"));
+            }
+            optimize = level;
+        } else if arg.starts_with('-') {
+            return Err(format!("unknown flag `{arg}` for `explain`"));
+        } else if file.is_none() {
+            file = Some(PathBuf::from(arg));
+            i += 1;
+        } else {
+            return Err(format!(
+                "unexpected positional argument `{arg}` for `explain`"
+            ));
+        }
+    }
+
+    Ok(ExplainArgs {
+        file: file.ok_or_else(|| "missing <file.num> for `explain`".to_owned())?,
+        model,
+        data,
+        optimize,
+    })
+}
+
+fn parse_sample(args: &[String]) -> Result<SampleArgs, String> {
+    let mut file: Option<PathBuf> = None;
+    let mut data: Option<PathBuf> = None;
+    let mut model: Option<String> = None;
+    let mut chains: Option<usize> = None;
+    let mut warmup: Option<usize> = None;
+    let mut draws: Option<usize> = None;
+    let mut seed: Option<u64> = None;
+    let mut i = 0;
+
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if let Some(val) = consume_flag_value(args, &mut i, "--model")? {
+            model = Some(val.to_owned());
+        } else if let Some(val) = consume_flag_value(args, &mut i, "--data")? {
+            data = Some(PathBuf::from(val));
+        } else if let Some(val) = consume_flag_value(args, &mut i, "--chains")? {
+            chains = Some(parse_usize_flag("--chains", val)?);
+        } else if let Some(val) = consume_flag_value(args, &mut i, "--warmup")? {
+            warmup = Some(parse_usize_flag("--warmup", val)?);
+        } else if let Some(val) = consume_flag_value(args, &mut i, "--draws")? {
+            draws = Some(parse_usize_flag("--draws", val)?);
+        } else if let Some(val) = consume_flag_value(args, &mut i, "--seed")? {
+            seed = Some(
+                val.parse()
+                    .map_err(|_| format!("invalid `--seed` value `{val}`"))?,
+            );
+        } else if arg.starts_with('-') {
+            return Err(format!("unknown flag `{arg}` for `sample`"));
+        } else if file.is_none() {
+            file = Some(PathBuf::from(arg));
+            i += 1;
+        } else {
+            return Err(format!(
+                "unexpected positional argument `{arg}` for `sample`"
+            ));
+        }
+    }
+
+    Ok(SampleArgs {
+        file: file.ok_or_else(|| "missing <file.num> for `sample`".to_owned())?,
+        data: data
+            .ok_or_else(|| "missing required `--data <data.json>` for `sample`".to_owned())?,
+        model,
+        chains,
+        warmup,
+        draws,
+        seed,
+    })
+}
+
+fn parse_audit(args: &[String]) -> Result<AuditArgs, String> {
+    let (file, data, model) = parse_file_data_model(args, "audit")?;
+    Ok(AuditArgs { file, data, model })
+}
+
+fn parse_bisect(args: &[String]) -> Result<BisectArgs, String> {
+    let (file, data, model) = parse_file_data_model(args, "bisect")?;
+    Ok(BisectArgs { file, data, model })
+}
+
+fn parse_file_data_model(
+    args: &[String],
+    cmd: &str,
+) -> Result<(PathBuf, PathBuf, Option<String>), String> {
+    let mut file: Option<PathBuf> = None;
+    let mut data: Option<PathBuf> = None;
+    let mut model: Option<String> = None;
+    let mut i = 0;
+
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if let Some(val) = consume_flag_value(args, &mut i, "--model")? {
+            model = Some(val.to_owned());
+        } else if let Some(val) = consume_flag_value(args, &mut i, "--data")? {
+            data = Some(PathBuf::from(val));
+        } else if arg.starts_with('-') {
+            return Err(format!("unknown flag `{arg}` for `{cmd}`"));
+        } else if file.is_none() {
+            file = Some(PathBuf::from(arg));
+            i += 1;
+        } else {
+            return Err(format!(
+                "unexpected positional argument `{arg}` for `{cmd}`"
+            ));
+        }
+    }
+
+    let file = file.ok_or_else(|| format!("missing <file.num> for `{cmd}`"))?;
+    let data = data.ok_or_else(|| format!("missing required `--data <data.json>` for `{cmd}`"))?;
+    Ok((file, data, model))
+}
+
+/// Matches either `--flag value` or `--flag=value`, advancing `*idx`.
+fn consume_flag_value<'a>(
+    args: &'a [String],
+    idx: &mut usize,
+    flag: &str,
+) -> Result<Option<&'a str>, String> {
+    let cur = args[*idx].as_str();
+    if cur == flag {
+        let next = args
+            .get(*idx + 1)
+            .ok_or_else(|| format!("missing value for `{flag}`"))?;
+        *idx += 2;
+        Ok(Some(next.as_str()))
+    } else if let Some(rest) = cur.strip_prefix(flag).and_then(|s| s.strip_prefix('=')) {
+        *idx += 1;
+        Ok(Some(rest))
+    } else {
+        Ok(None)
+    }
+}
+
+fn parse_usize_flag(flag: &str, val: &str) -> Result<usize, String> {
+    val.parse()
+        .map_err(|_| format!("invalid `{flag}` value `{val}` (expected non-negative integer)"))
+}

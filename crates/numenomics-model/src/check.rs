@@ -25,6 +25,23 @@ pub struct CheckError {
     pub span: SourceSpan,
     /// Actionable diagnostic message.
     pub message: String,
+    /// Optional structured single-line JSON counterexample (e.g. `N30` guard diagnostics).
+    pub counterexample_json: Option<String>,
+}
+
+impl CheckError {
+    /// Formats this diagnostic as single-line `goals.lyr`-style JSON.
+    #[must_use]
+    pub fn to_json(&self) -> String {
+        if let Some(json) = &self.counterexample_json {
+            return json.clone();
+        }
+        format!(
+            "{{\"status\":\"refused\",\"kind\":\"{}\",\"message\":\"{}\"}}",
+            self.kind,
+            escape_json_str(&self.message),
+        )
+    }
 }
 
 /// Classification of static model-checking errors.
@@ -60,6 +77,8 @@ pub enum CheckErrorKind {
     InvalidReduce,
     /// Invalid `LinOp` shape or dimension specification.
     InvalidLinOp,
+    /// Sequence index arithmetic may go negative without a dominating guard fact (`N30`).
+    UnguardedIndex,
 }
 
 impl std::fmt::Display for CheckErrorKind {
@@ -112,6 +131,8 @@ struct Checker<'a> {
     expr_types: Vec<Ty>,
     expr_visited: Vec<bool>,
     expr_in_progress: Vec<bool>,
+    /// Flow-sensitive lower-bound refinements `dim >= k` active inside guarded `Select` branches.
+    dim_lower_bounds: BTreeMap<DimId, i64>,
     errors: Vec<CheckError>,
 }
 
@@ -123,16 +144,36 @@ impl<'a> Checker<'a> {
             expr_types: vec![Ty::scalar_real(Stage::Static); n],
             expr_visited: vec![false; n],
             expr_in_progress: vec![false; n],
+            dim_lower_bounds: BTreeMap::new(),
             errors: Vec::new(),
         }
     }
 
     fn err(&mut self, kind: CheckErrorKind, span: SourceSpan, message: impl Into<String>) {
+        self.err_with_counterexample(kind, span, message, None);
+    }
+
+    fn err_with_counterexample(
+        &mut self,
+        kind: CheckErrorKind,
+        span: SourceSpan,
+        message: impl Into<String>,
+        counterexample_json: Option<String>,
+    ) {
         self.errors.push(CheckError {
             kind,
             span,
             message: message.into(),
+            counterexample_json,
         });
+    }
+
+    fn dim_lower_bound(&self, dim: DimId, active_plates: &[DimId]) -> Option<i64> {
+        if let Some(&refined) = self.dim_lower_bounds.get(&dim) {
+            return Some(refined);
+        }
+        let is_seq = matches!(self.model.dim(dim).map(|d| &d.kind), Some(DimKind::Seq));
+        (is_seq && active_plates.contains(&dim)).then_some(0)
     }
 
     fn run(&mut self) {
@@ -853,9 +894,10 @@ impl<'a> Checker<'a> {
             return Ty::scalar_real(Stage::Static);
         }
 
-        // Do not return cached result for PlateIndex when allow_set_plate_index differs,
-        // because PlateIndex needs context-sensitive Set-read enforcement.
+        // Do not return cached results while branch-refined bounds are active, or for
+        // PlateIndex (which needs context-sensitive Set-read enforcement).
         if self.expr_visited[idx]
+            && self.dim_lower_bounds.is_empty()
             && !matches!(
                 node.kind,
                 ExprKind::Atom {
@@ -910,7 +952,9 @@ impl<'a> Checker<'a> {
             }
         };
         self.expr_in_progress[idx] = false;
-        self.expr_visited[idx] = true;
+        if self.dim_lower_bounds.is_empty() {
+            self.expr_visited[idx] = true;
+        }
         self.expr_types[idx] = ty.clone();
         ty
     }
@@ -1020,6 +1064,10 @@ impl<'a> Checker<'a> {
             return Ty::scalar_real(Stage::Static);
         }
 
+        if op == MapOp::Select {
+            return self.infer_select(args, span, active_plates);
+        }
+
         let arg_tys: Vec<Ty> = args
             .iter()
             .map(|&a| self.infer_expr(a, active_plates, false))
@@ -1045,43 +1093,6 @@ impl<'a> Checker<'a> {
                 dtype: arg_tys[0].dtype,
                 dims,
                 support: arg_tys[0].support.clone(),
-                stage,
-            };
-        }
-
-        if op == MapOp::Select {
-            if arg_tys[0].dtype != Dtype::Bool {
-                self.err(
-                    CheckErrorKind::TypeMismatch,
-                    span,
-                    format!("select condition must be Bool, got {:?}", arg_tys[0].dtype),
-                );
-            }
-            let out_dims = match combine_dims_strict(&arg_tys[1].dims, &arg_tys[2].dims) {
-                Ok(d) => d,
-                Err(msg) => {
-                    self.err(
-                        CheckErrorKind::DimMismatch,
-                        span,
-                        format!("select branches: {msg}"),
-                    );
-                    arg_tys[1].dims.clone()
-                }
-            };
-            if !arg_tys[0].dims.is_empty() && !dims_subset(&arg_tys[0].dims, &out_dims) {
-                self.err(
-                    CheckErrorKind::DimMismatch,
-                    span,
-                    format!(
-                        "select condition dims {:?} incompatible with branch dims {out_dims:?}",
-                        arg_tys[0].dims
-                    ),
-                );
-            }
-            return Ty {
-                dtype: arg_tys[1].dtype,
-                dims: out_dims,
-                support: Support::Real,
                 stage,
             };
         }
@@ -1126,6 +1137,212 @@ impl<'a> Checker<'a> {
             support: Support::Real,
             stage,
         }
+    }
+
+    fn infer_select(&mut self, args: &[ExprId], span: SourceSpan, active_plates: &[DimId]) -> Ty {
+        let cond_ty = self.infer_expr(args[0], active_plates, false);
+        let refinement = self.select_guard_refinement(args[0]);
+
+        let then_ty = if let Some((GuardBranch::Then, dim, min_lb)) = refinement {
+            self.infer_expr_refined(args[1], active_plates, dim, min_lb)
+        } else {
+            self.infer_expr(args[1], active_plates, false)
+        };
+        let else_ty = if let Some((GuardBranch::Else, dim, min_lb)) = refinement {
+            self.infer_expr_refined(args[2], active_plates, dim, min_lb)
+        } else {
+            self.infer_expr(args[2], active_plates, false)
+        };
+
+        let stage = cond_ty.stage.join(then_ty.stage).join(else_ty.stage);
+        if cond_ty.dtype != Dtype::Bool {
+            self.err(
+                CheckErrorKind::TypeMismatch,
+                span,
+                format!("select condition must be Bool, got {:?}", cond_ty.dtype),
+            );
+        }
+        let out_dims = match combine_dims_strict(&then_ty.dims, &else_ty.dims) {
+            Ok(d) => d,
+            Err(msg) => {
+                self.err(
+                    CheckErrorKind::DimMismatch,
+                    span,
+                    format!("select branches: {msg}"),
+                );
+                then_ty.dims.clone()
+            }
+        };
+        if !cond_ty.dims.is_empty() && !dims_subset(&cond_ty.dims, &out_dims) {
+            self.err(
+                CheckErrorKind::DimMismatch,
+                span,
+                format!(
+                    "select condition dims {:?} incompatible with branch dims {out_dims:?}",
+                    cond_ty.dims
+                ),
+            );
+        }
+        Ty {
+            dtype: then_ty.dtype,
+            dims: out_dims,
+            support: Support::Real,
+            stage,
+        }
+    }
+
+    fn infer_expr_refined(
+        &mut self,
+        expr_id: ExprId,
+        active_plates: &[DimId],
+        dim: DimId,
+        min_lb: i64,
+    ) -> Ty {
+        let prev = self.dim_lower_bounds.get(&dim).copied();
+        let next = prev
+            .or_else(|| self.dim_lower_bound(dim, active_plates))
+            .map_or(min_lb, |cur| cur.max(min_lb));
+        self.dim_lower_bounds.insert(dim, next);
+        let ty = self.infer_expr(expr_id, active_plates, false);
+        match prev {
+            Some(old) => {
+                self.dim_lower_bounds.insert(dim, old);
+            }
+            None => {
+                self.dim_lower_bounds.remove(&dim);
+            }
+        }
+        ty
+    }
+
+    fn select_guard_refinement(&self, cond: ExprId) -> Option<(GuardBranch, DimId, i64)> {
+        let ExprKind::Map { op, args } = &self.model.exprs.get(cond)?.kind else {
+            return None;
+        };
+        if args.len() != 2 {
+            return None;
+        }
+        let lhs = args[0];
+        let rhs = args[1];
+        match *op {
+            MapOp::Eq => {
+                let (dim, k) = self
+                    .match_plate_index_and_int(lhs, rhs)
+                    .or_else(|| self.match_plate_index_and_int(rhs, lhs))?;
+                (k >= 0)
+                    .then_some(k)
+                    .and_then(|v| v.checked_add(1))
+                    .map(|min_lb| (GuardBranch::Else, dim, min_lb))
+            }
+            MapOp::Ne => {
+                let (dim, k) = self
+                    .match_plate_index_and_int(lhs, rhs)
+                    .or_else(|| self.match_plate_index_and_int(rhs, lhs))?;
+                (k >= 0)
+                    .then_some(k)
+                    .and_then(|v| v.checked_add(1))
+                    .map(|min_lb| (GuardBranch::Then, dim, min_lb))
+            }
+            MapOp::Gt => {
+                let (dim, k) = self.match_plate_index_and_int(lhs, rhs)?;
+                (k >= 0)
+                    .then_some(k)
+                    .and_then(|v| v.checked_add(1))
+                    .map(|min_lb| (GuardBranch::Then, dim, min_lb))
+            }
+            MapOp::Lt => {
+                let (dim, k) = self.match_plate_index_and_int(rhs, lhs)?;
+                (k >= 0)
+                    .then_some(k)
+                    .and_then(|v| v.checked_add(1))
+                    .map(|min_lb| (GuardBranch::Then, dim, min_lb))
+            }
+            MapOp::Ge => {
+                let (dim, k) = self.match_plate_index_and_int(lhs, rhs)?;
+                (k >= 1).then_some((GuardBranch::Then, dim, k))
+            }
+            MapOp::Le => {
+                let (dim, k) = self.match_plate_index_and_int(rhs, lhs)?;
+                (k >= 1).then_some((GuardBranch::Then, dim, k))
+            }
+            _ => None,
+        }
+    }
+
+    fn match_plate_index_and_int(
+        &self,
+        idx_expr: ExprId,
+        int_expr: ExprId,
+    ) -> Option<(DimId, i64)> {
+        let ExprKind::Atom {
+            atom: Atom::PlateIndex(dim),
+            ..
+        } = self.model.exprs.get(idx_expr)?.kind
+        else {
+            return None;
+        };
+        let ExprKind::Atom {
+            atom: Atom::Const(Literal::Int(k)),
+            ..
+        } = self.model.exprs.get(int_expr)?.kind
+        else {
+            return None;
+        };
+        Some((dim, k))
+    }
+
+    fn extract_seq_index_offset(&self, index: ExprId) -> Option<(DimId, i64)> {
+        let ExprKind::Map { op, args } = &self.model.exprs.get(index)?.kind else {
+            return None;
+        };
+        if args.len() != 2 {
+            return None;
+        }
+        match *op {
+            MapOp::Sub => {
+                let (dim, c) = self.match_plate_index_and_int(args[0], args[1])?;
+                (c > 0).then_some((dim, c))
+            }
+            MapOp::Add => {
+                let (dim, c) = self
+                    .match_plate_index_and_int(args[0], args[1])
+                    .or_else(|| self.match_plate_index_and_int(args[1], args[0]))?;
+                (c < 0)
+                    .then_some(c)
+                    .and_then(i64::checked_neg)
+                    .map(|offset| (dim, offset))
+            }
+            _ => None,
+        }
+    }
+
+    fn check_seq_gather_guard(&mut self, index: ExprId, span: SourceSpan, active_plates: &[DimId]) {
+        let Some((idx_dim, offset)) = self.extract_seq_index_offset(index) else {
+            return;
+        };
+        let Some(lb) = self.dim_lower_bound(idx_dim, active_plates) else {
+            return;
+        };
+        if lb.checked_sub(offset).is_some_and(|min_idx| min_idx >= 0) {
+            return;
+        }
+        let dim_name = self
+            .model
+            .dim(idx_dim)
+            .map_or("?", |d| d.name.as_str())
+            .to_owned();
+        let escaped = escape_json_str(&dim_name);
+        let json = format!(
+            "{{\"status\":\"refused\",\"code\":\"N30\",\"counterexample\":{{\"{escaped}\":{lb}}},\"missing_fact\":\"{offset} <= {escaped}\"}}"
+        );
+        self.err_with_counterexample(
+            CheckErrorKind::UnguardedIndex,
+            span,
+            format!(
+                "index expression `{dim_name} - {offset}` may be negative (counterexample: `{dim_name} = {lb}`); missing fact `{offset} <= {dim_name}`"
+            ),
+            Some(json),
+        );
     }
 
     fn infer_reduce(
@@ -1216,6 +1433,11 @@ impl<'a> Checker<'a> {
                     idx_ty.dtype, idx_ty.support
                 ),
             );
+        }
+
+        // Flow-sensitive guard check (`N30`) for `Seq` index subtraction like `z[t - 1]`.
+        if matches!(self.model.dim(dim).map(|d| &d.kind), Some(DimKind::Seq)) {
+            self.check_seq_gather_guard(index, span, active_plates);
         }
 
         let mut out_dims = Vec::with_capacity(src_ty.dims.len() - 1 + idx_ty.dims.len());
@@ -1622,6 +1844,31 @@ impl<'a> Checker<'a> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GuardBranch {
+    Then,
+    Else,
+}
+
+fn escape_json_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => {
+                use std::fmt::Write;
+                let _ = write!(out, "\\u{:04x}", u32::from(c));
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 fn has_cycle(
     node: VarId,
     deps: &BTreeMap<VarId, BTreeSet<VarId>>,
@@ -1692,4 +1939,189 @@ fn combine_dims_strict(a: &[DimId], b: &[DimId]) -> Result<Vec<DimId>, String> {
     Err(format!(
         "forbidden implicit outer broadcast between distinct dims {a:?} and {b:?} (broadcasting is strictly by DimId identity; use `plate` or `expand`)"
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::Size;
+
+    #[allow(clippy::too_many_lines)]
+    fn build_hmm_guard_model(guarded: bool) -> Model {
+        let mut m = Model::new("hmm_guard", None, SourceSpan::SYNTHETIC);
+        let time = m.add_dim("t", Size::Static(5), DimKind::Seq, SourceSpan::SYNTHETIC);
+        let state = m.add_dim(
+            "State",
+            Size::Static(2),
+            DimKind::Set,
+            SourceSpan::SYNTHETIC,
+        );
+
+        let pi = m.add_var(
+            "pi",
+            VarKind::Param,
+            Ty {
+                dtype: Dtype::Real,
+                dims: vec![state],
+                support: Support::Simplex(state),
+                stage: Stage::Param,
+            },
+            None,
+            SourceSpan::SYNTHETIC,
+        );
+        let trans = m.add_var(
+            "trans",
+            VarKind::Param,
+            Ty {
+                dtype: Dtype::Real,
+                dims: vec![state, state],
+                support: Support::Simplex(state),
+                stage: Stage::Param,
+            },
+            None,
+            SourceSpan::SYNTHETIC,
+        );
+        let z = m.add_var(
+            "z",
+            VarKind::Param,
+            Ty {
+                dtype: Dtype::Int,
+                dims: vec![time],
+                support: Support::Finite(state),
+                stage: Stage::Param,
+            },
+            None,
+            SourceSpan::SYNTHETIC,
+        );
+
+        let t_idx = m.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::PlateIndex(time),
+                dims: Vec::new(),
+            },
+            SourceSpan::SYNTHETIC,
+        );
+        let zero = m.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Const(Literal::Int(0)),
+                dims: Vec::new(),
+            },
+            SourceSpan::SYNTHETIC,
+        );
+        let one = m.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Const(Literal::Int(1)),
+                dims: Vec::new(),
+            },
+            SourceSpan::SYNTHETIC,
+        );
+        let z_ref = m.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Ref(z),
+                dims: Vec::new(),
+            },
+            SourceSpan::SYNTHETIC,
+        );
+        let z_t = m.exprs.push(
+            ExprKind::Gather {
+                source: z_ref,
+                dim: time,
+                axis: 0,
+                index: t_idx,
+            },
+            SourceSpan::SYNTHETIC,
+        );
+        let t_minus_1 = m.exprs.push(
+            ExprKind::Map {
+                op: MapOp::Sub,
+                args: vec![t_idx, one],
+            },
+            SourceSpan::SYNTHETIC,
+        );
+        let z_prev = m.exprs.push(
+            ExprKind::Gather {
+                source: z_ref,
+                dim: time,
+                axis: 0,
+                index: t_minus_1,
+            },
+            SourceSpan::SYNTHETIC,
+        );
+        let trans_ref = m.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Ref(trans),
+                dims: Vec::new(),
+            },
+            SourceSpan::SYNTHETIC,
+        );
+        let trans_prev = m.exprs.push(
+            ExprKind::Gather {
+                source: trans_ref,
+                dim: state,
+                axis: 0,
+                index: z_prev,
+            },
+            SourceSpan::SYNTHETIC,
+        );
+        let probs = if guarded {
+            let pi_ref = m.exprs.push(
+                ExprKind::Atom {
+                    atom: Atom::Ref(pi),
+                    dims: Vec::new(),
+                },
+                SourceSpan::SYNTHETIC,
+            );
+            let cond = m.exprs.push(
+                ExprKind::Map {
+                    op: MapOp::Eq,
+                    args: vec![t_idx, zero],
+                },
+                SourceSpan::SYNTHETIC,
+            );
+            m.exprs.push(
+                ExprKind::Map {
+                    op: MapOp::Select,
+                    args: vec![cond, pi_ref, trans_prev],
+                },
+                SourceSpan::SYNTHETIC,
+            )
+        } else {
+            trans_prev
+        };
+
+        m.add_factor(
+            vec![time],
+            FactorKind::Dist {
+                family: DistFamily::Categorical,
+                value: z_t,
+                args: vec![probs],
+                role: FactorRole::Latent,
+            },
+            SourceSpan::SYNTHETIC,
+        );
+        m
+    }
+
+    #[test]
+    fn accepts_guarded_hmm_prev_index_without_annotations() {
+        let model = build_hmm_guard_model(true);
+        assert!(
+            check_model(&model).is_ok(),
+            "select(t == 0, pi, trans[z[t - 1]]) must refine t >= 1 in else branch"
+        );
+    }
+
+    #[test]
+    fn rejects_unguarded_hmm_prev_index_with_n30_json() {
+        let model = build_hmm_guard_model(false);
+        let errs = check_model(&model).expect_err("unguarded z[t - 1] must be refused with N30");
+        let n30 = errs
+            .iter()
+            .find(|e| e.kind == CheckErrorKind::UnguardedIndex)
+            .expect("expected UnguardedIndex (N30) error");
+        assert_eq!(
+            n30.to_json(),
+            "{\"status\":\"refused\",\"code\":\"N30\",\"counterexample\":{\"t\":0},\"missing_fact\":\"1 <= t\"}"
+        );
+    }
 }

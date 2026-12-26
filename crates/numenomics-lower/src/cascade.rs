@@ -1,0 +1,426 @@
+//! Real multi-chain Rayon-parallel Cascade / NUTS sampling bridge for `ModelGraph` v2.
+//!
+//! Adapts any [`numenomics_model::Posterior`] into a [`numenomics_core::oracle::SyncOracle`],
+//! validates it through [`InferencePlan::prepare_parallel`], runs real
+//! [`numenomics_algo::nuts::run_nuts_parallel`], reconstructs every post-warmup draw back
+//! to the original constrained model space via [`Posterior::reconstruct`], and computes
+//! rank-normalized split-`Rhat` and bulk ESS diagnostics via `numenomics-diag`.
+
+use core::fmt;
+use numenomics_algo::nuts::{NutsConfig, run_nuts_parallel};
+use numenomics_core::oracle::{
+    CapabilitySet, DensityEvaluator, DensityOracle, DensitySemantics, DerivativeSource,
+    EvalOutcome, ExecutionAffinity, GradEvaluator, LocalOracle, OracleDescriptor, OracleError,
+    OracleKind, SyncOracle,
+};
+use numenomics_core::plan::{ExecutionDevice, InferencePlan};
+use numenomics_core::result::ResultPayload;
+use numenomics_diag::rhat::rank_split_rhat_and_bulk_ess;
+use numenomics_model::{Draw, Evaluator, Outcome, Posterior};
+use std::time::Instant;
+
+/// Maximum number of scalar parameters included in [`SampleOutput::summaries`].
+const MAX_SUMMARIES: usize = 16;
+
+/// Configuration for [`sample_posterior`].
+#[derive(Debug, Clone)]
+pub struct SampleConfig {
+    /// Number of independent Markov chains.
+    pub n_chains: usize,
+    /// Number of warmup adaptation iterations per chain.
+    pub n_warmup: usize,
+    /// Number of post-warmup production draws per chain.
+    pub n_draws: usize,
+    /// Root seed for deterministic `Philox-4x32-10` sampling and reconstruction.
+    pub seed: u64,
+}
+
+impl Default for SampleConfig {
+    fn default() -> Self {
+        Self {
+            n_chains: 4,
+            n_warmup: 200,
+            n_draws: 200,
+            seed: 42,
+        }
+    }
+}
+
+/// Convergence and summary statistics for a single scalar parameter.
+#[derive(Debug, Clone)]
+pub struct ParamSummary {
+    /// Parameter name (constrained original model name where available).
+    pub name: String,
+    /// Posterior sample mean across all post-warmup draws.
+    pub mean: f64,
+    /// Sample standard deviation across all post-warmup draws.
+    pub sd: f64,
+    /// Rank-normalized split-`Rhat` across chains (`numenomics-diag`).
+    pub rhat: f64,
+    /// Rank-normalized bulk effective sample size (`numenomics-diag`).
+    pub ess_bulk: f64,
+}
+
+/// Complete output of [`sample_posterior`].
+#[derive(Debug, Clone)]
+pub struct SampleOutput {
+    /// Dimension of the reduced unconstrained sampling space.
+    pub reduced_dim: usize,
+    /// Dimension of the original full constrained model space.
+    pub full_dim: usize,
+    /// Total number of post-warmup draws (`n_chains * n_draws`).
+    pub total_draws: usize,
+    /// Total divergent NUTS transitions across all chains.
+    pub divergences: usize,
+    /// Time spent validating and preparing the Cascade oracle/plan (microseconds).
+    pub compile_us: u128,
+    /// Wall-clock sampling time (milliseconds).
+    pub sample_ms: u128,
+    /// Per-parameter posterior summaries and convergence diagnostics.
+    pub summaries: Vec<ParamSummary>,
+    /// Reconstructed constrained draws in original model space (`len() == total_draws`).
+    pub reconstructed_draws: Vec<Draw>,
+}
+
+/// Adapter exposing any [`Posterior`] as a thread-safe [`SyncOracle`].
+pub struct PosteriorOracle<'a> {
+    posterior: &'a dyn Posterior,
+    descriptor: OracleDescriptor,
+}
+
+impl fmt::Debug for PosteriorOracle<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PosteriorOracle")
+            .field("descriptor", &self.descriptor)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<'a> PosteriorOracle<'a> {
+    /// Wraps a [`Posterior`] with a self-describing [`OracleDescriptor`].
+    #[must_use]
+    pub fn new(posterior: &'a dyn Posterior, model_name: &str) -> Self {
+        let layout = posterior.layout();
+        let mut param_names = Vec::with_capacity(layout.total_dim);
+        for vl in &layout.vars {
+            if vl.len == 1 {
+                param_names.push(vl.name.clone());
+            } else {
+                for k in 0..vl.len {
+                    param_names.push(format!("{}[{k}]", vl.name));
+                }
+            }
+        }
+        let descriptor = OracleDescriptor {
+            name: model_name.to_owned(),
+            dim: layout.total_dim,
+            kind: OracleKind::Density(DensitySemantics::exact_lebesgue()),
+            affinity: ExecutionAffinity::ConcurrentWorkers,
+            capabilities: CapabilitySet::LOG_DENSITY | CapabilitySet::GRAD,
+            grad_source: Some(DerivativeSource::Analytical),
+            hessian_source: None,
+            param_names,
+        };
+        Self {
+            posterior,
+            descriptor,
+        }
+    }
+}
+
+/// Worker-local [`GradEvaluator`] delegating to a boxed [`Evaluator`].
+pub struct PosteriorEvalAdapter {
+    inner: Box<dyn Evaluator>,
+    dim: usize,
+    grad_scratch: Vec<f64>,
+}
+
+impl fmt::Debug for PosteriorEvalAdapter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PosteriorEvalAdapter")
+            .field("dim", &self.dim)
+            .finish_non_exhaustive()
+    }
+}
+
+impl DensityEvaluator for PosteriorEvalAdapter {
+    fn dim(&self) -> usize {
+        self.dim
+    }
+
+    fn log_density(&mut self, theta: &[f64]) -> Result<EvalOutcome<f64>, OracleError> {
+        if theta.len() != self.dim {
+            return Err(OracleError::DimensionMismatch {
+                expected: self.dim,
+                actual: theta.len(),
+            });
+        }
+        map_outcome(self.inner.value_grad(theta, &mut self.grad_scratch))
+    }
+}
+
+impl GradEvaluator for PosteriorEvalAdapter {
+    fn log_density_grad(
+        &mut self,
+        theta: &[f64],
+        grad_out: &mut [f64],
+    ) -> Result<EvalOutcome<f64>, OracleError> {
+        if theta.len() != self.dim {
+            return Err(OracleError::DimensionMismatch {
+                expected: self.dim,
+                actual: theta.len(),
+            });
+        }
+        if grad_out.len() != self.dim {
+            return Err(OracleError::DimensionMismatch {
+                expected: self.dim,
+                actual: grad_out.len(),
+            });
+        }
+        map_outcome(self.inner.value_grad(theta, grad_out))
+    }
+}
+
+impl LocalOracle for PosteriorOracle<'_> {
+    fn descriptor(&self) -> OracleDescriptor {
+        self.descriptor.clone()
+    }
+}
+
+impl DensityOracle for PosteriorOracle<'_> {
+    type Evaluator<'e>
+        = PosteriorEvalAdapter
+    where
+        Self: 'e;
+
+    fn acquire_evaluator(&self) -> Result<Self::Evaluator<'_>, OracleError> {
+        let inner = self.posterior.evaluator();
+        let dim = inner.dim();
+        Ok(PosteriorEvalAdapter {
+            inner,
+            dim,
+            grad_scratch: vec![0.0_f64; dim],
+        })
+    }
+}
+
+impl SyncOracle for PosteriorOracle<'_> {
+    type WorkerEvaluator = PosteriorEvalAdapter;
+
+    fn spawn_worker_evaluator(&self) -> Result<Self::WorkerEvaluator, OracleError> {
+        let inner = self.posterior.evaluator();
+        let dim = inner.dim();
+        Ok(PosteriorEvalAdapter {
+            inner,
+            dim,
+            grad_scratch: vec![0.0_f64; dim],
+        })
+    }
+}
+
+fn map_outcome(outcome: Outcome) -> Result<EvalOutcome<f64>, OracleError> {
+    match outcome {
+        Outcome::Finite(v) => Ok(EvalOutcome::Finite(v)),
+        Outcome::OutsideSupport => Ok(EvalOutcome::OutsideSupport),
+        Outcome::Fault {
+            site,
+            kind,
+            message,
+        } => Err(OracleError::DomainError {
+            message: format!("{kind} at {site:?}: {message}"),
+        }),
+    }
+}
+
+/// Samples `posterior` via real multi-chain Rayon-parallel Cascade NUTS
+/// (`numenomics_algo::nuts::run_nuts_parallel`), reconstructs every draw back
+/// to the original constrained model space via [`Posterior::reconstruct`], and
+/// computes rank-split `R-hat` & bulk ESS diagnostics via `numenomics-diag`.
+///
+/// # Errors
+/// Returns an error string if configuration is invalid, plan validation fails,
+/// NUTS execution encounters a fault, or draw reconstruction fails.
+#[allow(clippy::too_many_lines)]
+pub fn sample_posterior(
+    posterior: &dyn Posterior,
+    config: &SampleConfig,
+    model_name: &str,
+) -> Result<SampleOutput, String> {
+    if config.n_chains == 0 || config.n_draws == 0 {
+        return Err("SampleConfig requires n_chains >= 1 and n_draws >= 1".to_owned());
+    }
+    let layout = posterior.layout();
+    let reduced_dim = layout.total_dim;
+    if reduced_dim == 0 {
+        return Err("cannot sample zero-dimensional posterior".to_owned());
+    }
+
+    let t_compile = Instant::now();
+    let oracle = PosteriorOracle::new(posterior, model_name);
+    let plan = InferencePlan::nuts(
+        config.n_chains,
+        config.n_warmup,
+        config.n_draws,
+        config.seed,
+    );
+    let device = ExecutionDevice::cpu();
+    let prepared = plan
+        .prepare_parallel(&oracle, &device)
+        .map_err(|e| e.to_string())?;
+    let compile_us = t_compile.elapsed().as_micros();
+
+    let nuts_cfg = NutsConfig::default();
+    let t_sample = Instant::now();
+    let result = run_nuts_parallel(prepared, &nuts_cfg).map_err(|e| e.to_string())?;
+    let sample_ms = t_sample.elapsed().as_millis();
+
+    let ResultPayload::ChainDraws { data, diagnostics } = result.payload() else {
+        return Err("unexpected non-ChainDraws payload from run_nuts_parallel".to_owned());
+    };
+
+    let n_chains = data.n_chains();
+    let n_draws = data.n_draws();
+    let total_draws = n_chains * n_draws;
+    let divergences = usize::try_from(diagnostics.n_divergent).unwrap_or(usize::MAX);
+
+    // Reconstruct every post-warmup draw in deterministic chain-major order.
+    let mut reconstructed_draws = Vec::with_capacity(total_draws);
+    let mut q = vec![0.0_f64; reduced_dim];
+    for c in 0..n_chains {
+        for d in 0..n_draws {
+            for (p, qp) in q.iter_mut().enumerate() {
+                *qp = data
+                    .get(d, c, p)
+                    .ok_or_else(|| format!("missing draw ({d}, {c}, {p}) in ChainDrawsArchive"))?;
+            }
+            let draw_seed = config
+                .seed
+                .wrapping_add((u64::try_from(c).unwrap_or(0) << 32) ^ u64::try_from(d).unwrap_or(0))
+                .wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let draw = posterior.reconstruct(&q, draw_seed)?;
+            reconstructed_draws.push(draw);
+        }
+    }
+
+    let full_dim = infer_full_dim(posterior, &reconstructed_draws, reduced_dim);
+
+    // Compute mean, sd, rank-split R-hat, and bulk ESS for surviving parameters
+    // (capped at MAX_SUMMARIES so high-dimensional models stay snappy).
+    let mut summaries = Vec::new();
+    let mut chain_buf = vec![0.0_f64; total_draws];
+
+    'outer: for vl in &layout.vars {
+        for k in 0..vl.len {
+            if summaries.len() >= MAX_SUMMARIES {
+                break 'outer;
+            }
+            let p_idx = vl.offset + k;
+            let name = if vl.len == 1 {
+                vl.name.clone()
+            } else {
+                format!("{}[{k}]", vl.name)
+            };
+
+            let has_constrained = reconstructed_draws
+                .first()
+                .and_then(|d| d.values.get(&vl.name))
+                .is_some_and(|v| v.len() == vl.len);
+
+            for c in 0..n_chains {
+                for d in 0..n_draws {
+                    let slot = c * n_draws + d;
+                    chain_buf[slot] = if has_constrained {
+                        reconstructed_draws[slot].values[&vl.name][k]
+                    } else {
+                        data.get(d, c, p_idx).unwrap_or(f64::NAN)
+                    };
+                }
+            }
+            summaries.push(summarize_chains(&name, &chain_buf, n_chains, n_draws));
+        }
+    }
+
+    // If reduced space had fewer than MAX_SUMMARIES params, add a few reconstructed
+    // vector entries (e.g., alpha[0..]) for quick sanity inspection.
+    if summaries.len() < MAX_SUMMARIES
+        && let Some(first) = reconstructed_draws.first()
+    {
+        let reduced_names: Vec<&str> = layout.vars.iter().map(|v| v.name.as_str()).collect();
+        'extra: for (var_name, vals) in &first.values {
+            if reduced_names.contains(&var_name.as_str()) {
+                continue;
+            }
+            for k in 0..vals.len() {
+                if summaries.len() >= MAX_SUMMARIES {
+                    break 'extra;
+                }
+                for (slot, draw) in reconstructed_draws.iter().enumerate() {
+                    chain_buf[slot] = draw
+                        .values
+                        .get(var_name)
+                        .and_then(|v| v.get(k))
+                        .copied()
+                        .unwrap_or(f64::NAN);
+                }
+                let label = if vals.len() == 1 {
+                    var_name.clone()
+                } else {
+                    format!("{var_name}[{k}]")
+                };
+                summaries.push(summarize_chains(&label, &chain_buf, n_chains, n_draws));
+            }
+        }
+    }
+
+    Ok(SampleOutput {
+        reduced_dim,
+        full_dim,
+        total_draws,
+        divergences,
+        compile_us,
+        sample_ms,
+        summaries,
+        reconstructed_draws,
+    })
+}
+
+fn summarize_chains(name: &str, flat: &[f64], n_chains: usize, n_draws: usize) -> ParamSummary {
+    let total = flat.len();
+    #[allow(clippy::cast_precision_loss)]
+    let n_f = total as f64;
+    let mean = flat.iter().sum::<f64>() / n_f;
+    let sd = if total > 1 {
+        let var = flat.iter().map(|&x| (x - mean) * (x - mean)).sum::<f64>() / (n_f - 1.0);
+        var.sqrt()
+    } else {
+        0.0
+    };
+    let chain_slices: Vec<&[f64]> = (0..n_chains)
+        .map(|c| &flat[c * n_draws..(c + 1) * n_draws])
+        .collect();
+    let (rhat_res, ess_bulk) = rank_split_rhat_and_bulk_ess(&chain_slices);
+    ParamSummary {
+        name: name.to_owned(),
+        mean,
+        sd,
+        rhat: rhat_res.value,
+        ess_bulk,
+    }
+}
+
+fn infer_full_dim(posterior: &dyn Posterior, draws: &[Draw], reduced_dim: usize) -> usize {
+    // Parse original dimension from `CompiledPlan::explain()` note when present so
+    // aliased `emit` variables (e.g. `emit school_mean = alpha`) do not double-count.
+    for note in &posterior.facts().notes {
+        if let Some(first_line) = note.lines().next()
+            && first_line.contains("sampling dimensions")
+            && let Some(tok) = first_line.split_whitespace().next()
+            && let Ok(parsed) = tok.parse::<usize>()
+        {
+            return parsed;
+        }
+    }
+    draws
+        .first()
+        .map_or(reduced_dim, |d| d.values.values().map(Vec::len).sum())
+}

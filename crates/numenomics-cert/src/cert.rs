@@ -63,6 +63,9 @@ pub struct LogQuadBlockDiagWitness {
     pub obs_sd: ExprId,
     /// Replacement marginal factor ID in the post-rewrite density.
     pub marginal_factor_id: FactorId,
+    /// Flat word-array Tono certificate proving strict posterior precision
+    /// (`1/tau^2 + n_g/sigma^2 > 0`).
+    pub precision_tono_cert: Vec<i64>,
 }
 
 impl LogQuadBlockDiagWitness {
@@ -77,6 +80,7 @@ impl LogQuadBlockDiagWitness {
         enc.write_u32(self.obs_var.0);
         enc.write_u32(self.obs_sd.0);
         enc.write_u32(self.marginal_factor_id.0);
+        enc.write_slice(&self.precision_tono_cert, |e, &word| e.write_i64(word));
     }
 }
 

@@ -3,7 +3,8 @@
 
 use numenomics_cert::{
     CertError, CertWitness, LogQuadBlockDiagWitness, ObsIndexSpec, RULE_LOGQUAD_BLOCK_DIAG,
-    RewriteCertificate, THEOREM_LOGQUAD_BLOCK_DIAG, verify_certificate,
+    RewriteCertificate, THEOREM_LOGQUAD_BLOCK_DIAG, emit_block_diag_precision_cert,
+    verify_certificate,
 };
 use numenomics_model::{
     Atom, Constrained, Decision, DecisionStatus, Density, DimId, DistFamily, Dtype, Evidence,
@@ -141,6 +142,7 @@ pub fn eliminate_block_diag_logquad(
             obs_var,
             obs_sd,
             marginal_factor_id: next_factor_id,
+            precision_tono_cert: emit_block_diag_precision_cert(),
         };
 
         let cert = RewriteCertificate::seal(

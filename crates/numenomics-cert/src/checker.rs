@@ -5,6 +5,7 @@ use crate::cert::{
     CertWitness, LogQuadBlockDiagWitness, ObsIndexSpec, RULE_LOGQUAD_BLOCK_DIAG,
     RewriteCertificate, THEOREM_LOGQUAD_BLOCK_DIAG,
 };
+use crate::tono::{block_diag_precision_obligation, replay_tono_cert};
 use numenomics_model::{
     Atom, Constrained, Density, DimId, DistFamily, Dtype, ExprId, ExprKind, Factor, FactorKind,
     FactorRole, Literal, Support, VarId,
@@ -55,6 +56,9 @@ pub enum CertError {
     /// Scale parameter could not be algebraically proved strictly positive (`P > 0` side-condition).
     #[error("unproved strict positivity for scale expression {0:?}")]
     UnprovedPositiveDefiniteness(ExprId),
+    /// Flat word-array Tono proof certificate replay failed.
+    #[error("Tono precision certificate replay failed: {0}")]
+    TonoReplayFailed(String),
     /// Post-rewrite factor list does not match replacing `{prior, obs}` with `marginal`.
     #[error("post-rewrite factor structure invalid: {0}")]
     InvalidPostFactors(String),
@@ -203,6 +207,10 @@ fn verify_logquad_block_diag(
     if !is_algebraically_positive(pre, w.obs_sd) {
         return Err(CertError::UnprovedPositiveDefiniteness(w.obs_sd));
     }
+
+    // 6b. Replay flat word-array Tono precision certificate (`1/tau^2 + n_g/sigma^2 > 0`).
+    replay_tono_cert(&w.precision_tono_cert, &block_diag_precision_obligation())
+        .map_err(|e| CertError::TonoReplayFailed(e.to_string()))?;
 
     // 7. Post factors equal surviving pre factors plus the certified marginal factor.
     let surviving_pre: Vec<_> = pre
