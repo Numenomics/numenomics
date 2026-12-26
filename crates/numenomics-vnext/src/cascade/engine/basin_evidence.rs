@@ -42,7 +42,7 @@
 //! is never dropped.
 
 use numenomics_core::rng::Substream;
-use numenomics_diag::ess::bulk_tail_ess;
+use numenomics_diag::ess::bulk_ess;
 use numenomics_ir::special::digamma;
 use numenomics_kernels::basin_evidence::basin_evidence_excludes;
 
@@ -784,7 +784,7 @@ fn median(mut xs: Vec<f64>) -> Option<f64> {
 /// Effective number of draws of a chain, at least one.
 #[allow(clippy::cast_precision_loss)]
 fn effective_draws(chain: &[f64]) -> f64 {
-    let effective = bulk_tail_ess(&[chain]).ess_bulk;
+    let effective = bulk_ess(&[chain]);
     if effective.is_finite() {
         effective.clamp(1.0, chain.len() as f64)
     } else {
