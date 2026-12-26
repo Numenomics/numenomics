@@ -46,6 +46,27 @@ use crate::device::{BatchedDeviceBuffer, BufferDtype, GpuError};
 /// Default GPU warp alignment (NVIDIA warp width = 32; AMD wavefront = 64).
 pub const DEFAULT_WARP_ALIGN: usize = 32;
 
+/// Minimum scalar element count (`dim * n_particles`) before fanning out standalone
+/// CPU SoA target evaluations across Rayon threads (avoids nested Rayon oversubscription
+/// inside tiled/chunked parallel kernels and keeps small batches barrier-free).
+/// Under Miri, Rayon's `crossbeam-epoch` dependency hits an upstream Stacked Borrows
+/// incompatibility, so Rayon dispatch is disabled under `cfg(miri)`.
+#[cfg(not(miri))]
+const SOA_PAR_ELEM_THRESHOLD: usize = 131_072;
+#[cfg(miri)]
+const SOA_PAR_ELEM_THRESHOLD: usize = usize::MAX;
+
+/// Minimum scalar normal draws (`dim * n_particles`) before parallelizing Philox RNG.
+#[cfg(not(miri))]
+const SOA_PAR_RNG_THRESHOLD: usize = 4_096;
+#[cfg(miri)]
+const SOA_PAR_RNG_THRESHOLD: usize = usize::MAX;
+
+/// Contiguous particle chunk width for parallel `p`-chunked / `coord`-ordered reductions
+/// (64 `f64`s = 512 B, keeping per-thread accumulators L1-resident while preserving exact
+/// `coord = 0..dim` floating-point summation order).
+const SOA_PARTICLE_CHUNK: usize = 64;
+
 /// IEEE-754 binary32 unit roundoff `2^-24`.
 pub const F32_UNIT_ROUNDOFF: f64 = 5.960_464_477_539_063e-8;
 
@@ -2342,34 +2363,106 @@ impl SoaTarget for AnisotropicGaussianTarget {
         let n = q.n_particles();
         let d = self.dim();
         let log_norm = self.log_norm();
-        logp_out[..n].fill(log_norm);
 
-        for coord in 0..d {
-            let mu = self.mean[coord];
-            let iv = self.inv_var[coord];
-            let qs = q.coord_slice(coord);
-            let gs = grad_out.coord_slice_mut(coord);
-            for p in 0..n {
-                let diff = qs[p] - mu;
-                logp_out[p] -= 0.5 * iv * diff * diff;
-                gs[p] = -iv * diff;
+        if d * n < SOA_PAR_ELEM_THRESHOLD {
+            let lp = &mut logp_out[..n];
+            lp.fill(log_norm);
+            for coord in 0..d {
+                let mu = self.mean[coord];
+                let iv = self.inv_var[coord];
+                let half_iv = 0.5 * iv;
+                let qs = q.coord_slice(coord);
+                let gs = grad_out.coord_slice_mut(coord);
+                for ((&qv, gv), lpv) in qs.iter().zip(gs.iter_mut()).zip(lp.iter_mut()) {
+                    let diff = qv - mu;
+                    *lpv -= half_iv * diff * diff;
+                    *gv = -iv * diff;
+                }
             }
+            return;
         }
+
+        let stride = grad_out.stride();
+        let q_stride = q.stride();
+        let q_raw = q.raw_slice();
+        let mean = &self.mean;
+        let inv_var = &self.inv_var;
+        let coord_min = d.div_ceil(6).max(4);
+        let p_chunks = n.div_ceil(SOA_PARTICLE_CHUNK);
+        let p_min = p_chunks.div_ceil(6).max(1);
+
+        rayon::join(
+            || {
+                grad_out
+                    .raw_slice_mut()
+                    .par_chunks_mut(stride)
+                    .with_min_len(coord_min)
+                    .enumerate()
+                    .for_each(|(coord, g_row)| {
+                        let mu = mean[coord];
+                        let iv = inv_var[coord];
+                        let qs = &q_raw[coord * q_stride..coord * q_stride + n];
+                        let gs = &mut g_row[..n];
+                        for p in 0..n {
+                            gs[p] = -iv * (qs[p] - mu);
+                        }
+                    });
+            },
+            || {
+                logp_out[..n]
+                    .par_chunks_mut(SOA_PARTICLE_CHUNK)
+                    .with_min_len(p_min)
+                    .enumerate()
+                    .for_each(|(chunk_idx, lp_chunk)| {
+                        let p0 = chunk_idx * SOA_PARTICLE_CHUNK;
+                        let len = lp_chunk.len();
+                        lp_chunk.fill(log_norm);
+                        for coord in 0..d {
+                            let mu = mean[coord];
+                            let half_iv = 0.5 * inv_var[coord];
+                            let qs = &q_raw[coord * q_stride + p0..coord * q_stride + p0 + len];
+                            for i in 0..len {
+                                let diff = qs[i] - mu;
+                                lp_chunk[i] -= half_iv * diff * diff;
+                            }
+                        }
+                    });
+            },
+        );
     }
 
     #[allow(clippy::cast_possible_truncation)]
     fn eval_grad_f32_soa(&self, q: &SoaParticleBuffer, grad_f32_out: &mut [f32]) {
         let n = q.n_particles();
+        let d = self.dim();
         let stride = q.stride();
-        for coord in 0..self.dim() {
-            let mu = self.mean[coord];
-            let iv = self.inv_var[coord];
-            let qs = q.coord_slice(coord);
-            let row = &mut grad_f32_out[coord * stride..coord * stride + n];
-            for p in 0..n {
-                row[p] = (-iv * (qs[p] - mu)) as f32;
+        if d * n < SOA_PAR_ELEM_THRESHOLD {
+            for coord in 0..d {
+                let mu = self.mean[coord];
+                let iv = self.inv_var[coord];
+                let qs = q.coord_slice(coord);
+                let row = &mut grad_f32_out[coord * stride..coord * stride + n];
+                for p in 0..n {
+                    row[p] = (-iv * (qs[p] - mu)) as f32;
+                }
             }
+            return;
         }
+        let q_raw = q.raw_slice();
+        let mean = &self.mean;
+        let inv_var = &self.inv_var;
+        grad_f32_out
+            .par_chunks_mut(stride)
+            .enumerate()
+            .for_each(|(coord, g_row)| {
+                let mu = mean[coord];
+                let iv = inv_var[coord];
+                let qs = &q_raw[coord * stride..coord * stride + n];
+                let row = &mut g_row[..n];
+                for p in 0..n {
+                    row[p] = (-iv * (qs[p] - mu)) as f32;
+                }
+            });
     }
 }
 
@@ -2436,28 +2529,85 @@ impl SoaTarget for RosenbrockTarget {
         grad_out: &mut SoaParticleBuffer,
     ) {
         let n_particles = q.n_particles();
-        logp_out[..n_particles].fill(0.0);
         let shift_a = self.a;
         let curv_b = self.b;
 
-        for pair in (0..self.dim).step_by(2) {
-            let x0 = q.coord_slice(pair);
-            let x1 = q.coord_slice(pair + 1);
-            let stride = grad_out.stride();
-            let raw = grad_out.raw_slice_mut();
-            let (left, right) = raw.split_at_mut((pair + 1) * stride);
-            let g0 = &mut left[pair * stride..pair * stride + n_particles];
-            let g1 = &mut right[..n_particles];
-            for pid in 0..n_particles {
-                let first = x0[pid];
-                let second = x1[pid];
-                let r1 = shift_a - first;
-                let r2 = second - first * first;
-                logp_out[pid] -= r1 * r1 + curv_b * r2 * r2;
-                g0[pid] = 2.0 * r1 + 4.0 * curv_b * first * r2;
-                g1[pid] = -2.0 * curv_b * r2;
+        if self.dim * n_particles < SOA_PAR_ELEM_THRESHOLD {
+            logp_out[..n_particles].fill(0.0);
+            for pair in (0..self.dim).step_by(2) {
+                let x0 = q.coord_slice(pair);
+                let x1 = q.coord_slice(pair + 1);
+                let stride = grad_out.stride();
+                let raw = grad_out.raw_slice_mut();
+                let (left, right) = raw.split_at_mut((pair + 1) * stride);
+                let g0 = &mut left[pair * stride..pair * stride + n_particles];
+                let g1 = &mut right[..n_particles];
+                for pid in 0..n_particles {
+                    let first = x0[pid];
+                    let second = x1[pid];
+                    let r1 = shift_a - first;
+                    let r2 = second - first * first;
+                    logp_out[pid] -= r1 * r1 + curv_b * r2 * r2;
+                    g0[pid] = 2.0 * r1 + 4.0 * curv_b * first * r2;
+                    g1[pid] = -2.0 * curv_b * r2;
+                }
             }
+            return;
         }
+
+        let g_stride = grad_out.stride();
+        let q_stride = q.stride();
+        let q_raw = q.raw_slice();
+        let n_pairs = self.dim / 2;
+
+        rayon::join(
+            || {
+                grad_out
+                    .raw_slice_mut()
+                    .par_chunks_mut(2 * g_stride)
+                    .take(n_pairs)
+                    .enumerate()
+                    .for_each(|(pair_idx, pair_rows)| {
+                        let pair = 2 * pair_idx;
+                        let x0 = &q_raw[pair * q_stride..pair * q_stride + n_particles];
+                        let x1 = &q_raw[(pair + 1) * q_stride..(pair + 1) * q_stride + n_particles];
+                        let (r0, r1_slice) = pair_rows.split_at_mut(g_stride);
+                        let g0 = &mut r0[..n_particles];
+                        let g1 = &mut r1_slice[..n_particles];
+                        for pid in 0..n_particles {
+                            let first = x0[pid];
+                            let second = x1[pid];
+                            let r1 = shift_a - first;
+                            let r2 = second - first * first;
+                            g0[pid] = 2.0 * r1 + 4.0 * curv_b * first * r2;
+                            g1[pid] = -2.0 * curv_b * r2;
+                        }
+                    });
+            },
+            || {
+                logp_out[..n_particles]
+                    .par_chunks_mut(SOA_PARTICLE_CHUNK)
+                    .enumerate()
+                    .for_each(|(chunk_idx, lp_chunk)| {
+                        let p0 = chunk_idx * SOA_PARTICLE_CHUNK;
+                        let len = lp_chunk.len();
+                        lp_chunk.fill(0.0);
+                        for pair_idx in 0..n_pairs {
+                            let pair = 2 * pair_idx;
+                            let x0 = &q_raw[pair * q_stride + p0..pair * q_stride + p0 + len];
+                            let x1 = &q_raw
+                                [(pair + 1) * q_stride + p0..(pair + 1) * q_stride + p0 + len];
+                            for i in 0..len {
+                                let first = x0[i];
+                                let second = x1[i];
+                                let r1 = shift_a - first;
+                                let r2 = second - first * first;
+                                lp_chunk[i] -= r1 * r1 + curv_b * r2 * r2;
+                            }
+                        }
+                    });
+            },
+        );
     }
 
     #[allow(clippy::cast_possible_truncation)]
@@ -2466,21 +2616,46 @@ impl SoaTarget for RosenbrockTarget {
         let stride = q.stride();
         let shift_a = self.a;
         let curv_b = self.b;
-        for pair in (0..self.dim).step_by(2) {
-            let x0 = q.coord_slice(pair);
-            let x1 = q.coord_slice(pair + 1);
-            let (left, right) = grad_f32_out.split_at_mut((pair + 1) * stride);
-            let g0 = &mut left[pair * stride..pair * stride + n_particles];
-            let g1 = &mut right[..n_particles];
-            for pid in 0..n_particles {
-                let first = x0[pid];
-                let second = x1[pid];
-                let r1 = shift_a - first;
-                let r2 = second - first * first;
-                g0[pid] = (2.0 * r1 + 4.0 * curv_b * first * r2) as f32;
-                g1[pid] = (-2.0 * curv_b * r2) as f32;
+        if self.dim * n_particles < SOA_PAR_ELEM_THRESHOLD {
+            for pair in (0..self.dim).step_by(2) {
+                let x0 = q.coord_slice(pair);
+                let x1 = q.coord_slice(pair + 1);
+                let (left, right) = grad_f32_out.split_at_mut((pair + 1) * stride);
+                let g0 = &mut left[pair * stride..pair * stride + n_particles];
+                let g1 = &mut right[..n_particles];
+                for pid in 0..n_particles {
+                    let first = x0[pid];
+                    let second = x1[pid];
+                    let r1 = shift_a - first;
+                    let r2 = second - first * first;
+                    g0[pid] = (2.0 * r1 + 4.0 * curv_b * first * r2) as f32;
+                    g1[pid] = (-2.0 * curv_b * r2) as f32;
+                }
             }
+            return;
         }
+        let q_raw = q.raw_slice();
+        let n_pairs = self.dim / 2;
+        grad_f32_out
+            .par_chunks_mut(2 * stride)
+            .take(n_pairs)
+            .enumerate()
+            .for_each(|(pair_idx, pair_rows)| {
+                let pair = 2 * pair_idx;
+                let x0 = &q_raw[pair * stride..pair * stride + n_particles];
+                let x1 = &q_raw[(pair + 1) * stride..(pair + 1) * stride + n_particles];
+                let (r0, r1_slice) = pair_rows.split_at_mut(stride);
+                let g0 = &mut r0[..n_particles];
+                let g1 = &mut r1_slice[..n_particles];
+                for pid in 0..n_particles {
+                    let first = x0[pid];
+                    let second = x1[pid];
+                    let r1 = shift_a - first;
+                    let r2 = second - first * first;
+                    g0[pid] = (2.0 * r1 + 4.0 * curv_b * first * r2) as f32;
+                    g1[pid] = (-2.0 * curv_b * r2) as f32;
+                }
+            });
     }
 }
 
@@ -2505,7 +2680,7 @@ impl SoaTarget for BimodalGaussianTarget {
         self.mode_a.len()
     }
 
-    #[allow(clippy::cast_precision_loss)]
+    #[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
     fn eval_soa(
         &self,
         q: &SoaParticleBuffer,
@@ -2520,43 +2695,130 @@ impl SoaTarget for BimodalGaussianTarget {
         let log_const_second =
             (1.0 - self.weight_a).ln() - (d as f64) * (self.sigma_b.ln() + HALF_LN_2PI);
 
-        let mut sq_a = vec![0.0; n];
-        let mut sq_b = vec![0.0; n];
-        for coord in 0..d {
-            let ma = self.mode_a[coord];
-            let mb = self.mode_b[coord];
-            let qs = q.coord_slice(coord);
-            for p in 0..n {
-                let da = qs[p] - ma;
-                let db = qs[p] - mb;
-                sq_a[p] += da * da;
-                sq_b[p] += db * db;
+        let q_stride = q.stride();
+        let q_raw = q.raw_slice();
+        let mode_a = &self.mode_a;
+        let mode_b = &self.mode_b;
+
+        // Zero-allocation fast path for small/chunked particle counts (e.g. L1-resident HMC chunks).
+        if n <= SOA_PARTICLE_CHUNK {
+            let mut sq_a = [0.0_f64; SOA_PARTICLE_CHUNK];
+            let mut sq_b = [0.0_f64; SOA_PARTICLE_CHUNK];
+            for coord in 0..d {
+                let ma = mode_a[coord];
+                let mb = mode_b[coord];
+                let qs = q.coord_slice(coord);
+                for i in 0..n {
+                    let da = qs[i] - ma;
+                    let db = qs[i] - mb;
+                    sq_a[i] += da * da;
+                    sq_b[i] += db * db;
+                }
             }
+            let mut resp_a = [0.0_f64; SOA_PARTICLE_CHUNK];
+            for i in 0..n {
+                let la = log_const_first - 0.5 * inv_var_first * sq_a[i];
+                let lb = log_const_second - 0.5 * inv_var_second * sq_b[i];
+                let m = la.max(lb);
+                let ea = (la - m).exp();
+                let eb = (lb - m).exp();
+                let sum = ea + eb;
+                logp_out[i] = m + sum.ln();
+                resp_a[i] = ea / sum;
+            }
+            for coord in 0..d {
+                let ma = mode_a[coord];
+                let mb = mode_b[coord];
+                let qs = q.coord_slice(coord);
+                let gs = grad_out.coord_slice_mut(coord);
+                for i in 0..n {
+                    let ra = resp_a[i];
+                    let rb = 1.0 - ra;
+                    gs[i] = -ra * inv_var_first * (qs[i] - ma) - rb * inv_var_second * (qs[i] - mb);
+                }
+            }
+            return;
         }
 
         let mut resp_a = vec![0.0; n];
-        for p in 0..n {
-            let la = log_const_first - 0.5 * inv_var_first * sq_a[p];
-            let lb = log_const_second - 0.5 * inv_var_second * sq_b[p];
-            let m = la.max(lb);
-            let ea = (la - m).exp();
-            let eb = (lb - m).exp();
-            let sum = ea + eb;
-            logp_out[p] = m + sum.ln();
-            resp_a[p] = ea / sum;
+
+        let eval_lp_chunk =
+            |(chunk_idx, (lp_chunk, ra_chunk)): (usize, (&mut [f64], &mut [f64]))| {
+                let p0 = chunk_idx * SOA_PARTICLE_CHUNK;
+                let len = lp_chunk.len();
+                let mut sq_a = [0.0_f64; SOA_PARTICLE_CHUNK];
+                let mut sq_b = [0.0_f64; SOA_PARTICLE_CHUNK];
+                for coord in 0..d {
+                    let ma = mode_a[coord];
+                    let mb = mode_b[coord];
+                    let qs = &q_raw[coord * q_stride + p0..coord * q_stride + p0 + len];
+                    for i in 0..len {
+                        let da = qs[i] - ma;
+                        let db = qs[i] - mb;
+                        sq_a[i] += da * da;
+                        sq_b[i] += db * db;
+                    }
+                }
+                for i in 0..len {
+                    let la = log_const_first - 0.5 * inv_var_first * sq_a[i];
+                    let lb = log_const_second - 0.5 * inv_var_second * sq_b[i];
+                    let m = la.max(lb);
+                    let ea = (la - m).exp();
+                    let eb = (lb - m).exp();
+                    let sum = ea + eb;
+                    lp_chunk[i] = m + sum.ln();
+                    ra_chunk[i] = ea / sum;
+                }
+            };
+
+        if d * n < SOA_PAR_ELEM_THRESHOLD {
+            logp_out[..n]
+                .chunks_mut(SOA_PARTICLE_CHUNK)
+                .zip(resp_a.chunks_mut(SOA_PARTICLE_CHUNK))
+                .enumerate()
+                .for_each(eval_lp_chunk);
+            for coord in 0..d {
+                let ma = mode_a[coord];
+                let mb = mode_b[coord];
+                let qs = q.coord_slice(coord);
+                let gs = grad_out.coord_slice_mut(coord);
+                for p in 0..n {
+                    let ra = resp_a[p];
+                    let rb = 1.0 - ra;
+                    gs[p] = -ra * inv_var_first * (qs[p] - ma) - rb * inv_var_second * (qs[p] - mb);
+                }
+            }
+            return;
         }
 
-        for coord in 0..d {
-            let ma = self.mode_a[coord];
-            let mb = self.mode_b[coord];
-            let qs = q.coord_slice(coord);
-            let gs = grad_out.coord_slice_mut(coord);
-            for p in 0..n {
-                let ra = resp_a[p];
-                let rb = 1.0 - ra;
-                gs[p] = -ra * inv_var_first * (qs[p] - ma) - rb * inv_var_second * (qs[p] - mb);
-            }
-        }
+        let p_chunks = n.div_ceil(SOA_PARTICLE_CHUNK);
+        let p_min = p_chunks.div_ceil(8).max(1);
+        logp_out[..n]
+            .par_chunks_mut(SOA_PARTICLE_CHUNK)
+            .with_min_len(p_min)
+            .zip(resp_a.par_chunks_mut(SOA_PARTICLE_CHUNK))
+            .enumerate()
+            .for_each(eval_lp_chunk);
+
+        let g_stride = grad_out.stride();
+        let coord_min = d.div_ceil(8).max(4);
+        let resp_ref = &resp_a;
+        grad_out
+            .raw_slice_mut()
+            .par_chunks_mut(g_stride)
+            .with_min_len(coord_min)
+            .enumerate()
+            .for_each(|(coord, g_row)| {
+                let ma = mode_a[coord];
+                let mb = mode_b[coord];
+                let qs = &q_raw[coord * q_stride..coord * q_stride + n];
+                let gs = &mut g_row[..n];
+                for p in 0..n {
+                    let ra = resp_ref[p];
+                    let rb = 1.0 - ra;
+                    gs[p] = -ra * inv_var_first * (qs[p] - ma) - rb * inv_var_second * (qs[p] - mb);
+                }
+            });
     }
 }
 
@@ -2650,6 +2912,40 @@ fn next_normal_pair(rng: &mut Substream) -> (f64, f64) {
     (rad * theta.cos(), rad * theta.sin())
 }
 
+/// Compute per-particle kinetic energy `K(p) = sum_{coord=0..d} 0.5 * inv_mass[coord] * p[coord, idx]^2`
+/// in exact `coord = 0..d` left-fold order (parallelized across contiguous particle chunks).
+fn compute_kinetic_chees_soa(buf: &SoaParticleBuffer, inv_mass: &[f64], out: &mut [f64]) {
+    let n = buf.n_particles();
+    let d = buf.dim();
+    if d * n < SOA_PAR_ELEM_THRESHOLD {
+        out[..n].fill(0.0);
+        for (coord, &im) in inv_mass.iter().enumerate() {
+            let ps = buf.coord_slice(coord);
+            for p in 0..n {
+                out[p] += 0.5 * im * ps[p] * ps[p];
+            }
+        }
+        return;
+    }
+    let stride = buf.stride();
+    let raw = buf.raw_slice();
+    out[..n]
+        .par_chunks_mut(SOA_PARTICLE_CHUNK)
+        .enumerate()
+        .for_each(|(chunk_idx, k_chunk)| {
+            let p0 = chunk_idx * SOA_PARTICLE_CHUNK;
+            let len = k_chunk.len();
+            k_chunk.fill(0.0);
+            for (coord, &im) in inv_mass.iter().enumerate() {
+                let half_im = 0.5 * im;
+                let ps = &raw[coord * stride + p0..coord * stride + p0 + len];
+                for i in 0..len {
+                    k_chunk[i] += half_im * ps[i] * ps[i];
+                }
+            }
+        });
+}
+
 /// Execute persistent multi-step branchless ChEES-HMC in coalesced SoA layout.
 ///
 /// Updates `q` and `momentum` in place across all `config.n_steps` transitions without
@@ -2664,19 +2960,245 @@ fn next_normal_pair(rng: &mut Substream) -> (f64, f64) {
 ///
 /// # Errors
 /// Returns [`GpuError`] on invalid shapes, step size, or momentum persistence.
-#[allow(
-    clippy::too_many_lines,
-    clippy::cast_precision_loss,
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    clippy::many_single_char_names
-)]
 pub fn run_persistent_chees_hmc_soa<T: SoaTarget>(
     target: &T,
     q: &mut SoaParticleBuffer,
     momentum: &mut SoaParticleBuffer,
     config: &CheesHmcSoaConfig,
 ) -> Result<CheesHmcSoaResult, GpuError> {
+    run_persistent_chees_hmc_soa_with_snapshots(target, q, momentum, config, true, None)
+}
+
+/// Run persistent pure-`f64` ChEES-HMC on a single contiguous particle chunk `p_start..p_start+chunk_n`
+/// completely inside L1/L2 cache with zero synchronization barriers across all `config.n_steps`.
+///
+/// When `record_steps` is `true`, captures each step's post-MH particle coordinates in
+/// `snapshots` (flat `[n_steps][dim][chunk_n]`) and per-step acceptance counts in `step_accepts`
+/// for Waste-Free Tempered SMC without per-step allocations or barriers.
+#[allow(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::many_single_char_names,
+    clippy::needless_range_loop
+)]
+fn run_chees_hmc_fp64_chunk_serial<T: SoaTarget>(
+    target: &T,
+    q_parent: &SoaParticleBuffer,
+    mom_parent: &SoaParticleBuffer,
+    lp_init: &[f64],
+    grad_init: &SoaParticleBuffer,
+    p_start: usize,
+    chunk_n: usize,
+    inv_mass: &[f64],
+    sqrt_mass: &[f64],
+    config: &CheesHmcSoaConfig,
+    phase_key: [u32; 2],
+    record_steps: bool,
+) -> (
+    SoaParticleBuffer,
+    SoaParticleBuffer,
+    Vec<usize>,
+    usize,
+    Vec<f64>,
+    Vec<usize>,
+) {
+    let d = target.dim();
+    let align = q_parent.warp_align();
+    let mut q = SoaParticleBuffer::new(d, chunk_n, align).expect("valid chunk SoA");
+    let mut momentum = SoaParticleBuffer::new(d, chunk_n, align).expect("valid chunk SoA");
+    let mut grad_cur = SoaParticleBuffer::new(d, chunk_n, align).expect("valid chunk SoA");
+    let mut grad_prop = SoaParticleBuffer::new(d, chunk_n, align).expect("valid chunk SoA");
+    let mut q_prop = SoaParticleBuffer::new(d, chunk_n, align).expect("valid chunk SoA");
+    let mut p_prop = SoaParticleBuffer::new(d, chunk_n, align).expect("valid chunk SoA");
+
+    for coord in 0..d {
+        q.coord_slice_mut(coord)
+            .copy_from_slice(&q_parent.coord_slice(coord)[p_start..p_start + chunk_n]);
+        momentum
+            .coord_slice_mut(coord)
+            .copy_from_slice(&mom_parent.coord_slice(coord)[p_start..p_start + chunk_n]);
+        grad_cur
+            .coord_slice_mut(coord)
+            .copy_from_slice(&grad_init.coord_slice(coord)[p_start..p_start + chunk_n]);
+    }
+    let mut lp_cur = lp_init[p_start..p_start + chunk_n].to_vec();
+    let mut lp_prop = vec![0.0_f64; chunk_n];
+    let mut kin_cur = vec![0.0_f64; chunk_n];
+    let mut kin_prop = vec![0.0_f64; chunk_n];
+    let mut accept_counts = vec![0_usize; chunk_n];
+    let mut accepted_mask = vec![false; chunk_n];
+    // Odd padded stride prevents power-of-2 L1 cache-set aliasing during transpose.
+    let noise_d_stride = d | 1;
+    let mut noise_buf = vec![0.0_f64; chunk_n * noise_d_stride];
+
+    let mut snapshots = if record_steps {
+        vec![0.0_f64; config.n_steps * d * chunk_n]
+    } else {
+        Vec::new()
+    };
+    let mut step_accepts_vec = if record_steps {
+        vec![0_usize; config.n_steps]
+    } else {
+        Vec::new()
+    };
+
+    let rho = config.momentum_persistence;
+    let noise_scale = (1.0 - rho * rho).sqrt();
+    let eps = config.step_size;
+    let half_eps = 0.5 * eps;
+    let mut total_grad_evals = 0_usize;
+
+    for step in 0..config.n_steps {
+        let step_id = config.step_offset + (step as u64);
+        let l_steps = if config.halton_jitter && config.n_leapfrog > 1 {
+            let h = halton_base2(step_id + 1);
+            ((h * (config.n_leapfrog as f64)).ceil() as usize).clamp(1, config.n_leapfrog)
+        } else {
+            config.n_leapfrog
+        };
+
+        // 1. Per-particle deterministic Philox noise (using GLOBAL particle index `p_start + p`).
+        for p in 0..chunk_n {
+            let mut rng = Substream::from_phase_key(phase_key, (p_start + p) as u32, step_id);
+            let row = &mut noise_buf[p * noise_d_stride..p * noise_d_stride + d];
+            let mut j = 0;
+            while j < d {
+                let (z0, z1) = next_normal_pair(&mut rng);
+                row[j] = z0;
+                if j + 1 < d {
+                    row[j + 1] = z1;
+                }
+                j += 2;
+            }
+        }
+
+        // Refresh momentum + compute K(p_0) + copy q/p into proposal + initial half-kick.
+        kin_cur.fill(0.0);
+        for coord in 0..d {
+            let sm = sqrt_mass[coord];
+            let im = inv_mass[coord];
+            let qs = q.coord_slice(coord);
+            let qp = q_prop.coord_slice_mut(coord);
+            let ps = momentum.coord_slice_mut(coord);
+            let pp = p_prop.coord_slice_mut(coord);
+            let gs = grad_cur.coord_slice(coord);
+            for p in 0..chunk_n {
+                let p_new = rho * ps[p] + noise_scale * sm * noise_buf[p * noise_d_stride + coord];
+                ps[p] = p_new;
+                kin_cur[p] += 0.5 * im * p_new * p_new;
+                qp[p] = qs[p];
+                pp[p] = p_new + half_eps * gs[p];
+            }
+        }
+
+        // 2. Branchless symplectic leapfrog rollout (`l_steps` substeps).
+        for lf in 0..l_steps {
+            for (coord, &im) in inv_mass.iter().enumerate() {
+                let qs = q_prop.coord_slice_mut(coord);
+                let ps = p_prop.coord_slice(coord);
+                for p in 0..chunk_n {
+                    qs[p] += eps * im * ps[p];
+                }
+            }
+            target.eval_soa(&q_prop, &mut lp_prop, &mut grad_prop);
+            let step_mult = if lf + 1 == l_steps { half_eps } else { eps };
+            for coord in 0..d {
+                let gs = grad_prop.coord_slice(coord);
+                let ps = p_prop.coord_slice_mut(coord);
+                for p in 0..chunk_n {
+                    ps[p] += step_mult * gs[p];
+                }
+            }
+        }
+        total_grad_evals += chunk_n * l_steps;
+
+        // Compute proposed kinetic energy K(p_1).
+        kin_prop.fill(0.0);
+        for (coord, &im) in inv_mass.iter().enumerate() {
+            let ps = p_prop.coord_slice(coord);
+            for p in 0..chunk_n {
+                kin_prop[p] += 0.5 * im * ps[p] * ps[p];
+            }
+        }
+
+        // 3. Exact f64 Metropolis–Hastings accept/reject.
+        let mh_step_id = step_id.wrapping_add(0x1000_0000_u64);
+        let mut step_acc = 0_usize;
+        for p in 0..chunk_n {
+            let mut rng = Substream::from_phase_key(phase_key, (p_start + p) as u32, mh_step_id);
+            let u = rng.uniform_f64();
+            let log_alpha = (-lp_cur[p] + kin_cur[p]) - (-lp_prop[p] + kin_prop[p]);
+            let accept = log_alpha.is_finite() && u.ln() < log_alpha;
+            accepted_mask[p] = accept;
+            if accept {
+                accept_counts[p] += 1;
+                lp_cur[p] = lp_prop[p];
+                step_acc += 1;
+            }
+        }
+
+        for coord in 0..d {
+            let qs = q.coord_slice_mut(coord);
+            let qp = q_prop.coord_slice(coord);
+            let ps = momentum.coord_slice_mut(coord);
+            let pp = p_prop.coord_slice(coord);
+            let gc = grad_cur.coord_slice_mut(coord);
+            let gp = grad_prop.coord_slice(coord);
+            for p in 0..chunk_n {
+                if accepted_mask[p] {
+                    qs[p] = qp[p];
+                    ps[p] = pp[p];
+                    gc[p] = gp[p];
+                } else {
+                    ps[p] = -ps[p];
+                }
+            }
+        }
+
+        if record_steps {
+            step_accepts_vec[step] = step_acc;
+            let step_base = step * d * chunk_n;
+            for coord in 0..d {
+                snapshots[step_base + coord * chunk_n..step_base + (coord + 1) * chunk_n]
+                    .copy_from_slice(q.coord_slice(coord));
+            }
+        }
+    }
+
+    (
+        q,
+        momentum,
+        accept_counts,
+        total_grad_evals,
+        snapshots,
+        step_accepts_vec,
+    )
+}
+
+/// Internal ChEES-HMC driver supporting single-fork particle-chunk parallelism across all
+/// `config.n_steps` and an optional Waste-Free SMC multi-step snapshot capture.
+#[allow(
+    clippy::too_many_lines,
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::many_single_char_names,
+    clippy::needless_range_loop
+)]
+fn run_persistent_chees_hmc_soa_with_snapshots<T: SoaTarget>(
+    target: &T,
+    q: &mut SoaParticleBuffer,
+    momentum: &mut SoaParticleBuffer,
+    config: &CheesHmcSoaConfig,
+    allow_device_path: bool,
+    mut step_sink: Option<(&mut SoaParticleBuffer, usize, &mut f64, &mut usize)>,
+) -> Result<CheesHmcSoaResult, GpuError> {
+    #[cfg(not(feature = "vulkan"))]
+    let _ = allow_device_path;
+
     let d = target.dim();
     let n = q.n_particles();
     if q.dim() != d || momentum.dim() != d || momentum.n_particles() != n {
@@ -2715,13 +3237,9 @@ pub fn run_persistent_chees_hmc_soa<T: SoaTarget>(
     let sqrt_mass: Vec<f64> = inv_mass.iter().map(|&im| (1.0 / im).sqrt()).collect();
 
     let align = q.warp_align();
+    let stride = q.stride();
     let mut lp_cur = vec![0.0; n];
-    let mut lp_prop = vec![0.0; n];
     let mut grad_cur = SoaParticleBuffer::new(d, n, align)?;
-    let mut grad_prop = SoaParticleBuffer::new(d, n, align)?;
-    let mut q_prop = SoaParticleBuffer::new(d, n, align)?;
-    let mut p_prop = SoaParticleBuffer::new(d, n, align)?;
-
     target.eval_soa(q, &mut lp_cur, &mut grad_cur);
 
     // Measure initial RMS gradient for §4 zero-magic-number roundoff gate.
@@ -2760,7 +3278,8 @@ pub fn run_persistent_chees_hmc_soa<T: SoaTarget>(
     };
 
     #[cfg(feature = "vulkan")]
-    if use_f32_forces
+    if allow_device_path
+        && use_f32_forces
         && quant_safe
         && let Some(spec) = gpu_spec
         && let Some(device_res) = try_run_persistent_chees_hmc_wgpu(
@@ -2775,18 +3294,127 @@ pub fn run_persistent_chees_hmc_soa<T: SoaTarget>(
         return device_res;
     }
 
+    let phase_key = Philox4x32::derive_phase_key(config.seed, PhaseDomain::Production);
+
+    // Fast path for pure-`f64` persistent ChEES-HMC: partition `n` particles into L1/L2-sized
+    // chunks and execute ALL `config.n_steps` inside ONE single Rayon fork-join (zero per-step
+    // and zero per-leapfrog thread barriers, 100% bit-exact via global particle indices).
+    let total_work = n
+        .saturating_mul(d)
+        .saturating_mul(config.n_steps)
+        .saturating_mul(config.n_leapfrog);
+    if !cfg!(miri) && !use_f32_forces && config.n_steps > 0 && n >= 64 && total_work >= 131_072 {
+        let max_chunks = rayon::current_num_threads().max(1);
+        let chunk_n = n.div_ceil(max_chunks).clamp(16, 128);
+        let chunk_ranges: Vec<(usize, usize)> = (0..n)
+            .step_by(chunk_n)
+            .map(|p0| (p0, (n - p0).min(chunk_n)))
+            .collect();
+        let record_steps = step_sink.is_some();
+        let q_ref: &SoaParticleBuffer = q;
+        let mom_ref: &SoaParticleBuffer = momentum;
+        let lp_ref: &[f64] = &lp_cur;
+        let grad_ref: &SoaParticleBuffer = &grad_cur;
+
+        let chunk_results: Vec<_> = chunk_ranges
+            .par_iter()
+            .map(|&(p0, len)| {
+                run_chees_hmc_fp64_chunk_serial(
+                    target,
+                    q_ref,
+                    mom_ref,
+                    lp_ref,
+                    grad_ref,
+                    p0,
+                    len,
+                    &inv_mass,
+                    &sqrt_mass,
+                    config,
+                    phase_key,
+                    record_steps,
+                )
+            })
+            .collect();
+
+        let mut accept_counts = vec![0_usize; n];
+        let mut total_grad_evals = 0_usize;
+        let mut per_step_accepts = if record_steps {
+            vec![0_usize; config.n_steps]
+        } else {
+            Vec::new()
+        };
+
+        for ((p0, len), (q_ch, p_ch, acc_ch, evals_ch, snaps_ch, step_acc_ch)) in
+            chunk_ranges.into_iter().zip(chunk_results)
+        {
+            for coord in 0..d {
+                q.coord_slice_mut(coord)[p0..p0 + len].copy_from_slice(q_ch.coord_slice(coord));
+                momentum.coord_slice_mut(coord)[p0..p0 + len]
+                    .copy_from_slice(p_ch.coord_slice(coord));
+            }
+            accept_counts[p0..p0 + len].copy_from_slice(&acc_ch);
+            total_grad_evals += evals_ch;
+            if let Some((ref mut dst_buf, base_stride, _, _)) = step_sink {
+                for step in 0..config.n_steps {
+                    per_step_accepts[step] += step_acc_ch[step];
+                    let step_offset = (step + 1) * base_stride + p0;
+                    let src_step_base = step * d * len;
+                    for coord in 0..d {
+                        dst_buf.coord_slice_mut(coord)[step_offset..step_offset + len]
+                            .copy_from_slice(
+                                &snaps_ch[src_step_base + coord * len
+                                    ..src_step_base + (coord + 1) * len],
+                            );
+                    }
+                }
+            }
+        }
+
+        if let Some((_, _, accept_sum, accept_stages)) = step_sink {
+            let n_f = n as f64;
+            for acc in per_step_accepts {
+                *accept_sum += (acc as f64) / n_f;
+                *accept_stages += 1;
+            }
+        }
+
+        let total_accepts: usize = accept_counts.iter().sum();
+        let denom = (n * config.n_steps).max(1) as f64;
+        return Ok(CheesHmcSoaResult {
+            accept_rate: (total_accepts as f64) / denom,
+            accept_counts,
+            used_f32_forces: false,
+            executed_on_device: false,
+            predicted_f32_roundoff_err: pred_roundoff_err,
+            final_means: q.coord_means(),
+            final_vars: q.coord_vars(),
+            total_grad_evals,
+        });
+    }
+
+    // Serial/small or mixed-f32-force path (zero per-step heap allocations).
+    let mut lp_prop = vec![0.0; n];
+    let mut grad_prop = SoaParticleBuffer::new(d, n, align)?;
+    let mut q_prop = SoaParticleBuffer::new(d, n, align)?;
+    let mut p_prop = SoaParticleBuffer::new(d, n, align)?;
     let mut grad_f32_buf = if use_f32_forces {
         vec![0.0_f32; q.backing_len()]
     } else {
         Vec::new()
     };
 
-    let phase_key = Philox4x32::derive_phase_key(config.seed, PhaseDomain::Production);
     let rho = config.momentum_persistence;
     let noise_scale = (1.0 - rho * rho).sqrt();
     let eps = config.step_size;
     let half_eps = 0.5 * eps;
 
+    let noise_d_stride = d | 1;
+    let mut noise_buf = if config.n_steps > 0 {
+        vec![0.0_f64; n * noise_d_stride]
+    } else {
+        Vec::new()
+    };
+    let mut accepted_mask = vec![false; n];
     let mut accept_counts = vec![0_usize; n];
     let mut total_grad_evals = 0_usize;
     let mut kin_cur = vec![0.0; n];
@@ -2801,54 +3429,38 @@ pub fn run_persistent_chees_hmc_soa<T: SoaTarget>(
             config.n_leapfrog
         };
 
-        // 1. Partial momentum refreshment (parallel across particles, deterministic Philox).
-        // Generate noise in `[n, d]` then scatter to SoA to keep per-particle RNG bit-identical.
-        let noise: Vec<Vec<f64>> = (0..n)
-            .into_par_iter()
-            .map(|p| {
-                let mut rng = Substream::from_phase_key(phase_key, p as u32, step_id);
-                let mut z = vec![0.0; d];
-                let mut j = 0;
-                while j < d {
-                    let (z0, z1) = next_normal_pair(&mut rng);
-                    z[j] = z0;
-                    if j + 1 < d {
-                        z[j + 1] = z1;
-                    }
-                    j += 2;
+        // 1. Partial momentum refreshment (hoisted flat buffer, deterministic Philox).
+        for p in 0..n {
+            let mut rng = Substream::from_phase_key(phase_key, p as u32, step_id);
+            let z_slice = &mut noise_buf[p * noise_d_stride..p * noise_d_stride + d];
+            let mut j = 0;
+            while j < d {
+                let (z0, z1) = next_normal_pair(&mut rng);
+                z_slice[j] = z0;
+                if j + 1 < d {
+                    z_slice[j + 1] = z1;
                 }
-                z
-            })
-            .collect();
+                j += 2;
+            }
+        }
 
+        kin_cur.fill(0.0);
         for coord in 0..d {
             let sm = sqrt_mass[coord];
+            let im = inv_mass[coord];
             let ps = momentum.coord_slice_mut(coord);
             for p in 0..n {
-                ps[p] = rho * ps[p] + noise_scale * sm * noise[p][coord];
+                let p_new = rho * ps[p] + noise_scale * sm * noise_buf[p * noise_d_stride + coord];
+                ps[p] = p_new;
+                kin_cur[p] += 0.5 * im * p_new * p_new;
             }
         }
 
-        // Compute initial kinetic energy K(p_0).
-        kin_cur.fill(0.0);
-        for (coord, &im) in inv_mass.iter().enumerate() {
-            let ps = momentum.coord_slice(coord);
-            for p in 0..n {
-                kin_cur[p] += 0.5 * im * ps[p] * ps[p];
-            }
-        }
-
-        // Copy current state into proposal SoA buffers.
         q_prop.raw_slice_mut().copy_from_slice(q.raw_slice());
         p_prop.raw_slice_mut().copy_from_slice(momentum.raw_slice());
 
         // 2. Branchless symplectic leapfrog rollout (`l_steps` substeps).
         if use_f32_forces {
-            // Pure position-only force rule (`S32`): evaluate f32 force at `q_prop`; if any
-            // entry overflows f32, substitute the exact f64 force at that position only.
-            // Because the force depends solely on `q_prop` (never on trajectory history or
-            // direction), the velocity-Verlet rollout is strictly time-reversible.
-            let stride = q_prop.stride();
             let kick_symmetric_f32 = |step_mult: f64,
                                       q_buf: &SoaParticleBuffer,
                                       p_buf: &mut SoaParticleBuffer,
@@ -2917,11 +3529,9 @@ pub fn run_persistent_chees_hmc_soa<T: SoaTarget>(
                     &mut total_grad_evals,
                 );
             }
-            // Exact endpoint potential evaluation for Metropolis–Hastings verification.
             target.eval_soa(&q_prop, &mut lp_prop, &mut grad_prop);
             total_grad_evals += n;
         } else {
-            // Pure f64 leapfrog.
             for coord in 0..d {
                 let gs = grad_cur.coord_slice(coord);
                 let ps = p_prop.coord_slice_mut(coord);
@@ -2950,37 +3560,21 @@ pub fn run_persistent_chees_hmc_soa<T: SoaTarget>(
             total_grad_evals += n * l_steps;
         }
 
-        // Compute proposed kinetic energy K(p_1).
-        kin_prop.fill(0.0);
-        for (coord, &im) in inv_mass.iter().enumerate() {
-            let ps = p_prop.coord_slice(coord);
-            for p in 0..n {
-                kin_prop[p] += 0.5 * im * ps[p] * ps[p];
-            }
-        }
+        compute_kinetic_chees_soa(&p_prop, &inv_mass, &mut kin_prop);
 
-        // 3. Exact Metropolis–Hastings accept/reject in native `f64` (avoids 48-bit
-        // `DoubleFloat::from_f64` truncation of 53-bit `f64` energies).
-        let mh_uniforms: Vec<f64> = (0..n)
-            .into_par_iter()
-            .map(|p| {
-                let mut rng = Substream::from_phase_key(
-                    phase_key,
-                    p as u32,
-                    step_id.wrapping_add(0x1000_0000_u64),
-                );
-                rng.uniform_f64()
-            })
-            .collect();
-
-        let mut accepted_mask = vec![false; n];
+        // 3. Exact Metropolis–Hastings accept/reject in native `f64`.
+        let mh_step_id = step_id.wrapping_add(0x1000_0000_u64);
+        let mut step_accepts = 0_usize;
         for p in 0..n {
+            let mut rng = Substream::from_phase_key(phase_key, p as u32, mh_step_id);
+            let u = rng.uniform_f64();
             let log_alpha = (-lp_cur[p] + kin_cur[p]) - (-lp_prop[p] + kin_prop[p]);
-            let accept = log_alpha.is_finite() && mh_uniforms[p].ln() < log_alpha;
+            let accept = log_alpha.is_finite() && u.ln() < log_alpha;
             accepted_mask[p] = accept;
             if accept {
                 accept_counts[p] += 1;
                 lp_cur[p] = lp_prop[p];
+                step_accepts += 1;
             }
         }
 
@@ -2997,9 +3591,21 @@ pub fn run_persistent_chees_hmc_soa<T: SoaTarget>(
                     ps[p] = pp[p];
                     gc[p] = gp[p];
                 } else {
-                    // Negate momentum on rejection for exact detailed balance with partial refreshment.
                     ps[p] = -ps[p];
                 }
+            }
+        }
+
+        if let Some((ref mut dst_buf, base_stride, ref mut accept_sum, ref mut accept_stages)) =
+            step_sink
+        {
+            **accept_sum += (step_accepts as f64) / (n as f64);
+            **accept_stages += 1;
+            let offset = (step + 1) * base_stride;
+            for coord in 0..d {
+                let dst = dst_buf.coord_slice_mut(coord);
+                let src = q.coord_slice(coord);
+                dst[offset..offset + n].copy_from_slice(src);
             }
         }
     }
@@ -3067,9 +3673,14 @@ pub struct TemperedSmcSoaResult {
 }
 
 /// Tempered target `log pi_beta(x) = (1 - beta) * log pi_0(x) + beta * log pi_1(x)`.
+///
+/// Fuses the analytical diagonal Gaussian prior directly into `logp_out` and `grad_out`
+/// after evaluating `self.target.eval_soa`, avoiding any per-substep `SoaParticleBuffer`
+/// or `Vec` heap allocation while staying bit-identical to explicit prior evaluation.
 struct TemperedTarget<'a, T: SoaTarget> {
     target: &'a T,
     prior: &'a AnisotropicGaussianTarget,
+    prior_log_norm: f64,
     beta: f64,
 }
 
@@ -3086,23 +3697,77 @@ impl<T: SoaTarget> SoaTarget for TemperedTarget<'_, T> {
     ) {
         let n = q.n_particles();
         let d = self.dim();
-        let mut lp_prior = vec![0.0; n];
-        let mut grad_prior = SoaParticleBuffer::new(d, n, q.warp_align()).expect("valid SoA shape");
-        self.prior.eval_soa(q, &mut lp_prior, &mut grad_prior);
         self.target.eval_soa(q, logp_out, grad_out);
 
         let b = self.beta;
         let one_minus_b = 1.0 - b;
-        for p in 0..n {
-            logp_out[p] = one_minus_b * lp_prior[p] + b * logp_out[p];
-        }
-        for coord in 0..d {
-            let gt = grad_out.coord_slice_mut(coord);
-            let gp = grad_prior.coord_slice(coord);
-            for p in 0..n {
-                gt[p] = one_minus_b * gp[p] + b * gt[p];
+        let log_norm = self.prior_log_norm;
+        let q_stride = q.stride();
+        let g_stride = grad_out.stride();
+        let q_raw = q.raw_slice();
+        let mean = &self.prior.mean;
+        let inv_var = &self.prior.inv_var;
+
+        let combine_lp_chunk = |(chunk_idx, lp_chunk): (usize, &mut [f64])| {
+            let p0 = chunk_idx * SOA_PARTICLE_CHUNK;
+            let len = lp_chunk.len();
+            let mut lp_prior = [log_norm; SOA_PARTICLE_CHUNK];
+            for coord in 0..d {
+                let mu = mean[coord];
+                let iv = inv_var[coord];
+                let qs = &q_raw[coord * q_stride + p0..coord * q_stride + p0 + len];
+                for i in 0..len {
+                    let diff = qs[i] - mu;
+                    lp_prior[i] -= 0.5 * iv * diff * diff;
+                }
             }
+            for i in 0..len {
+                lp_chunk[i] = one_minus_b * lp_prior[i] + b * lp_chunk[i];
+            }
+        };
+
+        if d * n < SOA_PAR_ELEM_THRESHOLD {
+            logp_out[..n]
+                .chunks_mut(SOA_PARTICLE_CHUNK)
+                .enumerate()
+                .for_each(combine_lp_chunk);
+            for coord in 0..d {
+                let mu = mean[coord];
+                let iv = inv_var[coord];
+                let qs = q.coord_slice(coord);
+                let gt = grad_out.coord_slice_mut(coord);
+                for p in 0..n {
+                    let gp = -iv * (qs[p] - mu);
+                    gt[p] = one_minus_b * gp + b * gt[p];
+                }
+            }
+            return;
         }
+
+        rayon::join(
+            || {
+                logp_out[..n]
+                    .par_chunks_mut(SOA_PARTICLE_CHUNK)
+                    .enumerate()
+                    .for_each(combine_lp_chunk);
+            },
+            || {
+                grad_out
+                    .raw_slice_mut()
+                    .par_chunks_mut(g_stride)
+                    .enumerate()
+                    .for_each(|(coord, g_row)| {
+                        let mu = mean[coord];
+                        let iv = inv_var[coord];
+                        let qs = &q_raw[coord * q_stride..coord * q_stride + n];
+                        let gt = &mut g_row[..n];
+                        for p in 0..n {
+                            let gp = -iv * (qs[p] - mu);
+                            gt[p] = one_minus_b * gp + b * gt[p];
+                        }
+                    });
+            },
+        );
     }
 }
 
@@ -3118,20 +3783,37 @@ pub fn log_sum_exp(vals: &[f64]) -> f64 {
     max_v + sum.ln()
 }
 
-/// Compute relative Conditional ESS `CESS(delta_beta) / N` for uniform-weight particles.
+/// Compute relative Conditional ESS `CESS(delta_beta) / N` for uniform-weight particles
+/// without temporary heap allocations.
 #[allow(clippy::cast_precision_loss)]
 fn relative_cess(log_potential: &[f64], delta_beta: f64) -> f64 {
     let n = log_potential.len();
     let n_f = n as f64;
-    let mut lw = vec![0.0; n];
-    let mut lw2 = vec![0.0; n];
-    for i in 0..n {
-        let v = delta_beta * log_potential[i];
-        lw[i] = v;
-        lw2[i] = 2.0 * v;
+    let mut max1 = f64::NEG_INFINITY;
+    let mut max2 = f64::NEG_INFINITY;
+    for &lp in log_potential {
+        let v = delta_beta * lp;
+        max1 = max1.max(v);
+        max2 = max2.max(2.0 * v);
     }
-    let lse1 = log_sum_exp(&lw);
-    let lse2 = log_sum_exp(&lw2);
+    let lse1 = if max1.is_finite() {
+        let sum1: f64 = log_potential
+            .iter()
+            .map(|&lp| (delta_beta * lp - max1).exp())
+            .sum();
+        max1 + sum1.ln()
+    } else {
+        max1
+    };
+    let lse2 = if max2.is_finite() {
+        let sum2: f64 = log_potential
+            .iter()
+            .map(|&lp| (2.0 * (delta_beta * lp) - max2).exp())
+            .sum();
+        max2 + sum2.ln()
+    } else {
+        max2
+    };
     // CESS / N = (sum w_i)^2 / (N * sum w_i^2) = exp(2*lse1 - lse2 - ln(N))
     (2.0 * lse1 - lse2 - n_f.ln()).exp().clamp(0.0, 1.0)
 }
@@ -3194,31 +3876,39 @@ pub fn run_waste_free_tempered_smc_soa<T: SoaTarget>(
         mean: config.prior_mean.clone(),
         inv_var: config.prior_std.iter().map(|&s| 1.0 / (s * s)).collect(),
     };
+    let prior_log_norm = prior.log_norm();
 
-    // 1. Initialize N particles from reference prior pi_0 in SoA layout.
+    // 1. Initialize N particles from reference prior pi_0 in SoA layout (hoisted flat buffer).
     let mut particles = SoaParticleBuffer::with_default_align(d, n)?;
     let init_key = Philox4x32::derive_phase_key(config.seed, PhaseDomain::Pilot);
-    let draws: Vec<Vec<f64>> = (0..n)
-        .into_par_iter()
-        .map(|p| {
-            let mut rng = Substream::from_phase_key(init_key, p as u32, 0);
-            let mut x = vec![0.0; d];
-            let mut j = 0;
-            while j < d {
-                let (z0, z1) = next_normal_pair(&mut rng);
-                x[j] = config.prior_mean[j] + config.prior_std[j] * z0;
-                if j + 1 < d {
-                    x[j + 1] = config.prior_mean[j + 1] + config.prior_std[j + 1] * z1;
-                }
-                j += 2;
+    let mut draws_flat = vec![0.0_f64; n * d];
+    let gen_init_particle = |(p, x): (usize, &mut [f64])| {
+        let mut rng = Substream::from_phase_key(init_key, p as u32, 0);
+        let mut j = 0;
+        while j < d {
+            let (z0, z1) = next_normal_pair(&mut rng);
+            x[j] = config.prior_mean[j] + config.prior_std[j] * z0;
+            if j + 1 < d {
+                x[j + 1] = config.prior_mean[j + 1] + config.prior_std[j + 1] * z1;
             }
-            x
-        })
-        .collect();
+            j += 2;
+        }
+    };
+    if n >= 32 && d * n >= SOA_PAR_RNG_THRESHOLD {
+        draws_flat
+            .par_chunks_mut(d)
+            .enumerate()
+            .for_each(gen_init_particle);
+    } else {
+        draws_flat
+            .chunks_mut(d)
+            .enumerate()
+            .for_each(gen_init_particle);
+    }
     for coord in 0..d {
         let qs = particles.coord_slice_mut(coord);
-        for (dst, draw) in qs.iter_mut().zip(&draws) {
-            *dst = draw[coord];
+        for (p, dst) in qs.iter_mut().enumerate() {
+            *dst = draws_flat[p * d + coord];
         }
     }
 
@@ -3230,7 +3920,12 @@ pub fn run_waste_free_tempered_smc_soa<T: SoaTarget>(
     let mut lp_prior = vec![0.0; n];
     let mut log_pot = vec![0.0; n];
     let mut log_w = vec![0.0; n];
+    let mut cdf = vec![0.0; n];
+    let mut ancestor_idx = vec![0_usize; m];
     let mut grad_scratch = SoaParticleBuffer::with_default_align(d, n)?;
+    let mut ancestors = SoaParticleBuffer::with_default_align(d, m)?;
+    let mut mom = SoaParticleBuffer::with_default_align(d, m)?;
+    let mut next_particles = SoaParticleBuffer::with_default_align(d, n)?;
 
     let resamp_key = Philox4x32::derive_phase_key(config.seed, PhaseDomain::Resampling);
     let mut accept_sum = 0.0_f64;
@@ -3241,7 +3936,17 @@ pub fn run_waste_free_tempered_smc_soa<T: SoaTarget>(
             break;
         }
         target.eval_soa(&particles, &mut lp_target, &mut grad_scratch);
-        prior.eval_soa(&particles, &mut lp_prior, &mut grad_scratch);
+        // Compute reference Gaussian prior log-density directly (no unused gradient writes).
+        lp_prior.fill(prior_log_norm);
+        for coord in 0..d {
+            let mu = prior.mean[coord];
+            let iv = prior.inv_var[coord];
+            let qs = particles.coord_slice(coord);
+            for p in 0..n {
+                let diff = qs[p] - mu;
+                lp_prior[p] -= 0.5 * iv * diff * diff;
+            }
+        }
         for p in 0..n {
             log_pot[p] = lp_target[p] - lp_prior[p];
         }
@@ -3258,7 +3963,6 @@ pub fn run_waste_free_tempered_smc_soa<T: SoaTarget>(
         log_z_hat += lse - (n as f64).ln();
 
         // Normalized CDF for systematic resampling of M ancestors.
-        let mut cdf = vec![0.0; n];
         let mut acc = 0.0;
         for p in 0..n {
             acc += (log_w[p] - lse).exp();
@@ -3268,27 +3972,32 @@ pub fn run_waste_free_tempered_smc_soa<T: SoaTarget>(
 
         let mut rng = Substream::from_phase_key(resamp_key, 0, stage as u64);
         let u0 = rng.uniform_f64_half_open();
-        let mut ancestors = SoaParticleBuffer::with_default_align(d, m)?;
         let mut cursor = 0_usize;
-        for a in 0..m {
+        for (a, slot) in ancestor_idx.iter_mut().enumerate() {
             let u = (u0 + (a as f64)) / (m as f64);
             while cursor + 1 < n && cdf[cursor] < u {
                 cursor += 1;
             }
-            for coord in 0..d {
-                ancestors.set(coord, a, particles.get(coord, cursor));
+            *slot = cursor;
+        }
+        // Coalesced `coord`-outer gather of resampled ancestors.
+        for coord in 0..d {
+            let src = particles.coord_slice(coord);
+            let dst = ancestors.coord_slice_mut(coord);
+            for (a, &src_idx) in ancestor_idx.iter().enumerate() {
+                dst[a] = src[src_idx];
             }
         }
 
         // Waste-Free Mutation: retain ancestors (slot 0) + (chain_len - 1) HMC steps,
-        // or when chain_len == 1 run 1 HMC step on all M = N particles.
+        // or when chain_len == 1 run 2 HMC steps on all M = N particles.
         let tempered = TemperedTarget {
             target,
             prior: &prior,
+            prior_log_norm,
             beta: next_beta,
         };
-        let mut mom = SoaParticleBuffer::with_default_align(d, m)?;
-        let mut next_particles = SoaParticleBuffer::with_default_align(d, n)?;
+        mom.raw_slice_mut().fill(0.0);
 
         if chain_len == 1 {
             let hmc_cfg = CheesHmcSoaConfig {
@@ -3305,7 +4014,7 @@ pub fn run_waste_free_tempered_smc_soa<T: SoaTarget>(
             let res = run_persistent_chees_hmc_soa(&tempered, &mut ancestors, &mut mom, &hmc_cfg)?;
             accept_sum += res.accept_rate;
             accept_stages += 1;
-            next_particles = ancestors;
+            core::mem::swap(&mut particles, &mut ancestors);
         } else {
             // Slot 0 = resampled ancestors themselves.
             for coord in 0..d {
@@ -3313,33 +4022,32 @@ pub fn run_waste_free_tempered_smc_soa<T: SoaTarget>(
                 let src = ancestors.coord_slice(coord);
                 dst[0..m].copy_from_slice(src);
             }
-            // Slots 1..chain_len = sequential HMC transitions of the M ancestors.
-            for k in 1..chain_len {
-                let hmc_cfg = CheesHmcSoaConfig {
-                    n_steps: 1,
-                    n_leapfrog: config.n_leapfrog,
-                    step_size: config.step_size,
-                    momentum_persistence: 0.0,
-                    halton_jitter: true,
-                    inv_mass_diag: Vec::new(),
-                    force_precision: ForcePrecisionMode::Fp64,
-                    seed: config.seed.wrapping_add(10_000 + stage as u64),
-                    step_offset: k as u64,
-                };
-                let res =
-                    run_persistent_chees_hmc_soa(&tempered, &mut ancestors, &mut mom, &hmc_cfg)?;
-                accept_sum += res.accept_rate;
-                accept_stages += 1;
-                let offset = k * m;
-                for coord in 0..d {
-                    let dst = next_particles.coord_slice_mut(coord);
-                    let src = ancestors.coord_slice(coord);
-                    dst[offset..offset + m].copy_from_slice(src);
-                }
-            }
+            // Slots 1..chain_len = sequential HMC transitions of the M ancestors in a single
+            // persistent carry-over rollout (carries `(lp, grad)` and scratch buffers across
+            // all `chain_len - 1` steps, eliminating `chain_len - 2` redundant initial
+            // `eval_soa` calls and `4 * (chain_len - 1)` `SoaParticleBuffer` allocations).
+            let hmc_cfg = CheesHmcSoaConfig {
+                n_steps: chain_len - 1,
+                n_leapfrog: config.n_leapfrog,
+                step_size: config.step_size,
+                momentum_persistence: 0.0,
+                halton_jitter: true,
+                inv_mass_diag: Vec::new(),
+                force_precision: ForcePrecisionMode::Fp64,
+                seed: config.seed.wrapping_add(10_000 + stage as u64),
+                step_offset: 1,
+            };
+            let _res = run_persistent_chees_hmc_soa_with_snapshots(
+                &tempered,
+                &mut ancestors,
+                &mut mom,
+                &hmc_cfg,
+                false,
+                Some((&mut next_particles, m, &mut accept_sum, &mut accept_stages)),
+            )?;
+            core::mem::swap(&mut particles, &mut next_particles);
         }
 
-        particles = next_particles;
         beta = next_beta;
         betas.push(beta);
     }
@@ -3924,6 +4632,481 @@ pub struct RowMhmcSoaOutput {
     pub batch_eval_calls: u64,
 }
 
+/// Per-chain L1-resident state for lockstep batched `ROW-MHMC`.
+///
+/// Each chain's entire working set (`q0`, `p0`, `grad0`, `cur_q`, `cur_p`, `cur_grad`,
+/// `window_q/p/grad`, and selection scratch) is stored contiguously in coordinate order
+/// (`[0..dim]`), so every inner leapfrog kick/drift, Boltzmann mean, feature norm, and
+/// dot product runs branchlessly with unit-stride SIMD in L1 cache and zero per-step
+/// heap allocations.
+struct RowMhmcChain {
+    c: usize,
+    q0: Vec<f64>,
+    p0: Vec<f64>,
+    grad0: Vec<f64>,
+    cur_p: Vec<f64>,
+    cur_grad: Vec<f64>,
+    p_out: Vec<f64>,
+    /// Flat `[L][dim]` window positions.
+    window_q: Vec<f64>,
+    /// Flat `[L][dim]` window momenta.
+    window_p: Vec<f64>,
+    /// Flat `[L][dim]` window gradients.
+    window_grad: Vec<f64>,
+    energies: Vec<f64>,
+    lp_win: Vec<f64>,
+    lp_cur: f64,
+    origin: usize,
+    sel_u: f64,
+    fwd_alive: bool,
+    bwd_alive: bool,
+    draws: Vec<Vec<f64>>,
+    total_moves: u64,
+}
+
+/// Per-worker L1-resident scratch buffers reused across all chains during antithetic
+/// Boltzmann selection (`finish_step_and_select`), avoiding per-chain `L * D` allocations.
+struct RowMhmcSelectScratch {
+    weights: Vec<f64>,
+    bar: Vec<f64>,
+    features: Vec<f64>,
+    row: Vec<f64>,
+}
+
+impl RowMhmcSelectScratch {
+    fn new(d: usize, l: usize) -> Self {
+        Self {
+            weights: vec![0.0_f64; l],
+            bar: vec![0.0_f64; d],
+            features: vec![0.0_f64; l * d],
+            row: vec![0.0_f64; l],
+        }
+    }
+}
+
+impl RowMhmcChain {
+    fn new(
+        c: usize,
+        d: usize,
+        l: usize,
+        n_steps: usize,
+        q0: Vec<f64>,
+        grad0: Vec<f64>,
+        lp_cur: f64,
+    ) -> Self {
+        Self {
+            c,
+            q0,
+            p0: vec![0.0_f64; d],
+            grad0,
+            cur_p: vec![0.0_f64; d],
+            cur_grad: vec![0.0_f64; d],
+            p_out: vec![0.0_f64; d],
+            window_q: vec![0.0_f64; l * d],
+            window_p: vec![0.0_f64; l * d],
+            window_grad: vec![0.0_f64; l * d],
+            energies: vec![f64::INFINITY; l],
+            lp_win: vec![f64::NEG_INFINITY; l],
+            lp_cur,
+            origin: 0,
+            sel_u: 0.0,
+            fwd_alive: true,
+            bwd_alive: true,
+            draws: Vec::with_capacity(n_steps),
+            total_moves: 0,
+        }
+    }
+
+    /// Initialize step `step_id` (Philox RNG, origin energy/window slot) and immediately
+    /// fuse substep `s = 1`'s first half-kick + drift into `cur_q`.
+    #[inline]
+    #[allow(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::many_single_char_names,
+        clippy::too_many_arguments
+    )]
+    fn begin_step(
+        &mut self,
+        step_id: u64,
+        d: usize,
+        l: usize,
+        h: f64,
+        inv_mass: &[f64],
+        sqrt_mass: &[f64],
+        phase_key: [u32; 2],
+        cur_q: &mut [f64],
+    ) {
+        let mut rng = Substream::from_phase_key(phase_key, self.c as u32, step_id);
+        let mut kin0 = 0.0;
+        for coord in 0..d {
+            let z = rng.normal_f64();
+            let pv = z * sqrt_mass[coord];
+            self.p0[coord] = pv;
+            kin0 += 0.5 * inv_mass[coord] * pv.powi(2);
+        }
+        let i0 = ((rng.uniform_f64() * l as f64) as usize).min(l - 1);
+        self.origin = i0;
+        self.sel_u = rng.uniform_f64();
+
+        self.energies.fill(f64::INFINITY);
+        self.lp_win.fill(f64::NEG_INFINITY);
+        self.lp_win[i0] = self.lp_cur;
+        if self.lp_cur.is_finite() {
+            self.energies[i0] = -self.lp_cur + kin0;
+        }
+        self.fwd_alive = true;
+        self.bwd_alive = true;
+
+        self.window_q[i0 * d..(i0 + 1) * d].copy_from_slice(&self.q0);
+
+        // Substep `s = 1` signed half-kick + drift (`hh` is scalar across all `0..d`).
+        let hh = if 1 <= l - 1 - i0 { h } else { -h };
+        let half_hh = 0.5 * hh;
+        for coord in 0..d {
+            let pc = self.p0[coord] + half_hh * self.grad0[coord];
+            self.cur_p[coord] = pc;
+            cur_q[coord] = self.q0[coord] + hh * inv_mass[coord] * pc;
+        }
+    }
+
+    /// Complete substep `s` from the transposed gradient slice `grad_s` and scalar `lp_s`.
+    #[inline]
+    #[allow(clippy::many_single_char_names, clippy::too_many_arguments)]
+    fn finish_substep(
+        &mut self,
+        s: usize,
+        d: usize,
+        l: usize,
+        h: f64,
+        inv_mass: &[f64],
+        lp_s: f64,
+        cur_q: &[f64],
+        grad_s: &[f64],
+    ) {
+        let i0 = self.origin;
+        let fwd_limit = l - 1 - i0;
+        let forward = s <= fwd_limit;
+        let hh = if forward { h } else { -h };
+        let half_hh = 0.5 * hh;
+
+        let mut valid_bits = u8::from(lp_s.is_finite());
+        let mut kin = 0.0;
+        for coord in 0..d {
+            let g = grad_s[coord];
+            let pc = self.cur_p[coord] + half_hh * g;
+            self.cur_p[coord] = pc;
+            valid_bits &= u8::from(cur_q[coord].is_finite()) & u8::from(g.is_finite());
+            kin += 0.5 * inv_mass[coord] * pc.powi(2);
+        }
+        // Only save `cur_grad` when the next substep continues from this cursor (not at
+        // the end of the window or on the backward switch substep).
+        if s + 1 < l && s + 1 != fwd_limit + 1 {
+            self.cur_grad.copy_from_slice(grad_s);
+        }
+
+        if valid_bits == 0 {
+            if forward {
+                self.fwd_alive = false;
+            } else {
+                self.bwd_alive = false;
+            }
+            return;
+        }
+        if (forward && !self.fwd_alive) || (!forward && !self.bwd_alive) {
+            return;
+        }
+        let target_idx = if forward {
+            i0 + s
+        } else {
+            i0 - (s - fwd_limit)
+        };
+        let dst = target_idx * d..(target_idx + 1) * d;
+        self.window_q[dst.clone()].copy_from_slice(cur_q);
+        self.window_p[dst.clone()].copy_from_slice(&self.cur_p);
+        self.window_grad[dst].copy_from_slice(grad_s);
+        self.lp_win[target_idx] = lp_s;
+        self.energies[target_idx] = -lp_s + kin;
+    }
+
+    /// Prepare substep `s` (`s >= 2`): optional switch re-seed + branchless half-kick + drift.
+    #[inline]
+    #[allow(clippy::many_single_char_names)]
+    fn prepare_substep(
+        &mut self,
+        s: usize,
+        d: usize,
+        l: usize,
+        h: f64,
+        inv_mass: &[f64],
+        cur_q: &mut [f64],
+    ) {
+        let fwd_limit = l - 1 - self.origin;
+        let hh = if s <= fwd_limit { h } else { -h };
+        let half_hh = 0.5 * hh;
+        if s == fwd_limit + 1 {
+            self.bwd_alive = true;
+            for coord in 0..d {
+                let pc = self.p0[coord] + half_hh * self.grad0[coord];
+                self.cur_p[coord] = pc;
+                cur_q[coord] = self.q0[coord] + hh * inv_mass[coord] * pc;
+            }
+        } else {
+            for coord in 0..d {
+                let pc = self.cur_p[coord] + half_hh * self.cur_grad[coord];
+                self.cur_p[coord] = pc;
+                cur_q[coord] += hh * inv_mass[coord] * pc;
+            }
+        }
+    }
+
+    /// Antithetic Boltzmann selection in L1 cache, draw recording, and state update.
+    #[inline]
+    #[allow(clippy::many_single_char_names, clippy::too_many_lines)]
+    fn finish_step_and_select(
+        &mut self,
+        d: usize,
+        l: usize,
+        eta: f64,
+        scratch: &mut RowMhmcSelectScratch,
+    ) {
+        let i0 = self.origin;
+        let mut m = f64::NEG_INFINITY;
+        for &e in &self.energies {
+            m = m.max(-e);
+        }
+        if m.is_finite() {
+            let mut total = 0.0;
+            for j in 0..l {
+                let x = -self.energies[j];
+                let w = if x.is_finite() { (x - m).exp() } else { 0.0 };
+                scratch.weights[j] = w;
+                total += w;
+            }
+            if total > 0.0 && total.is_finite() {
+                for wi in &mut scratch.weights {
+                    *wi /= total;
+                }
+            } else {
+                scratch.weights.fill(0.0);
+            }
+        } else {
+            scratch.weights.fill(0.0);
+        }
+
+        // Boltzmann-centered mean `bar` and raw centered features in L1 cache.
+        scratch.bar.fill(0.0);
+        for j in 0..l {
+            let w = scratch.weights[j];
+            if w > 0.0 {
+                let pos = &self.window_q[j * d..(j + 1) * d];
+                for coord in 0..d {
+                    scratch.bar[coord] += w * pos[coord];
+                }
+            }
+        }
+
+        let mut max_norm = 0.0_f64;
+        for j in 0..l {
+            let feat = &mut scratch.features[j * d..(j + 1) * d];
+            if scratch.weights[j] > 0.0 {
+                let pos = &self.window_q[j * d..(j + 1) * d];
+                let mut sq = 0.0;
+                for coord in 0..d {
+                    let v = pos[coord] - scratch.bar[coord];
+                    feat[coord] = v;
+                    sq += v * v;
+                }
+                max_norm = max_norm.max(sq.sqrt());
+            } else {
+                feat.fill(0.0);
+            }
+        }
+
+        let mut total = 0.0;
+        if max_norm <= 1e-15 {
+            for j in 0..l {
+                let pj = scratch.weights[j].max(0.0);
+                scratch.row[j] = pj;
+                total += pj;
+            }
+        } else {
+            for j in 0..l {
+                if scratch.weights[j] > 0.0 {
+                    for x in &mut scratch.features[j * d..(j + 1) * d] {
+                        *x /= max_norm;
+                    }
+                }
+            }
+            let feat_i0 = &scratch.features[i0 * d..(i0 + 1) * d];
+            for j in 0..l {
+                let w = scratch.weights[j];
+                let pj = if w > 0.0 {
+                    let feat_j = &scratch.features[j * d..(j + 1) * d];
+                    let mut dot = 0.0;
+                    for coord in 0..d {
+                        dot += feat_i0[coord] * feat_j[coord];
+                    }
+                    (w * (1.0 - eta * dot)).max(0.0)
+                } else {
+                    0.0
+                };
+                scratch.row[j] = pj;
+                total += pj;
+            }
+        }
+
+        let mut selected = i0;
+        if total > 0.0 && total.is_finite() {
+            let threshold = self.sel_u * total;
+            let mut acc = 0.0;
+            for (j, &pj) in scratch.row.iter().enumerate() {
+                acc += pj;
+                if pj > 0.0 && acc >= threshold {
+                    selected = j;
+                    break;
+                }
+                if pj > 0.0 {
+                    selected = j;
+                }
+            }
+        }
+
+        if selected == i0 {
+            self.p_out.copy_from_slice(&self.p0);
+        } else {
+            self.total_moves += 1;
+            let src = selected * d..(selected + 1) * d;
+            self.q0.copy_from_slice(&self.window_q[src.clone()]);
+            self.grad0.copy_from_slice(&self.window_grad[src.clone()]);
+            self.p_out.copy_from_slice(&self.window_p[src]);
+            self.lp_cur = self.lp_win[selected];
+        }
+        self.draws.push(self.q0.clone());
+    }
+}
+
+/// Cache-blocked 8×8 transpose from `[dim, stride]` SoA buffer slice `c0..c0+len` into
+/// contiguous AoS `dst` of shape `[len, dim]`.
+#[inline]
+fn transpose_soa_slice_to_aos(src: &SoaParticleBuffer, c0: usize, len: usize, dst: &mut [f64]) {
+    const B: usize = 8;
+    let d = src.dim();
+    let stride = src.stride();
+    let raw = src.raw_slice();
+    let mut coord0 = 0;
+    while coord0 < d {
+        let d_end = (coord0 + B).min(d);
+        let mut i0 = 0;
+        while i0 < len {
+            let i_end = (i0 + B).min(len);
+            for coord in coord0..d_end {
+                let row = &raw[coord * stride + c0..coord * stride + c0 + len];
+                for i in i0..i_end {
+                    dst[i * d + coord] = row[i];
+                }
+            }
+            i0 += B;
+        }
+        coord0 += B;
+    }
+}
+
+/// Cache-blocked 8×8 transpose from contiguous AoS `src` (`[n, dim]`) into `[dim, stride]` SoA `dst`.
+#[inline]
+fn transpose_aos_to_soa(src: &[f64], dst: &mut SoaParticleBuffer) {
+    const B: usize = 8;
+    let d = dst.dim();
+    let n = dst.n_particles();
+    let stride = dst.stride();
+    let raw = dst.raw_slice_mut();
+    let mut c0 = 0;
+    while c0 < n {
+        let c_end = (c0 + B).min(n);
+        let mut coord0 = 0;
+        while coord0 < d {
+            let d_end = (coord0 + B).min(d);
+            for coord in coord0..d_end {
+                let row = &mut raw[coord * stride..coord * stride + n];
+                for c in c0..c_end {
+                    row[c] = src[c * d + coord];
+                }
+            }
+            coord0 += B;
+        }
+        c0 += B;
+    }
+}
+
+/// Cache-blocked 8×8 transpose from contiguous AoS `src` (`[len, dim]`) into contiguous
+/// tile-SoA `dst` (`[dim, len]`) using plain `f64` slices for full SIMD codegen.
+#[inline]
+fn transpose_aos_to_tile_soa(src: &[f64], d: usize, len: usize, dst: &mut [f64]) {
+    const B: usize = 8;
+    let mut i0 = 0;
+    while i0 < len {
+        let i_end = (i0 + B).min(len);
+        let mut coord0 = 0;
+        while coord0 < d {
+            let d_end = (coord0 + B).min(d);
+            for coord in coord0..d_end {
+                let row = &mut dst[coord * len..(coord + 1) * len];
+                for i in i0..i_end {
+                    row[i] = src[i * d + coord];
+                }
+            }
+            coord0 += B;
+        }
+        i0 += B;
+    }
+}
+
+/// Panic-safe RAII guard ensuring persistent `ROW-MHMC` scoped workers exit cleanly if the
+/// user-supplied `BatchedSoaTarget::eval_grad_batch_soa` unwinds.
+struct EpochStopGuard<'a>(&'a AtomicUsize);
+
+impl Drop for EpochStopGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(usize::MAX, Ordering::Release);
+    }
+}
+
+#[cfg(miri)]
+const EPOCH_SPIN_LIMIT: u32 = 0;
+#[cfg(not(miri))]
+const EPOCH_SPIN_LIMIT: u32 = 8_192;
+
+#[inline]
+fn wait_while_eq(atom: &AtomicUsize, val: usize) -> usize {
+    let mut spins = 0_u32;
+    loop {
+        let cur = atom.load(Ordering::Acquire);
+        if cur != val {
+            return cur;
+        }
+        if spins < EPOCH_SPIN_LIMIT {
+            core::hint::spin_loop();
+            spins += 1;
+        } else {
+            std::thread::yield_now();
+        }
+    }
+}
+
+#[inline]
+fn wait_until_eq(atom: &AtomicUsize, target: usize) {
+    let mut spins = 0_u32;
+    while atom.load(Ordering::Acquire) != target {
+        if spins < EPOCH_SPIN_LIMIT {
+            core::hint::spin_loop();
+            spins += 1;
+        } else {
+            std::thread::yield_now();
+        }
+    }
+}
+
 /// Lockstep batched `ROW-MHMC` over all `C = q.n_particles()` chains at once.
 ///
 /// Each chain `c` independently draws momenta `p0 ~ N(0, M)`
@@ -4026,250 +5209,363 @@ pub fn run_row_mhmc_soa_batched<T: BatchedSoaTarget + ?Sized>(
     target.eval_grad_batch_soa(q, c_count, &mut lp_cur, &mut grad_cur);
     let mut batch_eval_calls: u64 = 1;
 
-    let mut window_q: Vec<SoaParticleBuffer> = (0..l)
-        .map(|_| SoaParticleBuffer::new(d, c_count, align))
-        .collect::<Result<_, _>>()?;
-    let mut window_p: Vec<SoaParticleBuffer> = (0..l)
-        .map(|_| SoaParticleBuffer::new(d, c_count, align))
-        .collect::<Result<_, _>>()?;
-    let mut window_grad: Vec<SoaParticleBuffer> = (0..l)
-        .map(|_| SoaParticleBuffer::new(d, c_count, align))
-        .collect::<Result<_, _>>()?;
-    let mut cur_q = SoaParticleBuffer::new(d, c_count, align)?;
-    let mut cur_p = SoaParticleBuffer::new(d, c_count, align)?;
-    let mut cur_grad = SoaParticleBuffer::new(d, c_count, align)?;
-    let mut grad_tmp = SoaParticleBuffer::new(d, c_count, align)?;
-    let mut q0_buf = SoaParticleBuffer::new(d, c_count, align)?;
-    let mut p0_buf = SoaParticleBuffer::new(d, c_count, align)?;
-    let mut grad0_buf = SoaParticleBuffer::new(d, c_count, align)?;
+    if cfg.n_steps == 0 {
+        return Ok(RowMhmcSoaOutput {
+            chains: (0..c_count).map(|_| Vec::new()).collect(),
+            move_rate: 0.0,
+            batch_eval_calls,
+        });
+    }
 
-    let kinetic = |buf: &SoaParticleBuffer, c: usize| -> f64 {
-        (0..d)
-            .map(|coord| 0.5 * inv_mass[coord] * buf.get(coord, c).powi(2))
-            .sum()
-    };
+    let mut q_aos_init = vec![0.0_f64; c_count * d];
+    let mut g_aos_init = vec![0.0_f64; c_count * d];
+    transpose_soa_slice_to_aos(q, 0, c_count, &mut q_aos_init);
+    transpose_soa_slice_to_aos(&grad_cur, 0, c_count, &mut g_aos_init);
+
+    let mut chain_states: Vec<RowMhmcChain> = (0..c_count)
+        .map(|c| {
+            RowMhmcChain::new(
+                c,
+                d,
+                l,
+                cfg.n_steps,
+                q_aos_init[c * d..(c + 1) * d].to_vec(),
+                g_aos_init[c * d..(c + 1) * d].to_vec(),
+                lp_cur[c],
+            )
+        })
+        .collect();
+
+    let mut cur_q = SoaParticleBuffer::new(d, c_count, align)?;
+    let grad_tmp = SoaParticleBuffer::new(d, c_count, align)?;
+    let lp_tmp = vec![0.0_f64; c_count];
 
     let phase_key = Philox4x32::derive_phase_key(cfg.seed, PhaseDomain::Production);
-    let mut chains: Vec<Vec<Vec<f64>>> = (0..c_count)
-        .map(|_| Vec::with_capacity(cfg.n_steps))
-        .collect();
-    let mut total_moves: u64 = 0;
+    let eta = cfg.eta;
+    let step0_id = cfg.step_offset;
 
-    for step in 0..cfg.n_steps {
-        let step_id = cfg.step_offset.wrapping_add(step as u64);
+    // Respect `rayon::current_num_threads()` (e.g. `RAYON_NUM_THREADS=1` runs purely serial),
+    // and cap lockstep worker count to avoid cross-socket/SMT spin contention.
+    // Under Miri, avoid initializing Rayon's `crossbeam-epoch` pool while still exercising
+    // the multi-worker `std::thread::scope` + atomic-epoch path with 2 threads.
+    #[cfg(miri)]
+    let avail_threads = 2_usize;
+    #[cfg(not(miri))]
+    let avail_threads = rayon::current_num_threads().max(1);
+    let n_workers = if avail_threads > 1 && c_count >= 32 && c_count * d >= 1_024 {
+        let max_w = (c_count / 16).max(1);
+        avail_threads.min(max_w).min(12)
+    } else {
+        1
+    };
 
-        // Chain-indexed momenta, window origins, and selection uniforms.
-        let mut origins = vec![0_usize; c_count];
-        let mut sel_uniforms = vec![0.0; c_count];
-        p0_buf.raw_slice_mut().fill(0.0);
-        for c in 0..c_count {
-            let mut rng = Substream::from_phase_key(phase_key, c as u32, step_id);
-            for coord in 0..d {
-                let z = rng.normal_f64();
-                p0_buf.set(coord, c, z * sqrt_mass[coord]);
-            }
-            origins[c] = ((rng.uniform_f64() * l as f64) as usize).min(l - 1);
-            sel_uniforms[c] = rng.uniform_f64();
+    if n_workers <= 1 {
+        let mut grad_tmp = grad_tmp;
+        let mut lp_tmp = lp_tmp;
+        let mut cur_q_aos = vec![0.0_f64; c_count * d];
+        let mut grad_aos_scratch = vec![0.0_f64; c_count * d];
+        let mut sel_scratch = RowMhmcSelectScratch::new(d, l);
+        for (c, ch) in chain_states.iter_mut().enumerate() {
+            let cq = &mut cur_q_aos[c * d..(c + 1) * d];
+            ch.begin_step(step0_id, d, l, h, &inv_mass, &sqrt_mass, phase_key, cq);
         }
-
-        // Snapshot the origin state; window slot `origins[c]` holds it per chain.
-        q0_buf.raw_slice_mut().copy_from_slice(q.raw_slice());
-        grad0_buf
-            .raw_slice_mut()
-            .copy_from_slice(grad_cur.raw_slice());
-        let mut energies = vec![f64::INFINITY; l * c_count];
-        let mut lp_win = vec![f64::NEG_INFINITY; l * c_count];
-        for c in 0..c_count {
-            let j = origins[c];
-            for coord in 0..d {
-                window_q[j].set(coord, c, q0_buf.get(coord, c));
-                window_p[j].set(coord, c, p0_buf.get(coord, c));
-                window_grad[j].set(coord, c, grad0_buf.get(coord, c));
-            }
-            lp_win[j * c_count + c] = lp_cur[c];
-            if lp_cur[c].is_finite() {
-                energies[j * c_count + c] = -lp_cur[c] + kinetic(&p0_buf, c);
-            }
-        }
-
-        // Lockstep cursor, seeded at the origin state.
-        cur_q.raw_slice_mut().copy_from_slice(q0_buf.raw_slice());
-        cur_p.raw_slice_mut().copy_from_slice(p0_buf.raw_slice());
-        cur_grad
-            .raw_slice_mut()
-            .copy_from_slice(grad0_buf.raw_slice());
-        let mut fwd_alive = vec![true; c_count];
-        let mut bwd_alive = vec![true; c_count];
-        let mut lp_tmp = vec![0.0; c_count];
-
-        for s in 1..l {
-            // At the switch substep `s = L - i0(c)` re-seed the backward ray from
-            // `(q0, p0)`; it then advances with signed step `-h`.
-            for c in 0..c_count {
-                if s == (l - 1 - origins[c]) + 1 {
-                    for coord in 0..d {
-                        cur_q.set(coord, c, q0_buf.get(coord, c));
-                        cur_p.set(coord, c, p0_buf.get(coord, c));
-                        cur_grad.set(coord, c, grad0_buf.get(coord, c));
-                    }
-                    bwd_alive[c] = true;
-                }
-            }
-            // Signed half-kick + drift interleaved per chain (one batched oracle call).
-            for c in 0..c_count {
-                let hh = if s <= l - 1 - origins[c] { h } else { -h };
-                for coord in 0..d {
-                    let pc = cur_p.get(coord, c) + 0.5 * hh * cur_grad.get(coord, c);
-                    cur_p.set(coord, c, pc);
-                    cur_q.set(coord, c, cur_q.get(coord, c) + hh * inv_mass[coord] * pc);
-                }
-            }
-            target.eval_grad_batch_soa(&cur_q, c_count, &mut lp_tmp, &mut grad_tmp);
-            batch_eval_calls += 1;
-            for c in 0..c_count {
-                let forward = s <= l - 1 - origins[c];
-                let hh = if forward { h } else { -h };
-                let valid = lp_tmp[c].is_finite()
-                    && (0..d).all(|coord| {
-                        cur_q.get(coord, c).is_finite() && grad_tmp.get(coord, c).is_finite()
-                    });
-                for coord in 0..d {
-                    let pc = cur_p.get(coord, c) + 0.5 * hh * grad_tmp.get(coord, c);
-                    cur_p.set(coord, c, pc);
-                }
-                if !valid {
-                    if forward {
-                        fwd_alive[c] = false;
-                    } else {
-                        bwd_alive[c] = false;
-                    }
-                    continue;
-                }
-                if forward && !fwd_alive[c] {
-                    continue;
-                }
-                if !forward && !bwd_alive[c] {
-                    continue;
-                }
-                let target_idx = if forward {
-                    origins[c] + s
-                } else {
-                    origins[c] - (s - (l - 1 - origins[c]))
-                };
-                for coord in 0..d {
-                    window_q[target_idx].set(coord, c, cur_q.get(coord, c));
-                    window_p[target_idx].set(coord, c, cur_p.get(coord, c));
-                    window_grad[target_idx].set(coord, c, grad_tmp.get(coord, c));
-                }
-                lp_win[target_idx * c_count + c] = lp_tmp[c];
-                energies[target_idx * c_count + c] = -lp_tmp[c] + kinetic(&cur_p, c);
-            }
-            core::mem::swap(&mut cur_grad, &mut grad_tmp);
-        }
-
-        // Antithetic Boltzmann selection per chain, from its own origin row.
-        for c in 0..c_count {
-            let i0 = origins[c];
-            let chain_energies: Vec<f64> = (0..l).map(|j| energies[j * c_count + c]).collect();
-            let lw: Vec<f64> = chain_energies.iter().map(|e| -e).collect();
-            let m = lw.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-            let weights: Vec<f64> = if m.is_finite() {
-                let mut w: Vec<f64> = lw
-                    .iter()
-                    .map(|&x| if x.is_finite() { (x - m).exp() } else { 0.0 })
-                    .collect();
-                let total: f64 = w.iter().sum();
-                if total > 0.0 && total.is_finite() {
-                    for wi in &mut w {
-                        *wi /= total;
-                    }
-                } else {
-                    w.fill(0.0);
-                }
-                w
+        for step in 0..cfg.n_steps {
+            let next_step_id = if step + 1 < cfg.n_steps {
+                Some(cfg.step_offset.wrapping_add((step + 1) as u64))
             } else {
-                vec![0.0; l]
+                None
             };
-            let positions: Vec<Vec<f64>> = (0..l)
-                .map(|j| (0..d).map(|coord| window_q[j].get(coord, c)).collect())
-                .collect();
-            // Boltzmann-centered features (zero for zero-weight states).
-            let mut bar = vec![0.0; d];
-            for (pos, &w) in positions.iter().zip(&weights) {
-                if w > 0.0 {
-                    for (b, x) in bar.iter_mut().zip(pos) {
-                        *b += w * x;
-                    }
-                }
-            }
-            let mut features: Vec<Vec<f64>> = positions
-                .iter()
-                .zip(&weights)
-                .map(|(pos, &w)| {
-                    if w > 0.0 {
-                        pos.iter().zip(&bar).map(|(a, b)| a - b).collect()
+            for s in 1..l {
+                transpose_aos_to_soa(&cur_q_aos, &mut cur_q);
+                target.eval_grad_batch_soa(&cur_q, c_count, &mut lp_tmp, &mut grad_tmp);
+                batch_eval_calls += 1;
+                transpose_soa_slice_to_aos(&grad_tmp, 0, c_count, &mut grad_aos_scratch);
+                for (c, ch) in chain_states.iter_mut().enumerate() {
+                    let cq = &mut cur_q_aos[c * d..(c + 1) * d];
+                    let gs = &grad_aos_scratch[c * d..(c + 1) * d];
+                    ch.finish_substep(s, d, l, h, &inv_mass, lp_tmp[c], cq, gs);
+                    if s + 1 < l {
+                        ch.prepare_substep(s + 1, d, l, h, &inv_mass, cq);
                     } else {
-                        vec![0.0; d]
-                    }
-                })
-                .collect();
-            let max_norm = features
-                .iter()
-                .map(|v| v.iter().map(|x| x * x).sum::<f64>().sqrt())
-                .fold(0.0_f64, f64::max);
-            if max_norm <= 1e-15 {
-                for v in &mut features {
-                    v.fill(0.0);
-                }
-            } else {
-                for v in &mut features {
-                    for x in v.iter_mut() {
-                        *x /= max_norm;
+                        ch.finish_step_and_select(d, l, eta, &mut sel_scratch);
+                        if let Some(next_id) = next_step_id {
+                            ch.begin_step(next_id, d, l, h, &inv_mass, &sqrt_mass, phase_key, cq);
+                        }
                     }
                 }
-            }
-            let row: Vec<f64> = weights
-                .iter()
-                .zip(&features)
-                .map(|(&w, uj)| {
-                    let dot: f64 = features[i0].iter().zip(uj).map(|(a, b)| a * b).sum();
-                    (w * (1.0 - cfg.eta * dot)).max(0.0)
-                })
-                .collect();
-            let total: f64 = row.iter().sum();
-            let mut selected = i0;
-            if total > 0.0 && total.is_finite() {
-                let threshold = sel_uniforms[c] * total;
-                let mut acc = 0.0;
-                for (j, &pj) in row.iter().enumerate() {
-                    acc += pj;
-                    if pj > 0.0 && acc >= threshold {
-                        selected = j;
-                        break;
-                    }
-                    if pj > 0.0 {
-                        selected = j;
-                    }
-                }
-            }
-            if selected == i0 {
-                for coord in 0..d {
-                    p.set(coord, c, p0_buf.get(coord, c));
-                }
-            } else {
-                total_moves += 1;
-                for coord in 0..d {
-                    q.set(coord, c, window_q[selected].get(coord, c));
-                    grad_cur.set(coord, c, window_grad[selected].get(coord, c));
-                    p.set(coord, c, window_p[selected].get(coord, c));
-                }
-                lp_cur[c] = lp_win[selected * c_count + c];
             }
         }
+    } else {
+        // Persistent scoped worker pool synchronized by a zero-futex atomic epoch barrier.
+        // Oracle outputs `(grad_tmp, lp_tmp)` live inside an uncontended `RwLock` (written by
+        // worker 0 only while all background workers are parked at the epoch barrier, read
+        // concurrently by all workers directly from plain `&[f64]` with zero copies).
+        // Each background worker publishes its transposed `[dim, len]` plain-`f64` tile into
+        // its own uncontended `Mutex<Vec<f64>>`, allowing worker 0 to assemble `cur_q` via
+        // contiguous `memcpy` slices with zero `unsafe`, zero false sharing, and 0.00e0 parity.
+        let chunk_size = c_count.div_ceil(n_workers).next_multiple_of(8);
+        let mut all_chunks: Vec<(usize, &mut [RowMhmcChain])> = chain_states
+            .chunks_mut(chunk_size)
+            .enumerate()
+            .map(|(idx, ch)| (idx * chunk_size, ch))
+            .collect();
+        let active_workers = all_chunks.len();
+        let bg_workers = active_workers - 1;
+        let (w0_c0, w0_chains) = all_chunks.remove(0);
 
-        for c in 0..c_count {
-            chains[c].push((0..d).map(|coord| q.get(coord, c)).collect());
+        let oracle_out = std::sync::RwLock::new((grad_tmp, lp_tmp));
+        let bg_tiles: Vec<(usize, usize, std::sync::Mutex<Vec<f64>>)> = all_chunks
+            .iter()
+            .map(|(c0, ch)| {
+                let len = ch.len();
+                (*c0, len, std::sync::Mutex::new(vec![0.0_f64; d * len]))
+            })
+            .collect();
+
+        let epoch = AtomicUsize::new(0);
+        let done_count = AtomicUsize::new(0);
+        let cur_substep = AtomicUsize::new(0);
+        let cur_next_step_has = AtomicUsize::new(0);
+        let cur_next_step_id = AtomicU64::new(0);
+
+        let inv_mass_ref: &[f64] = &inv_mass;
+        let sqrt_mass_ref: &[f64] = &sqrt_mass;
+        let oracle_ref = &oracle_out;
+        let bg_tiles_ref = &bg_tiles;
+        let epoch_ref = &epoch;
+        let done_ref = &done_count;
+        let substep_ref = &cur_substep;
+        let next_has_ref = &cur_next_step_has;
+        let next_id_ref = &cur_next_step_id;
+
+        std::thread::scope(|scope| {
+            let _stop_guard = EpochStopGuard(epoch_ref);
+
+            for (bg_idx, (c0, chunk)) in all_chunks.into_iter().enumerate() {
+                scope.spawn(move || {
+                    let len = chunk.len();
+                    let mut local_q = vec![0.0_f64; len * d];
+                    let mut local_g = vec![0.0_f64; len * d];
+                    let mut sel_scratch = RowMhmcSelectScratch::new(d, l);
+                    let tile_lock = &bg_tiles_ref[bg_idx].2;
+
+                    // Epoch 1: initialize step 0 + substep 1 drift + transpose into `tile_lock`.
+                    let mut last_ep = wait_while_eq(epoch_ref, 0);
+                    if last_ep == usize::MAX {
+                        return;
+                    }
+                    for (i, ch) in chunk.iter_mut().enumerate() {
+                        let cq = &mut local_q[i * d..(i + 1) * d];
+                        ch.begin_step(
+                            step0_id,
+                            d,
+                            l,
+                            h,
+                            inv_mass_ref,
+                            sqrt_mass_ref,
+                            phase_key,
+                            cq,
+                        );
+                    }
+                    {
+                        let mut tile_soa = tile_lock
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        transpose_aos_to_tile_soa(&local_q, d, len, &mut tile_soa);
+                    }
+                    done_ref.fetch_add(1, Ordering::Release);
+
+                    // Subsequent epochs: read `(grad_tmp, lp_tmp)` directly without copying,
+                    // complete substep `s`, and prepare the next substep/step.
+                    loop {
+                        let ep = wait_while_eq(epoch_ref, last_ep);
+                        if ep == usize::MAX {
+                            return;
+                        }
+                        last_ep = ep;
+                        let s = substep_ref.load(Ordering::Relaxed);
+                        let has_next = next_has_ref.load(Ordering::Relaxed) != 0;
+                        let next_id = next_id_ref.load(Ordering::Relaxed);
+
+                        {
+                            let oracle = oracle_ref
+                                .read()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            let (ref g_buf, ref lp_buf) = *oracle;
+                            transpose_soa_slice_to_aos(g_buf, c0, len, &mut local_g);
+                            for (i, ch) in chunk.iter_mut().enumerate() {
+                                let cq = &mut local_q[i * d..(i + 1) * d];
+                                let gs = &local_g[i * d..(i + 1) * d];
+                                ch.finish_substep(s, d, l, h, inv_mass_ref, lp_buf[c0 + i], cq, gs);
+                                if s + 1 < l {
+                                    ch.prepare_substep(s + 1, d, l, h, inv_mass_ref, cq);
+                                } else {
+                                    ch.finish_step_and_select(d, l, eta, &mut sel_scratch);
+                                    if has_next {
+                                        ch.begin_step(
+                                            next_id,
+                                            d,
+                                            l,
+                                            h,
+                                            inv_mass_ref,
+                                            sqrt_mass_ref,
+                                            phase_key,
+                                            cq,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        if s + 1 < l || has_next {
+                            let mut tile_soa = tile_lock
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            transpose_aos_to_tile_soa(&local_q, d, len, &mut tile_soa);
+                        }
+                        done_ref.fetch_add(1, Ordering::Release);
+                    }
+                });
+            }
+
+            // Worker 0 (calling thread): drives lockstep oracle calls and processes chunk 0.
+            let w0_len = w0_chains.len();
+            let mut w0_q = vec![0.0_f64; w0_len * d];
+            let mut w0_g = vec![0.0_f64; w0_len * d];
+            let mut w0_tile_soa = vec![0.0_f64; d * w0_len];
+            let mut w0_sel_scratch = RowMhmcSelectScratch::new(d, l);
+            let mut locked_tiles: Vec<(usize, usize, std::sync::MutexGuard<'_, Vec<f64>>)> =
+                Vec::with_capacity(bg_workers);
+
+            // Launch epoch 1 (step 0 init).
+            done_ref.store(0, Ordering::Relaxed);
+            epoch_ref.store(1, Ordering::Release);
+            for (i, ch) in w0_chains.iter_mut().enumerate() {
+                let cq = &mut w0_q[i * d..(i + 1) * d];
+                ch.begin_step(
+                    step0_id,
+                    d,
+                    l,
+                    h,
+                    inv_mass_ref,
+                    sqrt_mass_ref,
+                    phase_key,
+                    cq,
+                );
+            }
+            transpose_aos_to_tile_soa(&w0_q, d, w0_len, &mut w0_tile_soa);
+            wait_until_eq(done_ref, bg_workers);
+
+            let mut next_ep = 2_usize;
+            for step in 0..cfg.n_steps {
+                let next_step_id = if step + 1 < cfg.n_steps {
+                    Some(cfg.step_offset.wrapping_add((step + 1) as u64))
+                } else {
+                    None
+                };
+
+                for s in 1..l {
+                    // Assemble lockstep `cur_q` in `coord`-outer unit-stride order (zero alloc, zero 4KB aliasing).
+                    locked_tiles.clear();
+                    for (c0, len, lock) in bg_tiles_ref {
+                        locked_tiles.push((
+                            *c0,
+                            *len,
+                            lock.lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner),
+                        ));
+                    }
+                    for coord in 0..d {
+                        let dst = cur_q.coord_slice_mut(coord);
+                        dst[w0_c0..w0_c0 + w0_len]
+                            .copy_from_slice(&w0_tile_soa[coord * w0_len..(coord + 1) * w0_len]);
+                        for (c0, len, tile) in &locked_tiles {
+                            dst[*c0..*c0 + *len]
+                                .copy_from_slice(&tile[coord * *len..(coord + 1) * *len]);
+                        }
+                    }
+                    locked_tiles.clear();
+
+                    // Lockstep batched oracle call (`n_active == c_count`) directly into `oracle_out`.
+                    {
+                        let mut oracle = oracle_ref
+                            .write()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let (ref mut g_buf, ref mut lp_buf) = *oracle;
+                        target.eval_grad_batch_soa(&cur_q, c_count, lp_buf, g_buf);
+                    }
+                    batch_eval_calls += 1;
+
+                    // Release background workers for substep `s`.
+                    substep_ref.store(s, Ordering::Relaxed);
+                    match next_step_id {
+                        Some(nid) => {
+                            next_has_ref.store(1, Ordering::Relaxed);
+                            next_id_ref.store(nid, Ordering::Relaxed);
+                        }
+                        None => {
+                            next_has_ref.store(0, Ordering::Relaxed);
+                        }
+                    }
+                    done_ref.store(0, Ordering::Relaxed);
+                    epoch_ref.store(next_ep, Ordering::Release);
+                    next_ep += 1;
+
+                    // Worker 0 processes chunk 0 concurrently with background workers.
+                    {
+                        let oracle = oracle_ref
+                            .read()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let (ref g_buf, ref lp_buf) = *oracle;
+                        transpose_soa_slice_to_aos(g_buf, w0_c0, w0_len, &mut w0_g);
+                        for (i, ch) in w0_chains.iter_mut().enumerate() {
+                            let cq = &mut w0_q[i * d..(i + 1) * d];
+                            let gs = &w0_g[i * d..(i + 1) * d];
+                            ch.finish_substep(s, d, l, h, inv_mass_ref, lp_buf[w0_c0 + i], cq, gs);
+                            if s + 1 < l {
+                                ch.prepare_substep(s + 1, d, l, h, inv_mass_ref, cq);
+                            } else {
+                                ch.finish_step_and_select(d, l, eta, &mut w0_sel_scratch);
+                                if let Some(nid) = next_step_id {
+                                    ch.begin_step(
+                                        nid,
+                                        d,
+                                        l,
+                                        h,
+                                        inv_mass_ref,
+                                        sqrt_mass_ref,
+                                        phase_key,
+                                        cq,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    if s + 1 < l || next_step_id.is_some() {
+                        transpose_aos_to_tile_soa(&w0_q, d, w0_len, &mut w0_tile_soa);
+                    }
+
+                    wait_until_eq(done_ref, bg_workers);
+                }
+            }
+            // `_stop_guard` drops here, signaling `epoch = usize::MAX` to exit workers cleanly.
+        });
+    }
+
+    // Write final `(q, p)` back to caller's SoA buffers and collect chains in exact order `0..C`.
+    for coord in 0..d {
+        let q_dst = q.coord_slice_mut(coord);
+        let p_dst = p.coord_slice_mut(coord);
+        for (c, ch) in chain_states.iter().enumerate() {
+            q_dst[c] = ch.q0[coord];
+            p_dst[c] = ch.p_out[coord];
         }
+    }
+
+    let mut chains = Vec::with_capacity(c_count);
+    let mut total_moves: u64 = 0;
+    for ch in chain_states {
+        total_moves += ch.total_moves;
+        chains.push(ch.draws);
     }
 
     let denom = (c_count * cfg.n_steps) as f64;
