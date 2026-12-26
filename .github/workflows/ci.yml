@@ -97,17 +97,20 @@ jobs:
       - name: Check MSRV
         run: cargo check --locked --workspace --all-targets
 
-  # Split tests across 3 parallel jobs and compile test binaries at opt-level=2
-  # (keeping debug_assertions and overflow_checks intact) so numerical MCMC/faer
-  # test suites run ~6-7x faster without altering local `cargo test` defaults.
-  test-workspace:
-    name: Test (workspace & examples)
+  # Split tests across 7 parallel jobs at opt-level=2 with codegen-units=256
+  # (keeping debug_assertions, overflow_checks, and full O2 vectorization intact).
+  # Splitting numenomics-vnext into --lib + 2 integration shards prevents a single
+  # 4-vCPU runner from compiling the 88k-LOC crate twice (lib + unit-test harness)
+  # plus all 30 integration test binaries serially.
+  test-workspace-core:
+    name: Test (workspace core & IR)
     needs: [changes]
     if: needs.changes.outputs.test_workspace == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
       CARGO_PROFILE_TEST_OPT_LEVEL: "2"
+      CARGO_PROFILE_TEST_CODEGEN_UNITS: "256"
       CARGO_PROFILE_TEST_DEBUG: "line-tables-only"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -118,8 +121,36 @@ jobs:
         with:
           shared-key: "test-opt2-workspace"
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Test workspace (excluding numenomics-algo & numenomics-vnext)
-        run: cargo test --locked --workspace --exclude numenomics-algo --exclude numenomics-vnext
+      - name: Test kernels, core, diag, IR, cert-pdmp, and cascade-next
+        run: >-
+          cargo test --locked
+          -p numenomics-kernels -p numenomics-core -p numenomics-diag
+          -p numenomics-ir -p numenomics-cert-pdmp -p cascade-next
+
+  test-workspace-runtime:
+    name: Test (workspace runtime, FFI & examples)
+    needs: [changes]
+    if: needs.changes.outputs.test_workspace == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      CARGO_PROFILE_TEST_OPT_LEVEL: "2"
+      CARGO_PROFILE_TEST_CODEGEN_UNITS: "256"
+      CARGO_PROFILE_TEST_DEBUG: "line-tables-only"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: "test-opt2-workspace"
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Test sbi, gpu, stan, engine, ffi, and wasm
+        run: >-
+          cargo test --locked
+          -p numenomics-sbi -p numenomics-gpu -p numenomics-stan
+          -p numenomics-engine -p numenomics-ffi -p numenomics-wasm
       - name: Test numenomics-gpu (vulkan)
         run: cargo test --locked -p numenomics-gpu --features vulkan
       - name: Run example (nuts_custom_oracle)
@@ -127,14 +158,15 @@ jobs:
       - name: Run example (algorithms_tour)
         run: cargo run --locked -p numenomics-engine --example algorithms_tour
 
-  test-vnext:
-    name: Test (numenomics-vnext)
+  test-vnext-lib:
+    name: Test (numenomics-vnext lib)
     needs: [changes]
     if: needs.changes.outputs.test_vnext == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
       CARGO_PROFILE_TEST_OPT_LEVEL: "2"
+      CARGO_PROFILE_TEST_CODEGEN_UNITS: "256"
       CARGO_PROFILE_TEST_DEBUG: "line-tables-only"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -145,8 +177,72 @@ jobs:
         with:
           shared-key: "test-opt2-vnext"
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Test numenomics-vnext
-        run: cargo test --locked -p numenomics-vnext
+      - name: Test numenomics-vnext unit tests
+        run: cargo test --locked -p numenomics-vnext --lib
+
+  test-vnext-int-1:
+    name: Test (numenomics-vnext integration 1/2)
+    needs: [changes]
+    if: needs.changes.outputs.test_vnext == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      CARGO_PROFILE_TEST_OPT_LEVEL: "2"
+      CARGO_PROFILE_TEST_CODEGEN_UNITS: "256"
+      CARGO_PROFILE_TEST_DEBUG: "line-tables-only"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: "test-opt2-vnext"
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Test numenomics-vnext integration tests (shard 1/2)
+        run: |
+          set -euo pipefail
+          mapfile -t targets < <(find crates/numenomics-vnext/tests -maxdepth 1 -name '*.rs' -printf '%f\n' | sed 's/\.rs$//' | sort)
+          args=()
+          for i in "${!targets[@]}"; do
+            if [ $(( i % 2 )) -eq 0 ]; then
+              args+=(--test "${targets[$i]}")
+            fi
+          done
+          cargo test --locked -p numenomics-vnext "${args[@]}"
+      - name: Test numenomics-vnext doc tests
+        run: cargo test --locked -p numenomics-vnext --doc
+
+  test-vnext-int-2:
+    name: Test (numenomics-vnext integration 2/2)
+    needs: [changes]
+    if: needs.changes.outputs.test_vnext == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      CARGO_PROFILE_TEST_OPT_LEVEL: "2"
+      CARGO_PROFILE_TEST_CODEGEN_UNITS: "256"
+      CARGO_PROFILE_TEST_DEBUG: "line-tables-only"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: "test-opt2-vnext"
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Test numenomics-vnext integration tests (shard 2/2)
+        run: |
+          set -euo pipefail
+          mapfile -t targets < <(find crates/numenomics-vnext/tests -maxdepth 1 -name '*.rs' -printf '%f\n' | sed 's/\.rs$//' | sort)
+          args=()
+          for i in "${!targets[@]}"; do
+            if [ $(( i % 2 )) -eq 1 ]; then
+              args+=(--test "${targets[$i]}")
+            fi
+          done
+          cargo test --locked -p numenomics-vnext "${args[@]}"
 
   test-algo:
     name: Test (numenomics-algo)
@@ -156,6 +252,7 @@ jobs:
     timeout-minutes: 20
     env:
       CARGO_PROFILE_TEST_OPT_LEVEL: "2"
+      CARGO_PROFILE_TEST_CODEGEN_UNITS: "256"
       CARGO_PROFILE_TEST_DEBUG: "line-tables-only"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -168,6 +265,26 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Test numenomics-algo
         run: cargo test --locked -p numenomics-algo
+
+  test-algo-no-default:
+    name: Test (numenomics-algo, no default features)
+    needs: [changes]
+    if: needs.changes.outputs.test_algo == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      CARGO_PROFILE_TEST_OPT_LEVEL: "2"
+      CARGO_PROFILE_TEST_CODEGEN_UNITS: "256"
+      CARGO_PROFILE_TEST_DEBUG: "line-tables-only"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: "test-opt2-algo"
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Test numenomics-algo (no default features)
         run: cargo test --locked -p numenomics-algo --no-default-features
 
@@ -218,7 +335,10 @@ jobs:
           set -euo pipefail
           apt_log=$(mktemp)
           (
-            sudo apt-get update &&
+            sudo apt-get update \
+              -o Acquire::Languages=none \
+              -o Acquire::IndexTargets::deb::DEP-11::DefaultEnabled=false \
+              -o Acquire::IndexTargets::deb::CNF::DefaultEnabled=false &&
               sudo apt-get install -y --no-install-recommends r-base-dev
           ) >"$apt_log" 2>&1 &
           apt_pid=$!
@@ -288,7 +408,20 @@ jobs:
   check:
     name: Check
     if: ${{ always() }}
-    needs: [changes, lint, msrv, test-workspace, test-vnext, test-algo, wasm, bindings, miri]
+    needs:
+      - changes
+      - lint
+      - msrv
+      - test-workspace-core
+      - test-workspace-runtime
+      - test-vnext-lib
+      - test-vnext-int-1
+      - test-vnext-int-2
+      - test-algo
+      - test-algo-no-default
+      - wasm
+      - bindings
+      - miri
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -304,9 +437,13 @@ jobs:
               [
                 ["lint", "lint"],
                 ["msrv", "msrv"],
-                ["test-workspace", "test_workspace"],
-                ["test-vnext", "test_vnext"],
+                ["test-workspace-core", "test_workspace"],
+                ["test-workspace-runtime", "test_workspace"],
+                ["test-vnext-lib", "test_vnext"],
+                ["test-vnext-int-1", "test_vnext"],
+                ["test-vnext-int-2", "test_vnext"],
                 ["test-algo", "test_algo"],
+                ["test-algo-no-default", "test_algo"],
                 ["wasm", "wasm"],
                 ["bindings", "bindings"],
                 ["miri", "miri"]
