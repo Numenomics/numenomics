@@ -25,10 +25,40 @@ env:
   RUSTFLAGS: "-D warnings"
 
 jobs:
+  # Skips jobs a pull request cannot affect (inspired by pingdotgg/t3code).
+  # Pushes to main, manual dispatches, and root/Cargo/workflow edits fail open
+  # and run every job unconditionally.
+  changes:
+    name: Changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      lint: ${{ steps.detect.outputs.lint }}
+      msrv: ${{ steps.detect.outputs.msrv }}
+      test_workspace: ${{ steps.detect.outputs.test_workspace }}
+      test_vnext: ${{ steps.detect.outputs.test_vnext }}
+      test_algo: ${{ steps.detect.outputs.test_algo }}
+      wasm: ${{ steps.detect.outputs.wasm }}
+      bindings: ${{ steps.detect.outputs.bindings }}
+      miri: ${{ steps.detect.outputs.miri }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Detect affected CI jobs
+        id: detect
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || '' }}
+        run: python3 .github/scripts/ci_changes.py
+
   # Separate from Build & test so a format or lint error fails quickly
   # instead of after the full test run.
   lint:
     name: Lint
+    needs: [changes]
+    if: needs.changes.outputs.lint == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -50,6 +80,8 @@ jobs:
 
   msrv:
     name: MSRV
+    needs: [changes]
+    if: needs.changes.outputs.msrv == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -70,6 +102,8 @@ jobs:
   # test suites run ~6-7x faster without altering local `cargo test` defaults.
   test-workspace:
     name: Test (workspace & examples)
+    needs: [changes]
+    if: needs.changes.outputs.test_workspace == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
@@ -95,6 +129,8 @@ jobs:
 
   test-vnext:
     name: Test (numenomics-vnext)
+    needs: [changes]
+    if: needs.changes.outputs.test_vnext == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
@@ -114,6 +150,8 @@ jobs:
 
   test-algo:
     name: Test (numenomics-algo)
+    needs: [changes]
+    if: needs.changes.outputs.test_algo == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
@@ -135,6 +173,8 @@ jobs:
 
   wasm:
     name: WASM
+    needs: [changes]
+    if: needs.changes.outputs.wasm == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -158,6 +198,8 @@ jobs:
   # commands do not require libpython or libR, and do not track their own Cargo.lock.
   bindings:
     name: Bindings
+    needs: [changes]
+    if: needs.changes.outputs.bindings == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -203,6 +245,8 @@ jobs:
 
   miri:
     name: Miri
+    needs: [changes]
+    if: needs.changes.outputs.miri == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
@@ -244,13 +288,31 @@ jobs:
   check:
     name: Check
     if: ${{ always() }}
-    needs: [lint, msrv, test-workspace, test-vnext, test-algo, wasm, bindings, miri]
+    needs: [changes, lint, msrv, test-workspace, test-vnext, test-algo, wasm, bindings, miri]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Require every job to pass
+      - name: Require every affected job to pass
         env:
           RESULTS: ${{ toJSON(needs) }}
+          CHANGES: ${{ toJSON(needs.changes.outputs) }}
         run: |
+          set -euo pipefail
           echo "$RESULTS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
-          echo "$RESULTS" | jq -e 'all(.[]; .result == "success")' > /dev/null
+          jq -ne --argjson r "$RESULTS" --argjson c "$CHANGES" '
+            $r.changes.result == "success" and (
+              [
+                ["lint", "lint"],
+                ["msrv", "msrv"],
+                ["test-workspace", "test_workspace"],
+                ["test-vnext", "test_vnext"],
+                ["test-algo", "test_algo"],
+                ["wasm", "wasm"],
+                ["bindings", "bindings"],
+                ["miri", "miri"]
+              ] | all(.[];
+                ($c[.[1]] == "true" and $r[.[0]].result == "success") or
+                ($c[.[1]] == "false" and $r[.[0]].result == "skipped")
+              )
+            )
+          ' > /dev/null
