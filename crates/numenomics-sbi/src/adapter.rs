@@ -88,13 +88,40 @@ pub trait ExternalProposalAdapter {
     fn trained_prior_log_prob(&self, theta: &[f64]) -> Option<f64>;
 }
 
+#[derive(Deserialize)]
+struct StudentTDefensiveProposalSerde {
+    mean: Vec<f64>,
+    scale: Vec<f64>,
+    df: f64,
+    scope: ProposalScope,
+}
+
 /// Full-support diagonal multivariate Student-$t_\nu(\mu, \text{diag}(\sigma^2))$ defensive proposal.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "StudentTDefensiveProposalSerde")]
 pub struct StudentTDefensiveProposal {
     mean: Vec<f64>,
     scale: Vec<f64>,
     df: f64,
     scope: ProposalScope,
+    #[serde(skip)]
+    inv_scale: Vec<f64>,
+    #[serde(skip)]
+    log_norm: f64,
+    #[serde(skip)]
+    half_df_plus_d: f64,
+    #[serde(skip)]
+    inv_df: f64,
+    #[serde(skip)]
+    fast_reciprocals: bool,
+}
+
+impl TryFrom<StudentTDefensiveProposalSerde> for StudentTDefensiveProposal {
+    type Error = SbiError;
+
+    fn try_from(raw: StudentTDefensiveProposalSerde) -> Result<Self, Self::Error> {
+        Self::new(raw.mean, raw.scale, raw.df, raw.scope)
+    }
 }
 
 impl StudentTDefensiveProposal {
@@ -103,6 +130,7 @@ impl StudentTDefensiveProposal {
     /// # Errors
     /// Returns [`SbiError::InvalidConfig`] if dimensions are empty/mismatched, `df <= 0`,
     /// or any scale is non-positive/non-finite.
+    #[allow(clippy::cast_precision_loss)]
     pub fn new(
         mean: Vec<f64>,
         scale: Vec<f64>,
@@ -125,11 +153,32 @@ impl StudentTDefensiveProposal {
                 detail: "mean must be finite and scale must be finite and > 0".to_owned(),
             });
         }
+        let d_f = mean.len() as f64;
+        let half_df_plus_d = f64::midpoint(df, d_f);
+        let mut log_det = 0.0;
+        let mut inv_scale = Vec::with_capacity(scale.len());
+        let mut fast_reciprocals = (1.0 / df).is_finite();
+        for &s in &scale {
+            log_det += s.ln();
+            let inv = 1.0 / s;
+            if !inv.is_finite() {
+                fast_reciprocals = false;
+            }
+            inv_scale.push(inv);
+        }
+        let log_norm =
+            ln_gamma(half_df_plus_d) - ln_gamma(0.5 * df) - 0.5 * d_f * (df * PI).ln() - log_det;
+        let inv_df = 1.0 / df;
         Ok(Self {
             mean,
             scale,
             df,
             scope,
+            inv_scale,
+            log_norm,
+            half_df_plus_d,
+            inv_df,
+            fast_reciprocals,
         })
     }
 
@@ -154,25 +203,47 @@ impl StudentTDefensiveProposal {
 
     /// Exact log-density of this multivariate Student-$t_\nu$ at `theta`.
     #[must_use]
-    #[allow(clippy::cast_precision_loss)]
     pub fn eval_log_prob(&self, theta: &[f64]) -> Option<f64> {
         let d = self.mean.len();
-        if theta.len() != d || theta.iter().any(|x| !x.is_finite()) {
+        if theta.len() != d {
             return None;
         }
-        let d_f = d as f64;
-        let mut sq_mahal = 0.0;
-        let mut log_det = 0.0;
-        for (j, &value) in theta.iter().enumerate() {
-            let z = (value - self.mean[j]) / self.scale[j];
-            sq_mahal += z * z;
-            log_det += self.scale[j].ln();
+        if !self.fast_reciprocals {
+            if theta.iter().any(|x| !x.is_finite()) {
+                return None;
+            }
+            let mut sq_mahal = 0.0;
+            for ((&x, &m), &s) in theta.iter().zip(&self.mean).zip(&self.scale) {
+                let z = (x - m) / s;
+                sq_mahal += z * z;
+            }
+            return Some(self.log_norm - self.half_df_plus_d * (sq_mahal / self.df).ln_1p());
         }
-        let log_norm = ln_gamma(f64::midpoint(self.df, d_f))
-            - ln_gamma(0.5 * self.df)
-            - 0.5 * d_f * (self.df * PI).ln()
-            - log_det;
-        Some(log_norm - f64::midpoint(self.df, d_f) * (sq_mahal / self.df).ln_1p())
+
+        let (mut s0, mut s1, mut s2, mut s3) = (0.0, 0.0, 0.0, 0.0);
+        let (t_chunks, t_rem) = theta.as_chunks::<4>();
+        let (m_chunks, m_rem) = self.mean.as_chunks::<4>();
+        let (is_chunks, is_rem) = self.inv_scale.as_chunks::<4>();
+
+        for ((tc, mc), ic) in t_chunks.iter().zip(m_chunks).zip(is_chunks) {
+            let z0 = (tc[0] - mc[0]) * ic[0];
+            let z1 = (tc[1] - mc[1]) * ic[1];
+            let z2 = (tc[2] - mc[2]) * ic[2];
+            let z3 = (tc[3] - mc[3]) * ic[3];
+            s0 += z0 * z0;
+            s1 += z1 * z1;
+            s2 += z2 * z2;
+            s3 += z3 * z3;
+        }
+        let mut sq_mahal = (s0 + s1) + (s2 + s3);
+        for ((&x, &m), &inv) in t_rem.iter().zip(m_rem).zip(is_rem) {
+            let z = (x - m) * inv;
+            sq_mahal += z * z;
+        }
+        if !sq_mahal.is_finite() && theta.iter().any(|x| !x.is_finite()) {
+            return None;
+        }
+        Some(self.log_norm - self.half_df_plus_d * (sq_mahal * self.inv_df).ln_1p())
     }
 }
 
