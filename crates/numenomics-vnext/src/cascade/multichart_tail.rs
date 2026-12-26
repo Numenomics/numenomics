@@ -15,13 +15,15 @@
 //!   fixed-`z` chart jumps (`modeJump_detailed_balance`), within-chart [`RowMhmcSampler`], and
 //!   deterministic even/odd (DEO) adjacent swaps across `0 = beta_0 < ... < beta_M = 1`.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
-use std::sync::Mutex;
 
 use numenomics_core::rng::{PhaseDomain, Substream};
 use numenomics_kernels::heavy_tail::tail_geometry_is_laplace;
 
-use crate::cascade::harmonic_window::{RowIntegrator, RowMhmcConfig, RowMhmcSampler, RowState};
+use crate::cascade::harmonic_window::{
+    RowIntegrator, RowMhmcConfig, RowMhmcSampler, RowState, RowWorkspace,
+};
 use crate::cascade::v06::scout::DiscoveredBasin;
 use crate::error::VNextError;
 use crate::linalg;
@@ -33,13 +35,19 @@ use crate::tce::pathfinder::MultipathReference;
 /// Stack scratch capacity before falling back to thread-local reusable buffers.
 const STACK_SCRATCH_CAP: usize = 128;
 
+/// Log-responsibility threshold below which mixture components contribute `< 2.9e-20 < f64::EPSILON`
+/// and are pruned before running `solve_upper_t` (`DiagonalChartAndRqmc.lean`).
+const LOG_RESP_PRUNE_THRESHOLD: f64 = -45.0;
+
 thread_local! {
     /// Leaf-level scratch (`StudentTComponent`, `BridgeChart`).
     static SCRATCH_A: RefCell<Vec<f64>> = const { RefCell::new(Vec::new()) };
     /// Mixture / bridge log-weight term scratch (`StudentTMixture`, `MultiChartResidualBridge`).
     static SCRATCH_B: RefCell<Vec<f64>> = const { RefCell::new(Vec::new()) };
-    /// Mixture / bridge packed gradient scratch (`n_components * d`).
+    /// Mixture / bridge packed whitened-state scratch (`n_components * d`).
     static SCRATCH_C: RefCell<Vec<f64>> = const { RefCell::new(Vec::new()) };
+    /// Single-component gradient scratch (`d`) for Pass 2 of pruned mixture score evaluation.
+    static SCRATCH_D: RefCell<Vec<f64>> = const { RefCell::new(Vec::new()) };
 }
 
 #[inline]
@@ -107,21 +115,23 @@ impl RadialF2 {
         }
         let b = self.rate_b;
         let t = b * (r - self.radius_r);
-        let (g, dg) = if t < SERIES_T {
+        let (g, dg, d2f) = if t < SERIES_T {
             let t2 = t * t;
             let t3 = t2 * t;
+            let dg = t2 / 2.0 + t3 / 6.0 + t3 * t / 24.0 + t3 * t2 / 120.0;
             (
                 t3 / 6.0 + t3 * t / 24.0 + t3 * t2 / 120.0 + t3 * t3 / 720.0,
-                t2 / 2.0 + t3 / 6.0 + t3 * t / 24.0 + t3 * t2 / 120.0,
+                dg,
+                t + dg,
             )
         } else {
             let em1 = t.exp_m1();
-            (em1 - t - 0.5 * t * t, em1 - t)
+            (em1 - t - 0.5 * t * t, em1 - t, em1)
         };
         RadialProfile {
             f: r + g / (b * b),
             df: 1.0 + dg / b,
-            d2f: t.exp_m1(),
+            d2f,
         }
     }
 
@@ -271,6 +281,18 @@ impl RadialF2 {
         }
     }
 
+    /// Solve `f(r) = rho` and return `(r, log|det dz/dy| at radius r)` in a single pass
+    /// without recomputing `norm(z)` or `profile(r)`.
+    fn inverse_radius_and_log_abs_det(&self, rho: f64, d: usize) -> (f64, f64) {
+        if self.is_identity() || rho <= self.radius_r {
+            return (rho, 0.0);
+        }
+        let r = self.inverse_radius(rho);
+        let p = self.profile(r);
+        let lad = p.df.ln() + (d as f64 - 1.0) * (p.f.ln() - r.ln());
+        (r, lad)
+    }
+
     /// Solve `f(r) = rho` for `r` (`rho > R`).
     pub fn inverse_radius(&self, rho: f64) -> f64 {
         if self.is_identity() || rho <= self.radius_r {
@@ -323,18 +345,136 @@ fn norm(a: &[f64]) -> f64 {
     dot(a, a).sqrt()
 }
 
+/// Scale factor representation of a [`BridgeChart`]: `O(D)` diagonal or `O(D^2)` dense lower
+/// triangular (`DiagonalChartAndRqmc.lean`: `diagonal_chart_equivalence`).
+#[derive(Clone, Debug, PartialEq)]
+enum ChartScaleRep {
+    /// Strictly diagonal positive scales `L = diag(scale)` with precomputed `inv_scale = 1 / scale`.
+    Diag {
+        scale: Vec<f64>,
+        inv_scale: Vec<f64>,
+    },
+    /// General dense lower-triangular Cholesky factor `L` (row-major `d x d`), dispatched to
+    /// `crate::linalg` SIMD/faer kernels.
+    Dense(Vec<f64>),
+}
+
+impl ChartScaleRep {
+    fn from_diag(scales: &[f64]) -> Result<(Self, f64), VNextError> {
+        if scales.iter().any(|&v| !v.is_finite() || !(v > 0.0)) {
+            return Err(VNextError::InvalidInput(
+                "chart scale diagonal must be finite and > 0".into(),
+            ));
+        }
+        let scale = scales.to_vec();
+        let inv_scale: Vec<f64> = scale.iter().map(|&s| 1.0 / s).collect();
+        let log_det_l: f64 = scale.iter().map(|s| s.ln()).sum();
+        Ok((Self::Diag { scale, inv_scale }, log_det_l))
+    }
+
+    fn from_dense(chol: Vec<f64>, d: usize) -> Result<(Self, f64), VNextError> {
+        if chol.len() != d * d || chol.iter().any(|v| !v.is_finite()) {
+            return Err(VNextError::InvalidInput(
+                "chart center / scale shape".into(),
+            ));
+        }
+        if (0..d).any(|i| !(chol[i * d + i] > 0.0)) {
+            return Err(VNextError::InvalidInput(
+                "chart scale diagonal must be > 0".into(),
+            ));
+        }
+        let is_diag = (1..d).all(|i| chol[i * d..i * d + i].iter().all(|&v| v == 0.0));
+        if is_diag {
+            let scale: Vec<f64> = (0..d).map(|i| chol[i * d + i]).collect();
+            let inv_scale: Vec<f64> = scale.iter().map(|&s| 1.0 / s).collect();
+            let log_det_l: f64 = scale.iter().map(|s| s.ln()).sum();
+            Ok((Self::Diag { scale, inv_scale }, log_det_l))
+        } else {
+            let mut l = chol;
+            for i in 0..d {
+                for j in i + 1..d {
+                    l[i * d + j] = 0.0;
+                }
+            }
+            let log_det_l: f64 = (0..d).map(|i| l[i * d + i].ln()).sum();
+            Ok((Self::Dense(l), log_det_l))
+        }
+    }
+
+    fn to_dense(&self, d: usize) -> Vec<f64> {
+        match self {
+            Self::Diag { scale, .. } => {
+                let mut l = vec![0.0_f64; d * d];
+                for i in 0..d {
+                    l[i * d + i] = scale[i];
+                }
+                l
+            }
+            Self::Dense(l) => l.clone(),
+        }
+    }
+
+    #[inline]
+    fn mul_lower_into(&self, d: usize, u: &[f64], out: &mut [f64]) {
+        match self {
+            Self::Diag { scale, .. } => {
+                for ((o, &s), &ui) in out.iter_mut().zip(scale).zip(u) {
+                    *o = s * ui;
+                }
+            }
+            Self::Dense(l) => linalg::mul_lower_into(l, d, u, out),
+        }
+    }
+
+    #[inline]
+    fn solve_lower_in_place(&self, d: usize, v: &mut [f64]) {
+        match self {
+            Self::Diag { inv_scale, .. } => {
+                for (vi, &inv) in v.iter_mut().zip(inv_scale) {
+                    *vi *= inv;
+                }
+            }
+            Self::Dense(l) => linalg::solve_lower(l, d, v),
+        }
+    }
+
+    #[inline]
+    fn mul_lower_t_into(&self, d: usize, g: &[f64], out: &mut [f64]) {
+        match self {
+            Self::Diag { scale, .. } => {
+                for ((o, &s), &gi) in out.iter_mut().zip(scale).zip(g) {
+                    *o = s * gi;
+                }
+            }
+            Self::Dense(l) => linalg::mul_lower_t_into(l, d, g, out),
+        }
+    }
+
+    #[inline]
+    fn solve_upper_t_in_place(&self, d: usize, g: &mut [f64]) {
+        match self {
+            Self::Diag { inv_scale, .. } => {
+                for (gi, &inv) in g.iter_mut().zip(inv_scale) {
+                    *gi *= inv;
+                }
+            }
+            Self::Dense(l) => linalg::solve_upper_t(l, d, g),
+        }
+    }
+}
+
 /// One chart `T(z) = center + L F(z)` with `z ~ N(0, I)`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BridgeChart {
     center: Vec<f64>,
-    /// Lower Cholesky factor `L` (row-major `d x d`).
-    chol: Vec<f64>,
+    scale: ChartScaleRep,
     log_det_l: f64,
     radial: Option<RadialF2>,
 }
 
 impl BridgeChart {
-    /// Chart with a dense lower-triangular scale `L` (row-major).
+    /// Chart with a lower-triangular scale `L` (row-major). Strictly diagonal matrices are
+    /// automatically stored in `O(D)` diagonal form.
     ///
     /// # Errors
     /// [`VNextError::InvalidInput`] on shape mismatch, non-finite entries, or a non-positive
@@ -345,32 +485,21 @@ impl BridgeChart {
         radial: Option<RadialF2>,
     ) -> Result<Self, VNextError> {
         let d = center.len();
-        if chol.len() != d * d || center.iter().chain(&chol).any(|v| !v.is_finite()) {
+        if center.iter().any(|v| !v.is_finite()) {
             return Err(VNextError::InvalidInput(
                 "chart center / scale shape".into(),
             ));
         }
-        if (0..d).any(|i| !(chol[i * d + i] > 0.0)) {
-            return Err(VNextError::InvalidInput(
-                "chart scale diagonal must be > 0".into(),
-            ));
-        }
-        let mut l = chol;
-        for i in 0..d {
-            for j in i + 1..d {
-                l[i * d + j] = 0.0;
-            }
-        }
-        let log_det_l = (0..d).map(|i| l[i * d + i].ln()).sum();
+        let (scale, log_det_l) = ChartScaleRep::from_dense(chol, d)?;
         Ok(Self {
             center,
-            chol: l,
+            scale,
             log_det_l,
             radial,
         })
     }
 
-    /// Chart with a diagonal scale.
+    /// Chart with a diagonal scale (`O(D)` storage and operations, zero `D x D` allocation).
     ///
     /// # Errors
     /// As [`Self::new`].
@@ -383,11 +512,32 @@ impl BridgeChart {
         if scales.len() != d {
             return Err(VNextError::InvalidInput("chart scale length".into()));
         }
-        let mut l = vec![0.0; d * d];
-        for i in 0..d {
-            l[i * d + i] = scales[i];
+        if center.iter().any(|v| !v.is_finite()) {
+            return Err(VNextError::InvalidInput(
+                "chart center / scale shape".into(),
+            ));
         }
-        Self::new(center, l, radial)
+        let (scale, log_det_l) = ChartScaleRep::from_diag(scales)?;
+        Ok(Self {
+            center,
+            scale,
+            log_det_l,
+            radial,
+        })
+    }
+
+    fn from_scale_rep(
+        center: Vec<f64>,
+        scale: ChartScaleRep,
+        log_det_l: f64,
+        radial: Option<RadialF2>,
+    ) -> Self {
+        Self {
+            center,
+            scale,
+            log_det_l,
+            radial,
+        }
     }
 
     /// Dimension.
@@ -400,9 +550,17 @@ impl BridgeChart {
         &self.center
     }
 
-    /// Lower-triangular scale, row-major.
-    pub fn chol(&self) -> &[f64] {
-        &self.chol
+    /// `true` iff this chart uses the `O(D)` diagonal scale representation.
+    pub const fn is_diagonal(&self) -> bool {
+        matches!(self.scale, ChartScaleRep::Diag { .. })
+    }
+
+    /// Lower-triangular scale, row-major (borrows for dense charts, materializes for diagonal).
+    pub fn chol(&self) -> Cow<'_, [f64]> {
+        match &self.scale {
+            ChartScaleRep::Dense(l) => Cow::Borrowed(l),
+            ChartScaleRep::Diag { .. } => Cow::Owned(self.scale.to_dense(self.dim())),
+        }
     }
 
     /// Optional radial tail map.
@@ -423,10 +581,10 @@ impl BridgeChart {
         match &self.radial {
             Some(rf) => with_scratch(&SCRATCH_A, d, |u| {
                 rf.forward_into(z, u);
-                linalg::mul_lower_into(&self.chol, d, u, out);
+                self.scale.mul_lower_into(d, u, out);
             }),
             None => {
-                linalg::mul_lower_into(&self.chol, d, z, out);
+                self.scale.mul_lower_into(d, z, out);
             }
         }
         for (o, &c) in out.iter_mut().zip(&self.center) {
@@ -447,9 +605,86 @@ impl BridgeChart {
         for ((o, &xi), &ci) in out.iter_mut().zip(x).zip(&self.center) {
             *o = xi - ci;
         }
-        linalg::solve_lower(&self.chol, d, out);
+        self.scale.solve_lower_in_place(d, out);
         if let Some(rf) = &self.radial {
             rf.inverse_in_place(out);
+        }
+    }
+
+    /// Compute `u_out = L^{-1}(x - center)` and return `(log q(x), radial_scale)` where
+    /// `z = radial_scale * u_out`. Deferring the `radial_scale` multiplication skips an `O(D)`
+    /// vector pass for every chart pruned in Pass 2 of [`MultiChartResidualBridge::log_q_grad_accum`].
+    fn whiten_and_log_q_into(&self, x: &[f64], u_out: &mut [f64]) -> (f64, f64) {
+        let d = self.dim();
+        let rho_sq = match &self.scale {
+            ChartScaleRep::Diag { inv_scale, .. } => {
+                let mut sq = 0.0;
+                for (((o, &xi), &ci), &inv) in
+                    u_out.iter_mut().zip(x).zip(&self.center).zip(inv_scale)
+                {
+                    let v = (xi - ci) * inv;
+                    *o = v;
+                    sq += v * v;
+                }
+                sq
+            }
+            ChartScaleRep::Dense(_) => {
+                for ((o, &xi), &ci) in u_out.iter_mut().zip(x).zip(&self.center) {
+                    *o = xi - ci;
+                }
+                self.scale.solve_lower_in_place(d, u_out);
+                dot(u_out, u_out)
+            }
+        };
+        let (r_sq, lad, radial_scale) = match &self.radial {
+            Some(rf) if !rf.is_identity() && rho_sq > rf.radius_r * rf.radius_r => {
+                let rho = rho_sq.sqrt();
+                let (r, lad) = rf.inverse_radius_and_log_abs_det(rho, d);
+                (r * r, lad, r / rho)
+            }
+            _ => (rho_sq, 0.0, 1.0),
+        };
+        let lq = -0.5 * r_sq - HALF_LN_2PI * d as f64 - lad - self.log_det_l;
+        (lq, radial_scale)
+    }
+
+    /// Accumulate `coeff * grad_x log q(x)` into `acc` given already-computed
+    /// `u = L^{-1}(x - center)` and `radial_scale` (`z = radial_scale * u`) from Pass 1.
+    fn add_scaled_grad_from_whitened(
+        &self,
+        u: &mut [f64],
+        radial_scale: f64,
+        coeff: f64,
+        acc: &mut [f64],
+        tmp: &mut [f64],
+    ) {
+        let d = self.dim();
+        if self.radial.is_none()
+            && let ChartScaleRep::Diag { inv_scale, .. } = &self.scale
+        {
+            for ((o, &ui), &inv) in acc.iter_mut().zip(u.iter()).zip(inv_scale) {
+                *o += coeff * (-ui * inv);
+            }
+            return;
+        }
+        if radial_scale != 1.0 {
+            for v in u.iter_mut() {
+                *v *= radial_scale;
+            }
+        }
+        match &self.radial {
+            Some(rf) => {
+                let _ = rf.log_q_grad_terms_into(u, tmp);
+            }
+            None => {
+                for (g, &zi) in tmp.iter_mut().zip(u.iter()) {
+                    *g = -zi;
+                }
+            }
+        }
+        self.scale.solve_upper_t_in_place(d, tmp);
+        for (o, &gi) in acc.iter_mut().zip(tmp.iter()) {
+            *o += coeff * gi;
         }
     }
 
@@ -462,7 +697,7 @@ impl BridgeChart {
 
     /// `out = J_T(z)^T g` with zero heap allocations.
     fn jac_t_vec_into(&self, z: &[f64], g: &[f64], out: &mut [f64]) {
-        linalg::mul_lower_t_into(&self.chol, self.dim(), g, out);
+        self.scale.mul_lower_t_into(self.dim(), g, out);
         if let Some(rf) = &self.radial {
             rf.jac_t_vec_in_place(z, out);
         }
@@ -471,11 +706,32 @@ impl BridgeChart {
     /// `log q(x)` of the chart density `q = T_# N(0, I)`.
     pub fn log_q(&self, x: &[f64]) -> f64 {
         let d = self.dim();
-        with_scratch(&SCRATCH_A, d, |z| {
-            self.inverse_into(x, z);
-            let lad = self.radial.map_or(0.0, |rf| rf.log_abs_det(z));
-            -0.5 * dot(z, z) - HALF_LN_2PI * d as f64 - lad - self.log_det_l
-        })
+        let rho_sq = match &self.scale {
+            ChartScaleRep::Diag { inv_scale, .. } => x
+                .iter()
+                .zip(&self.center)
+                .zip(inv_scale)
+                .map(|((&xi, &ci), &inv)| {
+                    let v = (xi - ci) * inv;
+                    v * v
+                })
+                .sum(),
+            ChartScaleRep::Dense { .. } => with_scratch(&SCRATCH_A, d, |u| {
+                for ((o, &xi), &ci) in u.iter_mut().zip(x).zip(&self.center) {
+                    *o = xi - ci;
+                }
+                self.scale.solve_lower_in_place(d, u);
+                dot(u, u)
+            }),
+        };
+        let (r_sq, lad) = match &self.radial {
+            Some(rf) if !rf.is_identity() && rho_sq > rf.radius_r * rf.radius_r => {
+                let (r, lad) = rf.inverse_radius_and_log_abs_det(rho_sq.sqrt(), d);
+                (r * r, lad)
+            }
+            _ => (rho_sq, 0.0),
+        };
+        -0.5 * r_sq - HALF_LN_2PI * d as f64 - lad - self.log_det_l
     }
 
     /// `(log q(x), grad_x log q(x))`.
@@ -488,19 +744,25 @@ impl BridgeChart {
     /// Compute `log q(x)` and write `grad_x log q(x)` into `grad` with zero heap allocations.
     fn log_q_grad_into(&self, x: &[f64], grad: &mut [f64]) -> f64 {
         let d = self.dim();
-        with_scratch(&SCRATCH_A, d, |z| {
-            self.inverse_into(x, z);
-            let lad = match &self.radial {
-                Some(rf) => rf.log_q_grad_terms_into(z, grad),
+        with_scratch(&SCRATCH_A, d, |u| {
+            let (lq, radial_scale) = self.whiten_and_log_q_into(x, u);
+            if radial_scale != 1.0 {
+                for v in u.iter_mut() {
+                    *v *= radial_scale;
+                }
+            }
+            match &self.radial {
+                Some(rf) => {
+                    let _ = rf.log_q_grad_terms_into(u, grad);
+                }
                 None => {
-                    for (g, &zi) in grad.iter_mut().zip(z.iter()) {
+                    for (g, &zi) in grad.iter_mut().zip(u.iter()) {
                         *g = -zi;
                     }
-                    0.0
                 }
-            };
-            linalg::solve_upper_t(&self.chol, d, grad);
-            -0.5 * dot(z, z) - HALF_LN_2PI * d as f64 - lad - self.log_det_l
+            }
+            self.scale.solve_upper_t_in_place(d, grad);
+            lq
         })
     }
 }
@@ -540,9 +802,11 @@ pub enum ChartScale {
 /// geometry + provenance so `b.laplace` is never conflated with `b.q`.
 struct ModeChartSpec {
     chart_mean: Vec<f64>,
-    chart_chol: Vec<f64>,
+    chart_scale: ChartScaleRep,
+    chart_log_det: f64,
     student_mean: Vec<f64>,
-    student_chol: Vec<f64>,
+    student_scale_rep: ChartScaleRep,
+    student_same_as_chart: bool,
     student_scale: ChartScale,
 }
 
@@ -565,6 +829,8 @@ pub struct StudentTComponent {
     pub nu: f64,
     /// Precomputed `lgamma((nu+d)/2) - lgamma(nu/2) - (d/2) ln(nu pi) - sum_i ln L_ii`.
     norm_const: f64,
+    /// Optional `O(D)` diagonal fast-path `(scale, inv_scale)` when `chol` is strictly diagonal.
+    diag: Option<(Vec<f64>, Vec<f64>)>,
 }
 
 impl StudentTComponent {
@@ -595,6 +861,12 @@ impl StudentTComponent {
                 l[i * d + j] = 0.0;
             }
         }
+        let is_diag = (1..d).all(|i| l[i * d..i * d + i].iter().all(|&v| v == 0.0));
+        let diag = is_diag.then(|| {
+            let scale: Vec<f64> = (0..d).map(|i| l[i * d + i]).collect();
+            let inv_scale: Vec<f64> = scale.iter().map(|&s| 1.0 / s).collect();
+            (scale, inv_scale)
+        });
         let log_det_l: f64 = (0..d).map(|i| l[i * d + i].ln()).sum();
         let d_f = d as f64;
         let norm_const = lgamma(0.5 * (nu + d_f))
@@ -606,6 +878,7 @@ impl StudentTComponent {
             chol: l,
             nu,
             norm_const,
+            diag,
         })
     }
 
@@ -639,6 +912,18 @@ impl StudentTComponent {
     /// Log density `log t_nu(x; center, L L^T)`.
     pub fn log_density(&self, x: &[f64]) -> f64 {
         let d = self.center.len();
+        if let Some((_, inv_scale)) = &self.diag {
+            let r2: f64 = x
+                .iter()
+                .zip(&self.center)
+                .zip(inv_scale)
+                .map(|((&xi, &ci), &inv)| {
+                    let u = (xi - ci) * inv;
+                    u * u
+                })
+                .sum();
+            return self.norm_const - 0.5 * (self.nu + d as f64) * (r2 / self.nu).ln_1p();
+        }
         with_scratch(&SCRATCH_A, d, |u| {
             for ((ui, &xi), &ci) in u.iter_mut().zip(x).zip(&self.center) {
                 *ui = xi - ci;
@@ -649,20 +934,43 @@ impl StudentTComponent {
         })
     }
 
+    /// Compute whitened residual `u_out = L^{-1} (x - center)` and return `(log t_nu(x), r^2)`.
+    fn whiten_and_log_density_into(&self, x: &[f64], u_out: &mut [f64]) -> (f64, f64) {
+        let d = self.center.len();
+        if let Some((_, inv_scale)) = &self.diag {
+            let mut r2 = 0.0;
+            for (((ui, &xi), &ci), &inv) in u_out.iter_mut().zip(x).zip(&self.center).zip(inv_scale)
+            {
+                let v = (xi - ci) * inv;
+                *ui = v;
+                r2 += v * v;
+            }
+            let lp = self.norm_const - 0.5 * (self.nu + d as f64) * (r2 / self.nu).ln_1p();
+            return (lp, r2);
+        }
+        for ((ui, &xi), &ci) in u_out.iter_mut().zip(x).zip(&self.center) {
+            *ui = xi - ci;
+        }
+        linalg::solve_lower(&self.chol, d, u_out);
+        let r2 = dot(u_out, u_out);
+        let lp = self.norm_const - 0.5 * (self.nu + d as f64) * (r2 / self.nu).ln_1p();
+        (lp, r2)
+    }
+
     /// Log density and gradient into `grad` with zero heap allocations.
     fn log_density_grad_into(&self, x: &[f64], grad: &mut [f64]) -> f64 {
         let d = self.center.len();
-        for ((ui, &xi), &ci) in grad.iter_mut().zip(x).zip(&self.center) {
-            *ui = xi - ci;
-        }
-        linalg::solve_lower(&self.chol, d, grad);
-        let r2 = dot(grad, grad);
-        let d_f = d as f64;
-        let lp = self.norm_const - 0.5 * (self.nu + d_f) * (r2 / self.nu).ln_1p();
-        let factor = -(self.nu + d_f) / (self.nu + r2);
-        linalg::solve_upper_t(&self.chol, d, grad);
-        for v in grad.iter_mut() {
-            *v *= factor;
+        let (lp, r2) = self.whiten_and_log_density_into(x, grad);
+        let factor = -(self.nu + d as f64) / (self.nu + r2);
+        if let Some((_, inv_scale)) = &self.diag {
+            for (v, &inv) in grad.iter_mut().zip(inv_scale) {
+                *v *= inv * factor;
+            }
+        } else {
+            linalg::solve_upper_t(&self.chol, d, grad);
+            for v in grad.iter_mut() {
+                *v *= factor;
+            }
         }
         lp
     }
@@ -692,9 +1000,16 @@ impl StudentTComponent {
             let lp = self.norm_const - 0.5 * (self.nu + d as f64) * (r2 / self.nu).ln_1p();
             let inv_sqrt_w = w.sqrt().recip();
             let mut x = vec![0.0_f64; d];
-            linalg::mul_lower_into(&self.chol, d, z, &mut x);
-            for (xi, &c) in x.iter_mut().zip(&self.center) {
-                *xi = c + *xi * inv_sqrt_w;
+            if let Some((scale, _)) = &self.diag {
+                for (((xi, &s), &zi), &c) in x.iter_mut().zip(scale).zip(z.iter()).zip(&self.center)
+                {
+                    *xi = c + s * zi * inv_sqrt_w;
+                }
+            } else {
+                linalg::mul_lower_into(&self.chol, d, z, &mut x);
+                for (xi, &c) in x.iter_mut().zip(&self.center) {
+                    *xi = c + *xi * inv_sqrt_w;
+                }
             }
             (x, lp)
         })
@@ -778,25 +1093,45 @@ impl StudentTMixture {
         let k = self.components.len();
         let d = x.len();
         let mut grad = vec![0.0_f64; d];
-        let lse = with_scratch(&SCRATCH_B, k, |terms| {
-            with_scratch(&SCRATCH_C, k * d, |grads| {
+        let lse = with_scratch(&SCRATCH_B, 2 * k, |terms_and_r2| {
+            let (terms, r2s) = terms_and_r2.split_at_mut(k);
+            with_scratch(&SCRATCH_C, k * d, |us| {
                 for (j, (c, &lw)) in self.components.iter().zip(&self.log_w).enumerate() {
-                    let lp = c.log_density_grad_into(x, &mut grads[j * d..(j + 1) * d]);
+                    let (lp, r2) = c.whiten_and_log_density_into(x, &mut us[j * d..(j + 1) * d]);
                     terms[j] = lw + lp;
+                    r2s[j] = r2;
                 }
                 let lse = logsumexp(terms);
                 if !lse.is_finite() {
                     return f64::NEG_INFINITY;
                 }
-                for (j, &term) in terms.iter().enumerate() {
-                    let resp = (term - lse).exp();
-                    if resp > 0.0 {
-                        let g = &grads[j * d..(j + 1) * d];
-                        for (out, &gi) in grad.iter_mut().zip(g) {
-                            *out += resp * gi;
+                with_scratch(&SCRATCH_D, d, |g_tmp| {
+                    let d_f = d as f64;
+                    for (j, (&term, &r2)) in terms.iter().zip(r2s.iter()).enumerate() {
+                        let diff = term - lse;
+                        if diff <= LOG_RESP_PRUNE_THRESHOLD {
+                            continue;
+                        }
+                        let resp = diff.exp();
+                        if resp > 0.0 {
+                            let c = &self.components[j];
+                            let factor = resp * (-(c.nu + d_f) / (c.nu + r2));
+                            let uj = &us[j * d..(j + 1) * d];
+                            if let Some((_, inv_scale)) = &c.diag {
+                                for ((out, &u_val), &inv) in grad.iter_mut().zip(uj).zip(inv_scale)
+                                {
+                                    *out += factor * u_val * inv;
+                                }
+                            } else {
+                                g_tmp.copy_from_slice(uj);
+                                linalg::solve_upper_t(&c.chol, d, g_tmp);
+                                for (out, &gi) in grad.iter_mut().zip(g_tmp.iter()) {
+                                    *out += factor * gi;
+                                }
+                            }
                         }
                     }
-                }
+                });
                 lse
             })
         });
@@ -1004,7 +1339,8 @@ pub struct BridgeRun {
     pub states: Vec<BridgeState>,
 }
 
-/// Cached beta-independent evaluation recorded during a `ChartLatentTarget` gradient call.
+/// Cached beta-independent evaluation recorded during a within-chart gradient call.
+#[derive(Clone)]
 struct ResidualEntry {
     z: Vec<f64>,
     x: Vec<f64>,
@@ -1014,36 +1350,133 @@ struct ResidualEntry {
     grad_r: Vec<f64>,
 }
 
+impl ResidualEntry {
+    fn new(d: usize) -> Self {
+        Self {
+            z: vec![0.0; d],
+            x: vec![0.0; d],
+            target_lp: f64::NAN,
+            log_q: f64::NAN,
+            residual: f64::NEG_INFINITY,
+            grad_r: vec![0.0; d],
+        }
+    }
+}
+
+/// Zero-allocation reusable scratch + per-step slot pool for [`MultiChartResidualBridge::within_chart_cached`].
+struct WithinChartCache {
+    d: usize,
+    x_buf: Vec<f64>,
+    gx_buf: Vec<f64>,
+    gz_buf: Vec<f64>,
+    entries: Vec<ResidualEntry>,
+    len: usize,
+    best: ResidualEntry,
+    has_best: bool,
+}
+
+impl WithinChartCache {
+    fn new(d: usize) -> Self {
+        Self {
+            d,
+            x_buf: vec![0.0; d],
+            gx_buf: vec![0.0; d],
+            gz_buf: vec![0.0; d],
+            entries: Vec::new(),
+            len: 0,
+            best: ResidualEntry::new(d),
+            has_best: false,
+        }
+    }
+
+    fn reset_transition(&mut self) {
+        self.len = 0;
+        self.has_best = false;
+    }
+
+    fn clear_step(&mut self) {
+        self.len = 0;
+    }
+
+    fn record_current(&mut self, z: &[f64], target_lp: f64, log_q: f64, residual: f64) {
+        if self.len == self.entries.len() {
+            self.entries.push(ResidualEntry::new(self.d));
+        }
+        let slot = &mut self.entries[self.len];
+        slot.z.copy_from_slice(z);
+        slot.x.copy_from_slice(&self.x_buf);
+        slot.target_lp = target_lp;
+        slot.log_q = log_q;
+        slot.residual = residual;
+        slot.grad_r.copy_from_slice(&self.gz_buf);
+        self.len += 1;
+    }
+
+    fn promote_match_to_best(&mut self, target_z: &[f64]) {
+        if let Some(pos) = self.entries[..self.len]
+            .iter()
+            .rposition(|e| e.z.as_slice() == target_z)
+        {
+            std::mem::swap(&mut self.best, &mut self.entries[pos]);
+            self.has_best = true;
+        } else {
+            self.has_best = false;
+        }
+    }
+}
+
 /// Internal replica state with bit-identical lazy cache for `(x, lp, log_q, residual, grad_r)`.
+/// Reuses `x` and `grad_r` buffers across rounds to avoid per-round heap allocations.
 /// Public [`BridgeState`] stays `{ chart, z }` so external callers keep exact compatibility.
 #[derive(Clone)]
 struct CachedState {
     state: BridgeState,
-    x: Option<Vec<f64>>,
+    x: Vec<f64>,
+    has_x: bool,
     target_lp: Option<f64>,
     log_q: Option<f64>,
     residual: Option<f64>,
-    grad_r: Option<Vec<f64>>,
+    grad_r: Vec<f64>,
+    has_grad_r: bool,
 }
 
 impl CachedState {
     fn from_state(state: BridgeState) -> Self {
+        let d = state.z.len();
         Self {
             state,
-            x: None,
+            x: vec![0.0; d],
+            has_x: false,
             target_lp: None,
             log_q: None,
             residual: None,
-            grad_r: None,
+            grad_r: vec![0.0; d],
+            has_grad_r: false,
+        }
+    }
+
+    fn copy_from_cached(&mut self, other: &Self) {
+        self.state.chart = other.state.chart;
+        self.state.z.copy_from_slice(&other.state.z);
+        self.has_x = other.has_x;
+        if other.has_x {
+            self.x.copy_from_slice(&other.x);
+        }
+        self.target_lp = other.target_lp;
+        self.log_q = other.log_q;
+        self.residual = other.residual;
+        self.has_grad_r = other.has_grad_r;
+        if other.has_grad_r {
+            self.grad_r.copy_from_slice(&other.grad_r);
         }
     }
 
     fn clear_cache(&mut self) {
-        self.x = None;
+        self.has_x = false;
         self.target_lp = None;
         self.log_q = None;
         self.residual = None;
-        self.grad_r = None;
+        self.has_grad_r = false;
     }
 }
 
@@ -1052,7 +1485,6 @@ pub struct ChartLatentTarget<'b, 't> {
     bridge: &'b MultiChartResidualBridge<'t>,
     chart: usize,
     beta: f64,
-    cache: Option<&'b Mutex<Vec<ResidualEntry>>>,
 }
 
 impl core::fmt::Debug for ChartLatentTarget<'_, '_> {
@@ -1093,26 +1525,14 @@ impl Target for ChartLatentTarget<'_, '_> {
         }
         let chart = &self.bridge.charts[self.chart];
         let x = chart.forward(z);
-        let (target_lp, log_q, r, gx) = self.bridge.residual_grad_parts(&x);
+        let (_, _, r, gx) = self.bridge.residual_grad_parts(&x);
         if !r.is_finite() || gx.iter().any(|g| !g.is_finite()) {
             grad.fill(0.0);
             return f64::NEG_INFINITY;
         }
-        let gz = chart.jac_t_vec(z, &gx);
-        if let Some(cache) = self.cache
-            && let Ok(mut guard) = cache.lock()
-        {
-            guard.push(ResidualEntry {
-                z: z.to_vec(),
-                x,
-                target_lp,
-                log_q,
-                residual: r,
-                grad_r: gz.clone(),
-            });
-        }
-        for ((g, v), gr) in grad.iter_mut().zip(z).zip(gz) {
-            *g = -v + self.beta * gr;
+        chart.jac_t_vec_into(z, &gx, grad);
+        for (g, &v) in grad.iter_mut().zip(z) {
+            *g = -v + self.beta * *g;
         }
         base + self.beta * r
     }
@@ -1248,30 +1668,26 @@ impl<'t> MultiChartResidualBridge<'t> {
             .collect();
         let w_modes = crate::num::normalize_log_weights(&elbos);
 
-        // Reuse saved local Cholesky factors from `scout.rs` when valid; else diagonal.
-        let mode_chols_and_scales: Vec<(Vec<f64>, ChartScale)> = valid
-            .iter()
-            .map(|b| {
-                let has_laplace = u32::from(b.local_chol.is_some());
-                let factor_valid = u32::from(b.local_chol.as_ref().is_some_and(|l| {
-                    l.len() == d * d
-                        && l.iter().all(|v| v.is_finite())
-                        && (0..d).all(|i| l[i * d + i] > 0.0)
-                }));
-                if tail_geometry_is_laplace(has_laplace, factor_valid) == 1 {
-                    (
-                        b.local_chol.as_ref().expect("checked").clone(),
-                        ChartScale::LaplacePrecision,
-                    )
-                } else {
-                    let mut l = vec![0.0_f64; d * d];
-                    for i in 0..d {
-                        l[i * d + i] = b.diag_scale[i].max(1e-9);
-                    }
-                    (l, ChartScale::StudentScale)
-                }
-            })
-            .collect();
+        // Reuse saved local Cholesky factors from `scout.rs` when valid; else `O(D)` diagonal.
+        let mut mode_reps_and_scales: Vec<(ChartScaleRep, f64, ChartScale)> =
+            Vec::with_capacity(valid.len());
+        for b in &valid {
+            let has_laplace = u32::from(b.local_chol.is_some());
+            let factor_valid = u32::from(b.local_chol.as_ref().is_some_and(|l| {
+                l.len() == d * d
+                    && l.iter().all(|v| v.is_finite())
+                    && (0..d).all(|i| l[i * d + i] > 0.0)
+            }));
+            if tail_geometry_is_laplace(has_laplace, factor_valid) == 1 {
+                let (rep, log_det) =
+                    ChartScaleRep::from_dense(b.local_chol.as_ref().expect("checked").clone(), d)?;
+                mode_reps_and_scales.push((rep, log_det, ChartScale::LaplacePrecision));
+            } else {
+                let scales: Vec<f64> = b.diag_scale.iter().map(|&s| s.max(1e-9)).collect();
+                let (rep, log_det) = ChartScaleRep::from_diag(&scales)?;
+                mode_reps_and_scales.push((rep, log_det, ChartScale::StudentScale));
+            }
+        }
 
         // Weighted mixture mean & total covariance across discovered basins.
         let mut mean = vec![0.0_f64; d];
@@ -1281,17 +1697,38 @@ impl<'t> MultiChartResidualBridge<'t> {
             }
         }
         let mut cov = vec![0.0_f64; d * d];
-        for ((b, (l, _)), &w) in valid.iter().zip(&mode_chols_and_scales).zip(&w_modes) {
-            for i in 0..d {
-                let di = b.mode[i] - mean[i];
-                for j in 0..d {
-                    let dj = b.mode[j] - mean[j];
-                    let mut c_ij = 0.0_f64;
-                    let k_end = i.min(j);
-                    for k in 0..=k_end {
-                        c_ij += l[i * d + k] * l[j * d + k];
+        for ((b, (rep, _, _)), &w) in valid.iter().zip(&mode_reps_and_scales).zip(&w_modes) {
+            match rep {
+                ChartScaleRep::Diag { scale, .. } => {
+                    for i in 0..d {
+                        let di = b.mode[i] - mean[i];
+                        cov[i * d + i] += w * (scale[i] * scale[i] + di * di);
+                        for j in 0..i {
+                            let dj = b.mode[j] - mean[j];
+                            let v = w * di * dj;
+                            cov[i * d + j] += v;
+                            cov[j * d + i] += v;
+                        }
                     }
-                    cov[i * d + j] += w * (c_ij + di * dj);
+                }
+                ChartScaleRep::Dense(l) => {
+                    for i in 0..d {
+                        let di = b.mode[i] - mean[i];
+                        let row_i = &l[i * d..i * d + d];
+                        for j in 0..=i {
+                            let dj = b.mode[j] - mean[j];
+                            let row_j = &l[j * d..j * d + d];
+                            let mut c_ij = 0.0_f64;
+                            for k in 0..=j {
+                                c_ij += row_i[k] * row_j[k];
+                            }
+                            let v = w * (c_ij + di * dj);
+                            cov[i * d + j] += v;
+                            if j != i {
+                                cov[j * d + i] += v;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1305,12 +1742,14 @@ impl<'t> MultiChartResidualBridge<'t> {
 
         let mode_specs: Vec<ModeChartSpec> = valid
             .iter()
-            .zip(mode_chols_and_scales)
-            .map(|(b, (l, scale))| ModeChartSpec {
+            .zip(mode_reps_and_scales)
+            .map(|(b, (rep, log_det, scale))| ModeChartSpec {
                 chart_mean: b.mode.clone(),
-                chart_chol: l.clone(),
+                chart_scale: rep.clone(),
+                chart_log_det: log_det,
                 student_mean: b.mode.clone(),
-                student_chol: l,
+                student_scale_rep: rep,
+                student_same_as_chart: true,
                 student_scale: scale,
             })
             .collect();
@@ -1345,38 +1784,40 @@ impl<'t> MultiChartResidualBridge<'t> {
             cov[i * d + i] += 1e-9;
         }
         linalg::cholesky(&mut cov, d)?;
-        let mode_specs: Vec<ModeChartSpec> = reference
-            .basins
-            .iter()
-            .map(|b| {
-                let has_laplace = u32::from(b.laplace.is_some());
-                let factor_valid = u32::from(b.laplace.as_ref().is_some_and(|lap| {
-                    lap.mean.len() == d
-                        && lap.mean.iter().all(|v| v.is_finite())
-                        && lap.chol.len() == d * d
-                        && lap.chol.iter().all(|v| v.is_finite())
-                        && (0..d).all(|i| lap.chol[i * d + i] > 0.0)
-                }));
-                let (student_mean, student_chol, student_scale) =
-                    if tail_geometry_is_laplace(has_laplace, factor_valid) == 1 {
-                        let lap = b.laplace.as_ref().expect("checked");
-                        (
-                            lap.mean.clone(),
-                            lap.chol.clone(),
-                            ChartScale::LaplacePrecision,
-                        )
-                    } else {
-                        (b.q.mean.clone(), b.q.chol.clone(), ChartScale::StudentScale)
-                    };
-                ModeChartSpec {
-                    chart_mean: b.q.mean.clone(),
-                    chart_chol: b.q.chol.clone(),
-                    student_mean,
-                    student_chol,
-                    student_scale,
-                }
-            })
-            .collect();
+        let mut mode_specs = Vec::with_capacity(reference.basins.len());
+        for b in &reference.basins {
+            let (chart_scale, chart_log_det) = ChartScaleRep::from_dense(b.q.chol.clone(), d)?;
+            let has_laplace = u32::from(b.laplace.is_some());
+            let factor_valid = u32::from(b.laplace.as_ref().is_some_and(|lap| {
+                lap.mean.len() == d
+                    && lap.mean.iter().all(|v| v.is_finite())
+                    && lap.chol.len() == d * d
+                    && lap.chol.iter().all(|v| v.is_finite())
+                    && (0..d).all(|i| lap.chol[i * d + i] > 0.0)
+            }));
+            let (student_mean, student_scale_rep, student_same_as_chart, student_scale) =
+                if tail_geometry_is_laplace(has_laplace, factor_valid) == 1 {
+                    let lap = b.laplace.as_ref().expect("checked");
+                    let (rep, _) = ChartScaleRep::from_dense(lap.chol.clone(), d)?;
+                    (lap.mean.clone(), rep, false, ChartScale::LaplacePrecision)
+                } else {
+                    (
+                        b.q.mean.clone(),
+                        chart_scale.clone(),
+                        true,
+                        ChartScale::StudentScale,
+                    )
+                };
+            mode_specs.push(ModeChartSpec {
+                chart_mean: b.q.mean.clone(),
+                chart_scale,
+                chart_log_det,
+                student_mean,
+                student_scale_rep,
+                student_same_as_chart,
+                student_scale,
+            });
+        }
         Self::build_with_tail_refit(target, mean, cov, &mode_specs, &w_modes, cfg)
     }
 
@@ -1399,24 +1840,39 @@ impl<'t> MultiChartResidualBridge<'t> {
         let mut chart_nu: Vec<Option<f64>> = vec![None];
         let mut any_heavy = false;
         let mut mode_nus: Vec<f64> = Vec::with_capacity(mode_specs.len());
+        let mut z = vec![0.0_f64; d];
+        let mut x = vec![0.0_f64; d];
+        let mut u = vec![0.0_f64; d];
+        let const_log_q_base = -HALF_LN_2PI * d as f64;
 
         for (k, spec) in mode_specs.iter().enumerate() {
-            let plain = BridgeChart::new(spec.chart_mean.clone(), spec.chart_chol.clone(), None)?;
+            let plain = BridgeChart::from_scale_rep(
+                spec.chart_mean.clone(),
+                spec.chart_scale.clone(),
+                spec.chart_log_det,
+                None,
+            );
             let mut rng =
                 sampling::stream(cfg.seed, PhaseDomain::Pilot, k as u64, StreamTag::Fit, 0);
             let mut lw = Vec::with_capacity(cfg.psis_draws);
             let mut r2s = Vec::with_capacity(cfg.psis_draws);
+            let log_q_const = const_log_q_base - plain.log_det_l;
             for _ in 0..cfg.psis_draws {
-                let z = sampling::std_normal_vec(&mut rng, d);
-                let x = plain.forward(&z);
-                lw.push(target.log_density(&x) - plain.log_q(&x));
-                let mut u: Vec<f64> = x
-                    .iter()
-                    .zip(&spec.student_mean)
-                    .map(|(a, b)| a - b)
-                    .collect();
-                linalg::solve_lower(&spec.student_chol, d, &mut u);
-                r2s.push(dot(&u, &u));
+                rng.fill_normal_f64(&mut z);
+                let z_sq = dot(&z, &z);
+                plain.forward_into(&z, &mut x);
+                // `plain` is affine (`radial = None`), so `plain.inverse(&x) == z` identically.
+                let plain_log_q = -0.5 * z_sq + log_q_const;
+                lw.push(target.log_density(&x) - plain_log_q);
+                if spec.student_same_as_chart {
+                    r2s.push(z_sq);
+                } else {
+                    for ((ui, &xi), &mi) in u.iter_mut().zip(&x).zip(&spec.student_mean) {
+                        *ui = xi - mi;
+                    }
+                    spec.student_scale_rep.solve_lower_in_place(d, &mut u);
+                    r2s.push(dot(&u, &u));
+                }
             }
             let k_hat = numenomics_diag::psis::compute_hz_psis(
                 &lw,
@@ -1448,11 +1904,12 @@ impl<'t> MultiChartResidualBridge<'t> {
                 };
                 RadialF2::new(typical, rate)
             });
-            charts.push(BridgeChart::new(
+            charts.push(BridgeChart::from_scale_rep(
                 spec.chart_mean.clone(),
-                spec.chart_chol.clone(),
+                spec.chart_scale.clone(),
+                spec.chart_log_det,
                 radial,
-            )?);
+            ));
         }
 
         let floor = Self::defensive_floor(mode_specs.len());
@@ -1477,7 +1934,7 @@ impl<'t> MultiChartResidualBridge<'t> {
                     let nu_clamped = nu.clamp(0.5, 30.0);
                     if let Ok(mc) = StudentTComponent::from_scale(
                         spec.student_mean.clone(),
-                        spec.student_chol.clone(),
+                        spec.student_scale_rep.to_dense(d),
                         nu_clamped,
                         spec.student_scale,
                     ) {
@@ -1528,59 +1985,56 @@ impl<'t> MultiChartResidualBridge<'t> {
         (lq, g)
     }
 
-    /// Compute `log q(x)` and write `grad log q(x)` into `g` with zero heap allocations.
-    fn log_q_grad_into(&self, x: &[f64], g: &mut [f64]) -> f64 {
+    /// Two-pass zero-allocation mixture log density + scaled gradient accumulation:
+    /// Pass 1 computes whitened `u_j = L_j^{-1}(x - c_j)` and log-weights `l_j`, then `lq = logsumexp`;
+    /// Pass 2 evaluates radial scaling and `solve_upper_t` ONLY for charts with `l_j - lq > -45.0`
+    /// (`DiagonalChartAndRqmc.lean`: `responsibility_pruning_log_threshold_bound`).
+    fn log_q_grad_accum(&self, x: &[f64], g: &mut [f64], sign: f64) -> f64 {
         let k = self.charts.len();
         let d = self.dim();
-        g.fill(0.0);
-        with_scratch(&SCRATCH_B, k, |terms| {
-            with_scratch(&SCRATCH_C, k * d, |grads| {
+        with_scratch(&SCRATCH_B, 2 * k, |terms_and_scales| {
+            let (terms, rad_scales) = terms_and_scales.split_at_mut(k);
+            with_scratch(&SCRATCH_C, k * d, |us| {
                 for (j, (c, &lw)) in self.charts.iter().zip(&self.log_w).enumerate() {
-                    let l = c.log_q_grad_into(x, &mut grads[j * d..(j + 1) * d]);
+                    let (l, rs) = c.whiten_and_log_q_into(x, &mut us[j * d..(j + 1) * d]);
                     terms[j] = lw + l;
+                    rad_scales[j] = rs;
                 }
                 let lq = logsumexp(terms);
                 if lq.is_finite() {
-                    for (j, &l) in terms.iter().enumerate() {
-                        let r = (l - lq).exp();
-                        if r > 0.0 {
-                            let gk = &grads[j * d..(j + 1) * d];
-                            for (o, &v) in g.iter_mut().zip(gk) {
-                                *o += r * v;
+                    with_scratch(&SCRATCH_D, d, |g_tmp| {
+                        for (j, (&l, &rs)) in terms.iter().zip(rad_scales.iter()).enumerate() {
+                            let diff = l - lq;
+                            if diff <= LOG_RESP_PRUNE_THRESHOLD {
+                                continue;
+                            }
+                            let r = diff.exp();
+                            if r > 0.0 {
+                                self.charts[j].add_scaled_grad_from_whitened(
+                                    &mut us[j * d..(j + 1) * d],
+                                    rs,
+                                    sign * r,
+                                    g,
+                                    g_tmp,
+                                );
                             }
                         }
-                    }
+                    });
                 }
                 lq
             })
         })
     }
 
+    /// Compute `log q(x)` and write `grad log q(x)` into `g` with zero heap allocations.
+    fn log_q_grad_into(&self, x: &[f64], g: &mut [f64]) -> f64 {
+        g.fill(0.0);
+        self.log_q_grad_accum(x, g, 1.0)
+    }
+
     /// Compute `log q(x)` and subtract `grad log q(x)` from `g` in place (zero heap allocations).
     fn log_q_grad_sub_from(&self, x: &[f64], g: &mut [f64]) -> f64 {
-        let k = self.charts.len();
-        let d = self.dim();
-        with_scratch(&SCRATCH_B, k, |terms| {
-            with_scratch(&SCRATCH_C, k * d, |grads| {
-                for (j, (c, &lw)) in self.charts.iter().zip(&self.log_w).enumerate() {
-                    let l = c.log_q_grad_into(x, &mut grads[j * d..(j + 1) * d]);
-                    terms[j] = lw + l;
-                }
-                let lq = logsumexp(terms);
-                if lq.is_finite() {
-                    for (j, &l) in terms.iter().enumerate() {
-                        let r = (l - lq).exp();
-                        if r > 0.0 {
-                            let gk = &grads[j * d..(j + 1) * d];
-                            for (o, &v) in g.iter_mut().zip(gk) {
-                                *o -= r * v;
-                            }
-                        }
-                    }
-                }
-                lq
-            })
-        })
+        self.log_q_grad_accum(x, g, -1.0)
     }
 
     /// Residual `R(x) = log pi(x) - log q(x)` (`-inf` outside the support).
@@ -1592,15 +2046,21 @@ impl<'t> MultiChartResidualBridge<'t> {
         lp - self.log_q(x)
     }
 
+    /// Zero-allocation `(target_lp, log_q, R(x))`, writing `grad R(x)` into `g`.
+    fn residual_grad_parts_into(&self, x: &[f64], g: &mut [f64]) -> (f64, f64, f64) {
+        let lp = self.target.log_density_grad(x, g);
+        if !lp.is_finite() {
+            return (lp, f64::NAN, f64::NEG_INFINITY);
+        }
+        let lq = self.log_q_grad_sub_from(x, g);
+        (lp, lq, lp - lq)
+    }
+
     /// `(target_lp, log_q, R(x), grad R(x))`.
     fn residual_grad_parts(&self, x: &[f64]) -> (f64, f64, f64, Vec<f64>) {
         let mut g = vec![0.0; x.len()];
-        let lp = self.target.log_density_grad(x, &mut g);
-        if !lp.is_finite() {
-            return (lp, f64::NAN, f64::NEG_INFINITY, g);
-        }
-        let lq = self.log_q_grad_sub_from(x, &mut g);
-        (lp, lq, lp - lq, g)
+        let (lp, lq, r) = self.residual_grad_parts_into(x, &mut g);
+        (lp, lq, r, g)
     }
 
     /// `(target_lp, log_q, R(x))` without gradient.
@@ -1699,6 +2159,7 @@ impl<'t> MultiChartResidualBridge<'t> {
         cs: &mut CachedState,
         beta: f64,
         rng: &mut Substream,
+        x_prop: &mut [f64],
     ) -> bool {
         let n = self.charts.len();
         if n < 2 {
@@ -1714,9 +2175,9 @@ impl<'t> MultiChartResidualBridge<'t> {
             let r = if let Some(rc) = cs.residual {
                 rc
             } else {
-                let x = self.charts[cs.state.chart].forward(&cs.state.z);
-                let (lp, lq, rc) = self.residual_parts(&x);
-                cs.x = Some(x);
+                self.charts[cs.state.chart].forward_into(&cs.state.z, &mut cs.x);
+                let (lp, lq, rc) = self.residual_parts(&cs.x);
+                cs.has_x = true;
                 cs.target_lp = Some(lp);
                 cs.log_q = Some(lq);
                 cs.residual = Some(rc);
@@ -1731,14 +2192,14 @@ impl<'t> MultiChartResidualBridge<'t> {
         let (prop, prop_cache) = if beta == 0.0 {
             (self.log_w[k], None)
         } else {
-            let x_p = self.charts[k].forward(&cs.state.z);
-            let (lp_p, lq_p, r_p) = self.residual_parts(&x_p);
+            self.charts[k].forward_into(&cs.state.z, x_prop);
+            let (lp_p, lq_p, r_p) = self.residual_parts(x_prop);
             let score = if r_p.is_finite() {
                 self.log_w[k] + beta * r_p
             } else {
                 f64::NEG_INFINITY
             };
-            (score, Some((x_p, lp_p, lq_p, r_p)))
+            (score, Some((lp_p, lq_p, r_p)))
         };
         let log_alpha = prop - cur;
         let accept = if cur == f64::NEG_INFINITY {
@@ -1748,9 +2209,10 @@ impl<'t> MultiChartResidualBridge<'t> {
         };
         if accept {
             cs.state.chart = k;
-            cs.grad_r = None;
-            if let Some((x_p, lp_p, lq_p, r_p)) = prop_cache {
-                cs.x = Some(x_p);
+            cs.has_grad_r = false;
+            if let Some((lp_p, lq_p, r_p)) = prop_cache {
+                cs.x.copy_from_slice(x_prop);
+                cs.has_x = true;
                 cs.target_lp = Some(lp_p);
                 cs.log_q = Some(lq_p);
                 cs.residual = Some(r_p);
@@ -1775,18 +2237,17 @@ impl<'t> MultiChartResidualBridge<'t> {
             return false;
         }
         // Ensure current `(x, target_lp, log_q)` are cached (0 evals when already warm).
-        if cs.x.is_none() || cs.target_lp.is_none() || cs.log_q.is_none() {
-            let x = self.charts[cs.state.chart].forward(&cs.state.z);
-            let (lp, lq, r) = self.residual_parts(&x);
-            cs.x = Some(x);
+        if !cs.has_x || cs.target_lp.is_none() || cs.log_q.is_none() {
+            self.charts[cs.state.chart].forward_into(&cs.state.z, &mut cs.x);
+            let (lp, lq, r) = self.residual_parts(&cs.x);
+            cs.has_x = true;
             cs.target_lp = Some(lp);
             cs.log_q = Some(lq);
             cs.residual = Some(r);
         }
-        let x_cur = cs.x.as_ref().expect("just cached");
         let lp_cur = cs.target_lp.expect("just cached");
         let lq_cur = cs.log_q.expect("just cached");
-        let lg_cur = imh.log_density(x_cur);
+        let lg_cur = imh.log_density(&cs.x);
 
         let (x_prop, lg_prop) = imh.sample_with_log_density(rng);
         if !lg_prop.is_finite() {
@@ -1834,15 +2295,14 @@ impl<'t> MultiChartResidualBridge<'t> {
             log_alpha >= 0.0 || rng.uniform_f64().ln() < log_alpha
         };
         if accept {
-            cs.state = BridgeState {
-                chart: j_prop,
-                z: z_prop,
-            };
-            cs.x = Some(x_prop);
+            cs.state.chart = j_prop;
+            cs.state.z.copy_from_slice(&z_prop);
+            cs.x.copy_from_slice(&x_prop);
+            cs.has_x = true;
             cs.target_lp = Some(lp_prop);
             cs.log_q = Some(lq_prop);
             cs.residual = Some(lp_prop - lq_prop);
-            cs.grad_r = None;
+            cs.has_grad_r = false;
         }
         accept
     }
@@ -1875,7 +2335,6 @@ impl<'t> MultiChartResidualBridge<'t> {
             bridge: self,
             chart: state.chart,
             beta,
-            cache: None,
         };
         // Fixed for the whole reversible transition, independent of z and p.
         let mut row = row.clone();
@@ -1895,10 +2354,11 @@ impl<'t> MultiChartResidualBridge<'t> {
         Ok((moved, n_steps))
     }
 
-    /// Cached, bit-identical within-chart `ROW-MHMC` transition: reconstructs the entry
+    /// Zero-allocation cached within-chart `ROW-MHMC` transition: reconstructs the entry
     /// `RowState` from `(residual, grad_r)` when available (saving 1 full gradient eval per
     /// replica per round, even across DEO temperature swaps) and updates the exact cache from
-    /// the trajectory endpoint.
+    /// the trajectory endpoint with zero `Mutex` locking and zero per-step heap allocations.
+    #[allow(clippy::too_many_arguments)]
     fn within_chart_cached(
         &self,
         cs: &mut CachedState,
@@ -1906,59 +2366,91 @@ impl<'t> MultiChartResidualBridge<'t> {
         row: &RowMhmcConfig,
         n_steps: usize,
         rng: &mut Substream,
+        row_ws: &mut RowWorkspace,
+        within_cache: &mut WithinChartCache,
+        rs: &mut RowState,
     ) -> Result<(usize, usize), VNextError> {
-        let cache = Mutex::new(Vec::new());
+        let chart_idx = cs.state.chart;
         let latent = ChartLatentTarget {
             bridge: self,
-            chart: cs.state.chart,
+            chart: chart_idx,
             beta,
-            cache: Some(&cache),
         };
         let mut row = row.clone();
-        if cs.state.chart == 0 && beta > 0.25 {
+        if chart_idx == 0 && beta > 0.25 {
             row.step_size *= self.defensive_step_scale;
         }
         let sampler = RowMhmcSampler::new(&latent, row, RowIntegrator::Leapfrog)?;
-        let mut rs = if beta > 0.0
-            && let (Some(r), Some(grad_r)) = (cs.residual, cs.grad_r.as_ref())
+        let chart = &self.charts[chart_idx];
+
+        within_cache.reset_transition();
+        let eval_latent = |z: &[f64], grad: &mut [f64], wc: &mut WithinChartCache| -> f64 {
+            let base = -0.5 * dot(z, z);
+            if beta == 0.0 {
+                for (g, &v) in grad.iter_mut().zip(z) {
+                    *g = -v;
+                }
+                return base;
+            }
+            chart.forward_into(z, &mut wc.x_buf);
+            let (target_lp, log_q, r) = self.residual_grad_parts_into(&wc.x_buf, &mut wc.gx_buf);
+            if !r.is_finite() || wc.gx_buf.iter().any(|g| !g.is_finite()) {
+                grad.fill(0.0);
+                return f64::NEG_INFINITY;
+            }
+            chart.jac_t_vec_into(z, &wc.gx_buf, &mut wc.gz_buf);
+            wc.record_current(z, target_lp, log_q, r);
+            for ((g, &v), &gr) in grad.iter_mut().zip(z).zip(&wc.gz_buf) {
+                *g = -v + beta * gr;
+            }
+            base + beta * r
+        };
+
+        rs.q.copy_from_slice(&cs.state.z);
+        if beta > 0.0
+            && cs.has_grad_r
+            && let Some(r) = cs.residual
             && r.is_finite()
-            && grad_r.iter().all(|g| g.is_finite())
+            && cs.grad_r.iter().all(|g| g.is_finite())
         {
             let base = -0.5 * dot(&cs.state.z, &cs.state.z);
-            let grad: Vec<f64> = cs
-                .state
-                .z
-                .iter()
-                .zip(grad_r)
-                .map(|(v, gr)| -v + beta * gr)
-                .collect();
-            RowState {
-                q: cs.state.z.clone(),
-                lp: base + beta * r,
-                grad,
+            for ((g, &v), &gr) in rs.grad.iter_mut().zip(&cs.state.z).zip(&cs.grad_r) {
+                *g = -v + beta * gr;
             }
+            rs.lp = base + beta * r;
         } else {
-            let Some(rs) = RowState::new(&latent, cs.state.z.clone()) else {
+            let lp = eval_latent(&rs.q, &mut rs.grad, within_cache);
+            if !lp.is_finite() || rs.grad.iter().any(|g| !g.is_finite()) {
                 return Ok((0, 0));
-            };
-            rs
-        };
+            }
+            rs.lp = lp;
+            if beta > 0.0 {
+                within_cache.promote_match_to_best(&rs.q);
+            }
+        }
+
         let mut moved = 0;
         for _ in 0..n_steps {
-            let tr = sampler.transition(&mut rs, rng);
-            moved += usize::from(tr.selected != tr.origin);
-        }
-        cs.state.z = rs.q;
-        if let Ok(entries) = cache.into_inner() {
-            if let Some(hit) = entries.into_iter().rev().find(|e| e.z == cs.state.z) {
-                cs.x = Some(hit.x);
-                cs.target_lp = Some(hit.target_lp);
-                cs.log_q = Some(hit.log_q);
-                cs.residual = Some(hit.residual);
-                cs.grad_r = Some(hit.grad_r);
-            } else if moved > 0 {
-                cs.clear_cache();
+            within_cache.clear_step();
+            let tr = sampler.transition_with_eval(rs, rng, row_ws, &mut |z, grad| {
+                eval_latent(z, grad, within_cache)
+            });
+            if tr.selected != tr.origin {
+                moved += 1;
+                if beta > 0.0 {
+                    within_cache.promote_match_to_best(&rs.q);
+                }
             }
+        }
+        cs.state.z.copy_from_slice(&rs.q);
+        if within_cache.has_best && within_cache.best.z == cs.state.z {
+            cs.x.copy_from_slice(&within_cache.best.x);
+            cs.has_x = true;
+            cs.target_lp = Some(within_cache.best.target_lp);
+            cs.log_q = Some(within_cache.best.log_q);
+            cs.residual = Some(within_cache.best.residual);
+            cs.grad_r.copy_from_slice(&within_cache.best.grad_r);
+            cs.has_grad_r = true;
         } else if moved > 0 {
             cs.clear_cache();
         }
@@ -2002,6 +2494,7 @@ impl<'t> MultiChartResidualBridge<'t> {
     ) -> Result<BridgeRun, VNextError> {
         let betas = &cfg.betas;
         let m = betas.len();
+        let d = self.dim();
         let ladder_ok = m >= 2
             && betas[0] == 0.0
             && betas[m - 1] == 1.0
@@ -2014,7 +2507,7 @@ impl<'t> MultiChartResidualBridge<'t> {
         if init.len() != m
             || init
                 .iter()
-                .any(|s| s.chart >= self.charts.len() || s.z.len() != self.dim())
+                .any(|s| s.chart >= self.charts.len() || s.z.len() != d)
         {
             return Err(VNextError::InvalidInput(
                 "one valid initial state per temperature".into(),
@@ -2022,8 +2515,19 @@ impl<'t> MultiChartResidualBridge<'t> {
         }
         let mut states: Vec<CachedState> =
             init.iter().cloned().map(CachedState::from_state).collect();
+        let mut round_states: Vec<CachedState> = states.clone();
         let mut swap_acc = vec![0_usize; m - 1];
         let mut swap_try = vec![0_usize; m - 1];
+        let mut r_swap_acc = vec![0_usize; m - 1];
+        let mut r_swap_try = vec![0_usize; m - 1];
+        let mut row_ws = RowWorkspace::new();
+        let mut within_cache = WithinChartCache::new(d);
+        let mut rs = RowState {
+            q: vec![0.0; d],
+            lp: 0.0,
+            grad: vec![0.0; d],
+        };
+        let mut x_jump_buf = vec![0.0_f64; d];
         let (mut jump_acc, mut jump_try) = (0_usize, 0_usize);
         let (mut cold_imh_acc, mut cold_imh_try) = (0_usize, 0_usize);
         let (mut cold_moves, mut cold_steps) = (0_usize, 0_usize);
@@ -2042,7 +2546,9 @@ impl<'t> MultiChartResidualBridge<'t> {
             if poll_stop() {
                 break;
             }
-            let mut round_states = states.clone();
+            for (dst, src) in round_states.iter_mut().zip(&states) {
+                dst.copy_from_cached(src);
+            }
             let mut r_jump_acc = 0_usize;
             let mut r_jump_try = 0_usize;
             let mut r_cold_imh_acc = 0_usize;
@@ -2067,8 +2573,12 @@ impl<'t> MultiChartResidualBridge<'t> {
                 }
                 for _ in 0..cfg.n_jumps {
                     r_jump_try += 1;
-                    r_jump_acc +=
-                        usize::from(self.chart_jump_fixed_z_cached(cs, betas[i], &mut rng));
+                    r_jump_acc += usize::from(self.chart_jump_fixed_z_cached(
+                        cs,
+                        betas[i],
+                        &mut rng,
+                        &mut x_jump_buf,
+                    ));
                 }
                 if let Some(ref imh) = self.imh_proposal {
                     let mut imh_rng = sampling::stream(
@@ -2088,8 +2598,16 @@ impl<'t> MultiChartResidualBridge<'t> {
                     aborted = true;
                     break;
                 }
-                let (moved, steps) =
-                    self.within_chart_cached(cs, betas[i], &cfg.row, cfg.n_within, &mut rng)?;
+                let (moved, steps) = self.within_chart_cached(
+                    cs,
+                    betas[i],
+                    &cfg.row,
+                    cfg.n_within,
+                    &mut rng,
+                    &mut row_ws,
+                    &mut within_cache,
+                    &mut rs,
+                )?;
                 if poll_stop() {
                     aborted = true;
                     break;
@@ -2112,31 +2630,33 @@ impl<'t> MultiChartResidualBridge<'t> {
                 StreamTag::Resample,
                 round as u64,
             );
-            let mut r_swap_acc = vec![0_usize; m - 1];
-            let mut r_swap_try = vec![0_usize; m - 1];
+            r_swap_acc.fill(0);
+            r_swap_try.fill(0);
             let mut i = (start_parity + round) % 2;
             while i + 1 < m {
                 let (b0, b1) = (betas[i], betas[i + 1]);
                 let r0 = if let Some(rc) = round_states[i].residual {
                     rc
                 } else {
-                    let x = self.position(&round_states[i].state);
-                    let (lp, lq, rc) = self.residual_parts(&x);
-                    round_states[i].x = Some(x);
-                    round_states[i].target_lp = Some(lp);
-                    round_states[i].log_q = Some(lq);
-                    round_states[i].residual = Some(rc);
+                    let st = &mut round_states[i];
+                    self.charts[st.state.chart].forward_into(&st.state.z, &mut st.x);
+                    let (lp, lq, rc) = self.residual_parts(&st.x);
+                    st.has_x = true;
+                    st.target_lp = Some(lp);
+                    st.log_q = Some(lq);
+                    st.residual = Some(rc);
                     rc
                 };
                 let r1 = if let Some(rc) = round_states[i + 1].residual {
                     rc
                 } else {
-                    let x = self.position(&round_states[i + 1].state);
-                    let (lp, lq, rc) = self.residual_parts(&x);
-                    round_states[i + 1].x = Some(x);
-                    round_states[i + 1].target_lp = Some(lp);
-                    round_states[i + 1].log_q = Some(lq);
-                    round_states[i + 1].residual = Some(rc);
+                    let st = &mut round_states[i + 1];
+                    self.charts[st.state.chart].forward_into(&st.state.z, &mut st.x);
+                    let (lp, lq, rc) = self.residual_parts(&st.x);
+                    st.has_x = true;
+                    st.target_lp = Some(lp);
+                    st.log_q = Some(lq);
+                    st.residual = Some(rc);
                     rc
                 };
                 if poll_stop() {
@@ -2162,7 +2682,7 @@ impl<'t> MultiChartResidualBridge<'t> {
             if aborted {
                 break;
             }
-            states = round_states;
+            std::mem::swap(&mut states, &mut round_states);
             jump_acc += r_jump_acc;
             jump_try += r_jump_try;
             cold_imh_acc += r_cold_imh_acc;
@@ -2176,7 +2696,11 @@ impl<'t> MultiChartResidualBridge<'t> {
                 swap_try[j] += r_swap_try[j];
             }
             let cold = &states[m - 1];
-            let cold_x = cold.x.clone().unwrap_or_else(|| self.position(&cold.state));
+            let cold_x = if cold.has_x {
+                cold.x.clone()
+            } else {
+                self.position(&cold.state)
+            };
             draws.push(cold_x);
             charts.push(cold.state.chart);
         }
@@ -2747,6 +3271,81 @@ mod tests {
                 (mix_grad[j] - num).abs() < 1e-5 * (1.0 + num.abs()),
                 "mix grad[{j}]: {} vs {num}",
                 mix_grad[j]
+            );
+        }
+    }
+
+    #[test]
+    fn cached_deo_is_bit_identical_on_overlapping_and_extreme_separation() {
+        let d = 8usize;
+        for &sep in &[0.5_f64, 8.0, 50.0] {
+            let target = FnTarget::new(
+                d,
+                move |x: &[f64]| {
+                    let tail_sq: f64 = x[1..].iter().map(|v| v * v).sum();
+                    let a = -0.5 * ((x[0] + sep).powi(2) + tail_sq);
+                    let b = -0.5 * ((x[0] - sep).powi(2) + tail_sq);
+                    logsumexp(&[a, b])
+                },
+                move |x: &[f64], g: &mut [f64]| {
+                    let tail_sq: f64 = x[1..].iter().map(|v| v * v).sum();
+                    let a = -0.5 * ((x[0] + sep).powi(2) + tail_sq);
+                    let b = -0.5 * ((x[0] - sep).powi(2) + tail_sq);
+                    let m = logsumexp(&[a, b]);
+                    let (pa, pb) = ((a - m).exp(), (b - m).exp());
+                    g[0] = -pa * (x[0] + sep) - pb * (x[0] - sep);
+                    for j in 1..d {
+                        g[j] = -x[j];
+                    }
+                    m
+                },
+            );
+            let mut c_left = vec![0.0; d];
+            let mut c_right = vec![0.0; d];
+            c_left[0] = -sep;
+            c_right[0] = sep;
+            let mut dense_l = vec![0.0; d * d];
+            for i in 0..d {
+                dense_l[i * d + i] = sep.max(2.0);
+                if i > 0 {
+                    dense_l[i * d + i - 1] = 0.1;
+                }
+            }
+            let charts = vec![
+                BridgeChart::new(vec![0.0; d], dense_l, Some(RadialF2::new(3.0, 0.35))).unwrap(),
+                BridgeChart::diagonal(c_left, &vec![1.0; d], None).unwrap(),
+                BridgeChart::diagonal(c_right, &vec![1.0; d], None).unwrap(),
+            ];
+            let bridge = MultiChartResidualBridge::new(&target, charts, &[0.2, 0.4, 0.4]).unwrap();
+            let cfg = BridgeRunConfig {
+                betas: vec![0.0, 0.3, 0.65, 1.0],
+                row: RowMhmcConfig {
+                    window_len: 5,
+                    step_size: 0.4,
+                    step_jitter: 0.25,
+                    eta: 0.5,
+                    origin: WindowOrigin::Uniform,
+                },
+                n_within: 2,
+                n_jumps: 2,
+            };
+            let init: Vec<BridgeState> = cfg
+                .betas
+                .iter()
+                .map(|_| BridgeState {
+                    chart: 1,
+                    z: vec![0.1; d],
+                })
+                .collect();
+            let rc = bridge
+                .run_deo_until(&init, &cfg, 25, 0, 9001, || false)
+                .unwrap();
+            let ru = bridge
+                .run_deo_until_uncached(&init, &cfg, 25, 0, 9001)
+                .unwrap();
+            assert_eq!(
+                rc, ru,
+                "cached DEO must be bit-identical to uncached at sep={sep}"
             );
         }
     }

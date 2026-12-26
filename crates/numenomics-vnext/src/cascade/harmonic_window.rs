@@ -14,11 +14,91 @@
 //!   [`WindowOrigin::FixedZero`] reproduces the invalid fixed-origin rule
 //!   (`fixedOriginWindow2_violates_detailed_balance`) and exists only to test that it is caught.
 
+use std::cell::RefCell;
+
 use numenomics_core::rng::{PhaseDomain, Substream};
 
 use crate::error::VNextError;
 use crate::sampling::{self, StreamTag};
 use crate::target::Target;
+
+/// Reusable scratch buffers for zero-allocation [`FrozenDplrHarmonic`] steps.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct HarmonicScratch {
+    dz: Vec<f64>,
+    ad: Vec<f64>,
+    alpha: Vec<f64>,
+    pi: Vec<f64>,
+}
+
+impl HarmonicScratch {
+    fn ensure(&mut self, d: usize, k: usize) {
+        if self.dz.len() != d {
+            self.dz.resize(d, 0.0);
+        }
+        if self.ad.len() != d {
+            self.ad.resize(d, 0.0);
+        }
+        if self.alpha.len() != k {
+            self.alpha.resize(k, 0.0);
+        }
+        if self.pi.len() != k {
+            self.pi.resize(k, 0.0);
+        }
+    }
+}
+
+/// Reusable workspace for zero-allocation [`RowMhmcSampler`] transitions.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct RowWorkspace {
+    p0: Vec<f64>,
+    q_cur: Vec<f64>,
+    p_cur: Vec<f64>,
+    g_cur: Vec<f64>,
+    qs: Vec<f64>,
+    grads: Vec<f64>,
+    lps: Vec<f64>,
+    energies: Vec<f64>,
+    w: Vec<f64>,
+    bar: Vec<f64>,
+    u: Vec<f64>,
+    row: Vec<f64>,
+    harmonic: HarmonicScratch,
+}
+
+impl RowWorkspace {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    fn ensure(&mut self, d: usize, l: usize, k: usize) {
+        let ld = l * d;
+        if self.p0.len() != d {
+            self.p0.resize(d, 0.0);
+            self.q_cur.resize(d, 0.0);
+            self.p_cur.resize(d, 0.0);
+            self.g_cur.resize(d, 0.0);
+            self.bar.resize(d, 0.0);
+        }
+        if self.qs.len() != ld {
+            self.qs.resize(ld, 0.0);
+            self.grads.resize(ld, 0.0);
+            self.u.resize(ld, 0.0);
+        }
+        if self.lps.len() != l {
+            self.lps.resize(l, f64::NEG_INFINITY);
+            self.energies.resize(l, f64::INFINITY);
+            self.w.resize(l, 0.0);
+            self.row.resize(l, 0.0);
+        }
+        self.harmonic.ensure(d, k);
+    }
+}
+
+thread_local! {
+    static TLS_HARMONIC_SCRATCH: RefCell<HarmonicScratch> = RefCell::new(HarmonicScratch::default());
+    static TLS_ROW_WORKSPACE: RefCell<RowWorkspace> = RefCell::new(RowWorkspace::default());
+}
 
 /// Orthonormality tolerance for the low-rank frame `V`.
 const ORTHO_TOL: f64 = 1e-8;
@@ -104,16 +184,29 @@ impl FrozenDplrHarmonic {
         &self.center
     }
 
-    /// `A x` in `O(dk)`.
-    pub fn apply_a(&self, x: &[f64]) -> Vec<f64> {
-        let mut out: Vec<f64> = x.iter().map(|v| self.a * v).collect();
+    /// `A x` in `O(dk)`, written into `out` with zero heap allocations.
+    fn apply_a_into(&self, x: &[f64], out: &mut [f64]) {
+        for (o, &v) in out.iter_mut().zip(x) {
+            *o = self.a * v;
+        }
         for (v, l) in self.v_cols.iter().zip(&self.lambda) {
             let c = l * v.iter().zip(x).map(|(a, b)| a * b).sum::<f64>();
             for (o, vi) in out.iter_mut().zip(v) {
                 *o += c * vi;
             }
         }
+    }
+
+    /// `A x` in `O(dk)`.
+    pub fn apply_a(&self, x: &[f64]) -> Vec<f64> {
+        let mut out = vec![0.0; x.len()];
+        self.apply_a_into(x, &mut out);
         out
+    }
+
+    /// Low-rank frame width `k`.
+    fn rank(&self) -> usize {
+        self.v_cols.len()
     }
 
     /// `U_0(z) = 1/2 (z - c)^T A (z - c)`.
@@ -141,24 +234,31 @@ impl FrozenDplrHarmonic {
             .collect()
     }
 
-    /// Exact harmonic flow of `H_0` for time `h`, in place, `O(dk)`: rotates
-    /// `(z - c, p)` with frequency `omega_m = sqrt(a + lambda_m)` along each `v_m` and
-    /// `omega_0 = sqrt(a)` on `V^perp`.
-    pub fn harmonic_flow(&self, z: &mut [f64], p: &mut [f64], h: f64) {
+    /// Zero-allocation exact harmonic flow of `H_0` for time `h` using caller-supplied scratch.
+    fn harmonic_flow_with_scratch(
+        &self,
+        z: &mut [f64],
+        p: &mut [f64],
+        h: f64,
+        scratch: &mut HarmonicScratch,
+    ) {
         let d = z.len();
-        let mut dz: Vec<f64> = z.iter().zip(&self.center).map(|(a, b)| a - b).collect();
+        let k = self.v_cols.len();
+        scratch.ensure(d, k);
+        let dz = &mut scratch.dz[..d];
+        for ((d, &zi), &ci) in dz.iter_mut().zip(z.iter()).zip(&self.center) {
+            *d = zi - ci;
+        }
         // Coordinates in V; remove them to leave the V^perp parts.
-        let mut alpha = Vec::with_capacity(self.v_cols.len());
-        let mut pi = Vec::with_capacity(self.v_cols.len());
-        for v in &self.v_cols {
-            let al: f64 = v.iter().zip(&dz).map(|(a, b)| a * b).sum();
+        for (m, v) in self.v_cols.iter().enumerate() {
+            let al: f64 = v.iter().zip(dz.iter()).map(|(a, b)| a * b).sum();
             let pm: f64 = v.iter().zip(p.iter()).map(|(a, b)| a * b).sum();
             for i in 0..d {
                 dz[i] -= al * v[i];
                 p[i] -= pm * v[i];
             }
-            alpha.push(al);
-            pi.push(pm);
+            scratch.alpha[m] = al;
+            scratch.pi[m] = pm;
         }
         let (s0, c0) = (self.omega0 * h).sin_cos();
         for i in 0..d {
@@ -166,12 +266,9 @@ impl FrozenDplrHarmonic {
             dz[i] = c0 * q + s0 / self.omega0 * m;
             p[i] = -self.omega0 * s0 * q + c0 * m;
         }
-        for ((v, w), (al, pm)) in self
-            .v_cols
-            .iter()
-            .zip(&self.omega)
-            .zip(alpha.iter().zip(&pi))
-        {
+        for (m, (v, &w)) in self.v_cols.iter().zip(&self.omega).enumerate() {
+            let al = scratch.alpha[m];
+            let pm = scratch.pi[m];
             let (s, c) = (w * h).sin_cos();
             let al2 = c * al + s / w * pm;
             let pm2 = -w * s * al + c * pm;
@@ -185,13 +282,61 @@ impl FrozenDplrHarmonic {
         }
     }
 
-    /// Momentum kick by the residual force: `p += t (grad log pi(z) + A (z - c))`
-    /// (that is, `p -= t grad R(z)` with `U = -log pi`).
-    fn residual_kick(&self, z: &[f64], grad_lp: &[f64], p: &mut [f64], t: f64) {
-        let dz: Vec<f64> = z.iter().zip(&self.center).map(|(a, b)| a - b).collect();
-        for ((pi, g), ad) in p.iter_mut().zip(grad_lp).zip(self.apply_a(&dz)) {
-            *pi += t * (g + ad);
+    /// Exact harmonic flow of `H_0` for time `h`, in place, `O(dk)`: rotates
+    /// `(z - c, p)` with frequency `omega_m = sqrt(a + lambda_m)` along each `v_m` and
+    /// `omega_0 = sqrt(a)` on `V^perp`.
+    pub fn harmonic_flow(&self, z: &mut [f64], p: &mut [f64], h: f64) {
+        TLS_HARMONIC_SCRATCH.with(|cell| {
+            if let Ok(mut scratch) = cell.try_borrow_mut() {
+                self.harmonic_flow_with_scratch(z, p, h, &mut scratch);
+            } else {
+                let mut scratch = HarmonicScratch::default();
+                self.harmonic_flow_with_scratch(z, p, h, &mut scratch);
+            }
+        });
+    }
+
+    /// Zero-allocation momentum kick by the residual force:
+    /// `p += t (grad log pi(z) + A (z - c))` (that is, `p -= t grad R(z)` with `U = -log pi`).
+    fn residual_kick_with_scratch(
+        &self,
+        z: &[f64],
+        grad_lp: &[f64],
+        p: &mut [f64],
+        t: f64,
+        scratch: &mut HarmonicScratch,
+    ) {
+        let d = z.len();
+        scratch.ensure(d, self.v_cols.len());
+        let dz = &mut scratch.dz[..d];
+        let ad = &mut scratch.ad[..d];
+        for ((d, &zi), &ci) in dz.iter_mut().zip(z).zip(&self.center) {
+            *d = zi - ci;
         }
+        self.apply_a_into(dz, ad);
+        for ((pi, &g), &adi) in p.iter_mut().zip(grad_lp).zip(ad.iter()) {
+            *pi += t * (g + adi);
+        }
+    }
+
+    /// Zero-allocation palindromic Strang step using caller-supplied gradient closure and scratch.
+    fn split_harmonic_step_with_eval(
+        &self,
+        eval_grad: &mut impl FnMut(&[f64], &mut [f64]) -> f64,
+        z: &mut [f64],
+        p: &mut [f64],
+        grad: &mut [f64],
+        h: f64,
+        scratch: &mut HarmonicScratch,
+    ) -> f64 {
+        self.residual_kick_with_scratch(z, grad, p, 0.5 * h, scratch);
+        self.harmonic_flow_with_scratch(z, p, h, scratch);
+        let lp = eval_grad(z, grad);
+        if !lp.is_finite() || grad.iter().any(|g| !g.is_finite()) {
+            return f64::NEG_INFINITY;
+        }
+        self.residual_kick_with_scratch(z, grad, p, 0.5 * h, scratch);
+        lp
     }
 
     /// One palindromic Strang step `kick(h/2) o harmonic_flow(h) o kick(h/2)` on
@@ -206,14 +351,15 @@ impl FrozenDplrHarmonic {
         grad: &mut [f64],
         h: f64,
     ) -> f64 {
-        self.residual_kick(z, grad, p, 0.5 * h);
-        self.harmonic_flow(z, p, h);
-        let lp = target.log_density_grad(z, grad);
-        if !lp.is_finite() || grad.iter().any(|g| !g.is_finite()) {
-            return f64::NEG_INFINITY;
-        }
-        self.residual_kick(z, grad, p, 0.5 * h);
-        lp
+        let mut eval = |q: &[f64], g: &mut [f64]| target.log_density_grad(q, g);
+        TLS_HARMONIC_SCRATCH.with(|cell| {
+            if let Ok(mut scratch) = cell.try_borrow_mut() {
+                self.split_harmonic_step_with_eval(&mut eval, z, p, grad, h, &mut scratch)
+            } else {
+                let mut scratch = HarmonicScratch::default();
+                self.split_harmonic_step_with_eval(&mut eval, z, p, grad, h, &mut scratch)
+            }
+        })
     }
 }
 
@@ -227,14 +373,22 @@ pub enum RowIntegrator {
 }
 
 impl RowIntegrator {
-    /// One step of size `h`, in place; returns the new `log pi(q)` (`-inf` on rejection).
-    pub fn step(
+    fn harmonic_rank(&self) -> usize {
+        match self {
+            Self::Leapfrog => 0,
+            Self::SplitHarmonic(m) => m.rank(),
+        }
+    }
+
+    /// Zero-allocation step of size `h` using caller-supplied gradient evaluator and scratch.
+    fn step_with_eval(
         &self,
-        target: &dyn Target,
+        eval_grad: &mut impl FnMut(&[f64], &mut [f64]) -> f64,
         q: &mut [f64],
         p: &mut [f64],
         grad: &mut [f64],
         h: f64,
+        scratch: &mut HarmonicScratch,
     ) -> f64 {
         match self {
             Self::Leapfrog => {
@@ -244,7 +398,7 @@ impl RowIntegrator {
                 for (qi, pi) in q.iter_mut().zip(p.iter()) {
                     *qi += h * pi;
                 }
-                let lp = target.log_density_grad(q, grad);
+                let lp = eval_grad(q, grad);
                 if !lp.is_finite() || grad.iter().any(|g| !g.is_finite()) {
                     return f64::NEG_INFINITY;
                 }
@@ -252,6 +406,27 @@ impl RowIntegrator {
                     *pi += 0.5 * h * g;
                 }
                 lp
+            }
+            Self::SplitHarmonic(model) => {
+                model.split_harmonic_step_with_eval(eval_grad, q, p, grad, h, scratch)
+            }
+        }
+    }
+
+    /// One step of size `h`, in place; returns the new `log pi(q)` (`-inf` on rejection).
+    pub fn step(
+        &self,
+        target: &dyn Target,
+        q: &mut [f64],
+        p: &mut [f64],
+        grad: &mut [f64],
+        h: f64,
+    ) -> f64 {
+        let mut eval = |x: &[f64], g: &mut [f64]| target.log_density_grad(x, g);
+        match self {
+            Self::Leapfrog => {
+                let mut unused = HarmonicScratch::default();
+                self.step_with_eval(&mut eval, q, p, grad, h, &mut unused)
             }
             Self::SplitHarmonic(model) => model.split_harmonic_step(target, q, p, grad, h),
         }
@@ -478,69 +653,148 @@ impl<'t> RowMhmcSampler<'t> {
         &self.config
     }
 
-    /// One `ROW-MHMC` transition, in place.
-    pub fn transition(&self, state: &mut RowState, rng: &mut Substream) -> RowTransition {
+    /// One `ROW-MHMC` transition, in place, using a caller-owned workspace and custom gradient
+    /// evaluator (zero heap allocations per transition; bit-identical to [`Self::transition`]).
+    pub(crate) fn transition_with_eval(
+        &self,
+        state: &mut RowState,
+        rng: &mut Substream,
+        ws: &mut RowWorkspace,
+        eval_grad: &mut impl FnMut(&[f64], &mut [f64]) -> f64,
+    ) -> RowTransition {
         let d = state.q.len();
         let l = self.config.window_len;
+        ws.ensure(d, l, self.integrator.harmonic_rank());
+
         let h = self.config.step_size
             * (1.0 + self.config.step_jitter * (2.0 * rng.uniform_f64() - 1.0));
-        let mut p0 = vec![0.0; d];
-        rng.fill_normal_f64(&mut p0);
+        rng.fill_normal_f64(&mut ws.p0[..d]);
         let i0 = match self.config.origin {
             WindowOrigin::Uniform => ((rng.uniform_f64() * l as f64) as usize).min(l - 1),
             WindowOrigin::FixedZero => 0,
         };
 
-        let mut qs: Vec<Vec<f64>> = vec![Vec::new(); l];
-        let mut grads: Vec<Vec<f64>> = vec![Vec::new(); l];
-        let mut lps = vec![f64::NEG_INFINITY; l];
-        let mut energies = vec![f64::INFINITY; l];
+        ws.lps[..l].fill(f64::NEG_INFINITY);
+        ws.energies[..l].fill(f64::INFINITY);
         let kinetic = |p: &[f64]| 0.5 * p.iter().map(|v| v * v).sum::<f64>();
-        qs[i0].clone_from(&state.q);
-        grads[i0].clone_from(&state.grad);
-        lps[i0] = state.lp;
-        energies[i0] = -state.lp + kinetic(&p0);
+        ws.qs[i0 * d..(i0 + 1) * d].copy_from_slice(&state.q);
+        ws.grads[i0 * d..(i0 + 1) * d].copy_from_slice(&state.grad);
+        ws.lps[i0] = state.lp;
+        ws.energies[i0] = -state.lp + kinetic(&ws.p0[..d]);
         let mut n_grad = 0;
 
         // Forward from (q0, p0): indices i0 + 1 .. L - 1.
         // Backward from (q0, -p0): indices i0 - 1 down to 0 (physical momentum = -p).
         for (sign, count) in [(1.0_f64, l - 1 - i0), (-1.0_f64, i0)] {
-            let mut q = state.q.clone();
-            let mut p: Vec<f64> = p0.iter().map(|v| sign * v).collect();
-            let mut g = state.grad.clone();
+            ws.q_cur[..d].copy_from_slice(&state.q);
+            for (dst, &src) in ws.p_cur[..d].iter_mut().zip(&ws.p0[..d]) {
+                *dst = sign * src;
+            }
+            ws.g_cur[..d].copy_from_slice(&state.grad);
             for k in 1..=count {
-                let lp = self.integrator.step(self.target, &mut q, &mut p, &mut g, h);
+                let lp = self.integrator.step_with_eval(
+                    eval_grad,
+                    &mut ws.q_cur[..d],
+                    &mut ws.p_cur[..d],
+                    &mut ws.g_cur[..d],
+                    h,
+                    &mut ws.harmonic,
+                );
                 n_grad += 1;
-                if !lp.is_finite() || q.iter().any(|v| !v.is_finite()) {
+                if !lp.is_finite() || ws.q_cur[..d].iter().any(|v| !v.is_finite()) {
                     break;
                 }
                 let idx = if sign > 0.0 { i0 + k } else { i0 - k };
-                qs[idx].clone_from(&q);
-                grads[idx].clone_from(&g);
-                lps[idx] = lp;
-                energies[idx] = -lp + kinetic(&p);
+                ws.qs[idx * d..(idx + 1) * d].copy_from_slice(&ws.q_cur[..d]);
+                ws.grads[idx * d..(idx + 1) * d].copy_from_slice(&ws.g_cur[..d]);
+                ws.lps[idx] = lp;
+                ws.energies[idx] = -lp + kinetic(&ws.p_cur[..d]);
             }
         }
 
-        let w = AntitheticWindowKernel::boltzmann_weights(&energies);
-        let positions: Vec<Vec<f64>> = qs
+        // Boltzmann weights w_j ∝ exp(-H_j), bit-identical to `normalize_log_weights`.
+        let max_lw = ws.energies[..l]
             .iter()
-            .map(|q| {
-                if q.is_empty() {
-                    vec![0.0; d]
+            .map(|&e| -e)
+            .fold(f64::NEG_INFINITY, f64::max);
+        if !max_lw.is_finite() {
+            ws.w[..l].fill(0.0);
+        } else {
+            let mut sum_w = 0.0;
+            for j in 0..l {
+                let lw = -ws.energies[j];
+                let val = if lw.is_finite() {
+                    (lw - max_lw).exp()
                 } else {
-                    q.clone()
+                    0.0
+                };
+                ws.w[j] = val;
+                sum_w += val;
+            }
+            if sum_w > 0.0 && sum_w.is_finite() {
+                for wi in &mut ws.w[..l] {
+                    *wi /= sum_w;
                 }
-            })
-            .collect();
-        let u = AntitheticWindowKernel::features(&positions, &w);
-        let row = self.kernel.row(&w, &u, i0);
-        let total: f64 = row.iter().sum();
+            } else {
+                ws.w[..l].fill(0.0);
+            }
+        }
+
+        // Orbit-reversal-invariant bounded features u_j = (q_j - bar_q) / max_l ||q_l - bar_q||.
+        ws.bar[..d].fill(0.0);
+        for j in 0..l {
+            let wj = ws.w[j];
+            if wj > 0.0 {
+                let qj = &ws.qs[j * d..(j + 1) * d];
+                for (b, &x) in ws.bar[..d].iter_mut().zip(qj) {
+                    *b += wj * x;
+                }
+            }
+        }
+        let mut max_norm = 0.0_f64;
+        for j in 0..l {
+            let wj = ws.w[j];
+            let uj = &mut ws.u[j * d..(j + 1) * d];
+            if wj > 0.0 {
+                let qj = &ws.qs[j * d..(j + 1) * d];
+                let mut sq = 0.0;
+                for ((u_slot, &q_val), &b_val) in uj.iter_mut().zip(qj).zip(&ws.bar[..d]) {
+                    let diff = q_val - b_val;
+                    *u_slot = diff;
+                    sq += diff * diff;
+                }
+                max_norm = max_norm.max(sq.sqrt());
+            } else {
+                uj.fill(0.0);
+            }
+        }
+        if max_norm <= 1e-15 {
+            ws.u[..l * d].fill(0.0);
+        } else {
+            for x in &mut ws.u[..l * d] {
+                *x /= max_norm;
+            }
+        }
+
+        // Row `i0` of the antithetic selection matrix: P_{i0, j} = w_j (1 - eta u_{i0} . u_j).
+        let ui_start = i0 * d;
+        let mut total = 0.0;
+        for j in 0..l {
+            let uj_start = j * d;
+            let mut dot = 0.0;
+            for c in 0..d {
+                dot += ws.u[ui_start + c] * ws.u[uj_start + c];
+            }
+            let pj = (ws.w[j] * (1.0 - self.kernel.eta * dot)).max(0.0);
+            ws.row[j] = pj;
+            total += pj;
+        }
+
         let mut selected = i0;
         if total > 0.0 && total.is_finite() {
             let target_mass = rng.uniform_f64() * total;
             let mut acc = 0.0;
-            for (j, &pj) in row.iter().enumerate() {
+            for (j, &pj) in ws.row[..l].iter().enumerate() {
                 acc += pj;
                 if pj > 0.0 && acc >= target_mass {
                     selected = j;
@@ -552,9 +806,13 @@ impl<'t> RowMhmcSampler<'t> {
             }
         }
         if selected != i0 {
-            state.q.clone_from(&qs[selected]);
-            state.grad.clone_from(&grads[selected]);
-            state.lp = lps[selected];
+            state
+                .q
+                .copy_from_slice(&ws.qs[selected * d..(selected + 1) * d]);
+            state
+                .grad
+                .copy_from_slice(&ws.grads[selected * d..(selected + 1) * d]);
+            state.lp = ws.lps[selected];
         }
         RowTransition {
             origin: i0,
@@ -562,6 +820,19 @@ impl<'t> RowMhmcSampler<'t> {
             step_size: h,
             n_grad,
         }
+    }
+
+    /// One `ROW-MHMC` transition, in place.
+    pub fn transition(&self, state: &mut RowState, rng: &mut Substream) -> RowTransition {
+        let mut eval = |q: &[f64], g: &mut [f64]| self.target.log_density_grad(q, g);
+        TLS_ROW_WORKSPACE.with(|cell| {
+            if let Ok(mut ws) = cell.try_borrow_mut() {
+                self.transition_with_eval(state, rng, &mut ws, &mut eval)
+            } else {
+                let mut ws = RowWorkspace::new();
+                self.transition_with_eval(state, rng, &mut ws, &mut eval)
+            }
+        })
     }
 
     /// Run `n_steps` transitions from `init` on the deterministic substream family
@@ -578,6 +849,8 @@ impl<'t> RowMhmcSampler<'t> {
     ) -> Result<Vec<Vec<f64>>, VNextError> {
         let mut state = RowState::new(self.target, init.to_vec())
             .ok_or_else(|| VNextError::InvalidInput("ROW-MHMC init outside support".into()))?;
+        let mut ws = RowWorkspace::new();
+        let mut eval = |q: &[f64], g: &mut [f64]| self.target.log_density_grad(q, g);
         let mut out = Vec::with_capacity(n_steps);
         for t in 0..n_steps {
             let mut rng = sampling::stream(
@@ -587,7 +860,7 @@ impl<'t> RowMhmcSampler<'t> {
                 StreamTag::Kernel,
                 t as u64,
             );
-            self.transition(&mut state, &mut rng);
+            self.transition_with_eval(&mut state, &mut rng, &mut ws, &mut eval);
             out.push(state.q.clone());
         }
         Ok(out)
