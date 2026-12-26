@@ -33,6 +33,11 @@ const REACH: f64 = 16.0;
 /// Ascents that a lane adds to its first two: one for the scales, one from its start.
 const HOPS: usize = 4;
 
+/// Iterations that take the end of a lane from the edge of a neck, where chains move slowly, some
+/// way back to the mass. They run under the second stage: the pair of the first is so wide that it can
+/// straddle two modes, and then ends on the saddle between them.
+const WIDENING_ITERS: usize = 25;
+
 /// `F` for the offset `half`.
 struct Pair<'a, T: Target + ?Sized> {
     target: &'a T,
@@ -94,6 +99,16 @@ impl<'a, T: Target + ?Sized> Stages<'a, T> {
         let end = up(start.collect(), first);
         rest.iter().fold(end, |end, stage| up(end.mode, stage))
     }
+
+    #[allow(clippy::cast_precision_loss)]
+    fn widen(&self, from: Vec<f64>) -> Vec<f64> {
+        let max_step = REACH * (from.len() as f64).sqrt();
+        let limits = AscentLimits {
+            iters: WIDENING_ITERS,
+            evals: 2 * WIDENING_ITERS,
+        };
+        ascend(&self.0[1].0, from, limits, max_step).mode
+    }
 }
 
 fn normals(d: usize, sd: f64, rng: &mut Substream) -> Vec<f64> {
@@ -125,8 +140,8 @@ fn with_learned_scales<T: Target + ?Sized>(
     }
 }
 
-/// Run one lane: from a start dispersed about `basin`, ascend and hop. Returns the end with the
-/// highest `F`, or the start if `F` was finite nowhere.
+/// Run one lane: from a start dispersed about `basin`, ascend and hop. Returns a point near the end
+/// with the highest `F`, or the start if `F` was finite nowhere.
 ///
 /// All lengths are in local scales, so the units of the parameters do not matter (`pair_affine`).
 ///
@@ -151,7 +166,7 @@ pub(super) fn pair_search<T: Target + ?Sized>(
             best = next;
         }
     }
-    units.point(&best.mode)
+    units.point(&stages.widen(best.mode))
 }
 
 #[cfg(test)]
@@ -252,7 +267,8 @@ mod tests {
         let about = basin(vec![0.0; d], vec![0.2; d]);
         for stream in 0..8 {
             let end = lane(&target, &about, stream);
-            assert!((-5.0..-1.5).contains(&end[0]), "{stream}: {}", end[0]);
+            // Out of the neck again: a scale of 0.2 per effect is `ln 0.2 = -1.6`.
+            assert!((-3.0..1.0).contains(&end[0]), "{stream}: {}", end[0]);
         }
     }
 
@@ -264,7 +280,7 @@ mod tests {
         for stream in 0..24 {
             let x = lane(&target, &about, stream);
             let rest: f64 = x[1..].iter().map(|v| v * v).sum();
-            assert!((x[0].abs() - 3.0).powi(2) + rest < 0.1, "{x:?}");
+            assert!((x[0].abs() - 3.0).powi(2) + rest < 1.0, "{x:?}");
         }
     }
 
@@ -326,7 +342,8 @@ mod tests {
         };
         let (whole, cost) = run(u64::MAX);
         let most: usize = STAGES.iter().map(|(_, iters)| 2 * (2 * iters + 1)).sum();
-        assert!(cost <= ((HOPS + 2) * most) as u64, "{cost}");
+        let most = (HOPS + 2) * most + 2 * (2 * WIDENING_ITERS + 1);
+        assert!(cost <= most as u64, "{cost}");
         assert_eq!(run(u64::MAX), (whole.clone(), cost));
         assert_eq!(run(cost), (whole, cost));
         for part in 0..16 {
