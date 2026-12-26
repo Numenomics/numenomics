@@ -30,7 +30,12 @@
 
 use std::sync::Arc;
 
-use faer::{Mat, Side};
+use faer::diag::Diag;
+use faer::dyn_stack::{MemBuffer, MemStack};
+use faer::linalg::evd::{ComputeEigenvectors, self_adjoint_evd, self_adjoint_evd_scratch};
+use faer::linalg::matmul::matmul;
+use faer::linalg::triangular_solve::solve_lower_triangular_in_place;
+use faer::{Accum, Mat, MatMut, MatRef, Par, Spec};
 use numenomics_core::cert::GuaranteeLevel;
 use numenomics_core::oracle::{
     CapabilitySet, DensityEvaluator, DensityOracle, DensitySemantics, DerivativeSource,
@@ -48,7 +53,7 @@ use numenomics_diag::rhat::rank_split_rhat;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::math::{HALF_LN_2PI, dot, log_add_exp, make_provenance, solve_lower_in_place};
+use crate::math::{HALF_LN_2PI, dot, log_add_exp, make_provenance};
 use crate::nuts::{NutsChainOutput, NutsConfig, run_nuts_chain};
 
 // ---------------------------------------------------------------------------
@@ -1250,18 +1255,17 @@ impl FlatteningBijection {
                     aff_mat[(i, j)] = 0.0;
                 }
             }
-            let mut col = vec![0.0_f64; dim];
+            for i in 0..dim {
+                aff_inv[(i, i)] = 1.0;
+            }
+            solve_lower_triangular_in_place(aff_mat.as_ref(), aff_inv.as_mut(), Par::Seq);
             for j in 0..dim {
-                col.fill(0.0);
-                col[j] = 1.0;
-                solve_lower_in_place(&aff_mat, &mut col);
-                for (i, &val) in col.iter().enumerate() {
-                    if !val.is_finite() {
+                for i in 0..dim {
+                    if !aff_inv[(i, j)].is_finite() {
                         return Err(OracleError::DomainError {
                             message: format!("chol_l inverse entry ({i},{j}) is not finite"),
                         });
                     }
-                    aff_inv[(i, j)] = val;
                 }
             }
         } else {
@@ -1437,15 +1441,19 @@ impl FlatteningBijection {
             });
         }
 
-        // Layer 1: T_aff (z -> w = loc + A * z)
+        // Layer 1: T_aff (z -> w = loc + A * z) via zero-copy faer GEMV (`Par::Seq`)
         if self.aff_active {
-            for (i, w_slot) in w_buf.iter_mut().enumerate().take(self.dim) {
-                let mut acc = self.loc[i];
-                for (j, &zj) in z.iter().enumerate() {
-                    acc += self.aff_mat[(i, j)] * zj;
-                }
-                *w_slot = acc;
-            }
+            w_buf[..self.dim].copy_from_slice(&self.loc);
+            let z_col = MatRef::from_column_major_slice(z, self.dim, 1);
+            let w_col = MatMut::from_column_major_slice_mut(&mut w_buf[..self.dim], self.dim, 1);
+            matmul(
+                w_col,
+                Accum::Add,
+                self.aff_mat.as_ref(),
+                z_col,
+                1.0,
+                Par::Seq,
+            );
         } else {
             w_buf.copy_from_slice(z);
         }
@@ -1519,15 +1527,19 @@ impl FlatteningBijection {
             g_work[edge.parent] += 2.0 * edge.quad_coeff * u_buf[edge.parent] * g_c;
         }
 
-        // Reverse through Layer 1: T_aff (grad_z = A^T * g_w)
+        // Reverse through Layer 1: T_aff (grad_z = A^T * g_w) via zero-copy faer GEMV (`Par::Seq`)
         if self.aff_active {
-            for (j, gz_slot) in grad_z_out.iter_mut().enumerate() {
-                let mut acc = 0.0_f64;
-                for (i, &gw_i) in g_work.iter().enumerate() {
-                    acc += self.aff_mat[(i, j)] * gw_i;
-                }
-                *gz_slot = acc;
-            }
+            let work_col = MatRef::from_column_major_slice(&g_work[..self.dim], self.dim, 1);
+            let out_col =
+                MatMut::from_column_major_slice_mut(&mut grad_z_out[..self.dim], self.dim, 1);
+            matmul(
+                out_col,
+                Accum::Replace,
+                self.aff_mat.transpose(),
+                work_col,
+                1.0,
+                Par::Seq,
+            );
         } else {
             grad_z_out.copy_from_slice(g_work);
         }
@@ -1548,15 +1560,19 @@ impl FlatteningBijection {
                 },
             });
         }
-        // Layer 1: T_aff directly into theta_out (zero heap allocations!)
+        // Layer 1: T_aff directly into theta_out via zero-copy faer GEMV (`Par::Seq`)
         if self.aff_active {
-            for (i, theta_slot) in theta_out.iter_mut().enumerate().take(self.dim) {
-                let mut acc = self.loc[i];
-                for (j, &zj) in z.iter().enumerate() {
-                    acc += self.aff_mat[(i, j)] * zj;
-                }
-                *theta_slot = acc;
-            }
+            theta_out.copy_from_slice(&self.loc);
+            let z_col = MatRef::from_column_major_slice(z, self.dim, 1);
+            let out_col = MatMut::from_column_major_slice_mut(theta_out, self.dim, 1);
+            matmul(
+                out_col,
+                Accum::Add,
+                self.aff_mat.as_ref(),
+                z_col,
+                1.0,
+                Par::Seq,
+            );
         } else {
             theta_out.copy_from_slice(z);
         }
@@ -1642,20 +1658,30 @@ impl FlatteningBijection {
             let up = z_out[edge.parent];
             z_out[edge.child] -= edge.quad_coeff * up * up + edge.offset;
         }
-        // Inverse Layer 1: T_aff^{-1} (w -> z = A^{-1} (w - loc))
+        // Inverse Layer 1: T_aff^{-1} (w -> z = A^{-1} (w - loc)) via zero-copy faer GEMV (`Par::Seq`)
         if self.aff_active {
-            let w_shifted: Vec<f64> = z_out
-                .iter()
-                .zip(self.loc.iter())
-                .map(|(&w, &loc_i)| w - loc_i)
-                .collect();
-            for (i, z_slot) in z_out.iter_mut().enumerate() {
-                let mut acc = 0.0_f64;
-                for (j, &ws_j) in w_shifted.iter().enumerate() {
-                    acc += self.aff_inv[(i, j)] * ws_j;
-                }
-                *z_slot = acc;
+            const STACK_CAP: usize = 512;
+            let mut stack_buf = [0.0_f64; STACK_CAP];
+            let mut heap_buf: Vec<f64>;
+            let w_shifted: &mut [f64] = if self.dim <= STACK_CAP {
+                &mut stack_buf[..self.dim]
+            } else {
+                heap_buf = vec![0.0_f64; self.dim];
+                &mut heap_buf[..self.dim]
+            };
+            for i in 0..self.dim {
+                w_shifted[i] = z_out[i] - self.loc[i];
             }
+            let ws_col = MatRef::from_column_major_slice(w_shifted, self.dim, 1);
+            let z_col = MatMut::from_column_major_slice_mut(z_out, self.dim, 1);
+            matmul(
+                z_col,
+                Accum::Replace,
+                self.aff_inv.as_ref(),
+                ws_col,
+                1.0,
+                Par::Seq,
+            );
         }
         Ok(())
     }
@@ -2270,9 +2296,27 @@ fn fit_flattening_bijection_with_eval<E: GradEvaluator>(
         }
     }
 
-    // Factorize P via faer self-adjoint eigendecomposition to form the permutation-equivariant
-    // symmetric inverse square root A = P^{-1/2} = U Lambda^{-1/2} U^T and inverse A^{-1} = P^{1/2}.
-    let Ok(evd) = prec.self_adjoint_eigen(Side::Lower) else {
+    // Factorize P via explicit `Par::Seq` self-adjoint eigendecomposition to form the
+    // permutation-equivariant symmetric inverse square root A = P^{-1/2} = U Lambda^{-1/2} U^T
+    // and inverse A^{-1} = P^{1/2} via 2 BLAS-3 GEMMs (`Par::Seq`).
+    let mut s_diag = Diag::<f64>::zeros(dim);
+    let mut u = Mat::<f64>::zeros(dim, dim);
+    let mut evd_mem = MemBuffer::new(self_adjoint_evd_scratch::<f64>(
+        dim,
+        ComputeEigenvectors::Yes,
+        Par::Seq,
+        Spec::default(),
+    ));
+    if self_adjoint_evd(
+        prec.as_ref(),
+        s_diag.as_mut(),
+        Some(u.as_mut()),
+        Par::Seq,
+        MemStack::new(&mut evd_mem),
+        Spec::default(),
+    )
+    .is_err()
+    {
         let diag = CompilerDiagnostics {
             n_non_center_rules: n_nc,
             n_ridge_edges: n_ridge,
@@ -2286,9 +2330,8 @@ fn fit_flattening_bijection_with_eval<E: GradEvaluator>(
             imh_accepts: 0,
         };
         return Ok(((*base_bijection).clone(), diag));
-    };
-    let u = evd.U();
-    let s = evd.S();
+    }
+    let s = s_diag.column_vector();
     let mut lam_max = f64::NEG_INFINITY;
     let mut eig_finite = true;
     for k in 0..dim {
@@ -2316,8 +2359,8 @@ fn fit_flattening_bijection_with_eval<E: GradEvaluator>(
     }
 
     let eig_floor = (1e-8_f64).max(1e-10 * lam_max);
-    let mut aff_mat = Mat::zeros(dim, dim);
-    let mut aff_inv = Mat::zeros(dim, dim);
+    let mut u_scaled_inv_sqrt = Mat::zeros(dim, dim);
+    let mut u_scaled_sqrt = Mat::zeros(dim, dim);
     let mut aff_log_abs_det = 0.0_f64;
     let mut lam_min = f64::INFINITY;
     for k in 0..dim {
@@ -2328,17 +2371,36 @@ fn fit_flattening_bijection_with_eval<E: GradEvaluator>(
         aff_log_abs_det -= 0.5 * lam.ln();
         for i in 0..dim {
             let u_ik = u[(i, k)];
-            for j in i..dim {
-                let prod = u_ik * u[(j, k)];
-                aff_mat[(i, j)] += inv_sqrt_lam * prod;
-                aff_inv[(i, j)] += sqrt_lam * prod;
-            }
+            u_scaled_inv_sqrt[(i, k)] = u_ik * inv_sqrt_lam;
+            u_scaled_sqrt[(i, k)] = u_ik * sqrt_lam;
         }
     }
+    let mut aff_mat = Mat::zeros(dim, dim);
+    let mut aff_inv = Mat::zeros(dim, dim);
+    matmul(
+        aff_mat.as_mut(),
+        Accum::Replace,
+        u_scaled_inv_sqrt.as_ref(),
+        u.transpose(),
+        1.0,
+        Par::Seq,
+    );
+    matmul(
+        aff_inv.as_mut(),
+        Accum::Replace,
+        u_scaled_sqrt.as_ref(),
+        u.transpose(),
+        1.0,
+        Par::Seq,
+    );
     for i in 0..dim {
         for j in (i + 1)..dim {
-            aff_mat[(j, i)] = aff_mat[(i, j)];
-            aff_inv[(j, i)] = aff_inv[(i, j)];
+            let s_ij = f64::midpoint(aff_mat[(i, j)], aff_mat[(j, i)]);
+            aff_mat[(i, j)] = s_ij;
+            aff_mat[(j, i)] = s_ij;
+            let inv_ij = f64::midpoint(aff_inv[(i, j)], aff_inv[(j, i)]);
+            aff_inv[(i, j)] = inv_ij;
+            aff_inv[(j, i)] = inv_ij;
         }
     }
     let kappa_before = (lam_max / lam_min).max(1.0);
