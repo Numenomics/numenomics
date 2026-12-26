@@ -10,23 +10,94 @@
 //!   [`numenomics_vnext::target::SyncOracleTarget`].
 
 use std::path::Path;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use numenomics_core::oracle::{DensityEvaluator, LocalOracle, SyncOracle};
 use numenomics_gpu::vnext_soa::{
     CheesHmcSoaConfig, ForcePrecisionMode, SoaParticleBuffer, SoaTarget,
-    run_persistent_chees_hmc_soa,
+    run_persistent_chees_hmc_soa_with_recorder,
 };
 use numenomics_ir::stan_mir::{LiftLevel, lift_stan_mir};
 use numenomics_stan::{BridgeStanConfig, BridgeStanError, BridgeStanOracle, StanDomainAdapter};
 use numenomics_vnext::target::SyncOracleTarget;
 use numenomics_vnext::{ModelInput, SoaBackend, SoaCheesOutput, Target, VNextError};
+use rayon::prelude::*;
+
+/// Measured first-batch `eval_soa` threshold (in microseconds) above which
+/// [`TargetSoaAdapter`] switches from zero-alloc serial evaluation to chunked Rayon
+/// parallelism across particles.
+const TARGET_SOA_PAR_THRESHOLD_US: u128 = 200;
+
+const PAR_MODE_UNPROBED: u8 = 0;
+const PAR_MODE_SERIAL: u8 = 1;
+const PAR_MODE_PARALLEL: u8 = 2;
+
+struct TargetSoaScratch {
+    pos: Vec<f64>,
+    grad: Vec<f64>,
+    /// Reusable flat `[n_particles, dim]` `AoS` gradient buffer used only when parallel chunked
+    /// evaluation is active.
+    grad_aos: Vec<f64>,
+}
 
 /// Bridges any `&dyn numenomics_vnext::Target` into [`SoaTarget`].
 struct TargetSoaAdapter<'a> {
     target: &'a dyn Target,
     eval_count: AtomicU64,
+    parallel_mode: AtomicU8,
+    scratch: Mutex<TargetSoaScratch>,
+}
+
+impl<'a> TargetSoaAdapter<'a> {
+    fn new(target: &'a dyn Target, dim: usize) -> Self {
+        Self {
+            target,
+            eval_count: AtomicU64::new(0),
+            parallel_mode: AtomicU8::new(PAR_MODE_UNPROBED),
+            scratch: Mutex::new(TargetSoaScratch {
+                pos: vec![0.0_f64; dim],
+                grad: vec![0.0_f64; dim],
+                grad_aos: Vec::new(),
+            }),
+        }
+    }
+
+    fn eval_serial(
+        &self,
+        q_buf: &SoaParticleBuffer,
+        logp_out: &mut [f64],
+        grad_out: &mut SoaParticleBuffer,
+        scratch: &mut TargetSoaScratch,
+    ) {
+        let dim = q_buf.dim();
+        let n_particles = q_buf.n_particles();
+        if scratch.pos.len() != dim {
+            scratch.pos.resize(dim, 0.0);
+        }
+        if scratch.grad.len() != dim {
+            scratch.grad.resize(dim, 0.0);
+        }
+        let pos = &mut scratch.pos;
+        let grad = &mut scratch.grad;
+        for (particle, lp_slot) in logp_out.iter_mut().enumerate().take(n_particles) {
+            for (coord, x_slot) in pos.iter_mut().enumerate().take(dim) {
+                *x_slot = q_buf.get(coord, particle);
+            }
+            let lp = self.target.log_density_grad(pos, grad);
+            *lp_slot = lp;
+            if lp.is_finite() {
+                for (coord, &gv) in grad.iter().enumerate().take(dim) {
+                    grad_out.set(coord, particle, gv);
+                }
+            } else {
+                for coord in 0..dim {
+                    grad_out.set(coord, particle, 0.0);
+                }
+            }
+        }
+    }
 }
 
 impl SoaTarget for TargetSoaAdapter<'_> {
@@ -42,17 +113,63 @@ impl SoaTarget for TargetSoaAdapter<'_> {
     ) {
         let dim = q_buf.dim();
         let n_particles = q_buf.n_particles();
-        let mut pos = vec![0.0_f64; dim];
-        let mut grad = vec![0.0_f64; dim];
-        for (particle, lp_slot) in logp_out.iter_mut().enumerate().take(n_particles) {
-            for (coord, x_slot) in pos.iter_mut().enumerate().take(dim) {
-                *x_slot = q_buf.get(coord, particle);
+        let mut scratch = self
+            .scratch
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mode = self.parallel_mode.load(Ordering::Relaxed);
+        if mode == PAR_MODE_UNPROBED {
+            let t0 = Instant::now();
+            self.eval_serial(q_buf, logp_out, grad_out, &mut scratch);
+            let elapsed_us = t0.elapsed().as_micros();
+            let chosen = if elapsed_us >= TARGET_SOA_PAR_THRESHOLD_US
+                && n_particles >= 2
+                && rayon::current_num_threads() > 1
+            {
+                PAR_MODE_PARALLEL
+            } else {
+                PAR_MODE_SERIAL
+            };
+            self.parallel_mode.store(chosen, Ordering::Relaxed);
+        } else if mode == PAR_MODE_PARALLEL && n_particles >= 2 {
+            let total = n_particles * dim;
+            if scratch.grad_aos.len() != total {
+                scratch.grad_aos.resize(total, 0.0);
             }
-            let lp = self.target.log_density_grad(&pos, &mut grad);
-            *lp_slot = lp;
-            for (coord, &gv) in grad.iter().enumerate().take(dim) {
-                grad_out.set(coord, particle, if lp.is_finite() { gv } else { 0.0 });
+            let n_threads = rayon::current_num_threads().max(1);
+            let chunk_particles = n_particles.div_ceil(n_threads * 2).max(1);
+            let target = self.target;
+            logp_out[..n_particles]
+                .par_chunks_mut(chunk_particles)
+                .zip(scratch.grad_aos.par_chunks_mut(chunk_particles * dim))
+                .enumerate()
+                .for_each_init(
+                    || vec![0.0_f64; dim],
+                    |pos, (chunk_idx, (lp_chunk, grad_chunk))| {
+                        let base_p = chunk_idx * chunk_particles;
+                        for (local_p, lp_slot) in lp_chunk.iter_mut().enumerate() {
+                            let particle = base_p + local_p;
+                            for (coord, x_slot) in pos.iter_mut().enumerate().take(dim) {
+                                *x_slot = q_buf.get(coord, particle);
+                            }
+                            let g_row = &mut grad_chunk[local_p * dim..(local_p + 1) * dim];
+                            let lp = target.log_density_grad(pos, g_row);
+                            *lp_slot = lp;
+                            if !lp.is_finite() {
+                                g_row.fill(0.0);
+                            }
+                        }
+                    },
+                );
+            let grad_aos = &scratch.grad_aos;
+            for coord in 0..dim {
+                let dst = grad_out.coord_slice_mut(coord);
+                for (particle, slot) in dst.iter_mut().enumerate().take(n_particles) {
+                    *slot = grad_aos[particle * dim + coord];
+                }
             }
+        } else {
+            self.eval_serial(q_buf, logp_out, grad_out, &mut scratch);
         }
         self.eval_count
             .fetch_add(n_particles as u64, Ordering::Relaxed);
@@ -108,63 +225,66 @@ impl SoaBackend for EngineSoaBackend {
         if n_chains == 0 || dim == 0 {
             return Ok(SoaCheesOutput::default());
         }
-        let mut q_buf = SoaParticleBuffer::with_default_align(dim, n_chains)
-            .map_err(|e| VNextError::Numerical(format!("SoA buffer init failed: {e}")))?;
-        let mut p_buf = SoaParticleBuffer::with_default_align(dim, n_chains)
-            .map_err(|e| VNextError::Numerical(format!("SoA momentum init failed: {e}")))?;
-        for (chain_idx, init) in inits.iter().enumerate() {
+        for init in inits {
             if init.len() != dim {
                 return Err(VNextError::InvalidInput(format!(
                     "SoA init length mismatch: expected {dim}, got {}",
                     init.len()
                 )));
             }
+        }
+        if n_steps == 0 {
+            return Ok(SoaCheesOutput {
+                chains: vec![Vec::new(); n_chains],
+                n_divergent: 0,
+                mean_accept: 0.0,
+                external_evals: 0,
+            });
+        }
+        let mut q_buf = SoaParticleBuffer::with_default_align(dim, n_chains)
+            .map_err(|e| VNextError::Numerical(format!("SoA buffer init failed: {e}")))?;
+        let mut p_buf = SoaParticleBuffer::with_default_align(dim, n_chains)
+            .map_err(|e| VNextError::Numerical(format!("SoA momentum init failed: {e}")))?;
+        for (chain_idx, init) in inits.iter().enumerate() {
             for (coord, &val) in init.iter().enumerate() {
                 q_buf.set(coord, chain_idx, val);
             }
         }
 
-        let adapter = TargetSoaAdapter {
-            target,
-            eval_count: AtomicU64::new(0),
-        };
+        let adapter = TargetSoaAdapter::new(target, dim);
         let mut chains = vec![Vec::with_capacity(n_steps); n_chains];
-        let mut total_accept = 0.0_f64;
-
-        for step in 0..n_steps {
-            let cfg = CheesHmcSoaConfig {
-                n_steps: 1,
-                n_leapfrog: n_leapfrog.max(1),
-                step_size,
-                momentum_persistence: 0.0,
-                halton_jitter: true,
-                inv_mass_diag: inv_mass_diag.to_vec(),
-                force_precision: self.force_precision,
-                seed,
-                step_offset: step as u64,
-            };
-            let res = run_persistent_chees_hmc_soa(&adapter, &mut q_buf, &mut p_buf, &cfg)
-                .map_err(|e| VNextError::Numerical(format!("SoA ChEES step failed: {e}")))?;
-            total_accept += res.accept_rate;
-            for (chain_idx, chain) in chains.iter_mut().enumerate() {
-                let mut draw = Vec::with_capacity(dim);
-                for coord in 0..dim {
-                    draw.push(q_buf.get(coord, chain_idx));
-                }
-                chain.push(draw);
-            }
-        }
-
-        #[allow(clippy::cast_precision_loss)]
-        let mean_accept = if n_steps > 0 {
-            total_accept / (n_steps as f64)
-        } else {
-            0.0
+        let cfg = CheesHmcSoaConfig {
+            n_steps,
+            n_leapfrog: n_leapfrog.max(1),
+            step_size,
+            momentum_persistence: 0.0,
+            halton_jitter: true,
+            inv_mass_diag: inv_mass_diag.to_vec(),
+            force_precision: self.force_precision,
+            seed,
+            step_offset: 0,
         };
+        let res = run_persistent_chees_hmc_soa_with_recorder(
+            &adapter,
+            &mut q_buf,
+            &mut p_buf,
+            &cfg,
+            |_step, q_state, _step_accepts| {
+                for (chain_idx, chain) in chains.iter_mut().enumerate() {
+                    let mut draw = Vec::with_capacity(dim);
+                    for coord in 0..dim {
+                        draw.push(q_state.get(coord, chain_idx));
+                    }
+                    chain.push(draw);
+                }
+            },
+        )
+        .map_err(|e| VNextError::Numerical(format!("SoA ChEES step failed: {e}")))?;
+
         Ok(SoaCheesOutput {
             chains,
             n_divergent: 0,
-            mean_accept,
+            mean_accept: res.accept_rate,
             // Evaluations through `target` are already counted by `Counted<T>` inside `Target`.
             external_evals: 0,
         })

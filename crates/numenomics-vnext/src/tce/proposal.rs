@@ -13,6 +13,7 @@
 //! ([`crate::tce::smc::IsRun`], [`crate::num`]).
 
 use numenomics_core::rng::Substream;
+use numenomics_core::simd;
 use numenomics_sbi::{ExternalProposalAdapter, ProposalContext};
 
 use crate::error::VNextError;
@@ -132,6 +133,35 @@ pub struct GaussianProposal {
     /// Lower Cholesky factor of the covariance (row-major).
     pub chol: Vec<f64>,
     log_det_half: f64,
+    is_diagonal: bool,
+    diag: Vec<f64>,
+    inv_diag: Vec<f64>,
+}
+
+fn detect_diagonal_chol(chol: &[f64], d: usize) -> (bool, Vec<f64>, Vec<f64>) {
+    if chol.len() != d * d {
+        return (false, Vec::new(), Vec::new());
+    }
+    for i in 0..d {
+        let row = &chol[i * d..(i + 1) * d];
+        for (j, &v) in row.iter().enumerate() {
+            if j != i && v != 0.0 {
+                return (false, Vec::new(), Vec::new());
+            }
+        }
+    }
+    let mut diag = Vec::with_capacity(d);
+    let mut inv_diag = Vec::with_capacity(d);
+    for i in 0..d {
+        let s = chol[i * d + i];
+        let inv_s = 1.0 / s;
+        if !(s.is_finite() && s > 0.0 && inv_s.is_finite()) {
+            return (false, Vec::new(), Vec::new());
+        }
+        diag.push(s);
+        inv_diag.push(inv_s);
+    }
+    (true, diag, inv_diag)
 }
 
 impl GaussianProposal {
@@ -150,10 +180,14 @@ impl GaussianProposal {
     pub fn from_chol(mean: Vec<f64>, chol: Vec<f64>) -> Self {
         let d = mean.len();
         let log_det_half = (0..d).map(|i| chol[i * d + i].ln()).sum();
+        let (is_diagonal, diag, inv_diag) = detect_diagonal_chol(&chol, d);
         Self {
             mean,
             chol,
             log_det_half,
+            is_diagonal,
+            diag,
+            inv_diag,
         }
     }
 
@@ -164,13 +198,41 @@ impl GaussianProposal {
         for i in 0..d {
             l[i * d + i] = s;
         }
-        Self::from_chol(mean, l)
+        let inv_s = 1.0 / s;
+        let is_diagonal = s.is_finite() && s > 0.0 && inv_s.is_finite();
+        let (diag, inv_diag) = if is_diagonal {
+            (vec![s; d], vec![inv_s; d])
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let log_det_half = (d as f64) * s.ln();
+        Self {
+            mean,
+            chol: l,
+            log_det_half,
+            is_diagonal,
+            diag,
+            inv_diag,
+        }
+    }
+
+    /// Whether the stored Cholesky factor is strictly diagonal (positive finite diagonal with
+    /// finite reciprocals), enabling the `O(d)` fast path.
+    #[must_use]
+    pub const fn is_diagonal(&self) -> bool {
+        self.is_diagonal
     }
 
     /// Covariance `L L^T`.
     pub fn cov(&self) -> Vec<f64> {
         let d = self.mean.len();
         let mut c = vec![0.0; d * d];
+        if self.is_diagonal {
+            for (i, &s) in self.diag.iter().enumerate() {
+                c[i * d + i] = s * s;
+            }
+            return c;
+        }
         for i in 0..d {
             for j in 0..d {
                 c[i * d + j] = (0..=i.min(j))
@@ -188,6 +250,14 @@ impl GaussianProposal {
 
     /// `L^{-1} (x - mean)`.
     pub fn whiten(&self, x: &[f64]) -> Vec<f64> {
+        if self.is_diagonal {
+            return x
+                .iter()
+                .zip(&self.mean)
+                .zip(&self.inv_diag)
+                .map(|((&xi, &mi), &inv_s)| (xi - mi) * inv_s)
+                .collect();
+        }
         let d = self.mean.len();
         let mut z: Vec<f64> = x.iter().zip(&self.mean).map(|(a, b)| a - b).collect();
         linalg::solve_lower(&self.chol, d, &mut z);
@@ -196,10 +266,83 @@ impl GaussianProposal {
 
     /// `L z + mean` (exact inverse of [`Self::whiten`]).
     pub fn unwhiten(&self, z: &[f64]) -> Vec<f64> {
+        if self.is_diagonal {
+            return self
+                .mean
+                .iter()
+                .zip(&self.diag)
+                .zip(z)
+                .map(|((&mi, &si), &zi)| mi + si * zi)
+                .collect();
+        }
         let d = self.mean.len();
         let lz = linalg::mul_lower(&self.chol, d, z);
         self.mean.iter().zip(lz).map(|(m, v)| m + v).collect()
     }
+}
+
+/// 4-way unrolled diagonal quadratic form `sum_i ((x[i] - mean[i]) * inv_diag[i])^2`
+/// using `as_chunks::<4>()` to eliminate per-element bounds checks and break FP add latency.
+#[inline]
+fn diag_quad_form(x: &[f64], mean: &[f64], inv_diag: &[f64]) -> f64 {
+    let d = mean.len();
+    let (xc, xr) = x[..d].as_chunks::<4>();
+    let (mc, mr) = mean[..d].as_chunks::<4>();
+    let (ic, ir) = inv_diag[..d].as_chunks::<4>();
+    let (mut q0, mut q1, mut q2, mut q3) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+    for ((xv, mv), iv) in xc.iter().zip(mc).zip(ic) {
+        let z0 = (xv[0] - mv[0]) * iv[0];
+        let z1 = (xv[1] - mv[1]) * iv[1];
+        let z2 = (xv[2] - mv[2]) * iv[2];
+        let z3 = (xv[3] - mv[3]) * iv[3];
+        q0 += z0 * z0;
+        q1 += z1 * z1;
+        q2 += z2 * z2;
+        q3 += z3 * z3;
+    }
+    let mut tail = 0.0_f64;
+    for ((&xv, &mv), &iv) in xr.iter().zip(mr).zip(ir) {
+        let z = (xv - mv) * iv;
+        tail += z * z;
+    }
+    ((q0 + q1) + (q2 + q3)) + tail
+}
+
+/// 4-way unrolled diagonal quadratic form + negated whitened precision gradient:
+/// computes `q = sum_i z_i^2` and writes `grad[i] = -z_i * inv_diag[i]`.
+#[inline]
+fn diag_quad_and_neg_grad(x: &[f64], mean: &[f64], inv_diag: &[f64], grad: &mut [f64]) -> f64 {
+    let d = mean.len();
+    let (xc, xr) = x[..d].as_chunks::<4>();
+    let (mc, mr) = mean[..d].as_chunks::<4>();
+    let (ic, ir) = inv_diag[..d].as_chunks::<4>();
+    let (gc, gr) = grad[..d].as_chunks_mut::<4>();
+    let (mut q0, mut q1, mut q2, mut q3) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+    for (((xv, mv), iv), gv) in xc.iter().zip(mc).zip(ic).zip(gc) {
+        let is0 = iv[0];
+        let is1 = iv[1];
+        let is2 = iv[2];
+        let is3 = iv[3];
+        let z0 = (xv[0] - mv[0]) * is0;
+        let z1 = (xv[1] - mv[1]) * is1;
+        let z2 = (xv[2] - mv[2]) * is2;
+        let z3 = (xv[3] - mv[3]) * is3;
+        q0 += z0 * z0;
+        q1 += z1 * z1;
+        q2 += z2 * z2;
+        q3 += z3 * z3;
+        gv[0] = -(z0 * is0);
+        gv[1] = -(z1 * is1);
+        gv[2] = -(z2 * is2);
+        gv[3] = -(z3 * is3);
+    }
+    let mut tail = 0.0_f64;
+    for (((&xv, &mv), &iv), gv) in xr.iter().zip(mr).zip(ir).zip(gr) {
+        let z = (xv - mv) * iv;
+        tail += z * z;
+        *gv = -(z * iv);
+    }
+    ((q0 + q1) + (q2 + q3)) + tail
 }
 
 impl Proposal for GaussianProposal {
@@ -208,17 +351,32 @@ impl Proposal for GaussianProposal {
     }
     fn sample(&self, rng: &mut Substream) -> Vec<f64> {
         let d = self.mean.len();
-        let z = sampling::std_normal_vec(rng, d);
+        let mut z = sampling::std_normal_vec(rng, d);
+        if self.is_diagonal {
+            for ((zi, &mi), &si) in z.iter_mut().zip(&self.mean).zip(&self.diag) {
+                *zi = mi + si * *zi;
+            }
+            return z;
+        }
         let lz = linalg::mul_lower(&self.chol, d, &z);
         self.mean.iter().zip(lz).map(|(m, v)| m + v).collect()
     }
     fn log_prob(&self, x: &[f64]) -> f64 {
+        let d = self.mean.len();
+        if self.is_diagonal {
+            let q = diag_quad_form(x, &self.mean, &self.inv_diag);
+            return -0.5 * q - self.log_det_half - d as f64 * HALF_LN_2PI;
+        }
         let z = self.whiten(x);
         let q: f64 = z.iter().map(|v| v * v).sum();
-        -0.5 * q - self.log_det_half - self.mean.len() as f64 * HALF_LN_2PI
+        -0.5 * q - self.log_det_half - d as f64 * HALF_LN_2PI
     }
     fn log_prob_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
         let d = self.mean.len();
+        if self.is_diagonal {
+            let q = diag_quad_and_neg_grad(x, &self.mean, &self.inv_diag, grad);
+            return -0.5 * q - self.log_det_half - d as f64 * HALF_LN_2PI;
+        }
         let z = self.whiten(x);
         let mut g = z.clone();
         linalg::solve_upper_t(&self.chol, d, &mut g);
@@ -264,9 +422,15 @@ impl Proposal for StudentTProposal {
     }
     fn sample(&self, rng: &mut Substream) -> Vec<f64> {
         let d = self.core.mean.len();
-        let z = sampling::std_normal_vec(rng, d);
+        let mut z = sampling::std_normal_vec(rng, d);
         let u = sampling::chi2_over_nu(rng, self.nu);
         let s = 1.0 / u.sqrt();
+        if self.core.is_diagonal {
+            for ((zi, &mi), &si) in z.iter_mut().zip(&self.core.mean).zip(&self.core.diag) {
+                *zi = mi + s * (si * *zi);
+            }
+            return z;
+        }
         let lz = linalg::mul_lower(&self.core.chol, d, &z);
         self.core
             .mean
@@ -276,16 +440,29 @@ impl Proposal for StudentTProposal {
             .collect()
     }
     fn log_prob(&self, x: &[f64]) -> f64 {
-        let z = self.core.whiten(x);
-        let q: f64 = z.iter().map(|v| v * v).sum();
-        let d = z.len() as f64;
+        let dim = self.core.mean.len();
+        let q: f64 = if self.core.is_diagonal {
+            diag_quad_form(x, &self.core.mean, &self.core.inv_diag)
+        } else {
+            let z = self.core.whiten(x);
+            z.iter().map(|v| v * v).sum()
+        };
+        let d = dim as f64;
         self.log_norm - f64::midpoint(self.nu, d) * (q / self.nu).ln_1p()
     }
     fn log_prob_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
         let dim = self.core.mean.len();
+        let d = dim as f64;
+        if self.core.is_diagonal {
+            let q = diag_quad_and_neg_grad(x, &self.core.mean, &self.core.inv_diag, grad);
+            let scale = (self.nu + d) / (self.nu + q);
+            for gi in &mut grad[..dim] {
+                *gi *= scale;
+            }
+            return self.log_norm - f64::midpoint(self.nu, d) * (q / self.nu).ln_1p();
+        }
         let z = self.core.whiten(x);
         let q: f64 = z.iter().map(|v| v * v).sum();
-        let d = dim as f64;
         let scale = (self.nu + d) / (self.nu + q);
         let mut g = z;
         linalg::solve_upper_t(&self.core.chol, dim, &mut g);
@@ -296,6 +473,18 @@ impl Proposal for StudentTProposal {
     }
 }
 
+/// Cached shared-core parameters for the 2-component diagonal defensive mixture
+/// `(1 - lambda) N(mu, diag(s^2)) + lambda t_nu(mu, diag(s^2))`, allowing a single
+/// `O(d)` pass to compute both component densities and their blended gradient.
+#[derive(Clone, Debug)]
+struct SharedDiagDefensivePair {
+    mean: Vec<f64>,
+    inv_diag: Vec<f64>,
+    gauss_const: f64,
+    t_log_norm: f64,
+    t_nu: f64,
+}
+
 /// Finite mixture `sum_c lambda_c q_c`.
 ///
 /// Its per-component responsibilities `r_c(x) = lambda_c q_c(x) / q(x)`
@@ -304,20 +493,25 @@ impl Proposal for StudentTProposal {
 /// reweighting ([`crate::tce::pathfinder::second_moment_reweight`]).
 pub struct MixtureProposal {
     components: Vec<Box<dyn Proposal>>,
-    log_weights: Vec<f64>,
+    weights: Box<[f64]>,
+    log_weights: Box<[f64]>,
     /// The last component is a defensive tail (its weight is the defensive `lambda`).
     defensive_tail: bool,
     /// Caller-certified `C >= 1` with `pi <= C q_core`.
     domination: Option<f64>,
+    /// Fast-path cache for [`Self::defensive`] when the core Gaussian is diagonal.
+    diag_defensive_pair: Option<Box<SharedDiagDefensivePair>>,
 }
 
 impl core::fmt::Debug for MixtureProposal {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("MixtureProposal")
             .field("n_components", &self.components.len())
+            .field("weights", &self.weights)
             .field("log_weights", &self.log_weights)
             .field("defensive_tail", &self.defensive_tail)
             .field("domination", &self.domination)
+            .field("diag_defensive_pair", &self.diag_defensive_pair.is_some())
             .finish()
     }
 }
@@ -335,11 +529,14 @@ impl MixtureProposal {
         if components.iter().any(|c| c.dim() != d) || weights.iter().any(|w| !(*w > 0.0)) {
             return Err(VNextError::InvalidInput("mixture dims / weights".into()));
         }
+        let (norm_w, log_w) = normalized_weights_and_logs(weights);
         Ok(Self {
             components,
-            log_weights: normalized_log_weights(weights),
+            weights: norm_w,
+            log_weights: log_w,
             defensive_tail: false,
             domination: None,
+            diag_defensive_pair: None,
         })
     }
 
@@ -374,7 +571,18 @@ impl MixtureProposal {
     /// Propagates [`Self::new`] errors.
     pub fn defensive(core: GaussianProposal, lambda: f64) -> Result<Self, VNextError> {
         let t = StudentTProposal::new(core.clone(), 3.0);
-        Self::defensive_mixture(vec![Box::new(core)], &[1.0], Box::new(t), lambda)
+        let pair = core.is_diagonal.then(|| {
+            Box::new(SharedDiagDefensivePair {
+                mean: core.mean.clone(),
+                inv_diag: core.inv_diag.clone(),
+                gauss_const: -core.log_det_half - (core.mean.len() as f64) * HALF_LN_2PI,
+                t_log_norm: t.log_norm,
+                t_nu: t.nu,
+            })
+        });
+        let mut m = Self::defensive_mixture(vec![Box::new(core)], &[1.0], Box::new(t), lambda)?;
+        m.diag_defensive_pair = pair;
+        Ok(m)
     }
 
     /// Attach a caller-certified domination constant `c >= 1` (`pi <= c q_core`, `q_core`
@@ -400,7 +608,7 @@ impl MixtureProposal {
 
     /// Normalized mixture weights `lambda_c`.
     pub fn weights(&self) -> Vec<f64> {
-        self.log_weights.iter().map(|l| l.exp()).collect()
+        self.weights.to_vec()
     }
 
     /// Indices of the core (non-defensive) components.
@@ -422,7 +630,7 @@ impl MixtureProposal {
         {
             return Err(VNextError::InvalidInput("mixture weights".into()));
         }
-        let new = normalized_log_weights(weights);
+        let (norm_w, new) = normalized_weights_and_logs(weights);
         let core = self.core_components();
         let core_mass = |lw: &[f64]| logsumexp(&lw[core.clone()]);
         let (old_core, new_core) = (core_mass(&self.log_weights), core_mass(&new));
@@ -434,6 +642,7 @@ impl MixtureProposal {
             .domination
             .map(|c| c * worst.exp().max(1.0))
             .filter(|c| c.is_finite());
+        self.weights = norm_w;
         self.log_weights = new;
         Ok(())
     }
@@ -442,7 +651,7 @@ impl MixtureProposal {
     pub fn log_joint(&self, x: &[f64]) -> Vec<f64> {
         self.components
             .iter()
-            .zip(&self.log_weights)
+            .zip(self.log_weights.iter())
             .map(|(c, lw)| c.log_prob(x) + lw)
             .collect()
     }
@@ -461,11 +670,50 @@ impl MixtureProposal {
     pub fn balance_weights(&self, x: &[f64]) -> Vec<f64> {
         self.responsibilities(x)
     }
+
+    fn log_prob_grad_with_scratch(&self, x: &[f64], grad: &mut [f64], g: &mut [f64]) -> f64 {
+        let d = x.len();
+        let mut m = f64::NEG_INFINITY;
+        let mut sum = 0.0;
+        for (c, &lw) in self.components.iter().zip(self.log_weights.iter()) {
+            let t = c.log_prob_grad(x, g) + lw;
+            if !(t > f64::NEG_INFINITY) {
+                continue;
+            }
+            if m == f64::NEG_INFINITY {
+                m = t;
+                sum = 1.0;
+                grad[..d].copy_from_slice(&g[..d]);
+            } else if t > m {
+                let r = (m - t).exp();
+                sum = sum * r + 1.0;
+                for (gi, &gc) in grad[..d].iter_mut().zip(&g[..d]) {
+                    *gi = *gi * r + gc;
+                }
+                m = t;
+            } else {
+                let e = (t - m).exp();
+                sum += e;
+                simd::axpy(&mut grad[..d], e, &g[..d]);
+            }
+        }
+        if !(sum > 0.0) {
+            grad[..d].fill(0.0);
+            return f64::NEG_INFINITY;
+        }
+        let inv_sum = 1.0 / sum;
+        for gi in &mut grad[..d] {
+            *gi *= inv_sum;
+        }
+        m + sum.ln()
+    }
 }
 
-fn normalized_log_weights(weights: &[f64]) -> Vec<f64> {
+fn normalized_weights_and_logs(weights: &[f64]) -> (Box<[f64]>, Box<[f64]>) {
     let s: f64 = weights.iter().sum();
-    weights.iter().map(|w| (w / s).ln()).collect()
+    let norm: Box<[f64]> = weights.iter().map(|w| w / s).collect();
+    let logs: Box<[f64]> = norm.iter().map(|w| w.ln()).collect();
+    (norm, logs)
 }
 
 impl Proposal for MixtureProposal {
@@ -473,47 +721,80 @@ impl Proposal for MixtureProposal {
         self.components[0].dim()
     }
     fn sample(&self, rng: &mut Substream) -> Vec<f64> {
-        let w: Vec<f64> = self.log_weights.iter().map(|l| l.exp()).collect();
-        let c = sampling::categorical(rng, &w);
+        let c = sampling::categorical(rng, &self.weights);
         self.components[c].sample(rng)
     }
     fn log_prob(&self, x: &[f64]) -> f64 {
-        logsumexp(&self.log_joint(x))
-    }
-    fn log_prob_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
-        // Streaming responsibility-weighted gradient (online log-sum-exp): one component
-        // scratch, accumulated straight into `grad`, no per-component gradient vectors.
-        let d = x.len();
-        let mut g = vec![0.0; d];
+        if let Some(pair) = &self.diag_defensive_pair {
+            let d = pair.mean.len() as f64;
+            let q = diag_quad_form(x, &pair.mean, &pair.inv_diag);
+            let t0 = -0.5 * q + pair.gauss_const + self.log_weights[0];
+            let t1 = pair.t_log_norm - f64::midpoint(pair.t_nu, d) * (q / pair.t_nu).ln_1p()
+                + self.log_weights[1];
+            let m = t0.max(t1);
+            if !m.is_finite() {
+                return f64::NEG_INFINITY;
+            }
+            let sum = (t0 - m).exp() + (t1 - m).exp();
+            return m + sum.ln();
+        }
         let mut m = f64::NEG_INFINITY;
-        let mut sum = 0.0;
-        grad[..d].fill(0.0);
-        for (c, lw) in self.components.iter().zip(&self.log_weights) {
-            let t = c.log_prob_grad(x, &mut g) + lw;
+        let mut sum = 0.0_f64;
+        for (c, &lw) in self.components.iter().zip(self.log_weights.iter()) {
+            let t = c.log_prob(x) + lw;
             if !(t > f64::NEG_INFINITY) {
                 continue;
             }
-            if t > m {
-                let r = (m - t).exp();
-                sum *= r;
-                for gi in &mut grad[..d] {
-                    *gi *= r;
-                }
+            if m == f64::NEG_INFINITY {
                 m = t;
-            }
-            let e = (t - m).exp();
-            sum += e;
-            for (gi, gc) in grad[..d].iter_mut().zip(&g) {
-                *gi += e * gc;
+                sum = 1.0;
+            } else if t > m {
+                sum = sum * (m - t).exp() + 1.0;
+                m = t;
+            } else {
+                sum += (t - m).exp();
             }
         }
         if !(sum > 0.0) {
-            return f64::NEG_INFINITY;
+            f64::NEG_INFINITY
+        } else {
+            m + sum.ln()
         }
-        for gi in &mut grad[..d] {
-            *gi /= sum;
+    }
+    fn log_prob_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
+        if let Some(pair) = &self.diag_defensive_pair {
+            let dim = pair.mean.len();
+            let d = dim as f64;
+            let q = diag_quad_and_neg_grad(x, &pair.mean, &pair.inv_diag, grad);
+            let t0 = -0.5 * q + pair.gauss_const + self.log_weights[0];
+            let t1 = pair.t_log_norm - f64::midpoint(pair.t_nu, d) * (q / pair.t_nu).ln_1p()
+                + self.log_weights[1];
+            let m = t0.max(t1);
+            if !m.is_finite() {
+                grad[..dim].fill(0.0);
+                return f64::NEG_INFINITY;
+            }
+            let e0 = (t0 - m).exp();
+            let e1 = (t1 - m).exp();
+            let sum = e0 + e1;
+            let t_scale = (pair.t_nu + d) / (pair.t_nu + q);
+            let blend = (e0 + e1 * t_scale) / sum;
+            for gi in &mut grad[..dim] {
+                *gi *= blend;
+            }
+            return m + sum.ln();
         }
-        m + sum.ln()
+        // Streaming responsibility-weighted gradient (online log-sum-exp): stack scratch
+        // for `d <= 256` (zero heap allocations), heap fallback for larger `d`.
+        const STACK_DIM: usize = 256;
+        let d = x.len();
+        if d <= STACK_DIM {
+            let mut stack_g = [0.0_f64; STACK_DIM];
+            self.log_prob_grad_with_scratch(x, grad, &mut stack_g[..d])
+        } else {
+            let mut heap_g = vec![0.0_f64; d];
+            self.log_prob_grad_with_scratch(x, grad, &mut heap_g)
+        }
     }
     fn basin_centers(&self) -> Vec<Vec<f64>> {
         self.components
@@ -523,7 +804,7 @@ impl Proposal for MixtureProposal {
     }
     fn defensive_weight(&self) -> Option<f64> {
         self.defensive_tail
-            .then(|| self.log_weights.last().map(|l| l.exp()))
+            .then(|| self.weights.last().copied())
             .flatten()
     }
     fn domination_certificate(&self) -> Option<DominationCertificate> {
@@ -533,7 +814,7 @@ impl Proposal for MixtureProposal {
     fn basin_charts(&self) -> Vec<(&GaussianProposal, f64)> {
         self.core_components()
             .flat_map(|c| {
-                let w = self.log_weights[c].exp();
+                let w = self.weights[c];
                 let mut charts = self.components[c].basin_charts();
                 for (_, cw) in &mut charts {
                     *cw *= w;
