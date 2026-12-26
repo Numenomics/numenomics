@@ -1,0 +1,21 @@
+[package]
+name = "numenomics-ref"
+description = "Zero-shared-kernel Reference Interpreter for Numenomics ModelGraph v2: direct log-density evaluation, exact discrete marginalization, independent finite-difference gradient oracle, and explicit Outcome::Fault reporting"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+numenomics-model = { path = "../numenomics-model" }
+thiserror.workspace = true
+
+[dev-dependencies]
+numenomics-syntax = { path = "../numenomics-syntax" }
+
+[lints]
+workspace = true

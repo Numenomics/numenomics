@@ -894,6 +894,23 @@ name = "numenomics-kernels"
 version = "0.5.3"
 
 [[package]]
+name = "numenomics-model"
+version = "0.5.3"
+dependencies = [
+ "serde",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "numenomics-ref"
+version = "0.5.3"
+dependencies = [
+ "numenomics-model",
+ "numenomics-syntax",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "numenomics-sbi"
 version = "0.5.3"
 dependencies = [
@@ -916,6 +933,14 @@ dependencies = [
  "numenomics-core",
  "serde",
  "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "numenomics-syntax"
+version = "0.5.3"
+dependencies = [
+ "numenomics-model",
  "thiserror 2.0.21",
 ]
 

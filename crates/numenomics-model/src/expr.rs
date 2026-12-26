@@ -1,0 +1,820 @@
+//! Expression DAG (the 8 canonical expression ops) and structured `LinOp` algebra.
+
+use crate::hash::CanonicalEncoder;
+use crate::span::SourceSpan;
+use crate::types::{DimId, ExprId, KernelId, VarId};
+use serde::{Deserialize, Serialize};
+
+/// Compile-time scalar literal value.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub enum Literal {
+    /// Real-valued constant (`f64`).
+    Real(f64),
+    /// Signed integer constant.
+    Int(i64),
+    /// Boolean constant.
+    Bool(bool),
+}
+
+impl Literal {
+    pub(crate) fn encode_canonical(self, enc: &mut CanonicalEncoder) {
+        match self {
+            Self::Real(v) => {
+                enc.write_tag(0);
+                enc.write_f64(v);
+            }
+            Self::Int(v) => {
+                enc.write_tag(1);
+                enc.write_i64(v);
+            }
+            Self::Bool(v) => {
+                enc.write_tag(2);
+                enc.write_bool(v);
+            }
+        }
+    }
+}
+
+/// Atomic expression leaf (Op 1 of 8: `Const/Ref`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub enum Atom {
+    /// Compile-time scalar literal.
+    Const(Literal),
+    /// Reference to a declared variable.
+    Ref(VarId),
+    /// Current loop index of an enclosing plate.
+    ///
+    /// Reading the numeric value of `PlateIndex(dim)` is statically forbidden
+    /// when `dim.kind == DimKind::Set` (enforcing permutation symmetry by typing).
+    PlateIndex(DimId),
+    /// Constant tensor filled with `value` over explicit `dims`.
+    Fill {
+        /// Scalar fill literal.
+        value: Literal,
+    },
+}
+
+/// Elementwise map operator (Op 2 of 8: `Map`).
+///
+/// Broadcasting is strictly by `DimId` identity; new dimensions are introduced
+/// only via `plate` or explicit `Expand(DimId)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum MapOp {
+    // Unary numeric
+    /// Arithmetic negation `-x`.
+    Neg,
+    /// Exponential `exp(x)`.
+    Exp,
+    /// Natural logarithm `ln(x)`.
+    Log,
+    /// Numerically stable `ln(1 + x)`.
+    Log1p,
+    /// Square root `sqrt(x)`.
+    Sqrt,
+    /// Absolute value `|x|`.
+    Abs,
+    /// Hyperbolic tangent `tanh(x)`.
+    Tanh,
+    /// Logistic sigmoid `1 / (1 + exp(-x))`.
+    Sigmoid,
+    /// Softplus `ln(1 + exp(x))`.
+    Softplus,
+    /// Logit `ln(x / (1 - x))`.
+    Logit,
+    /// Sine `sin(x)`.
+    Sin,
+    /// Cosine `cos(x)`.
+    Cos,
+    /// Square `x^2`.
+    Square,
+    /// Reciprocal `1 / x`.
+    Inv,
+    /// Rectified linear unit `max(0, x)`.
+    Relu,
+    /// Logical negation `!x`.
+    Not,
+    /// Explicit dimension broadcast introducing `DimId`.
+    Expand(DimId),
+
+    // Binary numeric
+    /// Addition `a + b`.
+    Add,
+    /// Subtraction `a - b`.
+    Sub,
+    /// Multiplication `a * b`.
+    Mul,
+    /// Division `a / b`.
+    Div,
+    /// Power `a ^ b`.
+    Pow,
+
+    // Comparisons & logical
+    /// Less than `a < b`.
+    Lt,
+    /// Less than or equal `a <= b`.
+    Le,
+    /// Greater than `a > b`.
+    Gt,
+    /// Greater than or equal `a >= b`.
+    Ge,
+    /// Equality `a == b`.
+    Eq,
+    /// Inequality `a != b`.
+    Ne,
+    /// Logical conjunction `a && b`.
+    And,
+    /// Logical disjunction `a || b`.
+    Or,
+
+    // Guarded conditional (RFC §8 Rule 2: never evaluates untaken branch)
+    /// Guarded ternary `select(cond, then_expr, else_expr)`.
+    Select,
+}
+
+impl MapOp {
+    /// Expected number of operand expressions.
+    #[must_use]
+    pub const fn arity(self) -> usize {
+        match self {
+            Self::Neg
+            | Self::Exp
+            | Self::Log
+            | Self::Log1p
+            | Self::Sqrt
+            | Self::Abs
+            | Self::Tanh
+            | Self::Sigmoid
+            | Self::Softplus
+            | Self::Logit
+            | Self::Sin
+            | Self::Cos
+            | Self::Square
+            | Self::Inv
+            | Self::Relu
+            | Self::Not
+            | Self::Expand(_) => 1,
+            Self::Add
+            | Self::Sub
+            | Self::Mul
+            | Self::Div
+            | Self::Pow
+            | Self::Lt
+            | Self::Le
+            | Self::Gt
+            | Self::Ge
+            | Self::Eq
+            | Self::Ne
+            | Self::And
+            | Self::Or => 2,
+            Self::Select => 3,
+        }
+    }
+
+    pub(crate) fn encode_canonical(self, enc: &mut CanonicalEncoder) {
+        let tag: u8 = match self {
+            Self::Neg => 0,
+            Self::Exp => 1,
+            Self::Log => 2,
+            Self::Log1p => 3,
+            Self::Sqrt => 4,
+            Self::Abs => 5,
+            Self::Tanh => 6,
+            Self::Sigmoid => 7,
+            Self::Softplus => 8,
+            Self::Logit => 9,
+            Self::Sin => 10,
+            Self::Cos => 11,
+            Self::Square => 12,
+            Self::Inv => 13,
+            Self::Relu => 14,
+            Self::Not => 15,
+            Self::Expand(dim) => {
+                enc.write_tag(16);
+                enc.write_u32(dim.0);
+                return;
+            }
+            Self::Add => 17,
+            Self::Sub => 18,
+            Self::Mul => 19,
+            Self::Div => 20,
+            Self::Pow => 21,
+            Self::Lt => 22,
+            Self::Le => 23,
+            Self::Gt => 24,
+            Self::Ge => 25,
+            Self::Eq => 26,
+            Self::Ne => 27,
+            Self::And => 28,
+            Self::Or => 29,
+            Self::Select => 30,
+        };
+        enc.write_tag(tag);
+    }
+}
+
+/// Associative reduction monoid (Op 3 of 8: `Reduce`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ReduceOp {
+    /// Arithmetic sum `∑ x`.
+    Sum,
+    /// Arithmetic product `∏ x`.
+    Prod,
+    /// Numerically stable `log(∑ exp(x))`.
+    LogSumExp,
+    /// Maximum element.
+    Max,
+    /// Minimum element.
+    Min,
+    /// Arithmetic mean.
+    Mean,
+}
+
+impl ReduceOp {
+    pub(crate) fn encode_canonical(self, enc: &mut CanonicalEncoder) {
+        let tag: u8 = match self {
+            Self::Sum => 0,
+            Self::Prod => 1,
+            Self::LogSumExp => 2,
+            Self::Max => 3,
+            Self::Min => 4,
+            Self::Mean => 5,
+        };
+        enc.write_tag(tag);
+    }
+}
+
+/// Built-in covariance kernel family for [`LinOp::Kernel`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum GpKernel {
+    /// Squared-exponential / RBF: `α² exp(-‖x - x'‖² / (2 ℓ²))`.
+    Rbf,
+    /// Matérn 3/2: `α² (1 + √3 r/ℓ) exp(-√3 r/ℓ)`.
+    Matern32,
+    /// Matérn 5/2: `α² (1 + √5 r/ℓ + 5 r²/(3 ℓ²)) exp(-√5 r/ℓ)`.
+    Matern52,
+    /// Linear dot-product kernel: `α² (x · x')`.
+    Linear,
+    /// White-noise diagonal kernel: `σ² δ_{ij}`.
+    WhiteNoise,
+}
+
+impl GpKernel {
+    /// Expected number of hyperparameter expressions (`params`).
+    #[must_use]
+    pub const fn param_count(self) -> usize {
+        match self {
+            Self::Rbf | Self::Matern32 | Self::Matern52 => 2, // (alpha, lengthscale)
+            Self::Linear | Self::WhiteNoise => 1,             // (scale/variance)
+        }
+    }
+
+    pub(crate) fn encode_canonical(self, enc: &mut CanonicalEncoder) {
+        let tag: u8 = match self {
+            Self::Rbf => 0,
+            Self::Matern32 => 1,
+            Self::Matern52 => 2,
+            Self::Linear => 3,
+            Self::WhiteNoise => 4,
+        };
+        enc.write_tag(tag);
+    }
+}
+
+/// Algebraic positive-semidefinite / positive-definite witness for a [`LinOp`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PsdStatus {
+    /// Guaranteed symmetric positive definite by algebraic closure.
+    GuaranteedPd,
+    /// Guaranteed symmetric positive semidefinite by algebraic closure.
+    GuaranteedPsd,
+    /// Requires runtime / explicit PSD verification (e.g., arbitrary dense matrix).
+    RequiresCheck,
+}
+
+/// Structured linear-operator algebra (Op 6 of 8: `LinOp`).
+///
+/// Regression, random effects, GPs, ICAR, and Kalman models all normalize into
+/// `LogQuad` over `LinOp`. Dense Cholesky, Schur, Woodbury, and Kalman become
+/// solver choices for one elimination rule.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum LinOp {
+    /// Diagonal operator from a 1D vector expression `diag(v)` on `[dim]`.
+    Diag {
+        /// Dimension on which the diagonal operator acts.
+        dim: DimId,
+        /// Diagonal entries expression (shape `[dim]` or scalar).
+        diag: ExprId,
+    },
+    /// General dense square operator on `[dim, dim]`.
+    Dense {
+        /// Dimension on which the dense operator acts.
+        dim: DimId,
+        /// Matrix expression of shape `[dim, dim]`.
+        matrix: ExprId,
+    },
+    /// Sparse coordinate-list operator on `[dim, dim]`.
+    Sparse {
+        /// Dimension on which the sparse operator acts.
+        dim: DimId,
+        /// Row indices.
+        rows: Vec<usize>,
+        /// Column indices.
+        cols: Vec<usize>,
+        /// Nonzero values expression.
+        values: ExprId,
+    },
+    /// Low-rank plus diagonal operator `U D U^T` (or `U U^T + diag(d)`).
+    LowRank {
+        /// Outer dimension.
+        dim: DimId,
+        /// Low-rank factor `U` of shape `[dim, rank]`.
+        factor: ExprId,
+        /// Diagonal term `d` of shape `[dim]` (or scalar).
+        diag: ExprId,
+    },
+    /// Kronecker product `A ⊗ B`.
+    Kron(Box<Self>, Box<Self>),
+    /// Block-diagonal operator indexed across a plate `dim`.
+    BlockDiag {
+        /// Outer plate dimension.
+        dim: DimId,
+        /// Inner block operator.
+        block: Box<Self>,
+    },
+    /// Positive-definite GP covariance kernel `K(x, x; θ)` over `[dim, dim]`.
+    Kernel {
+        /// Dimension of input points.
+        dim: DimId,
+        /// Kernel family.
+        kernel: GpKernel,
+        /// Input locations `x` of shape `[dim]` or `[dim, features]`.
+        inputs: ExprId,
+        /// Hyperparameter expressions (e.g., `[alpha, ell]`).
+        params: Vec<ExprId>,
+    },
+    /// Linear-Gaussian state-space operator over a `Seq` dimension.
+    StateSpace {
+        /// Ordered sequence dimension (`DimKind::Seq`).
+        seq_dim: DimId,
+        /// State transition expression.
+        transition: ExprId,
+        /// Process noise covariance expression.
+        process_cov: ExprId,
+    },
+    /// Sum of conformable linear operators `A_1 + ... + A_k`.
+    Sum(Vec<Self>),
+    /// Scalar multiple `c · A`.
+    Scale {
+        /// Scalar multiplier expression.
+        scalar: ExprId,
+        /// Inner linear operator.
+        op: Box<Self>,
+    },
+    /// Symmetric congruence `A^T · M · A` (or `A^T · A` when `inner` is `None`).
+    Congruence {
+        /// Design matrix `A`.
+        design: ExprId,
+        /// Optional inner symmetric operator `M`.
+        inner: Option<Box<Self>>,
+    },
+}
+
+impl LinOp {
+    /// Collects all direct `ExprId` children inside this linear operator.
+    pub fn collect_exprs(&self, out: &mut Vec<ExprId>) {
+        match self {
+            Self::Diag { diag, .. } => out.push(*diag),
+            Self::Dense { matrix, .. } => out.push(*matrix),
+            Self::Sparse { values, .. } => out.push(*values),
+            Self::LowRank { factor, diag, .. } => {
+                out.push(*factor);
+                out.push(*diag);
+            }
+            Self::Kron(a, b) => {
+                a.collect_exprs(out);
+                b.collect_exprs(out);
+            }
+            Self::BlockDiag { block, .. } => block.collect_exprs(out),
+            Self::Kernel { inputs, params, .. } => {
+                out.push(*inputs);
+                out.extend_from_slice(params);
+            }
+            Self::StateSpace {
+                transition,
+                process_cov,
+                ..
+            } => {
+                out.push(*transition);
+                out.push(*process_cov);
+            }
+            Self::Sum(ops) => {
+                for op in ops {
+                    op.collect_exprs(out);
+                }
+            }
+            Self::Scale { scalar, op } => {
+                out.push(*scalar);
+                op.collect_exprs(out);
+            }
+            Self::Congruence { design, inner } => {
+                out.push(*design);
+                if let Some(m) = inner {
+                    m.collect_exprs(out);
+                }
+            }
+        }
+    }
+
+    /// Returns the primary dimension this operator acts on, if single-dim.
+    #[must_use]
+    pub fn primary_dim(&self) -> Option<DimId> {
+        match self {
+            Self::Diag { dim, .. }
+            | Self::Dense { dim, .. }
+            | Self::Sparse { dim, .. }
+            | Self::LowRank { dim, .. }
+            | Self::BlockDiag { dim, .. }
+            | Self::Kernel { dim, .. } => Some(*dim),
+            Self::StateSpace { seq_dim, .. } => Some(*seq_dim),
+            Self::Sum(ops) => ops.first().and_then(Self::primary_dim),
+            Self::Scale { op, .. } => op.primary_dim(),
+            Self::Kron(_, _) | Self::Congruence { .. } => None,
+        }
+    }
+
+    /// Structural algebraic PSD analysis via closure rules (`Sum`, `Congruence`,
+    /// `Kernel`, `Diag` with positive support).
+    #[must_use]
+    pub fn structural_psd(&self, is_strictly_positive: &dyn Fn(ExprId) -> bool) -> PsdStatus {
+        match self {
+            Self::Diag { diag, .. } | Self::LowRank { diag, .. } => {
+                if is_strictly_positive(*diag) {
+                    PsdStatus::GuaranteedPd
+                } else {
+                    PsdStatus::RequiresCheck
+                }
+            }
+            Self::Kernel { kernel, params, .. } => match kernel {
+                GpKernel::WhiteNoise => {
+                    if params.first().is_some_and(|&p| is_strictly_positive(p)) {
+                        PsdStatus::GuaranteedPd
+                    } else {
+                        PsdStatus::RequiresCheck
+                    }
+                }
+                GpKernel::Rbf | GpKernel::Matern32 | GpKernel::Matern52 | GpKernel::Linear => {
+                    PsdStatus::GuaranteedPsd
+                }
+            },
+            Self::Sum(ops) => {
+                let mut any_pd = false;
+                for op in ops {
+                    match op.structural_psd(is_strictly_positive) {
+                        PsdStatus::GuaranteedPd => any_pd = true,
+                        PsdStatus::GuaranteedPsd => {}
+                        PsdStatus::RequiresCheck => return PsdStatus::RequiresCheck,
+                    }
+                }
+                if any_pd {
+                    PsdStatus::GuaranteedPd
+                } else {
+                    PsdStatus::GuaranteedPsd
+                }
+            }
+            Self::Scale { scalar, op } => {
+                if !is_strictly_positive(*scalar) {
+                    return PsdStatus::RequiresCheck;
+                }
+                op.structural_psd(is_strictly_positive)
+            }
+            Self::BlockDiag { block, .. } => block.structural_psd(is_strictly_positive),
+            Self::Kron(a, b) => {
+                match (
+                    a.structural_psd(is_strictly_positive),
+                    b.structural_psd(is_strictly_positive),
+                ) {
+                    (PsdStatus::GuaranteedPd, PsdStatus::GuaranteedPd) => PsdStatus::GuaranteedPd,
+                    (
+                        PsdStatus::GuaranteedPd | PsdStatus::GuaranteedPsd,
+                        PsdStatus::GuaranteedPd | PsdStatus::GuaranteedPsd,
+                    ) => PsdStatus::GuaranteedPsd,
+                    _ => PsdStatus::RequiresCheck,
+                }
+            }
+            Self::Congruence { inner, .. } => match inner {
+                None => PsdStatus::GuaranteedPsd,
+                Some(m) => match m.structural_psd(is_strictly_positive) {
+                    PsdStatus::GuaranteedPd | PsdStatus::GuaranteedPsd => PsdStatus::GuaranteedPsd,
+                    PsdStatus::RequiresCheck => PsdStatus::RequiresCheck,
+                },
+            },
+            Self::Dense { .. } | Self::Sparse { .. } | Self::StateSpace { .. } => {
+                PsdStatus::RequiresCheck
+            }
+        }
+    }
+
+    pub(crate) fn encode_canonical(&self, enc: &mut CanonicalEncoder) {
+        match self {
+            Self::Diag { dim, diag } => {
+                enc.write_tag(0);
+                enc.write_u32(dim.0);
+                enc.write_u32(diag.0);
+            }
+            Self::Dense { dim, matrix } => {
+                enc.write_tag(1);
+                enc.write_u32(dim.0);
+                enc.write_u32(matrix.0);
+            }
+            Self::Sparse {
+                dim,
+                rows,
+                cols,
+                values,
+            } => {
+                enc.write_tag(2);
+                enc.write_u32(dim.0);
+                enc.write_slice(rows, |e, &r| e.write_usize(r));
+                enc.write_slice(cols, |e, &c| e.write_usize(c));
+                enc.write_u32(values.0);
+            }
+            Self::LowRank { dim, factor, diag } => {
+                enc.write_tag(3);
+                enc.write_u32(dim.0);
+                enc.write_u32(factor.0);
+                enc.write_u32(diag.0);
+            }
+            Self::Kron(a, b) => {
+                enc.write_tag(4);
+                a.encode_canonical(enc);
+                b.encode_canonical(enc);
+            }
+            Self::BlockDiag { dim, block } => {
+                enc.write_tag(5);
+                enc.write_u32(dim.0);
+                block.encode_canonical(enc);
+            }
+            Self::Kernel {
+                dim,
+                kernel,
+                inputs,
+                params,
+            } => {
+                enc.write_tag(6);
+                enc.write_u32(dim.0);
+                kernel.encode_canonical(enc);
+                enc.write_u32(inputs.0);
+                enc.write_slice(params, |e, p| e.write_u32(p.0));
+            }
+            Self::StateSpace {
+                seq_dim,
+                transition,
+                process_cov,
+            } => {
+                enc.write_tag(7);
+                enc.write_u32(seq_dim.0);
+                enc.write_u32(transition.0);
+                enc.write_u32(process_cov.0);
+            }
+            Self::Sum(ops) => {
+                enc.write_tag(8);
+                enc.write_slice(ops, |e, op| op.encode_canonical(e));
+            }
+            Self::Scale { scalar, op } => {
+                enc.write_tag(9);
+                enc.write_u32(scalar.0);
+                op.encode_canonical(enc);
+            }
+            Self::Congruence { design, inner } => {
+                enc.write_tag(10);
+                enc.write_u32(design.0);
+                enc.write_bool(inner.is_some());
+                if let Some(m) = inner {
+                    m.encode_canonical(enc);
+                }
+            }
+        }
+    }
+}
+
+/// Output mode of an ordered [`ExprKind::Scan`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ScanOutput {
+    /// Emit only the final carry value after the last sequence step.
+    Final,
+    /// Collect every step's carry value along `seq_dim`.
+    All,
+}
+
+/// The 8 canonical expression operations of `ModelGraph` v2 (RFC §4.2).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum ExprKind {
+    /// 1. Atomic constant, variable reference, plate index, or constant tensor fill.
+    Atom {
+        /// Leaf atom value.
+        atom: Atom,
+        /// Explicit dimensions for [`Atom::Fill`]; empty for scalar atoms.
+        dims: Vec<DimId>,
+    },
+    /// 2. Elementwise operation (including guarded `Select` and explicit `Expand`).
+    Map {
+        /// Pointwise operator.
+        op: MapOp,
+        /// Operand expressions.
+        args: Vec<ExprId>,
+    },
+    /// 3. Monoidal reduction over one or more named dimensions.
+    Reduce {
+        /// Reduction operator.
+        op: ReduceOp,
+        /// Input expression.
+        arg: ExprId,
+        /// Named dimensions to reduce out.
+        dims: Vec<DimId>,
+    },
+    /// 4. Typed index lookup (`source` indexed along `dim` / `axis` by `index`).
+    Gather {
+        /// Source tensor expression.
+        source: ExprId,
+        /// Target dimension being indexed.
+        dim: DimId,
+        /// Which axis of `source` (0-based occurrence of `dim`) to gather along.
+        axis: usize,
+        /// Index expression (typed `Index(dim)`, `Finite(dim)`, or `Seq` index).
+        index: ExprId,
+    },
+    /// 5. Einstein tensor contraction over matching `DimId` axes.
+    Contract {
+        /// List of `(expr, axis_labels)` operands. Shared labels must bind to identical `DimId`s.
+        inputs: Vec<(ExprId, Vec<u8>)>,
+        /// Output axis labels in order.
+        output: Vec<u8>,
+    },
+    /// 6. Structured linear operator expression.
+    LinOp(LinOp),
+    /// 7. Ordered recurrence over a `DimKind::Seq` dimension.
+    Scan {
+        /// Sequence dimension (`DimKind::Seq`).
+        seq_dim: DimId,
+        /// Initial carry value before step 0.
+        init: ExprId,
+        /// Variable bound to the previous carry inside `body`.
+        carry_var: VarId,
+        /// Step body expression producing the next carry.
+        body: ExprId,
+        /// Whether to emit only the final carry or all steps along `seq_dim`.
+        output: ScanOutput,
+    },
+    /// 8. Registered mathematical/numerical kernel invocation.
+    Call {
+        /// Registered kernel identifier.
+        kernel: KernelId,
+        /// Argument expressions.
+        args: Vec<ExprId>,
+    },
+}
+
+impl ExprKind {
+    pub(crate) fn encode_canonical(&self, enc: &mut CanonicalEncoder) {
+        match self {
+            Self::Atom { atom, dims } => {
+                enc.write_tag(0);
+                match *atom {
+                    Atom::Const(lit) => {
+                        enc.write_tag(0);
+                        lit.encode_canonical(enc);
+                    }
+                    Atom::Ref(var) => {
+                        enc.write_tag(1);
+                        enc.write_u32(var.0);
+                    }
+                    Atom::PlateIndex(dim) => {
+                        enc.write_tag(2);
+                        enc.write_u32(dim.0);
+                    }
+                    Atom::Fill { value } => {
+                        enc.write_tag(3);
+                        value.encode_canonical(enc);
+                    }
+                }
+                enc.write_slice(dims, |e, d| e.write_u32(d.0));
+            }
+            Self::Map { op, args } => {
+                enc.write_tag(1);
+                op.encode_canonical(enc);
+                enc.write_slice(args, |e, id| e.write_u32(id.0));
+            }
+            Self::Reduce { op, arg, dims } => {
+                enc.write_tag(2);
+                op.encode_canonical(enc);
+                enc.write_u32(arg.0);
+                enc.write_slice(dims, |e, d| e.write_u32(d.0));
+            }
+            Self::Gather {
+                source,
+                dim,
+                axis,
+                index,
+            } => {
+                enc.write_tag(3);
+                enc.write_u32(source.0);
+                enc.write_u32(dim.0);
+                enc.write_usize(*axis);
+                enc.write_u32(index.0);
+            }
+            Self::Contract { inputs, output } => {
+                enc.write_tag(4);
+                enc.write_slice(inputs, |e, (id, labels)| {
+                    e.write_u32(id.0);
+                    e.write_slice(labels, |e2, &l| e2.write_tag(l));
+                });
+                enc.write_slice(output, |e, &l| e.write_tag(l));
+            }
+            Self::LinOp(op) => {
+                enc.write_tag(5);
+                op.encode_canonical(enc);
+            }
+            Self::Scan {
+                seq_dim,
+                init,
+                carry_var,
+                body,
+                output,
+            } => {
+                enc.write_tag(6);
+                enc.write_u32(seq_dim.0);
+                enc.write_u32(init.0);
+                enc.write_u32(carry_var.0);
+                enc.write_u32(body.0);
+                enc.write_tag(match output {
+                    ScanOutput::Final => 0,
+                    ScanOutput::All => 1,
+                });
+            }
+            Self::Call { kernel, args } => {
+                enc.write_tag(7);
+                enc.write_str(&kernel.0);
+                enc.write_slice(args, |e, id| e.write_u32(id.0));
+            }
+        }
+    }
+}
+
+/// Arena-stored expression node pairing an [`ExprKind`] with its [`SourceSpan`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExprNode {
+    /// Semantic expression operation.
+    pub kind: ExprKind,
+    /// Source provenance span.
+    pub span: SourceSpan,
+}
+
+/// Append-only DAG arena for expressions indexed by [`ExprId`].
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct ExprStore {
+    nodes: Vec<ExprNode>,
+}
+
+impl ExprStore {
+    /// Creates an empty expression arena.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { nodes: Vec::new() }
+    }
+
+    /// Inserts an expression node and returns its [`ExprId`].
+    #[allow(clippy::cast_possible_truncation)]
+    pub fn push(&mut self, kind: ExprKind, span: SourceSpan) -> ExprId {
+        let id = ExprId(self.nodes.len() as u32);
+        self.nodes.push(ExprNode { kind, span });
+        id
+    }
+
+    /// Retrieves a node by [`ExprId`].
+    #[must_use]
+    pub fn get(&self, id: ExprId) -> Option<&ExprNode> {
+        self.nodes.get(id.0 as usize)
+    }
+
+    /// Returns all stored expression nodes in allocation order.
+    #[must_use]
+    pub fn nodes(&self) -> &[ExprNode] {
+        &self.nodes
+    }
+
+    /// Number of expression nodes stored.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    /// Returns `true` if the arena has no nodes.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
+
+    pub(crate) fn encode_canonical(&self, enc: &mut CanonicalEncoder) {
+        enc.write_slice(&self.nodes, |e, node| node.kind.encode_canonical(e));
+    }
+}

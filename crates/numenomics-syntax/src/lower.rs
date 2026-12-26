@@ -1,0 +1,1526 @@
+//! Hygienic module/submodel resolver and lowerer from `.num` AST to `numenomics_model::Model`.
+
+use crate::ast::{
+    BinOp, DimParamKind, DistCall, Expr, ExprKind as AstExprKind, ModelDef, SourceFile, Stmt,
+    SupportSpec, TypeExpr, UnOp,
+};
+use numenomics_model::{
+    Atom, DimId, DimKind, DistFamily, Dtype, ExprId, ExprKind, FactorKind, FactorRole, GpKernel,
+    IndexMap, KernelId, LinOp, Literal, MapOp, Model, ReduceOp, ScanOutput, Size, SourceSpan,
+    Stage, Support, Ty, VarId, VarKind,
+};
+use std::collections::BTreeMap;
+use thiserror::Error;
+
+/// Error during hygienic module resolution or lowering to `ModelGraph` v2 IR.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("lower error at {span}: {message}")]
+pub struct LowerError {
+    /// Offending AST source span.
+    pub span: SourceSpan,
+    /// Actionable diagnostic message.
+    pub message: String,
+}
+
+/// Registry of parsed `.num` modules enabling hygienic cross-module `import` resolution.
+#[derive(Debug, Clone, Default)]
+pub struct ModuleRegistry {
+    modules: BTreeMap<String, SourceFile>,
+}
+
+impl ModuleRegistry {
+    /// Creates an empty module registry.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            modules: BTreeMap::new(),
+        }
+    }
+
+    /// Registers a parsed `.num` file under its `module` path (or explicit fallback name).
+    pub fn register(&mut self, file: SourceFile) {
+        if let Some(m) = &file.module {
+            self.modules.insert(m.joined(), file);
+        }
+    }
+
+    /// Registers a parsed `.num` file under an explicit module path.
+    pub fn register_as(&mut self, path: impl Into<String>, file: SourceFile) {
+        self.modules.insert(path.into(), file);
+    }
+
+    /// Retrieves a module by dotted path.
+    #[must_use]
+    pub fn get(&self, path: &str) -> Option<&SourceFile> {
+        self.modules.get(path)
+    }
+}
+
+/// Lowers the named model (or the last `model` in `file` when `entry_model` is `None`)
+/// into an immutable [`Model`], resolving any same-file or imported submodels hygienically.
+///
+/// # Errors
+/// Returns [`LowerError`] if any name, module, dimension, distribution, or submodel
+/// invocation cannot be resolved.
+pub fn lower_file(
+    file: &SourceFile,
+    registry: &ModuleRegistry,
+    entry_model: Option<&str>,
+) -> Result<Model, LowerError> {
+    let target = match entry_model {
+        Some(name) => file
+            .models
+            .iter()
+            .find(|m| m.name == name)
+            .ok_or_else(|| LowerError {
+                span: file.span,
+                message: format!("model `{name}` not found in source file"),
+            })?,
+        None => file.models.last().ok_or_else(|| LowerError {
+            span: file.span,
+            message: "source file contains no `model` definitions".into(),
+        })?,
+    };
+
+    let mut lowerer = Lowerer::new(file, registry)?;
+    lowerer.lower_root_model(target)
+}
+
+#[derive(Debug, Clone)]
+enum Binding {
+    Var(VarId),
+    Expr(ExprId),
+}
+
+#[derive(Debug, Clone)]
+struct Scope {
+    prefix: String,
+    dims: BTreeMap<String, DimId>,
+    vars: BTreeMap<String, Binding>,
+    /// Active plate loop variables: `loop_var_name -> DimId`
+    plate_vars: BTreeMap<String, DimId>,
+    /// Ordered stack of enclosing plate `DimId`s
+    active_plates: Vec<DimId>,
+}
+
+impl Scope {
+    fn new(prefix: String) -> Self {
+        Self {
+            prefix,
+            dims: BTreeMap::new(),
+            vars: BTreeMap::new(),
+            plate_vars: BTreeMap::new(),
+            active_plates: Vec::new(),
+        }
+    }
+
+    fn qualify(&self, name: &str) -> String {
+        if self.prefix.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{}{name}", self.prefix)
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct LoweredExpr {
+    id: ExprId,
+    ty: Ty,
+    linop: Option<LinOp>,
+}
+
+struct Lowerer<'a> {
+    root_file: &'a SourceFile,
+    registry: &'a ModuleRegistry,
+    /// Map from local/imported alias -> list of models in that module
+    imported_modules: BTreeMap<String, &'a SourceFile>,
+    model: Model,
+    expr_info: Vec<LoweredExpr>,
+}
+
+impl<'a> Lowerer<'a> {
+    fn new(root_file: &'a SourceFile, registry: &'a ModuleRegistry) -> Result<Self, LowerError> {
+        let mut imported_modules = BTreeMap::new();
+        for imp in &root_file.imports {
+            let full_path = imp.path.joined();
+            let target_file = registry.get(&full_path).ok_or_else(|| LowerError {
+                span: imp.span,
+                message: format!("imported module `{full_path}` not found in registry"),
+            })?;
+            let alias = imp
+                .alias
+                .clone()
+                .or_else(|| imp.path.segments.last().cloned())
+                .unwrap_or_else(|| full_path.clone());
+            imported_modules.insert(alias, target_file);
+            imported_modules.insert(full_path, target_file);
+        }
+
+        let module_name = root_file
+            .module
+            .as_ref()
+            .map(crate::ast::ModulePath::joined);
+        Ok(Self {
+            root_file,
+            registry,
+            imported_modules,
+            model: Model::new("", module_name, root_file.span),
+            expr_info: Vec::new(),
+        })
+    }
+
+    fn push_expr(
+        &mut self,
+        kind: ExprKind,
+        ty: Ty,
+        linop: Option<LinOp>,
+        span: SourceSpan,
+    ) -> LoweredExpr {
+        let id = self.model.exprs.push(kind, span);
+        let info = LoweredExpr { id, ty, linop };
+        self.expr_info.push(info.clone());
+        info
+    }
+
+    fn lower_root_model(&mut self, def: &ModelDef) -> Result<Model, LowerError> {
+        self.model.name.clone_from(&def.name);
+        self.model.span = def.span;
+
+        let mut scope = Scope::new(String::new());
+
+        // Pass 1: register all dimension names (defaulting Nested temporarily to Set until data vars exist)
+        let mut deferred_nested: Vec<(DimId, String, String, SourceSpan)> = Vec::new();
+        for d in &def.dims {
+            let size = match d.static_size {
+                Some(n) => Size::Static(n),
+                None => Size::Dynamic(d.name.clone()),
+            };
+            let kind = match &d.kind {
+                DimParamKind::Seq => DimKind::Seq,
+                DimParamKind::Set | DimParamKind::Nested { .. } => DimKind::Set,
+            };
+            let dim_id = self.model.add_dim(&d.name, size, kind, d.span);
+            scope.dims.insert(d.name.clone(), dim_id);
+            if let DimParamKind::Nested { parent, map_var } = &d.kind {
+                deferred_nested.push((dim_id, parent.clone(), map_var.clone(), d.span));
+            }
+        }
+
+        // Pass 2: register data parameters
+        for param in &def.params {
+            let ty = self.lower_type_expr(&param.ty, Stage::Data, &scope)?;
+            let var_id = self
+                .model
+                .add_var(&param.name, VarKind::Data, ty, None, param.span);
+            scope.vars.insert(param.name.clone(), Binding::Var(var_id));
+        }
+
+        // Resolve deferred Nested dim kinds now that both parent dims and map vars exist
+        for (dim_id, parent_name, map_var_name, span) in deferred_nested {
+            let parent = *scope.dims.get(&parent_name).ok_or_else(|| LowerError {
+                span,
+                message: format!("unknown parent dimension `{parent_name}` in nested dim"),
+            })?;
+            let map_var = match scope.vars.get(&map_var_name) {
+                Some(Binding::Var(vid)) => *vid,
+                _ => {
+                    return Err(LowerError {
+                        span,
+                        message: format!(
+                            "unknown index map parameter `{map_var_name}` in nested dim"
+                        ),
+                    });
+                }
+            };
+            if let Some(dim) = self.model.dims.get_mut(dim_id.0 as usize) {
+                dim.kind = DimKind::Nested {
+                    parent,
+                    map: IndexMap {
+                        domain: dim_id,
+                        codomain: parent,
+                        var: map_var,
+                    },
+                };
+            }
+        }
+
+        let _ = self.lower_stmts(&def.body, &mut scope)?;
+        Ok(self.model.clone())
+    }
+
+    fn lower_stmts(
+        &mut self,
+        stmts: &[Stmt],
+        scope: &mut Scope,
+    ) -> Result<Option<LoweredExpr>, LowerError> {
+        let mut returned = None;
+        for stmt in stmts {
+            match stmt {
+                Stmt::Sample {
+                    target,
+                    ty,
+                    dist,
+                    span,
+                } => {
+                    self.lower_sample(target, ty.as_ref(), dist, *span, scope)?;
+                }
+                Stmt::Observe { value, dist, span } => {
+                    self.lower_observe(value, dist, *span, scope)?;
+                }
+                Stmt::Bind {
+                    name,
+                    ty,
+                    value,
+                    span,
+                } => {
+                    self.lower_bind(name, ty.as_ref(), value, *span, scope)?;
+                }
+                Stmt::Plate {
+                    var,
+                    dim,
+                    body,
+                    span,
+                } => {
+                    let dim_id = *scope.dims.get(dim).ok_or_else(|| LowerError {
+                        span: *span,
+                        message: format!("unknown dimension `{dim}` in plate"),
+                    })?;
+                    let prev_plate_var = scope.plate_vars.insert(var.clone(), dim_id);
+                    scope.active_plates.push(dim_id);
+                    let sub_ret = self.lower_stmts(body, scope)?;
+                    if sub_ret.is_some() {
+                        returned = sub_ret;
+                    }
+                    scope.active_plates.pop();
+                    if let Some(old) = prev_plate_var {
+                        scope.plate_vars.insert(var.clone(), old);
+                    } else {
+                        scope.plate_vars.remove(var);
+                    }
+                }
+                Stmt::Emit { name, value, span } => {
+                    let val = self.lower_expr(value, scope)?;
+                    let mut emit_ty = val.ty.clone();
+                    emit_ty.stage = Stage::Draw;
+                    let qualified = scope.qualify(name);
+                    self.model.add_emit(qualified, val.id, emit_ty, *span);
+                }
+                Stmt::Return { value, .. } => {
+                    let val = self.lower_expr(value, scope)?;
+                    returned = Some(val);
+                }
+                Stmt::Potential {
+                    scope: var_names,
+                    expr,
+                    span,
+                } => {
+                    let mut scope_ids = Vec::with_capacity(var_names.len());
+                    for vn in var_names {
+                        match scope.vars.get(vn) {
+                            Some(Binding::Var(vid)) => scope_ids.push(*vid),
+                            _ => {
+                                return Err(LowerError {
+                                    span: *span,
+                                    message: format!("unknown variable `{vn}` in potential scope"),
+                                });
+                            }
+                        }
+                    }
+                    let lowered = self.lower_expr(expr, scope)?;
+                    self.model.add_factor(
+                        scope.active_plates.clone(),
+                        FactorKind::Potential {
+                            expr: lowered.id,
+                            scope: scope_ids,
+                        },
+                        *span,
+                    );
+                }
+            }
+        }
+        Ok(returned)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn lower_sample(
+        &mut self,
+        target: &crate::ast::LValue,
+        ty_ann: Option<&TypeExpr>,
+        dist: &DistCall,
+        span: SourceSpan,
+        scope: &mut Scope,
+    ) -> Result<(), LowerError> {
+        let family = DistFamily::from_name(&dist.name).ok_or_else(|| LowerError {
+            span: dist.span,
+            message: format!("unknown distribution `{}`", dist.name),
+        })?;
+
+        // Determine index dims from target[i, j]
+        let mut indexed_dims = Vec::with_capacity(target.indices.len());
+        for idx_expr in &target.indices {
+            if let AstExprKind::Ident(idx_name) = &idx_expr.kind
+                && let Some(&dim_id) = scope.plate_vars.get(idx_name)
+            {
+                indexed_dims.push(dim_id);
+                continue;
+            }
+            return Err(LowerError {
+                span: idx_expr.span,
+                message: "sample target index must be an active plate variable".into(),
+            });
+        }
+
+        // Build declared variable Ty: indexed plate dims + explicit type dims
+        let (dtype, support, extra_dims) = if let Some(t) = ty_ann {
+            let lowered_ty = self.lower_type_expr(t, Stage::Param, scope)?;
+            (lowered_ty.dtype, lowered_ty.support, lowered_ty.dims)
+        } else {
+            (Dtype::Real, Support::Real, Vec::new())
+        };
+
+        let mut full_dims = indexed_dims.clone();
+        full_dims.extend_from_slice(&extra_dims);
+
+        let var_ty = Ty {
+            dtype,
+            dims: full_dims.clone(),
+            support,
+            stage: Stage::Param,
+        };
+
+        // Declare variable BEFORE lowering dist.args so self-referential lag indexing
+        // like `z[t]: finite[State] ~ categorical(select(t == 0, pi, trans[z[t - 1]]))`
+        // resolves `z` cleanly!
+        let qualified_name = scope.qualify(&target.name);
+        let var_id = self.model.add_var(
+            qualified_name,
+            VarKind::Param,
+            var_ty.clone(),
+            None,
+            target.span,
+        );
+        scope.vars.insert(target.name.clone(), Binding::Var(var_id));
+
+        // Lower distribution arguments
+        let mut arg_ids = Vec::with_capacity(dist.args.len());
+        for arg in &dist.args {
+            let lowered = self.lower_expr(arg, scope)?;
+            arg_ids.push(lowered.id);
+        }
+
+        // Build value expression and factor plates.
+        // If `target` is unindexed over extra non-event dims (e.g. `w1: real[In, H] ~ normal(0, 1)`),
+        // implicitly lift the remaining non-event dims into factor plates so the factor is cleanly plated.
+        let mut plates = scope.active_plates.clone();
+        let mut value_expr = self.push_expr(
+            ExprKind::Atom {
+                atom: Atom::Ref(var_id),
+                dims: Vec::new(),
+            },
+            var_ty,
+            None,
+            target.span,
+        );
+
+        // Gather along explicit target plate indices
+        for &d in &indexed_dims {
+            let p_idx = self.push_expr(
+                ExprKind::Atom {
+                    atom: Atom::PlateIndex(d),
+                    dims: Vec::new(),
+                },
+                Ty {
+                    dtype: Dtype::Index(d),
+                    dims: Vec::new(),
+                    support: Support::Real,
+                    stage: Stage::Static,
+                },
+                None,
+                target.span,
+            );
+            value_expr = self.gather_expr(&value_expr, d, 0, &p_idx, target.span);
+        }
+
+        // Lift any remaining non-event extra_dims into implicit plates (e.g. `w1: real[In, H] ~ normal(0, 1)`)
+        let event_rank = family.event_rank();
+        let extra_plate_count = value_expr.ty.dims.len().saturating_sub(event_rank);
+        let implicit_plate_dims: Vec<DimId> = value_expr.ty.dims[..extra_plate_count].to_vec();
+        for d in implicit_plate_dims {
+            if !plates.contains(&d) {
+                plates.push(d);
+            }
+            let p_idx = self.push_expr(
+                ExprKind::Atom {
+                    atom: Atom::PlateIndex(d),
+                    dims: Vec::new(),
+                },
+                Ty {
+                    dtype: Dtype::Index(d),
+                    dims: Vec::new(),
+                    support: Support::Real,
+                    stage: Stage::Static,
+                },
+                None,
+                target.span,
+            );
+            value_expr = self.gather_expr(&value_expr, d, 0, &p_idx, target.span);
+        }
+
+        self.model.add_factor(
+            plates,
+            FactorKind::Dist {
+                family,
+                value: value_expr.id,
+                args: arg_ids,
+                role: FactorRole::Latent,
+            },
+            span,
+        );
+        Ok(())
+    }
+
+    fn lower_observe(
+        &mut self,
+        value: &Expr,
+        dist: &DistCall,
+        span: SourceSpan,
+        scope: &Scope,
+    ) -> Result<(), LowerError> {
+        let family = DistFamily::from_name(&dist.name).ok_or_else(|| LowerError {
+            span: dist.span,
+            message: format!("unknown distribution `{}`", dist.name),
+        })?;
+        let val = self.lower_expr(value, scope)?;
+        let mut arg_ids = Vec::with_capacity(dist.args.len());
+        for arg in &dist.args {
+            arg_ids.push(self.lower_expr(arg, scope)?.id);
+        }
+        self.model.add_factor(
+            scope.active_plates.clone(),
+            FactorKind::Dist {
+                family,
+                value: val.id,
+                args: arg_ids,
+                role: FactorRole::Observed,
+            },
+            span,
+        );
+        Ok(())
+    }
+
+    fn lower_bind(
+        &mut self,
+        name: &str,
+        ty_ann: Option<&TypeExpr>,
+        value: &Expr,
+        span: SourceSpan,
+        scope: &mut Scope,
+    ) -> Result<(), LowerError> {
+        // Check if RHS is a submodel call (same-file or imported)
+        if let AstExprKind::Call {
+            callee,
+            dim_args,
+            args,
+        } = &value.kind
+            && let Some(sub_def) = self.resolve_submodel(callee)
+        {
+            let ret = self.instantiate_submodel(name, sub_def, dim_args, args, span, scope)?;
+            scope.vars.insert(name.to_owned(), Binding::Expr(ret.id));
+            return Ok(());
+        }
+
+        let lowered = self.lower_expr(value, scope)?;
+        let var_ty = if let Some(t) = ty_ann {
+            self.lower_type_expr(t, lowered.ty.stage, scope)?
+        } else {
+            lowered.ty.clone()
+        };
+
+        let qualified_name = scope.qualify(name);
+        let var_id = self.model.add_var(
+            qualified_name,
+            VarKind::Deterministic,
+            var_ty,
+            Some(lowered.id),
+            span,
+        );
+        scope.vars.insert(name.to_owned(), Binding::Var(var_id));
+        Ok(())
+    }
+
+    fn resolve_submodel(&self, callee: &[String]) -> Option<&'a ModelDef> {
+        match callee {
+            [name] => self.root_file.models.iter().find(|m| m.name == *name),
+            [prefix @ .., name] => {
+                let mod_key = prefix.join(".");
+                let file = self
+                    .imported_modules
+                    .get(&mod_key)
+                    .copied()
+                    .or_else(|| self.registry.get(&mod_key))?;
+                file.models.iter().find(|m| m.name == *name)
+            }
+            [] => None,
+        }
+    }
+
+    fn instantiate_submodel(
+        &mut self,
+        binding_name: &str,
+        sub_def: &ModelDef,
+        dim_args: &[String],
+        val_args: &[Expr],
+        span: SourceSpan,
+        caller_scope: &Scope,
+    ) -> Result<LoweredExpr, LowerError> {
+        if dim_args.len() != sub_def.dims.len() {
+            return Err(LowerError {
+                span,
+                message: format!(
+                    "submodel `{}` expects {} dimension arg(s), got {}",
+                    sub_def.name,
+                    sub_def.dims.len(),
+                    dim_args.len()
+                ),
+            });
+        }
+        if val_args.len() != sub_def.params.len() {
+            return Err(LowerError {
+                span,
+                message: format!(
+                    "submodel `{}` expects {} value arg(s), got {}",
+                    sub_def.name,
+                    sub_def.params.len(),
+                    val_args.len()
+                ),
+            });
+        }
+
+        let mut sub_scope = Scope::new(format!("{}{binding_name}.", caller_scope.prefix));
+        sub_scope
+            .active_plates
+            .clone_from(&caller_scope.active_plates);
+        sub_scope.plate_vars.clone_from(&caller_scope.plate_vars);
+
+        for (dim_param, caller_dim_name) in sub_def.dims.iter().zip(dim_args) {
+            let dim_id = *caller_scope
+                .dims
+                .get(caller_dim_name)
+                .ok_or_else(|| LowerError {
+                    span,
+                    message: format!("unknown dimension argument `{caller_dim_name}`"),
+                })?;
+            sub_scope.dims.insert(dim_param.name.clone(), dim_id);
+        }
+
+        for (param_decl, arg_expr) in sub_def.params.iter().zip(val_args) {
+            let lowered_arg = self.lower_expr(arg_expr, caller_scope)?;
+            sub_scope
+                .vars
+                .insert(param_decl.name.clone(), Binding::Expr(lowered_arg.id));
+        }
+
+        let returned = self.lower_stmts(&sub_def.body, &mut sub_scope)?;
+        returned.ok_or_else(|| LowerError {
+            span,
+            message: format!(
+                "submodel `{}` used in binding `{binding_name}` does not contain a `return` statement",
+                sub_def.name
+            ),
+        })
+    }
+
+    fn lower_type_expr(
+        &mut self,
+        ty: &TypeExpr,
+        stage: Stage,
+        scope: &Scope,
+    ) -> Result<Ty, LowerError> {
+        let mut dims = Vec::with_capacity(ty.dims.len() + 2);
+        let (dtype, support, intrinsic_dims): (Dtype, Support, Vec<DimId>) = match &ty.support {
+            SupportSpec::Real => (Dtype::Real, Support::Real, Vec::new()),
+            SupportSpec::Int => (Dtype::Int, Support::Real, Vec::new()),
+            SupportSpec::Bool => (Dtype::Bool, Support::Real, Vec::new()),
+            SupportSpec::Positive => {
+                let zero = self.push_expr(
+                    ExprKind::Atom {
+                        atom: Atom::Const(Literal::Real(0.0)),
+                        dims: Vec::new(),
+                    },
+                    Ty::scalar_real(Stage::Static),
+                    None,
+                    ty.span,
+                );
+                (Dtype::Real, Support::Lower(zero.id), Vec::new())
+            }
+            SupportSpec::Unit => {
+                let zero = self.push_expr(
+                    ExprKind::Atom {
+                        atom: Atom::Const(Literal::Real(0.0)),
+                        dims: Vec::new(),
+                    },
+                    Ty::scalar_real(Stage::Static),
+                    None,
+                    ty.span,
+                );
+                let one = self.push_expr(
+                    ExprKind::Atom {
+                        atom: Atom::Const(Literal::Real(1.0)),
+                        dims: Vec::new(),
+                    },
+                    Ty::scalar_real(Stage::Static),
+                    None,
+                    ty.span,
+                );
+                (Dtype::Real, Support::Interval(zero.id, one.id), Vec::new())
+            }
+            SupportSpec::Lower(e) => {
+                let le = self.lower_expr(e, scope)?;
+                (Dtype::Real, Support::Lower(le.id), Vec::new())
+            }
+            SupportSpec::Upper(e) => {
+                let ue = self.lower_expr(e, scope)?;
+                (Dtype::Real, Support::Upper(ue.id), Vec::new())
+            }
+            SupportSpec::Interval(lo, hi) => {
+                let l = self.lower_expr(lo, scope)?;
+                let h = self.lower_expr(hi, scope)?;
+                (Dtype::Real, Support::Interval(l.id, h.id), Vec::new())
+            }
+            SupportSpec::Ordered(d) => {
+                let did = lookup_dim(scope, d, ty.span)?;
+                (Dtype::Real, Support::Ordered(did), vec![did])
+            }
+            SupportSpec::Simplex(d) => {
+                let did = lookup_dim(scope, d, ty.span)?;
+                (Dtype::Real, Support::Simplex(did), vec![did])
+            }
+            SupportSpec::ZeroSum(d) => {
+                let did = lookup_dim(scope, d, ty.span)?;
+                (Dtype::Real, Support::ZeroSum(did), vec![did])
+            }
+            SupportSpec::CholCorr(d) => {
+                let did = lookup_dim(scope, d, ty.span)?;
+                (Dtype::Real, Support::CholCorr(did), vec![did, did])
+            }
+            SupportSpec::Spd(d) => {
+                let did = lookup_dim(scope, d, ty.span)?;
+                (Dtype::Real, Support::Spd(did), vec![did, did])
+            }
+            SupportSpec::Finite(d) => {
+                let did = lookup_dim(scope, d, ty.span)?;
+                (Dtype::Int, Support::Finite(did), Vec::new())
+            }
+            SupportSpec::Index(d) => {
+                let did = lookup_dim(scope, d, ty.span)?;
+                (Dtype::Index(did), Support::Real, Vec::new())
+            }
+        };
+
+        for d_name in &ty.dims {
+            dims.push(lookup_dim(scope, d_name, ty.span)?);
+        }
+        dims.extend(intrinsic_dims);
+
+        Ok(Ty {
+            dtype,
+            dims,
+            support,
+            stage,
+        })
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn lower_expr(&mut self, expr: &Expr, scope: &Scope) -> Result<LoweredExpr, LowerError> {
+        match &expr.kind {
+            AstExprKind::Paren(inner) => self.lower_expr(inner, scope),
+            AstExprKind::Float(v) => Ok(self.push_expr(
+                ExprKind::Atom {
+                    atom: Atom::Const(Literal::Real(*v)),
+                    dims: Vec::new(),
+                },
+                Ty::scalar_real(Stage::Static),
+                None,
+                expr.span,
+            )),
+            AstExprKind::Int(v) => Ok(self.push_expr(
+                ExprKind::Atom {
+                    atom: Atom::Const(Literal::Int(*v)),
+                    dims: Vec::new(),
+                },
+                Ty::scalar_int(Stage::Static),
+                None,
+                expr.span,
+            )),
+            AstExprKind::Bool(b) => Ok(self.push_expr(
+                ExprKind::Atom {
+                    atom: Atom::Const(Literal::Bool(*b)),
+                    dims: Vec::new(),
+                },
+                Ty::scalar_bool(Stage::Static),
+                None,
+                expr.span,
+            )),
+            AstExprKind::Ident(name) => {
+                if let Some(&dim_id) = scope.plate_vars.get(name) {
+                    return Ok(self.push_expr(
+                        ExprKind::Atom {
+                            atom: Atom::PlateIndex(dim_id),
+                            dims: Vec::new(),
+                        },
+                        Ty {
+                            dtype: Dtype::Index(dim_id),
+                            dims: Vec::new(),
+                            support: Support::Real,
+                            stage: Stage::Static,
+                        },
+                        None,
+                        expr.span,
+                    ));
+                }
+                match scope.vars.get(name) {
+                    Some(Binding::Var(vid)) => {
+                        let ty = self
+                            .model
+                            .var(*vid)
+                            .map_or_else(|| Ty::scalar_real(Stage::Static), |v| v.ty.clone());
+                        Ok(self.push_expr(
+                            ExprKind::Atom {
+                                atom: Atom::Ref(*vid),
+                                dims: Vec::new(),
+                            },
+                            ty,
+                            None,
+                            expr.span,
+                        ))
+                    }
+                    Some(Binding::Expr(eid)) => Ok(self.expr_info[eid.0 as usize].clone()),
+                    None => Err(LowerError {
+                        span: expr.span,
+                        message: format!("unknown identifier `{name}`"),
+                    }),
+                }
+            }
+            AstExprKind::Path(segs) => {
+                let joined = segs.join(".");
+                if let Some(v) = self.model.var_by_name(&joined) {
+                    let vid = v.id;
+                    let ty = v.ty.clone();
+                    return Ok(self.push_expr(
+                        ExprKind::Atom {
+                            atom: Atom::Ref(vid),
+                            dims: Vec::new(),
+                        },
+                        ty,
+                        None,
+                        expr.span,
+                    ));
+                }
+                Err(LowerError {
+                    span: expr.span,
+                    message: format!("unknown path `{joined}`"),
+                })
+            }
+            AstExprKind::Unary { op, expr: inner } => {
+                let arg = self.lower_expr(inner, scope)?;
+                let map_op = match op {
+                    UnOp::Neg => MapOp::Neg,
+                    UnOp::Not => MapOp::Not,
+                };
+                let dtype = if *op == UnOp::Not {
+                    Dtype::Bool
+                } else {
+                    arg.ty.dtype
+                };
+                let ty = Ty {
+                    dtype,
+                    dims: arg.ty.dims.clone(),
+                    support: Support::Real,
+                    stage: arg.ty.stage,
+                };
+                Ok(self.push_expr(
+                    ExprKind::Map {
+                        op: map_op,
+                        args: vec![arg.id],
+                    },
+                    ty,
+                    None,
+                    expr.span,
+                ))
+            }
+            AstExprKind::Binary { op, lhs, rhs } => {
+                self.lower_binary(*op, lhs, rhs, expr.span, scope)
+            }
+            AstExprKind::Index { base, indices } => {
+                let mut cur = self.lower_expr(base, scope)?;
+                for idx_ast in indices {
+                    let idx = self.lower_expr(idx_ast, scope)?;
+                    let (target_dim, axis) = select_gather_dim(&cur.ty.dims, &idx.ty, expr.span)?;
+                    cur = self.gather_expr(&cur, target_dim, axis, &idx, expr.span);
+                }
+                Ok(cur)
+            }
+            AstExprKind::Call {
+                callee,
+                dim_args: _,
+                args,
+            } => self.lower_call(callee, args, expr.span, scope),
+            AstExprKind::Scan {
+                var,
+                seq_dim,
+                init,
+                carry,
+                body,
+                collect_all,
+            } => {
+                let dim_id = lookup_dim(scope, seq_dim, expr.span)?;
+                let init_expr = self.lower_expr(init, scope)?;
+                let carry_vid = self.model.add_var(
+                    scope.qualify(carry),
+                    VarKind::Local,
+                    init_expr.ty.clone(),
+                    None,
+                    expr.span,
+                );
+                let mut scan_scope = scope.clone();
+                scan_scope.plate_vars.insert(var.clone(), dim_id);
+                scan_scope.active_plates.push(dim_id);
+                scan_scope
+                    .vars
+                    .insert(carry.clone(), Binding::Var(carry_vid));
+
+                let body_expr = self.lower_expr(body, &scan_scope)?;
+                let output = if *collect_all {
+                    ScanOutput::All
+                } else {
+                    ScanOutput::Final
+                };
+                let mut out_dims = Vec::new();
+                if *collect_all {
+                    out_dims.push(dim_id);
+                }
+                out_dims.extend_from_slice(&init_expr.ty.dims);
+                let ty = Ty {
+                    dtype: init_expr.ty.dtype,
+                    dims: out_dims,
+                    support: Support::Real,
+                    stage: init_expr.ty.stage.join(body_expr.ty.stage),
+                };
+                Ok(self.push_expr(
+                    ExprKind::Scan {
+                        seq_dim: dim_id,
+                        init: init_expr.id,
+                        carry_var: carry_vid,
+                        body: body_expr.id,
+                        output,
+                    },
+                    ty,
+                    None,
+                    expr.span,
+                ))
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn lower_binary(
+        &mut self,
+        op: BinOp,
+        lhs_ast: &Expr,
+        rhs_ast: &Expr,
+        span: SourceSpan,
+        scope: &Scope,
+    ) -> Result<LoweredExpr, LowerError> {
+        let lhs = self.lower_expr(lhs_ast, scope)?;
+        let rhs = self.lower_expr(rhs_ast, scope)?;
+
+        // LinOp algebraic composition (`op1 + op2`, `c * op`, `op * c`)
+        if op == BinOp::Add
+            && let (Some(lo1), Some(lo2)) = (&lhs.linop, &rhs.linop)
+        {
+            let mut terms = Vec::new();
+            match lo1 {
+                LinOp::Sum(v) => terms.extend(v.clone()),
+                other => terms.push(other.clone()),
+            }
+            match lo2 {
+                LinOp::Sum(v) => terms.extend(v.clone()),
+                other => terms.push(other.clone()),
+            }
+            let sum_op = LinOp::Sum(terms);
+            let ty = Ty {
+                stage: lhs.ty.stage.join(rhs.ty.stage),
+                ..lhs.ty.clone()
+            };
+            return Ok(self.push_expr(ExprKind::LinOp(sum_op.clone()), ty, Some(sum_op), span));
+        }
+
+        if op == BinOp::Mul {
+            if let Some(lo) = &rhs.linop
+                && lhs.ty.dims.is_empty()
+            {
+                let scaled = LinOp::Scale {
+                    scalar: lhs.id,
+                    op: Box::new(lo.clone()),
+                };
+                let ty = Ty {
+                    stage: lhs.ty.stage.join(rhs.ty.stage),
+                    ..rhs.ty.clone()
+                };
+                return Ok(self.push_expr(ExprKind::LinOp(scaled.clone()), ty, Some(scaled), span));
+            }
+            if let Some(lo) = &lhs.linop
+                && rhs.ty.dims.is_empty()
+            {
+                let scaled = LinOp::Scale {
+                    scalar: rhs.id,
+                    op: Box::new(lo.clone()),
+                };
+                let ty = Ty {
+                    stage: lhs.ty.stage.join(rhs.ty.stage),
+                    ..lhs.ty.clone()
+                };
+                return Ok(self.push_expr(ExprKind::LinOp(scaled.clone()), ty, Some(scaled), span));
+            }
+        }
+
+        // Tensor/matrix contraction (`@`)
+        if op == BinOp::MatMul {
+            return self.lower_matmul(&lhs, &rhs, span);
+        }
+
+        let map_op = match op {
+            BinOp::Add => MapOp::Add,
+            BinOp::Sub => MapOp::Sub,
+            BinOp::Mul => MapOp::Mul,
+            BinOp::Div => MapOp::Div,
+            BinOp::Pow => MapOp::Pow,
+            BinOp::Eq => MapOp::Eq,
+            BinOp::Ne => MapOp::Ne,
+            BinOp::Lt => MapOp::Lt,
+            BinOp::Le => MapOp::Le,
+            BinOp::Gt => MapOp::Gt,
+            BinOp::Ge => MapOp::Ge,
+            BinOp::And => MapOp::And,
+            BinOp::Or => MapOp::Or,
+            BinOp::MatMul => unreachable!(),
+        };
+
+        let out_dims = if lhs.ty.dims.is_empty() {
+            rhs.ty.dims.clone()
+        } else if rhs.ty.dims.is_empty() || lhs.ty.dims == rhs.ty.dims {
+            lhs.ty.dims.clone()
+        } else if lhs.ty.dims.iter().all(|d| rhs.ty.dims.contains(d)) {
+            rhs.ty.dims.clone()
+        } else {
+            // Preserve lhs dims; Pass 0 `check_model` will catch any illegal broadcast cleanly.
+            lhs.ty.dims.clone()
+        };
+
+        let dtype = match map_op {
+            MapOp::Eq
+            | MapOp::Ne
+            | MapOp::Lt
+            | MapOp::Le
+            | MapOp::Gt
+            | MapOp::Ge
+            | MapOp::And
+            | MapOp::Or => Dtype::Bool,
+            MapOp::Add | MapOp::Sub | MapOp::Mul
+                if matches!(lhs.ty.dtype, Dtype::Int | Dtype::Index(_))
+                    && matches!(rhs.ty.dtype, Dtype::Int | Dtype::Index(_)) =>
+            {
+                Dtype::Int
+            }
+            _ => Dtype::Real,
+        };
+
+        let ty = Ty {
+            dtype,
+            dims: out_dims,
+            support: Support::Real,
+            stage: lhs.ty.stage.join(rhs.ty.stage),
+        };
+        Ok(self.push_expr(
+            ExprKind::Map {
+                op: map_op,
+                args: vec![lhs.id, rhs.id],
+            },
+            ty,
+            None,
+            span,
+        ))
+    }
+
+    fn lower_matmul(
+        &mut self,
+        lhs: &LoweredExpr,
+        rhs: &LoweredExpr,
+        span: SourceSpan,
+    ) -> Result<LoweredExpr, LowerError> {
+        let (l_labels, r_labels, out_labels, out_dims) =
+            match (lhs.ty.dims.len(), rhs.ty.dims.len()) {
+                (2, 2) => (
+                    vec![0, 1],
+                    vec![1, 2],
+                    vec![0, 2],
+                    vec![lhs.ty.dims[0], rhs.ty.dims[1]],
+                ),
+                (2, 1) => (vec![0, 1], vec![1], vec![0], vec![lhs.ty.dims[0]]),
+                (1, 2) => (vec![0], vec![0, 1], vec![1], vec![rhs.ty.dims[1]]),
+                (1, 1) => (vec![0], vec![0], Vec::new(), Vec::new()),
+                (lr, rr) => {
+                    return Err(LowerError {
+                        span,
+                        message: format!("`@` requires 1D or 2D operands, got ranks ({lr}, {rr})"),
+                    });
+                }
+            };
+
+        let ty = Ty {
+            dtype: Dtype::Real,
+            dims: out_dims,
+            support: Support::Real,
+            stage: lhs.ty.stage.join(rhs.ty.stage),
+        };
+        Ok(self.push_expr(
+            ExprKind::Contract {
+                inputs: vec![(lhs.id, l_labels), (rhs.id, r_labels)],
+                output: out_labels,
+            },
+            ty,
+            None,
+            span,
+        ))
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn lower_call(
+        &mut self,
+        callee: &[String],
+        args: &[Expr],
+        span: SourceSpan,
+        scope: &Scope,
+    ) -> Result<LoweredExpr, LowerError> {
+        let name = if callee.len() == 1 {
+            callee[0].as_str()
+        } else {
+            return Err(LowerError {
+                span,
+                message: format!("unknown qualified call `{}`", callee.join(".")),
+            });
+        };
+
+        // Constant tensor fills: zeros(D1, ...), ones(D1, ...)
+        if name == "zeros" || name == "ones" {
+            let mut dims = Vec::with_capacity(args.len());
+            for a in args {
+                dims.push(expect_dim_arg(a, scope)?);
+            }
+            let val = if name == "zeros" { 0.0 } else { 1.0 };
+            let ty = Ty {
+                dtype: Dtype::Real,
+                dims: dims.clone(),
+                support: Support::Real,
+                stage: Stage::Static,
+            };
+            return Ok(self.push_expr(
+                ExprKind::Atom {
+                    atom: Atom::Fill {
+                        value: Literal::Real(val),
+                    },
+                    dims,
+                },
+                ty,
+                None,
+                span,
+            ));
+        }
+
+        // Explicit dimension broadcast: expand(expr, Dim)
+        if name == "expand" {
+            if args.len() != 2 {
+                return Err(LowerError {
+                    span,
+                    message: "expand(expr, Dim) expects 2 arguments".into(),
+                });
+            }
+            let inner = self.lower_expr(&args[0], scope)?;
+            let dim = expect_dim_arg(&args[1], scope)?;
+            let mut dims = inner.ty.dims.clone();
+            if !dims.contains(&dim) {
+                dims.push(dim);
+            }
+            let ty = Ty {
+                dims,
+                ..inner.ty.clone()
+            };
+            return Ok(self.push_expr(
+                ExprKind::Map {
+                    op: MapOp::Expand(dim),
+                    args: vec![inner.id],
+                },
+                ty,
+                None,
+                span,
+            ));
+        }
+
+        // Reductions: sum/prod/log_sum_exp/mean/max/min(expr, Dim...)
+        if let Some(red_op) = match name {
+            "sum" => Some(ReduceOp::Sum),
+            "prod" => Some(ReduceOp::Prod),
+            "log_sum_exp" => Some(ReduceOp::LogSumExp),
+            "mean" => Some(ReduceOp::Mean),
+            "max" => Some(ReduceOp::Max),
+            "min" => Some(ReduceOp::Min),
+            _ => None,
+        } {
+            if args.is_empty() {
+                return Err(LowerError {
+                    span,
+                    message: format!("reduction `{name}` expects at least 1 argument"),
+                });
+            }
+            let inner = self.lower_expr(&args[0], scope)?;
+            let red_dims = if args.len() == 1 {
+                inner.ty.dims.clone()
+            } else {
+                let mut ds = Vec::with_capacity(args.len() - 1);
+                for a in &args[1..] {
+                    ds.push(expect_dim_arg(a, scope)?);
+                }
+                ds
+            };
+            let mut out_dims = inner.ty.dims.clone();
+            for &d in &red_dims {
+                if let Some(pos) = out_dims.iter().position(|&x| x == d) {
+                    out_dims.remove(pos);
+                }
+            }
+            let ty = Ty {
+                dtype: Dtype::Real,
+                dims: out_dims,
+                support: Support::Real,
+                stage: inner.ty.stage,
+            };
+            return Ok(self.push_expr(
+                ExprKind::Reduce {
+                    op: red_op,
+                    arg: inner.id,
+                    dims: red_dims,
+                },
+                ty,
+                None,
+                span,
+            ));
+        }
+
+        // Dot product shorthand: dot(a, b)
+        if name == "dot" {
+            if args.len() != 2 {
+                return Err(LowerError {
+                    span,
+                    message: "dot(a, b) expects 2 arguments".into(),
+                });
+            }
+            let a = self.lower_expr(&args[0], scope)?;
+            let b = self.lower_expr(&args[1], scope)?;
+            return self.lower_matmul(&a, &b, span);
+        }
+
+        // Structured LinOp constructors: rbf, matern32, matern52, linear_kernel, white_noise, diag, dense
+        if let Some(kernel) = match name {
+            "rbf" => Some(GpKernel::Rbf),
+            "matern32" => Some(GpKernel::Matern32),
+            "matern52" => Some(GpKernel::Matern52),
+            "linear_kernel" => Some(GpKernel::Linear),
+            _ => None,
+        } {
+            let expected = 1 + kernel.param_count();
+            if args.len() != expected {
+                return Err(LowerError {
+                    span,
+                    message: format!("`{name}` expects {expected} arguments, got {}", args.len()),
+                });
+            }
+            let inputs = self.lower_expr(&args[0], scope)?;
+            let dim = *inputs.ty.dims.first().ok_or_else(|| LowerError {
+                span: args[0].span,
+                message: format!("`{name}` input `x` must have at least 1 dimension"),
+            })?;
+            let mut params = Vec::with_capacity(kernel.param_count());
+            let mut stage = inputs.ty.stage;
+            for p_ast in &args[1..] {
+                let p = self.lower_expr(p_ast, scope)?;
+                stage = stage.join(p.ty.stage);
+                params.push(p.id);
+            }
+            let linop = LinOp::Kernel {
+                dim,
+                kernel,
+                inputs: inputs.id,
+                params,
+            };
+            let ty = Ty {
+                dtype: Dtype::Real,
+                dims: vec![dim, dim],
+                support: Support::Spd(dim),
+                stage,
+            };
+            return Ok(self.push_expr(ExprKind::LinOp(linop.clone()), ty, Some(linop), span));
+        }
+
+        if name == "diag" {
+            let (v, dim) = match args {
+                [v_ast] => {
+                    let v = self.lower_expr(v_ast, scope)?;
+                    let dim = *v.ty.dims.first().ok_or_else(|| LowerError {
+                        span,
+                        message: "diag(scalar) requires explicit dimension: `diag(scalar, Dim)`"
+                            .into(),
+                    })?;
+                    (v, dim)
+                }
+                [v_ast, d_ast] => {
+                    let v = self.lower_expr(v_ast, scope)?;
+                    let dim = expect_dim_arg(d_ast, scope)?;
+                    (v, dim)
+                }
+                _ => {
+                    return Err(LowerError {
+                        span,
+                        message: "diag expects 1 or 2 arguments: `diag(vec)` or `diag(val, Dim)`"
+                            .into(),
+                    });
+                }
+            };
+            let linop = LinOp::Diag { dim, diag: v.id };
+            let ty = Ty {
+                dtype: Dtype::Real,
+                dims: vec![dim, dim],
+                support: Support::Spd(dim),
+                stage: v.ty.stage,
+            };
+            return Ok(self.push_expr(ExprKind::LinOp(linop.clone()), ty, Some(linop), span));
+        }
+
+        if name == "dense" {
+            if args.len() != 1 {
+                return Err(LowerError {
+                    span,
+                    message: "dense(matrix) expects 1 argument".into(),
+                });
+            }
+            let m = self.lower_expr(&args[0], scope)?;
+            let dim = *m.ty.dims.first().ok_or_else(|| LowerError {
+                span,
+                message: "dense(matrix) requires a 2D square matrix".into(),
+            })?;
+            let linop = LinOp::Dense { dim, matrix: m.id };
+            let ty = Ty {
+                dtype: Dtype::Real,
+                dims: vec![dim, dim],
+                support: Support::Spd(dim),
+                stage: m.ty.stage,
+            };
+            return Ok(self.push_expr(ExprKind::LinOp(linop.clone()), ty, Some(linop), span));
+        }
+
+        // Guarded ternary select(cond, then_expr, else_expr)
+        if name == "select" {
+            if args.len() != 3 {
+                return Err(LowerError {
+                    span,
+                    message: "select(cond, then_expr, else_expr) expects 3 arguments".into(),
+                });
+            }
+            let cond = self.lower_expr(&args[0], scope)?;
+            let then_e = self.lower_expr(&args[1], scope)?;
+            let else_e = self.lower_expr(&args[2], scope)?;
+            let ty = Ty {
+                dtype: then_e.ty.dtype,
+                dims: if then_e.ty.dims.is_empty() {
+                    else_e.ty.dims.clone()
+                } else {
+                    then_e.ty.dims.clone()
+                },
+                support: then_e.ty.support.clone(),
+                stage: cond.ty.stage.join(then_e.ty.stage).join(else_e.ty.stage),
+            };
+            return Ok(self.push_expr(
+                ExprKind::Map {
+                    op: MapOp::Select,
+                    args: vec![cond.id, then_e.id, else_e.id],
+                },
+                ty,
+                None,
+                span,
+            ));
+        }
+
+        // Unary pointwise math primitives
+        if let Some(map_op) = match name {
+            "exp" => Some(MapOp::Exp),
+            "log" => Some(MapOp::Log),
+            "log1p" => Some(MapOp::Log1p),
+            "sqrt" => Some(MapOp::Sqrt),
+            "abs" => Some(MapOp::Abs),
+            "tanh" => Some(MapOp::Tanh),
+            "sigmoid" | "inv_logit" => Some(MapOp::Sigmoid),
+            "softplus" => Some(MapOp::Softplus),
+            "logit" => Some(MapOp::Logit),
+            "sin" => Some(MapOp::Sin),
+            "cos" => Some(MapOp::Cos),
+            "square" => Some(MapOp::Square),
+            "inv" => Some(MapOp::Inv),
+            "relu" => Some(MapOp::Relu),
+            _ => None,
+        } {
+            if args.len() != 1 {
+                return Err(LowerError {
+                    span,
+                    message: format!("`{name}` expects 1 argument, got {}", args.len()),
+                });
+            }
+            let arg = self.lower_expr(&args[0], scope)?;
+            let ty = Ty {
+                dtype: Dtype::Real,
+                dims: arg.ty.dims.clone(),
+                support: Support::Real,
+                stage: arg.ty.stage,
+            };
+            return Ok(self.push_expr(
+                ExprKind::Map {
+                    op: map_op,
+                    args: vec![arg.id],
+                },
+                ty,
+                None,
+                span,
+            ));
+        }
+
+        // Fallback: registered external kernel call
+        let mut arg_ids = Vec::with_capacity(args.len());
+        let mut stage = Stage::Static;
+        for a in args {
+            let lowered = self.lower_expr(a, scope)?;
+            stage = stage.join(lowered.ty.stage);
+            arg_ids.push(lowered.id);
+        }
+        Ok(self.push_expr(
+            ExprKind::Call {
+                kernel: KernelId::new(name),
+                args: arg_ids,
+            },
+            Ty::scalar_real(stage),
+            None,
+            span,
+        ))
+    }
+
+    fn gather_expr(
+        &mut self,
+        source: &LoweredExpr,
+        dim: DimId,
+        axis: usize,
+        index: &LoweredExpr,
+        span: SourceSpan,
+    ) -> LoweredExpr {
+        let mut out_dims = source.ty.dims.clone();
+        let mut seen = 0usize;
+        for (pos, &d) in source.ty.dims.iter().enumerate() {
+            if d == dim {
+                if seen == axis {
+                    out_dims.remove(pos);
+                    for (offset, &idx_d) in index.ty.dims.iter().enumerate() {
+                        out_dims.insert(pos + offset, idx_d);
+                    }
+                    break;
+                }
+                seen += 1;
+            }
+        }
+        let out_support = match &source.ty.support {
+            Support::Simplex(sd) | Support::Ordered(sd) | Support::ZeroSum(sd)
+                if out_dims.contains(sd) =>
+            {
+                source.ty.support.clone()
+            }
+            Support::Lower(_)
+            | Support::Upper(_)
+            | Support::Interval(_, _)
+            | Support::Finite(_) => source.ty.support.clone(),
+            _ => Support::Real,
+        };
+        let ty = Ty {
+            dtype: source.ty.dtype,
+            dims: out_dims,
+            support: out_support,
+            stage: source.ty.stage.join(index.ty.stage),
+        };
+        self.push_expr(
+            ExprKind::Gather {
+                source: source.id,
+                dim,
+                axis,
+                index: index.id,
+            },
+            ty,
+            None,
+            span,
+        )
+    }
+}
+
+fn lookup_dim(scope: &Scope, name: &str, span: SourceSpan) -> Result<DimId, LowerError> {
+    scope.dims.get(name).copied().ok_or_else(|| LowerError {
+        span,
+        message: format!("unknown dimension `{name}`"),
+    })
+}
+
+fn expect_dim_arg(expr: &Expr, scope: &Scope) -> Result<DimId, LowerError> {
+    if let AstExprKind::Ident(name) = &expr.kind {
+        lookup_dim(scope, name, expr.span)
+    } else {
+        Err(LowerError {
+            span: expr.span,
+            message: "expected dimension identifier".into(),
+        })
+    }
+}
+
+fn select_gather_dim(
+    src_dims: &[DimId],
+    idx_ty: &Ty,
+    span: SourceSpan,
+) -> Result<(DimId, usize), LowerError> {
+    if src_dims.is_empty() {
+        return Err(LowerError {
+            span,
+            message: "cannot index into a scalar expression".into(),
+        });
+    }
+    match idx_ty.dtype {
+        Dtype::Index(dim) => {
+            if src_dims.contains(&dim) {
+                Ok((dim, 0))
+            } else {
+                // Allow Pass 0 `check_model` to report a clean DimMismatch if needed
+                Ok((dim, 0))
+            }
+        }
+        Dtype::Int => {
+            if let Support::Finite(dim) = idx_ty.support
+                && src_dims.contains(&dim)
+            {
+                return Ok((dim, 0));
+            }
+            Ok((src_dims[0], 0))
+        }
+        _ => Ok((src_dims[0], 0)),
+    }
+}
