@@ -8,6 +8,8 @@ use core::f64::consts::TAU;
 
 use serde::{Deserialize, Serialize};
 
+use numenomics_core::stats::quantile_sorted;
+
 use crate::split::{SplitDraws, split_into};
 
 /// Bulk and Tail effective sample sizes for a single parameter.
@@ -160,20 +162,6 @@ pub(crate) fn split_chain_ess(flat: &[f64], m: usize, n: usize) -> f64 {
     let total = m_f * n_f;
     let tau = (-1.0 + 2.0 * sum + extra).max(1.0 / total.log10());
     total / tau
-}
-
-/// Quantile `q` in `[0, 1]` of sorted values, by linear interpolation (R's type 7).
-#[allow(
-    clippy::cast_precision_loss,
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss
-)]
-fn quantile_sorted(sorted: &[f64], q: f64) -> f64 {
-    let pos = q * ((sorted.len() - 1) as f64);
-    let lo = pos.floor() as usize;
-    let hi = (lo + 1).min(sorted.len() - 1);
-    let frac = pos - (lo as f64);
-    sorted[lo] * (1.0 - frac) + sorted[hi] * frac
 }
 
 /// Rank-normalized bulk ESS. Cheaper than [`bulk_tail_ess`] when the tail ESS is not needed.

@@ -1,5 +1,5 @@
 //! Win #33 parity, adversarial, and release-benchmark suite for:
-//! - Cached Gauss–Legendre nodes/weights & single-panel fast path (`special::integrate_adaptive`)
+//! - Cached Gauss–Legendre nodes/weights & single-panel fast path (`quadrature::integrate_adaptive`)
 //! - Constant-normalizer hoisting (`wiener::eval_wiener_log_drift_cached`)
 //! - `O(1)` bit-exact IEEE-754 ULP enclosure (`interval::{Interval, next_up_n, next_down_n}`)
 //! - Single-pass borrowed-key `planner::cell_agg`
@@ -14,12 +14,13 @@
 use std::hint::black_box;
 use std::time::Instant;
 
+use numenomics_core::special;
 use numenomics_ir::graph::{Expr, FactorGraph, FactorKind as FK, FactorNode};
 use numenomics_ir::interval::{Interval, next_down_n, next_up_n};
 use numenomics_ir::planner::{PlannerConfig, compile};
+use numenomics_ir::quadrature;
 use numenomics_ir::scalar::Real;
 use numenomics_ir::schema::VarType;
-use numenomics_ir::special;
 use numenomics_ir::wiener::{
     Boundary, DriftPrior, GaussianLink, WienerSeriesCache, WienerTrial,
     eval_wiener_log_drift_cached,
@@ -246,8 +247,8 @@ fn interval_logsumexp_matches_special_and_encloses_edge_cases() {
         }
         let los: Vec<f64> = xs.iter().map(|x| x.lo).collect();
         let his: Vec<f64> = xs.iter().map(|x| x.hi).collect();
-        let pt_lo = special::logsumexp(&los);
-        let pt_hi = special::logsumexp(&his);
+        let pt_lo = special::log_sum_exp(&los);
+        let pt_hi = special::log_sum_exp(&his);
         assert!(got.contains(pt_lo), "missed lo {pt_lo} in {got:?}");
         assert!(got.contains(pt_hi), "missed hi {pt_hi} in {got:?}");
         // Verify exact bit parity with the reference two-Vec implementation.
@@ -263,13 +264,13 @@ fn interval_logsumexp_matches_special_and_encloses_edge_cases() {
 #[test]
 fn integrate_adaptive_bit_exact_and_adversarial_cases() {
     // Bit-exact check against pre-optimization reference bit patterns captured on baseline.
-    let v_smooth = special::integrate_adaptive(|x| (-0.5 * x * x).exp(), -4.0, 4.0, 1e-12);
+    let v_smooth = quadrature::integrate_adaptive(|x| (-0.5 * x * x).exp(), -4.0, 4.0, 1e-12);
     assert_eq!(
         v_smooth.to_bits(),
         0x4004_0d3f_e166_40ca,
         "smooth single-panel fast path must be bit-exact"
     );
-    let v_wide = special::integrate_adaptive(|x| (-0.5 * x * x).exp(), -40.0, 40.0, 1e-15);
+    let v_wide = quadrature::integrate_adaptive(|x| (-0.5 * x * x).exp(), -40.0, 40.0, 1e-15);
     assert_eq!(
         v_wide.to_bits(),
         0x4004_0d93_1ff6_2706,
@@ -278,18 +279,18 @@ fn integrate_adaptive_bit_exact_and_adversarial_cases() {
 
     // Zero-width interval [a, a] -> exact 0.0.
     assert_eq!(
-        special::integrate_adaptive(|x| (-x * x).exp(), 1.25, 1.25, 1e-12),
+        quadrature::integrate_adaptive(|x| (-x * x).exp(), 1.25, 1.25, 1e-12),
         0.0
     );
 
     // Reversed bounds [b, a] -> exact negation of [a, b].
-    let fwd = special::integrate_adaptive(|x| (-0.5 * x * x).exp(), -3.0, 2.0, 1e-13);
-    let rev = special::integrate_adaptive(|x| (-0.5 * x * x).exp(), 2.0, -3.0, 1e-13);
+    let fwd = quadrature::integrate_adaptive(|x| (-0.5 * x * x).exp(), -3.0, 2.0, 1e-13);
+    let rev = quadrature::integrate_adaptive(|x| (-0.5 * x * x).exp(), 2.0, -3.0, 1e-13);
     assert!((fwd + rev).abs() < 1e-14, "fwd={fwd} rev={rev}");
 
     // Sharp peak requiring multi-panel subdivision: narrow Gaussian sigma = 1e-3 on [-1, 1].
     let sigma = 1e-3_f64;
-    let sharp = special::integrate_adaptive(
+    let sharp = quadrature::integrate_adaptive(
         |x| (-0.5 * ((x - 0.17) / sigma).powi(2)).exp(),
         -1.0,
         1.0,
@@ -385,7 +386,7 @@ fn wiener_log_drift_cached_parity_and_extreme_regimes() {
                 best_u = u;
             }
         }
-        let integ = special::integrate_peak(
+        let integ = quadrature::integrate_peak(
             |u| (direct_phi(u) - best).exp(),
             best_u,
             p.tau1.min(0.5),
@@ -547,14 +548,14 @@ fn cell_agg_parity_mixed_families_singletons_and_determinism() {
 #[ignore = "manual release benchmark"]
 fn bench_win33_release() {
     // 1a. integrate_adaptive (Gaussian, single-panel fast path & multi-panel)
-    let v_smooth = special::integrate_adaptive(|x| (-0.5 * x * x).exp(), -4.0, 4.0, 1e-12);
-    let v_wide = special::integrate_adaptive(|x| (-0.5 * x * x).exp(), -40.0, 40.0, 1e-15);
+    let v_smooth = quadrature::integrate_adaptive(|x| (-0.5 * x * x).exp(), -4.0, 4.0, 1e-12);
+    let v_wide = quadrature::integrate_adaptive(|x| (-0.5 * x * x).exp(), -40.0, 40.0, 1e-15);
     let n_quad = 5_000_i32;
     let t0 = Instant::now();
     let mut acc = 0.0;
     for i in 0..n_quad {
         let shift = f64::from(i) * 1e-9;
-        acc += black_box(special::integrate_adaptive(
+        acc += black_box(quadrature::integrate_adaptive(
             |x| (-0.5 * (x - shift) * (x - shift)).exp(),
             -4.0,
             4.0,
@@ -567,7 +568,7 @@ fn bench_win33_release() {
     let t0 = Instant::now();
     for i in 0..n_quad_wide {
         let shift = f64::from(i) * 1e-9;
-        acc += black_box(special::integrate_adaptive(
+        acc += black_box(quadrature::integrate_adaptive(
             |x| (-0.5 * (x - shift) * (x - shift)).exp(),
             -40.0,
             40.0,

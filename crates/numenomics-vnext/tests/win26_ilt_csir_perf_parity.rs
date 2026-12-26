@@ -235,7 +235,7 @@ fn build_dense_complete_field(di: usize) -> Arc<FactorGraph> {
         q0[i * di + i] = 1.3;
     }
     let mut l = q0.clone();
-    linalg::cholesky(&mut l, di).unwrap();
+    numenomics_ir::linalg::cholesky_f64(&mut l, di).unwrap();
     let log_det_q0 = linalg::chol_log_det(&l, di);
     let mut args = Vec::with_capacity(2 * di + 1);
     for j in 0..di {
@@ -503,9 +503,9 @@ fn ref_newton_anchor(s: &IltStructure, b: &LocalBlock, theta: &[f64], k_steps: u
     }
     let p = p_cur.unwrap_or_else(|| precision_ref(&th));
     let mut l = p.clone();
-    linalg::cholesky(&mut l, di).unwrap();
+    numenomics_ir::linalg::cholesky_f64(&mut l, di).unwrap();
     let mut chol_cov = linalg::chol_inverse(&l, di);
-    linalg::cholesky(&mut chol_cov, di).unwrap();
+    numenomics_ir::linalg::cholesky_f64(&mut chol_cov, di).unwrap();
     let dp = s.globals.len();
     let mut jac = vec![0.0; di * dp];
     let mut gp = vec![0.0; di];

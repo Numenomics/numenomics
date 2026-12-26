@@ -1,5 +1,6 @@
 //! Finite-dimensional restrictions of the continuous posterior process.
-use super::{Result, bank::dot, check_values, dimension, finite, invalid, positive, size};
+use super::{Result, check_values, dimension, finite, invalid, positive, size};
+use numenomics_core::simd::dot;
 use serde::{Deserialize, Serialize};
 
 /// One joint Gaussian or Student component. For Student components, the

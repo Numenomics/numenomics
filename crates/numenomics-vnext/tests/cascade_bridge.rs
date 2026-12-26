@@ -12,12 +12,12 @@
 )]
 
 use numenomics_core::rng::{PhaseDomain, Substream};
-use numenomics_ir::special::integrate_adaptive;
+use numenomics_core::special::{lgamma, log_sum_exp};
+use numenomics_ir::quadrature::integrate_adaptive;
 use numenomics_vnext::cascade::{
     BridgeBuildConfig, BridgeChart, BridgeRunConfig, BridgeState, MultiChartResidualBridge,
     RadialF2, RowMhmcConfig, WindowOrigin,
 };
-use numenomics_vnext::num::{lgamma, logsumexp};
 use numenomics_vnext::sampling;
 use numenomics_vnext::target::{FnTarget, Target};
 use numenomics_vnext::tce::pathfinder::{MultipathReference, PathfinderConfig, PathfinderResult};
@@ -46,7 +46,7 @@ fn mixture_lp_grad(x: &[f64], g: &mut [f64]) -> f64 {
     let (l1, g1) = log_t2(x, &MU[1], SCALE[1]);
     let a = W_MAJOR.ln() + l0;
     let b = (1.0 - W_MAJOR).ln() + l1;
-    let lp = logsumexp(&[a, b]);
+    let lp = log_sum_exp(&[a, b]);
     let (r0, r1) = ((a - lp).exp(), (b - lp).exp());
     g[0] = r0 * g0[0] + r1 * g1[0];
     g[1] = r0 * g0[1] + r1 * g1[1];
@@ -58,7 +58,7 @@ fn mixture_lp_grad(x: &[f64], g: &mut [f64]) -> f64 {
 fn major_responsibility(x: &[f64]) -> f64 {
     let a = W_MAJOR.ln() + log_t2(x, &MU[0], SCALE[0]).0;
     let b = (1.0 - W_MAJOR).ln() + log_t2(x, &MU[1], SCALE[1]).0;
-    (a - logsumexp(&[a, b])).exp()
+    (a - log_sum_exp(&[a, b])).exp()
 }
 
 fn target() -> impl Target {

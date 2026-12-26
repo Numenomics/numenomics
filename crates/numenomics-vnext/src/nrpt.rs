@@ -82,7 +82,8 @@ impl Target for StandardNormalReference {
         if x.len() != self.dim {
             return f64::NEG_INFINITY;
         }
-        -0.5 * x.iter().map(|v| v * v).sum::<f64>() - (self.dim as f64) * crate::num::HALF_LN_2PI
+        -0.5 * x.iter().map(|v| v * v).sum::<f64>()
+            - (self.dim as f64) * numenomics_core::special::HALF_LN_2PI
     }
     fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
         if x.len() != self.dim || grad.len() != x.len() {
@@ -735,15 +736,17 @@ mod tests {
         FnTarget::new(
             1,
             |x: &[f64]| {
-                let l = |m: f64| -0.5 * (x[0] - m) * (x[0] - m) - crate::num::HALF_LN_2PI;
-                crate::num::logsumexp(&[
+                let l =
+                    |m: f64| -0.5 * (x[0] - m) * (x[0] - m) - numenomics_core::special::HALF_LN_2PI;
+                numenomics_core::special::log_sum_exp(&[
                     l(-8.0) - std::f64::consts::LN_2,
                     l(8.0) - std::f64::consts::LN_2,
                 ])
             },
             |x: &[f64], grad: &mut [f64]| {
-                let l = |m: f64| -0.5 * (x[0] - m) * (x[0] - m) - crate::num::HALF_LN_2PI;
-                let lp = crate::num::logsumexp(&[
+                let l =
+                    |m: f64| -0.5 * (x[0] - m) * (x[0] - m) - numenomics_core::special::HALF_LN_2PI;
+                let lp = numenomics_core::special::log_sum_exp(&[
                     l(-8.0) - std::f64::consts::LN_2,
                     l(8.0) - std::f64::consts::LN_2,
                 ]);

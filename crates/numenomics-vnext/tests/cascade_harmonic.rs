@@ -12,11 +12,11 @@
 )]
 
 use numenomics_core::rng::{PhaseDomain, Substream};
+use numenomics_core::special::normal_cdf;
 use numenomics_vnext::cascade::{
     AntitheticWindowKernel, FrozenDplrHarmonic, RowIntegrator, RowMhmcConfig, RowMhmcSampler,
     RowState, WindowOrigin,
 };
-use numenomics_vnext::num::norm_cdf;
 use numenomics_vnext::target::{FnTarget, Target};
 
 fn rng(seed: u64) -> Substream {
@@ -215,7 +215,7 @@ fn funnel_stationarity_pvalue(origin: WindowOrigin) -> f64 {
         }
         finals.push(st.q[0]);
     }
-    ks_pvalue(finals, |v| norm_cdf(v / 3.0))
+    ks_pvalue(finals, |v| normal_cdf(v / 3.0))
 }
 
 #[test]

@@ -18,7 +18,7 @@
 use numenomics_core::rng::PhaseDomain;
 
 use crate::linalg;
-use crate::num::{cess_fraction, logsumexp, normalize_log_weights};
+use crate::num::{cess_fraction, normalize_log_weights};
 use crate::par::par_map;
 use crate::sampling::{self, StreamTag};
 use crate::target::{Counted, EvalCounter, Target};
@@ -27,6 +27,7 @@ use crate::tce::hmc::{
 };
 use crate::tce::proposal::Proposal;
 use crate::tce::smc::{SmcSettings, StageRecord, next_beta};
+use numenomics_core::special::log_sum_exp;
 
 /// Quadratic surrogate `a_hat(x) = c + g^T x + x^T H x / 2` with `H <= 0`.
 #[derive(Clone, Debug, PartialEq)]
@@ -241,7 +242,7 @@ pub fn surrogate_smc_pass(
             })
             .collect();
         let cess = cess_fraction(&w_prev, &dl);
-        let log_inc = logsumexp(&dl) - (n as f64).ln();
+        let log_inc = log_sum_exp(&dl) - (n as f64).ln();
         log_z += log_inc;
         let w = normalize_log_weights(&dl);
         let mut rrng = sampling::stream(
@@ -380,5 +381,5 @@ pub fn surrogate_smc(
         })
         .collect();
     let lz: Vec<f64> = runs.iter().map(|r| r.log_z).collect();
-    (logsumexp(&lz) - (lz.len() as f64).ln(), runs)
+    (log_sum_exp(&lz) - (lz.len() as f64).ln(), runs)
 }

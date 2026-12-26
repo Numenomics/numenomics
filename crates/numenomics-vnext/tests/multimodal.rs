@@ -9,9 +9,9 @@ use std::sync::Arc;
 
 use common::hardware;
 use numenomics_core::oracle::NormalizationProvenance;
+use numenomics_core::special::{HALF_LN_2PI, log_sum_exp};
 use numenomics_vnext::UserContract;
 use numenomics_vnext::laws::RequestedTier;
-use numenomics_vnext::num::{HALF_LN_2PI, logsumexp};
 use numenomics_vnext::target::{FnTarget, Target};
 use numenomics_vnext::tce::proposal::GaussianProposal;
 use numenomics_vnext::tce::{Readout, TceConfig, run_tce};
@@ -28,12 +28,12 @@ fn bimodal() -> impl Target {
     let lp = |x: &[f64]| {
         let a = 0.3f64.ln() - half_sq(x, -2.0);
         let b = 0.7f64.ln() - half_sq(x, 2.0);
-        LZ + logsumexp(&[a, b]) - 2.0 * HALF_LN_2PI
+        LZ + log_sum_exp(&[a, b]) - 2.0 * HALF_LN_2PI
     };
     let g = move |x: &[f64], gr: &mut [f64]| {
         let a = 0.3f64.ln() - half_sq(x, -2.0);
         let b = 0.7f64.ln() - half_sq(x, 2.0);
-        let l = logsumexp(&[a, b]);
+        let l = log_sum_exp(&[a, b]);
         let (ra, rb) = ((a - l).exp(), (b - l).exp());
         gr[0] = ra * (-(x[0] + 2.0)) + rb * (-(x[0] - 2.0));
         gr[1] = -x[1];
@@ -135,10 +135,10 @@ fn separated() -> impl Target {
             0.7f64.ln() - half_sq(x, 5.0),
         ]
     };
-    let lp = move |x: &[f64]| logsumexp(&parts(x)) - 2.0 * HALF_LN_2PI;
+    let lp = move |x: &[f64]| log_sum_exp(&parts(x)) - 2.0 * HALF_LN_2PI;
     let g = move |x: &[f64], gr: &mut [f64]| {
         let [a, b] = parts(x);
-        let l = logsumexp(&[a, b]);
+        let l = log_sum_exp(&[a, b]);
         let (ra, rb) = ((a - l).exp(), (b - l).exp());
         gr[0] = ra * (-(x[0] + 5.0)) + rb * (-(x[0] - 5.0));
         gr[1] = -x[1];

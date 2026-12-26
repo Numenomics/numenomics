@@ -24,12 +24,11 @@ use faer::linalg::matmul::matmul;
 use faer::{Accum, MatMut, MatRef, Par};
 use numenomics_core::oracle::OracleError;
 use numenomics_core::rng::{PhaseDomain, Philox4x32, Substream};
+use numenomics_core::special::{HALF_LN_2PI, log_sum_exp, sigmoid, softplus, softplus_and_sigmoid};
 use numenomics_core::vmath;
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-
-use crate::math::{HALF_LN_2PI, log_sum_exp};
 
 /// Clear upper 128 bits of YMM registers after `faer`/`private-gemm-x86` AVX2 GEMM kernels
 /// so subsequent scalar libm calls (`exp`, `ln`, `tanh`) do not suffer the ~6.8x AVX2->SSE
@@ -795,41 +794,6 @@ fn apply_rot_t_batch(rot: &[f64], d: usize, b: usize, inp: &[f64], out: &mut [f6
     let out_t = MatMut::from_column_major_slice_mut(&mut out[..b * d], d, b);
     matmul(out_t, Accum::Replace, q_t, inp_t, 1.0, Par::Seq);
     avx_vzeroupper();
-}
-
-#[inline]
-fn sigmoid(x: f64) -> f64 {
-    if x >= 0.0 {
-        1.0 / (1.0 + (-x).exp())
-    } else {
-        let ex = x.exp();
-        ex / (1.0 + ex)
-    }
-}
-
-#[inline]
-fn softplus(x: f64) -> f64 {
-    if x > 20.0 {
-        x
-    } else if x < -20.0 {
-        x.exp()
-    } else {
-        x.exp().ln_1p()
-    }
-}
-
-/// Jointly evaluate `(softplus(x), sigmoid(x))` with at most one `exp()`.
-#[inline]
-fn softplus_and_sigmoid(x: f64) -> (f64, f64) {
-    if x > 20.0 {
-        (x, 1.0)
-    } else if x < -20.0 {
-        let ex = x.exp();
-        (ex, ex / (1.0 + ex))
-    } else {
-        let ex = x.exp();
-        (ex.ln_1p(), ex / (1.0 + ex))
-    }
 }
 
 #[inline]

@@ -22,7 +22,6 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use numenomics_algo::cascade::{CascadeConfig, run_cascade_parallel};
-use numenomics_core::golden::lgamma_pos;
 use numenomics_core::oracle::{
     CapabilitySet, DensityEvaluator, DensityOracle, DensitySemantics, DerivativeSource,
     EvalOutcome, ExecutionAffinity, GradEvaluator, LocalOracle, OracleDescriptor, OracleError,
@@ -30,8 +29,7 @@ use numenomics_core::oracle::{
 };
 use numenomics_core::plan::{ExecutionDevice, ExecutionPrecision, InferencePlan, OutputRequest};
 use numenomics_core::result::{InferenceResult, ResultPayload};
-
-const HALF_LN_2PI: f64 = 0.918_938_533_204_672_7;
+use numenomics_core::special::{HALF_LN_2PI, lgamma};
 
 type DensityFn = dyn Fn(&[f64], &mut [f64]) -> EvalOutcome<f64> + Send + Sync;
 
@@ -333,8 +331,7 @@ fn build_8_families() -> Vec<FamilySpec> {
         let d = 4_usize;
         let nu = 1.5_f64;
         let half_nu_d = 0.5 * (nu + d as f64);
-        let log_c =
-            lgamma_pos(half_nu_d) - lgamma_pos(0.5 * nu) - 0.5 * (d as f64) * (nu * PI).ln();
+        let log_c = lgamma(half_nu_d) - lgamma(0.5 * nu) - 0.5 * (d as f64) * (nu * PI).ln();
         let oracle = BenchOracle {
             name: "4_student_t1.5_4d",
             dim: d,
@@ -406,8 +403,7 @@ fn build_8_families() -> Vec<FamilySpec> {
         let d = 10_usize;
         let nu = 4.0_f64;
         let half_nu_d = 0.5 * (nu + d as f64);
-        let log_c =
-            lgamma_pos(half_nu_d) - lgamma_pos(0.5 * nu) - 0.5 * (d as f64) * (nu * PI).ln();
+        let log_c = lgamma(half_nu_d) - lgamma(0.5 * nu) - 0.5 * (d as f64) * (nu * PI).ln();
         let log_w = -(3.0_f64.ln());
         let r = 4.0_f64;
         let centers: [[f64; 2]; 3] = [

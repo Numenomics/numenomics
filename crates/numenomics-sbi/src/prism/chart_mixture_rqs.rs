@@ -20,14 +20,14 @@ use faer::linalg::matmul::matmul;
 use faer::linalg::solvers::Solve;
 use faer::{Accum, Mat, MatMut, MatRef, Par, Side};
 use numenomics_core::rng::{PhaseDomain, Substream};
+use numenomics_core::special::{HALF_LN_2PI, lgamma, log_sum_exp};
 use serde::{Deserialize, Serialize};
 
 use crate::SbiError;
 use crate::nn::{
-    AdamState, HALF_LN_2PI, RQS_MAX_BINS, ResMlp, ResMlpBatchWorkspace, ResMlpGrads, ln_gamma,
-    log_pdf_standard_normal, log_pdf_standard_t, log_sum_exp, rqs_backward_1d, rqs_forward_1d,
-    rqs_inverse_1d, rqs_params_per_dim, sample_categorical, sample_chi2, sample_standard_t,
-    shuffle_indices,
+    AdamState, RQS_MAX_BINS, ResMlp, ResMlpBatchWorkspace, ResMlpGrads, log_pdf_standard_normal,
+    log_pdf_standard_t, rqs_backward_1d, rqs_forward_1d, rqs_inverse_1d, rqs_params_per_dim,
+    sample_categorical, sample_chi2, sample_standard_t, shuffle_indices,
 };
 
 /// Clamping range for log-diagonal Cholesky precision entries `a_{k,i}` (`L_k[i,i] = exp(a_{k,i})`).
@@ -1035,7 +1035,7 @@ impl PrismMdn {
         let d_f = self.dim as f64;
         match self.df {
             Some(df) => {
-                ln_gamma(f64::midpoint(df, d_f)) - ln_gamma(0.5 * df) - 0.5 * d_f * (df * PI).ln()
+                lgamma(f64::midpoint(df, d_f)) - lgamma(0.5 * df) - 0.5 * d_f * (df * PI).ln()
             }
             None => -d_f * HALF_LN_2PI,
         }

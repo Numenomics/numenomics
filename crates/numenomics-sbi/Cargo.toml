@@ -16,7 +16,6 @@ parallel = ["dep:rayon"]
 
 [dependencies]
 faer.workspace = true
-libm = "0.2"
 numenomics-core = { path = "../numenomics-core" }
 numenomics-diag = { path = "../numenomics-diag" }
 numenomics-kernels = { path = "../numenomics-kernels" }
@@ -25,6 +24,7 @@ serde.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+libm = "0.2"
 serde_json = { workspace = true, features = ["float_roundtrip"] }
 
 [lints]

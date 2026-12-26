@@ -8,8 +8,8 @@ mod common;
 use common::RELEASE;
 use numenomics_core::oracle::NormalizationProvenance;
 use numenomics_core::rng::PhaseDomain;
+use numenomics_core::special::{HALF_LN_2PI, lgamma};
 use numenomics_vnext::VNextError;
-use numenomics_vnext::num::{HALF_LN_2PI, lgamma};
 use numenomics_vnext::sampling::{self, StreamTag};
 use numenomics_vnext::target::{Counted, EvalCounter, FnTarget, Target};
 use numenomics_vnext::tce::pathfinder::{PathfinderConfig, pathfinder};
@@ -335,7 +335,7 @@ fn surrogate_smc_unbiased_with_fewer_exact_evaluations() {
         })
         .collect();
     let exact_plain = counter.total() - before;
-    let lz_plain = numenomics_vnext::num::logsumexp(&lzs) - (islands as f64).ln();
+    let lz_plain = numenomics_core::special::log_sum_exp(&lzs) - (islands as f64).ln();
     assert!((lz_sur - -1.2).abs() < 0.15, "surrogate ln Z {lz_sur}");
     assert!((lz_plain - -1.2).abs() < 0.15, "plain ln Z {lz_plain}");
     // Delayed acceptance needs one exact evaluation per mutation instead of one per leapfrog

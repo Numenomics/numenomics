@@ -15,6 +15,7 @@
 //!   equal-mass multimodal basins for `MultiChartBridge`.
 
 use numenomics_core::rng::{PhaseDomain, Substream};
+use numenomics_core::simd::dot;
 use numenomics_kernels::v06_schedule::v06_basin_elbo_dominates;
 
 use super::basin_evidence::{first_copies, keeps_basin};
@@ -70,7 +71,7 @@ impl DiscoveredBasin {
                         }
                     }
                 }
-                linalg::cholesky(&mut image, d).ok()?;
+                numenomics_ir::linalg::cholesky_f64(&mut image, d).ok()?;
                 Some(image)
             }
         };
@@ -1025,7 +1026,9 @@ pub(super) fn laplace_log_mass<T: Target + ?Sized>(
         }
     }
     let evals = 2 * d;
-    if !curvature.iter().all(|c| c.is_finite()) || linalg::cholesky(&mut curvature, d).is_err() {
+    if !curvature.iter().all(|c| c.is_finite())
+        || numenomics_ir::linalg::cholesky_f64(&mut curvature, d).is_err()
+    {
         return (None, None, evals);
     }
     let half_log_det: f64 = (0..d)
@@ -1044,7 +1047,9 @@ pub(super) fn laplace_log_mass<T: Target + ?Sized>(
                 cov[i * d + j] *= scale[i] * scale[j];
             }
         }
-        if cov.iter().all(|v| v.is_finite()) && linalg::cholesky(&mut cov, d).is_ok() {
+        if cov.iter().all(|v| v.is_finite())
+            && numenomics_ir::linalg::cholesky_f64(&mut cov, d).is_ok()
+        {
             Some(cov)
         } else {
             None
@@ -2452,11 +2457,6 @@ pub fn run_parallel_scout<T: Target + Sync + ?Sized>(target: &T, cfg: ScoutConfi
 /// deliberately not a prior on the size of a parameter, which would depend on its units.
 fn bounded_scale(v: f64) -> f64 {
     v.clamp(1e-18, 1e18)
-}
-
-#[inline]
-fn dot(a: &[f64], b: &[f64]) -> f64 {
-    numenomics_core::simd::dot(a, b)
 }
 
 #[cfg(test)]

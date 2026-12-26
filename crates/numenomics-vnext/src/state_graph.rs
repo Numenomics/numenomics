@@ -29,7 +29,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::VNextError;
 use crate::linalg;
-use crate::num::{chi2_sf, logsumexp};
+use crate::num::chi2_sf;
+use numenomics_core::special::log_sum_exp;
 
 /// Divide-and-conquer recursion threshold for `faer::linalg::evd::self_adjoint_evd`.
 const FAER_DC_THRESHOLD: usize = 32;
@@ -680,7 +681,7 @@ fn mbar_inner(
             cov[i * k + i] = 0.0;
         }
     }
-    let lse = logsumexp(&log_z);
+    let lse = log_sum_exp(&log_z);
     let masses = log_z.iter().map(|&l| (l - lse).exp()).collect();
     Ok(MbarSolution {
         log_z,
@@ -909,7 +910,7 @@ impl StateGraph {
         let mut l = lap.clone();
         let (phi_free, cov) = if m == 0 {
             (Vec::new(), Vec::new())
-        } else if linalg::cholesky(&mut l, m).is_ok() {
+        } else if numenomics_ir::linalg::cholesky_f64(&mut l, m).is_ok() {
             (linalg::chol_solve(&l, m, &rhs), linalg::chol_inverse(&l, m))
         } else {
             let p = linalg::sym_pinv(&lap, m);

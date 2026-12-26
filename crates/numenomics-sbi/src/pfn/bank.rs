@@ -2,16 +2,14 @@
 use super::{
     BankCandidate, Context, ContinuousComponent, GATE_WIDTH, HEAD_WIDTH, Query, ResponseKind,
     ResponseScale, Result, VisibleSpec, attention_keys, check_values, dimension, finite,
-    gp::Column, invalid, nn, numerical, numerics, positive, size,
+    gp::Column, invalid, numerical, numerics, positive, size,
 };
 use faer::{
     Mat, Side,
     linalg::solvers::{Solve, SolveLstsq},
 };
-
-pub(super) fn dot(a: &[f64], b: &[f64]) -> f64 {
-    a.iter().zip(b).map(|(x, y)| x * y).sum()
-}
+use numenomics_core::simd::dot;
+use numenomics_core::special::{HALF_LN_2PI, lgamma, log_sum_exp, sigmoid, softplus};
 
 pub(super) fn norm2(x: &[f64]) -> f64 {
     dot(x, x)
@@ -468,8 +466,8 @@ fn laplace_fit(
                 loss += nu.midpoint(1.) * (u / nu).ln_1p();
                 (k * e, k * (nu - u) / (nu + u))
             } else {
-                let p = nn::sigmoid(eta);
-                loss += r.weight * nn::softplus(if r.y > 0. { -eta } else { eta });
+                let p = sigmoid(eta);
+                loss += r.weight * softplus(if r.y > 0. { -eta } else { eta });
                 (r.weight * (p - r.y), r.weight * p * (1. - p))
             };
             for (i, &x) in r.x.iter().enumerate() {
@@ -486,13 +484,11 @@ fn laplace_fit(
     let mut evidence = 0.5 * (log_det(&prior.lower) - log_det(&lower)) - loss;
     if let Some(nu) = student {
         evidence += rows.len() as f64
-            * (nn::ln_gamma(nu.midpoint(1.))
-                - nn::ln_gamma(0.5 * nu)
-                - 0.5 * (nu * std::f64::consts::PI).ln())
+            * (lgamma(nu.midpoint(1.)) - lgamma(0.5 * nu) - 0.5 * (nu * std::f64::consts::PI).ln())
             + 0.5 * rows.iter().map(|r| r.weight.ln()).sum::<f64>();
     } else {
         for row in rows {
-            let p = nn::sigmoid(dot(&row.x, &mean));
+            let p = sigmoid(dot(&row.x, &mean));
             row.weight *= (p * (1. - p)).max(1e-12);
         }
     }
@@ -548,7 +544,7 @@ impl BankPosterior {
             row.white = whiten(&lower, &row.x)?;
             row.leverage = finite(row.weight * norm2(&row.white))?;
             let eta = dot(&row.x, &mean);
-            row.residual = row.y - if binary { nn::sigmoid(eta) } else { eta };
+            row.residual = row.y - if binary { sigmoid(eta) } else { eta };
             row.innovation = row.y - dot(&row.x, &prior.mean);
             energy += row.weight * row.residual.powi(2);
         }
@@ -559,10 +555,9 @@ impl BankPosterior {
         } else if rows.is_empty() {
             0.
         } else if let Some(sd) = prior.noise {
-            volume - n * (nn::HALF_LN_2PI + sd.ln()) - 0.5 * energy / sd.powi(2)
+            volume - n * (HALF_LN_2PI + sd.ln()) - 0.5 * energy / sd.powi(2)
         } else {
-            volume - n * nn::HALF_LN_2PI + nn::ln_gamma(shape) - nn::ln_gamma(prior.a)
-                + prior.a * prior.b.ln()
+            volume - n * HALF_LN_2PI + lgamma(shape) - lgamma(prior.a) + prior.a * prior.b.ln()
                 - shape * b.ln()
         })?;
         let noise = if laplace.is_some() {
@@ -722,8 +717,8 @@ impl Projection {
             let mut derivative = 0.;
             for &v in &self.factors {
                 for shift in [-v, v] {
-                    let p = nn::sigmoid(center + shift);
-                    error += p - nn::sigmoid(target);
+                    let p = sigmoid(center + shift);
+                    error += p - sigmoid(target);
                     derivative += p * (1. - p);
                 }
             }
@@ -860,7 +855,7 @@ impl BankPosterior {
         }
         let mut local = [0.; 4];
         if !logits.is_empty() {
-            let normalizer = nn::log_sum_exp(&logits);
+            let normalizer = log_sum_exp(&logits);
             for i in attention_keys(j, self.rows.len(), queries.len()) {
                 let row = &self.rows[i];
                 let p = (logits[i] - normalizer).exp();

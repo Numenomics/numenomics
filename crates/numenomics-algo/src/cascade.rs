@@ -23,7 +23,6 @@ use core::f64::consts::PI;
 use std::sync::Arc;
 
 use numenomics_core::cert::GuaranteeLevel;
-use numenomics_core::golden::lgamma_pos;
 use numenomics_core::oracle::{
     CoordinateSpace, DensityEvaluator, DensityOracle, EvalOutcome, GradEvaluator, OracleDescriptor,
     OracleError, ReferenceMeasure, SyncOracle,
@@ -35,6 +34,9 @@ use numenomics_core::result::{
     ChainDiagnostics, ChainDrawsArchive, InferenceResult, ResultPayload, WeightedParticlesArchive,
 };
 use numenomics_core::rng::{PhaseDomain, Philox4x32, Substream};
+use numenomics_core::simd::dot;
+use numenomics_core::special::{HALF_LN_2PI, lgamma, log_add_exp, log_sum_exp};
+use numenomics_core::stats;
 use numenomics_diag::ess::bulk_tail_ess;
 use numenomics_diag::psis::{TiedWeightsPolicy, compute_hz_psis};
 use numenomics_diag::rhat::rank_split_rhat;
@@ -49,9 +51,7 @@ use crate::mams::{
     MamsConfig, MamsWarmupState, run_mams_chain, run_mams_chain_with_metric_and_hook,
     run_mams_warmup,
 };
-use crate::math::{
-    HALF_LN_2PI, can_report_evidence, dot, log_sum_exp, make_provenance, sample_chi2,
-};
+use crate::math::{can_report_evidence, make_provenance, sample_chi2};
 use crate::nuts::{
     LowRankDiagMetric, MetricAdaptation, NutsChainOutput, NutsConfig, PooledChainState,
     SlowWindowAction, adjust_step_size_after_metric_update, apply_chain_rescue,
@@ -237,7 +237,7 @@ struct EllipticalTConst {
 }
 
 /// 5-component defensive proposal `q_0(z)` over the frozen `K` charts in `z`-space,
-/// with precomputed `lgamma_pos` / normalizer constants and 1x `solve_linear_transpose` per chart.
+/// with precomputed `lgamma` / normalizer constants and 1x `solve_linear_transpose` per chart.
 #[derive(Clone, Debug)]
 pub struct DefensiveMixture<'a> {
     transform: &'a FrozenTransform,
@@ -259,11 +259,9 @@ impl<'a> DefensiveMixture<'a> {
 
         let make_t = |idx: usize, nu: f64, s: f64| -> EllipticalTConst {
             let half_nu_d = f64::midpoint(nu, d_f);
-            let log_norm_plus_w = lgamma_pos(half_nu_d)
-                - lgamma_pos(0.5 * nu)
-                - 0.5 * d_f * (nu * PI).ln()
-                - d_f * s.ln()
-                + MIX_WEIGHTS[idx].ln();
+            let log_norm_plus_w =
+                lgamma(half_nu_d) - lgamma(0.5 * nu) - 0.5 * d_f * (nu * PI).ln() - d_f * s.ln()
+                    + MIX_WEIGHTS[idx].ln();
             EllipticalTConst {
                 nu_s2: nu * s * s,
                 half_nu_d,
@@ -1095,17 +1093,7 @@ pub fn evaluate_routing_gate<E: GradEvaluator>(
         .copied()
         .filter(|v| v.is_finite())
         .collect();
-    let med_lw = if finite_lw.is_empty() {
-        f64::NEG_INFINITY
-    } else {
-        finite_lw.sort_by(f64::total_cmp);
-        let m = finite_lw.len();
-        if m % 2 == 1 {
-            finite_lw[m / 2]
-        } else {
-            f64::midpoint(finite_lw[m / 2 - 1], finite_lw[m / 2])
-        }
-    };
+    let med_lw = stats::median(&mut finite_lw).unwrap_or(f64::NEG_INFINITY);
 
     // Scale-adaptive 3sigma and 6sigma outer-shell audit (32 probes total).
     let sqrt_d = (d as f64).sqrt();
@@ -2247,17 +2235,7 @@ pub fn run_smc_pilot_local<E: GradEvaluator>(
             coord_spreads.push(0.0);
         }
     }
-    coord_spreads.sort_by(f64::total_cmp);
-    let median_spread = if coord_spreads.is_empty() {
-        0.0
-    } else {
-        let mid = coord_spreads.len() / 2;
-        if coord_spreads.len() % 2 == 1 {
-            coord_spreads[mid]
-        } else {
-            f64::midpoint(coord_spreads[mid - 1], coord_spreads[mid])
-        }
-    };
+    let median_spread = stats::median(&mut coord_spreads).unwrap_or(0.0);
     let mut alive_indices: Vec<usize> = (0..n_pilot)
         .filter(|&i| p_lp[i].is_finite() && p_z[i].iter().all(|v| v.is_finite()))
         .collect();
@@ -5344,16 +5322,16 @@ impl<'a> EmpiricalBridgeProposal<'a> {
         let d_f = d as f64;
         let log_norm_gauss_w = -d_f * HALF_LN_2PI + Self::W_GAUSS.ln();
         let half_nu7_d = f64::midpoint(Self::T7_DF, d_f);
-        let log_norm_t7_w = lgamma_pos(half_nu7_d)
-            - lgamma_pos(0.5 * Self::T7_DF)
+        let log_norm_t7_w = lgamma(half_nu7_d)
+            - lgamma(0.5 * Self::T7_DF)
             - 0.5 * d_f * (Self::T7_DF * PI).ln()
             - d_f * Self::T7_SCALE.ln()
             + Self::W_T7.ln();
         let nu7_s2 = Self::T7_DF * Self::T7_SCALE * Self::T7_SCALE;
 
         let half_nu15_d = f64::midpoint(Self::T15_DF, d_f);
-        let log_norm_t15_w = lgamma_pos(half_nu15_d)
-            - lgamma_pos(0.5 * Self::T15_DF)
+        let log_norm_t15_w = lgamma(half_nu15_d)
+            - lgamma(0.5 * Self::T15_DF)
             - 0.5 * d_f * (Self::T15_DF * PI).ln()
             - d_f * Self::T15_SCALE.ln()
             + Self::W_T15.ln();
@@ -5458,7 +5436,7 @@ impl<'a> EmpiricalBridgeProposal<'a> {
     fn log_density_with_scratch(&self, z: &[f64], scratch: &mut BridgeScratch) -> f64 {
         let log_emp = self.log_density_emp_with_scratch(z, scratch);
         if let Some(ref q0) = self.q0 {
-            crate::math::log_add_exp(
+            log_add_exp(
                 self.log_w_emp + log_emp,
                 self.log_w_q0 + q0.log_density_with_scratch(z, &mut scratch.q0_scratch),
             )
@@ -5478,7 +5456,7 @@ impl<'a> EmpiricalBridgeProposal<'a> {
         {
             let log_q0 = q0.sample_and_log_density_into(rng, z_out, &mut scratch.q0_scratch);
             let log_emp = self.log_density_emp_with_scratch(z_out, scratch);
-            return crate::math::log_add_exp(self.log_w_emp + log_emp, self.log_w_q0 + log_q0);
+            return log_add_exp(self.log_w_emp + log_emp, self.log_w_q0 + log_q0);
         }
 
         let d = self.dim;
@@ -5548,7 +5526,7 @@ impl<'a> EmpiricalBridgeProposal<'a> {
             self.log_density_emp_with_scratch(z_out, scratch)
         };
         if let Some(ref q0) = self.q0 {
-            crate::math::log_add_exp(
+            log_add_exp(
                 self.log_w_emp + log_emp,
                 self.log_w_q0 + q0.log_density_with_scratch(z_out, &mut scratch.q0_scratch),
             )
@@ -5665,13 +5643,13 @@ fn estimate_bridge_log_z_from_ratios_with_chains(
         num_terms.clear();
         for &r2 in l2 {
             if r2.is_finite() {
-                let denom = crate::math::log_add_exp(log_s1 + r2, log_s2 + log_z);
+                let denom = log_add_exp(log_s1 + r2, log_s2 + log_z);
                 num_terms.push(r2 - denom);
             }
         }
         den_terms.clear();
         for &r1 in &finite_l1 {
-            let denom = crate::math::log_add_exp(log_s1 + r1, log_s2 + log_z);
+            let denom = log_add_exp(log_s1 + r1, log_s2 + log_z);
             den_terms.push(-denom);
         }
         if num_terms.is_empty() || den_terms.is_empty() {
@@ -5697,13 +5675,13 @@ fn estimate_bridge_log_z_from_ratios_with_chains(
     // Recompute bridge weights at the converged `log_z` for bidirectional overlap & SE(log Z).
     let log_f1: Vec<f64> = finite_l1
         .iter()
-        .map(|&r1| -crate::math::log_add_exp(log_s1 + r1, log_s2 + log_z))
+        .map(|&r1| -log_add_exp(log_s1 + r1, log_s2 + log_z))
         .collect();
     let log_f2: Vec<f64> = l2
         .iter()
         .map(|&r2| {
             if r2.is_finite() {
-                r2 - crate::math::log_add_exp(log_s1 + r2, log_s2 + log_z)
+                r2 - log_add_exp(log_s1 + r2, log_s2 + log_z)
             } else {
                 f64::NEG_INFINITY
             }
@@ -8757,7 +8735,7 @@ mod tests {
         let target_fn = move |x: &[f64], g: Option<&mut [f64]>| -> EvalOutcome<f64> {
             let lp_a = p0.ln() - HALF_LN_2PI - sd_a.ln() - 0.5 * ((x[0] - mu_a) / sd_a).powi(2);
             let lp_b = p1.ln() - HALF_LN_2PI - sd_b.ln() - 0.5 * ((x[0] - mu_b) / sd_b).powi(2);
-            let lp0 = crate::math::log_add_exp(lp_a, lp_b);
+            let lp0 = log_add_exp(lp_a, lp_b);
             let lp1 = -HALF_LN_2PI - 1.2_f64.ln() - 0.5 * ((x[1] - 0.5) / 1.2).powi(2);
             if let Some(grad) = g {
                 let ra = (lp_a - lp0).exp();
@@ -8878,7 +8856,7 @@ mod tests {
         let target_fn = move |x: &[f64], g: Option<&mut [f64]>| -> EvalOutcome<f64> {
             let lp_a = p0.ln() - HALF_LN_2PI - sd_a.ln() - 0.5 * ((x[0] - mu_a) / sd_a).powi(2);
             let lp_b = p1.ln() - HALF_LN_2PI - sd_b.ln() - 0.5 * ((x[0] - mu_b) / sd_b).powi(2);
-            let lp0 = crate::math::log_add_exp(lp_a, lp_b);
+            let lp0 = log_add_exp(lp_a, lp_b);
             let lp1 = -HALF_LN_2PI - 1.1_f64.ln() - 0.5 * ((x[1] - 0.3) / 1.1).powi(2);
             if let Some(grad) = g {
                 let ra = (lp_a - lp0).exp();
@@ -9082,7 +9060,7 @@ mod tests {
             }
             let lp1 = log_norm1 - 0.5 * q1 / (s1 * s1);
             let lp2 = log_norm2 - 0.5 * q2 / (s2 * s2);
-            let lp = crate::math::log_add_exp(lp1, lp2);
+            let lp = log_add_exp(lp1, lp2);
             if let Some(grad) = g {
                 let r1 = (lp1 - lp).exp();
                 let r2 = (lp2 - lp).exp();

@@ -13,46 +13,11 @@ use faer::linalg::triangular_solve::{
     solve_lower_triangular_in_place, solve_upper_triangular_in_place,
 };
 use faer::{Mat, MatMut, Par, Spec};
-use numenomics_core::golden::lgamma_pos;
 use numenomics_core::oracle::{NormalizationProvenance, OracleDescriptor};
 use numenomics_core::plan::{ExecutionDevice, InferencePlan};
 use numenomics_core::result::RunProvenance;
 use numenomics_core::rng::{RNG_SPEC_ID, Substream};
-
-/// `0.5 * ln(2 * pi)` (nearest IEEE-754 double `0x3fed67f1c864beb5`, unified with `numenomics-ir`).
-pub const HALF_LN_2PI: f64 = 0.918_938_533_204_672_8;
-
-/// Numerically stable `ln(exp(a) + exp(b))`.
-#[inline]
-#[must_use]
-pub(crate) fn log_add_exp(a: f64, b: f64) -> f64 {
-    if a == f64::NEG_INFINITY {
-        return b;
-    }
-    if b == f64::NEG_INFINITY {
-        return a;
-    }
-    let m = a.max(b);
-    m + (-(a - b).abs()).exp().ln_1p()
-}
-
-/// Numerically stable `log(sum_i exp(xs[i]))`.
-#[must_use]
-pub(crate) fn log_sum_exp(xs: &[f64]) -> f64 {
-    let max_x = xs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    if !max_x.is_finite() {
-        return max_x;
-    }
-    let sum: f64 = xs.iter().map(|&x| (x - max_x).exp()).sum();
-    max_x + sum.ln()
-}
-
-/// Dot product of two equal-length slices.
-#[inline]
-#[must_use]
-pub(crate) fn dot(a: &[f64], b: &[f64]) -> f64 {
-    a.iter().zip(b.iter()).map(|(&x, &y)| x * y).sum()
-}
+use numenomics_core::special::{HALF_LN_2PI, lgamma};
 
 /// Sample `Gamma(shape, rate = 1)` using Marsaglia & Tsang (2000) with Ahrens-Dieter boost for `shape < 1`.
 #[allow(clippy::many_single_char_names)]
@@ -101,10 +66,7 @@ pub(crate) fn diag_gaussian_log_norm(scale: &[f64]) -> f64 {
 #[must_use]
 pub(crate) fn mvt_log_norm(dim: usize, df: f64, log_det_l_cov: f64) -> f64 {
     let d_f = dim as f64;
-    lgamma_pos(f64::midpoint(df, d_f))
-        - lgamma_pos(0.5 * df)
-        - 0.5 * d_f * (df * PI).ln()
-        - log_det_l_cov
+    lgamma(f64::midpoint(df, d_f)) - lgamma(0.5 * df) - 0.5 * d_f * (df * PI).ln() - log_det_l_cov
 }
 
 /// Exact log-density of multivariate Gaussian `N(mean, diag(scale^2))`.
@@ -130,8 +92,8 @@ pub(crate) fn diag_mvt_log_density(x: &[f64], mean: &[f64], scale: &[f64], df: f
         quad += z * z;
         log_det_scale += si.ln();
     }
-    lgamma_pos(f64::midpoint(df, d))
-        - lgamma_pos(0.5 * df)
+    lgamma(f64::midpoint(df, d))
+        - lgamma(0.5 * df)
         - 0.5 * d * (df * PI).ln()
         - log_det_scale
         - f64::midpoint(df, d) * (quad / df).ln_1p()
@@ -152,62 +114,67 @@ pub(crate) fn chol_mvt_log_density(x: &[f64], mean: &[f64], chol_l: &Mat<f64>, d
     }
     solve_lower_in_place(chol_l, &mut z);
     let quad = numenomics_core::simd::dot(&z, &z);
-    lgamma_pos(f64::midpoint(df, d_f))
-        - lgamma_pos(0.5 * df)
+    lgamma(f64::midpoint(df, d_f))
+        - lgamma(0.5 * df)
         - 0.5 * d_f * (df * PI).ln()
         - log_det_l
         - f64::midpoint(df, d_f) * (quad / df).ln_1p()
 }
 
-/// Factorize a symmetric matrix `A` with adaptive diagonal jitter via `faer` LLT Cholesky,
-/// returning `(L, log_det_A)` where `A + jitter * I = L L^T`.
+/// Lower Cholesky factor `L` of `a = L L^T`, reading the lower triangle of `a` only; the strict
+/// upper triangle of the result is zero. `None` unless every pivot is positive and finite, which
+/// is the contract of `numenomics_core::simd::cholesky_in_place`. This is its counterpart for
+/// column-major `Mat`, by `faer`'s blocked LLT (`Par::Seq`).
+#[must_use]
+pub(crate) fn cholesky_mat(mut a: Mat<f64>) -> Option<Mat<f64>> {
+    let n = a.nrows();
+    let mut mem = MemBuffer::new(cholesky_in_place_scratch::<f64>(
+        n,
+        Par::Seq,
+        Spec::default(),
+    ));
+    cholesky_in_place(
+        a.as_mut(),
+        LltRegularization::default(),
+        Par::Seq,
+        MemStack::new(&mut mem),
+        Spec::default(),
+    )
+    .ok()?;
+    for j in 0..n {
+        let pivot = a[(j, j)];
+        if !(pivot > 0.0 && pivot.is_finite()) {
+            return None;
+        }
+        // `faer` uses the strict upper triangle as workspace.
+        for i in 0..j {
+            a[(i, j)] = 0.0;
+        }
+    }
+    Some(a)
+}
+
+/// `ln det(L L^T)` of a lower Cholesky factor `L` (Lean: `cholesky_log_det`).
+#[must_use]
+pub(crate) fn cholesky_log_det(l: &Mat<f64>) -> f64 {
+    (0..l.nrows()).map(|i| 2.0 * l[(i, i)].ln()).sum()
+}
+
+/// Factorize a symmetric matrix `A` with adaptive diagonal jitter, returning `(L, log_det_A)`
+/// where `A + jitter * I = L L^T`.
 #[must_use]
 pub(crate) fn stabilized_cholesky(a: &Mat<f64>) -> Option<(Mat<f64>, f64)> {
-    let n = a.nrows();
-    if n == 0 {
-        return Some((Mat::zeros(0, 0), 0.0));
-    }
     let mut jitter = 0.0;
     for attempt in 0..10 {
-        let mut candidate = if attempt == 0 {
-            a.clone()
-        } else {
-            let mut m = a.clone();
-            for i in 0..n {
-                m[(i, i)] += jitter;
+        let mut candidate = a.clone();
+        if attempt > 0 {
+            for i in 0..a.nrows() {
+                candidate[(i, i)] += jitter;
             }
-            m
-        };
-        let mut mem = MemBuffer::new(cholesky_in_place_scratch::<f64>(
-            n,
-            Par::Seq,
-            Spec::default(),
-        ));
-        if cholesky_in_place(
-            candidate.as_mut(),
-            LltRegularization::default(),
-            Par::Seq,
-            MemStack::new(&mut mem),
-            Spec::default(),
-        )
-        .is_ok()
-        {
-            let mut l_mat = Mat::zeros(n, n);
-            let mut log_det = 0.0;
-            for i in 0..n {
-                let diag = candidate[(i, i)];
-                if !diag.is_finite() || diag <= 0.0 {
-                    log_det = f64::NAN;
-                    break;
-                }
-                log_det += 2.0 * diag.ln();
-                for j in 0..=i {
-                    l_mat[(i, j)] = candidate[(i, j)];
-                }
-            }
-            if log_det.is_finite() {
-                return Some((l_mat, log_det));
-            }
+        }
+        if let Some(l) = cholesky_mat(candidate) {
+            let log_det = cholesky_log_det(&l);
+            return Some((l, log_det));
         }
         jitter = if attempt == 0 { 1e-8 } else { jitter * 10.0 };
     }
@@ -348,6 +315,34 @@ mod tests {
             }
         }
         a
+    }
+
+    #[test]
+    fn cholesky_mat_accepts_exactly_the_positive_definite_matrices() {
+        let empty = cholesky_mat(Mat::zeros(0, 0)).expect("empty product");
+        assert_eq!(empty.nrows(), 0);
+        for d in [1, 3, 40] {
+            let good = make_spd_mat(d, 7);
+            let l = cholesky_mat(good.clone()).expect("positive definite");
+            for i in 0..d {
+                for j in 0..d {
+                    let product: f64 = (0..d).map(|k| l[(i, k)] * l[(j, k)]).sum();
+                    let scale = (good[(i, i)] * good[(j, j)]).sqrt();
+                    assert!((product - good[(i, j)]).abs() < 1e-13 * scale, "{i} {j}");
+                    assert!(j <= i || l[(i, j)].to_bits() == 0, "{i} {j}");
+                }
+            }
+            for bad in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+                for at in [(0, 0), (d - 1, d - 1), (d - 1, 0)] {
+                    if at.0 != at.1 && bad.is_finite() {
+                        continue;
+                    }
+                    let mut a = good.clone();
+                    a[at] = bad;
+                    assert!(cholesky_mat(a).is_none(), "{d} {at:?} {bad}");
+                }
+            }
+        }
     }
 
     #[test]

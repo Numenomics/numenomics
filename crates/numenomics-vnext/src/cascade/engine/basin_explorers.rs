@@ -1192,7 +1192,7 @@ mod tests {
     use super::super::{CascadeConfig, CascadeDiagnostics};
     use super::*;
     use crate::cascade::plan::Stopwatch;
-    use crate::linalg;
+    use numenomics_core::simd;
 
     /// A round unit Gaussian, and a ridge `N(0, I + c 1 1ᵀ)` that is `gap` nats lighter. The
     /// score by median log-density and coordinate scales overrates the ridge
@@ -1264,7 +1264,7 @@ mod tests {
             let round: f64 = (0..self.d)
                 .map(|j| -0.5 * (x[j] - self.offset(j)).powi(2))
                 .sum();
-            let ridge = -0.5 * (linalg::dot(x, x) - shrink * x.iter().sum::<f64>())
+            let ridge = -0.5 * (simd::dot(x, x) - shrink * x.iter().sum::<f64>())
                 - 0.5 * self.ridge_log_det()
                 - self.gap;
             let top = round.max(ridge);

@@ -20,7 +20,7 @@ use crate::linalg;
 use crate::scalar::{Dual, Real};
 use numenomics_core::rng::Substream;
 
-use crate::special::HALF_LN_2PI;
+use numenomics_core::special::HALF_LN_2PI;
 const SQRT_3: f64 = 1.732_050_807_568_877_2;
 
 /// Stationary isotropic covariance kernel family.

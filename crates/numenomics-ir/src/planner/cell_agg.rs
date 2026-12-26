@@ -250,19 +250,19 @@ impl Group {
 fn binomial_const(y: u64, n: u64) -> f64 {
     #[allow(clippy::cast_precision_loss)]
     let (yf, nf) = (y as f64, n as f64);
-    crate::special::lgamma(nf + 1.0)
-        - crate::special::lgamma(yf + 1.0)
-        - crate::special::lgamma(nf - yf + 1.0)
+    numenomics_core::special::lgamma(nf + 1.0)
+        - numenomics_core::special::lgamma(yf + 1.0)
+        - numenomics_core::special::lgamma(nf - yf + 1.0)
 }
 
 fn multinomial_const(counts: &[u64]) -> f64 {
     #[allow(clippy::cast_precision_loss)]
     let total: f64 = counts.iter().sum::<u64>() as f64;
-    let mut acc = crate::special::lgamma(total + 1.0);
+    let mut acc = numenomics_core::special::lgamma(total + 1.0);
     for &ci in counts {
         #[allow(clippy::cast_precision_loss)]
         let cf = ci as f64;
-        acc -= crate::special::lgamma(cf + 1.0);
+        acc -= numenomics_core::special::lgamma(cf + 1.0);
     }
     acc
 }
@@ -352,7 +352,7 @@ fn new_group_acc(kind: &FactorKind) -> GroupAcc {
             let kf = *k as f64;
             GroupAcc::Pois {
                 k_total: *k,
-                const_sum: -crate::special::lgamma(kf + 1.0),
+                const_sum: -numenomics_core::special::lgamma(kf + 1.0),
                 overflow: false,
             }
         }
@@ -410,7 +410,7 @@ fn update_group_acc(acc: &mut GroupAcc, kind: &FactorKind) {
                     *k_total = sum;
                     #[allow(clippy::cast_precision_loss)]
                     let kf = *k as f64;
-                    *const_sum -= crate::special::lgamma(kf + 1.0);
+                    *const_sum -= numenomics_core::special::lgamma(kf + 1.0);
                 } else {
                     *overflow = true;
                 }
@@ -563,7 +563,7 @@ pub(crate) fn pass(
                 let correction = if *k_total == 0 {
                     0.0
                 } else {
-                    crate::special::lgamma(kf + 1.0) - kf * mf.ln() + *const_sum
+                    numenomics_core::special::lgamma(kf + 1.0) - kf * mf.ln() + *const_sum
                 };
                 aggs.push(Aggregation {
                     template: grp.template,

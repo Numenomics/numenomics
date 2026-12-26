@@ -30,11 +30,11 @@ use numenomics_algo::nuts::{
     run_pooled_warmup_window_until,
 };
 use numenomics_core::oracle::{DensityEvaluator, EvalOutcome, GradEvaluator, OracleError};
+use numenomics_core::special::log_sum_exp;
 use numenomics_diag::ess::bulk_tail_ess;
 use numenomics_diag::rhat::rank_split_rhat;
 use numenomics_vnext::cascade::engine::scout::{ScoutConfig, run_parallel_scout};
 use numenomics_vnext::cascade::engine::{CascadeConfig, CascadeKernel, run_cascade};
-use numenomics_vnext::num::logsumexp;
 use numenomics_vnext::target::{FnTarget, Target};
 
 fn log_spaced_scales(d: usize, lo: f64, hi: f64) -> Vec<f64> {
@@ -252,14 +252,14 @@ fn bimodal_gauss(d: usize, s1: f64, s2: f64) -> impl Target {
         move |x: &[f64]| {
             let q1: f64 = x.iter().zip(&mu1_lp).map(|(a, b)| (a - b).powi(2)).sum();
             let q2: f64 = x.iter().zip(&mu2_lp).map(|(a, b)| (a - b).powi(2)).sum();
-            logsumexp(&[lw1 - 0.5 * q1 * iv1, lw2 - 0.5 * q2 * iv2])
+            log_sum_exp(&[lw1 - 0.5 * q1 * iv1, lw2 - 0.5 * q2 * iv2])
         },
         move |x: &[f64], g: &mut [f64]| {
             let q1: f64 = x.iter().zip(&mu1).map(|(a, b)| (a - b).powi(2)).sum();
             let q2: f64 = x.iter().zip(&mu2).map(|(a, b)| (a - b).powi(2)).sum();
             let a = lw1 - 0.5 * q1 * iv1;
             let b = lw2 - 0.5 * q2 * iv2;
-            let l = logsumexp(&[a, b]);
+            let l = log_sum_exp(&[a, b]);
             let (ra, rb) = ((a - l).exp(), (b - l).exp());
             for j in 0..d {
                 g[j] = ra * (mu1[j] - x[j]) * iv1 + rb * (mu2[j] - x[j]) * iv2;
@@ -288,14 +288,14 @@ fn aniso_bimodal(d: usize) -> impl Target {
         move |x: &[f64]| {
             let q1: f64 = (0..d).map(|j| (x[j] - mu1_lp[j]).powi(2) * iv_lp[j]).sum();
             let q2: f64 = (0..d).map(|j| (x[j] - mu2_lp[j]).powi(2) * iv_lp[j]).sum();
-            logsumexp(&[lw1 - 0.5 * q1, lw2 - 0.5 * q2])
+            log_sum_exp(&[lw1 - 0.5 * q1, lw2 - 0.5 * q2])
         },
         move |x: &[f64], g: &mut [f64]| {
             let q1: f64 = (0..d).map(|j| (x[j] - mu1[j]).powi(2) * inv_var[j]).sum();
             let q2: f64 = (0..d).map(|j| (x[j] - mu2[j]).powi(2) * inv_var[j]).sum();
             let a = lw1 - 0.5 * q1;
             let b = lw2 - 0.5 * q2;
-            let l = logsumexp(&[a, b]);
+            let l = log_sum_exp(&[a, b]);
             let (ra, rb) = ((a - l).exp(), (b - l).exp());
             for j in 0..d {
                 g[j] = (ra * (mu1[j] - x[j]) + rb * (mu2[j] - x[j])) * inv_var[j];
@@ -336,7 +336,7 @@ fn student_t_mix(d: usize) -> impl Target {
                     * inv_s2;
                 lps[k] = log_w_lp[k] - 0.5 * (nu + d as f64) * (q / nu).ln_1p();
             }
-            logsumexp(&lps)
+            log_sum_exp(&lps)
         },
         move |x: &[f64], g: &mut [f64]| {
             let mut lps = [0.0; 3];
@@ -351,7 +351,7 @@ fn student_t_mix(d: usize) -> impl Target {
                 qs[k] = q;
                 lps[k] = log_w[k] - 0.5 * (nu + d as f64) * (q / nu).ln_1p();
             }
-            let l = logsumexp(&lps);
+            let l = log_sum_exp(&lps);
             g.fill(0.0);
             for k in 0..3 {
                 let rk = (lps[k] - l).exp();

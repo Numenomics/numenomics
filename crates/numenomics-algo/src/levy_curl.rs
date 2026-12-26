@@ -19,12 +19,13 @@ use numenomics_core::plan::{ExecutionDevice, InferencePlan, PreparedParallelRun,
 use numenomics_core::result::{InferenceResult, ResultPayload, WeightedParticlesArchive};
 use numenomics_core::rng::{PhaseDomain, Substream};
 use numenomics_core::simd::gemv_row_major;
+use numenomics_core::special::log_sum_exp;
 use numenomics_diag::psis::{TiedWeightsPolicy, compute_hz_psis};
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::math::{can_report_evidence, diag_gaussian_log_norm, log_sum_exp, make_provenance};
+use crate::math::{can_report_evidence, diag_gaussian_log_norm, make_provenance};
 
 /// Configuration for Paper 04 Lévy-Curl Transport pilot fitting and execution.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

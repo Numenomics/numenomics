@@ -25,6 +25,7 @@ use core::f64::consts::PI;
 
 use numenomics_core::oracle::EvalOutcome;
 use numenomics_core::rng::{PhaseDomain, Substream};
+use numenomics_core::special::{lgamma, log_add_exp, log_sum_exp};
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -36,9 +37,9 @@ use crate::adapter::{
 };
 use crate::nn::{
     AdamState, AdamStep, Linear, RQS_MAX_BINS, ResMlp, ResMlpBatchWorkspace, ResMlpCache,
-    ResMlpGrads, ln_gamma, log_add_exp, log_pdf_standard_normal, log_pdf_standard_t, log_sum_exp,
-    rqs_backward_1d, rqs_forward_1d, rqs_inverse_1d, rqs_params_per_dim, sample_categorical,
-    sample_chi2, sample_standard_t, shuffle_indices, silu, silu_deriv,
+    ResMlpGrads, log_pdf_standard_normal, log_pdf_standard_t, rqs_backward_1d, rqs_forward_1d,
+    rqs_inverse_1d, rqs_params_per_dim, sample_categorical, sample_chi2, sample_standard_t,
+    shuffle_indices, silu, silu_deriv,
 };
 
 /// Clamping range for log-diagonal precision entries `a_{k,i}` (`P_k[i,i] = exp(a_{k,i})`).
@@ -481,8 +482,8 @@ impl StudentTMixtureHead {
         let k_n = self.n_components;
         let logits = &raw[0..k_n];
         let lse_logits = log_sum_exp(logits);
-        let base_const = ln_gamma(f64::midpoint(self.df, d_f))
-            - ln_gamma(0.5 * self.df)
+        let base_const = lgamma(f64::midpoint(self.df, d_f))
+            - lgamma(0.5 * self.df)
             - 0.5 * d_f * (self.df * PI).ln();
 
         let mut comp_lps = Vec::with_capacity(k_n);
@@ -597,8 +598,8 @@ impl StudentTMixtureHead {
         let k_n = self.n_components;
         let out_dim = Self::raw_out_dim(d, k_n);
         let tril = Self::tril_count(d);
-        let base_const = ln_gamma(f64::midpoint(self.df, d_f))
-            - ln_gamma(0.5 * self.df)
+        let base_const = lgamma(f64::midpoint(self.df, d_f))
+            - lgamma(0.5 * self.df)
             - 0.5 * d_f * (self.df * PI).ln();
 
         d_raw_batch.fill(0.0);

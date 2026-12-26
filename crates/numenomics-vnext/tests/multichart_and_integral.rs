@@ -16,6 +16,7 @@
 )]
 
 use numenomics_core::rng::{PhaseDomain, Substream};
+use numenomics_core::special::{HALF_LN_2PI, lgamma, log_sum_exp};
 use numenomics_vnext::cascade::v06::integral_estimate::{
     run_integral_estimate, run_integral_estimate_mapped,
 };
@@ -26,7 +27,6 @@ use numenomics_vnext::cascade::{
     WindowOrigin,
 };
 use numenomics_vnext::linalg;
-use numenomics_vnext::num::{HALF_LN_2PI, lgamma, logsumexp};
 use numenomics_vnext::target::FnTarget;
 
 /// Dense-matrix reference for a diagonal `BridgeChart` (with optional `RadialF2`), using
@@ -178,14 +178,14 @@ fn multichart_overlapping_and_extreme_separation_pruning_and_boundary_stability(
                     .iter()
                     .map(|c| -0.5 * x.iter().zip(c).map(|(a, b)| (a - b).powi(2)).sum::<f64>())
                     .collect();
-                logsumexp(&lps)
+                log_sum_exp(&lps)
             },
             move |x: &[f64], g: &mut [f64]| {
                 let lps: Vec<f64> = c_gr
                     .iter()
                     .map(|c| -0.5 * x.iter().zip(c).map(|(a, b)| (a - b).powi(2)).sum::<f64>())
                     .collect();
-                let m = logsumexp(&lps);
+                let m = log_sum_exp(&lps);
                 g.fill(0.0);
                 for (c, &lp) in c_gr.iter().zip(&lps) {
                     let r = (lp - m).exp();
@@ -249,7 +249,7 @@ fn multichart_overlapping_and_extreme_separation_pruning_and_boundary_stability(
                 })
                 .collect();
             let terms: Vec<f64> = comp_evals.iter().map(|(l, _)| *l).collect();
-            let ref_lq = logsumexp(&terms);
+            let ref_lq = log_sum_exp(&terms);
             let mut ref_grad = vec![0.0_f64; d];
             for (term, (_, cg)) in terms.iter().zip(&comp_evals) {
                 let r = (term - ref_lq).exp();

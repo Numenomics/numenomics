@@ -55,6 +55,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use numenomics_algo::nuts::MAX_DENSE_SPD_DIM;
 use numenomics_core::oracle::NormalizationProvenance;
 use numenomics_core::rng::{PhaseDomain, Substream};
+use numenomics_core::simd;
 use numenomics_ir::{CertifiedSchurBlock, ModelGraph, WoodburyLinearBlock};
 use numenomics_kernels::v06_checkers::v06_output_contract_allows_rqmc;
 use numenomics_kernels::v06_density_gate::{v06_gate_affordable, v06_remaining_evals};
@@ -1828,7 +1829,7 @@ fn try_admit_frozen_student_imh(
         for i in 0..d {
             cov[i * d + i] += 1e-9;
         }
-        crate::linalg::cholesky(&mut cov, d).ok()?;
+        numenomics_ir::linalg::cholesky_f64(&mut cov, d).ok()?;
         let def_comp = StudentTComponent::new(mean, cov, min_nu_cons.clamp(0.5, 3.0)).ok()?;
         let def_w = 0.05;
         let mut comps = Vec::with_capacity(mode_comps.len() + 1);
@@ -1852,7 +1853,7 @@ fn try_admit_frozen_student_imh(
         let mut check_pts: Vec<(f64, Vec<f64>)> = Vec::with_capacity(8 + d.min(20));
         let mut push_rand_dir = |radius: f64| {
             let u = sampling::std_normal_vec(&mut grad_rng, d);
-            let nrm = crate::linalg::dot(&u, &u).sqrt();
+            let nrm = simd::dot(&u, &u).sqrt();
             if nrm.is_finite() && nrm > 0.0 {
                 check_pts.push((radius, u.into_iter().map(|v| v / nrm).collect()));
             }
@@ -1884,7 +1885,7 @@ fn try_admit_frozen_student_imh(
             let mut shape_dirs: Vec<Vec<f64>> = Vec::with_capacity(6);
             for _ in 0..6 {
                 let mut u = sampling::std_normal_vec(&mut grad_rng, d);
-                let nrm = crate::linalg::dot(&u, &u).sqrt();
+                let nrm = simd::dot(&u, &u).sqrt();
                 if nrm > 1e-12 {
                     for v in &mut u {
                         *v /= nrm;
@@ -2007,8 +2008,8 @@ fn try_admit_frozen_student_imh(
                 let diff: Vec<f64> = grad_pi.iter().zip(&grad_q).map(|(a, b)| a - b).collect();
                 let lt_diff = crate::linalg::mul_lower_t(dom_comp_chol, d, &diff);
                 let lt_q = crate::linalg::mul_lower_t(dom_comp_chol, d, &grad_q);
-                let num = crate::linalg::dot(&lt_diff, &lt_diff).sqrt();
-                let den = crate::linalg::dot(&lt_q, &lt_q).sqrt();
+                let num = simd::dot(&lt_diff, &lt_diff).sqrt();
+                let den = simd::dot(&lt_q, &lt_q).sqrt();
                 if !num.is_finite() || !den.is_finite() || den <= 1e-12 {
                     continue;
                 }
@@ -2076,7 +2077,7 @@ fn try_admit_frozen_student_imh(
     }
 
     let lw_max = lws.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    let log_mean_w = crate::num::logsumexp(&lws) - (lws.len() as f64).ln();
+    let log_mean_w = numenomics_core::special::log_sum_exp(&lws) - (lws.len() as f64).ln();
     let pilot_max_lw_excess = lw_max - log_mean_w;
     let pilot_max_w_ratio = pilot_max_lw_excess.exp();
     let raw_w: Vec<f64> = lws.iter().map(|lw| (lw - lw_max).exp()).collect();
@@ -5045,7 +5046,7 @@ mod tests {
                     let r2: f64 = x.iter().zip(c).map(|(a, b)| (a - b).powi(2)).sum();
                     lps[k] = -0.5 * (nu + d as f64) * (r2 / nu).ln_1p();
                 }
-                crate::num::logsumexp(&lps)
+                numenomics_core::special::log_sum_exp(&lps)
             },
             move |x: &[f64], g: &mut [f64]| {
                 let mut lps = [0.0; 3];
@@ -5055,7 +5056,7 @@ mod tests {
                     r2s[k] = r2;
                     lps[k] = -0.5 * (nu + d as f64) * (r2 / nu).ln_1p();
                 }
-                let m = crate::num::logsumexp(&lps);
+                let m = numenomics_core::special::log_sum_exp(&lps);
                 g.fill(0.0);
                 for (k, c) in centers.iter().enumerate() {
                     let w = (lps[k] - m).exp();
@@ -5274,13 +5275,13 @@ mod tests {
                     let rest: f64 = x[1..].iter().map(|v| v * v).sum();
                     let lp0 = lw0 - 0.5 * ((x[0] + shift).powi(2) + rest);
                     let lp1 = lw1 - 0.5 * ((x[0] - shift).powi(2) + rest);
-                    crate::num::logsumexp(&[lp0, lp1])
+                    numenomics_core::special::log_sum_exp(&[lp0, lp1])
                 },
                 move |x: &[f64], g: &mut [f64]| {
                     let rest: f64 = x[1..].iter().map(|v| v * v).sum();
                     let lp0 = lw0 - 0.5 * ((x[0] + shift).powi(2) + rest);
                     let lp1 = lw1 - 0.5 * ((x[0] - shift).powi(2) + rest);
-                    let m = crate::num::logsumexp(&[lp0, lp1]);
+                    let m = numenomics_core::special::log_sum_exp(&[lp0, lp1]);
                     let r0 = (lp0 - m).exp();
                     let r1 = (lp1 - m).exp();
                     g[0] = -r0 * (x[0] + shift) - r1 * (x[0] - shift);

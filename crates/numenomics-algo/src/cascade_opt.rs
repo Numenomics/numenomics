@@ -47,11 +47,9 @@ use core::cmp::Ordering;
 use core::fmt;
 use std::collections::BinaryHeap;
 
+use crate::math::cholesky_mat;
 use faer::diag::Diag;
 use faer::dyn_stack::{MemBuffer, MemStack};
-use faer::linalg::cholesky::llt::factor::{
-    LltRegularization, cholesky_in_place, cholesky_in_place_scratch,
-};
 use faer::linalg::evd::{ComputeEigenvectors, self_adjoint_evd, self_adjoint_evd_scratch};
 use faer::linalg::matmul::matmul;
 use faer::linalg::triangular_solve::{
@@ -59,6 +57,7 @@ use faer::linalg::triangular_solve::{
 };
 use faer::{Accum, Mat, MatMut, MatRef, Par, Spec};
 use numenomics_core::rng::{PhaseDomain, Substream};
+use numenomics_core::simd::dot;
 use serde::{Deserialize, Serialize};
 
 // ---------------------------------------------------------------------------
@@ -449,10 +448,6 @@ impl<O: OptOracle + ?Sized> Objective<'_, O> {
         }
         Ok(true)
     }
-}
-
-fn dot(a: &[f64], b: &[f64]) -> f64 {
-    a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
 
 fn norm(a: &[f64]) -> f64 {
@@ -990,26 +985,7 @@ fn solve_spd(a: &Mat<f64>, b: &[f64]) -> Option<Vec<f64>> {
     if n == 0 {
         return Some(Vec::new());
     }
-    let mut chol = a.clone();
-    let mut mem = MemBuffer::new(cholesky_in_place_scratch::<f64>(
-        n,
-        Par::Seq,
-        Spec::default(),
-    ));
-    cholesky_in_place(
-        chol.as_mut(),
-        LltRegularization::default(),
-        Par::Seq,
-        MemStack::new(&mut mem),
-        Spec::default(),
-    )
-    .ok()?;
-    for i in 0..n {
-        let diag = chol[(i, i)];
-        if !(diag > 0.0 && diag.is_finite()) {
-            return None;
-        }
-    }
+    let chol = cholesky_mat(a.clone())?;
     let mut y = b.to_vec();
     let mut y_col = MatMut::from_column_major_slice_mut(&mut y, n, 1);
     solve_lower_triangular_in_place(chol.as_ref(), y_col.as_mut(), Par::Seq);

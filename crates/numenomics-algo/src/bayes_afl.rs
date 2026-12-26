@@ -30,7 +30,6 @@ use std::collections::HashMap;
 
 use faer::{Mat, Side};
 use numenomics_core::cert::GuaranteeLevel;
-use numenomics_core::golden::lgamma_pos;
 use numenomics_core::oracle::{
     BatchLogDensityEvaluator, CapabilitySet, DensityEvaluator, DensityOracle, DensitySemantics,
     DerivativeSource, EvalOutcome, ExecutionAffinity, GradEvaluator, LocalOracle, OracleDescriptor,
@@ -41,13 +40,15 @@ use numenomics_core::result::{
     AuditDiagnostics, AuditVerdictArchive, InferenceResult, ResultPayload, RunProvenance,
 };
 use numenomics_core::rng::{PhaseDomain, RNG_SPEC_ID, Substream};
+use numenomics_core::simd::dot;
+use numenomics_core::special::{HALF_LN_2PI, lgamma, log_sum_exp};
+use numenomics_core::stats;
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::math::{
-    HALF_LN_2PI, dot, log_sum_exp, sample_chi2, solve_lower_in_place,
-    solve_upper_transpose_in_place, stabilized_cholesky,
+    sample_chi2, solve_lower_in_place, solve_upper_transpose_in_place, stabilized_cholesky,
 };
 
 // ---------------------------------------------------------------------------
@@ -191,7 +192,7 @@ impl MixBase {
             }
             BaseKind::StudentT { df } => {
                 let half_nu_p1 = f64::midpoint(df, 1.0);
-                let c = lgamma_pos(half_nu_p1) - lgamma_pos(0.5 * df) - 0.5 * (df * PI).ln();
+                let c = lgamma(half_nu_p1) - lgamma(0.5 * df) - 0.5 * (df * PI).ln();
                 for k in 0..k_len {
                     let mut lp = 0.0;
                     for ((&zj, &mj), &sj) in z
@@ -1568,24 +1569,6 @@ fn empirical_energy_distance(xs: &[Vec<f64>], ys: &[Vec<f64>], max_n: usize) -> 
     (2.0 * cross - xx - yy).max(0.0).sqrt()
 }
 
-/// Linear-interpolated quantile on a sorted non-empty slice.
-#[allow(
-    clippy::cast_precision_loss,
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss
-)]
-fn sorted_quantile(sorted: &[f64], q: f64) -> f64 {
-    let n = sorted.len();
-    if n == 1 {
-        return sorted[0];
-    }
-    let pos = q.clamp(0.0, 1.0) * ((n - 1) as f64);
-    let lo = pos.floor() as usize;
-    let hi = (lo + 1).min(n - 1);
-    let frac = pos - (lo as f64);
-    sorted[lo] * (1.0 - frac) + sorted[hi] * frac
-}
-
 /// Evaluate solver draws (with optional log importance weights) against exact ground truth
 /// of a [`PushforwardProgram`], computing standardized mean/variance errors, normalized
 /// sliced quantile error (NQE), normalized energy distance (NED), and exact latent-space
@@ -1706,7 +1689,7 @@ pub fn evaluate_against_exact(
         let mut q_sq = 0.0;
         for qi in 0..n_qs {
             let q = 0.05 + 0.90 * (qi as f64) / ((n_qs - 1) as f64);
-            let diff = (sorted_quantile(&px, q) - sorted_quantile(&py, q)) / std_py;
+            let diff = (stats::quantile_sorted(&px, q) - stats::quantile_sorted(&py, q)) / std_py;
             q_sq += diff * diff;
         }
         nqe_sum += (q_sq / (n_qs as f64)).sqrt();
@@ -2093,7 +2076,7 @@ pub fn check_red_hygiene(program: &PushforwardProgram, rng: &mut Substream) -> H
     }
 
     grad_norms.sort_by(f64::total_cmp);
-    let p99_grad_norm = sorted_quantile(&grad_norms, 0.99);
+    let p99_grad_norm = stats::quantile_sorted(&grad_norms, 0.99);
     if !p99_grad_norm.is_finite() || p99_grad_norm > MAX_GRAD_NORM_P99 {
         return HygieneReport::rejected(format!(
             "p99 grad norm {p99_grad_norm:.1} > {MAX_GRAD_NORM_P99}"
@@ -2301,8 +2284,8 @@ fn reference_mixture_is(
         .map(|&v| 1.25 * v.clamp(1e-3, 25.0).sqrt())
         .collect();
     let k_m = modes.len().max(1);
-    let c_norm = lgamma_pos(f64::midpoint(df, d as f64))
-        - lgamma_pos(0.5 * df)
+    let c_norm = lgamma(f64::midpoint(df, d as f64))
+        - lgamma(0.5 * df)
         - 0.5 * (d as f64) * (df * PI).ln()
         - scales.iter().map(|s| s.ln()).sum::<f64>();
     let log_k = (k_m as f64).ln();

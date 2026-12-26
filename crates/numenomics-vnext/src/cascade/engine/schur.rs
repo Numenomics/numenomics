@@ -37,8 +37,8 @@ use numenomics_kernels::v06_checkers::{
 
 use crate::cascade::engine::OutputContract;
 use crate::linalg;
-use crate::num::HALF_LN_2PI;
 use crate::target::Target;
+use numenomics_core::special::HALF_LN_2PI;
 
 /// Maximum elimination block dimension accepted by [`SchurCollapseSpec::new`].
 pub const MAX_SCHUR_BLOCK_DIM: u32 = 4096;
@@ -963,7 +963,7 @@ impl SymSparsePrec {
                 if !simd::all_finite(&s_chol[..m * m]) {
                     return None;
                 }
-                linalg::cholesky(&mut s_chol[..m * m], m).ok()?;
+                numenomics_ir::linalg::cholesky_f64(&mut s_chol[..m * m], m).ok()?;
                 log_det_h += linalg::chol_log_det(&s_chol[..m * m], m);
             }
         }
@@ -2084,7 +2084,7 @@ impl<'a, T: Target + ?Sized> SchurCollapsedTarget<'a, T> {
                 }
             };
             let h_max = inf_norm(&h_mat);
-            if linalg::cholesky(&mut h_mat, b).is_err() {
+            if numenomics_ir::linalg::cholesky_f64(&mut h_mat, b).is_err() {
                 self.record_recovery_failure();
                 return None;
             }
@@ -4052,7 +4052,7 @@ mod tests {
 
         fn exact_marginal_lp(&self, u: &[f64]) -> f64 {
             let mut h = self.build_h(u[1]);
-            linalg::cholesky(&mut h, self.b).unwrap();
+            numenomics_ir::linalg::cholesky_f64(&mut h, self.b).unwrap();
             let log_det = linalg::chol_log_det(&h, self.b);
             -0.5 * (u[0] * u[0] + u[1] * u[1]) + (self.b as f64) * HALF_LN_2PI - 0.5 * log_det
         }
@@ -4832,7 +4832,7 @@ mod tests {
                         }
                     }
                 }
-                linalg::cholesky(&mut prec, p).unwrap();
+                numenomics_ir::linalg::cholesky_f64(&mut prec, p).unwrap();
                 let log_det_p = linalg::chol_log_det(&prec, p);
                 let w_star = linalg::chol_solve(&prec, p, &g0);
                 let mut full = vec![0.0; 3 + p];
@@ -4975,7 +4975,7 @@ mod tests {
                 }
             }
         }
-        linalg::cholesky(&mut prec, p).unwrap();
+        numenomics_ir::linalg::cholesky_f64(&mut prec, p).unwrap();
         let w_ref = linalg::chol_solve(&prec, p, &g0);
         let cov_ref = linalg::chol_inverse(&prec, p);
         for j in 0..p {
@@ -5492,7 +5492,7 @@ mod tests {
             }
             x1[block.elim_coords[col]] = 0.0;
         }
-        linalg::cholesky(&mut h_mat, pe).expect("dense H SPD");
+        numenomics_ir::linalg::cholesky_f64(&mut h_mat, pe).expect("dense H SPD");
         let w_star = linalg::chol_solve(&h_mat, pe, &g_w0);
         let quad: f64 = g_w0.iter().zip(w_star.iter()).map(|(a, b)| a * b).sum();
         let lp_dense =
@@ -5547,7 +5547,7 @@ mod tests {
                     }
                 }
             }
-            linalg::cholesky(&mut m, n).expect("scalar chol");
+            numenomics_ir::linalg::cholesky_f64(&mut m, n).expect("scalar chol");
             let log_det = linalg::chol_log_det(&m, n);
             let mut x_quads = vec![0.0; p];
             let mut col = vec![0.0; n];

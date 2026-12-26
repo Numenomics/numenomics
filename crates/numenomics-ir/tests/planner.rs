@@ -14,12 +14,12 @@
 mod common;
 
 use common::{assert_rel, check_gradient, ln_normal, mvn_logpdf_zero_mean, rng, spd_inverse};
+use numenomics_core::special::{self, HALF_LN_2PI};
 use numenomics_ir::graph::{
     Expr, FactorGraph, FactorKind, LinearGaussianSpec, NoiseKind, OffsetKind, TableSpec,
 };
 use numenomics_ir::planner::{CompiledModelPlan, DecisionKind, PlannerConfig, compile};
 use numenomics_ir::schema::{SupportConstraint, VarType};
-use numenomics_ir::special;
 
 struct Src<'a>(&'a [f64]);
 
@@ -31,8 +31,6 @@ impl numenomics_ir::graph::SlotSource<f64> for Src<'_> {
         0
     }
 }
-
-const HALF_LN_2PI: f64 = 0.918_938_533_204_672_8;
 
 // ------------------------------------------------------------------------------------
 // Birthdays-style: y ~ N(Phi w, sigma), w_k ~ N(0, phi)
@@ -638,7 +636,7 @@ fn hmm_contraction_matches_enumeration_and_ffbs_frequencies() {
         let d: Vec<i64> = (0..t_len).map(|t| i64::from((code >> t) & 1)).collect();
         joint.push(g.eval_log_density_mixed(&theta, &d).unwrap());
     }
-    let lz = special::logsumexp(&joint);
+    let lz = special::log_sum_exp(&joint);
     assert_rel(
         red.eval_log_density(&theta).unwrap(),
         lz,

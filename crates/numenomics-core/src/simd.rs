@@ -1892,25 +1892,61 @@ unsafe fn solve_upper_t_in_place_avx2(l: *const f64, n: usize, b: *mut f64) {
     }
 }
 
-/// In-place lower Cholesky `A = L L^T` (upper triangle zeroed) with single-dispatch
-/// 4-row-batched AVX2+FMA Banachiewicz kernel.
+/// Lower Cholesky factor `L` of a symmetric positive definite `A = L L^T`, in place.
 ///
-/// Returns `Err((pivot_idx, bad_diag))` if `A` is not positive definite.
+/// `a` holds `A` in row-major order and only its lower triangle is read. On success it holds `L`,
+/// with a positive diagonal and zeros above it; that `L` is unique. The computed factor is exact
+/// for a matrix `A + E` with `|E| <= (n + 1) eps |L| |L|^T` up to second order (Higham,
+/// *Accuracy and Stability of Numerical Algorithms*, theorem 10.3). `ln det A` is then twice the
+/// sum of `ln L_ii` (pudding `cholesky_log_det`).
+///
+/// There is no jitter and no pivoting: `A` is accepted iff every pivot is positive and finite in
+/// floating point. A NaN or an infinity in the lower triangle reaches the pivot of its row and is
+/// thus rejected. The empty matrix has the empty factor.
+///
+/// Uses a kernel for four rows at a time on CPUs with AVX2 and FMA.
 ///
 /// # Errors
-/// Returns `(pivot, diag)` when the Schur complement diagonal is non-positive or non-finite.
+/// `(i, pivot)` for the first pivot that is not positive and finite. `a` is then unspecified.
+///
+/// # Panics
+/// Panics if `a` is shorter than `n * n`.
 pub fn cholesky_in_place(a: &mut [f64], n: usize) -> Result<(), (usize, f64)> {
-    assert!(a.len() >= n * n);
+    cholesky_rows::<false>(a, n)
+}
+
+/// [`cholesky_in_place`] for a lower triangle packed by rows: `A_ij` with `j <= i` is at
+/// `i (i + 1) / 2 + j`. The same computation, so the factor has the same bits.
+///
+/// # Errors
+/// As [`cholesky_in_place`].
+///
+/// # Panics
+/// Panics if `a` is shorter than `n (n + 1) / 2`.
+pub fn cholesky_packed_in_place(a: &mut [f64], n: usize) -> Result<(), (usize, f64)> {
+    cholesky_rows::<true>(a, n)
+}
+
+/// Offset of row `i` in packed or full row-major storage.
+#[inline(always)]
+#[allow(clippy::inline_always)]
+const fn cholesky_row<const PACKED: bool>(i: usize, n: usize) -> usize {
+    if PACKED { i * (i + 1) / 2 } else { i * n }
+}
+
+fn cholesky_rows<const PACKED: bool>(a: &mut [f64], n: usize) -> Result<(), (usize, f64)> {
+    assert!(a.len() >= cholesky_row::<PACKED>(n, n));
     #[cfg(target_arch = "x86_64")]
     if n >= 8 && has_avx2_fma() {
-        // SAFETY: runtime check confirmed AVX2 + FMA; `a` has length >= `n * n`.
-        return unsafe { cholesky_in_place_avx2(a.as_mut_ptr(), n) };
+        // SAFETY: runtime check confirmed AVX2 + FMA; `a` holds all `n` rows.
+        return unsafe { cholesky_rows_avx2::<PACKED>(a.as_mut_ptr(), n) };
     }
     for i in 0..n {
-        let (done, rest) = a.split_at_mut(i * n);
-        let row_i = &mut rest[..n];
+        let (done, rest) = a.split_at_mut(cholesky_row::<PACKED>(i, n));
+        let row_i = &mut rest[..if PACKED { i + 1 } else { n }];
         for j in 0..i {
-            let row_j = &done[(j * n)..=(j * n + j)];
+            let start = cholesky_row::<PACKED>(j, n);
+            let row_j = &done[start..=start + j];
             let s = row_i[j] - dot_scalar(&row_i[..j], &row_j[..j]);
             row_i[j] = s / row_j[j];
         }
@@ -1926,17 +1962,21 @@ pub fn cholesky_in_place(a: &mut [f64], n: usize) -> Result<(), (usize, f64)> {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-unsafe fn cholesky_in_place_avx2(a: *mut f64, n: usize) -> Result<(), (usize, f64)> {
+unsafe fn cholesky_rows_avx2<const PACKED: bool>(
+    a: *mut f64,
+    n: usize,
+) -> Result<(), (usize, f64)> {
+    let row = |i| cholesky_row::<PACKED>(i, n);
     for i in 0..n {
         // SAFETY: `i < n`, `row_i` is disjoint from all previous rows `0..i`.
         unsafe {
-            let row_i = a.add(i * n);
+            let row_i = a.add(row(i));
             let mut j = 0_usize;
             while j + 4 <= i {
-                let r0 = a.add(j * n);
-                let r1 = a.add((j + 1) * n);
-                let r2 = a.add((j + 2) * n);
-                let r3 = a.add((j + 3) * n);
+                let r0 = a.add(row(j));
+                let r1 = a.add(row(j + 1));
+                let r2 = a.add(row(j + 2));
+                let r3 = a.add(row(j + 3));
 
                 let mut a0 = _mm256_setzero_pd();
                 let mut a1 = _mm256_setzero_pd();
@@ -2001,7 +2041,7 @@ unsafe fn cholesky_in_place_avx2(a: *mut f64, n: usize) -> Result<(), (usize, f6
                 j += 4;
             }
             while j < i {
-                let row_j = a.add(j * n);
+                let row_j = a.add(row(j));
                 let s = *row_i.add(j) - dot_avx2(row_i, row_j, j);
                 *row_i.add(j) = s / *row_j.add(j);
                 j += 1;
@@ -2012,7 +2052,7 @@ unsafe fn cholesky_in_place_avx2(a: *mut f64, n: usize) -> Result<(), (usize, f6
             }
             *row_i.add(i) = d.sqrt();
             let mut k = i + 1;
-            while k < n {
+            while !PACKED && k < n {
                 *row_i.add(k) = 0.0;
                 k += 1;
             }

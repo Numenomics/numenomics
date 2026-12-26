@@ -31,12 +31,12 @@
 //!   log-precision `ln(-f_j^T H f_j)` and of the conditional mean
 //!   `y_j + g_j / lambda_j`, then held-out commuting and pulled-back fiber gradient checks.
 
-use crate::cascade::cgtt::{
-    CgttChild, CgttTarget, MultiDriverCgtt, SCORE_CLAMP, logaddexp, sigmoid,
-};
+use crate::cascade::cgtt::{CgttChild, CgttTarget, MultiDriverCgtt, SCORE_CLAMP};
 use crate::error::VNextError;
 use crate::linalg;
 use crate::target::Target;
+use numenomics_core::simd::dot;
+use numenomics_core::special::{log_add_exp, sigmoid};
 
 /// Discovery settings.
 #[derive(Clone, Debug, PartialEq)]
@@ -297,10 +297,6 @@ fn symmetrize(hm: &mut [f64], d: usize) {
     }
 }
 
-fn dot(a: &[f64], b: &[f64]) -> f64 {
-    a.iter().zip(b).map(|(x, y)| x * y).sum()
-}
-
 fn norm(a: &[f64]) -> f64 {
     dot(a, a).sqrt()
 }
@@ -507,7 +503,7 @@ impl FrameProblem<'_> {
                 for p in 0..np {
                     a[p * np + p] += lambda * (jtj[p * np + p] + 1e-14);
                 }
-                if linalg::cholesky(&mut a, np).is_err() {
+                if numenomics_ir::linalg::cholesky_f64(&mut a, np).is_err() {
                     lambda *= 4.0;
                     continue;
                 }
@@ -754,7 +750,7 @@ fn swap_refine<F: Fn() -> bool>(
     (v, hubs, best_cost)
 }
 
-/// Robust two-branch fit of `ell(a) = logaddexp(alpha + beta.a, gamma + delta.a)` and of the
+/// Robust two-branch fit of `ell(a) = log_add_exp(alpha + beta.a, gamma + delta.a)` and of the
 /// gated mean `m(a) = m0 + s(a) (c - m0)` to anchor data.
 fn fit_child(
     a_pts: &[Vec<f64>],
@@ -831,7 +827,7 @@ fn fit_child(
             jac[1 + q] = (1.0 - s) * a[q];
             jac[r + 2 + q] = s * a[q];
         }
-        (logaddexp(u, v), jac)
+        (log_add_exp(u, v), jac)
     };
     let objective = |th: &[f64]| -> f64 {
         a_pts
@@ -878,7 +874,7 @@ fn fit_child(
             for p in 0..np {
                 m[p * np + p] += lambda * (jtj[p * np + p] + 1e-8);
             }
-            if linalg::cholesky(&mut m, np).is_err() {
+            if numenomics_ir::linalg::cholesky_f64(&mut m, np).is_err() {
                 lambda *= 4.0;
                 continue;
             }
@@ -937,7 +933,7 @@ fn ridge_ls(x: &[Vec<f64>], y: &[f64], rho: f64) -> Vec<f64> {
     for i in 0..p {
         a[i * p + i] += rho * tr.max(1e-12);
     }
-    if linalg::cholesky(&mut a, p).is_err() {
+    if numenomics_ir::linalg::cholesky_f64(&mut a, p).is_err() {
         return vec![0.0; p];
     }
     linalg::chol_solve(&a, p, &b)

@@ -6,10 +6,6 @@
 
 use faer::diag::Diag;
 use faer::dyn_stack::{MemBuffer, MemStack};
-use faer::linalg::cholesky::llt::factor::{
-    LltRegularization, cholesky_in_place as faer_cholesky_in_place,
-    cholesky_in_place_scratch as faer_cholesky_in_place_scratch,
-};
 use faer::linalg::cholesky::llt::inverse::{
     inverse as faer_llt_inverse, inverse_scratch as faer_llt_inverse_scratch,
 };
@@ -19,12 +15,7 @@ use faer::linalg::evd::{
 use faer::linalg::matmul::triangular::{self as tri_matmul, BlockStructure};
 use faer::{Accum, Auto, Mat, Par, Spec};
 use numenomics_core::simd;
-
-use crate::error::VNextError;
-
-/// Dimension threshold above which [`cholesky`] dispatches to `faer`'s cache-blocked LLT
-/// (`Par::Seq`) instead of the 4-row-batched Level-2 SIMD kernel.
-const FAER_CHOL_MIN_DIM: usize = 256;
+use numenomics_ir::linalg::cholesky_f64;
 
 /// Dimension threshold above which [`chol_inverse`] dispatches to `faer`'s blocked `llt::inverse`
 /// (`Par::Seq`, `~n^3/3` flops vs `2 n^3` for `n` column solves).
@@ -33,58 +24,6 @@ const FAER_CHOL_INV_MIN_DIM: usize = 32;
 /// Dimension threshold above which [`eig_rebuild`] dispatches to `faer`'s blocked triangular
 /// SYRK-style matmul (`Par::Seq`, `n^3` flops vs Level-2 row-dot loops).
 const FAER_EIG_REBUILD_MIN_DIM: usize = 32;
-
-/// Multi-accumulator SIMD dot product (AVX2+FMA on `x86_64` with portable 4-way fallback).
-#[inline]
-pub fn dot(a: &[f64], b: &[f64]) -> f64 {
-    simd::dot(a, b)
-}
-
-/// In-place lower Cholesky `A = L L^T` (upper triangle zeroed).
-///
-/// Uses the 4-row-batched AVX2+FMA Cholesky–Banachiewicz kernel for `n < 256` and dispatches
-/// to `faer`'s cache-blocked Level-3 LLT (`Par::Seq`) for `n >= 256`.
-///
-/// # Errors
-/// Returns [`VNextError::Numerical`] if `A` is not positive definite.
-pub fn cholesky(a: &mut [f64], n: usize) -> Result<(), VNextError> {
-    if n >= FAER_CHOL_MIN_DIM {
-        assert!(a.len() >= n * n);
-        // Copy lower triangle into a stride-padded column-major `faer::Mat` to avoid power-of-2
-        // L1 cache-set aliasing on row-major slices (e.g. n = 256, 512).
-        let mut mat = Mat::from_fn(n, n, |i, j| if i >= j { a[i * n + j] } else { 0.0 });
-        let mut mem = MemBuffer::new(faer_cholesky_in_place_scratch::<f64>(
-            n,
-            Par::Seq,
-            Spec::default(),
-        ));
-        faer_cholesky_in_place(
-            mat.as_mut(),
-            LltRegularization::default(),
-            Par::Seq,
-            MemStack::new(&mut mem),
-            Spec::default(),
-        )
-        .map_err(|e| VNextError::Numerical(format!("matrix not positive definite ({e:?})")))?;
-        for i in 0..n {
-            let diag = mat[(i, i)];
-            if !diag.is_finite() || diag <= 0.0 {
-                return Err(VNextError::Numerical(format!(
-                    "matrix not positive definite at pivot {i} ({diag})"
-                )));
-            }
-            let row = &mut a[i * n..(i + 1) * n];
-            for (j, slot) in row[..=i].iter_mut().enumerate() {
-                *slot = mat[(i, j)];
-            }
-            row[i + 1..].fill(0.0);
-        }
-        return Ok(());
-    }
-    simd::cholesky_in_place(a, n).map_err(|(i, d)| {
-        VNextError::Numerical(format!("matrix not positive definite at pivot {i} ({d})"))
-    })
-}
 
 /// Solve `L x = b` in place (lower triangular).
 pub fn solve_lower(l: &[f64], n: usize, b: &mut [f64]) {
@@ -598,7 +537,7 @@ pub fn eig_rebuild(vals: &[f64], vecs: &[f64], n: usize, f: impl Fn(f64) -> f64)
     let mut out = vec![0.0; n * n];
     for i in 0..n {
         for j in 0..=i {
-            let v = dot(&vf[i * n..(i + 1) * n], &vecs[j * n..(j + 1) * n]);
+            let v = simd::dot(&vf[i * n..(i + 1) * n], &vecs[j * n..(j + 1) * n]);
             out[i * n + j] = v;
             out[j * n + i] = v;
         }
@@ -643,7 +582,7 @@ pub fn sym_pinv(a: &[f64], n: usize) -> Vec<f64> {
 /// with Tikhonov-free Cholesky, falling back to the pseudo-inverse when singular.
 pub fn spd_solve_or_pinv(a: &[f64], n: usize, b: &[f64]) -> Vec<f64> {
     let mut l = a.to_vec();
-    if cholesky(&mut l, n).is_ok() {
+    if cholesky_f64(&mut l, n).is_ok() {
         chol_solve(&l, n, b)
     } else {
         let p = sym_pinv(a, n);
@@ -681,7 +620,7 @@ mod tests {
                     v[i] -= proj * q[i * n + prev];
                 }
             }
-            let nrm = dot(&v, &v).sqrt();
+            let nrm = simd::dot(&v, &v).sqrt();
             for i in 0..n {
                 q[i * n + col] = v[i] / nrm;
             }
@@ -890,7 +829,7 @@ mod tests {
         assert_eq!(chol_inverse(&[], 0).len(), 0);
         assert_eq!(eig_rebuild(&[], &[], 0, |x| x).len(), 0);
 
-        // Cholesky across the FAER_CHOL_MIN_DIM = 256 boundary (and small dims 1, 2, 64, 65).
+        // Cholesky on both sides of the size where `faer` takes over (and small dims 1, 2, 64, 65).
         for &n in &[1_usize, 2, 64, 65, 255, 256, 280] {
             let mut rng = Substream::new(808, PhaseDomain::Pilot, u32::try_from(n).unwrap_or(0), 0);
             let mut a = vec![0.0_f64; n * n];
@@ -904,7 +843,7 @@ mod tests {
                 }
             }
             let mut l = a.clone();
-            cholesky(&mut l, n).expect("SPD cholesky");
+            cholesky_f64(&mut l, n).expect("SPD cholesky");
             // Upper triangle must be zeroed.
             for i in 0..n {
                 for j in (i + 1)..n {
@@ -915,7 +854,7 @@ mod tests {
             let step = (n / 16).max(1);
             for i in (0..n).step_by(step) {
                 for j in (0..=i).step_by(step) {
-                    let acc = dot(&l[i * n..=i * n + j], &l[j * n..=j * n + j]);
+                    let acc = simd::dot(&l[i * n..=i * n + j], &l[j * n..=j * n + j]);
                     assert!(
                         (acc - a[i * n + j]).abs() < 1e-10 * a[i * n + j].abs().max(1.0),
                         "n={n} L*L^T({i},{j})={acc} vs {}",
@@ -930,13 +869,13 @@ mod tests {
         for i in 0..256 {
             not_spd[i * 256 + i] = if i == 200 { -1.0 } else { 2.0 };
         }
-        assert!(cholesky(&mut not_spd, 256).is_err());
+        assert!(cholesky_f64(&mut not_spd, 256).is_err());
         let mut nan_mat = vec![0.0_f64; 256 * 256];
         for i in 0..256 {
             nan_mat[i * 256 + i] = 1.0;
         }
         nan_mat[10 * 256 + 5] = f64::NAN;
-        assert!(cholesky(&mut nan_mat, 256).is_err());
+        assert!(cholesky_f64(&mut nan_mat, 256).is_err());
 
         // chol_inverse and eig_rebuild across FAER_*_MIN_DIM = 32 boundary.
         for &n in &[1_usize, 2, 31, 32, 64, 65, 100] {
@@ -951,12 +890,12 @@ mod tests {
                 }
             }
             let mut l = a.clone();
-            cholesky(&mut l, n).expect("chol");
+            cholesky_f64(&mut l, n).expect("chol");
             let inv = chol_inverse(&l, n);
             for i in 0..n {
                 for j in 0..n {
                     assert_eq!(inv[i * n + j].to_bits(), inv[j * n + i].to_bits());
-                    let prod = dot(&a[i * n..(i + 1) * n], &inv[j * n..(j + 1) * n]);
+                    let prod = simd::dot(&a[i * n..(i + 1) * n], &inv[j * n..(j + 1) * n]);
                     let want = if i == j { 1.0 } else { 0.0 };
                     assert!(
                         (prod - want).abs() < 1e-10,
