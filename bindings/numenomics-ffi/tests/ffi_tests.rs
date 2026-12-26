@@ -2883,12 +2883,13 @@ int main(void) {
         String::from_utf8_lossy(&out.stderr)
     );
 
-    // 2. On Unix, build the cdylib in an isolated target directory and link the exact
-    //    `cdylib` path reported by Cargo's `compiler-artifact` JSON output (immune to
-    //    stale libraries and `CARGO_BUILD_TARGET` path layout differences).
+    // 2. On Unix, build the cdylib into the workspace target directory (reusing
+    //    compiled dependencies and CI rust-cache instead of rebuilding the full
+    //    workspace from scratch) and link the exact `cdylib` path reported by
+    //    Cargo's `compiler-artifact` JSON output (immune to stale libraries and
+    //    `CARGO_BUILD_TARGET` path layout differences).
     #[cfg(unix)]
     {
-        let isolated_target = tmp_dir.join("target");
         let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
         let mut cmd = Command::new(cargo);
         cmd.args([
@@ -2897,9 +2898,7 @@ int main(void) {
             "numenomics-ffi",
             "--lib",
             "--message-format=json",
-        ])
-        .arg("--target-dir")
-        .arg(&isolated_target);
+        ]);
         if cfg!(not(debug_assertions)) {
             cmd.arg("--release");
         }
