@@ -265,17 +265,58 @@ impl ScoutConfig {
             parallel,
         }
     }
+
+    fn limits(&self) -> AscentLimits {
+        AscentLimits {
+            iters: self.max_iters,
+            evals: self.max_evals_per_start,
+        }
+    }
 }
 
-struct RawScoutEndpoint {
-    mode: Vec<f64>,
+/// How long one ascent may take.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct AscentLimits {
+    pub(super) iters: usize,
+    pub(super) evals: usize,
+}
+
+impl AscentLimits {
+    fn at_most(self, iters: usize, evals: usize) -> Self {
+        Self {
+            iters: self.iters.min(iters),
+            evals: self.evals.min(evals),
+        }
+    }
+}
+
+/// Where one ascent ended.
+pub(super) struct RawScoutEndpoint {
+    pub(super) mode: Vec<f64>,
     diag_scale: Vec<f64>,
-    mode_lp: f64,
+    /// Value of the objective at `mode`.
+    pub(super) mode_lp: f64,
     evals: usize,
+    /// The objective was finite somewhere on the way.
     valid: bool,
-    converged: bool,
+    pub(super) converged: bool,
     /// Evidence estimate at `mode` if the ascent found no mode.
     elbo: Option<f64>,
+}
+
+impl RawScoutEndpoint {
+    /// An ascent that could not start, because the objective is not finite at `x`.
+    fn stuck(x: Vec<f64>, evals: usize) -> Self {
+        Self {
+            diag_scale: vec![1.0; x.len()],
+            mode: x,
+            mode_lp: f64::NEG_INFINITY,
+            evals,
+            valid: false,
+            converged: false,
+            elbo: None,
+        }
+    }
 }
 
 /// Pairs of steps and gradient changes kept by the L-BFGS ascent.
@@ -394,21 +435,14 @@ fn lbfgs_scout_one<T: Target + ?Sized>(
         lp = target.log_density_grad(&x, &mut g);
         evals += 1;
         if !lp.is_finite() || !g.iter().all(|v| v.is_finite()) {
-            return RawScoutEndpoint {
-                mode: x,
-                diag_scale: vec![1.0; d],
-                mode_lp: f64::NEG_INFINITY,
-                evals,
-                valid: false,
-                converged: false,
-                elbo: None,
-            };
+            return RawScoutEndpoint::stuck(x, evals);
         }
     }
 
     let max_step = 4.0 * dot(start.scale, start.scale).sqrt();
     let mut path = Vec::new();
-    let mut end = lbfgs_ascend(target, x, lp, g, cfg, max_step, evals, Some(&mut path));
+    let limits = cfg.limits();
+    let mut end = lbfgs_ascend(target, x, lp, g, limits, max_step, evals, Some(&mut path));
     if !end.converged && path.len() > 1 {
         let mut probe_rng = sampling::stream(
             cfg.seed,
@@ -479,8 +513,27 @@ fn secant_scale<'a>(pairs: impl Iterator<Item = &'a (Vec<f64>, Vec<f64>)>, d: us
         .collect()
 }
 
+/// Ascend `objective` from `x`: the log-density itself, its restriction to a hyperplane, or its
+/// mean over a pair of points (`pair_search`). The first evaluation does not count towards
+/// `limits`.
+pub(super) fn ascend<T: Target + ?Sized>(
+    objective: &T,
+    x: Vec<f64>,
+    limits: AscentLimits,
+    max_step: f64,
+) -> RawScoutEndpoint {
+    let mut g = vec![0.0_f64; x.len()];
+    let lp = objective.log_density_grad(&x, &mut g);
+    if !lp.is_finite() || !g.iter().all(|v| v.is_finite()) {
+        return RawScoutEndpoint::stuck(x, 1);
+    }
+    let mut end = lbfgs_ascend(objective, x, lp, g, limits, max_step, 0, None);
+    end.evals += 1;
+    end
+}
+
 /// Limited-memory BFGS ascent with Armijo backtracking from `x`, where the log-density is `lp`
-/// and its gradient `g`. `evals` counts evaluations already spent of `cfg.max_evals_per_start`.
+/// and its gradient `g`. `evals` counts evaluations already spent of `limits.evals`.
 ///
 /// A step may be `max_step` long, or four times the last one that was accepted. The
 /// ascent thus cannot shoot into overflow regions on a bad secant, but still covers any
@@ -495,7 +548,7 @@ fn lbfgs_ascend<T: Target + ?Sized>(
     mut x: Vec<f64>,
     mut lp: f64,
     mut g: Vec<f64>,
-    cfg: ScoutConfig,
+    limits: AscentLimits,
     max_step: f64,
     mut evals: usize,
     mut path: Option<&mut Vec<PathPoint>>,
@@ -530,8 +583,8 @@ fn lbfgs_ascend<T: Target + ?Sized>(
     let mut fallback_step = 1.0_f64;
 
     let initial_g_norm = dot(&g, &g).sqrt();
-    for iter in 0..cfg.max_iters {
-        if evals + 2 > cfg.max_evals_per_start {
+    for iter in 0..limits.iters {
+        if evals + 2 > limits.evals {
             break;
         }
         let g_norm = dot(&g, &g).sqrt();
@@ -608,7 +661,7 @@ fn lbfgs_ascend<T: Target + ?Sized>(
         let mut accepted = false;
         let used_fallback = s_hist.is_empty();
         for bt in 0..5 {
-            if evals >= cfg.max_evals_per_start {
+            if evals >= limits.evals {
                 break;
             }
             for j in 0..d {
@@ -704,13 +757,13 @@ fn lbfgs_ascend<T: Target + ?Sized>(
 }
 
 /// `target` in the units of a basin: `x = mode + diag_scale * z`.
-struct BasinUnits<'a, T: ?Sized> {
-    target: &'a T,
-    basin: &'a DiscoveredBasin,
+pub(super) struct BasinUnits<'a, T: ?Sized> {
+    pub(super) target: &'a T,
+    pub(super) basin: &'a DiscoveredBasin,
 }
 
 impl<T: Target + ?Sized> BasinUnits<'_, T> {
-    fn point(&self, z: &[f64]) -> Vec<f64> {
+    pub(super) fn point(&self, z: &[f64]) -> Vec<f64> {
         let units = self.basin.mode.iter().zip(&self.basin.diag_scale);
         units.zip(z).map(|((m, s), z)| m + s * z).collect()
     }
@@ -742,24 +795,19 @@ impl<T: Target + ?Sized> Target for BasinUnits<'_, T> {
 /// the first kind converges soon and the second still does not.
 #[allow(clippy::cast_precision_loss)]
 pub(super) fn reaches_a_mode<T: Target + ?Sized>(target: &T, basin: &DiscoveredBasin) -> bool {
-    const MAX_EVALS: usize = 400;
-    let d = basin.mode.len();
-    let units = BasinUnits { target, basin };
-    let start = vec![0.0; d];
-    let mut g = vec![0.0; d];
-    let lp = units.log_density_grad(&start, &mut g);
-    if !lp.is_finite() || !g.iter().all(|v| v.is_finite()) {
-        return false;
-    }
-    let cfg = ScoutConfig {
-        n_starts: 1,
-        max_iters: MAX_EVALS,
-        max_evals_per_start: MAX_EVALS,
-        seed: 0,
-        parallel: false,
+    const LIMITS: AscentLimits = AscentLimits {
+        iters: 400,
+        evals: 400,
     };
+    let d = basin.mode.len();
     let max_step = 4.0 * (d as f64).sqrt();
-    lbfgs_ascend(&units, start, lp, g, cfg, max_step, 1, None).converged
+    ascend(
+        &BasinUnits { target, basin },
+        vec![0.0; d],
+        LIMITS,
+        max_step,
+    )
+    .converged
 }
 
 /// Constant-Hessian probe around `anchor` (returns `(is_constant, evals)`).
@@ -1273,21 +1321,16 @@ fn separating_barrier<T: Target + ?Sized>(
         normal: normal.clone(),
         scale: scale.clone(),
     };
-    let y0 = vec![0.0_f64; d];
-    let mut g = vec![0.0_f64; d];
-    let lp0 = plane.log_density_grad(&y0, &mut g);
-    evals += 1;
+    let max_step = 4.0 * (d as f64).sqrt();
     let mut best_peak_lp = f64::NEG_INFINITY;
     let mut best_peak_x: Option<Vec<f64>> = None;
     let mut any_valid = false;
-    if lp0.is_finite() && g.iter().all(|v| v.is_finite()) {
-        let peak = lbfgs_ascend(&plane, y0, lp0, g, cfg, 4.0 * (d as f64).sqrt(), 0, None);
-        evals += peak.evals;
-        if peak.valid && peak.mode_lp > best_peak_lp {
-            best_peak_lp = peak.mode_lp;
-            best_peak_x = Some(plane.point(&peak.mode));
-            any_valid = true;
-        }
+    let peak = ascend(&plane, vec![0.0_f64; d], cfg.limits(), max_step);
+    evals += peak.evals;
+    if peak.valid {
+        best_peak_lp = peak.mode_lp;
+        best_peak_x = Some(plane.point(&peak.mode));
+        any_valid = true;
     }
 
     // Curved / annular ridge probe: if the chord-midpoint ascent still looks separated
@@ -1295,11 +1338,6 @@ fn separating_barrier<T: Target + ?Sized>(
     // tangentially on the separating hyperplane.
     if d >= 2 && (!any_valid || top - best_peak_lp > MERGE_BARRIER_NATS) {
         let mut rng = sampling::stream(cfg.seed, PhaseDomain::Pilot, 888, StreamTag::Fit, 4);
-        let probe_cfg = ScoutConfig {
-            max_iters: cfg.max_iters.min(30),
-            max_evals_per_start: cfg.max_evals_per_start.min(64),
-            ..cfg
-        };
         let radii = [1.0_f64, 2.5_f64];
         for (idx, &rad) in radii.iter().enumerate() {
             let mut t = vec![0.0_f64; d];
@@ -1316,22 +1354,7 @@ fn separating_barrier<T: Target + ?Sized>(
             }
             let sign = if idx % 2 == 0 { 1.0 } else { -1.0 };
             let y: Vec<f64> = t.iter().map(|&v| sign * rad * v / t_norm).collect();
-            let mut gt = vec![0.0_f64; d];
-            let lpt = plane.log_density_grad(&y, &mut gt);
-            evals += 1;
-            if !lpt.is_finite() || !gt.iter().all(|v| v.is_finite()) {
-                continue;
-            }
-            let peak = lbfgs_ascend(
-                &plane,
-                y,
-                lpt,
-                gt,
-                probe_cfg,
-                4.0 * (d as f64).sqrt(),
-                0,
-                None,
-            );
+            let peak = ascend(&plane, y, cfg.limits().at_most(30, 64), max_step);
             evals += peak.evals;
             if peak.valid && peak.mode_lp > best_peak_lp {
                 best_peak_lp = peak.mode_lp;
@@ -1510,11 +1533,7 @@ fn transverse_score_discovery<T: Target + ?Sized>(
         }
     };
     let mut g_buf = vec![0.0_f64; d];
-    let ascent_cfg = ScoutConfig {
-        max_iters: cfg.max_iters.min(35),
-        max_evals_per_start: cfg.max_evals_per_start.min(72),
-        ..cfg
-    };
+    let limits = cfg.limits().at_most(35, 72);
     let max_step = 4.0 * dot(anchor_scale, anchor_scale).sqrt();
 
     let launch_from = |start_x: Vec<f64>,
@@ -1525,7 +1544,7 @@ fn transverse_score_discovery<T: Target + ?Sized>(
                        evals_used: &mut usize|
      -> bool {
         let ep = lbfgs_ascend(
-            target, start_x, lp_start, g_start, ascent_cfg, max_step, 0, None,
+            target, start_x, lp_start, g_start, limits, max_step, 0, None,
         );
         *evals_used += ep.evals;
         if ep.valid && ep.converged {
@@ -2071,26 +2090,17 @@ pub fn run_parallel_scout<T: Target + Sync + ?Sized>(target: &T, cfg: ScoutConfi
         // so a narrower separated mode cannot hide in a small solid angle.
         if initial_clusters.len() == 1 && scaled_l2(center, scale, &origin, scale) >= 2.0 {
             let max_step = 4.0 * dot(scale, scale).sqrt();
-            let anti_cfg = ScoutConfig {
-                max_iters: cfg.max_iters.min(35),
-                max_evals_per_start: cfg.max_evals_per_start.min(72),
-                ..cfg
-            };
+            let limits = cfg.limits().at_most(35, 72);
             for &alpha in &[1.0_f64, 1.5_f64] {
                 let start_x: Vec<f64> = center.iter().map(|&c| -alpha * c).collect();
-                let mut gs = vec![0.0_f64; d];
-                let lps = target.log_density_grad(&start_x, &mut gs);
-                evals_used += 1;
-                if lps.is_finite() && gs.iter().all(|v| v.is_finite()) {
-                    let ep = lbfgs_ascend(target, start_x, lps, gs, anti_cfg, max_step, 0, None);
-                    evals_used += ep.evals;
-                    if ep.valid {
-                        let found_distinct = ep.converged
-                            && scaled_l2(center, scale, &ep.mode, &ep.diag_scale) >= 2.0;
-                        raw_extra.push(ep);
-                        if found_distinct {
-                            break;
-                        }
+                let ep = ascend(target, start_x, limits, max_step);
+                evals_used += ep.evals;
+                if ep.valid {
+                    let found_distinct =
+                        ep.converged && scaled_l2(center, scale, &ep.mode, &ep.diag_scale) >= 2.0;
+                    raw_extra.push(ep);
+                    if found_distinct {
+                        break;
                     }
                 }
             }
@@ -2150,24 +2160,15 @@ pub fn run_parallel_scout<T: Target + Sync + ?Sized>(target: &T, cfg: ScoutConfi
         }
         if (2..=4).contains(&refl_modes.len()) {
             let max_step = 4.0 * dot(scale, scale).sqrt();
-            let refl_cfg = ScoutConfig {
-                max_iters: cfg.max_iters.min(35),
-                max_evals_per_start: cfg.max_evals_per_start.min(72),
-                ..cfg
-            };
+            let limits = cfg.limits().at_most(35, 72);
             let m0 = &refl_modes[0];
             let m1 = &refl_modes[1];
             for (a, b) in [(m0, m1), (m1, m0)] {
                 let start_x: Vec<f64> = a.iter().zip(b).map(|(ai, bi)| 2.0 * ai - bi).collect();
-                let mut gs = vec![0.0_f64; d];
-                let lps = target.log_density_grad(&start_x, &mut gs);
-                evals_used += 1;
-                if lps.is_finite() && gs.iter().all(|v| v.is_finite()) {
-                    let ep = lbfgs_ascend(target, start_x, lps, gs, refl_cfg, max_step, 0, None);
-                    evals_used += ep.evals;
-                    if ep.valid {
-                        raw_extra.push(ep);
-                    }
+                let ep = ascend(target, start_x, limits, max_step);
+                evals_used += ep.evals;
+                if ep.valid {
+                    raw_extra.push(ep);
                 }
             }
         }
@@ -2368,8 +2369,10 @@ pub fn run_parallel_scout<T: Target + Sync + ?Sized>(target: &T, cfg: ScoutConfi
                             let small_grad = g_norm < 1.0 * (d as f64).sqrt();
                             if barrier <= MERGE_BARRIER_NATS || small_grad {
                                 let max_step = 4.0 * dot(&ref_scale, &ref_scale).sqrt();
-                                let polished =
-                                    lbfgs_ascend(target, peak_x, lp_p, g_p, cfg, max_step, 0, None);
+                                let limits = cfg.limits();
+                                let polished = lbfgs_ascend(
+                                    target, peak_x, lp_p, g_p, limits, max_step, 0, None,
+                                );
                                 evals_used += polished.evals;
                                 if polished.valid && polished.converged {
                                     let still_distant = survivors.iter().all(|s| {
