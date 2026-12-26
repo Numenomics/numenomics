@@ -33,12 +33,44 @@
 use std::cell::RefCell;
 use std::f64::consts::LN_2;
 
+use faer::dyn_stack::{MemBuffer, MemStack};
+use faer::linalg::cholesky::llt::factor::{
+    LltRegularization, cholesky_in_place, cholesky_in_place_scratch,
+};
+use faer::linalg::householder::{
+    apply_block_householder_sequence_on_the_left_in_place_scratch,
+    apply_block_householder_sequence_on_the_left_in_place_with_conj,
+};
+use faer::linalg::matmul::matmul;
+use faer::linalg::qr::no_pivoting::factor::{
+    qr_in_place, qr_in_place_scratch, recommended_block_size,
+};
+use faer::linalg::triangular_solve::{
+    solve_lower_triangular_in_place, solve_upper_triangular_in_place,
+};
+use faer::{Accum, Conj, Mat, MatMut, MatRef, Par, Spec};
 use numenomics_core::simd;
 
 use crate::cascade::plan::Deadline;
 use crate::linalg;
+use crate::par::par_map;
 
 const FUNNEL_STACK_CAP: usize = 64;
+/// Maximum training draws retained after deterministic uniform striding (floored at `3 * d + 40`
+/// so high-dimensional fits retain enough degrees of freedom).
+const MAX_FIT_TRAIN_DRAWS: usize = 640;
+/// Maximum draws retained in each held-out fold (`select` and `gate`).
+const MAX_FIT_HOLDOUT_DRAWS: usize = 320;
+/// Dimension threshold below which small Cholesky/Gram/TRSM/GEMM calls use direct SIMD slice
+/// loops instead of `faer` blocked kernels (eliminates `faer` debug-mode overhead on `d < 24`
+/// while keeping `d >= 24` on `faer` `Par::Seq` BLAS-3).
+const FAER_MIN_DIM: usize = 24;
+/// Minimum ratio `min_diag(L) / max_diag(L)` accepted for Cholesky-Gram orthonormalization
+/// inside the Gauss-Newton line search before automatically falling back to `faer` Householder QR.
+const CHOL_GRAM_MIN_COND_RATIO: f64 = 1e-4;
+/// Stricter condition guard used when extracting all `d` canonical pairs in `Pairs::solve_with_ctx`
+/// (called only twice per block) so trailing singular vectors retain full orthogonality.
+const CHOL_GRAM_FULL_PAIRS_COND_RATIO: f64 = 1e-2;
 
 thread_local! {
     static FUNNEL_SCRATCH: RefCell<Vec<f64>> = const { RefCell::new(Vec::new()) };
@@ -322,6 +354,18 @@ impl SubspaceFunnel {
                 part.push(p, g);
             }
         }
+        // Deterministically cap oversized multi-chain histories per fold by uniform stride.
+        // Because `train`, `select`, and `gate` are already strictly chronologically disjoint per
+        // chain, subsampling each fold independently preserves 3-fold disjointness
+        // (`PrincipledFixesV063.lean`). Floors scale with `d` (`8 * d` train, `2 * d` holdout) so
+        // `d / n_train <= 1/8` in high dimensions while capping multi-chain runs (`d <= 80`) at
+        // 640 training draws.
+        let train_cap = MAX_FIT_TRAIN_DRAWS.max(8 * d);
+        let holdout_cap = MAX_FIT_HOLDOUT_DRAWS.max(2 * d);
+        train.subsample_uniform_in_place(train_cap);
+        select.subsample_uniform_in_place(holdout_cap);
+        gate.subsample_uniform_in_place(holdout_cap);
+
         // Fast O(n d) score-dispersion pre-screen: skip smooth non-funnel targets immediately.
         if !has_funnel_signal(&train) {
             return funnels;
@@ -370,29 +414,50 @@ impl SubspaceFunnel {
 
         // Directions of constant scale satisfy the equation with `phi = 0`. They gain nothing,
         // so take them out before they hide a child.
-        let flat = Pairs::solve(&train, &vec![0.0; train.n])?;
+        let train_ctx = PairsContext::new(&train)?;
+        let flat = Pairs::solve_with_ctx(&train_ctx, &vec![0.0; train.n])?;
+        let flat_scales = flat.all_log_scales(&train);
         let constant: Vec<&Pair> = flat
             .ranked
             .iter()
-            .filter(|p| {
-                let sr = scale_range(&p.log_scales(&train));
-                sr.is_finite() && sr < FUNNEL_MIN_SPREAD_REDUCTION
+            .zip(&flat_scales)
+            .filter_map(|(p, ls)| {
+                let sr = scale_range(ls);
+                (sr.is_finite() && sr < FUNNEL_MIN_SPREAD_REDUCTION).then_some(p)
             })
             .collect();
-        let moves: Vec<Vec<f64>> = constant.iter().map(|p| p.score.clone()).collect();
-        let mut functionals = complement(&orthonormal(&moves)?.basis, d);
-        let free = functionals.len();
+        let (functionals, moves, free, local, local_select, local_ctx) = if constant.is_empty() {
+            let eye: Vec<Vec<f64>> = (0..d).map(|i| unit(d, i)).collect();
+            (
+                eye.clone(),
+                eye,
+                d,
+                train.clone(),
+                select.clone(),
+                train_ctx,
+            )
+        } else {
+            let move_vecs: Vec<Vec<f64>> = constant.iter().map(|p| p.score.clone()).collect();
+            let mut functionals = complement(&orthonormal(&move_vecs)?.basis, d);
+            let free = functionals.len();
+            if free < 2 || deadline.is_some_and(|dl| dl.passed()) {
+                return None;
+            }
+            functionals.extend(constant.iter().map(|p| p.position.clone()));
+            let moves = dual(&functionals)?;
+            let local = train.projected(&functionals[..free], &moves[..free]);
+            let local_select = select.projected(&functionals[..free], &moves[..free]);
+            let local_ctx = PairsContext::new(&local)?;
+            (functionals, moves, free, local, local_select, local_ctx)
+        };
         if free < 2 || deadline.is_some_and(|dl| dl.passed()) {
             return None;
         }
-        functionals.extend(constant.iter().map(|p| p.position.clone()));
-        let moves = dual(&functionals)?;
-        let local = train.projected(&functionals[..free], &moves[..free]);
 
-        let slopes = shared_log_scale(&local, deadline)?;
-        let found = Pairs::solve(&local, &combination(&slopes, &local.x, local.n))?;
-        let local_select = select.projected(&functionals[..free], &moves[..free]);
+        let slopes = shared_log_scale(&local, &local_ctx, deadline)?;
+        let found = Pairs::solve_with_ctx(&local_ctx, &combination(&slopes, &local.x, local.n))?;
         let children = found.children(&slopes, &local, &local_select)?;
+        let _ = &moves;
         let r = children.len();
         if r == 0 || r == free || deadline.is_some_and(|dl| dl.passed()) {
             return None;
@@ -678,6 +743,25 @@ impl Draws {
         }
     }
 
+    /// Deterministically thin to at most `max_n` evenly spaced draws (`idx = (k * n) / max_n`).
+    fn subsample_uniform_in_place(&mut self, max_n: usize) {
+        if self.n <= max_n || max_n == 0 {
+            return;
+        }
+        let d = self.d;
+        let n = self.n;
+        let mut x_new = Vec::with_capacity(max_n * d);
+        let mut s_new = Vec::with_capacity(max_n * d);
+        for k in 0..max_n {
+            let idx = (k * n) / max_n;
+            x_new.extend_from_slice(&self.x[idx * d..(idx + 1) * d]);
+            s_new.extend_from_slice(&self.s[idx * d..(idx + 1) * d]);
+        }
+        self.x = x_new;
+        self.s = s_new;
+        self.n = max_n;
+    }
+
     fn pulled_back(&self, funnel: &SubspaceFunnel) -> Self {
         let mut out = Self::new(self.d);
         let mut grad = vec![0.0; self.d];
@@ -724,6 +808,7 @@ impl Draws {
 }
 
 /// `n` positions and scores, one vector per coordinate.
+#[derive(Clone)]
 struct Columns {
     n: usize,
     x: Vec<Vec<f64>>,
@@ -734,13 +819,38 @@ struct Columns {
 impl Columns {
     /// Coordinates `functionals . x`, and the scores along their dual directions `moves`.
     fn projected(&self, functionals: &[Vec<f64>], moves: &[Vec<f64>]) -> Self {
-        let map = |cols: &[Vec<f64>], by: &[Vec<f64>]| {
-            by.iter().map(|c| combination(c, cols, self.n)).collect()
+        let project_side = |cols: &[Vec<f64>], by: &[Vec<f64>]| -> Vec<Vec<f64>> {
+            let n = self.n;
+            let k_in = cols.len();
+            let k_out = by.len();
+            if n == 0 || k_in == 0 || k_out == 0 {
+                return vec![vec![0.0; n]; k_out];
+            }
+            if k_in * k_out < 64 {
+                return by.iter().map(|c| combination(c, cols, n)).collect();
+            }
+            let a = cols_to_mat(cols, n);
+            let mut b = Mat::<f64>::zeros(k_in, k_out);
+            for (j, vec_j) in by.iter().enumerate() {
+                for (i, &val) in vec_j.iter().enumerate() {
+                    b[(i, j)] = val;
+                }
+            }
+            let mut out = Mat::<f64>::zeros(n, k_out);
+            matmul(
+                out.as_mut(),
+                Accum::Replace,
+                a.as_ref(),
+                b.as_ref(),
+                1.0,
+                Par::Seq,
+            );
+            mat_to_cols(out.as_ref())
         };
         Self {
             n: self.n,
-            x: map(&self.x, functionals),
-            s: map(&self.s, moves),
+            x: project_side(&self.x, functionals),
+            s: project_side(&self.s, moves),
         }
     }
 
@@ -818,11 +928,816 @@ struct Pair {
     score: Vec<f64>,
 }
 
-impl Pair {
-    fn log_scales(&self, draws: &Columns) -> Vec<f64> {
-        let mut x = combination(&self.position, &draws.x, draws.n);
-        x.iter_mut().for_each(|x| *x += self.offset);
-        log_scales(&x, &combination(&self.score, &draws.s, draws.n))
+/// Column-major orthonormal factorization `A = Q R` (`Q^T Q = I`, `R` upper-triangular with
+/// positive diagonal).
+struct OrthoMat {
+    q: Mat<f64>,
+    r: Mat<f64>,
+}
+
+#[inline]
+fn col_slice(m: MatRef<'_, f64>, j: usize) -> &[f64] {
+    m.col(j).try_as_col_major().expect("col-major").as_slice()
+}
+
+#[inline]
+fn col_slice_mut(m: MatMut<'_, f64>, j: usize) -> &mut [f64] {
+    m.col_mut(j)
+        .try_as_col_major_mut()
+        .expect("col-major")
+        .as_slice_mut()
+}
+
+/// Pack `cols` (`p` columns of length `n`) into a column-major `n x p` `faer::Mat`.
+fn cols_to_mat(cols: &[Vec<f64>], n: usize) -> Mat<f64> {
+    let p = cols.len();
+    let mut m = Mat::<f64>::zeros(n, p);
+    for (j, col) in cols.iter().enumerate() {
+        col_slice_mut(m.as_mut(), j).copy_from_slice(&col[..n]);
+    }
+    m
+}
+
+/// Extract columns of a column-major `faer::MatRef` into `Vec<Vec<f64>>`.
+fn mat_to_cols(m: MatRef<'_, f64>) -> Vec<Vec<f64>> {
+    let ncols = m.ncols();
+    if m.row_stride() == 1 {
+        (0..ncols).map(|j| col_slice(m, j).to_vec()).collect()
+    } else {
+        let nrows = m.nrows();
+        (0..ncols)
+            .map(|j| (0..nrows).map(|i| m[(i, j)]).collect())
+            .collect()
+    }
+}
+
+/// BLAS-3 `dst = (accum) + alpha * lhs * rhs` via `faer` `Par::Seq`, with a fast slice path
+/// for small matrices (`< FAER_MIN_DIM`) so unoptimized debug tests avoid `faer` dispatch overhead.
+fn mat_mul_seq(
+    mut dst: MatMut<'_, f64>,
+    accum: Accum,
+    lhs: MatRef<'_, f64>,
+    rhs: MatRef<'_, f64>,
+    alpha: f64,
+) {
+    let (m, k, n) = (lhs.nrows(), lhs.ncols(), rhs.ncols());
+    if cfg!(debug_assertions) && n < FAER_MIN_DIM && (m < FAER_MIN_DIM || k < FAER_MIN_DIM) {
+        if matches!(accum, Accum::Replace) {
+            for j in 0..n {
+                for i in 0..m {
+                    dst[(i, j)] = 0.0;
+                }
+            }
+        }
+        // Fast path when both `lhs` and `dst` are column-major (unit row stride): axpy over cols.
+        if lhs.row_stride() == 1 && dst.row_stride() == 1 {
+            for j in 0..n {
+                let d_col = dst
+                    .as_mut()
+                    .col_mut(j)
+                    .try_as_col_major_mut()
+                    .expect("unit stride")
+                    .as_slice_mut();
+                for p in 0..k {
+                    let s = alpha * rhs[(p, j)];
+                    if s != 0.0 {
+                        let l_col = lhs
+                            .col(p)
+                            .try_as_col_major()
+                            .expect("unit stride")
+                            .as_slice();
+                        simd::axpy(d_col, s, l_col);
+                    }
+                }
+            }
+            return;
+        }
+        // Fast path when `lhs` is transposed column-major (unit col stride) and `rhs` is col-major:
+        // dot products `lhs_orig_col_i . rhs_col_j`.
+        if lhs.col_stride() == 1 && rhs.row_stride() == 1 {
+            let lhs_t = lhs.transpose();
+            for j in 0..n {
+                let r_col = rhs
+                    .col(j)
+                    .try_as_col_major()
+                    .expect("unit stride")
+                    .as_slice();
+                for i in 0..m {
+                    let l_col = lhs_t
+                        .col(i)
+                        .try_as_col_major()
+                        .expect("unit stride")
+                        .as_slice();
+                    dst[(i, j)] += alpha * simd::dot(l_col, r_col);
+                }
+            }
+            return;
+        }
+        for j in 0..n {
+            for p in 0..k {
+                let s = alpha * rhs[(p, j)];
+                if s != 0.0 {
+                    for i in 0..m {
+                        dst[(i, j)] += s * lhs[(i, p)];
+                    }
+                }
+            }
+        }
+        return;
+    }
+    matmul(dst, accum, lhs, rhs, alpha, Par::Seq);
+}
+
+/// Compute symmetric Gram matrix `A^T A` (`p x p`). Uses `faer` `Par::Seq` GEMM for
+/// `p >= FAER_MIN_DIM` and contiguous SIMD column dots for small `p`.
+fn gram_ata_seq(a: MatRef<'_, f64>) -> Mat<f64> {
+    let p = a.ncols();
+    let mut g = Mat::<f64>::zeros(p, p);
+    if p < FAER_MIN_DIM && a.row_stride() == 1 {
+        for j in 0..p {
+            let cj = a.col(j).try_as_col_major().expect("unit stride").as_slice();
+            for i in j..p {
+                let ci = a.col(i).try_as_col_major().expect("unit stride").as_slice();
+                let v = simd::dot(ci, cj);
+                g[(i, j)] = v;
+                g[(j, i)] = v;
+            }
+        }
+        return g;
+    }
+    matmul(g.as_mut(), Accum::Replace, a.transpose(), a, 1.0, Par::Seq);
+    g
+}
+
+/// Solve lower-triangular `L X = B` in place (`Par::Seq` for `p >= FAER_MIN_DIM`, SIMD slice
+/// solver for smaller `p`).
+fn solve_lower_mat_seq(l: MatRef<'_, f64>, mut rhs: MatMut<'_, f64>) {
+    let p = l.nrows();
+    if p < FAER_MIN_DIM && rhs.row_stride() == 1 {
+        let mut l_row = vec![0.0_f64; p * p];
+        for i in 0..p {
+            for j in 0..=i {
+                l_row[i * p + j] = l[(i, j)];
+            }
+        }
+        for c in 0..rhs.ncols() {
+            let col = rhs
+                .as_mut()
+                .col_mut(c)
+                .try_as_col_major_mut()
+                .expect("unit stride")
+                .as_slice_mut();
+            linalg::solve_lower(&l_row, p, col);
+        }
+        return;
+    }
+    solve_lower_triangular_in_place(l, rhs, Par::Seq);
+}
+
+/// Solve upper-triangular `R X = B` in place (`Par::Seq` for `p >= FAER_MIN_DIM`, direct
+/// back-substitution for smaller `p`).
+fn solve_upper_mat_seq(r: MatRef<'_, f64>, mut rhs: MatMut<'_, f64>) {
+    let p = r.nrows();
+    if p < FAER_MIN_DIM && rhs.row_stride() == 1 {
+        for c in 0..rhs.ncols() {
+            let col = rhs
+                .as_mut()
+                .col_mut(c)
+                .try_as_col_major_mut()
+                .expect("unit stride")
+                .as_slice_mut();
+            for i in (0..p).rev() {
+                let mut s = col[i];
+                for j in (i + 1)..p {
+                    s -= r[(i, j)] * col[j];
+                }
+                col[i] = s / r[(i, i)];
+            }
+        }
+        return;
+    }
+    solve_upper_triangular_in_place(r, rhs, Par::Seq);
+}
+
+/// Cholesky factor `L` (`G = L L^T`, lower-triangular, strict upper triangle zeroed) via
+/// `faer` `Par::Seq` (or row-major SIMD `linalg::cholesky` for `p < FAER_MIN_DIM`).
+/// Returns `None` if not SPD or if `min_diag / max_diag < min_cond_ratio`.
+fn chol_lower_faer(g: MatRef<'_, f64>, min_cond_ratio: f64) -> Option<Mat<f64>> {
+    let p = g.nrows();
+    if p == 0 || g.ncols() != p {
+        return None;
+    }
+    let mut l = Mat::<f64>::zeros(p, p);
+    if p < FAER_MIN_DIM {
+        let mut a_row = vec![0.0_f64; p * p];
+        for i in 0..p {
+            for j in 0..=i {
+                let v = 0.5 * (g[(i, j)] + g[(j, i)]);
+                if !v.is_finite() {
+                    return None;
+                }
+                a_row[i * p + j] = v;
+                a_row[j * p + i] = v;
+            }
+        }
+        linalg::cholesky(&mut a_row, p).ok()?;
+        let mut min_d = f64::INFINITY;
+        let mut max_d = 0.0_f64;
+        for i in 0..p {
+            let d = a_row[i * p + i];
+            if !d.is_finite() || d <= 0.0 {
+                return None;
+            }
+            min_d = min_d.min(d);
+            max_d = max_d.max(d);
+            for j in 0..=i {
+                l[(i, j)] = a_row[i * p + j];
+            }
+        }
+        return (max_d > 0.0 && min_d >= max_d * min_cond_ratio).then_some(l);
+    }
+    for j in 0..p {
+        for i in j..p {
+            let v = 0.5 * (g[(i, j)] + g[(j, i)]);
+            if !v.is_finite() {
+                return None;
+            }
+            l[(i, j)] = v;
+        }
+    }
+    let req = cholesky_in_place_scratch::<f64>(p, Par::Seq, Spec::default());
+    let mut mem = MemBuffer::new(req);
+    cholesky_in_place(
+        l.as_mut(),
+        LltRegularization::default(),
+        Par::Seq,
+        MemStack::new(&mut mem),
+        Spec::default(),
+    )
+    .ok()?;
+    let mut min_d = f64::INFINITY;
+    let mut max_d = 0.0_f64;
+    for i in 0..p {
+        let d = l[(i, i)];
+        if !d.is_finite() || d <= 0.0 {
+            return None;
+        }
+        min_d = min_d.min(d);
+        max_d = max_d.max(d);
+        for j in (i + 1)..p {
+            l[(i, j)] = 0.0;
+        }
+    }
+    if !(max_d > 0.0 && min_d >= max_d * min_cond_ratio) {
+        return None;
+    }
+    Some(l)
+}
+
+/// Householder QR orthonormalization `A = Q R` via `faer` `Par::Seq` (zero condition-number
+/// squaring). Returns `None` if any column is linearly dependent within `1e-12` or non-finite.
+fn qr_ortho_faer(a: MatRef<'_, f64>) -> Option<OrthoMat> {
+    let (n, p) = (a.nrows(), a.ncols());
+    if p == 0 || n < p {
+        return None;
+    }
+    let mut col_norms = Vec::with_capacity(p);
+    for j in 0..p {
+        let col = col_slice(a, j);
+        if !col.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        let nrm = simd::dot(col, col).sqrt();
+        if !nrm.is_finite() || nrm <= 0.0 {
+            return None;
+        }
+        col_norms.push(nrm);
+    }
+    let mut qr_mat = a.to_owned();
+    let bs = recommended_block_size::<f64>(n, p);
+    let mut q_coeff = Mat::<f64>::zeros(bs, p);
+    let qr_req = qr_in_place_scratch::<f64>(n, p, bs, Par::Seq, Spec::default());
+    let mut qr_mem = MemBuffer::new(qr_req);
+    qr_in_place(
+        qr_mat.as_mut(),
+        q_coeff.as_mut(),
+        Par::Seq,
+        MemStack::new(&mut qr_mem),
+        Spec::default(),
+    );
+
+    let mut r = Mat::<f64>::zeros(p, p);
+    let mut signs = vec![1.0_f64; p];
+    for j in 0..p {
+        let diag = qr_mat[(j, j)];
+        if !diag.is_finite() || diag.abs() <= col_norms[j] * 1e-12 {
+            return None;
+        }
+        if diag < 0.0 {
+            signs[j] = -1.0;
+        }
+        for i in 0..=j {
+            r[(i, j)] = signs[i] * qr_mat[(i, j)];
+        }
+    }
+
+    let mut q = Mat::<f64>::zeros(n, p);
+    for i in 0..p {
+        q[(i, i)] = signs[i];
+    }
+    let apply_req = apply_block_householder_sequence_on_the_left_in_place_scratch::<f64>(n, bs, p);
+    let mut apply_mem = MemBuffer::new(apply_req);
+    apply_block_householder_sequence_on_the_left_in_place_with_conj(
+        qr_mat.as_ref(),
+        q_coeff.as_ref(),
+        Conj::No,
+        q.as_mut(),
+        Par::Seq,
+        MemStack::new(&mut apply_mem),
+    );
+    for j in 0..p {
+        if !col_slice(q.as_ref(), j).iter().all(|v| v.is_finite()) {
+            return None;
+        }
+    }
+    Some(OrthoMat { q, r })
+}
+
+/// Fast BLAS-3 orthonormalization `A = Q R` (`FusedBasisPullback.lean`: `cholGram_orthonormal`,
+/// `cholGram_equiv_qr_projector`): tries Cholesky-Gram (`A^T A = L L^T`, `Q = A L^{-T}`) with
+/// `faer` `Par::Seq`, automatically falling back to `faer` Householder QR (`Par::Seq`) whenever
+/// ill-conditioned or Cholesky fails.
+fn orthonormal_mat(a: MatRef<'_, f64>) -> Option<OrthoMat> {
+    let (n, p) = (a.nrows(), a.ncols());
+    if p == 0 || n < p {
+        return None;
+    }
+    let gram = gram_ata_seq(a);
+    if let Some(l) = chol_lower_faer(gram.as_ref(), CHOL_GRAM_MIN_COND_RATIO) {
+        // Solve `L Q^T = A^T` so `Q = A L^{-T}` and `R = L^T`.
+        let mut qt = a.transpose().to_owned();
+        solve_lower_mat_seq(l.as_ref(), qt.as_mut());
+        let q = qt.transpose().to_owned();
+        let r = l.transpose().to_owned();
+        let all_finite = (0..p).all(|j| col_slice(q.as_ref(), j).iter().all(|v| v.is_finite()));
+        if all_finite {
+            return Some(OrthoMat { q, r });
+        }
+    }
+    qr_ortho_faer(a)
+}
+
+/// Solve upper-triangular `R x = b` (`R` is `p x p`).
+fn solve_upper_vec(r: MatRef<'_, f64>, b: &[f64]) -> Vec<f64> {
+    let p = b.len();
+    let mut x = b.to_vec();
+    for i in (0..p).rev() {
+        let mut s = x[i];
+        for j in (i + 1)..p {
+            s -= r[(i, j)] * x[j];
+        }
+        x[i] = s / r[(i, i)];
+    }
+    x
+}
+
+/// Precomputed `phi`-invariant quantities for [`Pairs`] on a fixed [`Columns`] dataset.
+///
+/// Hoists `orthonormal((1, x))`, `orthonormal(s)`, the draw weights `w`, and the `phi`-invariant
+/// cross Gram matrix `M = -(diag(w) Q_x)^T (diag(w) Q_s)` (where `exp(-phi) * exp(+phi) = 1`)
+/// out of the Gauss-Newton and line-search loops of [`shared_log_scale`].
+struct PairsContext {
+    n: usize,
+    p: usize,
+    q: usize,
+    r_x: Mat<f64>,
+    r_s: Mat<f64>,
+    wx: Mat<f64>,
+    ws: Mat<f64>,
+    /// `-wx^T ws` (`p x q`), completely independent of `phi`.
+    m_cross: Mat<f64>,
+    /// Column-major `n x q` view of `draws.x`.
+    draws_x: Mat<f64>,
+    /// Row-major `n x q` view of `Q_s` (reused directly by `shared_log_scale`'s Cauchy scatter).
+    s_orth_rows: Vec<f64>,
+}
+
+/// Factorization of the two weighted sides `(A, B)` at a particular `phi`.
+enum WeightedSides {
+    /// Well-conditioned Cholesky-Gram factors (`Q_left = A L_a^{-T}`, `Q_right = B L_b^{-T}`).
+    Chol {
+        a: Mat<f64>,
+        l_a: Mat<f64>,
+        b: Mat<f64>,
+        l_b: Mat<f64>,
+    },
+    /// Householder QR fallback factors (`A = Q_left R_left`, `B = Q_right R_right`).
+    Qr { left: OrthoMat, right: OrthoMat },
+}
+
+/// Lightweight top-pair state evaluated at a candidate `phi` inside [`shared_log_scale`].
+/// Avoids materializing `Q_left`, `Q_right`, or all `q` [`Pair`]s during line-search trials.
+struct TopPairState {
+    sides: WeightedSides,
+    /// Cross-correlation matrix `C = -Q_left^T Q_right` (`p x q`).
+    c_mat: Mat<f64>,
+    /// Eigenvectors of `C^T C` (`q x q`, column-major, matching `linalg::sym_eig`).
+    v_eig: Mat<f64>,
+    /// Unit vectors `[l, m]` of the top canonical pair (`||l|| = ||m|| = 1`).
+    first: [Vec<f64>; 2],
+    /// Residual norm `||l + m||_2`.
+    residual_norm: f64,
+}
+
+impl PairsContext {
+    fn new(draws: &Columns) -> Option<Self> {
+        let n = draws.n;
+        let q = draws.x.len();
+        let p = q + 1;
+        if n < p || q == 0 || draws.s.len() != q {
+            return None;
+        }
+        let mut x_mat = Mat::<f64>::zeros(n, p);
+        col_slice_mut(x_mat.as_mut(), 0).fill(1.0);
+        for (j, col) in draws.x.iter().enumerate() {
+            col_slice_mut(x_mat.as_mut(), j + 1).copy_from_slice(&col[..n]);
+        }
+        let s_mat = cols_to_mat(&draws.s, n);
+        let x_ortho = orthonormal_mat(x_mat.as_ref())?;
+        let s_ortho = orthonormal_mat(s_mat.as_ref())?;
+
+        let mut row_sq = vec![0.0_f64; n];
+        for j in 0..p {
+            let col = col_slice(x_ortho.q.as_ref(), j);
+            for i in 0..n {
+                row_sq[i] += col[i] * col[i];
+            }
+        }
+        for j in 0..q {
+            let col = col_slice(s_ortho.q.as_ref(), j);
+            for i in 0..n {
+                row_sq[i] += col[i] * col[i];
+            }
+        }
+        let weights: Vec<f64> = row_sq
+            .into_iter()
+            .map(|sq| sq.max(1e-300).sqrt().recip())
+            .collect();
+
+        let mut wx = Mat::<f64>::zeros(n, p);
+        for j in 0..p {
+            let src = col_slice(x_ortho.q.as_ref(), j);
+            let dst = col_slice_mut(wx.as_mut(), j);
+            for i in 0..n {
+                dst[i] = weights[i] * src[i];
+            }
+        }
+        let mut ws = Mat::<f64>::zeros(n, q);
+        let mut s_orth_rows = vec![0.0_f64; n * q];
+        for j in 0..q {
+            let src = col_slice(s_ortho.q.as_ref(), j);
+            let dst = col_slice_mut(ws.as_mut(), j);
+            for i in 0..n {
+                let v = src[i];
+                dst[i] = weights[i] * v;
+                s_orth_rows[i * q + j] = v;
+            }
+        }
+        let mut m_cross = Mat::<f64>::zeros(p, q);
+        mat_mul_seq(
+            m_cross.as_mut(),
+            Accum::Replace,
+            wx.as_ref().transpose(),
+            ws.as_ref(),
+            -1.0,
+        );
+        let draws_x = cols_to_mat(&draws.x, n);
+
+        Some(Self {
+            n,
+            p,
+            q,
+            r_x: x_ortho.r,
+            r_s: s_ortho.r,
+            wx,
+            ws,
+            m_cross,
+            draws_x,
+            s_orth_rows,
+        })
+    }
+
+    /// Factor scaled sides `(A, B)` and form cross-correlation `C = -Q_left^T Q_right`.
+    fn factor_sides_and_cross(
+        &self,
+        phi: &[f64],
+        min_cond_ratio: f64,
+    ) -> Option<(WeightedSides, Mat<f64>)> {
+        let (n, p, q) = (self.n, self.p, self.q);
+        let mut e_neg = vec![0.0_f64; n];
+        let mut e_pos = vec![0.0_f64; n];
+        for i in 0..n {
+            let ph = phi[i];
+            if !ph.is_finite() {
+                return None;
+            }
+            let ep = ph.exp();
+            let en = (-ph).exp();
+            if !ep.is_finite() || !en.is_finite() {
+                return None;
+            }
+            e_neg[i] = en;
+            e_pos[i] = ep;
+        }
+        let mut a = Mat::<f64>::zeros(n, p);
+        for j in 0..p {
+            let src = col_slice(self.wx.as_ref(), j);
+            let dst = col_slice_mut(a.as_mut(), j);
+            for i in 0..n {
+                dst[i] = e_neg[i] * src[i];
+            }
+        }
+        let mut b = Mat::<f64>::zeros(n, q);
+        for j in 0..q {
+            let src = col_slice(self.ws.as_ref(), j);
+            let dst = col_slice_mut(b.as_mut(), j);
+            for i in 0..n {
+                dst[i] = e_pos[i] * src[i];
+            }
+        }
+
+        // Fast path: Cholesky-Gram (`A^T A = L_a L_a^T`, `B^T B = L_b L_b^T`) +
+        // `C = L_a^{-1} M L_b^{-T}` without forming `n x p` `Q_left` or `n x q` `Q_right`.
+        let g_a = gram_ata_seq(a.as_ref());
+        let g_b = gram_ata_seq(b.as_ref());
+        if let (Some(l_a), Some(l_b)) = (
+            chol_lower_faer(g_a.as_ref(), min_cond_ratio),
+            chol_lower_faer(g_b.as_ref(), min_cond_ratio),
+        ) {
+            let mut c_mat = self.m_cross.clone();
+            solve_lower_mat_seq(l_a.as_ref(), c_mat.as_mut());
+            let mut c_t = c_mat.transpose().to_owned();
+            solve_lower_mat_seq(l_b.as_ref(), c_t.as_mut());
+            let c_mat = c_t.transpose().to_owned();
+            let finite = (0..q).all(|j| col_slice(c_mat.as_ref(), j).iter().all(|v| v.is_finite()));
+            if finite {
+                return Some((WeightedSides::Chol { a, l_a, b, l_b }, c_mat));
+            }
+        }
+
+        // Automatic Householder QR fallback (`Par::Seq`) for ill-conditioned weights / draws.
+        let left = qr_ortho_faer(a.as_ref())?;
+        let right = qr_ortho_faer(b.as_ref())?;
+        let mut c_mat = Mat::<f64>::zeros(p, q);
+        mat_mul_seq(
+            c_mat.as_mut(),
+            Accum::Replace,
+            left.q.as_ref().transpose(),
+            right.q.as_ref(),
+            -1.0,
+        );
+        Some((WeightedSides::Qr { left, right }, c_mat))
+    }
+
+    /// Evaluate ONLY the top canonical pair and residual norm at `phi` (for GN line search).
+    fn eval_top(&self, phi: &[f64]) -> Option<TopPairState> {
+        let (n, p, q) = (self.n, self.p, self.q);
+        let (sides, c_mat) = self.factor_sides_and_cross(phi, CHOL_GRAM_MIN_COND_RATIO)?;
+        let gram_mat = gram_ata_seq(c_mat.as_ref());
+        let mut gram_row = vec![0.0_f64; q * q];
+        for i in 0..q {
+            for j in 0..q {
+                gram_row[i * q + j] = gram_mat[(i, j)];
+            }
+        }
+        let (values, vectors) = linalg::sym_eig(&gram_row, q);
+        let mut order: Vec<usize> = (0..q).collect();
+        order.sort_by(|&a, &b| values[b].total_cmp(&values[a]));
+
+        let mut v_eig = Mat::<f64>::zeros(q, q);
+        for j in 0..q {
+            for i in 0..q {
+                v_eig[(i, j)] = vectors[i * q + j];
+            }
+        }
+
+        // Find the first valid top canonical pair.
+        let mut top_uv = None;
+        for k in order {
+            let v: Vec<f64> = (0..q).map(|i| vectors[i * q + k]).collect();
+            let mut u = vec![0.0_f64; p];
+            for (j, &vj) in v.iter().enumerate() {
+                simd::axpy(&mut u, vj, col_slice(c_mat.as_ref(), j));
+            }
+            if orthonormalize(&mut u, &[]) {
+                top_uv = Some((u, v));
+                break;
+            }
+        }
+        let (u, v) = top_uv?;
+
+        // Map top pair `(u, v)` into `R^n`: `l = Q_left u`, `m = Q_right v`.
+        let (l_vec, m_vec) = match &sides {
+            WeightedSides::Chol { a, l_a, b, l_b } => {
+                // `Q_left u = A (L_a^{-T} u)`, `Q_right v = B (L_b^{-T} v)`.
+                let r_a = l_a.as_ref().transpose();
+                let r_b = l_b.as_ref().transpose();
+                let coeff_l = solve_upper_vec(r_a, &u);
+                let coeff_r = solve_upper_vec(r_b, &v);
+                let mut l_vec = vec![0.0_f64; n];
+                for (j, &cj) in coeff_l.iter().enumerate() {
+                    simd::axpy(&mut l_vec, cj, col_slice(a.as_ref(), j));
+                }
+                let mut m_vec = vec![0.0_f64; n];
+                for (j, &cj) in coeff_r.iter().enumerate() {
+                    simd::axpy(&mut m_vec, cj, col_slice(b.as_ref(), j));
+                }
+                (l_vec, m_vec)
+            }
+            WeightedSides::Qr { left, right } => {
+                let mut l_vec = vec![0.0_f64; n];
+                for (j, &uj) in u.iter().enumerate() {
+                    simd::axpy(&mut l_vec, uj, col_slice(left.q.as_ref(), j));
+                }
+                let mut m_vec = vec![0.0_f64; n];
+                for (j, &vj) in v.iter().enumerate() {
+                    simd::axpy(&mut m_vec, vj, col_slice(right.q.as_ref(), j));
+                }
+                (l_vec, m_vec)
+            }
+        };
+        let mut res_sq = 0.0_f64;
+        for i in 0..n {
+            let r = l_vec[i] + m_vec[i];
+            res_sq += r * r;
+        }
+        let residual_norm = res_sq.sqrt();
+        if !residual_norm.is_finite() {
+            return None;
+        }
+        Some(TopPairState {
+            sides,
+            c_mat,
+            v_eig,
+            first: [l_vec, m_vec],
+            residual_norm,
+        })
+    }
+
+    /// BLAS-3 Gauss-Newton step from an accepted [`TopPairState`].
+    ///
+    /// Uses the exact subspace identity: `span(Q_left_perp, Q_right_perp, m - l)` is the exact
+    /// orthogonal complement of `r = l + m` inside `V = span(Q_left, Q_right)`, so
+    /// `J = (I - P_V) C_mat + r_hat (r_hat^T C_mat)` is computed via `faer` `Par::Seq` GEMMs.
+    fn step_from_state(&self, state: &TopPairState) -> Option<Vec<f64>> {
+        let (n, p, q) = (self.n, self.p, self.q);
+        let [l_vec, m_vec] = &state.first;
+        let residual: Vec<f64> = l_vec.iter().zip(m_vec).map(|(a, b)| a + b).collect();
+        let r_norm = dot(&residual, &residual).sqrt();
+        if !r_norm.is_finite() || r_norm <= 0.0 {
+            return None;
+        }
+        let r_hat: Vec<f64> = residual.iter().map(|&v| v / r_norm).collect();
+        let change: Vec<f64> = l_vec.iter().zip(m_vec).map(|(a, b)| b - a).collect();
+
+        // Materialize `Q_left` (`n x p`) and `Q_right` (`n x q`) once per accepted GN round.
+        let (q_left_owned, q_right_owned);
+        let (q_left, q_right): (MatRef<'_, f64>, MatRef<'_, f64>) = match &state.sides {
+            WeightedSides::Chol { a, l_a, b, l_b } => {
+                let mut qt_l = a.transpose().to_owned();
+                solve_lower_mat_seq(l_a.as_ref(), qt_l.as_mut());
+                q_left_owned = qt_l.transpose().to_owned();
+                let mut qt_r = b.transpose().to_owned();
+                solve_lower_mat_seq(l_b.as_ref(), qt_r.as_mut());
+                q_right_owned = qt_r.transpose().to_owned();
+                (q_left_owned.as_ref(), q_right_owned.as_ref())
+            }
+            WeightedSides::Qr { left, right } => (left.q.as_ref(), right.q.as_ref()),
+        };
+
+        // Project `Q_right` orthogonal to `Q_left`: `R_perp = Q_right - Q_left (Q_left^T Q_right)
+        // = Q_right + Q_left C` (since `C = -Q_left^T Q_right`).
+        let mut r_perp = q_right.to_owned();
+        mat_mul_seq(
+            r_perp.as_mut(),
+            Accum::Add,
+            q_left,
+            state.c_mat.as_ref(),
+            1.0,
+        );
+        // Rotate by `V_eig`: columns of `R_rot` are orthogonal with norms `sqrt(1 - sigma_k^2)`.
+        let mut r_rot = Mat::<f64>::zeros(n, q);
+        mat_mul_seq(
+            r_rot.as_mut(),
+            Accum::Replace,
+            r_perp.as_ref(),
+            state.v_eig.as_ref(),
+            1.0,
+        );
+
+        let mut kept_cols: Vec<Vec<f64>> = Vec::with_capacity(q);
+        for j in 0..q {
+            let col = col_slice(r_rot.as_ref(), j);
+            let sq = simd::dot(col, col);
+            if sq > 1e-12 && sq.is_finite() {
+                let inv = sq.sqrt().recip();
+                kept_cols.push(col.iter().map(|&v| v * inv).collect());
+            }
+        }
+
+        // Re-orthogonalize kept columns against `Q_left` and orthonormalize among themselves.
+        let q_extra: Option<Mat<f64>> = if kept_cols.is_empty() {
+            None
+        } else {
+            let k_kept = kept_cols.len();
+            let mut r_kept = cols_to_mat(&kept_cols, n);
+            let mut proj = Mat::<f64>::zeros(p, k_kept);
+            mat_mul_seq(
+                proj.as_mut(),
+                Accum::Replace,
+                q_left.transpose(),
+                r_kept.as_ref(),
+                1.0,
+            );
+            mat_mul_seq(r_kept.as_mut(), Accum::Add, q_left, proj.as_ref(), -1.0);
+            if let Some(om) = orthonormal_mat(r_kept.as_ref()) {
+                Some(om.q)
+            } else {
+                // Fallback if a nearly-zero column remained after re-orthogonalization.
+                let mut basis: Vec<Vec<f64>> = Vec::with_capacity(k_kept);
+                for j in 0..k_kept {
+                    let mut col = col_slice(r_kept.as_ref(), j).to_vec();
+                    if orthonormalize(&mut col, &basis) {
+                        basis.push(col);
+                    }
+                }
+                (!basis.is_empty()).then(|| cols_to_mat(&basis, n))
+            }
+        };
+
+        // Form `C_mat[:, j] = x_j * change` (`n x q`).
+        let mut j_mat = Mat::<f64>::zeros(n, q);
+        for j in 0..q {
+            let src = col_slice(self.draws_x.as_ref(), j);
+            let dst = col_slice_mut(j_mat.as_mut(), j);
+            for i in 0..n {
+                dst[i] = src[i] * change[i];
+            }
+        }
+
+        // Compute `r_hat^T C_mat` BEFORE projecting out `V` (since `r_hat in V`).
+        let r_proj: Vec<f64> = (0..q)
+            .map(|j| simd::dot(&r_hat, col_slice(j_mat.as_ref(), j)))
+            .collect();
+
+        // Project `J` orthogonal to `V = span(Q_left, Q_extra)`:
+        // `J -= Q_left (Q_left^T J)` and `J -= Q_extra (Q_extra^T J)`.
+        let mut p_left = Mat::<f64>::zeros(p, q);
+        mat_mul_seq(
+            p_left.as_mut(),
+            Accum::Replace,
+            q_left.transpose(),
+            j_mat.as_ref(),
+            1.0,
+        );
+        mat_mul_seq(j_mat.as_mut(), Accum::Add, q_left, p_left.as_ref(), -1.0);
+        if let Some(ref qe) = q_extra {
+            let ke = qe.ncols();
+            let mut p_extra = Mat::<f64>::zeros(ke, q);
+            mat_mul_seq(
+                p_extra.as_mut(),
+                Accum::Replace,
+                qe.as_ref().transpose(),
+                j_mat.as_ref(),
+                1.0,
+            );
+            mat_mul_seq(
+                j_mat.as_mut(),
+                Accum::Add,
+                qe.as_ref(),
+                p_extra.as_ref(),
+                -1.0,
+            );
+        }
+        // Restore the `r_hat` component: `J += r_hat * (r_hat^T C_mat)`.
+        for (j, &cj) in r_proj.iter().enumerate() {
+            simd::axpy(col_slice_mut(j_mat.as_mut(), j), cj, &r_hat);
+        }
+
+        // Solve normal equations `(J^T J) step = -J^T residual`.
+        let gram_mat = gram_ata_seq(j_mat.as_ref());
+        let mut gram = vec![0.0_f64; q * q];
+        for i in 0..q {
+            for j in 0..q {
+                gram[i * q + j] = gram_mat[(i, j)];
+            }
+        }
+        let mut step: Vec<f64> = (0..q)
+            .map(|j| -simd::dot(col_slice(j_mat.as_ref(), j), &residual))
+            .collect();
+        linalg::cholesky(&mut gram, q).ok()?;
+        linalg::chol_solve_in_place(&gram, q, &mut step);
+        step.iter().all(|v| v.is_finite()).then_some(step)
     }
 }
 
@@ -834,164 +1749,193 @@ impl Pair {
 /// stays one under any weights.
 struct Pairs {
     ranked: Vec<Pair>,
-    /// Orthonormal bases of both sides.
-    sides: [Vec<Vec<f64>>; 2],
-    /// The two unit vectors of the first pair, whose sum is what the equation leaves over.
-    first: [Vec<f64>; 2],
 }
 
 impl Pairs {
-    fn solve(draws: &Columns, phi: &[f64]) -> Option<Self> {
-        let n = draws.n;
-        let mut x = vec![vec![1.0; n]];
-        x.extend_from_slice(&draws.x);
-        let (x, s) = (orthonormal(&x)?, orthonormal(&draws.s)?);
-        let weights: Vec<f64> = (0..n)
-            .map(|i| {
-                let square = |cols: &[Vec<f64>]| cols.iter().map(|c| c[i] * c[i]).sum::<f64>();
-                (square(&x.basis) + square(&s.basis))
-                    .max(1e-300)
-                    .sqrt()
-                    .recip()
-            })
-            .collect();
-        let scaled = |cols: &[Vec<f64>], sign: f64| -> Option<Orthonormal> {
-            let k: Vec<f64> = weights
-                .iter()
-                .zip(phi)
-                .map(|(w, phi)| w * (sign * phi).exp())
-                .collect();
-            let cols: Vec<Vec<f64>> = cols
-                .iter()
-                .map(|c| c.iter().zip(&k).map(|(c, k)| c * k).collect())
-                .collect();
-            orthonormal(&cols)
-        };
-        let (left, right) = (scaled(&x.basis, -1.0)?, scaled(&s.basis, 1.0)?);
+    /// Solve all ranked canonical pairs using precomputed [`PairsContext`].
+    fn solve_with_ctx(ctx: &PairsContext, phi: &[f64]) -> Option<Self> {
+        let (p, q) = (ctx.p, ctx.q);
+        let (sides, c_mat) = ctx.factor_sides_and_cross(phi, CHOL_GRAM_FULL_PAIRS_COND_RATIO)?;
 
-        // Singular vectors of the cross-correlation, from its smaller Gram matrix.
-        let q = right.basis.len();
-        let cross: Vec<Vec<f64>> = right
-            .basis
-            .iter()
-            .map(|b| left.basis.iter().map(|a| -dot(a, b)).collect())
-            .collect();
-        let gram: Vec<f64> = (0..q * q)
-            .map(|k| dot(&cross[k / q], &cross[k % q]))
-            .collect();
-        let (values, vectors) = linalg::sym_eig(&gram, q);
+        // Singular vectors of `C` from its smaller Gram matrix `C^T C`.
+        let gram_mat = gram_ata_seq(c_mat.as_ref());
+        let mut gram_row = vec![0.0_f64; q * q];
+        for i in 0..q {
+            for j in 0..q {
+                gram_row[i * q + j] = gram_mat[(i, j)];
+            }
+        }
+        let (values, vectors) = linalg::sym_eig(&gram_row, q);
         let mut order: Vec<usize> = (0..q).collect();
         order.sort_by(|&a, &b| values[b].total_cmp(&values[a]));
-        let mut first = None;
-        let mut pairs = Vec::with_capacity(q);
+
+        let mut u_cols: Vec<Vec<f64>> = Vec::with_capacity(q);
+        let mut v_cols: Vec<Vec<f64>> = Vec::with_capacity(q);
         for k in order {
             let v: Vec<f64> = (0..q).map(|i| vectors[i * q + k]).collect();
-            let mut u = combination(&v, &cross, left.basis.len());
+            let mut u = vec![0.0_f64; p];
+            for j in 0..q {
+                let vj = v[j];
+                for i in 0..p {
+                    u[i] += c_mat[(i, j)] * vj;
+                }
+            }
             if !orthonormalize(&mut u, &[]) {
                 continue;
             }
-            if first.is_none() {
-                first = Some([
-                    combination(&u, &left.basis, n),
-                    combination(&v, &right.basis, n),
-                ]);
+            u_cols.push(u);
+            v_cols.push(v);
+        }
+        let k_ok = u_cols.len();
+        if k_ok == 0 {
+            return None;
+        }
+
+        // Bulk back-solve all pairs at once via `faer` `Par::Seq` TRSM:
+        // `pos_aug = R_x^{-1} R_left^{-1} U`, `score = R_s^{-1} R_right^{-1} V`.
+        let mut u_mat = cols_to_mat(&u_cols, p);
+        let mut v_mat = cols_to_mat(&v_cols, q);
+        match &sides {
+            WeightedSides::Chol { l_a, l_b, .. } => {
+                let r_left = l_a.as_ref().transpose().to_owned();
+                let r_right = l_b.as_ref().transpose().to_owned();
+                solve_upper_mat_seq(r_left.as_ref(), u_mat.as_mut());
+                solve_upper_mat_seq(r_right.as_ref(), v_mat.as_mut());
             }
-            let back = |c: &[f64], inner: &Orthonormal, outer: &Orthonormal| {
-                let c = combination(c, &inner.coefficients, inner.basis.len());
-                combination(&c, &outer.coefficients, outer.basis.len())
-            };
-            let mut position = back(&u, &left, &x);
+            WeightedSides::Qr { left, right } => {
+                solve_upper_mat_seq(left.r.as_ref(), u_mat.as_mut());
+                solve_upper_mat_seq(right.r.as_ref(), v_mat.as_mut());
+            }
+        }
+        solve_upper_mat_seq(ctx.r_x.as_ref(), u_mat.as_mut());
+        solve_upper_mat_seq(ctx.r_s.as_ref(), v_mat.as_mut());
+
+        let mut pairs = Vec::with_capacity(k_ok);
+        for idx in 0..k_ok {
+            let offset = u_mat[(0, idx)];
+            let position: Vec<f64> = (1..p).map(|i| u_mat[(i, idx)]).collect();
+            let score: Vec<f64> = (0..q).map(|i| v_mat[(i, idx)]).collect();
             pairs.push(Pair {
-                offset: position.remove(0),
                 position,
-                score: back(&v, &right, &s),
+                offset,
+                score,
             });
         }
-        Some(Self {
-            ranked: pairs,
-            sides: [left.basis, right.basis],
-            first: first?,
-        })
+        Some(Self { ranked: pairs })
+    }
+
+    /// Batch-compute `log_scales` for a slice of pair indices on `draws` using BLAS-3 GEMM.
+    fn subset_log_scales(&self, indices: &[usize], draws: &Columns) -> Vec<Vec<f64>> {
+        let n = draws.n;
+        let d = draws.x.len();
+        let k = indices.len();
+        if k == 0 || n == 0 {
+            return Vec::new();
+        }
+        let x_mat = cols_to_mat(&draws.x, n);
+        let s_mat = cols_to_mat(&draws.s, n);
+        let mut p_mat = Mat::<f64>::zeros(d, k);
+        let mut q_mat = Mat::<f64>::zeros(d, k);
+        for (col_idx, &pair_idx) in indices.iter().enumerate() {
+            let pair = &self.ranked[pair_idx];
+            for j in 0..d {
+                p_mat[(j, col_idx)] = pair.position[j];
+                q_mat[(j, col_idx)] = pair.score[j];
+            }
+        }
+        let mut xp = Mat::<f64>::zeros(n, k);
+        let mut sq = Mat::<f64>::zeros(n, k);
+        mat_mul_seq(
+            xp.as_mut(),
+            Accum::Replace,
+            x_mat.as_ref(),
+            p_mat.as_ref(),
+            1.0,
+        );
+        mat_mul_seq(
+            sq.as_mut(),
+            Accum::Replace,
+            s_mat.as_ref(),
+            q_mat.as_ref(),
+            1.0,
+        );
+        indices
+            .iter()
+            .enumerate()
+            .map(|(col_idx, &pair_idx)| {
+                let offset = self.ranked[pair_idx].offset;
+                let xp_col = col_slice(xp.as_ref(), col_idx);
+                let sq_col = col_slice(sq.as_ref(), col_idx);
+                (0..n)
+                    .map(|i| {
+                        let xv = xp_col[i] + offset;
+                        let sv = sq_col[i];
+                        0.5 * (xv.abs().max(1e-300).ln() - sv.abs().max(1e-300).ln())
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    fn all_log_scales(&self, draws: &Columns) -> Vec<Vec<f64>> {
+        let all: Vec<usize> = (0..self.ranked.len()).collect();
+        self.subset_log_scales(&all, draws)
     }
 
     /// The pairs that `phi = slopes . x` was fitted for, judged by the held-out draws: `phi`
     /// narrows the range of their scales, and no other driver would narrow what is left by as
     /// much again. A child of a correlated driver passes the first test and fails the second.
     fn children(&self, slopes: &[f64], train: &Columns, held_out: &Columns) -> Option<Vec<&Pair>> {
-        let left_over = |pair: &Pair, draws: &Columns| -> Vec<f64> {
-            let phi = combination(slopes, &draws.x, draws.n);
-            let y = pair.log_scales(draws);
-            y.iter().zip(&phi).map(|(y, phi)| y - phi).collect()
-        };
-        let regression = Regression::on(&train.x)?;
-        let phi: Vec<f64> = combination(slopes, &held_out.x, held_out.n)
-            .into_iter()
-            .map(|p| bounded_with(p, 1.0, SUBSPACE_MAX_LOG_SCALE).0)
+        let phi_held_raw = combination(slopes, &held_out.x, held_out.n);
+        let phi_held_bounded: Vec<f64> = phi_held_raw
+            .iter()
+            .map(|&p| bounded_with(p, 1.0, SUBSPACE_MAX_LOG_SCALE).0)
             .collect();
-        let is_child = |pair: &&Pair| {
-            // The test that costs little comes first: most pairs fail it.
-            let before = spread_reduction_robust(&pair.log_scales(held_out), &phi);
-            if !(before.is_finite() && before >= FUNNEL_MIN_SPREAD_REDUCTION) {
-                return false;
-            }
-            let (other, _) = regression.fit_huber(&left_over(pair, train));
-            let other: Vec<f64> = combination(&other, &held_out.x, held_out.n)
+        // Cheap pre-filter: batch-compute held-out log-scales once via BLAS-3 GEMM.
+        let held_scales = self.all_log_scales(held_out);
+        let candidates: Vec<usize> = (0..self.ranked.len())
+            .filter(|&idx| {
+                let before = spread_reduction_robust(&held_scales[idx], &phi_held_bounded);
+                before.is_finite() && before >= FUNNEL_MIN_SPREAD_REDUCTION
+            })
+            .collect();
+        if candidates.is_empty() {
+            return Some(Vec::new());
+        }
+
+        let regression = Regression::on(&train.x)?;
+        let phi_train_raw = combination(slopes, &train.x, train.n);
+        let train_scales = self.subset_log_scales(&candidates, train);
+
+        // Deterministic parallel Huber residual check across surviving candidates (WASM-clean).
+        let keep = par_map(candidates.len(), |ci| {
+            let pair_idx = candidates[ci];
+            let train_left_over: Vec<f64> = train_scales[ci]
+                .iter()
+                .zip(&phi_train_raw)
+                .map(|(y, ph)| y - ph)
+                .collect();
+            let (other, _) = regression.fit_huber(&train_left_over);
+            let other_held: Vec<f64> = combination(&other, &held_out.x, held_out.n)
                 .into_iter()
                 .map(|p| bounded_with(p, 1.0, SUBSPACE_MAX_LOG_SCALE).0)
                 .collect();
-            let after = spread_reduction_robust(&left_over(pair, held_out), &other);
+            let held_left_over: Vec<f64> = held_scales[pair_idx]
+                .iter()
+                .zip(&phi_held_raw)
+                .map(|(y, ph)| y - ph)
+                .collect();
+            let after = spread_reduction_robust(&held_left_over, &other_held);
             after.is_finite() && after < FUNNEL_MIN_SPREAD_REDUCTION
-        };
-        Some(self.ranked.iter().filter(is_child).collect())
-    }
+        });
 
-    /// What the equation of the first pair leaves over at each draw.
-    fn residual(&self) -> Vec<f64> {
-        let [l, m] = &self.first;
-        l.iter().zip(m).map(|(l, m)| l + m).collect()
-    }
-
-    /// Gauss-Newton step for `phi = slopes . x`, having eliminated the pair that goes with it.
-    fn step(&self, x: &[Vec<f64>]) -> Option<Vec<f64>> {
-        let [l, m] = &self.first;
-        let change: Vec<f64> = l.iter().zip(m).map(|(l, m)| m - l).collect();
-        // Everything a change of the pair can do: turn both by a common factor, or either within
-        // its own space.
-        let mut spanned = Vec::new();
-        for (side, own) in self.sides.iter().zip(&self.first) {
-            for column in side {
-                let mut v = column.clone();
-                axpy(&mut v, -dot(column, own), own);
-                spanned.push(v);
-            }
-        }
-        spanned.push(change.clone());
-        let mut basis: Vec<Vec<f64>> = Vec::with_capacity(spanned.len());
-        for mut v in spanned {
-            if orthonormalize(&mut v, &basis) {
-                basis.push(v);
-            }
-        }
-        let jacobian: Vec<Vec<f64>> = x
-            .iter()
-            .map(|x| {
-                let mut c: Vec<f64> = x.iter().zip(&change).map(|(x, m)| x * m).collect();
-                for b in &basis {
-                    let along = dot(&c, b);
-                    axpy(&mut c, -along, b);
-                }
-                c
-            })
-            .collect();
-        let p = x.len();
-        let mut gram: Vec<f64> = (0..p * p)
-            .map(|k| dot(&jacobian[k / p], &jacobian[k % p]))
-            .collect();
-        let residual = self.residual();
-        let mut step: Vec<f64> = jacobian.iter().map(|c| -dot(c, &residual)).collect();
-        linalg::cholesky(&mut gram, p).ok()?;
-        linalg::chol_solve_in_place(&gram, p, &mut step);
-        step.iter().all(|v| v.is_finite()).then_some(step)
+        Some(
+            candidates
+                .into_iter()
+                .zip(keep)
+                .filter_map(|(idx, ok)| ok.then_some(&self.ranked[idx]))
+                .collect(),
+        )
     }
 }
 
@@ -999,16 +1943,18 @@ impl Pairs {
 ///
 /// It starts from the direction in which the scores vary the most for their bulk, which is the
 /// mark of a child: `ln |s|` there is the log-scale up to sign and noise.
-fn shared_log_scale(draws: &Columns, deadline: Option<Deadline>) -> Option<Vec<f64>> {
+fn shared_log_scale(
+    draws: &Columns,
+    ctx: &PairsContext,
+    deadline: Option<Deadline>,
+) -> Option<Vec<f64>> {
     const MAX_ROUNDS: usize = 50;
     const MAX_HALVINGS: usize = 30;
     const TOLERANCE: f64 = 1e-3;
     let (n, q) = (draws.n, draws.x.len());
-    let scores = orthonormal(&draws.s)?.basis;
-    let rows: Vec<f64> = (0..n * q).map(|k| scores[k % q][k / q]).collect();
-    let (_, mut bulk) = cauchy_scatter(&rows, q, false)?;
+    let (_, mut bulk) = cauchy_scatter(&ctx.s_orth_rows, q, false)?;
     linalg::cholesky(&mut bulk, q).ok()?;
-    let mut white = rows;
+    let mut white = ctx.s_orth_rows.clone();
     for row in white.chunks_exact_mut(q) {
         linalg::solve_lower(&bulk, q, row);
     }
@@ -1022,7 +1968,7 @@ fn shared_log_scale(draws: &Columns, deadline: Option<Deadline>) -> Option<Vec<f
         .collect();
     let (mut slopes, _) = Regression::on(&draws.x)?.fit_huber(&start);
 
-    let solve = |slopes: &[f64]| {
+    let eval_slopes = |slopes: &[f64]| -> Option<TopPairState> {
         let raw_phi = combination(slopes, &draws.x, n);
         if raw_phi.iter().any(|p| !p.is_finite()) {
             return None;
@@ -1031,30 +1977,32 @@ fn shared_log_scale(draws: &Columns, deadline: Option<Deadline>) -> Option<Vec<f
             .into_iter()
             .map(|p| bounded_with(p, 1.0, SUBSPACE_MAX_LOG_SCALE).0)
             .collect();
-        let pairs = Pairs::solve(draws, &phi)?;
-        let left = pairs.residual();
-        Some((dot(&left, &left).sqrt(), pairs))
+        ctx.eval_top(&phi)
     };
-    let (mut left, mut pairs) = solve(&slopes)?;
+    let mut state = eval_slopes(&slopes)?;
     for _ in 0..MAX_ROUNDS {
         if deadline.is_some_and(|dl| dl.passed()) {
             return None;
         }
         // Down to rounding there is nothing more to learn.
-        if left < f64::EPSILON.sqrt() {
+        if state.residual_norm < f64::EPSILON.sqrt() {
             break;
         }
-        let Some(mut step) = pairs.step(&draws.x) else {
+        let Some(mut step) = ctx.step_from_state(&state) else {
             break;
         };
+        let target = state.residual_norm * (1.0 - TOLERANCE);
         let better = (0..MAX_HALVINGS).find_map(|_| {
             let next: Vec<f64> = slopes.iter().zip(&step).map(|(a, b)| a + b).collect();
             step.iter_mut().for_each(|s| *s /= 2.0);
-            let (value, pairs) = solve(&next)?;
-            (value < left * (1.0 - TOLERANCE)).then_some((next, value, pairs))
+            let next_state = eval_slopes(&next)?;
+            (next_state.residual_norm < target).then_some((next, next_state))
         });
-        let Some(better) = better else { break };
-        (slopes, left, pairs) = better;
+        let Some((next_slopes, next_state)) = better else {
+            break;
+        };
+        slopes = next_slopes;
+        state = next_state;
     }
     Some(slopes)
 }
@@ -1151,36 +2099,43 @@ fn spread_reduction_robust(y: &[f64], phi: &[f64]) -> f64 {
     (4.0 * (before_sd - after_sd)).exp()
 }
 
-/// Regression `y ~ slopes . x + intercept` (OLS and Huber IRLS for heavy-tailed drivers).
+/// Regression `y ~ slopes . x + intercept` (OLS and BLAS-3 Huber IRLS for heavy-tailed drivers).
 struct Regression {
-    basis: Orthonormal,
-    cols: Vec<Vec<f64>>,
+    ortho: OrthoMat,
+    /// Design matrix `[1, x]` (`n x p`, column-major).
+    x_mat: Mat<f64>,
 }
 
 impl Regression {
     fn on(x: &[Vec<f64>]) -> Option<Self> {
         let n = x.first()?.len();
-        let mut on = Vec::with_capacity(x.len() + 1);
-        on.push(vec![1.0; n]);
-        on.extend_from_slice(x);
-        let basis = orthonormal(&on)?;
-        Some(Self { basis, cols: on })
+        let p = x.len() + 1;
+        let mut x_mat = Mat::<f64>::zeros(n, p);
+        col_slice_mut(x_mat.as_mut(), 0).fill(1.0);
+        for (j, col) in x.iter().enumerate() {
+            col_slice_mut(x_mat.as_mut(), j + 1).copy_from_slice(&col[..n]);
+        }
+        let ortho = orthonormal_mat(x_mat.as_ref())?;
+        Some(Self { ortho, x_mat })
     }
 
     fn fit(&self, y: &[f64]) -> (Vec<f64>, f64) {
-        let along: Vec<f64> = self.basis.basis.iter().map(|b| dot(b, y)).collect();
-        let mut slopes = combination(&along, &self.basis.coefficients, along.len());
+        let p = self.x_mat.ncols();
+        let along: Vec<f64> = (0..p)
+            .map(|j| simd::dot(col_slice(self.ortho.q.as_ref(), j), y))
+            .collect();
+        let mut slopes = solve_upper_vec(self.ortho.r.as_ref(), &along);
         let intercept = slopes.remove(0);
         (slopes, intercept)
     }
 
-    /// Huber IRLS (`c = 1.345 * 1.4826 * MAD`) initialized from OLS. Resilient to heavy-tailed
-    /// Cauchy/Student-t driver outliers while remaining 95% efficient on Gaussian draws.
+    /// Huber IRLS (`c = 1.345 * 1.4826 * MAD`) initialized from OLS, using `faer` `Par::Seq`
+    /// BLAS-3 GEMM for the weighted normal equations. Resilient to heavy-tailed Cauchy/Student-t
+    /// driver outliers while remaining 95% efficient on Gaussian draws.
     fn fit_huber(&self, y: &[f64]) -> (Vec<f64>, f64) {
         const MAX_ITERS: usize = 15;
         let (ols_slopes, ols_int) = self.fit(y);
-        let p = self.cols.len();
-        let n = y.len();
+        let (n, p) = (self.x_mat.nrows(), self.x_mat.ncols());
         let mut beta = Vec::with_capacity(p);
         beta.push(ols_int);
         beta.extend_from_slice(&ols_slopes);
@@ -1188,19 +2143,23 @@ impl Regression {
             return (ols_slopes, ols_int);
         }
 
+        let mut pred = vec![0.0_f64; n];
         let mut resid = vec![0.0_f64; n];
         let mut abs_resid = vec![0.0_f64; n];
         let mut weights = vec![1.0_f64; n];
+        let mut sqrt_w = vec![1.0_f64; n];
+        let mut wy = vec![0.0_f64; n];
+        let mut xw = Mat::<f64>::zeros(n, p);
         let mut gram = vec![0.0_f64; p * p];
         let mut rhs = vec![0.0_f64; p];
 
-        for _ in 0..MAX_ITERS {
+        for iter in 0..MAX_ITERS {
+            pred.fill(0.0);
+            for (j, &bj) in beta.iter().enumerate() {
+                simd::axpy(&mut pred, bj, col_slice(self.x_mat.as_ref(), j));
+            }
             for i in 0..n {
-                let mut pred = 0.0_f64;
-                for j in 0..p {
-                    pred += beta[j] * self.cols[j][i];
-                }
-                let r = y[i] - pred;
+                let r = y[i] - pred[i];
                 resid[i] = r;
                 abs_resid[i] = r.abs();
             }
@@ -1210,29 +2169,36 @@ impl Regression {
             }
             let cutoff = 1.345 * sigma;
             let mut changed = 0.0_f64;
-            for (w, &r) in weights.iter_mut().zip(&resid) {
-                let ar = r.abs();
-                let nw = if ar <= cutoff { 1.0 } else { cutoff / ar };
-                changed = changed.max((nw - *w).abs());
-                *w = nw;
+            let mut any_downweighted = false;
+            for i in 0..n {
+                let ar = resid[i].abs();
+                let nw = if ar <= cutoff {
+                    1.0
+                } else {
+                    any_downweighted = true;
+                    cutoff / ar
+                };
+                changed = changed.max((nw - weights[i]).abs());
+                weights[i] = nw;
+                sqrt_w[i] = nw.sqrt();
+                wy[i] = nw * y[i];
             }
-            gram.fill(0.0);
-            rhs.fill(0.0);
+            // If all residuals are within the Huber cutoff on iter 0, OLS is the exact fixed point.
+            if iter == 0 && !any_downweighted {
+                break;
+            }
             for j in 0..p {
-                let col_j = &self.cols[j];
-                let mut rj = 0.0_f64;
+                let src = col_slice(self.x_mat.as_ref(), j);
+                let dst = col_slice_mut(xw.as_mut(), j);
                 for i in 0..n {
-                    rj += weights[i] * col_j[i] * y[i];
+                    dst[i] = sqrt_w[i] * src[i];
                 }
-                rhs[j] = rj;
-                for k in 0..=j {
-                    let col_k = &self.cols[k];
-                    let mut g = 0.0_f64;
-                    for i in 0..n {
-                        g += weights[i] * col_j[i] * col_k[i];
-                    }
-                    gram[j * p + k] = g;
-                    gram[k * p + j] = g;
+                rhs[j] = simd::dot(src, &wy);
+            }
+            let gram_mat = gram_ata_seq(xw.as_ref());
+            for i in 0..p {
+                for j in 0..p {
+                    gram[i * p + j] = gram_mat[(i, j)];
                 }
             }
             if linalg::cholesky(&mut gram, p).is_err() {
@@ -1292,92 +2258,27 @@ fn safe_log_scale_bound(factor: &[f64], d: usize) -> Option<f64> {
     (b_safe.is_finite() && b_safe >= 1.0).then_some(b_safe)
 }
 
-/// Householder QR of `frame^T` (`frame` row-major `d x d`), returning `(Q, R)` with positive
-/// diagonal on `R`, so `frame = R^T Q^T = L Q^T` with zero condition-number squaring.
+/// Householder QR of `frame^T` (`frame` row-major `d x d`) via `faer` `Par::Seq`, returning
+/// row-major `(Q, R)` with positive diagonal on `R`, so `frame = R^T Q^T = L Q^T` with zero
+/// condition-number squaring.
 fn householder_qr_transpose(frame: &[f64], d: usize) -> Option<(Vec<f64>, Vec<f64>)> {
-    // Store A = frame^T column-major (col j of A is row j of frame).
-    let mut a = vec![0.0_f64; d * d];
+    if d == 0 || frame.len() != d * d {
+        return None;
+    }
+    // `A = frame^T` has column `j` equal to row `j` of `frame`, which is already column-major!
+    let a_ref = MatRef::from_column_major_slice(frame, d, d);
+    let om = qr_ortho_faer(a_ref)?;
+    let mut q = vec![0.0_f64; d * d];
+    let mut r = vec![0.0_f64; d * d];
     for i in 0..d {
         for j in 0..d {
-            a[j * d + i] = frame[j * d + i];
+            q[i * d + j] = om.q[(i, j)];
+            if j >= i {
+                r[i * d + j] = om.r[(i, j)];
+            }
         }
-    }
-    let mut vs: Vec<Vec<f64>> = Vec::with_capacity(d);
-    let mut betas: Vec<f64> = Vec::with_capacity(d);
-    for col in 0..d {
-        let len = d - col;
-        let mut v = vec![0.0_f64; len];
-        let mut norm_sq = 0.0_f64;
-        for i in 0..len {
-            let val = a[col * d + col + i];
-            v[i] = val;
-            norm_sq += val * val;
-        }
-        let norm = norm_sq.sqrt();
-        if !norm.is_finite() || norm <= 0.0 {
+        if !(r[i * d + i] > 0.0 && r[i * d + i].is_finite()) {
             return None;
-        }
-        let alpha = if v[0] >= 0.0 { -norm } else { norm };
-        v[0] -= alpha;
-        let v_sq = dot(&v, &v);
-        let beta = if v_sq > 0.0 { 2.0 / v_sq } else { 0.0 };
-        if beta > 0.0 {
-            for j in col..d {
-                let mut dot_vj = 0.0_f64;
-                for i in 0..len {
-                    dot_vj += v[i] * a[j * d + col + i];
-                }
-                let scale = beta * dot_vj;
-                for i in 0..len {
-                    a[j * d + col + i] -= scale * v[i];
-                }
-            }
-        }
-        vs.push(v);
-        betas.push(beta);
-    }
-
-    // Build row-major R (upper-triangular) and Q (orthogonal).
-    let mut r = vec![0.0_f64; d * d];
-    for j in 0..d {
-        for i in 0..=j {
-            r[i * d + j] = a[j * d + i];
-        }
-    }
-    let mut q = vec![0.0_f64; d * d];
-    for i in 0..d {
-        q[i * d + i] = 1.0;
-    }
-    for col in (0..d).rev() {
-        let beta = betas[col];
-        if beta <= 0.0 {
-            continue;
-        }
-        let v = &vs[col];
-        for j in col..d {
-            let mut dot_vq = 0.0_f64;
-            for (i, &vi) in v.iter().enumerate() {
-                dot_vq += vi * q[(col + i) * d + j];
-            }
-            let scale = beta * dot_vq;
-            for (i, &vi) in v.iter().enumerate() {
-                q[(col + i) * d + j] -= scale * vi;
-            }
-        }
-    }
-    // Enforce positive diagonal on R by flipping matching row of R and column of Q.
-    for i in 0..d {
-        let diag = r[i * d + i];
-        if !diag.is_finite() || diag == 0.0 {
-            return None;
-        }
-        if diag < 0.0 {
-            for j in i..d {
-                r[i * d + j] = -r[i * d + j];
-            }
-            for row in 0..d {
-                q[row * d + i] = -q[row * d + i];
-            }
         }
     }
     Some((q, r))
@@ -1452,56 +2353,39 @@ fn has_funnel_signal(draws: &Draws) -> bool {
     norm_med.is_finite() && norm_med > 1e-30 && norm_sd.is_finite() && norm_sd / norm_med > 0.70
 }
 
-/// An orthonormal `basis` of the span of some vectors, and each of its elements as a combination
-/// of them.
-struct Orthonormal {
-    basis: Vec<Vec<f64>>,
-    coefficients: Vec<Vec<f64>>,
+/// Orthonormal basis of the span of `vectors`, via [`orthonormal_mat`] (`faer` `Par::Seq`
+/// Cholesky-Gram with automatic Householder QR fallback). `None` if the vectors are dependent.
+fn orthonormal(vectors: &[Vec<f64>]) -> Option<Orthonormal> {
+    if vectors.is_empty() {
+        return Some(Orthonormal { basis: Vec::new() });
+    }
+    let n = vectors[0].len();
+    let a = cols_to_mat(vectors, n);
+    let om = orthonormal_mat(a.as_ref())?;
+    Some(Orthonormal {
+        basis: mat_to_cols(om.q.as_ref()),
+    })
 }
 
-/// Gram-Schmidt, twice for stability. `None` if the vectors are dependent.
-fn orthonormal(vectors: &[Vec<f64>]) -> Option<Orthonormal> {
-    let mut out = Orthonormal {
-        basis: Vec::with_capacity(vectors.len()),
-        coefficients: Vec::with_capacity(vectors.len()),
-    };
-    for (j, v) in vectors.iter().enumerate() {
-        let mut v = v.clone();
-        let mut c = unit(vectors.len(), j);
-        for _ in 0..2 {
-            let before = dot(&v, &v).sqrt();
-            for (b, cb) in out.basis.iter().zip(&out.coefficients) {
-                let along = dot(&v, b);
-                axpy(&mut v, -along, b);
-                axpy(&mut c, -along, cb);
-            }
-            let norm = dot(&v, &v).sqrt();
-            // What is left is rounding.
-            if norm.is_nan() || norm <= before * 1e-12 {
-                return None;
-            }
-            v.iter_mut().for_each(|v| *v /= norm);
-            c.iter_mut().for_each(|c| *c /= norm);
-        }
-        out.basis.push(v);
-        out.coefficients.push(c);
-    }
-    Some(out)
+/// An orthonormal `basis` of the span of some vectors.
+struct Orthonormal {
+    basis: Vec<Vec<f64>>,
 }
 
 /// The basis `m_i` with `functionals_i . m_j = 1` if `i = j` and `0` otherwise.
 fn dual(functionals: &[Vec<f64>]) -> Option<Vec<Vec<f64>>> {
     let d = functionals.len();
-    // With `A T = Q`, the inverse transpose of `A` is `Q T'`.
-    let o = orthonormal(functionals)?;
-    Some(
-        (0..d)
-            .map(|i| {
-                let row: Vec<f64> = o.coefficients.iter().map(|c| c[i]).collect();
-                combination(&row, &o.basis, d)
-            })
-            .collect(),
-    )
+    if d == 0 {
+        return Some(Vec::new());
+    }
+    // With `A = Q R` (columns = functionals), the inverse transpose `A^{-T} = Q R^{-T}` satisfies
+    // `A^T (Q R^{-T}) = R^T Q^T Q R^{-T} = I`. Taking transpose: `M^T = R^{-1} Q^T`.
+    let a = cols_to_mat(functionals, d);
+    let om = orthonormal_mat(a.as_ref())?;
+    let mut qt = om.q.as_ref().transpose().to_owned();
+    solve_upper_mat_seq(om.r.as_ref(), qt.as_mut());
+    let m = qt.transpose().to_owned();
+    Some(mat_to_cols(m.as_ref()))
 }
 
 /// Center `m` and lower-triangular `L` with `L L' = Cov(x) # Cov(s)^-1`, the geometric mean.
@@ -1540,25 +2424,36 @@ fn whitening(draws: &Draws) -> Option<(Vec<f64>, Vec<f64>)> {
     Some((center, factor))
 }
 
-/// Symmetrized `r a r` for symmetric `r` and `a`.
+/// Symmetrized `r a r` for symmetric `r` and `a`, via `faer` `Par::Seq` GEMM.
 fn sandwich(r: &[f64], a: &[f64], d: usize) -> Vec<f64> {
-    let mul = |p: &[f64], q: &[f64]| {
-        let mut out = vec![0.0_f64; d * d];
-        for i in 0..d {
-            for k in 0..d {
-                axpy(
-                    &mut out[i * d..(i + 1) * d],
-                    p[i * d + k],
-                    &q[k * d..(k + 1) * d],
-                );
-            }
+    let mut ra = vec![0.0_f64; d * d];
+    let mut out = vec![0.0_f64; d * d];
+    let r_ref = MatRef::from_row_major_slice(r, d, d);
+    let a_ref = MatRef::from_row_major_slice(a, d, d);
+    matmul(
+        MatMut::from_row_major_slice_mut(&mut ra, d, d),
+        Accum::Replace,
+        r_ref,
+        a_ref,
+        1.0,
+        Par::Seq,
+    );
+    matmul(
+        MatMut::from_row_major_slice_mut(&mut out, d, d),
+        Accum::Replace,
+        MatRef::from_row_major_slice(&ra, d, d),
+        r_ref,
+        1.0,
+        Par::Seq,
+    );
+    for i in 0..d {
+        for j in 0..i {
+            let sym = 0.5 * (out[i * d + j] + out[j * d + i]);
+            out[i * d + j] = sym;
+            out[j * d + i] = sym;
         }
-        out
-    };
-    let m = mul(&mul(r, a), r);
-    (0..d * d)
-        .map(|k| 0.5 * (m[k] + m[(k % d) * d + k / d]))
-        .collect()
+    }
+    out
 }
 
 /// Location (if `centered`) and scatter of a multivariate Cauchy distribution, by EM.
@@ -1566,6 +2461,7 @@ fn sandwich(r: &[f64], a: &[f64], d: usize) -> Vec<f64> {
 /// That is the t distribution with the fewest degrees of freedom for which the joint maximum
 /// likelihood estimate is unique (Kent and Tyler, 1991), hence the most robust choice.
 /// Nothing is shrunk, which would tie the estimate to the axes.
+#[allow(clippy::cast_precision_loss)]
 fn cauchy_scatter(x: &[f64], d: usize, centered: bool) -> Option<(Vec<f64>, Vec<f64>)> {
     const MAX_ROUNDS: usize = 50;
     const TOLERANCE: f64 = 1e-3;
@@ -1581,25 +2477,58 @@ fn cauchy_scatter(x: &[f64], d: usize, centered: bool) -> Option<(Vec<f64>, Vec<
         cov[j * d + j] = median(&mut sq).max(1e-300);
     }
     let mut w = vec![0.0_f64; n];
-    let mut r = vec![0.0_f64; d];
+    let mut diff_t = Mat::<f64>::zeros(d, n);
+    let mut l_mat = Mat::<f64>::zeros(d, d);
+    let mut xw = Mat::<f64>::zeros(n, d);
+    let mut sw_vec = vec![0.0_f64; n];
     for _ in 0..MAX_ROUNDS {
         let before = w.clone();
         linalg::cholesky(&mut cov, d).ok()?;
-        for (w, row) in w.iter_mut().zip(x.chunks_exact(d)) {
-            for j in 0..d {
-                r[j] = row[j] - m[j];
+        for j in 0..d {
+            let l_col = col_slice_mut(l_mat.as_mut(), j);
+            l_col[..j].fill(0.0);
+            for i in j..d {
+                l_col[i] = cov[i * d + j];
             }
-            linalg::solve_lower(&cov, d, &mut r);
-            *w = (1 + d) as f64 / (1.0 + dot(&r, &r));
+        }
+        for (i, row) in x.chunks_exact(d).enumerate() {
+            let col = col_slice_mut(diff_t.as_mut(), i);
+            for j in 0..d {
+                col[j] = row[j] - m[j];
+            }
+        }
+        // Batch-solve `L R = (X - m)^T` via `faer` `Par::Seq` TRSM (or SIMD `solve_lower` for small d).
+        solve_lower_mat_seq(l_mat.as_ref(), diff_t.as_mut());
+        for i in 0..n {
+            let col = col_slice(diff_t.as_ref(), i);
+            w[i] = (1 + d) as f64 / (1.0 + simd::dot(col, col));
         }
         if centered {
             let total: f64 = w.iter().sum();
             m.fill(0.0);
-            for (w, row) in w.iter().zip(x.chunks_exact(d)) {
-                axpy(&mut m, w / total, row);
+            for (wi, row) in w.iter().zip(x.chunks_exact(d)) {
+                axpy(&mut m, wi / total, row);
             }
         }
-        cov = weighted_scatter(x, d, &m, |i| w[i] / n as f64);
+        let inv_n = 1.0 / n as f64;
+        for i in 0..n {
+            sw_vec[i] = (w[i] * inv_n).max(0.0).sqrt();
+        }
+        for j in 0..d {
+            let dst = col_slice_mut(xw.as_mut(), j);
+            let mj = m[j];
+            for i in 0..n {
+                dst[i] = sw_vec[i] * (x[i * d + j] - mj);
+            }
+        }
+        let cov_mat = gram_ata_seq(xw.as_ref());
+        for i in 0..d {
+            for j in 0..=i {
+                let sym = 0.5 * (cov_mat[(i, j)] + cov_mat[(j, i)]);
+                cov[i * d + j] = sym;
+                cov[j * d + i] = sym;
+            }
+        }
         if w.iter()
             .zip(&before)
             .all(|(w, b)| (w - b).abs() <= TOLERANCE * w)
@@ -1610,25 +2539,32 @@ fn cauchy_scatter(x: &[f64], d: usize, centered: bool) -> Option<(Vec<f64>, Vec<
     cov.iter().all(|v| v.is_finite()).then_some((m, cov))
 }
 
-/// `sum_i weight(i) (x_i - m)(x_i - m)'`.
+/// `sum_i weight(i) (x_i - m)(x_i - m)'`, via `faer` `Par::Seq` GEMM.
 fn weighted_scatter(x: &[f64], d: usize, m: &[f64], weight: impl Fn(usize) -> f64) -> Vec<f64> {
-    let mut out = vec![0.0_f64; d * d];
-    let mut r = vec![0.0_f64; d];
-    for (i, row) in x.chunks_exact(d).enumerate() {
+    let n = x.len() / d;
+    if d == 0 || n == 0 {
+        return vec![0.0_f64; d * d];
+    }
+    let mut xw = Mat::<f64>::zeros(n, d);
+    let mut sw_vec = vec![0.0_f64; n];
+    for i in 0..n {
         let w = weight(i);
-        if w == 0.0 {
-            continue;
-        }
-        for j in 0..d {
-            r[j] = row[j] - m[j];
-        }
-        for j in 0..d {
-            axpy(&mut out[j * d..=j * d + j], w * r[j], &r[..=j]);
+        sw_vec[i] = if w > 0.0 { w.sqrt() } else { 0.0 };
+    }
+    for j in 0..d {
+        let dst = col_slice_mut(xw.as_mut(), j);
+        let mj = m[j];
+        for i in 0..n {
+            dst[i] = sw_vec[i] * (x[i * d + j] - mj);
         }
     }
+    let out_mat = gram_ata_seq(xw.as_ref());
+    let mut out = vec![0.0_f64; d * d];
     for i in 0..d {
-        for j in 0..i {
-            out[j * d + i] = out[i * d + j];
+        for j in 0..=i {
+            let sym = 0.5 * (out_mat[(i, j)] + out_mat[(j, i)]);
+            out[i * d + j] = sym;
+            out[j * d + i] = sym;
         }
     }
     out
@@ -1683,6 +2619,9 @@ fn orthonormalize(v: &mut [f64], basis: &[Vec<f64>]) -> bool {
 /// Orthonormal basis of the complement of the orthonormal `used` in `R^d`, by pivoted
 /// Gram-Schmidt on the projected unit vectors.
 fn complement(used: &[Vec<f64>], d: usize) -> Vec<Vec<f64>> {
+    if used.is_empty() {
+        return (0..d).map(|i| unit(d, i)).collect();
+    }
     let mut basis = used.to_vec();
     let mut rest: Vec<Vec<f64>> = (0..d).map(|i| unit(d, i)).collect();
     for r in &mut rest {
@@ -2246,5 +3185,257 @@ mod tests {
                 grad_w[j]
             );
         }
+    }
+
+    #[test]
+    fn orthonormal_mat_qr_fallback_handles_ill_conditioned_and_rejects_collinear() {
+        let mut rng = Substream::new(2027, PhaseDomain::Pilot, 0, 0);
+        let (n, p) = (120, 8);
+        // Build `A = U diag(s) V^T` with `kappa(A) = 1e7` (so `kappa(A^T A) = 1e14`, forcing
+        // Cholesky-Gram to fail/reject and automatically fall back to Householder QR).
+        let u_cols = frame(&mut rng, n, p);
+        let v_cols = frame(&mut rng, p, p);
+        let s = [1e3, 1e2, 10.0, 1.0, 0.1, 1e-2, 1e-3, 1e-4];
+        let mut a = Mat::<f64>::zeros(n, p);
+        for i in 0..n {
+            for j in 0..p {
+                let mut acc = 0.0;
+                for k in 0..p {
+                    acc += u_cols[k][i] * s[k] * v_cols[k][j];
+                }
+                a[(i, j)] = acc;
+            }
+        }
+        // Confirm Cholesky-Gram rejects this condition number.
+        let mut gram = Mat::<f64>::zeros(p, p);
+        matmul(
+            gram.as_mut(),
+            Accum::Replace,
+            a.as_ref().transpose(),
+            a.as_ref(),
+            1.0,
+            Par::Seq,
+        );
+        assert!(
+            chol_lower_faer(gram.as_ref(), CHOL_GRAM_MIN_COND_RATIO).is_none(),
+            "Cholesky-Gram should hand off kappa=1e7 to QR fallback"
+        );
+        // `orthonormal_mat` succeeds via QR fallback with full orthogonality and reconstruction.
+        let om = orthonormal_mat(a.as_ref()).expect("QR fallback must succeed for kappa=1e7");
+        let mut qtq = Mat::<f64>::zeros(p, p);
+        matmul(
+            qtq.as_mut(),
+            Accum::Replace,
+            om.q.as_ref().transpose(),
+            om.q.as_ref(),
+            1.0,
+            Par::Seq,
+        );
+        for i in 0..p {
+            for j in 0..p {
+                let want = if i == j { 1.0 } else { 0.0 };
+                assert!(
+                    (qtq[(i, j)] - want).abs() < 1e-12,
+                    "Q^T Q[{i},{j}] = {}",
+                    qtq[(i, j)]
+                );
+            }
+        }
+        let mut qr = Mat::<f64>::zeros(n, p);
+        matmul(
+            qr.as_mut(),
+            Accum::Replace,
+            om.q.as_ref(),
+            om.r.as_ref(),
+            1.0,
+            Par::Seq,
+        );
+        let mut err_sq = 0.0;
+        let mut a_sq = 0.0;
+        for j in 0..p {
+            for i in 0..n {
+                err_sq += (qr[(i, j)] - a[(i, j)]).powi(2);
+                a_sq += a[(i, j)].powi(2);
+            }
+        }
+        assert!(
+            (err_sq / a_sq).sqrt() < 1e-12,
+            "QR reconstruction rel err = {}",
+            (err_sq / a_sq).sqrt()
+        );
+
+        // Strictly collinear / rank-deficient column must return `None` cleanly (no NaN/panic).
+        let mut rank_def = a;
+        for i in 0..n {
+            rank_def[(i, p - 1)] = 0.5 * rank_def[(i, 0)] - 0.3 * rank_def[(i, 1)];
+        }
+        assert!(orthonormal_mat(rank_def.as_ref()).is_none());
+    }
+
+    #[test]
+    fn ill_conditioned_and_collinear_draws_in_fit_behave_cleanly() {
+        // 1. Strictly collinear coordinate in draws -> cleanly rejected, zero NaNs/panics.
+        let d = 8;
+        let mut collinear = chains(3001, d, 120, |rng| neal(rng, &[d - 1]));
+        for (ps, gs) in &mut collinear {
+            for (p, g) in ps.iter_mut().zip(gs.iter_mut()) {
+                p[d - 1] = p[0];
+                g[d - 1] = g[0];
+            }
+        }
+        assert!(
+            fit(&collinear).is_empty(),
+            "collinear draws must be cleanly rejected"
+        );
+
+        // 2. Strongly ill-conditioned funnel (scales spanning 1e-5..1e5 -> kappa = 1e10).
+        let d2 = 6;
+        let mut rng = Substream::new(3002, PhaseDomain::Pilot, 0, 0);
+        let q = frame(&mut rng, d2, d2);
+        let s: Vec<f64> = (0..d2)
+            .map(|j| 10f64.powf(10.0 * j as f64 / (d2 - 1) as f64 - 5.0))
+            .collect();
+        let ill_data: Vec<Chain> = (0..4)
+            .map(|_| {
+                (0..180)
+                    .map(|_| {
+                        let (x, g) = neal(&mut rng, &[d2 - 1]);
+                        let (mut z, mut gz) = (vec![0.0; d2], vec![0.0; d2]);
+                        for j in 0..d2 {
+                            axpy(&mut z, s[j] * x[j], &q[j]);
+                            axpy(&mut gz, g[j] / s[j], &q[j]);
+                        }
+                        (z, gz)
+                    })
+                    .unzip()
+            })
+            .collect();
+        let found = fit(&ill_data);
+        assert!(
+            !found.is_empty(),
+            "ill-conditioned rotated funnel should still be recovered via QR fallback"
+        );
+        assert_eq!(found[0].n_children(), d2 - 1);
+    }
+
+    #[test]
+    fn uniform_subsample_preserves_three_fold_disjointness() {
+        // Construct tagged draws where coordinate 0 encodes the chronological index inside each
+        // chain, verify capping preserves strict `train < select < gate` ordering per chain.
+        let d = 2;
+        let n_chains = 16;
+        let len = 240;
+        let cut1 = len / 2;
+        let cut2 = cut1 + (len - cut1) / 2;
+        let (mut train, mut select, mut gate) = (Draws::new(d), Draws::new(d), Draws::new(d));
+        for c in 0..n_chains {
+            for i in 0..len {
+                let x = [i as f64, c as f64];
+                let s = [1.0, 1.0];
+                if i < cut1 {
+                    train.push(&x, &s);
+                } else if i < cut2 {
+                    select.push(&x, &s);
+                } else {
+                    gate.push(&x, &s);
+                }
+            }
+        }
+        train.subsample_uniform_in_place(MAX_FIT_TRAIN_DRAWS);
+        select.subsample_uniform_in_place(MAX_FIT_HOLDOUT_DRAWS);
+        gate.subsample_uniform_in_place(MAX_FIT_HOLDOUT_DRAWS);
+        assert_eq!(train.n, MAX_FIT_TRAIN_DRAWS);
+        assert_eq!(select.n, MAX_FIT_HOLDOUT_DRAWS);
+        assert_eq!(gate.n, MAX_FIT_HOLDOUT_DRAWS);
+        for row in train.x.chunks_exact(d) {
+            assert!((row[0] as usize) < cut1);
+        }
+        for row in select.x.chunks_exact(d) {
+            let idx = row[0] as usize;
+            assert!(idx >= cut1 && idx < cut2);
+        }
+        for row in gate.x.chunks_exact(d) {
+            let idx = row[0] as usize;
+            assert!(idx >= cut2 && idx < len);
+        }
+    }
+
+    #[test]
+    fn step_from_state_matches_reference_gram_schmidt() {
+        // Verify BLAS-3 `step_from_state` matches the explicit Gram-Schmidt `Pairs::step` formula
+        // to < 1e-9 relative error on a rotated 12D funnel.
+        let d = 12;
+        let data = chains(42, d, 120, |rng| neal(rng, &[d - 1]));
+        let mut train = Draws::new(d);
+        for (ps, gs) in &data {
+            for (p, g) in ps.iter().zip(gs).take(60) {
+                train.push(p, g);
+            }
+        }
+        let (origin, units) = train.location_and_units().unwrap();
+        let cols = train.columns(&origin, &units);
+        let ctx = PairsContext::new(&cols).unwrap();
+        let phi: Vec<f64> = (0..cols.n).map(|i| 0.3 * cols.x[0][i]).collect();
+        let state = ctx.eval_top(&phi).unwrap();
+        let fast_step = ctx.step_from_state(&state).unwrap();
+
+        // Reference step via explicit Gram-Schmidt on `[Q_left_perp, Q_right_perp, m - l]`.
+        let (q_left, q_right) = match &state.sides {
+            WeightedSides::Chol { a, l_a, b, l_b } => {
+                let mut qt_l = a.transpose().to_owned();
+                solve_lower_triangular_in_place(l_a.as_ref(), qt_l.as_mut(), Par::Seq);
+                let mut qt_r = b.transpose().to_owned();
+                solve_lower_triangular_in_place(l_b.as_ref(), qt_r.as_mut(), Par::Seq);
+                (mat_to_cols(qt_l.transpose()), mat_to_cols(qt_r.transpose()))
+            }
+            WeightedSides::Qr { left, right } => {
+                (mat_to_cols(left.q.as_ref()), mat_to_cols(right.q.as_ref()))
+            }
+        };
+        let [l, m] = &state.first;
+        let change: Vec<f64> = l.iter().zip(m).map(|(a, b)| b - a).collect();
+        let residual: Vec<f64> = l.iter().zip(m).map(|(a, b)| a + b).collect();
+        let mut spanned = Vec::new();
+        for (side, own) in [(&q_left, l), (&q_right, m)] {
+            for col in side {
+                let mut v = col.clone();
+                axpy(&mut v, -dot(col, own), own);
+                spanned.push(v);
+            }
+        }
+        spanned.push(change.clone());
+        let mut basis: Vec<Vec<f64>> = Vec::new();
+        for mut v in spanned {
+            if orthonormalize(&mut v, &basis) {
+                basis.push(v);
+            }
+        }
+        let jac: Vec<Vec<f64>> = cols
+            .x
+            .iter()
+            .map(|xj| {
+                let mut c: Vec<f64> = xj.iter().zip(&change).map(|(a, b)| a * b).collect();
+                for b in &basis {
+                    let along = dot(&c, b);
+                    axpy(&mut c, -along, b);
+                }
+                c
+            })
+            .collect();
+        let p = cols.x.len();
+        let mut gram: Vec<f64> = (0..p * p).map(|k| dot(&jac[k / p], &jac[k % p])).collect();
+        let mut ref_step: Vec<f64> = jac.iter().map(|c| -dot(c, &residual)).collect();
+        linalg::cholesky(&mut gram, p).unwrap();
+        linalg::chol_solve_in_place(&gram, p, &mut ref_step);
+        let max_diff = fast_step
+            .iter()
+            .zip(&ref_step)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f64, f64::max);
+        let ref_norm = dot(&ref_step, &ref_step).sqrt();
+        assert!(
+            max_diff < 1e-8 * (1.0 + ref_norm),
+            "step mismatch: {max_diff:.3e} vs {ref_norm:.3e}"
+        );
     }
 }
