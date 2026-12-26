@@ -159,8 +159,10 @@ jobs:
         with:
           shared-key: "test-opt1-vnext-int"
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Test numenomics-vnext integration and doc tests
-        run: cargo test --locked --config 'profile.test.package."*".opt-level=2' -p numenomics-vnext --tests --doc
+      - name: Test numenomics-vnext integration tests
+        run: cargo test --locked --config 'profile.test.package."*".opt-level=2' -p numenomics-vnext --tests
+      - name: Test numenomics-vnext doc tests
+        run: cargo test --locked --config 'profile.test.package."*".opt-level=2' -p numenomics-vnext --doc
 
   test-algo:
     name: Test (numenomics-algo)
