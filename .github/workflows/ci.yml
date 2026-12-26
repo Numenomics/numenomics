@@ -70,6 +70,8 @@ jobs:
           components: clippy, rustfmt
       - name: rustfmt
         run: cargo fmt --all -- --check
+      - name: One implementation per maths routine
+        run: python3 .github/scripts/math_routines.py
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -269,6 +271,8 @@ jobs:
         env:
           MIRIFLAGS: "-Zmiri-deterministic-floats"
         run: cargo miri test --locked -p numenomics-core --test core_tests -- philox
+      - name: Miri (special functions, order statistics, Cholesky)
+        run: cargo miri test --locked -p numenomics-core --test special_contracts --test order_and_cholesky
       - name: Miri (SoA & lock-free ScratchSlotPool, Stacked Borrows)
         run: cargo miri test --locked -p numenomics-gpu --test miri_vnext_soa
       - name: Miri (lock-free ScratchSlotPool, Tree Borrows)

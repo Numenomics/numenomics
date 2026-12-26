@@ -24,11 +24,11 @@ use numenomics_diag::psis::{TiedWeightsPolicy, compute_hz_psis};
 use numenomics_sbi::{ExternalProposalAdapter, ProposalContext, SplitConformalCalibrator};
 
 use crate::error::VNextError;
-use crate::num::logsumexp;
 use crate::sampling;
 use crate::target::Target;
 use crate::tce::proposal::{GaussianProposal, Proposal, StudentTProposal};
 use crate::tce::{TceConfig, TceOutput, run_tce};
+use numenomics_core::special::log_sum_exp;
 
 /// Defensive mixture proposal `q_def(theta) = (1 - lambda) q_phi(theta | y) + lambda t_nu(theta)`
 /// bridging any [`ExternalProposalAdapter`] (BayesFlow, TailFlow-SBI, etc.) to [`Proposal`].
@@ -333,7 +333,7 @@ impl<A: ExternalProposalAdapter + Send + Sync> Proposal for DefensiveSbiProposal
         }
         let t0 = self.log_one_minus_lambda + raw;
         let t1 = self.log_lambda + self.tail.log_prob(x);
-        logsumexp(&[t0, t1])
+        log_sum_exp(&[t0, t1])
     }
 
     fn log_prob_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
@@ -347,7 +347,7 @@ impl<A: ExternalProposalAdapter + Send + Sync> Proposal for DefensiveSbiProposal
         }
         let t0 = self.log_one_minus_lambda + raw;
         let t1 = self.log_lambda + self.tail.log_prob_grad(x, &mut g1);
-        let lse = logsumexp(&[t0, t1]);
+        let lse = log_sum_exp(&[t0, t1]);
         if !lse.is_finite() {
             grad[..d].fill(0.0);
             return f64::NEG_INFINITY;
@@ -528,8 +528,8 @@ pub fn diagnose_sbi_weights(
 mod tests {
     use super::*;
     use crate::laws::{HardwareProfile, RequestedTier, UserContract};
-    use crate::num::HALF_LN_2PI;
     use crate::target::FnTarget;
+    use numenomics_core::special::HALF_LN_2PI;
     use numenomics_sbi::SbiError;
 
     /// A misspecified, overconfident amortized neural posterior `N(mu_hat, sigma_hat^2 I)`

@@ -10,9 +10,9 @@ use std::sync::Arc;
 
 use common::hardware;
 use numenomics_core::oracle::NormalizationProvenance;
+use numenomics_core::special::{HALF_LN_2PI, log_sum_exp};
 use numenomics_vnext::UserContract;
 use numenomics_vnext::laws::RequestedTier;
-use numenomics_vnext::num::{HALF_LN_2PI, logsumexp};
 use numenomics_vnext::target::{FnTarget, Target};
 use numenomics_vnext::tce::pathfinder::{
     MultipathReference, PathfinderConfig, basin_identity_threshold, discovery_launch_cap,
@@ -38,10 +38,10 @@ fn gauss_mixture(comps: Vec<(f64, Vec<f64>, f64)>) -> impl Target {
     let parts_v = parts.clone();
     FnTarget::new(
         d,
-        move |x: &[f64]| logsumexp(&parts_v(x).iter().map(|p| p.0).collect::<Vec<_>>()),
+        move |x: &[f64]| log_sum_exp(&parts_v(x).iter().map(|p| p.0).collect::<Vec<_>>()),
         move |x: &[f64], gr: &mut [f64]| {
             let ps = parts(x);
-            let l = logsumexp(&ps.iter().map(|p| p.0).collect::<Vec<_>>());
+            let l = log_sum_exp(&ps.iter().map(|p| p.0).collect::<Vec<_>>());
             gr.fill(0.0);
             for (lp, g) in &ps {
                 let r = (lp - l).exp();
@@ -72,7 +72,7 @@ fn label_switching() -> impl Target {
         for y in &ys {
             let a = -0.5 * (y - x[0]).powi(2);
             let b = -0.5 * (y - x[1]).powi(2);
-            let l = logsumexp(&[a, b]);
+            let l = log_sum_exp(&[a, b]);
             lp += l + 0.5_f64.ln() - HALF_LN_2PI;
             g[0] += (a - l).exp() * (y - x[0]);
             g[1] += (b - l).exp() * (y - x[1]);

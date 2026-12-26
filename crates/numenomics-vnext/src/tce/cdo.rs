@@ -21,7 +21,7 @@
 use numenomics_core::rng::{PhaseDomain, Substream};
 
 use crate::error::VNextError;
-use crate::num::{logsumexp, van_der_corput};
+use crate::num::van_der_corput;
 use crate::par::par_map;
 use crate::sampling::{self, StreamTag};
 use crate::target::{Conditioned, Counted, DiscreteKind, EvalCounter, MixedTarget};
@@ -29,6 +29,7 @@ use crate::tce::hmc::{
     DualAveraging, HMC_OPTIMAL_ACCEPT, Metric, Point, QUARTER_PERIOD, TargetPotential,
     hmc_transition,
 };
+use numenomics_core::special::log_sum_exp;
 
 /// CDO-Kinetic configuration.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -224,7 +225,7 @@ fn categorical_step(
                 target.log_density_mixed(&ch.x, &kp)
             })
             .collect();
-        let lz = logsumexp(&lw);
+        let lz = log_sum_exp(&lw);
         if !lz.is_finite() {
             continue;
         }

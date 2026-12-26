@@ -32,6 +32,9 @@ use numenomics_core::result::{
     ChainDiagnostics, ChainDrawsArchive, InferenceResult, ResultPayload,
 };
 use numenomics_core::rng::{PhaseDomain, Philox4x32, Substream};
+use numenomics_core::simd;
+use numenomics_core::special::log_add_exp;
+use numenomics_core::stats;
 use numenomics_diag::ess::bulk_tail_ess;
 use numenomics_diag::rhat::rank_split_rhat;
 #[cfg(feature = "parallel")]
@@ -40,8 +43,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::math::make_provenance;
 use crate::nuts::{
-    LowRankDiagMetric, PairedMetricAdapter, all_finite, dot_slice, metric_scale_ratio,
-    norm_sq_slice,
+    LowRankDiagMetric, PairedMetricAdapter, all_finite, metric_scale_ratio, norm_sq_slice,
 };
 
 /// Energy-error threshold above which a finite-evaluation transition is flagged divergent.
@@ -215,20 +217,6 @@ impl MamsWorkspace {
     }
 }
 
-/// Numerically stable `ln(exp(a) + exp(b))`.
-#[inline]
-#[must_use]
-fn log_add_exp(a: f64, b: f64) -> f64 {
-    if a == f64::NEG_INFINITY {
-        return b;
-    }
-    if b == f64::NEG_INFINITY {
-        return a;
-    }
-    let m = a.max(b);
-    m + (-(a - b).abs()).exp().ln_1p()
-}
-
 /// Euclidean L2 norm of a slice.
 #[inline]
 #[must_use]
@@ -293,7 +281,7 @@ fn partial_spherical_refresh_signed(
         // Pass 1: fill xi ~ N(0, I) via tight fill_normal_f64 (so LLVM pairs Box-Muller draws),
         // then compute proj = <xi, u> with 8-way SIMD dot_slice.
         rng.fill_normal_f64(xi);
-        let proj = dot_slice(xi, u);
+        let proj = simd::dot(xi, u);
 
         // Pass 2: orthogonalize xi_perp = xi - proj * u and compute ||xi_perp||^2.
         let perp_sq = if n < 16 {
@@ -459,7 +447,7 @@ fn isokinetic_kick_from_stats(
         for i in 0..dim {
             unit_force[i] = force[i] * inv_fn;
         }
-        let cos_angle = dot_slice(unit_force, u).clamp(-1.0, 1.0);
+        let cos_angle = simd::dot(unit_force, u).clamp(-1.0, 1.0);
         let log_denom = if delta <= 1.0 {
             let sinh_d = delta.sinh();
             let half_sinh = (0.5 * delta).sinh();
@@ -1100,35 +1088,14 @@ impl DualAveraging {
     }
 }
 
-/// Linearly interpolated quantile of a non-empty sorted slice (`p in [0, 1]`).
-#[allow(
-    clippy::cast_precision_loss,
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss
-)]
-fn sorted_quantile(sorted: &[f64], p: f64) -> f64 {
-    let n = sorted.len();
-    if n == 0 {
-        return f64::NAN;
-    }
-    if n == 1 {
-        return sorted[0];
-    }
-    let pos = p.clamp(0.0, 1.0) * ((n - 1) as f64);
-    let lo = pos.floor() as usize;
-    let hi = pos.ceil() as usize;
-    let frac = pos - (lo as f64);
-    sorted[lo] * (1.0 - frac) + sorted[hi] * frac
-}
-
 /// Compute `IQR(log ||force_x||_2)` from a slice of finite log-force norms.
 fn iqr_from_log_norms(log_norms: &mut [f64]) -> f64 {
     if log_norms.len() < 4 {
         return f64::INFINITY;
     }
     log_norms.sort_unstable_by(f64::total_cmp);
-    let q25 = sorted_quantile(log_norms, 0.25);
-    let q75 = sorted_quantile(log_norms, 0.75);
+    let q25 = stats::quantile_sorted(log_norms, 0.25);
+    let q75 = stats::quantile_sorted(log_norms, 0.75);
     if q25.is_finite() && q75.is_finite() {
         (q75 - q25).max(0.0)
     } else {
@@ -4107,7 +4074,7 @@ mod tests {
                 for (sign, expected) in [(1.0_f64, expected_pos), (-1.0_f64, expected_neg)] {
                     let mut u: Vec<f64> = e.iter().map(|&v| sign * v).collect();
                     for kick_idx in 0..2 {
-                        let dot_fu = dot_slice(force, &u);
+                        let dot_fu = simd::dot(force, &u);
                         let log_j = isokinetic_kick_from_stats(
                             &mut u,
                             force,
@@ -4138,7 +4105,7 @@ mod tests {
             u_near[1] = 5e-16;
             let force_sq = norm_sq_slice(&axis_force);
             let eps_big = (36.0 * d_minus_1) / force_sq.sqrt();
-            let dot_near = dot_slice(&axis_force, &u_near);
+            let dot_near = simd::dot(&axis_force, &u_near);
             let log_j_near = isokinetic_kick_from_stats(
                 &mut u_near,
                 &axis_force,

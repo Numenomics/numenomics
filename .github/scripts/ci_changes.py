@@ -36,6 +36,7 @@ ROOT_TRIGGER_FILES = frozenset(
         "rust-toolchain.toml",
         ".github/workflows/ci.yml",
         ".github/scripts/ci_changes.py",
+        ".github/scripts/math_routines.py",
     }
 )
 

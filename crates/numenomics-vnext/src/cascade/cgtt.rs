@@ -26,6 +26,7 @@ use std::cell::RefCell;
 use faer::{Accum, MatMut, MatRef, Par};
 use numenomics_core::oracle::NormalizationProvenance;
 use numenomics_core::simd;
+use numenomics_core::special::softplus_and_sigmoid;
 
 use crate::error::VNextError;
 use crate::target::Target;
@@ -135,27 +136,6 @@ fn clamp_score(x: f64) -> (f64, bool) {
         (-SCORE_CLAMP, false)
     } else {
         (x, true)
-    }
-}
-
-/// `ln(e^u + e^v)`, exact (`u + ln 2`) on ties.
-#[inline]
-pub fn logaddexp(u: f64, v: f64) -> f64 {
-    if u == v {
-        return u + LN_2;
-    }
-    let m = u.max(v);
-    m + (-(u - v).abs()).exp().ln_1p()
-}
-
-/// Logistic sigmoid, stable for both signs.
-#[inline]
-pub fn sigmoid(x: f64) -> f64 {
-    if x >= 0.0 {
-        1.0 / (1.0 + (-x).exp())
-    } else {
-        let e = x.exp();
-        e / (1.0 + e)
     }
 }
 
@@ -400,20 +380,9 @@ impl MultiDriverCgtt {
         let v_raw = c.gamma + simd::dot(&c.delta, a);
         let (u, du_live) = clamp_score(u_raw);
         let (v, dv_live) = clamp_score(v_raw);
-        // Compute `exp(-|v - u|)` once for both `logaddexp(u, v)` and `sigmoid(v - u)`.
-        let (ell, s) = if u == v {
-            (u + LN_2, 0.5)
-        } else {
-            let diff = v - u;
-            let e = (-diff.abs()).exp();
-            let ell = u.max(v) + e.ln_1p();
-            let s = if diff >= 0.0 {
-                1.0 / (1.0 + e)
-            } else {
-                e / (1.0 + e)
-            };
-            (ell, s)
-        };
+        // `ln(e^u + e^v) = u + softplus(v - u)`, with the gate as the derivative of the softplus.
+        let (gain, s) = softplus_and_sigmoid(v - u);
+        let ell = u + gain;
         let mean_shift = if self.has_mean_slopes {
             simd::dot(&self.mean_slopes[j * self.r..(j + 1) * self.r], a)
         } else {

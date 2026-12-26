@@ -24,11 +24,10 @@ use numenomics_core::result::{
     CertificateDiagnostics, InferenceResult, ResultPayload, RunProvenance,
 };
 use numenomics_core::rng::{PhaseDomain, RNG_SPEC_ID, Substream};
+use numenomics_core::special::log_sum_exp;
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-
-use crate::math::log_sum_exp;
 
 /// Configuration for CROWN-OS\* adaptive BSP certification and exact rejection sampling.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

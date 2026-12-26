@@ -17,8 +17,9 @@ use numenomics_sbi::{ExternalProposalAdapter, ProposalContext};
 
 use crate::error::VNextError;
 use crate::linalg;
-use crate::num::{HALF_LN_2PI, lgamma, logsumexp, normalize_log_weights, tv_from_chi2};
+use crate::num::{normalize_log_weights, tv_from_chi2};
 use crate::sampling;
+use numenomics_core::special::{HALF_LN_2PI, lgamma, log_sum_exp};
 
 /// A normalized, exactly samplable density with a log-density gradient.
 pub trait Proposal: Send + Sync {
@@ -142,7 +143,7 @@ impl GaussianProposal {
     pub fn from_cov(mean: Vec<f64>, cov: &[f64]) -> Result<Self, VNextError> {
         let d = mean.len();
         let mut l = cov.to_vec();
-        linalg::cholesky(&mut l, d)?;
+        numenomics_ir::linalg::cholesky_f64(&mut l, d)?;
         Ok(Self::from_chol(mean, l))
     }
 
@@ -424,7 +425,7 @@ impl MixtureProposal {
         }
         let new = normalized_log_weights(weights);
         let core = self.core_components();
-        let core_mass = |lw: &[f64]| logsumexp(&lw[core.clone()]);
+        let core_mass = |lw: &[f64]| log_sum_exp(&lw[core.clone()]);
         let (old_core, new_core) = (core_mass(&self.log_weights), core_mass(&new));
         let worst = core
             .clone()
@@ -478,7 +479,7 @@ impl Proposal for MixtureProposal {
         self.components[c].sample(rng)
     }
     fn log_prob(&self, x: &[f64]) -> f64 {
-        logsumexp(&self.log_joint(x))
+        log_sum_exp(&self.log_joint(x))
     }
     fn log_prob_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
         // Streaming responsibility-weighted gradient (online log-sum-exp): one component

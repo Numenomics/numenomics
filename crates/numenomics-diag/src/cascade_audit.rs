@@ -42,9 +42,11 @@
 
 use core::fmt;
 
-use numenomics_core::golden::lgamma_pos;
 use numenomics_core::result::TailIndexOutcome;
 use numenomics_core::rng::{PhaseDomain, Substream};
+use numenomics_core::simd;
+use numenomics_core::special::{lgamma, ln_gamma_q, log_sum_exp, normal_quantile};
+use numenomics_core::stats::median;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -226,31 +228,11 @@ pub enum AuditError {
 // Small dense linear algebra (row-major, no external BLAS)
 // ---------------------------------------------------------------------------
 
-/// Lower Cholesky `A = L L^T` of a symmetric positive-definite row-major `d x d` matrix.
-fn cholesky(a: &[f64], d: usize) -> Option<Vec<f64>> {
-    let mut l = vec![0.0; d * d];
-    for i in 0..d {
-        for j in 0..=i {
-            let mut s = a[i * d + j];
-            for k in 0..j {
-                s -= l[i * d + k] * l[j * d + k];
-            }
-            if i == j {
-                if !(s > 0.0) || !s.is_finite() {
-                    return None;
-                }
-                l[i * d + i] = s.sqrt();
-            } else {
-                l[i * d + j] = s / l[j * d + j];
-            }
-        }
-    }
-    Some(l)
-}
-
-/// Cholesky with geometric diagonal jitter (relative to the mean diagonal).
+/// Lower Cholesky factor of a symmetric row-major `d x d` matrix, with geometric diagonal jitter
+/// (relative to the mean diagonal) if it is not positive definite.
 fn cholesky_jittered(a: &[f64], d: usize) -> Vec<f64> {
-    if let Some(l) = cholesky(a, d) {
+    let mut l = a.to_vec();
+    if simd::cholesky_in_place(&mut l, d).is_ok() {
         return l;
     }
     let scale = ((0..d).map(|i| a[i * d + i].abs()).sum::<f64>() / d.max(1) as f64).max(1e-300);
@@ -260,8 +242,8 @@ fn cholesky_jittered(a: &[f64], d: usize) -> Vec<f64> {
         for i in 0..d {
             m[i * d + i] += jitter;
         }
-        if let Some(l) = cholesky(&m, d) {
-            return l;
+        if simd::cholesky_in_place(&mut m, d).is_ok() {
+            return m;
         }
         jitter *= 10.0;
         if !jitter.is_finite() {
@@ -272,39 +254,6 @@ fn cholesky_jittered(a: &[f64], d: usize) -> Vec<f64> {
             }
             return eye;
         }
-    }
-}
-
-/// Solve `L y = b` in place (forward substitution).
-fn solve_lower(l: &[f64], d: usize, b: &mut [f64]) {
-    for i in 0..d {
-        let mut s = b[i];
-        for k in 0..i {
-            s -= l[i * d + k] * b[k];
-        }
-        b[i] = s / l[i * d + i];
-    }
-}
-
-/// Solve `L^T x = y` in place (backward substitution).
-fn solve_upper_t(l: &[f64], d: usize, b: &mut [f64]) {
-    for i in (0..d).rev() {
-        let mut s = b[i];
-        for k in (i + 1)..d {
-            s -= l[k * d + i] * b[k];
-        }
-        b[i] = s / l[i * d + i];
-    }
-}
-
-/// `y = L x` for lower-triangular `L`.
-fn lower_mul(l: &[f64], d: usize, x: &[f64], out: &mut [f64]) {
-    for i in 0..d {
-        let mut s = 0.0;
-        for k in 0..=i {
-            s += l[i * d + k] * x[k];
-        }
-        out[i] = s;
     }
 }
 
@@ -319,82 +268,9 @@ fn lower_t_mul(l: &[f64], d: usize, x: &[f64], out: &mut [f64]) {
     }
 }
 
-fn log_sum_exp(xs: &[f64]) -> f64 {
-    let m = xs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    if !m.is_finite() {
-        return m;
-    }
-    m + xs.iter().map(|&x| (x - m).exp()).sum::<f64>().ln()
-}
-
-fn median_in_place(v: &mut [f64]) -> f64 {
-    let n = v.len();
-    if n == 0 {
-        return f64::NAN;
-    }
-    let mid = n / 2;
-    let (lower, &mut hi, _) = v.select_nth_unstable_by(mid, f64::total_cmp);
-    if n % 2 == 1 {
-        hi
-    } else {
-        let lo = lower.iter().copied().max_by(f64::total_cmp).unwrap_or(hi);
-        f64::midpoint(lo, hi)
-    }
-}
-
 // ---------------------------------------------------------------------------
-// Special functions
+// Sampling
 // ---------------------------------------------------------------------------
-
-/// `log Q(a, x)` — log of the regularized upper incomplete gamma function.
-fn ln_gamma_q(a: f64, x: f64) -> f64 {
-    if x <= 0.0 {
-        return 0.0;
-    }
-    let ln_pref = -x + a * x.ln() - lgamma_pos(a);
-    if x < a + 1.0 {
-        // Series for P(a, x).
-        let mut sum = 1.0 / a;
-        let mut term = sum;
-        let mut ap = a;
-        for _ in 0..100_000 {
-            ap += 1.0;
-            term *= x / ap;
-            sum += term;
-            if term.abs() < sum.abs() * 1e-17 {
-                break;
-            }
-        }
-        let p = (ln_pref + sum.ln()).exp();
-        (-p.min(1.0)).ln_1p()
-    } else {
-        // Modified Lentz continued fraction for Q(a, x).
-        const TINY: f64 = 1e-300;
-        let mut b = x + 1.0 - a;
-        let mut c = 1.0 / TINY;
-        let mut dd = 1.0 / b;
-        let mut h = dd;
-        for i in 1..100_000 {
-            let an = -f64::from(i) * (f64::from(i) - a);
-            b += 2.0;
-            dd = an * dd + b;
-            if dd.abs() < TINY {
-                dd = TINY;
-            }
-            c = b + an / c;
-            if c.abs() < TINY {
-                c = TINY;
-            }
-            dd = 1.0 / dd;
-            let del = dd * c;
-            h *= del;
-            if (del - 1.0).abs() < 1e-16 {
-                break;
-            }
-        }
-        ln_pref + h.ln()
-    }
-}
 
 /// Marsaglia–Tsang `Gamma(shape, 1)` sampler (shape boost for `shape < 1`).
 fn sample_gamma(shape: f64, rng: &mut Substream) -> f64 {
@@ -509,7 +385,7 @@ impl Whitening {
         for j in 0..self.d {
             out[j] = x[j] - self.mean[j];
         }
-        solve_lower(&self.chol, self.d, out);
+        simd::solve_lower_in_place(&self.chol, self.d, out);
     }
 
     /// Whitened rows of a row-major matrix.
@@ -524,7 +400,7 @@ impl Whitening {
 
     /// Whitened displacement `L^{-1} dx` (no centring).
     fn delta_z(&self, dx: &mut [f64]) {
-        solve_lower(&self.chol, self.d, dx);
+        simd::solve_lower_in_place(&self.chol, self.d, dx);
     }
 
     /// Score in whitened coordinates: `s_z = L^T grad_x`.
@@ -597,7 +473,7 @@ pub fn near_duplicates(z: &[f64], n: usize, d: usize) -> f64 {
     }
     let mut evidence = 0.0;
     if distinct.len() >= 10 {
-        let r0 = median_in_place(&mut distinct);
+        let r0 = median(&mut distinct).unwrap_or(f64::NAN);
         let c0 = distinct.iter().filter(|&&r| r <= r0).count() as f64;
         let eps = 0.01 * r0;
         let lam = (c0 * 0.01_f64.powi(d as i32)).max(1e-12);
@@ -693,7 +569,7 @@ fn pearson_z(stat: f64, boot: &[f64]) -> f64 {
     }
     let lsf = ln_gamma_q(0.5 * nu, 0.5 * q);
     if lsf > -700.0 {
-        -crate::ndtri(lsf.exp())
+        -normal_quantile(lsf.exp())
     } else {
         (-2.0 * lsf).sqrt()
     }
@@ -1058,7 +934,7 @@ fn ascend(
                 *vk = 0.999 * *vk + 0.001 * gz[k] * gz[k];
                 stepz[k] = 0.1 * (*mk / b1) / ((*vk / b2).sqrt() + 1e-12);
             }
-            lower_mul(&wh.chol, d, &stepz, &mut stepx);
+            simd::lower_tri_matvec(&wh.chol, d, &stepz, &mut stepx);
             for k in 0..d {
                 xp[k] += stepx[k];
             }
@@ -1261,7 +1137,7 @@ fn basin_mass_with_adapter(
         for v in &mut u {
             *v *= r / nrm;
         }
-        lower_mul(&wh.chol, d, &u, &mut ux);
+        simd::lower_tri_matvec(&wh.chol, d, &u, &mut ux);
         let row = &mut starts[(n_sub + q) * d..(n_sub + q + 1) * d];
         for j in 0..d {
             row[j] = wh.mean[j] + ux[j];
@@ -1337,8 +1213,8 @@ fn basin_mass_with_adapter(
     let log_norm: Vec<f64> = chols
         .iter()
         .map(|l| {
-            lgamma_pos(f64::midpoint(df, d as f64))
-                - lgamma_pos(0.5 * df)
+            lgamma(f64::midpoint(df, d as f64))
+                - lgamma(0.5 * df)
                 - 0.5 * d as f64 * (df * core::f64::consts::PI).ln()
                 - (0..d).map(|i| l[i * d + i].ln()).sum::<f64>()
         })
@@ -1360,7 +1236,7 @@ fn basin_mass_with_adapter(
             for v in &mut zz {
                 *v *= inv;
             }
-            lower_mul(&chols[k], d, &zz, &mut buf);
+            simd::lower_tri_matvec(&chols[k], d, &zz, &mut buf);
             let y = &mut ys[p * d..(p + 1) * d];
             for j in 0..d {
                 y[j] = centres[k * d + j] + buf[j];
@@ -1369,7 +1245,7 @@ fn basin_mass_with_adapter(
                 for j in 0..d {
                     buf[j] = y[j] - centres[q * d + j];
                 }
-                solve_lower(&chols[q], d, &mut buf);
+                simd::solve_lower_in_place(&chols[q], d, &mut buf);
                 let qq: f64 = buf.iter().map(|v| v * v).sum();
                 log_qk[q] = log_norm[q] - f64::midpoint(df, d as f64) * (qq / df).ln_1p();
             }
@@ -1564,12 +1440,13 @@ fn standardizer(rows: &[[f64; N_PROBES]]) -> ([f64; N_PROBES], [f64; N_PROBES]) 
     let mut col = Vec::with_capacity(rows.len());
     for p in 0..N_PROBES {
         col.clear();
-        col.extend(rows.iter().map(|r| r[p]));
-        med[p] = median_in_place(&mut col);
+        // A probe that failed on some rows is standardized by the others.
+        col.extend(rows.iter().map(|r| r[p]).filter(|x| !x.is_nan()));
+        med[p] = median(&mut col).unwrap_or(f64::NAN);
         for v in &mut col {
             *v = (*v - med[p]).abs();
         }
-        let mad = 1.4826 * median_in_place(&mut col);
+        let mad = 1.4826 * median(&mut col).unwrap_or(f64::NAN);
         spread[p] = mad.max(PROBE_FLOORS[p]);
     }
     (med, spread)
@@ -1706,8 +1583,8 @@ fn fit_cv_coefficients(
         for a in 0..d {
             col[a] = s_st[a * d + j];
         }
-        solve_lower(&l, d, &mut col);
-        solve_upper_t(&l, d, &mut col);
+        simd::solve_lower_in_place(&l, d, &mut col);
+        simd::solve_upper_t_in_place(&l, d, &mut col);
         for a in 0..d {
             beta[a * d + j] = col[a];
         }
@@ -1919,17 +1796,6 @@ mod tests {
     }
 
     #[test]
-    fn special_functions_match_references() {
-        // chi2.sf(3.0, 2) = exp(-1.5)
-        assert!((ln_gamma_q(1.0, 1.5) - (-1.5)).abs() < 1e-12);
-        // chi2.sf(10, 4) = exp(-5) (1 + 5)
-        let want = (-5.0_f64).exp() * 6.0;
-        assert!((ln_gamma_q(2.0, 5.0).exp() - want).abs() < 1e-14);
-        // chi2.sf(1, 3) ~= 0.8012519569012008
-        assert!((ln_gamma_q(1.5, 0.5).exp() - 0.801_251_956_901_200_8).abs() < 1e-12);
-    }
-
-    #[test]
     fn clean_gaussian_draws_have_low_probes_and_pass() {
         let cal = calibration();
         assert!(cal.threshold >= 3.0 && cal.threshold.is_finite());
@@ -2069,13 +1935,13 @@ mod tests {
             for i in 0..n {
                 r.fill_normal_f64(&mut e);
                 let mut lx = vec![0.0; d];
-                lower_mul(&l, d, &e, &mut lx);
+                simd::lower_tri_matvec(&l, d, &e, &mut lx);
                 for j in 0..d {
                     x[i * d + j] = mu[j] + lx[j];
                 }
                 // s = -(L L^T)^{-1} (x - mu) = -L^{-T} e
                 let mut t = e.clone();
-                solve_upper_t(&l, d, &mut t);
+                simd::solve_upper_t_in_place(&l, d, &mut t);
                 for j in 0..d {
                     s[i * d + j] = -t[j];
                 }

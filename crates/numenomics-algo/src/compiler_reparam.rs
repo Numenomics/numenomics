@@ -47,13 +47,15 @@ use numenomics_core::result::{
     ChainDiagnostics, ChainDrawsArchive, InferenceResult, ResultPayload,
 };
 use numenomics_core::rng::{PhaseDomain, Substream};
+use numenomics_core::simd::dot;
+use numenomics_core::special::{HALF_LN_2PI, log_add_exp};
 use numenomics_diag::ess::bulk_tail_ess;
 use numenomics_diag::rhat::rank_split_rhat;
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::math::{HALF_LN_2PI, dot, log_add_exp, make_provenance};
+use crate::math::make_provenance;
 use crate::nuts::{NutsChainOutput, NutsConfig, run_nuts_chain};
 
 // ---------------------------------------------------------------------------

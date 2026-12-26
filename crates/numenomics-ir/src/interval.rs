@@ -16,8 +16,8 @@ use serde::{Deserialize, Serialize};
 use crate::error::{IrError, IrResult};
 use crate::graph::OpaqueDensity;
 use crate::scalar::{BivariateDerivs, Jet2, Real};
-use crate::special;
 use crate::wiener;
+use numenomics_core::special;
 
 /// ULP slack applied outward to platform `exp`, `ln`, `ln_1p`, `exp_m1`, `sin`, `cos`.
 pub const TRANSCENDENTAL_ULPS: u32 = 8;
@@ -797,7 +797,7 @@ mod tests {
         let e = Interval::logsumexp(&[a, b]);
         for x in [-1.0, 0.0, 0.5] {
             for y in [2.0, 2.1, 2.25] {
-                assert!(e.contains(special::logsumexp(&[x, y])));
+                assert!(e.contains(special::log_sum_exp(&[x, y])));
             }
         }
     }

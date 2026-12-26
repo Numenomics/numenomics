@@ -1,61 +1,20 @@
 //! Probability tails, cubature and small dense solves shared by the process models.
-use super::{PhaseDomain, Result, Substream, bank::dot, finite, nn, numerical, size};
+use super::{PhaseDomain, Result, Substream, finite, numerical, size};
 use faer::{Mat, Side};
+use numenomics_core::simd::dot;
+use numenomics_core::special::{beta_inc, normal_cdf};
 
-// Modified Lentz recurrence for the incomplete-beta continued fraction.
-fn beta_fraction(a: f64, b: f64, x: f64) -> f64 {
-    fn safe(x: f64) -> f64 {
-        if x.abs() < 1e-300 {
-            1e-300_f64.copysign(x)
-        } else {
-            x
-        }
-    }
-    let mut c = 1.;
-    let mut d = 1. / safe(1. - (a + b) * x / (a + 1.));
-    let mut h = d;
-    for k in 1..=256 {
-        let m = f64::from(k);
-        let t = a + 2. * m;
-        let mut delta = 1.;
-        for coefficient in [
-            m * (b - m) * x / ((t - 1.) * t),
-            -(a + m) * (a + b + m) * x / (t * (t + 1.)),
-        ] {
-            d = 1. / safe(1. + coefficient * d);
-            c = safe(1. + coefficient / c);
-            delta = d * c;
-            h *= delta;
-        }
-        if (delta - 1.).abs() <= 4. * f64::EPSILON {
-            break;
-        }
-    }
-    h
-}
-
-/// Evaluate only the smaller tail, including near a knot far from the origin.
+/// `P(X >= |x|)` for a standard normal `X`, or a Student `X` with `df` degrees of freedom.
 pub(super) fn tail(x: f64, df: Option<f64>) -> f64 {
     let Some(nu) = df else {
-        return 0.5 * libm::erfc(x.abs() * std::f64::consts::FRAC_1_SQRT_2);
+        return normal_cdf(-x.abs());
     };
-    if x == 0. {
-        return 0.5;
-    }
-    let a = 0.5 * nu;
     let u = x * x / nu;
     if u.is_infinite() {
         return 0.;
     }
-    let log_prefactor = nn::ln_gamma(a + 0.5) - nn::ln_gamma(a) - nn::ln_gamma(0.5) + 0.5 * u.ln()
-        - (a + 0.5) * u.ln_1p();
     let z = 1. / (1. + u);
-    let beta = if z < (a + 1.) / (a + 2.5) {
-        log_prefactor.exp() * beta_fraction(a, 0.5, z) / a
-    } else {
-        1. - 2. * log_prefactor.exp() * beta_fraction(0.5, a, u * z)
-    };
-    0.5 * beta
+    0.5 * beta_inc(0.5 * nu, 0.5, z, u * z)
 }
 
 /// Thin QR of a fixed dense normal matrix. Columns are orthonormal, including

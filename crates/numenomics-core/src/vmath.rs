@@ -11,6 +11,8 @@
 // The helpers must inline into each `#[target_feature]` build, or they are not vectorized for it.
 #![allow(clippy::inline_always, clippy::many_single_char_names)]
 
+use crate::special::HALF_LN_2PI;
+
 /// `2^52 * 1.5`: adding it rounds a small `f64` to the nearest integer, held in the low bits.
 const ROUND_MAGIC: f64 = 6_755_399_441_055_744.0;
 const LN2_HI: f64 = 6.931_471_803_691_238e-1;
@@ -74,16 +76,13 @@ pub(crate) fn exp_one<const FMA: bool>(x: f64) -> f64 {
 
 /// `ln(1 + e)` for `e` in `[0, 1]`.
 #[inline(always)]
-fn ln_1p_unit<const FMA: bool>(e: f64) -> f64 {
+pub(crate) fn ln_1p_unit<const FMA: bool>(e: f64) -> f64 {
     // Reduce `1 + e` to `2^k (1 + f)` with `1 + f` in `[sqrt(1/2), sqrt(2)]`; `f` is exact.
     let upper = e > core::f64::consts::SQRT_2 - 1.0;
     let f = if upper { 0.5 * (e - 1.0) } else { e };
     let k = if upper { 1.0 } else { 0.0 };
     ln_reduced::<FMA>(k, f)
 }
-
-/// `0.5 * ln(2 pi)`.
-const HALF_LN_2PI: f64 = 0.918_938_533_204_672_8;
 
 /// `ln(1 - t)` for `t` in `[0, 0.5]`, exact down to subnormals without cancellation.
 #[inline(always)]
@@ -154,7 +153,7 @@ const ERF_SMALL_P: [f64; 8] = [
 
 /// Scaled complementary error function `erfcx(z) = exp(z^2) * erfc(z)` for `z >= 0`.
 #[inline(always)]
-fn erfcx_nonneg<const FMA: bool>(z: f64) -> f64 {
+pub(crate) fn erfcx_nonneg<const FMA: bool>(z: f64) -> f64 {
     if z < 4.0 {
         let z2 = z * z;
         let z4 = z2 * z2;
@@ -193,6 +192,14 @@ fn erfcx_nonneg<const FMA: bool>(z: f64) -> f64 {
     }
 }
 
+/// `z^2 = hi + lo` with exact `hi` and `lo` of relative error `EPSILON`, for `z` of moderate size:
+/// `hi` is the square of the leading 26 bits.
+#[inline(always)]
+pub(crate) fn split_square(z: f64) -> (f64, f64) {
+    let z_hi = f64::from_bits(z.to_bits() & !0x07FF_FFFF);
+    (z_hi * z_hi, (z - z_hi) * (z + z_hi))
+}
+
 /// `erfc(z) = exp(-z^2) * erfcx(z)` for `z >= 0`, accurate down into the subnormal tail
 /// (`26.6 < z < 27.3`) using exact squared-argument splitting and half-exponential factoring.
 #[inline(always)]
@@ -206,12 +213,8 @@ fn erfc_nonneg<const FMA: bool>(z: f64) -> f64 {
         let z2_lo = z.mul_add(z, -z2_hi);
         (exp_one::<true>(-0.5 * z2_hi), 1.0 - z2_lo)
     } else {
-        let z_hi = f64::from_bits(z.to_bits() & !0x07FF_FFFF);
-        let del = (z - z_hi) * (z + z_hi);
-        (
-            exp_one::<false>(-0.5 * (z_hi * z_hi)),
-            exp_one::<false>(-del),
-        )
+        let (hi, lo) = split_square(z);
+        (exp_one::<false>(-0.5 * hi), exp_one::<false>(-lo))
     };
     (half_exp * e * corr) * half_exp
 }
@@ -848,30 +851,6 @@ dispatch!(
     /// `deriv[i] = exp(-|x[i]|) / (1 + exp(-|x[i]|))^2`.
     sigmoid, sigmoid_loop, (x: &[f64], out: &mut [f64], deriv: &mut [f64])
 );
-
-/// Scalar `erfc(x)` using the fast branch-free minimax rational `erfcx` approximation
-/// (accurate to `< 1e-14` relative error across `(-inf, +inf)`).
-#[inline]
-#[must_use]
-pub fn erfc_scalar(x: f64) -> f64 {
-    erfc_one::<false>(x)
-}
-
-/// Scalar `erf(x)` using the fast minimax rational approximation
-/// (accurate to `< 1e-14` relative error across `(-inf, +inf)`).
-#[inline]
-#[must_use]
-pub fn erf_scalar(x: f64) -> f64 {
-    erf_one::<false>(x)
-}
-
-/// Scalar `ln Phi(x)` using the fast minimax rational `erfcx` approximation
-/// (accurate to `< 1e-14` relative error across the full domain including deep tails).
-#[inline]
-#[must_use]
-pub fn normal_lcdf_scalar(x: f64) -> f64 {
-    normal_lcdf_one::<false>(x)
-}
 
 dispatch!(
     /// `out[i] = erfc(x[i])`.

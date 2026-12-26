@@ -9,9 +9,8 @@ use numenomics_core::oracle::{
 };
 use numenomics_core::plan::{ExecutionDevice, InferencePlan};
 use numenomics_core::result::ResultPayload;
+use numenomics_core::special::HALF_LN_2PI;
 use numenomics_engine::{CascadeConfig, CascadeRoute, run_cascade_local, run_cascade_parallel};
-
-const HALF_LN_2PI: f64 = 0.918_938_533_204_672_7;
 
 #[derive(Clone, Debug)]
 struct SyncFunnelOracle;

@@ -20,9 +20,10 @@
 //! `N_p` in `s_p` and in the error estimate (Gronau et al. 2017; Frühwirth-Schnatter 2004).
 
 use crate::error::VNextError;
-use crate::num::{logsumexp, mean, variance};
+use crate::num::{mean, variance};
 use crate::tce::proposal::Proposal;
 use crate::tce::smc::IsRun;
+use numenomics_core::special::log_sum_exp;
 
 /// Convergence tolerance on `ln Z` between fixed-point iterates (the IRLS tolerance used
 /// across TCE; far below any Monte Carlo error).
@@ -109,7 +110,7 @@ pub fn bridge_log_evidence(
         )
     };
     // Start from the (unbiased) importance-sampling estimate of the proposal batch.
-    let mut log_z = logsumexp(proposal_log_ratios) - n_q.ln();
+    let mut log_z = log_sum_exp(proposal_log_ratios) - n_q.ln();
     if !log_z.is_finite() {
         return Err(no_overlap());
     }
@@ -169,12 +170,12 @@ pub fn bridge_log_evidence_from_batches(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::num::HALF_LN_2PI;
     use crate::sampling::{self, StreamTag};
     use crate::target::FnTarget;
     use crate::tce::proposal::GaussianProposal;
     use crate::tce::smc::depth1_is;
     use numenomics_core::rng::{PhaseDomain, Substream};
+    use numenomics_core::special::HALF_LN_2PI;
 
     const N: usize = 4_000;
 
@@ -257,7 +258,7 @@ mod tests {
         let lz = 0.4;
         let (w1, m1, s1, m2, s2): (f64, f64, f64, f64, f64) = (0.3, -2.0, 0.6, 1.5, 0.9);
         let log_p = move |x: f64| {
-            logsumexp(&[
+            log_sum_exp(&[
                 w1.ln() + log_normal(x, m1, s1),
                 (1.0 - w1).ln() + log_normal(x, m2, s2),
             ])

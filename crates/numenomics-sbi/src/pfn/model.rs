@@ -11,6 +11,8 @@ use super::{
 };
 use crate::SbiError;
 use nn::{AdamState, ResMlp, ResMlpBatchWorkspace, ResMlpGrads};
+use numenomics_core::simd::dot;
+use numenomics_core::special::{log_sum_exp, sigmoid};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -131,7 +133,7 @@ pub(super) fn log_softmax(row: &mut [f64]) -> Result<()> {
     for x in &mut *row {
         *x -= max;
     }
-    let norm = nn::log_sum_exp(row);
+    let norm = log_sum_exp(row);
     for x in &mut *row {
         *x = finite(*x - norm)?;
     }
@@ -321,7 +323,7 @@ impl<'a> Conditioned<'a> {
                     let logits = &mut emission.logits[idx * k..(idx + 1) * k];
                     baseline(&self.grid, location, sd, df, logits, needs_logits)?;
                     emission.scores[idx] = if self.grid.binary() {
-                        nn::sigmoid(location)
+                        sigmoid(location)
                     } else {
                         location
                     };
@@ -352,7 +354,7 @@ impl<'a> Conditioned<'a> {
         for (design, forecast) in self.process.designs.iter().zip(forecasts) {
             let end = first + design.states;
             let adjustment = adjustments.as_ref().map(|_| {
-                let gate = nn::log_sum_exp(&self.gate[first..end]) - design.log_weight;
+                let gate = log_sum_exp(&self.gate[first..end]) - design.log_weight;
                 let displacement = (0..m)
                     .map(|j| {
                         let shift = (first..end).map(|r| shifts[r * m + j]).sum::<f64>()
@@ -511,7 +513,7 @@ pub(super) fn baseline(
             row.copy_from_slice(&[0., location]);
             return log_softmax(row);
         }
-        row.copy_from_slice(&[nn::sigmoid(-location), nn::sigmoid(location)]);
+        row.copy_from_slice(&[sigmoid(-location), sigmoid(location)]);
     } else if sd == 0. {
         row.fill(0.);
         row[grid.grid_edges.partition_point(|&edge| edge <= location)] = 1.;
@@ -556,7 +558,7 @@ fn balanced(
     if let Some(strength) = rho {
         return balanced_coupling_table(counts, scores, strength);
     }
-    let center = bank::dot(gate, scores);
+    let center = dot(gate, scores);
     let target = finite(
         gate.iter()
             .zip(scores)
@@ -617,7 +619,7 @@ pub(super) fn loss_grad(
                 *score += head[(r * m + j) * k + cells[j]];
             }
         }
-        loss -= nn::log_sum_exp(&scores) * inv;
+        loss -= log_sum_exp(&scores) * inv;
         log_softmax(&mut scores)?;
         for (r, score) in scores.iter().enumerate() {
             let gamma = score.exp();

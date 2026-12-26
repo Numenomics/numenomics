@@ -1,13 +1,12 @@
 //! Constrained posterior quadrature. Nodes and importance weights are fixed
 //! at conditioning time, independently of future query sets and their order.
 use super::{
-    Context, ContinuousComponent, Query, Result, VisibleSpec,
-    bank::{dot, log_det},
-    check_values, dimension, finite, invalid, nn, numerics,
-    process::Link,
-    size,
+    Context, ContinuousComponent, Query, Result, VisibleSpec, bank::log_det, check_values,
+    dimension, finite, invalid, numerics, process::Link, size,
 };
 use faer::{Accum, Mat, Par};
+use numenomics_core::simd::dot;
+use numenomics_core::special::{HALF_LN_2PI, lgamma, log_sum_exp, sigmoid, softplus};
 use std::f64::consts::TAU;
 
 #[derive(Clone, Debug)]
@@ -34,7 +33,7 @@ fn quadrature(
     target: impl Fn(&[f64]) -> (f64, Node),
 ) -> Result<WeightedNodes> {
     let dim = map.len();
-    let volume = dim as f64 * nn::HALF_LN_2PI - 0.5 * log_det(lower) - ((2 * pairs) as f64).ln();
+    let volume = dim as f64 * HALF_LN_2PI - 0.5 * log_det(lower) - ((2 * pairs) as f64).ln();
     let mut nodes = Vec::with_capacity(2 * pairs);
     let mut rng = super::Substream::new(0x4c41_504c, super::PhaseDomain::Pilot, 0, 0);
     for _ in 0..pairs {
@@ -204,11 +203,11 @@ impl<'a> Ar<'a> {
             let m = s.prior_mean.get(i).copied().unwrap_or(0.0);
             prior_prec.push(p);
             prior_mean.push(m);
-            prior_const += nn::HALF_LN_2PI - 0.5 * p.ln();
+            prior_const += HALF_LN_2PI - 0.5 * p.ln();
         }
         let nig_const = if s.known_noise_sd.is_none() {
             let (a, b) = (s.nig_a0, s.nig_b0);
-            nn::ln_gamma(a) - a * b.ln() - 2f64.ln()
+            lgamma(a) - a * b.ln() - 2f64.ln()
         } else {
             0.0
         };
@@ -240,12 +239,12 @@ impl<'a> Ar<'a> {
         beta.extend_from_slice(&z[..self.rho_index]);
         if self.simplex {
             beta.push(0.0);
-            let norm = nn::log_sum_exp(&beta[1..]);
+            let norm = log_sum_exp(&beta[1..]);
             for b in &mut beta[1..] {
                 *b = (*b - norm).exp();
             }
         }
-        let rho = 0.2 + 0.65 * nn::sigmoid(z[self.rho_index]);
+        let rho = 0.2 + 0.65 * sigmoid(z[self.rho_index]);
         let sd = self
             .s
             .known_noise_sd
@@ -276,7 +275,7 @@ impl<'a> Ar<'a> {
             energy += beta[i] * (s_comb - 2.0 * b_comb);
         }
 
-        let mut loss = self.n * (nn::HALF_LN_2PI + 0.5 * var.ln()) - 0.5 * (-rho2).ln_1p()
+        let mut loss = self.n * (HALF_LN_2PI + 0.5 * var.ln()) - 0.5 * (-rho2).ln_1p()
             + 0.5 * energy / var
             + self.prior_const;
         for i in 0..self.prior_prec.len() {
@@ -285,10 +284,10 @@ impl<'a> Ar<'a> {
         }
         if self.simplex {
             let k = (d - 1) as f64;
-            loss -= nn::ln_gamma(k) + beta[1..].iter().map(|b| b.ln()).sum::<f64>();
+            loss -= lgamma(k) + beta[1..].iter().map(|b| b.ln()).sum::<f64>();
         }
         let z_rho = z[self.rho_index];
-        loss += nn::softplus(z_rho) + nn::softplus(-z_rho);
+        loss += softplus(z_rho) + softplus(-z_rho);
         if self.s.known_noise_sd.is_none() {
             let (a, b) = (self.s.nig_a0, self.s.nig_b0);
             loss += self.nig_const + 2.0 * a * z[self.rho_index + 1] + b / var;
@@ -341,7 +340,7 @@ impl<'a> Ar<'a> {
         let mut grad = vec![0.0; dim];
         let mut h = Mat::<f64>::zeros(dim, dim);
 
-        let mut loss = self.n * (nn::HALF_LN_2PI + 0.5 * var.ln()) - 0.5 * (-rho2).ln_1p()
+        let mut loss = self.n * (HALF_LN_2PI + 0.5 * var.ln()) - 0.5 * (-rho2).ln_1p()
             + 0.5 * energy * inv_var
             + self.prior_const;
 
@@ -354,7 +353,7 @@ impl<'a> Ar<'a> {
         }
 
         let z_rho = z[self.rho_index];
-        let p_rho = nn::sigmoid(z_rho);
+        let p_rho = sigmoid(z_rho);
         let p_rho_q = p_rho * (1.0 - p_rho);
         let rho_prime = 0.65 * p_rho_q;
         let rho_second = rho_prime * (1.0 - 2.0 * p_rho);
@@ -362,7 +361,7 @@ impl<'a> Ar<'a> {
         let l_rho = drho * inv_var + rho / one_minus_rho2;
         let l_rho_rho = d2rho * inv_var + (1.0 + rho2) / (one_minus_rho2 * one_minus_rho2);
 
-        loss += nn::softplus(z_rho) + nn::softplus(-z_rho);
+        loss += softplus(z_rho) + softplus(-z_rho);
         grad[self.rho_index] = l_rho * rho_prime + 2.0 * p_rho - 1.0;
         h[(self.rho_index, self.rho_index)] =
             l_rho_rho * rho_prime * rho_prime + l_rho * rho_second + 2.0 * p_rho_q;
@@ -382,7 +381,7 @@ impl<'a> Ar<'a> {
         if self.simplex {
             // Intercept (i = 0) and simplex donors (beta[1..d] = softmax(z[1..rho_index], 0)).
             let k = (d - 1) as f64;
-            loss -= nn::ln_gamma(k) + beta[1..].iter().map(|b| b.ln()).sum::<f64>();
+            loss -= lgamma(k) + beta[1..].iter().map(|b| b.ln()).sum::<f64>();
             let w = &beta[1..];
             let avg_db = dot(&db[1..], w);
             let avg_g = avg_db * inv_var;
@@ -552,7 +551,7 @@ fn media_features(t: f64, window: &[Vec<f64>], z: &[f64]) -> (f64, [f64; 12]) {
     g[..4].copy_from_slice(&[1., time, sin, cos]);
     let mut mu = dot(&z[..4], &g[..4]);
     for j in 0..2 {
-        let decay = nn::sigmoid(z[6 + j]);
+        let decay = sigmoid(z[6 + j]);
         let slope = (0.3 * z[10 + j]).exp();
         let (mut value, mut mass, mut dv, mut dm) = (0., 0., 0., 0.);
         for lag in window.iter().rev() {
@@ -565,7 +564,7 @@ fn media_features(t: f64, window: &[Vec<f64>], z: &[f64]) -> (f64, [f64; 12]) {
             continue;
         }
         let logit = slope * ((value / mass).ln() - 0.4 * z[8 + j]);
-        let hill = nn::sigmoid(logit);
+        let hill = sigmoid(logit);
         let effect = (0.4 * z[4 + j]).exp() * hill;
         let derivative = effect * (1. - hill);
         mu += effect;
@@ -628,7 +627,7 @@ impl<'a> MediaCache<'a> {
             max_len,
             uniform_len: uniform.then_some(first_len),
             inv_var: 1.0 / var,
-            obs_log_const: n as f64 * (nn::HALF_LN_2PI + 0.5 * var.ln()),
+            obs_log_const: n as f64 * (HALF_LN_2PI + 0.5 * var.ln()),
         }
     }
 
@@ -636,9 +635,9 @@ impl<'a> MediaCache<'a> {
         let mut loss = 0.0;
         for (i, &zi) in z.iter().enumerate() {
             if i == 6 || i == 7 {
-                loss += 2.0 * (nn::softplus(zi) + nn::softplus(-zi)) - 6f64.ln();
+                loss += 2.0 * (softplus(zi) + softplus(-zi)) - 6f64.ln();
             } else {
-                loss += nn::HALF_LN_2PI + 0.5 * zi * zi;
+                loss += HALF_LN_2PI + 0.5 * zi * zi;
             }
         }
         loss
@@ -675,18 +674,18 @@ impl<'a> MediaCache<'a> {
         for i in 0..12 {
             let zi = z[i];
             if i == 6 || i == 7 {
-                let p = nn::sigmoid(zi);
-                loss += 2.0 * (nn::softplus(zi) + nn::softplus(-zi)) - 6f64.ln();
+                let p = sigmoid(zi);
+                loss += 2.0 * (softplus(zi) + softplus(-zi)) - 6f64.ln();
                 g[i] = 4.0 * p - 2.0;
                 h[(i, i)] = 4.0 * p * (1.0 - p);
             } else {
-                loss += nn::HALF_LN_2PI + 0.5 * zi * zi;
+                loss += HALF_LN_2PI + 0.5 * zi * zi;
                 g[i] = zi;
                 h[(i, i)] = 1.0;
             }
         }
 
-        let decay = [nn::sigmoid(z[6]), nn::sigmoid(z[7])];
+        let decay = [sigmoid(z[6]), sigmoid(z[7])];
         let slope = [(0.3 * z[10]).exp(), (0.3 * z[11]).exp()];
         let amp = [(0.4 * z[4]).exp(), (0.4 * z[5]).exp()];
         let shift = [0.4 * z[8], 0.4 * z[9]];
@@ -734,7 +733,7 @@ impl<'a> MediaCache<'a> {
                         continue;
                     }
                     let logit = slope[j] * ((val * inv_m[j]).ln() - shift[j]);
-                    let hill = nn::sigmoid(logit);
+                    let hill = sigmoid(logit);
                     let effect = amp[j] * hill;
                     let deriv = effect * (1.0 - hill);
                     mu += effect;
@@ -790,7 +789,7 @@ impl<'a> MediaCache<'a> {
                         continue;
                     }
                     let logit = slope[j] * ((val * inv_m_tbl[j][len]).ln() - shift[j]);
-                    let hill = nn::sigmoid(logit);
+                    let hill = sigmoid(logit);
                     let effect = amp[j] * hill;
                     let deriv = effect * (1.0 - hill);
                     mu += effect;
@@ -827,7 +826,7 @@ impl<'a> MediaCache<'a> {
     /// Loss-only evaluator for quadrature nodes (skips `dv`, `dm`, gradient, and Hessian).
     fn loss_only(&self, z: &[f64]) -> f64 {
         let mut loss = self.obs_log_const + Self::prior_loss(z);
-        let decay = [nn::sigmoid(z[6]), nn::sigmoid(z[7])];
+        let decay = [sigmoid(z[6]), sigmoid(z[7])];
         let slope = [(0.3 * z[10]).exp(), (0.3 * z[11]).exp()];
         let amp = [(0.4 * z[4]).exp(), (0.4 * z[5]).exp()];
         let shift = [0.4 * z[8], 0.4 * z[9]];
@@ -849,11 +848,11 @@ impl<'a> MediaCache<'a> {
                 }
                 if v0 != 0.0 {
                     let logit = slope[0] * ((v0 * inv_m0).ln() - shift[0]);
-                    mu += amp[0] * nn::sigmoid(logit);
+                    mu += amp[0] * sigmoid(logit);
                 }
                 if v1 != 0.0 {
                     let logit = slope[1] * ((v1 * inv_m1).ln() - shift[1]);
-                    mu += amp[1] * nn::sigmoid(logit);
+                    mu += amp[1] * sigmoid(logit);
                 }
                 let e = mu - y;
                 sse += e * e;
@@ -874,11 +873,11 @@ impl<'a> MediaCache<'a> {
                 }
                 if v0 != 0.0 {
                     let logit = slope[0] * ((v0 * inv_m0[len]).ln() - shift[0]);
-                    mu += amp[0] * nn::sigmoid(logit);
+                    mu += amp[0] * sigmoid(logit);
                 }
                 if v1 != 0.0 {
                     let logit = slope[1] * ((v1 * inv_m1[len]).ln() - shift[1]);
-                    mu += amp[1] * nn::sigmoid(logit);
+                    mu += amp[1] * sigmoid(logit);
                 }
                 let e = mu - y;
                 sse += e * e;
@@ -1009,12 +1008,12 @@ mod tests {
         let mut beta = z[..rho_index].to_vec();
         if simplex {
             beta.push(0.0);
-            let norm = nn::log_sum_exp(&beta[1..]);
+            let norm = log_sum_exp(&beta[1..]);
             for b in &mut beta[1..] {
                 *b = (*b - norm).exp();
             }
         }
-        let rho = 0.2 + 0.65 * nn::sigmoid(z[rho_index]);
+        let rho = 0.2 + 0.65 * sigmoid(z[rho_index]);
         let sd = s.known_noise_sd.unwrap_or_else(|| z[rho_index + 1].exp());
         let var = sd * sd;
         let mut grad = vec![0.0; z.len()];
@@ -1041,31 +1040,31 @@ mod tests {
             }
             previous = error;
         }
-        let mut loss = n * (nn::HALF_LN_2PI + 0.5 * var.ln()) - 0.5 * (-rho * rho).ln_1p()
-            + 0.5 * energy / var;
+        let mut loss =
+            n * (HALF_LN_2PI + 0.5 * var.ln()) - 0.5 * (-rho * rho).ln_1p() + 0.5 * energy / var;
         let free = if simplex { 1 } else { beta.len() };
         let prior_scale = if s.known_noise_sd.is_some() { var } else { 1.0 };
         for i in 0..free {
             let p = s.prior_precision_diag.get(i).copied().unwrap_or(1.0) / prior_scale;
             let e = beta[i] - s.prior_mean.get(i).copied().unwrap_or(0.0);
-            loss += nn::HALF_LN_2PI + 0.5 * (p * e * e - p.ln());
+            loss += HALF_LN_2PI + 0.5 * (p * e * e - p.ln());
             grad[i] = db[i] / var + p * e;
         }
         if simplex {
             let k = (beta.len() - 1) as f64;
-            loss -= nn::ln_gamma(k) + beta[1..].iter().map(|b| b.ln()).sum::<f64>();
+            loss -= lgamma(k) + beta[1..].iter().map(|b| b.ln()).sum::<f64>();
             let avg = dot(&db[1..], &beta[1..]);
             for i in 1..rho_index {
                 grad[i] = beta[i] * (db[i] - avg) / var + k * beta[i] - 1.0;
             }
         }
         let i = rho_index;
-        let p = nn::sigmoid(z[i]);
-        loss += nn::softplus(z[i]) + nn::softplus(-z[i]);
+        let p = sigmoid(z[i]);
+        loss += softplus(z[i]) + softplus(-z[i]);
         grad[i] = (drho / var + rho / (1.0 - rho * rho)) * 0.65 * p * (1.0 - p) + 2.0 * p - 1.0;
         if s.known_noise_sd.is_none() {
             let (a, b) = (s.nig_a0, s.nig_b0);
-            loss += nn::ln_gamma(a) - a * b.ln() - 2f64.ln() + 2.0 * a * z[i + 1] + b / var;
+            loss += lgamma(a) - a * b.ln() - 2f64.ln() + 2.0 * a * z[i + 1] + b / var;
             grad[i + 1] = n + 2.0 * a - (energy + 2.0 * b) / var;
         }
         (loss, grad)
@@ -1077,12 +1076,12 @@ mod tests {
         let mut loss = 0.0;
         for i in 0..12 {
             if i == 6 || i == 7 {
-                let p = nn::sigmoid(z[i]);
-                loss += 2.0 * (nn::softplus(z[i]) + nn::softplus(-z[i])) - 6f64.ln();
+                let p = sigmoid(z[i]);
+                loss += 2.0 * (softplus(z[i]) + softplus(-z[i])) - 6f64.ln();
                 g[i] = 4.0 * p - 2.0;
                 h[(i, i)] = 4.0 * p * (1.0 - p);
             } else {
-                loss += nn::HALF_LN_2PI + 0.5 * z[i] * z[i];
+                loss += HALF_LN_2PI + 0.5 * z[i] * z[i];
                 g[i] = z[i];
                 h[(i, i)] = 1.0;
             }
@@ -1091,7 +1090,7 @@ mod tests {
             let t = c.timestamps.get(i).copied().unwrap_or(i as f64);
             let (mu, jac) = media_features(t, window, z);
             let e = mu - y;
-            loss += nn::HALF_LN_2PI + var.ln().midpoint(e * e / var);
+            loss += HALF_LN_2PI + var.ln().midpoint(e * e / var);
             for j in 0..12 {
                 g[j] += e * jac[j] / var;
                 for k in 0..=j {

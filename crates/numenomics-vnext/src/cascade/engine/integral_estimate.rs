@@ -11,6 +11,7 @@ use std::sync::OnceLock;
 
 use numenomics_core::oracle::NormalizationProvenance;
 use numenomics_core::rng::{PhaseDomain, Substream};
+use numenomics_core::special::{HALF_LN_2PI, lgamma, log_add_exp, log_sum_exp, normal_quantile};
 use numenomics_diag::psis::{TiedWeightsPolicy, compute_hz_psis};
 use numenomics_kernels::v06_checkers::{
     v06_defensive_alpha_bps_valid, v06_output_contract_allows_rqmc, v06_sobol_digital_shift_xor,
@@ -20,9 +21,7 @@ use serde::{Deserialize, Serialize};
 use crate::cascade::engine::OutputContract;
 use crate::error::VNextError;
 use crate::linalg;
-use crate::num::{
-    HALF_LN_2PI, kish_ess, lgamma, logsumexp, norm_quantile, normalize_log_weights, variance,
-};
+use crate::num::{kish_ess, normalize_log_weights, variance};
 use crate::par;
 use crate::sampling::{self, StreamTag};
 use crate::target::Target;
@@ -137,7 +136,7 @@ pub fn eval_factorized_leaf_lift(
         {
             return None;
         }
-        let lse = logsumexp(block.log_weights);
+        let lse = log_sum_exp(block.log_weights);
         if lse.is_nan() || lse == f64::INFINITY {
             return None;
         }
@@ -255,10 +254,10 @@ impl FrozenDefensiveProposal {
             - 0.5
                 * (DEFENSIVE_DF + self.dim as f64)
                 * (whitened_norm_sq / (DEFENSIVE_DF * DEFENSIVE_SCALE * DEFENSIVE_SCALE)).ln_1p();
-        let a = self.log_one_minus_alpha + log_core;
-        let b = self.log_alpha + log_def;
-        let m = a.max(b);
-        m + ((a - m).exp() + (b - m).exp()).ln()
+        log_add_exp(
+            self.log_one_minus_alpha + log_core,
+            self.log_alpha + log_def,
+        )
     }
 }
 
@@ -533,7 +532,7 @@ fn fit_proposal_from_draws(
         for i in 0..dim {
             cand[i * dim + i] += ridge;
         }
-        if linalg::cholesky(&mut cand, dim).is_ok() {
+        if numenomics_ir::linalg::cholesky_f64(&mut cand, dim).is_ok() {
             return Ok((mu, ProposalScale::Dense(cand)));
         }
         ridge *= 10.0;
@@ -695,7 +694,7 @@ fn eval_rqmc_replicate<T: Target + Sync>(
         let mut eps_sq = 0.0;
         for j in 0..dim {
             let u = SobolNet::unit_from_raw(sobol_state[j], shifts[j]);
-            let z = norm_quantile(u);
+            let z = normal_quantile(u);
             eps_sq += z * z;
             eps[j] = z;
         }
@@ -736,7 +735,7 @@ fn eval_rqmc_replicate<T: Target + Sync>(
         rep_xs.extend_from_slice(&theta_m);
     }
 
-    let log_z_r = logsumexp(&rep_lw) - (points_per_rep as f64).ln();
+    let log_z_r = log_sum_exp(&rep_lw) - (points_per_rep as f64).ln();
     if !log_z_r.is_finite() {
         return Err(VNextError::Numerical(format!(
             "importance weights vanished or became non-finite in RQMC replicate {r} (log_z_r={log_z_r})"
@@ -767,7 +766,7 @@ fn finalize_integral_summary(
 ) -> Result<IntegralEstimateSummary, VNextError> {
     let is_absolute_evidence = matches!(normalization_provenance, NormalizationProvenance::Exact);
     let r_f = n_replicates as f64;
-    let log_z_hat = logsumexp(rep_log_z) - r_f.ln();
+    let log_z_hat = log_sum_exp(rep_log_z) - r_f.ln();
     if !log_z_hat.is_finite() {
         return Err(VNextError::Numerical(
             "overall importance weights vanished or became non-finite".into(),
@@ -1068,7 +1067,7 @@ mod tests {
             let mut cov = [
                 1.0, 0.5, 0.25, 0.1, 0.5, 1.5, 0.4, 0.2, 0.25, 0.4, 0.8, 0.3, 0.1, 0.2, 0.3, 1.2,
             ];
-            linalg::cholesky(&mut cov, 4).unwrap();
+            numenomics_ir::linalg::cholesky_f64(&mut cov, 4).unwrap();
             let log_det_chol = linalg::chol_log_det(&cov, 4) * 0.5;
             Self {
                 mu,

@@ -49,7 +49,8 @@ use faer::linalg::triangular_solve::{
     solve_lower_triangular_in_place, solve_upper_triangular_in_place,
 };
 use faer::{Accum, Conj, Mat, MatMut, MatRef, Par, Spec};
-use numenomics_core::simd;
+use numenomics_core::simd::{self, dot};
+use numenomics_core::stats;
 
 use crate::cascade::plan::Deadline;
 use crate::linalg;
@@ -545,8 +546,8 @@ impl SubspaceFunnel {
             .iter()
             .map(|t| t + intercept)
             .collect();
-        let c_mid = if train_raw_phi.iter().all(|v| v.is_finite()) && !train_raw_phi.is_empty() {
-            median(&mut train_raw_phi)
+        let c_mid = if train_raw_phi.iter().all(|v| v.is_finite()) {
+            stats::lower_median(&mut train_raw_phi).unwrap_or(0.0)
         } else {
             0.0
         };
@@ -1140,7 +1141,7 @@ fn chol_lower_faer(g: MatRef<'_, f64>, min_cond_ratio: f64) -> Option<Mat<f64>> 
                 a_row[j * p + i] = v;
             }
         }
-        linalg::cholesky(&mut a_row, p).ok()?;
+        numenomics_ir::linalg::cholesky_f64(&mut a_row, p).ok()?;
         let mut min_d = f64::INFINITY;
         let mut max_d = 0.0_f64;
         for i in 0..p {
@@ -1735,7 +1736,7 @@ impl PairsContext {
         let mut step: Vec<f64> = (0..q)
             .map(|j| -simd::dot(col_slice(j_mat.as_ref(), j), &residual))
             .collect();
-        linalg::cholesky(&mut gram, q).ok()?;
+        numenomics_ir::linalg::cholesky_f64(&mut gram, q).ok()?;
         linalg::chol_solve_in_place(&gram, q, &mut step);
         step.iter().all(|v| v.is_finite()).then_some(step)
     }
@@ -1953,7 +1954,7 @@ fn shared_log_scale(
     const TOLERANCE: f64 = 1e-3;
     let (n, q) = (draws.n, draws.x.len());
     let (_, mut bulk) = cauchy_scatter(&ctx.s_orth_rows, q, false)?;
-    linalg::cholesky(&mut bulk, q).ok()?;
+    numenomics_ir::linalg::cholesky_f64(&mut bulk, q).ok()?;
     let mut white = ctx.s_orth_rows.clone();
     for row in white.chunks_exact_mut(q) {
         linalg::solve_lower(&bulk, q, row);
@@ -2163,7 +2164,7 @@ impl Regression {
                 resid[i] = r;
                 abs_resid[i] = r.abs();
             }
-            let sigma = 1.4826 * median(&mut abs_resid);
+            let sigma = 1.4826 * stats::lower_median(&mut abs_resid).unwrap_or(f64::NAN);
             if !sigma.is_finite() || sigma <= 1e-12 {
                 break;
             }
@@ -2201,7 +2202,7 @@ impl Regression {
                     gram[i * p + j] = gram_mat[(i, j)];
                 }
             }
-            if linalg::cholesky(&mut gram, p).is_err() {
+            if numenomics_ir::linalg::cholesky_f64(&mut gram, p).is_err() {
                 break;
             }
             linalg::chol_solve_in_place(&gram, p, &mut rhs);
@@ -2308,10 +2309,10 @@ fn has_funnel_signal(draws: &Draws) -> bool {
         for i in 0..n {
             col.push(draws.s[i * d + j]);
         }
-        let s_med = median(&mut col);
+        let s_med = stats::lower_median(&mut col).unwrap_or(f64::NAN);
         dev.clear();
         dev.extend(col.iter().map(|v| (v - s_med).abs()));
-        let s_mad = 1.4826 * median(&mut dev);
+        let s_mad = 1.4826 * stats::lower_median(&mut dev).unwrap_or(f64::NAN);
         let s_sd = sd(&col);
         if s_mad.is_finite() && s_mad > 1e-30 && s_sd.is_finite() {
             s_meds[j] = s_med;
@@ -2326,10 +2327,10 @@ fn has_funnel_signal(draws: &Draws) -> bool {
         for i in 0..n {
             col.push(draws.x[i * d + j]);
         }
-        let x_med = median(&mut col);
+        let x_med = stats::lower_median(&mut col).unwrap_or(f64::NAN);
         dev.clear();
         dev.extend(col.iter().map(|v| (v - x_med).abs()));
-        let x_mad = 1.4826 * median(&mut dev);
+        let x_mad = 1.4826 * stats::lower_median(&mut dev).unwrap_or(f64::NAN);
         let x_sd = sd(&col);
         if x_mad.is_finite() && x_mad > 1e-30 && x_sd.is_finite() {
             max_ratio = max_ratio.max(x_sd / x_mad);
@@ -2348,7 +2349,7 @@ fn has_funnel_signal(draws: &Draws) -> bool {
         }
         s_norms.push(sq.sqrt());
     }
-    let norm_med = median(&mut s_norms);
+    let norm_med = stats::lower_median(&mut s_norms).unwrap_or(f64::NAN);
     let norm_sd = sd(&s_norms);
     norm_med.is_finite() && norm_med > 1e-30 && norm_sd.is_finite() && norm_sd / norm_med > 0.70
 }
@@ -2410,7 +2411,7 @@ fn whitening(draws: &Draws) -> Option<(Vec<f64>, Vec<f64>)> {
     let inv_root = power(&cov_s, -0.5);
     let inner = power(&sandwich(&root, &cov_x, d), 0.5);
     let mut factor = sandwich(&inv_root, &inner, d);
-    linalg::cholesky(&mut factor, d).ok()?;
+    numenomics_ir::linalg::cholesky_f64(&mut factor, d).ok()?;
     for i in 0..d {
         for j in 0..d {
             factor[i * d + j] = if j <= i {
@@ -2471,10 +2472,10 @@ fn cauchy_scatter(x: &[f64], d: usize, centered: bool) -> Option<(Vec<f64>, Vec<
     for j in 0..d {
         let mut col: Vec<f64> = x[j..].iter().step_by(d).copied().collect();
         if centered {
-            m[j] = median(&mut col);
+            m[j] = stats::lower_median(&mut col)?;
         }
         let mut sq: Vec<f64> = col.iter().map(|v| (v - m[j]).powi(2)).collect();
-        cov[j * d + j] = median(&mut sq).max(1e-300);
+        cov[j * d + j] = stats::lower_median(&mut sq)?.max(1e-300);
     }
     let mut w = vec![0.0_f64; n];
     let mut diff_t = Mat::<f64>::zeros(d, n);
@@ -2483,7 +2484,7 @@ fn cauchy_scatter(x: &[f64], d: usize, centered: bool) -> Option<(Vec<f64>, Vec<
     let mut sw_vec = vec![0.0_f64; n];
     for _ in 0..MAX_ROUNDS {
         let before = w.clone();
-        linalg::cholesky(&mut cov, d).ok()?;
+        numenomics_ir::linalg::cholesky_f64(&mut cov, d).ok()?;
         for j in 0..d {
             let l_col = col_slice_mut(l_mat.as_mut(), j);
             l_col[..j].fill(0.0);
@@ -2579,12 +2580,6 @@ fn combination(c: &[f64], basis: &[Vec<f64>], d: usize) -> Vec<f64> {
     out
 }
 
-/// Lower median; reorders `v`.
-fn median(v: &mut [f64]) -> f64 {
-    let k = (v.len() - 1) / 2;
-    *v.select_nth_unstable_by(k, f64::total_cmp).1
-}
-
 fn unit(d: usize, i: usize) -> Vec<f64> {
     let mut e = vec![0.0_f64; d];
     e[i] = 1.0;
@@ -2645,11 +2640,6 @@ fn complement(used: &[Vec<f64>], d: usize) -> Vec<Vec<f64>> {
         basis.push(v);
     }
     basis.split_off(used.len())
-}
-
-#[inline]
-fn dot(a: &[f64], b: &[f64]) -> f64 {
-    numenomics_core::simd::dot(a, b)
 }
 
 #[inline]
@@ -2812,7 +2802,7 @@ mod tests {
                         .sum();
                 }
             }
-            linalg::cholesky(&mut gram, d).expect("full rank");
+            numenomics_ir::linalg::cholesky_f64(&mut gram, d).expect("full rank");
             let numeric = linalg::chol_log_det(&gram, d) / 2.0;
             assert!((log_det - numeric).abs() < 1e-5, "{log_det} vs {numeric}");
         }
@@ -3425,7 +3415,7 @@ mod tests {
         let p = cols.x.len();
         let mut gram: Vec<f64> = (0..p * p).map(|k| dot(&jac[k / p], &jac[k % p])).collect();
         let mut ref_step: Vec<f64> = jac.iter().map(|c| -dot(c, &residual)).collect();
-        linalg::cholesky(&mut gram, p).unwrap();
+        numenomics_ir::linalg::cholesky_f64(&mut gram, p).unwrap();
         linalg::chol_solve_in_place(&gram, p, &mut ref_step);
         let max_diff = fast_step
             .iter()

@@ -26,8 +26,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{IrError, IrResult};
 use crate::graph::{FactorKind, FactorNode, LocalTape, SlotSource};
+use crate::quadrature;
 use crate::scalar::Real;
-use crate::special;
 use numenomics_core::rng::Substream;
 
 /// Planner-produced marginal of `m` interior cutpoints.
@@ -111,7 +111,7 @@ impl ChebRule {
                 if k == 0 || k == n { 0.5 * s } else { s }
             })
             .collect();
-        let (gx, gw) = special::gauss_legendre(n + 1);
+        let (gx, gw) = quadrature::gauss_legendre(n + 1);
         let mut cumint = vec![0.0; (n + 1) * (n + 1)];
         let mut basis = vec![0.0; n + 1];
         for i in 0..=n {

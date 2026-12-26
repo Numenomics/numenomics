@@ -10,11 +10,12 @@
 mod common;
 
 use common::rng;
+use numenomics_core::special::{HALF_LN_2PI, normal_quantile};
 use numenomics_vnext::laws::{
     DiscrepancyVerdict, KernelCostModel, StationaryKernel, evaluate_fast_approx_discrepancy,
     min_chees_width, optimal_tempering_step, select_width_and_kernel, target_rhat,
 };
-use numenomics_vnext::num::{HALF_LN_2PI, chi2_sf, norm_quantile};
+use numenomics_vnext::num::chi2_sf;
 use numenomics_vnext::state_graph::{StateGraph, bar_pair, mbar};
 use numenomics_vnext::tce::cdo::suwa_todo_row;
 use numenomics_vnext::tce::coupled::mean_lagged_meeting_count;
@@ -58,7 +59,7 @@ fn rhat_and_width_laws() {
 
 #[test]
 fn special_functions() {
-    assert!((norm_quantile(0.975) - 1.959_963_984_540_054).abs() < 1e-9);
+    assert!((normal_quantile(0.975) - 1.959_963_984_540_054).abs() < 1e-9);
     // chi2 sf with 2 dof is exp(-x/2).
     for x in [0.1, 1.0, 5.0, 20.0] {
         assert!((chi2_sf(x, 2) - (-x / 2.0f64).exp()).abs() < 1e-10);

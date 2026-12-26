@@ -1,9 +1,8 @@
 //! Reproducible task families. Each task draws one latent coefficient vector
 //! and new observation noise per event, with separate Philox addresses for
 //! design, parameters and measurement noise.
-use super::{
-    BankCandidate, Context, PhaseDomain, Query, Substream, TrainingTask, VisibleSpec, bank::dot, nn,
-};
+use super::{BankCandidate, Context, PhaseDomain, Query, Substream, TrainingTask, VisibleSpec, nn};
+use numenomics_core::simd::dot;
 use std::f64::consts::TAU;
 
 fn stream(seed: u64, chain: u32) -> Substream {

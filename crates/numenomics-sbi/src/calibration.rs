@@ -19,12 +19,12 @@ use faer::linalg::matmul::matmul;
 use faer::linalg::matmul::triangular::{BlockStructure, matmul as triangular_matmul};
 use faer::{Accum, Mat, MatRef, Par, Spec};
 use numenomics_core::rng::{PhaseDomain, Substream};
+use numenomics_core::special::sigmoid;
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::SbiError;
-use crate::nn::sigmoid;
 
 /// Summary calibration report attached to every [`crate::adapter::SbiAmortizedResult`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

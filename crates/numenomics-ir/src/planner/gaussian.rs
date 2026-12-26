@@ -22,8 +22,8 @@ use crate::graph::{
 };
 use crate::linalg;
 use crate::scalar::{Dual, Real};
-use crate::special::HALF_LN_2PI;
 use crate::wiener::{self, Boundary};
+use numenomics_core::special::HALF_LN_2PI;
 
 /// Scalar log-quadratic family of a member factor.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]

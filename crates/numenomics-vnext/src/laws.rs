@@ -13,7 +13,8 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::num::{norm_quantile, normalize_log_weights};
+use crate::num::normalize_log_weights;
+use numenomics_core::special::normal_quantile;
 
 /// Claim tier requested by the caller (design doc §2.7 evidence contract).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -88,7 +89,7 @@ impl UserContract {
 
     /// Two-sided normal critical value `z_alpha = Phi^{-1}(1 - alpha / 2)`.
     pub fn z_alpha(&self) -> f64 {
-        norm_quantile(1.0 - self.alpha / 2.0)
+        normal_quantile(1.0 - self.alpha / 2.0)
     }
 
     /// Bahadur–Kiefer asymptotic variance factor of the sample `p`-quantile of a
@@ -98,7 +99,7 @@ impl UserContract {
     /// posterior-sd units, which is `sqrt(c_q)` times the error of a mean.
     pub fn tail_quantile_variance(&self) -> f64 {
         let a = self.alpha;
-        let q = norm_quantile(a);
+        let q = normal_quantile(a);
         let phi = (-0.5 * q * q).exp() / (2.0 * core::f64::consts::PI).sqrt();
         a * (1.0 - a) / (phi * phi).max(f64::MIN_POSITIVE)
     }
@@ -115,7 +116,7 @@ impl UserContract {
     pub fn n_req_quantile(&self, dim: usize) -> usize {
         let c_q = self.tail_quantile_variance();
         let tails = 4.0 * dim.max(1) as f64;
-        let z = norm_quantile(1.0 - self.alpha / tails);
+        let z = normal_quantile(1.0 - self.alpha / tails);
         let two_eps = 2.0 * self.epsilon;
         let simultaneous = (z * z * c_q / (two_eps * two_eps)).ceil();
         let single = (c_q / (self.epsilon * self.epsilon)).ceil();
@@ -700,7 +701,7 @@ pub fn evaluate_fast_approx_discrepancy(
             estimands: Vec::new(),
         };
     }
-    let z = norm_quantile(1.0 - alpha / 2.0);
+    let z = normal_quantile(1.0 - alpha / 2.0);
     let m = unweighted.first().map_or(0, Vec::len);
     let mut estimands = Vec::with_capacity(m);
     let mut worst = (0.0_f64, 0usize);

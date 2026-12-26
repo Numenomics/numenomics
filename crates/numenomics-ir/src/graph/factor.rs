@@ -6,8 +6,8 @@ use super::{
 };
 use crate::error::{IrError, IrResult};
 use crate::scalar::{Dual, Real};
-use crate::special::{self, HALF_LN_2PI};
 use crate::wiener::{self, Boundary};
+use numenomics_core::special::{self, HALF_LN_2PI};
 
 /// Stable `ln(1 - e^d)` for `d < 0`.
 pub(crate) fn log1m_exp<T: Real>(d: &T) -> T {
@@ -171,7 +171,7 @@ fn analytic_reverse_args(node: &FactorNode, scale: f64, vals: &[f64], adj: &mut 
             });
             #[allow(clippy::cast_precision_loss)]
             let n_total = counts.iter().sum::<u64>() as f64;
-            let lse = special::logsumexp(&etas);
+            let lse = special::log_sum_exp(&etas);
             let lp = multinomial_const(counts) + total - lse * n_total;
             if lp.is_finite() && lse.is_finite() {
                 for (i, &ci_u) in counts.iter().enumerate() {
@@ -198,7 +198,7 @@ fn analytic_reverse_args(node: &FactorNode, scale: f64, vals: &[f64], adj: &mut 
         }
         FactorKind::CategoricalLogit { k, n_cat } => {
             let etas: Vec<f64> = (0..*n_cat).map(a).collect();
-            let lse = special::logsumexp(&etas);
+            let lse = special::log_sum_exp(&etas);
             let lp = etas[*k - 1] - lse;
             if lp.is_finite() && lse.is_finite() {
                 for (i, &eta_i) in etas.iter().enumerate() {

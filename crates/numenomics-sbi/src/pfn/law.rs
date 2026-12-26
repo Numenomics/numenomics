@@ -1,8 +1,9 @@
 //! Scoring and sampling share one immutable validated integer table.
 use super::{
     DYADIC_M, EllipticalMixture, M, PfnConfig, PhaseDomain, ResponseKind, ResponseScale, Result,
-    Substream, check_values, dimension, finite, invalid, nn, positive, size, ticket,
+    Substream, check_values, dimension, finite, invalid, positive, size, ticket,
 };
+use numenomics_core::special::log_sum_exp;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -439,7 +440,7 @@ impl JointPrediction {
                 *t += (table.row(r, j)[i] as f64 / M).ln();
             }
         }
-        finite(nn::log_sum_exp(&terms) + shapes)
+        finite(log_sum_exp(&terms) + shapes)
     }
 
     /// O(states × queries), using cached within-state moments.

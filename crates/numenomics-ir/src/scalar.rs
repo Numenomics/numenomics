@@ -19,8 +19,8 @@ use core::ops::{Add, Div, Mul, Neg, Sub};
 
 use crate::error::{IrError, IrResult};
 use crate::graph::OpaqueDensity;
-use crate::special;
 use crate::wiener;
+use numenomics_core::special;
 
 /// Ordered derivative tuple `[g, g_u, g_w, g_uu, g_uw, g_ww]` of a bivariate function.
 pub type BivariateDerivs<T> = [T; 6];
@@ -325,7 +325,7 @@ impl Real for f64 {
         special::polygamma(n, *self)
     }
     fn logsumexp(xs: &[Self]) -> Self {
-        special::logsumexp(xs)
+        special::log_sum_exp(xs)
     }
     fn wiener_log_g(u: &Self, w: &Self) -> IrResult<Self> {
         Ok(wiener::log_g_series::<f64>(u, w, false)?[0])
@@ -529,7 +529,7 @@ impl<T: Real> Real for Jet2<T> {
         // r = phi(x)/Phi(x) = exp(-x^2/2 - ln sqrt(2pi) - ln Phi(x)); r' = r(-x - r).
         let lp = self.v.normal_lcdf();
         let r = ((-self.v.sq()).scale(0.5) - lp.clone()).exp();
-        let r = r.scale((-crate::special::HALF_LN_2PI).exp());
+        let r = r.scale((-numenomics_core::special::HALF_LN_2PI).exp());
         let f2 = r.clone() * (-self.v.clone() - r.clone());
         self.chain(lp, r, f2)
     }
@@ -780,7 +780,7 @@ impl<T: Real> Real for Dual<T> {
         // Derivative phi(x)/Phi(x), computed in log space on the primal.
         let lp = self.v.normal_lcdf();
         let r = ((-self.v.sq()).scale(0.5) - lp.clone()).exp();
-        let r = r.scale((-crate::special::HALF_LN_2PI).exp());
+        let r = r.scale((-numenomics_core::special::HALF_LN_2PI).exp());
         self.chain(lp, r)
     }
     fn lgamma(&self) -> Self {
@@ -924,7 +924,7 @@ mod tests {
             (
                 Box::new(|x: D| x.ln_1p() - x.exp_m1() + D::logsumexp(&[x, x.scale(2.0)])),
                 Box::new(|x: J| x.ln_1p() - x.exp_m1() + J::logsumexp(&[x, x.scale(2.0)])),
-                Box::new(|x: f64| x.ln_1p() - x.exp_m1() + special::logsumexp(&[x, 2.0 * x])),
+                Box::new(|x: f64| x.ln_1p() - x.exp_m1() + special::log_sum_exp(&[x, 2.0 * x])),
             ),
         ];
         for (df, jf, ff) in cases {
@@ -1058,7 +1058,7 @@ mod tests {
 
     #[test]
     fn jet_logsumexp_derivatives() {
-        let f = |x: f64| special::logsumexp(&[x, 2.0 * x, -x + 1.0]);
+        let f = |x: f64| special::log_sum_exp(&[x, 2.0 * x, -x + 1.0]);
         let x = Jet2::seed(0.3, 1.0);
         let j = Jet2::logsumexp(&[x, x.scale(2.0), (-x).add_f(1.0)]);
         let (d, dd) = fd(f, 0.3);

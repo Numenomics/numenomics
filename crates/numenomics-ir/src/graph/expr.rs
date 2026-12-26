@@ -541,14 +541,14 @@ pub(crate) fn un_derivative(op: UnOp, va: f64, vi: f64) -> f64 {
             if va < -1e4 {
                 -va - 1.0 / va
             } else {
-                (-0.5 * va * va - crate::special::HALF_LN_2PI - vi).exp()
+                (-0.5 * va * va - numenomics_core::special::HALF_LN_2PI - vi).exp()
             }
         }
         UnOp::NormalLccdf => {
             if va > 1e4 {
                 -(va + 1.0 / va)
             } else {
-                -(-0.5 * va * va - crate::special::HALF_LN_2PI - vi).exp()
+                -(-0.5 * va * va - numenomics_core::special::HALF_LN_2PI - vi).exp()
             }
         }
         UnOp::Lgamma => apply_un(op, &Dual::seed(va, 1.0)).d,

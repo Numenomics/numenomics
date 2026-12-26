@@ -14,10 +14,10 @@
 )]
 
 use faer::{Mat, Side};
+use numenomics_core::special::{sigmoid, softplus};
 use serde::{Deserialize, Serialize};
 
 use crate::SbiError;
-use crate::nn::{sigmoid, softplus};
 
 /// Maximum magnitude for inverse logit `w` on `Bounded` supports to avoid float saturation.
 const BOUNDED_W_CLAMP: f64 = 36.0;

@@ -23,6 +23,8 @@
 //!   product-`t` targets before frozen elliptical IMH is ever attempted.
 
 use numenomics_core::rng::Substream;
+use numenomics_core::simd;
+use numenomics_core::stats;
 use numenomics_kernels::heavy_tail::{heavy_tail_route, radial_doubling_is_tail};
 
 use crate::cascade::multichart_tail::ChartScale;
@@ -96,7 +98,7 @@ fn radial_score_at(target: &dyn Target, center: &[f64], dir: &[f64], r: f64) -> 
     if !lp.is_finite() || grad.iter().any(|g| !g.is_finite()) {
         return None;
     }
-    let s = -linalg::dot(&dx, &grad);
+    let s = -simd::dot(&dx, &grad);
     (s.is_finite() && s > 0.0).then_some(s)
 }
 
@@ -130,19 +132,6 @@ fn probe_direction(
     let p_hat = (3.0 * s1 * s2) / denom;
     let d_f = center.len() as f64;
     (p_hat.is_finite() && p_hat > d_f).then_some(p_hat)
-}
-
-fn median(values: &mut [f64]) -> Option<f64> {
-    if values.is_empty() {
-        return None;
-    }
-    values.sort_by(f64::total_cmp);
-    let n = values.len();
-    Some(if n % 2 == 1 {
-        values[n / 2]
-    } else {
-        0.5 * (values[n / 2 - 1] + values[n / 2])
-    })
 }
 
 /// Run the two-radius affine radial score probe around `(center, chol)`.
@@ -191,7 +180,7 @@ pub fn probe_affine_radial_score_at_radius(
     let mut random_valid = 0_u32;
     for _ in 0..4 {
         let u = sampling::std_normal_vec(rng, d);
-        let nrm = linalg::dot(&u, &u).sqrt();
+        let nrm = simd::dot(&u, &u).sqrt();
         if !(nrm.is_finite() && nrm > 0.0) {
             continue;
         }
@@ -244,7 +233,7 @@ pub fn probe_affine_radial_score_at_radius(
         };
     }
 
-    let Some(p_rand_med) = median(&mut p_rand.clone()) else {
+    let Some(p_rand_med) = stats::median(&mut p_rand.clone()) else {
         return HeavyTailProbeResult::none();
     };
 
@@ -256,7 +245,7 @@ pub fn probe_affine_radial_score_at_radius(
             rejected_by_product_t_guard = true;
         } else {
             let p_axis_min = p_axis.iter().copied().fold(f64::INFINITY, f64::min);
-            let p_axis_med = median(&mut p_axis.clone()).unwrap_or(0.0);
+            let p_axis_med = stats::median(&mut p_axis.clone()).unwrap_or(0.0);
             let ratio =
                 (p_rand_med / p_axis_med.max(1e-12)).max(p_axis_med / p_rand_med.max(1e-12));
             if p_axis_min <= d_f + 0.25 || ratio > 1.5 {
@@ -271,7 +260,7 @@ pub fn probe_affine_radial_score_at_radius(
         .map(|&p| p - d_f)
         .filter(|nu| nu.is_finite() && *nu > 0.0)
         .collect();
-    let nu_hat = median(&mut all_nu);
+    let nu_hat = stats::median(&mut all_nu);
     let nu_conservative = nu_hat.and_then(|nu| {
         let nc = CONSERVATIVE_NU_FACTOR * nu;
         (nc.is_finite() && nc >= 0.5).then_some(nc.min(30.0))

@@ -23,8 +23,8 @@
 
 use std::sync::Arc;
 
+use numenomics_core::special::{lgamma, log_sum_exp};
 use numenomics_vnext::cascade::engine::{CascadeConfig, CascadeKernel, run_cascade};
-use numenomics_vnext::num::{lgamma, logsumexp};
 use numenomics_vnext::target::{FnTarget, Target};
 
 /// Exact marginal reference stats on coordinate 0 (where analytically known).
@@ -149,7 +149,7 @@ fn student_t_mix_10d() -> (Arc<dyn Target + Send + Sync>, Vec<Vec<f64>>, Vec<f64
                     * inv_s2;
                 lps[k] = log_w_lp[k] - 0.5 * (nu + d as f64) * (q / nu).ln_1p();
             }
-            logsumexp(&lps)
+            log_sum_exp(&lps)
         },
         move |x: &[f64], g: &mut [f64]| {
             let mut lps = [0.0; 3];
@@ -164,7 +164,7 @@ fn student_t_mix_10d() -> (Arc<dyn Target + Send + Sync>, Vec<Vec<f64>>, Vec<f64
                 qs[k] = q;
                 lps[k] = log_w_gr[k] - 0.5 * (nu + d as f64) * (q / nu).ln_1p();
             }
-            let lse = logsumexp(&lps);
+            let lse = log_sum_exp(&lps);
             g.fill(0.0);
             for k in 0..3 {
                 let resp = (lps[k] - lse).exp();
@@ -287,13 +287,13 @@ fn contaminated_t3_10d() -> Arc<dyn Target + Send + Sync> {
             let r2: f64 = x.iter().map(|v| v * v).sum();
             let lp0 = lw0 - 0.5 * (nu + d as f64) * (r2 / nu).ln_1p();
             let lp1 = lw1 - 0.5 * (nu + d as f64) * (r2 * inv_s2 / nu).ln_1p();
-            logsumexp(&[lp0, lp1])
+            log_sum_exp(&[lp0, lp1])
         },
         move |x: &[f64], g: &mut [f64]| {
             let r2: f64 = x.iter().map(|v| v * v).sum();
             let lp0 = lw0 - 0.5 * (nu + d as f64) * (r2 / nu).ln_1p();
             let lp1 = lw1 - 0.5 * (nu + d as f64) * (r2 * inv_s2 / nu).ln_1p();
-            let lse = logsumexp(&[lp0, lp1]);
+            let lse = log_sum_exp(&[lp0, lp1]);
             let resp0 = (lp0 - lse).exp();
             let resp1 = (lp1 - lse).exp();
             let f0 = -resp0 * (nu + d as f64) / (nu + r2);
@@ -516,7 +516,7 @@ fn symmetric_2mode_t3_4d() -> (Arc<dyn Target + Send + Sync>, Vec<Vec<f64>>, Vec
                     * inv_s2;
                 lps[k] = (0.5_f64).ln() - 0.5 * (nu + d as f64) * (q / nu).ln_1p();
             }
-            logsumexp(&lps)
+            log_sum_exp(&lps)
         },
         move |x: &[f64], g: &mut [f64]| {
             let mut lps = [0.0; 2];
@@ -531,7 +531,7 @@ fn symmetric_2mode_t3_4d() -> (Arc<dyn Target + Send + Sync>, Vec<Vec<f64>>, Vec
                 qs[k] = q;
                 lps[k] = (0.5_f64).ln() - 0.5 * (nu + d as f64) * (q / nu).ln_1p();
             }
-            let lse = logsumexp(&lps);
+            let lse = log_sum_exp(&lps);
             g.fill(0.0);
             for k in 0..2 {
                 let resp = (lps[k] - lse).exp();
@@ -580,7 +580,7 @@ fn heterogeneous_2mode_t_4d() -> (Arc<dyn Target + Send + Sync>, Vec<Vec<f64>>, 
                     * inv_s2[k];
                 lps[k] = log_consts[k] - 0.5 * (nus[k] + d_f) * (q / nus[k]).ln_1p();
             }
-            logsumexp(&lps)
+            log_sum_exp(&lps)
         },
         move |x: &[f64], g: &mut [f64]| {
             let mut lps = [0.0; 2];
@@ -595,7 +595,7 @@ fn heterogeneous_2mode_t_4d() -> (Arc<dyn Target + Send + Sync>, Vec<Vec<f64>>, 
                 qs[k] = q;
                 lps[k] = log_consts[k] - 0.5 * (nus[k] + d_f) * (q / nus[k]).ln_1p();
             }
-            let lse = logsumexp(&lps);
+            let lse = log_sum_exp(&lps);
             g.fill(0.0);
             for k in 0..2 {
                 let resp = (lps[k] - lse).exp();
@@ -644,7 +644,7 @@ fn correlated_k100_high_lapse_trap_4d() -> Arc<dyn Target + Send + Sync> {
                 .map(|(xi, ci)| (xi - ci).powi(2))
                 .sum();
             let lp1 = TRAP_PEAK - 0.5 * d2_trap * TRAP_INV_VAR;
-            logsumexp(&[lp0, lp1])
+            log_sum_exp(&[lp0, lp1])
         },
         move |x: &[f64], g: &mut [f64]| {
             let mut ys = [0.0_f64; 4];
@@ -661,7 +661,7 @@ fn correlated_k100_high_lapse_trap_4d() -> Arc<dyn Target + Send + Sync> {
                 .map(|(xi, ci)| (xi - ci).powi(2))
                 .sum();
             let lp1 = TRAP_PEAK - 0.5 * d2_trap * TRAP_INV_VAR;
-            let lse = logsumexp(&[lp0, lp1]);
+            let lse = log_sum_exp(&[lp0, lp1]);
             let r0 = (lp0 - lse).exp();
             let r1 = (lp1 - lse).exp();
             let f0 = -r0 * (1.0 + 0.2 / (1.0 + q));

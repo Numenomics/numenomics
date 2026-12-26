@@ -2,12 +2,15 @@
 //! Discovery kernels use a common inverse-gamma prior on the signal variance.
 use super::{
     Context, ContinuousComponent, GpKernelKind, GpKernelSpec, Query, Result, VisibleSpec,
-    bank::{dot, log_det, whiten},
-    check_values, finite, invalid, nn, numerical, numerics, positive,
+    bank::{log_det, whiten},
+    check_values, finite, invalid, numerical, numerics, positive,
     process::Link,
     size,
 };
 use faer::{Mat, Side};
+use numenomics_core::simd::dot;
+use numenomics_core::special::{HALF_LN_2PI, lgamma};
+use numenomics_core::stats;
 use std::sync::Arc;
 
 /// A frozen affine feature coordinate, fitted without seeing any query.
@@ -82,13 +85,7 @@ impl Geometry {
                 distances.push(distance2(row, other).sqrt());
             }
         }
-        distances.sort_unstable_by(f64::total_cmp);
-        let median = if distances.is_empty() {
-            1.
-        } else {
-            let m = distances.len() / 2;
-            distances[m].midpoint(distances[(distances.len() - 1) / 2])
-        };
+        let median = stats::median(&mut distances).unwrap_or(1.);
         Ok(Self {
             columns,
             clocks,
@@ -246,7 +243,7 @@ impl Gp {
         let y: Vec<_> = rows.iter().map(|row| row.1).collect();
         let response = whiten(&lower, &y)?;
         let energy = 0.5 * dot(&response, &response);
-        let volume = -(n as f64) * nn::HALF_LN_2PI - 0.5 * log_det(&lower);
+        let volume = -(n as f64) * HALF_LN_2PI - 0.5 * log_det(&lower);
         let (evidence, scatter, df) = if matches!(kernel, Kernel::Explicit { .. }) {
             (volume - energy, 1., None)
         } else {
@@ -254,7 +251,7 @@ impl Gp {
             let a = a0 + 0.5 * n as f64;
             let b = b0 + energy;
             (
-                volume + nn::ln_gamma(a) - nn::ln_gamma(a0) + a0 * b0.ln() - a * b.ln(),
+                volume + lgamma(a) - lgamma(a0) + a0 * b0.ln() - a * b.ln(),
                 b / a,
                 Some(2. * a),
             )

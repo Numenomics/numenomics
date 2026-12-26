@@ -9,8 +9,8 @@ use std::sync::Arc;
 
 use common::{contract, hardware};
 use numenomics_core::oracle::NormalizationProvenance;
+use numenomics_core::special::HALF_LN_2PI;
 use numenomics_vnext::laws::DiscrepancyVerdict;
-use numenomics_vnext::num::HALF_LN_2PI;
 use numenomics_vnext::target::{FnTarget, Target};
 use numenomics_vnext::tce::proposal::GaussianProposal;
 use numenomics_vnext::types::{InferenceOutcome, ModelInput, Route, SimulatorModel};

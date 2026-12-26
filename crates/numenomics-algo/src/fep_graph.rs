@@ -36,12 +36,12 @@ use numenomics_core::result::{
     RunProvenance, TailIndexOutcome,
 };
 use numenomics_core::rng::{PhaseDomain, RNG_SPEC_ID, Substream};
+use numenomics_core::special::{log_sum_exp, sigmoid};
 use numenomics_diag::psis::{TiedWeightsPolicy, compute_hz_psis};
 use serde::{Deserialize, Serialize};
 
 use crate::math::{
-    chol_mvt_log_density, invert_precision_chol, log_sum_exp, sample_chi2, solve_chol_vec,
-    stabilized_cholesky,
+    chol_mvt_log_density, invert_precision_chol, sample_chi2, solve_chol_vec, stabilized_cholesky,
 };
 
 /// Structured error returned by Paper 06 FEP perturbation graph routines.
@@ -523,16 +523,6 @@ impl ConditionalStudentT {
     fn log_density(&self, theta_p: &[f64], theta_s: &[f64]) -> f64 {
         let mu = self.conditional_mean(theta_s);
         chol_mvt_log_density(theta_p, &mu, &self.chol_l, self.df)
-    }
-}
-
-#[inline]
-fn sigmoid(z: f64) -> f64 {
-    if z >= 0.0 {
-        1.0 / (1.0 + (-z).exp())
-    } else {
-        let ez = z.exp();
-        ez / (1.0 + ez)
     }
 }
 

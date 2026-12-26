@@ -35,6 +35,7 @@ use numenomics_algo::nuts::{
 };
 use numenomics_core::oracle::NormalizationProvenance;
 use numenomics_core::rng::PhaseDomain;
+use numenomics_core::simd;
 use serde::{Deserialize, Serialize};
 
 use crate::cascade::cgtt::MultiDriverCgtt;
@@ -1188,7 +1189,7 @@ fn find_basins(ctx: &Ctx<'_>, diag: &mut CascadeDiagnostics) -> Option<Multipath
                     .iter()
                     .map(|b| {
                         let z = b.q.whiten(&draws[i]);
-                        linalg::dot(&z, &z)
+                        simd::dot(&z, &z)
                     })
                     .fold(f64::INFINITY, f64::min)
             };
@@ -1249,7 +1250,7 @@ fn probe_off_axis_wells(guard: &BudgetedTarget<'_>, r: &mut MultipathReference, 
     'directions: for i in 0..64 {
         let radius = if i % 2 == 0 { 10.0 } else { 20.0 };
         let dir = sampling::std_normal_vec(&mut rng, d);
-        let norm = linalg::dot(&dir, &dir).sqrt().max(f64::MIN_POSITIVE);
+        let norm = simd::dot(&dir, &dir).sqrt().max(f64::MIN_POSITIVE);
         for sign in [-1.0, 1.0] {
             let mut z: Vec<_> = dir.iter().map(|x| sign * radius * x / norm).collect();
             let mut last = f64::NEG_INFINITY;
@@ -1268,7 +1269,7 @@ fn probe_off_axis_wells(guard: &BudgetedTarget<'_>, r: &mut MultipathReference, 
                     .iter()
                     .map(|b| {
                         let v = b.q.whiten(&x);
-                        (&b.mode, linalg::dot(&v, &v))
+                        (&b.mode, simd::dot(&v, &v))
                     })
                     .min_by(|a, b| a.1.total_cmp(&b.1))
                     .unwrap();
@@ -1276,7 +1277,7 @@ fn probe_off_axis_wells(guard: &BudgetedTarget<'_>, r: &mut MultipathReference, 
                     break;
                 }
                 let delta = linalg::mul_lower_t(&q.chol, d, &grad);
-                let speed = linalg::dot(&delta, &delta).sqrt();
+                let speed = simd::dot(&delta, &delta).sqrt();
                 if !speed.is_finite() {
                     break;
                 }
@@ -1306,7 +1307,7 @@ fn probe_off_axis_wells(guard: &BudgetedTarget<'_>, r: &mut MultipathReference, 
         }
         if r.basins.iter().any(|b| {
             let v = b.q.whiten(&x);
-            linalg::dot(&v, &v) < 9.0
+            simd::dot(&v, &v) < 9.0
         }) {
             continue;
         }
@@ -1334,7 +1335,7 @@ fn probe_distant_well(guard: &BudgetedTarget<'_>, r: &mut MultipathReference, bu
         } else {
             sampling::std_normal_vec(&mut rng, d)
         };
-        let norm = linalg::dot(&dir, &dir).sqrt().max(f64::MIN_POSITIVE);
+        let norm = simd::dot(&dir, &dir).sqrt().max(f64::MIN_POSITIVE);
         for x in &mut dir {
             *x /= norm;
         }
@@ -1368,7 +1369,9 @@ fn probe_distant_well(guard: &BudgetedTarget<'_>, r: &mut MultipathReference, bu
 fn halton_normal(index: usize, d: usize) -> Vec<f64> {
     [2, 3, 5, 7, 11, 13, 17, 19][..d]
         .iter()
-        .map(|&base| crate::num::norm_quantile(crate::tce::polish::halton_value(index, base)))
+        .map(|&base| {
+            numenomics_core::special::normal_quantile(crate::tce::polish::halton_value(index, base))
+        })
         .collect()
 }
 
@@ -1867,13 +1870,15 @@ fn local_hessian_prewhitener(
         let min_lam = vals.iter().copied().fold(f64::INFINITY, f64::min);
         if min_lam > 1e-8 && max_lam < 1e8 {
             let mut cov = linalg::eig_rebuild(&vals, &vecs, d, f64::recip);
-            if linalg::cholesky(&mut cov, d).is_ok() && cov.iter().all(|v| v.is_finite()) {
+            if numenomics_ir::linalg::cholesky_f64(&mut cov, d).is_ok()
+                && cov.iter().all(|v| v.is_finite())
+            {
                 best = Some((center.clone(), cov));
             }
         }
         let inv = linalg::eig_rebuild(&vals, &vecs, d, |lam| lam.abs().max(0.5).recip());
         let step = linalg::matvec(&inv, d, d, &g0);
-        let len = linalg::dot(&step, &step).sqrt();
+        let len = simd::dot(&step, &step).sqrt();
         if len < 1e-6 || max_lam > 1e7 {
             break;
         }
@@ -1963,7 +1968,7 @@ fn gaussian_discrepancy(ctx: &Ctx<'_>, center: &[f64], chol: &[f64]) -> (f64, Op
         for (xi, mu) in x.iter_mut().zip(center) {
             *xi += mu;
         }
-        let delta = guard.log_density(&x) - lp + 0.5 * linalg::dot(&z, &z);
+        let delta = guard.log_density(&x) - lp + 0.5 * simd::dot(&z, &z);
         if !delta.is_finite() {
             worst = f64::INFINITY;
         } else {
@@ -1990,12 +1995,12 @@ fn driver_chol(map: &MultiDriverCgtt, chol: &[f64]) -> Vec<f64> {
     let mut block = vec![0.0; r * r];
     for i in 0..r {
         for j in 0..r {
-            block[i * r + j] = linalg::dot(&projected[i], &projected[j]);
+            block[i * r + j] = simd::dot(&projected[i], &projected[j]);
         }
     }
     let (vals, vecs) = linalg::sym_eig(&block, r);
     let mut block = linalg::eig_rebuild(&vals, &vecs, r, |v| v.clamp(1e-6, 1e6));
-    if linalg::cholesky(&mut block, r).is_ok() {
+    if numenomics_ir::linalg::cholesky_f64(&mut block, r).is_ok() {
         for i in 0..r {
             out[i * d..=i * d + i].copy_from_slice(&block[i * r..=i * r + i]);
         }
@@ -2375,7 +2380,7 @@ fn fit_with_seeded(
                         })
                         .collect();
                     geometry.set_diagonal(mean, diag_sd);
-                } else if linalg::cholesky(&mut cov, d).is_ok() {
+                } else if numenomics_ir::linalg::cholesky_f64(&mut cov, d).is_ok() {
                     geometry.set_dense(mean, cov);
                 }
             }
@@ -2503,7 +2508,7 @@ fn try_exact_hessian_whitening(
     // Fast path: direct Cholesky of `P` -> `chol_solve` + `chol_inverse` -> Cholesky of `Sigma`.
     let cholesky_fast = || -> Option<(Vec<f64>, Vec<f64>)> {
         let mut p_chol = p_raw.clone();
-        linalg::cholesky(&mut p_chol, d).ok()?;
+        numenomics_ir::linalg::cholesky_f64(&mut p_chol, d).ok()?;
         let delta = linalg::chol_solve(&p_chol, d, &g0);
         if !delta.iter().all(|v| v.is_finite()) {
             return None;
@@ -2519,7 +2524,7 @@ fn try_exact_hessian_whitening(
         if !cov.iter().all(|v| v.is_finite()) {
             return None;
         }
-        linalg::cholesky(&mut cov, d).ok()?;
+        numenomics_ir::linalg::cholesky_f64(&mut cov, d).ok()?;
         Some((cov, delta))
     };
 
@@ -2535,7 +2540,7 @@ fn try_exact_hessian_whitening(
         let floor = (max_lam * 1e-10).max(1e-8);
         let mut chol = linalg::eig_rebuild(&vals, &vecs, d, |lam| 1.0 / lam.max(floor));
         let delta = linalg::matvec(&chol, d, d, &g0);
-        linalg::cholesky(&mut chol, d).ok()?;
+        numenomics_ir::linalg::cholesky_f64(&mut chol, d).ok()?;
         (chol, delta)
     };
 
@@ -4235,7 +4240,7 @@ mod tests {
             |q: &[f64], g: &mut [f64]| {
                 g[0] = -4.0 * q[0];
                 g[1] = -0.25 * q[1];
-                0.5 * linalg::dot(q, g)
+                0.5 * simd::dot(q, g)
             },
         );
         let initial = [1.5, -2.0];
@@ -4312,7 +4317,7 @@ mod tests {
         // A wide direction oblique to every coordinate in the diagonal chart.
         let lp = move |q: &[f64]| {
             let proj = q.iter().sum::<f64>();
-            -0.5 * (linalg::dot(q, q) - (63.0 / 64.0) * proj * proj / d as f64)
+            -0.5 * (simd::dot(q, q) - (63.0 / 64.0) * proj * proj / d as f64)
         };
         let target = FnTarget::new(d, lp, move |q: &[f64], g: &mut [f64]| {
             let center = (63.0 / 64.0) * q.iter().sum::<f64>() / d as f64;
@@ -4374,10 +4379,10 @@ mod tests {
         };
         let target = FnTarget::new(
             3,
-            |x| crate::num::logsumexp(&scores(x)),
+            |x| numenomics_core::special::log_sum_exp(&scores(x)),
             |x, g| {
                 let lps = scores(x);
-                let lp = crate::num::logsumexp(&lps);
+                let lp = numenomics_core::special::log_sum_exp(&lps);
                 for j in 0..3 {
                     g[j] = centers
                         .iter()
@@ -4420,10 +4425,10 @@ mod tests {
         };
         let target = FnTarget::new(
             1,
-            |x| crate::num::logsumexp(&scores(x)),
+            |x| numenomics_core::special::log_sum_exp(&scores(x)),
             |x, g| {
                 let lps = scores(x);
-                let lp = crate::num::logsumexp(&lps);
+                let lp = numenomics_core::special::log_sum_exp(&lps);
                 g[0] = 5.0 * ((lps[1] - lp).exp() - (lps[0] - lp).exp()) - x[0];
                 lp
             },
@@ -4456,11 +4461,11 @@ mod tests {
         use crate::tce::pathfinder::{discovery_launch_cap, pathfinder};
         let center = [3.0, -4.0];
         let lp = |x: &[f64]| {
-            let z = linalg::dot(x, &center).abs();
-            -0.5 * (linalg::dot(x, x) + 25.0) + z + (-2.0 * z).exp().ln_1p()
+            let z = simd::dot(x, &center).abs();
+            -0.5 * (simd::dot(x, x) + 25.0) + z + (-2.0 * z).exp().ln_1p()
         };
         let target = FnTarget::new(2, lp, |x: &[f64], g: &mut [f64]| {
-            let tangent = linalg::dot(x, &center).tanh();
+            let tangent = simd::dot(x, &center).tanh();
             for j in 0..2 {
                 g[j] = center[j] * tangent - x[j];
             }
@@ -4475,7 +4480,7 @@ mod tests {
         probe_distant_well(&guard, &mut reference, 1000);
         assert_eq!(reference.basins.len(), 2);
         let means = reference.dispersed_starts(2);
-        assert!(linalg::dot(means[0], means[1]) < -20.0);
+        assert!(simd::dot(means[0], means[1]) < -20.0);
     }
 
     #[test]
@@ -4590,12 +4595,12 @@ mod tests {
             |x: &[f64]| {
                 let a = -0.5 * ((x[0] + 4.0).powi(2) + x[1] * x[1] + x[2] * x[2] + x[3] * x[3]);
                 let b = -0.5 * ((x[0] - 4.0).powi(2) + x[1] * x[1] + x[2] * x[2] + x[3] * x[3]);
-                crate::num::logsumexp(&[a, b])
+                numenomics_core::special::log_sum_exp(&[a, b])
             },
             |x: &[f64], g: &mut [f64]| {
                 let a = -0.5 * ((x[0] + 4.0).powi(2) + x[1] * x[1] + x[2] * x[2] + x[3] * x[3]);
                 let b = -0.5 * ((x[0] - 4.0).powi(2) + x[1] * x[1] + x[2] * x[2] + x[3] * x[3]);
-                let m = crate::num::logsumexp(&[a, b]);
+                let m = numenomics_core::special::log_sum_exp(&[a, b]);
                 let (pa, pb) = ((a - m).exp(), (b - m).exp());
                 g[0] = -pa * (x[0] + 4.0) - pb * (x[0] - 4.0);
                 g[1] = -x[1];
@@ -4689,7 +4694,7 @@ mod tests {
                     }
                     lps[k] = -0.5 * (nu + d as f64) * (r2 / nu).ln_1p();
                 }
-                crate::num::logsumexp(&lps)
+                numenomics_core::special::log_sum_exp(&lps)
             },
             move |x: &[f64], g: &mut [f64]| {
                 let centers = [-8.0_f64, 0.0, 8.0];
@@ -4703,7 +4708,7 @@ mod tests {
                     r2s[k] = r2;
                     lps[k] = -0.5 * (nu + d as f64) * (r2 / nu).ln_1p();
                 }
-                let m = crate::num::logsumexp(&lps);
+                let m = numenomics_core::special::log_sum_exp(&lps);
                 let ps: [f64; 3] = [(lps[0] - m).exp(), (lps[1] - m).exp(), (lps[2] - m).exp()];
                 g.fill(0.0);
                 for (k, &c) in centers.iter().enumerate() {

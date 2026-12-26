@@ -32,8 +32,9 @@ use faer::linalg::matmul::matmul;
 use faer::{Accum, Mat, Par, Spec};
 use serde::{Deserialize, Serialize};
 
-use crate::num::{kish_ess, norm_quantile, weighted_mean_var};
+use crate::num::{kish_ess, weighted_mean_var};
 use crate::tce::polish::estimate_tail_nu_weighted;
+use numenomics_core::special::normal_quantile;
 
 /// `O(p^3)` Cholesky compute bound for dense ZV Gram-matrix solves; beyond this
 /// basis dimension we fall back to coordinate-wise 1-parameter ZV.
@@ -423,7 +424,7 @@ fn passes_stein_guards(
             }
         }
     }
-    let z_crit = norm_quantile(1.0 - alpha.clamp(1e-12, 0.5) / (4.0 * d as f64));
+    let z_crit = normal_quantile(1.0 - alpha.clamp(1e-12, 0.5) / (4.0 * d as f64));
     for j in 0..d {
         let vgj = vg[j] * var_scale;
         mq[j] *= inv_w;
@@ -1391,12 +1392,12 @@ mod tests {
 
     #[test]
     fn zv_stein_rejects_truncated_normal() {
-        use crate::num::norm_cdf;
+        use numenomics_core::special::normal_cdf;
         let n = 1024usize;
-        let a = norm_cdf(-1.0);
-        let b = norm_cdf(1.0);
+        let a = normal_cdf(-1.0);
+        let b = normal_cdf(1.0);
         let x: Vec<Vec<f64>> = (0..n)
-            .map(|i| vec![norm_quantile(a + (b - a) * (i as f64 + 0.5) / n as f64)])
+            .map(|i| vec![normal_quantile(a + (b - a) * (i as f64 + 0.5) / n as f64)])
             .collect();
         let g: Vec<Vec<f64>> = x.iter().map(|v| vec![-v[0]]).collect();
         assert!(

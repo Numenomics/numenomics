@@ -19,6 +19,7 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 
 use numenomics_core::rng::{PhaseDomain, Substream};
+use numenomics_core::simd::dot;
 use numenomics_kernels::heavy_tail::tail_geometry_is_laplace;
 
 use crate::cascade::engine::scout::DiscoveredBasin;
@@ -27,10 +28,10 @@ use crate::cascade::harmonic_window::{
 };
 use crate::error::VNextError;
 use crate::linalg;
-use crate::num::{HALF_LN_2PI, lgamma, logsumexp};
 use crate::sampling::{self, StreamTag};
 use crate::target::Target;
 use crate::tce::pathfinder::MultipathReference;
+use numenomics_core::special::{HALF_LN_2PI, lgamma, log_sum_exp};
 
 /// Stack scratch capacity before falling back to thread-local reusable buffers.
 const STACK_SCRATCH_CAP: usize = 128;
@@ -333,11 +334,6 @@ impl RadialF2 {
         }
         r
     }
-}
-
-#[inline]
-fn dot(a: &[f64], b: &[f64]) -> f64 {
-    a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
 
 #[inline]
@@ -1081,7 +1077,7 @@ impl StudentTMixture {
             for ((slot, c), &lw) in terms.iter_mut().zip(&self.components).zip(&self.log_w) {
                 *slot = lw + c.log_density(x);
             }
-            logsumexp(terms)
+            log_sum_exp(terms)
         })
     }
 
@@ -1101,7 +1097,7 @@ impl StudentTMixture {
                     terms[j] = lw + lp;
                     r2s[j] = r2;
                 }
-                let lse = logsumexp(terms);
+                let lse = log_sum_exp(terms);
                 if !lse.is_finite() {
                     return f64::NEG_INFINITY;
                 }
@@ -1160,7 +1156,7 @@ impl StudentTMixture {
                     lw + c.log_density(&x)
                 };
             }
-            logsumexp(terms)
+            log_sum_exp(terms)
         });
         (x, lq)
     }
@@ -1738,7 +1734,7 @@ impl<'t> MultiChartResidualBridge<'t> {
         for i in 0..d {
             cov[i * d + i] += 1e-9;
         }
-        linalg::cholesky(&mut cov, d)?;
+        numenomics_ir::linalg::cholesky_f64(&mut cov, d)?;
 
         let mode_specs: Vec<ModeChartSpec> = valid
             .iter()
@@ -1783,7 +1779,7 @@ impl<'t> MultiChartResidualBridge<'t> {
         for i in 0..d {
             cov[i * d + i] += 1e-9;
         }
-        linalg::cholesky(&mut cov, d)?;
+        numenomics_ir::linalg::cholesky_f64(&mut cov, d)?;
         let mut mode_specs = Vec::with_capacity(reference.basins.len());
         for b in &reference.basins {
             let (chart_scale, chart_log_det) = ChartScaleRep::from_dense(b.q.chol.clone(), d)?;
@@ -1974,7 +1970,7 @@ impl<'t> MultiChartResidualBridge<'t> {
             for ((slot, c), &lw) in terms.iter_mut().zip(&self.charts).zip(&self.log_w) {
                 *slot = lw + c.log_q(x);
             }
-            logsumexp(terms)
+            log_sum_exp(terms)
         })
     }
 
@@ -1986,7 +1982,7 @@ impl<'t> MultiChartResidualBridge<'t> {
     }
 
     /// Two-pass zero-allocation mixture log density + scaled gradient accumulation:
-    /// Pass 1 computes whitened `u_j = L_j^{-1}(x - c_j)` and log-weights `l_j`, then `lq = logsumexp`;
+    /// Pass 1 computes whitened `u_j = L_j^{-1}(x - c_j)` and log-weights `l_j`, then `lq = log_sum_exp`;
     /// Pass 2 evaluates radial scaling and `solve_upper_t` ONLY for charts with `l_j - lq > -45.0`
     /// (`DiagonalChartAndRqmc.lean`: `responsibility_pruning_log_threshold_bound`).
     fn log_q_grad_accum(&self, x: &[f64], g: &mut [f64], sign: f64) -> f64 {
@@ -2000,7 +1996,7 @@ impl<'t> MultiChartResidualBridge<'t> {
                     terms[j] = lw + l;
                     rad_scales[j] = rs;
                 }
-                let lq = logsumexp(terms);
+                let lq = log_sum_exp(terms);
                 if lq.is_finite() {
                     with_scratch(&SCRATCH_D, d, |g_tmp| {
                         for (j, (&l, &rs)) in terms.iter().zip(rad_scales.iter()).enumerate() {
@@ -2263,7 +2259,7 @@ impl<'t> MultiChartResidualBridge<'t> {
             .zip(&self.log_w)
             .map(|(c, lw)| lw + c.log_q(&x_prop))
             .collect();
-        let lq_prop = logsumexp(&terms);
+        let lq_prop = log_sum_exp(&terms);
         if !lq_prop.is_finite() {
             return false;
         }
@@ -2877,13 +2873,13 @@ mod tests {
             evals_cached.fetch_add(1, Ordering::Relaxed);
             let a = -0.5 * ((x[0] + 3.0).powi(2) + x[1] * x[1]);
             let b = -0.5 * ((x[0] - 3.0).powi(2) + x[1] * x[1]);
-            logsumexp(&[a, b])
+            log_sum_exp(&[a, b])
         };
         let t_g_c = |x: &[f64], g: &mut [f64]| {
             evals_cached.fetch_add(1, Ordering::Relaxed);
             let a = -0.5 * ((x[0] + 3.0).powi(2) + x[1] * x[1]);
             let b = -0.5 * ((x[0] - 3.0).powi(2) + x[1] * x[1]);
-            let m = logsumexp(&[a, b]);
+            let m = log_sum_exp(&[a, b]);
             let (pa, pb) = ((a - m).exp(), (b - m).exp());
             g[0] = -pa * (x[0] + 3.0) - pb * (x[0] - 3.0);
             g[1] = -x[1];
@@ -2893,13 +2889,13 @@ mod tests {
             evals_uncached.fetch_add(1, Ordering::Relaxed);
             let a = -0.5 * ((x[0] + 3.0).powi(2) + x[1] * x[1]);
             let b = -0.5 * ((x[0] - 3.0).powi(2) + x[1] * x[1]);
-            logsumexp(&[a, b])
+            log_sum_exp(&[a, b])
         };
         let t_g_u = |x: &[f64], g: &mut [f64]| {
             evals_uncached.fetch_add(1, Ordering::Relaxed);
             let a = -0.5 * ((x[0] + 3.0).powi(2) + x[1] * x[1]);
             let b = -0.5 * ((x[0] - 3.0).powi(2) + x[1] * x[1]);
-            let m = logsumexp(&[a, b]);
+            let m = log_sum_exp(&[a, b]);
             let (pa, pb) = ((a - m).exp(), (b - m).exp());
             g[0] = -pa * (x[0] + 3.0) - pb * (x[0] - 3.0);
             g[1] = -x[1];
@@ -2962,7 +2958,7 @@ mod tests {
                     let r2: f64 = x.iter().zip(c).map(|(a, b)| (a - b).powi(2)).sum();
                     -0.5 * (nu_true + d as f64) * (r2 / nu_true).ln_1p()
                 };
-                logsumexp(&[lt(&c1), lt(&c2)])
+                log_sum_exp(&[lt(&c1), lt(&c2)])
             },
             move |x: &[f64], g: &mut [f64]| {
                 let c1 = [-4.0, 0.0, 0.0, 0.0];
@@ -2972,7 +2968,7 @@ mod tests {
                     -0.5 * (nu_true + d as f64) * (r2 / nu_true).ln_1p()
                 };
                 let (l1, l2) = (lt(&c1), lt(&c2));
-                let m = logsumexp(&[l1, l2]);
+                let m = log_sum_exp(&[l1, l2]);
                 let (p1, p2) = ((l1 - m).exp(), (l2 - m).exp());
                 let r2_1: f64 = x.iter().zip(&c1).map(|(a, b)| (a - b).powi(2)).sum();
                 let r2_2: f64 = x.iter().zip(&c2).map(|(a, b)| (a - b).powi(2)).sum();
@@ -3285,13 +3281,13 @@ mod tests {
                     let tail_sq: f64 = x[1..].iter().map(|v| v * v).sum();
                     let a = -0.5 * ((x[0] + sep).powi(2) + tail_sq);
                     let b = -0.5 * ((x[0] - sep).powi(2) + tail_sq);
-                    logsumexp(&[a, b])
+                    log_sum_exp(&[a, b])
                 },
                 move |x: &[f64], g: &mut [f64]| {
                     let tail_sq: f64 = x[1..].iter().map(|v| v * v).sum();
                     let a = -0.5 * ((x[0] + sep).powi(2) + tail_sq);
                     let b = -0.5 * ((x[0] - sep).powi(2) + tail_sq);
-                    let m = logsumexp(&[a, b]);
+                    let m = log_sum_exp(&[a, b]);
                     let (pa, pb) = ((a - m).exp(), (b - m).exp());
                     g[0] = -pa * (x[0] + sep) - pb * (x[0] - sep);
                     for j in 1..d {

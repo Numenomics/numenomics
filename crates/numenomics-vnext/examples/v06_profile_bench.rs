@@ -23,6 +23,7 @@ use std::time::Instant;
 use numenomics_algo::nuts::LowRankDiagMetric;
 use numenomics_core::oracle::NormalizationProvenance;
 use numenomics_core::rng::{PhaseDomain, Substream};
+use numenomics_core::simd;
 use numenomics_ir::graph::{Expr, FactorGraph, FactorKind};
 use numenomics_ir::schema::VarType;
 use numenomics_ir::{CompiledScalarExpr, ModelGraph};
@@ -66,7 +67,7 @@ fn make_spd_cholesky(d: usize, seed: u64) -> (Vec<f64>, Vec<f64>) {
         }
     }
     let mut l = a.clone();
-    linalg::cholesky(&mut l, d).expect("spd cholesky");
+    numenomics_ir::linalg::cholesky_f64(&mut l, d).expect("spd cholesky");
     (a, l)
 }
 
@@ -93,7 +94,7 @@ fn bench_linalg_micro() {
         let (mat, chol) = make_spd_cholesky(d, 100 + d as u64);
 
         let (dot_ns, _) = bench_ns(2000, 40.0, || {
-            black_box(linalg::dot(black_box(&a), black_box(&b)));
+            black_box(simd::dot(black_box(&a), black_box(&b)));
         });
         let dot_gflops = (2.0 * d as f64) / dot_ns;
 
@@ -105,7 +106,7 @@ fn bench_linalg_micro() {
         let mut scratch = mat.clone();
         let (chol_ns, _) = bench_ns(20, 40.0, || {
             scratch.copy_from_slice(&mat);
-            linalg::cholesky(black_box(&mut scratch), d).unwrap();
+            numenomics_ir::linalg::cholesky_f64(black_box(&mut scratch), d).unwrap();
         });
         let chol_gflops = ((d * d * d) as f64 / 3.0) / chol_ns;
 

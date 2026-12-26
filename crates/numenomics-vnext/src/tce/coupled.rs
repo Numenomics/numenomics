@@ -39,6 +39,7 @@
 //! pair has met.
 
 use numenomics_core::rng::{PhaseDomain, Substream};
+use numenomics_core::special::beta_inc;
 use serde::{Deserialize, Serialize};
 
 use crate::num::{mean, variance};
@@ -126,72 +127,8 @@ impl CoupledConfig {
     }
 }
 
-/// Regularized incomplete beta `I_x(a, b)` (Lentz continued fraction, as in
-/// `tce/hier.rs`), used for Jeffreys Beta quantiles of meeting rates.
-fn reg_incomplete_beta(x: f64, a: f64, b: f64) -> f64 {
-    if x <= 0.0 {
-        return 0.0;
-    }
-    if x >= 1.0 {
-        return 1.0;
-    }
-    let log_bt = crate::num::lgamma(a + b) - crate::num::lgamma(a) - crate::num::lgamma(b)
-        + a * x.ln()
-        + b * (1.0 - x).ln();
-    let bt = log_bt.exp();
-    let cf = |x: f64, a: f64, b: f64| -> f64 {
-        let tiny = 1e-30;
-        let qab = a + b;
-        let qap = a + 1.0;
-        let qam = a - 1.0;
-        let mut c = 1.0;
-        let mut d = 1.0 - qab * x / qap;
-        d = d.recip();
-        if d.abs() < tiny {
-            d = tiny;
-        }
-        let mut h = d;
-        for m in 1..=200 {
-            let mf = f64::from(m);
-            let m2 = 2.0 * mf;
-            let aa = mf * (b - mf) * x / ((qam + m2) * (a + m2));
-            d = 1.0 + aa * d;
-            if d.abs() < tiny {
-                d = tiny;
-            }
-            c = 1.0 + aa / c;
-            if c.abs() < tiny {
-                c = tiny;
-            }
-            d = d.recip();
-            h *= d * c;
-            let aa = -(a + mf) * (qab + mf) * x / ((a + m2) * (qap + m2));
-            d = 1.0 + aa * d;
-            if d.abs() < tiny {
-                d = tiny;
-            }
-            c = 1.0 + aa / c;
-            if c.abs() < tiny {
-                c = tiny;
-            }
-            d = d.recip();
-            let del = d * c;
-            h *= del;
-            if (del - 1.0).abs() < 1e-13 {
-                break;
-            }
-        }
-        h
-    };
-    if x < (a + 1.0) / (a + b + 2.0) {
-        (bt * cf(x, a, b) / a).clamp(0.0, 1.0)
-    } else {
-        (1.0 - bt * cf(1.0 - x, b, a) / b).clamp(0.0, 1.0)
-    }
-}
-
 /// Jeffreys-posterior `alpha`-quantile of a binomial meeting rate:
-/// `Beta(m + 1/2, n - m + 1/2)^{-1}(alpha)` by bisection on [`reg_incomplete_beta`].
+/// `Beta(m + 1/2, n - m + 1/2)^{-1}(alpha)` by bisection on [`beta_inc`].
 /// With no pilot attempts (`n = 0`) the lower bound is `0`.
 #[must_use]
 pub fn jeffreys_lcb(meets: usize, attempts: usize, alpha: f64) -> f64 {
@@ -202,7 +139,7 @@ pub fn jeffreys_lcb(meets: usize, attempts: usize, alpha: f64) -> f64 {
     let (mut lo, mut hi) = (0.0_f64, 1.0_f64);
     for _ in 0..80 {
         let mid = f64::midpoint(lo, hi);
-        if reg_incomplete_beta(mid, a, b) < alpha {
+        if beta_inc(a, b, mid, 1.0 - mid) < alpha {
             lo = mid;
         } else {
             hi = mid;
@@ -1246,7 +1183,7 @@ mod tests {
         let logq = move |x: &[f64]| {
             let t0 = (0.5_f64).ln() + GaussianProposal::isotropic(vec![m0], s).log_prob(x);
             let t1 = (0.5_f64).ln() + GaussianProposal::isotropic(vec![m1], s).log_prob(x);
-            crate::num::logsumexp(&[t0, t1])
+            numenomics_core::special::log_sum_exp(&[t0, t1])
         };
         let tgt = FnTarget::new(
             1,

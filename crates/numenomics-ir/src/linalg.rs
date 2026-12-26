@@ -3,12 +3,16 @@
 //! The generic path differentiates exactly through jets and encloses through intervals.
 //! With the `faer` feature, large `f64` factorizations dispatch to `faer`'s blocked LLT.
 
+use numenomics_core::simd;
+
 use crate::error::{IrError, IrResult};
 use crate::scalar::Real;
 
-/// Size from which `f64` factorizations use `faer` (when the feature is enabled).
+/// Size from which `f64` factorizations use `faer` (when the feature is enabled). It is as fast
+/// as the kernel of `numenomics-core` or faster from here on: 1.3 to 1.9 times at 32, 1.0 to 1.3
+/// at 48 to 384 (measured on `x86_64` with AVX2).
 #[cfg(feature = "faer")]
-const FAER_MIN_DIM: usize = 48;
+const FAER_MIN_DIM: usize = 32;
 
 /// In-place lower Cholesky `A = L L^T` of a row-major `n x n` SPD matrix (upper triangle
 /// is zeroed).
@@ -50,7 +54,7 @@ pub fn cholesky_in_place<T: Real>(a: &mut [T], n: usize) -> IrResult<()> {
     Ok(())
 }
 
-/// `f64` Cholesky with the `faer` fast path for large matrices.
+/// `f64` Cholesky of a row-major matrix: [`simd::cholesky_in_place`], or `faer` for large ones.
 ///
 /// # Errors
 /// Returns [`IrError::NotPositiveDefinite`] when the matrix is not SPD.
@@ -59,7 +63,14 @@ pub fn cholesky_f64(a: &mut [f64], n: usize) -> IrResult<()> {
     if n >= FAER_MIN_DIM {
         return cholesky_faer(a, n);
     }
-    cholesky_in_place(a, n)
+    if a.len() != n * n {
+        return Err(IrError::DimensionMismatch {
+            expected: n * n,
+            actual: a.len(),
+        });
+    }
+    simd::cholesky_in_place(a, n)
+        .map_err(|(j, d)| IrError::NotPositiveDefinite(format!("pivot {j} = {d:?}")))
 }
 
 /// Thread-local `faer` scratch memory reused across factorizations (no per-call

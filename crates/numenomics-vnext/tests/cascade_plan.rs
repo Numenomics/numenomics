@@ -22,12 +22,13 @@
 )]
 
 use numenomics_core::rng::{PhaseDomain, Substream};
+use numenomics_core::simd;
+use numenomics_core::special::{lgamma, log_sum_exp};
 use numenomics_vnext::cascade::{
     CascadeKernel, CascadeRunConfig, CoupledBurnInCertification, DiscoveryConfig,
     MultiChartResidualBridge, certify_uncensored_coupled_burnin, discover_conditional_subspace,
     discover_conditional_subspace_with_cancel, run_cascade, run_cascade_with_plan,
 };
-use numenomics_vnext::num::{lgamma, logsumexp};
 use numenomics_vnext::target::{FnTarget, Target};
 use numenomics_vnext::tce::proposal::{GaussianProposal, MixtureProposal};
 
@@ -339,7 +340,7 @@ fn bimodal_lp_grad(x: &[f64], g: &mut [f64]) -> f64 {
     let (l1, g1) = t2_component(x, &MU_RIGHT);
     let a = W_LEFT.ln() + l0;
     let b = (1.0 - W_LEFT).ln() + l1;
-    let lp = logsumexp(&[a, b]);
+    let lp = log_sum_exp(&[a, b]);
     let (r0, r1) = ((a - lp).exp(), (b - lp).exp());
     if g.len() == x.len() {
         for i in 0..x.len() {
@@ -355,7 +356,7 @@ fn left_responsibility(x: &[f64]) -> f64 {
     let (l1, _) = t2_component(x, &MU_RIGHT);
     let a = W_LEFT.ln() + l0;
     let b = (1.0 - W_LEFT).ln() + l1;
-    (a - logsumexp(&[a, b])).exp()
+    (a - log_sum_exp(&[a, b])).exp()
 }
 
 fn bimodal_t2() -> impl Target {
@@ -870,7 +871,7 @@ fn rotated_elliptical<'a>(
             None => (-0.5 * radius2, -1.0),
         };
         for (g, row) in grad.iter_mut().zip(q.chunks_exact(d)) {
-            *g = factor * numenomics_vnext::linalg::dot(row, &z);
+            *g = factor * simd::dot(row, &z);
         }
         lp
     };
@@ -1214,7 +1215,7 @@ fn nested_2d_spike_and_slab_discovers_spike_and_routes_to_bridge() {
     let target = fd_target(|x| {
         let component =
             |dx: f64, dy: f64, sd: f64| -0.5 * (dx * dx + dy * dy) / sd.powi(2) - 2.0 * sd.ln();
-        logsumexp(&[
+        log_sum_exp(&[
             component(x[0], x[1], 1.6),
             component(x[0] - 1.0, x[1] + 0.8, 0.07),
         ])

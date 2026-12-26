@@ -14,70 +14,9 @@
 
 use numenomics_core::oracle::NormalizationProvenance;
 use numenomics_core::rng::Substream;
+use numenomics_core::special::beta_inc;
 
-use crate::num::lgamma;
 use crate::target::Target;
-
-/// Regularized incomplete beta function `I_x(a, b)` via Lentz's continued fraction
-/// (Numerical Recipes / DLMF 8.17.22), exact to ~1e-13 for `a, b > 0, x in [0, 1]`.
-fn reg_incomplete_beta(x: f64, a: f64, b: f64) -> f64 {
-    if x <= 0.0 {
-        return 0.0;
-    }
-    if x >= 1.0 {
-        return 1.0;
-    }
-    let log_bt = lgamma(a + b) - lgamma(a) - lgamma(b) + a * x.ln() + b * (1.0 - x).ln();
-    let bt = log_bt.exp();
-    let cf = |x: f64, a: f64, b: f64| -> f64 {
-        let tiny = 1e-30;
-        let qab = a + b;
-        let qap = a + 1.0;
-        let qam = a - 1.0;
-        let mut c = 1.0;
-        let mut d = (1.0 - qab * x / qap).recip();
-        if d.abs() < tiny {
-            d = tiny;
-        }
-        let mut h = d;
-        for m in 1..=200 {
-            let mf = f64::from(m);
-            let m2 = 2.0 * mf;
-            let aa = mf * (b - mf) * x / ((qam + m2) * (a + m2));
-            d = 1.0 + aa * d;
-            if d.abs() < tiny {
-                d = tiny;
-            }
-            c = 1.0 + aa / c;
-            if c.abs() < tiny {
-                c = tiny;
-            }
-            d = d.recip();
-            h *= d * c;
-            let aa = -(a + mf) * (qab + mf) * x / ((a + m2) * (qap + m2));
-            d = 1.0 + aa * d;
-            if d.abs() < tiny {
-                d = tiny;
-            }
-            c = 1.0 + aa / c;
-            if c.abs() < tiny {
-                c = tiny;
-            }
-            d = d.recip();
-            let del = d * c;
-            h *= del;
-            if (del - 1.0).abs() < 1e-13 {
-                break;
-            }
-        }
-        h
-    };
-    if x < (a + 1.0) / (a + b + 2.0) {
-        (bt * cf(x, a, b) / a).clamp(0.0, 1.0)
-    } else {
-        (1.0 - bt * cf(1.0 - x, b, a) / b).clamp(0.0, 1.0)
-    }
-}
 
 /// Exact finite-sample upper `alpha_tail` quantile of `F(1, df2)`:
 /// `P(F(1, df2) >= f) = I_{df2 / (df2 + f)}(df2 / 2, 1 / 2) = alpha_tail`.
@@ -89,7 +28,7 @@ pub fn f1_upper_quantile(df2: f64, alpha_tail: f64) -> f64 {
     let (mut lo, mut hi) = (0.0_f64, 1.0_f64);
     for _ in 0..80 {
         let mid = f64::midpoint(lo, hi);
-        if reg_incomplete_beta(mid, a, b) < target {
+        if beta_inc(a, b, mid, 1.0 - mid) < target {
             lo = mid;
         } else {
             hi = mid;

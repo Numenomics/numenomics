@@ -1,6 +1,7 @@
 //! Look for a common normal of quadratic slices. See Pudding's FiberNormal.lean.
-use super::{Density, Substream, dot, gradient, norm2};
+use super::{Density, Substream, gradient, norm2};
 use crate::transport::normal as gaussian;
+use numenomics_core::simd::dot;
 use std::f64::consts::PI;
 
 fn unit(mut v: Vec<f64>) -> Option<Vec<f64>> {

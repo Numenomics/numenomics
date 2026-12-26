@@ -47,11 +47,9 @@
 use core::fmt;
 use std::collections::BTreeMap;
 
+use crate::math::cholesky_mat;
 use faer::diag::Diag;
 use faer::dyn_stack::{MemBuffer, MemStack};
-use faer::linalg::cholesky::llt::factor::{
-    LltRegularization, cholesky_in_place, cholesky_in_place_scratch,
-};
 use faer::linalg::evd::{ComputeEigenvectors, self_adjoint_evd, self_adjoint_evd_scratch};
 use faer::linalg::lu::partial_pivoting::factor::{lu_in_place, lu_in_place_scratch};
 use faer::linalg::lu::partial_pivoting::solve::{
@@ -62,9 +60,9 @@ use faer::linalg::triangular_solve::{
 };
 use faer::{Accum, Mat, MatRef, Par, Spec};
 use numenomics_core::rng::{PhaseDomain, Substream};
+use numenomics_core::special::{HALF_LN_2PI, log_sum_exp, normal_cdf, normal_quantile};
 use serde::{Deserialize, Serialize};
 
-const LN_2PI: f64 = 1.837_877_066_409_345_5;
 const TAU_EPS: f64 = 1e-14;
 /// `|kappa|` below this: the HJB operator is the heat equation.
 const KAPPA_HEAT: f64 = 1e-12;
@@ -204,108 +202,6 @@ impl fmt::Display for PdeError {
 impl std::error::Error for PdeError {}
 
 // ---------------------------------------------------------------------------
-// Special functions
-// ---------------------------------------------------------------------------
-
-/// Complementary error function, ~1e-15 relative accuracy (series / continued fraction).
-#[must_use]
-pub fn erfc(x: f64) -> f64 {
-    if x.is_nan() {
-        return f64::NAN;
-    }
-    if x < 0.0 {
-        return 2.0 - erfc(-x);
-    }
-    if x < 2.5 {
-        // erf(x) = 2/sqrt(pi) e^{-x^2} sum_n (2x^2)^n x / (1*3*...*(2n+1)), all terms positive.
-        let x2 = x * x;
-        let mut term = x;
-        let mut sum = x;
-        let mut n = 0.0;
-        loop {
-            n += 1.0;
-            term *= 2.0 * x2 / (2.0 * n + 1.0);
-            sum += term;
-            if term <= sum * 1e-17 {
-                break;
-            }
-        }
-        1.0 - core::f64::consts::FRAC_2_SQRT_PI * (-x2).exp() * sum
-    } else {
-        // erfc(x) = e^{-x^2}/sqrt(pi) / (x + (1/2)/(x + 1/(x + (3/2)/(x + ...)))), backward evaluation.
-        let mut f = x;
-        for k in (1..=160).rev() {
-            f = x + (f64::from(k) * 0.5) / f;
-        }
-        (-x * x).exp() / (core::f64::consts::PI.sqrt() * f)
-    }
-}
-
-/// Standard normal CDF `Phi(x)`.
-#[must_use]
-pub fn ndtr(x: f64) -> f64 {
-    0.5 * erfc(-x * core::f64::consts::FRAC_1_SQRT_2)
-}
-
-/// Standard normal inverse CDF (Acklam rational approximation + one Halley refinement).
-#[must_use]
-pub fn ndtri(p: f64) -> f64 {
-    const A: [f64; 6] = [
-        -3.969683028665376e+01,
-        2.209460984245205e+02,
-        -2.759285104469687e+02,
-        1.383577518672690e+02,
-        -3.066479806614716e+01,
-        2.506628277459239e+00,
-    ];
-    const B: [f64; 5] = [
-        -5.447609879822406e+01,
-        1.615858368580409e+02,
-        -1.556989798598866e+02,
-        6.680131188771972e+01,
-        -1.328068155288572e+01,
-    ];
-    const C: [f64; 6] = [
-        -7.784894002430293e-03,
-        -3.223964580411365e-01,
-        -2.400758277161838e+00,
-        -2.549732539343734e+00,
-        4.374664141464968e+00,
-        2.938163982698783e+00,
-    ];
-    const D: [f64; 4] = [
-        7.784695709041462e-03,
-        3.224671290700398e-01,
-        2.445134137142996e+00,
-        3.754408661907416e+00,
-    ];
-    if p <= 0.0 {
-        return f64::NEG_INFINITY;
-    }
-    if p >= 1.0 {
-        return f64::INFINITY;
-    }
-    let x = if p < 0.02425 {
-        let q = (-2.0 * p.ln()).sqrt();
-        (((((C[0] * q + C[1]) * q + C[2]) * q + C[3]) * q + C[4]) * q + C[5])
-            / ((((D[0] * q + D[1]) * q + D[2]) * q + D[3]) * q + 1.0)
-    } else if p <= 1.0 - 0.02425 {
-        let q = p - 0.5;
-        let r = q * q;
-        (((((A[0] * r + A[1]) * r + A[2]) * r + A[3]) * r + A[4]) * r + A[5]) * q
-            / (((((B[0] * r + B[1]) * r + B[2]) * r + B[3]) * r + B[4]) * r + 1.0)
-    } else {
-        let q = (-2.0 * (1.0 - p).ln()).sqrt();
-        -(((((C[0] * q + C[1]) * q + C[2]) * q + C[3]) * q + C[4]) * q + C[5])
-            / ((((D[0] * q + D[1]) * q + D[2]) * q + D[3]) * q + 1.0)
-    };
-    // Halley step on Phi(x) - p.
-    let e = ndtr(x) - p;
-    let u = e * (2.0 * core::f64::consts::PI).sqrt() * (0.5 * x * x).exp();
-    x - u / (1.0 + 0.5 * x * u)
-}
-
-// ---------------------------------------------------------------------------
 // Randomized QMC: scrambled Halton
 // ---------------------------------------------------------------------------
 
@@ -354,7 +250,7 @@ fn scrambled_halton_normals(d: usize, n: usize, seed: u64) -> Vec<f64> {
                 u += perm[digit as usize] as f64 * f;
                 f *= inv_b;
             }
-            out[i * d + k] = ndtri(u.clamp(1e-12, 1.0 - 1e-12));
+            out[i * d + k] = normal_quantile(u.clamp(1e-12, 1.0 - 1e-12));
         }
     }
     out
@@ -411,55 +307,6 @@ fn mat_vec(a: &Mat<f64>, x: &[f64]) -> Vec<f64> {
     let out_mat = faer::MatMut::from_column_major_slice_mut(&mut out, n, 1);
     faer::linalg::matmul::matmul(out_mat, Accum::Replace, a.as_ref(), x_mat, 1.0, Par::Seq);
     out
-}
-
-/// Lower Cholesky factor via `faer` `Par::Seq` LLT (`None` if not positive definite).
-fn cholesky(a: &Mat<f64>) -> Option<Mat<f64>> {
-    let n = a.nrows();
-    if n == 0 {
-        return Some(Mat::zeros(0, 0));
-    }
-    let mut l = Mat::zeros(n, n);
-    for j in 0..n {
-        let diag = a[(j, j)];
-        if !diag.is_finite() || !(diag > 0.0) {
-            return None;
-        }
-        for i in j..n {
-            let v = a[(i, j)];
-            if !v.is_finite() {
-                return None;
-            }
-            l[(i, j)] = v;
-        }
-    }
-    let mut mem = MemBuffer::new(cholesky_in_place_scratch::<f64>(
-        n,
-        Par::Seq,
-        Spec::default(),
-    ));
-    cholesky_in_place(
-        l.as_mut(),
-        LltRegularization::default(),
-        Par::Seq,
-        MemStack::new(&mut mem),
-        Spec::default(),
-    )
-    .ok()?;
-    for i in 0..n {
-        let d = l[(i, i)];
-        if !d.is_finite() || !(d > 0.0) {
-            return None;
-        }
-    }
-    // `faer::cholesky_in_place` uses the strict upper triangle as workspace; zero it so callers
-    // multiplying by `l` or `l.transpose()` see an exact lower-triangular factor.
-    for j in 1..n {
-        for i in 0..j {
-            l[(i, j)] = 0.0;
-        }
-    }
-    Some(l)
 }
 
 /// Solve `A X = RHS` via partial-pivoting LU with explicit `faer::Par::Seq`.
@@ -1147,7 +994,7 @@ impl<B: PdeBoundary> CascadePdeSolver<B> {
             -0.5 * (self.quadratic.hess[i * d + j] + self.quadratic.hess[j * d + i])
         });
         let chol_opt = if self.quadratic.is_quadratic() {
-            cholesky(&neg_h)
+            cholesky_mat(neg_h.clone())
         } else {
             None
         };
@@ -1162,7 +1009,7 @@ impl<B: PdeBoundary> CascadePdeSolver<B> {
             let k_const =
                 self.quadratic.c + 0.5 * m0.iter().zip(&nh_m0).map(|(a, b)| a * b).sum::<f64>();
             let logdet_negh: f64 = (0..d).map(|i| 2.0 * l[(i, i)].ln()).sum();
-            let log_mass = k_const + 0.5 * (d as f64 * LN_2PI - logdet_negh);
+            let log_mass = k_const + 0.5 * (2.0 * d as f64 * HALF_LN_2PI - logdet_negh);
             self.method = PdeMethod::LyapunovGaussian;
             self.engine = Engine::Lyapunov {
                 a,
@@ -1477,7 +1324,7 @@ impl<B: PdeBoundary> CascadePdeSolver<B> {
         let sym = Mat::from_fn(d, d, |i, j| {
             0.5 * (cov[(i, j)] + cov[(j, i)]) + if i == j { 1e-14 } else { 0.0 }
         });
-        let chol = cholesky(&sym)
+        let chol = cholesky_mat(sym.clone())
             .ok_or_else(|| PdeError::InvalidSpec("cov must be positive definite".into()))?;
         let z = antithetic_nodes(d, 2 * self.spec.n_qmc, self.spec.seed ^ 0xB5B5);
         let m = z.len() / d;
@@ -1536,7 +1383,7 @@ impl<B: PdeBoundary> CascadePdeSolver<B> {
         for a in 0..n_feat {
             gram[(a, a)] *= 1.0 + 1e-12;
         }
-        let gram_chol = cholesky(&gram)
+        let gram_chol = cholesky_mat(gram.clone())
             .ok_or_else(|| PdeError::Numerical("control-variate Gram matrix".into()))?;
         // Precompute u = G^{-1} fmean and linear CV weights w_cv[k] = 1/m - (F_k - fmean)^T u.
         let mut u = mean.clone();
@@ -1651,9 +1498,10 @@ impl<B: PdeBoundary> CascadePdeSolver<B> {
                     vals.iter().sum::<f64>() / m as f64
                 } else {
                     let r = -*kappa / *nu;
-                    let mx = vals.iter().map(|v| r * v).fold(f64::NEG_INFINITY, f64::max);
-                    let lse = mx + vals.iter().map(|v| (r * v - mx).exp()).sum::<f64>().ln();
-                    -(*nu / *kappa) * (lse - (m as f64).ln())
+                    for v in &mut vals {
+                        *v *= r;
+                    }
+                    -(*nu / *kappa) * (log_sum_exp(&vals) - (m as f64).ln())
                 }
             }
             Engine::Lyapunov {
@@ -1673,7 +1521,7 @@ impl<B: PdeBoundary> CascadePdeSolver<B> {
                         let t1 = matmul_bt(ep.as_ref(), ea.as_ref());
                         Mat::from_fn(d, d, |i, j| 0.5 * (t1[(i, j)] + t1[(j, i)]) + c_t[(i, j)])
                     };
-                    let entry = cholesky(&cov_t).map(|l| {
+                    let entry = cholesky_mat(cov_t.clone()).map(|l| {
                         let dm: Vec<f64> = (0..d).map(|i| m0[i] - mu[i]).collect();
                         let em = mat_vec(&ea, &dm);
                         let mean_t: Vec<f64> = (0..d).map(|i| mu[i] + em[i]).collect();
@@ -1691,7 +1539,7 @@ impl<B: PdeBoundary> CascadePdeSolver<B> {
                 let mut diff: Vec<f64> = (0..d).map(|i| x[i] - mean_t[i]).collect();
                 solve_lower(l, &mut diff);
                 let quad: f64 = diff.iter().map(|v| v * v).sum();
-                *log_mass - 0.5 * (d as f64 * LN_2PI + *logdet) - 0.5 * quad
+                *log_mass - 0.5 * (2.0 * d as f64 * HALF_LN_2PI + *logdet) - 0.5 * quad
             }
             Engine::FeynmanKac {
                 a,
@@ -1712,7 +1560,7 @@ impl<B: PdeBoundary> CascadePdeSolver<B> {
                     let mut cj = c_t.clone();
                     let mut jitter =
                         1e-14 * (0..d).map(|i| c_t[(i, i)].abs()).fold(1e-300, f64::max);
-                    let mut l_opt = cholesky(&cj);
+                    let mut l_opt = cholesky_mat(cj.clone());
                     for _ in 0..40 {
                         if l_opt.is_some() {
                             break;
@@ -1721,7 +1569,7 @@ impl<B: PdeBoundary> CascadePdeSolver<B> {
                             cj[(i, i)] += jitter;
                         }
                         jitter *= 10.0;
-                        l_opt = cholesky(&cj);
+                        l_opt = cholesky_mat(cj.clone());
                     }
                     let Some(l) = l_opt else {
                         return f64::NAN;
@@ -1756,12 +1604,7 @@ impl<B: PdeBoundary> CascadePdeSolver<B> {
                 }
                 let mut lps = vec![0.0; m];
                 self.g_batch(&pts, m, &mut lps);
-                let mx = lps.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-                if !mx.is_finite() {
-                    return mx;
-                }
-                let lse = mx + lps.iter().map(|v| (v - mx).exp()).sum::<f64>().ln();
-                *tr_a * tau + lse - (m as f64).ln()
+                *tr_a * tau + log_sum_exp(&lps) - (m as f64).ln()
             }
             Engine::RidgeGh {
                 w,
@@ -1818,11 +1661,11 @@ impl<B: PdeBoundary> CascadePdeSolver<B> {
                     };
                     if k_start < k_end {
                         let z0 = (grid[k_start] - m) / s;
-                        let mut prev_cdf = ndtr(z0);
+                        let mut prev_cdf = normal_cdf(z0);
                         let mut prev_pdf = (-0.5 * z0 * z0).exp() * inv_sqrt_2pi;
                         for k in (k_start + 1)..=k_end {
                             let zg = (grid[k] - m) / s;
-                            let cdf = ndtr(zg);
+                            let cdf = normal_cdf(zg);
                             let pdf = (-0.5 * zg * zg).exp() * inv_sqrt_2pi;
                             let mom0 = cdf - prev_cdf;
                             let mom1 = m * mom0 - s * (pdf - prev_pdf);
@@ -1905,15 +1748,7 @@ mod tests {
     }
 
     #[test]
-    fn special_functions_are_accurate() {
-        assert!((erfc(1.0) - 0.157_299_207_050_285_13).abs() < 1e-15);
-        assert!((erfc(0.5) - 0.479_500_122_186_953_4).abs() < 1e-15);
-        assert!((erfc(3.0) / 2.209_049_699_858_544e-5 - 1.0).abs() < 1e-12);
-        assert!((erfc(2.5) / 4.069_520_174_449_59e-4 - 1.0).abs() < 1e-12);
-        assert!((erfc(-1.0) - 1.842_700_792_949_714_9).abs() < 1e-15);
-        for &p in &[1e-10, 0.001, 0.2, 0.5, 0.9, 0.999_999] {
-            assert!((ndtr(ndtri(p)) / p - 1.0).abs() < 1e-12, "p={p}");
-        }
+    fn matrix_exponential_is_accurate() {
         // expm of a rotation generator.
         let a = Mat::from_fn(2, 2, |i, j| match (i, j) {
             (0, 1) => -3.0,
@@ -1992,7 +1827,7 @@ mod tests {
             let bm = Mat::from_fn(d, 1, |i, _| b[i]);
             let mix = lu_solve_seq(&m, &xm);
             let mib = lu_solve_seq(&m, &bm);
-            let l = cholesky(&m).unwrap();
+            let l = cholesky_mat(m.clone()).unwrap();
             let logdet: f64 = (0..d).map(|i| 2.0 * l[(i, i)].ln()).sum();
             let hmix = mat_vec(&h, &(0..d).map(|i| mix[(i, 0)]).collect::<Vec<_>>());
             let want = c
@@ -2096,11 +1931,12 @@ mod tests {
 
     fn gauss_logpdf(x: &[f64], m: &[f64], p: &Mat<f64>) -> f64 {
         let d = m.len();
-        let l = cholesky(p).unwrap();
+        let l = cholesky_mat(p.clone()).unwrap();
         let mut diff: Vec<f64> = (0..d).map(|i| x[i] - m[i]).collect();
         solve_lower(&l, &mut diff);
         let logdet: f64 = (0..d).map(|i| 2.0 * l[(i, i)].ln()).sum();
-        -0.5 * (d as f64 * LN_2PI + logdet) - 0.5 * diff.iter().map(|v| v * v).sum::<f64>()
+        -0.5 * (2.0 * d as f64 * HALF_LN_2PI + logdet)
+            - 0.5 * diff.iter().map(|v| v * v).sum::<f64>()
     }
 
     #[test]
@@ -2250,7 +2086,7 @@ mod tests {
             let want = if s > 0.0 {
                 let zz = m / s;
                 (-p.r * tau).exp()
-                    * (m * ndtr(zz)
+                    * (m * normal_cdf(zz)
                         + s * (-0.5 * zz * zz).exp() / (2.0 * core::f64::consts::PI).sqrt())
             } else {
                 m.max(0.0)

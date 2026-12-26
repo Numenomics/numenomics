@@ -13,4 +13,6 @@ pub mod plan;
 pub mod result;
 pub mod rng;
 pub mod simd;
+pub mod special;
+pub mod stats;
 pub mod vmath;

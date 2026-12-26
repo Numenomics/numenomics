@@ -1,4 +1,5 @@
 use super::*;
+use numenomics_core::simd;
 use std::f64::consts::PI;
 
 fn close(x: f64, y: f64, tolerance: f64) {
@@ -54,7 +55,7 @@ fn directional_derivatives_include_block_normalization() {
                 let delta = 1e-5;
                 close(
                     (loss(delta) - loss(-delta)) / (2. * delta),
-                    bank::dot(&dg, &vg) + bank::dot(&dh, &vh),
+                    simd::dot(&dg, &vg) + simd::dot(&dh, &vh),
                     1e-7,
                 );
             }
@@ -164,29 +165,29 @@ fn signed_influence_full_rank_and_discarded_covariance() {
                 let (token, loc) = projection.node(&bank.gate(r).0, r);
                 close(
                     token[GATE_WIDTH + 13] * s.scale
-                        + bank::dot(&task.spec.prior_mean, &q.features),
+                        + simd::dot(&task.spec.prior_mean, &q.features),
                     analytic.location,
                     1e-11,
                 );
                 offsets.push(s.restore(loc).unwrap() - analytic.location);
             }
             close(offsets.iter().sum::<f64>(), 0., 1e-12);
-            let between = bank::dot(&offsets, &offsets) / states as f64;
+            let between = simd::dot(&offsets, &offsets) / states as f64;
             close(
                 between + (projection.innovation_sd * s.scale).powi(2),
                 analytic.variance.unwrap(),
                 1e-11,
             );
             residual.push(
-                (kappa * bank::dot(&analytic.whitened, &analytic.whitened) - between).max(0.),
+                (kappa * simd::dot(&analytic.whitened, &analytic.whitened) - between).max(0.),
             );
             nodes.push(offsets);
             white.push(analytic.whitened);
         }
         for (j, a) in nodes.iter().enumerate() {
             for (i, b) in nodes.iter().enumerate() {
-                let diff = (bank::dot(a, b) / states as f64
-                    - kappa * bank::dot(&white[j], &white[i]))
+                let diff = (simd::dot(a, b) / states as f64
+                    - kappa * simd::dot(&white[j], &white[i]))
                 .abs();
                 assert!(diff <= (residual[i] * residual[j]).sqrt() + 1e-12);
                 if states >= 8 {

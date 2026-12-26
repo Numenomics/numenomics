@@ -745,7 +745,8 @@ fn sticky_bps_coupled_gaussian_spike_and_slab() {
 #[test]
 fn test_f6_f7_f8_half_ln_2pi_and_realized_work_ratio() {
     use numenomics_cert_pdmp::cert_core::assess_cost_admission;
-    use numenomics_cert_pdmp::enclosure::{HALF_LN_2PI, HALF_LN_2PI_IV};
+    use numenomics_cert_pdmp::enclosure::HALF_LN_2PI_IV;
+    use numenomics_core::special::HALF_LN_2PI;
 
     // F-6: unified nearest-f64 constant matching numenomics-ir (0x3fed67f1c864beb5)
     assert_eq!(HALF_LN_2PI.to_bits(), 0x3fed_67f1_c864_beb5_u64);
@@ -1503,7 +1504,8 @@ fn test_s25_robert_sampler_overflow_safe_extreme_bounds() {
 
 #[test]
 fn test_vnext_f3_norm_cdf_diff_interval_subnormal_tail_soundness() {
-    use numenomics_cert_pdmp::enclosure::{HALF_LN_2PI, erfc_f64, norm_cdf_diff_interval};
+    use numenomics_cert_pdmp::enclosure::norm_cdf_diff_interval;
+    use numenomics_core::special::{HALF_LN_2PI, erfc};
 
     // 1. Subnormal tail [38.184, 38.50]: a = 38.184 / sqrt(2) = 27.00016574023204 > 27.0.
     //    100-digit exact reference: Phi(38.50) - Phi(38.184) = 2.5952203739820142e-319.
@@ -1525,8 +1527,8 @@ fn test_vnext_f3_norm_cdf_diff_interval_subnormal_tail_soundness() {
         iv_pos.hi
     );
     assert!(
-        erfc_f64(38.184 * core::f64::consts::FRAC_1_SQRT_2) > 5.0e-319,
-        "erfc_f64(27.00017) must not hard-return 0.0"
+        erfc(38.184 * core::f64::consts::FRAC_1_SQRT_2) > 5.0e-319,
+        "erfc(27.00017) must not hard-return 0.0"
     );
 
     // 2. Symmetry in the negative subnormal tail [-38.50, -38.184].
@@ -1559,7 +1561,7 @@ fn test_vnext_f3_norm_cdf_diff_interval_subnormal_tail_soundness() {
     // 5. Verify unified HALF_LN_2PI bit pattern matches numenomics-ir.
     assert_eq!(
         HALF_LN_2PI.to_bits(),
-        numenomics_ir::special::HALF_LN_2PI.to_bits()
+        numenomics_core::special::HALF_LN_2PI.to_bits()
     );
     assert_eq!(HALF_LN_2PI.to_bits(), 0x3fed_67f1_c864_beb5_u64);
 }

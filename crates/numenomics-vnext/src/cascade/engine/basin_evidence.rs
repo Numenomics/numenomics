@@ -42,13 +42,14 @@
 //! is never dropped.
 
 use numenomics_core::rng::Substream;
+use numenomics_core::simd;
+use numenomics_core::special::{digamma, lgamma, log_add_exp, log_sigmoid, log_sum_exp};
+use numenomics_core::stats;
 use numenomics_diag::ess::bulk_ess;
-use numenomics_ir::special::digamma;
 use numenomics_kernels::basin_evidence::basin_evidence_excludes;
 
 use super::coordinate_symmetry::{CoordinateSymmetry, SignedPermutation};
 use crate::linalg;
-use crate::num::lgamma;
 use crate::sampling;
 
 /// True log-mass gap in nats beyond which a basin is negligible: `exp(-15) < 3.1e-7`.
@@ -219,7 +220,7 @@ impl Reference {
                 chol[j * d + i] = v;
             }
         }
-        linalg::cholesky(&mut chol, d).ok()?;
+        numenomics_ir::linalg::cholesky_f64(&mut chol, d).ok()?;
         let dof = ((n - d) as f64).min(MAX_REFERENCE_DOF);
         let d_f = d as f64;
         let log_norm = lgamma(0.5 * (dof + d_f))
@@ -239,7 +240,7 @@ impl Reference {
         let d = self.mean.len();
         let mut z: Vec<f64> = x.iter().zip(&self.mean).map(|(a, b)| a - b).collect();
         linalg::solve_lower(&self.chol, d, &mut z);
-        let r2 = linalg::dot(&z, &z);
+        let r2 = simd::dot(&z, &z);
         self.log_norm - 0.5 * (self.dof + d as f64) * (r2 / self.dof).ln_1p()
     }
 
@@ -302,7 +303,7 @@ fn bridge(
     let balance = (REFERENCE_DRAWS as f64).ln();
     let mean_q = |c: f64| log_mean_logistic(of_reference.iter().map(|r| r - c));
     let mean_p = |c: f64| log_mean_logistic(pooled.iter().map(|r| c - r));
-    let mut c = median(pooled.clone())? + balance;
+    let mut c = finite_median(pooled.clone())? + balance;
     for _ in 0..200 {
         let next = c + mean_q(c) - mean_p(c) + balance;
         if !next.is_finite() {
@@ -437,27 +438,13 @@ fn last_before(start: f64, sign: f64, holds: impl Fn(f64) -> bool) -> f64 {
 /// `ln` of the mean of `exp(x)`.
 #[allow(clippy::cast_precision_loss)]
 fn log_mean_exp(xs: &[f64]) -> f64 {
-    log_sum_exp(xs.iter().copied()) - (xs.len() as f64).ln()
+    log_sum_exp(xs) - (xs.len() as f64).ln()
 }
 
 /// `ln` of the mean of `1 / (1 + exp(−x))`.
 #[allow(clippy::cast_precision_loss)]
 fn log_mean_logistic(xs: impl ExactSizeIterator<Item = f64>) -> f64 {
-    let n = xs.len() as f64;
-    log_sum_exp(xs.map(|x| -log_add_exp(0.0, -x))) - n.ln()
-}
-
-fn log_add_exp(a: f64, b: f64) -> f64 {
-    let (hi, lo) = if a > b { (a, b) } else { (b, a) };
-    if lo == f64::NEG_INFINITY {
-        hi
-    } else {
-        hi + (lo - hi).exp().ln_1p()
-    }
-}
-
-fn log_sum_exp(xs: impl Iterator<Item = f64>) -> f64 {
-    xs.fold(f64::NEG_INFINITY, log_add_exp)
+    log_mean_exp(&xs.map(log_sigmoid).collect::<Vec<f64>>())
 }
 
 /// Which basins provably hold a negligible share of the mass of the posterior, by the best lower
@@ -537,7 +524,8 @@ fn saturate(x: f64) -> u32 {
 /// down so that the expected number is exact. Basins without a mass get none.
 #[allow(clippy::cast_precision_loss)]
 pub(crate) fn assign_chains(masses: &[Option<LogMass>], n_chains: usize, u: f64) -> Vec<usize> {
-    let total = log_sum_exp(masses.iter().flatten().map(|m| m.value));
+    let values: Vec<f64> = masses.iter().flatten().map(|m| m.value).collect();
+    let total = log_sum_exp(&values);
     let mut assigned = Vec::with_capacity(n_chains);
     let mut cumulative = 0.0;
     let mut last = None;
@@ -729,7 +717,7 @@ fn path_height(
 /// draws, by the Chernoff bound `P(kl(share, 1/2) >= t) <= 2 exp(−n t)`.
 #[allow(clippy::cast_precision_loss)]
 fn same_level(a: &[f64], b: &[f64]) -> bool {
-    let Some(median) = median(a.iter().chain(b).copied().collect()) else {
+    let Some(median) = finite_median(a.iter().chain(b).copied().collect()) else {
         return false;
     };
     [a, b].into_iter().all(|levels| {
@@ -772,13 +760,9 @@ pub(crate) fn settled_from(levels: &[f64], d: usize) -> (usize, u32) {
     }
 }
 
-/// Median, or `None` if there are no values or some are not finite.
-fn median(mut xs: Vec<f64>) -> Option<f64> {
-    if xs.is_empty() || !xs.iter().all(|x| x.is_finite()) {
-        return None;
-    }
-    xs.sort_by(f64::total_cmp);
-    Some(f64::midpoint(xs[(xs.len() - 1) / 2], xs[xs.len() / 2]))
+/// The median, if there are values and all of them are finite.
+fn finite_median(mut xs: Vec<f64>) -> Option<f64> {
+    stats::median(&mut xs).filter(|_| xs.iter().all(|x| x.is_finite()))
 }
 
 /// Effective number of draws of a chain, at least one.
@@ -857,7 +841,7 @@ mod tests {
     fn gaussian_log_kernel(x: &[f64], mean: &[f64], l: &[f64]) -> f64 {
         let mut z: Vec<f64> = x.iter().zip(mean).map(|(a, b)| a - b).collect();
         linalg::solve_lower(l, mean.len(), &mut z);
-        -0.5 * linalg::dot(&z, &z)
+        -0.5 * simd::dot(&z, &z)
     }
 
     #[allow(clippy::cast_precision_loss)]
@@ -879,7 +863,7 @@ mod tests {
         for i in 0..d {
             s[i * d + i] += 1.0;
         }
-        linalg::cholesky(&mut s, d).expect("positive definite");
+        numenomics_ir::linalg::cholesky_f64(&mut s, d).expect("positive definite");
         s
     }
 
@@ -951,7 +935,7 @@ mod tests {
                 (0..d).map(|_| s * r.normal_f64()).collect()
             })
             .collect();
-        let m = weigh(&t4, |x| -4.5 * (linalg::dot(x, x) / 4.0).ln_1p(), 1);
+        let m = weigh(&t4, |x| -4.5 * (simd::dot(x, x) / 4.0).ln_1p(), 1);
         let truth = lgamma(2.0) - lgamma(4.5) + 2.5 * (4.0 * std::f64::consts::PI).ln();
         assert!(m.lower <= truth && truth <= m.upper && (m.value - truth).abs() < 0.5);
         // `y ~ N(x², 1)` over `x ~ N(0, 1)`.
@@ -1187,7 +1171,7 @@ mod tests {
         // Two unit Gaussians 8 apart in 30 dimensions.
         let d = 30;
         let lp = |x: &[f64]| {
-            let rest = linalg::dot(&x[1..], &x[1..]);
+            let rest = simd::dot(&x[1..], &x[1..]);
             let near = |m: f64| -0.5 * ((x[0] - m).powi(2) + rest);
             log_add_exp(near(-4.0), near(4.0))
         };

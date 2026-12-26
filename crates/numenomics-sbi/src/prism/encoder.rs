@@ -28,6 +28,8 @@ use faer::linalg::matmul::matmul;
 use faer::linalg::solvers::Solve;
 use faer::{Accum, Mat, MatRef, Par, Side};
 use numenomics_core::rng::{PhaseDomain, Substream};
+use numenomics_core::special::softplus;
+use numenomics_core::stats;
 use serde::{Deserialize, Serialize};
 
 use crate::SbiError;
@@ -200,17 +202,6 @@ fn signed_log1p(x: f64) -> f64 {
     x.signum() * x.abs().ln_1p()
 }
 
-#[inline]
-fn softplus_gate(x: f64) -> f64 {
-    if x > 20.0 {
-        x
-    } else if x < -20.0 {
-        x.exp()
-    } else {
-        x.exp().ln_1p()
-    }
-}
-
 /// Smooth $C^1$ identity-core / logarithmic-tail damping: exact identity for `|z| <= hinge`,
 /// transitioning with derivative `1.0` at `|z| == hinge` to `asinh` tail compression.
 #[inline]
@@ -236,24 +227,6 @@ fn smooth_tail_damp(z: f64) -> f64 {
 #[inline]
 fn smooth_linear_damp(z: f64) -> f64 {
     smooth_tail_damp_with(z, 12.0, 4.0)
-}
-
-/// Linearly interpolated quantile `p in [0, 1]` on a pre-sorted non-empty slice.
-#[inline]
-fn sorted_quantile(sorted: &[f64], p: f64) -> f64 {
-    let n = sorted.len();
-    if n == 0 {
-        return 0.0;
-    }
-    if n == 1 {
-        return sorted[0];
-    }
-    let pos = p * ((n - 1) as f64);
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let lo = (pos.floor() as usize).min(n - 1);
-    let hi = (lo + 1).min(n - 1);
-    let frac = pos - (lo as f64);
-    sorted[lo] + frac * (sorted[hi] - sorted[lo])
 }
 
 struct ColumnStats {
@@ -296,11 +269,7 @@ fn compute_column_stats(data: &[f64], n_rows: usize, dim: usize) -> ColumnStats 
         }
         let n = col.len();
         col.sort_by(f64::total_cmp);
-        med[j] = if n % 2 == 1 {
-            col[n / 2]
-        } else {
-            f64::midpoint(col[n / 2 - 1], col[n / 2])
-        };
+        med[j] = stats::quantile_sorted(&col, 0.5);
         let q25 = col[n / 4];
         let q75 = col[(3 * n) / 4];
         let iqr_scale = (q75 - q25) / 1.348_979_500_392_163_4;
@@ -1482,7 +1451,7 @@ impl PrismEncoder {
                 .iter()
                 .enumerate()
             {
-                let qv = sorted_quantile(&col, p);
+                let qv = stats::quantile_sorted(&col, p);
                 if k == 3 {
                     global_q50[j] = qv;
                 }
@@ -1514,7 +1483,7 @@ impl PrismEncoder {
                     if zg > 0.0 {
                         n_pos += 1;
                     }
-                    let gw = softplus_gate(1.5 * zg);
+                    let gw = softplus(1.5 * zg);
                     gate_sum += gw;
                     let row = &z_lin[i * item_dim..(i + 1) * item_dim];
                     for j in 0..item_dim {
@@ -1552,9 +1521,9 @@ impl PrismEncoder {
                             out[pos] = sm;
                             out[pos + 1] = sv.sqrt();
                             out[pos + 2] = subset[0];
-                            out[pos + 3] = sorted_quantile(subset, 0.10);
-                            out[pos + 4] = sorted_quantile(subset, 0.50);
-                            out[pos + 5] = sorted_quantile(subset, 0.90);
+                            out[pos + 3] = stats::quantile_sorted(subset, 0.10);
+                            out[pos + 4] = stats::quantile_sorted(subset, 0.50);
+                            out[pos + 5] = stats::quantile_sorted(subset, 0.90);
                         }
                         pos += 6;
                     }
@@ -1651,14 +1620,14 @@ impl PrismEncoder {
             }
             col.sort_by(f64::total_cmp);
             if n_items >= 16 {
-                q_lo[j] = sorted_quantile(&col, 0.03);
-                q_hi[j] = sorted_quantile(&col, 0.97);
+                q_lo[j] = stats::quantile_sorted(&col, 0.03);
+                q_hi[j] = stats::quantile_sorted(&col, 0.97);
             } else {
                 q_lo[j] = min_v[j];
                 q_hi[j] = max_v[j];
             }
             for (k, &p) in [0.10, 0.25, 0.50, 0.75, 0.90].iter().enumerate() {
-                q_mid[j * 5 + k] = sorted_quantile(&col, p);
+                q_mid[j * 5 + k] = stats::quantile_sorted(&col, p);
             }
         }
         for j in 0..item_dim {
@@ -1727,7 +1696,7 @@ impl PrismEncoder {
                         rf_col.push(phi_all[i * d_rf + o]);
                     }
                     rf_col.sort_by(f64::total_cmp);
-                    rf_max[o] = sorted_quantile(&rf_col, 0.95);
+                    rf_max[o] = stats::quantile_sorted(&rf_col, 0.95);
                 }
             }
             for o in 0..d_rf {

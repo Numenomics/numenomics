@@ -9,6 +9,7 @@ use core::cell::RefCell;
 
 use numenomics_cert_pdmp::cert_core::VarianceSplit;
 use numenomics_core::rng::Substream;
+use numenomics_core::simd;
 
 use crate::linalg;
 use crate::target::Target;
@@ -244,7 +245,7 @@ impl Metric {
             }
         }
         let mut l = cov.clone();
-        if linalg::cholesky(&mut l, d).is_ok() {
+        if numenomics_ir::linalg::cholesky_f64(&mut l, d).is_ok() {
             return Self::Dense(l);
         }
         Self::Diag(
@@ -378,7 +379,7 @@ impl Metric {
             Self::Diag(v) => 0.5 * p.iter().zip(v).map(|(a, b)| a * a * b).sum::<f64>(),
             Self::Dense(l) => {
                 linalg::mul_lower_t_into(l, p.len(), p, lt);
-                0.5 * linalg::dot(lt, lt)
+                0.5 * simd::dot(lt, lt)
             }
             Self::LowRankDiag(m) => m.kinetic(p),
         }

@@ -30,7 +30,9 @@ use std::f64::consts::LN_2;
 
 use faer::{Accum, MatMut, MatRef, Par};
 use numenomics_core::rng::{PhaseDomain, Substream};
-use numenomics_core::simd;
+use numenomics_core::simd::{self, dot};
+use numenomics_core::special::log_add_exp;
+use numenomics_core::stats;
 
 use crate::linalg;
 
@@ -509,7 +511,7 @@ impl CondGaussianTransport {
             .iter()
             .map(|x| dot(&driver, x) - dot(&driver, center))
             .collect();
-        let t_med_offset = median_slice(&mut t_draws);
+        let t_med_offset = stats::lower_median(&mut t_draws).unwrap_or(f64::NAN);
         let t_mad = mad_scale(&t_draws, t_med_offset);
         let delta = (0.5 * t_mad).max(1e-3);
         if !delta.is_finite() {
@@ -545,7 +547,7 @@ impl CondGaussianTransport {
                     acc
                 })
                 .collect();
-            let med = median_slice(&mut proj);
+            let med = stats::lower_median(&mut proj).unwrap_or(f64::NAN);
             let s = mad_scale(&proj, med);
             *hj = (0.25 * s).max(1e-4);
         }
@@ -805,7 +807,7 @@ impl CondGaussianTransport {
 
         // ---- Step 3: Simultaneous congruence diagonalization.
         let mut l0 = p_zero;
-        if linalg::cholesky(&mut l0, m).is_err() {
+        if numenomics_ir::linalg::cholesky_f64(&mut l0, m).is_err() {
             reject(&mut diag, "slice precision P(0) is not positive definite");
             return (None, diag);
         }
@@ -1468,17 +1470,6 @@ impl CondGaussianTransport {
     }
 }
 
-/// Stable `ln(exp(a) + exp(b))`.
-#[inline]
-fn log_add_exp(a: f64, b: f64) -> f64 {
-    let hi = a.max(b);
-    let lo = a.min(b);
-    if !hi.is_finite() {
-        return hi;
-    }
-    hi + (lo - hi).exp().ln_1p()
-}
-
 /// Exact thin SVD of `k` column vectors in `R^d` (`k <= d`, here `k = 5`), via
 /// Householder QR reduction to `k x k` followed by one-sided Jacobi SVD.
 /// Returns `(left_singular_vectors, singular_values)` sorted descending.
@@ -1731,7 +1722,7 @@ fn robust_center_and_scale(draws: &[&Vec<f64>], d: usize) -> (Vec<f64>, Vec<f64>
         for x in draws {
             col.push(x[j]);
         }
-        let med = median_slice(&mut col);
+        let med = stats::lower_median(&mut col).unwrap_or(f64::NAN);
         let s = mad_scale(&col, med);
         center[j] = med;
         scale[j] = if s.is_finite() && s > 1e-12 { s } else { 1.0 };
@@ -1816,15 +1807,10 @@ fn rel_vec_err(obs: &[f64], pred: &[f64], ref_vec: &[f64]) -> f64 {
     diff / denom
 }
 
-fn median_slice(v: &mut [f64]) -> f64 {
-    let k = (v.len() - 1) / 2;
-    *v.select_nth_unstable_by(k, f64::total_cmp).1
-}
-
 #[allow(clippy::cast_precision_loss)]
 fn mad_scale(values: &[f64], med: f64) -> f64 {
     let mut devs: Vec<f64> = values.iter().map(|v| (v - med).abs()).collect();
-    let mad = median_slice(&mut devs) * 1.4826;
+    let mad = stats::lower_median(&mut devs).unwrap_or(f64::NAN) * 1.4826;
     if mad > 1e-12 && mad.is_finite() {
         return mad;
     }
@@ -1856,11 +1842,6 @@ fn sd_winsorized(y: &[f64]) -> f64 {
         .sum::<f64>()
         / n as f64;
     var.sqrt()
-}
-
-#[inline]
-fn dot(a: &[f64], b: &[f64]) -> f64 {
-    numenomics_core::simd::dot(a, b)
 }
 
 #[cfg(test)]

@@ -24,6 +24,7 @@
 //! tempering cannot move mass between separated modes.
 
 use numenomics_core::rng::PhaseDomain;
+use numenomics_core::simd;
 
 use crate::error::VNextError;
 use crate::laws;
@@ -284,7 +285,7 @@ pub fn good_turing_unseen_upper(hits: &[usize], alpha: f64) -> f64 {
     let n1 = hits.iter().filter(|&&h| h == 1).count() as f64;
     let n2 = hits.iter().filter(|&&h| h == 2).count() as f64;
     let var = (n1 * (1.0 - n1 / kf) + 2.0 * n2).max(0.0) / (kf * kf);
-    n1 / kf + crate::num::norm_quantile(1.0 - alpha) * var.sqrt()
+    n1 / kf + numenomics_core::special::normal_quantile(1.0 - alpha) * var.sqrt()
 }
 
 /// Probability that an undiscovered `(B + 1)`-th basin of equal attraction share
@@ -653,7 +654,7 @@ fn certify(st: &mut PathState<'_, '_>, x: &[f64], g: &[f64]) -> Certificate {
     if l_min > 0.0 {
         let cov = linalg::eig_rebuild(&vals, &vecs, d, |l| 1.0 / l);
         let step = linalg::matvec(&cov, d, d, g);
-        let decrement2 = linalg::dot(&step, g);
+        let decrement2 = simd::dot(&step, g);
         let mean: Vec<f64> = x.iter().zip(&step).map(|(a, b)| a + b).collect();
         return GaussianProposal::from_cov(mean, &cov).map_or(Certificate::None, |laplace| {
             Certificate::Maximum {
@@ -670,7 +671,7 @@ fn certify(st: &mut PathState<'_, '_>, x: &[f64], g: &[f64]) -> Certificate {
     let column = |k: usize| (0..d).map(|i| vecs[i * d + k]).collect::<Vec<f64>>();
     let decrement2: f64 = (0..d)
         .map(|k| {
-            let gv = linalg::dot(&column(k), g);
+            let gv = simd::dot(&column(k), g);
             if gv == 0.0 {
                 0.0
             } else {
@@ -703,7 +704,7 @@ fn escape(
     direction: &[f64],
     scale: f64,
 ) -> Option<(Vec<f64>, f64, Vec<f64>)> {
-    let gv = linalg::dot(g, direction);
+    let gv = simd::dot(g, direction);
     let signs = if gv < 0.0 { [-1.0, 1.0] } else { [1.0, -1.0] };
     let x_norm = x.iter().map(|v| v * v).sum::<f64>().sqrt();
     let floor = f64::EPSILON.cbrt() * x_norm.max(1.0);
@@ -1009,7 +1010,7 @@ impl MultipathReference {
             }
             if starts.iter().all(|&x| {
                 let z = b.q.whiten(x);
-                linalg::dot(&z, &z) > 1.0
+                simd::dot(&z, &z) > 1.0
             }) {
                 starts.push(b.q.mean.as_slice());
             }
@@ -1281,7 +1282,7 @@ pub fn second_moment_log_objective(
         .zip(&lw2)
         .map(|(r, l)| l - r.iter().zip(&ratio).map(|(a, b)| a * b).sum::<f64>().ln())
         .collect();
-    shift + crate::num::logsumexp(&terms) - (log_weights.len().max(1) as f64).ln()
+    shift + numenomics_core::special::log_sum_exp(&terms) - (log_weights.len().max(1) as f64).ln()
 }
 
 /// Monotone second-moment basin reweighting (one majorize–minimize step on `F(lambda) =
@@ -1555,7 +1556,8 @@ pub fn empirical_second_moment_log_ratio(
     if terms.is_empty() {
         return f64::INFINITY;
     }
-    2.0 * top + crate::num::logsumexp(&terms) - (log_weights.len().max(1) as f64).ln()
+    2.0 * top + numenomics_core::special::log_sum_exp(&terms)
+        - (log_weights.len().max(1) as f64).ln()
 }
 
 /// Semi-discrete OT / Laguerre power-cell refinement of a multi-basin `MixtureProposal`
@@ -1667,9 +1669,9 @@ mod tests {
     use numenomics_core::rng::PhaseDomain;
 
     use super::{second_moment_log_objective, second_moment_reweight};
-    use crate::num::{HALF_LN_2PI, logsumexp};
     use crate::sampling::{self, StreamTag};
     use crate::tce::proposal::{GaussianProposal, MixtureProposal, Proposal, StudentTProposal};
+    use numenomics_core::special::{HALF_LN_2PI, log_sum_exp};
 
     /// `ln sum_k mu_k N(x; m_k, s_k^2)` in 1-D.
     fn log_mix(x: f64, comps: &[(f64, f64, f64)]) -> f64 {
@@ -1677,7 +1679,7 @@ mod tests {
             .iter()
             .map(|&(mu, m, s)| mu.ln() - 0.5 * ((x - m) / s).powi(2) - s.ln() - HALF_LN_2PI)
             .collect();
-        logsumexp(&t)
+        log_sum_exp(&t)
     }
 
     fn gauss(m: f64, s: f64) -> Box<dyn Proposal> {
@@ -1700,7 +1702,7 @@ mod tests {
     /// Population `ln F(lambda) = ln int pi^2 / q_lambda` by quadrature.
     fn log_f(q: &MixtureProposal, log_pi: &dyn Fn(f64) -> f64) -> f64 {
         let (_, lw) = grid(q, log_pi);
-        logsumexp(&lw.iter().map(|l| 2.0 * l).collect::<Vec<_>>())
+        log_sum_exp(&lw.iter().map(|l| 2.0 * l).collect::<Vec<_>>())
     }
 
     /// Closed forms behind the basin identity and the discovery laws.
@@ -1830,7 +1832,7 @@ mod tests {
         let f1 = second_moment_log_objective(&q, &xs, &lw, &w);
         assert!(f1 < f0, "{f1} vs {f0}");
         // `F_hat(lambda^0)` is the plain second moment of the batch weights.
-        let plain = logsumexp(&lw.iter().map(|l| 2.0 * l).collect::<Vec<_>>()) - 2000f64.ln();
+        let plain = log_sum_exp(&lw.iter().map(|l| 2.0 * l).collect::<Vec<_>>()) - 2000f64.ln();
         assert!((f0 - plain).abs() < 1e-12);
         // A single basin (plus tail) has nothing to reweight.
         let one =

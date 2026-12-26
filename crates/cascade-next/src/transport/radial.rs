@@ -4,6 +4,7 @@ pub(in crate::transport) mod search;
 use super::{Density, Substream, norm2};
 use crate::shell::transpose_lower;
 use numenomics_core::simd;
+use numenomics_core::special::log_add_exp;
 
 pub(super) struct Radial {
     modes: Vec<Mode>,
@@ -281,10 +282,7 @@ impl Radial {
         for m in &self.modes {
             let squared = m.radius2(x);
             let energy = m.power.map_or(squared, |p| p * (squared / p).ln_1p());
-            let term = m.log_peak - 0.5 * energy;
-            if term != f64::NEG_INFINITY {
-                sum = sum.max(term) + (-(sum - term).abs()).exp().ln_1p();
-            }
+            sum = log_add_exp(sum, m.log_peak - 0.5 * energy);
         }
         sum
     }
@@ -292,7 +290,7 @@ impl Radial {
 
 // Integral of (1 + |z|²/p)^(-p/2) relative to (2π)^(d/2).
 fn log_volume(p: f64, d: f64) -> f64 {
-    use numenomics_ir::special::lgamma;
+    use numenomics_core::special::lgamma;
     0.5 * d * (0.5 * p).ln() + lgamma(0.5 * (p - d)) - lgamma(0.5 * p)
 }
 

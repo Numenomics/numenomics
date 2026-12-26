@@ -26,13 +26,15 @@ use numenomics_core::result::{
 };
 use numenomics_core::rng::{PhaseDomain, Philox4x32, Substream};
 use numenomics_core::simd;
+use numenomics_core::special::log_add_exp;
+use numenomics_core::stats;
 use numenomics_diag::ess::bulk_tail_ess;
 use numenomics_diag::rhat::rank_split_rhat;
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::math::{log_add_exp, make_provenance};
+use crate::math::make_provenance;
 
 /// Diagonal or diagonal-plus-low-rank mass-matrix adaptation estimator used during NUTS warmup.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1810,7 +1812,7 @@ impl LowRankDiagMetric {
             // Double modified Gram-Schmidt against accepted basis vectors.
             for _pass in 0..2 {
                 for prev in &clean_basis {
-                    let proj = dot_slice(&u, prev);
+                    let proj = simd::dot(&u, prev);
                     axpy_slice(&mut u, -proj, prev);
                 }
             }
@@ -2162,7 +2164,7 @@ impl LowRankDiagMetric {
             let basis_flat = &self.basis_flat[..k * n];
             let mut proj = [0.0_f64; MAX_LOW_RANK_DIRECTIONS];
             for m in 0..k {
-                proj[m] = dot_slice(&basis_flat[m * n..(m + 1) * n], z);
+                proj[m] = simd::dot(&basis_flat[m * n..(m + 1) * n], z);
             }
             for m in 0..k {
                 axpy_slice(
@@ -2231,7 +2233,7 @@ impl LowRankDiagMetric {
             let basis_flat = &self.basis_flat[..k * n];
             let mut proj = [0.0_f64; MAX_LOW_RANK_DIRECTIONS];
             for m in 0..k {
-                proj[m] = dot_slice(&basis_flat[m * n..(m + 1) * n], out);
+                proj[m] = simd::dot(&basis_flat[m * n..(m + 1) * n], out);
             }
             for m in 0..k {
                 axpy_slice(
@@ -2293,7 +2295,7 @@ impl LowRankDiagMetric {
             let basis_flat = &self.basis_flat[..k * n];
             let mut proj = [0.0_f64; MAX_LOW_RANK_DIRECTIONS];
             for m in 0..k {
-                proj[m] = dot_slice(&basis_flat[m * n..(m + 1) * n], x);
+                proj[m] = simd::dot(&basis_flat[m * n..(m + 1) * n], x);
             }
             for m in 0..k {
                 axpy_slice(
@@ -2362,7 +2364,7 @@ impl LowRankDiagMetric {
             let basis_flat = &self.basis_flat[..k * n];
             let mut proj = [0.0_f64; MAX_LOW_RANK_DIRECTIONS];
             for m in 0..k {
-                proj[m] = dot_slice(&basis_flat[m * n..(m + 1) * n], out);
+                proj[m] = simd::dot(&basis_flat[m * n..(m + 1) * n], out);
             }
             for m in 0..k {
                 axpy_slice(
@@ -2467,7 +2469,7 @@ impl LowRankDiagMetric {
                 x_blk[j] += drift * u_blk[j];
             }
             for m in 0..rank {
-                proj[m] += dot_slice(&basis_flat[m * dim + start..m * dim + end], x_blk);
+                proj[m] += simd::dot(&basis_flat[m * dim + start..m * dim + end], x_blk);
             }
             start = end;
         }
@@ -2583,7 +2585,7 @@ impl LowRankDiagMetric {
                 x_blk[j] = src_blk[j] + drift * u_blk[j];
             }
             for m in 0..rank {
-                proj[m] += dot_slice(&basis_flat[m * dim + start..m * dim + end], x_blk);
+                proj[m] += simd::dot(&basis_flat[m * dim + start..m * dim + end], x_blk);
             }
             start = end;
         }
@@ -2621,7 +2623,7 @@ impl LowRankDiagMetric {
                 return (false, 0.0, 0.0);
             }
             self.apply_whiten_force(grads, force);
-            let (force_sq, dot_fu) = norm_sq_and_dot_slice(force, vel);
+            let (force_sq, dot_fu) = simd::norm_sq_and_dot(force, vel);
             return (true, force_sq, dot_fu);
         }
 
@@ -2720,7 +2722,7 @@ impl LowRankDiagMetric {
             }
             let mut proj = [0.0_f64; MAX_LOW_RANK_DIRECTIONS];
             for m in 0..rank {
-                proj[m] = dot_slice(&basis_flat[m * dim..(m + 1) * dim], force);
+                proj[m] = simd::dot(&basis_flat[m * dim..(m + 1) * dim], force);
             }
             for m in 0..rank {
                 axpy_slice(
@@ -2729,7 +2731,7 @@ impl LowRankDiagMetric {
                     &basis_flat[m * dim..(m + 1) * dim],
                 );
             }
-            let (force_sq, dot_fu) = norm_sq_and_dot_slice(force, vel);
+            let (force_sq, dot_fu) = simd::norm_sq_and_dot(force, vel);
             return (true, force_sq, dot_fu);
         }
 
@@ -2765,7 +2767,7 @@ impl LowRankDiagMetric {
                 *wi = si * gi;
             }
             for m in 0..rank {
-                proj[m] += dot_slice(&basis_flat[m * dim + start..m * dim + end], w_blk);
+                proj[m] += simd::dot(&basis_flat[m * dim + start..m * dim + end], w_blk);
             }
             start = end;
         }
@@ -2801,7 +2803,7 @@ impl LowRankDiagMetric {
             let f_blk = &mut force[start..end];
             let u_blk = &vel[start..end];
             f_blk.copy_from_slice(acc_blk);
-            let (blk_sq, blk_dot) = norm_sq_and_dot_slice(acc_blk, u_blk);
+            let (blk_sq, blk_dot) = simd::norm_sq_and_dot(acc_blk, u_blk);
             force_sq += blk_sq;
             dot_fu += blk_dot;
             start = end;
@@ -2972,7 +2974,7 @@ impl LowRankDiagMetric {
                 let basis_flat = &self.basis_flat[..k * n];
                 let mut proj = [0.0_f64; MAX_LOW_RANK_DIRECTIONS];
                 for m in 0..k {
-                    proj[m] = dot_slice(&basis_flat[m * n..(m + 1) * n], out);
+                    proj[m] = simd::dot(&basis_flat[m * n..(m + 1) * n], out);
                 }
                 for m in 0..k {
                     axpy_slice(
@@ -4073,7 +4075,7 @@ fn fit_low_rank_from_whitened(
         }
         for _pass in 0..2 {
             for prev in &candidates {
-                let proj = dot_slice(&u, prev);
+                let proj = simd::dot(&u, prev);
                 axpy_slice(&mut u, -proj, prev);
             }
         }
@@ -4488,29 +4490,10 @@ pub(crate) fn all_finite(xs: &[f64]) -> bool {
     simd::all_finite(xs)
 }
 
-/// Inner product of two equal-length slices (AVX2+FMA on `x86_64`, 4-way fallback elsewhere).
-#[inline]
-pub(crate) fn dot_slice(a: &[f64], b: &[f64]) -> f64 {
-    simd::dot(a, b)
-}
-
 /// Squared L2 norm of a slice (AVX2+FMA on `x86_64`, 4-way fallback elsewhere).
 #[inline]
 pub(crate) fn norm_sq_slice(v: &[f64]) -> f64 {
     simd::norm_sq(v)
-}
-
-/// Fused `(||a||^2, <a, b>)` in a single SIMD pass.
-#[inline]
-fn norm_sq_and_dot_slice(a: &[f64], b: &[f64]) -> (f64, f64) {
-    simd::norm_sq_and_dot(a, b)
-}
-
-/// Fused 3-way dot product `(<basis, v0>, <basis, v1>, <basis, v2>)` reading `basis` once.
-#[cfg(test)]
-#[inline]
-fn dot3_slice(basis: &[f64], v0: &[f64], v1: &[f64], v2: &[f64]) -> (f64, f64, f64) {
-    simd::dot3(basis, v0, v1, v2)
 }
 
 /// SIMD `dst[i] += coeff * src[i]` kernel.
@@ -4900,7 +4883,7 @@ fn subspace_top_k(
         for _pass in 0..2 {
             for prev_idx in 0..rank {
                 let prev = &q_basis[prev_idx * dim..(prev_idx + 1) * dim];
-                let proj = dot_slice(&cand, prev);
+                let proj = simd::dot(&cand, prev);
                 axpy_slice(&mut cand, -proj, prev);
             }
         }
@@ -4959,7 +4942,7 @@ fn subspace_top_k(
             for _pass in 0..2 {
                 for prev_idx in 0..ok_count {
                     let prev = &accepted[prev_idx * dim..(prev_idx + 1) * dim];
-                    let proj = dot_slice(cur, prev);
+                    let proj = simd::dot(cur, prev);
                     axpy_slice(cur, -proj, prev);
                 }
             }
@@ -5215,7 +5198,7 @@ fn no_u_turn_rho(rho: &[f64], p_minus: &[f64], p_plus: &[f64], metric: &LowRankD
         dot_plus += ((dp0 + dp1) + (dp2 + dp3)) + dpt;
 
         for m in 0..k {
-            let (art, am, ap) = dot3_slice(
+            let (art, am, ap) = simd::dot3(
                 &basis_flat[m * n + start..m * n + end],
                 w_rt,
                 w_minus,
@@ -8261,17 +8244,8 @@ pub fn run_pooled_warmup_window_until<
 
 /// Compute the median of finite values in `xs`, returning `None` if empty.
 fn median_finite(xs: &[f64]) -> Option<f64> {
-    let mut vals: Vec<f64> = xs.iter().copied().filter(|v| v.is_finite()).collect();
-    if vals.is_empty() {
-        return None;
-    }
-    vals.sort_by(f64::total_cmp);
-    let mid = vals.len() / 2;
-    if vals.len() % 2 == 1 {
-        Some(vals[mid])
-    } else {
-        Some(f64::midpoint(vals[mid - 1], vals[mid]))
-    }
+    let finite = xs.iter().copied().filter(|v| v.is_finite());
+    stats::median(&mut finite.collect::<Vec<f64>>())
 }
 
 /// Compute warmup-only outlier-chain rescue proposals at a synchronized warmup barrier.
@@ -8886,14 +8860,7 @@ pub fn clamp_pooled_step_sizes_after_refresh(states: &mut [PooledChainState]) {
     if log_eps.len() < 2 {
         return;
     }
-    log_eps.sort_by(f64::total_cmp);
-    let mid = log_eps.len() / 2;
-    let med_log = if log_eps.len().is_multiple_of(2) {
-        f64::midpoint(log_eps[mid - 1], log_eps[mid])
-    } else {
-        log_eps[mid]
-    };
-    let median_eps = med_log.exp();
+    let median_eps = stats::median(&mut log_eps).map_or(f64::NAN, f64::exp);
     if !median_eps.is_finite() || median_eps <= 0.0 {
         return;
     }
@@ -9626,7 +9593,7 @@ mod tests {
         let z: Vec<f64> = (0..dim).map(|_| rng.normal_f64()).collect();
         metric.apply_sqrt_mass(&z, &mut tmp1);
         let ke = metric.kinetic_energy(&tmp1);
-        let expected_ke = 0.5 * dot_slice(&z, &z);
+        let expected_ke = 0.5 * simd::dot(&z, &z);
         assert!(
             (ke - expected_ke).abs() < 1e-12,
             "kinetic energy mismatch: got {ke}, expected {expected_ke}"
@@ -9925,8 +9892,8 @@ mod tests {
             // Exact adjoint: <S_lr x, g> == <x, S_lr^T g> to < 1e-12.
             metric.apply_whiten_forward(&x, &mut tmp);
             metric.apply_whiten_force(&g, &mut back);
-            let lhs = dot_slice(&tmp, &g);
-            let rhs = dot_slice(&x, &back);
+            let lhs = simd::dot(&tmp, &g);
+            let rhs = simd::dot(&x, &back);
             assert!(
                 (lhs - rhs).abs() < 1e-12,
                 "adjoint mismatch: <S_lr x, g> = {lhs}, <x, S_lr^T g> = {rhs}"
@@ -9942,7 +9909,7 @@ mod tests {
                 .fold(0.0_f64, f64::max);
             assert!(diag_inv_err < 1e-12);
             diag_metric.apply_whiten_force(&g, &mut back);
-            assert!((dot_slice(&tmp, &g) - dot_slice(&x, &back)).abs() < 1e-12);
+            assert!((simd::dot(&tmp, &g) - simd::dot(&x, &back)).abs() < 1e-12);
         }
     }
 
@@ -10133,7 +10100,7 @@ mod tests {
         assert!(inv_err < 1e-12, "301D S_lr inverse err={inv_err:e}");
 
         metric.apply_whiten_force(&g, &mut back);
-        assert!((dot_slice(&tmp, &g) - dot_slice(&x, &back)).abs() < 1e-11);
+        assert!((simd::dot(&tmp, &g) - simd::dot(&x, &back)).abs() < 1e-11);
 
         // Fused init_drift_and_whiten_forward and drift_and_whiten_forward match unfused reference.
         let drift = 0.37;
@@ -10161,7 +10128,7 @@ mod tests {
             .fold(0.0_f64, f64::max);
         assert!(f_err < 1e-12, "301D whiten_force_with_stats err={f_err:e}");
         assert!((f_sq - norm_sq_slice(&back)).abs() < 1e-10);
-        assert!((d_fu - dot_slice(&back, &u)).abs() < 1e-10);
+        assert!((d_fu - simd::dot(&back, &u)).abs() < 1e-10);
 
         // Exact kinetic energy K(M^{1/2} z) == 0.5 * ||z||^2 and M^{1/2} (M^{1/2})^T M^{-1} x == x.
         metric.apply_sqrt_mass(&x, &mut tmp);
@@ -10181,9 +10148,9 @@ mod tests {
         let pm: Vec<f64> = (0..dim).map(|_| rng.normal_f64()).collect();
         let pp: Vec<f64> = (0..dim).map(|_| rng.normal_f64()).collect();
         metric.apply_inv_mass(&pm, &mut tmp);
-        let ref_m = dot_slice(&rho, &tmp);
+        let ref_m = simd::dot(&rho, &tmp);
         metric.apply_inv_mass(&pp, &mut back);
-        let ref_p = dot_slice(&rho, &back);
+        let ref_p = simd::dot(&rho, &back);
         let res_fwd = no_u_turn_rho(&rho, &pm, &pp, &metric);
         assert_eq!(res_fwd, ref_m >= 0.0 && ref_p >= 0.0);
         let rev_rho: Vec<f64> = rho.iter().map(|&v| -v).collect();
@@ -11169,13 +11136,13 @@ mod tests {
         let vec_u: Vec<f64> = (0..dim).map(|_| rng.normal_f64()).collect();
         metric.apply_whiten_forward(&vec_x, &mut tmp1);
         metric.apply_whiten_force(&vec_g, &mut tmp2);
-        assert!((dot_slice(&tmp1, &vec_g) - dot_slice(&vec_x, &tmp2)).abs() < 1e-11);
+        assert!((simd::dot(&tmp1, &vec_g) - simd::dot(&vec_x, &tmp2)).abs() < 1e-11);
 
         let mut f_buf = vec![0.0; dim];
         let (ok, f_sq, d_fu) = metric.whiten_force_with_stats(&vec_g, &vec_u, &mut f_buf);
         assert!(ok);
         assert!((f_sq - norm_sq_slice(&tmp2)).abs() < 1e-11);
-        assert!((d_fu - dot_slice(&tmp2, &vec_u)).abs() < 1e-11);
+        assert!((d_fu - simd::dot(&tmp2, &vec_u)).abs() < 1e-11);
 
         metric.apply_sqrt_mass(&vec_x, &mut tmp1);
         assert!((metric.kinetic_energy(&tmp1) - 0.5 * norm_sq_slice(&vec_x)).abs() < 1e-11);
@@ -11184,9 +11151,9 @@ mod tests {
         let p_minus: Vec<f64> = (0..dim).map(|_| rng.normal_f64()).collect();
         let p_plus: Vec<f64> = (0..dim).map(|_| rng.normal_f64()).collect();
         metric.apply_inv_mass(&p_minus, &mut tmp1);
-        let ref_m = dot_slice(&rho, &tmp1);
+        let ref_m = simd::dot(&rho, &tmp1);
         metric.apply_inv_mass(&p_plus, &mut tmp2);
-        let ref_p = dot_slice(&rho, &tmp2);
+        let ref_p = simd::dot(&rho, &tmp2);
         let res_fwd = no_u_turn_rho(&rho, &p_minus, &p_plus, &metric);
         assert_eq!(res_fwd, ref_m >= 0.0 && ref_p >= 0.0);
         let rev_rho: Vec<f64> = rho.iter().map(|&v| -v).collect();
@@ -11776,7 +11743,7 @@ mod tests {
         for i in 0..d {
             assert!((tmp1[i] - ref_m_inv_p[i]).abs() < 1e-10, "inv_mass[{i}]");
         }
-        let ke_ref = 0.5 * dot_slice(&p, &ref_m_inv_p);
+        let ke_ref = 0.5 * simd::dot(&p, &ref_m_inv_p);
         assert!((metric.kinetic_energy(&p) - ke_ref).abs() < 1e-10);
 
         // 4. Adjoint <S x, g> == <x, S^T g> and fused helpers.
@@ -11786,7 +11753,7 @@ mod tests {
         rng.fill_normal_f64(&mut g);
         metric.apply_whiten_forward(&x, &mut tmp1);
         metric.apply_whiten_force(&g, &mut tmp2);
-        assert!((dot_slice(&tmp1, &g) - dot_slice(&x, &tmp2)).abs() < 1e-10);
+        assert!((simd::dot(&tmp1, &g) - simd::dot(&x, &tmp2)).abs() < 1e-10);
 
         let mut x_d = x.clone();
         let mut x_out = vec![0.0_f64; d];
@@ -11801,7 +11768,7 @@ mod tests {
         let (ok, fsq, dfu) = metric.whiten_force_with_stats(&g, &p, &mut tmp3);
         assert!(ok);
         assert!((fsq - norm_sq_slice(&tmp2)).abs() < 1e-10);
-        assert!((dfu - dot_slice(&tmp2, &p)).abs() < 1e-10);
+        assert!((dfu - simd::dot(&tmp2, &p)).abs() < 1e-10);
 
         // 5. no_u_turn_rho matches explicit r^T M^{-1} p and is reversal-invariant.
         for trial in 0..32_u64 {
@@ -11812,8 +11779,8 @@ mod tests {
             trng.fill_normal_f64(&mut rho);
             trng.fill_normal_f64(&mut pm);
             trng.fill_normal_f64(&mut pp);
-            let dm = dot_slice(&rho, &mat_vec(&m_inv, &pm));
-            let dp = dot_slice(&rho, &mat_vec(&m_inv, &pp));
+            let dm = simd::dot(&rho, &mat_vec(&m_inv, &pm));
+            let dp = simd::dot(&rho, &mat_vec(&m_inv, &pp));
             let expected = dm >= 0.0 && dp >= 0.0;
             let got = no_u_turn_rho(&rho, &pm, &pp, &metric);
             assert_eq!(got, expected, "trial {trial}: dm={dm}, dp={dp}");
@@ -12931,7 +12898,7 @@ mod tests {
                         "r={r} recon({i},{j}): {recon} vs {}",
                         a[i * r + j]
                     );
-                    let ip = dot_slice(&vecs[i], &vecs[j]);
+                    let ip = simd::dot(&vecs[i], &vecs[j]);
                     let want = if i == j { 1.0 } else { 0.0 };
                     assert!((ip - want).abs() < 1e-11, "r={r} orth({i},{j})={ip}");
                 }
