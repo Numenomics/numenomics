@@ -22,7 +22,7 @@
 use numenomics_core::oracle::NormalizationProvenance;
 use numenomics_core::rng::Substream;
 
-use super::scout::{AscentLimits, BasinUnits, DiscoveredBasin, ascend};
+use super::scout::{AscentLimits, BasinUnits, DiscoveredBasin, RawScoutEndpoint, ascend};
 use crate::target::Target;
 
 /// Half distance of the pair, in local scales, and iterations of each stage of an ascent: from a
@@ -30,8 +30,8 @@ use crate::target::Target;
 const STAGES: [(f64, usize); 3] = [(2.4, 50), (0.8, 50), (0.24, 100)];
 /// Standard deviation of the start and of each hop, in local scales.
 const REACH: f64 = 16.0;
-/// Ascents of a lane after its first.
-const HOPS: usize = 5;
+/// Ascents that a lane adds to its first two: one for the scales, one from its start.
+const HOPS: usize = 4;
 
 /// `F` for the offset `half`.
 struct Pair<'a, T: Target + ?Sized> {
@@ -70,52 +70,88 @@ impl<T: Target + ?Sized> Target for Pair<'_, T> {
     }
 }
 
+/// The `F` of each stage, for offsets drawn once.
+struct Stages<'a, T: Target + ?Sized>([(Pair<'a, T>, AscentLimits); 3]);
+
+impl<'a, T: Target + ?Sized> Stages<'a, T> {
+    fn draw(target: &'a T, rng: &mut Substream) -> Self {
+        Self(STAGES.map(|(width, iters)| {
+            let half = normals(target.dim(), width, rng);
+            let evals = 2 * iters;
+            (Pair { target, half }, AscentLimits { iters, evals })
+        }))
+    }
+
+    /// Hop away from `from` and ascend through all stages.
+    #[allow(clippy::cast_precision_loss)]
+    fn ascend_near(&self, from: &[f64], rng: &mut Substream) -> RawScoutEndpoint {
+        let d = from.len();
+        let start = from.iter().zip(normals(d, REACH, rng)).map(|(x, z)| x + z);
+        let up = |x, (pair, limits): &(Pair<'a, T>, AscentLimits)| {
+            ascend(pair, x, *limits, REACH * (d as f64).sqrt())
+        };
+        let [first, rest @ ..] = &self.0;
+        let end = up(start.collect(), first);
+        rest.iter().fold(end, |end, stage| up(end.mode, stage))
+    }
+}
+
+fn normals(d: usize, sd: f64, rng: &mut Substream) -> Vec<f64> {
+    (0..d).map(|_| sd * rng.normal_f64()).collect()
+}
+
+/// `basin` with the ratios of its scales corrected by one ascent. Their geometric mean stays.
+///
+/// A scout that ran into a neck hardly tells the scales of different coordinates apart.
+#[allow(clippy::cast_precision_loss)]
+fn with_learned_scales<T: Target + ?Sized>(
+    target: &T,
+    basin: &DiscoveredBasin,
+    rng: &mut Substream,
+) -> DiscoveredBasin {
+    let d = basin.mode.len();
+    let units = BasinUnits { target, basin };
+    let end = Stages::draw(&units, rng).ascend_near(&vec![0.0; d], rng);
+    let mean_ln = end.diag_scale.iter().map(|s| s.ln()).sum::<f64>() / d as f64;
+    let ratios = end.diag_scale.iter().map(|s| s / mean_ln.exp());
+    DiscoveredBasin {
+        diag_scale: basin
+            .diag_scale
+            .iter()
+            .zip(ratios)
+            .map(|(s, r)| s * r)
+            .collect(),
+        ..basin.clone()
+    }
+}
+
 /// Run one lane: from a start dispersed about `basin`, ascend and hop. Returns the end with the
 /// highest `F`, or the start if `F` was finite nowhere.
 ///
-/// All lengths are in units of the local scales of `basin`, so the units of the parameters do not
-/// matter (`pair_affine`). Only `rng` tells lanes about the same basin apart: they are as
-/// independent as their random numbers, and each counts as one dispersed start. The best of several
-/// would not (`best_of_four_breaks_goodTuring`).
-#[allow(clippy::cast_precision_loss)]
+/// All lengths are in local scales, so the units of the parameters do not matter (`pair_affine`).
+///
+/// Only `rng` tells lanes about the same basin apart: they are as independent as their random
+/// numbers, and each counts as one dispersed start. The best of several would not
+/// (`best_of_four_breaks_goodTuring`).
 pub(super) fn pair_search<T: Target + ?Sized>(
     target: &T,
     basin: &DiscoveredBasin,
     rng: &mut Substream,
 ) -> Vec<f64> {
-    let units = BasinUnits { target, basin };
-    let d = basin.mode.len();
-    let max_step = REACH * (d as f64).sqrt();
-    let mut normals = |sd: f64| -> Vec<f64> { (0..d).map(|_| sd * rng.normal_f64()).collect() };
-    // Drawn once per lane, and with them the `F` of each stage.
-    let stages = STAGES.map(|(width, iters)| {
-        let pair = Pair {
-            target: &units,
-            half: normals(width),
-        };
-        let limits = AscentLimits {
-            iters,
-            evals: 2 * iters,
-        };
-        (pair, limits)
-    });
-    let mut climb = |from: &[f64]| -> (Vec<f64>, f64) {
-        let start = from.iter().zip(normals(REACH)).map(|(x, z)| x + z);
-        let mut at = (start.collect(), f64::NEG_INFINITY);
-        for (pair, limits) in &stages {
-            let end = ascend(pair, at.0, *limits, max_step);
-            at = (end.mode, end.mode_lp);
-        }
-        at
+    let basin = with_learned_scales(target, basin, rng);
+    let units = BasinUnits {
+        target,
+        basin: &basin,
     };
-    let mut best = climb(&vec![0.0; d]);
+    let stages = Stages::draw(&units, rng);
+    let mut best = stages.ascend_near(&vec![0.0; basin.mode.len()], rng);
     for _ in 0..HOPS {
-        let next = climb(&best.0);
-        if next.1 > best.1 {
+        let next = stages.ascend_near(&best.mode, rng);
+        if next.mode_lp > best.mode_lp {
             best = next;
         }
     }
-    units.point(&best.0)
+    units.point(&best.mode)
 }
 
 #[cfg(test)]
@@ -258,6 +294,23 @@ mod tests {
     }
 
     #[test]
+    fn learns_scales_that_differ_a_hundredfold() {
+        let d = 21;
+        let sd = |j: usize| 10.0_f64.powf(j as f64 / 10.0 - 1.0);
+        let target = density(d, move |x, g| {
+            for (j, (g, x)) in g.iter_mut().zip(x).enumerate() {
+                *g = -x / sd(j).powi(2);
+            }
+            0.5 * g.iter().zip(x).map(|(g, x)| g * x).sum::<f64>()
+        });
+        let mut rng = sampling::stream(7, PhaseDomain::Pilot, 0, StreamTag::Island, 0);
+        let learned = with_learned_scales(&target, &basin(vec![0.0; d], vec![1.0; d]), &mut rng);
+        for (j, s) in learned.diag_scale.iter().enumerate() {
+            assert!((0.5..2.0).contains(&(s / sd(j))), "{j}: {s} for {}", sd(j));
+        }
+    }
+
+    #[test]
     fn keeps_to_the_budget_and_repeats_itself() {
         let d = 9;
         let target = density(d, funnel);
@@ -273,7 +326,7 @@ mod tests {
         };
         let (whole, cost) = run(u64::MAX);
         let most: usize = STAGES.iter().map(|(_, iters)| 2 * (2 * iters + 1)).sum();
-        assert!(cost <= ((HOPS + 1) * most) as u64, "{cost}");
+        assert!(cost <= ((HOPS + 2) * most) as u64, "{cost}");
         assert_eq!(run(u64::MAX), (whole.clone(), cost));
         assert_eq!(run(cost), (whole, cost));
         for part in 0..16 {

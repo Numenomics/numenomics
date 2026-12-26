@@ -293,7 +293,7 @@ impl AscentLimits {
 /// Where one ascent ended.
 pub(super) struct RawScoutEndpoint {
     pub(super) mode: Vec<f64>,
-    diag_scale: Vec<f64>,
+    pub(super) diag_scale: Vec<f64>,
     /// Value of the objective at `mode`.
     pub(super) mode_lp: f64,
     evals: usize,
