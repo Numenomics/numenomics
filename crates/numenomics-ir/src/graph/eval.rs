@@ -475,7 +475,12 @@ impl FactorGraph {
     }
 
     fn taylor_jet_impl(&self, theta: &[f64], disc: &[i64]) -> IrResult<TaylorJet2> {
-        let val = self.eval_log_density_mixed(theta, disc)?;
+        let (base, lj0) = self.constrain_generic(theta, disc)?;
+        let val = if self.discrete_in_support(disc) {
+            self.sum_factors(&base, disc, lj0)?
+        } else {
+            f64::NEG_INFINITY
+        };
         let mut grad = vec![0.0; self.n_unc];
         let mut hess_diag = vec![0.0; self.n_unc];
         if !val.is_finite() {
@@ -485,36 +490,63 @@ impl FactorGraph {
                 hess_diag,
             });
         }
-        let (base, _) = self.constrain_generic(theta, disc)?;
+        let mut y: Vec<Jet2<f64>> = Vec::new();
+        let mut x: Vec<Jet2<f64>> = Vec::new();
         for b in &self.blocks {
             if b.unc_dim == 0 {
                 continue;
             }
-            for local in 0..b.unc_dim {
-                let j = b.unc_offset + local;
-                let y: Vec<Jet2<f64>> = (0..b.unc_dim)
-                    .map(|i| {
-                        Jet2::seed(theta[b.unc_offset + i], if i == local { 1.0 } else { 0.0 })
-                    })
-                    .collect();
-                let mut x = vec![Jet2::constant(0.0); b.con_dim];
-                let lj = b.ty.constrain(&y, &mut x);
-                let mut d = lj.d;
-                let mut dd = lj.dd;
-                let src = JetSource {
-                    base: &base,
-                    range: b.slots(),
-                    jets: &x,
-                    disc,
-                    graph: self,
-                };
-                for &f in &self.coord_factors[j] {
-                    let r = factor::log_density(&self.factors[f], &src)?;
-                    d += r.d;
-                    dd += r.dd;
+            if elementwise(&b.ty) {
+                let mut seed = [Jet2::constant(0.0); 1];
+                let mut slot = [Jet2::constant(0.0); 1];
+                for local in 0..b.unc_dim {
+                    let j = b.unc_offset + local;
+                    seed[0] = Jet2::seed(theta[j], 1.0);
+                    let lj = b.ty.constrain(&seed, &mut slot);
+                    let mut d = lj.d;
+                    let mut dd = lj.dd;
+                    let s = b.con_offset + local;
+                    let src = JetSource {
+                        base: &base,
+                        range: s..s + 1,
+                        jets: &slot,
+                        disc,
+                        graph: self,
+                    };
+                    for &f in &self.coord_factors[j] {
+                        let r = factor::log_density(&self.factors[f], &src)?;
+                        d += r.d;
+                        dd += r.dd;
+                    }
+                    grad[j] = d;
+                    hess_diag[j] = dd;
                 }
-                grad[j] = d;
-                hess_diag[j] = dd;
+            } else {
+                y.clear();
+                y.extend((0..b.unc_dim).map(|i| Jet2::constant(theta[b.unc_offset + i])));
+                x.resize(b.con_dim, Jet2::constant(0.0));
+                for local in 0..b.unc_dim {
+                    let j = b.unc_offset + local;
+                    y[local] = Jet2::seed(theta[j], 1.0);
+                    let lj = b.ty.constrain(&y, &mut x);
+                    y[local] = Jet2::constant(theta[j]);
+                    let mut d = lj.d;
+                    let mut dd = lj.dd;
+                    let src = JetSource {
+                        base: &base,
+                        range: b.slots(),
+                        jets: &x,
+                        disc,
+                        graph: self,
+                    };
+                    for &f in &self.coord_factors[j] {
+                        let r = factor::log_density(&self.factors[f], &src)?;
+                        d += r.d;
+                        dd += r.dd;
+                    }
+                    grad[j] = d;
+                    hess_diag[j] = dd;
+                }
             }
         }
         Ok(TaylorJet2 {
