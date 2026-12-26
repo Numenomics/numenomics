@@ -3,6 +3,8 @@ useDynLib(numenomics, .registration = TRUE)
 
 export(as_stanfit)
 export(brm_cascade)
+export(export_num)
+export(model)
 export(numenomics_brms_fit)
 export(numenomics_check_stan_syntax)
 export(numenomics_compile_stan)

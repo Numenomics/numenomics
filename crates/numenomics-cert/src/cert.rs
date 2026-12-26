@@ -1,0 +1,157 @@
+//! Canonical proof-carrying rewrite certificate format for `ModelGraph` v2.
+
+use numenomics_model::{CanonicalEncoder, ContentHash, DimId, ExprId, FactorId, VarId};
+use serde::{Deserialize, Serialize};
+
+/// Canonical rule identifier for Pass 4 block-diagonal Gaussian elimination.
+pub const RULE_LOGQUAD_BLOCK_DIAG: &str = "logquad.block_diag_eliminate";
+
+/// Canonical Lean 4 theorem proved in `pudding/lean/src/NumenomicsPPL/LogQuad.lean`.
+pub const THEOREM_LOGQUAD_BLOCK_DIAG: &str = "NumenomicsPPL.logQuad_blockDiag_sound";
+
+/// How observed data indexes into an eliminated Gaussian plate variable `alpha[plate_dim]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ObsIndexSpec {
+    /// Direct 1-to-1 indexing on the same plate: `observe y[g] ~ normal(alpha[g], sigma)`.
+    DirectPlate,
+    /// Many-to-one hierarchical indexing via a typed `IndexMap`:
+    /// `observe y[i] ~ normal(alpha[index_map[i]], sigma)`.
+    IndexedMap {
+        /// Observation plate dimension (`Obs`).
+        obs_dim: DimId,
+        /// Validated `Index(plate_dim)[obs_dim]` data variable.
+        index_map_var: VarId,
+    },
+}
+
+impl ObsIndexSpec {
+    pub(crate) fn encode_canonical(&self, enc: &mut CanonicalEncoder) {
+        match *self {
+            Self::DirectPlate => enc.write_tag(0),
+            Self::IndexedMap {
+                obs_dim,
+                index_map_var,
+            } => {
+                enc.write_tag(1);
+                enc.write_u32(obs_dim.0);
+                enc.write_u32(index_map_var.0);
+            }
+        }
+    }
+}
+
+/// Witness payload for [`THEOREM_LOGQUAD_BLOCK_DIAG`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogQuadBlockDiagWitness {
+    /// Eliminated latent Gaussian vector variable (`alpha[plate_dim]`).
+    pub eliminated_var: VarId,
+    /// Plate dimension over which `eliminated_var` is conditionally independent.
+    pub plate_dim: DimId,
+    /// Factor ID of the Gaussian prior `alpha[g] ~ normal(prior_mean, prior_sd)`.
+    pub prior_factor_id: FactorId,
+    /// Factor ID of the Gaussian observation likelihood `observe y[...] ~ normal(alpha[...], obs_sd)`.
+    pub obs_factor_id: FactorId,
+    /// Direct plate vs. hierarchical `IndexMap` indexing.
+    pub obs_index: ObsIndexSpec,
+    /// Prior mean expression `mu`.
+    pub prior_mean: ExprId,
+    /// Prior standard deviation expression `tau` (must be algebraically strictly positive).
+    pub prior_sd: ExprId,
+    /// Observed response data variable `y`.
+    pub obs_var: VarId,
+    /// Observation standard deviation expression `sigma` or `se[g]` (algebraically strictly positive).
+    pub obs_sd: ExprId,
+    /// Replacement marginal factor ID in the post-rewrite density.
+    pub marginal_factor_id: FactorId,
+}
+
+impl LogQuadBlockDiagWitness {
+    pub(crate) fn encode_canonical(&self, enc: &mut CanonicalEncoder) {
+        enc.write_u32(self.eliminated_var.0);
+        enc.write_u32(self.plate_dim.0);
+        enc.write_u32(self.prior_factor_id.0);
+        enc.write_u32(self.obs_factor_id.0);
+        self.obs_index.encode_canonical(enc);
+        enc.write_u32(self.prior_mean.0);
+        enc.write_u32(self.prior_sd.0);
+        enc.write_u32(self.obs_var.0);
+        enc.write_u32(self.obs_sd.0);
+        enc.write_u32(self.marginal_factor_id.0);
+    }
+}
+
+/// Rule-specific structural witness carried inside a [`RewriteCertificate`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CertWitness {
+    /// Block-diagonal Gaussian elimination (`NumenomicsPPL.logQuad_blockDiag_sound`).
+    LogQuadBlockDiag(LogQuadBlockDiagWitness),
+}
+
+impl CertWitness {
+    pub(crate) fn encode_canonical(&self, enc: &mut CanonicalEncoder) {
+        match self {
+            Self::LogQuadBlockDiag(w) => {
+                enc.write_tag(0);
+                w.encode_canonical(enc);
+            }
+        }
+    }
+}
+
+/// Tamper-evident certificate emitted by the untrusted optimizer and replayed
+/// by [`crate::verify_certificate`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RewriteCertificate {
+    /// Rewrite rule ID.
+    pub rule_id: String,
+    /// Qualified Lean 4 theorem name proved in `pudding`.
+    pub theorem: String,
+    /// Content hash of the originating Level 1 `Model`.
+    pub model_hash: ContentHash,
+    /// Content hash of the pre-rewrite `Density<Constrained>`.
+    pub pre_density_hash: ContentHash,
+    /// Content hash of the post-rewrite `Density<Constrained>`.
+    pub post_density_hash: ContentHash,
+    /// Minimal structural witness checked by the trusted kernel.
+    pub witness: CertWitness,
+    /// SHA-256 digest binding every field of this certificate.
+    pub digest: ContentHash,
+}
+
+impl RewriteCertificate {
+    /// Creates and cryptographically seals a new [`RewriteCertificate`].
+    #[must_use]
+    pub fn seal(
+        rule_id: impl Into<String>,
+        theorem: impl Into<String>,
+        model_hash: ContentHash,
+        pre_density_hash: ContentHash,
+        post_density_hash: ContentHash,
+        witness: CertWitness,
+    ) -> Self {
+        let mut cert = Self {
+            rule_id: rule_id.into(),
+            theorem: theorem.into(),
+            model_hash,
+            pre_density_hash,
+            post_density_hash,
+            witness,
+            digest: ContentHash::default(),
+        };
+        cert.digest = cert.compute_digest();
+        cert
+    }
+
+    /// Recomputes the canonical SHA-256 digest over all certificate payload fields.
+    #[must_use]
+    pub fn compute_digest(&self) -> ContentHash {
+        let mut enc = CanonicalEncoder::new("numenomics.cert.v2");
+        enc.write_str(&self.rule_id);
+        enc.write_str(&self.theorem);
+        enc.write_slice(&self.model_hash.0, |e, &b| e.write_tag(b));
+        enc.write_slice(&self.pre_density_hash.0, |e, &b| e.write_tag(b));
+        enc.write_slice(&self.post_density_hash.0, |e, &b| e.write_tag(b));
+        self.witness.encode_canonical(&mut enc);
+        enc.finish_hash()
+    }
+}
