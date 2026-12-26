@@ -53,10 +53,9 @@ const N_TEMPERED: usize = 6;
 /// the screen found several basins.
 const N_DISPERSED: usize = 12;
 /// Dispersed explorer indices run in the Stage-A progressive screen (including both broad probes
-/// `0` and `N_TEMPERED`, plus one tempered and one untempered local-scale probe) and the
-/// remaining indices launched on escalation.
+/// `0` and `N_TEMPERED`, plus one tempered and one untempered local-scale probe). The remaining
+/// indices are launched on escalation.
 const STAGE_A_DISPERSED: [usize; 4] = [0, 3, 6, 7];
-const STAGE_B_DISPERSED: [usize; 8] = [1, 2, 4, 5, 8, 9, 10, 11];
 /// Explorers that start at a scouted basin.
 const MAX_SCOUTED: usize = 8;
 /// Transitions of the first round that find the typical set, settle under the local diagonal
@@ -645,7 +644,8 @@ impl Basin {
 ///
 /// When Phase-0 scout found fewer than two converged surviving modes (`n_converged_unpruned < 2`),
 /// runs a Stage-A progressive screen first (`STAGE_A_DISPERSED` plus all scouted starts,
-/// including converged pruned traps). If Stage A confirms at most one surviving basin with at
+/// including converged pruned traps). If no scouted start converged, the screen also runs every
+/// [`pair_search`] lane: one lane alone misses the heaviest mode too often. If Stage A confirms at most one surviving basin with at
 /// least two moving dispersed starts, stops early and reports the exact Good-Turing bound for
 /// the explorers that actually ran. Otherwise escalates unconditionally to the full
 /// `N_DISPERSED + scouted.len()` explorer fleet.
@@ -771,9 +771,9 @@ pub(super) fn explore_basins<T: Target + Sync>(
     let use_screen = n_converged_unpruned < 2;
     let mut report = BasinReport::default();
     let (mut explorers, mut basins) = if use_screen {
-        let stage_a_indices: Vec<usize> = STAGE_A_DISPERSED
-            .iter()
-            .copied()
+        let (stage_a, stage_b): (Vec<usize>, Vec<usize>) = (0..N_DISPERSED)
+            .partition(|i| STAGE_A_DISPERSED.contains(i) || (unconverged && *i >= N_TEMPERED));
+        let stage_a_indices: Vec<usize> = (stage_a.into_iter())
             .chain(N_DISPERSED..N_DISPERSED + scouted.len())
             .collect();
         report.n_explorers = stage_a_indices.len();
@@ -853,8 +853,8 @@ pub(super) fn explore_basins<T: Target + Sync>(
                     run.continue_first_round(e, extra_steps);
                 }
             }
-            let stage_b = run.map(STAGE_B_DISPERSED.len(), |i| {
-                launch_one(STAGE_B_DISPERSED[i], true, APPROACH_STEPS, 0, full_follow)
+            let stage_b = run.map(stage_b.len(), |i| {
+                launch_one(stage_b[i], true, APPROACH_STEPS, 0, full_follow)
             });
             explorers.extend(stage_b.into_iter().flatten());
             report.n_explorers = N_DISPERSED + scouted.len();
@@ -1345,6 +1345,9 @@ mod tests {
             (starts.expect("starts").positions, report, budget.used())
         };
         let serial = search(false, false);
+        // The screen does not stop before all lanes ran.
+        let lanes = N_DISPERSED - N_TEMPERED;
+        assert!(serial.1.n_explorers > lanes, "{}", serial.1);
         assert_eq!(serial, search(false, true));
         assert_ne!(serial.0, search(true, true).0);
     }
