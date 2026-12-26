@@ -28,9 +28,13 @@ env:
 
 jobs:
   anneal-units:
-    name: "Anneal: Kernel Proofs"
+    name: "Anneal: Kernel Proofs (Shard ${{ matrix.shard }}/4)"
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
     env:
       ANNEAL_JOBS: "4"
     steps:
@@ -51,20 +55,41 @@ jobs:
       - name: Configure bubblewrap sandbox prerequisites on Ubuntu 24.04
         run: |
           set -euo pipefail
-          sudo apt-get update
+          sudo apt-get update \
+            -o Acquire::Languages=none \
+            -o Acquire::IndexTargets::deb::DEP-11::DefaultEnabled=false \
+            -o Acquire::IndexTargets::deb::CNF::DefaultEnabled=false
           sudo apt-get install -y --no-install-recommends bubblewrap zstd
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
 
       - name: Install cargo-anneal and check the pinned toolchain archive
         run: bash crates/numenomics-kernels/proofs/install.sh
 
-      - name: Verify the MIR of every kernel
-        run: bash crates/numenomics-kernels/proofs/verify.sh --units-only
+      - name: Verify the MIR of kernel shard
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: >-
+          bash crates/numenomics-kernels/proofs/verify.sh
+          --units-only
+          --shard "${SHARD}/4"
+          --receipts-dir "${RUNNER_TEMP}/anneal-receipts"
+
+      - name: Upload unit proof receipts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: anneal-unit-receipts-${{ matrix.shard }}
+          path: ${{ runner.temp }}/anneal-receipts/receipt-*.json
+          if-no-files-found: error
+          retention-days: 1
 
   anneal-mutants:
-    name: "Anneal: Mutant Rejection"
+    name: "Anneal: Mutant Rejection (Shard ${{ matrix.shard }}/3)"
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
     env:
       ANNEAL_JOBS: "4"
     steps:
@@ -85,18 +110,24 @@ jobs:
       - name: Configure bubblewrap sandbox prerequisites on Ubuntu 24.04
         run: |
           set -euo pipefail
-          sudo apt-get update
+          sudo apt-get update \
+            -o Acquire::Languages=none \
+            -o Acquire::IndexTargets::deb::DEP-11::DefaultEnabled=false \
+            -o Acquire::IndexTargets::deb::CNF::DefaultEnabled=false
           sudo apt-get install -y --no-install-recommends bubblewrap zstd
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
 
       - name: Install cargo-anneal and check the pinned toolchain archive
         run: bash crates/numenomics-kernels/proofs/install.sh
 
-      - name: Reject all seeded mutants
-        run: bash crates/numenomics-kernels/proofs/verify.sh --mutants-only
+      - name: Reject seeded mutants shard
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: bash crates/numenomics-kernels/proofs/verify.sh --mutants-only --shard "${SHARD}/3"
 
   # Keeps the existing required check name `Anneal MIR Verification` while
-  # running positive proofs and mutant rejections concurrently.
+  # running positive proofs across 4 shards and mutant rejections across 3 shards,
+  # then auditing full crate function coverage across all uploaded receipts.
   anneal:
     name: Anneal MIR Verification
     if: ${{ always() }}
@@ -110,3 +141,17 @@ jobs:
         run: |
           echo "$RESULTS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
           echo "$RESULTS" | jq -e 'all(.[]; .result == "success")' > /dev/null
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download unit proof receipts from all shards
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: anneal-unit-receipts-*
+          path: ${{ runner.temp }}/anneal-receipts
+          merge-multiple: true
+
+      - name: Verify full crate function coverage across all shard receipts
+        run: bash crates/numenomics-kernels/proofs/verify.sh --check-coverage "${RUNNER_TEMP}/anneal-receipts"
