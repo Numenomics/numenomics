@@ -22,6 +22,7 @@ use core::f64::consts::PI;
 
 use numenomics_core::result::TailIndexQuality;
 use numenomics_core::rng::{PhaseDomain, Substream};
+use numenomics_core::special::{log_sum_exp, sigmoid};
 use numenomics_diag::psis::{HzPsisResult, TiedWeightsPolicy, compute_hz_psis};
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
@@ -32,8 +33,8 @@ use crate::adapter::{ExternalProposalAdapter, ProposalContext, ProposalScope};
 use crate::cap::{DeepSetCache, DeepSetEncoder, DeepSetGrads};
 use crate::nn::{
     AdamState, ResMlp, ResMlpBatchWorkspace, ResMlpDivWorkspace, ResMlpGrads, ResMlpTracePrecomp,
-    log_pdf_standard_normal, log_pdf_standard_t, log_sum_exp, sample_categorical,
-    sample_standard_t, shuffle_indices, sigmoid,
+    log_pdf_standard_normal, log_pdf_standard_t, sample_categorical, sample_standard_t,
+    shuffle_indices,
 };
 
 /// Base distribution for the conditional velocity flow.

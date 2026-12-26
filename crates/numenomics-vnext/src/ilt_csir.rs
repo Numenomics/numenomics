@@ -39,6 +39,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use numenomics_core::oracle::EvalOutcome;
 use numenomics_core::rng::{PhaseDomain, Substream};
+use numenomics_core::special::log_sum_exp;
 use numenomics_ir::graph::{Expr, FactorGraph, FactorKind, HessianSparsity};
 use numenomics_ir::schema::{SupportConstraint, VarType};
 use numenomics_sbi::{ExternalProposalAdapter, ProposalContext, SbiError, block_csir_step};
@@ -1420,7 +1421,7 @@ pub fn newton_anchor(
     }
     // B = lower Cholesky of the covariance `P^{-1} = V diag(1/s) V^T`.
     let mut chol_cov = linalg::eig_rebuild(&fac.s, &fac.vecs, di, |sk| 1.0 / sk);
-    linalg::cholesky(&mut chol_cov, di)?;
+    numenomics_ir::linalg::cholesky_f64(&mut chol_cov, di)?;
     // J = P^{-1} d(grad_x)/d phi (implicit function theorem at the mode), solved in O(d_i^2).
     let dp = s.globals.len();
     let mut jac = vec![0.0; di * dp];
@@ -1739,23 +1740,6 @@ fn pm_log_g(
 /// infeasible for in-memory allocation.
 const MAX_PM_PARTICLES: usize = 65_536;
 
-fn pm_log_sum_exp(xs: &[f64]) -> f64 {
-    let mx = xs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    if !mx.is_finite() {
-        return f64::NEG_INFINITY;
-    }
-    let s: f64 = xs
-        .iter()
-        .filter(|x| x.is_finite())
-        .map(|&x| (x - mx).exp())
-        .sum();
-    if s > 0.0 {
-        mx + s.ln()
-    } else {
-        f64::NEG_INFINITY
-    }
-}
-
 fn pm_sample_categorical(lws: &[f64], lse: f64, u: f64) -> usize {
     let mut cum = 0.0_f64;
     let mut last_finite = 0_usize;
@@ -1823,7 +1807,7 @@ fn pm_propose_blocks(
             lps.push(lp);
             lws.push(lw);
         }
-        let lse = pm_log_sum_exp(&lws);
+        let lse = log_sum_exp(&lws);
         if !lse.is_finite() {
             return None;
         }
@@ -1897,7 +1881,7 @@ fn pm_conditional_is_refresh(
                 f64::NEG_INFINITY
             });
         }
-        let lse = pm_log_sum_exp(&lws);
+        let lse = log_sum_exp(&lws);
         if !lse.is_finite() {
             return None;
         }
@@ -1950,7 +1934,7 @@ fn pm_measure_block_var(
                 f64::NEG_INFINITY
             });
         }
-        let lse = pm_log_sum_exp(&lws);
+        let lse = log_sum_exp(&lws);
         if !lse.is_finite() {
             return None;
         }

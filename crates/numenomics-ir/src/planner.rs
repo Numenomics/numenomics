@@ -486,7 +486,7 @@ fn hoist_pass(
     use std::collections::BTreeMap;
 
     use crate::graph::TNode;
-    use crate::special::HALF_LN_2PI;
+    use numenomics_core::special::HALF_LN_2PI;
 
     let mut out = g.clone();
     let mut rows = 0;

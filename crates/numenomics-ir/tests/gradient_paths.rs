@@ -17,6 +17,7 @@ mod common;
 use std::sync::Arc;
 
 use common::{check_gradient, ln_normal, rng};
+use numenomics_core::special::{LN_PI, lgamma};
 use numenomics_ir::error::IrError;
 use numenomics_ir::graph::{
     Expr, FactorGraph, FactorKind, LinearGaussianSpec, MvnPrecSpec, NoiseKind, OffsetKind,
@@ -25,7 +26,6 @@ use numenomics_ir::graph::{
 use numenomics_ir::interval::Interval;
 use numenomics_ir::planner::{PlannerConfig, compile};
 use numenomics_ir::schema::{SupportConstraint, VarType};
-use numenomics_ir::special::{LN_PI, lgamma};
 use numenomics_ir::wiener::Boundary;
 
 const POS: VarType = VarType::Constrained(SupportConstraint::LowerBound(0.0));

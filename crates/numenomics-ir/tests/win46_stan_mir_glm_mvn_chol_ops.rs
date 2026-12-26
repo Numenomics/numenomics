@@ -15,7 +15,7 @@
     clippy::similar_names
 )]
 
-use numenomics_ir::special::{HALF_LN_2PI, lgamma, normal_lcdf, softplus};
+use numenomics_core::special::{HALF_LN_2PI, lgamma, normal_lcdf, softplus};
 use numenomics_ir::{CompiledDensity, DensityScratch, ModelGraph};
 
 fn compile(mir: &str, data: &str) -> CompiledDensity {

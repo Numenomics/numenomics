@@ -1,4 +1,6 @@
 use super::*;
+use numenomics_core::simd;
+use numenomics_core::special::log_sum_exp;
 use std::f64::consts::PI;
 
 fn network(mode: PfnMode) -> DeFinettiEpistemicPFN {
@@ -27,11 +29,11 @@ fn near(x: f64, y: f64) {
 }
 
 fn scatter(law: &EllipticalMixture, h: usize, i: usize, j: usize) -> f64 {
-    bank::dot(&law.factors[h][i], &law.factors[h][j]) + if i == j { law.diag_var[h][i] } else { 0. }
+    simd::dot(&law.factors[h][i], &law.factors[h][j]) + if i == j { law.diag_var[h][i] } else { 0. }
 }
 
 fn normalized(law: &EllipticalMixture) {
-    near(nn::log_sum_exp(&law.log_weights), 0.);
+    near(log_sum_exp(&law.log_weights), 0.);
     assert!(law.log_weights.iter().all(|w| w.is_finite()));
 }
 

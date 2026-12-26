@@ -49,7 +49,7 @@ use crate::laws::{
     CertifiedScope, HardwareProfile, RequestedTier, UserContract, evaluate_fast_approx_discrepancy,
     optimal_warmup_length, target_rhat,
 };
-use crate::num::{bulk_ess, norm_quantile, split_rhat};
+use crate::num::{bulk_ess, split_rhat};
 use crate::sampling::{self, StreamTag};
 use crate::target::{
     Conditioned, Counted, DiscreteKind, EvalCounter, GraphTarget, MixedTarget, Target,
@@ -65,6 +65,7 @@ use crate::types::{
     ClaimDomain, ClaimKind, ClaimResult, EvidenceTier, FastApproxResult, IncompleteResult,
     InferenceOutcome, ModelInput, Route, RunDiagnostics, TvSubject, UnresolvedClaim, VNextResult,
 };
+use numenomics_core::special::normal_quantile;
 
 /// Dispatcher decision.
 #[derive(Clone, Debug, PartialEq)]
@@ -276,7 +277,7 @@ fn laplace_box(
     let d = pf.mode.len();
     let cov = pf.q.cov();
     let p_tail = (contract.alpha * contract.epsilon / (2.0 * d.max(1) as f64)).clamp(1e-12, 0.25);
-    let z = norm_quantile(1.0 - p_tail);
+    let z = normal_quantile(1.0 - p_tail);
     let mut lo: Vec<f64> = (0..d)
         .map(|i| pf.q.mean[i] - z * cov[i * d + i].sqrt())
         .collect();
@@ -2275,9 +2276,9 @@ fn exterior_tail_2d(graph: &FactorGraph, lo: [f64; 2], hi: [f64; 2]) -> Option<f
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::num::HALF_LN_2PI;
     use crate::target::FnTarget;
     use crate::tce::proposal::GaussianProposal;
+    use numenomics_core::special::HALF_LN_2PI;
     use numenomics_ir::graph::{Expr, FactorKind};
 
     fn std_gaussian(d: usize) -> impl Target {

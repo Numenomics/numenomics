@@ -863,8 +863,7 @@ fn gp_marginal_conditional_and_grad_severe_regimes() {
                     }
                 }
             }
-            // Also verify marginal_log_density_grad against central FD for all kernels
-            // (at `sigma = 1e-4 * alpha`, `|d^3 log_z| ~ 1e10`, so FD step `h = 1e-6` has ~1e-5..1e-4 truncation).
+            // Also verify marginal_log_density_grad against finite differences for all kernels.
             let g = model
                 .marginal_log_density_grad(Some(&prior_mean), alpha, ell, sigma)
                 .unwrap();
@@ -872,37 +871,24 @@ fn gp_marginal_conditional_and_grad_severe_regimes() {
                 .marginal_log_density(Some(&prior_mean), alpha, ell, sigma)
                 .unwrap();
             assert!((g.log_z - lz).abs() < 1e-12 * lz.abs().max(1.0));
-            let h = if label == "near-noiseless 1e-4x" {
-                1e-7
-            } else {
-                1e-6
+            // At `sigma = 1e-4 * alpha`, `cond(C) ~ 1e8` puts a rounding error of about 1e-6 into
+            // `log_z`, and the difference quotient divides it by the step. A step relative to the
+            // parameter keeps that quotient small, and the five-point stencil keeps the truncation
+            // error of the larger step at O(step^4).
+            let fd = |theta: [f64; 3], k: usize| {
+                let h = 5e-3 * theta[k];
+                let at = |steps: f64| {
+                    let mut t = theta;
+                    t[k] += steps * h;
+                    model
+                        .marginal_log_density(Some(&prior_mean), t[0], t[1], t[2])
+                        .unwrap()
+                };
+                (8.0 * (at(1.0) - at(-1.0)) - (at(2.0) - at(-2.0))) / (12.0 * h)
             };
-            let fd_tol = if label == "near-noiseless 1e-4x" {
-                1e-4
-            } else {
-                1e-5
-            };
-            let da_fd = (model
-                .marginal_log_density(Some(&prior_mean), alpha + h, ell, sigma)
-                .unwrap()
-                - model
-                    .marginal_log_density(Some(&prior_mean), alpha - h, ell, sigma)
-                    .unwrap())
-                / (2.0 * h);
-            let dl_fd = (model
-                .marginal_log_density(Some(&prior_mean), alpha, ell + h, sigma)
-                .unwrap()
-                - model
-                    .marginal_log_density(Some(&prior_mean), alpha, ell - h, sigma)
-                    .unwrap())
-                / (2.0 * h);
-            let ds_fd = (model
-                .marginal_log_density(Some(&prior_mean), alpha, ell, sigma + h)
-                .unwrap()
-                - model
-                    .marginal_log_density(Some(&prior_mean), alpha, ell, sigma - h)
-                    .unwrap())
-                / (2.0 * h);
+            let theta = [alpha, ell, sigma];
+            let (da_fd, dl_fd, ds_fd) = (fd(theta, 0), fd(theta, 1), fd(theta, 2));
+            let fd_tol = 1e-5;
             assert!(
                 (g.d_alpha - da_fd).abs() < fd_tol * da_fd.abs().max(1.0),
                 "{kernel:?} {label} d_alpha: {} vs {da_fd}",

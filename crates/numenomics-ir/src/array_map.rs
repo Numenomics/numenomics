@@ -1119,13 +1119,15 @@ fn unpack_lower(n: usize, src: &[f64], dst: &mut [f64]) {
     }
 }
 
+/// Packed Cholesky factor of `a` in `l`; `false` unless `a` is numerically positive definite.
 fn cholesky_dispatch(n: usize, a: &[f64], l: &mut [f64], work: &mut [f64]) -> bool {
     #[cfg(feature = "faer")]
     if n >= CHOLESKY_FAER_MIN_DIM {
         return cholesky_faer(n, a, l, work);
     }
     let _ = work;
-    cholesky(n, a, l)
+    l.copy_from_slice(a);
+    simd::cholesky_packed_in_place(l, n).is_ok()
 }
 
 fn cholesky_vjp_dispatch(n: usize, l: &[f64], work: &mut [f64], g_l: &mut [f64], g_a: &mut [f64]) {
@@ -1236,25 +1238,7 @@ fn cholesky_vjp_faer(n: usize, work: &mut [f64], g_l: &[f64], g_a: &mut [f64]) {
     }
 }
 
-/// Returns `false` unless the matrix is numerically positive definite.
-pub(crate) fn cholesky(n: usize, a: &[f64], l: &mut [f64]) -> bool {
-    for i in 0..n {
-        let (above, row) = l.split_at_mut(packed(i, 0));
-        for j in 0..i {
-            let (done, rest) = row.split_at_mut(j);
-            let other = &above[packed(j, 0)..];
-            rest[0] = (a[packed(i, j)] - simd::dot(done, &other[..j])) / other[j];
-        }
-        let pivot = a[packed(i, i)] - simd::norm_sq(&row[..i]);
-        if !(pivot > 0.0) {
-            return false;
-        }
-        row[i] = pivot.sqrt();
-    }
-    true
-}
-
-/// Reverse of [`cholesky`], statement by statement.
+/// Reverse of [`simd::cholesky_packed_in_place`], statement by statement.
 fn cholesky_vjp(n: usize, l: &[f64], g_l: &mut [f64], g_a: &mut [f64]) {
     for i in (0..n).rev() {
         let row = &l[packed(i, 0)..=packed(i, i)];
@@ -1744,7 +1728,8 @@ mod tests {
             map.vjp(&spd, &out_fast, &mut work, &mut g_out.clone(), &mut ga_fast);
 
             let mut out_ref = vec![0.0; spd.len()];
-            assert!(cholesky(n, &spd, &mut out_ref));
+            out_ref.copy_from_slice(&spd);
+            simd::cholesky_packed_in_place(&mut out_ref, n).expect("positive definite");
             let mut ga_ref = vec![0.0; spd.len()];
             cholesky_vjp(n, &out_ref, &mut g_out.clone(), &mut ga_ref);
 

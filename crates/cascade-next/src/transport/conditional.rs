@@ -2,11 +2,7 @@
 pub(super) mod grid;
 mod normal;
 use super::{Density, Substream};
-use numenomics_core::simd;
-
-fn dot(x: &[f64], y: &[f64]) -> f64 {
-    simd::dot(x, y)
-}
+use numenomics_core::simd::{self, dot};
 
 fn norm2(x: &[f64]) -> f64 {
     simd::norm_sq(x)

@@ -1,16 +1,13 @@
 //! An additional mode search in local precision coordinates.
 use super::{Density, Mode, Radial, Substream, Tails, ascend, norm2};
 use crate::transport::{dimension, normal};
+use numenomics_core::simd::dot;
 use numenomics_ir::linalg::solve_lower;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Search {
     Guided,
     Random,
-}
-
-fn dot(x: &[f64], y: &[f64]) -> f64 {
-    x.iter().zip(y).map(|(a, b)| a * b).sum()
 }
 
 fn unit(mut x: Vec<f64>) -> Option<Vec<f64>> {

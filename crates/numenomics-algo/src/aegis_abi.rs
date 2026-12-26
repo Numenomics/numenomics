@@ -31,13 +31,12 @@
 //!      localization, posterior model probabilities, and canonical
 //!      [`ResultPayload::ModelGraphEvidence`].
 
-use core::f64::consts::{LN_2, PI, SQRT_2};
+use core::f64::consts::{LN_2, PI};
 use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
 
 use faer::Mat;
 use numenomics_core::cert::GuaranteeLevel;
-use numenomics_core::golden::lgamma_pos;
 use numenomics_core::oracle::{
     DensityEvaluator, DensityOracle, EvalOutcome, OracleDescriptor, OracleError,
     SimulatorEvaluator, SimulatorOracle, SyncOracle, SyncSimulatorOracle,
@@ -52,67 +51,21 @@ use numenomics_core::result::{
     WeightedParticlesArchive,
 };
 use numenomics_core::rng::{PhaseDomain, RNG_SPEC_ID, Substream};
+use numenomics_core::special::{HALF_LN_2PI, lgamma, log_add_exp, log_sum_exp, normal_lcdf};
+use numenomics_core::stats;
 use numenomics_diag::psis::{HzPsisResult, TiedWeightsPolicy, compute_hz_psis};
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::math::{
-    HALF_LN_2PI, can_report_evidence, diag_gaussian_log_density, diag_mvt_log_density,
-    invert_precision_chol, log_add_exp, log_sum_exp, make_provenance, sample_chi2, solve_chol_vec,
-    stabilized_cholesky,
+    can_report_evidence, diag_gaussian_log_density, diag_mvt_log_density, invert_precision_chol,
+    make_provenance, sample_chi2, solve_chol_vec, stabilized_cholesky,
 };
 
 // ============================================================================
 // Internal pure-Rust math utilities (WASM-clean, zero external deps)
 // ============================================================================
-
-/// Complementary error function `erfc(x)` via Cody's rational approximation (accurate to ~1e-15).
-#[allow(clippy::excessive_precision)]
-fn erfc_approx(x: f64) -> f64 {
-    if x.is_nan() {
-        return f64::NAN;
-    }
-    let ax = x.abs();
-    if ax > 27.0 {
-        return if x >= 0.0 { 0.0 } else { 2.0 };
-    }
-    // Abramowitz & Stegun 7.1.26 / Winitzki-style high-accuracy Chebyshev fit (max err < 1.2e-7)
-    // Refined with Karagiannidis-Lioumpas / Numerical Recipes `erfcc` rational approximation (~1.2e-7),
-    // which is plenty for log_ndtr in the central region; for deep tails we use the exact asymptotic series.
-    let t = 1.0 / (1.0 + 0.5 * ax);
-    let poly = t
-        * (-ax * ax - 1.265_512_23
-            + t * (1.000_023_68
-                + t * (0.374_091_96
-                    + t * (0.096_784_18
-                        + t * (-0.186_288_06
-                            + t * (0.278_868_07
-                                + t * (-1.135_203_98
-                                    + t * (1.488_515_87
-                                        + t * (-0.822_152_23 + t * 0.170_872_77)))))))))
-            .exp();
-    if x >= 0.0 { poly } else { 2.0 - poly }
-}
-
-/// Accurate `ln(Phi(x))` where `Phi` is the standard normal CDF (handles deep negative tails).
-fn log_ndtr(x: f64) -> f64 {
-    if x.is_nan() {
-        return f64::NAN;
-    }
-    if x > 8.0 {
-        let tail = 0.5 * erfc_approx(x / SQRT_2);
-        return (-tail).ln_1p();
-    }
-    if x < -10.0 {
-        // Asymptotic expansion: Phi(x) ~ phi(x) / (-x) * (1 - 1/x^2 + 3/x^4 - 15/x^6 + 105/x^8)
-        let inv_x2 = 1.0 / (x * x);
-        let series = 1.0 - inv_x2 * (1.0 - inv_x2 * (3.0 - inv_x2 * (15.0 - 105.0 * inv_x2)));
-        return -HALF_LN_2PI - 0.5 * x * x - (-x).ln() + series.max(1e-300).ln();
-    }
-    let cdf = 0.5 * erfc_approx(-x / SQRT_2);
-    cdf.max(1e-300).ln()
-}
 
 /// Sample a scalar Student-`t(df)` variate from `Substream`.
 #[inline]
@@ -359,21 +312,6 @@ fn softmax_with_prior(
         *w *= inv_sum;
     }
     Ok(exps)
-}
-
-/// Median of a non-empty slice (clones and sorts).
-fn median_f64(values: &[f64]) -> f64 {
-    if values.is_empty() {
-        return 0.0;
-    }
-    let mut sorted = values.to_vec();
-    sorted.sort_by(f64::total_cmp);
-    let n = sorted.len();
-    if n % 2 == 1 {
-        sorted[n / 2]
-    } else {
-        f64::midpoint(sorted[n / 2 - 1], sorted[n / 2])
-    }
 }
 
 // ============================================================================
@@ -1053,10 +991,7 @@ impl PriorDensity {
                     });
                 }
                 let half_df_p1 = f64::midpoint(*df, 1.0);
-                let c = lgamma_pos(half_df_p1)
-                    - lgamma_pos(0.5 * df)
-                    - 0.5 * (df * PI).ln()
-                    - scale.ln();
+                let c = lgamma(half_df_p1) - lgamma(0.5 * df) - 0.5 * (df * PI).ln() - scale.ln();
                 let mut lp = 0.0;
                 for &x in theta {
                     let z = x / scale;
@@ -1083,7 +1018,7 @@ impl PriorDensity {
                     });
                 }
                 let half_df_p1 = f64::midpoint(*df, 1.0);
-                let base_c = lgamma_pos(half_df_p1) - lgamma_pos(0.5 * df) - 0.5 * (df * PI).ln();
+                let base_c = lgamma(half_df_p1) - lgamma(0.5 * df) - 0.5 * (df * PI).ln();
                 let mut lp = 0.0;
                 for ((&x, &mu), &sd) in theta.iter().zip(loc.iter()).zip(scale.iter()) {
                     let z = (x - mu) / sd;
@@ -1118,7 +1053,7 @@ impl PriorDensity {
                 for ((&x, &mu), &sd) in theta.iter().zip(loc.iter()).zip(scale.iter()) {
                     let z = (x - mu) / sd;
                     let log_phi = -HALF_LN_2PI - 0.5 * z * z;
-                    let log_cdf = log_ndtr(*skew * z);
+                    let log_cdf = normal_lcdf(*skew * z);
                     lp += LN_2 - sd.ln() + log_phi + log_cdf;
                 }
                 Ok(lp)
@@ -1140,7 +1075,7 @@ impl PriorDensity {
                 let mut lp = 0.0;
                 for ((&x, &mu), &sd) in theta.iter().zip(loc.iter()).zip(scale.iter()) {
                     let z = (x - mu) / sd;
-                    let log_z_norm = log_ndtr(-(low - mu) / sd);
+                    let log_z_norm = normal_lcdf(-(low - mu) / sd);
                     lp += -HALF_LN_2PI - sd.ln() - 0.5 * z * z - log_z_norm;
                 }
                 Ok(lp)
@@ -1939,7 +1874,7 @@ pub fn summary_mmd_score(
         d_query_ref.push(dist2.max(0.0));
     }
 
-    let base_scale = median_f64(&d_rr).max(1e-3);
+    let base_scale = stats::median(&mut d_rr).unwrap_or(0.0).max(1e-3);
     let bandwidths = [0.5_f64, 1.0, 2.0, 4.0];
     let mut mmd = 0.0;
     let denom_rr = (n_ref * (n_ref - 1)) as f64;

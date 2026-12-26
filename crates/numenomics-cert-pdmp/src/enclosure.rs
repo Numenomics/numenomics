@@ -7,6 +7,7 @@
 //! cell mass bounds.
 
 use numenomics_core::rng::Substream;
+use numenomics_core::special::{HALF_LN_2PI, erf, erfc, normal_cdf, normal_quantile};
 use serde::{Deserialize, Serialize};
 
 /// Conservative ULP safety margin applied outward to platform `f64::exp` and `f64::ln`.
@@ -15,21 +16,12 @@ const TRANSCENDENTAL_ULP_MARGIN: u32 = 8;
 /// Conservative ULP safety margin applied outward to pure-Rust `erf` / `erfc`.
 const ERF_ULP_MARGIN: u32 = 32;
 
-/// `1 / sqrt(2 * pi)` in `f64`.
-const INV_SQRT_2PI: f64 = 0.398_942_280_401_432_7;
-
-/// `1 / sqrt(2)` in `f64`.
-const FRAC_1_SQRT_2: f64 = core::f64::consts::FRAC_1_SQRT_2;
-
 /// 1-ULP outward-rounded enclosure of `1 / sqrt(2)` (`0.7071067811865475244...`).
 #[allow(clippy::approx_constant)]
 const FRAC_1_SQRT_2_IV: Interval = Interval {
     lo: 0.707_106_781_186_547_5,
     hi: 0.707_106_781_186_547_6,
 };
-
-/// `0.5 * ln(2 * pi)` in `f64` (nearest IEEE-754 double `0x3fed67f1c864beb5`, unified with `numenomics-ir`).
-pub use numenomics_ir::special::HALF_LN_2PI;
 
 /// 1-ULP outward-rounded enclosure of `0.5 * ln(2 * pi)` (`F-6` & `F-7`).
 pub const HALF_LN_2PI_IV: Interval = Interval {
@@ -341,7 +333,7 @@ impl Interval {
         if x == f64::NEG_INFINITY {
             return -1.0;
         }
-        step_down_ulps(erf_f64(x), ERF_ULP_MARGIN).max(-1.0)
+        step_down_ulps(erf(x), ERF_ULP_MARGIN).max(-1.0)
     }
 
     /// Conservative outward-rounded upper bound on `erf(x)`.
@@ -357,7 +349,7 @@ impl Interval {
         if x == f64::NEG_INFINITY {
             return -1.0;
         }
-        step_up_ulps(erf_f64(x), ERF_ULP_MARGIN).min(1.0)
+        step_up_ulps(erf(x), ERF_ULP_MARGIN).min(1.0)
     }
 
     /// Outward-rounded `erf(self)`.
@@ -372,36 +364,8 @@ impl Interval {
 }
 
 // ============================================================================
-// High-precision pure-Rust erf / erfc / norm_cdf / inv_norm_cdf
-// (Unified with `numenomics_ir::special` Lentz continued fraction)
+// Enclosure of the normal probability of an interval
 // ============================================================================
-
-/// High-accuracy pure-Rust `erf(x)` delegating to [`numenomics_ir::special::erf`].
-#[inline]
-#[must_use]
-pub fn erf_f64(x: f64) -> f64 {
-    numenomics_ir::special::erf(x)
-}
-
-/// High-accuracy pure-Rust `erfc(x)` delegating to [`numenomics_ir::special::erfc`]
-/// (Lentz continued fraction with exact 26-bit split exponentiation through the full
-/// subnormal tail down to `f64::from_bits(1)`).
-#[inline]
-#[must_use]
-pub fn erfc_f64(x: f64) -> f64 {
-    numenomics_ir::special::erfc(x)
-}
-
-/// Standard normal CDF `Phi(x)`.
-#[inline]
-#[must_use]
-pub fn norm_cdf_f64(x: f64) -> f64 {
-    if x < 0.0 {
-        0.5 * erfc_f64(-x * FRAC_1_SQRT_2)
-    } else {
-        f64::midpoint(1.0, erf_f64(x * FRAC_1_SQRT_2))
-    }
-}
 
 /// Outward-rounded enclosure of `Phi(hi) - Phi(lo)` for `lo <= hi`.
 ///
@@ -426,12 +390,12 @@ pub fn norm_cdf_diff_interval(lo: f64, hi: f64) -> Interval {
         let lower_tail_lo = if a_hi.is_infinite() {
             0.0
         } else {
-            step_down_ulps(erfc_f64(a_hi), ERF_ULP_MARGIN).max(0.0)
+            step_down_ulps(erfc(a_hi), ERF_ULP_MARGIN).max(0.0)
         };
         let lower_tail_hi = if a_lo.is_infinite() {
             f64::from_bits(1)
         } else {
-            step_up_ulps(erfc_f64(a_lo), ERF_ULP_MARGIN)
+            step_up_ulps(erfc(a_lo), ERF_ULP_MARGIN)
                 .max(f64::from_bits(1))
                 .min(2.0)
         };
@@ -444,12 +408,12 @@ pub fn norm_cdf_diff_interval(lo: f64, hi: f64) -> Interval {
             let u_lo = if b_hi.is_infinite() {
                 0.0
             } else {
-                step_down_ulps(erfc_f64(b_hi), ERF_ULP_MARGIN).max(0.0)
+                step_down_ulps(erfc(b_hi), ERF_ULP_MARGIN).max(0.0)
             };
             let u_hi = if b_lo.is_infinite() {
                 f64::from_bits(1)
             } else {
-                step_up_ulps(erfc_f64(b_lo), ERF_ULP_MARGIN).min(2.0)
+                step_up_ulps(erfc(b_lo), ERF_ULP_MARGIN).min(2.0)
             };
             (u_lo, u_hi)
         };
@@ -481,79 +445,6 @@ pub fn norm_cdf_diff_interval(lo: f64, hi: f64) -> Interval {
                 .max(diff.lo.max(0.0)),
         }
     }
-}
-
-/// Inverse standard normal CDF `Phi^{-1}(p)` for `p in (0, 1)`.
-///
-/// Uses Acklam's rational approximation followed by two Halley refinement steps.
-#[must_use]
-#[allow(clippy::excessive_precision, clippy::unreadable_literal)]
-pub fn inv_norm_cdf_f64(p: f64) -> f64 {
-    const A: [f64; 6] = [
-        -3.969683028665376e+01,
-        2.209460984245205e+02,
-        -2.759285104469687e+02,
-        1.383577518672690e+02,
-        -3.066479806614716e+01,
-        2.506628277459239e+00,
-    ];
-    const B: [f64; 5] = [
-        -5.447609879822406e+01,
-        1.615858368580409e+02,
-        -1.556989798598866e+02,
-        6.680131188771972e+01,
-        -1.328068155288572e+01,
-    ];
-    const C: [f64; 6] = [
-        -7.784894002430293e-03,
-        -3.223964580411365e-01,
-        -2.400758277161838e+00,
-        -2.549732539343734e+00,
-        4.374664141464968e+00,
-        2.938163982698783e+00,
-    ];
-    const D: [f64; 4] = [
-        7.784695709041462e-03,
-        3.224671290700398e-01,
-        2.445134137142996e+00,
-        3.754408661907416e+00,
-    ];
-
-    if p <= 0.0 {
-        return f64::NEG_INFINITY;
-    }
-    if p >= 1.0 {
-        return f64::INFINITY;
-    }
-
-    let p_low = 0.02425;
-    let p_high = 1.0 - p_low;
-
-    let mut x = if p < p_low {
-        let q = (-2.0 * p.ln()).sqrt();
-        (((((C[0] * q + C[1]) * q + C[2]) * q + C[3]) * q + C[4]) * q + C[5])
-            / ((((D[0] * q + D[1]) * q + D[2]) * q + D[3]) * q + 1.0)
-    } else if p <= p_high {
-        let q = p - 0.5;
-        let r = q * q;
-        (((((A[0] * r + A[1]) * r + A[2]) * r + A[3]) * r + A[4]) * r + A[5]) * q
-            / (((((B[0] * r + B[1]) * r + B[2]) * r + B[3]) * r + B[4]) * r + 1.0)
-    } else {
-        let q = (-2.0 * (1.0 - p).ln()).sqrt();
-        -(((((C[0] * q + C[1]) * q + C[2]) * q + C[3]) * q + C[4]) * q + C[5])
-            / ((((D[0] * q + D[1]) * q + D[2]) * q + D[3]) * q + 1.0)
-    };
-
-    // Two Halley refinement steps for full 53-bit f64 precision.
-    for _ in 0..2 {
-        let err = norm_cdf_f64(x) - p;
-        let pdf = INV_SQRT_2PI * (-0.5 * x * x).exp();
-        if pdf > 0.0 {
-            let u = err / pdf;
-            x -= u / (1.0 + 0.5 * x * u);
-        }
-    }
-    x
 }
 
 // ============================================================================
@@ -713,9 +604,9 @@ pub fn sample_truncated_normal_1d_rng(
             let z_draw = -sample_robert_right_tail(-z_hi, f64::INFINITY, rng);
             reconstruct_from_z(mu, sigma, z_draw, lo, hi)
         } else {
-            let cdf_b = norm_cdf_f64(z_hi);
+            let cdf_b = normal_cdf(z_hi);
             let prob = rng.uniform_f64() * cdf_b;
-            let z_draw = inv_norm_cdf_f64(prob.clamp(1e-15, 1.0 - 1e-15));
+            let z_draw = normal_quantile(prob.clamp(1e-15, 1.0 - 1e-15));
             reconstruct_from_z(mu, sigma, z_draw, lo, hi)
         };
     }
@@ -726,9 +617,9 @@ pub fn sample_truncated_normal_1d_rng(
             let z_draw = sample_robert_right_tail(z_lo, f64::INFINITY, rng);
             reconstruct_from_z(mu, sigma, z_draw, lo, hi)
         } else {
-            let cdf_a = norm_cdf_f64(z_lo);
+            let cdf_a = normal_cdf(z_lo);
             let prob = cdf_a + rng.uniform_f64() * (1.0 - cdf_a);
-            let z_draw = inv_norm_cdf_f64(prob.clamp(1e-15, 1.0 - 1e-15));
+            let z_draw = normal_quantile(prob.clamp(1e-15, 1.0 - 1e-15));
             reconstruct_from_z(mu, sigma, z_draw, lo, hi)
         };
     }
@@ -740,12 +631,12 @@ pub fn sample_truncated_normal_1d_rng(
         let z_draw = -sample_robert_right_tail(-z_hi, -z_lo, rng);
         return reconstruct_from_z(mu, sigma, z_draw, lo, hi);
     }
-    let cdf_a = norm_cdf_f64(z_lo);
-    let cdf_b = norm_cdf_f64(z_hi);
+    let cdf_a = normal_cdf(z_lo);
+    let cdf_b = normal_cdf(z_hi);
     if cdf_b - cdf_a > 1e-12 {
         let u = rng.uniform_f64();
         let prob = cdf_a + u * (cdf_b - cdf_a);
-        let z_draw = inv_norm_cdf_f64(prob.clamp(1e-15, 1.0 - 1e-15));
+        let z_draw = normal_quantile(prob.clamp(1e-15, 1.0 - 1e-15));
         return reconstruct_from_z(mu, sigma, z_draw, lo, hi);
     }
     if z_lo > 0.0 {
@@ -787,8 +678,8 @@ pub fn sample_truncated_normal_1d(mu: f64, sigma: f64, lo: f64, hi: f64, u: f64)
         );
         return sample_truncated_normal_1d_rng(mu, sigma, lo, hi, &mut rng);
     }
-    let cdf_a = norm_cdf_f64(z_lo);
-    let cdf_b = norm_cdf_f64(z_hi);
+    let cdf_a = normal_cdf(z_lo);
+    let cdf_b = normal_cdf(z_hi);
     if cdf_b - cdf_a <= 1e-12 {
         let mut rng = Substream::new(
             u.to_bits(),
@@ -799,7 +690,7 @@ pub fn sample_truncated_normal_1d(mu: f64, sigma: f64, lo: f64, hi: f64, u: f64)
         return sample_truncated_normal_1d_rng(mu, sigma, lo, hi, &mut rng);
     }
     let prob = cdf_a + u * (cdf_b - cdf_a);
-    let z_draw = inv_norm_cdf_f64(prob.clamp(1e-15, 1.0 - 1e-15));
+    let z_draw = normal_quantile(prob.clamp(1e-15, 1.0 - 1e-15));
     reconstruct_from_z(mu, sigma, z_draw, lo, hi)
 }
 

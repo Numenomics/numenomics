@@ -50,13 +50,12 @@ use numenomics_algo::nuts::{
     run_pooled_warmup_window,
 };
 use numenomics_core::rng::PhaseDomain;
+use numenomics_core::special::{log_sigmoid, log_sum_exp};
 use serde::{Deserialize, Serialize};
 
 use crate::error::VNextError;
 use crate::laws::{StationaryKernel, target_rhat};
-use crate::num::{
-    bulk_ess, logsumexp, nested_rhat, normalize_log_weights, split_rhat, van_der_corput,
-};
+use crate::num::{bulk_ess, nested_rhat, normalize_log_weights, split_rhat, van_der_corput};
 use crate::par::{par_for_each_mut, par_map};
 use crate::sampling::{self, StreamTag};
 use crate::target::{Counted, EvalCounter, Target, TargetEvaluator};
@@ -152,17 +151,6 @@ fn basin_responsibilities(basins: &[(&GaussianProposal, f64)], x: &[f64]) -> Opt
     Some(normalize_log_weights(&lj))
 }
 
-/// `ln g(r)` for Barker's balancing function `g(r) = r / (1 + r)`, stably evaluated
-/// from `ln r` (no overflow in either tail). `g` satisfies `g(r) = r * g(1 / r)`
-/// (Lean `CascadeVNext.Phase3MciBarker`, L3).
-fn barker_g_log(log_r: f64) -> f64 {
-    if log_r >= 0.0 {
-        -(-log_r).exp().ln_1p()
-    } else {
-        log_r - log_r.exp().ln_1p()
-    }
-}
-
 /// `ln pi_hat(x)` of the basin-mixture surrogate `pi_hat = sum_k w_k N_k` (zero target
 /// evaluations; non-positive or non-finite weights contribute `-inf`).
 fn log_basin_mixture(basins: &[(&GaussianProposal, f64)], x: &[f64]) -> f64 {
@@ -176,7 +164,7 @@ fn log_basin_mixture(basins: &[(&GaussianProposal, f64)], x: &[f64]) -> f64 {
             }
         })
         .collect();
-    logsumexp(&terms)
+    log_sum_exp(&terms)
 }
 
 /// Locally-balanced informed target-mode distribution for the affine teleport:
@@ -210,7 +198,9 @@ fn informed_target_mode_dist(
                 continue;
             }
             let log_r = ly - lx + gj.log_det_half() - basins[src].0.log_det_half();
-            lw[j] = barker_g_log(log_r);
+            // `ln g(r)` for Barker's balancing function `g(r) = r / (1 + r)`, with
+            // `g(r) = r g(1 / r)` (Lean `CascadeVNext.Phase3MciBarker`, L3).
+            lw[j] = log_sigmoid(log_r);
         }
     }
     if lw.iter().any(|v| v.is_finite()) {
@@ -912,7 +902,7 @@ fn estimate_pmr_cos_phi(pairs: &[(&[f64], &[f64])], d: usize, mean_acc: f64, alp
         }
     }
     let se = 1.0 / nf.sqrt();
-    let z = crate::num::norm_quantile(1.0 - alpha_eff / (2.0 * d.max(1) as f64));
+    let z = numenomics_core::special::normal_quantile(1.0 - alpha_eff / (2.0 * d.max(1) as f64));
     let rho_sig = (max_rho - z * se).max(0.0);
     let max_ergodic = (1.0 - f64::EPSILON).sqrt();
     (rho_sig * (2.0 * mean_acc - 1.0).max(0.0)).clamp(0.0, max_ergodic)
@@ -1756,10 +1746,11 @@ mod tests {
         run_stationary_with_global_q0, superchain_map,
     };
     use crate::laws::StationaryKernel;
-    use crate::num::{HALF_LN_2PI, logsumexp, mean};
+    use crate::num::mean;
     use crate::sampling::{self, StreamTag};
     use crate::target::{FnTarget, Target};
     use crate::tce::proposal::{GaussianProposal, MixtureProposal, Proposal};
+    use numenomics_core::special::{HALF_LN_2PI, log_sum_exp};
 
     const MU: f64 = 5.0;
     const SD: f64 = 0.5;
@@ -1775,10 +1766,10 @@ mod tests {
         };
         FnTarget::new(
             1,
-            move |x: &[f64]| logsumexp(&terms(x[0])),
+            move |x: &[f64]| log_sum_exp(&terms(x[0])),
             move |x: &[f64], g: &mut [f64]| {
                 let t = terms(x[0]);
-                let l = logsumexp(&t);
+                let l = log_sum_exp(&t);
                 g[0] = [-MU, MU]
                     .iter()
                     .zip(&t)
@@ -2036,10 +2027,10 @@ mod tests {
         };
         let t = FnTarget::new(
             2,
-            move |x: &[f64]| logsumexp(&terms(x)),
+            move |x: &[f64]| log_sum_exp(&terms(x)),
             move |x: &[f64], g: &mut [f64]| {
                 let ts = terms(x);
-                let l = logsumexp(&ts);
+                let l = log_sum_exp(&ts);
                 let r0 = (ts[0] - l).exp();
                 let r1 = (ts[1] - l).exp();
                 for j in 0..2 {
@@ -2112,11 +2103,11 @@ mod tests {
 
     #[test]
     fn informed_target_mode_dist_is_barker_locally_balanced() {
-        use super::{barker_g_log, informed_target_mode_dist};
+        use super::{informed_target_mode_dist, log_sigmoid};
         // Barker scaling identity in log form: g(r) = r * g(1/r).
         for log_r in [-3.0_f64, -0.7, 0.0, 0.4, 2.5] {
-            let lhs = barker_g_log(log_r).exp();
-            let rhs = log_r.exp() * barker_g_log(-log_r).exp();
+            let lhs = log_sigmoid(log_r).exp();
+            let rhs = log_r.exp() * log_sigmoid(-log_r).exp();
             assert!(
                 (lhs - rhs).abs() < 1e-12,
                 "g scaling at {log_r}: {lhs} vs {rhs}"
@@ -2137,7 +2128,7 @@ mod tests {
         // Independent recomputation of g(r_j) ordering: pi_hat(c_j)/sd_j peaks give
         // r_1 = pi_hat(0)*1/(pi_hat(-4)*0.3), r_2 = pi_hat(5)*2/(pi_hat(-4)*0.3).
         let pi_hat = |z: f64| {
-            logsumexp(
+            log_sum_exp(
                 &refs
                     .iter()
                     .map(|(g, w)| w.ln() + g.log_prob(&[z]))
@@ -2154,8 +2145,9 @@ mod tests {
 
     #[test]
     fn barker_teleport_preserves_pi_on_asymmetric_three_basin_target() {
-        use crate::num::{logsumexp, mean};
+        use crate::num::mean;
         use crate::target::FnTarget;
+        use numenomics_core::special::log_sum_exp;
         // 1D three-basin mixture, w = (0.2, 0.3, 0.5), scales (0.3, 1, 2),
         // centres (-4, 0, 5); the teleport surrogate pi_hat equals pi exactly, but
         // the informed choice law is genuinely x-dependent (source/target dependent).
@@ -2171,10 +2163,10 @@ mod tests {
         };
         let t = FnTarget::new(
             1,
-            move |x: &[f64]| logsumexp(&terms(x)),
+            move |x: &[f64]| log_sum_exp(&terms(x)),
             move |x: &[f64], g: &mut [f64]| {
                 let ts = terms(x);
-                let l = logsumexp(&ts);
+                let l = log_sum_exp(&ts);
                 g[0] = (0..3)
                     .map(|k| (ts[k] - l).exp() * -(x[0] - mus[k]) / (sds[k] * sds[k]))
                     .sum();
@@ -2218,7 +2210,7 @@ mod tests {
             assert!((lp - t.log_density(&x)).abs() < 1e-11);
             // Rao-Blackwellized basin mass: E_pi[resp_k(X)] = w_k exactly.
             let ts = terms(&x);
-            let l = logsumexp(&ts);
+            let l = log_sum_exp(&ts);
             for k in 0..3 {
                 resp_sum[k] += (ts[k] - l).exp();
             }
@@ -2292,7 +2284,7 @@ mod tests {
         for i in 0..d {
             eq16[i * d + i] = 1.0;
         }
-        crate::linalg::cholesky(&mut eq16, d).unwrap();
+        numenomics_ir::linalg::cholesky_f64(&mut eq16, d).unwrap();
         let m_eq16 = Metric::Dense(eq16);
         let lr_eq16 = metric_to_low_rank_diag(&m_eq16, d).unwrap();
         let ones = vec![1.0_f64; d];

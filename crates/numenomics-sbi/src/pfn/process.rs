@@ -3,7 +3,7 @@
 use super::{
     BankCandidate, BankPosterior, Context, ContinuousComponent, GATE_WIDTH, GpKernelKind,
     GpKernelSpec, PfnConfig, PfnMode, Query, ResponseKind, ResponseScale, Result, VisibleSpec,
-    bank::{NoiseScale, Projection, dot, norm2, prior_factor},
+    bank::{NoiseScale, Projection, norm2, prior_factor},
     check_values, dimension, finite,
     gp::{Geometry, Gp, Kernel},
     invalid,
@@ -11,6 +11,7 @@ use super::{
     nonlinear::{self, Node},
     numerics, positive, size,
 };
+use numenomics_core::simd::dot;
 use std::{borrow::Cow, sync::Arc};
 
 #[derive(Debug)]

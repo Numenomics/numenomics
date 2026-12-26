@@ -46,6 +46,7 @@
 )]
 
 use numenomics_core::rng::{PhaseDomain, Substream};
+use numenomics_core::special::{sigmoid, softplus};
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -1494,16 +1495,6 @@ impl LocalFactorOracle for SparseGaussianMrfOracle {
 // Subsampling (Bierkens et al. 2023, Sec. 4.3)
 // ---------------------------------------------------------------------------
 
-#[inline]
-fn sigmoid(z: f64) -> f64 {
-    if z >= 0.0 {
-        1.0 / (1.0 + (-z).exp())
-    } else {
-        let ez = z.exp();
-        ez / (1.0 + ez)
-    }
-}
-
 /// High-dimensional sparse logistic regression oracle with exact unbiased control-variate
 /// `O(1)` subsampling (Bierkens et al. 2023, Section 4.3).
 ///
@@ -2446,12 +2437,7 @@ impl SparseLogisticSubsampleOracle {
                 eta += val * x[col];
             }
             *eta_slot = eta;
-            let log1p_exp = if eta >= 0.0 {
-                eta + (-eta).exp().ln_1p()
-            } else {
-                eta.exp().ln_1p()
-            };
-            obj += log1p_exp - y_i * eta;
+            obj += softplus(eta) - y_i * eta;
         }
         obj
     }
@@ -2479,12 +2465,7 @@ impl SparseLogisticSubsampleOracle {
             }
         }
         for (&eta, &y_i) in eta_out.iter().zip(self.labels.iter()) {
-            let log1p_exp = if eta >= 0.0 {
-                eta + (-eta).exp().ln_1p()
-            } else {
-                eta.exp().ln_1p()
-            };
-            obj += log1p_exp - y_i * eta;
+            obj += softplus(eta) - y_i * eta;
         }
         obj
     }

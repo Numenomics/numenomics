@@ -8,8 +8,10 @@
 use numenomics_core::result::RhatStatus;
 use serde::{Deserialize, Serialize};
 
+use numenomics_core::stats::median_pair;
+
+use crate::rank_normalize;
 use crate::split::{SplitDraws, split_into};
-use crate::{median_pair, rank_normalize};
 
 /// Result of computing uncapped rank-normalized split-`Rhat`.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -109,7 +111,8 @@ fn split_rhat(chains: &[&[f64]], split: &SplitDraws) -> RhatResult {
     let (lo, hi) = if chains[0].len().is_multiple_of(2) {
         split.middle
     } else {
-        median_pair(&chains.concat())
+        // The draws are finite and there are some, or `split` would not exist.
+        median_pair(&mut chains.concat()).unwrap_or((f64::NAN, f64::NAN))
     };
     let (lo, hi) = (lo * 0.25, hi * 0.25);
     let mut folded = Vec::with_capacity(split.scores.len());

@@ -16,6 +16,7 @@
 mod common;
 
 use common::{fixture, rng};
+use numenomics_core::special;
 use numenomics_ir::graph::{
     Expr, FactorGraph, FactorKind, FactorNode, LocalTape, SlotSource, TableSpec, UnOp,
 };
@@ -24,7 +25,7 @@ use numenomics_ir::planner::discrete::{
 };
 use numenomics_ir::planner::ordinal::{OrderedPrefixSpec, sample_conditional as sample_ordinal};
 use numenomics_ir::schema::{SupportConstraint, VarType};
-use numenomics_ir::{DensityScratch, ModelGraph, special};
+use numenomics_ir::{DensityScratch, ModelGraph};
 use serde_json::Value;
 
 struct SliceSrc<'a>(&'a [f64]);
@@ -86,7 +87,7 @@ fn brute_force_marginals(
         }
         log_weights.push(w);
     }
-    let log_z = special::logsumexp(&log_weights);
+    let log_z = special::log_sum_exp(&log_weights);
     let mut marg: Vec<Vec<Vec<f64>>> = spec.cards.iter().map(|&c| vec![Vec::new(); c]).collect();
     for (idx, &w) in log_weights.iter().enumerate() {
         let mut tmp = idx;
@@ -103,7 +104,7 @@ fn brute_force_marginals(
         .map(|per_val| {
             per_val
                 .into_iter()
-                .map(|ws| (special::logsumexp(&ws) - log_z).exp())
+                .map(|ws| (special::log_sum_exp(&ws) - log_z).exp())
                 .collect()
         })
         .collect();
@@ -120,7 +121,7 @@ fn reference_chain_fb(unary: &[Vec<f64>], trans: &[Vec<f64>], k: usize) -> Vec<V
             let terms: Vec<f64> = (0..k)
                 .map(|sp| alpha[t - 1][sp] + trans[t - 1][sp * k + s])
                 .collect();
-            alpha[t][s] = unary[t][s] + special::logsumexp(&terms);
+            alpha[t][s] = unary[t][s] + special::log_sum_exp(&terms);
         }
     }
     let mut beta = vec![vec![0.0_f64; k]; t_len];
@@ -129,13 +130,13 @@ fn reference_chain_fb(unary: &[Vec<f64>], trans: &[Vec<f64>], k: usize) -> Vec<V
             let terms: Vec<f64> = (0..k)
                 .map(|sn| trans[t][s * k + sn] + unary[t + 1][sn] + beta[t + 1][sn])
                 .collect();
-            beta[t][s] = special::logsumexp(&terms);
+            beta[t][s] = special::log_sum_exp(&terms);
         }
     }
     (0..t_len)
         .map(|t| {
             let log_m: Vec<f64> = (0..k).map(|s| alpha[t][s] + beta[t][s]).collect();
-            let lse = special::logsumexp(&log_m);
+            let lse = special::log_sum_exp(&log_m);
             log_m.into_iter().map(|v| (v - lse).exp()).collect()
         })
         .collect()

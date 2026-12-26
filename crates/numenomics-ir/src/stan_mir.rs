@@ -4171,8 +4171,9 @@ fn neg_binomial_2_log_term(y: f64, eta: Expr, phi: Expr) -> Expr {
     let log_phi = phi.clone().ln();
     let lse = log_add_exp(eta.clone(), log_phi.clone());
     let y_plus_phi = c(y) + phi.clone();
-    let base =
-        phi.clone() * log_phi - y_plus_phi.clone() * lse - c(crate::special::lgamma(y + 1.0));
+    let base = phi.clone() * log_phi
+        - y_plus_phi.clone() * lse
+        - c(numenomics_core::special::lgamma(y + 1.0));
     if y == 0.0 {
         base
     } else {
@@ -4230,19 +4231,19 @@ fn lpdf_sum(name: &str, base: &str, arity: usize, v: &[Tensor]) -> IrResult<Tens
     let terms = (0..len).map(|i| {
         let a = |j: usize| bcast(&v[j], i);
         match base {
-            "std_normal" => c(-0.5) * a(0).square() - c(crate::special::HALF_LN_2PI),
+            "std_normal" => c(-0.5) * a(0).square() - c(numenomics_core::special::HALF_LN_2PI),
             "normal" => {
                 let z = (a(0) - a(1)) / a(2);
-                c(-0.5) * z.square() - a(2).ln() - c(crate::special::HALF_LN_2PI)
+                c(-0.5) * z.square() - a(2).ln() - c(numenomics_core::special::HALF_LN_2PI)
             }
             "cauchy" => {
                 let z = (a(0) - a(1)) / a(2);
-                -c(crate::special::LN_PI) - a(2).ln() - z.square().apply(UnOp::Ln1p)
+                -c(numenomics_core::special::LN_PI) - a(2).ln() - z.square().apply(UnOp::Ln1p)
             }
             "lognormal" => {
                 let lx = a(0).ln();
                 let z = (lx.clone() - a(1)) / a(2);
-                c(-0.5) * z.square() - a(2).ln() - c(crate::special::HALF_LN_2PI) - lx
+                c(-0.5) * z.square() - a(2).ln() - c(numenomics_core::special::HALF_LN_2PI) - lx
             }
             "exponential" => a(1).ln() - a(1) * a(0),
             "bernoulli_logit" => a(0) * a(1) - a(1).softplus(),
@@ -4283,78 +4284,6 @@ fn lpdf_sum(name: &str, base: &str, arity: usize, v: &[Tensor]) -> IrResult<Tens
         }
     });
     Ok(Tensor::scalar(sum_e(terms), false))
-}
-
-/// Regularized incomplete beta function `I_x(a, b)` for `a > 0, b > 0, x in [0, 1]`.
-fn reg_incomplete_beta(a: f64, b: f64, x: f64) -> f64 {
-    if x <= 0.0 {
-        return 0.0;
-    }
-    if x >= 1.0 {
-        return 1.0;
-    }
-    let ln_bt =
-        crate::special::lgamma(a + b) - crate::special::lgamma(a) - crate::special::lgamma(b)
-            + a * x.ln()
-            + b * (-x).ln_1p();
-    let bt = ln_bt.exp();
-    if x < (a + 1.0) / (a + b + 2.0) {
-        (bt * betacf(a, b, x) / a).clamp(0.0, 1.0)
-    } else {
-        (1.0 - bt * betacf(b, a, 1.0 - x) / b).clamp(0.0, 1.0)
-    }
-}
-
-/// Lentz continued fraction for the incomplete beta function.
-fn betacf(a: f64, b: f64, x: f64) -> f64 {
-    const FPMIN: f64 = 1e-300;
-    const EPS: f64 = 1e-14;
-    let qab = a + b;
-    let qap = a + 1.0;
-    let qam = a - 1.0;
-    let mut c = 1.0;
-    let mut d = 1.0 - qab * x / qap;
-    if d.abs() < FPMIN {
-        d = FPMIN;
-    }
-    d = d.recip();
-    let mut h = d;
-    for m in 1..=200_u32 {
-        let mf = f64::from(m);
-        let m2 = 2.0 * mf;
-        let aa = mf * (b - mf) * x / ((qam + m2) * (a + m2));
-        d = 1.0 + aa * d;
-        if d.abs() < FPMIN {
-            d = FPMIN;
-        }
-        c = 1.0 + aa / c;
-        if c.abs() < FPMIN {
-            c = FPMIN;
-        }
-        d = d.recip();
-        h *= d * c;
-        let aa = -(a + mf) * (qab + mf) * x / ((a + m2) * (qap + m2));
-        d = 1.0 + aa * d;
-        if d.abs() < FPMIN {
-            d = FPMIN;
-        }
-        c = 1.0 + aa / c;
-        if c.abs() < FPMIN {
-            c = FPMIN;
-        }
-        d = d.recip();
-        let del = d * c;
-        h *= del;
-        if (del - 1.0).abs() < EPS {
-            break;
-        }
-    }
-    h
-}
-
-/// Exact log normal tail `ln Phi(-z)`, stable for all `z` (log-space continued fraction).
-fn ln_std_normal_ccdf(z: f64) -> f64 {
-    crate::special::normal_lccdf(z)
 }
 
 /// Constant-argument `*_lcdf` / `*_lccdf` evaluation (covers standard `brms` half-distribution
@@ -4402,9 +4331,9 @@ fn const_lcdf_lccdf_expr(name: &str, v: &[Tensor]) -> Option<IrResult<Tensor>> {
             "std_normal" => {
                 let z = a(0);
                 if is_ccdf {
-                    ln_std_normal_ccdf(z)
+                    numenomics_core::special::normal_lccdf(z)
                 } else {
-                    ln_std_normal_ccdf(-z)
+                    numenomics_core::special::normal_lccdf(-z)
                 }
             }
             "normal" => {
@@ -4414,9 +4343,9 @@ fn const_lcdf_lccdf_expr(name: &str, v: &[Tensor]) -> Option<IrResult<Tensor>> {
                 }
                 let z = (y - mu) / sigma;
                 if is_ccdf {
-                    ln_std_normal_ccdf(z)
+                    numenomics_core::special::normal_lccdf(z)
                 } else {
-                    ln_std_normal_ccdf(-z)
+                    numenomics_core::special::normal_lccdf(-z)
                 }
             }
             "cauchy" => {
@@ -4462,13 +4391,14 @@ fn const_lcdf_lccdf_expr(name: &str, v: &[Tensor]) -> Option<IrResult<Tensor>> {
                     let x = nu / denom;
                     let one_minus_x = z2 / denom;
                     // Reject extreme degrees of freedom or tail regimes where `x` or `1 - x`
-                    // loses precision in `reg_incomplete_beta` (Sol R2 S4).
+                    // loses precision in the incomplete beta function (Sol R2 S4).
                     if !(nu <= 1e6 && x > 1e-12 && one_minus_x > 1e-12) {
                         return Some(Err(unsupported(format!(
                             "{name}: numerical regime outside constant lccdf/lcdf domain"
                         ))));
                     }
-                    let tail_p = 0.5 * reg_incomplete_beta(0.5 * nu, 0.5, x);
+                    let tail_p =
+                        0.5 * numenomics_core::special::beta_inc(0.5 * nu, 0.5, x, one_minus_x);
                     if (is_ccdf && z > 0.0) || (!is_ccdf && z < 0.0) {
                         tail_p.ln()
                     } else {
@@ -6068,7 +5998,7 @@ impl Exec {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::special::{HALF_LN_2PI, LN_PI, lgamma};
+    use numenomics_core::special::{HALF_LN_2PI, LN_PI, lgamma};
 
     fn ln_normal(x: f64, mu: f64, s: f64) -> f64 {
         let z = (x - mu) / s;
@@ -6306,9 +6236,9 @@ mod tests {
             .map(|r| {
                 let eta = theta[0] + (0..k).map(|j| xr[r * k + j] * theta[1 + j]).sum::<f64>();
                 if ys[r] > 0.5 {
-                    -crate::special::softplus(-eta)
+                    -numenomics_core::special::softplus(-eta)
                 } else {
-                    -crate::special::softplus(eta)
+                    -numenomics_core::special::softplus(eta)
                 }
             })
             .sum();
@@ -6492,7 +6422,7 @@ mod tests {
                 .all(|f| matches!(f.kind, FK::CategoricalLogit { n_cat: 3, .. }))
         );
         let theta = [0.4f64, -0.7, 1.1];
-        let lse = crate::special::logsumexp(&theta);
+        let lse = numenomics_core::special::log_sum_exp(&theta);
         let expect: f64 = [1usize, 2, 3, 2].iter().map(|&k| theta[k - 1] - lse).sum();
         let got = ex.graph.eval_log_density(&theta).unwrap();
         assert!((got - expect).abs() < 1e-12, "{got} vs {expect}");
@@ -6545,8 +6475,8 @@ mod tests {
         let eta1 = 0.8f64;
         let got3 = ex3.graph.eval_log_density(&[eta1]).unwrap();
         let expect3 = (120f64).ln()
-            + 3.0 * crate::special::log_sigmoid(eta1)
-            + 7.0 * crate::special::log_sigmoid(-eta1);
+            + 3.0 * numenomics_core::special::log_sigmoid(eta1)
+            + 7.0 * numenomics_core::special::log_sigmoid(-eta1);
         assert!((got3 - expect3).abs() < 1e-12, "{got3} vs {expect3}");
         assert!(WHITELIST.contains(&"binomial_logit") && WHITELIST.contains(&"multinomial_logit"));
 
@@ -6581,9 +6511,9 @@ mod tests {
         ));
         assert!(!ex4.graph.has_opaque());
         let theta4 = [0.3f64, -0.5, 0.9];
-        let expect4 = crate::special::log_diff_exp(
-            crate::special::normal_lcdf(theta4[2] - theta4[0]),
-            crate::special::normal_lcdf(theta4[1] - theta4[0]),
+        let expect4 = numenomics_core::special::log_diff_exp(
+            numenomics_core::special::normal_lcdf(theta4[2] - theta4[0]),
+            numenomics_core::special::normal_lcdf(theta4[1] - theta4[0]),
         );
         let got4 = ex4.graph.eval_log_density(&theta4).unwrap();
         assert!((got4 - expect4).abs() < 1e-12, "{got4} vs {expect4}");
@@ -6603,7 +6533,7 @@ mod tests {
         )
         .unwrap();
         let v = t.data[0].eval_f64(&|s| [1.7, 0.0, 0.0][s]);
-        let expect = crate::special::normal_lcdf((1.7 - 0.5) / 2.0);
+        let expect = numenomics_core::special::normal_lcdf((1.7 - 0.5) / 2.0);
         assert!((v - expect).abs() < 1e-13, "{v} vs {expect}");
         // Extreme tail through the symbolic path.
         let t = stanlib(
@@ -6616,12 +6546,12 @@ mod tests {
         )
         .unwrap();
         let v = t.data[0].eval_f64(&|_| 0.0);
-        assert!(v.is_finite() && (v - crate::special::normal_lccdf(20.0)).abs() < 1e-12);
+        assert!(v.is_finite() && (v - numenomics_core::special::normal_lccdf(20.0)).abs() < 1e-12);
         // log_diff_exp(a, b) symbolic.
         let t = stanlib("log_diff_exp", &[scalar_slot(0), scalar_slot(1)]).unwrap();
         let v = t.data[0].eval_f64(&|s| [-19.5, -20.5][s]);
         assert!(
-            (v - crate::special::log_diff_exp(-19.5, -20.5)).abs() < 1e-13,
+            (v - numenomics_core::special::log_diff_exp(-19.5, -20.5)).abs() < 1e-13,
             "{v}"
         );
         assert!(v.is_finite());
@@ -6700,7 +6630,7 @@ mod tests {
         .unwrap();
         assert!(t.is_scalar(), "normal_lcdf must return a scalar sum");
         let v = t.data[0].eval_f64(&|_| 0.0) + 1.0;
-        let expected = 2.0 * crate::special::normal_lcdf(0.0) + 1.0;
+        let expected = 2.0 * numenomics_core::special::normal_lcdf(0.0) + 1.0;
         assert!(
             (v - expected).abs() < 1e-12,
             "vectorized normal_lcdf sum: got {v} vs {expected}"

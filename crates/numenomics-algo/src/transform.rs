@@ -27,9 +27,10 @@ use numenomics_core::oracle::{
     DensityEvaluator, EvalOutcome, GradEvaluator, OracleDescriptor, OracleError,
 };
 use numenomics_core::rng::{PhaseDomain, Substream};
+use numenomics_core::simd::dot;
+use numenomics_core::special::{log_add_exp, sigmoid};
+use numenomics_core::stats;
 use serde::{Deserialize, Serialize};
-
-use crate::math::{dot, log_add_exp};
 
 // ============================================================================
 // Disjoint Philox Counter-Lane Stage Tags (14 stages)
@@ -85,48 +86,6 @@ pub const fn stage_chain_id(stage_tag: u32, local_id: u32) -> u32 {
         "stage_chain_id: local_id must be < 2^20 (1048576)"
     );
     numenomics_kernels::stage::stage_chain_id(stage_tag, local_id)
-}
-
-/// 4-way unrolled dot product enabling ILP and SIMD vectorization for `n >= 32`,
-/// falling back to exact sequential reduction for small vectors (`n < 32`).
-#[inline]
-#[must_use]
-fn dot_fast(a: &[f64], b: &[f64]) -> f64 {
-    let n = a.len().min(b.len());
-    if n < 32 {
-        return dot(&a[..n], &b[..n]);
-    }
-    let a = &a[..n];
-    let b = &b[..n];
-    let chunks = n / 4;
-    let mut s0 = 0.0_f64;
-    let mut s1 = 0.0_f64;
-    let mut s2 = 0.0_f64;
-    let mut s3 = 0.0_f64;
-    for c in 0..chunks {
-        let i = c * 4;
-        s0 += a[i] * b[i];
-        s1 += a[i + 1] * b[i + 1];
-        s2 += a[i + 2] * b[i + 2];
-        s3 += a[i + 3] * b[i + 3];
-    }
-    let mut total = (s0 + s1) + (s2 + s3);
-    for i in (chunks * 4)..n {
-        total += a[i] * b[i];
-    }
-    total
-}
-
-/// Overflow-proof logistic sigmoid `1 / (1 + exp(-x))`.
-#[inline]
-#[must_use]
-pub(crate) fn sigmoid(x: f64) -> f64 {
-    if x >= 0.0 {
-        1.0 / (1.0 + (-x).exp())
-    } else {
-        let e = x.exp();
-        e / (1.0 + e)
-    }
 }
 
 // ============================================================================
@@ -791,14 +750,14 @@ pub fn fit_funnel_from_warmup_draws(
                 continue;
             }
             let ypi = &yp_c[i * n..(i + 1) * n];
-            let cov_pos = dot_fast(qj, ypi);
+            let cov_pos = dot(qj, ypi);
             let r2_pos = (cov_pos * cov_pos) / (ss_qj * ss_yp[i]);
             if !r2_pos.is_finite() || r2_pos < R2_MIN {
                 continue;
             }
 
             let ygi = &yg_c[i * n..(i + 1) * n];
-            let cov_grad = dot_fast(qj, ygi);
+            let cov_grad = dot(qj, ygi);
             if cov_pos * cov_grad <= 0.0 {
                 continue;
             }
@@ -1106,7 +1065,7 @@ fn compute_dplr_woodbury(
         let vi = &ritz_vecs[i * d..(i + 1) * d];
         for j in i..k {
             let vj = &ritz_vecs[j * d..(j + 1) * d];
-            let gij = dot_fast(vi, vj);
+            let gij = dot(vi, vj);
             if !gij.is_finite() {
                 return Err(format!("DPLR Gram entry ({i}, {j}) is non-finite"));
             }
@@ -1200,7 +1159,7 @@ fn apply_dplr_a_inv_into(
         coeffs.resize(2 * k, 0.0);
         for j in 0..k {
             let rv = &ritz_vecs[j * d..(j + 1) * d];
-            coeffs[j] = dot_fast(rv, x);
+            coeffs[j] = dot(rv, x);
         }
         for i in 0..k {
             let row = &w_mat[i * k..(i + 1) * k];
@@ -1223,7 +1182,7 @@ fn apply_dplr_a_inv_into(
         for j in 0..k {
             let rv = &ritz_vecs[j * d..(j + 1) * d];
             let delta = ritz_vals[j].sqrt() - b_sqrt;
-            coeffs[j] = delta * dot_fast(rv, x);
+            coeffs[j] = delta * dot(rv, x);
         }
         for j in 0..k {
             let cj = coeffs[j];
@@ -1513,7 +1472,7 @@ impl AffineWhitening {
             AffineOperator::DenseSpd { s_mat, .. } => {
                 for i in 0..d {
                     let row = &s_mat[i * d..(i + 1) * d];
-                    u_out[i] = self.shift[i] + dot_fast(row, w);
+                    u_out[i] = self.shift[i] + dot(row, w);
                 }
             }
             AffineOperator::Dplr {
@@ -1529,7 +1488,7 @@ impl AffineWhitening {
                 for j in 0..k {
                     let rv = &ritz_vecs[j * d..(j + 1) * d];
                     let delta = ritz_vals[j].sqrt().recip() - b_inv_sqrt;
-                    coeffs[j] = delta * dot_fast(rv, w);
+                    coeffs[j] = delta * dot(rv, w);
                 }
                 for (dst, &wi) in u_out[..d].iter_mut().zip(w[..d].iter()) {
                     *dst = b_inv_sqrt * wi;
@@ -1591,7 +1550,7 @@ impl AffineWhitening {
                 let diff = &scratch[..d];
                 for i in 0..d {
                     let row = &s_inv[i * d..(i + 1) * d];
-                    w_out[i] = dot_fast(row, diff);
+                    w_out[i] = dot(row, diff);
                 }
             }
             AffineOperator::Dplr {
@@ -1659,7 +1618,7 @@ impl AffineWhitening {
                 // S is symmetric, so S^T = S.
                 for i in 0..d {
                     let row = &s_mat[i * d..(i + 1) * d];
-                    g_w_out[i] = dot_fast(row, g_u);
+                    g_w_out[i] = dot(row, g_u);
                 }
             }
             AffineOperator::Dplr {
@@ -1684,7 +1643,7 @@ impl AffineWhitening {
                 for j in 0..k {
                     let rv = &ritz_vecs[j * d..(j + 1) * d];
                     let delta = ritz_vals[j].sqrt().recip() - b_inv_sqrt;
-                    coeffs[j] = delta * dot_fast(rv, y);
+                    coeffs[j] = delta * dot(rv, y);
                 }
                 for (dst, &yi) in g_w_out[..d].iter_mut().zip(y.iter()) {
                     *dst = b_inv_sqrt * yi;
@@ -1727,7 +1686,7 @@ impl AffineWhitening {
             AffineOperator::DenseSpd { s_mat, .. } => {
                 for i in 0..d {
                     let row = &s_mat[i * d..(i + 1) * d];
-                    out[i] = dot_fast(row, eps);
+                    out[i] = dot(row, eps);
                 }
             }
             AffineOperator::Dplr {
@@ -1743,7 +1702,7 @@ impl AffineWhitening {
                 for j in 0..k {
                     let rv = &ritz_vecs[j * d..(j + 1) * d];
                     let delta = ritz_vals[j].sqrt().recip() - b_inv_sqrt;
-                    coeffs[j] = delta * dot_fast(rv, eps);
+                    coeffs[j] = delta * dot(rv, eps);
                 }
                 for (dst, &ei) in out[..d].iter_mut().zip(eps[..d].iter()) {
                     *dst = b_inv_sqrt * ei;
@@ -1794,7 +1753,7 @@ impl AffineWhitening {
             AffineOperator::DenseSpd { s_inv, .. } => {
                 for i in 0..d {
                     let row = &s_inv[i * d..(i + 1) * d];
-                    out[i] = dot_fast(row, delta);
+                    out[i] = dot(row, delta);
                 }
             }
             AffineOperator::Dplr {
@@ -1856,7 +1815,7 @@ impl AffineWhitening {
                 // S^{-1} is symmetric.
                 for i in 0..d {
                     let row = &s_inv[i * d..(i + 1) * d];
-                    out[i] = dot_fast(row, g);
+                    out[i] = dot(row, g);
                 }
             }
             AffineOperator::Dplr {
@@ -2145,7 +2104,7 @@ impl QuadraticShear {
         }
         for i in 0..r {
             for j in i..r {
-                let g = dot_fast(&self.basis[i], &self.basis[j]);
+                let g = dot(&self.basis[i], &self.basis[j]);
                 let target = if i == j { 1.0 } else { 0.0 };
                 if (g - target).abs() > 1e-6 {
                     return Err(format!(
@@ -5180,16 +5139,16 @@ fn lbfgs_ascent_u_core<E: GradEvaluator>(
         let k_len = s_hist.len();
         let mut alphas = [0.0_f64; M_HIST];
         for i in (0..k_len).rev() {
-            let a_i = rho_hist[i] * dot_fast(&s_hist[i], &q);
+            let a_i = rho_hist[i] * dot(&s_hist[i], &q);
             alphas[i] = a_i;
             for (qj, &yj) in q.iter_mut().zip(y_hist[i].iter()) {
                 *qj -= a_i * yj;
             }
         }
         let gamma = if let (Some(sl), Some(yl)) = (s_hist.last(), y_hist.last()) {
-            let yy = dot_fast(yl, yl);
+            let yy = dot(yl, yl);
             if yy > 1e-20 {
-                (dot_fast(sl, yl) / yy).clamp(1e-6, 1e6)
+                (dot(sl, yl) / yy).clamp(1e-6, 1e6)
             } else {
                 1.0
             }
@@ -5200,7 +5159,7 @@ fn lbfgs_ascent_u_core<E: GradEvaluator>(
             *dj = gamma * qj;
         }
         for i in 0..k_len {
-            let beta = rho_hist[i] * dot_fast(&y_hist[i], &dir);
+            let beta = rho_hist[i] * dot(&y_hist[i], &dir);
             let coef = alphas[i] - beta;
             for (dj, &sj) in dir.iter_mut().zip(s_hist[i].iter()) {
                 *dj += sj * coef;
@@ -5208,21 +5167,21 @@ fn lbfgs_ascent_u_core<E: GradEvaluator>(
         }
 
         // Ensure ascent direction.
-        let mut dg = dot_fast(&dir, &g);
+        let mut dg = dot(&dir, &g);
         if dg <= 0.0 || !dg.is_finite() {
             dir.copy_from_slice(&g);
-            let gn = dot_fast(&dir, &dir).sqrt();
+            let gn = dot(&dir, &dir).sqrt();
             if gn > 1.0 {
                 let inv_gn = 1.0 / gn;
                 for v in &mut dir {
                     *v *= inv_gn;
                 }
             }
-            dg = dot_fast(&dir, &g);
+            dg = dot(&dir, &g);
         }
 
         // Cap step norm to prevent unbounded jumps.
-        let d_norm = dot_fast(&dir, &dir).sqrt();
+        let d_norm = dot(&dir, &dir).sqrt();
         if d_norm > 20.0 {
             let sc = 20.0 / d_norm;
             for v in &mut dir {
@@ -5248,8 +5207,8 @@ fn lbfgs_ascent_u_core<E: GradEvaluator>(
                     s_buf[j] = x_new[j] - x[j];
                     y_buf[j] = g[j] - g_new[j];
                 }
-                let sy = dot_fast(&s_buf, &y_buf);
-                if sy > 1e-12 * dot_fast(&s_buf, &s_buf).sqrt() * dot_fast(&y_buf, &y_buf).sqrt() {
+                let sy = dot(&s_buf, &y_buf);
+                if sy > 1e-12 * dot(&s_buf, &s_buf).sqrt() * dot(&y_buf, &y_buf).sqrt() {
                     if s_hist.len() == M_HIST {
                         let mut recycled_s = s_hist.remove(0);
                         let mut recycled_y = y_hist.remove(0);
@@ -5282,7 +5241,7 @@ fn lbfgs_ascent_u_core<E: GradEvaluator>(
             break;
         }
         // Guard against unbounded ascent (evaluate earlier valid checkpoints for Pathfinder).
-        if dot_fast(&x, &x).sqrt() > 1e4 {
+        if dot(&x, &x).sqrt() > 1e4 {
             unbounded = true;
             break;
         }
@@ -5423,21 +5382,8 @@ fn finalize_pathfinder_tuples(
 
 /// Compute median of strictly positive finite values.
 fn median_positive(vals: &[f64]) -> Option<f64> {
-    let mut pos: Vec<f64> = vals
-        .iter()
-        .copied()
-        .filter(|&v| v.is_finite() && v > 0.0)
-        .collect();
-    if pos.is_empty() {
-        return None;
-    }
-    pos.sort_by(f64::total_cmp);
-    let m = pos.len();
-    Some(if m % 2 == 1 {
-        pos[m / 2]
-    } else {
-        f64::midpoint(pos[m / 2 - 1], pos[m / 2])
-    })
+    let positive = vals.iter().copied().filter(|&v| v.is_finite() && v > 0.0);
+    stats::median(&mut positive.collect::<Vec<f64>>())
 }
 
 /// Build dense SPD affine whitening `S = V Lambda^{-1/2} V^T` for `d <= 128`.
@@ -5684,17 +5630,7 @@ fn compute_rho_aff<E: GradEvaluator>(
         ratios.push(ratio);
     }
 
-    if ratios.is_empty() {
-        return Ok(None);
-    }
-    ratios.sort_by(f64::total_cmp);
-    let m = ratios.len();
-    let med = if m % 2 == 1 {
-        ratios[m / 2]
-    } else {
-        f64::midpoint(ratios[m / 2 - 1], ratios[m / 2])
-    };
-    Ok(Some(med))
+    Ok(stats::median(&mut ratios))
 }
 
 /// Phase 1C: Fit & validate mode-centered ridge-aligned `T_qtm` on post-affine `U_free`.
@@ -6235,7 +6171,7 @@ fn run_basin_audit<E: GradEvaluator>(
         for (j, existing) in modes.iter().enumerate() {
             let dist = if let Some(ref aff_j) = affs[j] {
                 aff_j.inverse_into(z, w_tmp, aff_scratch, aff_coeffs);
-                dot_fast(w_tmp, w_tmp).sqrt()
+                dot(w_tmp, w_tmp).sqrt()
             } else {
                 let mut d_sq = 0.0;
                 for i in 0..dim {
@@ -6344,7 +6280,7 @@ fn run_basin_audit<E: GradEvaluator>(
                 if phase1_cap.is_some_and(|cap| eval.eval_count >= cap) {
                     break;
                 }
-                let g_norm = dot_fast(&g_w, &g_w).sqrt();
+                let g_norm = dot(&g_w, &g_w).sqrt();
                 if !g_norm.is_finite() || g_norm < 1e-6 {
                     break;
                 }
@@ -6428,7 +6364,7 @@ fn run_basin_audit<E: GradEvaluator>(
             for (j, existing) in kept_modes.iter().enumerate() {
                 let dm = if let Some(ref aff_j) = chart_affines[j] {
                     aff_j.inverse_into(&mu_new, &mut w_tmp, &mut aff_scratch, &mut aff_coeffs);
-                    dot_fast(&w_tmp, &w_tmp).sqrt()
+                    dot(&w_tmp, &w_tmp).sqrt()
                 } else {
                     let mut dm_sq = 0.0;
                     for i in 0..dim {

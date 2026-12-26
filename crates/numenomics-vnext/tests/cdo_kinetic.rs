@@ -13,7 +13,7 @@
 mod common;
 
 use common::RELEASE;
-use numenomics_vnext::num::{HALF_LN_2PI, logsumexp};
+use numenomics_core::special::{HALF_LN_2PI, log_sum_exp};
 use numenomics_vnext::target::{DiscreteKind, MixedTarget};
 use numenomics_vnext::tce::cdo::{CdoConfig, run_cdo_kinetic};
 
@@ -73,7 +73,7 @@ fn cdo_kinetic_matches_exact_enumeration() {
         }
     }
     let flat: Vec<f64> = lj.iter().flatten().copied().collect();
-    let lz = logsumexp(&flat);
+    let lz = log_sum_exp(&flat);
     let pk: Vec<f64> = (0..5)
         .map(|k| (0..3).map(|c| (lj[k][c] - lz).exp()).sum())
         .collect();

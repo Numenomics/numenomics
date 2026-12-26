@@ -9,14 +9,12 @@
     clippy::cast_precision_loss
 )]
 
-use core::f64::consts::{PI, TAU};
+use core::f64::consts::PI;
 
 use faer::{Accum, MatMut, MatRef, Par};
 use numenomics_core::rng::Substream;
+use numenomics_core::special::{HALF_LN_2PI, lgamma, sigmoid, softplus};
 use serde::{Deserialize, Serialize};
-
-/// `0.5 * ln(2 * pi)`.
-pub(crate) const HALF_LN_2PI: f64 = 0.918_938_533_204_672_7;
 
 /// Minimum spline bin width for RQS.
 pub(crate) const RQS_MIN_BIN_WIDTH: f64 = 1e-3;
@@ -26,54 +24,6 @@ pub(crate) const RQS_MIN_BIN_HEIGHT: f64 = 1e-3;
 pub(crate) const RQS_MIN_DERIVATIVE: f64 = 1e-3;
 /// Maximum supported RQS bins for stack-resident arrays.
 pub(crate) const RQS_MAX_BINS: usize = 16;
-
-/// Numerically stable `log(sum_i exp(x_i))`.
-#[inline]
-pub(crate) fn log_sum_exp(xs: &[f64]) -> f64 {
-    let max_x = xs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    if !max_x.is_finite() {
-        return max_x;
-    }
-    let sum: f64 = xs.iter().map(|&x| (x - max_x).exp()).sum();
-    max_x + sum.ln()
-}
-
-/// Numerically stable `log(exp(a) + exp(b))`.
-#[inline]
-pub(crate) fn log_add_exp(a: f64, b: f64) -> f64 {
-    if a == f64::NEG_INFINITY {
-        return b;
-    }
-    if b == f64::NEG_INFINITY {
-        return a;
-    }
-    let hi = a.max(b);
-    let lo = a.min(b);
-    hi + (lo - hi).exp().ln_1p()
-}
-
-/// Numerically stable branchless logistic sigmoid `1 / (1 + exp(-x))`.
-///
-/// Uses pure-Rust `libm::exp` (avoiding glibc IFUNC AVX/SSE transition stalls after
-/// `faer` AVX2 microkernels while guaranteeing cross-platform determinism).
-/// In IEEE-754 `f64`, `libm::exp(-x)` overflows cleanly to `+inf` for `x < -709.78`,
-/// yielding `1.0 / (1.0 + inf) == 0.0` with no `NaN`.
-#[inline]
-pub(crate) fn sigmoid(x: f64) -> f64 {
-    1.0 / (1.0 + libm::exp(-x))
-}
-
-/// Numerically stable `softplus(x) = ln(1 + exp(x))`.
-#[inline]
-pub(crate) fn softplus(x: f64) -> f64 {
-    if x > 20.0 {
-        x
-    } else if x < -20.0 {
-        x.exp()
-    } else {
-        x.exp().ln_1p()
-    }
-}
 
 /// `SiLU(x) = x * sigmoid(x)`.
 #[inline]
@@ -86,32 +36,6 @@ pub(crate) fn silu(x: f64) -> f64 {
 pub(crate) fn silu_deriv(x: f64) -> f64 {
     let s = sigmoid(x);
     s * (1.0 + x * (1.0 - s))
-}
-
-/// Lanczos approximation to `ln(Gamma(z))` for `z > 0` (accurate to `< 1e-14`).
-#[allow(clippy::excessive_precision)]
-pub(crate) fn ln_gamma(z: f64) -> f64 {
-    const COEFFS: [f64; 9] = [
-        0.999_999_999_999_809_93,
-        676.520_368_121_885_10,
-        -1_259.139_216_722_402_8,
-        771.323_428_777_653_13,
-        -176.615_029_162_140_59,
-        12.507_343_278_686_905,
-        -0.138_571_095_265_720_12,
-        9.984_369_578_019_571_6e-6,
-        1.505_632_735_149_311_6e-7,
-    ];
-    if z < 0.5 {
-        return PI.ln() - (PI * z).sin().ln() - ln_gamma(1.0 - z);
-    }
-    let z = z - 1.0;
-    let mut x = COEFFS[0];
-    for (i, &c) in COEFFS.iter().enumerate().skip(1) {
-        x += c / (z + (i as f64));
-    }
-    let t = z + 7.5;
-    0.5 * TAU.ln() + (z + 0.5) * t.ln() - t + x.ln()
 }
 
 /// Sample `Gamma(alpha, rate = 1)` via Marsaglia & Tsang (2000) using `Substream`.
@@ -160,7 +84,7 @@ pub(crate) fn sample_standard_t(df: f64, rng: &mut Substream, out: &mut [f64]) {
 pub(crate) fn log_pdf_standard_t(x: &[f64], df: f64) -> f64 {
     let d = x.len() as f64;
     let sq_norm: f64 = x.iter().map(|&v| v * v).sum();
-    let log_norm = ln_gamma(f64::midpoint(df, d)) - ln_gamma(0.5 * df) - 0.5 * d * (df * PI).ln();
+    let log_norm = lgamma(f64::midpoint(df, d)) - lgamma(0.5 * df) - 0.5 * d * (df * PI).ln();
     log_norm - f64::midpoint(df, d) * (sq_norm / df).ln_1p()
 }
 

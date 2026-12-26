@@ -74,7 +74,7 @@ use crate::laws::{
     HardwareProfile, KernelCostModel, RequestedTier, TemperingStep, UserContract, WidthDecision,
     optimal_tempering_step, optimal_warmup_length, select_width_and_kernel,
 };
-use crate::num::{logsumexp, mean, norm_quantile, normalize_log_weights, variance};
+use crate::num::{mean, normalize_log_weights, variance};
 use crate::sampling::{self, StreamTag};
 use crate::state_graph::{GlsSolution, MbarSolution, StateGraph, mbar};
 use crate::target::{Counted, EvalCounter, Target, TargetEvaluator, TransformedTarget};
@@ -93,6 +93,7 @@ use crate::tce::stationary::{
     GlobalQ0, SoaBackend, StationaryConfig, StationaryOutput,
     run_stationary_with_global_q0_and_rb_map,
 };
+use numenomics_core::special::{log_sum_exp, normal_quantile};
 
 /// TCE configuration: prices, hardware, and optional overrides.
 #[derive(Clone)]
@@ -360,7 +361,7 @@ fn transform_beats_identity(half_b_z: &IsRun, half_b_id: &IsRun, alpha: f64) -> 
     if half_b_id.log_z.is_finite() {
         let z_se = (half_b_z.log_z_se.powi(2) + half_b_id.log_z_se.powi(2)).sqrt();
         if !half_b_z.log_z.is_finite()
-            || half_b_z.log_z + norm_quantile(1.0 - alpha) * z_se < half_b_id.log_z
+            || half_b_z.log_z + normal_quantile(1.0 - alpha) * z_se < half_b_id.log_z
         {
             return false;
         }
@@ -398,7 +399,7 @@ fn transform_beats_identity(half_b_z: &IsRun, half_b_id: &IsRun, alpha: f64) -> 
     if var_z < var_id {
         let se =
             (variance(&sq_z) / sq_z.len() as f64 + variance(&sq_id) / sq_id.len() as f64).sqrt();
-        let z_crit = norm_quantile(1.0 - alpha);
+        let z_crit = normal_quantile(1.0 - alpha);
         if se > 0.0 && se.is_finite() {
             if (var_id - var_z) / se > z_crit {
                 return true;
@@ -976,7 +977,7 @@ fn moments_agree_blocked(
 
     let n_rff = 16usize;
     let n_tests = (2 * d + n_pairs + 2 * n_rff).max(1);
-    let z = norm_quantile(1.0 - alpha / (2.0 * n_tests as f64));
+    let z = normal_quantile(1.0 - alpha / (2.0 * n_tests as f64));
     let within = |ma: f64, mb: f64, va: f64, vb: f64| {
         let v = va.max(vb);
         (ma - mb).abs() <= z * (v / n_a + v / n_b).sqrt()
@@ -1140,7 +1141,7 @@ fn moments_agree_dense(
     let n_cross = d.saturating_mul(d.saturating_sub(1)) / 2;
     let n_rff = 16usize;
     let n_tests = (2 * d + n_cross + 2 * n_rff).max(1);
-    let z = norm_quantile(1.0 - alpha / (2.0 * n_tests as f64));
+    let z = normal_quantile(1.0 - alpha / (2.0 * n_tests as f64));
     let test_pair = |fa: &[f64], fb: &[f64]| -> bool {
         let v = variance(fa).max(variance(fb));
         (mean(fa) - mean(fb)).abs() <= z * (v / n_a + v / n_b).sqrt()
@@ -1664,7 +1665,7 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
             smc_runs.push(run);
         }
         let lz: Vec<f64> = smc_runs.iter().map(|r| r.log_z).collect();
-        let log_z = logsumexp(&lz) - (lz.len() as f64).ln();
+        let log_z = log_sum_exp(&lz) - (lz.len() as f64).ln();
         let rel: Vec<f64> = lz.iter().map(|l| (l - log_z).exp()).collect();
         let island_se = (variance(&rel) / rel.len() as f64).sqrt();
         // StateGraph over rungs 0..T.
@@ -1788,7 +1789,7 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
                     }
                     cov[i * d + i] = cov[i * d + i].max(1e-6) + 1e-6;
                 }
-                crate::linalg::cholesky(&mut cov, d)
+                numenomics_ir::linalg::cholesky_f64(&mut cov, d)
                     .ok()
                     .map(|()| Metric::Dense(cov))
             } else if z_draws.len() > d + 2 {
@@ -2426,17 +2427,17 @@ mod tests {
     #[test]
     fn split_pilot_reweighting_keeps_production_unbiased() {
         use super::{Reference, reweighted_pilot};
-        use crate::num::{HALF_LN_2PI, logsumexp};
         use crate::target::FnTarget;
         use crate::tce::pathfinder::{MultipathReference, PathfinderConfig, PathfinderResult};
         use crate::tce::proposal::{GaussianProposal, MixtureProposal, Proposal, StudentTProposal};
         use crate::tce::smc::depth1_is;
+        use numenomics_core::special::{HALF_LN_2PI, log_sum_exp};
 
         // pi = Z [0.8 N(-3, 1) + 0.2 N(3, 0.5^2)], Z = e^{1/2}.
         let lp = |x: &[f64]| {
             let a = 0.8_f64.ln() - 0.5 * (x[0] + 3.0).powi(2);
             let b = 0.2_f64.ln() - 2.0 * (x[0] - 3.0).powi(2) - 0.5_f64.ln();
-            0.5 + logsumexp(&[a, b]) - HALF_LN_2PI
+            0.5 + log_sum_exp(&[a, b]) - HALF_LN_2PI
         };
         let t = FnTarget::new(1, lp, move |x: &[f64], g: &mut [f64]| {
             g[0] = 0.0;
@@ -2598,10 +2599,10 @@ mod tests {
     #[test]
     fn pilot_tail_restarts_keep_production_unbiased() {
         use super::{Reference, reweighted_pilot};
-        use crate::num::{HALF_LN_2PI, logsumexp};
         use crate::target::FnTarget;
         use crate::tce::pathfinder::{MultipathReference, PathfinderConfig, pathfinder};
         use crate::tce::smc::depth1_is;
+        use numenomics_core::special::{HALF_LN_2PI, log_sum_exp};
 
         let ln_z = 0.5_f64;
         let parts = |x: f64| {
@@ -2610,10 +2611,10 @@ mod tests {
                 0.3_f64.ln() - 0.5 * ((x - 2.0) / 0.6).powi(2) - 0.6_f64.ln(),
             ]
         };
-        let lp = move |x: &[f64]| ln_z + logsumexp(&parts(x[0])) - HALF_LN_2PI;
+        let lp = move |x: &[f64]| ln_z + log_sum_exp(&parts(x[0])) - HALF_LN_2PI;
         let t = FnTarget::new(1, lp, move |x: &[f64], g: &mut [f64]| {
             let [a, b] = parts(x[0]);
-            let l = logsumexp(&[a, b]);
+            let l = log_sum_exp(&[a, b]);
             g[0] = -(a - l).exp() * (x[0] + 2.0) - (b - l).exp() * (x[0] - 2.0) / 0.36;
             ln_z + l - HALF_LN_2PI
         });
@@ -2655,8 +2656,8 @@ mod tests {
         impl Fn(&[f64]) -> f64 + Send + Sync,
         impl Fn(&[f64], &mut [f64]) -> f64 + Send + Sync,
     > {
-        use crate::num::HALF_LN_2PI;
         use crate::target::FnTarget;
+        use numenomics_core::special::HALF_LN_2PI;
         let s2 = 0.2_f64;
         let lp = move |x: &[f64]| {
             let r = x[1] - (x[0] * x[0] - 1.0);
@@ -2676,8 +2677,8 @@ mod tests {
         impl Fn(&[f64]) -> f64 + Send + Sync,
         impl Fn(&[f64], &mut [f64]) -> f64 + Send + Sync,
     > {
-        use crate::num::HALF_LN_2PI;
         use crate::target::FnTarget;
+        use numenomics_core::special::HALF_LN_2PI;
         let lp = move |x: &[f64]| {
             let v = x[0];
             let s = (0.5 * v).exp();
@@ -3036,8 +3037,8 @@ mod tests {
     #[test]
     fn unimodal_fast_path_skips_redundant_transform_and_keeps_z_unbiased() {
         use crate::laws::{HardwareProfile, RequestedTier, UserContract};
-        use crate::num::HALF_LN_2PI;
         use crate::target::FnTarget;
+        use numenomics_core::special::HALF_LN_2PI;
 
         // 4D correlated Gaussian with known log Z = 2.0
         let d = 4;

@@ -16,9 +16,6 @@ use std::sync::Arc;
 
 use faer::diag::Diag;
 use faer::dyn_stack::{MemBuffer, MemStack};
-use faer::linalg::cholesky::llt::factor::{
-    LltRegularization, cholesky_in_place, cholesky_in_place_scratch,
-};
 use faer::linalg::evd::{ComputeEigenvectors, self_adjoint_evd, self_adjoint_evd_scratch};
 use faer::linalg::matmul::matmul;
 use faer::linalg::triangular_solve::{
@@ -33,10 +30,11 @@ use numenomics_core::result::{
     TailIndexOutcome, WeightedParticlesArchive,
 };
 use numenomics_core::rng::RNG_SPEC_ID;
+use numenomics_core::special::log_sum_exp;
 use numenomics_diag::psis::{TiedWeightsPolicy, compute_hz_psis};
 use serde::{Deserialize, Serialize};
 
-use crate::math::{log_sum_exp, solve_chol_vec, stabilized_cholesky};
+use crate::math::{cholesky_log_det, cholesky_mat, solve_chol_vec, stabilized_cholesky};
 
 /// Per-observation log-likelihood, score, and curvature evaluation at a parameter point `\theta`.
 #[derive(Clone, Debug, PartialEq)]
@@ -620,32 +618,9 @@ fn strict_spd_cholesky(a: &Mat<f64>, min_corr_eig_ratio: f64) -> Option<(Mat<f64
         }
     }
 
-    let mut mem = MemBuffer::new(cholesky_in_place_scratch::<f64>(
-        d,
-        Par::Seq,
-        Spec::default(),
-    ));
-    cholesky_in_place(
-        sym.as_mut(),
-        LltRegularization::default(),
-        Par::Seq,
-        MemStack::new(&mut mem),
-        Spec::default(),
-    )
-    .ok()?;
-    let mut l_mat = Mat::zeros(d, d);
-    let mut log_det = 0.0;
-    for i in 0..d {
-        let diag = sym[(i, i)];
-        if !diag.is_finite() || diag <= 0.0 {
-            return None;
-        }
-        log_det += 2.0 * diag.ln();
-        for j in 0..=i {
-            l_mat[(i, j)] = sym[(i, j)];
-        }
-    }
-    Some((l_mat, log_det))
+    let l = cholesky_mat(sym)?;
+    let log_det = cholesky_log_det(&l);
+    Some((l, log_det))
 }
 
 /// Invert an SPD matrix given its lower Cholesky factor `L` (`A = L L^T`) via BLAS-3 TRSM + GEMM.

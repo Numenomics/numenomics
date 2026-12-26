@@ -195,8 +195,8 @@ fn stan_log_prob(theta: &[f64], d: &Data) -> f64 {
         let nu: f64 = 3.0;
         let s: f64 = 2.5;
         let zz = beta0 / s;
-        numenomics_ir::special::lgamma(f64::midpoint(nu, 1.0))
-            - numenomics_ir::special::lgamma(nu / 2.0)
+        numenomics_core::special::lgamma(f64::midpoint(nu, 1.0))
+            - numenomics_core::special::lgamma(nu / 2.0)
             - 0.5 * (nu * std::f64::consts::PI).ln()
             - s.ln()
             - f64::midpoint(nu, 1.0) * (zz * zz / nu).ln_1p()

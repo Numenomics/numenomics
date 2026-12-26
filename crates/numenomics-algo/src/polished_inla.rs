@@ -26,14 +26,15 @@ use numenomics_core::result::{
     InferenceResult, ResultPayload, TailIndexOutcome, TailIndexQuality, WeightedParticlesArchive,
 };
 use numenomics_core::rng::{PhaseDomain, Substream};
+use numenomics_core::simd::dot;
+use numenomics_core::special::log_sum_exp;
 use numenomics_diag::psis::{TiedWeightsPolicy, compute_hz_psis};
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::math::{
-    can_report_evidence, dot, log_sum_exp, make_provenance, mvt_log_norm, sample_chi2,
-    stabilized_cholesky,
+    can_report_evidence, make_provenance, mvt_log_norm, sample_chi2, stabilized_cholesky,
 };
 
 /// Tile size for batched BLAS-3 proposal TRSM and Schur-shift GEMM.

@@ -2809,8 +2809,8 @@ mod tests {
         sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
         let cdf = |x: f64| {
             f64::midpoint(
-                numenomics_ir::special::normal_lcdf(x + 8.0).exp(),
-                numenomics_ir::special::normal_lcdf(x - 8.0).exp(),
+                numenomics_core::special::normal_lcdf(x + 8.0).exp(),
+                numenomics_core::special::normal_lcdf(x - 8.0).exp(),
             )
         };
         let mut ks = 0.0f64;

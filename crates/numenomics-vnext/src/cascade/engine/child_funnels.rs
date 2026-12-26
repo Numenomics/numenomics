@@ -33,6 +33,8 @@
 
 use faer::linalg::solvers::DenseSolveCore;
 use numenomics_core::simd;
+use numenomics_core::special::{log_add_exp, sigmoid};
+use numenomics_core::stats;
 use numenomics_kernels::child_funnels::{
     v06_child_funnels_admit, v06_child_funnels_worthwhile, v06_probe_evals,
 };
@@ -125,9 +127,7 @@ fn thousandths(v: f64) -> u64 {
 /// `-½ ln(exp κ + exp u)` and the share of `exp u` in the sum.
 #[inline]
 fn log_scale(floor: f64, u: f64) -> (f64, f64) {
-    let share = 1.0 / (1.0 + (floor - u).exp());
-    let log_sum = floor.max(u) + (-(floor - u).abs()).exp().ln_1p();
-    (-0.5 * log_sum, share)
+    (-0.5 * log_add_exp(floor, u), sigmoid(u - floor))
 }
 
 impl ChildFunnels {
@@ -229,7 +229,7 @@ impl ChildFunnels {
     fn log_scale(&self, j: usize, t: &[f64]) -> (f64, f64) {
         log_scale(
             self.floor[j],
-            self.intercept[j] + linalg::dot(self.slope(j), t),
+            self.intercept[j] + simd::dot(self.slope(j), t),
         )
     }
 }
@@ -296,7 +296,7 @@ impl Children {
         let (p, q) = (self.n, d - self.n);
         let mut unit = self.directions.clone();
         for row in unit.chunks_exact_mut(d) {
-            let norm = linalg::dot(row, row).sqrt();
+            let norm = simd::dot(row, row).sqrt();
             row.iter_mut().for_each(|v| *v /= norm);
         }
         let mut gram = vec![0.0; d * d];
@@ -448,7 +448,7 @@ impl<'a> Search<'a> {
         let mut step: Vec<f64> = (0..children.n)
             .map(|j| {
                 let dir = &children.directions[j * d..(j + 1) * d];
-                median(hess.iter().map(|h| quad_form(h, dir)).collect())
+                median_or_worst(hess.iter().map(|h| quad_form(h, dir)))
             })
             .collect();
         let mut probes = Vec::new();
@@ -466,7 +466,7 @@ impl<'a> Search<'a> {
             self.refine(&mut children, &probes)?;
             let scales = self.fit_scales(&children, &probes, &[]);
             let fits = self.check(&children, &scales, &hess);
-            let last = std::mem::replace(&mut error, median(fits.iter().map(|f| f.1).collect()));
+            let last = std::mem::replace(&mut error, median_or_worst(fits.iter().map(|f| f.1)));
             if round == 0 && known.is_none() {
                 // Exact upper bound on `k * median(S)^2` over all non-empty subsets `S` of
                 // `children`. Since `v06_child_funnels_worthwhile` requires `>= 1.0`, any
@@ -492,7 +492,7 @@ impl<'a> Search<'a> {
                 retain(&mut children, &mut probes, &keep, d)?;
             }
             step = (0..children.n)
-                .map(|j| median(probes.iter().map(|p| p.precision[j]).collect()))
+                .map(|j| median_or_worst(probes.iter().map(|p| p.precision[j])))
                 .collect();
             if error < GOOD_FIT || (round > 0 && error > 0.7 * last) {
                 break;
@@ -529,7 +529,7 @@ impl<'a> Search<'a> {
         let mut covectors = known.covectors[..n * d].to_vec();
         for row in covectors.chunks_exact_mut(d) {
             row.iter_mut().zip(&self.sd).for_each(|(v, s)| *v *= s);
-            let norm = linalg::dot(row, row).sqrt();
+            let norm = simd::dot(row, row).sqrt();
             row.iter_mut().for_each(|v| *v /= norm);
         }
         let mut directions = known.directions[..n * d].to_vec();
@@ -636,10 +636,11 @@ impl<'a> Search<'a> {
                     .zip(&w)
                     .map(|(b, w)| {
                         let dir = &children.directions[j * d..(j + 1) * d];
-                        (linalg::dot(&b.dlog_precision[j * d..(j + 1) * d], dir) / w.sqrt()).abs()
+                        (simd::dot(&b.dlog_precision[j * d..(j + 1) * d], dir) / w.sqrt()).abs()
                     })
                     .collect();
-                sd_of(&log_scale) > 0.65 * MIN_LOG_SCALE_SD && median(skew) < 1.2 * MAX_SKEW
+                sd_of(&log_scale) > 0.65 * MIN_LOG_SCALE_SD
+                    && median_or_worst(skew) < 1.2 * MAX_SKEW
             })
             .collect();
         if keep.iter().any(|&k| !k) {
@@ -672,7 +673,7 @@ impl<'a> Search<'a> {
         let curvature: Vec<f64> = (above.iter().zip(&below))
             .map(|(a, b)| (b - a) / (2.0 * h))
             .collect();
-        let precision = linalg::dot(&curvature, dir);
+        let precision = simd::dot(&curvature, dir);
         let dlog_precision = (0..self.d)
             .map(|k| (2.0 * grad[k] - above[k] - below[k]) / (h * h * precision))
             .collect();
@@ -728,7 +729,7 @@ impl<'a> Search<'a> {
                 let w = b.precision[j];
                 let u = w.recip() / largest;
                 let weight = (u + 1e-3).powi(-2);
-                let score = linalg::dot(&b.grad, &children.directions[j * d..(j + 1) * d]);
+                let score = simd::dot(&b.grad, &children.directions[j * d..(j + 1) * d]);
                 let mut v = b.curvature[j * d..(j + 1) * d].to_vec();
                 simd::axpy(&mut v, score, &b.dlog_precision[j * d..(j + 1) * d]);
                 let v = linalg::matvec(&driver_dir, q, d, &v);
@@ -761,14 +762,9 @@ impl<'a> Search<'a> {
         let (driver_cov, mut driver_dir) = children.drivers(d);
         for k in 0..q {
             let cov = &driver_cov[k * d..(k + 1) * d];
-            let mean = self
-                .probe_at
-                .iter()
-                .map(|z| linalg::dot(cov, z))
-                .sum::<f64>()
-                / n as f64;
+            let mean = self.probe_at.iter().map(|z| simd::dot(cov, z)).sum::<f64>() / n as f64;
             let var = (self.probe_at.iter())
-                .map(|z| (linalg::dot(cov, z) - mean).powi(2))
+                .map(|z| (simd::dot(cov, z) - mean).powi(2))
                 .sum::<f64>()
                 / n as f64;
             let sd = var.sqrt();
@@ -778,7 +774,7 @@ impl<'a> Search<'a> {
         }
         let scale: Vec<f64> = (0..p)
             .map(|j| {
-                median(probes.iter().map(|b| b.precision[j]).collect())
+                median_or_worst(probes.iter().map(|b| b.precision[j]))
                     .sqrt()
                     .recip()
             })
@@ -819,7 +815,7 @@ impl<'a> Search<'a> {
                 }
                 simd::axpy(&mut b, 2.0 * c[k * p + k], row);
             }
-            linalg::cholesky(&mut a, q).ok()?;
+            numenomics_ir::linalg::cholesky_f64(&mut a, q).ok()?;
             linalg::chol_solve_in_place(&a, q, &mut b);
             Some(b)
         })
@@ -859,7 +855,7 @@ impl<'a> Search<'a> {
             let dir = &children.directions[j * d..(j + 1) * d];
             let cov = &children.covectors[j * d..(j + 1) * d];
             let (fit, center) = &scales.fits[j];
-            let gain = linalg::dot(&fit.slope, along);
+            let gain = simd::dot(&fit.slope, along);
             // Another child has the same slope, or this one has none.
             if gain < 0.1 {
                 return Vec::new();
@@ -869,14 +865,14 @@ impl<'a> Search<'a> {
                 .filter_map(|m| {
                     let from = &self.probe_at[(j + m * probes.len() / 3) % probes.len()];
                     let t = linalg::matvec(&scales.driver_cov, q, d, from);
-                    let now = fit.intercept + linalg::dot(&fit.slope, &t);
+                    let now = fit.intercept + simd::dot(&fit.slope, &t);
                     let depth = narrowest + NECK_DEPTHS[m];
                     let by = (depth - now) / gain;
                     let mut z = from.clone();
                     for (k, a) in along.iter().enumerate() {
                         simd::axpy(&mut z, by * a, &scales.driver_dir[k * d..(k + 1) * d]);
                     }
-                    let off = center - linalg::dot(cov, &z);
+                    let off = center - simd::dot(cov, &z);
                     simd::axpy(&mut z, off, dir);
                     let mut grad = self.grad(&z)?;
                     let mut line = self.probe_line(&z, &grad, dir, (-0.5 * depth).exp())?;
@@ -884,11 +880,11 @@ impl<'a> Search<'a> {
                         return None;
                     }
                     // Exactly at the center, the force of the drivers drops out of the covector.
-                    simd::axpy(&mut z, linalg::dot(&grad, dir) / line.precision, dir);
+                    simd::axpy(&mut z, simd::dot(&grad, dir) / line.precision, dir);
                     grad = self.grad(&z)?;
                     line = self.probe_line(&z, &grad, dir, line.precision.sqrt().recip())?;
                     (line.precision.ln() > narrowest).then(|| Neck {
-                        score: linalg::dot(&grad, dir),
+                        score: simd::dot(&grad, dir),
                         at: z,
                         line,
                     })
@@ -919,7 +915,7 @@ impl<'a> Search<'a> {
         for k in 0..q {
             let cov = &mut driver_cov[k * d..(k + 1) * d];
             let var = (self.hessian_at.iter())
-                .map(|z| linalg::dot(cov, z).powi(2))
+                .map(|z| simd::dot(cov, z).powi(2))
                 .sum::<f64>()
                 / self.hessian_at.len() as f64;
             let sd = var.sqrt().max(1e-300);
@@ -934,7 +930,7 @@ impl<'a> Search<'a> {
             // Point, precision, its derivative and the score of the child.
             let near = probes.iter().zip(&self.probe_at).map(|(b, z)| {
                 let dlog = &b.dlog_precision[j * d..(j + 1) * d];
-                (z, b.precision[j], dlog, linalg::dot(&b.grad, dir))
+                (z, b.precision[j], dlog, simd::dot(&b.grad, dir))
             });
             let deep = (necks.get(j).into_iter().flatten()).map(|n| {
                 (
@@ -957,7 +953,7 @@ impl<'a> Search<'a> {
                 .map(|s| [s.1.sqrt(), s.1.sqrt().recip()])
                 .collect();
             let rhs: Vec<f64> = (seen.iter())
-                .map(|&(z, w, _, score)| (score + w * linalg::dot(cov, z)) / w.sqrt())
+                .map(|&(z, w, _, score)| (score + w * simd::dot(cov, z)) / w.sqrt())
                 .collect();
             let center = least_squares(&rows, &rhs, 0.0)[0];
             (PrecisionFit::new(&log_w, &slopes, &t), center)
@@ -979,8 +975,8 @@ impl<'a> Search<'a> {
         let (d, p) = (self.d, children.n);
         let q = d - p;
         let spreads = self.check(children, &scales, hess);
-        let spread_before = median(spreads.iter().map(|s| s.0).collect());
-        let spread_after = median(spreads.iter().map(|s| s.1).collect());
+        let spread_before = median_or_worst(spreads.iter().map(|s| s.0));
+        let spread_after = median_or_worst(spreads.iter().map(|s| s.1));
         if !spread_after.is_finite()
             || v06_child_funnels_admit(
                 p as u64,
@@ -1066,7 +1062,7 @@ impl<'a> Search<'a> {
                 let scale = phi.exp();
                 yy[j] = scale * scale * quad_form(&hess[i], dir);
                 let second = -0.5 * share * (1.0 - share);
-                let force = linalg::dot(&grad, dir) * scale * y[j];
+                let force = simd::dot(&grad, dir) * scale * y[j];
                 let c = force * (0.25 * share * share + second) + second;
                 for (k, &b) in slope.iter().enumerate() {
                     if b != 0.0 {
@@ -1178,13 +1174,13 @@ fn is_funnel_child(probes: &[Probe], children: &Children, d: usize) -> Vec<bool>
                 return false;
             }
             let log_scale: Vec<f64> = w.iter().map(|w| 0.5 * w.ln()).collect();
-            let skew = (probes.iter().zip(&w))
+            let skew: Vec<f64> = (probes.iter().zip(&w))
                 .map(|(b, w)| {
                     let dir = &children.directions[j * d..(j + 1) * d];
-                    (linalg::dot(&b.dlog_precision[j * d..(j + 1) * d], dir) / w.sqrt()).abs()
+                    (simd::dot(&b.dlog_precision[j * d..(j + 1) * d], dir) / w.sqrt()).abs()
                 })
                 .collect();
-            sd_of(&log_scale) > MIN_LOG_SCALE_SD && median(skew) < MAX_SKEW
+            sd_of(&log_scale) > MIN_LOG_SCALE_SD && median_or_worst(skew) < MAX_SKEW
         })
         .collect()
 }
@@ -1338,7 +1334,7 @@ fn common_eigenvectors(
     let rotation = joint_diagonalize(&mut reduced, p);
     let mut covectors = matmul(&matmul(&rotation, &unwhiten, p, p, p), stiff, p, p, d);
     for row in covectors.chunks_exact_mut(d) {
-        let norm = linalg::dot(row, row).sqrt();
+        let norm = simd::dot(row, row).sqrt();
         row.iter_mut().for_each(|v| *v /= norm);
     }
     // On average the children do not move with the drivers: M⁻¹ Cᵀ (C M⁻¹ Cᵀ)⁻¹.
@@ -1517,11 +1513,11 @@ impl PrecisionFit {
             for (i, g) in slopes.iter().enumerate() {
                 simd::axpy(b, left[r * n + i], g);
             }
-            let norm = linalg::dot(b, b).sqrt().max(1e-300);
+            let norm = simd::dot(b, b).sqrt().max(1e-300);
             b.iter_mut().for_each(|v| *v /= norm);
         }
         let project = |v: &Vec<f64>| -> [f64; SLOPE_RANK] {
-            std::array::from_fn(|r| linalg::dot(&basis[r], v))
+            std::array::from_fn(|r| simd::dot(&basis[r], v))
         };
         let g: Vec<_> = slopes.iter().map(project).collect();
         let t: Vec<_> = t.iter().map(project).collect();
@@ -1529,7 +1525,7 @@ impl PrecisionFit {
         let top = (0..n)
             .max_by(|&a, &b| log_w[a].total_cmp(&log_w[b]))
             .unwrap_or(0);
-        let along = |b: &[f64; SLOPE_RANK], t: &[f64; SLOPE_RANK]| linalg::dot(b, t);
+        let along = |b: &[f64; SLOPE_RANK], t: &[f64; SLOPE_RANK]| simd::dot(b, t);
         let start = |drop: f64| {
             let mut p = [0.0; SLOPE_RANK + 2];
             p[0] = log_w[top] - along(&g[top], &t[top]) - drop;
@@ -1550,12 +1546,12 @@ impl PrecisionFit {
             floor: best[SLOPE_RANK + 1],
             intercept: best[0],
             slope,
-            typical: median(log_w.to_vec()),
+            typical: median_or_worst(log_w.iter().copied()),
         }
     }
 
     fn log_scale(&self, t: &[f64]) -> f64 {
-        log_scale(self.floor, self.intercept + linalg::dot(&self.slope, t)).0
+        log_scale(self.floor, self.intercept + simd::dot(&self.slope, t)).0
     }
 }
 
@@ -1584,7 +1580,7 @@ fn fit_floor_exp(
             }
         };
         for i in 0..log_w.len() {
-            let u = p[0] + linalg::dot(&p[1..=SLOPE_RANK], &t[i]);
+            let u = p[0] + simd::dot(&p[1..=SLOPE_RANK], &t[i]);
             let (phi, share) = log_scale(p[M - 1], u);
             let bend = share * (1.0 - share);
             let mut jac = [0.0; M];
@@ -1615,7 +1611,7 @@ fn fit_floor_exp(
         }
         let mut step = jtr;
         let mut flat = a.concat();
-        if linalg::cholesky(&mut flat, M).is_err() {
+        if numenomics_ir::linalg::cholesky_f64(&mut flat, M).is_err() {
             damping *= 10.0;
             continue;
         }
@@ -1802,7 +1798,7 @@ fn least_squares<const K: usize>(rows: &[[f64; K]], rhs: &[f64], ridge: f64) -> 
     for i in 0..K {
         a[i * K + i] += ridge;
     }
-    if linalg::cholesky(&mut a, K).is_err() {
+    if numenomics_ir::linalg::cholesky_f64(&mut a, K).is_err() {
         return [0.0; K];
     }
     linalg::chol_solve_in_place(&a, K, &mut b);
@@ -1811,7 +1807,7 @@ fn least_squares<const K: usize>(rows: &[[f64; K]], rhs: &[f64], ridge: f64) -> 
 
 fn quad_form(a: &[f64], x: &[f64]) -> f64 {
     let n = x.len();
-    linalg::dot(&linalg::matvec(a, n, n, x), x)
+    simd::dot(&linalg::matvec(a, n, n, x), x)
 }
 
 #[allow(clippy::cast_precision_loss)]
@@ -1830,12 +1826,12 @@ fn select_rows(a: &[f64], width: usize, keep: &[bool]) -> Vec<f64> {
         .collect()
 }
 
-fn median(mut v: Vec<f64>) -> f64 {
-    if v.is_empty() {
-        return f64::NAN;
-    }
-    v.sort_by(f64::total_cmp);
-    0.5 * (v[(v.len() - 1) / 2] + v[v.len() / 2])
+/// Median of `values`, where NaN, a value that could not be computed, counts as `+inf`: it can
+/// only make a gate fail. NaN if there are no values.
+fn median_or_worst(values: impl IntoIterator<Item = f64>) -> f64 {
+    let known = |v: f64| if v.is_nan() { f64::INFINITY } else { v };
+    let mut values: Vec<f64> = values.into_iter().map(known).collect();
+    stats::median(&mut values).unwrap_or(f64::NAN)
 }
 
 #[allow(clippy::cast_precision_loss)]
@@ -1884,7 +1880,7 @@ mod tests {
             for _ in 0..d {
                 let v: Vec<f64> = (0..d).map(|_| rng.normal_f64()).collect();
                 let va = linalg::matvec(&transpose(&a, d, d), d, d, &v);
-                let scale = 2.0 / linalg::dot(&v, &v);
+                let scale = 2.0 / simd::dot(&v, &v);
                 for (row, vi) in a.chunks_exact_mut(d).zip(&v) {
                     simd::axpy(row, -scale * vi, &va);
                 }
@@ -1915,7 +1911,7 @@ mod tests {
                     0.5 * s[j] * s[j] * (-2.0 * rest[j]).exp() + rest[j] + 0.5 * KAPPA * fit * fit
                 })
                 .sum();
-            -children - 0.5 * linalg::dot(rest, rest)
+            -children - 0.5 * simd::dot(rest, rest)
         }
 
         fn grad(&self, x: &[f64]) -> Vec<f64> {
@@ -2151,7 +2147,7 @@ mod tests {
             }
             for _ in 0..p {
                 let v: Vec<f64> = (0..p).map(|_| rng.normal_f64()).collect();
-                let scale = 2.0 / linalg::dot(&v, &v);
+                let scale = 2.0 / simd::dot(&v, &v);
                 let qv = linalg::matvec(&q, p, p, &v);
                 for (row, &qvi) in q.chunks_exact_mut(p).zip(&qv) {
                     simd::axpy(row, -scale * qvi, &v);

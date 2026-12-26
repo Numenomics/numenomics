@@ -21,13 +21,12 @@ use numenomics_core::oracle::{
 };
 use numenomics_core::plan::{ExecutionDevice, ExecutionPrecision, InferencePlan, OutputRequest};
 use numenomics_core::result::{InferenceResult, ResultPayload};
+use numenomics_core::special::HALF_LN_2PI;
 use numenomics_engine::stan::{gq_seed_from_root, model_construction_seed_from_root};
 use numenomics_engine::{
     BridgeStanConfig, BridgeStanOracle, CascadeConfig, CascadeOutcome, ConstantAttestation,
     NonThreadedPolicy, StanDomainAdapter, run_cascade_local, run_cascade_parallel,
 };
-
-const HALF_LN_2PI: f64 = 0.918_938_533_204_672_7;
 
 // ============================================================================
 // Built-in Concurrent Analytical Showcase Oracles

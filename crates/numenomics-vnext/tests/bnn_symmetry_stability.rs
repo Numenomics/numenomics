@@ -13,7 +13,6 @@
 use numenomics_core::rng::{PhaseDomain, Substream};
 use numenomics_vnext::cascade::engine::adaptive_walnuts::{CoordinateSymmetry, SignedPermutation};
 use numenomics_vnext::cascade::engine::{CascadeConfig, run_cascade};
-use numenomics_vnext::linalg;
 use numenomics_vnext::target::Target;
 
 /// Single-hidden-layer `tanh` BNN regression target:
@@ -245,7 +244,8 @@ fn reynolds_symmetrize_spd_is_exact_g_invariant_and_spd() {
 
     // 3. Strictly SPD: Cholesky succeeds with strictly positive diagonal.
     let mut chol = m_sym.clone();
-    linalg::cholesky(&mut chol, d).expect("symmetrized SPD matrix must be strictly SPD");
+    numenomics_ir::linalg::cholesky_f64(&mut chol, d)
+        .expect("symmetrized SPD matrix must be strictly SPD");
     for i in 0..d {
         let diag = chol[i * d + i];
         assert!(
@@ -352,7 +352,7 @@ fn connected_tanh_bnn_respects_allow_dense_metric_false() {
 /// NEVER bypass symmetry discovery into a 1-mode IMH proposal even if scout finds only 1 mode.
 #[test]
 fn off_origin_bimodal_student_t_does_not_bypass_symmetry_into_single_mode_imh() {
-    use numenomics_vnext::num::logsumexp;
+    use numenomics_core::special::log_sum_exp;
     use numenomics_vnext::target::FnTarget;
 
     let d = 8_usize;
@@ -365,7 +365,7 @@ fn off_origin_bimodal_student_t_does_not_bypass_symmetry_into_single_mode_imh() 
             let rest: f64 = x[1..].iter().map(|v| v * v).sum();
             let q0 = (x[0] - sep).powi(2) + rest;
             let q1 = (x[0] + sep).powi(2) + rest;
-            logsumexp(&[
+            log_sum_exp(&[
                 -0.5 * (nu + d_f) * (q0 / nu).ln_1p(),
                 -0.5 * (nu + d_f) * (q1 / nu).ln_1p(),
             ])
@@ -376,7 +376,7 @@ fn off_origin_bimodal_student_t_does_not_bypass_symmetry_into_single_mode_imh() 
             let q1 = (x[0] + sep).powi(2) + rest;
             let lp0 = -0.5 * (nu + d_f) * (q0 / nu).ln_1p();
             let lp1 = -0.5 * (nu + d_f) * (q1 / nu).ln_1p();
-            let lse = logsumexp(&[lp0, lp1]);
+            let lse = log_sum_exp(&[lp0, lp1]);
             let r0 = (lp0 - lse).exp();
             let r1 = (lp1 - lse).exp();
             let f0 = -r0 * (nu + d_f) / (nu + q0);

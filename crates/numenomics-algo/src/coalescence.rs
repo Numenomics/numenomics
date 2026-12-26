@@ -19,11 +19,12 @@ use numenomics_core::result::{
     UnbiasedDiagnostics,
 };
 use numenomics_core::rng::{PhaseDomain, Substream};
+use numenomics_core::simd::dot;
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::math::{dot, make_provenance};
+use crate::math::make_provenance;
 
 /// Configuration for Paper 10 Coalescence Unbiased HMC.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

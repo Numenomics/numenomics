@@ -101,7 +101,7 @@ fn rb_corr_w12(design: &[f64], y: &[f64], n: usize, p: usize, hyper: &[(f64, f64
         for i in 0..p {
             a[i * p + i] += 1.0 / (phi * phi);
         }
-        numenomics_vnext::linalg::cholesky(&mut a, p).unwrap();
+        numenomics_ir::linalg::cholesky_f64(&mut a, p).unwrap();
         let cov = numenomics_vnext::linalg::chol_inverse(&a, p);
         let mu = numenomics_vnext::linalg::chol_solve(&a, p, &b);
         ec[0] += cov[p + 1];

@@ -13,14 +13,14 @@ use core::cmp::Reverse;
 use std::collections::BinaryHeap;
 
 use numenomics_core::rng::{PhaseDomain, Substream};
+use numenomics_core::special::{HALF_LN_2PI, normal_cdf, normal_quantile};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::enclosure::{
-    HALF_LN_2PI, Interval, ReferenceMeasureKind, ResidualEnclosure, ResidualEnclosureTarget,
-    compute_cell_mass_bounds, inv_norm_cdf_f64, norm_cdf_f64, sample_cell_constant_ref,
-    sample_cell_proposal, sample_cell_proposal_antithetic, sample_tilted_1d,
-    sample_truncated_normal_1d_rng,
+    Interval, ReferenceMeasureKind, ResidualEnclosure, ResidualEnclosureTarget,
+    compute_cell_mass_bounds, sample_cell_constant_ref, sample_cell_proposal,
+    sample_cell_proposal_antithetic, sample_tilted_1d, sample_truncated_normal_1d_rng,
 };
 
 /// Scope of the domain claim requested by the caller.
@@ -836,8 +836,8 @@ impl PreparedTruncNorm {
         if !z_lo.is_finite() || !z_hi.is_finite() || z_lo >= 5.0 || z_hi <= -5.0 {
             return Self::Fallback { mu, sigma, lo, hi };
         }
-        let cdf_a = norm_cdf_f64(z_lo);
-        let cdf_b = norm_cdf_f64(z_hi);
+        let cdf_a = normal_cdf(z_lo);
+        let cdf_b = normal_cdf(z_hi);
         let cdf_diff = cdf_b - cdf_a;
         if cdf_diff > 1e-12 {
             Self::Central {
@@ -866,7 +866,7 @@ impl PreparedTruncNorm {
             } => {
                 let u = rng.uniform_f64();
                 let prob = cdf_a + u * cdf_diff;
-                let z_draw = inv_norm_cdf_f64(prob.clamp(1e-15, 1.0 - 1e-15));
+                let z_draw = normal_quantile(prob.clamp(1e-15, 1.0 - 1e-15));
                 let x = sigma.mul_add(z_draw, mu);
                 if x.is_finite() {
                     x.clamp(lo, hi)

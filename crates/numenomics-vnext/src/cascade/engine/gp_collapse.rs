@@ -25,12 +25,13 @@ use numenomics_core::oracle::NormalizationProvenance;
 use numenomics_core::rng::Substream;
 use numenomics_core::simd;
 use numenomics_core::vmath;
+use numenomics_ir::linalg::cholesky_f64;
 use numenomics_ir::model_graph::UncollapsedGpSpec;
 use numenomics_ir::{CompiledDensity, DensityScratch, TapeScratch};
 
 use crate::linalg;
-use crate::num::HALF_LN_2PI;
 use crate::target::Target;
+use numenomics_core::special::HALF_LN_2PI;
 
 /// Minimum matrix dimension for dispatching Cholesky / inverse / SYRK to `faer` (`Par::Seq`).
 /// Below this threshold (and on `wasm32`), direct SIMD/scalar kernels avoid `faer` setup overhead.
@@ -103,49 +104,6 @@ impl GpScratch {
 
 thread_local! {
     static GP_TLS: RefCell<GpScratch> = RefCell::new(GpScratch::new());
-}
-
-/// In-place lower Cholesky `A = L L^T` (row-major `n x n`, upper triangle zeroed), using
-/// `faer` with `Par::Seq` for `n >= 32` on native targets and SIMD/scalar fallback otherwise.
-fn cholesky_spd(a: &mut [f64], n: usize) -> bool {
-    #[cfg(not(target_arch = "wasm32"))]
-    if n >= FAER_GP_MIN_DIM {
-        use faer::dyn_stack::{MemBuffer, MemStack};
-        use faer::linalg::cholesky::llt::factor::{
-            LltRegularization, cholesky_in_place, cholesky_in_place_scratch,
-        };
-        use faer::{MatMut, Par, Spec};
-        for i in 0..n {
-            for j in 0..i {
-                a[j * n + i] = a[i * n + j];
-            }
-        }
-        let req = cholesky_in_place_scratch::<f64>(n, Par::Seq, Spec::default());
-        let mut mem = MemBuffer::new(req);
-        let ok = cholesky_in_place(
-            MatMut::from_column_major_slice_mut(&mut a[..n * n], n, n),
-            LltRegularization::default(),
-            Par::Seq,
-            MemStack::new(&mut mem),
-            Spec::default(),
-        )
-        .is_ok();
-        if !ok {
-            return false;
-        }
-        for i in 0..n {
-            for j in 0..i {
-                a[i * n + j] = a[j * n + i];
-                a[j * n + i] = 0.0;
-            }
-            let d = a[i * n + i];
-            if !(d > 0.0) || !d.is_finite() {
-                return false;
-            }
-        }
-        return true;
-    }
-    linalg::cholesky(&mut a[..n * n], n).is_ok()
 }
 
 /// Full symmetric inverse `C^{-1} = L^{-T} L^{-1}` (row-major `n x n`, both triangles) from
@@ -481,7 +439,7 @@ impl<'a, T: Target + ?Sized> GpCollapsedTarget<'a, T> {
                     sc.c_chol[j * n + i] = k_ij;
                 }
             }
-            if !cholesky_spd(&mut sc.c_chol[..n * n], n) {
+            if cholesky_f64(&mut sc.c_chol[..n * n], n).is_err() {
                 if let Some(g) = grad_out {
                     g.fill(0.0);
                 }
@@ -664,7 +622,7 @@ impl<'a, T: Target + ?Sized> GpCollapsedTarget<'a, T> {
                 l_r[j * n + i] = v;
             }
         }
-        if !cholesky_spd(&mut l_r, n) {
+        if cholesky_f64(&mut l_r, n).is_err() {
             return None;
         }
         // Form lower-triangular `A = alpha * L_R`.
@@ -677,7 +635,7 @@ impl<'a, T: Target + ?Sized> GpCollapsedTarget<'a, T> {
         // Form `P = I + sigma^{-2} A^T A` (`P ⪰ I`, unconditionally SPD).
         let p_mat = form_cond_precision(&a_lower, n, inv_sigma2);
         let mut l_p = p_mat.clone();
-        if !cholesky_spd(&mut l_p, n) {
+        if cholesky_f64(&mut l_p, n).is_err() {
             return None;
         }
         let mut half_log_det_p = 0.0_f64;
@@ -868,7 +826,7 @@ impl<'a, T: Target + ?Sized> GpCollapsedTarget<'a, T> {
                     sc.c_chol[j * n + i] = v;
                 }
             }
-            if !cholesky_spd(&mut sc.c_chol[..n * n], n) {
+            if cholesky_f64(&mut sc.c_chol[..n * n], n).is_err() {
                 return None;
             }
             // Scale lower-triangular `L_R` in place to `A = alpha * L_R`.
@@ -879,7 +837,7 @@ impl<'a, T: Target + ?Sized> GpCollapsedTarget<'a, T> {
             }
             // `sc.c_inv` holds `P = I + sigma^{-2} A^T A`, factored in place to `L_P`.
             form_cond_precision_into(&sc.c_chol[..n * n], n, inv_sigma2, &mut sc.c_inv[..n * n]);
-            if !cholesky_spd(&mut sc.c_inv[..n * n], n) {
+            if cholesky_f64(&mut sc.c_inv[..n * n], n).is_err() {
                 return None;
             }
             // `b = sigma^{-2} A^T r_0`, solve `w = L_P^{-1} b`, add `eps ~ N(0, I)`, solve `L_P^{-T} w`.
@@ -953,6 +911,7 @@ impl<T: Target + ?Sized> Target for GpCollapsedTarget<'_, T> {
 mod tests {
     use super::*;
     use crate::cascade::engine::{CascadeConfig, run_cascade_with_model};
+    use numenomics_core::special::softplus;
     use numenomics_ir::ModelGraph;
 
     /// Synthetic uncollapsed GP target matching `gp_funnel27` (with optional adversarial
@@ -1100,7 +1059,7 @@ mod tests {
                     l_r[j * n + i] = v;
                 }
             }
-            if !cholesky_spd(&mut l_r, n) {
+            if cholesky_f64(&mut l_r, n).is_err() {
                 return f64::NEG_INFINITY;
             }
             let f = linalg::mul_lower(&l_r, n, z_gp)
@@ -1121,12 +1080,7 @@ mod tests {
                 for i in 0..n {
                     let yi = if self.y_obs[i] > 0.0 { 1.0 } else { 0.0 };
                     let fi = f[i];
-                    let sp = if fi > 0.0 {
-                        fi + (-fi).exp().ln_1p()
-                    } else {
-                        fi.exp().ln_1p()
-                    };
-                    lp += yi * fi - sp;
+                    lp += yi * fi - softplus(fi);
                 }
             } else {
                 let mut rss = 0.0_f64;

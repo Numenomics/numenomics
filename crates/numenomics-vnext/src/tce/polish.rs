@@ -22,16 +22,17 @@ use faer::{Accum, Mat, Par, Spec};
 use numenomics_core::rng::{PhaseDomain, Substream};
 
 use crate::laws::UserContract;
-use crate::linalg::{chol_log_det, cholesky, mul_lower, solve_lower};
+use crate::linalg::{chol_log_det, mul_lower, solve_lower};
 use crate::num::{
-    gamma_p, gamma_q, kish_ess, lgamma, mean as vec_mean, norm_quantile, normalize_log_weights,
-    van_der_corput, variance as vec_variance, weighted_mean_var,
+    kish_ess, mean as vec_mean, normalize_log_weights, van_der_corput, variance as vec_variance,
+    weighted_mean_var,
 };
 use crate::sampling::{self, StreamTag};
 use crate::target::{Target, TransformedTarget};
 use crate::tce::pathfinder::PathfinderResult;
 use crate::tce::proposal::{GaussianProposal, MixtureProposal, Proposal, StudentTProposal};
 use crate::tce::stein_zv::{ZvSteinDiagnostics, fit_and_apply_zv_split};
+use numenomics_core::special::{gamma_p, gamma_q, lgamma, normal_quantile};
 
 use serde::{Deserialize, Serialize};
 
@@ -238,7 +239,7 @@ pub fn chi2_over_nu_quantile(p: f64, nu: f64) -> f64 {
             f64::MIN_POSITIVE
         }
     } else {
-        let z = norm_quantile(p);
+        let z = normal_quantile(p);
         let wh = 1.0 - 1.0 / (9.0 * a) + z / (9.0 * a).sqrt();
         (a * wh.max(0.05).powi(3)).max(f64::MIN_POSITIVE)
     };
@@ -308,7 +309,7 @@ fn rqmc_student_t_sample(
         let u = (halton_value(idx + 1, primes[j]) + shift[j])
             .fract()
             .clamp(f64::EPSILON, 1.0 - f64::EPSILON);
-        z.push(norm_quantile(u));
+        z.push(normal_quantile(u));
     }
     let u_rad = (halton_value(idx + 1, primes[d]) + shift[d])
         .fract()
@@ -923,7 +924,7 @@ fn fit_defensive_student_mixture_with_centers(
     let refs: Vec<&[f64]> = cloud.iter().map(Vec::as_slice).collect();
     let (mu_g, cov_g) = sample_mean_cov(&refs, d)?;
     let mut chol_g = cov_g.clone();
-    cholesky(&mut chol_g, d).ok()?;
+    numenomics_ir::linalg::cholesky_f64(&mut chol_g, d).ok()?;
 
     let whiten = |x: &[f64]| -> Vec<f64> {
         let mut z: Vec<f64> = x.iter().zip(&mu_g).map(|(a, b)| a - b).collect();
@@ -1161,7 +1162,7 @@ fn select_beneficial_shear(
     let refs_a: Vec<&[f64]> = cloud_a.iter().map(Vec::as_slice).collect();
     let (mu_a, cov_a) = sample_mean_cov(&refs_a, d)?;
     let mut chol_a = cov_a;
-    cholesky(&mut chol_a, d).ok()?;
+    numenomics_ir::linalg::cholesky_f64(&mut chol_a, d).ok()?;
 
     let whiten_with = |mu: &[f64], chol: &[f64], x: &[f64]| -> Vec<f64> {
         let mut u: Vec<f64> = x.iter().zip(mu).map(|(a, b)| a - b).collect();
@@ -1210,7 +1211,7 @@ fn select_beneficial_shear(
     let m_delta = vec_mean(&deltas);
     let v_delta = vec_variance(&deltas);
     let se_delta = (v_delta / deltas.len() as f64).sqrt();
-    let z_crit = norm_quantile(1.0 - alpha.clamp(1e-12, 0.5));
+    let z_crit = normal_quantile(1.0 - alpha.clamp(1e-12, 0.5));
     if !(m_delta > 0.0 && m_delta > z_crit * se_delta) {
         return None;
     }
@@ -1220,7 +1221,7 @@ fn select_beneficial_shear(
     let refs_full: Vec<&[f64]> = cloud.iter().map(Vec::as_slice).collect();
     if let Some((mu_full, cov_full)) = sample_mean_cov(&refs_full, d) {
         let mut chol_full = cov_full;
-        if cholesky(&mut chol_full, d).is_ok() {
+        if numenomics_ir::linalg::cholesky_f64(&mut chol_full, d).is_ok() {
             let u_cloud: Vec<Vec<f64>> = cloud
                 .iter()
                 .map(|x| whiten_with(&mu_full, &chol_full, x))
@@ -1993,7 +1994,7 @@ mod tests {
                     let ur = (halton(i + 1, 3) + shift[1])
                         .fract()
                         .clamp(1e-12, 1.0 - 1e-12);
-                    let y = 3.0 + 2.0 * norm_quantile(u) / (-(-ur).ln_1p()).sqrt();
+                    let y = 3.0 + 2.0 * normal_quantile(u) / (-(-ur).ln_1p()).sqrt();
                     x.push(vec![y]);
                     if y > 0.0 {
                         g.push(vec![2.0 / y - 1.0]);

@@ -4,11 +4,12 @@
 use core::f64::consts::PI;
 
 use numenomics_core::rng::Substream;
+use numenomics_core::special::{HALF_LN_2PI, lgamma, log_add_exp};
 use serde::{Deserialize, Serialize};
 
 use crate::SbiError;
 use crate::calibration::CalibrationReport;
-use crate::nn::{ln_gamma, log_add_exp, sample_chi2};
+use crate::nn::sample_chi2;
 
 /// Attachment scope of an [`ExternalProposalAdapter`]: either the full global parameter vector
 /// or an individual factor-graph block.
@@ -167,7 +168,7 @@ impl StudentTDefensiveProposal {
             inv_scale.push(inv);
         }
         let log_norm =
-            ln_gamma(half_df_plus_d) - ln_gamma(0.5 * df) - 0.5 * d_f * (df * PI).ln() - log_det;
+            lgamma(half_df_plus_d) - lgamma(0.5 * df) - 0.5 * d_f * (df * PI).ln() - log_det;
         let inv_df = 1.0 / df;
         Ok(Self {
             mean,
@@ -334,8 +335,6 @@ pub enum PriorMarginal {
     },
 }
 
-const HALF_LN_2PI: f64 = 0.918_938_533_204_672_8;
-
 impl PriorMarginal {
     fn validate(&self) -> Result<(), SbiError> {
         match *self {
@@ -409,8 +408,8 @@ impl PriorMarginal {
             }
             Self::StudentT { mean, scale, df } => {
                 let z = (x - mean) / scale;
-                let log_norm = ln_gamma(f64::midpoint(df, 1.0))
-                    - ln_gamma(0.5 * df)
+                let log_norm = lgamma(f64::midpoint(df, 1.0))
+                    - lgamma(0.5 * df)
                     - 0.5 * (df * PI).ln()
                     - scale.ln();
                 log_norm - f64::midpoint(df, 1.0) * ((z * z) / df).ln_1p()

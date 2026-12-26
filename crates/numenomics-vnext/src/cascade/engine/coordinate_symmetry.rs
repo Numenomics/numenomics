@@ -2082,7 +2082,7 @@ mod tests {
                 "{name}: generator-BFS symmetrize_spd differed from exact Reynolds average by {max_err:.3e}"
             );
             let mut chol = m_fast.clone();
-            crate::linalg::cholesky(&mut chol, d)
+            numenomics_ir::linalg::cholesky_f64(&mut chol, d)
                 .unwrap_or_else(|_| panic!("{name}: symmetrized matrix must remain strictly SPD"));
         }
     }

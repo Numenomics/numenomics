@@ -25,12 +25,13 @@ use faer::linalg::cholesky::llt::factor::{
 use faer::linalg::cholesky::llt::solve::solve_in_place;
 use faer::{Mat, Par, Spec};
 use numenomics_core::rng::Substream;
+use numenomics_core::special::{HALF_LN_2PI, log_sum_exp};
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::SbiError;
-use crate::nn::{HALF_LN_2PI, log_sum_exp, sample_categorical};
+use crate::nn::sample_categorical;
 
 /// Maximum number of stored reference rows in `LocalBankKde` to keep query latency & JSON compact.
 const MAX_KDE_BANK_SIZE: usize = 4096;

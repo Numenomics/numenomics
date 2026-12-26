@@ -14,7 +14,8 @@
 mod common;
 
 use common::{assert_rel, fixture, ln_normal};
-use numenomics_ir::special;
+use numenomics_core::special;
+use numenomics_ir::quadrature;
 use numenomics_ir::wiener::{
     Boundary, DriftPrior, GaussianLink, WienerSeriesCache, WienerTrial,
     collapse_wiener_drift_person, eval_wiener_log_drift_cached, wiener_lpdf, wiener_lpdf_boundary,
@@ -202,7 +203,7 @@ fn girsanov_collapse_matches_direct_quadrature_both_signs_and_near_wall() {
         let r = collapse_wiener_drift_person(&c.trials, c.a, c.ndt, c.w, c.prior, c.link);
         let mode = r.cond_mean();
         let peak = joint(&c, mode, &|v| v);
-        let integral = special::integrate_peak(
+        let integral = quadrature::integrate_peak(
             |u| (joint(&c, u, &|v| v) - peak).exp(),
             mode,
             r.cond_var().sqrt(),
@@ -263,7 +264,8 @@ fn cached_log_drift_integration_matches_brute_force() {
                 arg = u;
             }
         }
-        let integral = special::integrate_peak(|u| (g(u) - best).exp(), arg, tau.min(0.5), 1e-14);
+        let integral =
+            quadrature::integrate_peak(|u| (g(u) - best).exp(), arg, tau.min(0.5), 1e-14);
         assert_rel(
             fast,
             best + integral.ln(),
@@ -350,7 +352,7 @@ fn trial_varying_wiener_collapse_and_multiple_links_match_quadrature() {
     let mean = col.cond_mean();
     let sd = col.cond_var().sqrt();
     let peak = joint_tv(mean);
-    let integral = special::integrate_peak(|u| (joint_tv(u) - peak).exp(), mean, sd, 1e-14);
+    let integral = quadrature::integrate_peak(|u| (joint_tv(u) - peak).exp(), mean, sd, 1e-14);
     assert_rel(
         col.log_marginal,
         peak + integral.ln(),

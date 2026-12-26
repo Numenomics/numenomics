@@ -52,7 +52,6 @@ use crate::cascade::engine::trace;
 use crate::cascade::engine::warmup_split::{RunLeft, WarmupWindow};
 use crate::cascade::engine::{CascadeConfig, CascadeDiagnostics, CascadeKernel, RefTarget};
 use crate::cascade::plan::{BudgetedTarget, Deadline, EvalBudget, Stopwatch};
-use crate::linalg;
 use crate::par::{par_for_each_mut, par_map};
 use crate::sampling::{self, StreamTag};
 use crate::target::{EvalCounter, Target};
@@ -904,7 +903,7 @@ fn symmetrize_plate_metric(
             corr[c * m + r] = v;
         }
     }
-    linalg::cholesky(&mut corr, m).ok()?;
+    numenomics_ir::linalg::cholesky_f64(&mut corr, m).ok()?;
     let out = LowRankDiagMetric::from_plate_shared_blocks(&diag_sym, blocks.to_vec(), &corr);
     out.has_plate().then_some(out)
 }
@@ -978,7 +977,7 @@ fn symmetrize_metric(
             corr[j * d + i] = v;
         }
     }
-    if linalg::cholesky(&mut corr, d).is_ok() {
+    if numenomics_ir::linalg::cholesky_f64(&mut corr, d).is_ok() {
         LowRankDiagMetric::from_dense_cholesky(&diag, &corr)
     } else {
         LowRankDiagMetric::diagonal(&diag)
@@ -4029,7 +4028,7 @@ mod tests {
                 corr[i * m + j] = 0.7_f64.powi((i as i32 - j as i32).abs());
             }
         }
-        linalg::cholesky(&mut corr, m).expect("spd corr");
+        numenomics_ir::linalg::cholesky_f64(&mut corr, m).expect("spd corr");
         let diag: Vec<f64> = (0..d).map(|i| 0.5 + 0.1 * ((i % 13) as f64)).collect();
         let plate_metric =
             LowRankDiagMetric::from_plate_shared_blocks(&diag, blocks.clone(), &corr);

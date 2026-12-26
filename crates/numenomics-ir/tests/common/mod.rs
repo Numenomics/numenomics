@@ -97,7 +97,7 @@ pub fn ln_normal(x: f64, mu: f64, s: f64) -> f64 {
 
 /// Standard normal CDF.
 pub fn phi_cdf(x: f64) -> f64 {
-    0.5 * numenomics_ir::special::erfc(-x / std::f64::consts::SQRT_2)
+    0.5 * numenomics_core::special::erfc(-x / std::f64::consts::SQRT_2)
 }
 
 /// Central finite-difference gradient check.

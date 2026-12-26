@@ -13,7 +13,6 @@ use std::sync::Arc;
 
 use faer::Mat;
 use numenomics_core::cert::GuaranteeLevel;
-use numenomics_core::golden::lgamma_pos;
 use numenomics_core::oracle::{
     DensityEvaluator, DensityOracle, DerivativeSource, EvalOutcome, Jet4, OracleDescriptor,
     OracleError, SyncOracle, TaylorJet4Evaluator,
@@ -21,14 +20,14 @@ use numenomics_core::oracle::{
 use numenomics_core::plan::{ExecutionDevice, InferencePlan, PreparedParallelRun, PreparedRun};
 use numenomics_core::result::{InferenceResult, ResultPayload, WeightedParticlesArchive};
 use numenomics_core::rng::{PhaseDomain, Philox4x32, Substream};
+use numenomics_core::special::{lgamma, log_sum_exp};
 use numenomics_diag::psis::{TiedWeightsPolicy, compute_hz_psis};
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::math::{
-    can_report_evidence, invert_precision_chol, log_sum_exp, make_provenance, sample_chi2,
-    stabilized_cholesky,
+    can_report_evidence, invert_precision_chol, make_provenance, sample_chi2, stabilized_cholesky,
 };
 
 /// A single affine Mahalanobis chart in the Jet-Sheaf Atlas.
@@ -183,7 +182,7 @@ pub(crate) fn sample_truncated_t3(loc: f64, scale: f64, rng: &mut Substream) -> 
 #[allow(clippy::cast_precision_loss)]
 pub(crate) fn log_sphere_area(dim: usize) -> f64 {
     let half_d = 0.5 * (dim as f64);
-    2.0_f64.ln() + half_d * PI.ln() - lgamma_pos(half_d)
+    2.0_f64.ln() + half_d * PI.ln() - lgamma(half_d)
 }
 
 /// Collapse a 4th-order directional Taylor jet `c[0..5]` (factorial convention:

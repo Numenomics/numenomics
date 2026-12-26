@@ -20,7 +20,6 @@ use numenomics_algo::transform::{
     FunnelTransform, LocalChart, QuadraticShear,
 };
 use numenomics_core::cert::GuaranteeLevel;
-use numenomics_core::golden::lgamma_pos;
 use numenomics_core::oracle::{
     CapabilitySet, DensityEvaluator, DensityOracle, DensitySemantics, DerivativeSource,
     EvalOutcome, ExecutionAffinity, GradEvaluator, LocalOracle, OracleDescriptor, OracleError,
@@ -28,8 +27,7 @@ use numenomics_core::oracle::{
 };
 use numenomics_core::plan::{ExecutionDevice, ExecutionPrecision, InferencePlan, OutputRequest};
 use numenomics_core::result::ResultPayload;
-
-const HALF_LN_2PI: f64 = 0.918_938_533_204_672_7;
+use numenomics_core::special::{HALF_LN_2PI, lgamma};
 
 // ============================================================================
 // Reusable Analytical Test Oracles
@@ -627,9 +625,8 @@ fn multimodal_4_mode_mixture_recovery() {
 fn heavy_tail_student_t15_4d() {
     let df = 1.5_f64;
     let d = 4_usize;
-    let log_norm = lgamma_pos(0.5 * (df + d as f64))
-        - lgamma_pos(0.5 * df)
-        - 0.5 * (d as f64) * (df * PI).ln();
+    let log_norm =
+        lgamma(0.5 * (df + d as f64)) - lgamma(0.5 * df) - 0.5 * (d as f64) * (df * PI).ln();
 
     let oracle = ClosureOracle {
         name: "student_t15_4d",

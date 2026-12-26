@@ -48,6 +48,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use faer::linalg::solvers::{DenseSolveCore, Solve};
 use numenomics_core::rng::{PhaseDomain, Substream};
 use numenomics_core::simd;
+use numenomics_core::stats;
 
 use crate::linalg;
 use crate::par::par_map;
@@ -646,8 +647,8 @@ impl NeckPencilTransport {
         let mut row_cursor = 0_usize;
 
         for block in &admitted_blocks {
-            let mut l_vals: Vec<f64> = draws.iter().map(|z| linalg::dot(&block.a, z)).collect();
-            let l0 = median_in_place(&mut l_vals);
+            let mut l_vals: Vec<f64> = draws.iter().map(|z| simd::dot(&block.a, z)).collect();
+            let l0 = stats::median(&mut l_vals).unwrap_or(0.0);
             l0_vec.push(l0);
             let scale = (-l0).exp();
             for j in 0..block.rank {
@@ -724,8 +725,8 @@ impl NeckPencilTransport {
         d_off[..n_q].copy_from_slice(&d_q);
         for i in 0..r_comp {
             let row = &k0_mat[i * d..(i + 1) * d];
-            let mut vals: Vec<f64> = draws.iter().map(|z| linalg::dot(row, z)).collect();
-            d_off[n_q + i] = median_in_place(&mut vals);
+            let mut vals: Vec<f64> = draws.iter().map(|z| simd::dot(row, z)).collect();
+            d_off[n_q + i] = stats::median(&mut vals).unwrap_or(0.0);
         }
 
         // Assemble F = [Q_raw; K_0], then fix the orthogonal gauge inside every child block C_k
@@ -813,7 +814,7 @@ impl NeckPencilTransport {
                 let sq: f64 = u_buf[offset..offset + nk].iter().map(|v| v * v).sum();
                 rms_vals.push((sq / nk as f64).sqrt());
             }
-            let med_rms = median_in_place(&mut rms_vals);
+            let med_rms = stats::median(&mut rms_vals).unwrap_or(0.0);
             if !med_rms.is_finite() || !(0.05..=20.0).contains(&med_rms) {
                 child_norm_ok = false;
                 break;
@@ -975,8 +976,8 @@ impl NeckPencilTransport {
         let mut d_new = self.d_off.clone();
         for i in 0..r_comp {
             let row = &k0_mat[i * d..(i + 1) * d];
-            let mut vals: Vec<f64> = draws.iter().map(|z| linalg::dot(row, z)).collect();
-            d_new[n_q + i] = median_in_place(&mut vals);
+            let mut vals: Vec<f64> = draws.iter().map(|z| simd::dot(row, z)).collect();
+            d_new[n_q + i] = stats::median(&mut vals).unwrap_or(0.0);
         }
 
         let mut new_diag = self.diagnostics.clone();
@@ -1344,7 +1345,7 @@ fn project_cov_orthogonal_to_drivers(
     let mut rhs = vec![0.0_f64; k];
     let inv_n = 1.0 / (n_cov.max(1) as f64);
     for (i, drv) in drivers.iter().enumerate() {
-        rhs[i] = linalg::dot(&drv.a, v);
+        rhs[i] = simd::dot(&drv.a, v);
         let y = linalg::matvec(x_centered, n_cov, d, &drv.a);
         let mut bi = linalg::matvec_t(x_centered, n_cov, d, &y);
         for val in &mut bi {
@@ -1356,7 +1357,7 @@ fn project_cov_orthogonal_to_drivers(
     let mut gram = vec![0.0_f64; k * k];
     for i in 0..k {
         for j in 0..k {
-            gram[i * k + j] = linalg::dot(&drivers[i].a, &b_cols[j]);
+            gram[i * k + j] = simd::dot(&drivers[i].a, &b_cols[j]);
         }
     }
     let Some((gram_inv, _)) = lu_inverse_and_logdet(&gram, k) else {
@@ -1364,7 +1365,7 @@ fn project_cov_orthogonal_to_drivers(
         let mut egram = vec![0.0_f64; k * k];
         for i in 0..k {
             for j in i..k {
-                let g = linalg::dot(&drivers[i].a, &drivers[j].a);
+                let g = simd::dot(&drivers[i].a, &drivers[j].a);
                 egram[i * k + j] = g;
                 egram[j * k + i] = g;
             }
@@ -1670,22 +1671,21 @@ fn recover_driver_from_cluster(
         // avoiding second-difference leakage from deeper orthogonal drivers.
         if c > existing_drivers.len() + 1 {
             for prev in existing_drivers {
-                let p_dot_q: Vec<f64> =
-                    q_cols.iter().map(|col| linalg::dot(col, &prev.a)).collect();
+                let p_dot_q: Vec<f64> = q_cols.iter().map(|col| simd::dot(col, &prev.a)).collect();
                 let mut proj = vec![0.0_f64; d];
                 for (col, &coeff) in q_cols.iter().zip(&p_dot_q) {
                     simd::axpy(&mut proj, coeff, col);
                 }
-                let pn2 = linalg::dot(&proj, &proj);
+                let pn2 = simd::dot(&proj, &proj);
                 if pn2 > 1e-24 {
-                    let c_dot = linalg::dot(&e, &proj) / pn2;
+                    let c_dot = simd::dot(&e, &proj) / pn2;
                     simd::axpy(&mut e, -c_dot, &proj);
                 }
             }
         }
         // Negative Hessian quadratic form q_e = -e^T H_1 e (precision along e).
         let h1_e = linalg::matvec(h1, d, d, &e);
-        let qe = -linalg::dot(&e, &h1_e);
+        let qe = -simd::dot(&e, &h1_e);
         if !qe.is_finite() || qe <= 1e-12 {
             return None;
         }
@@ -1709,7 +1709,7 @@ fn recover_driver_from_cluster(
         // Verify Gaussianity in the child subspace: T must be nearly orthogonal to span(Q_B).
         let mut child_proj_sq = 0.0_f64;
         for col in &q_cols {
-            let pr = linalg::dot(col, &t_vec);
+            let pr = simd::dot(col, &t_vec);
             child_proj_sq += pr * pr;
         }
         if child_proj_sq.sqrt() / t_norm > 0.08 {
@@ -1718,7 +1718,7 @@ fn recover_driver_from_cluster(
 
         // Exact magnitude & sign via eigenvalue identity: ln(r) = -2 a^T dx.
         let t_hat: Vec<f64> = t_vec.iter().map(|&v| v / t_norm).collect();
-        let t_hat_dx = linalg::dot(&t_hat, dx);
+        let t_hat_dx = simd::dot(&t_hat, dx);
         let dx_norm = l2_norm(dx).max(1e-12);
         if t_hat_dx.abs() < 1e-6 * dx_norm {
             return None;
@@ -1746,7 +1746,7 @@ fn recover_driver_from_cluster(
     if n0 <= 1e-12 || n1 <= 1e-12 {
         return None;
     }
-    let cos = linalg::dot(a0, a1) / (n0 * n1);
+    let cos = simd::dot(a0, a1) / (n0 * n1);
     let norm_diff = (n0 - n1).abs() / n0.max(n1);
     if cos < 0.99 || norm_diff > 0.08 {
         return None;
@@ -1770,7 +1770,7 @@ fn merge_or_add_driver(
     }
     for prev in drivers.iter_mut() {
         let pn = l2_norm(&prev.a);
-        let cos = linalg::dot(&cand.a, &prev.a) / (cn * pn);
+        let cos = simd::dot(&cand.a, &prev.a) / (cn * pn);
         if cos.abs() > 0.97 {
             if cand.scale_parity_err < prev.scale_parity_err {
                 *prev = cand;
@@ -1781,9 +1781,9 @@ fn merge_or_add_driver(
     // Check linear independence from existing drivers via Gram-Schmidt residual.
     let mut orth = cand.a.clone();
     for prev in drivers.iter() {
-        let pn2 = linalg::dot(&prev.a, &prev.a);
+        let pn2 = simd::dot(&prev.a, &prev.a);
         if pn2 > 1e-24 {
-            let proj = linalg::dot(&orth, &prev.a) / pn2;
+            let proj = simd::dot(&orth, &prev.a) / pn2;
             simd::axpy(&mut orth, -proj, &prev.a);
         }
     }
@@ -1919,7 +1919,7 @@ fn recover_isolated_block(
 
     for &s in eval_depths {
         let x: Vec<f64> = (0..d).map(|j| z0[j] + s * v[j]).collect();
-        let w0 = (-2.0 * linalg::dot(a, &x)).exp();
+        let w0 = (-2.0 * simd::dot(a, &x)).exp();
         if !w0.is_finite() || w0 <= 1e-300 {
             continue;
         }
@@ -1982,10 +1982,9 @@ fn recover_isolated_block(
         .copied()
         .filter(|&e| e > 1e-3 * eigs[0])
         .collect();
-    if sig_eigs.is_empty() {
+    let Some(med_sig) = stats::median(&mut sig_eigs) else {
         return Err("no significant eigenvalues".to_owned());
-    }
-    let med_sig = median_in_place(&mut sig_eigs);
+    };
     let max_rank = d.saturating_sub(k_drivers);
     let mut best_rank = 0_usize;
     let mut best_gap = 0.0_f64;
@@ -2080,10 +2079,10 @@ fn verify_block_unseen_and_prior_frac(
 ) -> Result<f64, String> {
     // 1. Exact affine-invariant mean prior-to-total precision fraction matched to M_b:
     //    tr(M_b^{-1} P_k^{prior, avg}) / n_k = (w0_mb / n_k) ||C_k R||_F^2.
-    let w0_z0 = (-2.0 * linalg::dot(&block.a, z0)).exp();
+    let w0_z0 = (-2.0 * simd::dot(&block.a, z0)).exp();
     let w0_mb = match z1 {
         Some(z_other) => {
-            let w0_z1 = (-2.0 * linalg::dot(&block.a, z_other)).exp();
+            let w0_z1 = (-2.0 * simd::dot(&block.a, z_other)).exp();
             if w0_z1.is_finite() {
                 0.5 * (w0_z0 + w0_z1)
             } else {
@@ -2110,7 +2109,7 @@ fn verify_block_unseen_and_prior_frac(
     // curvature at `anchor + s * block.v` matches `exp(-2 a^T z_chk) ||C_k dir||^2`.
     let make_child_dir = |covec: &[f64]| -> Option<(Vec<f64>, f64)> {
         let mut dir = linalg::matvec(mb_inv, d, d, covec);
-        let a_dot_dir = linalg::dot(&block.a, &dir);
+        let a_dot_dir = simd::dot(&block.a, &dir);
         simd::axpy(&mut dir, -a_dot_dir, &block.v);
         let dn = l2_norm(&dir);
         if !dn.is_finite() || dn <= 1e-12 {
@@ -2120,7 +2119,7 @@ fn verify_block_unseen_and_prior_frac(
             *val /= dn;
         }
         let c_dir = linalg::matvec(&block.c_mat, block.rank, d, &dir);
-        let c_dir_sq = linalg::dot(&c_dir, &c_dir);
+        let c_dir_sq = simd::dot(&c_dir, &c_dir);
         if !c_dir_sq.is_finite() || c_dir_sq <= 1e-18 {
             return None;
         }
@@ -2130,7 +2129,7 @@ fn verify_block_unseen_and_prior_frac(
     let check_curv_ratio =
         |anchor: &[f64], s_chk: f64, dir: &[f64], c_dir_sq: f64| -> Option<f64> {
             let z_chk: Vec<f64> = (0..d).map(|j| anchor[j] + s_chk * block.v[j]).collect();
-            let w_chk = (-2.0 * linalg::dot(&block.a, &z_chk)).exp();
+            let w_chk = (-2.0 * simd::dot(&block.a, &z_chk)).exp();
             let pred_curv = w_chk * c_dir_sq;
             if !pred_curv.is_finite() || pred_curv <= 1e-12 {
                 return None;
@@ -2144,7 +2143,7 @@ fn verify_block_unseen_and_prior_frac(
             for j in 0..d {
                 dg[j] = (gp[j] - gm[j]) / (2.0 * h_step);
             }
-            let obs_curv = -linalg::dot(dir, &dg);
+            let obs_curv = -simd::dot(dir, &dg);
             if obs_curv.is_finite() && obs_curv > 0.0 {
                 Some(obs_curv / pred_curv)
             } else {
@@ -2187,7 +2186,7 @@ fn verify_block_unseen_and_prior_frac(
     //    blocks have constant P_k across anchors (ratio ≈ 1.0 on both a random child direction AND
     //    the weakest singular row of C_k); parameter-coupled blocks (e.g. LKJ correlation rho) fail.
     if let Some(z_other) = z1 {
-        let s_other = block.s_neck + linalg::dot(&block.a, z0) - linalg::dot(&block.a, z_other);
+        let s_other = block.s_neck + simd::dot(&block.a, z0) - simd::dot(&block.a, z_other);
         let mut z1_rand_ok = false;
         for &ds in &[0.0_f64, -0.5, 0.5] {
             if let Some(ratio) = check_curv_ratio(z_other, s_other + ds, &dir_rand, c_rand_sq)
@@ -2810,7 +2809,7 @@ fn verify_joint_neck_independence(
         let mut dir = vec![0.0_f64; d];
         for i in 0..d {
             let row_slice = &transport.b_mat[i * d + offset..i * d + offset + nk];
-            dir[i] = linalg::dot(row_slice, &u_vec);
+            dir[i] = simd::dot(row_slice, &u_vec);
         }
         let d_norm = l2_norm(&dir);
         if !d_norm.is_finite() || d_norm <= 1e-12 {
@@ -2822,7 +2821,7 @@ fn verify_joint_neck_independence(
 
         // Exact predicted curvature along `dir`: `||C_k^{scaled} dir||^2 = 1 / d_norm^2`,
         // scaled by `exp(-2 (a_k^T z_all - l_{0,k}))`.
-        let tk = linalg::dot(&blocks[k].a, &z_all) - transport.d_off[transport.n_children + k];
+        let tk = simd::dot(&blocks[k].a, &z_all) - transport.d_off[transport.n_children + k];
         let pred_curv = (-2.0 * tk).exp() / (d_norm * d_norm);
         if !pred_curv.is_finite() || pred_curv <= 1e-12 {
             return false;
@@ -2837,7 +2836,7 @@ fn verify_joint_neck_independence(
         for j in 0..d {
             dg[j] = (gp[j] - gm[j]) / (2.0 * h_step);
         }
-        let obs_curv = -linalg::dot(&dir, &dg);
+        let obs_curv = -simd::dot(&dir, &dg);
         if !obs_curv.is_finite() || obs_curv <= 0.0 {
             return false;
         }
@@ -2898,10 +2897,10 @@ fn verify_numerical_invariants(transport: &NeckPencilTransport, rng: &mut Substr
         let mut xm = vec![0.0_f64; d];
         let ldp = transport.forward_into(&up, &mut xp);
         let ldm = transport.forward_into(&um, &mut xm);
-        let fp = linalg::dot(&gx, &xp) + ldp;
-        let fm = linalg::dot(&gx, &xm) + ldm;
+        let fp = simd::dot(&gx, &xp) + ldp;
+        let fm = simd::dot(&gx, &xm) + ldm;
         let fd_dir = (fp - fm) / (2.0 * h);
-        let an_dir = linalg::dot(&gu, &dir);
+        let an_dir = simd::dot(&gu, &dir);
         let rel = (an_dir - fd_dir).abs() / (1.0 + fd_dir.abs());
         max_vjp = max_vjp.max(rel);
     }
@@ -2914,7 +2913,7 @@ fn verify_numerical_invariants(transport: &NeckPencilTransport, rng: &mut Substr
 // ============================================================================
 
 fn l2_norm(v: &[f64]) -> f64 {
-    linalg::dot(v, v).sqrt()
+    simd::dot(v, v).sqrt()
 }
 
 fn l2_diff(a: &[f64], b: &[f64]) -> f64 {
@@ -2926,19 +2925,6 @@ fn l2_diff(a: &[f64], b: &[f64]) -> f64 {
         })
         .sum::<f64>()
         .sqrt()
-}
-
-fn median_in_place(v: &mut [f64]) -> f64 {
-    if v.is_empty() {
-        return 0.0;
-    }
-    v.sort_by(f64::total_cmp);
-    let mid = v.len() / 2;
-    if v.len() % 2 == 1 {
-        v[mid]
-    } else {
-        0.5 * (v[mid - 1] + v[mid])
-    }
 }
 
 #[allow(clippy::cast_precision_loss)]
@@ -3323,7 +3309,7 @@ mod tests {
                     let (xp, ldp) = transport.forward(&up);
                     let (xm, ldm) = transport.forward(&um);
                     let dx: Vec<f64> = (0..d).map(|i| xp[i] - xm[i]).collect();
-                    (linalg::dot(&gx, &dx) + (ldp - ldm)) / (2.0 * step)
+                    (simd::dot(&gx, &dx) + (ldp - ldm)) / (2.0 * step)
                 };
                 let fd = if is_driver {
                     // Use larger step in the saturated wing (|t| > 1.0 * B) where exp(phi(t)) ~ 8000
@@ -3388,7 +3374,7 @@ mod tests {
         let fp = model.eval_z(&xp).unwrap().0 + ldp;
         let fm = model.eval_z(&xm).unwrap().0 + ldm;
         let fd = (fp - fm) / (2.0 * h);
-        let an = linalg::dot(&gu, &dir);
+        let an = simd::dot(&gu, &dir);
         assert!(
             (an - fd).abs() / (1.0 + fd.abs()) < 1e-8,
             "pulled-back target grad mismatch: lp_x+ld={} an={an} fd={fd}",

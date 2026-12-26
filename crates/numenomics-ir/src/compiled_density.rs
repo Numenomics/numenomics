@@ -30,7 +30,7 @@ use crate::graph::{
 };
 use crate::program::{Index, Program, ProgramBuilder, ProgramScratch, Row, arrange, node_id};
 use crate::schema::{SupportConstraint, VarType};
-use crate::special::{self, HALF_LN_2PI};
+use numenomics_core::special::{self, HALF_LN_2PI};
 
 /// Largest number of atoms for which rows are reduced by a dense QR decomposition.
 const MAX_QR_ATOMS: usize = 512;

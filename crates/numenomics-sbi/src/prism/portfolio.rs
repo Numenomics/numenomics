@@ -10,6 +10,7 @@
 )]
 
 use numenomics_core::rng::{PhaseDomain, Substream};
+use numenomics_core::special::log_sum_exp;
 use numenomics_diag::psis::{TiedWeightsPolicy, compute_hz_psis};
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
@@ -18,9 +19,7 @@ use serde::{Deserialize, Serialize};
 use crate::SbiError;
 use crate::adapter::{ExternalProposalAdapter, ProposalContext, ProposalScope};
 use crate::calibration::SplitConformalCalibrator;
-use crate::nn::{
-    log_pdf_standard_t, log_sum_exp, sample_categorical, sample_standard_t, shuffle_indices,
-};
+use crate::nn::{log_pdf_standard_t, sample_categorical, sample_standard_t, shuffle_indices};
 use crate::prism::chart_mixture_rqs::{
     ChartMixtureRqs, ChartMixtureRqsConfig, PrismHaarRqs, PrismHaarRqsConfig, PrismLinearGaussian,
     PrismMdn, PrismMdnConfig,

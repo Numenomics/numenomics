@@ -1,0 +1,613 @@
+//! Scalar `f64` special functions. This module holds the only plain implementation of each.
+//!
+//! Each function states its definition, its values at the edges, and an accuracy bound that
+//! `tests/special_contracts.rs` checks against 60-digit reference values.
+//!
+//! Rules that hold for the whole module:
+//!
+//! - NaN in, NaN out, whatever the other arguments are.
+//! - The value at `+-inf` is the limit, where there is one.
+//! - Log-space sums treat `-inf` as the logarithm of zero.
+//!
+//! `eps` is `f64::EPSILON`, `2^-52`. A bound is relative unless it says "absolute". The slice
+//! kernels in [`vmath`](crate::vmath) compute some of the same functions for whole arrays.
+
+#![allow(clippy::many_single_char_names)]
+
+use core::f64::consts::{FRAC_1_SQRT_2, LN_2, PI};
+
+use crate::vmath::{
+    erf_one, erfc_one, erfcx_nonneg, exp_one, ln_1p_unit, normal_lcdf_one, split_square,
+};
+
+/// `ln(2 pi) / 2`, correctly rounded.
+pub const HALF_LN_2PI: f64 = 0.918_938_533_204_672_8;
+/// `ln(pi)`, correctly rounded.
+pub const LN_PI: f64 = 1.144_729_885_849_400_2;
+
+/// Below this the vector `exp` nears the point where it flushes to zero.
+const LOGISTIC_TAIL: f64 = -700.0;
+
+// ---------------------------------------------------------------------------
+// Logistic functions
+// ---------------------------------------------------------------------------
+
+/// `(ln(1 + e^x), 1 / (1 + e^-x))`: [`softplus`] and its derivative [`sigmoid`] from one `exp`.
+///
+/// Uses `ln(1 + e^x) = max(x, 0) + ln(1 + e^-|x|)` (pudding `stable_softplus`) and
+/// `sigmoid(x) = e^x / (1 + e^x)` for `x <= 0` (pudding `sigmoid_eq_logistic`), so nothing
+/// overflows or cancels. Both results have an error below `4 eps` on the whole line, subnormal
+/// results excepted. Limits: `(0, 0)` at `-inf` and `(inf, 1)` at `+inf`.
+#[inline]
+#[must_use]
+pub fn softplus_and_sigmoid(x: f64) -> (f64, f64) {
+    if x < LOGISTIC_TAIL {
+        // Both equal `e^x` up to a relative error of `e^x`.
+        let e = x.exp();
+        return (e, e);
+    }
+    let e = exp_one::<false>(-x.abs());
+    let tail = ln_1p_unit::<false>(e);
+    let inv = 1.0 / (1.0 + e);
+    if x > 0.0 {
+        (x + tail, inv)
+    } else {
+        (tail, e * inv)
+    }
+}
+
+/// `ln(1 + e^x)`. See [`softplus_and_sigmoid`] for the contract.
+#[inline]
+#[must_use]
+pub fn softplus(x: f64) -> f64 {
+    softplus_and_sigmoid(x).0
+}
+
+/// Logistic function `1 / (1 + e^-x)`. See [`softplus_and_sigmoid`] for the contract.
+#[inline]
+#[must_use]
+pub fn sigmoid(x: f64) -> f64 {
+    if x < LOGISTIC_TAIL {
+        return x.exp();
+    }
+    let e = exp_one::<false>(-x.abs());
+    let inv = 1.0 / (1.0 + e);
+    if x > 0.0 { inv } else { e * inv }
+}
+
+/// `ln sigmoid(x) = -ln(1 + e^-x)`, as accurate as [`softplus`].
+#[inline]
+#[must_use]
+pub fn log_sigmoid(x: f64) -> f64 {
+    -softplus(-x)
+}
+
+// ---------------------------------------------------------------------------
+// Sums and differences in log space
+// ---------------------------------------------------------------------------
+
+/// `ln(e^a + e^b)`.
+///
+/// Uses `max(a, b) + ln(1 + e^-|a - b|)` (pudding `logAddExp_eq_log`). The absolute error is
+/// below `4 eps max(1, |a|, |b|)`.
+///
+/// Symmetric in its arguments. `-inf` is neutral, `+inf` absorbs everything but NaN, and the
+/// result is NaN if either argument is, even if the other one is infinite.
+#[inline]
+#[must_use]
+pub fn log_add_exp(a: f64, b: f64) -> f64 {
+    let (hi, lo) = if a >= b { (a, b) } else { (b, a) };
+    // `hi - lo` is NaN if an argument is, and for two equal infinities.
+    if hi.is_infinite() && !lo.is_nan() {
+        return hi;
+    }
+    hi + ln_1p_unit::<false>(exp_one::<false>(lo - hi))
+}
+
+/// `ln(sum_i e^x_i)`.
+///
+/// Subtracts the maximum first, which changes nothing in exact arithmetic (pudding
+/// `logSumExp_shift`) and keeps every exponential in `[0, 1]`. For `n` entries with maximum `m`
+/// the absolute error is below `(n + 4) eps + eps |m|`.
+///
+/// The empty sum is `-inf`, entries of `-inf` add nothing, and `+inf` absorbs everything but
+/// NaN. The result is NaN if any entry is.
+#[must_use]
+pub fn log_sum_exp(xs: &[f64]) -> f64 {
+    let max = xs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    if !max.is_finite() {
+        // `f64::max` skips NaN, so look for it before the maximum is trusted.
+        return if xs.iter().any(|x| x.is_nan()) {
+            f64::NAN
+        } else {
+            max
+        };
+    }
+    max + xs.iter().map(|&x| (x - max).exp()).sum::<f64>().ln()
+}
+
+/// `ln(e^a - e^b)` for `b <= a`.
+///
+/// Uses `a + ln(1 - e^(b - a))` (pudding `log_diff_exp_identity`), through `expm1` for close
+/// arguments and `ln_1p` for distant ones. The absolute error is below `4 eps max(1, |a|)` plus
+/// what the rounding of `b - a` causes: at most `eps |b - a| / (e^(a - b) - 1)`.
+///
+/// `-inf` for `a == b`, which includes two equal infinities, and NaN for `b > a`, where the
+/// difference is negative.
+#[must_use]
+#[allow(clippy::float_cmp)] // `a == b` is the boundary of the domain.
+pub fn log_diff_exp(a: f64, b: f64) -> f64 {
+    if b < a {
+        if a == f64::INFINITY {
+            return a;
+        }
+        let d = b - a;
+        if d > -LN_2 {
+            a + (-d.exp_m1()).ln()
+        } else {
+            a + (-d.exp()).ln_1p()
+        }
+    } else if a == b {
+        f64::NEG_INFINITY
+    } else {
+        f64::NAN
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Error function and the normal distribution
+// ---------------------------------------------------------------------------
+
+/// Error function `2 / sqrt(pi) int_0^x e^(-t^2) dt`.
+///
+/// Odd, with an error below `8 eps` on the whole line. `+-1` at `+-inf`.
+#[inline]
+#[must_use]
+pub fn erf(x: f64) -> f64 {
+    erf_one::<false>(x)
+}
+
+/// Complementary error function `1 - erf(x)`, without cancellation for large `x`.
+///
+/// Error below `16 eps` down to the smallest normal result, near `x = 26.5`. The result is
+/// subnormal up to `x = 27.2` and zero beyond. `2` at `-inf`.
+#[inline]
+#[must_use]
+pub fn erfc(x: f64) -> f64 {
+    erfc_one::<false>(x)
+}
+
+/// Standard normal distribution function `Phi(x) = erfc(-x / sqrt(2)) / 2`.
+///
+/// Error below `16 eps` down to the smallest normal result, near `x = -37.5`. A rounded
+/// `x / sqrt(2)` would cost `x^2 eps` there, so the exponent is formed from `x` itself.
+#[must_use]
+pub fn normal_cdf(x: f64) -> f64 {
+    if x >= 0.0 {
+        // `Phi(x) = 1 - Phi(-x)` (pudding `normal_cdf_symmetry`).
+        return 1.0 - normal_cdf_nonpos(-x);
+    }
+    normal_cdf_nonpos(x)
+}
+
+fn normal_cdf_nonpos(x: f64) -> f64 {
+    if x < -40.0 {
+        return 0.0;
+    }
+    // e^(-x^2 / 2) erfcx(-x / sqrt(2)) / 2, with half of the exponential applied last so that a
+    // subnormal result is rounded once.
+    let (hi, lo) = split_square(-x);
+    let half = exp_one::<false>(-0.25 * hi);
+    let scaled = 0.5 * erfcx_nonneg::<false>(-x * FRAC_1_SQRT_2) * exp_one::<false>(-0.5 * lo);
+    (half * scaled) * half
+}
+
+/// `ln Phi(x)`, finite for every finite `x` with `x^2` in range, where `Phi` itself underflows.
+///
+/// Error below `16 eps` for `x <= 0` and below `(16 + x^2) eps` for `x > 0`, where the rounding of
+/// `x / sqrt(2)` shows in the small result. `-inf` at `-inf` and `0` at `+inf`.
+#[inline]
+#[must_use]
+pub fn normal_lcdf(x: f64) -> f64 {
+    normal_lcdf_one::<false>(x)
+}
+
+/// `ln(1 - Phi(x))`, which is [`normal_lcdf`] at `-x` (pudding `normal_lccdf_symmetry`).
+#[inline]
+#[must_use]
+pub fn normal_lccdf(x: f64) -> f64 {
+    normal_lcdf(-x)
+}
+
+/// Standard normal quantile: the `x` with `Phi(x) = p`.
+///
+/// Acklam's rational approximation (error `1.2e-9`) followed by one Halley step, which cubes the
+/// error. The step solves for `erf` in the centre and for `ln Phi` in the tail, so the error is
+/// below `8 eps` for every `p` in `(0, 1)`, subnormal `p` and `p` next to `1/2` included.
+/// `normal_quantile(1 - p) == -normal_quantile(p)` whenever `1 - p` is exact.
+///
+/// Outside `(0, 1)` this is the generalized inverse `inf { x : Phi(x) >= p }`: `-inf` for
+/// `p <= 0` and `+inf` for `p >= 1`. A probability that rounding pushed over an end is thus
+/// harmless. NaN stays NaN.
+#[must_use]
+pub fn normal_quantile(p: f64) -> f64 {
+    const TAIL: f64 = 0.024_25;
+    if p.is_nan() {
+        return f64::NAN;
+    }
+    if p <= 0.0 {
+        return f64::NEG_INFINITY;
+    }
+    if p >= 1.0 {
+        return f64::INFINITY;
+    }
+    if p < TAIL {
+        normal_quantile_tail(p)
+    } else if p > 1.0 - TAIL {
+        // `1 - p` is exact for `p >= 1/2`.
+        -normal_quantile_tail(1.0 - p)
+    } else {
+        normal_quantile_centre(p - 0.5)
+    }
+}
+
+/// The `x` with `Phi(x) = 1/2 + q`, for `|q| < 0.476`.
+fn normal_quantile_centre(q: f64) -> f64 {
+    const A: [f64; 6] = [
+        -3.969_683_028_665_376e1,
+        2.209_460_984_245_205e2,
+        -2.759_285_104_469_687e2,
+        1.383_577_518_672_69e2,
+        -3.066_479_806_614_716e1,
+        2.506_628_277_459_239,
+    ];
+    const B: [f64; 6] = [
+        -5.447_609_879_822_406e1,
+        1.615_858_368_580_409e2,
+        -1.556_989_798_598_866e2,
+        6.680_131_188_771_972e1,
+        -1.328_068_155_288_572e1,
+        1.0,
+    ];
+    let r = q * q;
+    let x = q * horner(&A, r) / horner(&B, r);
+    // Halley step for `erf(x / sqrt(2)) / 2 = q`, which has no cancellation near `q = 0`.
+    let residual = 0.5 * erf(x * FRAC_1_SQRT_2) - q;
+    let u = residual * (0.5 * x * x + HALF_LN_2PI).exp();
+    x - u / (1.0 + 0.5 * x * u)
+}
+
+/// The `x` with `Phi(x) = p`, for `0 < p < 0.025`.
+fn normal_quantile_tail(p: f64) -> f64 {
+    const C: [f64; 6] = [
+        -7.784_894_002_430_293e-3,
+        -3.223_964_580_411_365e-1,
+        -2.400_758_277_161_838,
+        -2.549_732_539_343_734,
+        4.374_664_141_464_968,
+        2.938_163_982_698_783,
+    ];
+    const D: [f64; 5] = [
+        7.784_695_709_041_462e-3,
+        3.224_671_290_700_398e-1,
+        2.445_134_137_142_996,
+        3.754_408_661_907_416,
+        1.0,
+    ];
+    let ln_p = p.ln();
+    let r = (-2.0 * ln_p).sqrt();
+    let x = horner(&C, r) / horner(&D, r);
+    // Halley step for `ln Phi(x) = ln p`. With the hazard `h = phi / Phi`, the derivatives of
+    // `ln Phi` are `h` and `-h (x + h)`. Unlike `Phi(x) - p`, this cannot underflow.
+    let lcdf = normal_lcdf(x);
+    let residual = lcdf - ln_p;
+    let h = (-0.5 * x * x - HALF_LN_2PI - lcdf).exp();
+    x - residual / (h + 0.5 * residual * (x + h))
+}
+
+/// Polynomial with the coefficient of the highest power first.
+#[inline]
+fn horner(coefficients: &[f64], x: f64) -> f64 {
+    coefficients.iter().fold(0.0, |acc, &c| acc * x + c)
+}
+
+// ---------------------------------------------------------------------------
+// Gamma function and its derivatives
+// ---------------------------------------------------------------------------
+
+/// Stirling correction `ln Gamma(x) - [(x - 1/2) ln x - x + ln(2 pi) / 2]` for `x >= 10`.
+fn stirling_tail(x: f64) -> f64 {
+    let r = 1.0 / x;
+    let r2 = r * r;
+    r * (1.0 / 12.0
+        + r2 * (-1.0 / 360.0
+            + r2 * (1.0 / 1260.0
+                + r2 * (-1.0 / 1680.0
+                    + r2 * (1.0 / 1188.0 + r2 * (-691.0 / 360_360.0 + r2 * (1.0 / 156.0)))))))
+}
+
+/// `ln |Gamma(x)|`.
+///
+/// The recurrence `Gamma(x + 1) = x Gamma(x)` moves the argument to `x >= 10`, where Stirling's
+/// series is accurate to rounding. Reflection serves `x < 1/2`. The absolute error is below
+/// `32 eps max(1, |ln |Gamma(x)||)` for `x > 0`. It is absolute near the zeros at `1` and `2`,
+/// so a small result has few correct digits. For `x < 0` the bound also needs a distance from
+/// the poles and grows with `|x| ln |x|`.
+///
+/// `+inf` at the poles `0, -1, -2, ...` and at `+-inf`, as in C.
+#[must_use]
+pub fn lgamma(x: f64) -> f64 {
+    if x.is_nan() {
+        return f64::NAN;
+    }
+    if x.is_infinite() || (x <= 0.0 && x.fract() == 0.0) {
+        return f64::INFINITY;
+    }
+    if x.abs() < 1e-17 {
+        // `Gamma(x) = 1 / x - gamma + O(x)`.
+        return -x.abs().ln();
+    }
+    if x < 0.5 {
+        // Gamma(x) Gamma(1 - x) = pi / sin(pi x). The reduction to |r| <= 1/2 is exact.
+        let r = x - x.round();
+        return LN_PI - (PI * r).sin().abs().ln() - lgamma(1.0 - x);
+    }
+    let mut z = x;
+    let mut product = 1.0;
+    while z < 10.0 {
+        product *= z;
+        z += 1.0;
+    }
+    // (z - 1/2) ln z - z = (z - 1/2) (ln z - 1) - 1/2 overflows only if the result does.
+    let shift = if product > 1.0 { product.ln() } else { 0.0 };
+    (z - 0.5) * (z.ln() - 1.0) + (HALF_LN_2PI - 0.5) + stirling_tail(z) - shift
+}
+
+/// `n!` for small `n`.
+fn factorial(n: u32) -> f64 {
+    (1..=n).fold(1.0, |acc, k| acc * f64::from(k))
+}
+
+/// Polygamma function `psi^(n)(x)`, the derivative of order `n + 1` of `ln Gamma`, for `x > 0`
+/// and `n <= 6`.
+///
+/// The recurrence moves the argument to `x >= 16 + n`, where the asymptotic series is accurate
+/// to rounding. The error is below `64 eps`, except that it is absolute for `n = 0` near the
+/// zero of the digamma function at `1.4616`.
+///
+/// NaN for `x <= 0` and for `n > 6`. At `+inf`: `+inf` for `n = 0`, else `0`.
+#[must_use]
+pub fn polygamma(n: u32, x: f64) -> f64 {
+    // Bernoulli numbers B_2k, k = 1..=8.
+    const B2K: [f64; 8] = [
+        1.0 / 6.0,
+        -1.0 / 30.0,
+        1.0 / 42.0,
+        -1.0 / 30.0,
+        5.0 / 66.0,
+        -691.0 / 2730.0,
+        7.0 / 6.0,
+        -3617.0 / 510.0,
+    ];
+    if x.is_nan() || x <= 0.0 || n > 6 {
+        return f64::NAN;
+    }
+    if x == f64::INFINITY {
+        return if n == 0 { f64::INFINITY } else { 0.0 };
+    }
+    let mut z = x;
+    let mut acc = 0.0;
+    let nf = factorial(n);
+    let sign_n = if n.is_multiple_of(2) { 1.0 } else { -1.0 };
+    let shift_to = 16.0 + f64::from(n);
+    while z < shift_to {
+        // psi^(n)(z) = psi^(n)(z + 1) - (-1)^n n! / z^(n + 1)
+        acc -= sign_n * nf / z.powi((n + 1).cast_signed());
+        z += 1.0;
+    }
+    let asym = if n == 0 {
+        let mut s = z.ln() - 0.5 / z;
+        let z2 = z * z;
+        let mut zp = z2;
+        for (k, b) in (1_u32..).zip(&B2K) {
+            s -= b / (2.0 * f64::from(k) * zp);
+            zp *= z2;
+        }
+        s
+    } else {
+        // (-1)^(n+1) [ (n-1)!/z^n + n!/(2 z^(n+1)) + sum_k B_2k (2k+n-1)! / ((2k)! z^(2k+n)) ]
+        let ni = n.cast_signed();
+        let mut s = factorial(n - 1) / z.powi(ni) + nf / (2.0 * z.powi(ni + 1));
+        for (k, b) in (1_u32..).zip(&B2K) {
+            let num = factorial(2 * k + n - 1);
+            let den = factorial(2 * k) * z.powi((2 * k + n).cast_signed());
+            s += b * num / den;
+        }
+        -sign_n * s
+    };
+    asym + acc
+}
+
+/// Digamma function `psi(x) = d/dx ln Gamma(x)` for `x > 0`: [`polygamma`] of order 0.
+#[must_use]
+pub fn digamma(x: f64) -> f64 {
+    polygamma(0, x)
+}
+
+// ---------------------------------------------------------------------------
+// Incomplete gamma and beta functions
+// ---------------------------------------------------------------------------
+
+/// Cap on the terms of a series or continued fraction. Near the mean they need about
+/// `10 sqrt(a)` terms.
+const MAX_TERMS: u32 = 200_000;
+
+/// The tail of the gamma distribution that its expansion yields directly, as a logarithm.
+enum GammaTail {
+    Lower(f64),
+    Upper(f64),
+}
+
+/// `ln(x^a e^-x / Gamma(a))` for `a, x > 0`.
+fn ln_gamma_kernel(a: f64, x: f64) -> f64 {
+    if a < 10.0 {
+        return a * x.ln() - x - lgamma(a);
+    }
+    // With Stirling's formula the terms of size `a ln a` cancel exactly, not in rounding.
+    let mu = (x - a) / a;
+    let deviance = if mu.abs() < 0.5 {
+        a * (mu - mu.ln_1p())
+    } else {
+        (x - a) - a * (x / a).ln()
+    };
+    0.5 * a.ln() - HALF_LN_2PI - stirling_tail(a) - deviance
+}
+
+/// Series for the lower tail if `x < a + 1`, else Lentz's continued fraction for the upper one.
+/// Needs `a > 0` and `0 < x < inf`.
+fn gamma_tail(a: f64, x: f64) -> GammaTail {
+    let ln_kernel = ln_gamma_kernel(a, x);
+    if x < a + 1.0 {
+        let mut denominator = a;
+        let mut term = 1.0 / a;
+        let mut sum = term;
+        for _ in 0..MAX_TERMS {
+            denominator += 1.0;
+            term *= x / denominator;
+            sum += term;
+            if term < sum * (0.25 * f64::EPSILON) {
+                break;
+            }
+        }
+        return GammaTail::Lower((ln_kernel + sum.ln()).min(0.0));
+    }
+    let mut b = x + 1.0 - a;
+    let mut c = f64::INFINITY;
+    let mut d = 1.0 / b;
+    let mut h = d;
+    for i in 1..MAX_TERMS {
+        let i = f64::from(i);
+        let numerator = -i * (i - a);
+        b += 2.0;
+        d = 1.0 / lentz_nonzero(numerator * d + b);
+        c = lentz_nonzero(b + numerator / c);
+        let step = d * c;
+        h *= step;
+        if (step - 1.0).abs() <= f64::EPSILON {
+            break;
+        }
+    }
+    GammaTail::Upper((ln_kernel + h.ln()).min(0.0))
+}
+
+/// Replaces a vanishing Lentz denominator by a tiny one.
+#[inline]
+fn lentz_nonzero(x: f64) -> f64 {
+    if x.abs() < 1e-300 { 1e-300 } else { x }
+}
+
+/// Regularized lower incomplete gamma function `P(a, x) = int_0^x t^(a-1) e^-t dt / Gamma(a)`:
+/// the distribution function of a `Gamma(a, 1)` variable.
+///
+/// For `a <= 1e6` the error is below `1e-13` where `P >= 1/2`, and below `1e-13 (1 + |ln P|)`
+/// in the lower tail.
+///
+/// `0` for `x <= 0`, `1` for `x = inf`. NaN unless `a` is positive and finite.
+#[must_use]
+pub fn gamma_p(a: f64, x: f64) -> f64 {
+    match ln_gamma_tails(a, x) {
+        Some(GammaTail::Lower(ln_p)) => ln_p.exp(),
+        Some(GammaTail::Upper(ln_q)) => -ln_q.exp_m1(),
+        None => f64::NAN,
+    }
+}
+
+/// Regularized upper incomplete gamma function `Q(a, x) = 1 - P(a, x)`: the survival function of
+/// a `Gamma(a, 1)` variable. The mirror image of [`gamma_p`], with the same bounds.
+#[must_use]
+pub fn gamma_q(a: f64, x: f64) -> f64 {
+    match ln_gamma_tails(a, x) {
+        Some(GammaTail::Lower(ln_p)) => -ln_p.exp_m1(),
+        Some(GammaTail::Upper(ln_q)) => ln_q.exp(),
+        None => f64::NAN,
+    }
+}
+
+/// `ln Q(a, x)`, finite where [`gamma_q`] underflows. The absolute error is below
+/// `1e-13 (1 + |ln Q|)`.
+#[must_use]
+pub fn ln_gamma_q(a: f64, x: f64) -> f64 {
+    match ln_gamma_tails(a, x) {
+        Some(GammaTail::Lower(ln_p)) => (-ln_p.exp()).ln_1p(),
+        Some(GammaTail::Upper(ln_q)) => ln_q,
+        None => f64::NAN,
+    }
+}
+
+/// [`gamma_tail`] on the whole domain; `None` where the result is NaN.
+fn ln_gamma_tails(a: f64, x: f64) -> Option<GammaTail> {
+    if !(a > 0.0 && a.is_finite()) || x.is_nan() {
+        None
+    } else if x <= 0.0 {
+        Some(GammaTail::Lower(f64::NEG_INFINITY))
+    } else if x == f64::INFINITY {
+        Some(GammaTail::Upper(f64::NEG_INFINITY))
+    } else {
+        Some(gamma_tail(a, x))
+    }
+}
+
+/// Regularized incomplete beta function `I_x(a, b)`: the distribution function of a
+/// `Beta(a, b)` variable at `x`.
+///
+/// Takes `x` and its complement `y = 1 - x`, because only the caller can form both without
+/// cancellation; a Student tail has `x = 1 / (1 + u)` and `y = u / (1 + u)`. Then
+/// `beta_inc(a, b, x, y) + beta_inc(b, a, y, x) = 1` and both sides are accurate.
+///
+/// Lentz's continued fraction (DLMF 8.17.22). For `a, b <= 1e4` the error is below `1e-10`
+/// where the result is at most `1/2`, and that is an absolute bound elsewhere.
+///
+/// `0` for `x <= 0`, `1` for `y <= 0`. NaN unless `a` and `b` are positive and finite.
+#[must_use]
+pub fn beta_inc(a: f64, b: f64, x: f64, y: f64) -> f64 {
+    if !(a > 0.0 && a.is_finite() && b > 0.0 && b.is_finite()) || x.is_nan() || y.is_nan() {
+        return f64::NAN;
+    }
+    if x <= 0.0 {
+        return 0.0;
+    }
+    if y <= 0.0 {
+        return 1.0;
+    }
+    let ln_kernel = lgamma(a + b) - lgamma(a) - lgamma(b) + a * x.ln() + b * y.ln();
+    if x < (a + 1.0) / (a + b + 2.0) {
+        (ln_kernel.exp() * beta_fraction(a, b, x) / a).min(1.0)
+    } else {
+        (1.0 - ln_kernel.exp() * beta_fraction(b, a, y) / b).max(0.0)
+    }
+}
+
+/// Continued fraction of the incomplete beta function, by Lentz's recurrence.
+fn beta_fraction(a: f64, b: f64, x: f64) -> f64 {
+    let mut c = 1.0;
+    let mut d = 1.0 / lentz_nonzero(1.0 - (a + b) * x / (a + 1.0));
+    let mut h = d;
+    for m in 1..MAX_TERMS {
+        let m = f64::from(m);
+        let k = a + 2.0 * m;
+        let mut step = 1.0;
+        for numerator in [
+            m * (b - m) * x / ((k - 1.0) * k),
+            -(a + m) * (a + b + m) * x / (k * (k + 1.0)),
+        ] {
+            d = 1.0 / lentz_nonzero(1.0 + numerator * d);
+            c = lentz_nonzero(1.0 + numerator / c);
+            step = d * c;
+            h *= step;
+        }
+        if (step - 1.0).abs() <= 2.0 * f64::EPSILON {
+            break;
+        }
+    }
+    h
+}

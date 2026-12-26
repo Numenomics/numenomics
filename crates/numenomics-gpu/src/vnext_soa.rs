@@ -38,6 +38,7 @@ use std::time::Instant;
 
 use numenomics_core::plan::ExecutionDevice;
 use numenomics_core::rng::{PhaseDomain, Philox4x32, Substream};
+use numenomics_core::special::{HALF_LN_2PI, log_sum_exp};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -69,9 +70,6 @@ const SOA_PARTICLE_CHUNK: usize = 64;
 
 /// IEEE-754 binary32 unit roundoff `2^-24`.
 pub const F32_UNIT_ROUNDOFF: f64 = 5.960_464_477_539_063e-8;
-
-/// `0.5 * ln(2 * pi)` (nearest IEEE-754 double `0x3fed67f1c864beb5`, unified with `numenomics-ir`).
-pub const HALF_LN_2PI: f64 = 0.918_938_533_204_672_8;
 
 // ============================================================================
 // 1. True Coalesced SoA Particle Buffer (`[dim, stride]`)
@@ -3769,18 +3767,6 @@ impl<T: SoaTarget> SoaTarget for TemperedTarget<'_, T> {
             },
         );
     }
-}
-
-/// Numerically stable log-sum-exp over a non-empty slice.
-#[inline]
-#[must_use]
-pub fn log_sum_exp(vals: &[f64]) -> f64 {
-    let max_v = vals.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    if !max_v.is_finite() {
-        return max_v;
-    }
-    let sum: f64 = vals.iter().map(|&v| (v - max_v).exp()).sum();
-    max_v + sum.ln()
 }
 
 /// Compute relative Conditional ESS `CESS(delta_beta) / N` for uniform-weight particles

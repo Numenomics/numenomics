@@ -13,11 +13,11 @@ mod common;
 use std::sync::Arc;
 
 use common::hardware;
+use numenomics_core::special::HALF_LN_2PI;
 use numenomics_ir::graph::{Expr, FactorGraph, FactorKind, TableSpec, UnOp};
 use numenomics_ir::schema::VarType;
 use numenomics_ir::{PlannerConfig, compile};
 use numenomics_vnext::laws::{CertifiedScope, RequestedTier};
-use numenomics_vnext::num::HALF_LN_2PI;
 use numenomics_vnext::target::FnTarget;
 use numenomics_vnext::tce::proposal::GaussianProposal;
 use numenomics_vnext::tce::{TceConfig, run_tce};

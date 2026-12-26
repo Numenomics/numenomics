@@ -33,14 +33,13 @@ use thiserror::Error;
 
 use crate::error::VNextError;
 use crate::linalg;
-use crate::num::{
-    ess_max_weight_invariant, kish_ess, lgamma, logsumexp, normalize_log_weights, variance,
-};
+use crate::num::{ess_max_weight_invariant, kish_ess, normalize_log_weights, variance};
 use crate::par::par_map;
 use crate::sampling::{self, StreamTag};
 use crate::target::Target;
 use crate::tce::proposal::{GaussianProposal, Proposal, StudentTProposal};
 use crate::tce::smc::IsRun;
+use numenomics_core::special::{lgamma, log_sum_exp};
 
 /// Structural failure of a [`PoeModel`] — as opposed to a legitimate **zero-weight region**
 /// (`pi(theta) = 0`), which [`PoeModel::log_weight`] reports as `Ok(-inf)`.
@@ -144,7 +143,7 @@ impl PoeModel {
             c += w * e.mu.iter().zip(&pm).map(|(a, b)| a * b).sum::<f64>();
         }
         let mut l = pa.clone();
-        linalg::cholesky(&mut l, d).map_err(|_| PoeError::SingularPrecision)?;
+        numenomics_ir::linalg::cholesky_f64(&mut l, d).map_err(|_| PoeError::SingularPrecision)?;
         let m = linalg::chol_solve(&l, d, &ba);
         let c_alpha = (c - m.iter().zip(&ba).map(|(a, b)| a * b).sum::<f64>()).max(0.0);
         // 1 + Q_alpha = (1 + c)(1 + delta^T P_alpha delta / (1 + c)); Sigma^{-1} = nu P / (1 + c).
@@ -272,7 +271,7 @@ pub fn poe_bridge_is(
         .collect::<Result<Vec<_>, _>>()?
         .into_iter()
         .unzip();
-    let log_z = logsumexp(&log_weights) - (n as f64).ln();
+    let log_z = log_sum_exp(&log_weights) - (n as f64).ln();
     let w: Vec<f64> = log_weights.iter().map(|l| (l - log_z).exp()).collect();
     let w_norm = normalize_log_weights(&log_weights);
     let ess = kish_ess(&w_norm);
@@ -367,7 +366,7 @@ fn fit_expert_fixed_dof(xs: &[Vec<f64>], gs: &[Vec<f64>], n: f64) -> Option<(TEx
         let (mut p, b, _) = score_ls(xs, gs, &rho);
         project_psd(&mut p, d);
         let mut l = p.clone();
-        linalg::cholesky(&mut l, d).ok()?;
+        numenomics_ir::linalg::cholesky_f64(&mut l, d).ok()?;
         let mu = linalg::chol_solve(&l, d, &b);
         let e = TExpert { mu, p, n };
         let new_rho: Vec<f64> = xs.iter().map(|x| (n + d as f64) / (n * e.a(x))).collect();

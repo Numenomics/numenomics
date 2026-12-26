@@ -6,8 +6,8 @@ use serde::{Deserialize, Serialize};
 use crate::error::{IrError, IrResult};
 use crate::graph::{FactorKind, FactorNode, SlotSource};
 use crate::scalar::Real;
-use crate::special;
 use numenomics_core::rng::Substream;
+use numenomics_core::special;
 
 /// Planner-produced marginal of a finite discrete block.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -206,7 +206,7 @@ impl Potential<f64> {
             return Self {
                 vars: Vec::new(),
                 cards: Vec::new(),
-                vals: vec![special::logsumexp(&self.vals)],
+                vals: vec![special::log_sum_exp(&self.vals)],
             };
         }
         if self.vars.len() == kept.len() + 1 {
@@ -382,7 +382,7 @@ pub fn sample_conditional(
                 j.vals[encode(&full, &j.cards)]
             })
             .collect();
-        let lse = special::logsumexp(&logits);
+        let lse = special::log_sum_exp(&logits);
         let u = rng.uniform_f64();
         let mut acc = 0.0;
         let mut pick = logits.len() - 1;
@@ -508,7 +508,7 @@ pub fn conditional_marginals(
             joint[k].marginalize_to(&[x], &spec.cards)
         };
         if total_log_z.is_finite() {
-            let lse = special::logsumexp(&log_m.vals);
+            let lse = special::log_sum_exp(&log_m.vals);
             out[x] = log_m.vals.iter().map(|&v| (v - lse).exp()).collect();
         } else {
             out[x] = vec![f64::NAN; spec.cards[x]];

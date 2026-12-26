@@ -42,7 +42,7 @@ use numenomics_core::rng::PhaseDomain;
 use numenomics_core::rng::Substream;
 use serde::{Deserialize, Serialize};
 
-use crate::num::{cess_fraction, logsumexp, norm_quantile, normalize_log_weights, van_der_corput};
+use crate::num::{cess_fraction, normalize_log_weights, van_der_corput};
 use crate::par::{par_for_each_mut, par_map};
 use crate::sampling::{self, StreamTag};
 use crate::target::Target;
@@ -51,6 +51,7 @@ use crate::tce::hmc::{
     hmc_transition_with,
 };
 use crate::tce::proposal::Proposal;
+use numenomics_core::special::{log_sum_exp, normal_quantile};
 
 /// Frozen per-stage parameters.
 #[derive(Clone, Debug, PartialEq)]
@@ -839,7 +840,7 @@ fn lag1_autocorrelation(lanes: &[Lane], stats: &Lag1Ref) -> f64 {
 /// capped at the quarter period, like the inter-rung update.
 fn beskos_rescaled_eps(eps: f64, acc_sum: f64, lanes: usize) -> f64 {
     let a = (acc_sum + 0.5) / (lanes as f64 + 1.0);
-    let ratio = norm_quantile(0.5 * HMC_OPTIMAL_ACCEPT) / norm_quantile(0.5 * a);
+    let ratio = normal_quantile(0.5 * HMC_OPTIMAL_ACCEPT) / normal_quantile(0.5 * a);
     (eps * ratio.sqrt()).clamp(f64::MIN_POSITIVE, QUARTER_PERIOD)
 }
 
@@ -1195,7 +1196,7 @@ fn smc_pass_with(
             })
             .collect();
         let cess = cess_fraction(&w_prev, &dl);
-        let log_inc = logsumexp(&dl) - (n as f64).ln();
+        let log_inc = log_sum_exp(&dl) - (n as f64).ln();
         log_z += log_inc;
         let w = normalize_log_weights(&dl);
         // Chart-stratified systematic resampling of M ancestors.
@@ -1413,7 +1414,7 @@ pub fn depth1_is_in(
         (x, if lw.is_nan() { f64::NEG_INFINITY } else { lw })
     });
     let (draws, log_weights): (Vec<_>, Vec<_>) = rows.into_iter().unzip();
-    let log_z = logsumexp(&log_weights) - (n as f64).ln();
+    let log_z = log_sum_exp(&log_weights) - (n as f64).ln();
     let w: Vec<f64> = log_weights.iter().map(|l| (l - log_z).exp()).collect();
     let var = crate::num::variance(&w);
     let log_z_se = (var / n as f64).sqrt();
@@ -1435,10 +1436,11 @@ mod tests {
         PassOptions, Point, SmcSettings, basin_labels, chart_stratified_resample, smc_pass_with,
         stratified_order,
     };
-    use crate::num::{HALF_LN_2PI, logsumexp, mean, variance};
+    use crate::num::{mean, variance};
     use crate::sampling::{self, StreamTag};
     use crate::target::{FnTarget, Target};
     use crate::tce::proposal::{GaussianProposal, MixtureProposal, Proposal};
+    use numenomics_core::special::{HALF_LN_2PI, log_sum_exp};
 
     const NO_STRATIFY: PassOptions = PassOptions {
         stratify: false,
@@ -1461,7 +1463,7 @@ mod tests {
                     w.ln() - 0.5 * q - 2.0 * s.ln() - 2.0 * HALF_LN_2PI
                 })
                 .collect();
-            let lse = logsumexp(&terms);
+            let lse = log_sum_exp(&terms);
             if let Some(g) = grad {
                 g.fill(0.0);
                 for (((m, s), _), t) in mus.iter().zip(&sds).zip(&ws).zip(&terms) {

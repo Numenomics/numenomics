@@ -15,37 +15,7 @@ use crate::oracle::{
     HvpEvaluator, Jet4, LocalOracle, OracleDescriptor, OracleError, OracleKind, SyncOracle,
     TaylorJet4Evaluator,
 };
-
-const HALF_LN_2PI: f64 = 0.918_938_533_204_672_7;
-
-/// Lanczos approximation to `ln(Gamma(z))` for `z > 0` (accurate to ~1e-15).
-#[must_use]
-#[allow(clippy::excessive_precision)]
-pub fn lgamma_pos(z: f64) -> f64 {
-    const COEFFS: [f64; 9] = [
-        0.999_999_999_999_809_93,
-        676.520_368_121_885_1,
-        -1_259.139_216_722_402_8,
-        771.323_428_777_653_13,
-        -176.615_029_162_140_59,
-        12.507_343_278_686_905,
-        -0.138_571_095_265_720_12,
-        9.984_369_578_019_571_6e-6,
-        1.505_632_735_149_311_6e-7,
-    ];
-    if z < 0.5 {
-        return PI.ln() - (PI * z).sin().ln() - lgamma_pos(1.0 - z);
-    }
-    let z = z - 1.0;
-    let mut x = COEFFS[0];
-    for (i, &c) in COEFFS.iter().enumerate().skip(1) {
-        #[allow(clippy::cast_precision_loss)]
-        let denom = z + (i as f64);
-        x += c / denom;
-    }
-    let t = z + 7.5;
-    HALF_LN_2PI + (z + 0.5) * t.ln() - t + x.ln()
-}
+use crate::special::{HALF_LN_2PI, lgamma};
 
 fn check_dim(expected: usize, actual: usize) -> Result<(), OracleError> {
     if expected == actual {
@@ -473,8 +443,7 @@ pub struct StudentTEvaluator {
 
 impl StudentTEvaluator {
     fn new(dim: usize, df: f64) -> Self {
-        let log_const_1d =
-            lgamma_pos(f64::midpoint(df, 1.0)) - lgamma_pos(0.5 * df) - 0.5 * (df * PI).ln();
+        let log_const_1d = lgamma(f64::midpoint(df, 1.0)) - lgamma(0.5 * df) - 0.5 * (df * PI).ln();
         Self {
             dim,
             df,

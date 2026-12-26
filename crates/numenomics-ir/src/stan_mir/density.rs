@@ -186,12 +186,11 @@ impl Exec {
             ("cholesky_decompose", [a]) => {
                 let (n, lower) = symmetric(a, name)?;
                 if is_const(a) {
-                    let a_consts: Vec<f64> = lower
+                    let mut out: Vec<f64> = lower
                         .iter()
                         .map(|e| e.as_const().unwrap_or(f64::NAN))
                         .collect();
-                    let mut out = vec![0.0; packed(n, 0)];
-                    if !crate::array_map::cholesky(n, &a_consts, &mut out) {
+                    if numenomics_core::simd::cholesky_packed_in_place(&mut out, n).is_err() {
                         out.fill(f64::NAN);
                     }
                     return Ok(matrix(n, |i, j| {
@@ -547,7 +546,7 @@ impl Exec {
             if yr < 0.0 || yr.fract().abs() > 0.0 {
                 return Err(IrError::Data(format!("poisson_log_glm count {yr}")));
             }
-            let c = Expr::c(-crate::special::lgamma(yr + 1.0));
+            let c = Expr::c(-numenomics_core::special::lgamma(yr + 1.0));
             let term = if yr > 0.0 {
                 Expr::c(yr) * eta.clone() - eta.exp() + c
             } else {
@@ -646,7 +645,7 @@ impl Exec {
         let n_f = n as f64;
         let lp = Expr::c(-0.5) * quad
             - Expr::c(r_f) * log_det
-            - Expr::c(r_f * n_f * crate::special::HALF_LN_2PI);
+            - Expr::c(r_f * n_f * numenomics_core::special::HALF_LN_2PI);
         self.builder()?.bind(&lp).map_err(unsupported)
     }
 

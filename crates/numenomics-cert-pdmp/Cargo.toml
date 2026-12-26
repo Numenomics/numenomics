@@ -18,7 +18,6 @@ parallel = ["dep:rayon", "numenomics-algo/parallel"]
 faer.workspace = true
 numenomics-algo = { path = "../numenomics-algo", default-features = false }
 numenomics-core = { path = "../numenomics-core" }
-numenomics-ir = { path = "../numenomics-ir", default-features = false }
 rayon = { workspace = true, optional = true }
 serde.workspace = true
 thiserror.workspace = true

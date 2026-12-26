@@ -44,10 +44,10 @@ mod ode;
 pub mod oracle;
 pub mod planner;
 mod program;
+pub mod quadrature;
 pub mod scalar;
 pub mod schema;
 mod sparse_rows;
-pub mod special;
 pub mod stan_mir;
 pub mod wiener;
 

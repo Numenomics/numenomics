@@ -20,6 +20,7 @@ use core::f64::consts::PI;
 
 use numenomics_core::plan::ExecutionDevice;
 use numenomics_core::rng::{PhaseDomain, Substream};
+use numenomics_core::special::{HALF_LN_2PI, lgamma, log_sum_exp, softplus};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -31,7 +32,6 @@ use crate::device::{
 /// `[N(0, I), t_7(1.15), t_3(1.50), t_1^ell(2.00), t_1^prod(2.00)]`.
 pub const DEFENSIVE_MIX_WEIGHTS: [f64; 5] = [0.50, 0.25, 0.15, 0.05, 0.05];
 
-const HALF_LN_2PI: f64 = crate::vnext_soa::HALF_LN_2PI;
 const ELLIPTICAL_T_SPECS: [(usize, f64, f64); 3] = [(1, 7.0, 1.15), (2, 3.0, 1.50), (3, 1.0, 2.00)];
 const PROD_CAUCHY_SCALE: f64 = 2.0;
 
@@ -470,10 +470,8 @@ impl DefensiveProposal {
         comp_log_norms[0] = -d_f * HALF_LN_2PI;
         for &(idx, nu, s) in &ELLIPTICAL_T_SPECS {
             let half_nu_d = f64::midpoint(nu, d_f);
-            comp_log_norms[idx] = lgamma_pos(half_nu_d)
-                - lgamma_pos(0.5 * nu)
-                - 0.5 * d_f * (nu * PI).ln()
-                - d_f * s.ln();
+            comp_log_norms[idx] =
+                lgamma(half_nu_d) - lgamma(0.5 * nu) - 0.5 * d_f * (nu * PI).ln() - d_f * s.ln();
         }
 
         Ok(Self {
@@ -593,60 +591,6 @@ pub struct VulkanCascadeBatchResult {
 // ============================================================================
 // Pure FP64 Math Helpers & CPU Reference Implementation
 // ============================================================================
-
-/// Lanczos approximation to `ln Gamma(x)` for `x > 0` (accurate to ~15 digits).
-#[must_use]
-fn lgamma_pos(x: f64) -> f64 {
-    const G: f64 = 7.0;
-    const COEFFS: [f64; 9] = [
-        0.999_999_999_999_809_9,
-        676.520_368_121_885_1,
-        -1_259.139_216_722_402_8,
-        771.323_428_777_653_1,
-        -176.615_029_162_140_6,
-        12.507_343_278_686_905,
-        -0.138_571_095_265_720_12,
-        9.984_369_578_019_572e-6,
-        1.505_632_735_149_311_6e-7,
-    ];
-    let z = x - 1.0;
-    let mut sum = COEFFS[0];
-    for (i, &c) in COEFFS.iter().enumerate().skip(1) {
-        #[allow(clippy::cast_precision_loss)]
-        {
-            sum += c / (z + i as f64);
-        }
-    }
-    let t = z + G + 0.5;
-    0.5 * (2.0 * PI).ln() + (z + 0.5) * t.ln() - t + sum.ln()
-}
-
-/// Numerically stable `log(sum_i exp(xs[i]))`.
-#[must_use]
-fn log_sum_exp(xs: &[f64]) -> f64 {
-    let mut max_v = f64::NEG_INFINITY;
-    for &x in xs {
-        if x > max_v {
-            max_v = x;
-        }
-    }
-    if !max_v.is_finite() {
-        return max_v;
-    }
-    let sum: f64 = xs.iter().map(|&x| (x - max_v).exp()).sum();
-    max_v + sum.ln()
-}
-
-/// Numerically stable `log(1 + exp(x))`.
-#[inline]
-#[must_use]
-fn softplus(x: f64) -> f64 {
-    if x > 0.0 {
-        x + (-x).exp().ln_1p()
-    } else {
-        x.exp().ln_1p()
-    }
-}
 
 /// Deterministic `chi^2(df)` variate for integer `df in {1, 3, 7}` via squared standard normals.
 #[inline]

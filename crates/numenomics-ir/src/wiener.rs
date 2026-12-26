@@ -27,8 +27,9 @@ use core::f64::consts::PI;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{IrError, IrResult};
+use crate::quadrature;
 use crate::scalar::{BivariateDerivs, Real};
-use crate::special::{self, HALF_LN_2PI};
+use numenomics_core::special::{self, HALF_LN_2PI};
 
 /// Which absorbing boundary a response hit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -720,7 +721,7 @@ pub fn eval_wiener_log_drift_cached(
     let (_, dd) = dphi(u);
     let s = if dd < 0.0 { (-1.0 / dd).sqrt() } else { tau1 };
     let peak = phi_var(u);
-    let integral = special::integrate_peak(|x| (phi_var(x) - peak).exp(), u, s, 1e-15);
+    let integral = quadrature::integrate_peak(|x| (phi_var(x) - peak).exp(), u, s, 1e-15);
     const_shift + (peak + integral.ln())
 }
 
@@ -751,7 +752,7 @@ mod tests {
     fn density_integrates_to_hitting_probability() {
         // P(lower hit) for zero drift = 1 - w; check \int_0^inf g(u|w) du.
         let w = 0.3;
-        let total = special::integrate_adaptive(
+        let total = quadrature::integrate_adaptive(
             |u| {
                 if u <= 0.0 {
                     0.0
