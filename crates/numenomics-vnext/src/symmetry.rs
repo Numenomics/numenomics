@@ -450,6 +450,29 @@ impl SymmetryGroup {
         Ok(())
     }
 
+    /// Apply a pre-validated `(signs, perm)` signed permutation to `theta`.
+    fn apply_slices(
+        &self,
+        theta: &[f64],
+        signs: &[i8],
+        perm: &[usize],
+    ) -> Result<Vec<f64>, SymmetryError> {
+        self.check_point(theta)?;
+        let b = self.block_dim;
+        let mut out = vec![0.0; self.dim];
+        for i in 0..self.n_blocks {
+            let s = f64::from(signs[i]);
+            let src = perm[i] * b;
+            out[i * b..(i + 1) * b]
+                .iter_mut()
+                .zip(&theta[src..src + b])
+                .for_each(|(o, &x)| *o = s * x);
+        }
+        let covered = self.n_blocks * b;
+        out[covered..].copy_from_slice(&theta[covered..]);
+        Ok(out)
+    }
+
     /// Apply `g` to `theta`: signed block permutation, remainder fixed.
     /// `|det J| = 1` exactly (signs and shuffling are exact in floating point).
     ///
@@ -459,19 +482,33 @@ impl SymmetryGroup {
     pub fn apply(&self, theta: &[f64], g: &GroupElement) -> Result<Vec<f64>, SymmetryError> {
         self.check_point(theta)?;
         self.check_element(g)?;
-        let b = self.block_dim;
-        let mut out = vec![0.0; self.dim];
-        for i in 0..self.n_blocks {
-            let s = f64::from(g.signs[i]);
-            let src = g.perm[i] * b;
-            out[i * b..(i + 1) * b]
-                .iter_mut()
-                .zip(&theta[src..src + b])
-                .for_each(|(o, &x)| *o = s * x);
+        self.apply_slices(theta, &g.signs, &g.perm)
+    }
+
+    /// Fill caller-provided `signs` and `perm` buffers (each of length `n_blocks`)
+    /// with a uniform random group element from `rng` (zero heap allocation).
+    fn random_element_into(&self, rng: &mut Substream, signs: &mut [i8], perm: &mut [usize]) {
+        let h = self.n_blocks;
+        if self.allows_signs() {
+            for s in signs.iter_mut() {
+                *s = if rng.uniform_f64_half_open() < 0.5 {
+                    -1
+                } else {
+                    1
+                };
+            }
+        } else {
+            signs.fill(1);
         }
-        let covered = self.n_blocks * b;
-        out[covered..].copy_from_slice(&theta[covered..]);
-        Ok(out)
+        for (i, slot) in perm.iter_mut().enumerate() {
+            *slot = i;
+        }
+        if self.allows_permutation() {
+            for i in (1..h).rev() {
+                let j = bounded_uniform(rng, (i + 1) as u64) as usize;
+                perm.swap(i, j);
+            }
+        }
     }
 
     /// Uniform random group element from `rng` (Fisher–Yates over blocks
@@ -591,6 +628,116 @@ impl SymmetryGroup {
         ))
     }
 
+    /// Zero-allocation fast canonicality test: returns `true` iff `theta` has valid
+    /// length, no NaN coordinates, satisfies the block sign gauge (if signs are allowed),
+    /// and has lexicographically nondecreasing blocks (if permutations are allowed).
+    /// Whenever this returns `true`, `canonicalize(theta)` is guaranteed to be the
+    /// identity (by idempotence of `canonicalize`).
+    fn is_canonical_fast(&self, theta: &[f64]) -> bool {
+        if theta.len() != self.dim || theta.iter().any(|x| x.is_nan()) {
+            return false;
+        }
+        let b = self.block_dim;
+        let h = self.n_blocks;
+        if self.allows_signs() {
+            for blk in 0..h {
+                let src = &theta[blk * b..(blk + 1) * b];
+                if src.iter().find(|&&x| x != 0.0).is_some_and(|&x| x < 0.0) {
+                    return false;
+                }
+            }
+        }
+        if self.allows_permutation() {
+            for blk in 0..h.saturating_sub(1) {
+                let a = &theta[blk * b..(blk + 1) * b];
+                let c = &theta[(blk + 1) * b..(blk + 2) * b];
+                if compare_blocks_signed(a, 1.0, c, 1.0) == core::cmp::Ordering::Greater {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Single-pass canonicality check that also validates length and rejects NaN.
+    fn check_canonical_fast(&self, theta: &[f64]) -> Result<bool, SymmetryError> {
+        self.check_point(theta)?;
+        let b = self.block_dim;
+        let h = self.n_blocks;
+        if self.allows_signs() {
+            for blk in 0..h {
+                let src = &theta[blk * b..(blk + 1) * b];
+                if src.iter().find(|&&x| x != 0.0).is_some_and(|&x| x < 0.0) {
+                    return Ok(false);
+                }
+            }
+        }
+        if self.allows_permutation() {
+            for blk in 0..h.saturating_sub(1) {
+                let a = &theta[blk * b..(blk + 1) * b];
+                let c = &theta[(blk + 1) * b..(blk + 2) * b];
+                if compare_blocks_signed(a, 1.0, c, 1.0) == core::cmp::Ordering::Greater {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    /// In-place reflection of `(q, p)` into the canonical chamber `F` using caller-provided
+    /// scratch buffers (zero heap allocations). Returns immediately without touching scratch
+    /// buffers when `q` is already canonical.
+    fn reflect_in_place(
+        &self,
+        q: &mut [f64],
+        p: &mut [f64],
+        q_buf: &mut [f64],
+        p_buf: &mut [f64],
+        signs: &mut [i8],
+        order: &mut [usize],
+    ) -> Result<(), SymmetryError> {
+        if self.check_canonical_fast(q)? {
+            return Ok(());
+        }
+        let b = self.block_dim;
+        let h = self.n_blocks;
+        for blk in 0..h {
+            let src = &q[blk * b..(blk + 1) * b];
+            let first_nonzero = src.iter().find(|&&x| x != 0.0);
+            signs[blk] = if self.allows_signs() && first_nonzero.is_some_and(|&x| x < 0.0) {
+                -1
+            } else {
+                1
+            };
+        }
+        for (i, slot) in order.iter_mut().enumerate() {
+            *slot = i;
+        }
+        if self.allows_permutation() {
+            order.sort_by(|&a, &c| {
+                compare_blocks_signed(
+                    &q[a * b..(a + 1) * b],
+                    f64::from(signs[a]),
+                    &q[c * b..(c + 1) * b],
+                    f64::from(signs[c]),
+                )
+            });
+        }
+        for (i, &src_blk) in order.iter().enumerate() {
+            let s = f64::from(signs[src_blk]);
+            let src = src_blk * b;
+            let dst = i * b;
+            for j in 0..b {
+                q_buf[dst + j] = s * q[src + j];
+                p_buf[dst + j] = s * p[src + j];
+            }
+        }
+        let covered = h * b;
+        q[..covered].copy_from_slice(&q_buf[..covered]);
+        p[..covered].copy_from_slice(&p_buf[..covered]);
+        Ok(())
+    }
+
     /// Whether `theta` already lies in the canonical chamber `F`.
     ///
     /// # Errors
@@ -598,8 +745,7 @@ impl SymmetryGroup {
     /// Returns an error on invalid dimensions, layout, or non-finite inputs (see the error type).
     pub fn is_canonical(&self, theta: &[f64]) -> Result<bool, SymmetryError> {
         self.check_point(theta)?;
-        let (canon, g) = self.canonicalize(theta)?;
-        Ok(g.is_identity() && canon == theta.to_vec())
+        Ok(self.is_canonical_fast(theta))
     }
 
     /// Runtime invariance audit: checks `|log pi(g.theta) - log pi(theta)|`
@@ -820,6 +966,9 @@ impl SymmetryGroup {
     /// every draw from `F`. The output is distributed exactly as `pi` on the
     /// full space whenever the input is distributed as `|G| * pi` on `F`.
     ///
+    /// Uses [`crate::par::par_map`] with per-draw Philox substreams, preserving
+    /// bit-exact parity with serial evaluation.
+    ///
     /// # Errors
     ///
     /// Returns an error on invalid dimensions, layout, or non-finite inputs (see the error type).
@@ -828,17 +977,38 @@ impl SymmetryGroup {
         draws_in_f: &[Vec<f64>],
         seed: u64,
     ) -> Result<Vec<Vec<f64>>, SymmetryError> {
-        let mut out = Vec::with_capacity(draws_in_f.len());
-        for (i, x) in draws_in_f.iter().enumerate() {
-            let mut rng = stream(
-                seed,
-                PhaseDomain::Production,
-                i as u64,
-                StreamTag::Kernel,
-                0,
-            );
-            let g = self.random_element(&mut rng);
-            out.push(self.apply(x, &g)?);
+        const CHUNK: usize = 128;
+        let n = draws_in_f.len();
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        let n_chunks = n.div_ceil(CHUNK);
+        let chunks: Result<Vec<Vec<Vec<f64>>>, SymmetryError> =
+            crate::par::par_map(n_chunks, |c| {
+                let start = c * CHUNK;
+                let end = (start + CHUNK).min(n);
+                let mut signs = vec![1i8; self.n_blocks];
+                let mut perm = vec![0usize; self.n_blocks];
+                let mut local = Vec::with_capacity(end - start);
+                for i in start..end {
+                    let mut rng = stream(
+                        seed,
+                        PhaseDomain::Production,
+                        i as u64,
+                        StreamTag::Kernel,
+                        0,
+                    );
+                    self.random_element_into(&mut rng, &mut signs, &mut perm);
+                    local.push(self.apply_slices(&draws_in_f[i], &signs, &perm)?);
+                }
+                Ok(local)
+            })
+            .into_iter()
+            .collect();
+        let chunks = chunks?;
+        let mut out = Vec::with_capacity(n);
+        for chunk in chunks {
+            out.extend(chunk);
         }
         Ok(out)
     }
@@ -978,42 +1148,29 @@ impl Target for FundamentalDomainTarget<'_> {
     }
 
     fn log_density(&self, x: &[f64]) -> f64 {
-        if x.len() != self.dim() {
+        if !self.group.is_canonical_fast(x) {
             return f64::NEG_INFINITY;
         }
-        match self.group.canonicalize(x) {
-            // Strictly inside `F` (canonicalize is the identity there):
-            // `|G| * pi(x)`, integrating to 1 over `F`. Outside `F`: zero.
-            Ok((canon, _)) if canon == x => {
-                let v = self.inner.log_density(x);
-                if v.is_finite() {
-                    v + self.group.log_order()
-                } else {
-                    v
-                }
-            }
-            _ => f64::NEG_INFINITY,
+        let v = self.inner.log_density(x);
+        if v.is_finite() {
+            v + self.group.log_order()
+        } else {
+            v
         }
     }
 
     fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
-        if x.len() != self.dim() || grad.len() != x.len() {
+        if grad.len() != self.dim() || !self.group.is_canonical_fast(x) {
+            if grad.len() == self.dim() {
+                grad.fill(0.0);
+            }
             return f64::NEG_INFINITY;
         }
-        match self.group.canonicalize(x) {
-            Ok((canon, _)) if canon == x => {
-                let v = self.inner.log_density_grad(x, grad);
-                if v.is_finite() {
-                    v + self.group.log_order()
-                } else {
-                    v
-                }
-            }
-            // Outside `F` there is no chamber density to differentiate.
-            _ => {
-                grad.fill(0.0);
-                f64::NEG_INFINITY
-            }
+        let v = self.inner.log_density_grad(x, grad);
+        if v.is_finite() {
+            v + self.group.log_order()
+        } else {
+            v
         }
     }
 
@@ -1074,6 +1231,14 @@ impl Target for FoldedDomainTarget<'_> {
         if x.len() != self.dim() {
             return f64::NEG_INFINITY;
         }
+        if self.group.is_canonical_fast(x) {
+            let v = self.inner.log_density(x);
+            return if v.is_finite() {
+                v + self.group.log_order()
+            } else {
+                v
+            };
+        }
         match self.group.canonicalize(x) {
             Ok((canon, _)) => {
                 let v = self.inner.log_density(&canon);
@@ -1090,6 +1255,14 @@ impl Target for FoldedDomainTarget<'_> {
     fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
         if x.len() != self.dim() || grad.len() != x.len() {
             return f64::NEG_INFINITY;
+        }
+        if self.group.is_canonical_fast(x) {
+            let v = self.inner.log_density_grad(x, grad);
+            return if v.is_finite() {
+                v + self.group.log_order()
+            } else {
+                v
+            };
         }
         let Ok((canon, g)) = self.group.canonicalize(x) else {
             grad.fill(0.0);
@@ -1227,7 +1400,8 @@ pub fn reflected_leapfrog_step_metric(
         .map(|((&qi, &ph), &m)| qi + eps * m * ph)
         .collect();
     let (q_new, mut p_new, _) = group.reflect_position_momentum(&q_drift, &p_half)?;
-    let lp2 = folded.log_density_grad(&q_new, &mut grad);
+    // `q_new` is already canonical after reflection, so skip redundant canonicalization.
+    let lp2 = target.log_density_grad(&q_new, &mut grad);
     if !lp2.is_finite() {
         return Err(SymmetryError::Layout(
             "non-finite folded log-density gradient",
@@ -1239,6 +1413,161 @@ pub fn reflected_leapfrog_step_metric(
     // The second kick preserves the chamber (gradient of an invariant
     // folded potential at a chamber point needs no further reflection).
     Ok((q_new, p_new))
+}
+
+/// Internal fused reflected-leapfrog trajectory for an already-validated `G`-invariant
+/// diagonal inverse mass. Carries `(lp, grad)` across steps (`n_steps + 1` evaluations
+/// instead of `2 * n_steps + 1`), merges interior half-kicks into full kicks, skips
+/// redundant `canonicalize` calls on already-canonical states, and eliminates the
+/// redundant final `log_density` call.
+enum FusedTrajectoryOutcome {
+    Ok { q: Vec<f64>, p: Vec<f64>, lp: f64 },
+    BudgetExhausted,
+    NonFinite,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn reflected_leapfrog_trajectory_invariant(
+    group: &SymmetryGroup,
+    target: &dyn Target,
+    q0: &[f64],
+    p0: &[f64],
+    eps: f64,
+    inv_mass: &[f64],
+    n_steps: usize,
+    is_exhausted: impl Fn() -> bool,
+) -> Result<FusedTrajectoryOutcome, SymmetryError> {
+    let d = group.dim();
+    let log_order = group.log_order();
+    let folded = FoldedDomainTarget::new(target, group);
+    if n_steps == 0 {
+        if is_exhausted() {
+            return Ok(FusedTrajectoryOutcome::BudgetExhausted);
+        }
+        let lp = folded.log_density(q0);
+        if !lp.is_finite() {
+            return Ok(if is_exhausted() {
+                FusedTrajectoryOutcome::BudgetExhausted
+            } else {
+                FusedTrajectoryOutcome::NonFinite
+            });
+        }
+        return Ok(FusedTrajectoryOutcome::Ok {
+            q: q0.to_vec(),
+            p: p0.to_vec(),
+            lp,
+        });
+    }
+
+    let mut q = q0.to_vec();
+    let mut p = p0.to_vec();
+    let mut grad = vec![0.0; d];
+    let mut q_buf = vec![0.0; d];
+    let mut p_buf = vec![0.0; d];
+    let mut signs = vec![1i8; group.n_blocks()];
+    let mut order: Vec<usize> = (0..group.n_blocks()).collect();
+
+    // Initial gradient evaluation at q0 (eval #1 of `n_steps + 1`).
+    if is_exhausted() {
+        return Ok(FusedTrajectoryOutcome::BudgetExhausted);
+    }
+    let lp0 = folded.log_density_grad(&q, &mut grad);
+    if !lp0.is_finite() {
+        return Ok(if is_exhausted() {
+            FusedTrajectoryOutcome::BudgetExhausted
+        } else {
+            FusedTrajectoryOutcome::NonFinite
+        });
+    }
+
+    let half_eps = 0.5 * eps;
+    for (pi, &gi) in p.iter_mut().zip(&grad) {
+        *pi += half_eps * gi;
+    }
+
+    let mut lp = lp0;
+    for step in 0..n_steps {
+        if is_exhausted() {
+            return Ok(FusedTrajectoryOutcome::BudgetExhausted);
+        }
+        for ((qi, &pi), &m) in q.iter_mut().zip(&p).zip(inv_mass) {
+            *qi += eps * m * pi;
+        }
+        group.reflect_in_place(
+            &mut q, &mut p, &mut q_buf, &mut p_buf, &mut signs, &mut order,
+        )?;
+        // `q` is guaranteed canonical after `reflect_in_place`, so evaluate `target`
+        // directly without redundant canonicalization or gradient-buffer copy.
+        let v = target.log_density_grad(&q, &mut grad);
+        if !v.is_finite() {
+            return Ok(if is_exhausted() {
+                FusedTrajectoryOutcome::BudgetExhausted
+            } else {
+                FusedTrajectoryOutcome::NonFinite
+            });
+        }
+        lp = v + log_order;
+        let kick_eps = if step + 1 < n_steps { eps } else { half_eps };
+        for (pi, &gi) in p.iter_mut().zip(&grad) {
+            *pi += kick_eps * gi;
+        }
+    }
+
+    Ok(FusedTrajectoryOutcome::Ok { q, p, lp })
+}
+
+/// Fused `n_steps` reflected-leapfrog trajectory with a diagonal inverse mass:
+/// carries `(lp, grad)` across steps to perform exactly `n_steps + 1` target
+/// evaluations (for `n_steps >= 1`) instead of `2 * n_steps + 1`, hoists
+/// `invariant_inv_mass` out of the step loop, skips redundant `canonicalize` on
+/// already-canonical points, and returns the terminal folded log-density `lp`
+/// directly without an extra `log_density` evaluation.
+///
+/// # Errors
+///
+/// Returns an error on invalid dimensions, non-positive/non-finite `eps` or
+/// `inv_mass`, NaN coordinates, or non-finite folded log-density gradient.
+pub fn reflected_leapfrog_trajectory_metric(
+    group: &SymmetryGroup,
+    target: &dyn Target,
+    q: &[f64],
+    p: &[f64],
+    eps: f64,
+    inv_mass: &[f64],
+    n_steps: usize,
+) -> Result<(Vec<f64>, Vec<f64>, f64), SymmetryError> {
+    if q.len() != group.dim() || p.len() != group.dim() || inv_mass.len() != group.dim() {
+        return Err(SymmetryError::Dimension {
+            expected: group.dim(),
+            actual: q.len().min(p.len()).min(inv_mass.len()),
+        });
+    }
+    if inv_mass.iter().any(|&m| !(m > 0.0) || !m.is_finite()) {
+        return Err(SymmetryError::Layout(
+            "inverse mass must be positive and finite",
+        ));
+    }
+    if !(eps > 0.0) || !eps.is_finite() {
+        return Err(SymmetryError::Layout(
+            "step size must be positive and finite",
+        ));
+    }
+    let inv_mass_owned = group.invariant_inv_mass(inv_mass)?;
+    match reflected_leapfrog_trajectory_invariant(
+        group,
+        target,
+        q,
+        p,
+        eps,
+        &inv_mass_owned,
+        n_steps,
+        || false,
+    )? {
+        FusedTrajectoryOutcome::Ok { q, p, lp } => Ok((q, p, lp)),
+        FusedTrajectoryOutcome::BudgetExhausted | FusedTrajectoryOutcome::NonFinite => Err(
+            SymmetryError::Layout("non-finite folded log-density gradient"),
+        ),
+    }
 }
 
 /// Driver metric for [`run_fundamental_domain_hmc`]: a strictly
@@ -1297,15 +1626,27 @@ impl DriverMetric {
             .sum::<f64>()
     }
 
-    fn step(
+    fn trajectory(
         &self,
         group: &SymmetryGroup,
-        target: &dyn Target,
+        target: &SharedBudgetTarget<'_>,
         q: &[f64],
         p: &[f64],
         eps: f64,
-    ) -> Result<(Vec<f64>, Vec<f64>), SymmetryError> {
-        reflected_leapfrog_step_metric(group, target, q, p, eps, &self.inv_mass)
+        n_steps: usize,
+    ) -> Result<FusedTrajectoryOutcome, SymmetryError> {
+        // `self.inv_mass` is already projected onto the `G`-invariant diagonal metrics
+        // at construction time, so no per-step `invariant_inv_mass` projection is needed.
+        reflected_leapfrog_trajectory_invariant(
+            group,
+            target,
+            q,
+            p,
+            eps,
+            &self.inv_mass,
+            n_steps,
+            || target.exhausted(),
+        )
     }
 }
 
@@ -1826,7 +2167,6 @@ impl ReflectedChain {
     fn transition(
         &mut self,
         inner: &SharedBudgetTarget<'_>,
-        folded: &FoldedDomainTarget<'_>,
         group: &SymmetryGroup,
         metric: &DriverMetric,
         warmup: bool,
@@ -1840,34 +2180,17 @@ impl ReflectedChain {
         // Jittered trajectory length uniform on (0, pi) (class T law).
         let traj = core::f64::consts::PI * self.rng.uniform_f64_half_open();
         let n_steps = ((traj / self.eps).round() as usize).max(1);
-        let (mut q, mut p) = (self.x.clone(), p0);
-        let mut ok = true;
-        let mut exhausted = false;
-        for _ in 0..n_steps {
-            if inner.exhausted() {
-                exhausted = true;
-                break;
+        let (q, p, lp_prop) = match metric.trajectory(group, inner, &self.x, &p0, self.eps, n_steps)
+        {
+            Ok(FusedTrajectoryOutcome::Ok { q, p, lp }) => (q, p, lp),
+            Ok(FusedTrajectoryOutcome::BudgetExhausted) => return (false, true),
+            Ok(FusedTrajectoryOutcome::NonFinite) | Err(_) => {
+                if inner.exhausted() {
+                    return (false, true);
+                }
+                (Vec::new(), Vec::new(), f64::NEG_INFINITY)
             }
-            if let Ok((q2, p2)) = metric.step(group, inner, &q, &p, self.eps) {
-                q = q2;
-                p = p2;
-            } else {
-                ok = false;
-                exhausted = inner.exhausted();
-                break;
-            }
-        }
-        if exhausted {
-            return (false, true);
-        }
-        let lp_prop = if ok {
-            folded.log_density(&q)
-        } else {
-            f64::NEG_INFINITY
         };
-        if inner.exhausted() && !lp_prop.is_finite() {
-            return (false, true);
-        }
         let dh = if lp_prop.is_finite() {
             -lp_prop + metric.kinetic(&p, d) - h0
         } else {
@@ -1895,7 +2218,6 @@ impl ReflectedChain {
     fn run_batch(
         &mut self,
         inner: &SharedBudgetTarget<'_>,
-        folded: &FoldedDomainTarget<'_>,
         group: &SymmetryGroup,
         metric: &DriverMetric,
         n_warmup: usize,
@@ -1904,7 +2226,7 @@ impl ReflectedChain {
         let mut n_div = 0u64;
         if !self.warmed {
             for _ in 0..n_warmup {
-                let (dv, exhausted) = self.transition(inner, folded, group, metric, true);
+                let (dv, exhausted) = self.transition(inner, group, metric, true);
                 n_div += u64::from(dv);
                 if exhausted {
                     return (n_div, true);
@@ -1914,7 +2236,7 @@ impl ReflectedChain {
             self.warmed = true;
         }
         for _ in 0..n_batch {
-            let (dv, exhausted) = self.transition(inner, folded, group, metric, false);
+            let (dv, exhausted) = self.transition(inner, group, metric, false);
             if exhausted {
                 return (n_div, true);
             }
@@ -2091,17 +2413,9 @@ pub fn run_fundamental_domain_hmc(
             let mut handles = Vec::with_capacity(states.len());
             for st in &mut states {
                 let metric_ref = &metric;
-                let folded_ref = &folded;
                 let counted_ref = &counted;
                 handles.push(scope.spawn(move || {
-                    st.run_batch(
-                        counted_ref,
-                        folded_ref,
-                        group,
-                        metric_ref,
-                        n_warmup,
-                        batch_draws,
-                    )
+                    st.run_batch(counted_ref, group, metric_ref, n_warmup, batch_draws)
                 }));
             }
             for h in handles {
