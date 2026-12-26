@@ -4,10 +4,7 @@ use super::{
     ResponseScale, Result, VisibleSpec, attention_keys, check_values, dimension, finite,
     gp::Column, invalid, nn, numerical, numerics, positive, size,
 };
-use faer::{
-    Mat, Side,
-    linalg::solvers::{Solve, SolveLstsq},
-};
+use faer::{Mat, linalg::solvers::SolveLstsq};
 
 pub(super) fn dot(a: &[f64], b: &[f64]) -> f64 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
@@ -148,11 +145,8 @@ impl Prior {
                 }
             })
         };
-        let lower = precision
-            .llt(Side::Lower)
-            .map_err(|_| invalid("prior precision must be SPD"))?
-            .L()
-            .to_owned();
+        let lower = numerics::llt_lower_seq(precision.clone())
+            .map_err(|_| invalid("prior precision must be SPD"))?;
         let a = h.nig_a0.unwrap_or(s.nig_a0);
         let b = h.nig_b0.unwrap_or(s.nig_b0);
         let noise = h.known_noise_sd.or(s.known_noise_sd);
@@ -285,14 +279,14 @@ pub(super) fn log_det(lower: &Mat<f64>) -> f64 {
 fn solve(prior: &Prior, rows: &[Row], working: &[(f64, f64)]) -> Result<(Vec<f64>, Mat<f64>)> {
     let d = prior.mean.len();
     let mut p = prior.precision.clone();
-    let mut rhs = Mat::<f64>::zeros(d, 1);
+    let mut rhs = vec![0.0; d];
     for (row, &(z, w)) in rows.iter().zip(working) {
         if !positive(w) || !z.is_finite() {
             return Err(numerical());
         }
         let innovation = z - dot(&prior.mean, &row.x);
         for (i, &x) in row.x.iter().enumerate() {
-            rhs[(i, 0)] += w * x * innovation;
+            rhs[i] += w * x * innovation;
             for j in 0..=i {
                 p[(i, j)] += w * x * row.x[j];
             }
@@ -300,12 +294,12 @@ fn solve(prior: &Prior, rows: &[Row], working: &[(f64, f64)]) -> Result<(Vec<f64
     }
     let largest = (0..d).map(|i| p[(i, i)]).fold(0., f64::max);
     finite(largest)?;
-    let conditioned = p
-        .llt(Side::Lower)
+    let conditioned = numerics::llt_lower_seq(p)
         .ok()
-        .filter(|llt| (0..d).all(|i| llt.L()[(i, i)].powi(2) > largest * 1e-10));
-    let (shift, lower) = if let Some(llt) = conditioned {
-        (llt.solve(&rhs), llt.L().to_owned())
+        .filter(|lower| (0..d).all(|i| lower[(i, i)].powi(2) > largest * 1e-10));
+    let (shift, lower) = if let Some(lower) = conditioned {
+        let sol = numerics::llt_solve_seq(&lower, &rhs)?;
+        (sol, lower)
     } else {
         size(d + rows.len(), d)?;
         let augmented = Mat::from_fn(d + rows.len(), d, |i, j| {
@@ -334,9 +328,11 @@ fn solve(prior: &Prior, rows: &[Row], working: &[(f64, f64)]) -> Result<(Vec<f64
         if (0..d).any(|i| lower[(i, i)] <= largest.sqrt() * f64::EPSILON) {
             return Err(numerical());
         }
-        (qr.solve_lstsq(&response), lower)
+        let sol_mat = qr.solve_lstsq(&response);
+        let sol: Vec<f64> = (0..d).map(|i| sol_mat[(i, 0)]).collect();
+        (sol, lower)
     };
-    let mean: Vec<_> = (0..d).map(|i| prior.mean[i] + shift[(i, 0)]).collect();
+    let mean: Vec<_> = (0..d).map(|i| prior.mean[i] + shift[i]).collect();
     check_values(&mean)?;
     finite(log_det(&lower))?;
     Ok((mean, lower))
@@ -394,18 +390,19 @@ fn principal_axes(rows: &[Row], d: usize, rank: usize) -> Result<Vec<Vec<f64>>> 
             .collect());
     }
     let gram = Mat::from_fn(d, d, |i, j| {
+        if j > i {
+            return 0.0;
+        }
         rows.iter()
             .map(|r| r.weight * r.white[i] * r.white[j])
             .sum::<f64>()
     });
-    let eigen = gram
-        .self_adjoint_eigen(Side::Lower)
-        .map_err(|_| numerical())?;
+    let (_, eig_u) = numerics::self_adjoint_eigen_seq(&gram)?;
     // faer returns ascending eigenvalues. Fix the sign using the largest
     // absolute coordinate, with the highest index breaking ties.
     let mut axes = Vec::with_capacity(rank);
     for k in (d - rank..d).rev() {
-        let mut axis: Vec<_> = (0..d).map(|i| eigen.U()[(i, k)]).collect();
+        let mut axis: Vec<_> = (0..d).map(|i| eig_u[(i, k)]).collect();
         let pivot = axis
             .iter()
             .max_by(|a, b| a.abs().total_cmp(&b.abs()))
@@ -793,6 +790,7 @@ impl BankPosterior {
         Ok(part)
     }
 
+    #[cfg(test)]
     pub(super) fn project(
         &self,
         queries: &[Query],
@@ -800,6 +798,19 @@ impl BankPosterior {
         ctx_scale: ResponseScale,
         q_scale: ResponseScale,
         latent: bool,
+    ) -> Result<Projection> {
+        self.project_with_features(queries, j, ctx_scale, q_scale, latent, true)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    pub(super) fn project_with_features(
+        &self,
+        queries: &[Query],
+        j: usize,
+        ctx_scale: ResponseScale,
+        q_scale: ResponseScale,
+        latent: bool,
+        needs_features: bool,
     ) -> Result<Projection> {
         let q = &queries[j];
         let (x, w) = self.design(queries, j)?;
@@ -834,65 +845,74 @@ impl BankPosterior {
             return Err(numerical());
         }
         let location = q_scale.standardize(prediction.location)?;
-        let mut signed = 0.;
-        let mut logits = Vec::with_capacity(self.rows.len());
-        let mut group_count = 0.;
-        let mut group_weight = 0.;
-        let mut group_sum = 0.;
-        // The group random-intercept working prior has variance kappa.
-        for i in attention_keys(j, self.rows.len(), queries.len()) {
-            let row = &self.rows[i];
-            let distance = u
-                .iter()
-                .zip(&row.white)
-                .map(|(a, b)| (a - b).powi(2))
-                .sum::<f64>();
-            let same = row.group == q.group_id;
-            let score = 0.5 * (row.weight.ln() - distance) + f64::from(same)
-                - 0.05 * (row.time - q.timestamp).abs();
-            logits.push(finite(score)?);
-            signed += row.weight * dot(u, &row.white) * row.innovation;
-            if same {
-                group_count += 1.;
-                group_weight += row.weight;
-                group_sum += row.weight * row.residual;
-            }
-        }
-        let mut local = [0.; 4];
-        if !logits.is_empty() {
-            let normalizer = nn::log_sum_exp(&logits);
+        let features = if needs_features {
+            let mut signed = 0.;
+            let mut logits = Vec::with_capacity(self.rows.len());
+            let mut group_count = 0.;
+            let mut group_weight = 0.;
+            let mut group_sum = 0.;
+            // The group random-intercept working prior has variance kappa.
             for i in attention_keys(j, self.rows.len(), queries.len()) {
                 let row = &self.rows[i];
-                let p = (logits[i] - normalizer).exp();
-                let e = row.residual / ctx_scale.scale;
-                for (v, value) in local.iter_mut().zip([e, e.abs(), e * e, row.leverage]) {
-                    *v += p * value;
+                let distance = u
+                    .iter()
+                    .zip(&row.white)
+                    .map(|(a, b)| (a - b).powi(2))
+                    .sum::<f64>();
+                let same = row.group == q.group_id;
+                let score = 0.5 * (row.weight.ln() - distance) + f64::from(same)
+                    - 0.05 * (row.time - q.timestamp).abs();
+                logits.push(finite(score)?);
+                signed += row.weight * dot(u, &row.white) * row.innovation;
+                if same {
+                    group_count += 1.;
+                    group_weight += row.weight;
+                    group_sum += row.weight * row.residual;
                 }
             }
-        }
-        let features = [
-            location,
-            0.,
-            innovation_sd.max(1e-12).ln(),
-            norm2(u),
-            omitted,
-            local[0],
-            local[1],
-            local[2],
-            local[3],
-            f64::ln_1p(group_count),
-            group_weight / (1. + group_weight),
-            group_sum / (1. + group_weight) / ctx_scale.scale,
-            self.rows.last().map_or(0., |row| q.timestamp - row.time),
-            signed / q_scale.scale,
-            (dot(x, &self.robust) - prediction.location) / q_scale.scale,
-            if latent {
-                0.
-            } else {
-                (kappa / (1. + group_weight)).sqrt() / ctx_scale.scale
-            },
-        ];
-        check_values(&features)?;
+            let mut local = [0.; 4];
+            if !logits.is_empty() {
+                let normalizer = nn::log_sum_exp(&logits);
+                for i in attention_keys(j, self.rows.len(), queries.len()) {
+                    let row = &self.rows[i];
+                    let p = (logits[i] - normalizer).exp();
+                    let e = row.residual / ctx_scale.scale;
+                    for (v, value) in local.iter_mut().zip([e, e.abs(), e * e, row.leverage]) {
+                        *v += p * value;
+                    }
+                }
+            }
+            let f = [
+                location,
+                0.,
+                innovation_sd.max(1e-12).ln(),
+                norm2(u),
+                omitted,
+                local[0],
+                local[1],
+                local[2],
+                local[3],
+                f64::ln_1p(group_count),
+                group_weight / (1. + group_weight),
+                group_sum / (1. + group_weight) / ctx_scale.scale,
+                self.rows.last().map_or(0., |row| q.timestamp - row.time),
+                signed / q_scale.scale,
+                (dot(x, &self.robust) - prediction.location) / q_scale.scale,
+                if latent {
+                    0.
+                } else {
+                    (kappa / (1. + group_weight)).sqrt() / ctx_scale.scale
+                },
+            ];
+            check_values(&f)?;
+            f
+        } else {
+            let mut f = [0.; HEAD_WIDTH - GATE_WIDTH];
+            f[0] = location;
+            f[2] = innovation_sd.max(1e-12).ln();
+            f[3] = norm2(u);
+            f
+        };
         check_values(&factors)?;
         Ok(Projection {
             location,

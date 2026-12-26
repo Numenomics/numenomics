@@ -1,6 +1,239 @@
 //! Probability tails, cubature and small dense solves shared by the process models.
 use super::{PhaseDomain, Result, Substream, bank::dot, finite, nn, numerical, size};
-use faer::{Mat, Side};
+use faer::diag::Diag;
+use faer::dyn_stack::{MemBuffer, MemStack};
+use faer::linalg::cholesky::llt::factor::{
+    LltRegularization, cholesky_in_place, cholesky_in_place_scratch,
+};
+use faer::linalg::evd::{ComputeEigenvectors, self_adjoint_evd, self_adjoint_evd_scratch};
+use faer::{Mat, Par, Spec};
+use std::sync::OnceLock;
+
+const INV_SQRT_3: f64 = 0.577_350_269_189_625_7;
+
+// Exact closed-form smaller Student-t(3) tail `min(F_3(x), 1 - F_3(x))`.
+// Proven in Lean (`CascadeVNext.SbiFastRuntime.student_t3_cdf_deriv`,
+// `student_t3_cdf_properties`, `student_t3_tail_inv_formula`).
+#[inline]
+fn tail_student_t3(x: f64) -> f64 {
+    if x.is_nan() {
+        return f64::NAN;
+    }
+    let ax = x.abs();
+    if ax == 0.0 {
+        return 0.5;
+    }
+    if ax.is_infinite() {
+        return 0.0;
+    }
+    let t = ax * INV_SQRT_3;
+    if t <= 1.0 {
+        (0.5 - (t.atan() + t / (1.0 + t * t)) * std::f64::consts::FRAC_1_PI).max(0.0)
+    } else if t < 10.0 {
+        let s = 1.0 / t;
+        ((s.atan() - s / (1.0 + s * s)) * std::f64::consts::FRAC_1_PI).max(0.0)
+    } else {
+        // Convergent series for (atan(s) - s / (1 + s^2)) / pi
+        // = (2 * s^3 / pi) * sum_{k=0}^inf (-1)^k * (k + 1) / (2k + 3) * s^{2k}.
+        // For s <= 0.1, 8 Horner terms give full IEEE-754 f64 relative accuracy.
+        let s = 1.0 / t;
+        let s2 = s * s;
+        let poly = 8.0 / 17.0;
+        let poly = 7.0 / 15.0 - s2 * poly;
+        let poly = 6.0 / 13.0 - s2 * poly;
+        let poly = 5.0 / 11.0 - s2 * poly;
+        let poly = 4.0 / 9.0 - s2 * poly;
+        let poly = 3.0 / 7.0 - s2 * poly;
+        let poly = 2.0 / 5.0 - s2 * poly;
+        let poly = 1.0 / 3.0 - s2 * poly;
+        (2.0 * std::f64::consts::FRAC_1_PI * s * s2 * poly).max(0.0)
+    }
+}
+
+// Exact closed-form smaller Cauchy / Student-t(1) tail `min(F_1(x), 1 - F_1(x))`.
+#[inline]
+fn tail_student_t1(x: f64) -> f64 {
+    if x.is_nan() {
+        return f64::NAN;
+    }
+    let ax = x.abs();
+    if ax == 0.0 {
+        return 0.5;
+    }
+    if ax.is_infinite() {
+        return 0.0;
+    }
+    if ax <= 1.0 {
+        (0.5 - ax.atan() * std::f64::consts::FRAC_1_PI).max(0.0)
+    } else {
+        (1.0 / ax).atan() * std::f64::consts::FRAC_1_PI
+    }
+}
+
+/// Pre-hoisted evaluator for `numerics::tail(x, df)` across many grid knots sharing the same `df`.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum TailEvaluator {
+    Normal,
+    StudentT1,
+    StudentT3,
+    StudentTGeneral {
+        a: f64,
+        inv_nu: f64,
+        split: f64,
+        log_beta_const: f64,
+    },
+}
+
+impl TailEvaluator {
+    #[inline]
+    pub(super) fn new(df: Option<f64>) -> Self {
+        let Some(nu) = df else {
+            return Self::Normal;
+        };
+        if nu.to_bits() == 3.0_f64.to_bits() {
+            return Self::StudentT3;
+        }
+        if nu.to_bits() == 1.0_f64.to_bits() {
+            return Self::StudentT1;
+        }
+        let a = 0.5 * nu;
+        Self::StudentTGeneral {
+            a,
+            inv_nu: 1.0 / nu,
+            split: (a + 1.0) / (a + 2.5),
+            log_beta_const: nn::ln_gamma(a + 0.5) - nn::ln_gamma(a) - nn::ln_gamma(0.5),
+        }
+    }
+
+    #[inline]
+    pub(super) fn eval(self, x: f64) -> f64 {
+        match self {
+            Self::Normal => 0.5 * libm::erfc(x.abs() * std::f64::consts::FRAC_1_SQRT_2),
+            Self::StudentT1 => tail_student_t1(x),
+            Self::StudentT3 => tail_student_t3(x),
+            Self::StudentTGeneral {
+                a,
+                inv_nu,
+                split,
+                log_beta_const,
+            } => {
+                if x == 0.0 {
+                    return 0.5;
+                }
+                let u = x * x * inv_nu;
+                if u.is_infinite() {
+                    return 0.0;
+                }
+                let log_prefactor = log_beta_const + 0.5 * u.ln() - (a + 0.5) * u.ln_1p();
+                let z = 1.0 / (1.0 + u);
+                let beta = if z < split {
+                    if log_prefactor < -710.0 {
+                        return 0.0;
+                    }
+                    log_prefactor.exp() * beta_fraction(a, 0.5, z) / a
+                } else {
+                    1.0 - 2.0 * log_prefactor.exp() * beta_fraction(0.5, a, u * z)
+                };
+                0.5 * beta
+            }
+        }
+    }
+}
+
+/// Sequential lower-triangular Cholesky factor `L` (`A = L L^T`) using explicit `Par::Seq`.
+/// For small/medium SPD matrices (`n <= 128`), uses a zero-allocation pure-Rust Banachiewicz
+/// loop; for larger matrices delegates to `faer::linalg::cholesky::llt::factor::cholesky_in_place`
+/// with `Par::Seq`.
+pub(super) fn llt_lower_seq(mut a: Mat<f64>) -> Result<Mat<f64>> {
+    let n = a.nrows();
+    if n == 0 {
+        return Ok(a);
+    }
+    if n <= 128 {
+        // Pure-Rust sequential lower Cholesky using row-major scratch for contiguous dot products.
+        let mut l = vec![0.0; n * n];
+        for i in 0..n {
+            let row_i = i * n;
+            for j in 0..i {
+                let row_j = j * n;
+                let mut sum = a[(i, j)];
+                for k in 0..j {
+                    sum -= l[row_i + k] * l[row_j + k];
+                }
+                let val = sum / l[row_j + j];
+                if !val.is_finite() {
+                    return Err(numerical());
+                }
+                l[row_i + j] = val;
+            }
+            let mut diag = a[(i, i)];
+            for k in 0..i {
+                let v = l[row_i + k];
+                diag -= v * v;
+            }
+            if !diag.is_finite() || diag <= 0.0 {
+                return Err(numerical());
+            }
+            l[row_i + i] = diag.sqrt();
+        }
+        let mut out = Mat::<f64>::zeros(n, n);
+        for i in 0..n {
+            let row_i = i * n;
+            for j in 0..=i {
+                out[(i, j)] = l[row_i + j];
+            }
+        }
+        return Ok(out);
+    }
+    let mut mem = MemBuffer::new(cholesky_in_place_scratch::<f64>(
+        n,
+        Par::Seq,
+        Spec::default(),
+    ));
+    cholesky_in_place(
+        a.as_mut(),
+        LltRegularization::default(),
+        Par::Seq,
+        MemStack::new(&mut mem),
+        Spec::default(),
+    )
+    .map_err(|_| numerical())?;
+    for j in 1..n {
+        for i in 0..j {
+            a[(i, j)] = 0.0;
+        }
+    }
+    Ok(a)
+}
+
+/// Sequential solve `L L^T x = rhs` given lower-triangular `L`.
+pub(super) fn llt_solve_seq(lower: &Mat<f64>, rhs: &[f64]) -> Result<Vec<f64>> {
+    backsolve(lower, &super::bank::whiten(lower, rhs)?)
+}
+
+/// Sequential symmetric eigendecomposition using explicit `Par::Seq` (ascending eigenvalues).
+pub(super) fn self_adjoint_eigen_seq(a: &Mat<f64>) -> Result<(Vec<f64>, Mat<f64>)> {
+    let n = a.nrows();
+    let mut u = Mat::<f64>::zeros(n, n);
+    let mut s = Diag::<f64>::zeros(n);
+    let mut mem = MemBuffer::new(self_adjoint_evd_scratch::<f64>(
+        n,
+        ComputeEigenvectors::Yes,
+        Par::Seq,
+        Spec::default(),
+    ));
+    self_adjoint_evd(
+        a.as_ref(),
+        s.as_mut(),
+        Some(u.as_mut()),
+        Par::Seq,
+        MemStack::new(&mut mem),
+        Spec::default(),
+    )
+    .map_err(|_| numerical())?;
+    let vals = (0..n).map(|i| s[i]).collect();
+    Ok((vals, u))
+}
 
 // Modified Lentz recurrence for the incomplete-beta continued fraction.
 fn beta_fraction(a: f64, b: f64, x: f64) -> f64 {
@@ -35,10 +268,16 @@ fn beta_fraction(a: f64, b: f64, x: f64) -> f64 {
 }
 
 /// Evaluate only the smaller tail, including near a knot far from the origin.
+#[cfg(test)]
 pub(super) fn tail(x: f64, df: Option<f64>) -> f64 {
-    let Some(nu) = df else {
-        return 0.5 * libm::erfc(x.abs() * std::f64::consts::FRAC_1_SQRT_2);
-    };
+    TailEvaluator::new(df).eval(x)
+}
+
+#[cfg(test)]
+pub(super) fn tail_beta_reference(x: f64, nu: f64) -> f64 {
+    if x.is_nan() {
+        return f64::NAN;
+    }
     if x == 0. {
         return 0.5;
     }
@@ -86,11 +325,7 @@ pub(super) fn frame(pairs: usize, dim: usize) -> Result<Vec<Vec<f64>>> {
         .collect())
 }
 
-/// Split Gamma(a,1) precision into an exact 4^-a Gamma(a,4) term
-/// (preserving the Student tail index) and a positive remainder with density
-/// proportional to x^(a-1) exp(-x) (1-exp(-3x)). Golub-Welsch integrates
-/// the latter without needing a Gaussian grid out to arbitrarily large scales.
-pub(super) fn noise_nodes(nu: f64, count: usize) -> Result<Vec<(f64, f64)>> {
+fn compute_noise_nodes(nu: f64, count: usize) -> Result<Vec<(f64, f64)>> {
     let a = nu * 0.5;
     let jacobi = Mat::from_fn(count, count, |i, j| {
         let k = i.min(j) as f64;
@@ -100,15 +335,12 @@ pub(super) fn noise_nodes(nu: f64, count: usize) -> Result<Vec<(f64, f64)>> {
             _ => 0.,
         }
     });
-    let eig = jacobi
-        .self_adjoint_eigen(Side::Lower)
-        .map_err(|_| numerical())?;
+    let (eig_s, eig_u) = self_adjoint_eigen_seq(&jacobi)?;
     let mut nodes = Vec::with_capacity(count);
     let mut mass = 0.;
     let mut moment = 0.;
-    for i in 0..count {
-        let x = eig.S()[i];
-        let w = eig.U()[(0, i)].powi(2) * -(-3. * x).exp_m1();
+    for (i, &x) in eig_s.iter().enumerate() {
+        let w = eig_u[(0, i)].powi(2) * -(-3. * x).exp_m1();
         mass += w;
         moment += w * a / x;
         nodes.push((w, a / x));
@@ -125,6 +357,23 @@ pub(super) fn noise_nodes(nu: f64, count: usize) -> Result<Vec<(f64, f64)>> {
         *v = finite(*v * target / (moment * normalize))?;
     }
     Ok(nodes)
+}
+
+/// Split Gamma(a,1) precision into an exact 4^-a Gamma(a,4) term
+/// (preserving the Student tail index) and a positive remainder with density
+/// proportional to x^(a-1) exp(-x) (1-exp(-3x)). Golub-Welsch integrates
+/// the latter without needing a Gaussian grid out to arbitrarily large scales.
+pub(super) fn noise_nodes(nu: f64, count: usize) -> Result<Vec<(f64, f64)>> {
+    if nu.to_bits() == 3.0_f64.to_bits() && count == 16 {
+        static CACHE_T3_16: OnceLock<Vec<(f64, f64)>> = OnceLock::new();
+        if let Some(cached) = CACHE_T3_16.get() {
+            return Ok(cached.clone());
+        }
+        let nodes = compute_noise_nodes(nu, count)?;
+        let _ = CACHE_T3_16.set(nodes.clone());
+        return Ok(nodes);
+    }
+    compute_noise_nodes(nu, count)
 }
 
 /// A square root in original row order, with the pivot order retained
@@ -260,15 +509,15 @@ pub(super) fn minimize(
             for i in 0..n {
                 h[(i, i)] += damping;
             }
-            if let Ok(chol) = h.llt(Side::Lower) {
-                break chol.L().to_owned();
+            if let Ok(lower) = llt_lower_seq(h) {
+                break lower;
             }
             damping = if damping == 0. { 1e-6 } else { damping * 10. };
             if damping > 1e16 {
                 return Err(numerical());
             }
         };
-        let direction = backsolve(&lower, &super::bank::whiten(&lower, &gradient)?)?;
+        let direction = llt_solve_seq(&lower, &gradient)?;
         let descent = dot(&direction, &gradient);
         if descent <= 1e-14 * (1. + value.abs()) {
             break;
@@ -292,10 +541,119 @@ pub(super) fn minimize(
             }
         }
     }
-    let lower = hessian
-        .llt(Side::Lower)
-        .map_err(|_| numerical())?
-        .L()
-        .to_owned();
+    let lower = llt_lower_seq(hessian)?;
     Ok((z, lower, finite(value)?))
+}
+
+#[cfg(test)]
+mod fast_runtime_tests {
+    use super::*;
+
+    #[test]
+    fn student_t3_and_t1_closed_form_tail_matches_beta_fraction_all_regimes() {
+        let xs = [
+            -1e6,
+            -100.0,
+            -10.0,
+            -3.5,
+            -1.732_050_8,
+            -1.0,
+            -1e-8,
+            0.0,
+            1e-8,
+            1.0,
+            1.732_050_8,
+            3.5,
+            10.0,
+            100.0,
+            1e6,
+        ];
+        for &x in &xs {
+            let fast3 = tail(x, Some(3.0));
+            let ref3 = tail_beta_reference(x, 3.0);
+            let abs_err3 = (fast3 - ref3).abs();
+            let rel_err3 = if ref3 > 0.0 {
+                abs_err3 / ref3
+            } else {
+                abs_err3
+            };
+            assert!(
+                abs_err3 < 1e-14 && rel_err3 < 1e-12,
+                "t(3) mismatch at x={x}: fast={fast3:e}, ref={ref3:e}, abs={abs_err3:e}, rel={rel_err3:e}"
+            );
+
+            let fast1 = tail(x, Some(1.0));
+            let ref1 = tail_beta_reference(x, 1.0);
+            let abs_err1 = (fast1 - ref1).abs();
+            assert!(
+                abs_err1 < 1e-14,
+                "t(1) mismatch at x={x}: fast={fast1:e}, ref={ref1:e}, abs={abs_err1:e}"
+            );
+        }
+        // Extreme / special float values
+        assert_eq!(tail(f64::INFINITY, Some(3.0)), 0.0);
+        assert_eq!(tail(f64::NEG_INFINITY, Some(3.0)), 0.0);
+        assert!(tail(f64::NAN, Some(3.0)).is_nan());
+        assert_eq!(tail(f64::INFINITY, Some(1.0)), 0.0);
+        assert_eq!(tail(f64::NEG_INFINITY, Some(1.0)), 0.0);
+        assert!(tail(f64::NAN, Some(1.0)).is_nan());
+
+        // General df hoisted evaluator matches beta_fraction reference
+        for df in [2.5, 5.0, 12.0, 102.0] {
+            let eval = TailEvaluator::new(Some(df));
+            for &x in &xs {
+                let fast = eval.eval(x);
+                let ref_v = tail_beta_reference(x, df);
+                assert!(
+                    (fast - ref_v).abs() < 1e-14,
+                    "t({df}) mismatch at x={x}: fast={fast:e}, ref={ref_v:e}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn noise_nodes_cache_matches_fresh_computation() {
+        let cached1 = noise_nodes(3.0, 16).unwrap();
+        let cached2 = noise_nodes(3.0, 16).unwrap();
+        let fresh = compute_noise_nodes(3.0, 16).unwrap();
+        assert_eq!(cached1, cached2);
+        assert_eq!(cached1, fresh);
+    }
+
+    #[test]
+    #[ignore = "benchmark harness for Win #17"]
+    fn bench_tail_student_t3_1_41m() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        let xs: Vec<f64> = (0..1024)
+            .map(|i| -6.0 + 12.0 * (f64::from(i) / 1023.0))
+            .collect();
+        let reps = 1_410_000 / xs.len();
+
+        let t0 = Instant::now();
+        let mut s_ref = 0.0;
+        for _ in 0..reps {
+            for &x in &xs {
+                s_ref += tail_beta_reference(black_box(x), 3.0);
+            }
+        }
+        let ref_ms = t0.elapsed().as_secs_f64() * 1e3;
+        black_box(s_ref);
+
+        let eval = TailEvaluator::new(Some(3.0));
+        let t1 = Instant::now();
+        let mut s_fast = 0.0;
+        for _ in 0..reps {
+            for &x in &xs {
+                s_fast += eval.eval(black_box(x));
+            }
+        }
+        let fast_ms = t1.elapsed().as_secs_f64() * 1e3;
+        black_box(s_fast);
+        eprintln!(
+            "BENCH pfn_tail_t3_1_41m: beta_fraction={ref_ms:.2} ms -> closed_form={fast_ms:.2} ms ({:.1}x)",
+            ref_ms / fast_ms
+        );
+    }
 }

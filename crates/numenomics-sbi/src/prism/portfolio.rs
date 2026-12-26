@@ -205,6 +205,62 @@ impl PrismMember {
         }
     }
 
+    fn log_prob_u_batch(
+        &self,
+        us: &[f64],
+        d: usize,
+        n: usize,
+        summary: &[f64],
+        cache: &ConditionedMemberCache,
+        out: &mut [f64],
+    ) {
+        if n == 0 {
+            return;
+        }
+        match self {
+            Self::HaarRqs(f) => f.log_prob_u_batch(us, summary, n, out),
+            Self::ChartMixtureRqs(cm) => match cache {
+                ConditionedMemberCache::CmChartRaw(raw) => {
+                    cm.log_prob_u_batch_from_raw(us, summary, raw, n, out);
+                }
+                _ => cm.log_prob_u_batch(us, summary, n, out),
+            },
+            _ => {
+                for i in 0..n {
+                    out[i] = self.log_prob_u(&us[i * d..(i + 1) * d], summary, cache);
+                }
+            }
+        }
+    }
+
+    fn log_prob_u_pairs_batch(
+        &self,
+        us: &[f64],
+        ss: &[f64],
+        d: usize,
+        s_dim: usize,
+        n: usize,
+        out: &mut [f64],
+    ) {
+        if n == 0 {
+            return;
+        }
+        match self {
+            Self::Mdn(m) => m.log_prob_u_pairs_batch(us, ss, n, out),
+            Self::HaarRqs(f) => f.log_prob_u_pairs_batch(us, ss, n, out),
+            Self::ChartMixtureRqs(cm) => cm.log_prob_u_pairs_batch(us, ss, n, out),
+            _ => {
+                for i in 0..n {
+                    out[i] = self.log_prob_u(
+                        &us[i * d..(i + 1) * d],
+                        &ss[i * s_dim..(i + 1) * s_dim],
+                        &ConditionedMemberCache::None,
+                    );
+                }
+            }
+        }
+    }
+
     fn sample_u(
         &self,
         summary: &[f64],
@@ -931,13 +987,13 @@ fn fit_portfolio_from_splits(
     let mut candidate_selection_nlls = Vec::with_capacity(m_tot);
     let inv_sel = 1.0 / (n_sel as f64);
 
+    let mut lp_u_buf = vec![0.0; n_sel];
     for (m, member) in candidates.iter().enumerate() {
+        member.log_prob_u_pairs_batch(sel_u, sel_s, d_theta, s_dim, n_sel, &mut lp_u_buf);
         let mut nll = 0.0;
         let mut all_finite = true;
         for i in 0..n_sel {
-            let s = &sel_s[i * s_dim..(i + 1) * s_dim];
-            let u = &sel_u[i * d_theta..(i + 1) * d_theta];
-            let lp_theta = member.log_prob_u(u, s, &ConditionedMemberCache::None) + sel_log_jac[i];
+            let lp_theta = lp_u_buf[i] + sel_log_jac[i];
             if lp_theta.is_finite() {
                 sel_lps[m][i] = lp_theta;
                 nll -= lp_theta * inv_sel;
@@ -1912,13 +1968,11 @@ impl PrismArtifact {
 
         let eval_one = |e: usize| -> Result<Vec<f64>, SbiError> {
             let cond = self.condition_dense(&eval_y[e * d_y..(e + 1) * d_y])?;
-            let mut out = Vec::with_capacity(n_points_per_eval);
             let base = e * n_points_per_eval * d_th;
-            for p in 0..n_points_per_eval {
-                let th = &eval_theta[base + p * d_th..base + (p + 1) * d_th];
-                out.push(cond.log_prob(th)?);
-            }
-            Ok(out)
+            cond.log_prob_batch(
+                &eval_theta[base..base + n_points_per_eval * d_th],
+                n_points_per_eval,
+            )
         };
 
         #[cfg(feature = "parallel")]
@@ -1974,13 +2028,11 @@ impl PrismArtifact {
             let s0 = set_offsets[e];
             let s1 = set_offsets[e + 1];
             let cond = self.condition_ragged(&items_flat[s0 * elem_dim..s1 * elem_dim], s1 - s0)?;
-            let mut out = Vec::with_capacity(n_points_per_eval);
             let base = e * n_points_per_eval * d_th;
-            for p in 0..n_points_per_eval {
-                let th = &eval_theta[base + p * d_th..base + (p + 1) * d_th];
-                out.push(cond.log_prob(th)?);
-            }
-            Ok(out)
+            cond.log_prob_batch(
+                &eval_theta[base..base + n_points_per_eval * d_th],
+                n_points_per_eval,
+            )
         };
 
         #[cfg(feature = "parallel")]
@@ -2050,6 +2102,75 @@ impl ConditionedPrism<'_> {
         log_sum_exp(&terms)
     }
 
+    /// Evaluate exact normalized `log q_u(u_i | y_obs)` for `n` points `us: [n, d]` in a single
+    /// batched pass across all stacked portfolio members.
+    #[must_use]
+    pub fn log_prob_u_batch(&self, us: &[f64], n: usize) -> Vec<f64> {
+        if n == 0 {
+            return Vec::new();
+        }
+        let d = self.artifact.dim();
+        let n_m = self.artifact.members.len();
+        let mut member_lps = vec![vec![0.0; n]; n_m];
+        for (m, member) in self.artifact.members.iter().enumerate() {
+            member.log_prob_u_batch(
+                us,
+                d,
+                n,
+                &self.summary_s,
+                &self.member_caches[m],
+                &mut member_lps[m],
+            );
+        }
+        let mut out = Vec::with_capacity(n);
+        let mut terms = vec![0.0; n_m];
+        for i in 0..n {
+            for m in 0..n_m {
+                terms[m] = self.cond_log_weights[m] + member_lps[m][i];
+            }
+            out.push(log_sum_exp(&terms));
+        }
+        out
+    }
+
+    /// Evaluate exact normalized `log q_theta(theta_i | y_obs)` for `n` points `thetas: [n, d]`.
+    ///
+    /// # Errors
+    /// Returns [`SbiError::DimensionMismatch`] if `thetas.len() != n * dim`.
+    pub fn log_prob_batch(&self, thetas: &[f64], n: usize) -> Result<Vec<f64>, SbiError> {
+        let d = self.artifact.dim();
+        if thetas.len() != n * d {
+            return Err(SbiError::DimensionMismatch {
+                expected: n * d,
+                actual: thetas.len(),
+            });
+        }
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        let mut in_indices = Vec::with_capacity(n);
+        let mut us = Vec::with_capacity(n * d);
+        let mut log_jacs = Vec::with_capacity(n);
+        let mut u_tmp = vec![0.0; d];
+        for i in 0..n {
+            let th = &thetas[i * d..(i + 1) * d];
+            if self.artifact.support.is_in_strict_support(th) {
+                let lj = self.artifact.support.theta_to_u(th, &mut u_tmp)?;
+                in_indices.push(i);
+                us.extend_from_slice(&u_tmp);
+                log_jacs.push(lj);
+            }
+        }
+        let mut out = vec![f64::NEG_INFINITY; n];
+        if !in_indices.is_empty() {
+            let lp_us = self.log_prob_u_batch(&us, in_indices.len());
+            for ((idx, lp_u), lj) in in_indices.into_iter().zip(lp_us).zip(log_jacs) {
+                out[idx] = lp_u + lj;
+            }
+        }
+        Ok(out)
+    }
+
     /// Evaluate exact normalized `log q_theta(theta | y_obs)` in original constrained `theta`-space.
     ///
     /// Returns `f64::NEG_INFINITY` for points outside strict parameter support.
@@ -2079,24 +2200,96 @@ impl ConditionedPrism<'_> {
     ///
     /// # Errors
     /// Propagates transform errors if any non-finite value is produced.
+    #[allow(clippy::too_many_lines)]
     pub fn sample(
         &self,
         n_samples: usize,
         rng: &mut Substream,
     ) -> Result<(Vec<Vec<f64>>, Vec<f64>), SbiError> {
         let d = self.artifact.dim();
+        if n_samples == 0 {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let n_m = self.artifact.members.len();
+        let mut us = vec![0.0; n_samples * d];
+
+        // Collect latent draws in exact sequential RNG order, then batch-invert RQS members.
+        let mut haar_indices: Vec<Vec<usize>> = vec![Vec::new(); n_m];
+        let mut haar_zs: Vec<Vec<f64>> = vec![Vec::new(); n_m];
+        let mut cm_indices: Vec<Vec<usize>> = vec![Vec::new(); n_m];
+        let mut cm_ks: Vec<Vec<usize>> = vec![Vec::new(); n_m];
+        let mut cm_zs: Vec<Vec<f64>> = vec![Vec::new(); n_m];
+
+        let mut z_tmp = vec![0.0; d];
+        for i in 0..n_samples {
+            let m = sample_categorical(&self.cond_weights, rng);
+            match &self.artifact.members[m] {
+                PrismMember::HaarRqs(f) => {
+                    f.sample_base_z(rng, &mut z_tmp);
+                    haar_indices[m].push(i);
+                    haar_zs[m].extend_from_slice(&z_tmp);
+                }
+                PrismMember::ChartMixtureRqs(cm) => {
+                    let raw = match &self.member_caches[m] {
+                        ConditionedMemberCache::CmChartRaw(r) => r.as_slice(),
+                        _ => &[],
+                    };
+                    if raw.is_empty() {
+                        let u = cm.sample_u(&self.summary_s, rng);
+                        us[i * d..(i + 1) * d].copy_from_slice(&u);
+                    } else {
+                        let (probs, k_n) = cm.chart_probs_from_raw(raw);
+                        let k = sample_categorical(&probs[..k_n], rng);
+                        for zi in &mut z_tmp {
+                            *zi = rng.normal_f64();
+                        }
+                        cm_indices[m].push(i);
+                        cm_ks[m].push(k);
+                        cm_zs[m].extend_from_slice(&z_tmp);
+                    }
+                }
+                member => {
+                    let u = member.sample_u(&self.summary_s, &self.member_caches[m], rng);
+                    us[i * d..(i + 1) * d].copy_from_slice(&u);
+                }
+            }
+        }
+
+        for m in 0..n_m {
+            if !haar_indices[m].is_empty()
+                && let PrismMember::HaarRqs(f) = &self.artifact.members[m]
+            {
+                let count = haar_indices[m].len();
+                let mut u_batch = vec![0.0; count * d];
+                f.sample_u_batch_from_z(&haar_zs[m], &self.summary_s, count, &mut u_batch);
+                for (pos, &i) in haar_indices[m].iter().enumerate() {
+                    us[i * d..(i + 1) * d].copy_from_slice(&u_batch[pos * d..(pos + 1) * d]);
+                }
+            }
+            if !cm_indices[m].is_empty()
+                && let (PrismMember::ChartMixtureRqs(cm), ConditionedMemberCache::CmChartRaw(raw)) =
+                    (&self.artifact.members[m], &self.member_caches[m])
+            {
+                let count = cm_indices[m].len();
+                let mut u_batch = vec![0.0; count * d];
+                cm.sample_u_batch_from_kz(&cm_ks[m], &cm_zs[m], &self.summary_s, raw, &mut u_batch);
+                for (pos, &i) in cm_indices[m].iter().enumerate() {
+                    us[i * d..(i + 1) * d].copy_from_slice(&u_batch[pos * d..(pos + 1) * d]);
+                }
+            }
+        }
+
+        let lp_us = self.log_prob_u_batch(&us, n_samples);
         let mut draws = Vec::with_capacity(n_samples);
         let mut log_qs = Vec::with_capacity(n_samples);
-        let mut theta = vec![0.0; d];
-
-        for _ in 0..n_samples {
-            let m = sample_categorical(&self.cond_weights, rng);
-            let u = self.artifact.members[m].sample_u(&self.summary_s, &self.member_caches[m], rng);
-            let log_det_dtheta_du = self.artifact.support.u_to_theta(&u, &mut theta)?;
-            // Exact normalized density under the full stacked portfolio!
-            let log_q = self.log_prob_u(&u) - log_det_dtheta_du;
-            draws.push(theta.clone());
-            log_qs.push(log_q);
+        for i in 0..n_samples {
+            let mut theta = vec![0.0; d];
+            let log_det_dtheta_du = self
+                .artifact
+                .support
+                .u_to_theta(&us[i * d..(i + 1) * d], &mut theta)?;
+            draws.push(theta);
+            log_qs.push(lp_us[i] - log_det_dtheta_du);
         }
         Ok((draws, log_qs))
     }
