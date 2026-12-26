@@ -2419,14 +2419,165 @@ impl SfSqrtState {
     }
 }
 
+#[inline]
+fn dd_add_f64(a: (f64, f64), b: f64) -> (f64, f64) {
+    let (s1, s2) = two_sum(a.0, b);
+    two_sum(s1, a.1 + s2)
+}
+
+#[inline]
+fn dd_add(a: (f64, f64), b: (f64, f64)) -> (f64, f64) {
+    let (s1, s2) = two_sum(a.0, b.0);
+    let (t1, t2) = two_sum(a.1, b.1);
+    let (c1, c2) = two_sum(s1, s2 + t1);
+    two_sum(c1, c2 + t2)
+}
+
+#[inline]
+fn dd_mul_f64(a: (f64, f64), b: f64) -> (f64, f64) {
+    let (p1, p2) = two_prod(a.0, b);
+    two_sum(p1, a.1.mul_add(b, p2))
+}
+
+/// Deterministic 4-way unrolled Euclidean norm `||a - b||_2` in `f64` (exact `|a - b|` for 1D).
+#[inline]
+fn dist_euclid_f64(a: &[f64], b: &[f64]) -> f64 {
+    if a.len() == 1 {
+        return (a[0] - b[0]).abs();
+    }
+    let mut s0 = 0.0_f64;
+    let mut s1 = 0.0_f64;
+    let mut s2 = 0.0_f64;
+    let mut s3 = 0.0_f64;
+    let (a_chunks, a_rem) = a.as_chunks::<4>();
+    let (b_chunks, b_rem) = b.as_chunks::<4>();
+    for (ac, bc) in a_chunks.iter().zip(b_chunks.iter()) {
+        let d0 = ac[0] - bc[0];
+        let d1 = ac[1] - bc[1];
+        let d2 = ac[2] - bc[2];
+        let d3 = ac[3] - bc[3];
+        s0 = d0.mul_add(d0, s0);
+        s1 = d1.mul_add(d1, s1);
+        s2 = d2.mul_add(d2, s2);
+        s3 = d3.mul_add(d3, s3);
+    }
+    let mut s = (s0 + s1) + (s2 + s3);
+    for (&x, &y) in a_rem.iter().zip(b_rem.iter()) {
+        let d = x - y;
+        s = d.mul_add(d, s);
+    }
+    s.sqrt()
+}
+
+/// Rigorous Higham error-bounded `f64` + double-double outer-sum fast path for
+/// [`energy_distance_point`]. Returns `None` whenever extreme exponents, potential subnormal
+/// underflow, or near-zero cancellation prevents certifying relative accuracy `< 1e-12`,
+/// causing automatic fallback to the exact unbounded-exponent Shewchuk `SfSqrtState` path.
+#[allow(clippy::cast_precision_loss)]
+fn energy_distance_point_fast(
+    y_ref: &[f64],
+    n_ref: usize,
+    data_dim: usize,
+    y_obs: &[f64],
+) -> Option<f64> {
+    if data_dim > 1_000_000 {
+        return None;
+    }
+    let mut max_abs = 0.0_f64;
+    for &x in y_obs {
+        max_abs = max_abs.max(x.abs());
+    }
+    for &x in y_ref {
+        max_abs = max_abs.max(x.abs());
+    }
+    if max_abs == 0.0 {
+        return Some(0.0);
+    }
+    if !(1e-130..=1e140).contains(&max_abs) {
+        return None;
+    }
+
+    let mut s_obs = (0.0_f64, 0.0_f64);
+    for i in 0..n_ref {
+        let ri = &y_ref[i * data_dim..(i + 1) * data_dim];
+        s_obs = dd_add_f64(s_obs, dist_euclid_f64(y_obs, ri));
+    }
+
+    let row_pair_sum = |i: usize| -> (f64, f64) {
+        let ri = &y_ref[i * data_dim..(i + 1) * data_dim];
+        let mut acc = (0.0_f64, 0.0_f64);
+        for j in (i + 1)..n_ref {
+            let rj = &y_ref[j * data_dim..(j + 1) * data_dim];
+            acc = dd_add_f64(acc, dist_euclid_f64(ri, rj));
+        }
+        acc
+    };
+
+    // Deterministic index-ordered reduction of per-row double-double sums ensures exact
+    // bit-for-bit identity between serial (`--no-default-features`) and Rayon-parallel builds.
+    #[cfg(feature = "parallel")]
+    let s_ref = if n_ref >= 64 {
+        let row_sums: Vec<(f64, f64)> = (0..n_ref).into_par_iter().map(row_pair_sum).collect();
+        row_sums.into_iter().fold((0.0_f64, 0.0_f64), dd_add)
+    } else {
+        (0..n_ref)
+            .map(row_pair_sum)
+            .fold((0.0_f64, 0.0_f64), dd_add)
+    };
+    #[cfg(not(feature = "parallel"))]
+    let s_ref = (0..n_ref)
+        .map(row_pair_sum)
+        .fold((0.0_f64, 0.0_f64), dd_add);
+
+    if s_obs.0 == 0.0 && s_ref.0 == 0.0 {
+        return if y_ref.chunks_exact(data_dim).all(|r| r == y_obs) {
+            Some(0.0)
+        } else {
+            None
+        };
+    }
+
+    let n_f = n_ref as f64;
+    let nm1 = (n_ref - 1) as f64;
+    let term_obs = dd_mul_f64(s_obs, nm1);
+    let num = dd_add(term_obs, (-s_ref.0, -s_ref.1));
+    let abs_sum = nm1 * s_obs.0 + s_ref.0;
+
+    // Conservative Higham forward-error bound covering per-norm f64 rounding, double-double
+    // summation rounding, and potential squaring underflow below `f64::MIN_POSITIVE`.
+    let eps_norm = ((data_dim as f64) + 8.0) * f64::EPSILON;
+    let dd_err = 4.0 * (n_f * n_f) * (f64::EPSILON * f64::EPSILON);
+    let underflow_per_norm = if data_dim == 1 {
+        0.0
+    } else {
+        2.0 * (data_dim as f64).sqrt() * f64::MIN_POSITIVE.sqrt()
+    };
+    let err_bound = (eps_norm + dd_err) * abs_sum + 1.5 * n_f * nm1 * underflow_per_norm;
+
+    if num.0.is_finite()
+        && num.1.is_finite()
+        && err_bound.is_finite()
+        && num.0 > 0.0
+        && err_bound < 1e-12 * num.0
+    {
+        let denom = 0.5 * n_f * nm1;
+        let (q_hi, q_lo) = dd_div_f64(num, denom);
+        let val = q_hi + q_lo;
+        if val.is_finite() && val > 0.0 {
+            return Some(val);
+        }
+    }
+    None
+}
+
 /// Energy distance between point observation `y_obs` and empirical reference cloud `y_ref`:
 /// `E_dist(y_obs, Y) = 2 * E[||y_obs - Y||_2] - E[||Y - Y'||_2]`.
 ///
-/// Streams unbounded-exponent `ScaledFloat` pairwise norms in auxiliary memory constant in
-/// `n_ref` (proportional to `data_dim`) into a Shewchuk expansion accumulator for
-/// `(n - 1) * sum d(y, r_i) - sum_{i<j} d(r_i, r_j)`. Only re-streams at higher Newton precision
-/// when the rigorous residual error bound is not yet below 1/128 ULP of a positive result (or
-/// below half a subnormal ULP).
+/// Uses a rigorous Higham error-bounded `f64` + double-double outer-sum fast path (with
+/// deterministic index-ordered Rayon parallelism under `parallel`), automatically falling back
+/// to unbounded-exponent Shewchuk `ScaledFloat` pairwise norms in auxiliary memory constant in
+/// `n_ref` whenever extreme exponents, potential subnormal underflow, or near-zero cancellation
+/// prevents certifying `< 1e-12` relative error.
 ///
 /// # Errors
 /// Returns [`OracleError`] on dimension mismatch or insufficient reference samples (`n_ref < 2`).
@@ -2457,6 +2608,10 @@ pub fn energy_distance_point(
             detail: "energy_distance_point received non-finite observation or reference summary"
                 .to_owned(),
         });
+    }
+
+    if let Some(fast) = energy_distance_point_fast(y_ref, n_ref, data_dim, y_obs) {
+        return Ok(fast);
     }
 
     let n_f = n_ref as f64;
@@ -3081,14 +3236,17 @@ pub fn godambe_sandwich_eta(
             actual: hess_total.len(),
         });
     }
-    let mut j_mat = Mat::zeros(dim, dim);
-    for i in 0..n_obs {
-        let g = &grad_per_obs[i * dim..(i + 1) * dim];
-        for r in 0..dim {
-            for c in 0..dim {
-                j_mat[(r, c)] += g[r] * g[c];
-            }
-        }
+    let mut j_mat = Mat::<f64>::zeros(dim, dim);
+    if n_obs > 0 {
+        let g_mat = faer::MatRef::from_row_major_slice(grad_per_obs, n_obs, dim);
+        faer::linalg::matmul::matmul(
+            j_mat.as_mut(),
+            faer::Accum::Replace,
+            g_mat.transpose(),
+            g_mat,
+            1.0,
+            faer::Par::Seq,
+        );
     }
     let mut h_reg = Mat::zeros(dim, dim);
     for r in 0..dim {
@@ -3100,14 +3258,19 @@ pub fn godambe_sandwich_eta(
     let Some((l_h, _)) = stabilized_cholesky(&h_reg) else {
         return Ok(1.0);
     };
+    faer::linalg::triangular_solve::solve_lower_triangular_in_place(
+        l_h.as_ref(),
+        j_mat.as_mut(),
+        faer::Par::Seq,
+    );
+    faer::linalg::triangular_solve::solve_upper_triangular_in_place(
+        l_h.transpose(),
+        j_mat.as_mut(),
+        faer::Par::Seq,
+    );
     let mut trace = 0.0;
-    let mut col = vec![0.0; dim];
     for c in 0..dim {
-        for (r, slot) in col.iter_mut().enumerate() {
-            *slot = j_mat[(r, c)];
-        }
-        let sol = solve_chol_vec(&l_h, &col);
-        trace += sol[c];
+        trace += j_mat[(c, c)];
     }
     let inflation = trace / (dim as f64);
     if !inflation.is_finite() || inflation <= 1.0 {
@@ -3137,14 +3300,17 @@ pub fn lyddon_fisher_eta(
             actual: hess_total.len(),
         });
     }
-    let mut j_reg = Mat::zeros(dim, dim);
-    for i in 0..n_obs {
-        let g = &grad_per_obs[i * dim..(i + 1) * dim];
-        for r in 0..dim {
-            for c in 0..dim {
-                j_reg[(r, c)] += g[r] * g[c];
-            }
-        }
+    let mut j_reg = Mat::<f64>::zeros(dim, dim);
+    if n_obs > 0 {
+        let g_mat = faer::MatRef::from_row_major_slice(grad_per_obs, n_obs, dim);
+        faer::linalg::matmul::matmul(
+            j_reg.as_mut(),
+            faer::Accum::Replace,
+            g_mat.transpose(),
+            g_mat,
+            1.0,
+            faer::Par::Seq,
+        );
     }
     for r in 0..dim {
         j_reg[(r, r)] += ridge;
@@ -3164,15 +3330,17 @@ pub fn lyddon_fisher_eta(
     let Some((l_j, _)) = stabilized_cholesky(&j_reg) else {
         return Ok(1.0);
     };
+    // Exact factorization: tr(H (L_J L_J^T)^{-1} H^T) = ||L_J^{-1} H^T||_F^2 = ||L_J^{-1} H||_F^2.
+    faer::linalg::triangular_solve::solve_lower_triangular_in_place(
+        l_j.as_ref(),
+        h_sym.as_mut(),
+        faer::Par::Seq,
+    );
     let mut tr_num = 0.0;
-    let mut col = vec![0.0; dim];
     for c in 0..dim {
-        for (r, slot) in col.iter_mut().enumerate() {
-            *slot = h_sym[(r, c)];
-        }
-        let j_inv_h_col = solve_chol_vec(&l_j, &col);
         for r in 0..dim {
-            tr_num += h_sym[(c, r)] * j_inv_h_col[r];
+            let v = h_sym[(r, c)];
+            tr_num += v * v;
         }
     }
     let eta = tr_num / tr_h;
