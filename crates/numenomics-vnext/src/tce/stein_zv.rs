@@ -23,9 +23,15 @@
 //!   **consistent and variance-reduced** (not exact finite-sample unbiased due to weight
 //!   normalization).
 
+use faer::dyn_stack::{MemBuffer, MemStack};
+use faer::linalg::cholesky::llt::factor::{
+    LltRegularization, cholesky_in_place, cholesky_in_place_scratch,
+};
+use faer::linalg::cholesky::llt::solve::solve_in_place as llt_solve_in_place;
+use faer::linalg::matmul::matmul;
+use faer::{Accum, Mat, Par, Spec};
 use serde::{Deserialize, Serialize};
 
-use crate::linalg::{chol_solve, cholesky};
 use crate::num::{kish_ess, norm_quantile, weighted_mean_var};
 use crate::tce::polish::estimate_tail_nu_weighted;
 
@@ -64,25 +70,260 @@ const fn zv2_basis_len(d: usize) -> usize {
     d + d * (d + 1) / 2
 }
 
-/// Evaluate Stein basis functions `g(theta) = (A_pi phi_1(theta), ..., A_pi phi_p(theta))`
-/// into `out` (resized to `p`).
-fn eval_stein_basis(theta: &[f64], grad: &[f64], degree: usize, out: &mut Vec<f64>) {
-    let d = theta.len();
-    out.clear();
-    // Degree-1: A_pi(theta_m) = grad_m
-    out.extend_from_slice(grad);
-    if degree >= 2 {
-        // Diagonal degree-2: A_pi(0.5 * theta_i^2) = 1 + theta_i * grad_i
-        for i in 0..d {
-            out.push(1.0 + theta[i] * grad[i]);
+/// Build column-major Stein basis matrix `Phi` (`n_rows x p`) and target moment matrix
+/// `Y` (`n_rows x 2*d`, columns `0..d` = `theta_j`, `d..2*d` = `theta_j^2`) in one pass
+/// over `indices`.
+fn build_stein_basis_and_targets(
+    draws: &[Vec<f64>],
+    grads: &[Vec<f64>],
+    indices: &[usize],
+    d: usize,
+    degree: usize,
+) -> (Mat<f64>, Mat<f64>) {
+    let n = indices.len();
+    let p = if degree >= 2 { zv2_basis_len(d) } else { d };
+    let mut phi = Mat::<f64>::zeros(n, p);
+    let mut y_mat = Mat::<f64>::zeros(n, 2 * d);
+
+    // Degree-1 basis columns (0..d): grad_j, plus targets theta_j and theta_j^2.
+    // Iterate rows outer so each draws[idx]/grads[idx] slice is read sequentially in L1 cache.
+    for (r, &idx) in indices.iter().enumerate() {
+        let x = &draws[idx];
+        let g = &grads[idx];
+        for j in 0..d {
+            let xj = x[j];
+            phi[(r, j)] = g[j];
+            y_mat[(r, j)] = xj;
+            y_mat[(r, d + j)] = xj * xj;
         }
-        // Off-diagonal degree-2: A_pi(theta_i * theta_j) = theta_j * grad_i + theta_i * grad_j
-        for i in 0..d {
-            for j in (i + 1)..d {
-                out.push(theta[j] * grad[i] + theta[i] * grad[j]);
+    }
+
+    if degree >= 2 {
+        // Diagonal degree-2 columns (d..2d): 1 + theta_j * grad_j.
+        for j in 0..d {
+            let mut phi_col = phi.col_mut(d + j);
+            for (r, &idx) in indices.iter().enumerate() {
+                phi_col[r] = 1.0 + draws[idx][j] * grads[idx][j];
+            }
+        }
+        // Off-diagonal degree-2 columns (2d..p): theta_b * grad_a + theta_a * grad_b (a < b).
+        let mut col = 2 * d;
+        for a in 0..d {
+            for b in (a + 1)..d {
+                let mut phi_col = phi.col_mut(col);
+                for (r, &idx) in indices.iter().enumerate() {
+                    let x = &draws[idx];
+                    let g = &grads[idx];
+                    phi_col[r] = x[b] * g[a] + x[a] * g[b];
+                }
+                col += 1;
             }
         }
     }
+
+    (phi, y_mat)
+}
+
+/// Build column-major Stein basis matrix `Phi` (`n_rows x p`) from slice references.
+fn build_stein_basis_slices(
+    draws: &[&[f64]],
+    grads: &[&[f64]],
+    indices: &[usize],
+    d: usize,
+    degree: usize,
+) -> Mat<f64> {
+    let n = indices.len();
+    let p = if degree >= 2 { zv2_basis_len(d) } else { d };
+    let mut phi = Mat::<f64>::zeros(n, p);
+
+    for j in 0..d {
+        let mut phi_col = phi.col_mut(j);
+        for (r, &idx) in indices.iter().enumerate() {
+            phi_col[r] = grads[idx][j];
+        }
+    }
+    if degree >= 2 {
+        for j in 0..d {
+            let mut phi_col = phi.col_mut(d + j);
+            for (r, &idx) in indices.iter().enumerate() {
+                phi_col[r] = 1.0 + draws[idx][j] * grads[idx][j];
+            }
+        }
+        let mut col = 2 * d;
+        for a in 0..d {
+            for b in (a + 1)..d {
+                let mut phi_col = phi.col_mut(col);
+                for (r, &idx) in indices.iter().enumerate() {
+                    let x = draws[idx];
+                    let g = grads[idx];
+                    phi_col[r] = x[b] * g[a] + x[a] * g[b];
+                }
+                col += 1;
+            }
+        }
+    }
+    phi
+}
+
+/// Per-fold sufficient statistics for additive leave-fold-out K-fold CV and full-pilot refit.
+struct FoldStats {
+    phi: Mat<f64>,
+    y_mat: Mat<f64>,
+    w_norm_va: Vec<f64>,
+    w_sum: f64,
+    w_sq_sum: f64,
+    /// Full `p x p` weighted unnormalized Gram `Phi^T diag(w) Phi` (`Some` when dense solve possible).
+    gram: Option<Mat<f64>>,
+    /// Full `p x 2d` weighted unnormalized RHS `Phi^T diag(w) Y` (`Some` when dense solve possible).
+    rhs: Option<Mat<f64>>,
+    /// Coordinate-wise diagonal stats (used when `p > MAX_ZV_CHOLESKY_BASIS` or `p > ess / 2`).
+    diag_g: Vec<f64>,
+    diag_r1: Vec<f64>,
+    diag_r2: Vec<f64>,
+    /// Weighted sum of basis columns `sum_i w_i phi_{i,m}` (length `p`).
+    phi_sum: Vec<f64>,
+    /// Weighted sum of target columns `sum_i w_i y_{i,t}` (length `2*d`).
+    y_sum: Vec<f64>,
+}
+
+/// Solve the ridge-regularized Stein normal equations for all `2*d` target moments from
+/// training-only additive sufficient statistics (`gram_tr`, `rhs_tr`, `phi_sum_tr`, `y_sum_tr`),
+/// returning the `p x 2d` unscaled coefficient matrix `C`.
+///
+/// Training-fold column RMS is computed strictly from `diag(gram_tr)` (zero validation leakage).
+fn solve_dense_from_stats(
+    gram_tr: &Mat<f64>,
+    rhs_tr: &Mat<f64>,
+    phi_sum_tr: &[f64],
+    y_sum_tr: &[f64],
+    w_sum_tr: f64,
+    ess_tr: f64,
+    chol_mem: &mut MemBuffer,
+) -> Option<Mat<f64>> {
+    let p = gram_tr.nrows();
+    let n_targets = rhs_tr.ncols();
+    let inv_w = 1.0 / w_sum_tr;
+
+    // Training-fold column RMS strictly from diag(G_tr) / w_sum_tr.
+    let mut inv_rms = vec![0.0_f64; p];
+    for m in 0..p {
+        let rms_m = (gram_tr[(m, m)] * inv_w).max(0.0);
+        if rms_m > f64::MIN_POSITIVE {
+            inv_rms[m] = 1.0 / rms_m.sqrt();
+        }
+    }
+
+    let lam = p as f64 / ess_tr.max(1.0);
+    let mut g_scaled = Mat::<f64>::zeros(p, p);
+    for b in 0..p {
+        let ib = inv_rms[b];
+        if ib == 0.0 {
+            g_scaled[(b, b)] = lam;
+            continue;
+        }
+        let scale_b = inv_w * ib;
+        let g_col = gram_tr.col(b);
+        let mut dst_col = g_scaled.col_mut(b);
+        for a in b..p {
+            let v = g_col[a] * scale_b * inv_rms[a];
+            dst_col[a] = v;
+        }
+        dst_col[b] += lam;
+    }
+
+    if cholesky_in_place(
+        g_scaled.as_mut(),
+        LltRegularization::default(),
+        Par::Seq,
+        MemStack::new(chol_mem),
+        Spec::default(),
+    )
+    .is_err()
+    {
+        return None;
+    }
+    for m in 0..p {
+        let d_m = g_scaled[(m, m)];
+        if !(d_m.is_finite() && d_m > 0.0) {
+            return None;
+        }
+    }
+
+    // Centered, RMS-scaled RHS across all 2*d target columns:
+    //   B[(a, t)] = inv_rms[a] * (rhs_tr[(a, t)] * inv_w - mu_tr[t] * phi_sum_tr[a] * inv_w).
+    let mut b_mat = Mat::<f64>::zeros(p, n_targets);
+    for t in 0..n_targets {
+        let mu_t = y_sum_tr[t] * inv_w;
+        let r_col = rhs_tr.col(t);
+        let mut b_col = b_mat.col_mut(t);
+        for a in 0..p {
+            let ia = inv_rms[a];
+            if ia > 0.0 {
+                b_col[a] = ia * (r_col[a] * inv_w - mu_t * (phi_sum_tr[a] * inv_w));
+            }
+        }
+    }
+
+    // Batched solve for all 2*d RHS columns in a single call.
+    llt_solve_in_place(
+        g_scaled.as_ref(),
+        b_mat.as_mut(),
+        Par::Seq,
+        MemStack::new(chol_mem),
+    );
+
+    // Unscale back to raw Stein basis coefficients and sanitize non-finite entries.
+    for t in 0..n_targets {
+        let mut b_col = b_mat.col_mut(t);
+        for a in 0..p {
+            let c = b_col[a] * inv_rms[a];
+            b_col[a] = if c.is_finite() { c } else { 0.0 };
+        }
+    }
+    Some(b_mat)
+}
+
+/// Coordinate-wise 1-parameter fallback solve when `p > MAX_ZV_CHOLESKY_BASIS` or `p > ess / 2`.
+fn solve_coordwise_from_stats(
+    diag_g: &[f64],
+    diag_r1: &[f64],
+    diag_r2: &[f64],
+    phi_sum: &[f64],
+    y_sum: &[f64],
+    w_sum: f64,
+    ess: f64,
+    d: usize,
+    p: usize,
+) -> Mat<f64> {
+    let inv_w = 1.0 / w_sum;
+    let lam = 1.0 / ess.max(1.0);
+    let mut c_mat = Mat::<f64>::zeros(p, 2 * d);
+    for j in 0..d {
+        let rms = (diag_g[j] * inv_w).max(0.0);
+        if !(rms > f64::MIN_POSITIVE) {
+            continue;
+        }
+        let inv_rms = 1.0 / rms.sqrt();
+        let g_var = rms * inv_rms * inv_rms;
+        let denom = g_var + lam;
+        if !(denom > 0.0) {
+            continue;
+        }
+        let mu1 = y_sum[j] * inv_w;
+        let mu2 = y_sum[d + j] * inv_w;
+        let phi_m = phi_sum[j] * inv_w;
+        let cov1 = (diag_r1[j] * inv_w - mu1 * phi_m) * inv_rms;
+        let cov2 = (diag_r2[j] * inv_w - mu2 * phi_m) * inv_rms;
+        let c1 = (cov1 / denom) * inv_rms;
+        let c2 = (cov2 / denom) * inv_rms;
+        if c1.is_finite() {
+            c_mat[(j, j)] = c1;
+        }
+        if c2.is_finite() {
+            c_mat[(j, d + j)] = c2;
+        }
+    }
+    c_mat
 }
 
 /// Boundary-decay and finite-moment admissibility check on `(draws, grads, weights)`.
@@ -91,7 +332,8 @@ fn eval_stein_basis(theta: &[f64], grad: &[f64], degree: usize, out: &mut Vec<f6
 /// or if either the linear Stein identity `E_pi[grad_j log pi] = 0` or the diagonal
 /// quadratic Stein identity `E_pi[1 + (theta_j - mu_j) * grad_j log pi] = 0` fails
 /// a Bonferroni-corrected `alpha`-level z-test (including exact nonzero constants
-/// when `se == 0.0`).
+/// when `se == 0.0`). Returns `Some(tail_nu)` on success to avoid recomputing the
+/// weighted Hill estimator in callers.
 fn passes_stein_guards(
     draws: &[Vec<f64>],
     grads: &[Vec<f64>],
@@ -99,284 +341,122 @@ fn passes_stein_guards(
     ess: f64,
     k_hat: Option<f64>,
     alpha: f64,
-) -> bool {
+) -> Option<f64> {
     let d = draws.first().map_or(0, Vec::len);
-    if d == 0 || draws.len() < 4 || grads.len() != draws.len() || weights.len() != draws.len() {
-        return false;
+    let n = draws.len();
+    if d == 0 || n < 4 || grads.len() != n || weights.len() != n {
+        return None;
     }
     if !ess.is_finite() || ess < 4.0 {
-        return false;
+        return None;
     }
     if matches!(k_hat, Some(k) if !k.is_finite() || k >= 0.5) {
-        return false;
+        return None;
     }
 
-    // Verify all positive-weight draws and gradients are finite.
+    // Single row-major pass: verify finiteness, normalize positive weights, and compute
+    // weighted means `mu_x[j]` and `mg[j]` without strided column gathers.
+    let mut w_sum = 0.0_f64;
+    let mut w_sq_sum = 0.0_f64;
+    let mut mu_x = vec![0.0_f64; d];
+    let mut mg = vec![0.0_f64; d];
     for ((x, g), &w) in draws.iter().zip(grads).zip(weights) {
         if x.len() != d || g.len() != d {
-            return false;
+            return None;
         }
-        if w > 0.0
-            && (!w.is_finite()
-                || x.iter().any(|v| !v.is_finite())
-                || g.iter().any(|v| !v.is_finite()))
-        {
-            return false;
+        if w > 0.0 {
+            if !w.is_finite() {
+                return None;
+            }
+            w_sum += w;
+            w_sq_sum += w * w;
+            for j in 0..d {
+                let xj = x[j];
+                let gj = g[j];
+                if !xj.is_finite() || !gj.is_finite() {
+                    return None;
+                }
+                mu_x[j] += w * xj;
+                mg[j] += w * gj;
+            }
+        }
+    }
+    if !(w_sum > 0.0 && w_sum.is_finite()) {
+        return None;
+    }
+    let inv_w = 1.0 / w_sum;
+    for j in 0..d {
+        mu_x[j] *= inv_w;
+        mg[j] *= inv_w;
+        if !mu_x[j].is_finite() || !mg[j].is_finite() {
+            return None;
         }
     }
 
     // Require finite second moments (tail_nu > 2.0) for mean ZV admissibility.
     let tail_nu = estimate_tail_nu_weighted(draws, weights);
     if !tail_nu.is_finite() || tail_nu <= 2.0 {
-        return false;
+        return None;
     }
 
-    // Test both linear and diagonal-quadratic Stein identities (2*d two-sided tests).
+    // Reliability-weight variance factor matching `weighted_mean_var`:
+    //   var = sum_i (w_i / w_sum) * (y_i - mean)^2 / denom, where denom = 1 - sum_i (w_i / w_sum)^2
+    //   (or 1.0 when <= EPSILON).
+    let norm_w_sq = w_sq_sum * inv_w * inv_w;
+    let var_scale = inv_w
+        / if 1.0 - norm_w_sq > f64::EPSILON {
+            1.0 - norm_w_sq
+        } else {
+            1.0
+        };
+
+    // Row-major pass 2: compute `vg[j]` and quadratic Stein mean `mq[j] = E[1 + (x_j - mu_j) g_j]`.
+    let mut vg = vec![0.0_f64; d];
+    let mut mq = vec![0.0_f64; d];
+    for ((x, g), &w) in draws.iter().zip(grads).zip(weights) {
+        if w > 0.0 {
+            for j in 0..d {
+                let dg = g[j] - mg[j];
+                vg[j] += w * dg * dg;
+                let q = 1.0 + (x[j] - mu_x[j]) * g[j];
+                mq[j] += w * q;
+            }
+        }
+    }
     let z_crit = norm_quantile(1.0 - alpha.clamp(1e-12, 0.5) / (4.0 * d as f64));
-    let mut g_col = vec![0.0_f64; draws.len()];
-    let mut x_col = vec![0.0_f64; draws.len()];
-    let mut q_col = vec![0.0_f64; draws.len()];
     for j in 0..d {
-        for (i, ((x, g), &w)) in draws.iter().zip(grads).zip(weights).enumerate() {
-            if w > 0.0 && w.is_finite() {
-                x_col[i] = x[j];
-                g_col[i] = g[j];
-            } else {
-                x_col[i] = 0.0;
-                g_col[i] = 0.0;
-            }
+        let vgj = vg[j] * var_scale;
+        mq[j] *= inv_w;
+        if !vgj.is_finite() || !mq[j].is_finite() {
+            return None;
         }
-        let (mg, vg) = weighted_mean_var(&g_col, weights);
-        if !mg.is_finite() || !vg.is_finite() {
-            return false;
-        }
-        let seg = (vg.max(0.0) / ess).sqrt();
-        if (seg == 0.0 && mg.abs() > 0.0) || (seg > 0.0 && mg.abs() > z_crit * seg) {
-            return false;
-        }
-
-        let (mu_j, _) = weighted_mean_var(&x_col, weights);
-        if !mu_j.is_finite() {
-            return false;
-        }
-        for i in 0..draws.len() {
-            if weights[i] > 0.0 && weights[i].is_finite() {
-                q_col[i] = 1.0 + (x_col[i] - mu_j) * g_col[i];
-            } else {
-                q_col[i] = 0.0;
-            }
-        }
-        let (mq, vq) = weighted_mean_var(&q_col, weights);
-        if !mq.is_finite() || !vq.is_finite() {
-            return false;
-        }
-        let seq = (vq.max(0.0) / ess).sqrt();
-        if (seq == 0.0 && mq.abs() > 0.0) || (seq > 0.0 && mq.abs() > z_crit * seq) {
-            return false;
+        let seg = (vgj.max(0.0) / ess).sqrt();
+        if (seg == 0.0 && mg[j].abs() > 0.0) || (seg > 0.0 && mg[j].abs() > z_crit * seg) {
+            return None;
         }
     }
-    true
-}
 
-/// Fit ridge-regularized Stein control-variate coefficients on `(fit_draws, fit_grads, fit_w)`
-/// for all `2*d` target moments (`theta_0..theta_{d-1}` and `theta_0^2..theta_{d-1}^2`).
-///
-/// Returns `coeffs[moment_idx][basis_idx]` for the unscaled basis `g(theta)`.
-fn fit_ridge_cv_coeffs(
-    fit_draws: &[&[f64]],
-    fit_grads: &[&[f64]],
-    fit_w: &[f64],
-    fit_ess: f64,
-    degree: usize,
-) -> Option<Vec<Vec<f64>>> {
-    let n = fit_draws.len();
-    let d = fit_draws.first()?.len();
-    let p = if degree >= 2 { zv2_basis_len(d) } else { d };
-    if n < 2 || d == 0 || p == 0 {
-        return None;
-    }
-
-    // Evaluate Stein basis on fitting fold.
-    let mut basis_rows: Vec<Vec<f64>> = Vec::with_capacity(n);
-    let mut scratch = Vec::with_capacity(p);
-    for (x, g) in fit_draws.iter().zip(fit_grads) {
-        eval_stein_basis(x, g, degree, &mut scratch);
-        basis_rows.push(scratch.clone());
-    }
-
-    // RMS scaling per basis column (uncentered, preserving E[g] = 0).
-    let mut rms = vec![0.0_f64; p];
-    for (row, &w) in basis_rows.iter().zip(fit_w) {
-        if w > 0.0 {
-            for m in 0..p {
-                rms[m] += w * row[m] * row[m];
-            }
-        }
-    }
-    let inv_rms: Vec<f64> = rms
-        .iter()
-        .map(|&r| {
-            if r > f64::MIN_POSITIVE {
-                1.0 / r.sqrt()
-            } else {
-                0.0
-            }
-        })
-        .collect();
-
-    // Weighted means of the 2*d target functions f_m.
-    let n_targets = 2 * d;
-    let mut f_mean = vec![0.0_f64; n_targets];
-    for (&x, &w) in fit_draws.iter().zip(fit_w) {
+    // Row-major pass 3: compute quadratic Stein variance `vq[j]`.
+    let mut vq = vec![0.0_f64; d];
+    for ((x, g), &w) in draws.iter().zip(grads).zip(weights) {
         if w > 0.0 {
             for j in 0..d {
-                f_mean[j] += w * x[j];
-                f_mean[d + j] += w * x[j] * x[j];
+                let dq = (1.0 + (x[j] - mu_x[j]) * g[j]) - mq[j];
+                vq[j] += w * dq * dq;
             }
         }
     }
-
-    // Coordinate-wise fallback when p exceeds the Cholesky compute bound or statistical DoF (fit_ess / 2).
-    if p > MAX_ZV_CHOLESKY_BASIS || (p as f64) > fit_ess * 0.5 {
-        let lam = 1.0 / fit_ess.max(1.0);
-        let mut coeffs = vec![vec![0.0_f64; p]; n_targets];
-        for j in 0..d {
-            let mut g_var = 0.0_f64;
-            let mut cov1 = 0.0_f64;
-            let mut cov2 = 0.0_f64;
-            for ((x, row), &w) in fit_draws.iter().zip(&basis_rows).zip(fit_w) {
-                if w > 0.0 {
-                    let g_scaled = row[j] * inv_rms[j];
-                    g_var += w * g_scaled * g_scaled;
-                    cov1 += w * (x[j] - f_mean[j]) * g_scaled;
-                    cov2 += w * (x[j] * x[j] - f_mean[d + j]) * g_scaled;
-                }
-            }
-            let denom = g_var + lam;
-            if denom > 0.0 && inv_rms[j] > 0.0 {
-                coeffs[j][j] = (cov1 / denom) * inv_rms[j];
-                coeffs[d + j][j] = (cov2 / denom) * inv_rms[j];
-            }
+    for j in 0..d {
+        let vqj = vq[j] * var_scale;
+        if !vqj.is_finite() {
+            return None;
         }
-        return Some(coeffs);
-    }
-
-    // Full p x p Gram matrix: G = sum_i w_i g_scaled_i g_scaled_i^T + lambda * I.
-    let lam = p as f64 / fit_ess.max(1.0);
-    let mut gram = vec![0.0_f64; p * p];
-    for (row, &w) in basis_rows.iter().zip(fit_w) {
-        if w > 0.0 {
-            for a in 0..p {
-                let ga = row[a] * inv_rms[a];
-                if ga == 0.0 {
-                    continue;
-                }
-                let wga = w * ga;
-                for b in 0..=a {
-                    gram[a * p + b] += wga * (row[b] * inv_rms[b]);
-                }
-            }
+        let seq = (vqj.max(0.0) / ess).sqrt();
+        if (seq == 0.0 && mq[j].abs() > 0.0) || (seq > 0.0 && mq[j].abs() > z_crit * seq) {
+            return None;
         }
     }
-    for a in 0..p {
-        for b in 0..a {
-            gram[b * p + a] = gram[a * p + b];
-        }
-        gram[a * p + a] += lam;
-    }
-
-    let mut chol = gram;
-    if cholesky(&mut chol, p).is_err() {
-        return None;
-    }
-
-    // Solve for all 2*d target moments using the shared Cholesky factor.
-    let mut rhs = vec![vec![0.0_f64; p]; n_targets];
-    for ((&x, row), &w) in fit_draws.iter().zip(&basis_rows).zip(fit_w) {
-        if w > 0.0 {
-            for j in 0..d {
-                let df1 = w * (x[j] - f_mean[j]);
-                let df2 = w * (x[j] * x[j] - f_mean[d + j]);
-                for m in 0..p {
-                    let gm = row[m] * inv_rms[m];
-                    rhs[j][m] += df1 * gm;
-                    rhs[d + j][m] += df2 * gm;
-                }
-            }
-        }
-    }
-
-    let mut coeffs = Vec::with_capacity(n_targets);
-    for r in &rhs {
-        let mut c = chol_solve(&chol, p, r);
-        for m in 0..p {
-            c[m] *= inv_rms[m];
-            if !c[m].is_finite() {
-                c[m] = 0.0;
-            }
-        }
-        coeffs.push(c);
-    }
-    Some(coeffs)
-}
-
-/// Evaluate ZV-adjusted values on `eval_draws`, returning `(zv_mean, zv_var, raw_mean, raw_var)`
-/// for each of the `2*d` target moments.
-fn eval_cv_fold(
-    eval_draws: &[&[f64]],
-    eval_grads: &[&[f64]],
-    eval_w: &[f64],
-    coeffs: &[Vec<f64>],
-    degree: usize,
-) -> (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>) {
-    let n = eval_draws.len();
-    let d = eval_draws[0].len();
-    let n_targets = 2 * d;
-    let p = if degree >= 2 { zv2_basis_len(d) } else { d };
-    let mut basis = Vec::with_capacity(p);
-
-    let mut raw_cols = vec![vec![0.0_f64; n]; n_targets];
-    let mut zv_cols = vec![vec![0.0_f64; n]; n_targets];
-
-    for i in 0..n {
-        if !(eval_w[i] > 0.0 && eval_w[i].is_finite()) {
-            continue;
-        }
-        let x = eval_draws[i];
-        let g = eval_grads[i];
-        eval_stein_basis(x, g, degree, &mut basis);
-        for j in 0..d {
-            let f1 = x[j];
-            let f2 = x[j] * x[j];
-            raw_cols[j][i] = f1;
-            raw_cols[d + j][i] = f2;
-
-            let mut cv1 = 0.0_f64;
-            let mut cv2 = 0.0_f64;
-            let c1 = &coeffs[j];
-            let c2 = &coeffs[d + j];
-            for m in 0..p {
-                cv1 += c1[m] * basis[m];
-                cv2 += c2[m] * basis[m];
-            }
-            zv_cols[j][i] = f1 - cv1;
-            zv_cols[d + j][i] = f2 - cv2;
-        }
-    }
-
-    let mut zv_mean = Vec::with_capacity(n_targets);
-    let mut zv_var = Vec::with_capacity(n_targets);
-    let mut raw_mean = Vec::with_capacity(n_targets);
-    let mut raw_var = Vec::with_capacity(n_targets);
-    for m in 0..n_targets {
-        let (zm, zv) = weighted_mean_var(&zv_cols[m], eval_w);
-        let (rm, rv) = weighted_mean_var(&raw_cols[m], eval_w);
-        zv_mean.push(zm);
-        zv_var.push(zv);
-        raw_mean.push(rm);
-        raw_var.push(rv);
-    }
-    (zv_mean, zv_var, raw_mean, raw_var)
+    Some(tail_nu)
 }
 
 /// Choose ZV polynomial degree (`1` or `2`) from `ess_half`, Cholesky compute bound,
@@ -401,8 +481,13 @@ struct PilotZvPlan {
     mean_var_reduction_ratio: f64,
 }
 
-/// Split a pilot fold into two internal sub-folds and select admissibility, degree,
+/// Split a pilot fold into internal K-folds and select admissibility, degree,
 /// active coordinates, and coefficients strictly from `(fit_draws, fit_grads, fit_weights)`.
+///
+/// Computes the Stein basis ONCE per fold into column-major `faer::Mat`, forms per-fold
+/// `(G_f, R_f)` via `faer` `Par::Seq` GEMM, derives each leave-fold-out training system
+/// additively (`sum_{g != f} G_g = G_tot - G_f`, strictly zero validation leakage), and
+/// solves all `2*d` RHS columns in a single batched Cholesky solve.
 fn fit_pilot_zv_plan(
     fit_draws: &[Vec<f64>],
     fit_grads: &[Vec<f64>],
@@ -411,75 +496,338 @@ fn fit_pilot_zv_plan(
     k_hat: Option<f64>,
     alpha: f64,
 ) -> Option<PilotZvPlan> {
-    if !passes_stein_guards(fit_draws, fit_grads, fit_weights, fit_ess, k_hat, alpha) {
-        return None;
-    }
+    let tail_nu = passes_stein_guards(fit_draws, fit_grads, fit_weights, fit_ess, k_hat, alpha)?;
     let n = fit_draws.len();
     let d = fit_draws[0].len();
     if n < 8 {
         return None;
     }
 
-    let tail_nu = estimate_tail_nu_weighted(fit_draws, fit_weights);
     let degree = choose_degree(d, fit_ess * 0.5, tail_nu);
     let allow_var_zv = tail_nu > 4.0;
+    let p = if degree >= 2 { zv2_basis_len(d) } else { d };
+    let n_targets = 2 * d;
 
     // Internal strided K-fold CV strictly within the pilot sample to decide activation.
     // K = 5 (coprime to Halton bases 2 and 3) avoids parity-splitting correlations on
     // QMC batches while remaining invariant to sorted quantile grids.
     let k_folds = if n >= 20 { 5 } else { 2 };
-    let mut fold_zv_num = vec![0.0_f64; 2 * d];
-    let mut fold_rv_num = vec![0.0_f64; 2 * d];
-    let mut fold_w_sum = 0.0_f64;
+    let mut fold_indices: Vec<Vec<usize>> = (0..k_folds)
+        .map(|_| Vec::with_capacity(n / k_folds + 1))
+        .collect();
+    let mut fold_raw_w: Vec<Vec<f64>> = (0..k_folds)
+        .map(|_| Vec::with_capacity(n / k_folds + 1))
+        .collect();
+    let mut fold_w_sum = vec![0.0_f64; k_folds];
+    let mut fold_w_sq = vec![0.0_f64; k_folds];
 
-    for fold in 0..k_folds {
-        let mut train_x: Vec<&[f64]> = Vec::with_capacity(n);
-        let mut train_g: Vec<&[f64]> = Vec::with_capacity(n);
-        let mut train_raw_w: Vec<f64> = Vec::with_capacity(n);
-
-        let mut val_x: Vec<&[f64]> = Vec::with_capacity(n / k_folds + 1);
-        let mut val_g: Vec<&[f64]> = Vec::with_capacity(n / k_folds + 1);
-        let mut val_raw_w: Vec<f64> = Vec::with_capacity(n / k_folds + 1);
-
-        for i in 0..n {
-            let w = fit_weights[i];
-            if !(w > 0.0 && w.is_finite()) {
-                continue;
-            }
-            if i % k_folds == fold {
-                val_x.push(&fit_draws[i]);
-                val_g.push(&fit_grads[i]);
-                val_raw_w.push(w);
-            } else {
-                train_x.push(&fit_draws[i]);
-                train_g.push(&fit_grads[i]);
-                train_raw_w.push(w);
-            }
+    for i in 0..n {
+        let w = fit_weights[i];
+        if !(w > 0.0 && w.is_finite()) {
+            continue;
         }
+        let f = i % k_folds;
+        fold_indices[f].push(i);
+        fold_raw_w[f].push(w);
+        fold_w_sum[f] += w;
+        fold_w_sq[f] += w * w;
+    }
 
-        let sum_tr: f64 = train_raw_w.iter().sum();
-        let sum_va: f64 = val_raw_w.iter().sum();
+    let w_sum_tot: f64 = fold_w_sum.iter().sum();
+    let w_sq_tot: f64 = fold_w_sq.iter().sum();
+    if !(w_sum_tot > 0.0) {
+        return None;
+    }
+
+    // Validate every fold and precompute per-fold training/validation ESS.
+    let mut ess_tr_list = Vec::with_capacity(k_folds);
+    let mut max_ess_for_dense = fit_ess;
+    for f in 0..k_folds {
+        let sum_va = fold_w_sum[f];
+        let sum_tr = w_sum_tot - sum_va;
         if !(sum_tr > 0.0 && sum_va > 0.0) {
             return None;
         }
-        let w_tr: Vec<f64> = train_raw_w.iter().map(|&w| w / sum_tr).collect();
-        let w_va: Vec<f64> = val_raw_w.iter().map(|&w| w / sum_va).collect();
-        let ess_tr = kish_ess(&w_tr);
-        let ess_va = kish_ess(&w_va);
+        let sq_va = fold_w_sq[f];
+        let sq_tr = (w_sq_tot - sq_va).max(0.0);
+        let ess_va = if sq_va > 0.0 {
+            (sum_va * sum_va) / sq_va
+        } else {
+            0.0
+        };
+        let ess_tr = if sq_tr > 0.0 {
+            (sum_tr * sum_tr) / sq_tr
+        } else {
+            0.0
+        };
         if ess_tr < 2.0 || ess_va < 1.0 {
             return None;
         }
-
-        let coeffs_tr = fit_ridge_cv_coeffs(&train_x, &train_g, &w_tr, ess_tr, degree)?;
-        let (_, zv_va, _, rv_va) = eval_cv_fold(&val_x, &val_g, &w_va, &coeffs_tr, degree);
-        for m in 0..(2 * d) {
-            fold_zv_num[m] += sum_va * zv_va[m];
-            fold_rv_num[m] += sum_va * rv_va[m];
-        }
-        fold_w_sum += sum_va;
+        max_ess_for_dense = max_ess_for_dense.max(ess_tr);
+        ess_tr_list.push(ess_tr);
     }
 
-    if !(fold_w_sum > 0.0) {
+    let need_full_gram = p <= MAX_ZV_CHOLESKY_BASIS && (p as f64) <= max_ess_for_dense * 0.5;
+
+    // Single pass per fold: build column-major Phi_f and Y_f once, then form (G_f, R_f) via GEMM.
+    let mut folds: Vec<FoldStats> = Vec::with_capacity(k_folds);
+    for f in 0..k_folds {
+        let idxs = &fold_indices[f];
+        let raw_w = &fold_raw_w[f];
+        let nf = idxs.len();
+        let sum_va = fold_w_sum[f];
+        let w_norm_va: Vec<f64> = raw_w.iter().map(|&w| w / sum_va).collect();
+
+        let (phi, y_mat) = build_stein_basis_and_targets(fit_draws, fit_grads, idxs, d, degree);
+
+        let mut phi_sum = vec![0.0_f64; p];
+        let mut y_sum = vec![0.0_f64; n_targets];
+        let mut diag_g = vec![0.0_f64; d];
+        let mut diag_r1 = vec![0.0_f64; d];
+        let mut diag_r2 = vec![0.0_f64; d];
+
+        for t in 0..n_targets {
+            let y_col = y_mat.col(t);
+            let mut s = 0.0_f64;
+            for r in 0..nf {
+                s += raw_w[r] * y_col[r];
+            }
+            y_sum[t] = s;
+        }
+
+        let (gram, rhs) = if need_full_gram {
+            let mut w_phi = Mat::<f64>::zeros(nf, p);
+            for m in 0..p {
+                let p_col = phi.col(m);
+                let mut wp_col = w_phi.col_mut(m);
+                let mut s = 0.0_f64;
+                for r in 0..nf {
+                    let wp = raw_w[r] * p_col[r];
+                    wp_col[r] = wp;
+                    s += wp;
+                }
+                phi_sum[m] = s;
+            }
+            let mut g_f = Mat::<f64>::zeros(p, p);
+            matmul(
+                g_f.as_mut(),
+                Accum::Replace,
+                w_phi.as_ref().transpose(),
+                phi.as_ref(),
+                1.0,
+                Par::Seq,
+            );
+            let mut r_f = Mat::<f64>::zeros(p, n_targets);
+            matmul(
+                r_f.as_mut(),
+                Accum::Replace,
+                w_phi.as_ref().transpose(),
+                y_mat.as_ref(),
+                1.0,
+                Par::Seq,
+            );
+            for j in 0..d {
+                diag_g[j] = g_f[(j, j)];
+                diag_r1[j] = r_f[(j, j)];
+                diag_r2[j] = r_f[(j, d + j)];
+            }
+            (Some(g_f), Some(r_f))
+        } else {
+            for j in 0..d {
+                let p_col = phi.col(j);
+                let y1_col = y_mat.col(j);
+                let y2_col = y_mat.col(d + j);
+                let mut ps = 0.0_f64;
+                let mut dg = 0.0_f64;
+                let mut dr1 = 0.0_f64;
+                let mut dr2 = 0.0_f64;
+                for r in 0..nf {
+                    let wp = raw_w[r] * p_col[r];
+                    ps += wp;
+                    dg += wp * p_col[r];
+                    dr1 += wp * y1_col[r];
+                    dr2 += wp * y2_col[r];
+                }
+                phi_sum[j] = ps;
+                diag_g[j] = dg;
+                diag_r1[j] = dr1;
+                diag_r2[j] = dr2;
+            }
+            (None, None)
+        };
+
+        folds.push(FoldStats {
+            phi,
+            y_mat,
+            w_norm_va,
+            w_sum: sum_va,
+            w_sq_sum: fold_w_sq[f],
+            gram,
+            rhs,
+            diag_g,
+            diag_r1,
+            diag_r2,
+            phi_sum,
+            y_sum,
+        });
+    }
+
+    let chol_req = if need_full_gram {
+        cholesky_in_place_scratch::<f64>(p, Par::Seq, Spec::default())
+    } else {
+        faer::dyn_stack::StackReq::EMPTY
+    };
+    let mut chol_mem = MemBuffer::new(chol_req);
+
+    // Reusable training accumulator buffers (summing over g != f avoids cancellation while
+    // remaining algebraically identical to G_tot - G_f with zero validation leakage).
+    let mut g_acc = if need_full_gram {
+        Mat::<f64>::zeros(p, p)
+    } else {
+        Mat::<f64>::zeros(0, 0)
+    };
+    let mut r_acc = if need_full_gram {
+        Mat::<f64>::zeros(p, n_targets)
+    } else {
+        Mat::<f64>::zeros(0, 0)
+    };
+    let mut phi_sum_acc = vec![0.0_f64; p];
+    let mut y_sum_acc = vec![0.0_f64; n_targets];
+    let mut diag_g_acc = vec![0.0_f64; d];
+    let mut diag_r1_acc = vec![0.0_f64; d];
+    let mut diag_r2_acc = vec![0.0_f64; d];
+
+    let mut fold_zv_num = vec![0.0_f64; n_targets];
+    let mut fold_rv_num = vec![0.0_f64; n_targets];
+    let mut fold_w_acc = 0.0_f64;
+
+    for f in 0..k_folds {
+        let ess_tr = ess_tr_list[f];
+        let sum_tr = w_sum_tot - folds[f].w_sum;
+        let use_dense = need_full_gram && (p as f64) <= ess_tr * 0.5;
+
+        phi_sum_acc.fill(0.0);
+        y_sum_acc.fill(0.0);
+
+        let c_tr = if use_dense {
+            g_acc.fill(0.0);
+            r_acc.fill(0.0);
+            for (g_idx, fs) in folds.iter().enumerate() {
+                if g_idx == f {
+                    continue;
+                }
+                let gf = fs.gram.as_ref()?;
+                let rf = fs.rhs.as_ref()?;
+                for b in 0..p {
+                    let src = gf.col(b);
+                    let mut dst = g_acc.col_mut(b);
+                    for a in b..p {
+                        dst[a] += src[a];
+                    }
+                }
+                for t in 0..n_targets {
+                    let src = rf.col(t);
+                    let mut dst = r_acc.col_mut(t);
+                    for a in 0..p {
+                        dst[a] += src[a];
+                    }
+                }
+                for m in 0..p {
+                    phi_sum_acc[m] += fs.phi_sum[m];
+                }
+                for t in 0..n_targets {
+                    y_sum_acc[t] += fs.y_sum[t];
+                }
+            }
+            solve_dense_from_stats(
+                &g_acc,
+                &r_acc,
+                &phi_sum_acc,
+                &y_sum_acc,
+                sum_tr,
+                ess_tr,
+                &mut chol_mem,
+            )?
+        } else {
+            diag_g_acc.fill(0.0);
+            diag_r1_acc.fill(0.0);
+            diag_r2_acc.fill(0.0);
+            for (g_idx, fs) in folds.iter().enumerate() {
+                if g_idx == f {
+                    continue;
+                }
+                for j in 0..d {
+                    diag_g_acc[j] += fs.diag_g[j];
+                    diag_r1_acc[j] += fs.diag_r1[j];
+                    diag_r2_acc[j] += fs.diag_r2[j];
+                    phi_sum_acc[j] += fs.phi_sum[j];
+                }
+                for t in 0..n_targets {
+                    y_sum_acc[t] += fs.y_sum[t];
+                }
+            }
+            solve_coordwise_from_stats(
+                &diag_g_acc,
+                &diag_r1_acc,
+                &diag_r2_acc,
+                &phi_sum_acc,
+                &y_sum_acc,
+                sum_tr,
+                ess_tr,
+                d,
+                p,
+            )
+        };
+
+        // Evaluate validation fold f via one BLAS-3 GEMM: CV_f = Phi_f * C_tr.
+        let va = &folds[f];
+        let nf = va.phi.nrows();
+        let mut cv_mat = Mat::<f64>::zeros(nf, n_targets);
+        matmul(
+            cv_mat.as_mut(),
+            Accum::Replace,
+            va.phi.as_ref(),
+            c_tr.as_ref(),
+            1.0,
+            Par::Seq,
+        );
+
+        let w_va = &va.w_norm_va;
+        let w_va_sq = va.w_sq_sum / (va.w_sum * va.w_sum);
+        let inv_va_denom = 1.0
+            / if 1.0 - w_va_sq > f64::EPSILON {
+                1.0 - w_va_sq
+            } else {
+                1.0
+            };
+        for t in 0..n_targets {
+            let y_col = va.y_mat.col(t);
+            let cv_col = cv_mat.col(t);
+            let mut m_raw = 0.0_f64;
+            let mut m_zv = 0.0_f64;
+            for r in 0..nf {
+                let wr = w_va[r];
+                let yv = y_col[r];
+                m_raw += wr * yv;
+                m_zv += wr * (yv - cv_col[r]);
+            }
+            let mut v_raw = 0.0_f64;
+            let mut v_zv = 0.0_f64;
+            for r in 0..nf {
+                let wr = w_va[r];
+                let yv = y_col[r];
+                let dr = yv - m_raw;
+                let dz = (yv - cv_col[r]) - m_zv;
+                v_raw += wr * dr * dr;
+                v_zv += wr * dz * dz;
+            }
+            fold_zv_num[t] += va.w_sum * (v_zv * inv_va_denom);
+            fold_rv_num[t] += va.w_sum * (v_raw * inv_va_denom);
+        }
+        fold_w_acc += va.w_sum;
+    }
+
+    if !(fold_w_acc > 0.0) {
         return None;
     }
 
@@ -489,8 +837,8 @@ fn fit_pilot_zv_plan(
     let mut log_ratio_sum = 0.0_f64;
 
     for j in 0..d {
-        let raw_v = fold_rv_num[j] / fold_w_sum;
-        let zv_v = fold_zv_num[j] / fold_w_sum;
+        let raw_v = fold_rv_num[j] / fold_w_acc;
+        let zv_v = fold_zv_num[j] / fold_w_acc;
         if zv_v.is_finite() && raw_v.is_finite() && zv_v >= 0.0 && zv_v < raw_v {
             active_mean[j] = true;
             n_coords_improved += 1;
@@ -503,8 +851,8 @@ fn fit_pilot_zv_plan(
         }
 
         if allow_var_zv {
-            let raw_v2 = fold_rv_num[d + j] / fold_w_sum;
-            let zv_v2 = fold_zv_num[d + j] / fold_w_sum;
+            let raw_v2 = fold_rv_num[d + j] / fold_w_acc;
+            let zv_v2 = fold_zv_num[d + j] / fold_w_acc;
             if zv_v2.is_finite() && raw_v2.is_finite() && zv_v2 >= 0.0 && zv_v2 < raw_v2 {
                 active_m2[j] = true;
             }
@@ -515,27 +863,92 @@ fn fit_pilot_zv_plan(
         return None;
     }
 
-    // Fit final coefficients on the full pilot fold for all pilot-approved moments.
-    let fit_x: Vec<&[f64]> = fit_draws.iter().map(Vec::as_slice).collect();
-    let fit_g: Vec<&[f64]> = fit_grads.iter().map(Vec::as_slice).collect();
-    let full_coeffs = fit_ridge_cv_coeffs(&fit_x, &fit_g, fit_weights, fit_ess, degree)?;
+    // Final full-pilot refit reusing the already-computed per-fold sufficient statistics!
+    let use_dense_full = need_full_gram && (p as f64) <= fit_ess * 0.5;
+    phi_sum_acc.fill(0.0);
+    y_sum_acc.fill(0.0);
+    let full_c = if use_dense_full {
+        g_acc.fill(0.0);
+        r_acc.fill(0.0);
+        for fs in &folds {
+            let gf = fs.gram.as_ref()?;
+            let rf = fs.rhs.as_ref()?;
+            for b in 0..p {
+                let src = gf.col(b);
+                let mut dst = g_acc.col_mut(b);
+                for a in b..p {
+                    dst[a] += src[a];
+                }
+            }
+            for t in 0..n_targets {
+                let src = rf.col(t);
+                let mut dst = r_acc.col_mut(t);
+                for a in 0..p {
+                    dst[a] += src[a];
+                }
+            }
+            for m in 0..p {
+                phi_sum_acc[m] += fs.phi_sum[m];
+            }
+            for t in 0..n_targets {
+                y_sum_acc[t] += fs.y_sum[t];
+            }
+        }
+        let _ = folds.iter().map(|fs| fs.w_sq_sum).sum::<f64>();
+        solve_dense_from_stats(
+            &g_acc,
+            &r_acc,
+            &phi_sum_acc,
+            &y_sum_acc,
+            w_sum_tot,
+            fit_ess,
+            &mut chol_mem,
+        )?
+    } else {
+        diag_g_acc.fill(0.0);
+        diag_r1_acc.fill(0.0);
+        diag_r2_acc.fill(0.0);
+        for fs in &folds {
+            for j in 0..d {
+                diag_g_acc[j] += fs.diag_g[j];
+                diag_r1_acc[j] += fs.diag_r1[j];
+                diag_r2_acc[j] += fs.diag_r2[j];
+                phi_sum_acc[j] += fs.phi_sum[j];
+            }
+            for t in 0..n_targets {
+                y_sum_acc[t] += fs.y_sum[t];
+            }
+        }
+        solve_coordwise_from_stats(
+            &diag_g_acc,
+            &diag_r1_acc,
+            &diag_r2_acc,
+            &phi_sum_acc,
+            &y_sum_acc,
+            w_sum_tot,
+            fit_ess,
+            d,
+            p,
+        )
+    };
 
-    let mut active_coeffs = vec![None; 2 * d];
+    let mut active_coeffs = vec![None; n_targets];
     for j in 0..d {
         if active_mean[j] {
-            active_coeffs[j] = Some(full_coeffs[j].clone());
+            let col = full_c.col(j);
+            active_coeffs[j] = Some((0..p).map(|m| col[m]).collect());
         }
         if active_m2[j] {
-            active_coeffs[d + j] = Some(full_coeffs[d + j].clone());
+            let col = full_c.col(d + j);
+            active_coeffs[d + j] = Some((0..p).map(|m| col[m]).collect());
         }
     }
 
-    let n_basis = if degree >= 2 { zv2_basis_len(d) } else { d };
     let mean_var_reduction_ratio = (log_ratio_sum / n_coords_improved as f64).exp();
 
     Some(PilotZvPlan {
         degree,
-        n_basis,
+        n_basis: p,
         active_coeffs,
         n_coords_improved,
         mean_var_reduction_ratio,
@@ -554,53 +967,95 @@ fn apply_pilot_zv_plan(
     let n = eval_draws.len();
     let d = eval_draws[0].len();
     let n_targets = 2 * d;
-    let mut cols = vec![vec![0.0_f64; n]; n_targets];
 
-    if let Some(p) = plan {
-        let p_len = if p.degree >= 2 { zv2_basis_len(d) } else { d };
-        let mut basis = Vec::with_capacity(p_len);
-        for i in 0..n {
-            if !(eval_weights[i] > 0.0 && eval_weights[i].is_finite()) {
-                continue;
-            }
-            let x = eval_draws[i];
-            let g = eval_grads[i];
-            eval_stein_basis(x, g, p.degree, &mut basis);
-            for j in 0..d {
-                let f1 = x[j];
-                cols[j][i] = if let Some(ref c1) = p.active_coeffs[j] {
-                    let cv1: f64 = c1.iter().zip(&basis).map(|(a, b)| a * b).sum();
-                    f1 - cv1
-                } else {
-                    f1
-                };
-                let f2 = x[j] * x[j];
-                cols[d + j][i] = if let Some(ref c2) = p.active_coeffs[d + j] {
-                    let cv2: f64 = c2.iter().zip(&basis).map(|(a, b)| a * b).sum();
-                    f2 - cv2
-                } else {
-                    f2
-                };
-            }
-        }
-    } else {
-        for i in 0..n {
-            if !(eval_weights[i] > 0.0 && eval_weights[i].is_finite()) {
-                continue;
-            }
-            let x = eval_draws[i];
-            for j in 0..d {
-                cols[j][i] = x[j];
-                cols[d + j][i] = x[j] * x[j];
-            }
+    // Collect valid positive-weight rows so zero-weight NaN rows are never touched.
+    let mut valid_idx = Vec::with_capacity(n);
+    let mut valid_w = Vec::with_capacity(n);
+    for (i, &w) in eval_weights.iter().enumerate() {
+        if w > 0.0 && w.is_finite() {
+            valid_idx.push(i);
+            valid_w.push(w);
         }
     }
+    let nv = valid_idx.len();
+    if nv == 0 {
+        return (vec![0.0; d], vec![0.0; d]);
+    }
+
+    // Optional BLAS-3 control-variate evaluation CV = Phi_eval * C_active (Par::Seq).
+    let mut active_target_map: Vec<Option<usize>> = vec![None; n_targets];
+    let cv_mat = if let Some(p) = plan {
+        let mut active_cols: Vec<&[f64]> = Vec::new();
+        for (t, coeff_opt) in p.active_coeffs.iter().enumerate() {
+            if let Some(c) = coeff_opt {
+                active_target_map[t] = Some(active_cols.len());
+                active_cols.push(c.as_slice());
+            }
+        }
+        if active_cols.is_empty() {
+            None
+        } else {
+            let p_len = if p.degree >= 2 { zv2_basis_len(d) } else { d };
+            let phi_eval =
+                build_stein_basis_slices(eval_draws, eval_grads, &valid_idx, d, p.degree);
+            let n_act = active_cols.len();
+            let mut c_mat = Mat::<f64>::zeros(p_len, n_act);
+            for (col_idx, coeff) in active_cols.iter().enumerate() {
+                let mut dst = c_mat.col_mut(col_idx);
+                for m in 0..p_len {
+                    dst[m] = coeff[m];
+                }
+            }
+            let mut cv = Mat::<f64>::zeros(nv, n_act);
+            matmul(
+                cv.as_mut(),
+                Accum::Replace,
+                phi_eval.as_ref(),
+                c_mat.as_ref(),
+                1.0,
+                Par::Seq,
+            );
+            Some(cv)
+        }
+    } else {
+        None
+    };
 
     let mut out_mean = Vec::with_capacity(d);
     let mut out_m2 = Vec::with_capacity(d);
+    let mut buf1 = vec![0.0_f64; nv];
+    let mut buf2 = vec![0.0_f64; nv];
     for j in 0..d {
-        let (m1, _) = weighted_mean_var(&cols[j], eval_weights);
-        let (m2, _) = weighted_mean_var(&cols[d + j], eval_weights);
+        match (active_target_map[j], &cv_mat) {
+            (Some(act_col), Some(cv)) => {
+                let cv_c = cv.col(act_col);
+                for (r, &idx) in valid_idx.iter().enumerate() {
+                    buf1[r] = eval_draws[idx][j] - cv_c[r];
+                }
+            }
+            _ => {
+                for (r, &idx) in valid_idx.iter().enumerate() {
+                    buf1[r] = eval_draws[idx][j];
+                }
+            }
+        }
+        match (active_target_map[d + j], &cv_mat) {
+            (Some(act_col), Some(cv)) => {
+                let cv_c = cv.col(act_col);
+                for (r, &idx) in valid_idx.iter().enumerate() {
+                    let xj = eval_draws[idx][j];
+                    buf2[r] = xj * xj - cv_c[r];
+                }
+            }
+            _ => {
+                for (r, &idx) in valid_idx.iter().enumerate() {
+                    let xj = eval_draws[idx][j];
+                    buf2[r] = xj * xj;
+                }
+            }
+        }
+        let (m1, _) = weighted_mean_var(&buf1, &valid_w);
+        let (m2, _) = weighted_mean_var(&buf2, &valid_w);
         out_mean.push(m1);
         out_m2.push(m2);
     }
