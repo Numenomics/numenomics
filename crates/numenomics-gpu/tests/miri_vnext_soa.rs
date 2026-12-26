@@ -12,7 +12,10 @@ use std::thread;
 
 use numenomics_gpu::device::GpuError;
 use numenomics_gpu::vnext_soa::{
-    DoubleFloat, ScratchSlotPool, SoaParticleBuffer, optimal_csir_candidates,
+    AnisotropicGaussianTarget, CheesHmcSoaConfig, DoubleFloat, ForcePrecisionMode,
+    RowMhmcSoaConfig, ScalarAsBatchedTarget, ScratchSlotPool, SoaParticleBuffer,
+    TemperedSmcSoaConfig, optimal_csir_candidates, run_persistent_chees_hmc_soa,
+    run_row_mhmc_soa_batched, run_waste_free_tempered_smc_soa,
 };
 
 #[test]
@@ -374,4 +377,101 @@ fn csir_candidates_ordinary_guards_and_saturation() {
     // Extreme finite cost ratios saturate cleanly to usize::MAX without overflow panic.
     assert_eq!(optimal_csir_candidates(0.0, 1e300, 1, 1e-300), usize::MAX);
     assert_eq!(optimal_csir_candidates(1e20, 1e20, 1, 1.0), usize::MAX);
+}
+
+#[test]
+fn cpu_soa_kernels_miri_soundness() {
+    // 1. Batched ROW-MHMC (serial path, non-multiple-of-align C=3, D=2).
+    let gauss = AnisotropicGaussianTarget {
+        mean: vec![0.25, -0.5],
+        inv_var: vec![1.0, 2.0],
+    };
+    let batched = ScalarAsBatchedTarget(&gauss);
+    let mut q = SoaParticleBuffer::with_default_align(2, 3).unwrap();
+    let mut p = SoaParticleBuffer::with_default_align(2, 3).unwrap();
+    for c in 0..3 {
+        q.set(0, c, 0.1 * f64::from(u32::try_from(c).unwrap()));
+        q.set(1, c, -0.2);
+    }
+    let row_cfg = RowMhmcSoaConfig {
+        n_steps: 2,
+        window_len: 3,
+        step_size: 0.25,
+        eta: 0.5,
+        inv_mass_diag: vec![1.0, 0.5],
+        seed: 17,
+        step_offset: 0,
+    };
+    let row_out = run_row_mhmc_soa_batched(&batched, &mut q, &mut p, &row_cfg).unwrap();
+    assert_eq!(row_out.batch_eval_calls, 1 + 2 * 2);
+    assert!(q.raw_slice().iter().all(|v| v.is_finite()));
+    assert!(p.raw_slice().iter().all(|v| v.is_finite()));
+
+    // 2. Persistent ChEES-HMC (Fp64 + MixedFp32ForcesDoubleFloatMh).
+    for mode in [
+        ForcePrecisionMode::Fp64,
+        ForcePrecisionMode::MixedFp32ForcesDoubleFloatMh,
+    ] {
+        let mut qh = SoaParticleBuffer::with_default_align(2, 4).unwrap();
+        let mut ph = SoaParticleBuffer::with_default_align(2, 4).unwrap();
+        let hmc_cfg = CheesHmcSoaConfig {
+            n_steps: 2,
+            n_leapfrog: 2,
+            step_size: 0.15,
+            momentum_persistence: 0.2,
+            halton_jitter: true,
+            inv_mass_diag: vec![1.0, 0.5],
+            force_precision: mode,
+            seed: 29,
+            step_offset: 0,
+        };
+        let res = run_persistent_chees_hmc_soa(&gauss, &mut qh, &mut ph, &hmc_cfg).unwrap();
+        assert!(res.final_means.iter().all(|v| v.is_finite()));
+    }
+
+    // 3. Waste-Free Tempered SMC (TemperedTarget fused prior + chain_len=2 carry-over).
+    let smc_cfg = TemperedSmcSoaConfig {
+        n_particles: 8,
+        n_ancestors: 4,
+        n_leapfrog: 2,
+        step_size: 0.2,
+        cess_target_fraction: 0.85,
+        max_stages: 2,
+        prior_mean: vec![0.0, 0.0],
+        prior_std: vec![1.5, 1.5],
+        seed: 31,
+    };
+    let smc_res = run_waste_free_tempered_smc_soa(&gauss, &smc_cfg).unwrap();
+    assert!(smc_res.log_z_hat.is_finite());
+    assert!(smc_res.particles.raw_slice().iter().all(|v| v.is_finite()));
+}
+
+#[test]
+fn pool_row_mhmc_scoped_workers_miri_soundness() {
+    // Directly exercises the persistent scoped atomic-epoch worker pool in
+    // `run_row_mhmc_soa_batched` under both Stacked Borrows and Tree Borrows (`pool_` filter).
+    let d = 32;
+    let c = 32;
+    let gauss = AnisotropicGaussianTarget {
+        mean: vec![0.1; d],
+        inv_var: vec![1.0; d],
+    };
+    let batched = ScalarAsBatchedTarget(&gauss);
+    let mut q = SoaParticleBuffer::with_default_align(d, c).unwrap();
+    let mut p = SoaParticleBuffer::with_default_align(d, c).unwrap();
+    let cfg = RowMhmcSoaConfig {
+        n_steps: 1,
+        window_len: 2,
+        step_size: 0.1,
+        eta: 0.5,
+        inv_mass_diag: Vec::new(),
+        seed: 77,
+        step_offset: 0,
+    };
+    // Directly calls `run_row_mhmc_soa_batched` at `C=32, D=32`, which engages 2 scoped
+    // OS worker threads + atomic-epoch barrier + RwLock/Mutex tiles without Rayon.
+    let out = run_row_mhmc_soa_batched(&batched, &mut q, &mut p, &cfg).unwrap();
+    assert_eq!(out.batch_eval_calls, 2);
+    assert!(q.raw_slice().iter().all(|v| v.is_finite()));
+    assert!(p.raw_slice().iter().all(|v| v.is_finite()));
 }

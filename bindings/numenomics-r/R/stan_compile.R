@@ -142,10 +142,7 @@ numenomics_compile_stan <- function(
     stanc_args = character(),
     make_args = character(),
     force_recompile = FALSE,
-    cache_dir = getOption(
-      "numenomics.stan_cache_dir",
-      file.path(tempdir(), "numenomics_stan_cache")
-    )) {
+    cache_dir = .stan_cache_dir()) {
   if (!is.null(stan_file)) {
     if (!file.exists(stan_file)) {
       stop("Stan file not found: ", stan_file, call. = FALSE)
@@ -227,6 +224,12 @@ numenomics_compile_stan <- function(
     cpp_options = cpp_options,
     compiled_at = Sys.time()
   )
+}
+
+#' Directory for compiled models, inside the session's temporary directory by default
+#' @keywords internal
+.stan_cache_dir <- function() {
+  getOption("numenomics.stan_cache_dir", file.path(tempdir(), "numenomics_stan_cache"))
 }
 
 #' Construct a `numenomics_stan_model` S3 object

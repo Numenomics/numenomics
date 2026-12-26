@@ -202,6 +202,55 @@ fn v06_early_warmup_exit_and_walnuts_smooth_disable_contracts() {
         v06_schedule::v06_walnuts_smooth_disable(0, 0, u32::MAX, 0, 1),
         0
     );
+
+    // v06_production_max_tree_depth: low/medium-D always 10; clean high-D returns 7 or 8;
+    // any unclean/rough/unsaturated high-D escalates to 10.
+    assert_eq!(
+        v06_schedule::v06_production_max_tree_depth(200, 1, 1, 1, 1, 0, 0),
+        10
+    );
+    assert_eq!(
+        v06_schedule::v06_production_max_tree_depth(0, 1, 1, 1, 1, 0, 0),
+        10
+    );
+    assert_eq!(
+        v06_schedule::v06_production_max_tree_depth(201, 1, 1, 1, 1, 0, 0),
+        7
+    );
+    assert_eq!(
+        v06_schedule::v06_production_max_tree_depth(u32::MAX, 1, 1, 1, 1, 0, 0),
+        7
+    );
+    // Borderline Stage-3 ESS or uneven depth caps moderately at 8.
+    assert_eq!(
+        v06_schedule::v06_production_max_tree_depth(612, 1, 1, 1, 0, 0, 0),
+        8
+    );
+    assert_eq!(
+        v06_schedule::v06_production_max_tree_depth(612, 1, 1, 1, 1, 0, 1),
+        8
+    );
+    assert_eq!(
+        v06_schedule::v06_production_max_tree_depth(612, 1, 1, 1, 0, 0, 1),
+        8
+    );
+    // Any outer-gate violation returns 10.
+    for bad in [
+        (612, 0, 1, 1, 1, 0, 0),
+        (612, 2, 1, 1, 1, 0, 0),
+        (612, 1, 0, 1, 1, 0, 0),
+        (612, 1, 1, 0, 1, 0, 0),
+        (612, 1, 1, 1, 1, 1, 0),
+        (612, 1, 1, 1, 1, u32::MAX, 0),
+    ] {
+        assert_eq!(
+            v06_schedule::v06_production_max_tree_depth(
+                bad.0, bad.1, bad.2, bad.3, bad.4, bad.5, bad.6
+            ),
+            10,
+            "expected depth 10 for {bad:?}"
+        );
+    }
 }
 
 #[test]
@@ -365,7 +414,8 @@ fn density_gate_kernels_match_contracts() {
 #[test]
 fn child_funnels_kernels_match_contracts() {
     use numenomics_kernels::child_funnels::{
-        v06_child_fit_affordable, v06_child_funnels_admit, v06_probe_evals,
+        v06_child_fit_affordable, v06_child_funnels_admit, v06_child_funnels_worthwhile,
+        v06_probe_evals,
     };
     let limit = 1 << 20;
     assert_eq!(v06_probe_evals(24, 244), 24 * 489);
@@ -385,6 +435,17 @@ fn child_funnels_kernels_match_contracts() {
     assert_eq!(v06_child_funnels_admit(0, 244, 650, 1), 0);
     assert_eq!(v06_child_funnels_admit(244, 244, 650, 1), 0);
     assert_eq!(v06_child_funnels_admit(1, 2, u64::MAX, u64::MAX), 0);
+
+    assert_eq!(v06_child_funnels_worthwhile(1, 1000), 1);
+    assert_eq!(v06_child_funnels_worthwhile(1, 999), 0);
+    assert_eq!(v06_child_funnels_worthwhile(4, 500), 1);
+    assert_eq!(v06_child_funnels_worthwhile(4, 499), 0);
+    assert_eq!(v06_child_funnels_worthwhile(limit, 0), 0);
+    assert_eq!(v06_child_funnels_worthwhile(0, limit), 0);
+    assert_eq!(v06_child_funnels_worthwhile(limit, limit), 1);
+    assert_eq!(v06_child_funnels_worthwhile(limit + 1, limit), 0);
+    assert_eq!(v06_child_funnels_worthwhile(limit, limit + 1), 0);
+    assert_eq!(v06_child_funnels_worthwhile(u64::MAX, u64::MAX), 0);
 }
 
 /// The rule in integers that cannot wrap, over every combination of edge values.
@@ -646,4 +707,168 @@ fn heavy_tail_imh_rescue_thin_and_anneal_contracts() {
             }
         }
     }
+}
+
+#[test]
+fn coordinate_symmetry_gate_contracts() {
+    use numenomics_kernels::coordinate_symmetry::{
+        imh_before_symmetry_gate, symmetrize_metric_use_dense,
+    };
+
+    // Only exact (0, 0, 1, 0, 1, 1) enables IMH-before-symmetry.
+    assert_eq!(imh_before_symmetry_gate(0, 0, 1, 0, 1, 1), 1);
+    for bad in [
+        [1, 0, 1, 0, 1, 1],
+        [0, 1, 1, 0, 1, 1],
+        [0, 0, 0, 0, 1, 1],
+        [0, 0, 2, 0, 1, 1],
+        [0, 0, 1, 1, 1, 1],
+        [0, 0, 1, 0, 0, 1],
+        [0, 0, 1, 0, 2, 1],
+        [0, 0, 1, 0, 1, 0],
+        [0, 0, 1, 0, 1, u32::MAX],
+        [u32::MAX, 0, 1, 0, 1, 1],
+    ] {
+        assert_eq!(
+            imh_before_symmetry_gate(bad[0], bad[1], bad[2], bad[3], bad[4], bad[5]),
+            0,
+            "must block IMH-before-symmetry on {bad:?}"
+        );
+    }
+
+    // Dense Reynolds projection requires allow_dense == 1, metric_has_dense == 1, 2 <= dim <= max_dense_dim.
+    for ad in [0_u32, 1, 2, u32::MAX] {
+        for hd in [0_u32, 1, 2, u32::MAX] {
+            for dim in [0_u32, 1, 2, 20, 100, 101, u32::MAX] {
+                for max_d in [0_u32, 1, 2, 100, u32::MAX] {
+                    let expected = u32::from(ad == 1 && hd == 1 && dim >= 2 && dim <= max_d);
+                    assert_eq!(
+                        symmetrize_metric_use_dense(ad, hd, dim, max_d),
+                        expected,
+                        "ad={ad} hd={hd} dim={dim} max_d={max_d}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn v08_envelope_gates_exact_and_overflow_free() {
+    use numenomics_kernels::v08_envelope::{
+        v06_cond_gauss_affordable, v06_row_exact_hessian_affordable,
+    };
+
+    // v06_row_exact_hessian_affordable: exact equivalence to
+    // `1 <= dim <= max_dim && 2 * dim + 128 <= warm_left` over u128, including u64::MAX edges.
+    let dims = [
+        0_u64,
+        1,
+        2,
+        64,
+        256,
+        257,
+        512,
+        1024,
+        1025,
+        u64::MAX / 2,
+        u64::MAX,
+    ];
+    let warms = [
+        0_u64,
+        127,
+        128,
+        129,
+        130,
+        640,
+        641,
+        642,
+        1152,
+        2175,
+        2176,
+        u64::MAX - 1,
+        u64::MAX,
+    ];
+    let max_dims = [0_u64, 1, 256, 1024, u64::MAX];
+    for &dim in &dims {
+        for &warm in &warms {
+            for &max_dim in &max_dims {
+                let expected = u32::from(
+                    dim >= 1 && dim <= max_dim && u128::from(dim) * 2 + 128 <= u128::from(warm),
+                );
+                assert_eq!(
+                    v06_row_exact_hessian_affordable(dim, warm, max_dim),
+                    expected,
+                    "dim={dim} warm={warm} max_dim={max_dim}"
+                );
+            }
+        }
+    }
+
+    // v06_cond_gauss_affordable: exact equivalence to
+    // `2 <= dim <= 256 && 80 + 6 * dim <= warm_left / 4` over u128, including u64::MAX edges.
+    let cg_dims = [0_u64, 1, 2, 3, 64, 65, 150, 256, 257, u64::MAX];
+    let cg_warms = [
+        0_u64,
+        367,
+        368,
+        371,
+        372,
+        1855,
+        1856,
+        3919,
+        3920,
+        6463,
+        6464,
+        u64::MAX - 3,
+        u64::MAX,
+    ];
+    for &dim in &cg_dims {
+        for &warm in &cg_warms {
+            let expected = u32::from(
+                (2..=256).contains(&dim) && 80 + 6 * u128::from(dim) <= u128::from(warm / 4),
+            );
+            assert_eq!(
+                v06_cond_gauss_affordable(dim, warm),
+                expected,
+                "dim={dim} warm={warm}"
+            );
+        }
+    }
+}
+
+/// The split of a budget between search and kernel over every combination of edge values, in
+/// integers that cannot wrap.
+#[test]
+fn warmup_split_contracts() {
+    use numenomics_kernels::warmup_split::{v06_kernel_warmup_share, v06_search_share};
+    let edges = [
+        0,
+        1,
+        4,
+        5,
+        9,
+        10,
+        9_000_000,
+        30_000_000,
+        u64::MAX / 2,
+        u64::MAX - 1,
+        u64::MAX,
+    ];
+    for left in edges {
+        let floor = |left: u64| u128::from(left / 5) * 2;
+        for window in edges {
+            let most = v06_search_share(window, left);
+            assert!(most <= window && u128::from(most) + floor(left) <= u128::from(left));
+            for spent in [0, most / 2, most] {
+                let rest = left - spent;
+                let kernel = v06_kernel_warmup_share(window - spent, rest);
+                assert!(kernel <= rest && u128::from(kernel) >= floor(rest));
+                assert!(kernel >= (window - spent).min(rest));
+            }
+        }
+    }
+    // A search that used up the 9 s of warmup in a run of 30 s leaves the kernel 8.4 s.
+    assert_eq!(v06_search_share(9_000_000, 30_000_000), 9_000_000);
+    assert_eq!(v06_kernel_warmup_share(0, 21_000_000), 8_400_000);
 }

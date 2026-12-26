@@ -137,6 +137,52 @@ impl IndexedEventHeap {
         self.times[coord]
     }
 
+    /// Read-only 4-ary heap DFS collecting all entries `(time, coord, kind)` with
+    /// `time <= t_limit` without mutating the heap.
+    ///
+    /// Returns `true` if all matching entries were collected within `max_cands`, or `false`
+    /// early if the window contains more than `max_cands` entries (signaling the caller to
+    /// shrink `Delta`).
+    fn collect_le_capped(
+        &self,
+        t_limit: f64,
+        max_cands: usize,
+        stack: &mut Vec<usize>,
+        out: &mut Vec<(f64, usize, EventKind)>,
+    ) -> bool {
+        out.clear();
+        stack.clear();
+        let n = self.heap.len();
+        if n == 0 {
+            return true;
+        }
+        let root_c = self.heap[0] as usize;
+        let root_t = self.times[root_c];
+        if !root_t.is_finite() || root_t > t_limit {
+            return true;
+        }
+        stack.push(0);
+        while let Some(idx) = stack.pop() {
+            let c = self.heap[idx] as usize;
+            let tc = self.times[c];
+            if tc <= t_limit {
+                if out.len() >= max_cands {
+                    return false;
+                }
+                out.push((tc, c, EventKind::from_u8(self.kinds[c])));
+                let c0 = (idx << 2) + 1;
+                let end = (c0 + 4).min(n);
+                for child in c0..end {
+                    let ch_c = self.heap[child] as usize;
+                    if self.times[ch_c] <= t_limit {
+                        stack.push(child);
+                    }
+                }
+            }
+        }
+        true
+    }
+
     #[inline]
     fn update(&mut self, coord: usize, new_time: f64, kind: EventKind) {
         let old_time = self.times[coord];
@@ -265,6 +311,32 @@ pub trait SpdmpOracle: Sync {
     fn default_init(&self) -> Option<Vec<f64>> {
         None
     }
+
+    /// Returns `true` when [`Self::sticky_rate_lazy`] is strictly independent of other
+    /// coordinates (constant `kappa_i`), allowing the engine to skip memoryless rescheduling
+    /// of stuck neighbors (`v_m == 0.0`) when a coordinate flips velocity.
+    ///
+    /// Defaults to `false` (conservative: always reschedules stuck neighbors for state-dependent
+    /// sticky rates such as [`ImplicitIsingLatticeOracle`] with `ising_j != 0`).
+    #[inline]
+    fn has_constant_sticky_rate(&self) -> bool {
+        false
+    }
+
+    /// Minimum independent-set size required before [`run_windowed_parallel_sticky_zigzag`]
+    /// dispatches event evaluation to Rayon. Cheap `O(1)` oracles (e.g. lattice MRF/Ising)
+    /// benefit from a high threshold to avoid thread-pool barrier overhead, whereas expensive
+    /// interval/subsampled oracles (e.g. [`RayTaylorOracle`]) can lower this threshold.
+    #[inline]
+    fn parallel_eval_threshold(&self) -> usize {
+        512
+    }
+
+    /// Optional oracle-specific specialized execution path for [`run_sequential_sticky_zigzag`]
+    /// (`parallel = false`) and [`run_windowed_parallel_sticky_zigzag`] (`parallel = true`).
+    fn run_specialized_spdmp(&self, _config: &SpdmpConfig, _parallel: bool) -> Option<SpdmpResult> {
+        None
+    }
 }
 
 // ============================================================================
@@ -364,6 +436,11 @@ impl<T: RayIntervalTarget> SpdmpOracle for RayTaylorOracle<T> {
 
     fn velocity_scale(&self, coord: usize) -> f64 {
         self.inner.velocity_scale(coord)
+    }
+
+    #[inline]
+    fn parallel_eval_threshold(&self) -> usize {
+        32
     }
 }
 
@@ -622,7 +699,7 @@ fn compute_next_event<O: SpdmpOracle>(
     coord: usize,
     view: &LazyCoordView<'_>,
     rng: &mut Substream,
-) -> (f64, EventKind) {
+) -> (f64, EventKind, LinearRateBound) {
     let x_i = view.pos(coord);
     let v_i = view.vel(coord);
     let s_i = oracle.velocity_scale(coord);
@@ -632,9 +709,13 @@ fn compute_next_event<O: SpdmpOracle>(
         let rate = s_i * kappa;
         if rate > 0.0 && rate.is_finite() {
             let e = -rng.uniform_f64().ln();
-            return (e / rate, EventKind::Unstick);
+            return (e / rate, EventKind::Unstick, LinearRateBound::constant(0.0));
         }
-        return (f64::INFINITY, EventKind::Unstick);
+        return (
+            f64::INFINITY,
+            EventKind::Unstick,
+            LinearRateBound::constant(0.0),
+        );
     }
 
     // Time to hit zero if moving toward x = 0
@@ -667,7 +748,7 @@ fn compute_next_event<O: SpdmpOracle>(
         kind = EventKind::HitZero;
     }
 
-    (best_t, kind)
+    (best_t, kind, bound)
 }
 
 fn evaluate_non_reflection_event<O: SpdmpOracle>(
@@ -795,11 +876,16 @@ pub fn run_sequential_sticky_zigzag<O: SpdmpOracle>(
     oracle: &O,
     config: &SpdmpConfig,
 ) -> SpdmpResult {
+    if let Some(specialized) = oracle.run_specialized_spdmp(config, false) {
+        return specialized;
+    }
+
     let d = oracle.dim();
     let mut state = EngineState::new(oracle, config);
     let mut sched_bounds = vec![LinearRateBound::constant(0.0); d];
     let mut sched_t = vec![0.0_f64; d];
     let mut trace = Vec::new();
+    let const_kappa = oracle.has_constant_sticky_rate();
 
     for i in 0..d {
         let ep = state.epochs[i];
@@ -816,10 +902,9 @@ pub fn run_sequential_sticky_zigzag<O: SpdmpOracle>(
             last_t: &state.last_t,
             t_now: 0.0,
         };
-        let (b, _) = oracle.event_bound_and_horizon_lazy(i, &view);
-        sched_bounds[i] = b;
+        let (rel_t, kind, bound) = compute_next_event(oracle, i, &view, &mut rng);
+        sched_bounds[i] = bound;
         sched_t[i] = 0.0;
-        let (rel_t, kind) = compute_next_event(oracle, i, &view, &mut rng);
         state.heap.update(i, rel_t, kind);
     }
 
@@ -892,9 +977,11 @@ pub fn run_sequential_sticky_zigzag<O: SpdmpOracle>(
 
             // Sync coord + 1-hop neighbors to t_ev
             for &m in &neighbors_buf {
-                state.sync_coord(m, t_ev);
+                if state.v[m] != 0.0 || state.x[m] != 0.0 {
+                    state.sync_coord(m, t_ev);
+                }
             }
-            // Reschedule coord and all 1-hop neighbors
+            // Reschedule coord and all affected 1-hop neighbors (skip stuck neighbors iff kappa is constant)
             reschedule_with_bound(
                 oracle,
                 &mut state,
@@ -904,6 +991,9 @@ pub fn run_sequential_sticky_zigzag<O: SpdmpOracle>(
                 t_ev,
             );
             for &m in &neighbors_buf {
+                if const_kappa && state.v[m] == 0.0 {
+                    continue;
+                }
                 reschedule_with_bound(oracle, &mut state, &mut sched_bounds, &mut sched_t, m, t_ev);
             }
         } else {
@@ -950,10 +1040,9 @@ fn reschedule_with_bound<O: SpdmpOracle>(
         last_t: &state.last_t,
         t_now,
     };
-    let (b, _) = oracle.event_bound_and_horizon_lazy(coord, &view);
-    sched_bounds[coord] = b;
+    let (rel_t, kind, bound) = compute_next_event(oracle, coord, &view, &mut rng);
+    sched_bounds[coord] = bound;
     sched_t[coord] = t_now;
-    let (rel_t, kind) = compute_next_event(oracle, coord, &view, &mut rng);
     let abs_t = if rel_t.is_finite() {
         t_now + rel_t
     } else {
@@ -973,11 +1062,21 @@ pub fn run_windowed_parallel_sticky_zigzag<O: SpdmpOracle>(
     oracle: &O,
     config: &SpdmpConfig,
 ) -> SpdmpResult {
+    const MIN_WINDOW_DELTA: f64 = 1e-9;
+
+    if let Some(specialized) = oracle.run_specialized_spdmp(config, true) {
+        return specialized;
+    }
+
+    let par_threshold = oracle.parallel_eval_threshold().max(1);
+    let max_window_cands: usize = if par_threshold <= 64 { 128 } else { 16 };
+
     let d = oracle.dim();
     let mut state = EngineState::new(oracle, config);
     let mut sched_bounds = vec![LinearRateBound::constant(0.0); d];
     let mut sched_t = vec![0.0_f64; d];
     let mut trace = Vec::new();
+    let const_kappa = oracle.has_constant_sticky_rate();
 
     for i in 0..d {
         let ep = state.epochs[i];
@@ -994,24 +1093,28 @@ pub fn run_windowed_parallel_sticky_zigzag<O: SpdmpOracle>(
             last_t: &state.last_t,
             t_now: 0.0,
         };
-        let (b, _) = oracle.event_bound_and_horizon_lazy(i, &view);
-        sched_bounds[i] = b;
+        let (rel_t, kind, bound) = compute_next_event(oracle, i, &view, &mut rng);
+        sched_bounds[i] = bound;
         sched_t[i] = 0.0;
-        let (rel_t, kind) = compute_next_event(oracle, i, &view, &mut rng);
         state.heap.update(i, rel_t, kind);
     }
 
-    let mut delta = config.initial_window_delta.clamp(1e-4, 10.0);
+    let mut delta = config.initial_window_delta.clamp(MIN_WINDOW_DELTA, 10.0);
     let mut blocked = vec![false; d];
-    let mut blocked_list: Vec<usize> = Vec::with_capacity(256);
+    let mut blocked_list: Vec<usize> = Vec::with_capacity(64);
 
-    // Pre-collect candidates in [t_base, t_base + delta]
-    let mut candidates: Vec<(f64, usize, EventKind)> = Vec::with_capacity(256);
+    // Hoisted scratch buffers (zero per-round heap allocations)
+    let mut candidates: Vec<(f64, usize, EventKind)> = Vec::with_capacity(max_window_cands);
+    let mut dfs_stack: Vec<usize> = Vec::with_capacity(max_window_cands * 2);
+    let mut ind_set: Vec<(f64, usize, EventKind, u64)> = Vec::with_capacity(max_window_cands);
+    let mut outcomes: Vec<CoordEventOutcome> = Vec::with_capacity(max_window_cands);
+    let mut neighbors_buf: Vec<usize> = Vec::with_capacity(16);
+
     let mut last_event_time = 0.0_f64;
     let mut reached_total_time = false;
 
     while state.n_events < config.max_events {
-        let Some((_, t_min, _)) = state.heap.peek() else {
+        let Some((root_c, t_min, root_k)) = state.heap.peek() else {
             reached_total_time = true;
             break;
         };
@@ -1019,80 +1122,90 @@ pub fn run_windowed_parallel_sticky_zigzag<O: SpdmpOracle>(
             reached_total_time = true;
             break;
         }
-        let t_win_end = (t_min + delta).min(config.total_time);
 
-        // Extract all coordinates with event time <= t_win_end by popping/inspecting
-        // Wait: to keep the heap intact without O(d) scan, we pop events <= t_win_end,
-        // find 1-hop local minima, filter to 2-hop independent set, and push back!
-        candidates.clear();
-        while let Some((c, tc, kc)) = state.heap.peek() {
-            if tc > t_win_end || !tc.is_finite() {
+        // Read-only 4-ary heap DFS over [t_min, t_min + delta] (zero heap pop/re-push churn).
+        // If delta covers > max_window_cands events, shrink delta immediately before sorting.
+        let mut t_win_end = (t_min + delta).min(config.total_time);
+        while !state.heap.collect_le_capped(
+            t_win_end,
+            max_window_cands,
+            &mut dfs_stack,
+            &mut candidates,
+        ) {
+            if delta <= MIN_WINDOW_DELTA {
+                candidates.clear();
+                candidates.push((t_min, root_c, root_k));
                 break;
             }
-            candidates.push((tc, c, kc));
-            state.heap.update(c, f64::INFINITY, kc);
-        }
-        // Restore heap times for all candidates before checking neighborhood minima
-        for &(tc, c, kc) in &candidates {
-            state.heap.update(c, tc, kc);
+            delta = (delta * 0.5).max(MIN_WINDOW_DELTA);
+            t_win_end = (t_min + delta).min(config.total_time);
         }
 
-        // Sort candidates in strict (t, coord) order
-        candidates.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-
-        // Select 2-hop independent set of local minima:
-        // A candidate (t_c, c) is causally safe if no neighbor m in N(c) has t_m < t_c (or equal with m < c).
-        // Furthermore, to guarantee bit-identity with sequential execution, no two selected
-        // coordinates may be in each other's 1-hop neighborhoods or share a neighbor.
-        let mut ind_set: Vec<(f64, usize, EventKind, u64)> = Vec::new();
-        blocked_list.clear();
-
-        for &(tc, c, kc) in &candidates {
-            if state.n_events + (ind_set.len() as u64) >= config.max_events {
-                break;
-            }
-            if blocked[c] {
-                continue;
-            }
-            let mut is_local_min = true;
-            oracle.for_each_neighbor(c, &mut |m| {
-                if m != c {
-                    let tm = state.heap.time_of(m);
-                    if tm < tc || (tm.to_bits() == tc.to_bits() && m < c) {
-                        is_local_min = false;
-                    }
-                    if blocked[m] {
-                        is_local_min = false;
-                    }
-                }
-            });
-            if !is_local_min {
-                continue;
-            }
-
-            // Accept c into 2-hop independent set and mark {c} U N(c) as blocked for this round
+        ind_set.clear();
+        if candidates.len() == 1 {
+            // Fast path: the single heap minimum is trivially a 2-hop independent global minimum.
+            let (tc, c, kc) = candidates[0];
             let ep = state.epochs[c];
             state.epochs[c] = ep + 1;
             ind_set.push((tc, c, kc, ep));
-            blocked[c] = true;
-            blocked_list.push(c);
-            oracle.for_each_neighbor(c, &mut |m| {
-                if !blocked[m] {
-                    blocked[m] = true;
-                    blocked_list.push(m);
-                }
-            });
-        }
+        } else {
+            // Sort candidates in strict (t, coord) order
+            candidates.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
-        for &b in &blocked_list {
-            blocked[b] = false;
+            // Select 2-hop independent set of local minima:
+            // A candidate (t_c, c) is causally safe if no neighbor m in N(c) has t_m < t_c (or equal with m < c).
+            // Furthermore, to guarantee bit-identity with sequential execution, no two selected
+            // coordinates may be in each other's 1-hop neighborhoods or share a neighbor.
+            blocked_list.clear();
+
+            for &(tc, c, kc) in &candidates {
+                if state.n_events + (ind_set.len() as u64) >= config.max_events {
+                    break;
+                }
+                if blocked[c] {
+                    continue;
+                }
+                let mut is_local_min = true;
+                oracle.for_each_neighbor(c, &mut |m| {
+                    if m != c {
+                        let tm = state.heap.time_of(m);
+                        if tm < tc || (tm.to_bits() == tc.to_bits() && m < c) {
+                            is_local_min = false;
+                        }
+                        if blocked[m] {
+                            is_local_min = false;
+                        }
+                    }
+                });
+                if !is_local_min {
+                    continue;
+                }
+
+                // Accept c into 2-hop independent set and mark {c} U N(c) as blocked for this round
+                let ep = state.epochs[c];
+                state.epochs[c] = ep + 1;
+                ind_set.push((tc, c, kc, ep));
+                blocked[c] = true;
+                blocked_list.push(c);
+                oracle.for_each_neighbor(c, &mut |m| {
+                    if !blocked[m] {
+                        blocked[m] = true;
+                        blocked_list.push(m);
+                    }
+                });
+            }
+
+            for &b in &blocked_list {
+                blocked[b] = false;
+            }
         }
 
         if ind_set.is_empty() {
             break;
         }
 
-        // Evaluate all events in `ind_set` in parallel (pure read-only on `state`)
+        // Evaluate all events in `ind_set` (pure read-only on `state`); gate Rayon dispatch by
+        // `oracle.parallel_eval_threshold()` so cheap oracles avoid thread-pool barrier overhead.
         let eval_one = |&(tc, c, kc, ep): &(f64, usize, EventKind, u64)| -> CoordEventOutcome {
             let view = LazyCoordView {
                 x: &state.x,
@@ -1113,14 +1226,20 @@ pub fn run_windowed_parallel_sticky_zigzag<O: SpdmpOracle>(
             )
         };
 
+        outcomes.clear();
         #[cfg(feature = "parallel")]
-        let outcomes: Vec<CoordEventOutcome> = ind_set.par_iter().map(eval_one).collect();
+        if ind_set.len() >= par_threshold {
+            outcomes.par_extend(ind_set.par_iter().map(eval_one));
+        } else {
+            outcomes.extend(ind_set.iter().map(eval_one));
+        }
         #[cfg(not(feature = "parallel"))]
-        let outcomes: Vec<CoordEventOutcome> = ind_set.iter().map(eval_one).collect();
+        {
+            outcomes.extend(ind_set.iter().map(eval_one));
+        }
 
         // Commit outcomes in deterministic (t, coord) order ONLY while each outcome
         // remains the true global heap minimum (guaranteeing 100% bit-identity with sequential).
-        let mut neighbors_buf = Vec::with_capacity(16);
         let mut t_last_ev = t_min;
         let mut committed = 0_usize;
         for (idx, &outcome) in outcomes.iter().enumerate() {
@@ -1170,7 +1289,9 @@ pub fn run_windowed_parallel_sticky_zigzag<O: SpdmpOracle>(
                 neighbors_buf.sort_unstable();
                 neighbors_buf.dedup();
                 for &m in &neighbors_buf {
-                    state.sync_coord(m, t_ev);
+                    if state.v[m] != 0.0 || state.x[m] != 0.0 {
+                        state.sync_coord(m, t_ev);
+                    }
                 }
                 reschedule_with_bound(
                     oracle,
@@ -1181,6 +1302,9 @@ pub fn run_windowed_parallel_sticky_zigzag<O: SpdmpOracle>(
                     t_ev,
                 );
                 for &m in &neighbors_buf {
+                    if const_kappa && state.v[m] == 0.0 {
+                        continue;
+                    }
                     reschedule_with_bound(
                         oracle,
                         &mut state,
@@ -1203,11 +1327,14 @@ pub fn run_windowed_parallel_sticky_zigzag<O: SpdmpOracle>(
         }
 
         // Online Delta throughput tuning
-        if committed == outcomes.len() && committed >= 4 {
-            delta = (delta * 1.1).min(10.0);
-        } else if committed < outcomes.len() || committed <= 1 {
-            let span = (t_last_ev - t_min).max(1e-4);
-            delta = (0.5 * delta + 0.5 * span).clamp(1e-4, 10.0);
+        if committed == outcomes.len() && committed >= 4 && candidates.len() < max_window_cands / 2
+        {
+            delta = (delta * 1.15).min(10.0);
+        } else if committed < outcomes.len() {
+            let span = (t_last_ev - t_min).max(MIN_WINDOW_DELTA);
+            delta = span.max(delta * 0.25).clamp(MIN_WINDOW_DELTA, 10.0);
+        } else if committed <= 1 && candidates.len() <= 2 {
+            delta = (delta * 1.25).min(10.0);
         }
     }
 
@@ -1398,6 +1525,11 @@ impl SpdmpOracle for ImplicitIsingLatticeOracle {
             .copied()
             .unwrap_or(self.vel_scale)
     }
+
+    #[inline]
+    fn has_constant_sticky_rate(&self) -> bool {
+        self.ising_j == 0.0 || self.kappa_0 <= 0.0
+    }
 }
 
 /// Ising-mask spike-and-slab Sticky PDMP oracle on an **arbitrary undirected sparse graph**
@@ -1553,6 +1685,11 @@ impl SpdmpOracle for SparseGraphIsingOracle {
     fn velocity_scale(&self, coord: usize) -> f64 {
         self.vel_scales.get(coord).copied().unwrap_or(1.0)
     }
+
+    #[inline]
+    fn has_constant_sticky_rate(&self) -> bool {
+        self.ising_j == 0.0 || self.kappa_0 <= 0.0
+    }
 }
 
 // ============================================================================
@@ -1605,6 +1742,620 @@ impl SparseCholeskyBarrierOracle {
             col_indices,
         }
     }
+
+    fn scatter_is_symmetric(&self) -> bool {
+        let p = self.p;
+        for r in 0..p {
+            let row_base = r * p;
+            for c in (r + 1)..p {
+                if self.scatter[row_base + c].to_bits() != self.scatter[c * p + r].to_bits() {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Run a single decoupled Cholesky column `col` (`rows col..p`, length `len = p - col`)
+    /// with exact analytic log-barrier simulation (`-n_obs * log L_{c,c}`), `O(len)` cached
+    /// `(quad_x, quad_v)` updates, periodic 1024-event re-anchoring, L1-resident heap, and
+    /// deterministic per-column `Substream(seed, Production, col, 0)`.
+    #[allow(
+        clippy::too_many_lines,
+        clippy::cast_precision_loss,
+        clippy::many_single_char_names,
+        clippy::similar_names
+    )]
+    fn run_single_column(
+        &self,
+        col: usize,
+        config: &SpdmpConfig,
+        symm_scatter: bool,
+    ) -> BarrierColResult {
+        const REANCHOR_INTERVAL: u64 = 1024;
+
+        let p = self.p;
+        let len = p - col;
+        let start = self.col_indices[col][0];
+        let prior_prec = self.prior_prec;
+        let n_obs = self.n_obs;
+        let kappa = self.kappa;
+        let gamma_len = ((len as f64) + 4.0) * f64::EPSILON;
+
+        let mut x = vec![0.0_f64; len];
+        if let Some(ref init_x) = config.init_x {
+            x.copy_from_slice(&init_x[start..start + len]);
+        } else {
+            let s_rr = self.scatter[col * p + col].max(1e-6);
+            x[0] = (n_obs / (s_rr + prior_prec)).sqrt();
+        }
+
+        let mut v = vec![0.0_f64; len];
+        for k in 0..len {
+            let global_i = start + k;
+            let k_kappa = if k == 0 { 0.0 } else { kappa };
+            if x[k] == 0.0 && k_kappa > 0.0 {
+                v[k] = 0.0;
+            } else if let Some(ref signs) = config.init_sign {
+                v[k] = if signs[global_i] >= 0.0 { 1.0 } else { -1.0 };
+            } else {
+                let c_u32 = u32::try_from(global_i).unwrap_or(u32::MAX);
+                let mut init_rng = Substream::new(config.seed, PhaseDomain::Pilot, c_u32, 0);
+                v[k] = if init_rng.uniform_f64() < 0.5 {
+                    1.0
+                } else {
+                    -1.0
+                };
+            }
+        }
+
+        let mut s_row_l1 = vec![0.0_f64; len];
+        for (a, slot) in s_row_l1.iter_mut().enumerate() {
+            let row_base = (col + a) * p + col;
+            let mut l1 = 0.0_f64;
+            for &val in &self.scatter[row_base..row_base + len] {
+                l1 += val.abs();
+            }
+            *slot = l1;
+        }
+
+        let mut quad_x = vec![0.0_f64; len];
+        let mut quad_v = vec![0.0_f64; len];
+
+        let reanchor_quad = |x_cur: &[f64],
+                             v_cur: &[f64],
+                             qx_out: &mut [f64],
+                             qv_out: &mut [f64]|
+         -> (f64, f64, f64, f64) {
+            let mut max_x = 0.0_f64;
+            let mut max_v = 0.0_f64;
+            for b in 0..len {
+                max_x = max_x.max(x_cur[b].abs());
+                max_v = max_v.max(v_cur[b].abs());
+            }
+            for a in 0..len {
+                let row_base = (col + a) * p + col;
+                let s_row = &self.scatter[row_base..row_base + len];
+                let mut qx = 0.0_f64;
+                let mut qv = 0.0_f64;
+                for b in 0..len {
+                    let s_ab = s_row[b];
+                    qx += s_ab * x_cur[b];
+                    qv += s_ab * v_cur[b];
+                }
+                qx_out[a] = qx;
+                qv_out[a] = qv;
+            }
+            (max_x, max_v, gamma_len * max_x, gamma_len * max_v)
+        };
+        let (mut max_abs_x, mut max_abs_v, mut err_qx_scale, mut err_qv_scale) =
+            reanchor_quad(&x, &v, &mut quad_x, &mut quad_v);
+
+        let mut rng = Substream::new(
+            config.seed,
+            PhaseDomain::Production,
+            u32::try_from(col).unwrap_or(u32::MAX),
+            0,
+        );
+
+        let mut sched_bounds = vec![LinearRateBound::constant(0.0); len];
+        let mut sched_t = vec![0.0_f64; len];
+        let mut heap = IndexedEventHeap::new(len);
+
+        let schedule_local = |k: usize,
+                              t_now: f64,
+                              x_cur: &[f64],
+                              v_cur: &[f64],
+                              qx: &[f64],
+                              qv: &[f64],
+                              eqx_s: f64,
+                              eqv_s: f64,
+                              sb: &mut [LinearRateBound],
+                              st: &mut [f64],
+                              hp: &mut IndexedEventHeap,
+                              r: &mut Substream| {
+            let vk = v_cur[k];
+            if vk == 0.0 {
+                let k_kappa = if k == 0 { 0.0 } else { kappa };
+                sb[k] = LinearRateBound::constant(0.0);
+                st[k] = t_now;
+                if k_kappa > 0.0 && k_kappa.is_finite() {
+                    let e = -r.uniform_f64().ln();
+                    hp.update(k, t_now + e / k_kappa, EventKind::Unstick);
+                } else {
+                    hp.update(k, f64::INFINITY, EventKind::Unstick);
+                }
+                return;
+            }
+
+            let xk = x_cur[k];
+            let abs_vk_l1 = vk.abs() * s_row_l1[k];
+            let a = vk * (qx[k] + prior_prec * xk) + abs_vk_l1 * eqx_s;
+            let b = vk * (qv[k] + prior_prec * vk) + abs_vk_l1 * eqv_s;
+            let bound = LinearRateBound::new(a, b);
+            sb[k] = bound;
+            st[k] = t_now;
+
+            let t_zero = if (xk > 0.0 && vk < 0.0) || (xk < 0.0 && vk > 0.0) {
+                let tz = -xk / vk;
+                if tz > 0.0 { tz } else { f64::INFINITY }
+            } else {
+                f64::INFINITY
+            };
+
+            let e_nonbarrier = -r.uniform_f64().ln();
+            let t_nonbarrier = bound.sample_time(e_nonbarrier);
+            let t_barrier = if k == 0 && vk < 0.0 && xk > 0.0 {
+                let e_barrier = -r.uniform_f64().ln();
+                (xk / (-vk)) * (-(-e_barrier / n_obs).exp_m1())
+            } else {
+                f64::INFINITY
+            };
+
+            let mut best_t = t_nonbarrier.min(t_barrier);
+            let mut kind = EventKind::Reflection;
+            if t_zero <= best_t {
+                best_t = t_zero;
+                kind = EventKind::HitZero;
+            }
+            let abs_t = if best_t.is_finite() {
+                t_now + best_t
+            } else {
+                f64::INFINITY
+            };
+            hp.update(k, abs_t, kind);
+        };
+
+        for k in 0..len {
+            schedule_local(
+                k,
+                0.0,
+                &x,
+                &v,
+                &quad_x,
+                &quad_v,
+                err_qx_scale,
+                err_qv_scale,
+                &mut sched_bounds,
+                &mut sched_t,
+                &mut heap,
+                &mut rng,
+            );
+        }
+
+        let (mut sum_active_t, mut sum_x, mut sum_x2) = if config.track_moments {
+            (vec![0.0_f64; len], vec![0.0_f64; len], vec![0.0_f64; len])
+        } else {
+            (Vec::new(), Vec::new(), Vec::new())
+        };
+        let mut trace = Vec::new();
+
+        let mut t_col = 0.0_f64;
+        let mut n_events = 0_u64;
+        let mut n_reflections = 0_u64;
+        let mut n_sticks = 0_u64;
+        let mut n_unsticks = 0_u64;
+        let mut n_thinning_violations = 0_u64;
+        let mut reached_total_time = false;
+
+        while n_events < config.max_events {
+            let Some((i, t_ev, kind)) = heap.peek() else {
+                reached_total_time = true;
+                break;
+            };
+            if !t_ev.is_finite() || t_ev > config.total_time {
+                reached_total_time = true;
+                break;
+            }
+
+            // Column-synchronized O(len) advance for x, moments, and cached quad_x.
+            let dt = t_ev - t_col;
+            if dt > 0.0 {
+                let max_abs_x_old = max_abs_x;
+                let mut new_max_x = 0.0_f64;
+                if config.track_moments && t_ev > config.burnin_time {
+                    let ta = t_col.max(config.burnin_time);
+                    let dt_eff = t_ev - ta;
+                    let s_off = ta - t_col;
+                    let dt_eff_third = dt_eff / 3.0;
+                    for a in 0..len {
+                        let va = v[a];
+                        let x0 = x[a];
+                        if va != 0.0 {
+                            let xa = x0 + va * s_off;
+                            let x1 = x0 + va * dt;
+                            sum_active_t[a] += dt_eff;
+                            sum_x[a] += dt_eff * 0.5 * (xa + x1);
+                            sum_x2[a] += dt_eff_third * (xa * xa + xa * x1 + x1 * x1);
+                            x[a] = x1;
+                            new_max_x = new_max_x.max(x1.abs());
+                        } else if x0 != 0.0 {
+                            sum_active_t[a] += dt_eff;
+                            sum_x[a] += dt_eff * x0;
+                            sum_x2[a] += dt_eff * (x0 * x0);
+                            new_max_x = new_max_x.max(x0.abs());
+                        }
+                    }
+                } else {
+                    for a in 0..len {
+                        let va = v[a];
+                        if va == 0.0 {
+                            new_max_x = new_max_x.max(x[a].abs());
+                        } else {
+                            let x1 = x[a] + va * dt;
+                            x[a] = x1;
+                            new_max_x = new_max_x.max(x1.abs());
+                        }
+                    }
+                }
+                max_abs_x = new_max_x;
+                for a in 0..len {
+                    quad_x[a] += quad_v[a] * dt;
+                }
+                let step_mag =
+                    max_abs_x_old + err_qx_scale + (max_abs_v + err_qv_scale) * dt + max_abs_x;
+                err_qx_scale += err_qv_scale * dt + 6.0 * f64::EPSILON * step_mag;
+                t_col = t_ev;
+            }
+
+            n_events += 1;
+            if config.record_trace {
+                trace.push((t_ev, start + i, kind as u8));
+            }
+
+            let mut velocity_changed = false;
+            let mut dv = 0.0_f64;
+            let mut dx = 0.0_f64;
+
+            match kind {
+                EventKind::Reflection => {
+                    // Exact O(len) dot product for zero-drift thinning evaluation, refreshing quad_x[i].
+                    let s_base = (col + i) * p + col;
+                    let s_slice = &self.scatter[s_base..s_base + len];
+                    let chunks = len / 4;
+                    let mut q0 = 0.0_f64;
+                    let mut q1 = 0.0_f64;
+                    let mut q2 = 0.0_f64;
+                    let mut q3 = 0.0_f64;
+                    for c in 0..chunks {
+                        let k = c * 4;
+                        q0 += s_slice[k] * x[k];
+                        q1 += s_slice[k + 1] * x[k + 1];
+                        q2 += s_slice[k + 2] * x[k + 2];
+                        q3 += s_slice[k + 3] * x[k + 3];
+                    }
+                    let mut exact_qx = (q0 + q1) + (q2 + q3);
+                    for k in (chunks * 4)..len {
+                        exact_qx += s_slice[k] * x[k];
+                    }
+                    quad_x[i] = exact_qx;
+
+                    let x_now = x[i];
+                    let v_now = v[i];
+                    let mut grad = prior_prec * x_now + exact_qx;
+                    if i == 0 {
+                        grad -= n_obs / x_now.max(1e-300);
+                    }
+                    let actual_rate = (v_now * grad).max(0.0);
+                    let elapsed = (t_ev - sched_t[i]).max(0.0);
+                    let barrier_rate = if i == 0 && v_now < 0.0 && x_now > 0.0 {
+                        n_obs * (-v_now) / x_now
+                    } else {
+                        0.0
+                    };
+                    let upper_rate = sched_bounds[i].eval(elapsed) + barrier_rate;
+                    if actual_rate > upper_rate * (1.0 + 1e-12) + 1e-12 {
+                        n_thinning_violations += 1;
+                    }
+                    let denom = upper_rate.max(actual_rate);
+                    let u = rng.uniform_f64();
+                    if actual_rate > 0.0 && u * denom <= actual_rate {
+                        v[i] = -v_now;
+                        dv = -2.0 * v_now;
+                        n_reflections += 1;
+                        velocity_changed = true;
+                    }
+                }
+                EventKind::HitZero => {
+                    let k_kappa = if i == 0 { 0.0 } else { kappa };
+                    dx = -x[i];
+                    x[i] = 0.0;
+                    if k_kappa > 0.0 {
+                        dv = -v[i];
+                        v[i] = 0.0;
+                        n_sticks += 1;
+                        velocity_changed = true;
+                    }
+                }
+                EventKind::Unstick => {
+                    let sign = if rng.uniform_f64() < 0.5 { 1.0 } else { -1.0 };
+                    dx = -x[i];
+                    x[i] = 0.0;
+                    dv = sign - v[i];
+                    v[i] = sign;
+                    n_unsticks += 1;
+                    velocity_changed = true;
+                }
+                EventKind::HorizonRefresh => {}
+            }
+
+            if n_events.is_multiple_of(REANCHOR_INTERVAL) {
+                let (mx, mv, ex, ev_s) = reanchor_quad(&x, &v, &mut quad_x, &mut quad_v);
+                max_abs_x = mx;
+                max_abs_v = mv;
+                err_qx_scale = ex;
+                err_qv_scale = ev_s;
+            } else if velocity_changed || dx != 0.0 {
+                if symm_scatter {
+                    let s_row_i = &self.scatter[(col + i) * p + col..(col + i) * p + col + len];
+                    if dx == 0.0 {
+                        for a in 0..len {
+                            quad_v[a] += s_row_i[a] * dv;
+                        }
+                    } else if dv == 0.0 {
+                        for a in 0..len {
+                            quad_x[a] += s_row_i[a] * dx;
+                        }
+                    } else {
+                        for a in 0..len {
+                            let s_ai = s_row_i[a];
+                            quad_v[a] += s_ai * dv;
+                            quad_x[a] += s_ai * dx;
+                        }
+                    }
+                } else {
+                    for a in 0..len {
+                        let s_ai = self.scatter[(col + a) * p + (col + i)];
+                        if dv != 0.0 {
+                            quad_v[a] += s_ai * dv;
+                        }
+                        if dx != 0.0 {
+                            quad_x[a] += s_ai * dx;
+                        }
+                    }
+                }
+                if dv != 0.0 {
+                    max_abs_v = max_abs_v.max(v[i].abs());
+                    err_qv_scale += 6.0 * f64::EPSILON * (max_abs_v + err_qv_scale + dv.abs());
+                }
+                if dx != 0.0 {
+                    err_qx_scale += 6.0 * f64::EPSILON * (max_abs_x + err_qx_scale + dx.abs());
+                }
+            }
+
+            schedule_local(
+                i,
+                t_ev,
+                &x,
+                &v,
+                &quad_x,
+                &quad_v,
+                err_qx_scale,
+                err_qv_scale,
+                &mut sched_bounds,
+                &mut sched_t,
+                &mut heap,
+                &mut rng,
+            );
+
+            if velocity_changed {
+                // Skip stuck off-diagonal neighbors (constant kappa -> memoryless unstick clock).
+                for j in 0..len {
+                    if j == i || v[j] == 0.0 {
+                        continue;
+                    }
+                    schedule_local(
+                        j,
+                        t_ev,
+                        &x,
+                        &v,
+                        &quad_x,
+                        &quad_v,
+                        err_qx_scale,
+                        err_qv_scale,
+                        &mut sched_bounds,
+                        &mut sched_t,
+                        &mut heap,
+                        &mut rng,
+                    );
+                }
+            }
+        }
+
+        let budget_exhausted = !reached_total_time;
+        let simulated_time = if budget_exhausted {
+            t_col
+        } else {
+            config.total_time
+        };
+        let dt_rem = simulated_time - t_col;
+        if dt_rem > 0.0 {
+            if config.track_moments && simulated_time > config.burnin_time {
+                let ta = t_col.max(config.burnin_time);
+                let dt_eff = simulated_time - ta;
+                let s_off = ta - t_col;
+                let dt_eff_third = dt_eff / 3.0;
+                for a in 0..len {
+                    let va = v[a];
+                    let x0 = x[a];
+                    let xa = x0 + va * s_off;
+                    let x1 = x0 + va * dt_rem;
+                    if va != 0.0 || x0 != 0.0 {
+                        sum_active_t[a] += dt_eff;
+                    }
+                    sum_x[a] += dt_eff * 0.5 * (xa + x1);
+                    sum_x2[a] += dt_eff_third * (xa * xa + xa * x1 + x1 * x1);
+                    x[a] = x1;
+                }
+            } else {
+                for a in 0..len {
+                    x[a] += v[a] * dt_rem;
+                }
+            }
+        }
+
+        let eff_t = (simulated_time - config.burnin_time).max(1e-12);
+        let (inclusion_probs, posterior_means, posterior_second_moments) = if config.track_moments {
+            (
+                sum_active_t.iter().map(|&t| t / eff_t).collect(),
+                sum_x.iter().map(|&s| s / eff_t).collect(),
+                sum_x2.iter().map(|&s| s / eff_t).collect(),
+            )
+        } else {
+            (Vec::new(), Vec::new(), Vec::new())
+        };
+
+        BarrierColResult {
+            final_x: x,
+            final_v: v,
+            inclusion_probs,
+            posterior_means,
+            posterior_second_moments,
+            simulated_time,
+            budget_exhausted,
+            n_events,
+            n_reflections,
+            n_sticks,
+            n_unsticks,
+            n_thinning_violations,
+            trace,
+        }
+    }
+
+    /// Execute the column-factored analytic log-barrier Sticky Zig-Zag sampler across all `p`
+    /// decoupled columns.
+    ///
+    /// Deterministic per-column `Substream(seed, Production, col, 0)` guarantees **bit-identical**
+    /// results whether `parallel` is `true` or `false`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `config.init_x` is provided with length not equal to `self.dim()`.
+    #[must_use]
+    pub fn run_column_factored(&self, config: &SpdmpConfig, parallel: bool) -> SpdmpResult {
+        let d = self.coords.len();
+        if let Some(ref init_x) = config.init_x {
+            assert_eq!(init_x.len(), d, "init_x length mismatch");
+        }
+        let symm_scatter = self.scatter_is_symmetric();
+
+        #[cfg(feature = "parallel")]
+        let col_results: Vec<BarrierColResult> = if parallel && self.p >= 2 {
+            (0..self.p)
+                .into_par_iter()
+                .map(|col| self.run_single_column(col, config, symm_scatter))
+                .collect()
+        } else {
+            (0..self.p)
+                .map(|col| self.run_single_column(col, config, symm_scatter))
+                .collect()
+        };
+
+        #[cfg(not(feature = "parallel"))]
+        let col_results: Vec<BarrierColResult> = {
+            let _ = parallel;
+            (0..self.p)
+                .map(|col| self.run_single_column(col, config, symm_scatter))
+                .collect()
+        };
+
+        let mut final_x = Vec::with_capacity(d);
+        let mut final_v = Vec::with_capacity(d);
+        let mut inclusion_probs = Vec::with_capacity(if config.track_moments { d } else { 0 });
+        let mut posterior_means = Vec::with_capacity(if config.track_moments { d } else { 0 });
+        let mut posterior_second_moments =
+            Vec::with_capacity(if config.track_moments { d } else { 0 });
+        let mut n_events = 0_u64;
+        let mut n_reflections = 0_u64;
+        let mut n_sticks = 0_u64;
+        let mut n_unsticks = 0_u64;
+        let mut n_thinning_violations = 0_u64;
+        let mut simulated_time = config.total_time;
+        let mut budget_exhausted = false;
+        let mut event_trace = Vec::new();
+
+        for cr in col_results {
+            final_x.extend_from_slice(&cr.final_x);
+            final_v.extend_from_slice(&cr.final_v);
+            if config.track_moments {
+                inclusion_probs.extend_from_slice(&cr.inclusion_probs);
+                posterior_means.extend_from_slice(&cr.posterior_means);
+                posterior_second_moments.extend_from_slice(&cr.posterior_second_moments);
+            }
+            n_events += cr.n_events;
+            n_reflections += cr.n_reflections;
+            n_sticks += cr.n_sticks;
+            n_unsticks += cr.n_unsticks;
+            n_thinning_violations += cr.n_thinning_violations;
+            simulated_time = simulated_time.min(cr.simulated_time);
+            budget_exhausted |= cr.budget_exhausted;
+            if config.record_trace {
+                event_trace.extend_from_slice(&cr.trace);
+            }
+        }
+        if config.record_trace {
+            event_trace.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        }
+
+        SpdmpResult {
+            final_x,
+            final_v,
+            inclusion_probs,
+            posterior_means,
+            posterior_second_moments,
+            final_time: simulated_time,
+            simulated_time,
+            budget_exhausted,
+            n_events,
+            n_reflections,
+            n_sticks,
+            n_unsticks,
+            n_horizon_refreshes: 0,
+            n_thinning_violations,
+            final_window_delta: if parallel {
+                config.initial_window_delta.clamp(1e-9, 10.0)
+            } else {
+                0.0
+            },
+            event_trace,
+        }
+    }
+}
+
+struct BarrierColResult {
+    final_x: Vec<f64>,
+    final_v: Vec<f64>,
+    inclusion_probs: Vec<f64>,
+    posterior_means: Vec<f64>,
+    posterior_second_moments: Vec<f64>,
+    simulated_time: f64,
+    budget_exhausted: bool,
+    n_events: u64,
+    n_reflections: u64,
+    n_sticks: u64,
+    n_unsticks: u64,
+    n_thinning_violations: u64,
+    trace: Vec<(f64, usize, u8)>,
 }
 
 impl SpdmpOracle for SparseCholeskyBarrierOracle {
@@ -1717,6 +2468,18 @@ impl SpdmpOracle for SparseCholeskyBarrierOracle {
         }
         Some(init)
     }
+
+    #[inline]
+    fn has_constant_sticky_rate(&self) -> bool {
+        true
+    }
+
+    fn run_specialized_spdmp(&self, config: &SpdmpConfig, parallel: bool) -> Option<SpdmpResult> {
+        if self.p == 0 || (self.p > 1 && config.max_events < (self.p as u64).saturating_mul(64)) {
+            return None;
+        }
+        Some(self.run_column_factored(config, parallel))
+    }
 }
 
 // ============================================================================
@@ -1737,6 +2500,38 @@ pub trait StickyBpsTarget {
 
     /// Sticky parameter `kappa_i >= 0` for coordinate `i`.
     fn sticky_rate(&self, coord: usize, x: &[f64]) -> f64;
+
+    /// Optional `O(1)` incremental update of the global ray-rate bound `(bound, horizon)`
+    /// when ONLY coordinate `coord` changes from `(old_x, old_v)` to `(new_x, new_v)` at
+    /// elapsed time `dt = t_now - t_ref_bound` since `prev_bound` was computed.
+    ///
+    /// Return `Some((new_bound, new_horizon))` to skip the `O(d)` global state sync and full
+    /// [`Self::ray_rate_bound`] recomputation on single-coordinate stick/unstick events.
+    /// Defaults to `None` (safe fallback: sync all `d` coordinates and call [`Self::ray_rate_bound`]).
+    #[allow(clippy::too_many_arguments)]
+    fn update_ray_bound_on_coord_change(
+        &self,
+        _coord: usize,
+        _old_x: f64,
+        _old_v: f64,
+        _new_x: f64,
+        _new_v: f64,
+        _prev_bound: LinearRateBound,
+        _prev_horizon: f64,
+        _dt: f64,
+    ) -> Option<(LinearRateBound, f64)> {
+        None
+    }
+
+    /// Returns `true` if [`Self::sticky_rate`] depends only on `coord` (not on other
+    /// coordinates `x[j]` for `j != coord`), allowing [`run_sticky_bps`] to sync only
+    /// `coord` in `O(1)` on `HitZero` events instead of syncing all `d` coordinates.
+    ///
+    /// Defaults to `false` (conservative: syncs all coordinates before querying `sticky_rate`).
+    #[inline]
+    fn has_local_sticky_rate(&self) -> bool {
+        false
+    }
 }
 
 /// Configuration for [`run_sticky_bps`].
@@ -1798,12 +2593,82 @@ pub struct StickyBpsResult {
     pub n_unsticks: u64,
 }
 
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn sync_bps_coord(
+    i: usize,
+    t_target: f64,
+    burnin_time: f64,
+    x: &mut [f64],
+    v: &[f64],
+    last_t: &mut [f64],
+    sum_active_t: &mut [f64],
+    sum_x: &mut [f64],
+    sum_x2: &mut [f64],
+) {
+    let t0 = last_t[i];
+    let dt = t_target - t0;
+    if dt <= 0.0 {
+        last_t[i] = t_target;
+        return;
+    }
+    let x0 = x[i];
+    let vi = v[i];
+    let x1 = x0 + vi * dt;
+    if t_target > burnin_time {
+        let ta = t0.max(burnin_time);
+        let dt_eff = t_target - ta;
+        if dt_eff > 0.0 {
+            let xa = x0 + vi * (ta - t0);
+            if vi != 0.0 || x0 != 0.0 {
+                sum_active_t[i] += dt_eff;
+            }
+            sum_x[i] += dt_eff * 0.5 * (xa + x1);
+            sum_x2[i] += (dt_eff / 3.0) * (xa * xa + xa * x1 + x1 * x1);
+        }
+    }
+    x[i] = x1;
+    last_t[i] = t_target;
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn sync_all_bps_coords(
+    t_target: f64,
+    burnin_time: f64,
+    x: &mut [f64],
+    v: &[f64],
+    last_t: &mut [f64],
+    sum_active_t: &mut [f64],
+    sum_x: &mut [f64],
+    sum_x2: &mut [f64],
+) {
+    for i in 0..x.len() {
+        sync_bps_coord(
+            i,
+            t_target,
+            burnin_time,
+            x,
+            v,
+            last_t,
+            sum_active_t,
+            sum_x,
+            sum_x2,
+        );
+    }
+}
+
 /// Run Global-Clock Sticky Bouncy Particle Sampler (`StickyBps`).
 ///
-/// Uses 1 full gradient per reflection + `O(log d)` stick/unstick heap.
+/// Uses lazy per-coordinate timestamps `last_t[i]` so single-coordinate stick/unstick events
+/// sync only 1 coordinate in `O(1)` when the target supports incremental bound updates
+/// ([`StickyBpsTarget::update_ray_bound_on_coord_change`]), syncing all `d` coordinates only
+/// on global reflections, velocity refreshes, and periodic 1024-event drift re-anchors.
 #[must_use]
 #[allow(clippy::too_many_lines)]
 pub fn run_sticky_bps<T: StickyBpsTarget>(target: &T, config: &StickyBpsConfig) -> StickyBpsResult {
+    const REANCHOR_INTERVAL: u32 = 1024;
+
     let d = target.dim();
     let mut rng = Substream::new(config.seed, PhaseDomain::Production, 0, 0);
     let mut x = config.init_x.clone().unwrap_or_else(|| vec![0.1; d]);
@@ -1838,6 +2703,7 @@ pub fn run_sticky_bps<T: StickyBpsTarget>(target: &T, config: &StickyBpsConfig) 
     }
 
     let mut t_now = 0.0_f64;
+    let mut last_t = vec![0.0_f64; d];
     let mut sum_active_t = vec![0.0; d];
     let mut sum_x = vec![0.0; d];
     let mut sum_x2 = vec![0.0; d];
@@ -1852,6 +2718,8 @@ pub fn run_sticky_bps<T: StickyBpsTarget>(target: &T, config: &StickyBpsConfig) 
         f64::INFINITY
     };
 
+    let local_sticky = target.has_local_sticky_rate();
+    let mut inc_updates = 0_u32;
     let mut n_events = 0_u64;
     let mut n_reflections = 0_u64;
     let mut n_refreshes = 0_u64;
@@ -1868,38 +2736,42 @@ pub fn run_sticky_bps<T: StickyBpsTarget>(target: &T, config: &StickyBpsConfig) 
             break;
         }
         n_events += 1;
-
-        // Advance all coordinates from t_now to t_next and accumulate moments
-        let dt = t_next - t_now;
-        if dt > 0.0 {
-            if t_next > config.burnin_time {
-                let ta = t_now.max(config.burnin_time);
-                let dt_eff = t_next - ta;
-                let s_off = ta - t_now;
-                for i in 0..d {
-                    let xa = x[i] + v[i] * s_off;
-                    let xb = x[i] + v[i] * dt;
-                    if v[i] != 0.0 || x[i] != 0.0 {
-                        sum_active_t[i] += dt_eff;
-                    }
-                    sum_x[i] += dt_eff * 0.5 * (xa + xb);
-                    sum_x2[i] += (dt_eff / 3.0) * (xa * xa + xa * xb + xb * xb);
-                    x[i] = xb;
-                }
-            } else {
-                for i in 0..d {
-                    x[i] += v[i] * dt;
-                }
-            }
-            t_now = t_next;
-        }
+        t_now = t_next;
 
         if t_stick <= t_refl && t_stick <= t_refresh {
             let Some((coord, _, kind)) = heap_top else {
                 break;
             };
+            let mut synced_all = false;
             match kind {
                 EventKind::HitZero => {
+                    if local_sticky {
+                        sync_bps_coord(
+                            coord,
+                            t_now,
+                            config.burnin_time,
+                            &mut x,
+                            &v,
+                            &mut last_t,
+                            &mut sum_active_t,
+                            &mut sum_x,
+                            &mut sum_x2,
+                        );
+                    } else {
+                        sync_all_bps_coords(
+                            t_now,
+                            config.burnin_time,
+                            &mut x,
+                            &v,
+                            &mut last_t,
+                            &mut sum_active_t,
+                            &mut sum_x,
+                            &mut sum_x2,
+                        );
+                        synced_all = true;
+                    }
+                    let old_x = x[coord];
+                    let old_v = v[coord];
                     let kappa = target.sticky_rate(coord, &x);
                     x[coord] = 0.0;
                     if kappa > 0.0 {
@@ -1911,19 +2783,111 @@ pub fn run_sticky_bps<T: StickyBpsTarget>(target: &T, config: &StickyBpsConfig) 
                     } else {
                         heap.update(coord, f64::INFINITY, EventKind::HitZero);
                     }
+                    let dt_bound = t_now - t_ref_bound;
+                    if inc_updates < REANCHOR_INTERVAL
+                        && let Some((nb, nh)) = target.update_ray_bound_on_coord_change(
+                            coord, old_x, old_v, 0.0, v[coord], bound, horizon, dt_bound,
+                        )
+                    {
+                        bound = nb;
+                        horizon = nh;
+                        inc_updates += 1;
+                    } else {
+                        if !synced_all {
+                            sync_all_bps_coords(
+                                t_now,
+                                config.burnin_time,
+                                &mut x,
+                                &v,
+                                &mut last_t,
+                                &mut sum_active_t,
+                                &mut sum_x,
+                                &mut sum_x2,
+                            );
+                        }
+                        let (nb, nh) = target.ray_rate_bound(&x, &v);
+                        bound = nb;
+                        horizon = nh;
+                        inc_updates = 0;
+                    }
                 }
                 EventKind::Unstick => {
+                    sync_bps_coord(
+                        coord,
+                        t_now,
+                        config.burnin_time,
+                        &mut x,
+                        &v,
+                        &mut last_t,
+                        &mut sum_active_t,
+                        &mut sum_x,
+                        &mut sum_x2,
+                    );
+                    let old_x = x[coord];
+                    let old_v = v[coord];
                     // Exact flux-weighted release velocity p(v) proportional to |v| * phi(v):
                     // symmetric two-sided Rayleigh(1) with |v| = sqrt(2 * Exp(1)).
                     x[coord] = 0.0;
                     let sign = if rng.uniform_f64() < 0.5 { 1.0 } else { -1.0 };
-                    v[coord] = sign * (-2.0 * rng.uniform_f64().ln()).sqrt();
+                    let new_v = sign * (-2.0 * rng.uniform_f64().ln()).sqrt();
+                    v[coord] = new_v;
                     n_unsticks += 1;
                     heap.update(coord, f64::INFINITY, EventKind::HitZero);
+
+                    let dt_bound = t_now - t_ref_bound;
+                    if inc_updates < REANCHOR_INTERVAL
+                        && let Some((nb, nh)) = target.update_ray_bound_on_coord_change(
+                            coord, old_x, old_v, 0.0, new_v, bound, horizon, dt_bound,
+                        )
+                    {
+                        bound = nb;
+                        horizon = nh;
+                        inc_updates += 1;
+                    } else {
+                        sync_all_bps_coords(
+                            t_now,
+                            config.burnin_time,
+                            &mut x,
+                            &v,
+                            &mut last_t,
+                            &mut sum_active_t,
+                            &mut sum_x,
+                            &mut sum_x2,
+                        );
+                        let (nb, nh) = target.ray_rate_bound(&x, &v);
+                        bound = nb;
+                        horizon = nh;
+                        inc_updates = 0;
+                    }
                 }
-                _ => {}
+                _ => {
+                    sync_all_bps_coords(
+                        t_now,
+                        config.burnin_time,
+                        &mut x,
+                        &v,
+                        &mut last_t,
+                        &mut sum_active_t,
+                        &mut sum_x,
+                        &mut sum_x2,
+                    );
+                    let (nb, nh) = target.ray_rate_bound(&x, &v);
+                    bound = nb;
+                    horizon = nh;
+                    inc_updates = 0;
+                }
             }
         } else if t_refl <= t_refresh {
+            sync_all_bps_coords(
+                t_now,
+                config.burnin_time,
+                &mut x,
+                &v,
+                &mut last_t,
+                &mut sum_active_t,
+                &mut sum_x,
+                &mut sum_x2,
+            );
             let elapsed = t_now - t_ref_bound;
             if elapsed >= horizon * (1.0 - 1e-12) {
                 // Horizon refresh
@@ -1954,8 +2918,22 @@ pub fn run_sticky_bps<T: StickyBpsTarget>(target: &T, config: &StickyBpsConfig) 
                     }
                 }
             }
+            let (nb, nh) = target.ray_rate_bound(&x, &v);
+            bound = nb;
+            horizon = nh;
+            inc_updates = 0;
         } else {
             // Global velocity refreshment
+            sync_all_bps_coords(
+                t_now,
+                config.burnin_time,
+                &mut x,
+                &v,
+                &mut last_t,
+                &mut sum_active_t,
+                &mut sum_x,
+                &mut sum_x2,
+            );
             n_refreshes += 1;
             for i in 0..d {
                 if v[i] != 0.0 {
@@ -1968,11 +2946,12 @@ pub fn run_sticky_bps<T: StickyBpsTarget>(target: &T, config: &StickyBpsConfig) 
                 }
             }
             t_refresh = t_now - rng.uniform_f64().ln() / config.refresh_rate;
+            let (nb, nh) = target.ray_rate_bound(&x, &v);
+            bound = nb;
+            horizon = nh;
+            inc_updates = 0;
         }
 
-        let (nb, nh) = target.ray_rate_bound(&x, &v);
-        bound = nb;
-        horizon = nh;
         t_ref_bound = t_now;
         t_refl = t_now + bound.sample_time(-rng.uniform_f64().ln()).min(horizon);
     }
@@ -1981,27 +2960,18 @@ pub fn run_sticky_bps<T: StickyBpsTarget>(target: &T, config: &StickyBpsConfig) 
     let simulated_time = if budget_exhausted {
         t_now
     } else {
-        // Final advance to config.total_time (safe: no event occurs in (t_now, total_time])
-        let dt = config.total_time - t_now;
-        if dt > 0.0 {
-            let ta = t_now.max(config.burnin_time);
-            let dt_eff = (config.total_time - ta).max(0.0);
-            let s_off = (ta - t_now).max(0.0);
-            for i in 0..d {
-                let xa = x[i] + v[i] * s_off;
-                let xb = x[i] + v[i] * dt;
-                if dt_eff > 0.0 {
-                    if v[i] != 0.0 || x[i] != 0.0 {
-                        sum_active_t[i] += dt_eff;
-                    }
-                    sum_x[i] += dt_eff * 0.5 * (xa + xb);
-                    sum_x2[i] += (dt_eff / 3.0) * (xa * xa + xa * xb + xb * xb);
-                }
-                x[i] = xb;
-            }
-        }
         config.total_time
     };
+    sync_all_bps_coords(
+        simulated_time,
+        config.burnin_time,
+        &mut x,
+        &v,
+        &mut last_t,
+        &mut sum_active_t,
+        &mut sum_x,
+        &mut sum_x2,
+    );
 
     let eff_t = (simulated_time - config.burnin_time).max(1e-12);
     StickyBpsResult {

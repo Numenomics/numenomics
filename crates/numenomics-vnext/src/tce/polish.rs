@@ -12,10 +12,17 @@
 //! Every threshold and parameter is derived from `UserContract` (`epsilon`, `alpha`,
 //! `budget_evals`), dimension `d`, or measured sample statistics — zero magic numbers.
 
+use faer::dyn_stack::{MemBuffer, MemStack};
+use faer::linalg::cholesky::llt::factor::{
+    LltRegularization, cholesky_in_place, cholesky_in_place_scratch,
+};
+use faer::linalg::cholesky::llt::solve::solve_in_place as llt_solve_in_place;
+use faer::linalg::matmul::matmul;
+use faer::{Accum, Mat, Par, Spec};
 use numenomics_core::rng::{PhaseDomain, Substream};
 
 use crate::laws::UserContract;
-use crate::linalg::{chol_log_det, chol_solve, cholesky, mul_lower, solve_lower};
+use crate::linalg::{chol_log_det, cholesky, mul_lower, solve_lower};
 use crate::num::{
     gamma_p, gamma_q, kish_ess, lgamma, mean as vec_mean, norm_quantile, normalize_log_weights,
     van_der_corput, variance as vec_variance, weighted_mean_var,
@@ -483,6 +490,12 @@ fn leading_axis(cov: &[f64], d: usize) -> Vec<f64> {
     v
 }
 
+/// `O(p^3)` Cholesky compute bound per coordinate for [`TriangularShear::fit`]
+/// (matching `stein_zv::MAX_ZV_CHOLESKY_BASIS`): full degree-3 + pairwise cross-terms
+/// are preserved whenever `p_cross <= MAX_SHEAR_BASIS`, dropping gracefully to additive
+/// degree-3/2/1 features beyond the cap.
+const MAX_SHEAR_BASIS: usize = 256;
+
 /// Strictly lower-triangular polynomial shear `T(u)_k = u_k - p_k(u_{0:k-1})`
 /// with exact `O(d)` forward-substitution inverse and unit Jacobian (`det DT === 1`).
 ///
@@ -646,6 +659,10 @@ impl TriangularShear {
 
     /// Fit a ridge-regularized (`lambda = p / N_eff`) strictly lower-triangular
     /// polynomial shear on whitened Half-A draws `u_cloud`.
+    ///
+    /// Uses contiguous column-major `faer::Mat` assembly, `faer` `Par::Seq` BLAS-3 GEMM +
+    /// Cholesky solve per coordinate, and deterministic `crate::par::par_map` over `1..d`
+    /// (bit-identical between serial and parallel builds).
     pub fn fit(u_cloud: &[Vec<f64>], n_eff: f64) -> Self {
         let d = u_cloud.first().map_or(0, Vec::len);
         let n = u_cloud.len();
@@ -653,15 +670,62 @@ impl TriangularShear {
             return Self::identity(d);
         }
         let n_eff_safe = n_eff.max(1.0);
-        // Bound feature count by statistical DoF (n_eff / 2) and sample count (n / 2).
-        let max_p = ((n_eff_safe * 0.5).floor() as usize).min(n / 2).max(1);
+        // Bound feature count by statistical DoF (n_eff / 2), sample count (n / 2),
+        // and the O(p^3) Cholesky cap MAX_SHEAR_BASIS (preserving exact cross-terms for p <= 256).
+        let max_p = ((n_eff_safe * 0.5).floor() as usize)
+            .min(n / 2)
+            .clamp(1, MAX_SHEAR_BASIS);
         let nf = n as f64;
+        let denom_var = (nf - 1.0).max(1.0);
 
-        let mut coords = Vec::with_capacity(d);
-        coords.push(CoordShear::identity());
+        // Precompute contiguous column slices u_cols, u2_cols, u3_cols once in O(n * d).
+        let mut u_cols = vec![vec![0.0_f64; n]; d];
+        let mut u2_cols = vec![vec![0.0_f64; n]; d];
+        let mut u3_cols = vec![vec![0.0_f64; n]; d];
+        for (i, row) in u_cloud.iter().enumerate() {
+            for j in 0..d {
+                let v = row[j];
+                let v2 = v * v;
+                u_cols[j][i] = v;
+                u2_cols[j][i] = v2;
+                u3_cols[j][i] = v2 * v;
+            }
+        }
 
-        let mut scratch = Vec::new();
-        for k in 1..d {
+        // Standardize one raw feature column directly into column `col_idx` of `z_mat`.
+        let standardize_col = |raw: &[f64],
+                               z_mat: &mut Mat<f64>,
+                               col_idx: usize,
+                               feat_mean: &mut [f64],
+                               feat_inv_std: &mut [f64]| {
+            let mut sum = 0.0_f64;
+            for &v in raw {
+                sum += v;
+            }
+            let mean = sum / nf;
+            let mut var_sum = 0.0_f64;
+            for &v in raw {
+                let df = v - mean;
+                var_sum += df * df;
+            }
+            let s2 = var_sum / denom_var;
+            let inv_sd = if mean.is_finite() && s2.is_finite() && s2 > f64::MIN_POSITIVE {
+                1.0 / s2.sqrt()
+            } else {
+                0.0
+            };
+            feat_mean[col_idx] = mean;
+            feat_inv_std[col_idx] = inv_sd;
+            if inv_sd > 0.0 {
+                let mut col = z_mat.col_mut(col_idx);
+                for i in 0..n {
+                    col[i] = (raw[i] - mean) * inv_sd;
+                }
+            }
+        };
+
+        let fitted_tail = crate::par::par_map(d - 1, |idx| {
+            let k = idx + 1;
             let p_cross = 3 * k + k * (k - 1) / 2;
             let (max_deg, include_cross) = if p_cross <= max_p {
                 (3, true)
@@ -672,97 +736,165 @@ impl TriangularShear {
             } else if k <= max_p {
                 (1, false)
             } else {
-                coords.push(CoordShear::identity());
-                continue;
+                return CoordShear::identity();
             };
 
-            eval_coord_features(&u_cloud[0][..k], max_deg, include_cross, &mut scratch);
-            let p = scratch.len();
+            let p = if include_cross { p_cross } else { max_deg * k };
             if p == 0 {
-                coords.push(CoordShear::identity());
-                continue;
+                return CoordShear::identity();
             }
 
-            let mut phi_rows = Vec::with_capacity(n);
+            let mut z_mat = Mat::<f64>::zeros(n, p);
             let mut feat_mean = vec![0.0_f64; p];
-            let mut y_mean = 0.0_f64;
-            for u in u_cloud {
-                eval_coord_features(&u[..k], max_deg, include_cross, &mut scratch);
-                for m in 0..p {
-                    feat_mean[m] += scratch[m];
-                }
-                y_mean += u[k];
-                phi_rows.push(scratch.clone());
-            }
-            for m in &mut feat_mean {
-                *m /= nf;
-            }
-            y_mean /= nf;
+            let mut feat_inv_std = vec![0.0_f64; p];
+            let mut col_idx = 0usize;
 
-            let mut feat_var = vec![0.0_f64; p];
-            for row in &phi_rows {
-                for m in 0..p {
-                    let df = row[m] - feat_mean[m];
-                    feat_var[m] += df * df;
+            for j in 0..k {
+                standardize_col(
+                    &u_cols[j],
+                    &mut z_mat,
+                    col_idx,
+                    &mut feat_mean,
+                    &mut feat_inv_std,
+                );
+                col_idx += 1;
+            }
+            if max_deg >= 2 {
+                for j in 0..k {
+                    standardize_col(
+                        &u2_cols[j],
+                        &mut z_mat,
+                        col_idx,
+                        &mut feat_mean,
+                        &mut feat_inv_std,
+                    );
+                    col_idx += 1;
                 }
             }
-            let denom_var = (nf - 1.0).max(1.0);
-            let feat_inv_std: Vec<f64> = feat_var
-                .iter()
-                .map(|&v| {
-                    let s2 = v / denom_var;
-                    if s2 > f64::MIN_POSITIVE {
-                        1.0 / s2.sqrt()
-                    } else {
-                        0.0
+            if max_deg >= 3 {
+                for j in 0..k {
+                    standardize_col(
+                        &u3_cols[j],
+                        &mut z_mat,
+                        col_idx,
+                        &mut feat_mean,
+                        &mut feat_inv_std,
+                    );
+                    col_idx += 1;
+                }
+            }
+            if include_cross {
+                let mut cross_buf = vec![0.0_f64; n];
+                for a in 0..k {
+                    let ua = &u_cols[a];
+                    for b in (a + 1)..k {
+                        let ub = &u_cols[b];
+                        for i in 0..n {
+                            cross_buf[i] = ua[i] * ub[i];
+                        }
+                        standardize_col(
+                            &cross_buf,
+                            &mut z_mat,
+                            col_idx,
+                            &mut feat_mean,
+                            &mut feat_inv_std,
+                        );
+                        col_idx += 1;
                     }
-                })
-                .collect();
+                }
+            }
 
+            let y_col = &u_cols[k];
+            let y_mean = y_col.iter().sum::<f64>() / nf;
+            if !y_mean.is_finite() {
+                return CoordShear::identity();
+            }
+            let mut dy = Mat::<f64>::zeros(n, 1);
+            {
+                let mut dy_c = dy.col_mut(0);
+                for i in 0..n {
+                    let v = y_col[i] - y_mean;
+                    if !v.is_finite() {
+                        return CoordShear::identity();
+                    }
+                    dy_c[i] = v;
+                }
+            }
+
+            // BLAS-3 Gram G = (1/n) Z^T Z + lambda I and RHS = (1/n) Z^T dy (explicit Par::Seq).
+            let inv_nf = 1.0 / nf;
+            let mut gram = Mat::<f64>::zeros(p, p);
+            matmul(
+                gram.as_mut(),
+                Accum::Replace,
+                z_mat.as_ref().transpose(),
+                z_mat.as_ref(),
+                inv_nf,
+                Par::Seq,
+            );
             let lam = p as f64 / n_eff_safe;
-            let mut gram = vec![0.0_f64; p * p];
-            let mut rhs = vec![0.0_f64; p];
-            for (i, row) in phi_rows.iter().enumerate() {
-                let dy = u_cloud[i][k] - y_mean;
-                for a in 0..p {
-                    let za = (row[a] - feat_mean[a]) * feat_inv_std[a];
-                    if za == 0.0 {
-                        continue;
-                    }
-                    rhs[a] += za * dy;
-                    for b in 0..=a {
-                        let zb = (row[b] - feat_mean[b]) * feat_inv_std[b];
-                        gram[a * p + b] += za * zb;
-                    }
-                }
+            for a in 0..p {
+                gram[(a, a)] += lam;
+            }
+
+            let mut rhs = Mat::<f64>::zeros(p, 1);
+            matmul(
+                rhs.as_mut(),
+                Accum::Replace,
+                z_mat.as_ref().transpose(),
+                dy.as_ref(),
+                inv_nf,
+                Par::Seq,
+            );
+
+            let req = cholesky_in_place_scratch::<f64>(p, Par::Seq, Spec::default());
+            let mut mem = MemBuffer::new(req);
+            if cholesky_in_place(
+                gram.as_mut(),
+                LltRegularization::default(),
+                Par::Seq,
+                MemStack::new(&mut mem),
+                Spec::default(),
+            )
+            .is_err()
+            {
+                return CoordShear::identity();
             }
             for a in 0..p {
-                rhs[a] /= nf;
-                for b in 0..=a {
-                    gram[a * p + b] /= nf;
-                    gram[b * p + a] = gram[a * p + b];
+                let d_a = gram[(a, a)];
+                if !(d_a.is_finite() && d_a > 0.0) {
+                    return CoordShear::identity();
                 }
-                gram[a * p + a] += lam;
+            }
+            llt_solve_in_place(
+                gram.as_ref(),
+                rhs.as_mut(),
+                Par::Seq,
+                MemStack::new(&mut mem),
+            );
+
+            let rhs_col = rhs.col(0);
+            let mut coeffs = Vec::with_capacity(p);
+            for a in 0..p {
+                let c = rhs_col[a];
+                if !c.is_finite() {
+                    return CoordShear::identity();
+                }
+                coeffs.push(c);
             }
 
-            if cholesky(&mut gram, p).is_err() {
-                coords.push(CoordShear::identity());
-                continue;
-            }
-            let coeffs = chol_solve(&gram, p, &rhs);
-            if coeffs.iter().any(|c| !c.is_finite()) {
-                coords.push(CoordShear::identity());
-                continue;
-            }
-            coords.push(CoordShear {
+            CoordShear {
                 max_deg,
                 include_cross,
                 feat_mean,
                 feat_inv_std,
                 coeffs,
-            });
-        }
+            }
+        });
 
+        let mut coords = Vec::with_capacity(d);
+        coords.push(CoordShear::identity());
+        coords.extend(fitted_tail);
         Self { dim: d, coords }
     }
 }

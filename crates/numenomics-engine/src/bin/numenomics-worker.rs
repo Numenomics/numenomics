@@ -37,12 +37,13 @@ use std::process;
 use std::sync::{Arc, Mutex};
 
 use numenomics_engine::cascade::v05::{
-    CascadeKernel, CascadeRunConfig, CascadeRunOutput, run_cascade,
+    CascadeKernel, CascadeRunConfig, CascadeRunOutput, run_cascade as run_cascade_v05,
 };
-use numenomics_engine::cascade::{Trace, TraceSink, V06RunConfig, run_cascade_v06_with_model};
+use numenomics_engine::cascade::{CascadeConfig, Trace, TraceSink, run_cascade_with_model};
 use numenomics_engine::core::oracle::{ExecutionAffinity, LocalOracle};
 use numenomics_engine::ir::ModelGraph;
 use numenomics_engine::stan::{BridgeStanConfig, BridgeStanOracle, NonThreadedPolicy};
+use numenomics_engine::stan_lift::{StanSource, lift_stan_model};
 use numenomics_engine::vnext::target::{SyncHvpOracleTarget, Target};
 #[cfg(unix)]
 use numenomics_vnext::{HardwareProfile, ModelInput, UserContract, infer as infer_vnext};
@@ -171,11 +172,11 @@ fn send_frame(stream: &mut UnixStream, tag: u8, payload: &[u8]) -> Result<(), Wi
     let mut hdr = [0u8; 5];
     hdr[0] = tag;
     hdr[1..5].copy_from_slice(&(payload.len() as u32).to_le_bytes());
-    if payload.len() <= 65536 {
-        let mut msg = Vec::with_capacity(5 + payload.len());
-        msg.extend_from_slice(&hdr);
-        msg.extend_from_slice(payload);
-        send_all(stream, &msg)
+    if payload.len() <= 4091 {
+        let mut stack_buf = [0u8; 4096];
+        stack_buf[..5].copy_from_slice(&hdr);
+        stack_buf[5..5 + payload.len()].copy_from_slice(payload);
+        send_all(stream, &stack_buf[..5 + payload.len()])
     } else {
         send_all(stream, &hdr)?;
         send_all(stream, payload)
@@ -185,23 +186,22 @@ fn send_frame(stream: &mut UnixStream, tag: u8, payload: &[u8]) -> Result<(), Wi
 #[cfg(unix)]
 fn tag_limit(tag: u8) -> usize {
     match tag {
-        TAG_RESP_APPROX_BIN | TAG_RESP_APPROX_V2_BIN => MAX_FRAME_BYTES,
-        TAG_VAL_GRAD_BATCH => 2 * MAX_CONTROL_FRAME_BYTES,
+        TAG_RESP_APPROX_BIN
+        | TAG_RESP_APPROX_V2_BIN
+        | TAG_OP_DENSITY_BATCH
+        | TAG_OP_GRAD_BATCH
+        | TAG_VAL_DENSITY_BATCH
+        | TAG_VAL_GRAD_BATCH => MAX_FRAME_BYTES,
         _ => MAX_CONTROL_FRAME_BYTES,
     }
 }
 
 #[cfg(unix)]
 fn recv_frame(stream: &mut UnixStream) -> Result<(u8, Vec<u8>), WireError> {
-    let mut first = [0u8; 1];
-    recv_exact(stream, &mut first)?;
-    let tag = first[0];
-    let mut len_bytes = [0u8; 4];
-    recv_exact(stream, &mut len_bytes).map_err(|e| match e {
-        WireError::PeerClosed => WireError::Truncated("eof in frame length".to_string()),
-        other => other,
-    })?;
-    let length = u32::from_le_bytes(len_bytes) as usize;
+    let mut hdr = [0u8; 5];
+    recv_exact(stream, &mut hdr)?;
+    let tag = hdr[0];
+    let length = u32::from_le_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
     let limit = tag_limit(tag);
     if length > limit {
         return Err(WireError::FrameTooLarge(format!(
@@ -219,26 +219,235 @@ fn recv_frame(stream: &mut UnixStream) -> Result<(u8, Vec<u8>), WireError> {
 }
 
 #[cfg(unix)]
+fn extend_bytes_from_f64_slice(dst: &mut Vec<u8>, xs: &[f64]) {
+    #[cfg(target_endian = "little")]
+    {
+        let byte_len = std::mem::size_of_val(xs);
+        // SAFETY: `f64` has no padding bytes, `xs` is valid for `xs.len()` elements,
+        // and target endianness is little-endian (matching the wire format).
+        let raw = unsafe { std::slice::from_raw_parts(xs.as_ptr().cast::<u8>(), byte_len) };
+        dst.extend_from_slice(raw);
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        dst.reserve(xs.len() * 8);
+        for &x in xs {
+            dst.extend_from_slice(&x.to_le_bytes());
+        }
+    }
+}
+
+#[cfg(unix)]
+fn copy_f64_slice_from_bytes(bytes: &[u8], out: &mut [f64]) {
+    debug_assert_eq!(bytes.len(), out.len() * 8);
+    #[cfg(target_endian = "little")]
+    {
+        if !out.is_empty() {
+            // SAFETY: `bytes` and `out` are non-overlapping (`bytes` is an immutable borrow and
+            // `out` is a mutable borrow), `bytes.len() == out.len() * 8`, and target endianness
+            // is little-endian. `copy_nonoverlapping` handles unaligned byte slices safely.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    bytes.as_ptr(),
+                    out.as_mut_ptr().cast::<u8>(),
+                    std::mem::size_of_val(out),
+                );
+            }
+        }
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        for (dst, chunk) in out.iter_mut().zip(bytes.chunks_exact(8)) {
+            *dst = f64::from_le_bytes(chunk.try_into().unwrap());
+        }
+    }
+}
+
+#[cfg(unix)]
 fn bytes_from_f64_slice(xs: &[f64]) -> Vec<u8> {
     let mut out = Vec::with_capacity(xs.len() * 8);
-    for &x in xs {
-        out.extend_from_slice(&x.to_le_bytes());
-    }
+    extend_bytes_from_f64_slice(&mut out, xs);
+    out
+}
+
+#[cfg(all(unix, test))]
+fn f64_slice_from_bytes(bytes: &[u8]) -> Vec<f64> {
+    let n = bytes.len() / 8;
+    let mut out = vec![0.0; n];
+    copy_f64_slice_from_bytes(&bytes[..n * 8], &mut out);
     out
 }
 
 #[cfg(unix)]
-fn f64_slice_from_bytes(bytes: &[u8]) -> Vec<f64> {
-    bytes
-        .chunks_exact(8)
-        .map(|c| f64::from_le_bytes(c.try_into().unwrap()))
-        .collect()
+const BROKER_READ_BUF_CAP: usize = 64 * 1024;
+
+/// Reusable buffered framing connection over `UnixStream`.
+///
+/// Reads header + payload in a single `read()` syscall for frames up to 64 KiB and reuses
+/// `send_buf`/`recv_buf` across calls so steady-state oracle roundtrips allocate zero heap bytes.
+#[cfg(unix)]
+struct BrokerConn {
+    stream: UnixStream,
+    read_buf: Vec<u8>,
+    read_pos: usize,
+    read_end: usize,
+    send_buf: Vec<u8>,
+    recv_buf: Vec<u8>,
 }
+
+#[cfg(unix)]
+impl BrokerConn {
+    fn new(stream: UnixStream) -> Self {
+        Self {
+            stream,
+            read_buf: vec![0u8; BROKER_READ_BUF_CAP],
+            read_pos: 0,
+            read_end: 0,
+            send_buf: Vec::with_capacity(4096),
+            recv_buf: Vec::with_capacity(4096),
+        }
+    }
+
+    fn read_exact_buffered(&mut self, mut dst: &mut [u8]) -> Result<(), WireError> {
+        let total = dst.len();
+        let mut got = 0;
+        while !dst.is_empty() {
+            let avail = self.read_end - self.read_pos;
+            if avail > 0 {
+                let take = avail.min(dst.len());
+                dst[..take].copy_from_slice(&self.read_buf[self.read_pos..self.read_pos + take]);
+                self.read_pos += take;
+                dst = &mut dst[take..];
+                got += take;
+                continue;
+            }
+            // Buffer empty: bypass copy for large reads directly into destination.
+            if dst.len() >= self.read_buf.len() {
+                match self.stream.read(dst) {
+                    Ok(0) => {
+                        return if got == 0 {
+                            Err(WireError::PeerClosed)
+                        } else {
+                            Err(WireError::Truncated(format!(
+                                "peer closed after {got} of {total} bytes"
+                            )))
+                        };
+                    }
+                    Ok(n) => {
+                        dst = &mut dst[n..];
+                        got += n;
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(WireError::Io(e)),
+                }
+            } else {
+                match self.stream.read(&mut self.read_buf) {
+                    Ok(0) => {
+                        return if got == 0 {
+                            Err(WireError::PeerClosed)
+                        } else {
+                            Err(WireError::Truncated(format!(
+                                "peer closed after {got} of {total} bytes"
+                            )))
+                        };
+                    }
+                    Ok(n) => {
+                        self.read_pos = 0;
+                        self.read_end = n;
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(WireError::Io(e)),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn recv_frame_into_scratch(&mut self) -> Result<u8, WireError> {
+        let mut hdr = [0u8; 5];
+        self.read_exact_buffered(&mut hdr)?;
+        let tag = hdr[0];
+        let length = u32::from_le_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
+        let limit = tag_limit(tag);
+        if length > limit {
+            return Err(WireError::FrameTooLarge(format!(
+                "tag {tag} announces {length} bytes over {limit}"
+            )));
+        }
+        self.recv_buf.resize(length, 0);
+        if length > 0 {
+            let mut payload = std::mem::take(&mut self.recv_buf);
+            let res = self.read_exact_buffered(&mut payload).map_err(|e| match e {
+                WireError::PeerClosed => WireError::Truncated("eof in frame payload".to_string()),
+                other => other,
+            });
+            self.recv_buf = payload;
+            res?;
+        }
+        Ok(tag)
+    }
+
+    fn send_frame_bytes(&mut self, tag: u8, payload: &[u8]) -> Result<(), WireError> {
+        if payload.len() > MAX_FRAME_BYTES {
+            return Err(WireError::FrameTooLarge(format!("{}", payload.len())));
+        }
+        let mut hdr = [0u8; 5];
+        hdr[0] = tag;
+        hdr[1..5].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+        if payload.len() <= 65536 {
+            self.send_buf.clear();
+            self.send_buf.reserve(5 + payload.len());
+            self.send_buf.extend_from_slice(&hdr);
+            self.send_buf.extend_from_slice(payload);
+            send_all(&mut self.stream, &self.send_buf)
+        } else {
+            send_all(&mut self.stream, &hdr)?;
+            send_all(&mut self.stream, payload)
+        }
+    }
+
+    fn send_f64_frame(&mut self, tag: u8, xs: &[f64]) -> Result<(), WireError> {
+        let byte_len = xs.len().checked_mul(8).ok_or_else(|| {
+            WireError::FrameTooLarge("f64 slice byte length overflow".to_string())
+        })?;
+        if byte_len > MAX_FRAME_BYTES {
+            return Err(WireError::FrameTooLarge(format!("{byte_len}")));
+        }
+        self.send_buf.clear();
+        self.send_buf.reserve(5 + byte_len);
+        self.send_buf.push(tag);
+        self.send_buf
+            .extend_from_slice(&(byte_len as u32).to_le_bytes());
+        extend_bytes_from_f64_slice(&mut self.send_buf, xs);
+        send_all(&mut self.stream, &self.send_buf)
+    }
+
+    fn exchange_f64_raw(
+        &mut self,
+        op: u8,
+        expected: u8,
+        xs: &[f64],
+        expected_f64s: usize,
+    ) -> Result<&[u8], (u8, &'static str)> {
+        self.send_f64_frame(op, xs).expect("send query");
+        let tag = self.recv_frame_into_scratch().expect("read reply");
+        if tag != expected || self.recv_buf.len() != expected_f64s * 8 {
+            let reason = if tag == TAG_ERR_BUDGET {
+                "oracle budget exhausted"
+            } else {
+                "invalid oracle response"
+            };
+            return Err((tag, reason));
+        }
+        Ok(&self.recv_buf)
+    }
+}
+
 #[cfg(unix)]
 struct BrokerOracle {
     scalar_gradients: bool,
     dim: usize,
-    socket: Mutex<UnixStream>,
+    conn: Mutex<BrokerConn>,
 }
 
 #[cfg(unix)]
@@ -247,7 +456,7 @@ impl BrokerOracle {
         Self {
             scalar_gradients,
             dim,
-            socket: Mutex::new(socket),
+            conn: Mutex::new(BrokerConn::new(socket)),
         }
     }
 
@@ -261,43 +470,98 @@ impl BrokerOracle {
         } else {
             (TAG_OP_GRAD, TAG_VAL_GRAD)
         };
-        let values = self.exchange(op, expected, x, 1 + grad.len());
-        if values.len() != 1 + grad.len() {
-            self.fail("invalid oracle response");
+        let mut conn = self.conn.lock().expect("broker socket lock");
+        match conn.exchange_f64_raw(op, expected, x, 1 + grad.len()) {
+            Ok(payload) => {
+                let lp = f64::from_le_bytes(payload[..8].try_into().unwrap());
+                if !grad.is_empty() {
+                    copy_f64_slice_from_bytes(&payload[8..], grad);
+                }
+                lp
+            }
+            Err((_tag, reason)) => {
+                let _ = conn.send_frame_bytes(TAG_RESP_ERR, reason.as_bytes());
+                process::exit(1);
+            }
         }
-        if !grad.is_empty() {
-            grad.copy_from_slice(&values[1..]);
-        }
-        values[0]
     }
 
-    fn exchange(&self, op: u8, expected: u8, x: &[f64], size: usize) -> Vec<f64> {
-        let mut socket = self.socket.lock().expect("broker socket lock");
-        send_frame(&mut socket, op, &bytes_from_f64_slice(x)).expect("send query");
-        let (tag, payload) = recv_frame(&mut socket).expect("read reply");
-        if tag != expected || payload.len() != 8 * size {
-            let reason = if tag == TAG_ERR_BUDGET {
-                "oracle budget exhausted"
-            } else {
-                "invalid oracle response"
-            };
-            let _ = send_frame(&mut socket, TAG_RESP_ERR, reason.as_bytes());
-            process::exit(1);
+    /// Evaluate a flat row-major `[n_rows, dim]` batch of gradients in a single `TAG_OP_GRAD_BATCH`
+    /// roundtrip (falling back to scalar `query` only when `scalar_gradients` is enabled).
+    fn eval_grad_batch(
+        &self,
+        xs_flat: &[f64],
+        n_rows: usize,
+        out_lps: &mut [f64],
+        out_grads: &mut [f64],
+    ) {
+        debug_assert_eq!(xs_flat.len(), n_rows * self.dim);
+        debug_assert_eq!(out_lps.len(), n_rows);
+        debug_assert_eq!(out_grads.len(), n_rows * self.dim);
+        if n_rows == 0 {
+            return;
         }
-        f64_slice_from_bytes(&payload)
+        if self.scalar_gradients || !xs_flat.iter().all(|v| v.is_finite()) {
+            for i in 0..n_rows {
+                let x = &xs_flat[i * self.dim..(i + 1) * self.dim];
+                let g = &mut out_grads[i * self.dim..(i + 1) * self.dim];
+                out_lps[i] = self.query(x, g);
+            }
+            return;
+        }
+        let mut conn = self.conn.lock().expect("broker socket lock");
+        match conn.exchange_f64_raw(
+            TAG_OP_GRAD_BATCH,
+            TAG_VAL_GRAD_BATCH,
+            xs_flat,
+            n_rows * (1 + self.dim),
+        ) {
+            Ok(payload) => {
+                let lp_bytes = n_rows * 8;
+                copy_f64_slice_from_bytes(&payload[..lp_bytes], out_lps);
+                copy_f64_slice_from_bytes(&payload[lp_bytes..], out_grads);
+            }
+            Err((_tag, reason)) => {
+                let _ = conn.send_frame_bytes(TAG_RESP_ERR, reason.as_bytes());
+                process::exit(1);
+            }
+        }
     }
 
-    fn fail(&self, reason: &str) -> ! {
-        if let Ok(mut socket) = self.socket.lock() {
-            let _ = send_frame(&mut socket, TAG_RESP_ERR, reason.as_bytes());
+    /// Evaluate a flat row-major `[n_rows, dim]` batch of log-densities in a single
+    /// `TAG_OP_DENSITY_BATCH` roundtrip.
+    fn eval_density_batch(&self, xs_flat: &[f64], n_rows: usize, out_lps: &mut [f64]) {
+        debug_assert_eq!(xs_flat.len(), n_rows * self.dim);
+        debug_assert_eq!(out_lps.len(), n_rows);
+        if n_rows == 0 {
+            return;
         }
-        process::exit(1);
+        if self.scalar_gradients
+            || env::var_os("CASCADE_SCALAR").is_some()
+            || !xs_flat.iter().all(|v| v.is_finite())
+        {
+            for i in 0..n_rows {
+                let x = &xs_flat[i * self.dim..(i + 1) * self.dim];
+                out_lps[i] = self.query(x, &mut []);
+            }
+            return;
+        }
+        let mut conn = self.conn.lock().expect("broker socket lock");
+        match conn.exchange_f64_raw(TAG_OP_DENSITY_BATCH, TAG_VAL_DENSITY_BATCH, xs_flat, n_rows) {
+            Ok(payload) => {
+                copy_f64_slice_from_bytes(payload, out_lps);
+            }
+            Err((_tag, reason)) => {
+                let _ = conn.send_frame_bytes(TAG_RESP_ERR, reason.as_bytes());
+                process::exit(1);
+            }
+        }
     }
 
     fn send_result_frame(&self, tag: u8, payload: &[u8]) -> Result<(), WireError> {
-        let mut socket = self.socket.lock().expect("broker socket lock");
-        send_frame(&mut socket, tag, payload)?;
-        let _ = recv_frame(&mut socket);
+        let mut conn = self.conn.lock().expect("broker socket lock");
+        conn.send_frame_bytes(tag, payload)?;
+        let _ = conn.recv_frame_into_scratch();
         Ok(())
     }
 }
@@ -325,7 +589,10 @@ impl cascade_next::Density for BrokerOracle {
     }
 
     fn gradients(&self, rows: &[Vec<f64>]) -> Vec<(f64, Vec<f64>)> {
-        if rows.is_empty() || self.scalar_gradients {
+        if rows.is_empty() {
+            return Vec::new();
+        }
+        if self.scalar_gradients {
             return rows
                 .iter()
                 .map(|x| {
@@ -336,32 +603,196 @@ impl cascade_next::Density for BrokerOracle {
                 .collect();
         }
         let n = rows.len();
-        let flat: Vec<f64> = rows.iter().flat_map(|r| r.iter().copied()).collect();
-        let reply = self.exchange(
-            TAG_OP_GRAD_BATCH,
-            TAG_VAL_GRAD_BATCH,
-            &flat,
-            n * (1 + self.dim),
-        );
-        let (values, gradients) = reply.split_at(n);
-        values
-            .iter()
-            .copied()
-            .zip(gradients.chunks_exact(self.dim).map(<[f64]>::to_vec))
+        let mut flat = Vec::with_capacity(n * self.dim);
+        for r in rows {
+            flat.extend_from_slice(r);
+        }
+        let mut lps = vec![0.0; n];
+        let mut grads = vec![0.0; n * self.dim];
+        self.eval_grad_batch(&flat, n, &mut lps, &mut grads);
+        lps.into_iter()
+            .zip(grads.chunks_exact(self.dim).map(<[f64]>::to_vec))
             .collect()
     }
 
     fn log_densities(&self, rows: &[Vec<f64>]) -> Vec<f64> {
-        if rows.is_empty() || self.scalar_gradients || env::var_os("CASCADE_SCALAR").is_some() {
+        if rows.is_empty() {
+            return Vec::new();
+        }
+        if self.scalar_gradients || env::var_os("CASCADE_SCALAR").is_some() {
             return rows.iter().map(|x| self.query(x, &mut [])).collect();
         }
-        let flat: Vec<f64> = rows.iter().flat_map(|r| r.iter().copied()).collect();
-        self.exchange(
-            TAG_OP_DENSITY_BATCH,
-            TAG_VAL_DENSITY_BATCH,
-            &flat,
-            rows.len(),
-        )
+        let n = rows.len();
+        let mut flat = Vec::with_capacity(n * self.dim);
+        for r in rows {
+            flat.extend_from_slice(r);
+        }
+        let mut lps = vec![0.0; n];
+        self.eval_density_batch(&flat, n, &mut lps);
+        lps
+    }
+}
+
+#[cfg(all(test, unix))]
+mod broker_framing_tests {
+    use super::*;
+    use std::thread;
+
+    #[test]
+    fn f64_wire_roundtrip_preserves_special_bit_patterns() {
+        let vals = [
+            0.0_f64,
+            -0.0_f64,
+            1.25,
+            -42.5,
+            f64::MIN_POSITIVE,
+            f64::from_bits(1),
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+            f64::from_bits(0x7ff8_0000_0000_0123),
+        ];
+        let bytes = bytes_from_f64_slice(&vals);
+        assert_eq!(bytes.len(), vals.len() * 8);
+        let decoded = f64_slice_from_bytes(&bytes);
+        for (a, b) in vals.iter().zip(&decoded) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+        // Unaligned copy_f64_slice_from_bytes
+        let mut padded = vec![0x55u8];
+        padded.extend_from_slice(&bytes);
+        let mut out = vec![0.0; vals.len()];
+        copy_f64_slice_from_bytes(&padded[1..], &mut out);
+        for (a, b) in vals.iter().zip(&out) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+    }
+
+    #[test]
+    fn broker_conn_handles_truncation_oversize_short_reads_and_budget_err() {
+        // 1. Clean EOF -> PeerClosed
+        {
+            let (a, b) = UnixStream::pair().unwrap();
+            drop(b);
+            let mut conn = BrokerConn::new(a);
+            assert!(matches!(
+                conn.recv_frame_into_scratch(),
+                Err(WireError::PeerClosed)
+            ));
+        }
+
+        // 2. Truncated header (3 bytes) -> Truncated
+        {
+            let (a, mut b) = UnixStream::pair().unwrap();
+            b.write_all(&[TAG_VAL_GRAD, 0x08, 0x00]).unwrap();
+            drop(b);
+            let mut conn = BrokerConn::new(a);
+            assert!(matches!(
+                conn.recv_frame_into_scratch(),
+                Err(WireError::Truncated(_))
+            ));
+        }
+
+        // 3. Truncated payload -> Truncated
+        {
+            let (a, mut b) = UnixStream::pair().unwrap();
+            let mut hdr = [0u8; 5];
+            hdr[0] = TAG_VAL_GRAD;
+            hdr[1..5].copy_from_slice(&(24u32).to_le_bytes());
+            b.write_all(&hdr).unwrap();
+            b.write_all(&[0u8; 7]).unwrap();
+            drop(b);
+            let mut conn = BrokerConn::new(a);
+            assert!(matches!(
+                conn.recv_frame_into_scratch(),
+                Err(WireError::Truncated(_))
+            ));
+        }
+
+        // 4. Oversized frame length -> FrameTooLarge
+        {
+            let (a, mut b) = UnixStream::pair().unwrap();
+            let mut hdr = [0u8; 5];
+            hdr[0] = TAG_VAL_GRAD;
+            hdr[1..5].copy_from_slice(&((MAX_CONTROL_FRAME_BYTES as u32) + 1).to_le_bytes());
+            b.write_all(&hdr).unwrap();
+            drop(b);
+            let mut conn = BrokerConn::new(a);
+            assert!(matches!(
+                conn.recv_frame_into_scratch(),
+                Err(WireError::FrameTooLarge(_))
+            ));
+        }
+
+        // 5. Partial 1-byte short reads + TAG_ERR_BUDGET error classification
+        {
+            let (a, mut b) = UnixStream::pair().unwrap();
+            let peer = thread::spawn(move || {
+                let (tag, payload) = recv_frame(&mut b).unwrap();
+                assert_eq!(tag, TAG_OP_GRAD);
+                assert_eq!(payload.len(), 16);
+                let mut frame = Vec::new();
+                frame.push(TAG_ERR_BUDGET);
+                frame.extend_from_slice(&(6u32).to_le_bytes());
+                frame.extend_from_slice(b"budget");
+                for &byte in &frame {
+                    b.write_all(&[byte]).unwrap();
+                    thread::yield_now();
+                }
+            });
+            let mut conn = BrokerConn::new(a);
+            let err = conn
+                .exchange_f64_raw(TAG_OP_GRAD, TAG_VAL_GRAD, &[1.0, 2.0], 3)
+                .unwrap_err();
+            assert_eq!(err.0, TAG_ERR_BUDGET);
+            assert!(err.1.contains("budget"));
+            peer.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn broker_oracle_eval_grad_batch_and_empty_batch() {
+        let (worker_sock, mut mock_sock) = UnixStream::pair().unwrap();
+        let oracle = BrokerOracle::new(2, false, worker_sock);
+
+        // Empty batch must return immediately without touching socket
+        oracle.eval_grad_batch(&[], 0, &mut [], &mut []);
+        oracle.eval_density_batch(&[], 0, &mut []);
+
+        let peer = thread::spawn(move || {
+            let (tag, payload) = recv_frame(&mut mock_sock).unwrap();
+            assert_eq!(tag, TAG_OP_GRAD_BATCH);
+            let xs = f64_slice_from_bytes(&payload);
+            assert_eq!(xs.len(), 6); // 3 rows x dim=2
+            let mut reply = Vec::with_capacity(9);
+            for r in 0..3 {
+                let x0 = xs[r * 2];
+                let x1 = xs[r * 2 + 1];
+                reply.push(-0.5 * (x0 * x0 + x1 * x1));
+            }
+            for &x in &xs {
+                reply.push(-x);
+            }
+            send_frame(
+                &mut mock_sock,
+                TAG_VAL_GRAD_BATCH,
+                &bytes_from_f64_slice(&reply),
+            )
+            .unwrap();
+        });
+
+        let xs = [1.0, -2.0, 0.5, 3.0, -1.5, 0.0];
+        let mut lps = [0.0; 3];
+        let mut grads = [0.0; 6];
+        oracle.eval_grad_batch(&xs, 3, &mut lps, &mut grads);
+        peer.join().unwrap();
+
+        assert!((lps[0] - (-2.5)).abs() < 1e-12);
+        assert!((lps[1] - (-4.625)).abs() < 1e-12);
+        assert!((lps[2] - (-1.125)).abs() < 1e-12);
+        for (x, g) in xs.iter().zip(&grads) {
+            assert!((g + x).abs() < 1e-12);
+        }
     }
 }
 #[cfg(unix)]
@@ -1107,7 +1538,7 @@ fn run_broker_mode(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                     enable_cgtt: cfg.enable_cgtt.unwrap_or(true),
                     force_kernel: cfg.force_kernel,
                 };
-                let out = run_cascade(oracle.as_ref(), &cascade_cfg);
+                let out = run_cascade_v05(oracle.as_ref(), &cascade_cfg);
                 let total = out.n_chains() * out.draws_per_chain();
                 if out.abstained || total < 2 {
                     let reason = out
@@ -1176,7 +1607,7 @@ fn run_broker_mode(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                 enable_cgtt: cfg.enable_cgtt.unwrap_or(true),
                 force_kernel: cfg.force_kernel,
             };
-            let out = run_cascade(oracle.as_ref(), &cascade_cfg);
+            let out = run_cascade_v05(oracle.as_ref(), &cascade_cfg);
             let payload = if out.abstained || out.n_chains() == 0 || out.draws_per_chain() < 2 {
                 let reason = out
                     .abstain_reason
@@ -1201,62 +1632,12 @@ fn run_broker_mode(_: Args) -> Result<(), Box<dyn std::error::Error>> {
     Err("--broker-fd requires Unix domain sockets".into())
 }
 
-fn discover_stanc_binary(explicit: Option<&PathBuf>) -> Option<PathBuf> {
-    if let Some(p) = explicit
-        && p.is_file()
-    {
-        return Some(p.clone());
-    }
-    if let Ok(env_p) = env::var("NUMENOMICS_STANC") {
-        let p = PathBuf::from(env_p);
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    if let Ok(path_var) = env::var("PATH") {
-        for dir in env::split_paths(&path_var) {
-            for bin in ["stanc3", "stanc"] {
-                let cand = dir.join(bin);
-                if cand.is_file() {
-                    return Some(cand);
-                }
-            }
-        }
-    }
-    if let Ok(home) = env::var("HOME") {
-        let home_p = PathBuf::from(home);
-        for base in [".bridgestan", ".cmdstan"] {
-            let dir = home_p.join(base);
-            if let Ok(entries) = fs::read_dir(&dir) {
-                let mut versions: Vec<PathBuf> = entries
-                    .filter_map(Result::ok)
-                    .map(|e| e.path().join("bin").join("stanc"))
-                    .filter(|p| p.is_file())
-                    .collect();
-                versions.sort();
-                if let Some(latest) = versions.pop() {
-                    return Some(latest);
-                }
-            }
-        }
-    }
-    None
-}
-
-fn load_data_json_text(data_arg: Option<&str>) -> Option<String> {
-    let raw = data_arg?;
-    let trimmed = raw.trim();
-    if trimmed.starts_with('{') {
-        return Some(trimmed.to_owned());
-    }
-    fs::read_to_string(trimmed).ok()
-}
-
-/// `--trace DIR` (or `NUMENOMICS_V06_TRACE=DIR`): `DIR/trace.jsonl` holds one JSON object per
-/// event; `DIR/<stage>_c<chain>.f64` holds each warmup history as little-endian `f64`:
-/// `[n, d]`, then `n x d` positions, then `n x d` gradients. If a fallback run (e.g. Layer-1
-/// after Layer-2 Schur) writes the same `(stage, chain)` again, it is stored as
-/// `DIR/<stage>_c<chain>_r<k>.f64` so earlier stage histories are never overwritten.
+/// `--trace DIR` (or `NUMENOMICS_CASCADE_TRACE=DIR` / legacy `NUMENOMICS_V06_TRACE=DIR`):
+/// `DIR/trace.jsonl` holds one JSON object per event; `DIR/<stage>_c<chain>.f64` holds each
+/// warmup history as little-endian `f64`: `[n, d]`, then `n x d` positions, then `n x d`
+/// gradients. If a fallback run (e.g. Layer-1 after Layer-2 Schur) writes the same
+/// `(stage, chain)` again, it is stored as `DIR/<stage>_c<chain>_r<k>.f64` so earlier stage
+/// histories are never overwritten.
 struct TraceDir {
     dir: PathBuf,
     seen: std::sync::Mutex<std::collections::HashMap<(String, usize), usize>>,
@@ -1323,255 +1704,100 @@ impl TraceSink for TraceDir {
     }
 }
 
-/// Minimal FIPS 180-4 SHA-256 hex digest (zero extra crate dependencies).
-#[allow(clippy::unreadable_literal)]
-fn sha256_hex(data: &[u8]) -> String {
-    const K: [u32; 64] = [
-        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
-        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
-        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
-        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
-        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
-        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
-        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
-        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
-        0xc67178f2,
-    ];
-    let mut h: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
-        0x5be0cd19,
-    ];
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut msg = data.to_vec();
-    msg.push(0x80);
-    while (msg.len() % 64) != 56 {
-        msg.push(0);
-    }
-    msg.extend_from_slice(&bit_len.to_be_bytes());
-    for chunk in msg.chunks_exact(64) {
-        let mut w = [0u32; 64];
-        for i in 0..16 {
-            w[i] = u32::from_be_bytes([
-                chunk[4 * i],
-                chunk[4 * i + 1],
-                chunk[4 * i + 2],
-                chunk[4 * i + 3],
-            ]);
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
-        }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
-        for i in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ ((!e) & g);
-            let temp1 = hh
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(K[i])
-                .wrapping_add(w[i]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let temp2 = s0.wrapping_add(maj);
-            hh = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(temp1);
-            d = c;
-            c = b;
-            b = a;
-            a = temp1.wrapping_add(temp2);
-        }
-        h[0] = h[0].wrapping_add(a);
-        h[1] = h[1].wrapping_add(b);
-        h[2] = h[2].wrapping_add(c);
-        h[3] = h[3].wrapping_add(d);
-        h[4] = h[4].wrapping_add(e);
-        h[5] = h[5].wrapping_add(f);
-        h[6] = h[6].wrapping_add(g);
-        h[7] = h[7].wrapping_add(hh);
-    }
-    let mut out = String::with_capacity(64);
-    for word in h {
-        use std::fmt::Write as _;
-        let _ = write!(out, "{word:08x}");
-    }
-    out
-}
-
-fn stanc_cache_key(stan_path: &std::path::Path, stanc_path: &std::path::Path) -> Option<String> {
-    let src = fs::read(stan_path).ok()?;
-    // Bypass cache whenever source contains `#include` since included files are not hashed.
-    if src.windows(b"#include".len()).any(|w| w == b"#include") {
-        return None;
-    }
-    let src_hash = sha256_hex(&src);
-    let meta = fs::metadata(stanc_path).ok();
-    let mtime_ns = meta
-        .as_ref()
-        .and_then(|m| m.modified().ok())
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map_or(0, |d| d.as_nanos());
-    let size = meta.as_ref().map_or(0, std::fs::Metadata::len);
-    let stanc_id = format!("{}:{mtime_ns}:{size}", stanc_path.display());
-    Some(format!(
-        "{src_hash}-{}",
-        &sha256_hex(stanc_id.as_bytes())[..16]
-    ))
-}
-
-#[cfg(unix)]
-fn current_unix_uid() -> Option<u32> {
-    use std::os::unix::fs::MetadataExt;
-    fs::metadata("/proc/self")
-        .ok()
-        .map(|m| m.uid())
-        .or_else(|| env::var("UID").ok().and_then(|s| s.parse::<u32>().ok()))
-}
-
-fn ensure_secure_mir_cache_dir() -> Option<PathBuf> {
-    let base = env::var_os("XDG_CACHE_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .map(|p| p.join("numenomics").join("mir"))
-        .or_else(|| {
-            env::var_os("HOME")
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-                .filter(|p| p.is_absolute())
-                .map(|p| p.join(".cache").join("numenomics").join("mir"))
-        });
-
-    #[cfg(unix)]
-    let dir = {
-        use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
-        let uid = current_unix_uid();
-        let dir = base
-            .or_else(|| uid.map(|u| env::temp_dir().join(format!("numenomics-mir-cache-{u}"))))?;
-        match fs::symlink_metadata(&dir) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-                    return None;
-                }
-                if let Some(u) = uid
-                    && meta.uid() != u
-                {
-                    return None;
-                }
-                if (meta.mode() & 0o077) != 0
-                    && fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).is_err()
-                {
-                    return None;
-                }
-            }
-            Err(_) => {
-                let mut builder = fs::DirBuilder::new();
-                builder.recursive(true).mode(0o700);
-                builder.create(&dir).ok()?;
-                let meta = fs::symlink_metadata(&dir).ok()?;
-                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-                    return None;
-                }
-                if let Some(u) = uid
-                    && meta.uid() != u
-                {
-                    return None;
-                }
-                if (meta.mode() & 0o077) != 0
-                    && fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).is_err()
-                {
-                    return None;
-                }
-            }
-        }
-        dir
-    };
-
-    #[cfg(not(unix))]
-    let dir = {
-        let dir = base?;
-        fs::create_dir_all(&dir).ok()?;
-        dir
-    };
-
-    Some(dir)
-}
-
 fn try_extract_model_graph(args: &Args) -> Option<ModelGraph> {
-    if args.no_whitebox || env::var("NUMENOMICS_V06_WHITEBOX").ok().as_deref() == Some("0") {
+    if args.no_whitebox
+        || !env_bool_alias(
+            "NUMENOMICS_CASCADE_WHITEBOX",
+            "NUMENOMICS_V06_WHITEBOX",
+            true,
+        )
+    {
         return None;
     }
-    let data_json = load_data_json_text(args.data.as_deref())?;
-    let (mir_text, info_text) = if let Some(mir_path) = &args.mir_file {
-        let mir = fs::read_to_string(mir_path).ok()?;
-        let info = args
-            .info_file
-            .as_ref()
-            .and_then(|p| fs::read_to_string(p).ok());
-        (mir, info)
-    } else if let Some(stan_path) = &args.stan_file {
-        if !stan_path.is_file() {
-            return None;
-        }
-        let stanc = discover_stanc_binary(args.stanc.as_ref())?;
-        let cache_file = stanc_cache_key(stan_path, &stanc).and_then(|key| {
-            ensure_secure_mir_cache_dir().map(|dir| dir.join(format!("{key}.mir")))
-        });
-        let cached_opt = cache_file.as_ref().and_then(|cf| {
-            let meta = fs::symlink_metadata(cf).ok()?;
-            if !meta.file_type().is_file() {
-                return None;
-            }
-            let cached = fs::read_to_string(cf).ok()?;
-            (!cached.is_empty()).then_some(cached)
-        });
-        if let Some(cached) = cached_opt {
-            (cached, None)
-        } else {
-            // `stanc --info` only annotates the lift report, never the `ModelGraph`, so the
-            // worker does not pay for a second compiler process.
-            let mir_out = process::Command::new(&stanc)
-                .arg("--debug-mir")
-                .arg(stan_path)
-                .output()
-                .ok()?;
-            if !mir_out.status.success() {
-                return None;
-            }
-            let text = String::from_utf8(mir_out.stdout).ok()?;
-            if let Some(cf) = &cache_file {
-                static TMP_COUNTER: std::sync::atomic::AtomicU64 =
-                    std::sync::atomic::AtomicU64::new(0);
-                let seq = TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let tmp = cf.with_extension(format!("mir.{}.{seq}.tmp", process::id()));
-                if fs::write(&tmp, text.as_bytes()).is_ok() {
-                    if fs::rename(&tmp, cf).is_err() {
-                        let _ = fs::remove_file(&tmp);
-                    }
-                } else {
-                    let _ = fs::remove_file(&tmp);
-                }
-            }
-            (text, None)
-        }
-    } else {
-        return None;
+    let source = match (&args.mir_file, &args.stan_file) {
+        (Some(mir), _) => StanSource::Mir {
+            file: mir,
+            info: args.info_file.as_deref(),
+        },
+        (None, Some(file)) => StanSource::Stan {
+            file,
+            stanc: args.stanc.as_deref(),
+            cache_dir: None,
+        },
+        (None, None) => return None,
     };
-    ModelGraph::from_stan_mir(&mir_text, info_text.as_deref(), &data_json).ok()
+    lift_stan_model(source, args.data.as_deref())
+        .ok()
+        .map(|lift| lift.model)
 }
 
-fn env_bool_override(name: &str, default: bool) -> bool {
-    match env::var(name).ok().as_deref() {
-        Some("1" | "true" | "TRUE") => true,
-        Some("0" | "false" | "FALSE") => false,
-        _ => default,
+fn parse_bool_flag(raw: Option<&str>) -> Option<bool> {
+    match raw {
+        Some("1" | "true" | "TRUE") => Some(true),
+        Some("0" | "false" | "FALSE") => Some(false),
+        _ => None,
+    }
+}
+
+fn resolve_bool_alias(primary: Option<&str>, legacy: Option<&str>, default: bool) -> bool {
+    parse_bool_flag(primary)
+        .or_else(|| parse_bool_flag(legacy))
+        .unwrap_or(default)
+}
+
+fn env_var_alias(primary: &str, legacy: &str) -> Option<String> {
+    env::var(primary).ok().or_else(|| env::var(legacy).ok())
+}
+
+fn env_os_alias(primary: &str, legacy: &str) -> Option<std::ffi::OsString> {
+    env::var_os(primary).or_else(|| env::var_os(legacy))
+}
+
+fn env_bool_alias(primary: &str, legacy: &str, default: bool) -> bool {
+    let p = env::var(primary).ok();
+    let l = env::var(legacy).ok();
+    resolve_bool_alias(p.as_deref(), l.as_deref(), default)
+}
+
+/// Execution-affinity parallel-chain policy for `numenomics-worker --bridgestan-so`.
+///
+/// Mirrors `Cascade.Bridges.CompiledParallelAffinity` in `pudding`:
+/// - Serializes black-box calls whenever the oracle is not thread-safe (`!thread_safe`),
+/// - Unlocks parallel chains once pure-Rust `CompiledDensity` certifies unless the user
+///   forbade parallelism (`--threads 0|1`, `parallel_chains: false`) or disabled the
+///   `NUMENOMICS_CASCADE_PARALLEL_COMPILED` (legacy `NUMENOMICS_V06_PARALLEL_COMPILED`)
+///   kill switch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ParallelChainPolicy {
+    parallel_chains: bool,
+    parallel_chains_when_compiled: bool,
+}
+
+impl ParallelChainPolicy {
+    const fn resolve(
+        threads: Option<usize>,
+        cfg_parallel_chains: Option<bool>,
+        thread_safe: bool,
+        allow_compiled_parallel: bool,
+    ) -> Self {
+        let threads_allow = !matches!(threads, Some(0 | 1));
+        let cfg_allows = !matches!(cfg_parallel_chains, Some(false));
+        let user_allows_parallel = threads_allow && cfg_allows;
+        Self {
+            parallel_chains: user_allows_parallel && thread_safe,
+            parallel_chains_when_compiled: user_allows_parallel
+                && !thread_safe
+                && allow_compiled_parallel,
+        }
+    }
+
+    const fn needs_cascade_pool(
+        self,
+        enable_compiled_density: bool,
+        has_model_graph: bool,
+    ) -> bool {
+        self.parallel_chains
+            || (self.parallel_chains_when_compiled && enable_compiled_density && has_model_graph)
     }
 }
 
@@ -1599,14 +1825,20 @@ fn run_bridgestan_mode(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     let oracle = BridgeStanOracle::open(bs_cfg).map_err(|e| io::Error::other(e.to_string()))?;
     let desc = oracle.descriptor();
     let thread_safe = desc.affinity == ExecutionAffinity::ConcurrentWorkers;
-    let parallel_chains = match args.threads {
-        Some(1) => false,
-        Some(k) if k > 1 => thread_safe,
-        Some(_) => false,
-        None => thread_safe,
-    };
+    let allow_compiled_parallel = env_bool_alias(
+        "NUMENOMICS_CASCADE_PARALLEL_COMPILED",
+        "NUMENOMICS_V06_PARALLEL_COMPILED",
+        true,
+    );
+    let par_policy = ParallelChainPolicy::resolve(
+        args.threads,
+        cfg_file.parallel_chains,
+        thread_safe,
+        allow_compiled_parallel,
+    );
+    let parallel_chains = par_policy.parallel_chains;
 
-    let cascade_cfg = CascadeRunConfig {
+    let v05_cfg = CascadeRunConfig {
         max_evals: effective_cascade_max_evals(max_evals),
         max_seconds: args
             .max_seconds
@@ -1628,26 +1860,40 @@ fn run_bridgestan_mode(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         .or_else(|| cfg_file.arm.clone())
         .or_else(|| env::var("NUMENOMICS_CASCADE_ARM").ok());
     let use_v05 = matches!(arm_name.as_deref(), Some("v05" | "cascade_v05" | "v0.5"));
-    let use_v06 = !use_v05
+    let use_default_cascade = !use_v05
         && matches!(
             arm_name.as_deref(),
-            None | Some("cascade" | "v06" | "cascade_v06" | "v0.6" | "adaptive_walnuts")
+            None | Some(
+                "cascade"
+                    | "adaptive_walnuts"
+                    | "v08"
+                    | "v0.8"
+                    | "v07"
+                    | "v0.7"
+                    | "v06"
+                    | "cascade_v06"
+                    | "v0.6"
+            )
         );
 
-    if use_v06 {
+    if use_default_cascade {
         let model_graph = try_extract_model_graph(&args);
-        let default_v06 = V06RunConfig::default();
-        let max_schur_colors = env::var("NUMENOMICS_V06_SCHUR_MAX_COLORS")
-            .ok()
-            .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(default_v06.max_schur_hvp_colors);
+        let default_cfg = CascadeConfig::default();
+        let max_schur_colors = env_var_alias(
+            "NUMENOMICS_CASCADE_SCHUR_MAX_COLORS",
+            "NUMENOMICS_V06_SCHUR_MAX_COLORS",
+        )
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(default_cfg.max_schur_hvp_colors);
         let trace = args
             .trace
             .clone()
-            .or_else(|| env::var_os("NUMENOMICS_V06_TRACE").map(PathBuf::from))
+            .or_else(|| {
+                env_os_alias("NUMENOMICS_CASCADE_TRACE", "NUMENOMICS_V06_TRACE").map(PathBuf::from)
+            })
             .map(|dir| TraceDir::create(dir).map(Trace::new))
             .transpose()?;
-        let v06_cfg = V06RunConfig {
+        let run_cfg = CascadeConfig {
             trace,
             max_evals: effective_cascade_max_evals(max_evals),
             max_seconds: args
@@ -1658,42 +1904,59 @@ fn run_bridgestan_mode(args: Args) -> Result<(), Box<dyn std::error::Error>> {
             warmup_frac: cfg_file.warmup_frac.unwrap_or(0.30),
             seed,
             parallel_chains,
-            enable_whitebox_peel: env_bool_override(
+            parallel_chains_when_compiled: par_policy.parallel_chains_when_compiled,
+            enable_whitebox_peel: env_bool_alias(
+                "NUMENOMICS_CASCADE_PEEL",
                 "NUMENOMICS_V06_PEEL",
-                default_v06.enable_whitebox_peel,
+                default_cfg.enable_whitebox_peel,
             ),
-            enable_whitebox_funnel: env_bool_override(
+            enable_whitebox_funnel: env_bool_alias(
+                "NUMENOMICS_CASCADE_FUNNEL",
                 "NUMENOMICS_V06_FUNNEL",
-                default_v06.enable_whitebox_funnel,
+                default_cfg.enable_whitebox_funnel,
             ),
-            enable_whitebox_schur: env_bool_override(
+            enable_group_whitening: env_bool_alias(
+                "NUMENOMICS_CASCADE_GROUP_WHITENING",
+                "NUMENOMICS_V06_GROUP_WHITENING",
+                default_cfg.enable_group_whitening,
+            ),
+            enable_whitebox_schur: env_bool_alias(
+                "NUMENOMICS_CASCADE_SCHUR",
                 "NUMENOMICS_V06_SCHUR",
-                default_v06.enable_whitebox_schur,
+                default_cfg.enable_whitebox_schur,
             ),
             max_schur_hvp_colors: max_schur_colors,
-            enable_compiled_density: env_bool_override(
+            enable_compiled_density: env_bool_alias(
+                "NUMENOMICS_CASCADE_COMPILED",
                 "NUMENOMICS_V06_COMPILED",
-                default_v06.enable_compiled_density,
+                default_cfg.enable_compiled_density,
             ),
-            enable_funnel: env_bool_override("NUMENOMICS_V06_BB_FUNNEL", default_v06.enable_funnel),
-            enable_symmetry: env_bool_override(
+            enable_funnel: env_bool_alias(
+                "NUMENOMICS_CASCADE_BB_FUNNEL",
+                "NUMENOMICS_V06_BB_FUNNEL",
+                default_cfg.enable_funnel,
+            ),
+            enable_symmetry: env_bool_alias(
+                "NUMENOMICS_CASCADE_SYMMETRY",
                 "NUMENOMICS_V06_SYMMETRY",
-                default_v06.enable_symmetry,
+                default_cfg.enable_symmetry,
             ),
-            ..default_v06
+            ..default_cfg
         };
-        let out = if parallel_chains && matches!(args.threads, Some(k) if k > 1) {
+        let needs_pool =
+            par_policy.needs_cascade_pool(run_cfg.enable_compiled_density, model_graph.is_some());
+        let out = if needs_pool && matches!(args.threads, Some(k) if k > 1) {
             let k = args.threads.unwrap();
             let pool = rayon::ThreadPoolBuilder::new().num_threads(k).build()?;
-            pool.install(|| run_cascade_v06_with_model(&target, model_graph.as_ref(), &v06_cfg))
+            pool.install(|| run_cascade_with_model(&target, model_graph.as_ref(), &run_cfg))
         } else {
-            run_cascade_v06_with_model(&target, model_graph.as_ref(), &v06_cfg)
+            run_cascade_with_model(&target, model_graph.as_ref(), &run_cfg)
         };
         let payload = if out.abstained || out.n_chains() == 0 || out.draws_per_chain() < 2 {
             let reason = out
                 .abstain_reason
                 .clone()
-                .unwrap_or_else(|| "cascade v0.6 abstained".to_string());
+                .unwrap_or_else(|| "cascade abstained".to_string());
             encode_v2_abstain(&reason, &out.diagnostics).map_err(io::Error::other)?
         } else {
             let dim = target.dim();
@@ -1718,9 +1981,9 @@ fn run_bridgestan_mode(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     let out = if parallel_chains && matches!(args.threads, Some(k) if k > 1) {
         let k = args.threads.unwrap();
         let pool = rayon::ThreadPoolBuilder::new().num_threads(k).build()?;
-        pool.install(|| run_cascade(&target, &cascade_cfg))
+        pool.install(|| run_cascade_v05(&target, &v05_cfg))
     } else {
-        run_cascade(&target, &cascade_cfg)
+        run_cascade_v05(&target, &v05_cfg)
     };
 
     let payload = if out.abstained || out.n_chains() == 0 || out.draws_per_chain() < 2 {
@@ -1766,5 +2029,68 @@ fn main() {
     if let Err(e) = res {
         eprintln!("numenomics-worker: {e}");
         process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ParallelChainPolicy, resolve_bool_alias};
+
+    #[test]
+    fn parallel_policy_matches_affinity_and_gates() {
+        // Non-threaded oracle, default threads (None), kill switch enabled -> parallel when compiled.
+        let p = ParallelChainPolicy::resolve(None, None, false, true);
+        assert!(!p.parallel_chains);
+        assert!(p.parallel_chains_when_compiled);
+        assert!(p.needs_cascade_pool(true, true));
+        assert!(!p.needs_cascade_pool(true, false));
+        assert!(!p.needs_cascade_pool(false, true));
+
+        // Explicit --threads 4 on non-threaded oracle -> parallel when compiled.
+        let p4 = ParallelChainPolicy::resolve(Some(4), None, false, true);
+        assert!(!p4.parallel_chains);
+        assert!(p4.parallel_chains_when_compiled);
+        assert!(p4.needs_cascade_pool(true, true));
+
+        // --threads 1 or --threads 0 forbids parallelism unconditionally.
+        for t in [Some(0), Some(1)] {
+            for ts in [false, true] {
+                let pt = ParallelChainPolicy::resolve(t, None, ts, true);
+                assert!(!pt.parallel_chains);
+                assert!(!pt.parallel_chains_when_compiled);
+                assert!(!pt.needs_cascade_pool(true, true));
+            }
+        }
+
+        // Config `parallel_chains: Some(false)` forbids parallelism unconditionally.
+        for ts in [false, true] {
+            let pc = ParallelChainPolicy::resolve(Some(4), Some(false), ts, true);
+            assert!(!pc.parallel_chains);
+            assert!(!pc.parallel_chains_when_compiled);
+            assert!(!pc.needs_cascade_pool(true, true));
+        }
+
+        // Kill switch (`NUMENOMICS_CASCADE_PARALLEL_COMPILED=0` / `NUMENOMICS_V06_PARALLEL_COMPILED=0`)
+        // disables compiled parallelism only.
+        let pk_nonthread = ParallelChainPolicy::resolve(Some(4), None, false, false);
+        assert!(!pk_nonthread.parallel_chains);
+        assert!(!pk_nonthread.parallel_chains_when_compiled);
+        assert!(!pk_nonthread.needs_cascade_pool(true, true));
+
+        let pk_thread = ParallelChainPolicy::resolve(Some(4), None, true, false);
+        assert!(pk_thread.parallel_chains);
+        assert!(!pk_thread.parallel_chains_when_compiled);
+        assert!(pk_thread.needs_cascade_pool(false, false));
+    }
+
+    #[test]
+    fn env_bool_alias_prefers_primary_and_keeps_legacy_fallback() {
+        assert!(!resolve_bool_alias(Some("0"), Some("1"), true));
+        assert!(resolve_bool_alias(Some("1"), Some("0"), false));
+        assert!(!resolve_bool_alias(None, Some("0"), true));
+        assert!(resolve_bool_alias(None, Some("1"), false));
+        assert!(resolve_bool_alias(Some("invalid"), Some("true"), false));
+        assert!(!resolve_bool_alias(None, None, false));
+        assert!(resolve_bool_alias(None, None, true));
     }
 }

@@ -1,6 +1,5 @@
 //! Deterministic Rayon operations and native parallel backend dependencies.
-//! This crate is excluded from wasm32, where faer/rayon's spindle dependency
-//! has no atomic-wait implementation.
+//! This crate is excluded from wasm32, where Rayon OS threads are unavailable.
 
 /// Map `f` over `0..n`, in parallel when the `parallel` feature is enabled.
 pub fn par_map<T, F>(n: usize, f: F) -> Vec<T>

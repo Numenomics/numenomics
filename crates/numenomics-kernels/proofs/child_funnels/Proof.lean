@@ -141,6 +141,16 @@ private theorem u64_cmp_eq {a b : Nat} (ha : a < u64Mod) (hb : b < u64Mod) :
     | false => rfl
     | true => exact False.elim (h (Int.ofNat.inj (int_beq_iff_eq.mp he)))
 
+private theorem u64_cmp_ge {a b : Nat} (ha : a < u64Mod) (hb : b < u64Mod) :
+    evalBinOp .ge (u64Word a) (u64Word b) = .ok (.bool (decide (b ≤ a))) := by
+  unfold u64Word
+  rw [(evalBinOp_cmp_eq .i64 false _ _).2.2.2.2.2, decode_u64 ha, decode_u64 hb]
+  apply congrArg Except.ok; apply congrArg Val.bool
+  change decide (Int.ofNat b ≤ Int.ofNat a) = decide (b ≤ a)
+  by_cases h : b ≤ a
+  · rw [decide_eq_true ((int_ofNat_le_iff b a).2 h), decide_eq_true h]
+  · rw [decide_eq_false (fun h' => h ((int_ofNat_le_iff b a).1 h')), decide_eq_false h]
+
 private theorem u64_cmp_le {a b : Nat} (ha : a < u64Mod) (hb : b < u64Mod) :
     evalBinOp .le (u64Word a) (u64Word b) = .ok (.bool (decide (a ≤ b))) := by
   unfold u64Word
@@ -447,6 +457,7 @@ private theorem zero64 : 0 < u64Mod := by unfold u64Mod; decide
 private theorem one64 : 1 < u64Mod := by unfold u64Mod; decide
 private theorem two64 : 2 < u64Mod := by unfold u64Mod; decide
 private theorem four64 : 4 < u64Mod := by unfold u64Mod; decide
+private theorem million64 : 1000000 < u64Mod := by unfold u64Mod; decide
 private theorem limit64 : argLimit < u64Mod := by unfold argLimit u64Mod; decide
 private theorem max64 : u64Max < u64Mod := by unfold u64Max u64Mod; decide
 
@@ -593,6 +604,70 @@ private theorem exec_body_2 (c d b a : Nat) (hc : c < u64Mod) (hd : d < u64Mod)
       (wp_u32 zero32 rfl rfl) ?_
     straight
 
+/-! ### `v06_child_funnels_worthwhile` -/
+
+private theorem exec_body_3 (c s : Nat) (hc : c < u64Mod) (hs : s < u64Mod) :
+    Executes Captured.body_3
+      (mkState 0 0 (initLocalsLoop Captured.body_3 [u64Word c, u64Word s] 0
+        Captured.body_3.locals))
+      (u32Word (worthwhile c s)) := by
+  rw [show initLocalsLoop Captured.body_3 [u64Word c, u64Word s] 0 Captured.body_3.locals =
+      [.immediate none, .immediate (some (u64Word c)), .immediate (some (u64Word s)), .dead,
+       .dead, .dead, .dead, .dead, .dead, .dead, .dead, .dead, .dead] by
+    simp [Captured.body_3, initLocalsLoop, hasStorageAnnotation, stmtHasStorageMarker,
+      liveUninitSlot, Trusted.MirSemantics.getElem?]]
+  unfold worthwhile
+  straight
+  refine exec_assign_bin rfl rfl rfl move_ok (const_u64_ok argLimit limit64) (u64_cmp_le hc limit64)
+    (wp_bool rfl rfl) ?_
+  refine exec_switch_bool rfl rfl rfl rfl move_ok ?_
+  by_cases h1 : c ≤ argLimit
+  · branch_true h1
+    refine exec_assign_bin rfl rfl rfl move_ok (const_u64_ok argLimit limit64)
+      (u64_cmp_le hs limit64) (wp_bool rfl rfl) ?_
+    refine exec_switch_bool rfl rfl rfl rfl move_ok ?_
+    by_cases h2 : s ≤ argLimit
+    · have h3 : s * s < u64Mod := by
+        refine Nat.lt_of_le_of_lt (Nat.mul_le_mul h2 h2) ?_
+        unfold argLimit u64Mod; decide
+      have h4 : c * (s * s) < u64Mod := by
+        refine Nat.lt_of_le_of_lt (Nat.mul_le_mul h1 (Nat.mul_le_mul h2 h2)) ?_
+        unfold argLimit u64Mod; decide
+      branch_true h2
+      refine exec_assign_bin rfl rfl rfl move_ok move_ok (u64_mul hs hs h3)
+        (wp_u64 h3 rfl rfl) ?_
+      straight
+      refine exec_assign_bin rfl rfl rfl move_ok move_ok (u64_mul hc h3 h4)
+        (wp_u64 h4 rfl rfl) ?_
+      straight
+      refine exec_assign_bin rfl rfl rfl move_ok (const_u64_ok 1000000 million64)
+        (u64_cmp_ge h4 million64) (wp_bool rfl rfl) ?_
+      refine exec_switch_bool rfl rfl rfl rfl move_ok ?_
+      by_cases h5 : 1000000 ≤ c * (s * s)
+      · rw [ite_eq_left (And.intro h1 (And.intro h2 h5))]
+        branch_true h5
+        refine exec_assign rfl rfl rfl (const_u32_ok 1 one32 (tys := Captured.body_3.locals))
+          (wp_u32 one32 rfl rfl) ?_
+        straight
+      · rw [ite_eq_right (show ¬ (c ≤ argLimit ∧ s ≤ argLimit ∧ 1000000 ≤ c * (s * s)) from
+          fun h' => h5 h'.2.2)]
+        branch_false h5
+        refine exec_assign rfl rfl rfl (const_u32_ok 0 zero32 (tys := Captured.body_3.locals))
+          (wp_u32 zero32 rfl rfl) ?_
+        straight
+    · rw [ite_eq_right (show ¬ (c ≤ argLimit ∧ s ≤ argLimit ∧ 1000000 ≤ c * (s * s)) from
+        fun h' => h2 h'.2.1)]
+      branch_false h2
+      refine exec_assign rfl rfl rfl (const_u32_ok 0 zero32 (tys := Captured.body_3.locals))
+        (wp_u32 zero32 rfl rfl) ?_
+      straight
+  · rw [ite_eq_right (show ¬ (c ≤ argLimit ∧ s ≤ argLimit ∧ 1000000 ≤ c * (s * s)) from
+      fun h' => h1 h'.1)]
+    branch_false h1
+    refine exec_assign rfl rfl rfl (const_u32_ok 0 zero32 (tys := Captured.body_3.locals))
+      (wp_u32 zero32 rfl rfl) ?_
+    straight
+
 /-! ### Every valid entry returns the specified value -/
 
 private theorem ok_0 :
@@ -650,6 +725,23 @@ private theorem ok_2 :
     | [_, _, _], h => simp [ValidEntryArgs, Captured.body_2, checkArgsMatch] at h
     | _ :: _ :: _ :: _ :: _ :: _, h => simp [ValidEntryArgs, Captured.body_2, checkArgsMatch] at h
 
+private theorem ok_3 :
+    (∀ args, ValidEntryArgs Captured.body_3 args →
+      WellFormed (entryProgForBody Captured.program 3) { args := args }) ∧
+    Spec.returns Captured.program 3 worthwhileResult :=
+  body_ok (defId := 3) rfl (by decide) (by decide) fun args hValid => by
+    match args, hValid with
+    | [v0, v1], h =>
+      simp only [ValidEntryArgs, Captured.body_3, List.drop, List.take,
+        checkArgsMatch, Bool.and_eq_true, Bool.and_true] at h
+      obtain ⟨a0, rfl, ha0⟩ := asU64 h.1
+      obtain ⟨a1, rfl, ha1⟩ := asU64 h.2
+      simp only [worthwhileResult, u64Word, toNat64 ha0, toNat64 ha1]
+      exact exec_body_3 a0 a1 ha0 ha1
+    | [], h => simp [ValidEntryArgs, Captured.body_3, checkArgsMatch] at h
+    | [_], h => simp [ValidEntryArgs, Captured.body_3, checkArgsMatch] at h
+    | _ :: _ :: _ :: _, h => simp [ValidEntryArgs, Captured.body_3, checkArgsMatch] at h
+
 /-! ### What the values mean -/
 
 private theorem affordable_le {left cost : Nat} (h : fitAffordable left cost = 1) :
@@ -675,8 +767,12 @@ public theorem verify : Expected.claim := by
       have he : Captured.body_2 = body := Option.some.inj found
       subst body
       exact ⟨found, by decide, fun args hv _ => ok_2.1 args hv⟩
-    | _ + 3 => cases found
-  · refine ⟨ok_0.2, ok_1.2, ok_2.2, ?_, ?_, ?_⟩
+    | 3 =>
+      have he : Captured.body_3 = body := Option.some.inj found
+      subst body
+      exact ⟨found, by decide, fun args hv _ => ok_3.1 args hv⟩
+    | _ + 4 => cases found
+  · refine ⟨ok_0.2, ok_1.2, ok_2.2, ok_3.2, ?_, ?_, ?_, ?_⟩
     · intro left points directions hl h
       have hle := affordable_le h
       unfold probeEvals at hle
@@ -696,5 +792,11 @@ public theorem verify : Expected.claim := by
         exact ⟨fun _ => ⟨h.1, h.2.1, by omega⟩, fun _ => rfl⟩
       · rw [ite_eq_right h]
         exact ⟨fun h' => (by cases h'), fun h' => False.elim (h ⟨h'.1, h'.2.1, by omega⟩)⟩
+    · intro children children' spread spread' hc hc' hs hs' h
+      unfold worthwhile at h ⊢
+      by_cases h' : children ≤ argLimit ∧ spread ≤ argLimit ∧ 1000000 ≤ children * (spread * spread)
+      · exact ite_eq_left ⟨hc', hs',
+          Nat.le_trans h'.2.2 (Nat.mul_le_mul hc (Nat.mul_le_mul hs hs))⟩
+      · rw [ite_eq_right h'] at h; cases h
 
 end Proof

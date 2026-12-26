@@ -34,6 +34,8 @@
 mod array_map;
 pub mod compiled_density;
 pub mod error;
+mod funnel_map;
+mod fused_mlp;
 pub mod graph;
 pub mod interval;
 pub mod linalg;
@@ -44,18 +46,20 @@ pub mod planner;
 mod program;
 pub mod scalar;
 pub mod schema;
+mod sparse_rows;
 pub mod special;
 pub mod stan_mir;
 pub mod wiener;
 
 pub use compiled_density::{CompiledDensity, CompiledDensityStats, DensityScratch};
 pub use error::{IrError, IrResult};
+pub use funnel_map::{FunnelMap, FunnelMapScratch};
 pub use graph::{FactorGraph, FactorKind, Plate};
 pub use interval::{Interval, RayTaylor1, TaylorJet2};
 pub use model_graph::{
-    CertifiedSchurBlock, CompiledScalarExpr, ModelGraph, StructuralFunnelEdge, TapeScratch,
-    WoodburyLinearBlock, apply_funnel_forward, apply_funnel_inverse, apply_funnel_vjp,
-    apply_funnel_vjp_with_mask,
+    CertifiedSchurBlock, CompiledScalarExpr, ModelGraph, StructuralFunnelEdge, SymbolicQuadFactor,
+    SymbolicSparsePrec, TapeScratch, WoodburyLinearBlock, apply_funnel_forward,
+    apply_funnel_inverse, apply_funnel_vjp, apply_funnel_vjp_with_mask,
 };
 pub use oracle::GraphOracle;
 pub use planner::{BackSampler, CompiledModelPlan, PlannerConfig, compile};

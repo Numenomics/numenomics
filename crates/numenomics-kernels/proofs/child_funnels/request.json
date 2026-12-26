@@ -11,7 +11,8 @@
     "roots": [
       "v06_probe_evals",
       "v06_child_fit_affordable",
-      "v06_child_funnels_admit"
+      "v06_child_funnels_admit",
+      "v06_child_funnels_worthwhile"
     ]
   },
   "proof": {

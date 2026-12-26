@@ -272,7 +272,7 @@ fn laplace_box(
     pf: &PathfinderResult,
     contract: &UserContract,
     cfg: &CertifiedCoreConfig,
-) -> (Vec<f64>, Vec<f64>) {
+) -> (Vec<f64>, Vec<f64>, bool) {
     let d = pf.mode.len();
     let cov = pf.q.cov();
     let p_tail = (contract.alpha * contract.epsilon / (2.0 * d.max(1) as f64)).clamp(1e-12, 0.25);
@@ -285,10 +285,11 @@ fn laplace_box(
         .collect();
     let lp_mode = t.log_density(&pf.mode);
     if !lp_mode.is_finite() {
-        return (lo, hi);
+        return (lo, hi, false);
     }
     let log_drop = p_tail.ln();
     let mut probe = pf.mode.clone();
+    let mut admitted_last = false;
     let can_admit = |lo_c: &[f64], hi_c: &[f64]| -> bool {
         if contract.certified_scope == CertifiedScope::FullSpace
             && !enc_target
@@ -326,6 +327,7 @@ fn laplace_box(
                 break;
             }
             lo[i] = cand_val;
+            admitted_last = true;
             step_lo *= 2.0;
         }
         probe[i] = pf.mode[i];
@@ -348,11 +350,12 @@ fn laplace_box(
                 break;
             }
             hi[i] = cand_val;
+            admitted_last = true;
             step_hi *= 2.0;
         }
         probe[i] = pf.mode[i];
     }
-    (lo, hi)
+    (lo, hi, admitted_last)
 }
 
 fn certified_config(contract: &UserContract, graph: &FactorGraph) -> CertifiedCoreConfig {
@@ -395,7 +398,10 @@ fn t1_admission(
     let pf = laplace(&t, contract).ok_or("Pathfinder found no Laplace box")?;
     let enc_target = IrEnclosureTarget::new(Arc::clone(&g));
     let cfg = certified_config(contract, &g);
-    let (lo, hi) = laplace_box(&t, &enc_target, &pf, contract, &cfg);
+    let (lo, hi, already_admitted) = laplace_box(&t, &enc_target, &pf, contract, &cfg);
+    if already_admitted {
+        return Ok((lo, hi));
+    }
     if contract.certified_scope == CertifiedScope::FullSpace
         && !enc_target
             .exterior_tail_upper_bound(&lo, &hi)
@@ -419,20 +425,30 @@ fn t1_admission(
     }
 }
 
-/// Choose the engine.
-pub fn dispatch(
+/// Choose the engine and retain any computed `T1` admission outcome so `infer` does not
+/// execute `t1_admission` a second time.
+fn dispatch_with_t1(
     input: &ModelInput,
     hw: &HardwareProfile,
     contract: &UserContract,
-) -> RouteDecision {
+) -> (RouteDecision, Option<Result<(Vec<f64>, Vec<f64>), String>>) {
     let _ = hw;
+    let mut t1_cache = None;
     let (route, reason) = match input {
         ModelInput::Simulator(_) => (Route::Sbi, "likelihood-free simulator".to_string()),
         ModelInput::Spdmp(_) => (Route::AutoHorizonSpdmp, "spike-and-slab input".to_string()),
         ModelInput::Opaque(_) => (Route::Tce, "opaque target: ensemble engine".to_string()),
         ModelInput::Plan(plan) => {
             let g = plan.reduced();
-            if contract.target_tier == RequestedTier::T1 && t1_admission(plan, contract).is_ok() {
+            let t1_ok = if contract.target_tier == RequestedTier::T1 {
+                let res = t1_admission(plan, contract);
+                let ok = res.is_ok();
+                t1_cache = Some(res);
+                ok
+            } else {
+                false
+            };
+            if t1_ok {
                 (
                     Route::CertifiedCore,
                     "T1 requested and IR enclosure admitted by the cost law".to_string(),
@@ -468,7 +484,16 @@ pub fn dispatch(
             }
         }
     };
-    RouteDecision { route, reason }
+    (RouteDecision { route, reason }, t1_cache)
+}
+
+/// Choose the engine.
+pub fn dispatch(
+    input: &ModelInput,
+    hw: &HardwareProfile,
+    contract: &UserContract,
+) -> RouteDecision {
+    dispatch_with_t1(input, hw, contract).0
 }
 
 // ------------------------------------------------------------------ result assembly
@@ -495,7 +520,14 @@ fn moments(draws: &[Vec<f64>]) -> (Vec<f64>, Vec<f64>) {
 /// reduced graph (`disc` aligned with `draws`; empty iff the reduced graph is continuous).
 /// Restored discrete values are kept; any restoration failure is an error, never a dropped
 /// row (which would misalign `full_draws` with `draws`).
-fn back_sample(
+///
+/// Each draw uses its own counter-based Philox substream keyed by draw index `i`, so
+/// parallel evaluation via [`crate::par::par_map`] is bit-exact with serial evaluation.
+///
+/// # Errors
+/// Returns [`VNextError::InvalidInput`] if residual discrete draws are misaligned, or any
+/// IR restoration error from [`numenomics_ir::planner::BackSampler::sample`].
+pub fn back_sample(
     plan: &CompiledModelPlan,
     res: &mut VNextResult,
     seed: u64,
@@ -507,22 +539,21 @@ fn back_sample(
         )));
     }
     let bs = plan.back_sampler();
-    let rows = res
-        .draws
-        .iter()
-        .enumerate()
-        .map(|(i, th)| {
-            let mut rng = sampling::stream(
-                seed,
-                PhaseDomain::Production,
-                i as u64,
-                StreamTag::BackSample,
-                0,
-            );
-            let disc = res.discrete_draws.get(i).map_or(&[][..], Vec::as_slice);
-            bs.sample(th, disc, &mut rng)
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+    let draws = &res.draws;
+    let discrete_draws = &res.discrete_draws;
+    let rows = crate::par::par_map(draws.len(), |i| {
+        let mut rng = sampling::stream(
+            seed,
+            PhaseDomain::Production,
+            i as u64,
+            StreamTag::BackSample,
+            0,
+        );
+        let disc = discrete_draws.get(i).map_or(&[][..], Vec::as_slice);
+        bs.sample(&draws[i], disc, &mut rng)
+    })
+    .into_iter()
+    .collect::<Result<Vec<_>, _>>()?;
     let (full, full_disc): (Vec<_>, Vec<_>) = rows.into_iter().unzip();
     res.full_draws = full;
     res.full_discrete_draws = if plan.graphs.first().is_some_and(|g| g.n_discrete() > 0) {
@@ -1707,7 +1738,7 @@ pub fn infer(
     contract: &UserContract,
 ) -> Result<InferenceOutcome, VNextError> {
     contract.validate()?;
-    let decision = dispatch(input, hw, contract);
+    let (decision, t1_cached) = dispatch_with_t1(input, hw, contract);
     let reason = decision.reason.as_str();
     match (input, decision.route) {
         (ModelInput::Simulator(_), _) => Err(VNextError::SimulatorRequiresSbi),
@@ -1723,7 +1754,7 @@ pub fn infer(
             let g = Arc::new(plan.reduced().clone());
             match route {
                 Route::CertifiedCore => {
-                    if let Ok((lo, hi)) = t1_admission(plan, contract)
+                    if let Some(Ok((lo, hi))) = t1_cached
                         && let Some(res) = run_certified_route(plan, reason, contract, &lo, &hi)?
                     {
                         return Ok(finish(res, contract, Vec::new()));
@@ -1743,8 +1774,8 @@ pub fn infer(
                     let (mut res, mut un) = run_spdmp_route(&g, reason, contract);
                     back_sample(plan, &mut res, contract.seed)?;
                     if contract.target_tier == RequestedTier::T1 {
-                        let why = t1_admission(plan, contract)
-                            .err()
+                        let why = t1_cached
+                            .and_then(Result::err)
                             .unwrap_or_else(|| "certified core not selected".into());
                         un.push(unresolved(
                             ClaimKind::EvidenceBounds,
@@ -1774,8 +1805,8 @@ pub fn infer(
                     };
                     res.route = Route::Tce;
                     if contract.target_tier == RequestedTier::T1 {
-                        let why = t1_admission(plan, contract)
-                            .err()
+                        let why = t1_cached
+                            .and_then(Result::err)
                             .unwrap_or_else(|| "certified core not selected".into());
                         un.push(unresolved(
                             ClaimKind::EvidenceBounds,
@@ -2085,23 +2116,46 @@ fn exterior_tail_2d(graph: &FactorGraph, lo: [f64; 2], hi: [f64; 2]) -> Option<f
     use numenomics_ir::scalar::Real;
     let (parts0, r_lo0, r_hi0) = slab_axis_partition(lo[0], hi[0]);
     let (parts1, r_lo1, r_hi1) = slab_axis_partition(lo[1], hi[1]);
+    // Hoist per-axis log-widths out of the 2D slab inner loop.
+    let ln_w0s: Vec<Option<Interval>> = parts0
+        .iter()
+        .map(|&(_, iv)| interval_width_ln(iv.lo, iv.hi))
+        .collect();
+    let ln_w1s: Vec<Option<Interval>> = parts1
+        .iter()
+        .map(|&(_, iv)| interval_width_ln(iv.lo, iv.hi))
+        .collect();
+
+    // Parallelize over outer slabs and flatten in deterministic index order `0..parts0.len()`
+    // for bit-exact `Interval::logsumexp` parity with sequential evaluation.
+    let slab_chunks: Option<Vec<Vec<Interval>>> =
+        crate::par::par_map(parts0.len(), |idx0| -> Option<Vec<Interval>> {
+            let (i0, iv0) = parts0[idx0];
+            let ln_w0_opt = ln_w0s[idx0];
+            let mut local = Vec::with_capacity(parts1.len());
+            for (idx1, &(i1, iv1)) in parts1.iter().enumerate() {
+                if i0 == 0 && i1 == 0 {
+                    continue;
+                }
+                let log_iv = graph.eval_interval_enclosure(&[iv0, iv1]).ok()?;
+                if log_iv.hi.is_nan() || log_iv.hi == f64::INFINITY {
+                    return None;
+                }
+                if log_iv.hi == f64::NEG_INFINITY {
+                    continue;
+                }
+                let ln_w0 = ln_w0_opt?;
+                let ln_w1 = ln_w1s[idx1]?;
+                local.push(Interval::point(log_iv.hi) + ln_w0 + ln_w1);
+            }
+            Some(local)
+        })
+        .into_iter()
+        .collect();
+    let slab_chunks = slab_chunks?;
     let mut log_terms = Vec::with_capacity(parts0.len() * parts1.len() + 8);
-    for &(i0, iv0) in &parts0 {
-        for &(i1, iv1) in &parts1 {
-            if i0 == 0 && i1 == 0 {
-                continue;
-            }
-            let log_iv = graph.eval_interval_enclosure(&[iv0, iv1]).ok()?;
-            if log_iv.hi.is_nan() || log_iv.hi == f64::INFINITY {
-                return None;
-            }
-            if log_iv.hi == f64::NEG_INFINITY {
-                continue;
-            }
-            let ln_w0 = interval_width_ln(iv0.lo, iv0.hi)?;
-            let ln_w1 = interval_width_ln(iv1.lo, iv1.hi)?;
-            log_terms.push(Interval::point(log_iv.hi) + ln_w0 + ln_w1);
-        }
+    for chunk in slab_chunks {
+        log_terms.extend(chunk);
     }
 
     let core0 = Interval {
@@ -2154,26 +2208,39 @@ fn exterior_tail_2d(graph: &FactorGraph, lo: [f64; 2], hi: [f64; 2]) -> Option<f
             ln_w0,
         ),
     ];
-    for &(axis, right, iv0, iv1, b0, b1, ln_width) in &strips {
-        let alpha = ray_decay_rate(graph, &[iv0, iv1], axis, right)?;
-        let b_iv = graph.eval_interval_enclosure(&[b0, b1]).ok()?;
-        if b_iv.hi.is_nan() || b_iv.hi == f64::INFINITY {
-            return None;
-        }
-        if b_iv.hi != f64::NEG_INFINITY {
-            log_terms.push(Interval::point(b_iv.hi) + ln_width - Interval::point(alpha).ln());
-        }
+    let strip_terms: Option<Vec<Option<Interval>>> =
+        crate::par::par_map(strips.len(), |k| -> Option<Option<Interval>> {
+            let (axis, right, iv0, iv1, b0, b1, ln_width) = strips[k];
+            let alpha = ray_decay_rate(graph, &[iv0, iv1], axis, right)?;
+            let b_iv = graph.eval_interval_enclosure(&[b0, b1]).ok()?;
+            if b_iv.hi.is_nan() || b_iv.hi == f64::INFINITY {
+                return None;
+            }
+            if b_iv.hi != f64::NEG_INFINITY {
+                Some(Some(
+                    Interval::point(b_iv.hi) + ln_width - Interval::point(alpha).ln(),
+                ))
+            } else {
+                Some(None)
+            }
+        })
+        .into_iter()
+        .collect();
+    for term in strip_terms?.into_iter().flatten() {
+        log_terms.push(term);
     }
 
     // 4 corner quadrants.
-    for right0 in [false, true] {
-        let iv0 = if right0 {
-            Interval::new(r_hi0, f64::INFINITY).ok()?
-        } else {
-            Interval::new(f64::NEG_INFINITY, r_lo0).ok()?
-        };
-        let p0 = if right0 { r_hi0 } else { r_lo0 };
-        for right1 in [false, true] {
+    let corners = [(false, false), (false, true), (true, false), (true, true)];
+    let corner_terms: Option<Vec<Option<Interval>>> =
+        crate::par::par_map(corners.len(), |k| -> Option<Option<Interval>> {
+            let (right0, right1) = corners[k];
+            let iv0 = if right0 {
+                Interval::new(r_hi0, f64::INFINITY).ok()?
+            } else {
+                Interval::new(f64::NEG_INFINITY, r_lo0).ok()?
+            };
+            let p0 = if right0 { r_hi0 } else { r_lo0 };
             let iv1 = if right1 {
                 Interval::new(r_hi1, f64::INFINITY).ok()?
             } else {
@@ -2189,11 +2256,17 @@ fn exterior_tail_2d(graph: &FactorGraph, lo: [f64; 2], hi: [f64; 2]) -> Option<f
                 return None;
             }
             if b_iv.hi != f64::NEG_INFINITY {
-                log_terms.push(
+                Some(Some(
                     Interval::point(b_iv.hi) - Interval::point(a0).ln() - Interval::point(a1).ln(),
-                );
+                ))
+            } else {
+                Some(None)
             }
-        }
+        })
+        .into_iter()
+        .collect();
+    for term in corner_terms?.into_iter().flatten() {
+        log_terms.push(term);
     }
 
     log_sum_exp_hi(&log_terms)

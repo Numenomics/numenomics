@@ -8,7 +8,7 @@
 use numenomics_core::result::RhatStatus;
 use serde::{Deserialize, Serialize};
 
-use crate::{is_exact_constant, median, rank_normalize};
+use crate::{is_exact_constant, median_pair, rank_normalize};
 
 /// Result of computing uncapped rank-normalized split-`Rhat`.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -126,12 +126,17 @@ pub fn rank_split_rhat(chains: &[&[f64]]) -> RhatResult {
     let rhat_bulk = split_rhat_raw(&z_bulk, m, half);
 
     // 2. Folded rank-normalized split-Rhat on |x - median(x)|.
-    // Scale both terms by 0.5 before subtracting so extreme finite inputs (f64::MAX / -f64::MAX)
-    // never overflow to INFINITY; rank order is strictly preserved under positive scaling.
-    let med = median(&flat);
-    let half_med = med * 0.5;
+    // For even-length `flat`, `median = (lo + hi) / 2` where `(lo, hi)` are the two middle order
+    // statistics, so `|lo - median| == |hi - median|` mathematically. Computing
+    // `|(0.25 * x - 0.25 * lo) + (0.25 * x - 0.25 * hi)|` avoids rounding `(lo + hi) / 2`,
+    // preserving that exact tie under arbitrary positive rescaling (e.g. `1e-200`) while also
+    // preventing overflow on `±f64::MAX` via exact power-of-two scaling.
+    let (med_lo, med_hi) = median_pair(&flat);
+    let q_lo = med_lo * 0.25;
+    let q_hi = med_hi * 0.25;
     for x in &mut flat {
-        *x = (*x * 0.5 - half_med).abs();
+        let qx = *x * 0.25;
+        *x = ((qx - q_lo) + (qx - q_hi)).abs();
     }
     let z_folded = rank_normalize(&flat);
     let rhat_folded = split_rhat_raw(&z_folded, m, half);

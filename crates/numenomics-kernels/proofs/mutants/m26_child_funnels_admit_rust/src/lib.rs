@@ -18,3 +18,11 @@ pub const fn v06_child_funnels_admit(children: u64, dim: u64, before: u64, after
         0
     }
 }
+
+pub const fn v06_child_funnels_worthwhile(children: u64, spread: u64) -> u32 {
+    if children <= 1_048_576 && spread <= 1_048_576 && children * (spread * spread) >= 1_000_000 {
+        1
+    } else {
+        0
+    }
+}

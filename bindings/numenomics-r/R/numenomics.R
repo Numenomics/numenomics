@@ -103,19 +103,21 @@
   if (length(names) == 0L) {
     return(character(0))
   }
-  vapply(names, function(nm) {
-    if (grepl("\\[", nm, perl = TRUE)) {
-      return(nm)
+  out <- as.character(names)
+  no_bracket <- !grepl("[", out, fixed = TRUE)
+  if (any(no_bracket)) {
+    nb_idx <- which(no_bracket)
+    nb_vals <- out[nb_idx]
+    matched <- grepl("^[^.]+\\.[0-9]+(?:\\.[0-9]+)*$", nb_vals, perl = TRUE)
+    if (any(matched)) {
+      x <- nb_vals[matched]
+      dot_pos <- regexpr(".", x, fixed = TRUE)
+      base <- substr(x, 1L, dot_pos - 1L)
+      idx <- chartr(".", ",", substr(x, dot_pos + 1L, nchar(x)))
+      out[nb_idx[matched]] <- paste0(base, "[", idx, "]")
     }
-    m <- regexec("^([^.]+)\\.([0-9]+(?:\\.[0-9]+)*)$", nm, perl = TRUE)
-    parts <- regmatches(nm, m)[[1L]]
-    if (length(parts) == 3L) {
-      idx <- gsub("\\.", ",", parts[3L], fixed = FALSE)
-      paste0(parts[2L], "[", idx, "]")
-    } else {
-      nm
-    }
-  }, character(1), USE.NAMES = FALSE)
+  }
+  out
 }
 
 #' Sample a Built-in Golden Target with Numenomics NUTS
@@ -262,6 +264,11 @@ numenomics_sample_stan <- function(
 #' @param non_threaded_policy Execution policy when the library was compiled without
 #'   `STAN_THREADS=true`: `"lock"` (in-process global lock, default) or `"worker"`
 #'   (isolated `numenomics-stan-worker` child processes).
+#' @param whitebox Logical; for a `numenomics_stan_model`, let Cascade read the Stan program and
+#'   sample on its own compiled copy of the density (default `TRUE`). The copy is checked against
+#'   the shared library before the run and at released draws after it. If `stanc` is missing or the
+#'   program cannot be read, the run uses the shared library alone, as with `FALSE`. Then
+#'   `diagnostics$compiled_density_active` is `FALSE` and `diagnostics$notes` gives the reason.
 #' @param allow_abstain Logical; return object instead of erroring if Cascade abstains.
 #' @return A `numenomics_cascade_fit` object with `draws` (`posterior::draws_array`)
 #'   and `diagnostics`, convertible to `rstan::stanfit` via [as_stanfit()].
@@ -281,6 +288,7 @@ numenomics_sample_stan_cascade <- function(
     include_gq = TRUE,
     include_lp = TRUE,
     non_threaded_policy = c("lock", "worker"),
+    whitebox = TRUE,
     allow_abstain = FALSE) {
   non_threaded_policy <- match.arg(non_threaded_policy)
 
@@ -301,6 +309,14 @@ numenomics_sample_stan_cascade <- function(
     data_arg <- as.character(data_json)[1L]
   }
 
+  stan_file_arg <- NULL
+  if (isTRUE(whitebox) && !is.null(compiled_model) && !is.null(compiled_model$stan_file)) {
+    sf <- as.character(compiled_model$stan_file)[1L]
+    if (!is.na(sf) && nzchar(trimws(sf))) {
+      stan_file_arg <- sf
+    }
+  }
+
   raw <- .Call(
     "wrap__r_sample_stan_cascade",
     as.character(lib_path)[1L],
@@ -317,6 +333,8 @@ numenomics_sample_stan_cascade <- function(
     isTRUE(include_gq),
     isTRUE(include_lp),
     non_threaded_policy,
+    stan_file_arg,
+    file.path(.stan_cache_dir(), "mir"),
     PACKAGE = "numenomics"
   )
 

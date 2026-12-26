@@ -12,7 +12,7 @@ categories.workspace = true
 
 [features]
 default = []
-parallel = ["dep:rayon", "faer/rayon"]
+parallel = ["dep:rayon"]
 
 [dependencies]
 faer.workspace = true

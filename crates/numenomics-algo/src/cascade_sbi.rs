@@ -20,13 +20,38 @@
 
 use core::f64::consts::PI;
 
+use faer::linalg::matmul::matmul;
+use faer::{Accum, MatMut, MatRef, Par};
 use numenomics_core::oracle::OracleError;
 use numenomics_core::rng::{PhaseDomain, Philox4x32, Substream};
+use numenomics_core::vmath;
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::math::{HALF_LN_2PI, log_sum_exp};
+
+/// Clear upper 128 bits of YMM registers after `faer`/`private-gemm-x86` AVX2 GEMM kernels
+/// so subsequent scalar libm calls (`exp`, `ln`, `tanh`) do not suffer the ~6.8x AVX2->SSE
+/// state-transition penalty. No-op on non-`x86_64` targets (WASM32-clean).
+#[inline]
+fn avx_vzeroupper() {
+    #[cfg(target_arch = "x86_64")]
+    {
+        #[target_feature(enable = "avx")]
+        fn vzeroupper_avx() {
+            core::arch::x86_64::_mm256_zeroupper();
+        }
+        if std::is_x86_feature_detected!("avx") {
+            // SAFETY: Runtime feature check just verified AVX support on this CPU.
+            unsafe { vzeroupper_avx() };
+        }
+    }
+}
+
+/// Dimension threshold above which [`CompiledMdnHead`] switches from packed pre-exponentiated
+/// lower-triangular evaluation (`d <= 12`) to single-call `faer::Par::Seq` GEMM (`d > 12`).
+const MDN_GEMM_DIM_THRESHOLD: usize = 12;
 
 /// Clamping range for log-diagonal precision entries `a_{k,i}` (`L_k[i,i] = exp(a_{k,i})`).
 const LOG_DIAG_CLAMP: f64 = 3.5;
@@ -134,121 +159,61 @@ impl LinearLayer {
         }
     }
 
-    /// Accumulate parameter gradients into `(gw, gb)` and write input gradient into `dx`.
-    #[inline]
-    fn backward_accum(
-        &self,
-        x: &[f64],
-        dy: &[f64],
-        gw: &mut [f64],
-        gb: &mut [f64],
-        dx: &mut [f64],
-    ) {
-        let in_d = self.in_dim;
-        dx.fill(0.0);
-        for o in 0..self.out_dim {
-            let dyo = dy[o];
-            gb[o] += dyo;
-            let row = &self.w[o * in_d..(o + 1) * in_d];
-            let grow = &mut gw[o * in_d..(o + 1) * in_d];
-            for i in 0..in_d {
-                grow[i] += dyo * x[i];
-                dx[i] += row[i] * dyo;
-            }
-        }
-    }
-
     #[inline]
     fn param_count(&self) -> usize {
         self.w.len() + self.b.len()
     }
 
-    /// Batched forward `Y[B, out] = X[B, in] * W^T[in, out] + b` via a 4-row register-blocked
-    /// pure-Rust SIMD-vectorizable kernel (zero heap allocation, WASM-clean).
+    /// Batched forward `Y[B, out] = X[B, in] * W^T[in, out] + b` via zero-copy `faer::Par::Seq`
+    /// GEMM (column-major transpose duality `(W * X^T)^T = X * W^T`), with a direct scalar
+    /// fallback for tiny batches (`b <= 2`).
     fn forward_batch(&self, x_batch: &[f64], b: usize, out_batch: &mut [f64]) {
-        if b == 0 {
-            return;
-        }
         let in_d = self.in_dim;
         let out_d = self.out_dim;
-        let w = &self.w;
-        let bias = &self.b;
-        let mut row = 0_usize;
-        while row + 4 <= b {
-            let x0 = &x_batch[row * in_d..(row + 1) * in_d];
-            let x1 = &x_batch[(row + 1) * in_d..(row + 2) * in_d];
-            let x2 = &x_batch[(row + 2) * in_d..(row + 3) * in_d];
-            let x3 = &x_batch[(row + 3) * in_d..(row + 4) * in_d];
-            let (y01, y23) = out_batch[row * out_d..(row + 4) * out_d].split_at_mut(2 * out_d);
-            let (y0, y1) = y01.split_at_mut(out_d);
-            let (y2, y3) = y23.split_at_mut(out_d);
-            for o in 0..out_d {
-                let wr = &w[o * in_d..(o + 1) * in_d];
-                let bo = bias[o];
-                let mut s0 = [0.0_f64; 4];
-                let mut s1 = [0.0_f64; 4];
-                let mut s2 = [0.0_f64; 4];
-                let mut s3 = [0.0_f64; 4];
-                let mut i = 0_usize;
-                while i + 4 <= in_d {
-                    let w0 = wr[i];
-                    let w1 = wr[i + 1];
-                    let w2 = wr[i + 2];
-                    let w3 = wr[i + 3];
-                    s0[0] += x0[i] * w0;
-                    s0[1] += x0[i + 1] * w1;
-                    s0[2] += x0[i + 2] * w2;
-                    s0[3] += x0[i + 3] * w3;
-                    s1[0] += x1[i] * w0;
-                    s1[1] += x1[i + 1] * w1;
-                    s1[2] += x1[i + 2] * w2;
-                    s1[3] += x1[i + 3] * w3;
-                    s2[0] += x2[i] * w0;
-                    s2[1] += x2[i + 1] * w1;
-                    s2[2] += x2[i + 2] * w2;
-                    s2[3] += x2[i + 3] * w3;
-                    s3[0] += x3[i] * w0;
-                    s3[1] += x3[i + 1] * w1;
-                    s3[2] += x3[i + 2] * w2;
-                    s3[3] += x3[i + 3] * w3;
-                    i += 4;
-                }
-                let mut a0 = bo + (s0[0] + s0[1]) + (s0[2] + s0[3]);
-                let mut a1 = bo + (s1[0] + s1[1]) + (s1[2] + s1[3]);
-                let mut a2 = bo + (s2[0] + s2[1]) + (s2[2] + s2[3]);
-                let mut a3 = bo + (s3[0] + s3[1]) + (s3[2] + s3[3]);
-                while i < in_d {
-                    let wi = wr[i];
-                    a0 += x0[i] * wi;
-                    a1 += x1[i] * wi;
-                    a2 += x2[i] * wi;
-                    a3 += x3[i] * wi;
-                    i += 1;
-                }
-                y0[o] = a0;
-                y1[o] = a1;
-                y2[o] = a2;
-                y3[o] = a3;
-            }
-            row += 4;
+        if b == 0 || out_d == 0 {
+            return;
         }
-        while row < b {
-            let xr = &x_batch[row * in_d..(row + 1) * in_d];
+        let bias = &self.b;
+        if in_d == 0 {
+            for row in 0..b {
+                out_batch[row * out_d..(row + 1) * out_d].copy_from_slice(bias);
+            }
+            return;
+        }
+        let w = &self.w;
+        if b <= 2 {
+            for row in 0..b {
+                let xr = &x_batch[row * in_d..(row + 1) * in_d];
+                let yr = &mut out_batch[row * out_d..(row + 1) * out_d];
+                for o in 0..out_d {
+                    let wr = &w[o * in_d..(o + 1) * in_d];
+                    let mut acc = bias[o];
+                    for i in 0..in_d {
+                        acc += xr[i] * wr[i];
+                    }
+                    yr[o] = acc;
+                }
+            }
+            return;
+        }
+        // Row-major `W[out_d, in_d]` is memory-identical to col-major `W^T[in_d, out_d]`.
+        // Row-major `X[b, in_d]` is memory-identical to col-major `X^T[in_d, b]`.
+        // Compute col-major `Y^T[out_d, b] = W[out_d, in_d] * X^T[in_d, b]`.
+        let w_t = MatRef::from_column_major_slice(w, in_d, out_d);
+        let x_t = MatRef::from_column_major_slice(&x_batch[..b * in_d], in_d, b);
+        let y_t = MatMut::from_column_major_slice_mut(&mut out_batch[..b * out_d], out_d, b);
+        matmul(y_t, Accum::Replace, w_t.transpose(), x_t, 1.0, Par::Seq);
+        avx_vzeroupper();
+        for row in 0..b {
             let yr = &mut out_batch[row * out_d..(row + 1) * out_d];
             for o in 0..out_d {
-                let wr = &w[o * in_d..(o + 1) * in_d];
-                let mut acc = bias[o];
-                for i in 0..in_d {
-                    acc += xr[i] * wr[i];
-                }
-                yr[o] = acc;
+                yr[o] += bias[o];
             }
-            row += 1;
         }
     }
 
-    /// Batched backward `dW += dY^T * X`, `db += sum_b dY`, `dX = dY * W` via contiguous
-    /// SIMD-vectorizable pure-Rust DAXPY loops (zero heap allocation, WASM-clean).
+    /// Batched backward `dW += dY^T * X`, `db += sum_b dY`, `dX = dY * W` via zero-copy
+    /// `faer::Par::Seq` GEMM, with a direct scalar fallback for tiny batches (`b <= 2`).
     fn backward_batch_accum(
         &self,
         x_batch: &[f64],
@@ -258,55 +223,94 @@ impl LinearLayer {
         gb: &mut [f64],
         dx_batch: &mut [f64],
     ) {
-        if b == 0 {
-            return;
-        }
         let in_d = self.in_dim;
         let out_d = self.out_dim;
-        let w = &self.w;
-
-        // 1. dX[row, :] = sum_o dY[row, o] * W[o, :] and db[o] += dY[row, o].
-        dx_batch[..b * in_d].fill(0.0);
+        if b == 0 || out_d == 0 {
+            return;
+        }
         for row in 0..b {
             let dy_row = &dy_batch[row * out_d..(row + 1) * out_d];
-            let dx_row = &mut dx_batch[row * in_d..(row + 1) * in_d];
             for o in 0..out_d {
-                let dyo = dy_row[o];
-                gb[o] += dyo;
-                let wr = &w[o * in_d..(o + 1) * in_d];
-                for i in 0..in_d {
-                    dx_row[i] += dyo * wr[i];
-                }
+                gb[o] += dy_row[o];
             }
         }
+        if in_d == 0 {
+            return;
+        }
+        if b <= 2 {
+            let w = &self.w;
+            dx_batch[..b * in_d].fill(0.0);
+            for row in 0..b {
+                let dy_row = &dy_batch[row * out_d..(row + 1) * out_d];
+                let x_row = &x_batch[row * in_d..(row + 1) * in_d];
+                let dx_row = &mut dx_batch[row * in_d..(row + 1) * in_d];
+                for o in 0..out_d {
+                    let dyo = dy_row[o];
+                    let wr = &w[o * in_d..(o + 1) * in_d];
+                    let grow = &mut gw[o * in_d..(o + 1) * in_d];
+                    for i in 0..in_d {
+                        dx_row[i] += dyo * wr[i];
+                        grow[i] += dyo * x_row[i];
+                    }
+                }
+            }
+            return;
+        }
+        let w_t = MatRef::from_column_major_slice(&self.w, in_d, out_d);
+        let dy_t = MatRef::from_column_major_slice(&dy_batch[..b * out_d], out_d, b);
+        let dx_t = MatMut::from_column_major_slice_mut(&mut dx_batch[..b * in_d], in_d, b);
+        // Col-major `dX^T[in_d, b] = W^T[in_d, out_d] * dY^T[out_d, b]`.
+        matmul(dx_t, Accum::Replace, w_t, dy_t, 1.0, Par::Seq);
 
-        // 2. dW[o, :] += sum_row dY[row, o] * X[row, :] (4-row unrolled for register reuse).
-        for o in 0..out_d {
-            let grow = &mut gw[o * in_d..(o + 1) * in_d];
-            let mut row = 0_usize;
-            while row + 4 <= b {
-                let d0 = dy_batch[row * out_d + o];
-                let d1 = dy_batch[(row + 1) * out_d + o];
-                let d2 = dy_batch[(row + 2) * out_d + o];
-                let d3 = dy_batch[(row + 3) * out_d + o];
-                let x0 = &x_batch[row * in_d..(row + 1) * in_d];
-                let x1 = &x_batch[(row + 1) * in_d..(row + 2) * in_d];
-                let x2 = &x_batch[(row + 2) * in_d..(row + 3) * in_d];
-                let x3 = &x_batch[(row + 3) * in_d..(row + 4) * in_d];
-                for i in 0..in_d {
-                    grow[i] += d0 * x0[i] + d1 * x1[i] + d2 * x2[i] + d3 * x3[i];
-                }
-                row += 4;
-            }
-            while row < b {
-                let d0 = dy_batch[row * out_d + o];
-                let x0 = &x_batch[row * in_d..(row + 1) * in_d];
-                for i in 0..in_d {
-                    grow[i] += d0 * x0[i];
-                }
-                row += 1;
+        let x_t = MatRef::from_column_major_slice(&x_batch[..b * in_d], in_d, b);
+        let gw_t = MatMut::from_column_major_slice_mut(gw, in_d, out_d);
+        // Col-major `dW^T[in_d, out_d] += X^T[in_d, b] * dY[b, out_d]`.
+        matmul(gw_t, Accum::Add, x_t, dy_t.transpose(), 1.0, Par::Seq);
+        avx_vzeroupper();
+    }
+
+    /// Batched backward accumulating only `(dW, db)` when `dX` is not needed (e.g. input layer).
+    fn backward_batch_accum_params_only(
+        &self,
+        x_batch: &[f64],
+        dy_batch: &[f64],
+        b: usize,
+        gw: &mut [f64],
+        gb: &mut [f64],
+    ) {
+        let in_d = self.in_dim;
+        let out_d = self.out_dim;
+        if b == 0 || out_d == 0 {
+            return;
+        }
+        for row in 0..b {
+            let dy_row = &dy_batch[row * out_d..(row + 1) * out_d];
+            for o in 0..out_d {
+                gb[o] += dy_row[o];
             }
         }
+        if in_d == 0 {
+            return;
+        }
+        if b <= 2 {
+            for row in 0..b {
+                let dy_row = &dy_batch[row * out_d..(row + 1) * out_d];
+                let x_row = &x_batch[row * in_d..(row + 1) * in_d];
+                for o in 0..out_d {
+                    let dyo = dy_row[o];
+                    let grow = &mut gw[o * in_d..(o + 1) * in_d];
+                    for i in 0..in_d {
+                        grow[i] += dyo * x_row[i];
+                    }
+                }
+            }
+            return;
+        }
+        let dy_t = MatRef::from_column_major_slice(&dy_batch[..b * out_d], out_d, b);
+        let x_t = MatRef::from_column_major_slice(&x_batch[..b * in_d], in_d, b);
+        let gw_t = MatMut::from_column_major_slice_mut(gw, in_d, out_d);
+        matmul(gw_t, Accum::Add, x_t, dy_t.transpose(), 1.0, Par::Seq);
+        avx_vzeroupper();
     }
 }
 
@@ -461,10 +465,13 @@ impl MdnScratch {
 struct MdnBatchScratch {
     x_buf: Vec<f64>,
     z0: Vec<f64>,
+    s0: Vec<f64>,
     h0: Vec<f64>,
     z1: Vec<f64>,
+    s1: Vec<f64>,
     h1: Vec<f64>,
     z2: Vec<f64>,
+    s2: Vec<f64>,
     h2: Vec<f64>,
     drop0: Vec<f64>,
     drop1: Vec<f64>,
@@ -477,9 +484,9 @@ struct MdnBatchScratch {
     dz1: Vec<f64>,
     dh0: Vec<f64>,
     dz0: Vec<f64>,
-    dx_unused: Vec<f64>,
     r_all: Vec<f64>,
     z_all: Vec<f64>,
+    l_diag_all: Vec<f64>,
 }
 
 impl MdnBatchScratch {
@@ -487,10 +494,13 @@ impl MdnBatchScratch {
         Self {
             x_buf: vec![0.0; max_b * d_in],
             z0: vec![0.0; max_b * hidden],
+            s0: vec![0.0; max_b * hidden],
             h0: vec![0.0; max_b * hidden],
             z1: vec![0.0; max_b * hidden],
+            s1: vec![0.0; max_b * hidden],
             h1: vec![0.0; max_b * hidden],
             z2: vec![0.0; max_b * hidden],
+            s2: vec![0.0; max_b * hidden],
             h2: vec![0.0; max_b * hidden],
             drop0: vec![1.0; max_b * hidden],
             drop1: vec![1.0; max_b * hidden],
@@ -503,24 +513,26 @@ impl MdnBatchScratch {
             dz1: vec![0.0; max_b * hidden],
             dh0: vec![0.0; max_b * hidden],
             dz0: vec![0.0; max_b * hidden],
-            dx_unused: vec![0.0; max_b * d_in],
             r_all: vec![0.0; MAX_MDN_COMPONENTS * d_theta],
             z_all: vec![0.0; MAX_MDN_COMPONENTS * d_theta],
+            l_diag_all: vec![0.0; MAX_MDN_COMPONENTS * d_theta],
         }
     }
 
     fn ensure_batch(&mut self, b: usize, d_in: usize, hidden: usize, d_out: usize) {
         if self.x_buf.len() < b * d_in {
             self.x_buf.resize(b * d_in, 0.0);
-            self.dx_unused.resize(b * d_in, 0.0);
         }
         if self.z0.len() < b * hidden {
             let bh = b * hidden;
             self.z0.resize(bh, 0.0);
+            self.s0.resize(bh, 0.0);
             self.h0.resize(bh, 0.0);
             self.z1.resize(bh, 0.0);
+            self.s1.resize(bh, 0.0);
             self.h1.resize(bh, 0.0);
             self.z2.resize(bh, 0.0);
+            self.s2.resize(bh, 0.0);
             self.h2.resize(bh, 0.0);
             self.drop0.resize(bh, 1.0);
             self.drop1.resize(bh, 1.0);
@@ -730,6 +742,61 @@ fn apply_rot_t(rot: &[f64], d: usize, inp: &[f64], out: &mut [f64]) {
     }
 }
 
+/// Batched orthogonal rotation `out[row] = Q * inp[row]` via zero-copy `faer::Par::Seq` GEMM.
+/// Empty `rot` copies `inp` to `out` (callers may also skip calling when `rot.is_empty()`).
+fn apply_rot_batch(rot: &[f64], d: usize, b: usize, inp: &[f64], out: &mut [f64]) {
+    if b == 0 {
+        return;
+    }
+    if rot.is_empty() {
+        out[..b * d].copy_from_slice(&inp[..b * d]);
+        return;
+    }
+    if b <= 2 || d < 4 {
+        for row in 0..b {
+            apply_rot(
+                rot,
+                d,
+                &inp[row * d..(row + 1) * d],
+                &mut out[row * d..(row + 1) * d],
+            );
+        }
+        return;
+    }
+    let q_t = MatRef::from_column_major_slice(rot, d, d);
+    let inp_t = MatRef::from_column_major_slice(&inp[..b * d], d, b);
+    let out_t = MatMut::from_column_major_slice_mut(&mut out[..b * d], d, b);
+    matmul(out_t, Accum::Replace, q_t.transpose(), inp_t, 1.0, Par::Seq);
+    avx_vzeroupper();
+}
+
+/// Batched transpose orthogonal rotation `out[row] = Q^T * inp[row]` via zero-copy `faer::Par::Seq` GEMM.
+fn apply_rot_t_batch(rot: &[f64], d: usize, b: usize, inp: &[f64], out: &mut [f64]) {
+    if b == 0 {
+        return;
+    }
+    if rot.is_empty() {
+        out[..b * d].copy_from_slice(&inp[..b * d]);
+        return;
+    }
+    if b <= 2 || d < 4 {
+        for row in 0..b {
+            apply_rot_t(
+                rot,
+                d,
+                &inp[row * d..(row + 1) * d],
+                &mut out[row * d..(row + 1) * d],
+            );
+        }
+        return;
+    }
+    let q_t = MatRef::from_column_major_slice(rot, d, d);
+    let inp_t = MatRef::from_column_major_slice(&inp[..b * d], d, b);
+    let out_t = MatMut::from_column_major_slice_mut(&mut out[..b * d], d, b);
+    matmul(out_t, Accum::Replace, q_t, inp_t, 1.0, Par::Seq);
+    avx_vzeroupper();
+}
+
 #[inline]
 fn sigmoid(x: f64) -> f64 {
     if x >= 0.0 {
@@ -751,15 +818,130 @@ fn softplus(x: f64) -> f64 {
     }
 }
 
+/// Jointly evaluate `(softplus(x), sigmoid(x))` with at most one `exp()`.
+#[inline]
+fn softplus_and_sigmoid(x: f64) -> (f64, f64) {
+    if x > 20.0 {
+        (x, 1.0)
+    } else if x < -20.0 {
+        let ex = x.exp();
+        (ex, ex / (1.0 + ex))
+    } else {
+        let ex = x.exp();
+        (ex.ln_1p(), ex / (1.0 + ex))
+    }
+}
+
 #[inline]
 fn silu(x: f64) -> f64 {
     x * sigmoid(x)
 }
 
+/// Exact `silu'(z) = s * (1 + z * (1 - s))` using cached `s = sigmoid(z)` (zero `exp()`).
 #[inline]
-fn silu_deriv(x: f64) -> f64 {
-    let s = sigmoid(x);
-    s * (1.0 + x * (1.0 - s))
+fn silu_deriv_cached(z: f64, s: f64) -> f64 {
+    s * (1.0 + z * (1.0 - s))
+}
+
+/// Vectorized `sig[i] = sigmoid(z[i])` via `vmath::exp(-|z[i]|)` (WASM32-clean, overflow-free).
+#[inline]
+fn sigmoid_batch(z: &[f64], sig: &mut [f64]) {
+    const BLOCK: usize = 256;
+    let mut neg_abs = [0.0_f64; BLOCK];
+    for (zb, sb) in z.chunks(BLOCK).zip(sig.chunks_mut(BLOCK)) {
+        let len = zb.len();
+        for i in 0..len {
+            neg_abs[i] = -zb[i].abs();
+        }
+        vmath::exp(&neg_abs[..len], sb);
+        for i in 0..len {
+            let e = sb[i];
+            let inv = 1.0 / (1.0 + e);
+            sb[i] = if zb[i] >= 0.0 { inv } else { e * inv };
+        }
+    }
+}
+
+/// Vectorized `out[i] = silu(z[i])` for forward-only inference (zero heap allocation).
+#[inline]
+fn silu_batch(z: &[f64], out: &mut [f64]) {
+    const BLOCK: usize = 256;
+    let mut neg_abs = [0.0_f64; BLOCK];
+    for (zb, ob) in z.chunks(BLOCK).zip(out.chunks_mut(BLOCK)) {
+        let len = zb.len();
+        for i in 0..len {
+            neg_abs[i] = -zb[i].abs();
+        }
+        vmath::exp(&neg_abs[..len], ob);
+        for i in 0..len {
+            let zi = zb[i];
+            let e = ob[i];
+            let inv = 1.0 / (1.0 + e);
+            let s = if zi >= 0.0 { inv } else { e * inv };
+            ob[i] = zi * s;
+        }
+    }
+}
+
+/// Vectorized `out[i] = residual[i] + silu(z[i])` for forward-only inference.
+#[inline]
+fn silu_add_batch(z: &[f64], residual: &[f64], out: &mut [f64]) {
+    const BLOCK: usize = 256;
+    let mut neg_abs = [0.0_f64; BLOCK];
+    for ((zb, rb), ob) in z
+        .chunks(BLOCK)
+        .zip(residual.chunks(BLOCK))
+        .zip(out.chunks_mut(BLOCK))
+    {
+        let len = zb.len();
+        for i in 0..len {
+            neg_abs[i] = -zb[i].abs();
+        }
+        vmath::exp(&neg_abs[..len], ob);
+        for i in 0..len {
+            let zi = zb[i];
+            let e = ob[i];
+            let inv = 1.0 / (1.0 + e);
+            let s = if zi >= 0.0 { inv } else { e * inv };
+            ob[i] = rb[i] + zi * s;
+        }
+    }
+}
+
+/// Training forward: caches `sig = sigmoid(z)` and computes `out = z * sig` (optionally with dropout).
+#[inline]
+fn silu_forward_cached(z: &[f64], drop: Option<&[f64]>, sig: &mut [f64], out: &mut [f64]) {
+    sigmoid_batch(z, sig);
+    if let Some(d) = drop {
+        for i in 0..z.len() {
+            out[i] = z[i] * sig[i] * d[i];
+        }
+    } else {
+        for i in 0..z.len() {
+            out[i] = z[i] * sig[i];
+        }
+    }
+}
+
+/// Training residual forward: caches `sig = sigmoid(z)` and computes `out = residual + z * sig`.
+#[inline]
+fn silu_add_forward_cached(
+    z: &[f64],
+    residual: &[f64],
+    drop: Option<&[f64]>,
+    sig: &mut [f64],
+    out: &mut [f64],
+) {
+    sigmoid_batch(z, sig);
+    if let Some(d) = drop {
+        for i in 0..z.len() {
+            out[i] = residual[i] + z[i] * sig[i] * d[i];
+        }
+    } else {
+        for i in 0..z.len() {
+            out[i] = residual[i] + z[i] * sig[i];
+        }
+    }
 }
 
 #[inline]
@@ -805,6 +987,247 @@ fn compute_mean_sd(data: &[f64], n: usize, d: usize) -> (Vec<f64>, Vec<f64>) {
         .map(|v| (v / n_f).sqrt().max(1e-6))
         .collect();
     (mu, sd)
+}
+
+/// Pre-compiled MDN head for a fixed observation `y_obs`, with pre-exponentiated diagonal
+/// Cholesky entries and fused affine precision `A_k = L_k diag(1 / sd_th)` and bias
+/// `b_k = L_k (mu_th / sd_th + mu_k)` (or centered `L_k mu_k` when `|mu_th| > 16 * sd_th`).
+struct CompiledMdnHead {
+    d: usize,
+    k_n: usize,
+    const_k: [f64; MAX_MDN_COMPONENTS],
+    use_centered_shift: bool,
+    mu_th: Vec<f64>,
+    b_all: Vec<f64>,
+    a_packed: Vec<f64>,
+    a_dense: Vec<f64>,
+}
+
+impl CompiledMdnHead {
+    fn compile(net: &CascadeMdn, head_out: &[f64]) -> Self {
+        let d = net.d_theta;
+        let k_n = net.n_components;
+        let clen = chol_len(d);
+        let logits = &head_out[0..k_n];
+        let lse_logits = log_sum_exp(logits);
+        let mu_base = k_n;
+        let chol_base = k_n + k_n * d;
+        let const_norm = -(d as f64) * HALF_LN_2PI - net.log_det_sd_th;
+
+        let use_centered_shift = (0..d).any(|j| net.mu_th[j].abs() > 16.0 * net.sd_th[j]);
+        let inv_sd: Vec<f64> = net.sd_th.iter().map(|&s| 1.0 / s).collect();
+        let mu_over_sd: Vec<f64> = (0..d)
+            .map(|j| {
+                if use_centered_shift {
+                    0.0
+                } else {
+                    net.mu_th[j] * inv_sd[j]
+                }
+            })
+            .collect();
+
+        let mut const_k = [f64::NEG_INFINITY; MAX_MDN_COMPONENTS];
+        let mut b_all = vec![0.0; k_n * d];
+        let use_gemm = d > MDN_GEMM_DIM_THRESHOLD;
+        let mut a_packed = if use_gemm {
+            Vec::new()
+        } else {
+            vec![0.0; k_n * clen]
+        };
+        let mut a_dense = if use_gemm {
+            vec![0.0; k_n * d * d]
+        } else {
+            Vec::new()
+        };
+
+        for k in 0..k_n {
+            let log_pi = logits[k] - lse_logits;
+            let mu_k = &head_out[mu_base + k * d..mu_base + (k + 1) * d];
+            let l_k = &head_out[chol_base + k * clen..chol_base + (k + 1) * clen];
+            let b_k = &mut b_all[k * d..(k + 1) * d];
+            let mut log_det = 0.0;
+            for i in 0..d {
+                let a_ii = l_k[tril_idx(i, i)].clamp(-LOG_DIAG_CLAMP, LOG_DIAG_CLAMP);
+                let l_ii = a_ii.exp();
+                log_det += a_ii;
+                let row_off = i * (i + 1) / 2;
+                let mut bi = l_ii * (mu_over_sd[i] + mu_k[i]);
+                if use_gemm {
+                    let a_row = &mut a_dense[(k * d + i) * d..(k * d + i + 1) * d];
+                    for j in 0..i {
+                        let lij = l_k[row_off + j];
+                        a_row[j] = lij * inv_sd[j];
+                        bi += lij * (mu_over_sd[j] + mu_k[j]);
+                    }
+                    a_row[i] = l_ii * inv_sd[i];
+                } else {
+                    let a_row = &mut a_packed[(k * clen + row_off)..=(k * clen + row_off + i)];
+                    for j in 0..i {
+                        let lij = l_k[row_off + j];
+                        a_row[j] = lij * inv_sd[j];
+                        bi += lij * (mu_over_sd[j] + mu_k[j]);
+                    }
+                    a_row[i] = l_ii * inv_sd[i];
+                }
+                b_k[i] = bi;
+            }
+            const_k[k] = log_pi + log_det + const_norm;
+        }
+
+        Self {
+            d,
+            k_n,
+            const_k,
+            use_centered_shift,
+            mu_th: if use_centered_shift {
+                net.mu_th.clone()
+            } else {
+                Vec::new()
+            },
+            b_all,
+            a_packed,
+            a_dense,
+        }
+    }
+
+    fn eval_chunk(
+        &self,
+        thetas_chunk: &[f64],
+        b: usize,
+        out_lq: &mut [f64],
+        z_scratch: &mut [f64],
+        shift_scratch: &mut [f64],
+    ) {
+        let d = self.d;
+        let k_n = self.k_n;
+        if b == 0 {
+            return;
+        }
+        let src: &[f64] = if self.use_centered_shift {
+            for row in 0..b {
+                let th = &thetas_chunk[row * d..(row + 1) * d];
+                let dst = &mut shift_scratch[row * d..(row + 1) * d];
+                for j in 0..d {
+                    dst[j] = th[j] - self.mu_th[j];
+                }
+            }
+            &shift_scratch[..b * d]
+        } else {
+            &thetas_chunk[..b * d]
+        };
+
+        if d <= MDN_GEMM_DIM_THRESHOLD {
+            let clen = chol_len(d);
+            let mut comp_lps = [f64::NEG_INFINITY; MAX_MDN_COMPONENTS];
+            for row in 0..b {
+                let th = &src[row * d..(row + 1) * d];
+                for k in 0..k_n {
+                    let a_k = &self.a_packed[k * clen..(k + 1) * clen];
+                    let b_k = &self.b_all[k * d..(k + 1) * d];
+                    let mut quad = 0.0;
+                    for i in 0..d {
+                        let row_off = i * (i + 1) / 2;
+                        let mut zi = -b_k[i];
+                        for j in 0..=i {
+                            zi += a_k[row_off + j] * th[j];
+                        }
+                        quad += zi * zi;
+                    }
+                    comp_lps[k] = self.const_k[k] - 0.5 * quad;
+                }
+                out_lq[row] = log_sum_exp(&comp_lps[..k_n]);
+            }
+            return;
+        }
+
+        let kd = k_n * d;
+        if b <= 2 {
+            let mut comp_lps = [f64::NEG_INFINITY; MAX_MDN_COMPONENTS];
+            for row in 0..b {
+                let th = &src[row * d..(row + 1) * d];
+                for k in 0..k_n {
+                    let b_k = &self.b_all[k * d..(k + 1) * d];
+                    let mut quad = 0.0;
+                    for i in 0..d {
+                        let a_row = &self.a_dense[(k * d + i) * d..(k * d + i + 1) * d];
+                        let mut zi = -b_k[i];
+                        for j in 0..=i {
+                            zi += a_row[j] * th[j];
+                        }
+                        quad += zi * zi;
+                    }
+                    comp_lps[k] = self.const_k[k] - 0.5 * quad;
+                }
+                out_lq[row] = log_sum_exp(&comp_lps[..k_n]);
+            }
+            return;
+        }
+
+        // Single zero-copy `faer::Par::Seq` GEMM computing all K components at once:
+        // Col-major `Z^T[k_n * d, b] = A_dense[k_n * d, d] * src^T[d, b]`.
+        let a_t = MatRef::from_column_major_slice(&self.a_dense, d, kd);
+        let th_t = MatRef::from_column_major_slice(src, d, b);
+        let z_t = MatMut::from_column_major_slice_mut(&mut z_scratch[..b * kd], kd, b);
+        matmul(z_t, Accum::Replace, a_t.transpose(), th_t, 1.0, Par::Seq);
+        avx_vzeroupper();
+
+        let mut comp_lps = [f64::NEG_INFINITY; MAX_MDN_COMPONENTS];
+        for row in 0..b {
+            let z_row = &z_scratch[row * kd..(row + 1) * kd];
+            for k in 0..k_n {
+                let zk = &z_row[k * d..(k + 1) * d];
+                let bk = &self.b_all[k * d..(k + 1) * d];
+                let mut quad = 0.0;
+                for i in 0..d {
+                    let zi = zk[i] - bk[i];
+                    quad += zi * zi;
+                }
+                comp_lps[k] = self.const_k[k] - 0.5 * quad;
+            }
+            out_lq[row] = log_sum_exp(&comp_lps[..k_n]);
+        }
+    }
+
+    fn eval_batch(&self, thetas: &[f64], n_thetas: usize, out_lq: &mut [f64]) {
+        const CHUNK: usize = 128;
+        if n_thetas == 0 {
+            return;
+        }
+        let d = self.d;
+        let kd = self.k_n * d;
+        let z_cap = if d > MDN_GEMM_DIM_THRESHOLD {
+            CHUNK * kd
+        } else {
+            0
+        };
+        let shift_cap = if self.use_centered_shift {
+            CHUNK * d
+        } else {
+            0
+        };
+
+        #[cfg(feature = "parallel")]
+        if n_thetas >= 256 {
+            out_lq
+                .par_chunks_mut(CHUNK)
+                .zip(thetas.par_chunks(CHUNK * d))
+                .for_each_init(
+                    || (vec![0.0; z_cap], vec![0.0; shift_cap]),
+                    |(z_scr, shift_scr), (lq_ch, th_ch)| {
+                        let cnt = lq_ch.len();
+                        self.eval_chunk(th_ch, cnt, lq_ch, z_scr, shift_scr);
+                    },
+                );
+            return;
+        }
+
+        let mut z_scr = vec![0.0; z_cap];
+        let mut shift_scr = vec![0.0; shift_cap];
+        for (lq_ch, th_ch) in out_lq.chunks_mut(CHUNK).zip(thetas.chunks(CHUNK * d)) {
+            let cnt = lq_ch.len();
+            self.eval_chunk(th_ch, cnt, lq_ch, &mut z_scr, &mut shift_scr);
+        }
+    }
 }
 
 impl CascadeMdn {
@@ -895,17 +1318,11 @@ impl CascadeMdn {
             let x_chunk = &val_x[start * d_in..(start + b) * d_in];
             let bh = b * h;
             self.l0.forward_batch(x_chunk, b, &mut bws.z0);
-            for i in 0..bh {
-                bws.h0[i] = silu(bws.z0[i]);
-            }
+            silu_batch(&bws.z0[..bh], &mut bws.h0[..bh]);
             self.l1.forward_batch(&bws.h0, b, &mut bws.z1);
-            for i in 0..bh {
-                bws.h1[i] = bws.h0[i] + silu(bws.z1[i]);
-            }
+            silu_add_batch(&bws.z1[..bh], &bws.h0[..bh], &mut bws.h1[..bh]);
             self.l2.forward_batch(&bws.h1, b, &mut bws.z2);
-            for i in 0..bh {
-                bws.h2[i] = bws.h1[i] + silu(bws.z2[i]);
-            }
+            silu_add_batch(&bws.z2[..bh], &bws.h1[..bh], &mut bws.h2[..bh]);
             self.l_out.forward_batch(&bws.h2, b, &mut bws.out);
             for row in 0..b {
                 let out_row = &bws.out[row * d_out..(row + 1) * d_out];
@@ -1024,38 +1441,31 @@ impl CascadeMdn {
             }
         }
         self.l0.forward_batch(&bws.x_buf, b, &mut bws.z0);
-        if use_drop {
-            for i in 0..bh {
-                bws.h0[i] = silu(bws.z0[i]) * bws.drop0[i];
-            }
-        } else {
-            for i in 0..bh {
-                bws.h0[i] = silu(bws.z0[i]);
-            }
-        }
+        silu_forward_cached(
+            &bws.z0[..bh],
+            use_drop.then_some(&bws.drop0[..bh]),
+            &mut bws.s0[..bh],
+            &mut bws.h0[..bh],
+        );
         self.l1.forward_batch(&bws.h0, b, &mut bws.z1);
-        if use_drop {
-            for i in 0..bh {
-                bws.h1[i] = bws.h0[i] + silu(bws.z1[i]) * bws.drop1[i];
-            }
-        } else {
-            for i in 0..bh {
-                bws.h1[i] = bws.h0[i] + silu(bws.z1[i]);
-            }
-        }
+        silu_add_forward_cached(
+            &bws.z1[..bh],
+            &bws.h0[..bh],
+            use_drop.then_some(&bws.drop1[..bh]),
+            &mut bws.s1[..bh],
+            &mut bws.h1[..bh],
+        );
         self.l2.forward_batch(&bws.h1, b, &mut bws.z2);
-        if use_drop {
-            for i in 0..bh {
-                bws.h2[i] = bws.h1[i] + silu(bws.z2[i]) * bws.drop2[i];
-            }
-        } else {
-            for i in 0..bh {
-                bws.h2[i] = bws.h1[i] + silu(bws.z2[i]);
-            }
-        }
+        silu_add_forward_cached(
+            &bws.z2[..bh],
+            &bws.h1[..bh],
+            use_drop.then_some(&bws.drop2[..bh]),
+            &mut bws.s2[..bh],
+            &mut bws.h2[..bh],
+        );
         self.l_out.forward_batch(&bws.h2, b, &mut bws.out);
 
-        // Per-sample mixture NLL + head gradient with cached Cholesky solves.
+        // Per-sample mixture NLL + head gradient with cached Cholesky solves & cached `l_ii`.
         bws.d_out[..b * d_out].fill(0.0);
         for (row, &s_idx) in indices.iter().enumerate() {
             let out = &bws.out[row * d_out..(row + 1) * d_out];
@@ -1071,6 +1481,7 @@ impl CascadeMdn {
                 let l_k = &out[chol_base + k * clen..chol_base + (k + 1) * clen];
                 let r_k = &mut bws.r_all[k * d..(k + 1) * d];
                 let z_k = &mut bws.z_all[k * d..(k + 1) * d];
+                let l_diag_k = &mut bws.l_diag_all[k * d..(k + 1) * d];
                 for i in 0..d {
                     r_k[i] = theta_std[i] - mu_k[i];
                 }
@@ -1079,6 +1490,7 @@ impl CascadeMdn {
                 for i in 0..d {
                     let a_ii = l_k[tril_idx(i, i)].clamp(-LOG_DIAG_CLAMP, LOG_DIAG_CLAMP);
                     let l_ii = a_ii.exp();
+                    l_diag_k[i] = l_ii;
                     log_det += a_ii;
                     let mut zi = l_ii * r_k[i];
                     let row_off = i * (i + 1) / 2;
@@ -1107,6 +1519,7 @@ impl CascadeMdn {
                 let l_k = &out[chol_base + k * clen..chol_base + (k + 1) * clen];
                 let r_k = &bws.r_all[k * d..(k + 1) * d];
                 let z_k = &bws.z_all[k * d..(k + 1) * d];
+                let l_diag_k = &bws.l_diag_all[k * d..(k + 1) * d];
 
                 let (d_head_and_mu, d_chol_all) = d_out_row.split_at_mut(chol_base);
                 let d_mu = &mut d_head_and_mu[mu_base + k * d..mu_base + (k + 1) * d];
@@ -1116,8 +1529,7 @@ impl CascadeMdn {
                     let zi = z_k[i];
                     let rzi = resp_k * zi;
                     let a_raw = l_k[tril_idx(i, i)];
-                    let a_ii = a_raw.clamp(-LOG_DIAG_CLAMP, LOG_DIAG_CLAMP);
-                    let l_ii = a_ii.exp();
+                    let l_ii = l_diag_k[i];
                     let da = resp_k * (zi * r_k[i] * l_ii - 1.0);
                     let saturated = (a_raw <= -LOG_DIAG_CLAMP && da > 0.0)
                         || (a_raw >= LOG_DIAG_CLAMP && da < 0.0);
@@ -1132,7 +1544,7 @@ impl CascadeMdn {
             }
         }
 
-        // Batched GEMM backward through output head -> residual blocks -> input layer.
+        // Batched GEMM backward through output head -> residual blocks -> input layer (zero exp).
         self.l_out.backward_batch_accum(
             &bws.h2,
             &bws.d_out,
@@ -1143,11 +1555,11 @@ impl CascadeMdn {
         );
         if use_drop {
             for i in 0..bh {
-                bws.dz2[i] = bws.dh2[i] * bws.drop2[i] * silu_deriv(bws.z2[i]);
+                bws.dz2[i] = bws.dh2[i] * bws.drop2[i] * silu_deriv_cached(bws.z2[i], bws.s2[i]);
             }
         } else {
             for i in 0..bh {
-                bws.dz2[i] = bws.dh2[i] * silu_deriv(bws.z2[i]);
+                bws.dz2[i] = bws.dh2[i] * silu_deriv_cached(bws.z2[i], bws.s2[i]);
             }
         }
         self.l2.backward_batch_accum(
@@ -1161,12 +1573,12 @@ impl CascadeMdn {
         if use_drop {
             for i in 0..bh {
                 bws.dh1[i] += bws.dh2[i];
-                bws.dz1[i] = bws.dh1[i] * bws.drop1[i] * silu_deriv(bws.z1[i]);
+                bws.dz1[i] = bws.dh1[i] * bws.drop1[i] * silu_deriv_cached(bws.z1[i], bws.s1[i]);
             }
         } else {
             for i in 0..bh {
                 bws.dh1[i] += bws.dh2[i];
-                bws.dz1[i] = bws.dh1[i] * silu_deriv(bws.z1[i]);
+                bws.dz1[i] = bws.dh1[i] * silu_deriv_cached(bws.z1[i], bws.s1[i]);
             }
         }
         self.l1.backward_batch_accum(
@@ -1180,21 +1592,20 @@ impl CascadeMdn {
         if use_drop {
             for i in 0..bh {
                 bws.dh0[i] += bws.dh1[i];
-                bws.dz0[i] = bws.dh0[i] * bws.drop0[i] * silu_deriv(bws.z0[i]);
+                bws.dz0[i] = bws.dh0[i] * bws.drop0[i] * silu_deriv_cached(bws.z0[i], bws.s0[i]);
             }
         } else {
             for i in 0..bh {
                 bws.dh0[i] += bws.dh1[i];
-                bws.dz0[i] = bws.dh0[i] * silu_deriv(bws.z0[i]);
+                bws.dz0[i] = bws.dh0[i] * silu_deriv_cached(bws.z0[i], bws.s0[i]);
             }
         }
-        self.l0.backward_batch_accum(
+        self.l0.backward_batch_accum_params_only(
             &bws.x_buf,
             &bws.dz0,
             b,
             &mut grads.gw0,
             &mut grads.gb0,
-            &mut bws.dx_unused,
         );
     }
 
@@ -1403,8 +1814,8 @@ impl CascadeMdn {
                 batch_idx += 1;
 
                 #[cfg(feature = "parallel")]
-                if b_len >= 64 && par_workers.len() > 1 {
-                    let n_w = par_workers.len().min(b_len.div_ceil(32)).max(1);
+                if b_len >= 128 && b_len * hidden * d_out >= 16_000_000 && par_workers.len() > 1 {
+                    let n_w = par_workers.len().min(b_len.div_ceil(64)).max(1);
                     let chunk_sz = b_len.div_ceil(n_w);
                     b_slice
                         .par_chunks(chunk_sz)
@@ -1561,17 +1972,11 @@ impl CascadeMdn {
             let x_chunk = &xs[start * d_in..(start + b) * d_in];
             let bh = b * h;
             self.l0.forward_batch(x_chunk, b, &mut bws.z0);
-            for i in 0..bh {
-                bws.h0[i] = silu(bws.z0[i]);
-            }
+            silu_batch(&bws.z0[..bh], &mut bws.h0[..bh]);
             self.l1.forward_batch(&bws.h0, b, &mut bws.z1);
-            for i in 0..bh {
-                bws.h1[i] = bws.h0[i] + silu(bws.z1[i]);
-            }
+            silu_add_batch(&bws.z1[..bh], &bws.h0[..bh], &mut bws.h1[..bh]);
             self.l2.forward_batch(&bws.h1, b, &mut bws.z2);
-            for i in 0..bh {
-                bws.h2[i] = bws.h1[i] + silu(bws.z2[i]);
-            }
+            silu_add_batch(&bws.z2[..bh], &bws.h1[..bh], &mut bws.h2[..bh]);
             self.l_out.forward_batch(&bws.h2, b, &mut bws.out);
             for row in 0..b {
                 let out_row = &bws.out[row * d_out..(row + 1) * d_out];
@@ -1594,7 +1999,8 @@ impl CascadeMdn {
         ws.out
     }
 
-    /// Evaluate exact unstandardized `log q(theta_i | head_out)` for `n_thetas` samples.
+    /// Evaluate exact unstandardized `log q(theta_i | head_out)` for `n_thetas` samples
+    /// using [`CompiledMdnHead`] (pre-exponentiated `L_k`, fused affine precision, Rayon parallel).
     fn log_density_batch_from_head(
         &self,
         head_out: &[f64],
@@ -1602,18 +2008,8 @@ impl CascadeMdn {
         n_thetas: usize,
         out_lq: &mut [f64],
     ) {
-        let d = self.d_theta;
-        let mut th_std = vec![0.0; d];
-        let mut r_buf = vec![0.0; d];
-        let mut z_buf = vec![0.0; d];
-        for i in 0..n_thetas {
-            let th = &thetas[i * d..(i + 1) * d];
-            for j in 0..d {
-                th_std[j] = (th[j] - self.mu_th[j]) / self.sd_th[j];
-            }
-            let lq_std = self.log_density_std_from_out(head_out, &th_std, &mut r_buf, &mut z_buf);
-            out_lq[i] = lq_std - self.log_det_sd_th;
-        }
+        let compiled = CompiledMdnHead::compile(self, head_out);
+        compiled.eval_batch(thetas, n_thetas, out_lq);
     }
 
     /// Evaluate exact `log q(theta | y_obs)` in original `theta`-space.
@@ -1648,7 +2044,7 @@ impl CascadeMdn {
     }
 
     /// Evaluate exact `log q(theta_i | y_obs)` for a batch of `n_thetas` parameter vectors
-    /// (row-major `[n_thetas, d_theta]`) using a single MLP forward pass for `y_obs`.
+    /// (row-major `[n_thetas, d_theta]`) using a single MLP forward pass and [`CompiledMdnHead`].
     ///
     /// # Errors
     /// Returns [`OracleError::DimensionMismatch`] on shape mismatch.
@@ -1670,24 +2066,18 @@ impl CascadeMdn {
                 actual: thetas.len(),
             });
         }
+        let mut out_lq = vec![0.0; n_thetas];
+        if n_thetas == 0 {
+            return Ok(out_lq);
+        }
         let d_in = 2 * self.d_y;
         let mut x = vec![0.0; d_in];
         self.encode_y(y_obs, &mut x);
         let mut ws = MdnScratch::new(d_in, self.hidden_dim, self.d_out(), self.d_theta);
         self.forward_mlp(&x, &mut ws);
 
-        let d = self.d_theta;
-        let mut out_lq = Vec::with_capacity(n_thetas);
-        let mut th_std = vec![0.0; d];
-        for i in 0..n_thetas {
-            let th = &thetas[i * d..(i + 1) * d];
-            for j in 0..d {
-                th_std[j] = (th[j] - self.mu_th[j]) / self.sd_th[j];
-            }
-            let lq_std =
-                self.log_density_std_from_out(&ws.out, &th_std, &mut ws.r_buf, &mut ws.z_buf);
-            out_lq.push(lq_std - self.log_det_sd_th);
-        }
+        let compiled = CompiledMdnHead::compile(self, &ws.out);
+        compiled.eval_batch(thetas, n_thetas, &mut out_lq);
         Ok(out_lq)
     }
 
@@ -1881,36 +2271,95 @@ const fn default_use_rqs() -> bool {
     true
 }
 
+/// Compile-time exact value of `ln(expm1(1.0 - RQS_MIN_DERIVATIVE))` (`0x3fe1_4591_e3c9_7e88`),
+/// avoiding 2 scalar libm calls (`exp_m1` + `ln`) on every 1D RQS coordinate evaluation.
+const RQS_SP_OFFSET: f64 = 0.539_742_417_236_952;
+
 #[inline]
-fn rqs_sp_offset() -> f64 {
-    (1.0 - RQS_MIN_DERIVATIVE).exp_m1().ln()
+const fn rqs_sp_offset() -> f64 {
+    RQS_SP_OFFSET
 }
 
-/// Unpacked stack-resident 1D Rational-Quadratic Spline knot parameters.
-struct RqsKnots {
+/// Unpacked stack-resident 1D Rational-Quadratic Spline bin geometry (knot derivatives are
+/// evaluated lazily only for the active bin's two endpoints `k` and `k + 1`).
+struct RqsBins {
     p_w: [f64; RQS_MAX_BINS],
     p_h: [f64; RQS_MAX_BINS],
     widths: [f64; RQS_MAX_BINS],
     heights: [f64; RQS_MAX_BINS],
     x_knots: [f64; RQS_MAX_BINS + 1],
     y_knots: [f64; RQS_MAX_BINS + 1],
-    derivs: [f64; RQS_MAX_BINS + 1],
 }
 
-fn rqs_unpack_knots_with(raw: &[f64], n_bins: usize, bound: f64) -> RqsKnots {
-    let raw_w = &raw[0..n_bins];
-    let raw_h = &raw[n_bins..2 * n_bins];
-    let raw_d = &raw[2 * n_bins..rqs_params_per_dim(n_bins)];
+/// Cached per-coordinate RQS forward state enabling zero-`exp`, zero-binary-search, `O(1)`
+/// softmax-pullback backpropagation.
+#[derive(Clone, Copy)]
+struct RqsCoordCache {
+    /// Active bin index `k < n_bins`, or `usize::MAX` for linear identity tails outside `[-B, B]`.
+    k: usize,
+    w: f64,
+    h: f64,
+    s: f64,
+    d0: f64,
+    d1: f64,
+    sig0: f64,
+    sig1: f64,
+    xi: f64,
+    cum_pw: f64,
+    cum_ph: f64,
+    p_w: [f64; RQS_MAX_BINS],
+    p_h: [f64; RQS_MAX_BINS],
+}
 
-    let max_w = raw_w.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    let max_h = raw_h.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+impl RqsCoordCache {
+    const fn tail() -> Self {
+        Self {
+            k: usize::MAX,
+            w: 0.0,
+            h: 0.0,
+            s: 0.0,
+            d0: 1.0,
+            d1: 1.0,
+            sig0: 0.0,
+            sig1: 0.0,
+            xi: 0.0,
+            cum_pw: 0.0,
+            cum_ph: 0.0,
+            p_w: [0.0; RQS_MAX_BINS],
+            p_h: [0.0; RQS_MAX_BINS],
+        }
+    }
+}
+
+#[inline]
+fn rqs_knot_deriv(raw_d: &[f64], knot_idx: usize, n_bins: usize, c_sp: f64) -> f64 {
+    if knot_idx == 0 || knot_idx == n_bins {
+        1.0
+    } else {
+        RQS_MIN_DERIVATIVE + softplus(raw_d[knot_idx - 1] + c_sp)
+    }
+}
+
+#[inline]
+fn rqs_knot_deriv_and_sig(raw_d: &[f64], knot_idx: usize, n_bins: usize, c_sp: f64) -> (f64, f64) {
+    if knot_idx == 0 || knot_idx == n_bins {
+        (1.0, 0.0)
+    } else {
+        let (sp, sig) = softplus_and_sigmoid(raw_d[knot_idx - 1] + c_sp);
+        (RQS_MIN_DERIVATIVE + sp, sig)
+    }
+}
+
+/// Build [`RqsBins`] from already-exponentiated softmax weights `exps[0..2*n_bins]`.
+#[inline]
+fn rqs_bins_from_exps(exps: &[f64], n_bins: usize, bound: f64) -> RqsBins {
     let mut p_w = [0.0; RQS_MAX_BINS];
     let mut p_h = [0.0; RQS_MAX_BINS];
     let mut sum_w = 0.0;
     let mut sum_h = 0.0;
     for i in 0..n_bins {
-        let ew = (raw_w[i] - max_w).exp();
-        let eh = (raw_h[i] - max_h).exp();
+        let ew = exps[i];
+        let eh = exps[n_bins + i];
         p_w[i] = ew;
         p_h[i] = eh;
         sum_w += ew;
@@ -1938,20 +2387,26 @@ fn rqs_unpack_knots_with(raw: &[f64], n_bins: usize, bound: f64) -> RqsKnots {
     x_knots[n_bins] = bound;
     y_knots[n_bins] = bound;
 
-    let c_sp = rqs_sp_offset();
-    let mut derivs = [1.0; RQS_MAX_BINS + 1];
-    for m in 1..n_bins {
-        derivs[m] = RQS_MIN_DERIVATIVE + softplus(raw_d[m - 1] + c_sp);
-    }
-
-    RqsKnots {
+    RqsBins {
         p_w,
         p_h,
         widths,
         heights,
         x_knots,
         y_knots,
-        derivs,
+    }
+}
+
+/// Overflow-safe RQS interior log-derivative `2 ln(s) - ln(d_max) + ln(deriv_num) - 2 ln(den)`,
+/// collapsing 4 `ln()` calls into 1 `ln()` in normal range while preserving exact 4-`ln`
+/// behavior for extreme derivatives (`1e200` S4/S10 guards).
+#[inline]
+fn rqs_interior_log_deriv(s: f64, s_n: f64, d_max: f64, deriv_num: f64, den: f64) -> f64 {
+    let ratio = (s * s_n * deriv_num) / (den * den);
+    if ratio.is_finite() && ratio > 1e-200 && ratio < 1e200 {
+        ratio.ln()
+    } else {
+        2.0 * s.ln() - d_max.ln() + deriv_num.ln() - 2.0 * den.ln()
     }
 }
 
@@ -1970,18 +2425,24 @@ fn rqs_find_bin(val: f64, knots: &[f64], n_bins: usize) -> usize {
     lo
 }
 
-/// Forward 1D monotonic RQS transform `x -> (y, log |dy/dx|)` with identity tails outside `[-bound, bound]`.
-fn rqs_forward_1d_with(x: f64, raw: &[f64], n_bins: usize, bound: f64) -> (f64, f64) {
-    if !(-bound..bound).contains(&x) {
-        return (x, 0.0);
-    }
-    let kn = rqs_unpack_knots_with(raw, n_bins, bound);
+/// Forward 1D monotonic RQS transform using pre-exponentiated bin weights `exps[0..2*n_bins]`.
+#[inline]
+fn rqs_forward_1d_from_exps(
+    x: f64,
+    raw: &[f64],
+    exps: &[f64],
+    n_bins: usize,
+    bound: f64,
+) -> (f64, f64) {
+    let kn = rqs_bins_from_exps(exps, n_bins, bound);
     let k = rqs_find_bin(x, &kn.x_knots, n_bins);
     let w = kn.widths[k];
     let h = kn.heights[k];
     let s = h / w;
-    let d0 = kn.derivs[k];
-    let d1 = kn.derivs[k + 1];
+    let raw_d = &raw[2 * n_bins..rqs_params_per_dim(n_bins)];
+    let c_sp = rqs_sp_offset();
+    let d0 = rqs_knot_deriv(raw_d, k, n_bins, c_sp);
+    let d1 = rqs_knot_deriv(raw_d, k + 1, n_bins, c_sp);
 
     let dx_lo = (x - kn.x_knots[k]).max(0.0);
     let dx_hi = (kn.x_knots[k + 1] - x).max(0.0);
@@ -2007,9 +2468,6 @@ fn rqs_forward_1d_with(x: f64, raw: &[f64], n_bins: usize, bound: f64) -> (f64, 
         } else if eta <= 0.0 {
             kn.y_knots[k + 1]
         } else {
-            // Compute both normalized output distances directly and reconstruct from the nearer
-            // output knot, preventing cancellation at both ends (e.g. `d0=1, d1=1e200, x=0.75`
-            // where `y ~= 4e-200` is near `y_k`, AND `d0=d1=1e200, x=-5e-201` near `y_{k+1}`).
             let num_lo = s_n * xi * xi + d0_n * xi_om;
             let num_hi = s_n * eta * eta + d1_n * xi_om;
             if num_hi < num_lo {
@@ -2026,7 +2484,7 @@ fn rqs_forward_1d_with(x: f64, raw: &[f64], n_bins: usize, bound: f64) -> (f64, 
             d1.ln()
         } else {
             let deriv_num = d1_n * xi * xi + 2.0 * s_n * xi_om + d0_n * eta * eta;
-            2.0 * s.ln() - d_max.ln() + deriv_num.ln() - 2.0 * den.ln()
+            rqs_interior_log_deriv(s, s_n, d_max, deriv_num, den)
         };
         (y, log_deriv)
     } else {
@@ -2038,6 +2496,198 @@ fn rqs_forward_1d_with(x: f64, raw: &[f64], n_bins: usize, bound: f64) -> (f64, 
         (y, 0.0)
     };
     (y, log_deriv)
+}
+
+/// Forward 1D monotonic RQS transform `x -> (y, log |dy/dx|)` with lazy 2-knot derivatives and
+/// identity tails outside `[-bound, bound]`.
+fn rqs_forward_1d_with(x: f64, raw: &[f64], n_bins: usize, bound: f64) -> (f64, f64) {
+    if !(-bound..bound).contains(&x) {
+        return (x, 0.0);
+    }
+    let raw_w = &raw[0..n_bins];
+    let raw_h = &raw[n_bins..2 * n_bins];
+    let max_w = raw_w.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let max_h = raw_h.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let mut shifted = [0.0; 2 * RQS_MAX_BINS];
+    let mut exps = [0.0; 2 * RQS_MAX_BINS];
+    for i in 0..n_bins {
+        shifted[i] = raw_w[i] - max_w;
+        shifted[n_bins + i] = raw_h[i] - max_h;
+    }
+    vmath::exp(&shifted[..2 * n_bins], &mut exps[..2 * n_bins]);
+    rqs_forward_1d_from_exps(x, raw, &exps[..2 * n_bins], n_bins, bound)
+}
+
+/// Forward 1D RQS transform from pre-exponentiated bin weights that also populates
+/// [`RqsCoordCache`] for zero-`exp` `O(1)` softmax-pullback backpropagation.
+#[inline]
+fn rqs_forward_1d_cached_from_exps(
+    x: f64,
+    raw: &[f64],
+    exps: &[f64],
+    n_bins: usize,
+    bound: f64,
+) -> (f64, f64, RqsCoordCache) {
+    let kn = rqs_bins_from_exps(exps, n_bins, bound);
+    let k = rqs_find_bin(x, &kn.x_knots, n_bins);
+    let w = kn.widths[k];
+    let h = kn.heights[k];
+    let s = h / w;
+    let raw_d = &raw[2 * n_bins..rqs_params_per_dim(n_bins)];
+    let c_sp = rqs_sp_offset();
+    let (d0, sig0) = rqs_knot_deriv_and_sig(raw_d, k, n_bins, c_sp);
+    let (d1, sig1) = rqs_knot_deriv_and_sig(raw_d, k + 1, n_bins, c_sp);
+
+    let dx_lo = (x - kn.x_knots[k]).max(0.0);
+    let dx_hi = (kn.x_knots[k + 1] - x).max(0.0);
+    let near_right = dx_hi < dx_lo;
+    let (xi, eta) = if near_right {
+        let eta = (dx_hi / w).clamp(0.0, 1.0);
+        (1.0 - eta, eta)
+    } else {
+        let xi = (dx_lo / w).clamp(0.0, 1.0);
+        (xi, 1.0 - xi)
+    };
+    let xi_om = xi * eta;
+
+    let d_max = s.abs().max(d0.abs()).max(d1.abs());
+    let (y, log_deriv) = if d_max.is_finite() && d_max > 0.0 {
+        let s_n = s / d_max;
+        let d0_n = d0 / d_max;
+        let d1_n = d1 / d_max;
+        let r_n = d1_n + d0_n - 2.0 * s_n;
+        let den = s_n + r_n * xi_om;
+        let y = if xi <= 0.0 {
+            kn.y_knots[k]
+        } else if eta <= 0.0 {
+            kn.y_knots[k + 1]
+        } else {
+            let num_lo = s_n * xi * xi + d0_n * xi_om;
+            let num_hi = s_n * eta * eta + d1_n * xi_om;
+            if num_hi < num_lo {
+                let one_m_y_rel = (num_hi / den).clamp(0.0, 1.0);
+                kn.y_knots[k + 1] - h * one_m_y_rel
+            } else {
+                let y_rel = (num_lo / den).clamp(0.0, 1.0);
+                kn.y_knots[k] + h * y_rel
+            }
+        };
+        let log_deriv = if xi <= 0.0 {
+            d0.ln()
+        } else if eta <= 0.0 {
+            d1.ln()
+        } else {
+            let deriv_num = d1_n * xi * xi + 2.0 * s_n * xi_om + d0_n * eta * eta;
+            rqs_interior_log_deriv(s, s_n, d_max, deriv_num, den)
+        };
+        (y, log_deriv)
+    } else {
+        let y = if near_right {
+            kn.y_knots[k + 1] - h * eta
+        } else {
+            kn.y_knots[k] + h * xi
+        };
+        (y, 0.0)
+    };
+
+    let mut cum_pw = 0.0;
+    let mut cum_ph = 0.0;
+    for j in 0..k {
+        cum_pw += kn.p_w[j];
+        cum_ph += kn.p_h[j];
+    }
+
+    let cache = RqsCoordCache {
+        k,
+        w,
+        h,
+        s,
+        d0,
+        d1,
+        sig0,
+        sig1,
+        xi,
+        cum_pw,
+        cum_ph,
+        p_w: kn.p_w,
+        p_h: kn.p_h,
+    };
+    (y, log_deriv, cache)
+}
+
+/// Forward 1D RQS transform that also populates an [`RqsCoordCache`] for zero-`exp` `O(1)`
+/// softmax-pullback backpropagation.
+#[cfg(test)]
+fn rqs_forward_1d_cached(
+    x: f64,
+    raw: &[f64],
+    n_bins: usize,
+    bound: f64,
+) -> (f64, f64, RqsCoordCache) {
+    if !(-bound..bound).contains(&x) {
+        return (x, 0.0, RqsCoordCache::tail());
+    }
+    let raw_w = &raw[0..n_bins];
+    let raw_h = &raw[n_bins..2 * n_bins];
+    let max_w = raw_w.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let max_h = raw_h.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let mut shifted = [0.0; 2 * RQS_MAX_BINS];
+    let mut exps = [0.0; 2 * RQS_MAX_BINS];
+    for i in 0..n_bins {
+        shifted[i] = raw_w[i] - max_w;
+        shifted[n_bins + i] = raw_h[i] - max_h;
+    }
+    vmath::exp(&shifted[..2 * n_bins], &mut exps[..2 * n_bins]);
+    rqs_forward_1d_cached_from_exps(x, raw, &exps[..2 * n_bins], n_bins, bound)
+}
+
+/// Pre-exponentiate all `2 * n_bins` softmax terms across `b` rows × `trans_idx.len()` coords
+/// in ONE single `vmath::exp` call, storing `2 * n_bins` weights per interior coordinate.
+#[allow(clippy::too_many_arguments)]
+fn rqs_batch_softmax_exps(
+    u_cur: &[f64],
+    out_batch: &[f64],
+    d: usize,
+    out_dim: usize,
+    b: usize,
+    trans_idx: &[usize],
+    n_bins: usize,
+    bound: f64,
+    shift_buf: &mut Vec<f64>,
+    exp_buf: &mut Vec<f64>,
+) {
+    let n_tr = trans_idx.len();
+    let stride = rqs_params_per_dim(n_bins);
+    let two_k = 2 * n_bins;
+    let total = b * n_tr * two_k;
+    if shift_buf.len() < total {
+        shift_buf.resize(total, 0.0);
+        exp_buf.resize(total, 0.0);
+    }
+    let mut active = 0_usize;
+    for row in 0..b {
+        let u_row = &u_cur[row * d..(row + 1) * d];
+        let out_row = &out_batch[row * out_dim..(row + 1) * out_dim];
+        for (k, &ti) in trans_idx.iter().enumerate() {
+            if !(-bound..bound).contains(&u_row[ti]) {
+                continue;
+            }
+            let raw = &out_row[k * stride..(k + 1) * stride];
+            let raw_w = &raw[0..n_bins];
+            let raw_h = &raw[n_bins..two_k];
+            let max_w = raw_w.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let max_h = raw_h.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let dst = &mut shift_buf[active * two_k..(active + 1) * two_k];
+            for i in 0..n_bins {
+                dst[i] = raw_w[i] - max_w;
+                dst[n_bins + i] = raw_h[i] - max_h;
+            }
+            active += 1;
+        }
+    }
+    if active > 0 {
+        vmath::exp(&shift_buf[..active * two_k], &mut exp_buf[..active * two_k]);
+    }
 }
 
 #[cfg(test)]
@@ -2138,28 +2788,28 @@ fn rqs_solve_bin_xi(dy_u: f64, s: f64, d0: f64, d1: f64) -> f64 {
     rqs_solve_bin_xi_dual(dy_u, 1.0 - dy_u, s, d0, d1)
 }
 
-/// Exact analytic inverse 1D monotonic RQS transform `y -> (x, log |dy/dx|)` via the
-/// overflow-free, cancellation-free Citardauq quadratic formula.
-fn rqs_inverse_1d_with(y: f64, raw: &[f64], n_bins: usize, bound: f64) -> (f64, f64) {
-    if !(-bound..bound).contains(&y) {
-        return (y, 0.0);
-    }
-    let kn = rqs_unpack_knots_with(raw, n_bins, bound);
+/// Exact analytic inverse 1D monotonic RQS transform using pre-exponentiated bin weights.
+#[inline]
+fn rqs_inverse_1d_from_exps(
+    y: f64,
+    raw: &[f64],
+    exps: &[f64],
+    n_bins: usize,
+    bound: f64,
+) -> (f64, f64) {
+    let kn = rqs_bins_from_exps(exps, n_bins, bound);
     let k = rqs_find_bin(y, &kn.y_knots, n_bins);
     let w = kn.widths[k];
     let h = kn.heights[k];
     let s = h / w;
-    let d0 = kn.derivs[k];
-    let d1 = kn.derivs[k + 1];
+    let raw_d = &raw[2 * n_bins..rqs_params_per_dim(n_bins)];
+    let c_sp = rqs_sp_offset();
+    let d0 = rqs_knot_deriv(raw_d, k, n_bins, c_sp);
+    let d1 = rqs_knot_deriv(raw_d, k + 1, n_bins, c_sp);
 
     let dy_u = ((y - kn.y_knots[k]) / h).clamp(0.0, 1.0);
     let one_m_dy_u = ((kn.y_knots[k + 1] - y) / h).clamp(0.0, 1.0);
 
-    // Choose the input reconstruction knot (`x_k` vs `x_{k+1}`) by comparing `y` against the
-    // spline value at the input midpoint `xi = 0.5` without dividing (avoiding rounding the
-    // normalized midpoint to an endpoint when `d0` and `d1` differ sharply):
-    //   `dy_u / (dy_u + one_m_dy_u) > (s + d0) / (2s + d0 + d1)`
-    //   <=> `dy_u * (s + d1) > one_m_dy_u * (s + d0)`.
     let d_max = s.abs().max(d0.abs()).max(d1.abs());
     let near_right_x = if d_max.is_finite() && d_max > 0.0 {
         let s_n = s / d_max;
@@ -2171,7 +2821,6 @@ fn rqs_inverse_1d_with(y: f64, raw: &[f64], n_bins: usize, bound: f64) -> (f64, 
     };
 
     let (x, xi, eta) = if near_right_x {
-        // Exact left-right RQS symmetry: `1 - y_rel(1 - eta; s, d0, d1) == y_rel(eta; s, d1, d0)`.
         let eta = rqs_solve_bin_xi_dual(one_m_dy_u, dy_u, s, d1, d0);
         let x = kn.x_knots[k + 1] - w * eta;
         (x, 1.0 - eta, eta)
@@ -2194,9 +2843,29 @@ fn rqs_inverse_1d_with(y: f64, raw: &[f64], n_bins: usize, bound: f64) -> (f64, 
         let xi_om = xi * eta;
         let den_n = s_n + r_n * xi_om;
         let deriv_num_n = d1_n * xi * xi + 2.0 * s_n * xi_om + d0_n * eta * eta;
-        2.0 * s.ln() - d_max.ln() + deriv_num_n.ln() - 2.0 * den_n.ln()
+        rqs_interior_log_deriv(s, s_n, d_max, deriv_num_n, den_n)
     };
     (x, log_deriv)
+}
+
+/// Exact analytic inverse 1D monotonic RQS transform `y -> (x, log |dy/dx|)` via the
+/// overflow-free, cancellation-free Citardauq quadratic formula with lazy 2-knot derivatives.
+fn rqs_inverse_1d_with(y: f64, raw: &[f64], n_bins: usize, bound: f64) -> (f64, f64) {
+    if !(-bound..bound).contains(&y) {
+        return (y, 0.0);
+    }
+    let raw_w = &raw[0..n_bins];
+    let raw_h = &raw[n_bins..2 * n_bins];
+    let max_w = raw_w.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let max_h = raw_h.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let mut shifted = [0.0; 2 * RQS_MAX_BINS];
+    let mut exps = [0.0; 2 * RQS_MAX_BINS];
+    for i in 0..n_bins {
+        shifted[i] = raw_w[i] - max_w;
+        shifted[n_bins + i] = raw_h[i] - max_h;
+    }
+    vmath::exp(&shifted[..2 * n_bins], &mut exps[..2 * n_bins]);
+    rqs_inverse_1d_from_exps(y, raw, &exps[..2 * n_bins], n_bins, bound)
 }
 
 #[cfg(test)]
@@ -2205,10 +2874,10 @@ fn rqs_inverse_1d(y: f64, raw: &[f64]) -> (f64, f64) {
 }
 
 /// Exact reverse-mode derivative of 1D RQS w.r.t. `x` (returned) and `raw[0..3*n_bins-1]`
-/// (written into `d_raw`), given upstream `gy = dL/dy` and `g_ld = dL/d(log |dy/dx|)`.
-fn rqs_backward_1d_with(
-    x: f64,
-    raw: &[f64],
+/// (written into `d_raw`) from cached forward [`RqsCoordCache`] with zero `exp()`/`softplus`/
+/// binary-search and `O(1)` softmax pullback dot products.
+fn rqs_backward_1d_from_cache(
+    cache: &RqsCoordCache,
     n_bins: usize,
     bound: f64,
     gy: f64,
@@ -2216,19 +2885,18 @@ fn rqs_backward_1d_with(
     d_raw: &mut [f64],
 ) -> f64 {
     let n_params = rqs_params_per_dim(n_bins);
-    if !(-bound..bound).contains(&x) {
+    let k = cache.k;
+    if k == usize::MAX {
         d_raw[..n_params].fill(0.0);
         return gy;
     }
-    let kn = rqs_unpack_knots_with(raw, n_bins, bound);
-    let k = rqs_find_bin(x, &kn.x_knots, n_bins);
-    let w = kn.widths[k];
-    let h = kn.heights[k];
-    let s = h / w;
-    let d0 = kn.derivs[k];
-    let d1 = kn.derivs[k + 1];
+    let w = cache.w;
+    let h = cache.h;
+    let s = cache.s;
+    let d0 = cache.d0;
+    let d1 = cache.d1;
 
-    let xi = ((x - kn.x_knots[k]) / w).clamp(0.0, 1.0);
+    let xi = cache.xi;
     let one_m_xi = 1.0 - xi;
     let xi_om = xi * one_m_xi;
     let r = d1 + d0 - 2.0 * s;
@@ -2238,10 +2906,11 @@ fn rqs_backward_1d_with(
     let deriv_num = d1 * xi * xi + 2.0 * s * xi_om + d0 * one_m_xi * one_m_xi;
 
     // 1. Upstream partials on y = y_k + h * num / den and ld = 2 ln s + ln deriv_num - 2 ln den.
+    let inv_den = 1.0 / den;
     let bar_yk = gy;
-    let bar_h_direct = gy * (num / den);
-    let bar_num = gy * (h / den);
-    let bar_den = -gy * (h * num / (den * den)) - 2.0 * g_ld / den;
+    let bar_h_direct = gy * (num * inv_den);
+    let bar_num = gy * (h * inv_den);
+    let bar_den = -gy * (h * num * inv_den * inv_den) - 2.0 * g_ld * inv_den;
     let bar_dn = g_ld / deriv_num;
     let mut bar_s = 2.0 * g_ld / s;
     let mut bar_d0 = 0.0;
@@ -2266,47 +2935,62 @@ fn rqs_backward_1d_with(
     bar_xi += bar_num * (2.0 * s * xi + d0 * (1.0 - 2.0 * xi));
 
     // 5. From s = h / w and xi = (x - x_k) / w.
-    let dx = bar_xi / w;
+    let inv_w = 1.0 / w;
+    let dx = bar_xi * inv_w;
     let bar_xk = -dx;
-    let bar_hk = bar_h_direct + bar_s / w;
-    let bar_wk = -bar_s * (h / (w * w)) - bar_xi * (xi / w);
+    let bar_hk = bar_h_direct + bar_s * inv_w;
+    let bar_wk = -bar_s * (s * inv_w) - bar_xi * (xi * inv_w);
 
-    // 6. Softmax pullback for widths and heights.
+    // 6. O(1) softmax pullback dot product using cached cumulative bin masses `cum_pw`, `cum_ph`.
     let w_avail = 2.0 * bound - (n_bins as f64) * RQS_MIN_BIN_WIDTH;
     let h_avail = 2.0 * bound - (n_bins as f64) * RQS_MIN_BIN_HEIGHT;
-    let mut bar_pw = [0.0; RQS_MAX_BINS];
-    let mut bar_ph = [0.0; RQS_MAX_BINS];
+    let c_xk = w_avail * bar_xk;
+    let c_wk = w_avail * bar_wk;
+    let c_yk = h_avail * bar_yk;
+    let c_hk = h_avail * bar_hk;
+    let dot_w = cache.cum_pw * c_xk + cache.p_w[k] * c_wk;
+    let dot_h = cache.cum_ph * c_yk + cache.p_h[k] * c_hk;
+
+    let d_xk_m = c_xk - dot_w;
+    let d_yk_m = c_yk - dot_h;
     for j in 0..k {
-        bar_pw[j] = w_avail * bar_xk;
-        bar_ph[j] = h_avail * bar_yk;
+        d_raw[j] = cache.p_w[j] * d_xk_m;
+        d_raw[n_bins + j] = cache.p_h[j] * d_yk_m;
     }
-    bar_pw[k] = w_avail * bar_wk;
-    bar_ph[k] = h_avail * bar_hk;
-
-    let mut dot_w = 0.0;
-    let mut dot_h = 0.0;
-    for j in 0..n_bins {
-        dot_w += kn.p_w[j] * bar_pw[j];
-        dot_h += kn.p_h[j] * bar_ph[j];
-    }
-    for j in 0..n_bins {
-        d_raw[j] = kn.p_w[j] * (bar_pw[j] - dot_w);
-        d_raw[n_bins + j] = kn.p_h[j] * (bar_ph[j] - dot_h);
+    d_raw[k] = cache.p_w[k] * (c_wk - dot_w);
+    d_raw[n_bins + k] = cache.p_h[k] * (c_hk - dot_h);
+    for j in (k + 1)..n_bins {
+        d_raw[j] = -cache.p_w[j] * dot_w;
+        d_raw[n_bins + j] = -cache.p_h[j] * dot_h;
     }
 
-    // 7. Softplus pullback for interior knot derivatives d_1 .. d_{K-1}.
-    let raw_d = &raw[2 * n_bins..n_params];
+    // 7. Softplus pullback for the 2 adjacent interior knot derivatives using cached sigmoids.
     let d_raw_d = &mut d_raw[2 * n_bins..n_params];
     d_raw_d.fill(0.0);
-    let c_sp = rqs_sp_offset();
     if k >= 1 {
-        d_raw_d[k - 1] += bar_d0 * sigmoid(raw_d[k - 1] + c_sp);
+        d_raw_d[k - 1] = bar_d0 * cache.sig0;
     }
     if k + 1 < n_bins {
-        d_raw_d[k] += bar_d1 * sigmoid(raw_d[k] + c_sp);
+        d_raw_d[k] = bar_d1 * cache.sig1;
     }
 
     dx
+}
+
+/// Exact reverse-mode derivative of 1D RQS w.r.t. `x` (returned) and `raw[0..3*n_bins-1]`
+/// (written into `d_raw`), given upstream `gy = dL/dy` and `g_ld = dL/d(log |dy/dx|)`.
+#[cfg(test)]
+fn rqs_backward_1d_with(
+    x: f64,
+    raw: &[f64],
+    n_bins: usize,
+    bound: f64,
+    gy: f64,
+    g_ld: f64,
+    d_raw: &mut [f64],
+) -> f64 {
+    let (_, _, cache) = rqs_forward_1d_cached(x, raw, n_bins, bound);
+    rqs_backward_1d_from_cache(&cache, n_bins, bound, gy, g_ld, d_raw)
 }
 
 #[cfg(test)]
@@ -2568,12 +3252,17 @@ struct FlowBlockCache {
     u_in: Vec<f64>,
     inp: Vec<f64>,
     z0: Vec<f64>,
+    s0: Vec<f64>,
     h0: Vec<f64>,
     z1: Vec<f64>,
+    s1: Vec<f64>,
     h1: Vec<f64>,
     drop0: Vec<f64>,
     drop1: Vec<f64>,
     out: Vec<f64>,
+    rqs_cache: Vec<RqsCoordCache>,
+    aff_th: Vec<f64>,
+    aff_exp_s: Vec<f64>,
 }
 
 struct FlowScratch {
@@ -2593,12 +3282,17 @@ impl FlowScratch {
                 u_in: vec![0.0; d],
                 inp: vec![0.0; b.l0.in_dim],
                 z0: vec![0.0; h],
+                s0: Vec::new(),
                 h0: vec![0.0; h],
                 z1: vec![0.0; h],
+                s1: Vec::new(),
                 h1: vec![0.0; h],
                 drop0: Vec::new(),
                 drop1: Vec::new(),
                 out: vec![0.0; b.l_out.out_dim],
+                rqs_cache: Vec::new(),
+                aff_th: Vec::new(),
+                aff_exp_s: Vec::new(),
             })
             .collect();
         Self {
@@ -2621,6 +3315,8 @@ struct FlowInferScratch {
     h1: Vec<f64>,
     out: Vec<f64>,
     log_det: Vec<f64>,
+    rqs_shift: Vec<f64>,
+    rqs_exp: Vec<f64>,
 }
 
 impl FlowInferScratch {
@@ -2650,6 +3346,8 @@ impl FlowInferScratch {
             h1: vec![0.0; b * h],
             out: vec![0.0; b * max_out],
             log_det: vec![0.0; b],
+            rqs_shift: Vec::new(),
+            rqs_exp: Vec::new(),
         }
     }
 
@@ -2698,6 +3396,8 @@ struct FlowBatchScratch {
     dh0: Vec<f64>,
     dz0: Vec<f64>,
     d_inp: Vec<f64>,
+    rqs_shift: Vec<f64>,
+    rqs_exp: Vec<f64>,
 }
 
 impl FlowBatchScratch {
@@ -2715,16 +3415,36 @@ impl FlowBatchScratch {
         let caches = flow
             .blocks
             .iter()
-            .map(|b| FlowBlockCache {
-                u_in: vec![0.0; max_b * d],
-                inp: vec![0.0; max_b * b.l0.in_dim],
-                z0: vec![0.0; max_b * h],
-                h0: vec![0.0; max_b * h],
-                z1: vec![0.0; max_b * h],
-                h1: vec![0.0; max_b * h],
-                drop0: vec![1.0; max_b * h],
-                drop1: vec![1.0; max_b * h],
-                out: vec![0.0; max_b * b.l_out.out_dim],
+            .map(|b| {
+                let n_tr = b.trans_idx.len();
+                FlowBlockCache {
+                    u_in: vec![0.0; max_b * d],
+                    inp: vec![0.0; max_b * b.l0.in_dim],
+                    z0: vec![0.0; max_b * h],
+                    s0: vec![0.0; max_b * h],
+                    h0: vec![0.0; max_b * h],
+                    z1: vec![0.0; max_b * h],
+                    s1: vec![0.0; max_b * h],
+                    h1: vec![0.0; max_b * h],
+                    drop0: vec![1.0; max_b * h],
+                    drop1: vec![1.0; max_b * h],
+                    out: vec![0.0; max_b * b.l_out.out_dim],
+                    rqs_cache: if flow.use_rqs {
+                        vec![RqsCoordCache::tail(); max_b * n_tr]
+                    } else {
+                        Vec::new()
+                    },
+                    aff_th: if flow.use_rqs {
+                        Vec::new()
+                    } else {
+                        vec![0.0; max_b * n_tr]
+                    },
+                    aff_exp_s: if flow.use_rqs {
+                        Vec::new()
+                    } else {
+                        vec![0.0; max_b * n_tr]
+                    },
+                }
             })
             .collect();
         Self {
@@ -2741,6 +3461,8 @@ impl FlowBatchScratch {
             dh0: vec![0.0; max_b * h],
             dz0: vec![0.0; max_b * h],
             d_inp: vec![0.0; max_b * max_in],
+            rqs_shift: Vec::new(),
+            rqs_exp: Vec::new(),
         }
     }
 
@@ -2764,15 +3486,24 @@ impl FlowBatchScratch {
             .max()
             .unwrap_or(2);
         for (cache, blk) in self.caches.iter_mut().zip(flow.blocks.iter()) {
+            let n_tr = blk.trans_idx.len();
             cache.u_in.resize(b * d, 0.0);
             cache.inp.resize(b * blk.l0.in_dim, 0.0);
             cache.z0.resize(b * h, 0.0);
+            cache.s0.resize(b * h, 0.0);
             cache.h0.resize(b * h, 0.0);
             cache.z1.resize(b * h, 0.0);
+            cache.s1.resize(b * h, 0.0);
             cache.h1.resize(b * h, 0.0);
             cache.drop0.resize(b * h, 1.0);
             cache.drop1.resize(b * h, 1.0);
             cache.out.resize(b * blk.l_out.out_dim, 0.0);
+            if flow.use_rqs {
+                cache.rqs_cache.resize(b * n_tr, RqsCoordCache::tail());
+            } else {
+                cache.aff_th.resize(b * n_tr, 0.0);
+                cache.aff_exp_s.resize(b * n_tr, 0.0);
+            }
         }
         self.ctx_buf.resize(b * d_ctx, 0.0);
         self.u_cur.resize(b * d, 0.0);
@@ -3179,6 +3910,7 @@ impl CascadeFlow {
     }
 
     /// Batched GEMM evaluation of mean standardized-space validation NLL.
+    #[allow(clippy::too_many_lines)]
     fn val_nll_batch(
         &self,
         val_x: &[f64],
@@ -3201,22 +3933,17 @@ impl CascadeFlow {
             let bh = b * h;
             for (b_idx, blk) in self.blocks.iter().enumerate() {
                 let cache = &mut bws.caches[b_idx];
-                for row in 0..b {
-                    apply_rot(
-                        &blk.rot,
-                        d,
-                        &bws.u_cur[row * d..(row + 1) * d],
-                        &mut cache.u_in[row * d..(row + 1) * d],
-                    );
+                if !blk.rot.is_empty() {
+                    apply_rot_batch(&blk.rot, d, b, &bws.u_cur, &mut cache.u_in);
+                    bws.u_cur[..b * d].copy_from_slice(&cache.u_in[..b * d]);
                 }
-                bws.u_cur[..b * d].copy_from_slice(&cache.u_in[..b * d]);
                 let n_fix = blk.fixed_idx.len();
                 let in_dim = blk.l0.in_dim;
                 let n_tr = blk.trans_idx.len();
                 let out_dim = blk.l_out.out_dim;
 
                 for row in 0..b {
-                    let u_row = &cache.u_in[row * d..(row + 1) * d];
+                    let u_row = &bws.u_cur[row * d..(row + 1) * d];
                     let inp_row = &mut cache.inp[row * in_dim..(row + 1) * in_dim];
                     for (k, &fi) in blk.fixed_idx.iter().enumerate() {
                         inp_row[k] = u_row[fi];
@@ -3226,44 +3953,66 @@ impl CascadeFlow {
                 }
 
                 blk.l0.forward_batch(&cache.inp, b, &mut cache.z0);
-                for i in 0..bh {
-                    cache.h0[i] = silu(cache.z0[i]);
-                }
+                silu_batch(&cache.z0[..bh], &mut cache.h0[..bh]);
                 blk.l1.forward_batch(&cache.h0, b, &mut cache.z1);
-                for i in 0..bh {
-                    cache.h1[i] = cache.h0[i] + silu(cache.z1[i]);
-                }
+                silu_add_batch(&cache.z1[..bh], &cache.h0[..bh], &mut cache.h1[..bh]);
                 blk.l_out.forward_batch(&cache.h1, b, &mut cache.out);
 
-                for row in 0..b {
-                    let out_row = &cache.out[row * out_dim..(row + 1) * out_dim];
-                    let u_in_row = &cache.u_in[row * d..(row + 1) * d];
-                    let u_cur_row = &mut bws.u_cur[row * d..(row + 1) * d];
-                    let mut ld = 0.0;
-                    if self.use_rqs {
-                        let stride = rqs_params_per_dim(self.rqs_bins);
+                if self.use_rqs {
+                    let two_k = 2 * self.rqs_bins;
+                    let stride = rqs_params_per_dim(self.rqs_bins);
+                    rqs_batch_softmax_exps(
+                        &bws.u_cur,
+                        &cache.out,
+                        d,
+                        out_dim,
+                        b,
+                        &blk.trans_idx,
+                        self.rqs_bins,
+                        self.rqs_bound,
+                        &mut bws.rqs_shift,
+                        &mut bws.rqs_exp,
+                    );
+                    let mut active = 0_usize;
+                    for row in 0..b {
+                        let out_row = &cache.out[row * out_dim..(row + 1) * out_dim];
+                        let u_cur_row = &mut bws.u_cur[row * d..(row + 1) * d];
+                        let mut ld = 0.0;
                         for (k, &ti) in blk.trans_idx.iter().enumerate() {
+                            let x = u_cur_row[ti];
+                            if !(-self.rqs_bound..self.rqs_bound).contains(&x) {
+                                continue;
+                            }
                             let raw = &out_row[k * stride..(k + 1) * stride];
-                            let (y_val, ld_k) = rqs_forward_1d_with(
-                                u_in_row[ti],
+                            let exps = &bws.rqs_exp[active * two_k..(active + 1) * two_k];
+                            active += 1;
+                            let (y_val, ld_k) = rqs_forward_1d_from_exps(
+                                x,
                                 raw,
+                                exps,
                                 self.rqs_bins,
                                 self.rqs_bound,
                             );
                             u_cur_row[ti] = y_val;
                             ld += ld_k;
                         }
-                    } else {
+                        bws.log_det[row] += ld;
+                    }
+                } else {
+                    for row in 0..b {
+                        let out_row = &cache.out[row * out_dim..(row + 1) * out_dim];
+                        let u_cur_row = &mut bws.u_cur[row * d..(row + 1) * d];
+                        let mut ld = 0.0;
                         for (k, &ti) in blk.trans_idx.iter().enumerate() {
                             let s_raw = out_row[k];
                             let s_clamped =
                                 FLOW_LOG_SCALE_BOUND * (s_raw / FLOW_LOG_SCALE_BOUND).tanh();
                             let t_k = out_row[n_tr + k];
-                            u_cur_row[ti] = u_in_row[ti] * s_clamped.exp() + t_k;
+                            u_cur_row[ti] = u_cur_row[ti] * s_clamped.exp() + t_k;
                             ld += s_clamped;
                         }
+                        bws.log_det[row] += ld;
                     }
-                    bws.log_det[row] += ld;
                 }
             }
             for row in 0..b {
@@ -3315,15 +4064,12 @@ impl CascadeFlow {
         let bh = b * h;
         for (b_idx, blk) in self.blocks.iter().enumerate() {
             let cache = &mut bws.caches[b_idx];
-            for row in 0..b {
-                apply_rot(
-                    &blk.rot,
-                    d,
-                    &bws.u_cur[row * d..(row + 1) * d],
-                    &mut cache.u_in[row * d..(row + 1) * d],
-                );
+            if blk.rot.is_empty() {
+                cache.u_in[..b * d].copy_from_slice(&bws.u_cur[..b * d]);
+            } else {
+                apply_rot_batch(&blk.rot, d, b, &bws.u_cur, &mut cache.u_in);
+                bws.u_cur[..b * d].copy_from_slice(&cache.u_in[..b * d]);
             }
-            bws.u_cur[..b * d].copy_from_slice(&cache.u_in[..b * d]);
             let n_fix = blk.fixed_idx.len();
             let in_dim = blk.l0.in_dim;
             let n_tr = blk.trans_idx.len();
@@ -3357,52 +4103,88 @@ impl CascadeFlow {
             }
 
             blk.l0.forward_batch(&cache.inp, b, &mut cache.z0);
-            if use_drop {
-                for i in 0..bh {
-                    cache.h0[i] = silu(cache.z0[i]) * cache.drop0[i];
-                }
-            } else {
-                for i in 0..bh {
-                    cache.h0[i] = silu(cache.z0[i]);
-                }
-            }
+            silu_forward_cached(
+                &cache.z0[..bh],
+                use_drop.then_some(&cache.drop0[..bh]),
+                &mut cache.s0[..bh],
+                &mut cache.h0[..bh],
+            );
             blk.l1.forward_batch(&cache.h0, b, &mut cache.z1);
-            if use_drop {
-                for i in 0..bh {
-                    cache.h1[i] = cache.h0[i] + silu(cache.z1[i]) * cache.drop1[i];
-                }
-            } else {
-                for i in 0..bh {
-                    cache.h1[i] = cache.h0[i] + silu(cache.z1[i]);
-                }
-            }
+            silu_add_forward_cached(
+                &cache.z1[..bh],
+                &cache.h0[..bh],
+                use_drop.then_some(&cache.drop1[..bh]),
+                &mut cache.s1[..bh],
+                &mut cache.h1[..bh],
+            );
             blk.l_out.forward_batch(&cache.h1, b, &mut cache.out);
 
-            for row in 0..b {
-                let out_row = &cache.out[row * out_dim..(row + 1) * out_dim];
-                let u_in_row = &cache.u_in[row * d..(row + 1) * d];
-                let u_cur_row = &mut bws.u_cur[row * d..(row + 1) * d];
-                let mut ld = 0.0;
-                if self.use_rqs {
-                    let stride = rqs_params_per_dim(self.rqs_bins);
+            if self.use_rqs {
+                let two_k = 2 * self.rqs_bins;
+                let stride = rqs_params_per_dim(self.rqs_bins);
+                rqs_batch_softmax_exps(
+                    &cache.u_in,
+                    &cache.out,
+                    d,
+                    out_dim,
+                    b,
+                    &blk.trans_idx,
+                    self.rqs_bins,
+                    self.rqs_bound,
+                    &mut bws.rqs_shift,
+                    &mut bws.rqs_exp,
+                );
+                let mut active = 0_usize;
+                for row in 0..b {
+                    let out_row = &cache.out[row * out_dim..(row + 1) * out_dim];
+                    let u_in_row = &cache.u_in[row * d..(row + 1) * d];
+                    let u_cur_row = &mut bws.u_cur[row * d..(row + 1) * d];
+                    let rqs_row = &mut cache.rqs_cache[row * n_tr..(row + 1) * n_tr];
+                    let mut ld = 0.0;
                     for (k, &ti) in blk.trans_idx.iter().enumerate() {
+                        let x = u_in_row[ti];
+                        if !(-self.rqs_bound..self.rqs_bound).contains(&x) {
+                            u_cur_row[ti] = x;
+                            rqs_row[k] = RqsCoordCache::tail();
+                            continue;
+                        }
                         let raw = &out_row[k * stride..(k + 1) * stride];
-                        let (y_val, ld_k) =
-                            rqs_forward_1d_with(u_in_row[ti], raw, self.rqs_bins, self.rqs_bound);
+                        let exps = &bws.rqs_exp[active * two_k..(active + 1) * two_k];
+                        active += 1;
+                        let (y_val, ld_k, coord_cache) = rqs_forward_1d_cached_from_exps(
+                            x,
+                            raw,
+                            exps,
+                            self.rqs_bins,
+                            self.rqs_bound,
+                        );
                         u_cur_row[ti] = y_val;
+                        rqs_row[k] = coord_cache;
                         ld += ld_k;
                     }
-                } else {
+                    bws.log_det[row] += ld;
+                }
+            } else {
+                for row in 0..b {
+                    let out_row = &cache.out[row * out_dim..(row + 1) * out_dim];
+                    let u_in_row = &cache.u_in[row * d..(row + 1) * d];
+                    let u_cur_row = &mut bws.u_cur[row * d..(row + 1) * d];
+                    let th_row = &mut cache.aff_th[row * n_tr..(row + 1) * n_tr];
+                    let exp_row = &mut cache.aff_exp_s[row * n_tr..(row + 1) * n_tr];
+                    let mut ld = 0.0;
                     for (k, &ti) in blk.trans_idx.iter().enumerate() {
                         let s_raw = out_row[k];
-                        let s_clamped =
-                            FLOW_LOG_SCALE_BOUND * (s_raw / FLOW_LOG_SCALE_BOUND).tanh();
+                        let th = (s_raw / FLOW_LOG_SCALE_BOUND).tanh();
+                        let s_clamped = FLOW_LOG_SCALE_BOUND * th;
+                        let exp_s = s_clamped.exp();
                         let t_k = out_row[n_tr + k];
-                        u_cur_row[ti] = u_in_row[ti] * s_clamped.exp() + t_k;
+                        th_row[k] = th;
+                        exp_row[k] = exp_s;
+                        u_cur_row[ti] = u_in_row[ti] * exp_s + t_k;
                         ld += s_clamped;
                     }
+                    bws.log_det[row] += ld;
                 }
-                bws.log_det[row] += ld;
             }
         }
 
@@ -3423,7 +4205,7 @@ impl CascadeFlow {
             }
         }
 
-        // Reverse through coupling blocks with batched GEMM backward.
+        // Reverse through coupling blocks with batched GEMM backward (zero exp in RQS/SiLU).
         for b_idx in (0..self.blocks.len()).rev() {
             let blk = &self.blocks[b_idx];
             let cache = &bws.caches[b_idx];
@@ -3439,19 +4221,17 @@ impl CascadeFlow {
                     d_out_row.fill(0.0);
                     continue;
                 }
-                let out_row = &cache.out[row * out_dim..(row + 1) * out_dim];
                 let u_in_row = &cache.u_in[row * d..(row + 1) * d];
                 let du_row = &bws.du[row * d..(row + 1) * d];
                 let du_prev_row = &mut bws.du_prev[row * d..(row + 1) * d];
                 if self.use_rqs {
                     let stride = rqs_params_per_dim(self.rqs_bins);
+                    let rqs_row = &cache.rqs_cache[row * n_tr..(row + 1) * n_tr];
                     for (k, &ti) in blk.trans_idx.iter().enumerate() {
                         let off = k * stride;
-                        let raw = &out_row[off..off + stride];
                         let d_raw = &mut d_out_row[off..off + stride];
-                        du_prev_row[ti] = rqs_backward_1d_with(
-                            u_in_row[ti],
-                            raw,
+                        du_prev_row[ti] = rqs_backward_1d_from_cache(
+                            &rqs_row[k],
                             self.rqs_bins,
                             self.rqs_bound,
                             du_row[ti],
@@ -3460,11 +4240,11 @@ impl CascadeFlow {
                         );
                     }
                 } else {
+                    let th_row = &cache.aff_th[row * n_tr..(row + 1) * n_tr];
+                    let exp_row = &cache.aff_exp_s[row * n_tr..(row + 1) * n_tr];
                     for (k, &ti) in blk.trans_idx.iter().enumerate() {
-                        let s_raw = out_row[k];
-                        let th = (s_raw / FLOW_LOG_SCALE_BOUND).tanh();
-                        let s_clamped = FLOW_LOG_SCALE_BOUND * th;
-                        let exp_s = s_clamped.exp();
+                        let th = th_row[k];
+                        let exp_s = exp_row[k];
                         let du_k = du_row[ti];
                         let ds_clamped = du_k * (u_in_row[ti] * exp_s) - 1.0;
                         d_out_row[k] = ds_clamped * (1.0 - th * th);
@@ -3484,11 +4264,12 @@ impl CascadeFlow {
             );
             if use_drop {
                 for i in 0..bh {
-                    bws.dz1[i] = bws.dh1[i] * cache.drop1[i] * silu_deriv(cache.z1[i]);
+                    bws.dz1[i] =
+                        bws.dh1[i] * cache.drop1[i] * silu_deriv_cached(cache.z1[i], cache.s1[i]);
                 }
             } else {
                 for i in 0..bh {
-                    bws.dz1[i] = bws.dh1[i] * silu_deriv(cache.z1[i]);
+                    bws.dz1[i] = bws.dh1[i] * silu_deriv_cached(cache.z1[i], cache.s1[i]);
                 }
             }
             blk.l1.backward_batch_accum(
@@ -3502,12 +4283,13 @@ impl CascadeFlow {
             if use_drop {
                 for i in 0..bh {
                     bws.dh0[i] += bws.dh1[i];
-                    bws.dz0[i] = bws.dh0[i] * cache.drop0[i] * silu_deriv(cache.z0[i]);
+                    bws.dz0[i] =
+                        bws.dh0[i] * cache.drop0[i] * silu_deriv_cached(cache.z0[i], cache.s0[i]);
                 }
             } else {
                 for i in 0..bh {
                     bws.dh0[i] += bws.dh1[i];
-                    bws.dz0[i] = bws.dh0[i] * silu_deriv(cache.z0[i]);
+                    bws.dz0[i] = bws.dh0[i] * silu_deriv_cached(cache.z0[i], cache.s0[i]);
                 }
             }
             blk.l0.backward_batch_accum(
@@ -3529,14 +4311,7 @@ impl CascadeFlow {
                     du_prev_row[fi] += d_inp_row[k];
                 }
             }
-            for row in 0..b {
-                apply_rot_t(
-                    &blk.rot,
-                    d,
-                    &bws.du_prev[row * d..(row + 1) * d],
-                    &mut bws.du[row * d..(row + 1) * d],
-                );
-            }
+            apply_rot_t_batch(&blk.rot, d, b, &bws.du_prev, &mut bws.du);
         }
     }
 
@@ -3769,8 +4544,8 @@ impl CascadeFlow {
                 batch_idx += 1;
 
                 #[cfg(feature = "parallel")]
-                if b_len >= 64 && par_workers.len() > 1 {
-                    let n_w = par_workers.len().min(b_len.div_ceil(32)).max(1);
+                if b_len >= 128 && b_len * hidden * n_blocks >= 196_608 && par_workers.len() > 1 {
+                    let n_w = par_workers.len().min(b_len.div_ceil(64)).max(1);
                     let chunk_sz = b_len.div_ceil(n_w);
                     b_slice
                         .par_chunks(chunk_sz)
@@ -3932,6 +4707,25 @@ impl CascadeFlow {
         let mut ctx = vec![0.0; 2 * self.d_y];
         self.encode_y(y_obs, &mut ctx);
         let mut out_lq = vec![0.0; n_thetas];
+        if n_thetas == 0 {
+            return Ok(out_lq);
+        }
+        #[cfg(feature = "parallel")]
+        if n_thetas >= 128 {
+            let chunk = 64;
+            let d = self.d_theta;
+            out_lq
+                .par_chunks_mut(chunk)
+                .zip(thetas.par_chunks(chunk * d))
+                .for_each_init(
+                    || FlowInferScratch::new(self, chunk),
+                    |iws, (lq_ch, th_ch)| {
+                        let cnt = lq_ch.len();
+                        self.log_density_batch_for_ctx(&ctx, th_ch, cnt, lq_ch, iws);
+                    },
+                );
+            return Ok(out_lq);
+        }
         let mut iws = FlowInferScratch::new(self, n_thetas.clamp(1, 64));
         self.log_density_batch_for_ctx(&ctx, thetas, n_thetas, &mut out_lq, &mut iws);
         Ok(out_lq)
@@ -3939,6 +4733,7 @@ impl CascadeFlow {
 
     /// Batched GEMM forward log-density for a single encoded context `ctx` and `n` raw `thetas`
     /// using compact L2-cache-resident `FlowInferScratch`.
+    #[allow(clippy::too_many_lines)]
     fn log_density_batch_for_ctx(
         &self,
         ctx: &[f64],
@@ -3969,22 +4764,17 @@ impl CascadeFlow {
             iws.log_det[..b].fill(0.0);
             let bh = b * h;
             for blk in &self.blocks {
-                for row in 0..b {
-                    apply_rot(
-                        &blk.rot,
-                        d,
-                        &iws.u_cur[row * d..(row + 1) * d],
-                        &mut iws.u_in[row * d..(row + 1) * d],
-                    );
+                if !blk.rot.is_empty() {
+                    apply_rot_batch(&blk.rot, d, b, &iws.u_cur, &mut iws.u_in);
+                    iws.u_cur[..b * d].copy_from_slice(&iws.u_in[..b * d]);
                 }
-                iws.u_cur[..b * d].copy_from_slice(&iws.u_in[..b * d]);
                 let n_fix = blk.fixed_idx.len();
                 let in_dim = blk.l0.in_dim;
                 let n_tr = blk.trans_idx.len();
                 let out_dim = blk.l_out.out_dim;
 
                 for row in 0..b {
-                    let u_row = &iws.u_in[row * d..(row + 1) * d];
+                    let u_row = &iws.u_cur[row * d..(row + 1) * d];
                     let inp_row = &mut iws.inp[row * in_dim..(row + 1) * in_dim];
                     for (k, &fi) in blk.fixed_idx.iter().enumerate() {
                         inp_row[k] = u_row[fi];
@@ -3993,44 +4783,66 @@ impl CascadeFlow {
                 }
 
                 blk.l0.forward_batch(&iws.inp, b, &mut iws.z0);
-                for i in 0..bh {
-                    iws.h0[i] = silu(iws.z0[i]);
-                }
+                silu_batch(&iws.z0[..bh], &mut iws.h0[..bh]);
                 blk.l1.forward_batch(&iws.h0, b, &mut iws.z1);
-                for i in 0..bh {
-                    iws.h1[i] = iws.h0[i] + silu(iws.z1[i]);
-                }
+                silu_add_batch(&iws.z1[..bh], &iws.h0[..bh], &mut iws.h1[..bh]);
                 blk.l_out.forward_batch(&iws.h1, b, &mut iws.out);
 
-                for row in 0..b {
-                    let out_row = &iws.out[row * out_dim..(row + 1) * out_dim];
-                    let u_in_row = &iws.u_in[row * d..(row + 1) * d];
-                    let u_cur_row = &mut iws.u_cur[row * d..(row + 1) * d];
-                    let mut ld = 0.0;
-                    if self.use_rqs {
-                        let stride = rqs_params_per_dim(self.rqs_bins);
+                if self.use_rqs {
+                    let two_k = 2 * self.rqs_bins;
+                    let stride = rqs_params_per_dim(self.rqs_bins);
+                    rqs_batch_softmax_exps(
+                        &iws.u_cur,
+                        &iws.out,
+                        d,
+                        out_dim,
+                        b,
+                        &blk.trans_idx,
+                        self.rqs_bins,
+                        self.rqs_bound,
+                        &mut iws.rqs_shift,
+                        &mut iws.rqs_exp,
+                    );
+                    let mut active = 0_usize;
+                    for row in 0..b {
+                        let out_row = &iws.out[row * out_dim..(row + 1) * out_dim];
+                        let u_cur_row = &mut iws.u_cur[row * d..(row + 1) * d];
+                        let mut ld = 0.0;
                         for (k, &ti) in blk.trans_idx.iter().enumerate() {
+                            let x = u_cur_row[ti];
+                            if !(-self.rqs_bound..self.rqs_bound).contains(&x) {
+                                continue;
+                            }
                             let raw = &out_row[k * stride..(k + 1) * stride];
-                            let (y_val, ld_k) = rqs_forward_1d_with(
-                                u_in_row[ti],
+                            let exps = &iws.rqs_exp[active * two_k..(active + 1) * two_k];
+                            active += 1;
+                            let (y_val, ld_k) = rqs_forward_1d_from_exps(
+                                x,
                                 raw,
+                                exps,
                                 self.rqs_bins,
                                 self.rqs_bound,
                             );
                             u_cur_row[ti] = y_val;
                             ld += ld_k;
                         }
-                    } else {
+                        iws.log_det[row] += ld;
+                    }
+                } else {
+                    for row in 0..b {
+                        let out_row = &iws.out[row * out_dim..(row + 1) * out_dim];
+                        let u_cur_row = &mut iws.u_cur[row * d..(row + 1) * d];
+                        let mut ld = 0.0;
                         for (k, &ti) in blk.trans_idx.iter().enumerate() {
                             let s_raw = out_row[k];
                             let s_clamped =
                                 FLOW_LOG_SCALE_BOUND * (s_raw / FLOW_LOG_SCALE_BOUND).tanh();
                             let t_k = out_row[n_tr + k];
-                            u_cur_row[ti] = u_in_row[ti] * s_clamped.exp() + t_k;
+                            u_cur_row[ti] = u_cur_row[ti] * s_clamped.exp() + t_k;
                             ld += s_clamped;
                         }
+                        iws.log_det[row] += ld;
                     }
-                    iws.log_det[row] += ld;
                 }
             }
             for row in 0..b {
@@ -4077,22 +4889,17 @@ impl CascadeFlow {
             iws.log_det[..b].fill(0.0);
             let bh = b * h;
             for blk in &self.blocks {
-                for row in 0..b {
-                    apply_rot(
-                        &blk.rot,
-                        d,
-                        &iws.u_cur[row * d..(row + 1) * d],
-                        &mut iws.u_in[row * d..(row + 1) * d],
-                    );
+                if !blk.rot.is_empty() {
+                    apply_rot_batch(&blk.rot, d, b, &iws.u_cur, &mut iws.u_in);
+                    iws.u_cur[..b * d].copy_from_slice(&iws.u_in[..b * d]);
                 }
-                iws.u_cur[..b * d].copy_from_slice(&iws.u_in[..b * d]);
                 let n_fix = blk.fixed_idx.len();
                 let in_dim = blk.l0.in_dim;
                 let n_tr = blk.trans_idx.len();
                 let out_dim = blk.l_out.out_dim;
 
                 for row in 0..b {
-                    let u_row = &iws.u_in[row * d..(row + 1) * d];
+                    let u_row = &iws.u_cur[row * d..(row + 1) * d];
                     let inp_row = &mut iws.inp[row * in_dim..(row + 1) * in_dim];
                     for (k, &fi) in blk.fixed_idx.iter().enumerate() {
                         inp_row[k] = u_row[fi];
@@ -4102,44 +4909,66 @@ impl CascadeFlow {
                 }
 
                 blk.l0.forward_batch(&iws.inp, b, &mut iws.z0);
-                for i in 0..bh {
-                    iws.h0[i] = silu(iws.z0[i]);
-                }
+                silu_batch(&iws.z0[..bh], &mut iws.h0[..bh]);
                 blk.l1.forward_batch(&iws.h0, b, &mut iws.z1);
-                for i in 0..bh {
-                    iws.h1[i] = iws.h0[i] + silu(iws.z1[i]);
-                }
+                silu_add_batch(&iws.z1[..bh], &iws.h0[..bh], &mut iws.h1[..bh]);
                 blk.l_out.forward_batch(&iws.h1, b, &mut iws.out);
 
-                for row in 0..b {
-                    let out_row = &iws.out[row * out_dim..(row + 1) * out_dim];
-                    let u_in_row = &iws.u_in[row * d..(row + 1) * d];
-                    let u_cur_row = &mut iws.u_cur[row * d..(row + 1) * d];
-                    let mut ld = 0.0;
-                    if self.use_rqs {
-                        let stride = rqs_params_per_dim(self.rqs_bins);
+                if self.use_rqs {
+                    let two_k = 2 * self.rqs_bins;
+                    let stride = rqs_params_per_dim(self.rqs_bins);
+                    rqs_batch_softmax_exps(
+                        &iws.u_cur,
+                        &iws.out,
+                        d,
+                        out_dim,
+                        b,
+                        &blk.trans_idx,
+                        self.rqs_bins,
+                        self.rqs_bound,
+                        &mut iws.rqs_shift,
+                        &mut iws.rqs_exp,
+                    );
+                    let mut active = 0_usize;
+                    for row in 0..b {
+                        let out_row = &iws.out[row * out_dim..(row + 1) * out_dim];
+                        let u_cur_row = &mut iws.u_cur[row * d..(row + 1) * d];
+                        let mut ld = 0.0;
                         for (k, &ti) in blk.trans_idx.iter().enumerate() {
+                            let x = u_cur_row[ti];
+                            if !(-self.rqs_bound..self.rqs_bound).contains(&x) {
+                                continue;
+                            }
                             let raw = &out_row[k * stride..(k + 1) * stride];
-                            let (y_val, ld_k) = rqs_forward_1d_with(
-                                u_in_row[ti],
+                            let exps = &iws.rqs_exp[active * two_k..(active + 1) * two_k];
+                            active += 1;
+                            let (y_val, ld_k) = rqs_forward_1d_from_exps(
+                                x,
                                 raw,
+                                exps,
                                 self.rqs_bins,
                                 self.rqs_bound,
                             );
                             u_cur_row[ti] = y_val;
                             ld += ld_k;
                         }
-                    } else {
+                        iws.log_det[row] += ld;
+                    }
+                } else {
+                    for row in 0..b {
+                        let out_row = &iws.out[row * out_dim..(row + 1) * out_dim];
+                        let u_cur_row = &mut iws.u_cur[row * d..(row + 1) * d];
+                        let mut ld = 0.0;
                         for (k, &ti) in blk.trans_idx.iter().enumerate() {
                             let s_raw = out_row[k];
                             let s_clamped =
                                 FLOW_LOG_SCALE_BOUND * (s_raw / FLOW_LOG_SCALE_BOUND).tanh();
                             let t_k = out_row[n_tr + k];
-                            u_cur_row[ti] = u_in_row[ti] * s_clamped.exp() + t_k;
+                            u_cur_row[ti] = u_cur_row[ti] * s_clamped.exp() + t_k;
                             ld += s_clamped;
                         }
+                        iws.log_det[row] += ld;
                     }
-                    iws.log_det[row] += ld;
                 }
             }
             for row in 0..b {
@@ -4222,6 +5051,7 @@ impl CascadeFlow {
 
     /// Batched GEMM exact inverse pass `z_batch [n, d] -> (out_thetas [n, d], out_lq [n])`
     /// for a single encoded context `ctx` using compact L2-cache-resident `FlowInferScratch`.
+    #[allow(clippy::too_many_lines)]
     fn inverse_sample_batch_for_ctx(
         &self,
         ctx: &[f64],
@@ -4267,33 +5097,56 @@ impl CascadeFlow {
                 }
 
                 blk.l0.forward_batch(&iws.inp, b, &mut iws.z0);
-                for i in 0..bh {
-                    iws.h0[i] = silu(iws.z0[i]);
-                }
+                silu_batch(&iws.z0[..bh], &mut iws.h0[..bh]);
                 blk.l1.forward_batch(&iws.h0, b, &mut iws.z1);
-                for i in 0..bh {
-                    iws.h1[i] = iws.h0[i] + silu(iws.z1[i]);
-                }
+                silu_add_batch(&iws.z1[..bh], &iws.h0[..bh], &mut iws.h1[..bh]);
                 blk.l_out.forward_batch(&iws.h1, b, &mut iws.out);
 
-                for row in 0..b {
-                    let out_row = &iws.out[row * out_dim..(row + 1) * out_dim];
-                    let u_cur_row = &mut iws.u_cur[row * d..(row + 1) * d];
-                    let mut ld = 0.0;
-                    if self.use_rqs {
-                        let stride = rqs_params_per_dim(self.rqs_bins);
+                if self.use_rqs {
+                    let two_k = 2 * self.rqs_bins;
+                    let stride = rqs_params_per_dim(self.rqs_bins);
+                    rqs_batch_softmax_exps(
+                        &iws.u_cur,
+                        &iws.out,
+                        d,
+                        out_dim,
+                        b,
+                        &blk.trans_idx,
+                        self.rqs_bins,
+                        self.rqs_bound,
+                        &mut iws.rqs_shift,
+                        &mut iws.rqs_exp,
+                    );
+                    let mut active = 0_usize;
+                    for row in 0..b {
+                        let out_row = &iws.out[row * out_dim..(row + 1) * out_dim];
+                        let u_cur_row = &mut iws.u_cur[row * d..(row + 1) * d];
+                        let mut ld = 0.0;
                         for (k, &ti) in blk.trans_idx.iter().enumerate() {
+                            let y = u_cur_row[ti];
+                            if !(-self.rqs_bound..self.rqs_bound).contains(&y) {
+                                continue;
+                            }
                             let raw = &out_row[k * stride..(k + 1) * stride];
-                            let (x_val, ld_k) = rqs_inverse_1d_with(
-                                u_cur_row[ti],
+                            let exps = &iws.rqs_exp[active * two_k..(active + 1) * two_k];
+                            active += 1;
+                            let (x_val, ld_k) = rqs_inverse_1d_from_exps(
+                                y,
                                 raw,
+                                exps,
                                 self.rqs_bins,
                                 self.rqs_bound,
                             );
                             u_cur_row[ti] = x_val;
                             ld += ld_k;
                         }
-                    } else {
+                        iws.log_det[row] += ld;
+                    }
+                } else {
+                    for row in 0..b {
+                        let out_row = &iws.out[row * out_dim..(row + 1) * out_dim];
+                        let u_cur_row = &mut iws.u_cur[row * d..(row + 1) * d];
+                        let mut ld = 0.0;
                         for (k, &ti) in blk.trans_idx.iter().enumerate() {
                             let s_raw = out_row[k];
                             let s_clamped =
@@ -4302,19 +5155,12 @@ impl CascadeFlow {
                             u_cur_row[ti] = (u_cur_row[ti] - t_k) * (-s_clamped).exp();
                             ld += s_clamped;
                         }
+                        iws.log_det[row] += ld;
                     }
-                    iws.log_det[row] += ld;
                 }
 
                 if !blk.rot.is_empty() {
-                    for row in 0..b {
-                        apply_rot_t(
-                            &blk.rot,
-                            d,
-                            &iws.u_cur[row * d..(row + 1) * d],
-                            &mut iws.u_in[row * d..(row + 1) * d],
-                        );
-                    }
+                    apply_rot_t_batch(&blk.rot, d, b, &iws.u_cur, &mut iws.u_in);
                     iws.u_cur[..b * d].copy_from_slice(&iws.u_in[..b * d]);
                 }
             }
@@ -4417,24 +5263,30 @@ impl CascadeFlow {
         #[cfg(feature = "parallel")]
         if n_eval == 1 && n_samples_per_eval >= 128 {
             let ctx = &ctxs[0..d_ctx];
-            let mut z_buf = vec![0.0; n_samples_per_eval * d];
-            for s in 0..n_samples_per_eval {
-                let mut rng = Substream::from_phase_key(prod_key, 0, s as u64);
-                for j in 0..d {
-                    z_buf[s * d + j] = rng.normal_f64();
-                }
-            }
             let chunk = 64;
             samples
                 .par_chunks_mut(chunk * d)
                 .zip(log_q.par_chunks_mut(chunk))
-                .zip(z_buf.par_chunks(chunk * d))
+                .enumerate()
                 .for_each_init(
-                    || FlowInferScratch::new(self, chunk),
-                    |iws, ((s_chunk, lq_chunk), z_chunk)| {
+                    || (FlowInferScratch::new(self, chunk), vec![0.0; chunk * d]),
+                    |(iws, z_chunk), (ch_idx, (s_chunk, lq_chunk))| {
                         let cnt = lq_chunk.len();
+                        let base_s = ch_idx * chunk;
+                        for local_s in 0..cnt {
+                            let mut rng =
+                                Substream::from_phase_key(prod_key, 0, (base_s + local_s) as u64);
+                            for j in 0..d {
+                                z_chunk[local_s * d + j] = rng.normal_f64();
+                            }
+                        }
                         self.inverse_sample_batch_for_ctx(
-                            ctx, z_chunk, cnt, s_chunk, lq_chunk, iws,
+                            ctx,
+                            &z_chunk[..cnt * d],
+                            cnt,
+                            s_chunk,
+                            lq_chunk,
+                            iws,
                         );
                     },
                 );
@@ -4920,7 +5772,7 @@ impl CascadeSbiAuto {
                         cfg,
                         config.seed,
                         *init_seed,
-                        4,
+                        1,
                         *use_rot,
                         *h_drop,
                     )?;
@@ -4936,7 +5788,7 @@ impl CascadeSbiAuto {
                         cfg,
                         config.seed,
                         *init_seed,
-                        4,
+                        1,
                         *h_drop,
                     )?;
                     Ok(AutoCandidateFitted::Mdn(Box::new(m)))
@@ -5548,13 +6400,9 @@ impl DeepSetEncoder {
             }
         }
         self.psi0.forward_batch(&x_all, n_obs, &mut pz0_all);
-        for k in 0..(n_obs * h) {
-            ph0_all[k] = silu(pz0_all[k]);
-        }
+        silu_batch(&pz0_all, &mut ph0_all);
         self.psi1.forward_batch(&ph0_all, n_obs, &mut pz1_all);
-        for k in 0..(n_obs * e) {
-            all_emb[k] = silu(pz1_all[k]);
-        }
+        silu_batch(&pz1_all, &mut all_emb);
 
         let inv_n = 1.0 / (n_obs as f64);
         let mut pooled = vec![0.0; 3 * e + 1];
@@ -5740,31 +6588,39 @@ impl DeepSetGrads {
     }
 }
 
-/// Reusable per-worker forward/backward scratch buffers for [`CascadeDeepSetSbi`],
-/// hoisting all ~33 per-set `Vec` allocations out of `forward_backward_set`.
-struct DeepSetScratch {
+/// Reusable full-batch forward/backward scratch buffers for [`CascadeDeepSetSbi`],
+/// packing all observations across a mini-batch of sets into single `psi` GEMMs and
+/// batching `rho` + MDN head across all `B` sets.
+struct DeepSetBatchScratch {
     x_all: Vec<f64>,
     pz0_all: Vec<f64>,
+    s_pz0_all: Vec<f64>,
     ph0_all: Vec<f64>,
     pz1_all: Vec<f64>,
+    s_pz1_all: Vec<f64>,
     emb_all: Vec<f64>,
     dpz1_all: Vec<f64>,
     dph0_all: Vec<f64>,
     dpz0_all: Vec<f64>,
-    dx_unused_all: Vec<f64>,
+    set_spans: Vec<(usize, usize)>,
     pooled: Vec<f64>,
     argmax: Vec<usize>,
     rz0: Vec<f64>,
+    s_rz0: Vec<f64>,
     rh0: Vec<f64>,
     summary: Vec<f64>,
     hz0: Vec<f64>,
+    s_hz0: Vec<f64>,
     hh0: Vec<f64>,
     hz1: Vec<f64>,
+    s_hz1: Vec<f64>,
     hh1: Vec<f64>,
     out: Vec<f64>,
     d_out: Vec<f64>,
+    valid: Vec<bool>,
     r_all: Vec<f64>,
     z_all: Vec<f64>,
+    l_diag_all: Vec<f64>,
     dhh1: Vec<f64>,
     dhz1: Vec<f64>,
     dhh0: Vec<f64>,
@@ -5775,64 +6631,144 @@ struct DeepSetScratch {
     d_pooled: Vec<f64>,
 }
 
-impl DeepSetScratch {
-    fn new(m: &CascadeDeepSetSbi) -> Self {
+impl DeepSetBatchScratch {
+    fn new(m: &CascadeDeepSetSbi, max_b: usize) -> Self {
+        let b = max_b.max(1);
         let h = m.hidden_dim;
         let e = m.encoder.embed_dim;
         let s_dim = m.encoder.summary_dim;
         let d_out = m.d_out();
         let d = m.d_theta;
+        let p_dim = 3 * e + 1;
         Self {
             x_all: Vec::new(),
             pz0_all: Vec::new(),
+            s_pz0_all: Vec::new(),
             ph0_all: Vec::new(),
             pz1_all: Vec::new(),
+            s_pz1_all: Vec::new(),
             emb_all: Vec::new(),
             dpz1_all: Vec::new(),
             dph0_all: Vec::new(),
             dpz0_all: Vec::new(),
-            dx_unused_all: Vec::new(),
-            pooled: vec![0.0; 3 * e + 1],
-            argmax: vec![0; e],
-            rz0: vec![0.0; h],
-            rh0: vec![0.0; h],
-            summary: vec![0.0; s_dim],
-            hz0: vec![0.0; h],
-            hh0: vec![0.0; h],
-            hz1: vec![0.0; h],
-            hh1: vec![0.0; h],
-            out: vec![0.0; d_out],
-            d_out: vec![0.0; d_out],
+            set_spans: Vec::with_capacity(b),
+            pooled: vec![0.0; b * p_dim],
+            argmax: vec![0; b * e],
+            rz0: vec![0.0; b * h],
+            s_rz0: vec![0.0; b * h],
+            rh0: vec![0.0; b * h],
+            summary: vec![0.0; b * s_dim],
+            hz0: vec![0.0; b * h],
+            s_hz0: vec![0.0; b * h],
+            hh0: vec![0.0; b * h],
+            hz1: vec![0.0; b * h],
+            s_hz1: vec![0.0; b * h],
+            hh1: vec![0.0; b * h],
+            out: vec![0.0; b * d_out],
+            d_out: vec![0.0; b * d_out],
+            valid: vec![false; b],
             r_all: vec![0.0; MAX_MDN_COMPONENTS * d],
             z_all: vec![0.0; MAX_MDN_COMPONENTS * d],
-            dhh1: vec![0.0; h],
-            dhz1: vec![0.0; h],
-            dhh0: vec![0.0; h],
-            dhz0: vec![0.0; h],
-            d_summary: vec![0.0; s_dim],
-            drh0: vec![0.0; h],
-            drz0: vec![0.0; h],
-            d_pooled: vec![0.0; 3 * e + 1],
+            l_diag_all: vec![0.0; MAX_MDN_COMPONENTS * d],
+            dhh1: vec![0.0; b * h],
+            dhz1: vec![0.0; b * h],
+            dhh0: vec![0.0; b * h],
+            dhz0: vec![0.0; b * h],
+            d_summary: vec![0.0; b * s_dim],
+            drh0: vec![0.0; b * h],
+            drz0: vec![0.0; b * h],
+            d_pooled: vec![0.0; b * p_dim],
         }
     }
 
-    fn ensure_n_obs(&mut self, n_obs: usize, d_in_psi: usize, h: usize, e: usize) {
-        if self.x_all.len() < n_obs * d_in_psi {
-            self.x_all.resize(n_obs * d_in_psi, 0.0);
-            self.dx_unused_all.resize(n_obs * d_in_psi, 0.0);
+    fn ensure_obs(&mut self, total_obs: usize, d_in_psi: usize, h: usize, e: usize) {
+        if self.x_all.len() < total_obs * d_in_psi {
+            self.x_all.resize(total_obs * d_in_psi, 0.0);
         }
-        if self.pz0_all.len() < n_obs * h {
-            self.pz0_all.resize(n_obs * h, 0.0);
-            self.ph0_all.resize(n_obs * h, 0.0);
-            self.dph0_all.resize(n_obs * h, 0.0);
-            self.dpz0_all.resize(n_obs * h, 0.0);
+        if self.pz0_all.len() < total_obs * h {
+            self.pz0_all.resize(total_obs * h, 0.0);
+            self.s_pz0_all.resize(total_obs * h, 0.0);
+            self.ph0_all.resize(total_obs * h, 0.0);
+            self.dph0_all.resize(total_obs * h, 0.0);
+            self.dpz0_all.resize(total_obs * h, 0.0);
         }
-        if self.pz1_all.len() < n_obs * e {
-            self.pz1_all.resize(n_obs * e, 0.0);
-            self.emb_all.resize(n_obs * e, 0.0);
-            self.dpz1_all.resize(n_obs * e, 0.0);
+        if self.pz1_all.len() < total_obs * e {
+            self.pz1_all.resize(total_obs * e, 0.0);
+            self.s_pz1_all.resize(total_obs * e, 0.0);
+            self.emb_all.resize(total_obs * e, 0.0);
+            self.dpz1_all.resize(total_obs * e, 0.0);
         }
     }
+
+    fn ensure_sets(&mut self, b: usize, h: usize, e: usize, s_dim: usize, d_out: usize) {
+        let p_dim = 3 * e + 1;
+        if self.valid.len() < b {
+            self.valid.resize(b, false);
+        }
+        if self.pooled.len() < b * p_dim {
+            self.pooled.resize(b * p_dim, 0.0);
+            self.d_pooled.resize(b * p_dim, 0.0);
+        }
+        if self.argmax.len() < b * e {
+            self.argmax.resize(b * e, 0);
+        }
+        if self.rz0.len() < b * h {
+            let bh = b * h;
+            self.rz0.resize(bh, 0.0);
+            self.s_rz0.resize(bh, 0.0);
+            self.rh0.resize(bh, 0.0);
+            self.hz0.resize(bh, 0.0);
+            self.s_hz0.resize(bh, 0.0);
+            self.hh0.resize(bh, 0.0);
+            self.hz1.resize(bh, 0.0);
+            self.s_hz1.resize(bh, 0.0);
+            self.hh1.resize(bh, 0.0);
+            self.dhh1.resize(bh, 0.0);
+            self.dhz1.resize(bh, 0.0);
+            self.dhh0.resize(bh, 0.0);
+            self.dhz0.resize(bh, 0.0);
+            self.drh0.resize(bh, 0.0);
+            self.drz0.resize(bh, 0.0);
+        }
+        if self.summary.len() < b * s_dim {
+            self.summary.resize(b * s_dim, 0.0);
+            self.d_summary.resize(b * s_dim, 0.0);
+        }
+        if self.out.len() < b * d_out {
+            self.out.resize(b * d_out, 0.0);
+            self.d_out.resize(b * d_out, 0.0);
+        }
+    }
+}
+
+/// Pre-encode `(x - mu_x) / sd_x` and `signed_log1p` for all indexed sets once before training.
+fn preencode_deepsets(
+    encoder: &DeepSetEncoder,
+    sets: &[&[f64]],
+    indices: &[usize],
+) -> (Vec<f64>, Vec<(usize, usize)>) {
+    let d_x = encoder.d_x;
+    let d_in_psi = 2 * d_x;
+    let total_obs: usize = indices.iter().map(|&idx| sets[idx].len() / d_x).sum();
+    let mut flat = vec![0.0; total_obs * d_in_psi];
+    let mut spans = Vec::with_capacity(indices.len());
+    let mut cursor = 0_usize;
+    for &idx in indices {
+        let s = sets[idx];
+        let n_obs = s.len() / d_x;
+        spans.push((cursor, n_obs));
+        for i in 0..n_obs {
+            let row = &s[i * d_x..(i + 1) * d_x];
+            let dst = &mut flat[(cursor + i) * d_in_psi..(cursor + i + 1) * d_in_psi];
+            for j in 0..d_x {
+                let v = (row[j] - encoder.mu_x[j]) / encoder.sd_x[j];
+                dst[j] = v;
+                dst[d_x + j] = signed_log1p(v);
+            }
+        }
+        cursor += n_obs;
+    }
+    (flat, spans)
 }
 
 impl CascadeDeepSetSbi {
@@ -5905,245 +6841,454 @@ impl CascadeDeepSetSbi {
         log_sum_exp(&comp_lps[..k_n])
     }
 
+    /// Batched forward-only validation NLL over pre-encoded sets with zero per-set `Vec` allocs.
     #[allow(clippy::too_many_lines)]
-    fn forward_backward_set(
+    fn val_nll_batch(
         &self,
-        obs_set: &[f64],
-        n_obs: usize,
-        theta_std: &[f64],
-        ws: &mut DeepSetScratch,
-        grads: &mut DeepSetGrads,
-    ) {
-        let d_x = self.encoder.d_x;
-        let d_in_psi = 2 * d_x;
+        val_x_flat: &[f64],
+        val_spans: &[(usize, usize)],
+        val_t: &[f64],
+        chunk_size: usize,
+        bws: &mut DeepSetBatchScratch,
+    ) -> f64 {
+        let n_val = val_spans.len();
+        if n_val == 0 {
+            return 0.0;
+        }
+        let d_in_psi = 2 * self.encoder.d_x;
         let h = self.hidden_dim;
         let e = self.encoder.embed_dim;
+        let s_dim = self.encoder.summary_dim;
+        let p_dim = 3 * e + 1;
         let d_out = self.d_out();
-
-        ws.ensure_n_obs(n_obs, d_in_psi, h, e);
-
-        // 1. Batched GEMM forward psi over all N elements in the set (with signed_log1p).
-        for i in 0..n_obs {
-            let row = &obs_set[i * d_x..(i + 1) * d_x];
-            let xs = &mut ws.x_all[i * d_in_psi..(i + 1) * d_in_psi];
-            for j in 0..d_x {
-                let v = (row[j] - self.encoder.mu_x[j]) / self.encoder.sd_x[j];
-                xs[j] = v;
-                xs[d_x + j] = signed_log1p(v);
-            }
-        }
-        self.encoder
-            .psi0
-            .forward_batch(&ws.x_all, n_obs, &mut ws.pz0_all);
-        for k in 0..(n_obs * h) {
-            ws.ph0_all[k] = silu(ws.pz0_all[k]);
-        }
-        self.encoder
-            .psi1
-            .forward_batch(&ws.ph0_all, n_obs, &mut ws.pz1_all);
-        for k in 0..(n_obs * e) {
-            ws.emb_all[k] = silu(ws.pz1_all[k]);
-        }
-
-        // 2. Permutation-invariant pooling: concat(mean, std, max, ln(n_obs)).
-        let inv_n = 1.0 / (n_obs as f64);
-        for k in 0..e {
-            let mut sum = 0.0;
-            let mut mx = f64::NEG_INFINITY;
-            let mut mx_i = 0_usize;
-            for i in 0..n_obs {
-                let v = ws.emb_all[i * e + k];
-                sum += v;
-                if v > mx {
-                    mx = v;
-                    mx_i = i;
-                }
-            }
-            let mean = sum * inv_n;
-            let mut var = 0.0;
-            for i in 0..n_obs {
-                let diff = ws.emb_all[i * e + k] - mean;
-                var += diff * diff;
-            }
-            ws.pooled[k] = mean;
-            ws.pooled[e + k] = (var * inv_n + 1e-6).sqrt();
-            ws.pooled[2 * e + k] = mx;
-            ws.argmax[k] = mx_i;
-        }
-        ws.pooled[3 * e] = (n_obs as f64).ln();
-
-        // 3. Forward rho -> summary -> MDN head.
-        self.encoder.rho0.forward(&ws.pooled, &mut ws.rz0);
-        for k in 0..h {
-            ws.rh0[k] = silu(ws.rz0[k]);
-        }
-        self.encoder.rho1.forward(&ws.rh0, &mut ws.summary);
-
-        self.head_l0.forward(&ws.summary, &mut ws.hz0);
-        for k in 0..h {
-            ws.hh0[k] = silu(ws.hz0[k]);
-        }
-        self.head_l1.forward(&ws.hh0, &mut ws.hz1);
-        for k in 0..h {
-            ws.hh1[k] = ws.hh0[k] + silu(ws.hz1[k]);
-        }
-        self.head_out.forward(&ws.hh1, &mut ws.out);
-
-        // 4. MDN loss & d_out with cached Cholesky forward-solves (zero duplicate solves).
-        let k_n = self.n_components;
         let d = self.d_theta;
+        let k_n = self.n_components;
         let clen = chol_len(d);
-        let logits = &ws.out[0..k_n];
-        let lse_logits = log_sum_exp(logits);
         let mu_base = k_n;
         let chol_base = k_n + k_n * d;
         let const_norm = -(d as f64) * HALF_LN_2PI;
 
-        let mut comp_lps = [f64::NEG_INFINITY; MAX_MDN_COMPONENTS];
-        for k in 0..k_n {
-            let log_pi = logits[k] - lse_logits;
-            let mu_k = &ws.out[mu_base + k * d..mu_base + (k + 1) * d];
-            let l_k = &ws.out[chol_base + k * clen..chol_base + (k + 1) * clen];
-            let r_k = &mut ws.r_all[k * d..(k + 1) * d];
-            let z_k = &mut ws.z_all[k * d..(k + 1) * d];
-            for i in 0..d {
-                r_k[i] = theta_std[i] - mu_k[i];
+        let mut val_loss = 0.0;
+        let mut start = 0_usize;
+        while start < n_val {
+            let b = (start + chunk_size).min(n_val) - start;
+            let mut total_obs = 0_usize;
+            for m in 0..b {
+                total_obs += val_spans[start + m].1;
             }
-            let mut log_det = 0.0;
-            let mut quad = 0.0;
-            for i in 0..d {
-                let a_ii = l_k[tril_idx(i, i)].clamp(-LOG_DIAG_CLAMP, LOG_DIAG_CLAMP);
-                let l_ii = a_ii.exp();
-                log_det += a_ii;
-                let mut zi = l_ii * r_k[i];
-                let row_off = i * (i + 1) / 2;
-                for j in 0..i {
-                    zi += l_k[row_off + j] * r_k[j];
+            bws.ensure_obs(total_obs, d_in_psi, h, e);
+            bws.ensure_sets(b, h, e, s_dim, d_out);
+
+            let mut cursor = 0_usize;
+            bws.set_spans.clear();
+            for m in 0..b {
+                let (src_off, n_obs) = val_spans[start + m];
+                bws.x_all[cursor * d_in_psi..(cursor + n_obs) * d_in_psi]
+                    .copy_from_slice(&val_x_flat[src_off * d_in_psi..(src_off + n_obs) * d_in_psi]);
+                bws.set_spans.push((cursor, n_obs));
+                cursor += n_obs;
+            }
+
+            self.encoder
+                .psi0
+                .forward_batch(&bws.x_all, total_obs, &mut bws.pz0_all);
+            silu_batch(
+                &bws.pz0_all[..total_obs * h],
+                &mut bws.ph0_all[..total_obs * h],
+            );
+            self.encoder
+                .psi1
+                .forward_batch(&bws.ph0_all, total_obs, &mut bws.pz1_all);
+            silu_batch(
+                &bws.pz1_all[..total_obs * e],
+                &mut bws.emb_all[..total_obs * e],
+            );
+
+            for m in 0..b {
+                let (off, n_obs) = bws.set_spans[m];
+                let inv_n = 1.0 / (n_obs as f64);
+                let p_row = &mut bws.pooled[m * p_dim..(m + 1) * p_dim];
+                for k in 0..e {
+                    let mut sum = 0.0;
+                    let mut mx = f64::NEG_INFINITY;
+                    for i in 0..n_obs {
+                        let v = bws.emb_all[(off + i) * e + k];
+                        sum += v;
+                        if v > mx {
+                            mx = v;
+                        }
+                    }
+                    let mean = sum * inv_n;
+                    let mut var = 0.0;
+                    for i in 0..n_obs {
+                        let diff = bws.emb_all[(off + i) * e + k] - mean;
+                        var += diff * diff;
+                    }
+                    p_row[k] = mean;
+                    p_row[e + k] = (var * inv_n + 1e-6).sqrt();
+                    p_row[2 * e + k] = mx;
                 }
-                z_k[i] = zi;
-                quad += zi * zi;
+                p_row[3 * e] = (n_obs as f64).ln();
             }
-            comp_lps[k] = log_pi + log_det + const_norm - 0.5 * quad;
+
+            let bh = b * h;
+            self.encoder
+                .rho0
+                .forward_batch(&bws.pooled, b, &mut bws.rz0);
+            silu_batch(&bws.rz0[..bh], &mut bws.rh0[..bh]);
+            self.encoder
+                .rho1
+                .forward_batch(&bws.rh0, b, &mut bws.summary);
+            self.head_l0.forward_batch(&bws.summary, b, &mut bws.hz0);
+            silu_batch(&bws.hz0[..bh], &mut bws.hh0[..bh]);
+            self.head_l1.forward_batch(&bws.hh0, b, &mut bws.hz1);
+            silu_add_batch(&bws.hz1[..bh], &bws.hh0[..bh], &mut bws.hh1[..bh]);
+            self.head_out.forward_batch(&bws.hh1, b, &mut bws.out);
+
+            for m in 0..b {
+                let head_out = &bws.out[m * d_out..(m + 1) * d_out];
+                let theta_std = &val_t[(start + m) * d..(start + m + 1) * d];
+                let logits = &head_out[0..k_n];
+                let lse_logits = log_sum_exp(logits);
+                let mut comp_lps = [f64::NEG_INFINITY; MAX_MDN_COMPONENTS];
+                for k in 0..k_n {
+                    let log_pi = logits[k] - lse_logits;
+                    let mu_k = &head_out[mu_base + k * d..mu_base + (k + 1) * d];
+                    let l_k = &head_out[chol_base + k * clen..chol_base + (k + 1) * clen];
+                    let r_k = &mut bws.r_all[0..d];
+                    for i in 0..d {
+                        r_k[i] = theta_std[i] - mu_k[i];
+                    }
+                    let mut log_det = 0.0;
+                    let mut quad = 0.0;
+                    for i in 0..d {
+                        let a_ii = l_k[tril_idx(i, i)].clamp(-LOG_DIAG_CLAMP, LOG_DIAG_CLAMP);
+                        let l_ii = a_ii.exp();
+                        log_det += a_ii;
+                        let mut zi = l_ii * r_k[i];
+                        let row_off = i * (i + 1) / 2;
+                        for j in 0..i {
+                            zi += l_k[row_off + j] * r_k[j];
+                        }
+                        quad += zi * zi;
+                    }
+                    comp_lps[k] = log_pi + log_det + const_norm - 0.5 * quad;
+                }
+                val_loss -= log_sum_exp(&comp_lps[..k_n]);
+            }
+            start += b;
         }
-        let log_q = log_sum_exp(&comp_lps[..k_n]);
-        if !log_q.is_finite() {
+        val_loss / (n_val as f64)
+    }
+
+    /// Full-batch pre-encoded forward + backward over `slots`: packs all `total_obs` across the
+    /// mini-batch into single `psi0`/`psi1` GEMMs and batches `rho` + MDN head across all `B` sets.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn forward_backward_batch(
+        &self,
+        tr_x_flat: &[f64],
+        tr_spans: &[(usize, usize)],
+        tr_t: &[f64],
+        slots: &[usize],
+        bws: &mut DeepSetBatchScratch,
+        grads: &mut DeepSetGrads,
+    ) {
+        let b = slots.len();
+        if b == 0 {
             return;
         }
-        grads.loss_sum -= log_q;
+        let d_in_psi = 2 * self.encoder.d_x;
+        let h = self.hidden_dim;
+        let e = self.encoder.embed_dim;
+        let s_dim = self.encoder.summary_dim;
+        let p_dim = 3 * e + 1;
+        let d_out = self.d_out();
+        let d = self.d_theta;
+        let k_n = self.n_components;
+        let clen = chol_len(d);
+        let mu_base = k_n;
+        let chol_base = k_n + k_n * d;
+        let const_norm = -(d as f64) * HALF_LN_2PI;
 
-        ws.d_out[..d_out].fill(0.0);
-        for k in 0..k_n {
-            let pi_k = (logits[k] - lse_logits).exp();
-            let resp_k = (comp_lps[k] - log_q).exp();
-            ws.d_out[k] = pi_k - resp_k;
-            if resp_k <= 1e-18 || !resp_k.is_finite() {
+        let mut total_obs = 0_usize;
+        for &slot in slots {
+            total_obs += tr_spans[slot].1;
+        }
+        bws.ensure_obs(total_obs, d_in_psi, h, e);
+        bws.ensure_sets(b, h, e, s_dim, d_out);
+
+        // 1. Gather pre-encoded observations across all B sets into contiguous [total_obs, 2*d_x].
+        let mut cursor = 0_usize;
+        bws.set_spans.clear();
+        for &slot in slots {
+            let (src_off, n_obs) = tr_spans[slot];
+            bws.x_all[cursor * d_in_psi..(cursor + n_obs) * d_in_psi]
+                .copy_from_slice(&tr_x_flat[src_off * d_in_psi..(src_off + n_obs) * d_in_psi]);
+            bws.set_spans.push((cursor, n_obs));
+            cursor += n_obs;
+        }
+
+        // 2. Single batched `psi0` + `psi1` GEMMs across all `total_obs` observations.
+        let obs_h = total_obs * h;
+        let obs_e = total_obs * e;
+        self.encoder
+            .psi0
+            .forward_batch(&bws.x_all, total_obs, &mut bws.pz0_all);
+        silu_forward_cached(
+            &bws.pz0_all[..obs_h],
+            None,
+            &mut bws.s_pz0_all[..obs_h],
+            &mut bws.ph0_all[..obs_h],
+        );
+        self.encoder
+            .psi1
+            .forward_batch(&bws.ph0_all, total_obs, &mut bws.pz1_all);
+        silu_forward_cached(
+            &bws.pz1_all[..obs_e],
+            None,
+            &mut bws.s_pz1_all[..obs_e],
+            &mut bws.emb_all[..obs_e],
+        );
+
+        // 3. Permutation-invariant pooling per set into [B, 3*e + 1].
+        for m in 0..b {
+            let (off, n_obs) = bws.set_spans[m];
+            let inv_n = 1.0 / (n_obs as f64);
+            let p_row = &mut bws.pooled[m * p_dim..(m + 1) * p_dim];
+            let am_row = &mut bws.argmax[m * e..(m + 1) * e];
+            for k in 0..e {
+                let mut sum = 0.0;
+                let mut mx = f64::NEG_INFINITY;
+                let mut mx_i = 0_usize;
+                for i in 0..n_obs {
+                    let v = bws.emb_all[(off + i) * e + k];
+                    sum += v;
+                    if v > mx {
+                        mx = v;
+                        mx_i = i;
+                    }
+                }
+                let mean = sum * inv_n;
+                let mut var = 0.0;
+                for i in 0..n_obs {
+                    let diff = bws.emb_all[(off + i) * e + k] - mean;
+                    var += diff * diff;
+                }
+                p_row[k] = mean;
+                p_row[e + k] = (var * inv_n + 1e-6).sqrt();
+                p_row[2 * e + k] = mx;
+                am_row[k] = mx_i;
+            }
+            p_row[3 * e] = (n_obs as f64).ln();
+        }
+
+        // 4. Batched GEMM forward through `rho` -> `summary` -> MDN head across all B sets.
+        let bh = b * h;
+        self.encoder
+            .rho0
+            .forward_batch(&bws.pooled, b, &mut bws.rz0);
+        silu_forward_cached(
+            &bws.rz0[..bh],
+            None,
+            &mut bws.s_rz0[..bh],
+            &mut bws.rh0[..bh],
+        );
+        self.encoder
+            .rho1
+            .forward_batch(&bws.rh0, b, &mut bws.summary);
+        self.head_l0.forward_batch(&bws.summary, b, &mut bws.hz0);
+        silu_forward_cached(
+            &bws.hz0[..bh],
+            None,
+            &mut bws.s_hz0[..bh],
+            &mut bws.hh0[..bh],
+        );
+        self.head_l1.forward_batch(&bws.hh0, b, &mut bws.hz1);
+        silu_add_forward_cached(
+            &bws.hz1[..bh],
+            &bws.hh0[..bh],
+            None,
+            &mut bws.s_hz1[..bh],
+            &mut bws.hh1[..bh],
+        );
+        self.head_out.forward_batch(&bws.hh1, b, &mut bws.out);
+
+        // 5. MDN loss & d_out across B sets with cached Cholesky solves & cached `l_ii`.
+        bws.d_out[..b * d_out].fill(0.0);
+        for (m, &slot) in slots.iter().enumerate() {
+            let out = &bws.out[m * d_out..(m + 1) * d_out];
+            let d_out_row = &mut bws.d_out[m * d_out..(m + 1) * d_out];
+            let theta_std = &tr_t[slot * d..(slot + 1) * d];
+            let logits = &out[0..k_n];
+            let lse_logits = log_sum_exp(logits);
+
+            let mut comp_lps = [f64::NEG_INFINITY; MAX_MDN_COMPONENTS];
+            for k in 0..k_n {
+                let log_pi = logits[k] - lse_logits;
+                let mu_k = &out[mu_base + k * d..mu_base + (k + 1) * d];
+                let l_k = &out[chol_base + k * clen..chol_base + (k + 1) * clen];
+                let r_k = &mut bws.r_all[k * d..(k + 1) * d];
+                let z_k = &mut bws.z_all[k * d..(k + 1) * d];
+                let l_diag_k = &mut bws.l_diag_all[k * d..(k + 1) * d];
+                for i in 0..d {
+                    r_k[i] = theta_std[i] - mu_k[i];
+                }
+                let mut log_det = 0.0;
+                let mut quad = 0.0;
+                for i in 0..d {
+                    let a_ii = l_k[tril_idx(i, i)].clamp(-LOG_DIAG_CLAMP, LOG_DIAG_CLAMP);
+                    let l_ii = a_ii.exp();
+                    l_diag_k[i] = l_ii;
+                    log_det += a_ii;
+                    let mut zi = l_ii * r_k[i];
+                    let row_off = i * (i + 1) / 2;
+                    for j in 0..i {
+                        zi += l_k[row_off + j] * r_k[j];
+                    }
+                    z_k[i] = zi;
+                    quad += zi * zi;
+                }
+                comp_lps[k] = log_pi + log_det + const_norm - 0.5 * quad;
+            }
+            let log_q = log_sum_exp(&comp_lps[..k_n]);
+            if !log_q.is_finite() {
+                bws.valid[m] = false;
                 continue;
             }
-            let l_k = &ws.out[chol_base + k * clen..chol_base + (k + 1) * clen];
-            let r_k = &ws.r_all[k * d..(k + 1) * d];
-            let z_k = &ws.z_all[k * d..(k + 1) * d];
-            let (d_head_mu, d_chol_all) = ws.d_out.split_at_mut(chol_base);
-            let d_mu = &mut d_head_mu[mu_base + k * d..mu_base + (k + 1) * d];
-            let d_l = &mut d_chol_all[k * clen..(k + 1) * clen];
-            for i in 0..d {
-                let zi = z_k[i];
-                let rzi = resp_k * zi;
-                let a_raw = l_k[tril_idx(i, i)];
-                let a_ii = a_raw.clamp(-LOG_DIAG_CLAMP, LOG_DIAG_CLAMP);
-                let l_ii = a_ii.exp();
-                let da = resp_k * (zi * r_k[i] * l_ii - 1.0);
-                let saturated =
-                    (a_raw <= -LOG_DIAG_CLAMP && da > 0.0) || (a_raw >= LOG_DIAG_CLAMP && da < 0.0);
-                d_l[tril_idx(i, i)] = if saturated { 0.0 } else { da };
-                d_mu[i] -= rzi * l_ii;
-                let row_off = i * (i + 1) / 2;
-                for j in 0..i {
-                    d_l[row_off + j] = rzi * r_k[j];
-                    d_mu[j] -= rzi * l_k[row_off + j];
+            bws.valid[m] = true;
+            grads.loss_sum -= log_q;
+
+            for k in 0..k_n {
+                let pi_k = (logits[k] - lse_logits).exp();
+                let resp_k = (comp_lps[k] - log_q).exp();
+                d_out_row[k] = pi_k - resp_k;
+                if resp_k <= 1e-18 || !resp_k.is_finite() {
+                    continue;
+                }
+                let l_k = &out[chol_base + k * clen..chol_base + (k + 1) * clen];
+                let r_k = &bws.r_all[k * d..(k + 1) * d];
+                let z_k = &bws.z_all[k * d..(k + 1) * d];
+                let l_diag_k = &bws.l_diag_all[k * d..(k + 1) * d];
+                let (d_head_mu, d_chol_all) = d_out_row.split_at_mut(chol_base);
+                let d_mu = &mut d_head_mu[mu_base + k * d..mu_base + (k + 1) * d];
+                let d_l = &mut d_chol_all[k * clen..(k + 1) * clen];
+                for i in 0..d {
+                    let zi = z_k[i];
+                    let rzi = resp_k * zi;
+                    let a_raw = l_k[tril_idx(i, i)];
+                    let l_ii = l_diag_k[i];
+                    let da = resp_k * (zi * r_k[i] * l_ii - 1.0);
+                    let saturated = (a_raw <= -LOG_DIAG_CLAMP && da > 0.0)
+                        || (a_raw >= LOG_DIAG_CLAMP && da < 0.0);
+                    d_l[tril_idx(i, i)] = if saturated { 0.0 } else { da };
+                    d_mu[i] -= rzi * l_ii;
+                    let row_off = i * (i + 1) / 2;
+                    for j in 0..i {
+                        d_l[row_off + j] = rzi * r_k[j];
+                        d_mu[j] -= rzi * l_k[row_off + j];
+                    }
                 }
             }
         }
 
-        // 5. Backprop through MDN head -> d_summary -> rho -> d_pooled -> batched GEMM psi.
-        self.head_out.backward_accum(
-            &ws.hh1,
-            &ws.d_out,
+        // 6. Batched GEMM backprop through MDN head -> rho -> d_pooled (zero exp).
+        self.head_out.backward_batch_accum(
+            &bws.hh1,
+            &bws.d_out,
+            b,
             &mut grads.g_ho_w,
             &mut grads.g_ho_b,
-            &mut ws.dhh1,
+            &mut bws.dhh1,
         );
-        for k in 0..h {
-            ws.dhz1[k] = ws.dhh1[k] * silu_deriv(ws.hz1[k]);
+        for i in 0..bh {
+            bws.dhz1[i] = bws.dhh1[i] * silu_deriv_cached(bws.hz1[i], bws.s_hz1[i]);
         }
-        self.head_l1.backward_accum(
-            &ws.hh0,
-            &ws.dhz1,
+        self.head_l1.backward_batch_accum(
+            &bws.hh0,
+            &bws.dhz1,
+            b,
             &mut grads.g_h1_w,
             &mut grads.g_h1_b,
-            &mut ws.dhh0,
+            &mut bws.dhh0,
         );
-        for k in 0..h {
-            ws.dhh0[k] += ws.dhh1[k];
-            ws.dhz0[k] = ws.dhh0[k] * silu_deriv(ws.hz0[k]);
+        for i in 0..bh {
+            bws.dhh0[i] += bws.dhh1[i];
+            bws.dhz0[i] = bws.dhh0[i] * silu_deriv_cached(bws.hz0[i], bws.s_hz0[i]);
         }
-        self.head_l0.backward_accum(
-            &ws.summary,
-            &ws.dhz0,
+        self.head_l0.backward_batch_accum(
+            &bws.summary,
+            &bws.dhz0,
+            b,
             &mut grads.g_h0_w,
             &mut grads.g_h0_b,
-            &mut ws.d_summary,
+            &mut bws.d_summary,
         );
-
-        self.encoder.rho1.backward_accum(
-            &ws.rh0,
-            &ws.d_summary,
+        self.encoder.rho1.backward_batch_accum(
+            &bws.rh0,
+            &bws.d_summary,
+            b,
             &mut grads.g_rho1_w,
             &mut grads.g_rho1_b,
-            &mut ws.drh0,
+            &mut bws.drh0,
         );
-        for k in 0..h {
-            ws.drz0[k] = ws.drh0[k] * silu_deriv(ws.rz0[k]);
+        for i in 0..bh {
+            bws.drz0[i] = bws.drh0[i] * silu_deriv_cached(bws.rz0[i], bws.s_rz0[i]);
         }
-        self.encoder.rho0.backward_accum(
-            &ws.pooled,
-            &ws.drz0,
+        self.encoder.rho0.backward_batch_accum(
+            &bws.pooled,
+            &bws.drz0,
+            b,
             &mut grads.g_rho0_w,
             &mut grads.g_rho0_b,
-            &mut ws.d_pooled,
+            &mut bws.d_pooled,
         );
 
-        // Backprop through (mean, std, max) pooling into batched GEMM psi1 & psi0.
-        for i in 0..n_obs {
-            let dpz1_row = &mut ws.dpz1_all[i * e..(i + 1) * e];
-            for k in 0..e {
-                let mean = ws.pooled[k];
-                let sd = ws.pooled[e + k];
-                let v = ws.emb_all[i * e + k];
-                let mut g = ws.d_pooled[k] * inv_n + ws.d_pooled[e + k] * ((v - mean) * inv_n / sd);
-                if i == ws.argmax[k] {
-                    g += ws.d_pooled[2 * e + k];
+        // 7. Unpool `d_pooled` into `dpz1_all` across all B sets and run single `psi1`/`psi0` GEMMs.
+        for m in 0..b {
+            let (off, n_obs) = bws.set_spans[m];
+            if !bws.valid[m] {
+                bws.dpz1_all[off * e..(off + n_obs) * e].fill(0.0);
+                continue;
+            }
+            let inv_n = 1.0 / (n_obs as f64);
+            let p_row = &bws.pooled[m * p_dim..(m + 1) * p_dim];
+            let dp_row = &bws.d_pooled[m * p_dim..(m + 1) * p_dim];
+            let am_row = &bws.argmax[m * e..(m + 1) * e];
+            for i in 0..n_obs {
+                let row_idx = off + i;
+                let dpz1_row = &mut bws.dpz1_all[row_idx * e..(row_idx + 1) * e];
+                let emb_row = &bws.emb_all[row_idx * e..(row_idx + 1) * e];
+                let pz1_row = &bws.pz1_all[row_idx * e..(row_idx + 1) * e];
+                let spz1_row = &bws.s_pz1_all[row_idx * e..(row_idx + 1) * e];
+                for k in 0..e {
+                    let mean = p_row[k];
+                    let sd = p_row[e + k];
+                    let v = emb_row[k];
+                    let mut g = dp_row[k] * inv_n + dp_row[e + k] * ((v - mean) * inv_n / sd);
+                    if i == am_row[k] {
+                        g += dp_row[2 * e + k];
+                    }
+                    dpz1_row[k] = g * silu_deriv_cached(pz1_row[k], spz1_row[k]);
                 }
-                dpz1_row[k] = g * silu_deriv(ws.pz1_all[i * e + k]);
             }
         }
         self.encoder.psi1.backward_batch_accum(
-            &ws.ph0_all,
-            &ws.dpz1_all,
-            n_obs,
+            &bws.ph0_all,
+            &bws.dpz1_all,
+            total_obs,
             &mut grads.g_psi1_w,
             &mut grads.g_psi1_b,
-            &mut ws.dph0_all,
+            &mut bws.dph0_all,
         );
-        for k in 0..(n_obs * h) {
-            ws.dpz0_all[k] = ws.dph0_all[k] * silu_deriv(ws.pz0_all[k]);
+        for i in 0..obs_h {
+            bws.dpz0_all[i] = bws.dph0_all[i] * silu_deriv_cached(bws.pz0_all[i], bws.s_pz0_all[i]);
         }
-        self.encoder.psi0.backward_batch_accum(
-            &ws.x_all,
-            &ws.dpz0_all,
-            n_obs,
+        self.encoder.psi0.backward_batch_accum_params_only(
+            &bws.x_all,
+            &bws.dpz0_all,
+            total_obs,
             &mut grads.g_psi0_w,
             &mut grads.g_psi0_b,
-            &mut ws.dx_unused_all,
         );
     }
 
@@ -6316,20 +7461,24 @@ impl CascadeDeepSetSbi {
             }
         }
 
+        // Pre-encode all training and validation observation sets once before the epoch loop.
+        let (tr_x_flat, tr_spans) = preencode_deepsets(&model.encoder, sets, tr_indices);
+        let (val_x_flat, val_spans) = preencode_deepsets(&model.encoder, sets, val_indices);
+
         let n_params = model.encoder.param_count()
             + model.head_l0.param_count()
             + model.head_l1.param_count()
             + model.head_out.param_count();
         let mut adam = AdamState::new(n_params);
         let mut grads = DeepSetGrads::zeros_like(&model);
-        let mut ds_ws = DeepSetScratch::new(&model);
+        let mut ds_bws = DeepSetBatchScratch::new(&model, batch_size);
         #[cfg(feature = "parallel")]
-        let mut ds_workers: Vec<(DeepSetScratch, DeepSetGrads)> = {
-            let n_w = rayon::current_num_threads().clamp(1, 8);
+        let mut ds_workers: Vec<(DeepSetBatchScratch, DeepSetGrads)> = {
+            let n_w = rayon::current_num_threads().clamp(1, 4);
             (0..n_w)
                 .map(|_| {
                     (
-                        DeepSetScratch::new(&model),
+                        DeepSetBatchScratch::new(&model, batch_size.div_ceil(n_w).max(8)),
                         DeepSetGrads::zeros_like(&model),
                     )
                 })
@@ -6366,47 +7515,52 @@ impl CascadeDeepSetSbi {
                 let b_slice = &order[start..end];
                 let b_len = b_slice.len();
                 #[cfg(feature = "parallel")]
-                if b_len >= 16 && ds_workers.len() > 1 {
-                    let n_w = ds_workers.len().min(b_len.div_ceil(4)).max(1);
-                    let chunk_sz = b_len.div_ceil(n_w);
-                    b_slice
-                        .par_chunks(chunk_sz)
-                        .zip(ds_workers[..n_w].par_iter_mut())
-                        .for_each(|(chunk, (local_ws, local_g))| {
-                            local_g.zero_out();
-                            for &slot in chunk {
-                                let orig_idx = tr_indices[slot];
-                                let s = sets[orig_idx];
-                                let n_obs = s.len() / d_x;
-                                let t = &tr_t[slot * d_theta..(slot + 1) * d_theta];
-                                model.forward_backward_set(s, n_obs, t, local_ws, local_g);
-                            }
-                        });
-                    grads.zero_out();
-                    for (_, cg) in &ds_workers[..n_w] {
-                        grads.add_assign(cg);
-                    }
-                } else {
-                    grads.zero_out();
-                    for &slot in b_slice {
-                        let orig_idx = tr_indices[slot];
-                        let s = sets[orig_idx];
-                        let n_obs = s.len() / d_x;
-                        let t = &tr_t[slot * d_theta..(slot + 1) * d_theta];
-                        model.forward_backward_set(s, n_obs, t, &mut ds_ws, &mut grads);
+                {
+                    let total_obs: usize = b_slice.iter().map(|&slot| tr_spans[slot].1).sum();
+                    if b_len >= 32 && total_obs >= 2048 && ds_workers.len() > 1 {
+                        let n_w = ds_workers
+                            .len()
+                            .min(total_obs / 1024)
+                            .min(b_len / 16)
+                            .max(1);
+                        let chunk_sz = b_len.div_ceil(n_w);
+                        b_slice
+                            .par_chunks(chunk_sz)
+                            .zip(ds_workers[..n_w].par_iter_mut())
+                            .for_each(|(chunk, (local_bws, local_g))| {
+                                local_g.zero_out();
+                                model.forward_backward_batch(
+                                    &tr_x_flat, &tr_spans, &tr_t, chunk, local_bws, local_g,
+                                );
+                            });
+                        grads.zero_out();
+                        for (_, cg) in &ds_workers[..n_w] {
+                            grads.add_assign(cg);
+                        }
+                    } else {
+                        grads.zero_out();
+                        model.forward_backward_batch(
+                            &tr_x_flat,
+                            &tr_spans,
+                            &tr_t,
+                            b_slice,
+                            &mut ds_bws,
+                            &mut grads,
+                        );
                     }
                 }
 
                 #[cfg(not(feature = "parallel"))]
                 {
                     grads.zero_out();
-                    for &slot in b_slice {
-                        let orig_idx = tr_indices[slot];
-                        let s = sets[orig_idx];
-                        let n_obs = s.len() / d_x;
-                        let t = &tr_t[slot * d_theta..(slot + 1) * d_theta];
-                        model.forward_backward_set(s, n_obs, t, &mut ds_ws, &mut grads);
-                    }
+                    model.forward_backward_batch(
+                        &tr_x_flat,
+                        &tr_spans,
+                        &tr_t,
+                        b_slice,
+                        &mut ds_bws,
+                        &mut grads,
+                    );
                 }
                 epoch_loss += grads.loss_sum;
                 grads.scale(1.0 / (b_len as f64));
@@ -6421,16 +7575,8 @@ impl CascadeDeepSetSbi {
             final_train_nll = epoch_loss / (n_tr as f64);
 
             if n_val > 0 {
-                let mut val_loss = 0.0;
-                for (slot, &orig_idx) in val_indices.iter().enumerate() {
-                    let s = sets[orig_idx];
-                    let n_obs = s.len() / d_x;
-                    let summary = model.encoder.encode_set(s, n_obs)?;
-                    let head_out = model.forward_head(&summary);
-                    let t = &val_t[slot * d_theta..(slot + 1) * d_theta];
-                    val_loss -= model.log_density_std_from_head(&head_out, t);
-                }
-                let val_nll = val_loss / (n_val as f64);
+                let val_nll =
+                    model.val_nll_batch(&val_x_flat, &val_spans, &val_t, batch_size, &mut ds_bws);
                 if val_nll < best_val_nll - 1e-4 {
                     best_val_nll = val_nll;
                     best_epoch = epochs_run;
@@ -7803,5 +8949,309 @@ mod tests {
                 && (ld_tiny_i - ld_tiny_f).abs() < 1e-9,
             "d0=1e100, d1=1 inverse round-trip failed: x={x_tiny_rt} vs {x_tiny}, ld={ld_tiny_f} vs {ld_tiny_i}"
         );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn win35_internal_grad_fd_parity_for_rqs_k1_affine_mdn_and_deepset() {
+        let h = 1e-6;
+        // 0. Exactness of compile-time RQS_SP_OFFSET constant.
+        let sp_exact = (1.0 - RQS_MIN_DERIVATIVE).exp_m1().ln();
+        assert!((RQS_SP_OFFSET - sp_exact).abs() < 1e-15);
+
+        // 1. K = 1 and K = 8 RQS cached forward/backward finite-difference parity + tails + boundaries.
+        let mut rng = Substream::new(2026_3501, PhaseDomain::Pilot, 1, 0);
+        for &n_bins in &[1_usize, 8_usize] {
+            let bound = 4.0_f64;
+            let n_params = rqs_params_per_dim(n_bins);
+            let mut raw = vec![0.0; n_params];
+            for v in &mut raw {
+                *v = 0.6 * rng.normal_f64();
+            }
+            for &x in &[-6.0, -4.0, -1.7, 0.15, 2.9, 4.0, 7.5] {
+                let (y, ld, cache) = rqs_forward_1d_cached(x, &raw, n_bins, bound);
+                let (y_ref, ld_ref) = rqs_forward_1d_with(x, &raw, n_bins, bound);
+                assert!((y - y_ref).abs() < 1e-14);
+                assert!((ld - ld_ref).abs() < 1e-14);
+                let (x_inv, ld_inv) = rqs_inverse_1d_with(y, &raw, n_bins, bound);
+                assert!((x_inv - x).abs() < 1e-12, "K={n_bins} x={x} inv={x_inv}");
+                assert!(
+                    (ld_inv - ld).abs() < 1e-12,
+                    "K={n_bins} x={x} ld_inv={ld_inv}"
+                );
+
+                if (x.abs() - bound).abs() > 1e-3 {
+                    let gy = 0.61;
+                    let g_ld = -0.83;
+                    let mut d_raw = vec![0.0; n_params];
+                    let dx =
+                        rqs_backward_1d_from_cache(&cache, n_bins, bound, gy, g_ld, &mut d_raw);
+                    let loss_at = |xv: f64, rv: &[f64]| -> f64 {
+                        let (yv, ldv) = rqs_forward_1d_with(xv, rv, n_bins, bound);
+                        gy * yv + g_ld * ldv
+                    };
+                    let fd_dx = (loss_at(x + h, &raw) - loss_at(x - h, &raw)) / (2.0 * h);
+                    assert!(
+                        (dx - fd_dx).abs() / fd_dx.abs().max(1.0) < 1e-6,
+                        "K={n_bins} x={x} dx={dx} fd={fd_dx}"
+                    );
+                    for p in 0..n_params {
+                        let mut rp = raw.clone();
+                        let mut rm = raw.clone();
+                        rp[p] += h;
+                        rm[p] -= h;
+                        let fd_p = (loss_at(x, &rp) - loss_at(x, &rm)) / (2.0 * h);
+                        assert!(
+                            (d_raw[p] - fd_p).abs() / fd_p.abs().max(1.0) < 1e-6,
+                            "K={n_bins} x={x} p={p} an={} fd={fd_p}",
+                            d_raw[p]
+                        );
+                    }
+                }
+            }
+        }
+
+        // 2. Affine CascadeFlow forward_backward_batch (b = 4 > 2 so faer GEMM path runs!).
+        let d_y = 2;
+        let d_th = 4;
+        let d_ctx = 2 * d_y;
+        let hidden = 8;
+        let blocks: Vec<CouplingBlock> = (0..3)
+            .map(|b| {
+                let (fixed, trans) = build_coupling_mask(d_th, b);
+                CouplingBlock::new(fixed, trans, d_th, b, d_ctx, hidden, false, true, &mut rng)
+            })
+            .collect();
+        let mut aff_flow = CascadeFlow {
+            d_y,
+            d_theta: d_th,
+            n_blocks: 3,
+            hidden_dim: hidden,
+            use_rqs: false,
+            rqs_bins: RQS_BINS,
+            rqs_bound: RQS_BOUND,
+            mu_y: vec![0.0; d_y],
+            sd_y: vec![1.0; d_y],
+            mu_th: vec![0.0; d_th],
+            sd_th: vec![1.0; d_th],
+            log_det_sd_th: 0.0,
+            blocks,
+        };
+        let b_sz = 4_usize;
+        let tr_x: Vec<f64> = (0..b_sz * d_ctx).map(|_| 0.5 * rng.normal_f64()).collect();
+        let tr_t: Vec<f64> = (0..b_sz * d_th).map(|_| 0.5 * rng.normal_f64()).collect();
+        let indices: Vec<usize> = (0..b_sz).collect();
+        let mut fbws = FlowBatchScratch::new(&aff_flow, b_sz);
+        let mut fgrads = FlowGrads::zeros_like(&aff_flow);
+        aff_flow.forward_backward_batch(&tr_x, &tr_t, &indices, 0.0, None, &mut fbws, &mut fgrads);
+        let eval_flow_loss = |f: &CascadeFlow| -> f64 {
+            let mut ws = FlowScratch::new(f);
+            let mut loss = 0.0;
+            for &idx in &indices {
+                loss -= f.forward_std_cached(
+                    &tr_x[idx * d_ctx..(idx + 1) * d_ctx],
+                    &tr_t[idx * d_th..(idx + 1) * d_th],
+                    &mut ws,
+                );
+            }
+            loss
+        };
+        for b_idx in 0..aff_flow.blocks.len() {
+            for &w_idx in &[0, aff_flow.blocks[b_idx].l_out.w.len() - 1] {
+                let orig = aff_flow.blocks[b_idx].l_out.w[w_idx];
+                aff_flow.blocks[b_idx].l_out.w[w_idx] = orig + h;
+                let lp = eval_flow_loss(&aff_flow);
+                aff_flow.blocks[b_idx].l_out.w[w_idx] = orig - h;
+                let lm = eval_flow_loss(&aff_flow);
+                aff_flow.blocks[b_idx].l_out.w[w_idx] = orig;
+                let fd = (lp - lm) / (2.0 * h);
+                let an = fgrads.blocks[b_idx].gw_out[w_idx];
+                assert!(
+                    (an - fd).abs() / fd.abs().max(1.0) < 1e-6,
+                    "affine block {b_idx} l_out.w[{w_idx}]: an={an} fd={fd}"
+                );
+            }
+            for &w_idx in &[0, aff_flow.blocks[b_idx].l0.w.len() - 1] {
+                let orig = aff_flow.blocks[b_idx].l0.w[w_idx];
+                aff_flow.blocks[b_idx].l0.w[w_idx] = orig + h;
+                let lp = eval_flow_loss(&aff_flow);
+                aff_flow.blocks[b_idx].l0.w[w_idx] = orig - h;
+                let lm = eval_flow_loss(&aff_flow);
+                aff_flow.blocks[b_idx].l0.w[w_idx] = orig;
+                let fd = (lp - lm) / (2.0 * h);
+                let an = fgrads.blocks[b_idx].gw0[w_idx];
+                assert!(
+                    (an - fd).abs() / fd.abs().max(1.0) < 1e-6,
+                    "affine block {b_idx} l0.w[{w_idx}]: an={an} fd={fd}"
+                );
+            }
+        }
+
+        // 3. CascadeMdn forward_backward_batch (b = 4 > 2 so faer GEMM + cached sigmoid + cached l_ii run).
+        let d_out_mdn = 3 + 3 * d_th + 3 * chol_len(d_th);
+        let mut mdn = CascadeMdn {
+            d_y,
+            d_theta: d_th,
+            n_components: 3,
+            hidden_dim: hidden,
+            mu_y: vec![0.0; d_y],
+            sd_y: vec![1.0; d_y],
+            mu_th: vec![0.0; d_th],
+            sd_th: vec![1.0; d_th],
+            log_det_sd_th: 0.0,
+            l0: LinearLayer::new_xavier(d_ctx, hidden, 1.0, &mut rng),
+            l1: LinearLayer::new_xavier(hidden, hidden, 0.5, &mut rng),
+            l2: LinearLayer::new_xavier(hidden, hidden, 0.5, &mut rng),
+            l_out: LinearLayer::new_xavier(hidden, d_out_mdn, 0.1, &mut rng),
+        };
+        let mut mbws = MdnBatchScratch::new(b_sz, d_ctx, hidden, d_out_mdn, d_th);
+        let mut mgrads = MdnGrads::zeros_like(&mdn);
+        mdn.forward_backward_batch(&tr_x, &tr_t, &indices, 0.0, None, &mut mbws, &mut mgrads);
+        let eval_mdn_loss = |m: &CascadeMdn| -> f64 {
+            let mut ws = MdnScratch::new(d_ctx, hidden, d_out_mdn, d_th);
+            let mut loss = 0.0;
+            for &idx in &indices {
+                m.forward_mlp(&tr_x[idx * d_ctx..(idx + 1) * d_ctx], &mut ws);
+                loss -= m.log_density_std_from_out(
+                    &ws.out,
+                    &tr_t[idx * d_th..(idx + 1) * d_th],
+                    &mut ws.r_buf,
+                    &mut ws.z_buf,
+                );
+            }
+            loss
+        };
+        for &w_idx in &[0, mdn.l0.w.len() - 1] {
+            let orig = mdn.l0.w[w_idx];
+            mdn.l0.w[w_idx] = orig + h;
+            let lp = eval_mdn_loss(&mdn);
+            mdn.l0.w[w_idx] = orig - h;
+            let lm = eval_mdn_loss(&mdn);
+            mdn.l0.w[w_idx] = orig;
+            let fd = (lp - lm) / (2.0 * h);
+            let an = mgrads.gw0[w_idx];
+            assert!(
+                (an - fd).abs() / fd.abs().max(1.0) < 1e-6,
+                "mdn l0.w[{w_idx}]: an={an} fd={fd}"
+            );
+        }
+        for &w_idx in &[0, mdn.l_out.w.len() / 2, mdn.l_out.w.len() - 1] {
+            let orig = mdn.l_out.w[w_idx];
+            mdn.l_out.w[w_idx] = orig + h;
+            let lp = eval_mdn_loss(&mdn);
+            mdn.l_out.w[w_idx] = orig - h;
+            let lm = eval_mdn_loss(&mdn);
+            mdn.l_out.w[w_idx] = orig;
+            let fd = (lp - lm) / (2.0 * h);
+            let an = mgrads.gw_out[w_idx];
+            assert!(
+                (an - fd).abs() / fd.abs().max(1.0) < 1e-6,
+                "mdn l_out.w[{w_idx}]: an={an} fd={fd}"
+            );
+        }
+
+        // 4. CascadeDeepSetSbi full-batch forward_backward_batch across variable-N sets.
+        let d_x = 2;
+        let embed_dim = 6;
+        let summary_dim = 5;
+        let ds_d_th = 3;
+        let ds_d_out = 2 + 2 * ds_d_th + 2 * chol_len(ds_d_th);
+        let encoder = DeepSetEncoder {
+            d_x,
+            embed_dim,
+            summary_dim,
+            hidden_dim: hidden,
+            mu_x: vec![0.0; d_x],
+            sd_x: vec![1.0; d_x],
+            psi0: LinearLayer::new_xavier(2 * d_x, hidden, 1.0, &mut rng),
+            psi1: LinearLayer::new_xavier(hidden, embed_dim, 0.5, &mut rng),
+            rho0: LinearLayer::new_xavier(3 * embed_dim + 1, hidden, 1.0, &mut rng),
+            rho1: LinearLayer::new_xavier(hidden, summary_dim, 0.5, &mut rng),
+        };
+        let mut ds = CascadeDeepSetSbi {
+            encoder,
+            d_theta: ds_d_th,
+            n_components: 2,
+            hidden_dim: hidden,
+            mu_th: vec![0.0; ds_d_th],
+            sd_th: vec![1.0; ds_d_th],
+            log_det_sd_th: 0.0,
+            head_l0: LinearLayer::new_xavier(summary_dim, hidden, 1.0, &mut rng),
+            head_l1: LinearLayer::new_xavier(hidden, hidden, 0.5, &mut rng),
+            head_out: LinearLayer::new_xavier(hidden, ds_d_out, 0.1, &mut rng),
+        };
+        let set_lens = [3_usize, 5, 4, 6];
+        let set_vecs: Vec<Vec<f64>> = set_lens
+            .iter()
+            .map(|&n_obs| (0..n_obs * d_x).map(|_| 0.6 * rng.normal_f64()).collect())
+            .collect();
+        let set_refs: Vec<&[f64]> = set_vecs.iter().map(Vec::as_slice).collect();
+        let ds_slots: Vec<usize> = (0..set_lens.len()).collect();
+        let ds_t: Vec<f64> = (0..set_lens.len() * ds_d_th)
+            .map(|_| 0.4 * rng.normal_f64())
+            .collect();
+        let (tr_x_flat, tr_spans) = preencode_deepsets(&ds.encoder, &set_refs, &ds_slots);
+        let mut dsbws = DeepSetBatchScratch::new(&ds, set_lens.len());
+        let mut dsgrads = DeepSetGrads::zeros_like(&ds);
+        ds.forward_backward_batch(
+            &tr_x_flat,
+            &tr_spans,
+            &ds_t,
+            &ds_slots,
+            &mut dsbws,
+            &mut dsgrads,
+        );
+        let eval_ds_loss = |m: &CascadeDeepSetSbi| -> f64 {
+            let mut loss = 0.0;
+            for (slot, &s) in set_refs.iter().enumerate() {
+                let sum = m.encoder.encode_set(s, s.len() / d_x).expect("enc");
+                let head = m.forward_head(&sum);
+                loss -=
+                    m.log_density_std_from_head(&head, &ds_t[slot * ds_d_th..(slot + 1) * ds_d_th]);
+            }
+            loss
+        };
+        for &w_idx in &[0, ds.encoder.psi0.w.len() - 1] {
+            let orig = ds.encoder.psi0.w[w_idx];
+            ds.encoder.psi0.w[w_idx] = orig + h;
+            let lp = eval_ds_loss(&ds);
+            ds.encoder.psi0.w[w_idx] = orig - h;
+            let lm = eval_ds_loss(&ds);
+            ds.encoder.psi0.w[w_idx] = orig;
+            let fd = (lp - lm) / (2.0 * h);
+            let an = dsgrads.g_psi0_w[w_idx];
+            assert!(
+                (an - fd).abs() / fd.abs().max(1.0) < 1e-6,
+                "deepset psi0.w[{w_idx}]: an={an} fd={fd}"
+            );
+        }
+        for &w_idx in &[0, ds.encoder.rho0.w.len() - 1] {
+            let orig = ds.encoder.rho0.w[w_idx];
+            ds.encoder.rho0.w[w_idx] = orig + h;
+            let lp = eval_ds_loss(&ds);
+            ds.encoder.rho0.w[w_idx] = orig - h;
+            let lm = eval_ds_loss(&ds);
+            ds.encoder.rho0.w[w_idx] = orig;
+            let fd = (lp - lm) / (2.0 * h);
+            let an = dsgrads.g_rho0_w[w_idx];
+            assert!(
+                (an - fd).abs() / fd.abs().max(1.0) < 1e-6,
+                "deepset rho0.w[{w_idx}]: an={an} fd={fd}"
+            );
+        }
+        for &w_idx in &[0, ds.head_out.w.len() - 1] {
+            let orig = ds.head_out.w[w_idx];
+            ds.head_out.w[w_idx] = orig + h;
+            let lp = eval_ds_loss(&ds);
+            ds.head_out.w[w_idx] = orig - h;
+            let lm = eval_ds_loss(&ds);
+            ds.head_out.w[w_idx] = orig;
+            let fd = (lp - lm) / (2.0 * h);
+            let an = dsgrads.g_ho_w[w_idx];
+            assert!(
+                (an - fd).abs() / fd.abs().max(1.0) < 1e-6,
+                "deepset head_out.w[{w_idx}]: an={an} fd={fd}"
+            );
+        }
     }
 }

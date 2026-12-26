@@ -47,8 +47,20 @@
 use core::fmt;
 use std::collections::BTreeMap;
 
-use faer::linalg::solvers::Solve;
-use faer::{Mat, Side};
+use faer::diag::Diag;
+use faer::dyn_stack::{MemBuffer, MemStack};
+use faer::linalg::cholesky::llt::factor::{
+    LltRegularization, cholesky_in_place, cholesky_in_place_scratch,
+};
+use faer::linalg::evd::{ComputeEigenvectors, self_adjoint_evd, self_adjoint_evd_scratch};
+use faer::linalg::lu::partial_pivoting::factor::{lu_in_place, lu_in_place_scratch};
+use faer::linalg::lu::partial_pivoting::solve::{
+    solve_in_place as lu_solve_in_place, solve_in_place_scratch as lu_solve_in_place_scratch,
+};
+use faer::linalg::triangular_solve::{
+    solve_lower_triangular_in_place, solve_upper_triangular_in_place,
+};
+use faer::{Accum, Mat, MatRef, Par, Spec};
 use numenomics_core::rng::{PhaseDomain, Substream};
 use serde::{Deserialize, Serialize};
 
@@ -367,51 +379,148 @@ fn mat_from_row_major(v: &[f64], n: usize) -> Mat<f64> {
 fn matmul(a: &Mat<f64>, b: &Mat<f64>) -> Mat<f64> {
     let (n, k, m) = (a.nrows(), a.ncols(), b.ncols());
     let mut c = Mat::zeros(n, m);
-    for i in 0..n {
-        for p in 0..k {
-            let aip = a[(i, p)];
-            if aip == 0.0 {
-                continue;
-            }
-            for j in 0..m {
-                c[(i, j)] += aip * b[(p, j)];
-            }
-        }
+    if n > 0 && k > 0 && m > 0 {
+        faer::linalg::matmul::matmul(
+            c.as_mut(),
+            Accum::Replace,
+            a.as_ref(),
+            b.as_ref(),
+            1.0,
+            Par::Seq,
+        );
     }
     c
 }
 
-fn mat_t(a: &Mat<f64>) -> Mat<f64> {
-    Mat::from_fn(a.ncols(), a.nrows(), |i, j| a[(j, i)])
+fn matmul_bt(a: MatRef<'_, f64>, b: MatRef<'_, f64>) -> Mat<f64> {
+    let (n, k, m) = (a.nrows(), a.ncols(), b.nrows());
+    let mut c = Mat::zeros(n, m);
+    if n > 0 && k > 0 && m > 0 {
+        faer::linalg::matmul::matmul(c.as_mut(), Accum::Replace, a, b.transpose(), 1.0, Par::Seq);
+    }
+    c
 }
 
 fn mat_vec(a: &Mat<f64>, x: &[f64]) -> Vec<f64> {
-    (0..a.nrows())
-        .map(|i| (0..a.ncols()).map(|j| a[(i, j)] * x[j]).sum())
-        .collect()
+    let (n, m) = (a.nrows(), a.ncols());
+    let mut out = vec![0.0; n];
+    if n == 0 || m == 0 {
+        return out;
+    }
+    let x_mat = MatRef::from_column_major_slice(x, m, 1);
+    let out_mat = faer::MatMut::from_column_major_slice_mut(&mut out, n, 1);
+    faer::linalg::matmul::matmul(out_mat, Accum::Replace, a.as_ref(), x_mat, 1.0, Par::Seq);
+    out
 }
 
-/// Lower Cholesky factor (`None` if not positive definite).
+/// Lower Cholesky factor via `faer` `Par::Seq` LLT (`None` if not positive definite).
 fn cholesky(a: &Mat<f64>) -> Option<Mat<f64>> {
     let n = a.nrows();
+    if n == 0 {
+        return Some(Mat::zeros(0, 0));
+    }
     let mut l = Mat::zeros(n, n);
+    for j in 0..n {
+        let diag = a[(j, j)];
+        if !diag.is_finite() || !(diag > 0.0) {
+            return None;
+        }
+        for i in j..n {
+            let v = a[(i, j)];
+            if !v.is_finite() {
+                return None;
+            }
+            l[(i, j)] = v;
+        }
+    }
+    let mut mem = MemBuffer::new(cholesky_in_place_scratch::<f64>(
+        n,
+        Par::Seq,
+        Spec::default(),
+    ));
+    cholesky_in_place(
+        l.as_mut(),
+        LltRegularization::default(),
+        Par::Seq,
+        MemStack::new(&mut mem),
+        Spec::default(),
+    )
+    .ok()?;
     for i in 0..n {
-        for j in 0..=i {
-            let mut s = a[(i, j)];
-            for k in 0..j {
-                s -= l[(i, k)] * l[(j, k)];
-            }
-            if i == j {
-                if !(s > 0.0) {
-                    return None;
-                }
-                l[(i, i)] = s.sqrt();
-            } else {
-                l[(i, j)] = s / l[(j, j)];
-            }
+        let d = l[(i, i)];
+        if !d.is_finite() || !(d > 0.0) {
+            return None;
+        }
+    }
+    // `faer::cholesky_in_place` uses the strict upper triangle as workspace; zero it so callers
+    // multiplying by `l` or `l.transpose()` see an exact lower-triangular factor.
+    for j in 1..n {
+        for i in 0..j {
+            l[(i, j)] = 0.0;
         }
     }
     Some(l)
+}
+
+/// Solve `A X = RHS` via partial-pivoting LU with explicit `faer::Par::Seq`.
+fn lu_solve_seq(a: &Mat<f64>, rhs: &Mat<f64>) -> Mat<f64> {
+    let n = a.nrows();
+    let k = rhs.ncols();
+    if n == 0 || k == 0 {
+        return Mat::zeros(n, k);
+    }
+    let mut lu = a.clone();
+    let mut perm = vec![0usize; n];
+    let mut perm_inv = vec![0usize; n];
+    let factor_req = lu_in_place_scratch::<usize, f64>(n, n, Par::Seq, Spec::default());
+    let solve_req = lu_solve_in_place_scratch::<usize, f64>(n, k, Par::Seq);
+    let mut mem = MemBuffer::new(factor_req.or(solve_req));
+    let (_, row_perm) = lu_in_place(
+        lu.as_mut(),
+        &mut perm,
+        &mut perm_inv,
+        Par::Seq,
+        MemStack::new(&mut mem),
+        Spec::default(),
+    );
+    let mut x = rhs.clone();
+    lu_solve_in_place(
+        lu.as_ref(),
+        lu.as_ref(),
+        row_perm,
+        x.as_mut(),
+        Par::Seq,
+        MemStack::new(&mut mem),
+    );
+    x
+}
+
+/// Symmetric eigendecomposition of the lower triangle of `a` with explicit `faer::Par::Seq`.
+/// Returns `(eigenvalues_ascending, eigenvectors)`.
+fn self_adjoint_evd_seq(a: &Mat<f64>) -> Option<(Vec<f64>, Mat<f64>)> {
+    let n = a.nrows();
+    if n == 0 {
+        return Some((Vec::new(), Mat::zeros(0, 0)));
+    }
+    let mut s = Diag::<f64>::zeros(n);
+    let mut u = Mat::<f64>::zeros(n, n);
+    let mut mem = MemBuffer::new(self_adjoint_evd_scratch::<f64>(
+        n,
+        ComputeEigenvectors::Yes,
+        Par::Seq,
+        Spec::default(),
+    ));
+    self_adjoint_evd(
+        a.as_ref(),
+        s.as_mut(),
+        Some(u.as_mut()),
+        Par::Seq,
+        MemStack::new(&mut mem),
+        Spec::default(),
+    )
+    .ok()?;
+    let eig = (0..n).map(|i| s[i]).collect();
+    Some((eig, u))
 }
 
 fn solve_lower(l: &Mat<f64>, b: &mut [f64]) {
@@ -490,7 +599,7 @@ pub fn expm(a: &Mat<f64>) -> Mat<f64> {
     });
     let p = Mat::from_fn(n, n, |i, j| v[(i, j)] + u[(i, j)]);
     let q = Mat::from_fn(n, n, |i, j| v[(i, j)] - u[(i, j)]);
-    let mut r = q.partial_piv_lu().solve(&p);
+    let mut r = lu_solve_seq(&q, &p);
     for _ in 0..s {
         r = matmul(&r, &r);
     }
@@ -508,10 +617,11 @@ fn ou_propagator(a: &Mat<f64>, sigma: &Mat<f64>, t: f64) -> (Mat<f64>, Mat<f64>)
         (false, false) => a[(j - d, i - d)] * t,
     });
     let e = expm(&blk);
-    let ea = Mat::from_fn(d, d, |i, j| e[(i, j)]);
-    let f12 = Mat::from_fn(d, d, |i, j| e[(i, j + d)]);
-    let c = matmul(&f12, &mat_t(&ea));
-    let c = Mat::from_fn(d, d, |i, j| 0.5 * (c[(i, j)] + c[(j, i)]));
+    let ea_ref = e.submatrix(0, 0, d, d);
+    let f12_ref = e.submatrix(0, d, d, d);
+    let c_raw = matmul_bt(f12_ref, ea_ref);
+    let ea = Mat::from_fn(d, d, |i, j| ea_ref[(i, j)]);
+    let c = Mat::from_fn(d, d, |i, j| 0.5 * (c_raw[(i, j)] + c_raw[(j, i)]));
     (ea, c)
 }
 
@@ -833,13 +943,9 @@ fn gauss_hermite(n: usize) -> Result<(Vec<f64>, Vec<f64>), PdeError> {
             0.0
         }
     });
-    let evd = jac
-        .self_adjoint_eigen(Side::Lower)
-        .map_err(|_| PdeError::Numerical("Gauss-Hermite eigendecomposition failed".into()))?;
-    let s = evd.S();
-    let u = evd.U();
+    let (nodes, u) = self_adjoint_evd_seq(&jac)
+        .ok_or_else(|| PdeError::Numerical("Gauss-Hermite eigendecomposition failed".into()))?;
     let sqrt_pi = core::f64::consts::PI.sqrt();
-    let nodes = (0..n).map(|k| s[k]).collect();
     let weights = (0..n).map(|k| sqrt_pi * u[(0, k)] * u[(0, k)]).collect();
     Ok((nodes, weights))
 }
@@ -999,13 +1105,8 @@ impl<B: PdeBoundary> CascadePdeSolver<B> {
             let h = Mat::from_fn(d, d, |i, j| {
                 0.5 * (self.quadratic.hess[i * d + j] + self.quadratic.hess[j * d + i])
             });
-            let evd = h
-                .self_adjoint_eigen(Side::Lower)
-                .map_err(|_| PdeError::Numerical("Hessian eigendecomposition failed".into()))?;
-            let s = evd.S();
-            let u = evd.U();
-            let eig: Vec<f64> = (0..d).map(|k| s[k]).collect();
-            let vecs = Mat::from_fn(d, d, |i, j| u[(i, j)]);
+            let (eig, vecs) = self_adjoint_evd_seq(&h)
+                .ok_or_else(|| PdeError::Numerical("Hessian eigendecomposition failed".into()))?;
             let b_rot = (0..d)
                 .map(|k| (0..d).map(|i| vecs[(i, k)] * self.quadratic.b[i]).sum())
                 .collect();
@@ -1045,21 +1146,16 @@ impl<B: PdeBoundary> CascadePdeSolver<B> {
         let neg_h = Mat::from_fn(d, d, |i, j| {
             -0.5 * (self.quadratic.hess[i * d + j] + self.quadratic.hess[j * d + i])
         });
-        let gaussian = self.quadratic.is_quadratic() && cholesky(&neg_h).is_some();
-        if gaussian {
-            let l = cholesky(&neg_h).ok_or_else(|| PdeError::Numerical("precision".into()))?;
-            // P0 = (-H)^{-1} column by column.
-            let mut p0 = Mat::zeros(d, d);
-            let mut col = vec![0.0; d];
-            for j in 0..d {
-                col.fill(0.0);
-                col[j] = 1.0;
-                solve_lower(&l, &mut col);
-                solve_upper_t(&l, &mut col);
-                for i in 0..d {
-                    p0[(i, j)] = col[i];
-                }
-            }
+        let chol_opt = if self.quadratic.is_quadratic() {
+            cholesky(&neg_h)
+        } else {
+            None
+        };
+        if let Some(l) = chol_opt {
+            // P0 = (-H)^{-1} via multi-RHS triangular solve (Par::Seq).
+            let mut p0 = Mat::identity(d, d);
+            solve_lower_triangular_in_place(l.as_ref(), p0.as_mut(), Par::Seq);
+            solve_upper_triangular_in_place(l.transpose(), p0.as_mut(), Par::Seq);
             let m0 = mat_vec(&p0, &self.quadratic.b);
             // log p0 = K - (x - m0)^T P0^{-1} (x - m0) / 2 ; log mass = K + log det(2 pi P0) / 2.
             let nh_m0 = mat_vec(&neg_h, &m0);
@@ -1134,11 +1230,9 @@ impl<B: PdeBoundary> CascadePdeSolver<B> {
         if !(0..d * d).all(|k| gtg[(k / d, k % d)].is_finite()) {
             return Ok(None);
         }
-        let evd = gtg
-            .self_adjoint_eigen(Side::Lower)
-            .map_err(|_| PdeError::Numerical("active-subspace eigendecomposition failed".into()))?;
-        let s = evd.S();
-        let u = evd.U();
+        let (s, u) = self_adjoint_evd_seq(&gtg).ok_or_else(|| {
+            PdeError::Numerical("active-subspace eigendecomposition failed".into())
+        })?;
         // Eigenvalues ascending: top is index d-1.
         let top = s[d - 1];
         if !(top > 0.0) || (d > 1 && s[d - 2] > 1e-12 * top) {
@@ -1387,11 +1481,19 @@ impl<B: PdeBoundary> CascadePdeSolver<B> {
             .ok_or_else(|| PdeError::InvalidSpec("cov must be positive definite".into()))?;
         let z = antithetic_nodes(d, 2 * self.spec.n_qmc, self.spec.seed ^ 0xB5B5);
         let m = z.len() / d;
+        // dz = Z * chol^T via BLAS-3 Par::Seq matmul (Z and dz are row-major m x d).
         let mut dz = vec![0.0; m * d];
-        for k in 0..m {
-            for i in 0..d {
-                dz[k * d + i] = (0..=i).map(|j| chol[(i, j)] * z[k * d + j]).sum();
-            }
+        if m > 0 && d > 0 {
+            let z_view = MatRef::from_row_major_slice(&z, m, d);
+            let dz_view = faer::MatMut::from_row_major_slice_mut(&mut dz, m, d);
+            faer::linalg::matmul::matmul(
+                dz_view,
+                Accum::Replace,
+                z_view,
+                chol.transpose(),
+                1.0,
+                Par::Seq,
+            );
         }
         // Control-variate features with exact zero mean under N(0, I): z_i and z_i z_j - delta_ij.
         let quad_pairs: Vec<(usize, usize)> = if d <= 12 {
@@ -1409,23 +1511,29 @@ impl<B: PdeBoundary> CascadePdeSolver<B> {
                 row[d + q] = zk[i] * zk[j] - if i == j { 1.0 } else { 0.0 };
             }
         }
-        // Centred Gram matrix of the features (least-squares projector, factored once).
+        // Centred Gram matrix G = F_c^T F_c via BLAS-3 Par::Seq matmul.
         let mean: Vec<f64> = (0..n_feat)
             .map(|q| (0..m).map(|k| feats[k * n_feat + q]).sum::<f64>() / m as f64)
             .collect();
-        let mut gram = Mat::zeros(n_feat, n_feat);
         for k in 0..m {
-            for a in 0..n_feat {
-                let fa = feats[k * n_feat + a] - mean[a];
-                for b in 0..=a {
-                    gram[(a, b)] += fa * (feats[k * n_feat + b] - mean[b]);
-                }
+            let row = &mut feats[k * n_feat..(k + 1) * n_feat];
+            for q in 0..n_feat {
+                row[q] -= mean[q];
             }
         }
+        let mut gram = Mat::zeros(n_feat, n_feat);
+        if m > 0 && n_feat > 0 {
+            let fc = MatRef::from_row_major_slice(&feats, m, n_feat);
+            faer::linalg::matmul::matmul(
+                gram.as_mut(),
+                Accum::Replace,
+                fc.transpose(),
+                fc,
+                1.0,
+                Par::Seq,
+            );
+        }
         for a in 0..n_feat {
-            for b in 0..a {
-                gram[(b, a)] = gram[(a, b)];
-            }
             gram[(a, a)] *= 1.0 + 1e-12;
         }
         let gram_chol = cholesky(&gram)
@@ -1435,14 +1543,14 @@ impl<B: PdeBoundary> CascadePdeSolver<B> {
         solve_lower(&gram_chol, &mut u);
         solve_upper_t(&gram_chol, &mut u);
         let inv_m = 1.0 / m as f64;
-        let mut cv_weights = Vec::with_capacity(m);
-        for k in 0..m {
-            let mut dot = 0.0;
-            for q in 0..n_feat {
-                dot += (feats[k * n_feat + q] - mean[q]) * u[q];
-            }
-            cv_weights.push(inv_m - dot);
+        let mut dots = vec![0.0; m];
+        if m > 0 && n_feat > 0 {
+            let fc = MatRef::from_row_major_slice(&feats, m, n_feat);
+            let u_view = MatRef::from_column_major_slice(&u, n_feat, 1);
+            let d_view = faer::MatMut::from_column_major_slice_mut(&mut dots, m, 1);
+            faer::linalg::matmul::matmul(d_view, Accum::Replace, fc, u_view, 1.0, Par::Seq);
         }
+        let cv_weights: Vec<f64> = dots.into_iter().map(|dot| inv_m - dot).collect();
         self.method = PdeMethod::QmcControlVariate;
         self.engine = Engine::Qmc {
             dz,
@@ -1561,7 +1669,8 @@ impl<B: PdeBoundary> CascadePdeSolver<B> {
                 if !cache.contains_key(&key) {
                     let (ea, c_t) = ou_propagator(a, sigma, tau);
                     let cov_t = {
-                        let t1 = matmul(&matmul(&ea, p0), &mat_t(&ea));
+                        let ep = matmul(&ea, p0);
+                        let t1 = matmul_bt(ep.as_ref(), ea.as_ref());
                         Mat::from_fn(d, d, |i, j| 0.5 * (t1[(i, j)] + t1[(j, i)]) + c_t[(i, j)])
                     };
                     let entry = cholesky(&cov_t).map(|l| {
@@ -1599,7 +1708,7 @@ impl<B: PdeBoundary> CascadePdeSolver<B> {
                 let key = tau.to_bits();
                 if !cache.contains_key(&key) {
                     let (ea, c_t) = ou_propagator(a, sigma, tau);
-                    let e_inv = ea.partial_piv_lu().solve(Mat::<f64>::identity(d, d));
+                    let e_inv = lu_solve_seq(&ea, &Mat::<f64>::identity(d, d));
                     let mut cj = c_t.clone();
                     let mut jitter =
                         1e-14 * (0..d).map(|i| c_t[(i, i)].abs()).fold(1e-300, f64::max);
@@ -1617,13 +1726,19 @@ impl<B: PdeBoundary> CascadePdeSolver<B> {
                     let Some(l) = l_opt else {
                         return f64::NAN;
                     };
+                    let e_inv_l = matmul(&e_inv, &l);
                     let mut shifts = vec![0.0; m * d];
-                    for k in 0..m {
-                        let lz: Vec<f64> = (0..d)
-                            .map(|i| (0..=i).map(|j| l[(i, j)] * z[k * d + j]).sum())
-                            .collect();
-                        let s = mat_vec(&e_inv, &lz);
-                        shifts[k * d..(k + 1) * d].copy_from_slice(&s);
+                    if m > 0 && d > 0 {
+                        let z_view = MatRef::from_row_major_slice(z, m, d);
+                        let s_view = faer::MatMut::from_row_major_slice_mut(&mut shifts, m, d);
+                        faer::linalg::matmul::matmul(
+                            s_view,
+                            Accum::Replace,
+                            z_view,
+                            e_inv_l.transpose(),
+                            1.0,
+                            Par::Seq,
+                        );
                     }
                     if cache.len() >= 256 {
                         cache.clear();
@@ -1873,11 +1988,10 @@ mod tests {
             let m = Mat::from_fn(d, d, |i, j| {
                 (if i == j { 1.0 } else { 0.0 }) + 2.0 * kappa * tau * h[(i, j)]
             });
-            let lu = m.partial_piv_lu();
             let xm = Mat::from_fn(d, 1, |i, _| x[i]);
             let bm = Mat::from_fn(d, 1, |i, _| b[i]);
-            let mix = lu.solve(&xm);
-            let mib = lu.solve(&bm);
+            let mix = lu_solve_seq(&m, &xm);
+            let mib = lu_solve_seq(&m, &bm);
             let l = cholesky(&m).unwrap();
             let logdet: f64 = (0..d).map(|i| 2.0 * l[(i, i)].ln()).sum();
             let hmix = mat_vec(&h, &(0..d).map(|i| mix[(i, 0)]).collect::<Vec<_>>());

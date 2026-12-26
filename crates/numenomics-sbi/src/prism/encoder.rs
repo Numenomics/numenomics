@@ -495,6 +495,7 @@ fn fit_cv_ridge_filtered(
         1.0,
         Par::Seq,
     );
+    numenomics_core::simd::vzeroupper();
 
     let n_folds = if n >= 25 { 5 } else { 2 };
     let mut best_lam_idx = vec![7_usize; q]; // default 1.0
@@ -535,6 +536,7 @@ fn fit_cv_ridge_filtered(
                 1.0,
                 Par::Seq,
             );
+            numenomics_core::simd::vzeroupper();
 
             let mut dx_tr = vec![0.0; p];
             let mut dt_tr = vec![0.0; q];
@@ -600,6 +602,7 @@ fn fit_cv_ridge_filtered(
                     1.0,
                     Par::Seq,
                 );
+                numenomics_core::simd::vzeroupper();
                 let dt_tr = &fold_dt_tr[f];
                 for i in 0..nf {
                     let tr_row = &t_centered[(start + i) * q..(start + i + 1) * q];
@@ -637,6 +640,7 @@ fn fit_cv_ridge_filtered(
                     1.0,
                     Par::Seq,
                 );
+                numenomics_core::simd::vzeroupper();
                 let dt_tr = &fold_dt_tr[f];
                 for i in 0..nf {
                     let dst = &mut oof_full[(start + i) * q..(start + i + 1) * q];

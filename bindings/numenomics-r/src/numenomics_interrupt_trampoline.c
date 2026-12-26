@@ -32,6 +32,7 @@
 #include <R.h>
 #include <Rinternals.h>
 #include <R_ext/Utils.h>
+#include <limits.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
@@ -228,6 +229,190 @@ int numenomics_r_eval_protected(
         *err_written = 0;
     }
 
+    return status;
+}
+
+/* Callback payload for batched protected evaluation through R_ToplevelExec + R_tryCatchError. */
+typedef struct {
+    SEXP fn;                /* Rooted R closure: function(thetas_mat) -> numeric vector or (1+dim) x n_rows matrix */
+    const double *thetas;   /* Read-only row-major [n_rows, dim] input buffer (= column-major dim x n_rows in R) */
+    size_t n_rows;          /* Batch size B */
+    size_t dim;             /* Parameter dimension D */
+    double *out_lps;        /* Output log-density buffer of length n_rows */
+    double *out_grads;      /* Optional row-major [n_rows, dim] gradient buffer (NULL for log_density only) */
+    int completed;          /* Set to 1 iff R evaluation returned normally */
+    int had_error;          /* Set to 1 iff R_tryCatchError caught an R error condition */
+    char err_msg[512];      /* Captured diagnostic message */
+} NumenomicsRBatchEvalPayload;
+
+static SEXP eval_batch_call_body(void *data) {
+    NumenomicsRBatchEvalPayload *p = (NumenomicsRBatchEvalPayload *)data;
+
+    /* Cooperative interrupt check before invoking user R code. */
+    R_CheckUserInterrupt();
+
+    /*
+     * Allocate a dim x n_rows column-major R matrix.
+     * Column b holds theta_b[0..dim], matching Rust's row-major [n_rows, dim]
+     * layout identically with a single memcpy and zero transpose.
+     */
+    SEXP theta_mat = PROTECT(Rf_allocMatrix(REALSXP, (int)p->dim, (int)p->n_rows));
+    if (p->dim > 0) {
+        memcpy(REAL(theta_mat), p->thetas, p->n_rows * p->dim * sizeof(double));
+    }
+
+    SEXP call = PROTECT(Rf_lang2(p->fn, theta_mat));
+    SEXP res = PROTECT(Rf_eval(call, R_GlobalEnv));
+
+    if (p->out_grads == NULL) {
+        if (!Rf_isReal(res) || (size_t)Rf_xlength(res) != p->n_rows) {
+            UNPROTECT(3);
+            Rf_error("numenomics R batch log_density callback must return numeric(n_rows)");
+        }
+        memcpy(p->out_lps, REAL(res), p->n_rows * sizeof(double));
+    } else {
+        /* Expected: numeric matrix of shape (1 + dim) x n_rows; column b is c(lp_b, grad_b...). */
+        if (!Rf_isReal(res) ||
+            !Rf_isMatrix(res) ||
+            (size_t)Rf_nrows(res) != 1 + p->dim ||
+            (size_t)Rf_ncols(res) != p->n_rows) {
+            UNPROTECT(3);
+            Rf_error("numenomics R batch log_density_grad callback must return a (1 + dim) x n_rows numeric matrix");
+        }
+        const double *vals = REAL(res);
+        const size_t stride = 1 + p->dim;
+        for (size_t b = 0; b < p->n_rows; ++b) {
+            const double *col = vals + b * stride;
+            p->out_lps[b] = col[0];
+            if (p->dim > 0) {
+                memcpy(p->out_grads + b * p->dim, col + 1, p->dim * sizeof(double));
+            }
+        }
+    }
+
+    p->completed = 1;
+    UNPROTECT(3);
+    return R_NilValue;
+}
+
+static SEXP eval_batch_error_handler(SEXP cond, void *data) {
+    NumenomicsRBatchEvalPayload *p = (NumenomicsRBatchEvalPayload *)data;
+    p->had_error = 1;
+
+    SEXP msg_call = PROTECT(Rf_lang2(Rf_install("conditionMessage"), cond));
+    SEXP msg_sexp = PROTECT(Rf_eval(msg_call, R_BaseEnv));
+    if (Rf_isString(msg_sexp) && Rf_xlength(msg_sexp) >= 1) {
+        copy_cstr_bounded(p->err_msg, sizeof(p->err_msg), CHAR(STRING_ELT(msg_sexp, 0)));
+    } else {
+        copy_cstr_bounded(p->err_msg, sizeof(p->err_msg), "R error condition caught at C batch trampoline");
+    }
+    UNPROTECT(2);
+    return R_NilValue;
+}
+
+static void eval_r_batch_callback_inner(void *data) {
+    (void)R_tryCatchError(eval_batch_call_body, data, eval_batch_error_handler, data);
+}
+
+static void write_err_msg(
+    const char *msg,
+    uint8_t *err_buf,
+    size_t err_buf_len,
+    size_t *err_written
+) {
+    if (err_buf != NULL && err_buf_len > 0) {
+        size_t len = strlen(msg);
+        if (len > err_buf_len) {
+            len = err_buf_len;
+        }
+        memcpy(err_buf, msg, len);
+        if (err_written != NULL) {
+            *err_written = len;
+        }
+    } else if (err_written != NULL) {
+        *err_written = 0;
+    }
+}
+
+/*
+ * Batched protected entry point callable from Rust (`extern "C"`).
+ *
+ * Evaluates `n_rows` parameter vectors packed row-major as `[n_rows, dim]` in a
+ * single `R_ToplevelExec` + `R_tryCatchError` invocation, passing a `dim x n_rows`
+ * numeric matrix to `fn` with zero transpose.
+ *
+ * Preserves the exact zero-`longjmp`-across-Rust contract of `numenomics_r_eval_protected`.
+ */
+int numenomics_r_eval_batch_protected(
+    SEXP fn,
+    const double *thetas,
+    size_t n_rows,
+    size_t dim,
+    double *out_lps,
+    double *out_grads,
+    uint8_t *err_buf,
+    size_t err_buf_len,
+    size_t *err_written
+) {
+    if (n_rows == 0) {
+        if (err_written != NULL) {
+            *err_written = 0;
+        }
+        return NUMENOMICS_R_EVAL_OK;
+    }
+
+    if (out_lps == NULL || (dim > 0 && thetas == NULL)) {
+        const char *msg = "numenomics_r_eval_batch_protected: null buffer pointer for non-empty batch";
+        write_err_msg(msg, err_buf, err_buf_len, err_written);
+        return NUMENOMICS_R_EVAL_ERROR;
+    }
+
+    if (dim > (size_t)INT_MAX - 1 ||
+        n_rows > (size_t)INT_MAX ||
+        (dim > 0 && n_rows > SIZE_MAX / dim) ||
+        (n_rows > SIZE_MAX / (1 + dim))) {
+        const char *msg = "numenomics_r_eval_batch_protected: batch dimensions overflow R matrix bounds";
+        write_err_msg(msg, err_buf, err_buf_len, err_written);
+        return NUMENOMICS_R_EVAL_ERROR;
+    }
+
+    NumenomicsRBatchEvalPayload payload;
+    memset(&payload, 0, sizeof(payload));
+    payload.fn = fn;
+    payload.thetas = thetas;
+    payload.n_rows = n_rows;
+    payload.dim = dim;
+    payload.out_lps = out_lps;
+    payload.out_grads = out_grads;
+
+    Rboolean ok = R_ToplevelExec(eval_r_batch_callback_inner, &payload);
+    if (ok && payload.completed && !payload.had_error) {
+        if (err_written != NULL) {
+            *err_written = 0;
+        }
+        return NUMENOMICS_R_EVAL_OK;
+    }
+
+    int status;
+    const char *msg;
+    if (payload.had_error) {
+        status = NUMENOMICS_R_EVAL_ERROR;
+        msg = payload.err_msg[0] != '\0'
+            ? payload.err_msg
+            : "R error condition caught safely at C batch trampoline";
+        g_numenomics_r_pending_error = 1;
+        copy_cstr_bounded(
+            g_numenomics_r_pending_error_msg,
+            sizeof(g_numenomics_r_pending_error_msg),
+            msg
+        );
+    } else {
+        status = NUMENOMICS_R_EVAL_INTERRUPTED;
+        msg = "R user interrupt (SIGINT) caught safely at C batch trampoline";
+        g_numenomics_r_pending_interrupt = 1;
+    }
+
+    write_err_msg(msg, err_buf, err_buf_len, err_written);
     return status;
 }
 

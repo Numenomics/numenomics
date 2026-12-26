@@ -26,20 +26,45 @@ pub(crate) fn madd<const FMA: bool>(a: f64, b: f64, c: f64) -> f64 {
     if FMA { a.mul_add(b, c) } else { a * b + c }
 }
 
+/// Taylor coefficients `1 / (k + 2)!` for `exp(r) - 1 = r + r^2 * P(r)` on `|r| <= ln(2)/2`.
+const EXP_C0: f64 = 0.5;
+const EXP_C1: f64 = 1.666_666_666_666_666_6e-1;
+const EXP_C2: f64 = 4.166_666_666_666_666_4e-2;
+const EXP_C3: f64 = 8.333_333_333_333_333e-3;
+const EXP_C4: f64 = 1.388_888_888_888_889e-3;
+const EXP_C5: f64 = 1.984_126_984_126_984e-4;
+const EXP_C6: f64 = 2.480_158_730_158_73e-5;
+const EXP_C7: f64 = 2.755_731_922_398_589_3e-6;
+const EXP_C8: f64 = 2.755_731_922_398_589e-7;
+const EXP_C9: f64 = 2.505_210_838_544_172e-8;
+const EXP_C10: f64 = 2.087_675_698_786_81e-9;
+const EXP_C11: f64 = 1.605_904_383_682_161_3e-10;
+
+/// Division-free `exp(x)` using a degree-13 Estrin Taylor polynomial on `|r| <= ln(2)/2`
+/// (`|r|^14 / 14! < 4.2e-18`, < 1 ULP accuracy).
 #[inline(always)]
-fn exp_one<const FMA: bool>(x: f64) -> f64 {
+pub(crate) fn exp_one<const FMA: bool>(x: f64) -> f64 {
     let shifted = madd::<FMA>(x, core::f64::consts::LOG2_E, ROUND_MAGIC);
     let k = shifted - ROUND_MAGIC;
     let hi = madd::<FMA>(-k, LN2_HI, x);
     let lo = k * LN2_LO;
     let r = hi - lo;
-    let t = r * r;
-    let mut p = madd::<FMA>(t, 4.138_136_797_057_238_5e-8, -1.653_390_220_546_525_2e-6);
-    p = madd::<FMA>(t, p, 6.613_756_321_437_934e-5);
-    p = madd::<FMA>(t, p, -2.777_777_777_701_559_3e-3);
-    p = madd::<FMA>(t, p, 1.666_666_666_666_660_2e-1);
-    let c = r - t * p;
-    let y = 1.0 - ((lo - (r * c) / (2.0 - c)) - hi);
+    let r2 = r * r;
+    let r4 = r2 * r2;
+    let r8 = r4 * r4;
+    let p01 = madd::<FMA>(r, EXP_C1, EXP_C0);
+    let p23 = madd::<FMA>(r, EXP_C3, EXP_C2);
+    let p45 = madd::<FMA>(r, EXP_C5, EXP_C4);
+    let p67 = madd::<FMA>(r, EXP_C7, EXP_C6);
+    let p89 = madd::<FMA>(r, EXP_C9, EXP_C8);
+    let pab = madd::<FMA>(r, EXP_C11, EXP_C10);
+    let p03 = madd::<FMA>(r2, p23, p01);
+    let p47 = madd::<FMA>(r2, p67, p45);
+    let p8b = madd::<FMA>(r2, pab, p89);
+    let p07 = madd::<FMA>(r4, p47, p03);
+    let p = madd::<FMA>(r8, p8b, p07);
+    let q = madd::<FMA>(r2, p, -lo);
+    let y = 1.0 + (hi + q);
     // Scale by `2^(k - 1) * 2`, so `k = 1024` does not overflow the exponent field.
     let half_scale = f64::from_bits(shifted.to_bits().wrapping_add(1022) << 52);
     let scaled = y * half_scale * 2.0;
@@ -55,6 +80,326 @@ fn ln_1p_unit<const FMA: bool>(e: f64) -> f64 {
     let f = if upper { 0.5 * (e - 1.0) } else { e };
     let k = if upper { 1.0 } else { 0.0 };
     ln_reduced::<FMA>(k, f)
+}
+
+/// `0.5 * ln(2 pi)`.
+const HALF_LN_2PI: f64 = 0.918_938_533_204_672_8;
+
+/// `ln(1 - t)` for `t` in `[0, 0.5]`, exact down to subnormals without cancellation.
+#[inline(always)]
+fn ln_1m_half<const FMA: bool>(t: f64) -> f64 {
+    let lower = t > (1.0 - core::f64::consts::FRAC_1_SQRT_2);
+    let f = if lower { 1.0 - 2.0 * t } else { -t };
+    let k = if lower { -1.0 } else { 0.0 };
+    ln_reduced::<FMA>(k, f)
+}
+
+/// Minimax degree-8/8 rational for `erfcx(z) = exp(z^2) * erfc(z)` on `z in [0, 4]`
+/// (all positive coefficients, zero cancellation, max relative error `< 8e-16`).
+const ERFCX_A_P: [f64; 9] = [
+    1.0,
+    1.644_894_167_916_815_6,
+    1.357_243_524_582_673_5,
+    6.905_315_841_111_569e-1,
+    2.305_832_607_952_547e-1,
+    5.022_352_302_755_958_6e-2,
+    6.613_662_711_074_36e-3,
+    4.091_407_375_353_481e-4,
+    2.220_413_458_147_403e-11,
+];
+const ERFCX_A_Q: [f64; 9] = [
+    1.0,
+    2.773_273_335_012_319_8,
+    3.486_547_380_473_169_7,
+    2.603_658_456_353_852,
+    1.268_152_411_559_876_8,
+    4.145_512_235_991_845e-1,
+    8.938_219_950_729_796e-2,
+    1.172_236_469_297_103_9e-2,
+    7.251_850_400_003_839e-4,
+];
+
+/// Minimax degree-5/5 rational for `z * erfcx(z)` in `s = 1 / z^2` on `z in [4, +inf)`
+/// (all positive coefficients, max relative error `< 3e-16`).
+const ERFCX_B_P: [f64; 6] = [
+    5.641_895_835_477_563e-1,
+    1.233_570_565_336_460_2e1,
+    8.597_049_790_628_853e1,
+    2.210_575_617_120_144_3e2,
+    1.780_687_045_242_591_2e2,
+    2.023_146_812_434_916_7e1,
+];
+const ERFCX_B_Q: [f64; 6] = [
+    1.0,
+    2.236_446_898_894_303e1,
+    1.628_109_745_727_461_5e2,
+    4.583_214_620_679_570_4e2,
+    4.580_419_416_299_085e2,
+    1.091_740_840_856_488_7e2,
+];
+
+/// Minimax degree-7 polynomial for `erf(x) / x` in `u = x^2` on `|x| <= 0.5`
+/// (max relative error `< 9e-16`).
+#[allow(clippy::approx_constant, clippy::excessive_precision)]
+const ERF_SMALL_P: [f64; 8] = [
+    1.128_379_167_095_511_9,
+    -3.761_263_890_314_82e-1,
+    1.128_379_166_796_547_2e-1,
+    -2.686_616_968_658_499_6e-2,
+    5.223_962_513_571_6e-3,
+    -8.547_030_530_247_074e-4,
+    1.199_346_130_185_030_9e-4,
+    -1.337_269_158_222_213_9e-5,
+];
+
+/// Scaled complementary error function `erfcx(z) = exp(z^2) * erfc(z)` for `z >= 0`.
+#[inline(always)]
+fn erfcx_nonneg<const FMA: bool>(z: f64) -> f64 {
+    if z < 4.0 {
+        let z2 = z * z;
+        let z4 = z2 * z2;
+        let z8 = z4 * z4;
+        let p01 = madd::<FMA>(z, ERFCX_A_P[1], ERFCX_A_P[0]);
+        let p23 = madd::<FMA>(z, ERFCX_A_P[3], ERFCX_A_P[2]);
+        let p45 = madd::<FMA>(z, ERFCX_A_P[5], ERFCX_A_P[4]);
+        let p67 = madd::<FMA>(z, ERFCX_A_P[7], ERFCX_A_P[6]);
+        let p03 = madd::<FMA>(z2, p23, p01);
+        let p47 = madd::<FMA>(z2, p67, p45);
+        let p = madd::<FMA>(z8, ERFCX_A_P[8], madd::<FMA>(z4, p47, p03));
+
+        let q01 = madd::<FMA>(z, ERFCX_A_Q[1], ERFCX_A_Q[0]);
+        let q23 = madd::<FMA>(z, ERFCX_A_Q[3], ERFCX_A_Q[2]);
+        let q45 = madd::<FMA>(z, ERFCX_A_Q[5], ERFCX_A_Q[4]);
+        let q67 = madd::<FMA>(z, ERFCX_A_Q[7], ERFCX_A_Q[6]);
+        let q03 = madd::<FMA>(z2, q23, q01);
+        let q47 = madd::<FMA>(z2, q67, q45);
+        let q = madd::<FMA>(z8, ERFCX_A_Q[8], madd::<FMA>(z4, q47, q03));
+        p / q
+    } else {
+        let inv_z = 1.0 / z;
+        let s = inv_z * inv_z;
+        let s2 = s * s;
+        let s4 = s2 * s2;
+        let p01 = madd::<FMA>(s, ERFCX_B_P[1], ERFCX_B_P[0]);
+        let p23 = madd::<FMA>(s, ERFCX_B_P[3], ERFCX_B_P[2]);
+        let p45 = madd::<FMA>(s, ERFCX_B_P[5], ERFCX_B_P[4]);
+        let p = madd::<FMA>(s4, p45, madd::<FMA>(s2, p23, p01));
+
+        let q01 = madd::<FMA>(s, ERFCX_B_Q[1], ERFCX_B_Q[0]);
+        let q23 = madd::<FMA>(s, ERFCX_B_Q[3], ERFCX_B_Q[2]);
+        let q45 = madd::<FMA>(s, ERFCX_B_Q[5], ERFCX_B_Q[4]);
+        let q = madd::<FMA>(s4, q45, madd::<FMA>(s2, q23, q01));
+        inv_z * (p / q)
+    }
+}
+
+/// `erfc(z) = exp(-z^2) * erfcx(z)` for `z >= 0`, accurate down into the subnormal tail
+/// (`26.6 < z < 27.3`) using exact squared-argument splitting and half-exponential factoring.
+#[inline(always)]
+fn erfc_nonneg<const FMA: bool>(z: f64) -> f64 {
+    if z > 28.0 {
+        return 0.0;
+    }
+    let e = erfcx_nonneg::<FMA>(z);
+    let (half_exp, corr) = if FMA {
+        let z2_hi = z * z;
+        let z2_lo = z.mul_add(z, -z2_hi);
+        (exp_one::<true>(-0.5 * z2_hi), 1.0 - z2_lo)
+    } else {
+        let z_hi = f64::from_bits(z.to_bits() & !0x07FF_FFFF);
+        let del = (z - z_hi) * (z + z_hi);
+        (
+            exp_one::<false>(-0.5 * (z_hi * z_hi)),
+            exp_one::<false>(-del),
+        )
+    };
+    (half_exp * e * corr) * half_exp
+}
+
+/// Complementary error function `erfc(x)` accurate to `< 1e-14` relative error across `(-inf, +inf)`.
+#[inline(always)]
+pub(crate) fn erfc_one<const FMA: bool>(x: f64) -> f64 {
+    if x.is_nan() {
+        return f64::NAN;
+    }
+    let r = erfc_nonneg::<FMA>(x.abs());
+    if x < 0.0 { 2.0 - r } else { r }
+}
+
+/// Error function `erf(x)` accurate to `< 1e-14` relative error across `(-inf, +inf)`.
+#[inline(always)]
+pub(crate) fn erf_one<const FMA: bool>(x: f64) -> f64 {
+    if x.is_nan() {
+        return f64::NAN;
+    }
+    let ax = x.abs();
+    let mag = if ax < 0.5 {
+        let u = ax * ax;
+        let u2 = u * u;
+        let u4 = u2 * u2;
+        let p01 = madd::<FMA>(u, ERF_SMALL_P[1], ERF_SMALL_P[0]);
+        let p23 = madd::<FMA>(u, ERF_SMALL_P[3], ERF_SMALL_P[2]);
+        let p45 = madd::<FMA>(u, ERF_SMALL_P[5], ERF_SMALL_P[4]);
+        let p67 = madd::<FMA>(u, ERF_SMALL_P[7], ERF_SMALL_P[6]);
+        let p03 = madd::<FMA>(u2, p23, p01);
+        let p47 = madd::<FMA>(u2, p67, p45);
+        ax * madd::<FMA>(u4, p47, p03)
+    } else {
+        1.0 - erfc_nonneg::<FMA>(ax)
+    };
+    mag.copysign(x)
+}
+
+/// Log standard normal CDF `ln Phi(x)` accurate to `< 1e-14` relative error across the full domain,
+/// including deep negative tails (`x <= -40`, `x = -1e100`) where `erfc` underflows.
+#[inline(always)]
+pub(crate) fn normal_lcdf_one<const FMA: bool>(x: f64) -> f64 {
+    if x.is_nan() {
+        return f64::NAN;
+    }
+    let z = x.abs() * core::f64::consts::FRAC_1_SQRT_2;
+    if x >= 0.0 {
+        ln_1m_half::<FMA>(0.5 * erfc_nonneg::<FMA>(z))
+    } else {
+        let e = erfcx_nonneg::<FMA>(z);
+        (-core::f64::consts::LN_2 + ln_one::<FMA>(e)) + (-0.5 * x) * x
+    }
+}
+
+#[inline(always)]
+fn erfc_loop<const FMA: bool>(x: &[f64], out: &mut [f64]) {
+    for (o, &xi) in out.iter_mut().zip(x) {
+        *o = erfc_one::<FMA>(xi);
+    }
+}
+
+#[inline(always)]
+fn erf_loop<const FMA: bool>(x: &[f64], out: &mut [f64]) {
+    for (o, &xi) in out.iter_mut().zip(x) {
+        *o = erf_one::<FMA>(xi);
+    }
+}
+
+#[inline(always)]
+fn normal_lcdf_loop<const FMA: bool>(x: &[f64], out: &mut [f64]) {
+    for (o, &xi) in out.iter_mut().zip(x) {
+        *o = normal_lcdf_one::<FMA>(xi);
+    }
+}
+
+#[inline(always)]
+fn normal_lccdf_loop<const FMA: bool>(x: &[f64], out: &mut [f64]) {
+    for (o, &xi) in out.iter_mut().zip(x) {
+        *o = normal_lcdf_one::<FMA>(-xi);
+    }
+}
+
+/// `d/dx ln Phi(x) = phi(x) / Phi(x)` given `vi = ln Phi(x)`.
+#[inline(always)]
+fn add_normal_lcdf_grad_loop<const FMA: bool>(dst: &mut [f64], g: &[f64], x: &[f64], out: &[f64]) {
+    for (((d, &gi), &xi), &vi) in dst.iter_mut().zip(g).zip(x).zip(out) {
+        if gi != 0.0 {
+            let r = if xi < -1e4 {
+                -xi - 1.0 / xi
+            } else {
+                let arg = madd::<FMA>(-0.5 * xi, xi, -HALF_LN_2PI - vi);
+                exp_one::<FMA>(arg)
+            };
+            *d = madd::<FMA>(gi, r, *d);
+        }
+    }
+}
+
+/// `d/dx ln(1 - Phi(x)) = -phi(x) / (1 - Phi(x))` given `vi = ln(1 - Phi(x))`.
+#[inline(always)]
+fn add_normal_lccdf_grad_loop<const FMA: bool>(dst: &mut [f64], g: &[f64], x: &[f64], out: &[f64]) {
+    for (((d, &gi), &xi), &vi) in dst.iter_mut().zip(g).zip(x).zip(out) {
+        if gi != 0.0 {
+            let r = if xi > 1e4 {
+                xi + 1.0 / xi
+            } else {
+                let arg = madd::<FMA>(-0.5 * xi, xi, -HALF_LN_2PI - vi);
+                exp_one::<FMA>(arg)
+            };
+            *d = madd::<FMA>(-gi, r, *d);
+        }
+    }
+}
+
+#[inline(always)]
+fn add_erf_grad_loop<const FMA: bool>(dst: &mut [f64], g: &[f64], x: &[f64]) {
+    for ((d, &gi), &xi) in dst.iter_mut().zip(g).zip(x) {
+        if gi != 0.0 {
+            let deriv = core::f64::consts::FRAC_2_SQRT_PI * exp_one::<FMA>(-(xi * xi));
+            *d = madd::<FMA>(gi, deriv, *d);
+        }
+    }
+}
+
+#[inline(always)]
+fn add_abs_grad_loop<const FMA: bool>(dst: &mut [f64], g: &[f64], x: &[f64]) {
+    for ((d, &gi), &xi) in dst.iter_mut().zip(g).zip(x) {
+        let sign = if xi > 0.0 {
+            1.0
+        } else if xi < 0.0 {
+            -1.0
+        } else {
+            0.0
+        };
+        *d = madd::<FMA>(gi, sign, *d);
+    }
+}
+
+#[inline(always)]
+fn hypot_one<const FMA: bool>(a: f64, b: f64) -> f64 {
+    let m = a.abs().max(b.abs());
+    if m == 0.0 || (1e-150..=1e150).contains(&m) {
+        madd::<FMA>(a, a, b * b).sqrt()
+    } else {
+        a.hypot(b)
+    }
+}
+
+#[inline(always)]
+fn hypot_loop<const FMA: bool>(a: &[f64], b: &[f64], out: &mut [f64]) {
+    for ((o, &ai), &bi) in out.iter_mut().zip(a).zip(b) {
+        *o = hypot_one::<FMA>(ai, bi);
+    }
+}
+
+#[inline(always)]
+fn hypot_grad_loop<const FMA: bool>(
+    a: &[f64],
+    b: &[f64],
+    out: &[f64],
+    g: &[f64],
+    ga: &mut [f64],
+    gb: &mut [f64],
+) {
+    for (((((&ai, &bi), &oi), &gi), da), db) in a.iter().zip(b).zip(out).zip(g).zip(ga).zip(gb) {
+        if gi == 0.0 {
+            continue;
+        }
+        if oi > 1e-150 && oi < 1e150 {
+            let s = gi / oi;
+            *da = madd::<FMA>(s, ai, *da);
+            *db = madd::<FMA>(s, bi, *db);
+        } else {
+            let m = ai.abs().max(bi.abs());
+            if m == 0.0 {
+                continue;
+            }
+            if m.is_finite() {
+                let (sa, sb) = (ai / m, bi / m);
+                let sh = sa.hypot(sb);
+                *da = madd::<FMA>(gi, sa / sh, *da);
+                *db = madd::<FMA>(gi, sb / sh, *db);
+            } else {
+                *da += f64::NAN;
+                *db += f64::NAN;
+            }
+        }
+    }
 }
 
 /// `ln(2^k (1 + f))` for an integer `k` and `1 + f` in `[sqrt(1/2), sqrt(2)]`.
@@ -73,7 +418,7 @@ fn ln_reduced<const FMA: bool>(k: f64, f: f64) -> f64 {
 }
 
 #[inline(always)]
-fn ln_one<const FMA: bool>(x: f64) -> f64 {
+pub(crate) fn ln_one<const FMA: bool>(x: f64) -> f64 {
     const TWO_54: f64 = 18_014_398_509_481_984.0;
     let subnormal = x < f64::MIN_POSITIVE;
     let y = if subnormal { x * TWO_54 } else { x };
@@ -100,33 +445,65 @@ fn ln_loop<const FMA: bool>(x: &[f64], out: &mut [f64]) {
 }
 
 #[inline(always)]
-fn exp_loop<const FMA: bool>(x: &[f64], out: &mut [f64]) {
+pub(crate) fn exp_loop<const FMA: bool>(x: &[f64], out: &mut [f64]) {
     for (o, &xi) in out.iter_mut().zip(x) {
         *o = exp_one::<FMA>(xi);
     }
 }
 
-/// Branch-free `tanh(x)`: `[7/6]` Padé on `|x| < 0.25` (eliminates cancellation near zero)
-/// and `(1 - exp(-2|x|)) / (1 + exp(-2|x|))` otherwise, sharing one division.
+/// Saturation threshold where `tanh(x)` rounds to `1.0` in `f64` (`e^{-40} < 2^{-57}`).
+const TANH_SAT: f64 = 20.0;
+
+/// Single-path branch-free `tanh(x)` via `expm1(-2|x|)`:
+///
+/// With `y = -2 * min(|x|, 20) = k ln 2 + r` (`|r| <= ln(2)/2`), `s = 2^k`, and
+/// `f = exp(r) - 1 = r + r^2 * P(r)` (degree-13 Taylor polynomial evaluated by Estrin's scheme),
+/// `tanh(|x|) = ((1 - s) - s * f) / ((1 + s) + s * f)` uses a single division and has zero
+/// cancellation as `x -> 0` (exact down to subnormals), saturates to `±1.0` for `|x| >= 20`
+/// (including `±inf`), and propagates `NaN`.
 #[inline(always)]
 fn tanh_one<const FMA: bool>(x: f64) -> f64 {
+    const C0: f64 = 0.5;
+    const C1: f64 = 1.666_666_666_666_666_6e-1;
+    const C2: f64 = 4.166_666_666_666_666_4e-2;
+    const C3: f64 = 8.333_333_333_333_333e-3;
+    const C4: f64 = 1.388_888_888_888_889e-3;
+    const C5: f64 = 1.984_126_984_126_984e-4;
+    const C6: f64 = 2.480_158_730_158_73e-5;
+    const C7: f64 = 2.755_731_922_398_589_3e-6;
+    const C8: f64 = 2.755_731_922_398_589e-7;
+    const C9: f64 = 2.505_210_838_544_172e-8;
+    const C10: f64 = 2.087_675_698_786_81e-9;
+    const C11: f64 = 1.605_904_383_682_161_3e-10;
+
     let a = x.abs();
-    let t = a * a;
-    let p_num = madd::<FMA>(t, madd::<FMA>(t, t + 378.0, 17_325.0), 135_135.0);
-    let num_small = a * p_num;
-    let den_small = madd::<FMA>(
-        t,
-        madd::<FMA>(t, madd::<FMA>(t, 28.0, 3_150.0), 62_370.0),
-        135_135.0,
-    );
-    // `exp_one` flushes inputs `< -708` (including `-inf`) to `0.0`, so `a >= 20` saturates to
-    // `1.0` without overflow, and `NaN` propagates cleanly.
-    let e = exp_one::<FMA>(-2.0 * a);
-    let num_large = 1.0 - e;
-    let den_large = 1.0 + e;
-    let small = a < 0.25;
-    let num = if small { num_small } else { num_large };
-    let den = if small { den_small } else { den_large };
+    let a = if a > TANH_SAT { TANH_SAT } else { a };
+    let y = -2.0 * a;
+    let shifted = madd::<FMA>(y, core::f64::consts::LOG2_E, ROUND_MAGIC);
+    let k = shifted - ROUND_MAGIC;
+    let hi = madd::<FMA>(-k, LN2_HI, y);
+    let lo = k * LN2_LO;
+    let r = hi - lo;
+    let r2 = r * r;
+    let r4 = r2 * r2;
+    let r8 = r4 * r4;
+    let p01 = madd::<FMA>(r, C1, C0);
+    let p23 = madd::<FMA>(r, C3, C2);
+    let p45 = madd::<FMA>(r, C5, C4);
+    let p67 = madd::<FMA>(r, C7, C6);
+    let p89 = madd::<FMA>(r, C9, C8);
+    let pab = madd::<FMA>(r, C11, C10);
+    let p03 = madd::<FMA>(r2, p23, p01);
+    let p47 = madd::<FMA>(r2, p67, p45);
+    let p8b = madd::<FMA>(r2, pab, p89);
+    let p07 = madd::<FMA>(r4, p47, p03);
+    let p = madd::<FMA>(r8, p8b, p07);
+    let f = madd::<FMA>(r2, p, r);
+    // `k in [-58, 0]`, so `k + 1023 in [965, 1023]` is always a normal power of two.
+    let s = f64::from_bits(shifted.to_bits().wrapping_add(1023) << 52);
+    let sf = s * f;
+    let num = (1.0 - s) - sf;
+    let den = (1.0 + s) + sf;
     (num / den).copysign(x)
 }
 
@@ -142,6 +519,53 @@ fn add_tanh_grad_loop<const FMA: bool>(dst: &mut [f64], g: &[f64], out: &[f64]) 
     for ((d, &gi), &ti) in dst.iter_mut().zip(g).zip(out) {
         let deriv = madd::<FMA>(-ti, ti, 1.0);
         *d = madd::<FMA>(gi, deriv, *d);
+    }
+}
+
+#[inline(always)]
+fn add_square_grad_loop<const FMA: bool>(dst: &mut [f64], g: &[f64], x: &[f64]) {
+    for ((d, &gi), &xi) in dst.iter_mut().zip(g).zip(x) {
+        *d = madd::<FMA>(gi, xi + xi, *d);
+    }
+}
+
+#[inline(always)]
+fn add_ln_grad_loop<const FMA: bool>(dst: &mut [f64], g: &[f64], x: &[f64]) {
+    for ((d, &gi), &xi) in dst.iter_mut().zip(g).zip(x) {
+        let term = if gi == 0.0 { 0.0 } else { gi / xi };
+        *d += term;
+    }
+}
+
+#[inline(always)]
+fn add_recip_grad_loop<const FMA: bool>(dst: &mut [f64], g: &[f64], out: &[f64]) {
+    for ((d, &gi), &vi) in dst.iter_mut().zip(g).zip(out) {
+        let sq = vi * vi;
+        let term = if gi == 0.0 { 0.0 } else { -(gi * sq) };
+        *d += term;
+    }
+}
+
+#[inline(always)]
+fn add_sqrt_grad_loop<const FMA: bool>(dst: &mut [f64], g: &[f64], out: &[f64]) {
+    for ((d, &gi), &vi) in dst.iter_mut().zip(g).zip(out) {
+        let term = if gi == 0.0 || vi == 0.0 {
+            0.0
+        } else {
+            (0.5 * gi) / vi
+        };
+        *d += term;
+    }
+}
+
+#[inline(always)]
+fn sigmoid_loop<const FMA: bool>(x: &[f64], out: &mut [f64], deriv: &mut [f64]) {
+    for ((o, d), &xi) in out.iter_mut().zip(deriv).zip(x) {
+        let e = exp_one::<FMA>(-xi.abs());
+        let inv = 1.0 / (1.0 + e);
+        let e_inv = e * inv;
+        *o = if xi > 0.0 { inv } else { e_inv };
+        *d = e_inv * inv;
     }
 }
 
@@ -213,22 +637,1554 @@ macro_rules! dispatch {
     };
 }
 
-dispatch!(
-    /// `out[i] = exp(x[i])`.
-    exp, exp_loop, (x: &[f64], out: &mut [f64])
-);
-dispatch!(
-    /// `out[i] = tanh(x[i])`.
-    tanh, tanh_loop, (x: &[f64], out: &mut [f64])
-);
+/// `out[i] = exp(x[i])` using a division-free Estrin polynomial (2×4 unrolled AVX2+FMA on `x86_64`).
+///
+/// # Panics
+/// Panics if the slices differ in length.
+pub fn exp(x: &[f64], out: &mut [f64]) {
+    assert_eq!(x.len(), out.len());
+    #[cfg(all(
+        target_arch = "x86_64",
+        any(not(miri), all(target_feature = "avx2", target_feature = "fma"))
+    ))]
+    if x.len() >= 8
+        && (cfg!(all(target_feature = "avx2", target_feature = "fma"))
+            || std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma"))
+    {
+        // SAFETY: Runtime or compile-time check confirmed AVX2 + FMA; `x` and `out` have equal length.
+        unsafe { exp_avx2(x.as_ptr(), out.as_mut_ptr(), x.len()) };
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        #[target_feature(enable = "avx2,fma")]
+        fn wide(x: &[f64], out: &mut [f64]) {
+            exp_loop::<true>(x, out);
+        }
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+            // SAFETY: AVX2 and FMA were just detected on this CPU.
+            unsafe { wide(x, out) };
+            return;
+        }
+    }
+    exp_loop::<false>(x, out);
+}
+
+/// 2×4 unrolled division-free AVX2+FMA `exp` (degree-13 Estrin polynomial, zero `vdivpd`).
+#[cfg(all(
+    target_arch = "x86_64",
+    any(not(miri), all(target_feature = "avx2", target_feature = "fma"))
+))]
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_lines, clippy::similar_names)]
+unsafe fn exp_avx2(x: *const f64, out: *mut f64, n: usize) {
+    use core::arch::x86_64::{
+        _CMP_GT_OQ, _CMP_LT_OQ, _mm256_add_epi64, _mm256_add_pd, _mm256_blendv_pd,
+        _mm256_castpd_si256, _mm256_castsi256_pd, _mm256_cmp_pd, _mm256_fmadd_pd, _mm256_fmsub_pd,
+        _mm256_fnmadd_pd, _mm256_loadu_pd, _mm256_mul_pd, _mm256_set1_epi64x, _mm256_set1_pd,
+        _mm256_setzero_pd, _mm256_slli_epi64, _mm256_storeu_pd, _mm256_sub_pd,
+    };
+
+    let log2_e = _mm256_set1_pd(core::f64::consts::LOG2_E);
+    let round_magic = _mm256_set1_pd(ROUND_MAGIC);
+    let ln2_hi = _mm256_set1_pd(LN2_HI);
+    let ln2_lo = _mm256_set1_pd(LN2_LO);
+    let bias_1022 = _mm256_set1_epi64x(1022);
+    let one = _mm256_set1_pd(1.0);
+    let two = _mm256_set1_pd(2.0);
+    let zero = _mm256_setzero_pd();
+    let exp_max = _mm256_set1_pd(EXP_MAX);
+    let exp_min = _mm256_set1_pd(EXP_MIN);
+    let pos_inf = _mm256_set1_pd(f64::INFINITY);
+    let c0 = _mm256_set1_pd(EXP_C0);
+    let c1 = _mm256_set1_pd(EXP_C1);
+    let c2 = _mm256_set1_pd(EXP_C2);
+    let c3 = _mm256_set1_pd(EXP_C3);
+    let c4 = _mm256_set1_pd(EXP_C4);
+    let c5 = _mm256_set1_pd(EXP_C5);
+    let c6 = _mm256_set1_pd(EXP_C6);
+    let c7 = _mm256_set1_pd(EXP_C7);
+    let c8 = _mm256_set1_pd(EXP_C8);
+    let c9 = _mm256_set1_pd(EXP_C9);
+    let c10 = _mm256_set1_pd(EXP_C10);
+    let c11 = _mm256_set1_pd(EXP_C11);
+
+    let mut i = 0_usize;
+    while i + 8 <= n {
+        // SAFETY: `i + 8 <= n`, so loads/stores at `i..i+8` are in bounds.
+        unsafe {
+            let x0 = _mm256_loadu_pd(x.add(i));
+            let x1 = _mm256_loadu_pd(x.add(i + 4));
+
+            let sh0 = _mm256_fmadd_pd(x0, log2_e, round_magic);
+            let sh1 = _mm256_fmadd_pd(x1, log2_e, round_magic);
+            let k0 = _mm256_sub_pd(sh0, round_magic);
+            let k1 = _mm256_sub_pd(sh1, round_magic);
+            let hi0 = _mm256_fnmadd_pd(k0, ln2_hi, x0);
+            let hi1 = _mm256_fnmadd_pd(k1, ln2_hi, x1);
+            let lo0 = _mm256_mul_pd(k0, ln2_lo);
+            let lo1 = _mm256_mul_pd(k1, ln2_lo);
+            let r0 = _mm256_sub_pd(hi0, lo0);
+            let r1 = _mm256_sub_pd(hi1, lo1);
+
+            let r2_0 = _mm256_mul_pd(r0, r0);
+            let r2_1 = _mm256_mul_pd(r1, r1);
+            let r4_0 = _mm256_mul_pd(r2_0, r2_0);
+            let r4_1 = _mm256_mul_pd(r2_1, r2_1);
+            let r8_0 = _mm256_mul_pd(r4_0, r4_0);
+            let r8_1 = _mm256_mul_pd(r4_1, r4_1);
+
+            let p01_0 = _mm256_fmadd_pd(r0, c1, c0);
+            let p01_1 = _mm256_fmadd_pd(r1, c1, c0);
+            let p23_0 = _mm256_fmadd_pd(r0, c3, c2);
+            let p23_1 = _mm256_fmadd_pd(r1, c3, c2);
+            let p45_0 = _mm256_fmadd_pd(r0, c5, c4);
+            let p45_1 = _mm256_fmadd_pd(r1, c5, c4);
+            let p67_0 = _mm256_fmadd_pd(r0, c7, c6);
+            let p67_1 = _mm256_fmadd_pd(r1, c7, c6);
+            let p89_0 = _mm256_fmadd_pd(r0, c9, c8);
+            let p89_1 = _mm256_fmadd_pd(r1, c9, c8);
+            let pab_0 = _mm256_fmadd_pd(r0, c11, c10);
+            let pab_1 = _mm256_fmadd_pd(r1, c11, c10);
+
+            let p03_0 = _mm256_fmadd_pd(r2_0, p23_0, p01_0);
+            let p03_1 = _mm256_fmadd_pd(r2_1, p23_1, p01_1);
+            let p47_0 = _mm256_fmadd_pd(r2_0, p67_0, p45_0);
+            let p47_1 = _mm256_fmadd_pd(r2_1, p67_1, p45_1);
+            let p8b_0 = _mm256_fmadd_pd(r2_0, pab_0, p89_0);
+            let p8b_1 = _mm256_fmadd_pd(r2_1, pab_1, p89_1);
+
+            let p07_0 = _mm256_fmadd_pd(r4_0, p47_0, p03_0);
+            let p07_1 = _mm256_fmadd_pd(r4_1, p47_1, p03_1);
+            let p0 = _mm256_fmadd_pd(r8_0, p8b_0, p07_0);
+            let p1 = _mm256_fmadd_pd(r8_1, p8b_1, p07_1);
+            let y0 = _mm256_add_pd(one, _mm256_add_pd(hi0, _mm256_fmsub_pd(r2_0, p0, lo0)));
+            let y1 = _mm256_add_pd(one, _mm256_add_pd(hi1, _mm256_fmsub_pd(r2_1, p1, lo1)));
+
+            let hs0 = _mm256_castsi256_pd(_mm256_slli_epi64::<52>(_mm256_add_epi64(
+                _mm256_castpd_si256(sh0),
+                bias_1022,
+            )));
+            let hs1 = _mm256_castsi256_pd(_mm256_slli_epi64::<52>(_mm256_add_epi64(
+                _mm256_castpd_si256(sh1),
+                bias_1022,
+            )));
+            let sc0 = _mm256_mul_pd(_mm256_mul_pd(y0, hs0), two);
+            let sc1 = _mm256_mul_pd(_mm256_mul_pd(y1, hs1), two);
+            let cap0 = _mm256_blendv_pd(sc0, pos_inf, _mm256_cmp_pd::<_CMP_GT_OQ>(x0, exp_max));
+            let cap1 = _mm256_blendv_pd(sc1, pos_inf, _mm256_cmp_pd::<_CMP_GT_OQ>(x1, exp_max));
+            let res0 = _mm256_blendv_pd(cap0, zero, _mm256_cmp_pd::<_CMP_LT_OQ>(x0, exp_min));
+            let res1 = _mm256_blendv_pd(cap1, zero, _mm256_cmp_pd::<_CMP_LT_OQ>(x1, exp_min));
+            _mm256_storeu_pd(out.add(i), res0);
+            _mm256_storeu_pd(out.add(i + 4), res1);
+        }
+        i += 8;
+    }
+    while i < n {
+        // SAFETY: `i < n`.
+        unsafe {
+            *out.add(i) = exp_one::<true>(*x.add(i));
+        }
+        i += 1;
+    }
+}
+
+/// `out[i] = tanh(x[i])`.
+///
+/// # Panics
+/// Panics if the slices differ in length.
+pub fn tanh(x: &[f64], out: &mut [f64]) {
+    assert_eq!(x.len(), out.len());
+    #[cfg(all(
+        target_arch = "x86_64",
+        any(not(miri), all(target_feature = "avx2", target_feature = "fma"))
+    ))]
+    if x.len() >= 8
+        && (cfg!(all(target_feature = "avx2", target_feature = "fma"))
+            || std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma"))
+    {
+        // SAFETY: Runtime or compile-time check confirmed AVX2 + FMA; `x` and `out` have equal length.
+        unsafe { tanh_avx2(x.as_ptr(), out.as_mut_ptr(), x.len()) };
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        #[target_feature(enable = "avx2,fma")]
+        fn wide(x: &[f64], out: &mut [f64]) {
+            tanh_loop::<true>(x, out);
+        }
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+            // SAFETY: AVX2 and FMA were just detected on this CPU.
+            unsafe { wide(x, out) };
+            return;
+        }
+    }
+    tanh_loop::<false>(x, out);
+}
+
 dispatch!(
     /// `dst[i] += g[i] * (1 - out[i]^2)`, the reverse-mode VJP of [`tanh`].
     add_tanh_grad, add_tanh_grad_loop, (dst: &mut [f64], g: &[f64], out: &[f64])
 );
 dispatch!(
-    /// `out[i] = ln(x[i])`; NaN for negative `x[i]`.
-    ln, ln_loop, (x: &[f64], out: &mut [f64])
+    /// `dst[i] += g[i] * (2 * x[i])`, the reverse-mode VJP of `x^2`.
+    add_square_grad, add_square_grad_loop, (dst: &mut [f64], g: &[f64], x: &[f64])
 );
+dispatch!(
+    /// `dst[i] += g[i] / x[i]` (zero when `g[i] == 0`), the reverse-mode VJP of [`ln`].
+    add_ln_grad, add_ln_grad_loop, (dst: &mut [f64], g: &[f64], x: &[f64])
+);
+dispatch!(
+    /// `dst[i] -= g[i] * out[i]^2` (zero when `g[i] == 0`), the reverse-mode VJP of `1 / x`.
+    add_recip_grad, add_recip_grad_loop, (dst: &mut [f64], g: &[f64], out: &[f64])
+);
+dispatch!(
+    /// `dst[i] += 0.5 * g[i] / out[i]` (zero when `g[i] == 0 || out[i] == 0`), the reverse-mode
+    /// VJP of `sqrt(x)`.
+    add_sqrt_grad, add_sqrt_grad_loop, (dst: &mut [f64], g: &[f64], out: &[f64])
+);
+dispatch!(
+    /// `out[i] = 1 / (1 + exp(-x[i]))` and its cancellation-free derivative
+    /// `deriv[i] = exp(-|x[i]|) / (1 + exp(-|x[i]|))^2`.
+    sigmoid, sigmoid_loop, (x: &[f64], out: &mut [f64], deriv: &mut [f64])
+);
+
+/// Scalar `erfc(x)` using the fast branch-free minimax rational `erfcx` approximation
+/// (accurate to `< 1e-14` relative error across `(-inf, +inf)`).
+#[inline]
+#[must_use]
+pub fn erfc_scalar(x: f64) -> f64 {
+    erfc_one::<false>(x)
+}
+
+/// Scalar `erf(x)` using the fast minimax rational approximation
+/// (accurate to `< 1e-14` relative error across `(-inf, +inf)`).
+#[inline]
+#[must_use]
+pub fn erf_scalar(x: f64) -> f64 {
+    erf_one::<false>(x)
+}
+
+/// Scalar `ln Phi(x)` using the fast minimax rational `erfcx` approximation
+/// (accurate to `< 1e-14` relative error across the full domain including deep tails).
+#[inline]
+#[must_use]
+pub fn normal_lcdf_scalar(x: f64) -> f64 {
+    normal_lcdf_one::<false>(x)
+}
+
+dispatch!(
+    /// `out[i] = erfc(x[i])`.
+    erfc, erfc_loop, (x: &[f64], out: &mut [f64])
+);
+dispatch!(
+    /// `out[i] = erf(x[i])`.
+    erf, erf_loop, (x: &[f64], out: &mut [f64])
+);
+
+/// `out[i] = ln Phi(x[i])`, accurate to `< 1e-13` relative error across the full domain.
+///
+/// # Panics
+/// Panics if the slices differ in length.
+pub fn normal_lcdf(x: &[f64], out: &mut [f64]) {
+    assert_eq!(x.len(), out.len());
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    if x.len() >= 8 && std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma")
+    {
+        // SAFETY: Runtime check confirmed AVX2 + FMA; `x` and `out` have equal length.
+        unsafe { normal_lcdf_avx2(x.as_ptr(), out.as_mut_ptr(), x.len()) };
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        #[target_feature(enable = "avx2,fma")]
+        fn wide(x: &[f64], out: &mut [f64]) {
+            normal_lcdf_loop::<true>(x, out);
+        }
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+            // SAFETY: AVX2 and FMA were just detected on this CPU.
+            unsafe { wide(x, out) };
+            return;
+        }
+    }
+    normal_lcdf_loop::<false>(x, out);
+}
+
+dispatch!(
+    /// `out[i] = ln(1 - Phi(x[i])) = ln Phi(-x[i])`.
+    normal_lccdf, normal_lccdf_loop, (x: &[f64], out: &mut [f64])
+);
+dispatch!(
+    /// `dst[i] += g[i] * phi(x[i]) / Phi(x[i])`, given `out[i] = ln Phi(x[i])`.
+    add_normal_lcdf_grad, add_normal_lcdf_grad_loop,
+    (dst: &mut [f64], g: &[f64], x: &[f64], out: &[f64])
+);
+dispatch!(
+    /// `dst[i] -= g[i] * phi(x[i]) / (1 - Phi(x[i]))`, given `out[i] = ln(1 - Phi(x[i]))`.
+    add_normal_lccdf_grad, add_normal_lccdf_grad_loop,
+    (dst: &mut [f64], g: &[f64], x: &[f64], out: &[f64])
+);
+dispatch!(
+    /// `dst[i] += g[i] * (2 / sqrt(pi)) * exp(-x[i]^2)`.
+    add_erf_grad, add_erf_grad_loop, (dst: &mut [f64], g: &[f64], x: &[f64])
+);
+dispatch!(
+    /// `dst[i] += g[i] * sign(x[i])` (with `sign(0) = 0`).
+    add_abs_grad, add_abs_grad_loop, (dst: &mut [f64], g: &[f64], x: &[f64])
+);
+
+/// `out[i] = hypot(a[i], b[i])`, overflow/underflow-safe with an AVX2+FMA fast path for
+/// normal-range inputs.
+///
+/// # Panics
+/// Panics if the slices differ in length.
+pub fn hypot(a: &[f64], b: &[f64], out: &mut [f64]) {
+    assert_eq!(a.len(), b.len());
+    assert_eq!(a.len(), out.len());
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    if a.len() >= 8 && std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma")
+    {
+        // SAFETY: Runtime check confirmed AVX2 + FMA; slices have equal length.
+        unsafe { hypot_avx2(a.as_ptr(), b.as_ptr(), out.as_mut_ptr(), a.len()) };
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        #[target_feature(enable = "avx2,fma")]
+        fn wide(a: &[f64], b: &[f64], out: &mut [f64]) {
+            hypot_loop::<true>(a, b, out);
+        }
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+            // SAFETY: AVX2 and FMA were just detected on this CPU.
+            unsafe { wide(a, b, out) };
+            return;
+        }
+    }
+    hypot_loop::<false>(a, b, out);
+}
+
+dispatch!(
+    /// Reverse-mode VJP of [`hypot`]: `ga[i] += g[i] * a[i] / out[i]`, `gb[i] += g[i] * b[i] / out[i]`
+    /// with overflow/underflow-safe scaling for extreme values.
+    hypot_grad, hypot_grad_loop,
+    (a: &[f64], b: &[f64], out: &[f64], g: &[f64], ga: &mut [f64], gb: &mut [f64])
+);
+
+/// 2×4 unrolled AVX2+FMA `hypot` with a normal-range fast path.
+///
+/// Whenever all 8 lanes have `max(|a|, |b|) == 0` or `in [1e-150, 1e150]`, computes
+/// `sqrt(fma(a, a, b * b))` directly in two 4-wide registers. Any block containing extreme
+/// magnitudes, infinities, or NaNs falls back elementwise to [`hypot_one`].
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn hypot_avx2(a: *const f64, b: *const f64, out: *mut f64, n: usize) {
+    use core::arch::x86_64::{
+        _CMP_EQ_OQ, _CMP_GE_OQ, _CMP_LE_OQ, _mm256_and_pd, _mm256_castsi256_pd, _mm256_cmp_pd,
+        _mm256_fmadd_pd, _mm256_loadu_pd, _mm256_max_pd, _mm256_movemask_pd, _mm256_mul_pd,
+        _mm256_or_pd, _mm256_set1_epi64x, _mm256_set1_pd, _mm256_sqrt_pd, _mm256_storeu_pd,
+    };
+
+    let abs_mask = _mm256_castsi256_pd(_mm256_set1_epi64x(0x7FFF_FFFF_FFFF_FFFF_u64.cast_signed()));
+    let zero = _mm256_set1_pd(0.0);
+    let lo = _mm256_set1_pd(1e-150);
+    let hi = _mm256_set1_pd(1e150);
+
+    let mut i = 0_usize;
+    while i + 8 <= n {
+        // SAFETY: `i + 8 <= n`, so loads/stores at `i..i+8` are in bounds.
+        unsafe {
+            let a0 = _mm256_loadu_pd(a.add(i));
+            let a1 = _mm256_loadu_pd(a.add(i + 4));
+            let b0 = _mm256_loadu_pd(b.add(i));
+            let b1 = _mm256_loadu_pd(b.add(i + 4));
+            let m0 = _mm256_max_pd(_mm256_and_pd(a0, abs_mask), _mm256_and_pd(b0, abs_mask));
+            let m1 = _mm256_max_pd(_mm256_and_pd(a1, abs_mask), _mm256_and_pd(b1, abs_mask));
+            let ok0 = _mm256_or_pd(
+                _mm256_cmp_pd::<_CMP_EQ_OQ>(m0, zero),
+                _mm256_and_pd(
+                    _mm256_cmp_pd::<_CMP_GE_OQ>(m0, lo),
+                    _mm256_cmp_pd::<_CMP_LE_OQ>(m0, hi),
+                ),
+            );
+            let ok1 = _mm256_or_pd(
+                _mm256_cmp_pd::<_CMP_EQ_OQ>(m1, zero),
+                _mm256_and_pd(
+                    _mm256_cmp_pd::<_CMP_GE_OQ>(m1, lo),
+                    _mm256_cmp_pd::<_CMP_LE_OQ>(m1, hi),
+                ),
+            );
+            if _mm256_movemask_pd(_mm256_and_pd(ok0, ok1)) == 0b1111 {
+                let s0 = _mm256_sqrt_pd(_mm256_fmadd_pd(a0, a0, _mm256_mul_pd(b0, b0)));
+                let s1 = _mm256_sqrt_pd(_mm256_fmadd_pd(a1, a1, _mm256_mul_pd(b1, b1)));
+                _mm256_storeu_pd(out.add(i), s0);
+                _mm256_storeu_pd(out.add(i + 4), s1);
+            } else {
+                for k in 0..8 {
+                    *out.add(i + k) = hypot_one::<true>(*a.add(i + k), *b.add(i + k));
+                }
+            }
+        }
+        i += 8;
+    }
+    while i < n {
+        // SAFETY: `i < n`.
+        unsafe {
+            *out.add(i) = hypot_one::<true>(*a.add(i), *b.add(i));
+        }
+        i += 1;
+    }
+}
+
+/// 2×4 unrolled AVX2+FMA `normal_lcdf` with a branch-free fast path for `|x| < 5.656` (`z < 4`).
+///
+/// Interleaves two 4-wide Estrin rational `erfcx` evaluations and finishes each lane via
+/// `ln_1m_half(0.5 * exp(-z^2) * erfcx(z))` (for `x >= 0`) or `-ln(2) + ln(erfcx(z)) - 0.5*x^2`
+/// (for `x < 0`), skipping the unused side whenever all 8 lanes share a sign. Any block with a
+/// lane outside `|x| < 5.656` or non-finite falls back elementwise to [`normal_lcdf_one`].
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_lines, clippy::similar_names)]
+unsafe fn normal_lcdf_avx2(x: *const f64, out: *mut f64, n: usize) {
+    use core::arch::x86_64::{
+        __m256d, _CMP_GE_OQ, _CMP_GT_OQ, _CMP_LT_OQ, _mm256_add_epi64, _mm256_add_pd,
+        _mm256_and_pd, _mm256_and_si256, _mm256_blendv_pd, _mm256_castpd_si256,
+        _mm256_castsi256_pd, _mm256_cmp_pd, _mm256_div_pd, _mm256_fmadd_pd, _mm256_fmsub_pd,
+        _mm256_fnmadd_pd, _mm256_loadu_pd, _mm256_movemask_pd, _mm256_mul_pd, _mm256_or_si256,
+        _mm256_set1_epi64x, _mm256_set1_pd, _mm256_slli_epi64, _mm256_srli_epi64, _mm256_storeu_pd,
+        _mm256_sub_epi64, _mm256_sub_pd,
+    };
+
+    #[target_feature(enable = "avx2,fma")]
+    #[inline]
+    unsafe fn exp_neg_half_vec(y: __m256d) -> __m256d {
+        // Exact FreeBSD msun reduction for `y in [-8.0, 0.0]` (never overflows/underflows).
+        let log2_e = _mm256_set1_pd(core::f64::consts::LOG2_E);
+        let rmagic = _mm256_set1_pd(ROUND_MAGIC);
+        let ln2_hi = _mm256_set1_pd(LN2_HI);
+        let ln2_lo = _mm256_set1_pd(LN2_LO);
+        let one = _mm256_set1_pd(1.0);
+        let two = _mm256_set1_pd(2.0);
+        let sh = _mm256_fmadd_pd(y, log2_e, rmagic);
+        let k = _mm256_sub_pd(sh, rmagic);
+        let hi = _mm256_fnmadd_pd(k, ln2_hi, y);
+        let lo = _mm256_mul_pd(k, ln2_lo);
+        let r = _mm256_sub_pd(hi, lo);
+        let t = _mm256_mul_pd(r, r);
+        let mut p = _mm256_fmadd_pd(
+            t,
+            _mm256_set1_pd(4.138_136_797_057_238_5e-8),
+            _mm256_set1_pd(-1.653_390_220_546_525_2e-6),
+        );
+        p = _mm256_fmadd_pd(t, p, _mm256_set1_pd(6.613_756_321_437_934e-5));
+        p = _mm256_fmadd_pd(t, p, _mm256_set1_pd(-2.777_777_777_701_559_3e-3));
+        p = _mm256_fmadd_pd(t, p, _mm256_set1_pd(1.666_666_666_666_660_2e-1));
+        let c = _mm256_fnmadd_pd(t, p, r);
+        let v = _mm256_sub_pd(
+            one,
+            _mm256_sub_pd(
+                _mm256_sub_pd(
+                    lo,
+                    _mm256_div_pd(_mm256_mul_pd(r, c), _mm256_sub_pd(two, c)),
+                ),
+                hi,
+            ),
+        );
+        let scale = _mm256_castsi256_pd(_mm256_slli_epi64::<52>(_mm256_add_epi64(
+            _mm256_castpd_si256(sh),
+            _mm256_set1_epi64x(1023),
+        )));
+        _mm256_mul_pd(v, scale)
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    #[inline]
+    unsafe fn ln_reduced_vec(k: __m256d, f: __m256d) -> __m256d {
+        let two = _mm256_set1_pd(2.0);
+        let half = _mm256_set1_pd(0.5);
+        let ln2_hi = _mm256_set1_pd(LN2_HI);
+        let ln2_lo = _mm256_set1_pd(LN2_LO);
+        let s = _mm256_div_pd(f, _mm256_add_pd(two, f));
+        let z = _mm256_mul_pd(s, s);
+        let mut p = _mm256_fmadd_pd(
+            z,
+            _mm256_set1_pd(1.479_819_860_511_658_6e-1),
+            _mm256_set1_pd(1.531_383_769_920_937_3e-1),
+        );
+        p = _mm256_fmadd_pd(z, p, _mm256_set1_pd(1.818_357_216_161_805e-1));
+        p = _mm256_fmadd_pd(z, p, _mm256_set1_pd(2.222_219_843_214_978_4e-1));
+        p = _mm256_fmadd_pd(z, p, _mm256_set1_pd(2.857_142_874_366_239e-1));
+        p = _mm256_fmadd_pd(z, p, _mm256_set1_pd(3.999_999_999_940_942e-1));
+        p = _mm256_fmadd_pd(z, p, _mm256_set1_pd(6.666_666_666_666_735e-1));
+        let hsq = _mm256_mul_pd(half, _mm256_mul_pd(f, f));
+        let r = _mm256_fmadd_pd(s, _mm256_fmadd_pd(z, p, hsq), _mm256_mul_pd(k, ln2_lo));
+        _mm256_sub_pd(
+            _mm256_mul_pd(k, ln2_hi),
+            _mm256_sub_pd(_mm256_sub_pd(hsq, r), f),
+        )
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    #[inline]
+    unsafe fn ln_normal_pos_vec(y: __m256d) -> __m256d {
+        let sqrt_half_bits = _mm256_set1_epi64x(0x3fe6_a09e_667f_3bcd_u64.cast_signed());
+        let bias_1024 = _mm256_set1_epi64x((1024_u64 << 52).cast_signed());
+        let exp_magic_i = _mm256_set1_epi64x(0x4330_0000_0000_0000_u64.cast_signed());
+        let exp_magic_f = _mm256_set1_pd(4_503_599_627_370_496.0 + 1024.0);
+        let exp_mask = _mm256_set1_epi64x((0xfff_u64 << 52).cast_signed());
+        let one = _mm256_set1_pd(1.0);
+        let yi = _mm256_castpd_si256(y);
+        let off = _mm256_sub_epi64(yi, sqrt_half_bits);
+        let biased = _mm256_srli_epi64::<52>(_mm256_add_epi64(off, bias_1024));
+        let k = _mm256_sub_pd(
+            _mm256_castsi256_pd(_mm256_or_si256(biased, exp_magic_i)),
+            exp_magic_f,
+        );
+        let m = _mm256_castsi256_pd(_mm256_sub_epi64(yi, _mm256_and_si256(off, exp_mask)));
+        // SAFETY: caller verified AVX2 + FMA via `normal_lcdf_avx2`.
+        unsafe { ln_reduced_vec(k, _mm256_sub_pd(m, one)) }
+    }
+
+    let abs_mask = _mm256_castsi256_pd(_mm256_set1_epi64x(0x7FFF_FFFF_FFFF_FFFF_u64.cast_signed()));
+    let inv_sqrt2 = _mm256_set1_pd(core::f64::consts::FRAC_1_SQRT_2);
+    let four = _mm256_set1_pd(4.0);
+    let zero = _mm256_set1_pd(0.0);
+    let one = _mm256_set1_pd(1.0);
+    let neg_one = _mm256_set1_pd(-1.0);
+    let half = _mm256_set1_pd(0.5);
+    let neg_half = _mm256_set1_pd(-0.5);
+    let neg_two = _mm256_set1_pd(-2.0);
+    let neg_ln2 = _mm256_set1_pd(-core::f64::consts::LN_2);
+    let t_thresh = _mm256_set1_pd(1.0 - core::f64::consts::FRAC_1_SQRT_2);
+
+    let pa0 = _mm256_set1_pd(ERFCX_A_P[0]);
+    let pa1 = _mm256_set1_pd(ERFCX_A_P[1]);
+    let pa2 = _mm256_set1_pd(ERFCX_A_P[2]);
+    let pa3 = _mm256_set1_pd(ERFCX_A_P[3]);
+    let pa4 = _mm256_set1_pd(ERFCX_A_P[4]);
+    let pa5 = _mm256_set1_pd(ERFCX_A_P[5]);
+    let pa6 = _mm256_set1_pd(ERFCX_A_P[6]);
+    let pa7 = _mm256_set1_pd(ERFCX_A_P[7]);
+    let pa8 = _mm256_set1_pd(ERFCX_A_P[8]);
+
+    let qa0 = _mm256_set1_pd(ERFCX_A_Q[0]);
+    let qa1 = _mm256_set1_pd(ERFCX_A_Q[1]);
+    let qa2 = _mm256_set1_pd(ERFCX_A_Q[2]);
+    let qa3 = _mm256_set1_pd(ERFCX_A_Q[3]);
+    let qa4 = _mm256_set1_pd(ERFCX_A_Q[4]);
+    let qa5 = _mm256_set1_pd(ERFCX_A_Q[5]);
+    let qa6 = _mm256_set1_pd(ERFCX_A_Q[6]);
+    let qa7 = _mm256_set1_pd(ERFCX_A_Q[7]);
+    let qa8 = _mm256_set1_pd(ERFCX_A_Q[8]);
+
+    let mut i = 0_usize;
+    while i + 8 <= n {
+        // SAFETY: `i + 8 <= n`, so loads/stores at `i..i+8` are in bounds.
+        unsafe {
+            let x0 = _mm256_loadu_pd(x.add(i));
+            let x1 = _mm256_loadu_pd(x.add(i + 4));
+            let z0 = _mm256_mul_pd(_mm256_and_pd(x0, abs_mask), inv_sqrt2);
+            let z1 = _mm256_mul_pd(_mm256_and_pd(x1, abs_mask), inv_sqrt2);
+            let ok0 = _mm256_cmp_pd::<_CMP_LT_OQ>(z0, four);
+            let ok1 = _mm256_cmp_pd::<_CMP_LT_OQ>(z1, four);
+            if _mm256_movemask_pd(_mm256_and_pd(ok0, ok1)) == 0b1111 {
+                // Evaluate erfcx(z) on `[0, 4)` for both 4-wide vectors.
+                let z2_0 = _mm256_mul_pd(z0, z0);
+                let z2_1 = _mm256_mul_pd(z1, z1);
+                let z4_0 = _mm256_mul_pd(z2_0, z2_0);
+                let z4_1 = _mm256_mul_pd(z2_1, z2_1);
+                let z8_0 = _mm256_mul_pd(z4_0, z4_0);
+                let z8_1 = _mm256_mul_pd(z4_1, z4_1);
+
+                let p01_0 = _mm256_fmadd_pd(z0, pa1, pa0);
+                let p01_1 = _mm256_fmadd_pd(z1, pa1, pa0);
+                let p23_0 = _mm256_fmadd_pd(z0, pa3, pa2);
+                let p23_1 = _mm256_fmadd_pd(z1, pa3, pa2);
+                let p45_0 = _mm256_fmadd_pd(z0, pa5, pa4);
+                let p45_1 = _mm256_fmadd_pd(z1, pa5, pa4);
+                let p67_0 = _mm256_fmadd_pd(z0, pa7, pa6);
+                let p67_1 = _mm256_fmadd_pd(z1, pa7, pa6);
+                let p0 = _mm256_fmadd_pd(
+                    z8_0,
+                    pa8,
+                    _mm256_fmadd_pd(
+                        z4_0,
+                        _mm256_fmadd_pd(z2_0, p67_0, p45_0),
+                        _mm256_fmadd_pd(z2_0, p23_0, p01_0),
+                    ),
+                );
+                let p1 = _mm256_fmadd_pd(
+                    z8_1,
+                    pa8,
+                    _mm256_fmadd_pd(
+                        z4_1,
+                        _mm256_fmadd_pd(z2_1, p67_1, p45_1),
+                        _mm256_fmadd_pd(z2_1, p23_1, p01_1),
+                    ),
+                );
+
+                let q01_0 = _mm256_fmadd_pd(z0, qa1, qa0);
+                let q01_1 = _mm256_fmadd_pd(z1, qa1, qa0);
+                let q23_0 = _mm256_fmadd_pd(z0, qa3, qa2);
+                let q23_1 = _mm256_fmadd_pd(z1, qa3, qa2);
+                let q45_0 = _mm256_fmadd_pd(z0, qa5, qa4);
+                let q45_1 = _mm256_fmadd_pd(z1, qa5, qa4);
+                let q67_0 = _mm256_fmadd_pd(z0, qa7, qa6);
+                let q67_1 = _mm256_fmadd_pd(z1, qa7, qa6);
+                let q0 = _mm256_fmadd_pd(
+                    z8_0,
+                    qa8,
+                    _mm256_fmadd_pd(
+                        z4_0,
+                        _mm256_fmadd_pd(z2_0, q67_0, q45_0),
+                        _mm256_fmadd_pd(z2_0, q23_0, q01_0),
+                    ),
+                );
+                let q1 = _mm256_fmadd_pd(
+                    z8_1,
+                    qa8,
+                    _mm256_fmadd_pd(
+                        z4_1,
+                        _mm256_fmadd_pd(z2_1, q67_1, q45_1),
+                        _mm256_fmadd_pd(z2_1, q23_1, q01_1),
+                    ),
+                );
+
+                let e0 = _mm256_div_pd(p0, q0);
+                let e1 = _mm256_div_pd(p1, q1);
+
+                let ge0 = _mm256_cmp_pd::<_CMP_GE_OQ>(x0, zero);
+                let ge1 = _mm256_cmp_pd::<_CMP_GE_OQ>(x1, zero);
+                let m0 = _mm256_movemask_pd(ge0);
+                let m1 = _mm256_movemask_pd(ge1);
+                let any_pos = (m0 | m1) != 0;
+                let any_neg = (m0 & m1) != 0b1111;
+
+                let (pos0, pos1) = if any_pos {
+                    let z2_lo0 = _mm256_fmsub_pd(z0, z0, z2_0);
+                    let z2_lo1 = _mm256_fmsub_pd(z1, z1, z2_1);
+                    let h0 = exp_neg_half_vec(_mm256_mul_pd(neg_half, z2_0));
+                    let h1 = exp_neg_half_vec(_mm256_mul_pd(neg_half, z2_1));
+                    let c0 = _mm256_sub_pd(one, z2_lo0);
+                    let c1 = _mm256_sub_pd(one, z2_lo1);
+                    let t0 = _mm256_mul_pd(
+                        half,
+                        _mm256_mul_pd(_mm256_mul_pd(_mm256_mul_pd(h0, e0), c0), h0),
+                    );
+                    let t1 = _mm256_mul_pd(
+                        half,
+                        _mm256_mul_pd(_mm256_mul_pd(_mm256_mul_pd(h1, e1), c1), h1),
+                    );
+                    let low0 = _mm256_cmp_pd::<_CMP_GT_OQ>(t0, t_thresh);
+                    let low1 = _mm256_cmp_pd::<_CMP_GT_OQ>(t1, t_thresh);
+                    let f0 = _mm256_blendv_pd(
+                        _mm256_sub_pd(zero, t0),
+                        _mm256_fmadd_pd(neg_two, t0, one),
+                        low0,
+                    );
+                    let f1 = _mm256_blendv_pd(
+                        _mm256_sub_pd(zero, t1),
+                        _mm256_fmadd_pd(neg_two, t1, one),
+                        low1,
+                    );
+                    let k0 = _mm256_blendv_pd(zero, neg_one, low0);
+                    let k1 = _mm256_blendv_pd(zero, neg_one, low1);
+                    (ln_reduced_vec(k0, f0), ln_reduced_vec(k1, f1))
+                } else {
+                    (zero, zero)
+                };
+
+                let (neg0, neg1) = if any_neg {
+                    let l0 = _mm256_add_pd(neg_ln2, ln_normal_pos_vec(e0));
+                    let l1 = _mm256_add_pd(neg_ln2, ln_normal_pos_vec(e1));
+                    (
+                        _mm256_fmadd_pd(_mm256_mul_pd(neg_half, x0), x0, l0),
+                        _mm256_fmadd_pd(_mm256_mul_pd(neg_half, x1), x1, l1),
+                    )
+                } else {
+                    (zero, zero)
+                };
+
+                let res0 = if m0 == 0b1111 {
+                    pos0
+                } else if m0 == 0 {
+                    neg0
+                } else {
+                    _mm256_blendv_pd(neg0, pos0, ge0)
+                };
+                let res1 = if m1 == 0b1111 {
+                    pos1
+                } else if m1 == 0 {
+                    neg1
+                } else {
+                    _mm256_blendv_pd(neg1, pos1, ge1)
+                };
+                _mm256_storeu_pd(out.add(i), res0);
+                _mm256_storeu_pd(out.add(i + 4), res1);
+            } else {
+                for k in 0..8 {
+                    *out.add(i + k) = normal_lcdf_one::<true>(*x.add(i + k));
+                }
+            }
+        }
+        i += 8;
+    }
+    while i < n {
+        // SAFETY: `i < n`.
+        unsafe {
+            *out.add(i) = normal_lcdf_one::<true>(*x.add(i));
+        }
+        i += 1;
+    }
+}
+
+/// `out[i] = ln(x[i])`; NaN for negative `x[i]`.
+///
+/// # Panics
+/// Panics if the slices differ in length.
+pub fn ln(x: &[f64], out: &mut [f64]) {
+    assert_eq!(x.len(), out.len());
+    #[cfg(all(
+        target_arch = "x86_64",
+        any(not(miri), all(target_feature = "avx2", target_feature = "fma"))
+    ))]
+    if x.len() >= 8
+        && (cfg!(all(target_feature = "avx2", target_feature = "fma"))
+            || std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma"))
+    {
+        // SAFETY: Runtime or compile-time check confirmed AVX2 + FMA; `x` and `out` have equal length.
+        unsafe { ln_avx2(x.as_ptr(), out.as_mut_ptr(), x.len()) };
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        #[target_feature(enable = "avx2,fma")]
+        fn wide(x: &[f64], out: &mut [f64]) {
+            ln_loop::<true>(x, out);
+        }
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+            // SAFETY: AVX2 and FMA were just detected on this CPU.
+            unsafe { wide(x, out) };
+            return;
+        }
+    }
+    ln_loop::<false>(x, out);
+}
+
+/// 2×4 unrolled AVX2+FMA `ln` with a branch-free normal-positive fast path.
+///
+/// Whenever all 8 lanes in a block are finite positive normal `f64` values (`MIN_POSITIVE <= x < +inf`),
+/// skips subnormal scaling and special-value blends and interleaves two 4-wide FreeBSD `msun`
+/// reduction+polynomial chains to hide `vdivpd` latency. Any block containing `0`, subnormals,
+/// negative numbers, `±inf`, or `NaN` falls back elementwise to [`ln_one`].
+#[cfg(all(
+    target_arch = "x86_64",
+    any(not(miri), all(target_feature = "avx2", target_feature = "fma"))
+))]
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_lines)]
+unsafe fn ln_avx2(x: *const f64, out: *mut f64, n: usize) {
+    use core::arch::x86_64::{
+        _CMP_GE_OQ, _CMP_LT_OQ, _mm256_add_epi64, _mm256_add_pd, _mm256_and_pd, _mm256_and_si256,
+        _mm256_castpd_si256, _mm256_castsi256_pd, _mm256_cmp_pd, _mm256_div_pd, _mm256_fmadd_pd,
+        _mm256_loadu_pd, _mm256_movemask_pd, _mm256_mul_pd, _mm256_or_si256, _mm256_set1_epi64x,
+        _mm256_set1_pd, _mm256_srli_epi64, _mm256_storeu_pd, _mm256_sub_epi64, _mm256_sub_pd,
+    };
+
+    let min_pos = _mm256_set1_pd(f64::MIN_POSITIVE);
+    let pos_inf = _mm256_set1_pd(f64::INFINITY);
+    let sqrt_half_bits = _mm256_set1_epi64x(0x3fe6_a09e_667f_3bcd_u64.cast_signed());
+    let bias_1024 = _mm256_set1_epi64x((1024_u64 << 52).cast_signed());
+    let exp_magic_i = _mm256_set1_epi64x(0x4330_0000_0000_0000_u64.cast_signed());
+    let exp_magic_f = _mm256_set1_pd(4_503_599_627_370_496.0 + 1024.0);
+    let exp_mask = _mm256_set1_epi64x((0xfff_u64 << 52).cast_signed());
+    let one = _mm256_set1_pd(1.0);
+    let two = _mm256_set1_pd(2.0);
+    let half = _mm256_set1_pd(0.5);
+    let ln2_hi = _mm256_set1_pd(LN2_HI);
+    let ln2_lo = _mm256_set1_pd(LN2_LO);
+    let c6 = _mm256_set1_pd(1.479_819_860_511_658_6e-1);
+    let c5 = _mm256_set1_pd(1.531_383_769_920_937_3e-1);
+    let c4 = _mm256_set1_pd(1.818_357_216_161_805e-1);
+    let c3 = _mm256_set1_pd(2.222_219_843_214_978_4e-1);
+    let c2 = _mm256_set1_pd(2.857_142_874_366_239e-1);
+    let c1 = _mm256_set1_pd(3.999_999_999_940_942e-1);
+    let c0 = _mm256_set1_pd(6.666_666_666_666_735e-1);
+
+    let mut i = 0_usize;
+    while i + 8 <= n {
+        // SAFETY: `i + 8 <= n`, so loads/stores at `i..i+8` are in bounds.
+        unsafe {
+            let x0 = _mm256_loadu_pd(x.add(i));
+            let x1 = _mm256_loadu_pd(x.add(i + 4));
+            let ok0 = _mm256_and_pd(
+                _mm256_cmp_pd::<_CMP_GE_OQ>(x0, min_pos),
+                _mm256_cmp_pd::<_CMP_LT_OQ>(x0, pos_inf),
+            );
+            let ok1 = _mm256_and_pd(
+                _mm256_cmp_pd::<_CMP_GE_OQ>(x1, min_pos),
+                _mm256_cmp_pd::<_CMP_LT_OQ>(x1, pos_inf),
+            );
+            if _mm256_movemask_pd(_mm256_and_pd(ok0, ok1)) == 0b1111 {
+                let xi0 = _mm256_castpd_si256(x0);
+                let xi1 = _mm256_castpd_si256(x1);
+                let off0 = _mm256_sub_epi64(xi0, sqrt_half_bits);
+                let off1 = _mm256_sub_epi64(xi1, sqrt_half_bits);
+                let biased0 = _mm256_srli_epi64::<52>(_mm256_add_epi64(off0, bias_1024));
+                let biased1 = _mm256_srli_epi64::<52>(_mm256_add_epi64(off1, bias_1024));
+                let k0 = _mm256_sub_pd(
+                    _mm256_castsi256_pd(_mm256_or_si256(biased0, exp_magic_i)),
+                    exp_magic_f,
+                );
+                let k1 = _mm256_sub_pd(
+                    _mm256_castsi256_pd(_mm256_or_si256(biased1, exp_magic_i)),
+                    exp_magic_f,
+                );
+                let m0 =
+                    _mm256_castsi256_pd(_mm256_sub_epi64(xi0, _mm256_and_si256(off0, exp_mask)));
+                let m1 =
+                    _mm256_castsi256_pd(_mm256_sub_epi64(xi1, _mm256_and_si256(off1, exp_mask)));
+                let f0 = _mm256_sub_pd(m0, one);
+                let f1 = _mm256_sub_pd(m1, one);
+                let s0 = _mm256_div_pd(f0, _mm256_add_pd(two, f0));
+                let s1 = _mm256_div_pd(f1, _mm256_add_pd(two, f1));
+                let z0 = _mm256_mul_pd(s0, s0);
+                let z1 = _mm256_mul_pd(s1, s1);
+
+                let mut p0 = _mm256_fmadd_pd(z0, c6, c5);
+                let mut p1 = _mm256_fmadd_pd(z1, c6, c5);
+                p0 = _mm256_fmadd_pd(z0, p0, c4);
+                p1 = _mm256_fmadd_pd(z1, p1, c4);
+                p0 = _mm256_fmadd_pd(z0, p0, c3);
+                p1 = _mm256_fmadd_pd(z1, p1, c3);
+                p0 = _mm256_fmadd_pd(z0, p0, c2);
+                p1 = _mm256_fmadd_pd(z1, p1, c2);
+                p0 = _mm256_fmadd_pd(z0, p0, c1);
+                p1 = _mm256_fmadd_pd(z1, p1, c1);
+                p0 = _mm256_fmadd_pd(z0, p0, c0);
+                p1 = _mm256_fmadd_pd(z1, p1, c0);
+
+                let hsq0 = _mm256_mul_pd(half, _mm256_mul_pd(f0, f0));
+                let hsq1 = _mm256_mul_pd(half, _mm256_mul_pd(f1, f1));
+                let r0 =
+                    _mm256_fmadd_pd(s0, _mm256_fmadd_pd(z0, p0, hsq0), _mm256_mul_pd(k0, ln2_lo));
+                let r1 =
+                    _mm256_fmadd_pd(s1, _mm256_fmadd_pd(z1, p1, hsq1), _mm256_mul_pd(k1, ln2_lo));
+                let res0 = _mm256_sub_pd(
+                    _mm256_mul_pd(k0, ln2_hi),
+                    _mm256_sub_pd(_mm256_sub_pd(hsq0, r0), f0),
+                );
+                let res1 = _mm256_sub_pd(
+                    _mm256_mul_pd(k1, ln2_hi),
+                    _mm256_sub_pd(_mm256_sub_pd(hsq1, r1), f1),
+                );
+                _mm256_storeu_pd(out.add(i), res0);
+                _mm256_storeu_pd(out.add(i + 4), res1);
+            } else {
+                for k in 0..8 {
+                    *out.add(i + k) = ln_one::<true>(*x.add(i + k));
+                }
+            }
+        }
+        i += 8;
+    }
+    while i < n {
+        // SAFETY: `i < n`.
+        unsafe {
+            *out.add(i) = ln_one::<true>(*x.add(i));
+        }
+        i += 1;
+    }
+}
+
+/// 2×4 unrolled branch-free AVX2+FMA `tanh` using the single-path `expm1(-2|x|)` identity.
+///
+/// Evaluates `f = exp(r) - 1 = r + r^2 * P(r)` with a 4-level Estrin polynomial (zero division
+/// inside the exponential) and finishes with a single `vdivpd`:
+/// `tanh(|x|) = ((1 - s) - s * f) / ((1 + s) + s * f)` for every `x` (including `|x| < 0.25`,
+/// subnormals, `±inf`, and `NaN`) with zero scalar fallback.
+#[cfg(all(
+    target_arch = "x86_64",
+    any(not(miri), all(target_feature = "avx2", target_feature = "fma"))
+))]
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_lines, clippy::similar_names)]
+unsafe fn tanh_avx2(x: *const f64, out: *mut f64, n: usize) {
+    use core::arch::x86_64::{
+        _CMP_GT_OQ, _mm256_add_epi64, _mm256_add_pd, _mm256_and_pd, _mm256_blendv_pd,
+        _mm256_castpd_si256, _mm256_castsi256_pd, _mm256_cmp_pd, _mm256_div_pd, _mm256_fmadd_pd,
+        _mm256_fnmadd_pd, _mm256_loadu_pd, _mm256_mul_pd, _mm256_or_pd, _mm256_set1_epi64x,
+        _mm256_set1_pd, _mm256_slli_epi64, _mm256_storeu_pd, _mm256_sub_pd,
+    };
+
+    let abs_mask = _mm256_castsi256_pd(_mm256_set1_epi64x(0x7FFF_FFFF_FFFF_FFFF_u64.cast_signed()));
+    let sign_mask = _mm256_castsi256_pd(_mm256_set1_epi64x(i64::MIN));
+    let sat = _mm256_set1_pd(TANH_SAT);
+    let neg_two = _mm256_set1_pd(-2.0);
+    let log2_e = _mm256_set1_pd(core::f64::consts::LOG2_E);
+    let round_magic = _mm256_set1_pd(ROUND_MAGIC);
+    let ln2_hi = _mm256_set1_pd(LN2_HI);
+    let ln2_lo = _mm256_set1_pd(LN2_LO);
+    let bias_1023 = _mm256_set1_epi64x(1023);
+    let one = _mm256_set1_pd(1.0);
+    let c0 = _mm256_set1_pd(0.5);
+    let c1 = _mm256_set1_pd(1.666_666_666_666_666_6e-1);
+    let c2 = _mm256_set1_pd(4.166_666_666_666_666_4e-2);
+    let c3 = _mm256_set1_pd(8.333_333_333_333_333e-3);
+    let c4 = _mm256_set1_pd(1.388_888_888_888_889e-3);
+    let c5 = _mm256_set1_pd(1.984_126_984_126_984e-4);
+    let c6 = _mm256_set1_pd(2.480_158_730_158_73e-5);
+    let c7 = _mm256_set1_pd(2.755_731_922_398_589_3e-6);
+    let c8 = _mm256_set1_pd(2.755_731_922_398_589e-7);
+    let c9 = _mm256_set1_pd(2.505_210_838_544_172e-8);
+    let c10 = _mm256_set1_pd(2.087_675_698_786_81e-9);
+    let c11 = _mm256_set1_pd(1.605_904_383_682_161_3e-10);
+
+    let mut i = 0_usize;
+    while i + 8 <= n {
+        // SAFETY: `i + 8 <= n`, so loads/stores at `i..i+8` are in bounds.
+        unsafe {
+            let x0 = _mm256_loadu_pd(x.add(i));
+            let x1 = _mm256_loadu_pd(x.add(i + 4));
+            let a0 = _mm256_and_pd(x0, abs_mask);
+            let a1 = _mm256_and_pd(x1, abs_mask);
+            let a0 = _mm256_blendv_pd(a0, sat, _mm256_cmp_pd::<_CMP_GT_OQ>(a0, sat));
+            let a1 = _mm256_blendv_pd(a1, sat, _mm256_cmp_pd::<_CMP_GT_OQ>(a1, sat));
+
+            let y0 = _mm256_mul_pd(neg_two, a0);
+            let y1 = _mm256_mul_pd(neg_two, a1);
+            let sh0 = _mm256_fmadd_pd(y0, log2_e, round_magic);
+            let sh1 = _mm256_fmadd_pd(y1, log2_e, round_magic);
+            let k0 = _mm256_sub_pd(sh0, round_magic);
+            let k1 = _mm256_sub_pd(sh1, round_magic);
+            let hi0 = _mm256_fnmadd_pd(k0, ln2_hi, y0);
+            let hi1 = _mm256_fnmadd_pd(k1, ln2_hi, y1);
+            let lo0 = _mm256_mul_pd(k0, ln2_lo);
+            let lo1 = _mm256_mul_pd(k1, ln2_lo);
+            let r0 = _mm256_sub_pd(hi0, lo0);
+            let r1 = _mm256_sub_pd(hi1, lo1);
+
+            let r2_0 = _mm256_mul_pd(r0, r0);
+            let r2_1 = _mm256_mul_pd(r1, r1);
+            let r4_0 = _mm256_mul_pd(r2_0, r2_0);
+            let r4_1 = _mm256_mul_pd(r2_1, r2_1);
+            let r8_0 = _mm256_mul_pd(r4_0, r4_0);
+            let r8_1 = _mm256_mul_pd(r4_1, r4_1);
+
+            let p01_0 = _mm256_fmadd_pd(r0, c1, c0);
+            let p01_1 = _mm256_fmadd_pd(r1, c1, c0);
+            let p23_0 = _mm256_fmadd_pd(r0, c3, c2);
+            let p23_1 = _mm256_fmadd_pd(r1, c3, c2);
+            let p45_0 = _mm256_fmadd_pd(r0, c5, c4);
+            let p45_1 = _mm256_fmadd_pd(r1, c5, c4);
+            let p67_0 = _mm256_fmadd_pd(r0, c7, c6);
+            let p67_1 = _mm256_fmadd_pd(r1, c7, c6);
+            let p89_0 = _mm256_fmadd_pd(r0, c9, c8);
+            let p89_1 = _mm256_fmadd_pd(r1, c9, c8);
+            let pab_0 = _mm256_fmadd_pd(r0, c11, c10);
+            let pab_1 = _mm256_fmadd_pd(r1, c11, c10);
+
+            let p03_0 = _mm256_fmadd_pd(r2_0, p23_0, p01_0);
+            let p03_1 = _mm256_fmadd_pd(r2_1, p23_1, p01_1);
+            let p47_0 = _mm256_fmadd_pd(r2_0, p67_0, p45_0);
+            let p47_1 = _mm256_fmadd_pd(r2_1, p67_1, p45_1);
+            let p8b_0 = _mm256_fmadd_pd(r2_0, pab_0, p89_0);
+            let p8b_1 = _mm256_fmadd_pd(r2_1, pab_1, p89_1);
+
+            let p07_0 = _mm256_fmadd_pd(r4_0, p47_0, p03_0);
+            let p07_1 = _mm256_fmadd_pd(r4_1, p47_1, p03_1);
+            let p0 = _mm256_fmadd_pd(r8_0, p8b_0, p07_0);
+            let p1 = _mm256_fmadd_pd(r8_1, p8b_1, p07_1);
+            let f0 = _mm256_fmadd_pd(r2_0, p0, r0);
+            let f1 = _mm256_fmadd_pd(r2_1, p1, r1);
+
+            let s0 = _mm256_castsi256_pd(_mm256_slli_epi64::<52>(_mm256_add_epi64(
+                _mm256_castpd_si256(sh0),
+                bias_1023,
+            )));
+            let s1 = _mm256_castsi256_pd(_mm256_slli_epi64::<52>(_mm256_add_epi64(
+                _mm256_castpd_si256(sh1),
+                bias_1023,
+            )));
+            let sf0 = _mm256_mul_pd(s0, f0);
+            let sf1 = _mm256_mul_pd(s1, f1);
+            let num0 = _mm256_sub_pd(_mm256_sub_pd(one, s0), sf0);
+            let num1 = _mm256_sub_pd(_mm256_sub_pd(one, s1), sf1);
+            let den0 = _mm256_add_pd(_mm256_add_pd(one, s0), sf0);
+            let den1 = _mm256_add_pd(_mm256_add_pd(one, s1), sf1);
+
+            let mag0 = _mm256_div_pd(num0, den0);
+            let mag1 = _mm256_div_pd(num1, den1);
+            let res0 = _mm256_or_pd(mag0, _mm256_and_pd(x0, sign_mask));
+            let res1 = _mm256_or_pd(mag1, _mm256_and_pd(x1, sign_mask));
+            _mm256_storeu_pd(out.add(i), res0);
+            _mm256_storeu_pd(out.add(i + 4), res1);
+        }
+        i += 8;
+    }
+    while i < n {
+        // SAFETY: `i < n`.
+        unsafe {
+            *out.add(i) = tanh_one::<true>(*x.add(i));
+        }
+        i += 1;
+    }
+}
+#[inline(always)]
+fn exp_neg_abs_and_ln1p_loop<const FMA: bool>(x: &[f64], ex_out: &mut [f64], tail_out: &mut [f64]) {
+    const BLOCK: usize = 256;
+    for ((ex, tail), xb) in ex_out
+        .chunks_mut(BLOCK)
+        .zip(tail_out.chunks_mut(BLOCK))
+        .zip(x.chunks(BLOCK))
+    {
+        for (e, &xi) in ex.iter_mut().zip(xb) {
+            *e = exp_one::<FMA>(-xi.abs());
+        }
+        for (t, &e) in tail.iter_mut().zip(ex.iter()) {
+            *t = ln_1p_unit::<FMA>(e);
+        }
+    }
+}
+
+dispatch!(
+    /// `ex_out[i] = exp(-|x[i]|)` and `tail_out[i] = ln(1 + ex_out[i])` without cancellation.
+    exp_neg_abs_and_ln1p, exp_neg_abs_and_ln1p_loop,
+    (x: &[f64], ex_out: &mut [f64], tail_out: &mut [f64])
+);
+
+/// Exact scalar fallback for one row `r` of a column-major `rows x cols` matrix `x`.
+fn log_sum_exp_col_row_fallback(
+    rows: usize,
+    cols: usize,
+    r: usize,
+    x: &[f64],
+    out: &mut [f64],
+    softmax: &mut [f64],
+) {
+    let mut m = x[r];
+    for j in 1..cols {
+        let v = x[j * rows + r];
+        if v.is_nan() || v > m {
+            m = v;
+        }
+    }
+    if m.is_finite() {
+        let mut sum = 0.0_f64;
+        for j in 0..cols {
+            let e = exp_one::<false>(x[j * rows + r] - m);
+            softmax[j * rows + r] = e;
+            sum += e;
+        }
+        let inv = 1.0 / sum;
+        for j in 0..cols {
+            softmax[j * rows + r] *= inv;
+        }
+        out[r] = m + sum.ln();
+    } else if m == f64::NEG_INFINITY {
+        for j in 0..cols {
+            softmax[j * rows + r] = 0.0;
+        }
+        out[r] = f64::NEG_INFINITY;
+    } else {
+        for j in 0..cols {
+            softmax[j * rows + r] = f64::NAN;
+        }
+        out[r] = m;
+    }
+}
+
+/// Column-major row-wise `log_sum_exp` and normalized softmax weights.
+///
+/// `x` and `softmax` are column-major `rows x cols` (`entry(r, j)` at `j * rows + r`), and
+/// `out` has length `rows`. Processes blocks of up to 64 rows so `maxes` and `sums` stay
+/// L1-resident and every vector operation across rows runs unit-stride with zero index
+/// gathers/scatters.
+///
+/// # Panics
+/// Panics if `x.len() != rows * cols`, `out.len() != rows`, or
+/// (`cols >= 2 && softmax.len() != rows * cols`).
+pub fn log_sum_exp_cols(rows: usize, cols: usize, x: &[f64], out: &mut [f64], softmax: &mut [f64]) {
+    assert_eq!(x.len(), rows * cols);
+    assert_eq!(out.len(), rows);
+    if rows == 0 {
+        return;
+    }
+    if cols == 0 {
+        out.fill(f64::NEG_INFINITY);
+        return;
+    }
+    if cols == 1 {
+        out.copy_from_slice(x);
+        return;
+    }
+    assert_eq!(softmax.len(), rows * cols);
+
+    #[cfg(all(
+        target_arch = "x86_64",
+        any(not(miri), all(target_feature = "avx2", target_feature = "fma"))
+    ))]
+    if cfg!(all(target_feature = "avx2", target_feature = "fma"))
+        || std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma")
+    {
+        // SAFETY: Runtime or compile-time check confirmed AVX2 + FMA; slice lengths were asserted above.
+        unsafe { log_sum_exp_cols_avx2(rows, cols, x, out, softmax) };
+        return;
+    }
+
+    log_sum_exp_cols_scalar(rows, cols, x, out, softmax);
+}
+
+fn log_sum_exp_cols_scalar(
+    rows: usize,
+    cols: usize,
+    x: &[f64],
+    out: &mut [f64],
+    softmax: &mut [f64],
+) {
+    const BLOCK: usize = 64;
+    let mut maxes = [0.0_f64; BLOCK];
+    let mut sums = [0.0_f64; BLOCK];
+    let mut shifted = [0.0_f64; BLOCK];
+    let mut ln_sums = [0.0_f64; BLOCK];
+
+    let mut r0 = 0_usize;
+    while r0 < rows {
+        let nr = (rows - r0).min(BLOCK);
+        maxes[..nr].copy_from_slice(&x[r0..r0 + nr]);
+        for j in 1..cols {
+            let col = &x[j * rows + r0..j * rows + r0 + nr];
+            for r in 0..nr {
+                let v = col[r];
+                if v.is_nan() || v > maxes[r] {
+                    maxes[r] = v;
+                }
+            }
+        }
+        let mut all_finite = true;
+        for &m in &maxes[..nr] {
+            all_finite &= m.is_finite();
+        }
+        if all_finite {
+            sums[..nr].fill(0.0);
+            for j in 0..cols {
+                let col = &x[j * rows + r0..j * rows + r0 + nr];
+                let w_col = &mut softmax[j * rows + r0..j * rows + r0 + nr];
+                for r in 0..nr {
+                    shifted[r] = col[r] - maxes[r];
+                }
+                exp_loop::<false>(&shifted[..nr], w_col);
+                for r in 0..nr {
+                    sums[r] += w_col[r];
+                }
+            }
+            let mut sums_ok = true;
+            for &s in &sums[..nr] {
+                sums_ok &= s.is_finite() && s > 0.0;
+            }
+            if sums_ok {
+                ln_loop::<false>(&sums[..nr], &mut ln_sums[..nr]);
+                for r in 0..nr {
+                    out[r0 + r] = maxes[r] + ln_sums[r];
+                    sums[r] = 1.0 / sums[r];
+                }
+                for j in 0..cols {
+                    let w_col = &mut softmax[j * rows + r0..j * rows + r0 + nr];
+                    for r in 0..nr {
+                        w_col[r] *= sums[r];
+                    }
+                }
+                r0 += nr;
+                continue;
+            }
+        }
+        for r in 0..nr {
+            log_sum_exp_col_row_fallback(rows, cols, r0 + r, x, out, softmax);
+        }
+        r0 += nr;
+    }
+}
+
+/// Column-major AVX2+FMA `log_sum_exp` + softmax with fused `x - max -> exp -> sum` pass.
+#[cfg(all(
+    target_arch = "x86_64",
+    any(not(miri), all(target_feature = "avx2", target_feature = "fma"))
+))]
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_lines, clippy::similar_names)]
+unsafe fn log_sum_exp_cols_avx2(
+    rows: usize,
+    cols: usize,
+    x: &[f64],
+    out: &mut [f64],
+    softmax: &mut [f64],
+) {
+    use core::arch::x86_64::{
+        _CMP_GT_OQ, _CMP_LT_OQ, _mm256_add_epi64, _mm256_add_pd, _mm256_and_pd, _mm256_blendv_pd,
+        _mm256_castpd_si256, _mm256_castsi256_pd, _mm256_cmp_pd, _mm256_div_pd, _mm256_fmadd_pd,
+        _mm256_fmsub_pd, _mm256_fnmadd_pd, _mm256_loadu_pd, _mm256_max_pd, _mm256_movemask_pd,
+        _mm256_mul_pd, _mm256_set1_epi64x, _mm256_set1_pd, _mm256_setzero_pd, _mm256_slli_epi64,
+        _mm256_storeu_pd, _mm256_sub_pd,
+    };
+
+    const BLOCK: usize = 64;
+    let mut maxes = [0.0_f64; BLOCK];
+    let mut sums = [0.0_f64; BLOCK];
+    let mut ln_sums = [0.0_f64; BLOCK];
+
+    let log2_e = _mm256_set1_pd(core::f64::consts::LOG2_E);
+    let round_magic = _mm256_set1_pd(ROUND_MAGIC);
+    let ln2_hi = _mm256_set1_pd(LN2_HI);
+    let ln2_lo = _mm256_set1_pd(LN2_LO);
+    let bias_1022 = _mm256_set1_epi64x(1022);
+    let one = _mm256_set1_pd(1.0);
+    let two = _mm256_set1_pd(2.0);
+    let zero = _mm256_setzero_pd();
+    let exp_min = _mm256_set1_pd(EXP_MIN);
+    let neg_inf = _mm256_set1_pd(f64::NEG_INFINITY);
+    let pos_inf = _mm256_set1_pd(f64::INFINITY);
+    let c0 = _mm256_set1_pd(EXP_C0);
+    let c1 = _mm256_set1_pd(EXP_C1);
+    let c2 = _mm256_set1_pd(EXP_C2);
+    let c3 = _mm256_set1_pd(EXP_C3);
+    let c4 = _mm256_set1_pd(EXP_C4);
+    let c5 = _mm256_set1_pd(EXP_C5);
+    let c6 = _mm256_set1_pd(EXP_C6);
+    let c7 = _mm256_set1_pd(EXP_C7);
+    let c8 = _mm256_set1_pd(EXP_C8);
+    let c9 = _mm256_set1_pd(EXP_C9);
+    let c10 = _mm256_set1_pd(EXP_C10);
+    let c11 = _mm256_set1_pd(EXP_C11);
+
+    let x_ptr = x.as_ptr();
+
+    let mut r0 = 0_usize;
+    while r0 < rows {
+        let nr = (rows - r0).min(BLOCK);
+        // 1. Row max across columns (unit-stride across rows, 8 rows per iteration).
+        maxes[..nr].copy_from_slice(&x[r0..r0 + nr]);
+        {
+            let m_ptr = maxes.as_mut_ptr();
+            for j in 1..cols {
+                // SAFETY: `j * rows + r0 + nr <= rows * cols` and `nr <= BLOCK`.
+                unsafe {
+                    let col = x_ptr.add(j * rows + r0);
+                    let mut i = 0_usize;
+                    while i + 8 <= nr {
+                        let m0 = _mm256_loadu_pd(m_ptr.add(i));
+                        let m1 = _mm256_loadu_pd(m_ptr.add(i + 4));
+                        let v0 = _mm256_loadu_pd(col.add(i));
+                        let v1 = _mm256_loadu_pd(col.add(i + 4));
+                        _mm256_storeu_pd(m_ptr.add(i), _mm256_max_pd(m0, v0));
+                        _mm256_storeu_pd(m_ptr.add(i + 4), _mm256_max_pd(m1, v1));
+                        i += 8;
+                    }
+                    while i + 4 <= nr {
+                        let m0 = _mm256_loadu_pd(m_ptr.add(i));
+                        let v0 = _mm256_loadu_pd(col.add(i));
+                        _mm256_storeu_pd(m_ptr.add(i), _mm256_max_pd(m0, v0));
+                        i += 4;
+                    }
+                    while i < nr {
+                        let v = *col.add(i);
+                        let m = *m_ptr.add(i);
+                        if v.is_nan() || v > m {
+                            *m_ptr.add(i) = v;
+                        }
+                        i += 1;
+                    }
+                }
+            }
+        }
+
+        // Check that all row maxima in this block are finite.
+        let mut all_finite = true;
+        {
+            let m_ptr = maxes.as_ptr();
+            let mut i = 0_usize;
+            while i + 4 <= nr {
+                // SAFETY: `i + 4 <= nr <= BLOCK`.
+                unsafe {
+                    let m0 = _mm256_loadu_pd(m_ptr.add(i));
+                    let ok = _mm256_and_pd(
+                        _mm256_cmp_pd::<_CMP_GT_OQ>(m0, neg_inf),
+                        _mm256_cmp_pd::<_CMP_LT_OQ>(m0, pos_inf),
+                    );
+                    if _mm256_movemask_pd(ok) != 0b1111 {
+                        all_finite = false;
+                        break;
+                    }
+                }
+                i += 4;
+            }
+            if all_finite {
+                while i < nr {
+                    all_finite &= maxes[i].is_finite();
+                    i += 1;
+                }
+            }
+        }
+
+        if all_finite {
+            // 2. Fused shift -> division-free exp -> store to `softmax` & accumulate `sums`.
+            sums[..nr].fill(0.0);
+            {
+                let m_ptr = maxes.as_ptr();
+                let s_ptr = sums.as_mut_ptr();
+                let w_ptr = softmax.as_mut_ptr();
+                for j in 0..cols {
+                    // SAFETY: `j * rows + r0 + nr <= rows * cols` and `nr <= BLOCK`.
+                    unsafe {
+                        let col = x_ptr.add(j * rows + r0);
+                        let wcol = w_ptr.add(j * rows + r0);
+                        let mut i = 0_usize;
+                        while i + 8 <= nr {
+                            let d0 = _mm256_sub_pd(
+                                _mm256_loadu_pd(col.add(i)),
+                                _mm256_loadu_pd(m_ptr.add(i)),
+                            );
+                            let d1 = _mm256_sub_pd(
+                                _mm256_loadu_pd(col.add(i + 4)),
+                                _mm256_loadu_pd(m_ptr.add(i + 4)),
+                            );
+                            let sh0 = _mm256_fmadd_pd(d0, log2_e, round_magic);
+                            let sh1 = _mm256_fmadd_pd(d1, log2_e, round_magic);
+                            let k0 = _mm256_sub_pd(sh0, round_magic);
+                            let k1 = _mm256_sub_pd(sh1, round_magic);
+                            let hi0 = _mm256_fnmadd_pd(k0, ln2_hi, d0);
+                            let hi1 = _mm256_fnmadd_pd(k1, ln2_hi, d1);
+                            let lo0 = _mm256_mul_pd(k0, ln2_lo);
+                            let lo1 = _mm256_mul_pd(k1, ln2_lo);
+                            let r0v = _mm256_sub_pd(hi0, lo0);
+                            let r1v = _mm256_sub_pd(hi1, lo1);
+                            let r2_0 = _mm256_mul_pd(r0v, r0v);
+                            let r2_1 = _mm256_mul_pd(r1v, r1v);
+                            let r4_0 = _mm256_mul_pd(r2_0, r2_0);
+                            let r4_1 = _mm256_mul_pd(r2_1, r2_1);
+                            let r8_0 = _mm256_mul_pd(r4_0, r4_0);
+                            let r8_1 = _mm256_mul_pd(r4_1, r4_1);
+
+                            let p01_0 = _mm256_fmadd_pd(r0v, c1, c0);
+                            let p01_1 = _mm256_fmadd_pd(r1v, c1, c0);
+                            let p23_0 = _mm256_fmadd_pd(r0v, c3, c2);
+                            let p23_1 = _mm256_fmadd_pd(r1v, c3, c2);
+                            let p45_0 = _mm256_fmadd_pd(r0v, c5, c4);
+                            let p45_1 = _mm256_fmadd_pd(r1v, c5, c4);
+                            let p67_0 = _mm256_fmadd_pd(r0v, c7, c6);
+                            let p67_1 = _mm256_fmadd_pd(r1v, c7, c6);
+                            let p89_0 = _mm256_fmadd_pd(r0v, c9, c8);
+                            let p89_1 = _mm256_fmadd_pd(r1v, c9, c8);
+                            let pab_0 = _mm256_fmadd_pd(r0v, c11, c10);
+                            let pab_1 = _mm256_fmadd_pd(r1v, c11, c10);
+
+                            let p03_0 = _mm256_fmadd_pd(r2_0, p23_0, p01_0);
+                            let p03_1 = _mm256_fmadd_pd(r2_1, p23_1, p01_1);
+                            let p47_0 = _mm256_fmadd_pd(r2_0, p67_0, p45_0);
+                            let p47_1 = _mm256_fmadd_pd(r2_1, p67_1, p45_1);
+                            let p8b_0 = _mm256_fmadd_pd(r2_0, pab_0, p89_0);
+                            let p8b_1 = _mm256_fmadd_pd(r2_1, pab_1, p89_1);
+
+                            let p07_0 = _mm256_fmadd_pd(r4_0, p47_0, p03_0);
+                            let p07_1 = _mm256_fmadd_pd(r4_1, p47_1, p03_1);
+                            let p0 = _mm256_fmadd_pd(r8_0, p8b_0, p07_0);
+                            let p1 = _mm256_fmadd_pd(r8_1, p8b_1, p07_1);
+                            let y0 = _mm256_add_pd(
+                                one,
+                                _mm256_add_pd(hi0, _mm256_fmsub_pd(r2_0, p0, lo0)),
+                            );
+                            let y1 = _mm256_add_pd(
+                                one,
+                                _mm256_add_pd(hi1, _mm256_fmsub_pd(r2_1, p1, lo1)),
+                            );
+
+                            let hs0 = _mm256_castsi256_pd(_mm256_slli_epi64::<52>(
+                                _mm256_add_epi64(_mm256_castpd_si256(sh0), bias_1022),
+                            ));
+                            let hs1 = _mm256_castsi256_pd(_mm256_slli_epi64::<52>(
+                                _mm256_add_epi64(_mm256_castpd_si256(sh1), bias_1022),
+                            ));
+                            let e0 = _mm256_blendv_pd(
+                                _mm256_mul_pd(_mm256_mul_pd(y0, hs0), two),
+                                zero,
+                                _mm256_cmp_pd::<_CMP_LT_OQ>(d0, exp_min),
+                            );
+                            let e1 = _mm256_blendv_pd(
+                                _mm256_mul_pd(_mm256_mul_pd(y1, hs1), two),
+                                zero,
+                                _mm256_cmp_pd::<_CMP_LT_OQ>(d1, exp_min),
+                            );
+                            _mm256_storeu_pd(wcol.add(i), e0);
+                            _mm256_storeu_pd(wcol.add(i + 4), e1);
+                            _mm256_storeu_pd(
+                                s_ptr.add(i),
+                                _mm256_add_pd(_mm256_loadu_pd(s_ptr.add(i)), e0),
+                            );
+                            _mm256_storeu_pd(
+                                s_ptr.add(i + 4),
+                                _mm256_add_pd(_mm256_loadu_pd(s_ptr.add(i + 4)), e1),
+                            );
+                            i += 8;
+                        }
+                        while i + 4 <= nr {
+                            let d0 = _mm256_sub_pd(
+                                _mm256_loadu_pd(col.add(i)),
+                                _mm256_loadu_pd(m_ptr.add(i)),
+                            );
+                            let sh0 = _mm256_fmadd_pd(d0, log2_e, round_magic);
+                            let k0 = _mm256_sub_pd(sh0, round_magic);
+                            let hi0 = _mm256_fnmadd_pd(k0, ln2_hi, d0);
+                            let lo0 = _mm256_mul_pd(k0, ln2_lo);
+                            let r0v = _mm256_sub_pd(hi0, lo0);
+                            let r2_0 = _mm256_mul_pd(r0v, r0v);
+                            let r4_0 = _mm256_mul_pd(r2_0, r2_0);
+                            let r8_0 = _mm256_mul_pd(r4_0, r4_0);
+                            let p03_0 = _mm256_fmadd_pd(
+                                r2_0,
+                                _mm256_fmadd_pd(r0v, c3, c2),
+                                _mm256_fmadd_pd(r0v, c1, c0),
+                            );
+                            let p47_0 = _mm256_fmadd_pd(
+                                r2_0,
+                                _mm256_fmadd_pd(r0v, c7, c6),
+                                _mm256_fmadd_pd(r0v, c5, c4),
+                            );
+                            let p8b_0 = _mm256_fmadd_pd(
+                                r2_0,
+                                _mm256_fmadd_pd(r0v, c11, c10),
+                                _mm256_fmadd_pd(r0v, c9, c8),
+                            );
+                            let p0 =
+                                _mm256_fmadd_pd(r8_0, p8b_0, _mm256_fmadd_pd(r4_0, p47_0, p03_0));
+                            let y0 = _mm256_add_pd(
+                                one,
+                                _mm256_add_pd(hi0, _mm256_fmsub_pd(r2_0, p0, lo0)),
+                            );
+                            let hs0 = _mm256_castsi256_pd(_mm256_slli_epi64::<52>(
+                                _mm256_add_epi64(_mm256_castpd_si256(sh0), bias_1022),
+                            ));
+                            let e0 = _mm256_blendv_pd(
+                                _mm256_mul_pd(_mm256_mul_pd(y0, hs0), two),
+                                zero,
+                                _mm256_cmp_pd::<_CMP_LT_OQ>(d0, exp_min),
+                            );
+                            _mm256_storeu_pd(wcol.add(i), e0);
+                            _mm256_storeu_pd(
+                                s_ptr.add(i),
+                                _mm256_add_pd(_mm256_loadu_pd(s_ptr.add(i)), e0),
+                            );
+                            i += 4;
+                        }
+                        while i < nr {
+                            let e = exp_one::<true>(*col.add(i) - *m_ptr.add(i));
+                            *wcol.add(i) = e;
+                            *s_ptr.add(i) += e;
+                            i += 1;
+                        }
+                    }
+                }
+            }
+
+            // Verify all sums are finite and positive (catches any hidden NaN from `_mm256_max_pd`).
+            let mut sums_ok = true;
+            {
+                let s_ptr = sums.as_ptr();
+                let mut i = 0_usize;
+                while i + 4 <= nr {
+                    // SAFETY: `i + 4 <= nr <= BLOCK`.
+                    unsafe {
+                        let s0 = _mm256_loadu_pd(s_ptr.add(i));
+                        let ok = _mm256_and_pd(
+                            _mm256_cmp_pd::<_CMP_GT_OQ>(s0, zero),
+                            _mm256_cmp_pd::<_CMP_LT_OQ>(s0, pos_inf),
+                        );
+                        if _mm256_movemask_pd(ok) != 0b1111 {
+                            sums_ok = false;
+                            break;
+                        }
+                    }
+                    i += 4;
+                }
+                if sums_ok {
+                    while i < nr {
+                        sums_ok &= sums[i].is_finite() && sums[i] > 0.0;
+                        i += 1;
+                    }
+                }
+            }
+
+            if sums_ok {
+                // 3. `out = max + ln(sum)` and `sums = 1 / sum`.
+                // SAFETY: `nr <= BLOCK`; both pointers are valid for `nr` elements.
+                unsafe { ln_avx2(sums.as_ptr(), ln_sums.as_mut_ptr(), nr) };
+                {
+                    let m_ptr = maxes.as_ptr();
+                    let ls_ptr = ln_sums.as_ptr();
+                    let s_ptr = sums.as_mut_ptr();
+                    let o_ptr = out.as_mut_ptr();
+                    let mut i = 0_usize;
+                    while i + 4 <= nr {
+                        // SAFETY: `i + 4 <= nr <= BLOCK` and `r0 + i + 4 <= rows`.
+                        unsafe {
+                            let m0 = _mm256_loadu_pd(m_ptr.add(i));
+                            let l0 = _mm256_loadu_pd(ls_ptr.add(i));
+                            let s0 = _mm256_loadu_pd(s_ptr.add(i));
+                            _mm256_storeu_pd(o_ptr.add(r0 + i), _mm256_add_pd(m0, l0));
+                            _mm256_storeu_pd(s_ptr.add(i), _mm256_div_pd(one, s0));
+                        }
+                        i += 4;
+                    }
+                    while i < nr {
+                        // SAFETY: `i < nr <= BLOCK` and `r0 + i < rows`.
+                        unsafe {
+                            *o_ptr.add(r0 + i) = *m_ptr.add(i) + *ls_ptr.add(i);
+                            *s_ptr.add(i) = 1.0 / *s_ptr.add(i);
+                        }
+                        i += 1;
+                    }
+                }
+
+                // 4. Normalize softmax weights across columns (unit-stride AVX2).
+                {
+                    let s_ptr = sums.as_ptr();
+                    let w_ptr = softmax.as_mut_ptr();
+                    for j in 0..cols {
+                        // SAFETY: `j * rows + r0 + nr <= rows * cols` and `nr <= BLOCK`.
+                        unsafe {
+                            let wcol = w_ptr.add(j * rows + r0);
+                            let mut i = 0_usize;
+                            while i + 8 <= nr {
+                                let w0 = _mm256_loadu_pd(wcol.add(i));
+                                let w1 = _mm256_loadu_pd(wcol.add(i + 4));
+                                let inv0 = _mm256_loadu_pd(s_ptr.add(i));
+                                let inv1 = _mm256_loadu_pd(s_ptr.add(i + 4));
+                                _mm256_storeu_pd(wcol.add(i), _mm256_mul_pd(w0, inv0));
+                                _mm256_storeu_pd(wcol.add(i + 4), _mm256_mul_pd(w1, inv1));
+                                i += 8;
+                            }
+                            while i + 4 <= nr {
+                                let w0 = _mm256_loadu_pd(wcol.add(i));
+                                let inv0 = _mm256_loadu_pd(s_ptr.add(i));
+                                _mm256_storeu_pd(wcol.add(i), _mm256_mul_pd(w0, inv0));
+                                i += 4;
+                            }
+                            while i < nr {
+                                *wcol.add(i) *= *s_ptr.add(i);
+                                i += 1;
+                            }
+                        }
+                    }
+                }
+                r0 += nr;
+                continue;
+            }
+        }
+
+        for r in 0..nr {
+            log_sum_exp_col_row_fallback(rows, cols, r0 + r, x, out, softmax);
+        }
+        r0 += nr;
+    }
+}
+
 dispatch!(
     /// `out[i] = ln(1 + exp(x[i]))` and its derivative `sigmoid[i] = 1 / (1 + exp(-x[i]))`.
     softplus, softplus_loop, (x: &[f64], out: &mut [f64], sigmoid: &mut [f64])
@@ -247,6 +2203,99 @@ pub enum Operand<'a> {
     Slice(&'a [f64]),
     /// The same value for every element.
     Same(f64),
+}
+
+/// Inline `out[i] = f(a[i], b[i])` for callers already compiled under a target-feature dispatch.
+#[inline(always)]
+pub fn zip_with_inlined(f: impl Fn(f64, f64) -> f64, a: Operand, b: Operand, out: &mut [f64]) {
+    let n = out.len();
+    match (a, b) {
+        (Operand::Slice(a), Operand::Slice(b)) => {
+            let (a, b) = (&a[..n], &b[..n]);
+            for i in 0..n {
+                out[i] = f(a[i], b[i]);
+            }
+        }
+        (Operand::Slice(a), Operand::Same(b)) => {
+            for (o, &a) in out.iter_mut().zip(&a[..n]) {
+                *o = f(a, b);
+            }
+        }
+        (Operand::Same(a), Operand::Slice(b)) => {
+            for (o, &b) in out.iter_mut().zip(&b[..n]) {
+                *o = f(a, b);
+            }
+        }
+        (Operand::Same(a), Operand::Same(b)) => out.fill(f(a, b)),
+    }
+}
+
+/// Inline `dst[i] += x[i] * k[i]` for callers already compiled under a target-feature dispatch.
+#[inline(always)]
+pub fn add_product_inlined<const FMA: bool>(dst: &mut [f64], x: &[f64], k: Operand) {
+    match k {
+        Operand::Slice(k) => add_product_loop::<FMA>(dst, x, k),
+        Operand::Same(k) => {
+            for (d, &xi) in dst.iter_mut().zip(x) {
+                *d = madd::<FMA>(xi, k, *d);
+            }
+        }
+    }
+}
+
+/// Inline `dst[i] += g[i] * sign(x[i])`.
+#[inline(always)]
+pub fn add_abs_grad_inlined<const FMA: bool>(dst: &mut [f64], g: &[f64], x: &[f64]) {
+    add_abs_grad_loop::<FMA>(dst, g, x);
+}
+
+/// Inline `dst[i] += g[i] * (2 * x[i])`.
+#[inline(always)]
+pub fn add_square_grad_inlined<const FMA: bool>(dst: &mut [f64], g: &[f64], x: &[f64]) {
+    add_square_grad_loop::<FMA>(dst, g, x);
+}
+
+/// Inline `dst[i] += g[i] / x[i]` (zero when `g[i] == 0`).
+#[inline(always)]
+pub fn add_ln_grad_inlined<const FMA: bool>(dst: &mut [f64], g: &[f64], x: &[f64]) {
+    add_ln_grad_loop::<FMA>(dst, g, x);
+}
+
+/// Inline `dst[i] -= g[i] * out[i]^2` (zero when `g[i] == 0`).
+#[inline(always)]
+pub fn add_recip_grad_inlined<const FMA: bool>(dst: &mut [f64], g: &[f64], out: &[f64]) {
+    add_recip_grad_loop::<FMA>(dst, g, out);
+}
+
+/// Inline `dst[i] += 0.5 * g[i] / out[i]` (zero when `g[i] == 0 || out[i] == 0`).
+#[inline(always)]
+pub fn add_sqrt_grad_inlined<const FMA: bool>(dst: &mut [f64], g: &[f64], out: &[f64]) {
+    add_sqrt_grad_loop::<FMA>(dst, g, out);
+}
+
+/// Inline `dst[i] += g[i] * (1 - out[i]^2)`.
+#[inline(always)]
+pub fn add_tanh_grad_inlined<const FMA: bool>(dst: &mut [f64], g: &[f64], out: &[f64]) {
+    add_tanh_grad_loop::<FMA>(dst, g, out);
+}
+
+/// Inline `out[i] = hypot(a[i], b[i])`.
+#[inline(always)]
+pub fn hypot_inlined<const FMA: bool>(a: &[f64], b: &[f64], out: &mut [f64]) {
+    hypot_loop::<FMA>(a, b, out);
+}
+
+/// Inline reverse-mode VJP of [`hypot`].
+#[inline(always)]
+pub fn hypot_grad_inlined<const FMA: bool>(
+    a: &[f64],
+    b: &[f64],
+    out: &[f64],
+    g: &[f64],
+    ga: &mut [f64],
+    gb: &mut [f64],
+) {
+    hypot_grad_loop::<FMA>(a, b, out, g, ga, gb);
 }
 
 /// `out[i] = f(a[i], b[i])`, compiled for the widest vectors the CPU supports.
@@ -453,6 +2502,104 @@ mod tests {
         let mut nan = [0.0];
         tanh(&[f64::NAN], &mut nan);
         assert!(nan[0].is_nan());
+
+        // Exact odd symmetry `tanh(-x) == -tanh(x)` and monotonicity on `[-20, 20]`.
+        let mono_x: Vec<f64> = (-2000..=2000).map(|i| f64::from(i) * 0.01).collect();
+        let neg_x: Vec<f64> = mono_x.iter().map(|&v| -v).collect();
+        let (mut y_pos, mut y_neg) = (vec![0.0; mono_x.len()], vec![0.0; mono_x.len()]);
+        tanh(&mono_x, &mut y_pos);
+        tanh(&neg_x, &mut y_neg);
+        for (&yp, &yn) in y_pos.iter().zip(&y_neg) {
+            assert_eq!(yn.to_bits(), (-yp).to_bits(), "odd symmetry mismatch");
+        }
+        for w in y_pos.windows(2) {
+            assert!(w[0] <= w[1], "non-monotone: {} > {}", w[0], w[1]);
+        }
+        // Check ULP bound (<= 3 ULP) across subnormals, boundary points, and wide range.
+        let special = [
+            0.0, -0.0, 5e-324, -5e-324, 1e-308, -1e-308, 1e-10, -1e-10, 1e-4, -1e-4, 0.173_287,
+            0.25, 0.5, 1.0, 5.0, 19.0, 19.1, 20.0, 100.0,
+        ];
+        let mut s_out = [0.0; 19];
+        tanh(&special, &mut s_out);
+        for (&x, &got) in special.iter().zip(&s_out) {
+            let want = x.tanh();
+            assert_eq!(got.is_sign_negative(), want.is_sign_negative());
+            assert!(
+                got.to_bits().abs_diff(want.to_bits()) <= 3,
+                "x={x:e}: got={got:e} want={want:e} ulp={}",
+                got.to_bits().abs_diff(want.to_bits())
+            );
+        }
+    }
+
+    #[test]
+    fn sigmoid_and_unary_grad_helpers_match_exact_derivatives_and_edge_cases() {
+        let xs = [
+            -40.0,
+            -20.0,
+            -2.5,
+            -0.5,
+            0.0,
+            0.5,
+            2.5,
+            20.0,
+            40.0,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ];
+        let (mut out, mut deriv) = ([0.0; 11], [0.0; 11]);
+        sigmoid(&xs, &mut out, &mut deriv);
+        for ((&x, &o), &d) in xs.iter().zip(&out).zip(&deriv) {
+            let e = (-x.abs()).exp();
+            let inv = 1.0 / (1.0 + e);
+            let want_o = if x > 0.0 { inv } else { e * inv };
+            let want_d = e * inv * inv;
+            close(o, want_o, x);
+            close(d, want_d, x);
+            if x.is_finite() {
+                assert!(d > 0.0, "x={x}: sigmoid derivative underflowed");
+            }
+        }
+        let (mut nan_o, mut nan_d) = ([0.0], [0.0]);
+        sigmoid(&[f64::NAN], &mut nan_o, &mut nan_d);
+        assert!(nan_o[0].is_nan() && nan_d[0].is_nan());
+
+        // Unary grad helpers handle g == 0.0 at singular inputs without NaN.
+        let g = [0.0_f64, 2.0, -3.0, 0.0, 1.5, -0.5, 4.0, 0.0, 1.0];
+        let x_pos = [0.0_f64, 0.5, 2.0, 0.0, 4.0, 9.0, 0.25, 0.0, 3.0];
+        let sq_out: Vec<f64> = x_pos.iter().map(|v| v.sqrt()).collect();
+        let rc_out: Vec<f64> = x_pos.iter().map(|v| 1.0 / v).collect();
+
+        let mut grad_square = [1.0; 9];
+        add_square_grad(&mut grad_square, &g, &x_pos);
+        let mut grad_ln = [1.0; 9];
+        add_ln_grad(&mut grad_ln, &g, &x_pos);
+        let mut grad_recip = [1.0; 9];
+        add_recip_grad(&mut grad_recip, &g, &rc_out);
+        let mut grad_sqrt = [1.0; 9];
+        add_sqrt_grad(&mut grad_sqrt, &g, &sq_out);
+        for i in 0..9 {
+            close(grad_square[i], 1.0 + g[i] * 2.0 * x_pos[i], x_pos[i]);
+            let want_ln = if g[i] == 0.0 {
+                1.0
+            } else {
+                1.0 + g[i] / x_pos[i]
+            };
+            close(grad_ln[i], want_ln, x_pos[i]);
+            let want_rc = if g[i] == 0.0 {
+                1.0
+            } else {
+                1.0 - g[i] * rc_out[i] * rc_out[i]
+            };
+            close(grad_recip[i], want_rc, x_pos[i]);
+            let want_sr = if g[i] == 0.0 || sq_out[i] == 0.0 {
+                1.0
+            } else {
+                1.0 + 0.5 * g[i] / sq_out[i]
+            };
+            close(grad_sqrt[i], want_sr, x_pos[i]);
+        }
     }
 
     #[test]
@@ -528,5 +2675,445 @@ mod tests {
         log_add_exp(&[inf, 2.0, inf], &[3.0, inf, inf], &mut v, &mut da, &mut db);
         assert_eq!((v[0], v[1], v[2]), (3.0, 2.0, inf));
         assert_eq!((da[0], db[0], da[1], db[1]), (0.0, 1.0, 1.0, 0.0));
+    }
+
+    /// Reference `erfc` via series (< 1.5) and Lentz CF (>= 1.5) for independent accuracy check.
+    fn ref_erfc(x: f64) -> f64 {
+        if x < 0.0 {
+            return 2.0 - ref_erfc(-x);
+        }
+        if x < 1.5 {
+            let x2 = x * x;
+            let (mut term, mut sum, mut n) = (1.0, 1.0, 0.0);
+            loop {
+                n += 1.0;
+                term *= 2.0 * x2 / (2.0 * n + 1.0);
+                sum += term;
+                if term < sum * 1e-17 || n > 400.0 {
+                    break;
+                }
+            }
+            1.0 - core::f64::consts::FRAC_2_SQRT_PI * x * (-x2).exp() * sum
+        } else {
+            if x > 28.0 {
+                return 0.0;
+            }
+            let x_hi = f64::from_bits(x.to_bits() & !0x07FF_FFFF);
+            let del = (x - x_hi) * (x + x_hi);
+            let half_exp = (-0.5 * x_hi * x_hi).exp() * (-0.5 * del).exp();
+            (half_exp / (ref_erfc_cf_f(x) * core::f64::consts::PI.sqrt())) * half_exp
+        }
+    }
+
+    fn ref_erfc_cf_f(x: f64) -> f64 {
+        let (mut f, mut c, mut d) = (x, x, 0.0);
+        for k in 1..2000 {
+            let a = f64::from(k) * 0.5;
+            d = 1.0 / (x + a * d);
+            c = x + a / c;
+            let delta = c * d;
+            f *= delta;
+            if (delta - 1.0).abs() < 1e-17 {
+                break;
+            }
+        }
+        f
+    }
+
+    fn ref_normal_lcdf(x: f64) -> f64 {
+        let z = x.abs() * core::f64::consts::FRAC_1_SQRT_2;
+        if x >= 0.0 {
+            (-0.5 * ref_erfc(z)).ln_1p()
+        } else if z < 1.5 {
+            -core::f64::consts::LN_2 + ref_erfc(z).ln()
+        } else {
+            -core::f64::consts::LN_2
+                - 0.5 * x * x
+                - ref_erfc_cf_f(z).ln()
+                - 0.5 * core::f64::consts::PI.ln()
+        }
+    }
+
+    #[test]
+    fn exp_neg_abs_and_ln1p_matches_std_across_extreme_scales() {
+        let mut xs = grid();
+        xs.extend([-800.0, -50.0, 50.0, 800.0, f64::INFINITY, f64::NEG_INFINITY]);
+        let n = xs.len();
+        let (mut ex, mut tail) = (vec![0.0; n], vec![0.0; n]);
+        exp_neg_abs_and_ln1p(&xs, &mut ex, &mut tail);
+        for i in 0..n {
+            let want_e = (-xs[i].abs()).exp();
+            let want_t = want_e.ln_1p();
+            close(ex[i], want_e, xs[i]);
+            close(tail[i], want_t, xs[i]);
+        }
+        let (mut ne, mut nt) = ([0.0], [0.0]);
+        exp_neg_abs_and_ln1p(&[f64::NAN], &mut ne, &mut nt);
+        assert!(ne[0].is_nan() && nt[0].is_nan());
+    }
+
+    #[test]
+    fn log_sum_exp_cols_matches_reference_across_remainders_and_special_values() {
+        for (rows, cols) in [
+            (1, 2),
+            (1, 10),
+            (2, 2),
+            (3, 5),
+            (7, 3),
+            (8, 10),
+            (9, 4),
+            (15, 7),
+            (17, 10),
+            (24, 10),
+            (25, 2),
+            (65, 6),
+            (131, 10),
+        ] {
+            let mut x = vec![0.0; rows * cols];
+            for j in 0..cols {
+                for r in 0..rows {
+                    #[allow(clippy::cast_precision_loss)]
+                    let v = ((r * 13 + j * 7) as f64 * 0.31).sin() * 6.0;
+                    x[j * rows + r] = v;
+                }
+            }
+            let mut out = vec![0.0; rows];
+            let mut sm = vec![0.0; rows * cols];
+            log_sum_exp_cols(rows, cols, &x, &mut out, &mut sm);
+
+            let mut out_sc = vec![0.0; rows];
+            let mut sm_sc = vec![0.0; rows * cols];
+            log_sum_exp_cols_scalar(rows, cols, &x, &mut out_sc, &mut sm_sc);
+
+            for r in 0..rows {
+                let mut m = f64::NEG_INFINITY;
+                for j in 0..cols {
+                    m = m.max(x[j * rows + r]);
+                }
+                let s: f64 = (0..cols).map(|j| (x[j * rows + r] - m).exp()).sum();
+                let want = m + s.ln();
+                assert!(
+                    (out[r] - want).abs() <= 1e-13 * (1.0 + want.abs()),
+                    "({rows},{cols}) r={r}: {} vs {want}",
+                    out[r]
+                );
+                assert!(
+                    (out[r] - out_sc[r]).abs() <= 1e-13 * (1.0 + want.abs()),
+                    "({rows},{cols}) avx vs scalar r={r}"
+                );
+                let mut psum = 0.0;
+                for j in 0..cols {
+                    let p = sm[j * rows + r];
+                    let want_p = (x[j * rows + r] - want).exp();
+                    assert!((p - want_p).abs() <= 1e-13);
+                    assert!((p - sm_sc[j * rows + r]).abs() <= 1e-13);
+                    psum += p;
+                }
+                assert!((psum - 1.0).abs() <= 1e-13);
+            }
+        }
+
+        // Special values: extreme shifts, -inf mixed, all -inf, +inf, NaN in first/middle/last col.
+        let rows = 9;
+        let cols = 3;
+        let row_data: [[f64; 3]; 9] = [
+            [-1000.0, -999.5, -1001.0],
+            [1000.0, 999.0, 1000.5],
+            [-1000.0, 0.0, 1000.0],
+            [f64::NEG_INFINITY, -5.0, f64::NEG_INFINITY],
+            [f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY],
+            [f64::INFINITY, 1.0, -2.0],
+            [f64::NAN, 1.0, 2.0],
+            [1.0, f64::NAN, 2.0],
+            [1.0, 2.0, f64::NAN],
+        ];
+        let mut x = vec![0.0; rows * cols];
+        for r in 0..rows {
+            for j in 0..cols {
+                x[j * rows + r] = row_data[r][j];
+            }
+        }
+        let mut out = vec![0.0; rows];
+        let mut sm = vec![0.0; rows * cols];
+        log_sum_exp_cols(rows, cols, &x, &mut out, &mut sm);
+        assert!(
+            (out[0] - (-999.5 + (1.0 + (-0.5_f64).exp() + (-1.5_f64).exp()).ln())).abs() < 1e-12
+        );
+        assert!(
+            (out[1] - (1000.5 + (1.0 + (-0.5_f64).exp() + (-1.5_f64).exp()).ln())).abs() < 1e-12
+        );
+        assert!((out[2] - 1000.0).abs() < 1e-12);
+        assert!((out[3] - (-5.0)).abs() < 1e-13);
+        assert_eq!(out[4], f64::NEG_INFINITY);
+        assert_eq!([sm[4], sm[rows + 4], sm[2 * rows + 4]], [0.0, 0.0, 0.0]);
+        assert_eq!(out[5], f64::INFINITY);
+        assert!(sm[5].is_nan() && sm[rows + 5].is_nan() && sm[2 * rows + 5].is_nan());
+        for r in 6..9 {
+            assert!(out[r].is_nan(), "row {r} expected NaN, got {}", out[r]);
+            for j in 0..cols {
+                assert!(sm[j * rows + r].is_nan(), "sm[{r},{j}] expected NaN");
+            }
+        }
+    }
+
+    #[test]
+    #[allow(
+        clippy::cast_precision_loss,
+        clippy::similar_names,
+        clippy::too_many_lines
+    )]
+    fn erfc_erf_and_normal_lcdf_match_reference_across_full_domain() {
+        let mut xs: Vec<f64> = (-6000..=6000).map(|i| f64::from(i) * 0.01).collect();
+        xs.extend([
+            0.0,
+            -0.0,
+            1e-15,
+            -1e-15,
+            1e-8,
+            -1e-8,
+            0.499_999,
+            0.5,
+            0.500_001,
+            3.999_999 * core::f64::consts::SQRT_2,
+            4.0 * core::f64::consts::SQRT_2,
+            4.000_001 * core::f64::consts::SQRT_2,
+            26.5,
+            27.0,
+            27.2,
+            28.0,
+            40.0,
+            -40.0,
+            -100.0,
+            -1000.0,
+            -1e6,
+            -1e100,
+        ]);
+        let n = xs.len();
+        let (mut ec_fast, mut ec_port) = (vec![0.0; n], vec![0.0; n]);
+        erfc(&xs, &mut ec_fast);
+        erfc_loop::<false>(&xs, &mut ec_port);
+        let (mut ef_fast, mut ef_port) = (vec![0.0; n], vec![0.0; n]);
+        erf(&xs, &mut ef_fast);
+        erf_loop::<false>(&xs, &mut ef_port);
+        let (mut nl_fast, mut nl_port) = (vec![0.0; n], vec![0.0; n]);
+        normal_lcdf(&xs, &mut nl_fast);
+        normal_lcdf_loop::<false>(&xs, &mut nl_port);
+        let mut ncc = vec![0.0; n];
+        normal_lccdf(&xs, &mut ncc);
+
+        for i in 0..n {
+            let x = xs[i];
+            let want_ec = ref_erfc(x);
+            let tol_ec = 1e-13 * want_ec.abs().max(1e-305);
+            assert!(
+                (ec_fast[i] - want_ec).abs() <= tol_ec,
+                "erfc fast x={x}: {} vs {want_ec}",
+                ec_fast[i]
+            );
+            assert!(
+                (ec_port[i] - want_ec).abs() <= tol_ec,
+                "erfc port x={x}: {} vs {want_ec}",
+                ec_port[i]
+            );
+
+            let want_ef = if x >= 0.0 {
+                1.0 - want_ec
+            } else {
+                -(1.0 - ref_erfc(-x))
+            };
+            if x.abs() >= 1e-6 {
+                let tol_ef = 1e-13 * want_ef.abs().max(1e-300);
+                assert!(
+                    (ef_fast[i] - want_ef).abs() <= tol_ef,
+                    "erf fast x={x}: {} vs {want_ef}",
+                    ef_fast[i]
+                );
+                assert!(
+                    (ef_port[i] - want_ef).abs() <= tol_ef,
+                    "erf port x={x}: {} vs {want_ef}",
+                    ef_port[i]
+                );
+            }
+
+            if x.abs() <= 1e6 {
+                let want_nl = ref_normal_lcdf(x);
+                let tol_nl = 1e-13 * want_nl.abs().max(1e-300);
+                assert!(
+                    (nl_fast[i] - want_nl).abs() <= tol_nl,
+                    "normal_lcdf fast x={x}: {} vs {want_nl}",
+                    nl_fast[i]
+                );
+                assert!(
+                    (nl_port[i] - want_nl).abs() <= tol_nl,
+                    "normal_lcdf port x={x}: {} vs {want_nl}",
+                    nl_port[i]
+                );
+                let want_ncc = ref_normal_lcdf(-x);
+                assert!(
+                    (ncc[i] - want_ncc).abs() <= 1e-13 * want_ncc.abs().max(1e-300),
+                    "normal_lccdf x={x}: {} vs {want_ncc}",
+                    ncc[i]
+                );
+            } else {
+                // Deep negative tail stays finite and matches asymptotic -0.5*x^2 - ln(-x) - 0.5*ln(2pi).
+                assert!(nl_fast[i].is_finite(), "x={x}: {}", nl_fast[i]);
+                let asym = -0.5 * x * x - (-x).ln() - HALF_LN_2PI;
+                assert!(
+                    (nl_fast[i] - asym).abs() <= 1e-13 * asym.abs(),
+                    "deep tail x={x}: {} vs {asym}",
+                    nl_fast[i]
+                );
+            }
+        }
+
+        // Special values and mixed sign blocks (lengths 1..=19 to exercise n % 8 remainders).
+        for len in 1..=19 {
+            let mixed: Vec<f64> = (0..len)
+                .map(|k| {
+                    if k % 2 == 0 {
+                        0.3 * k as f64
+                    } else {
+                        -0.4 * k as f64
+                    }
+                })
+                .collect();
+            let (mut a, mut b) = (vec![0.0; len], vec![0.0; len]);
+            normal_lcdf(&mixed, &mut a);
+            normal_lcdf_loop::<false>(&mixed, &mut b);
+            for (k, (&fa, &fb)) in a.iter().zip(&b).enumerate() {
+                assert!(
+                    (fa - fb).abs() <= 1e-14 * fb.abs().max(1.0),
+                    "len={len} k={k}"
+                );
+            }
+        }
+        let special = [f64::INFINITY, f64::NEG_INFINITY, f64::NAN];
+        let mut s_nl = [0.0; 3];
+        normal_lcdf(&special, &mut s_nl);
+        assert_eq!(s_nl[0], 0.0);
+        assert_eq!(s_nl[1], f64::NEG_INFINITY);
+        assert!(s_nl[2].is_nan());
+        let mut s_ec = [0.0; 3];
+        erfc(&special, &mut s_ec);
+        assert_eq!(s_ec[0], 0.0);
+        assert_eq!(s_ec[1], 2.0);
+        assert!(s_ec[2].is_nan());
+
+        // Reverse-mode gradient helpers match finite differences.
+        let gx = [-50.0, -5.0, -1.2, 0.0, 0.7, 3.5, 25.0, -1e5, 1e5];
+        let mut lp = [0.0; 9];
+        normal_lcdf(&gx, &mut lp);
+        let seeds = [1.0, -2.0, 0.5, 3.0, -1.5, 0.25, 4.0, 1.0, 0.0];
+        let mut grad = [0.0; 9];
+        add_normal_lcdf_grad(&mut grad, &seeds, &gx, &lp);
+        for i in 0..7 {
+            let h = 1e-5;
+            let fd = (ref_normal_lcdf(gx[i] + h) - ref_normal_lcdf(gx[i] - h)) / (2.0 * h);
+            let want = seeds[i] * fd;
+            assert!(
+                (grad[i] - want).abs() <= 1e-9 * want.abs().max(1e-12),
+                "lcdf grad[{i}] x={}: {} vs {want}",
+                gx[i],
+                grad[i]
+            );
+        }
+        assert!((grad[7] - (1e5 + 1e-5)).abs() <= 1e-9 * 1e5);
+        assert_eq!(grad[8], 0.0);
+    }
+
+    #[test]
+    #[allow(clippy::cast_precision_loss)]
+    fn hypot_and_grad_match_std_including_extremes_and_remainders() {
+        for len in [0_usize, 1, 3, 7, 8, 9, 15, 16, 17] {
+            let a: Vec<f64> = (0..len).map(|i| (i as f64 - 5.0) * 1.37).collect();
+            let b: Vec<f64> = (0..len).map(|i| (i as f64 + 2.0) * -0.83).collect();
+            let mut out = vec![0.0; len];
+            hypot(&a, &b, &mut out);
+            let g = vec![1.5; len];
+            let (mut ga, mut gb) = (vec![0.0; len], vec![0.0; len]);
+            hypot_grad(&a, &b, &out, &g, &mut ga, &mut gb);
+            for i in 0..len {
+                let want = a[i].hypot(b[i]);
+                close(out[i], want, a[i]);
+                if want > 0.0 {
+                    close(ga[i], g[i] * a[i] / want, a[i]);
+                    close(gb[i], g[i] * b[i] / want, b[i]);
+                }
+            }
+        }
+        // Extremes: huge (1e200), tiny (1e-200), exact zero, inf, NaN.
+        let a = [0.0, 3e200, 3e-200, 1.0, f64::INFINITY, f64::NAN, 3.0, 4.0];
+        let b = [0.0, 4e200, 4e-200, 0.0, 2.0, 1.0, 4.0, 3.0];
+        let mut out = [0.0; 8];
+        hypot(&a, &b, &mut out);
+        assert_eq!(out[0], 0.0);
+        close(out[1], 5e200, 3e200);
+        close(out[2], 5e-200, 3e-200);
+        close(out[3], 1.0, 1.0);
+        assert_eq!(out[4], f64::INFINITY);
+        assert!(out[5].is_nan());
+        close(out[6], 5.0, 3.0);
+        close(out[7], 5.0, 4.0);
+
+        let g = [1.0; 8];
+        let (mut ga, mut gb) = ([0.0; 8], [0.0; 8]);
+        hypot_grad(&a, &b, &out, &g, &mut ga, &mut gb);
+        assert_eq!((ga[0], gb[0]), (0.0, 0.0));
+        close(ga[1], 0.6, 3e200);
+        close(gb[1], 0.8, 4e200);
+        close(ga[2], 0.6, 3e-200);
+        close(gb[2], 0.8, 4e-200);
+        assert!(ga[4].is_nan() && gb[4].is_nan());
+        assert!(ga[5].is_nan() && gb[5].is_nan());
+    }
+
+    #[test]
+    fn avx2_pointer_helpers_miri_smoke() {
+        for n in [8_usize, 9, 11, 12, 15, 16, 17] {
+            let xs: Vec<f64> = (0..n)
+                .map(|i| {
+                    #[allow(clippy::cast_precision_loss)]
+                    let v = (i as f64 - 7.5) * 0.37;
+                    v
+                })
+                .collect();
+            let pos: Vec<f64> = (0..n)
+                .map(|i| {
+                    #[allow(clippy::cast_precision_loss)]
+                    let v = 0.05 + (i as f64) * 0.43;
+                    v
+                })
+                .collect();
+            let mut out = vec![0.0; n];
+            exp(&xs, &mut out);
+            for (&x, &y) in xs.iter().zip(&out) {
+                assert!((y - x.exp()).abs() <= 1e-13 * x.exp().max(1.0));
+            }
+            tanh(&xs, &mut out);
+            for (&x, &y) in xs.iter().zip(&out) {
+                assert!((y - x.tanh()).abs() <= 1e-13);
+            }
+            ln(&pos, &mut out);
+            for (&x, &y) in pos.iter().zip(&out) {
+                assert!((y - x.ln()).abs() <= 1e-13 * (1.0 + x.ln().abs()));
+            }
+        }
+        // Edge-case lanes in 8+ elements (triggers AVX2 fallback branches too).
+        let special_ln = [
+            1.0,
+            f64::MIN_POSITIVE,
+            5e-324,
+            0.0,
+            -1.0,
+            f64::INFINITY,
+            f64::NAN,
+            2.5,
+            3.5,
+        ];
+        let mut out_ln = [0.0; 9];
+        ln(&special_ln, &mut out_ln);
+        assert_eq!(out_ln[3], f64::NEG_INFINITY);
+        assert!(out_ln[4].is_nan() && out_ln[6].is_nan());
+        assert_eq!(out_ln[5], f64::INFINITY);
     }
 }

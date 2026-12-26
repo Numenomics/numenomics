@@ -33,3 +33,16 @@ pub const fn v06_child_funnels_admit(children: u64, dim: u64, before: u64, after
         0
     }
 }
+
+/// Returns `1` iff `children * (spread / 1000)^2 >= 1`, where `spread` is the standard deviation of
+/// the log-scales in thousandths, else `0`. Only then may undoing them gain more than the change of
+/// coordinates costs.
+///
+/// Returns `0` if an argument exceeds `2^20`.
+pub const fn v06_child_funnels_worthwhile(children: u64, spread: u64) -> u32 {
+    if children <= 1_048_576 && spread <= 1_048_576 && children * (spread * spread) >= 1_000_000 {
+        1
+    } else {
+        0
+    }
+}

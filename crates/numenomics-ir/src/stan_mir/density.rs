@@ -1,14 +1,17 @@
 //! What only a density lift ([`lift_density`](super::lift_density)) lowers: operations and
 //! parameter transforms whose results are numbers to compute, not structure to analyse.
 
-use crate::array_map::{ArrayMap, ConstMatrix, packed};
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::array_map::{ArrayMap, CmpOp, CondBranch, ConstMatrix, packed};
 use crate::compiled_density::DensityBuilder;
-use crate::graph::{Expr, FactorKind};
+use crate::graph::{Expr, FactorKind, UnOp};
 use crate::ode::{JacobianEntry, Rk45};
 use crate::program::ProgramBuilder;
 
 use super::{
-    Exec, IrError, IrResult, Kind, Sexp, Tensor, UserFnEntry, stanlib, sum_e, unsupported,
+    Exec, IrError, IrResult, Kind, Scope, Sexp, Tensor, UserFnEntry, Val, bcast, glm_check,
+    glm_eta, glm_shape, log_add_exp, stanlib, sum_e, transpose, unsupported,
 };
 
 /// Matrix products with fewer scalar multiplications are expanded, which batches them with
@@ -172,6 +175,7 @@ impl Exec {
     }
 
     /// Apply a Stan library function to white-box arguments.
+    #[allow(clippy::too_many_lines)]
     pub(super) fn density_function(&mut self, name: &str, v: &[Tensor]) -> IrResult<Tensor> {
         match (name, v) {
             ("Times__", [a, b]) if !a.is_scalar() && !b.is_scalar() => {
@@ -181,6 +185,23 @@ impl Exec {
             }
             ("cholesky_decompose", [a]) => {
                 let (n, lower) = symmetric(a, name)?;
+                if is_const(a) {
+                    let a_consts: Vec<f64> = lower
+                        .iter()
+                        .map(|e| e.as_const().unwrap_or(f64::NAN))
+                        .collect();
+                    let mut out = vec![0.0; packed(n, 0)];
+                    if !crate::array_map::cholesky(n, &a_consts, &mut out) {
+                        out.fill(f64::NAN);
+                    }
+                    return Ok(matrix(n, |i, j| {
+                        if j <= i {
+                            Expr::c(out[packed(i, j)])
+                        } else {
+                            Expr::c(0.0)
+                        }
+                    }));
+                }
                 let l = self.call(ArrayMap::Cholesky { n }, &lower)?;
                 return Ok(matrix(n, |i, j| {
                     if j <= i {
@@ -189,6 +210,114 @@ impl Exec {
                         Expr::c(0.0)
                     }
                 }));
+            }
+            ("mdivide_left_tri_low", [l, b]) => {
+                let n = square_side(l, name)?;
+                let mut args: Vec<Expr> = (0..n)
+                    .flat_map(|i| (0..=i).map(move |j| l.data[i + n * j].clone()))
+                    .collect();
+                match b.kind {
+                    Kind::Vector if b.numel() == n => {
+                        args.extend(b.data.iter().cloned());
+                        let out = self.call(ArrayMap::SolveLower { n }, &args)?;
+                        return Ok(Tensor::vector(Kind::Vector, out, false));
+                    }
+                    Kind::Matrix if b.shape[0] == n => {
+                        let c = b.shape[1];
+                        args.extend(b.data.iter().cloned());
+                        let out = if c == 1 {
+                            self.call(ArrayMap::SolveLower { n }, &args)?
+                        } else {
+                            self.call(ArrayMap::SolveLowerMulti { n, rhs: c }, &args)?
+                        };
+                        return Ok(Tensor {
+                            kind: Kind::Matrix,
+                            shape: vec![n, c],
+                            data: out,
+                            int: false,
+                        });
+                    }
+                    _ => {
+                        return Err(IrError::Data(format!(
+                            "{name}: incompatible rhs {:?} {:?}",
+                            b.kind, b.shape
+                        )));
+                    }
+                }
+            }
+            ("hypot", [a, b]) => {
+                return self.density_hypot(a, b);
+            }
+            ("softmax" | "log_softmax", [x]) => {
+                if x.numel() == 0 {
+                    return Err(unsupported(format!("{name} of an empty container")));
+                }
+                let lse = x
+                    .data
+                    .iter()
+                    .cloned()
+                    .reduce(log_add_exp)
+                    .expect("non-empty");
+                let lse = self.builder()?.bind(&lse).map_err(unsupported)?;
+                let mut data = Vec::with_capacity(x.numel());
+                for xi in &x.data {
+                    let diff = xi.clone() - lse.clone();
+                    let val = if name == "softmax" { diff.exp() } else { diff };
+                    data.push(self.builder()?.bind(&val).map_err(unsupported)?);
+                }
+                return Ok(Tensor::vector(Kind::Vector, data, false));
+            }
+            ("quad_form" | "quad_form_sym", [a, b]) => {
+                let n = square_side(a, name)?;
+                match b.kind {
+                    Kind::Vector if b.numel() == n => {
+                        let ab = self.density_function("Times__", &[a.clone(), b.clone()])?;
+                        let dot = sum_e(
+                            (0..n).map(|i| super::mul_e(b.data[i].clone(), ab.data[i].clone())),
+                        );
+                        let dot = self.builder()?.bind(&dot).map_err(unsupported)?;
+                        return Ok(Tensor::scalar(dot, false));
+                    }
+                    Kind::Matrix if b.shape[0] == n => {
+                        let ab = self.density_function("Times__", &[a.clone(), b.clone()])?;
+                        let bt = transpose(b)?;
+                        return self.density_function("Times__", &[bt, ab]);
+                    }
+                    _ => {
+                        return Err(IrError::Data(format!(
+                            "{name}: incompatible shapes {:?} and {:?}",
+                            a.shape, b.shape
+                        )));
+                    }
+                }
+            }
+            ("multi_normal_cholesky_lpdf" | "multi_normal_cholesky_lupdf", [y, mu, l]) => {
+                let lp = self.multi_normal_cholesky_lpdf(y, mu, l)?;
+                return Ok(Tensor::scalar(lp, false));
+            }
+            ("multi_normal_lpdf" | "multi_normal_lupdf", [y, mu, sigma]) => {
+                let l = self.density_function("cholesky_decompose", std::slice::from_ref(sigma))?;
+                let lp = self.multi_normal_cholesky_lpdf(y, mu, &l)?;
+                return Ok(Tensor::scalar(lp, false));
+            }
+            ("multi_student_t_lpdf" | "multi_student_t_lupdf", [y, nu, mu, sigma]) => {
+                let lp = self.multi_student_t_lpdf(y, nu, mu, sigma)?;
+                return Ok(Tensor::scalar(lp, false));
+            }
+            ("bernoulli_logit_glm_lpmf" | "bernoulli_logit_glm_lupmf", [y, x, alpha, beta]) => {
+                let lp = self.bernoulli_logit_glm_expr(y, x, alpha, beta)?;
+                return Ok(Tensor::scalar(lp, false));
+            }
+            ("poisson_log_glm_lpmf" | "poisson_log_glm_lupmf", [y, x, alpha, beta]) => {
+                let lp = self.poisson_log_glm_expr(y, x, alpha, beta)?;
+                return Ok(Tensor::scalar(lp, false));
+            }
+            (
+                "neg_binomial_2_log_glm_lpmf" | "neg_binomial_2_log_glm_lupmf",
+                [y, x, alpha, beta, phi],
+            ) => {
+                let lp = self.neg_binomial_2_log_glm_expr(y, x, alpha, beta, phi)?;
+                return Ok(Tensor::scalar(lp, false));
             }
             ("multiply_lower_tri_self_transpose", [l]) => {
                 let n = square_side(l, name)?;
@@ -290,6 +419,270 @@ impl Exec {
         }))
     }
 
+    /// Elementwise overflow/underflow-safe `hypot(a, b)`.
+    fn density_hypot(&mut self, a: &Tensor, b: &Tensor) -> IrResult<Tensor> {
+        let (kind, shape, n) = match (a.is_scalar(), b.is_scalar()) {
+            (true, true) => (Kind::Scalar, vec![], 1),
+            (true, false) => (b.kind, b.shape.clone(), b.numel()),
+            (false, true) => (a.kind, a.shape.clone(), a.numel()),
+            (false, false) => {
+                if a.shape != b.shape {
+                    return Err(unsupported(format!(
+                        "hypot shape mismatch {:?} vs {:?}",
+                        a.shape, b.shape
+                    )));
+                }
+                (a.kind, a.shape.clone(), a.numel())
+            }
+        };
+        let mut data = Vec::with_capacity(n);
+        for i in 0..n {
+            let (ea, eb) = (bcast(a, i), bcast(b, i));
+            let val = if let (Some(ca), Some(cb)) = (ea.as_const(), eb.as_const()) {
+                Expr::c(ca.hypot(cb))
+            } else {
+                self.call(ArrayMap::Hypot, &[ea, eb])?.pop().expect("1 out")
+            };
+            data.push(val);
+        }
+        Ok(Tensor {
+            kind,
+            shape,
+            data,
+            int: false,
+        })
+    }
+
+    /// Compute the GLM linear predictor `alpha + X * beta` as `n` expressions.
+    /// In density-lift mode with `k >= 1` and (`n * k >= MIN_PRODUCT` or `k >= 2`), uses a
+    /// single [`ArrayMap::ConstMatMul`] (for constant `X`) or [`ArrayMap::MatMul`] (for active
+    /// `X`) instead of `n * k` scalar multiplication/addition nodes.
+    pub(super) fn glm_etas(
+        &mut self,
+        x: &Tensor,
+        n: usize,
+        alpha: &Tensor,
+        beta: &Tensor,
+    ) -> IrResult<Vec<Expr>> {
+        let k = beta.numel();
+        if self.density.is_some() && k > 0 && (n * k >= MIN_PRODUCT || k >= 2) {
+            let xb = if let Ok(xs) = x.consts() {
+                let m = ConstMatrix::new(n, k, xs);
+                Some(self.call(ArrayMap::ConstMatMul { m, c: 1 }, &beta.data)?)
+            } else if n * k >= MIN_PRODUCT {
+                let args = [&x.data[..], &beta.data].concat();
+                Some(self.call(
+                    ArrayMap::MatMul {
+                        r: n,
+                        k,
+                        c: 1,
+                        active: [true, !is_const(beta)],
+                    },
+                    &args,
+                )?)
+            } else {
+                None
+            };
+            if let Some(xb) = xb {
+                let mut etas = Vec::with_capacity(n);
+                for (r, xbr) in xb.into_iter().enumerate() {
+                    let a = bcast(alpha, r);
+                    let eta = if a.as_const() == Some(0.0) {
+                        xbr
+                    } else {
+                        a + xbr
+                    };
+                    etas.push(eta);
+                }
+                return Ok(etas);
+            }
+        }
+        Ok((0..n).map(|r| glm_eta(x, n, alpha, beta, r)).collect())
+    }
+
+    fn bernoulli_logit_glm_expr(
+        &mut self,
+        y: &Tensor,
+        x: &Tensor,
+        alpha: &Tensor,
+        beta: &Tensor,
+    ) -> IrResult<Expr> {
+        let (n, k) = glm_shape(x)?;
+        glm_check("bernoulli_logit_glm", n, k, y, alpha, beta)?;
+        let ys = y.consts()?;
+        let etas = self.glm_etas(x, n, alpha, beta)?;
+        let mut terms = Vec::with_capacity(n);
+        for (r, eta) in etas.into_iter().enumerate() {
+            let yr = ys[if ys.len() == 1 { 0 } else { r }];
+            let success = (yr - 1.0).abs() == 0.0;
+            if !(success || yr == 0.0) {
+                return Err(IrError::Data(format!(
+                    "bernoulli_logit_glm outcome {yr} outside {{0, 1}}"
+                )));
+            }
+            let term = if success {
+                eta.clone() - eta.softplus()
+            } else {
+                -eta.softplus()
+            };
+            terms.push(self.builder()?.bind(&term).map_err(unsupported)?);
+        }
+        self.builder()?.bind(&sum_e(terms)).map_err(unsupported)
+    }
+
+    fn poisson_log_glm_expr(
+        &mut self,
+        y: &Tensor,
+        x: &Tensor,
+        alpha: &Tensor,
+        beta: &Tensor,
+    ) -> IrResult<Expr> {
+        let (n, k) = glm_shape(x)?;
+        glm_check("poisson_log_glm", n, k, y, alpha, beta)?;
+        let ys = y.consts()?;
+        let etas = self.glm_etas(x, n, alpha, beta)?;
+        let mut terms = Vec::with_capacity(n);
+        for (r, eta) in etas.into_iter().enumerate() {
+            let yr = ys[if ys.len() == 1 { 0 } else { r }];
+            if yr < 0.0 || yr.fract().abs() > 0.0 {
+                return Err(IrError::Data(format!("poisson_log_glm count {yr}")));
+            }
+            let c = Expr::c(-crate::special::lgamma(yr + 1.0));
+            let term = if yr > 0.0 {
+                Expr::c(yr) * eta.clone() - eta.exp() + c
+            } else {
+                -eta.exp() + c
+            };
+            terms.push(self.builder()?.bind(&term).map_err(unsupported)?);
+        }
+        self.builder()?.bind(&sum_e(terms)).map_err(unsupported)
+    }
+
+    fn neg_binomial_2_log_glm_expr(
+        &mut self,
+        y: &Tensor,
+        x: &Tensor,
+        alpha: &Tensor,
+        beta: &Tensor,
+        phi: &Tensor,
+    ) -> IrResult<Expr> {
+        let (n, k) = glm_shape(x)?;
+        glm_check("neg_binomial_2_log_glm", n, k, y, alpha, beta)?;
+        if phi.numel() != 1 && phi.numel() != n {
+            return Err(IrError::Data(format!(
+                "neg_binomial_2_log_glm: phi size {} vs {n}",
+                phi.numel()
+            )));
+        }
+        let ys = y.consts()?;
+        let etas = self.glm_etas(x, n, alpha, beta)?;
+        let mut terms = Vec::with_capacity(n);
+        for (r, eta) in etas.into_iter().enumerate() {
+            let yr = ys[if ys.len() == 1 { 0 } else { r }];
+            if yr < 0.0 || yr.fract().abs() > 0.0 {
+                return Err(IrError::Data(format!("neg_binomial_2_log_glm count {yr}")));
+            }
+            let ph = bcast(phi, r);
+            let term = super::neg_binomial_2_log_term(yr, eta, ph);
+            terms.push(self.builder()?.bind(&term).map_err(unsupported)?);
+        }
+        self.builder()?.bind(&sum_e(terms)).map_err(unsupported)
+    }
+
+    /// Helper: solve `L Z = Y - Mu` across `rows` columns of dimension `n`, returning
+    /// `(n, rows, z_flat, log_det_L)`.
+    fn mvn_cholesky_whiten(
+        &mut self,
+        d: &str,
+        y: &Tensor,
+        mu: &Tensor,
+        l: &Tensor,
+    ) -> IrResult<(usize, usize, Vec<Expr>, Expr)> {
+        let n = square_side(l, d)?;
+        if n == 0 || !y.numel().is_multiple_of(n) || !mu.numel().is_multiple_of(n) {
+            return Err(IrError::Data(format!("{d}: argument sizes do not match")));
+        }
+        let rows = y.numel().max(mu.numel()) / n;
+        if [y, mu]
+            .iter()
+            .any(|t| t.numel() != n && t.numel() != n * rows)
+        {
+            return Err(IrError::Data(format!("{d}: argument sizes do not match")));
+        }
+        let at_l = |i: usize, j: usize| l.data[i + n * j].clone();
+        let mut args: Vec<Expr> = (0..n)
+            .flat_map(|i| (0..=i).map(move |j| (i, j)))
+            .map(|(i, j)| at_l(i, j))
+            .collect();
+        for r in 0..rows {
+            for i in 0..n {
+                let yi = y.data[(r * n + i) % y.numel()].clone();
+                let mi = mu.data[(r * n + i) % mu.numel()].clone();
+                args.push(yi - mi);
+            }
+        }
+        let z = if rows == 1 {
+            self.call(ArrayMap::SolveLower { n }, &args)?
+        } else {
+            self.call(ArrayMap::SolveLowerMulti { n, rhs: rows }, &args)?
+        };
+        let log_det = sum_e((0..n).map(|i| at_l(i, i).ln()));
+        let log_det = self.builder()?.bind(&log_det).map_err(unsupported)?;
+        Ok((n, rows, z, log_det))
+    }
+
+    /// Expression-valued `multi_normal_cholesky_lpdf(y | mu, L)` with all constants included.
+    fn multi_normal_cholesky_lpdf(
+        &mut self,
+        y: &Tensor,
+        mu: &Tensor,
+        l: &Tensor,
+    ) -> IrResult<Expr> {
+        let (n, rows, z, log_det) = self.mvn_cholesky_whiten("multi_normal_cholesky", y, mu, l)?;
+        let quad = sum_e(z.into_iter().map(Expr::square));
+        #[allow(clippy::cast_precision_loss)]
+        let r_f = rows as f64;
+        #[allow(clippy::cast_precision_loss)]
+        let n_f = n as f64;
+        let lp = Expr::c(-0.5) * quad
+            - Expr::c(r_f) * log_det
+            - Expr::c(r_f * n_f * crate::special::HALF_LN_2PI);
+        self.builder()?.bind(&lp).map_err(unsupported)
+    }
+
+    /// Expression-valued `multi_student_t_lpdf(y | nu, mu, Sigma)` with all constants included.
+    fn multi_student_t_lpdf(
+        &mut self,
+        y: &Tensor,
+        nu: &Tensor,
+        mu: &Tensor,
+        sigma: &Tensor,
+    ) -> IrResult<Expr> {
+        if !nu.is_scalar() {
+            return Err(IrError::Data("multi_student_t: nu must be a scalar".into()));
+        }
+        let l = self.density_function("cholesky_decompose", std::slice::from_ref(sigma))?;
+        let (n, rows, z, log_det) = self.mvn_cholesky_whiten("multi_student_t", y, mu, &l)?;
+        #[allow(clippy::cast_precision_loss)]
+        let n_f = n as f64;
+        let nu_e = nu.data[0].clone();
+        let half_nu = Expr::c(0.5) * nu_e.clone();
+        let half_nu_n = Expr::c(0.5) * (nu_e.clone() + Expr::c(n_f));
+        let base = half_nu_n.clone().apply(UnOp::Lgamma)
+            - half_nu.apply(UnOp::Lgamma)
+            - Expr::c(0.5 * n_f) * (Expr::c(core::f64::consts::PI) * nu_e.clone()).ln()
+            - log_det;
+        let base = self.builder()?.bind(&base).map_err(unsupported)?;
+        let mut terms = Vec::with_capacity(rows);
+        for r in 0..rows {
+            let quad = sum_e(z[r * n..(r + 1) * n].iter().cloned().map(Expr::square));
+            let tail = (quad / nu_e.clone()).apply(UnOp::Ln1p);
+            let row_lp = base.clone() - half_nu_n.clone() * tail;
+            terms.push(self.builder()?.bind(&row_lp).map_err(unsupported)?);
+        }
+        self.builder()?.bind(&sum_e(terms)).map_err(unsupported)
+    }
+
     /// Lower a matrix-variate density. Returns `false` if `d` is not one of them.
     pub(super) fn density_distribution(
         &mut self,
@@ -300,7 +693,7 @@ impl Exec {
         match (d, v) {
             ("multi_normal_cholesky", [y, mu, l]) => {
                 let n = square_side(l, d)?;
-                if n == 0 || y.numel() % n != 0 || mu.numel() % n != 0 {
+                if n == 0 || !y.numel().is_multiple_of(n) || !mu.numel().is_multiple_of(n) {
                     return Err(IrError::Data(format!("{d}: argument sizes do not match")));
                 }
                 let rows = y.numel().max(mu.numel()) / n;
@@ -310,6 +703,16 @@ impl Exec {
                 {
                     return Err(IrError::Data(format!("{d}: argument sizes do not match")));
                 }
+                if rows > 1 && n > MAX_CONDITIONALS {
+                    let (_, _, zs, log_det) = self.mvn_cholesky_whiten(d, y, mu, l)?;
+                    let label = format!("{d}#{index}");
+                    for z in zs {
+                        self.add_factor(label.clone(), FactorKind::StdNormal, &[z])?;
+                    }
+                    #[allow(clippy::cast_precision_loss)]
+                    self.expression_factor(label, Expr::c(-(rows as f64)) * log_det)?;
+                    return Ok(true);
+                }
                 for r in 0..rows {
                     let at = |t: &Tensor, i: usize| t.data[(r * n + i) % t.numel()].clone();
                     let label = format!("{d}#{index}[{}]", r + 1);
@@ -317,6 +720,19 @@ impl Exec {
                     let mu: Vec<Expr> = (0..n).map(|i| at(mu, i)).collect();
                     self.normal_cholesky(&label, &y, &mu, l)?;
                 }
+                Ok(true)
+            }
+            ("multi_normal", [y, mu, sigma]) => {
+                let l = self.density_function("cholesky_decompose", std::slice::from_ref(sigma))?;
+                self.density_distribution(
+                    "multi_normal_cholesky",
+                    &[y.clone(), mu.clone(), l],
+                    index,
+                )
+            }
+            ("multi_student_t", [y, nu, mu, sigma]) => {
+                let lp = self.multi_student_t_lpdf(y, nu, mu, sigma)?;
+                self.expression_factor(format!("{d}#{index}"), lp)?;
                 Ok(true)
             }
             ("lkj_corr_cholesky", [l, eta]) => {
@@ -489,5 +905,297 @@ impl Exec {
         let jacobian = jacobian.collect();
         let derivatives = roots[..n].iter().map(|&r| at(r)).collect();
         Ok((program, derivatives, jacobian))
+    }
+
+    /// Evaluate a comparison condition: either a static boolean or a dynamic `(cmp, lhs, rhs)`
+    /// pair in density-lift mode.
+    pub(super) fn eval_cond(&mut self, cond: &Sexp) -> IrResult<CondEval> {
+        if self.density.is_some()
+            && let Some((cmp, a, b)) = parse_cmp_sexp(cond)
+        {
+            let va = self.eval(a)?;
+            let vb = self.eval(b)?;
+            if va.is_scalar() && vb.is_scalar() {
+                if let (Some(ca), Some(cb)) = (va.data[0].as_const(), vb.data[0].as_const()) {
+                    return Ok(CondEval::Static(cmp.eval(ca, cb)));
+                }
+                return Ok(CondEval::Dynamic(
+                    cmp,
+                    va.data[0].clone(),
+                    vb.data[0].clone(),
+                ));
+            }
+        }
+        let c = self.eval(cond)?;
+        let c = c
+            .as_const()
+            .map_err(|_| unsupported("parameter-dependent branch"))?;
+        Ok(CondEval::Static(c.abs() > 0.0))
+    }
+
+    /// Lower a parameter-dependent ternary `cond ? then_e : else_e` into an
+    /// [`ArrayMap::CondBranch`] so only the active branch runs in forward and reverse mode.
+    pub(super) fn density_ternary(
+        &mut self,
+        cmp: CmpOp,
+        lhs: Expr,
+        rhs: Expr,
+        then_e: &Sexp,
+        else_e: &Sexp,
+    ) -> IrResult<Tensor> {
+        let mut names = BTreeSet::new();
+        collect_branch_vars(then_e, &mut names);
+        collect_branch_vars(else_e, &mut names);
+        let (child_scope, captured) = self.capture_scope(&names);
+        let n_captured = captured.len();
+        let (then_prog, then_out, then_kind, then_shape) =
+            self.compile_branch_expr(child_scope.clone(), n_captured, then_e)?;
+        let (else_prog, else_out, else_kind, else_shape) =
+            self.compile_branch_expr(child_scope, n_captured, else_e)?;
+        if then_kind != else_kind || then_shape != else_shape {
+            return Err(unsupported(
+                "ternary branches have different types or shapes",
+            ));
+        }
+        let n_out = then_out.len();
+        let mut args = Vec::with_capacity(2 + n_captured);
+        args.push(lhs);
+        args.push(rhs);
+        args.extend(captured);
+        let data = self.call(
+            ArrayMap::CondBranch(Box::new(CondBranch {
+                cmp,
+                n_captured,
+                n_out,
+                then_prog,
+                then_out,
+                else_prog,
+                else_out,
+            })),
+            &args,
+        )?;
+        Ok(Tensor {
+            kind: then_kind,
+            shape: then_shape,
+            data,
+            int: false,
+        })
+    }
+
+    /// Lower a parameter-dependent `IfElse` inside a pure user function (`self.in_user_fn`)
+    /// together with its continuation statements `rest` into an [`ArrayMap::CondBranch`]
+    /// returning the function's result.
+    pub(super) fn try_exec_dynamic_if(
+        &mut self,
+        if_stmt: &Sexp,
+        rest: &[Sexp],
+    ) -> IrResult<Option<()>> {
+        let l = if_stmt.list().unwrap_or(&[]);
+        let cond_sexp = l.get(1).ok_or_else(|| unsupported("IfElse"))?;
+        let then_stmt = l.get(2).ok_or_else(|| unsupported("IfElse"))?;
+        let else_stmt = l.get(3).and_then(Sexp::list).and_then(<[Sexp]>::first);
+        let (cmp, lhs, rhs) = match self.eval_cond(cond_sexp)? {
+            CondEval::Static(take_then) => {
+                if take_then {
+                    self.exec(then_stmt)?;
+                } else if let Some(e) = else_stmt {
+                    self.exec(e)?;
+                }
+                // Signal caller that we executed the static IfElse itself (continue with `rest`).
+                return Ok(None);
+            }
+            CondEval::Dynamic(cmp, lhs, rhs) => (cmp, lhs, rhs),
+        };
+        let mut names = BTreeSet::new();
+        collect_branch_vars(then_stmt, &mut names);
+        if let Some(e) = else_stmt {
+            collect_branch_vars(e, &mut names);
+        }
+        for s in rest {
+            collect_branch_vars(s, &mut names);
+        }
+        let (child_scope, captured) = self.capture_scope(&names);
+        let n_captured = captured.len();
+        let mut then_stmts: Vec<&Sexp> = Vec::with_capacity(1 + rest.len());
+        then_stmts.push(then_stmt);
+        then_stmts.extend(rest.iter());
+        let mut else_stmts: Vec<&Sexp> =
+            Vec::with_capacity(usize::from(else_stmt.is_some()) + rest.len());
+        if let Some(e) = else_stmt {
+            else_stmts.push(e);
+        }
+        else_stmts.extend(rest.iter());
+
+        let (then_prog, then_out, then_kind, then_shape) =
+            self.compile_branch_stmts(child_scope.clone(), n_captured, &then_stmts)?;
+        let (else_prog, else_out, else_kind, else_shape) =
+            self.compile_branch_stmts(child_scope, n_captured, &else_stmts)?;
+        if then_kind != else_kind || then_shape != else_shape {
+            return Err(unsupported(
+                "if/else branches return different types or shapes",
+            ));
+        }
+        let n_out = then_out.len();
+        let mut args = Vec::with_capacity(2 + n_captured);
+        args.push(lhs);
+        args.push(rhs);
+        args.extend(captured);
+        let data = self.call(
+            ArrayMap::CondBranch(Box::new(CondBranch {
+                cmp,
+                n_captured,
+                n_out,
+                then_prog,
+                then_out,
+                else_prog,
+                else_out,
+            })),
+            &args,
+        )?;
+        self.return_val = Some(Tensor {
+            kind: then_kind,
+            shape: then_shape,
+            data,
+            int: false,
+        });
+        Ok(Some(()))
+    }
+
+    fn capture_scope(&self, names: &BTreeSet<String>) -> (Scope, Vec<Expr>) {
+        let mut child_scope: Scope = BTreeMap::new();
+        let mut captured: Vec<Expr> = Vec::new();
+        for name in names {
+            if let Some(Val::T(t)) = self.lookup(name) {
+                let mut data = Vec::with_capacity(t.data.len());
+                for e in &t.data {
+                    if e.as_const().is_some() {
+                        data.push(e.clone());
+                    } else {
+                        let slot = captured.len();
+                        captured.push(e.clone());
+                        data.push(Expr::Slot(slot));
+                    }
+                }
+                child_scope.insert(
+                    name.clone(),
+                    Val::T(Tensor {
+                        kind: t.kind,
+                        shape: t.shape.clone(),
+                        data,
+                        int: t.int,
+                    })
+                    .into(),
+                );
+            }
+        }
+        (child_scope, captured)
+    }
+
+    fn compile_branch_expr(
+        &mut self,
+        child_scope: Scope,
+        n_captured: usize,
+        expr: &Sexp,
+    ) -> IrResult<(crate::program::Program, Vec<u32>, Kind, Vec<usize>)> {
+        let saved_scopes = std::mem::replace(&mut self.scopes, vec![child_scope]);
+        let saved_density = self.density.replace(DensityBuilder::over_reals(n_captured));
+        let val = self.eval(expr);
+        let inner = std::mem::replace(&mut self.density, saved_density);
+        self.scopes = saved_scopes;
+        let val = val?;
+        finish_branch_program(inner, val)
+    }
+
+    fn compile_branch_stmts(
+        &mut self,
+        child_scope: Scope,
+        n_captured: usize,
+        stmts: &[&Sexp],
+    ) -> IrResult<(crate::program::Program, Vec<u32>, Kind, Vec<usize>)> {
+        let saved_scopes = std::mem::replace(&mut self.scopes, vec![child_scope]);
+        let saved_density = self.density.replace(DensityBuilder::over_reals(n_captured));
+        let saved_ret = self.return_val.take();
+        let mut res = Ok(());
+        let owned: Vec<Sexp> = stmts.iter().map(|s| (*s).clone()).collect();
+        let list = Sexp::List(owned);
+        res = res.and_then(|()| self.exec_block(&list));
+        let ret = std::mem::replace(&mut self.return_val, saved_ret);
+        let inner = std::mem::replace(&mut self.density, saved_density);
+        self.scopes = saved_scopes;
+        res?;
+        let val = ret.ok_or_else(|| {
+            unsupported("parameter-dependent branch in user function did not return")
+        })?;
+        finish_branch_program(inner, val)
+    }
+}
+
+pub(super) enum CondEval {
+    Static(bool),
+    Dynamic(CmpOp, Expr, Expr),
+}
+
+fn finish_branch_program(
+    inner: Option<DensityBuilder>,
+    val: Tensor,
+) -> IrResult<(crate::program::Program, Vec<u32>, Kind, Vec<usize>)> {
+    let mut program: ProgramBuilder = inner
+        .ok_or_else(|| unsupported("branch without density builder"))?
+        .into_program()
+        .map_err(unsupported)?;
+    let mut roots = Vec::with_capacity(val.data.len());
+    for e in &val.data {
+        roots.push(program.expr(e).map_err(unsupported)?);
+    }
+    let (prog, pos) = program.finish(&roots);
+    let out_pos: Vec<u32> = roots.iter().map(|&r| pos[r as usize]).collect();
+    Ok((prog, out_pos, val.kind, val.shape))
+}
+
+fn parse_cmp_sexp(e: &Sexp) -> Option<(CmpOp, &Sexp, &Sexp)> {
+    let mut cur = e;
+    while cur.head() == Some("Promotion") {
+        cur = cur.list()?.get(1)?;
+    }
+    let l = cur.list()?;
+    if cur.head() != Some("FunApp") {
+        return None;
+    }
+    let f = l.get(1)?;
+    if f.head() != Some("StanLib") {
+        return None;
+    }
+    let op_name = f.list()?.get(1)?.atom()?;
+    let args = l.get(2)?.list()?;
+    if op_name == "PNot__" && args.len() == 1 {
+        let (cmp, a, b) = parse_cmp_sexp(&args[0])?;
+        return Some((cmp.invert(), a, b));
+    }
+    if args.len() != 2 {
+        return None;
+    }
+    let cmp = match op_name {
+        "Less__" => CmpOp::Lt,
+        "Leq__" => CmpOp::Le,
+        "Greater__" => CmpOp::Gt,
+        "Geq__" => CmpOp::Ge,
+        "Equals__" => CmpOp::Eq,
+        "NEquals__" => CmpOp::Ne,
+        _ => return None,
+    };
+    Some((cmp, &args[0], &args[1]))
+}
+
+fn collect_branch_vars(e: &Sexp, out: &mut BTreeSet<String>) {
+    let mut stack = vec![e];
+    while let Some(x) = stack.pop() {
+        let Some(l) = x.list() else { continue };
+        if l.len() == 2
+            && matches!(l[0].atom(), Some("Var" | "LVariable"))
+            && let Some(n) = l[1].atom()
+        {
+            out.insert(n.to_string());
+        }
+        stack.extend(l.iter());
     }
 }

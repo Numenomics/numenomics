@@ -66,6 +66,8 @@ summary(fit)
 brms::pp_check(fit)
 ```
 
+For a model from `numenomics_compile_stan()`, and so for `brm_cascade()`, Cascade also reads the Stan program with the `stanc` that BridgeStan installs and samples on its own compiled density once that agrees with the shared library. `whitebox = FALSE` turns this off; `diagnostics$compiled_density_active` and `diagnostics$notes` say what a run used.
+
 For NUTS on BridgeStan models, `numenomics::numenomics_sample_stan()` is also available.
 
 ### Julia & C ABI
