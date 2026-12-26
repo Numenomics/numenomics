@@ -9,6 +9,8 @@
 //!
 //! [`CompiledDensity`]: crate::CompiledDensity
 
+mod hmm;
+mod plate_batch;
 mod predictors;
 
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -17,12 +19,10 @@ use std::sync::Arc;
 
 use numenomics_core::vmath::{self, Operand};
 
-use crate::array_map::ArrayMap;
+use crate::array_map::{ArrayMap, CondBranch};
 use crate::graph::expr::{apply_bin, apply_un, bin_derivatives, un_derivative};
 use crate::graph::{BinOp, Expr, LocalTape, TNode, UnOp};
 use crate::model_graph::CompiledScalarExpr;
-
-mod hmm;
 
 /// Shortest stretch of contiguous or repeated operands that is run as its own batch.
 const MIN_STRETCH: usize = 16;
@@ -87,6 +87,36 @@ impl Index {
     pub(crate) fn scatter_add(&self, adj: &mut [f64], g: &[f64], k: Operand) {
         match self {
             Self::Run(s) => vmath::add_product(&mut adj[*s..*s + g.len()], g, k),
+            Self::Same(i) => adj[*i] += vmath::sum_product(g, k),
+            Self::List(ids) => match k {
+                Operand::Slice(k) => {
+                    for ((&i, &g), &k) in ids.iter().zip(g).zip(k) {
+                        adj[i as usize] += g * k;
+                    }
+                }
+                Operand::Same(k) => {
+                    for (&i, &g) in ids.iter().zip(g) {
+                        adj[i as usize] += g * k;
+                    }
+                }
+            },
+        }
+    }
+
+    /// Inline variant of [`Self::scatter_add`] for callers already under target-feature dispatch.
+    ///
+    /// Must be `#[inline(always)]` so `FMA = true` inherits the caller's `#[target_feature(enable = "avx2,fma")]`
+    /// instead of compiling standalone without `fma` and lowering `f64::mul_add` to `libm::fma`.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    pub(crate) fn scatter_add_inlined<const FMA: bool>(
+        &self,
+        adj: &mut [f64],
+        g: &[f64],
+        k: Operand,
+    ) {
+        match self {
+            Self::Run(s) => vmath::add_product_inlined::<FMA>(&mut adj[*s..*s + g.len()], g, k),
             Self::Same(i) => adj[*i] += vmath::sum_product(g, k),
             Self::List(ids) => match k {
                 Operand::Slice(k) => {
@@ -202,6 +232,13 @@ enum Op {
     /// Two-operand [`ArrayMap`] whose inputs keep independent [`Index`] slices, so each
     /// contiguous operand stays zero-copy [`Index::Run`] on both forward and reverse passes.
     Map2(Arc<ArrayMap>, Index, Index),
+    /// Plate-batched [`CondBranch`] with independent per-column [`Index`]es (`lhs`, `rhs`,
+    /// `cap[0..n_captured]`), executing active lanes vectorially in `SoA` layout.
+    CondBranchBatch {
+        branch: Arc<CondBranch>,
+        cols: Vec<Index>,
+        n_lanes: usize,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -247,8 +284,17 @@ pub(crate) struct ProgramScratch {
     pub(crate) ta: Vec<f64>,
     pub(crate) tb: Vec<f64>,
     tc: Vec<f64>,
+    /// Reusable lane-partitioning scratch for [`Op::CondBranchBatch`] (avoids TLS/RefCell).
+    lane_scratch: plate_batch::LaneScratch,
     /// Identifier of the [`Program`] whose constants are currently loaded in `vals`.
     bound_program_id: u64,
+}
+
+impl ProgramScratch {
+    /// Invalidate the cached program binding after mutating `vals` outside [`Program::prepare`].
+    pub(crate) fn invalidate_binding(&mut self) {
+        self.bound_program_id = 0;
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -313,8 +359,31 @@ impl Program {
 
     /// Compute every result from the slots in `scratch.vals`, after [`Self::prepare`].
     pub(crate) fn run(&self, scratch: &mut ProgramScratch) {
+        #[cfg(all(target_arch = "x86_64", not(miri)))]
+        {
+            #[target_feature(enable = "avx2,fma")]
+            fn run_avx2(prog: &Program, scratch: &mut ProgramScratch) {
+                prog.run_impl::<true>(scratch);
+            }
+            if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+                // SAFETY: AVX2 and FMA were just detected on this CPU.
+                unsafe { run_avx2(self, scratch) };
+                return;
+            }
+        }
+        self.run_impl::<false>(scratch);
+    }
+
+    #[allow(clippy::inline_always, clippy::too_many_lines)]
+    #[inline(always)]
+    fn run_impl<const FMA: bool>(&self, scratch: &mut ProgramScratch) {
         let ProgramScratch {
-            vals, aux, ta, tb, ..
+            vals,
+            aux,
+            ta,
+            tb,
+            lane_scratch,
+            ..
         } = scratch;
         for batch in &self.batches {
             let n = batch.n;
@@ -333,10 +402,14 @@ impl Program {
                         UnOp::Sigmoid => {
                             vmath::sigmoid(a, out, &mut aux[batch.aux..batch.aux + n]);
                         }
-                        UnOp::Neg => vmath::zip_with(|x, _| -x, x, none, out),
-                        UnOp::Square => vmath::zip_with(|x, _| x * x, x, none, out),
-                        UnOp::Sqrt => vmath::zip_with(|x, _| x.sqrt(), x, none, out),
-                        UnOp::Recip => vmath::zip_with(|x, _| 1.0 / x, x, none, out),
+                        UnOp::Neg => vmath::zip_with_inlined(|x, _| -x, x, none, out),
+                        UnOp::Abs => vmath::zip_with_inlined(|x, _| x.abs(), x, none, out),
+                        UnOp::Square => vmath::zip_with_inlined(|x, _| x * x, x, none, out),
+                        UnOp::Sqrt => vmath::zip_with_inlined(|x, _| x.sqrt(), x, none, out),
+                        UnOp::Recip => vmath::zip_with_inlined(|x, _| 1.0 / x, x, none, out),
+                        UnOp::NormalLcdf => vmath::normal_lcdf(a, out),
+                        UnOp::NormalLccdf => vmath::normal_lccdf(a, out),
+                        UnOp::Erf => vmath::erf(a, out),
                         _ => {
                             for (o, a) in out.iter_mut().zip(a) {
                                 *o = apply_un(*op, a);
@@ -356,12 +429,40 @@ impl Program {
                 Op::Bin(op, a, b) => {
                     let (a, b) = (a.read(done, n, ta), b.read(done, n, tb));
                     match op {
-                        BinOp::Add => vmath::zip_with(|x, y| x + y, a, b, out),
-                        BinOp::Sub => vmath::zip_with(|x, y| x - y, a, b, out),
-                        BinOp::Mul => vmath::zip_with(|x, y| x * y, a, b, out),
-                        BinOp::Div => vmath::zip_with(|x, y| x / y, a, b, out),
+                        BinOp::Add => vmath::zip_with_inlined(|x, y| x + y, a, b, out),
+                        BinOp::Sub => vmath::zip_with_inlined(|x, y| x - y, a, b, out),
+                        BinOp::Mul => vmath::zip_with_inlined(|x, y| x * y, a, b, out),
+                        BinOp::Div => vmath::zip_with_inlined(|x, y| x / y, a, b, out),
+                        BinOp::Max => vmath::zip_with_inlined(
+                            |x, y| {
+                                if x.is_nan() || y.is_nan() {
+                                    f64::NAN
+                                } else if x >= y {
+                                    x
+                                } else {
+                                    y
+                                }
+                            },
+                            a,
+                            b,
+                            out,
+                        ),
+                        BinOp::Min => vmath::zip_with_inlined(
+                            |x, y| {
+                                if x.is_nan() || y.is_nan() {
+                                    f64::NAN
+                                } else if x <= y {
+                                    x
+                                } else {
+                                    y
+                                }
+                            },
+                            a,
+                            b,
+                            out,
+                        ),
                         BinOp::LogAddExp | BinOp::LogDiffExp => {
-                            vmath::zip_with(|x, y| apply_bin(*op, x, y), a, b, out);
+                            vmath::zip_with_inlined(|x, y| apply_bin(*op, x, y), a, b, out);
                         }
                     }
                 }
@@ -383,7 +484,31 @@ impl Program {
                     let (na, nb) = map.pair_lens().expect("Map2 requires a pair ArrayMap");
                     let xa = a.slice(done, na, ta);
                     let xb = b.slice(done, nb, tb);
-                    map.forward_pair(xa, xb, out, &mut aux[batch.aux..batch.aux + map.n_work()]);
+                    if matches!(**map, ArrayMap::HypotBatch { .. }) {
+                        vmath::hypot_inlined::<FMA>(xa, xb, out);
+                    } else {
+                        map.forward_pair(
+                            xa,
+                            xb,
+                            out,
+                            &mut aux[batch.aux..batch.aux + map.n_work()],
+                        );
+                    }
+                }
+                Op::CondBranchBatch {
+                    branch,
+                    cols,
+                    n_lanes,
+                } => {
+                    let nw = branch.batch_work_len(*n_lanes);
+                    branch.forward_batch_cols_with_scratch::<FMA>(
+                        cols,
+                        *n_lanes,
+                        done,
+                        out,
+                        &mut aux[batch.aux..batch.aux + nw],
+                        lane_scratch,
+                    );
                 }
             }
         }
@@ -401,6 +526,24 @@ impl Program {
 
     /// Propagate the adjoints back to the slots.
     pub(crate) fn reverse(&self, scratch: &mut ProgramScratch) {
+        #[cfg(all(target_arch = "x86_64", not(miri)))]
+        {
+            #[target_feature(enable = "avx2,fma")]
+            fn reverse_avx2(prog: &Program, scratch: &mut ProgramScratch) {
+                prog.reverse_impl::<true>(scratch);
+            }
+            if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+                // SAFETY: AVX2 and FMA were just detected on this CPU.
+                unsafe { reverse_avx2(self, scratch) };
+                return;
+            }
+        }
+        self.reverse_impl::<false>(scratch);
+    }
+
+    #[allow(clippy::inline_always, clippy::too_many_lines)]
+    #[inline(always)]
+    fn reverse_impl<const FMA: bool>(&self, scratch: &mut ProgramScratch) {
         let ProgramScratch {
             vals,
             adj,
@@ -408,6 +551,7 @@ impl Program {
             ta,
             tb,
             tc,
+            lane_scratch,
             ..
         } = scratch;
         // Constants need no adjoint.
@@ -423,14 +567,100 @@ impl Program {
             let out = &vals[batch.out..batch.out + n];
             let one = Operand::Same(1.0);
             match &batch.op {
-                Op::Un(UnOp::Exp, a) => a.scatter_add(done, g, Operand::Slice(out)),
-                Op::Un(UnOp::Softplus | UnOp::Sigmoid, a) => {
-                    a.scatter_add(done, g, Operand::Slice(&aux[batch.aux..batch.aux + n]));
+                Op::Un(UnOp::Exp, a) => {
+                    a.scatter_add_inlined::<FMA>(done, g, Operand::Slice(out));
                 }
-                Op::Un(UnOp::Neg, a) => a.scatter_add(done, g, Operand::Same(-1.0)),
+                Op::Un(UnOp::Softplus | UnOp::Sigmoid, a) => {
+                    a.scatter_add_inlined::<FMA>(
+                        done,
+                        g,
+                        Operand::Slice(&aux[batch.aux..batch.aux + n]),
+                    );
+                }
+                Op::Un(UnOp::Neg, a) => {
+                    a.scatter_add_inlined::<FMA>(done, g, Operand::Same(-1.0));
+                }
+                Op::Un(UnOp::Abs, a) => match a {
+                    Index::Run(s) => {
+                        vmath::add_abs_grad_inlined::<FMA>(
+                            &mut done[*s..*s + n],
+                            g,
+                            &vals[*s..*s + n],
+                        );
+                    }
+                    Index::Same(i) => {
+                        let x = vals[*i];
+                        let s = if x > 0.0 {
+                            1.0
+                        } else if x < 0.0 {
+                            -1.0
+                        } else {
+                            0.0
+                        };
+                        done[*i] += vmath::sum_product(g, Operand::Same(s));
+                    }
+                    Index::List(ids) => {
+                        for (&i, &gi) in ids.iter().zip(&*g) {
+                            let i = i as usize;
+                            let x = vals[i];
+                            if x > 0.0 {
+                                done[i] += gi;
+                            } else if x < 0.0 {
+                                done[i] -= gi;
+                            }
+                        }
+                    }
+                },
+                Op::Un(UnOp::NormalLcdf, a) => {
+                    if let Index::Run(s) = a {
+                        vmath::add_normal_lcdf_grad(
+                            &mut done[*s..*s + n],
+                            g,
+                            &vals[*s..*s + n],
+                            out,
+                        );
+                    } else {
+                        let x = a.slice(vals, n, ta);
+                        tb.clear();
+                        tb.resize(n, 0.0);
+                        vmath::add_normal_lcdf_grad(tb, g, x, out);
+                        a.scatter_add_inlined::<FMA>(done, tb, one);
+                    }
+                }
+                Op::Un(UnOp::NormalLccdf, a) => {
+                    if let Index::Run(s) = a {
+                        vmath::add_normal_lccdf_grad(
+                            &mut done[*s..*s + n],
+                            g,
+                            &vals[*s..*s + n],
+                            out,
+                        );
+                    } else {
+                        let x = a.slice(vals, n, ta);
+                        tb.clear();
+                        tb.resize(n, 0.0);
+                        vmath::add_normal_lccdf_grad(tb, g, x, out);
+                        a.scatter_add_inlined::<FMA>(done, tb, one);
+                    }
+                }
+                Op::Un(UnOp::Erf, a) => {
+                    if let Index::Run(s) = a {
+                        vmath::add_erf_grad(&mut done[*s..*s + n], g, &vals[*s..*s + n]);
+                    } else {
+                        let x = a.slice(vals, n, ta);
+                        tb.clear();
+                        tb.resize(n, 0.0);
+                        vmath::add_erf_grad(tb, g, x);
+                        a.scatter_add_inlined::<FMA>(done, tb, one);
+                    }
+                }
                 Op::Un(UnOp::Square, a) => match a {
                     Index::Run(s) => {
-                        vmath::add_square_grad(&mut done[*s..*s + n], g, &vals[*s..*s + n]);
+                        vmath::add_square_grad_inlined::<FMA>(
+                            &mut done[*s..*s + n],
+                            g,
+                            &vals[*s..*s + n],
+                        );
                     }
                     Index::Same(i) => {
                         done[*i] += vmath::sum_product(g, Operand::Same(vals[*i] + vals[*i]));
@@ -444,7 +674,11 @@ impl Program {
                 },
                 Op::Un(UnOp::Ln, a) => match a {
                     Index::Run(s) => {
-                        vmath::add_ln_grad(&mut done[*s..*s + n], g, &vals[*s..*s + n]);
+                        vmath::add_ln_grad_inlined::<FMA>(
+                            &mut done[*s..*s + n],
+                            g,
+                            &vals[*s..*s + n],
+                        );
                     }
                     Index::Same(i) => {
                         let x = vals[*i];
@@ -466,7 +700,9 @@ impl Program {
                     }
                 },
                 Op::Un(UnOp::Recip, a) => match a {
-                    Index::Run(s) => vmath::add_recip_grad(&mut done[*s..*s + n], g, out),
+                    Index::Run(s) => {
+                        vmath::add_recip_grad_inlined::<FMA>(&mut done[*s..*s + n], g, out);
+                    }
                     Index::Same(i) => {
                         let mut sum = 0.0;
                         for (&gi, &vi) in g.iter().zip(out) {
@@ -485,7 +721,9 @@ impl Program {
                     }
                 },
                 Op::Un(UnOp::Sqrt, a) => match a {
-                    Index::Run(s) => vmath::add_sqrt_grad(&mut done[*s..*s + n], g, out),
+                    Index::Run(s) => {
+                        vmath::add_sqrt_grad_inlined::<FMA>(&mut done[*s..*s + n], g, out);
+                    }
                     Index::Same(i) => {
                         let mut sum = 0.0;
                         for (&gi, &vi) in g.iter().zip(out) {
@@ -514,10 +752,12 @@ impl Program {
                             un_derivative(*op, x, v)
                         }
                     }));
-                    a.scatter_add(done, g, Operand::Slice(tb));
+                    a.scatter_add_inlined::<FMA>(done, g, Operand::Slice(tb));
                 }
                 Op::Tanh(a) => match a {
-                    Index::Run(s) => vmath::add_tanh_grad(&mut done[*s..*s + n], g, out),
+                    Index::Run(s) => {
+                        vmath::add_tanh_grad_inlined::<FMA>(&mut done[*s..*s + n], g, out);
+                    }
                     Index::Same(i) => {
                         let mut sum = 0.0;
                         for (&gi, &ti) in g.iter().zip(out) {
@@ -533,19 +773,19 @@ impl Program {
                 },
                 Op::Bin(op @ (BinOp::Add | BinOp::Sub), a, b) => {
                     if active(a) {
-                        a.scatter_add(done, g, one);
+                        a.scatter_add_inlined::<FMA>(done, g, one);
                     }
                     if active(b) {
                         let sign = if *op == BinOp::Add { 1.0 } else { -1.0 };
-                        b.scatter_add(done, g, Operand::Same(sign));
+                        b.scatter_add_inlined::<FMA>(done, g, Operand::Same(sign));
                     }
                 }
                 Op::Bin(BinOp::Mul, a, b) => {
                     if active(a) {
-                        a.scatter_add(done, g, b.read(vals, n, ta));
+                        a.scatter_add_inlined::<FMA>(done, g, b.read(vals, n, ta));
                     }
                     if active(b) {
-                        b.scatter_add(done, g, a.read(vals, n, ta));
+                        b.scatter_add_inlined::<FMA>(done, g, a.read(vals, n, ta));
                     }
                 }
                 Op::Bin(BinOp::Div, a, b) => {
@@ -556,7 +796,7 @@ impl Program {
                         let inv_y = 1.0 / vals[*bi];
                         if inv_y.is_finite() {
                             if act_a {
-                                a.scatter_add(done, g, Operand::Same(inv_y));
+                                a.scatter_add_inlined::<FMA>(done, g, Operand::Same(inv_y));
                             }
                             if act_b {
                                 done[*bi] -= vmath::sum_product(g, Operand::Slice(out)) * inv_y;
@@ -569,37 +809,85 @@ impl Program {
                         && !act_b
                         && let (Index::Run(s), Operand::Slice(ys)) = (a, y)
                     {
-                        vmath::add_ln_grad(&mut done[*s..*s + n], g, ys);
+                        vmath::add_ln_grad_inlined::<FMA>(&mut done[*s..*s + n], g, ys);
                         continue;
                     }
                     tb.resize(n, 0.0);
-                    vmath::zip_with(|g, y| g / y, Operand::Slice(g), y, tb);
+                    vmath::zip_with_inlined(|g, y| g / y, Operand::Slice(g), y, tb);
                     if act_a {
-                        a.scatter_add(done, tb, one);
+                        a.scatter_add_inlined::<FMA>(done, tb, one);
                     }
                     if act_b {
                         for t in tb.iter_mut() {
                             *t = -*t;
                         }
-                        b.scatter_add(done, tb, Operand::Slice(out));
+                        b.scatter_add_inlined::<FMA>(done, tb, Operand::Slice(out));
                     }
                 }
                 Op::Bin(BinOp::LogDiffExp, a, b) => {
                     // d/dx ln(e^x - e^y) = 1 / (1 - e^(y - x)).
                     tb.resize(n, 0.0);
-                    let mut buf = Vec::new();
-                    let (x, y) = (a.read(vals, n, ta), b.read(vals, n, &mut buf));
-                    vmath::zip_with(|x, y| -1.0 / (y - x).exp_m1(), x, y, tb);
-                    a.scatter_add(done, g, Operand::Slice(tb));
-                    for t in tb.iter_mut() {
-                        *t = 1.0 - *t;
+                    let (x, y) = (a.read(vals, n, ta), b.read(vals, n, tc));
+                    vmath::zip_with_inlined(|x, y| -1.0 / (y - x).exp_m1(), x, y, tb);
+                    if active(a) {
+                        a.scatter_add_inlined::<FMA>(done, g, Operand::Slice(tb));
                     }
-                    b.scatter_add(done, g, Operand::Slice(tb));
+                    if active(b) {
+                        for t in tb.iter_mut() {
+                            *t = 1.0 - *t;
+                        }
+                        b.scatter_add_inlined::<FMA>(done, g, Operand::Slice(tb));
+                    }
                 }
                 Op::Bin(BinOp::LogAddExp, a, b) => {
                     let (da, db) = aux[batch.aux..batch.aux + 2 * n].split_at(n);
-                    a.scatter_add(done, g, Operand::Slice(da));
-                    b.scatter_add(done, g, Operand::Slice(db));
+                    a.scatter_add_inlined::<FMA>(done, g, Operand::Slice(da));
+                    b.scatter_add_inlined::<FMA>(done, g, Operand::Slice(db));
+                }
+                Op::Bin(op @ (BinOp::Max | BinOp::Min), a, b) => {
+                    let act_a = active(a);
+                    let act_b = active(b);
+                    let (x, y) = (a.read(vals, n, ta), b.read(vals, n, tc));
+                    let is_max = *op == BinOp::Max;
+                    tb.resize(n, 0.0);
+                    if act_a {
+                        vmath::zip_with_inlined(
+                            |xi, yi| {
+                                if xi.is_nan() || yi.is_nan() {
+                                    f64::NAN
+                                } else if (is_max && xi > yi) || (!is_max && xi < yi) {
+                                    1.0
+                                } else if (is_max && xi < yi) || (!is_max && xi > yi) {
+                                    0.0
+                                } else {
+                                    0.5
+                                }
+                            },
+                            x,
+                            y,
+                            tb,
+                        );
+                        a.scatter_add_inlined::<FMA>(done, g, Operand::Slice(tb));
+                    }
+                    if act_b {
+                        vmath::zip_with_inlined(
+                            |xi, yi| {
+                                if xi.is_nan() || yi.is_nan() {
+                                    f64::NAN
+                                } else if (is_max && yi > xi) || (!is_max && yi < xi) {
+                                    1.0
+                                } else if (is_max && yi < xi) || (!is_max && yi > xi) {
+                                    0.0
+                                } else {
+                                    0.5
+                                }
+                            },
+                            x,
+                            y,
+                            tb,
+                        );
+                        b.scatter_add_inlined::<FMA>(done, g, Operand::Slice(tb));
+                    }
                 }
                 Op::Steps(steps) => {
                     for (at, s) in (batch.out..batch.out + n).zip(steps).rev() {
@@ -638,7 +926,7 @@ impl Program {
                         tb.clear();
                         tb.resize(n_in, 0.0);
                         map.vjp(x, out, work, g, tb);
-                        args.scatter_add(done, tb, one);
+                        args.scatter_add_inlined::<FMA>(done, tb, one);
                     }
                 }
                 Op::Map2(map, a, b) => {
@@ -650,38 +938,80 @@ impl Program {
                     let xa = a.slice(vals, na, ta);
                     let xb = b.slice(vals, nb, tb);
                     let work = &mut aux[batch.aux..batch.aux + map.n_work()];
+                    let is_hypot = matches!(**map, ArrayMap::HypotBatch { .. });
                     match (a, b) {
                         (Index::Run(sa), Index::Run(sb)) if *sa + na <= *sb => {
                             let (left, right) = done.split_at_mut(*sb);
-                            map.vjp_pair(
-                                xa,
-                                xb,
-                                out,
-                                work,
-                                g,
-                                &mut left[*sa..*sa + na],
-                                &mut right[..nb],
-                            );
+                            if is_hypot {
+                                vmath::hypot_grad_inlined::<FMA>(
+                                    xa,
+                                    xb,
+                                    out,
+                                    g,
+                                    &mut left[*sa..*sa + na],
+                                    &mut right[..nb],
+                                );
+                            } else {
+                                map.vjp_pair(
+                                    xa,
+                                    xb,
+                                    out,
+                                    work,
+                                    g,
+                                    &mut left[*sa..*sa + na],
+                                    &mut right[..nb],
+                                );
+                            }
                         }
                         (Index::Run(sa), Index::Run(sb)) if *sb + nb <= *sa => {
                             let (left, right) = done.split_at_mut(*sa);
-                            map.vjp_pair(
-                                xa,
-                                xb,
-                                out,
-                                work,
-                                g,
-                                &mut right[..na],
-                                &mut left[*sb..*sb + nb],
-                            );
+                            if is_hypot {
+                                vmath::hypot_grad_inlined::<FMA>(
+                                    xa,
+                                    xb,
+                                    out,
+                                    g,
+                                    &mut right[..na],
+                                    &mut left[*sb..*sb + nb],
+                                );
+                            } else {
+                                map.vjp_pair(
+                                    xa,
+                                    xb,
+                                    out,
+                                    work,
+                                    g,
+                                    &mut right[..na],
+                                    &mut left[*sb..*sb + nb],
+                                );
+                            }
                         }
                         (Index::Run(sa), _) => {
                             if map_act_b {
                                 tc.clear();
                                 tc.resize(nb, 0.0);
-                                map.vjp_pair(xa, xb, out, work, g, &mut done[*sa..*sa + na], tc);
+                                if is_hypot {
+                                    vmath::hypot_grad_inlined::<FMA>(
+                                        xa,
+                                        xb,
+                                        out,
+                                        g,
+                                        &mut done[*sa..*sa + na],
+                                        tc,
+                                    );
+                                } else {
+                                    map.vjp_pair(
+                                        xa,
+                                        xb,
+                                        out,
+                                        work,
+                                        g,
+                                        &mut done[*sa..*sa + na],
+                                        tc,
+                                    );
+                                }
                                 if active(b) {
-                                    b.scatter_add(done, tc, one);
+                                    b.scatter_add_inlined::<FMA>(done, tc, one);
                                 }
                             } else {
                                 map.vjp_pair(
@@ -699,9 +1029,28 @@ impl Program {
                             if map_act_a {
                                 tc.clear();
                                 tc.resize(na, 0.0);
-                                map.vjp_pair(xa, xb, out, work, g, tc, &mut done[*sb..*sb + nb]);
+                                if is_hypot {
+                                    vmath::hypot_grad_inlined::<FMA>(
+                                        xa,
+                                        xb,
+                                        out,
+                                        g,
+                                        tc,
+                                        &mut done[*sb..*sb + nb],
+                                    );
+                                } else {
+                                    map.vjp_pair(
+                                        xa,
+                                        xb,
+                                        out,
+                                        work,
+                                        g,
+                                        tc,
+                                        &mut done[*sb..*sb + nb],
+                                    );
+                                }
                                 if active(a) {
-                                    a.scatter_add(done, tc, one);
+                                    a.scatter_add_inlined::<FMA>(done, tc, one);
                                 }
                             } else {
                                 map.vjp_pair(
@@ -721,15 +1070,35 @@ impl Program {
                             tc.clear();
                             tc.resize(ga_len + gb_len, 0.0);
                             let (ga, gb) = tc.split_at_mut(ga_len);
-                            map.vjp_pair(xa, xb, out, work, g, ga, gb);
+                            if is_hypot {
+                                vmath::hypot_grad_inlined::<FMA>(xa, xb, out, g, ga, gb);
+                            } else {
+                                map.vjp_pair(xa, xb, out, work, g, ga, gb);
+                            }
                             if map_act_a && active(a) {
-                                a.scatter_add(done, ga, one);
+                                a.scatter_add_inlined::<FMA>(done, ga, one);
                             }
                             if map_act_b && active(b) {
-                                b.scatter_add(done, gb, one);
+                                b.scatter_add_inlined::<FMA>(done, gb, one);
                             }
                         }
                     }
+                }
+                Op::CondBranchBatch {
+                    branch,
+                    cols,
+                    n_lanes,
+                } => {
+                    let nw = branch.batch_work_len(*n_lanes);
+                    branch.vjp_batch_cols_with_scratch::<FMA>(
+                        cols,
+                        *n_lanes,
+                        constants.clone(),
+                        done,
+                        &mut aux[batch.aux..batch.aux + nw],
+                        g,
+                        lane_scratch,
+                    );
                 }
             }
         }
@@ -890,11 +1259,15 @@ impl ProgramBuilder {
         // One order for commuting operands (constants last) finds more equal operations and
         // makes the operands of a batch more regular.
         let key = |id: u32| (self.as_const(id).is_some(), id);
-        let swap = matches!(op, BinOp::Add | BinOp::Mul) && key(a) > key(b);
+        let swap =
+            matches!(op, BinOp::Add | BinOp::Mul | BinOp::Max | BinOp::Min) && key(a) > key(b);
         let (a, b) = if swap { (b, a) } else { (a, b) };
         match (op, self.as_const(a), self.as_const(b)) {
             (_, Some(x), Some(y)) => self.constant(apply_bin(op, x, y)),
             (BinOp::Add | BinOp::Sub, _, Some(0.0)) | (BinOp::Mul | BinOp::Div, _, Some(1.0)) => a,
+            (BinOp::Max | BinOp::Min, _, _) if a == b => a,
+            (BinOp::Max, _, Some(y)) if !y.is_nan() && self.range(a).0 >= y => a,
+            (BinOp::Min, _, Some(y)) if !y.is_nan() && self.range(a).1 <= y => a,
             _ => self.tape.push_bin(op, a, b),
         }
     }
@@ -998,6 +1371,8 @@ impl ProgramBuilder {
                         (min, p.iter().copied().fold(f64::NEG_INFINITY, f64::max))
                     }
                     BinOp::Div if al >= 0.0 && bl >= 0.0 => NONNEGATIVE,
+                    BinOp::Max => (al.max(bl), ah.max(bh)),
+                    BinOp::Min => (al.min(bl), ah.min(bh)),
                     _ => ANY,
                 }
             }
@@ -1179,6 +1554,7 @@ impl ProgramBuilder {
             Self::fuse_recurrences_pass,
             Self::fuse_hmm_pass,
             Self::fuse_log_sum_exp_pass,
+            Self::fuse_plate_maps_pass,
         ] {
             let replaced = pass(&mut builder, &cur_roots);
             if !replaced.is_empty() {
@@ -1679,19 +2055,84 @@ impl ProgramBuilder {
             match kind {
                 GroupKind::Call(c) => {
                     let Call { map, args, first } = &self.calls[c];
-                    for &id in &ids {
-                        if let TNode::Slot(s) = nodes[id as usize] {
-                            position[id as usize] = node_id(program.n_vals + s - first);
+                    let args: Vec<u32> = args.iter().map(|&a| position[a as usize]).collect();
+                    match &**map {
+                        ArrayMap::CondBranchBatch { branch, n_lanes } => {
+                            let n_lanes = *n_lanes;
+                            let n_cols = 2 + branch.n_captured;
+                            let raw_cols: Vec<Vec<u32>> = (0..n_cols)
+                                .map(|col| args[col * n_lanes..(col + 1) * n_lanes].to_vec())
+                                .collect();
+                            let (order, _) = arrange(&raw_cols);
+                            let mut inv_order = vec![0_usize; n_lanes];
+                            for (new_l, &old_l) in order.iter().enumerate() {
+                                inv_order[old_l] = new_l;
+                            }
+                            for &id in &ids {
+                                if let TNode::Slot(s) = nodes[id as usize] {
+                                    let rel = s - first;
+                                    let o = rel / n_lanes;
+                                    let old_l = rel % n_lanes;
+                                    position[id as usize] =
+                                        node_id(program.n_vals + o * n_lanes + inv_order[old_l]);
+                                }
+                            }
+                            let cols: Vec<Index> = raw_cols
+                                .into_iter()
+                                .map(|col| {
+                                    let perm: Vec<u32> = order.iter().map(|&i| col[i]).collect();
+                                    Index::new(&perm)
+                                })
+                                .collect();
+                            let nw = branch.batch_work_len(n_lanes);
+                            let n_out = branch.n_out * n_lanes;
+                            program.push(
+                                Op::CondBranchBatch {
+                                    branch: Arc::new((**branch).clone()),
+                                    cols,
+                                    n_lanes,
+                                },
+                                n_out,
+                                nw,
+                            );
+                        }
+                        ArrayMap::HypotBatch { n } => {
+                            let n = *n;
+                            let (a_raw, b_raw) = args.split_at(n);
+                            let (order, _) = arrange(&[a_raw.to_vec(), b_raw.to_vec()]);
+                            let mut inv_order = vec![0_usize; n];
+                            for (new_l, &old_l) in order.iter().enumerate() {
+                                inv_order[old_l] = new_l;
+                            }
+                            for &id in &ids {
+                                if let TNode::Slot(s) = nodes[id as usize] {
+                                    position[id as usize] =
+                                        node_id(program.n_vals + inv_order[s - first]);
+                                }
+                            }
+                            let a_perm: Vec<u32> = order.iter().map(|&i| a_raw[i]).collect();
+                            let b_perm: Vec<u32> = order.iter().map(|&i| b_raw[i]).collect();
+                            program.push(
+                                Op::Map2(Arc::clone(map), Index::new(&a_perm), Index::new(&b_perm)),
+                                n,
+                                0,
+                            );
+                        }
+                        _ => {
+                            for &id in &ids {
+                                if let TNode::Slot(s) = nodes[id as usize] {
+                                    position[id as usize] = node_id(program.n_vals + s - first);
+                                }
+                            }
+                            let op = if let Some((na, _)) = map.pair_lens() {
+                                let (a, b) = args.split_at(na);
+                                Op::Map2(Arc::clone(map), Index::new(a), Index::new(b))
+                            } else {
+                                Op::Map(Arc::clone(map), Index::new(&args))
+                            };
+                            program.push(op, map.n_out(), map.n_work());
                         }
                     }
-                    let args: Vec<u32> = args.iter().map(|&a| position[a as usize]).collect();
-                    let op = if let Some((na, _)) = map.pair_lens() {
-                        let (a, b) = args.split_at(na);
-                        Op::Map2(Arc::clone(map), Index::new(a), Index::new(b))
-                    } else {
-                        Op::Map(Arc::clone(map), Index::new(&args))
-                    };
-                    program.push(op, map.n_out(), map.n_work());
                 }
                 GroupKind::Scalar(op) if ids.len() < MIN_BATCH => {
                     for id in ids {

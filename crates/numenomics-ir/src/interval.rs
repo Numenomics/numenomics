@@ -483,6 +483,18 @@ impl Real for Interval {
     fn polygamma(&self, n: u32) -> Self {
         self.polygamma_enclosure(n)
     }
+    fn fmax(a: &Self, b: &Self) -> Self {
+        if a.lo.is_nan() || a.hi.is_nan() || b.lo.is_nan() || b.hi.is_nan() {
+            return Self::ENTIRE;
+        }
+        Self::sanitize(a.lo.max(b.lo), a.hi.max(b.hi))
+    }
+    fn fmin(a: &Self, b: &Self) -> Self {
+        if a.lo.is_nan() || a.hi.is_nan() || b.lo.is_nan() || b.hi.is_nan() {
+            return Self::ENTIRE;
+        }
+        Self::sanitize(a.lo.min(b.lo), a.hi.min(b.hi))
+    }
     fn log_add_exp(a: &Self, b: &Self) -> Self {
         Self::logsumexp(&[*a, *b])
     }

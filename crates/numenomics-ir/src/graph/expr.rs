@@ -69,6 +69,10 @@ pub enum BinOp {
     LogAddExp,
     /// `ln (e^a - e^b)` for `b < a` (Stan `log_diff_exp`).
     LogDiffExp,
+    /// Elementwise maximum `max(a, b)` without cancellation.
+    Max,
+    /// Elementwise minimum `min(a, b)` without cancellation.
+    Min,
 }
 
 /// Expression over constrained slots (builder-facing representation).
@@ -176,6 +180,16 @@ impl Expr {
     #[must_use]
     pub fn log_diff_exp(self, other: Self) -> Self {
         bin(BinOp::LogDiffExp, self, other)
+    }
+    /// Exact elementwise maximum `max(self, other)`.
+    #[must_use]
+    pub fn fmax(self, other: Self) -> Self {
+        bin(BinOp::Max, self, other)
+    }
+    /// Exact elementwise minimum `min(self, other)`.
+    #[must_use]
+    pub fn fmin(self, other: Self) -> Self {
+        bin(BinOp::Min, self, other)
     }
     /// `x^n`.
     #[must_use]
@@ -522,9 +536,22 @@ pub(crate) fn un_derivative(op: UnOp, va: f64, vi: f64) -> f64 {
         UnOp::PowI(0) => 0.0,
         UnOp::PowI(1) => 1.0,
         UnOp::PowI(n) => f64::from(n) * va.powi(n - 1),
-        UnOp::Erf | UnOp::NormalLcdf | UnOp::NormalLccdf | UnOp::Lgamma => {
-            apply_un(op, &Dual::seed(va, 1.0)).d
+        UnOp::Erf => core::f64::consts::FRAC_2_SQRT_PI * (-(va * va)).exp(),
+        UnOp::NormalLcdf => {
+            if va < -1e4 {
+                -va - 1.0 / va
+            } else {
+                (-0.5 * va * va - crate::special::HALF_LN_2PI - vi).exp()
+            }
         }
+        UnOp::NormalLccdf => {
+            if va > 1e4 {
+                -(va + 1.0 / va)
+            } else {
+                -(-0.5 * va * va - crate::special::HALF_LN_2PI - vi).exp()
+            }
+        }
+        UnOp::Lgamma => apply_un(op, &Dual::seed(va, 1.0)).d,
     }
 }
 
@@ -536,6 +563,8 @@ pub(crate) fn apply_bin<T: Real>(op: BinOp, a: T, b: T) -> T {
         BinOp::Div => a / b,
         BinOp::LogAddExp => T::log_add_exp(&a, &b),
         BinOp::LogDiffExp => T::log_diff_exp(&a, &b),
+        BinOp::Max => T::fmax(&a, &b),
+        BinOp::Min => T::fmin(&a, &b),
     }
 }
 
@@ -568,6 +597,28 @@ pub(crate) fn bin_derivatives(op: BinOp, a: f64, b: f64) -> (f64, f64) {
             apply_bin(op, Dual::seed(a, 1.0), Dual::cst(b)).d,
             apply_bin(op, Dual::cst(a), Dual::seed(b, 1.0)).d,
         ),
+        BinOp::Max => {
+            if a.is_nan() || b.is_nan() {
+                (f64::NAN, f64::NAN)
+            } else if a > b {
+                (1.0, 0.0)
+            } else if b > a {
+                (0.0, 1.0)
+            } else {
+                (0.5, 0.5)
+            }
+        }
+        BinOp::Min => {
+            if a.is_nan() || b.is_nan() {
+                (f64::NAN, f64::NAN)
+            } else if a < b {
+                (1.0, 0.0)
+            } else if b < a {
+                (0.0, 1.0)
+            } else {
+                (0.5, 0.5)
+            }
+        }
     }
 }
 
@@ -1336,7 +1387,9 @@ impl LocalTape {
                                     scale_acc(self, &mut ra, Some(inv), false);
                                     ra
                                 }
-                                BinOp::LogAddExp | BinOp::LogDiffExp => return None,
+                                BinOp::LogAddExp | BinOp::LogDiffExp | BinOp::Max | BinOp::Min => {
+                                    return None;
+                                }
                             }
                         }
                         (false, true) => {
@@ -1366,7 +1419,11 @@ impl LocalTape {
                                     scale_acc(self, &mut rb, Some(a), false);
                                     rb
                                 }
-                                BinOp::Div | BinOp::LogAddExp | BinOp::LogDiffExp => return None,
+                                BinOp::Div
+                                | BinOp::LogAddExp
+                                | BinOp::LogDiffExp
+                                | BinOp::Max
+                                | BinOp::Min => return None,
                             }
                         }
                         (true, true) => {

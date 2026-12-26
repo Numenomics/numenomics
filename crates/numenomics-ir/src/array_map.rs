@@ -167,8 +167,17 @@ pub(crate) enum ArrayMap {
     SolveLowerMulti { n: usize, rhs: usize },
     /// Overflow/underflow-safe Euclidean hypotenuse `hypot(a, b) = sqrt(a^2 + b^2)`.
     Hypot,
+    /// Plate-batched `hypot(a[i], b[i])` for `n` lanes (`a[0..n]`, then `b[0..n]`).
+    HypotBatch { n: usize },
     /// Conditional branch: runs only the active sub-program in forward and reverse mode.
     CondBranch(Box<CondBranch>),
+    /// Plate-batched conditional branch over `n_lanes` structurally identical calls in `SoA`
+    /// layout: inputs `[lhs, rhs, cap_0, ..., cap_{m-1}]` (each of length `n_lanes`), outputs
+    /// `[out_0, ..., out_{r-1}]` (each of length `n_lanes`).
+    CondBranchBatch {
+        branch: Box<CondBranch>,
+        n_lanes: usize,
+    },
     /// Eigenvalues (ascending), then eigenvectors by column, of a packed symmetric matrix.
     ///
     /// The derivative couples each pair of eigenvectors by a difference divided by their
@@ -210,7 +219,9 @@ impl ArrayMap {
             Self::SolveLower { n } => packed(*n, 0) + *n,
             Self::SolveLowerMulti { n, rhs } => packed(*n, 0) + *n * *rhs,
             Self::Hypot => 2,
+            Self::HypotBatch { n } => 2 * *n,
             Self::CondBranch(br) => 2 + br.n_captured,
+            Self::CondBranchBatch { branch, n_lanes } => (2 + branch.n_captured) * *n_lanes,
             Self::MatMul { r, k, c, .. } => (*r + *c) * *k,
             Self::ConstMatMul { m, c } => m.cols * *c,
             Self::Recurrence { n } => *n + 2,
@@ -224,10 +235,11 @@ impl ArrayMap {
     pub(crate) const fn n_out(&self) -> usize {
         match self {
             Self::Cholesky { n } | Self::LowerSelfTranspose { n } => packed(*n, 0),
-            Self::SolveLower { n } | Self::Recurrence { n } => *n,
+            Self::SolveLower { n } | Self::Recurrence { n } | Self::HypotBatch { n } => *n,
             Self::SolveLowerMulti { n, rhs } => *n * *rhs,
             Self::Hypot => 1,
             Self::CondBranch(br) => br.n_out,
+            Self::CondBranchBatch { branch, n_lanes } => branch.n_out * *n_lanes,
             Self::Eigen { n } => *n * (*n + 1),
             Self::MatMul { r, c, .. } => *r * *c,
             Self::ConstMatMul { m, c } => m.rows * *c,
@@ -255,6 +267,7 @@ impl ArrayMap {
                     else_len
                 }
             }
+            Self::CondBranchBatch { branch, n_lanes } => branch.batch_work_len(*n_lanes),
             Self::Eigen { n } => 3 * *n * *n + 2 * *n,
             #[cfg(feature = "faer")]
             Self::MatMul { .. } => 0,
@@ -272,7 +285,7 @@ impl ArrayMap {
         match self {
             // Diagonal entries of a Cholesky factor.
             Self::Cholesky { n } if (0..*n).any(|d| packed(d, d) == i) => (0.0, f64::INFINITY),
-            Self::Hypot => (0.0, f64::INFINITY),
+            Self::Hypot | Self::HypotBatch { .. } => (0.0, f64::INFINITY),
             _ => (f64::NEG_INFINITY, f64::INFINITY),
         }
     }
@@ -283,6 +296,7 @@ impl ArrayMap {
         match self {
             Self::MatMul { r, k, c, .. } => Some((*r * *k, *k * *c)),
             Self::SolveLower { n } => Some((packed(*n, 0), *n)),
+            Self::HypotBatch { n } => Some((*n, *n)),
             Self::Recurrence { n } => Some((2, *n)),
             _ => None,
         }
@@ -306,6 +320,7 @@ impl ArrayMap {
                     rest[0] = (b[i] - simd::dot(&a[packed(i, 0)..][..i], z)) / a[packed(i, i)];
                 }
             }
+            Self::HypotBatch { .. } => vmath::hypot(a, b, out),
             Self::Recurrence { .. } => {
                 let mut last = a[0];
                 let coef = a[1];
@@ -345,6 +360,7 @@ impl ArrayMap {
                     simd::axpy(&mut g_a[row.start..=row.end], -g, &out[..=i]);
                 }
             }
+            Self::HypotBatch { .. } => vmath::hypot_grad(a, b, out, g_out, g_a, g_b),
             Self::Recurrence { n } => {
                 let _ = b;
                 // `g` is the full adjoint of `x_t`, `later` its part from the later values.
@@ -380,6 +396,7 @@ impl ArrayMap {
             }
             Self::CondBranch(br) => {
                 if x[0].is_nan() || x[1].is_nan() {
+                    work[0] = -1.0;
                     false
                 } else {
                     let take_then = br.cmp.eval(x[0], x[1]);
@@ -401,6 +418,10 @@ impl ArrayMap {
                     });
                     true
                 }
+            }
+            Self::CondBranchBatch { branch, n_lanes } => {
+                branch.forward_batch_flat(*n_lanes, x, out, work);
+                true
             }
             Self::Eigen { n } => {
                 let (w, v) = out.split_at_mut(*n);
@@ -439,7 +460,10 @@ impl ArrayMap {
                 true
             }
             Self::Rk45(ode) => ode.solve(x, out, work),
-            Self::SolveLower { .. } | Self::MatMul { .. } | Self::Recurrence { .. } => {
+            Self::SolveLower { .. }
+            | Self::HypotBatch { .. }
+            | Self::MatMul { .. }
+            | Self::Recurrence { .. } => {
                 unreachable!("handled by pair_lens above")
             }
         };
@@ -490,6 +514,14 @@ impl ArrayMap {
                 }
             }
             Self::CondBranch(br) => {
+                if work[0] < 0.0 {
+                    if g_out.iter().any(|&g| g != 0.0) {
+                        for gi in &mut g_in[2..] {
+                            *gi += f64::NAN;
+                        }
+                    }
+                    return;
+                }
                 let take_then = work[0] != 0.0;
                 let (prog, out_pos) = if take_then {
                     (&br.then_prog, &br.then_out)
@@ -497,6 +529,9 @@ impl ArrayMap {
                     (&br.else_prog, &br.else_out)
                 };
                 with_branch_scratch(|sc| {
+                    // Restoring `vals` from `work` overwrites the constant region of whichever
+                    // program was previously bound; invalidate so the next `prepare` reloads.
+                    sc.invalidate_binding();
                     let nv = prog.n_vals();
                     let na = prog.n_aux();
                     if sc.vals.len() < nv {
@@ -517,6 +552,9 @@ impl ArrayMap {
                     }
                 });
             }
+            Self::CondBranchBatch { branch, n_lanes } => {
+                branch.vjp_batch_flat(*n_lanes, work, g_out, g_in);
+            }
             Self::Eigen { n } => eigen_vjp(*n, out, work, g_out, g_in),
             Self::LowerSelfTranspose { n } => {
                 for i in 0..*n {
@@ -535,7 +573,10 @@ impl ArrayMap {
             Self::SparseRows(rows) => rows.vjp(g_out, g_in),
             Self::Hmm(chains) => chains.vjp(x, work, g_out, g_in),
             Self::Rk45(ode) => ode.vjp(work, g_out, g_in),
-            Self::SolveLower { .. } | Self::MatMul { .. } | Self::Recurrence { .. } => {
+            Self::SolveLower { .. }
+            | Self::HypotBatch { .. }
+            | Self::MatMul { .. }
+            | Self::Recurrence { .. } => {
                 unreachable!("handled by pair_lens above")
             }
         }
