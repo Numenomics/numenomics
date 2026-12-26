@@ -3,12 +3,31 @@ set -euo pipefail
 
 proofs_dir="$(cd "$(dirname "$0")" && pwd)"
 mode="all"
-jobs="${ANNEAL_JOBS:-1}"
+
+default_jobs() {
+  local cpus=""
+  cpus=$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 1)
+  if ! [[ "$cpus" =~ ^[1-9][0-9]*$ ]]; then
+    cpus=1
+  fi
+  if [ "$cpus" -gt 8 ]; then
+    cpus=8
+  fi
+  echo "$cpus"
+}
+
+jobs="${ANNEAL_JOBS:-$(default_jobs)}"
+cache_dir="${ANNEAL_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/numenomics-anneal-receipts}"
+use_cache=1
+if [ "${CI:-}" = "true" ] || [ "${CI:-}" = "1" ]; then
+  use_cache=0
+fi
 shard_index=1
 shard_total=1
 is_sharded=0
 receipts_dir=""
 check_coverage_dir=""
+filters=()
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -76,6 +95,36 @@ while [ "$#" -gt 0 ]; do
       jobs="${1#--jobs=}"
       shift
       ;;
+    --unit)
+      if [ "$#" -lt 2 ]; then
+        echo "--unit requires a pattern argument" >&2
+        exit 2
+      fi
+      filters+=("$2")
+      shift 2
+      ;;
+    --unit=*)
+      filters+=("${1#--unit=}")
+      shift
+      ;;
+    --cache-dir)
+      if [ "$#" -lt 2 ]; then
+        echo "--cache-dir requires a directory path" >&2
+        exit 2
+      fi
+      cache_dir="$2"
+      use_cache=1
+      shift 2
+      ;;
+    --cache-dir=*)
+      cache_dir="${1#--cache-dir=}"
+      use_cache=1
+      shift
+      ;;
+    --no-cache)
+      use_cache=0
+      shift
+      ;;
     --)
       shift
       break
@@ -90,6 +139,81 @@ if ! [[ "$jobs" =~ ^[1-9][0-9]*$ ]]; then
   echo "Invalid job count '$jobs': expected a positive integer" >&2
   exit 2
 fi
+
+# Extra pass-through flags (e.g. --fast-check, --allow-sorry-in-proof) alter verification semantics.
+if [ "$#" -gt 0 ]; then
+  use_cache=0
+fi
+
+matches_filter() {
+  local target="$1"
+  if [ "${#filters[@]}" -eq 0 ]; then
+    return 0
+  fi
+  local pat
+  for pat in "${filters[@]}"; do
+    if [[ "$target" == *"$pat"* ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+anneal_version=""
+if [ "$use_cache" -eq 1 ] && [ "$mode" != "coverage" ]; then
+  mkdir -p "$cache_dir"
+  anneal_version="$(cargo anneal --version 2>/dev/null || echo unknown)"
+fi
+
+compute_cache_key() {
+  local kind="$1"
+  local req_path="$2"
+  python3 - "$kind" "$req_path" "$proofs_dir" "$anneal_version" <<'PY'
+import hashlib, json, os, pathlib, sys
+
+kind, req_path_s, proofs_dir_s, anneal_version = sys.argv[1:5]
+req_path = pathlib.Path(req_path_s).resolve()
+req_dir = req_path.parent
+proofs_dir = pathlib.Path(proofs_dir_s).resolve()
+
+h = hashlib.sha256()
+h.update(f"schema=1\nkind={kind}\nanneal={anneal_version}\n".encode("utf-8"))
+
+# Include installed Anneal toolchain digest markers so toolchain upgrades invalidate cache.
+tc_cache = pathlib.Path(os.environ.get("XDG_CACHE_HOME") or (pathlib.Path.home() / ".cache")) / "anneal"
+if tc_cache.is_dir():
+    for marker in sorted(tc_cache.glob(".installed-*")):
+        h.update(f"marker={marker.name}\n".encode("utf-8"))
+
+def hash_file(tag: str, p: pathlib.Path) -> None:
+    h.update(f"file:{tag}\n".encode("utf-8"))
+    h.update(p.read_bytes())
+    h.update(b"\n")
+
+for shared in (proofs_dir / "verify.sh", proofs_dir / "Steps.lean"):
+    if shared.is_file():
+        hash_file(f"shared/{shared.name}", shared)
+
+for p in sorted(req_dir.rglob("*")):
+    if p.is_file() and ".lake" not in p.parts:
+        hash_file(f"proof/{p.relative_to(req_dir)}", p)
+
+req = json.loads(req_path.read_text(encoding="utf-8"))
+comp = req.get("compilation", {})
+src_root = (req_dir / comp.get("source_root", ".")).resolve()
+for rel in sorted(set(comp.get("source_files", []))):
+    sp = (src_root / rel).resolve()
+    if sp.is_file():
+        hash_file(f"src/{rel}", sp)
+crate_root = comp.get("crate_root")
+if crate_root:
+    cp = (src_root / crate_root).resolve()
+    if cp.is_file():
+        hash_file(f"crate_root/{crate_root}", cp)
+
+print(h.hexdigest())
+PY
+}
 
 temp=$(mktemp -d)
 cleanup() {
@@ -107,6 +231,17 @@ use_wait_p=0
 if (( BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 1) )); then
   use_wait_p=1
 fi
+
+verify_unit_receipt() {
+  python3 - "$1" <<'PY'
+import json, sys
+
+with open(sys.argv[1]) as f:
+    result = json.load(f)
+if result.get("status") != "selected_unit_verified":
+    sys.exit(f"Unexpected unit receipt status {result.get('status')!r}")
+PY
+}
 
 verify_mutant_receipt() {
   python3 - "$1" <<'PY'
@@ -185,6 +320,8 @@ if [ "$mode" = "all" ] || [ "$mode" = "units" ]; then
   receipts=()
   declare -A unit_label=()
   declare -A unit_log=()
+  declare -A unit_receipt=()
+  declare -A unit_cache=()
   unit_order=()
   failed=0
 
@@ -199,12 +336,16 @@ if [ "$mode" = "all" ] || [ "$mode" = "units" ]; then
     fi
     local label="${unit_label[$done_pid]}"
     local log="${unit_log[$done_pid]}"
-    unset "unit_label[$done_pid]" "unit_log[$done_pid]"
+    local receipt="${unit_receipt[$done_pid]}"
+    local cache_file="${unit_cache[$done_pid]}"
+    unset "unit_label[$done_pid]" "unit_log[$done_pid]" "unit_receipt[$done_pid]" "unit_cache[$done_pid]"
     echo "Verifying $label"
     cat "$log"
     if [ "$rc" -ne 0 ]; then
       echo "Verification failed for $label (exit code $rc)" >&2
       failed=1
+    elif [ -n "$cache_file" ] && verify_unit_receipt "$receipt" >/dev/null 2>&1; then
+      cp "$receipt" "${cache_file}.tmp.$$" && mv -f "${cache_file}.tmp.$$" "$cache_file"
     fi
   }
 
@@ -216,13 +357,30 @@ if [ "$mode" = "all" ] || [ "$mode" = "units" ]; then
       continue
     fi
     unit="${units[$i]}"
+    if ! matches_filter "$unit"; then
+      continue
+    fi
     receipt="$out_receipts_dir/receipt-$i.json"
     log="$temp/unit-$i.log"
     receipts+=("$receipt")
+
+    cache_file=""
+    if [ "$use_cache" -eq 1 ]; then
+      key="$(compute_cache_key unit "$unit/request.json")"
+      cache_file="$cache_dir/unit-${key}.json"
+      if [ -f "$cache_file" ] && verify_unit_receipt "$cache_file" >/dev/null 2>&1; then
+        cp "$cache_file" "$receipt"
+        echo "Verifying $unit (cached)"
+        continue
+      fi
+    fi
+
     cargo anneal verify --request "$unit/request.json" --receipt-out "$receipt" "$@" >"$log" 2>&1 &
     pid=$!
     unit_label[$pid]="$unit"
     unit_log[$pid]="$log"
+    unit_receipt[$pid]="$receipt"
+    unit_cache[$pid]="$cache_file"
     unit_order+=("$pid")
     while [ "${#unit_label[@]}" -ge "$jobs" ]; do
       reap_unit
@@ -237,11 +395,13 @@ if [ "$mode" = "all" ] || [ "$mode" = "units" ]; then
     exit 1
   fi
 
-  # Every function of the crate must be proven: when running unsharded, verify
-  # full crate coverage immediately; when sharded, the caller aggregates all
-  # shard receipts and runs `--check-coverage <dir>`.
-  if [ "$is_sharded" -eq 0 ]; then
+  # Every function of the crate must be proven: when running unsharded and
+  # unfiltered, verify full crate coverage immediately; when sharded, the
+  # caller aggregates all shard receipts and runs `--check-coverage <dir>`.
+  if [ "$is_sharded" -eq 0 ] && [ "${#filters[@]}" -eq 0 ]; then
     check_crate_coverage "${receipts[@]}"
+  elif [ "${#filters[@]}" -gt 0 ]; then
+    echo "Verified ${#receipts[@]} filtered unit(s) (whole-crate coverage check skipped due to --unit filter)"
   else
     echo "Shard ${shard_index}/${shard_total}: verified ${#receipts[@]} proof unit(s)"
   fi
@@ -267,6 +427,7 @@ if [ "$mode" = "all" ] || [ "$mode" = "mutants" ]; then
   declare -A mutant_name=()
   declare -A mutant_log=()
   declare -A mutant_receipt=()
+  declare -A mutant_cache=()
   mutant_order=()
   failed=0
 
@@ -282,7 +443,8 @@ if [ "$mode" = "all" ] || [ "$mode" = "mutants" ]; then
     local mutant="${mutant_name[$done_pid]}"
     local log="${mutant_log[$done_pid]}"
     local receipt="${mutant_receipt[$done_pid]}"
-    unset "mutant_name[$done_pid]" "mutant_log[$done_pid]" "mutant_receipt[$done_pid]"
+    local cache_file="${mutant_cache[$done_pid]}"
+    unset "mutant_name[$done_pid]" "mutant_log[$done_pid]" "mutant_receipt[$done_pid]" "mutant_cache[$done_pid]"
     echo "Checking rejection of $mutant"
     cat "$log"
     if [ "$rc" -eq 0 ]; then
@@ -294,6 +456,8 @@ if [ "$mode" = "all" ] || [ "$mode" = "mutants" ]; then
     elif ! verify_mutant_receipt "$receipt"; then
       echo "$mutant receipt audit failed" >&2
       failed=1
+    elif [ -n "$cache_file" ]; then
+      cp "$receipt" "${cache_file}.tmp.$$" && mv -f "${cache_file}.tmp.$$" "$cache_file"
     fi
   }
 
@@ -305,14 +469,30 @@ if [ "$mode" = "all" ] || [ "$mode" = "mutants" ]; then
       continue
     fi
     mutant="${mutants[$i]}"
+    if ! matches_filter "$mutant"; then
+      continue
+    fi
     receipt="$temp/$mutant.json"
     log="$temp/$mutant.log"
+
+    cache_file=""
+    if [ "$use_cache" -eq 1 ]; then
+      key="$(compute_cache_key mutant "$proofs_dir/mutants/$mutant/proof/request.json")"
+      cache_file="$cache_dir/mutant-${key}.json"
+      if [ -f "$cache_file" ] && verify_mutant_receipt "$cache_file" >/dev/null 2>&1; then
+        cp "$cache_file" "$receipt"
+        echo "Checking rejection of $mutant (cached)"
+        continue
+      fi
+    fi
+
     cargo anneal verify --request "$proofs_dir/mutants/$mutant/proof/request.json" \
       --receipt-out "$receipt" "$@" >"$log" 2>&1 &
     pid=$!
     mutant_name[$pid]="$mutant"
     mutant_log[$pid]="$log"
     mutant_receipt[$pid]="$receipt"
+    mutant_cache[$pid]="$cache_file"
     mutant_order+=("$pid")
     while [ "${#mutant_name[@]}" -ge "$jobs" ]; do
       reap_mutant
