@@ -1,0 +1,23 @@
+[package]
+name = "numenomics-stan-import"
+description = "Quarantined Stan / brms migration importer translating supported .stan models directly into canonical ModelGraph v2 IR and .num (Evidence::Assumed, zero C++ required)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+numenomics-model = { path = "../numenomics-model" }
+numenomics-syntax = { path = "../numenomics-syntax" }
+thiserror.workspace = true
+
+[dev-dependencies]
+numenomics-passes = { path = "../numenomics-passes" }
+numenomics-ref = { path = "../numenomics-ref" }
+
+[lints]
+workspace = true

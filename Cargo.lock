@@ -930,6 +930,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "numenomics-lsp"
+version = "0.5.3"
+dependencies = [
+ "numenomics-model",
+ "numenomics-passes",
+ "numenomics-syntax",
+ "serde_json",
+]
+
+[[package]]
 name = "numenomics-model"
 version = "0.5.3"
 dependencies = [
@@ -980,6 +990,17 @@ dependencies = [
  "numenomics-core",
  "serde",
  "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "numenomics-stan-import"
+version = "0.5.3"
+dependencies = [
+ "numenomics-model",
+ "numenomics-passes",
+ "numenomics-ref",
+ "numenomics-syntax",
  "thiserror 2.0.21",
 ]
 

@@ -1,5 +1,13 @@
 """Python bindings and declarative PPL builder for Numenomics."""
 
+from .import_pymc import (
+    PyMcData,
+    PyMcDeterministic,
+    PyMcExpr,
+    PyMcModel,
+    PyMcRV,
+    from_pymc,
+)
 from .ppl import (
     BernoulliLogit,
     Beta,
@@ -68,6 +76,11 @@ __all__ = [
     "Ordered",
     "PoissonLog",
     "Positive",
+    "PyMcData",
+    "PyMcDeterministic",
+    "PyMcExpr",
+    "PyMcModel",
+    "PyMcRV",
     "Real",
     "Simplex",
     "StudentT",
@@ -78,6 +91,7 @@ __all__ = [
     "diag",
     "exp",
     "export_num",
+    "from_pymc",
     "log",
     "model",
     "ones",

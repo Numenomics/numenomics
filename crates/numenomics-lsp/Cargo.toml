@@ -1,0 +1,24 @@
+[package]
+name = "numenomics-lsp"
+description = "Zero-dependency Language Server Protocol (LSP) server for .num models: sub-5ms diagnostics with N30 JSON counterexamples, canonical formatting, and dim/support/elimination hover"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[[bin]]
+name = "numenomics-lsp"
+path = "src/main.rs"
+
+[dependencies]
+numenomics-model = { path = "../numenomics-model" }
+numenomics-passes = { path = "../numenomics-passes" }
+numenomics-syntax = { path = "../numenomics-syntax" }
+serde_json.workspace = true
+
+[lints]
+workspace = true

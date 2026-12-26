@@ -1,0 +1,72 @@
+# Numenomics PPL (`.num`)
+
+> Structure-preserving, formally verified probabilistic programming language backed by Rust (`ModelGraph` v2), certified Pass 4 `LogQuad`/`BlockDiag` elimination, and an independent Reference Interpreter.
+
+This index follows the `llms.txt` format so coding agents can write valid `.num` models, invoke the CLI/MCP toolchain cleanly, and avoid common static-checking pitfalls.
+
+## Docs
+
+- [Rosetta Stone](rosetta-stone.md): Side-by-side Stan, PyMC, R (`model({})`), and Python (`with model(...)`) translations to canonical `.num`.
+- [Architecture RFC-000](RFC-000-numenomics-ppl.md): Three-level IR (`Model -> Density<Frame> -> Program`), certified rewrites, Pass 0..6 stack, and formal verification design.
+- [Astro Starlight Docs Plan](astro-docs-plan.md): Hosting blueprint for `numenomics.com` docs, `/llms.txt`, `/llms-full.txt`, raw `.md` mirrors, and WASM playground.
+
+## Quick Grammar Reference (`.num`)
+
+```text
+File     := (module Path)? (import Path (as Ident)?)* ModelDef*
+ModelDef := model Ident [DimList]? (ParamList)? { Stmt* }
+DimParam := (set | seq)? Ident (: (set | seq | nested(Parent, map_var)))? (= Int)?
+Param    := Ident : TypeExpr
+TypeExpr := Support ([Dim, ...])?
+Support  := real | positive | unit | int | bool
+          | lower(Expr) | upper(Expr) | interval(Expr, Expr)
+          | ordered[Dim] | simplex[Dim] | zero_sum[Dim]
+          | chol_corr[Dim] | spd[Dim] | finite[Dim] | index[Dim]
+Stmt     := LValue (: TypeExpr)? ~ Dist(Args)          // latent prior
+          | observe Expr ~ Dist(Args)                   // observed likelihood
+          | Ident (: TypeExpr)? = Expr                  // deterministic bind or submodel call
+          | plate var in Dim { Stmt* }                  // parallel plate over Set/Seq/Nested dim
+          | emit Ident = Expr                           // generated quantity (Stage::Draw)
+          | return Expr                                 // submodel return value
+          | potential(v1, v2) += Expr                   // explicit log-potential escape hatch
+Expr     := literals | ident | path.name | -e | !e | e op e | e[i, ...]
+          | f(args) | submodel[Dim1, ...](args)
+          | scan t in SeqDim init e0 with |carry| { body }
+          | scan_all t in SeqDim init e0 with |carry| { body }
+```
+
+Comments: `// line` and `/* block */`. Binary ops: `||`, `&&`, `==`, `!=`, `<`, `<=`, `>`, `>=`, `+`, `-`, `*`, `/`, `@` (matmul/contract), `^` (right-assoc).
+
+### Built-in Distributions
+
+`normal(mu, sigma)`, `half_normal(sigma)`, `student_t(nu, mu, sigma)`, `half_student_t(nu, sigma)`, `cauchy(loc, scale)`, `half_cauchy(scale)`, `exponential(rate)`, `gamma(alpha, beta)`, `inv_gamma(alpha, beta)`, `beta(alpha, beta)`, `uniform(lo, hi)`, `log_normal(mu, sigma)`, `bernoulli(p)`, `bernoulli_logit(eta)`, `binomial(n, p)`, `binomial_logit(n, eta)`, `poisson(lambda)`, `poisson_log(eta)`, `categorical(probs)`, `categorical_logit(logits)`, `dirichlet(alpha)`, `mv_normal(mu, cov)`, `mv_normal_chol(mu, L)`, `mv_normal_prec(mu, P)`, `lkj_corr_chol(eta)`.
+
+### Built-in Primitives & `LinOp` Constructors
+
+- Pointwise: `exp`, `log`, `log1p`, `sqrt`, `abs`, `tanh`, `sigmoid` (`inv_logit`), `softplus`, `logit`, `sin`, `cos`, `square`, `inv`, `relu`
+- Control: `select(cond, then_expr, else_expr)` (provides flow-sensitive guard refinement for `seq` lags)
+- Reductions: `sum`, `prod`, `log_sum_exp`, `mean`, `max`, `min` (optional trailing `Dim...` args)
+- Linear algebra / fills: `dot(a, b)`, `zeros(D...)`, `ones(D...)`, `expand(expr, Dim)`
+- Structured SPD `LinOp`s (composable with `+` and scalar `*`): `rbf(x, alpha, ell)`, `matern32(x, alpha, ell)`, `matern52(x, alpha, ell)`, `linear_kernel(x, alpha)`, `diag(vec)` / `diag(scalar, Dim)`, `dense(mat)`
+
+## CLI & MCP Tooling
+
+- `numenomics check <file.num> [--model <name>] [--json]` — Parse, lower, Pass-0 validate, emit canonical SHA-256 IR hash or structured JSON error diagnostics (`N00`–`N30`).
+- `numenomics fmt <file.num> [--check] [--write]` — Canonical idempotent formatter.
+- `numenomics explain <file.num> [--model <name>] [--data <data.json>] [--optimize <0..7>]` — Show Pass 2/4/5/6 decisions and sampling dimension reduction.
+- `numenomics sample <file.num> --data <data.json> [--chains N] [--warmup N] [--draws N] [--seed S]` — Compile and draw posterior samples.
+- `numenomics audit <file.num> --data <data.json>` — Replay certificates and verify Bayes factorization against the Reference Interpreter.
+- `numenomics bisect <file.num> --data <data.json>` — Binary-search `optimize=0..6` to isolate any discrepancy.
+- `numenomics mcp` — Planned/companion MCP stdio server exposing check, fmt, explain, and audit tools for agent workflows.
+- `numenomics-lsp` — Zero-dependency stdio LSP server (`initialize`, `didOpen`/`didChange` diagnostics with `N30` JSON counterexamples, `formatting`, and `hover` with Pass 4 elimination & Pass 6 bijector insights).
+
+## Common Pitfalls & Diagnostic Codes
+
+- **`N10` (`SetIndexRead`)**: Reading numeric values of a `set` plate index (e.g., `g + 1` or `t == 0` when `Time` is not `seq`). Declare `seq Time` if order matters.
+- **`N11` (`DimMismatch`)**: Strict `DimId`-identity broadcasting forbids adding `[A] + [B]` even when sizes match. Use matching named dimensions or `expand(x, Dim)`.
+- **`N14` (`StageViolation`)**: `Static < Data < Param < Draw`. Observed values must be `Static` or `Data`; `Draw` values cannot appear in density factors.
+- **`N16` (`PlateMismatch`)**: Every `observe` inside a `plate` must consume the enclosing plate index (e.g., `observe y[i] ~ normal(...)`, not `observe y ~ ...`).
+- **`N30` (`UnguardedIndex`)**: Sequence lags like `z[t - 1]` require a dominating guard (`select(t == 0, pi, trans[z[t - 1]])`). Emits JSON `{"status":"refused","code":"N30","counterexample":{"Time":0},"missing_fact":"1 <= Time"}`.
+- **No indexed deterministic assignment**: `h[i] = expr` is a syntax error (`N01`). Inline expressions inside `observe` or bind whole-tensor expressions outside `plate`.
+- **No `| trunc`, `| cens`, or `mi()` yet**: Planned for v0.2; do not emit in v0.1 `.num` files.
+- **Keep centered parameterizations**: Write `alpha[g] ~ normal(mu, tau)` naturally; Pass 4 automatically eliminates `BlockDiag` Gaussian random effects with certified proof replay.

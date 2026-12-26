@@ -1,14 +1,16 @@
 //! Unified zero-extra-dependency CLI library for the Numenomics PPL (RFC-000 §9.1).
 //!
 //! Exposes [`run_cli`] so both the thin `numenomics` binary and in-process
-//! integration tests can exercise all six subcommands: `check`, `fmt`,
-//! `explain`, `sample`, `bisect`, and `audit`.
+//! integration tests can exercise all subcommands: `check`, `fmt`,
+//! `explain`, `sample`, `bisect`, `audit`, and `mcp`.
+
+pub mod mcp;
 
 use numenomics_cert::verify_certificate;
 use numenomics_lower::{SampleConfig, sample_posterior};
 use numenomics_model::{
-    Atom, BijectorKind, Dtype, ExprId, ExprKind, Literal, Model, Outcome, Posterior, Size, Support,
-    VarDecl, VarKind,
+    Atom, BijectorKind, DecisionStatus, DimId, Dtype, ExprId, ExprKind, Literal, Model, Outcome,
+    Posterior, Size, Support, VarDecl, VarKind,
 };
 use numenomics_passes::{BoundData, CompileOptions, CompiledPlan, ReducedPosterior, compile_plan};
 use numenomics_ref::{DataEnv, ParamEnv, RefInterpreter};
@@ -34,10 +36,11 @@ USAGE:
 COMMANDS:
     check   <file.num> [--model <name>] [--json]
     fmt     <file.num> [--check] [--write]
-    explain <file.num> [--model <name>] [--data <data.json>] [--optimize <0..7>]
-    sample  <file.num> --data <data.json> [--model <name>] [--chains N] [--warmup N] [--draws N] [--seed S]
-    audit   <file.num> --data <data.json> [--model <name>]
-    bisect  <file.num> --data <data.json> [--model <name>]
+    explain <file.num> [--model <name>] [--data <data.json>] [--optimize <0..7>] [--json]
+    sample  <file.num> --data <data.json> [--model <name>] [--chains N] [--warmup N] [--draws N] [--seed S] [--json]
+    audit   <file.num> --data <data.json> [--model <name>] [--json]
+    bisect  <file.num> --data <data.json> [--model <name>] [--json]
+    mcp     Serve JSON-RPC 2.0 MCP tools over stdio
 ";
 
 /// Parsed CLI command.
@@ -55,6 +58,8 @@ pub enum Command {
     Audit(AuditArgs),
     /// Sweep optimization levels `0..=6` to isolate any discrepancy.
     Bisect(BisectArgs),
+    /// Run the JSON-RPC 2.0 MCP server on stdin/stdout.
+    Mcp,
     /// Display CLI help text.
     Help,
 }
@@ -92,6 +97,8 @@ pub struct ExplainArgs {
     pub data: Option<PathBuf>,
     /// Pass stack optimization level (`0..=7`).
     pub optimize: u8,
+    /// Emit structured JSON output.
+    pub json: bool,
 }
 
 /// Arguments for `numenomics sample`.
@@ -111,6 +118,8 @@ pub struct SampleArgs {
     pub draws: Option<usize>,
     /// Base PRNG seed.
     pub seed: Option<u64>,
+    /// Emit structured JSON output.
+    pub json: bool,
 }
 
 /// Arguments for `numenomics audit`.
@@ -122,6 +131,8 @@ pub struct AuditArgs {
     pub data: PathBuf,
     /// Optional entry model name.
     pub model: Option<String>,
+    /// Emit structured JSON output.
+    pub json: bool,
 }
 
 /// Arguments for `numenomics bisect`.
@@ -133,6 +144,8 @@ pub struct BisectArgs {
     pub data: PathBuf,
     /// Optional entry model name.
     pub model: Option<String>,
+    /// Emit structured JSON output.
+    pub json: bool,
 }
 
 /// Executes the `numenomics` CLI for `args` (excluding `argv[0]`).
@@ -148,6 +161,7 @@ pub fn run_cli(args: &[String]) -> Result<String, String> {
         Command::Sample(a) => cmd_sample(&a),
         Command::Audit(a) => cmd_audit(&a),
         Command::Bisect(a) => cmd_bisect(&a),
+        Command::Mcp => mcp::serve_mcp_stdio().map(|()| String::new()),
         Command::Help => Ok(USAGE.to_owned()),
     }
 }
@@ -168,6 +182,13 @@ pub fn parse_command(args: &[String]) -> Result<Command, String> {
         "sample" => Ok(Command::Sample(parse_sample(rest)?)),
         "audit" => Ok(Command::Audit(parse_audit(rest)?)),
         "bisect" => Ok(Command::Bisect(parse_bisect(rest)?)),
+        "mcp" => {
+            if let Some(extra) = rest.first() {
+                Err(format!("unexpected argument `{extra}` for `mcp`"))
+            } else {
+                Ok(Command::Mcp)
+            }
+        }
         "help" | "--help" | "-h" => Ok(Command::Help),
         other => Err(format!("unknown subcommand `{other}`\n\n{USAGE}")),
     }
@@ -190,10 +211,18 @@ pub fn load_json_data(path: &Path, model: &Model) -> Result<BoundData, String> {
         .map_err(|e| format!("failed to read data file `{}`: {e}", path.display()))?;
     let val: Value = serde_json::from_str(&raw)
         .map_err(|e| format!("failed to parse JSON data `{}`: {e}", path.display()))?;
-    parse_json_data(&val, model)
+    load_json_value_data(&val, model)
 }
 
-fn parse_json_data(val: &Value, model: &Model) -> Result<BoundData, String> {
+/// Loads bound data from an in-memory JSON value matching the declarations in `model`.
+///
+/// Accepted JSON shapes match [`load_json_data`] so CLI commands and MCP tool calls
+/// share the exact same validation and binding semantics without temporary files.
+///
+/// # Errors
+/// Returns an error string if `val` is not a JSON object or any field does not match
+/// the expected type.
+pub fn load_json_value_data(val: &Value, model: &Model) -> Result<BoundData, String> {
     let obj = val
         .as_object()
         .ok_or_else(|| "JSON data root must be an object".to_owned())?;
@@ -288,7 +317,7 @@ fn value_as_f64(val: &Value, ctx: &str) -> Result<f64, String> {
     Ok(f)
 }
 
-fn bound_to_ref_data(bound: &BoundData) -> DataEnv {
+pub(crate) fn bound_to_ref_data(bound: &BoundData) -> DataEnv {
     DataEnv {
         dim_sizes: bound.dim_sizes.clone(),
         reals: bound.reals.clone(),
@@ -310,8 +339,63 @@ fn compile_file(path: &Path, entry_model: Option<&str>) -> Result<Model, String>
 // Subcommand Implementations
 // ============================================================================
 
+pub(crate) fn check_source_json(
+    src: &str,
+    entry_model: Option<&str>,
+    file_label: Option<&str>,
+) -> (bool, Value) {
+    match compile_source(src, &ModuleRegistry::new(), entry_model) {
+        Ok(model) => {
+            let hash = model.content_hash().to_hex();
+            let param_count = model
+                .vars
+                .iter()
+                .filter(|v| v.kind == VarKind::Param)
+                .count();
+            let data_count = model
+                .vars
+                .iter()
+                .filter(|v| v.kind == VarKind::Data)
+                .count();
+            let det_count = model
+                .vars
+                .iter()
+                .filter(|v| v.kind == VarKind::Deterministic)
+                .count();
+            let dim_names: Vec<&str> = model.dims.iter().map(|d| d.name.as_str()).collect();
+
+            let mut doc = json!({
+                "ok": true,
+                "model": model.name,
+                "module": model.module,
+                "hash": hash,
+                "model_hash": hash,
+                "dims": dim_names,
+                "data_vars": data_count,
+                "params": param_count,
+                "deterministics": det_count,
+                "factors": model.factors.len(),
+                "emits": model.emits.len(),
+            });
+            if let (Some(label), Some(obj)) = (file_label, doc.as_object_mut()) {
+                obj.insert("file".to_owned(), Value::String(label.to_owned()));
+            }
+            (true, doc)
+        }
+        Err(err) => (false, compile_error_to_json(file_label, &err)),
+    }
+}
+
 fn cmd_check(args: &CheckArgs) -> Result<String, String> {
     let src = read_source(&args.file)?;
+    if args.json {
+        let file_label = args.file.display().to_string();
+        let (ok, doc) = check_source_json(&src, args.model.as_deref(), Some(&file_label));
+        let text = serde_json::to_string_pretty(&doc)
+            .map_err(|e| format!("JSON serialization failed: {e}"))?;
+        return if ok { Ok(text) } else { Err(text) };
+    }
+
     match compile_source(&src, &ModuleRegistry::new(), args.model.as_deref()) {
         Ok(model) => {
             let hash = model.content_hash().to_hex();
@@ -332,94 +416,80 @@ fn cmd_check(args: &CheckArgs) -> Result<String, String> {
                 .count();
             let dim_names: Vec<&str> = model.dims.iter().map(|d| d.name.as_str()).collect();
 
-            if args.json {
-                let doc = json!({
-                    "ok": true,
-                    "file": args.file.display().to_string(),
-                    "model": model.name,
-                    "module": model.module,
-                    "model_hash": hash,
-                    "dims": dim_names,
-                    "data_vars": data_count,
-                    "params": param_count,
-                    "deterministics": det_count,
-                    "factors": model.factors.len(),
-                    "emits": model.emits.len(),
-                });
-                serde_json::to_string_pretty(&doc)
-                    .map_err(|e| format!("JSON serialization failed: {e}"))
-            } else {
-                let mut out = String::new();
-                let _ = writeln!(out, "OK: {}", model.name);
-                if let Some(module) = &model.module {
-                    let _ = writeln!(out, "  module: {module}");
-                }
-                let _ = writeln!(out, "  hash:   {hash}");
-                let _ = writeln!(
-                    out,
-                    "  dims:   {} [{}]",
-                    model.dims.len(),
-                    dim_names.join(", ")
-                );
-                let _ = writeln!(
-                    out,
-                    "  vars:   {param_count} param, {data_count} data, {det_count} deterministic"
-                );
-                let _ = writeln!(
-                    out,
-                    "  graph:  {} factors, {} emits",
-                    model.factors.len(),
-                    model.emits.len()
-                );
-                Ok(out)
+            let mut out = String::new();
+            let _ = writeln!(out, "OK: {}", model.name);
+            if let Some(module) = &model.module {
+                let _ = writeln!(out, "  module: {module}");
             }
+            let _ = writeln!(out, "  hash:   {hash}");
+            let _ = writeln!(
+                out,
+                "  dims:   {} [{}]",
+                model.dims.len(),
+                dim_names.join(", ")
+            );
+            let _ = writeln!(
+                out,
+                "  vars:   {param_count} param, {data_count} data, {det_count} deterministic"
+            );
+            let _ = writeln!(
+                out,
+                "  graph:  {} factors, {} emits",
+                model.factors.len(),
+                model.emits.len()
+            );
+            Ok(out)
         }
-        Err(err) => {
-            if args.json {
-                let doc = compile_error_to_json(&args.file, &err);
-                let text = serde_json::to_string_pretty(&doc)
-                    .map_err(|e| format!("JSON serialization failed: {e}"))?;
-                Err(text)
-            } else {
-                Err(err.to_string())
-            }
-        }
+        Err(err) => Err(err.to_string()),
     }
 }
 
-fn compile_error_to_json(file: &Path, err: &CompileError) -> Value {
-    match err {
-        CompileError::Parse(e) => json!({
-            "ok": false,
-            "file": file.display().to_string(),
-            "stage": "parse",
-            "diagnostics": [{ "kind": "ParseError", "message": e.to_string() }],
-        }),
-        CompileError::Lower(e) => json!({
-            "ok": false,
-            "file": file.display().to_string(),
-            "stage": "lower",
-            "diagnostics": [{ "kind": "LowerError", "message": e.to_string() }],
-        }),
+pub(crate) fn compile_error_to_json(file_label: Option<&str>, err: &CompileError) -> Value {
+    let (stage, diagnostics) = match err {
+        CompileError::Parse(e) => (
+            "parse",
+            vec![json!({ "kind": "ParseError", "message": e.to_string() })],
+        ),
+        CompileError::Lower(e) => (
+            "lower",
+            vec![json!({ "kind": "LowerError", "message": e.to_string() })],
+        ),
         CompileError::Check(errs) => {
-            let diagnostics: Vec<Value> = errs
+            let diags = errs
                 .iter()
                 .map(|e| {
-                    json!({
+                    let mut entry = json!({
                         "kind": e.kind.to_string(),
                         "span": e.span.to_string(),
                         "message": e.message,
-                    })
+                    });
+                    if let (Some(cx_raw), Some(obj)) =
+                        (&e.counterexample_json, entry.as_object_mut())
+                        && let Ok(cx_val) = serde_json::from_str::<Value>(cx_raw)
+                        && let Some(cx_obj) = cx_val.as_object()
+                    {
+                        for (k, v) in cx_obj {
+                            if k != "status" {
+                                obj.insert(k.clone(), v.clone());
+                            }
+                        }
+                    }
+                    entry
                 })
                 .collect();
-            json!({
-                "ok": false,
-                "file": file.display().to_string(),
-                "stage": "check",
-                "diagnostics": diagnostics,
-            })
+            ("check", diags)
         }
+    };
+
+    let mut doc = json!({
+        "ok": false,
+        "stage": stage,
+        "diagnostics": diagnostics,
+    });
+    if let (Some(label), Some(obj)) = (file_label, doc.as_object_mut()) {
+        obj.insert("file".to_owned(), Value::String(label.to_owned()));
     }
+    doc
 }
 
 fn cmd_fmt(args: &FmtArgs) -> Result<String, String> {
@@ -451,6 +521,92 @@ fn cmd_fmt(args: &FmtArgs) -> Result<String, String> {
     }
 }
 
+pub(crate) fn explain_model_json(
+    model: &Model,
+    dim_sizes: &BTreeMap<String, usize>,
+    optimize: u8,
+) -> Result<(CompiledPlan, String, Value), String> {
+    let t0 = Instant::now();
+    let plan = compile_plan(
+        model,
+        CompileOptions {
+            optimize,
+            certified: true,
+        },
+    )
+    .map_err(|e| e.to_string())?;
+    let compile_us = t0.elapsed().as_micros();
+    let explain_text = plan.explain(dim_sizes);
+    let orig_dim = count_state_coords(&plan.pre_density.state_vars, &plan.model, dim_sizes);
+    let reduced_dim = count_state_coords(&plan.post_constrained.state_vars, &plan.model, dim_sizes);
+    let hash = plan.model_hash.to_hex();
+
+    let mut elim_iter = plan.eliminations.iter();
+    let decisions: Vec<Value> = plan
+        .decisions
+        .iter()
+        .map(|d| {
+            let status = match d.status {
+                DecisionStatus::Fired => "fired",
+                DecisionStatus::Refused => "refused",
+                DecisionStatus::Skipped => "skipped",
+            };
+            let cert_digest = if d.pass == 4 && d.status == DecisionStatus::Fired {
+                elim_iter.next().map(|e| e.certificate.digest.to_hex())
+            } else {
+                None
+            };
+            json!({
+                "pass": d.pass,
+                "rule": d.rule.to_string(),
+                "status": status,
+                "reason": d.reason,
+                "predicted_cost": d.predicted_cost,
+                "certificate_digest": cert_digest,
+            })
+        })
+        .collect();
+
+    let compile_us_u64 = u64::try_from(compile_us).unwrap_or(u64::MAX);
+    let doc = json!({
+        "model": model.name,
+        "optimize": optimize,
+        "model_hash": hash,
+        "orig_dim": orig_dim,
+        "reduced_dim": reduced_dim,
+        "compile_us": compile_us_u64,
+        "explain": explain_text,
+        "decisions": decisions,
+    });
+    Ok((plan, explain_text, doc))
+}
+
+fn count_state_coords(
+    vars: &[VarDecl],
+    model: &Model,
+    dim_sizes: &BTreeMap<String, usize>,
+) -> usize {
+    let mut total = 0usize;
+    for v in vars {
+        let mut prod = 1usize;
+        for &did in &v.ty.dims {
+            prod *= resolve_dim_len(model, did, dim_sizes);
+        }
+        total += prod;
+    }
+    total
+}
+
+fn resolve_dim_len(model: &Model, dim_id: DimId, dim_sizes: &BTreeMap<String, usize>) -> usize {
+    let Some(d) = model.dim(dim_id) else {
+        return 1;
+    };
+    match &d.size {
+        Size::Static(n) => *n,
+        Size::Dynamic(name) => dim_sizes.get(name).copied().unwrap_or(1),
+    }
+}
+
 fn cmd_explain(args: &ExplainArgs) -> Result<String, String> {
     let model = compile_file(&args.file, args.model.as_deref())?;
     let dim_sizes = if let Some(data_path) = &args.data {
@@ -459,34 +615,70 @@ fn cmd_explain(args: &ExplainArgs) -> Result<String, String> {
         BTreeMap::new()
     };
 
-    let t0 = Instant::now();
-    let plan = compile_plan(
-        &model,
-        CompileOptions {
-            optimize: args.optimize,
-            certified: true,
-        },
-    )
-    .map_err(|e| e.to_string())?;
-    let compile_us = t0.elapsed().as_micros();
+    let (plan, explain_text, doc) = explain_model_json(&model, &dim_sizes, args.optimize)?;
+    if args.json {
+        return serde_json::to_string_pretty(&doc)
+            .map_err(|e| format!("JSON serialization failed: {e}"));
+    }
 
+    let compile_us = doc["compile_us"].as_u64().unwrap_or(0);
     let mut out = String::new();
     let _ = writeln!(out, "Model: {} (optimize={})", model.name, args.optimize);
-    out.push_str(&plan.explain(&dim_sizes));
+    out.push_str(&explain_text);
     let _ = writeln!(out, "  SHA-256: {}", plan.model_hash.to_hex());
     let _ = writeln!(out, "  Compile time: {compile_us} µs");
     Ok(out)
 }
 
+pub(crate) fn sample_model_json(
+    model: &Model,
+    bound: &BoundData,
+    config: &SampleConfig,
+) -> Result<(String, numenomics_lower::SampleOutput, u128, Value), String> {
+    let t0 = Instant::now();
+    let plan = compile_plan(model, CompileOptions::default()).map_err(|e| e.to_string())?;
+    let model_hash_hex = plan.model_hash.to_hex();
+    let posterior = ReducedPosterior::bind(plan, bound)?;
+    let local_compile_us = t0.elapsed().as_micros();
+
+    let output = sample_posterior(&posterior, config, &model.name)?;
+    let compile_us = if output.compile_us > 0 {
+        output.compile_us
+    } else {
+        local_compile_us
+    };
+    let compile_us_u64 = u64::try_from(compile_us).unwrap_or(u64::MAX);
+    let sample_ms_u64 = u64::try_from(output.sample_ms).unwrap_or(u64::MAX);
+    let summaries: Vec<Value> = output
+        .summaries
+        .iter()
+        .map(|s| {
+            json!({
+                "name": s.name,
+                "mean": s.mean,
+                "sd": s.sd,
+                "rhat": s.rhat,
+                "ess_bulk": s.ess_bulk,
+            })
+        })
+        .collect();
+    let doc = json!({
+        "model": model.name,
+        "model_hash": model_hash_hex,
+        "reduced_dim": output.reduced_dim,
+        "full_dim": output.full_dim,
+        "total_draws": output.total_draws,
+        "divergences": output.divergences,
+        "compile_us": compile_us_u64,
+        "sample_ms": sample_ms_u64,
+        "summaries": summaries,
+    });
+    Ok((model_hash_hex, output, compile_us, doc))
+}
+
 fn cmd_sample(args: &SampleArgs) -> Result<String, String> {
     let model = compile_file(&args.file, args.model.as_deref())?;
     let bound = load_json_data(&args.data, &model)?;
-
-    let t0 = Instant::now();
-    let plan = compile_plan(&model, CompileOptions::default()).map_err(|e| e.to_string())?;
-    let model_hash_hex = plan.model_hash.to_hex();
-    let posterior = ReducedPosterior::bind(plan, &bound)?;
-    let local_compile_us = t0.elapsed().as_micros();
 
     let defaults = SampleConfig::default();
     let config = SampleConfig {
@@ -496,12 +688,11 @@ fn cmd_sample(args: &SampleArgs) -> Result<String, String> {
         seed: args.seed.unwrap_or(defaults.seed),
     };
 
-    let output = sample_posterior(&posterior, &config, &model.name)?;
-    let compile_us = if output.compile_us > 0 {
-        output.compile_us
-    } else {
-        local_compile_us
-    };
+    let (model_hash_hex, output, compile_us, doc) = sample_model_json(&model, &bound, &config)?;
+    if args.json {
+        return serde_json::to_string_pretty(&doc)
+            .map_err(|e| format!("JSON serialization failed: {e}"));
+    }
 
     let mut out = String::new();
     let _ = writeln!(out, "Model: {} ({})", model.name, &model_hash_hex[..12]);
@@ -536,15 +727,17 @@ fn cmd_sample(args: &SampleArgs) -> Result<String, String> {
     Ok(out)
 }
 
-fn cmd_audit(args: &AuditArgs) -> Result<String, String> {
-    let model = compile_file(&args.file, args.model.as_deref())?;
-    let bound = load_json_data(&args.data, &model)?;
-    let plan = compile_plan(&model, CompileOptions::default()).map_err(|e| e.to_string())?;
+pub(crate) fn audit_model_json(
+    model: &Model,
+    bound: &BoundData,
+) -> Result<(CompiledPlan, String, usize, f64, bool, Value), String> {
+    let plan = compile_plan(model, CompileOptions::default()).map_err(|e| e.to_string())?;
 
     // 1. Replay every emitted RewriteCertificate through trusted `numenomics-cert`
     let mut verified_certs = 0usize;
     let mut current = plan.pre_density.clone();
     let mut cert_report = String::new();
+    let mut certs_json = Vec::with_capacity(plan.eliminations.len());
     for elim in &plan.eliminations {
         let post = &elim.rewrite.post;
         verify_certificate(&current, post, &elim.certificate).map_err(|e| {
@@ -553,13 +746,20 @@ fn cmd_audit(args: &AuditArgs) -> Result<String, String> {
                 elim.eliminated_name
             )
         })?;
+        let digest_hex = elim.certificate.digest.to_hex();
         let _ = writeln!(
             cert_report,
             "  [cert] {}@{} ({}) VERIFIED",
             elim.certificate.rule_id,
-            &elim.certificate.digest.to_hex()[..8],
+            &digest_hex[..8],
             elim.eliminated_name
         );
+        certs_json.push(json!({
+            "rule_id": elim.certificate.rule_id,
+            "digest": digest_hex,
+            "eliminated": elim.eliminated_name,
+            "verified": true,
+        }));
         current = post.clone();
         verified_certs += 1;
     }
@@ -574,7 +774,31 @@ fn cmd_audit(args: &AuditArgs) -> Result<String, String> {
     }
 
     // 2. Differential Bayes-factorization audit against zero-shared-kernel RefInterpreter
-    let max_disc = differential_bayes_audit(&plan, &bound)?;
+    let max_disc = differential_bayes_audit(&plan, bound)?;
+    let passed = max_disc < AUDIT_TOL;
+    let doc = json!({
+        "model": model.name,
+        "model_hash": plan.model_hash.to_hex(),
+        "passed": passed,
+        "max_diff": max_disc,
+        "tolerance": AUDIT_TOL,
+        "certificates_verified": verified_certs,
+        "certificates": certs_json,
+    });
+    Ok((plan, cert_report, verified_certs, max_disc, passed, doc))
+}
+
+fn cmd_audit(args: &AuditArgs) -> Result<String, String> {
+    let model = compile_file(&args.file, args.model.as_deref())?;
+    let bound = load_json_data(&args.data, &model)?;
+    let (plan, cert_report, verified_certs, max_disc, passed, doc) =
+        audit_model_json(&model, &bound)?;
+
+    if args.json {
+        let text = serde_json::to_string_pretty(&doc)
+            .map_err(|e| format!("JSON serialization failed: {e}"))?;
+        return if passed { Ok(text) } else { Err(text) };
+    }
 
     let mut out = String::new();
     let _ = writeln!(
@@ -588,7 +812,7 @@ fn cmd_audit(args: &AuditArgs) -> Result<String, String> {
         out,
         "  [diff] max |log p_ref_joint - (log p_marg + log p_cond)| = {max_disc:.3e} (tol={AUDIT_TOL:.1e})"
     );
-    if max_disc < AUDIT_TOL {
+    if passed {
         let _ = writeln!(
             out,
             "AUDIT PASSED ({verified_certs} cert(s) verified, max discrepancy {max_disc:.3e})"
@@ -601,6 +825,89 @@ fn cmd_audit(args: &AuditArgs) -> Result<String, String> {
     }
 }
 
+fn bisect_single_pass(
+    model: &Model,
+    bound: &BoundData,
+    opt: u8,
+    out: &mut String,
+) -> Result<(Value, Option<String>), String> {
+    let plan = compile_plan(
+        model,
+        CompileOptions {
+            optimize: opt,
+            certified: true,
+        },
+    )
+    .map_err(|e| format!("compile_plan failed at optimize={opt}: {e}"))?;
+
+    if plan.eliminations.is_empty() && opt < 6 {
+        // Identity prefix: verify state & factors match unmodified Model density.
+        let unchanged = plan.pre_density.state_vars == plan.post_constrained.state_vars
+            && plan.pre_density.factors == plan.post_constrained.factors;
+        return if unchanged {
+            let _ = writeln!(
+                out,
+                "  [pass {opt}] OK    (identity vs Reference Interpreter)"
+            );
+            Ok((
+                json!({
+                    "pass": opt,
+                    "status": "ok",
+                    "mode": "identity",
+                    "max_diff": 0.0,
+                }),
+                None,
+            ))
+        } else {
+            let msg = "unexpected IR mutation with zero eliminations".to_owned();
+            let _ = writeln!(out, "  [pass {opt}] FAIL  ({msg})");
+            Ok((
+                json!({ "pass": opt, "status": "fail", "message": msg }),
+                Some(msg),
+            ))
+        };
+    }
+
+    match ReducedPosterior::bind(plan.clone(), bound) {
+        Ok(posterior) => match audit_posterior(&plan, &posterior, bound) {
+            Ok(max_disc) if max_disc < AUDIT_TOL => {
+                let _ = writeln!(
+                    out,
+                    "  [pass {opt}] OK    (max discrepancy = {max_disc:.3e})"
+                );
+                Ok((
+                    json!({ "pass": opt, "status": "ok", "max_diff": max_disc }),
+                    None,
+                ))
+            }
+            Ok(max_disc) => {
+                let msg = format!("max discrepancy = {max_disc:.3e} >= {AUDIT_TOL:.1e}");
+                let _ = writeln!(out, "  [pass {opt}] FAIL  ({msg})");
+                Ok((
+                    json!({
+                        "pass": opt,
+                        "status": "fail",
+                        "max_diff": max_disc,
+                        "message": msg,
+                    }),
+                    Some(msg),
+                ))
+            }
+            Err(e) => {
+                let _ = writeln!(out, "  [pass {opt}] FAIL  ({e})");
+                Ok((
+                    json!({ "pass": opt, "status": "fail", "message": e }),
+                    Some(e),
+                ))
+            }
+        },
+        Err(e) => {
+            let _ = writeln!(out, "  [pass {opt}] SKIP  ({e})");
+            Ok((json!({ "pass": opt, "status": "skip", "message": e }), None))
+        }
+    }
+}
+
 fn cmd_bisect(args: &BisectArgs) -> Result<String, String> {
     let model = compile_file(&args.file, args.model.as_deref())?;
     let bound = load_json_data(&args.data, &model)?;
@@ -608,62 +915,35 @@ fn cmd_bisect(args: &BisectArgs) -> Result<String, String> {
     let mut out = String::new();
     let _ = writeln!(out, "Bisecting {} across optimize = 0..=6:", model.name);
     let mut first_bad: Option<(u8, String)> = None;
+    let mut passes_json = Vec::with_capacity(7);
 
     for opt in 0..=6u8 {
-        let plan = compile_plan(
-            &model,
-            CompileOptions {
-                optimize: opt,
-                certified: true,
-            },
-        )
-        .map_err(|e| format!("compile_plan failed at optimize={opt}: {e}"))?;
-
-        if plan.eliminations.is_empty() && opt < 6 {
-            // Identity prefix: verify state & factors match unmodified Model density.
-            let unchanged = plan.pre_density.state_vars == plan.post_constrained.state_vars
-                && plan.pre_density.factors == plan.post_constrained.factors;
-            if unchanged {
-                let _ = writeln!(
-                    out,
-                    "  [pass {opt}] OK    (identity vs Reference Interpreter)"
-                );
-            } else {
-                let msg = "unexpected IR mutation with zero eliminations".to_owned();
-                let _ = writeln!(out, "  [pass {opt}] FAIL  ({msg})");
-                if first_bad.is_none() {
-                    first_bad = Some((opt, msg));
-                }
-            }
-            continue;
+        let (entry, err) = bisect_single_pass(&model, &bound, opt, &mut out)?;
+        passes_json.push(entry);
+        if first_bad.is_none()
+            && let Some(msg) = err
+        {
+            first_bad = Some((opt, msg));
         }
+    }
 
-        match ReducedPosterior::bind(plan.clone(), &bound) {
-            Ok(posterior) => match audit_posterior(&plan, &posterior, &bound) {
-                Ok(max_disc) if max_disc < AUDIT_TOL => {
-                    let _ = writeln!(
-                        out,
-                        "  [pass {opt}] OK    (max discrepancy = {max_disc:.3e})"
-                    );
-                }
-                Ok(max_disc) => {
-                    let msg = format!("max discrepancy = {max_disc:.3e} >= {AUDIT_TOL:.1e}");
-                    let _ = writeln!(out, "  [pass {opt}] FAIL  ({msg})");
-                    if first_bad.is_none() {
-                        first_bad = Some((opt, msg));
-                    }
-                }
-                Err(e) => {
-                    let _ = writeln!(out, "  [pass {opt}] FAIL  ({e})");
-                    if first_bad.is_none() {
-                        first_bad = Some((opt, e));
-                    }
-                }
-            },
-            Err(e) => {
-                let _ = writeln!(out, "  [pass {opt}] SKIP  ({e})");
-            }
-        }
+    if args.json {
+        let doc = json!({
+            "model": model.name,
+            "clean": first_bad.is_none(),
+            "first_regression": first_bad.as_ref().map(|(pass, reason)| json!({
+                "pass": pass,
+                "reason": reason,
+            })),
+            "passes": passes_json,
+        });
+        let text = serde_json::to_string_pretty(&doc)
+            .map_err(|e| format!("JSON serialization failed: {e}"))?;
+        return if first_bad.is_none() {
+            Ok(text)
+        } else {
+            Err(text)
+        };
     }
 
     if let Some((pass, reason)) = first_bad {
@@ -973,11 +1253,15 @@ fn parse_explain(args: &[String]) -> Result<ExplainArgs, String> {
     let mut model: Option<String> = None;
     let mut data: Option<PathBuf> = None;
     let mut optimize = 6u8;
+    let mut json = false;
     let mut i = 0;
 
     while i < args.len() {
         let arg = args[i].as_str();
-        if let Some(val) = consume_flag_value(args, &mut i, "--model")? {
+        if arg == "--json" {
+            json = true;
+            i += 1;
+        } else if let Some(val) = consume_flag_value(args, &mut i, "--model")? {
             model = Some(val.to_owned());
         } else if let Some(val) = consume_flag_value(args, &mut i, "--data")? {
             data = Some(PathBuf::from(val));
@@ -1006,6 +1290,7 @@ fn parse_explain(args: &[String]) -> Result<ExplainArgs, String> {
         model,
         data,
         optimize,
+        json,
     })
 }
 
@@ -1017,11 +1302,15 @@ fn parse_sample(args: &[String]) -> Result<SampleArgs, String> {
     let mut warmup: Option<usize> = None;
     let mut draws: Option<usize> = None;
     let mut seed: Option<u64> = None;
+    let mut json = false;
     let mut i = 0;
 
     while i < args.len() {
         let arg = args[i].as_str();
-        if let Some(val) = consume_flag_value(args, &mut i, "--model")? {
+        if arg == "--json" {
+            json = true;
+            i += 1;
+        } else if let Some(val) = consume_flag_value(args, &mut i, "--model")? {
             model = Some(val.to_owned());
         } else if let Some(val) = consume_flag_value(args, &mut i, "--data")? {
             data = Some(PathBuf::from(val));
@@ -1057,31 +1346,46 @@ fn parse_sample(args: &[String]) -> Result<SampleArgs, String> {
         warmup,
         draws,
         seed,
+        json,
     })
 }
 
 fn parse_audit(args: &[String]) -> Result<AuditArgs, String> {
-    let (file, data, model) = parse_file_data_model(args, "audit")?;
-    Ok(AuditArgs { file, data, model })
+    let (file, data, model, json) = parse_file_data_model(args, "audit")?;
+    Ok(AuditArgs {
+        file,
+        data,
+        model,
+        json,
+    })
 }
 
 fn parse_bisect(args: &[String]) -> Result<BisectArgs, String> {
-    let (file, data, model) = parse_file_data_model(args, "bisect")?;
-    Ok(BisectArgs { file, data, model })
+    let (file, data, model, json) = parse_file_data_model(args, "bisect")?;
+    Ok(BisectArgs {
+        file,
+        data,
+        model,
+        json,
+    })
 }
 
 fn parse_file_data_model(
     args: &[String],
     cmd: &str,
-) -> Result<(PathBuf, PathBuf, Option<String>), String> {
+) -> Result<(PathBuf, PathBuf, Option<String>, bool), String> {
     let mut file: Option<PathBuf> = None;
     let mut data: Option<PathBuf> = None;
     let mut model: Option<String> = None;
+    let mut json = false;
     let mut i = 0;
 
     while i < args.len() {
         let arg = args[i].as_str();
-        if let Some(val) = consume_flag_value(args, &mut i, "--model")? {
+        if arg == "--json" {
+            json = true;
+            i += 1;
+        } else if let Some(val) = consume_flag_value(args, &mut i, "--model")? {
             model = Some(val.to_owned());
         } else if let Some(val) = consume_flag_value(args, &mut i, "--data")? {
             data = Some(PathBuf::from(val));
@@ -1099,7 +1403,7 @@ fn parse_file_data_model(
 
     let file = file.ok_or_else(|| format!("missing <file.num> for `{cmd}`"))?;
     let data = data.ok_or_else(|| format!("missing required `--data <data.json>` for `{cmd}`"))?;
-    Ok((file, data, model))
+    Ok((file, data, model, json))
 }
 
 /// Matches either `--flag value` or `--flag=value`, advancing `*idx`.
