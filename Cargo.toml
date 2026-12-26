@@ -70,9 +70,18 @@ thiserror = "2"
 # Browser WebAssembly binding
 wasm-bindgen = "0.2"
 
+# Fast parallel release builds for local development, profiling, and release tests.
+# Use `--profile dist` for final distribution and official bake-off binaries.
 [profile.release]
+lto = "off"
+codegen-units = 16
+incremental = true
+
+[profile.dist]
+inherits = "release"
 lto = "thin"
 codegen-units = 1
+incremental = false
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
