@@ -234,12 +234,6 @@ impl<'a> CompiledTarget<'a> {
         }
     }
 
-    /// True if this compiled target operates directly in peeled `u = A * z + b` coordinates.
-    #[allow(dead_code)]
-    pub(crate) const fn is_peeled(&self) -> bool {
-        self.peel.is_some()
-    }
-
     /// Most oracle calls spent on comparisons.
     pub(crate) const fn max_checks(n_chains: usize) -> usize {
         let probe = 1 + SCAN_CALLS + EDGE_CALLS + 1 + SCAN_CALLS;
@@ -842,7 +836,7 @@ mod tests {
     use numenomics_ir::schema::VarType;
 
     use super::*;
-    use crate::cascade::v06::{V06RunConfig, V06RunOutput, run_cascade_v06_with_model};
+    use crate::cascade::engine::{CascadeConfig, CascadeOutput, run_cascade_with_model};
     use crate::target::FnTarget;
 
     /// `x_0 ~ normal(8, 1)`, `x_{1..3} ~ normal(0, exp(x_0 / 8))`.
@@ -903,7 +897,7 @@ mod tests {
     }
 
     /// Run on the lifted model; returns the output, the mean of `x_0` and the oracle calls.
-    fn run(weight: f64, knot: f64, max_evals: usize) -> (V06RunOutput, f64, u64) {
+    fn run(weight: f64, knot: f64, max_evals: usize) -> (CascadeOutput, f64, u64) {
         run_on(oracle(weight, knot), max_evals)
     }
 
@@ -920,16 +914,16 @@ mod tests {
         }
     }
 
-    fn run_on(oracle: Oracle, max_evals: usize) -> (V06RunOutput, f64, u64) {
+    fn run_on(oracle: Oracle, max_evals: usize) -> (CascadeOutput, f64, u64) {
         let lifted = ModelGraph::from_factor_graph("test", model());
-        let cfg = V06RunConfig {
+        let cfg = CascadeConfig {
             n_chains: 2,
             draws_per_chain: 1000,
             seed: 3,
             max_evals,
-            ..V06RunConfig::default()
+            ..CascadeConfig::default()
         };
-        let out = run_cascade_v06_with_model(&oracle, Some(&lifted), &cfg);
+        let out = run_cascade_with_model(&oracle, Some(&lifted), &cfg);
         assert!(!out.abstained, "{:?}", out.abstain_reason);
         let xs: Vec<f64> = out.chains.iter().flatten().map(|x| x[0]).collect();
         #[allow(clippy::cast_precision_loss)]
@@ -937,7 +931,7 @@ mod tests {
         (out, mean, oracle.calls.into_inner())
     }
 
-    fn has_note(out: &V06RunOutput, text: &str) -> bool {
+    fn has_note(out: &CascadeOutput, text: &str) -> bool {
         out.diagnostics.notes.iter().any(|n| n.contains(text))
     }
 
@@ -1050,7 +1044,7 @@ mod tests {
 
     /// `x_0 ~ normal(8, 1)`, and four wide coordinates that the sampler integrates out. Their
     /// conditional means come from the gradient at 0, so that `grad_error` moves them.
-    fn run_collapsed(grad_error: f64) -> V06RunOutput {
+    fn run_collapsed(grad_error: f64) -> CascadeOutput {
         let mut g = FactorGraph::new();
         let x = g.add_block("x", VarType::Continuous, &[5], false).unwrap();
         let args = [g.var(x, 0), Expr::c(8.0), Expr::c(1.0)];
@@ -1069,13 +1063,13 @@ mod tests {
         };
         let value = grad.clone();
         let target = FnTarget::new(5, move |x: &[f64]| value(x, &mut [0.0; 5]), grad);
-        let cfg = V06RunConfig {
+        let cfg = CascadeConfig {
             n_chains: 2,
             draws_per_chain: 200,
             seed: 3,
-            ..V06RunConfig::default()
+            ..CascadeConfig::default()
         };
-        run_cascade_v06_with_model(&target, Some(&lifted), &cfg)
+        run_cascade_with_model(&target, Some(&lifted), &cfg)
     }
 
     #[test]
@@ -1159,14 +1153,14 @@ mod tests {
     fn a_budget_used_up_by_a_discarded_run_leaves_no_draws() {
         let oracle = oracle(50.0, 7.0);
         let lifted = ModelGraph::from_factor_graph("test", model());
-        let cfg = V06RunConfig {
+        let cfg = CascadeConfig {
             n_chains: 2,
             draws_per_chain: 1_000_000,
             seed: 3,
             max_evals: 10_000,
-            ..V06RunConfig::default()
+            ..CascadeConfig::default()
         };
-        let out = run_cascade_v06_with_model(&oracle, Some(&lifted), &cfg);
+        let out = run_cascade_with_model(&oracle, Some(&lifted), &cfg);
         let diag = &out.diagnostics;
         assert!(diag.total_evals <= 10_000, "{}", diag.total_evals);
         assert!(oracle.calls.into_inner() <= diag.oracle_evals);
@@ -1520,7 +1514,7 @@ mod tests {
 
     #[test]
     fn peeled_salted_100d_funnel_and_bnn_certify_audit_and_match_oracle() {
-        use crate::cascade::v06::whitebox::StructuralPulledTarget;
+        use crate::cascade::engine::whitebox::StructuralPulledTarget;
 
         // 1. 100D salted hierarchical funnel (graph-compiled peeled path + Pass 1 funnel edges).
         let (mg_funnel, oracle_funnel) = salted_funnel_mir_and_oracle(100);
@@ -1626,17 +1620,17 @@ mod tests {
         }
         assert_eq!(compiled_bnn.audit(&[bnn_draws_z], false), Ok(()));
 
-        // 3. End-to-end `run_cascade_v06_with_model` on a 16D salted funnel verifies full
+        // 3. End-to-end `run_cascade_with_model` on a 16D salted funnel verifies full
         //    sampling, oracle call count, and push_forward_chains in z-space.
         let (mg_small, oracle_small) = salted_funnel_mir_and_oracle(16);
-        let cfg = V06RunConfig {
+        let cfg = CascadeConfig {
             n_chains: 2,
             draws_per_chain: 80,
             seed: 42,
             parallel_chains: false,
-            ..V06RunConfig::default()
+            ..CascadeConfig::default()
         };
-        let out = run_cascade_v06_with_model(&oracle_small, Some(&mg_small), &cfg);
+        let out = run_cascade_with_model(&oracle_small, Some(&mg_small), &cfg);
         assert!(!out.abstained, "{:?}", out.abstain_reason);
         assert!(
             out.diagnostics.compiled_density_active,
@@ -1666,15 +1660,15 @@ mod tests {
         // 4. With `enable_whitebox_peel = false`, peeled density must NOT be used; falls back
         //    cleanly to z-space `CompiledDensity`.
         let (mg_nopeel, oracle_nopeel) = salted_funnel_mir_and_oracle(16);
-        let cfg_nopeel = V06RunConfig {
+        let cfg_nopeel = CascadeConfig {
             n_chains: 2,
             draws_per_chain: 40,
             seed: 42,
             parallel_chains: false,
             enable_whitebox_peel: false,
-            ..V06RunConfig::default()
+            ..CascadeConfig::default()
         };
-        let out_nopeel = run_cascade_v06_with_model(&oracle_nopeel, Some(&mg_nopeel), &cfg_nopeel);
+        let out_nopeel = run_cascade_with_model(&oracle_nopeel, Some(&mg_nopeel), &cfg_nopeel);
         assert!(!out_nopeel.abstained, "{:?}", out_nopeel.abstain_reason);
         assert!(out_nopeel.diagnostics.compiled_density_active);
         assert!(!out_nopeel.diagnostics.whitebox_affine_peeled);
@@ -1682,26 +1676,26 @@ mod tests {
         // 5. IntegralEstimate on a salted peeled model preserves the exact z-space logZ
         //    (including `-log|det A|`) relative to the raw oracle.
         let (mg_ie, oracle_ie) = salted_funnel_mir_and_oracle(8);
-        let cfg_ie = V06RunConfig {
+        let cfg_ie = CascadeConfig {
             n_chains: 2,
             draws_per_chain: 80,
             seed: 99,
             parallel_chains: false,
-            output_contract: crate::cascade::v06::OutputContract::IntegralEstimate,
-            ..V06RunConfig::default()
+            output_contract: crate::cascade::engine::OutputContract::IntegralEstimate,
+            ..CascadeConfig::default()
         };
-        let out_ie_peeled = run_cascade_v06_with_model(&oracle_ie, Some(&mg_ie), &cfg_ie);
+        let out_ie_peeled = run_cascade_with_model(&oracle_ie, Some(&mg_ie), &cfg_ie);
         assert!(out_ie_peeled.diagnostics.compiled_density_active);
         assert!(out_ie_peeled.diagnostics.whitebox_affine_peeled);
         let ie_peeled = out_ie_peeled
             .integral_estimate
             .as_ref()
             .expect("expected IntegralEstimate summary");
-        let cfg_ie_oracle = V06RunConfig {
+        let cfg_ie_oracle = CascadeConfig {
             enable_compiled_density: false,
             ..cfg_ie
         };
-        let out_ie_oracle = run_cascade_v06_with_model(&oracle_ie, Some(&mg_ie), &cfg_ie_oracle);
+        let out_ie_oracle = run_cascade_with_model(&oracle_ie, Some(&mg_ie), &cfg_ie_oracle);
         let ie_oracle = out_ie_oracle
             .integral_estimate
             .as_ref()
@@ -1714,19 +1708,19 @@ mod tests {
         );
 
         // 6. If the peeled density fails certify (e.g. corrupted affine peel in ModelGraph),
-        //    run_cascade_v06_with_model falls back cleanly to z-space CompiledDensity.
+        //    run_cascade_with_model falls back cleanly to z-space CompiledDensity.
         let (mut mg_bad_peel, oracle_bad_peel) = salted_funnel_mir_and_oracle(8);
         if let Some(peel) = mg_bad_peel.affine_peel.as_mut() {
             peel.shift_b[0] += 5.0;
         }
-        let cfg_bad = V06RunConfig {
+        let cfg_bad = CascadeConfig {
             n_chains: 2,
             draws_per_chain: 40,
             seed: 7,
             parallel_chains: false,
-            ..V06RunConfig::default()
+            ..CascadeConfig::default()
         };
-        let out_bad = run_cascade_v06_with_model(&oracle_bad_peel, Some(&mg_bad_peel), &cfg_bad);
+        let out_bad = run_cascade_with_model(&oracle_bad_peel, Some(&mg_bad_peel), &cfg_bad);
         assert!(!out_bad.abstained, "{:?}", out_bad.abstain_reason);
         assert!(
             out_bad
@@ -1752,34 +1746,34 @@ mod tests {
             }
             lp(x)
         });
-        let trusting = V06RunConfig {
+        let trusting = CascadeConfig {
             n_chains: 2,
             draws_per_chain: 100,
             seed: 5,
             parallel_chains: false,
             enable_compiled_density: false,
-            ..V06RunConfig::default()
+            ..CascadeConfig::default()
         };
-        let strict = V06RunConfig {
+        let strict = CascadeConfig {
             require_certified_lift: true,
             ..trusting.clone()
         };
-        let used = run_cascade_v06_with_model(&target, Some(&mg), &trusting);
+        let used = run_cascade_with_model(&target, Some(&mg), &trusting);
         assert!(
             used.diagnostics.whitebox_active,
             "the graph must matter here"
         );
-        let refused = run_cascade_v06_with_model(&target, Some(&mg), &strict);
+        let refused = run_cascade_with_model(&target, Some(&mg), &strict);
         assert!(has_note(&refused, "Lifted model not used"));
         assert!(!refused.diagnostics.whitebox_active);
-        let black_box = run_cascade_v06_with_model(&target, None, &trusting);
+        let black_box = run_cascade_with_model(&target, None, &trusting);
         assert_eq!(refused.chains, black_box.chains);
     }
 
     #[test]
     #[ignore = "release microbenchmark for peeled vs unpeeled salted models"]
     fn bench_peeled_vs_unpeeled_salted_256d_and_612d() {
-        use crate::cascade::v06::whitebox::StructuralPulledTarget;
+        use crate::cascade::engine::whitebox::StructuralPulledTarget;
         use std::time::Instant;
 
         let bench_pair = |label: &str, mg: &ModelGraph, oracle: &dyn Target, iters: usize| {

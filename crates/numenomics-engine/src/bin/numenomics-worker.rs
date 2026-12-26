@@ -37,9 +37,9 @@ use std::process;
 use std::sync::{Arc, Mutex};
 
 use numenomics_engine::cascade::v05::{
-    CascadeKernel, CascadeRunConfig, CascadeRunOutput, run_cascade,
+    CascadeKernel, CascadeRunConfig, CascadeRunOutput, run_cascade as run_cascade_v05,
 };
-use numenomics_engine::cascade::{Trace, TraceSink, V06RunConfig, run_cascade_v06_with_model};
+use numenomics_engine::cascade::{CascadeConfig, Trace, TraceSink, run_cascade_with_model};
 use numenomics_engine::core::oracle::{ExecutionAffinity, LocalOracle};
 use numenomics_engine::ir::ModelGraph;
 use numenomics_engine::stan::{BridgeStanConfig, BridgeStanOracle, NonThreadedPolicy};
@@ -270,8 +270,7 @@ fn bytes_from_f64_slice(xs: &[f64]) -> Vec<u8> {
     out
 }
 
-#[cfg(unix)]
-#[allow(dead_code)]
+#[cfg(all(unix, test))]
 fn f64_slice_from_bytes(bytes: &[u8]) -> Vec<f64> {
     let n = bytes.len() / 8;
     let mut out = vec![0.0; n];
@@ -557,14 +556,6 @@ impl BrokerOracle {
                 process::exit(1);
             }
         }
-    }
-
-    #[allow(dead_code)]
-    fn fail(&self, reason: &str) -> ! {
-        if let Ok(mut conn) = self.conn.lock() {
-            let _ = conn.send_frame_bytes(TAG_RESP_ERR, reason.as_bytes());
-        }
-        process::exit(1);
     }
 
     fn send_result_frame(&self, tag: u8, payload: &[u8]) -> Result<(), WireError> {
@@ -1547,7 +1538,7 @@ fn run_broker_mode(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                     enable_cgtt: cfg.enable_cgtt.unwrap_or(true),
                     force_kernel: cfg.force_kernel,
                 };
-                let out = run_cascade(oracle.as_ref(), &cascade_cfg);
+                let out = run_cascade_v05(oracle.as_ref(), &cascade_cfg);
                 let total = out.n_chains() * out.draws_per_chain();
                 if out.abstained || total < 2 {
                     let reason = out
@@ -1616,7 +1607,7 @@ fn run_broker_mode(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                 enable_cgtt: cfg.enable_cgtt.unwrap_or(true),
                 force_kernel: cfg.force_kernel,
             };
-            let out = run_cascade(oracle.as_ref(), &cascade_cfg);
+            let out = run_cascade_v05(oracle.as_ref(), &cascade_cfg);
             let payload = if out.abstained || out.n_chains() == 0 || out.draws_per_chain() < 2 {
                 let reason = out
                     .abstain_reason
@@ -1641,11 +1632,12 @@ fn run_broker_mode(_: Args) -> Result<(), Box<dyn std::error::Error>> {
     Err("--broker-fd requires Unix domain sockets".into())
 }
 
-/// `--trace DIR` (or `NUMENOMICS_V06_TRACE=DIR`): `DIR/trace.jsonl` holds one JSON object per
-/// event; `DIR/<stage>_c<chain>.f64` holds each warmup history as little-endian `f64`:
-/// `[n, d]`, then `n x d` positions, then `n x d` gradients. If a fallback run (e.g. Layer-1
-/// after Layer-2 Schur) writes the same `(stage, chain)` again, it is stored as
-/// `DIR/<stage>_c<chain>_r<k>.f64` so earlier stage histories are never overwritten.
+/// `--trace DIR` (or `NUMENOMICS_CASCADE_TRACE=DIR` / legacy `NUMENOMICS_V06_TRACE=DIR`):
+/// `DIR/trace.jsonl` holds one JSON object per event; `DIR/<stage>_c<chain>.f64` holds each
+/// warmup history as little-endian `f64`: `[n, d]`, then `n x d` positions, then `n x d`
+/// gradients. If a fallback run (e.g. Layer-1 after Layer-2 Schur) writes the same
+/// `(stage, chain)` again, it is stored as `DIR/<stage>_c<chain>_r<k>.f64` so earlier stage
+/// histories are never overwritten.
 struct TraceDir {
     dir: PathBuf,
     seen: std::sync::Mutex<std::collections::HashMap<(String, usize), usize>>,
@@ -1713,7 +1705,13 @@ impl TraceSink for TraceDir {
 }
 
 fn try_extract_model_graph(args: &Args) -> Option<ModelGraph> {
-    if args.no_whitebox || env::var("NUMENOMICS_V06_WHITEBOX").ok().as_deref() == Some("0") {
+    if args.no_whitebox
+        || !env_bool_alias(
+            "NUMENOMICS_CASCADE_WHITEBOX",
+            "NUMENOMICS_V06_WHITEBOX",
+            true,
+        )
+    {
         return None;
     }
     let source = match (&args.mir_file, &args.stan_file) {
@@ -1733,12 +1731,32 @@ fn try_extract_model_graph(args: &Args) -> Option<ModelGraph> {
         .map(|lift| lift.model)
 }
 
-fn env_bool_override(name: &str, default: bool) -> bool {
-    match env::var(name).ok().as_deref() {
-        Some("1" | "true" | "TRUE") => true,
-        Some("0" | "false" | "FALSE") => false,
-        _ => default,
+fn parse_bool_flag(raw: Option<&str>) -> Option<bool> {
+    match raw {
+        Some("1" | "true" | "TRUE") => Some(true),
+        Some("0" | "false" | "FALSE") => Some(false),
+        _ => None,
     }
+}
+
+fn resolve_bool_alias(primary: Option<&str>, legacy: Option<&str>, default: bool) -> bool {
+    parse_bool_flag(primary)
+        .or_else(|| parse_bool_flag(legacy))
+        .unwrap_or(default)
+}
+
+fn env_var_alias(primary: &str, legacy: &str) -> Option<String> {
+    env::var(primary).ok().or_else(|| env::var(legacy).ok())
+}
+
+fn env_os_alias(primary: &str, legacy: &str) -> Option<std::ffi::OsString> {
+    env::var_os(primary).or_else(|| env::var_os(legacy))
+}
+
+fn env_bool_alias(primary: &str, legacy: &str, default: bool) -> bool {
+    let p = env::var(primary).ok();
+    let l = env::var(legacy).ok();
+    resolve_bool_alias(p.as_deref(), l.as_deref(), default)
 }
 
 /// Execution-affinity parallel-chain policy for `numenomics-worker --bridgestan-so`.
@@ -1747,7 +1765,8 @@ fn env_bool_override(name: &str, default: bool) -> bool {
 /// - Serializes black-box calls whenever the oracle is not thread-safe (`!thread_safe`),
 /// - Unlocks parallel chains once pure-Rust `CompiledDensity` certifies unless the user
 ///   forbade parallelism (`--threads 0|1`, `parallel_chains: false`) or disabled the
-///   `NUMENOMICS_V06_PARALLEL_COMPILED` kill switch.
+///   `NUMENOMICS_CASCADE_PARALLEL_COMPILED` (legacy `NUMENOMICS_V06_PARALLEL_COMPILED`)
+///   kill switch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ParallelChainPolicy {
     parallel_chains: bool,
@@ -1772,7 +1791,11 @@ impl ParallelChainPolicy {
         }
     }
 
-    const fn needs_v06_pool(self, enable_compiled_density: bool, has_model_graph: bool) -> bool {
+    const fn needs_cascade_pool(
+        self,
+        enable_compiled_density: bool,
+        has_model_graph: bool,
+    ) -> bool {
         self.parallel_chains
             || (self.parallel_chains_when_compiled && enable_compiled_density && has_model_graph)
     }
@@ -1802,7 +1825,11 @@ fn run_bridgestan_mode(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     let oracle = BridgeStanOracle::open(bs_cfg).map_err(|e| io::Error::other(e.to_string()))?;
     let desc = oracle.descriptor();
     let thread_safe = desc.affinity == ExecutionAffinity::ConcurrentWorkers;
-    let allow_compiled_parallel = env_bool_override("NUMENOMICS_V06_PARALLEL_COMPILED", true);
+    let allow_compiled_parallel = env_bool_alias(
+        "NUMENOMICS_CASCADE_PARALLEL_COMPILED",
+        "NUMENOMICS_V06_PARALLEL_COMPILED",
+        true,
+    );
     let par_policy = ParallelChainPolicy::resolve(
         args.threads,
         cfg_file.parallel_chains,
@@ -1811,7 +1838,7 @@ fn run_bridgestan_mode(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     );
     let parallel_chains = par_policy.parallel_chains;
 
-    let cascade_cfg = CascadeRunConfig {
+    let v05_cfg = CascadeRunConfig {
         max_evals: effective_cascade_max_evals(max_evals),
         max_seconds: args
             .max_seconds
@@ -1833,26 +1860,40 @@ fn run_bridgestan_mode(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         .or_else(|| cfg_file.arm.clone())
         .or_else(|| env::var("NUMENOMICS_CASCADE_ARM").ok());
     let use_v05 = matches!(arm_name.as_deref(), Some("v05" | "cascade_v05" | "v0.5"));
-    let use_v06 = !use_v05
+    let use_default_cascade = !use_v05
         && matches!(
             arm_name.as_deref(),
-            None | Some("cascade" | "v06" | "cascade_v06" | "v0.6" | "adaptive_walnuts")
+            None | Some(
+                "cascade"
+                    | "adaptive_walnuts"
+                    | "v08"
+                    | "v0.8"
+                    | "v07"
+                    | "v0.7"
+                    | "v06"
+                    | "cascade_v06"
+                    | "v0.6"
+            )
         );
 
-    if use_v06 {
+    if use_default_cascade {
         let model_graph = try_extract_model_graph(&args);
-        let default_v06 = V06RunConfig::default();
-        let max_schur_colors = env::var("NUMENOMICS_V06_SCHUR_MAX_COLORS")
-            .ok()
-            .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(default_v06.max_schur_hvp_colors);
+        let default_cfg = CascadeConfig::default();
+        let max_schur_colors = env_var_alias(
+            "NUMENOMICS_CASCADE_SCHUR_MAX_COLORS",
+            "NUMENOMICS_V06_SCHUR_MAX_COLORS",
+        )
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(default_cfg.max_schur_hvp_colors);
         let trace = args
             .trace
             .clone()
-            .or_else(|| env::var_os("NUMENOMICS_V06_TRACE").map(PathBuf::from))
+            .or_else(|| {
+                env_os_alias("NUMENOMICS_CASCADE_TRACE", "NUMENOMICS_V06_TRACE").map(PathBuf::from)
+            })
             .map(|dir| TraceDir::create(dir).map(Trace::new))
             .transpose()?;
-        let v06_cfg = V06RunConfig {
+        let run_cfg = CascadeConfig {
             trace,
             max_evals: effective_cascade_max_evals(max_evals),
             max_seconds: args
@@ -1864,48 +1905,58 @@ fn run_bridgestan_mode(args: Args) -> Result<(), Box<dyn std::error::Error>> {
             seed,
             parallel_chains,
             parallel_chains_when_compiled: par_policy.parallel_chains_when_compiled,
-            enable_whitebox_peel: env_bool_override(
+            enable_whitebox_peel: env_bool_alias(
+                "NUMENOMICS_CASCADE_PEEL",
                 "NUMENOMICS_V06_PEEL",
-                default_v06.enable_whitebox_peel,
+                default_cfg.enable_whitebox_peel,
             ),
-            enable_whitebox_funnel: env_bool_override(
+            enable_whitebox_funnel: env_bool_alias(
+                "NUMENOMICS_CASCADE_FUNNEL",
                 "NUMENOMICS_V06_FUNNEL",
-                default_v06.enable_whitebox_funnel,
+                default_cfg.enable_whitebox_funnel,
             ),
-            enable_group_whitening: env_bool_override(
+            enable_group_whitening: env_bool_alias(
+                "NUMENOMICS_CASCADE_GROUP_WHITENING",
                 "NUMENOMICS_V06_GROUP_WHITENING",
-                default_v06.enable_group_whitening,
+                default_cfg.enable_group_whitening,
             ),
-            enable_whitebox_schur: env_bool_override(
+            enable_whitebox_schur: env_bool_alias(
+                "NUMENOMICS_CASCADE_SCHUR",
                 "NUMENOMICS_V06_SCHUR",
-                default_v06.enable_whitebox_schur,
+                default_cfg.enable_whitebox_schur,
             ),
             max_schur_hvp_colors: max_schur_colors,
-            enable_compiled_density: env_bool_override(
+            enable_compiled_density: env_bool_alias(
+                "NUMENOMICS_CASCADE_COMPILED",
                 "NUMENOMICS_V06_COMPILED",
-                default_v06.enable_compiled_density,
+                default_cfg.enable_compiled_density,
             ),
-            enable_funnel: env_bool_override("NUMENOMICS_V06_BB_FUNNEL", default_v06.enable_funnel),
-            enable_symmetry: env_bool_override(
+            enable_funnel: env_bool_alias(
+                "NUMENOMICS_CASCADE_BB_FUNNEL",
+                "NUMENOMICS_V06_BB_FUNNEL",
+                default_cfg.enable_funnel,
+            ),
+            enable_symmetry: env_bool_alias(
+                "NUMENOMICS_CASCADE_SYMMETRY",
                 "NUMENOMICS_V06_SYMMETRY",
-                default_v06.enable_symmetry,
+                default_cfg.enable_symmetry,
             ),
-            ..default_v06
+            ..default_cfg
         };
         let needs_pool =
-            par_policy.needs_v06_pool(v06_cfg.enable_compiled_density, model_graph.is_some());
+            par_policy.needs_cascade_pool(run_cfg.enable_compiled_density, model_graph.is_some());
         let out = if needs_pool && matches!(args.threads, Some(k) if k > 1) {
             let k = args.threads.unwrap();
             let pool = rayon::ThreadPoolBuilder::new().num_threads(k).build()?;
-            pool.install(|| run_cascade_v06_with_model(&target, model_graph.as_ref(), &v06_cfg))
+            pool.install(|| run_cascade_with_model(&target, model_graph.as_ref(), &run_cfg))
         } else {
-            run_cascade_v06_with_model(&target, model_graph.as_ref(), &v06_cfg)
+            run_cascade_with_model(&target, model_graph.as_ref(), &run_cfg)
         };
         let payload = if out.abstained || out.n_chains() == 0 || out.draws_per_chain() < 2 {
             let reason = out
                 .abstain_reason
                 .clone()
-                .unwrap_or_else(|| "cascade v0.6 abstained".to_string());
+                .unwrap_or_else(|| "cascade abstained".to_string());
             encode_v2_abstain(&reason, &out.diagnostics).map_err(io::Error::other)?
         } else {
             let dim = target.dim();
@@ -1930,9 +1981,9 @@ fn run_bridgestan_mode(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     let out = if parallel_chains && matches!(args.threads, Some(k) if k > 1) {
         let k = args.threads.unwrap();
         let pool = rayon::ThreadPoolBuilder::new().num_threads(k).build()?;
-        pool.install(|| run_cascade(&target, &cascade_cfg))
+        pool.install(|| run_cascade_v05(&target, &v05_cfg))
     } else {
-        run_cascade(&target, &cascade_cfg)
+        run_cascade_v05(&target, &v05_cfg)
     };
 
     let payload = if out.abstained || out.n_chains() == 0 || out.draws_per_chain() < 2 {
@@ -1983,7 +2034,7 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::ParallelChainPolicy;
+    use super::{ParallelChainPolicy, resolve_bool_alias};
 
     #[test]
     fn parallel_policy_matches_affinity_and_gates() {
@@ -1991,15 +2042,15 @@ mod tests {
         let p = ParallelChainPolicy::resolve(None, None, false, true);
         assert!(!p.parallel_chains);
         assert!(p.parallel_chains_when_compiled);
-        assert!(p.needs_v06_pool(true, true));
-        assert!(!p.needs_v06_pool(true, false));
-        assert!(!p.needs_v06_pool(false, true));
+        assert!(p.needs_cascade_pool(true, true));
+        assert!(!p.needs_cascade_pool(true, false));
+        assert!(!p.needs_cascade_pool(false, true));
 
         // Explicit --threads 4 on non-threaded oracle -> parallel when compiled.
         let p4 = ParallelChainPolicy::resolve(Some(4), None, false, true);
         assert!(!p4.parallel_chains);
         assert!(p4.parallel_chains_when_compiled);
-        assert!(p4.needs_v06_pool(true, true));
+        assert!(p4.needs_cascade_pool(true, true));
 
         // --threads 1 or --threads 0 forbids parallelism unconditionally.
         for t in [Some(0), Some(1)] {
@@ -2007,7 +2058,7 @@ mod tests {
                 let pt = ParallelChainPolicy::resolve(t, None, ts, true);
                 assert!(!pt.parallel_chains);
                 assert!(!pt.parallel_chains_when_compiled);
-                assert!(!pt.needs_v06_pool(true, true));
+                assert!(!pt.needs_cascade_pool(true, true));
             }
         }
 
@@ -2016,18 +2067,30 @@ mod tests {
             let pc = ParallelChainPolicy::resolve(Some(4), Some(false), ts, true);
             assert!(!pc.parallel_chains);
             assert!(!pc.parallel_chains_when_compiled);
-            assert!(!pc.needs_v06_pool(true, true));
+            assert!(!pc.needs_cascade_pool(true, true));
         }
 
-        // Kill switch `NUMENOMICS_V06_PARALLEL_COMPILED=0` disables compiled parallelism only.
+        // Kill switch (`NUMENOMICS_CASCADE_PARALLEL_COMPILED=0` / `NUMENOMICS_V06_PARALLEL_COMPILED=0`)
+        // disables compiled parallelism only.
         let pk_nonthread = ParallelChainPolicy::resolve(Some(4), None, false, false);
         assert!(!pk_nonthread.parallel_chains);
         assert!(!pk_nonthread.parallel_chains_when_compiled);
-        assert!(!pk_nonthread.needs_v06_pool(true, true));
+        assert!(!pk_nonthread.needs_cascade_pool(true, true));
 
         let pk_thread = ParallelChainPolicy::resolve(Some(4), None, true, false);
         assert!(pk_thread.parallel_chains);
         assert!(!pk_thread.parallel_chains_when_compiled);
-        assert!(pk_thread.needs_v06_pool(false, false));
+        assert!(pk_thread.needs_cascade_pool(false, false));
+    }
+
+    #[test]
+    fn env_bool_alias_prefers_primary_and_keeps_legacy_fallback() {
+        assert!(!resolve_bool_alias(Some("0"), Some("1"), true));
+        assert!(resolve_bool_alias(Some("1"), Some("0"), false));
+        assert!(!resolve_bool_alias(None, Some("0"), true));
+        assert!(resolve_bool_alias(None, Some("1"), false));
+        assert!(resolve_bool_alias(Some("invalid"), Some("true"), false));
+        assert!(!resolve_bool_alias(None, None, false));
+        assert!(resolve_bool_alias(None, None, true));
     }
 }

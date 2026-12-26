@@ -1,6 +1,6 @@
-//! Optional in-process trace of a Cascade v0.6 run, for debugging and profiling.
+//! Optional in-process trace of a Cascade run, for debugging and profiling.
 //!
-//! A run with `V06RunConfig::trace` set reports to a [`TraceSink`], in order: the scouting and
+//! A run with `CascadeConfig::trace` set reports to a [`TraceSink`], in order: the scouting and
 //! routing decision, and for every warmup stage each chain's step size, moves, divergences and
 //! evaluations next to the metric in force, plus the raw warmup histories.
 //!

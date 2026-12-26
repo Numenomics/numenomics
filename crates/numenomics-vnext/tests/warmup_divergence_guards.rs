@@ -14,7 +14,7 @@
 use std::sync::{Arc, Mutex};
 
 use numenomics_diag::rhat::rank_split_rhat;
-use numenomics_vnext::cascade::v06::{Trace, TraceSink, V06RunConfig, run_cascade_v06};
+use numenomics_vnext::cascade::engine::{CascadeConfig, Trace, TraceSink, run_cascade};
 use numenomics_vnext::target::{FnTarget, Target};
 use serde_json::Value;
 
@@ -117,15 +117,15 @@ fn funnel_with_spurious_trap(n_children: usize) -> impl Target {
 fn explored_unimodal_funnel_keeps_full_stage_lengths_and_converges_cleanly() {
     let target = funnel_with_spurious_trap(10);
     let rec = RecordingTrace::default();
-    let cfg = V06RunConfig {
+    let cfg = CascadeConfig {
         n_chains: 4,
         draws_per_chain: 300,
         seed: 7,
         enable_symmetry: false,
         trace: Some(Trace::new(rec.clone())),
-        ..V06RunConfig::default()
+        ..CascadeConfig::default()
     };
-    let out = run_cascade_v06(&target, &cfg);
+    let out = run_cascade(&target, &cfg);
     assert!(
         out.abstain_reason.is_none(),
         "abstained: {:?}",
@@ -233,15 +233,15 @@ fn smooth_non_gaussian_still_takes_early_exit_and_disables_walnuts() {
         },
     );
     let rec = RecordingTrace::default();
-    let cfg = V06RunConfig {
+    let cfg = CascadeConfig {
         n_chains: 4,
         draws_per_chain: 200,
         seed: 0,
         enable_symmetry: false,
         trace: Some(Trace::new(rec.clone())),
-        ..V06RunConfig::default()
+        ..CascadeConfig::default()
     };
-    let out = run_cascade_v06(&target, &cfg);
+    let out = run_cascade(&target, &cfg);
     assert!(
         out.abstain_reason.is_none(),
         "abstained: {:?}",

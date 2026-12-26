@@ -32,8 +32,8 @@ use numenomics_algo::nuts::{
 use numenomics_core::oracle::{DensityEvaluator, EvalOutcome, GradEvaluator, OracleError};
 use numenomics_diag::ess::bulk_tail_ess;
 use numenomics_diag::rhat::rank_split_rhat;
-use numenomics_vnext::cascade::v06::scout::{ScoutConfig, run_parallel_scout};
-use numenomics_vnext::cascade::v06::{V06Kernel, V06RunConfig, run_cascade_v06};
+use numenomics_vnext::cascade::engine::scout::{ScoutConfig, run_parallel_scout};
+use numenomics_vnext::cascade::engine::{CascadeConfig, CascadeKernel, run_cascade};
 use numenomics_vnext::num::logsumexp;
 use numenomics_vnext::target::{FnTarget, Target};
 
@@ -433,13 +433,13 @@ fn aniso_steep_quartic_scout_and_warmup_do_not_collapse() {
     );
 
     // 2. Full Cascade v0.8 run: zero divergences, R-hat < 1.05, low eval budget (<< 60k).
-    let cfg = V06RunConfig {
+    let cfg = CascadeConfig {
         n_chains: 4,
         draws_per_chain: 120,
         seed: 0,
-        ..V06RunConfig::default()
+        ..CascadeConfig::default()
     };
-    let out = run_cascade_v06(&target, &cfg);
+    let out = run_cascade(&target, &cfg);
     assert!(!out.abstained, "abstained: {:?}", out.abstain_reason);
     assert_eq!(out.diagnostics.n_divergent, 0, "expected zero divergences");
     let rh = max_rhat(&out.chains, d);
@@ -457,13 +457,13 @@ fn early_warmup_exit_works_above_dim_22() {
     // pooled draws (< 192). Previously this made `v06_early_warmup_exit` dead code for d >= 22.
     let d = 32_usize;
     let target = aniso_quartic(d, 1e-3, 1.0);
-    let cfg = V06RunConfig {
+    let cfg = CascadeConfig {
         n_chains: 4,
         draws_per_chain: 120,
         seed: 0,
-        ..V06RunConfig::default()
+        ..CascadeConfig::default()
     };
-    let out = run_cascade_v06(&target, &cfg);
+    let out = run_cascade(&target, &cfg);
     let early = out
         .diagnostics
         .notes
@@ -500,13 +500,13 @@ fn neals_funnel_guard_protects_scout_and_sampling() {
         );
     }
 
-    let cfg = V06RunConfig {
+    let cfg = CascadeConfig {
         n_chains: 4,
         draws_per_chain: 120,
         seed: 0,
-        ..V06RunConfig::default()
+        ..CascadeConfig::default()
     };
-    let out = run_cascade_v06(&target, &cfg);
+    let out = run_cascade(&target, &cfg);
     assert!(!out.abstained, "abstained: {:?}", out.abstain_reason);
     assert!(
         !out.diagnostics
@@ -533,13 +533,13 @@ fn multimodal_mixtures_including_anisotropic_keep_all_modes() {
     // 1. Well-separated 2-mode unequal-scale mixture (auto-routed).
     {
         let target = bimodal_gauss(6, 1.0, 1.3);
-        let cfg = V06RunConfig {
+        let cfg = CascadeConfig {
             n_chains: 4,
             draws_per_chain: 150,
             seed: 0,
-            ..V06RunConfig::default()
+            ..CascadeConfig::default()
         };
-        let out = run_cascade_v06(&target, &cfg);
+        let out = run_cascade(&target, &cfg);
         assert!(!out.abstained);
         let all: Vec<&[f64]> = out
             .chains
@@ -557,13 +557,13 @@ fn multimodal_mixtures_including_anisotropic_keep_all_modes() {
     // 2. 3-mode asymmetric Student-t mixture (auto-routed).
     {
         let target = student_t_mix(6);
-        let cfg = V06RunConfig {
+        let cfg = CascadeConfig {
             n_chains: 4,
             draws_per_chain: 150,
             seed: 0,
-            ..V06RunConfig::default()
+            ..CascadeConfig::default()
         };
-        let out = run_cascade_v06(&target, &cfg);
+        let out = run_cascade(&target, &cfg);
         assert!(!out.abstained);
         let all: Vec<&[f64]> = out
             .chains
@@ -596,14 +596,14 @@ fn multimodal_mixtures_including_anisotropic_keep_all_modes() {
     {
         let d = 6_usize;
         let target = aniso_bimodal(d);
-        let cfg = V06RunConfig {
+        let cfg = CascadeConfig {
             n_chains: 4,
             draws_per_chain: 100,
             seed: 0,
-            force_kernel: Some(V06Kernel::AdaptiveWalnuts),
-            ..V06RunConfig::default()
+            force_kernel: Some(CascadeKernel::AdaptiveWalnuts),
+            ..CascadeConfig::default()
         };
-        let out = run_cascade_v06(&target, &cfg);
+        let out = run_cascade(&target, &cfg);
         assert!(!out.abstained);
         assert!(
             out.diagnostics.n_basin_explorers > 0,
@@ -625,13 +625,13 @@ fn multimodal_mixtures_including_anisotropic_keep_all_modes() {
 fn unimodal_aniso_prod_t_does_not_explode_into_fake_basins() {
     let d = 16_usize;
     let target = aniso_prod_t(d, 5.0, 1e-3, 1.0);
-    let cfg = V06RunConfig {
+    let cfg = CascadeConfig {
         n_chains: 4,
         draws_per_chain: 120,
         seed: 0,
-        ..V06RunConfig::default()
+        ..CascadeConfig::default()
     };
-    let out = run_cascade_v06(&target, &cfg);
+    let out = run_cascade(&target, &cfg);
     assert!(!out.abstained, "abstained: {:?}", out.abstain_reason);
     assert_eq!(
         out.diagnostics.n_basin_explorers, 0,
@@ -732,7 +732,7 @@ fn lp_hist_is_bit_exact_and_metric_init_and_da_reset_are_sound() {
     );
 }
 
-fn summarize(name: &str, out: &numenomics_vnext::cascade::v06::V06RunOutput, wall_ms: f64) {
+fn summarize(name: &str, out: &numenomics_vnext::cascade::engine::CascadeOutput, wall_ms: f64) {
     let d = out.diagnostics.dim;
     let mut max_rh = 0.0_f64;
     let mut min_ess = f64::INFINITY;
@@ -779,14 +779,14 @@ fn win25_release_benchmark() {
     println!("=== WIN #25 BENCHMARK ===");
     for seed in 0..3_u64 {
         let t = aniso_quartic(32, 1e-3, 1.0);
-        let cfg = V06RunConfig {
+        let cfg = CascadeConfig {
             n_chains: 4,
             draws_per_chain: 250,
             seed,
-            ..V06RunConfig::default()
+            ..CascadeConfig::default()
         };
         let t0 = Instant::now();
-        let out = run_cascade_v06(&t, &cfg);
+        let out = run_cascade(&t, &cfg);
         summarize(
             &format!("AnisoQuartic_D32_s{seed}"),
             &out,
@@ -796,14 +796,14 @@ fn win25_release_benchmark() {
 
     {
         let t = aniso_quartic(100, 1e-3, 1.0);
-        let cfg = V06RunConfig {
+        let cfg = CascadeConfig {
             n_chains: 4,
             draws_per_chain: 250,
             seed: 0,
-            ..V06RunConfig::default()
+            ..CascadeConfig::default()
         };
         let t0 = Instant::now();
-        let out = run_cascade_v06(&t, &cfg);
+        let out = run_cascade(&t, &cfg);
         summarize(
             "AnisoQuartic_D100_s0",
             &out,
@@ -813,14 +813,14 @@ fn win25_release_benchmark() {
 
     {
         let t = aniso_prod_t(64, 5.0, 1e-4, 1e2);
-        let cfg = V06RunConfig {
+        let cfg = CascadeConfig {
             n_chains: 4,
             draws_per_chain: 250,
             seed: 0,
-            ..V06RunConfig::default()
+            ..CascadeConfig::default()
         };
         let t0 = Instant::now();
-        let out = run_cascade_v06(&t, &cfg);
+        let out = run_cascade(&t, &cfg);
         summarize(
             "aniso_prod_t_64_1e6",
             &out,
@@ -830,41 +830,41 @@ fn win25_release_benchmark() {
 
     {
         let t = reg_horseshoe(25);
-        let cfg = V06RunConfig {
+        let cfg = CascadeConfig {
             n_chains: 4,
             draws_per_chain: 250,
             seed: 0,
-            ..V06RunConfig::default()
+            ..CascadeConfig::default()
         };
         let t0 = Instant::now();
-        let out = run_cascade_v06(&t, &cfg);
+        let out = run_cascade(&t, &cfg);
         summarize("reg_horseshoe_D51", &out, t0.elapsed().as_secs_f64() * 1e3);
     }
 
     {
         let t = ar1_gauss(64, 0.85, 0.0);
-        let cfg = V06RunConfig {
+        let cfg = CascadeConfig {
             n_chains: 4,
             draws_per_chain: 250,
             seed: 0,
-            force_kernel: Some(V06Kernel::AdaptiveWalnuts),
-            ..V06RunConfig::default()
+            force_kernel: Some(CascadeKernel::AdaptiveWalnuts),
+            ..CascadeConfig::default()
         };
         let t0 = Instant::now();
-        let out = run_cascade_v06(&t, &cfg);
+        let out = run_cascade(&t, &cfg);
         summarize("ar1_gauss_D64_AW", &out, t0.elapsed().as_secs_f64() * 1e3);
     }
 
     {
         let t = ar1_gauss(64, 0.85, 0.005);
-        let cfg = V06RunConfig {
+        let cfg = CascadeConfig {
             n_chains: 4,
             draws_per_chain: 250,
             seed: 0,
-            ..V06RunConfig::default()
+            ..CascadeConfig::default()
         };
         let t0 = Instant::now();
-        let out = run_cascade_v06(&t, &cfg);
+        let out = run_cascade(&t, &cfg);
         summarize(
             "ar1_mild_quartic_D64",
             &out,
@@ -874,14 +874,14 @@ fn win25_release_benchmark() {
 
     for d in [10_usize, 32] {
         let t = neals_funnel(d);
-        let cfg = V06RunConfig {
+        let cfg = CascadeConfig {
             n_chains: 4,
             draws_per_chain: 250,
             seed: 0,
-            ..V06RunConfig::default()
+            ..CascadeConfig::default()
         };
         let t0 = Instant::now();
-        let out = run_cascade_v06(&t, &cfg);
+        let out = run_cascade(&t, &cfg);
         summarize(
             &format!("NealsFunnel_D{d}"),
             &out,
@@ -899,14 +899,14 @@ fn win25_release_benchmark() {
 
     {
         let t = bimodal_gauss(10, 1.0, 1.3);
-        let cfg = V06RunConfig {
+        let cfg = CascadeConfig {
             n_chains: 4,
             draws_per_chain: 250,
             seed: 0,
-            ..V06RunConfig::default()
+            ..CascadeConfig::default()
         };
         let t0 = Instant::now();
-        let out = run_cascade_v06(&t, &cfg);
+        let out = run_cascade(&t, &cfg);
         summarize("bimodal_gauss_10d", &out, t0.elapsed().as_secs_f64() * 1e3);
         let all: Vec<&[f64]> = out
             .chains
@@ -923,14 +923,14 @@ fn win25_release_benchmark() {
 
     {
         let t = student_t_mix(10);
-        let cfg = V06RunConfig {
+        let cfg = CascadeConfig {
             n_chains: 4,
             draws_per_chain: 250,
             seed: 0,
-            ..V06RunConfig::default()
+            ..CascadeConfig::default()
         };
         let t0 = Instant::now();
-        let out = run_cascade_v06(&t, &cfg);
+        let out = run_cascade(&t, &cfg);
         summarize("student_t_mix_10d", &out, t0.elapsed().as_secs_f64() * 1e3);
         let all: Vec<&[f64]> = out
             .chains

@@ -19,8 +19,8 @@ use numenomics_algo::nuts::PooledChainState;
 use numenomics_core::simd;
 use numenomics_ir::TapeScratch;
 
+use crate::cascade::engine::whitebox::{ChildEvidence, StructuralPulledTarget, evidence_params};
 use crate::cascade::plan::{BudgetedTarget, Deadline, EvalBudget};
-use crate::cascade::v06::whitebox::{ChildEvidence, StructuralPulledTarget, evidence_params};
 use crate::par::par_map;
 use crate::target::Target;
 
@@ -383,8 +383,8 @@ mod tests {
     use numenomics_ir::schema::VarType;
 
     use super::*;
-    use crate::cascade::v06::adaptive_walnuts::V06TargetEval;
-    use crate::cascade::v06::{V06RunConfig, run_cascade_v06_with_model};
+    use crate::cascade::engine::adaptive_walnuts::CascadeTargetEval;
+    use crate::cascade::engine::{CascadeConfig, run_cascade_with_model};
     use crate::sampling::{self, StreamTag};
 
     fn std_normal(rng: &mut Substream) -> f64 {
@@ -532,7 +532,7 @@ mod tests {
                 let metric = LowRankDiagMetric::diagonal(&vec![1.0; d]);
                 (0..2_u32)
                     .map(|k| {
-                        let mut eval = V06TargetEval::new(pulled, None, &[]);
+                        let mut eval = CascadeTargetEval::new(pulled, None, &[]);
                         let mut st =
                             init_pooled_chain(&mut eval, d, k, 99 + u64::from(k), &cfg, &[])
                                 .expect("init chain");
@@ -702,7 +702,7 @@ mod tests {
             sigma_y: 0.08,
         };
         let mg = strong_hier_graph(y.len());
-        let base_cfg = V06RunConfig {
+        let base_cfg = CascadeConfig {
             n_chains: 4,
             draws_per_chain: 250,
             seed: 7,
@@ -710,14 +710,14 @@ mod tests {
             enable_whitebox_schur: false,
             enable_compiled_density: false,
             enable_group_whitening: false,
-            ..V06RunConfig::default()
+            ..CascadeConfig::default()
         };
-        let gw_cfg = V06RunConfig {
+        let gw_cfg = CascadeConfig {
             enable_group_whitening: true,
             ..base_cfg.clone()
         };
-        let out_base = run_cascade_v06_with_model(&target, Some(&mg), &base_cfg);
-        let out_gw = run_cascade_v06_with_model(&target, Some(&mg), &gw_cfg);
+        let out_base = run_cascade_with_model(&target, Some(&mg), &base_cfg);
+        let out_gw = run_cascade_with_model(&target, Some(&mg), &gw_cfg);
 
         assert!(!out_base.abstained && !out_gw.abstained);
         assert_eq!(out_gw.diagnostics.whitebox_group_whitened, y.len());
@@ -802,7 +802,7 @@ mod tests {
             .unwrap();
         let mg = ModelGraph::from_factor_graph("collinear_2child", g);
 
-        let base_cfg = V06RunConfig {
+        let base_cfg = CascadeConfig {
             n_chains: 4,
             draws_per_chain: 600,
             seed: 11,
@@ -810,14 +810,14 @@ mod tests {
             enable_whitebox_schur: false,
             enable_compiled_density: false,
             enable_group_whitening: false,
-            ..V06RunConfig::default()
+            ..CascadeConfig::default()
         };
-        let gw_cfg = V06RunConfig {
+        let gw_cfg = CascadeConfig {
             enable_group_whitening: true,
             ..base_cfg.clone()
         };
-        let out_base = run_cascade_v06_with_model(&target, Some(&mg), &base_cfg);
-        let out = run_cascade_v06_with_model(&target, Some(&mg), &gw_cfg);
+        let out_base = run_cascade_with_model(&target, Some(&mg), &base_cfg);
+        let out = run_cascade_with_model(&target, Some(&mg), &gw_cfg);
         assert!(!out_base.abstained && !out.abstained);
         assert_eq!(out.diagnostics.n_divergent, 0);
 
@@ -930,7 +930,7 @@ mod tests {
         }
         let mg = ModelGraph::from_factor_graph("aniso_hier_gw", fg);
 
-        let base_cfg = V06RunConfig {
+        let base_cfg = CascadeConfig {
             n_chains: 4,
             draws_per_chain: 250,
             seed: 19,
@@ -938,14 +938,14 @@ mod tests {
             enable_whitebox_schur: false,
             enable_compiled_density: false,
             enable_group_whitening: false,
-            ..V06RunConfig::default()
+            ..CascadeConfig::default()
         };
-        let gw_cfg = V06RunConfig {
+        let gw_cfg = CascadeConfig {
             enable_group_whitening: true,
             ..base_cfg.clone()
         };
-        let out_base = run_cascade_v06_with_model(&target, Some(&mg), &base_cfg);
-        let out_gw = run_cascade_v06_with_model(&target, Some(&mg), &gw_cfg);
+        let out_base = run_cascade_with_model(&target, Some(&mg), &base_cfg);
+        let out_gw = run_cascade_with_model(&target, Some(&mg), &gw_cfg);
         assert!(!out_base.abstained && !out_gw.abstained);
         assert_eq!(out_gw.diagnostics.n_divergent, 0);
         assert!(

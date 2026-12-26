@@ -499,7 +499,7 @@ fn heteroscedastic_per_row_log_variance_recovers_log_sigma_intercept() {
     );
 }
 
-/// End-to-end `run_cascade_v06` benchmark for 10WH Win #4 (IR `LinearGaussian`, `MultiNormalPrec`, `GpMarginal`).
+/// End-to-end `run_cascade` benchmark for 10WH Win #4 (IR `LinearGaussian`, `MultiNormalPrec`, `GpMarginal`).
 /// Run with:
 /// `cargo test --release -p numenomics-vnext --test gp_models bench_e2e_cascade_v06_ir_models -- --ignored --nocapture`
 #[test]
@@ -507,20 +507,20 @@ fn heteroscedastic_per_row_log_variance_recovers_log_sigma_intercept() {
 fn bench_e2e_cascade_v06_ir_models() {
     use numenomics_ir::graph::{MvnPrecSpec, PrecisionKind};
     use numenomics_ir::planner::gp_marginal::{GpKernel, GpMarginalModel};
-    use numenomics_vnext::cascade::v06::{V06RunConfig, run_cascade_v06};
+    use numenomics_vnext::cascade::engine::{CascadeConfig, run_cascade};
     use numenomics_vnext::target::{GraphTarget, Target};
     use std::time::Instant;
 
     let mut r = rng(4242);
-    let cfg = V06RunConfig {
+    let cfg = CascadeConfig {
         n_chains: 2,
         draws_per_chain: 40,
         seed: 7,
         parallel_chains: false,
-        ..V06RunConfig::default()
+        ..CascadeConfig::default()
     };
 
-    // 1. End-to-end `run_cascade_v06` on IR hoisted LinearGaussian (P=60, N=1000)
+    // 1. End-to-end `run_cascade` on IR hoisted LinearGaussian (P=60, N=1000)
     {
         let (n, p) = (1000, 60);
         let design: Vec<f64> = (0..n * p).map(|_| 0.25 * r.normal_f64()).collect();
@@ -561,16 +561,16 @@ fn bench_e2e_cascade_v06_ir_models() {
             .unwrap();
         let target = GraphTarget::new(std::sync::Arc::new(g));
         let t0 = Instant::now();
-        let out = run_cascade_v06(&target, &cfg);
+        let out = run_cascade(&target, &cfg);
         let ms = t0.elapsed().as_secs_f64() * 1e3;
         let n_draws: usize = out.chains.iter().map(Vec::len).sum();
         println!(
-            "E2E run_cascade_v06 LinearGaussian (P={p}, N={n}): {ms:.1} ms (evals={}, draws={n_draws})",
+            "E2E run_cascade LinearGaussian (P={p}, N={n}): {ms:.1} ms (evals={}, draws={n_draws})",
             out.diagnostics.total_evals,
         );
     }
 
-    // 2. End-to-end `run_cascade_v06` on IR MultiNormalPrec (D=60)
+    // 2. End-to-end `run_cascade` on IR MultiNormalPrec (D=60)
     {
         let d = 60;
         let mut q0 = vec![0.0; d * d];
@@ -614,16 +614,16 @@ fn bench_e2e_cascade_v06_ir_models() {
         .unwrap();
         let target = GraphTarget::new(std::sync::Arc::new(g));
         let t0 = Instant::now();
-        let out = run_cascade_v06(&target, &cfg);
+        let out = run_cascade(&target, &cfg);
         let ms = t0.elapsed().as_secs_f64() * 1e3;
         let n_draws: usize = out.chains.iter().map(Vec::len).sum();
         println!(
-            "E2E run_cascade_v06 MultiNormalPrec (D={d}): {ms:.1} ms (evals={}, draws={n_draws})",
+            "E2E run_cascade MultiNormalPrec (D={d}): {ms:.1} ms (evals={}, draws={n_draws})",
             out.diagnostics.total_evals,
         );
     }
 
-    // 3. End-to-end `run_cascade_v06` on GpMarginalModel (N=120) hyperparameter target + conditional readout
+    // 3. End-to-end `run_cascade` on GpMarginalModel (N=120) hyperparameter target + conditional readout
     {
         struct GpHyperTarget(GpMarginalModel);
         impl Target for GpHyperTarget {
@@ -659,7 +659,7 @@ fn bench_e2e_cascade_v06_ir_models() {
         let model = GpMarginalModel::new(xs, 1, y, GpKernel::SquaredExponential).unwrap();
         let target = GpHyperTarget(model);
         let t0 = Instant::now();
-        let out = run_cascade_v06(&target, &cfg);
+        let out = run_cascade(&target, &cfg);
         let sample_ms = t0.elapsed().as_secs_f64() * 1e3;
         let t1 = Instant::now();
         for d in out.chains.iter().flatten().take(20) {
@@ -670,7 +670,7 @@ fn bench_e2e_cascade_v06_ir_models() {
         }
         let cond_ms = t1.elapsed().as_secs_f64() * 1e3;
         println!(
-            "E2E run_cascade_v06 GpMarginal (N={n}): sample={sample_ms:.1} ms (evals={}), 20x conditional={cond_ms:.1} ms",
+            "E2E run_cascade GpMarginal (N={n}): sample={sample_ms:.1} ms (evals={}), 20x conditional={cond_ms:.1} ms",
             out.diagnostics.total_evals
         );
     }

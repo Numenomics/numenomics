@@ -27,7 +27,9 @@ use numenomics_algo::nuts::{
 use numenomics_core::oracle::NormalizationProvenance;
 use numenomics_core::rng::PhaseDomain;
 
-use super::adaptive_walnuts::{V06TargetEval, clamp_relative_scales, fit_structured_metric, mix};
+use super::adaptive_walnuts::{
+    CascadeTargetEval, clamp_relative_scales, fit_structured_metric, mix,
+};
 use super::basin_evidence::{
     Chain, LogMass, align_chains, assign_chains, centre, draws_to_weigh, group_chains, keeps_basin,
     log_mass, needs_draws, negligible, settled_from,
@@ -332,7 +334,7 @@ impl<T: Target + Sync> Tournament<'_, T> {
                 inner: &guard,
                 beta: 0.25,
             };
-            let mut eval = V06TargetEval::new(&warm, None, &[]);
+            let mut eval = CascadeTargetEval::new(&warm, None, &[]);
             let seed = mix(self.seed, 555, lane);
             if let Ok(mut st) = init_pooled_chain_with_metric(
                 &mut eval,
@@ -363,7 +365,7 @@ impl<T: Target + Sync> Tournament<'_, T> {
             }
         }
 
-        let mut eval = V06TargetEval::new(&guard, None, &[]);
+        let mut eval = CascadeTargetEval::new(&guard, None, &[]);
         let state = init_pooled_chain_with_metric(
             &mut eval,
             d,
@@ -424,7 +426,7 @@ impl<T: Target + Sync> Tournament<'_, T> {
             return;
         }
         let guard = self.guard();
-        let mut eval = V06TargetEval::new(&guard, None, &[]);
+        let mut eval = CascadeTargetEval::new(&guard, None, &[]);
         let metric = LowRankDiagMetric::diagonal(&explorer.inv_mass);
         explorer.state.reset_adapter_after_reparam();
         let _ = run_pooled_warmup_window_until(
@@ -465,7 +467,7 @@ impl<T: Target + Sync> Tournament<'_, T> {
     ) {
         let d = self.target.dim();
         let guard = self.guard();
-        let mut eval = V06TargetEval::new(&guard, None, &[]);
+        let mut eval = CascadeTargetEval::new(&guard, None, &[]);
         let state = &mut explorer.state;
         let seed = mix(self.seed, 558 + 2 * round, lane);
         let ratio = metric_scale_ratio(explorer.log_det_inv_mass, metric.log_det_inv_mass(), d);
@@ -1187,7 +1189,7 @@ pub(super) fn rescue_plan(
 #[cfg(test)]
 mod tests {
     use super::super::adaptive_walnuts::run_adaptive_walnuts_with_counter;
-    use super::super::{V06Diagnostics, V06RunConfig};
+    use super::super::{CascadeConfig, CascadeDiagnostics};
     use super::*;
     use crate::cascade::plan::Stopwatch;
     use crate::linalg;
@@ -1360,13 +1362,13 @@ mod tests {
             gap: 0.0,
             distance: 3.0,
         };
-        let cfg = V06RunConfig {
+        let cfg = CascadeConfig {
             max_evals: 0,
             n_chains: 4,
             draws_per_chain: 200,
             seed: 5,
             parallel_chains: false,
-            ..V06RunConfig::default()
+            ..CascadeConfig::default()
         };
         for warm_stop in [300, 3_000, 30_000] {
             let out = run_adaptive_walnuts_with_counter(
@@ -1379,7 +1381,7 @@ mod tests {
                 None,
                 None,
                 warm_stop,
-                V06Diagnostics::default(),
+                CascadeDiagnostics::default(),
             );
             let diag = &out.diagnostics;
             assert_eq!(out.abstain_reason, None, "{warm_stop}");
@@ -1438,7 +1440,7 @@ mod tests {
         from.iter()
             .enumerate()
             .map(|(i, x)| {
-                let mut eval = V06TargetEval::new(target, None, &[]);
+                let mut eval = CascadeTargetEval::new(target, None, &[]);
                 let lane = u32::try_from(i).expect("few chains");
                 let mut state =
                     init_pooled_chain_with_metric(&mut eval, target.d, lane, 9, &nuts, &[x], &unit)

@@ -16,8 +16,8 @@
     clippy::many_single_char_names
 )]
 
-use numenomics_vnext::cascade::v06::scout::{ScoutConfig, run_parallel_scout};
-use numenomics_vnext::cascade::v06::{V06Kernel, V06RunConfig, run_cascade_v06};
+use numenomics_vnext::cascade::engine::scout::{ScoutConfig, run_parallel_scout};
+use numenomics_vnext::cascade::engine::{CascadeConfig, CascadeKernel, run_cascade};
 use numenomics_vnext::target::{FnTarget, Target};
 
 /// Separated unequal-scale two-Gaussian mixture in `d` dimensions:
@@ -208,20 +208,20 @@ fn unequal_scale_two_gaussian_10d_and_20d_zero_row_mhmc_mode_loss() {
         }
     }
 
-    // End-to-end routing check via `run_cascade_v06` on 20D ratio=1.6: 0 seeds route to RowMhmc.
+    // End-to-end routing check via `run_cascade` on 20D ratio=1.6: 0 seeds route to RowMhmc.
     let target20 = unequal_scale_two_gaussian(20, 0.7, 0.3, 1.0, 1.6, true);
     for &seed in &[11_u64, 12, 13, 14] {
-        let cfg = V06RunConfig {
+        let cfg = CascadeConfig {
             n_chains: 2,
             draws_per_chain: 20,
             seed,
             parallel_chains: false,
-            ..V06RunConfig::default()
+            ..CascadeConfig::default()
         };
-        let out = run_cascade_v06(&target20, &cfg);
+        let out = run_cascade(&target20, &cfg);
         assert_ne!(
             out.diagnostics.kernel,
-            Some(V06Kernel::RowMhmc),
+            Some(CascadeKernel::RowMhmc),
             "20D unequal-scale mixture seed={seed} silently routed to RowMhmc!"
         );
         assert!(
@@ -319,18 +319,18 @@ fn wide_secondary_basin_2d() -> impl Target {
 #[test]
 fn wide_secondary_basin_2d_rejects_light_tail_imh_and_preserves_y_tail() {
     let target = wide_secondary_basin_2d();
-    let cfg = V06RunConfig {
+    let cfg = CascadeConfig {
         n_chains: 4,
         draws_per_chain: 250,
         seed: 9,
         parallel_chains: false,
-        ..V06RunConfig::default()
+        ..CascadeConfig::default()
     };
-    let out = run_cascade_v06(&target, &cfg);
+    let out = run_cascade(&target, &cfg);
     assert!(!out.abstained, "run abstained: {:?}", out.abstain_reason);
     assert_ne!(
         out.diagnostics.kernel,
-        Some(V06Kernel::FrozenStudentImh),
+        Some(CascadeKernel::FrozenStudentImh),
         "wide secondary basin 2D mixture must reject light-tail FrozenStudentImh"
     );
     let mut total = 0_usize;
@@ -367,14 +367,14 @@ fn asymmetric_96_4_20d_mixture_never_certifies_constant_hessian_and_keeps_minori
             report.multimodal
         );
 
-        let rcfg = V06RunConfig {
+        let rcfg = CascadeConfig {
             n_chains: 4,
             draws_per_chain: 250,
             seed,
             parallel_chains: false,
-            ..V06RunConfig::default()
+            ..CascadeConfig::default()
         };
-        let out = run_cascade_v06(&target, &rcfg);
+        let out = run_cascade(&target, &rcfg);
         assert!(
             !out.abstained,
             "20D 96/4 mixture seed={seed} abstained: {:?}",
@@ -382,7 +382,7 @@ fn asymmetric_96_4_20d_mixture_never_certifies_constant_hessian_and_keeps_minori
         );
         assert_ne!(
             out.diagnostics.kernel,
-            Some(V06Kernel::RowMhmc),
+            Some(CascadeKernel::RowMhmc),
             "20D 96/4 mixture seed={seed} routed to single-basin RowMhmc"
         );
         let mut total = 0_usize;

@@ -1856,7 +1856,7 @@ mod tests {
     use numenomics_core::rng::{PhaseDomain, Substream};
 
     use super::*;
-    use crate::cascade::v06::{V06RunConfig, run_cascade_v06};
+    use crate::cascade::engine::{CascadeConfig, run_cascade};
     use crate::target::FnTarget;
 
     /// `s_j ~ N(0, exp 2λ_j)` with `λ_j ~ N(0, 1)`, observed as `m_j ~ N(s_j, 1 / κ)`, next to
@@ -2264,13 +2264,13 @@ mod tests {
                 model.log_density(x)
             },
         );
-        let config = V06RunConfig {
+        let config = CascadeConfig {
             n_chains: 4,
             draws_per_chain: 1000,
             seed: 1,
-            ..V06RunConfig::default()
+            ..CascadeConfig::default()
         };
-        let out = run_cascade_v06(&target, &config);
+        let out = run_cascade(&target, &config);
         assert!(out.diagnostics.child_funnels == 40, "{:?}", out.diagnostics);
         let draws: Vec<Vec<f64>> = (out.chains.iter().flatten())
             .map(|x| linalg::matvec(&model.a_inv, model.d, model.d, x))

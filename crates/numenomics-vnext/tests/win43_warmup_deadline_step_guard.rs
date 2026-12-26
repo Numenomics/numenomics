@@ -13,9 +13,11 @@ use numenomics_algo::nuts::{
 use numenomics_core::oracle::{DensityEvaluator, EvalOutcome, GradEvaluator, OracleError};
 use numenomics_diag::ess::bulk_tail_ess;
 use numenomics_diag::rhat::rank_split_rhat;
+use numenomics_vnext::cascade::engine::adaptive_walnuts::run_adaptive_walnuts;
+use numenomics_vnext::cascade::engine::{
+    CascadeConfig, CascadeDiagnostics, CascadeKernel, run_cascade,
+};
 use numenomics_vnext::cascade::plan::{BudgetedTarget, EvalBudget, Stopwatch};
-use numenomics_vnext::cascade::v06::adaptive_walnuts::run_adaptive_walnuts;
-use numenomics_vnext::cascade::v06::{V06Diagnostics, V06Kernel, V06RunConfig, run_cascade_v06};
 use numenomics_vnext::target::Target;
 
 /// Correlated anisotropic AR(1) Gaussian `x ~ N(0, Σ)` with scales log-spaced in `[min_sd, max_sd]`.
@@ -193,7 +195,7 @@ fn tight_eval_and_deadline_budgets_preserve_step_size_and_mixing() {
     let target = AnisoAr1::new(20, 0.02, 2.0, 0.7, 0);
     let max_evals = 24_000;
     let budget = EvalBudget::new(max_evals as u64);
-    let cfg = V06RunConfig {
+    let cfg = CascadeConfig {
         max_evals,
         n_chains: 4,
         draws_per_chain: 200,
@@ -201,8 +203,8 @@ fn tight_eval_and_deadline_budgets_preserve_step_size_and_mixing() {
         seed: 43,
         parallel_chains: false,
         enable_funnel: false,
-        force_kernel: Some(V06Kernel::AdaptiveWalnuts),
-        ..V06RunConfig::default()
+        force_kernel: Some(CascadeKernel::AdaptiveWalnuts),
+        ..CascadeConfig::default()
     };
     let out = run_adaptive_walnuts(
         &target,
@@ -213,7 +215,7 @@ fn tight_eval_and_deadline_budgets_preserve_step_size_and_mixing() {
         None,
         None,
         2_880_u64,
-        V06Diagnostics::default(),
+        CascadeDiagnostics::default(),
     );
     assert!(out.abstain_reason.is_none(), "{:?}", out.abstain_reason);
     assert!(
@@ -243,15 +245,15 @@ fn tight_eval_and_deadline_budgets_preserve_step_size_and_mixing() {
     let clock = Stopwatch::start();
     let dl = clock.deadline(Some(0.60));
     let wdl = clock.deadline(Some(0.08));
-    let tcfg = V06RunConfig {
+    let tcfg = CascadeConfig {
         max_seconds: Some(0.60),
         n_chains: 2,
         draws_per_chain: 60,
         warmup_frac: 0.15,
         seed: 1043,
         enable_funnel: false,
-        force_kernel: Some(V06Kernel::AdaptiveWalnuts),
-        ..V06RunConfig::default()
+        force_kernel: Some(CascadeKernel::AdaptiveWalnuts),
+        ..CascadeConfig::default()
     };
     let tout = run_adaptive_walnuts(
         &slow,
@@ -262,21 +264,21 @@ fn tight_eval_and_deadline_budgets_preserve_step_size_and_mixing() {
         dl,
         wdl,
         u64::MAX,
-        V06Diagnostics::default(),
+        CascadeDiagnostics::default(),
     );
     assert!(tout.abstain_reason.is_none(), "{:?}", tout.abstain_reason);
     assert!(tout.diagnostics.step_size > 1e-3 && tout.diagnostics.draws_per_chain >= 10);
 
     // 3. Mid-search exhaustion during `init_pooled_chain` avoids the `1e-5` floor.
-    let icfg = V06RunConfig {
+    let icfg = CascadeConfig {
         max_evals: 4_000,
         n_chains: 1,
         draws_per_chain: 60,
         seed: 2043,
         parallel_chains: false,
         enable_funnel: false,
-        force_kernel: Some(V06Kernel::AdaptiveWalnuts),
-        ..V06RunConfig::default()
+        force_kernel: Some(CascadeKernel::AdaptiveWalnuts),
+        ..CascadeConfig::default()
     };
     let iout = run_adaptive_walnuts(
         &AnisoAr1::new(6, 0.5, 1.5, 0.3, 0),
@@ -287,7 +289,7 @@ fn tight_eval_and_deadline_budgets_preserve_step_size_and_mixing() {
         None,
         None,
         2,
-        V06Diagnostics::default(),
+        CascadeDiagnostics::default(),
     );
     assert!(
         iout.abstain_reason.is_none()
@@ -358,18 +360,18 @@ fn unexhausted_extreme_curvature_and_bit_identical_unconstrained_runs() {
         assert_eq!(a.final_step_size().to_bits(), b.final_step_size().to_bits());
     }
 
-    // Serial vs parallel unconstrained `run_cascade_v06` draws remain bit-identical.
-    let mut seq_cfg = V06RunConfig {
+    // Serial vs parallel unconstrained `run_cascade` draws remain bit-identical.
+    let mut seq_cfg = CascadeConfig {
         n_chains: 2,
         draws_per_chain: 80,
         seed: 4300,
         parallel_chains: false,
         enable_funnel: false,
-        force_kernel: Some(V06Kernel::AdaptiveWalnuts),
-        ..V06RunConfig::default()
+        force_kernel: Some(CascadeKernel::AdaptiveWalnuts),
+        ..CascadeConfig::default()
     };
-    let seq = run_cascade_v06(&target, &seq_cfg);
+    let seq = run_cascade(&target, &seq_cfg);
     seq_cfg.parallel_chains = true;
-    let par = run_cascade_v06(&target, &seq_cfg);
+    let par = run_cascade(&target, &seq_cfg);
     assert!(!seq.abstained && !par.abstained && seq.chains == par.chains);
 }

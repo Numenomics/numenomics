@@ -35,7 +35,7 @@ use numenomics_kernels::v06_checkers::{
     v06_schur_block_dims_valid,
 };
 
-use crate::cascade::v06::OutputContract;
+use crate::cascade::engine::OutputContract;
 use crate::linalg;
 use crate::num::HALF_LN_2PI;
 use crate::target::Target;

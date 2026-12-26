@@ -458,7 +458,7 @@ pub struct UncollapsedGpSpec {
     pub requires_affine_peel: bool,
 }
 
-/// PPL-agnostic structural model graph consumed by Cascade v0.6 passes.
+/// PPL-agnostic structural model graph consumed by Cascade Layer-2 passes.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ModelGraph {
     /// Unconstrained parameter dimension.

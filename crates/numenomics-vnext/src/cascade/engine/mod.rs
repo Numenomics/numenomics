@@ -1,4 +1,4 @@
-//! **Cascade v0.8** — Two-Layer SOTA Engine (`Layer-1 Black-Box Adaptive-WALNUTS` +
+//! **Cascade** — Two-Layer Posterior Inference Engine (`Layer-1 Black-Box Adaptive-WALNUTS` +
 //! `Layer-2 Always-On White-Box Connector` + explicit [`OutputContract`] soundness split).
 //!
 //! Keeps [`crate::cascade::plan`] (`v05`) addressable for side-by-side comparison.
@@ -52,7 +52,7 @@ pub mod whitebox;
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use numenomics_algo::nuts::{MAX_DENSE_SPD_DIM, PooledChainState};
+use numenomics_algo::nuts::MAX_DENSE_SPD_DIM;
 use numenomics_core::oracle::NormalizationProvenance;
 use numenomics_core::rng::{PhaseDomain, Substream};
 use numenomics_ir::{CertifiedSchurBlock, ModelGraph, WoodburyLinearBlock};
@@ -61,49 +61,44 @@ use numenomics_kernels::v06_density_gate::{v06_gate_affordable, v06_remaining_ev
 use numenomics_kernels::v08_envelope::v06_row_exact_hessian_affordable;
 use serde::{Deserialize, Serialize};
 
+use crate::cascade::engine::adaptive_walnuts::{Stage1RecenterFn, run_adaptive_walnuts_mut};
+use crate::cascade::engine::compiled_target::CompiledTarget;
+use crate::cascade::engine::coordinate_symmetry::CoordinateSymmetry;
+use crate::cascade::engine::gp_collapse::{GP_CERTIFY_PROBE_EVALS, GpCollapsedTarget};
+use crate::cascade::engine::integral_estimate::{
+    output_contract_tag, run_integral_estimate, run_integral_estimate_mapped,
+};
+use crate::cascade::engine::schur::{MAX_WOODBURY_P_DIM, WoodburyCollapsedTarget};
+use crate::cascade::engine::scout::{keeps_basin_for_unfold, run_parallel_scout, with_all_copies};
 use crate::cascade::heavy_tail_probe::{
     probe_affine_radial_score, probe_affine_radial_score_at_radius,
 };
 use crate::cascade::multichart_tail::{ChartScale, StudentTComponent, StudentTMixture};
 use crate::cascade::plan::{
-    BudgetedTarget, CascadeKernel, CascadeRunConfig, Deadline, EvalBudget, Stopwatch,
-    run_cascade_with_seeded_basins_and_plan,
+    BudgetedTarget, CascadeKernel as PlanCascadeKernel, CascadeRunConfig as PlanRunConfig,
+    Deadline, EvalBudget, Stopwatch, run_cascade_with_seeded_basins_and_plan,
 };
-use crate::cascade::v06::adaptive_walnuts::{
-    Stage1RecenterFn, collect_pooled_histories, run_adaptive_walnuts_mut,
-};
-use crate::cascade::v06::compiled_target::CompiledTarget;
-use crate::cascade::v06::coordinate_symmetry::CoordinateSymmetry;
-use crate::cascade::v06::gp_collapse::{GP_CERTIFY_PROBE_EVALS, GpCollapsedTarget};
-use crate::cascade::v06::integral_estimate::{
-    IntegralEstimateSummary, output_contract_tag, run_integral_estimate,
-    run_integral_estimate_mapped,
-};
-use crate::cascade::v06::schur::{
-    MAX_WOODBURY_P_DIM, SchurCollapseSpec, SchurCollapsedTarget, WoodburyCollapsedTarget,
-};
-use crate::cascade::v06::scout::{
-    ScoutConfig, keeps_basin_for_unfold, run_parallel_scout, with_all_copies,
-};
-use crate::cascade::v06::whitebox::StructuralPulledTarget;
 use crate::error::VNextError;
 use crate::par::par_map;
 use crate::sampling::{self, StreamTag};
 use crate::target::{Counted, EvalCounter, Target};
 
 pub use integral_estimate::{
-    FactorizedLeafLift, IntegralEstimateSummary as V06IntegralEstimateSummary, LeafBlockCandidates,
+    FactorizedLeafLift, IntegralEstimateSummary,
+    IntegralEstimateSummary as V06IntegralEstimateSummary, LeafBlockCandidates,
     eval_factorized_leaf_lift,
 };
 pub use schur::{
-    SchurCollapseSpec as V06SchurCollapseSpec, SchurCollapsedTarget as V06SchurTarget,
+    SchurCollapseSpec, SchurCollapseSpec as V06SchurCollapseSpec, SchurCollapsedTarget,
+    SchurCollapsedTarget as V06SchurTarget,
 };
 pub use scout::{
-    DEAD_TRAP_ELBO_GAP_NATS, DiscoveredBasin, ScoutConfig as V06ScoutConfig, ScoutReport,
+    DEAD_TRAP_ELBO_GAP_NATS, DiscoveredBasin, ScoutConfig, ScoutConfig as V06ScoutConfig,
+    ScoutReport,
 };
 pub use subspace_funnel::{FunnelBlock, SubspaceFunnel};
 pub use trace::{Trace, TraceSink};
-pub use whitebox::StructuralPulledTarget as V06StructuralPulledTarget;
+pub use whitebox::{StructuralPulledTarget, StructuralPulledTarget as V06StructuralPulledTarget};
 
 /// Caller-facing statistical output contract (Astra soundness guardrail).
 ///
@@ -120,9 +115,9 @@ pub enum OutputContract {
     IntegralEstimate,
 }
 
-/// Active production kernel chosen by Cascade v0.6.
+/// Active production kernel chosen by Cascade.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum V06Kernel {
+pub enum CascadeKernel {
     /// Layer-1 continuous expanding-window Adaptive-WALNUTS (Dense Fisher SPD / BdLr + Funnel).
     AdaptiveWalnuts,
     /// Exact Gaussian `ROW-MHMC` / Newton–Cholesky fast path (delegated to v0.5).
@@ -134,9 +129,12 @@ pub enum V06Kernel {
     FrozenStudentImh,
 }
 
-/// Inputs of [`run_cascade_v06`] and [`run_cascade_v06_with_model`].
+/// Backwards-compatible alias for [`CascadeKernel`].
+pub type V06Kernel = CascadeKernel;
+
+/// Inputs of [`run_cascade`] and [`run_cascade_with_model`].
 #[derive(Clone, Debug, PartialEq)]
-pub struct V06RunConfig {
+pub struct CascadeConfig {
     /// Hard cap on target evaluations (`0` = uncapped default schedule).
     pub max_evals: usize,
     /// Optional wall-clock budget in seconds.
@@ -171,7 +169,7 @@ pub struct V06RunConfig {
     /// Symplectic integrator (`Leapfrog` or `OmelyanMn2`).
     pub use_omelyan_mn2: bool,
     /// Force a specific kernel instead of automatic routing.
-    pub force_kernel: Option<V06Kernel>,
+    pub force_kernel: Option<CascadeKernel>,
     /// Enable Layer-2 Pass 0 leading affine peeling when `ModelGraph` supplies one.
     pub enable_whitebox_peel: bool,
     /// Enable Layer-2 Pass 1 structural hierarchical non-centering when `ModelGraph` supplies edges.
@@ -188,8 +186,8 @@ pub struct V06RunConfig {
     /// cap then limits compiled evaluations as well.
     pub enable_compiled_density: bool,
     /// Use the [`ModelGraph`] only if its compiled density has been certified against `target`.
-    /// Otherwise the run is a black-box run, and [`V06Diagnostics::notes`] says why. For callers
-    /// that cannot vouch that the graph and `target` describe the same model.
+    /// Otherwise the run is a black-box run, and [`CascadeDiagnostics::notes`] says why. For
+    /// callers that cannot vouch that the graph and `target` describe the same model.
     pub require_certified_lift: bool,
     /// Look for signed permutations of the coordinates that preserve the density, such as those of
     /// the hidden units of a neural network. If there are any, warm up in one copy of the posterior
@@ -199,7 +197,10 @@ pub struct V06RunConfig {
     pub trace: Option<Trace>,
 }
 
-impl Default for V06RunConfig {
+/// Backwards-compatible alias for [`CascadeConfig`].
+pub type V06RunConfig = CascadeConfig;
+
+impl Default for CascadeConfig {
     fn default() -> Self {
         Self {
             max_evals: 0,
@@ -229,7 +230,7 @@ impl Default for V06RunConfig {
     }
 }
 
-impl V06RunConfig {
+impl CascadeConfig {
     /// Effective parallel-chain flag given whether a pure-Rust `CompiledTarget` is active.
     ///
     /// Formalized in `pudding` (`Cascade.Bridges.CompiledParallelAffinity.v06SamplingParallel`).
@@ -244,9 +245,9 @@ impl V06RunConfig {
 }
 
 /// Run diagnostics serialized into `numenomics-worker`'s JSON sidecar (backward-compatible
-/// field names with `apin`'s `numenomics_adapter.py`, plus rich v0.6 Layer-2 observability).
+/// field names with `apin`'s `numenomics_adapter.py`, plus Layer-2 observability).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct V06Diagnostics {
+pub struct CascadeDiagnostics {
     /// Engine version tag.
     pub cascade_version: String,
     /// Output contract enforced.
@@ -254,7 +255,7 @@ pub struct V06Diagnostics {
     /// Target dimension.
     pub dim: usize,
     /// Production kernel selected.
-    pub kernel: Option<V06Kernel>,
+    pub kernel: Option<CascadeKernel>,
     /// True if a [`ModelGraph`] was supplied and at least one Layer-2 pass activated.
     pub whitebox_active: bool,
     /// Origin PPL of the [`ModelGraph`], if supplied.
@@ -368,9 +369,12 @@ pub struct V06Diagnostics {
     pub notes: Vec<String>,
 }
 
-/// Output of [`run_cascade_v06`] and [`run_cascade_v06_with_model`].
+/// Backwards-compatible alias for [`CascadeDiagnostics`].
+pub type V06Diagnostics = CascadeDiagnostics;
+
+/// Output of [`run_cascade`] and [`run_cascade_with_model`].
 #[derive(Clone, Debug, PartialEq)]
-pub struct V06RunOutput {
+pub struct CascadeOutput {
     /// Draws `[C][N][D]` in original target coordinates.
     pub chains: Vec<Vec<Vec<f64>>>,
     /// Optional importance log-weights (`None` for exact MCMC under `IndependentBatch`).
@@ -383,10 +387,13 @@ pub struct V06RunOutput {
     /// Reason for abstention if `abstained == true`.
     pub abstain_reason: Option<String>,
     /// Detailed run diagnostics.
-    pub diagnostics: V06Diagnostics,
+    pub diagnostics: CascadeDiagnostics,
 }
 
-impl V06RunOutput {
+/// Backwards-compatible alias for [`CascadeOutput`].
+pub type V06RunOutput = CascadeOutput;
+
+impl CascadeOutput {
     /// Chains `C`.
     #[must_use]
     pub fn n_chains(&self) -> usize {
@@ -468,7 +475,7 @@ fn select_woodbury_block(mg: &ModelGraph) -> Option<&WoodburyLinearBlock> {
 /// Maximum per-unit block size extracted from [`CoordinateSymmetry`] for `PlateShared` metrics.
 const MAX_SYM_PLATE_BLOCK_DIM: usize = 128;
 
-/// Decode a [`SignedPermutation`](crate::cascade::v06::coordinate_symmetry::SignedPermutation)
+/// Decode a [`SignedPermutation`](crate::cascade::engine::coordinate_symmetry::SignedPermutation)
 /// into `(source, negative)` via its action on `[1, 2, ..., dim]`.
 #[allow(
     clippy::cast_possible_truncation,
@@ -476,7 +483,7 @@ const MAX_SYM_PLATE_BLOCK_DIM: usize = 128;
     clippy::cast_precision_loss
 )]
 pub(crate) fn decode_signed_perm(
-    g: &crate::cascade::v06::coordinate_symmetry::SignedPermutation,
+    g: &crate::cascade::engine::coordinate_symmetry::SignedPermutation,
     dim: usize,
 ) -> Option<(Vec<usize>, Vec<bool>)> {
     let probe: Vec<f64> = (1..=dim).map(|k| k as f64).collect();
@@ -721,7 +728,7 @@ fn lift_collapsed_chains<F>(
     lift_one: F,
     peeled: &StructuralPulledTarget<'_, impl Target + ?Sized>,
     core_chains: &[Vec<Vec<f64>>],
-    cfg: &V06RunConfig,
+    cfg: &CascadeConfig,
     max_lift_evals: u64,
     lift_cost: u64,
 ) -> Result<Vec<Vec<Vec<f64>>>, String>
@@ -816,28 +823,9 @@ where
     Ok(chains)
 }
 
-/// Lift all core draws back into original coordinates using exact conditional Gaussian draws.
-fn lift_schur_chains<T: Target + Sync>(
-    schur: &SchurCollapsedTarget<'_, T>,
-    peeled: &StructuralPulledTarget<'_, impl Target + ?Sized>,
-    core_chains: &[Vec<Vec<f64>>],
-    cfg: &V06RunConfig,
-    max_lift_evals: u64,
-    lift_cost: u64,
-) -> Result<Vec<Vec<Vec<f64>>>, String> {
-    lift_collapsed_chains(
-        "Schur",
-        |u_core, rng| schur.lift_draw(u_core, rng),
-        peeled,
-        core_chains,
-        cfg,
-        max_lift_evals,
-        lift_cost,
-    )
-}
-
-/// Zero-overhead wrapper allowing immutable `&T` to flow through `run_v06_core_mut`.
-struct RefTarget<'a, T: ?Sized>(&'a T);
+/// Zero-overhead wrapper allowing immutable `&T` to flow through `run_cascade_core_mut` and
+/// `run_adaptive_walnuts_mut`.
+pub(super) struct RefTarget<'a, T: ?Sized>(pub(super) &'a T);
 
 impl<T: Target + ?Sized> Target for RefTarget<'_, T> {
     #[inline]
@@ -862,67 +850,6 @@ impl<T: Target + ?Sized> Target for RefTarget<'_, T> {
     }
 }
 
-/// Optional Stage-1 partial non-centering callback for white-box `StructuralPulledTarget`.
-/// Keeps `all_alpha_one` untouched when all empirical contraction exponents remain at `1.0`.
-#[allow(dead_code)]
-fn stage1_partial_recenter<T: Target + Sync>(
-    pulled: &mut StructuralPulledTarget<'_, T>,
-    states: &mut [PooledChainState],
-    budget: &EvalBudget,
-    stop: u64,
-    deadline: Option<Deadline>,
-    parallel: bool,
-) -> bool {
-    if pulled.n_funnel_edges() == 0 {
-        return false;
-    }
-    let (pos, grad) = collect_pooled_histories(states, 1024);
-    if pos.len() < 32 {
-        return false;
-    }
-    let old_alpha = pulled.alpha();
-    let new_alpha = pulled.fit_partial_centering_alpha(&pos, &grad, &old_alpha);
-    let changed = old_alpha
-        .iter()
-        .zip(new_alpha.iter())
-        .any(|(&a, &b)| (a - b).abs() > 0.05);
-    if !changed {
-        return false;
-    }
-    let new_thetas: Vec<Vec<f64>> = states
-        .iter()
-        .map(|st| pulled.remap_alpha(&st.theta, &old_alpha, &new_alpha))
-        .collect();
-    if new_thetas.iter().any(|v| v.iter().any(|x| !x.is_finite())) {
-        return false;
-    }
-    pulled.set_alpha(&new_alpha);
-    let eval_one = |k: usize| -> Option<(f64, Vec<f64>)> {
-        let guard = BudgetedTarget::new(&*pulled, budget, stop, u64::MAX, deadline);
-        let v = &new_thetas[k];
-        let mut g = vec![0.0_f64; v.len()];
-        let lp = guard.log_density_grad(v, &mut g);
-        if lp.is_finite() && g.iter().all(|x| x.is_finite()) {
-            Some((lp, g))
-        } else {
-            None
-        }
-    };
-    let mapped: Option<Vec<_>> = if parallel {
-        par_map(states.len(), eval_one).into_iter().collect()
-    } else {
-        (0..states.len()).map(eval_one).collect()
-    };
-    let Some(mapped) = mapped else {
-        pulled.set_alpha(&old_alpha);
-        return false;
-    };
-    for ((st, v_new), (lp, g)) in states.iter_mut().zip(new_thetas).zip(mapped) {
-        st.set_state_after_reparam(v_new, lp, g);
-    }
-    true
-}
-
 /// Largest R-hat of the functions of the draws that no symmetry changes, zero without draws.
 fn invariant_rhat(symmetry: &CoordinateSymmetry, chains: &[Vec<Vec<f64>>]) -> f64 {
     let invariants = symmetry.invariants();
@@ -939,21 +866,21 @@ fn invariant_rhat(symmetry: &CoordinateSymmetry, chains: &[Vec<Vec<f64>>]) -> f6
 /// Core Layer-1 execution on an already-prepared (possibly peeled / non-centered / Schur-collapsed)
 /// target `work_target`.
 #[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
-fn run_v06_core<T: Target + Sync>(
+fn run_cascade_core<T: Target + Sync>(
     work_target: &T,
-    cfg: &V06RunConfig,
+    cfg: &CascadeConfig,
     budget: &EvalBudget,
     inner_counter: Option<&EvalCounter>,
     clock: Stopwatch,
-    diag: V06Diagnostics,
+    diag: CascadeDiagnostics,
 ) -> (
     Vec<Vec<Vec<f64>>>,
     Option<Vec<f64>>,
     Option<String>,
-    V06Diagnostics,
+    CascadeDiagnostics,
 ) {
     let mut wrapped = RefTarget(work_target);
-    run_v06_core_mut(
+    run_cascade_core_mut(
         &mut wrapped,
         cfg,
         budget,
@@ -970,20 +897,20 @@ fn run_v06_core<T: Target + Sync>(
     clippy::too_many_lines,
     clippy::too_many_arguments
 )]
-fn run_v06_core_mut<T: Target + Sync>(
+fn run_cascade_core_mut<T: Target + Sync>(
     work_target: &mut T,
-    cfg: &V06RunConfig,
+    cfg: &CascadeConfig,
     budget: &EvalBudget,
     inner_counter: Option<&EvalCounter>,
     clock: Stopwatch,
     plate_blocks: Option<&[Vec<usize>]>,
     stage1_recenter: Option<Stage1RecenterFn<T>>,
-    mut diag: V06Diagnostics,
+    mut diag: CascadeDiagnostics,
 ) -> (
     Vec<Vec<Vec<f64>>>,
     Option<Vec<f64>>,
     Option<String>,
-    V06Diagnostics,
+    CascadeDiagnostics,
 ) {
     // For a run that starts over.
     let blank = diag.clone();
@@ -1035,7 +962,7 @@ fn run_v06_core_mut<T: Target + Sync>(
                 !scout.constant_hessian
                     && (scout.basins[0].local_chol.is_some() || scout.basins[0].converged)
             }
-            Some(V06Kernel::FrozenStudentImh) => true,
+            Some(CascadeKernel::FrozenStudentImh) => true,
             Some(_) => false,
         };
     let origin_fixed = scout.basins.first().is_some_and(mode_fixed_at_origin);
@@ -1052,7 +979,7 @@ fn run_v06_core_mut<T: Target + Sync>(
     let mut imh_already_tried = false;
     if try_imh_first {
         imh_already_tried = true;
-        let forced = cfg.force_kernel == Some(V06Kernel::FrozenStudentImh);
+        let forced = cfg.force_kernel == Some(CascadeKernel::FrozenStudentImh);
         if let Some(plan) = try_admit_frozen_student_imh(
             &*work_target,
             scout.basins.as_slice(),
@@ -1160,11 +1087,11 @@ fn run_v06_core_mut<T: Target + Sync>(
                 !scout.constant_hessian
                     && (imh_basins[0].local_chol.is_some() || imh_basins[0].converged)
             }
-            Some(V06Kernel::FrozenStudentImh) => true,
+            Some(CascadeKernel::FrozenStudentImh) => true,
             Some(_) => false,
         };
     if try_imh {
-        let forced = cfg.force_kernel == Some(V06Kernel::FrozenStudentImh);
+        let forced = cfg.force_kernel == Some(CascadeKernel::FrozenStudentImh);
         if let Some(plan) = try_admit_frozen_student_imh(
             &*work_target,
             imh_basins,
@@ -1217,27 +1144,27 @@ fn run_v06_core_mut<T: Target + Sync>(
         warm_stop.saturating_sub(budget.used())
     };
     let mut selected = match cfg.force_kernel {
-        Some(V06Kernel::FrozenStudentImh) if frozen_imh_plan.is_some() => {
-            V06Kernel::FrozenStudentImh
+        Some(CascadeKernel::FrozenStudentImh) if frozen_imh_plan.is_some() => {
+            CascadeKernel::FrozenStudentImh
         }
-        Some(V06Kernel::FrozenStudentImh) => {
+        Some(CascadeKernel::FrozenStudentImh) => {
             if clean_equal_mass_multimodal {
-                V06Kernel::MultiChartBridge
+                CascadeKernel::MultiChartBridge
             } else {
-                V06Kernel::AdaptiveWalnuts
+                CascadeKernel::AdaptiveWalnuts
             }
         }
         Some(k) => k,
-        None if frozen_imh_plan.is_some() => V06Kernel::FrozenStudentImh,
+        None if frozen_imh_plan.is_some() => CascadeKernel::FrozenStudentImh,
         None if !scout_exhausted
             && scout.constant_hessian
             && !scout.multimodal
             && v06_row_exact_hessian_affordable(d as u64, row_warm_left, 1024) == 1 =>
         {
-            V06Kernel::RowMhmc
+            CascadeKernel::RowMhmc
         }
-        None if clean_equal_mass_multimodal => V06Kernel::MultiChartBridge,
-        None => V06Kernel::AdaptiveWalnuts,
+        None if clean_equal_mass_multimodal => CascadeKernel::MultiChartBridge,
+        None => CascadeKernel::AdaptiveWalnuts,
     };
 
     trace::event(cfg.trace.as_ref(), "scout", || {
@@ -1263,7 +1190,7 @@ fn run_v06_core_mut<T: Target + Sync>(
         })
     });
 
-    let imh_out = if selected == V06Kernel::FrozenStudentImh {
+    let imh_out = if selected == CascadeKernel::FrozenStudentImh {
         let plan = frozen_imh_plan.expect("FrozenStudentImh selected only when admitted");
         if let Some(res) = run_frozen_student_imh(
             &*work_target,
@@ -1279,9 +1206,9 @@ fn run_v06_core_mut<T: Target + Sync>(
         } else {
             (warm_stop, warm_deadline) = recompute_warm_window(warm_stop, warm_deadline);
             selected = if clean_equal_mass_multimodal {
-                V06Kernel::MultiChartBridge
+                CascadeKernel::MultiChartBridge
             } else {
-                V06Kernel::AdaptiveWalnuts
+                CascadeKernel::AdaptiveWalnuts
             };
             None
         }
@@ -1292,14 +1219,17 @@ fn run_v06_core_mut<T: Target + Sync>(
     let (mut chains, log_weights, abstain_reason, refuted, mut diag) =
         if let Some((chains, lw, abstain)) = imh_out {
             (chains, lw, abstain, false, diag)
-        } else if matches!(selected, V06Kernel::RowMhmc | V06Kernel::MultiChartBridge) {
+        } else if matches!(
+            selected,
+            CascadeKernel::RowMhmc | CascadeKernel::MultiChartBridge
+        ) {
             let pre_kernel_evals = budget.used();
             let rem_evals = if budget_cap == u64::MAX {
                 0
             } else {
                 let rem = budget.remaining();
                 if rem == 0 {
-                    // Helium #1 P1-3: NEVER forward `0` to v0.5 when capped (v0.5 treats `0` as uncapped!).
+                    // Never forward `0` to `cascade::plan` when capped (`plan` treats `0` as uncapped).
                     diag.kernel = Some(selected);
                     diag.warmup_evals =
                         inner_counter.map_or_else(|| budget.used(), EvalCounter::total);
@@ -1316,7 +1246,7 @@ fn run_v06_core_mut<T: Target + Sync>(
                 rem as usize
             };
             let rem_secs = deadline.map(|dl| dl.remaining().max(0.05));
-            let v05_cfg = CascadeRunConfig {
+            let plan_cfg = PlanRunConfig {
                 max_evals: rem_evals,
                 max_seconds: rem_secs,
                 n_chains: c,
@@ -1327,21 +1257,23 @@ fn run_v06_core_mut<T: Target + Sync>(
                 parallel_chains: cfg.parallel_chains,
                 enable_cgtt: true,
                 force_kernel: Some(match selected {
-                    V06Kernel::RowMhmc => CascadeKernel::RowMhmc,
-                    V06Kernel::MultiChartBridge => CascadeKernel::MultiChartBridge,
-                    V06Kernel::AdaptiveWalnuts | V06Kernel::FrozenStudentImh => unreachable!(),
+                    CascadeKernel::RowMhmc => PlanCascadeKernel::RowMhmc,
+                    CascadeKernel::MultiChartBridge => PlanCascadeKernel::MultiChartBridge,
+                    CascadeKernel::AdaptiveWalnuts | CascadeKernel::FrozenStudentImh => {
+                        unreachable!()
+                    }
                 }),
             };
             // Direct scout.basins -> MultiChartBridge / RowMhmc handoff (bypasses redundant `find_basins()`).
-            let seeded = if selected == V06Kernel::MultiChartBridge {
+            let seeded = if selected == CascadeKernel::MultiChartBridge {
                 charts.as_slice()
-            } else if selected == V06Kernel::RowMhmc && !scout.basins.is_empty() {
+            } else if selected == CascadeKernel::RowMhmc && !scout.basins.is_empty() {
                 &scout.basins[..1]
             } else {
                 &[]
             };
             let (out, _plan) =
-                run_cascade_with_seeded_basins_and_plan(&*work_target, &v05_cfg, seeded);
+                run_cascade_with_seeded_basins_and_plan(&*work_target, &plan_cfg, seeded);
             // The kernel kept its own count; what follows must see what is left.
             budget.add(out.diagnostics.total_evals);
             diag.kernel = Some(selected);
@@ -1403,7 +1335,7 @@ fn run_v06_core_mut<T: Target + Sync>(
     // `FrozenStudentImh` already constructs its proposal over the full unfolded orbit, so skip
     // post-production spreading for it.
     if let Some(symmetry) = symmetry
-        .filter(|_| selected != V06Kernel::FrozenStudentImh && (refuted || !chains.is_empty()))
+        .filter(|_| selected != CascadeKernel::FrozenStudentImh && (refuted || !chains.is_empty()))
     {
         let total = || inner_counter.map_or_else(|| budget.used(), EvalCounter::total);
         let before = total();
@@ -1429,14 +1361,14 @@ fn run_v06_core_mut<T: Target + Sync>(
         if !diag.symmetry_spread {
             // Nothing of the first run may shape the second, not even its seed: it was refuted
             // for what it drew. Its evaluations are counted, as part of the scout's.
-            let cfg = V06RunConfig {
+            let cfg = CascadeConfig {
                 enable_symmetry: false,
                 seed: adaptive_walnuts::mix(cfg.seed, 301, 0),
                 ..cfg.clone()
             };
             let mut diag = blank;
             diag.notes.push(note);
-            return run_v06_core_mut(
+            return run_cascade_core_mut(
                 work_target,
                 &cfg,
                 budget,
@@ -1501,14 +1433,14 @@ struct FrozenImhPlan {
 /// Maximum number of surviving basins individually probed by [`probe_affine_radial_score`].
 const FROZEN_IMH_MAX_PROBED_BASINS: usize = 8;
 /// Maximum normalized far-field gradient residual `||L^T (grad_pi - grad_q)|| / ||L^T grad_q||`
-/// admitted for [`V06Kernel::FrozenStudentImh`].
+/// admitted for [`CascadeKernel::FrozenStudentImh`].
 const FROZEN_IMH_MAX_GRAD_RESIDUAL: f64 = 0.25;
-/// Maximum held-out pilot Pareto `k_hat` admitted for [`V06Kernel::FrozenStudentImh`].
+/// Maximum held-out pilot Pareto `k_hat` admitted for [`CascadeKernel::FrozenStudentImh`].
 const FROZEN_IMH_MAX_PILOT_KHAT: f64 = 0.50;
 /// Maximum held-out pilot max-to-mean weight ratio `max_w / mean_w` admitted for
-/// [`V06Kernel::FrozenStudentImh`].
+/// [`CascadeKernel::FrozenStudentImh`].
 const FROZEN_IMH_MAX_PILOT_W_RATIO: f64 = 5.0;
-/// Held-out pilot size for admitting [`V06Kernel::FrozenStudentImh`].
+/// Held-out pilot size for admitting [`CascadeKernel::FrozenStudentImh`].
 const FROZEN_IMH_PILOT_DRAWS: usize = 96;
 /// Minimum held-out pilot IMH transitions required for admission (`16 - 1`).
 const FROZEN_IMH_MIN_PILOT_TRIALS: u32 = 15;
@@ -1556,7 +1488,7 @@ fn empirical_stationary_imh_accept(lws: &[f64]) -> f64 {
 }
 
 /// Probe elliptical heavy-tail geometry and run a held-out pilot to decide whether to admit
-/// [`V06Kernel::FrozenStudentImh`]. Uses dedicated RNG substreams so non-admitted routes remain
+/// [`CascadeKernel::FrozenStudentImh`]. Uses dedicated RNG substreams so non-admitted routes remain
 /// bit-identical.
 #[allow(
     clippy::too_many_arguments,
@@ -2209,7 +2141,7 @@ struct ImhChainRun {
     init_failed: bool,
 }
 
-/// Production [`V06Kernel::FrozenStudentImh`] sampler: cached IMH transitions (1 `log_density`
+/// Production [`CascadeKernel::FrozenStudentImh`] sampler: cached IMH transitions (1 `log_density`
 /// eval and 0 gradients per step, `thin = 1`) interleaved with a strictly state-independent
 /// fixed-schedule mixture-of-basins symmetric RWMH rescue step every `FROZEN_IMH_RESCUE_STRIDE`
 /// steps. Returns `None` if any chain fails to find a finite initial point so the caller can
@@ -2218,12 +2150,12 @@ struct ImhChainRun {
 fn run_frozen_student_imh<T: Target + Sync>(
     target: &T,
     plan: &FrozenImhPlan,
-    cfg: &V06RunConfig,
+    cfg: &CascadeConfig,
     budget: &EvalBudget,
     inner_counter: Option<&EvalCounter>,
     clock: Stopwatch,
     deadline: Option<Deadline>,
-    diag: &mut V06Diagnostics,
+    diag: &mut CascadeDiagnostics,
 ) -> Option<(Vec<Vec<Vec<f64>>>, Option<Vec<f64>>, Option<String>)> {
     let d = target.dim();
     let c = cfg.n_chains.max(1);
@@ -2431,7 +2363,7 @@ fn run_frozen_student_imh<T: Target + Sync>(
     let total_evals = inner_counter.map_or_else(|| budget.used(), EvalCounter::total);
     let total_secs = clock.elapsed();
 
-    diag.kernel = Some(V06Kernel::FrozenStudentImh);
+    diag.kernel = Some(CascadeKernel::FrozenStudentImh);
     diag.thin = 1;
     diag.step_size = 2.38 / (d as f64).sqrt();
     diag.warmup_evals = warmup_evals_end;
@@ -2494,28 +2426,33 @@ fn run_frozen_student_imh<T: Target + Sync>(
     Some((chains, None, None))
 }
 
-/// Run Cascade v0.6 Layer-1 Black-Box inference on `target` (equivalent to
-/// [`run_cascade_v06_with_model`] with `model_graph = None`).
-pub fn run_cascade_v06<T: Target + Sync>(target: &T, cfg: &V06RunConfig) -> V06RunOutput {
-    run_cascade_v06_with_model(target, None, cfg)
+/// Run Cascade Layer-1 Black-Box inference on `target` (equivalent to
+/// [`run_cascade_with_model`] with `model_graph = None`).
+pub fn run_cascade<T: Target + Sync>(target: &T, cfg: &CascadeConfig) -> CascadeOutput {
+    run_cascade_with_model(target, None, cfg)
 }
 
-/// Run Cascade v0.6 Two-Layer inference on `target` with an optional PPL-agnostic
+/// Backwards-compatible alias for [`run_cascade`].
+pub fn run_cascade_v06<T: Target + Sync>(target: &T, cfg: &CascadeConfig) -> CascadeOutput {
+    run_cascade(target, cfg)
+}
+
+/// Run Cascade Two-Layer inference on `target` with an optional PPL-agnostic
 /// [`ModelGraph`] handle.
 ///
 /// Whenever `model_graph` is `Some`, strictly certified Layer-2 structural passes activate
 /// automatically (Pass 0 affine peeling, Pass 1 structural non-centering, Pass 2 certified
-/// conditional-Gaussian Schur collapse over metered HVPs when enabled, Pass 3 `log_sum_exp`
-/// scouting metadata) while keeping 100% of evaluations metered through `target`. When
-/// `model_graph` is `None`, falls back seamlessly to Layer-1 black-box `Adaptive-WALNUTS`.
+/// conditional-Gaussian Schur / Woodbury / uncollapsed-GP collapse when enabled, Pass 3
+/// `log_sum_exp` scouting metadata) while keeping 100% of evaluations metered through `target`.
+/// When `model_graph` is `None`, falls back seamlessly to Layer-1 black-box `Adaptive-WALNUTS`.
 ///
 /// A fully lifted model is sampled on its compiled density
-/// ([`V06RunConfig::enable_compiled_density`]); `target` then only certifies and audits it.
-pub fn run_cascade_v06_with_model<T: Target + Sync>(
+/// ([`CascadeConfig::enable_compiled_density`]); `target` then only certifies and audits it.
+pub fn run_cascade_with_model<T: Target + Sync>(
     target: &T,
     model_graph: Option<&ModelGraph>,
-    cfg: &V06RunConfig,
-) -> V06RunOutput {
+    cfg: &CascadeConfig,
+) -> CascadeOutput {
     let clock = Stopwatch::start();
     let target: &dyn Target = target;
     let cap = if cfg.max_evals == 0 {
@@ -2530,13 +2467,13 @@ pub fn run_cascade_v06_with_model<T: Target + Sync>(
         .filter(|mg| cfg.enable_compiled_density && affordable && mg.dim == target.dim());
 
     // The configuration for a run after `spent` evaluations; `None` if nothing is left.
-    let remaining_cfg = |spent: u64| -> Option<V06RunConfig> {
+    let remaining_cfg = |spent: u64| -> Option<CascadeConfig> {
         let max_evals = match (cfg.max_evals, v06_remaining_evals(cap, spent)) {
             (0, _) => 0,
             (_, 0) => return None,
             (_, left) => usize::try_from(left).unwrap_or(usize::MAX),
         };
-        Some(V06RunConfig {
+        Some(CascadeConfig {
             max_evals,
             ..cfg.clone()
         })
@@ -2712,29 +2649,97 @@ pub fn run_cascade_v06_with_model<T: Target + Sync>(
     out
 }
 
+/// Backwards-compatible alias for [`run_cascade_with_model`].
+pub fn run_cascade_v06_with_model<T: Target + Sync>(
+    target: &T,
+    model_graph: Option<&ModelGraph>,
+    cfg: &CascadeConfig,
+) -> CascadeOutput {
+    run_cascade_with_model(target, model_graph, cfg)
+}
+
+/// Bind a Layer-2 collapse certificate to its coordinate frame: if the certificate (or
+/// [`ModelGraph`]) requires affine peeling and peeling was disabled or rejected at runtime,
+/// invalidate the post-peel certificate.
+fn collapsed_cert_valid(
+    peeled: &StructuralPulledTarget<'_, impl Target + ?Sized>,
+    mg: &ModelGraph,
+    block_requires_affine_peel: bool,
+) -> bool {
+    peeled.has_affine_peel()
+        || !(block_requires_affine_peel || mg.requires_affine_peel || mg.affine_peel.is_some())
+}
+
+/// Core evaluation cap for a Layer-2 collapsed sampler after reserving setup probes, draw
+/// lifting, and (under [`OutputContract::IntegralEstimate`]) integral-estimation evaluations.
+fn collapsed_core_cap(
+    cfg: &CascadeConfig,
+    probe_evals_used: u64,
+    lift_reserve: u64,
+    evals_per_core: u64,
+) -> u64 {
+    if cfg.max_evals == 0 {
+        u64::MAX
+    } else {
+        let avail = (cfg.max_evals as u64)
+            .saturating_sub(probe_evals_used)
+            .saturating_sub(lift_reserve);
+        let ie_reserve = if cfg.output_contract == OutputContract::IntegralEstimate {
+            (avail / 5).min(4_096)
+        } else {
+            0
+        };
+        avail.saturating_sub(ie_reserve) / evals_per_core.max(1)
+    }
+}
+
+/// Format an `IntegralEstimate` diagnostic note with an optional coordinate-frame tag.
+fn format_integral_estimate_note(tag: Option<&str>, summary: &IntegralEstimateSummary) -> String {
+    match tag {
+        Some(t) => format!(
+            "IntegralEstimate ({t}) RQMC+antithetic: logZ={:.3}±{:.3} abs={} kish={:.1} khat={:.3} alpha={:.3}",
+            summary.log_z_hat,
+            summary.log_z_mcse,
+            summary.is_absolute_evidence,
+            summary.kish_ess,
+            summary.psis_khat,
+            summary.defensive_alpha
+        ),
+        None => format!(
+            "IntegralEstimate RQMC+antithetic: logZ={:.3}±{:.3} abs={} kish={:.1} khat={:.3} alpha={:.3}",
+            summary.log_z_hat,
+            summary.log_z_mcse,
+            summary.is_absolute_evidence,
+            summary.kish_ess,
+            summary.psis_khat,
+            summary.defensive_alpha
+        ),
+    }
+}
+
 /// Run every layer on `target`, timed from `clock`.
 #[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
 fn run_on_target<T: Target + Sync>(
     target: &T,
     model_graph: Option<&ModelGraph>,
-    cfg: &V06RunConfig,
+    cfg: &CascadeConfig,
     clock: Stopwatch,
     peel_already_applied: bool,
-) -> V06RunOutput {
+) -> CascadeOutput {
     let d = target.dim();
     let n = cfg.draws_per_chain.max(2);
 
-    let mut diag = V06Diagnostics {
+    let mut diag = CascadeDiagnostics {
         cascade_version: "0.8.0".to_owned(),
         output_contract: cfg.output_contract,
         dim: d,
         max_evals: cfg.max_evals as u64,
         requested_draws_per_chain: n,
-        ..V06Diagnostics::default()
+        ..CascadeDiagnostics::default()
     };
 
     if d == 0 {
-        return V06RunOutput {
+        return CascadeOutput {
             chains: Vec::new(),
             log_weights: None,
             integral_estimate: None,
@@ -2771,19 +2776,10 @@ fn run_on_target<T: Target + Sync>(
             false,
             peel_already_applied,
         );
-        let schur_cert_valid = |block: &CertifiedSchurBlock| -> bool {
-            // Astra P0.2: bind certificate to its coordinate frame. If the certificate
-            // requires affine peeling (or the ModelGraph carried one) and peeling was
-            // disabled or rejected at runtime, invalidate the post-peel certificate.
-            peeled_for_schur.has_affine_peel()
-                || !(block.requires_affine_peel
-                    || mg.requires_affine_peel
-                    || mg.affine_peel.is_some())
-        };
         if cfg.enable_whitebox_schur
             && let Some(block) = select_schur_block(mg, cfg.max_schur_hvp_colors)
         {
-            if !schur_cert_valid(block) {
+            if !collapsed_cert_valid(&peeled_for_schur, mg, block.requires_affine_peel) {
                 diag.notes.push(
                     "Layer-2 Schur certificate invalidated: requires_affine_peel but affine peel is disabled/unavailable"
                         .to_owned(),
@@ -2877,20 +2873,8 @@ fn run_on_target<T: Target + Sync>(
                     let lift_reserve = (cfg.n_chains.max(1) as u64)
                         .saturating_mul(n as u64)
                         .saturating_mul(lift_cost);
-                    let schur_cap = if cfg.max_evals == 0 {
-                        u64::MAX
-                    } else {
-                        let avail = (cfg.max_evals as u64)
-                            .saturating_sub(probe_evals_used)
-                            .saturating_sub(lift_reserve);
-                        let ie_reserve = if cfg.output_contract == OutputContract::IntegralEstimate
-                        {
-                            (avail / 5).min(4_096)
-                        } else {
-                            0
-                        };
-                        avail.saturating_sub(ie_reserve) / evals_per_core
-                    };
+                    let schur_cap =
+                        collapsed_core_cap(cfg, probe_evals_used, lift_reserve, evals_per_core);
                     if schur_cap >= 1 {
                         let schur_budget = EvalBudget::new(schur_cap);
                         let mut schur_diag = diag.clone();
@@ -2910,7 +2894,7 @@ fn run_on_target<T: Target + Sync>(
 
                         let pre_schur_faults = inner_counter.n_faults();
                         let (core_chains, log_weights, abstain_reason, mut schur_diag) =
-                            run_v06_core(
+                            run_cascade_core(
                                 &schur,
                                 cfg,
                                 &schur_budget,
@@ -2938,8 +2922,9 @@ fn run_on_target<T: Target + Sync>(
                                 } else {
                                     (cfg.max_evals as u64).saturating_sub(inner_counter.total())
                                 };
-                                match lift_schur_chains(
-                                    &schur,
+                                match lift_collapsed_chains(
+                                    "Schur",
+                                    |u_core, rng| schur.lift_draw(u_core, rng),
                                     &peeled_for_schur,
                                     &core_chains,
                                     cfg,
@@ -2964,8 +2949,11 @@ fn run_on_target<T: Target + Sync>(
                                 } else {
                                     (cfg.max_evals as u64).saturating_sub(inner_counter.total())
                                 };
-                                maybe_run_schur_integral_estimate(
+                                maybe_run_collapsed_integral_estimate(
                                     &schur,
+                                    "schur",
+                                    &schur.spec().elim_coords,
+                                    |u_core| schur.conditional_full_moments(u_core),
                                     &peeled_for_schur,
                                     &core_chains,
                                     cfg,
@@ -2973,6 +2961,7 @@ fn run_on_target<T: Target + Sync>(
                                     evals_per_core.saturating_add(lift_cost),
                                     &mut schur_diag,
                                 )
+                                .0
                             };
                             // Also guard against silent zero-weighting if a secant/recovery,
                             // stationarity, or Counted oracle fault occurred during lifting or
@@ -2996,15 +2985,9 @@ fn run_on_target<T: Target + Sync>(
                                 integral_estimate = None;
                                 abstained = true;
                             } else if let Some(ref summary) = integral_estimate {
-                                schur_diag.notes.push(format!(
-                                    "IntegralEstimate (Schur orig-coord {}D) RQMC+antithetic: logZ={:.3}±{:.3} abs={} kish={:.1} khat={:.3} alpha={:.3}",
-                                    d,
-                                    summary.log_z_hat,
-                                    summary.log_z_mcse,
-                                    summary.is_absolute_evidence,
-                                    summary.kish_ess,
-                                    summary.psis_khat,
-                                    summary.defensive_alpha
+                                schur_diag.notes.push(format_integral_estimate_note(
+                                    Some(&format!("Schur orig-coord {d}D")),
+                                    summary,
                                 ));
                             }
                             let true_total_evals = inner_counter.total();
@@ -3017,7 +3000,7 @@ fn run_on_target<T: Target + Sync>(
                                 (schur_diag.total_seconds - schur_diag.warmup_seconds).max(0.0);
                             schur_diag.n_chains = chains.len();
                             schur_diag.draws_per_chain = chains.first().map_or(0, Vec::len);
-                            return V06RunOutput {
+                            return CascadeOutput {
                                 chains,
                                 log_weights: if abstained { None } else { log_weights },
                                 integral_estimate,
@@ -3041,11 +3024,7 @@ fn run_on_target<T: Target + Sync>(
         if cfg.enable_whitebox_schur
             && let Some(wb) = select_woodbury_block(mg)
         {
-            let wb_cert_valid = peeled_for_schur.has_affine_peel()
-                || !(wb.requires_affine_peel
-                    || mg.requires_affine_peel
-                    || mg.affine_peel.is_some());
-            if !wb_cert_valid {
+            if !collapsed_cert_valid(&peeled_for_schur, mg, wb.requires_affine_peel) {
                 diag.notes.push(
                     "Layer-2 Woodbury certificate invalidated: requires_affine_peel but affine peel is disabled/unavailable"
                         .to_owned(),
@@ -3084,20 +3063,12 @@ fn run_on_target<T: Target + Sync>(
                         } else {
                             let evals_per_core: u64 = 2;
                             let probe_evals_used = inner_counter.total();
-                            let wb_cap = if cfg.max_evals == 0 {
-                                u64::MAX
-                            } else {
-                                let avail = (cfg.max_evals as u64)
-                                    .saturating_sub(probe_evals_used)
-                                    .saturating_sub(lift_reserve);
-                                let ie_reserve =
-                                    if cfg.output_contract == OutputContract::IntegralEstimate {
-                                        (avail / 5).min(4_096)
-                                    } else {
-                                        0
-                                    };
-                                avail.saturating_sub(ie_reserve) / evals_per_core
-                            };
+                            let wb_cap = collapsed_core_cap(
+                                cfg,
+                                probe_evals_used,
+                                lift_reserve,
+                                evals_per_core,
+                            );
                             if wb_cap >= 1 {
                                 let wb_budget = EvalBudget::new(wb_cap);
                                 let mut wb_diag = diag.clone();
@@ -3115,7 +3086,7 @@ fn run_on_target<T: Target + Sync>(
 
                                 let pre_wb_faults = inner_counter.n_faults();
                                 let (core_chains, log_weights, abstain_reason, mut wb_diag) =
-                                    run_v06_core(
+                                    run_cascade_core(
                                         &wb_target,
                                         cfg,
                                         &wb_budget,
@@ -3173,8 +3144,11 @@ fn run_on_target<T: Target + Sync>(
                                             (cfg.max_evals as u64)
                                                 .saturating_sub(inner_counter.total())
                                         };
-                                        maybe_run_woodbury_integral_estimate(
+                                        maybe_run_collapsed_integral_estimate(
                                             &wb_target,
+                                            "woodbury",
+                                            &wb_target.spec().elim_coords,
+                                            |u_core| wb_target.conditional_full_moments(u_core),
                                             &peeled_for_schur,
                                             &core_chains,
                                             cfg,
@@ -3182,6 +3156,7 @@ fn run_on_target<T: Target + Sync>(
                                             evals_per_core.saturating_add(lift_cost),
                                             &mut wb_diag,
                                         )
+                                        .0
                                     };
                                     let post_faults =
                                         inner_counter.n_faults().saturating_sub(pre_wb_faults);
@@ -3202,15 +3177,9 @@ fn run_on_target<T: Target + Sync>(
                                         integral_estimate = None;
                                         abstained = true;
                                     } else if let Some(ref summary) = integral_estimate {
-                                        wb_diag.notes.push(format!(
-                                            "IntegralEstimate (Woodbury orig-coord {}D) RQMC+antithetic: logZ={:.3}±{:.3} abs={} kish={:.1} khat={:.3} alpha={:.3}",
-                                            d,
-                                            summary.log_z_hat,
-                                            summary.log_z_mcse,
-                                            summary.is_absolute_evidence,
-                                            summary.kish_ess,
-                                            summary.psis_khat,
-                                            summary.defensive_alpha
+                                        wb_diag.notes.push(format_integral_estimate_note(
+                                            Some(&format!("Woodbury orig-coord {d}D")),
+                                            summary,
                                         ));
                                     }
                                     let true_total_evals = inner_counter.total();
@@ -3224,7 +3193,7 @@ fn run_on_target<T: Target + Sync>(
                                         (wb_diag.total_seconds - wb_diag.warmup_seconds).max(0.0);
                                     wb_diag.n_chains = chains.len();
                                     wb_diag.draws_per_chain = chains.first().map_or(0, Vec::len);
-                                    return V06RunOutput {
+                                    return CascadeOutput {
                                         chains,
                                         log_weights: if abstained { None } else { log_weights },
                                         integral_estimate,
@@ -3251,11 +3220,7 @@ fn run_on_target<T: Target + Sync>(
         if cfg.enable_whitebox_schur
             && let Some(gp_spec) = mg.uncollapsed_gp.as_ref()
         {
-            let gp_cert_valid = peeled_for_schur.has_affine_peel()
-                || !(gp_spec.requires_affine_peel
-                    || mg.requires_affine_peel
-                    || mg.affine_peel.is_some());
-            if !gp_cert_valid {
+            if !collapsed_cert_valid(&peeled_for_schur, mg, gp_spec.requires_affine_peel) {
                 diag.notes.push(
                     "Layer-2 Uncollapsed-GP certificate invalidated: requires_affine_peel but affine peel is disabled/unavailable"
                         .to_owned(),
@@ -3293,20 +3258,7 @@ fn run_on_target<T: Target + Sync>(
                             );
                         } else {
                             let probe_evals_used = inner_counter.total();
-                            let gp_cap = if cfg.max_evals == 0 {
-                                u64::MAX
-                            } else {
-                                let avail = (cfg.max_evals as u64)
-                                    .saturating_sub(probe_evals_used)
-                                    .saturating_sub(lift_reserve);
-                                let ie_reserve =
-                                    if cfg.output_contract == OutputContract::IntegralEstimate {
-                                        (avail / 5).min(4_096)
-                                    } else {
-                                        0
-                                    };
-                                avail.saturating_sub(ie_reserve)
-                            };
+                            let gp_cap = collapsed_core_cap(cfg, probe_evals_used, lift_reserve, 1);
                             if gp_cap >= 1 {
                                 let gp_budget = EvalBudget::new(gp_cap);
                                 let mut gp_diag = diag.clone();
@@ -3322,7 +3274,9 @@ fn run_on_target<T: Target + Sync>(
                                 ));
 
                                 let (core_chains, log_weights, abstain_reason, mut gp_diag) =
-                                    run_v06_core(&gp_target, cfg, &gp_budget, None, clock, gp_diag);
+                                    run_cascade_core(
+                                        &gp_target, cfg, &gp_budget, None, clock, gp_diag,
+                                    );
                                 let marginal_evals = gp_budget.used();
                                 if gp_target.recovery_failures() > 0 {
                                     diag.notes.push(format!(
@@ -3379,27 +3333,25 @@ fn run_on_target<T: Target + Sync>(
                                                 .saturating_sub(marginal_evals)
                                                 .saturating_sub(lift_evals_used)
                                         };
-                                        let (ie, used) = maybe_run_gp_integral_estimate(
+                                        let (ie, used) = maybe_run_collapsed_integral_estimate(
                                             &gp_target,
+                                            "uncollapsed-GP",
+                                            &gp_target.spec().elim_coords,
+                                            |u_core| gp_target.conditional_full_moments(u_core),
                                             &peeled_for_schur,
                                             &core_chains,
                                             cfg,
                                             ie_rem,
+                                            1,
                                             &mut gp_diag,
                                         );
                                         ie_evals_used = used;
                                         ie
                                     };
                                     if let Some(ref summary) = integral_estimate {
-                                        gp_diag.notes.push(format!(
-                                            "IntegralEstimate (Uncollapsed-GP orig-coord {}D) RQMC+antithetic: logZ={:.3}±{:.3} abs={} kish={:.1} khat={:.3} alpha={:.3}",
-                                            d,
-                                            summary.log_z_hat,
-                                            summary.log_z_mcse,
-                                            summary.is_absolute_evidence,
-                                            summary.kish_ess,
-                                            summary.psis_khat,
-                                            summary.defensive_alpha
+                                        gp_diag.notes.push(format_integral_estimate_note(
+                                            Some(&format!("Uncollapsed-GP orig-coord {d}D")),
+                                            summary,
                                         ));
                                     }
                                     let true_total_evals = probe_evals_used
@@ -3418,7 +3370,7 @@ fn run_on_target<T: Target + Sync>(
                                         (gp_diag.total_seconds - gp_diag.warmup_seconds).max(0.0);
                                     gp_diag.n_chains = chains.len();
                                     gp_diag.draws_per_chain = chains.first().map_or(0, Vec::len);
-                                    return V06RunOutput {
+                                    return CascadeOutput {
                                         chains,
                                         log_weights: if abstained { None } else { log_weights },
                                         integral_estimate,
@@ -3476,7 +3428,7 @@ fn run_on_target<T: Target + Sync>(
                 } else {
                     None
                 };
-            let (v_chains, log_weights, abstain_reason, mut diag) = run_v06_core_mut(
+            let (v_chains, log_weights, abstain_reason, mut diag) = run_cascade_core_mut(
                 &mut pulled,
                 cfg,
                 &budget,
@@ -3503,7 +3455,7 @@ fn run_on_target<T: Target + Sync>(
                 maybe_run_mapped_integral_estimate(&pulled, &v_chains, cfg, ie_rem, &mut diag);
             let chains = pulled.push_forward_chains(v_chains);
             let abstained = abstain_reason.is_some() || chains.is_empty();
-            return V06RunOutput {
+            return CascadeOutput {
                 chains,
                 log_weights,
                 integral_estimate,
@@ -3518,7 +3470,7 @@ fn run_on_target<T: Target + Sync>(
         );
         if uniform_plates.is_some() {
             let mut wrapped = RefTarget(target);
-            let (chains, log_weights, abstain_reason, mut diag) = run_v06_core_mut(
+            let (chains, log_weights, abstain_reason, mut diag) = run_cascade_core_mut(
                 &mut wrapped,
                 cfg,
                 &budget,
@@ -3536,7 +3488,7 @@ fn run_on_target<T: Target + Sync>(
             let integral_estimate =
                 maybe_run_integral_estimate(target, &chains, cfg, ie_rem, &mut diag);
             let abstained = abstain_reason.is_some() || chains.is_empty();
-            return V06RunOutput {
+            return CascadeOutput {
                 chains,
                 log_weights,
                 integral_estimate,
@@ -3549,7 +3501,7 @@ fn run_on_target<T: Target + Sync>(
 
     // Layer-1 Black-Box fallback (no ModelGraph or no certified white-box passes).
     let (chains, log_weights, abstain_reason, mut diag) =
-        run_v06_core(target, cfg, &budget, None, clock, diag);
+        run_cascade_core(target, cfg, &budget, None, clock, diag);
     let ie_rem = if cfg.max_evals == 0 {
         4_096
     } else {
@@ -3557,7 +3509,7 @@ fn run_on_target<T: Target + Sync>(
     };
     let integral_estimate = maybe_run_integral_estimate(target, &chains, cfg, ie_rem, &mut diag);
     let abstained = abstain_reason.is_some() || chains.is_empty();
-    V06RunOutput {
+    CascadeOutput {
         chains,
         log_weights,
         integral_estimate,
@@ -3573,9 +3525,9 @@ fn run_on_target<T: Target + Sync>(
 fn maybe_run_integral_estimate<T: Target + Sync>(
     target: &T,
     chains: &[Vec<Vec<f64>>],
-    cfg: &V06RunConfig,
+    cfg: &CascadeConfig,
     rem_budget: u64,
-    diag: &mut V06Diagnostics,
+    diag: &mut CascadeDiagnostics,
 ) -> Option<IntegralEstimateSummary> {
     if v06_output_contract_allows_rqmc(output_contract_tag(cfg.output_contract)) != 1 {
         return None;
@@ -3601,15 +3553,8 @@ fn maybe_run_integral_estimate<T: Target + Sync>(
     diag.total_evals = diag.total_evals.saturating_add(counter.total());
     match result {
         Ok(summary) => {
-            diag.notes.push(format!(
-                "IntegralEstimate RQMC+antithetic: logZ={:.3}±{:.3} abs={} kish={:.1} khat={:.3} alpha={:.3}",
-                summary.log_z_hat,
-                summary.log_z_mcse,
-                summary.is_absolute_evidence,
-                summary.kish_ess,
-                summary.psis_khat,
-                summary.defensive_alpha
-            ));
+            diag.notes
+                .push(format_integral_estimate_note(None, &summary));
             Some(summary)
         }
         Err(err) => {
@@ -3624,9 +3569,9 @@ fn maybe_run_integral_estimate<T: Target + Sync>(
 fn maybe_run_mapped_integral_estimate<T: Target + Sync>(
     pulled: &StructuralPulledTarget<'_, T>,
     v_chains: &[Vec<Vec<f64>>],
-    cfg: &V06RunConfig,
+    cfg: &CascadeConfig,
     rem_budget: u64,
-    diag: &mut V06Diagnostics,
+    diag: &mut CascadeDiagnostics,
 ) -> Option<IntegralEstimateSummary> {
     if v06_output_contract_allows_rqmc(output_contract_tag(cfg.output_contract)) != 1 {
         return None;
@@ -3664,15 +3609,8 @@ fn maybe_run_mapped_integral_estimate<T: Target + Sync>(
     diag.total_evals = diag.total_evals.saturating_add(counter.total());
     match result {
         Ok(summary) => {
-            diag.notes.push(format!(
-                "IntegralEstimate (orig-coord) RQMC+antithetic: logZ={:.3}±{:.3} abs={} kish={:.1} khat={:.3} alpha={:.3}",
-                summary.log_z_hat,
-                summary.log_z_mcse,
-                summary.is_absolute_evidence,
-                summary.kish_ess,
-                summary.psis_khat,
-                summary.defensive_alpha
-            ));
+            diag.notes
+                .push(format_integral_estimate_note(Some("orig-coord"), &summary));
             Some(summary)
         }
         Err(err) => {
@@ -3682,99 +3620,71 @@ fn maybe_run_mapped_integral_estimate<T: Target + Sync>(
     }
 }
 
-/// Run `IntegralEstimate` under Woodbury collapse using exact Rao-Blackwellized conditional
-/// moments `E[z | u_core]` and `E[z_j^2 | u_core]` in full original `D`-dimensional coordinates.
-fn maybe_run_woodbury_integral_estimate<T: Target + Sync>(
-    wb: &WoodburyCollapsedTarget<'_, T>,
+/// Push Rao-Blackwellized conditional moments `(E[u | u_core], Cov(u_elim | u_core))` back through
+/// an optional leading affine peel into original `z`-coordinates `(E[z | u_core], E[z_j^2 | u_core])`.
+fn push_forward_conditional_moments(
+    mean_u: Vec<f64>,
+    cov_elim: &[f64],
+    elim_coords: &[usize],
     peeled: &StructuralPulledTarget<'_, impl Target + ?Sized>,
-    core_chains: &[Vec<Vec<f64>>],
-    cfg: &V06RunConfig,
-    rem_inner_budget: u64,
-    inner_per_eval: u64,
-    diag: &mut V06Diagnostics,
-) -> Option<IntegralEstimateSummary> {
-    if v06_output_contract_allows_rqmc(output_contract_tag(cfg.output_contract)) != 1 {
-        return None;
-    }
-    let pilot: Vec<Vec<f64>> = core_chains.iter().flatten().cloned().collect();
-    if pilot.len() < 8 {
-        return None;
-    }
-    let ie_budget = if cfg.max_evals == 0 {
-        4_096
-    } else {
-        (rem_inner_budget / inner_per_eval.max(1)).min(4_096)
-    };
-    if ie_budget < 32 {
-        diag.notes
-            .push("IntegralEstimate skipped: insufficient remaining budget".to_owned());
-        return None;
-    }
-    let spec = wb.spec();
-    let d = spec.total_dim;
-    let b = spec.elim_dim();
-    match run_integral_estimate_mapped(
-        wb,
-        &pilot,
-        cfg.output_contract,
-        cfg.seed,
-        ie_budget,
-        d,
-        |u_core| {
-            let (mean_u, cov_w) = wb.conditional_full_moments(u_core).ok_or_else(|| {
-                VNextError::Numerical("woodbury conditional moments failed".into())
-            })?;
-            if let Some(peel) = peeled.affine_peel() {
-                let mut mean_z = vec![0.0_f64; d];
-                let mut m2_z = vec![0.0_f64; d];
-                for r in 0..d {
-                    let row_off = r * d;
-                    let mut m = 0.0_f64;
-                    for col in 0..d {
-                        m += peel.matrix_a_inv[row_off + col] * (mean_u[col] - peel.shift_b[col]);
-                    }
-                    let mut var_r = 0.0_f64;
-                    for i in 0..b {
-                        let ai = peel.matrix_a_inv[row_off + spec.elim_coords[i]];
-                        if ai == 0.0 {
-                            continue;
-                        }
-                        for j in 0..b {
-                            let aj = peel.matrix_a_inv[row_off + spec.elim_coords[j]];
-                            var_r += ai * cov_w[i * b + j] * aj;
-                        }
-                    }
-                    mean_z[r] = m;
-                    m2_z[r] = m * m + var_r;
-                }
-                Ok((mean_z, m2_z))
-            } else {
-                let mut m2_u: Vec<f64> = mean_u.iter().map(|m| m * m).collect();
-                for i in 0..b {
-                    m2_u[spec.elim_coords[i]] += cov_w[i * b + i];
-                }
-                Ok((mean_u, m2_u))
+) -> (Vec<f64>, Vec<f64>) {
+    let d = mean_u.len();
+    let b = elim_coords.len();
+    if let Some(peel) = peeled.affine_peel() {
+        let mut mean_z = vec![0.0_f64; d];
+        let mut m2_z = vec![0.0_f64; d];
+        for r in 0..d {
+            let row_off = r * d;
+            let mut m = 0.0_f64;
+            for col in 0..d {
+                m += peel.matrix_a_inv[row_off + col] * (mean_u[col] - peel.shift_b[col]);
             }
-        },
-    ) {
-        Ok(summary) => Some(summary),
-        Err(err) => {
-            diag.notes.push(format!("IntegralEstimate skipped: {err}"));
-            None
+            let mut var_r = 0.0_f64;
+            for i in 0..b {
+                let ai = peel.matrix_a_inv[row_off + elim_coords[i]];
+                if ai == 0.0 {
+                    continue;
+                }
+                for j in 0..b {
+                    let aj = peel.matrix_a_inv[row_off + elim_coords[j]];
+                    var_r += ai * cov_elim[i * b + j] * aj;
+                }
+            }
+            mean_z[r] = m;
+            m2_z[r] = m * m + var_r;
         }
+        (mean_z, m2_z)
+    } else {
+        let mut m2_u: Vec<f64> = mean_u.iter().map(|m| m * m).collect();
+        for i in 0..b {
+            m2_u[elim_coords[i]] += cov_elim[i * b + i];
+        }
+        (mean_u, m2_u)
     }
 }
 
-/// Run `IntegralEstimate` under uncollapsed-GP collapse using exact Rao-Blackwellized conditional
-/// moments `E[z | u_core]` and `E[z_j^2 | u_core]` in full original `D`-dimensional coordinates.
-fn maybe_run_gp_integral_estimate<T: Target + Sync>(
-    gp: &GpCollapsedTarget<'_, T>,
+/// Run `IntegralEstimate` under any Layer-2 conditional-Gaussian collapse (Schur, Woodbury, or
+/// uncollapsed-GP) using exact Rao-Blackwellized conditional moments `E[z | u_core]` and
+/// `E[z_j^2 | u_core]` in full original `D`-dimensional coordinates.
+///
+/// Returns `(summary, core_evals_used)`.
+#[allow(clippy::too_many_arguments)]
+fn maybe_run_collapsed_integral_estimate<T, F>(
+    collapsed: &T,
+    label: &str,
+    elim_coords: &[usize],
+    conditional_moments: F,
     peeled: &StructuralPulledTarget<'_, impl Target + ?Sized>,
     core_chains: &[Vec<Vec<f64>>],
-    cfg: &V06RunConfig,
+    cfg: &CascadeConfig,
     rem_budget: u64,
-    diag: &mut V06Diagnostics,
-) -> (Option<IntegralEstimateSummary>, u64) {
+    inner_per_eval: u64,
+    diag: &mut CascadeDiagnostics,
+) -> (Option<IntegralEstimateSummary>, u64)
+where
+    T: Target + Sync,
+    F: Fn(&[f64]) -> Option<(Vec<f64>, Vec<f64>)> + Sync,
+{
     if v06_output_contract_allows_rqmc(output_contract_tag(cfg.output_contract)) != 1 {
         return (None, 0);
     }
@@ -3785,18 +3695,16 @@ fn maybe_run_gp_integral_estimate<T: Target + Sync>(
     let ie_budget = if cfg.max_evals == 0 {
         4_096
     } else {
-        rem_budget.min(4_096)
+        (rem_budget / inner_per_eval.max(1)).min(4_096)
     };
     if ie_budget < 32 {
         diag.notes
             .push("IntegralEstimate skipped: insufficient remaining budget".to_owned());
         return (None, 0);
     }
-    let spec = gp.spec();
     let d = peeled.dim();
-    let n = spec.n_obs;
     let counter = EvalCounter::new();
-    let counted = Counted::new(gp, &counter);
+    let counted = Counted::new(collapsed, &counter);
     let res = run_integral_estimate_mapped(
         &counted,
         &pilot,
@@ -3805,40 +3713,15 @@ fn maybe_run_gp_integral_estimate<T: Target + Sync>(
         ie_budget,
         d,
         |u_core| {
-            let (mean_u, cov_z) = gp.conditional_full_moments(u_core).ok_or_else(|| {
-                VNextError::Numerical("uncollapsed-GP conditional moments failed".into())
+            let (mean_u, cov_elim) = conditional_moments(u_core).ok_or_else(|| {
+                VNextError::Numerical(format!("{label} conditional moments failed"))
             })?;
-            if let Some(peel) = peeled.affine_peel() {
-                let mut mean_z = vec![0.0_f64; d];
-                let mut m2_z = vec![0.0_f64; d];
-                for r in 0..d {
-                    let row_off = r * d;
-                    let mut m = 0.0_f64;
-                    for col in 0..d {
-                        m += peel.matrix_a_inv[row_off + col] * (mean_u[col] - peel.shift_b[col]);
-                    }
-                    let mut var_r = 0.0_f64;
-                    for i in 0..n {
-                        let ai = peel.matrix_a_inv[row_off + spec.elim_coords[i]];
-                        if ai == 0.0 {
-                            continue;
-                        }
-                        for j in 0..n {
-                            let aj = peel.matrix_a_inv[row_off + spec.elim_coords[j]];
-                            var_r += ai * cov_z[i * n + j] * aj;
-                        }
-                    }
-                    mean_z[r] = m;
-                    m2_z[r] = m * m + var_r;
-                }
-                Ok((mean_z, m2_z))
-            } else {
-                let mut m2_u: Vec<f64> = mean_u.iter().map(|m| m * m).collect();
-                for i in 0..n {
-                    m2_u[spec.elim_coords[i]] += cov_z[i * n + i];
-                }
-                Ok((mean_u, m2_u))
-            }
+            Ok(push_forward_conditional_moments(
+                mean_u,
+                &cov_elim,
+                elim_coords,
+                peeled,
+            ))
         },
     );
     let used = counter.total();
@@ -3847,89 +3730,6 @@ fn maybe_run_gp_integral_estimate<T: Target + Sync>(
         Err(err) => {
             diag.notes.push(format!("IntegralEstimate skipped: {err}"));
             (None, used)
-        }
-    }
-}
-
-/// Run `IntegralEstimate` under Schur collapse using exact Rao-Blackwellized conditional
-/// moments `E[z | u_core]` and `E[z_j^2 | u_core]` in full original `D`-dimensional coordinates.
-fn maybe_run_schur_integral_estimate<T: Target + Sync>(
-    schur: &SchurCollapsedTarget<'_, T>,
-    peeled: &StructuralPulledTarget<'_, impl Target + ?Sized>,
-    core_chains: &[Vec<Vec<f64>>],
-    cfg: &V06RunConfig,
-    rem_inner_budget: u64,
-    inner_per_eval: u64,
-    diag: &mut V06Diagnostics,
-) -> Option<IntegralEstimateSummary> {
-    if v06_output_contract_allows_rqmc(output_contract_tag(cfg.output_contract)) != 1 {
-        return None;
-    }
-    let pilot: Vec<Vec<f64>> = core_chains.iter().flatten().cloned().collect();
-    if pilot.len() < 8 {
-        return None;
-    }
-    let ie_budget = if cfg.max_evals == 0 {
-        4_096
-    } else {
-        (rem_inner_budget / inner_per_eval.max(1)).min(4_096)
-    };
-    if ie_budget < 32 {
-        diag.notes
-            .push("IntegralEstimate skipped: insufficient remaining budget".to_owned());
-        return None;
-    }
-    let spec = schur.spec();
-    let d = spec.total_dim;
-    let b = spec.elim_dim();
-    match run_integral_estimate_mapped(
-        schur,
-        &pilot,
-        cfg.output_contract,
-        cfg.seed,
-        ie_budget,
-        d,
-        |u_core| {
-            let (mean_u, cov_w) = schur
-                .conditional_full_moments(u_core)
-                .ok_or_else(|| VNextError::Numerical("schur conditional moments failed".into()))?;
-            if let Some(peel) = peeled.affine_peel() {
-                let mut mean_z = vec![0.0_f64; d];
-                let mut m2_z = vec![0.0_f64; d];
-                for r in 0..d {
-                    let row_off = r * d;
-                    let mut m = 0.0_f64;
-                    for col in 0..d {
-                        m += peel.matrix_a_inv[row_off + col] * (mean_u[col] - peel.shift_b[col]);
-                    }
-                    let mut var_r = 0.0_f64;
-                    for i in 0..b {
-                        let ai = peel.matrix_a_inv[row_off + spec.elim_coords[i]];
-                        if ai == 0.0 {
-                            continue;
-                        }
-                        for j in 0..b {
-                            let aj = peel.matrix_a_inv[row_off + spec.elim_coords[j]];
-                            var_r += ai * cov_w[i * b + j] * aj;
-                        }
-                    }
-                    mean_z[r] = m;
-                    m2_z[r] = m * m + var_r;
-                }
-                Ok((mean_z, m2_z))
-            } else {
-                let mut m2_u: Vec<f64> = mean_u.iter().map(|m| m * m).collect();
-                for i in 0..b {
-                    m2_u[spec.elim_coords[i]] += cov_w[i * b + i];
-                }
-                Ok((mean_u, m2_u))
-            }
-        },
-    ) {
-        Ok(summary) => Some(summary),
-        Err(err) => {
-            diag.notes.push(format!("IntegralEstimate skipped: {err}"));
-            None
         }
     }
 }
@@ -4058,16 +3858,16 @@ mod tests {
     #[test]
     fn v06_routes_gaussian_to_row_mhmc_cleanly() {
         let target = CorrelatedGaussian { dim: 6 };
-        let cfg = V06RunConfig {
+        let cfg = CascadeConfig {
             n_chains: 2,
             draws_per_chain: 80,
             seed: 42,
             parallel_chains: false,
-            ..V06RunConfig::default()
+            ..CascadeConfig::default()
         };
-        let out = run_cascade_v06(&target, &cfg);
+        let out = run_cascade(&target, &cfg);
         assert!(!out.abstained);
-        assert_eq!(out.diagnostics.kernel, Some(V06Kernel::RowMhmc));
+        assert_eq!(out.diagnostics.kernel, Some(CascadeKernel::RowMhmc));
         assert!(out.diagnostics.constant_hessian);
         assert!(out.integral_estimate.is_none());
         assert_eq!(out.n_chains(), 2);
@@ -4111,23 +3911,23 @@ mod tests {
         }
     }
 
-    fn run_mixture(parts: &[(&[f64], &[f64])], enable_symmetry: bool) -> V06RunOutput {
+    fn run_mixture(parts: &[(&[f64], &[f64])], enable_symmetry: bool) -> CascadeOutput {
         let parts = parts.iter().map(|(m, s)| (m.to_vec(), s.to_vec()));
-        let cfg = V06RunConfig {
+        let cfg = CascadeConfig {
             n_chains: 2,
             draws_per_chain: 400,
             seed: 7,
             parallel_chains: false,
             enable_symmetry,
-            ..V06RunConfig::default()
+            ..CascadeConfig::default()
         };
-        let out = run_cascade_v06(&GaussianMixture(parts.collect()), &cfg);
+        let out = run_cascade(&GaussianMixture(parts.collect()), &cfg);
         assert!(!out.abstained);
         out
     }
 
     /// Share of each chain where `hit` holds.
-    fn shares(out: &V06RunOutput, hit: impl Fn(&[f64]) -> bool) -> Vec<f64> {
+    fn shares(out: &CascadeOutput, hit: impl Fn(&[f64]) -> bool) -> Vec<f64> {
         let share = |c: &Vec<Vec<f64>>| c.iter().filter(|x| hit(x)).count() as f64 / c.len() as f64;
         out.chains.iter().map(share).collect()
     }
@@ -4135,30 +3935,30 @@ mod tests {
     #[test]
     fn v06_samples_one_of_two_mirrored_basins_and_spreads_the_draws() {
         let target = SymmetricBimodal { dim: 4, shift: 5.0 };
-        let cfg = V06RunConfig {
+        let cfg = CascadeConfig {
             n_chains: 2,
             draws_per_chain: 400,
             seed: 7,
             parallel_chains: false,
-            ..V06RunConfig::default()
+            ..CascadeConfig::default()
         };
-        let out = run_cascade_v06(&target, &cfg);
+        let out = run_cascade(&target, &cfg);
         assert!(!out.abstained);
-        assert_eq!(out.diagnostics.kernel, Some(V06Kernel::AdaptiveWalnuts));
+        assert_eq!(out.diagnostics.kernel, Some(CascadeKernel::AdaptiveWalnuts));
         assert_eq!(out.diagnostics.n_basins_effective, 1);
         assert!(out.diagnostics.symmetry_spread);
         for share in shares(&out, |x| x[0] > 0.0) {
             assert!((share - 0.5).abs() < 0.1, "{share}");
         }
         // Without it, the basins are two.
-        let cfg = V06RunConfig {
+        let cfg = CascadeConfig {
             enable_symmetry: false,
             ..cfg
         };
-        let out = run_cascade_v06(&target, &cfg);
+        let out = run_cascade(&target, &cfg);
         assert!(matches!(
             out.diagnostics.kernel,
-            Some(V06Kernel::FrozenStudentImh | V06Kernel::MultiChartBridge)
+            Some(CascadeKernel::FrozenStudentImh | CascadeKernel::MultiChartBridge)
         ));
         assert!(out.diagnostics.n_basins_effective >= 2);
     }
@@ -4174,7 +3974,7 @@ mod tests {
             ],
             true,
         );
-        assert_eq!(out.diagnostics.kernel, Some(V06Kernel::AdaptiveWalnuts));
+        assert_eq!(out.diagnostics.kernel, Some(CascadeKernel::AdaptiveWalnuts));
         for share in shares(&out, |x| x[0] > 0.0) {
             assert!((share - 0.5).abs() < 0.1, "{share}");
         }
@@ -4192,7 +3992,7 @@ mod tests {
         let with = run_mixture(&parts, true);
         assert!(matches!(
             with.diagnostics.kernel,
-            Some(V06Kernel::FrozenStudentImh | V06Kernel::MultiChartBridge)
+            Some(CascadeKernel::FrozenStudentImh | CascadeKernel::MultiChartBridge)
         ));
         assert_eq!(with.diagnostics.n_basins_effective, 2);
         assert!(!with.diagnostics.symmetry_spread);
@@ -4206,18 +4006,18 @@ mod tests {
         for seed in [1, 2, 7] {
             let parts = [[0.0, -7.0], [6.0, 4.0], [-6.0, 4.0]];
             let parts = parts.iter().map(|m| (m.to_vec(), vec![0.7; 2])).collect();
-            let cfg = V06RunConfig {
+            let cfg = CascadeConfig {
                 n_chains: 2,
                 draws_per_chain: 500,
                 seed,
                 parallel_chains: false,
-                ..V06RunConfig::default()
+                ..CascadeConfig::default()
             };
-            let out = run_cascade_v06(&GaussianMixture(parts), &cfg);
+            let out = run_cascade(&GaussianMixture(parts), &cfg);
             assert!(out.diagnostics.symmetry_ln_order > 0.0);
             assert!(
                 out.diagnostics.symmetry_spread
-                    || out.diagnostics.kernel == Some(V06Kernel::FrozenStudentImh)
+                    || out.diagnostics.kernel == Some(CascadeKernel::FrozenStudentImh)
             );
             let (up, right) = (shares(&out, |x| x[1] > 0.0), shares(&out, |x| x[0] > 3.0));
             for (up, right) in up.iter().zip(&right) {
@@ -4248,14 +4048,14 @@ mod tests {
             }
         }
         for constant in [0.0, -1e9] {
-            let cfg = V06RunConfig {
+            let cfg = CascadeConfig {
                 n_chains: 2,
                 draws_per_chain: 400,
                 seed: 7,
                 parallel_chains: false,
-                ..V06RunConfig::default()
+                ..CascadeConfig::default()
             };
-            let out = run_cascade_v06(&Tilted(constant), &cfg);
+            let out = run_cascade(&Tilted(constant), &cfg);
             assert!(!out.diagnostics.symmetry_spread);
             // e / (e + 1/e)
             for share in shares(&out, |x| x[0] > 0.0) {
@@ -4288,14 +4088,14 @@ mod tests {
 
     #[test]
     fn v06_repeats_the_run_if_the_draws_refute_a_symmetry() {
-        let cfg = V06RunConfig {
+        let cfg = CascadeConfig {
             n_chains: 2,
             draws_per_chain: 400,
             seed: 7,
             parallel_chains: false,
-            ..V06RunConfig::default()
+            ..CascadeConfig::default()
         };
-        let out = run_cascade_v06(&AlmostEven, &cfg);
+        let out = run_cascade(&AlmostEven, &cfg);
         let note = |s: &str| out.diagnostics.notes.iter().any(|n| n.contains(s));
         assert!(note("repeated without it"), "{:?}", out.diagnostics.notes);
         assert!(!out.abstained && !out.diagnostics.symmetry_spread);
@@ -4329,16 +4129,16 @@ mod tests {
     #[test]
     fn v06_runs_adaptive_walnuts_on_curved_banana_with_zero_divergences() {
         let target = RosenbrockBanana;
-        let cfg = V06RunConfig {
+        let cfg = CascadeConfig {
             n_chains: 2,
             draws_per_chain: 120,
             seed: 19,
             parallel_chains: false,
-            ..V06RunConfig::default()
+            ..CascadeConfig::default()
         };
-        let out = run_cascade_v06(&target, &cfg);
+        let out = run_cascade(&target, &cfg);
         assert!(!out.abstained);
-        assert_eq!(out.diagnostics.kernel, Some(V06Kernel::AdaptiveWalnuts));
+        assert_eq!(out.diagnostics.kernel, Some(CascadeKernel::AdaptiveWalnuts));
         assert_eq!(
             out.diagnostics.output_contract,
             OutputContract::IndependentBatch
@@ -4374,15 +4174,15 @@ mod tests {
         let mg = ModelGraph::from_factor_graph("test", g);
         assert_eq!(mg.funnel_edges.len(), 4);
 
-        let cfg_schur = V06RunConfig {
+        let cfg_schur = CascadeConfig {
             n_chains: 2,
             draws_per_chain: 80,
             seed: 11,
             parallel_chains: false,
             output_contract: OutputContract::IntegralEstimate,
-            ..V06RunConfig::default()
+            ..CascadeConfig::default()
         };
-        let out_schur = run_cascade_v06_with_model(&target, Some(&mg), &cfg_schur);
+        let out_schur = run_cascade_with_model(&target, Some(&mg), &cfg_schur);
         assert!(!out_schur.abstained);
         assert!(out_schur.diagnostics.whitebox_active);
         assert_eq!(out_schur.diagnostics.whitebox_schur_eliminated, 4);
@@ -4405,11 +4205,11 @@ mod tests {
         assert!(!ie_schur.is_absolute_evidence);
         assert!(ie_schur.absolute_log_z_hat.is_none());
 
-        let cfg = V06RunConfig {
+        let cfg = CascadeConfig {
             enable_whitebox_schur: false,
             ..cfg_schur
         };
-        let out = run_cascade_v06_with_model(&target, Some(&mg), &cfg);
+        let out = run_cascade_with_model(&target, Some(&mg), &cfg);
         assert!(!out.abstained);
         assert!(out.diagnostics.whitebox_active);
         assert_eq!(out.diagnostics.whitebox_funnel_edges, 4);
@@ -4489,15 +4289,15 @@ mod tests {
             }
         }
 
-        let cfg = V06RunConfig {
+        let cfg = CascadeConfig {
             n_chains: 2,
             draws_per_chain: 40,
             seed: 5,
             parallel_chains: false,
             enable_whitebox_peel: false,
-            ..V06RunConfig::default()
+            ..CascadeConfig::default()
         };
-        let out = run_cascade_v06_with_model(&SwappedFunnel, Some(&mg), &cfg);
+        let out = run_cascade_with_model(&SwappedFunnel, Some(&mg), &cfg);
         assert!(
             !out.diagnostics.whitebox_active,
             "post-peel Schur/funnel must be invalidated when affine peel is disabled"
@@ -4511,18 +4311,18 @@ mod tests {
         // Astra P1.8: DPLR must never panic for d = 2..=8 with `allow_dense_metric = false`.
         for dim in 2..=8 {
             let target = CorrelatedGaussian { dim };
-            let cfg = V06RunConfig {
+            let cfg = CascadeConfig {
                 n_chains: 2,
                 draws_per_chain: 60,
                 seed: 100 + dim as u64,
                 parallel_chains: false,
                 allow_dense_metric: false,
-                force_kernel: Some(V06Kernel::AdaptiveWalnuts),
-                ..V06RunConfig::default()
+                force_kernel: Some(CascadeKernel::AdaptiveWalnuts),
+                ..CascadeConfig::default()
             };
-            let out = run_cascade_v06(&target, &cfg);
+            let out = run_cascade(&target, &cfg);
             assert!(!out.abstained, "d={dim} unexpectedly abstained");
-            assert_eq!(out.diagnostics.kernel, Some(V06Kernel::AdaptiveWalnuts));
+            assert_eq!(out.diagnostics.kernel, Some(CascadeKernel::AdaptiveWalnuts));
         }
     }
 
@@ -4531,16 +4331,16 @@ mod tests {
         // Helium #1 P1-3: forced ROW-MHMC with small max_evals must NEVER forward 0 to v0.5.
         for cap in [32usize, 512, 1000] {
             let target = CorrelatedGaussian { dim: 6 };
-            let cfg = V06RunConfig {
+            let cfg = CascadeConfig {
                 max_evals: cap,
                 n_chains: 2,
                 draws_per_chain: 80,
                 seed: 23,
                 parallel_chains: false,
-                force_kernel: Some(V06Kernel::RowMhmc),
-                ..V06RunConfig::default()
+                force_kernel: Some(CascadeKernel::RowMhmc),
+                ..CascadeConfig::default()
             };
-            let out = run_cascade_v06(&target, &cfg);
+            let out = run_cascade(&target, &cfg);
             assert!(
                 out.diagnostics.total_evals <= cap as u64,
                 "cap={cap}: total_evals={} exceeded hard cap",
@@ -4573,7 +4373,7 @@ mod tests {
         }
         let mg = ModelGraph::from_factor_graph("test", g);
         // Baseline run establishes the exact total evaluation count (including the 40 final lifts).
-        let cfg = V06RunConfig {
+        let cfg = CascadeConfig {
             n_chains: 2,
             draws_per_chain: 20,
             seed: 11,
@@ -4582,9 +4382,9 @@ mod tests {
             // The fault is injected by call number on the target itself, so the sampler has to
             // run on it; a compiled density would replace nearly all of those calls.
             enable_compiled_density: false,
-            ..V06RunConfig::default()
+            ..CascadeConfig::default()
         };
-        let ib_ok = run_cascade_v06_with_model(&base, Some(&mg), &cfg);
+        let ib_ok = run_cascade_with_model(&base, Some(&mg), &cfg);
         assert!(!ib_ok.abstained);
         assert_eq!(ib_ok.diagnostics.whitebox_schur_eliminated, 4);
         assert_eq!(ib_ok.n_chains(), 2);
@@ -4623,7 +4423,7 @@ mod tests {
             calls: AtomicUsize::new(0),
             fail_call: ib_total - 10,
         };
-        let fail_out = run_cascade_v06_with_model(&failing, Some(&mg), &cfg);
+        let fail_out = run_cascade_with_model(&failing, Some(&mg), &cfg);
         assert!(
             fail_out.abstained,
             "lift failure must abstain rather than silently dropping a draw"
@@ -4695,16 +4495,16 @@ mod tests {
         assert_eq!(mg.schur_blocks.len(), 1);
         assert_eq!(mg.schur_blocks[0].prec_parent_core_indices.len(), 0);
 
-        let cfg = V06RunConfig {
+        let cfg = CascadeConfig {
             n_chains: 2,
             draws_per_chain: 100,
             seed: 11,
             parallel_chains: false,
             // Keep Schur on the target; its values are too large to certify a lift.
             enable_compiled_density: false,
-            ..V06RunConfig::default()
+            ..CascadeConfig::default()
         };
-        let out = run_cascade_v06_with_model(&HugeQuadraticMeanShift, Some(&mg), &cfg);
+        let out = run_cascade_with_model(&HugeQuadraticMeanShift, Some(&mg), &cfg);
         assert_eq!(
             out.diagnostics.whitebox_schur_eliminated, 0,
             "failed symbolic probe must refuse to admit the unreliable secant route"
@@ -4722,8 +4522,7 @@ mod tests {
         // MUST record recovery_failures and abort Schur rather than silently truncating |u|.
         let mut mg_no_sym = mg;
         mg_no_sym.schur_blocks[0].diag_prec_exprs = None;
-        let out_no_sym =
-            run_cascade_v06_with_model(&HugeQuadraticMeanShift, Some(&mg_no_sym), &cfg);
+        let out_no_sym = run_cascade_with_model(&HugeQuadraticMeanShift, Some(&mg_no_sym), &cfg);
         assert_eq!(
             out_no_sym.diagnostics.whitebox_schur_eliminated, 0,
             "runtime secant recovery failure must abort Schur rather than silently truncating"
@@ -4833,7 +4632,7 @@ mod tests {
                 OutputContract::IndependentBatch,
                 OutputContract::IntegralEstimate,
             ] {
-                let cfg = V06RunConfig {
+                let cfg = CascadeConfig {
                     n_chains: 2,
                     draws_per_chain: 100,
                     seed: 11,
@@ -4841,9 +4640,9 @@ mod tests {
                     output_contract: contract,
                     // Keep Schur on the target; its values are too large to certify a lift.
                     enable_compiled_density: false,
-                    ..V06RunConfig::default()
+                    ..CascadeConfig::default()
                 };
-                let out = run_cascade_v06_with_model(&target_core, Some(&mg_core), &cfg);
+                let out = run_cascade_with_model(&target_core, Some(&mg_core), &cfg);
                 assert_eq!(
                     out.diagnostics.whitebox_schur_eliminated, 0,
                     "symbolic precision overflow (raw_nan_grad={raw_nan_grad}, {contract:?}) must abort Schur"
@@ -4904,7 +4703,7 @@ mod tests {
             .unwrap();
         }
         let mg_ie = ModelGraph::from_factor_graph("delayed_fault_funnel", g_ie);
-        let baseline_cfg = V06RunConfig {
+        let baseline_cfg = CascadeConfig {
             n_chains: 2,
             draws_per_chain: 20,
             seed: 11,
@@ -4913,9 +4712,9 @@ mod tests {
             // The fault is injected by call number on the target itself, so the sampler has to
             // run on it; a compiled density would replace nearly all of those calls.
             enable_compiled_density: false,
-            ..V06RunConfig::default()
+            ..CascadeConfig::default()
         };
-        let baseline_out = run_cascade_v06_with_model(
+        let baseline_out = run_cascade_with_model(
             &DelayedFaultTarget {
                 inner: CenteredFunnel { k: 4 },
                 calls: AtomicU64::new(0),
@@ -4927,11 +4726,11 @@ mod tests {
         assert_eq!(baseline_out.diagnostics.whitebox_schur_eliminated, 4);
         assert!(!baseline_out.abstained);
 
-        let ie_cfg = V06RunConfig {
+        let ie_cfg = CascadeConfig {
             output_contract: OutputContract::IntegralEstimate,
             ..baseline_cfg
         };
-        let out_ie = run_cascade_v06_with_model(
+        let out_ie = run_cascade_with_model(
             &DelayedFaultTarget {
                 inner: CenteredFunnel { k: 4 },
                 calls: AtomicU64::new(0),
@@ -4993,18 +4792,18 @@ mod tests {
                 -0.5 * 1e-6 * sum_sq
             }
         }
-        let cfg = V06RunConfig {
+        let cfg = CascadeConfig {
             max_evals: 7,
             n_chains: 2,
             draws_per_chain: 4,
             seed: 42,
             parallel_chains: false,
-            ..V06RunConfig::default()
+            ..CascadeConfig::default()
         };
-        let out = run_cascade_v06(&WideGaussian32D, &cfg);
+        let out = run_cascade(&WideGaussian32D, &cfg);
         assert_ne!(
             out.diagnostics.kernel,
-            Some(V06Kernel::MultiChartBridge),
+            Some(CascadeKernel::MultiChartBridge),
             "exhausted scout budget must never fabricate a multimodal barrier"
         );
         assert!(
@@ -5039,15 +4838,15 @@ mod tests {
         for cap in [1_usize, 2, 3] {
             let counter = EvalCounter::new();
             let counted = Counted::new(&target, &counter);
-            let cfg = V06RunConfig {
+            let cfg = CascadeConfig {
                 max_evals: cap,
                 n_chains: 2,
                 draws_per_chain: 20,
                 seed: 11,
                 parallel_chains: false,
-                ..V06RunConfig::default()
+                ..CascadeConfig::default()
             };
-            let out = run_cascade_v06_with_model(&counted, Some(&mg), &cfg);
+            let out = run_cascade_with_model(&counted, Some(&mg), &cfg);
             assert!(
                 counter.total() <= cap as u64,
                 "cap={cap}: independent counter saw {} evals",
@@ -5069,18 +4868,18 @@ mod tests {
             grad.iter_mut().zip(x).for_each(|(g, x)| *g = -x);
             value(x)
         });
-        for kernel in [V06Kernel::RowMhmc, V06Kernel::MultiChartBridge] {
+        for kernel in [CascadeKernel::RowMhmc, CascadeKernel::MultiChartBridge] {
             let counter = EvalCounter::new();
-            let cfg = V06RunConfig {
+            let cfg = CascadeConfig {
                 max_evals: 10_000,
                 n_chains: 2,
                 draws_per_chain: 100_000,
                 seed: 5,
                 force_kernel: Some(kernel),
                 output_contract: OutputContract::IntegralEstimate,
-                ..V06RunConfig::default()
+                ..CascadeConfig::default()
             };
-            let out = run_cascade_v06(&Counted::new(&target, &counter), &cfg);
+            let out = run_cascade(&Counted::new(&target, &counter), &cfg);
             assert!(counter.total() <= 10_000, "{kernel:?}: {}", counter.total());
             assert_eq!(out.diagnostics.total_evals, counter.total(), "{kernel:?}");
         }
@@ -5137,15 +4936,23 @@ mod tests {
                     .collect()
             })
             .collect();
-        let cfg = V06RunConfig {
+        let cfg = CascadeConfig {
             n_chains: 4,
             draws_per_chain: 20,
             seed: 42,
             parallel_chains: true,
-            ..V06RunConfig::default()
+            ..CascadeConfig::default()
         };
         // 80 draws at cost 1 each, with only 79 reservations available across 4 threads.
-        let res = lift_schur_chains(&schur, &peeled, &core_chains, &cfg, 79, 1);
+        let res = lift_collapsed_chains(
+            "Schur",
+            |u_core, rng| schur.lift_draw(u_core, rng),
+            &peeled,
+            &core_chains,
+            &cfg,
+            79,
+            1,
+        );
         let err = res.expect_err("one-reservation-short parallel lift must abstain whole batch");
         assert!(
             err.contains("exhausted evaluation budget"),
@@ -5172,13 +4979,13 @@ mod tests {
                     -0.5 * (nu_true + d as f64) * (r2 / nu_true).ln_1p()
                 },
             );
-            let cfg = V06RunConfig {
+            let cfg = CascadeConfig {
                 n_chains: 4,
                 draws_per_chain: 1000,
                 seed: 123,
-                ..V06RunConfig::default()
+                ..CascadeConfig::default()
             };
-            let out = run_cascade_v06(&target, &cfg);
+            let out = run_cascade(&target, &cfg);
             assert!(
                 !out.abstained,
                 "d={d}, nu={nu_true} abstained: {:?}",
@@ -5186,7 +4993,7 @@ mod tests {
             );
             assert_eq!(
                 out.diagnostics.kernel,
-                Some(V06Kernel::FrozenStudentImh),
+                Some(CascadeKernel::FrozenStudentImh),
                 "d={d}, nu={nu_true} should route to FrozenStudentImh, got {:?}, notes={:?}",
                 out.diagnostics.kernel,
                 out.diagnostics.notes
@@ -5260,13 +5067,13 @@ mod tests {
                 m
             },
         );
-        let cfg = V06RunConfig {
+        let cfg = CascadeConfig {
             n_chains: 4,
             draws_per_chain: 500,
             seed: 99,
-            ..V06RunConfig::default()
+            ..CascadeConfig::default()
         };
-        let out = run_cascade_v06(&target, &cfg);
+        let out = run_cascade(&target, &cfg);
         assert!(
             !out.abstained,
             "3-mode t_3 abstained: {:?}",
@@ -5274,7 +5081,7 @@ mod tests {
         );
         assert_eq!(
             out.diagnostics.kernel,
-            Some(V06Kernel::FrozenStudentImh),
+            Some(CascadeKernel::FrozenStudentImh),
             "3-mode t_3 should route to FrozenStudentImh, got {:?}, notes={:?}",
             out.diagnostics.kernel,
             out.diagnostics.notes
@@ -5306,11 +5113,11 @@ mod tests {
     #[test]
     fn frozen_student_imh_zero_false_routes_on_traps() {
         use crate::target::FnTarget;
-        let base_cfg = V06RunConfig {
+        let base_cfg = CascadeConfig {
             n_chains: 2,
             draws_per_chain: 100,
             seed: 42,
-            ..V06RunConfig::default()
+            ..CascadeConfig::default()
         };
 
         // 1. Axis-aligned Product-t_3 (4D)
@@ -5332,10 +5139,10 @@ mod tests {
                 lp
             },
         );
-        let out_prod = run_cascade_v06(&prod_t, &base_cfg);
+        let out_prod = run_cascade(&prod_t, &base_cfg);
         assert_ne!(
             out_prod.diagnostics.kernel,
-            Some(V06Kernel::FrozenStudentImh),
+            Some(CascadeKernel::FrozenStudentImh),
             "product-t_3 must NOT route to FrozenStudentImh"
         );
 
@@ -5373,10 +5180,10 @@ mod tests {
                 lp
             },
         );
-        let out_rot = run_cascade_v06(&rot_prod_t, &base_cfg);
+        let out_rot = run_cascade(&rot_prod_t, &base_cfg);
         assert_ne!(
             out_rot.diagnostics.kernel,
-            Some(V06Kernel::FrozenStudentImh),
+            Some(CascadeKernel::FrozenStudentImh),
             "rotated product-t_3 must NOT route to FrozenStudentImh"
         );
 
@@ -5392,10 +5199,10 @@ mod tests {
                 -s
             },
         );
-        let out_hyp = run_cascade_v06(&hyp, &base_cfg);
+        let out_hyp = run_cascade(&hyp, &base_cfg);
         assert_ne!(
             out_hyp.diagnostics.kernel,
-            Some(V06Kernel::FrozenStudentImh),
+            Some(CascadeKernel::FrozenStudentImh),
             "hyperbolic target must NOT route to FrozenStudentImh"
         );
 
@@ -5410,19 +5217,19 @@ mod tests {
                 -0.5 * x.iter().map(|v| v * v).sum::<f64>()
             },
         );
-        let out_gauss = run_cascade_v06(&gauss, &base_cfg);
+        let out_gauss = run_cascade(&gauss, &base_cfg);
         assert_eq!(
             out_gauss.diagnostics.kernel,
-            Some(V06Kernel::RowMhmc),
+            Some(CascadeKernel::RowMhmc),
             "Gaussian must route to RowMhmc"
         );
 
         // 5. Neal's funnel (5D)
         let funnel = CenteredFunnel { k: 4 };
-        let out_funnel = run_cascade_v06(&funnel, &base_cfg);
+        let out_funnel = run_cascade(&funnel, &base_cfg);
         assert_eq!(
             out_funnel.diagnostics.kernel,
-            Some(V06Kernel::AdaptiveWalnuts),
+            Some(CascadeKernel::AdaptiveWalnuts),
             "Neal's funnel must route to AdaptiveWalnuts"
         );
     }
@@ -5483,13 +5290,13 @@ mod tests {
                     m
                 },
             );
-            let cfg = V06RunConfig {
+            let cfg = CascadeConfig {
                 n_chains: 4,
                 draws_per_chain: 500,
                 seed: 77,
-                ..V06RunConfig::default()
+                ..CascadeConfig::default()
             };
-            let out = run_cascade_v06(&target, &cfg);
+            let out = run_cascade(&target, &cfg);
             assert!(
                 !out.abstained,
                 "d={d} bimodal Gaussian abstained: {:?}",
@@ -5497,7 +5304,7 @@ mod tests {
             );
             assert_eq!(
                 out.diagnostics.kernel,
-                Some(V06Kernel::FrozenStudentImh),
+                Some(CascadeKernel::FrozenStudentImh),
                 "d={d} bimodal Gaussian should route to FrozenStudentImh, got {:?}, notes={:?}",
                 out.diagnostics.kernel,
                 out.diagnostics.notes
@@ -5535,17 +5342,17 @@ mod tests {
                     -0.5 * x.iter().map(|v| v * v).sum::<f64>()
                 },
             );
-            let cfg = V06RunConfig {
+            let cfg = CascadeConfig {
                 n_chains: 2,
                 draws_per_chain: 100,
                 seed: 42,
-                ..V06RunConfig::default()
+                ..CascadeConfig::default()
             };
-            let out = run_cascade_v06(&gauss, &cfg);
+            let out = run_cascade(&gauss, &cfg);
             assert!(!out.abstained);
             assert_eq!(
                 out.diagnostics.kernel,
-                Some(V06Kernel::RowMhmc),
+                Some(CascadeKernel::RowMhmc),
                 "d={d} unimodal Gaussian must still route to RowMhmc, got {:?}",
                 out.diagnostics.kernel
             );
@@ -5667,15 +5474,15 @@ mod tests {
         assert!(blk4.sparse_prec_exprs.is_some());
 
         // 2. E2E parity: collapsed 5D arrowhead vs uncollapsed ground truth.
-        let cfg_col = V06RunConfig {
+        let cfg_col = CascadeConfig {
             n_chains: 4,
             draws_per_chain: 400,
             seed: 17,
             parallel_chains: false,
             enable_compiled_density: false,
-            ..V06RunConfig::default()
+            ..CascadeConfig::default()
         };
-        let out_col = run_cascade_v06_with_model(&target, Some(&mg), &cfg_col);
+        let out_col = run_cascade_with_model(&target, Some(&mg), &cfg_col);
         assert!(
             !out_col.abstained,
             "collapsed abstained: {:?}",
@@ -5692,11 +5499,11 @@ mod tests {
             out_col.diagnostics.notes
         );
 
-        let cfg_ref = V06RunConfig {
+        let cfg_ref = CascadeConfig {
             enable_whitebox_schur: false,
             ..cfg_col.clone()
         };
-        let out_ref = run_cascade_v06_with_model(&target, Some(&mg), &cfg_ref);
+        let out_ref = run_cascade_with_model(&target, Some(&mg), &cfg_ref);
         assert!(!out_ref.abstained);
         assert_eq!(out_ref.diagnostics.whitebox_schur_eliminated, 0);
         assert!(
@@ -5752,21 +5559,68 @@ mod tests {
 
         // 3. Strict budget caps (tiny cap and moderate cap) must never be exceeded.
         for cap in [7_u64, 250_u64] {
-            let cfg_cap = V06RunConfig {
+            let cfg_cap = CascadeConfig {
                 max_evals: cap as usize,
                 n_chains: 2,
                 draws_per_chain: 50,
                 seed: 23,
                 parallel_chains: false,
                 enable_compiled_density: false,
-                ..V06RunConfig::default()
+                ..CascadeConfig::default()
             };
-            let out_cap = run_cascade_v06_with_model(&target, Some(&mg), &cfg_cap);
+            let out_cap = run_cascade_with_model(&target, Some(&mg), &cfg_cap);
             assert!(
                 out_cap.diagnostics.total_evals <= cap,
                 "cap={cap}: total_evals={} exceeded budget",
                 out_cap.diagnostics.total_evals
             );
         }
+    }
+
+    #[test]
+    fn v06_compat_aliases_match_unversioned_api_and_diagnostics_are_clean() {
+        use crate::cascade::v06::{
+            V06Diagnostics, V06Kernel, V06RunConfig, V06RunOutput, run_cascade_v06,
+            run_cascade_v06_with_model,
+        };
+
+        let target = RosenbrockBanana;
+        let cfg = CascadeConfig {
+            n_chains: 2,
+            draws_per_chain: 20,
+            seed: 99,
+            parallel_chains: false,
+            force_kernel: Some(CascadeKernel::AdaptiveWalnuts),
+            ..CascadeConfig::default()
+        };
+        let v06_cfg = V06RunConfig {
+            force_kernel: Some(V06Kernel::AdaptiveWalnuts),
+            ..cfg.clone()
+        };
+        let out: CascadeOutput = run_cascade(&target, &cfg);
+        let compat_out: V06RunOutput = run_cascade_v06(&target, &v06_cfg);
+        let compat_model_out: V06RunOutput = run_cascade_v06_with_model(&target, None, &v06_cfg);
+        let diag_alias: &V06Diagnostics = &compat_out.diagnostics;
+
+        assert_eq!(out.chains, compat_out.chains);
+        assert_eq!(out.chains, compat_model_out.chains);
+        assert_eq!(out.diagnostics.cascade_version, "0.8.0");
+        assert_eq!(diag_alias.cascade_version, "0.8.0");
+        assert!(
+            out.diagnostics
+                .notes
+                .iter()
+                .any(|n| n.starts_with("Adaptive-WALNUTS:")),
+            "expected unversioned Adaptive-WALNUTS diagnostic note, got {:?}",
+            out.diagnostics.notes
+        );
+        assert!(
+            out.diagnostics
+                .notes
+                .iter()
+                .all(|n| !n.contains("v0.7 ") && !n.contains("v0.6 ")),
+            "stale version prefix leaked into diagnostic notes: {:?}",
+            out.diagnostics.notes
+        );
     }
 }

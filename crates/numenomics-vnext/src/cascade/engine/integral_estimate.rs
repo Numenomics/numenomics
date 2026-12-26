@@ -14,7 +14,7 @@ use numenomics_kernels::v06_checkers::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::cascade::v06::OutputContract;
+use crate::cascade::engine::OutputContract;
 use crate::error::VNextError;
 use crate::linalg;
 use crate::num::{

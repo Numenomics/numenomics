@@ -11,8 +11,8 @@
 #![allow(clippy::many_single_char_names, clippy::cast_precision_loss)]
 
 use numenomics_core::rng::{PhaseDomain, Substream};
-use numenomics_vnext::cascade::v06::adaptive_walnuts::{CoordinateSymmetry, SignedPermutation};
-use numenomics_vnext::cascade::v06::{V06RunConfig, run_cascade_v06};
+use numenomics_vnext::cascade::engine::adaptive_walnuts::{CoordinateSymmetry, SignedPermutation};
+use numenomics_vnext::cascade::engine::{CascadeConfig, run_cascade};
 use numenomics_vnext::linalg;
 use numenomics_vnext::target::Target;
 
@@ -262,15 +262,15 @@ fn connected_tanh_bnn_symmetry_zero_divergences_across_seeds() {
     assert_eq!(bnn.dim(), 20);
 
     for seed in 1_u64..=8 {
-        let cfg = V06RunConfig {
+        let cfg = CascadeConfig {
             seed,
             n_chains: 4,
             draws_per_chain: 400,
             parallel_chains: true,
             enable_symmetry: true,
-            ..V06RunConfig::default()
+            ..CascadeConfig::default()
         };
-        let out = run_cascade_v06(&bnn, &cfg);
+        let out = run_cascade(&bnn, &cfg);
         assert!(
             out.abstain_reason.is_none(),
             "seed {seed} abstained: {:?}",
@@ -318,16 +318,16 @@ fn connected_tanh_bnn_symmetry_zero_divergences_across_seeds() {
 #[test]
 fn connected_tanh_bnn_respects_allow_dense_metric_false() {
     let bnn = TanhBnnTarget::new(4, 3, 32, 0.6, 23);
-    let cfg = V06RunConfig {
+    let cfg = CascadeConfig {
         seed: 3,
         n_chains: 4,
         draws_per_chain: 300,
         parallel_chains: true,
         enable_symmetry: true,
         allow_dense_metric: false,
-        ..V06RunConfig::default()
+        ..CascadeConfig::default()
     };
-    let out = run_cascade_v06(&bnn, &cfg);
+    let out = run_cascade(&bnn, &cfg);
     assert!(
         out.abstain_reason.is_none(),
         "abstained with allow_dense_metric=false: {:?}",
@@ -390,15 +390,15 @@ fn off_origin_bimodal_student_t_does_not_bypass_symmetry_into_single_mode_imh() 
     );
 
     for seed in [0_u64, 1, 7] {
-        let cfg = V06RunConfig {
+        let cfg = CascadeConfig {
             seed,
             n_chains: 4,
             draws_per_chain: 400,
             parallel_chains: true,
             enable_symmetry: true,
-            ..V06RunConfig::default()
+            ..CascadeConfig::default()
         };
-        let out = run_cascade_v06(&target, &cfg);
+        let out = run_cascade(&target, &cfg);
         assert!(
             out.abstain_reason.is_none(),
             "seed {seed} abstained: {:?}",
@@ -440,17 +440,17 @@ fn tight_deadline_high_dim_exchangeable_does_not_hang() {
             lp
         },
     );
-    let cfg = V06RunConfig {
+    let cfg = CascadeConfig {
         seed: 0,
         n_chains: 2,
         draws_per_chain: 50,
         max_seconds: Some(0.05),
         parallel_chains: true,
         enable_symmetry: true,
-        ..V06RunConfig::default()
+        ..CascadeConfig::default()
     };
     let t0 = Instant::now();
-    let out = run_cascade_v06(&target, &cfg);
+    let out = run_cascade(&target, &cfg);
     let elapsed = t0.elapsed().as_secs_f64();
     assert!(
         elapsed < 2.0,

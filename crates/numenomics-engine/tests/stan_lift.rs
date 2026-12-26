@@ -5,7 +5,7 @@ use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 
-use numenomics_engine::cascade::{V06RunConfig, run_cascade_v06_with_model};
+use numenomics_engine::cascade::{CascadeConfig, run_cascade_with_model};
 use numenomics_engine::ir::DensityScratch;
 use numenomics_engine::stan_lift::{StanLift, StanSource, lift_stan_model};
 use numenomics_engine::vnext::FnTarget;
@@ -252,15 +252,15 @@ fn hierarchical_lifted_density_matches_oracle_to_machine_precision_and_activates
 
     // Strict white-box run activates compiled density and avoids oracle calls during sampling.
     let target = FnTarget::new(4, oracle_lp, oracle_lp_grad);
-    let cfg = V06RunConfig {
+    let cfg = CascadeConfig {
         n_chains: 2,
         draws_per_chain: 150,
         seed: 7,
         parallel_chains: false,
         require_certified_lift: true,
-        ..V06RunConfig::default()
+        ..CascadeConfig::default()
     };
-    let out = run_cascade_v06_with_model(&target, Some(&lift.model), &cfg);
+    let out = run_cascade_with_model(&target, Some(&lift.model), &cfg);
     assert!(
         out.diagnostics.compiled_density_active,
         "expected compiled density active; notes: {:?}",
@@ -297,13 +297,13 @@ fn hierarchical_lifted_density_matches_oracle_to_machine_precision_and_activates
 #[test]
 fn unsupported_dim_mismatch_and_probe_mismatch_fall_back_cleanly_to_oracle() {
     let s = Setup::new("fallback");
-    let cfg = V06RunConfig {
+    let cfg = CascadeConfig {
         n_chains: 2,
         draws_per_chain: 150,
         seed: 11,
         parallel_chains: false,
         require_certified_lift: true,
-        ..V06RunConfig::default()
+        ..CascadeConfig::default()
     };
 
     // 1. Missing Stan source (`None`) -> clean black-box run, zero error.
@@ -315,7 +315,7 @@ fn unsupported_dim_mismatch_and_probe_mismatch_fall_back_cleanly_to_oracle() {
             -0.5 * x[0] * x[0]
         },
     );
-    let black_box = run_cascade_v06_with_model(&std_norm, None, &cfg);
+    let black_box = run_cascade_with_model(&std_norm, None, &cfg);
     assert!(!black_box.diagnostics.compiled_density_active);
     assert!(!black_box.abstained);
 
@@ -331,7 +331,7 @@ fn unsupported_dim_mismatch_and_probe_mismatch_fall_back_cleanly_to_oracle() {
     )
     .expect("opaque MIR lifts to L1 without panicking");
     assert!(!unsup_lift.compiles);
-    let unsup_out = run_cascade_v06_with_model(&std_norm, Some(&unsup_lift.model), &cfg);
+    let unsup_out = run_cascade_with_model(&std_norm, Some(&unsup_lift.model), &cfg);
     assert!(!unsup_out.diagnostics.compiled_density_active);
     assert!(!unsup_out.diagnostics.whitebox_active);
     assert_eq!(unsup_out.chains, black_box.chains);
@@ -357,8 +357,8 @@ fn unsupported_dim_mismatch_and_probe_mismatch_fall_back_cleanly_to_oracle() {
             -0.5 * x.iter().map(|v| v * v).sum::<f64>()
         },
     );
-    let bb_3d = run_cascade_v06_with_model(&target_3d, None, &cfg);
-    let dim_mismatch = run_cascade_v06_with_model(&target_3d, Some(&lift_1d.model), &cfg);
+    let bb_3d = run_cascade_with_model(&target_3d, None, &cfg);
+    let dim_mismatch = run_cascade_with_model(&target_3d, Some(&lift_1d.model), &cfg);
     assert!(!dim_mismatch.diagnostics.compiled_density_active);
     assert!(!dim_mismatch.diagnostics.whitebox_active);
     assert!(
@@ -381,7 +381,7 @@ fn unsupported_dim_mismatch_and_probe_mismatch_fall_back_cleanly_to_oracle() {
             -0.5 * (x[0] - 4.0).powi(2)
         },
     );
-    let rejected = run_cascade_v06_with_model(&shifted, Some(&lift_1d.model), &cfg);
+    let rejected = run_cascade_with_model(&shifted, Some(&lift_1d.model), &cfg);
     assert!(!rejected.diagnostics.compiled_density_active);
     assert!(!rejected.diagnostics.whitebox_active);
     assert!(

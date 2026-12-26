@@ -24,22 +24,23 @@ pub use numenomics_stan as stan;
 pub use numenomics_vnext as vnext;
 pub use vnext_accel::{EngineSoaBackend, StanVNextSession};
 
-/// Versioned **Cascade** posterior inference namespace.
+/// **Cascade** posterior inference namespace.
 ///
-/// The root [`cascade`] module re-exports the current default engine (**Cascade v0.6**,
-/// [`cascade::V06RunConfig`] / [`cascade::run_cascade_v06`] /
-/// [`cascade::run_cascade_v06_with_model`]), while historical releases live under
+/// The root [`cascade`] module re-exports the current default two-layer engine
+/// ([`cascade::CascadeConfig`] / [`cascade::run_cascade`] /
+/// [`cascade::run_cascade_with_model`]), while historical releases live under
 /// [`cascade::v05`], [`cascade::v04`], [`cascade::v03`], and [`cascade::v02`].
 pub mod cascade {
-    /// Current default Cascade engine (**v0.6**): Layer-1 Adaptive-WALNUTS + Multi-Parent
-    /// Funnel + ELBO Scout stacked with Layer-2 always-on white-box `ModelGraph` structural
-    /// passes (Pass 0 affine peeling, Pass 1 structural non-centering, Pass 2 certified
-    /// conditional-Gaussian Schur collapse) and explicit `OutputContract` separation.
-    pub use numenomics_vnext::cascade::v06::*;
+    /// Current default Cascade engine: Layer-1 Adaptive-WALNUTS + black-box funnel &
+    /// conditional-Gaussian transports + ELBO Scout stacked with Layer-2 always-on white-box
+    /// `ModelGraph` structural passes (Pass 0 affine peeling, Pass 1 structural non-centering
+    /// & group whitening, Pass 2 certified Schur / Woodbury / GP collapse) and explicit
+    /// `OutputContract` separation.
+    pub use numenomics_vnext::cascade::engine::*;
 
-    /// Cascade v0.6 (explicit versioned submodule matching the default [`cascade`] root).
+    /// Backwards-compatible alias matching the default [`cascade`] root.
     pub mod v06 {
-        pub use numenomics_vnext::cascade::v06::*;
+        pub use numenomics_vnext::cascade::engine::*;
     }
 
     /// Cascade v0.5: two-phase CGTT + ROW-MHMC / WALNUTS-NUTS / Multi-Chart Bridge engine.
