@@ -46,6 +46,8 @@
 )]
 
 use numenomics_core::rng::{PhaseDomain, Substream};
+#[cfg(feature = "parallel")]
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 // ---------------------------------------------------------------------------
@@ -308,6 +310,19 @@ pub trait LocalFactorOracle {
     /// Optional oracle-specific default initial state used when [`StickyZigZagConfig::init_x`]
     /// is `None` (e.g., strictly positive diagonal for Cholesky precision factors).
     fn default_init(&self) -> Option<Vec<f64>> {
+        None
+    }
+
+    /// Optional oracle-specific specialized runner for [`run_sticky_zigzag`].
+    ///
+    /// Oracles with exact block factorization (such as decoupled columns in
+    /// [`SparsePrecisionCholeskyOracle`]) can override this to execute an exact specialized
+    /// engine (e.g., per-column L1-resident heaps, `O(p)` cached matrix-vector updates, and
+    /// deterministic Rayon column parallelism) preserving the invariant PDMP law.
+    fn run_specialized_sticky_zigzag(
+        &self,
+        _config: &StickyZigZagConfig,
+    ) -> Option<StickyZigZagResult> {
         None
     }
 }
@@ -888,10 +903,20 @@ pub fn run_sticky_zigzag<O: LocalFactorOracle>(
         };
     }
 
+    if let Some(ref init_x) = config.init_x {
+        assert_eq!(init_x.len(), d, "init_x length must equal oracle.dim()");
+    }
+    if let Some(ref signs) = config.init_sign {
+        assert_eq!(signs.len(), d, "init_sign length must equal oracle.dim()");
+    }
+
+    if let Some(specialized) = oracle.run_specialized_sticky_zigzag(config) {
+        return specialized;
+    }
+
     let mut rng = Substream::new(config.seed, PhaseDomain::Production, config.chain_id, 0);
 
     let mut x = if let Some(ref init_x) = config.init_x {
-        assert_eq!(init_x.len(), d, "init_x length must equal oracle.dim()");
         init_x.clone()
     } else if let Some(default_x) = oracle.default_init() {
         assert_eq!(
@@ -903,10 +928,6 @@ pub fn run_sticky_zigzag<O: LocalFactorOracle>(
     } else {
         vec![0.0; d]
     };
-
-    if let Some(ref signs) = config.init_sign {
-        assert_eq!(signs.len(), d, "init_sign length must equal oracle.dim()");
-    }
 
     let mut v = vec![0.0; d];
     let mut frozen_sign = vec![0.0; d];
@@ -1121,10 +1142,13 @@ pub fn run_sticky_zigzag<O: LocalFactorOracle>(
             &mut rng,
         );
 
-        // If v[i] changed, reschedule every neighbor j of i (ensuring j's own neighborhood is at t_now).
+        // If v[i] changed, reschedule every active neighbor j of i (ensuring j's own neighborhood
+        // is at t_now). Stuck neighbors (`v[j] == 0.0`) have a constant unstick rate `s_j * kappa_j`
+        // in `LocalFactorOracle`; by the memoryless property of the exponential clock, their
+        // scheduled `Unstick` event is unaffected by neighbor velocity flips and is skipped.
         if velocity_changed {
             for &j in nbrs_i {
-                if j == i {
+                if j == i || v[j] == 0.0 {
                     continue;
                 }
                 // Preserve simultaneous HitZero events at `t_now`: advancing `j` to `t_now`
@@ -1134,7 +1158,7 @@ pub fn run_sticky_zigzag<O: LocalFactorOracle>(
                     continue;
                 }
                 let mut nbr_advanced = false;
-                if !clique_neighbors && v[j] != 0.0 {
+                if !clique_neighbors {
                     for &m in oracle.neighbors(j) {
                         if stats.advance_coord(m, t_now, &mut x, &v, &mut last_t) {
                             if let Some(ref mut tr) = ref_tracker {
@@ -2491,6 +2515,717 @@ impl SparsePrecisionCholeskyOracle {
         }
         omega
     }
+
+    /// Check whether the stored scatter matrix `S` is exact-bit symmetric (`S[r, c] == S[c, r]`),
+    /// allowing contiguous row-slice reads for column updates `S[:, i] * dv`.
+    fn scatter_is_symmetric(&self) -> bool {
+        let p = self.p;
+        for r in 0..p {
+            let row_base = r * p;
+            for c in (r + 1)..p {
+                if self.scatter[row_base + c].to_bits() != self.scatter[c * p + r].to_bits() {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Run a single decoupled Cholesky column `col` (`rows col..p`, length `len = p - col`)
+    /// using an L1-resident per-column heap, `O(len)` cached `(quad_x, quad_v)` updates with
+    /// periodic full re-anchoring every 1024 events, and deterministic per-column `Substream`.
+    #[allow(clippy::too_many_arguments)]
+    fn run_single_column(
+        &self,
+        col: usize,
+        config: &StickyZigZagConfig,
+        snap_times: &[f64],
+        symm_scatter: bool,
+    ) -> CholeskyColResult {
+        const REANCHOR_INTERVAL: u64 = 1024;
+
+        let p = self.p;
+        let len = p - col;
+        let start = self.col_start[col];
+        let inv_prior_var = self.inv_prior_var;
+        let n_obs = self.n_obs;
+        let gamma_len = ((len as f64) + 4.0) * f64::EPSILON;
+
+        let mut rng = Substream::new(
+            config.seed,
+            PhaseDomain::Production,
+            u32::try_from(col).unwrap_or(u32::MAX),
+            u64::from(config.chain_id),
+        );
+
+        let mut x = vec![0.0_f64; len];
+        if let Some(ref init_x) = config.init_x {
+            x.copy_from_slice(&init_x[start..start + len]);
+        } else {
+            let s_jj = self.scatter[col * p + col].max(0.0);
+            x[0] = (n_obs / (s_jj + inv_prior_var).max(1e-6)).sqrt();
+        }
+
+        let prior_mean = &self.prior_mean[start..start + len];
+        let mut s_row_l1 = vec![0.0_f64; len];
+        for a in 0..len {
+            let row_base = (col + a) * p + col;
+            let s_row = &self.scatter[row_base..row_base + len];
+            let mut l1 = 0.0_f64;
+            for &val in s_row {
+                l1 += val.abs();
+            }
+            s_row_l1[a] = l1;
+        }
+
+        // Compute initial quad_x = S_sub * x so init_sign == None can choose downhill signs.
+        let mut quad_x = vec![0.0_f64; len];
+        let mut quad_v = vec![0.0_f64; len];
+        for a in 0..len {
+            let row_base = (col + a) * p + col;
+            let s_row = &self.scatter[row_base..row_base + len];
+            let mut qx = 0.0_f64;
+            for b in 0..len {
+                qx += s_row[b] * x[b];
+            }
+            quad_x[a] = qx;
+        }
+
+        let mut v = vec![0.0_f64; len];
+        let mut frozen_sign = vec![0.0_f64; len];
+        let mut inv_unstick_rate = vec![0.0_f64; len];
+        let mut has_sticky = vec![false; len];
+
+        for k in 0..len {
+            let global_k = start + k;
+            let scale = if self.preconditioned {
+                self.vel_scales[global_k]
+            } else {
+                1.0
+            };
+            let dir = if let Some(ref signs) = config.init_sign {
+                if signs[global_k] < 0.0 { -1.0 } else { 1.0 }
+            } else {
+                let prior_grad = (x[k] - prior_mean[k]) * inv_prior_var;
+                let g0 = if k == 0 {
+                    if x[0] <= 0.0 {
+                        f64::NEG_INFINITY
+                    } else {
+                        quad_x[0] + prior_grad - n_obs / x[0]
+                    }
+                } else {
+                    quad_x[k] + prior_grad
+                };
+                if g0 > 0.0 {
+                    -1.0
+                } else if g0 < 0.0 {
+                    1.0
+                } else if rng.uniform_f64() < 0.5 {
+                    -1.0
+                } else {
+                    1.0
+                }
+            };
+            let signed_vel = dir * scale;
+            frozen_sign[k] = signed_vel;
+            let kappa = if k == 0 { 0.0 } else { self.kappa };
+            let unstick_rate = scale * kappa;
+            if unstick_rate > 0.0 {
+                inv_unstick_rate[k] = 1.0 / unstick_rate;
+            }
+            has_sticky[k] = kappa > 0.0;
+            v[k] = signed_vel;
+        }
+
+        // Recompute quad_x = S_sub * x, quad_v = S_sub * v, and scalar error bounds.
+        let reanchor_quad = |x_cur: &[f64],
+                             v_cur: &[f64],
+                             qx_out: &mut [f64],
+                             qv_out: &mut [f64]|
+         -> (f64, f64, f64, f64) {
+            let mut max_x = 0.0_f64;
+            let mut max_v = 0.0_f64;
+            for b in 0..len {
+                max_x = max_x.max(x_cur[b].abs());
+                max_v = max_v.max(v_cur[b].abs());
+            }
+            for a in 0..len {
+                let row_base = (col + a) * p + col;
+                let s_row = &self.scatter[row_base..row_base + len];
+                let mut qx = 0.0_f64;
+                let mut qv = 0.0_f64;
+                for b in 0..len {
+                    let s_ab = s_row[b];
+                    qx += s_ab * x_cur[b];
+                    qv += s_ab * v_cur[b];
+                }
+                qx_out[a] = qx;
+                qv_out[a] = qv;
+            }
+            (max_x, max_v, gamma_len * max_x, gamma_len * max_v)
+        };
+        let (mut max_abs_x, mut max_abs_v, mut err_qx_scale, mut err_qv_scale) =
+            reanchor_quad(&x, &v, &mut quad_x, &mut quad_v);
+
+        let mut bound_a = vec![0.0_f64; len];
+        let mut bound_b = vec![0.0_f64; len];
+        let mut bound_t0 = vec![0.0_f64; len];
+        let mut heap = IndexedEventHeap::new(len);
+
+        let schedule_local = |k: usize,
+                              t_now: f64,
+                              x_cur: &[f64],
+                              v_cur: &[f64],
+                              qx: &[f64],
+                              qv: &[f64],
+                              eqx_s: f64,
+                              eqv_s: f64,
+                              ba: &mut [f64],
+                              bb: &mut [f64],
+                              bt0: &mut [f64],
+                              hp: &mut IndexedEventHeap,
+                              r: &mut Substream| {
+            let vk = v_cur[k];
+            if vk == 0.0 {
+                let inv_rate = inv_unstick_rate[k];
+                if inv_rate > 0.0 {
+                    let e_draw = -r.uniform_f64().ln();
+                    let t_ev = t_now + e_draw * inv_rate;
+                    if t_ev < config.total_time {
+                        hp.upsert(k, t_ev, EventKind::Unstick);
+                        return;
+                    }
+                }
+                hp.remove(k);
+                return;
+            }
+
+            let xk = x_cur[k];
+            let abs_vk_l1 = vk.abs() * s_row_l1[k];
+            let a_lin = vk * (qx[k] + (xk - prior_mean[k]) * inv_prior_var) + abs_vk_l1 * eqx_s;
+            let b_lin = vk * (qv[k] + vk * inv_prior_var) + abs_vk_l1 * eqv_s;
+
+            let (bound, horizon) = if k != 0 {
+                (LinearRateBound::new(a_lin, b_lin), f64::INFINITY)
+            } else if xk <= 0.0 {
+                if vk < 0.0 {
+                    (LinearRateBound::new(f64::INFINITY, 0.0), 0.0)
+                } else {
+                    (LinearRateBound::new(a_lin, b_lin), 0.0)
+                }
+            } else {
+                let inv_xjj = 1.0 / xk;
+                if vk > 0.0 {
+                    let ratio = vk * inv_xjj;
+                    let a_bar = -n_obs * ratio;
+                    let b_bar = n_obs * ratio * ratio;
+                    (LinearRateBound::new(a_lin + a_bar, b_lin + b_bar), xk / vk)
+                } else {
+                    let w = -vk;
+                    let ratio = w * inv_xjj;
+                    let a_bar = n_obs * ratio;
+                    let b_bar = 2.0 * n_obs * ratio * ratio;
+                    (
+                        LinearRateBound::new(a_lin + a_bar, b_lin + b_bar),
+                        0.5 * xk / w,
+                    )
+                }
+            };
+
+            ba[k] = bound.a;
+            bb[k] = bound.b;
+            bt0[k] = t_now;
+
+            let e_draw = -r.uniform_f64().ln();
+            let dt_refl = bound.sample_time(e_draw);
+            let dt_hit = if xk * vk < 0.0 && has_sticky[k] {
+                -xk / vk
+            } else {
+                f64::INFINITY
+            };
+
+            let (mut dt_next, mut kind) = if dt_refl <= horizon {
+                (dt_refl, EventKind::Reflection)
+            } else {
+                (horizon, EventKind::Refresh)
+            };
+            if dt_hit <= dt_next {
+                dt_next = dt_hit;
+                kind = EventKind::HitZero;
+            }
+            if dt_next.is_finite() {
+                let t_ev = t_now + dt_next;
+                if t_ev < config.total_time {
+                    hp.upsert(k, t_ev, kind);
+                    return;
+                }
+            }
+            hp.remove(k);
+        };
+
+        for k in 0..len {
+            schedule_local(
+                k,
+                0.0,
+                &x,
+                &v,
+                &quad_x,
+                &quad_v,
+                err_qx_scale,
+                err_qv_scale,
+                &mut bound_a,
+                &mut bound_b,
+                &mut bound_t0,
+                &mut heap,
+                &mut rng,
+            );
+        }
+
+        let mut active_time = vec![0.0_f64; len];
+        let mut mean_int = vec![0.0_f64; len];
+        let mut sq_int = vec![0.0_f64; len];
+        let mut col_snapshots: Vec<Vec<f64>> = Vec::with_capacity(snap_times.len());
+        let mut next_snap_idx = 0_usize;
+
+        let mut t_col = 0.0_f64;
+        let mut n_events = 0_u64;
+        let mut n_reflections = 0_u64;
+        let mut n_stick_events = 0_u64;
+        let mut n_thin_rejects = 0_u64;
+        let mut n_bound_violations = 0_u64;
+        let mut hit_max_events = false;
+
+        while let Some(ev) = heap.pop() {
+            if ev.time >= config.total_time {
+                break;
+            }
+            if n_events >= config.max_events {
+                hit_max_events = true;
+                break;
+            }
+
+            let t_now = ev.time;
+            let i = ev.coord as usize;
+
+            while next_snap_idx < snap_times.len() && snap_times[next_snap_idx] <= t_now {
+                let dt_s = snap_times[next_snap_idx] - t_col;
+                let mut snap = Vec::with_capacity(len);
+                for k in 0..len {
+                    snap.push(x[k] + v[k] * dt_s);
+                }
+                col_snapshots.push(snap);
+                next_snap_idx += 1;
+            }
+
+            // Column-synchronized O(len) advance for x, stats, and cached quad_x = S * x.
+            let dt = t_now - t_col;
+            if dt > 0.0 {
+                let t0 = t_col.max(config.burnin_time);
+                let t1 = t_now.min(config.total_time);
+                let obs_dt = t1 - t0;
+                let max_abs_x_old = max_abs_x;
+                let mut new_max_x = 0.0_f64;
+                if obs_dt > 0.0 {
+                    let s_off = t0 - t_col;
+                    let s_end = t1 - t_col;
+                    let obs_dt_third = obs_dt / 3.0;
+                    for a in 0..len {
+                        let va = v[a];
+                        if va != 0.0 {
+                            let xa_old = x[a];
+                            let x0 = xa_old + va * s_off;
+                            let x1 = xa_old + va * s_end;
+                            active_time[a] += obs_dt;
+                            mean_int[a] += f64::midpoint(x0, x1) * obs_dt;
+                            sq_int[a] += (x0 * x0 + x0 * x1 + x1 * x1) * obs_dt_third;
+                            let xa_new = xa_old + va * dt;
+                            x[a] = xa_new;
+                            new_max_x = new_max_x.max(xa_new.abs());
+                        }
+                    }
+                } else {
+                    for a in 0..len {
+                        let va = v[a];
+                        if va != 0.0 {
+                            let xa_new = x[a] + va * dt;
+                            x[a] = xa_new;
+                            new_max_x = new_max_x.max(xa_new.abs());
+                        }
+                    }
+                }
+                max_abs_x = new_max_x;
+                for a in 0..len {
+                    quad_x[a] += quad_v[a] * dt;
+                }
+                let step_mag =
+                    max_abs_x_old + err_qx_scale + (max_abs_v + err_qv_scale) * dt + max_abs_x;
+                err_qx_scale += err_qv_scale * dt + 6.0 * f64::EPSILON * step_mag;
+                t_col = t_now;
+            }
+
+            n_events += 1;
+            let mut velocity_changed = false;
+            let mut dv = 0.0_f64;
+            let mut dx = 0.0_f64;
+
+            match ev.kind {
+                EventKind::Reflection => {
+                    // Exact O(len) dot product for zero-drift thinning evaluation, refreshing quad_x[i].
+                    let s_base = (col + i) * p + col;
+                    let s_slice = &self.scatter[s_base..s_base + len];
+                    let chunks = len / 4;
+                    let mut q0 = 0.0_f64;
+                    let mut q1 = 0.0_f64;
+                    let mut q2 = 0.0_f64;
+                    let mut q3 = 0.0_f64;
+                    for c in 0..chunks {
+                        let k = c * 4;
+                        q0 += s_slice[k] * x[k];
+                        q1 += s_slice[k + 1] * x[k + 1];
+                        q2 += s_slice[k + 2] * x[k + 2];
+                        q3 += s_slice[k + 3] * x[k + 3];
+                    }
+                    let mut exact_qx = (q0 + q1) + (q2 + q3);
+                    for k in (chunks * 4)..len {
+                        exact_qx += s_slice[k] * x[k];
+                    }
+                    quad_x[i] = exact_qx;
+
+                    let prior_grad = (x[i] - prior_mean[i]) * inv_prior_var;
+                    let grad_i = if i == 0 {
+                        if x[0] <= 0.0 {
+                            f64::NEG_INFINITY
+                        } else {
+                            exact_qx + prior_grad - n_obs / x[0]
+                        }
+                    } else {
+                        exact_qx + prior_grad
+                    };
+                    let lambda_actual = (v[i] * grad_i).max(0.0);
+                    let elapsed = (t_now - bound_t0[i]).max(0.0);
+                    let lambda_bar = (bound_a[i] + bound_b[i] * elapsed).max(0.0);
+
+                    if lambda_actual > lambda_bar * (1.0 + 1e-8) + 1e-10 {
+                        n_bound_violations += 1;
+                    }
+
+                    let u = rng.uniform_f64();
+                    if lambda_bar > 0.0 && u * lambda_bar <= lambda_actual {
+                        let v_old = v[i];
+                        v[i] = -v_old;
+                        dv = -2.0 * v_old;
+                        n_reflections += 1;
+                        velocity_changed = true;
+                    } else {
+                        n_thin_rejects += 1;
+                    }
+                }
+                EventKind::HitZero => {
+                    dx = -x[i];
+                    dv = -v[i];
+                    x[i] = 0.0;
+                    frozen_sign[i] = v[i];
+                    v[i] = 0.0;
+                    n_stick_events += 1;
+                    velocity_changed = true;
+                }
+                EventKind::Unstick => {
+                    dx = -x[i];
+                    dv = frozen_sign[i];
+                    x[i] = 0.0;
+                    v[i] = frozen_sign[i];
+                    velocity_changed = true;
+                }
+                EventKind::Refresh => {}
+            }
+
+            if n_events.is_multiple_of(REANCHOR_INTERVAL) {
+                let (mx, mv, ex, ev_s) = reanchor_quad(&x, &v, &mut quad_x, &mut quad_v);
+                max_abs_x = mx;
+                max_abs_v = mv;
+                err_qx_scale = ex;
+                err_qv_scale = ev_s;
+            } else if velocity_changed {
+                // O(len) pure FMA update of quad_v (and quad_x if snapped to zero).
+                if symm_scatter {
+                    let s_row_i = &self.scatter[(col + i) * p + col..(col + i) * p + col + len];
+                    if dx == 0.0 {
+                        for a in 0..len {
+                            quad_v[a] += s_row_i[a] * dv;
+                        }
+                    } else {
+                        for a in 0..len {
+                            let s_ai = s_row_i[a];
+                            quad_v[a] += s_ai * dv;
+                            quad_x[a] += s_ai * dx;
+                        }
+                    }
+                } else {
+                    for a in 0..len {
+                        let s_ai = self.scatter[(col + a) * p + (col + i)];
+                        quad_v[a] += s_ai * dv;
+                        if dx != 0.0 {
+                            quad_x[a] += s_ai * dx;
+                        }
+                    }
+                }
+                max_abs_v = max_abs_v.max(v[i].abs());
+                err_qv_scale += 6.0 * f64::EPSILON * (max_abs_v + err_qv_scale + dv.abs());
+                if dx != 0.0 {
+                    err_qx_scale += 6.0 * f64::EPSILON * (max_abs_x + err_qx_scale + dx.abs());
+                }
+            }
+
+            // Always reschedule coordinate i.
+            schedule_local(
+                i,
+                t_now,
+                &x,
+                &v,
+                &quad_x,
+                &quad_v,
+                err_qx_scale,
+                err_qv_scale,
+                &mut bound_a,
+                &mut bound_b,
+                &mut bound_t0,
+                &mut heap,
+                &mut rng,
+            );
+
+            // If velocity changed, reschedule only active (non-stuck) neighbors in this column.
+            if velocity_changed {
+                for j in 0..len {
+                    if j == i || v[j] == 0.0 || heap.is_pending_hit_zero_at(j, t_now) {
+                        continue;
+                    }
+                    schedule_local(
+                        j,
+                        t_now,
+                        &x,
+                        &v,
+                        &quad_x,
+                        &quad_v,
+                        err_qx_scale,
+                        err_qv_scale,
+                        &mut bound_a,
+                        &mut bound_b,
+                        &mut bound_t0,
+                        &mut heap,
+                        &mut rng,
+                    );
+                }
+            }
+        }
+
+        let final_time = if hit_max_events {
+            t_col
+        } else {
+            config.total_time
+        };
+
+        while next_snap_idx < snap_times.len() && snap_times[next_snap_idx] <= final_time {
+            let dt_s = snap_times[next_snap_idx] - t_col;
+            let mut snap = Vec::with_capacity(len);
+            for k in 0..len {
+                snap.push(x[k] + v[k] * dt_s);
+            }
+            col_snapshots.push(snap);
+            next_snap_idx += 1;
+        }
+
+        // Flush column stats to final_time.
+        let dt_rem = final_time - t_col;
+        if dt_rem > 0.0 {
+            let t0 = t_col.max(config.burnin_time);
+            let t1 = final_time.min(config.total_time);
+            let obs_dt = t1 - t0;
+            if obs_dt > 0.0 {
+                let s_off = t0 - t_col;
+                let s_end = t1 - t_col;
+                let obs_dt_third = obs_dt / 3.0;
+                for a in 0..len {
+                    let va = v[a];
+                    if va != 0.0 {
+                        let xa_old = x[a];
+                        let x0 = xa_old + va * s_off;
+                        let x1 = xa_old + va * s_end;
+                        active_time[a] += obs_dt;
+                        mean_int[a] += f64::midpoint(x0, x1) * obs_dt;
+                        sq_int[a] += (x0 * x0 + x0 * x1 + x1 * x1) * obs_dt_third;
+                        x[a] = xa_old + va * dt_rem;
+                    }
+                }
+            } else {
+                for a in 0..len {
+                    if v[a] != 0.0 {
+                        x[a] += v[a] * dt_rem;
+                    }
+                }
+            }
+        }
+
+        let obs_time = (final_time - config.burnin_time).max(0.0);
+        let mut inclusion_probs = Vec::with_capacity(len);
+        let mut posterior_mean = Vec::with_capacity(len);
+        let mut posterior_sd = Vec::with_capacity(len);
+
+        if obs_time > 0.0 {
+            for k in 0..len {
+                let p_inc = (active_time[k] / obs_time).clamp(0.0, 1.0);
+                let mean = mean_int[k] / obs_time;
+                let second_moment = sq_int[k] / obs_time;
+                let var = (second_moment - mean * mean).max(0.0);
+                inclusion_probs.push(p_inc);
+                posterior_mean.push(mean);
+                posterior_sd.push(var.sqrt());
+            }
+        } else {
+            for k in 0..len {
+                inclusion_probs.push(if v[k] == 0.0 { 0.0 } else { 1.0 });
+                posterior_mean.push(x[k]);
+                posterior_sd.push(0.0);
+            }
+        }
+
+        CholeskyColResult {
+            inclusion_probs,
+            posterior_mean,
+            posterior_sd,
+            col_snapshots,
+            n_events,
+            n_reflections,
+            n_stick_events,
+            n_thin_rejects,
+            n_bound_violations,
+            final_time,
+        }
+    }
+
+    /// Execute the column-factored Sticky Zig-Zag sampler across all `p` decoupled columns.
+    ///
+    /// Uses deterministic per-column `Substream(seed, Production, col, chain_id)`, so `parallel = true`
+    /// and `parallel = false` produce **bit-identical** outputs (`0.0e0` difference).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `config.total_time <= 0.0`, `config.burnin_time < 0.0`,
+    /// `config.burnin_time > config.total_time`, or if `init_x` / `init_sign` lengths
+    /// do not match `self.dim()`.
+    #[must_use]
+    pub fn run_column_factored(
+        &self,
+        config: &StickyZigZagConfig,
+        parallel: bool,
+    ) -> StickyZigZagResult {
+        let d = self.coords.len();
+        assert!(
+            config.total_time.is_finite() && config.total_time > 0.0,
+            "total_time must be finite and positive"
+        );
+        assert!(
+            config.burnin_time.is_finite()
+                && config.burnin_time >= 0.0
+                && config.burnin_time <= config.total_time,
+            "burnin_time must lie in [0, total_time]"
+        );
+        if let Some(ref init_x) = config.init_x {
+            assert_eq!(init_x.len(), d, "init_x length must equal oracle.dim()");
+        }
+        if let Some(ref signs) = config.init_sign {
+            assert_eq!(signs.len(), d, "init_sign length must equal oracle.dim()");
+        }
+
+        let snap_times: Vec<f64> =
+            if config.n_snapshots > 0 && config.total_time > config.burnin_time {
+                let span = config.total_time - config.burnin_time;
+                let m = config.n_snapshots;
+                (1..=m)
+                    .map(|idx| config.burnin_time + span * (idx as f64) / (m as f64))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+
+        let symm_scatter = self.scatter_is_symmetric();
+
+        #[cfg(feature = "parallel")]
+        let col_results: Vec<CholeskyColResult> = if parallel && self.p >= 2 {
+            (0..self.p)
+                .into_par_iter()
+                .map(|col| self.run_single_column(col, config, &snap_times, symm_scatter))
+                .collect()
+        } else {
+            (0..self.p)
+                .map(|col| self.run_single_column(col, config, &snap_times, symm_scatter))
+                .collect()
+        };
+
+        #[cfg(not(feature = "parallel"))]
+        let col_results: Vec<CholeskyColResult> = {
+            let _ = parallel;
+            (0..self.p)
+                .map(|col| self.run_single_column(col, config, &snap_times, symm_scatter))
+                .collect()
+        };
+
+        let mut inclusion_probs = Vec::with_capacity(d);
+        let mut posterior_mean = Vec::with_capacity(d);
+        let mut posterior_sd = Vec::with_capacity(d);
+        let mut n_events = 0_u64;
+        let mut n_reflections = 0_u64;
+        let mut n_stick_events = 0_u64;
+        let mut n_thin_rejects = 0_u64;
+        let mut n_bound_violations = 0_u64;
+        let mut final_time = config.total_time;
+        let min_snaps = col_results
+            .iter()
+            .map(|r| r.col_snapshots.len())
+            .min()
+            .unwrap_or(0);
+        let mut snapshots = vec![Vec::with_capacity(d); min_snaps];
+
+        for cr in col_results {
+            inclusion_probs.extend_from_slice(&cr.inclusion_probs);
+            posterior_mean.extend_from_slice(&cr.posterior_mean);
+            posterior_sd.extend_from_slice(&cr.posterior_sd);
+            for s in 0..min_snaps {
+                snapshots[s].extend_from_slice(&cr.col_snapshots[s]);
+            }
+            n_events += cr.n_events;
+            n_reflections += cr.n_reflections;
+            n_stick_events += cr.n_stick_events;
+            n_thin_rejects += cr.n_thin_rejects;
+            n_bound_violations += cr.n_bound_violations;
+            final_time = final_time.min(cr.final_time);
+        }
+
+        StickyZigZagResult {
+            inclusion_probs,
+            posterior_mean,
+            posterior_sd,
+            snapshots,
+            n_events,
+            n_reflections,
+            n_stick_events,
+            n_thin_rejects,
+            n_bound_violations,
+            final_time,
+        }
+    }
+}
+
+struct CholeskyColResult {
+    inclusion_probs: Vec<f64>,
+    posterior_mean: Vec<f64>,
+    posterior_sd: Vec<f64>,
+    col_snapshots: Vec<Vec<f64>>,
+    n_events: u64,
+    n_reflections: u64,
+    n_stick_events: u64,
+    n_thin_rejects: u64,
+    n_bound_violations: u64,
+    final_time: f64,
 }
 
 impl LocalFactorOracle for SparsePrecisionCholeskyOracle {
@@ -2683,6 +3418,21 @@ impl LocalFactorOracle for SparsePrecisionCholeskyOracle {
 
     fn default_init(&self) -> Option<Vec<f64>> {
         Some(self.feasible_init())
+    }
+
+    fn run_specialized_sticky_zigzag(
+        &self,
+        config: &StickyZigZagConfig,
+    ) -> Option<StickyZigZagResult> {
+        // Preserve exact global max_events truncation semantics for tiny budgets on multi-column runs.
+        if self.p > 1 && config.max_events < (self.p as u64).saturating_mul(64) {
+            return None;
+        }
+        #[cfg(feature = "parallel")]
+        let use_par = self.p >= 4;
+        #[cfg(not(feature = "parallel"))]
+        let use_par = false;
+        Some(self.run_column_factored(config, use_par))
     }
 }
 
@@ -3434,6 +4184,153 @@ mod tests {
                     heap_entry_less(a, b),
                     i < j,
                     "ordering mismatch at ({i}, {j}) for {a:?} vs {b:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_cholesky_column_factored_ill_conditioned_reanchor_and_bit_identity() {
+        // Build an ill-conditioned SPD scatter matrix S with condition number 1e6 via
+        // Householder reflection: S = (I - 2 u u^T) diag(lambda) (I - 2 u u^T).
+        let make_ill_cond_scatter = |p: usize, cond: f64| -> Vec<f64> {
+            let mut u = vec![0.0_f64; p];
+            let mut norm2 = 0.0_f64;
+            for i in 0..p {
+                let val = ((i as f64) + 1.0).sin() + 0.5;
+                u[i] = val;
+                norm2 += val * val;
+            }
+            let inv_norm = 1.0 / norm2.sqrt();
+            for v in &mut u {
+                *v *= inv_norm;
+            }
+            // Orthogonal Q = I - 2 u u^T
+            let mut q = vec![0.0_f64; p * p];
+            for r in 0..p {
+                for c in 0..p {
+                    q[r * p + c] = if r == c { 1.0 } else { 0.0 } - 2.0 * u[r] * u[c];
+                }
+            }
+            let mut s = vec![0.0_f64; p * p];
+            for k in 0..p {
+                let frac = if p <= 1 {
+                    0.0
+                } else {
+                    (k as f64) / ((p - 1) as f64)
+                };
+                let lam = cond.powf(frac);
+                for r in 0..p {
+                    let q_rk = q[r * p + k] * lam;
+                    for c in 0..p {
+                        s[r * p + c] += q_rk * q[c * p + k];
+                    }
+                }
+            }
+            // Enforce exact bit symmetry
+            for r in 0..p {
+                for c in (r + 1)..p {
+                    let avg = f64::midpoint(s[r * p + c], s[c * p + r]);
+                    s[r * p + c] = avg;
+                    s[c * p + r] = avg;
+                }
+            }
+            s
+        };
+
+        // 1. Ill-conditioned cond = 1e6 stress test with > 50,000 events (exercising multiple
+        //    1024-event re-anchors per column) asserting n_bound_violations == 0 and exact
+        //    bit-identity between serial and parallel columns.
+        let p_stress = 20_usize;
+        let scatter = make_ill_cond_scatter(p_stress, 1e6);
+        let oracle = SparsePrecisionCholeskyOracle::new(p_stress, 1000, scatter, 2.0, 0.5);
+        let cfg = StickyZigZagConfig {
+            total_time: 2000.0,
+            burnin_time: 200.0,
+            max_events: 5_000_000,
+            seed: 98765,
+            chain_id: 3,
+            n_snapshots: 5,
+            init_x: None,
+            init_sign: None,
+        };
+        let seq = oracle.run_column_factored(&cfg, false);
+        let par = oracle.run_column_factored(&cfg, true);
+
+        assert!(
+            seq.n_events > 50_000,
+            "stress test must exceed 50,000 events to exercise multiple 1024-event re-anchors, got {}",
+            seq.n_events
+        );
+        assert_eq!(
+            seq.n_bound_violations, 0,
+            "ill-conditioned cond=1e6 Cholesky must have zero bound violations"
+        );
+        assert_eq!(seq.n_events, par.n_events);
+        assert_eq!(seq.n_reflections, par.n_reflections);
+        assert_eq!(seq.n_stick_events, par.n_stick_events);
+        assert_eq!(seq.n_thin_rejects, par.n_thin_rejects);
+        assert_eq!(seq.n_bound_violations, par.n_bound_violations);
+        assert_eq!(seq.final_time.to_bits(), par.final_time.to_bits());
+        assert_eq!(seq.snapshots.len(), 5);
+        assert_eq!(par.snapshots.len(), 5);
+        for i in 0..oracle.dim() {
+            assert_eq!(
+                seq.inclusion_probs[i].to_bits(),
+                par.inclusion_probs[i].to_bits(),
+                "serial vs parallel inclusion_probs mismatch at {i}"
+            );
+            assert_eq!(
+                seq.posterior_mean[i].to_bits(),
+                par.posterior_mean[i].to_bits(),
+                "serial vs parallel posterior_mean mismatch at {i}"
+            );
+            assert_eq!(
+                seq.posterior_sd[i].to_bits(),
+                par.posterior_sd[i].to_bits(),
+                "serial vs parallel posterior_sd mismatch at {i}"
+            );
+        }
+        for s in 0..5 {
+            for i in 0..oracle.dim() {
+                assert_eq!(
+                    seq.snapshots[s][i].to_bits(),
+                    par.snapshots[s][i].to_bits(),
+                    "serial vs parallel snapshot[{s}][{i}] mismatch"
+                );
+            }
+        }
+        for j in 0..p_stress {
+            let idx = SparsePrecisionCholeskyOracle::lower_tri_index(p_stress, j, j);
+            assert!(
+                seq.posterior_mean[idx].is_finite() && seq.posterior_mean[idx] > 0.0,
+                "diagonal ({j},{j}) must stay finite and strictly positive"
+            );
+        }
+
+        // 2. Edge dimensions p = 1, 2, 50: verify zero bound violations and serial/parallel bit-identity.
+        for &p in &[1_usize, 2, 50] {
+            let s = make_ill_cond_scatter(p, 1e3);
+            let o = SparsePrecisionCholeskyOracle::new(p, 200, s, 2.0, 0.02);
+            let c = StickyZigZagConfig {
+                total_time: 10.0,
+                burnin_time: 2.0,
+                max_events: 1_000_000,
+                seed: 100 + p as u64,
+                chain_id: 0,
+                n_snapshots: 2,
+                init_x: None,
+                init_sign: None,
+            };
+            let r_seq = o.run_column_factored(&c, false);
+            let r_par = o.run_column_factored(&c, true);
+            assert_eq!(r_seq.n_bound_violations, 0, "p={p} bound violation");
+            assert_eq!(r_seq.n_events, r_par.n_events, "p={p} n_events mismatch");
+            for i in 0..o.dim() {
+                assert_eq!(
+                    r_seq.posterior_mean[i].to_bits(),
+                    r_par.posterior_mean[i].to_bits(),
+                    "p={p} posterior_mean[{i}] mismatch"
                 );
             }
         }
