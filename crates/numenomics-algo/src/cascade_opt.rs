@@ -47,7 +47,17 @@ use core::cmp::Ordering;
 use core::fmt;
 use std::collections::BinaryHeap;
 
-use faer::{Mat, Side};
+use faer::diag::Diag;
+use faer::dyn_stack::{MemBuffer, MemStack};
+use faer::linalg::cholesky::llt::factor::{
+    LltRegularization, cholesky_in_place, cholesky_in_place_scratch,
+};
+use faer::linalg::evd::{ComputeEigenvectors, self_adjoint_evd, self_adjoint_evd_scratch};
+use faer::linalg::matmul::matmul;
+use faer::linalg::triangular_solve::{
+    solve_lower_triangular_in_place, solve_upper_triangular_in_place,
+};
+use faer::{Accum, Mat, MatMut, MatRef, Par, Spec};
 use numenomics_core::rng::{PhaseDomain, Substream};
 use serde::{Deserialize, Serialize};
 
@@ -931,17 +941,36 @@ fn isotropic_centre(xs: &[&Vec<f64>], fs: &[f64]) -> Option<Vec<f64>> {
         let var = xs.iter().map(|x| (feat(x, k) - mean).powi(2)).sum::<f64>() / n as f64;
         scale[k] = var.sqrt().max(1e-12);
     }
-    let mut ata = Mat::<f64>::zeros(p, p);
-    let mut atb = vec![0.0; p];
-    for (x, &f) in xs.iter().zip(fs) {
-        let row: Vec<f64> = (0..p).map(|k| feat(x, k) / scale[k]).collect();
-        for a in 0..p {
-            atb[a] += row[a] * f;
-            for b in 0..p {
-                ata[(a, b)] += row[a] * row[b];
-            }
+    let mut a_buf = vec![0.0; n * p];
+    for (row_idx, x) in xs.iter().enumerate() {
+        let dst = &mut a_buf[row_idx * p..(row_idx + 1) * p];
+        dst[0] = 1.0;
+        dst[1] = dot(x, x) / scale[1];
+        for j in 0..d {
+            dst[j + 2] = x[j] / scale[j + 2];
         }
     }
+    let mut ata = Mat::<f64>::zeros(p, p);
+    let mut atb = vec![0.0; p];
+    let a_ref = MatRef::from_row_major_slice(&a_buf, n, p);
+    let f_ref = MatRef::from_column_major_slice(fs, n, 1);
+    let atb_mut = MatMut::from_column_major_slice_mut(&mut atb, p, 1);
+    matmul(
+        ata.as_mut(),
+        Accum::Replace,
+        a_ref.transpose(),
+        a_ref,
+        1.0,
+        Par::Seq,
+    );
+    matmul(
+        atb_mut,
+        Accum::Replace,
+        a_ref.transpose(),
+        f_ref,
+        1.0,
+        Par::Seq,
+    );
     let tr: f64 = (0..p).map(|i| ata[(i, i)]).sum::<f64>() / p as f64;
     for i in 0..p {
         ata[(i, i)] += 1e-12 * tr;
@@ -958,39 +987,34 @@ fn isotropic_centre(xs: &[&Vec<f64>], fs: &[f64]) -> Option<Vec<f64>> {
 
 fn solve_spd(a: &Mat<f64>, b: &[f64]) -> Option<Vec<f64>> {
     let n = a.nrows();
-    let mut l = Mat::<f64>::zeros(n, n);
+    if n == 0 {
+        return Some(Vec::new());
+    }
+    let mut chol = a.clone();
+    let mut mem = MemBuffer::new(cholesky_in_place_scratch::<f64>(
+        n,
+        Par::Seq,
+        Spec::default(),
+    ));
+    cholesky_in_place(
+        chol.as_mut(),
+        LltRegularization::default(),
+        Par::Seq,
+        MemStack::new(&mut mem),
+        Spec::default(),
+    )
+    .ok()?;
     for i in 0..n {
-        for j in 0..=i {
-            let mut s = a[(i, j)];
-            for k in 0..j {
-                s -= l[(i, k)] * l[(j, k)];
-            }
-            if i == j {
-                if !(s > 0.0) {
-                    return None;
-                }
-                l[(i, i)] = s.sqrt();
-            } else {
-                l[(i, j)] = s / l[(j, j)];
-            }
+        let diag = chol[(i, i)];
+        if !(diag > 0.0 && diag.is_finite()) {
+            return None;
         }
     }
     let mut y = b.to_vec();
-    for i in 0..n {
-        let mut s = y[i];
-        for k in 0..i {
-            s -= l[(i, k)] * y[k];
-        }
-        y[i] = s / l[(i, i)];
-    }
-    for i in (0..n).rev() {
-        let mut s = y[i];
-        for k in (i + 1)..n {
-            s -= l[(k, i)] * y[k];
-        }
-        y[i] = s / l[(i, i)];
-    }
-    Some(y)
+    let mut y_col = MatMut::from_column_major_slice_mut(&mut y, n, 1);
+    solve_lower_triangular_in_place(chol.as_ref(), y_col.as_mut(), Par::Seq);
+    solve_upper_triangular_in_place(chol.transpose(), y_col, Par::Seq);
+    y.iter().all(|v| v.is_finite()).then_some(y)
 }
 
 fn descend<O: OptOracle + ?Sized>(
@@ -1008,6 +1032,60 @@ fn descend<O: OptOracle + ?Sized>(
     Ok((loc.x, loc.f))
 }
 
+/// Compute `(tr(C), ||C||_F^2)` for `C = (1 / (m - 1)) * G_c^T G_c` where `G_c` is row-major
+/// `[m, d]`, using `O(m d)` trace identity `tr(C) = ||G_c||_F^2 / (m - 1)` and cyclic Frobenius
+/// duality `||C||_F^2 = ||G_c G_c^T||_F^2 / (m - 1)^2` when `m < d` (via BLAS-3 `Par::Seq`).
+fn covariance_trace_and_frob_sq(gc: &[f64], m: usize, d: usize) -> (f64, f64) {
+    if m < 2 || d == 0 {
+        return (0.0, 0.0);
+    }
+    let alpha = 1.0 / (m - 1) as f64;
+    let sum_sq: f64 = gc.iter().map(|&v| v * v).sum();
+    let tr = alpha * sum_sq;
+    if tr <= 0.0 {
+        return (tr, 0.0);
+    }
+    let gc_ref = MatRef::from_row_major_slice(gc, m, d);
+    let fro = if m < d {
+        let mut gram = Mat::<f64>::zeros(m, m);
+        matmul(
+            gram.as_mut(),
+            Accum::Replace,
+            gc_ref,
+            gc_ref.transpose(),
+            alpha,
+            Par::Seq,
+        );
+        let mut acc = 0.0;
+        for col in 0..m {
+            for row in 0..m {
+                let v = gram[(row, col)];
+                acc += v * v;
+            }
+        }
+        acc
+    } else {
+        let mut gram = Mat::<f64>::zeros(d, d);
+        matmul(
+            gram.as_mut(),
+            Accum::Replace,
+            gc_ref.transpose(),
+            gc_ref,
+            alpha,
+            Par::Seq,
+        );
+        let mut acc = 0.0;
+        for col in 0..d {
+            for row in 0..d {
+                let v = gram[(row, col)];
+                acc += v * v;
+            }
+        }
+        acc
+    };
+    (tr, fro)
+}
+
 /// Antithetic Gaussian-smoothed gradient at scale `sigma`; returns the unit descent direction of
 /// the smoothed objective and whether its mean is significantly non-zero.
 fn smoothed_gradient<O: OptOracle + ?Sized>(
@@ -1018,43 +1096,49 @@ fn smoothed_gradient<O: OptOracle + ?Sized>(
 ) -> R<(Vec<f64>, bool)> {
     let d = x.len();
     let n_pairs = d.max(8);
-    let mut gs = vec![vec![0.0; d]; n_pairs];
+    let mut gs = vec![0.0; n_pairs * d];
     let mut u = vec![0.0; d];
+    let mut xp = vec![0.0; d];
+    let mut xm = vec![0.0; d];
     let mut g1 = vec![0.0; d];
     let mut g2 = vec![0.0; d];
-    for gk in &mut gs {
+    let mut gbar = vec![0.0; d];
+    for k in 0..n_pairs {
         rng.fill_normal_f64(&mut u);
-        let mut xp: Vec<f64> = (0..d).map(|i| x[i] + sigma * u[i]).collect();
-        let mut xm: Vec<f64> = (0..d).map(|i| x[i] - sigma * u[i]).collect();
+        for i in 0..d {
+            xp[i] = x[i] + sigma * u[i];
+            xm[i] = x[i] - sigma * u[i];
+        }
         obj.clip(&mut xp);
         obj.clip(&mut xm);
         obj.vg(&xp, &mut g1)?;
         obj.vg(&xm, &mut g2)?;
+        let row = &mut gs[k * d..(k + 1) * d];
         for i in 0..d {
-            gk[i] = 0.5 * (g1[i] + g2[i]);
+            let val = 0.5 * (g1[i] + g2[i]);
+            row[i] = val;
+            gbar[i] += val;
         }
     }
-    let gbar: Vec<f64> = (0..d)
-        .map(|i| gs.iter().map(|g| g[i]).sum::<f64>() / n_pairs as f64)
-        .collect();
+    let inv_n = 1.0 / n_pairs as f64;
+    for v in &mut gbar {
+        *v *= inv_n;
+    }
     let nrm = norm(&gbar);
     if nrm == 0.0 || !nrm.is_finite() {
         return Ok((vec![0.0; d], false));
     }
-    let mut cov = vec![0.0; d * d];
-    for g in &gs {
-        for a in 0..d {
-            for b in 0..d {
-                cov[a * d + b] += (g[a] - gbar[a]) * (g[b] - gbar[b]) / (n_pairs - 1) as f64;
-            }
+    for k in 0..n_pairs {
+        let row = &mut gs[k * d..(k + 1) * d];
+        for i in 0..d {
+            row[i] -= gbar[i];
         }
     }
     let unit: Vec<f64> = gbar.iter().map(|v| v / nrm).collect();
-    let tr: f64 = (0..d).map(|i| cov[i * d + i]).sum();
+    let (tr, fro) = covariance_trace_and_frob_sq(&gs, n_pairs, d);
     if tr <= 0.0 {
         return Ok((unit, true));
     }
-    let fro: f64 = cov.iter().map(|v| v * v).sum();
     let k_eff = (tr * tr / fro.max(1e-300)).max(1.0);
     let t_stat = n_pairs as f64 * nrm * nrm / tr;
     Ok((unit, t_stat > 1.0 + 4.0 * (2.0 / k_eff).sqrt()))
@@ -1195,7 +1279,8 @@ fn basin_search<O: OptOracle + ?Sized>(
 // Stage 3: IPOP-CMA-ES
 // ---------------------------------------------------------------------------
 
-/// Symmetric eigendecomposition `C = B diag(D^2) B^T` via `faer` (returns `(B row-major, D)`).
+/// Symmetric eigendecomposition `C = B diag(D^2) B^T` via explicit `Par::Seq` `faer` EVD
+/// (returns `(B row-major, D)`).
 fn sym_eigen(cov: &[f64], n: usize) -> Option<(Vec<f64>, Vec<f64>)> {
     let m = Mat::from_fn(n, n, |i, j| {
         if i >= j {
@@ -1204,9 +1289,24 @@ fn sym_eigen(cov: &[f64], n: usize) -> Option<(Vec<f64>, Vec<f64>)> {
             cov[j * n + i]
         }
     });
-    let evd = m.self_adjoint_eigen(Side::Lower).ok()?;
-    let s = evd.S();
-    let u = evd.U();
+    let mut s_diag = Diag::<f64>::zeros(n);
+    let mut u = Mat::<f64>::zeros(n, n);
+    let mut mem = MemBuffer::new(self_adjoint_evd_scratch::<f64>(
+        n,
+        ComputeEigenvectors::Yes,
+        Par::Seq,
+        Spec::default(),
+    ));
+    self_adjoint_evd(
+        m.as_ref(),
+        s_diag.as_mut(),
+        Some(u.as_mut()),
+        Par::Seq,
+        MemStack::new(&mut mem),
+        Spec::default(),
+    )
+    .ok()?;
+    let s = s_diag.column_vector();
     let mut b = vec![0.0; n * n];
     for i in 0..n {
         for j in 0..n {
@@ -1292,27 +1392,35 @@ fn cmaes_ipop<O: OptOracle + ?Sized>(
         let mut run_best = f64::INFINITY;
         let mut zs = vec![0.0; lam * n];
         let mut ys = vec![0.0; lam * n];
+        let mut y_w = vec![0.0; mu * n];
         let mut fit = vec![0.0; lam];
         loop {
             generation += 1;
             rng.fill_normal_f64(&mut zs);
-            for k in 0..lam {
-                let z = &zs[k * n..(k + 1) * n];
-                let y = &mut ys[k * n..(k + 1) * n];
-                if separable {
+            if separable {
+                for k in 0..lam {
+                    let z = &zs[k * n..(k + 1) * n];
+                    let y = &mut ys[k * n..(k + 1) * n];
                     for i in 0..n {
                         y[i] = dv[i] * z[i];
                     }
-                } else {
-                    for i in 0..n {
-                        let row = &bd[i * n..(i + 1) * n];
-                        let mut sum = 0.0;
-                        for j in 0..n {
-                            sum += row[j] * z[j];
-                        }
-                        y[i] = sum;
-                    }
                 }
+            } else {
+                // Batched BLAS-3 sampling: Y = Z * BD^T (`Par::Seq`).
+                let zs_ref = MatRef::from_row_major_slice(&zs, lam, n);
+                let bd_ref = MatRef::from_row_major_slice(&bd, n, n);
+                let ys_mut = MatMut::from_row_major_slice_mut(&mut ys, lam, n);
+                matmul(
+                    ys_mut,
+                    Accum::Replace,
+                    zs_ref,
+                    bd_ref.transpose(),
+                    1.0,
+                    Par::Seq,
+                );
+            }
+            for k in 0..lam {
+                let y = &ys[k * n..(k + 1) * n];
                 for i in 0..n {
                     xu[i] = mean[i] + sigma * y[i];
                     xr[i] = xu[i].clamp(0.0, 1.0);
@@ -1380,25 +1488,37 @@ fn cmaes_ipop<O: OptOracle + ?Sized>(
                 let cov_scale = 1.0 - c1 - cmu + c1 * delta_h;
                 for a in 0..n {
                     let pca = c1 * pc[a];
-                    let row = &mut cov[a * n..=a * n + a];
-                    for b in 0..=a {
+                    let row = &mut cov[a * n..(a + 1) * n];
+                    for b in 0..n {
                         row[b] = cov_scale * row[b] + pca * pc[b];
                     }
                 }
+                // BLAS-3 rank-mu covariance update: C += Y_w^T Y_w (`Par::Seq`).
                 for (r, &k) in order.iter().take(mu).enumerate() {
-                    let wr = cmu * w[r];
+                    let sw = (cmu * w[r]).max(0.0).sqrt();
                     let yk = &ys[k * n..(k + 1) * n];
+                    let dst = &mut y_w[r * n..(r + 1) * n];
                     for a in 0..n {
-                        let wya = wr * yk[a];
-                        let row = &mut cov[a * n..=a * n + a];
-                        for b in 0..=a {
-                            row[b] += wya * yk[b];
-                        }
+                        dst[a] = sw * yk[a];
                     }
+                }
+                if mu > 0 {
+                    let yw_ref = MatRef::from_row_major_slice(&y_w, mu, n);
+                    let cov_mut = MatMut::from_row_major_slice_mut(&mut cov, n, n);
+                    matmul(
+                        cov_mut,
+                        Accum::Add,
+                        yw_ref.transpose(),
+                        yw_ref,
+                        1.0,
+                        Par::Seq,
+                    );
                 }
                 for a in 0..n {
                     for b in 0..a {
-                        cov[b * n + a] = cov[a * n + b];
+                        let avg = f64::midpoint(cov[a * n + b], cov[b * n + a]);
+                        cov[a * n + b] = avg;
+                        cov[b * n + a] = avg;
                     }
                 }
             }
@@ -2305,5 +2425,197 @@ mod tests {
             !res_inv.certified && !res_inv.lower_bound.is_finite(),
             "inverted interval falsely certified: {res_inv:?}"
         );
+    }
+
+    #[test]
+    fn cascade_opt_blas3_unit_parity_and_bad_conditions() {
+        faer::set_global_parallelism(faer::Par::Seq);
+        let mut rng = Substream::new(1501, PhaseDomain::Production, 1, 0);
+
+        // 1. covariance_trace_and_frob_sq parity for m < d, m == d, m > d, and constant zero grads.
+        for &(m, d) in &[(6usize, 24usize), (16, 16), (30, 10), (10, 1)] {
+            let mut gc = vec![0.0; m * d];
+            rng.fill_normal_f64(&mut gc);
+            let (tr, fro) = covariance_trace_and_frob_sq(&gc, m, d);
+            // Direct scalar reference C = (1/(m-1)) G_c^T G_c.
+            let mut cov = vec![0.0; d * d];
+            for k in 0..m {
+                for a in 0..d {
+                    for b in 0..d {
+                        cov[a * d + b] += gc[k * d + a] * gc[k * d + b] / (m - 1) as f64;
+                    }
+                }
+            }
+            let tr_ref: f64 = (0..d).map(|i| cov[i * d + i]).sum();
+            let fro_ref: f64 = cov.iter().map(|v| v * v).sum();
+            assert!((tr - tr_ref).abs() <= 1e-12 * tr_ref.abs().max(1.0));
+            assert!((fro - fro_ref).abs() <= 1e-12 * fro_ref.abs().max(1.0));
+        }
+        // Constant (zero-centered) gradients -> tr == 0, fro == 0, smoothed_gradient significant=true.
+        let zeros = vec![0.0; 12 * 10];
+        let (tr0, fro0) = covariance_trace_and_frob_sq(&zeros, 12, 10);
+        assert_eq!(tr0, 0.0);
+        assert_eq!(fro0, 0.0);
+
+        let mut const_grad_oracle = FnGradOracle(|x: &[f64], g: &mut [f64]| {
+            g.fill(2.0);
+            x.iter().map(|v| 2.0 * v).sum()
+        });
+        let mut obj = Objective {
+            oracle: &mut const_grad_oracle,
+            lo: vec![-10.0; 10],
+            hi: vec![10.0; 10],
+            n_evals: 0,
+            max_evals: 1000,
+            best_x: vec![0.0; 10],
+            best_f: f64::INFINITY,
+            mode: GradMode::Exact,
+            fd_h: 1e-5,
+            lower_bound: f64::NEG_INFINITY,
+            target_gap: 1e-8,
+            n_interval: 0,
+            max_interval: 0,
+            exhausted: false,
+        };
+        let (unit, sig) = smoothed_gradient(&mut obj, &[0.0; 10], 0.1, &mut rng).unwrap();
+        assert!(sig);
+        let expected_u = 1.0 / (10.0_f64).sqrt();
+        for &u in &unit {
+            assert!((u - expected_u).abs() < 1e-12);
+        }
+
+        // 2. isotropic_centre + solve_spd exact recovery, ill-conditioned & singular fallback.
+        let d = 16usize;
+        let n = d + 12;
+        let center: Vec<f64> = (0..d).map(|i| -0.4 + 0.07 * i as f64).collect();
+        let mut xs_owned = Vec::with_capacity(n);
+        let mut fs = Vec::with_capacity(n);
+        for _ in 0..n {
+            let mut v = vec![0.0; d];
+            rng.fill_normal_f64(&mut v);
+            let f = 3.5 + 2.25 * (0..d).map(|i| (v[i] - center[i]).powi(2)).sum::<f64>();
+            xs_owned.push(v);
+            fs.push(f);
+        }
+        let xs: Vec<&Vec<f64>> = xs_owned.iter().collect();
+        let fitted = isotropic_centre(&xs, &fs).unwrap();
+        for i in 0..d {
+            assert!((fitted[i] - center[i]).abs() < 1e-10);
+        }
+
+        // Singular / indefinite matrix must return None in solve_spd.
+        let mut sing = Mat::<f64>::zeros(4, 4);
+        for i in 0..4 {
+            for j in 0..4 {
+                sing[(i, j)] = 1.0;
+            }
+        }
+        assert!(solve_spd(&sing, &[1.0, 2.0, 3.0, 4.0]).is_none());
+        let mut indef = Mat::<f64>::zeros(3, 3);
+        indef[(0, 0)] = 2.0;
+        indef[(1, 1)] = -1.0;
+        indef[(2, 2)] = 3.0;
+        assert!(solve_spd(&indef, &[1.0, 1.0, 1.0]).is_none());
+
+        // 3. CMA-ES generation BLAS-3 parity (BD * Z and rank-mu update) + cmaes_ipop across n = 1, 2, 17, 64.
+        for &dim in &[1usize, 2, 17, 64] {
+            let lam = 4 + (3.0 * (dim as f64).ln()) as usize;
+            let mu = lam / 2;
+            let mut r = Substream::new(1600 + dim as u64, PhaseDomain::Production, 2, 0);
+            let mut bd = vec![0.0; dim * dim];
+            r.fill_normal_f64(&mut bd);
+            let mut zs = vec![0.0; lam * dim];
+            r.fill_normal_f64(&mut zs);
+
+            // BLAS-3 Y = Z * BD^T vs scalar reference.
+            let mut ys_blas = vec![0.0; lam * dim];
+            let zs_ref = MatRef::from_row_major_slice(&zs, lam, dim);
+            let bd_ref = MatRef::from_row_major_slice(&bd, dim, dim);
+            let ys_mut = MatMut::from_row_major_slice_mut(&mut ys_blas, lam, dim);
+            matmul(
+                ys_mut,
+                Accum::Replace,
+                zs_ref,
+                bd_ref.transpose(),
+                1.0,
+                Par::Seq,
+            );
+            for k in 0..lam {
+                for i in 0..dim {
+                    let scalar: f64 = (0..dim).map(|j| bd[i * dim + j] * zs[k * dim + j]).sum();
+                    assert!((ys_blas[k * dim + i] - scalar).abs() < 1e-12);
+                }
+            }
+
+            // BLAS-3 rank-mu covariance update vs scalar reference.
+            let cmu = 0.25_f64;
+            let mut w: Vec<f64> = (1..=mu)
+                .map(|i| (mu as f64 + 0.5).ln() - (i as f64).ln())
+                .collect();
+            let ws: f64 = w.iter().sum();
+            for v in &mut w {
+                *v /= ws;
+            }
+            let mut cov_blas = vec![0.0; dim * dim];
+            let mut cov_ref = vec![0.0; dim * dim];
+            for i in 0..dim {
+                cov_blas[i * dim + i] = 0.7;
+                cov_ref[i * dim + i] = 0.7;
+            }
+            let mut y_w = vec![0.0; mu * dim];
+            for r_idx in 0..mu {
+                let sw = (cmu * w[r_idx]).sqrt();
+                for a in 0..dim {
+                    y_w[r_idx * dim + a] = sw * ys_blas[r_idx * dim + a];
+                }
+            }
+            if mu > 0 {
+                let yw_ref = MatRef::from_row_major_slice(&y_w, mu, dim);
+                let cov_mut = MatMut::from_row_major_slice_mut(&mut cov_blas, dim, dim);
+                matmul(
+                    cov_mut,
+                    Accum::Add,
+                    yw_ref.transpose(),
+                    yw_ref,
+                    1.0,
+                    Par::Seq,
+                );
+            }
+            for r_idx in 0..mu {
+                let wr = cmu * w[r_idx];
+                let yk = &ys_blas[r_idx * dim..(r_idx + 1) * dim];
+                for a in 0..dim {
+                    for b in 0..dim {
+                        cov_ref[a * dim + b] += wr * yk[a] * yk[b];
+                    }
+                }
+            }
+            for idx in 0..(dim * dim) {
+                assert!((cov_blas[idx] - cov_ref[idx]).abs() < 1e-12);
+            }
+
+            // End-to-end cmaes_ipop run stays finite and feasible inside [lo, hi].
+            let mut sphere =
+                FnOracle(|x: &[f64]| x.iter().map(|&v| (v - 0.25) * (v - 0.25)).sum::<f64>());
+            let mut o = Objective {
+                oracle: &mut sphere,
+                lo: vec![-2.0; dim],
+                hi: vec![2.0; dim],
+                n_evals: 0,
+                max_evals: 400,
+                best_x: vec![0.0; dim],
+                best_f: f64::INFINITY,
+                mode: GradMode::FiniteDiff,
+                fd_h: 1e-5,
+                lower_bound: f64::NEG_INFINITY,
+                target_gap: 1e-12,
+                n_interval: 0,
+                max_interval: 0,
+                exhausted: false,
+            };
+            let _ = cmaes_ipop(&mut o, &mut r, &vec![0.0; dim], 400);
+            assert!(o.best_f.is_finite());
+            assert!(o.best_x.iter().all(|&v| (-2.0..=2.0).contains(&v)));
+        }
     }
 }
