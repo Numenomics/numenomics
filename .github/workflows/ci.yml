@@ -68,6 +68,7 @@ jobs:
   # Split tests across 3 parallel jobs and compile test binaries at opt-level=2
   # (keeping debug_assertions and overflow_checks intact) so numerical MCMC/faer
   # test suites run ~6-7x faster without altering local `cargo test` defaults.
+  # Link with `lld` to cut link wall-time and peak linker RAM on Linux runners.
   test-workspace:
     name: Test (workspace & examples)
     runs-on: ubuntu-latest
@@ -75,14 +76,17 @@ jobs:
     env:
       CARGO_PROFILE_TEST_OPT_LEVEL: "2"
       CARGO_PROFILE_TEST_DEBUG: "line-tables-only"
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-D warnings -C link-arg=-fuse-ld=lld"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Install lld linker
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends lld
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: "test-opt2-workspace"
+          shared-key: "test-opt2-lld-workspace"
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Test workspace (excluding numenomics-algo & numenomics-vnext)
         run: cargo test --locked --workspace --exclude numenomics-algo --exclude numenomics-vnext
@@ -100,14 +104,17 @@ jobs:
     env:
       CARGO_PROFILE_TEST_OPT_LEVEL: "2"
       CARGO_PROFILE_TEST_DEBUG: "line-tables-only"
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-D warnings -C link-arg=-fuse-ld=lld"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Install lld linker
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends lld
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: "test-opt2-vnext"
+          shared-key: "test-opt2-lld-vnext"
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Test numenomics-vnext
         run: cargo test --locked -p numenomics-vnext
@@ -119,14 +126,17 @@ jobs:
     env:
       CARGO_PROFILE_TEST_OPT_LEVEL: "2"
       CARGO_PROFILE_TEST_DEBUG: "line-tables-only"
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-D warnings -C link-arg=-fuse-ld=lld"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Install lld linker
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends lld
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: "test-opt2-algo"
+          shared-key: "test-opt2-lld-algo"
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Test numenomics-algo
         run: cargo test --locked -p numenomics-algo
