@@ -122,6 +122,8 @@ cargo +nightly miri test -p numenomics-kernels
 bash crates/numenomics-kernels/proofs/verify.sh
 ```
 
+**Cargo build profiles:** `--release` uses parallel incremental compilation (`lto = "off"`, `codegen-units = 16`, `incremental = true`) for fast local iteration. Use `--profile dist` (`cargo build --profile dist`) for final distribution and official bake-off binaries (`lto = "thin"`, `codegen-units = 1`).
+
 ## License
 
 Licensed under the [Apache License, Version 2.0](LICENSE).
