@@ -193,7 +193,7 @@ if [ "$mode" = "all" ] || [ "$mode" = "mutants" ]; then
     m22_basin_evidence_margin_rust m23_symmetry_choice_rust
     m24_radial_doubling_lower_rust m25_imh_admit_strict_rust
     m26_child_funnels_admit_rust m27_imh_before_symmetry_gate_rust
-    m27_kernel_warmup_share_rust
+    m27_kernel_warmup_share_rust m28_v06_production_depth_rust
   )
 
   declare -A mutant_name=()

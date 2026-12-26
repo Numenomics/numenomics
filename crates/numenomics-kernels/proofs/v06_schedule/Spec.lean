@@ -50,6 +50,13 @@ def walnutsSmoothDisable
   if (stage2Rough == 0) && (stage3Rough == 0) && (lateDivs == 0) &&
       (unevenDepth == 0) && (maxEnergyTailOk == 1) then 1 else 0
 
+def productionMaxTreeDepth
+    (dim s2Sat s2Clean s3Rhat s3Ess s3Rough uneven : Nat) : Nat :=
+  if decide (200 < dim) && (s2Sat == 1) && (s2Clean == 1) &&
+      (s3Rhat == 1) && (s3Rough == 0) then
+    if (s3Ess == 1) && (uneven == 0) then 7 else 8
+  else 10
+
 /-- Each return is exact on every valid entry in MIR Profile v1. -/
 noncomputable def returns (p : Program) (i : Nat) (f : List Val → Val) : Prop :=
   ∃ body, Trusted.MirSemantics.getElem? p.bodies i = some body ∧
@@ -94,6 +101,14 @@ def walnutsSmoothDisableResult : List Val → Val
         s2.bits.toNat s3.bits.toNat ld.bits.toNat ud.bits.toNat tail.bits.toNat)
   | _ => .unit
 
+def productionMaxTreeDepthResult : List Val → Val
+  | [.scalar dim, .scalar s2Sat, .scalar s2Clean, .scalar s3Rhat,
+     .scalar s3Ess, .scalar s3Rough, .scalar uneven] =>
+      u32Word (productionMaxTreeDepth
+        dim.bits.toNat s2Sat.bits.toNat s2Clean.bits.toNat s3Rhat.bits.toNat
+        s3Ess.bits.toNat s3Rough.bits.toNat uneven.bits.toNat)
+  | _ => .unit
+
 noncomputable def specs : Specs := {
   safety := fun _ _ => True
   property := fun p =>
@@ -104,6 +119,7 @@ noncomputable def specs : Specs := {
     returns p 4 divergencesEscalateResult ∧
     returns p 5 earlyWarmupExitResult ∧
     returns p 6 walnutsSmoothDisableResult ∧
+    returns p 7 productionMaxTreeDepthResult ∧
     -- Halving cap algebraic invariants
     (∀ req late uneven,
       halvingCap req late uneven ≤ 5 ∧
@@ -145,7 +161,19 @@ noncomputable def specs : Specs := {
     (∀ s2 s3 ld ud tail,
       (walnutsSmoothDisable s2 s3 ld ud tail = 0 ∨ walnutsSmoothDisable s2 s3 ld ud tail = 1) ∧
       (walnutsSmoothDisable s2 s3 ld ud tail = 1 ↔
-        s2 = 0 ∧ s3 = 0 ∧ ld = 0 ∧ ud = 0 ∧ tail = 1))
+        s2 = 0 ∧ s3 = 0 ∧ ld = 0 ∧ ud = 0 ∧ tail = 1)) ∧
+    -- High-D adaptive production tree-depth cap: always in {7, 8, 10}, strictly 10 for dim <= 200
+    -- or whenever Stage 2/3 mixing is unclean or rough, and 7 iff all strict gates pass.
+    (∀ dim s2Sat s2Clean s3Rhat s3Ess s3Rough uneven,
+      (productionMaxTreeDepth dim s2Sat s2Clean s3Rhat s3Ess s3Rough uneven = 7 ∨
+       productionMaxTreeDepth dim s2Sat s2Clean s3Rhat s3Ess s3Rough uneven = 8 ∨
+       productionMaxTreeDepth dim s2Sat s2Clean s3Rhat s3Ess s3Rough uneven = 10) ∧
+      (dim ≤ 200 → productionMaxTreeDepth dim s2Sat s2Clean s3Rhat s3Ess s3Rough uneven = 10) ∧
+      (s2Sat ≠ 1 ∨ s2Clean ≠ 1 ∨ s3Rhat ≠ 1 ∨ s3Rough ≠ 0 →
+        productionMaxTreeDepth dim s2Sat s2Clean s3Rhat s3Ess s3Rough uneven = 10) ∧
+      (productionMaxTreeDepth dim s2Sat s2Clean s3Rhat s3Ess s3Rough uneven = 7 ↔
+        200 < dim ∧ s2Sat = 1 ∧ s2Clean = 1 ∧ s3Rhat = 1 ∧
+        s3Ess = 1 ∧ s3Rough = 0 ∧ uneven = 0))
 }
 
 end Spec

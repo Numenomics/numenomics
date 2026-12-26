@@ -37,7 +37,7 @@ use numenomics_core::simd;
 use numenomics_kernels::child_funnels::v06_child_fit_affordable;
 use numenomics_kernels::v06_schedule::{
     v06_divergences_escalate, v06_early_warmup_exit, v06_effective_halving_cap,
-    v06_walnuts_smooth_disable, v06_warmup_stage_end,
+    v06_production_max_tree_depth, v06_walnuts_smooth_disable, v06_warmup_stage_end,
 };
 use numenomics_kernels::v08_envelope::v06_cond_gauss_affordable;
 
@@ -623,6 +623,146 @@ fn window_lp_rhat_clean(states: &[PooledChainState]) -> bool {
     let refs: Vec<&[f64]> = tails.iter().map(Vec::as_slice).collect();
     let rhat = numenomics_diag::rhat::rank_split_rhat(&refs).value;
     rhat.is_finite() && rhat <= 1.05
+}
+
+/// Stage-2 high-D mixing summary across `window_lps` and all coordinates (or symmetry
+/// invariants when `symmetry` is active).
+#[derive(Clone, Copy, Debug, Default)]
+struct Stage2MixingStats {
+    lp_rhat: f64,
+    lp_ess: f64,
+    n_lp_total: usize,
+    med_rhat: f64,
+    med_ess: f64,
+    n_draws_total: usize,
+}
+
+/// Measure Stage-2 mixing across `window_lps` and the tail 75% of Stage-2 draws.
+#[allow(clippy::cast_precision_loss)]
+fn measure_stage2_mixing(
+    states: &[PooledChainState],
+    symmetry: Option<&CoordinateSymmetry>,
+) -> Option<Stage2MixingStats> {
+    if states.len() < 2 {
+        return None;
+    }
+    let lp_min = states.iter().map(|s| s.window_lps.len()).min().unwrap_or(0);
+    if lp_min < 32 {
+        return None;
+    }
+    let lp_tails: Vec<Vec<f64>> = states
+        .iter()
+        .map(|s| s.window_lps[s.window_lps.len() - lp_min..].to_vec())
+        .collect();
+    if lp_tails.iter().any(|t| t.iter().any(|v| !v.is_finite())) {
+        return None;
+    }
+    let lp_refs: Vec<&[f64]> = lp_tails.iter().map(Vec::as_slice).collect();
+    let lp_rhat = numenomics_diag::rhat::rank_split_rhat(&lp_refs).value;
+    let lp_ess = numenomics_diag::ess::bulk_tail_ess(&lp_refs).ess_bulk;
+
+    let min_len = states
+        .iter()
+        .map(|s| s.adapter_histories().0.len())
+        .min()
+        .unwrap_or(0);
+    let tail_len = min_len.saturating_sub(min_len / 4);
+    if tail_len < 32 {
+        return None;
+    }
+    let chains: Vec<&[Vec<f64>]> = states
+        .iter()
+        .map(|s| {
+            let h = s.adapter_histories().0;
+            &h[h.len() - tail_len..]
+        })
+        .collect();
+    let d = chains[0][0].len();
+    if d == 0 {
+        return None;
+    }
+
+    let mut rhats = Vec::new();
+    let mut esss = Vec::new();
+    let mut push_series = |vals: &[Vec<f64>]| -> bool {
+        if vals.iter().any(|v| v.iter().any(|x| !x.is_finite())) {
+            return false;
+        }
+        let refs: Vec<&[f64]> = vals.iter().map(Vec::as_slice).collect();
+        let rh = numenomics_diag::rhat::rank_split_rhat(&refs).value;
+        let es = numenomics_diag::ess::bulk_tail_ess(&refs).ess_bulk;
+        if !rh.is_finite() || !es.is_finite() {
+            return false;
+        }
+        rhats.push(rh);
+        esss.push(es);
+        true
+    };
+
+    if let Some(sym) = symmetry {
+        let invariants = sym.invariants();
+        if invariants.is_empty() {
+            return None;
+        }
+        for inv in &invariants {
+            let vals: Vec<Vec<f64>> = chains
+                .iter()
+                .map(|ch| ch.iter().map(|x| inv(x)).collect())
+                .collect();
+            if !push_series(&vals) {
+                return None;
+            }
+        }
+    } else {
+        for coord in 0..d {
+            let vals: Vec<Vec<f64>> = chains
+                .iter()
+                .map(|ch| ch.iter().map(|x| x[coord]).collect())
+                .collect();
+            if !push_series(&vals) {
+                return None;
+            }
+        }
+    }
+
+    rhats.sort_by(f64::total_cmp);
+    esss.sort_by(f64::total_cmp);
+    let med_rhat = rhats[rhats.len() / 2];
+    let med_ess = esss[esss.len() / 2];
+    Some(Stage2MixingStats {
+        lp_rhat,
+        lp_ess,
+        n_lp_total: lp_min * states.len(),
+        med_rhat,
+        med_ess,
+        n_draws_total: tail_len * states.len(),
+    })
+}
+
+/// Measure Stage-3 `(lp_rhat, lp_ess, n_lp_total)` across chains.
+fn measure_window_lp_mixing(states: &[PooledChainState]) -> Option<(f64, f64, usize)> {
+    if states.len() < 2 {
+        return None;
+    }
+    let min_len = states.iter().map(|s| s.window_lps.len()).min().unwrap_or(0);
+    if min_len < 32 {
+        return None;
+    }
+    let tails: Vec<Vec<f64>> = states
+        .iter()
+        .map(|s| s.window_lps[s.window_lps.len() - min_len..].to_vec())
+        .collect();
+    if tails.iter().any(|t| t.iter().any(|v| !v.is_finite())) {
+        return None;
+    }
+    let refs: Vec<&[f64]> = tails.iter().map(Vec::as_slice).collect();
+    let rhat = numenomics_diag::rhat::rank_split_rhat(&refs).value;
+    let ess = numenomics_diag::ess::bulk_tail_ess(&refs).ess_bulk;
+    if rhat.is_finite() && ess.is_finite() {
+        Some((rhat, ess, min_len * states.len()))
+    } else {
+        None
+    }
 }
 
 /// Symmetrize a `PlateShared` block-diagonal metric (`M^{-1} = D^{1/2} (I_K ⊗ B) D^{1/2}`)
@@ -2113,6 +2253,10 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
         );
 
         // Optional Stage-1 white-box partial non-centering (exclusive `&mut T` barrier).
+        // Kept gated to `symmetry.is_none()`: on sign-flipping hierarchical BNNs, forcing
+        // `center = 0` under orbit-equivariant partial centering regressed mixing and wall time
+        // relative to pure NCP + PlateShared metric (`friends_digits_bnn` and
+        // `friends_breast_cancer_bnn`).
         if let Some(recenter) = stage1_recenter
             && symmetry.is_none()
         {
@@ -2342,6 +2486,9 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
     let mut early_exit_taken = false;
     let mut high_d_stiff_funnel = false;
     let mut stage2_probe_clean = false;
+    let mut s2_saturated_high_d = false;
+    let mut s2_mix_clean = false;
+    let mut s2_mix_stats: Option<Stage2MixingStats> = None;
     if stage2_len > 0 && !warm_deadline.is_some_and(|dl| dl.passed()) {
         let mut cfg2 = base_cfg.clone();
         cfg2.max_tree_depth = if uncapped && d <= 100 { 9 } else { 8 };
@@ -2746,6 +2893,29 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
             stage2_post_divs = s2_divs_exact;
             stage2_rough = divergences_escalate_exact(s2_divs_exact, s2_elig_exact);
             high_d_stiff_funnel = d > 100 && (avg_s2_cost > 120.0 || stage2_divs_total >= 6);
+            s2_saturated_high_d = d > 200 && avg_s2_cost > 120.0;
+            if s2_saturated_high_d {
+                let s2_sym = if cond_gaussian.is_none() && funnels.is_empty() {
+                    symmetry
+                } else {
+                    None
+                };
+                s2_mix_stats = measure_stage2_mixing(&states, s2_sym);
+                // Require Stage 2 to have zero post-midpoint roughness, tight log-density R-hat
+                // (`<= 1.025`), genuine log-density bulk ESS surplus (`>= 20%` of Stage-2 draws),
+                // and well-mixed median coordinate/invariant statistics (`med_rhat <= 1.02`,
+                // `med_ess >= 25%` of Stage-2 tail draws) before testing depth-7 Stage 3 and
+                // production. Struggling/borderline seeds or slow high-D targets stay at depth 10.
+                s2_mix_clean = !stage2_rough
+                    && s2_mix_stats.is_some_and(|m| {
+                        let n_lp = m.n_lp_total as f64;
+                        let n_tail = m.n_draws_total as f64;
+                        m.lp_rhat <= 1.025
+                            && m.lp_ess >= 0.20 * n_lp
+                            && m.med_rhat <= 1.02
+                            && m.med_ess >= 0.25 * n_tail
+                    });
+            }
             if d <= 64 && stage2_rough {
                 base_cfg.target_accept = 0.88;
             } else if d <= 100 && stage2_rough {
@@ -2848,12 +3018,19 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
     let mut uneven_depth = false;
     let mut late_divs = 0_u64;
     let mut max_energy_tail_ok = u32::from(stage2_probe_clean);
+    let mut s3_rhat_clean = stage2_probe_clean;
+    let mut s3_ess_ok = stage2_probe_clean;
+    let mut s3_lp_stats: Option<(f64, f64, usize)> = None;
 
     if !early_exit_taken {
         let stage3_len = s3.saturating_sub(s2).max(20);
         let stage3_end = step_cursor + stage3_len;
         let mut cfg3 = base_cfg.clone();
-        cfg3.max_tree_depth = 10;
+        cfg3.max_tree_depth = if s2_saturated_high_d && s2_mix_clean {
+            7
+        } else {
+            10
+        };
         let stage3_use_walnuts = base_cfg.enable_walnuts_microstep || stage2_rough;
         cfg3.enable_walnuts_microstep = stage3_use_walnuts;
         cfg3.walnuts_always_in_production = stage3_use_walnuts;
@@ -2911,6 +3088,13 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
         late_divs = states.iter().map(|s| s.late_warmup_divergences).sum();
         stage3_rough = divergences_escalate_exact(s3_divs_exact, s3_elig_exact);
         max_energy_tail_ok = u32::from(check_energy_tail_ok(&states, d));
+        if s2_saturated_high_d {
+            s3_lp_stats = measure_window_lp_mixing(&states);
+            if s2_mix_clean && let Some((rh, ess, n_lp)) = s3_lp_stats {
+                s3_rhat_clean = rh <= 1.05;
+                s3_ess_ok = rh <= 1.03 && ess >= 0.12 * (n_lp as f64);
+            }
+        }
     }
 
     clamp_pooled_step_sizes_after_refresh(&mut states);
@@ -2964,8 +3148,17 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
             u32::from(uneven_depth),
         ) as usize
     };
+    let prod_max_tree_depth = v06_production_max_tree_depth(
+        u32::try_from(d).unwrap_or(u32::MAX),
+        u32::from(s2_saturated_high_d),
+        u32::from(s2_mix_clean),
+        u32::from(s3_rhat_clean),
+        u32::from(s3_ess_ok),
+        u32::from(stage3_rough),
+        u32::from(uneven_depth),
+    ) as usize;
     let mut prod_cfg = base_cfg.clone();
-    prod_cfg.max_tree_depth = 10;
+    prod_cfg.max_tree_depth = prod_max_tree_depth;
     prod_cfg.enable_walnuts_microstep = halving_cap > 0;
     prod_cfg.walnuts_always_in_production = halving_cap > 0;
     prod_cfg.walnuts_randomized = true;
@@ -3138,8 +3331,15 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
     diag.sampling_evals = diag.total_evals.saturating_sub(diag.warmup_evals);
     diag.total_seconds = clock.elapsed();
     diag.sampling_seconds = (diag.total_seconds - diag.warmup_seconds).max(0.0);
+    if let Some(m) = s2_mix_stats {
+        let (s3_rh, s3_es, _) = s3_lp_stats.unwrap_or((f64::NAN, f64::NAN, 0));
+        diag.notes.push(format!(
+            "High-D depth={}: s2(lp={:.3}/{:.0},med={:.3}/{:.0}) s3(lp={:.3}/{:.0})",
+            prod_cfg.max_tree_depth, m.lp_rhat, m.lp_ess, m.med_rhat, m.med_ess, s3_rh, s3_es
+        ));
+    }
     diag.notes.push(format!(
-        "v0.7 Adaptive-WALNUTS: dense={} plate={} blocks={} rank={} funnel={} sub={} cg={} exp={} halvings={} rescues={} early_exit={} smooth_disable={} sym_connected={}",
+        "v0.7 Adaptive-WALNUTS: dense={} plate={} blocks={} rank={} funnel={} sub={} cg={} exp={} halvings={} max_depth={} rescues={} early_exit={} smooth_disable={} sym_connected={}",
         diag.metric_dense,
         metric.has_plate(),
         diag.metric_num_blocks,
@@ -3149,6 +3349,7 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
         diag.cond_gaussian_active,
         diag.n_basin_explorers,
         diag.walnuts_max_halvings,
+        prod_cfg.max_tree_depth,
         diag.n_warmup_rescues,
         early_exit_taken,
         smooth_disable,
@@ -3514,5 +3715,102 @@ mod tests {
                 "asymmetric unit 0 bias index {n_w1} must not appear in plate blocks"
             );
         }
+    }
+
+    #[test]
+    fn high_d_production_depth_gate_preserves_low_d_and_protects_poor_mixing() {
+        // Low/medium-D targets (d <= 200) ALWAYS retain full max_tree_depth = 10.
+        for d in [1_u32, 10, 100, 188, 200] {
+            assert_eq!(v06_production_max_tree_depth(d, 1, 1, 1, 1, 0, 0), 10);
+        }
+        // Unsaturated high-D targets (e.g. horseshoe_sparse d=244, g/draw ~ 20) stay at 10.
+        assert_eq!(v06_production_max_tree_depth(244, 0, 1, 1, 1, 0, 0), 10);
+        // Clean, saturated high-D targets (e.g. digits_bnn d=612 WB) cap at 7 when Stage 3
+        // mixing is tight and balanced, or 8 when Stage-3 ESS/balance is borderline.
+        assert_eq!(v06_production_max_tree_depth(612, 1, 1, 1, 1, 0, 0), 7);
+        assert_eq!(v06_production_max_tree_depth(612, 1, 1, 1, 0, 0, 0), 8);
+        assert_eq!(v06_production_max_tree_depth(612, 1, 1, 1, 1, 0, 1), 8);
+        // Hard/slow-mixing or rough high-D targets (e.g. poorly-mixed seeds or BB) keep 10.
+        assert_eq!(v06_production_max_tree_depth(259, 1, 0, 1, 1, 0, 0), 10);
+        assert_eq!(v06_production_max_tree_depth(612, 1, 1, 0, 1, 0, 0), 10);
+        assert_eq!(v06_production_max_tree_depth(612, 1, 1, 1, 1, 1, 0), 10);
+
+        // Verify `measure_stage2_mixing` and `measure_window_lp_mixing` distinguish clean
+        // mixing from stuck chains directly via real warmup transitions.
+        struct ShiftedIsoGauss2 {
+            shift: f64,
+        }
+        impl Target for ShiftedIsoGauss2 {
+            fn dim(&self) -> usize {
+                2
+            }
+            fn log_density(&self, x: &[f64]) -> f64 {
+                let dx0 = x[0] - self.shift;
+                self.shift - 0.5 * (dx0 * dx0 + x[1] * x[1])
+            }
+            fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
+                let dx0 = x[0] - self.shift;
+                grad[0] = -dx0;
+                grad[1] = -x[1];
+                self.shift - 0.5 * (dx0 * dx0 + x[1] * x[1])
+            }
+        }
+
+        let make_state = |chain_id: u32, shift: f64| -> PooledChainState {
+            let target = ShiftedIsoGauss2 { shift };
+            let cfg = NutsConfig::default();
+            let metric = LowRankDiagMetric::diagonal(&[1.0, 1.0]);
+            let mut eval = V06TargetEval::new(&target, None, &[]);
+            let mut st = numenomics_algo::nuts::init_pooled_chain(
+                &mut eval,
+                2,
+                chain_id,
+                100 + u64::from(chain_id),
+                &cfg,
+                &[&[shift + 0.1, -0.1]],
+            )
+            .expect("init");
+            numenomics_algo::nuts::run_pooled_warmup_window(
+                &mut st,
+                &mut eval,
+                &metric,
+                0,
+                160,
+                0,
+                160,
+                0,
+                777 + u64::from(chain_id),
+                &cfg,
+                |_, _| {},
+            )
+            .expect("warmup window");
+            st
+        };
+
+        let clean_states: Vec<PooledChainState> = (0..4).map(|k| make_state(k, 0.0)).collect();
+        let m_clean = measure_stage2_mixing(&clean_states, None).expect("clean stats");
+        assert!(m_clean.lp_rhat <= 1.05, "clean lp_rhat={}", m_clean.lp_rhat);
+        assert!(
+            m_clean.lp_ess >= 0.20 * (m_clean.n_lp_total as f64),
+            "clean lp_ess={}",
+            m_clean.lp_ess
+        );
+        assert!(
+            m_clean.med_rhat <= 1.05,
+            "clean med_rhat={}",
+            m_clean.med_rhat
+        );
+        let (s3_rh, s3_ess, n_lp) =
+            measure_window_lp_mixing(&clean_states).expect("clean s3 lp stats");
+        assert!(s3_rh <= 1.05 && s3_ess >= 0.12 * (n_lp as f64));
+
+        // Disjoint/stuck chains (shifted by 0, 5, 10, 15) must be flagged unclean.
+        let stuck_states: Vec<PooledChainState> =
+            (0..4).map(|k| make_state(k, 5.0 * (k as f64))).collect();
+        let m_stuck = measure_stage2_mixing(&stuck_states, None).expect("stuck stats");
+        assert!(
+            m_stuck.lp_rhat > 1.2 || m_stuck.med_rhat > 1.2,
+            "stuck chains must fail mixing check: {m_stuck:?}"
+        );
     }
 }

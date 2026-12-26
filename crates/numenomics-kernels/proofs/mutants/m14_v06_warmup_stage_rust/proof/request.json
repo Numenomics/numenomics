@@ -15,7 +15,8 @@
       "v06_basin_elbo_dominates",
       "v06_divergences_escalate",
       "v06_early_warmup_exit",
-      "v06_walnuts_smooth_disable"
+      "v06_walnuts_smooth_disable",
+      "v06_production_max_tree_depth"
     ]
   },
   "proof": {

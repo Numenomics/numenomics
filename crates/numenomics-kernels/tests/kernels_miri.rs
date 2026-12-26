@@ -202,6 +202,55 @@ fn v06_early_warmup_exit_and_walnuts_smooth_disable_contracts() {
         v06_schedule::v06_walnuts_smooth_disable(0, 0, u32::MAX, 0, 1),
         0
     );
+
+    // v06_production_max_tree_depth: low/medium-D always 10; clean high-D returns 7 or 8;
+    // any unclean/rough/unsaturated high-D escalates to 10.
+    assert_eq!(
+        v06_schedule::v06_production_max_tree_depth(200, 1, 1, 1, 1, 0, 0),
+        10
+    );
+    assert_eq!(
+        v06_schedule::v06_production_max_tree_depth(0, 1, 1, 1, 1, 0, 0),
+        10
+    );
+    assert_eq!(
+        v06_schedule::v06_production_max_tree_depth(201, 1, 1, 1, 1, 0, 0),
+        7
+    );
+    assert_eq!(
+        v06_schedule::v06_production_max_tree_depth(u32::MAX, 1, 1, 1, 1, 0, 0),
+        7
+    );
+    // Borderline Stage-3 ESS or uneven depth caps moderately at 8.
+    assert_eq!(
+        v06_schedule::v06_production_max_tree_depth(612, 1, 1, 1, 0, 0, 0),
+        8
+    );
+    assert_eq!(
+        v06_schedule::v06_production_max_tree_depth(612, 1, 1, 1, 1, 0, 1),
+        8
+    );
+    assert_eq!(
+        v06_schedule::v06_production_max_tree_depth(612, 1, 1, 1, 0, 0, 1),
+        8
+    );
+    // Any outer-gate violation returns 10.
+    for bad in [
+        (612, 0, 1, 1, 1, 0, 0),
+        (612, 2, 1, 1, 1, 0, 0),
+        (612, 1, 0, 1, 1, 0, 0),
+        (612, 1, 1, 0, 1, 0, 0),
+        (612, 1, 1, 1, 1, 1, 0),
+        (612, 1, 1, 1, 1, u32::MAX, 0),
+    ] {
+        assert_eq!(
+            v06_schedule::v06_production_max_tree_depth(
+                bad.0, bad.1, bad.2, bad.3, bad.4, bad.5, bad.6
+            ),
+            10,
+            "expected depth 10 for {bad:?}"
+        );
+    }
 }
 
 #[test]
