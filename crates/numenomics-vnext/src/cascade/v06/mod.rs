@@ -42,6 +42,7 @@ mod coordinate_symmetry;
 pub mod gp_collapse;
 pub(crate) mod group_whitening;
 pub mod integral_estimate;
+pub mod neck_pencil;
 pub mod schur;
 pub mod scout;
 pub mod subspace_funnel;
