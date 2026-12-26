@@ -9,7 +9,7 @@ repository.workspace = true
 
 [features]
 default = ["parallel"]
-parallel = ["dep:rayon", "faer/rayon"]
+parallel = ["dep:rayon"]
 
 [dependencies]
 faer.workspace = true

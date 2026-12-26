@@ -183,6 +183,7 @@ fn apply_rot_batch(rot: &[f64], d: usize, x: &[f64], batch: usize, out: &mut [f6
         1.0,
         Par::Seq,
     );
+    numenomics_core::simd::vzeroupper();
 }
 
 /// Batched `out = X * Q` (transpose rotation for backward pass `dX = dX_rot * Q`).
@@ -198,6 +199,7 @@ fn apply_rot_t_batch(rot: &[f64], d: usize, x: &[f64], batch: usize, out: &mut [
     let q_mat = MatRef::from_row_major_slice(rot, d, d);
     let out_mat = MatMut::from_row_major_slice_mut(&mut out[..batch * d], batch, d);
     faer::linalg::matmul::matmul(out_mat, Accum::Replace, x_mat, q_mat, 1.0, Par::Seq);
+    numenomics_core::simd::vzeroupper();
 }
 
 /// Compute `v = L^T (u - mu)` and `log_det_L = sum_i a_i` for lower-triangular `L` packed in `l_raw`.
@@ -2233,6 +2235,7 @@ impl PrismLinearGaussian {
             1.0,
             Par::Seq,
         );
+        numenomics_core::simd::vzeroupper();
 
         let n_folds = if n_train >= 25 { 5 } else { 2 };
         let mut best_lam_idx = vec![10_usize; q]; // default 1.0
@@ -2273,6 +2276,7 @@ impl PrismLinearGaussian {
                     1.0,
                     Par::Seq,
                 );
+                numenomics_core::simd::vzeroupper();
 
                 let mut ds_tr = vec![0.0; p];
                 let mut du_tr = vec![0.0; q];
@@ -2338,6 +2342,7 @@ impl PrismLinearGaussian {
                         1.0,
                         Par::Seq,
                     );
+                    numenomics_core::simd::vzeroupper();
                     let du_tr = &fold_du_tr[f];
                     for i in 0..nf {
                         let ur = &u_centered[(start + i) * q..(start + i + 1) * q];
@@ -2374,6 +2379,7 @@ impl PrismLinearGaussian {
                         1.0,
                         Par::Seq,
                     );
+                    numenomics_core::simd::vzeroupper();
                     let du_tr = &fold_du_tr[f];
                     for i in 0..nf {
                         let dst = &mut oof_preds[(start + i) * q..(start + i + 1) * q];

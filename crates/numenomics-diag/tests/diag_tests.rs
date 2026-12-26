@@ -1,11 +1,11 @@
 use numenomics_core::result::{RhatStatus, TailIndexOutcome, TailIndexQuality};
 use numenomics_core::rng::{PhaseDomain, Substream};
-use numenomics_diag::ess::bulk_tail_ess;
+use numenomics_diag::ess::{bulk_ess, bulk_tail_ess};
 use numenomics_diag::psis::{
     HzPsisConfig, HzPsisMode, TiedWeightsPolicy, compute_hz_psis, compute_hz_psis_with_config,
     hurwitz_zero_offset, hurwitz_zero_offset_fast, hurwitz_zeta, hz_psis_offset,
 };
-use numenomics_diag::rhat::rank_split_rhat;
+use numenomics_diag::rhat::{rank_split_rhat, rank_split_rhat_and_bulk_ess};
 use numenomics_diag::straggler::{StragglerError, compute_straggler_telemetry};
 
 fn gen_iid_normal_chains(n_chains: usize, n_draws: usize, seed: u64) -> Vec<Vec<f64>> {
@@ -50,6 +50,25 @@ fn rank_split_rhat_is_scale_invariant_down_to_1e_neg200() {
         r_orig.value,
         r_scaled.value
     );
+
+    // Verify scale invariance holds across many seeds (no 1-ULP midpoint tie-break drift).
+    for seed in 0..20_u64 {
+        let c_seed = gen_iid_normal_chains(4, 250, seed);
+        let c_refs: Vec<&[f64]> = c_seed.iter().map(Vec::as_slice).collect();
+        let ro = rank_split_rhat(&c_refs);
+        let s_seed: Vec<Vec<f64>> = c_seed
+            .iter()
+            .map(|ch| ch.iter().map(|&x| x * 1e-200).collect())
+            .collect();
+        let s_refs: Vec<&[f64]> = s_seed.iter().map(Vec::as_slice).collect();
+        let rs = rank_split_rhat(&s_refs);
+        assert!(
+            (rs.value - ro.value).abs() < 1e-12,
+            "seed={seed}: 1e-200 rescaling changed Rhat: orig={} vs scaled={}",
+            ro.value,
+            rs.value
+        );
+    }
 }
 
 #[test]
@@ -254,35 +273,112 @@ fn hz_psis_five_distinct_weights_no_panic_and_accepts_neg_inf_zero_weights() {
 }
 
 #[test]
-fn ess_never_exceeds_total_sample_size_on_alternating_chains() {
-    // Strongly negatively-autocorrelated alternating chains (+1, -1, +1, -1, ...).
-    let n_chains = 4;
-    let n_draws = 200;
-    let chains: Vec<Vec<f64>> = (0..n_chains)
+fn antithetic_ess_exceeds_the_draws_but_stays_bounded() {
+    // Like `posterior`, `tau >= 1 / log10(N)` bounds the ESS of alternating chains, not `N`.
+    let chains: Vec<Vec<f64>> = (0..4)
         .map(|c| {
-            (0..n_draws)
-                .map(|i| {
-                    let sign = if (i + c) % 2 == 0 { 1.0 } else { -1.0 };
-                    sign * (1.0 + 1e-3 * f64::from(i))
-                })
+            (0..200)
+                .map(|i| if (i + c) % 2 == 0 { 1.0 } else { -1.0 } * (1.0 + 1e-3 * f64::from(i)))
                 .collect()
         })
         .collect();
     let refs: Vec<&[f64]> = chains.iter().map(Vec::as_slice).collect();
-    let ess = bulk_tail_ess(&refs);
-    let max_samples = f64::from(n_chains * n_draws);
-    assert!(
-        ess.ess_bulk <= max_samples,
-        "ess_bulk {} exceeded total samples {}",
-        ess.ess_bulk,
-        max_samples
-    );
-    assert!(
-        ess.ess_tail <= max_samples,
-        "ess_tail {} exceeded total samples {}",
-        ess.ess_tail,
-        max_samples
-    );
+    let ess = bulk_tail_ess(&refs).ess_bulk;
+    let n = 800.0_f64;
+    assert!(ess > n && ess <= n * n.log10() * (1.0 + 1e-12), "{ess}");
+}
+
+/// `m` AR(1) chains of `n` draws from a Lehmer generator that R reproduces exactly, rounded down
+/// to multiples of `1 / grid` if `grid > 0`.
+fn lehmer_ar1(m: usize, n: usize, phi: f64, grid: f64) -> Vec<Vec<f64>> {
+    let mut state = 1_u64;
+    (0..m)
+        .map(|_| {
+            let mut v = 0.0;
+            (0..n)
+                .map(|_| {
+                    state = state * 16_807 % 2_147_483_647;
+                    v = phi * v + f64::from(u32::try_from(state).unwrap()) / 2_147_483_647.0 - 0.5;
+                    if grid > 0.0 {
+                        (v * grid).floor() / grid
+                    } else {
+                        v
+                    }
+                })
+                .collect()
+        })
+        .collect()
+}
+
+#[test]
+fn ess_and_rhat_match_the_posterior_r_package() {
+    // `ess_bulk`, `ess_tail` and `rhat` from the R code of stan-dev/posterior 1.8.1, on plain,
+    // odd-length, antithetic, single-chain, tied and unmixed draws.
+    let golden = [
+        (
+            4,
+            200,
+            0.00,
+            0.0,
+            [765.976_200_86, 774.328_829_584, 1.000_619_333_55],
+        ),
+        (
+            4,
+            201,
+            0.90,
+            0.0,
+            [65.436_402_929_9, 168.319_765_31, 1.063_331_216_61],
+        ),
+        (
+            4,
+            200,
+            -0.70,
+            0.0,
+            [2_322.471_989_59, 620.644_050_551, 0.996_993_566_857],
+        ),
+        (
+            2,
+            1_000,
+            0.50,
+            0.0,
+            [703.212_615_057, 1_138.298_965_21, 1.000_972_198_97],
+        ),
+        (
+            1,
+            64,
+            0.30,
+            0.0,
+            [40.227_791_008, 68.395_367_627_3, 1.001_336_551_22],
+        ),
+        (
+            4,
+            200,
+            0.50,
+            4.0,
+            [283.562_484_426, 444.210_836_267, 1.003_852_512_09],
+        ),
+        (
+            4,
+            25,
+            0.99,
+            0.0,
+            [6.912_181_013_86, 17.265_873_376_3, 2.802_809_276_22],
+        ),
+    ];
+    for (m, n, phi, grid, want) in golden {
+        let chains = lehmer_ar1(m, n, phi, grid);
+        let refs: Vec<&[f64]> = chains.iter().map(Vec::as_slice).collect();
+        let ess = bulk_tail_ess(&refs);
+        let rhat = rank_split_rhat(&refs);
+        for (got, want) in [ess.ess_bulk, ess.ess_tail, rhat.value].iter().zip(want) {
+            assert!(
+                (got / want - 1.0).abs() < 1e-7,
+                "{m} {n} {phi}: {got} vs {want}"
+            );
+        }
+        assert_eq!(bulk_ess(&refs), ess.ess_bulk);
+        assert_eq!(rank_split_rhat_and_bulk_ess(&refs), (rhat, ess.ess_bulk));
+    }
 }
 
 #[test]

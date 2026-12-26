@@ -12,7 +12,7 @@ categories.workspace = true
 
 [features]
 default = ["parallel"]
-parallel = ["dep:rayon", "faer/rayon", "numenomics-algo/parallel"]
+parallel = ["dep:rayon", "numenomics-algo/parallel"]
 
 [dependencies]
 faer.workspace = true

@@ -35,12 +35,12 @@ mod density;
 use crate::compiled_density::{CompiledDensity, DensityBuilder};
 use crate::error::{IrError, IrResult};
 use crate::graph::{
-    BlockId, Expr, FactorGraph, FactorKind, LinearGaussianSpec, LocalTape, NoiseKind, OffsetKind,
-    OpaqueLeafSpec, UnOp,
+    BinOp, BlockId, Expr, FactorGraph, FactorKind, LinearGaussianSpec, LocalTape, NoiseKind,
+    OffsetKind, OpaqueLeafSpec, UnOp,
 };
 use crate::schema::{SupportConstraint, VarType};
 use crate::wiener::Boundary;
-use density::Curved;
+use density::{CondEval, Curved};
 
 // =======================================================================================
 // S-expressions
@@ -651,6 +651,37 @@ impl AffinePeel {
         })
     }
 
+    /// `true` iff this peel has the same `(dim, peeled_var, matrix_a, shift_b)` as a
+    /// freshly extracted leading affine map and carries a structurally valid finite inverse
+    /// and log-determinant. By matrix inverse uniqueness, matching `(A, b)` lets a
+    /// subsequent peel pass reuse `matrix_a_inv` and `log_abs_det_a` in `O(d^2)` without
+    /// repeating `O(d^3)` inversion.
+    #[must_use]
+    pub(crate) fn matches_linear_map(
+        &self,
+        matrix_a: &[f64],
+        shift_b: &[f64],
+        dim: usize,
+        var: &str,
+    ) -> bool {
+        self.dim == dim
+            && self.peeled_var == var
+            && self.matrix_a.len() == matrix_a.len()
+            && self.shift_b.len() == shift_b.len()
+            && self.matrix_a_inv.len() == dim * dim
+            && self.log_abs_det_a.is_finite()
+            && self
+                .matrix_a
+                .iter()
+                .zip(matrix_a)
+                .all(|(x, y)| x.to_bits() == y.to_bits())
+            && self
+                .shift_b
+                .iter()
+                .zip(shift_b)
+                .all(|(x, y)| x.to_bits() == y.to_bits())
+    }
+
     /// The composition `self . first`, i.e. `z -> A2 (A1 z + b1) + b2`, with inverse
     /// `A1^{-1} A2^{-1}` and `ln|det A2| + ln|det A1|`. `None` if dimensions mismatch, any
     /// entry is non-finite, or the composed inverse does not verify numerically.
@@ -706,23 +737,45 @@ impl AffinePeel {
 }
 
 fn matmul_row_major(a: &[f64], b: &[f64], d: usize) -> Vec<f64> {
-    let mut out = vec![0.0; d * d];
-    for (row, a_row) in out.chunks_exact_mut(d).zip(a.chunks_exact(d)) {
-        for (x, b_row) in a_row.iter().zip(b.chunks_exact(d)) {
-            for (o, y) in row.iter_mut().zip(b_row) {
-                *o += x * y;
+    if d == 0 {
+        return Vec::new();
+    }
+    #[cfg(feature = "faer")]
+    {
+        use faer::linalg::matmul::matmul;
+        use faer::{Accum, MatMut, MatRef, Par};
+        let mut out = vec![0.0; d * d];
+        matmul(
+            MatMut::from_row_major_slice_mut(&mut out, d, d),
+            Accum::Replace,
+            MatRef::from_row_major_slice(a, d, d),
+            MatRef::from_row_major_slice(b, d, d),
+            1.0_f64,
+            Par::Seq,
+        );
+        out
+    }
+    #[cfg(not(feature = "faer"))]
+    {
+        let mut out = vec![0.0; d * d];
+        for (row, a_row) in out.chunks_exact_mut(d).zip(a.chunks_exact(d)) {
+            for (x, b_row) in a_row.iter().zip(b.chunks_exact(d)) {
+                for (o, y) in row.iter_mut().zip(b_row) {
+                    *o += x * y;
+                }
             }
         }
+        out
     }
-    out
 }
 
 /// Whether `a * inv` is the identity to `1e-8` in the maximum norm.
 fn is_inverse(a: &[f64], inv: &[f64], d: usize) -> bool {
-    matmul_row_major(a, inv, d)
-        .iter()
-        .enumerate()
-        .all(|(k, x)| (x - if k % (d + 1) == 0 { 1.0 } else { 0.0 }).abs() < 1e-8)
+    d > 0
+        && matmul_row_major(a, inv, d)
+            .iter()
+            .enumerate()
+            .all(|(k, x)| (x - if k % (d + 1) == 0 { 1.0 } else { 0.0 }).abs() < 1e-8)
 }
 
 /// Options controlling `stanc3` MIR lifting.
@@ -757,6 +810,34 @@ pub struct LiftReport {
     pub info: Option<StanInfo>,
 }
 
+/// Raw uncollapsed-GP likelihood candidate captured during symbolic MIR execution
+/// (`f = alpha * (cholesky_decompose(R(u)) * z_gp)`, `y | f ~ Normal(mu(u) + f, sigma(u))`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RawUncollapsedGp {
+    /// Number of GP observations `N`.
+    pub n_obs: usize,
+    /// Constrained slots of the latent standard-normal vector `z_gp` (len `N`).
+    pub z_slots: Vec<usize>,
+    /// Row-major `N x N` symmetric nonnegative squared-distance matrix (`diag == 0`).
+    pub sq_dist: Vec<f64>,
+    /// Per-diagonal additive nugget/jitter `jitter_i >= 0` (len `N`).
+    pub diag_jitter: Vec<f64>,
+    /// Base kernel multiplier `R_scale(u)` in constrained slots.
+    pub r_scale: Expr,
+    /// Kernel rate `r_rate(u)` in constrained slots (`R_{ij} = r_scale * exp(r_rate * sq_dist_{ij}) + jitter_i * delta_{ij}`).
+    pub r_rate: Expr,
+    /// Outer factor multiplier `alpha(u)` in `A(u) = alpha(u) * chol(R(u))`.
+    pub alpha: Expr,
+    /// Residual offset `r_0(u) = y - mu(u)` (len `N`) in constrained slots (independent of `z_slots`).
+    pub residual_offset: Vec<Expr>,
+    /// Observation noise variance `sigma(u)^2` in constrained slots.
+    pub sigma2: Expr,
+    /// `true` iff the likelihood statement was a full `normal_lpdf` (not quadratic-only `dot_self`).
+    pub includes_normal_norm: bool,
+    /// Factor index in `FactorGraph` of the `OpaqueLeaf` emitted for this GP likelihood.
+    pub opaque_factor_idx: usize,
+}
+
 /// Lifted model.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LiftedModel {
@@ -769,6 +850,9 @@ pub struct LiftedModel {
     /// Peeled leading affine transform `u = A * z + b`, if Pass 0 fired.
     #[serde(default)]
     pub affine_peel: Option<AffinePeel>,
+    /// Uncollapsed-GP likelihood candidates captured during symbolic MIR execution.
+    #[serde(default)]
+    pub uncollapsed_gps: Vec<RawUncollapsedGp>,
 }
 
 /// Lift a Stan model from its `--debug-mir` text, optional `--info` JSON, and Stan JSON data.
@@ -792,17 +876,22 @@ pub fn lift_stan_mir_with_options(
     data_json: &str,
     options: LiftOptions,
 ) -> IrResult<LiftedModel> {
+    Prepared::new(mir, data_json)?.into_lift_with_options(info, options)
+}
+
+fn lift_exec_with_options(
+    mut ex: Exec,
+    params: &[ParamDecl],
+    log_prob: &Sexp,
+    info: Option<&str>,
+    options: LiftOptions,
+) -> IrResult<LiftedModel> {
     let info = info.map(parse_info).transpose()?;
-    let Prepared {
-        mut ex,
-        params,
-        log_prob,
-    } = Prepared::new(mir, data_json)?;
     ex.peel_enabled = options.peel_leading_affine;
-    let typed = ex.bind_parameters(&params);
+    let typed = ex.bind_parameters(params);
     let mut l0_reason = typed.as_ref().err().map(ToString::to_string);
     if l0_reason.is_none()
-        && let Err(e) = ex.exec_log_prob(&log_prob)
+        && let Err(e) = ex.exec_log_prob(log_prob)
     {
         l0_reason = Some(e.to_string());
     }
@@ -832,11 +921,11 @@ pub fn lift_stan_mir_with_options(
         }
     }
     let affine_peel = ex.affine_peel.take();
-    let (mut graph, parameters, affine_peel) = if let Some(reason) = l0_reason {
+    let (mut graph, parameters, affine_peel, uncollapsed_gps) = if let Some(reason) = l0_reason {
         report.level = LiftLevel::L0;
         report.l0_reason = Some(reason);
         report.statements.clear();
-        let (mut g, bindings) = ex.l0_blocks(&params)?;
+        let (mut g, bindings) = ex.l0_blocks(params)?;
         let all: Vec<Expr> = (0..g.n_slots()).map(Expr::Slot).collect();
         g.add_factor(
             "log_prob",
@@ -846,7 +935,7 @@ pub fn lift_stan_mir_with_options(
             }),
             &all,
         )?;
-        (g, bindings, None)
+        (g, bindings, None, Vec::new())
     } else {
         if ex.graph.has_opaque() {
             report.level = LiftLevel::L1;
@@ -855,6 +944,7 @@ pub fn lift_stan_mir_with_options(
             std::mem::take(&mut ex.graph),
             std::mem::take(&mut ex.bindings),
             affine_peel,
+            std::mem::take(&mut ex.uncollapsed_gps),
         )
     };
     graph.detect_plates();
@@ -863,6 +953,7 @@ pub fn lift_stan_mir_with_options(
         report,
         parameters,
         affine_peel,
+        uncollapsed_gps,
     })
 }
 
@@ -870,15 +961,22 @@ pub fn lift_stan_mir_with_options(
 /// the name: `(name, constrained type, unconstrained type, transform)`.
 type ParamDecl = (String, Sexp, Sexp, Sexp);
 
-/// A parsed program after `prepare_data` has run.
-struct Prepared {
-    ex: Exec,
+/// A parsed program after `prepare_data` has run, reusable across structural lifting and
+/// density lowering without re-parsing MIR text or JSON data.
+#[derive(Clone, Debug)]
+pub(crate) struct Prepared {
+    data_scope: Scope,
+    user_fns: BTreeMap<String, UserFnEntry>,
+    data_only: BTreeSet<String>,
+    index_arrays: BTreeSet<String>,
+    has_log_sum_exp: bool,
+    budget: usize,
     params: Vec<ParamDecl>,
     log_prob: Sexp,
 }
 
 impl Prepared {
-    fn new(mir: &str, data_json: &str) -> IrResult<Self> {
+    pub(crate) fn new(mir: &str, data_json: &str) -> IrResult<Self> {
         let prog = Sexp::parse(mir)?.strip_meta();
         let data: Json = serde_json::from_str(data_json).map_err(|e| IrError::Parse {
             offset: e.column(),
@@ -941,67 +1039,96 @@ impl Prepared {
                     .unwrap_or(Sexp::Atom("Identity".into())),
             ));
         }
+        let data_scope = ex.scopes.into_iter().next().unwrap_or_default();
         Ok(Self {
-            ex,
+            data_scope,
+            user_fns: ex.user_fns,
+            data_only: ex.data_only,
+            index_arrays: ex.index_arrays,
+            has_log_sum_exp: ex.has_log_sum_exp,
+            budget: ex.budget,
             params,
             log_prob: log_prob.clone(),
         })
     }
+
+    fn into_exec(self) -> (Exec, Vec<ParamDecl>, Sexp) {
+        let mut ex = Exec::new();
+        ex.scopes[0] = self.data_scope;
+        ex.user_fns = self.user_fns;
+        ex.data_only = self.data_only;
+        ex.index_arrays = self.index_arrays;
+        ex.has_log_sum_exp = self.has_log_sum_exp;
+        ex.budget = self.budget;
+        (ex, self.params, self.log_prob)
+    }
+
+    fn to_exec(&self) -> Exec {
+        let mut ex = Exec::new();
+        ex.scopes[0].clone_from(&self.data_scope);
+        ex.user_fns.clone_from(&self.user_fns);
+        ex.data_only.clone_from(&self.data_only);
+        ex.index_arrays.clone_from(&self.index_arrays);
+        ex.has_log_sum_exp = self.has_log_sum_exp;
+        ex.budget = self.budget;
+        ex
+    }
+
+    pub(crate) fn lift_with_options(
+        &self,
+        info: Option<&str>,
+        options: LiftOptions,
+    ) -> IrResult<LiftedModel> {
+        lift_exec_with_options(self.to_exec(), &self.params, &self.log_prob, info, options)
+    }
+
+    pub(crate) fn into_lift_with_options(
+        self,
+        info: Option<&str>,
+        options: LiftOptions,
+    ) -> IrResult<LiftedModel> {
+        let (ex, params, log_prob) = self.into_exec();
+        lift_exec_with_options(ex, &params, &log_prob, info, options)
+    }
+
+    pub(crate) fn into_density(self) -> Result<CompiledDensity, String> {
+        let lift = || -> IrResult<DensityBuilder> {
+            let (mut ex, params, log_prob) = self.into_exec();
+            ex.density_only = true;
+            ex.bind_parameters(&params)?;
+            ex.exec_log_prob(&log_prob)?;
+            ex.density
+                .take()
+                .ok_or_else(|| unsupported("a model without parameters"))
+        };
+        lift().map_err(|e| e.to_string())?.finish()
+    }
+
+    pub(crate) fn lift_density_peeled(
+        &self,
+        expected_peel: &AffinePeel,
+    ) -> Result<CompiledDensity, String> {
+        let lift = || -> IrResult<DensityBuilder> {
+            let mut ex = self.to_exec();
+            ex.density_only = true;
+            ex.peel_enabled = true;
+            ex.expected_peel = Some(expected_peel.clone());
+            ex.bind_parameters(&self.params)?;
+            ex.exec_log_prob(&self.log_prob)?;
+            if ex.affine_peel.as_ref() != Some(expected_peel) {
+                return Err(unsupported(
+                    "peeled density affine map did not match structural peel",
+                ));
+            }
+            ex.density
+                .take()
+                .ok_or_else(|| unsupported("a model without parameters"))
+        };
+        lift().map_err(|e| e.to_string())?.finish()
+    }
 }
 
-/// Compile the log-density of a Stan model for evaluation alone.
-///
-/// [`lift_stan_mir`] keeps a model symbolic, because structural passes read its expressions.
-/// Here only the value matters, so results are computed once and referred to by name. That
-/// covers what has no symbolic form of useful size: matrix factorizations, initial value
-/// problems and long recurrences.
-///
-/// # Errors
-/// Returns what the compiled density does not cover. Nothing is approximated.
-pub(crate) fn lift_density(mir: &str, data_json: &str) -> Result<CompiledDensity, String> {
-    let lift = || -> IrResult<DensityBuilder> {
-        let mut p = Prepared::new(mir, data_json)?;
-        p.ex.density_only = true;
-        p.ex.bind_parameters(&p.params)?;
-        p.ex.exec_log_prob(&p.log_prob)?;
-        p.ex.density
-            .take()
-            .ok_or_else(|| unsupported("a model without parameters"))
-    };
-    lift().map_err(|e| e.to_string())?.finish()
-}
-
-/// Compile the log-density of a Stan model directly in peeled coordinates `u = A * z + b`,
-/// skipping the leading affine map `A * z + b` and verifying that the peeled transform
-/// matches `expected_peel` identically.
-///
-/// # Errors
-/// Returns why the model could not be compiled in peeled coordinates or why its leading
-/// affine map did not match `expected_peel`.
-pub(crate) fn lift_density_peeled(
-    mir: &str,
-    data_json: &str,
-    expected_peel: &AffinePeel,
-) -> Result<CompiledDensity, String> {
-    let lift = || -> IrResult<DensityBuilder> {
-        let mut p = Prepared::new(mir, data_json)?;
-        p.ex.density_only = true;
-        p.ex.peel_enabled = true;
-        p.ex.bind_parameters(&p.params)?;
-        p.ex.exec_log_prob(&p.log_prob)?;
-        if p.ex.affine_peel.as_ref() != Some(expected_peel) {
-            return Err(unsupported(
-                "peeled density affine map did not match structural peel",
-            ));
-        }
-        p.ex.density
-            .take()
-            .ok_or_else(|| unsupported("a model without parameters"))
-    };
-    lift().map_err(|e| e.to_string())?.finish()
-}
-
-const WHITELIST: [&str; 25] = [
+const WHITELIST: [&str; 28] = [
     "bernoulli",
     "normal",
     "std_normal",
@@ -1010,6 +1137,9 @@ const WHITELIST: [&str; 25] = [
     "bernoulli_logit",
     "poisson",
     "poisson_log",
+    "poisson_log_glm",
+    "neg_binomial_2_log",
+    "neg_binomial_2_log_glm",
     "gamma",
     "beta",
     "ordered_logistic",
@@ -1034,8 +1164,60 @@ const WHITELIST: [&str; 25] = [
 // =======================================================================================
 
 #[derive(Clone, Debug)]
+struct GpKernelSym {
+    n_obs: usize,
+    sq_dist: Vec<f64>,
+    diag_jitter: Vec<f64>,
+    r_scale: Expr,
+    r_rate: Expr,
+    slots: Vec<usize>,
+}
+
+#[derive(Clone, Debug)]
+enum GpVal {
+    /// `scale * cholesky_decompose(R(u))` (`N x N`).
+    CholFactor {
+        kernel: Box<GpKernelSym>,
+        scale: Expr,
+        slots: Vec<usize>,
+    },
+    /// `offset + sign * scale * (cholesky_decompose(R(u)) * z_gp)` (`N`-vector).
+    LatentVec {
+        kernel: Box<GpKernelSym>,
+        scale: Expr,
+        sign: f64,
+        z_slots: Vec<usize>,
+        offset: Vec<Expr>,
+        slots: Vec<usize>,
+    },
+    /// `coeff * dot_self(offset + sign * scale * (L_R * z_gp))` (scalar).
+    QuadForm {
+        kernel: Box<GpKernelSym>,
+        scale: Expr,
+        sign: f64,
+        z_slots: Vec<usize>,
+        offset: Vec<Expr>,
+        coeff: Expr,
+        slots: Vec<usize>,
+    },
+}
+
+impl GpVal {
+    fn slots(&self) -> &[usize] {
+        match self {
+            Self::CholFactor { slots, .. }
+            | Self::LatentVec { slots, .. }
+            | Self::QuadForm { slots, .. } => slots,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 enum Val {
     T(Tensor),
+    /// Recognized symbolic GP intermediate (non-density mode only; degrades cleanly to opaque
+    /// dependencies if consumed by any unsupported operation).
+    Gp(GpVal),
     /// Value not representable symbolically; carries its slot dependencies.
     Opaque(Vec<usize>),
 }
@@ -1060,6 +1242,7 @@ impl Variable {
     fn slots(&self) -> &[usize] {
         match &self.val {
             Val::T(t) => self.slots.get_or_init(|| t.slots()),
+            Val::Gp(g) => g.slots(),
             Val::Opaque(d) => d,
         }
     }
@@ -1198,12 +1381,82 @@ fn parse_functions_block(fns: &Sexp, out: &mut BTreeMap<String, UserFnEntry>) {
     }
 }
 
-/// Invert a row-major `d x d` matrix via Gaussian elimination with partial pivoting.
+/// Invert a row-major `d x d` matrix via blocked partial-pivoting LU (`faer`, `Par::Seq`)
+/// when the `faer` feature is enabled, or scalar Gauss-Jordan with partial pivoting otherwise.
 /// Returns `(matrix_a_inv, log_abs_det_a)` iff `||A * A_inv - I||_inf < 1e-8` and finite.
 fn invert_matrix_row_major(a: &[f64], d: usize) -> Option<(Vec<f64>, f64)> {
     if a.len() != d * d || d == 0 || a.iter().any(|x| !x.is_finite()) {
         return None;
     }
+    #[cfg(feature = "faer")]
+    {
+        invert_matrix_row_major_faer(a, d)
+    }
+    #[cfg(not(feature = "faer"))]
+    {
+        invert_matrix_row_major_scalar(a, d)
+    }
+}
+
+#[cfg(feature = "faer")]
+fn invert_matrix_row_major_faer(a: &[f64], d: usize) -> Option<(Vec<f64>, f64)> {
+    use faer::dyn_stack::{MemBuffer, MemStack};
+    use faer::linalg::lu::partial_pivoting::{factor, inverse};
+    use faer::{MatMut, MatRef, Par, Spec};
+
+    // Row-major `A` is column-major `A^T`. Factoring and inverting `A^T` directly in
+    // column-major storage yields `(A^T)^{-1} = (A^{-1})^T` in column-major order, which is
+    // row-major `A^{-1}` with zero input/output transposes and `|det(A^T)| = |det(A)|`.
+    let mut lu_buf = a.to_vec();
+    let mut perm_fwd = vec![0usize; d];
+    let mut perm_bwd = vec![0usize; d];
+
+    let factor_req = factor::lu_in_place_scratch::<usize, f64>(d, d, Par::Seq, Spec::default());
+    let inv_req = inverse::inverse_scratch::<usize, f64>(d, Par::Seq);
+    let mut scratch = MemBuffer::new(factor_req.or(inv_req));
+
+    let (_, row_perm) = factor::lu_in_place(
+        MatMut::from_column_major_slice_mut(&mut lu_buf, d, d),
+        &mut perm_fwd,
+        &mut perm_bwd,
+        Par::Seq,
+        MemStack::new(&mut scratch),
+        Spec::default(),
+    );
+
+    // `P * A^T = L * U` with `L` unit lower triangular and `|det P| = 1`, so
+    // `ln |det A| = ln |det A^T| = sum_i ln |U_ii|`.
+    let mut log_abs_det = 0.0_f64;
+    for i in 0..d {
+        let diag = lu_buf[i * d + i].abs();
+        if !diag.is_finite() || diag == 0.0 {
+            return None;
+        }
+        log_abs_det += diag.ln();
+    }
+    if !log_abs_det.is_finite() {
+        return None;
+    }
+
+    let mut inv = vec![0.0; d * d];
+    let lu_ref = MatRef::from_column_major_slice(&lu_buf, d, d);
+    inverse::inverse(
+        MatMut::from_column_major_slice_mut(&mut inv, d, d),
+        lu_ref,
+        lu_ref,
+        row_perm,
+        Par::Seq,
+        MemStack::new(&mut scratch),
+    );
+
+    if inv.iter().any(|x| !x.is_finite()) {
+        return None;
+    }
+    is_inverse(a, &inv, d).then_some((inv, log_abs_det))
+}
+
+#[cfg(not(feature = "faer"))]
+fn invert_matrix_row_major_scalar(a: &[f64], d: usize) -> Option<(Vec<f64>, f64)> {
     let mut aug = vec![0.0; d * 2 * d];
     for i in 0..d {
         for j in 0..d {
@@ -1310,6 +1563,11 @@ struct Exec {
     in_target_expr: bool,
     peel_enabled: bool,
     affine_peel: Option<AffinePeel>,
+    /// Pre-verified peel from the structural pass; when present, `try_peel_affine` verifies
+    /// `(dim, peeled_var, matrix_a, shift_b)` in `O(d^2)` and reuses `matrix_a_inv` and
+    /// `log_abs_det_a` instead of re-inverting `A`.
+    expected_peel: Option<AffinePeel>,
+    uncollapsed_gps: Vec<RawUncollapsedGp>,
     budget: usize,
     /// Set while a `for` loop is being unrolled in [`Mode::Model`].
     unrolling: Option<LoopCarried>,
@@ -1489,6 +1747,8 @@ impl Exec {
             in_target_expr: false,
             peel_enabled: false,
             affine_peel: None,
+            expected_peel: None,
+            uncollapsed_gps: Vec::new(),
             budget: DATA_OP_BUDGET,
             unrolling: None,
         }
@@ -2311,15 +2571,22 @@ impl Exec {
         let Some((matrix_a, shift_b)) = self.match_leading_affine(rhs, &source, d) else {
             return false;
         };
-        let Some(map) = AffinePeel::new(matrix_a, shift_b, d, target_name) else {
-            return false;
-        };
-        let map = match &self.affine_peel {
-            None => map,
-            Some(first) => match map.after(first) {
-                Some(composed) => composed,
-                None => return false,
-            },
+        let map = if self.affine_peel.is_none()
+            && let Some(expected) = &self.expected_peel
+            && expected.matches_linear_map(&matrix_a, &shift_b, d, target_name)
+        {
+            expected.clone()
+        } else {
+            let Some(m) = AffinePeel::new(matrix_a, shift_b, d, target_name) else {
+                return false;
+            };
+            match &self.affine_peel {
+                None => m,
+                Some(first) => match m.after(first) {
+                    Some(composed) => composed,
+                    None => return false,
+                },
+            }
         };
         self.affine_peel = Some(map);
         let u_tensor = Tensor {
@@ -2442,10 +2709,21 @@ impl Exec {
 
     fn exec_block(&mut self, stmts: &Sexp) -> IrResult<()> {
         self.scopes.push(BTreeMap::new());
+        let list = stmts.list().unwrap_or(&[]);
         let mut r = Ok(());
-        for s in stmts.list().unwrap_or(&[]) {
+        for (idx, s) in list.iter().enumerate() {
             if self.return_val.is_some() {
                 break;
+            }
+            if self.in_user_fn && self.density.is_some() && s.head() == Some("IfElse") {
+                match self.try_exec_dynamic_if(s, &list[idx + 1..]) {
+                    Ok(Some(())) => break,
+                    Ok(None) => continue,
+                    Err(e) => {
+                        r = Err(e);
+                        break;
+                    }
+                }
             }
             r = self.exec(s);
             if r.is_err() {
@@ -2527,8 +2805,12 @@ impl Exec {
                     {
                         Ok(t) => Val::T(t),
                         Err(_) if self.mode == Mode::Model && !self.density_only => {
-                            self.emit_opaque_target_effect(e, &format!("decl `{name}`"))?;
-                            Val::Opaque(self.deps(e))
+                            if let Some(gp) = self.try_eval_gp(e) {
+                                Val::Gp(gp)
+                            } else {
+                                self.emit_opaque_target_effect(e, &format!("decl `{name}`"))?;
+                                Val::Opaque(self.deps(e))
+                            }
                         }
                         Err(err) => return Err(err),
                     }
@@ -2561,6 +2843,12 @@ impl Exec {
                     Ok(v) => v,
                     Err(e) if self.mode == Mode::Data || self.density_only => return Err(e),
                     Err(_) => {
+                        if idx.is_empty()
+                            && let Some(gp) = self.try_eval_gp(rhs)
+                        {
+                            self.set(&name, Val::Gp(gp));
+                            return Ok(());
+                        }
                         self.emit_opaque_target_effect(rhs, &format!("assignment to `{name}`"))?;
                         let reads = self.deps(rhs);
                         self.make_opaque(&name, reads);
@@ -2569,13 +2857,13 @@ impl Exec {
                 };
                 let whole_shape = match self.lookup(&name) {
                     Some(Val::T(t)) => t.shape.clone(),
-                    Some(Val::Opaque(_)) => {
-                        let reads = value.slots();
-                        self.make_opaque(&name, reads);
+                    Some(Val::Gp(_)) | None if idx.is_empty() => {
+                        self.set(&name, Val::T(value));
                         return Ok(());
                     }
-                    None if idx.is_empty() => {
-                        self.set(&name, Val::T(value));
+                    Some(Val::Opaque(_) | Val::Gp(_)) => {
+                        let reads = value.slots();
+                        self.make_opaque(&name, reads);
                         return Ok(());
                     }
                     None => {
@@ -2760,7 +3048,9 @@ impl Exec {
                     .ok_or_else(|| unsupported("Var"))?;
                 match self.lookup(name) {
                     Some(Val::T(t)) => Ok(t.clone()),
-                    Some(Val::Opaque(_)) => Err(unsupported(format!("`{name}` is not white-box"))),
+                    Some(Val::Opaque(_) | Val::Gp(_)) => {
+                        Err(unsupported(format!("`{name}` is not white-box")))
+                    }
                     None => Err(unsupported(format!("unknown variable `{name}`"))),
                 }
             }
@@ -2781,14 +3071,17 @@ impl Exec {
                 Ok(t)
             }
             Some("TernaryIf") => {
-                let c = self.eval(l.get(1).ok_or_else(|| unsupported("TernaryIf"))?)?;
-                let c = c
-                    .as_const()
-                    .map_err(|_| unsupported("parameter-dependent ternary"))?;
-                self.eval(
-                    l.get(if c.abs() > 0.0 { 2 } else { 3 })
-                        .ok_or_else(|| unsupported("TernaryIf"))?,
-                )
+                let cond = l.get(1).ok_or_else(|| unsupported("TernaryIf"))?;
+                let then_e = l.get(2).ok_or_else(|| unsupported("TernaryIf"))?;
+                let else_e = l.get(3).ok_or_else(|| unsupported("TernaryIf"))?;
+                match self.eval_cond(cond)? {
+                    CondEval::Static(take_then) => {
+                        self.eval(if take_then { then_e } else { else_e })
+                    }
+                    CondEval::Dynamic(cmp, lhs, rhs) => {
+                        self.density_ternary(cmp, lhs, rhs, then_e, else_e)
+                    }
+                }
             }
             Some("EAnd" | "EOr") => {
                 let a = self
@@ -3010,9 +3303,19 @@ impl Exec {
         let saved_ret = self.return_val.take();
         let saved_unrolling = self.unrolling.take();
         let mut result = Ok(());
-        for stmt in &uf.body {
+        for (idx, stmt) in uf.body.iter().enumerate() {
             if self.return_val.is_some() {
                 break;
+            }
+            if self.density.is_some() && stmt.head() == Some("IfElse") {
+                match self.try_exec_dynamic_if(stmt, &uf.body[idx + 1..]) {
+                    Ok(Some(())) => break,
+                    Ok(None) => continue,
+                    Err(e) => {
+                        result = Err(e);
+                        break;
+                    }
+                }
             }
             result = self.exec(stmt);
             if result.is_err() {
@@ -3106,10 +3409,18 @@ impl Exec {
             Err(err) => {
                 // distribution() validates before adding any factor, so nothing to roll
                 // back. Lower to one opaque leaf over the statement's exact dependencies.
+                let gp_cand = if !self.density_only && dist.as_deref() == Some("normal") {
+                    l.get(2)
+                        .and_then(Sexp::list)
+                        .and_then(|args| self.try_match_normal_gp(args))
+                } else {
+                    None
+                };
                 let deps = self.deps(e);
                 if let Some(d) = &dist {
                     self.unsupported_dists.insert(d.clone());
                 }
+                let factor_idx = self.graph.factors().len();
                 self.add_factor(
                     format!("opaque#{index}"),
                     FactorKind::OpaqueLeaf(OpaqueLeafSpec {
@@ -3118,6 +3429,10 @@ impl Exec {
                     }),
                     &deps.into_iter().map(Expr::Slot).collect::<Vec<_>>(),
                 )?;
+                if let Some(mut gp) = gp_cand {
+                    gp.opaque_factor_idx = factor_idx;
+                    self.uncollapsed_gps.push(gp);
+                }
                 Some(err.to_string())
             }
         };
@@ -3141,8 +3456,17 @@ impl Exec {
         let mut summands = Vec::new();
         additive_summands(e, false, &mut summands);
         let mut chunks: Vec<(Expr, usize)> = Vec::new();
-        let mut opaque: Vec<(Vec<usize>, String)> = Vec::new();
+        let mut opaque: Vec<(Vec<usize>, String, Option<RawUncollapsedGp>)> = Vec::new();
+        let mut std_normals: Vec<Expr> = Vec::new();
         for (negated, term) in summands {
+            if !self.density_only
+                && !negated
+                && let Some(("std_normal_lpdf" | "std_normal_lupdf", [arg])) = stanlib_call(term)
+                && let Ok(t) = self.eval(arg)
+            {
+                std_normals.extend(t.data);
+                continue;
+            }
             let lifted = self.eval(term).and_then(|t| {
                 if t.numel() == 1 {
                     Ok(t.data[0].clone())
@@ -3158,6 +3482,7 @@ impl Exec {
                         opaque.push((
                             self.deps(term),
                             "summand exceeds expression node or depth limit".to_string(),
+                            None,
                         ));
                         continue;
                     }
@@ -3173,8 +3498,24 @@ impl Exec {
                         _ => chunks.push((if negated { -x } else { x }, n + 1)),
                     }
                 }
-                Err(err) => opaque.push((self.deps(term), err.to_string())),
+                Err(err) => {
+                    let gp_cand = if self.density_only {
+                        None
+                    } else {
+                        self.try_match_additive_gp(negated, term)
+                    };
+                    opaque.push((self.deps(term), err.to_string(), gp_cand));
+                }
             }
+        }
+        let n_std = std_normals.len();
+        for (k, x) in std_normals.into_iter().enumerate() {
+            let label = if n_std == 1 {
+                format!("std_normal#{index}")
+            } else {
+                format!("std_normal#{index}[{}]", k + 1)
+            };
+            self.add_factor(label, FactorKind::StdNormal, &[x])?;
         }
         let n_chunks = chunks.len();
         for (k, (x, _)) in chunks.into_iter().enumerate() {
@@ -3191,12 +3532,13 @@ impl Exec {
         }
         let n_opaque = opaque.len();
         let mut reasons = Vec::with_capacity(n_opaque);
-        for (k, (deps, reason)) in opaque.into_iter().enumerate() {
+        for (k, (deps, reason, gp_cand)) in opaque.into_iter().enumerate() {
             let label = if n_opaque == 1 {
                 format!("opaque#{index}")
             } else {
                 format!("opaque#{index}[{}]", k + 1)
             };
+            let factor_idx = self.graph.factors().len();
             self.add_factor(
                 label,
                 FactorKind::OpaqueLeaf(OpaqueLeafSpec {
@@ -3205,6 +3547,10 @@ impl Exec {
                 }),
                 &deps.into_iter().map(Expr::Slot).collect::<Vec<_>>(),
             )?;
+            if let Some(mut gp) = gp_cand {
+                gp.opaque_factor_idx = factor_idx;
+                self.uncollapsed_gps.push(gp);
+            }
             if !reasons.contains(&reason) {
                 reasons.push(reason);
             }
@@ -3347,6 +3693,18 @@ impl Exec {
             need(4)?;
             return self.bernoulli_logit_glm(vals, index);
         }
+        if d == "poisson_log_glm" {
+            need(4)?;
+            return self.poisson_log_glm(vals, index);
+        }
+        if d == "neg_binomial_2_log" {
+            need(3)?;
+            return self.neg_binomial_2_log(vals, index);
+        }
+        if d == "neg_binomial_2_log_glm" {
+            need(5)?;
+            return self.neg_binomial_2_log_glm(vals, index);
+        }
         let arity = match d {
             "normal" | "gamma" | "beta" | "cauchy" | "lognormal" | "inv_gamma" => 3,
             "std_normal" => 1,
@@ -3434,7 +3792,9 @@ impl Exec {
                 sigma.numel()
             )));
         }
-        if let (Ok(ys), Ok(xs), true) = (y.consts(), x.consts(), k > 0) {
+        if let (Ok(ys), Ok(xs), true) = (y.consts(), x.consts(), k > 0)
+            && !(self.density_only && sigma.numel() > 1)
+        {
             let mut design = vec![0.0; n * k];
             for r in 0..n {
                 for j in 0..k {
@@ -3473,13 +3833,11 @@ impl Exec {
             )?;
             return Ok(());
         }
-        let specs = (0..n)
-            .map(|r| {
-                (
-                    FactorKind::Normal,
-                    vec![bcast(y, r), glm_eta(x, n, alpha, beta, r), bcast(sigma, r)],
-                )
-            })
+        let etas = self.glm_etas(x, n, alpha, beta)?;
+        let specs = etas
+            .into_iter()
+            .enumerate()
+            .map(|(r, eta)| (FactorKind::Normal, vec![bcast(y, r), eta, bcast(sigma, r)]))
             .collect();
         self.add_all("normal_id_glm", index, specs)
     }
@@ -3549,14 +3907,15 @@ impl Exec {
     }
 
     /// `y ~ bernoulli_logit_glm(x, alpha, beta)`: one [`FactorKind::BernoulliLogit`] per row
-    /// with the white-box linear predictor `alpha_i + x_i . beta`.
+    /// with the linear predictor `alpha_i + (X beta)_i` (via `ConstMatMul` in density mode).
     fn bernoulli_logit_glm(&mut self, vals: &[Tensor], index: usize) -> IrResult<()> {
         let (y, x, alpha, beta) = (&vals[0], &vals[1], &vals[2], &vals[3]);
         let (n, k) = glm_shape(x)?;
         glm_check("bernoulli_logit_glm", n, k, y, alpha, beta)?;
         let ys = y.consts()?;
+        let etas = self.glm_etas(x, n, alpha, beta)?;
         let mut specs = Vec::with_capacity(n);
-        for r in 0..n {
+        for (r, eta) in etas.into_iter().enumerate() {
             let yr = ys[if ys.len() == 1 { 0 } else { r }];
             let success = (yr - 1.0).abs() == 0.0;
             if !(success || yr == 0.0) {
@@ -3564,12 +3923,80 @@ impl Exec {
                     "bernoulli_logit_glm outcome {yr} outside {{0, 1}}"
                 )));
             }
-            specs.push((
-                FactorKind::BernoulliLogit { y: success },
-                vec![glm_eta(x, n, alpha, beta, r)],
-            ));
+            specs.push((FactorKind::BernoulliLogit { y: success }, vec![eta]));
         }
         self.add_all("bernoulli_logit_glm", index, specs)
+    }
+
+    /// `y ~ poisson_log_glm(x, alpha, beta)`: one [`FactorKind::Poisson`] per row with
+    /// log-rate `alpha_i + (X beta)_i` (via `ConstMatMul` in density mode).
+    fn poisson_log_glm(&mut self, vals: &[Tensor], index: usize) -> IrResult<()> {
+        let (y, x, alpha, beta) = (&vals[0], &vals[1], &vals[2], &vals[3]);
+        let (n, k) = glm_shape(x)?;
+        glm_check("poisson_log_glm", n, k, y, alpha, beta)?;
+        let ys = y.consts()?;
+        let etas = self.glm_etas(x, n, alpha, beta)?;
+        let mut specs = Vec::with_capacity(n);
+        for (r, eta) in etas.into_iter().enumerate() {
+            let yr = ys[if ys.len() == 1 { 0 } else { r }];
+            if yr < 0.0 || yr.fract().abs() > 0.0 {
+                return Err(IrError::Data(format!("poisson_log_glm count {yr}")));
+            }
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let k_cnt = yr as u64;
+            specs.push((FactorKind::Poisson { k: k_cnt }, vec![eta.exp()]));
+        }
+        self.add_all("poisson_log_glm", index, specs)
+    }
+
+    /// `y ~ neg_binomial_2_log(eta, phi)`: stable log-space negative binomial likelihood.
+    fn neg_binomial_2_log(&mut self, vals: &[Tensor], index: usize) -> IrResult<()> {
+        let (y, eta, phi) = (&vals[0], &vals[1], &vals[2]);
+        let ys = y.consts()?;
+        let n = ys.len().max(eta.numel()).max(phi.numel());
+        if (ys.len() != 1 && ys.len() != n)
+            || (eta.numel() != 1 && eta.numel() != n)
+            || (phi.numel() != 1 && phi.numel() != n)
+        {
+            return Err(IrError::Data(format!(
+                "neg_binomial_2_log: mismatched argument sizes vs {n}"
+            )));
+        }
+        let mut specs = Vec::with_capacity(n);
+        for r in 0..n {
+            let yr = ys[if ys.len() == 1 { 0 } else { r }];
+            if yr < 0.0 || yr.fract().abs() > 0.0 {
+                return Err(IrError::Data(format!("neg_binomial_2_log count {yr}")));
+            }
+            let term = neg_binomial_2_log_term(yr, bcast(eta, r), bcast(phi, r));
+            specs.push((FactorKind::Expression, vec![term]));
+        }
+        self.add_all("neg_binomial_2_log", index, specs)
+    }
+
+    /// `y ~ neg_binomial_2_log_glm(x, alpha, beta, phi)`: negative binomial GLM via `glm_etas`.
+    fn neg_binomial_2_log_glm(&mut self, vals: &[Tensor], index: usize) -> IrResult<()> {
+        let (y, x, alpha, beta, phi) = (&vals[0], &vals[1], &vals[2], &vals[3], &vals[4]);
+        let (n, k) = glm_shape(x)?;
+        glm_check("neg_binomial_2_log_glm", n, k, y, alpha, beta)?;
+        if phi.numel() != 1 && phi.numel() != n {
+            return Err(IrError::Data(format!(
+                "neg_binomial_2_log_glm: phi size {} vs {n}",
+                phi.numel()
+            )));
+        }
+        let ys = y.consts()?;
+        let etas = self.glm_etas(x, n, alpha, beta)?;
+        let mut specs = Vec::with_capacity(n);
+        for (r, eta) in etas.into_iter().enumerate() {
+            let yr = ys[if ys.len() == 1 { 0 } else { r }];
+            if yr < 0.0 || yr.fract().abs() > 0.0 {
+                return Err(IrError::Data(format!("neg_binomial_2_log_glm count {yr}")));
+            }
+            let term = neg_binomial_2_log_term(yr, eta, bcast(phi, r));
+            specs.push((FactorKind::Expression, vec![term]));
+        }
+        self.add_all("neg_binomial_2_log_glm", index, specs)
     }
 
     /// One opaque leaf per element of a vectorized statement whose arguments are white-box
@@ -3736,6 +4163,23 @@ fn log_add_exp(a: Expr, b: Expr) -> Expr {
     a.log_add_exp(b)
 }
 
+/// Stable log-PMF of `neg_binomial_2_log(y | eta, phi)` for integer count `y >= 0`:
+/// `lgamma(y + phi) - lgamma(phi) - lgamma(y + 1) + y * eta + phi * ln(phi) - (y + phi) * log_add_exp(eta, ln(phi))`.
+fn neg_binomial_2_log_term(y: f64, eta: Expr, phi: Expr) -> Expr {
+    let c = Expr::c;
+    let lg = |e: Expr| e.apply(UnOp::Lgamma);
+    let log_phi = phi.clone().ln();
+    let lse = log_add_exp(eta.clone(), log_phi.clone());
+    let y_plus_phi = c(y) + phi.clone();
+    let base =
+        phi.clone() * log_phi - y_plus_phi.clone() * lse - c(crate::special::lgamma(y + 1.0));
+    if y == 0.0 {
+        base
+    } else {
+        lg(y_plus_phi) - lg(phi) + c(y) * eta + base
+    }
+}
+
 /// Expression-valued (summed, vectorized) log-density for use inside other expressions
 /// (`log_mix(theta, normal_lpdf(..), ..)`, `log_sum_exp`, user arithmetic on densities).
 /// Normalizing constants are always kept (`_lupdf` equals `_lpdf`, as for `~` statements).
@@ -3746,7 +4190,8 @@ fn lpdf_expr(name: &str, v: &[Tensor]) -> Option<IrResult<Tensor>> {
     let arity = match base {
         "std_normal" => 1,
         "exponential" | "bernoulli_logit" | "poisson_log" => 2,
-        "normal" | "cauchy" | "lognormal" | "gamma" | "inv_gamma" | "beta" => 3,
+        "normal" | "cauchy" | "lognormal" | "gamma" | "inv_gamma" | "beta"
+        | "neg_binomial_2_log" => 3,
         "student_t" => 4,
         _ => return None,
     };
@@ -3810,6 +4255,20 @@ fn lpdf_sum(name: &str, base: &str, arity: usize, v: &[Tensor]) -> IrResult<Tens
                     + lg(a(1) + a(2))
                     - lg(a(1))
                     - lg(a(2))
+            }
+            "neg_binomial_2_log" => {
+                let (y, eta, phi) = (a(0), a(1), a(2));
+                if let Some(yv) = y.as_const() {
+                    neg_binomial_2_log_term(yv, eta, phi)
+                } else {
+                    let log_phi = phi.clone().ln();
+                    let lse = log_add_exp(eta.clone(), log_phi.clone());
+                    let y_plus_phi = y.clone() + phi.clone();
+                    lg(y_plus_phi.clone()) - lg(phi.clone()) - lg(y.clone() + c(1.0))
+                        + y * eta
+                        + phi * log_phi
+                        - y_plus_phi * lse
+                }
             }
             // student_t(x | nu, mu, sigma)
             _ => {
@@ -4403,10 +4862,7 @@ fn stanlib(name: &str, v: &[Tensor]) -> IrResult<Tensor> {
         "logit" => Ok(arg(0)?.map(&|e| e.clone().ln() - (-e).apply(UnOp::Ln1p))),
         "erf" => un(UnOp::Erf),
         "lgamma" => un(UnOp::Lgamma),
-        "Phi" => Ok(arg(0)?.map(&|e| {
-            Expr::c(0.5)
-                * (Expr::c(1.0) + (e * Expr::c(core::f64::consts::FRAC_1_SQRT_2)).apply(UnOp::Erf))
-        })),
+        "Phi" => Ok(arg(0)?.map(&|e| e.normal_lcdf().exp())),
         "fma" => {
             let ab = zip(arg(0)?, arg(1)?, &mul_e, false)?;
             zip(&ab, arg(2)?, &|x, y| x + y, false)
@@ -4419,18 +4875,67 @@ fn stanlib(name: &str, v: &[Tensor]) -> IrResult<Tensor> {
             ((Expr::c(2.0) * e.clone()).softplus() - e - Expr::c(core::f64::consts::LN_2)).exp()
         })),
         "log1m_exp" => Ok(arg(0)?.map(&|e| Expr::c(0.0).log_diff_exp(e))),
-        "fmin" => zip(
-            arg(0)?,
-            arg(1)?,
-            &|a, b| Expr::c(0.5) * (a.clone() + b.clone() - (a - b).apply(UnOp::Abs)),
-            false,
-        ),
-        "fmax" => zip(
-            arg(0)?,
-            arg(1)?,
-            &|a, b| Expr::c(0.5) * (a.clone() + b.clone() + (a - b).apply(UnOp::Abs)),
-            false,
-        ),
+        "fmin" => zip(arg(0)?, arg(1)?, &|a, b| a.fmin(b), false),
+        "fmax" => zip(arg(0)?, arg(1)?, &|a, b| a.fmax(b), false),
+        "hypot" => {
+            let (a, b) = (arg(0)?, arg(1)?);
+            if a.consts().is_ok() && b.consts().is_ok() {
+                zip(
+                    a,
+                    b,
+                    &|x, y| {
+                        Expr::c(
+                            x.as_const()
+                                .unwrap_or(f64::NAN)
+                                .hypot(y.as_const().unwrap_or(f64::NAN)),
+                        )
+                    },
+                    false,
+                )
+            } else {
+                Err(unsupported("function `hypot`"))
+            }
+        }
+        "softmax" | "log_softmax" => {
+            let x = arg(0)?;
+            if x.numel() == 0 {
+                return Err(unsupported(format!("{name} of an empty container")));
+            }
+            let lse = x
+                .data
+                .iter()
+                .cloned()
+                .reduce(log_add_exp)
+                .expect("non-empty");
+            let data = x
+                .data
+                .iter()
+                .map(|xi| {
+                    let d = xi.clone() - lse.clone();
+                    if name == "softmax" { d.exp() } else { d }
+                })
+                .collect();
+            Ok(Tensor::vector(Kind::Vector, data, false))
+        }
+        "quad_form" | "quad_form_sym" => {
+            let (a, b) = (arg(0)?, arg(1)?);
+            if a.kind != Kind::Matrix || a.shape[0] != a.shape[1] {
+                return Err(unsupported(format!("{name} requires a square matrix")));
+            }
+            let ab = matmul(a, b)?;
+            match b.kind {
+                Kind::Vector if b.numel() == a.shape[0] => {
+                    let dot =
+                        sum_e((0..b.numel()).map(|i| mul_e(b.data[i].clone(), ab.data[i].clone())));
+                    Ok(Tensor::scalar(dot, false))
+                }
+                Kind::Matrix if b.shape[0] == a.shape[0] => {
+                    let bt = transpose(b)?;
+                    matmul(&bt, &ab)
+                }
+                _ => Err(unsupported(format!("{name} shape mismatch"))),
+            }
+        }
         "abs" | "fabs" => un(UnOp::Abs),
         "sum" => {
             let t = arg(0)?;
@@ -4494,17 +4999,43 @@ fn stanlib(name: &str, v: &[Tensor]) -> IrResult<Tensor> {
             Ok(Tensor::scalar(product, t.int))
         }
         "min" | "max" => {
-            let vals: Vec<f64> = if v.len() == 1 {
-                arg(0)?.consts()?
+            let all_const = if v.len() == 1 {
+                arg(0)?.consts().ok()
             } else {
-                vec![arg(0)?.as_const()?, arg(1)?.as_const()?]
+                arg(0)?
+                    .as_const()
+                    .ok()
+                    .zip(arg(1)?.as_const().ok())
+                    .map(|(a, b)| vec![a, b])
             };
-            let r = if name == "min" {
-                vals.iter().copied().fold(f64::INFINITY, f64::min)
+            if let Some(vals) = all_const {
+                let r = if name == "min" {
+                    vals.iter().copied().fold(f64::INFINITY, f64::min)
+                } else {
+                    vals.iter().copied().fold(f64::NEG_INFINITY, f64::max)
+                };
+                Ok(Tensor::scalar(Expr::Const(r), v.iter().all(|t| t.int)))
             } else {
-                vals.iter().copied().fold(f64::NEG_INFINITY, f64::max)
-            };
-            Ok(Tensor::scalar(Expr::Const(r), v.iter().all(|t| t.int)))
+                let items: Vec<Expr> = if v.len() == 1 {
+                    arg(0)?.data.clone()
+                } else if v.len() == 2 && arg(0)?.is_scalar() && arg(1)?.is_scalar() {
+                    vec![arg(0)?.data[0].clone(), arg(1)?.data[0].clone()]
+                } else {
+                    return Err(unsupported(format!("{name} signature")));
+                };
+                let combine = |a: Expr, b: Expr| {
+                    if name == "min" {
+                        Expr::c(0.5) * (a.clone() + b.clone() - (a - b).apply(UnOp::Abs))
+                    } else {
+                        Expr::c(0.5) * (a.clone() + b.clone() + (a - b).apply(UnOp::Abs))
+                    }
+                };
+                let val = items
+                    .into_iter()
+                    .reduce(combine)
+                    .ok_or_else(|| unsupported(format!("{name} of an empty container")))?;
+                Ok(Tensor::scalar(val, false))
+            }
         }
         "to_vector" | "to_row_vector" | "to_array_1d" => {
             let t = arg(0)?;
@@ -4755,9 +5286,782 @@ fn stanlib(name: &str, v: &[Tensor]) -> IrResult<Tensor> {
                 .collect();
             Ok(Tensor { data, ..t.clone() })
         }
+        "diag_matrix" => {
+            let d = arg(0)?;
+            let n = d.numel();
+            let mut data = vec![Expr::c(0.0); n * n];
+            for i in 0..n {
+                data[i + n * i] = d.data[i].clone();
+            }
+            Ok(Tensor {
+                kind: Kind::Matrix,
+                shape: vec![n, n],
+                data,
+                int: false,
+            })
+        }
+        "gp_exp_quad_cov" if v.len() == 3 && v[1].is_scalar() && v[2].is_scalar() => {
+            let points = v[0].consts()?;
+            let n = v[0].shape.first().copied().unwrap_or(0);
+            let dim = points.len().checked_div(n).unwrap_or(0);
+            if n == 0 || dim == 0 {
+                return Err(unsupported("gp_exp_quad_cov empty input"));
+            }
+            let variance = v[1].data[0].clone().square();
+            let rate = Expr::c(-0.5) / v[2].data[0].clone().square();
+            let mut data = vec![Expr::c(0.0); n * n];
+            for i in 0..n {
+                data[i + n * i] = variance.clone();
+                for j in 0..i {
+                    let (p, q) = (&points[i * dim..][..dim], &points[j * dim..][..dim]);
+                    let sq: f64 = p.iter().zip(q).map(|(a, b)| (a - b) * (a - b)).sum();
+                    let e = if sq == 0.0 {
+                        variance.clone()
+                    } else {
+                        variance.clone() * (rate.clone() * Expr::c(sq)).exp()
+                    };
+                    data[i + n * j] = e.clone();
+                    data[j + n * i] = e;
+                }
+            }
+            Ok(Tensor {
+                kind: Kind::Matrix,
+                shape: vec![n, n],
+                data,
+                int: false,
+            })
+        }
         _ => lpdf_expr(name, v)
             .or_else(|| const_lcdf_lccdf_expr(name, v))
             .unwrap_or_else(|| Err(unsupported(format!("function `{name}`")))),
+    }
+}
+
+// =======================================================================================
+// Symbolic uncollapsed-GP recognition (`f = alpha * (cholesky_decompose(R(u)) * z_gp)`)
+// =======================================================================================
+
+fn eval_const_expr(e: &Expr) -> Option<f64> {
+    if let Some(v) = e.as_const() {
+        return v.is_finite().then_some(v);
+    }
+    let mut slots = Vec::new();
+    e.collect_slots(&mut slots);
+    if slots.is_empty() {
+        let v = e.eval_f64(&|_| f64::NAN);
+        if v.is_finite() {
+            return Some(v);
+        }
+    }
+    None
+}
+
+fn expr_slots_sorted(e: &Expr) -> Vec<usize> {
+    let mut out = Vec::new();
+    e.collect_slots(&mut out);
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+fn union_slots(a: &[usize], b: &[usize]) -> Vec<usize> {
+    let mut out = Vec::with_capacity(a.len() + b.len());
+    out.extend_from_slice(a);
+    out.extend_from_slice(b);
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+fn expr_disjoint_from(e: &Expr, forbidden: &[usize]) -> bool {
+    let s = expr_slots_sorted(e);
+    !s.iter().any(|x| forbidden.contains(x))
+}
+
+/// Factor a parameter-dependent scalar product/quotient into `(const_factor, base_expr)`.
+fn factor_const_mul(e: &Expr) -> Option<(f64, Expr)> {
+    if eval_const_expr(e).is_some() {
+        return None;
+    }
+    match e {
+        Expr::Un(UnOp::Neg, a) => {
+            if let Some((c, base)) = factor_const_mul(a) {
+                Some((-c, base))
+            } else {
+                Some((-1.0, (**a).clone()))
+            }
+        }
+        Expr::Bin(BinOp::Mul, a, b) => {
+            if let Some(ca) = eval_const_expr(a) {
+                if let Some((cb, base)) = factor_const_mul(b) {
+                    Some((ca * cb, base))
+                } else {
+                    Some((ca, (**b).clone()))
+                }
+            } else if let Some(cb) = eval_const_expr(b) {
+                if let Some((ca, base)) = factor_const_mul(a) {
+                    Some((ca * cb, base))
+                } else {
+                    Some((cb, (**a).clone()))
+                }
+            } else {
+                None
+            }
+        }
+        Expr::Bin(BinOp::Div, a, b) => {
+            if let Some(cb) = eval_const_expr(b)
+                && cb != 0.0
+            {
+                if let Some((ca, base)) = factor_const_mul(a) {
+                    Some((ca / cb, base))
+                } else {
+                    Some((1.0 / cb, (**a).clone()))
+                }
+            } else {
+                eval_const_expr(a).map(|ca| (ca, (**b).clone().apply(UnOp::Recip)))
+            }
+        }
+        _ => Some((1.0, e.clone())),
+    }
+}
+
+/// Split `scale * exp(arg)` or `exp(arg)` into `(scale, arg)`.
+fn split_scale_exp(e: &Expr) -> Option<(Expr, &Expr)> {
+    match e {
+        Expr::Un(UnOp::Exp, arg) => Some((Expr::c(1.0), arg)),
+        Expr::Bin(BinOp::Mul, a, b) => {
+            if let Expr::Un(UnOp::Exp, arg) = &**b {
+                Some(((**a).clone(), arg))
+            } else if let Expr::Un(UnOp::Exp, arg) = &**a {
+                Some(((**b).clone(), arg))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn expr_eq_or_same_const(a: &Expr, b: &Expr) -> bool {
+    if a == b {
+        return true;
+    }
+    if let (Some(va), Some(vb)) = (eval_const_expr(a), eval_const_expr(b)) {
+        return (va - vb).abs() <= 1e-15 * (1.0 + va.abs().max(vb.abs()));
+    }
+    false
+}
+
+/// Extract additive nonnegative constant jitter `j` from `diag == scale + j` (or `j + scale`).
+fn extract_diag_jitter(diag: &Expr, scale: &Expr) -> Option<f64> {
+    if expr_eq_or_same_const(diag, scale) {
+        return Some(0.0);
+    }
+    if let Expr::Bin(BinOp::Add, a, b) = diag {
+        if expr_eq_or_same_const(a, scale)
+            && let Some(j) = eval_const_expr(b)
+            && j >= 0.0
+        {
+            return Some(j);
+        }
+        if expr_eq_or_same_const(b, scale)
+            && let Some(j) = eval_const_expr(a)
+            && j >= 0.0
+        {
+            return Some(j);
+        }
+    }
+    if let (Some(vd), Some(vs)) = (eval_const_expr(diag), eval_const_expr(scale)) {
+        let j = vd - vs;
+        if j.is_finite() && j >= -1e-15 {
+            return Some(j.max(0.0));
+        }
+    }
+    None
+}
+
+/// Recognize a symmetric `N x N` (`N >= 4`) squared-exponential GP kernel matrix
+/// `R_{ij} = r_scale(u) * exp(r_rate(u) * sq_dist_{ij}) + diag_jitter_i * delta_{ij}`.
+fn extract_gp_kernel(m: &Tensor) -> Option<GpKernelSym> {
+    if m.kind != Kind::Matrix || m.shape.len() != 2 || m.shape[0] != m.shape[1] {
+        return None;
+    }
+    let n = m.shape[0];
+    if !(4..=512).contains(&n) {
+        return None;
+    }
+    let at = |i: usize, j: usize| &m.data[i + n * j];
+    // Verify symmetry.
+    for i in 0..n {
+        for j in 0..i {
+            if !expr_eq_or_same_const(at(i, j), at(j, i)) {
+                return None;
+            }
+        }
+    }
+    // Find the first parameter-dependent off-diagonal entry to establish `(r_scale, base)`.
+    let mut template: Option<(Expr, Expr)> = None;
+    'outer: for i in 0..n {
+        for j in 0..i {
+            if let Some((scale, exp_arg)) = split_scale_exp(at(i, j))
+                && let Some((c, base)) = factor_const_mul(exp_arg)
+                && c.is_finite()
+                && c != 0.0
+            {
+                template = Some((scale, base));
+                break 'outer;
+            }
+        }
+    }
+    let (r_scale, base) = template?;
+    let mut raw_c = vec![0.0_f64; n * n];
+    let mut has_pos = false;
+    let mut has_neg = false;
+    for i in 0..n {
+        for j in 0..i {
+            let entry = at(i, j);
+            let coeff = if expr_eq_or_same_const(entry, &r_scale) {
+                0.0
+            } else {
+                let (sc, exp_arg) = split_scale_exp(entry)?;
+                if !expr_eq_or_same_const(&sc, &r_scale) {
+                    return None;
+                }
+                let (c, b) = factor_const_mul(exp_arg)?;
+                if b != base || !c.is_finite() {
+                    return None;
+                }
+                c
+            };
+            if coeff > 0.0 {
+                has_pos = true;
+            } else if coeff < 0.0 {
+                has_neg = true;
+            }
+            raw_c[i * n + j] = coeff;
+            raw_c[j * n + i] = coeff;
+        }
+    }
+    // Coefficients must have consistent sign (all <= 0 or all >= 0, not mixed).
+    if (has_pos && has_neg) || (!has_pos && !has_neg) {
+        return None;
+    }
+    let (sq_dist, r_rate) = if has_neg {
+        (raw_c.into_iter().map(|c| -c).collect::<Vec<_>>(), -base)
+    } else {
+        (raw_c, base)
+    };
+    let mut diag_jitter = Vec::with_capacity(n);
+    for i in 0..n {
+        let j = extract_diag_jitter(at(i, i), &r_scale)?;
+        diag_jitter.push(j);
+    }
+    let slots = union_slots(&expr_slots_sorted(&r_scale), &expr_slots_sorted(&r_rate));
+    Some(GpKernelSym {
+        n_obs: n,
+        sq_dist,
+        diag_jitter,
+        r_scale,
+        r_rate,
+        slots,
+    })
+}
+
+impl Exec {
+    /// Attempt to evaluate an expression into a symbolic uncollapsed-GP value (`CholFactor`,
+    /// `LatentVec`, or `QuadForm`). Returns `None` on anything outside the clean GP algebra.
+    fn try_eval_gp(&mut self, e: &Sexp) -> Option<GpVal> {
+        if self.density_only || self.mode != Mode::Model {
+            return None;
+        }
+        let l = e.list()?;
+        match e.head()? {
+            "Var" => {
+                let name = l.get(1)?.atom()?;
+                match self.lookup(name) {
+                    Some(Val::Gp(gp)) => Some(gp.clone()),
+                    _ => None,
+                }
+            }
+            "Promotion" => self.try_eval_gp(l.get(1)?),
+            "FunApp" => {
+                let (name, args) = stanlib_call(e)?;
+                match (name, args) {
+                    ("cholesky_decompose", [mat_expr]) => {
+                        let mat = self.eval(mat_expr).ok()?;
+                        let kernel = extract_gp_kernel(&mat)?;
+                        let slots = kernel.slots.clone();
+                        Some(GpVal::CholFactor {
+                            kernel: Box::new(kernel),
+                            scale: Expr::c(1.0),
+                            slots,
+                        })
+                    }
+                    ("Plus__" | "PPlus__", [a]) => self.try_eval_gp(a),
+                    ("Minus__" | "PMinus__", [a]) => match self.try_eval_gp(a)? {
+                        GpVal::CholFactor {
+                            kernel,
+                            scale,
+                            slots,
+                        } => Some(GpVal::CholFactor {
+                            kernel,
+                            scale: -scale,
+                            slots,
+                        }),
+                        GpVal::LatentVec {
+                            kernel,
+                            scale,
+                            sign,
+                            z_slots,
+                            offset,
+                            slots,
+                        } => Some(GpVal::LatentVec {
+                            kernel,
+                            scale,
+                            sign: -sign,
+                            z_slots,
+                            offset: offset.into_iter().map(|x| -x).collect(),
+                            slots,
+                        }),
+                        GpVal::QuadForm {
+                            kernel,
+                            scale,
+                            sign,
+                            z_slots,
+                            offset,
+                            coeff,
+                            slots,
+                        } => Some(GpVal::QuadForm {
+                            kernel,
+                            scale,
+                            sign,
+                            z_slots,
+                            offset,
+                            coeff: -coeff,
+                            slots,
+                        }),
+                    },
+                    ("Times__", [a, b]) => self.try_eval_gp_mul(a, b),
+                    ("Divide__", [a, b]) => {
+                        let denom_t = self.eval(b).ok()?;
+                        if !denom_t.is_scalar() {
+                            return None;
+                        }
+                        let denom = denom_t.data[0].clone();
+                        let d_slots = expr_slots_sorted(&denom);
+                        match self.try_eval_gp(a)? {
+                            GpVal::QuadForm {
+                                kernel,
+                                scale,
+                                sign,
+                                z_slots,
+                                offset,
+                                coeff,
+                                slots,
+                            } => {
+                                if !expr_disjoint_from(&denom, &z_slots) {
+                                    return None;
+                                }
+                                Some(GpVal::QuadForm {
+                                    kernel,
+                                    scale,
+                                    sign,
+                                    z_slots,
+                                    offset,
+                                    coeff: coeff / denom,
+                                    slots: union_slots(&slots, &d_slots),
+                                })
+                            }
+                            GpVal::LatentVec {
+                                kernel,
+                                scale,
+                                sign,
+                                z_slots,
+                                offset,
+                                slots,
+                            } => {
+                                if !expr_disjoint_from(&denom, &z_slots) {
+                                    return None;
+                                }
+                                Some(GpVal::LatentVec {
+                                    kernel,
+                                    scale: scale / denom.clone(),
+                                    sign,
+                                    z_slots,
+                                    offset: offset.into_iter().map(|x| x / denom.clone()).collect(),
+                                    slots: union_slots(&slots, &d_slots),
+                                })
+                            }
+                            GpVal::CholFactor {
+                                kernel,
+                                scale,
+                                slots,
+                            } => Some(GpVal::CholFactor {
+                                kernel,
+                                scale: scale / denom,
+                                slots: union_slots(&slots, &d_slots),
+                            }),
+                        }
+                    }
+                    ("Plus__", [a, b]) => self.try_eval_gp_add_sub(a, b, false),
+                    ("Minus__", [a, b]) => self.try_eval_gp_add_sub(a, b, true),
+                    ("dot_self", [v_expr]) => match self.try_eval_gp(v_expr)? {
+                        GpVal::LatentVec {
+                            kernel,
+                            scale,
+                            sign,
+                            z_slots,
+                            offset,
+                            slots,
+                        } => Some(GpVal::QuadForm {
+                            kernel,
+                            scale,
+                            sign,
+                            z_slots,
+                            offset,
+                            coeff: Expr::c(1.0),
+                            slots,
+                        }),
+                        _ => None,
+                    },
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn try_eval_gp_mul(&mut self, a: &Sexp, b: &Sexp) -> Option<GpVal> {
+        if let Some(gp_a) = self.try_eval_gp(a) {
+            let tb = self.eval(b).ok()?;
+            match gp_a {
+                GpVal::CholFactor {
+                    kernel,
+                    scale,
+                    slots,
+                } => {
+                    if tb.is_scalar() {
+                        let s = tb.data[0].clone();
+                        let s_slots = expr_slots_sorted(&s);
+                        return Some(GpVal::CholFactor {
+                            kernel,
+                            scale: mul_e(scale, s),
+                            slots: union_slots(&slots, &s_slots),
+                        });
+                    }
+                    // `L_R * z_gp`: `tb` must be an N-vector of distinct raw parameter slots
+                    // disjoint from `kernel` and `scale`.
+                    if tb.numel() != kernel.n_obs {
+                        return None;
+                    }
+                    let mut z_slots = Vec::with_capacity(kernel.n_obs);
+                    let mut seen = BTreeSet::new();
+                    for expr in &tb.data {
+                        let Expr::Slot(s) = *expr else {
+                            return None;
+                        };
+                        if slots.contains(&s) || !seen.insert(s) {
+                            return None;
+                        }
+                        z_slots.push(s);
+                    }
+                    let all_slots = union_slots(&slots, &z_slots);
+                    let n = kernel.n_obs;
+                    Some(GpVal::LatentVec {
+                        kernel,
+                        scale,
+                        sign: 1.0,
+                        z_slots,
+                        offset: vec![Expr::c(0.0); n],
+                        slots: all_slots,
+                    })
+                }
+                GpVal::LatentVec {
+                    kernel,
+                    scale,
+                    sign,
+                    z_slots,
+                    offset,
+                    slots,
+                } => {
+                    if !tb.is_scalar() {
+                        return None;
+                    }
+                    let s = tb.data[0].clone();
+                    if !expr_disjoint_from(&s, &z_slots) {
+                        return None;
+                    }
+                    let s_slots = expr_slots_sorted(&s);
+                    Some(GpVal::LatentVec {
+                        kernel,
+                        scale: mul_e(scale, s.clone()),
+                        sign,
+                        z_slots,
+                        offset: offset.into_iter().map(|x| mul_e(x, s.clone())).collect(),
+                        slots: union_slots(&slots, &s_slots),
+                    })
+                }
+                GpVal::QuadForm {
+                    kernel,
+                    scale,
+                    sign,
+                    z_slots,
+                    offset,
+                    coeff,
+                    slots,
+                } => {
+                    if !tb.is_scalar() {
+                        return None;
+                    }
+                    let s = tb.data[0].clone();
+                    if !expr_disjoint_from(&s, &z_slots) {
+                        return None;
+                    }
+                    let s_slots = expr_slots_sorted(&s);
+                    Some(GpVal::QuadForm {
+                        kernel,
+                        scale,
+                        sign,
+                        z_slots,
+                        offset,
+                        coeff: mul_e(coeff, s),
+                        slots: union_slots(&slots, &s_slots),
+                    })
+                }
+            }
+        } else if let Some(gp_b) = self.try_eval_gp(b) {
+            let ta = self.eval(a).ok()?;
+            if !ta.is_scalar() {
+                return None;
+            }
+            let s = ta.data[0].clone();
+            let s_slots = expr_slots_sorted(&s);
+            match gp_b {
+                GpVal::CholFactor {
+                    kernel,
+                    scale,
+                    slots,
+                } => Some(GpVal::CholFactor {
+                    kernel,
+                    scale: mul_e(s, scale),
+                    slots: union_slots(&slots, &s_slots),
+                }),
+                GpVal::LatentVec {
+                    kernel,
+                    scale,
+                    sign,
+                    z_slots,
+                    offset,
+                    slots,
+                } => {
+                    if !expr_disjoint_from(&s, &z_slots) {
+                        return None;
+                    }
+                    Some(GpVal::LatentVec {
+                        kernel,
+                        scale: mul_e(s.clone(), scale),
+                        sign,
+                        z_slots,
+                        offset: offset.into_iter().map(|x| mul_e(s.clone(), x)).collect(),
+                        slots: union_slots(&slots, &s_slots),
+                    })
+                }
+                GpVal::QuadForm {
+                    kernel,
+                    scale,
+                    sign,
+                    z_slots,
+                    offset,
+                    coeff,
+                    slots,
+                } => {
+                    if !expr_disjoint_from(&s, &z_slots) {
+                        return None;
+                    }
+                    Some(GpVal::QuadForm {
+                        kernel,
+                        scale,
+                        sign,
+                        z_slots,
+                        offset,
+                        coeff: mul_e(s, coeff),
+                        slots: union_slots(&slots, &s_slots),
+                    })
+                }
+            }
+        } else {
+            None
+        }
+    }
+
+    fn try_eval_gp_add_sub(&mut self, a: &Sexp, b: &Sexp, is_sub: bool) -> Option<GpVal> {
+        let broadcast_vec = |t: &Tensor, n: usize, z_slots: &[usize]| -> Option<Vec<Expr>> {
+            if t.numel() != 1 && t.numel() != n {
+                return None;
+            }
+            let mut out = Vec::with_capacity(n);
+            for i in 0..n {
+                let e = bcast(t, i);
+                if !expr_disjoint_from(&e, z_slots) {
+                    return None;
+                }
+                out.push(e);
+            }
+            Some(out)
+        };
+        if let Some(GpVal::LatentVec {
+            kernel,
+            scale,
+            sign,
+            z_slots,
+            offset,
+            slots,
+        }) = self.try_eval_gp(a)
+        {
+            let tb = self.eval(b).ok()?;
+            let bv = broadcast_vec(&tb, kernel.n_obs, &z_slots)?;
+            let b_slots = tb.slots();
+            let new_offset = offset
+                .into_iter()
+                .zip(bv)
+                .map(|(o, v)| if is_sub { o - v } else { o + v })
+                .collect();
+            Some(GpVal::LatentVec {
+                kernel,
+                scale,
+                sign,
+                z_slots,
+                offset: new_offset,
+                slots: union_slots(&slots, &b_slots),
+            })
+        } else if let Some(GpVal::LatentVec {
+            kernel,
+            scale,
+            sign,
+            z_slots,
+            offset,
+            slots,
+        }) = self.try_eval_gp(b)
+        {
+            let ta = self.eval(a).ok()?;
+            let av = broadcast_vec(&ta, kernel.n_obs, &z_slots)?;
+            let a_slots = ta.slots();
+            let new_offset = av
+                .into_iter()
+                .zip(offset)
+                .map(|(v, o)| if is_sub { v - o } else { v + o })
+                .collect();
+            let new_sign = if is_sub { -sign } else { sign };
+            Some(GpVal::LatentVec {
+                kernel,
+                scale,
+                sign: new_sign,
+                z_slots,
+                offset: new_offset,
+                slots: union_slots(&slots, &a_slots),
+            })
+        } else {
+            None
+        }
+    }
+
+    /// Match `y ~ normal(mu + f, sigma)` (or `normal_lpdf(y, mu + f, sigma)`).
+    fn try_match_normal_gp(&mut self, args: &[Sexp]) -> Option<RawUncollapsedGp> {
+        if args.len() != 3 {
+            return None;
+        }
+        let GpVal::LatentVec {
+            kernel,
+            scale,
+            sign,
+            z_slots,
+            offset,
+            ..
+        } = self.try_eval_gp(&args[1])?
+        else {
+            return None;
+        };
+        let y_t = self.eval(&args[0]).ok()?;
+        let sig_t = self.eval(&args[2]).ok()?;
+        if !sig_t.is_scalar() || (y_t.numel() != 1 && y_t.numel() != kernel.n_obs) {
+            return None;
+        }
+        let sigma = sig_t.data[0].clone();
+        if !expr_disjoint_from(&sigma, &z_slots) {
+            return None;
+        }
+        let mut residual_offset = Vec::with_capacity(kernel.n_obs);
+        for i in 0..kernel.n_obs {
+            let yi = bcast(&y_t, i);
+            if !expr_disjoint_from(&yi, &z_slots) {
+                return None;
+            }
+            // Residual is `(y - offset) - (sign * scale) * L_R * z_gp`;
+            // normalize sign onto `residual_offset` since `||a - (-A) z||^2 == ||(-a) - A z||^2`.
+            let diff = yi - offset[i].clone();
+            residual_offset.push(if sign < 0.0 { -diff } else { diff });
+        }
+        Some(RawUncollapsedGp {
+            n_obs: kernel.n_obs,
+            z_slots,
+            sq_dist: kernel.sq_dist,
+            diag_jitter: kernel.diag_jitter,
+            r_scale: kernel.r_scale,
+            r_rate: kernel.r_rate,
+            alpha: scale,
+            residual_offset,
+            sigma2: sigma.square(),
+            includes_normal_norm: true,
+            opaque_factor_idx: 0,
+        })
+    }
+
+    /// Match either a quadratic-only `-0.5 * dot_self(r) * inv_s2` summand or a `normal_lpdf`
+    /// summand inside `target_additive`.
+    fn try_match_additive_gp(&mut self, negated: bool, term: &Sexp) -> Option<RawUncollapsedGp> {
+        if !negated
+            && let Some(("normal_lpdf" | "normal_lupdf", args)) = stanlib_call(term)
+            && let Some(gp) = self.try_match_normal_gp(args)
+        {
+            return Some(gp);
+        }
+        let GpVal::QuadForm {
+            kernel,
+            scale,
+            sign,
+            z_slots,
+            offset,
+            coeff,
+            ..
+        } = self.try_eval_gp(term)?
+        else {
+            return None;
+        };
+        // Effective multiplier on `||r||^2` is `m = if negated { -coeff } else { coeff }`.
+        // Gaussian quadratic `-0.5 * ||r||^2 / sigma^2` has `inv_sigma2 = -2 * m`, `sigma2 = 1 / (-2 * m)`.
+        let inv_sigma2 = if negated {
+            Expr::c(2.0) * coeff
+        } else {
+            Expr::c(-2.0) * coeff
+        };
+        // `r = offset + sign * A * z`; normalize to `||r_0 - A * z||^2` with `r_0 = (-sign) * offset`.
+        let residual_offset = offset
+            .into_iter()
+            .map(|o| if sign > 0.0 { -o } else { o })
+            .collect();
+        Some(RawUncollapsedGp {
+            n_obs: kernel.n_obs,
+            z_slots,
+            sq_dist: kernel.sq_dist,
+            diag_jitter: kernel.diag_jitter,
+            r_scale: kernel.r_scale,
+            r_rate: kernel.r_rate,
+            alpha: scale,
+            residual_offset,
+            sigma2: inv_sigma2.apply(UnOp::Recip),
+            includes_normal_norm: false,
+            opaque_factor_idx: 0,
+        })
     }
 }
 

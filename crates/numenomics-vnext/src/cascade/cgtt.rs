@@ -21,11 +21,44 @@
 //! iteration because the map is block-triangular (`cgtt_left_inverse`, `cgtt_right_inverse`).
 
 use core::f64::consts::LN_2;
+use std::cell::RefCell;
 
+use faer::{Accum, MatMut, MatRef, Par};
 use numenomics_core::oracle::NormalizationProvenance;
+use numenomics_core::simd;
 
 use crate::error::VNextError;
 use crate::target::Target;
+
+/// Reusable per-thread scratch buffers for [`MultiDriverCgtt`] and [`CgttTarget`]
+/// (zero per-eval heap allocations, panic-safe under nested targets via take/return).
+#[derive(Default)]
+struct CgttScratch {
+    y: Vec<f64>,
+    h: Vec<f64>,
+    z: Vec<f64>,
+    g_z: Vec<f64>,
+    evals: Vec<ChildEval>,
+}
+
+thread_local! {
+    static CGTT_SCRATCH: RefCell<CgttScratch> = RefCell::new(CgttScratch::default());
+}
+
+#[inline]
+fn take_cgtt_scratch() -> CgttScratch {
+    CGTT_SCRATCH.with(|cell| std::mem::take(&mut *cell.borrow_mut()))
+}
+
+#[inline]
+fn return_cgtt_scratch(buf: CgttScratch) {
+    CGTT_SCRATCH.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if buf.z.capacity() >= slot.z.capacity() {
+            *slot = buf;
+        }
+    });
+}
 
 /// Clamp applied to both affine branch scores `u_j`, `v_j`.
 pub const SCORE_CLAMP: f64 = 80.0;
@@ -77,7 +110,7 @@ impl CgttChild {
 }
 
 /// Per-child quantities at a driver value `a`.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 struct ChildEval {
     /// `ell_j(a)`.
     ell: f64,
@@ -133,14 +166,19 @@ pub struct MultiDriverCgtt {
     r: usize,
     /// `W_a`, row-major `d x r`.
     w_a: Vec<f64>,
+    /// Cached `W_a^T`, row-major `r x d`, for SIMD `gemv_row_major`.
+    w_a_t: Vec<f64>,
     /// `W_b`, row-major `d x m`.
     w_b: Vec<f64>,
     /// `Q`, row-major `m x m`.
     q: Vec<f64>,
     /// Cached transverse frame `F = W_b Q`, row-major `d x m`.
     f: Vec<f64>,
+    /// Cached transposed transverse frame `F^T = Q^T W_b^T`, row-major `m x d`, for SIMD GEMV.
+    f_t: Vec<f64>,
     children: Vec<CgttChild>,
     mean_slopes: Vec<f64>,
+    has_mean_slopes: bool,
     identity: bool,
 }
 
@@ -226,20 +264,42 @@ impl MultiDriverCgtt {
             }
         }
         let mut f = vec![0.0; d * m];
+        if d > 0 && m > 0 {
+            faer::linalg::matmul::matmul(
+                MatMut::from_row_major_slice_mut(&mut f, d, m),
+                Accum::Replace,
+                MatRef::from_row_major_slice(&w_b, d, m),
+                MatRef::from_row_major_slice(&q, m, m),
+                1.0,
+                Par::Seq,
+            );
+        }
+        let mut f_t = vec![0.0; m * d];
         for i in 0..d {
+            let row = &f[i * m..(i + 1) * m];
             for j in 0..m {
-                f[i * m + j] = (0..m).map(|l| w_b[i * m + l] * q[l * m + j]).sum();
+                f_t[j * d + i] = row[j];
+            }
+        }
+        let mut w_a_t = vec![0.0; r * d];
+        for i in 0..d {
+            let row = &w_a[i * r..(i + 1) * r];
+            for k in 0..r {
+                w_a_t[k * d + i] = row[k];
             }
         }
         Ok(Self {
             d,
             r,
             w_a,
+            w_a_t,
             w_b,
             q,
             f,
+            f_t,
             children,
             mean_slopes: vec![0.0; m * r],
+            has_mean_slopes: false,
             identity: false,
         })
     }
@@ -255,11 +315,14 @@ impl MultiDriverCgtt {
             d,
             r: 0,
             w_a: Vec::new(),
+            w_a_t: Vec::new(),
             w_b: eye.clone(),
             q: eye.clone(),
-            f: eye,
+            f: eye.clone(),
+            f_t: eye,
             children: (0..d).map(|_| CgttChild::unit(0)).collect(),
             mean_slopes: Vec::new(),
+            has_mean_slopes: false,
             identity: true,
         }
     }
@@ -311,6 +374,7 @@ impl MultiDriverCgtt {
 
     pub(super) fn with_mean_slopes(mut self, slopes: Vec<f64>) -> Self {
         debug_assert_eq!(slopes.len(), (self.d - self.r) * self.r);
+        self.has_mean_slopes = slopes.iter().any(|&v| v != 0.0);
         self.mean_slopes = slopes;
         self
     }
@@ -329,24 +393,36 @@ impl MultiDriverCgtt {
         p
     }
 
+    #[inline]
     fn eval_child(&self, j: usize, a: &[f64]) -> ChildEval {
         let c = &self.children[j];
-        let u_raw = c.alpha + c.beta.iter().zip(a).map(|(b, x)| b * x).sum::<f64>();
-        let v_raw = c.gamma + c.delta.iter().zip(a).map(|(b, x)| b * x).sum::<f64>();
+        let u_raw = c.alpha + simd::dot(&c.beta, a);
+        let v_raw = c.gamma + simd::dot(&c.delta, a);
         let (u, du_live) = clamp_score(u_raw);
         let (v, dv_live) = clamp_score(v_raw);
-        let ell = logaddexp(u, v);
-        let s = sigmoid(v - u);
+        // Compute `exp(-|v - u|)` once for both `logaddexp(u, v)` and `sigmoid(v - u)`.
+        let (ell, s) = if u == v {
+            (u + LN_2, 0.5)
+        } else {
+            let diff = v - u;
+            let e = (-diff.abs()).exp();
+            let ell = u.max(v) + e.ln_1p();
+            let s = if diff >= 0.0 {
+                1.0 / (1.0 + e)
+            } else {
+                e / (1.0 + e)
+            };
+            (ell, s)
+        };
+        let mean_shift = if self.has_mean_slopes {
+            simd::dot(&self.mean_slopes[j * self.r..(j + 1) * self.r], a)
+        } else {
+            0.0
+        };
         ChildEval {
             ell,
             s,
-            mean: c.m0
-                + s * (c.c - c.m0)
-                + self.mean_slopes[j * self.r..(j + 1) * self.r]
-                    .iter()
-                    .zip(a)
-                    .map(|(b, x)| b * x)
-                    .sum::<f64>(),
+            mean: c.m0 + s * (c.c - c.m0) + mean_shift,
             scale: (-0.5 * ell).exp(),
             du_live,
             dv_live,
@@ -368,39 +444,71 @@ impl MultiDriverCgtt {
             .sum::<f64>()
     }
 
-    /// One-pass forward map `(a, eps) -> (z, log_abs_det)`.
-    pub fn forward(&self, a: &[f64], eps: &[f64]) -> (Vec<f64>, f64) {
+    /// Forward map into caller-supplied `z`, optionally caching `ChildEval` per child in `evals`.
+    fn forward_impl(
+        &self,
+        a: &[f64],
+        eps: &[f64],
+        y: &mut [f64],
+        mut evals: Option<&mut [ChildEval]>,
+        z: &mut [f64],
+    ) -> f64 {
         let (d, r) = (self.d, self.r);
         let m = d - r;
         assert_eq!(a.len(), r, "driver length");
         assert_eq!(eps.len(), m, "fiber length");
+        assert_eq!(z.len(), d, "ambient length");
         if self.identity {
-            return (eps.to_vec(), 0.0);
+            z.copy_from_slice(eps);
+            return 0.0;
         }
-        let mut y = vec![0.0; m];
         let mut ell_sum = 0.0;
         for j in 0..m {
             let e = self.eval_child(j, a);
+            if let Some(ref mut ev) = evals {
+                ev[j] = e;
+            }
             y[j] = e.mean + e.scale * eps[j];
             ell_sum += e.ell;
         }
-        let mut z = vec![0.0; d];
-        for i in 0..d {
-            let mut acc = 0.0;
-            for k in 0..r {
-                acc += self.w_a[i * r + k] * a[k];
-            }
-            for j in 0..m {
-                acc += self.f[i * m + j] * y[j];
-            }
-            z[i] = acc;
+        if m > 0 {
+            simd::gemv_row_major(&self.f, d, m, &y[..m], z);
+        } else {
+            z.fill(0.0);
         }
-        (z, -0.5 * ell_sum)
+        if r > 0 {
+            simd::gemv_row_major_accum_strided(&self.w_a, d, r, r, a, z);
+        }
+        -0.5 * ell_sum
+    }
+
+    /// Zero-allocation forward map `(a, eps) -> z`; returns `log_abs_det`.
+    pub fn forward_into(&self, a: &[f64], eps: &[f64], z: &mut [f64]) -> f64 {
+        let m = self.d - self.r;
+        let mut scratch = take_cgtt_scratch();
+        if scratch.y.len() < m {
+            scratch.y.resize(m, 0.0);
+        }
+        let lad = self.forward_impl(a, eps, &mut scratch.y, None, z);
+        return_cgtt_scratch(scratch);
+        lad
+    }
+
+    /// One-pass forward map `(a, eps) -> (z, log_abs_det)`.
+    pub fn forward(&self, a: &[f64], eps: &[f64]) -> (Vec<f64>, f64) {
+        let mut z = vec![0.0; self.d];
+        let lad = self.forward_into(a, eps, &mut z);
+        (z, lad)
     }
 
     /// Forward map on the stacked latent `x = [a; eps]`.
     pub fn forward_latent(&self, x: &[f64]) -> (Vec<f64>, f64) {
         self.forward(&x[..self.r], &x[self.r..])
+    }
+
+    /// Zero-allocation forward map on the stacked latent `x = [a; eps]` into `z`.
+    pub fn forward_latent_into(&self, x: &[f64], z: &mut [f64]) -> f64 {
+        self.forward_into(&x[..self.r], &x[self.r..], z)
     }
 
     /// One-pass, zero-Newton inverse `z -> (a, eps)`.
@@ -411,14 +519,18 @@ impl MultiDriverCgtt {
         if self.identity {
             return (Vec::new(), z.to_vec());
         }
-        let a: Vec<f64> = (0..r)
-            .map(|k| (0..d).map(|i| self.w_a[i * r + k] * z[i]).sum())
-            .collect();
+        let mut a = vec![0.0; r];
+        if r > 0 {
+            simd::gemv_row_major(&self.w_a_t, r, d, z, &mut a);
+        }
+        let mut y = vec![0.0; m];
+        if m > 0 {
+            simd::gemv_row_major(&self.f_t, m, d, z, &mut y);
+        }
         let eps = (0..m)
             .map(|j| {
-                let y: f64 = (0..d).map(|i| self.f[i * m + j] * z[i]).sum();
                 let e = self.eval_child(j, &a);
-                (y - e.mean) * (0.5 * e.ell).exp()
+                (y[j] - e.mean) / e.scale
             })
             .collect();
         (a, eps)
@@ -431,44 +543,92 @@ impl MultiDriverCgtt {
         a
     }
 
-    /// Exact pulled-back gradient of `log pi_tilde(a, eps) = log pi_z(z) + log_abs_det(a)`
-    /// given `g_z = grad log pi_z(z)` at `z = forward(a, eps)`; returns `[grad_a; grad_eps]`.
-    pub fn pullback_grad(&self, a: &[f64], eps: &[f64], g_z: &[f64]) -> Vec<f64> {
+    /// Pullback gradient into `out`, reusing `evals` when provided.
+    fn pullback_grad_impl(
+        &self,
+        a: &[f64],
+        eps: &[f64],
+        g_z: &[f64],
+        h: &mut [f64],
+        evals: Option<&[ChildEval]>,
+        out: &mut [f64],
+    ) {
         let (d, r) = (self.d, self.r);
         let m = d - r;
         if self.identity {
-            return g_z.to_vec();
+            out.copy_from_slice(g_z);
+            return;
         }
-        // g_a_z = W_a^T g_z, h = Q^T W_b^T g_z = F^T g_z.
-        let mut out = vec![0.0; d];
-        for k in 0..r {
-            out[k] = (0..d).map(|i| self.w_a[i * r + k] * g_z[i]).sum();
+        // g_a_z = W_a^T g_z, h = F^T g_z = Q^T (W_b^T g_z)  (FusedBasisPullback.lean).
+        if r > 0 {
+            simd::gemv_row_major(&self.w_a_t, r, d, g_z, &mut out[..r]);
         }
+        if m > 0 {
+            simd::gemv_row_major(&self.f_t, m, d, g_z, &mut h[..m]);
+        }
+        let has_slopes = self.has_mean_slopes;
         for j in 0..m {
-            let h: f64 = (0..d).map(|i| self.f[i * m + j] * g_z[i]).sum();
-            let e = self.eval_child(j, a);
-            out[r + j] = e.scale * h;
+            let hj = h[j];
+            let e = match evals {
+                Some(ev) => ev[j],
+                None => self.eval_child(j, a),
+            };
+            out[r + j] = e.scale * hj;
             if r == 0 {
                 continue;
             }
             let c = &self.children[j];
             let ds = e.s * (1.0 - e.s);
-            let mean_coef = h * (c.c - c.m0) * ds;
-            let ell_coef = -0.5 * (1.0 + h * e.scale * eps[j]);
-            for k in 0..r {
-                let du = if e.du_live { c.beta[k] } else { 0.0 };
-                let dv = if e.dv_live { c.delta[k] } else { 0.0 };
-                out[k] += h * self.mean_slopes[j * r + k]
-                    + mean_coef * (dv - du)
-                    + ell_coef * ((1.0 - e.s) * du + e.s * dv);
+            let mean_coef = hj * (c.c - c.m0) * ds;
+            let ell_coef = -0.5 * (1.0 + hj * e.scale * eps[j]);
+            let one_minus_s = 1.0 - e.s;
+            if has_slopes {
+                let slope_row = &self.mean_slopes[j * r..(j + 1) * r];
+                for k in 0..r {
+                    let du = if e.du_live { c.beta[k] } else { 0.0 };
+                    let dv = if e.dv_live { c.delta[k] } else { 0.0 };
+                    out[k] += hj * slope_row[k]
+                        + mean_coef * (dv - du)
+                        + ell_coef * (one_minus_s * du + e.s * dv);
+                }
+            } else {
+                for k in 0..r {
+                    let du = if e.du_live { c.beta[k] } else { 0.0 };
+                    let dv = if e.dv_live { c.delta[k] } else { 0.0 };
+                    out[k] += mean_coef * (dv - du) + ell_coef * (one_minus_s * du + e.s * dv);
+                }
             }
         }
+    }
+
+    /// Zero-allocation pulled-back gradient of `log pi_tilde(a, eps) = log pi_z(z) + log_abs_det(a)`
+    /// into `out`.
+    pub fn pullback_grad_into(&self, a: &[f64], eps: &[f64], g_z: &[f64], out: &mut [f64]) {
+        let m = self.d - self.r;
+        let mut scratch = take_cgtt_scratch();
+        if scratch.h.len() < m {
+            scratch.h.resize(m, 0.0);
+        }
+        self.pullback_grad_impl(a, eps, g_z, &mut scratch.h, None, out);
+        return_cgtt_scratch(scratch);
+    }
+
+    /// Exact pulled-back gradient of `log pi_tilde(a, eps) = log pi_z(z) + log_abs_det(a)`
+    /// given `g_z = grad log pi_z(z)` at `z = forward(a, eps)`; returns `[grad_a; grad_eps]`.
+    pub fn pullback_grad(&self, a: &[f64], eps: &[f64], g_z: &[f64]) -> Vec<f64> {
+        let mut out = vec![0.0; self.d];
+        self.pullback_grad_into(a, eps, g_z, &mut out);
         out
     }
 
     /// Pulled-back gradient on the stacked latent `x = [a; eps]`.
     pub fn pullback_grad_latent(&self, x: &[f64], g_z: &[f64]) -> Vec<f64> {
         self.pullback_grad(&x[..self.r], &x[self.r..], g_z)
+    }
+
+    /// Zero-allocation pulled-back gradient on the stacked latent `x = [a; eps]` into `out`.
+    pub fn pullback_grad_latent_into(&self, x: &[f64], g_z: &[f64], out: &mut [f64]) {
+        self.pullback_grad_into(&x[..self.r], &x[self.r..], g_z, out);
     }
 }
 
@@ -515,8 +675,24 @@ impl Target for CgttTarget<'_> {
     }
 
     fn log_density(&self, x: &[f64]) -> f64 {
-        let (z, lad) = self.map.forward_latent(x);
-        let lp = self.base.log_density(&z);
+        let d = self.map.dim();
+        let m = d - self.map.rank();
+        let mut scratch = take_cgtt_scratch();
+        if scratch.y.len() < m {
+            scratch.y.resize(m, 0.0);
+        }
+        if scratch.z.len() < d {
+            scratch.z.resize(d, 0.0);
+        }
+        let lad = self.map.forward_impl(
+            &x[..self.map.rank()],
+            &x[self.map.rank()..],
+            &mut scratch.y,
+            None,
+            &mut scratch.z[..d],
+        );
+        let lp = self.base.log_density(&scratch.z[..d]);
+        return_cgtt_scratch(scratch);
         if lp.is_finite() {
             lp + lad
         } else {
@@ -525,14 +701,52 @@ impl Target for CgttTarget<'_> {
     }
 
     fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
-        let (z, lad) = self.map.forward_latent(x);
-        let mut g_z = vec![0.0; z.len()];
-        let lp = self.base.log_density_grad(&z, &mut g_z);
+        let d = self.map.dim();
+        let r = self.map.rank();
+        let m = d - r;
+        let mut scratch = take_cgtt_scratch();
+        if scratch.y.len() < m {
+            scratch.y.resize(m, 0.0);
+        }
+        if scratch.h.len() < m {
+            scratch.h.resize(m, 0.0);
+        }
+        if scratch.z.len() < d {
+            scratch.z.resize(d, 0.0);
+        }
+        if scratch.g_z.len() < d {
+            scratch.g_z.resize(d, 0.0);
+        }
+        if scratch.evals.len() < m {
+            scratch.evals.resize(m, ChildEval::default());
+        }
+        let a = &x[..r];
+        let eps = &x[r..];
+        let lad = self.map.forward_impl(
+            a,
+            eps,
+            &mut scratch.y,
+            Some(&mut scratch.evals[..m]),
+            &mut scratch.z[..d],
+        );
+        scratch.g_z[..d].fill(0.0);
+        let lp = self
+            .base
+            .log_density_grad(&scratch.z[..d], &mut scratch.g_z[..d]);
         if !lp.is_finite() {
             grad.fill(0.0);
+            return_cgtt_scratch(scratch);
             return f64::NEG_INFINITY;
         }
-        grad.copy_from_slice(&self.map.pullback_grad_latent(x, &g_z));
+        self.map.pullback_grad_impl(
+            a,
+            eps,
+            &scratch.g_z[..d],
+            &mut scratch.h,
+            Some(&scratch.evals[..m]),
+            grad,
+        );
+        return_cgtt_scratch(scratch);
         lp + lad
     }
 

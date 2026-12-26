@@ -21,11 +21,12 @@ Every production crate (`numenomics-core`, `numenomics-algo`, `numenomics-vnext`
 | [`src/basin_evidence.rs`](src/basin_evidence.rs) | [`proofs/basin_evidence/Spec.lean`](proofs/basin_evidence/Spec.lean) | Rule that drops a basin of the posterior: fires iff the gap in log mass exceeds threshold plus margin over the integers, so never when the true gap is within the threshold, for every input including saturated ones |
 | [`src/coordinate_symmetry.rs`](src/coordinate_symmetry.rs) | [`proofs/coordinate_symmetry/Spec.lean`](proofs/coordinate_symmetry/Spec.lean) | Choice of one of `n` symmetries from a 32-bit word: `floor(word * n / 2^32)` without wrap-around, below `n` for `n > 0`, and every index is chosen by `floor(2^32 / n)` words or one more |
 | [`src/child_funnels.rs`](src/child_funnels.rs) | [`proofs/child_funnels/Spec.lean`](proofs/child_funnels/Spec.lean) | Search for funnel children: gradients that it costs, without wrap-around; a fit runs only if it leaves three quarters of the evaluations; its transport is installed iff there are both children and drivers and the spread of the log-scales at unseen points at least halves, the first time only if the number of children times the squared spread is at least one |
+| [`src/warmup_split.rs`](src/warmup_split.rs) | [`proofs/warmup_split/Spec.lean`](proofs/warmup_split/Spec.lean) | Split of a limited warmup: the search for basins stays within the warmup window; the kernel then gets the rest of the window and at least two fifths of what is left of the run, never more than there is, whatever the search spent |
 
 ## Verification
 
 ```bash
-# 1. Deductive MIR verification (21 units, every function of the crate) + 26 mutant rejections (Linux x86-64 with bubblewrap & zstd)
+# 1. Deductive MIR verification (22 units, every function of the crate) + 27 mutant rejections (Linux x86-64 with bubblewrap & zstd)
 bash crates/numenomics-kernels/proofs/install.sh
 bash crates/numenomics-kernels/proofs/verify.sh
 

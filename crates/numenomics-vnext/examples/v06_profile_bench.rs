@@ -26,9 +26,9 @@ use numenomics_core::rng::{PhaseDomain, Substream};
 use numenomics_ir::graph::{Expr, FactorGraph, FactorKind};
 use numenomics_ir::schema::VarType;
 use numenomics_ir::{CompiledScalarExpr, ModelGraph};
-use numenomics_vnext::cascade::v06::schur::{SchurCollapseSpec, SchurCollapsedTarget};
-use numenomics_vnext::cascade::v06::whitebox::StructuralPulledTarget;
-use numenomics_vnext::cascade::v06::{V06RunConfig, run_cascade_v06, run_cascade_v06_with_model};
+use numenomics_vnext::cascade::engine::schur::{SchurCollapseSpec, SchurCollapsedTarget};
+use numenomics_vnext::cascade::engine::whitebox::StructuralPulledTarget;
+use numenomics_vnext::cascade::engine::{CascadeConfig, run_cascade, run_cascade_with_model};
 use numenomics_vnext::linalg;
 use numenomics_vnext::target::Target;
 
@@ -504,9 +504,7 @@ fn bench_whitebox_and_schur_micro() {
 }
 
 fn bench_e2e_v06() {
-    println!(
-        "\n=== PART 4: End-to-End Cascade v0.6 Profile (serial 4 chains, 250 draws/chain) ==="
-    );
+    println!("\n=== PART 4: End-to-End Cascade Profile (serial 4 chains, 250 draws/chain) ===");
     println!(
         "{:<22} {:>4} | {:>7} {:>7} {:>7} {:>5} | {:>7} {:>7} | {:>7} {:>7} | {:<12}",
         "Scenario",
@@ -526,15 +524,15 @@ fn bench_e2e_v06() {
     for &d in &DIMS {
         let raw = SasAr1Target::new(d);
         let timed = TimedTarget::new(&raw);
-        let cfg = V06RunConfig {
+        let cfg = CascadeConfig {
             n_chains: 4,
             draws_per_chain: 250,
             parallel_chains: false,
             seed: 2026 + d as u64,
-            ..V06RunConfig::default()
+            ..CascadeConfig::default()
         };
         let t0 = Instant::now();
-        let out = run_cascade_v06(&timed, &cfg);
+        let out = run_cascade(&timed, &cfg);
         let wall_ms = t0.elapsed().as_secs_f64() * 1e3;
         let grad_ms = timed.eval_ms();
         let rust_ms = (wall_ms - grad_ms).max(0.0);
@@ -568,16 +566,16 @@ fn bench_e2e_v06() {
         // 1. White-box Funnel (Schur disabled)
         {
             let timed = TimedTarget::new(&raw);
-            let cfg = V06RunConfig {
+            let cfg = CascadeConfig {
                 n_chains: 4,
                 draws_per_chain: 250,
                 parallel_chains: false,
                 seed: 3026 + d as u64,
                 enable_whitebox_schur: false,
-                ..V06RunConfig::default()
+                ..CascadeConfig::default()
             };
             let t0 = Instant::now();
-            let out = run_cascade_v06_with_model(&timed, Some(&mg), &cfg);
+            let out = run_cascade_with_model(&timed, Some(&mg), &cfg);
             let wall_ms = t0.elapsed().as_secs_f64() * 1e3;
             let grad_ms = timed.eval_ms();
             let rust_ms = (wall_ms - grad_ms).max(0.0);
@@ -596,16 +594,16 @@ fn bench_e2e_v06() {
         // 2. White-box Schur (enabled)
         {
             let timed = TimedTarget::new(&raw);
-            let cfg = V06RunConfig {
+            let cfg = CascadeConfig {
                 n_chains: 4,
                 draws_per_chain: 250,
                 parallel_chains: false,
                 seed: 4026 + d as u64,
                 enable_whitebox_schur: true,
-                ..V06RunConfig::default()
+                ..CascadeConfig::default()
             };
             let t0 = Instant::now();
-            let out = run_cascade_v06_with_model(&timed, Some(&mg), &cfg);
+            let out = run_cascade_with_model(&timed, Some(&mg), &cfg);
             let wall_ms = t0.elapsed().as_secs_f64() * 1e3;
             let grad_ms = timed.eval_ms();
             let rust_ms = (wall_ms - grad_ms).max(0.0);
@@ -625,7 +623,7 @@ fn bench_e2e_v06() {
 }
 
 fn main() {
-    println!("Cascade v0.6 Hardware-Aware Profile Benchmark");
+    println!("Cascade Hardware-Aware Profile Benchmark");
     #[cfg(target_arch = "x86_64")]
     println!(
         "CPU features detected: avx2={} fma={}",

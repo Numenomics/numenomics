@@ -576,3 +576,48 @@ fn positional_legacy_pooled_arm_and_shell_audit_round_trip() {
         }
     }
 }
+
+#[test]
+fn broker_budget_exhausted_triggers_clean_error_frame() {
+    const TAG_ERR_BUDGET: u8 = 40;
+
+    let (broker_sock, worker_sock) = UnixStream::pair().unwrap();
+    clear_cloexec(worker_sock.as_raw_fd());
+    let fd = worker_sock.as_raw_fd();
+    let mut child = spawn_worker_with_fd(&["--broker-fd", &fd.to_string(), "--dim", "3"], fd);
+    drop(worker_sock);
+
+    let mut broker = MockBroker::new(broker_sock);
+    let (_tag, _ready) = broker.read_handshake();
+
+    let mut cmd = [0u8; 32];
+    cmd[0..8].copy_from_slice(&(100u64).to_le_bytes());
+    cmd[8..16].copy_from_slice(&(500u64).to_le_bytes());
+    cmd[16..24].copy_from_slice(&(10.0f64).to_le_bytes());
+    cmd[24..32].copy_from_slice(&(1u64).to_le_bytes());
+    send_frame(&mut broker.stream, TAG_CMD_APPROXIMATE, &cmd);
+
+    // Reply with TAG_ERR_BUDGET on the very first oracle op; worker should emit TAG_RESP_ERR and exit non-zero.
+    let (op_tag, _payload) = recv_frame(&mut broker.stream);
+    assert!(matches!(
+        op_tag,
+        TAG_OP_DENSITY | TAG_OP_GRAD | TAG_OP_DENSITY_BATCH | TAG_OP_GRAD_BATCH
+    ));
+    send_frame(
+        &mut broker.stream,
+        TAG_ERR_BUDGET,
+        b"evaluation budget exceeded",
+    );
+
+    let (resp_tag, resp_payload) = recv_frame(&mut broker.stream);
+    assert_eq!(resp_tag, TAG_RESP_ERR);
+    let reason = String::from_utf8_lossy(&resp_payload);
+    assert!(
+        reason.contains("budget"),
+        "expected budget error reason, got: {reason}"
+    );
+
+    drop(broker);
+    let status = child.wait().unwrap();
+    assert!(!status.success());
+}

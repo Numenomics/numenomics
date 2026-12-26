@@ -655,21 +655,44 @@ pub fn eval_wiener_log_drift_cached(
     link: Option<GaussianLink>,
 ) -> f64 {
     let DriftPrior { alpha1, tau1 } = prior;
-    let phi = |u: f64| {
+    // Hoist constant log-normalizers (`cache.log_c`, `-ln(tau1) - HALF_LN_2PI`, optional
+    // link `-ln(sigma) - HALF_LN_2PI`) and reciprocal scales out of the integrand; constant
+    // shifts cancel identically in `phi(x) - phi(u)` (Lean `wiener_log_drift_hoist_eq`).
+    let inv_tau1 = 1.0 / tau1;
+    let inv_tau1_sq = inv_tau1 * inv_tau1;
+    let half_t_sum = 0.5 * cache.t_sum;
+    let mut const_shift = cache.log_c - tau1.ln() - HALF_LN_2PI;
+    let link_pre = link.map(|l| {
+        let inv_sigma = 1.0 / l.sigma;
+        let inv_sigma_sq = inv_sigma * inv_sigma;
+        const_shift -= l.sigma.ln() + HALF_LN_2PI;
+        (
+            l.y - l.m,
+            l.beta1,
+            inv_sigma,
+            l.beta1 * inv_sigma_sq,
+            l.beta1 * l.beta1 * inv_sigma_sq,
+        )
+    });
+    let phi_var = |u: f64| {
         let v = (alpha1 + u).exp();
-        let mut s = cache.log_lik(v) - 0.5 * (u / tau1).powi(2) - tau1.ln() - HALF_LN_2PI;
-        if let Some(l) = link {
-            s += -0.5 * ((l.y - l.m - l.beta1 * u) / l.sigma).powi(2) - l.sigma.ln() - HALF_LN_2PI;
+        let u_scaled = u * inv_tau1;
+        let mut s = v * (cache.b - half_t_sum * v) - 0.5 * u_scaled * u_scaled;
+        if let Some((r0, beta1, inv_sigma, _, _)) = link_pre {
+            let r = (r0 - beta1 * u) * inv_sigma;
+            s -= 0.5 * r * r;
         }
         s
     };
     let dphi = |u: f64| {
         let v = (alpha1 + u).exp();
-        let mut d = v * cache.b - v * v * cache.t_sum - u / (tau1 * tau1);
-        let mut dd = v * cache.b - 2.0 * v * v * cache.t_sum - 1.0 / (tau1 * tau1);
-        if let Some(l) = link {
-            d += l.beta1 * (l.y - l.m - l.beta1 * u) / (l.sigma * l.sigma);
-            dd -= l.beta1 * l.beta1 / (l.sigma * l.sigma);
+        let vb = v * cache.b;
+        let vt = v * v * cache.t_sum;
+        let mut d = vb - vt - u * inv_tau1_sq;
+        let mut dd = vb - 2.0 * vt - inv_tau1_sq;
+        if let Some((r0, beta1, _, beta1_inv_s2, beta1_sq_inv_s2)) = link_pre {
+            d += beta1_inv_s2 * (r0 - beta1 * u);
+            dd -= beta1_sq_inv_s2;
         }
         (d, dd)
     };
@@ -696,9 +719,9 @@ pub fn eval_wiener_log_drift_cached(
     }
     let (_, dd) = dphi(u);
     let s = if dd < 0.0 { (-1.0 / dd).sqrt() } else { tau1 };
-    let peak = phi(u);
-    let integral = special::integrate_peak(|x| (phi(x) - peak).exp(), u, s, 1e-15);
-    peak + integral.ln()
+    let peak = phi_var(u);
+    let integral = special::integrate_peak(|x| (phi_var(x) - peak).exp(), u, s, 1e-15);
+    const_shift + (peak + integral.ln())
 }
 
 #[cfg(test)]

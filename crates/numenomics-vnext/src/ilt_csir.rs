@@ -39,7 +39,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use numenomics_core::oracle::EvalOutcome;
 use numenomics_core::rng::{PhaseDomain, Substream};
-use numenomics_ir::graph::{Expr, FactorGraph, FactorKind};
+use numenomics_ir::graph::{Expr, FactorGraph, FactorKind, HessianSparsity};
 use numenomics_ir::schema::{SupportConstraint, VarType};
 use numenomics_sbi::{ExternalProposalAdapter, ProposalContext, SbiError, block_csir_step};
 use serde::{Deserialize, Serialize};
@@ -67,19 +67,45 @@ pub enum IltSampler {
     B,
 }
 
-/// One local block with its conditional subgraph.
+/// One local block with its compact conditional subgraph and Hessian coloring.
 #[derive(Clone, Debug)]
 pub struct LocalBlock {
-    /// Unconstrained coordinates of the block.
+    /// Unconstrained coordinates of the block (in full-graph indexing).
     pub coords: Vec<usize>,
-    /// Global coordinates the block's factors depend on.
+    /// Global coordinates the block's factors depend on (in full-graph indexing).
     pub shared: Vec<usize>,
-    /// Subgraph with all blocks but only the block's factors (for subset gradient / prior floor).
+    /// Compact subgraph containing only the variables and factors touched by this block.
     pub graph: Arc<FactorGraph>,
     /// Factor indices in `IltStructure::graph` belonging to this block.
     pub factor_indices: Vec<usize>,
     /// Structural cost of one conditional evaluation (factor count).
     pub cost: f64,
+    /// Block coordinates mapped into `self.graph` (same order as `self.coords`).
+    local_coords: Vec<usize>,
+    /// `local_to_full[lc]` is the full-graph coordinate index of compact coordinate `lc`.
+    local_to_full: Vec<usize>,
+    /// `true` iff `self.graph` has the exact same coordinate layout as the full graph.
+    is_identity_map: bool,
+    /// `[0, 1, ..., factor_indices.len() - 1]` for zero-allocation subset evaluation.
+    compact_all_factors: Vec<usize>,
+    /// `(global_col_idx, compact_coord_idx, is_log_scale)` for every global in `self.shared`.
+    shared_globals_local: Vec<(usize, usize, bool)>,
+    /// Induced block Hessian sparsity adjacency (sorted off-diagonal indices in `0..coords.len()`).
+    hess_adj: Vec<Vec<usize>>,
+    /// Greedy distance-2 color classes over `0..coords.len()`.
+    color_groups: Vec<Vec<usize>>,
+}
+
+impl LocalBlock {
+    /// Number of distance-2 color classes in this block's structural Hessian.
+    pub fn n_colors(&self) -> usize {
+        self.color_groups.len()
+    }
+
+    /// Unconstrained dimension of this block's compact conditional subgraph.
+    pub fn compact_dim(&self) -> usize {
+        self.graph.dim()
+    }
 }
 
 /// Partition of the reduced coordinates into globals and local blocks.
@@ -93,7 +119,7 @@ pub struct IltStructure {
     pub blocks: Vec<LocalBlock>,
     /// Structural cost of one full gradient (sum of coordinate-factor incidences).
     pub grad_cost: f64,
-    /// Subgraph of the factors touching no local coordinate (global-only factors:
+    /// Compact subgraph of the factors touching no local coordinate (global-only factors:
     /// hyperparameter priors and other `phi`-only terms).
     pub global_only: Arc<FactorGraph>,
     /// Factor indices in `graph` touching no local coordinate.
@@ -103,20 +129,223 @@ pub struct IltStructure {
     /// the product of per-block unbiased normalizers is an unbiased estimator
     /// of the collapsed normalizer. Cross-block factors disable PM-ASIS.
     pub pm_eligible: bool,
+    /// Full-graph coordinate index for each coordinate in `global_only`.
+    global_local_to_full: Vec<usize>,
+    /// `globals` mapped into `global_only` coordinates.
+    global_local_coords: Vec<usize>,
+    /// `[0, 1, ..., global_factors.len() - 1]` for zero-allocation evaluation.
+    global_all_factors: Vec<usize>,
+    /// `true` iff `global_only` has the exact same coordinate layout as `graph`.
+    global_is_identity: bool,
 }
 
-fn subgraph(g: &FactorGraph, factors: &[usize]) -> Result<FactorGraph, VNextError> {
-    let mut s = FactorGraph::new();
-    for b in g.blocks() {
-        let id = s.add_block(b.name.clone(), b.ty.clone(), &b.shape, b.replicated)?;
-        if !b.labels.is_empty() {
-            s.set_labels(id, b.labels.clone())?;
+/// Reusable scratch buffers for `O(|touched|)` compact subgraph construction in
+/// [`IltStructure::build`], avoiding `O(J^2)` allocations across `J` plate blocks.
+struct CompactScratch {
+    slot_map: Vec<Option<usize>>,
+    coord_map: Vec<Option<usize>>,
+    vb_seen: Vec<bool>,
+    vb_slots: Vec<Vec<usize>>,
+    touched_vbs: Vec<usize>,
+    mapped_slots: Vec<usize>,
+    mapped_coords: Vec<usize>,
+}
+
+impl CompactScratch {
+    fn new(g: &FactorGraph) -> Self {
+        Self {
+            slot_map: vec![None; g.n_slots()],
+            coord_map: vec![None; g.dim()],
+            vb_seen: vec![false; g.blocks().len()],
+            vb_slots: vec![Vec::new(); g.blocks().len()],
+            touched_vbs: Vec::new(),
+            mapped_slots: Vec::new(),
+            mapped_coords: Vec::new(),
         }
     }
-    for &f in factors {
-        s.add_compiled_factor(g.factors()[f].clone())?;
+
+    fn reset(&mut self) {
+        for &s in &self.mapped_slots {
+            self.slot_map[s] = None;
+        }
+        self.mapped_slots.clear();
+        for &c in &self.mapped_coords {
+            self.coord_map[c] = None;
+        }
+        self.mapped_coords.clear();
+        for &bi in &self.touched_vbs {
+            self.vb_seen[bi] = false;
+            self.vb_slots[bi].clear();
+        }
+        self.touched_vbs.clear();
     }
-    Ok(s)
+}
+
+struct CompactSubgraph {
+    graph: FactorGraph,
+    local_to_full: Vec<usize>,
+    local_target_coords: Vec<usize>,
+    all_factors: Vec<usize>,
+    is_identity_map: bool,
+    /// Compact coordinate indices corresponding to `extra_lookup_coords`.
+    extra_lookup_local: Vec<usize>,
+}
+
+/// Build a compact `FactorGraph` containing only the variables touched by `factors`
+/// and `target_coords`. Elementwise `VarBlock`s keep only their touched slots;
+/// non-separable (`Ordered` / `Simplex`) `VarBlock`s are kept intact so their
+/// transforms and log-Jacobians are bit-identical.
+fn compact_subgraph(
+    g: &FactorGraph,
+    coord_to_block: &[usize],
+    factors: &[usize],
+    target_coords: &[usize],
+    extra_lookup_coords: &[usize],
+    scratch: &mut CompactScratch,
+) -> Result<CompactSubgraph, VNextError> {
+    let blocks = g.blocks();
+    let mut mark_slot = |s: usize| {
+        let bi = g.block_of_slot(s).0;
+        if !scratch.vb_seen[bi] {
+            scratch.vb_seen[bi] = true;
+            scratch.touched_vbs.push(bi);
+        }
+        if blocks[bi].ty.is_elementwise() {
+            scratch.vb_slots[bi].push(s - blocks[bi].con_offset);
+        }
+    };
+    for &fi in factors {
+        for &s in &g.factors()[fi].slots {
+            mark_slot(s);
+        }
+    }
+    for &c in target_coords.iter().chain(extra_lookup_coords.iter()) {
+        let bi = coord_to_block[c];
+        if !scratch.vb_seen[bi] {
+            scratch.vb_seen[bi] = true;
+            scratch.touched_vbs.push(bi);
+        }
+        let vb = &blocks[bi];
+        if vb.ty.is_elementwise() {
+            scratch.vb_slots[bi].push(c - vb.unc_offset);
+        }
+    }
+    scratch.touched_vbs.sort_unstable();
+
+    let mut compact = FactorGraph::new();
+    let mut local_to_full = Vec::new();
+    for &bi in &scratch.touched_vbs {
+        let vb = &blocks[bi];
+        if !vb.ty.is_elementwise() {
+            let new_con = compact.n_slots();
+            let new_unc = compact.dim();
+            let id = compact.add_block(vb.name.clone(), vb.ty.clone(), &vb.shape, vb.replicated)?;
+            if !vb.labels.is_empty() {
+                compact.set_labels(id, vb.labels.clone())?;
+            }
+            for r in 0..vb.con_dim {
+                let old_s = vb.con_offset + r;
+                scratch.slot_map[old_s] = Some(new_con + r);
+                scratch.mapped_slots.push(old_s);
+            }
+            for r in 0..vb.unc_dim {
+                let old_c = vb.unc_offset + r;
+                scratch.coord_map[old_c] = Some(new_unc + r);
+                scratch.mapped_coords.push(old_c);
+                local_to_full.push(old_c);
+            }
+        } else {
+            let rels = &mut scratch.vb_slots[bi];
+            rels.sort_unstable();
+            rels.dedup();
+            let new_con = compact.n_slots();
+            let new_unc = compact.dim();
+            if rels.len() == vb.con_dim {
+                let id =
+                    compact.add_block(vb.name.clone(), vb.ty.clone(), &vb.shape, vb.replicated)?;
+                if !vb.labels.is_empty() {
+                    compact.set_labels(id, vb.labels.clone())?;
+                }
+                for r in 0..vb.con_dim {
+                    let old_s = vb.con_offset + r;
+                    let old_c = vb.unc_offset + r;
+                    scratch.slot_map[old_s] = Some(new_con + r);
+                    scratch.coord_map[old_c] = Some(new_unc + r);
+                    scratch.mapped_slots.push(old_s);
+                    scratch.mapped_coords.push(old_c);
+                    local_to_full.push(old_c);
+                }
+            } else {
+                let k = rels.len();
+                let shape = [k];
+                let _id =
+                    compact.add_block(vb.name.clone(), vb.ty.clone(), &shape, vb.replicated)?;
+                for (new_r, &old_r) in rels.iter().enumerate() {
+                    let old_s = vb.con_offset + old_r;
+                    let old_c = vb.unc_offset + old_r;
+                    scratch.slot_map[old_s] = Some(new_con + new_r);
+                    scratch.coord_map[old_c] = Some(new_unc + new_r);
+                    scratch.mapped_slots.push(old_s);
+                    scratch.mapped_coords.push(old_c);
+                    local_to_full.push(old_c);
+                }
+            }
+        }
+    }
+
+    for &fi in factors {
+        let mut node = g.factors()[fi].clone();
+        node.remap_in_place(&|old_s| scratch.slot_map[old_s])?;
+        compact.add_compiled_factor(node)?;
+    }
+
+    let local_target_coords: Vec<usize> = target_coords
+        .iter()
+        .map(|&c| scratch.coord_map[c].expect("target coord mapped in compact subgraph"))
+        .collect();
+    let extra_lookup_local: Vec<usize> = extra_lookup_coords
+        .iter()
+        .map(|&c| scratch.coord_map[c].expect("extra coord mapped in compact subgraph"))
+        .collect();
+    let is_identity_map =
+        local_to_full.len() == g.dim() && local_to_full.iter().enumerate().all(|(i, &c)| i == c);
+    let all_factors: Vec<usize> = (0..factors.len()).collect();
+
+    scratch.reset();
+
+    Ok(CompactSubgraph {
+        graph: compact,
+        local_to_full,
+        local_target_coords,
+        all_factors,
+        is_identity_map,
+        extra_lookup_local,
+    })
+}
+
+/// Pack `theta[local_to_full[k]]` into a stack buffer (for `m <= 64`) or heap buffer,
+/// avoiding `O(J)` copies and heap allocations on plate blocks.
+#[inline]
+fn with_packed_coords<R>(
+    theta: &[f64],
+    local_to_full: &[usize],
+    is_identity: bool,
+    f: impl FnOnce(&[f64]) -> R,
+) -> R {
+    if is_identity {
+        return f(theta);
+    }
+    let m = local_to_full.len();
+    if m <= 64 {
+        let mut buf = [0.0_f64; 64];
+        for (dst, &src) in buf[..m].iter_mut().zip(local_to_full) {
+            *dst = theta[src];
+        }
+        f(&buf[..m])
+    } else {
+        let buf: Vec<f64> = local_to_full.iter().map(|&src| theta[src]).collect();
+        f(&buf)
+    }
 }
 
 impl IltStructure {
@@ -127,7 +356,32 @@ impl IltStructure {
             ));
         }
         let d = graph.dim();
+        let mut coord_to_block = vec![0usize; d];
+        for (bi, vb) in graph.blocks().iter().enumerate() {
+            for c in vb.coords() {
+                coord_to_block[c] = bi;
+            }
+        }
         let mut is_local = vec![false; d];
+        for coords in &groups {
+            for &c in coords {
+                is_local[c] = true;
+            }
+        }
+        let globals: Vec<usize> = (0..d).filter(|&c| !is_local[c]).collect();
+        let mut global_col_of: Vec<Option<usize>> = vec![None; d];
+        for (col, &c) in globals.iter().enumerate() {
+            global_col_of[c] = Some(col);
+        }
+        let full_sparsity = if groups.iter().any(|g| g.len() > 1) {
+            Some(graph.hessian_sparsity())
+        } else {
+            None
+        };
+
+        let mut in_group = vec![false; d];
+        let mut local_idx_of: Vec<Option<usize>> = vec![None; d];
+        let mut compact_scratch = CompactScratch::new(&graph);
         let mut blocks = Vec::with_capacity(groups.len());
         for coords in groups {
             let mut fs: Vec<usize> = coords
@@ -137,28 +391,92 @@ impl IltStructure {
             fs.sort_unstable();
             fs.dedup();
             for &c in &coords {
-                is_local[c] = true;
+                in_group[c] = true;
             }
             let mut shared: Vec<usize> = fs
                 .iter()
                 .flat_map(|&f| graph.factors()[f].scope.iter().copied())
-                .filter(|c| !coords.contains(c))
+                .filter(|&c| !in_group[c] && !is_local[c])
                 .collect();
+            for &c in &coords {
+                in_group[c] = false;
+            }
             shared.sort_unstable();
             shared.dedup();
-            let sub = subgraph(&graph, &fs)?;
+
+            let di = coords.len();
+            let (hess_adj, color_groups) = if di == 0 {
+                (Vec::new(), Vec::new())
+            } else if di == 1 {
+                (vec![Vec::new()], vec![vec![0]])
+            } else {
+                for (k, &c) in coords.iter().enumerate() {
+                    local_idx_of[c] = Some(k);
+                }
+                let sp = full_sparsity
+                    .as_ref()
+                    .expect("full_sparsity computed for di > 1");
+                let mut adj = vec![Vec::new(); di];
+                for (k, &c) in coords.iter().enumerate() {
+                    for &nbr_c in &sp.adjacency[c] {
+                        if let Some(nbr_k) = local_idx_of[nbr_c] {
+                            adj[k].push(nbr_k);
+                        }
+                    }
+                    adj[k].sort_unstable();
+                    adj[k].dedup();
+                }
+                for &c in &coords {
+                    local_idx_of[c] = None;
+                }
+                let block_sp = HessianSparsity {
+                    n: di,
+                    adjacency: adj.clone(),
+                };
+                let coloring = block_sp.distance2_coloring();
+                let mut groups_by_color = vec![Vec::new(); coloring.n_colors];
+                for (j, &col) in coloring.colors.iter().enumerate() {
+                    groups_by_color[col].push(j);
+                }
+                (adj, groups_by_color)
+            };
+
+            let sub = compact_subgraph(
+                &graph,
+                &coord_to_block,
+                &fs,
+                &coords,
+                &shared,
+                &mut compact_scratch,
+            )?;
+            let shared_globals_local: Vec<(usize, usize, bool)> = shared
+                .iter()
+                .zip(sub.extra_lookup_local.iter())
+                .map(|(&c, &lc)| {
+                    let col = global_col_of[c].expect("shared coord is global");
+                    let is_log_scale = matches!(
+                        graph.blocks()[coord_to_block[c]].ty,
+                        VarType::Constrained(SupportConstraint::LowerBound(_))
+                    );
+                    (col, lc, is_log_scale)
+                })
+                .collect();
+            let cost = fs.len().max(1) as f64;
             blocks.push(LocalBlock {
                 coords,
                 shared,
-                graph: Arc::new(sub),
-                factor_indices: fs.clone(),
-                cost: fs.len().max(1) as f64,
+                graph: Arc::new(sub.graph),
+                factor_indices: fs,
+                cost,
+                local_coords: sub.local_target_coords,
+                local_to_full: sub.local_to_full,
+                is_identity_map: sub.is_identity_map,
+                compact_all_factors: sub.all_factors,
+                shared_globals_local,
+                hess_adj,
+                color_groups,
             });
         }
-        for b in &mut blocks {
-            b.shared.retain(|&c| !is_local[c]);
-        }
-        let globals: Vec<usize> = (0..d).filter(|&c| !is_local[c]).collect();
         let grad_cost = (0..d)
             .map(|c| graph.factors_of_coord(c).len() as f64)
             .sum::<f64>()
@@ -177,16 +495,23 @@ impl IltStructure {
         let mut pm_eligible = true;
         let mut global_factors: Vec<usize> = Vec::new();
         for fi in 0..graph.factors().len() {
-            let mut touched: Vec<usize> = graph.factors()[fi]
-                .scope
-                .iter()
-                .filter_map(|&c| block_of_local[c])
-                .collect();
-            touched.sort_unstable();
-            touched.dedup();
-            if touched.len() > 1 {
+            let mut first_block: Option<usize> = None;
+            let mut multi_block = false;
+            for &c in &graph.factors()[fi].scope {
+                if let Some(bi) = block_of_local[c] {
+                    if let Some(prev) = first_block {
+                        if prev != bi {
+                            multi_block = true;
+                            break;
+                        }
+                    } else {
+                        first_block = Some(bi);
+                    }
+                }
+            }
+            if multi_block {
                 pm_eligible = false;
-            } else if touched.is_empty() {
+            } else if first_block.is_none() {
                 global_factors.push(fi);
             }
         }
@@ -207,15 +532,26 @@ impl IltStructure {
                 }
             }
         }
-        let global_only = Arc::new(subgraph(&graph, &global_factors)?);
+        let global_sub = compact_subgraph(
+            &graph,
+            &coord_to_block,
+            &global_factors,
+            &globals,
+            &[],
+            &mut compact_scratch,
+        )?;
         Ok(Self {
             graph,
             globals,
             blocks,
             grad_cost,
-            global_only,
+            global_only: Arc::new(global_sub.graph),
             global_factors,
             pm_eligible,
+            global_local_to_full: global_sub.local_to_full,
+            global_local_coords: global_sub.local_target_coords,
+            global_all_factors: global_sub.all_factors,
+            global_is_identity: global_sub.is_identity_map,
         })
     }
 
@@ -265,26 +601,35 @@ impl IltStructure {
     /// of `self.globals` only (never duplicated across blocks, never depends
     /// on constrained locals' Jacobians).
     pub fn eval_global_only(&self, theta: &[f64]) -> f64 {
-        let f_lp = sanitize(
-            &self
-                .graph
-                .eval_factor_subset(theta, &[], &self.global_factors),
-        );
-        if !f_lp.is_finite() {
-            return f_lp;
-        }
-        f_lp + coords_log_jacobian(&self.graph, &self.globals, theta)
+        with_packed_coords(
+            theta,
+            &self.global_local_to_full,
+            self.global_is_identity,
+            |loc| {
+                let f_lp = sanitize(&self.global_only.eval_factor_subset(
+                    loc,
+                    &[],
+                    &self.global_all_factors,
+                ));
+                if !f_lp.is_finite() {
+                    return f_lp;
+                }
+                f_lp + coords_log_jacobian(&self.global_only, &self.global_local_coords, loc)
+            },
+        )
     }
 
     /// Block-`block_idx` log-density: `blocks[block_idx].factor_indices` plus
     /// the constraint Jacobian of `blocks[block_idx].coords` only.
     pub fn eval_block_density(&self, block_idx: usize, theta: &[f64]) -> f64 {
         let b = &self.blocks[block_idx];
-        let f_lp = sanitize(&self.graph.eval_factor_subset(theta, &[], &b.factor_indices));
-        if !f_lp.is_finite() {
-            return f_lp;
-        }
-        f_lp + coords_log_jacobian(&self.graph, &b.coords, theta)
+        with_packed_coords(theta, &b.local_to_full, b.is_identity_map, |loc| {
+            let f_lp = sanitize(&b.graph.eval_factor_subset(loc, &[], &b.compact_all_factors));
+            if !f_lp.is_finite() {
+                return f_lp;
+            }
+            f_lp + coords_log_jacobian(&b.graph, &b.local_coords, loc)
+        })
     }
 }
 
@@ -324,9 +669,36 @@ fn coords_log_jacobian(graph: &FactorGraph, coords: &[usize], theta: &[f64]) -> 
     lj
 }
 
-/// Per-block coordinate scales `s_ik(phi)` of the anchor maps.
+/// Per-block coordinate scales `s_ik(phi)` of the anchor maps, hoisting `exp()`
+/// once across anchors that share the same `phi_bar`.
 fn scales_at(anchors: &[Anchor], phi: &[f64]) -> Vec<Vec<f64>> {
-    anchors.iter().map(|a| a.scales(phi)).collect()
+    let dp = phi.len();
+    if dp == 0 {
+        return anchors.iter().map(|a| vec![1.0; a.mode.len()]).collect();
+    }
+    let shared_pb = anchors.first().map(|a| a.phi_bar.as_slice());
+    let shared_exps: Option<Vec<f64>> = shared_pb.map(|pb| {
+        phi.iter()
+            .zip(pb)
+            .map(|(&p, &p0)| (-2.0 * (p - p0)).exp())
+            .collect()
+    });
+    anchors
+        .iter()
+        .map(|a| {
+            let mut sc = vec![1.0; a.mode.len()];
+            if a.scale_prec.iter().any(|&b| b > 0.0) {
+                if let (Some(pb), Some(exps)) = (shared_pb, shared_exps.as_deref())
+                    && a.phi_bar.as_slice() == pb
+                {
+                    a.scales_with_exps(exps, &mut sc);
+                } else {
+                    return a.scales(phi);
+                }
+            }
+            sc
+        })
+        .collect()
 }
 
 fn sanitize(v: &Result<f64, numenomics_ir::IrError>) -> f64 {
@@ -347,47 +719,89 @@ fn block_lp(s: &IltStructure, block_idx: usize, th: &mut [f64], x: &[f64]) -> f6
     s.eval_block_density(block_idx, th)
 }
 
-/// `ln f_i` and its gradient with respect to the block's own coordinates only
-/// (`numenomics-ir` reverse sweep restricted to `b.coords`; no full-dimension gradient).
-fn block_grad(b: &LocalBlock, theta: &[f64], grad_x: &mut [f64]) -> f64 {
-    sanitize(&b.graph.eval_subset_grad_coords(theta, &b.coords, grad_x))
+/// `ln f_i` and its gradient with respect to the block's own coordinates only,
+/// evaluated directly on the compact local-block vector `loc`.
+#[inline]
+fn block_grad_local(b: &LocalBlock, loc: &[f64], grad_x: &mut [f64]) -> f64 {
+    sanitize(
+        &b.graph
+            .eval_subset_grad_coords(loc, &b.local_coords, grad_x),
+    )
 }
 
-/// Diagonal of the negative block Hessian `-d^2 ln f_i / d x_k^2` by central differences
-/// of the block gradient (`2 d_i` subset-gradient evaluations, no eigendecomposition).
-fn neg_hess_diag(b: &LocalBlock, th: &[f64]) -> Vec<f64> {
-    let di = b.coords.len();
+/// Diagonal of the negative block Hessian `-d^2 ln f_i / d x_k^2` by distance-2
+/// colored central differences (`2 * n_colors` subset-gradient evaluations instead of `2 * d_i`),
+/// with automatic per-coordinate fallback if any perturbed color point steps out of support.
+fn neg_hess_diag_local(b: &LocalBlock, loc: &[f64]) -> Vec<f64> {
+    let di = b.local_coords.len();
     let mut out = vec![0.0; di];
     let mut gp = vec![0.0; di];
     let mut gm = vec![0.0; di];
-    let mut tp = th.to_vec();
-    for k in 0..di {
-        let c = b.coords[k];
-        let hstep = fd_step(th[c]);
-        tp[c] = th[c] + hstep;
-        block_grad(b, &tp, &mut gp);
-        tp[c] = th[c] - hstep;
-        block_grad(b, &tp, &mut gm);
-        tp[c] = th[c];
-        out[k] = -(gp[k] - gm[k]) / (2.0 * hstep);
+    let mut tp = loc.to_vec();
+    for group in &b.color_groups {
+        if group.len() == 1 {
+            let k = group[0];
+            let lc = b.local_coords[k];
+            let hstep = fd_step(loc[lc]);
+            tp[lc] = loc[lc] + hstep;
+            block_grad_local(b, &tp, &mut gp);
+            tp[lc] = loc[lc] - hstep;
+            block_grad_local(b, &tp, &mut gm);
+            tp[lc] = loc[lc];
+            out[k] = -(gp[k] - gm[k]) / (2.0 * hstep);
+            continue;
+        }
+        for &k in group {
+            let lc = b.local_coords[k];
+            tp[lc] = loc[lc] + fd_step(loc[lc]);
+        }
+        let lp_p = block_grad_local(b, &tp, &mut gp);
+        for &k in group {
+            let lc = b.local_coords[k];
+            tp[lc] = loc[lc] - fd_step(loc[lc]);
+        }
+        let lp_m = block_grad_local(b, &tp, &mut gm);
+        for &k in group {
+            let lc = b.local_coords[k];
+            tp[lc] = loc[lc];
+        }
+        if lp_p.is_finite() && lp_m.is_finite() {
+            for &k in group {
+                let hstep = fd_step(loc[b.local_coords[k]]);
+                out[k] = -(gp[k] - gm[k]) / (2.0 * hstep);
+            }
+        } else {
+            // Support-boundary fallback: perturb each coordinate in the class individually
+            // so one out-of-support coordinate cannot zero another's gradient.
+            for &k in group {
+                let lc = b.local_coords[k];
+                let hstep = fd_step(loc[lc]);
+                tp[lc] = loc[lc] + hstep;
+                block_grad_local(b, &tp, &mut gp);
+                tp[lc] = loc[lc] - hstep;
+                block_grad_local(b, &tp, &mut gm);
+                tp[lc] = loc[lc];
+                out[k] = -(gp[k] - gm[k]) / (2.0 * hstep);
+            }
+        }
     }
     out
 }
 
 /// Prior-precision eigenvalue floor of a block: the smallest conditional prior precision
 /// `1 / sigma^2` among `Normal` / `StdNormal` factors whose first argument is one of the
-/// block's (unconstrained = constrained) slots, evaluated at `theta`.
-fn prior_floor(b: &LocalBlock, theta: &[f64]) -> Option<f64> {
+/// block's (unconstrained = constrained) slots, evaluated at compact vector `loc`.
+fn prior_floor_local(b: &LocalBlock, loc: &[f64]) -> Option<f64> {
     let g = &b.graph;
-    let (slots, _) = g.constrain_generic::<f64>(theta, &[]).ok()?;
+    let (slots, _) = g.constrain_generic::<f64>(loc, &[]).ok()?;
     let mut floor = f64::INFINITY;
-    for &c in &b.coords {
-        let blk = &g.blocks()[g.block_of_coord(c).0];
+    for &lc in &b.local_coords {
+        let blk = &g.blocks()[g.block_of_coord(lc).0];
         if !matches!(blk.ty, VarType::Continuous) {
             continue;
         }
-        let slot = blk.con_offset + (c - blk.unc_offset);
-        for &fi in g.factors_of_coord(c) {
+        let slot = blk.con_offset + (lc - blk.unc_offset);
+        for &fi in g.factors_of_coord(lc) {
             let f = &g.factors()[fi];
             // Compiled / structured factors carry no scalar argument list.
             let Some(&a0) = f.args.first() else { continue };
@@ -451,6 +865,27 @@ impl Anchor {
         let di = self.mode.len();
         let mut sc = vec![1.0; di];
         let mut dl = vec![0.0; di * dp];
+        if dp == 0 || !self.scale_prec.iter().any(|&b| b > 0.0) {
+            return (sc, dl);
+        }
+        let mut exp_buf = [0.0_f64; 16];
+        let mut exp_vec = Vec::new();
+        let exps: &mut [f64] = if dp <= 16 {
+            &mut exp_buf[..dp]
+        } else {
+            exp_vec.resize(dp, 0.0);
+            &mut exp_vec
+        };
+        for j in 0..dp {
+            exps[j] = (-2.0 * (phi[j] - self.phi_bar[j])).exp();
+        }
+        self.scales_grad_with_exps(exps, &mut sc, &mut dl);
+        (sc, dl)
+    }
+
+    fn scales_grad_with_exps(&self, exps: &[f64], sc: &mut [f64], dl: &mut [f64]) {
+        let dp = self.phi_bar.len();
+        let di = self.mode.len();
         for k in 0..di {
             if !(self.h_diag[k].is_finite() && self.h_diag[k] > 0.0) {
                 continue;
@@ -458,29 +893,69 @@ impl Anchor {
             let row = &self.scale_prec[k * dp..(k + 1) * dp];
             // Only non-negative scale-driven precisions (`F-18`): `b_kj >= 0` keeps every
             // `h_k(phi) > 0` and `s_k` real for all `phi`.
-            if !row.iter().any(|b| *b > 0.0) {
+            let mut total = 0.0;
+            let mut any_pos = false;
+            for &b in row {
+                if b > 0.0 {
+                    total += b;
+                    any_pos = true;
+                }
+            }
+            if !any_pos {
                 continue;
             }
-            let bk = |j: usize| row[j].max(0.0);
-            let total: f64 = (0..dp).map(bk).sum();
             let mut h = (self.h_diag[k] - total).max(0.0);
             for j in 0..dp {
-                if bk(j) > 0.0 {
-                    h += bk(j) * (-2.0 * (phi[j] - self.phi_bar[j])).exp();
+                let bkj = row[j];
+                if bkj > 0.0 {
+                    h += bkj * exps[j];
                 }
             }
             if !(h.is_finite() && h > 0.0) {
                 continue;
             }
             sc[k] = (self.h_diag[k] / h).sqrt();
+            let dl_row = &mut dl[k * dp..(k + 1) * dp];
             for j in 0..dp {
-                if bk(j) > 0.0 {
+                let bkj = row[j];
+                if bkj > 0.0 {
                     // d ln s / d phi_j = -1/2 d ln h / d phi_j = b_kj e_j / h.
-                    dl[k * dp + j] = bk(j) * (-2.0 * (phi[j] - self.phi_bar[j])).exp() / h;
+                    dl_row[j] = bkj * exps[j] / h;
                 }
             }
         }
-        (sc, dl)
+    }
+
+    fn scales_with_exps(&self, exps: &[f64], sc: &mut [f64]) {
+        let dp = self.phi_bar.len();
+        let di = self.mode.len();
+        for k in 0..di {
+            if !(self.h_diag[k].is_finite() && self.h_diag[k] > 0.0) {
+                continue;
+            }
+            let row = &self.scale_prec[k * dp..(k + 1) * dp];
+            let mut total = 0.0;
+            let mut any_pos = false;
+            for &b in row {
+                if b > 0.0 {
+                    total += b;
+                    any_pos = true;
+                }
+            }
+            if !any_pos {
+                continue;
+            }
+            let mut h = (self.h_diag[k] - total).max(0.0);
+            for j in 0..dp {
+                let bkj = row[j];
+                if bkj > 0.0 {
+                    h += bkj * exps[j];
+                }
+            }
+            if h.is_finite() && h > 0.0 {
+                sc[k] = (self.h_diag[k] / h).sqrt();
+            }
+        }
     }
 
     fn identity(dp: usize, di: usize) -> Self {
@@ -499,7 +974,25 @@ impl Anchor {
     }
 
     fn scales(&self, phi: &[f64]) -> Vec<f64> {
-        self.scales_grad(phi).0
+        let dp = self.phi_bar.len();
+        let di = self.mode.len();
+        let mut sc = vec![1.0; di];
+        if dp == 0 || !self.scale_prec.iter().any(|&b| b > 0.0) {
+            return sc;
+        }
+        let mut exp_buf = [0.0_f64; 16];
+        let mut exp_vec = Vec::new();
+        let exps: &mut [f64] = if dp <= 16 {
+            &mut exp_buf[..dp]
+        } else {
+            exp_vec.resize(dp, 0.0);
+            &mut exp_vec
+        };
+        for j in 0..dp {
+            exps[j] = (-2.0 * (phi[j] - self.phi_bar[j])).exp();
+        }
+        self.scales_with_exps(exps, &mut sc);
+        sc
     }
 
     /// `x = m(phi) + S B eps`; also returns `B eps`.
@@ -547,14 +1040,14 @@ fn fd_step(x: f64) -> f64 {
 
 pub fn is_std_normal_block(b: &LocalBlock) -> bool {
     let g = &b.graph;
-    !b.coords.is_empty()
-        && b.coords.iter().all(|&c| {
-            let blk = &g.blocks()[g.block_of_coord(c).0];
+    !b.local_coords.is_empty()
+        && b.local_coords.iter().all(|&lc| {
+            let blk = &g.blocks()[g.block_of_coord(lc).0];
             if !matches!(blk.ty, VarType::Continuous) {
                 return false;
             }
-            let slot = blk.con_offset + (c - blk.unc_offset);
-            g.factors_of_coord(c).iter().any(|&fi| {
+            let slot = blk.con_offset + (lc - blk.unc_offset);
+            g.factors_of_coord(lc).iter().any(|&fi| {
                 let f = &g.factors()[fi];
                 matches!(f.kind, FactorKind::StdNormal)
                     && f.args
@@ -564,33 +1057,143 @@ pub fn is_std_normal_block(b: &LocalBlock) -> bool {
         })
 }
 
-/// SoftAbs Newton anchor of block `b` at `theta` (globals fixed), `k_steps` iterations.
-///
-/// # Errors
-/// [`VNextError::Numerical`] if the SoftAbs precision cannot be factorized.
-pub fn newton_anchor(
-    s: &IltStructure,
-    b: &LocalBlock,
-    theta: &[f64],
-    k_steps: usize,
-) -> Result<Anchor, VNextError> {
-    let di = b.coords.len();
-    let mut th = theta.to_vec();
-    let hess = |th: &[f64]| {
-        let mut h = vec![0.0; di * di];
-        let mut gp = vec![0.0; di];
-        let mut gm = vec![0.0; di];
-        let mut tp = th.to_vec();
+/// Scalar SoftAbs map `lambda -> lambda coth(lambda / floor)` (matches `linalg::softabs`).
+#[inline]
+fn softabs_scalar(l: f64, floor: f64) -> f64 {
+    let a = floor.max(f64::MIN_POSITIVE);
+    let x = l / a;
+    if x.abs() < 1e-8 {
+        a * (1.0 + x * x / 3.0)
+    } else {
+        l / x.tanh()
+    }
+}
+
+/// Cached spectral SoftAbs factorization `P = V diag(s) V^T` (`s_k > 0`, `V^T V = I`)
+/// together with the negative Hessian diagonal `-H_ii` at the same iterate.
+struct SoftAbsFactor {
+    s: Vec<f64>,
+    vecs: Vec<f64>,
+    neg_diag: Vec<f64>,
+}
+
+impl SoftAbsFactor {
+    /// Solve `P x = rhs` as `x = V diag(1/s) V^T rhs` in `O(d_i^2)` without Cholesky.
+    fn solve(&self, di: usize, rhs: &[f64]) -> Vec<f64> {
+        let mut tmp = linalg::matvec_t(&self.vecs, di, di, rhs);
+        for (t, &sk) in tmp.iter_mut().zip(&self.s) {
+            *t = if sk.is_finite() && sk > 0.0 {
+                *t / sk
+            } else {
+                0.0
+            };
+        }
+        linalg::matvec(&self.vecs, di, di, &tmp)
+    }
+
+    /// Diagonal `P_{rr} = sum_k s_k V_{rk}^2` in `O(d_i^2)` without materializing `P`.
+    fn diag(&self, di: usize) -> Vec<f64> {
+        let mut out = vec![0.0; di];
+        for r in 0..di {
+            let row = &self.vecs[r * di..(r + 1) * di];
+            let mut sum = 0.0;
+            for (&v, &sk) in row.iter().zip(&self.s) {
+                sum += sk * v * v;
+            }
+            out[r] = sum;
+        }
+        out
+    }
+}
+
+/// Compute the negative block Hessian `-H` (symmetric `di x di`) and its diagonal using
+/// distance-2 coloring (`2 * n_colors` subset gradients when `n_colors < di`, falling back
+/// to dense `2 * di` when `n_colors == di` or per-coordinate on support-boundary hits).
+fn neg_block_hessian_local(b: &LocalBlock, loc: &[f64]) -> (Vec<f64>, Vec<f64>) {
+    let di = b.local_coords.len();
+    let mut h = vec![0.0; di * di];
+    let mut gp = vec![0.0; di];
+    let mut gm = vec![0.0; di];
+    let mut tp = loc.to_vec();
+    if b.color_groups.len() < di {
+        for group in &b.color_groups {
+            if group.len() == 1 {
+                let j = group[0];
+                let lc = b.local_coords[j];
+                let hstep = fd_step(loc[lc]);
+                tp[lc] = loc[lc] + hstep;
+                block_grad_local(b, &tp, &mut gp);
+                tp[lc] = loc[lc] - hstep;
+                block_grad_local(b, &tp, &mut gm);
+                tp[lc] = loc[lc];
+                let inv_2h = 1.0 / (2.0 * hstep);
+                h[j * di + j] = (gp[j] - gm[j]) * inv_2h;
+                for &i in &b.hess_adj[j] {
+                    h[i * di + j] = (gp[i] - gm[i]) * inv_2h;
+                }
+                continue;
+            }
+            for &j in group {
+                let lc = b.local_coords[j];
+                tp[lc] = loc[lc] + fd_step(loc[lc]);
+            }
+            let lp_p = block_grad_local(b, &tp, &mut gp);
+            for &j in group {
+                let lc = b.local_coords[j];
+                tp[lc] = loc[lc] - fd_step(loc[lc]);
+            }
+            let lp_m = block_grad_local(b, &tp, &mut gm);
+            for &j in group {
+                let lc = b.local_coords[j];
+                tp[lc] = loc[lc];
+            }
+            if lp_p.is_finite() && lp_m.is_finite() {
+                for &j in group {
+                    let hstep = fd_step(loc[b.local_coords[j]]);
+                    let inv_2h = 1.0 / (2.0 * hstep);
+                    h[j * di + j] = (gp[j] - gm[j]) * inv_2h;
+                    for &i in &b.hess_adj[j] {
+                        h[i * di + j] = (gp[i] - gm[i]) * inv_2h;
+                    }
+                }
+            } else {
+                for &j in group {
+                    let lc = b.local_coords[j];
+                    let hstep = fd_step(loc[lc]);
+                    tp[lc] = loc[lc] + hstep;
+                    block_grad_local(b, &tp, &mut gp);
+                    tp[lc] = loc[lc] - hstep;
+                    block_grad_local(b, &tp, &mut gm);
+                    tp[lc] = loc[lc];
+                    let inv_2h = 1.0 / (2.0 * hstep);
+                    h[j * di + j] = (gp[j] - gm[j]) * inv_2h;
+                    for &i in &b.hess_adj[j] {
+                        h[i * di + j] = (gp[i] - gm[i]) * inv_2h;
+                    }
+                }
+            }
+        }
+        for i in 0..di {
+            for &j in &b.hess_adj[i] {
+                if j < i {
+                    let v = f64::midpoint(h[i * di + j], h[j * di + i]);
+                    h[i * di + j] = v;
+                    h[j * di + i] = v;
+                }
+            }
+        }
+    } else {
         for j in 0..di {
-            let c = b.coords[j];
-            let hstep = fd_step(th[c]);
-            tp[c] = th[c] + hstep;
-            block_grad(b, &tp, &mut gp);
-            tp[c] = th[c] - hstep;
-            block_grad(b, &tp, &mut gm);
-            tp[c] = th[c];
+            let lc = b.local_coords[j];
+            let hstep = fd_step(loc[lc]);
+            tp[lc] = loc[lc] + hstep;
+            block_grad_local(b, &tp, &mut gp);
+            tp[lc] = loc[lc] - hstep;
+            block_grad_local(b, &tp, &mut gm);
+            tp[lc] = loc[lc];
+            let inv_2h = 1.0 / (2.0 * hstep);
             for i in 0..di {
-                h[i * di + j] = (gp[i] - gm[i]) / (2.0 * hstep);
+                h[i * di + j] = (gp[i] - gm[i]) * inv_2h;
             }
         }
         for i in 0..di {
@@ -600,46 +1203,69 @@ pub fn newton_anchor(
                 h[j * di + i] = v;
             }
         }
-        h
-    };
-    let precision = |th: &[f64]| {
-        let h = hess(th);
-        let neg: Vec<f64> = h.iter().map(|v| -v).collect();
-        let floor = prior_floor(b, th).unwrap_or_else(|| {
-            let (vals, _) = linalg::sym_eig(&neg, di);
-            vals.iter().fold(0.0f64, |m, v| m.max(v.abs())).max(1.0) * f64::EPSILON.sqrt()
+    }
+    for v in &mut h {
+        *v = -*v;
+    }
+    let neg_diag: Vec<f64> = (0..di).map(|k| h[k * di + k]).collect();
+    (h, neg_diag)
+}
+
+/// Closed-form `O(d_i)` SoftAbs Newton anchor for structurally diagonal blocks (`n_colors == 1`).
+fn newton_anchor_diagonal(
+    s: &IltStructure,
+    b: &LocalBlock,
+    theta: &[f64],
+    k_steps: usize,
+) -> Result<Anchor, VNextError> {
+    let di = b.local_coords.len();
+    let dp = s.globals.len();
+    let mut loc: Vec<f64> = b.local_to_full.iter().map(|&c| theta[c]).collect();
+    let diag_prec = |loc: &[f64]| -> (Vec<f64>, Vec<f64>) {
+        let neg_diag = neg_hess_diag_local(b, loc);
+        let floor = prior_floor_local(b, loc).unwrap_or_else(|| {
+            neg_diag
+                .iter()
+                .fold(0.0_f64, |m, v| m.max(v.abs()))
+                .max(1.0)
+                * f64::EPSILON.sqrt()
         });
-        linalg::softabs(&neg, di, floor)
+        let sd: Vec<f64> = neg_diag.iter().map(|&l| softabs_scalar(l, floor)).collect();
+        (sd, neg_diag)
     };
     let mut g = vec![0.0; di];
-    let mut lp = block_grad(b, &th, &mut g);
-    // SoftAbs precision at the current iterate, kept while `th` does not move: the final
-    // factorization reuses the converged iterate's precision (no extra Hessian pass), and
-    // backtracking evaluates gradients only.
-    let mut p_cur: Option<Vec<f64>> = None;
-    let mut cand = th.clone();
+    let mut lp = block_grad_local(b, &loc, &mut g);
+    let mut cur: Option<(Vec<f64>, Vec<f64>)> = None;
+    let mut cand = loc.clone();
     let mut gc = vec![0.0; di];
+    let mut step = vec![0.0; di];
     for _ in 0..k_steps {
         if !lp.is_finite() {
             break;
         }
-        let p = p_cur.get_or_insert_with(|| precision(&th));
-        let step = linalg::spd_solve_or_pinv(p, di, &g);
+        let (sd, _) = cur.get_or_insert_with(|| diag_prec(&loc));
+        for k in 0..di {
+            step[k] = if sd[k].is_finite() && sd[k] > 0.0 {
+                g[k] / sd[k]
+            } else {
+                0.0
+            };
+        }
         let mut t = 1.0;
         let mut improved = false;
         for _ in 0..30 {
-            for (k, &c) in b.coords.iter().enumerate() {
-                cand[c] = th[c] + t * step[k];
+            for (k, &lc) in b.local_coords.iter().enumerate() {
+                cand[lc] = loc[lc] + t * step[k];
             }
-            let lc = block_grad(b, &cand, &mut gc);
-            if lc.is_finite() && lc >= lp {
-                for &c in &b.coords {
-                    th[c] = cand[c];
+            let lc_val = block_grad_local(b, &cand, &mut gc);
+            if lc_val.is_finite() && lc_val >= lp {
+                for &lc in &b.local_coords {
+                    loc[lc] = cand[lc];
                 }
-                lp = lc;
+                lp = lc_val;
                 core::mem::swap(&mut g, &mut gc);
                 improved = true;
-                p_cur = None;
+                cur = None;
                 break;
             }
             t *= 0.5;
@@ -648,72 +1274,191 @@ pub fn newton_anchor(
             break;
         }
     }
-    let p = p_cur.unwrap_or_else(|| precision(&th));
-    let mut l = p.clone();
-    linalg::cholesky(&mut l, di)?;
-    // B = L^{-T} is upper triangular; store the lower Cholesky of the covariance instead.
-    let cov = linalg::chol_inverse(&l, di);
-    let mut chol_cov = cov;
+    let (h_diag, neg_diag) = cur.unwrap_or_else(|| diag_prec(&loc));
+    let mut chol_cov = vec![0.0; di * di];
+    for k in 0..di {
+        if !(h_diag[k].is_finite() && h_diag[k] > 0.0) {
+            return Err(VNextError::Numerical(format!(
+                "diagonal SoftAbs precision not positive at pivot {k} ({})",
+                h_diag[k]
+            )));
+        }
+        chol_cov[k * di + k] = 1.0 / h_diag[k].sqrt();
+    }
+    let mut jac = vec![0.0; di * dp];
+    let mut gp = vec![0.0; di];
+    let mut gm = vec![0.0; di];
+    let mut tp = loc.clone();
+    for &(col, lc, _) in &b.shared_globals_local {
+        let hstep = fd_step(loc[lc]);
+        tp[lc] = loc[lc] + hstep;
+        block_grad_local(b, &tp, &mut gp);
+        tp[lc] = loc[lc] - hstep;
+        block_grad_local(b, &tp, &mut gm);
+        tp[lc] = loc[lc];
+        let inv_2h = 1.0 / (2.0 * hstep);
+        for r in 0..di {
+            jac[r * dp + col] = (gp[r] - gm[r]) * inv_2h / h_diag[r];
+        }
+    }
+    let mut scale_prec = vec![0.0; di * dp];
+    for &(col, lc, is_log_scale) in &b.shared_globals_local {
+        if !is_log_scale {
+            continue;
+        }
+        let hstep = fd_step(loc[lc]).max(1e-3);
+        let mut tp_s = loc.clone();
+        tp_s[lc] += hstep;
+        for (r, &blc) in b.local_coords.iter().enumerate() {
+            tp_s[blc] += hstep * jac[r * dp + col];
+        }
+        let up = neg_hess_diag_local(b, &tp_s);
+        for r in 0..di {
+            let slope = (up[r] - neg_diag[r]) / hstep;
+            let b_kj = (-0.5 * slope).min(h_diag[r]);
+            scale_prec[r * dp + col] = if b_kj.is_finite() && b_kj > 0.0 && h_diag[r] > 0.0 {
+                b_kj
+            } else {
+                0.0
+            };
+        }
+    }
+    Ok(Anchor {
+        phi_bar: s.globals.iter().map(|&c| theta[c]).collect(),
+        mode: b.local_coords.iter().map(|&lc| loc[lc]).collect(),
+        jac,
+        chol_cov,
+        h_diag,
+        scale_prec,
+    })
+}
+
+/// SoftAbs Newton anchor of block `b` at `theta` (globals fixed), `k_steps` iterations.
+///
+/// Uses the closed-form `O(d_i)` diagonal fast path when `b.n_colors() == 1` (separable
+/// fields and scalar plate blocks), and distance-2 colored FD Hessians with reused
+/// SoftAbs eigendecompositions (`V diag(1/s) V^T`) otherwise.
+///
+/// # Errors
+/// [`VNextError::Numerical`] if the SoftAbs precision cannot be factorized.
+pub fn newton_anchor(
+    s: &IltStructure,
+    b: &LocalBlock,
+    theta: &[f64],
+    k_steps: usize,
+) -> Result<Anchor, VNextError> {
+    let di = b.local_coords.len();
+    if di == 0 {
+        return Ok(Anchor {
+            phi_bar: s.globals.iter().map(|&c| theta[c]).collect(),
+            mode: Vec::new(),
+            jac: Vec::new(),
+            chol_cov: Vec::new(),
+            h_diag: Vec::new(),
+            scale_prec: Vec::new(),
+        });
+    }
+    if b.color_groups.len() == 1 {
+        return newton_anchor_diagonal(s, b, theta, k_steps);
+    }
+    let mut loc: Vec<f64> = b.local_to_full.iter().map(|&c| theta[c]).collect();
+    let factorize = |loc: &[f64]| -> SoftAbsFactor {
+        let (neg, neg_diag) = neg_block_hessian_local(b, loc);
+        let (vals, vecs) = linalg::sym_eig(&neg, di);
+        let floor = prior_floor_local(b, loc).unwrap_or_else(|| {
+            vals.iter().fold(0.0_f64, |m, v| m.max(v.abs())).max(1.0) * f64::EPSILON.sqrt()
+        });
+        let s_vals: Vec<f64> = vals.iter().map(|&l| softabs_scalar(l, floor)).collect();
+        SoftAbsFactor {
+            s: s_vals,
+            vecs,
+            neg_diag,
+        }
+    };
+    let mut g = vec![0.0; di];
+    let mut lp = block_grad_local(b, &loc, &mut g);
+    // SoftAbs spectral factorization at the current iterate, kept while `loc` does not move:
+    // Newton solves reuse `V diag(1/s) V^T g` in O(d_i^2), and the final covariance,
+    // diagonal, and Jacobian reuse the converged iterate's factorization directly.
+    let mut f_cur: Option<SoftAbsFactor> = None;
+    let mut cand = loc.clone();
+    let mut gc = vec![0.0; di];
+    for _ in 0..k_steps {
+        if !lp.is_finite() {
+            break;
+        }
+        let fac = f_cur.get_or_insert_with(|| factorize(&loc));
+        let step = fac.solve(di, &g);
+        let mut t = 1.0;
+        let mut improved = false;
+        for _ in 0..30 {
+            for (k, &lc) in b.local_coords.iter().enumerate() {
+                cand[lc] = loc[lc] + t * step[k];
+            }
+            let lc_val = block_grad_local(b, &cand, &mut gc);
+            if lc_val.is_finite() && lc_val >= lp {
+                for &lc in &b.local_coords {
+                    loc[lc] = cand[lc];
+                }
+                lp = lc_val;
+                core::mem::swap(&mut g, &mut gc);
+                improved = true;
+                f_cur = None;
+                break;
+            }
+            t *= 0.5;
+        }
+        if !improved {
+            break;
+        }
+    }
+    let fac = f_cur.unwrap_or_else(|| factorize(&loc));
+    if !fac.s.iter().all(|&sk| sk.is_finite() && sk > 0.0) {
+        return Err(VNextError::Numerical(
+            "SoftAbs precision eigenvalues not positive and finite".into(),
+        ));
+    }
+    // B = lower Cholesky of the covariance `P^{-1} = V diag(1/s) V^T`.
+    let mut chol_cov = linalg::eig_rebuild(&fac.s, &fac.vecs, di, |sk| 1.0 / sk);
     linalg::cholesky(&mut chol_cov, di)?;
-    // J = H^{-1} d(grad_x)/d phi (implicit function theorem at the mode).
+    // J = P^{-1} d(grad_x)/d phi (implicit function theorem at the mode), solved in O(d_i^2).
     let dp = s.globals.len();
     let mut jac = vec![0.0; di * dp];
     let mut gp = vec![0.0; di];
     let mut gm = vec![0.0; di];
-    let mut tp = th.clone();
-    for (col, &c) in s.globals.iter().enumerate() {
-        if !b.shared.contains(&c) {
-            continue;
-        }
-        let hstep = fd_step(th[c]);
-        tp[c] = th[c] + hstep;
-        block_grad(b, &tp, &mut gp);
-        tp[c] = th[c] - hstep;
-        block_grad(b, &tp, &mut gm);
-        tp[c] = th[c];
-        let cross: Vec<f64> = gp
-            .iter()
-            .zip(&gm)
-            .map(|(a, m)| (a - m) / (2.0 * hstep))
-            .collect();
-        let jcol = linalg::chol_solve(&l, di, &cross);
+    let mut tp = loc.clone();
+    for &(col, lc, _) in &b.shared_globals_local {
+        let hstep = fd_step(loc[lc]);
+        tp[lc] = loc[lc] + hstep;
+        block_grad_local(b, &tp, &mut gp);
+        tp[lc] = loc[lc] - hstep;
+        block_grad_local(b, &tp, &mut gm);
+        tp[lc] = loc[lc];
+        let inv_2h = 1.0 / (2.0 * hstep);
+        let cross: Vec<f64> = gp.iter().zip(&gm).map(|(a, m)| (a - m) * inv_2h).collect();
+        let jcol = fac.solve(di, &cross);
         for r in 0..di {
             jac[r * dp + col] = jcol[r];
         }
     }
-    // Scale-driven precision: central differences of diag H along the predicted mode
-    // x_hat + J dphi, for the log-transformed scale globals (lower-bounded) the block's
-    // factors read. A precision decreasing in a scale `tau_j = e^{phi_j}` is identified as
-    // `b_kj tau_j^{-2}` (the prior-precision law: exact for `Normal(., tau)` priors and for
-    // locals standardized by `tau`, e.g. through a wall chart); location globals are left
-    // to the linear mean map `J`.
-    //
-    // Cost: the slope is a one-sided difference of the diagonal curvature
-    // `-d^2 ln f / dx_k^2` (`2 d_i` subset gradients per shifted point) against the same
-    // quantity at the anchor (computed once), instead of two full FD Hessians plus
-    // SoftAbs eigendecompositions per scale global.
-    let h_diag: Vec<f64> = (0..di).map(|k| p[k * di + k]).collect();
+    // Scale-driven precision: one-sided difference of the diagonal curvature
+    // `-d^2 ln f / dx_k^2` along the predicted mode `x_hat + J dphi`, reusing the
+    // negative diagonal curvature already computed at the anchor and colored FD at `tp`.
+    let h_diag = fac.diag(di);
     let mut scale_prec = vec![0.0; di * dp];
-    let mut base_curv: Option<Vec<f64>> = None;
-    for (col, &c) in s.globals.iter().enumerate() {
-        let blk = &s.graph.blocks()[s.graph.block_of_coord(c).0];
-        let log_scale = matches!(
-            blk.ty,
-            VarType::Constrained(SupportConstraint::LowerBound(_))
-        );
-        if !log_scale || !b.shared.contains(&c) {
+    for &(col, lc, is_log_scale) in &b.shared_globals_local {
+        if !is_log_scale {
             continue;
         }
-        let hstep = fd_step(th[c]).max(1e-3);
-        let base = base_curv.get_or_insert_with(|| neg_hess_diag(b, &th));
-        let mut tp = th.clone();
-        tp[c] += hstep;
-        for (r, &bc) in b.coords.iter().enumerate() {
-            tp[bc] += hstep * jac[r * dp + col];
+        let hstep = fd_step(loc[lc]).max(1e-3);
+        let mut tp_s = loc.clone();
+        tp_s[lc] += hstep;
+        for (r, &blc) in b.local_coords.iter().enumerate() {
+            tp_s[blc] += hstep * jac[r * dp + col];
         }
-        let up = neg_hess_diag(b, &tp);
+        let up = neg_hess_diag_local(b, &tp_s);
         for r in 0..di {
-            let slope = (up[r] - base[r]) / hstep;
+            let slope = (up[r] - fac.neg_diag[r]) / hstep;
             let b_kj = (-0.5 * slope).min(h_diag[r]);
             // Enforce b_kj >= 0 alongside h_k > 0 (`F-18`).
             scale_prec[r * dp + col] = if b_kj.is_finite() && b_kj > 0.0 && h_diag[r] > 0.0 {
@@ -724,13 +1469,30 @@ pub fn newton_anchor(
         }
     }
     Ok(Anchor {
-        phi_bar: s.globals.iter().map(|&c| th[c]).collect(),
-        mode: b.coords.iter().map(|&c| th[c]).collect(),
+        phi_bar: s.globals.iter().map(|&c| theta[c]).collect(),
+        mode: b.local_coords.iter().map(|&lc| loc[lc]).collect(),
         jac,
         chol_cov,
         h_diag,
         scale_prec,
     })
+}
+
+/// Compute SoftAbs Newton anchors for every block in `s` in deterministic index order
+/// via [`par_map`] (parallel on native builds, serial under `--no-default-features`/WASM).
+///
+/// # Errors
+/// Propagates any per-block [`newton_anchor`] failure.
+pub fn newton_anchors_all(
+    s: &IltStructure,
+    theta: &[f64],
+    k_steps: usize,
+) -> Result<Vec<Anchor>, VNextError> {
+    par_map(s.blocks.len(), |i| {
+        newton_anchor(s, &s.blocks[i], theta, k_steps)
+    })
+    .into_iter()
+    .collect()
 }
 
 /// Pulled-back potential on `u = (phi, eps_H)` with the other blocks' `eps` held fixed.
@@ -814,8 +1576,38 @@ impl Potential for Pullback<'_> {
     }
     fn eval(&self, u: &[f64], grad: &mut [f64]) -> (f64, f64) {
         let dp = self.s.globals.len();
-        let (sc, dls): (Vec<Vec<f64>>, Vec<Vec<f64>>) =
-            self.anchors.iter().map(|a| a.scales_grad(&u[..dp])).unzip();
+        let phi = &u[..dp];
+        // Hoist `exp(-2 * (phi[j] - phi_bar[j]))` once across all blocks sharing `phi_bar`.
+        let shared_pb = self.anchors.first().map(|a| a.phi_bar.as_slice());
+        let shared_exps: Option<Vec<f64>> = (dp > 0)
+            .then(|| {
+                shared_pb.map(|pb| {
+                    phi.iter()
+                        .zip(pb)
+                        .map(|(&p, &p0)| (-2.0 * (p - p0)).exp())
+                        .collect()
+                })
+            })
+            .flatten();
+        let (sc, dls): (Vec<Vec<f64>>, Vec<Vec<f64>>) = self
+            .anchors
+            .iter()
+            .map(|a| {
+                let di = a.mode.len();
+                let mut sc_i = vec![1.0; di];
+                let mut dl_i = vec![0.0; di * dp];
+                if dp > 0 && a.scale_prec.iter().any(|&b| b > 0.0) {
+                    if let (Some(pb), Some(exps)) = (shared_pb, shared_exps.as_deref())
+                        && a.phi_bar.as_slice() == pb
+                    {
+                        a.scales_grad_with_exps(exps, &mut sc_i, &mut dl_i);
+                    } else {
+                        return a.scales_grad(phi);
+                    }
+                }
+                (sc_i, dl_i)
+            })
+            .unzip();
         let (th, bes) = self.theta_with(u, &sc);
         let mut g = vec![0.0; th.len()];
         let mut lp = sanitize(&self.s.graph.eval_log_density_grad(&th, &mut g));
@@ -883,13 +1675,54 @@ fn pm_log_g(
     for (k, &c) in s.globals.iter().enumerate() {
         th[c] = phi[k];
     }
+    // Fast path when every block is in HMC (`hmc_blocks.len() == nb`) and `pm_eligible`:
+    // exact factorization `eval_global_only + sum_i eval_block_density == eval_log_density`
+    // avoids `nb` separate per-block evaluations and evaluates in a single `O(d)` pass.
+    if s.pm_eligible && hmc_blocks.len() == s.blocks.len() {
+        let sc = scales_at(anchors, phi);
+        let mut log_det = 0.0_f64;
+        for (i, b) in s.blocks.iter().enumerate() {
+            let (x, _) = anchors[i].x_of(phi, &eps[i], &sc[i]);
+            for (k, &c) in b.coords.iter().enumerate() {
+                th[c] = x[k];
+                log_det += sc[i][k].ln();
+            }
+        }
+        let lp = sanitize(&s.graph.eval_log_density(&th));
+        return if lp.is_finite() { lp + log_det } else { lp };
+    }
     let mut lp = s.eval_global_only(&th);
     if !lp.is_finite() {
         return lp;
     }
+    let dp = phi.len();
+    let shared_pb = anchors.first().map(|a| a.phi_bar.as_slice());
+    let shared_exps: Option<Vec<f64>> = (dp > 0)
+        .then(|| {
+            shared_pb.map(|pb| {
+                phi.iter()
+                    .zip(pb)
+                    .map(|(&p, &p0)| (-2.0 * (p - p0)).exp())
+                    .collect()
+            })
+        })
+        .flatten();
     for &i in hmc_blocks {
-        let sc = anchors[i].scales(phi);
-        let (x, _) = anchors[i].x_of(phi, &eps[i], &sc);
+        let a = &anchors[i];
+        let sc = if dp > 0 && a.scale_prec.iter().any(|&b| b > 0.0) {
+            if let (Some(pb), Some(exps)) = (shared_pb, shared_exps.as_deref())
+                && a.phi_bar.as_slice() == pb
+            {
+                let mut sc_i = vec![1.0; a.mode.len()];
+                a.scales_with_exps(exps, &mut sc_i);
+                sc_i
+            } else {
+                a.scales(phi)
+            }
+        } else {
+            vec![1.0; a.mode.len()]
+        };
+        let (x, _) = a.x_of(phi, &eps[i], &sc);
         for (k, &c) in s.blocks[i].coords.iter().enumerate() {
             th[c] = x[k];
             lp += sc[k].ln();
@@ -952,6 +1785,9 @@ fn pm_propose_blocks(
     scratch: &mut [f64],
     mut block_rng: impl FnMut(usize) -> Substream,
 ) -> Option<(f64, Vec<(usize, Vec<f64>, f64)>)> {
+    if in_hmc.iter().all(|&x| x) {
+        return Some((0.0, Vec::new()));
+    }
     for (k, &c) in s.globals.iter().enumerate() {
         scratch[c] = phi[k];
     }
@@ -1020,6 +1856,9 @@ fn pm_conditional_is_refresh(
     scratch: &mut [f64],
     mut block_rng: impl FnMut(usize) -> Substream,
 ) -> Option<f64> {
+    if in_hmc.iter().all(|&x| x) {
+        return Some(0.0);
+    }
     for (k, &c) in s.globals.iter().enumerate() {
         scratch[c] = phi[k];
     }
@@ -1149,26 +1988,37 @@ fn pm_asis_sweep(
     if dp == 0 || nb == 0 || !s.pm_eligible {
         return None;
     }
-    let mut in_hmc = vec![false; nb];
-    for &i in hmc_blocks {
-        in_hmc[i] = true;
-    }
+    let all_hmc = hmc_blocks.len() == nb;
     let phi_cur: Vec<f64> = s.globals.iter().map(|&c| theta[c]).collect();
-    let mut scratch = theta.to_vec();
-    // Initialize the extended state via exact conditional IS at (phi_cur, x_cur).
-    if pm_log_z.is_none() {
-        let init = pm_conditional_is_refresh(
-            s,
-            anchors,
-            theta,
-            &phi_cur,
-            pm_ks,
-            &in_hmc,
-            incumbent_lp,
-            &mut scratch,
-            |i| block_rng(i, 0),
-        )?;
-        *pm_log_z = Some(init);
+    let mut in_hmc = Vec::new();
+    let mut scratch = Vec::new();
+    if all_hmc {
+        // Zero CSIR blocks remain: auxiliary normalizer is identically `0.0`
+        // (Lean `zero_csir_pm_asis_degenerate`), so skip conditional IS refresh.
+        if pm_log_z.is_none() {
+            *pm_log_z = Some(0.0);
+        }
+    } else {
+        in_hmc = vec![false; nb];
+        for &i in hmc_blocks {
+            in_hmc[i] = true;
+        }
+        scratch = theta.to_vec();
+        // Initialize the extended state via exact conditional IS at (phi_cur, x_cur).
+        if pm_log_z.is_none() {
+            let init = pm_conditional_is_refresh(
+                s,
+                anchors,
+                theta,
+                &phi_cur,
+                pm_ks,
+                &in_hmc,
+                incumbent_lp,
+                &mut scratch,
+                |i| block_rng(i, 0),
+            )?;
+            *pm_log_z = Some(init);
+        }
     }
     let log_z_cur = (*pm_log_z)?;
     let log_g_cur = pm_log_g(s, anchors, theta, &phi_cur, eps, hmc_blocks);
@@ -1194,6 +2044,9 @@ fn pm_asis_sweep(
     let proposed_blocks: std::cell::RefCell<Option<Vec<(usize, Vec<f64>, f64)>>> =
         std::cell::RefCell::new(None);
     let estimate = |phi_prop: &[f64]| -> f64 {
+        if all_hmc {
+            return 0.0;
+        }
         let mut sr = scratch_cell.borrow_mut();
         match pm_propose_blocks(s, anchors, phi_prop, pm_ks, &in_hmc, &mut sr, |i| {
             block_rng(i, 1)
@@ -1207,11 +2060,15 @@ fn pm_asis_sweep(
     };
     let theta_snapshot: Vec<f64> = theta.to_owned();
     let eps_snapshot: Vec<Vec<f64>> = eps.to_vec();
-    let log_g = |phi: &[f64]| pm_log_g(s, anchors, &theta_snapshot, phi, &eps_snapshot, hmc_blocks);
-    let outcome = pseudo_marginal_mh_step(
+    let log_g_prop =
+        |phi: &[f64]| pm_log_g(s, anchors, &theta_snapshot, phi, &eps_snapshot, hmc_blocks);
+    // Reuse the already-evaluated `log_g_cur` instead of re-evaluating `pm_log_g` on `phi_cur`
+    // (Lean `pm_mh_cached_log_g_exact`).
+    let outcome = pseudo_marginal_mh_step_cached(
         &phi_cur,
+        log_g_cur,
         log_z_cur,
-        &log_g,
+        &log_g_prop,
         estimate,
         &proposal,
         0.0,
@@ -1377,10 +2234,11 @@ pub struct PmMhOutcome {
 ///   state is `(phi, log_z_est)`, Lean `Phase3PseudoMarginalAsis`);
 /// * `u` is a uniform variate; acceptance is `log u < log_alpha`.
 ///   On rejection the stored estimate is carried over unchanged.
-pub fn pseudo_marginal_mh_step<F>(
+fn pseudo_marginal_mh_step_cached<F>(
     phi: &[f64],
+    log_g_cur: f64,
     log_z_est: f64,
-    log_g: &dyn Fn(&[f64]) -> f64,
+    log_g_prop: &dyn Fn(&[f64]) -> f64,
     mut estimate_log_z: F,
     proposal: &[f64],
     log_q_ratio: f64,
@@ -1390,7 +2248,7 @@ where
     F: FnMut(&[f64]) -> f64,
 {
     let log_z_prop = estimate_log_z(proposal);
-    let log_alpha = (log_g(proposal) + log_z_prop) - (log_g(phi) + log_z_est) + log_q_ratio;
+    let log_alpha = (log_g_prop(proposal) + log_z_prop) - (log_g_cur + log_z_est) + log_q_ratio;
     let log_u = u.max(f64::MIN_POSITIVE).ln();
     let accepted = log_u < log_alpha && log_z_prop.is_finite() && log_alpha.is_finite();
     if accepted {
@@ -1408,6 +2266,32 @@ where
             log_alpha,
         }
     }
+}
+
+pub fn pseudo_marginal_mh_step<F>(
+    phi: &[f64],
+    log_z_est: f64,
+    log_g: &dyn Fn(&[f64]) -> f64,
+    mut estimate_log_z: F,
+    proposal: &[f64],
+    log_q_ratio: f64,
+    u: f64,
+) -> PmMhOutcome
+where
+    F: FnMut(&[f64]) -> f64,
+{
+    let log_z_prop = estimate_log_z(proposal);
+    let log_g_cur = log_g(phi);
+    pseudo_marginal_mh_step_cached(
+        phi,
+        log_g_cur,
+        log_z_est,
+        log_g,
+        |_| log_z_prop,
+        proposal,
+        log_q_ratio,
+        u,
+    )
 }
 
 /// ILT configuration.
@@ -1565,17 +2449,16 @@ impl<'a> ChainState<'a> {
         let d = s.dim();
         let nb = s.blocks.len();
         let mut theta = init.to_vec();
-        let anchors: Vec<Anchor> = s
-            .blocks
-            .iter()
-            .map(|b| {
-                if cfg.sampler == IltSampler::B && is_std_normal_block(b) {
-                    Ok(Anchor::identity(s.globals.len(), b.coords.len()))
-                } else {
-                    newton_anchor(s, b, &theta, cfg.newton_steps)
-                }
-            })
-            .collect::<Result<_, _>>()?;
+        let anchors: Vec<Anchor> = par_map(nb, |i| {
+            let b = &s.blocks[i];
+            if cfg.sampler == IltSampler::B && is_std_normal_block(b) {
+                Ok(Anchor::identity(s.globals.len(), b.coords.len()))
+            } else {
+                newton_anchor(s, b, &theta, cfg.newton_steps)
+            }
+        })
+        .into_iter()
+        .collect::<Result<_, _>>()?;
         // Start locals at their conditional modes (unless already non-centered).
         for (b, a) in s.blocks.iter().zip(&anchors) {
             if !(cfg.sampler == IltSampler::B && is_std_normal_block(b)) {
@@ -1708,11 +2591,17 @@ impl<'a> ChainState<'a> {
                 sampling::stream(cfg.seed, phase, *chain as u64, StreamTag::Kernel, it as u64);
             // Warmup: refresh anchors at the current phi; decide the HMC set by the SIR law.
             if !prod && refresh.contains(&it) && it > 0 {
-                for (i, b) in s.blocks.iter().enumerate() {
-                    if !(cfg.sampler == IltSampler::B && is_std_normal_block(b))
-                        && let Ok(a) = newton_anchor(s, b, theta, cfg.newton_steps)
-                    {
-                        anchors[i] = a;
+                let refreshed: Vec<Option<Anchor>> = par_map(nb, |i| {
+                    let b = &s.blocks[i];
+                    if cfg.sampler == IltSampler::B && is_std_normal_block(b) {
+                        None
+                    } else {
+                        newton_anchor(s, b, theta, cfg.newton_steps).ok()
+                    }
+                });
+                for (slot, a) in anchors.iter_mut().zip(refreshed) {
+                    if let Some(a) = a {
+                        *slot = a;
                     }
                 }
                 if cfg.sampler == IltSampler::A && it == refresh[1] {
@@ -1842,8 +2731,6 @@ impl<'a> ChainState<'a> {
                 }
             }
             *theta = pot.theta(&u);
-            // Scales at the new phi (fixed during the CSIR sweep below).
-            let sc_now = scales_at(anchors, &phi);
             let mut off = dp;
             for &i in hmc_blocks.iter() {
                 let di = s.blocks[i].coords.len();
@@ -1854,165 +2741,173 @@ impl<'a> ChainState<'a> {
             if !prod && it >= cfg.n_warmup / 2 && it < metric_barrier(cfg.n_warmup) {
                 warm_u.push(u.clone());
             }
-            // 2. Block CSIR on the remaining blocks. One full-vector scratch per iteration:
-            // candidates are written into the block's coordinates in place (kept in sync
-            // with `theta` after every block update), never a clone of `theta` per candidate.
+            // 2. Block CSIR on the remaining blocks. Skip scratch/scale setup when
+            // every block is already in HMC (`hmc_blocks.len() == nb`).
             let mut rb_x: Vec<(usize, Vec<f64>)> = Vec::new();
-            let mut in_hmc = vec![false; nb];
-            for &i in hmc_blocks.iter() {
-                in_hmc[i] = true;
-            }
-            let mut th_scratch = theta.clone();
-            for i in 0..nb {
-                if in_hmc[i] {
-                    continue;
+            let all_hmc = hmc_blocks.len() == nb;
+            if !all_hmc {
+                // Scales at the new phi (fixed during the CSIR sweep below).
+                let sc_now = scales_at(anchors, &phi);
+                let mut in_hmc = vec![false; nb];
+                for &i in hmc_blocks.iter() {
+                    in_hmc[i] = true;
                 }
-                let b = &s.blocks[i];
-                let a = &anchors[i];
-                let mean = a.predict(&phi);
-                let prop = BlockT(StudentTProposal::new(
-                    GaussianProposal::from_chol(mean, a.scaled_chol(&sc_now[i])),
-                    CSIR_PROPOSAL_DOF,
-                ));
-                let cached = incumbent_lp[i];
-                if !prod {
-                    // Warmup only: the square-root allocation law sets `K_i` from the running
-                    // chi^2, this iteration's trajectory cost and the cache state. The value of
-                    // the last warmup iteration is frozen for production.
-                    let c_phi = l as f64 * s.grad_cost;
-                    ks[i] = optimal_sir_k_with_cache(
-                        chi2[i],
-                        c_phi / (nb as f64 * b.cost),
-                        cached.is_some(),
-                    )
-                    .max(2);
-                }
-                let incumbent = x_of(theta, i);
-                let scratch = &mut th_scratch;
-                let mut crng = sampling::stream(
-                    cfg.seed,
-                    phase,
-                    ((*chain as u64) << 32) + i as u64,
-                    StreamTag::Csir,
-                    it as u64,
-                );
-                let res = block_csir_step(
-                    &incumbent,
-                    cached,
-                    ks[i],
-                    &prop,
-                    ProposalContext::block(i, &[], &phi),
-                    |x| {
-                        let v = block_lp(s, i, scratch, x);
-                        Ok(if v.is_finite() {
-                            EvalOutcome::Finite(v)
-                        } else {
-                            EvalOutcome::OutsideSupport
-                        })
-                    },
-                    &mut crng,
-                );
-                if let Ok(r) = res {
-                    if !prod && r.chi2_hat.is_finite() {
-                        // Exponential smoothing over iterations (running estimate of chi^2_i).
-                        chi2[i] = 0.9 * chi2[i] + 0.1 * r.chi2_hat;
-                    }
-                    incumbent_lp[i] = r.next_log_target;
-                    for (k, &c) in b.coords.iter().enumerate() {
-                        theta[c] = r.next_state[k];
-                    }
-                    eps[i] = a.eps_of(&phi, &r.next_state, &sc_now[i]);
-                    if prod {
-                        out.csir_acc += f64::from(u8::from(r.accepted_fresh));
-                        out.csir_n += 1;
-                        rb_x.push((i, r.rb_mean));
-                    }
-                }
-                // Re-sync the scratch with the block's current state (the last candidate
-                // written need not be the accepted one).
-                for &c in &b.coords {
-                    th_scratch[c] = theta[c];
-                }
-            }
-            // At the end of warmup, measure per-block estimator variance at fixed `phi`
-            // and fixed `n_fresh` (never across moving `phi`) to size frozen `pm_ks`.
-            if !prod
-                && it + 1 == cfg.n_warmup
-                && let Some(pmcfg) = pm_cfg.as_ref()
-                && s.pm_eligible
-            {
+                let mut th_scratch = theta.clone();
                 for i in 0..nb {
                     if in_hmc[i] {
                         continue;
                     }
-                    let n_fresh = (ks[i] - 1).max(1);
-                    let mut vrng = sampling::stream(
+                    let b = &s.blocks[i];
+                    let a = &anchors[i];
+                    let mean = a.predict(&phi);
+                    let prop = BlockT(StudentTProposal::new(
+                        GaussianProposal::from_chol(mean, a.scaled_chol(&sc_now[i])),
+                        CSIR_PROPOSAL_DOF,
+                    ));
+                    let cached = incumbent_lp[i];
+                    if !prod {
+                        // Warmup only: the square-root allocation law sets `K_i` from the running
+                        // chi^2, this iteration's trajectory cost and the cache state. The value of
+                        // the last warmup iteration is frozen for production.
+                        let c_phi = l as f64 * s.grad_cost;
+                        ks[i] = optimal_sir_k_with_cache(
+                            chi2[i],
+                            c_phi / (nb as f64 * b.cost),
+                            cached.is_some(),
+                        )
+                        .max(2);
+                    }
+                    let incumbent = x_of(theta, i);
+                    let scratch = &mut th_scratch;
+                    let mut crng = sampling::stream(
                         cfg.seed,
                         phase,
-                        ((*chain as u64) << 32) + nb as u64 + i as u64,
+                        ((*chain as u64) << 32) + i as u64,
                         StreamTag::Csir,
-                        (it as u64) * 4 + 2,
+                        it as u64,
                     );
-                    if let Some(var_j) = pm_measure_block_var(
-                        s,
-                        anchors,
-                        i,
-                        &phi,
-                        n_fresh,
-                        16,
-                        &mut th_scratch,
-                        &mut vrng,
-                    ) {
-                        let req_k = pmcfg.required_k(var_j, n_fresh, nb);
-                        if req_k <= MAX_PM_PARTICLES {
-                            pm_ev_var[i] = var_j;
-                            pm_ev_k[i] = n_fresh;
-                            pm_ks[i] = req_k;
+                    let res = block_csir_step(
+                        &incumbent,
+                        cached,
+                        ks[i],
+                        &prop,
+                        ProposalContext::block(i, &[], &phi),
+                        |x| {
+                            let v = block_lp(s, i, scratch, x);
+                            Ok(if v.is_finite() {
+                                EvalOutcome::Finite(v)
+                            } else {
+                                EvalOutcome::OutsideSupport
+                            })
+                        },
+                        &mut crng,
+                    );
+                    if let Ok(r) = res {
+                        if !prod && r.chi2_hat.is_finite() {
+                            // Exponential smoothing over iterations (running estimate of chi^2_i).
+                            chi2[i] = 0.9 * chi2[i] + 0.1 * r.chi2_hat;
+                        }
+                        incumbent_lp[i] = r.next_log_target;
+                        for (k, &c) in b.coords.iter().enumerate() {
+                            theta[c] = r.next_state[k];
+                        }
+                        eps[i] = a.eps_of(&phi, &r.next_state, &sc_now[i]);
+                        if prod {
+                            out.csir_acc += f64::from(u8::from(r.accepted_fresh));
+                            out.csir_n += 1;
+                            rb_x.push((i, r.rb_mean));
+                        }
+                    }
+                    // Re-sync the scratch with the block's current state (the last candidate
+                    // written need not be the accepted one).
+                    for &c in &b.coords {
+                        th_scratch[c] = theta[c];
+                    }
+                }
+                // At the end of warmup, measure per-block estimator variance at fixed `phi`
+                // and fixed `n_fresh` (never across moving `phi`) to size frozen `pm_ks`.
+                if !prod
+                    && it + 1 == cfg.n_warmup
+                    && let Some(pmcfg) = pm_cfg.as_ref()
+                    && s.pm_eligible
+                {
+                    let n_csir = nb.saturating_sub(hmc_blocks.len()).max(1);
+                    for i in 0..nb {
+                        if in_hmc[i] {
+                            continue;
+                        }
+                        let n_fresh = (ks[i] - 1).max(1);
+                        let mut vrng = sampling::stream(
+                            cfg.seed,
+                            phase,
+                            ((*chain as u64) << 32) + nb as u64 + i as u64,
+                            StreamTag::Csir,
+                            (it as u64) * 4 + 2,
+                        );
+                        if let Some(var_j) = pm_measure_block_var(
+                            s,
+                            anchors,
+                            i,
+                            &phi,
+                            n_fresh,
+                            16,
+                            &mut th_scratch,
+                            &mut vrng,
+                        ) {
+                            let req_k = pmcfg.required_k(var_j, n_fresh, n_csir);
+                            if req_k <= MAX_PM_PARTICLES {
+                                pm_ev_var[i] = var_j;
+                                pm_ev_k[i] = n_fresh;
+                                pm_ks[i] = req_k;
+                            } else {
+                                // Calibration infeasible under particle cap: disable PM
+                                // rather than silently bypassing the variance budget.
+                                pm_ev_var[i] = f64::NAN;
+                                pm_ev_k[i] = 0;
+                                pm_ks[i] = 0;
+                                *pm_log_z = None;
+                            }
                         } else {
-                            // Calibration infeasible under particle cap: disable PM
-                            // rather than silently bypassing the variance budget.
+                            // Non-finite estimator variance (e.g. all-zero-weight replicate):
+                            // mark calibration infeasible and disable PM.
                             pm_ev_var[i] = f64::NAN;
                             pm_ev_k[i] = 0;
                             pm_ks[i] = 0;
                             *pm_log_z = None;
                         }
-                    } else {
-                        // Non-finite estimator variance (e.g. all-zero-weight replicate):
-                        // mark calibration infeasible and disable PM.
-                        pm_ev_var[i] = f64::NAN;
-                        pm_ev_k[i] = 0;
-                        pm_ks[i] = 0;
-                        *pm_log_z = None;
-                    }
-                    for &c in &s.blocks[i].coords {
-                        th_scratch[c] = theta[c];
+                        for &c in &s.blocks[i].coords {
+                            th_scratch[c] = theta[c];
+                        }
                     }
                 }
-            }
-            // Refresh the stored PM denominator via exact conditional importance sampling
-            // at (phi, x_{1:B}) using `pm_ks[i]` particles (incumbent pinned at index 0
-            // plus `K - 1` fresh draws), sampling `u | (phi, x)` from the exact
-            // size-biased conditional distribution of the extended PMMH target.
-            if pm_cfg.is_some() && s.pm_eligible && !pm_ks.contains(&0) {
-                *pm_log_z = pm_conditional_is_refresh(
-                    s,
-                    anchors,
-                    theta,
-                    &phi,
-                    pm_ks,
-                    &in_hmc,
-                    incumbent_lp,
-                    &mut th_scratch,
-                    |i| {
-                        sampling::stream(
-                            cfg.seed,
-                            phase,
-                            ((*chain as u64) << 32) + nb as u64 + i as u64,
-                            StreamTag::Csir,
-                            (it as u64) * 4 + 3,
-                        )
-                    },
-                );
+                // Refresh the stored PM denominator via exact conditional importance sampling
+                // at (phi, x_{1:B}) using `pm_ks[i]` particles (incumbent pinned at index 0
+                // plus `K - 1` fresh draws), sampling `u | (phi, x)` from the exact
+                // size-biased conditional distribution of the extended PMMH target.
+                if pm_cfg.is_some() && s.pm_eligible && !pm_ks.contains(&0) {
+                    *pm_log_z = pm_conditional_is_refresh(
+                        s,
+                        anchors,
+                        theta,
+                        &phi,
+                        pm_ks,
+                        &in_hmc,
+                        incumbent_lp,
+                        &mut th_scratch,
+                        |i| {
+                            sampling::stream(
+                                cfg.seed,
+                                phase,
+                                ((*chain as u64) << 32) + nb as u64 + i as u64,
+                                StreamTag::Csir,
+                                (it as u64) * 4 + 3,
+                            )
+                        },
+                    );
+                }
+            } else if pm_cfg.is_some() && s.pm_eligible && !pm_ks.contains(&0) {
+                // Zero CSIR blocks remain: auxiliary log-normalizer is identically 0.0.
+                *pm_log_z = Some(0.0);
             }
             if prod {
                 let mut rb = theta.clone();

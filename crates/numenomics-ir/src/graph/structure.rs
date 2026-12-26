@@ -97,15 +97,117 @@ impl HessianSparsity {
     /// when coupled through global coordinates (arrowhead structure).
     #[must_use]
     pub fn chromatic_coloring(&self) -> Coloring {
+        use std::collections::HashMap;
+        use std::hash::{BuildHasherDefault, Hasher};
+
+        #[derive(Default)]
+        struct UsizeHasher(u64);
+        impl Hasher for UsizeHasher {
+            fn finish(&self) -> u64 {
+                self.0 ^ (self.0 >> 32)
+            }
+            fn write(&mut self, bytes: &[u8]) {
+                for &b in bytes {
+                    self.write_u64(u64::from(b));
+                }
+            }
+            fn write_u64(&mut self, x: u64) {
+                self.0 = (self.0.rotate_left(5) ^ x).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            }
+            fn write_usize(&mut self, x: usize) {
+                self.write_u64(x as u64);
+            }
+        }
+        type ColorMap = HashMap<usize, u32, BuildHasherDefault<UsizeHasher>>;
+
+        /// Inline-first multiplicity counter for a vertex's already-colored neighbors.
+        /// Keeps low-degree vertices (trees, grids, arrowhead leaves) heap-allocation-free
+        /// while giving `O(1)` multiplicity lookups for high-degree hubs.
+        enum NbrColorCounts {
+            Inline { len: u8, entries: [(usize, u32); 4] },
+            Map(ColorMap),
+        }
+
+        impl Default for NbrColorCounts {
+            fn default() -> Self {
+                Self::Inline {
+                    len: 0,
+                    entries: [(0, 0); 4],
+                }
+            }
+        }
+
+        impl NbrColorCounts {
+            #[inline]
+            fn increment(&mut self, color: usize) {
+                match self {
+                    Self::Inline { len, entries } => {
+                        let n = usize::from(*len);
+                        for entry in entries.iter_mut().take(n) {
+                            if entry.0 == color {
+                                entry.1 += 1;
+                                return;
+                            }
+                        }
+                        if n < 4 {
+                            entries[n] = (color, 1);
+                            *len += 1;
+                        } else {
+                            let mut map = ColorMap::with_capacity_and_hasher(
+                                8,
+                                BuildHasherDefault::default(),
+                            );
+                            for &(k, cnt) in entries.iter() {
+                                map.insert(k, cnt);
+                            }
+                            map.insert(color, 1);
+                            *self = Self::Map(map);
+                        }
+                    }
+                    Self::Map(map) => {
+                        *map.entry(color).or_insert(0) += 1;
+                    }
+                }
+            }
+
+            #[inline]
+            fn count(&self, color: usize) -> u32 {
+                match self {
+                    Self::Inline { len, entries } => {
+                        for &(k, cnt) in entries.iter().take(usize::from(*len)) {
+                            if k == color {
+                                return cnt;
+                            }
+                        }
+                        0
+                    }
+                    Self::Map(map) => map.get(&color).copied().unwrap_or(0),
+                }
+            }
+        }
+
         let n = self.n;
+        let adj = &self.adjacency;
         let mut colors = vec![usize::MAX; n];
         let mut forbidden = vec![usize::MAX; n + 1];
+        let mut color_stamp = vec![usize::MAX; n + 1];
+        let mut color_count = vec![0u32; n + 1];
+        let mut nbr_counts: Vec<NbrColorCounts> =
+            (0..n).map(|_| NbrColorCounts::default()).collect();
         let mut n_colors = 0;
+
         for v in 0..n {
-            let adj = &self.adjacency;
+            // Distance-1 forbidding + neighbor color multiplicity counting on `adj[v]`.
             for &w in &adj[v] {
-                if colors[w] != usize::MAX {
-                    forbidden[colors[w]] = v;
+                let cw = colors[w];
+                if cw != usize::MAX {
+                    forbidden[cw] = v;
+                    if color_stamp[cw] == v {
+                        color_count[cw] += 1;
+                    } else {
+                        color_stamp[cw] = v;
+                        color_count[cw] = 1;
+                    }
                 }
             }
             for &w in &adj[v] {
@@ -113,33 +215,38 @@ impl HessianSparsity {
                 if cw == usize::MAX {
                     continue;
                 }
-                // Endpoint case v - w - x - y with colors (c, a, c, a).
+                // Endpoint case v - w - x - y with colors (c, a, c, a):
+                // by star-coloring multiplicity equivalence, `∃ y ∈ adj[x] \ {w}, colors[y] == cw`
+                // iff `nbr_counts[x].count(cw) >= 2`.
                 for &x in &adj[w] {
                     let cx = colors[x];
-                    if x == v || cx == usize::MAX {
+                    if x == v || cx == usize::MAX || forbidden[cx] == v {
                         continue;
                     }
-                    if adj[x].iter().any(|&y| y != w && colors[y] == cw) {
+                    if nbr_counts[x].count(cw) >= 2 {
                         forbidden[cx] = v;
                     }
                 }
-                // Interior case w - v - x - y with colors (a, c, a, c): w and x share a color.
-                for &x in &adj[v] {
-                    if x != w && colors[x] == cw {
-                        for &y in &adj[x] {
-                            if y != v && colors[y] != usize::MAX {
-                                forbidden[colors[y]] = v;
-                            }
+                // Interior case w' - v - w - y with colors (a, c, a, c):
+                // scan `adj[w]` at most once per `w ∈ adj[v]` whose color `cw` appears >= 2 times
+                // in `adj[v]`.
+                if color_count[cw] >= 2 {
+                    for &y in &adj[w] {
+                        if y != v && colors[y] != usize::MAX {
+                            forbidden[colors[y]] = v;
                         }
                     }
                 }
             }
-            let c = forbidden
-                .iter()
-                .position(|&m| m != v)
-                .unwrap_or(forbidden.len());
+            let mut c = 0;
+            while c < forbidden.len() && forbidden[c] == v {
+                c += 1;
+            }
             colors[v] = c;
             n_colors = n_colors.max(c + 1);
+            for &u in &adj[v] {
+                nbr_counts[u].increment(c);
+            }
         }
         Coloring { colors, n_colors }
     }
@@ -215,6 +322,12 @@ impl FactorGraph {
     /// Detect conditionally independent plates: connected components of the replicated-block
     /// coordinates under factor co-occurrence, grouped by instance signature.
     pub fn detect_plates(&mut self) -> &[Plate] {
+        self.plates = self.compute_plates();
+        &self.plates
+    }
+
+    /// Compute plates without mutating or cloning `self`.
+    pub(crate) fn compute_plates(&self) -> Vec<Plate> {
         let n = self.n_unc;
         let mut replicated = vec![false; n];
         for b in &self.blocks {
@@ -278,7 +391,7 @@ impl FactorGraph {
             }
             groups.entry(sig.into_iter().collect()).or_default().push(k);
         }
-        self.plates = groups
+        groups
             .into_values()
             .enumerate()
             .map(|(id, ks)| {
@@ -296,8 +409,7 @@ impl FactorGraph {
                     instance_factors: ks.iter().map(|&k| inst_factors[k].clone()).collect(),
                 }
             })
-            .collect();
-        &self.plates
+            .collect()
     }
 
     /// Detect per-replicated-block plate families, preserving crossed random-effects

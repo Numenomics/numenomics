@@ -20,7 +20,11 @@
 use core::fmt;
 use std::collections::{HashSet, VecDeque};
 
-use faer::Mat;
+use faer::linalg::matmul::matmul;
+use faer::linalg::triangular_solve::{
+    solve_lower_triangular_in_place, solve_upper_triangular_in_place,
+};
+use faer::{Accum, Mat, MatMut, MatRef, Par};
 use numenomics_core::cert::GuaranteeLevel;
 use numenomics_core::oracle::{
     DensityEvaluator, DensityOracle, DensitySemantics, EvalOutcome, NormalizationProvenance,
@@ -345,7 +349,7 @@ struct ConditionalStudentT {
 
 impl ConditionalStudentT {
     /// Fit conditional Multivariate Student-`t(df)` from draws of shape `[n_draws, dim]`.
-    #[allow(clippy::cast_precision_loss)]
+    #[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
     fn fit(
         draws: &[f64],
         n_draws: usize,
@@ -383,66 +387,93 @@ impl ConditionalStudentT {
             *m /= n_f;
         }
 
-        // Fit ridge-regularized regression A = Sigma_{PS} (Sigma_{SS} + lambda I)^{-1}.
-        let mut slope_a = vec![0.0; dim_p * dim_s];
-        if dim_s > 0 {
-            let mut cov_shared = Mat::zeros(dim_s, dim_s);
-            let mut cov_cross = Mat::zeros(dim_p, dim_s);
-            for t in 0..n_draws {
-                let row = &draws[t * full_dim..(t + 1) * full_dim];
-                for i in 0..dim_s {
-                    let ds_i = row[s_indices[i]] - mean_s[i];
-                    for j in 0..dim_s {
-                        cov_shared[(i, j)] += ds_i * (row[s_indices[j]] - mean_s[j]);
-                    }
-                    for p in 0..dim_p {
-                        cov_cross[(p, i)] += (row[p_indices[p]] - mean_p[p]) * ds_i;
-                    }
+        // Center shared and private draw blocks into contiguous row-major buffers X_s, X_p.
+        let mut x_s = vec![0.0_f64; n_draws * dim_s];
+        let mut x_p = vec![0.0_f64; n_draws * dim_p];
+        for t in 0..n_draws {
+            let row = &draws[t * full_dim..(t + 1) * full_dim];
+            if dim_s > 0 {
+                let dst_s = &mut x_s[t * dim_s..(t + 1) * dim_s];
+                for (k, &idx) in s_indices.iter().enumerate() {
+                    dst_s[k] = row[idx] - mean_s[k];
                 }
             }
-            let ridge = 1e-3;
-            for i in 0..dim_s {
-                for j in 0..dim_s {
-                    cov_shared[(i, j)] /= denom;
-                }
-                cov_shared[(i, i)] += ridge;
-                for p in 0..dim_p {
-                    cov_cross[(p, i)] /= denom;
-                }
-            }
-            if let Some((l_ss, _)) = stabilized_cholesky(&cov_shared) {
-                for p in 0..dim_p {
-                    let rhs: Vec<f64> = (0..dim_s).map(|j| cov_cross[(p, j)]).collect();
-                    let row_a = solve_chol_vec(&l_ss, &rhs);
-                    slope_a[p * dim_s..(p + 1) * dim_s].copy_from_slice(&row_a);
-                }
+            let dst_p = &mut x_p[t * dim_p..(t + 1) * dim_p];
+            for (k, &idx) in p_indices.iter().enumerate() {
+                dst_p[k] = row[idx] - mean_p[k];
             }
         }
 
-        // Empirical residual covariance with Student-t scaling and 1.15x inflation.
-        let mut s_resid = Mat::zeros(dim_p, dim_p);
-        let mut r_buf = vec![0.0; dim_p];
-        for t in 0..n_draws {
-            let row = &draws[t * full_dim..(t + 1) * full_dim];
-            for p in 0..dim_p {
-                let mut pred = mean_p[p];
-                for s in 0..dim_s {
-                    pred += slope_a[p * dim_s + s] * (row[s_indices[s]] - mean_s[s]);
-                }
-                r_buf[p] = row[p_indices[p]] - pred;
+        // Fit ridge-regularized regression A = Sigma_{PS} (Sigma_{SS} + lambda I)^{-1}
+        // via BLAS-3 Gram products, lower+upper TRSM, and in-place residual R = X_p - X_s A^T (`Par::Seq`).
+        let mut slope_a = vec![0.0; dim_p * dim_s];
+        if dim_s > 0 {
+            let inv_denom = 1.0 / denom;
+            let shared_ref = MatRef::from_row_major_slice(&x_s, n_draws, dim_s);
+            let private_ref = MatRef::from_row_major_slice(&x_p, n_draws, dim_p);
+            let mut cov_shared = Mat::zeros(dim_s, dim_s);
+            matmul(
+                cov_shared.as_mut(),
+                Accum::Replace,
+                shared_ref.transpose(),
+                shared_ref,
+                inv_denom,
+                Par::Seq,
+            );
+            let ridge = 1e-3;
+            for i in 0..dim_s {
+                cov_shared[(i, i)] += ridge;
             }
-            for i in 0..dim_p {
-                for j in 0..dim_p {
-                    s_resid[(i, j)] += r_buf[i] * r_buf[j];
+            let mut a_transpose = Mat::zeros(dim_s, dim_p);
+            matmul(
+                a_transpose.as_mut(),
+                Accum::Replace,
+                shared_ref.transpose(),
+                private_ref,
+                inv_denom,
+                Par::Seq,
+            );
+            if let Some((l_ss, _)) = stabilized_cholesky(&cov_shared) {
+                solve_lower_triangular_in_place(l_ss.as_ref(), a_transpose.as_mut(), Par::Seq);
+                solve_upper_triangular_in_place(l_ss.transpose(), a_transpose.as_mut(), Par::Seq);
+                for p in 0..dim_p {
+                    let row_a = &mut slope_a[p * dim_s..(p + 1) * dim_s];
+                    for (s, slot) in row_a.iter_mut().enumerate() {
+                        *slot = a_transpose[(s, p)];
+                    }
                 }
+                // R = X_p - X_s A^T in-place on `x_p`.
+                let mut r_mut = MatMut::from_row_major_slice_mut(&mut x_p, n_draws, dim_p);
+                matmul(
+                    r_mut.as_mut(),
+                    Accum::Add,
+                    shared_ref,
+                    a_transpose.as_ref(),
+                    -1.0,
+                    Par::Seq,
+                );
             }
         }
+
+        // Empirical residual covariance s_resid = (scale_factor / denom) * R^T R (unconditionally PSD).
         let scale_factor = ((df - 2.0) / df).max(0.2) * (1.15 * 1.15);
+        let mut s_resid = Mat::zeros(dim_p, dim_p);
+        let r_ref = MatRef::from_row_major_slice(&x_p, n_draws, dim_p);
+        matmul(
+            s_resid.as_mut(),
+            Accum::Replace,
+            r_ref.transpose(),
+            r_ref,
+            scale_factor / denom,
+            Par::Seq,
+        );
         for i in 0..dim_p {
-            for j in 0..dim_p {
-                s_resid[(i, j)] = (s_resid[(i, j)] / denom) * scale_factor;
-            }
             s_resid[(i, i)] += 1e-4;
+            for j in (i + 1)..dim_p {
+                let avg = f64::midpoint(s_resid[(i, j)], s_resid[(j, i)]);
+                s_resid[(i, j)] = avg;
+                s_resid[(j, i)] = avg;
+            }
         }
         let (chol_l, _) =
             stabilized_cholesky(&s_resid).ok_or_else(|| OracleError::NonFiniteOutput {
@@ -1572,4 +1603,151 @@ pub fn run_fep_graph(
 
     let vertex_ids: Vec<String> = vertices.iter().map(|v| v.id.clone()).collect();
     reconcile_fep_graph(&vertex_ids, &raw_estimates, config)
+}
+
+#[cfg(test)]
+mod win20_unit_parity {
+    use super::*;
+
+    #[allow(clippy::cast_precision_loss)]
+    fn scalar_fit_ref(
+        draws: &[f64],
+        n_draws: usize,
+        full_dim: usize,
+        s_indices: &[usize],
+        p_indices: &[usize],
+        df: f64,
+    ) -> (Vec<f64>, Mat<f64>) {
+        let dim_s = s_indices.len();
+        let dim_p = p_indices.len();
+        let n_f = n_draws as f64;
+        let denom = (n_draws - 1) as f64;
+        let mut mean_s = vec![0.0; dim_s];
+        let mut mean_p = vec![0.0; dim_p];
+        for t in 0..n_draws {
+            let row = &draws[t * full_dim..(t + 1) * full_dim];
+            for (k, &idx) in s_indices.iter().enumerate() {
+                mean_s[k] += row[idx] / n_f;
+            }
+            for (k, &idx) in p_indices.iter().enumerate() {
+                mean_p[k] += row[idx] / n_f;
+            }
+        }
+        let mut slope_a = vec![0.0; dim_p * dim_s];
+        if dim_s > 0 {
+            let mut cov_s = Mat::zeros(dim_s, dim_s);
+            let mut cov_c = Mat::zeros(dim_p, dim_s);
+            for t in 0..n_draws {
+                let row = &draws[t * full_dim..(t + 1) * full_dim];
+                for i in 0..dim_s {
+                    let ds_i = row[s_indices[i]] - mean_s[i];
+                    for j in 0..dim_s {
+                        cov_s[(i, j)] += ds_i * (row[s_indices[j]] - mean_s[j]) / denom;
+                    }
+                    for p in 0..dim_p {
+                        cov_c[(p, i)] += (row[p_indices[p]] - mean_p[p]) * ds_i / denom;
+                    }
+                }
+            }
+            for i in 0..dim_s {
+                cov_s[(i, i)] += 1e-3;
+            }
+            if let Some((l_ss, _)) = stabilized_cholesky(&cov_s) {
+                for p in 0..dim_p {
+                    let rhs: Vec<f64> = (0..dim_s).map(|j| cov_c[(p, j)]).collect();
+                    let row_a = solve_chol_vec(&l_ss, &rhs);
+                    slope_a[p * dim_s..(p + 1) * dim_s].copy_from_slice(&row_a);
+                }
+            }
+        }
+        let mut s_resid = Mat::zeros(dim_p, dim_p);
+        let mut r_buf = vec![0.0; dim_p];
+        for t in 0..n_draws {
+            let row = &draws[t * full_dim..(t + 1) * full_dim];
+            for p in 0..dim_p {
+                let mut pred = mean_p[p];
+                for s in 0..dim_s {
+                    pred += slope_a[p * dim_s + s] * (row[s_indices[s]] - mean_s[s]);
+                }
+                r_buf[p] = row[p_indices[p]] - pred;
+            }
+            for i in 0..dim_p {
+                for j in 0..dim_p {
+                    s_resid[(i, j)] += r_buf[i] * r_buf[j];
+                }
+            }
+        }
+        let scale_factor = ((df - 2.0) / df).max(0.2) * (1.15 * 1.15);
+        for i in 0..dim_p {
+            for j in 0..dim_p {
+                s_resid[(i, j)] = (s_resid[(i, j)] / denom) * scale_factor;
+            }
+            s_resid[(i, i)] += 1e-4;
+        }
+        let (chol_l, _) = stabilized_cholesky(&s_resid).unwrap();
+        (slope_a, chol_l)
+    }
+
+    #[test]
+    #[allow(clippy::cast_precision_loss)]
+    fn conditional_student_t_fit_scalar_parity_and_bad_conditions() {
+        faer::set_global_parallelism(faer::Par::Seq);
+        let cases = [
+            (2usize, 1usize, 1usize, false),
+            (6, 1, 1, false),
+            (40, 0, 4, false),
+            (80, 12, 10, false),
+            (60, 8, 6, true), // collinear X_s
+        ];
+        for (idx, &(n_draws, dim_s, dim_p, collinear)) in cases.iter().enumerate() {
+            let full_dim = dim_s + dim_p;
+            let mut rng = Substream::new(1400 + idx as u64, PhaseDomain::Pilot, 1, 0);
+            let mut draws = vec![0.0; n_draws * full_dim];
+            rng.fill_normal_f64(&mut draws);
+            if collinear && dim_s >= 2 {
+                for t in 0..n_draws {
+                    let base = draws[t * full_dim];
+                    for s in 1..dim_s {
+                        draws[t * full_dim + s] = base * (1.0 + 1e-7 * s as f64);
+                    }
+                }
+            }
+            for t in 0..n_draws {
+                for p in 0..dim_p {
+                    if dim_s > 0 {
+                        draws[t * full_dim + dim_s + p] += 0.5 * draws[t * full_dim + (p % dim_s)];
+                    }
+                }
+            }
+            let s_idx: Vec<usize> = (0..dim_s).collect();
+            let p_idx: Vec<usize> = (dim_s..full_dim).collect();
+            let fit =
+                ConditionalStudentT::fit(&draws, n_draws, full_dim, &s_idx, &p_idx, 5.0).unwrap();
+            let (ref_a, ref_l) = scalar_fit_ref(&draws, n_draws, full_dim, &s_idx, &p_idx, 5.0);
+            for (a, b) in fit.slope_a.iter().zip(ref_a.iter()) {
+                assert!((a - b).abs() < 1e-12, "slope_a mismatch: {a} vs {b}");
+            }
+            for i in 0..dim_p {
+                for j in 0..dim_p {
+                    assert!(
+                        (fit.chol_l[(i, j)] - ref_l[(i, j)]).abs() < 1e-12,
+                        "chol_l mismatch at ({i},{j})"
+                    );
+                }
+            }
+            // Verify L * L^T is strictly PD on random probe vectors.
+            let mut v = vec![0.0; dim_p];
+            for _ in 0..8 {
+                rng.fill_normal_f64(&mut v);
+                let mut ltv = vec![0.0; dim_p];
+                for j in 0..dim_p {
+                    for i in j..dim_p {
+                        ltv[j] += fit.chol_l[(i, j)] * v[i];
+                    }
+                }
+                let q: f64 = ltv.iter().map(|x| x * x).sum();
+                assert!(q >= 0.0 && q.is_finite());
+            }
+        }
+    }
 }

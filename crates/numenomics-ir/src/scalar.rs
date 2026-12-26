@@ -93,6 +93,36 @@ pub trait Real:
     fn normal_lccdf(&self) -> Self {
         (-self.clone()).normal_lcdf()
     }
+    /// Exact IEEE-style maximum `max(a, b)` (propagating `NaN` if either operand is `NaN`;
+    /// symmetric subgradient `(0.5, 0.5)` on exact ties).
+    #[must_use]
+    fn fmax(a: &Self, b: &Self) -> Self {
+        let (av, bv) = (a.value(), b.value());
+        if av.is_nan() || bv.is_nan() {
+            Self::cst(f64::NAN)
+        } else if av > bv {
+            a.clone()
+        } else if bv > av {
+            b.clone()
+        } else {
+            (a.clone() + b.clone()).scale(0.5)
+        }
+    }
+    /// Exact IEEE-style minimum `min(a, b)` (propagating `NaN` if either operand is `NaN`;
+    /// symmetric subgradient `(0.5, 0.5)` on exact ties).
+    #[must_use]
+    fn fmin(a: &Self, b: &Self) -> Self {
+        let (av, bv) = (a.value(), b.value());
+        if av.is_nan() || bv.is_nan() {
+            Self::cst(f64::NAN)
+        } else if av < bv {
+            a.clone()
+        } else if bv < av {
+            b.clone()
+        } else {
+            (a.clone() + b.clone()).scale(0.5)
+        }
+    }
     /// Stable `ln (e^a + e^b)` handling `-inf` endpoints and extreme separation cleanly.
     #[must_use]
     #[allow(clippy::float_cmp)]

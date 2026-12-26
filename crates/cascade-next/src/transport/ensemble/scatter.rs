@@ -1,7 +1,8 @@
 //! A rotation restores each direction's uniform marginal after the fit.
 //! The radii are never clipped or recomputed from the balanced directions.
-use super::{Failure, PhaseDomain, Substream, basis, norm2, normal, ranked};
+use super::{Failure, PhaseDomain, Substream, basis, normal, ranked};
 use crate::transport::radial::Radial;
+use numenomics_core::simd;
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -12,12 +13,13 @@ pub enum Scatter {
 }
 
 fn resize(row: &mut [f64], radius: f64) -> Option<()> {
-    let length = norm2(row).sqrt();
+    let length = simd::norm_sq(row).sqrt();
     if !length.is_finite() || length <= f64::EPSILON || !radius.is_finite() {
         return None;
     }
+    let scale = radius / length;
     for value in row {
-        *value = (*value / length) * radius;
+        *value *= scale;
     }
     Some(())
 }
@@ -82,10 +84,8 @@ fn group(rng: &mut Substream, dim: usize, radii: &[f64], method: Scatter) -> Opt
     let mut rotated = vec![0.; dim];
     for row in &mut rows {
         rotated.fill(0.);
-        for (col, value) in rotation.iter().zip(row.iter()) {
-            for (dst, q) in rotated.iter_mut().zip(col) {
-                *dst += q * value;
-            }
+        for (col, &value) in rotation.iter().zip(row.iter()) {
+            simd::axpy(&mut rotated, value, col);
         }
         row.copy_from_slice(&rotated);
     }
@@ -152,7 +152,7 @@ mod tests {
         assert_eq!(first, second);
         assert!(error(&balanced) < 0.01 * error(&control));
         for row in balanced {
-            assert!((norm2(&row) - 4.).abs() < 1e-12);
+            assert!((simd::norm_sq(&row) - 4.).abs() < 1e-12);
         }
     }
 
@@ -169,7 +169,7 @@ mod tests {
         let (big, second) = draw(1024., Scatter::Robust);
         let (_, control) = draw(1024., Scatter::Radii);
         assert_eq!((first, second), (control, control));
-        assert!((norm2(&big[0]).sqrt() - 1024.).abs() < 1e-10);
+        assert!((simd::norm_sq(&big[0]).sqrt() - 1024.).abs() < 1e-10);
         for (i, (a, b)) in small.iter().zip(&big).enumerate() {
             let scale = if i == 0 { 256. } else { 1. };
             for (x, y) in a.iter().zip(b) {
@@ -184,7 +184,7 @@ mod tests {
         let mut rng = Substream::new(19, PhaseDomain::Pilot, 7, 0);
         let block = group(&mut rng, 3, &radii, Scatter::Balanced).unwrap();
         for (row, radius) in block.iter().zip(radii) {
-            assert!((norm2(row).sqrt() - radius).abs() < 1e-10);
+            assert!((simd::norm_sq(row).sqrt() - radius).abs() < 1e-10);
         }
     }
 }

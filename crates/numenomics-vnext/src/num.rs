@@ -356,7 +356,7 @@ pub fn split_rhat(chains: &[Vec<f64>]) -> f64 {
 /// Bulk ESS of `chains[c][n]` via `numenomics-diag`.
 pub fn bulk_ess(chains: &[Vec<f64>]) -> f64 {
     let refs: Vec<&[f64]> = chains.iter().map(Vec::as_slice).collect();
-    numenomics_diag::ess::bulk_tail_ess(&refs).ess_bulk
+    numenomics_diag::ess::bulk_ess(&refs)
 }
 
 /// Halton radical inverse in base 2 (van der Corput) of `i + 1` — deterministic jitter.

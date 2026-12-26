@@ -1,0 +1,1631 @@
+//! Warmup-only search for the basins that carry the posterior mass, and the rescue of chains
+//! that sit in one that does not.
+//!
+//! [`explore_basins`] runs a tournament. Short chains start from tempered, dispersed and
+//! scouted positions; those that explore the same basin form a group; each basin is
+//! weighed by [`basin_evidence`]; negligible ones drop out; and the others are explored
+//! further until their masses settle the matter. The production chains are then spread over
+//! the remaining basins in proportion to mass.
+//!
+//! [`rescue_plan`] applies the same test to the production chains between warmup stages.
+//!
+//! Where the density has a [`CoordinateSymmetry`], every basin has copies of equal mass, and
+//! explorers are moved into one of them before they are compared. Otherwise the tournament would
+//! weigh each copy as if it were a basin, and leave the chains in different ones.
+//!
+//! Neither can weigh a basin that no chain ever entered. [`BasinReport::undiscovered`]
+//! estimates how likely that is.
+//!
+//! [`basin_evidence`]: super::basin_evidence
+
+use numenomics_algo::nuts::{
+    LowRankDiagMetric, MetricAdaptation, NutsConfig, PooledChainState,
+    adjust_step_size_after_metric_update, chain_local_fisher_scales,
+    fit_fisher_diagonal_from_history, init_pooled_chain_with_metric, metric_scale_ratio,
+    rescue_plan_for_barrier, run_pooled_warmup_window_until,
+};
+use numenomics_core::oracle::NormalizationProvenance;
+use numenomics_core::rng::PhaseDomain;
+
+use super::adaptive_walnuts::{
+    CascadeTargetEval, clamp_relative_scales, fit_structured_metric, mix,
+};
+use super::basin_evidence::{
+    Chain, LogMass, align_chains, assign_chains, centre, draws_to_weigh, group_chains, keeps_basin,
+    log_mass, needs_draws, negligible, settled_from,
+};
+use super::coordinate_symmetry::CoordinateSymmetry;
+use super::scout::DiscoveredBasin;
+use super::warmup_split::WarmupWindow;
+use crate::cascade::plan::{BudgetedTarget, EvalBudget};
+use crate::par::{par_for_each_mut, par_map};
+use crate::sampling::{self, StreamTag};
+use crate::target::Target;
+
+/// Largest dimension for which basins are explored: weighing one takes about `d² / 10` draws.
+pub(super) const MAX_EXPLORED_DIM: usize = 80;
+
+/// Explorers that start tempered, to leave the traps closest to the origin.
+const N_TEMPERED: usize = 6;
+/// Explorers that start from tempered or from dispersed positions.
+const N_DISPERSED: usize = 12;
+/// Dispersed explorer indices run in the Stage-A progressive screen (including both broad probes
+/// `0` and `N_TEMPERED`, plus one tempered and one untempered local-scale probe) and the
+/// remaining indices launched on escalation.
+const STAGE_A_DISPERSED: [usize; 4] = [0, 3, 6, 7];
+const STAGE_B_DISPERSED: [usize; 8] = [1, 2, 4, 5, 8, 9, 10, 11];
+/// Explorers that start at a scouted basin.
+const MAX_SCOUTED: usize = 8;
+/// Transitions of the first round that find the typical set, settle under the local diagonal
+/// metric, screen, and follow.
+const APPROACH_STEPS: usize = 35;
+const SCREEN_APPROACH_STEPS: usize = 24;
+const SCREEN_SETTLE_STEPS: usize = 6;
+const SCREEN_FOLLOW_STEPS: usize = 24;
+const FIRST_ROUND_STEPS: usize = 90;
+/// Rounds that explore basins further, each doubling the number of draws.
+const MAX_FURTHER_ROUNDS: usize = 2;
+/// Explorers that share the work of exploring one basin further. Each is bounded on its own, so
+/// a few long chains tell more than many short ones.
+const EXPLORERS_PER_BASIN: usize = 2;
+/// Transitions after a change of metric that are not kept as draws.
+const SETTLE_STEPS: usize = 20;
+/// Transitions per window, no more than a chain's history holds.
+const WINDOW_STEPS: usize = 128;
+
+/// What the tournament found.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) struct BasinReport {
+    /// Explorers run.
+    pub(super) n_explorers: usize,
+    /// Distinct basins that they ended in.
+    pub(super) n_basins: usize,
+    /// Basins dropped because they hold a negligible share of the mass.
+    pub(super) n_negligible: usize,
+    /// The budget ended the search before the bounds settled which basins hold the mass. What is
+    /// reported here is what the last complete round showed.
+    pub(super) cut_short: bool,
+    /// Basins that a search cut short had not weighed, or not well enough. None of them was
+    /// dropped.
+    pub(super) n_undecided: usize,
+    /// Basins that remained, but in which no chain starts, for want of chains or of mass.
+    pub(super) n_without_chain: usize,
+    /// Latest estimate of the log-mass gap between the heaviest basin and the next.
+    pub(super) runner_up_gap: Option<f64>,
+    /// Estimated bound on the probability that one more dispersed start would end in a basin
+    /// not seen yet.
+    pub(super) undiscovered: f64,
+    /// Whether the tournament stopped early after Stage-A progressive screening confirmed a
+    /// single surviving basin.
+    pub(super) screened: bool,
+    /// What each round cost and showed, for the trace.
+    pub(super) rounds: Vec<Round>,
+}
+
+impl BasinReport {
+    /// Distinct basins that remain after dropping those proven negligible.
+    pub(super) fn n_surviving_basins(&self) -> usize {
+        self.n_basins.saturating_sub(self.n_negligible)
+    }
+}
+
+/// One round of the tournament.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Round {
+    /// Evaluations spent on moving the explorers.
+    pub(super) explore_evals: u64,
+    /// Evaluations spent on telling basins apart and weighing them.
+    pub(super) weigh_evals: u64,
+    /// Explorers and log mass of each basin.
+    pub(super) basins: Vec<(usize, Option<LogMass>)>,
+}
+
+impl Round {
+    fn new(basins: &[Basin], explore_evals: u64, weigh_evals: u64) -> Self {
+        Self {
+            explore_evals,
+            weigh_evals,
+            basins: basins.iter().map(|b| (b.members.len(), b.mass)).collect(),
+        }
+    }
+}
+
+impl BasinReport {
+    /// Count the basins, given how many dispersed starts ended in each. The first `n_negligible`
+    /// were dropped.
+    #[allow(clippy::cast_precision_loss)]
+    fn count(&mut self, starts_by_basin: &[usize], n_negligible: usize) {
+        self.n_negligible = n_negligible;
+        self.n_basins = starts_by_basin.len();
+        // For exchangeable starts, start `n + 1` reaches a new basin exactly if it ends up as the
+        // only one there. The chance of that is the expected number of such starts among `n + 1`,
+        // divided by `n + 1`, and one more start adds at most one to their number (Good-Turing).
+        let singletons = starts_by_basin.iter().filter(|n| **n == 1).count();
+        let n_starts: usize = starts_by_basin.iter().sum();
+        self.undiscovered = (singletons + 1) as f64 / (n_starts + 1) as f64;
+    }
+}
+
+impl std::fmt::Display for BasinReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.cut_short && self.n_basins == 0 {
+            return write!(
+                f,
+                "Basin search: the budget ended it before any basin was weighed ({} explorers); \
+                 the chains start in the basins of the scout",
+                self.n_explorers
+            );
+        }
+        write!(
+            f,
+            "Basin search: {} explorers ended in {} basin(s), {} of negligible mass",
+            self.n_explorers, self.n_basins, self.n_negligible
+        )?;
+        if let Some(gap) = self.runner_up_gap {
+            write!(f, ", next heaviest {gap:.1} nats below the heaviest")?;
+        }
+        if self.screened {
+            write!(f, " (1 basin confirmed by progressive screen)")?;
+        }
+        write!(
+            f,
+            "; a further start would find a new basin with probability at most about {:.2}",
+            self.undiscovered
+        )?;
+        if self.cut_short {
+            write!(
+                f,
+                "; the budget ended the search with {} basin(s) undecided, none of which was \
+                 dropped; no chain starts in {} of those that remain",
+                self.n_undecided, self.n_without_chain
+            )?;
+        }
+        Ok(())
+    }
+}
+
+/// Where the production chains start.
+#[derive(Clone, Debug)]
+pub(super) struct BasinStarts {
+    /// One position in the typical set per chain.
+    pub(super) positions: Vec<Vec<f64>>,
+    /// Metric fitted to the basin that most chains start in.
+    pub(super) metric: LowRankDiagMetric,
+    /// Median explorer step size rescaled to `metric`, if finite and positive.
+    pub(super) step_size: Option<f64>,
+}
+
+/// `beta * log p(x) - (1 - beta) * ||x||² / 8`.
+struct TemperedTarget<'a, T: Target + ?Sized> {
+    inner: &'a T,
+    beta: f64,
+}
+
+impl<T: Target + ?Sized> Target for TemperedTarget<'_, T> {
+    fn dim(&self) -> usize {
+        self.inner.dim()
+    }
+
+    fn log_density(&self, x: &[f64]) -> f64 {
+        let lp = self.inner.log_density(x);
+        if !lp.is_finite() {
+            return f64::NEG_INFINITY;
+        }
+        let reg: f64 = x.iter().map(|&v| v * v).sum::<f64>() * (0.125 * (1.0 - self.beta));
+        self.beta * lp - reg
+    }
+
+    fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
+        let lp = self.inner.log_density_grad(x, grad);
+        if !lp.is_finite() {
+            grad.fill(0.0);
+            return f64::NEG_INFINITY;
+        }
+        let k_reg = 0.25 * (1.0 - self.beta);
+        let mut norm_sq = 0.0_f64;
+        for (g, &xi) in grad.iter_mut().zip(x) {
+            *g = self.beta * (*g) - k_reg * xi;
+            norm_sq += xi * xi;
+        }
+        self.beta * lp - 0.5 * k_reg * norm_sq
+    }
+
+    fn normalization(&self) -> NormalizationProvenance {
+        NormalizationProvenance::Unknown
+    }
+}
+
+/// A short chain and its draws that count.
+struct Explorer {
+    lane: u64,
+    state: PooledChainState,
+    /// Diagonal and log determinant of the inverse mass that its step size belongs to.
+    inv_mass: Vec<f64>,
+    log_det_inv_mass: f64,
+    draws: Vec<Vec<f64>>,
+    grads: Vec<Vec<f64>>,
+    /// Log-density of each draw.
+    levels: Vec<f64>,
+    /// How often its older half was dropped.
+    cuts: u32,
+    /// Dispersed starts that ended where this one did, itself included.
+    starts: usize,
+}
+
+impl Explorer {
+    fn chain(&self) -> Chain<'_> {
+        Chain {
+            draws: &self.draws,
+            levels: &self.levels,
+            cuts: self.cuts,
+        }
+    }
+
+    fn forget_draws(&mut self) {
+        self.draws.clear();
+        self.grads.clear();
+        self.levels.clear();
+        self.cuts = 0;
+    }
+}
+
+/// The target under the warmup budget, with what every explorer shares.
+struct Tournament<'a, T: Target + Sync> {
+    target: &'a T,
+    seed: u64,
+    budget: &'a EvalBudget,
+    window: WarmupWindow,
+    parallel: bool,
+    nuts: NutsConfig,
+    symmetry: Option<&'a CoordinateSymmetry>,
+}
+
+impl<T: Target + Sync> Tournament<'_, T> {
+    fn guard(&self) -> BudgetedTarget<'_> {
+        BudgetedTarget::new(
+            &self.target,
+            self.budget,
+            self.window.stop,
+            u64::MAX,
+            self.window.deadline,
+        )
+    }
+
+    /// The search has spent its budget, so that the density reads as zero from here on.
+    fn spent(&self) -> bool {
+        self.window.over(self.budget)
+    }
+
+    fn map<R: Send>(&self, n: usize, f: impl Fn(usize) -> R + Sync + Send) -> Vec<R> {
+        if self.parallel {
+            par_map(n, f)
+        } else {
+            (0..n).map(f).collect()
+        }
+    }
+
+    /// Start explorer `idx`: tempered steps if asked, then `approach_steps` followed by
+    /// `settle_steps` settling transitions and `follow_steps` recorded transitions under the
+    /// explorer's local diagonal Fisher metric. `None` if the chain does not move.
+    #[allow(clippy::cast_possible_truncation, clippy::too_many_arguments)]
+    fn start(
+        &self,
+        idx: usize,
+        position: Vec<f64>,
+        tempered: bool,
+        init_metric: &LowRankDiagMetric,
+        broad_probe: bool,
+        approach_steps: usize,
+        settle_steps: usize,
+        follow_steps: usize,
+    ) -> Option<Explorer> {
+        const TEMPERED_STEPS: usize = 28;
+        const MIN_MOVES: usize = 4;
+        let d = self.target.dim();
+        let lane = idx as u64;
+        let guard = self.guard();
+        let unit = LowRankDiagMetric::diagonal(&vec![1.0; d]);
+        let tempered_metric = if broad_probe { &unit } else { init_metric };
+        let zero = vec![0.0; d];
+
+        let mut position = position;
+        if tempered {
+            let warm = TemperedTarget {
+                inner: &guard,
+                beta: 0.25,
+            };
+            let mut eval = CascadeTargetEval::new(&warm, None, &[]);
+            let seed = mix(self.seed, 555, lane);
+            if let Ok(mut st) = init_pooled_chain_with_metric(
+                &mut eval,
+                d,
+                idx as u32,
+                seed,
+                &self.nuts,
+                &[&position, &zero],
+                tempered_metric,
+            ) {
+                let _ = run_pooled_warmup_window_until(
+                    &mut st,
+                    &mut eval,
+                    tempered_metric,
+                    0,
+                    TEMPERED_STEPS,
+                    TEMPERED_STEPS,
+                    TEMPERED_STEPS,
+                    TEMPERED_STEPS,
+                    seed,
+                    &self.nuts,
+                    |_, _| {},
+                    || guard.exhausted(),
+                );
+                if st.theta.iter().all(|v| v.is_finite()) {
+                    position = st.theta;
+                }
+            }
+        }
+
+        let mut eval = CascadeTargetEval::new(&guard, None, &[]);
+        let state = init_pooled_chain_with_metric(
+            &mut eval,
+            d,
+            idx as u32,
+            mix(self.seed, 556, lane),
+            &self.nuts,
+            &[&position, &zero],
+            init_metric,
+        )
+        .ok()?;
+        let mut explorer = Explorer {
+            lane,
+            state,
+            inv_mass: init_metric.inv_mass_diag().to_vec(),
+            log_det_inv_mass: init_metric.log_det_inv_mass(),
+            draws: Vec::new(),
+            grads: Vec::new(),
+            levels: Vec::new(),
+            cuts: 0,
+            starts: usize::from(idx < N_DISPERSED),
+        };
+        let record_from = (approach_steps / 3).min(10);
+        let _ = run_pooled_warmup_window_until(
+            &mut explorer.state,
+            &mut eval,
+            init_metric,
+            0,
+            approach_steps,
+            record_from,
+            approach_steps,
+            approach_steps,
+            mix(self.seed, 557, lane),
+            &self.nuts,
+            |_, _| {},
+            || guard.exhausted(),
+        );
+        let scales = chain_local_fisher_scales(&explorer.state, d);
+        let next_metric = match scales {
+            Some(s) => LowRankDiagMetric::from_diag_scales(&s),
+            None => init_metric.clone(),
+        };
+        self.explore(
+            &mut explorer,
+            lane,
+            0,
+            next_metric,
+            settle_steps,
+            follow_steps,
+        );
+        (explorer.state.window_moves >= MIN_MOVES && explorer.draws.len() >= MIN_MOVES)
+            .then_some(explorer)
+    }
+
+    /// Extend a Stage-A explorer to the full first-round draw count under its already-adapted
+    /// diagonal Fisher metric when Stage A escalates to Stage B.
+    fn continue_first_round(&self, explorer: &mut Explorer, steps: usize) {
+        if steps == 0 {
+            return;
+        }
+        let guard = self.guard();
+        let mut eval = CascadeTargetEval::new(&guard, None, &[]);
+        let metric = LowRankDiagMetric::diagonal(&explorer.inv_mass);
+        explorer.state.reset_adapter_after_reparam();
+        let _ = run_pooled_warmup_window_until(
+            &mut explorer.state,
+            &mut eval,
+            &metric,
+            0,
+            steps,
+            0,
+            steps,
+            0,
+            mix(self.seed, 590, explorer.lane),
+            &self.nuts,
+            |_, _| {},
+            || guard.exhausted(),
+        );
+        let (draws, grads) = explorer.state.adapter_histories();
+        let lp_hist = explorer.state.adapter_lp_hist();
+        if lp_hist.len() == draws.len() {
+            explorer.levels.extend_from_slice(lp_hist);
+        } else {
+            let levels = draws.iter().map(|x| guard.log_density(x));
+            explorer.levels.extend(levels);
+        }
+        explorer.draws.extend_from_slice(draws);
+        explorer.grads.extend_from_slice(grads);
+    }
+
+    /// Add `steps` draws under `metric`, after `settle` steps that adapt the step size to it.
+    fn explore(
+        &self,
+        explorer: &mut Explorer,
+        lane: u64,
+        round: u64,
+        metric: LowRankDiagMetric,
+        settle: usize,
+        steps: usize,
+    ) {
+        let d = self.target.dim();
+        let guard = self.guard();
+        let mut eval = CascadeTargetEval::new(&guard, None, &[]);
+        let state = &mut explorer.state;
+        let seed = mix(self.seed, 558 + 2 * round, lane);
+        let ratio = metric_scale_ratio(explorer.log_det_inv_mass, metric.log_det_inv_mass(), d);
+        state.reset_adapter_after_reparam();
+        let _ = adjust_step_size_after_metric_update(
+            state,
+            &mut eval,
+            &metric,
+            ratio,
+            round > 0 || !(0.35..=3.0).contains(&ratio),
+            seed,
+            1 + round,
+            &self.nuts,
+        );
+        explorer.inv_mass = metric.inv_mass_diag().to_vec();
+        explorer.log_det_inv_mass = metric.log_det_inv_mass();
+        let mut from = 0;
+        while from < settle + steps {
+            let to = if from < settle {
+                settle
+            } else {
+                (from + WINDOW_STEPS).min(settle + steps)
+            };
+            // Only a window past the settling steps records its draws.
+            let record_from = if from < settle { to } else { from };
+            let _ = run_pooled_warmup_window_until(
+                state,
+                &mut eval,
+                &metric,
+                from,
+                to,
+                record_from,
+                to,
+                0,
+                mix(self.seed, 559 + 2 * round, lane),
+                &self.nuts,
+                |_, _| {},
+                || guard.exhausted(),
+            );
+            let (draws, grads) = state.adapter_histories();
+            let lp_hist = state.adapter_lp_hist();
+            // Symmetries keep them, so they are good for as long as the draws are.
+            if lp_hist.len() == draws.len() {
+                explorer.levels.extend_from_slice(lp_hist);
+            } else {
+                let levels = draws.iter().map(|x| guard.log_density(x));
+                explorer.levels.extend(levels);
+            }
+            explorer.draws.extend_from_slice(draws);
+            explorer.grads.extend_from_slice(grads);
+            if guard.exhausted() {
+                break;
+            }
+            // Keeps the move count of the last window for the caller.
+            if to < settle + steps {
+                state.reset_adapter_after_reparam();
+            }
+            from = to;
+        }
+    }
+
+    /// Drop the draws that an explorer made before it settled.
+    fn drop_burn_in(&self, explorers: &mut [Explorer]) {
+        for explorer in explorers {
+            let (from, cuts) = settled_from(&explorer.levels, self.target.dim());
+            explorer.draws.drain(..from);
+            explorer.grads.drain(..from);
+            explorer.levels.drain(..from);
+            explorer.cuts += cuts;
+        }
+    }
+
+    /// Move explorers of copies of one basin into the same copy.
+    fn align(&self, explorers: &mut [Explorer]) {
+        let Some(symmetry) = self.symmetry else {
+            return;
+        };
+        let guard = self.guard();
+        let chains: Vec<&[Vec<f64>]> = explorers.iter().map(|e| e.draws.as_slice()).collect();
+        let moves = align_chains(&chains, symmetry, |x| guard.log_density(x));
+        for (explorer, g) in explorers.iter_mut().zip(moves) {
+            let Some(g) = g else { continue };
+            explorer.state.map_coordinates(|x| g.apply(x));
+            for x in explorer.draws.iter_mut().chain(&mut explorer.grads) {
+                *x = g.apply(x);
+            }
+            explorer.inv_mass = g.permute(&explorer.inv_mass);
+        }
+    }
+
+    /// Group explorers by basin and weigh each one, with all its copies.
+    ///
+    /// `None` if the budget ran out before they were grouped: without a density, every explorer
+    /// seems to be in a basin of its own. If it runs out later, some basins have no mass.
+    fn weigh(&self, explorers: &[Explorer], round: u64) -> Option<Vec<Basin>> {
+        let guard = self.guard();
+        let chains: Vec<Chain<'_>> = explorers.iter().map(Explorer::chain).collect();
+        let groups = group_chains(&chains, |x| guard.log_density(x));
+        if guard.exhausted() {
+            return None;
+        }
+        let n = groups.iter().max().map_or(0, |g| g + 1);
+        let mut basins: Vec<Basin> = vec![Basin::default(); n];
+        for (explorer, g) in groups.into_iter().enumerate() {
+            basins[g].members.push(explorer);
+        }
+        if n > 1 {
+            let masses = self.map(n, |g| {
+                let guard = self.guard();
+                let members = basins[g].members.iter();
+                let chains: Vec<Chain<'_>> = members.map(|&i| explorers[i].chain()).collect();
+                let mut rng = sampling::stream(
+                    self.seed,
+                    PhaseDomain::Pilot,
+                    30_000 + g as u64,
+                    StreamTag::Proposal,
+                    round,
+                );
+                let mut mass = log_mass(&chains, n, |x| guard.log_density(x), &mut rng)?;
+                if let Some(symmetry) = self.symmetry {
+                    // How many copies there are is an estimate, that there are no more than
+                    // symmetries is not. The lower bound is one on the whole posterior, copies
+                    // included, and must not be raised (`drop_orbit`, `lower_shift_unsound`).
+                    let at = centre(chains[0].draws);
+                    mass.value +=
+                        symmetry.ln_copies(&at, |g| keeps_basin(g, &at, |x| guard.log_density(x)));
+                    mass.upper += symmetry.ln_order();
+                }
+                (!guard.exhausted()).then_some(mass)
+            });
+            for (basin, mass) in basins.iter_mut().zip(masses) {
+                basin.mass = mass;
+            }
+        }
+        Some(basins)
+    }
+}
+
+/// Explorers that ended in the same basin, by index, and its mass once weighed.
+#[derive(Clone, Debug, Default)]
+struct Basin {
+    members: Vec<usize>,
+    mass: Option<LogMass>,
+}
+
+impl Basin {
+    /// Metric fitted to the pooled draws of its explorers.
+    fn fit_metric(&self, explorers: &[Explorer]) -> LowRankDiagMetric {
+        let pooled = |of: fn(&Explorer) -> &[Vec<f64>]| -> Vec<Vec<f64>> {
+            self.members
+                .iter()
+                .flat_map(|&i| of(&explorers[i]).iter().cloned())
+                .collect()
+        };
+        let (draws, grads) = (pooled(|e| &e.draws), pooled(|e| &e.grads));
+        let incumbent = &explorers[self.members[0]].inv_mass;
+        let diag = fit_fisher_diagonal_from_history(&draws, &grads, incumbent);
+        fit_structured_metric(
+            &draws,
+            &grads,
+            &diag,
+            true,
+            MAX_EXPLORED_DIM,
+            None,
+            None,
+            None,
+        )
+    }
+}
+
+/// Find where the mass is, starting from `scouted` basins and dispersed positions.
+///
+/// When Phase-0 scout found fewer than two converged surviving modes (`n_converged_unpruned < 2`),
+/// runs a Stage-A progressive screen first (`STAGE_A_DISPERSED` plus all scouted starts,
+/// including converged pruned traps). If Stage A confirms at most one surviving basin with at
+/// least two moving dispersed starts, stops early and reports the exact Good-Turing bound for
+/// the explorers that actually ran. Otherwise escalates unconditionally to the full
+/// `N_DISPERSED + scouted.len()` explorer fleet.
+///
+/// Returns no starts if no explorer moved or no basin could be weighed.
+/// If `window` ends the search, the last complete round stands. A basin is dropped on the evidence
+/// of [`negligible`] and for no other reason: the round that was cut short drops none, and those
+/// without a mass share the chains with the others.
+#[allow(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    clippy::cast_precision_loss
+)]
+pub(super) fn explore_basins<T: Target + Sync>(
+    target: &T,
+    seed: u64,
+    scouted: &[&DiscoveredBasin],
+    n_converged_unpruned: usize,
+    n_chains: usize,
+    budget: &EvalBudget,
+    window: WarmupWindow,
+    parallel: bool,
+    symmetry: Option<&CoordinateSymmetry>,
+) -> (Option<BasinStarts>, BasinReport) {
+    let d = target.dim();
+    let run = Tournament {
+        target,
+        seed,
+        budget,
+        window,
+        parallel,
+        nuts: NutsConfig {
+            target_accept: 0.80,
+            max_tree_depth: 5,
+            adapt_mass_matrix: true,
+            metric_adaptation: MetricAdaptation::FisherGeometricMean,
+            enable_walnuts_microstep: false,
+            walnuts_always_in_production: false,
+            ..NutsConfig::default()
+        },
+        symmetry,
+    };
+    let scouted = &scouted[..scouted.len().min(MAX_SCOUTED)];
+    let base_scales = scouted
+        .first()
+        .map(|b| clamp_relative_scales(&b.diag_scale));
+    let base_metric = base_scales.as_deref().map_or_else(
+        || LowRankDiagMetric::diagonal(&vec![1.0; d]),
+        LowRankDiagMetric::from_diag_scales,
+    );
+    let full_follow = FIRST_ROUND_STEPS - APPROACH_STEPS;
+    let launch_one = |idx: usize,
+                      approach_steps: usize,
+                      settle_steps: usize,
+                      follow_steps: usize|
+     -> Option<Explorer> {
+        let mut rng = sampling::stream(
+            seed,
+            PhaseDomain::Pilot,
+            10_000 + idx as u64,
+            StreamTag::Island,
+            0,
+        );
+        // Keep 2 broad origin/wide probes (one tempered, one untempered) so genuinely
+        // far-away modes remain discoverable even when scouted[0] has narrow scales.
+        let broad_probe = idx == 0 || idx == N_TEMPERED;
+        if idx < N_DISPERSED {
+            let spread = match (idx < N_TEMPERED, idx % 2) {
+                (true, _) if idx < N_TEMPERED / 2 => 1.0,
+                (true, _) => 1.6,
+                (false, 0) => 0.65,
+                (false, _) => 1.40,
+            };
+            let position = if broad_probe {
+                (0..d).map(|_| spread * rng.normal_f64()).collect()
+            } else if let (Some(b0), Some(scales)) = (scouted.first(), base_scales.as_deref()) {
+                (0..d)
+                    .map(|j| b0.mode[j] + spread * scales[j] * rng.normal_f64())
+                    .collect()
+            } else {
+                (0..d).map(|_| spread * rng.normal_f64()).collect()
+            };
+            run.start(
+                idx,
+                position,
+                idx < N_TEMPERED,
+                &base_metric,
+                broad_probe,
+                approach_steps,
+                settle_steps,
+                follow_steps,
+            )
+        } else {
+            let b = scouted[idx - N_DISPERSED];
+            let clamped = clamp_relative_scales(&b.diag_scale);
+            let local_metric = LowRankDiagMetric::from_diag_scales(&clamped);
+            let position = (0..d)
+                .map(|j| b.mode[j] + 0.5 * clamped[j] * rng.normal_f64())
+                .collect();
+            run.start(
+                idx,
+                position,
+                false,
+                &local_metric,
+                false,
+                approach_steps,
+                settle_steps,
+                follow_steps,
+            )
+        }
+    };
+    let starts_in = |explorers: &[Explorer], b: &Basin| -> usize {
+        b.members.iter().map(|&i| explorers[i].starts).sum()
+    };
+    let limited = window.stop != u64::MAX || window.deadline.is_some();
+
+    let before = budget.used();
+    let use_screen = n_converged_unpruned < 2;
+    let mut report = BasinReport::default();
+    let (mut explorers, mut basins) = if use_screen {
+        let stage_a_indices: Vec<usize> = STAGE_A_DISPERSED
+            .iter()
+            .copied()
+            .chain(N_DISPERSED..N_DISPERSED + scouted.len())
+            .collect();
+        report.n_explorers = stage_a_indices.len();
+        let started = run.map(stage_a_indices.len(), |i| {
+            let idx = stage_a_indices[i];
+            let approach = if idx < N_DISPERSED {
+                APPROACH_STEPS
+            } else {
+                SCREEN_APPROACH_STEPS
+            };
+            launch_one(idx, approach, SCREEN_SETTLE_STEPS, SCREEN_FOLLOW_STEPS)
+        });
+        let mut explorers: Vec<Explorer> = started.into_iter().flatten().collect();
+        if explorers.is_empty() {
+            report.cut_short = run.spent();
+            return (None, report);
+        }
+        let explored_a = budget.used();
+        run.align(&mut explorers);
+        let Some(screen_basins) = run.weigh(&explorers, 0) else {
+            report.cut_short = true;
+            return (None, report);
+        };
+        let weigh_a = budget.used().saturating_sub(explored_a);
+
+        let screen_masses: Vec<Option<LogMass>> = screen_basins.iter().map(|b| b.mass).collect();
+        let screen_out = negligible(&screen_masses);
+        let screen_dropped: Vec<usize> = screen_basins
+            .iter()
+            .zip(&screen_out)
+            .filter(|(_, out)| **out)
+            .map(|(b, _)| starts_in(&explorers, b))
+            .collect();
+        let screen_surviving: Vec<Basin> = screen_basins
+            .iter()
+            .cloned()
+            .zip(&screen_out)
+            .filter_map(|(b, out)| (!out).then_some(b))
+            .collect();
+        let n_dispersed_moved: usize = explorers.iter().map(|e| e.starts).sum();
+
+        if screen_surviving.len() <= 1 && n_dispersed_moved >= 2 && !run.spent() {
+            report
+                .rounds
+                .push(Round::new(&screen_basins, explored_a - before, weigh_a));
+            report.runner_up_gap = gap_to_runner_up(&screen_masses);
+            report.screened = true;
+            let mut starts_by_basin = screen_dropped.clone();
+            starts_by_basin.extend(screen_surviving.iter().map(|b| starts_in(&explorers, b)));
+            report.count(&starts_by_basin, screen_dropped.len());
+            let (found, empty) = starts(&run, &explorers, &screen_surviving, n_chains, false);
+            report.n_without_chain = empty;
+            return (found, report);
+        }
+
+        if run.spent() {
+            report
+                .rounds
+                .push(Round::new(&screen_basins, explored_a - before, weigh_a));
+            (explorers, screen_basins)
+        } else {
+            // Escalate unconditionally to the full explorer fleet: top up Stage-A explorers to
+            // `FIRST_ROUND_STEPS` and launch the remaining dispersed starts.
+            let extra_steps = full_follow.saturating_sub(SCREEN_FOLLOW_STEPS);
+            if parallel {
+                par_for_each_mut(&mut explorers, |_, e| {
+                    run.continue_first_round(e, extra_steps);
+                });
+            } else {
+                for e in &mut explorers {
+                    run.continue_first_round(e, extra_steps);
+                }
+            }
+            let stage_b = run.map(STAGE_B_DISPERSED.len(), |i| {
+                launch_one(STAGE_B_DISPERSED[i], APPROACH_STEPS, 0, full_follow)
+            });
+            explorers.extend(stage_b.into_iter().flatten());
+            report.n_explorers = N_DISPERSED + scouted.len();
+            let explored_b = budget.used();
+            run.align(&mut explorers);
+            let Some(basins) = run.weigh(&explorers, 0) else {
+                report.cut_short = true;
+                return (None, report);
+            };
+            let weigh_b = budget.used().saturating_sub(explored_b);
+            report.rounds.push(Round::new(
+                &basins,
+                explored_b.saturating_sub(before).saturating_sub(weigh_a),
+                weigh_a + weigh_b,
+            ));
+            (explorers, basins)
+        }
+    } else {
+        let n_explorers = N_DISPERSED + scouted.len();
+        report.n_explorers = n_explorers;
+        let started = run.map(n_explorers, |idx| {
+            launch_one(idx, APPROACH_STEPS, 0, full_follow)
+        });
+        let mut explorers: Vec<Explorer> = started.into_iter().flatten().collect();
+        if explorers.is_empty() {
+            report.cut_short = run.spent();
+            return (None, report);
+        }
+        let explored = budget.used();
+        run.align(&mut explorers);
+        let Some(basins) = run.weigh(&explorers, 0) else {
+            report.cut_short = true;
+            return (None, report);
+        };
+        report.rounds.push(Round::new(
+            &basins,
+            explored - before,
+            budget.used() - explored,
+        ));
+        (explorers, basins)
+    };
+    // Dispersed starts that ended in each basin that was dropped.
+    let mut dropped: Vec<usize> = Vec::new();
+    let mut last_complete: Option<BasinStarts> = None;
+
+    for round in 1..=MAX_FURTHER_ROUNDS + 1 {
+        let masses: Vec<Option<LogMass>> = basins.iter().map(|b| b.mass).collect();
+        let out = negligible(&masses);
+        dropped.extend(
+            basins
+                .iter()
+                .zip(&out)
+                .filter(|(_, out)| **out)
+                .map(|(b, _)| starts_in(&explorers, b)),
+        );
+        report.runner_up_gap = gap_to_runner_up(&masses).or(report.runner_up_gap);
+        basins = basins
+            .into_iter()
+            .zip(out)
+            .filter_map(|(b, out)| (!out).then_some(b))
+            .collect();
+        let masses: Vec<Option<LogMass>> = basins.iter().map(|b| b.mass).collect();
+        let needs = needs_draws(&masses);
+        let spent = run.spent();
+        if !needs.contains(&true) || (round > MAX_FURTHER_ROUNDS && !spent) {
+            break;
+        }
+        // Another round spends the explorers, so what stands if it is cut short comes first.
+        if limited {
+            report.n_undecided = needs.iter().filter(|n| **n).count();
+            let found: Vec<usize> = (dropped.iter().copied())
+                .chain(basins.iter().map(|b| starts_in(&explorers, b)))
+                .collect();
+            report.count(&found, dropped.len());
+            (last_complete, report.n_without_chain) =
+                starts(&run, &explorers, &basins, n_chains, true);
+        }
+        if spent {
+            report.cut_short = true;
+            return (last_complete, report);
+        }
+
+        let before = budget.used();
+        let (mut jobs, mut rest): (Vec<(Explorer, LowRankDiagMetric, usize)>, Vec<Explorer>) =
+            (Vec::new(), Vec::new());
+        let metrics: Vec<Option<LowRankDiagMetric>> = run.map(basins.len(), |g| {
+            needs[g].then(|| basins[g].fit_metric(&explorers))
+        });
+        let mut pool: Vec<Option<Explorer>> = explorers.into_iter().map(Some).collect();
+        for (basin, metric) in basins.iter().zip(metrics) {
+            let mut members: Vec<Explorer> = basin
+                .members
+                .iter()
+                .filter_map(|&i| pool[i].take())
+                .collect();
+            let Some(metric) = metric else {
+                rest.append(&mut members);
+                continue;
+            };
+            for spare in members.split_off(members.len().min(EXPLORERS_PER_BASIN)) {
+                members[0].starts += spare.starts;
+            }
+            if round == 1 {
+                // Those of the first round may still be on their way into the typical set.
+                for e in &mut members {
+                    e.forget_draws();
+                }
+            }
+            let wanted = draws_to_weigh(d, members.len()) << (round - 1);
+            let have: usize = members.iter().map(|e| e.draws.len()).sum();
+            let steps = wanted
+                .saturating_sub(have)
+                .max(wanted / 4)
+                .div_ceil(members.len());
+            jobs.extend(members.into_iter().map(|e| (e, metric.clone(), steps)));
+        }
+        let extend = |lane: usize, job: &mut (Explorer, LowRankDiagMetric, usize)| {
+            let (explorer, metric, steps) = job;
+            run.explore(
+                explorer,
+                lane as u64,
+                round as u64,
+                metric.clone(),
+                SETTLE_STEPS,
+                *steps,
+            );
+        };
+        if parallel {
+            par_for_each_mut(&mut jobs, extend);
+        } else {
+            for (lane, job) in jobs.iter_mut().enumerate() {
+                extend(lane, job);
+            }
+        }
+        if run.spent() {
+            report.cut_short = true;
+            return (last_complete, report);
+        }
+        explorers = jobs.into_iter().map(|(e, _, _)| e).chain(rest).collect();
+        explorers.retain(|e| !e.draws.is_empty());
+        if explorers.is_empty() {
+            return (None, report);
+        }
+        let explored = budget.used();
+        run.drop_burn_in(&mut explorers);
+        run.align(&mut explorers);
+        let Some(weighed) = run.weigh(&explorers, round as u64) else {
+            report.cut_short = true;
+            return (last_complete, report);
+        };
+        basins = weighed;
+        report.rounds.push(Round::new(
+            &basins,
+            explored - before,
+            budget.used() - explored,
+        ));
+    }
+
+    let mut found = dropped.clone();
+    found.extend(basins.iter().map(|b| starts_in(&explorers, b)));
+    report.count(&found, dropped.len());
+    report.n_undecided = 0;
+    let starts;
+    (starts, report.n_without_chain) = self::starts(&run, &explorers, &basins, n_chains, false);
+    (starts, report)
+}
+
+/// Spread `n_chains` chains over `basins` in proportion to mass, each at the latest draw of
+/// another explorer as far as they go, and at an earlier one after that. Also returns the number of
+/// basins in which no chain starts.
+///
+/// If the search was `cut_short` before all basins were weighed, there are no proportions, and the
+/// chains take turns.
+fn starts<T: Target + Sync>(
+    run: &Tournament<'_, T>,
+    explorers: &[Explorer],
+    basins: &[Basin],
+    n_chains: usize,
+    cut_short: bool,
+) -> (Option<BasinStarts>, usize) {
+    let assigned = if basins.len() == 1 {
+        vec![0; n_chains]
+    } else if cut_short && basins.iter().any(|b| b.mass.is_none()) {
+        // The basins that most explorers ended in come first, if there are too few chains.
+        let mut order: Vec<usize> = (0..basins.len()).collect();
+        order.sort_by_key(|&g| std::cmp::Reverse(basins[g].members.len()));
+        order.into_iter().cycle().take(n_chains).collect()
+    } else {
+        let masses: Vec<Option<LogMass>> = basins.iter().map(|b| b.mass).collect();
+        let mut rng = sampling::stream(run.seed, PhaseDomain::Pilot, 0, StreamTag::Resample, 0);
+        assign_chains(&masses, n_chains, rng.uniform_f64())
+    };
+    let mut in_basin = vec![0_usize; basins.len()];
+    let positions: Vec<Vec<f64>> = assigned
+        .iter()
+        .map(|&g| {
+            let members = &basins[g].members;
+            let nth = in_basin[g];
+            in_basin[g] += 1;
+            let draws = &explorers[members[nth % members.len()]].draws;
+            let back = (nth / members.len()) * (draws.len() / 4).max(1);
+            draws[(draws.len() - 1).saturating_sub(back)].clone()
+        })
+        .collect();
+    let empty = in_basin.iter().filter(|n| **n == 0).count();
+    let busiest = in_basin.iter().enumerate().max_by_key(|(_, n)| **n);
+    let starts = busiest
+        .filter(|_| positions.len() == n_chains)
+        .map(|(g, _)| {
+            let metric = basins[g].fit_metric(explorers);
+            let d = metric.dim();
+            let mut eps_vals: Vec<f64> = basins[g]
+                .members
+                .iter()
+                .filter_map(|&i| {
+                    let e = &explorers[i];
+                    let base_eps = e.state.final_step_size();
+                    let ratio =
+                        metric_scale_ratio(e.log_det_inv_mass, metric.log_det_inv_mass(), d);
+                    let scaled = base_eps * ratio;
+                    (scaled.is_finite() && scaled > 0.0).then_some(scaled)
+                })
+                .collect();
+            eps_vals.sort_by(f64::total_cmp);
+            let step_size = if eps_vals.is_empty() {
+                None
+            } else {
+                Some(f64::midpoint(
+                    eps_vals[(eps_vals.len() - 1) / 2],
+                    eps_vals[eps_vals.len() / 2],
+                ))
+            };
+            BasinStarts {
+                positions,
+                metric,
+                step_size,
+            }
+        });
+    (starts, empty)
+}
+
+/// Difference between the two largest log masses.
+fn gap_to_runner_up(masses: &[Option<LogMass>]) -> Option<f64> {
+    let mut values: Vec<f64> = masses.iter().flatten().map(|m| m.value).collect();
+    values.sort_by(|a, b| b.total_cmp(a));
+    Some(values.first()? - values.get(1)?)
+}
+
+/// Chains to move at a warmup barrier, each with its donor and new position: those that
+/// stalled, and those in a basin that holds a negligible share of the mass that the others
+/// found. `log_density` is that of the coordinates in which the chains currently move, and
+/// `ln_copies` bounds the number of copies of a basin.
+pub(super) fn rescue_plan(
+    states: &[PooledChainState],
+    metric: &LowRankDiagMetric,
+    seed: u64,
+    barrier: u64,
+    ln_copies: f64,
+    mut log_density: impl FnMut(&[f64]) -> f64,
+    exhausted: impl Fn() -> bool,
+) -> Vec<Option<(usize, Vec<f64>)>> {
+    let mut plan = rescue_plan_for_barrier(states, metric, seed, barrier);
+    let moving: Vec<usize> = (0..states.len())
+        .filter(|&i| plan[i].is_none() && !states[i].adapter_histories().0.is_empty())
+        .collect();
+    let draws = |i: usize| states[i].adapter_histories().0;
+    let levels: Vec<Vec<f64>> = (states.iter())
+        .enumerate()
+        .map(|(i, st)| match plan[i] {
+            None => {
+                let lp_hist = st.adapter_lp_hist();
+                let d_hist = draws(i);
+                if lp_hist.len() == d_hist.len() {
+                    lp_hist.to_vec()
+                } else {
+                    d_hist.iter().map(|x| log_density(x)).collect()
+                }
+            }
+            Some(_) => Vec::new(),
+        })
+        .collect();
+    let chain = |i: usize| Chain {
+        draws: draws(i),
+        levels: &levels[i],
+        cuts: 0,
+    };
+    let chains: Vec<Chain<'_>> = moving.iter().map(|&i| chain(i)).collect();
+    let groups = group_chains(&chains, &mut log_density);
+    let n = groups.iter().max().map_or(0, |g| g + 1);
+    if n < 2 {
+        return plan;
+    }
+    let members = |g: usize| -> Vec<usize> {
+        moving
+            .iter()
+            .zip(&groups)
+            .filter_map(|(&i, &h)| (h == g).then_some(i))
+            .collect()
+    };
+    let masses: Vec<Option<LogMass>> = (0..n)
+        .map(|g| {
+            let chains: Vec<Chain<'_>> = members(g).into_iter().map(chain).collect();
+            let mut rng = sampling::stream(
+                seed,
+                PhaseDomain::Pilot,
+                40_000 + g as u64,
+                StreamTag::Proposal,
+                barrier,
+            );
+            let mut mass = log_mass(&chains, n, &mut log_density, &mut rng)?;
+            mass.upper += ln_copies;
+            (!exhausted()).then_some(mass)
+        })
+        .collect();
+    let out = negligible(&masses);
+    let donors: Vec<usize> = (0..n)
+        .filter(|&g| !out[g] && masses[g].is_some())
+        .flat_map(members)
+        .collect();
+    let d = metric.dim();
+    let (mut z, mut jitter) = (vec![0.0_f64; d], vec![0.0_f64; d]);
+    for idx in (0..n).filter(|&g| out[g]).flat_map(members) {
+        let Some(&donor) = donors.get(idx % donors.len().max(1)) else {
+            break;
+        };
+        let mut rng = sampling::stream(
+            seed,
+            PhaseDomain::Pilot,
+            50_000 + idx as u64,
+            StreamTag::Proposal,
+            barrier,
+        );
+        rng.fill_normal_f64(&mut z);
+        metric.apply_whiten_forward(&z, &mut jitter);
+        let position = states[donor]
+            .theta
+            .iter()
+            .zip(&jitter)
+            .map(|(t, j)| t + 0.12 * j)
+            .collect();
+        plan[idx] = Some((donor, position));
+    }
+    plan
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::adaptive_walnuts::run_adaptive_walnuts_with_counter;
+    use super::super::{CascadeConfig, CascadeDiagnostics};
+    use super::*;
+    use crate::cascade::plan::Stopwatch;
+    use crate::linalg;
+
+    /// A round unit Gaussian, and a ridge `N(0, I + c 1 1ᵀ)` that is `gap` nats lighter. The
+    /// score by median log-density and coordinate scales overrates the ridge
+    /// (`scoreBias_ridge` in `BasinEvidence.lean`), and dispersed starts end up on it.
+    struct RidgeTrap {
+        d: usize,
+        c: f64,
+        gap: f64,
+        distance: f64,
+    }
+
+    impl RidgeTrap {
+        /// Offset of coordinate `j` from the ridge to the round basin, across the ridge.
+        #[allow(clippy::cast_precision_loss)]
+        fn offset(&self, j: usize) -> f64 {
+            let step = self.distance / (self.d as f64).sqrt();
+            if j.is_multiple_of(2) { step } else { -step }
+        }
+
+        #[allow(clippy::cast_precision_loss)]
+        fn ridge_log_det(&self) -> f64 {
+            (1.0 + self.d as f64 * self.c).ln()
+        }
+
+        /// How much the score adds to the log mass of the ridge.
+        #[allow(clippy::cast_precision_loss)]
+        fn score_bias(&self) -> f64 {
+            let (d, c) = (self.d as f64, self.c);
+            let precision = 1.0 - c / (1.0 + d * c);
+            0.25 * d * ((1.0 + c).ln() - precision.ln()) - 0.5 * self.ridge_log_det()
+        }
+
+        fn in_round_basin(&self, x: &[f64]) -> bool {
+            let along: f64 = (0..self.d).map(|j| x[j] * self.offset(j)).sum();
+            along > 0.5 * self.distance * self.distance
+        }
+
+        fn scouted(&self) -> [DiscoveredBasin; 2] {
+            let basin = |mode: Vec<f64>, scale: f64| DiscoveredBasin {
+                mode_lp: self.log_density(&mode),
+                mode,
+                diag_scale: vec![scale; self.d],
+                elbo: 0.0,
+                weight: 0.5,
+                hit_count: 1,
+                converged: true,
+                local_chol: None,
+            };
+            [
+                basin(vec![0.0; self.d], 1.0),
+                basin((0..self.d).map(|j| self.offset(j)).collect(), 1.0),
+            ]
+        }
+    }
+
+    impl Target for RidgeTrap {
+        fn dim(&self) -> usize {
+            self.d
+        }
+
+        fn log_density(&self, x: &[f64]) -> f64 {
+            let mut grad = vec![0.0; self.d];
+            self.log_density_grad(x, &mut grad)
+        }
+
+        #[allow(clippy::cast_precision_loss)]
+        fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
+            let shrink = self.c / (1.0 + self.d as f64 * self.c) * x.iter().sum::<f64>();
+            let round: f64 = (0..self.d)
+                .map(|j| -0.5 * (x[j] - self.offset(j)).powi(2))
+                .sum();
+            let ridge = -0.5 * (linalg::dot(x, x) - shrink * x.iter().sum::<f64>())
+                - 0.5 * self.ridge_log_det()
+                - self.gap;
+            let top = round.max(ridge);
+            let lp = top + ((round - top).exp() + (ridge - top).exp()).ln();
+            let share = (round - lp).exp();
+            for (j, g) in grad.iter_mut().enumerate() {
+                *g = -share * (x[j] - self.offset(j)) - (1.0 - share) * (x[j] - shrink);
+            }
+            lp
+        }
+
+        fn normalization(&self) -> NormalizationProvenance {
+            NormalizationProvenance::Unknown
+        }
+    }
+
+    fn explore(target: &RidgeTrap, seed: u64) -> (Option<BasinStarts>, BasinReport) {
+        let scouted = target.scouted();
+        explore_basins(
+            target,
+            seed,
+            &scouted.iter().collect::<Vec<_>>(),
+            scouted.len(),
+            4,
+            &EvalBudget::new(u64::MAX),
+            WarmupWindow {
+                stop: u64::MAX,
+                deadline: None,
+            },
+            true,
+            None,
+        )
+    }
+
+    /// Two basins of equal mass: whenever the budget ends the search, both keep chains, or the
+    /// search says that it knows nothing.
+    #[test]
+    fn a_search_cut_short_drops_no_basin() {
+        let target = RidgeTrap {
+            d: 8,
+            c: 4.0,
+            gap: 0.0,
+            distance: 14.0,
+        };
+        let scouted = target.scouted();
+        let search = |stop: u64| {
+            let budget = EvalBudget::new(u64::MAX);
+            let window = WarmupWindow {
+                stop,
+                deadline: None,
+            };
+            let scouted: Vec<_> = scouted.iter().collect();
+            let found = explore_basins(
+                &target,
+                3,
+                &scouted,
+                scouted.len(),
+                4,
+                &budget,
+                window,
+                false,
+                None,
+            );
+            (found, budget.used())
+        };
+        let ((whole, report), cost) = search(u64::MAX);
+        assert!(whole.is_some() && !report.cut_short, "{report}");
+        let (mut unweighed, mut partly) = (0, 0);
+        for part in 1..48 {
+            let ((starts, report), used) = search(cost * part / 48);
+            assert!(used <= cost * part / 48);
+            assert!(report.cut_short, "{part}: {report}");
+            assert!(report.to_string().contains("the budget ended"), "{report}");
+            assert_eq!(report.n_negligible, 0, "{part}: {report}");
+            let Some(starts) = starts else {
+                assert_eq!(report.n_basins, 0, "{part}: {report}");
+                unweighed += 1;
+                continue;
+            };
+            partly += 1;
+            let round = (starts.positions.iter())
+                .filter(|x| target.in_round_basin(x))
+                .count();
+            assert!((1..4).contains(&round), "{part}: {round} {report}");
+        }
+        assert!(unweighed > 0 && partly > 0, "{unweighed} {partly}");
+    }
+
+    /// A search that uses up the warmup leaves the kernel enough to adapt, and the run says so.
+    #[test]
+    fn the_kernel_warms_up_after_a_search_cut_short() {
+        let target = RidgeTrap {
+            d: 8,
+            c: 4.0,
+            gap: 0.0,
+            distance: 3.0,
+        };
+        let cfg = CascadeConfig {
+            max_evals: 0,
+            n_chains: 4,
+            draws_per_chain: 200,
+            seed: 5,
+            parallel_chains: false,
+            ..CascadeConfig::default()
+        };
+        for warm_stop in [300, 3_000, 30_000] {
+            let out = run_adaptive_walnuts_with_counter(
+                &target,
+                &cfg,
+                &target.scouted(),
+                &EvalBudget::new(1_000_000),
+                None,
+                Stopwatch::start(),
+                None,
+                None,
+                warm_stop,
+                CascadeDiagnostics::default(),
+            );
+            let diag = &out.diagnostics;
+            assert_eq!(out.abstain_reason, None, "{warm_stop}");
+            assert_eq!(diag.draws_per_chain, 200, "{warm_stop}");
+            assert!(diag.step_size > 0.05, "{warm_stop}: {}", diag.step_size);
+        }
+    }
+
+    /// The score puts the ridge 25 nats ahead although it is 30 nats lighter.
+    #[test]
+    fn starts_every_chain_in_the_heavy_basin_where_the_score_errs() {
+        let target = RidgeTrap {
+            d: 40,
+            c: 400.0,
+            gap: 30.0,
+            distance: 14.0,
+        };
+        assert!(target.score_bias() - target.gap > 20.0);
+        for seed in 0..3 {
+            let (starts, report) = explore(&target, seed);
+            let starts = starts.expect("starts");
+            assert!(report.n_negligible >= 1, "seed {seed}: {report}");
+            assert_eq!(starts.positions.len(), 4);
+            for x in &starts.positions {
+                assert!(target.in_round_basin(x), "seed {seed}: {report}");
+            }
+        }
+    }
+
+    /// Two basins of equal mass both keep their chains, whatever the score says.
+    #[test]
+    fn keeps_basins_of_equal_mass() {
+        let target = RidgeTrap {
+            d: 20,
+            c: 100.0,
+            gap: 0.0,
+            distance: 14.0,
+        };
+        assert!(target.score_bias() > 15.0);
+        for seed in 0..3 {
+            let (starts, report) = explore(&target, seed);
+            let positions = starts.expect("starts").positions;
+            let round = positions
+                .iter()
+                .filter(|x| target.in_round_basin(x))
+                .count();
+            assert_eq!(report.n_negligible, 0, "seed {seed}: {report}");
+            assert!((1..=3).contains(&round), "seed {seed}: {round} of 4");
+        }
+    }
+
+    /// Chains that moved for `steps` transitions from the given positions.
+    fn chains(target: &RidgeTrap, from: &[Vec<f64>], steps: usize) -> Vec<PooledChainState> {
+        let nuts = NutsConfig::default();
+        let unit = LowRankDiagMetric::diagonal(&vec![1.0; target.d]);
+        from.iter()
+            .enumerate()
+            .map(|(i, x)| {
+                let mut eval = CascadeTargetEval::new(target, None, &[]);
+                let lane = u32::try_from(i).expect("few chains");
+                let mut state =
+                    init_pooled_chain_with_metric(&mut eval, target.d, lane, 9, &nuts, &[x], &unit)
+                        .expect("start");
+                run_pooled_warmup_window_until(
+                    &mut state,
+                    &mut eval,
+                    &unit,
+                    0,
+                    steps,
+                    20,
+                    steps,
+                    20,
+                    9,
+                    &nuts,
+                    |_, _| {},
+                    || false,
+                )
+                .expect("window");
+                state
+            })
+            .collect()
+    }
+
+    #[test]
+    fn moves_chains_out_of_a_basin_only_if_it_is_negligible() {
+        for (gap, moved) in [(60.0, true), (0.0, false)] {
+            let target = RidgeTrap {
+                d: 4,
+                c: 20.0,
+                gap,
+                distance: 16.0,
+            };
+            let [ridge, round] = target.scouted().map(|b| b.mode);
+            let states = chains(&target, &[round.clone(), ridge, round], 200);
+            assert!(!target.in_round_basin(&states[1].theta));
+            let unit = LowRankDiagMetric::diagonal(&[1.0; 4]);
+            let plan = rescue_plan(
+                &states,
+                &unit,
+                1,
+                1,
+                0.0,
+                |x| target.log_density(x),
+                || false,
+            );
+            assert!(plan[0].is_none() && plan[2].is_none());
+            assert_eq!(plan[1].is_some(), moved, "gap {gap}");
+            // Without a budget to weigh basins, the density reads as zero and proves nothing.
+            let spent = rescue_plan(
+                &states,
+                &unit,
+                1,
+                1,
+                0.0,
+                |x| target.log_density(x),
+                || true,
+            );
+            assert!(spent.iter().all(Option::is_none));
+            if let Some((donor, x)) = &plan[1] {
+                assert_ne!(*donor, 1);
+                assert!(target.in_round_basin(x));
+            }
+        }
+    }
+
+    /// When scout keeps one basin and prunes a spurious deep trap, the Stage-A progressive screen
+    /// stops early with an honest Good-Turing bound and seeds warm starts + step size.
+    #[test]
+    fn progressive_screen_stops_early_with_honest_bound_on_unimodal_trap() {
+        let target = RidgeTrap {
+            d: 6,
+            c: 1.0,
+            gap: 40.0,
+            distance: 12.0,
+        };
+        let [trap, heavy] = target.scouted();
+        let (starts, report) = explore_basins(
+            &target,
+            7,
+            &[&heavy, &trap],
+            1,
+            4,
+            &EvalBudget::new(u64::MAX),
+            WarmupWindow {
+                stop: u64::MAX,
+                deadline: None,
+            },
+            true,
+            None,
+        );
+        let starts = starts.expect("starts");
+        assert!(report.screened, "expected Stage-A early stop: {report}");
+        assert_eq!(report.n_explorers, STAGE_A_DISPERSED.len() + 2);
+        assert_eq!(report.n_surviving_basins(), 1);
+        let min_honest_bound = 1.0 / (STAGE_A_DISPERSED.len() as f64 + 1.0);
+        assert!(
+            report.undiscovered + 1e-12 >= min_honest_bound,
+            "undiscovered {} must not overclaim below {min_honest_bound}",
+            report.undiscovered
+        );
+        assert!(
+            starts.step_size.is_some_and(|s| s.is_finite() && s > 0.0),
+            "expected finite positive seeded step size"
+        );
+        for x in &starts.positions {
+            assert!(target.in_round_basin(x), "chain stuck in trap: {report}");
+        }
+    }
+
+    /// Even if scout wrongly prunes the heavier mode (putting only the lighter ridge in
+    /// `unpruned`), Stage A tests the pruned start, sees two surviving basins, escalates
+    /// unconditionally to the full explorer fleet, and places every chain in the heavy mode.
+    #[test]
+    fn progressive_screen_escalates_when_heavy_mode_was_pruned() {
+        let target = RidgeTrap {
+            d: 16,
+            c: 80.0,
+            gap: 30.0,
+            distance: 14.0,
+        };
+        let [ridge, round] = target.scouted();
+        let (starts, report) = explore_basins(
+            &target,
+            11,
+            &[&ridge, &round],
+            1,
+            4,
+            &EvalBudget::new(u64::MAX),
+            WarmupWindow {
+                stop: u64::MAX,
+                deadline: None,
+            },
+            true,
+            None,
+        );
+        let starts = starts.expect("starts");
+        assert!(!report.screened, "must escalate to Stage B: {report}");
+        assert_eq!(report.n_explorers, N_DISPERSED + 2);
+        assert!(report.n_negligible >= 1, "{report}");
+        for x in &starts.positions {
+            assert!(target.in_round_basin(x), "missed heavy mode: {report}");
+        }
+    }
+
+    /// Equal-mass bimodal posterior with one mode placed in `pruned` escalates to the full fleet
+    /// and retains both basins without dropping either.
+    #[test]
+    fn progressive_screen_escalates_on_equal_mass_bimodal_with_pruned_mode() {
+        let target = RidgeTrap {
+            d: 10,
+            c: 30.0,
+            gap: 0.0,
+            distance: 14.0,
+        };
+        let [ridge, round] = target.scouted();
+        let (starts, report) = explore_basins(
+            &target,
+            5,
+            &[&ridge, &round],
+            1,
+            4,
+            &EvalBudget::new(u64::MAX),
+            WarmupWindow {
+                stop: u64::MAX,
+                deadline: None,
+            },
+            true,
+            None,
+        );
+        let positions = starts.expect("starts").positions;
+        assert!(
+            !report.screened,
+            "must escalate on equal-mass bimodal: {report}"
+        );
+        assert_eq!(report.n_explorers, N_DISPERSED + 2);
+        assert_eq!(report.n_negligible, 0, "{report}");
+        assert_eq!(report.n_surviving_basins(), 2, "{report}");
+        let round_count = positions
+            .iter()
+            .filter(|x| target.in_round_basin(x))
+            .count();
+        assert!(
+            (1..=3).contains(&round_count),
+            "expected both basins populated, got {round_count} of 4"
+        );
+    }
+}

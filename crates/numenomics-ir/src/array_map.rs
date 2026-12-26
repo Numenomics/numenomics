@@ -5,10 +5,128 @@
 //! triangle packed by rows, `(i, j)` at [`packed`]`(i, j)`. A map that is undefined at its
 //! arguments fills its output with NaN, which makes the density reject the point.
 
+use core::cell::RefCell;
+
 use numenomics_core::dense::{gemm_add, symmetric_eigen, transpose};
+use numenomics_core::hmm::Bundle;
+use numenomics_core::vmath::Operand;
 use numenomics_core::{simd, vmath};
 
+use crate::fused_mlp::FusedDenseMlp;
 use crate::ode::Rk45;
+use crate::program::{Program, ProgramScratch};
+use crate::sparse_rows::SparseRows;
+
+/// Minimum matrix dimension from which `ArrayMap::Cholesky` uses blocked `faer` LLT + VJP.
+#[cfg(feature = "faer")]
+const CHOLESKY_FAER_MIN_DIM: usize = 16;
+
+/// Comparison operator for [`CondBranch`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CmpOp {
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Eq,
+    Ne,
+}
+
+impl CmpOp {
+    #[inline]
+    pub(crate) fn eval(self, a: f64, b: f64) -> bool {
+        match self {
+            Self::Lt => a < b,
+            Self::Le => a <= b,
+            Self::Gt => a > b,
+            Self::Ge => a >= b,
+            Self::Eq => (a - b).abs() == 0.0,
+            Self::Ne => (a - b).abs() > 0.0,
+        }
+    }
+
+    pub(crate) const fn invert(self) -> Self {
+        match self {
+            Self::Lt => Self::Ge,
+            Self::Le => Self::Gt,
+            Self::Gt => Self::Le,
+            Self::Ge => Self::Lt,
+            Self::Eq => Self::Ne,
+            Self::Ne => Self::Eq,
+        }
+    }
+}
+
+/// Conditional sub-program: evaluates `then_prog` when `cmp(x[0], x[1])` holds, else
+/// `else_prog`, on the captured inputs `x[2..]`. Only the active branch executes in forward
+/// and reverse mode, so singularities in the untaken branch never execute or poison adjoints.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct CondBranch {
+    pub(crate) cmp: CmpOp,
+    pub(crate) n_captured: usize,
+    pub(crate) n_out: usize,
+    pub(crate) then_prog: Program,
+    pub(crate) then_out: Vec<u32>,
+    pub(crate) else_prog: Program,
+    pub(crate) else_out: Vec<u32>,
+}
+
+thread_local! {
+    static BRANCH_SCRATCH: RefCell<ProgramScratch> = RefCell::new(ProgramScratch::default());
+}
+
+fn with_branch_scratch<R>(f: impl FnOnce(&mut ProgramScratch) -> R) -> R {
+    BRANCH_SCRATCH.with(|cell| {
+        if let Ok(mut guard) = cell.try_borrow_mut() {
+            f(&mut guard)
+        } else {
+            let mut fallback = ProgramScratch::default();
+            f(&mut fallback)
+        }
+    })
+}
+
+#[cfg(feature = "faer")]
+mod faer_scratch {
+    use core::cell::RefCell;
+
+    use faer::dyn_stack::{MemBuffer, MemStack, StackReq};
+
+    struct Scratch {
+        buf: MemBuffer,
+        size: usize,
+        align: usize,
+    }
+
+    thread_local! {
+        static SCRATCH: RefCell<Option<Scratch>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn with_stack<R>(req: StackReq, f: impl FnOnce(&mut MemStack) -> R) -> R {
+        let mut f = Some(f);
+        let reused = SCRATCH.with(|cell| {
+            let mut slot = cell.try_borrow_mut().ok()?;
+            let fits = slot
+                .as_ref()
+                .is_some_and(|s| s.size >= req.size_bytes() && s.align >= req.align_bytes());
+            if !fits {
+                *slot = Some(Scratch {
+                    buf: MemBuffer::new(req),
+                    size: req.size_bytes(),
+                    align: req.align_bytes(),
+                });
+            }
+            let scratch = slot.as_mut()?;
+            let f = f.take()?;
+            Some(f(MemStack::new(&mut scratch.buf)))
+        });
+        match (reused, f) {
+            (Some(r), _) => r,
+            (None, Some(f)) => f(MemStack::new(&mut MemBuffer::new(req))),
+            (None, None) => unreachable!("closure consumed without a result"),
+        }
+    }
+}
 
 /// Eigenvalues closer than this, relative to the largest one, count as equal.
 const EIGEN_TIE: f64 = 1e-9;
@@ -37,6 +155,10 @@ impl ConstMatrix {
     pub(crate) fn row(&self, i: usize) -> &[f64] {
         &self.xt[i * self.cols..(i + 1) * self.cols]
     }
+
+    pub(crate) fn data(&self) -> &[f64] {
+        &self.x
+    }
 }
 
 /// See the [module docs](self) for the storage conventions.
@@ -46,6 +168,22 @@ pub(crate) enum ArrayMap {
     Cholesky { n: usize },
     /// `L^-1 b`; packed `L`, then `b`.
     SolveLower { n: usize },
+    /// `L^-1 B` for `n x n` lower-triangular `L` and `n x rhs` column-major `B`;
+    /// packed `L`, then `B` (`n * rhs`).
+    SolveLowerMulti { n: usize, rhs: usize },
+    /// Overflow/underflow-safe Euclidean hypotenuse `hypot(a, b) = sqrt(a^2 + b^2)`.
+    Hypot,
+    /// Plate-batched `hypot(a[i], b[i])` for `n` lanes (`a[0..n]`, then `b[0..n]`).
+    HypotBatch { n: usize },
+    /// Conditional branch: runs only the active sub-program in forward and reverse mode.
+    CondBranch(Box<CondBranch>),
+    /// Plate-batched conditional branch over `n_lanes` structurally identical calls in `SoA`
+    /// layout: inputs `[lhs, rhs, cap_0, ..., cap_{m-1}]` (each of length `n_lanes`), outputs
+    /// `[out_0, ..., out_{r-1}]` (each of length `n_lanes`).
+    CondBranchBatch {
+        branch: Box<CondBranch>,
+        n_lanes: usize,
+    },
     /// Eigenvalues (ascending), then eigenvectors by column, of a packed symmetric matrix.
     ///
     /// The derivative couples each pair of eigenvectors by a difference divided by their
@@ -67,9 +205,21 @@ pub(crate) enum ArrayMap {
     ConstMatMul { m: ConstMatrix, c: usize },
     /// `x_1..x_n` with `x_t = a_t + b x_(t-1)`; arguments `x_0, b, a_1..a_n`.
     Recurrence { n: usize },
-    /// Row-wise `log_sum_exp`: `rows` contiguous rows of length `cols`, producing `rows`
-    /// outputs `lse[i] = m_i + ln(sum_j exp(x[i, j] - m_i))`.
-    LogSumExpRows { rows: usize, cols: usize },
+    /// Row-wise `log_sum_exp`: `rows x cols` matrix producing `rows` outputs
+    /// `lse[i] = m_i + ln(sum_j exp(x[i, j] - m_i))`. When `col_major` is `true`, input and
+    /// cached softmax weights are laid out column-major (`entry(i, j)` at `j * rows + i`).
+    LogSumExpRows {
+        rows: usize,
+        cols: usize,
+        col_major: bool,
+    },
+    /// Fused 2-layer tanh MLP (`X * W1 [+ b1] -> tanh -> * W2 [+ b2] -> softmax/logit loss`)
+    /// with 24-row L1-resident tiled forward + backward passes.
+    FusedDenseMlp(Box<FusedDenseMlp>),
+    /// `c_i + sum_j k_ij x[a_ij]` for many rows of a few terms.
+    SparseRows(Box<SparseRows>),
+    /// Log-likelihoods of a [`Bundle`] of hidden Markov chains.
+    Hmm(Bundle),
     /// States at the output times, by time, of an initial value problem.
     Rk45(Box<Rk45>),
 }
@@ -81,10 +231,18 @@ impl ArrayMap {
                 packed(*n, 0)
             }
             Self::SolveLower { n } => packed(*n, 0) + *n,
+            Self::SolveLowerMulti { n, rhs } => packed(*n, 0) + *n * *rhs,
+            Self::Hypot => 2,
+            Self::HypotBatch { n } => 2 * *n,
+            Self::CondBranch(br) => 2 + br.n_captured,
+            Self::CondBranchBatch { branch, n_lanes } => (2 + branch.n_captured) * *n_lanes,
             Self::MatMul { r, k, c, .. } => (*r + *c) * *k,
             Self::ConstMatMul { m, c } => m.cols * *c,
             Self::Recurrence { n } => *n + 2,
-            Self::LogSumExpRows { rows, cols } => *rows * *cols,
+            Self::LogSumExpRows { rows, cols, .. } => *rows * *cols,
+            Self::FusedDenseMlp(mlp) => mlp.n_in(),
+            Self::SparseRows(rows) => rows.n_in(),
+            Self::Hmm(chains) => chains.n_in(),
             Self::Rk45(ode) => ode.n_in(),
         }
     }
@@ -92,11 +250,17 @@ impl ArrayMap {
     pub(crate) const fn n_out(&self) -> usize {
         match self {
             Self::Cholesky { n } | Self::LowerSelfTranspose { n } => packed(*n, 0),
-            Self::SolveLower { n } | Self::Recurrence { n } => *n,
+            Self::SolveLower { n } | Self::Recurrence { n } | Self::HypotBatch { n } => *n,
+            Self::SolveLowerMulti { n, rhs } => *n * *rhs,
+            Self::Hypot | Self::FusedDenseMlp(_) => 1,
+            Self::CondBranch(br) => br.n_out,
+            Self::CondBranchBatch { branch, n_lanes } => branch.n_out * *n_lanes,
             Self::Eigen { n } => *n * (*n + 1),
             Self::MatMul { r, c, .. } => *r * *c,
             Self::ConstMatMul { m, c } => m.rows * *c,
             Self::LogSumExpRows { rows, .. } => *rows,
+            Self::SparseRows(rows) => rows.n_out(),
+            Self::Hmm(chains) => chains.lanes(),
             Self::Rk45(ode) => ode.n_out(),
         }
     }
@@ -105,12 +269,28 @@ impl ArrayMap {
     /// [`Self::vjp`].
     pub(crate) const fn n_work(&self) -> usize {
         match self {
+            #[cfg(feature = "faer")]
+            Self::Cholesky { n } if *n >= CHOLESKY_FAER_MIN_DIM => 3 * *n * *n,
+            #[cfg(feature = "faer")]
+            Self::SolveLowerMulti { n, .. } => 2 * *n * *n,
+            Self::CondBranch(br) => {
+                let then_len = br.then_prog.n_vals() + br.then_prog.n_aux();
+                let else_len = br.else_prog.n_vals() + br.else_prog.n_aux();
+                1 + if then_len > else_len {
+                    then_len
+                } else {
+                    else_len
+                }
+            }
+            Self::CondBranchBatch { branch, n_lanes } => branch.batch_work_len(*n_lanes),
             Self::Eigen { n } => 3 * *n * *n + 2 * *n,
             #[cfg(feature = "faer")]
             Self::MatMul { .. } => 0,
             #[cfg(not(feature = "faer"))]
             Self::MatMul { r, k, c, .. } => (*r + *c) * *k,
-            Self::LogSumExpRows { rows, cols } if *cols >= 2 => *rows * *cols,
+            Self::LogSumExpRows { rows, cols, .. } if *cols >= 2 => *rows * *cols,
+            Self::FusedDenseMlp(mlp) => mlp.n_work(),
+            Self::Hmm(chains) => chains.n_work(),
             Self::Rk45(ode) => ode.n_work(),
             _ => 0,
         }
@@ -121,19 +301,151 @@ impl ArrayMap {
         match self {
             // Diagonal entries of a Cholesky factor.
             Self::Cholesky { n } if (0..*n).any(|d| packed(d, d) == i) => (0.0, f64::INFINITY),
+            Self::Hypot | Self::HypotBatch { .. } => (0.0, f64::INFINITY),
             _ => (f64::NEG_INFINITY, f64::INFINITY),
         }
     }
 
-    pub(crate) fn forward(&self, x: &[f64], out: &mut [f64], work: &mut [f64]) {
-        let ok = match self {
-            Self::Cholesky { n } => cholesky(*n, x, out),
+    /// Operand lengths `(n_a, n_b)` for two-operand array maps that can read and accumulate
+    /// their two inputs through independent [`Index`](crate::program::Index) slices.
+    pub(crate) const fn pair_lens(&self) -> Option<(usize, usize)> {
+        match self {
+            Self::MatMul { r, k, c, .. } => Some((*r * *k, *k * *c)),
+            Self::SolveLower { n } => Some((packed(*n, 0), *n)),
+            Self::HypotBatch { n } => Some((*n, *n)),
+            Self::Recurrence { n } => Some((2, *n)),
+            _ => None,
+        }
+    }
+
+    /// Which of the two operands of a [`Self::pair_lens`] map receive VJP updates.
+    pub(crate) const fn pair_active(&self) -> [bool; 2] {
+        match self {
+            Self::MatMul { active, .. } => *active,
+            _ => [true, true],
+        }
+    }
+
+    pub(crate) fn forward_pair(&self, a: &[f64], b: &[f64], out: &mut [f64], work: &mut [f64]) {
+        let _ = work;
+        match self {
+            Self::MatMul { r, k, c, .. } => matmul_forward(*r, *k, *c, a, b, out),
             Self::SolveLower { n } => {
-                let (l, b) = x.split_at(packed(*n, 0));
                 for i in 0..*n {
                     let (z, rest) = out.split_at_mut(i);
-                    rest[0] = (b[i] - simd::dot(&l[packed(i, 0)..][..i], z)) / l[packed(i, i)];
+                    rest[0] = (b[i] - simd::dot(&a[packed(i, 0)..][..i], z)) / a[packed(i, i)];
                 }
+            }
+            Self::HypotBatch { .. } => vmath::hypot(a, b, out),
+            Self::Recurrence { .. } => {
+                let mut last = a[0];
+                let coef = a[1];
+                for (o, &ai) in out.iter_mut().zip(b) {
+                    last = ai + coef * last;
+                    *o = last;
+                }
+            }
+            _ => unreachable!("forward_pair called on single-operand ArrayMap"),
+        }
+    }
+
+    /// Two-operand VJP corresponding to [`Self::forward_pair`]: adds the vector-Jacobian
+    /// product with `g_out` into `g_a` and `g_b`. `g_out` may be overwritten.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn vjp_pair(
+        &self,
+        a: &[f64],
+        b: &[f64],
+        out: &[f64],
+        work: &mut [f64],
+        g_out: &mut [f64],
+        g_a: &mut [f64],
+        g_b: &mut [f64],
+    ) {
+        match self {
+            Self::MatMul { r, k, c, active } => {
+                matmul_vjp(*r, *k, *c, *active, a, b, work, g_out, g_a, g_b);
+            }
+            Self::SolveLower { n } => {
+                let _ = b;
+                for i in (0..*n).rev() {
+                    let row = packed(i, 0)..packed(i, i);
+                    let g = g_out[i] / a[row.end];
+                    g_b[i] += g;
+                    simd::axpy(&mut g_out[..i], -g, &a[row.clone()]);
+                    simd::axpy(&mut g_a[row.start..=row.end], -g, &out[..=i]);
+                }
+            }
+            Self::HypotBatch { .. } => vmath::hypot_grad(a, b, out, g_out, g_a, g_b),
+            Self::Recurrence { n } => {
+                let _ = b;
+                // `g` is the full adjoint of `x_t`, `later` its part from the later values.
+                let (mut later, mut g_coef) = (0.0, 0.0);
+                for t in (0..*n).rev() {
+                    let g = g_out[t] + later;
+                    g_b[t] += g;
+                    g_coef += g * if t == 0 { a[0] } else { out[t - 1] };
+                    later = a[1] * g;
+                }
+                g_a[0] += later;
+                g_a[1] += g_coef;
+            }
+            _ => unreachable!("vjp_pair called on single-operand ArrayMap"),
+        }
+    }
+
+    pub(crate) fn forward(&self, x: &[f64], out: &mut [f64], work: &mut [f64]) {
+        self.forward_mode::<true>(x, out, work);
+    }
+
+    pub(crate) fn forward_mode<const GRAD: bool>(
+        &self,
+        x: &[f64],
+        out: &mut [f64],
+        work: &mut [f64],
+    ) {
+        if let Some((na, _)) = self.pair_lens() {
+            let (a, b) = x.split_at(na);
+            self.forward_pair(a, b, out, work);
+            return;
+        }
+        let ok = match self {
+            Self::Cholesky { n } => cholesky_dispatch(*n, x, out, work),
+            Self::SolveLowerMulti { n, rhs } => {
+                solve_lower_multi_forward(*n, *rhs, x, out, work);
+                true
+            }
+            Self::Hypot => {
+                out[0] = x[0].hypot(x[1]);
+                true
+            }
+            Self::CondBranch(br) => {
+                if x[0].is_nan() || x[1].is_nan() {
+                    work[0] = -1.0;
+                    false
+                } else {
+                    let take_then = br.cmp.eval(x[0], x[1]);
+                    work[0] = if take_then { 1.0 } else { 0.0 };
+                    let (prog, out_pos) = if take_then {
+                        (&br.then_prog, &br.then_out)
+                    } else {
+                        (&br.else_prog, &br.else_out)
+                    };
+                    with_branch_scratch(|sc| {
+                        prog.forward(sc, |slots| slots.copy_from_slice(&x[2..]));
+                        for (dst, &pos) in out.iter_mut().zip(out_pos) {
+                            *dst = sc.vals[pos as usize];
+                        }
+                        let nv = prog.n_vals();
+                        let na = prog.n_aux();
+                        work[1..=nv].copy_from_slice(&sc.vals[..nv]);
+                        work[1 + nv..1 + nv + na].copy_from_slice(&sc.aux[..na]);
+                    });
+                    true
+                }
+            }
+            Self::CondBranchBatch { branch, n_lanes } => {
+                branch.forward_batch_flat(*n_lanes, x, out, work);
                 true
             }
             Self::Eigen { n } => {
@@ -156,28 +468,41 @@ impl ArrayMap {
                 }
                 true
             }
-            Self::MatMul { r, k, c, .. } => {
-                let (a, b) = x.split_at(r * k);
-                matmul_forward(*r, *k, *c, a, b, out);
-                true
-            }
             Self::ConstMatMul { m, c } => {
                 matmul_forward(m.rows, m.cols, *c, &m.x, x, out);
                 true
             }
-            Self::Recurrence { .. } => {
-                let mut last = x[0];
-                for (o, a) in out.iter_mut().zip(&x[2..]) {
-                    last = a + x[1] * last;
-                    *o = last;
+            Self::LogSumExpRows {
+                rows,
+                cols,
+                col_major,
+            } => {
+                if *col_major {
+                    vmath::log_sum_exp_cols(*rows, *cols, x, out, work);
+                } else {
+                    log_sum_exp_rows_forward(*rows, *cols, x, out, work);
                 }
                 true
             }
-            Self::LogSumExpRows { rows, cols } => {
-                log_sum_exp_rows_forward(*rows, *cols, x, out, work);
+            Self::FusedDenseMlp(mlp) => {
+                mlp.forward::<GRAD>(x, out, work);
+                true
+            }
+            Self::SparseRows(rows) => {
+                rows.forward(x, out);
+                true
+            }
+            Self::Hmm(chains) => {
+                chains.forward(x, out, work);
                 true
             }
             Self::Rk45(ode) => ode.solve(x, out, work),
+            Self::SolveLower { .. }
+            | Self::HypotBatch { .. }
+            | Self::MatMul { .. }
+            | Self::Recurrence { .. } => {
+                unreachable!("handled by pair_lens above")
+            }
         };
         if !ok {
             out.fill(f64::NAN);
@@ -194,18 +519,78 @@ impl ArrayMap {
         g_out: &mut [f64],
         g_in: &mut [f64],
     ) {
+        if let Some((na, _)) = self.pair_lens() {
+            let (a, b) = x.split_at(na);
+            let (g_a, g_b) = g_in.split_at_mut(na);
+            self.vjp_pair(a, b, out, work, g_out, g_a, g_b);
+            return;
+        }
         match self {
-            Self::Cholesky { n } => cholesky_vjp(*n, out, g_out, g_in),
-            Self::SolveLower { n } => {
-                let l = &x[..packed(*n, 0)];
-                let (g_l, g_b) = g_in.split_at_mut(l.len());
-                for i in (0..*n).rev() {
-                    let row = packed(i, 0)..packed(i, i);
-                    let g = g_out[i] / l[row.end];
-                    g_b[i] += g;
-                    simd::axpy(&mut g_out[..i], -g, &l[row.clone()]);
-                    simd::axpy(&mut g_l[row.start..=row.end], -g, &out[..=i]);
+            Self::Cholesky { n } => cholesky_vjp_dispatch(*n, out, work, g_out, g_in),
+            Self::SolveLowerMulti { n, rhs } => {
+                solve_lower_multi_vjp(*n, *rhs, x, out, work, g_out, g_in);
+            }
+            Self::Hypot => {
+                let g = g_out[0];
+                if g == 0.0 {
+                    return;
                 }
+                let (a, b) = (x[0], x[1]);
+                let m = a.abs().max(b.abs());
+                if m == 0.0 {
+                    return;
+                }
+                if m.is_finite() {
+                    let (sa, sb) = (a / m, b / m);
+                    let sh = sa.hypot(sb);
+                    g_in[0] += g * (sa / sh);
+                    g_in[1] += g * (sb / sh);
+                } else {
+                    g_in[0] += f64::NAN;
+                    g_in[1] += f64::NAN;
+                }
+            }
+            Self::CondBranch(br) => {
+                if work[0] < 0.0 {
+                    if g_out.iter().any(|&g| g != 0.0) {
+                        for gi in &mut g_in[2..] {
+                            *gi += f64::NAN;
+                        }
+                    }
+                    return;
+                }
+                let take_then = work[0] != 0.0;
+                let (prog, out_pos) = if take_then {
+                    (&br.then_prog, &br.then_out)
+                } else {
+                    (&br.else_prog, &br.else_out)
+                };
+                with_branch_scratch(|sc| {
+                    // Restoring `vals` from `work` overwrites the constant region of whichever
+                    // program was previously bound; invalidate so the next `prepare` reloads.
+                    sc.invalidate_binding();
+                    let nv = prog.n_vals();
+                    let na = prog.n_aux();
+                    if sc.vals.len() < nv {
+                        sc.vals.resize(nv, 0.0);
+                    }
+                    if sc.aux.len() < na {
+                        sc.aux.resize(na, 0.0);
+                    }
+                    sc.vals[..nv].copy_from_slice(&work[1..=nv]);
+                    sc.aux[..na].copy_from_slice(&work[1 + nv..1 + nv + na]);
+                    prog.clear_adjoints(sc);
+                    for (&g, &pos) in g_out.iter().zip(out_pos) {
+                        sc.adj[pos as usize] += g;
+                    }
+                    prog.reverse(sc);
+                    for (gi, &a) in g_in[2..].iter_mut().zip(&sc.adj[..br.n_captured]) {
+                        *gi += a;
+                    }
+                });
+            }
+            Self::CondBranchBatch { branch, n_lanes } => {
+                branch.vjp_batch_flat(*n_lanes, work, g_out, g_in);
             }
             Self::Eigen { n } => eigen_vjp(*n, out, work, g_out, g_in),
             Self::LowerSelfTranspose { n } => {
@@ -218,29 +603,28 @@ impl ArrayMap {
                     }
                 }
             }
-            Self::MatMul { r, k, c, active } => {
-                let (r, k, c) = (*r, *k, *c);
-                let (a, b) = x.split_at(r * k);
-                let (g_a, g_b) = g_in.split_at_mut(r * k);
-                matmul_vjp(r, k, c, *active, a, b, work, g_out, g_a, g_b);
-            }
             Self::ConstMatMul { m, c } => const_matmul_vjp(m, *c, g_out, g_in),
-            Self::Recurrence { n } => {
-                // `g` is the full adjoint of `x_t`, `later` its part from the later values.
-                let (mut later, mut g_b) = (0.0, 0.0);
-                for t in (0..*n).rev() {
-                    let g = g_out[t] + later;
-                    g_in[t + 2] += g;
-                    g_b += g * if t == 0 { x[0] } else { out[t - 1] };
-                    later = x[1] * g;
+            Self::LogSumExpRows {
+                rows,
+                cols,
+                col_major,
+            } => {
+                if *col_major {
+                    log_sum_exp_rows_col_major_vjp(*rows, *cols, work, g_out, g_in);
+                } else {
+                    log_sum_exp_rows_vjp(*rows, *cols, work, g_out, g_in);
                 }
-                g_in[0] += later;
-                g_in[1] += g_b;
             }
-            Self::LogSumExpRows { rows, cols } => {
-                log_sum_exp_rows_vjp(*rows, *cols, work, g_out, g_in);
-            }
+            Self::FusedDenseMlp(_) => FusedDenseMlp::vjp(work, g_out, g_in),
+            Self::SparseRows(rows) => rows.vjp(g_out, g_in),
+            Self::Hmm(chains) => chains.vjp(x, work, g_out, g_in),
             Self::Rk45(ode) => ode.vjp(work, g_out, g_in),
+            Self::SolveLower { .. }
+            | Self::HypotBatch { .. }
+            | Self::MatMul { .. }
+            | Self::Recurrence { .. } => {
+                unreachable!("handled by pair_lens above")
+            }
         }
     }
 }
@@ -278,6 +662,7 @@ fn matmul_forward(r: usize, k: usize, c: usize, a: &[f64], b: &[f64], out: &mut 
             1.0,
             faer::Par::Seq,
         );
+        simd::vzeroupper();
     }
     #[cfg(not(feature = "faer"))]
     {
@@ -357,6 +742,9 @@ fn matmul_vjp(
                 faer::Par::Seq,
             );
         }
+        if active[0] || active[1] {
+            simd::vzeroupper();
+        }
     }
     #[cfg(not(feature = "faer"))]
     {
@@ -396,6 +784,7 @@ fn const_matmul_vjp(m: &ConstMatrix, c: usize, g_out: &[f64], g_in: &mut [f64]) 
             1.0,
             faer::Par::Seq,
         );
+        simd::vzeroupper();
     }
     #[cfg(not(feature = "faer"))]
     gemm_add((m.cols, m.rows, c), &m.xt, g_out, g_in);
@@ -539,6 +928,44 @@ fn log_sum_exp_rows_forward(
     }
 }
 
+/// Column-major VJP of [`vmath::log_sum_exp_cols`]:
+/// `g_in[j * rows + i] += g_out[i] * work[j * rows + i]`.
+fn log_sum_exp_rows_col_major_vjp(
+    rows: usize,
+    cols: usize,
+    work: &[f64],
+    g_out: &[f64],
+    g_in: &mut [f64],
+) {
+    if rows == 0 || cols == 0 {
+        return;
+    }
+    if cols == 1 {
+        for (gi, &go) in g_in.iter_mut().zip(g_out) {
+            *gi += go;
+        }
+        return;
+    }
+    let first = g_out[0];
+    if first != 0.0 && g_out.iter().all(|&g| g.to_bits() == first.to_bits()) {
+        for (g_col, w_col) in g_in.chunks_exact_mut(rows).zip(work.chunks_exact(rows)) {
+            simd::axpy(g_col, first, w_col);
+        }
+    } else if g_out.iter().all(|&g| g != 0.0) {
+        for (g_col, w_col) in g_in.chunks_exact_mut(rows).zip(work.chunks_exact(rows)) {
+            vmath::add_product(g_col, g_out, Operand::Slice(w_col));
+        }
+    } else {
+        for (g_col, w_col) in g_in.chunks_exact_mut(rows).zip(work.chunks_exact(rows)) {
+            for ((gi, &go), &p) in g_col.iter_mut().zip(g_out).zip(w_col) {
+                if go != 0.0 {
+                    *gi += go * p;
+                }
+            }
+        }
+    }
+}
+
 /// VJP of [`log_sum_exp_rows_forward`]: `g_in[i, j] += g_out[i] * softmax[i, j]`.
 fn log_sum_exp_rows_vjp(rows: usize, cols: usize, work: &[f64], g_out: &[f64], g_in: &mut [f64]) {
     if rows == 0 || cols == 0 {
@@ -575,8 +1002,242 @@ fn log_sum_exp_rows_vjp(rows: usize, cols: usize, work: &[f64], g_out: &[f64], g
     }
 }
 
+/// Batched lower-triangular solve `L Y = B` (`L` packed `n x n`, `B` column-major `n x rhs`).
+fn solve_lower_multi_forward(n: usize, rhs: usize, x: &[f64], out: &mut [f64], work: &mut [f64]) {
+    if n == 0 || rhs == 0 {
+        return;
+    }
+    let (l, b) = x.split_at(packed(n, 0));
+    #[cfg(feature = "faer")]
+    {
+        let (l_full, _) = work.split_at_mut(n * n);
+        unpack_lower(n, l, l_full);
+        out.copy_from_slice(b);
+        let l_mat = faer::MatRef::from_column_major_slice(l_full, n, n);
+        let rhs_mat = faer::MatMut::from_column_major_slice_mut(out, n, rhs);
+        faer::linalg::triangular_solve::solve_lower_triangular_in_place(
+            l_mat,
+            rhs_mat,
+            faer::Par::Seq,
+        );
+    }
+    #[cfg(not(feature = "faer"))]
+    {
+        let _ = work;
+        for (y_col, b_col) in out.chunks_exact_mut(n).zip(b.chunks_exact(n)) {
+            for i in 0..n {
+                let (z, rest) = y_col.split_at_mut(i);
+                rest[0] = (b_col[i] - simd::dot(&l[packed(i, 0)..][..i], z)) / l[packed(i, i)];
+            }
+        }
+    }
+}
+
+/// Single-sweep VJP of `L Y = B`: `dB += L^-T dY`, `dL -= tril(dB Y^T)`.
+fn solve_lower_multi_vjp(
+    n: usize,
+    rhs: usize,
+    x: &[f64],
+    out: &[f64],
+    work: &mut [f64],
+    g_out: &mut [f64],
+    g_in: &mut [f64],
+) {
+    if n == 0 || rhs == 0 {
+        return;
+    }
+    let n_l = packed(n, 0);
+    let (g_l, g_b) = g_in.split_at_mut(n_l);
+    #[cfg(feature = "faer")]
+    {
+        let _ = x;
+        let (l_full, dl_full) = work.split_at_mut(n * n);
+        // Transpose `L` into `dl_full` so `L^T` has unit column-major row stride for BLAS-3 TRSM.
+        transpose(n, n, l_full, dl_full);
+        let lt_mat = faer::MatRef::from_column_major_slice(dl_full, n, n);
+        // Overwrite `g_out` in-place with `dB = L^-T dY`.
+        let db_mat = faer::MatMut::from_column_major_slice_mut(g_out, n, rhs);
+        faer::linalg::triangular_solve::solve_upper_triangular_in_place(
+            lt_mat,
+            db_mat,
+            faer::Par::Seq,
+        );
+        for (gb, &db) in g_b.iter_mut().zip(g_out.iter()) {
+            *gb += db;
+        }
+        // `dl_full = tril(dB * Y^T)` in a single BLAS-3 triangular GEMM.
+        let db_ref = faer::MatRef::from_column_major_slice(g_out, n, rhs);
+        let y_ref = faer::MatRef::from_column_major_slice(out, n, rhs);
+        let dl_mat = faer::MatMut::from_column_major_slice_mut(dl_full, n, n);
+        faer::linalg::matmul::triangular::matmul(
+            dl_mat,
+            faer::linalg::matmul::triangular::BlockStructure::TriangularLower,
+            faer::Accum::Replace,
+            db_ref,
+            faer::linalg::matmul::triangular::BlockStructure::Rectangular,
+            y_ref.transpose(),
+            faer::linalg::matmul::triangular::BlockStructure::Rectangular,
+            1.0,
+            faer::Par::Seq,
+        );
+        for j in 0..n {
+            for i in j..n {
+                g_l[packed(i, j)] -= dl_full[i + n * j];
+            }
+        }
+    }
+    #[cfg(not(feature = "faer"))]
+    {
+        let _ = work;
+        let l = &x[..n_l];
+        for ((g_col, y_col), gb_col) in g_out
+            .chunks_exact_mut(n)
+            .zip(out.chunks_exact(n))
+            .zip(g_b.chunks_exact_mut(n))
+        {
+            for i in (0..n).rev() {
+                let row = packed(i, 0)..packed(i, i);
+                let g = g_col[i] / l[row.end];
+                gb_col[i] += g;
+                simd::axpy(&mut g_col[..i], -g, &l[row.clone()]);
+                simd::axpy(&mut g_l[row.start..=row.end], -g, &y_col[..=i]);
+            }
+        }
+    }
+}
+
+/// Unpack a row-packed lower triangle into a column-major `n x n` buffer (strict upper triangle
+/// zeroed).
+#[cfg(feature = "faer")]
+fn unpack_lower(n: usize, src: &[f64], dst: &mut [f64]) {
+    for j in 0..n {
+        let col = &mut dst[j * n..(j + 1) * n];
+        col[..j].fill(0.0);
+        for i in j..n {
+            col[i] = src[packed(i, j)];
+        }
+    }
+}
+
+fn cholesky_dispatch(n: usize, a: &[f64], l: &mut [f64], work: &mut [f64]) -> bool {
+    #[cfg(feature = "faer")]
+    if n >= CHOLESKY_FAER_MIN_DIM {
+        return cholesky_faer(n, a, l, work);
+    }
+    let _ = work;
+    cholesky(n, a, l)
+}
+
+fn cholesky_vjp_dispatch(n: usize, l: &[f64], work: &mut [f64], g_l: &mut [f64], g_a: &mut [f64]) {
+    #[cfg(feature = "faer")]
+    if n >= CHOLESKY_FAER_MIN_DIM {
+        cholesky_vjp_faer(n, work, g_l, g_a);
+        return;
+    }
+    let _ = work;
+    cholesky_vjp(n, l, g_l, g_a);
+}
+
+#[cfg(feature = "faer")]
+fn cholesky_faer(n: usize, a: &[f64], l: &mut [f64], work: &mut [f64]) -> bool {
+    use faer::linalg::cholesky::llt::factor::{
+        LltRegularization, cholesky_in_place, cholesky_in_place_scratch,
+    };
+    use faer::{MatMut, Par, Spec};
+
+    if !simd::all_finite(a) {
+        return false;
+    }
+    let (l_full, _) = work.split_at_mut(n * n);
+    unpack_lower(n, a, l_full);
+    let req = cholesky_in_place_scratch::<f64>(n, Par::Seq, Spec::default());
+    let factored = faer_scratch::with_stack(req, |stack| {
+        cholesky_in_place(
+            MatMut::from_column_major_slice_mut(&mut *l_full, n, n),
+            LltRegularization::default(),
+            Par::Seq,
+            stack,
+            Spec::default(),
+        )
+    });
+    if factored.is_err() {
+        return false;
+    }
+    for j in 0..n {
+        let col = &mut l_full[j * n..(j + 1) * n];
+        let diag = col[j];
+        if !(diag > 0.0) || !diag.is_finite() {
+            return false;
+        }
+        col[..j].fill(0.0);
+        for i in j..n {
+            let v = col[i];
+            if !v.is_finite() {
+                return false;
+            }
+            l[packed(i, j)] = v;
+        }
+    }
+    true
+}
+
+/// Blocked reverse-mode Cholesky VJP (Murray / Smith):
+/// `P = tril(L^T L_bar)`, `M = Phi(P) + Phi(P)^T`, `W = L^-T M L^-1`;
+/// packed gradient is `g_a[i, i] += 0.5 * W[i, i]` and `g_a[i, j] += W[i, j]` (`i > j`).
+#[cfg(feature = "faer")]
+fn cholesky_vjp_faer(n: usize, work: &mut [f64], g_l: &[f64], g_a: &mut [f64]) {
+    use faer::linalg::matmul::triangular::{BlockStructure, matmul};
+    use faer::linalg::triangular_solve::solve_upper_triangular_in_place;
+    use faer::{Accum, MatMut, MatRef, Par};
+
+    let (l_full, rest) = work.split_at_mut(n * n);
+    let (gl_full, w_full) = rest.split_at_mut(n * n);
+    unpack_lower(n, g_l, gl_full);
+
+    let l_mat = MatRef::from_column_major_slice(l_full, n, n);
+    let gl_mat = MatRef::from_column_major_slice(gl_full, n, n);
+    // Compute lower triangle of `P = L^T * L_bar` exploiting upper * lower structure.
+    let w_mat = MatMut::from_column_major_slice_mut(w_full, n, n);
+    matmul(
+        w_mat,
+        BlockStructure::TriangularLower,
+        Accum::Replace,
+        l_mat.transpose(),
+        BlockStructure::TriangularUpper,
+        gl_mat,
+        BlockStructure::TriangularLower,
+        1.0,
+        Par::Seq,
+    );
+    // Mirror strict lower triangle into strict upper triangle: `M = Phi(P) + Phi(P)^T`.
+    // Diagonal entries are already `P_ii = 2 * Phi(P)_ii`.
+    for j in 0..n {
+        for i in j + 1..n {
+            w_full[j + n * i] = w_full[i + n * j];
+        }
+    }
+    // Transpose `L` into `gl_full` (no longer needed) so `L^T` has unit column-major row stride.
+    transpose(n, n, l_full, gl_full);
+    let lt_mat = MatRef::from_column_major_slice(gl_full, n, n);
+    // Solve `L^T U = M` in place (unit stride on both matrices).
+    let w_mat = MatMut::from_column_major_slice_mut(w_full, n, n);
+    solve_upper_triangular_in_place(lt_mat, w_mat, Par::Seq);
+    // Transpose `U` into `l_full` (no longer needed) so `U^T` has unit column-major row stride.
+    transpose(n, n, w_full, l_full);
+    // Solve `L^T W^T = U^T` in place (unit stride on both matrices; `W` is symmetric).
+    let wt_mat = MatMut::from_column_major_slice_mut(l_full, n, n);
+    solve_upper_triangular_in_place(lt_mat, wt_mat, Par::Seq);
+    // Accumulate into packed symmetric gradient `g_a`.
+    for i in 0..n {
+        g_a[packed(i, i)] += 0.5 * l_full[i + n * i];
+        for j in 0..i {
+            g_a[packed(i, j)] += f64::midpoint(l_full[i + n * j], l_full[j + n * i]);
+        }
+    }
+}
+
 /// Returns `false` unless the matrix is numerically positive definite.
-fn cholesky(n: usize, a: &[f64], l: &mut [f64]) -> bool {
+pub(crate) fn cholesky(n: usize, a: &[f64], l: &mut [f64]) -> bool {
     for i in 0..n {
         let (above, row) = l.split_at_mut(packed(i, 0));
         for j in 0..i {
@@ -723,6 +1384,15 @@ mod tests {
             active,
         };
         let x = ConstMatrix::new(6, 3, normals(18, 3));
+        let sparse = SparseRows::new(
+            5,
+            normals(10, 10),
+            vec![
+                (vec![0; 10], vec![1.0; 10]),
+                ((0_u32..10).map(|i| i % 5).collect(), normals(10, 11)),
+                ((0_u32..10).map(|i| (i * 2) % 5).collect(), vec![1.0; 10]),
+            ],
+        );
         for (map, x) in [
             (product, l),
             (ArrayMap::Cholesky { n }, spd.clone()),
@@ -732,6 +1402,7 @@ mod tests {
             (ArrayMap::ConstMatMul { m: x.clone(), c: 1 }, normals(3, 5)),
             (ArrayMap::ConstMatMul { m: x, c: 4 }, normals(12, 8)),
             (ArrayMap::Recurrence { n: 9 }, normals(11, 7)),
+            (ArrayMap::SparseRows(Box::new(sparse)), normals(5, 12)),
         ] {
             check_vjp(&map, &x, &normals(map.n_out(), 6), 1e-7);
         }
@@ -937,7 +1608,11 @@ mod tests {
         for (rows, cols) in [(500, 10), (4, 1), (4, 2), (4, 3), (3, 300)] {
             let x = normals(rows * cols, 201);
             let g_out = normals(rows, 202);
-            let map = ArrayMap::LogSumExpRows { rows, cols };
+            let map = ArrayMap::LogSumExpRows {
+                rows,
+                cols,
+                col_major: false,
+            };
             let mut out = vec![0.0; rows];
             let mut work = vec![0.0; map.n_work()];
             map.forward(&x, &mut out, &mut work);
@@ -986,7 +1661,11 @@ mod tests {
             f64::NEG_INFINITY,
             f64::NEG_INFINITY, // all -inf
         ];
-        let map = ArrayMap::LogSumExpRows { rows: 5, cols: 3 };
+        let map = ArrayMap::LogSumExpRows {
+            rows: 5,
+            cols: 3,
+            col_major: false,
+        };
         let mut out = vec![0.0; 5];
         let mut work = vec![0.0; map.n_work()];
         map.forward(&extreme, &mut out, &mut work);
@@ -1010,10 +1689,130 @@ mod tests {
 
         // Finite-difference check on 12x10 LogSumExpRows.
         check_vjp(
-            &ArrayMap::LogSumExpRows { rows: 12, cols: 10 },
+            &ArrayMap::LogSumExpRows {
+                rows: 12,
+                cols: 10,
+                col_major: false,
+            },
             &normals(120, 203),
             &normals(12, 204),
             1e-7,
         );
+        check_vjp(
+            &ArrayMap::LogSumExpRows {
+                rows: 12,
+                cols: 10,
+                col_major: true,
+            },
+            &normals(120, 203),
+            &normals(12, 204),
+            1e-7,
+        );
+    }
+
+    #[test]
+    fn blocked_cholesky_and_solve_lower_multi_match_scalar_reference() {
+        for &(n, ill_cond) in &[
+            (1usize, false),
+            (2, false),
+            (15, false),
+            (16, false),
+            (32, false),
+            (64, false),
+            (133, false),
+            (24, true),
+        ] {
+            let mut l = lower(n, 300 + n as u64);
+            if ill_cond {
+                // Scale rows by 10^(-3 * i / (n-1)) -> cond(L) ~ 1e3, cond(A) ~ 1e6.
+                for i in 0..n {
+                    let s = 10.0_f64.powf(-3.0 * i as f64 / (n - 1) as f64);
+                    for j in 0..=i {
+                        l[packed(i, j)] *= s;
+                    }
+                }
+            }
+            let mut spd = vec![0.0; packed(n, 0)];
+            ArrayMap::LowerSelfTranspose { n }.forward(&l, &mut spd, &mut []);
+            let g_out = normals(packed(n, 0), 400 + n as u64);
+
+            let map = ArrayMap::Cholesky { n };
+            let mut out_fast = vec![0.0; map.n_out()];
+            let mut work = vec![0.0; map.n_work()];
+            map.forward(&spd, &mut out_fast, &mut work);
+            let mut ga_fast = vec![0.0; spd.len()];
+            map.vjp(&spd, &out_fast, &mut work, &mut g_out.clone(), &mut ga_fast);
+
+            let mut out_ref = vec![0.0; spd.len()];
+            assert!(cholesky(n, &spd, &mut out_ref));
+            let mut ga_ref = vec![0.0; spd.len()];
+            cholesky_vjp(n, &out_ref, &mut g_out.clone(), &mut ga_ref);
+
+            let top_l = out_ref.iter().fold(1.0_f64, |m, v| m.max(v.abs()));
+            for (i, (a, b)) in out_fast.iter().zip(&out_ref).enumerate() {
+                assert!(
+                    (a - b).abs() <= 1e-11 * top_l,
+                    "chol n={n} L[{i}]: {a} vs {b}"
+                );
+            }
+            let top_g = ga_ref.iter().fold(1.0_f64, |m, v| m.max(v.abs()));
+            for (i, (a, b)) in ga_fast.iter().zip(&ga_ref).enumerate() {
+                assert!(
+                    (a - b).abs() <= 1e-11 * top_g,
+                    "chol n={n} dA[{i}]: {a} vs {b}"
+                );
+            }
+        }
+
+        // SolveLowerMulti vs column-by-column SolveLower.
+        for &(n, rhs) in &[(1usize, 1usize), (8, 4), (32, 20)] {
+            let l = lower(n, 500 + n as u64);
+            let b = normals(n * rhs, 600 + rhs as u64);
+            let g_out = normals(n * rhs, 700 + rhs as u64);
+            let x = [l.clone(), b.clone()].concat();
+
+            let map = ArrayMap::SolveLowerMulti { n, rhs };
+            let mut y_fast = vec![0.0; n * rhs];
+            let mut work = vec![0.0; map.n_work()];
+            map.forward(&x, &mut y_fast, &mut work);
+            let mut gx_fast = vec![0.0; x.len()];
+            map.vjp(&x, &y_fast, &mut work, &mut g_out.clone(), &mut gx_fast);
+
+            let single = ArrayMap::SolveLower { n };
+            let mut y_ref = vec![0.0; n * rhs];
+            let mut gx_ref = vec![0.0; x.len()];
+            for r in 0..rhs {
+                let xr = [&l[..], &b[r * n..(r + 1) * n]].concat();
+                let mut yr = vec![0.0; n];
+                single.forward(&xr, &mut yr, &mut []);
+                y_ref[r * n..(r + 1) * n].copy_from_slice(&yr);
+                let mut gxr = vec![0.0; xr.len()];
+                single.vjp(
+                    &xr,
+                    &yr,
+                    &mut [],
+                    &mut g_out[r * n..(r + 1) * n].to_vec(),
+                    &mut gxr,
+                );
+                for (a, &b) in gx_ref[..l.len()].iter_mut().zip(&gxr[..l.len()]) {
+                    *a += b;
+                }
+                gx_ref[l.len() + r * n..l.len() + (r + 1) * n].copy_from_slice(&gxr[l.len()..]);
+            }
+            let top_y = y_ref.iter().fold(1.0_f64, |m, v| m.max(v.abs()));
+            for (i, (a, b)) in y_fast.iter().zip(&y_ref).enumerate() {
+                assert!(
+                    (a - b).abs() <= 1e-12 * top_y,
+                    "slm({n},{rhs}) Y[{i}]: {a} vs {b}"
+                );
+            }
+            let top_g = gx_ref.iter().fold(1.0_f64, |m, v| m.max(v.abs()));
+            for (i, (a, b)) in gx_fast.iter().zip(&gx_ref).enumerate() {
+                assert!(
+                    (a - b).abs() <= 1e-11 * top_g,
+                    "slm({n},{rhs}) g[{i}]: {a} vs {b}"
+                );
+            }
+        }
     }
 }

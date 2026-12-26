@@ -25,4 +25,6 @@ pub mod stage;
 pub mod v06_checkers;
 pub mod v06_density_gate;
 pub mod v06_schedule;
+pub mod v08_envelope;
 pub mod walnuts;
+pub mod warmup_split;

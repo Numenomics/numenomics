@@ -93,32 +93,104 @@ as_stanfit.draws_array <- function(
     ))
   }
 
-  base_names <- character(n)
-  par_dims <- list()
-  model_pars <- character(0)
+  base_names <- fnames
+  is_indexed <- grepl("^[^\\[]+\\[[0-9,]+\\]$", fnames, perl = TRUE)
+  idx_pos <- which(is_indexed)
 
-  for (i in seq_len(n)) {
-    nm <- fnames[i]
-    m <- regexec("^([^\\[]+)\\[([0-9,]+)\\]$", nm, perl = TRUE)
-    parts <- regmatches(nm, m)[[1L]]
-    if (length(parts) == 3L) {
-      base <- parts[2L]
-      idx <- as.integer(strsplit(parts[3L], ",", fixed = TRUE)[[1L]])
-      base_names[i] <- base
-      if (!(base %in% model_pars)) {
-        model_pars <- c(model_pars, base)
-        par_dims[[base]] <- idx
-      } else {
-        cur <- par_dims[[base]]
-        if (length(cur) == length(idx)) {
-          par_dims[[base]] <- pmax(cur, idx)
-        }
+  if (length(idx_pos) > 0L) {
+    indexed_names <- fnames[idx_pos]
+    lb_pos <- regexpr("[", indexed_names, fixed = TRUE)
+    indexed_bases <- substr(indexed_names, 1L, lb_pos - 1L)
+    base_names[idx_pos] <- indexed_bases
+  }
+
+  model_pars <- unique(base_names)
+  par_dims <- stats::setNames(
+    rep.int(list(integer(0)), length(model_pars)),
+    model_pars
+  )
+
+  if (length(idx_pos) > 0L) {
+    first_occ <- match(model_pars, base_names)
+    first_is_indexed <- is_indexed[first_occ]
+    par_id <- match(indexed_bases, model_pars)
+    valid <- first_is_indexed[par_id]
+
+    if (any(valid)) {
+      v_ids <- par_id[valid]
+      v_strs <- substr(
+        indexed_names[valid],
+        lb_pos[valid] + 1L,
+        nchar(indexed_names[valid]) - 1L
+      )
+
+      # Determine exact index rank per entry (matching strsplit(..., ",", fixed = TRUE)).
+      # Strip trailing commas if present (R's strsplit drops trailing empty fields).
+      has_trailing_comma <- endsWith(v_strs, ",")
+      if (any(has_trailing_comma)) {
+        v_strs[has_trailing_comma] <- sub(",+$", "", v_strs[has_trailing_comma], perl = TRUE)
       }
-    } else {
-      base_names[i] <- nm
-      if (!(nm %in% model_pars)) {
-        model_pars <- c(model_pars, nm)
-        par_dims[[nm]] <- integer(0)
+      ranks <- ifelse(
+        nzchar(v_strs),
+        nchar(v_strs) - nchar(gsub(",", "", v_strs, fixed = TRUE)) + 1L,
+        0L
+      )
+
+      # Keep only entries whose rank matches the FIRST occurrence of their base parameter.
+      first_pos_in_valid <- match(unique(v_ids), v_ids)
+      expected_rank <- integer(length(model_pars))
+      expected_rank[v_ids[first_pos_in_valid]] <- ranks[first_pos_in_valid]
+      rank_ok <- ranks == expected_rank[v_ids]
+      if (!all(rank_ok)) {
+        v_ids <- v_ids[rank_ok]
+        v_strs <- v_strs[rank_ok]
+        ranks <- ranks[rank_ok]
+      }
+
+      unique_ranks <- unique(ranks)
+      for (rk in unique_ranks) {
+        if (rk == 0L) {
+          next
+        }
+        sel <- ranks == rk
+        r_ids <- v_ids[sel]
+        r_strs <- v_strs[sel]
+        if (rk == 1L) {
+          vals <- suppressWarnings(as.integer(r_strs))
+          if (!anyDuplicated(r_ids)) {
+            par_dims[r_ids] <- as.list(vals)
+          } else {
+            # Ordering with na.last = TRUE puts max (or NA if any NA exists) last per group,
+            # matching element-wise pmax(cur, idx) semantics exactly.
+            o <- order(r_ids, vals, na.last = TRUE)
+            ids_s <- r_ids[o]
+            vals_s <- vals[o]
+            last_in_grp <- c(ids_s[-length(ids_s)] != ids_s[-1L], TRUE)
+            par_dims[ids_s[last_in_grp]] <- as.list(vals_s[last_in_grp])
+          }
+        } else {
+          tokens <- unlist(strsplit(r_strs, ",", fixed = TRUE), use.names = FALSE)
+          mat <- matrix(suppressWarnings(as.integer(tokens)), nrow = rk)
+          if (!anyDuplicated(r_ids)) {
+            par_dims[r_ids] <- unname(split(mat, rep(seq_along(r_ids), each = rk)))
+          } else {
+            n_g <- length(unique(r_ids))
+            dim_mat <- matrix(integer(rk * n_g), nrow = rk, ncol = n_g)
+            grp_ids <- integer(n_g)
+            for (d in seq_len(rk)) {
+              vals_d <- mat[d, ]
+              o <- order(r_ids, vals_d, na.last = TRUE)
+              ids_s <- r_ids[o]
+              vals_s <- vals_d[o]
+              last_in_grp <- c(ids_s[-length(ids_s)] != ids_s[-1L], TRUE)
+              if (d == 1L) {
+                grp_ids <- ids_s[last_in_grp]
+              }
+              dim_mat[d, ] <- vals_s[last_in_grp]
+            }
+            par_dims[grp_ids] <- unname(split(dim_mat, rep(seq_len(n_g), each = rk)))
+          }
+        }
       }
     }
   }

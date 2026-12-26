@@ -136,3 +136,41 @@ pub const fn v06_walnuts_smooth_disable(
         0
     }
 }
+
+/// High-dimensional adaptive production tree-depth cap (`7`, `8`, or `10`).
+///
+/// For `dim <= 200`, or when Stage 2 did not saturate deep trees (`s2_saturated == 0`), or when
+/// Stage 2 mixing was not clean (`s2_mix_clean == 0`), always returns `10` so low/medium-D
+/// targets and hard/slow-mixing high-D targets retain full depth-10 trajectories.
+///
+/// When `dim > 200`, `s2_saturated == 1`, and `s2_mix_clean == 1`:
+/// - Returns `7` (`<= 127` leaps) iff Stage 3 (run at depth 7 under the frozen metric) achieved
+///   clean R-hat (`s3_rhat_clean == 1`), healthy bulk ESS (`s3_ess_ok == 1`), zero persistent
+///   roughness (`stage3_rough == 0`), and balanced chain depths (`uneven_depth == 0`).
+/// - Returns `8` (`<= 255` leaps) iff Stage 3 achieved clean R-hat (`s3_rhat_clean == 1`) and
+///   `stage3_rough == 0` while `s3_ess_ok != 1 || uneven_depth != 0`.
+/// - Otherwise returns `10` so poor Stage-3 mixing at depth 7 escalates back to full depth 10.
+pub const fn v06_production_max_tree_depth(
+    dim: u32,
+    s2_saturated: u32,
+    s2_mix_clean: u32,
+    s3_rhat_clean: u32,
+    s3_ess_ok: u32,
+    stage3_rough: u32,
+    uneven_depth: u32,
+) -> u32 {
+    if dim > 200
+        && s2_saturated == 1
+        && s2_mix_clean == 1
+        && s3_rhat_clean == 1
+        && stage3_rough == 0
+    {
+        if s3_ess_ok == 1 && uneven_depth == 0 {
+            7
+        } else {
+            8
+        }
+    } else {
+        10
+    }
+}

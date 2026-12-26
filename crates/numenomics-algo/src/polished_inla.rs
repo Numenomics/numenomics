@@ -11,7 +11,11 @@
 
 use std::sync::Arc;
 
-use faer::Mat;
+use faer::linalg::matmul::matmul;
+use faer::linalg::triangular_solve::{
+    solve_lower_triangular_in_place, solve_upper_triangular_in_place,
+};
+use faer::{Accum, Mat, MatMut, Par};
 use numenomics_core::cert::GuaranteeLevel;
 use numenomics_core::oracle::{
     DensityEvaluator, DensityOracle, DerivativeSource, EvalOutcome, GradEvaluator,
@@ -29,8 +33,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::math::{
     can_report_evidence, dot, log_sum_exp, make_provenance, mvt_log_norm, sample_chi2,
-    solve_chol_in_place, solve_upper_transpose_in_place, stabilized_cholesky,
+    stabilized_cholesky,
 };
+
+/// Tile size for batched BLAS-3 proposal TRSM and Schur-shift GEMM.
+const INLA_BATCH_SIZE: usize = 64;
 
 /// How Paper 08 partitions parameters into latent Gaussian block `x` and hyperparameter block `phi`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -293,21 +300,26 @@ where
     }
 }
 
-/// Reusable per-worker scratch buffers for Paper 08 INLA proposal draws.
-struct InlaScratch {
-    phi: Vec<f64>,
-    cond_mean_x: Vec<f64>,
-    x_draw: Vec<f64>,
-    z_buf: Vec<f64>,
+/// Reusable per-worker scratch buffers for Paper 08 batched INLA proposal draws.
+struct InlaBatchScratch {
+    z_h_mat: Mat<f64>,
+    z_x_mat: Mat<f64>,
+    shift_x_mat: Mat<f64>,
+    scale_h: Vec<f64>,
+    scale_x: Vec<f64>,
+    log_q: Vec<f64>,
 }
 
-impl InlaScratch {
-    fn new(n_x: usize, n_h: usize) -> Self {
+impl InlaBatchScratch {
+    fn new(n_x: usize, n_h: usize, batch_cap: usize) -> Self {
+        let cap = batch_cap.max(1);
         Self {
-            phi: vec![0.0; n_h],
-            cond_mean_x: vec![0.0; n_x],
-            x_draw: vec![0.0; n_x],
-            z_buf: vec![0.0; n_x.max(n_h)],
+            z_h_mat: Mat::zeros(n_h, cap),
+            z_x_mat: Mat::zeros(n_x, cap),
+            shift_x_mat: Mat::zeros(n_x, cap),
+            scale_h: vec![0.0; cap],
+            scale_x: vec![0.0; cap],
+            log_q: vec![0.0; cap],
         }
     }
 }
@@ -383,28 +395,22 @@ impl InlaLaplaceFactor {
                     .to_owned(),
             })?;
 
-        let mut schur_map = Mat::zeros(n_x, n_h);
-        let mut col_buf = vec![0.0; n_x];
-        for c in 0..n_h {
-            for r in 0..n_x {
-                col_buf[r] = p_xh[(r, c)];
-            }
-            solve_chol_in_place(&l_pxx, &mut col_buf);
-            for r in 0..n_x {
-                schur_map[(r, c)] = col_buf[r];
-            }
-        }
+        // BLAS-3 Cholesky Schur complement (`Par::Seq`):
+        //   1. Y = L_pxx^{-1} P_xh            (lower TRSM)
+        //   2. P_marg_hh = P_hh - Y^T Y        (GEMM)
+        //   3. schur_map = L_pxx^{-T} Y        (upper TRSM)
+        let mut y = p_xh;
+        solve_lower_triangular_in_place(l_pxx.as_ref(), y.as_mut(), Par::Seq);
 
-        let mut p_marg_hh = p_hh.clone();
-        for i in 0..n_h {
-            for j in 0..n_h {
-                let mut dot_val = 0.0;
-                for r in 0..n_x {
-                    dot_val += p_xh[(r, i)] * schur_map[(r, j)];
-                }
-                p_marg_hh[(i, j)] -= dot_val;
-            }
-        }
+        let mut p_marg_hh = p_hh;
+        matmul(
+            p_marg_hh.as_mut(),
+            Accum::Add,
+            y.transpose(),
+            y.as_ref(),
+            -1.0,
+            Par::Seq,
+        );
         for i in 0..n_h {
             for j in (i + 1)..n_h {
                 let avg = f64::midpoint(p_marg_hh[(i, j)], p_marg_hh[(j, i)]);
@@ -412,6 +418,9 @@ impl InlaLaplaceFactor {
                 p_marg_hh[(j, i)] = avg;
             }
         }
+
+        let mut schur_map = y;
+        solve_upper_triangular_in_place(l_pxx.transpose(), schur_map.as_mut(), Par::Seq);
 
         let (l_phh, log_det_phh) =
             stabilized_cholesky(&p_marg_hh).ok_or_else(|| OracleError::DomainError {
@@ -441,54 +450,205 @@ impl InlaLaplaceFactor {
         })
     }
 
-    /// Draw one joint proposal `(x, phi)` using reusable `scratch` and return its exact importance log-weight.
+    /// Draw a contiguous batch of `b_len` joint proposals `(x, phi)` with exact per-particle
+    /// `Substream` RNG sequencing using batched BLAS-3 TRSM and Schur-shift GEMM (`Par::Seq`).
+    #[allow(
+        clippy::cast_precision_loss,
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        clippy::similar_names
+    )]
+    fn draw_proposal_batch<E: DensityEvaluator>(
+        &self,
+        eval: &mut E,
+        config: &PolishedInlaConfig,
+        seed: u64,
+        phase: PhaseDomain,
+        start_idx: usize,
+        b_len: usize,
+        scratch: &mut InlaBatchScratch,
+        particles_chunk: &mut [f64],
+        log_weights_out: &mut [f64],
+        mut u_acc_out: Option<&mut [f64]>,
+    ) -> Result<(), OracleError> {
+        if b_len == 0 {
+            return Ok(());
+        }
+        let n_x = self.latent_idx.len();
+        let n_h = self.hyper_idx.len();
+        let dim = n_x + n_h;
+        let half_df_h_plus_d = f64::midpoint(config.hyper_df, n_h as f64);
+        let half_df_x_plus_d = f64::midpoint(config.latent_df, n_x as f64);
+
+        // 1. Sample exact per-particle RNG draws in identical Substream order.
+        for k in 0..b_len {
+            let mut rng = Substream::new(seed, phase, 0, (start_idx + k) as u64);
+
+            let chi2_h = sample_chi2(config.hyper_df, &mut rng);
+            scratch.scale_h[k] = (config.hyper_df / chi2_h).sqrt();
+            let zh_col = scratch
+                .z_h_mat
+                .col_mut(k)
+                .try_as_col_major_mut()
+                .expect("faer Mat column is contiguous")
+                .as_slice_mut();
+            rng.fill_normal_f64(zh_col);
+            let zh_norm_sq = dot(zh_col, zh_col);
+            let log_q_h = self.log_norm_h - half_df_h_plus_d * (zh_norm_sq / chi2_h).ln_1p();
+
+            let chi2_x = sample_chi2(config.latent_df, &mut rng);
+            scratch.scale_x[k] = (config.latent_df / chi2_x).sqrt();
+            let zx_col = scratch
+                .z_x_mat
+                .col_mut(k)
+                .try_as_col_major_mut()
+                .expect("faer Mat column is contiguous")
+                .as_slice_mut();
+            rng.fill_normal_f64(zx_col);
+            let zx_norm_sq = dot(zx_col, zx_col);
+            let log_q_x = self.log_norm_x - half_df_x_plus_d * (zx_norm_sq / chi2_x).ln_1p();
+
+            scratch.log_q[k] = log_q_h + log_q_x;
+
+            if let Some(ref mut u_out) = u_acc_out {
+                u_out[k] = rng.uniform_f64();
+            }
+        }
+
+        // 2. Batched BLAS-3 upper TRSM for L_phh^T U_h = Z_h, then scale columns to dphi = scale_h * U_h.
+        solve_upper_triangular_in_place(
+            self.l_phh.transpose(),
+            scratch.z_h_mat.subcols_mut(0, b_len),
+            Par::Seq,
+        );
+        for k in 0..b_len {
+            let sh = scratch.scale_h[k];
+            let col = scratch
+                .z_h_mat
+                .col_mut(k)
+                .try_as_col_major_mut()
+                .expect("faer Mat column is contiguous")
+                .as_slice_mut();
+            for v in col.iter_mut() {
+                *v *= sh;
+            }
+        }
+
+        // 3. Batched BLAS-3 GEMM for Schur conditional mean shift: shift_x = -schur_map * dphi.
+        matmul(
+            scratch.shift_x_mat.subcols_mut(0, b_len),
+            Accum::Replace,
+            self.schur_map.as_ref(),
+            scratch.z_h_mat.subcols(0, b_len),
+            -1.0,
+            Par::Seq,
+        );
+
+        // 4. Batched BLAS-3 upper TRSM for L_pxx^T U_x = Z_x.
+        solve_upper_triangular_in_place(
+            self.l_pxx.transpose(),
+            scratch.z_x_mat.subcols_mut(0, b_len),
+            Par::Seq,
+        );
+
+        // 5. Assemble each particle and evaluate target log-density.
+        for k in 0..b_len {
+            let slot = &mut particles_chunk[k * dim..(k + 1) * dim];
+            let sx = scratch.scale_x[k];
+            let shift_col = scratch
+                .shift_x_mat
+                .col(k)
+                .try_as_col_major()
+                .expect("faer Mat column is contiguous")
+                .as_slice();
+            let ux_col = scratch
+                .z_x_mat
+                .col(k)
+                .try_as_col_major()
+                .expect("faer Mat column is contiguous")
+                .as_slice();
+            for (r, &ir) in self.latent_idx.iter().enumerate() {
+                slot[ir] = self.mode_x[r] + shift_col[r] + sx * ux_col[r];
+            }
+            let dphi_col = scratch
+                .z_h_mat
+                .col(k)
+                .try_as_col_major()
+                .expect("faer Mat column is contiguous")
+                .as_slice();
+            for (c, &ic) in self.hyper_idx.iter().enumerate() {
+                slot[ic] = self.mode_h[c] + dphi_col[c];
+            }
+
+            let log_q_joint = scratch.log_q[k];
+            log_weights_out[k] = match eval.log_density(slot) {
+                Ok(EvalOutcome::Finite(lp)) if lp.is_finite() => lp - log_q_joint,
+                Ok(EvalOutcome::OutsideSupport | EvalOutcome::Finite(_))
+                | Err(OracleError::DomainError { .. }) => f64::NEG_INFINITY,
+                Err(fatal) => return Err(fatal),
+            };
+        }
+        Ok(())
+    }
+
+    /// Draw one joint proposal `(x, phi)` via contiguous column-major BLAS-3 TRSM/GEMV (`Par::Seq`).
+    #[allow(dead_code)]
     fn draw_proposal<E: DensityEvaluator>(
         &self,
         eval: &mut E,
         config: &PolishedInlaConfig,
         rng: &mut Substream,
-        scratch: &mut InlaScratch,
+        scratch: &mut InlaBatchScratch,
         theta_out: &mut [f64],
     ) -> Result<f64, OracleError> {
         let n_x = self.latent_idx.len();
         let n_h = self.hyper_idx.len();
-        let log_q_h = sample_prec_chol_mvt(
-            &self.mode_h,
+        let log_q_h = sample_prec_chol_mvt_col(
             &self.l_phh,
             config.hyper_df,
             self.log_norm_h,
             rng,
-            &mut scratch.z_buf,
-            &mut scratch.phi,
+            scratch.z_h_mat.subcols_mut(0, 1),
         );
-
-        // Conditional latent mode via Schur linear shift: x_hat(phi) = mode_x - M * (phi - mode_h).
-        scratch.cond_mean_x.copy_from_slice(&self.mode_x);
-        for (r, mean_r) in scratch.cond_mean_x.iter_mut().enumerate().take(n_x) {
-            let mut shift = 0.0;
-            for (c, &phi_c) in scratch.phi.iter().enumerate().take(n_h) {
-                shift += self.schur_map[(r, c)] * (phi_c - self.mode_h[c]);
-            }
-            *mean_r -= shift;
-        }
-
-        let log_q_x = sample_prec_chol_mvt(
-            &scratch.cond_mean_x,
+        matmul(
+            scratch.shift_x_mat.subcols_mut(0, 1),
+            Accum::Replace,
+            self.schur_map.as_ref(),
+            scratch.z_h_mat.subcols(0, 1),
+            -1.0,
+            Par::Seq,
+        );
+        let log_q_x = sample_prec_chol_mvt_col(
             &self.l_pxx,
             config.latent_df,
             self.log_norm_x,
             rng,
-            &mut scratch.z_buf,
-            &mut scratch.x_draw,
+            scratch.z_x_mat.subcols_mut(0, 1),
         );
-
-        for (r, &ir) in self.latent_idx.iter().enumerate() {
-            theta_out[ir] = scratch.x_draw[r];
+        let shift_col = scratch
+            .shift_x_mat
+            .col(0)
+            .try_as_col_major()
+            .expect("faer Mat column is contiguous")
+            .as_slice();
+        let dx_col = scratch
+            .z_x_mat
+            .col(0)
+            .try_as_col_major()
+            .expect("faer Mat column is contiguous")
+            .as_slice();
+        for (r, &ir) in self.latent_idx.iter().enumerate().take(n_x) {
+            theta_out[ir] = self.mode_x[r] + shift_col[r] + dx_col[r];
         }
-        for (c, &ic) in self.hyper_idx.iter().enumerate() {
-            theta_out[ic] = scratch.phi[c];
+        let dphi_col = scratch
+            .z_h_mat
+            .col(0)
+            .try_as_col_major()
+            .expect("faer Mat column is contiguous")
+            .as_slice();
+        for (c, &ic) in self.hyper_idx.iter().enumerate().take(n_h) {
+            theta_out[ic] = self.mode_h[c] + dphi_col[c];
         }
-
         let log_q_joint = log_q_h + log_q_x;
         match eval.log_density(theta_out) {
             Ok(EvalOutcome::Finite(lp)) if lp.is_finite() => Ok(lp - log_q_joint),
@@ -556,36 +716,44 @@ fn assemble_polished_inla_result(
     })
 }
 
-/// Sample a multivariate Student-`t(df, mean, (L_prec L_prec^T)^{-1})` vector directly from
-/// precision Cholesky `L_prec` (zero matrix inversion, zero allocations) and return its exact log-density.
-#[allow(clippy::cast_precision_loss)]
-fn sample_prec_chol_mvt(
-    mean: &[f64],
+/// Sample zero-mean multivariate Student-`t(df, 0, (L_prec L_prec^T)^{-1})` directly into a
+/// contiguous `d x 1` column via `faer` upper TRSM (`Par::Seq`) and return its exact log-density.
+#[allow(clippy::cast_precision_loss, dead_code)]
+fn sample_prec_chol_mvt_col(
     l_prec: &Mat<f64>,
     df: f64,
     log_norm: f64,
     rng: &mut Substream,
-    z_buf: &mut [f64],
-    out: &mut [f64],
+    mut col_mat: MatMut<'_, f64>,
 ) -> f64 {
-    let d = mean.len();
+    let d = l_prec.nrows();
     let chi2 = sample_chi2(df, rng);
     let scale = (df / chi2).sqrt();
-    let z = &mut z_buf[..d];
-    rng.fill_normal_f64(z);
-    let z_norm_sq = dot(z, z);
-    // Solve L_prec^T u = z in-place so Cov(u) = (L_prec L_prec^T)^{-1} = P^{-1}.
-    solve_upper_transpose_in_place(l_prec, z);
-    for i in 0..d {
-        out[i] = mean[i] + scale * z[i];
+    let z_norm_sq = {
+        let z = col_mat
+            .as_mut()
+            .col_mut(0)
+            .try_as_col_major_mut()
+            .expect("faer Mat column is contiguous")
+            .as_slice_mut();
+        rng.fill_normal_f64(z);
+        dot(z, z)
+    };
+    solve_upper_triangular_in_place(l_prec.transpose(), col_mat.as_mut(), Par::Seq);
+    let out = col_mat
+        .col_mut(0)
+        .try_as_col_major_mut()
+        .expect("faer Mat column is contiguous")
+        .as_slice_mut();
+    for v in out.iter_mut() {
+        *v *= scale;
     }
-    // ||L_prec^T (out - mean)||^2 / df = (scale^2 * ||z_orig||^2) / df = z_norm_sq / chi2.
     let half_df_plus_d = f64::midpoint(df, d as f64);
     log_norm - half_df_plus_d * (z_norm_sq / chi2).ln_1p()
 }
 
 /// Core Paper 08 Polished Black-Box INLA implementation parameterized by a negative-Hessian provider.
-#[allow(clippy::cast_precision_loss)]
+#[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
 fn execute_polished_inla_core<O, E, H>(
     run: &PreparedRun<'_, O, InferencePlan>,
     config: &PolishedInlaConfig,
@@ -614,17 +782,30 @@ where
     // 2-3. Partition and compute Laplace / Schur-complement factors.
     let factor = InlaLaplaceFactor::build(dim, config, &mode, &prec_full)?;
 
-    // 4. Production importance draws in `PhaseDomain::Production`.
+    // 4. Production importance draws in `PhaseDomain::Production` tiled in chunks of `INLA_BATCH_SIZE`.
     let n_particles = plan.n_draws;
     let mut particles = vec![0.0; n_particles * dim];
-    let mut log_weights = Vec::with_capacity(n_particles);
-    let mut scratch = InlaScratch::new(factor.latent_idx.len(), factor.hyper_idx.len());
+    let mut log_weights = vec![0.0; n_particles];
+    let batch_cap = INLA_BATCH_SIZE.min(n_particles.max(1));
+    let mut scratch =
+        InlaBatchScratch::new(factor.latent_idx.len(), factor.hyper_idx.len(), batch_cap);
 
-    for i in 0..n_particles {
-        let mut rng = Substream::new(plan.seed, PhaseDomain::Production, 0, i as u64);
-        let slot = &mut particles[i * dim..(i + 1) * dim];
-        let lw = factor.draw_proposal(eval, config, &mut rng, &mut scratch, slot)?;
-        log_weights.push(lw);
+    let mut start = 0_usize;
+    while start < n_particles {
+        let b_len = (n_particles - start).min(INLA_BATCH_SIZE);
+        factor.draw_proposal_batch(
+            eval,
+            config,
+            plan.seed,
+            PhaseDomain::Production,
+            start,
+            b_len,
+            &mut scratch,
+            &mut particles[start * dim..(start + b_len) * dim],
+            &mut log_weights[start..start + b_len],
+            None,
+        )?;
+        start += b_len;
     }
 
     // 5. Paper 14 HzPsis with Paper 08's mandatory `TiedWeightsPolicy::Undefined`!
@@ -655,7 +836,9 @@ where
     let mut imh_accept_rate = None;
     if needs_polish && n_particles > 0 {
         let mut cur_theta = vec![0.0; dim];
-        let mut prop_theta = vec![0.0; dim];
+        let mut prop_chunk = vec![0.0; batch_cap * dim];
+        let mut prop_lws = vec![0.0; batch_cap];
+        let mut u_accs = vec![0.0; batch_cap];
         // Initialize from highest-weight production particle.
         let best_idx = log_weights
             .iter()
@@ -666,23 +849,39 @@ where
         let mut cur_lw = log_weights[best_idx];
 
         let mut accepted = 0_usize;
-        for i in 0..n_particles {
-            let mut rng = Substream::new(plan.seed, PhaseDomain::Resampling, 0, i as u64);
-            let prop_lw =
-                factor.draw_proposal(eval, config, &mut rng, &mut scratch, &mut prop_theta)?;
-            let log_alpha = if cur_lw.is_finite() {
-                (prop_lw - cur_lw).min(0.0)
-            } else if prop_lw.is_finite() {
-                0.0
-            } else {
-                f64::NEG_INFINITY
-            };
-            if log_alpha.is_finite() && rng.uniform_f64().ln() < log_alpha {
-                cur_theta.copy_from_slice(&prop_theta);
-                cur_lw = prop_lw;
-                accepted += 1;
+        let mut start_p = 0_usize;
+        while start_p < n_particles {
+            let b_len = (n_particles - start_p).min(INLA_BATCH_SIZE);
+            factor.draw_proposal_batch(
+                eval,
+                config,
+                plan.seed,
+                PhaseDomain::Resampling,
+                start_p,
+                b_len,
+                &mut scratch,
+                &mut prop_chunk[..b_len * dim],
+                &mut prop_lws[..b_len],
+                Some(&mut u_accs[..b_len]),
+            )?;
+            for k in 0..b_len {
+                let prop_lw = prop_lws[k];
+                let log_alpha = if cur_lw.is_finite() {
+                    (prop_lw - cur_lw).min(0.0)
+                } else if prop_lw.is_finite() {
+                    0.0
+                } else {
+                    f64::NEG_INFINITY
+                };
+                if log_alpha.is_finite() && u_accs[k].ln() < log_alpha {
+                    cur_theta.copy_from_slice(&prop_chunk[k * dim..(k + 1) * dim]);
+                    cur_lw = prop_lw;
+                    accepted += 1;
+                }
+                let i = start_p + k;
+                particles[i * dim..(i + 1) * dim].copy_from_slice(&cur_theta);
             }
-            particles[i * dim..(i + 1) * dim].copy_from_slice(&cur_theta);
+            start_p += b_len;
         }
         // IMH polish replaces particles with unweighted MCMC draws; reset log-weights to uniform 0.0
         // while preserving the pre-polish IS `log_evidence_est` separately.
@@ -739,27 +938,47 @@ where
     // 2-3. Partition and compute Laplace / Schur-complement factors.
     let factor = InlaLaplaceFactor::build(dim, config, &mode, &prec_full)?;
 
-    // 4. Production importance draws in `PhaseDomain::Production`.
+    // 4. Production importance draws in `PhaseDomain::Production` tiled in chunks of `INLA_BATCH_SIZE`
+    //    so parallel and serial paths share the exact same BLAS-3 TRSM/GEMM batches (bit-identical).
     let n_particles = plan.n_draws;
     let seed = plan.seed;
     let n_x = factor.latent_idx.len();
     let n_h = factor.hyper_idx.len();
+    let batch_cap = INLA_BATCH_SIZE.min(n_particles.max(1));
 
     #[cfg(feature = "parallel")]
     let (mut particles, mut log_weights) = {
         let mut particles = vec![0.0; n_particles * dim];
         let mut log_weights = vec![0.0; n_particles];
         particles
-            .par_chunks_mut(dim)
-            .zip(log_weights.par_iter_mut())
+            .par_chunks_mut(INLA_BATCH_SIZE * dim)
+            .zip(log_weights.par_chunks_mut(INLA_BATCH_SIZE))
             .enumerate()
             .try_for_each_init(
-                || (oracle.spawn_worker_evaluator(), InlaScratch::new(n_x, n_h)),
-                |(eval_res, scratch), (i, (slot, lw_out))| -> Result<(), OracleError> {
+                || {
+                    (
+                        oracle.spawn_worker_evaluator(),
+                        InlaBatchScratch::new(n_x, n_h, batch_cap),
+                    )
+                },
+                |(eval_res, scratch),
+                 (chunk_idx, (p_chunk, lw_chunk))|
+                 -> Result<(), OracleError> {
                     let eval = eval_res.as_mut().map_err(|e| e.clone())?;
-                    let mut rng = Substream::new(seed, PhaseDomain::Production, 0, i as u64);
-                    *lw_out = factor.draw_proposal(eval, config, &mut rng, scratch, slot)?;
-                    Ok(())
+                    let start = chunk_idx * INLA_BATCH_SIZE;
+                    let b_len = lw_chunk.len();
+                    factor.draw_proposal_batch(
+                        eval,
+                        config,
+                        seed,
+                        PhaseDomain::Production,
+                        start,
+                        b_len,
+                        scratch,
+                        p_chunk,
+                        lw_chunk,
+                        None,
+                    )
                 },
             )?;
         (particles, log_weights)
@@ -768,14 +987,25 @@ where
     #[cfg(not(feature = "parallel"))]
     let (mut particles, mut log_weights) = {
         let mut eval = oracle.spawn_worker_evaluator()?;
-        let mut scratch = InlaScratch::new(n_x, n_h);
+        let mut scratch = InlaBatchScratch::new(n_x, n_h, batch_cap);
         let mut particles = vec![0.0; n_particles * dim];
-        let mut log_weights = Vec::with_capacity(n_particles);
-        for i in 0..n_particles {
-            let mut rng = Substream::new(seed, PhaseDomain::Production, 0, i as u64);
-            let slot = &mut particles[i * dim..(i + 1) * dim];
-            let lw = factor.draw_proposal(&mut eval, config, &mut rng, &mut scratch, slot)?;
-            log_weights.push(lw);
+        let mut log_weights = vec![0.0; n_particles];
+        let mut start = 0_usize;
+        while start < n_particles {
+            let b_len = (n_particles - start).min(INLA_BATCH_SIZE);
+            factor.draw_proposal_batch(
+                &mut eval,
+                config,
+                seed,
+                PhaseDomain::Production,
+                start,
+                b_len,
+                &mut scratch,
+                &mut particles[start * dim..(start + b_len) * dim],
+                &mut log_weights[start..start + b_len],
+                None,
+            )?;
+            start += b_len;
         }
         (particles, log_weights)
     };
@@ -814,48 +1044,74 @@ where
         let mut cur_theta = particles[best_idx * dim..(best_idx + 1) * dim].to_vec();
         let mut cur_lw = log_weights[best_idx];
 
-        // Independent Metropolis-Hastings proposals are embarrassingly parallel across i;
-        // only the O(n_particles) accept/reject scan is sequential, guaranteeing bit-identity.
+        // Independent Metropolis-Hastings proposals are tiled identically to the serial path,
+        // guaranteeing bit-identical acceptance decisions and trajectories.
+        let mut prop_all = vec![0.0; n_particles * dim];
+        let mut prop_lws = vec![0.0; n_particles];
+        let mut u_accs = vec![0.0; n_particles];
+
         #[cfg(feature = "parallel")]
-        let proposals: Vec<(Vec<f64>, f64, f64)> = (0..n_particles)
-            .into_par_iter()
-            .map_init(
-                || (oracle.spawn_worker_evaluator(), InlaScratch::new(n_x, n_h)),
-                |(eval_res, scratch), i| {
-                    let eval = eval_res.as_mut().map_err(|e| e.clone())?;
-                    let mut rng = Substream::new(seed, PhaseDomain::Resampling, 0, i as u64);
-                    let mut prop_theta = vec![0.0; dim];
-                    let prop_lw =
-                        factor.draw_proposal(eval, config, &mut rng, scratch, &mut prop_theta)?;
-                    let u_acc = rng.uniform_f64();
-                    Ok((prop_theta, prop_lw, u_acc))
-                },
-            )
-            .collect::<Result<Vec<_>, OracleError>>()?;
+        {
+            prop_all
+                .par_chunks_mut(INLA_BATCH_SIZE * dim)
+                .zip(prop_lws.par_chunks_mut(INLA_BATCH_SIZE))
+                .zip(u_accs.par_chunks_mut(INLA_BATCH_SIZE))
+                .enumerate()
+                .try_for_each_init(
+                    || {
+                        (
+                            oracle.spawn_worker_evaluator(),
+                            InlaBatchScratch::new(n_x, n_h, batch_cap),
+                        )
+                    },
+                    |(eval_res, scratch),
+                     (chunk_idx, ((p_chunk, lw_chunk), u_chunk))|
+                     -> Result<(), OracleError> {
+                        let eval = eval_res.as_mut().map_err(|e| e.clone())?;
+                        let start = chunk_idx * INLA_BATCH_SIZE;
+                        let b_len = lw_chunk.len();
+                        factor.draw_proposal_batch(
+                            eval,
+                            config,
+                            seed,
+                            PhaseDomain::Resampling,
+                            start,
+                            b_len,
+                            scratch,
+                            p_chunk,
+                            lw_chunk,
+                            Some(u_chunk),
+                        )
+                    },
+                )?;
+        }
 
         #[cfg(not(feature = "parallel"))]
-        let proposals: Vec<(Vec<f64>, f64, f64)> = {
+        {
             let mut eval = oracle.spawn_worker_evaluator()?;
-            let mut scratch = InlaScratch::new(n_x, n_h);
-            let mut out = Vec::with_capacity(n_particles);
-            for i in 0..n_particles {
-                let mut rng = Substream::new(seed, PhaseDomain::Resampling, 0, i as u64);
-                let mut prop_theta = vec![0.0; dim];
-                let prop_lw = factor.draw_proposal(
+            let mut scratch = InlaBatchScratch::new(n_x, n_h, batch_cap);
+            let mut start_p = 0_usize;
+            while start_p < n_particles {
+                let b_len = (n_particles - start_p).min(INLA_BATCH_SIZE);
+                factor.draw_proposal_batch(
                     &mut eval,
                     config,
-                    &mut rng,
+                    seed,
+                    PhaseDomain::Resampling,
+                    start_p,
+                    b_len,
                     &mut scratch,
-                    &mut prop_theta,
+                    &mut prop_all[start_p * dim..(start_p + b_len) * dim],
+                    &mut prop_lws[start_p..start_p + b_len],
+                    Some(&mut u_accs[start_p..start_p + b_len]),
                 )?;
-                let u_acc = rng.uniform_f64();
-                out.push((prop_theta, prop_lw, u_acc));
+                start_p += b_len;
             }
-            out
-        };
+        }
 
         let mut accepted = 0_usize;
-        for (i, (prop_theta, prop_lw, u_acc)) in proposals.into_iter().enumerate() {
+        for i in 0..n_particles {
+            let prop_lw = prop_lws[i];
             let log_alpha = if cur_lw.is_finite() {
                 (prop_lw - cur_lw).min(0.0)
             } else if prop_lw.is_finite() {
@@ -863,8 +1119,8 @@ where
             } else {
                 f64::NEG_INFINITY
             };
-            if log_alpha.is_finite() && u_acc.ln() < log_alpha {
-                cur_theta.copy_from_slice(&prop_theta);
+            if log_alpha.is_finite() && u_accs[i].ln() < log_alpha {
+                cur_theta.copy_from_slice(&prop_all[i * dim..(i + 1) * dim]);
                 cur_lw = prop_lw;
                 accepted += 1;
             }
@@ -1015,4 +1271,167 @@ where
         DerivativeSource::FiniteDifference,
         |oracle, theta| fd_neg_hessian_parallel(oracle, theta, h),
     )
+}
+
+#[cfg(test)]
+mod win20_unit_parity {
+    use super::*;
+    use crate::math::solve_chol_in_place;
+
+    struct UnitQuadEval(usize);
+    impl DensityEvaluator for UnitQuadEval {
+        fn dim(&self) -> usize {
+            self.0
+        }
+        fn log_density(&mut self, theta: &[f64]) -> Result<EvalOutcome<f64>, OracleError> {
+            let s: f64 = theta.iter().map(|x| x * x).sum();
+            Ok(EvalOutcome::Finite(-0.5 * s))
+        }
+    }
+
+    #[test]
+    #[allow(
+        clippy::cast_precision_loss,
+        clippy::too_many_lines,
+        clippy::similar_names
+    )]
+    fn inla_build_and_batched_vs_single_draw_parity() {
+        faer::set_global_parallelism(faer::Par::Seq);
+        for &(n_x, n_h) in &[(1usize, 1usize), (13, 5), (24, 8)] {
+            let dim = n_x + n_h;
+            let mut prec = Mat::zeros(dim, dim);
+            for i in 0..dim {
+                prec[(i, i)] = 5.0 + 0.2 * i as f64;
+                if i + 1 < dim {
+                    prec[(i, i + 1)] = 0.4;
+                    prec[(i + 1, i)] = 0.4;
+                }
+            }
+            for r in 0..n_x {
+                for c in 0..n_h {
+                    let v = 0.15 / (1.0 + ((r + c) % 5) as f64);
+                    prec[(r, n_x + c)] += v;
+                    prec[(n_x + c, r)] += v;
+                }
+            }
+            let mode: Vec<f64> = (0..dim).map(|i| 0.1 * i as f64 - 0.5).collect();
+            let cfg = PolishedInlaConfig {
+                partition: PartitionMode::UserSupplied {
+                    latent_indices: (0..n_x).collect(),
+                    hyper_indices: (n_x..dim).collect(),
+                },
+                ..PolishedInlaConfig::default()
+            };
+            let factor = InlaLaplaceFactor::build(dim, &cfg, &mode, &prec).unwrap();
+
+            // Scalar reference for schur_map and P_marg_hh.
+            let mut p_xx = Mat::zeros(n_x, n_x);
+            let mut p_xh = Mat::zeros(n_x, n_h);
+            let mut p_hh = Mat::zeros(n_h, n_h);
+            for r in 0..n_x {
+                for c in 0..n_x {
+                    p_xx[(r, c)] = prec[(r, c)];
+                }
+                for c in 0..n_h {
+                    p_xh[(r, c)] = prec[(r, n_x + c)];
+                }
+            }
+            for r in 0..n_h {
+                for c in 0..n_h {
+                    p_hh[(r, c)] = prec[(n_x + r, n_x + c)];
+                }
+            }
+            let (l_xx, _) = stabilized_cholesky(&p_xx).unwrap();
+            let mut ref_schur = Mat::zeros(n_x, n_h);
+            for c in 0..n_h {
+                let mut col: Vec<f64> = (0..n_x).map(|r| p_xh[(r, c)]).collect();
+                solve_chol_in_place(&l_xx, &mut col);
+                for r in 0..n_x {
+                    ref_schur[(r, c)] = col[r];
+                }
+            }
+            for r in 0..n_x {
+                for c in 0..n_h {
+                    assert!(
+                        (factor.schur_map[(r, c)] - ref_schur[(r, c)]).abs() < 1e-12,
+                        "schur_map mismatch at ({r},{c})"
+                    );
+                }
+            }
+            let mut ref_marg = p_hh.clone();
+            for i in 0..n_h {
+                for j in 0..n_h {
+                    let mut dval = 0.0;
+                    for r in 0..n_x {
+                        dval += p_xh[(r, i)] * ref_schur[(r, j)];
+                    }
+                    ref_marg[(i, j)] -= dval;
+                }
+            }
+            for i in 0..n_h {
+                for j in (i + 1)..n_h {
+                    let avg = f64::midpoint(ref_marg[(i, j)], ref_marg[(j, i)]);
+                    ref_marg[(i, j)] = avg;
+                    ref_marg[(j, i)] = avg;
+                }
+            }
+            let (ref_l_phh, _) = stabilized_cholesky(&ref_marg).unwrap();
+            for i in 0..n_h {
+                for j in 0..n_h {
+                    assert!(
+                        (factor.l_phh[(i, j)] - ref_l_phh[(i, j)]).abs() < 1e-12,
+                        "l_phh mismatch at ({i},{j})"
+                    );
+                }
+            }
+
+            // Batched vs single-draw proposal parity across non-multiple-of-64 counts.
+            for &n_p in &[1usize, 3, 63, 64, 65, 130] {
+                let mut p_batch = vec![0.0; n_p * dim];
+                let mut lw_batch = vec![0.0; n_p];
+                let mut scratch_b = InlaBatchScratch::new(n_x, n_h, INLA_BATCH_SIZE);
+                let mut eval = UnitQuadEval(dim);
+                let mut start = 0;
+                while start < n_p {
+                    let bl = (n_p - start).min(INLA_BATCH_SIZE);
+                    factor
+                        .draw_proposal_batch(
+                            &mut eval,
+                            &cfg,
+                            777,
+                            PhaseDomain::Production,
+                            start,
+                            bl,
+                            &mut scratch_b,
+                            &mut p_batch[start * dim..(start + bl) * dim],
+                            &mut lw_batch[start..start + bl],
+                            None,
+                        )
+                        .unwrap();
+                    start += bl;
+                }
+
+                let mut scratch_1 = InlaBatchScratch::new(n_x, n_h, 1);
+                let mut slot = vec![0.0; dim];
+                for i in 0..n_p {
+                    let mut rng = Substream::new(777, PhaseDomain::Production, 0, i as u64);
+                    let lw_single = factor
+                        .draw_proposal(&mut eval, &cfg, &mut rng, &mut scratch_1, &mut slot)
+                        .unwrap();
+                    assert!(
+                        (lw_batch[i] - lw_single).abs() < 1e-12,
+                        "lw mismatch for n_p={n_p}, i={i}: {} vs {}",
+                        lw_batch[i],
+                        lw_single
+                    );
+                    for j in 0..dim {
+                        assert!(
+                            (p_batch[i * dim + j] - slot[j]).abs() < 1e-12,
+                            "particle mismatch for n_p={n_p}, i={i}, j={j}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }

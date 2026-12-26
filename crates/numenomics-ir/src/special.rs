@@ -4,7 +4,7 @@
 //! a few ULPs relative (or `1e-15` absolute near zeros); the interval layer in
 //! [`crate::interval`] widens these results by explicit safety slack.
 
-use core::f64::consts::{FRAC_2_SQRT_PI, PI};
+use core::f64::consts::PI;
 
 /// `0.5 * ln(2 pi)`.
 pub const HALF_LN_2PI: f64 = 0.918_938_533_204_672_8;
@@ -49,134 +49,23 @@ pub fn logsumexp(xs: &[f64]) -> f64 {
     m + s.ln()
 }
 
-/// Error function `erf(x)` (relative accuracy a few ULPs).
-///
-/// Uses the all-positive-term series `erf(x) = 2x/sqrt(pi) e^{-x^2} sum (2x^2)^n / (2n+1)!!`
-/// for `|x| < 2.5` (no cancellation) and the Lentz continued fraction for `erfc` beyond.
+/// Error function `erf(x)` (relative accuracy `< 1e-14`).
 #[must_use]
 pub fn erf(x: f64) -> f64 {
-    if x.is_nan() {
-        return f64::NAN;
-    }
-    let ax = x.abs();
-    let r = if ax < 2.5 {
-        erf_series(ax)
-    } else {
-        1.0 - erfc_cf(ax)
-    };
-    if x < 0.0 { -r } else { r }
+    numenomics_core::vmath::erf_scalar(x)
 }
 
 /// Complementary error function `erfc(x) = 1 - erf(x)` without cancellation for large `x`.
 #[must_use]
 pub fn erfc(x: f64) -> f64 {
-    if x.is_nan() {
-        return f64::NAN;
-    }
-    if x < 0.0 {
-        return 2.0 - erfc(-x);
-    }
-    if x < 0.5 {
-        1.0 - erf_series(x)
-    } else if x < 2.5 {
-        // erfc = 1 - erf loses at most ~2 decimal digits here; use the continued fraction
-        // for x >= 1.5 where it converges in < 120 steps.
-        if x >= 1.5 {
-            erfc_cf(x)
-        } else {
-            1.0 - erf_series(x)
-        }
-    } else {
-        erfc_cf(x)
-    }
-}
-
-fn erf_series(x: f64) -> f64 {
-    let x2 = x * x;
-    let mut term = 1.0;
-    let mut sum = 1.0;
-    let mut n = 0.0;
-    loop {
-        n += 1.0;
-        term *= 2.0 * x2 / (2.0 * n + 1.0);
-        sum += term;
-        if term < sum * 1e-17 || n > 400.0 {
-            break;
-        }
-    }
-    FRAC_2_SQRT_PI * x * (-x2).exp() * sum
-}
-
-/// `erfc(x)` for `x >= 1.5` via the modified Lentz continued fraction
-/// `erfc(x) = e^{-x^2}/sqrt(pi) * 1/(x + (1/2)/(x + 1/(x + (3/2)/(x + ...))))`.
-///
-/// Uses a 26-bit Veltkamp split `x = x_hi + x_lo` so `x_hi^2` is bit-exact in IEEE-754
-/// `f64`, and factors `e^{-x^2} = (e^{-x^2/2})^2` so division by `f * sqrt(pi)` executes
-/// in full 53-bit normal precision before a single multiplication into the subnormal tail
-/// (`26.6 < x < 27.3`, down to `f64::from_bits(1)`).
-fn erfc_cf(x: f64) -> f64 {
-    if x > 28.0 {
-        return 0.0;
-    }
-    let x_hi = f64::from_bits(x.to_bits() & !0x07FF_FFFF);
-    let del = (x - x_hi) * (x + x_hi);
-    let half_exp = (-0.5 * (x_hi * x_hi)).exp() * (-0.5 * del).exp();
-    (half_exp / (erfc_cf_f(x) * PI.sqrt())) * half_exp
-}
-
-/// Continued-fraction denominator `f` of [`erfc_cf`] (`erfc(x) = e^{-x^2}/(f sqrt(pi))`),
-/// kept separate so that `ln erfc(x) = -x^2 - ln f - ln sqrt(pi)` stays finite far beyond
-/// the range where `erfc` itself underflows (`x >~ 38`).
-fn erfc_cf_f(x: f64) -> f64 {
-    const TINY: f64 = 1e-300;
-    let mut f = x;
-    if f == 0.0 {
-        f = TINY;
-    }
-    let mut c = f;
-    let mut d = 0.0;
-    for k in 1..2000 {
-        let a = f64::from(k) * 0.5;
-        d = x + a * d;
-        if d == 0.0 {
-            d = TINY;
-        }
-        c = x + a / c;
-        if c == 0.0 {
-            c = TINY;
-        }
-        d = 1.0 / d;
-        let delta = c * d;
-        f *= delta;
-        if (delta - 1.0).abs() < 1e-17 {
-            break;
-        }
-    }
-    f
-}
-
-/// `ln erfc(z)` for `z >= 0` without cancellation or underflow.
-fn log_erfc_nonneg(z: f64) -> f64 {
-    if z < 1.5 {
-        erfc(z).ln()
-    } else {
-        -z * z - erfc_cf_f(z).ln() - 0.5 * PI.ln()
-    }
+    numenomics_core::vmath::erfc_scalar(x)
 }
 
 /// Stable `ln Phi(x)` for the standard normal CDF `Phi` (finite in both tails, including
 /// `|x| = 20` and far beyond, where `ln Phi(-x)` would underflow through `erfc`).
 #[must_use]
 pub fn normal_lcdf(x: f64) -> f64 {
-    if x.is_nan() {
-        return f64::NAN;
-    }
-    if x >= 0.0 {
-        // ln(1 - 0.5 erfc(x/sqrt2)); the subtracted term is at most 0.5.
-        (-0.5 * erfc(x * core::f64::consts::FRAC_1_SQRT_2)).ln_1p()
-    } else {
-        -core::f64::consts::LN_2 + log_erfc_nonneg(-x * core::f64::consts::FRAC_1_SQRT_2)
-    }
+    numenomics_core::vmath::normal_lcdf_scalar(x)
 }
 
 /// Stable `ln (1 - Phi(x))`; by symmetry `1 - Phi(x) = Phi(-x)`, so this is exactly
@@ -390,6 +279,28 @@ fn legendre_with_derivative(n: usize, x: f64) -> (f64, f64) {
     (p1, d)
 }
 
+/// Cached 15- and 30-point Gauss–Legendre nodes and weights on `[-1, 1]`.
+///
+/// Pure mathematical constants computed once via [`gauss_legendre`] (bit-exact with
+/// uncached evaluation, zero per-call Newton/trig/heap work).
+fn gl15_30() -> &'static (([f64; 15], [f64; 15]), ([f64; 30], [f64; 30])) {
+    static CACHE: std::sync::OnceLock<(([f64; 15], [f64; 15]), ([f64; 30], [f64; 30]))> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| {
+        let (x15v, w15v) = gauss_legendre(15);
+        let (x30v, w30v) = gauss_legendre(30);
+        let mut x15 = [0.0; 15];
+        let mut w15 = [0.0; 15];
+        let mut x30 = [0.0; 30];
+        let mut w30 = [0.0; 30];
+        x15.copy_from_slice(&x15v);
+        w15.copy_from_slice(&w15v);
+        x30.copy_from_slice(&x30v);
+        w30.copy_from_slice(&w30v);
+        ((x15, w15), (x30, w30))
+    })
+}
+
 /// Globally adaptive Gauss–Legendre quadrature of `f` on `[a, b]`.
 ///
 /// Each panel carries a 30-point estimate and the 15/30-point discrepancy as a
@@ -424,33 +335,39 @@ pub fn integrate_adaptive<F: FnMut(f64) -> f64>(mut f: F, a: f64, b: f64, rel_to
         }
     }
     const MAX_PANELS: usize = 20_000;
-    let (x15, w15) = gauss_legendre(15);
-    let (x30, w30) = gauss_legendre(30);
+    let ((x15, w15), (x30, w30)) = gl15_30();
     let mut eval = |lo: f64, hi: f64| {
         let c = f64::midpoint(lo, hi);
         let h = 0.5 * (hi - lo);
-        let coarse = x15
-            .iter()
-            .zip(&w15)
-            .map(|(&x, &w)| w * f(c + h * x))
-            .sum::<f64>()
-            * h;
+        let mut coarse_sum = 0.0;
+        for i in 0..15 {
+            coarse_sum += w15[i] * f(c + h * x15[i]);
+        }
+        let coarse = coarse_sum * h;
         let (mut fine, mut l1) = (0.0, 0.0);
-        for (&x, &w) in x30.iter().zip(&w30) {
-            let v = w * f(c + h * x);
+        for i in 0..30 {
+            let v = w30[i] * f(c + h * x30[i]);
             fine += v;
             l1 += v.abs();
         }
+        let val = fine * h;
         Panel {
             lo,
             hi,
-            val: fine * h,
-            err: (fine * h - coarse).abs(),
+            val,
+            err: (val - coarse).abs(),
             l1: l1 * h.abs(),
         }
     };
-    let mut heap = std::collections::BinaryHeap::new();
     let first = eval(a, b);
+    // Single-panel fast path: when the initial panel already meets tolerance, skip all
+    // heap/Vec/sort allocations (Lean `IrQuadratureAndIntervalIdentities.single_panel_sorted_sum_eq_val`).
+    if !(first.err.is_finite()
+        && first.err > (rel_tol * first.val.abs()).max(64.0 * f64::EPSILON * first.l1))
+    {
+        return first.val;
+    }
+    let mut heap = std::collections::BinaryHeap::new();
     let (mut total, mut err, mut l1) = (first.val, first.err, first.l1);
     heap.push(ByErr(first));
     let mut panels = 1usize;

@@ -197,8 +197,9 @@ end
 """
     NumenomicsReadOnlyArray <: AbstractArray{Float64, 3}
 
-Immutable, independently ref-counted zero-copy view over Rust column-major
-`[n_draws, n_chains, n_params]` draw storage.
+Immutable, independently ref-counted zero-copy strided view over Rust
+`[n_draws, n_chains, n_params]` draw storage (column-major for `ChainDraws`,
+row-major `[n_params, n_params, 1]` for `WeightedParticles`).
 
 - Forbids `setindex!` (throws `ErrorException`).
 - Safely outlives `NumenomicsResultHandle` because it owns its own Rust `Arc<[f64]>` clone.
@@ -206,6 +207,7 @@ Immutable, independently ref-counted zero-copy view over Rust column-major
 """
 mutable struct NumenomicsReadOnlyArray <: AbstractArray{Float64, 3}
     view::Ref{NumenomicsBufferView}
+    ptr::Ptr{Float64}
     dims::NTuple{3, Int}
     strides_elems::NTuple{3, Int}
     lock::ReentrantLock
@@ -214,7 +216,7 @@ mutable struct NumenomicsReadOnlyArray <: AbstractArray{Float64, 3}
     function NumenomicsReadOnlyArray(raw::NumenomicsBufferView)
         dims = (Int(raw.shape[1]), Int(raw.shape[2]), Int(raw.shape[3]))
         st = (Int(raw.strides[1]), Int(raw.strides[2]), Int(raw.strides[3]))
-        arr = new(Ref(raw), dims, st, ReentrantLock(), false)
+        arr = new(Ref(raw), raw.ptr, dims, st, ReentrantLock(), false)
         finalizer(_finalize_readonly_array!, arr)
         return arr
     end
@@ -224,6 +226,7 @@ function _finalize_readonly_array!(arr::NumenomicsReadOnlyArray)
     lock(arr.lock) do
         if !arr.closed
             arr.closed = true
+            arr.ptr = C_NULL
             GC.@preserve arr begin
                 ccall(_dlsym(:numenomics_buffer_view_release), Cvoid, (Ref{NumenomicsBufferView},), arr.view)
             end
@@ -238,14 +241,12 @@ Base.IndexStyle(::Type{NumenomicsReadOnlyArray}) = IndexCartesian()
 
 @inline function Base.getindex(arr::NumenomicsReadOnlyArray, i::Int, j::Int, k::Int)::Float64
     @boundscheck checkbounds(arr, i, j, k)
+    arr.closed && error("NumenomicsReadOnlyArray has already been released")
     offset = (i - 1) * arr.strides_elems[1] +
              (j - 1) * arr.strides_elems[2] +
              (k - 1) * arr.strides_elems[3]
-    return lock(arr.lock) do
-        arr.closed && error("NumenomicsReadOnlyArray has already been released")
-        GC.@preserve arr begin
-            return unsafe_load(arr.view[].ptr, offset + 1)
-        end
+    GC.@preserve arr begin
+        return unsafe_load(arr.ptr, offset + 1)
     end
 end
 
