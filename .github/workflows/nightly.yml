@@ -64,8 +64,8 @@ jobs:
         run: |
           cargo build --locked --release \
             -p numenomics-engine --bin numenomics-worker \
-            -p numenomics-stan --bin numenomics-stan-worker
-          cargo build --locked --release -p numenomics-ffi --lib
+            -p numenomics-stan --bin numenomics-stan-worker \
+            -p numenomics-ffi --lib
       - name: Package native archive
         shell: bash
         env:
@@ -120,6 +120,15 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      # Cache native Rust artifacts on macOS/Windows; Linux builds run inside a
+      # manylinux Docker container with its own toolchain and root-owned target files.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: ${{ matrix.os != 'ubuntu-24.04' }}
+        with:
+          workspaces: |
+            bindings/numenomics-py -> bindings/numenomics-py/target
+          shared-key: "nightly-python"
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build Python wheel(s)
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
@@ -173,7 +182,7 @@ jobs:
       - name: Install R dependencies
         shell: bash
         run: |
-          Rscript -e 'install.packages(c("posterior", "jsonlite"), repos = "https://cloud.r-project.org")'
+          Rscript -e 'repo <- Sys.getenv("RSPM"); if (!nzchar(repo)) repo <- "https://cloud.r-project.org"; install.packages(c("posterior", "jsonlite"), repos = repo)'
       - name: Build R binary package
         shell: bash
         env:

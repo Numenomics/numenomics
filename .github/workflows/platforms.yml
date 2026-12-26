@@ -34,6 +34,10 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  # Optimize test binaries (keeps debug_assertions and overflow_checks enabled)
+  # so numerical MCMC/faer tests finish in minutes instead of timing out on macOS/Windows.
+  CARGO_PROFILE_TEST_OPT_LEVEL: "2"
+  CARGO_PROFILE_TEST_DEBUG: "line-tables-only"
 
 jobs:
   test:
@@ -51,6 +55,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          shared-key: "platforms-test-opt2"
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Test
         shell: bash
