@@ -1,9 +1,11 @@
 //! Frozen coordinate map for experiment 018. The fit is shared with 017.
-use super::{Failure, Frame, Warp, number, reflect, solve_lower, transform};
+use super::{Failure, Frame, Warp, number, reflect, transform, transpose_lower};
+use numenomics_core::simd;
 
 pub(crate) struct Chart {
     mean: Vec<f64>,
     lower: Vec<f64>,
+    upper_t: Vec<f64>,
     warp: Warp,
 }
 
@@ -12,11 +14,18 @@ impl Chart {
         let Frame {
             mean,
             lower,
-            mut rows,
+            mut rows_flat,
             ..
         } = Frame::fit(history, false)?;
-        let warp = Warp::fit(&mut rows, conditional);
-        Ok(Self { mean, lower, warp })
+        let d = mean.len();
+        let upper_t = transpose_lower(&lower, d);
+        let warp = Warp::fit(&mut rows_flat, d, conditional);
+        Ok(Self {
+            mean,
+            lower,
+            upper_t,
+            warp,
+        })
     }
 
     pub(crate) fn physical(&self, latent: &[f64]) -> Vec<f64> {
@@ -33,7 +42,7 @@ impl Chart {
         for (v, m) in x.iter_mut().zip(&self.mean) {
             *v -= m;
         }
-        solve_lower(&self.lower, x.len(), x);
+        simd::solve_lower_in_place(&self.lower, x.len(), x);
         reflect(x, &self.warp.normal);
         let shift = x[0] * x[0] - 1.;
         let scale = self.scale_log(x[0]).exp();
@@ -50,10 +59,16 @@ impl Chart {
     /// The determinant of the fixed affine part cancels from Hamiltonian ratios.
     pub(crate) fn pull(&self, latent: &[f64], lp: &mut f64, grad: &mut [f64]) {
         let d = grad.len();
-        // L^T times the physical gradient. Ascending order preserves all inputs.
-        for j in 0..d {
-            grad[j] = (j..d).map(|i| self.lower[i * d + j] * grad[i]).sum();
-        }
+        let mut tmp_stack = [0.0; 128];
+        let mut tmp_heap = Vec::new();
+        let tmp: &mut [f64] = if d <= tmp_stack.len() {
+            &mut tmp_stack[..d]
+        } else {
+            tmp_heap.resize(d, 0.0);
+            &mut tmp_heap
+        };
+        tmp.copy_from_slice(grad);
+        simd::upper_tri_matvec(&self.upper_t, d, tmp, grad);
         reflect(grad, &self.warp.normal);
         let driver = latent[0];
         let slope = self.warp.slope;
@@ -79,9 +94,11 @@ mod tests {
 
     #[test]
     fn inverse_and_gradient_include_volume() {
+        let lower = vec![1.2, 0., 0., 0.4, 0.7, 0., -0.8, 0.2, 2.];
         let chart = Chart {
             mean: vec![0.4, -0.5, 1.],
-            lower: vec![1.2, 0., 0., 0.4, 0.7, 0., -0.8, 0.2, 2.],
+            upper_t: transpose_lower(&lower, 3),
+            lower,
             warp: Warp {
                 normal: vec![0.6, 0.8, 0.],
                 shift: vec![0., 0.17, -0.13],
