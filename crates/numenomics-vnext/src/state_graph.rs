@@ -14,11 +14,25 @@
 //!   independent, Gaussian edge estimators it is exactly `chi^2_{E - (V - C)}`
 //!   (`C` connected components), so the reported `p_value` is a calibrated consistency test.
 
+use faer::diag::Diag;
+use faer::dyn_stack::{MemBuffer, MemStack};
+use faer::linalg::cholesky::llt::factor::{
+    LltRegularization, cholesky_in_place, cholesky_in_place_scratch,
+};
+use faer::linalg::cholesky::llt::solve::solve_in_place as llt_solve_in_place;
+use faer::linalg::evd::{
+    ComputeEigenvectors, SelfAdjointEvdParams, self_adjoint_evd, self_adjoint_evd_scratch,
+};
+use faer::linalg::matmul::matmul;
+use faer::{Accum, Auto, Mat, MatRef, Par, Spec};
 use serde::{Deserialize, Serialize};
 
 use crate::error::VNextError;
 use crate::linalg;
 use crate::num::{chi2_sf, logsumexp};
+
+/// Divide-and-conquer recursion threshold for `faer::linalg::evd::self_adjoint_evd`.
+const FAER_DC_THRESHOLD: usize = 32;
 
 /// MBAR solution.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -95,6 +109,71 @@ pub fn mbar_with_gap_tol(
     mbar_inner(log_q, counts, log_z0, gap_tol)
 }
 
+/// Symmetric eigendecomposition of a `k x k` `faer::Mat<f64>` using explicit `Par::Seq`.
+fn sym_evd_seq(sym: &Mat<f64>) -> Option<(Vec<f64>, Mat<f64>)> {
+    let k = sym.nrows();
+    if k == 0 {
+        return Some((Vec::new(), Mat::zeros(0, 0)));
+    }
+    if k == 1 {
+        let v = sym[(0, 0)];
+        if !v.is_finite() {
+            return None;
+        }
+        let mut u = Mat::<f64>::zeros(1, 1);
+        u[(0, 0)] = 1.0;
+        return Some((vec![v], u));
+    }
+    let mut lower = Mat::<f64>::zeros(k, k);
+    for j in 0..k {
+        for i in j..k {
+            let v = f64::midpoint(sym[(i, j)], sym[(j, i)]);
+            if !v.is_finite() {
+                return None;
+            }
+            lower[(i, j)] = v;
+        }
+    }
+    let mut params = <SelfAdjointEvdParams as Auto<f64>>::auto();
+    params.recursion_threshold = FAER_DC_THRESHOLD;
+    let spec: Spec<SelfAdjointEvdParams, f64> = params.into();
+    let mut s = Diag::<f64>::zeros(k);
+    let mut u = Mat::<f64>::zeros(k, k);
+    let mut mem = MemBuffer::new(self_adjoint_evd_scratch::<f64>(
+        k,
+        ComputeEigenvectors::Yes,
+        Par::Seq,
+        spec,
+    ));
+    self_adjoint_evd(
+        lower.as_ref(),
+        s.as_mut(),
+        Some(u.as_mut()),
+        Par::Seq,
+        MemStack::new(&mut mem),
+        spec,
+    )
+    .ok()?;
+    let s_col = s.column_vector();
+    let mut vals = Vec::with_capacity(k);
+    for r in 0..k {
+        let v = s_col[r];
+        if !v.is_finite() {
+            return None;
+        }
+        vals.push(v);
+    }
+    for j in 0..k {
+        let col = u.col(j);
+        for i in 0..k {
+            if !col[i].is_finite() {
+                return None;
+            }
+        }
+    }
+    Some((vals, u))
+}
+
 fn mbar_inner(
     log_q: &[Vec<f64>],
     counts: &[usize],
@@ -114,137 +193,219 @@ fn mbar_inner(
         ));
     }
     let nk: Vec<f64> = counts.iter().map(|&c| c as f64).collect();
-    let ln_nk: Vec<f64> = nk.iter().map(|&c| c.ln()).collect();
-    // g_k = -ln Z_k (gauge g_0 = -log_z0); initialize from one self-consistent sweep.
-    let mut g = vec![0.0; k];
-    // One reused SoA weight buffer `W[s * k + j]`, refilled in place (S4): the fused
-    // log-sum-exp streams over states without allocating per-sample term vectors.
-    let mut wbuf = vec![0.0_f64; n * k];
-    let fill_weights = |g: &[f64], w: &mut [f64]| {
-        for s in 0..n {
+    let sampled: Vec<usize> = (0..k).filter(|&j| counts[j] > 0).collect();
+    let n_sampled = sampled.len();
+    if n_sampled == 0 {
+        return Err(VNextError::InvalidInput(
+            "mbar: at least one state must be sampled".into(),
+        ));
+    }
+    let nk_s: Vec<f64> = sampled.iter().map(|&j| nk[j]).collect();
+    let inv_nk_s: Vec<f64> = nk_s.iter().map(|&c| 1.0 / c).collect();
+    let ln_nk_s: Vec<f64> = nk_s.iter().map(|&c| c.ln()).collect();
+
+    // Per-state constant offset `c_j` (maximum of finite entries of `log_q[j]`):
+    // shifting `log_q[j] -> log_q[j] - c_j` leaves MBAR weights, Hessian, and covariance
+    // strictly invariant, eliminates exp() underflow under extreme constant offsets (+/- 500),
+    // and anchors every state peak near 0 so Newton converges in ~3 iterations.
+    let state_offset: Vec<f64> = (0..k)
+        .map(|j| {
             let mut mx = f64::NEG_INFINITY;
-            for j in 0..k {
-                if counts[j] > 0 {
-                    mx = mx.max(ln_nk[j] + g[j] + log_q[j][s]);
+            for &v in &log_q[j] {
+                if v.is_finite() && v > mx {
+                    mx = v;
                 }
             }
-            let mut sum = 0.0_f64;
-            for j in 0..k {
-                if counts[j] > 0 {
-                    sum += (ln_nk[j] + g[j] + log_q[j][s] - mx).exp();
-                }
-            }
-            let den = mx + sum.ln();
-            for j in 0..k {
-                w[s * k + j] = (g[j] + log_q[j][s] - den).exp();
-            }
-        }
-    };
-    let col_sums = |w: &[f64]| -> Vec<f64> {
-        let mut col = vec![0.0_f64; k];
+            if mx.is_finite() { mx } else { 0.0 }
+        })
+        .collect();
+
+    // Transpose shifted `log_q` (K x N) once into contiguous N x n_sampled buffer `lq_s` for
+    // cache-local Newton & objective sweeps.
+    let mut lq_s = vec![0.0_f64; n * n_sampled];
+    for (sj, &j) in sampled.iter().enumerate() {
+        let row = &log_q[j];
+        let cj = state_offset[j];
         for s in 0..n {
-            for j in 0..k {
-                col[j] += w[s * k + j];
-            }
-        }
-        col
-    };
-    // Self-consistent warm start (two sweeps).
-    for _ in 0..2 {
-        fill_weights(&g, &mut wbuf);
-        let col = col_sums(&wbuf);
-        for i in 0..k {
-            if col[i] > 0.0 {
-                g[i] -= col[i].ln();
-            }
-        }
-        let shift = g[0];
-        for gi in &mut g {
-            *gi -= shift;
+            lq_s[s * n_sampled + sj] = row[s] - cj;
         }
     }
-    let objective = |g: &[f64]| -> f64 {
-        let mut f = 0.0;
-        for s in 0..n {
-            let mut mx = f64::NEG_INFINITY;
-            for j in 0..k {
-                if counts[j] > 0 {
-                    mx = mx.max(ln_nk[j] + g[j] + log_q[j][s]);
+
+    // g_k = -ln Z_k (gauge g_{sampled[0]} fixed during Newton, shifted to g_0 at end).
+    let mut g = vec![0.0_f64; k];
+    // Reused N x n_sampled weight buffer (row-major N x n_sampled == col-major n_sampled x N).
+    let mut w_s = vec![0.0_f64; n * n_sampled];
+    let mut w_trial = vec![0.0_f64; n * n_sampled];
+    let mut col_s = vec![0.0_f64; n_sampled];
+    let mut col_trial = vec![0.0_f64; n_sampled];
+    let mut shift_s = vec![0.0_f64; n_sampled];
+
+    // Single-pass exp() fill of sampled weights + column sums + dual objective value.
+    // Because counts[j] >= 1 for sampled states, t_j = exp(ln N_j + g_j + lq_js - mx) in (0, 1]
+    // never overflows and W_{s,j} = t_j / (N_j * sum_r t_r) needs only ONE exp() per (s, j).
+    let fill_sampled_and_obj =
+        |g_vec: &[f64], shift_buf: &mut [f64], w_out: &mut [f64], col_out: &mut [f64]| -> f64 {
+            for sj in 0..n_sampled {
+                shift_buf[sj] = ln_nk_s[sj] + g_vec[sampled[sj]];
+            }
+            col_out.fill(0.0);
+            let mut obj = 0.0_f64;
+            for s in 0..n {
+                let lq_row = &lq_s[s * n_sampled..(s + 1) * n_sampled];
+                let w_row = &mut w_out[s * n_sampled..(s + 1) * n_sampled];
+                let mut mx = f64::NEG_INFINITY;
+                for sj in 0..n_sampled {
+                    mx = mx.max(shift_buf[sj] + lq_row[sj]);
                 }
+                let mut sum = 0.0_f64;
+                for sj in 0..n_sampled {
+                    let e = (shift_buf[sj] + lq_row[sj] - mx).exp();
+                    w_row[sj] = e;
+                    sum += e;
+                }
+                obj += mx + sum.ln();
+                let inv_sum = 1.0 / sum;
+                for sj in 0..n_sampled {
+                    let wval = w_row[sj] * inv_sum * inv_nk_s[sj];
+                    w_row[sj] = wval;
+                    col_out[sj] += wval;
+                }
+            }
+            let lin: f64 = (0..n_sampled).map(|sj| nk_s[sj] * g_vec[sampled[sj]]).sum();
+            obj - lin
+        };
+
+    // Lightweight objective-only evaluation for rejected backtracking steps (t < 1.0).
+    let objective_only = |g_vec: &[f64], shift_buf: &mut [f64]| -> f64 {
+        for sj in 0..n_sampled {
+            shift_buf[sj] = ln_nk_s[sj] + g_vec[sampled[sj]];
+        }
+        let mut obj = 0.0_f64;
+        for s in 0..n {
+            let lq_row = &lq_s[s * n_sampled..(s + 1) * n_sampled];
+            let mut mx = f64::NEG_INFINITY;
+            for sj in 0..n_sampled {
+                mx = mx.max(shift_buf[sj] + lq_row[sj]);
             }
             let mut sum = 0.0_f64;
-            for j in 0..k {
-                if counts[j] > 0 {
-                    sum += (ln_nk[j] + g[j] + log_q[j][s] - mx).exp();
-                }
+            for sj in 0..n_sampled {
+                sum += (shift_buf[sj] + lq_row[sj] - mx).exp();
             }
-            f += mx + sum.ln();
+            obj += mx + sum.ln();
         }
-        f - (0..k).map(|j| nk[j] * g[j]).sum::<f64>()
+        let lin: f64 = (0..n_sampled).map(|sj| nk_s[sj] * g_vec[sampled[sj]]).sum();
+        obj - lin
     };
-    let mut iterations = 0;
-    let residual: f64;
-    let mut decrement_converged = false;
-    // Step-norm tolerance derived from the gap tolerance, not a free constant:
-    // the contract `lambda^2 / 2 <= gap_tol` with `gap_tol = alpha * eps^2 / 2`
-    // bounds the remaining *objective* gap, but `||f - f*||` also needs the
-    // Newton correction itself small. `sqrt(2 * gap_tol) = eps * sqrt(alpha)`
-    // is the log-normalizer scale the gap budget was expressed in, so both
-    // criteria are required (curvature can make the decrement tiny far from
-    // the optimum when the Hessian is nearly flat).
+
+    // Self-consistent warm start (two sweeps on sampled states; unsampled states are
+    // recovered analytically after convergence).
+    for _ in 0..2 {
+        let _ = fill_sampled_and_obj(&g, &mut shift_s, &mut w_s, &mut col_s);
+        for sj in 0..n_sampled {
+            if col_s[sj] > 0.0 {
+                g[sampled[sj]] -= col_s[sj].ln();
+            }
+        }
+        let g_anchor = g[sampled[0]];
+        for &j in &sampled {
+            g[j] -= g_anchor;
+        }
+    }
+
+    // Gauge: the first sampled state (`sampled[0]`). Free coordinates are `sampled[1..]`.
+    let m = n_sampled - 1;
     let step_tol = (2.0 * gap_tol).sqrt();
-    // Gauge: the first sampled state; unsampled states do not enter the dual objective and
-    // are recovered afterwards from the self-consistent formula.
-    let free: Vec<usize> = (0..k).filter(|&j| counts[j] > 0).skip(1).collect();
-    let m = free.len();
+    let mut iterations = 0usize;
+    let mut decrement_converged = false;
+
+    // Pre-allocate Newton buffers once.
+    let mut wtw_free = Mat::<f64>::zeros(m, m);
+    let mut hess = Mat::<f64>::zeros(m, m);
+    let mut rhs_mat = Mat::<f64>::zeros(m, 1);
+    let chol_req = if m > 0 {
+        cholesky_in_place_scratch::<f64>(m, Par::Seq, Spec::default())
+    } else {
+        faer::dyn_stack::StackReq::EMPTY
+    };
+    let mut chol_mem = MemBuffer::new(chol_req);
+    let mut trial = vec![0.0_f64; k];
+
+    // Evaluate initial weights, column sums, and objective once before entering Newton loop.
+    let mut f0 = fill_sampled_and_obj(&g, &mut shift_s, &mut w_s, &mut col_s);
+
     for it in 0..200 {
         iterations = it + 1;
-        fill_weights(&g, &mut wbuf);
-        let col = col_sums(&wbuf);
-        let grad: Vec<f64> = (0..k).map(|j| nk[j] * col[j] - nk[j]).collect();
         if m == 0 {
             break;
         }
-        // Hessian H_ab = N_a delta_ab col_a - sum_n N_a W_na N_b W_nb on free coordinates.
-        let mut h = vec![0.0; m * m];
-        for (a, &fa) in free.iter().enumerate() {
-            for (b, &fb) in free.iter().enumerate() {
-                let cross: f64 = (0..n)
-                    .map(|s| wbuf[s * k + fa] * wbuf[s * k + fb])
-                    .sum::<f64>()
-                    * nk[fa]
-                    * nk[fb];
-                h[a * m + b] = if a == b { nk[fa] * col[fa] } else { 0.0 } - cross;
+
+        // Zero-copy col-major view of W_sampled^T (n_sampled x n); free rows are 1..n_sampled.
+        let w_sn = MatRef::from_column_major_slice(&w_s, n_sampled, n);
+        let w_free = w_sn.subrows(1, m);
+        // BLAS-3 GEMM: wtw_free = W_free^T W_free (m x m, explicit Par::Seq).
+        matmul(
+            wtw_free.as_mut(),
+            Accum::Replace,
+            w_free,
+            w_free.transpose(),
+            1.0,
+            Par::Seq,
+        );
+
+        // Hessian H_ab = N_a delta_ab col_a - N_a N_b (W_free^T W_free)_ab on free coordinates.
+        for b in 0..m {
+            let nb = nk_s[b + 1];
+            let src = wtw_free.col(b);
+            let mut dst = hess.col_mut(b);
+            for a in b..m {
+                let na = nk_s[a + 1];
+                let off = -na * nb * src[a];
+                dst[a] = if a == b { na * col_s[a + 1] + off } else { off };
             }
         }
-        let rhs: Vec<f64> = free.iter().map(|&fa| -grad[fa]).collect();
+        {
+            let mut r_col = rhs_mat.col_mut(0);
+            for a in 0..m {
+                let na = nk_s[a + 1];
+                r_col[a] = -(na * col_s[a + 1] - na);
+            }
+        }
+
         // Full-rank Newton step only via a successful Cholesky factorisation.
-        // A singular/rank-deficient Hessian (disconnected or saturated states)
-        // must never manufacture a zero decrement through a pseudo-inverse:
-        // fall back to the count-scaled gradient step `-grad_j / N_j` (the
-        // self-consistent sweep direction, a descent direction for this convex
-        // dual) purely as a line-search direction, never as a convergence proof.
-        let mut chol = h.clone();
-        let (step, full_rank) = if linalg::cholesky(&mut chol, m).is_ok() {
-            (linalg::chol_solve(&chol, m, &rhs), true)
+        // Singular/rank-deficient Hessians fall back to the count-scaled gradient step
+        // purely as a line-search direction, never as a convergence certificate.
+        let cholesky_ok = cholesky_in_place(
+            hess.as_mut(),
+            LltRegularization::default(),
+            Par::Seq,
+            MemStack::new(&mut chol_mem),
+            Spec::default(),
+        )
+        .is_ok()
+            && (0..m).all(|a| {
+                let d_a = hess[(a, a)];
+                d_a.is_finite() && d_a > 0.0
+            });
+
+        let (step, full_rank): (Vec<f64>, bool) = if cholesky_ok {
+            llt_solve_in_place(
+                hess.as_ref(),
+                rhs_mat.as_mut(),
+                Par::Seq,
+                MemStack::new(&mut chol_mem),
+            );
+            let s_col = rhs_mat.col(0);
+            ((0..m).map(|a| s_col[a]).collect(), true)
         } else {
             (
-                free.iter()
-                    .map(|&fa| -grad[fa] / nk[fa])
-                    .collect::<Vec<f64>>(),
+                (0..m).map(|a| -(col_s[a + 1] - 1.0)).collect::<Vec<f64>>(),
                 false,
             )
         };
+
         let step_inf: f64 = step.iter().fold(0.0_f64, |mx, &v| mx.max(v.abs()));
-        // Newton decrement lambda^2 = grad^T H^{-1} grad = -grad_free . step bounds
-        // the remaining objective gap by ~lambda^2 / 2 (Boyd & Vandenberghe).
-        // Accept it only with a full-rank step whose own size is within the
-        // derived step tolerance: with flat curvature the decrement alone is
-        // tiny arbitrarily far from `f*` (the step is not).
-        let decrement2: f64 = free
-            .iter()
-            .zip(&step)
-            .map(|(&fa, &st)| -grad[fa] * st)
+        let decrement2: f64 = (0..m)
+            .map(|a| -(nk_s[a + 1] * col_s[a + 1] - nk_s[a + 1]) * step[a])
             .sum();
         if full_rank
             && step.iter().all(|v| v.is_finite())
@@ -259,19 +420,34 @@ fn mbar_inner(
         if step_inf == 0.0 || !step.iter().all(|v| v.is_finite()) {
             break;
         }
-        let f0 = objective(&g);
-        let mut t = 1.0;
+
+        // Backtracking line search: fuse the common t = 1.0 step directly with weight fill
+        // so accepting the full Newton step requires ZERO extra exp() sweep next iteration!
         let mut accepted = false;
-        for _ in 0..60 {
-            let mut trial = g.clone();
-            for (a, &fa) in free.iter().enumerate() {
-                trial[fa] += t * step[a];
+        let mut t = 1.0_f64;
+        for ls in 0..60 {
+            trial.copy_from_slice(&g);
+            for a in 0..m {
+                trial[sampled[a + 1]] += t * step[a];
             }
-            let f1 = objective(&trial);
-            if f1.is_finite() && f1 <= f0 + 1e-12 * f0.abs().max(1.0) {
-                g = trial;
-                accepted = true;
-                break;
+            if ls == 0 {
+                let f1 = fill_sampled_and_obj(&trial, &mut shift_s, &mut w_trial, &mut col_trial);
+                if f1.is_finite() && f1 <= f0 + 1e-12 * f0.abs().max(1.0) {
+                    g.copy_from_slice(&trial);
+                    std::mem::swap(&mut w_s, &mut w_trial);
+                    std::mem::swap(&mut col_s, &mut col_trial);
+                    f0 = f1;
+                    accepted = true;
+                    break;
+                }
+            } else {
+                let f1 = objective_only(&trial, &mut shift_s);
+                if f1.is_finite() && f1 <= f0 + 1e-12 * f0.abs().max(1.0) {
+                    g.copy_from_slice(&trial);
+                    f0 = fill_sampled_and_obj(&g, &mut shift_s, &mut w_s, &mut col_s);
+                    accepted = true;
+                    break;
+                }
             }
             t *= 0.5;
         }
@@ -279,72 +455,191 @@ fn mbar_inner(
             break;
         }
     }
-    // Report (and gate on) the residual at the final iterate, not the stale
-    // pre-step gradient of the last loop pass.
-    {
-        fill_weights(&g, &mut wbuf);
-        let col = col_sums(&wbuf);
-        residual = (0..k)
-            .map(|j| ((nk[j] * col[j] - nk[j]) / nk[j].max(1.0)).abs())
-            .fold(0.0, f64::max);
-    }
+
+    // `w_s` and `col_s` are already synchronized with the final iterate `g`.
+    let residual = (0..n_sampled)
+        .map(|sj| ((nk_s[sj] * col_s[sj] - nk_s[sj]) / nk_s[sj].max(1.0)).abs())
+        .fold(0.0_f64, f64::max);
+
     if (m > 0 && !decrement_converged) || (m == 0 && !(residual < 1e-6)) {
         return Err(VNextError::Numerical(format!(
             "mbar did not converge with full-rank certificate (residual {residual:.3e}); states may have no overlap"
         )));
     }
-    {
-        fill_weights(&g, &mut wbuf);
-        let col = col_sums(&wbuf);
+
+    // Build final W^T W (k x k) for asymptotic covariance.
+    // Fast path (no unsampled states): `w_s` is ALREADY the exact final N x K weight matrix!
+    let mut wtw = Mat::<f64>::zeros(k, k);
+    if n_sampled == k {
+        // Gauge-shift g onto state 0 (sampled[0] == 0 so g[0] == 0 already).
+        let shift = g[0];
+        for gi in &mut g {
+            *gi -= shift;
+        }
+        let w_kn = MatRef::from_column_major_slice(&w_s, k, n);
+        matmul(
+            wtw.as_mut(),
+            Accum::Replace,
+            w_kn,
+            w_kn.transpose(),
+            1.0,
+            Par::Seq,
+        );
+    } else {
+        // Recover unsampled states in one fused pass using the converged denominators.
+        let mut den = vec![0.0_f64; n];
+        for sj in 0..n_sampled {
+            shift_s[sj] = ln_nk_s[sj] + g[sampled[sj]];
+        }
+        for s in 0..n {
+            let lq_row = &lq_s[s * n_sampled..(s + 1) * n_sampled];
+            let mut mx = f64::NEG_INFINITY;
+            for sj in 0..n_sampled {
+                mx = mx.max(shift_s[sj] + lq_row[sj]);
+            }
+            let mut sum = 0.0_f64;
+            for sj in 0..n_sampled {
+                sum += (shift_s[sj] + lq_row[sj] - mx).exp();
+            }
+            den[s] = mx + sum.ln();
+        }
+        let mut w_full = vec![0.0_f64; n * k];
+        for (sj, &j) in sampled.iter().enumerate() {
+            for s in 0..n {
+                w_full[s * k + j] = w_s[s * n_sampled + sj];
+            }
+        }
         for i in (0..k).filter(|&j| counts[j] == 0) {
-            let s = col[i];
-            if !(s.is_finite() && s > 0.0) {
+            let row = &log_q[i];
+            let ci = state_offset[i];
+            let mut col_sum = 0.0_f64;
+            let mut mx_i = f64::NEG_INFINITY;
+            for s in 0..n {
+                mx_i = mx_i.max((row[s] - ci) - den[s]);
+            }
+            for s in 0..n {
+                col_sum += ((row[s] - ci) - den[s] - mx_i).exp();
+            }
+            if !(col_sum.is_finite() && col_sum > 0.0 && mx_i.is_finite()) {
                 return Err(VNextError::Numerical(format!(
-                    "mbar unsampled state {i} has non-positive overlap weight sum ({s:.3e})"
+                    "mbar unsampled state {i} has non-positive overlap weight sum ({col_sum:.3e})"
                 )));
             }
-            g[i] -= s.ln();
+            let log_col = mx_i + col_sum.ln();
+            g[i] = -log_col;
+            let inv_col = 1.0 / col_sum;
+            for s in 0..n {
+                w_full[s * k + i] = ((row[s] - ci) - den[s] - mx_i).exp() * inv_col;
+            }
         }
         let shift = g[0];
         for gi in &mut g {
             *gi -= shift;
         }
+        let w_kn = MatRef::from_column_major_slice(&w_full, k, n);
+        matmul(
+            wtw.as_mut(),
+            Accum::Replace,
+            w_kn,
+            w_kn.transpose(),
+            1.0,
+            Par::Seq,
+        );
     }
-    let log_z: Vec<f64> = g.iter().map(|&gi| -gi + log_z0).collect();
-    // Asymptotic covariance Theta = W^T (I - W N W^T)^+ W via the K x K eigensystem of W^T W.
-    fill_weights(&g, &mut wbuf);
-    let mut wtw = vec![0.0; k * k];
-    for s in 0..n {
-        for a in 0..k {
-            for b in 0..k {
-                wtw[a * k + b] += wbuf[s * k + a] * wbuf[s * k + b];
-            }
-        }
-    }
-    let (vals, vecs) = linalg::sym_eig(&wtw, k);
-    let sig: Vec<f64> = vals.iter().map(|&v| v.max(0.0).sqrt()).collect();
-    // M = I - Sigma V^T N V Sigma
-    let mut mm = vec![0.0; k * k];
+
+    let c0 = state_offset[0];
+    let log_z: Vec<f64> = g
+        .iter()
+        .enumerate()
+        .map(|(j, &gi)| -gi + (state_offset[j] - c0) + log_z0)
+        .collect();
+
+    // Asymptotic covariance Theta = W^T (I - W N W^T)^+ W in O(K^3):
+    //   1. W^T W = V diag(vals) V^T, Sigma = diag(sqrt(max(vals, 0))), VS = V Sigma.
+    //   2. M = I - VS^T N VS = U diag(m_vals) U^T, M^+ = U diag(lam_p) U^T.
+    //   3. A = VS U = V Sigma U, Theta = (A diag(lam_p)) A^T  (two O(K^3) GEMMs!).
+    let (vals, v_mat) = sym_evd_seq(&wtw)
+        .ok_or_else(|| VNextError::Numerical("mbar eigendecomposition of W^T W failed".into()))?;
+    let mut vs = Mat::<f64>::zeros(k, k);
+    let mut n_vs = Mat::<f64>::zeros(k, k);
     for a in 0..k {
-        for b in 0..k {
-            let vnv: f64 = (0..k)
-                .map(|j| vecs[j * k + a] * nk[j] * vecs[j * k + b])
-                .sum();
-            mm[a * k + b] = if a == b { 1.0 } else { 0.0 } - sig[a] * vnv * sig[b];
+        let sa = vals[a].max(0.0).sqrt();
+        let v_col = v_mat.col(a);
+        let mut vs_col = vs.col_mut(a);
+        let mut nvs_col = n_vs.col_mut(a);
+        for j in 0..k {
+            let val = v_col[j] * sa;
+            vs_col[j] = val;
+            nvs_col[j] = nk[j] * val;
         }
     }
-    let mp = linalg::sym_pinv(&mm, k);
-    // Theta = V Sigma M^+ Sigma V^T
-    let mut cov = vec![0.0; k * k];
+    let mut p_mat = Mat::<f64>::zeros(k, k);
+    matmul(
+        p_mat.as_mut(),
+        Accum::Replace,
+        vs.as_ref().transpose(),
+        n_vs.as_ref(),
+        1.0,
+        Par::Seq,
+    );
+    let mut mm = Mat::<f64>::zeros(k, k);
+    for b in 0..k {
+        for a in 0..k {
+            let sym_p = f64::midpoint(p_mat[(a, b)], p_mat[(b, a)]);
+            mm[(a, b)] = if a == b { 1.0 - sym_p } else { -sym_p };
+        }
+    }
+    let (m_vals, u_mat) = sym_evd_seq(&mm).ok_or_else(|| {
+        VNextError::Numerical("mbar eigendecomposition of covariance kernel failed".into())
+    })?;
+    let mx = m_vals.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
+    // M = I - P with ||I|| = ||P|| = 1, where P = VS^T N VS comes from summing N terms
+    // in W^T W and an EVD; roundoff in the exact-zero gauge eigenvalue is O(k * eps) (~1e-14).
+    let pinv_tol = 64.0 * (k as f64) * f64::EPSILON * mx.max(1.0);
+    let lam_p: Vec<f64> = m_vals
+        .iter()
+        .map(|&l| if l.abs() > pinv_tol { 1.0 / l } else { 0.0 })
+        .collect();
+
+    // A = V Sigma U (k x k) via one Par::Seq GEMM.
+    let mut a_mat = Mat::<f64>::zeros(k, k);
+    matmul(
+        a_mat.as_mut(),
+        Accum::Replace,
+        vs.as_ref(),
+        u_mat.as_ref(),
+        1.0,
+        Par::Seq,
+    );
+    // A_scaled = A diag(lam_p), Theta = A_scaled A^T via one Par::Seq GEMM.
+    let mut a_scaled = Mat::<f64>::zeros(k, k);
+    for r in 0..k {
+        let lr = lam_p[r];
+        if lr == 0.0 {
+            continue;
+        }
+        let a_col = a_mat.col(r);
+        let mut dst = a_scaled.col_mut(r);
+        for i in 0..k {
+            dst[i] = a_col[i] * lr;
+        }
+    }
+    let mut theta = Mat::<f64>::zeros(k, k);
+    matmul(
+        theta.as_mut(),
+        Accum::Replace,
+        a_scaled.as_ref(),
+        a_mat.as_ref().transpose(),
+        1.0,
+        Par::Seq,
+    );
+
+    let mut cov = vec![0.0_f64; k * k];
     for i in 0..k {
-        for j in 0..k {
-            let mut s = 0.0;
-            for a in 0..k {
-                for b in 0..k {
-                    s += vecs[i * k + a] * sig[a] * mp[a * k + b] * sig[b] * vecs[j * k + b];
-                }
-            }
-            cov[i * k + j] = s;
+        for j in 0..=i {
+            let v = f64::midpoint(theta[(i, j)], theta[(j, i)]);
+            cov[i * k + j] = v;
+            cov[j * k + i] = v;
         }
     }
     // Gauge-fix the covariance onto state 0: `Theta` from the pseudo-inverse
