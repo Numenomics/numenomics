@@ -338,11 +338,40 @@ impl Program {
         self.batches.iter().map(|b| b.n).sum()
     }
 
+    #[cfg(test)]
+    pub(crate) fn has_map(&self, pred: impl Fn(&ArrayMap) -> bool) -> bool {
+        self.batches.iter().any(|b| match &b.op {
+            Op::Map(m, _) | Op::Map2(m, _, _) => pred(m),
+            _ => false,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_col_major_lse_run(&self, rows: usize, cols: usize) -> bool {
+        self.batches.iter().any(|b| {
+            matches!(
+                &b.op,
+                Op::Map(m, Index::Run(_))
+                    if matches!(**m, ArrayMap::LogSumExpRows { rows: r, cols: c, col_major: true } if r == rows && c == cols)
+            )
+        })
+    }
+
     /// Fill `scratch.vals` from the slot values written by `slots`.
     pub(crate) fn forward(&self, scratch: &mut ProgramScratch, slots: impl FnOnce(&mut [f64])) {
+        self.forward_mode::<true>(scratch, slots);
+    }
+
+    /// Fill `scratch.vals` from the slot values written by `slots`, optionally skipping
+    /// forward-computed gradient intermediates when `GRAD` is `false`.
+    pub(crate) fn forward_mode<const GRAD: bool>(
+        &self,
+        scratch: &mut ProgramScratch,
+        slots: impl FnOnce(&mut [f64]),
+    ) {
         self.prepare(scratch);
         slots(&mut scratch.vals[..self.n_slots]);
-        self.run(scratch);
+        self.run_mode::<GRAD>(scratch);
     }
 
     /// Size the buffers and store the constants. Skipped when `scratch` is already bound to
@@ -358,25 +387,31 @@ impl Program {
     }
 
     /// Compute every result from the slots in `scratch.vals`, after [`Self::prepare`].
+    #[allow(dead_code)]
     pub(crate) fn run(&self, scratch: &mut ProgramScratch) {
+        self.run_mode::<true>(scratch);
+    }
+
+    /// Compute every result from the slots in `scratch.vals`, after [`Self::prepare`].
+    pub(crate) fn run_mode<const GRAD: bool>(&self, scratch: &mut ProgramScratch) {
         #[cfg(all(target_arch = "x86_64", not(miri)))]
         {
             #[target_feature(enable = "avx2,fma")]
-            fn run_avx2(prog: &Program, scratch: &mut ProgramScratch) {
-                prog.run_impl::<true>(scratch);
+            fn run_avx2<const GRAD: bool>(prog: &Program, scratch: &mut ProgramScratch) {
+                prog.run_impl::<true, GRAD>(scratch);
             }
             if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
                 // SAFETY: AVX2 and FMA were just detected on this CPU.
-                unsafe { run_avx2(self, scratch) };
+                unsafe { run_avx2::<GRAD>(self, scratch) };
                 return;
             }
         }
-        self.run_impl::<false>(scratch);
+        self.run_impl::<false, GRAD>(scratch);
     }
 
     #[allow(clippy::inline_always, clippy::too_many_lines)]
     #[inline(always)]
-    fn run_impl<const FMA: bool>(&self, scratch: &mut ProgramScratch) {
+    fn run_impl<const FMA: bool, const GRAD: bool>(&self, scratch: &mut ProgramScratch) {
         let ProgramScratch {
             vals,
             aux,
@@ -478,7 +513,7 @@ impl Program {
                 }
                 Op::Map(map, args) => {
                     let x = args.slice(done, map.n_in(), ta);
-                    map.forward(x, out, &mut aux[batch.aux..batch.aux + map.n_work()]);
+                    map.forward_mode::<GRAD>(x, out, &mut aux[batch.aux..batch.aux + map.n_work()]);
                 }
                 Op::Map2(map, a, b) => {
                     let (na, nb) = map.pair_lens().expect("Map2 requires a pair ArrayMap");
@@ -1147,6 +1182,27 @@ impl ProgramBuilder {
         self.tape.nodes[id as usize]
     }
 
+    pub(crate) fn n_nodes(&self) -> usize {
+        self.tape.nodes.len()
+    }
+
+    pub(crate) fn calls_len(&self) -> usize {
+        self.calls.len()
+    }
+
+    pub(crate) fn call_info(&self, idx: usize) -> (&ArrayMap, &[u32], usize) {
+        let c = &self.calls[idx];
+        (&c.map, &c.args, c.first)
+    }
+
+    pub(crate) fn call_index_of(&self, id: u32) -> Option<(usize, usize)> {
+        let TNode::Slot(s) = self.node(id) else {
+            return None;
+        };
+        let c = self.call_index(s)?;
+        Some((c, s - self.calls[c].first))
+    }
+
     pub(crate) fn as_const(&self, id: u32) -> Option<f64> {
         match self.node(id) {
             TNode::Const(x) => Some(x),
@@ -1721,7 +1777,14 @@ impl ProgramBuilder {
             for (_, leaves) in &group {
                 args.extend_from_slice(leaves);
             }
-            let out = self.call(ArrayMap::LogSumExpRows { rows, cols }, args);
+            let out = self.call(
+                ArrayMap::LogSumExpRows {
+                    rows,
+                    cols,
+                    col_major: false,
+                },
+                args,
+            );
             replaced.extend(group.into_iter().map(|(r, _)| r).zip(out));
         }
         replaced
@@ -1729,7 +1792,7 @@ impl ProgramBuilder {
 
     /// If `id` computes `2 * sigmoid(2 * x) - 1`, return `Some(x)`.
     #[allow(clippy::float_cmp)] // Exact algebraic identity for `tanh(x)`.
-    fn match_tanh(&self, id: u32) -> Option<u32> {
+    pub(crate) fn match_tanh(&self, id: u32) -> Option<u32> {
         let two_s = match self.node(id) {
             TNode::Bin(BinOp::Sub, a, b) if self.as_const(b) == Some(1.0) => a,
             TNode::Bin(BinOp::Add, a, b) if self.as_const(b) == Some(-1.0) => a,
@@ -2127,6 +2190,36 @@ impl ProgramBuilder {
                             let op = if let Some((na, _)) = map.pair_lens() {
                                 let (a, b) = args.split_at(na);
                                 Op::Map2(Arc::clone(map), Index::new(a), Index::new(b))
+                            } else if let ArrayMap::LogSumExpRows {
+                                rows,
+                                cols,
+                                col_major: false,
+                            } = **map
+                                && rows >= 2
+                                && cols >= 2
+                            {
+                                let row_idx = Index::new(&args);
+                                let mut col_args = Vec::with_capacity(rows * cols);
+                                for j in 0..cols {
+                                    for r in 0..rows {
+                                        col_args.push(args[r * cols + j]);
+                                    }
+                                }
+                                let col_idx = Index::new(&col_args);
+                                if matches!(col_idx, Index::Run(_))
+                                    || (!matches!(row_idx, Index::Run(_)) && rows >= 8)
+                                {
+                                    Op::Map(
+                                        Arc::new(ArrayMap::LogSumExpRows {
+                                            rows,
+                                            cols,
+                                            col_major: true,
+                                        }),
+                                        col_idx,
+                                    )
+                                } else {
+                                    Op::Map(Arc::clone(map), row_idx)
+                                }
                             } else {
                                 Op::Map(Arc::clone(map), Index::new(&args))
                             };
@@ -2597,7 +2690,8 @@ mod tests {
             .filter(|batch| {
                 matches!(
                     &batch.op,
-                    Op::Map(m, _) if **m == ArrayMap::LogSumExpRows { rows, cols }
+                    Op::Map(m, _)
+                        if matches!(**m, ArrayMap::LogSumExpRows { rows: r, cols: c, .. } if r == rows && c == cols)
                 )
             })
             .count();

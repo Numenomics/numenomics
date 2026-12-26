@@ -24,6 +24,7 @@ use numenomics_core::simd;
 use numenomics_core::vmath::{self, Operand};
 
 use crate::array_map::{ArrayMap, ConstMatrix};
+use crate::fused_mlp::{DenseHead, FusedDenseMlp};
 use crate::graph::{
     BinOp, Expr, FactorGraph, FactorKind, LinearGaussianSpec, NoiseKind, OffsetKind, TNode, UnOp,
 };
@@ -264,17 +265,18 @@ impl CompiledDensity {
             derivs.clear();
             derivs.reserve(self.transforms.len());
         }
-        self.program.forward(&mut scratch.program, |slots| {
-            slots.copy_from_slice(theta);
-            for &(c, t) in &self.transforms {
-                let (x, dx, l, dlj) = t.apply(theta[c as usize]);
-                slots[c as usize] = x;
-                lj += l;
-                if GRAD {
-                    derivs.push((dx, dlj));
+        self.program
+            .forward_mode::<GRAD>(&mut scratch.program, |slots| {
+                slots.copy_from_slice(theta);
+                for &(c, t) in &self.transforms {
+                    let (x, dx, l, dlj) = t.apply(theta[c as usize]);
+                    slots[c as usize] = x;
+                    lj += l;
+                    if GRAD {
+                        derivs.push((dx, dlj));
+                    }
                 }
-            }
-        });
+            });
         lj
     }
 
@@ -853,8 +855,518 @@ impl DensityBuilder {
         }
     }
 
+    /// Recognize `ConstMatMul(X, W1) [+ b1] -> tanh -> MatMul(., W2) [+ b2] -> softmax/logit`
+    /// 2-layer MLP likelihoods whose intermediate activations have no external users and fuse
+    /// them into a single tiled [`ArrayMap::FusedDenseMlp`] call.
+    #[allow(clippy::float_cmp)]
+    fn fuse_dense_mlp_layers(&mut self) {
+        let n_calls = self.program.calls_len();
+        for c2 in 0..n_calls {
+            let (n, h, c) = match self.program.call_info(c2).0 {
+                ArrayMap::MatMul {
+                    r,
+                    k,
+                    c,
+                    active: [true, true],
+                } if *r >= 1 && *k >= 1 && *c >= 1 => (*r, *k, *c),
+                _ => continue,
+            };
+            let (_, args2, z2_first) = self.program.call_info(c2);
+            let act_nodes: Vec<u32> = args2[..n * h].to_vec();
+            let w2_nodes: Vec<u32> = args2[n * h..].to_vec();
+
+            // Match `act[i + n * j] == tanh(z1[i + n * j] [+ b1[j]])` for one `ConstMatMul` `c1`.
+            let Some((c1, b1_raw)) = self.match_tanh_const_matmul(n, h, &act_nodes) else {
+                continue;
+            };
+            let (d_in, x_col_major, w1_nodes, z1_first) = {
+                let (map1, args1, first1) = self.program.call_info(c1);
+                let ArrayMap::ConstMatMul { m, c: hc } = map1 else {
+                    continue;
+                };
+                if m.rows != n || *hc != h || m.cols == 0 {
+                    continue;
+                }
+                (m.cols, m.data().to_vec(), args1.to_vec(), first1)
+            };
+            let z1_slots = z1_first..z1_first + n * h;
+            let z2_slots = z2_first..z2_first + n * c;
+
+            if c == 1 {
+                // Head A: `BinomialLogit` / `BernoulliLogit`, either from `self.logit_rows`
+                // (`FactorGraph` path) or `y * eta - n * softplus(eta)` in `self.linear`
+                // (`stan_mir` `bernoulli_logit_lpmf` / `binomial_logit_lpmf` path).
+                let Some((b2_node, y_acc, trials_acc)) =
+                    self.take_binomial_logit_head(n, c2, &z1_slots, &z2_slots)
+                else {
+                    continue;
+                };
+                let has_b1 = b1_raw.iter().any(Option::is_some);
+                let has_b2 = b2_node.is_some();
+                let mut params = w1_nodes;
+                if has_b1 {
+                    let zero = self.program.constant(0.0);
+                    params.extend(b1_raw.into_iter().map(|b| b.unwrap_or(zero)));
+                }
+                params.extend(w2_nodes);
+                if let Some(b2) = b2_node {
+                    params.push(b2);
+                }
+                let mlp = FusedDenseMlp::new(
+                    n,
+                    d_in,
+                    h,
+                    1,
+                    has_b1,
+                    has_b2,
+                    &x_col_major,
+                    DenseHead::BinomialLogit {
+                        y: y_acc,
+                        trials: trials_acc,
+                    },
+                );
+                let loss = self
+                    .program
+                    .call(ArrayMap::FusedDenseMlp(Box::new(mlp)), params)[0];
+                self.term(loss, 1.0);
+            } else {
+                // Head B: `SoftmaxCrossEntropy` (`sum_i (logits[i, y[i]] - log_sum_exp(logits[i]))`).
+                let mut lse_for_row: Vec<Option<u32>> = vec![None; n];
+                let mut b2_opt: Vec<Option<Option<u32>>> = vec![None; c];
+                let mut ok = true;
+                for (&node, &coef) in &self.linear {
+                    if coef != -1.0
+                        || !matches!(self.program.node(node), TNode::Bin(BinOp::LogAddExp, _, _))
+                    {
+                        continue;
+                    }
+                    let leaves = self.collect_log_add_exp_leaves(node);
+                    if leaves.len() != c {
+                        continue;
+                    }
+                    let mut row_i: Option<usize> = None;
+                    let mut col_seen = vec![false; c];
+                    let mut row_biases = vec![None; c];
+                    let mut row_ok = true;
+                    for &leaf in &leaves {
+                        let Some((flat_idx, b2_node)) = self.match_call_slot_plus_bias(leaf, c2)
+                        else {
+                            row_ok = false;
+                            break;
+                        };
+                        let r = flat_idx % n;
+                        let l = flat_idx / n;
+                        if l >= c || col_seen[l] {
+                            row_ok = false;
+                            break;
+                        }
+                        if let Some(prev_r) = row_i {
+                            if prev_r != r {
+                                row_ok = false;
+                                break;
+                            }
+                        } else {
+                            row_i = Some(r);
+                        }
+                        col_seen[l] = true;
+                        row_biases[l] = b2_node;
+                    }
+                    if !row_ok {
+                        continue;
+                    }
+                    let r = row_i.expect("c >= 2");
+                    if lse_for_row[r].is_some() {
+                        ok = false;
+                        break;
+                    }
+                    for l in 0..c {
+                        if let Some(prev_b) = b2_opt[l] {
+                            if prev_b != row_biases[l] {
+                                ok = false;
+                                break;
+                            }
+                        } else {
+                            b2_opt[l] = Some(row_biases[l]);
+                        }
+                    }
+                    if !ok {
+                        break;
+                    }
+                    lse_for_row[r] = Some(node);
+                }
+                if !ok || !lse_for_row.iter().all(Option::is_some) {
+                    continue;
+                }
+                let lse_nodes: Vec<u32> = lse_for_row.into_iter().map(Option::unwrap).collect();
+                let b2_raw: Vec<Option<u32>> = b2_opt.into_iter().map(Option::flatten).collect();
+                // Ensure `self.term(b2_node, -1.0)` will strictly undo `self.term(b2_node, +1.0)`.
+                if b2_raw.iter().flatten().any(|&bn| {
+                    self.program
+                        .linearize(&[(bn, 1.0)])
+                        .terms
+                        .iter()
+                        .any(|&(id, _)| matches!(self.program.node(id), TNode::Un(UnOp::Square, _)))
+                }) {
+                    continue;
+                }
+                // Match `z2[i, y[i]]` linear terms (exactly one `+1.0` class per row).
+                let mut y_classes: Vec<u32> = vec![u32::MAX; n];
+                let mut z2_lin_nodes: Vec<u32> = vec![u32::MAX; n];
+                for (&node, &coef) in &self.linear {
+                    if coef == 0.0 {
+                        continue;
+                    }
+                    if let Some((call_i, flat_idx)) = self.program.call_index_of(node)
+                        && call_i == c2
+                    {
+                        let r = flat_idx % n;
+                        let l = flat_idx / n;
+                        if coef != 1.0 || y_classes[r] != u32::MAX {
+                            ok = false;
+                            break;
+                        }
+                        y_classes[r] = node_id(l);
+                        z2_lin_nodes[r] = node;
+                    }
+                }
+                if !ok || y_classes.contains(&u32::MAX) {
+                    continue;
+                }
+                let mut skip_linear = Vec::with_capacity(2 * n);
+                skip_linear.extend_from_slice(&lse_nodes);
+                skip_linear.extend_from_slice(&z2_lin_nodes);
+                skip_linear.sort_unstable();
+                if self.has_external_use(&z1_slots, &z2_slots, &skip_linear, &[]) {
+                    continue;
+                }
+
+                // Replace matched linear terms with one `FusedDenseMlp` call.
+                for i in 0..n {
+                    self.linear.remove(&lse_nodes[i]);
+                    self.linear.remove(&z2_lin_nodes[i]);
+                    if let Some(b2_node) = b2_raw[y_classes[i] as usize] {
+                        self.term(b2_node, -1.0);
+                    }
+                }
+                let has_b1 = b1_raw.iter().any(Option::is_some);
+                let has_b2 = b2_raw.iter().any(Option::is_some);
+                let mut params = w1_nodes;
+                if has_b1 {
+                    let zero = self.program.constant(0.0);
+                    params.extend(b1_raw.into_iter().map(|b| b.unwrap_or(zero)));
+                }
+                params.extend(w2_nodes);
+                if has_b2 {
+                    let zero = self.program.constant(0.0);
+                    params.extend(b2_raw.into_iter().map(|b| b.unwrap_or(zero)));
+                }
+                let mlp = FusedDenseMlp::new(
+                    n,
+                    d_in,
+                    h,
+                    c,
+                    has_b1,
+                    has_b2,
+                    &x_col_major,
+                    DenseHead::SoftmaxCrossEntropy { y: y_classes },
+                );
+                let loss = self
+                    .program
+                    .call(ArrayMap::FusedDenseMlp(Box::new(mlp)), params)[0];
+                self.term(loss, 1.0);
+            }
+        }
+    }
+
+    /// Match and remove a `BinomialLogit` / `BernoulliLogit` head for a `c == 1` `MatMul` `c2`,
+    /// checking `self.logit_rows` first and falling back to `-n_i * softplus(eta_i)` terms in
+    /// `self.linear` (emitted by `stan_mir` `bernoulli_logit_lpmf` / `binomial_logit_lpmf`).
+    fn take_binomial_logit_head(
+        &mut self,
+        n: usize,
+        c2: usize,
+        z1_slots: &core::ops::Range<usize>,
+        z2_slots: &core::ops::Range<usize>,
+    ) -> Option<(Option<u32>, Vec<f64>, Vec<f64>)> {
+        // 1. Deferred `FactorKind::BernoulliLogit` / `BinomialLogit` rows.
+        let mut matched_idx = Vec::new();
+        let mut y_acc = vec![0.0_f64; n];
+        let mut trials_acc = vec![0.0_f64; n];
+        let mut seen = vec![false; n];
+        let mut b2_opt: Option<Option<u32>> = None;
+        let mut ok = true;
+        for (idx, &(eta, y_i, n_i)) in self.logit_rows.iter().enumerate() {
+            if let Some((row_i, b2_node)) = self.match_call_slot_plus_bias(eta, c2) {
+                if let Some(prev) = b2_opt {
+                    if prev != b2_node {
+                        ok = false;
+                        break;
+                    }
+                } else {
+                    b2_opt = Some(b2_node);
+                }
+                matched_idx.push(idx);
+                y_acc[row_i] += y_i;
+                trials_acc[row_i] += n_i;
+                seen[row_i] = true;
+            }
+        }
+        if ok && !matched_idx.is_empty() && seen.iter().all(|&s| s) {
+            let mut skip_logit = vec![false; self.logit_rows.len()];
+            for &idx in &matched_idx {
+                skip_logit[idx] = true;
+            }
+            if !self.has_external_use(z1_slots, z2_slots, &[], &skip_logit) {
+                let mut keep = Vec::with_capacity(self.logit_rows.len() - matched_idx.len());
+                for (idx, row) in core::mem::take(&mut self.logit_rows)
+                    .into_iter()
+                    .enumerate()
+                {
+                    if !skip_logit[idx] {
+                        keep.push(row);
+                    }
+                }
+                self.logit_rows = keep;
+                return Some((b2_opt.flatten(), y_acc, trials_acc));
+            }
+            return None;
+        }
+
+        // 2. Linearized `y_i * (z2[i] + b2) - n_i * softplus(z2[i] + b2)` in `self.linear`.
+        let mut sp_nodes = Vec::new();
+        let mut y_lin = vec![0.0_f64; n];
+        let mut trials_lin = vec![0.0_f64; n];
+        let mut seen_lin = vec![false; n];
+        let mut b2_lin: Option<Option<u32>> = None;
+        for (&node, &coef) in &self.linear {
+            if !(coef < 0.0) {
+                continue;
+            }
+            let TNode::Un(UnOp::Softplus, eta) = self.program.node(node) else {
+                continue;
+            };
+            let Some((row_i, b2_node)) = self.match_call_slot_plus_bias(eta, c2) else {
+                continue;
+            };
+            if row_i >= n {
+                return None;
+            }
+            if let Some(prev) = b2_lin {
+                if prev != b2_node {
+                    return None;
+                }
+            } else {
+                b2_lin = Some(b2_node);
+            }
+            sp_nodes.push(node);
+            trials_lin[row_i] += -coef;
+            seen_lin[row_i] = true;
+        }
+        if sp_nodes.is_empty() || !seen_lin.iter().all(|&s| s) {
+            return None;
+        }
+        let b2_node = b2_lin.flatten();
+        if let Some(bn) = b2_node
+            && self
+                .program
+                .linearize(&[(bn, 1.0)])
+                .terms
+                .iter()
+                .any(|&(id, _)| matches!(self.program.node(id), TNode::Un(UnOp::Square, _)))
+        {
+            return None;
+        }
+        let mut skip_linear = sp_nodes;
+        for (&node, &coef) in &self.linear {
+            if coef == 0.0 {
+                continue;
+            }
+            if let Some((call_i, row_i)) = self.program.call_index_of(node)
+                && call_i == c2
+            {
+                if row_i >= n {
+                    return None;
+                }
+                y_lin[row_i] += coef;
+                skip_linear.push(node);
+            }
+        }
+        skip_linear.sort_unstable();
+        if self.has_external_use(z1_slots, z2_slots, &skip_linear, &[]) {
+            return None;
+        }
+        for id in &skip_linear {
+            self.linear.remove(id);
+        }
+        if let Some(bn) = b2_node {
+            let sum_y: f64 = y_lin.iter().sum();
+            if sum_y != 0.0 {
+                self.term(bn, -sum_y);
+            }
+        }
+        Some((b2_node, y_lin, trials_lin))
+    }
+
+    /// Match `act_nodes[i + n * j] == tanh(z1[i + n * j] [+ b1[j]])` for a single
+    /// `ArrayMap::ConstMatMul` call `c1` of shape `(n, d_in) @ (d_in, h)`.
+    fn match_tanh_const_matmul(
+        &self,
+        n: usize,
+        h: usize,
+        act_nodes: &[u32],
+    ) -> Option<(usize, Vec<Option<u32>>)> {
+        let mut c1_opt: Option<usize> = None;
+        let mut b1: Vec<Option<Option<u32>>> = vec![None; h];
+        for j in 0..h {
+            for i in 0..n {
+                let flat = i + n * j;
+                let pre = self.program.match_tanh(act_nodes[flat])?;
+                let (c1, bias_node) = self.match_const_matmul_slot_plus_bias(pre, flat)?;
+                if let Some(prev) = c1_opt {
+                    if prev != c1 {
+                        return None;
+                    }
+                } else {
+                    c1_opt = Some(c1);
+                }
+                if let Some(prev_b) = b1[j] {
+                    if prev_b != bias_node {
+                        return None;
+                    }
+                } else {
+                    b1[j] = Some(bias_node);
+                }
+            }
+        }
+        Some((c1_opt?, b1.into_iter().map(Option::flatten).collect()))
+    }
+
+    fn match_const_matmul_slot_plus_bias(
+        &self,
+        node: u32,
+        expected_flat: usize,
+    ) -> Option<(usize, Option<u32>)> {
+        let is_cmm = |id: u32| -> Option<usize> {
+            let (ci, flat) = self.program.call_index_of(id)?;
+            if flat == expected_flat
+                && matches!(self.program.call_info(ci).0, ArrayMap::ConstMatMul { .. })
+            {
+                Some(ci)
+            } else {
+                None
+            }
+        };
+        if let Some(ci) = is_cmm(node) {
+            return Some((ci, None));
+        }
+        if let TNode::Bin(BinOp::Add, a, b) = self.program.node(node) {
+            if let Some(ci) = is_cmm(a) {
+                return Some((ci, Some(b)));
+            }
+            if let Some(ci) = is_cmm(b) {
+                return Some((ci, Some(a)));
+            }
+        }
+        None
+    }
+
+    fn match_call_slot_plus_bias(
+        &self,
+        node: u32,
+        target_call: usize,
+    ) -> Option<(usize, Option<u32>)> {
+        let is_target = |id: u32| -> Option<usize> {
+            let (ci, flat) = self.program.call_index_of(id)?;
+            (ci == target_call).then_some(flat)
+        };
+        if let Some(flat) = is_target(node) {
+            return Some((flat, None));
+        }
+        if let TNode::Bin(BinOp::Add, a, b) = self.program.node(node) {
+            if let Some(flat) = is_target(a) {
+                return Some((flat, Some(b)));
+            }
+            if let Some(flat) = is_target(b) {
+                return Some((flat, Some(a)));
+            }
+        }
+        None
+    }
+
+    fn collect_log_add_exp_leaves(&self, root: u32) -> Vec<u32> {
+        let mut leaves = Vec::new();
+        let mut stack = vec![root];
+        while let Some(cur) = stack.pop() {
+            if let TNode::Bin(BinOp::LogAddExp, a, b) = self.program.node(cur) {
+                stack.push(b);
+                stack.push(a);
+            } else {
+                leaves.push(cur);
+            }
+        }
+        leaves
+    }
+
+    /// Returns `true` if any remaining root outside the fused MLP reaches any slot in `z1_slots`
+    /// or `z2_slots`.
+    fn has_external_use(
+        &self,
+        z1_slots: &core::ops::Range<usize>,
+        z2_slots: &core::ops::Range<usize>,
+        skip_linear_sorted: &[u32],
+        skip_logit: &[bool],
+    ) -> bool {
+        let n_nodes = self.program.n_nodes();
+        let mut visited = vec![false; n_nodes];
+        let mut stack: Vec<u32> = Vec::new();
+        for (&id, &k) in &self.linear {
+            if k != 0.0 && skip_linear_sorted.binary_search(&id).is_err() {
+                stack.push(id);
+            }
+        }
+        for (idx, &(eta, _, _)) in self.logit_rows.iter().enumerate() {
+            if !skip_logit.get(idx).copied().unwrap_or(false) {
+                stack.push(eta);
+            }
+        }
+        for (&sigma, g) in &self.groups {
+            stack.push(sigma);
+            for r in &g.rows {
+                stack.extend(r.terms.iter().map(|&(a, _)| a));
+            }
+        }
+        for r in &self.unit_rows {
+            stack.extend(r.terms.iter().map(|&(a, _)| a));
+        }
+        while let Some(id) = stack.pop() {
+            let idx = id as usize;
+            if idx >= n_nodes || visited[idx] {
+                continue;
+            }
+            visited[idx] = true;
+            match self.program.node(id) {
+                TNode::Slot(s) => {
+                    if z1_slots.contains(&s) || z2_slots.contains(&s) {
+                        return true;
+                    }
+                    if let Some((ci, _)) = self.program.call_index_of(id) {
+                        stack.extend_from_slice(self.program.call_info(ci).1);
+                    }
+                }
+                TNode::Un(_, a) => stack.push(a),
+                TNode::Bin(_, a, b) => {
+                    stack.push(a);
+                    stack.push(b);
+                }
+                TNode::Const(_) | TNode::Hole => {}
+            }
+        }
+        false
+    }
+
     /// Reduce the rows and lay out the program.
     pub(crate) fn finish(mut self) -> Result<CompiledDensity, String> {
+        self.fuse_dense_mlp_layers();
         self.lower_logit_rows();
         let mut gaussian_rows = self.unit_rows.len();
         let mut reduced: Vec<(Option<u32>, f64, ReducedRows)> = Vec::new();
@@ -1207,4 +1719,501 @@ fn householder_in_place(m: &mut Vec<f64>, w: usize) {
         m[k * w + k] = alpha;
     }
     m.truncate(w.min(n) * w);
+}
+
+#[cfg(test)]
+mod tests {
+    use numenomics_core::rng::{PhaseDomain, Substream};
+
+    use super::*;
+
+    fn normals(n: usize, seed: u64, scale: f64) -> Vec<f64> {
+        let mut r = Substream::new(seed, PhaseDomain::Production, 0, 0);
+        (0..n).map(|_| scale * r.normal_f64()).collect()
+    }
+
+    impl DensityBuilder {
+        /// Compile without `fuse_dense_mlp_layers` for exact unfused-vs-fused parity testing.
+        fn finish_unfused(mut self) -> CompiledDensity {
+            self.lower_logit_rows();
+            let mut gaussian_rows = self.unit_rows.len();
+            let mut reduced: Vec<(Option<u32>, f64, ReducedRows)> = Vec::new();
+            for (sigma, g) in core::mem::take(&mut self.groups) {
+                gaussian_rows += g.rows.len();
+                let rows = self.expand_products(g.rows);
+                reduced.push((Some(sigma), g.n, reduce_rows(rows)));
+            }
+            let unit = core::mem::take(&mut self.unit_rows);
+            if !unit.is_empty() {
+                reduced.push((None, 0.0, reduce_rows(self.expand_products(unit))));
+            }
+            self.linear.retain(|_, k| *k != 0.0);
+            let mut roots: Vec<u32> = self.linear.keys().copied().collect();
+            for (sigma, _, r) in &reduced {
+                roots.extend(sigma);
+                roots.extend(r.sparse.iter().flat_map(|r| r.terms.iter().map(|t| t.0)));
+                roots.extend(r.dense.iter().flat_map(|d| &d.atoms));
+            }
+            let (program, position) = self.program.finish(&roots);
+            let stats = CompiledDensityStats {
+                factors: self.factors,
+                operations: program.operations(),
+                gaussian_rows,
+                reduced_rows: reduced
+                    .iter()
+                    .map(|(_, _, r)| {
+                        r.sparse.len() + r.dense.iter().map(|d| d.q.len()).sum::<usize>()
+                    })
+                    .sum(),
+            };
+            let gaussians = reduced
+                .into_iter()
+                .map(|(sigma, n, r)| Gaussian::new(sigma, n, r, &position))
+                .collect();
+            let mut terms: Vec<(u32, f64)> = self
+                .linear
+                .iter()
+                .map(|(&i, &k)| (position[i as usize], k))
+                .collect();
+            terms.sort_unstable_by_key(|t| t.0);
+            let atoms = [terms.iter().map(|t| t.0).collect()];
+            let (order, segments) = arrange(&atoms);
+            let linear = segments
+                .into_iter()
+                .map(|mut s| LinearTerms {
+                    n: s.range.len(),
+                    atoms: s.columns.remove(0),
+                    coefs: Coefs::new(order[s.range].iter().map(|&i| terms[i].1).collect()),
+                })
+                .collect();
+            CompiledDensity {
+                dim: self.dim,
+                transforms: self.transforms,
+                program,
+                linear,
+                gaussians,
+                offset: self.offset,
+                stats,
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_softmax_bnn(
+        n: usize,
+        d_in: usize,
+        h: usize,
+        c: usize,
+        has_b1: bool,
+        has_b2: bool,
+        x_col: Vec<f64>,
+        y: &[usize],
+        extra_logit_use: bool,
+    ) -> DensityBuilder {
+        let n_w1 = d_in * h;
+        let n_b1 = if has_b1 { h } else { 0 };
+        let n_w2 = h * c;
+        let n_b2 = if has_b2 { c } else { 0 };
+        let dim = n_w1 + n_b1 + n_w2 + n_b2;
+        let mut b = DensityBuilder::over_reals(dim);
+
+        // Standard normal prior on all parameters.
+        for s in 0..dim {
+            b.add_factor(&FactorKind::StdNormal, &[Expr::Slot(s)])
+                .unwrap();
+        }
+        let w1: Vec<Expr> = (0..n_w1).map(Expr::Slot).collect();
+        let b1: Vec<Expr> = (n_w1..n_w1 + n_b1).map(Expr::Slot).collect();
+        let w2: Vec<Expr> = (n_w1 + n_b1..n_w1 + n_b1 + n_w2).map(Expr::Slot).collect();
+        let b2: Vec<Expr> = (n_w1 + n_b1 + n_w2..dim).map(Expr::Slot).collect();
+
+        let z1 = b
+            .call(
+                ArrayMap::ConstMatMul {
+                    m: ConstMatrix::new(n, d_in, x_col),
+                    c: h,
+                },
+                &w1,
+            )
+            .unwrap();
+        let mut act = Vec::with_capacity(n * h);
+        for j in 0..h {
+            for i in 0..n {
+                let pre = if has_b1 {
+                    z1[i + n * j].clone() + b1[j].clone()
+                } else {
+                    z1[i + n * j].clone()
+                };
+                let t = Expr::c(2.0) * (Expr::c(2.0) * pre).sigmoid() - Expr::c(1.0);
+                act.push(b.bind(&t).unwrap());
+            }
+        }
+        let mut mm_args = act;
+        mm_args.extend(w2);
+        let z2 = b
+            .call(
+                ArrayMap::MatMul {
+                    r: n,
+                    k: h,
+                    c,
+                    active: [true, true],
+                },
+                &mm_args,
+            )
+            .unwrap();
+        let mut logits = Vec::with_capacity(n * c);
+        for l in 0..c {
+            for i in 0..n {
+                let lg = if has_b2 {
+                    z2[i + n * l].clone() + b2[l].clone()
+                } else {
+                    z2[i + n * l].clone()
+                };
+                logits.push(b.bind(&lg).unwrap());
+            }
+        }
+        for i in 0..n {
+            let mut lse = logits[i].clone();
+            for l in 1..c {
+                lse = lse.log_add_exp(logits[i + n * l].clone());
+            }
+            let term = logits[i + n * y[i]].clone() - lse;
+            b.add_factor(&FactorKind::Expression, &[term]).unwrap();
+        }
+        if extra_logit_use {
+            let penalty = Expr::c(-0.1) * logits[0].clone().square();
+            b.add_factor(&FactorKind::Expression, &[penalty]).unwrap();
+        }
+        b
+    }
+
+    fn build_logit_bnn(
+        n: usize,
+        d_in: usize,
+        h: usize,
+        has_b1: bool,
+        has_b2: bool,
+        x_col: Vec<f64>,
+        y: &[bool],
+    ) -> DensityBuilder {
+        let n_w1 = d_in * h;
+        let n_b1 = if has_b1 { h } else { 0 };
+        let n_w2 = h;
+        let n_b2 = usize::from(has_b2);
+        let dim = n_w1 + n_b1 + n_w2 + n_b2;
+        let mut b = DensityBuilder::over_reals(dim);
+
+        for s in 0..dim {
+            b.add_factor(&FactorKind::StdNormal, &[Expr::Slot(s)])
+                .unwrap();
+        }
+        let w1: Vec<Expr> = (0..n_w1).map(Expr::Slot).collect();
+        let b1: Vec<Expr> = (n_w1..n_w1 + n_b1).map(Expr::Slot).collect();
+        let w2: Vec<Expr> = (n_w1 + n_b1..n_w1 + n_b1 + n_w2).map(Expr::Slot).collect();
+
+        let z1 = b
+            .call(
+                ArrayMap::ConstMatMul {
+                    m: ConstMatrix::new(n, d_in, x_col),
+                    c: h,
+                },
+                &w1,
+            )
+            .unwrap();
+        let mut act = Vec::with_capacity(n * h);
+        for j in 0..h {
+            for i in 0..n {
+                let pre = if has_b1 {
+                    z1[i + n * j].clone() + b1[j].clone()
+                } else {
+                    z1[i + n * j].clone()
+                };
+                let t = Expr::c(2.0) * (Expr::c(2.0) * pre).sigmoid() - Expr::c(1.0);
+                act.push(b.bind(&t).unwrap());
+            }
+        }
+        let mut mm_args = act;
+        mm_args.extend(w2);
+        let z2 = b
+            .call(
+                ArrayMap::MatMul {
+                    r: n,
+                    k: h,
+                    c: 1,
+                    active: [true, true],
+                },
+                &mm_args,
+            )
+            .unwrap();
+        for i in 0..n {
+            let eta = if has_b2 {
+                z2[i].clone() + Expr::Slot(dim - 1)
+            } else {
+                z2[i].clone()
+            };
+            b.add_factor(&FactorKind::BernoulliLogit { y: y[i] }, &[eta])
+                .unwrap();
+        }
+        b
+    }
+
+    #[test]
+    fn compiled_density_fuses_softmax_bnn_and_matches_unfused_and_fd() {
+        for (case_idx, &(n, d_in, h, c, has_b1, has_b2)) in [
+            (1, 4, 1, 2, true, true),
+            (23, 7, 8, 3, true, true),
+            (25, 6, 16, 5, false, true),
+            (50, 12, 8, 10, true, true),
+            (17, 5, 8, 4, true, false),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let x = normals(n * d_in, 800 + case_idx as u64, 0.5);
+            let y: Vec<usize> = (0..n).map(|i| (i * 5 + 1) % c).collect();
+            let b_fused = build_softmax_bnn(n, d_in, h, c, has_b1, has_b2, x.clone(), &y, false);
+            let b_unfused = b_fused.clone();
+
+            let fused = b_fused.finish().unwrap();
+            let unfused = b_unfused.finish_unfused();
+
+            assert!(
+                fused
+                    .program
+                    .has_map(|m| matches!(m, ArrayMap::FusedDenseMlp(_))),
+                "expected FusedDenseMlp for ({n},{d_in},{h},{c})"
+            );
+            assert!(
+                !fused.program.has_map(|m| matches!(
+                    m,
+                    ArrayMap::ConstMatMul { .. }
+                        | ArrayMap::MatMul { .. }
+                        | ArrayMap::LogSumExpRows { .. }
+                )),
+                "unfused intermediates should be eliminated"
+            );
+
+            let theta = normals(fused.dim(), 900 + case_idx as u64, 0.35);
+            let (mut sc_f, mut sc_u) = (DensityScratch::default(), DensityScratch::default());
+            let (mut gf, mut gu) = (vec![0.0; fused.dim()], vec![0.0; unfused.dim()]);
+            let lp_f = fused.log_density_grad(&theta, &mut gf, &mut sc_f);
+            let lp_u = unfused.log_density_grad(&theta, &mut gu, &mut sc_u);
+            let lp_f_val = fused.log_density(&theta, &mut sc_f);
+
+            assert!(
+                (lp_f - lp_u).abs() <= 1e-12 * lp_u.abs().max(1.0),
+                "({n},{d_in},{h},{c}) lp: {lp_f} vs {lp_u}"
+            );
+            assert!(
+                (lp_f - lp_f_val).abs() <= 1e-14 * lp_u.abs().max(1.0),
+                "log_density vs log_density_grad mismatch"
+            );
+            let top = gu.iter().fold(1.0_f64, |m, v| m.max(v.abs()));
+            for (k, (&a, &b)) in gf.iter().zip(&gu).enumerate() {
+                assert!(
+                    (a - b).abs() <= 1e-12 * top,
+                    "({n},{d_in},{h},{c}) grad[{k}]: {a} vs {b}"
+                );
+            }
+            if fused.dim() <= 120 {
+                let step = 1e-3;
+                for p in 0..fused.dim() {
+                    let mut at = |delta: f64| {
+                        let mut pt = theta.clone();
+                        pt[p] += delta;
+                        fused.log_density(&pt, &mut sc_f)
+                    };
+                    let fd = (8.0 * (at(step) - at(-step)) - (at(2.0 * step) - at(-2.0 * step)))
+                        / (12.0 * step);
+                    assert!(
+                        (gf[p] - fd).abs() <= 1e-10 * top,
+                        "({n},{d_in},{h},{c}) FD[{p}]: {} vs {fd}",
+                        gf[p]
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn compiled_density_fuses_binomial_logit_bnn_and_matches_unfused_and_fd() {
+        for (case_idx, &(n, d_in, h, has_b1, has_b2)) in [
+            (1, 4, 1, true, true),
+            (23, 30, 8, true, true),
+            (25, 9, 16, false, true),
+            (49, 10, 8, true, false),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let x = normals(n * d_in, 1000 + case_idx as u64, 0.45);
+            let y: Vec<bool> = (0..n).map(|i| i % 2 == 1).collect();
+            let b_fused = build_logit_bnn(n, d_in, h, has_b1, has_b2, x, &y);
+            let b_unfused = b_fused.clone();
+
+            let fused = b_fused.finish().unwrap();
+            let unfused = b_unfused.finish_unfused();
+
+            assert!(
+                fused
+                    .program
+                    .has_map(|m| matches!(m, ArrayMap::FusedDenseMlp(_))),
+                "expected FusedDenseMlp for logit ({n},{d_in},{h})"
+            );
+
+            let theta = normals(fused.dim(), 1100 + case_idx as u64, 0.35);
+            let (mut sc_f, mut sc_u) = (DensityScratch::default(), DensityScratch::default());
+            let (mut gf, mut gu) = (vec![0.0; fused.dim()], vec![0.0; unfused.dim()]);
+            let lp_f = fused.log_density_grad(&theta, &mut gf, &mut sc_f);
+            let lp_u = unfused.log_density_grad(&theta, &mut gu, &mut sc_u);
+            let lp_f_val = fused.log_density(&theta, &mut sc_f);
+
+            assert!(
+                (lp_f - lp_u).abs() <= 1e-12 * lp_u.abs().max(1.0),
+                "logit ({n},{d_in},{h}) lp: {lp_f} vs {lp_u}"
+            );
+            assert!((lp_f - lp_f_val).abs() <= 1e-14 * lp_u.abs().max(1.0));
+            let top = gu.iter().fold(1.0_f64, |m, v| m.max(v.abs()));
+            for (k, (&a, &b)) in gf.iter().zip(&gu).enumerate() {
+                assert!(
+                    (a - b).abs() <= 1e-12 * top,
+                    "logit ({n},{d_in},{h}) grad[{k}]: {a} vs {b}"
+                );
+            }
+            if fused.dim() <= 120 {
+                let step = 1e-3;
+                for p in 0..fused.dim() {
+                    let mut at = |delta: f64| {
+                        let mut pt = theta.clone();
+                        pt[p] += delta;
+                        fused.log_density(&pt, &mut sc_f)
+                    };
+                    let fd = (8.0 * (at(step) - at(-step)) - (at(2.0 * step) - at(-2.0 * step)))
+                        / (12.0 * step);
+                    assert!(
+                        (gf[p] - fd).abs() <= 1e-10 * top,
+                        "logit ({n},{d_in},{h}) FD[{p}]: {} vs {fd}",
+                        gf[p]
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn external_logit_use_declines_mlp_fusion_and_uses_col_major_lse_run() {
+        let (n, d_in, h, c) = (32, 8, 8, 6);
+        let x = normals(n * d_in, 1200, 0.5);
+        let y: Vec<usize> = (0..n).map(|i| i % c).collect();
+        let b = build_softmax_bnn(n, d_in, h, c, true, true, x, &y, true);
+        let b_ref = b.clone();
+        let compiled = b.finish().unwrap();
+        let reference = b_ref.finish_unfused();
+
+        assert!(
+            !compiled
+                .program
+                .has_map(|m| matches!(m, ArrayMap::FusedDenseMlp(_))),
+            "external use of logits[0] must decline FusedDenseMlp"
+        );
+        assert!(
+            compiled.program.has_col_major_lse_run(n, c),
+            "column-major logits should emit zero-copy col_major LogSumExpRows with Index::Run"
+        );
+
+        let theta = normals(compiled.dim(), 1201, 0.3);
+        let (mut sc1, mut sc2) = (DensityScratch::default(), DensityScratch::default());
+        let (mut g1, mut g2) = (vec![0.0; compiled.dim()], vec![0.0; compiled.dim()]);
+        let lp1 = compiled.log_density_grad(&theta, &mut g1, &mut sc1);
+        let lp2 = reference.log_density_grad(&theta, &mut g2, &mut sc2);
+        assert!((lp1 - lp2).abs() <= 1e-13 * lp2.abs().max(1.0));
+        let top = g2.iter().fold(1.0_f64, |m, v| m.max(v.abs()));
+        for (&a, &b) in g1.iter().zip(&g2) {
+            assert!((a - b).abs() <= 1e-13 * top);
+        }
+    }
+
+    #[test]
+    fn compiled_density_fuses_linearized_bernoulli_logit_bnn_and_matches_unfused() {
+        // Exercises the `stan_mir` `bernoulli_logit_lpmf` lowering (`y * eta - softplus(eta)`
+        // emitted through `DensityBuilder::term` into `self.linear`, with affine-shifted biases).
+        let (n, d_in, h) = (35, 10, 8);
+        let x = normals(n * d_in, 1300, 0.45);
+        let y: Vec<f64> = (0..n).map(|i| f64::from(u8::from(i % 3 != 0))).collect();
+        let dim = d_in * h + h + h + 1;
+        let mut b = DensityBuilder::over_reals(dim);
+        let w1: Vec<Expr> = (0..d_in * h).map(Expr::Slot).collect();
+        let w2: Vec<Expr> = (0..h).map(|j| Expr::Slot(d_in * h + h + j)).collect();
+        let z1 = b
+            .call(
+                ArrayMap::ConstMatMul {
+                    m: ConstMatrix::new(n, d_in, x),
+                    c: h,
+                },
+                &w1,
+            )
+            .unwrap();
+        let mut act = Vec::with_capacity(n * h);
+        for j in 0..h {
+            let b1_shifted = Expr::Slot(d_in * h + j) + Expr::c(0.15 * (j as f64 + 1.0));
+            let b1_ref = b.bind(&b1_shifted).unwrap();
+            for i in 0..n {
+                let pre = z1[i + n * j].clone() + b1_ref.clone();
+                let t = Expr::c(2.0) * (Expr::c(2.0) * pre).sigmoid() - Expr::c(1.0);
+                act.push(b.bind(&t).unwrap());
+            }
+        }
+        let mut mm_args = act;
+        mm_args.extend(w2);
+        let z2 = b
+            .call(
+                ArrayMap::MatMul {
+                    r: n,
+                    k: h,
+                    c: 1,
+                    active: [true, true],
+                },
+                &mm_args,
+            )
+            .unwrap();
+        let b2_shifted = Expr::Slot(dim - 1) + Expr::c(-0.37);
+        let b2_ref = b.bind(&b2_shifted).unwrap();
+        let mut lp = Expr::c(0.0);
+        for i in 0..n {
+            let eta = z2[i].clone() + b2_ref.clone();
+            lp = lp + Expr::c(y[i]) * eta.clone() - eta.softplus();
+        }
+        let lp_node = b.program.expr(&lp).unwrap();
+        b.term(lp_node, 1.0);
+        // Add a Gaussian prior on b2 to ensure `b2`'s other linear/quadratic terms survive intact.
+        b.add_factor(&FactorKind::Normal, &[b2_ref, Expr::c(0.0), Expr::c(2.0)])
+            .unwrap();
+
+        let b_unfused = b.clone();
+        let fused = b.finish().unwrap();
+        let unfused = b_unfused.finish_unfused();
+        assert!(
+            fused
+                .program
+                .has_map(|m| matches!(m, ArrayMap::FusedDenseMlp(_))),
+            "expected FusedDenseMlp on linearized stan_mir bernoulli_logit_lpmf"
+        );
+
+        let theta = normals(dim, 1301, 0.35);
+        let (mut sc_f, mut sc_u) = (DensityScratch::default(), DensityScratch::default());
+        let (mut gf, mut gu) = (vec![0.0; dim], vec![0.0; dim]);
+        let lp_f = fused.log_density_grad(&theta, &mut gf, &mut sc_f);
+        let lp_u = unfused.log_density_grad(&theta, &mut gu, &mut sc_u);
+        assert!(
+            (lp_f - lp_u).abs() <= 1e-12 * lp_u.abs().max(1.0),
+            "lp mismatch: {lp_f} vs {lp_u}"
+        );
+        let top = gu.iter().fold(1.0_f64, |m, v| m.max(v.abs()));
+        for (k, (&a, &b)) in gf.iter().zip(&gu).enumerate() {
+            assert!(
+                (a - b).abs() <= 1e-12 * top,
+                "grad[{k}] mismatch: {a} vs {b}"
+            );
+        }
+    }
 }
