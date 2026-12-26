@@ -13,11 +13,14 @@
 
 pub mod cgtt;
 pub mod discover;
+pub mod engine;
 pub mod harmonic_window;
 pub mod heavy_tail_probe;
 pub mod multichart_tail;
 pub mod plan;
-pub mod v06;
+
+/// Backwards-compatible module alias for [`engine`].
+pub use engine as v06;
 
 pub use cgtt::{CgttChild, CgttTarget, MultiDriverCgtt};
 pub use discover::{

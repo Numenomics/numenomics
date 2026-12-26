@@ -6,7 +6,7 @@
 //! text, and the lift itself. Each failure is an `Err` with a readable reason, never a panic, so a
 //! caller can always sample the model as a black box instead.
 //!
-//! The lift is not trusted here. `run_cascade_v06_with_model` compares the lifted density with the
+//! The lift is not trusted here. `run_cascade_with_model` compares the lifted density with the
 //! compiled model before a run and at released draws after it.
 
 use std::env;
@@ -46,7 +46,7 @@ pub enum StanSource<'a> {
 /// A lifted Stan program.
 #[derive(Debug)]
 pub struct StanLift {
-    /// The model, for `run_cascade_v06_with_model`.
+    /// The model, for `run_cascade_with_model`.
     pub model: ModelGraph,
     /// True if the whole density compiles. Cascade then samples on the compiled density, which
     /// needs no lock, unless its comparison with the shared library refuses it. A caller can read

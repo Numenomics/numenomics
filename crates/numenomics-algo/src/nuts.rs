@@ -3412,14 +3412,14 @@ impl LowRankDiagMetric {
         inv_mass_diag: &[f64],
         max_rank: usize,
         corr_thresh: f64,
-        apply_v06_budget: bool,
+        apply_dplr_rank_budget: bool,
     ) -> Self {
         const CORR_TILE: usize = 256;
 
         let dim = inv_mass_diag.len();
         let has_grads = grads.len() == positions.len();
         let fallback_rank = |n_valid: usize| {
-            if apply_v06_budget {
+            if apply_dplr_rank_budget {
                 let dim_u32 = u32::try_from(dim).unwrap_or(u32::MAX);
                 let n_u32 = u32::try_from(n_valid).unwrap_or(u32::MAX);
                 let max_u32 = u32::try_from(max_rank).unwrap_or(u32::MAX);
@@ -3600,7 +3600,7 @@ impl LowRankDiagMetric {
         let tr_w = sum_sq_w / denom;
         let tr_g = sum_sq_g / denom;
 
-        let lr_cap = if apply_v06_budget {
+        let lr_cap = if apply_dplr_rank_budget {
             let dim_u32 = u32::try_from(dim).unwrap_or(u32::MAX);
             let n_u32 = u32::try_from(n).unwrap_or(u32::MAX);
             let max_u32 = u32::try_from(max_rank).unwrap_or(u32::MAX);
@@ -3618,7 +3618,7 @@ impl LowRankDiagMetric {
                 n,
                 dim,
                 lr_cap,
-                apply_v06_budget,
+                apply_dplr_rank_budget,
             )
         } else {
             (Vec::new(), Vec::new())
@@ -4020,7 +4020,7 @@ fn fit_low_rank_from_whitened(
     n: usize,
     dim: usize,
     max_directions: usize,
-    v06_balanced: bool,
+    balanced_rank_budget: bool,
 ) -> (Vec<Vec<f64>>, Vec<f64>) {
     if max_directions == 0 || n < 2 || dim == 0 {
         return (Vec::new(), Vec::new());
@@ -4031,8 +4031,12 @@ fn fit_low_rank_from_whitened(
     // Extract top whitened position directions (large variance) and whitened gradient
     // directions (stiff / high curvature) via O(n k d) block power iteration, keeping
     // the candidate subspace <= dim / 2 so the residual bulk scale stays well-estimated.
-    let dim_frac_cap = if v06_balanced { dim / 4 } else { dim / 8 };
-    let sample_cap = if v06_balanced { n / 10 } else { n / 15 };
+    let dim_frac_cap = if balanced_rank_budget {
+        dim / 4
+    } else {
+        dim / 8
+    };
+    let sample_cap = if balanced_rank_budget { n / 10 } else { n / 15 };
     let min_floor = 4.min(max_directions);
     let max_cand = max_directions
         .min(dim_frac_cap.clamp(min_floor, max_directions))
@@ -4040,7 +4044,7 @@ fn fit_low_rank_from_whitened(
         .min((dim / 2).max(1));
     let r_grad_cap = if has_grads && tr_g.is_finite() && tr_g > 1e-18 {
         let g_floor = 2.min(max_cand);
-        if v06_balanced {
+        if balanced_rank_budget {
             (max_cand / 2).max(g_floor).min(max_cand)
         } else {
             (max_cand / 3).max(g_floor).min(max_cand / 2).min(max_cand)
@@ -4203,7 +4207,11 @@ fn fit_low_rank_from_whitened(
             {
                 let v_a = u_a.as_ref();
                 let w_shrink = n_f / (n_f + (2.0 * (k_cand as f64)).max(10.0));
-                let high_rank_thresh = if v06_balanced && n >= 256 { 24 } else { 6 };
+                let high_rank_thresh = if balanced_rank_budget && n >= 256 {
+                    24
+                } else {
+                    6
+                };
                 let mut kept_basis: Vec<Vec<f64>> = Vec::with_capacity(k_cand);
                 let mut kept_delta: Vec<f64> = Vec::with_capacity(k_cand);
                 let mut order: Vec<usize> = (0..k_cand).collect();
@@ -4218,14 +4226,14 @@ fn fit_low_rank_from_whitened(
                         continue;
                     }
                     let high_rank = kept_basis.len() >= high_rank_thresh;
-                    let base_coh = if v06_balanced && !high_rank {
+                    let base_coh = if balanced_rank_budget && !high_rank {
                         1.35_f64
                     } else if high_rank {
                         2.0_f64
                     } else {
                         1.5_f64
                     };
-                    let mp_factor = if v06_balanced { 0.65 } else { 0.85 };
+                    let mp_factor = if balanced_rank_budget { 0.65 } else { 0.85 };
                     let coh = base_coh.max(mp_factor * mp_edge);
                     // Directional Fisher coherence check: accept an eigenvector only if
                     // position variance and inverse gradient variance agree in direction.

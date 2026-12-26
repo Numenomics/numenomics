@@ -4,7 +4,7 @@
 #![allow(clippy::cast_precision_loss, clippy::many_single_char_names)]
 
 use numenomics_diag::rhat::rank_split_rhat;
-use numenomics_vnext::cascade::v06::{V06RunConfig, run_cascade_v06};
+use numenomics_vnext::cascade::engine::{CascadeConfig, run_cascade};
 use numenomics_vnext::target::{FnTarget, Target};
 
 /// `d`-dimensional Gaussian mixture `Σ_k w_k N(mu_k, s_k^2 I)` (exact unnormalized log-density
@@ -101,14 +101,14 @@ fn unimodal_with_deep_trap_uses_progressive_screen_and_converges() {
         vec![(0.0, vec![0.0; d], 1.0), (-40.0, trap_mu, 0.7)],
         0.02,
     );
-    let cfg = V06RunConfig {
+    let cfg = CascadeConfig {
         n_chains: 4,
         draws_per_chain: 300,
         seed: 42,
         enable_symmetry: false,
-        ..V06RunConfig::default()
+        ..CascadeConfig::default()
     };
-    let out = run_cascade_v06(&target, &cfg);
+    let out = run_cascade(&target, &cfg);
     assert!(
         out.abstain_reason.is_none(),
         "abstained: {:?}",
@@ -145,14 +145,14 @@ fn multimodal_bimodal_and_trimodal_preserve_all_modes_and_weights() {
         vec![(0.65_f64.ln(), m_lo, 0.8), (0.35_f64.ln(), m_hi, 1.1)],
         0.01,
     );
-    let cfg = V06RunConfig {
+    let cfg = CascadeConfig {
         n_chains: 4,
         draws_per_chain: 400,
         seed: 7,
         enable_symmetry: false,
-        ..V06RunConfig::default()
+        ..CascadeConfig::default()
     };
-    let out = run_cascade_v06(&bimodal, &cfg);
+    let out = run_cascade(&bimodal, &cfg);
     assert!(
         out.abstain_reason.is_none(),
         "bimodal abstained: {:?}",
@@ -175,7 +175,7 @@ fn multimodal_bimodal_and_trimodal_preserve_all_modes_and_weights() {
         ],
         0.01,
     );
-    let out_tri = run_cascade_v06(&trimodal, &cfg);
+    let out_tri = run_cascade(&trimodal, &cfg);
     assert!(
         out_tri.abstain_reason.is_none(),
         "trimodal abstained: {:?}",
@@ -217,15 +217,15 @@ fn edge_cases_dim1_single_chain_serial_and_tight_budget() {
         vec![(0.0, vec![0.0], 1.0), (-35.0, vec![10.0], 0.5)],
         0.02,
     );
-    let cfg_serial = V06RunConfig {
+    let cfg_serial = CascadeConfig {
         n_chains: 1,
         draws_per_chain: 200,
         parallel_chains: false,
         seed: 19,
         enable_symmetry: false,
-        ..V06RunConfig::default()
+        ..CascadeConfig::default()
     };
-    let out = run_cascade_v06(&target_1d, &cfg_serial);
+    let out = run_cascade(&target_1d, &cfg_serial);
     assert!(
         out.abstain_reason.is_none(),
         "1D serial abstained: {:?}",
@@ -234,16 +234,16 @@ fn edge_cases_dim1_single_chain_serial_and_tight_budget() {
     assert_eq!(out.chains.len(), 1);
     assert!(out.chains[0].iter().all(|x| x[0].is_finite()));
 
-    let cfg_tight = V06RunConfig {
+    let cfg_tight = CascadeConfig {
         n_chains: 2,
         draws_per_chain: 50,
         max_evals: 400,
         parallel_chains: false,
         seed: 23,
         enable_symmetry: false,
-        ..V06RunConfig::default()
+        ..CascadeConfig::default()
     };
-    let out_tight = run_cascade_v06(&target_1d, &cfg_tight);
+    let out_tight = run_cascade(&target_1d, &cfg_tight);
     assert!(
         out_tight.abstain_reason.is_some()
             || out_tight.chains.iter().flatten().all(|x| x[0].is_finite())

@@ -1,7 +1,7 @@
 //! Multi-seed sampling parity test for Track 1b:
 //! verifies that a Stan-MIR-lifted multiclass tanh softmax BNN compiled with the tiled
 //! `FusedDenseMlp` kernel matches an independent pure-Rust un-fused reference target both
-//! pointwise (`<= 1e-12`) and in 6-seed `run_cascade_v06` posterior sampling (ESS, R-hat,
+//! pointwise (`<= 1e-12`) and in 6-seed `run_cascade` posterior sampling (ESS, R-hat,
 //! divergences, and symmetry-invariant posterior moments).
 
 #![allow(
@@ -19,7 +19,7 @@ use numenomics_core::rng::{PhaseDomain, Substream};
 use numenomics_diag::ess::bulk_tail_ess;
 use numenomics_diag::rhat::rank_split_rhat;
 use numenomics_ir::{CompiledDensity, DensityScratch, ModelGraph};
-use numenomics_vnext::cascade::v06::{V06RunConfig, run_cascade_v06};
+use numenomics_vnext::cascade::engine::{CascadeConfig, run_cascade};
 use numenomics_vnext::target::Target;
 
 const SMALL_BNN_MIR: &str = include_str!("fixtures/small_bnn.mir");
@@ -229,15 +229,15 @@ fn fused_bnn_six_seed_sampling_parity_matches_reference() {
         let mut sums = vec![0.0_f64; 6];
         let mut total = 0_usize;
         for seed in 1_u64..=6 {
-            let cfg = V06RunConfig {
+            let cfg = CascadeConfig {
                 seed,
                 n_chains: 4,
                 draws_per_chain: 300,
                 parallel_chains: true,
                 enable_symmetry: true,
-                ..V06RunConfig::default()
+                ..CascadeConfig::default()
             };
-            let out = run_cascade_v06(target, &cfg);
+            let out = run_cascade(target, &cfg);
             assert!(
                 out.abstain_reason.is_none(),
                 "seed {seed} abstained: {:?}",

@@ -17,12 +17,12 @@ use numenomics_diag::rhat::rank_split_rhat;
 use numenomics_kernels::v08_envelope::{
     v06_cond_gauss_affordable, v06_row_exact_hessian_affordable,
 };
+use numenomics_vnext::cascade::engine::{
+    CascadeConfig, CascadeKernel as EngineKernel, DiscoveredBasin, ScoutConfig, run_cascade,
+    scout::run_parallel_scout,
+};
 use numenomics_vnext::cascade::plan::{
     CascadeKernel, CascadeRunConfig, run_cascade_with_seeded_basins_and_plan,
-};
-use numenomics_vnext::cascade::v06::{
-    DiscoveredBasin, V06Kernel, V06RunConfig, V06ScoutConfig, run_cascade_v06,
-    scout::run_parallel_scout,
 };
 use numenomics_vnext::target::Target;
 
@@ -264,7 +264,7 @@ fn non_gaussian_curved_300d_rejected_by_constant_hessian_probe() {
         }
         lp
     });
-    let scout_cfg = V06ScoutConfig::for_dim(d, 0, 7, true);
+    let scout_cfg = ScoutConfig::for_dim(d, 0, 7, true);
     let report = run_parallel_scout(&curved, scout_cfg);
     assert!(
         !report.constant_hessian,
@@ -272,18 +272,18 @@ fn non_gaussian_curved_300d_rejected_by_constant_hessian_probe() {
     );
 
     // Tight capped run confirms non-RowMhmc routing end-to-end.
-    let cfg = V06RunConfig {
+    let cfg = CascadeConfig {
         n_chains: 2,
         draws_per_chain: 4,
         max_evals: 2_500,
         seed: 7,
         parallel_chains: false,
-        ..V06RunConfig::default()
+        ..CascadeConfig::default()
     };
-    let out = run_cascade_v06(&curved, &cfg);
+    let out = run_cascade(&curved, &cfg);
     assert_ne!(
         out.diagnostics.kernel,
-        Some(V06Kernel::RowMhmc),
+        Some(EngineKernel::RowMhmc),
         "curved 300D target must never route to RowMhmc"
     );
 }
@@ -303,19 +303,19 @@ fn tight_warmup_budget_gates_row_mhmc_and_respects_cap() {
 
     // Gaussian at D = 300 with max_evals = 2_000 (warmup_frac = 0.20 => warm_stop = 400 < 728).
     let target = make_ar1_gaussian(300, 0.5, 0.5);
-    let cfg = V06RunConfig {
+    let cfg = CascadeConfig {
         n_chains: 2,
         draws_per_chain: 4,
         max_evals: 2_000,
         warmup_frac: 0.20,
         seed: 11,
         parallel_chains: false,
-        ..V06RunConfig::default()
+        ..CascadeConfig::default()
     };
-    let out = run_cascade_v06(&target, &cfg);
+    let out = run_cascade(&target, &cfg);
     assert_ne!(
         out.diagnostics.kernel,
-        Some(V06Kernel::RowMhmc),
+        Some(EngineKernel::RowMhmc),
         "tight warmup budget (< 2d + 128) must not route to RowMhmc"
     );
     assert!(
@@ -334,17 +334,17 @@ fn ar1_gaussian_above_256_direct_row_handoff_parity() {
     let draws = if RELEASE { 100 } else { 20 };
     let n_chains = if RELEASE { 4 } else { 2 };
     let target = make_ar1_gaussian(d, 0.7, 1.5);
-    let cfg = V06RunConfig {
+    let cfg = CascadeConfig {
         n_chains,
         draws_per_chain: draws,
         seed: 42,
         parallel_chains: true,
-        ..V06RunConfig::default()
+        ..CascadeConfig::default()
     };
-    let out = run_cascade_v06(&target, &cfg);
+    let out = run_cascade(&target, &cfg);
     assert!(!out.abstained, "abstained: {:?}", out.abstain_reason);
     assert!(out.diagnostics.constant_hessian);
-    assert_eq!(out.diagnostics.kernel, Some(V06Kernel::RowMhmc));
+    assert_eq!(out.diagnostics.kernel, Some(EngineKernel::RowMhmc));
     assert!(
         out.diagnostics.warmup_evals < (2 * d + 2_000) as u64,
         "direct RowMhmc handoff should skip duplicate Pathfinder/discover: warmup_evals={}",
@@ -420,16 +420,16 @@ fn neals_funnel_above_64_activates_cond_gaussian_transport() {
     let draws = if RELEASE { 200 } else { 25 };
     let max_evals = if RELEASE { 0 } else { 18_000 };
     let target = make_neals_funnel(d);
-    let cfg = V06RunConfig {
+    let cfg = CascadeConfig {
         n_chains,
         draws_per_chain: draws,
         max_evals,
         warmup_frac: 0.45,
         seed: 42,
         parallel_chains: true,
-        ..V06RunConfig::default()
+        ..CascadeConfig::default()
     };
-    let out = run_cascade_v06(&target, &cfg);
+    let out = run_cascade(&target, &cfg);
     assert!(!out.abstained, "abstained: {:?}", out.abstain_reason);
     assert!(
         out.diagnostics.cond_gaussian_active,
@@ -534,14 +534,14 @@ fn bnn_symmetry_gt_200d_activates_plate_shared_and_rejects_broken_symmetry() {
     };
 
     let sym_bnn = make_bnn(false);
-    let cfg = V06RunConfig {
+    let cfg = CascadeConfig {
         n_chains,
         draws_per_chain: draws,
         seed: 42,
         parallel_chains: true,
-        ..V06RunConfig::default()
+        ..CascadeConfig::default()
     };
-    let out = run_cascade_v06(&sym_bnn, &cfg);
+    let out = run_cascade(&sym_bnn, &cfg);
     assert!(!out.abstained, "abstained: {:?}", out.abstain_reason);
     assert!(
         out.diagnostics.symmetry_ln_order > 15.0,
@@ -563,14 +563,14 @@ fn bnn_symmetry_gt_200d_activates_plate_shared_and_rejects_broken_symmetry() {
 
     // Broken-symmetry BNN (every unit has a distinct bias shift): must NOT be grouped.
     let asym_bnn = make_bnn(true);
-    let asym_cfg = V06RunConfig {
+    let asym_cfg = CascadeConfig {
         n_chains: 2,
         draws_per_chain: 4,
         seed: 42,
         parallel_chains: true,
-        ..V06RunConfig::default()
+        ..CascadeConfig::default()
     };
-    let asym_out = run_cascade_v06(&asym_bnn, &asym_cfg);
+    let asym_out = run_cascade(&asym_bnn, &asym_cfg);
     assert!(
         asym_out.diagnostics.symmetry_ln_order == 0.0,
         "asymmetric BNN must have 0 detected symmetry, got {:.2}",
@@ -593,15 +593,15 @@ fn bench_win24_suite() {
     println!("=== AR(1) Gaussian (rho=0.7) ===");
     for d in [64_usize, 128, 256, 257, 384, 512] {
         let target = make_ar1_gaussian(d, 0.7, 1.5);
-        let cfg = V06RunConfig {
+        let cfg = CascadeConfig {
             n_chains: 4,
             draws_per_chain: 250,
             seed: 42,
             parallel_chains: true,
-            ..V06RunConfig::default()
+            ..CascadeConfig::default()
         };
         let t0 = Instant::now();
-        let out = run_cascade_v06(&target, &cfg);
+        let out = run_cascade(&target, &cfg);
         let wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let (min_ess, max_rhat) = summarize_chains(&out.chains);
         println!(
@@ -617,15 +617,15 @@ fn bench_win24_suite() {
     println!("=== Neal's Funnel ===");
     for d in [64_usize, 65, 150] {
         let target = make_neals_funnel(d);
-        let cfg = V06RunConfig {
+        let cfg = CascadeConfig {
             n_chains: 4,
             draws_per_chain: 250,
             seed: 42,
             parallel_chains: true,
-            ..V06RunConfig::default()
+            ..CascadeConfig::default()
         };
         let t0 = Instant::now();
-        let out = run_cascade_v06(&target, &cfg);
+        let out = run_cascade(&target, &cfg);
         let wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let (min_ess, max_rhat) = summarize_chains(&out.chains);
         let cg_active = out
@@ -646,15 +646,15 @@ fn bench_win24_suite() {
     println!("=== Ill-conditioned tanh BNN (H=8, d_in=30, d=259) ===");
     {
         let target = make_illcond_tanh_bnn(8, 30, 80, 123, false);
-        let cfg = V06RunConfig {
+        let cfg = CascadeConfig {
             n_chains: 4,
             draws_per_chain: 250,
             seed: 42,
             parallel_chains: true,
-            ..V06RunConfig::default()
+            ..CascadeConfig::default()
         };
         let t0 = Instant::now();
-        let out = run_cascade_v06(&target, &cfg);
+        let out = run_cascade(&target, &cfg);
         let wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let evals_per_draw = (out.diagnostics.sampling_evals as f64)
             / ((out.diagnostics.n_chains * out.diagnostics.draws_per_chain).max(1) as f64);

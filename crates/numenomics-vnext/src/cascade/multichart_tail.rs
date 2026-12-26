@@ -21,8 +21,8 @@ use std::sync::Mutex;
 use numenomics_core::rng::{PhaseDomain, Substream};
 use numenomics_kernels::heavy_tail::tail_geometry_is_laplace;
 
+use crate::cascade::engine::scout::DiscoveredBasin;
 use crate::cascade::harmonic_window::{RowIntegrator, RowMhmcConfig, RowMhmcSampler, RowState};
-use crate::cascade::v06::scout::DiscoveredBasin;
 use crate::error::VNextError;
 use crate::linalg;
 use crate::num::{HALF_LN_2PI, lgamma, logsumexp};
@@ -1214,7 +1214,7 @@ impl<'t> MultiChartResidualBridge<'t> {
         1.0 / (2.0 * (n_modes + 1) as f64)
     }
 
-    /// Build from Cascade v0.6 [`DiscoveredBasin`]s directly, reusing any saved local
+    /// Build from Cascade [`DiscoveredBasin`]s directly, reusing any saved local
     /// inverse-Hessian Cholesky factor `local_chol` at zero extra target evaluations.
     ///
     /// Eliminates redundant `v05::find_basins()` Pathfinder calls and guarantees no

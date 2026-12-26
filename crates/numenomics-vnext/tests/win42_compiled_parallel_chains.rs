@@ -9,7 +9,7 @@ use std::thread::{self, ThreadId};
 use numenomics_ir::ModelGraph;
 use numenomics_ir::graph::{Expr, FactorGraph, FactorKind};
 use numenomics_ir::schema::VarType;
-use numenomics_vnext::cascade::v06::{V06RunConfig, run_cascade_v06_with_model};
+use numenomics_vnext::cascade::engine::{CascadeConfig, run_cascade_with_model};
 use numenomics_vnext::target::Target;
 
 /// 6D hierarchical funnel: `x_0 ~ normal(3, 1)`, `x_{1..5} ~ normal(0, exp(x_0 / 6))`.
@@ -139,32 +139,32 @@ fn draw_bits(draws: &[f64]) -> Vec<u64> {
 
 #[test]
 fn effective_parallel_chains_truth_table_and_backward_compat() {
-    let default_cfg = V06RunConfig::default();
+    let default_cfg = CascadeConfig::default();
     assert!(default_cfg.parallel_chains);
     assert!(
         !default_cfg.parallel_chains_when_compiled,
         "default must be false for backward compatibility"
     );
 
-    let serial_legacy = V06RunConfig {
+    let serial_legacy = CascadeConfig {
         parallel_chains: false,
-        ..V06RunConfig::default()
+        ..CascadeConfig::default()
     };
     assert!(!serial_legacy.effective_parallel_chains(false));
     assert!(!serial_legacy.effective_parallel_chains(true));
 
-    let opt_in = V06RunConfig {
+    let opt_in = CascadeConfig {
         parallel_chains: false,
         parallel_chains_when_compiled: true,
-        ..V06RunConfig::default()
+        ..CascadeConfig::default()
     };
     assert!(!opt_in.effective_parallel_chains(false));
     assert!(opt_in.effective_parallel_chains(true));
 
-    let always_par = V06RunConfig {
+    let always_par = CascadeConfig {
         parallel_chains: true,
         parallel_chains_when_compiled: false,
-        ..V06RunConfig::default()
+        ..CascadeConfig::default()
     };
     assert!(always_par.effective_parallel_chains(false));
     assert!(always_par.effective_parallel_chains(true));
@@ -176,16 +176,16 @@ fn compiled_parallel_chains_zero_oracle_concurrency_and_bit_identical() {
     let mg = ModelGraph::from_factor_graph("stan", g.clone());
 
     let oracle_serial = StrictNonThreadedTarget::new(6, g.clone());
-    let cfg_serial = V06RunConfig {
+    let cfg_serial = CascadeConfig {
         n_chains: 4,
         draws_per_chain: 40,
         seed: 2026,
         parallel_chains: false,
         parallel_chains_when_compiled: false,
         enable_whitebox_schur: false,
-        ..V06RunConfig::default()
+        ..CascadeConfig::default()
     };
-    let out_serial = run_cascade_v06_with_model(&oracle_serial, Some(&mg), &cfg_serial);
+    let out_serial = run_cascade_with_model(&oracle_serial, Some(&mg), &cfg_serial);
     assert!(
         !out_serial.abstained,
         "serial run abstained: {:?}",
@@ -194,11 +194,11 @@ fn compiled_parallel_chains_zero_oracle_concurrency_and_bit_identical() {
     assert!(out_serial.diagnostics.compiled_density_active);
 
     let oracle_par = StrictNonThreadedTarget::new(6, g);
-    let cfg_par = V06RunConfig {
+    let cfg_par = CascadeConfig {
         parallel_chains_when_compiled: true,
         ..cfg_serial
     };
-    let out_par = run_cascade_v06_with_model(&oracle_par, Some(&mg), &cfg_par);
+    let out_par = run_cascade_with_model(&oracle_par, Some(&mg), &cfg_par);
     assert!(
         !out_par.abstained,
         "compiled-parallel run abstained: {:?}",
@@ -242,7 +242,7 @@ fn uncertified_fallback_stays_strictly_serial_with_zero_concurrent_oracle_calls(
     let wrong_mg = ModelGraph::from_factor_graph("stan", funnel_graph(-3.0));
 
     let oracle_serial = StrictNonThreadedTarget::new(6, true_graph.clone());
-    let cfg_serial = V06RunConfig {
+    let cfg_serial = CascadeConfig {
         n_chains: 4,
         draws_per_chain: 25,
         seed: 42,
@@ -253,18 +253,18 @@ fn uncertified_fallback_stays_strictly_serial_with_zero_concurrent_oracle_calls(
         // serial scout + chain execution on uncertified fallback.
         enable_funnel: false,
         enable_whitebox_schur: false,
-        ..V06RunConfig::default()
+        ..CascadeConfig::default()
     };
-    let out_serial = run_cascade_v06_with_model(&oracle_serial, Some(&wrong_mg), &cfg_serial);
+    let out_serial = run_cascade_with_model(&oracle_serial, Some(&wrong_mg), &cfg_serial);
     assert!(!out_serial.abstained);
     assert!(!out_serial.diagnostics.compiled_density_active);
 
     let oracle_fallback = StrictNonThreadedTarget::new(6, true_graph);
-    let cfg_fallback = V06RunConfig {
+    let cfg_fallback = CascadeConfig {
         parallel_chains_when_compiled: true,
         ..cfg_serial
     };
-    let out_fallback = run_cascade_v06_with_model(&oracle_fallback, Some(&wrong_mg), &cfg_fallback);
+    let out_fallback = run_cascade_with_model(&oracle_fallback, Some(&wrong_mg), &cfg_fallback);
     assert!(!out_fallback.abstained);
     assert!(!out_fallback.diagnostics.compiled_density_active);
     assert_eq!(oracle_fallback.max_concurrent(), 1);
@@ -289,7 +289,7 @@ fn audit_failure_fallback_stays_strictly_serial_with_zero_concurrent_oracle_call
     let mg = ModelGraph::from_factor_graph("stan", lifted_graph.clone());
 
     let oracle = StrictNonThreadedTarget::new(6, lifted_graph).with_defect(6.5, 5.0);
-    let cfg = V06RunConfig {
+    let cfg = CascadeConfig {
         n_chains: 4,
         draws_per_chain: 25,
         seed: 77,
@@ -299,9 +299,9 @@ fn audit_failure_fallback_stays_strictly_serial_with_zero_concurrent_oracle_call
         // unconditional `par_map`.
         enable_funnel: false,
         enable_whitebox_schur: false,
-        ..V06RunConfig::default()
+        ..CascadeConfig::default()
     };
-    let out = run_cascade_v06_with_model(&oracle, Some(&mg), &cfg);
+    let out = run_cascade_with_model(&oracle, Some(&mg), &cfg);
     assert!(
         !out.abstained,
         "audit-failure fallback abstained: {:?}",
@@ -331,16 +331,16 @@ fn audit_failure_fallback_stays_strictly_serial_with_zero_concurrent_oracle_call
 fn no_model_graph_stays_strictly_serial_when_parallel_chains_is_false() {
     let g = funnel_graph(2.0);
     let oracle = StrictNonThreadedTarget::new(6, g);
-    let cfg = V06RunConfig {
+    let cfg = CascadeConfig {
         n_chains: 4,
         draws_per_chain: 25,
         seed: 99,
         parallel_chains: false,
         parallel_chains_when_compiled: true,
         enable_funnel: false,
-        ..V06RunConfig::default()
+        ..CascadeConfig::default()
     };
-    let out = run_cascade_v06_with_model(&oracle, None, &cfg);
+    let out = run_cascade_with_model(&oracle, None, &cfg);
     assert!(!out.abstained);
     assert!(!out.diagnostics.compiled_density_active);
     assert_eq!(oracle.max_concurrent(), 1);
@@ -379,28 +379,28 @@ fn bench_win42_strict_nonthreaded_compiled_parallel() {
     let mg = ModelGraph::from_factor_graph("stan", g.clone());
 
     for n_chains in [4_usize, 8_usize] {
-        let base_cfg = V06RunConfig {
+        let base_cfg = CascadeConfig {
             n_chains,
             draws_per_chain: 2000,
             seed: 2026,
             parallel_chains: false,
             parallel_chains_when_compiled: false,
             enable_whitebox_schur: false,
-            ..V06RunConfig::default()
+            ..CascadeConfig::default()
         };
-        let par_cfg = V06RunConfig {
+        let par_cfg = CascadeConfig {
             parallel_chains_when_compiled: true,
             ..base_cfg.clone()
         };
 
         let oracle_ser = StrictNonThreadedTarget::new(dim, g.clone());
         let t0 = std::time::Instant::now();
-        let out_ser = run_cascade_v06_with_model(&oracle_ser, Some(&mg), &base_cfg);
+        let out_ser = run_cascade_with_model(&oracle_ser, Some(&mg), &base_cfg);
         let dt_ser = t0.elapsed().as_secs_f64();
 
         let oracle_par = StrictNonThreadedTarget::new(dim, g.clone());
         let t1 = std::time::Instant::now();
-        let out_par = run_cascade_v06_with_model(&oracle_par, Some(&mg), &par_cfg);
+        let out_par = run_cascade_with_model(&oracle_par, Some(&mg), &par_cfg);
         let dt_par = t1.elapsed().as_secs_f64();
 
         assert!(!out_ser.abstained && !out_par.abstained);

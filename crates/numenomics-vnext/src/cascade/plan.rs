@@ -39,6 +39,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::cascade::cgtt::MultiDriverCgtt;
 use crate::cascade::discover::{DiscoveryConfig, discover_conditional_subspace_with_cancel};
+use crate::cascade::engine::scout::DiscoveredBasin;
 use crate::cascade::harmonic_window::{
     FrozenDplrHarmonic, RowIntegrator, RowMhmcConfig, RowMhmcSampler, RowState, WindowOrigin,
 };
@@ -47,7 +48,6 @@ use crate::cascade::multichart_tail::{
     BridgeBuildConfig, BridgeChart, BridgeRunConfig, BridgeState, ChartScale,
     MultiChartResidualBridge, StudentTMixture, basin_moments,
 };
-use crate::cascade::v06::scout::DiscoveredBasin;
 use crate::linalg;
 use crate::sampling::{self, StreamTag};
 use crate::target::{Target, TargetEvaluator};
@@ -2003,7 +2003,7 @@ fn driver_chol(map: &MultiDriverCgtt, chol: &[f64]) -> Vec<f64> {
     out
 }
 
-/// Fit the plan within the warmup budget, optionally reusing Cascade v0.6
+/// Fit the plan within the warmup budget, optionally reusing Cascade
 /// [`DiscoveredBasin`]s (with their saved local Cholesky factors) directly in
 /// `MultiChartResidualBridge` without re-running `find_basins()`.
 fn fit_with_seeded(
@@ -2012,7 +2012,7 @@ fn fit_with_seeded(
     seeded_basins: &[DiscoveredBasin],
 ) -> CascadePlan {
     let d = ctx.d();
-    // Fast direct handoff: when Cascade v0.6 hands us a constant-Hessian scout mode for
+    // Fast direct handoff: when Cascade hands us a constant-Hessian scout mode for
     // `RowMhmc`, run exact Hessian Cholesky whitening + global Gaussian check directly from
     // `seeded_basins[0]` and skip v0.5's redundant Pathfinder (`find_basins`) and CGTT (`discover`).
     if !seeded_basins.is_empty()
@@ -2023,7 +2023,7 @@ fn fit_with_seeded(
             return plan;
         }
     }
-    // Fast direct handoff: when Cascade v0.6 hands us validated scout basins for the
+    // Fast direct handoff: when Cascade hands us validated scout basins for the
     // MultiChartBridge kernel, bypass v0.5's `find_basins()` Pathfinder search entirely
     // (saving ~10k wasted warmup evals and guaranteeing no discovered mode is dropped).
     if !seeded_basins.is_empty()
@@ -2427,7 +2427,7 @@ fn chain_inits(ctx: &Ctx<'_>, spread: f64) -> Vec<Vec<f64>> {
 
 // ---------------------------------------------------------------------------- ROW-MHMC
 
-/// Direct handoff from a Cascade v0.6 constant-Hessian [`DiscoveredBasin`] to exact
+/// Direct handoff from a Cascade constant-Hessian [`DiscoveredBasin`] to exact
 /// Hessian Cholesky whitening + [`fit_row`], bypassing redundant Pathfinder (`find_basins`)
 /// and CGTT (`discover`). Returns `None` if whitening fails or the global Gaussian check rejects.
 fn fit_row_from_seeded_basin(
@@ -3982,7 +3982,7 @@ pub fn fit_cascade_plan(
     fit_cascade_plan_with_seeded_basins(target, cfg, budget, clock, &[])
 }
 
-/// Fit a [`CascadePlan`] reusing Cascade v0.6 [`DiscoveredBasin`]s directly in
+/// Fit a [`CascadePlan`] reusing Cascade [`DiscoveredBasin`]s directly in
 /// `MultiChartResidualBridge` (bypassing redundant `find_basins()` Pathfinder calls).
 pub fn fit_cascade_plan_with_seeded_basins(
     target: &dyn Target,
@@ -4031,7 +4031,7 @@ pub fn run_cascade(target: &dyn Target, cfg: &CascadeRunConfig) -> CascadeRunOut
     run_cascade_with_plan(target, cfg).0
 }
 
-/// Run the composed engine seeded with Cascade v0.6 [`DiscoveredBasin`]s directly in
+/// Run the composed engine seeded with Cascade [`DiscoveredBasin`]s directly in
 /// `MultiChartResidualBridge` (eliminating redundant `find_basins()` calls).
 pub fn run_cascade_with_seeded_basins(
     target: &dyn Target,
@@ -4050,7 +4050,7 @@ pub fn run_cascade_with_plan(
     run_cascade_with_seeded_basins_and_plan(target, cfg, &[])
 }
 
-/// As [`run_cascade_with_plan`], seeded with Cascade v0.6 [`DiscoveredBasin`]s.
+/// As [`run_cascade_with_plan`], seeded with Cascade [`DiscoveredBasin`]s.
 pub fn run_cascade_with_seeded_basins_and_plan(
     target: &dyn Target,
     cfg: &CascadeRunConfig,

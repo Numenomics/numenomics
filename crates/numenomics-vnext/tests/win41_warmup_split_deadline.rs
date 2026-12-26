@@ -1,9 +1,9 @@
 //! Win #41 regression tests: warmup-split budget between basin search and kernel adaptation
-//! on time-capped runs (`numenomics_kernels::warmup_split` + `cascade::v06::warmup_split`).
+//! on time-capped runs (`numenomics_kernels::warmup_split` + `cascade::engine::warmup_split`).
 
 use std::time::Duration;
 
-use numenomics_vnext::cascade::v06::{V06Kernel, V06RunConfig, run_cascade_v06};
+use numenomics_vnext::cascade::engine::{CascadeConfig, CascadeKernel, run_cascade};
 use numenomics_vnext::target::Target;
 
 /// Two separated Gaussian basins with an optional per-evaluation delay so basin search hits
@@ -69,17 +69,17 @@ fn fnv1a_bits(xs: &[f64]) -> u64 {
     h
 }
 
-fn base_cfg() -> V06RunConfig {
-    V06RunConfig {
+fn base_cfg() -> CascadeConfig {
+    CascadeConfig {
         max_evals: 0,
         max_seconds: None,
         n_chains: 4,
         draws_per_chain: 40,
         seed: 41,
         parallel_chains: false,
-        force_kernel: Some(V06Kernel::AdaptiveWalnuts),
+        force_kernel: Some(CascadeKernel::AdaptiveWalnuts),
         enable_symmetry: false,
-        ..V06RunConfig::default()
+        ..CascadeConfig::default()
     }
 }
 
@@ -92,14 +92,14 @@ fn tight_max_seconds_reserves_kernel_warmup_and_avoids_abstention() {
         sep: 3.5,
         delay: Duration::from_micros(80),
     };
-    let cfg = V06RunConfig {
+    let cfg = CascadeConfig {
         max_seconds: Some(0.9),
         warmup_frac: 0.25,
         draws_per_chain: 80,
         parallel_chains: true,
         ..base_cfg()
     };
-    let out = run_cascade_v06(&target, &cfg);
+    let out = run_cascade(&target, &cfg);
     assert!(!out.abstained, "{:?}", out.abstain_reason);
     assert!(out.draws_per_chain() >= 2);
     assert!(out.diagnostics.step_size > 0.05 && out.diagnostics.step_size.is_finite());
@@ -129,15 +129,15 @@ fn unconstrained_run_max_seconds_none_is_bit_identical() {
         sep: 3.0,
         delay: Duration::ZERO,
     };
-    let cfg = V06RunConfig {
+    let cfg = CascadeConfig {
         seed: 7,
         ..base_cfg()
     };
-    let s1 = run_cascade_v06(&target, &cfg);
-    let s2 = run_cascade_v06(&target, &cfg);
-    let par = run_cascade_v06(
+    let s1 = run_cascade(&target, &cfg);
+    let s2 = run_cascade(&target, &cfg);
+    let par = run_cascade(
         &target,
-        &V06RunConfig {
+        &CascadeConfig {
             parallel_chains: true,
             ..cfg
         },
@@ -162,13 +162,13 @@ fn finite_max_evals_cap_skips_search_and_respects_hard_cap() {
         sep: 3.0,
         delay: Duration::ZERO,
     };
-    let cfg = V06RunConfig {
+    let cfg = CascadeConfig {
         max_evals: 6_000,
         n_chains: 2,
         seed: 13,
         ..base_cfg()
     };
-    let out = run_cascade_v06(&target, &cfg);
+    let out = run_cascade(&target, &cfg);
     assert!(out.diagnostics.total_evals <= 6_000);
     assert_eq!(out.diagnostics.n_basin_explorers, 0);
     assert!(!out.abstained, "{:?}", out.abstain_reason);
@@ -184,9 +184,9 @@ fn tiny_and_degenerate_max_seconds_never_panic() {
         sep: 3.0,
         delay: Duration::from_millis(4),
     };
-    let out = run_cascade_v06(
+    let out = run_cascade(
         &slow,
-        &V06RunConfig {
+        &CascadeConfig {
             max_seconds: Some(0.01),
             n_chains: 2,
             draws_per_chain: 20,
@@ -203,9 +203,9 @@ fn tiny_and_degenerate_max_seconds_never_panic() {
         delay: Duration::ZERO,
     };
     for bad in [0.0, -1.0, f64::NAN] {
-        let r = run_cascade_v06(
+        let r = run_cascade(
             &fast,
-            &V06RunConfig {
+            &CascadeConfig {
                 max_evals: 2_000,
                 max_seconds: Some(bad),
                 n_chains: 2,
