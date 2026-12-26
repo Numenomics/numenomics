@@ -48,6 +48,7 @@ use crate::cascade::v06::child_funnels::{self, ChildFunnels};
 use crate::cascade::v06::cond_gaussian::CondGaussianTransport;
 #[doc(hidden)]
 pub use crate::cascade::v06::coordinate_symmetry::{CoordinateSymmetry, SignedPermutation};
+use crate::cascade::v06::neck_pencil::{self, NeckPencilTransport};
 use crate::cascade::v06::scout::DiscoveredBasin;
 use crate::cascade::v06::subspace_funnel::SubspaceFunnel;
 use crate::cascade::v06::trace;
@@ -116,6 +117,8 @@ pub(super) enum ConditionalTransport {
     OneDriver(Box<CondGaussianTransport>),
     /// Many children, each with drivers of its own.
     ManyChildren(Box<ChildFunnels>),
+    /// Multiple scale-coupled child groups recovered via the deep-neck generalized-eigenvalue pencil.
+    NeckPencil(Box<NeckPencilTransport>),
 }
 
 impl ConditionalTransport {
@@ -123,6 +126,7 @@ impl ConditionalTransport {
         match self {
             Self::OneDriver(t) => t.forward_into(u, x),
             Self::ManyChildren(t) => t.forward_into(u, x),
+            Self::NeckPencil(t) => t.forward_into(u, x),
         }
     }
 
@@ -130,6 +134,7 @@ impl ConditionalTransport {
         match self {
             Self::OneDriver(t) => t.inverse(x),
             Self::ManyChildren(t) => t.inverse(x),
+            Self::NeckPencil(t) => t.inverse(x),
         }
     }
 
@@ -137,6 +142,7 @@ impl ConditionalTransport {
         match self {
             Self::OneDriver(t) => t.pullback_grad_into(u, grad_x, grad_u),
             Self::ManyChildren(t) => t.pullback_grad_into(u, grad_x, grad_u),
+            Self::NeckPencil(t) => t.pullback_grad_into(u, grad_x, grad_u),
         }
     }
 
@@ -144,6 +150,7 @@ impl ConditionalTransport {
         match self {
             Self::OneDriver(_) => 0,
             Self::ManyChildren(t) => t.n_children(),
+            Self::NeckPencil(t) => t.n_children(),
         }
     }
 }
@@ -1283,6 +1290,184 @@ fn try_install_cond_gaussian<T: Target + Sync>(
     Some((ws, note))
 }
 
+/// Try to discover and install a black-box [`NeckPencilTransport`] on high-dimensional unpeeled
+/// targets (`d > 64`) where `CondGaussianTransport`, `SubspaceFunnel`, and `ChildFunnels` did not
+/// activate. Uses a cheap ~32-48 gradient pre-screen to reject non-funnel targets before taking
+/// any Hessians.
+#[allow(
+    clippy::too_many_arguments,
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss
+)]
+fn try_install_neck_pencil<T: Target + Sync>(
+    target: &T,
+    cond_gaussian: &mut Option<ConditionalTransport>,
+    funnels: &[SubspaceFunnel],
+    states: &mut [PooledChainState],
+    metric: &mut LowRankDiagMetric,
+    work: u64,
+    seconds_per_eval: f64,
+    start_step: usize,
+    seed: u64,
+    round: u64,
+    config: &NutsConfig,
+    budget: &EvalBudget,
+    stop: u64,
+    per_chain_allowance: u64,
+    deadline: Option<Deadline>,
+    parallel: bool,
+    uncapped: bool,
+) -> (
+    Option<(Vec<WindowChainStat>, String)>,
+    neck_pencil::NeckPencilDiagnostics,
+) {
+    let d = target.dim();
+    let c = states.len();
+    let mut empty_diag = neck_pencil::NeckPencilDiagnostics {
+        dim: d,
+        ..Default::default()
+    };
+    if d <= 64 || cond_gaussian.is_some() || !funnels.is_empty() {
+        empty_diag.reject_reason = Some("pre-gate skipped".to_owned());
+        return (None, empty_diag);
+    }
+    let left = if uncapped {
+        work
+    } else {
+        stop.saturating_sub(budget.used()).min(work)
+    };
+    let est_cost = neck_pencil::estimated_fit_evals(d);
+    let micros = |seconds: f64| (1e6 * seconds) as u64;
+    let time_left = deadline.map_or(f64::INFINITY, |dl| dl.remaining());
+    if !uncapped && stop.saturating_sub(budget.used()) < neck_pencil::prescreen_evals() + c as u64 {
+        empty_diag.reject_reason = Some("insufficient prescreen budget".to_owned());
+        return (None, empty_diag);
+    }
+    if v06_child_fit_affordable(left, est_cost) == 0
+        || v06_child_fit_affordable(
+            micros(time_left),
+            micros(est_cost as f64 * seconds_per_eval),
+        ) == 0
+    {
+        empty_diag.reject_reason = Some("unaffordable fit cost".to_owned());
+        return (None, empty_diag);
+    }
+    let (warmup_positions, warmup_grads) = collect_pooled_histories(states, 512);
+    if warmup_positions.len() < 4 {
+        empty_diag.reject_reason = Some("fewer than 4 warmup positions".to_owned());
+        return (None, empty_diag);
+    }
+    let guard = BudgetedTarget::new(target, budget, stop, u64::MAX, deadline);
+    let (found, np_diag) =
+        NeckPencilTransport::discover_and_fit(&warmup_positions, &warmup_grads, &|x| {
+            if guard.exhausted() {
+                return None;
+            }
+            let mut g = vec![0.0_f64; d];
+            let lp = guard.log_density_grad(x, &mut g);
+            if lp.is_finite() && g.iter().all(|v| v.is_finite()) {
+                Some((lp, g))
+            } else {
+                None
+            }
+        });
+    let Some(np_t) = found else {
+        return (None, np_diag);
+    };
+    let init_diag = np_t.initial_inv_mass_diag().to_vec();
+    let cg = ConditionalTransport::NeckPencil(Box::new(np_t));
+    let here: Vec<Vec<f64>> = states.iter().map(|s| s.theta.clone()).collect();
+    if !map_chains_into_cond_gaussian(
+        target, &cg, &here, funnels, states, budget, stop, deadline, parallel,
+    ) {
+        let mut d_fail = np_diag;
+        d_fail.active = false;
+        d_fail.reject_reason = Some("chain remap failed".to_owned());
+        return (None, d_fail);
+    }
+    let note = format!(
+        "Black-box NeckPencilTransport active: drivers={} ranks={:?} comp={} shear={} probes={}",
+        np_diag.n_drivers,
+        np_diag.child_ranks,
+        np_diag.complement_dim,
+        np_diag.complement_shear_applied,
+        np_diag.probes_used,
+    );
+    *cond_gaussian = Some(cg);
+    let ws = settle_after_transform_with_diag(
+        target,
+        cond_gaussian.as_ref(),
+        funnels,
+        states,
+        metric,
+        Some(&init_diag),
+        start_step,
+        seed,
+        30 + round,
+        mix(seed, 207, round),
+        config,
+        budget,
+        stop,
+        per_chain_allowance,
+        deadline,
+        parallel,
+    );
+    (Some((ws, note)), np_diag)
+}
+
+/// Refine the leftover complement shear and within-block orthogonal Fisher alignment of an
+/// already-active [`NeckPencilTransport`] from well-mixed Stage-2 histories (zero extra target
+/// evaluations beyond remapping the `c` chain tips).
+///
+/// Returns `(note, remapped_pos_u, remapped_grad_u)` so the caller fits the Stage-2 metric on the
+/// freshly aligned histories instead of losing them when chain states are remapped.
+#[allow(clippy::too_many_arguments)]
+fn try_refine_neck_pencil_complement<T: Target + Sync>(
+    target: &T,
+    cond_gaussian: &mut Option<ConditionalTransport>,
+    funnels: &[SubspaceFunnel],
+    states: &mut [PooledChainState],
+    budget: &EvalBudget,
+    stop: u64,
+    deadline: Option<Deadline>,
+    parallel: bool,
+) -> Option<(String, Vec<Vec<f64>>, Vec<Vec<f64>>)> {
+    let Some(ConditionalTransport::NeckPencil(active)) = cond_gaussian.as_ref() else {
+        return None;
+    };
+    let d = target.dim();
+    let hist_cap = if d > 100 { 2048 } else { 1024 };
+    let (pos_u, grad_u) = collect_pooled_histories(states, hist_cap);
+    let (refined, remapped_pos, remapped_grad) =
+        active.refine_from_transport_histories(&pos_u, &grad_u)?;
+    let here: Vec<Vec<f64>> = states
+        .iter()
+        .map(|s| {
+            let mut x = vec![0.0_f64; d];
+            active.forward_into(&s.theta, &mut x);
+            x
+        })
+        .collect();
+    let next = ConditionalTransport::NeckPencil(Box::new(refined));
+    if !map_chains_into_cond_gaussian(
+        target, &next, &here, funnels, states, budget, stop, deadline, parallel,
+    ) {
+        return None;
+    }
+    let note = if let ConditionalTransport::NeckPencil(ref t) = next {
+        let dg = t.diagnostics();
+        format!(
+            "Black-box NeckPencilTransport active (Stage-2 refined & aligned): drivers={} ranks={:?} comp={}",
+            dg.n_drivers, dg.child_ranks, dg.complement_dim
+        )
+    } else {
+        return None;
+    };
+    *cond_gaussian = Some(next);
+    Some((note, remapped_pos, remapped_grad))
+}
+
 /// Look for children with a scale each around the draws of the last window and install the
 /// transport that undoes them, in place of the one that is active. Remaps all chains or none.
 /// Afterwards as in [`flatten_funnel`]. `round` tells repeated calls apart.
@@ -1422,7 +1607,56 @@ fn settle_after_transform<T: Target + Sync>(
     deadline: Option<Deadline>,
     parallel: bool,
 ) -> Vec<WindowChainStat> {
-    *metric = LowRankDiagMetric::diagonal(&vec![1.0; metric.dim()]);
+    settle_after_transform_with_diag(
+        target,
+        cond_gaussian,
+        funnels,
+        states,
+        metric,
+        None,
+        start_step,
+        seed,
+        barrier_idx,
+        window_seed,
+        config,
+        budget,
+        stop,
+        per_chain_allowance,
+        deadline,
+        parallel,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn settle_after_transform_with_diag<T: Target + Sync>(
+    target: &T,
+    cond_gaussian: Option<&ConditionalTransport>,
+    funnels: &[SubspaceFunnel],
+    states: &mut [PooledChainState],
+    metric: &mut LowRankDiagMetric,
+    init_diag: Option<&[f64]>,
+    start_step: usize,
+    seed: u64,
+    barrier_idx: u64,
+    window_seed: u64,
+    config: &NutsConfig,
+    budget: &EvalBudget,
+    stop: u64,
+    per_chain_allowance: u64,
+    deadline: Option<Deadline>,
+    parallel: bool,
+) -> Vec<WindowChainStat> {
+    let default_diag;
+    let diag_slice = if let Some(d_in) = init_diag
+        && d_in.len() == metric.dim()
+        && d_in.iter().all(|v| v.is_finite() && *v > 0.0)
+    {
+        d_in
+    } else {
+        default_diag = vec![1.0; metric.dim()];
+        &default_diag
+    };
+    *metric = LowRankDiagMetric::diagonal(diag_slice);
     for st in states.iter_mut() {
         st.clear_late_divergences();
     }
@@ -2417,6 +2651,61 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
                     cg_note = undone.note;
                 }
             }
+            if cond_gaussian.is_none()
+                && funnels.is_empty()
+                && diag.whitebox_funnel_edges == 0
+                && d > 64
+            {
+                let np_t0 = clock.elapsed();
+                let np_e0 = budget.used();
+                #[allow(
+                    clippy::cast_possible_truncation,
+                    clippy::cast_precision_loss,
+                    clippy::cast_sign_loss
+                )]
+                let np_work = (mean_cost(&ws1).max(16.0)
+                    * (states.len() * (n + s3.saturating_sub(step_cursor))) as f64)
+                    as u64;
+                #[allow(clippy::cast_precision_loss)]
+                let sec_per_eval = clock.elapsed() / budget.used().max(1) as f64;
+                let (np_res, np_diag) = try_install_neck_pencil(
+                    &*target,
+                    &mut cond_gaussian,
+                    &funnels,
+                    &mut states,
+                    &mut metric,
+                    np_work,
+                    sec_per_eval,
+                    step_cursor,
+                    warm_seed,
+                    0,
+                    &base_cfg,
+                    budget,
+                    warm_stop,
+                    allow1,
+                    warm_deadline,
+                    parallel,
+                    uncapped,
+                );
+                trace::event(cfg.trace.as_ref(), "stage1_neck_pencil", || {
+                    serde_json::json!({
+                        "installed": np_res.is_some(),
+                        "evals": budget.used().saturating_sub(np_e0),
+                        "seconds": clock.elapsed() - np_t0,
+                        "n_drivers": np_diag.n_drivers,
+                        "child_ranks": np_diag.child_ranks,
+                        "complement_dim": np_diag.complement_dim,
+                        "reject_reason": np_diag.reject_reason,
+                        "min_prior_frac": np_diag.min_prior_frac_observed,
+                        "max_roundtrip_err": np_diag.max_roundtrip_err,
+                        "max_vjp_err": np_diag.max_vjp_err,
+                    })
+                });
+                if let Some((_ws_np, note)) = np_res {
+                    cg_note = Some(note);
+                    step_cursor += FUNNEL_REEQUIL_STEPS;
+                }
+            }
         }
 
         let old_ld = metric.log_det_inv_mass();
@@ -2883,9 +3172,100 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
                 step_cursor += undone.steps;
                 cg_note = undone.note.clone().or(cg_note);
             }
-            let eff_s2 = undone.as_ref().map_or(&s2_ws, |u| &u.windows);
+            let mut np_s2_ws: Option<Vec<WindowChainStat>> = None;
+            let mut np_refined_histories: Option<(Vec<Vec<f64>>, Vec<Vec<f64>>)> = None;
+            let mut np_pre_refine_mix: Option<Stage2MixingStats> = None;
+            if cfg.enable_funnel {
+                if matches!(cond_gaussian, Some(ConditionalTransport::NeckPencil(_))) {
+                    let pre_mix = if d > 200 {
+                        measure_stage2_mixing(&states, None)
+                    } else {
+                        None
+                    };
+                    if let Some((note, r_pos, r_grad)) = try_refine_neck_pencil_complement(
+                        &*target,
+                        &mut cond_gaussian,
+                        &funnels,
+                        &mut states,
+                        budget,
+                        warm_stop,
+                        warm_deadline,
+                        parallel,
+                    ) {
+                        cg_note = Some(note);
+                        np_refined_histories = Some((r_pos, r_grad));
+                        np_pre_refine_mix = pre_mix;
+                    }
+                } else if cond_gaussian.is_none()
+                    && funnels.is_empty()
+                    && diag.whitebox_funnel_edges == 0
+                    && d > 64
+                {
+                    let s2_divs_pre: u64 = s2_ws.iter().map(|w| w.stats.divergences).sum();
+                    let s2_cost_pre = mean_cost(&s2_ws);
+                    if s2_divs_pre > 0 || s2_cost_pre > 32.0 {
+                        let np2_t0 = clock.elapsed();
+                        let np2_e0 = budget.used();
+                        #[allow(
+                            clippy::cast_possible_truncation,
+                            clippy::cast_precision_loss,
+                            clippy::cast_sign_loss
+                        )]
+                        let np_work = (s2_cost_pre.max(16.0)
+                            * (states.len() * (n + s3.saturating_sub(s2))) as f64)
+                            as u64;
+                        #[allow(clippy::cast_precision_loss)]
+                        let sec_per_eval = clock.elapsed() / budget.used().max(1) as f64;
+                        let (np_res, np_diag) = try_install_neck_pencil(
+                            &*target,
+                            &mut cond_gaussian,
+                            &funnels,
+                            &mut states,
+                            &mut metric,
+                            np_work,
+                            sec_per_eval,
+                            step_cursor,
+                            warm_seed,
+                            1,
+                            &base_cfg,
+                            budget,
+                            warm_stop,
+                            allow2,
+                            warm_deadline,
+                            parallel,
+                            uncapped,
+                        );
+                        trace::event(cfg.trace.as_ref(), "stage2_neck_pencil", || {
+                            serde_json::json!({
+                                "installed": np_res.is_some(),
+                                "evals": budget.used().saturating_sub(np2_e0),
+                                "seconds": clock.elapsed() - np2_t0,
+                                "n_drivers": np_diag.n_drivers,
+                                "child_ranks": np_diag.child_ranks,
+                                "complement_dim": np_diag.complement_dim,
+                                "reject_reason": np_diag.reject_reason,
+                                "min_prior_frac": np_diag.min_prior_frac_observed,
+                                "max_roundtrip_err": np_diag.max_roundtrip_err,
+                                "max_vjp_err": np_diag.max_vjp_err,
+                            })
+                        });
+                        if let Some((ws_np, note)) = np_res {
+                            cg_note = Some(note);
+                            step_cursor += FUNNEL_REEQUIL_STEPS;
+                            np_s2_ws = Some(ws_np);
+                        }
+                    }
+                }
+            }
+            let eff_s2 = np_s2_ws
+                .as_ref()
+                .or_else(|| undone.as_ref().map(|u| &u.windows))
+                .unwrap_or(&s2_ws);
             // Children on their own scales are cheap in the new coordinates, whatever they were.
-            let many = matches!(cond_gaussian, Some(ConditionalTransport::ManyChildren(_)));
+            let many = matches!(
+                cond_gaussian,
+                Some(ConditionalTransport::ManyChildren(_) | ConditionalTransport::NeckPencil(_))
+            );
             let avg_s2_cost = mean_cost(if many { eff_s2 } else { &s2_ws });
             let s2_divs_exact: u64 = eff_s2.iter().map(|w| w.stats.divergences).sum();
             let s2_elig_exact: u64 = eff_s2.iter().map(|w| w.stats.eligible_transitions).sum();
@@ -2900,7 +3280,7 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
                 } else {
                     None
                 };
-                s2_mix_stats = measure_stage2_mixing(&states, s2_sym);
+                s2_mix_stats = np_pre_refine_mix.or_else(|| measure_stage2_mixing(&states, s2_sym));
                 // Require Stage 2 to have zero post-midpoint roughness, tight log-density R-hat
                 // (`<= 1.025`), genuine log-density bulk ESS surplus (`>= 20%` of Stage-2 draws),
                 // and well-mixed median coordinate/invariant statistics (`med_rhat <= 1.02`,
@@ -2934,16 +3314,33 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
                 None
             };
             let max_rank_override = high_d_stiff_funnel.then_some(36);
-            let mut final_metric = fit_v06_metric(
-                &states,
-                &metric,
-                cfg.allow_dense_metric,
-                cfg.max_dense_dim,
-                false,
-                corr_override,
-                max_rank_override,
-                plate_blocks,
-            );
+            let mut final_metric = if let Some((ref r_pos, ref r_grad)) = np_refined_histories
+                && r_pos.len() >= 8
+            {
+                let neutral = vec![1.0_f64; d];
+                let diag_new = fit_fisher_diagonal_from_history(r_pos, r_grad, &neutral);
+                fit_structured_metric(
+                    r_pos,
+                    r_grad,
+                    &diag_new,
+                    cfg.allow_dense_metric,
+                    cfg.max_dense_dim,
+                    corr_override,
+                    max_rank_override,
+                    plate_blocks,
+                )
+            } else {
+                fit_v06_metric(
+                    &states,
+                    &metric,
+                    cfg.allow_dense_metric,
+                    cfg.max_dense_dim,
+                    false,
+                    corr_override,
+                    max_rank_override,
+                    plate_blocks,
+                )
+            };
             if symmetry_connected
                 && cond_gaussian.is_none()
                 && funnels.is_empty()
@@ -2953,7 +3350,8 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
                     symmetrize_metric(final_metric, sym, cfg.allow_dense_metric, plate_blocks);
             }
             let scale = metric_scale_ratio(old_ld, final_metric.log_det_inv_mass(), d);
-            let struct_changed = old_dense != final_metric.has_dense()
+            let struct_changed = np_refined_histories.is_some()
+                || old_dense != final_metric.has_dense()
                 || old_plate != final_metric.has_plate()
                 || (old_rank == 0) != (final_metric.rank() == 0)
                 || !(0.35..=3.0).contains(&scale);
