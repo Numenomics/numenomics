@@ -703,6 +703,65 @@ fn lbfgs_ascend<T: Target + ?Sized>(
     }
 }
 
+/// `target` in the units of a basin: `x = mode + diag_scale * z`.
+struct BasinUnits<'a, T: ?Sized> {
+    target: &'a T,
+    basin: &'a DiscoveredBasin,
+}
+
+impl<T: Target + ?Sized> BasinUnits<'_, T> {
+    fn point(&self, z: &[f64]) -> Vec<f64> {
+        let units = self.basin.mode.iter().zip(&self.basin.diag_scale);
+        units.zip(z).map(|((m, s), z)| m + s * z).collect()
+    }
+}
+
+impl<T: Target + ?Sized> Target for BasinUnits<'_, T> {
+    fn dim(&self) -> usize {
+        self.basin.mode.len()
+    }
+
+    fn log_density(&self, z: &[f64]) -> f64 {
+        self.target.log_density(&self.point(z))
+    }
+
+    fn log_density_grad(&self, z: &[f64], grad: &mut [f64]) -> f64 {
+        let lp = self.target.log_density_grad(&self.point(z), grad);
+        for (g, s) in grad.iter_mut().zip(&self.basin.diag_scale) {
+            *g *= s;
+        }
+        lp
+    }
+}
+
+/// Whether the ascent that led to `basin` reaches a mode if it goes on.
+///
+/// A scout start ends without one for two reasons. Its evaluations ran out, as they do if the
+/// scales differ by orders of magnitude or the tails are heavy, or there is no mode in reach: the
+/// density grows without bound into a neck. In the units of the basin the scales are alike, so
+/// the first kind converges soon and the second still does not.
+#[allow(clippy::cast_precision_loss)]
+pub(super) fn reaches_a_mode<T: Target + ?Sized>(target: &T, basin: &DiscoveredBasin) -> bool {
+    const MAX_EVALS: usize = 400;
+    let d = basin.mode.len();
+    let units = BasinUnits { target, basin };
+    let start = vec![0.0; d];
+    let mut g = vec![0.0; d];
+    let lp = units.log_density_grad(&start, &mut g);
+    if !lp.is_finite() || !g.iter().all(|v| v.is_finite()) {
+        return false;
+    }
+    let cfg = ScoutConfig {
+        n_starts: 1,
+        max_iters: MAX_EVALS,
+        max_evals_per_start: MAX_EVALS,
+        seed: 0,
+        parallel: false,
+    };
+    let max_step = 4.0 * (d as f64).sqrt();
+    lbfgs_ascend(&units, start, lp, g, cfg, max_step, 1, None).converged
+}
+
 /// Constant-Hessian probe around `anchor` (returns `(is_constant, evals)`).
 ///
 /// Combines three quadratic invariants in `diag_scale`-whitened gradient coordinates:

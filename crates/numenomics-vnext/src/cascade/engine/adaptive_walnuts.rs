@@ -46,7 +46,7 @@ use crate::cascade::engine::cond_gaussian::CondGaussianTransport;
 #[doc(hidden)]
 pub use crate::cascade::engine::coordinate_symmetry::{CoordinateSymmetry, SignedPermutation};
 use crate::cascade::engine::neck_pencil::{self, NeckPencilTransport};
-use crate::cascade::engine::scout::DiscoveredBasin;
+use crate::cascade::engine::scout::{DiscoveredBasin, reaches_a_mode};
 use crate::cascade::engine::subspace_funnel::SubspaceFunnel;
 use crate::cascade::engine::trace;
 use crate::cascade::engine::warmup_split::{RunLeft, WarmupWindow};
@@ -2057,6 +2057,29 @@ pub fn run_adaptive_walnuts_with_counter<T: Target + Sync>(
     )
 }
 
+/// The scouted basins to weigh before the chains commit to any, or none if the scout showed that
+/// there is only one.
+///
+/// Pruned ones take part if they converged. The others are stalls in the tail, which every
+/// heavy-tailed target has. A start that found no mode does not show which basin it is in, so it
+/// counts as one of its own when the chance of an unseen basin is bounded (`BasinReport`). If none
+/// found one, that bound is one, and a single candidate is no sign of a single basin.
+/// `reaches_a_mode` tells whether such a candidate only ran out of evaluations.
+fn basins_to_weigh<'a>(
+    kept: &'a [DiscoveredBasin],
+    pruned: &'a [DiscoveredBasin],
+    reaches_a_mode: impl FnOnce(&DiscoveredBasin) -> bool,
+) -> Vec<&'a DiscoveredBasin> {
+    let scouted: Vec<&DiscoveredBasin> = kept
+        .iter()
+        .chain(pruned.iter().filter(|b| b.converged))
+        .collect();
+    match scouted[..] {
+        [only] if only.converged || reaches_a_mode(only) => Vec::new(),
+        _ => scouted,
+    }
+}
+
 /// Full internal entry point supporting exchangeable `plate_blocks` and an optional Stage-1
 /// white-box partial non-centering hook invoked with exclusive `&mut T`.
 ///
@@ -2093,13 +2116,6 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
 
     diag.kernel = Some(CascadeKernel::AdaptiveWalnuts);
 
-    // If the scout saw more than one converged basin, weigh them before committing the chains to
-    // any. Unconverged pruned tail stalls are excluded so strictly unimodal heavy-tailed targets
-    // do not launch a multi-basin explorer tournament.
-    let scouted: Vec<&DiscoveredBasin> = basins
-        .iter()
-        .chain(pruned_basins.iter().filter(|b| b.converged))
-        .collect();
     let n_converged_unpruned = basins.iter().filter(|b| b.converged).count();
     let ln_copies = symmetry.map_or(0.0, CoordinateSymmetry::ln_order);
     let window = WarmupWindow {
@@ -2111,7 +2127,13 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
         clock,
         deadline,
     };
-    let searches = uncapped && scouted.len() >= 2 && d <= MAX_EXPLORED_DIM && !window.over(budget);
+    let scouted = if uncapped && d <= MAX_EXPLORED_DIM && !window.over(budget) {
+        let guard = BudgetedTarget::new(&*target, budget, warm_stop, u64::MAX, warm_deadline);
+        basins_to_weigh(basins, pruned_basins, |b| reaches_a_mode(&guard, b))
+    } else {
+        Vec::new()
+    };
+    let searches = !scouted.is_empty();
     let (starts, multi_basin_warmup) = if searches {
         let (starts, report) = explore_basins(
             &*target,
@@ -3740,6 +3762,79 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
 mod tests {
     use super::*;
     use crate::cascade::engine::subspace_funnel::FunnelBlock;
+
+    #[test]
+    fn one_scouted_basin_is_trusted_only_if_it_has_a_mode() {
+        let basin = |converged| DiscoveredBasin {
+            mode: vec![0.0],
+            diag_scale: vec![1.0],
+            mode_lp: 0.0,
+            elbo: 0.0,
+            weight: 1.0,
+            hit_count: 1,
+            converged,
+            local_chol: None,
+        };
+        let n = |kept: &[bool], pruned: &[bool], reaches: bool| {
+            let make = |flags: &[bool]| flags.iter().map(|c| basin(*c)).collect::<Vec<_>>();
+            basins_to_weigh(&make(kept), &make(pruned), |_| reaches).len()
+        };
+        assert_eq!(n(&[true], &[], false), 0);
+        assert_eq!(n(&[true], &[false, false], false), 0, "stalls in the tail");
+        assert_eq!(n(&[false], &[false, false], false), 1, "no mode in reach");
+        assert_eq!(
+            n(&[false], &[false, false], true),
+            0,
+            "ran out of evaluations"
+        );
+        assert_eq!(n(&[true], &[true], true), 2);
+        assert_eq!(n(&[true, false], &[false], true), 2);
+        assert_eq!(n(&[], &[], true), 0);
+    }
+
+    #[test]
+    fn a_stalled_ascent_reaches_a_mode_but_a_funnel_has_none() {
+        let at = |mode: Vec<f64>, diag_scale: Vec<f64>| DiscoveredBasin {
+            mode,
+            diag_scale,
+            mode_lp: 0.0,
+            elbo: 0.0,
+            weight: 1.0,
+            hit_count: 1,
+            converged: false,
+            local_chol: None,
+        };
+        let steep = crate::target::FnTarget::new(
+            2,
+            |x: &[f64]| -0.5 * ((x[0] / 1e-3).powi(2) + x[1].powi(2)),
+            |x: &[f64], g: &mut [f64]| {
+                g[0] = -x[0] / 1e-6;
+                g[1] = -x[1];
+                -0.5 * ((x[0] / 1e-3).powi(2) + x[1].powi(2))
+            },
+        );
+        assert!(reaches_a_mode(
+            &steep,
+            &at(vec![2e-3, 1.5], vec![1e-3, 1.0])
+        ));
+
+        // `v ~ N(0, 3^2)`, `x_i ~ N(0, e^v)`, whose density has no bound in many dimensions.
+        let funnel = |x: &[f64], g: &mut [f64]| {
+            let (v, xs) = (x[0], &x[1..]);
+            let ss: f64 = xs.iter().map(|x| x * x).sum();
+            let (p, n) = ((-v).exp(), xs.len() as f64);
+            g[0] = -v / 9.0 - 0.5 * n + 0.5 * p * ss;
+            for (g, x) in g[1..].iter_mut().zip(xs) {
+                *g = -p * x;
+            }
+            -v * v / 18.0 - 0.5 * n * v - 0.5 * p * ss
+        };
+        let funnel =
+            crate::target::FnTarget::new(10, move |x: &[f64]| funnel(x, &mut [0.0; 10]), funnel);
+        let mut mode = vec![0.5; 10];
+        mode[0] = 0.0;
+        assert!(!reaches_a_mode(&funnel, &at(mode, vec![1.0; 10])));
+    }
 
     struct IsoGauss2;
     impl Target for IsoGauss2 {
