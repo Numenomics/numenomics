@@ -1,7 +1,7 @@
 //! Scoring and sampling share one immutable validated integer table.
 use super::{
     DYADIC_M, EllipticalMixture, M, PfnConfig, PhaseDomain, ResponseKind, ResponseScale, Result,
-    Substream, check_values, checked_sum, dimension, finite, invalid, nn, positive, size, ticket,
+    Substream, check_values, dimension, finite, invalid, nn, positive, size, ticket,
 };
 use serde::{Deserialize, Serialize};
 
@@ -163,15 +163,97 @@ impl Grid {
         }
     }
 
-    fn moments(&self, s: ResponseScale, counts: &[u64]) -> Result<LinearMoments> {
-        let mean = counts
-            .iter()
-            .enumerate()
-            .map(|(i, &n)| self.cell(i).mean * (n as f64 / M))
-            .sum::<f64>();
-        let variance = counts.iter().enumerate().try_fold(0., |acc, (i, &n)| {
+    fn precompute_cells(&self) -> (Vec<f64>, Vec<f64>, Option<Vec<f64>>, bool) {
+        const INV_M: f64 = 1.0 / M;
+        let k = self.cells();
+        let mut means = Vec::with_capacity(k);
+        let mut means_over_m = Vec::with_capacity(k);
+        let mut vars = Some(Vec::with_capacity(k));
+        let mut max_abs = 0.0_f64;
+        for i in 0..k {
             let cell = self.cell(i);
-            Some(acc + (n as f64 / M) * (cell.variance? + (cell.mean - mean).powi(2)))
+            means.push(cell.mean);
+            means_over_m.push(cell.mean * INV_M);
+            max_abs = max_abs.max(cell.mean.abs());
+            if let Some(ref mut v) = vars {
+                if let Some(cv) = cell.variance {
+                    v.push(cv);
+                    max_abs = max_abs.max(cv.abs());
+                } else {
+                    vars = None;
+                }
+            }
+        }
+        // Safe to factor `INV_M` out of the variance sum without intermediate overflow.
+        let can_defer_inv_m = max_abs < 1e130;
+        (means, means_over_m, vars, can_defer_inv_m)
+    }
+
+    #[allow(clippy::cast_possible_truncation)]
+    fn moments_cached(
+        cell_means: &[f64],
+        cell_means_over_m: &[f64],
+        cell_vars: Option<&[f64]>,
+        can_defer_inv_m: bool,
+        s: ResponseScale,
+        counts: &[u64],
+    ) -> Result<LinearMoments> {
+        const INV_M: f64 = 1.0 / M;
+        // Every validated count satisfies 1 <= c <= DYADIC_M = 2^24 < u32::MAX, so
+        // `f64::from(c as u32)` is exact and avoids slow u64->f64 conversion on x86-64.
+        let (mut m0, mut m1, mut m2, mut m3) = (0.0, 0.0, 0.0, 0.0);
+        let (c_chunks, c_rem) = counts.as_chunks::<4>();
+        let (cm_chunks, cm_rem) = cell_means_over_m.as_chunks::<4>();
+        for (cc, cm) in c_chunks.iter().zip(cm_chunks) {
+            m0 += f64::from(cc[0] as u32) * cm[0];
+            m1 += f64::from(cc[1] as u32) * cm[1];
+            m2 += f64::from(cc[2] as u32) * cm[2];
+            m3 += f64::from(cc[3] as u32) * cm[3];
+        }
+        let mut mean = (m0 + m1) + (m2 + m3);
+        for (&n, &cm) in c_rem.iter().zip(cm_rem) {
+            mean += f64::from(n as u32) * cm;
+        }
+        let variance = cell_vars.map(|cv| {
+            let (mut v0, mut v1, mut v2, mut v3) = (0.0, 0.0, 0.0, 0.0);
+            let (c_chunks, c_rem) = counts.as_chunks::<4>();
+            let (cm_chunks, cm_rem) = cell_means.as_chunks::<4>();
+            let (cv_chunks, cv_rem) = cv.as_chunks::<4>();
+            if can_defer_inv_m {
+                for ((cc, cm), cvc) in c_chunks.iter().zip(cm_chunks).zip(cv_chunks) {
+                    let d0 = cm[0] - mean;
+                    let d1 = cm[1] - mean;
+                    let d2 = cm[2] - mean;
+                    let d3 = cm[3] - mean;
+                    v0 += f64::from(cc[0] as u32) * (cvc[0] + d0 * d0);
+                    v1 += f64::from(cc[1] as u32) * (cvc[1] + d1 * d1);
+                    v2 += f64::from(cc[2] as u32) * (cvc[2] + d2 * d2);
+                    v3 += f64::from(cc[3] as u32) * (cvc[3] + d3 * d3);
+                }
+                let mut acc = (v0 + v1) + (v2 + v3);
+                for ((&n, &cm), &cvar) in c_rem.iter().zip(cm_rem).zip(cv_rem) {
+                    let d = cm - mean;
+                    acc += f64::from(n as u32) * (cvar + d * d);
+                }
+                acc * INV_M
+            } else {
+                for ((cc, cm), cvc) in c_chunks.iter().zip(cm_chunks).zip(cv_chunks) {
+                    let d0 = cm[0] - mean;
+                    let d1 = cm[1] - mean;
+                    let d2 = cm[2] - mean;
+                    let d3 = cm[3] - mean;
+                    v0 += (f64::from(cc[0] as u32) * INV_M) * (cvc[0] + d0 * d0);
+                    v1 += (f64::from(cc[1] as u32) * INV_M) * (cvc[1] + d1 * d1);
+                    v2 += (f64::from(cc[2] as u32) * INV_M) * (cvc[2] + d2 * d2);
+                    v3 += (f64::from(cc[3] as u32) * INV_M) * (cvc[3] + d3 * d3);
+                }
+                let mut acc = (v0 + v1) + (v2 + v3);
+                for ((&n, &cm), &cvar) in c_rem.iter().zip(cm_rem).zip(cv_rem) {
+                    let d = cm - mean;
+                    acc += (f64::from(n as u32) * INV_M) * (cvar + d * d);
+                }
+                acc
+            }
         });
         Ok(LinearMoments {
             mean: s.restore(mean)?,
@@ -238,7 +320,17 @@ impl JointPrediction {
         dimension(m, table.affine_shift.len())?;
         dimension(m, table.affine_scale.len())?;
         dimension(size(size(r, m)?, k)?, table.state_cell_counts.len())?;
-        let valid = |counts: &[u64]| !counts.contains(&0) && checked_sum(counts) == Some(DYADIC_M);
+        let valid = |counts: &[u64]| {
+            let mut total = 0u64;
+            let mut or_hi = 0u64;
+            let mut min_c = u64::MAX;
+            for &c in counts {
+                min_c = min_c.min(c);
+                or_hi |= c >> 32;
+                total = total.wrapping_add(c);
+            }
+            or_hi == 0 && min_c > 0 && total == DYADIC_M
+        };
         if r == 0
             || m == 0
             || table.dyadic_m != DYADIC_M
@@ -255,10 +347,20 @@ impl JointPrediction {
             return Err(invalid("invalid PFN table counts or scale"));
         }
         check_values(&table.affine_shift)?;
+        let (cell_means, cell_means_over_m, cell_vars, can_defer_inv_m) =
+            table.grid.precompute_cells();
+        let cell_vars_slice = cell_vars.as_deref();
         let mut conditional = Vec::with_capacity(r * m);
         for state in 0..r {
             for j in 0..m {
-                conditional.push(table.grid.moments(table.scale(j), table.row(state, j))?);
+                conditional.push(Grid::moments_cached(
+                    &cell_means,
+                    &cell_means_over_m,
+                    cell_vars_slice,
+                    can_defer_inv_m,
+                    table.scale(j),
+                    table.row(state, j),
+                )?);
             }
         }
         Ok(Self {
