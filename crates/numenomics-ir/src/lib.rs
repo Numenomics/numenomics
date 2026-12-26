@@ -35,6 +35,7 @@ mod array_map;
 pub mod compiled_density;
 pub mod error;
 mod funnel_map;
+mod fused_mlp;
 pub mod graph;
 pub mod interval;
 pub mod linalg;

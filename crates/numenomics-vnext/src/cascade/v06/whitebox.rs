@@ -14,10 +14,10 @@
 use core::cell::RefCell;
 
 use numenomics_core::oracle::NormalizationProvenance;
-use numenomics_core::simd;
+use numenomics_core::{simd, vmath};
 use numenomics_ir::{
-    AffinePeel, CompiledScalarExpr, FunnelMap, FunnelMapScratch, ModelGraph, StructuralFunnelEdge,
-    TapeScratch,
+    AffinePeel, CompiledScalarExpr, ExprBatch, ExprBatchScratch, FunnelMap, FunnelMapScratch,
+    ModelGraph, StructuralFunnelEdge, TapeScratch,
 };
 
 use crate::target::Target;
@@ -81,47 +81,61 @@ pub(crate) fn evidence_params(phi: f64, mu: f64, ev: ChildEvidence) -> (f64, f64
     (mid, ls, q, omq)
 }
 
-/// Children belonging to a root-only plate group sharing identical `(scale_group, loc_group)`.
-enum PlateChildren {
-    Contiguous(core::ops::Range<usize>),
-    Indexed(Vec<usize>),
+/// Reference to an evaluated expression value in [`EvidenceFunnelPlan`].
+#[derive(Clone, Copy)]
+enum ExprRef {
+    Zero,
+    Root(usize),
+    Level(usize),
 }
 
-/// Batched root-only plate group sharing one `(scale_group, loc_group)` pair.
-struct RootPlateGroup {
-    scale_group: usize,
-    loc_group: Option<usize>,
-    children: PlateChildren,
+/// One topological level of funnel edges whose expressions depend only on roots and strictly
+/// earlier levels. All non-root expressions in the level share a single compiled [`ExprBatch`].
+struct EvidenceLevel {
+    batch: Option<ExprBatch>,
+    n_batch_out: usize,
+    children: Vec<usize>,
+    scale_refs: Vec<ExprRef>,
+    loc_refs: Vec<ExprRef>,
+    active: Vec<bool>,
+    ln_info: Vec<f64>,
+    center: Vec<f64>,
+    any_active: bool,
 }
 
-/// Non-root (chained) funnel edge depending on an earlier funnel child.
-struct ChainedEdge {
-    child: usize,
-    scale_group: Option<usize>,
-    loc_group: Option<usize>,
-    chained_scale: Option<CompiledScalarExpr>,
-    chained_loc: Option<CompiledScalarExpr>,
-}
-
-/// Lazily allocated scratch buffers for the smooth partial-centering (`ChildEvidence`) path.
+/// Lazily allocated scratch buffers for the batched smooth partial-centering (`ChildEvidence`) path.
 #[derive(Default)]
 struct EvidenceScratch {
     adj_u: Vec<f64>,
-    uniq_scale_phi: Vec<f64>,
-    uniq_loc_mu: Vec<f64>,
-    uniq_scale_mult: Vec<f64>,
-    uniq_loc_mult: Vec<f64>,
-    edge_mu: Vec<f64>,
+    root_vals: Vec<f64>,
+    root_seeds: Vec<f64>,
+    root_sc: ExprBatchScratch,
+    level_vals: Vec<Vec<f64>>,
+    level_sc: Vec<ExprBatchScratch>,
+    level_seeds: Vec<f64>,
+    phi_buf: Vec<f64>,
+    mu_buf: Vec<f64>,
+    x_buf: Vec<f64>,
+    ex_buf: Vec<f64>,
+    tail_buf: Vec<f64>,
+    ls_buf: Vec<f64>,
+    exp_ls_buf: Vec<f64>,
     child_exp_phi: Vec<f64>,
     child_mid: Vec<f64>,
     child_q: Vec<f64>,
     child_omq: Vec<f64>,
-    tape: TapeScratch,
 }
 
 impl EvidenceScratch {
     #[inline]
-    fn ensure_len(&mut self, dim: usize, n_edges: usize, n_uniq_scale: usize, n_uniq_loc: usize) {
+    fn ensure_len(
+        &mut self,
+        dim: usize,
+        n_root_out: usize,
+        levels: &[EvidenceLevel],
+        max_level_edges: usize,
+        max_level_out: usize,
+    ) {
         if self.adj_u.len() != dim {
             self.adj_u.resize(dim, 0.0);
             self.child_exp_phi.resize(dim, 1.0);
@@ -129,311 +143,336 @@ impl EvidenceScratch {
             self.child_q.resize(dim, 0.0);
             self.child_omq.resize(dim, 1.0);
         }
-        if self.edge_mu.len() < n_edges {
-            self.edge_mu.resize(n_edges, 0.0);
+        if self.root_vals.len() < n_root_out {
+            self.root_vals.resize(n_root_out, 0.0);
+            self.root_seeds.resize(n_root_out, 0.0);
         }
-        if self.uniq_scale_phi.len() < n_uniq_scale {
-            self.uniq_scale_phi.resize(n_uniq_scale, 0.0);
-            self.uniq_scale_mult.resize(n_uniq_scale, 0.0);
+        if self.level_vals.len() < levels.len() {
+            self.level_vals.resize_with(levels.len(), Vec::new);
+            self.level_sc
+                .resize_with(levels.len(), ExprBatchScratch::default);
         }
-        if self.uniq_loc_mu.len() < n_uniq_loc {
-            self.uniq_loc_mu.resize(n_uniq_loc, 0.0);
-            self.uniq_loc_mult.resize(n_uniq_loc, 0.0);
+        for (vals, lv) in self.level_vals.iter_mut().zip(levels) {
+            if vals.len() < lv.n_batch_out {
+                vals.resize(lv.n_batch_out, 0.0);
+            }
+        }
+        if self.level_seeds.len() < max_level_out {
+            self.level_seeds.resize(max_level_out, 0.0);
+        }
+        if self.phi_buf.len() < max_level_edges {
+            self.phi_buf.resize(max_level_edges, 0.0);
+            self.mu_buf.resize(max_level_edges, 0.0);
+            self.x_buf.resize(max_level_edges, 0.0);
+            self.ex_buf.resize(max_level_edges, 0.0);
+            self.tail_buf.resize(max_level_edges, 0.0);
+            self.ls_buf.resize(max_level_edges, 0.0);
+            self.exp_ls_buf.resize(max_level_edges, 0.0);
         }
     }
 }
 
-/// Plate-deduplicated forward/VJP evaluator for active smooth partial centering (`ChildEvidence`).
+/// Level-batched [`ExprBatch`] forward/VJP evaluator for active smooth partial centering
+/// (`ChildEvidence`). Eliminates per-edge scalar `eval_val`, `reverse_grad`, and libm `exp`/`ln`
+/// calls by compiling root and per-level expressions into hash-consed [`ExprBatch`] programs and
+/// evaluating partial-centering transforms and exponentials with `vmath`.
 struct EvidenceFunnelPlan {
     funnel_is_child: Vec<bool>,
-    uniq_scale: Vec<CompiledScalarExpr>,
-    uniq_loc: Vec<CompiledScalarExpr>,
-    root_plates: Vec<RootPlateGroup>,
-    chained_edges: Vec<ChainedEdge>,
+    root_batch: Option<ExprBatch>,
+    n_root_out: usize,
+    levels: Vec<EvidenceLevel>,
+    max_level_edges: usize,
+    max_level_out: usize,
 }
 
 impl EvidenceFunnelPlan {
-    fn compile(funnel_edges: &[StructuralFunnelEdge], dim: usize) -> Self {
+    fn compile(
+        funnel_edges: &[StructuralFunnelEdge],
+        child_evidence: &[ChildEvidence],
+        dim: usize,
+    ) -> Self {
         let mut funnel_is_child = vec![false; dim];
         for e in funnel_edges {
             if e.child < dim {
                 funnel_is_child[e.child] = true;
             }
         }
-        let mut uniq_scale: Vec<CompiledScalarExpr> = Vec::new();
-        let mut uniq_loc: Vec<CompiledScalarExpr> = Vec::new();
-        let mut raw_plates: Vec<(usize, Option<usize>, Vec<usize>)> = Vec::new();
-        let mut chained_edges: Vec<ChainedEdge> = Vec::new();
-
         let is_root_only = |expr: &CompiledScalarExpr| -> bool {
             expr.deps.iter().all(|&s| s < dim && !funnel_is_child[s])
         };
 
+        // Topological level of each coordinate: `0` for roots, `1 + max dep level` for children.
+        let mut coord_depth = vec![0_usize; dim];
+        let mut by_level: Vec<Vec<&StructuralFunnelEdge>> = Vec::new();
         for e in funnel_edges {
-            let (scale_group, chained_scale) = if is_root_only(&e.log_scale_expr) {
-                let g = uniq_scale
-                    .iter()
-                    .position(|u| u == &e.log_scale_expr)
-                    .unwrap_or_else(|| {
-                        uniq_scale.push(e.log_scale_expr.clone());
-                        uniq_scale.len() - 1
-                    });
-                (Some(g), None)
-            } else {
-                (None, Some(e.log_scale_expr.clone()))
-            };
-
-            let (loc_group, chained_loc) = match &e.loc_expr {
-                Some(loc) if is_root_only(loc) => {
-                    let g = uniq_loc.iter().position(|u| u == loc).unwrap_or_else(|| {
-                        uniq_loc.push(loc.clone());
-                        uniq_loc.len() - 1
-                    });
-                    (Some(g), None)
+            let mut dep_depth = 0_usize;
+            for &s in &e.log_scale_expr.deps {
+                if s < dim {
+                    dep_depth = dep_depth.max(coord_depth[s]);
                 }
-                Some(loc) => (None, Some(loc.clone())),
-                None => (None, None),
-            };
-
-            if let (Some(sg), None) = (scale_group, &chained_loc) {
-                if let Some(p) = raw_plates
-                    .iter_mut()
-                    .find(|p| p.0 == sg && p.1 == loc_group)
-                {
-                    p.2.push(e.child);
-                } else {
-                    raw_plates.push((sg, loc_group, vec![e.child]));
-                }
-            } else {
-                chained_edges.push(ChainedEdge {
-                    child: e.child,
-                    scale_group,
-                    loc_group,
-                    chained_scale,
-                    chained_loc,
-                });
             }
+            if let Some(loc) = &e.loc_expr {
+                for &s in &loc.deps {
+                    if s < dim {
+                        dep_depth = dep_depth.max(coord_depth[s]);
+                    }
+                }
+            }
+            if e.child < dim {
+                coord_depth[e.child] = dep_depth + 1;
+            }
+            if by_level.len() <= dep_depth {
+                by_level.resize_with(dep_depth + 1, Vec::new);
+            }
+            by_level[dep_depth].push(e);
         }
 
-        let root_plates = raw_plates
-            .into_iter()
-            .map(|(scale_group, loc_group, mut children)| {
-                children.sort_unstable();
-                let is_contig =
-                    !children.is_empty() && children.windows(2).all(|w| w[1] == w[0] + 1);
-                let plate_children = if is_contig {
-                    let start = children[0];
-                    let end = start + children.len();
-                    PlateChildren::Contiguous(start..end)
-                } else {
-                    PlateChildren::Indexed(children)
-                };
-                RootPlateGroup {
-                    scale_group,
-                    loc_group,
-                    children: plate_children,
-                }
+        let mut root_exprs: Vec<CompiledScalarExpr> = Vec::new();
+        let intern = |pool: &mut Vec<CompiledScalarExpr>, expr: &CompiledScalarExpr| -> usize {
+            pool.iter().position(|u| u == expr).unwrap_or_else(|| {
+                pool.push(expr.clone());
+                pool.len() - 1
             })
-            .collect();
+        };
 
-        Self {
+        let mut levels = Vec::with_capacity(by_level.len());
+        let mut max_level_edges = 0_usize;
+        let mut max_level_out = 0_usize;
+
+        for edges in by_level {
+            let mut level_exprs: Vec<CompiledScalarExpr> = Vec::new();
+            let m = edges.len();
+            let mut children = Vec::with_capacity(m);
+            let mut scale_refs = Vec::with_capacity(m);
+            let mut loc_refs = Vec::with_capacity(m);
+
+            for e in edges {
+                children.push(e.child);
+                let sref = if is_root_only(&e.log_scale_expr) {
+                    ExprRef::Root(intern(&mut root_exprs, &e.log_scale_expr))
+                } else {
+                    ExprRef::Level(intern(&mut level_exprs, &e.log_scale_expr))
+                };
+                scale_refs.push(sref);
+
+                let lref = match &e.loc_expr {
+                    None => ExprRef::Zero,
+                    Some(loc) if is_root_only(loc) => ExprRef::Root(intern(&mut root_exprs, loc)),
+                    Some(loc) => ExprRef::Level(intern(&mut level_exprs, loc)),
+                };
+                loc_refs.push(lref);
+            }
+
+            let n_batch_out = level_exprs.len();
+            let batch = if level_exprs.is_empty() {
+                None
+            } else {
+                Some(
+                    ExprBatch::compile(level_exprs.iter(), dim)
+                        .expect("valid funnel edges compile into ExprBatch"),
+                )
+            };
+            max_level_edges = max_level_edges.max(m);
+            max_level_out = max_level_out.max(n_batch_out);
+            levels.push(EvidenceLevel {
+                batch,
+                n_batch_out,
+                children,
+                scale_refs,
+                loc_refs,
+                active: vec![false; m],
+                ln_info: vec![0.0; m],
+                center: vec![0.0; m],
+                any_active: false,
+            });
+        }
+
+        let n_root_out = root_exprs.len();
+        let root_batch = if root_exprs.is_empty() {
+            None
+        } else {
+            Some(
+                ExprBatch::compile(root_exprs.iter(), dim)
+                    .expect("valid root funnel expressions compile into ExprBatch"),
+            )
+        };
+
+        let mut plan = Self {
             funnel_is_child,
-            uniq_scale,
-            uniq_loc,
-            root_plates,
-            chained_edges,
+            root_batch,
+            n_root_out,
+            levels,
+            max_level_edges,
+            max_level_out,
+        };
+        plan.update_evidence(child_evidence);
+        plan
+    }
+
+    fn update_evidence(&mut self, child_evidence: &[ChildEvidence]) {
+        for level in &mut self.levels {
+            let mut any_active = false;
+            for (k, &c) in level.children.iter().enumerate() {
+                let ev = child_evidence.get(c).copied().unwrap_or_default();
+                if ev.information > 0.0 {
+                    level.active[k] = true;
+                    level.ln_info[k] = ev.information.ln();
+                    level.center[k] = ev.center;
+                    any_active = true;
+                } else {
+                    level.active[k] = false;
+                    level.ln_info[k] = 0.0;
+                    level.center[k] = 0.0;
+                }
+            }
+            level.any_active = any_active;
         }
     }
 
     #[inline]
-    fn forward(
-        &self,
-        v: &[f64],
-        child_evidence: &[ChildEvidence],
-        u: &mut [f64],
-        sc: &mut EvidenceScratch,
-    ) -> f64 {
+    fn forward(&self, v: &[f64], u: &mut [f64], sc: &mut EvidenceScratch) -> f64 {
         sc.ensure_len(
             v.len(),
-            self.chained_edges.len(),
-            self.uniq_scale.len(),
-            self.uniq_loc.len(),
+            self.n_root_out,
+            &self.levels,
+            self.max_level_edges,
+            self.max_level_out,
         );
         u.copy_from_slice(v);
-        for (g, expr) in self.uniq_scale.iter().enumerate() {
-            sc.uniq_scale_phi[g] = expr.eval_val(v, &mut sc.tape);
+        if let Some(rb) = &self.root_batch {
+            rb.eval(v, &mut sc.root_vals[..self.n_root_out], &mut sc.root_sc);
         }
-        for (g, expr) in self.uniq_loc.iter().enumerate() {
-            sc.uniq_loc_mu[g] = expr.eval_val(v, &mut sc.tape);
-        }
+
         let mut log_det = 0.0_f64;
-        for plate in &self.root_plates {
-            let phi = sc.uniq_scale_phi[plate.scale_group];
-            let mu = plate.loc_group.map_or(0.0, |g| sc.uniq_loc_mu[g]);
-            let mut eval_child = |c: usize| {
-                let ev = child_evidence[c];
-                let (mid, ls, q, omq) = evidence_params(phi, mu, ev);
-                let s = ls.exp();
-                sc.child_exp_phi[c] = s;
-                sc.child_mid[c] = mid;
-                sc.child_q[c] = q;
-                sc.child_omq[c] = omq;
-                u[c] = mid + s * v[c];
-                log_det += ls;
-            };
-            match &plate.children {
-                PlateChildren::Contiguous(range) => {
-                    for c in range.clone() {
-                        eval_child(c);
-                    }
-                }
-                PlateChildren::Indexed(idxs) => {
-                    for &c in idxs {
-                        eval_child(c);
-                    }
-                }
+        for (lv_idx, level) in self.levels.iter().enumerate() {
+            let m = level.children.len();
+            if let Some(lb) = &level.batch {
+                lb.eval(
+                    u,
+                    &mut sc.level_vals[lv_idx][..level.n_batch_out],
+                    &mut sc.level_sc[lv_idx],
+                );
             }
-        }
-        for (idx, edge) in self.chained_edges.iter().enumerate() {
-            let c = edge.child;
-            let mu = match edge.loc_group {
-                Some(g) => sc.uniq_loc_mu[g],
-                None => match &edge.chained_loc {
-                    Some(loc) => {
-                        let m = loc.eval_val(u, &mut sc.tape);
-                        sc.edge_mu[idx] = m;
-                        m
-                    }
-                    None => 0.0,
-                },
-            };
-            let phi = match edge.scale_group {
-                Some(g) => sc.uniq_scale_phi[g],
-                None => edge
-                    .chained_scale
-                    .as_ref()
-                    .expect("chained scale")
-                    .eval_val(u, &mut sc.tape),
-            };
-            let ev = child_evidence[c];
-            let (mid, ls, q, omq) = evidence_params(phi, mu, ev);
-            let s = ls.exp();
-            sc.child_exp_phi[c] = s;
-            sc.child_mid[c] = mid;
-            sc.child_q[c] = q;
-            sc.child_omq[c] = omq;
-            u[c] = mid + s * v[c];
-            log_det += ls;
+            let lvals = &sc.level_vals[lv_idx];
+            for k in 0..m {
+                let phi = match level.scale_refs[k] {
+                    ExprRef::Root(i) => sc.root_vals[i],
+                    ExprRef::Level(i) => lvals[i],
+                    ExprRef::Zero => 0.0,
+                };
+                let mu = match level.loc_refs[k] {
+                    ExprRef::Zero => 0.0,
+                    ExprRef::Root(i) => sc.root_vals[i],
+                    ExprRef::Level(i) => lvals[i],
+                };
+                sc.phi_buf[k] = phi;
+                sc.mu_buf[k] = mu;
+                sc.x_buf[k] = if level.active[k] {
+                    2.0 * phi + level.ln_info[k]
+                } else {
+                    0.0
+                };
+            }
+            if level.any_active {
+                vmath::exp_neg_abs_and_ln1p(
+                    &sc.x_buf[..m],
+                    &mut sc.ex_buf[..m],
+                    &mut sc.tail_buf[..m],
+                );
+            }
+            for k in 0..m {
+                let c = level.children[k];
+                let phi = sc.phi_buf[k];
+                let mu = sc.mu_buf[k];
+                if level.active[k] {
+                    let x = sc.x_buf[k];
+                    let ex = sc.ex_buf[k];
+                    let tail = sc.tail_buf[k];
+                    let inv = 1.0 / (1.0 + ex);
+                    let (q, omq, ls) = if x >= 0.0 {
+                        (inv, ex * inv, -0.5 * (level.ln_info[k] + tail))
+                    } else {
+                        (ex * inv, inv, phi - 0.5 * tail)
+                    };
+                    sc.ls_buf[k] = ls;
+                    sc.child_mid[c] = omq * mu + q * level.center[k];
+                    sc.child_q[c] = q;
+                    sc.child_omq[c] = omq;
+                } else {
+                    sc.ls_buf[k] = phi;
+                    sc.child_mid[c] = mu;
+                    sc.child_q[c] = 0.0;
+                    sc.child_omq[c] = 1.0;
+                }
+                log_det += sc.ls_buf[k];
+            }
+            vmath::exp(&sc.ls_buf[..m], &mut sc.exp_ls_buf[..m]);
+            for k in 0..m {
+                let c = level.children[k];
+                let s = sc.exp_ls_buf[k];
+                sc.child_exp_phi[c] = s;
+                u[c] = sc.child_mid[c] + s * v[c];
+            }
         }
         log_det
     }
 
     #[inline]
-    fn pull_back(
-        &self,
-        child_evidence: &[ChildEvidence],
-        u: &[f64],
-        grad_u: &[f64],
-        grad_v: &mut [f64],
-        sc: &mut EvidenceScratch,
-    ) {
+    fn pull_back(&self, u: &[f64], grad_u: &[f64], grad_v: &mut [f64], sc: &mut EvidenceScratch) {
         let dim = u.len();
-        let n_us = self.uniq_scale.len();
-        let n_ul = self.uniq_loc.len();
         sc.adj_u.copy_from_slice(grad_u);
-        sc.uniq_scale_mult[..n_us].fill(0.0);
-        sc.uniq_loc_mult[..n_ul].fill(0.0);
+        sc.root_seeds[..self.n_root_out].fill(0.0);
 
-        for (idx, edge) in self.chained_edges.iter().enumerate().rev() {
-            let c = edge.child;
-            let g_c = sc.adj_u[c];
-            grad_v[c] = g_c * sc.child_exp_phi[c];
-            let ev = child_evidence[c];
-            let omq = sc.child_omq[c];
-            let mult_mu = if ev.information > 0.0 { g_c * omq } else { g_c };
-            let mu = match edge.loc_group {
-                Some(g) => {
-                    sc.uniq_loc_mult[g] += mult_mu;
-                    sc.uniq_loc_mu[g]
-                }
-                None => match &edge.chained_loc {
-                    Some(loc) => {
-                        if mult_mu != 0.0 {
-                            loc.eval_val_and_accum_grad(u, mult_mu, &mut sc.adj_u, &mut sc.tape);
-                        }
-                        sc.edge_mu[idx]
-                    }
-                    None => 0.0,
-                },
-            };
-            let mult_phi = if ev.information > 0.0 {
-                let q = sc.child_q[c];
-                let mid = sc.child_mid[c];
-                omq * (g_c * (2.0 * q * (ev.center - mu) + (u[c] - mid)) + 1.0)
-            } else {
-                g_c * (u[c] - mu) + 1.0
-            };
-            if mult_phi != 0.0 {
-                match edge.scale_group {
-                    Some(g) => {
-                        sc.uniq_scale_mult[g] += mult_phi;
-                    }
-                    None => {
-                        let expr = edge.chained_scale.as_ref().expect("chained scale");
-                        expr.eval_val_and_accum_grad(u, mult_phi, &mut sc.adj_u, &mut sc.tape);
-                    }
-                }
-            }
-        }
-
-        for plate in &self.root_plates {
-            let mu = plate.loc_group.map_or(0.0, |g| sc.uniq_loc_mu[g]);
-            let mut sum_mult_mu = 0.0_f64;
-            let mut sum_mult_phi = 0.0_f64;
-            let mut accum_child = |c: usize| {
-                let gc = sc.adj_u[c];
-                grad_v[c] = gc * sc.child_exp_phi[c];
-                let ev = child_evidence[c];
-                if ev.information > 0.0 {
-                    let q = sc.child_q[c];
+        for (lv_idx, level) in self.levels.iter().enumerate().rev() {
+            let n_out = level.n_batch_out;
+            sc.level_seeds[..n_out].fill(0.0);
+            let lvals = &sc.level_vals[lv_idx];
+            for k in 0..level.children.len() {
+                let c = level.children[k];
+                let g_c = sc.adj_u[c];
+                grad_v[c] = g_c * sc.child_exp_phi[c];
+                let mu = match level.loc_refs[k] {
+                    ExprRef::Zero => 0.0,
+                    ExprRef::Root(i) => sc.root_vals[i],
+                    ExprRef::Level(i) => lvals[i],
+                };
+                let (mult_mu, mult_phi) = if level.active[k] {
                     let omq = sc.child_omq[c];
+                    let q = sc.child_q[c];
                     let mid = sc.child_mid[c];
-                    sum_mult_mu += gc * omq;
-                    sum_mult_phi += omq * (gc * (2.0 * q * (ev.center - mu) + (u[c] - mid)) + 1.0);
+                    (
+                        g_c * omq,
+                        omq * (g_c * (2.0 * q * (level.center[k] - mu) + (u[c] - mid)) + 1.0),
+                    )
                 } else {
-                    sum_mult_mu += gc;
-                    sum_mult_phi += gc * (u[c] - mu) + 1.0;
+                    (g_c, g_c * (u[c] - mu) + 1.0)
+                };
+                match level.loc_refs[k] {
+                    ExprRef::Zero => {}
+                    ExprRef::Root(i) => sc.root_seeds[i] += mult_mu,
+                    ExprRef::Level(i) => sc.level_seeds[i] += mult_mu,
                 }
-            };
-            match &plate.children {
-                PlateChildren::Contiguous(range) => {
-                    for c in range.clone() {
-                        accum_child(c);
-                    }
-                }
-                PlateChildren::Indexed(idxs) => {
-                    for &c in idxs {
-                        accum_child(c);
-                    }
+                match level.scale_refs[k] {
+                    ExprRef::Zero => {}
+                    ExprRef::Root(i) => sc.root_seeds[i] += mult_phi,
+                    ExprRef::Level(i) => sc.level_seeds[i] += mult_phi,
                 }
             }
-            if let Some(lg) = plate.loc_group {
-                sc.uniq_loc_mult[lg] += sum_mult_mu;
+            if let Some(lb) = &level.batch {
+                lb.accumulate_vjp(
+                    &sc.level_seeds[..n_out],
+                    &mut sc.adj_u,
+                    &mut sc.level_sc[lv_idx],
+                );
             }
-            sc.uniq_scale_mult[plate.scale_group] += sum_mult_phi;
         }
 
-        for (g, expr) in self.uniq_loc.iter().enumerate() {
-            let mult = sc.uniq_loc_mult[g];
-            if mult != 0.0 {
-                expr.eval_val_and_accum_grad(u, mult, &mut sc.adj_u, &mut sc.tape);
-            }
-        }
-        for (g, expr) in self.uniq_scale.iter().enumerate() {
-            let mult = sc.uniq_scale_mult[g];
-            if mult != 0.0 {
-                expr.eval_val_and_accum_grad(u, mult, &mut sc.adj_u, &mut sc.tape);
-            }
+        if let Some(rb) = &self.root_batch {
+            rb.accumulate_vjp(
+                &sc.root_seeds[..self.n_root_out],
+                &mut sc.adj_u,
+                &mut sc.root_sc,
+            );
         }
 
         for j in 0..dim {
@@ -651,9 +690,14 @@ impl<'a, T: Target + ?Sized> StructuralPulledTarget<'a, T> {
         if all_zero {
             self.evidence_plan = None;
         } else {
-            if self.evidence_plan.is_none() {
-                self.evidence_plan =
-                    Some(EvidenceFunnelPlan::compile(&self.funnel_edges, self.dim));
+            if let Some(plan) = &mut self.evidence_plan {
+                plan.update_evidence(&self.child_evidence);
+            } else {
+                self.evidence_plan = Some(EvidenceFunnelPlan::compile(
+                    &self.funnel_edges,
+                    &self.child_evidence,
+                    self.dim,
+                ));
             }
             if !self.all_alpha_one() {
                 self.alpha.fill(1.0);
@@ -915,7 +959,7 @@ impl<'a, T: Target + ?Sized> StructuralPulledTarget<'a, T> {
     /// Write `u(v)` to `sc.u`; returns the log-Jacobian of the funnel.
     fn funnel_forward(&self, v: &[f64], sc: &mut WhiteBoxScratch) -> f64 {
         if let Some(plan) = &self.evidence_plan {
-            plan.forward(v, &self.child_evidence, &mut sc.u, &mut sc.evidence)
+            plan.forward(v, &mut sc.u, &mut sc.evidence)
         } else if let Some(funnel) = &self.funnel {
             funnel.forward(v, &mut sc.u, &mut sc.funnel)
         } else {
@@ -1070,13 +1114,7 @@ impl<T: Target + ?Sized> Target for StructuralPulledTarget<'_, T> {
                 return f64::NEG_INFINITY;
             }
             if let Some(plan) = &self.evidence_plan {
-                plan.pull_back(
-                    &self.child_evidence,
-                    &sc.u,
-                    &sc.grad_u,
-                    grad,
-                    &mut sc.evidence,
-                );
+                plan.pull_back(&sc.u, &sc.grad_u, grad, &mut sc.evidence);
             } else if let Some(funnel) = &self.funnel {
                 funnel.pull_back(&sc.grad_u, grad, &mut sc.funnel);
             } else {
@@ -1554,6 +1592,160 @@ mod tests {
             let lp = p1.log_density_grad(&[phi, 1.0], &mut g_out);
             assert!(lp.is_finite(), "phi={phi} lp={lp}");
             assert!(g_out.iter().all(|x| x.is_finite()), "phi={phi} g={g_out:?}");
+        }
+    }
+
+    #[test]
+    fn evidence_funnel_expr_batch_dyadic_and_3level_matches_scalar_and_richardson_fd() {
+        // Build a 2-level dyadic-network-shaped funnel DAG (6 roots + 26 household + 156 dyad = 188 dims)
+        // mirroring `friends_dyadic_network`, plus check exact parity against scalar `evidence_params`
+        // and 4th-order Richardson FD (<= 1e-10).
+        let h_cnt = 13_usize;
+        let k_cnt = 78_usize;
+        let dim = 6 + 2 * h_cnt + 2 * k_cnt;
+        let mut g = FactorGraph::new();
+        let blk = g
+            .add_block("u", VarType::Continuous, &[dim], false)
+            .unwrap();
+        let u: Vec<Expr> = (0..dim).map(|i| g.var(blk, i)).collect();
+        for r in 0..6 {
+            g.add_factor(format!("r{r}"), FactorKind::StdNormal, &[u[r].clone()])
+                .unwrap();
+        }
+        let sg = u[1].clone().exp();
+        let sr = u[2].clone().exp();
+        let rho_gr = Expr::c(2.0) * (Expr::c(2.0) * u[3].clone()).sigmoid() - Expr::c(1.0);
+        let sech_gr = (Expr::c(1.0) - rho_gr.clone().square()).sqrt();
+        let sd = u[4].clone().exp();
+        let rho_d = Expr::c(2.0) * (Expr::c(2.0) * u[5].clone()).sigmoid() - Expr::c(1.0);
+        let sech_d = (Expr::c(1.0) - rho_d.clone().square()).sqrt();
+
+        for hh in 0..h_cnt {
+            let ig = 6 + 2 * hh;
+            let ir = ig + 1;
+            g.add_factor(
+                format!("gh{hh}"),
+                FactorKind::Normal,
+                &[u[ig].clone(), Expr::c(0.0), sg.clone()],
+            )
+            .unwrap();
+            let loc = sr.clone() * rho_gr.clone() * u[ig].clone() / sg.clone();
+            let scale = sr.clone() * sech_gr.clone();
+            g.add_factor(
+                format!("rh{hh}"),
+                FactorKind::Normal,
+                &[u[ir].clone(), loc, scale],
+            )
+            .unwrap();
+        }
+        let off_d = 6 + 2 * h_cnt;
+        for kk in 0..k_cnt {
+            let i0 = off_d + 2 * kk;
+            let i1 = i0 + 1;
+            g.add_factor(
+                format!("dab{kk}"),
+                FactorKind::Normal,
+                &[u[i0].clone(), Expr::c(0.0), sd.clone()],
+            )
+            .unwrap();
+            let loc = rho_d.clone() * u[i0].clone();
+            let scale = sd.clone() * sech_d.clone();
+            g.add_factor(
+                format!("dba{kk}"),
+                FactorKind::Normal,
+                &[u[i1].clone(), loc, scale],
+            )
+            .unwrap();
+        }
+        let mg = ModelGraph::from_factor_graph("dyadic_funnel", g);
+        assert_eq!(mg.funnel_edges.len(), 2 * h_cnt + 2 * k_cnt);
+
+        let weights: Vec<f64> = (0..dim).map(|i| ((i as f64 + 1.0) * 0.43).sin()).collect();
+        let target = LinearTarget { weights };
+        let mut pulled = StructuralPulledTarget::from_model_graph(&target, &mg, false, true);
+
+        // Two distinct evidence updates to test both `compile` and `update_evidence`.
+        for round in 0..2 {
+            let ev: Vec<ChildEvidence> = (0..mg.funnel_edges.len())
+                .map(|i| {
+                    if (i + round) % 5 == 0 {
+                        ChildEvidence::default()
+                    } else {
+                        ChildEvidence {
+                            information: 0.5 + ((i * 7 + round * 3) % 19) as f64 * 0.8,
+                            center: ((i as f64 + round as f64) * 0.37).cos() * 1.5,
+                        }
+                    }
+                })
+                .collect();
+            assert!(pulled.set_evidence(&ev));
+            assert_eq!(
+                pulled.evidence_plan.as_ref().expect("plan").levels.len(),
+                2,
+                "dyadic funnel should decompose into exactly 2 topological ExprBatch levels"
+            );
+
+            let v: Vec<f64> = (0..dim)
+                .map(|i| ((i as f64 + 0.5 + round as f64) * 0.29).sin() * 0.6)
+                .collect();
+            let mut grad = vec![0.0; dim];
+            let lp = pulled.log_density_grad(&v, &mut grad);
+            let lp_val = pulled.log_density(&v);
+            assert!((lp - lp_val).abs() <= 1e-13 * lp.abs().max(1.0));
+
+            // Compare against direct scalar forward evaluation of every edge.
+            let mut u_ref = v.clone();
+            let mut ld_ref = 0.0;
+            let mut tape = TapeScratch::default();
+            for (i, e) in mg.funnel_edges.iter().enumerate() {
+                let phi = e.log_scale_expr.eval_val(&u_ref, &mut tape);
+                let mu = e
+                    .loc_expr
+                    .as_ref()
+                    .map_or(0.0, |loc| loc.eval_val(&u_ref, &mut tape));
+                let (mid, ls, _, _) = evidence_params(phi, mu, ev[i]);
+                u_ref[e.child] = mid + ls.exp() * v[e.child];
+                ld_ref += ls;
+            }
+            let lp_ref = target.log_density(&u_ref) + ld_ref;
+            assert!(
+                (lp - lp_ref).abs() <= 1e-12 * lp_ref.abs().max(1.0),
+                "round {round}: lp={lp} vs ref={lp_ref}"
+            );
+
+            // 4th-order Richardson FD on all 6 roots + sample of level-0 & level-1 children.
+            let top = grad.iter().fold(1.0_f64, |m, x| m.max(x.abs()));
+            let step = 1e-3;
+            let probe_coords = [
+                0,
+                1,
+                2,
+                3,
+                4,
+                5,
+                6,
+                7,
+                14,
+                15,
+                off_d,
+                off_d + 1,
+                dim - 2,
+                dim - 1,
+            ];
+            for &j in &probe_coords {
+                let at = |d: f64| {
+                    let mut pt = v.clone();
+                    pt[j] += d;
+                    pulled.log_density(&pt)
+                };
+                let fd = (8.0 * (at(step) - at(-step)) - (at(2.0 * step) - at(-2.0 * step)))
+                    / (12.0 * step);
+                assert!(
+                    (grad[j] - fd).abs() <= 1e-10 * top,
+                    "round {round} coord {j}: analytic={} vs fd={fd}",
+                    grad[j]
+                );
+            }
         }
     }
 }

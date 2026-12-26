@@ -9,8 +9,10 @@ use core::cell::RefCell;
 
 use numenomics_core::dense::{gemm_add, symmetric_eigen, transpose};
 use numenomics_core::hmm::Bundle;
+use numenomics_core::vmath::Operand;
 use numenomics_core::{simd, vmath};
 
+use crate::fused_mlp::FusedDenseMlp;
 use crate::ode::Rk45;
 use crate::program::{Program, ProgramScratch};
 use crate::sparse_rows::SparseRows;
@@ -153,6 +155,10 @@ impl ConstMatrix {
     pub(crate) fn row(&self, i: usize) -> &[f64] {
         &self.xt[i * self.cols..(i + 1) * self.cols]
     }
+
+    pub(crate) fn data(&self) -> &[f64] {
+        &self.x
+    }
 }
 
 /// See the [module docs](self) for the storage conventions.
@@ -199,9 +205,17 @@ pub(crate) enum ArrayMap {
     ConstMatMul { m: ConstMatrix, c: usize },
     /// `x_1..x_n` with `x_t = a_t + b x_(t-1)`; arguments `x_0, b, a_1..a_n`.
     Recurrence { n: usize },
-    /// Row-wise `log_sum_exp`: `rows` contiguous rows of length `cols`, producing `rows`
-    /// outputs `lse[i] = m_i + ln(sum_j exp(x[i, j] - m_i))`.
-    LogSumExpRows { rows: usize, cols: usize },
+    /// Row-wise `log_sum_exp`: `rows x cols` matrix producing `rows` outputs
+    /// `lse[i] = m_i + ln(sum_j exp(x[i, j] - m_i))`. When `col_major` is `true`, input and
+    /// cached softmax weights are laid out column-major (`entry(i, j)` at `j * rows + i`).
+    LogSumExpRows {
+        rows: usize,
+        cols: usize,
+        col_major: bool,
+    },
+    /// Fused 2-layer tanh MLP (`X * W1 [+ b1] -> tanh -> * W2 [+ b2] -> softmax/logit loss`)
+    /// with 24-row L1-resident tiled forward + backward passes.
+    FusedDenseMlp(Box<FusedDenseMlp>),
     /// `c_i + sum_j k_ij x[a_ij]` for many rows of a few terms.
     SparseRows(Box<SparseRows>),
     /// Log-likelihoods of a [`Bundle`] of hidden Markov chains.
@@ -225,7 +239,8 @@ impl ArrayMap {
             Self::MatMul { r, k, c, .. } => (*r + *c) * *k,
             Self::ConstMatMul { m, c } => m.cols * *c,
             Self::Recurrence { n } => *n + 2,
-            Self::LogSumExpRows { rows, cols } => *rows * *cols,
+            Self::LogSumExpRows { rows, cols, .. } => *rows * *cols,
+            Self::FusedDenseMlp(mlp) => mlp.n_in(),
             Self::SparseRows(rows) => rows.n_in(),
             Self::Hmm(chains) => chains.n_in(),
             Self::Rk45(ode) => ode.n_in(),
@@ -237,7 +252,7 @@ impl ArrayMap {
             Self::Cholesky { n } | Self::LowerSelfTranspose { n } => packed(*n, 0),
             Self::SolveLower { n } | Self::Recurrence { n } | Self::HypotBatch { n } => *n,
             Self::SolveLowerMulti { n, rhs } => *n * *rhs,
-            Self::Hypot => 1,
+            Self::Hypot | Self::FusedDenseMlp(_) => 1,
             Self::CondBranch(br) => br.n_out,
             Self::CondBranchBatch { branch, n_lanes } => branch.n_out * *n_lanes,
             Self::Eigen { n } => *n * (*n + 1),
@@ -273,7 +288,8 @@ impl ArrayMap {
             Self::MatMul { .. } => 0,
             #[cfg(not(feature = "faer"))]
             Self::MatMul { r, k, c, .. } => (*r + *c) * *k,
-            Self::LogSumExpRows { rows, cols } if *cols >= 2 => *rows * *cols,
+            Self::LogSumExpRows { rows, cols, .. } if *cols >= 2 => *rows * *cols,
+            Self::FusedDenseMlp(mlp) => mlp.n_work(),
             Self::Hmm(chains) => chains.n_work(),
             Self::Rk45(ode) => ode.n_work(),
             _ => 0,
@@ -379,6 +395,15 @@ impl ArrayMap {
     }
 
     pub(crate) fn forward(&self, x: &[f64], out: &mut [f64], work: &mut [f64]) {
+        self.forward_mode::<true>(x, out, work);
+    }
+
+    pub(crate) fn forward_mode<const GRAD: bool>(
+        &self,
+        x: &[f64],
+        out: &mut [f64],
+        work: &mut [f64],
+    ) {
         if let Some((na, _)) = self.pair_lens() {
             let (a, b) = x.split_at(na);
             self.forward_pair(a, b, out, work);
@@ -447,8 +472,20 @@ impl ArrayMap {
                 matmul_forward(m.rows, m.cols, *c, &m.x, x, out);
                 true
             }
-            Self::LogSumExpRows { rows, cols } => {
-                log_sum_exp_rows_forward(*rows, *cols, x, out, work);
+            Self::LogSumExpRows {
+                rows,
+                cols,
+                col_major,
+            } => {
+                if *col_major {
+                    vmath::log_sum_exp_cols(*rows, *cols, x, out, work);
+                } else {
+                    log_sum_exp_rows_forward(*rows, *cols, x, out, work);
+                }
+                true
+            }
+            Self::FusedDenseMlp(mlp) => {
+                mlp.forward::<GRAD>(x, out, work);
                 true
             }
             Self::SparseRows(rows) => {
@@ -567,9 +604,18 @@ impl ArrayMap {
                 }
             }
             Self::ConstMatMul { m, c } => const_matmul_vjp(m, *c, g_out, g_in),
-            Self::LogSumExpRows { rows, cols } => {
-                log_sum_exp_rows_vjp(*rows, *cols, work, g_out, g_in);
+            Self::LogSumExpRows {
+                rows,
+                cols,
+                col_major,
+            } => {
+                if *col_major {
+                    log_sum_exp_rows_col_major_vjp(*rows, *cols, work, g_out, g_in);
+                } else {
+                    log_sum_exp_rows_vjp(*rows, *cols, work, g_out, g_in);
+                }
             }
+            Self::FusedDenseMlp(_) => FusedDenseMlp::vjp(work, g_out, g_in),
             Self::SparseRows(rows) => rows.vjp(g_out, g_in),
             Self::Hmm(chains) => chains.vjp(x, work, g_out, g_in),
             Self::Rk45(ode) => ode.vjp(work, g_out, g_in),
@@ -878,6 +924,44 @@ fn log_sum_exp_rows_forward(
                 *p *= inv;
             }
             *o = m + sum.ln();
+        }
+    }
+}
+
+/// Column-major VJP of [`vmath::log_sum_exp_cols`]:
+/// `g_in[j * rows + i] += g_out[i] * work[j * rows + i]`.
+fn log_sum_exp_rows_col_major_vjp(
+    rows: usize,
+    cols: usize,
+    work: &[f64],
+    g_out: &[f64],
+    g_in: &mut [f64],
+) {
+    if rows == 0 || cols == 0 {
+        return;
+    }
+    if cols == 1 {
+        for (gi, &go) in g_in.iter_mut().zip(g_out) {
+            *gi += go;
+        }
+        return;
+    }
+    let first = g_out[0];
+    if first != 0.0 && g_out.iter().all(|&g| g.to_bits() == first.to_bits()) {
+        for (g_col, w_col) in g_in.chunks_exact_mut(rows).zip(work.chunks_exact(rows)) {
+            simd::axpy(g_col, first, w_col);
+        }
+    } else if g_out.iter().all(|&g| g != 0.0) {
+        for (g_col, w_col) in g_in.chunks_exact_mut(rows).zip(work.chunks_exact(rows)) {
+            vmath::add_product(g_col, g_out, Operand::Slice(w_col));
+        }
+    } else {
+        for (g_col, w_col) in g_in.chunks_exact_mut(rows).zip(work.chunks_exact(rows)) {
+            for ((gi, &go), &p) in g_col.iter_mut().zip(g_out).zip(w_col) {
+                if go != 0.0 {
+                    *gi += go * p;
+                }
+            }
         }
     }
 }
@@ -1524,7 +1608,11 @@ mod tests {
         for (rows, cols) in [(500, 10), (4, 1), (4, 2), (4, 3), (3, 300)] {
             let x = normals(rows * cols, 201);
             let g_out = normals(rows, 202);
-            let map = ArrayMap::LogSumExpRows { rows, cols };
+            let map = ArrayMap::LogSumExpRows {
+                rows,
+                cols,
+                col_major: false,
+            };
             let mut out = vec![0.0; rows];
             let mut work = vec![0.0; map.n_work()];
             map.forward(&x, &mut out, &mut work);
@@ -1573,7 +1661,11 @@ mod tests {
             f64::NEG_INFINITY,
             f64::NEG_INFINITY, // all -inf
         ];
-        let map = ArrayMap::LogSumExpRows { rows: 5, cols: 3 };
+        let map = ArrayMap::LogSumExpRows {
+            rows: 5,
+            cols: 3,
+            col_major: false,
+        };
         let mut out = vec![0.0; 5];
         let mut work = vec![0.0; map.n_work()];
         map.forward(&extreme, &mut out, &mut work);
@@ -1597,7 +1689,21 @@ mod tests {
 
         // Finite-difference check on 12x10 LogSumExpRows.
         check_vjp(
-            &ArrayMap::LogSumExpRows { rows: 12, cols: 10 },
+            &ArrayMap::LogSumExpRows {
+                rows: 12,
+                cols: 10,
+                col_major: false,
+            },
+            &normals(120, 203),
+            &normals(12, 204),
+            1e-7,
+        );
+        check_vjp(
+            &ArrayMap::LogSumExpRows {
+                rows: 12,
+                cols: 10,
+                col_major: true,
+            },
             &normals(120, 203),
             &normals(12, 204),
             1e-7,
