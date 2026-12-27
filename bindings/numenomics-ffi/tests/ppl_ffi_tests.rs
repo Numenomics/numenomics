@@ -156,6 +156,26 @@ fn ppl_null_pointer_guards_on_all_entrypoints() {
     let (code, _) = take_error(out_err);
     assert_eq!(code, NUMENOMICS_ERR_NULL_POINTER);
 
+    // Out-of-range optimize level in explain (> 7)
+    out_json = ptr::null_mut();
+    out_err = ptr::null_mut();
+    // SAFETY: Valid pointers, invalid optimize=8.
+    let rc = unsafe {
+        numenomics_ppl_explain(
+            src.as_ptr(),
+            ptr::null(),
+            ptr::null(),
+            8,
+            &raw mut out_json,
+            &raw mut out_err,
+        )
+    };
+    assert_eq!(rc, NUMENOMICS_ERR_INVALID_ARG);
+    assert!(out_json.is_null());
+    let (code, msg) = take_error(out_err);
+    assert_eq!(code, NUMENOMICS_ERR_INVALID_ARG);
+    assert!(msg.contains("optimize"));
+
     // Invalid chains = 0 in sample
     out_json = ptr::null_mut();
     out_err = ptr::null_mut();

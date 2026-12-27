@@ -315,9 +315,9 @@ fn count_state_coords(
     for v in vars {
         let mut prod = 1usize;
         for &did in &v.ty.dims {
-            prod *= resolve_dim_len(model, did, dim_sizes);
+            prod = prod.saturating_mul(resolve_dim_len(model, did, dim_sizes));
         }
-        total += prod;
+        total = total.saturating_add(prod);
     }
     total
 }
@@ -485,6 +485,13 @@ pub unsafe extern "C" fn numenomics_ppl_explain(
                 out_err,
                 NUMENOMICS_ERR_NULL_POINTER,
                 "required `out_json` pointer is null in numenomics_ppl_explain",
+            );
+        }
+        if optimize > 7 {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_INVALID_ARG,
+                format!("`optimize` level must be in 0..=7, got {optimize}"),
             );
         }
         // SAFETY: Caller passes valid NUL-terminated C strings per header contract.

@@ -23,7 +23,7 @@ julia = "1.10"
 JSON3 = "1"
 LogDensityProblems = "2"
 Distributions = "0.25"
-DynamicPPL = "0.33 - 0.42"
+DynamicPPL = "0.38 - 0.42"
 MCMCChains = "6, 7"
 
 [extras]

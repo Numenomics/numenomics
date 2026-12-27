@@ -193,7 +193,7 @@ end
 # 3. Live Turing.jl -> .num Sound-or-Raise Parity Tests (20 Supported Models!)
 # ============================================================================
 
-@testset "3. Turing.jl Live Log-Density Parity (21 Supported Models)" begin
+@testset "3. Turing.jl Live Log-Density Parity (26 Supported Models)" begin
     # 1. Normal + HalfNormal (truncated Normal) + for-loop plate
     @model function m01_normal_halfnormal(y)
         mu ~ Normal(0.0, 5.0)
@@ -482,6 +482,69 @@ end
         m21_dot_tilde([0.4, -1.1, 2.2, 0.7]),
         [(mu = 0.5, sigma = 1.1), (mu = -0.8, sigma = 0.4)],
     )
+
+    # 22. Regression (P0-1): Reassigned observed variable `y` keeps distinct values
+    @model function m22_rebound_obs(y)
+        mu ~ Normal(0.0, 5.0)
+        y ~ Normal(mu, 1.0)
+        y = y + 10.0
+        y ~ Normal(mu, 1.0)
+    end
+    assert_turing_parity(
+        m22_rebound_obs(1.5),
+        [(mu = 0.0,), (mu = 6.5,), (mu = 11.2,)],
+    )
+
+    @model function m23_rebound_vec_obs(y)
+        mu ~ Normal(0.0, 5.0)
+        y ~ MvNormal(fill(mu, 2), 1.0 * I)
+        y = y .+ 10.0
+        y ~ MvNormal(fill(mu, 2), 1.0 * I)
+    end
+    assert_turing_parity(
+        m23_rebound_vec_obs([1.0, 2.0]),
+        [(mu = 0.5,), (mu = 6.0,)],
+    )
+
+    # 24. Regression (P0-4): Scalar-std `MvNormal(mu, sigma)` preserves exact density for sigma > 0
+    # and strictly rejects sigma <= 0 (returns -Inf in `.num` instead of silently squaring!)
+    @model function m24_mvnormal_scalar_std(y)
+        mu ~ MvNormal(zeros(2), 2.0 * I)
+        sigma ~ Normal(0.0, 2.0) # unconstrained on purpose to verify negative sigma is rejected!
+        y ~ MvNormal(mu, sigma)
+    end
+    low24 = assert_turing_parity(
+        m24_mvnormal_scalar_std([0.5, -0.4]),
+        [(mu = [0.1, -0.2], sigma = 1.3), (mu = [-0.5, 0.7], sigma = 0.4)],
+        check_ldf = false,
+    )
+    @test log_density_num(low24, Dict("mu" => [0.1, -0.2], "sigma" => -1.3)) == -Inf
+    @test log_density_num(low24, Dict("mu" => [0.1, -0.2], "sigma" => 0.0)) == -Inf
+
+    # 25. Regression (P1-5): 2-D filldist for Categorical (1-based -> 0-based matrix),
+    # 2-D Poisson, and 2-D truncated Normal
+    @model function m25_2d_filldist_categorical(Y)
+        p ~ Dirichlet([2.0, 3.0, 1.5])
+        Y ~ filldist(Categorical(p), 2, 3)
+    end
+    low25 = assert_turing_parity(
+        m25_2d_filldist_categorical([1 2 3; 2 1 3]),
+        [(p = [0.2, 0.5, 0.3],), (p = [0.4, 0.35, 0.25],)],
+        check_ldf = false,
+    )
+    @test "Y" in low25.categorical_obs
+    @test low25.data["Y"] == [0 1 2; 1 0 2]
+
+    @model function m26_2d_filldist_poisson_and_trunc(Y, Z)
+        lam ~ Gamma(2.0, 0.8)
+        mu ~ Normal(0.0, 2.0)
+        Y ~ filldist(Poisson(lam), 2, 2)
+        Z ~ filldist(truncated(Normal(mu, 1.0), -2.0, 3.0), 2, 2)
+    end
+    assert_turing_parity(
+        m26_2d_filldist_poisson_and_trunc([1 3; 0 2], [0.5 -1.0; 1.5 2.0]),
+        [(lam = 1.4, mu = 0.3), (lam = 0.7, mu = -0.8)],
+    )
 end
 
 # ============================================================================
@@ -490,7 +553,7 @@ end
 
 _custom_blackbox(x) = x > 0 ? sin(x) : cos(x)
 
-@testset "4. Unsupported Turing Models Throw UnsupportedTuringModelError (25 Cases)" begin
+@testset "4. Unsupported Turing Models Throw UnsupportedTuringModelError (32 Cases)" begin
     # 1. Rayleigh
     @model u01() = begin; x ~ Rayleigh(1.0); end
     @test_throws UnsupportedTuringModelError from_turing(u01())
@@ -632,5 +695,75 @@ _custom_blackbox(x) = x > 0 ? sin(x) : cos(x)
         end
     end
     @test_throws UnsupportedTuringModelError from_turing(u25([1.0, missing]))
+    @test_throws UnsupportedTuringModelError from_turing(u25([missing, missing]))
     @test_throws UnsupportedTuringModelError from_turing(DynamicPPL.fix(u25([1.0, 2.0]), (mu = 0.0,)))
+
+    # 26. Regression (P1-7): Scalar `missing` model argument (unconditioned imputation)
+    @model function u26(y)
+        mu ~ Normal(0.0, 1.0)
+        y ~ Normal(mu, 1.0)
+    end
+    @test_throws UnsupportedTuringModelError from_turing(u26(missing))
+
+    # 27. Regression (P0-2): `iszero` / `isone` on symbolic expression MUST throw (no dead branch!)
+    @model function u27_iszero(y)
+        mu ~ Normal(0.0, 1.0)
+        if iszero(mu - mu)
+            y ~ Normal(mu, 1.0)
+        else
+            y ~ Normal(-mu, 2.0)
+        end
+    end
+    @test_throws UnsupportedTuringModelError from_turing(u27_iszero(0.5))
+
+    @model function u27_isone(y)
+        mu ~ Normal(0.0, 1.0)
+        if isone(mu)
+            y ~ Normal(mu, 1.0)
+        else
+            y ~ Normal(mu, 2.0)
+        end
+    end
+    @test_throws UnsupportedTuringModelError from_turing(u27_isone(0.5))
+
+    # 28. Regression (P0-3): Nested symbolic `truncated(truncated(...))` MUST throw
+    @model function u28_nested_trunc(y)
+        mu ~ Normal(0.0, 1.0)
+        y ~ truncated(truncated(Normal(mu, 1.0), 1.0, 4.0), 0.0, 5.0)
+    end
+    @test_throws UnsupportedTuringModelError from_turing(u28_nested_trunc(2.0))
+
+    @model function u28_nested_halfnormal(y)
+        sigma ~ Exponential(1.0)
+        y ~ truncated(truncated(Normal(0.0, sigma); lower = 0.0), -1.0, 5.0)
+    end
+    @test_throws UnsupportedTuringModelError from_turing(u28_nested_halfnormal(1.0))
+
+    # 29. Regression (P0-4): Negative constant std in `MvNormal(sym_mu, -2.0)` MUST throw
+    @model function u29_mvnormal_neg_std(y)
+        mu ~ MvNormal(zeros(2), 1.0 * I)
+        y ~ MvNormal(mu, -2.0)
+    end
+    @test_throws UnsupportedTuringModelError from_turing(u29_mvnormal_neg_std([0.1, 0.2]))
+
+    # 30. Regression (P1-7): `MvNormalCanon` rejected cleanly with UnsupportedTuringModelError
+    @model function u30_mvnormal_canon()
+        x ~ MvNormalCanon(zeros(2), Matrix(1.0I, 2, 2))
+    end
+    @test_throws UnsupportedTuringModelError from_turing(u30_mvnormal_canon())
+
+    # 31. Regression (P1-7): Non-integer observed float for discrete distribution rejected cleanly
+    @model function u31_nonint_discrete(y)
+        p ~ Beta(2.0, 2.0)
+        y ~ Bernoulli(p)
+    end
+    @test_throws UnsupportedTuringModelError from_turing(u31_nonint_discrete(0.5))
+
+    # 32. Regression (P2): Indexed prior followed by whole-var prior on same parameter rejected
+    @model function u32_indexed_then_whole()
+        x = Vector{Real}(undef, 2)
+        x[1] ~ Normal(0.0, 1.0)
+        x ~ MvNormal(zeros(2), 1.0 * I)
+    end
+    @test_throws UnsupportedTuringModelError from_turing(u32_indexed_then_whole())
 end

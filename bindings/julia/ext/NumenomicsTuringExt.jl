@@ -109,8 +109,16 @@ Base.zero(::Type{_SymReal}) = _SymReal(_SymLit(0.0))
 Base.zero(::_SymReal) = _SymReal(_SymLit(0.0))
 Base.one(::Type{_SymReal}) = _SymReal(_SymLit(1.0))
 Base.one(::_SymReal) = _SymReal(_SymLit(1.0))
-Base.iszero(x::_SymReal) = _is_zero_node(x.node)
-Base.isone(x::_SymReal) = (_const_float(x.node) == 1.0)
+function Base.iszero(x::_SymReal)
+    v = _const_float(x.node)
+    v === nothing && _unsupported("control_flow", "parameter-dependent `iszero` / branching cannot be lowered to .num")
+    return v == 0.0
+end
+function Base.isone(x::_SymReal)
+    v = _const_float(x.node)
+    v === nothing && _unsupported("control_flow", "parameter-dependent `isone` / branching cannot be lowered to .num")
+    return v == 1.0
+end
 Base.conj(x::_SymReal) = x
 Base.transpose(x::_SymReal) = x
 Base.adjoint(x::_SymReal) = x
@@ -466,11 +474,14 @@ end
 function _sym_mvnormal_cov(Σ, d::Int)
     if Σ isa LinearAlgebra.UniformScaling
         # `MvNormal(μ, v * I)` -> variance = v
-        return (:diag_scalar, _to_node(Σ.λ))
+        node = _to_node(Σ.λ)
+        _require_positive_const(node, "MvNormal", "variance")
+        return (:diag_scalar, node)
     elseif Σ isa Real
-        # `MvNormal(μ, σ::Real)` -> std = σ, variance = σ^2!
+        # `MvNormal(μ, σ::Real)` -> std = σ (must be strictly positive; do NOT square into σ^2!)
         node = _to_node(Σ)
-        return (:diag_scalar, _SymBinary(:^, node, _SymIntLit(2)))
+        _require_positive_const(node, "MvNormal", "std σ")
+        return (:std_scalar, node)
     elseif Σ isa LinearAlgebra.Diagonal
         length(Σ.diag) == d || throw(DimensionMismatch("Diagonal length mismatch"))
         if Σ.diag isa _SymVec
@@ -503,8 +514,10 @@ end
 for MuT in (:_SymVec, :(AbstractVector{_SymReal}))
     for SigT in (
         :(LinearAlgebra.UniformScaling),
+        :(LinearAlgebra.UniformScaling{<:Real}),
         :(LinearAlgebra.UniformScaling{_SymReal}),
         :(LinearAlgebra.Diagonal),
+        :(LinearAlgebra.Diagonal{<:Real}),
         :(LinearAlgebra.Diagonal{_SymReal}),
         :(AbstractMatrix{<:Real}),
         :(Matrix{<:Real}),
@@ -788,7 +801,7 @@ function DynamicPPL.tilde_assume!!(
     st = ctx.state
 
     if isempty(indices)
-        if sym in st.seen_full_params
+        if sym in st.seen_full_params || any(p -> p[1] === sym, st.seen_indexed_params)
             _unsupported("duplicate_prior", "parameter `$(sym)` is sampled more than once")
         end
         push!(st.seen_full_params, sym)
@@ -948,7 +961,20 @@ function _lower_scalar_dist(dist, is_observed::Bool)::_LoweredDist
             end
         end
 
+        if inner_raw isa Distributions.Truncated || inner_raw isa _SymTruncDist
+            _unsupported(
+                "nested_truncation",
+                "nested truncated distributions (`truncated(truncated(...))`) are not supported; combine bounds into a single `truncated(d, lo, hi)` call",
+            )
+        end
+
         inner = _lower_scalar_dist(inner_raw, is_observed)
+        if inner.trunc_lo !== nothing || inner.trunc_hi !== nothing
+            _unsupported(
+                "nested_truncation",
+                "nested truncated distributions are not supported; combine bounds into a single `truncated(d, lo, hi)` call",
+            )
+        end
         if inner.is_discrete
             _unsupported("truncated_discrete", "truncated discrete distribution `$(inner.family)` is not supported in .num")
         end
@@ -1349,18 +1375,30 @@ function _fresh_dim!(b::_EmitBuilder, hint::AbstractString, sz::Int)::String
     return _register_dim!(b, cand, sz)
 end
 
+function _data_values_identical(a, c)::Bool
+    typeof(a) === typeof(c) || return false
+    if a isa AbstractArray
+        size(a) == size(c) || return false
+        for (x, y) in zip(a, c)
+            x === y || return false
+        end
+        return true
+    else
+        return a === c
+    end
+end
+
 function _register_data!(b::_EmitBuilder, name::String, ty::String, val)::String
     if haskey(b.data_types, name)
-        if b.data_types[name] != ty
-            # Disambiguate if same raw name is reused under a different dim identity
-            b.anon_counter += 1
-            new_name = "$(name)_$(b.anon_counter)"
-            push!(b.data_order, new_name)
-            b.data_types[new_name] = ty
-            b.data_values[new_name] = val
-            return new_name
+        if b.data_types[name] == ty && _data_values_identical(b.data_values[name], val)
+            return name
         end
-        return name
+        # Disambiguate when same raw name is reused under a different dim identity or value
+        new_name = _fresh_data_name!(b, name)
+        push!(b.data_order, new_name)
+        b.data_types[new_name] = ty
+        b.data_values[new_name] = val
+        return new_name
     end
     push!(b.data_order, name)
     b.data_types[name] = ty
@@ -1392,7 +1430,7 @@ end
 function _fresh_data_name!(b::_EmitBuilder, prefix::String)::String
     b.anon_counter += 1
     cand = "$(prefix)_$(b.anon_counter)"
-    while haskey(b.data_types, cand) || cand in _NUM_KEYWORDS
+    while haskey(b.data_types, cand) || haskey(b.param_dims, Symbol(cand)) || cand in _NUM_KEYWORDS
         b.anon_counter += 1
         cand = "$(prefix)_$(b.anon_counter)"
     end
@@ -1430,9 +1468,14 @@ function _resolve_data_refs!(b::_EmitBuilder, node::_SymNode, expected_dims::Tup
         end
         return _SymBinary(node.op, _resolve_data_refs!(b, node.lhs), _resolve_data_refs!(b, node.rhs))
     elseif node isa _SymIdx
-        if node.base isa _SymVar && !isempty(node.base.dims) && any(ix -> ix isa Integer, node.indices)
-            # Literal integer indexing into a vector requires `seq` dim in `.num`
-            push!(b.seq_dims, node.base.dims[1])
+        if node.base isa _SymVar
+            pdims = isempty(node.base.dims) ? get(b.param_dims, Symbol(node.base.name), ()) : node.base.dims
+            for (ax, ix) in enumerate(node.indices)
+                if ix isa Integer && ax <= length(pdims)
+                    # Literal integer indexing along axis `ax` requires `seq` dim in `.num`
+                    push!(b.seq_dims, pdims[ax])
+                end
+            end
         end
         return _SymIdx(_resolve_data_refs!(b, node.base), node.indices)
     elseif node isa _SymCall
@@ -1582,6 +1625,47 @@ function _emit_mv_normal!(
 )
     d = b.dim_sizes[dim_name]
 
+    # Scalar-std `MvNormal(μ, σ)` MUST enforce `σ > 0` directly (never square `σ` into `σ^2`,
+    # which would silently accept negative `σ`!). Emit plated univariate `normal(μ_i, σ)`.
+    if cov_spec[1] === :std_scalar
+        pvar = "i"
+        sigma_node = _resolve_data_refs!(b, cov_spec[2])
+        _require_positive_const(sigma_node, "MvNormal", "std σ")
+        mu_i = if mean_spec[1] === :zero
+            _SymLit(0.0)
+        elseif mean_spec[1] === :vec_node
+            mv = _resolve_data_refs!(b, mean_spec[2], (dim_name,))
+            _SymIdx(mv, (_SymPlateVar(pvar),))
+        elseif mean_spec[1] === :const_vec
+            vals = mean_spec[2]
+            if all(==(vals[1]), vals)
+                _SymLit(vals[1])
+            else
+                mname = something(_match_arg_name(b, vals), _fresh_data_name!(b, "mu_$(name)"))
+                mname = _register_data!(b, mname, "real[$(dim_name)]", vals)
+                _SymIdx(_SymVar(mname, (dim_name,)), (_SymPlateVar(pvar),))
+            end
+        elseif mean_spec[1] === :elem_nodes
+            _unify_plate_exprs!(b, mean_spec[2], pvar, dim_name)
+        else
+            _unsupported("mvnormal_mean", "unsupported MvNormal mean specification")
+        end
+
+        if kind === :assume
+            push!(b.param_names, name)
+            push!(b.body_lines, "    plate $(pvar) in $(dim_name) {")
+            push!(b.body_lines, "        $(name)[$(pvar)]: real ~ normal($(_render_expr(mu_i)), $(_render_expr(sigma_node)))")
+            push!(b.body_lines, "    }")
+        else
+            obs_vec = Float64[Float64(x) for x in obs_val]
+            dname = _register_data!(b, name, "real[$(dim_name)]", obs_vec)
+            push!(b.body_lines, "    plate $(pvar) in $(dim_name) {")
+            push!(b.body_lines, "        observe $(dname)[$(pvar)] ~ normal($(_render_expr(mu_i)), $(_render_expr(sigma_node)))")
+            push!(b.body_lines, "    }")
+        end
+        return
+    end
+
     # Build mean expression
     mu_node = if mean_spec[1] === :zero
         _SymCall(:zeros, (_SymVar(dim_name, ()),))
@@ -1609,8 +1693,10 @@ function _emit_mv_normal!(
             mu_i = _unify_plate_exprs!(b, nodes, pvar, dim_name)
             sigma_i = if cov_spec[1] === :diag_scalar
                 vnode = _resolve_data_refs!(b, cov_spec[2])
+                _require_positive_const(vnode, "MvNormal", "variance")
                 _SymUnary(:sqrt, vnode)
             else
+                all(>(0.0), cov_spec[2]) || _unsupported("invalid_dist_param", "MvNormal diagonal variances must be > 0")
                 stds = Float64[sqrt(x) for x in cov_spec[2]]
                 if all(==(stds[1]), stds)
                     _SymLit(stds[1])
@@ -1675,6 +1761,10 @@ function _emit_mv_normal!(
 end
 
 function _extract_concrete_mvnormal(dist::Distributions.AbstractMvNormal)
+    if dist isa Distributions.MvNormalCanon
+        _unsupported("mvnormal_canon", "`MvNormalCanon` is not supported; use `MvNormal(μ, Σ)`")
+    end
+    hasproperty(dist, :Σ) || _unsupported("unsupported_mvnormal", "unsupported AbstractMvNormal subtype `$(typeof(dist))`")
     d = length(dist)
     mu_raw = Distributions.mean(dist)
     mean_spec = if all(==(0.0), mu_raw)
@@ -1744,6 +1834,21 @@ function _emit_homogeneous_vector_dist!(
     end
 end
 
+function _require_obs_int(v, dist_family::String)::Int
+    if v isa Bool
+        return Int(v)
+    elseif v isa Integer
+        return Int(v)
+    elseif v isa AbstractFloat
+        if isfinite(v) && isinteger(v) && abs(v) < 9.0e15
+            return Int(v)
+        end
+        _unsupported("non_integer_discrete_obs", "discrete distribution `$(dist_family)` received non-integer observation $(v)")
+    else
+        _unsupported("invalid_discrete_obs", "discrete distribution `$(dist_family)` received unsupported observation type $(typeof(v))")
+    end
+end
+
 function _register_observed_vector!(
     b::_EmitBuilder,
     name::String,
@@ -1763,11 +1868,50 @@ function _register_observed_vector!(
         push!(b.warnings, "shifted 1-based Categorical observation `$(name)` to 0-based (0..$(ld.cat_k - 1))")
         return _register_data!(b, name, "int[$(dim_name)]", raw)
     elseif ld.is_discrete
-        raw = Int[v isa Bool ? Int(v) : Int(v) for v in obs_val]
+        raw = Int[_require_obs_int(v, ld.family) for v in obs_val]
         return _register_data!(b, name, "int[$(dim_name)]", raw)
     else
         raw = Float64[Float64(v) for v in obs_val]
         return _register_data!(b, name, "real[$(dim_name)]", raw)
+    end
+end
+
+function _register_observed_matrix!(
+    b::_EmitBuilder,
+    name::String,
+    d1::String,
+    d2::String,
+    obs_val,
+    ld::_LoweredDist,
+)::String
+    obs_val isa AbstractMatrix || _unsupported("obs_shape_mismatch", "2-D observation `$(name)` must be a matrix, got $(typeof(obs_val))")
+    r, c = size(obs_val)
+    (r == b.dim_sizes[d1] && c == b.dim_sizes[d2]) ||
+        _unsupported("obs_shape_mismatch", "2-D observation `$(name)` has size ($(r), $(c)), expected ($(b.dim_sizes[d1]), $(b.dim_sizes[d2]))")
+    if ld.is_categorical
+        raw = Matrix{Int}(undef, r, c)
+        for j in 1:c, i in 1:r
+            v = obs_val[i, j]
+            (v isa Integer && !(v isa Bool)) || _unsupported("categorical_obs_type", "Categorical observations must be integers in 1..$(ld.cat_k)")
+            iv = Int(v)
+            (1 <= iv <= ld.cat_k) || _unsupported("categorical_obs_bounds", "Categorical observation $(iv) out of support 1..$(ld.cat_k)")
+            raw[i, j] = iv - 1
+        end
+        push!(b.categorical_obs, name)
+        push!(b.warnings, "shifted 1-based Categorical observation `$(name)` to 0-based (0..$(ld.cat_k - 1))")
+        return _register_data!(b, name, "int[$(d1), $(d2)]", raw)
+    elseif ld.is_discrete
+        raw = Matrix{Int}(undef, r, c)
+        for j in 1:c, i in 1:r
+            raw[i, j] = _require_obs_int(obs_val[i, j], ld.family)
+        end
+        return _register_data!(b, name, "int[$(d1), $(d2)]", raw)
+    else
+        raw = Matrix{Float64}(undef, r, c)
+        for j in 1:c, i in 1:r
+            raw[i, j] = Float64(obs_val[i, j])
+        end
+        return _register_data!(b, name, "real[$(d1), $(d2)]", raw)
     end
 end
 
@@ -1785,7 +1929,7 @@ function _register_observed_scalar!(
         push!(b.warnings, "shifted 1-based Categorical observation `$(name)` to 0-based (0..$(ld.cat_k - 1))")
         return _register_data!(b, name, "int", iv - 1)
     elseif ld.is_discrete
-        return _register_data!(b, name, "int", obs_val isa Bool ? Int(obs_val) : Int(obs_val))
+        return _register_data!(b, name, "int", _require_obs_int(obs_val, ld.family))
     else
         return _register_data!(b, name, "real", Float64(obs_val))
     end
@@ -1884,17 +2028,27 @@ function _emit_whole_event!(b::_EmitBuilder, ev::_TraceEvent)
             d1, d2 = kind === :assume ? b.param_dims[ev.base_sym] : (_fresh_dim!(b, "R_$(name)", r), _fresh_dim!(b, "C_$(name)", c))
             ld = _lower_scalar_dist(dist.inner, kind === :observe)
             resolved_args = _SymNode[_resolve_data_refs!(b, a) for a in ld.args]
-            dist_str = _format_dist_call(ld.family, resolved_args, ld.trunc_lo, ld.trunc_hi)
+            r_lo = ld.trunc_lo === nothing ? nothing : _resolve_data_refs!(b, ld.trunc_lo)
+            r_hi = ld.trunc_hi === nothing ? nothing : _resolve_data_refs!(b, ld.trunc_hi)
+            dist_str = _format_dist_call(ld.family, resolved_args, r_lo, r_hi)
             if kind === :assume
+                sup = if r_lo !== nothing && r_hi !== nothing
+                    "interval($(_render_expr(r_lo)), $(_render_expr(r_hi)))"
+                elseif r_lo !== nothing
+                    "lower($(_render_expr(r_lo)))"
+                elseif r_hi !== nothing
+                    ld.family in _POSITIVE_FAMILIES ? "interval(0, $(_render_expr(r_hi)))" : "upper($(_render_expr(r_hi)))"
+                else
+                    ld.support
+                end
                 push!(b.param_names, name)
                 push!(b.body_lines, "    plate i in $(d1) {")
                 push!(b.body_lines, "        plate j in $(d2) {")
-                push!(b.body_lines, "            $(name)[i, j]: $(ld.support) ~ $(dist_str)")
+                push!(b.body_lines, "            $(name)[i, j]: $(sup) ~ $(dist_str)")
                 push!(b.body_lines, "        }")
                 push!(b.body_lines, "    }")
             else
-                obs_mat = Matrix{Float64}(ev.obs_value)
-                dname = _register_data!(b, name, "real[$(d1), $(d2)]", obs_mat)
+                dname = _register_observed_matrix!(b, name, d1, d2, ev.obs_value, ld)
                 push!(b.body_lines, "    plate i in $(d1) {")
                 push!(b.body_lines, "        plate j in $(d2) {")
                 push!(b.body_lines, "            observe $(dname)[i, j] ~ $(dist_str)")
@@ -1929,17 +2083,27 @@ function _emit_whole_event!(b::_EmitBuilder, ev::_TraceEvent)
             d1, d2 = kind === :assume ? b.param_dims[ev.base_sym] : (_fresh_dim!(b, "R_$(name)", r), _fresh_dim!(b, "C_$(name)", c))
             ld = _lower_scalar_dist(d0, kind === :observe)
             resolved_args = _SymNode[_resolve_data_refs!(b, a) for a in ld.args]
-            dist_str = _format_dist_call(ld.family, resolved_args, ld.trunc_lo, ld.trunc_hi)
+            r_lo = ld.trunc_lo === nothing ? nothing : _resolve_data_refs!(b, ld.trunc_lo)
+            r_hi = ld.trunc_hi === nothing ? nothing : _resolve_data_refs!(b, ld.trunc_hi)
+            dist_str = _format_dist_call(ld.family, resolved_args, r_lo, r_hi)
             if kind === :assume
+                sup = if r_lo !== nothing && r_hi !== nothing
+                    "interval($(_render_expr(r_lo)), $(_render_expr(r_hi)))"
+                elseif r_lo !== nothing
+                    "lower($(_render_expr(r_lo)))"
+                elseif r_hi !== nothing
+                    ld.family in _POSITIVE_FAMILIES ? "interval(0, $(_render_expr(r_hi)))" : "upper($(_render_expr(r_hi)))"
+                else
+                    ld.support
+                end
                 push!(b.param_names, name)
                 push!(b.body_lines, "    plate i in $(d1) {")
                 push!(b.body_lines, "        plate j in $(d2) {")
-                push!(b.body_lines, "            $(name)[i, j]: $(ld.support) ~ $(dist_str)")
+                push!(b.body_lines, "            $(name)[i, j]: $(sup) ~ $(dist_str)")
                 push!(b.body_lines, "        }")
                 push!(b.body_lines, "    }")
             else
-                obs_mat = Matrix{Float64}(ev.obs_value)
-                dname = _register_data!(b, name, "real[$(d1), $(d2)]", obs_mat)
+                dname = _register_observed_matrix!(b, name, d1, d2, ev.obs_value, ld)
                 push!(b.body_lines, "    plate i in $(d1) {")
                 push!(b.body_lines, "        plate j in $(d2) {")
                 push!(b.body_lines, "            observe $(dname)[i, j] ~ $(dist_str)")
@@ -2079,6 +2243,15 @@ function Numenomics.from_turing(
     validate::Bool = true,
 )::Numenomics.TuringLoweringResult
     _validate_model_context(model.context)
+
+    # Reject missing model arguments upfront (even when DynamicPPL would otherwise treat
+    # unconditioned `missing` / `[missing, missing]` as latent imputation via `tilde_assume!!`).
+    for k in keys(model.args)
+        v = getfield(model.args, k)
+        if v === missing || (v isa AbstractArray && any(ismissing, v))
+            _unsupported("missing_observation", "missing model argument `$(k)` / imputation is not supported")
+        end
+    end
 
     wrapped_args, raw_args = _wrap_model_args(model.args)
     st = _TraceState(raw_args)
