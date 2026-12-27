@@ -12,7 +12,6 @@
 //! memory through a writable NumPy array).
 
 use std::collections::BTreeMap;
-use std::f64::consts::PI;
 use std::ffi::c_void;
 use std::sync::Arc;
 use std::time::Instant;
@@ -36,15 +35,12 @@ use numenomics_engine::{
 };
 use numenomics_lower::{
     DEFAULT_POWER_SCALE_ALPHA, LooResult, NumFit, PosteriorSbcConfig, PredictData, PredictKind,
-    SampleConfig, SbcConfig, SbcMode, compute_loo, loo_compare, power_scale_sensitivity,
-    predict_with_kind, run_posterior_sbc, run_sbc, sample_posterior, stacking_weights,
+    SampleConfig, SbcConfig, SbcMode, audit_plan, compute_loo, loo_compare,
+    power_scale_sensitivity, predict_with_kind, replay_plan_certificates, run_posterior_sbc,
+    run_sbc, sample_posterior, stacking_weights,
 };
-use numenomics_model::{
-    Atom, BijectorKind, DecisionStatus, DimId, Dtype, ExprId, ExprKind, Literal, Model, Outcome,
-    Posterior, Size, Support, VarDecl, VarKind,
-};
-use numenomics_passes::{BoundData, CompileOptions, CompiledPlan, ReducedPosterior, compile_plan};
-use numenomics_ref::{DataEnv, ParamEnv, RefInterpreter};
+use numenomics_model::{DecisionStatus, DimId, Dtype, Model, Size, VarDecl, VarKind};
+use numenomics_passes::{BoundData, CompileOptions, ReducedPosterior, compile_plan};
 use numenomics_stan_import::import_stan as stan_import_to_num;
 use numenomics_syntax::{CompileError, ModuleRegistry, compile_source, format_source};
 use numpy::npyffi::{
@@ -593,8 +589,6 @@ fn run_stan_nuts<'py>(
 // PPL native bindings (`.num` check/fmt/explain/sample/audit, Stan import, `.numfit` predict)
 // ---------------------------------------------------------------------------
 
-const PPL_AUDIT_TOL: f64 = 1e-10;
-
 fn ppl_parse_bound_data(data_json: &str, model: &Model) -> Result<BoundData, String> {
     let val: Value =
         serde_json::from_str(data_json).map_err(|e| format!("invalid data JSON: {e}"))?;
@@ -747,215 +741,6 @@ fn ppl_compile_error_json(err: &CompileError) -> Value {
         }
     };
     json!({ "ok": false, "stage": stage, "diagnostics": diagnostics })
-}
-
-fn ppl_eval_const_bound(plan: &CompiledPlan, expr: ExprId) -> Result<f64, String> {
-    match plan.post_constrained.exprs.get(expr).map(|n| &n.kind) {
-        Some(ExprKind::Atom {
-            atom: Atom::Const(Literal::Real(v)),
-            ..
-        }) => Ok(*v),
-        #[allow(clippy::cast_precision_loss)]
-        Some(ExprKind::Atom {
-            atom: Atom::Const(Literal::Int(v)),
-            ..
-        }) => Ok(*v as f64),
-        other => Err(format!("non-constant support bound in audit: {other:?}")),
-    }
-}
-
-fn ppl_constrain_to_unconstrained(
-    plan: &CompiledPlan,
-    theta: &[f64],
-) -> Result<(Vec<f64>, f64), String> {
-    let mut u = theta.to_vec();
-    let mut total_log_jac = 0.0_f64;
-    for bt in &plan.bijectors {
-        let Some((idx, _)) = plan
-            .post_constrained
-            .state_vars
-            .iter()
-            .enumerate()
-            .find(|(_, v)| v.id == bt.var)
-        else {
-            continue;
-        };
-        let x = theta[idx];
-        match bt.bijector {
-            BijectorKind::Identity => {}
-            BijectorKind::LowerExp { lower } => {
-                let lo = ppl_eval_const_bound(plan, lower)?;
-                let q = (x - lo).ln();
-                if !q.is_finite() {
-                    return Err(format!("probe value {x} not above lower bound {lo}"));
-                }
-                u[idx] = q;
-                total_log_jac += q;
-            }
-            BijectorKind::UpperNegExp { upper } => {
-                let hi = ppl_eval_const_bound(plan, upper)?;
-                let q = (hi - x).ln();
-                if !q.is_finite() {
-                    return Err(format!("probe value {x} not below upper bound {hi}"));
-                }
-                u[idx] = q;
-                total_log_jac += q;
-            }
-            BijectorKind::IntervalLogit { lower, upper } => {
-                let lo = ppl_eval_const_bound(plan, lower)?;
-                let hi = ppl_eval_const_bound(plan, upper)?;
-                let width = hi - lo;
-                let s = (x - lo) / width;
-                if s <= 0.0 || s >= 1.0 {
-                    return Err(format!("probe value {x} not strictly inside ({lo}, {hi})"));
-                }
-                u[idx] = (s / (1.0 - s)).ln();
-                total_log_jac += width.ln() + s.ln() + (1.0 - s).ln();
-            }
-            ref other => {
-                return Err(format!("unsupported bijector {other:?} in audit"));
-            }
-        }
-    }
-    Ok((u, total_log_jac))
-}
-
-fn ppl_normal_logpdf(x: f64, mean: f64, sd: f64) -> f64 {
-    let z = (x - mean) / sd;
-    -0.5 * (2.0 * PI).ln() - sd.ln() - 0.5 * z * z
-}
-
-fn ppl_differential_audit(plan: &CompiledPlan, bound: &BoundData) -> Result<f64, String> {
-    let posterior = ReducedPosterior::bind(plan.clone(), bound)?;
-    let ref_data = DataEnv {
-        dim_sizes: bound.dim_sizes.clone(),
-        reals: bound.reals.clone(),
-        ints: bound.ints.clone(),
-    };
-    let interp = RefInterpreter::new(&plan.model);
-
-    let vars = &plan.post_constrained.state_vars;
-    let mut probes = [const { Vec::new() }; 3];
-    for (v_idx, var) in vars.iter().enumerate() {
-        for (p_idx, probe) in probes.iter_mut().enumerate() {
-            #[allow(clippy::cast_precision_loss)]
-            let offset = 0.35 * (p_idx as f64) + 0.17 * ((v_idx % 4) as f64);
-            let val = match var.ty.support {
-                Support::Real => {
-                    let base = match p_idx {
-                        0 => 0.25,
-                        1 => -0.65,
-                        _ => 1.15,
-                    };
-                    base + 0.1 * offset
-                }
-                Support::Lower(lo) => ppl_eval_const_bound(plan, lo)? + 0.65 + offset,
-                Support::Upper(hi) => ppl_eval_const_bound(plan, hi)? - 0.65 - offset,
-                Support::Interval(lo, hi) => {
-                    let lo_v = ppl_eval_const_bound(plan, lo)?;
-                    let hi_v = ppl_eval_const_bound(plan, hi)?;
-                    let frac = match p_idx {
-                        0 => 0.25,
-                        1 => 0.5,
-                        _ => 0.75,
-                    };
-                    lo_v + frac * (hi_v - lo_v)
-                }
-                ref other => {
-                    return Err(format!(
-                        "unsupported support {other:?} for audit probe on `{}`",
-                        var.name
-                    ));
-                }
-            };
-            probe.push(val);
-        }
-    }
-
-    let d = posterior.layout().total_dim;
-    let mut grad = vec![0.0_f64; d];
-    let mut evaluator = posterior.evaluator();
-    let mut max_disc = 0.0_f64;
-
-    for probe_theta in &probes {
-        let (q, total_log_jac) = if posterior.layout().unconstrained {
-            ppl_constrain_to_unconstrained(plan, probe_theta)?
-        } else {
-            (probe_theta.clone(), 0.0)
-        };
-        let logp_marg = match evaluator.value_grad(&q, &mut grad) {
-            Outcome::Finite(v) => v - total_log_jac,
-            Outcome::OutsideSupport => {
-                return Err("audit probe landed outside support".to_owned());
-            }
-            Outcome::Fault { kind, message, .. } => {
-                return Err(format!("reduced evaluator fault ({kind}): {message}"));
-            }
-        };
-
-        let mut block_moments = Vec::with_capacity(plan.eliminations.len());
-        for b_idx in 0..plan.eliminations.len() {
-            block_moments.push(posterior.conditional_moments(&q, b_idx)?);
-        }
-
-        for z_shift in [0.0_f64, 0.75_f64, -1.3_f64] {
-            let mut ref_params = ParamEnv::new();
-            for (var, &val) in vars.iter().zip(probe_theta) {
-                ref_params.reals.insert(var.name.clone(), vec![val]);
-            }
-            let mut logp_cond = 0.0_f64;
-            for (b_idx, elim) in plan.eliminations.iter().enumerate() {
-                let moments = &block_moments[b_idx];
-                let mut alpha = Vec::with_capacity(moments.len());
-                for (g, &(m, s)) in moments.iter().enumerate() {
-                    let sign = if g % 2 == 0 { 1.0 } else { -1.0 };
-                    #[allow(clippy::cast_precision_loss)]
-                    let wave = 0.35 * ((g % 5) as f64 - 2.0);
-                    let a = m + s * (z_shift * sign + wave);
-                    logp_cond += ppl_normal_logpdf(a, m, s);
-                    alpha.push(a);
-                }
-                ref_params.reals.insert(elim.eliminated_name.clone(), alpha);
-            }
-            let logp_ref = match interp.eval_log_density(&ref_data, &ref_params) {
-                Outcome::Finite(v) => v,
-                Outcome::OutsideSupport => {
-                    return Err("Reference Interpreter reported OutsideSupport at probe".to_owned());
-                }
-                Outcome::Fault { kind, message, .. } => {
-                    return Err(format!("Reference Interpreter fault ({kind}): {message}"));
-                }
-            };
-            let disc = (logp_ref - (logp_marg + logp_cond)).abs();
-            if !disc.is_finite() {
-                return Err("non-finite audit discrepancy".to_owned());
-            }
-            if disc > max_disc {
-                max_disc = disc;
-            }
-        }
-    }
-
-    Ok(max_disc)
-}
-
-fn ppl_verify_plan_certs(plan: &CompiledPlan) -> Result<Vec<Value>, String> {
-    let steps = plan
-        .replay_certificates()
-        .map_err(|e| format!("certificate verification failed: {e}"))?;
-    Ok(steps
-        .into_iter()
-        .map(|step| {
-            json!({
-                "pass": step.pass,
-                "rule_id": step.certificate.rule_id,
-                "theorem": step.certificate.theorem,
-                "digest": step.certificate.digest.to_hex(),
-                "eliminated": step.target,
-                "verified": true,
-            })
-        })
-        .collect())
 }
 
 /// Parse, lower, and Pass-0 check a `.num` source string, returning JSON.
@@ -1111,7 +896,7 @@ fn ppl_sample(
         let bound = ppl_parse_bound_data(data_json, &m).map_err(PyValueError::new_err)?;
         let plan = compile_plan(&m, CompileOptions::default())
             .map_err(|e| PyValueError::new_err(e.to_string()))?;
-        let certs = ppl_verify_plan_certs(&plan).map_err(PyRuntimeError::new_err)?;
+        let (certs, _) = replay_plan_certificates(&plan).map_err(PyRuntimeError::new_err)?;
         let explain_text = plan.explain(&bound.dim_sizes);
         let model_hash = plan.model_hash.to_hex();
         let dim_sizes = bound.dim_sizes.clone();
@@ -1263,19 +1048,8 @@ fn ppl_audit(
         let bound = ppl_parse_bound_data(data_json, &m).map_err(PyValueError::new_err)?;
         let plan = compile_plan(&m, CompileOptions::default())
             .map_err(|e| PyValueError::new_err(e.to_string()))?;
-        let certs = ppl_verify_plan_certs(&plan).map_err(PyRuntimeError::new_err)?;
-        let max_diff = ppl_differential_audit(&plan, &bound).map_err(PyRuntimeError::new_err)?;
-        let passed = max_diff < PPL_AUDIT_TOL;
-        let doc = json!({
-            "model": m.name,
-            "model_hash": plan.model_hash.to_hex(),
-            "passed": passed,
-            "max_diff": max_diff,
-            "tolerance": PPL_AUDIT_TOL,
-            "certificates_verified": certs.len(),
-            "certificates": certs,
-        });
-        serde_json::to_string(&doc).map_err(|e| PyRuntimeError::new_err(e.to_string()))
+        let report = audit_plan(&plan, &bound).map_err(PyRuntimeError::new_err)?;
+        serde_json::to_string(&report).map_err(|e| PyRuntimeError::new_err(e.to_string()))
     })
 }
 

@@ -114,6 +114,23 @@ const COMMANDS: &[CommandHelp] = &[
         options: &[DATA, JSON],
     },
     CommandHelp {
+        name: "loo-compare",
+        about: "Compare fitted models by PSIS-LOO ELPD and stacking weights",
+        synopsis: "<fit1.numfit> <fit2.numfit>... [--data <data.json>] [--names <a,b,...>] [--loos <loos.json>] [--json]",
+        options: &[
+            DATA,
+            (
+                "--names <a,b,...>",
+                "Comma-separated labels matching the positional inputs",
+            ),
+            (
+                "--loos <loos.json>",
+                "Compare precomputed named LOO results from one JSON object",
+            ),
+            JSON,
+        ],
+    },
+    CommandHelp {
         name: "priorsense",
         about: "Test how sensitive the posterior is to prior and likelihood",
         synopsis: "<fit.numfit> --data <data.json> [--alpha 1.05] [--json]",

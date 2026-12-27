@@ -237,8 +237,12 @@ fn sample_json_is_complete_and_the_table_says_what_it_hides() {
         .iter()
         .map(|s| s["name"].as_str().expect("name"))
         .collect();
-    // mu, tau, theta[30], theta_z[30], yrep[30].
-    assert_eq!(names.len(), 92, "{names:?}");
+    // mu, tau, theta[30], yrep[30] (Pass 5 internal `theta_z[30]` is hidden from public draws/summaries).
+    assert_eq!(names.len(), 62, "{names:?}");
+    assert!(
+        names.iter().all(|n| !n.starts_with("theta_z")),
+        "Pass 5 internal theta_z leaked into summaries: {names:?}"
+    );
     for expected in ["theta[29]", "yrep[0]", "yrep[29]"] {
         assert!(names.contains(&expected), "{expected}");
     }
@@ -248,12 +252,12 @@ fn sample_json_is_complete_and_the_table_says_what_it_hides() {
     let fit: Value =
         serde_json::from_str(&fs::read_to_string(case.dir.join("fit.numfit")).expect("fit"))
             .expect("fit JSON");
-    assert_eq!(fit["summaries"].as_array().map(Vec::len), Some(92));
+    assert_eq!(fit["summaries"].as_array().map(Vec::len), Some(62));
 
     let table = case
         .run(&format!("sample @model.num --data @data.json {flags}"))
         .expect("sample");
-    assert!(table.contains("... (52 more of 92 parameters"), "{table}");
+    assert!(table.contains("... (22 more of 62 parameters"), "{table}");
 
     for line in [
         "loo @fit.numfit --data @data.json",
@@ -281,6 +285,7 @@ fn version_and_help_need_no_arguments() {
         "sample",
         "predict",
         "loo",
+        "loo-compare",
         "priorsense",
         "sbc",
         "audit",

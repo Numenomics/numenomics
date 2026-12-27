@@ -36,6 +36,8 @@ export(sbc_num)
 S3method(as_stanfit, draws_array)
 S3method(as_stanfit, numenomics_fit)
 S3method(predict, numfit)
+S3method(print, numfit)
+S3method(summary, numfit)
 
 importFrom(jsonlite, fromJSON, write_json)
 importFrom(methods, new)

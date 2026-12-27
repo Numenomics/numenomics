@@ -5,8 +5,8 @@
 //! with the first; the checker verifies them with both.
 
 use numenomics_model::{
-    Atom, Bounds, CanonicalEncoder, Constrained, Density, DimId, DistModifier, Dtype, ExprId,
-    ExprKind, Factor, FactorKind, LinOp, Literal, MapOp, ReduceOp, Support, VarId,
+    Atom, CanonicalEncoder, Constrained, Density, DimId, Dtype, ExprId, ExprKind, Factor,
+    FactorKind, LinOp, Literal, MapOp, ReduceOp, Support, VarId,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -914,16 +914,22 @@ pub fn map_factor_exprs(factor: &Factor, f: &mut dyn FnMut(ExprId) -> ExprId) ->
             finite_vars: _,
             logits,
         } => *logits = f(*logits),
-        FactorKind::Potential { expr, scope: _ } => *expr = f(*expr),
-    }
-    match &mut out.modifier {
-        None => {}
-        Some(DistModifier::Trunc(Bounds { lo, hi }) | DistModifier::Cens(Bounds { lo, hi })) => {
-            for bound in [lo, hi].into_iter().flatten() {
-                *bound = f(*bound);
+        FactorKind::Potential {
+            expr,
+            scope: _,
+            role,
+        } => {
+            *expr = f(*expr);
+            if let numenomics_model::PotentialRole::Observed {
+                is_missing: Some(miss),
+            } = role
+            {
+                *miss = f(*miss);
             }
         }
-        Some(DistModifier::Mi { is_missing: e } | DistModifier::Weight(e)) => *e = f(*e),
+    }
+    if let Some(m) = &mut out.modifier {
+        m.map_exprs_mut(f);
     }
     out
 }

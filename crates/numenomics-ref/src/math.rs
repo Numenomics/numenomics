@@ -447,7 +447,7 @@ fn scalar_dist_ext_logp(family: DistFamily, x: f64, args: &[f64], site: SourceSp
                 return Outcome::OutsideSupport;
             }
             let lx = x.ln();
-            a.ln() + b.ln() + (a - 1.0) * lx + (b - 1.0) * (-(a * lx).exp()).ln_1p()
+            a.ln() + b.ln() + (a - 1.0) * lx + (b - 1.0) * log_diff_exp(0.0, a * lx)
         }
         DistFamily::Frechet => {
             let (alpha, sigma) = (args[0], args[1]);

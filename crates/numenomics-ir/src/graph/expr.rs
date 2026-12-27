@@ -32,6 +32,8 @@ pub enum UnOp {
     Sin,
     /// `cos x`.
     Cos,
+    /// `atan x`.
+    Atan,
     /// `ln(1+x)`.
     Ln1p,
     /// `e^x - 1`.
@@ -474,6 +476,7 @@ pub(crate) fn apply_un<T: Real>(op: UnOp, x: &T) -> T {
         UnOp::Recip => x.recip(),
         UnOp::Sin => x.sin(),
         UnOp::Cos => x.cos(),
+        UnOp::Atan => x.atan(),
         UnOp::Ln1p => x.ln_1p(),
         UnOp::Expm1 => x.exp_m1(),
         UnOp::Softplus => x.softplus(),
@@ -509,6 +512,7 @@ pub(crate) fn un_derivative(op: UnOp, va: f64, vi: f64) -> f64 {
         }
         UnOp::Sin => va.cos(),
         UnOp::Cos => -va.sin(),
+        UnOp::Atan => (1.0 + va * va).recip(),
         UnOp::Ln1p => (1.0 + va).recip(),
         UnOp::Expm1 => vi + 1.0,
         UnOp::Sigmoid => {
