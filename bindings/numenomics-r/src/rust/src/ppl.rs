@@ -283,7 +283,7 @@ fn ppl_differential_audit(
     let interp = RefInterpreter::new(&plan.model);
 
     let vars = &plan.post_constrained.state_vars;
-    let mut probes = vec![Vec::with_capacity(vars.len()); 3];
+    let mut probes = [const { Vec::new() }; 3];
     for (v_idx, var) in vars.iter().enumerate() {
         for (p_idx, probe) in probes.iter_mut().enumerate() {
             #[allow(clippy::cast_precision_loss)]
@@ -759,7 +759,7 @@ pub fn numenomics_ppl_import_stan(
 ) -> extendr_api::Result<String> {
     let imported = stan_import_to_num(
         stan_source,
-        nullable_str(model_name).unwrap_or("model"),
+        nullable_str(model_name).unwrap_or("stan_model"),
         nullable_str(module_name),
     )
     .map_err(|e| Error::Other(e.to_string()))?;

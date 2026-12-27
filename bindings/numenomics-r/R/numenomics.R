@@ -141,15 +141,13 @@ numenomics_sample_golden <- function(
     n_warmup = 200L,
     n_draws = 500L,
     seed = 0) {
-  raw <- .Call(
-    "wrap__r_sample_golden",
+  raw <- r_sample_golden(
     as.character(target)[1L],
     as.integer(dim)[1L],
     as.integer(n_chains)[1L],
     as.integer(n_warmup)[1L],
     as.integer(n_draws)[1L],
-    as.numeric(seed)[1L],
-    PACKAGE = "numenomics"
+    as.numeric(seed)[1L]
   )
   .numenomics_to_draws_result(raw)
 }
@@ -163,11 +161,12 @@ numenomics_sample_golden <- function(
 #' @param dim Integer parameter dimension (ignored for fixed-2D targets).
 #' @param n_chains Integer number of chains (default `4L`).
 #' @param draws_per_chain Integer post-warmup draws per chain (default `500L`).
-#' @param warmup_frac Numeric share of budget spent on warmup in `(0, 1)` (default `0.25`).
+#' @param warmup_frac Numeric share of budget spent on warmup in `(0, 1)` (default `0.30`).
 #' @param max_evals Numeric evaluation cap (`0` = Cascade uncapped default schedule).
 #' @param max_seconds Optional wall-clock cap in seconds (`NULL` for uncapped).
 #' @param seed Numeric/integer root seed (default `0`).
 #' @param parallel_chains Logical; run chains in parallel via Rayon (default `TRUE`).
+#' @param cores Integer number of threads for parallel chains (`0` = all available cores).
 #' @param include_lp Logical; include `lp__` log-density column (default `TRUE`).
 #' @param allow_abstain Logical; return object instead of erroring if Cascade abstains.
 #' @return A `numenomics_cascade_fit` object with `draws` (`posterior::draws_array`)
@@ -186,8 +185,7 @@ numenomics_sample_golden_cascade <- function(
     cores = 0L,
     include_lp = TRUE,
     allow_abstain = FALSE) {
-  raw <- .Call(
-    "wrap__r_sample_golden_cascade",
+  raw <- r_sample_golden_cascade(
     as.character(target)[1L],
     as.integer(dim)[1L],
     as.integer(n_chains)[1L],
@@ -198,8 +196,7 @@ numenomics_sample_golden_cascade <- function(
     as.numeric(seed)[1L],
     isTRUE(parallel_chains),
     as.integer(cores)[1L],
-    isTRUE(include_lp),
-    PACKAGE = "numenomics"
+    isTRUE(include_lp)
   )
   .numenomics_to_cascade_result(raw, seed = seed, allow_abstain = allow_abstain)
 }
@@ -226,15 +223,13 @@ numenomics_sample_stan <- function(
     n_warmup = 200L,
     n_draws = 500L,
     seed = 0) {
-  raw <- .Call(
-    "wrap__r_sample_stan",
+  raw <- r_sample_stan(
     as.character(lib_path)[1L],
     if (is.null(data_json)) NULL else as.character(data_json)[1L],
     as.integer(n_chains)[1L],
     as.integer(n_warmup)[1L],
     as.integer(n_draws)[1L],
-    as.numeric(seed)[1L],
-    PACKAGE = "numenomics"
+    as.numeric(seed)[1L]
   )
   .numenomics_to_draws_result(raw)
 }
@@ -252,12 +247,13 @@ numenomics_sample_stan <- function(
 #'   (serialized automatically via [numenomics_write_stan_json()]), or `NULL`.
 #' @param n_chains Integer number of chains (default `4L`).
 #' @param draws_per_chain Integer post-warmup draws per chain (default `1000L`).
-#' @param warmup_frac Numeric share of budget spent on warmup in `(0, 1)` (default `0.25`).
+#' @param warmup_frac Numeric share of budget spent on warmup in `(0, 1)` (default `0.30`).
 #' @param max_evals Numeric evaluation cap (`0` = Cascade uncapped default schedule).
 #' @param max_seconds Optional wall-clock cap in seconds (`NULL` for uncapped).
 #' @param seed Numeric/integer root seed (default `0`).
 #' @param parallel_chains Logical; run chains in parallel when `STAN_THREADS=true`
 #'   or worker pool is active (default `TRUE`).
+#' @param cores Integer number of threads for parallel chains (`0` = all available cores).
 #' @param include_tp Logical; include `transformed parameters` (default `TRUE`).
 #' @param include_gq Logical; include `generated quantities` (default `TRUE`).
 #' @param include_lp Logical; include `lp__` log-density column (default `TRUE`).
@@ -317,8 +313,7 @@ numenomics_sample_stan_cascade <- function(
     }
   }
 
-  raw <- .Call(
-    "wrap__r_sample_stan_cascade",
+  raw <- r_sample_stan_cascade(
     as.character(lib_path)[1L],
     data_arg,
     as.integer(n_chains)[1L],
@@ -334,8 +329,7 @@ numenomics_sample_stan_cascade <- function(
     isTRUE(include_lp),
     non_threaded_policy,
     stan_file_arg,
-    file.path(.stan_cache_dir(), "mir"),
-    PACKAGE = "numenomics"
+    file.path(.stan_cache_dir(), "mir")
   )
 
   .numenomics_to_cascade_result(
