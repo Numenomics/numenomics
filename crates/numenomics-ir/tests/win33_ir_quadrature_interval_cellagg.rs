@@ -251,14 +251,27 @@ fn interval_logsumexp_matches_special_and_encloses_edge_cases() {
         let pt_hi = special::log_sum_exp(&his);
         assert!(got.contains(pt_lo), "missed lo {pt_lo} in {got:?}");
         assert!(got.contains(pt_hi), "missed hi {pt_hi} in {got:?}");
-        // Verify exact bit parity with the reference two-Vec implementation.
-        let k = numenomics_ir::interval::TRANSCENDENTAL_ULPS * 2
-            + u32::try_from(xs.len()).unwrap_or(u32::MAX).min(4096);
-        let want_lo = next_down_n(pt_lo, k) - numenomics_ir::interval::SPECIAL_ABS_SLACK;
-        let want_hi = next_up_n(pt_hi, k) + numenomics_ir::interval::SPECIAL_ABS_SLACK;
-        assert_eq!(got.lo.to_bits(), want_lo.to_bits());
-        assert_eq!(got.hi.to_bits(), want_hi.to_bits());
+        if pt_lo.is_finite() && pt_hi.is_finite() {
+            let tol = 1e-12 * (1.0 + pt_lo.abs().max(pt_hi.abs()));
+            assert!(
+                got.lo >= pt_lo - tol && got.hi <= pt_hi + tol,
+                "enclosure unexpectedly loose: got={got:?}, exact=[{pt_lo}, {pt_hi}]"
+            );
+        }
     }
+
+    // Directed outward rounding must enclose many small terms that would vanish in
+    // round-to-nearest accumulation (Astra Wave 2B counterexample):
+    // 2 terms at m = -ln(2) + 1,000 terms at m - 37 => 60-digit exact ≈ 4.26884285968578e-14.
+    let m = -std::f64::consts::LN_2;
+    let mut many_small = vec![Interval::point(m), Interval::point(m)];
+    many_small.resize(1_002, Interval::point(m - 37.0));
+    let enc = Interval::logsumexp(&many_small);
+    let exact_60digit = 4.268_842_859_685_78e-14_f64;
+    assert!(
+        enc.contains(exact_60digit),
+        "Interval::logsumexp failed to enclose exact 60-digit sum {exact_60digit:e}: {enc:?}"
+    );
 }
 
 #[test]
