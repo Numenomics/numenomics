@@ -1214,3 +1214,269 @@ model distinct_nested[J, K](y: real[J, K]) {
         "off-diagonal entries must materially affect log-density"
     );
 }
+
+const HYGIENE_ISSUE_212_CASES: [(&str, &str); 8] = [
+    (
+        "submodel param k",
+        r"
+model at[S](x: real[S], k: index[S]) {
+    return x[k]
+}
+model caller[K](x: real[K], g: index[K][K], y: real[K]) {
+    b ~ normal(0, 1)
+    plate k in K {
+        v = at[K](x, g[k])
+        observe y[k] ~ normal(b + v, 1)
+    }
+}
+",
+    ),
+    (
+        "submodel param q",
+        r"
+model at[S](x: real[S], q: index[S]) {
+    return x[q]
+}
+model caller[K](x: real[K], g: index[K][K], y: real[K]) {
+    b ~ normal(0, 1)
+    plate k in K {
+        v = at[K](x, g[k])
+        observe y[k] ~ normal(b + v, 1)
+    }
+}
+",
+    ),
+    (
+        "fn param k",
+        r"
+fn at(x, k) {
+    return x[k]
+}
+model caller[K](x: real[K], g: index[K][K], y: real[K]) {
+    b ~ normal(0, 1)
+    plate k in K {
+        observe y[k] ~ normal(b + at(x, g[k]), 1)
+    }
+}
+",
+    ),
+    (
+        "fn param q",
+        r"
+fn at(x, q) {
+    return x[q]
+}
+model caller[K](x: real[K], g: index[K][K], y: real[K]) {
+    b ~ normal(0, 1)
+    plate k in K {
+        observe y[k] ~ normal(b + at(x, g[k]), 1)
+    }
+}
+",
+    ),
+    (
+        "fn local bind k",
+        r"
+fn at(x, idx) {
+    k = idx
+    return x[k]
+}
+model caller[K](x: real[K], g: index[K][K], y: real[K]) {
+    b ~ normal(0, 1)
+    plate k in K {
+        observe y[k] ~ normal(b + at(x, g[k]), 1)
+    }
+}
+",
+    ),
+    (
+        "dist param k",
+        r"
+dist norm_at(b, x, k) |y| {
+    mu = b + x[k]
+    return -0.5 * (y - mu) ^ 2 - 0.5 * log(2.0 * 3.141592653589793)
+}
+model caller[K](x: real[K], g: index[K][K], y: real[K]) {
+    b ~ normal(0, 1)
+    plate k in K {
+        observe y[k] ~ norm_at(b, x, g[k])
+    }
+}
+",
+    ),
+    (
+        "dist param q",
+        r"
+dist norm_at(b, x, q) |y| {
+    mu = b + x[q]
+    return -0.5 * (y - mu) ^ 2 - 0.5 * log(2.0 * 3.141592653589793)
+}
+model caller[K](x: real[K], g: index[K][K], y: real[K]) {
+    b ~ normal(0, 1)
+    plate k in K {
+        observe y[k] ~ norm_at(b, x, g[k])
+    }
+}
+",
+    ),
+    (
+        "dist value var k",
+        r"
+dist norm_val(mu) |k| {
+    return -0.5 * (k - mu) ^ 2 - 0.5 * log(2.0 * 3.141592653589793)
+}
+model caller[K](x: real[K], g: index[K][K], y: real[K]) {
+    b ~ normal(0, 1)
+    plate k in K {
+        observe y[k] ~ norm_val(b + x[g[k]])
+    }
+}
+",
+    ),
+];
+
+#[test]
+fn hygiene_issue_212_submodel_fn_dist_exact_log_density_parity() {
+    let data = DataEnv::new()
+        .with_dim("K", 2)
+        .with_reals("x", vec![10.0, 0.0])
+        .with_ints("g", vec![0, 0])
+        .with_reals("y", vec![0.0, 0.0]);
+    let params = ParamEnv::new().with_real("b", 0.0);
+
+    // Exact log-density with x[g[k]] = [10.0, 10.0] and b = 0:
+    // normal(0 | 0, 1) + 2 * normal(0 | 10, 1) = -102.75681559961402 (~ -102.757).
+    // If caller plate var `k` wrongly captures callee param `k`, x[k] = [10.0, 0.0]
+    // would silently shift log-density to -52.75681559961402 (~ -52.757).
+    let expected = normal_logpdf(0.0, 0.0, 1.0)
+        + normal_logpdf(0.0, 10.0, 1.0)
+        + normal_logpdf(0.0, 10.0, 1.0);
+    assert_close(
+        expected,
+        -102.756_815_599_614_02,
+        1e-12,
+        "expected -102.757",
+    );
+
+    for (label, src) in HYGIENE_ISSUE_212_CASES {
+        let model = check_roundtrip_and_compile(src, "caller");
+        let lp = RefInterpreter::new(&model)
+            .eval_log_density(&data, &params)
+            .as_finite()
+            .unwrap_or_else(|| panic!("{label}: expected finite log density"));
+        assert_close(lp, expected, 1e-12, label);
+    }
+}
+
+#[test]
+fn rejects_potential_with_leftover_axis_and_accepts_scalar_controls_issue_213() {
+    let reg = ModuleRegistry::new();
+
+    // 1. Exact issue #213 reproducer: `a: real[K, K]` indexed once leaves `[K]`.
+    let bad_2d = r"
+model bad_pot_2d[K](a: real[K, K]) {
+    b ~ normal(0, 1)
+    plate i in K {
+        potential(b) += a[i] * b
+    }
+}
+";
+    let err = compile_source(bad_2d, &reg, Some("bad_pot_2d"))
+        .expect_err("Pass 0 must reject Potential with leftover unplated axis [K]");
+    assert!(
+        matches!(
+            err,
+            CompileError::Check(ref errs)
+                if errs.iter().any(|e| e.kind == CheckErrorKind::PlateMismatch)
+        ),
+        "expected Check(PlateMismatch) for leftover Potential axis, got: {err:?}"
+    );
+
+    // 2. Unindexed vector inside same-dim plate: `a: real[K]`, `potential(b) += a * b`.
+    let bad_1d = r"
+model bad_pot_1d[K](a: real[K]) {
+    b ~ normal(0, 1)
+    plate i in K {
+        potential(b) += a * b
+    }
+}
+";
+    let err = compile_source(bad_1d, &reg, Some("bad_pot_1d"))
+        .expect_err("Pass 0 must reject unindexed vector Potential inside plate");
+    assert!(
+        matches!(
+            err,
+            CompileError::Check(ref errs)
+                if errs.iter().any(|e| e.kind == CheckErrorKind::PlateMismatch)
+        ),
+        "expected Check(PlateMismatch) for unindexed vector Potential, got: {err:?}"
+    );
+
+    // 3. Custom `dist` returning a vector inside a plate also lowers to Potential and must fail Pass 0.
+    let bad_dist = r"
+dist vec_pot(a) |y| {
+    return a * y
+}
+model bad_dist_pot[K](a: real[K, K], y: real[K]) {
+    plate i in K {
+        observe y[i] ~ vec_pot(a[i])
+    }
+}
+";
+    let err = compile_source(bad_dist, &reg, Some("bad_dist_pot"))
+        .expect_err("Pass 0 must reject custom dist returning vector inside plate");
+    assert!(
+        matches!(
+            err,
+            CompileError::Check(ref errs)
+                if errs.iter().any(|e| e.kind == CheckErrorKind::PlateMismatch)
+        ),
+        "expected Check(PlateMismatch) for vector custom dist, got: {err:?}"
+    );
+
+    // 4. Positive control A: explicit `sum(a[i] * b)` reduces leftover `[K]` to scalar.
+    let good_sum = r"
+model good_pot_sum[K](a: real[K, K]) {
+    b ~ normal(0, 1)
+    plate i in K {
+        potential(b) += sum(a[i] * b)
+    }
+}
+";
+    let m_sum = check_roundtrip_and_compile(good_sum, "good_pot_sum");
+    let lp_sum = RefInterpreter::new(&m_sum)
+        .eval_log_density(
+            &DataEnv::new()
+                .with_dim("K", 2)
+                .with_reals("a", vec![1.0, 2.0, 3.0, 4.0]),
+            &ParamEnv::new().with_real("b", 0.5),
+        )
+        .as_finite()
+        .expect("finite good_pot_sum");
+    let expected = normal_logpdf(0.5, 0.0, 1.0) + (1.0 + 2.0 + 3.0 + 4.0) * 0.5;
+    assert_close(lp_sum, expected, 1e-12, "good_pot_sum");
+
+    // 5. Positive control B: distinct nested plates `[J, K]` fully index `a[i, j] * b`.
+    let good_nested = r"
+model good_pot_nested[J, K](a: real[J, K]) {
+    b ~ normal(0, 1)
+    plate i in J {
+        plate j in K {
+            potential(b) += a[i, j] * b
+        }
+    }
+}
+";
+    let m_nested = check_roundtrip_and_compile(good_nested, "good_pot_nested");
+    let lp_nested = RefInterpreter::new(&m_nested)
+        .eval_log_density(
+            &DataEnv::new()
+                .with_dim("J", 2)
+                .with_dim("K", 2)
+                .with_reals("a", vec![1.0, 2.0, 3.0, 4.0]),
+            &ParamEnv::new().with_real("b", 0.5),
+        )
+        .as_finite()
+        .expect("finite good_pot_nested");
+    assert_close(lp_nested, expected, 1e-12, "good_pot_nested");
+}

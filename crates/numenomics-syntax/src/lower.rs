@@ -91,17 +91,19 @@ pub fn lower_file(
 enum Binding {
     Var(VarId),
     Expr(ExprId),
+    PlateIndex(DimId),
 }
 
 #[derive(Debug, Clone)]
 struct Scope {
     prefix: String,
     dims: BTreeMap<String, DimId>,
+    /// Unified lexical bindings (variables, inline expressions, and active plate/scan
+    /// indices) so inner bindings always shadow outer ones and fresh callee scopes
+    /// never inherit caller plate variable names.
     vars: BTreeMap<String, Binding>,
     /// Data variables annotated with `| mi(mask_var)` mapped to their boolean mask `VarId`.
     missing_masks: BTreeMap<VarId, VarId>,
-    /// Active plate loop variables: `loop_var_name -> DimId`
-    plate_vars: BTreeMap<String, DimId>,
     /// Ordered stack of enclosing plate `DimId`s
     active_plates: Vec<DimId>,
 }
@@ -113,7 +115,6 @@ impl Scope {
             dims: BTreeMap::new(),
             vars: BTreeMap::new(),
             missing_masks: BTreeMap::new(),
-            plate_vars: BTreeMap::new(),
             active_plates: Vec::new(),
         }
     }
@@ -385,26 +386,24 @@ impl<'a> Lowerer<'a> {
                 ),
             });
         }
-        let prev_plate_var = scope.plate_vars.insert(var.to_owned(), dim_id);
         let prev_vars: BTreeMap<String, Binding> = scope.vars.clone();
+        scope
+            .vars
+            .insert(var.to_owned(), Binding::PlateIndex(dim_id));
         scope.active_plates.push(dim_id);
         let sub_ret = self.lower_stmts(body, scope)?;
         scope.active_plates.pop();
         // Keep `Var` declarations (e.g., plated `alpha[g] ~ ...`) visible outside the
         // plate for downstream `observe`/`emit`, while scoping plate-local `Expr`
-        // aliases to the plate body so their `PlateIndex` never escapes.
+        // aliases and `PlateIndex` bindings to the plate body so their `PlateIndex`
+        // never escapes.
         scope
             .vars
-            .retain(|k, v| !matches!(v, Binding::Expr(_)) || prev_vars.contains_key(k));
+            .retain(|k, v| matches!(v, Binding::Var(_)) || prev_vars.contains_key(k));
         for (k, v) in prev_vars {
-            if matches!(scope.vars.get(&k), Some(Binding::Expr(_))) {
+            if !matches!(scope.vars.get(&k), Some(Binding::Var(_))) {
                 scope.vars.insert(k, v);
             }
-        }
-        if let Some(old) = prev_plate_var {
-            scope.plate_vars.insert(var.to_owned(), old);
-        } else {
-            scope.plate_vars.remove(var);
         }
         if let Some(ref ret) = sub_ret
             && self.expr_has_free_plate_index(ret.id, dim_id)
@@ -543,7 +542,7 @@ impl<'a> Lowerer<'a> {
         let mut indexed_dims = Vec::with_capacity(target.indices.len());
         for idx_expr in &target.indices {
             if let AstExprKind::Ident(idx_name) = &idx_expr.kind
-                && let Some(&dim_id) = scope.plate_vars.get(idx_name)
+                && let Some(&Binding::PlateIndex(dim_id)) = scope.vars.get(idx_name)
             {
                 indexed_dims.push(dim_id);
                 continue;
@@ -984,10 +983,12 @@ impl<'a> Lowerer<'a> {
         }
 
         let mut sub_scope = Scope::new(format!("{}{binding_name}.", caller_scope.prefix));
+        // Preserve active plate DimIds for factor plate inheritance and duplicate-DimId
+        // rejection, while keeping lexical `vars` empty so caller plate index names never
+        // capture submodel parameters or local bindings.
         sub_scope
             .active_plates
             .clone_from(&caller_scope.active_plates);
-        sub_scope.plate_vars.clone_from(&caller_scope.plate_vars);
 
         for (dim_param, caller_dim_name) in sub_def.dims.iter().zip(dim_args) {
             let dim_id = *caller_scope
@@ -1152,46 +1153,42 @@ impl<'a> Lowerer<'a> {
                 None,
                 expr.span,
             )),
-            AstExprKind::Ident(name) => {
-                if let Some(&dim_id) = scope.plate_vars.get(name) {
-                    return Ok(self.push_expr(
+            AstExprKind::Ident(name) => match scope.vars.get(name) {
+                Some(&Binding::PlateIndex(dim_id)) => Ok(self.push_expr(
+                    ExprKind::Atom {
+                        atom: Atom::PlateIndex(dim_id),
+                        dims: Vec::new(),
+                    },
+                    Ty {
+                        dtype: Dtype::Index(dim_id),
+                        dims: Vec::new(),
+                        support: Support::Real,
+                        stage: Stage::Static,
+                    },
+                    None,
+                    expr.span,
+                )),
+                Some(Binding::Var(vid)) => {
+                    let ty = self
+                        .model
+                        .var(*vid)
+                        .map_or_else(|| Ty::scalar_real(Stage::Static), |v| v.ty.clone());
+                    Ok(self.push_expr(
                         ExprKind::Atom {
-                            atom: Atom::PlateIndex(dim_id),
+                            atom: Atom::Ref(*vid),
                             dims: Vec::new(),
                         },
-                        Ty {
-                            dtype: Dtype::Index(dim_id),
-                            dims: Vec::new(),
-                            support: Support::Real,
-                            stage: Stage::Static,
-                        },
+                        ty,
                         None,
                         expr.span,
-                    ));
+                    ))
                 }
-                match scope.vars.get(name) {
-                    Some(Binding::Var(vid)) => {
-                        let ty = self
-                            .model
-                            .var(*vid)
-                            .map_or_else(|| Ty::scalar_real(Stage::Static), |v| v.ty.clone());
-                        Ok(self.push_expr(
-                            ExprKind::Atom {
-                                atom: Atom::Ref(*vid),
-                                dims: Vec::new(),
-                            },
-                            ty,
-                            None,
-                            expr.span,
-                        ))
-                    }
-                    Some(Binding::Expr(eid)) => Ok(self.expr_info[eid.0 as usize].clone()),
-                    None => Err(LowerError {
-                        span: expr.span,
-                        message: format!("unknown identifier `{name}`"),
-                    }),
-                }
-            }
+                Some(Binding::Expr(eid)) => Ok(self.expr_info[eid.0 as usize].clone()),
+                None => Err(LowerError {
+                    span: expr.span,
+                    message: format!("unknown identifier `{name}`"),
+                }),
+            },
             AstExprKind::Path(segs) => {
                 let joined = segs.join(".");
                 if let Some(v) = self.model.var_by_name(&joined) {
@@ -1283,7 +1280,9 @@ impl<'a> Lowerer<'a> {
                     expr.span,
                 );
                 let mut scan_scope = scope.clone();
-                scan_scope.plate_vars.insert(var.clone(), dim_id);
+                scan_scope
+                    .vars
+                    .insert(var.clone(), Binding::PlateIndex(dim_id));
                 scan_scope.active_plates.push(dim_id);
                 scan_scope
                     .vars
@@ -2133,10 +2132,11 @@ impl<'a> Lowerer<'a> {
         }
         let mut fn_scope = Scope::new(format!("{}fn_{}.", caller_scope.prefix, fn_def.name));
         fn_scope.dims.clone_from(&caller_scope.dims);
+        // Preserve active plate DimIds for duplicate-DimId detection while keeping
+        // lexical `vars` empty so caller plate index names never capture `fn` params.
         fn_scope
             .active_plates
             .clone_from(&caller_scope.active_plates);
-        fn_scope.plate_vars.clone_from(&caller_scope.plate_vars);
 
         for (param, arg_expr) in fn_def.params.iter().zip(args) {
             let lowered_arg = self.lower_expr(arg_expr, caller_scope)?;
@@ -2189,8 +2189,9 @@ impl<'a> Lowerer<'a> {
         }
         let mut dist_scope = Scope::new(format!("{}dist_{}.", caller_scope.prefix, dist_def.name));
         dist_scope.dims.clone_from(&caller_scope.dims);
+        // Preserve active plate DimIds for duplicate-DimId detection while keeping
+        // lexical `vars` empty so caller plate index names never capture `dist` params.
         dist_scope.active_plates.clone_from(&plates);
-        dist_scope.plate_vars.clone_from(&caller_scope.plate_vars);
         dist_scope
             .vars
             .insert(dist_def.value_var.clone(), Binding::Expr(value_expr.id));

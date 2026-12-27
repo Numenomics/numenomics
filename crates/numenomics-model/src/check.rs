@@ -566,13 +566,13 @@ impl<'a> Checker<'a> {
                         "Potential factor cannot depend on Draw-stage expressions",
                     );
                 }
-                if !dims_subset(&ty.dims, &factor.plates) {
+                if !ty.dims.is_empty() {
                     self.err(
                         CheckErrorKind::PlateMismatch,
                         factor.span,
                         format!(
-                            "Potential expr dims {:?} exceed enclosing plates {:?}",
-                            ty.dims, factor.plates
+                            "Potential expr must be scalar within enclosing plates {:?}, got leftover dims {:?} (index all remaining dimensions or reduce with `sum(...)`)",
+                            factor.plates, ty.dims
                         ),
                     );
                 }
@@ -3000,6 +3000,134 @@ mod tests {
         assert!(
             check_model(&good).is_ok(),
             "Pass 0 must accept distinct nested plate dims [J, K]"
+        );
+    }
+
+    fn build_plated_potential_model(reduce_leftover: bool, index_a: bool) -> Model {
+        let span = SourceSpan::SYNTHETIC;
+        let mut model = Model::new("plated_potential", None, span);
+        let dim_k = model.add_dim("K", Size::Static(2), DimKind::Set, span);
+        let a_dims = if index_a {
+            vec![dim_k, dim_k]
+        } else {
+            vec![dim_k]
+        };
+        let var_a = model.add_var(
+            "a",
+            VarKind::Data,
+            Ty {
+                dtype: Dtype::Real,
+                dims: a_dims,
+                support: Support::Real,
+                stage: Stage::Data,
+            },
+            None,
+            span,
+        );
+        let var_b = model.add_var(
+            "b",
+            VarKind::Param,
+            Ty::scalar_real(Stage::Param),
+            None,
+            span,
+        );
+        let a_ref = model.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Ref(var_a),
+                dims: Vec::new(),
+            },
+            span,
+        );
+        let b_ref = model.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Ref(var_b),
+                dims: Vec::new(),
+            },
+            span,
+        );
+        let lhs = if index_a {
+            let i_idx = model.exprs.push(
+                ExprKind::Atom {
+                    atom: Atom::PlateIndex(dim_k),
+                    dims: Vec::new(),
+                },
+                span,
+            );
+            model.exprs.push(
+                ExprKind::Gather {
+                    source: a_ref,
+                    dim: dim_k,
+                    axis: 0,
+                    index: i_idx,
+                },
+                span,
+            )
+        } else {
+            a_ref
+        };
+        let prod = model.exprs.push(
+            ExprKind::Map {
+                op: MapOp::Mul,
+                args: vec![lhs, b_ref],
+            },
+            span,
+        );
+        let pot_expr = if reduce_leftover {
+            model.exprs.push(
+                ExprKind::Reduce {
+                    op: crate::expr::ReduceOp::Sum,
+                    arg: prod,
+                    dims: vec![dim_k],
+                },
+                span,
+            )
+        } else {
+            prod
+        };
+        model.add_factor(
+            vec![dim_k],
+            FactorKind::Potential {
+                expr: pot_expr,
+                scope: vec![var_b],
+            },
+            span,
+        );
+        model
+    }
+
+    #[test]
+    fn rejects_potential_with_leftover_unplated_axis_issue_213() {
+        // 1. `a: real[K, K]`, `plate i in K { potential(b) += a[i] * b }` leaves 1D `[K]`.
+        let bad_2d = build_plated_potential_model(false, true);
+        let errs_2d = check_model(&bad_2d)
+            .expect_err("Pass 0 must reject Potential with leftover unplated axis [K]");
+        assert!(
+            errs_2d.iter().any(|e| {
+                e.kind == CheckErrorKind::PlateMismatch
+                    && e.message.contains("Potential expr must be scalar")
+            }),
+            "expected PlateMismatch for leftover Potential axis, got: {errs_2d:?}"
+        );
+
+        // 2. `a: real[K]`, `plate i in K { potential(b) += a * b }` leaves unindexed `[K]`.
+        let bad_1d = build_plated_potential_model(false, false);
+        let errs_1d = check_model(&bad_1d)
+            .expect_err("Pass 0 must reject unindexed vector Potential inside plate");
+        assert!(
+            errs_1d.iter().any(|e| {
+                e.kind == CheckErrorKind::PlateMismatch
+                    && e.message.contains("Potential expr must be scalar")
+            }),
+            "expected PlateMismatch for unindexed vector Potential, got: {errs_1d:?}"
+        );
+    }
+
+    #[test]
+    fn accepts_scalar_potential_inside_plate_after_reduction() {
+        let good = build_plated_potential_model(true, true);
+        assert!(
+            check_model(&good).is_ok(),
+            "Pass 0 must accept scalar Potential after `sum(a[i] * b)`"
         );
     }
 }

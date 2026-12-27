@@ -1493,3 +1493,242 @@ model m4[seq T](x: real[T], y: real[T]) {
         "scan_all passed as submodel argument",
     );
 }
+
+const HYGIENE_ISSUE_212_PARITY_CASES: [(&str, &str); 7] = [
+    (
+        "submodel param k",
+        r"
+model at[S](x: real[S], k: index[S]) {
+    return x[k]
+}
+model caller[K](x: real[K], g: index[K][K], y: real[K]) {
+    b ~ normal(0, 1)
+    plate k in K {
+        v = at[K](x, g[k])
+        observe y[k] ~ normal(b + v, 1)
+    }
+}
+",
+    ),
+    (
+        "submodel param q",
+        r"
+model at[S](x: real[S], q: index[S]) {
+    return x[q]
+}
+model caller[K](x: real[K], g: index[K][K], y: real[K]) {
+    b ~ normal(0, 1)
+    plate k in K {
+        v = at[K](x, g[k])
+        observe y[k] ~ normal(b + v, 1)
+    }
+}
+",
+    ),
+    (
+        "fn param k",
+        r"
+fn at(x, k) {
+    return x[k]
+}
+model caller[K](x: real[K], g: index[K][K], y: real[K]) {
+    b ~ normal(0, 1)
+    plate k in K {
+        observe y[k] ~ normal(b + at(x, g[k]), 1)
+    }
+}
+",
+    ),
+    (
+        "fn param q",
+        r"
+fn at(x, q) {
+    return x[q]
+}
+model caller[K](x: real[K], g: index[K][K], y: real[K]) {
+    b ~ normal(0, 1)
+    plate k in K {
+        observe y[k] ~ normal(b + at(x, g[k]), 1)
+    }
+}
+",
+    ),
+    (
+        "dist param k",
+        r"
+dist norm_at(b, x, k) |y| {
+    mu = b + x[k]
+    return -0.5 * (y - mu) ^ 2 - 0.5 * log(2.0 * 3.141592653589793)
+}
+model caller[K](x: real[K], g: index[K][K], y: real[K]) {
+    b ~ normal(0, 1)
+    plate k in K {
+        observe y[k] ~ norm_at(b, x, g[k])
+    }
+}
+",
+    ),
+    (
+        "dist param q",
+        r"
+dist norm_at(b, x, q) |y| {
+    mu = b + x[q]
+    return -0.5 * (y - mu) ^ 2 - 0.5 * log(2.0 * 3.141592653589793)
+}
+model caller[K](x: real[K], g: index[K][K], y: real[K]) {
+    b ~ normal(0, 1)
+    plate k in K {
+        observe y[k] ~ norm_at(b, x, g[k])
+    }
+}
+",
+    ),
+    (
+        "dist value var k",
+        r"
+dist norm_val(mu) |k| {
+    return -0.5 * (k - mu) ^ 2 - 0.5 * log(2.0 * 3.141592653589793)
+}
+model caller[K](x: real[K], g: index[K][K], y: real[K]) {
+    b ~ normal(0, 1)
+    plate k in K {
+        observe y[k] ~ norm_val(b + x[g[k]])
+    }
+}
+",
+    ),
+];
+
+#[test]
+fn issue_212_hygiene_submodel_fn_dist_parity_ref_and_compiled_density() {
+    let reg = ModuleRegistry::new();
+    let data = BoundData::new()
+        .with_dim("K", 2)
+        .with_reals("x", vec![10.0, 0.0])
+        .with_indices("g", &[0, 0])
+        .with_reals("y", vec![0.0, 0.0]);
+    let ref_data = DataEnv::new()
+        .with_dim("K", 2)
+        .with_reals("x", vec![10.0, 0.0])
+        .with_ints("g", vec![0, 0])
+        .with_reals("y", vec![0.0, 0.0]);
+    let q = [0.0_f64];
+    let ref_params = ParamEnv::new().with_real("b", 0.0);
+
+    // Exact log-density for b=0, x=[10, 0], g=[0, 0], y=[0, 0]:
+    // normal(0 | 0, 1) + 2 * normal(0 | 10, 1) = -102.75681559961402 (~ -102.757).
+    let expected_lp = -1.5 * (2.0 * std::f64::consts::PI).ln() - 100.0;
+    assert!((expected_lp - (-102.756_815_599_614_02)).abs() < 1e-12);
+
+    for (label, src) in HYGIENE_ISSUE_212_PARITY_CASES {
+        let model = compile_source(src, &reg, Some("caller"))
+            .unwrap_or_else(|e| panic!("{label}: compile: {e}"));
+        let plan = compile_black_box(&model).unwrap_or_else(|e| panic!("{label}: black_box: {e}"));
+        let post =
+            ReducedPosterior::bind(plan, &data).unwrap_or_else(|e| panic!("{label}: bind: {e}"));
+
+        let mut g = vec![0.0; 1];
+        let Outcome::Finite(compiled_lp) = post.evaluator().value_grad(&q, &mut g) else {
+            panic!("{label}: CompiledDensity eval failed");
+        };
+        let Outcome::Finite(ref_lp) =
+            RefInterpreter::new(&model).eval_log_density(&ref_data, &ref_params)
+        else {
+            panic!("{label}: RefInterpreter eval failed");
+        };
+        assert!(
+            (compiled_lp - expected_lp).abs() < 1e-11,
+            "{label}: CompiledDensity={compiled_lp:.12} vs expected={expected_lp:.12}"
+        );
+        assert!(
+            (ref_lp - expected_lp).abs() < 1e-11,
+            "{label}: RefInterpreter={ref_lp:.12} vs expected={expected_lp:.12}"
+        );
+        assert!(
+            (compiled_lp - ref_lp).abs() < 1e-12,
+            "{label}: CompiledDensity={compiled_lp:.12} vs RefInterpreter={ref_lp:.12}"
+        );
+        let fd = fd_grad(&post, &q, 1e-6);
+        assert!(
+            (g[0] - fd[0]).abs() < 1e-5 * (1.0 + g[0].abs()),
+            "{label}: analytic grad={} vs fd={}",
+            g[0],
+            fd[0]
+        );
+    }
+}
+
+#[test]
+fn issue_213_potential_leftover_axis_rejected_and_scalar_controls_match_ref_and_compiled() {
+    let reg = ModuleRegistry::new();
+
+    // Reject leftover axis inside plate in Pass 0 before either evaluator can diverge.
+    let bad_src = r"
+model bad_pot[K](a: real[K, K]) {
+    b ~ normal(0, 1)
+    plate i in K {
+        potential(b) += a[i] * b
+    }
+}
+";
+    let err = compile_source(bad_src, &reg, Some("bad_pot"))
+        .expect_err("must reject plated Potential with leftover axis [K] in Pass 0");
+    assert!(
+        matches!(
+            err,
+            numenomics_syntax::CompileError::Check(ref errs)
+                if errs
+                    .iter()
+                    .any(|e| e.kind == numenomics_model::CheckErrorKind::PlateMismatch)
+        ),
+        "expected PlateMismatch for leftover Potential axis, got: {err:?}"
+    );
+
+    // Positive control 1: `sum(a[i] * b)` reduces leftover `[K]` to scalar.
+    let good_sum = r"
+model good_pot_sum[K](a: real[K, K]) {
+    b ~ normal(0, 1)
+    plate i in K {
+        potential(b) += sum(a[i] * b)
+    }
+}
+";
+    let a = vec![1.0, 2.0, 3.0, 4.0];
+    let b = 0.75_f64;
+    assert_scan_plate_parity(
+        good_sum,
+        "good_pot_sum",
+        &BoundData::new().with_dim("K", 2).with_reals("a", a.clone()),
+        &DataEnv::new().with_dim("K", 2).with_reals("a", a.clone()),
+        &[b],
+        &ParamEnv::new().with_real("b", b),
+        "scalar potential via sum(a[i] * b)",
+    );
+
+    // Positive control 2: distinct nested plates `[J, K]` index both axes to scalar.
+    let good_nested = r"
+model good_pot_nested[J, K](a: real[J, K]) {
+    b ~ normal(0, 1)
+    plate i in J {
+        plate j in K {
+            potential(b) += a[i, j] * b
+        }
+    }
+}
+";
+    assert_scan_plate_parity(
+        good_nested,
+        "good_pot_nested",
+        &BoundData::new()
+            .with_dim("J", 2)
+            .with_dim("K", 2)
+            .with_reals("a", a.clone()),
+        &DataEnv::new()
+            .with_dim("J", 2)
+            .with_dim("K", 2)
+            .with_reals("a", a),
+        &[b],
+        &ParamEnv::new().with_real("b", b),
+        "scalar potential via nested distinct plates [J, K]",
+    );
+}
