@@ -1876,6 +1876,61 @@ model {
          model { a ~ std_normal(); target += log_mix(0.5, normal_lpdf(y | a, 1), 0); }",
     );
     assert!(c.contains("inside an expression"), "got `{c}`");
+
+    // 4. Fixed/data outcome support boundaries inside `log_mix` (Astra P1):
+    // - `lognormal_lpdf(0 | a, 1)` returns `LOG_ZERO` in Stan while `.num` faults on `log(0)` -> refuse!
+    let (c, ..) = refused(
+        "parameters { real a; }
+         model { a ~ std_normal(); target += log_mix(0.5, lognormal_lpdf(0 | a, 1), normal_lpdf(0 | a, 1)); }",
+    );
+    assert!(c.contains("lognormal_lpdf"), "got `{c}`");
+    // - Data `<lower=0>` can equal 0 -> `lognormal_lpdf` must refuse it inside an expression!
+    let (c, ..) = refused(
+        "data { real<lower=0> y; } parameters { real a; }
+         model { a ~ std_normal(); target += log_mix(0.5, lognormal_lpdf(y | a, 1), normal_lpdf(y | a, 1)); }",
+    );
+    assert!(c.contains("lognormal_lpdf"), "got `{c}`");
+    // - Negative fixed outcome in `exponential_lpdf(-1 | a)` returns `LOG_ZERO` in Stan -> refuse!
+    let (c, ..) = refused(
+        "parameters { real<lower=0> a; }
+         model { a ~ exponential(1); target += log_mix(0.5, exponential_lpdf(-1 | a), normal_lpdf(0 | a, 1)); }",
+    );
+    assert!(c.contains("exponential_lpdf"), "got `{c}`");
+    // - Unbounded fixed data in `exponential_lpdf(y | a)` -> refuse!
+    let (c, ..) = refused(
+        "data { real y; } parameters { real<lower=0> a; }
+         model { a ~ exponential(1); target += log_mix(0.5, exponential_lpdf(y | a), normal_lpdf(0 | a, 1)); }",
+    );
+    assert!(c.contains("exponential_lpdf"), "got `{c}`");
+
+    // - Positive fixed outcomes `1.5` (and `0` for `exponential_lpdf`) MUST import and match Stan exactly!
+    let fixed_pos = r"
+parameters {
+  real a;
+  real<lower=0> s;
+}
+model {
+  a ~ std_normal();
+  s ~ exponential(1);
+  target += log_mix(0.5, lognormal_lpdf(1.5 | a, 1), normal_lpdf(1.5 | a, 1));
+  target += log_mix(0.5, exponential_lpdf(1.5 | s), exponential_lpdf(0 | s));
+}
+";
+    let imp_fixed = import(fixed_pos);
+    let pts_fixed = [(0.3_f64, 1.2_f64), (-0.7, 0.5)].map(|(a, s)| {
+        let ln15 = 1.5_f64.ln();
+        let logn15 = -0.5 * (2.0 * std::f64::consts::PI).ln() - ln15 - 0.5 * (ln15 - a).powi(2);
+        let lp = std_normal(a) - s
+            + log_mix_f(0.5, logn15, normal_lpdf(1.5, a, 1.0))
+            + log_mix_f(0.5, s.ln() - 1.5 * s, s.ln());
+        (
+            ParamEnv::new()
+                .with_reals("a", vec![a])
+                .with_reals("s", vec![s]),
+            lp,
+        )
+    });
+    assert_same_density(&imp_fixed, &DataEnv::new(), &pts_fixed);
 }
 
 #[test]

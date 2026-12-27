@@ -163,7 +163,7 @@ The right-hand side splits at `+` and `-` when a term is a density call.
 | `d_lccdf(y \| ...)` / `d_lcdf(y \| ...)` | `observe y ~ d(...) \| cens(y, _)` / `cens(_, y)` |
 | free of parameters | dropped as a constant, with a warning |
 | any other expression | `potential(vars) += expr`, plated if it is a vector |
-| scalar normalized `d_lpdf(y \| ...)` inside an expression | exact closed-form `.num` expression for `normal`, `std_normal`, `cauchy`, `double_exponential`, `exponential`, `lognormal` when all arguments are scalar and domain bounds are proven by `range.rs` (e.g., `log_mix(theta, normal_lpdf(...), normal_lpdf(...))`); `*_lupdf`, vector reductions, and other families remain `Unsupported` |
+| scalar normalized `d_lpdf(y \| ...)` inside an expression | exact closed-form `.num` expression for `normal`, `std_normal`, `cauchy`, `double_exponential`, `exponential`, `lognormal` when all arguments are scalar and domain bounds are proven by `range.rs` (including outcome support even for fixed/data inputs: `y >= 0` for `exponential_lpdf` and `y > 0` for `lognormal_lpdf`, since Stan returns `LOG_ZERO` rather than rejecting the draw inside expressions such as `log_mix`); `*_lupdf`, vector reductions, and other families remain `Unsupported` |
 
 Weights in data need a declaration that says so: `vector<lower=0>[N] w`.
 

@@ -404,7 +404,9 @@ pub(crate) fn lpdf(dist: &str, mut x: Expr, args: Vec<Expr>, need: Need) -> Res<
         }
         "exponential" => {
             let [rate] = take(&name, args)?;
-            if !x.is_valid_nonnegative(need) || !rate.is_valid_scale(need) {
+            // Even for fixed/data `x`, `x < 0` returns `LOG_ZERO` in Stan (leaving e.g. `log_mix`
+            // finite) rather than rejecting the draw, so `range.rs` must prove `x >= 0`.
+            if !x.range().is_nonnegative() || !rate.is_valid_scale(need) {
                 return invalid_domain();
             }
             let term = Expr::bin(BinOp::Mul, rate.clone(), x)?;
@@ -412,7 +414,9 @@ pub(crate) fn lpdf(dist: &str, mut x: Expr, args: Vec<Expr>, need: Need) -> Res<
         }
         "lognormal" => {
             let [mu, sigma] = take(&name, args)?;
-            if !x.is_valid_scale(need) || !sigma.is_valid_scale(need) {
+            // Even for fixed/data `x`, `x <= 0` returns `LOG_ZERO` in Stan rather than rejecting,
+            // while `.num` faults on `log(0)`; require strictly positive `x > 0`.
+            if !x.range().is_positive() || !sigma.is_valid_scale(need) {
                 return invalid_domain();
             }
             let log_x = Expr::map1("log", x);
