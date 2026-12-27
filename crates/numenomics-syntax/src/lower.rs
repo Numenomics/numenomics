@@ -92,18 +92,30 @@ enum Binding {
     Var(VarId),
     Expr(ExprId),
     PlateIndex(DimId),
+    Submodel {
+        ret: ExprId,
+        members: BTreeMap<String, VarId>,
+    },
+}
+
+#[derive(Debug, Clone, Copy)]
+enum MissingMaskSource {
+    Var(VarId),
+    Expr(ExprId),
 }
 
 #[derive(Debug, Clone)]
 struct Scope {
     prefix: String,
     dims: BTreeMap<String, DimId>,
-    /// Unified lexical bindings (variables, inline expressions, and active plate/scan
-    /// indices) so inner bindings always shadow outer ones and fresh callee scopes
-    /// never inherit caller plate variable names.
+    /// Unified lexical bindings (variables, inline expressions, submodel instances, and
+    /// active plate/scan indices) so inner bindings always shadow outer ones and fresh
+    /// callee scopes never inherit caller plate variable names or sibling submodel paths.
     vars: BTreeMap<String, Binding>,
-    /// Data variables annotated with `| mi(mask_var)` mapped to their boolean mask `VarId`.
-    missing_masks: BTreeMap<VarId, VarId>,
+    /// Data variables annotated with `| mi(mask_var)` mapped to their boolean mask source.
+    missing_masks: BTreeMap<VarId, MissingMaskSource>,
+    /// Expression-level `| mi(mask)` bindings (e.g., submodel parameter annotations).
+    expr_missing_masks: BTreeMap<ExprId, MissingMaskSource>,
     /// Ordered stack of enclosing plate `DimId`s
     active_plates: Vec<DimId>,
 }
@@ -115,6 +127,7 @@ impl Scope {
             dims: BTreeMap::new(),
             vars: BTreeMap::new(),
             missing_masks: BTreeMap::new(),
+            expr_missing_masks: BTreeMap::new(),
             active_plates: Vec::new(),
         }
     }
@@ -193,7 +206,75 @@ impl<'a> Lowerer<'a> {
         info
     }
 
+    fn validate_unique_model_header(def: &ModelDef, kind: &str) -> Result<(), LowerError> {
+        let mut seen_dims = BTreeSet::new();
+        for d in &def.dims {
+            if !seen_dims.insert(d.name.as_str()) {
+                return Err(LowerError {
+                    span: d.span,
+                    message: format!("duplicate dimension `{}` in {kind} `{}`", d.name, def.name),
+                });
+            }
+        }
+        let mut seen_params = BTreeSet::new();
+        for p in &def.params {
+            if !seen_params.insert(p.name.as_str()) {
+                return Err(LowerError {
+                    span: p.span,
+                    message: format!("duplicate parameter `{}` in {kind} `{}`", p.name, def.name),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_unique_fn_header(fn_def: &FnDef) -> Result<(), LowerError> {
+        let mut seen = BTreeSet::new();
+        for p in &fn_def.params {
+            if !seen.insert(p.name.as_str()) {
+                return Err(LowerError {
+                    span: p.span,
+                    message: format!("duplicate parameter `{}` in `fn {}`", p.name, fn_def.name),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_unique_dist_header(dist_def: &DistDef) -> Result<(), LowerError> {
+        let mut seen = BTreeSet::new();
+        seen.insert(dist_def.value_var.as_str());
+        for p in &dist_def.params {
+            if p.name == dist_def.value_var {
+                return Err(LowerError {
+                    span: p.span,
+                    message: format!(
+                        "duplicate binder `{}` in `dist {}`: parameter conflicts with observed value `|{}`|",
+                        p.name, dist_def.name, dist_def.value_var
+                    ),
+                });
+            }
+            if !seen.insert(p.name.as_str()) {
+                return Err(LowerError {
+                    span: p.span,
+                    message: format!(
+                        "duplicate parameter `{}` in `dist {}`",
+                        p.name, dist_def.name
+                    ),
+                });
+            }
+        }
+        Ok(())
+    }
+
     fn lower_root_model(&mut self, def: &ModelDef) -> Result<Model, LowerError> {
+        Self::validate_unique_model_header(def, "model")?;
+        for fn_def in &self.root_file.functions {
+            Self::validate_unique_fn_header(fn_def)?;
+        }
+        for dist_def in &self.root_file.dists {
+            Self::validate_unique_dist_header(dist_def)?;
+        }
         self.model.name.clone_from(&def.name);
         self.model.span = def.span;
 
@@ -243,7 +324,9 @@ impl<'a> Lowerer<'a> {
                     });
                 }
             };
-            scope.missing_masks.insert(data_var, mask_var);
+            scope
+                .missing_masks
+                .insert(data_var, MissingMaskSource::Var(mask_var));
         }
 
         // Resolve deferred Nested dim kinds now that both parent dims and map vars exist
@@ -857,21 +940,14 @@ impl<'a> Lowerer<'a> {
         }
     }
 
-    /// Automatically attaches `DistModifier::Mi` to an `observe` statement when the observed
-    /// data variable was declared with `| mi(mask_var)` in the model parameter list.
-    fn synthesize_missing_modifier(
+    fn materialize_missing_mask(
         &mut self,
-        val_expr: ExprId,
-        scope: &Scope,
+        source: MissingMaskSource,
         span: SourceSpan,
-    ) -> Option<DistModifier> {
-        let node = self.model.exprs.get(val_expr)?.kind.clone();
-        match node {
-            ExprKind::Atom {
-                atom: Atom::Ref(vid),
-                ..
-            } => {
-                let mask_vid = *scope.missing_masks.get(&vid)?;
+    ) -> Option<ExprId> {
+        match source {
+            MissingMaskSource::Expr(eid) => Some(eid),
+            MissingMaskSource::Var(mask_vid) => {
                 let mask_ty = self.model.var(mask_vid)?.ty.clone();
                 let mask_ref = self.push_expr(
                     ExprKind::Atom {
@@ -882,9 +958,28 @@ impl<'a> Lowerer<'a> {
                     None,
                     span,
                 );
-                Some(DistModifier::Mi {
-                    is_missing: mask_ref.id,
-                })
+                Some(mask_ref.id)
+            }
+        }
+    }
+
+    fn resolve_missing_mask(
+        &mut self,
+        expr_id: ExprId,
+        scope: &Scope,
+        span: SourceSpan,
+    ) -> Option<ExprId> {
+        if let Some(&mask_src) = scope.expr_missing_masks.get(&expr_id) {
+            return self.materialize_missing_mask(mask_src, span);
+        }
+        let node = self.model.exprs.get(expr_id)?.kind.clone();
+        match node {
+            ExprKind::Atom {
+                atom: Atom::Ref(vid),
+                ..
+            } => {
+                let mask_src = *scope.missing_masks.get(&vid)?;
+                self.materialize_missing_mask(mask_src, span)
             }
             ExprKind::Gather {
                 source,
@@ -892,32 +987,56 @@ impl<'a> Lowerer<'a> {
                 axis,
                 index,
             } => {
-                let ExprKind::Atom {
-                    atom: Atom::Ref(src_vid),
-                    ..
-                } = self.model.exprs.get(source)?.kind
-                else {
-                    return None;
-                };
-                let mask_vid = *scope.missing_masks.get(&src_vid)?;
-                let mask_ty = self.model.var(mask_vid)?.ty.clone();
-                let mask_ref = self.push_expr(
-                    ExprKind::Atom {
-                        atom: Atom::Ref(mask_vid),
-                        dims: Vec::new(),
-                    },
-                    mask_ty,
-                    None,
-                    span,
-                );
+                let src_mask_id = self.resolve_missing_mask(source, scope, span)?;
+                let src_mask = self.expr_info[src_mask_id.0 as usize].clone();
                 let idx_info = self.expr_info[index.0 as usize].clone();
-                let gathered = self.gather_expr(&mask_ref, dim, axis, &idx_info, span);
-                Some(DistModifier::Mi {
-                    is_missing: gathered.id,
-                })
+                Some(self.gather_expr(&src_mask, dim, axis, &idx_info, span).id)
             }
             _ => None,
         }
+    }
+
+    fn propagate_missing_mask(
+        &self,
+        mut expr_id: ExprId,
+        caller_scope: &Scope,
+        sub_scope: &mut Scope,
+    ) {
+        loop {
+            if let Some(&mask_src) = caller_scope.expr_missing_masks.get(&expr_id) {
+                sub_scope.expr_missing_masks.insert(expr_id, mask_src);
+            }
+            let Some(node) = self.model.exprs.get(expr_id) else {
+                break;
+            };
+            match node.kind {
+                ExprKind::Atom {
+                    atom: Atom::Ref(vid),
+                    ..
+                } => {
+                    if let Some(&mask_src) = caller_scope.missing_masks.get(&vid) {
+                        sub_scope.missing_masks.insert(vid, mask_src);
+                    }
+                    break;
+                }
+                ExprKind::Gather { source, .. } => {
+                    expr_id = source;
+                }
+                _ => break,
+            }
+        }
+    }
+
+    /// Automatically attaches `DistModifier::Mi` to an `observe` statement when the observed
+    /// data variable was declared with `| mi(mask_var)` in the model or submodel parameter list.
+    fn synthesize_missing_modifier(
+        &mut self,
+        val_expr: ExprId,
+        scope: &Scope,
+        span: SourceSpan,
+    ) -> Option<DistModifier> {
+        let is_missing = self.resolve_missing_mask(val_expr, scope, span)?;
+        Some(DistModifier::Mi { is_missing })
     }
 
     fn lower_bind(
@@ -936,8 +1055,15 @@ impl<'a> Lowerer<'a> {
         } = &value.kind
             && let Some(sub_def) = self.resolve_submodel(callee)
         {
-            let ret = self.instantiate_submodel(name, sub_def, dim_args, args, span, scope)?;
-            scope.vars.insert(name.to_owned(), Binding::Expr(ret.id));
+            let (ret, members) =
+                self.instantiate_submodel(name, sub_def, dim_args, args, span, scope)?;
+            scope.vars.insert(
+                name.to_owned(),
+                Binding::Submodel {
+                    ret: ret.id,
+                    members,
+                },
+            );
             return Ok(());
         }
 
@@ -990,7 +1116,8 @@ impl<'a> Lowerer<'a> {
         val_args: &[Expr],
         span: SourceSpan,
         caller_scope: &Scope,
-    ) -> Result<LoweredExpr, LowerError> {
+    ) -> Result<(LoweredExpr, BTreeMap<String, VarId>), LowerError> {
+        Self::validate_unique_model_header(sub_def, "submodel")?;
         if dim_args.len() != sub_def.dims.len() {
             return Err(LowerError {
                 span,
@@ -1033,21 +1160,61 @@ impl<'a> Lowerer<'a> {
             sub_scope.dims.insert(dim_param.name.clone(), dim_id);
         }
 
+        let mut deferred_sub_missing: Vec<(ExprId, String, SourceSpan)> = Vec::new();
         for (param_decl, arg_expr) in sub_def.params.iter().zip(val_args) {
             let lowered_arg = self.lower_expr(arg_expr, caller_scope)?;
             sub_scope
                 .vars
                 .insert(param_decl.name.clone(), Binding::Expr(lowered_arg.id));
+            self.propagate_missing_mask(lowered_arg.id, caller_scope, &mut sub_scope);
+            if let Some(mask_name) = &param_decl.missing_mask {
+                deferred_sub_missing.push((lowered_arg.id, mask_name.clone(), param_decl.span));
+            }
+        }
+        for (arg_eid, mask_name, param_span) in deferred_sub_missing {
+            let mask_src = match sub_scope.vars.get(&mask_name) {
+                Some(&Binding::Var(vid)) => MissingMaskSource::Var(vid),
+                Some(&Binding::Expr(eid) | &Binding::Submodel { ret: eid, .. }) => {
+                    MissingMaskSource::Expr(eid)
+                }
+                _ => {
+                    return Err(LowerError {
+                        span: param_span,
+                        message: format!(
+                            "unknown missingness indicator parameter `{mask_name}` in `mi({mask_name})`"
+                        ),
+                    });
+                }
+            };
+            sub_scope.expr_missing_masks.insert(arg_eid, mask_src);
         }
 
         let returned = self.lower_stmts(&sub_def.body, &mut sub_scope)?;
-        returned.ok_or_else(|| LowerError {
+        let ret = returned.ok_or_else(|| LowerError {
             span,
             message: format!(
                 "submodel `{}` used in binding `{binding_name}` does not contain a `return` statement",
                 sub_def.name
             ),
-        })
+        })?;
+
+        let mut members = BTreeMap::new();
+        for (member_name, binding) in &sub_scope.vars {
+            match binding {
+                Binding::Var(vid) => {
+                    members.insert(member_name.clone(), *vid);
+                }
+                Binding::Submodel {
+                    members: nested, ..
+                } => {
+                    for (sub_path, vid) in nested {
+                        members.insert(format!("{member_name}.{sub_path}"), *vid);
+                    }
+                }
+                Binding::Expr(_) | Binding::PlateIndex(_) => {}
+            }
+        }
+        Ok((ret, members))
     }
 
     fn lower_type_expr(
@@ -1215,7 +1382,9 @@ impl<'a> Lowerer<'a> {
                         expr.span,
                     ))
                 }
-                Some(Binding::Expr(eid)) => Ok(self.expr_info[eid.0 as usize].clone()),
+                Some(Binding::Expr(eid) | Binding::Submodel { ret: eid, .. }) => {
+                    Ok(self.expr_info[eid.0 as usize].clone())
+                }
                 None => Err(LowerError {
                     span: expr.span,
                     message: format!("unknown identifier `{name}`"),
@@ -1223,9 +1392,15 @@ impl<'a> Lowerer<'a> {
             },
             AstExprKind::Path(segs) => {
                 let joined = segs.join(".");
-                if let Some(v) = self.model.var_by_name(&joined) {
-                    let vid = v.id;
-                    let ty = v.ty.clone();
+                if let [head, rest @ ..] = segs.as_slice()
+                    && !rest.is_empty()
+                    && let Some(Binding::Submodel { members, .. }) = scope.vars.get(head)
+                    && let Some(&vid) = members.get(&rest.join("."))
+                {
+                    let ty = self
+                        .model
+                        .var(vid)
+                        .map_or_else(|| Ty::scalar_real(Stage::Static), |v| v.ty.clone());
                     return Ok(self.push_expr(
                         ExprKind::Atom {
                             atom: Atom::Ref(vid),
@@ -2159,6 +2334,7 @@ impl<'a> Lowerer<'a> {
         span: SourceSpan,
         caller_scope: &Scope,
     ) -> Result<LoweredExpr, LowerError> {
+        Self::validate_unique_fn_header(fn_def)?;
         if self.active_fns.contains(&fn_key) {
             return Err(LowerError {
                 span,
@@ -2217,6 +2393,7 @@ impl<'a> Lowerer<'a> {
         span: SourceSpan,
         caller_scope: &Scope,
     ) -> Result<(), LowerError> {
+        Self::validate_unique_dist_header(dist_def)?;
         if self.active_fns.contains(&dist_key) {
             return Err(LowerError {
                 span,

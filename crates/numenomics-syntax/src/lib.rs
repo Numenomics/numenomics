@@ -482,4 +482,308 @@ model carry_shadow[K, seq T](x: real[K], w: real[T], y: real[K]) {
         compile_source(scan_carry_shadow, &reg, Some("carry_shadow"))
             .expect("scan carry variable `k` must shadow outer plate index `k`");
     }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn submodel_propagates_missing_masks_issue_224() {
+        use numenomics_model::{DistModifier, FactorKind, FactorRole};
+
+        let reg = ModuleRegistry::new();
+
+        // 1. Passing `x: real[K] | mi(q)` into a submodel observing `v[j]` must attach `Mi`.
+        let src_vec = r"
+model obs_sub[S](v: real[S]) {
+    mu ~ normal(0, 5)
+    plate j in S {
+        observe v[j] ~ normal(mu, 1)
+    }
+    return mu
+}
+model caller[K](q: bool[K], x: real[K] | mi(q)) {
+    m = obs_sub[K](x)
+    emit mu_out = m
+}
+";
+        let m_vec = compile_source(src_vec, &reg, Some("caller")).expect("compile vec mi submodel");
+        let obs_factor = m_vec
+            .factors
+            .iter()
+            .find(|f| {
+                matches!(
+                    f.kind,
+                    FactorKind::Dist {
+                        role: FactorRole::Observed,
+                        ..
+                    }
+                )
+            })
+            .expect("observed factor");
+        assert!(
+            matches!(obs_factor.modifier, Some(DistModifier::Mi { .. })),
+            "expected synthesized Mi modifier in submodel observe, got: {:?}",
+            obs_factor.modifier
+        );
+
+        // 2. Passing gathered `x[i]` into a scalar submodel observing `v` must also attach `Mi`.
+        let src_gathered = r"
+model obs_scalar(v: real) {
+    mu ~ normal(0, 5)
+    observe v ~ normal(mu, 1)
+    return mu
+}
+model caller[K](q: bool[K], x: real[K] | mi(q)) {
+    plate i in K {
+        _s = obs_scalar(x[i])
+    }
+}
+";
+        let m_g =
+            compile_source(src_gathered, &reg, Some("caller")).expect("compile gathered mi sub");
+        let obs_g = m_g
+            .factors
+            .iter()
+            .find(|f| {
+                matches!(
+                    f.kind,
+                    FactorKind::Dist {
+                        role: FactorRole::Observed,
+                        ..
+                    }
+                )
+            })
+            .expect("observed factor");
+        assert!(
+            matches!(obs_g.modifier, Some(DistModifier::Mi { .. })),
+            "expected synthesized Mi modifier for gathered arg in submodel, got: {:?}",
+            obs_g.modifier
+        );
+
+        // 3. Two-level nested submodel forwarding `x` preserves `Mi`.
+        let src_nested = r"
+model inner[S](w: real[S]) {
+    mu ~ normal(0, 5)
+    plate j in S {
+        observe w[j] ~ normal(mu, 1)
+    }
+    return mu
+}
+model middle[S](v: real[S]) {
+    r = inner[S](v)
+    return r
+}
+model caller[K](q: bool[K], x: real[K] | mi(q)) {
+    m = middle[K](x)
+    emit mu_out = m
+}
+";
+        let m_nested =
+            compile_source(src_nested, &reg, Some("caller")).expect("compile nested mi sub");
+        let obs_n = m_nested
+            .factors
+            .iter()
+            .find(|f| {
+                matches!(
+                    f.kind,
+                    FactorKind::Dist {
+                        role: FactorRole::Observed,
+                        ..
+                    }
+                )
+            })
+            .expect("observed factor");
+        assert!(
+            matches!(obs_n.modifier, Some(DistModifier::Mi { .. })),
+            "expected synthesized Mi modifier through nested submodels, got: {:?}",
+            obs_n.modifier
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn dotted_paths_respect_lexical_scope_issue_224() {
+        let reg = ModuleRegistry::new();
+
+        // Legitimate lexical access: caller reads `v.z` from its own submodel binding `v`.
+        let valid = r"
+model sub1() {
+    z ~ normal(0, 1)
+    return z
+}
+model caller(y: real) {
+    v = sub1()
+    observe y ~ normal(v.z, 1)
+}
+";
+        compile_source(valid, &reg, Some("caller")).expect("lexical v.z in caller must succeed");
+
+        // Hygiene violation 1: sibling submodel tries to read caller's `v.z`.
+        let sibling_leak = r"
+model sub1() {
+    z ~ normal(0, 1)
+    return z
+}
+model sub2() {
+    return v.z
+}
+model caller(y: real) {
+    v = sub1()
+    w = sub2()
+    observe y ~ normal(w, 1)
+}
+";
+        let err = compile_source(sibling_leak, &reg, Some("caller"))
+            .expect_err("sibling submodel must not read caller's `v.z`");
+        assert!(
+            matches!(err, CompileError::Lower(ref le) if le.message.contains("unknown path `v.z`")),
+            "expected unknown path `v.z`, got: {err:?}"
+        );
+
+        // Hygiene violation 2: `fn` tries to read caller's `v.z`.
+        let fn_leak = r"
+fn leak(x) {
+    return x + v.z
+}
+model sub1() {
+    z ~ normal(0, 1)
+    return z
+}
+model caller(y: real) {
+    v = sub1()
+    observe y ~ normal(leak(1.0), 1)
+}
+";
+        let err = compile_source(fn_leak, &reg, Some("caller"))
+            .expect_err("fn must not read caller's `v.z`");
+        assert!(
+            matches!(err, CompileError::Lower(ref le) if le.message.contains("unknown path `v.z`")),
+            "expected unknown path `v.z`, got: {err:?}"
+        );
+
+        // Hygiene violation 3: `dist` tries to read caller's `v.z`.
+        let dist_leak = r"
+dist bad_dist(s) |y| {
+    return -0.5 * ((y - v.z) / s) * ((y - v.z) / s)
+}
+model sub1() {
+    z ~ normal(0, 1)
+    return z
+}
+model caller(y: real) {
+    v = sub1()
+    observe y ~ bad_dist(1.0)
+}
+";
+        let err = compile_source(dist_leak, &reg, Some("caller"))
+            .expect_err("dist must not read caller's `v.z`");
+        assert!(
+            matches!(err, CompileError::Lower(ref le) if le.message.contains("unknown path `v.z`")),
+            "expected unknown path `v.z`, got: {err:?}"
+        );
+
+        // Shadowing `v` with a plain scalar must invalidate `v.z`.
+        let shadowed = r"
+model sub1() {
+    z ~ normal(0, 1)
+    return z
+}
+model caller(y: real) {
+    v = sub1()
+    v = 1.0
+    observe y ~ normal(v.z, 1)
+}
+";
+        let err = compile_source(shadowed, &reg, Some("caller"))
+            .expect_err("shadowed `v` must not resolve `v.z`");
+        assert!(
+            matches!(err, CompileError::Lower(ref le) if le.message.contains("unknown path `v.z`")),
+            "expected unknown path `v.z`, got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn duplicate_header_binders_rejected_issue_224() {
+        let reg = ModuleRegistry::new();
+
+        for (label, src, expected) in [
+            (
+                "dist param conflicts with value",
+                r"
+dist d(v) |v| {
+    return -0.5 * v * v
+}
+model m(y: real) {
+    observe y ~ d(1.0)
+}
+",
+                "duplicate binder `v` in `dist d`",
+            ),
+            (
+                "dist duplicate params",
+                r"
+dist d(a, a) |y| {
+    return -0.5 * (y - a) * (y - a)
+}
+model m(y: real) {
+    observe y ~ d(1.0, 2.0)
+}
+",
+                "duplicate parameter `a` in `dist d`",
+            ),
+            (
+                "fn duplicate params",
+                r"
+fn f(x, x) {
+    return x
+}
+model m(y: real) {
+    mu ~ normal(0, 1)
+    observe y ~ normal(f(mu, 1.0), 1)
+}
+",
+                "duplicate parameter `x` in `fn f`",
+            ),
+            (
+                "model duplicate params",
+                r"
+model m(x: real, x: real) {
+    mu ~ normal(0, 1)
+    observe x ~ normal(mu, 1)
+}
+",
+                "duplicate parameter `x` in model `m`",
+            ),
+            (
+                "submodel duplicate params",
+                r"
+model sub(a: real, a: real) {
+    return a
+}
+model caller(y: real) {
+    v = sub(y, y)
+    observe y ~ normal(v, 1)
+}
+",
+                "duplicate parameter `a` in submodel `sub`",
+            ),
+            (
+                "model duplicate dims",
+                r"
+model m[K, K](y: real[K]) {
+    mu ~ normal(0, 1)
+    plate i in K {
+        observe y[i] ~ normal(mu, 1)
+    }
+}
+",
+                "duplicate dimension `K` in model `m`",
+            ),
+        ] {
+            let err = compile_source(src, &reg, None)
+                .expect_err(&format!("{label}: duplicate binder must be rejected"));
+            assert!(
+                matches!(err, CompileError::Lower(ref le) if le.message.contains(expected)),
+                "{label}: expected `{expected}`, got: {err:?}"
+            );
+        }
+    }
 }
