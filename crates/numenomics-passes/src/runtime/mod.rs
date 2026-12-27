@@ -11,13 +11,11 @@ mod priors;
 use bijectors::{VarBijector, resolve_var_bijector};
 use hmm::{HmmBlock, bind_hmm_blocks, ffbs_sample, hmm_forward_val_grad};
 use logquad_mv::{
-    BlockDiagMvStats, bind_mv_block, build_prior_chol, gram_lower_transpose, invert_lower,
-    lower_tri_factor, mat_vec, mv_block_val_grad, reconstruct_mv_block, solve_lower,
-    solve_upper_from_lower_t,
+    BlockDiagMvStats, bind_mv_block, mv_block_val_grad, mv_conditional_moments,
+    reconstruct_mv_block,
 };
 use logquad_scalar::{
-    BlockSuffStats, GroupMarginal, IidNormalObs, ObsScale, bind_1d_blocks,
-    bind_iid_normal_obs_factor,
+    BlockSuffStats, GroupMarginal, IidNormalObs, bind_1d_blocks, bind_iid_normal_obs_factor,
 };
 use non_center::{NonCenterBlock, NonCenterObsFactor, bind_nc_obs_factor};
 use priors::{
@@ -849,48 +847,7 @@ impl ReducedPosterior {
             .mv_blocks
             .get(block_idx)
             .ok_or_else(|| format!("mv block {block_idx} out of range"))?;
-        let dim = blk.feature_dim;
-        let l0 = build_prior_chol(blk, &theta)
-            .ok_or_else(|| "prior Cholesky factor outside positive support".to_owned())?;
-        let inv_l0 = invert_lower(dim, &l0)
-            .ok_or_else(|| "prior Cholesky factor not invertible".to_owned())?;
-        let p0 = gram_lower_transpose(dim, &inv_l0);
-        let mu = &theta[blk.mu_offset..blk.mu_offset + dim];
-        let b0 = mat_vec(dim, &p0, mu);
-        let sigma = theta[blk.sigma_offset];
-        if sigma <= 0.0 || !sigma.is_finite() {
-            return Err("sigma must be strictly positive".into());
-        }
-        let inv_sig2 = 1.0 / (sigma * sigma);
-
-        let mat_len = dim * dim;
-        let mut out = Vec::with_capacity(blk.group_count);
-        for grp in 0..blk.group_count {
-            let mat_off = grp * mat_len;
-            let vec_off = grp * dim;
-            let mut pg = vec![0.0_f64; mat_len];
-            for ((dst, &p0_v), &g_v) in pg
-                .iter_mut()
-                .zip(&p0)
-                .zip(&blk.gram_xx[mat_off..mat_off + mat_len])
-            {
-                *dst = p0_v + inv_sig2 * g_v;
-            }
-            let mut bg = vec![0.0_f64; dim];
-            for ((dst, &b0_v), &c_v) in bg
-                .iter_mut()
-                .zip(&b0)
-                .zip(&blk.cross_xy[vec_off..vec_off + dim])
-            {
-                *dst = b0_v + inv_sig2 * c_v;
-            }
-            let rg = lower_tri_factor(dim, &pg)
-                .ok_or_else(|| "posterior precision matrix not positive definite".to_owned())?;
-            let tmp = solve_lower(dim, &rg, &bg);
-            let mean = solve_upper_from_lower_t(dim, &rg, &tmp);
-            out.push((mean, pg));
-        }
-        Ok(out)
+        mv_conditional_moments(blk, &theta)
     }
 
     fn unconstrain_to_constrained(&self, q: &[f64]) -> Result<(Vec<f64>, f64), String> {
@@ -1054,10 +1011,9 @@ impl ReducedPosterior {
                 }
                 for st in &self.storage {
                     let u_slice = &q[st.u_offset..st.u_offset + st.u_len];
-                    let x_slice = &scratch.theta[st.c_offset..st.c_offset + st.c_len];
                     let grad_x = &scratch.g_theta[st.c_offset..st.c_offset + st.c_len];
                     let grad_u = &mut scratch.g_u_extra[st.u_offset..st.u_offset + st.u_len];
-                    st.bijector.vjp_no_jac(u_slice, x_slice, grad_x, grad_u);
+                    st.bijector.vjp_no_jac(u_slice, grad_x, grad_u);
                     for (dst, &add) in g_out[st.u_offset..st.u_offset + st.u_len]
                         .iter_mut()
                         .zip(grad_u.iter())
@@ -1267,83 +1223,10 @@ impl ReducedPosterior {
 
         // 2b. Surviving observed likelihoods referencing non-centered latents
         for obs in &self.nc_obs {
-            let blk = &self.nc_blocks[obs.block_idx];
-            let loc = blk.loc.eval(theta);
-            let scale = blk.scale.eval(theta);
-            if scale <= 0.0 {
-                return Outcome::OutsideSupport;
+            match obs.val_grad(&self.nc_blocks[obs.block_idx], theta, g_theta) {
+                Some(lik) => logp += lik,
+                None => return Outcome::OutsideSupport,
             }
-            let mut d_loc = 0.0;
-            let mut d_scale = 0.0;
-            let mut d_sigma = 0.0;
-            match obs.family {
-                DistFamily::BernoulliLogit => {
-                    for (&g, &yi) in obs.group_idx.iter().zip(&obs.y) {
-                        let zg = theta[blk.z_offset + g];
-                        let eta = loc + scale * zg;
-                        logp += yi * (-softplus(-eta)) + (1.0 - yi) * (-softplus(eta));
-                        let d_eta = yi - sigmoid(eta);
-                        d_loc += d_eta;
-                        d_scale += d_eta * zg;
-                        g_theta[blk.z_offset + g] += d_eta * scale;
-                    }
-                }
-                DistFamily::PoissonLog => {
-                    for (&g, &yi) in obs.group_idx.iter().zip(&obs.y) {
-                        let zg = theta[blk.z_offset + g];
-                        let eta = loc + scale * zg;
-                        let lam = eta.exp();
-                        logp += yi * eta - lam - lgamma(yi + 1.0);
-                        let d_eta = yi - lam;
-                        d_loc += d_eta;
-                        d_scale += d_eta * zg;
-                        g_theta[blk.z_offset + g] += d_eta * scale;
-                    }
-                }
-                DistFamily::Normal => {
-                    let Some(scale_ref) = &obs.obs_sd else {
-                        return Outcome::Fault {
-                            site: obs.span,
-                            kind: FaultKind::MissingBinding,
-                            message: "missing observation scale for non-centered Normal".into(),
-                        };
-                    };
-                    for (i, (&g, &yi)) in obs.group_idx.iter().zip(&obs.y).enumerate() {
-                        let sd = match scale_ref {
-                            ObsScale::Known(sds) => sds[i],
-                            ObsScale::Shared(sr) => sr.eval(theta),
-                        };
-                        if sd <= 0.0 {
-                            return Outcome::OutsideSupport;
-                        }
-                        let zg = theta[blk.z_offset + g];
-                        let eta = loc + scale * zg;
-                        let diff = yi - eta;
-                        let inv_sd2 = 1.0 / (sd * sd);
-                        logp += -HALF_LN_2PI - sd.ln() - 0.5 * diff * diff * inv_sd2;
-                        let d_eta = diff * inv_sd2;
-                        d_loc += d_eta;
-                        d_scale += d_eta * zg;
-                        g_theta[blk.z_offset + g] += d_eta * scale;
-                        d_sigma += (diff * diff * inv_sd2 - 1.0) / sd;
-                    }
-                    if let ObsScale::Shared(sr) = scale_ref {
-                        sr.add_grad(d_sigma, g_theta);
-                    }
-                }
-                other => {
-                    return Outcome::Fault {
-                        site: obs.span,
-                        kind: FaultKind::UnsupportedOperation,
-                        message: format!(
-                            "unsupported non-centered observation family `{}`",
-                            other.as_str()
-                        ),
-                    };
-                }
-            }
-            blk.loc.add_grad(d_loc, g_theta);
-            blk.scale.add_grad(d_scale, g_theta);
         }
 
         // 2b2. Surviving iid scalar Normal observations (O(1) centered sufficient stats)
@@ -1368,10 +1251,9 @@ impl ReducedPosterior {
         // Reverse-mode pullback from constrained theta to unconstrained q + Jacobian grad
         for st in &self.storage {
             let u_slice = &q[st.u_offset..st.u_offset + st.u_len];
-            let x_slice = &theta[st.c_offset..st.c_offset + st.c_len];
             let grad_x = &g_theta[st.c_offset..st.c_offset + st.c_len];
             let grad_u = &mut g_out[st.u_offset..st.u_offset + st.u_len];
-            st.bijector.vjp(u_slice, x_slice, grad_x, grad_u);
+            st.bijector.vjp(u_slice, grad_x, grad_u);
         }
         for (gu, &direct) in g_out.iter_mut().zip(g_u_direct.iter()) {
             *gu += direct;

@@ -41,7 +41,7 @@ pub(super) struct GroupMarginal {
 
 impl CenteredStats {
     /// Adds observation `y` with scale `sd` (West's update of the weighted mean and scatter).
-    fn push(&mut self, y: f64, sd: f64) -> Result<(), String> {
+    pub(super) fn push(&mut self, y: f64, sd: f64) -> Result<(), String> {
         if !y.is_finite() {
             return Err(format!("non-finite observation {y}"));
         }
