@@ -7,6 +7,7 @@
 pub mod env;
 pub mod eval;
 pub mod math;
+pub mod ode;
 pub mod tensor;
 
 pub use env::{DataEnv, ParamEnv};

@@ -129,6 +129,8 @@ pub enum DistFamily {
     OrderedCratio,
     /// `ordered_acat(eta, c)` adjacent-category ordinal on `0..=K`
     OrderedAcat,
+    /// `wiener(alpha, tau, beta, delta)` upper-boundary Wiener first-passage time on `(tau, +∞)`
+    Wiener,
 }
 
 impl DistFamily {
@@ -187,6 +189,7 @@ impl DistFamily {
             Self::OrderedSratio => "ordered_sratio",
             Self::OrderedCratio => "ordered_cratio",
             Self::OrderedAcat => "ordered_acat",
+            Self::Wiener => "wiener",
         }
     }
 
@@ -245,6 +248,7 @@ impl DistFamily {
             "ordered_sratio" => Some(Self::OrderedSratio),
             "ordered_cratio" => Some(Self::OrderedCratio),
             "ordered_acat" => Some(Self::OrderedAcat),
+            "wiener" => Some(Self::Wiener),
             _ => None,
         }
     }
@@ -304,6 +308,7 @@ impl DistFamily {
             | Self::ExGaussian
             | Self::AsymLaplace
             | Self::GenExtremeValue => 3,
+            Self::Wiener => 4,
         }
     }
 
@@ -404,6 +409,7 @@ impl DistFamily {
             Self::OrderedSratio => 48,
             Self::OrderedCratio => 49,
             Self::OrderedAcat => 50,
+            Self::Wiener => 51,
         };
         enc.write_tag(tag);
     }

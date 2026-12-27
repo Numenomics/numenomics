@@ -737,6 +737,26 @@ pub enum ExprKind {
     },
 }
 
+/// Registered kernel name for Dormand-Prince RK4(5) Lotka-Volterra ODE solver.
+pub const ODE_RK45_LOTKA_VOLTERRA: &str = "ode_rk45_lotka_volterra";
+/// Registered kernel name for Dormand-Prince RK4(5) SIR epidemiological ODE solver.
+pub const ODE_RK45_SIR: &str = "ode_rk45_sir";
+/// Registered kernel name for Dormand-Prince RK4(5) 1-compartment Michaelis-Menten ODE solver.
+pub const ODE_RK45_ONE_COMP_MM: &str = "ode_rk45_one_comp_mm";
+/// Registered kernel name for stiff TR-BDF2 two-pool soil incubation ODE solver.
+pub const ODE_BDF_TWO_POOL: &str = "ode_bdf_two_pool";
+/// Registered kernel name for constructing a 1D vector matching a template tensor's named dim.
+pub const VEC_LIKE_KERNEL: &str = "vec_like";
+
+/// Returns `true` if `name` is one of the registered ODE solver kernels callable via [`ExprKind::Call`].
+#[must_use]
+pub fn is_ode_kernel(name: &str) -> bool {
+    matches!(
+        name,
+        ODE_RK45_LOTKA_VOLTERRA | ODE_RK45_SIR | ODE_RK45_ONE_COMP_MM | ODE_BDF_TWO_POOL
+    )
+}
+
 impl ExprKind {
     pub(crate) fn encode_canonical(&self, enc: &mut CanonicalEncoder) {
         match self {

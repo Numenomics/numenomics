@@ -17,8 +17,9 @@ pub mod types;
 
 pub use check::{CheckError, CheckErrorKind, CheckedModel, check_model};
 pub use expr::{
-    Atom, ExprKind, ExprNode, ExprStore, GpKernel, LinOp, Literal, MapOp, PsdStatus, ReduceOp,
-    ScanOutput,
+    Atom, ExprKind, ExprNode, ExprStore, GpKernel, LinOp, Literal, MapOp, ODE_BDF_TWO_POOL,
+    ODE_RK45_LOTKA_VOLTERRA, ODE_RK45_ONE_COMP_MM, ODE_RK45_SIR, PsdStatus, ReduceOp, ScanOutput,
+    VEC_LIKE_KERNEL, is_ode_kernel,
 };
 pub use factor::{
     BijectorKind, BijectorTerm, Bounds, DistFamily, DistModifier, Factor, FactorKind, FactorRole,

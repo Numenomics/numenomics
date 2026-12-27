@@ -7,7 +7,7 @@ use crate::ast::{
 use numenomics_model::{
     Atom, Bounds, DimId, DimKind, DistFamily, DistModifier, Dtype, ExprId, ExprKind, FactorKind,
     FactorRole, GpKernel, IndexMap, KernelId, LinOp, Literal, MapOp, Model, ReduceOp, ScanOutput,
-    Size, SourceSpan, Stage, Support, Ty, VarId, VarKind,
+    Size, SourceSpan, Stage, Support, Ty, VEC_LIKE_KERNEL, VarId, VarKind, is_ode_kernel,
 };
 use std::collections::BTreeMap;
 use thiserror::Error;
@@ -1603,6 +1603,86 @@ impl<'a> Lowerer<'a> {
                 ExprKind::Map {
                     op: map_op,
                     args: vec![arg.id],
+                },
+                ty,
+                None,
+                span,
+            ));
+        }
+
+        // Registered ODE solver kernels: `(y0: real[State], t0: real, ts: real[Time], theta: real[Param]) -> real[Time, State]`
+        if is_ode_kernel(name) {
+            if args.len() != 4 {
+                return Err(LowerError {
+                    span,
+                    message: format!(
+                        "ODE kernel `{name}` expects 4 arguments (y0, t0, ts, theta), got {}",
+                        args.len()
+                    ),
+                });
+            }
+            let mut arg_ids = Vec::with_capacity(4);
+            let mut arg_dims = Vec::with_capacity(4);
+            let mut stage = Stage::Static;
+            for a in args {
+                let lowered = self.lower_expr(a, scope)?;
+                stage = stage.join(lowered.ty.stage);
+                arg_ids.push(lowered.id);
+                arg_dims.push(lowered.ty.dims);
+            }
+            let out_dims = if arg_dims[2].len() == 1 && arg_dims[0].len() == 1 {
+                vec![arg_dims[2][0], arg_dims[0][0]]
+            } else {
+                Vec::new()
+            };
+            let ty = Ty {
+                dtype: Dtype::Real,
+                dims: out_dims,
+                support: Support::Real,
+                stage,
+            };
+            return Ok(self.push_expr(
+                ExprKind::Call {
+                    kernel: KernelId::new(name),
+                    args: arg_ids,
+                },
+                ty,
+                None,
+                span,
+            ));
+        }
+
+        // Vector-carry helper: `vec_like(template, e0, e1, ...) -> real[Dim]`
+        if name == VEC_LIKE_KERNEL {
+            if args.len() < 2 {
+                return Err(LowerError {
+                    span,
+                    message: format!(
+                        "`{VEC_LIKE_KERNEL}` expects a 1D template vector and at least 1 scalar element"
+                    ),
+                });
+            }
+            let mut arg_ids = Vec::with_capacity(args.len());
+            let mut stage = Stage::Static;
+            let mut out_dims = Vec::new();
+            for (i, a) in args.iter().enumerate() {
+                let lowered = self.lower_expr(a, scope)?;
+                if i == 0 {
+                    out_dims.clone_from(&lowered.ty.dims);
+                }
+                stage = stage.join(lowered.ty.stage);
+                arg_ids.push(lowered.id);
+            }
+            let ty = Ty {
+                dtype: Dtype::Real,
+                dims: out_dims,
+                support: Support::Real,
+                stage,
+            };
+            return Ok(self.push_expr(
+                ExprKind::Call {
+                    kernel: KernelId::new(VEC_LIKE_KERNEL),
+                    args: arg_ids,
                 },
                 ty,
                 None,

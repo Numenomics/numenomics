@@ -7,7 +7,9 @@
 //! - Requires every `Observed` factor to consume its declared plate dimensions exactly.
 //! - Rejects cyclic `Support` bound dependencies and stage violations (`Static < Data < Param < Draw`).
 
-use crate::expr::{Atom, ExprKind, LinOp, Literal, MapOp, ScanOutput};
+use crate::expr::{
+    Atom, ExprKind, LinOp, Literal, MapOp, ScanOutput, VEC_LIKE_KERNEL, is_ode_kernel,
+};
 use crate::factor::{DistFamily, DistModifier, Factor, FactorKind, FactorRole};
 use crate::model::{Model, VarKind};
 use crate::span::SourceSpan;
@@ -1123,12 +1125,8 @@ impl<'a> Checker<'a> {
                 node.span,
                 active_plates,
             ),
-            ExprKind::Call { kernel: _, args } => {
-                let mut stage = Stage::Static;
-                for &a in args {
-                    stage = stage.join(self.infer_expr(a, active_plates, false).stage);
-                }
-                Ty::scalar_real(stage)
+            ExprKind::Call { kernel, args } => {
+                self.infer_call(&kernel.0, args, node.span, active_plates)
             }
         };
         self.expr_in_progress[idx] = false;
@@ -1319,6 +1317,180 @@ impl<'a> Checker<'a> {
         }
     }
 
+    fn infer_call(
+        &mut self,
+        kernel: &str,
+        args: &[ExprId],
+        span: SourceSpan,
+        active_plates: &[DimId],
+    ) -> Ty {
+        let arg_tys: Vec<Ty> = args
+            .iter()
+            .map(|&a| self.infer_expr(a, active_plates, false))
+            .collect();
+        let stage = arg_tys
+            .iter()
+            .fold(Stage::Static, |acc, t| acc.join(t.stage));
+
+        if is_ode_kernel(kernel) {
+            return self.infer_ode_call(kernel, &arg_tys, stage, span);
+        }
+        if kernel == VEC_LIKE_KERNEL {
+            return self.infer_vec_like_call(&arg_tys, stage, span);
+        }
+        Ty::scalar_real(stage)
+    }
+
+    fn infer_ode_call(
+        &mut self,
+        kernel: &str,
+        arg_tys: &[Ty],
+        stage: Stage,
+        span: SourceSpan,
+    ) -> Ty {
+        if arg_tys.len() != 4 {
+            self.err(
+                CheckErrorKind::TypeMismatch,
+                span,
+                format!(
+                    "ODE kernel `{kernel}` expects 4 arguments (y0, t0, ts, theta), got {}",
+                    arg_tys.len()
+                ),
+            );
+            return Ty::scalar_real(stage);
+        }
+        for (i, t) in arg_tys.iter().enumerate() {
+            if t.dtype != Dtype::Real && t.dtype != Dtype::Int {
+                self.err(
+                    CheckErrorKind::TypeMismatch,
+                    span,
+                    format!(
+                        "ODE kernel `{kernel}` argument {i} must be numeric, got {:?}",
+                        t.dtype
+                    ),
+                );
+            }
+        }
+        if arg_tys[0].dims.len() != 1 {
+            self.err(
+                CheckErrorKind::DimMismatch,
+                span,
+                format!(
+                    "ODE kernel `{kernel}` expects 1D initial state y0, got dims {:?}",
+                    arg_tys[0].dims
+                ),
+            );
+        }
+        if !arg_tys[1].dims.is_empty() {
+            self.err(
+                CheckErrorKind::DimMismatch,
+                span,
+                format!(
+                    "ODE kernel `{kernel}` expects scalar t0, got dims {:?}",
+                    arg_tys[1].dims
+                ),
+            );
+        }
+        if arg_tys[2].dims.len() != 1 {
+            self.err(
+                CheckErrorKind::DimMismatch,
+                span,
+                format!(
+                    "ODE kernel `{kernel}` expects 1D time grid ts, got dims {:?}",
+                    arg_tys[2].dims
+                ),
+            );
+        }
+        if arg_tys[3].dims.len() != 1 {
+            self.err(
+                CheckErrorKind::DimMismatch,
+                span,
+                format!(
+                    "ODE kernel `{kernel}` expects 1D parameter vector theta, got dims {:?}",
+                    arg_tys[3].dims
+                ),
+            );
+        }
+        let out_dims = if arg_tys[2].dims.len() == 1 && arg_tys[0].dims.len() == 1 {
+            vec![arg_tys[2].dims[0], arg_tys[0].dims[0]]
+        } else {
+            Vec::new()
+        };
+        Ty {
+            dtype: Dtype::Real,
+            dims: out_dims,
+            support: Support::Real,
+            stage,
+        }
+    }
+
+    fn infer_vec_like_call(&mut self, arg_tys: &[Ty], stage: Stage, span: SourceSpan) -> Ty {
+        if arg_tys.len() < 2 {
+            self.err(
+                CheckErrorKind::TypeMismatch,
+                span,
+                format!(
+                    "`{VEC_LIKE_KERNEL}` expects template vector and at least 1 scalar element"
+                ),
+            );
+            return Ty::scalar_real(stage);
+        }
+        if arg_tys[0].dims.len() != 1 {
+            self.err(
+                CheckErrorKind::DimMismatch,
+                span,
+                format!(
+                    "`{VEC_LIKE_KERNEL}` template must be 1D, got dims {:?}",
+                    arg_tys[0].dims
+                ),
+            );
+            return Ty::scalar_real(stage);
+        }
+        let dim = arg_tys[0].dims[0];
+        let elem_count = arg_tys.len() - 1;
+        if let Some(d) = self.model.dim(dim)
+            && let crate::types::Size::Static(expected) = d.size
+            && elem_count != expected
+        {
+            self.err(
+                CheckErrorKind::DimMismatch,
+                span,
+                format!(
+                    "`{VEC_LIKE_KERNEL}` for static dim `{}` (len {expected}) got {elem_count} element(s)",
+                    d.name
+                ),
+            );
+        }
+        for (i, t) in arg_tys.iter().enumerate().skip(1) {
+            if !t.dims.is_empty() {
+                self.err(
+                    CheckErrorKind::DimMismatch,
+                    span,
+                    format!(
+                        "`{VEC_LIKE_KERNEL}` element argument {i} must be scalar, got dims {:?}",
+                        t.dims
+                    ),
+                );
+            }
+            if t.dtype != Dtype::Real && t.dtype != Dtype::Int {
+                self.err(
+                    CheckErrorKind::TypeMismatch,
+                    span,
+                    format!(
+                        "`{VEC_LIKE_KERNEL}` element argument {i} must be numeric, got {:?}",
+                        t.dtype
+                    ),
+                );
+            }
+        }
+        Ty {
+            dtype: Dtype::Real,
+            dims: vec![dim],
+            support: Support::Real,
+            stage,
+        }
+    }
+
     fn infer_select(&mut self, args: &[ExprId], span: SourceSpan, active_plates: &[DimId]) -> Ty {
         let cond_ty = self.infer_expr(args[0], active_plates, false);
         let refinement = self.select_guard_refinement(args[0]);
@@ -1424,26 +1596,48 @@ impl<'a> Checker<'a> {
                     .map(|min_lb| (GuardBranch::Then, dim, min_lb))
             }
             MapOp::Gt => {
-                let (dim, k) = self.match_plate_index_and_int(lhs, rhs)?;
-                (k >= 0)
-                    .then_some(k)
-                    .and_then(|v| v.checked_add(1))
-                    .map(|min_lb| (GuardBranch::Then, dim, min_lb))
+                if let Some((dim, k)) = self.match_plate_index_and_int(lhs, rhs) {
+                    (k >= 0)
+                        .then_some(k)
+                        .and_then(|v| v.checked_add(1))
+                        .map(|min_lb| (GuardBranch::Then, dim, min_lb))
+                } else {
+                    let (dim, k) = self.match_plate_index_and_int(rhs, lhs)?;
+                    (k >= 1).then_some((GuardBranch::Else, dim, k))
+                }
             }
             MapOp::Lt => {
-                let (dim, k) = self.match_plate_index_and_int(rhs, lhs)?;
-                (k >= 0)
-                    .then_some(k)
-                    .and_then(|v| v.checked_add(1))
-                    .map(|min_lb| (GuardBranch::Then, dim, min_lb))
+                if let Some((dim, k)) = self.match_plate_index_and_int(rhs, lhs) {
+                    (k >= 0)
+                        .then_some(k)
+                        .and_then(|v| v.checked_add(1))
+                        .map(|min_lb| (GuardBranch::Then, dim, min_lb))
+                } else {
+                    let (dim, k) = self.match_plate_index_and_int(lhs, rhs)?;
+                    (k >= 1).then_some((GuardBranch::Else, dim, k))
+                }
             }
             MapOp::Ge => {
-                let (dim, k) = self.match_plate_index_and_int(lhs, rhs)?;
-                (k >= 1).then_some((GuardBranch::Then, dim, k))
+                if let Some((dim, k)) = self.match_plate_index_and_int(lhs, rhs) {
+                    (k >= 1).then_some((GuardBranch::Then, dim, k))
+                } else {
+                    let (dim, k) = self.match_plate_index_and_int(rhs, lhs)?;
+                    (k >= 0)
+                        .then_some(k)
+                        .and_then(|v| v.checked_add(1))
+                        .map(|min_lb| (GuardBranch::Else, dim, min_lb))
+                }
             }
             MapOp::Le => {
-                let (dim, k) = self.match_plate_index_and_int(rhs, lhs)?;
-                (k >= 1).then_some((GuardBranch::Then, dim, k))
+                if let Some((dim, k)) = self.match_plate_index_and_int(rhs, lhs) {
+                    (k >= 1).then_some((GuardBranch::Then, dim, k))
+                } else {
+                    let (dim, k) = self.match_plate_index_and_int(lhs, rhs)?;
+                    (k >= 0)
+                        .then_some(k)
+                        .and_then(|v| v.checked_add(1))
+                        .map(|min_lb| (GuardBranch::Else, dim, min_lb))
+                }
             }
             _ => None,
         }
@@ -2305,6 +2499,210 @@ mod tests {
         assert_eq!(
             n30.to_json(),
             "{\"status\":\"refused\",\"code\":\"N30\",\"counterexample\":{\"t\":0},\"missing_fact\":\"1 <= t\"}"
+        );
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn build_ar2_guard_model(guard_kind: &str) -> Model {
+        let mut m = Model::new("ar2_guard", None, SourceSpan::SYNTHETIC);
+        let time = m.add_dim("t", Size::Static(8), DimKind::Seq, SourceSpan::SYNTHETIC);
+        let y = m.add_var(
+            "y",
+            VarKind::Data,
+            Ty {
+                dtype: Dtype::Real,
+                dims: vec![time],
+                support: Support::Real,
+                stage: Stage::Data,
+            },
+            None,
+            SourceSpan::SYNTHETIC,
+        );
+        let t_idx = m.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::PlateIndex(time),
+                dims: Vec::new(),
+            },
+            SourceSpan::SYNTHETIC,
+        );
+        let zero_f = m.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Const(Literal::Real(0.0)),
+                dims: Vec::new(),
+            },
+            SourceSpan::SYNTHETIC,
+        );
+        let one_f = m.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Const(Literal::Real(1.0)),
+                dims: Vec::new(),
+            },
+            SourceSpan::SYNTHETIC,
+        );
+        let one_i = m.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Const(Literal::Int(1)),
+                dims: Vec::new(),
+            },
+            SourceSpan::SYNTHETIC,
+        );
+        let two_i = m.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Const(Literal::Int(2)),
+                dims: Vec::new(),
+            },
+            SourceSpan::SYNTHETIC,
+        );
+        let y_ref = m.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Ref(y),
+                dims: Vec::new(),
+            },
+            SourceSpan::SYNTHETIC,
+        );
+        let y_t = m.exprs.push(
+            ExprKind::Gather {
+                source: y_ref,
+                dim: time,
+                axis: 0,
+                index: t_idx,
+            },
+            SourceSpan::SYNTHETIC,
+        );
+        let t_m2 = m.exprs.push(
+            ExprKind::Map {
+                op: MapOp::Sub,
+                args: vec![t_idx, two_i],
+            },
+            SourceSpan::SYNTHETIC,
+        );
+        let y_m2 = m.exprs.push(
+            ExprKind::Gather {
+                source: y_ref,
+                dim: time,
+                axis: 0,
+                index: t_m2,
+            },
+            SourceSpan::SYNTHETIC,
+        );
+        let mu = match guard_kind {
+            "ge2" => {
+                let cond = m.exprs.push(
+                    ExprKind::Map {
+                        op: MapOp::Ge,
+                        args: vec![t_idx, two_i],
+                    },
+                    SourceSpan::SYNTHETIC,
+                );
+                m.exprs.push(
+                    ExprKind::Map {
+                        op: MapOp::Select,
+                        args: vec![cond, y_m2, zero_f],
+                    },
+                    SourceSpan::SYNTHETIC,
+                )
+            }
+            "gt1" => {
+                let cond = m.exprs.push(
+                    ExprKind::Map {
+                        op: MapOp::Gt,
+                        args: vec![t_idx, one_i],
+                    },
+                    SourceSpan::SYNTHETIC,
+                );
+                m.exprs.push(
+                    ExprKind::Map {
+                        op: MapOp::Select,
+                        args: vec![cond, y_m2, zero_f],
+                    },
+                    SourceSpan::SYNTHETIC,
+                )
+            }
+            "lt2" => {
+                let cond = m.exprs.push(
+                    ExprKind::Map {
+                        op: MapOp::Lt,
+                        args: vec![t_idx, two_i],
+                    },
+                    SourceSpan::SYNTHETIC,
+                );
+                m.exprs.push(
+                    ExprKind::Map {
+                        op: MapOp::Select,
+                        args: vec![cond, zero_f, y_m2],
+                    },
+                    SourceSpan::SYNTHETIC,
+                )
+            }
+            "le1" => {
+                let cond = m.exprs.push(
+                    ExprKind::Map {
+                        op: MapOp::Le,
+                        args: vec![t_idx, one_i],
+                    },
+                    SourceSpan::SYNTHETIC,
+                );
+                m.exprs.push(
+                    ExprKind::Map {
+                        op: MapOp::Select,
+                        args: vec![cond, zero_f, y_m2],
+                    },
+                    SourceSpan::SYNTHETIC,
+                )
+            }
+            "ge1_bad" => {
+                let cond = m.exprs.push(
+                    ExprKind::Map {
+                        op: MapOp::Ge,
+                        args: vec![t_idx, one_i],
+                    },
+                    SourceSpan::SYNTHETIC,
+                );
+                m.exprs.push(
+                    ExprKind::Map {
+                        op: MapOp::Select,
+                        args: vec![cond, y_m2, zero_f],
+                    },
+                    SourceSpan::SYNTHETIC,
+                )
+            }
+            _ => unreachable!(),
+        };
+        m.add_factor(
+            vec![time],
+            FactorKind::Dist {
+                family: DistFamily::Normal,
+                value: y_t,
+                args: vec![mu, one_f],
+                role: FactorRole::Observed,
+            },
+            SourceSpan::SYNTHETIC,
+        );
+        m
+    }
+
+    #[test]
+    fn accepts_multilag_ar2_guards() {
+        for kind in ["ge2", "gt1", "lt2", "le1"] {
+            let model = build_ar2_guard_model(kind);
+            assert!(
+                check_model(&model).is_ok(),
+                "expected multi-lag AR(2) guard `{kind}` to pass check_model"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_underguarded_ar2_with_t1_counterexample() {
+        let model = build_ar2_guard_model("ge1_bad");
+        let errs = check_model(&model).expect_err("select(t >= 1, y[t - 2], 0) must fail N30");
+        let n30 = errs
+            .iter()
+            .find(|e| e.kind == CheckErrorKind::UnguardedIndex)
+            .expect("expected UnguardedIndex (N30)");
+        assert_eq!(
+            n30.to_json(),
+            "{\"status\":\"refused\",\"code\":\"N30\",\"counterexample\":{\"t\":1},\"missing_fact\":\"2 <= t\"}"
         );
     }
 }

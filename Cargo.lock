@@ -1050,8 +1050,13 @@ name = "numenomics-wasm"
 version = "0.5.3"
 dependencies = [
  "numenomics-algo",
+ "numenomics-cert",
  "numenomics-core",
  "numenomics-diag",
+ "numenomics-model",
+ "numenomics-passes",
+ "numenomics-stan-import",
+ "numenomics-syntax",
  "serde",
  "serde_json",
  "wasm-bindgen",

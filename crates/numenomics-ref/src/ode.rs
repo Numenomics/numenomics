@@ -1,0 +1,637 @@
+//! Pure-Rust adaptive ODE solvers for registered `ExprKind::Call` kernels in `numenomics-ref`.
+//!
+//! Zero dependencies outside `numenomics-model` and `std` (zero shared kernels).
+//!
+//! Supported kernels (all with signature `(y0: real[State], t0: real, ts: real[Time], theta: real[Param]) -> real[Time, State]`):
+//! - `ode_rk45_lotka_volterra`: Adaptive Dormand-Prince RK4(5) (DOPRI5) for Lotka-Volterra predator-prey:
+//!   `du/dt = alpha * u - beta * u * v`, `dv/dt = delta * u * v - gamma * v`,
+//!   with `y0 = [u, v]` (len 2) and `theta = [alpha, beta, gamma, delta]` (len 4).
+//! - `ode_rk45_sir`: Adaptive DOPRI5 for SIR epidemiology:
+//!   `dS/dt = -beta * S * I / N`, `dI/dt = beta * S * I / N - gamma * I`, `dR/dt = gamma * I`,
+//!   with `y0 = [S, I, R]` (len 3) and `theta = [beta, gamma, N]` (len 3).
+//! - `ode_rk45_one_comp_mm`: Adaptive DOPRI5 for 1-compartment Michaelis-Menten PK/PD (`posteriordb` `one_comp_mm_elim_abs`):
+//!   - 2D autonomous form: `y0 = [D, C]` (len 2), `theta = [k_a, K_m, V_m]` (len 3):
+//!     `dD/dt = -k_a * D`, `dC/dt = k_a * D - V_m * C / (K_m + C)`.
+//!   - 1D non-autonomous form: `y0 = [C]` (len 1), `theta = [k_a, K_m, V_m, D0]` (len 4):
+//!     `dC/dt = k_a * D0 * exp(-k_a * (t - t0)) - V_m * C / (K_m + C)`.
+//! - `ode_bdf_two_pool`: Adaptive L-stable implicit TR-BDF2 solver with analytical 2x2 Jacobian
+//!   solves and step-doubling error control for stiff 2-pool linear/feedback soil incubation ODEs
+//!   `dy/dt = A(theta) y`, with `y0 = [C1, C2]` (len 2) and:
+//!   - `theta = [k1, k2, alpha21, alpha12]` (len 4, feedback): `A = [[-k1, alpha12 * k2], [alpha21 * k1, -k2]]`.
+//!   - `theta = [k1, k2, alpha21]` (len 3, series): `A = [[-k1, 0], [alpha21 * k1, -k2]]`.
+
+use crate::tensor::Tensor;
+use numenomics_model::{
+    FaultKind, ODE_BDF_TWO_POOL, ODE_RK45_LOTKA_VOLTERRA, ODE_RK45_ONE_COMP_MM, ODE_RK45_SIR,
+    Outcome, SourceSpan,
+};
+
+const RK45_RTOL: f64 = 1e-10;
+const RK45_ATOL: f64 = 1e-12;
+const RK45_MAX_STEPS: usize = 100_000;
+
+const TRBDF2_RTOL: f64 = 1e-10;
+const TRBDF2_ATOL: f64 = 1e-12;
+const TRBDF2_MAX_STEPS: usize = 200_000;
+
+/// Evaluates one of the registered ODE solver kernels on tensor arguments `(y0, t0, ts, theta)`.
+///
+/// # Errors
+/// Returns [`Outcome::Fault`] on invalid argument shapes, non-increasing `ts`,
+/// non-finite values, domain singularities, or step-limit exhaustion.
+#[allow(clippy::too_many_lines)]
+pub fn eval_ode_kernel(kernel: &str, args: &[Tensor], site: SourceSpan) -> Result<Tensor, Outcome> {
+    if args.len() != 4 {
+        return Err(Outcome::Fault {
+            site,
+            kind: FaultKind::DimensionMismatch,
+            message: format!(
+                "ODE kernel `{kernel}` expects 4 arguments (y0, t0, ts, theta), got {}",
+                args.len()
+            ),
+        });
+    }
+    let y0_t = &args[0];
+    let init_time_t = &args[1];
+    let grid_times_t = &args[2];
+    let theta_t = &args[3];
+
+    if y0_t.dims.len() != 1 || grid_times_t.dims.len() != 1 || theta_t.dims.len() != 1 {
+        return Err(Outcome::Fault {
+            site,
+            kind: FaultKind::DimensionMismatch,
+            message: format!("ODE kernel `{kernel}` expects 1D y0, ts, and theta tensors"),
+        });
+    }
+    let state_dim = y0_t.dims[0];
+    let time_dim = grid_times_t.dims[0];
+
+    let y0 = y0_t.to_f64_vec(site)?;
+    let t0 = init_time_t.to_scalar(site)?.as_f64(site)?;
+    let ts = grid_times_t.to_f64_vec(site)?;
+    let theta = theta_t.to_f64_vec(site)?;
+
+    validate_time_grid(t0, &ts, site)?;
+    validate_finite_slice(&y0, "y0", kernel, site)?;
+    validate_finite_slice(&theta, "theta", kernel, site)?;
+
+    let out_data = match kernel {
+        ODE_RK45_LOTKA_VOLTERRA => {
+            if y0.len() != 2 || theta.len() != 4 {
+                return Err(Outcome::Fault {
+                    site,
+                    kind: FaultKind::DimensionMismatch,
+                    message: format!(
+                        "`{kernel}` expects y0 len 2 and theta len 4, got ({}, {})",
+                        y0.len(),
+                        theta.len()
+                    ),
+                });
+            }
+            let (alpha, beta, gamma, delta) = (theta[0], theta[1], theta[2], theta[3]);
+            solve_dopri5(&y0, t0, &ts, site, |_t, y, dy| {
+                let u = y[0];
+                let v = y[1];
+                dy[0] = alpha * u - beta * u * v;
+                dy[1] = delta * u * v - gamma * v;
+                Ok(())
+            })?
+        }
+        ODE_RK45_SIR => {
+            if y0.len() != 3 || theta.len() != 3 {
+                return Err(Outcome::Fault {
+                    site,
+                    kind: FaultKind::DimensionMismatch,
+                    message: format!(
+                        "`{kernel}` expects y0 len 3 and theta len 3, got ({}, {})",
+                        y0.len(),
+                        theta.len()
+                    ),
+                });
+            }
+            let (beta, gamma, pop) = (theta[0], theta[1], theta[2]);
+            if pop <= 0.0 {
+                return Err(Outcome::Fault {
+                    site,
+                    kind: FaultKind::DomainError,
+                    message: "`ode_rk45_sir` population N must be strictly positive".into(),
+                });
+            }
+            solve_dopri5(&y0, t0, &ts, site, |_t, y, dy| {
+                let s = y[0];
+                let i = y[1];
+                let infection = beta * s * i / pop;
+                let recovery = gamma * i;
+                dy[0] = -infection;
+                dy[1] = infection - recovery;
+                dy[2] = recovery;
+                Ok(())
+            })?
+        }
+        ODE_RK45_ONE_COMP_MM => match (y0.len(), theta.len()) {
+            (2, 3) => {
+                let (k_a, k_m, v_m) = (theta[0], theta[1], theta[2]);
+                solve_dopri5(&y0, t0, &ts, site, |_t, y, dy| {
+                    let depot = y[0];
+                    let conc = y[1];
+                    let denom = k_m + conc;
+                    if denom <= 0.0 {
+                        return Err(Outcome::Fault {
+                            site,
+                            kind: FaultKind::DomainError,
+                            message: "`ode_rk45_one_comp_mm` encountered K_m + C <= 0".into(),
+                        });
+                    }
+                    dy[0] = -k_a * depot;
+                    dy[1] = k_a * depot - v_m * conc / denom;
+                    Ok(())
+                })?
+            }
+            (1, 4) => {
+                let (k_a, k_m, v_m, d0) = (theta[0], theta[1], theta[2], theta[3]);
+                solve_dopri5(&y0, t0, &ts, site, |t, y, dy| {
+                    let conc = y[0];
+                    let denom = k_m + conc;
+                    if denom <= 0.0 {
+                        return Err(Outcome::Fault {
+                            site,
+                            kind: FaultKind::DomainError,
+                            message: "`ode_rk45_one_comp_mm` encountered K_m + C <= 0".into(),
+                        });
+                    }
+                    let absorption = k_a * d0 * (-k_a * (t - t0)).exp();
+                    dy[0] = absorption - v_m * conc / denom;
+                    Ok(())
+                })?
+            }
+            (ny, nt) => {
+                return Err(Outcome::Fault {
+                    site,
+                    kind: FaultKind::DimensionMismatch,
+                    message: format!(
+                        "`{kernel}` expects (y0 len 2, theta len 3) or (y0 len 1, theta len 4), got ({ny}, {nt})"
+                    ),
+                });
+            }
+        },
+        ODE_BDF_TWO_POOL => {
+            if y0.len() != 2 || (theta.len() != 3 && theta.len() != 4) {
+                return Err(Outcome::Fault {
+                    site,
+                    kind: FaultKind::DimensionMismatch,
+                    message: format!(
+                        "`{kernel}` expects y0 len 2 and theta len 3 or 4, got ({}, {})",
+                        y0.len(),
+                        theta.len()
+                    ),
+                });
+            }
+            let k1 = theta[0];
+            let k2 = theta[1];
+            let alpha21 = theta[2];
+            let alpha12 = if theta.len() == 4 { theta[3] } else { 0.0 };
+            let mat = [-k1, alpha12 * k2, alpha21 * k1, -k2];
+            solve_trbdf2_linear2([y0[0], y0[1]], t0, &ts, mat, site)?
+        }
+        other => {
+            return Err(Outcome::Fault {
+                site,
+                kind: FaultKind::UnsupportedOperation,
+                message: format!("unknown ODE kernel `{other}`"),
+            });
+        }
+    };
+
+    Ok(Tensor::from_f64(
+        vec![time_dim, state_dim],
+        vec![ts.len(), y0.len()],
+        &out_data,
+    ))
+}
+
+fn validate_finite_slice(
+    vals: &[f64],
+    label: &str,
+    kernel: &str,
+    site: SourceSpan,
+) -> Result<(), Outcome> {
+    for &v in vals {
+        if !v.is_finite() {
+            return Err(Outcome::Fault {
+                site,
+                kind: if v.is_nan() {
+                    FaultKind::NaN
+                } else {
+                    FaultKind::Infinity
+                },
+                message: format!("non-finite entry in `{label}` for `{kernel}`"),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn validate_time_grid(t0: f64, ts: &[f64], site: SourceSpan) -> Result<(), Outcome> {
+    if !t0.is_finite() {
+        return Err(Outcome::Fault {
+            site,
+            kind: FaultKind::NaN,
+            message: "non-finite initial time t0".into(),
+        });
+    }
+    let mut prev = t0;
+    for (i, &t) in ts.iter().enumerate() {
+        if !t.is_finite() {
+            return Err(Outcome::Fault {
+                site,
+                kind: FaultKind::NaN,
+                message: format!("non-finite output time ts[{i}]"),
+            });
+        }
+        let invalid = if i == 0 { t < prev } else { t <= prev };
+        if invalid {
+            return Err(Outcome::Fault {
+                site,
+                kind: FaultKind::DomainError,
+                message: format!(
+                    "ODE output times `ts` must be strictly increasing and >= t0 (got ts[{i}]={t}, prev={prev})"
+                ),
+            });
+        }
+        prev = t;
+    }
+    Ok(())
+}
+
+/// Adaptive Dormand-Prince RK4(5) (DOPRI5) integrator with FSAL property.
+#[allow(clippy::too_many_lines)]
+fn solve_dopri5<F>(
+    y0: &[f64],
+    t0: f64,
+    ts: &[f64],
+    site: SourceSpan,
+    mut rhs: F,
+) -> Result<Vec<f64>, Outcome>
+where
+    F: FnMut(f64, &[f64], &mut [f64]) -> Result<(), Outcome>,
+{
+    let n = y0.len();
+    let mut out = Vec::with_capacity(ts.len() * n);
+    if ts.is_empty() {
+        return Ok(out);
+    }
+
+    let mut t = t0;
+    let mut y = y0.to_vec();
+    let mut k1 = vec![0.0_f64; n];
+    let mut k2 = vec![0.0_f64; n];
+    let mut k3 = vec![0.0_f64; n];
+    let mut k4 = vec![0.0_f64; n];
+    let mut k5 = vec![0.0_f64; n];
+    let mut k6 = vec![0.0_f64; n];
+    let mut k7 = vec![0.0_f64; n];
+    let mut y_stage = vec![0.0_f64; n];
+    let mut y_next = vec![0.0_f64; n];
+
+    rhs(t, &y, &mut k1)?;
+    let mut step_size = initial_step_size(&y, &k1, ts[ts.len() - 1] - t0);
+    let mut steps = 0usize;
+
+    for &t_target in ts {
+        if t_target <= t {
+            out.extend_from_slice(&y);
+            continue;
+        }
+        while t < t_target {
+            if steps >= RK45_MAX_STEPS {
+                return Err(Outcome::Fault {
+                    site,
+                    kind: FaultKind::BudgetExceeded,
+                    message: format!("RK45 ODE solver exceeded max steps ({RK45_MAX_STEPS})"),
+                });
+            }
+            let remaining = t_target - t;
+            let step = step_size.min(remaining);
+            if step <= 0.0 {
+                return Err(Outcome::Fault {
+                    site,
+                    kind: FaultKind::DomainError,
+                    message: "RK45 step size underflowed to zero".into(),
+                });
+            }
+
+            dopri5_stages(
+                t,
+                step,
+                &y,
+                &k1,
+                &mut k2,
+                &mut k3,
+                &mut k4,
+                &mut k5,
+                &mut k6,
+                &mut k7,
+                &mut y_stage,
+                &mut y_next,
+                &mut rhs,
+            )?;
+            steps += 1;
+
+            let err_norm = dopri5_error_norm(&y, &y_next, &k1, &k3, &k4, &k5, &k6, &k7, step);
+            let hit_target = (remaining - step).abs() <= f64::EPSILON * t_target.abs().max(1.0);
+
+            if err_norm <= 1.0 && y_next.iter().all(|v| v.is_finite()) {
+                t = if hit_target { t_target } else { t + step };
+                y.copy_from_slice(&y_next);
+                k1.copy_from_slice(&k7);
+                let factor = if err_norm <= 0.0 {
+                    5.0
+                } else {
+                    (0.9 * err_norm.powf(-0.2)).clamp(0.2, 5.0)
+                };
+                if !hit_target {
+                    step_size = step * factor;
+                } else if factor > 1.0 {
+                    step_size = step_size.max(step * factor.min(2.0));
+                }
+            } else {
+                let factor = if err_norm.is_finite() && err_norm > 0.0 {
+                    (0.9 * err_norm.powf(-0.25)).clamp(0.1, 0.5)
+                } else {
+                    0.25
+                };
+                step_size = step * factor;
+                if (t + step_size - t).abs() <= 0.0 {
+                    return Err(Outcome::Fault {
+                        site,
+                        kind: FaultKind::BudgetExceeded,
+                        message: "RK45 step size collapsed below machine precision".into(),
+                    });
+                }
+            }
+        }
+        out.extend_from_slice(&y);
+    }
+
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dopri5_stages<F>(
+    t: f64,
+    h: f64,
+    y: &[f64],
+    k1: &[f64],
+    k2: &mut [f64],
+    k3: &mut [f64],
+    k4: &mut [f64],
+    k5: &mut [f64],
+    k6: &mut [f64],
+    k7: &mut [f64],
+    y_stage: &mut [f64],
+    y_next: &mut [f64],
+    rhs: &mut F,
+) -> Result<(), Outcome>
+where
+    F: FnMut(f64, &[f64], &mut [f64]) -> Result<(), Outcome>,
+{
+    let n = y.len();
+    for i in 0..n {
+        y_stage[i] = y[i] + h * (0.2 * k1[i]);
+    }
+    rhs(t + 0.2 * h, y_stage, k2)?;
+
+    for i in 0..n {
+        y_stage[i] = y[i] + h * ((3.0 / 40.0) * k1[i] + (9.0 / 40.0) * k2[i]);
+    }
+    rhs(t + 0.3 * h, y_stage, k3)?;
+
+    for i in 0..n {
+        y_stage[i] =
+            y[i] + h * ((44.0 / 45.0) * k1[i] - (56.0 / 15.0) * k2[i] + (32.0 / 9.0) * k3[i]);
+    }
+    rhs(t + 0.8 * h, y_stage, k4)?;
+
+    for i in 0..n {
+        y_stage[i] = y[i]
+            + h * ((19_372.0 / 6_561.0) * k1[i] - (25_360.0 / 2_187.0) * k2[i]
+                + (64_448.0 / 6_561.0) * k3[i]
+                - (212.0 / 729.0) * k4[i]);
+    }
+    rhs(t + (8.0 / 9.0) * h, y_stage, k5)?;
+
+    for i in 0..n {
+        y_stage[i] = y[i]
+            + h * ((9_017.0 / 3_168.0) * k1[i] - (355.0 / 33.0) * k2[i]
+                + (46_732.0 / 5_247.0) * k3[i]
+                + (49.0 / 176.0) * k4[i]
+                - (5_103.0 / 18_656.0) * k5[i]);
+    }
+    rhs(t + h, y_stage, k6)?;
+
+    for i in 0..n {
+        y_next[i] = y[i]
+            + h * ((35.0 / 384.0) * k1[i] + (500.0 / 1_113.0) * k3[i] + (125.0 / 192.0) * k4[i]
+                - (2_187.0 / 6_784.0) * k5[i]
+                + (11.0 / 84.0) * k6[i]);
+    }
+    rhs(t + h, y_next, k7)?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dopri5_error_norm(
+    y: &[f64],
+    y_next: &[f64],
+    k1: &[f64],
+    k3: &[f64],
+    k4: &[f64],
+    k5: &[f64],
+    k6: &[f64],
+    k7: &[f64],
+    h: f64,
+) -> f64 {
+    let n = y.len();
+    let mut sum_sq = 0.0_f64;
+    for i in 0..n {
+        let err_i = h
+            * ((71.0 / 57_600.0) * k1[i] - (71.0 / 16_695.0) * k3[i] + (71.0 / 1_920.0) * k4[i]
+                - (17_253.0 / 339_200.0) * k5[i]
+                + (22.0 / 525.0) * k6[i]
+                - 0.025 * k7[i]);
+        let scale = RK45_ATOL + RK45_RTOL * y[i].abs().max(y_next[i].abs());
+        let ratio = err_i / scale;
+        sum_sq += ratio * ratio;
+    }
+    #[allow(clippy::cast_precision_loss)]
+    (sum_sq / (n as f64)).sqrt()
+}
+
+fn initial_step_size(y0: &[f64], f0: &[f64], span: f64) -> f64 {
+    let n = y0.len();
+    let mut norm_y = 0.0_f64;
+    let mut norm_f = 0.0_f64;
+    for i in 0..n {
+        let sc = RK45_ATOL + RK45_RTOL * y0[i].abs();
+        norm_y += (y0[i] / sc).powi(2);
+        norm_f += (f0[i] / sc).powi(2);
+    }
+    #[allow(clippy::cast_precision_loss)]
+    let d0 = (norm_y / n as f64).sqrt();
+    #[allow(clippy::cast_precision_loss)]
+    let d1 = (norm_f / n as f64).sqrt();
+    let h0 = if d0 < 1e-5 || d1 < 1e-5 {
+        1e-6 * span.max(1.0)
+    } else {
+        0.01 * (d0 / d1)
+    };
+    h0.clamp(1e-12, span.max(1e-12))
+}
+
+/// Adaptive L-stable implicit TR-BDF2 integrator for stiff 2×2 linear ODEs `dy/dt = A y`.
+///
+/// Uses exact analytical 2×2 linear solves and step-doubling error estimation,
+/// retaining strict L-stability (accepting the 2-half-step TR-BDF2 value directly)
+/// for extreme eigenvalue stiffness ratios (`1e4+`).
+fn solve_trbdf2_linear2(
+    y0: [f64; 2],
+    t0: f64,
+    ts: &[f64],
+    mat: [f64; 4],
+    site: SourceSpan,
+) -> Result<Vec<f64>, Outcome> {
+    let mut out = Vec::with_capacity(ts.len() * 2);
+    if ts.is_empty() {
+        return Ok(out);
+    }
+
+    let mut t = t0;
+    let mut y = y0;
+    let mut step_size = (ts[ts.len() - 1] - t0).max(1e-12) * 1e-3;
+    let mut steps = 0usize;
+
+    for &t_target in ts {
+        if (t_target - t).abs() <= 0.0 {
+            out.extend_from_slice(&y);
+            continue;
+        }
+        while t < t_target {
+            if steps >= TRBDF2_MAX_STEPS {
+                return Err(Outcome::Fault {
+                    site,
+                    kind: FaultKind::BudgetExceeded,
+                    message: format!("TR-BDF2 ODE solver exceeded max steps ({TRBDF2_MAX_STEPS})"),
+                });
+            }
+            let remaining = t_target - t;
+            let step = step_size.min(remaining);
+            if step <= 0.0 {
+                return Err(Outcome::Fault {
+                    site,
+                    kind: FaultKind::DomainError,
+                    message: "TR-BDF2 step size underflowed to zero".into(),
+                });
+            }
+            steps += 1;
+
+            let full = trbdf2_step_linear2(y, mat, step);
+            let half1 = trbdf2_step_linear2(y, mat, 0.5 * step);
+            let half2 = half1.and_then(|mid| trbdf2_step_linear2(mid, mat, 0.5 * step));
+
+            let (Some(y_full), Some(y_half2)) = (full, half2) else {
+                step_size = 0.5 * step;
+                if (t + step_size - t).abs() <= 0.0 {
+                    return Err(Outcome::Fault {
+                        site,
+                        kind: FaultKind::BudgetExceeded,
+                        message: "TR-BDF2 implicit matrix singular down to machine precision"
+                            .into(),
+                    });
+                }
+                continue;
+            };
+
+            let mut sum_sq = 0.0_f64;
+            for i in 0..2 {
+                let err_i = (y_half2[i] - y_full[i]).abs() / 3.0;
+                let scale = TRBDF2_ATOL + TRBDF2_RTOL * y[i].abs().max(y_half2[i].abs());
+                let ratio = err_i / scale;
+                sum_sq += ratio * ratio;
+            }
+            let err_norm = (0.5 * sum_sq).sqrt();
+            let hit_target = (remaining - step).abs() <= f64::EPSILON * t_target.abs().max(1.0);
+
+            if err_norm <= 1.0 && y_half2.iter().all(|v| v.is_finite()) {
+                t = if hit_target { t_target } else { t + step };
+                y = y_half2;
+                let factor = if err_norm <= 0.0 {
+                    4.0
+                } else {
+                    (0.9 * err_norm.powf(-1.0 / 3.0)).clamp(0.25, 4.0)
+                };
+                if !hit_target {
+                    step_size = step * factor;
+                } else if factor > 1.0 {
+                    step_size = step_size.max(step * factor.min(2.0));
+                }
+            } else {
+                let factor = if err_norm.is_finite() && err_norm > 0.0 {
+                    (0.9 * err_norm.powf(-1.0 / 3.0)).clamp(0.1, 0.5)
+                } else {
+                    0.25
+                };
+                step_size = step * factor;
+                if (t + step_size - t).abs() <= 0.0 {
+                    return Err(Outcome::Fault {
+                        site,
+                        kind: FaultKind::BudgetExceeded,
+                        message: "TR-BDF2 step size collapsed below machine precision".into(),
+                    });
+                }
+            }
+        }
+        out.extend_from_slice(&y);
+    }
+
+    Ok(out)
+}
+
+/// Single L-stable TR-BDF2 step for `dy/dt = A y` (`A = [a00, a01, a10, a11]`).
+fn trbdf2_step_linear2(y: [f64; 2], mat: [f64; 4], h: f64) -> Option<[f64; 2]> {
+    let gamma = 2.0 - std::f64::consts::SQRT_2;
+    let d = 0.5 * gamma;
+    let denom_w = gamma * (2.0 - gamma);
+    let c_g = 1.0 / denom_w;
+    let c_n = -((1.0 - gamma) * (1.0 - gamma)) / denom_w;
+
+    let dh = d * h;
+    let [a00, a01, a10, a11] = mat;
+
+    // Shared implicit matrix M = I - d * h * A
+    let m00 = 1.0 - dh * a00;
+    let m01 = -dh * a01;
+    let m10 = -dh * a10;
+    let m11 = 1.0 - dh * a11;
+    let det = m00 * m11 - m01 * m10;
+    if !det.is_finite() || det.abs() <= 1e-30 {
+        return None;
+    }
+
+    // Stage 1 (TR): M * y_g = (I + d * h * A) * y
+    let rhs1_0 = (1.0 + dh * a00) * y[0] + dh * a01 * y[1];
+    let rhs1_1 = dh * a10 * y[0] + (1.0 + dh * a11) * y[1];
+    let yg0 = (m11 * rhs1_0 - m01 * rhs1_1) / det;
+    let yg1 = (-m10 * rhs1_0 + m00 * rhs1_1) / det;
+
+    // Stage 2 (BDF2): M * y_next = c_g * y_g + c_n * y
+    let rhs2_0 = c_g * yg0 + c_n * y[0];
+    let rhs2_1 = c_g * yg1 + c_n * y[1];
+    let yn0 = (m11 * rhs2_0 - m01 * rhs2_1) / det;
+    let yn1 = (-m10 * rhs2_0 + m00 * rhs2_1) / det;
+
+    if yn0.is_finite() && yn1.is_finite() {
+        Some([yn0, yn1])
+    } else {
+        None
+    }
+}

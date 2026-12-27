@@ -312,7 +312,8 @@ pub fn scalar_dist_logp(family: DistFamily, x: f64, args: &[f64], site: SourceSp
         | DistFamily::AsymLaplace
         | DistFamily::InvGaussian
         | DistFamily::GenExtremeValue
-        | DistFamily::VonMises => return scalar_dist_ext_logp(family, x, args, site),
+        | DistFamily::VonMises
+        | DistFamily::Wiener => return scalar_dist_ext_logp(family, x, args, site),
         _ => {
             return Outcome::Fault {
                 site,
@@ -538,6 +539,9 @@ fn scalar_dist_ext_logp(family: DistFamily, x: f64, args: &[f64], site: SourceSp
             }
             -(2.0 * PI).ln() - log_bessel_i0(kappa) + kappa * (x - mu).cos()
         }
+        DistFamily::Wiener => {
+            return wiener_logp(x, args[0], args[1], args[2], args[3], site);
+        }
         _ => {
             return Outcome::Fault {
                 site,
@@ -548,6 +552,135 @@ fn scalar_dist_ext_logp(family: DistFamily, x: f64, args: &[f64], site: SourceSp
     };
 
     check_finite_logp(val, family.as_str(), site)
+}
+
+/// Evaluates the exact normalized upper-boundary Wiener first-passage time log-density
+/// `wiener(y; alpha, tau, beta, delta)` (matching Stan's `wiener_lpdf`) using the
+/// Navarro & Fuss (2009) small-time / large-time series switching with cancellation-free
+/// `expm1` pairing and exact `sin(k * pi * (1 - w))` reflection for `w > 0.5`.
+///
+/// For the lower-boundary first-passage time density, evaluate
+/// `wiener_logp(y, alpha, tau, 1.0 - beta, -delta, site)`.
+#[must_use]
+pub fn wiener_logp(
+    y: f64,
+    alpha: f64,
+    tau: f64,
+    beta: f64,
+    delta: f64,
+    site: SourceSpan,
+) -> Outcome {
+    if !y.is_finite()
+        || !alpha.is_finite()
+        || !tau.is_finite()
+        || !beta.is_finite()
+        || !delta.is_finite()
+    {
+        return Outcome::Fault {
+            site,
+            kind: FaultKind::NaN,
+            message: "non-finite input to `wiener`".into(),
+        };
+    }
+    if alpha <= 0.0 || tau <= 0.0 || beta <= 0.0 || beta >= 1.0 || y <= tau {
+        return Outcome::OutsideSupport;
+    }
+
+    let elapsed = y - tau;
+    let t_star = elapsed / (alpha * alpha);
+    let w = 1.0 - beta; // Upper boundary parameterization (Stan convention).
+
+    let Some(log_f0) = wiener_f0_log(t_star, w) else {
+        return Outcome::Fault {
+            site,
+            kind: FaultKind::NaN,
+            message: "failed to evaluate Wiener series".into(),
+        };
+    };
+
+    let logp = log_f0 + delta * alpha * w - 0.5 * delta * delta * elapsed - 2.0 * alpha.ln();
+    check_finite_logp(logp, "wiener", site)
+}
+
+/// Evaluates `ln f_0(t_star | w)` where `f_0` is the zero-drift unit-boundary
+/// first-passage density at the lower boundary starting from `w in (0, 1)`.
+fn wiener_f0_log(t_star: f64, w: f64) -> Option<f64> {
+    if t_star < 0.2 {
+        wiener_f0_small_log(t_star, w)
+    } else {
+        wiener_f0_large_log(t_star, w)
+    }
+}
+
+fn wiener_f0_small_log(t_star: f64, w: f64) -> Option<f64> {
+    let pref = -0.5 * (2.0 * PI).ln() - 1.5 * t_star.ln();
+    let base = w * w / (2.0 * t_star);
+    let total = if w <= 0.5 {
+        let mut acc = w;
+        for k in 1..=300 {
+            let offset = 2.0 * f64::from(k);
+            let shifted_neg = offset - w;
+            let log_ratio = (w * w - shifted_neg * shifted_neg) / (2.0 * t_star);
+            if log_ratio < -50.0 {
+                break;
+            }
+            let eps = 2.0 * offset * w / t_star;
+            let pair = (offset + w) * (-eps).exp_m1() + 2.0 * w;
+            acc += log_ratio.exp() * pair;
+        }
+        acc
+    } else {
+        let one_minus_w = 1.0 - w;
+        let delta0 = 2.0 * one_minus_w / t_star;
+        let mut acc = w * (-(-delta0).exp_m1()) - 2.0 * one_minus_w * (-delta0).exp();
+        for k in 1..=300 {
+            let kf = f64::from(k);
+            let upper = w + 2.0 * kf;
+            let log_ratio = (w * w - upper * upper) / (2.0 * t_star);
+            if log_ratio < -50.0 {
+                break;
+            }
+            let dk = 2.0 * one_minus_w * (2.0 * kf + 1.0) / t_star;
+            let pair = upper * (-(-dk).exp_m1()) - 2.0 * one_minus_w * (-dk).exp();
+            acc += log_ratio.exp() * pair;
+        }
+        acc
+    };
+
+    if !total.is_finite() || total <= 0.0 {
+        return None;
+    }
+    let val = pref - base + total.ln();
+    val.is_finite().then_some(val)
+}
+
+fn wiener_f0_large_log(t_star: f64, w: f64) -> Option<f64> {
+    let base = 0.5 * PI * PI * t_star;
+    let one_minus_w = 1.0 - w;
+    let mut peak_log = 0.0_f64;
+    let mut total = 0.0_f64;
+    for k in 1..=500 {
+        let kf = f64::from(k);
+        let exponent = -0.5 * (kf * kf - 1.0) * PI * PI * t_star;
+        let log_env = kf.ln() + exponent;
+        if log_env > peak_log {
+            peak_log = log_env;
+        } else if log_env - peak_log < -45.0 {
+            break;
+        }
+        let sin_term = if w <= 0.5 {
+            (kf * PI * w).sin()
+        } else {
+            let sign = if k % 2 == 1 { 1.0 } else { -1.0 };
+            sign * (kf * PI * one_minus_w).sin()
+        };
+        total += kf * sin_term * exponent.exp();
+    }
+    if !total.is_finite() || total <= 0.0 {
+        return None;
+    }
+    let val = PI.ln() - base + total.ln();
+    val.is_finite().then_some(val)
 }
 
 /// Evaluates `dirichlet(alpha)` log-density at simplex vector `x`.

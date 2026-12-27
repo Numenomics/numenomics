@@ -1,0 +1,1134 @@
+//! Thin PPL v2 browser WebAssembly bindings (`numenomics-wasm::ppl`).
+//!
+//! Exposes client-side `.num` checking, canonical formatting, Pass 0–6 `explain()`,
+//! Stan/`brms` import, and live sequential Multinomial NUTS sampling over
+//! [`ReducedPosterior`] strictly through `InferencePlan::prepare(oracle, &ExecutionDevice::wasm())`.
+//!
+//! Zero `unsafe`, zero Rayon/OS threads, and zero `std::time::Instant` calls so the
+//! entire module compiles cleanly for `wasm32-unknown-unknown`.
+
+use core::fmt;
+use numenomics_algo::nuts::run_nuts_local;
+use numenomics_cert::verify_certificate;
+use numenomics_core::oracle::{
+    CapabilitySet, DensityEvaluator, DensityOracle, DensitySemantics, DerivativeSource,
+    EvalOutcome, ExecutionAffinity, GradEvaluator, LocalOracle, OracleDescriptor, OracleError,
+    OracleKind,
+};
+use numenomics_core::plan::{ExecutionDevice, InferencePlan};
+use numenomics_core::result::ResultPayload;
+use numenomics_diag::rhat::rank_split_rhat_and_bulk_ess;
+use numenomics_model::{
+    DecisionStatus, DimId, Draw, Dtype, Evaluator, Evidence, Model, Outcome, Posterior, Size,
+    VarDecl, VarKind,
+};
+use numenomics_passes::{BoundData, CompileOptions, CompiledPlan, ReducedPosterior, compile_plan};
+use numenomics_stan_import::import_stan;
+use numenomics_syntax::{CompileError, ModuleRegistry, compile_source, format_source};
+use serde::Serialize;
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
+use wasm_bindgen::prelude::*;
+
+/// Safe interactive upper bound on parallel-free sequential browser chains.
+const MAX_CHAINS: usize = 4;
+/// Safe interactive upper bound on warmup iterations per chain.
+const MAX_WARMUP: usize = 500;
+/// Safe interactive upper bound on post-warmup draws per chain.
+const MAX_DRAWS: usize = 500;
+/// Maximum number of coordinates summarized per plate/vector when `total_params > LARGE_MODEL_THRESHOLD`.
+const MAX_PLATE_COORDS: usize = 10;
+/// Dimension threshold above which vector summaries are capped to leading hyperparameters + first 10 coords.
+const LARGE_MODEL_THRESHOLD: usize = 32;
+/// Maximum total parameter summary rows returned to keep browser DOM updates snappy.
+const MAX_TOTAL_SUMMARIES: usize = 32;
+
+// ============================================================================
+// Single-Threaded WASM Oracle Adapter over `ReducedPosterior`
+// ============================================================================
+
+struct WasmPosteriorOracle<'a> {
+    posterior: &'a ReducedPosterior,
+    descriptor: OracleDescriptor,
+}
+
+impl fmt::Debug for WasmPosteriorOracle<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WasmPosteriorOracle")
+            .field("descriptor", &self.descriptor)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<'a> WasmPosteriorOracle<'a> {
+    fn new(posterior: &'a ReducedPosterior, model_name: &str) -> Self {
+        let layout = posterior.layout();
+        let mut param_names = Vec::with_capacity(layout.total_dim);
+        for vl in &layout.vars {
+            if vl.len == 1 {
+                param_names.push(vl.name.clone());
+            } else {
+                for k in 0..vl.len {
+                    param_names.push(format!("{}[{k}]", vl.name));
+                }
+            }
+        }
+        let descriptor = OracleDescriptor {
+            name: model_name.to_owned(),
+            dim: layout.total_dim,
+            kind: OracleKind::Density(DensitySemantics::exact_lebesgue()),
+            affinity: ExecutionAffinity::CallerThreadOnly,
+            capabilities: CapabilitySet::LOG_DENSITY | CapabilitySet::GRAD,
+            grad_source: Some(DerivativeSource::Analytical),
+            hessian_source: None,
+            param_names,
+        };
+        Self {
+            posterior,
+            descriptor,
+        }
+    }
+}
+
+struct WasmEvalAdapter {
+    inner: Box<dyn Evaluator>,
+    dim: usize,
+    grad_scratch: Vec<f64>,
+}
+
+impl fmt::Debug for WasmEvalAdapter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WasmEvalAdapter")
+            .field("dim", &self.dim)
+            .finish_non_exhaustive()
+    }
+}
+
+impl DensityEvaluator for WasmEvalAdapter {
+    fn dim(&self) -> usize {
+        self.dim
+    }
+
+    fn log_density(&mut self, theta: &[f64]) -> Result<EvalOutcome<f64>, OracleError> {
+        if theta.len() != self.dim {
+            return Err(OracleError::DimensionMismatch {
+                expected: self.dim,
+                actual: theta.len(),
+            });
+        }
+        map_outcome(self.inner.value_grad(theta, &mut self.grad_scratch))
+    }
+}
+
+impl GradEvaluator for WasmEvalAdapter {
+    fn log_density_grad(
+        &mut self,
+        theta: &[f64],
+        grad_out: &mut [f64],
+    ) -> Result<EvalOutcome<f64>, OracleError> {
+        if theta.len() != self.dim {
+            return Err(OracleError::DimensionMismatch {
+                expected: self.dim,
+                actual: theta.len(),
+            });
+        }
+        if grad_out.len() != self.dim {
+            return Err(OracleError::DimensionMismatch {
+                expected: self.dim,
+                actual: grad_out.len(),
+            });
+        }
+        map_outcome(self.inner.value_grad(theta, grad_out))
+    }
+}
+
+impl LocalOracle for WasmPosteriorOracle<'_> {
+    fn descriptor(&self) -> OracleDescriptor {
+        self.descriptor.clone()
+    }
+}
+
+impl DensityOracle for WasmPosteriorOracle<'_> {
+    type Evaluator<'e>
+        = WasmEvalAdapter
+    where
+        Self: 'e;
+
+    fn acquire_evaluator(&self) -> Result<Self::Evaluator<'_>, OracleError> {
+        let inner = self.posterior.evaluator();
+        let dim = inner.dim();
+        Ok(WasmEvalAdapter {
+            inner,
+            dim,
+            grad_scratch: vec![0.0_f64; dim],
+        })
+    }
+}
+
+fn map_outcome(outcome: Outcome) -> Result<EvalOutcome<f64>, OracleError> {
+    match outcome {
+        Outcome::Finite(v) => Ok(EvalOutcome::Finite(v)),
+        Outcome::OutsideSupport => Ok(EvalOutcome::OutsideSupport),
+        Outcome::Fault {
+            site,
+            kind,
+            message,
+        } => Err(OracleError::DomainError {
+            message: format!("{kind} at {site:?}: {message}"),
+        }),
+    }
+}
+
+// ============================================================================
+// JSON Response Schemas
+// ============================================================================
+
+#[derive(Serialize)]
+struct CheckResponse {
+    ok: bool,
+    stage: Option<&'static str>,
+    hash: Option<String>,
+    model_name: Option<String>,
+    module: Option<String>,
+    dims: Vec<String>,
+    params: usize,
+    data_vars: usize,
+    factors: usize,
+    emits: usize,
+    diagnostics: Vec<Value>,
+}
+
+#[derive(Serialize)]
+struct DecisionJson {
+    pass: u8,
+    rule: String,
+    status: &'static str,
+    reason: String,
+    predicted_cost: Option<f64>,
+    certificate_digest: Option<String>,
+}
+
+#[derive(Serialize)]
+struct ExplainResponse {
+    model_name: String,
+    model_hash: String,
+    optimize: u8,
+    orig_dim: usize,
+    reduced_dim: usize,
+    certificates_verified: usize,
+    eliminations: usize,
+    non_centerings: usize,
+    explain_text: String,
+    decisions: Vec<DecisionJson>,
+}
+
+#[derive(Serialize)]
+struct StanImportResponse {
+    num_source: String,
+    model_hash: String,
+    warnings: Vec<String>,
+    evidence: Evidence,
+}
+
+#[derive(Serialize)]
+struct ParamSummaryJson {
+    name: String,
+    mean: Option<f64>,
+    sd: Option<f64>,
+    q05: Option<f64>,
+    q50: Option<f64>,
+    q95: Option<f64>,
+    rhat: Option<f64>,
+    ess_bulk: f64,
+}
+
+#[derive(Serialize)]
+struct SampleResponse {
+    model_name: String,
+    model_hash: String,
+    orig_dim: usize,
+    reduced_dim: usize,
+    total_params: usize,
+    certificates_verified: usize,
+    chains: usize,
+    warmup: usize,
+    draws: usize,
+    divergences: usize,
+    total_draws: usize,
+    summaries: Vec<ParamSummaryJson>,
+}
+
+// ============================================================================
+// Pure-Rust Core Implementations (Testable Natively Without JS)
+// ============================================================================
+
+/// Pure-Rust core for [`check_num`]: parses, lowers, and Pass-0 validates `.num` source.
+#[must_use]
+pub fn check_num_json(source: &str, model: Option<&str>) -> String {
+    let resp = match compile_source(source, &ModuleRegistry::new(), model) {
+        Ok(m) => {
+            let params = m.vars.iter().filter(|v| v.kind == VarKind::Param).count();
+            let data_vars = m.vars.iter().filter(|v| v.kind == VarKind::Data).count();
+            let dims = m.dims.iter().map(|d| d.name.clone()).collect();
+            CheckResponse {
+                ok: true,
+                stage: None,
+                hash: Some(m.content_hash().to_hex()),
+                model_name: Some(m.name.clone()),
+                module: m.module.clone(),
+                dims,
+                params,
+                data_vars,
+                factors: m.factors.len(),
+                emits: m.emits.len(),
+                diagnostics: Vec::new(),
+            }
+        }
+        Err(err) => {
+            let (stage, diagnostics) = compile_error_diagnostics(&err);
+            CheckResponse {
+                ok: false,
+                stage: Some(stage),
+                hash: None,
+                model_name: None,
+                module: None,
+                dims: Vec::new(),
+                params: 0,
+                data_vars: 0,
+                factors: 0,
+                emits: 0,
+                diagnostics,
+            }
+        }
+    };
+    serde_json::to_string(&resp).unwrap_or_else(|e| {
+        format!(
+            "{{\"ok\":false,\"stage\":\"serialize\",\"diagnostics\":[{{\"kind\":\"SerializeError\",\"message\":\"{}\"}}]}}",
+            escape_json(&e.to_string())
+        )
+    })
+}
+
+/// Pure-Rust core for [`format_num`]: canonically formats `.num` source text.
+///
+/// # Errors
+/// Returns an error string if lexing or parsing fails.
+pub fn format_num_str(source: &str) -> Result<String, String> {
+    format_source(source).map_err(|e| e.to_string())
+}
+
+/// Pure-Rust core for [`explain_num`]: compiles a [`CompiledPlan`], verifies every emitted
+/// certificate via [`verify_certificate`], and returns structured JSON.
+///
+/// # Errors
+/// Returns an error string if compilation, data JSON parsing, or certificate replay fails.
+pub fn explain_num_json(
+    source: &str,
+    data_json: &str,
+    model: Option<&str>,
+    optimize: u8,
+) -> Result<String, String> {
+    let compiled_model =
+        compile_source(source, &ModuleRegistry::new(), model).map_err(|e| e.to_string())?;
+    let bound = parse_data_json(data_json, &compiled_model)?;
+    let plan = compile_plan(
+        &compiled_model,
+        CompileOptions {
+            optimize,
+            certified: true,
+        },
+    )
+    .map_err(|e| e.to_string())?;
+
+    let certificates_verified = verify_all_certificates(&plan)?;
+    let explain_text = plan.explain(&bound.dim_sizes);
+    let orig_dim = count_state_coords(&plan.pre_density.state_vars, &plan.model, &bound.dim_sizes);
+    let reduced_dim = count_state_coords(
+        &plan.post_constrained.state_vars,
+        &plan.model,
+        &bound.dim_sizes,
+    );
+    let decisions = build_decision_list(&plan);
+
+    let resp = ExplainResponse {
+        model_name: compiled_model.name,
+        model_hash: plan.model_hash.to_hex(),
+        optimize,
+        orig_dim,
+        reduced_dim,
+        certificates_verified,
+        eliminations: plan.eliminations.len(),
+        non_centerings: plan.non_centerings.len(),
+        explain_text,
+        decisions,
+    };
+    serde_json::to_string(&resp).map_err(|e| e.to_string())
+}
+
+/// Pure-Rust core for [`import_stan_to_num`]: translates Stan/`brms` source to canonical `.num`.
+///
+/// # Errors
+/// Returns an error string if Stan parsing, unsupported constructs, or `.num` lowering fails.
+pub fn import_stan_to_num_json(
+    stan_source: &str,
+    module_name: Option<&str>,
+    model_name: Option<&str>,
+) -> Result<String, String> {
+    let entry_name = model_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("imported_model");
+    let module = module_name.map(str::trim).filter(|s| !s.is_empty());
+    let imported = import_stan(stan_source, entry_name, module).map_err(|e| e.to_string())?;
+
+    let resp = StanImportResponse {
+        num_source: imported.num_source,
+        model_hash: imported.model.content_hash().to_hex(),
+        warnings: imported.warnings,
+        evidence: imported.evidence,
+    };
+    serde_json::to_string(&resp).map_err(|e| e.to_string())
+}
+
+/// Pure-Rust core for [`sample_num`]: compiles [`ReducedPosterior`], verifies all emitted
+/// certificates, runs sequential Multinomial NUTS on `ExecutionDevice::wasm()`, reconstructs
+/// full-space draws, and summarizes parameters with `rank_split_rhat_and_bulk_ess`.
+///
+/// # Errors
+/// Returns an error string if compilation, data binding, certificate verification,
+/// NUTS execution, or draw reconstruction fails.
+pub fn sample_num_json(
+    source: &str,
+    data_json: &str,
+    model: Option<&str>,
+    chains: usize,
+    warmup: usize,
+    draws: usize,
+    seed: u64,
+) -> Result<String, String> {
+    let n_chains = chains.clamp(1, MAX_CHAINS);
+    let n_warmup = warmup.min(MAX_WARMUP);
+    let n_draws = draws.clamp(1, MAX_DRAWS);
+
+    let compiled_model =
+        compile_source(source, &ModuleRegistry::new(), model).map_err(|e| e.to_string())?;
+    let bound = parse_data_json(data_json, &compiled_model)?;
+    let plan =
+        compile_plan(&compiled_model, CompileOptions::default()).map_err(|e| e.to_string())?;
+
+    let certificates_verified = verify_all_certificates(&plan)?;
+    let orig_dim = count_state_coords(&plan.pre_density.state_vars, &plan.model, &bound.dim_sizes);
+    let reduced_dim = count_state_coords(
+        &plan.post_constrained.state_vars,
+        &plan.model,
+        &bound.dim_sizes,
+    );
+    let model_hash = plan.model_hash.to_hex();
+    let posterior = ReducedPosterior::bind(plan, &bound)?;
+
+    let oracle = WasmPosteriorOracle::new(&posterior, &compiled_model.name);
+    let inf_plan = InferencePlan::nuts(n_chains, n_warmup, n_draws, seed);
+    let prepared = inf_plan
+        .prepare(&oracle, &ExecutionDevice::wasm())
+        .map_err(|e| e.to_string())?;
+    let result = run_nuts_local(prepared).map_err(|e| e.to_string())?;
+
+    let ResultPayload::ChainDraws { data, diagnostics } = result.payload() else {
+        return Err("unexpected non-ChainDraws payload from run_nuts_local".to_owned());
+    };
+
+    let out_chains = data.n_chains();
+    let out_draws = data.n_draws();
+    let total_draws = out_chains * out_draws;
+    let divergences = usize::try_from(diagnostics.n_divergent).unwrap_or(usize::MAX);
+    let q_dim = posterior.layout().total_dim;
+
+    let mut reconstructed = Vec::with_capacity(total_draws);
+    let mut q = vec![0.0_f64; q_dim];
+    for c in 0..out_chains {
+        for d in 0..out_draws {
+            for (p, qp) in q.iter_mut().enumerate() {
+                *qp = data
+                    .get(d, c, p)
+                    .ok_or_else(|| format!("missing draw ({d}, {c}, {p}) in ChainDrawsArchive"))?;
+            }
+            let draw_seed = seed
+                .wrapping_add((u64::try_from(c).unwrap_or(0) << 32) ^ u64::try_from(d).unwrap_or(0))
+                .wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            reconstructed.push(posterior.reconstruct(&q, draw_seed)?);
+        }
+    }
+
+    let summaries = build_summaries(&posterior, &reconstructed, out_chains, out_draws, orig_dim);
+
+    let resp = SampleResponse {
+        model_name: compiled_model.name,
+        model_hash,
+        orig_dim,
+        reduced_dim,
+        total_params: orig_dim,
+        certificates_verified,
+        chains: out_chains,
+        warmup: n_warmup,
+        draws: out_draws,
+        divergences,
+        total_draws,
+        summaries,
+    };
+    serde_json::to_string(&resp).map_err(|e| e.to_string())
+}
+
+// ============================================================================
+// Exported `wasm-bindgen` Entry Points
+// ============================================================================
+
+/// Parses, lowers, and Pass-0 validates a `.num` model, returning compact JSON including
+/// canonical SHA-256 hash and any structured diagnostics (such as `N30` counterexamples).
+#[wasm_bindgen]
+#[must_use]
+#[allow(clippy::needless_pass_by_value)]
+pub fn check_num(source: &str, model: Option<String>) -> String {
+    check_num_json(source, model.as_deref())
+}
+
+/// Canonically formats `.num` source text using `numenomics_syntax::format_source`.
+///
+/// # Errors
+/// Returns a `JsValue` error string if lexing or parsing fails.
+#[wasm_bindgen]
+pub fn format_num(source: &str) -> Result<String, JsValue> {
+    format_num_str(source).map_err(|e| JsValue::from_str(&e))
+}
+
+/// Compiles a `.num` model through Passes `0..=optimize`, verifies every emitted rewrite
+/// certificate via `numenomics_cert::verify_certificate`, and returns compact JSON.
+///
+/// # Errors
+/// Returns a `JsValue` error string on compile, data JSON, or certificate replay failure.
+#[wasm_bindgen]
+#[allow(clippy::needless_pass_by_value)]
+pub fn explain_num(
+    source: &str,
+    data_json: &str,
+    model: Option<String>,
+    optimize: u8,
+) -> Result<String, JsValue> {
+    explain_num_json(source, data_json, model.as_deref(), optimize)
+        .map_err(|e| JsValue::from_str(&e))
+}
+
+/// Translates a supported Stan / `brms` model directly into canonical `.num` source and
+/// returns compact JSON containing `num_source`, `model_hash`, `warnings`, and `evidence`.
+///
+/// # Errors
+/// Returns a `JsValue` error string on parse errors, unsupported constructs, or lowering errors.
+#[wasm_bindgen]
+#[allow(clippy::needless_pass_by_value)]
+pub fn import_stan_to_num(
+    stan_source: &str,
+    module_name: Option<String>,
+    model_name: Option<String>,
+) -> Result<String, JsValue> {
+    import_stan_to_num_json(stan_source, module_name.as_deref(), model_name.as_deref())
+        .map_err(|e| JsValue::from_str(&e))
+}
+
+/// Compiles [`ReducedPosterior`], verifies all certificates, runs sequential Multinomial NUTS
+/// in-browser (clamped to `chains <= 4`, `warmup <= 500`, `draws <= 500`), reconstructs full-space
+/// draws, and returns compact JSON posterior summaries with `R-hat` and bulk ESS.
+///
+/// # Errors
+/// Returns a `JsValue` error string on compile, data binding, certificate verification,
+/// or sampling failures.
+#[wasm_bindgen]
+#[allow(clippy::needless_pass_by_value)]
+pub fn sample_num(
+    source: &str,
+    data_json: &str,
+    model: Option<String>,
+    chains: usize,
+    warmup: usize,
+    draws: usize,
+    seed: u64,
+) -> Result<String, JsValue> {
+    sample_num_json(
+        source,
+        data_json,
+        model.as_deref(),
+        chains,
+        warmup,
+        draws,
+        seed,
+    )
+    .map_err(|e| JsValue::from_str(&e))
+}
+
+// ============================================================================
+// Internal Helpers
+// ============================================================================
+
+fn compile_error_diagnostics(err: &CompileError) -> (&'static str, Vec<Value>) {
+    match err {
+        CompileError::Parse(e) => (
+            "parse",
+            vec![serde_json::json!({
+                "kind": "ParseError",
+                "message": e.to_string(),
+            })],
+        ),
+        CompileError::Lower(e) => (
+            "lower",
+            vec![serde_json::json!({
+                "kind": "LowerError",
+                "message": e.to_string(),
+            })],
+        ),
+        CompileError::Check(errs) => {
+            let diags = errs
+                .iter()
+                .map(|e| {
+                    let mut entry = serde_json::json!({
+                        "kind": e.kind.to_string(),
+                        "span": e.span.to_string(),
+                        "message": e.message,
+                    });
+                    if let (Some(cx_raw), Some(obj)) =
+                        (&e.counterexample_json, entry.as_object_mut())
+                        && let Ok(cx_val) = serde_json::from_str::<Value>(cx_raw)
+                        && let Some(cx_obj) = cx_val.as_object()
+                    {
+                        for (k, v) in cx_obj {
+                            if k != "status" {
+                                obj.insert(k.clone(), v.clone());
+                            }
+                        }
+                    }
+                    entry
+                })
+                .collect();
+            ("check", diags)
+        }
+    }
+}
+
+fn verify_all_certificates(plan: &CompiledPlan) -> Result<usize, String> {
+    let mut verified = 0usize;
+    let mut current = plan.pre_density.clone();
+    for elim in &plan.eliminations {
+        verify_certificate(&current, &elim.rewrite.post, &elim.certificate).map_err(|e| {
+            format!(
+                "Pass 4 certificate verification failed for `{}`: {e}",
+                elim.eliminated_name
+            )
+        })?;
+        current = elim.rewrite.post.clone();
+        verified += 1;
+    }
+    for nc in &plan.non_centerings {
+        verify_certificate(&current, &nc.rewrite.post, &nc.certificate).map_err(|e| {
+            format!(
+                "Pass 5 certificate verification failed for `{}`: {e}",
+                nc.centered_name
+            )
+        })?;
+        current = nc.rewrite.post.clone();
+        verified += 1;
+    }
+    Ok(verified)
+}
+
+fn build_decision_list(plan: &CompiledPlan) -> Vec<DecisionJson> {
+    let mut elim_iter = plan.eliminations.iter();
+    let mut nc_iter = plan.non_centerings.iter();
+    plan.decisions
+        .iter()
+        .map(|d| {
+            let status = match d.status {
+                DecisionStatus::Fired => "fired",
+                DecisionStatus::Refused => "refused",
+                DecisionStatus::Skipped => "skipped",
+            };
+            let certificate_digest = if d.status == DecisionStatus::Fired && d.pass == 4 {
+                elim_iter.next().map(|e| e.certificate.digest.to_hex())
+            } else if d.status == DecisionStatus::Fired && d.pass == 5 {
+                nc_iter.next().map(|nc| nc.certificate.digest.to_hex())
+            } else {
+                None
+            };
+            DecisionJson {
+                pass: d.pass,
+                rule: d.rule.to_string(),
+                status,
+                reason: d.reason.clone(),
+                predicted_cost: d.predicted_cost,
+                certificate_digest,
+            }
+        })
+        .collect()
+}
+
+fn build_summaries(
+    posterior: &ReducedPosterior,
+    draws: &[Draw],
+    n_chains: usize,
+    n_draws: usize,
+    orig_dim: usize,
+) -> Vec<ParamSummaryJson> {
+    let Some(first) = draws.first() else {
+        return Vec::new();
+    };
+    let plan = posterior.plan();
+    let nc_z_names: BTreeSet<&str> = plan
+        .non_centerings
+        .iter()
+        .map(|nc| nc.non_centered_name.as_str())
+        .collect();
+    let cap_vectors = orig_dim > LARGE_MODEL_THRESHOLD;
+    let total = draws.len();
+    let mut chain_buf = vec![0.0_f64; total];
+    let mut summaries = Vec::new();
+    let mut seen_vars: BTreeSet<&str> = BTreeSet::new();
+
+    // 1. Leading hyperparameters / surviving state variables (skip raw `*_z` in favor of centered name).
+    for var in &plan.post_constrained.state_vars {
+        if nc_z_names.contains(var.name.as_str()) {
+            continue;
+        }
+        seen_vars.insert(var.name.as_str());
+        if let Some(vals) = first.values.get(&var.name) {
+            push_var_summaries(
+                &var.name,
+                vals.len(),
+                cap_vectors,
+                draws,
+                n_chains,
+                n_draws,
+                &mut chain_buf,
+                &mut summaries,
+            );
+        }
+    }
+
+    // 2. Reconstructed eliminated (`LogQuad`) and non-centered original variables.
+    for elim in &plan.eliminations {
+        let name = elim.eliminated_name.as_str();
+        if seen_vars.insert(name)
+            && let Some(vals) = first.values.get(name)
+        {
+            push_var_summaries(
+                name,
+                vals.len(),
+                cap_vectors,
+                draws,
+                n_chains,
+                n_draws,
+                &mut chain_buf,
+                &mut summaries,
+            );
+        }
+    }
+    for nc in &plan.non_centerings {
+        let name = nc.centered_name.as_str();
+        if seen_vars.insert(name)
+            && let Some(vals) = first.values.get(name)
+        {
+            push_var_summaries(
+                name,
+                vals.len(),
+                cap_vectors,
+                draws,
+                n_chains,
+                n_draws,
+                &mut chain_buf,
+                &mut summaries,
+            );
+        }
+    }
+
+    summaries
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_var_summaries(
+    var_name: &str,
+    len: usize,
+    cap_vectors: bool,
+    draws: &[Draw],
+    n_chains: usize,
+    n_draws: usize,
+    chain_buf: &mut [f64],
+    out: &mut Vec<ParamSummaryJson>,
+) {
+    let limit = if cap_vectors && len > 1 {
+        len.min(MAX_PLATE_COORDS)
+    } else {
+        len
+    };
+    for k in 0..limit {
+        if out.len() >= MAX_TOTAL_SUMMARIES {
+            break;
+        }
+        for (slot, draw) in draws.iter().enumerate() {
+            chain_buf[slot] = draw
+                .values
+                .get(var_name)
+                .and_then(|v| v.get(k))
+                .copied()
+                .unwrap_or(f64::NAN);
+        }
+        let label = if len == 1 {
+            var_name.to_owned()
+        } else {
+            format!("{var_name}[{k}]")
+        };
+        out.push(summarize_chains(&label, chain_buf, n_chains, n_draws));
+    }
+}
+
+fn summarize_chains(name: &str, flat: &[f64], n_chains: usize, n_draws: usize) -> ParamSummaryJson {
+    let total = flat.len();
+    #[allow(clippy::cast_precision_loss)]
+    let n_f = total as f64;
+    let mean = flat.iter().sum::<f64>() / n_f;
+    let sd = if total > 1 {
+        let var = flat.iter().map(|&x| (x - mean) * (x - mean)).sum::<f64>() / (n_f - 1.0);
+        var.sqrt()
+    } else {
+        0.0
+    };
+
+    let mut sorted: Vec<f64> = flat.iter().copied().filter(|x| x.is_finite()).collect();
+    sorted.sort_by(f64::total_cmp);
+    let q05 = quantile_sorted(&sorted, 0.05);
+    let q50 = quantile_sorted(&sorted, 0.50);
+    let q95 = quantile_sorted(&sorted, 0.95);
+
+    let chain_slices: Vec<&[f64]> = (0..n_chains)
+        .map(|c| &flat[c * n_draws..(c + 1) * n_draws])
+        .collect();
+    let (rhat_res, ess_bulk) = rank_split_rhat_and_bulk_ess(&chain_slices);
+
+    ParamSummaryJson {
+        name: name.to_owned(),
+        mean: finite_opt(mean),
+        sd: finite_opt(sd),
+        q05: finite_opt(q05),
+        q50: finite_opt(q50),
+        q95: finite_opt(q95),
+        rhat: finite_opt(rhat_res.value),
+        ess_bulk: if ess_bulk.is_finite() { ess_bulk } else { 0.0 },
+    }
+}
+
+fn quantile_sorted(sorted: &[f64], p: f64) -> f64 {
+    if sorted.is_empty() {
+        return f64::NAN;
+    }
+    if sorted.len() == 1 {
+        return sorted[0];
+    }
+    #[allow(clippy::cast_precision_loss)]
+    let pos = p * ((sorted.len() - 1) as f64);
+    #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+    let lo = pos.floor() as usize;
+    let hi = (lo + 1).min(sorted.len() - 1);
+    #[allow(clippy::cast_precision_loss)]
+    let frac = pos - (lo as f64);
+    sorted[lo] * (1.0 - frac) + sorted[hi] * frac
+}
+
+fn finite_opt(v: f64) -> Option<f64> {
+    if v.is_finite() { Some(v) } else { None }
+}
+
+fn parse_data_json(data_json: &str, model: &Model) -> Result<BoundData, String> {
+    let trimmed = data_json.trim();
+    if trimmed.is_empty() {
+        return Ok(BoundData::new());
+    }
+    let val: Value =
+        serde_json::from_str(trimmed).map_err(|e| format!("invalid data JSON: {e}"))?;
+    let obj = val
+        .as_object()
+        .ok_or_else(|| "data JSON root must be an object".to_owned())?;
+
+    let mut bound = BoundData::new();
+    if let Some(dims_val) = obj.get("dims") {
+        let dims_obj = dims_val
+            .as_object()
+            .ok_or_else(|| "data JSON field `dims` must be an object".to_owned())?;
+        for (name, size_val) in dims_obj {
+            bound.dim_sizes.insert(
+                name.clone(),
+                value_as_usize(size_val, &format!("dims.{name}"))?,
+            );
+        }
+    }
+
+    for (key, item) in obj {
+        if key == "dims" {
+            continue;
+        }
+        match item {
+            Value::Array(arr) => {
+                if is_int_like_var(model, key) {
+                    let mut ints = Vec::with_capacity(arr.len());
+                    for (idx, elem) in arr.iter().enumerate() {
+                        ints.push(value_as_i64(elem, &format!("{key}[{idx}]"))?);
+                    }
+                    bound.ints.insert(key.clone(), ints);
+                } else {
+                    let mut reals = Vec::with_capacity(arr.len());
+                    for (idx, elem) in arr.iter().enumerate() {
+                        reals.push(value_as_f64(elem, &format!("{key}[{idx}]"))?);
+                    }
+                    bound.reals.insert(key.clone(), reals);
+                }
+            }
+            Value::Number(_) => {
+                if is_dynamic_dim_name(model, key) && model.var_by_name(key).is_none() {
+                    bound
+                        .dim_sizes
+                        .insert(key.clone(), value_as_usize(item, key)?);
+                } else if is_int_like_var(model, key) {
+                    bound
+                        .ints
+                        .insert(key.clone(), vec![value_as_i64(item, key)?]);
+                } else {
+                    bound
+                        .reals
+                        .insert(key.clone(), vec![value_as_f64(item, key)?]);
+                }
+            }
+            other => {
+                return Err(format!(
+                    "unsupported JSON value for `{key}`: expected number or array, got {other}"
+                ));
+            }
+        }
+    }
+
+    Ok(bound)
+}
+
+fn is_int_like_var(model: &Model, name: &str) -> bool {
+    model
+        .var_by_name(name)
+        .is_some_and(|v| matches!(v.ty.dtype, Dtype::Int | Dtype::Index(_)))
+}
+
+fn is_dynamic_dim_name(model: &Model, name: &str) -> bool {
+    model.dims.iter().any(|d| match &d.size {
+        Size::Dynamic(dyn_name) => dyn_name == name || d.name == name,
+        Size::Static(_) => false,
+    })
+}
+
+fn value_as_usize(val: &Value, ctx: &str) -> Result<usize, String> {
+    let raw = val
+        .as_u64()
+        .ok_or_else(|| format!("expected non-negative integer for `{ctx}`, got {val}"))?;
+    usize::try_from(raw).map_err(|_| format!("integer overflow for `{ctx}`: {raw}"))
+}
+
+fn value_as_i64(val: &Value, ctx: &str) -> Result<i64, String> {
+    val.as_i64()
+        .ok_or_else(|| format!("expected integer for `{ctx}`, got {val}"))
+}
+
+fn value_as_f64(val: &Value, ctx: &str) -> Result<f64, String> {
+    let f = val
+        .as_f64()
+        .ok_or_else(|| format!("expected number for `{ctx}`, got {val}"))?;
+    if !f.is_finite() {
+        return Err(format!("non-finite number for `{ctx}`"));
+    }
+    Ok(f)
+}
+
+fn count_state_coords(
+    vars: &[VarDecl],
+    model: &Model,
+    dim_sizes: &BTreeMap<String, usize>,
+) -> usize {
+    let mut total = 0usize;
+    for v in vars {
+        let mut prod = 1usize;
+        for &did in &v.ty.dims {
+            prod *= resolve_dim_len(model, did, dim_sizes);
+        }
+        total += prod;
+    }
+    total
+}
+
+fn resolve_dim_len(model: &Model, dim_id: DimId, dim_sizes: &BTreeMap<String, usize>) -> usize {
+    let Some(d) = model.dim(dim_id) else {
+        return 1;
+    };
+    match &d.size {
+        Size::Static(n) => *n,
+        Size::Dynamic(name) => dim_sizes.get(name).copied().unwrap_or(1),
+    }
+}
+
+fn escape_json(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SCHOOLS_NUM: &str = r"
+module demo.schools
+
+model schools[School, Obs](
+    school: index[School][Obs],
+    y: real[Obs]
+) {
+    mu ~ normal(0, 5)
+    tau: positive ~ half_normal(5)
+    sigma: positive ~ exponential(1)
+    plate g in School {
+        alpha[g] ~ normal(mu, tau)
+    }
+    plate i in Obs {
+        observe y[i] ~ normal(alpha[school[i]], sigma)
+    }
+    emit school_mean = alpha
+}
+";
+
+    const SCHOOLS_STAN: &str = r"
+data {
+  int<lower=1> School;
+  int<lower=1> Obs;
+  array[Obs] int<lower=1, upper=School> school;
+  vector[Obs] y;
+}
+parameters {
+  real mu;
+  real<lower=0> tau;
+  real<lower=0> sigma;
+  vector[School] alpha;
+}
+model {
+  mu ~ normal(0, 5);
+  tau ~ normal(0, 5);
+  sigma ~ exponential(1);
+  alpha ~ normal(mu, tau);
+  y ~ normal(alpha[school], sigma);
+}
+generated quantities {
+  vector[School] school_mean = alpha;
+}
+";
+
+    const UNGUARDED_HMM: &str = r"model bad_hmm[seq Time, State](
+    pi: simplex[State],
+    trans: simplex[State][State],
+    mu: real[State],
+    sigma: positive,
+    y: real[Time]
+) {
+    plate t in Time {
+        z[t]: finite[State] ~ categorical(trans[z[t - 1]])
+        observe y[t] ~ normal(mu[z[t]], sigma)
+    }
+}
+";
+
+    #[test]
+    fn wasm_ppl_check_explain_and_stan_import_roundtrip() {
+        let ok_raw = check_num_json(SCHOOLS_NUM, Some("schools"));
+        let ok_v: Value = serde_json::from_str(&ok_raw).expect("valid check JSON");
+        assert_eq!(ok_v["ok"], true);
+        assert_eq!(ok_v["model_name"], "schools");
+        assert_eq!(ok_v["params"], 4);
+        assert_eq!(ok_v["diagnostics"].as_array().map(Vec::len), Some(0));
+
+        let bad_raw = check_num_json(UNGUARDED_HMM, None);
+        let bad_v: Value = serde_json::from_str(&bad_raw).expect("valid N30 check JSON");
+        assert_eq!(bad_v["ok"], false);
+        assert!(
+            bad_v["diagnostics"]
+                .as_array()
+                .expect("diags")
+                .iter()
+                .any(|d| d["code"] == "N30"),
+            "expected N30 diagnostic, got {bad_raw}"
+        );
+
+        let explain_raw = explain_num_json(
+            SCHOOLS_NUM,
+            r#"{"School":10000,"Obs":50000}"#,
+            Some("schools"),
+            6,
+        )
+        .expect("explain_num_json");
+        let explain_v: Value = serde_json::from_str(&explain_raw).expect("valid explain JSON");
+        assert_eq!(explain_v["orig_dim"], 10_003);
+        assert_eq!(explain_v["reduced_dim"], 3);
+        assert_eq!(explain_v["certificates_verified"], 1);
+
+        let import_raw =
+            import_stan_to_num_json(SCHOOLS_STAN, Some("demo.schools"), Some("schools"))
+                .expect("import_stan_to_num_json");
+        let import_v: Value = serde_json::from_str(&import_raw).expect("valid import JSON");
+        assert_eq!(import_v["model_hash"], ok_v["hash"]);
+        let formatted = format_num_str(import_v["num_source"].as_str().expect("num_source"))
+            .expect("format roundtrip");
+        assert_eq!(
+            formatted,
+            import_v["num_source"].as_str().expect("num_source")
+        );
+    }
+
+    #[test]
+    fn wasm_ppl_sample_schools_collapses_and_reconstructs() {
+        let data_json = r#"{
+            "dims": { "School": 8, "Obs": 8 },
+            "school": [0, 1, 2, 3, 4, 5, 6, 7],
+            "y": [28.0, 8.0, -3.0, 7.0, -1.0, 1.0, 18.0, 12.0]
+        }"#;
+        let raw = sample_num_json(SCHOOLS_NUM, data_json, Some("schools"), 2, 50, 60, 42)
+            .expect("sample_num_json");
+        let v: Value = serde_json::from_str(&raw).expect("valid sample JSON");
+        assert_eq!(v["model_name"], "schools");
+        assert_eq!(v["orig_dim"], 11);
+        assert_eq!(v["reduced_dim"], 3);
+        assert_eq!(v["total_params"], 11);
+        assert_eq!(v["certificates_verified"], 1);
+        assert_eq!(v["total_draws"], 120);
+
+        let summaries = v["summaries"].as_array().expect("summaries array");
+        assert!(
+            summaries.iter().any(|s| s["name"] == "mu"),
+            "missing mu summary: {summaries:?}"
+        );
+        assert!(
+            summaries.iter().any(|s| s["name"] == "tau"),
+            "missing tau summary: {summaries:?}"
+        );
+        assert!(
+            summaries.iter().any(|s| s["name"] == "sigma"),
+            "missing sigma summary: {summaries:?}"
+        );
+        assert!(
+            summaries.iter().any(|s| s["name"] == "alpha[0]"),
+            "missing reconstructed alpha[0] summary: {summaries:?}"
+        );
+    }
+}

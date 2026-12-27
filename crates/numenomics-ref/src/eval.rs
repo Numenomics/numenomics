@@ -13,7 +13,7 @@ use crate::tensor::{Scalar, Tensor, compute_strides, eval_contract, unflatten};
 use numenomics_model::{
     Atom, DimId, DistFamily, DistModifier, Dtype, Evaluator, ExprId, ExprKind, FactorKind,
     FaultKind, GpKernel, Layout, LinOp, Literal, MapOp, Model, Outcome, ScanOutput, Size,
-    SourceSpan, Support, VarId, VarKind, VarLayout,
+    SourceSpan, Support, VEC_LIKE_KERNEL, VarId, VarKind, VarLayout, is_ode_kernel,
 };
 use std::collections::BTreeMap;
 
@@ -1346,11 +1346,65 @@ impl<'a> EvalContext<'a> {
                     Ok(carry)
                 }
             }
-            ExprKind::Call { kernel, .. } => Err(Outcome::Fault {
-                site,
-                kind: FaultKind::UnsupportedOperation,
-                message: format!("unregistered kernel call `{kernel}` in reference interpreter"),
-            }),
+            ExprKind::Call { kernel, args } => {
+                if is_ode_kernel(&kernel.0) {
+                    let mut evaluated = Vec::with_capacity(args.len());
+                    for a in args {
+                        evaluated.push(self.eval_expr(a)?);
+                    }
+                    crate::ode::eval_ode_kernel(&kernel.0, &evaluated, site)
+                } else if kernel.0 == VEC_LIKE_KERNEL {
+                    if args.len() < 2 {
+                        return Err(Outcome::Fault {
+                            site,
+                            kind: FaultKind::DimensionMismatch,
+                            message: format!(
+                                "`{VEC_LIKE_KERNEL}` expects template vector and at least 1 element"
+                            ),
+                        });
+                    }
+                    let tmpl = self.eval_expr(args[0])?;
+                    if tmpl.dims.len() != 1 {
+                        return Err(Outcome::Fault {
+                            site,
+                            kind: FaultKind::DimensionMismatch,
+                            message: format!(
+                                "`{VEC_LIKE_KERNEL}` template must be 1D, got shape {:?}",
+                                tmpl.shape
+                            ),
+                        });
+                    }
+                    let expected_len = tmpl.shape[0];
+                    if args.len() - 1 != expected_len {
+                        return Err(Outcome::Fault {
+                            site,
+                            kind: FaultKind::DimensionMismatch,
+                            message: format!(
+                                "`{VEC_LIKE_KERNEL}` expected {expected_len} element(s), got {}",
+                                args.len() - 1
+                            ),
+                        });
+                    }
+                    let mut data = Vec::with_capacity(expected_len);
+                    for &a in &args[1..] {
+                        let s = self.eval_expr(a)?.to_scalar(site)?;
+                        data.push(Scalar::Real(s.as_f64(site)?));
+                    }
+                    Ok(Tensor {
+                        dims: tmpl.dims,
+                        shape: tmpl.shape,
+                        data,
+                    })
+                } else {
+                    Err(Outcome::Fault {
+                        site,
+                        kind: FaultKind::UnsupportedOperation,
+                        message: format!(
+                            "unregistered kernel call `{kernel}` in reference interpreter"
+                        ),
+                    })
+                }
+            }
         }
     }
 
