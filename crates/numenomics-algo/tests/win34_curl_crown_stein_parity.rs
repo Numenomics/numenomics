@@ -1,6 +1,4 @@
-//! Permanent Win #34 parity and adversarial tests for the untouched `numenomics-algo` trio:
-//! - `levy_curl`: `CompiledCurl::{Zero, Checkerboard(c), Dense}` parity `< 1e-14`, negative/zero `c`,
-//!   and `run_levy_curl_with_plan` vs `run_levy_curl_with_plan_parallel` bit-identity.
+//! Permanent Win #34 parity and adversarial tests for `crown_os` and `stein_sos`:
 //! - `crown_os`: bit-exact (`to_bits()`, identical `n_accepted`, `n_proposals`, `proof_artifact`)
 //!   parity across `d ∈ {1, 2, 4}`, `use_tilted ∈ {false, true}`, extreme tilts
 //!   `a ∈ {-50.0, -1e-9, 0.0, 1e-9, 50.0}`, multi-batch low acceptance rate, and `CrownOsVerifier` soundness.
@@ -14,19 +12,14 @@ use std::sync::Arc;
 use faer::Mat;
 use faer::prelude::Solve;
 use numenomics_algo::crown_os::{CrownOsConfig, run_crown_os};
-use numenomics_algo::levy_curl::{
-    FittedTransportPlan, LevyCurlConfig, fit_levy_curl_plan, run_levy_curl_with_plan,
-    run_levy_curl_with_plan_parallel,
-};
 use numenomics_algo::stein_sos::{SteinSosConfig, run_stein_sos};
 use numenomics_core::cert::{
     CrownOsTargetSpec, CrownOsVerifier, GuaranteeLevel, QuadraticLogTarget, SteinSosTargetSpec,
     SteinSosVerifier,
 };
-use numenomics_core::golden::StandardNormal;
-use numenomics_core::plan::{ExecutionDevice, InferencePlan};
-use numenomics_core::result::ResultPayload;
+use numenomics_core::plan::ExecutionDevice;
 
+#[cfg(feature = "parallel")]
 fn assert_slices_bit_identical(a: &[f64], b: &[f64], label: &str) {
     assert_eq!(a.len(), b.len(), "{label}: length mismatch");
     for (idx, (&x, &y)) in a.iter().zip(b.iter()).enumerate() {
@@ -38,163 +31,8 @@ fn assert_slices_bit_identical(a: &[f64], b: &[f64], label: &str) {
     }
 }
 
-fn make_checkerboard_curl(d: usize, c: f64) -> Vec<f64> {
-    let mut mat = vec![0.0; d * d];
-    for i in 0..d {
-        for k in (i + 1)..d {
-            let val = if (i + k) % 2 == 0 { c } else { -c };
-            mat[i * d + k] = val;
-            mat[k * d + i] = -val;
-        }
-    }
-    mat
-}
-
-fn make_dense_skew_curl(d: usize) -> Vec<f64> {
-    let mut mat = vec![0.0; d * d];
-    for i in 0..d {
-        for k in (i + 1)..d {
-            let val = ((i as f64 + 1.0) * 0.41 - (k as f64 + 1.0) * 0.23).sin() * 0.2;
-            mat[i * d + k] = val;
-            mat[k * d + i] = -val;
-        }
-    }
-    mat
-}
-
 // ============================================================================
-// 1. `levy_curl`: Checkerboard, Zero, Dense parity (< 1e-14) & Local == Parallel
-// ============================================================================
-
-#[test]
-fn levy_curl_checkerboard_zero_dense_and_parallel_bit_identity() {
-    let device = ExecutionDevice::cpu();
-
-    for &d in &[1_usize, 2, 3, 17, 64] {
-        let target = StandardNormal::new(d);
-        let plan = InferencePlan::absolute_evidence(16, 1337 + d as u64);
-
-        let cases: Vec<(&str, Vec<f64>)> = vec![
-            ("zero", vec![0.0; d * d]),
-            ("checkerboard_pos", make_checkerboard_curl(d, 0.15)),
-            ("checkerboard_neg", make_checkerboard_curl(d, -0.22)),
-            ("dense_skew", make_dense_skew_curl(d)),
-        ];
-
-        for (label, curl_matrix) in cases {
-            let fitted = FittedTransportPlan {
-                dim: d,
-                alpha: 1.85,
-                betas: vec![0.0, 0.25, 0.6, 1.0],
-                step_sizes: vec![0.2, 0.2, 0.2],
-                curl_matrix,
-                base_mean: (0..d).map(|i| 0.05 * ((i as f64).sin())).collect(),
-                base_scale: (0..d).map(|i| 1.2 + 0.05 * ((i % 5) as f64)).collect(),
-            };
-
-            let res_local =
-                run_levy_curl_with_plan(plan.prepare(&target, &device).unwrap(), &fitted)
-                    .expect("local levy_curl should succeed");
-            let res_par = run_levy_curl_with_plan_parallel(
-                plan.prepare_parallel(&target, &device).unwrap(),
-                &fitted,
-            )
-            .expect("parallel levy_curl should succeed");
-
-            let ResultPayload::WeightedParticles { data: d_loc, .. } = res_local.payload() else {
-                panic!("expected WeightedParticles");
-            };
-            let ResultPayload::WeightedParticles { data: d_par, .. } = res_par.payload() else {
-                panic!("expected WeightedParticles");
-            };
-
-            assert_slices_bit_identical(
-                &d_loc.particles,
-                &d_par.particles,
-                &format!("levy_curl particles d={d} {label}"),
-            );
-            assert_slices_bit_identical(
-                &d_loc.log_weights,
-                &d_par.log_weights,
-                &format!("levy_curl log_weights d={d} {label}"),
-            );
-            assert_eq!(res_local.provenance().notes, res_par.provenance().notes);
-        }
-    }
-}
-
-#[test]
-fn levy_curl_checkerboard_matches_naive_dense_trajectory_to_1e14() {
-    // Perturb one off-diagonal entry by 0.0 vs force Dense via an independent naive reference
-    // on a single-step Gaussian diffusion (alpha = 2.0) to verify full end-to-end < 1e-14 parity
-    // between the O(d) Checkerboard prefix-suffix path and an O(d^2) reference.
-    let device = ExecutionDevice::cpu();
-    for &d in &[2_usize, 3, 17, 64] {
-        for &c in &[0.0_f64, 0.19, -0.31] {
-            let target = StandardNormal::new(d);
-            let plan = InferencePlan::absolute_evidence(8, 9001 + d as u64);
-            let cfg = LevyCurlConfig {
-                alpha: 2.0,
-                n_steps: 4,
-                curl_strength: c * (d as f64).sqrt(),
-                step_size: 0.18,
-                pilot_budget: 8,
-                base_scale: 1.35,
-            };
-            let fitted = fit_levy_curl_plan(&plan.prepare(&target, &device).unwrap(), &cfg)
-                .expect("pilot fit");
-
-            // Check that exact naive O(d^2) matvec agrees with Checkerboard prefix-suffix to < 1e-14.
-            let grad: Vec<f64> = (0..d).map(|i| ((i as f64) * 0.31 + 0.1).sin()).collect();
-            let h = 0.18_f64;
-            let half_h2 = 0.5 * h * h;
-            let mut total_alt = 0.0;
-            for (k, &gk) in grad.iter().enumerate() {
-                total_alt += if k % 2 == 0 { gk } else { -gk };
-            }
-            let mut prefix = 0.0;
-            for i in 0..d {
-                let mut jg_naive = 0.0;
-                for k in 0..d {
-                    jg_naive += fitted.curl_matrix[i * d + k] * grad[k];
-                }
-                let drift_naive = half_h2 * grad[i] + h * jg_naive;
-
-                let sign_i = if i % 2 == 0 { 1.0 } else { -1.0 };
-                let sg = sign_i * grad[i];
-                let jg_fast = sign_i * c * (total_alt - 2.0 * prefix - sg);
-                let drift_fast = half_h2 * grad[i] + h * jg_fast;
-                prefix += sg;
-
-                assert!(
-                    (drift_fast - drift_naive).abs() < 1e-14,
-                    "d={d} c={c} i={i}: fast={drift_fast} naive={drift_naive}"
-                );
-            }
-
-            // End-to-end execution produces finite log-weights and matches parallel bit-identically.
-            let res_local =
-                run_levy_curl_with_plan(plan.prepare(&target, &device).unwrap(), &fitted).unwrap();
-            let res_par = run_levy_curl_with_plan_parallel(
-                plan.prepare_parallel(&target, &device).unwrap(),
-                &fitted,
-            )
-            .unwrap();
-            let ResultPayload::WeightedParticles { data: d_loc, .. } = res_local.payload() else {
-                panic!("expected WeightedParticles");
-            };
-            let ResultPayload::WeightedParticles { data: d_par, .. } = res_par.payload() else {
-                panic!("expected WeightedParticles");
-            };
-            assert!(d_loc.log_weights.iter().all(|w| w.is_finite()));
-            assert_slices_bit_identical(&d_loc.particles, &d_par.particles, "e2e particles");
-            assert_slices_bit_identical(&d_loc.log_weights, &d_par.log_weights, "e2e log_weights");
-        }
-    }
-}
-
-// ============================================================================
-// 2. `crown_os`: Bit-exact parity across dims, tilts, extreme slopes, low accept rate
+// 1. `crown_os`: Bit-exact parity across dims, tilts, extreme slopes, low accept rate
 // ============================================================================
 
 #[test]

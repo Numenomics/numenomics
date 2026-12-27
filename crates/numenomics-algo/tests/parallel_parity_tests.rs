@@ -15,7 +15,6 @@ use numenomics_algo::jet_sheaf::{
     AffineChartSpec, JetSheafConfig, run_jet_sheaf_fd_fallback, run_jet_sheaf_fd_fallback_parallel,
     run_jet_sheaf_local, run_jet_sheaf_parallel,
 };
-use numenomics_algo::levy_curl::{LevyCurlConfig, run_levy_curl_local, run_levy_curl_parallel};
 use numenomics_algo::nuts::{
     NutsConfig, run_nuts_local_with_config, run_nuts_parallel, run_nuts_plan_local,
     run_nuts_plan_parallel,
@@ -210,25 +209,6 @@ fn jet_sheaf_local_vs_parallel_bit_identical() {
     )
     .unwrap();
     assert_weighted_particles_bit_identical(&res_fd_local, &res_fd_par, "Jet-Sheaf FD");
-}
-
-#[test]
-fn levy_curl_local_vs_parallel_bit_identical() {
-    let target = CorrelatedGaussian::bivariate([0.8, -0.4], 0.6).expect("valid bivariate");
-    let device = ExecutionDevice::cpu();
-    let plan = InferencePlan::absolute_evidence(128, 4242);
-    let config = LevyCurlConfig {
-        n_steps: 8,
-        pilot_budget: 16,
-        ..LevyCurlConfig::default()
-    };
-
-    let res_local = run_levy_curl_local(plan.prepare(&target, &device).unwrap(), &config).unwrap();
-    let res_par =
-        run_levy_curl_parallel(plan.prepare_parallel(&target, &device).unwrap(), &config).unwrap();
-
-    assert_weighted_particles_bit_identical(&res_local, &res_par, "Levy-Curl");
-    assert_eq!(res_local.provenance().notes, res_par.provenance().notes);
 }
 
 #[test]

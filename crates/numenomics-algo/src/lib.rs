@@ -10,21 +10,15 @@
 
 mod math;
 
-pub mod aegis_abi;
-pub mod bayes_afl;
 pub mod cascade;
 pub mod cascade_opt;
 pub mod cascade_pde;
 pub mod cascade_pdmp;
 pub mod cascade_sbi;
 pub mod coalescence;
-pub mod compiler_reparam;
 pub mod crown_os;
-pub mod fep_graph;
-pub mod genbayes;
 pub mod importance;
 pub mod jet_sheaf;
-pub mod levy_curl;
 pub mod mams;
 pub mod nuts;
 pub mod polished_inla;

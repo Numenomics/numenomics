@@ -69,17 +69,6 @@ pub(crate) fn mvt_log_norm(dim: usize, df: f64, log_det_l_cov: f64) -> f64 {
     lgamma(f64::midpoint(df, d_f)) - lgamma(0.5 * df) - 0.5 * d_f * (df * PI).ln() - log_det_l_cov
 }
 
-/// Exact log-density of multivariate Gaussian `N(mean, diag(scale^2))`.
-#[must_use]
-pub(crate) fn diag_gaussian_log_density(x: &[f64], mean: &[f64], scale: &[f64]) -> f64 {
-    let mut lp = 0.0;
-    for ((&xi, &mi), &si) in x.iter().zip(mean.iter()).zip(scale.iter()) {
-        let z = (xi - mi) / si;
-        lp += -HALF_LN_2PI - si.ln() - 0.5 * z * z;
-    }
-    lp
-}
-
 /// Exact log-density of multivariate Student-`t(df, mean, diag(scale^2))` (elliptical multivariate `t`).
 #[allow(clippy::cast_precision_loss, dead_code)]
 #[must_use]
@@ -97,28 +86,6 @@ pub(crate) fn diag_mvt_log_density(x: &[f64], mean: &[f64], scale: &[f64], df: f
         - 0.5 * d * (df * PI).ln()
         - log_det_scale
         - f64::midpoint(df, d) * (quad / df).ln_1p()
-}
-
-/// Exact log-density of multivariate Student-`t(df, mean, Sigma)` given lower Cholesky `L` of `Sigma` (`Sigma = L L^T`).
-#[allow(clippy::cast_precision_loss)]
-#[must_use]
-pub(crate) fn chol_mvt_log_density(x: &[f64], mean: &[f64], chol_l: &Mat<f64>, df: f64) -> f64 {
-    let d = x.len();
-    let d_f = d as f64;
-    // Forward solve L * z = x - mean via faer blocked triangular solve (Par::Seq).
-    let mut z = Vec::with_capacity(d);
-    let mut log_det_l = 0.0;
-    for i in 0..d {
-        z.push(x[i] - mean[i]);
-        log_det_l += chol_l[(i, i)].ln();
-    }
-    solve_lower_in_place(chol_l, &mut z);
-    let quad = numenomics_core::simd::dot(&z, &z);
-    lgamma(f64::midpoint(df, d_f))
-        - lgamma(0.5 * df)
-        - 0.5 * d_f * (df * PI).ln()
-        - log_det_l
-        - f64::midpoint(df, d_f) * (quad / df).ln_1p()
 }
 
 /// Lower Cholesky factor `L` of `a = L L^T`, reading the lower triangle of `a` only; the strict
@@ -351,7 +318,7 @@ mod tests {
         clippy::many_single_char_names,
         clippy::similar_names
     )]
-    fn solve_triangular_and_mvt_accuracy_across_dims_and_edges() {
+    fn solve_triangular_accuracy_across_dims_and_edges() {
         // Empty case.
         let l0 = Mat::<f64>::zeros(0, 0);
         let mut b0: Vec<f64> = Vec::new();
@@ -394,31 +361,9 @@ mod tests {
                     y[i]
                 );
             }
-
-            // Verify chol_mvt_log_density matches scalar reference.
-            let mean: Vec<f64> = (0..d).map(|_| 0.25 * rng.normal_f64()).collect();
-            let pt: Vec<f64> = (0..d).map(|_| rng.normal_f64()).collect();
-            let got = chol_mvt_log_density(&pt, &mean, &l, 7.0);
-            let mut z_ref = vec![0.0; d];
-            let mut log_det_l = 0.0;
-            for i in 0..d {
-                let mut s = pt[i] - mean[i];
-                for j in 0..i {
-                    s -= l[(i, j)] * z_ref[j];
-                }
-                z_ref[i] = s / l[(i, i)];
-                log_det_l += l[(i, i)].ln();
-            }
-            let quad_ref: f64 = z_ref.iter().map(|v| v * v).sum();
-            let want = mvt_log_norm(d, 7.0, log_det_l)
-                - f64::midpoint(7.0, d as f64) * (quad_ref / 7.0).ln_1p();
-            assert!(
-                (got - want).abs() < 1e-11 * want.abs().max(1.0),
-                "d={d} mvt_log_density: got={got} want={want}"
-            );
         }
 
-        // Extreme scales (1e-100, 1e100) and NaN/Inf do not panic.
+        // Extreme scales (1e-100, 1e100) do not panic.
         for scale in [1e-100_f64, 1e100_f64] {
             let mut l = Mat::<f64>::zeros(2, 2);
             l[(0, 0)] = scale;
@@ -427,11 +372,6 @@ mod tests {
             solve_lower_in_place(&l, &mut b);
             assert!((b[0] - 1.0).abs() < 1e-12 && (b[1] + 2.0).abs() < 1e-12);
         }
-        let mut l_nan = Mat::<f64>::zeros(2, 2);
-        l_nan[(0, 0)] = f64::NAN;
-        l_nan[(1, 1)] = 1.0;
-        let lp_nan = chol_mvt_log_density(&[0.0, 0.0], &[0.0, 0.0], &l_nan, 5.0);
-        assert!(lp_nan.is_nan());
     }
 
     #[test]
