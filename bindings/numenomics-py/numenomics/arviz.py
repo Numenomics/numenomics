@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import json
 import re
-from typing import Any, Mapping
-
-import numpy as np
+from typing import TYPE_CHECKING, Any, Mapping
 
 from .ppl import NumFit, _native_module
+
+if TYPE_CHECKING:
+    import numpy as np
 
 _INDEXED_RE = re.compile(r"^([^\[]+)\[([0-9,\s]+)\]$")
 
@@ -35,6 +36,8 @@ def _group_posterior_draws(
     - `["u[0,0]", "u[0,1]", "u[1,0]", "u[1,1]"]` -> `{"u": shape (chains, draws, 2, 2)}`
     """
     n_chains, n_draws, n_params = draws_cdp.shape
+    import numpy as np
+
     if len(param_names) != n_params:
         raise ValueError(
             f"param_names length {len(param_names)} does not match draw columns {n_params}"
@@ -89,6 +92,8 @@ def _group_posterior_draws(
 def _reshape_stat_array(
     val: Any, n_chains: int, n_draws: int, name: str
 ) -> np.ndarray:
+    import numpy as np
+
     arr = np.asarray(val)
     if arr.shape == (n_chains, n_draws):
         return arr
@@ -139,6 +144,7 @@ def to_arviz(
         raise TypeError(f"to_arviz() expects a NumFit instance, got {type(fit).__name__}")
 
     az = _require_arviz()
+    import numpy as np
 
     raw_draws = np.asarray(fit.draws, dtype=np.float64)
     if raw_draws.ndim != 2 or raw_draws.shape[0] == 0:

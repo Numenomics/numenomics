@@ -13,9 +13,10 @@ import math
 import re
 from contextlib import ExitStack
 from dataclasses import dataclass, field
-from typing import Any, Callable, Iterator
+from typing import TYPE_CHECKING, Any, Callable, Iterator
 
-import numpy as np
+if TYPE_CHECKING:
+    import numpy as np
 
 from .ppl import (
     Bool,
@@ -93,32 +94,39 @@ def _sanitize_ident(raw: str, used: set[str], prefix: str = "v_") -> str:
     return candidate
 
 
-def _require_numpyro_jax() -> tuple[Any, Any, Any, Any, Any]:
+def _require_numpyro_jax() -> tuple[Any, Any, Any, Any, Any, Any]:
     try:
         import jax
         import jax.numpy as jnp
+        import numpy as np
         import numpyro
         import numpyro.distributions as dist
         from numpyro import handlers
     except ImportError as exc:
         raise ImportError(
-            "from_numpyro() requires `jax` and `numpyro`; install them with "
-            "`pip install jax numpyro`"
+            "from_numpyro() requires `numpy`, `jax`, and `numpyro`; install them with "
+            "`pip install numpy jax numpyro`"
         ) from exc
-    return jax, jnp, numpyro, dist, handlers
+    return np, jax, jnp, numpyro, dist, handlers
 
 
 def _is_array_like(val: Any) -> bool:
+    import numpy as np
+
     return isinstance(val, np.ndarray) or hasattr(val, "__jax_array__") or (
         hasattr(val, "shape") and hasattr(val, "dtype") and hasattr(val, "ndim")
     )
 
 
 def _to_numpy(val: Any) -> np.ndarray:
+    import numpy as np
+
     return np.asarray(val)
 
 
 def _to_json_data(arr: np.ndarray, *, is_int: bool = False) -> Any:
+    import numpy as np
+
     if arr.ndim == 0:
         return int(arr.item()) if is_int else float(arr.item())
     if is_int:
@@ -127,10 +135,14 @@ def _to_json_data(arr: np.ndarray, *, is_int: bool = False) -> Any:
 
 
 def _is_scalar(val: Any) -> bool:
+    import numpy as np
+
     return isinstance(val, (bool, int, float, np.bool_, np.integer, np.floating))
 
 
 def _py_scalar(val: Any) -> bool | int | float:
+    import numpy as np
+
     if isinstance(val, (bool, np.bool_)):
         return bool(val)
     if isinstance(val, (int, np.integer)):
@@ -188,6 +200,8 @@ def _constant_scalar(arr: np.ndarray | None) -> bool | int | float | None:
     flat = arr.reshape(-1)
     if flat.size == 0:
         return None
+    import numpy as np
+
     first = flat[0]
     if np.all(flat == first):
         return _py_scalar(first)
@@ -197,6 +211,8 @@ def _constant_scalar(arr: np.ndarray | None) -> bool | int | float | None:
 def _all_finite(arr: np.ndarray) -> bool:
     if arr.dtype.kind == "b" or arr.dtype.kind in ("i", "u"):
         return True
+    import numpy as np
+
     return bool(np.all(np.isfinite(arr)))
 
 
@@ -679,7 +695,9 @@ class _NumPyroTranslator:
         name: str | None = None,
         module: str | None = None,
     ) -> None:
-        self.jax, self.jnp, self.numpyro, self.dist, self.handlers = _require_numpyro_jax()
+        self.np, self.jax, self.jnp, self.numpyro, self.dist, self.handlers = (
+            _require_numpyro_jax()
+        )
         self.model_fn = model_fn
         self.args = args
         self.kwargs = kwargs
@@ -928,6 +946,7 @@ class _NumPyroTranslator:
     # ---------------------------------------------------- Pass 2: Jaxpr capture
 
     def _pass2_capture_jaxpr(self) -> Any:
+        np = self.np
         jax = self.jax
         jnp = self.jnp
         dist_mod = self.dist
@@ -1363,7 +1382,7 @@ class _NumPyroTranslator:
     def _lookup_atom(self, atom: Any, env: dict[Any, _Node]) -> _Node:
         if hasattr(atom, "val"):
             # jax.extend.core.Literal / jax.core.Literal
-            arr = np.asarray(atom.val)
+            arr = self.np.asarray(atom.val)
             return self._const_node(arr)
         return env[atom]
 
@@ -1442,6 +1461,7 @@ class _NumPyroTranslator:
         params: dict[str, Any],
         outvars: list[Any],
     ) -> list[_Node]:
+        np = self.np
         out_aval = outvars[0].aval if outvars else None
         out_shape = tuple(int(s) for s in out_aval.shape) if out_aval is not None else ()
         out_dtype = np.dtype(out_aval.dtype) if out_aval is not None else np.dtype(np.float64)
@@ -1859,6 +1879,7 @@ class _NumPyroTranslator:
         params: dict[str, Any],
         outvars: list[Any],
     ) -> list[_Node]:
+        np = self.np
         name = str(params.get("name", ""))
         sub_closed = params.get("jaxpr") or params.get("call_jaxpr")
         out_aval = outvars[0].aval if outvars else None
@@ -2022,6 +2043,7 @@ class _NumPyroTranslator:
         out_shape: tuple[int, ...],
         out_dtype: np.dtype[Any],
     ) -> _Node:
+        np = self.np
         dnums = params["dimension_numbers"]
         collapsed = tuple(int(d) for d in dnums.collapsed_slice_dims)
         start_map = tuple(int(d) for d in dnums.start_index_map)
@@ -2255,6 +2277,7 @@ class _NumPyroTranslator:
     def _is_proven_cholesky(self, node: _Node) -> bool:
         """True iff `node` is proven lower-triangular with strictly positive diagonal."""
         if node.const_val is not None:
+            np = self.np
             arr = node.const_val
             if arr.ndim == 2 and arr.shape[0] == arr.shape[1]:
                 upper = np.triu(arr, k=1)
@@ -2734,6 +2757,7 @@ class _NumPyroTranslator:
         site_dims: tuple[str, ...],
         out_nodes: list[_Node],
     ) -> tuple[str, list[_Node], tuple[_Node | None, _Node | None] | None]:
+        np = self.np
         assert site.dist_info is not None
         cd = site.dist_info
         spec = _NUM_DISTS[cd.num_family]

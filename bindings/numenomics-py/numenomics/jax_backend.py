@@ -7,11 +7,12 @@ custom differential-equation solvers, or arbitrary user-defined JAX functions.
 
 from __future__ import annotations
 
-from typing import Any, Callable, Mapping, Sequence
-
-import numpy as np
+from typing import TYPE_CHECKING, Any, Callable, Mapping, Sequence
 
 from .ppl import NumFit, _native_module
+
+if TYPE_CHECKING:
+    import numpy as np
 
 
 def _require_jax() -> tuple[Any, Any, Any]:
@@ -28,6 +29,8 @@ def _require_jax() -> tuple[Any, Any, Any]:
 
 def _pytree_param_names(params: Mapping[str, Any]) -> list[str]:
     """Generate canonical `NumFit` column names matching `jax.flatten_util.ravel_pytree` order."""
+    import numpy as np
+
     # `jax.tree_util.tree_flatten` traverses dicts in sorted key order.
     names: list[str] = []
     for key in sorted(params.keys()):
@@ -51,6 +54,8 @@ def _build_summaries(
     ess_bulks: Sequence[float],
 ) -> list[dict[str, Any]]:
     """Build `numfit/v1`-compatible parameter summary records from chain-major draws."""
+    import numpy as np
+
     summaries: list[dict[str, Any]] = []
     for col, name in enumerate(param_names):
         vals = draws_chain_major[:, col]
@@ -129,6 +134,7 @@ def sample_jax(
         )
 
     jax, jnp, flatten_util = _require_jax()
+    import numpy as np
 
     # Determine dimensionality, PyTree flattening, and canonical parameter names.
     if isinstance(init_dim_or_params, bool):
