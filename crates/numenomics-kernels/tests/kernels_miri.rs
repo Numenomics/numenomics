@@ -872,3 +872,34 @@ fn warmup_split_contracts() {
     assert_eq!(v06_search_share(9_000_000, 30_000_000), 9_000_000);
     assert_eq!(v06_kernel_warmup_share(0, 21_000_000), 8_400_000);
 }
+
+#[test]
+fn midpoint_uniform23_numerator_contracts() {
+    use numenomics_kernels::soa_index::midpoint_uniform23_numerator;
+    let edges = [
+        0_u32,
+        1,
+        511,
+        512,
+        513,
+        1023,
+        1024,
+        (1 << 23) - 1,
+        u32::MAX / 2,
+        u32::MAX - 512,
+        u32::MAX - 511,
+        u32::MAX - 1,
+        u32::MAX,
+    ];
+    for w in edges {
+        let num = midpoint_uniform23_numerator(w);
+        assert_eq!(num, (w >> 9) * 2 + 1, "w={w}");
+        assert!((1..(1 << 24)).contains(&num), "w={w} num={num}");
+        assert_eq!(num % 2, 1, "w={w} num={num}");
+        #[allow(clippy::cast_precision_loss)]
+        let u = (num as f32) * (1.0_f32 / 16_777_216.0_f32);
+        assert!(u > 0.0_f32 && u < 1.0_f32, "w={w} u={u}");
+    }
+    assert_eq!(midpoint_uniform23_numerator(0), 1);
+    assert_eq!(midpoint_uniform23_numerator(u32::MAX), (1 << 24) - 1);
+}

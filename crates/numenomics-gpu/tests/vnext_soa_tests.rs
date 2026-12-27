@@ -14,7 +14,8 @@ use numenomics_gpu::vnext_soa::{
     SoaParticleBuffer, TemperedSmcSoaConfig, VnextKernelChoice, allow_f32_forces,
     estimate_f32_roundoff_energy_err, measure_free_width_curve, optimal_csir_candidates,
     run_batched_block_csir_soa, run_persistent_chees_hmc_soa, run_waste_free_tempered_smc_soa,
-    select_kernel_by_wall_clock, validate_vnext_wgsl_shaders,
+    select_force_precision_from_pilot, select_kernel_by_wall_clock, u32_to_open_uniform_f32,
+    validate_vnext_wgsl_shaders,
 };
 
 // ============================================================================
@@ -409,11 +410,14 @@ fn waste_free_tempered_smc_recovers_exact_log_z_and_bimodal_weights() {
         weight_a: true_weight_a,
     };
 
-    // Run 4 independent seeds to estimate SE of log Z_hat and verify |log Z_hat - 0| <= 2 SE.
+    // Run 12 independent seeds to estimate SE of log Z_hat and verify |log Z_hat - 0| <= 2.5 SE
+    // and unbiased bimodal weight recovery within ±0.05.
+    let n_reps = 12_u64;
+    let n_reps_f = f64::from(u32::try_from(n_reps).expect("small"));
     let mut log_zs = Vec::new();
     let mut mode_a_fracs = Vec::new();
 
-    for rep in 0..4_u64 {
+    for rep in 0..n_reps {
         let cfg = TemperedSmcSoaConfig {
             n_particles: 2048,
             n_ancestors: 512, // waste-free: P = 4 chain length per ancestor
@@ -450,19 +454,19 @@ fn waste_free_tempered_smc_recovers_exact_log_z_and_bimodal_weights() {
         mode_a_fracs.push((count_a as f64) / (n as f64));
     }
 
-    let mean_log_z = log_zs.iter().sum::<f64>() / 4.0;
+    let mean_log_z = log_zs.iter().sum::<f64>() / n_reps_f;
     let var_log_z = log_zs
         .iter()
         .map(|&z| (z - mean_log_z).powi(2))
         .sum::<f64>()
-        / 3.0;
-    let se_log_z = (var_log_z / 4.0).sqrt().max(0.03);
+        / (n_reps_f - 1.0);
+    let se_log_z = (var_log_z / n_reps_f).sqrt().max(0.03);
     assert!(
         mean_log_z.abs() <= 2.5 * se_log_z + 0.08,
         "log Z_hat={mean_log_z:.4} (SE={se_log_z:.4}) deviated from exact 0.0"
     );
 
-    let mean_weight_a = mode_a_fracs.iter().sum::<f64>() / 4.0;
+    let mean_weight_a = mode_a_fracs.iter().sum::<f64>() / n_reps_f;
     assert!(
         (mean_weight_a - true_weight_a).abs() < 0.05,
         "recovered mode A weight {mean_weight_a:.4} vs exact {true_weight_a}"
@@ -1090,4 +1094,326 @@ fn s18_extreme_scale_gaussian_falls_back_to_f64_forces() {
     // Miri-found overflow guards: huge dimensions & cost ratios never panic or wrap.
     assert!(SoaParticleBuffer::new(1 << 31, 1 << 30, 32).is_err());
     assert_eq!(optimal_csir_candidates(0.0, 1e40, 1, 1.0), usize::MAX);
+}
+
+// ============================================================================
+// Issue #185: Auto Precision Detailed Balance, Substream Isolation,
+//             23-bit Open Uniform, Inv-Mass Validation & Divergence Reporting
+// ============================================================================
+
+#[test]
+fn issue_185_auto_precision_reversibility_across_precision_boundary() {
+    // 1D N(0, 1): gradient magnitude |g(q)| = |q|.
+    // Set integrator_err_budget so the f32/f64 Auto gate sits right around |q| ~ 1.0,
+    // ensuring a single leapfrog rollout crosses the precision boundary from f32 to f64.
+    let target = AnisotropicGaussianTarget {
+        mean: vec![0.0],
+        inv_var: vec![1.0],
+    };
+    let eps = 0.25;
+    let n_leapfrog = 6;
+    let budget = estimate_f32_roundoff_energy_err(1, n_leapfrog, eps, 1.0) / 0.1;
+
+    let mut q = SoaParticleBuffer::with_default_align(1, 2).expect("q");
+    let mut p = SoaParticleBuffer::with_default_align(1, 2).expect("p");
+    // Particle 0 starts inside f32 region (|q| = 0.2) with positive momentum pushing across |q| > 1.
+    // Particle 1 starts far in f64 region (|q| = 5.0) to verify zero cross-particle coupling!
+    q.set(0, 0, 0.2);
+    p.set(0, 0, 2.2);
+    q.set(0, 1, 5.0);
+    p.set(0, 1, -0.5);
+
+    let rev_cfg = CheesHmcSoaConfig {
+        n_steps: 1,
+        n_leapfrog,
+        step_size: eps,
+        momentum_persistence: 1.0 - 1e-15,
+        halton_jitter: false,
+        inv_mass_diag: Vec::new(),
+        force_precision: ForcePrecisionMode::Auto {
+            integrator_err_budget: budget,
+        },
+        seed: 18501,
+        step_offset: 0,
+    };
+    let fwd = run_persistent_chees_hmc_soa(&target, &mut q, &mut p, &rev_cfg).expect("fwd");
+    assert!(
+        fwd.used_f32_forces,
+        "particle 0 must have exercised f32 kicks inside |q| < 1"
+    );
+    assert!(
+        q.get(0, 0).abs() > 1.0,
+        "particle 0 must cross the Auto precision boundary |q|=1, got {}",
+        q.get(0, 0)
+    );
+    // Reverse momenta and run exact reverse leg.
+    for idx in 0..2 {
+        p.set(0, idx, -p.get(0, idx));
+    }
+    let _bwd = run_persistent_chees_hmc_soa(&target, &mut q, &mut p, &rev_cfg).expect("bwd");
+    assert!(
+        (q.get(0, 0) - 0.2).abs() < 1e-6,
+        "reversibility across Auto boundary failed for particle 0: q={}",
+        q.get(0, 0)
+    );
+    assert!(
+        (p.get(0, 0) + 2.2).abs() < 1e-6,
+        "momentum reversibility across Auto boundary failed for particle 0: p={}",
+        p.get(0, 0)
+    );
+}
+
+#[test]
+fn issue_185_auto_precision_zero_boundary_flux_and_partition_invariance() {
+    let target = AnisotropicGaussianTarget {
+        mean: vec![0.0],
+        inv_var: vec![1.0],
+    };
+    let n_particles = 256;
+    let eps = 0.2;
+    let n_leapfrog = 5;
+    // Place the Auto f32/f64 boundary right inside the N(0, 1) bulk at |q| ~ 0.8.
+    let budget = estimate_f32_roundoff_energy_err(1, n_leapfrog, eps, 0.8) / 0.1;
+
+    // 1. Partition invariance: 1 x 8 steps vs 8 x 1 steps must be 100% bit-identical!
+    let mut q_one = SoaParticleBuffer::with_default_align(1, n_particles).expect("q_one");
+    let mut p_one = SoaParticleBuffer::with_default_align(1, n_particles).expect("p_one");
+    let mut rng =
+        numenomics_core::rng::Substream::new(18502, numenomics_core::rng::PhaseDomain::Pilot, 0, 0);
+    for idx in 0..n_particles {
+        q_one.set(0, idx, rng.normal_f64());
+        p_one.set(0, idx, rng.normal_f64());
+    }
+    let mut q_split = q_one.clone();
+    let mut p_split = p_one.clone();
+
+    let cfg_one = CheesHmcSoaConfig {
+        n_steps: 8,
+        n_leapfrog,
+        step_size: eps,
+        momentum_persistence: 0.5,
+        halton_jitter: true,
+        inv_mass_diag: Vec::new(),
+        force_precision: ForcePrecisionMode::Auto {
+            integrator_err_budget: budget,
+        },
+        seed: 18503,
+        step_offset: 0,
+    };
+    let r_one =
+        run_persistent_chees_hmc_soa(&target, &mut q_one, &mut p_one, &cfg_one).expect("1x8 run");
+    for s in 0..8_u64 {
+        let cfg_step = CheesHmcSoaConfig {
+            n_steps: 1,
+            step_offset: s,
+            ..cfg_one.clone()
+        };
+        let _ = run_persistent_chees_hmc_soa(&target, &mut q_split, &mut p_split, &cfg_step)
+            .expect("1-step run");
+    }
+    assert_eq!(
+        q_one.to_aos(),
+        q_split.to_aos(),
+        "Auto precision must be bit-identical under 1xN vs Nx1 partitioning"
+    );
+    assert_eq!(p_one.to_aos(), p_split.to_aos());
+    assert_eq!(r_one.n_divergent, 0);
+
+    // 2. Stationary boundary flux check from exact N(0, 1) draws across the |q|=0.8 boundary.
+    let cfg_flux = CheesHmcSoaConfig {
+        n_steps: 80,
+        ..cfg_one
+    };
+    let res =
+        run_persistent_chees_hmc_soa(&target, &mut q_one, &mut p_one, &cfg_flux).expect("flux run");
+    assert!(res.used_f32_forces);
+    assert_eq!(res.n_divergent, 0);
+    assert!(
+        res.final_means[0].abs() < 0.2,
+        "stationary Auto mean drift across boundary: {}",
+        res.final_means[0]
+    );
+    assert!(
+        (res.final_vars[0] - 1.0).abs() < 0.25,
+        "stationary Auto var drift across boundary: {}",
+        res.final_vars[0]
+    );
+
+    // 3. Pilot precision selector returns frozen Fp64 or MixedFp32ForcesDoubleFloatMh.
+    let frozen = select_force_precision_from_pilot(&target, &q_one, &cfg_flux, 0.05)
+        .expect("pilot selector");
+    assert!(matches!(
+        frozen,
+        ForcePrecisionMode::Fp64 | ForcePrecisionMode::MixedFp32ForcesDoubleFloatMh
+    ));
+}
+
+#[test]
+fn issue_185_open_uniform_inv_mass_validation_and_divergences() {
+    // 1. 23-bit midpoint open uniform strictly in (0, 1) for all extreme u32 values.
+    for w in [0_u32, 1, 511, 512, u32::MAX - 512, u32::MAX - 511, u32::MAX] {
+        let u = u32_to_open_uniform_f32(w);
+        assert!(u > 0.0_f32 && u < 1.0_f32, "w={w} u={u}");
+    }
+
+    // 2. Non-finite / non-positive / subnormal inv_mass_diag rejected cleanly.
+    let target = AnisotropicGaussianTarget {
+        mean: vec![0.0],
+        inv_var: vec![1.0],
+    };
+    for bad_im in [
+        0.0,
+        -1.0,
+        f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        1e-320,
+    ] {
+        let mut q = SoaParticleBuffer::with_default_align(1, 4).expect("q");
+        let mut p = SoaParticleBuffer::with_default_align(1, 4).expect("p");
+        let cfg = CheesHmcSoaConfig {
+            n_steps: 2,
+            n_leapfrog: 2,
+            step_size: 0.1,
+            inv_mass_diag: vec![bad_im],
+            ..CheesHmcSoaConfig::default()
+        };
+        assert!(
+            run_persistent_chees_hmc_soa(&target, &mut q, &mut p, &cfg).is_err(),
+            "expected error for invalid inv_mass_diag={bad_im}"
+        );
+    }
+
+    // 3. Deliberate energy blowup reports non-zero n_divergent.
+    let stiff = AnisotropicGaussianTarget {
+        mean: vec![0.0],
+        inv_var: vec![1e12],
+    };
+    let mut q = SoaParticleBuffer::with_default_align(1, 16).expect("q");
+    let mut p = SoaParticleBuffer::with_default_align(1, 16).expect("p");
+    for i in 0..16 {
+        q.set(0, i, 1.0);
+        p.set(0, i, 1.0);
+    }
+    let blowup_cfg = CheesHmcSoaConfig {
+        n_steps: 4,
+        n_leapfrog: 4,
+        step_size: 1.0,
+        momentum_persistence: 0.0,
+        halton_jitter: false,
+        inv_mass_diag: Vec::new(),
+        force_precision: ForcePrecisionMode::Fp64,
+        seed: 18504,
+        step_offset: 0,
+    };
+    let res =
+        run_persistent_chees_hmc_soa(&stiff, &mut q, &mut p, &blowup_cfg).expect("blowup run");
+    assert!(
+        res.n_divergent > 0,
+        "expected non-zero n_divergent on stiff blowup target, got 0"
+    );
+}
+
+#[test]
+fn issue_185_mixed_mode_is_particle_local_and_wgsl_tracks_divergences() {
+    // 1. MixedFp32ForcesDoubleFloatMh must NEVER switch backend/kernel based on another
+    //    particle's state: moving particle 1 to an extreme coordinate (1e9) must leave
+    //    particle 0's trajectory bit-identical.
+    let target = AnisotropicGaussianTarget {
+        mean: vec![0.0, 0.0],
+        inv_var: vec![1.0, 1.0],
+    };
+    let mut q_a = SoaParticleBuffer::with_default_align(2, 4).expect("q_a");
+    let mut p_a = SoaParticleBuffer::with_default_align(2, 4).expect("p_a");
+    for pid in 0_u32..4 {
+        let idx = pid as usize;
+        let k = f64::from(pid + 1);
+        q_a.set(0, idx, 0.25 * k);
+        q_a.set(1, idx, -0.3 * k);
+        p_a.set(0, idx, 0.1 * k);
+        p_a.set(1, idx, -0.2 * k);
+    }
+    let mut q_b = q_a.clone();
+    let mut p_b = p_a.clone();
+    // Perturb particle 1 to extreme magnitude that would previously flip `max_q` > f32 tol,
+    // with aligned positive momentum so leapfrog energy increases (`H1 - H0 >> 1000`).
+    q_b.set(0, 1, 1e9);
+    q_b.set(1, 1, -1e9);
+    p_b.set(0, 1, 1e9);
+    p_b.set(1, 1, -1e9);
+
+    let cfg = CheesHmcSoaConfig {
+        n_steps: 6,
+        n_leapfrog: 4,
+        step_size: 0.15,
+        momentum_persistence: 0.4,
+        halton_jitter: true,
+        inv_mass_diag: Vec::new(),
+        force_precision: ForcePrecisionMode::MixedFp32ForcesDoubleFloatMh,
+        seed: 18509,
+        step_offset: 0,
+    };
+    let res_a = run_persistent_chees_hmc_soa(&target, &mut q_a, &mut p_a, &cfg).expect("run a");
+    let res_b = run_persistent_chees_hmc_soa(&target, &mut q_b, &mut p_b, &cfg).expect("run b");
+    assert_eq!(
+        res_a.executed_on_device, res_b.executed_on_device,
+        "Mixed backend dispatch must be invariant to particle state"
+    );
+    assert_eq!(q_a.get(0, 0).to_bits(), q_b.get(0, 0).to_bits());
+    assert_eq!(q_a.get(1, 0).to_bits(), q_b.get(1, 0).to_bits());
+    assert_eq!(p_a.get(0, 0).to_bits(), p_b.get(0, 0).to_bits());
+    assert_eq!(p_a.get(1, 0).to_bits(), p_b.get(1, 0).to_bits());
+    assert_eq!(res_a.accept_counts[0], res_b.accept_counts[0]);
+    // Particle 1 at 1e9 blows up energy / diverges; particle 0 stays clean.
+    assert!(
+        res_b.n_divergent > 0,
+        "expected non-zero n_divergent for extreme particle 1 in Mixed mode (device={})",
+        res_b.executed_on_device
+    );
+
+    // 2. Verify WGSL source includes divergence guard and dual-section stats writeout.
+    let wgsl = numenomics_gpu::vnext_soa::PERSISTENT_CHEES_HMC_SOA_WGSL;
+    assert!(wgsl.contains("var divergent: u32 = 0u;"));
+    assert!(wgsl.contains("delta_h > 1000.0f"));
+    assert!(wgsl.contains("accept_counts[params.n_particles + pid] = divergent;"));
+    assert_eq!(numenomics_gpu::vnext_soa::MH_ACCEPT_COUNTER_LANE, u32::MAX);
+}
+
+#[cfg(feature = "vulkan")]
+#[test]
+fn issue_185_vulkan_device_reports_divergences_on_unstable_step_size() {
+    if numenomics_gpu::device::vulkan::probe_vulkan_adapter().is_err() {
+        return;
+    }
+    let target = AnisotropicGaussianTarget {
+        mean: vec![0.0, 0.0],
+        inv_var: vec![1.0, 1.0],
+    };
+    let mut q = SoaParticleBuffer::with_default_align(2, 32).expect("q");
+    let mut p = SoaParticleBuffer::with_default_align(2, 32).expect("p");
+    for pid in 0..32 {
+        q.set(0, pid, 2.0);
+        q.set(1, pid, -2.0);
+        p.set(0, pid, 2.0);
+        p.set(1, pid, -2.0);
+    }
+    // Step size = 3.0 > 2.0 exceeds the leapfrog stability limit for N(0, 1),
+    // causing exponential energy blowup on the real Vulkan WGSL kernel.
+    let cfg = CheesHmcSoaConfig {
+        n_steps: 4,
+        n_leapfrog: 8,
+        step_size: 3.0,
+        momentum_persistence: 0.0,
+        halton_jitter: false,
+        inv_mass_diag: Vec::new(),
+        force_precision: ForcePrecisionMode::MixedFp32ForcesDoubleFloatMh,
+        seed: 18510,
+        step_offset: 0,
+    };
+    let res = run_persistent_chees_hmc_soa(&target, &mut q, &mut p, &cfg).expect("vulkan blowup");
+    assert!(res.executed_on_device, "expected real Vulkan execution");
+    assert!(
+        res.n_divergent > 0,
+        "Vulkan WGSL kernel must report non-zero n_divergent on unstable leapfrog blowup"
+    );
 }
