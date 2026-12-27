@@ -163,6 +163,59 @@ Ordered by leverage-to-effort ratio for Numenomics PPL v2:
 
 ---
 
+## Addendum (Wave 2 Survey — Dec 2026)
+
+### Wave 1 Items Shipped (Gates 9–11)
+
+Before surveying Wave 2, the following Wave 1 picks from this RFC have shipped:
+- **`VerificationReceipt` + NDJSON streaming export:** `numenomics-cert/src/receipt.rs` implements `VerificationReceipt` (`numenomics-receipt/v1`) and `VerificationReceipt::to_ndjson()`, separating `proven`, `assumed`, and `unverified` obligations under a deterministic pure-Rust SHA-256 `receipt_digest`. Exposed via `numenomics audit --receipt` / `--ndjson` and MCP `num_audit`.
+- **`AssumptionLedger`:** `numenomics-cert/src/receipt.rs` implements `AssumptionLedger` (`numenomics-ledger/v1`) backed by a deterministic `BTreeMap`, reconciling accepted `Evidence::Assumed` entries and flagging hash drift as `REVISED` via `numenomics audit --ledger <path.json>`.
+- **Rule-by-rule `specification.md`:** `numenomics/crates/numenomics-cert/docs/specification.md` documents the `numenomics-cert` TCB rules, `VerificationReceipt`/`AssumptionLedger` contracts, and bounded Tono flat word-array limits.
+- **Zero-`unsafe` CI gate:** `numenomics/.github/workflows/ppl-v2-ci.yml` runs the PPL v2 crate test suite including the zero-`unsafe` gate alongside `clippy -D warnings` and `rustfmt --check`.
+- **`slean` PR / Lean 4 `main` 2-tier CI split:** Separates fast PR-level `slean` cross-checking from full stock Lean 4 verification on `main`, keeping PR latency low without relaxing stock Lean 4 soundness on the default branch.
+
+### Wave 2 Summary Matrix
+
+| Project | Stack / Focus (Dec 2026) | Headline Result / Idea | Decision | Primary Numenomics Target |
+| :--- | :--- | :--- | :--- | :--- |
+| **[`kevinheavey/bald`](https://github.com/kevinheavey/bald)** | Pure-Rust incremental linker (+ `bald-wasm`) | `1.60×` vs `mold` (ELF), `4.84×` vs `lld` (WASM), `1.65×` vs Apple `ld`, `2.31×` vs RAD (PE/COFF) | **Adopt directly** | Local dev & CI link loops, `numenomics-wasm` release builds (fallback: `mold`/`lld`) |
+| **[`cargopete/bloodrust`](https://github.com/cargopete/bloodrust)** | Extreme-performance Rust stack | Cranelift + `bald`/`mold` dev loop, ThinLTO/PGO/BOLT release, `score --json`, `gate --json`, `card --svg` speedup receipts | **Adopted in Gate 12** | `numenomics bench --card --svg`, PGO + `bald` release tuning notes |
+| **[`kovalang.org`](https://kovalang.org/)** | Self-hosted No-GC / No-LLVM native language | 421k LOC in 13s on 1 core, explicit capabilities & call-site mutation/move markers, `kstash` shared cache, `kova doc` | **Adopted in Gate 12** | `numenomics doc [topic]` + MCP `num_doc`; queued `Model::content_hash()` shared cache |
+| **`arXiv:2612.41299`** | Quantum complexity paper (Childs & Gilani, Dec 2026) | *A Superquadratic Quantum Speedup in the Random Oracle Model* — $\Omega(T^{2+\delta})$ query lower bound | **Skipped** | Outside classical Bayesian PPL scope |
+
+### 7. `kevinheavey/bald`
+
+A pure-Rust incremental linker covering all four major executable formats with strong measured speedups: **`1.60×` vs `mold` on ELF**, **`4.84×` vs `lld` on WebAssembly**, **`1.65×` vs Apple `ld` on Mach-O**, and **`2.31×` vs RAD on PE/COFF**.
+
+- **Decision — Adopt directly (with fallback):** Use `bald` for local dev link loops and `bald-wasm` specifically for `numenomics-wasm` release builds, falling back gracefully to `mold` or `lld` when `bald` is not installed.
+- **CI discipline:** Do **not** add an unpinned external download into `ppl-v2-ci.yml`; keep the optional `bald` / `bald-wasm` recipe documented in workflow comments so CI stays offline-friendly, SHA-pinned, and `zizmor`-clean.
+
+### 8. `cargopete/bloodrust`
+
+An extreme-performance Rust engineering stack pairing a fast dev loop (Cranelift + `bald`/`mold`) with tuned release builds (ThinLTO, PGO, BOLT) and verifiable benchmark workflows (`score --json`, `gate --json`, and `card --svg` speedup receipts).
+
+- **Decision — Adopted in Gate 12:**
+  - Ship `numenomics bench --card --svg` emitting verifiable **speedup receipts** that pair `optimize=0` vs `optimize=6` median timings with live `RefInterpreter` parity `PASS`, certificate verification counts, hardware tag, and a reproducible command line.
+  - Document the optional PGO + `bald` release build recipe alongside CI workflow comments.
+- **What to skip:** Skip Blood C-FFI hot kernels to preserve Numenomics's zero-`unsafe` parity across native Rust, `numenomics-wasm`, Python (PyO3), and R (`extendr`).
+
+### 9. `kovalang.org`
+
+A self-hosted, No-GC, No-LLVM native language targeting fast single-core compile throughput (reported **421k LOC in 13s on 1 core**), explicit capability tracking and call-site mutation/move markers, a content-addressed shared cache (`kstash`), and built-in offline documentation (`kova doc`).
+
+- **Decision — Adopted in Gate 12:**
+  - Ship built-in offline **`numenomics doc [topic] [--json]`** and MCP **`num_doc`** so both humans and coding agents can learn `.num` syntax, distributions, passes, diagnostics, workflows, and importers directly from the compiled binary with zero network access.
+- **Queued follow-up:** Mirror `kstash` with a **`Model::content_hash()`-keyed shared compile/SBC cache** so repeated `check`/`explain`/`sbc` runs across worktrees and agent sessions reuse verified artifacts safely.
+- **What to skip:** Do not adopt Kova itself as an implementation language; Numenomics stays pure Rust to preserve PyO3, `extendr`, and `wasm-bindgen` bindings.
+
+### 10. `arXiv:2612.41299`
+
+*A Superquadratic Quantum Speedup in the Random Oracle Model* (Childs & Gilani, Dec 2026) establishes a quantum query complexity result with an $\Omega(T^{2+\delta})$ lower bound in the random oracle model.
+
+- **Decision — Skipped:** Purely theoretical quantum query complexity outside the scope of classical Bayesian PPL compilation, verification, and MCMC sampling.
+
+---
+
 ## Sources
 - [`notrabbits/rattle-couplet`](https://github.com/notrabbits/rattle-couplet) (community contract-uniqueness checker for `anthropics/rattle` / AnTT)
 - [`lang.foundation`](https://lang.foundation/) / [`mirkobrombin/foundation-lang`](https://github.com/mirkobrombin/foundation-lang)
@@ -170,3 +223,7 @@ Ordered by leverage-to-effort ratio for Numenomics PPL v2:
 - [`keithadler/tenet`](https://github.com/keithadler/tenet) / [`keithadler/tenet-jvm`](https://github.com/keithadler/tenet-jvm)
 - [`vjeux/slean`](https://github.com/vjeux/slean)
 - [`google/anneal`](https://github.com/google/anneal)
+- [`kevinheavey/bald`](https://github.com/kevinheavey/bald)
+- [`cargopete/bloodrust`](https://github.com/cargopete/bloodrust)
+- [`kovalang.org`](https://kovalang.org/)
+- `arXiv:2612.41299` (*A Superquadratic Quantum Speedup in the Random Oracle Model*, Childs & Gilani, Dec 2026)

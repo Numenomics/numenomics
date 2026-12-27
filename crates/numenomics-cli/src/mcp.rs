@@ -4,8 +4,9 @@
 //! core plus `num_tool_search` / `num_tool_call` for deferred tools), async
 //! sampling jobs with `clientRequestId` idempotency and cancellation, optional
 //! `fitPath` artifact offloading, and actionable `next` guidance. Direct
-//! `tools/call` remains enabled for all 16 tools.
+//! `tools/call` remains enabled for all 17 tools.
 
+use crate::doc::doc_json;
 use crate::{
     audit_model_json, bound_to_ref_data, check_source_json, explain_model_json,
     load_json_value_data, sample_model_json_with_fit, sbc_model_json,
@@ -490,7 +491,7 @@ const TOOL_CATALOG: &[ToolMeta] = &[
         name: "num_tool_search",
         tier: ToolTier::Eager,
         keywords: &["search", "discover", "lazy", "deferred", "tools", "schema"],
-        description: "Search deferred Numenomics tools (`fmt`, `prior_predictive`, `predict`, `loo`, `priorsense`, `sbc`, `audit`, `import_stan`, `job_cancel`, `capabilities`). Returns compact matching tool schemas.",
+        description: "Search deferred Numenomics tools (`doc`, `fmt`, `prior_predictive`, `predict`, `loo`, `priorsense`, `sbc`, `audit`, `import_stan`, `job_cancel`, `capabilities`). Returns compact matching tool schemas.",
         schema: schema_num_tool_search,
     },
     ToolMeta {
@@ -499,6 +500,24 @@ const TOOL_CATALOG: &[ToolMeta] = &[
         keywords: &["call", "invoke", "dispatch", "lazy", "deferred", "tool"],
         description: "Invoke any Numenomics MCP tool (eager or deferred) by exact name and `arguments`. Direct `tools/call` also remains supported for every tool.",
         schema: schema_num_tool_call,
+    },
+    ToolMeta {
+        name: "num_doc",
+        tier: ToolTier::Lazy,
+        keywords: &[
+            "doc",
+            "docs",
+            "reference",
+            "help",
+            "syntax",
+            "distributions",
+            "passes",
+            "diagnostics",
+            "workflow",
+            "importers",
+        ],
+        description: "Return offline `.num` language and toolchain documentation (`overview`, `syntax`, `distributions`, `passes`, `diagnostics`, `workflow`, `importers`).",
+        schema: schema_num_doc,
     },
     ToolMeta {
         name: "num_fmt",
@@ -722,6 +741,15 @@ fn schema_num_tool_call() -> Value {
     )
 }
 
+fn schema_num_doc() -> Value {
+    schema_with_summary(
+        &[],
+        map_from(json!({
+            "topic": { "type": "string", "description": "Optional doc topic (`overview`, `syntax`, `distributions`, `passes`, `diagnostics`, `workflow`, `importers`)." }
+        })),
+    )
+}
+
 fn schema_num_fmt() -> Value {
     schema_with_summary(
         &["source"],
@@ -863,6 +891,7 @@ fn dispatch_tool(name: &str, args: &Value) -> Option<(Value, bool)> {
         "num_job_status" => tool_num_job_status(args),
         "num_tool_search" => tool_num_tool_search(args),
         "num_tool_call" => tool_num_tool_call(args),
+        "num_doc" => tool_num_doc(args),
         "num_fmt" => tool_num_fmt(args),
         "num_prior_predictive" => tool_num_prior_predictive(args),
         "num_predict" => tool_num_predict(args),
@@ -896,6 +925,26 @@ fn tool_num_check(args: &Value) -> (Value, bool) {
         obj.insert("next".to_owned(), Value::String(next.to_owned()));
     }
     (doc, !ok)
+}
+
+fn tool_num_doc(args: &Value) -> (Value, bool) {
+    let topic = optional_str(args, "topic");
+    match doc_json(topic) {
+        Ok(mut doc) => {
+            if let Some(obj) = doc.as_object_mut() {
+                obj.insert("ok".to_owned(), Value::Bool(true));
+                obj.insert(
+                    "next".to_owned(),
+                    Value::String(
+                        "Query another topic via num_doc (`syntax`, `distributions`, `passes`, `diagnostics`, `workflow`, `importers`) or validate a model with num_check."
+                            .to_owned(),
+                    ),
+                );
+            }
+            (doc, false)
+        }
+        Err(msg) => (error_doc(&msg), true),
+    }
 }
 
 fn tool_num_fmt(args: &Value) -> (Value, bool) {

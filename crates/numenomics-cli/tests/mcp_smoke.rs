@@ -140,13 +140,14 @@ fn mcp_lifecycle_and_eager_tools_list() {
 fn mcp_tool_search_and_deferred_dispatch() {
     let (search, is_err) = call_tool(20, "num_tool_search", &json!({ "query": "" }));
     assert!(!is_err, "num_tool_search: {search}");
-    assert_eq!(search["totalLazy"], 10);
+    assert_eq!(search["totalLazy"], 11);
     let matches = search["matches"].as_array().expect("matches array");
     let found: Vec<&str> = matches
         .iter()
         .map(|m| m["name"].as_str().expect("name"))
         .collect();
     for expected in [
+        "num_doc",
         "num_fmt",
         "num_prior_predictive",
         "num_predict",
@@ -163,6 +164,29 @@ fn mcp_tool_search_and_deferred_dispatch() {
             "missing deferred tool `{expected}` in {found:?}"
         );
     }
+
+    // Dispatch num_doc via num_tool_call.
+    let (doc_resp, is_err) = call_tool(
+        200,
+        "num_tool_call",
+        &json!({
+            "name": "num_doc",
+            "arguments": {
+                "topic": "passes",
+                "toolSummary": "Read compiler pass reference"
+            }
+        }),
+    );
+    assert!(!is_err, "num_doc: {doc_resp}");
+    assert_eq!(doc_resp["ok"], true, "num_doc: {doc_resp}");
+    assert!(
+        doc_resp["content"]
+            .as_str()
+            .expect("doc content")
+            .contains("LogQuad"),
+        "expected LogQuad in num_doc passes: {doc_resp}"
+    );
+    assert!(doc_resp["next"].is_string(), "num_doc missing next hint");
 
     // Search narrowed to loo and priorsense.
     let (loo_search, is_err) = call_tool(202, "num_tool_search", &json!({ "query": "loo" }));
@@ -213,7 +237,10 @@ fn mcp_tool_search_and_deferred_dispatch() {
     assert_eq!(caps["distributions"].as_array().expect("dists").len(), 25);
     assert_eq!(caps["importers"], json!(["stan", "brms", "pymc"]));
     assert!(caps["next"].is_string());
+}
 
+#[test]
+fn mcp_import_stan_deferred_dispatch() {
     // Dispatch num_import_stan via num_tool_call and verify byte-identical hash vs SCHOOLS_NUM.
     let (native_check, is_err) = call_tool(
         23,

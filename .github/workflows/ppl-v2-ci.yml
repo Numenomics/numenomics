@@ -21,6 +21,21 @@ env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: "-D warnings"
 
+# Optional local dev / release fast-linker & PGO recipe (see RFC-002 Wave 2):
+# CI intentionally omits unpinned external downloads so runs stay reproducible,
+# offline-tolerant, SHA-pinned, and zizmor-clean. Locally (or in a pinned build
+# image), install kevinheavey/bald (with graceful fallback to mold/lld):
+#   cargo binstall --git https://github.com/kevinheavey/bald bald
+#   # Dev / ELF link loop (1.60x faster than mold):
+#   RUSTFLAGS="-C link-arg=-fuse-ld=bald" cargo test --workspace
+#   # WebAssembly release builds (bald-wasm, 4.84x faster than lld):
+#   RUSTFLAGS="-C link-arg=-fuse-ld=bald" cargo build --release -p numenomics-wasm --target wasm32-unknown-unknown
+#   # Optional bloodrust-style PGO + ThinLTO release tuning (zero-unsafe Rust):
+#   # 1. RUSTFLAGS="-Cprofile-generate=/tmp/pgo -C link-arg=-fuse-ld=bald" cargo build --release -p numenomics-cli
+#   # 2. Run representative `numenomics bench` workloads to populate /tmp/pgo
+#   # 3. llvm-profdata merge -o /tmp/pgo.profdata /tmp/pgo
+#   # 4. RUSTFLAGS="-Cprofile-use=/tmp/pgo.profdata -C link-arg=-fuse-ld=bald" cargo build --release -p numenomics-cli
+
 jobs:
   ppl-v2-test:
     name: PPL v2 Lint & Test

@@ -1,10 +1,14 @@
 //! Unified zero-extra-dependency CLI library for the Numenomics PPL (RFC-000 §9.1).
 //!
 //! Exposes [`run_cli`] so both the thin `numenomics` binary and in-process
-//! integration tests can exercise all subcommands: `check`, `fmt`,
-//! `explain`, `sample`, `sbc`, `bisect`, `audit`, and `mcp`.
+//! integration tests can exercise all subcommands: `doc`, `check`, `fmt`,
+//! `explain`, `sample`, `bench`, `sbc`, `bisect`, `audit`, and `mcp`.
 
+mod bench;
+mod doc;
 pub mod mcp;
+
+pub use bench::BenchArgs;
 
 use numenomics_cert::{
     AssumedEntry, AssumptionLedger, LedgerStatus, ProvenRewriteEntry, RECEIPT_SCHEMA_VERSION,
@@ -33,7 +37,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 /// Maximum allowable Bayes-factorization discrepancy against the Reference Interpreter.
-const AUDIT_TOL: f64 = 1e-10;
+pub(crate) const AUDIT_TOL: f64 = 1e-10;
 
 /// Usage summary displayed on `--help` or missing command.
 const USAGE: &str = "\
@@ -43,9 +47,11 @@ USAGE:
     numenomics <COMMAND> [OPTIONS]
 
 COMMANDS:
+    doc     [topic] [--json]
     check   <file.num> [--model <name>] [--json]
     fmt     <file.num|dir|->... [--stdin] [--check] [--write] [--json]
     explain <file.num> [--model <name>] [--data <data.json>] [--optimize <0..7>] [--mermaid] [--json]
+    bench   <file.num> --data <data.json> [--model <name>] [--iters N] [--card] [--svg <path>] [--json]
     sample     <file.num> --data <data.json> [--model <name>] [--chains N] [--warmup N] [--draws N] [--seed S] [--save-fit <path.numfit>] [--json]
     predict    <fit.numfit> --newdata <data.json> [--kind linpred|epred|predict] [--allow-new-levels|--no-allow-new-levels] [--seed S] [--json]
     loo        <fit.numfit> --data <data.json> [--json]
@@ -59,12 +65,16 @@ COMMANDS:
 /// Parsed CLI command.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Command {
+    /// Print offline agent-learnable `.num` documentation for a topic.
+    Doc(DocArgs),
     /// Parse, lower, Pass-0 check, and print canonical SHA-256 IR hash.
     Check(CheckArgs),
     /// Canonically format a `.num` source file.
     Fmt(FmtArgs),
     /// Compile and display the RFC §5.2 `explain()` report.
     Explain(ExplainArgs),
+    /// Benchmark `optimize=0` vs `optimize=6` and emit a verifiable speedup receipt.
+    Bench(BenchArgs),
     /// Compile, bind, and sample posterior draws.
     Sample(SampleArgs),
     /// Compute posterior predictions (`linpred`, `epred`, or `predict`) from a `.numfit` artifact.
@@ -83,6 +93,15 @@ pub enum Command {
     Mcp,
     /// Display CLI help text.
     Help,
+}
+
+/// Arguments for `numenomics doc`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DocArgs {
+    /// Optional topic name (defaults to `overview`).
+    pub topic: Option<String>,
+    /// Emit structured JSON output.
+    pub json: bool,
 }
 
 /// Arguments for `numenomics check`.
@@ -267,9 +286,11 @@ pub fn run_cli(args: &[String]) -> Result<String, String> {
 /// argument, I/O, parse, check, certificate, audit, or sampling failures.
 pub fn run_cli_with_stdin(args: &[String], stdin_text: Option<&str>) -> Result<String, String> {
     match parse_command(args)? {
+        Command::Doc(a) => doc::render_doc(a.topic.as_deref(), a.json),
         Command::Check(a) => cmd_check(&a),
         Command::Fmt(a) => cmd_fmt(&a, stdin_text),
         Command::Explain(a) => cmd_explain(&a),
+        Command::Bench(a) => bench::cmd_bench(&a),
         Command::Sample(a) => cmd_sample(&a),
         Command::Predict(a) => cmd_predict(&a),
         Command::Loo(a) => cmd_loo(&a),
@@ -292,9 +313,11 @@ pub fn parse_command(args: &[String]) -> Result<Command, String> {
         return Ok(Command::Help);
     };
     match first.as_str() {
+        "doc" => Ok(Command::Doc(parse_doc(rest)?)),
         "check" => Ok(Command::Check(parse_check(rest)?)),
         "fmt" => Ok(Command::Fmt(parse_fmt(rest)?)),
         "explain" => Ok(Command::Explain(parse_explain(rest)?)),
+        "bench" => Ok(Command::Bench(parse_bench(rest)?)),
         "sample" => Ok(Command::Sample(parse_sample(rest)?)),
         "predict" => Ok(Command::Predict(parse_predict(rest)?)),
         "loo" => Ok(Command::Loo(parse_loo(rest)?)),
@@ -450,7 +473,7 @@ fn read_source(path: &Path) -> Result<String, String> {
         .map_err(|e| format!("failed to read source file `{}`: {e}", path.display()))
 }
 
-fn compile_file(path: &Path, entry_model: Option<&str>) -> Result<Model, String> {
+pub(crate) fn compile_file(path: &Path, entry_model: Option<&str>) -> Result<Model, String> {
     let src = read_source(path)?;
     compile_source(&src, &ModuleRegistry::new(), entry_model).map_err(|e| e.to_string())
 }
@@ -878,7 +901,7 @@ fn fmt_text_report(
     out
 }
 
-fn fmt_json_string(doc: &Value) -> Result<String, String> {
+pub(crate) fn fmt_json_string(doc: &Value) -> Result<String, String> {
     serde_json::to_string_pretty(doc).map_err(|e| format!("JSON serialization failed: {e}"))
 }
 
@@ -1041,7 +1064,7 @@ fn escape_mermaid_label(raw: &str) -> String {
     raw.replace('"', "'").replace(['\n', '\r'], " ")
 }
 
-fn short_hex(hex: &str) -> &str {
+pub(crate) fn short_hex(hex: &str) -> &str {
     if hex.len() > 8 { &hex[..8] } else { hex }
 }
 
@@ -1160,7 +1183,7 @@ fn collect_explain_decisions(plan: &CompiledPlan) -> Vec<Value> {
         .collect()
 }
 
-fn count_state_coords(
+pub(crate) fn count_state_coords(
     vars: &[VarDecl],
     model: &Model,
     dim_sizes: &BTreeMap<String, usize>,
@@ -1489,14 +1512,14 @@ fn cmd_sbc(args: &SbcArgs) -> Result<String, String> {
     if report.passed { Ok(text) } else { Err(text) }
 }
 
-struct ReplayedCert {
-    pass: u8,
-    rule_id: String,
-    theorem: String,
-    digest_hex: String,
-    pre_hash: String,
-    post_hash: String,
-    target: String,
+pub(crate) struct ReplayedCert {
+    pub(crate) pass: u8,
+    pub(crate) rule_id: String,
+    pub(crate) theorem: String,
+    pub(crate) digest_hex: String,
+    pub(crate) pre_hash: String,
+    pub(crate) post_hash: String,
+    pub(crate) target: String,
 }
 
 struct CertReplayState {
@@ -1548,7 +1571,7 @@ impl CertReplayState {
     }
 }
 
-fn replay_all_certificates(
+pub(crate) fn replay_all_certificates(
     plan: &CompiledPlan,
 ) -> Result<(Vec<ReplayedCert>, Vec<AssumedEntry>, String), String> {
     let mut state = CertReplayState {
@@ -2012,7 +2035,10 @@ fn cmd_bisect(args: &BisectArgs) -> Result<String, String> {
 /// Evaluates `|log p_ref_joint(θ, α) - (log p_marg(θ) + log p_cond(α | θ))|`
 /// across multiple probe points for both surviving parameters `θ` and any
 /// eliminated plate blocks `α`.
-fn differential_bayes_audit(plan: &CompiledPlan, bound: &BoundData) -> Result<f64, String> {
+pub(crate) fn differential_bayes_audit(
+    plan: &CompiledPlan,
+    bound: &BoundData,
+) -> Result<f64, String> {
     let posterior = ReducedPosterior::bind(plan.clone(), bound)?;
     audit_posterior(plan, &posterior, bound)
 }
@@ -2101,7 +2127,10 @@ fn audit_posterior(
     Ok(max_disc)
 }
 
-fn build_theta_probes(plan: &CompiledPlan, n_probes: usize) -> Result<Vec<Vec<f64>>, String> {
+pub(crate) fn build_theta_probes(
+    plan: &CompiledPlan,
+    n_probes: usize,
+) -> Result<Vec<Vec<f64>>, String> {
     let vars = &plan.post_constrained.state_vars;
     let mut probes = vec![Vec::with_capacity(vars.len()); n_probes];
 
@@ -2114,7 +2143,7 @@ fn build_theta_probes(plan: &CompiledPlan, n_probes: usize) -> Result<Vec<Vec<f6
     Ok(probes)
 }
 
-fn probe_value_for_var(
+pub(crate) fn probe_value_for_var(
     plan: &CompiledPlan,
     var: &VarDecl,
     v_idx: usize,
@@ -2156,7 +2185,7 @@ fn probe_value_for_var(
     }
 }
 
-fn constrain_to_unconstrained(
+pub(crate) fn constrain_to_unconstrained(
     plan: &CompiledPlan,
     theta: &[f64],
 ) -> Result<(Vec<f64>, f64), String> {
@@ -2239,6 +2268,78 @@ fn normal_logpdf(x: f64, mu: f64, sd: f64) -> f64 {
 // ============================================================================
 // Argument Parsing Helpers
 // ============================================================================
+
+fn parse_doc(args: &[String]) -> Result<DocArgs, String> {
+    let mut topic: Option<String> = None;
+    let mut json = false;
+
+    for arg in args {
+        if arg == "--json" {
+            json = true;
+        } else if arg.starts_with('-') {
+            return Err(format!("unknown flag `{arg}` for `doc`"));
+        } else if topic.is_none() {
+            topic = Some(arg.clone());
+        } else {
+            return Err(format!("unexpected positional argument `{arg}` for `doc`"));
+        }
+    }
+
+    Ok(DocArgs { topic, json })
+}
+
+fn parse_bench(args: &[String]) -> Result<BenchArgs, String> {
+    let mut file: Option<PathBuf> = None;
+    let mut data: Option<PathBuf> = None;
+    let mut model: Option<String> = None;
+    let mut iters = bench::DEFAULT_BENCH_ITERS;
+    let mut card = true;
+    let mut svg: Option<PathBuf> = None;
+    let mut json = false;
+    let mut idx = 0;
+
+    while idx < args.len() {
+        let arg = args[idx].as_str();
+        if arg == "--json" {
+            json = true;
+            idx += 1;
+        } else if arg == "--card" {
+            card = true;
+            idx += 1;
+        } else if let Some(val) = consume_flag_value(args, &mut idx, "--model")? {
+            model = Some(val.to_owned());
+        } else if let Some(val) = consume_flag_value(args, &mut idx, "--data")? {
+            data = Some(PathBuf::from(val));
+        } else if let Some(val) = consume_flag_value(args, &mut idx, "--iters")? {
+            let parsed = parse_usize_flag("--iters", val)?;
+            if parsed == 0 {
+                return Err("`--iters` must be >= 1".to_owned());
+            }
+            iters = parsed;
+        } else if let Some(val) = consume_flag_value(args, &mut idx, "--svg")? {
+            svg = Some(PathBuf::from(val));
+        } else if arg.starts_with('-') {
+            return Err(format!("unknown flag `{arg}` for `bench`"));
+        } else if file.is_none() {
+            file = Some(PathBuf::from(arg));
+            idx += 1;
+        } else {
+            return Err(format!(
+                "unexpected positional argument `{arg}` for `bench`"
+            ));
+        }
+    }
+
+    Ok(BenchArgs {
+        file: file.ok_or_else(|| "missing <file.num> for `bench`".to_owned())?,
+        data: data.ok_or_else(|| "missing required `--data <data.json>` for `bench`".to_owned())?,
+        model,
+        iters,
+        card,
+        svg,
+        json,
+    })
+}
 
 fn parse_check(args: &[String]) -> Result<CheckArgs, String> {
     let mut file: Option<PathBuf> = None;

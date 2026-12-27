@@ -497,6 +497,102 @@ fn cli_audit_ledger_drift() {
 }
 
 #[test]
+fn cli_doc_topics_and_json() {
+    let overview = run_cli(&s(&["doc"])).expect("doc overview");
+    assert!(
+        overview.contains("overview")
+            && overview.contains("distributions")
+            && overview.contains("passes"),
+        "doc overview:\n{overview}"
+    );
+
+    let dists = run_cli(&s(&["doc", "distributions"])).expect("doc distributions");
+    assert!(
+        dists.contains("52 built-in")
+            && dists.contains("wiener(alpha, tau, beta, delta)")
+            && dists.contains("chol_corr[Dim]")
+            && dists.contains("matern52")
+            && dists.contains("ode_rk45"),
+        "doc distributions:\n{dists}"
+    );
+
+    let passes_json = run_cli(&s(&["doc", "passes", "--json"])).expect("doc passes --json");
+    let passes_doc: serde_json::Value =
+        serde_json::from_str(&passes_json).expect("valid doc passes JSON");
+    assert_eq!(passes_doc["topic"], "passes");
+    assert_eq!(
+        passes_doc["available_topics"]
+            .as_array()
+            .expect("available_topics")
+            .len(),
+        7
+    );
+    let content = passes_doc["content"].as_str().expect("content string");
+    assert!(
+        content.contains("logQuad_blockDiag_sound")
+            && content.contains("logQuad_blockDiag_mv_sound")
+            && content.contains("nonCenter_sound")
+            && content.contains("hmm_marginal_sound"),
+        "doc passes content:\n{content}"
+    );
+
+    let unknown_err = run_cli(&s(&["doc", "bogus_topic"])).expect_err("unknown topic must fail");
+    assert!(
+        unknown_err.contains("unknown doc topic")
+            && unknown_err.contains("overview")
+            && unknown_err.contains("importers"),
+        "unknown topic err:\n{unknown_err}"
+    );
+}
+
+#[test]
+fn cli_bench_card_json_and_svg() {
+    let dir = TempDir::new("bench");
+    let model_path = dir.write("schools.num", SCHOOLS_NUM);
+    let data_path = dir.write("data.json", SCHOOLS_DATA_JSON);
+    let svg_path = dir.path.join("card.svg");
+    let model_str = model_path.to_str().expect("utf8 model path");
+    let data_str = data_path.to_str().expect("utf8 data path");
+    let svg_str = svg_path.to_str().expect("utf8 svg path");
+
+    let json_out = run_cli(&s(&[
+        "bench", model_str, "--data", data_str, "--iters", "20", "--card", "--svg", svg_str,
+        "--json",
+    ]))
+    .expect("bench --card --svg --json");
+    let doc: serde_json::Value = serde_json::from_str(&json_out).expect("valid bench JSON");
+    assert_eq!(doc["parity_passed"], true, "bench doc:\n{json_out}");
+    assert!(
+        doc["certificates_verified"].as_u64().expect("certs") >= 1,
+        "bench doc:\n{json_out}"
+    );
+    let before_dim = doc["before_dim"].as_u64().expect("before_dim");
+    let after_dim = doc["after_dim"].as_u64().expect("after_dim");
+    assert!(
+        after_dim < before_dim,
+        "expected dimension reduction ({before_dim} -> {after_dim}):\n{json_out}"
+    );
+    let card_text = doc["card_text"].as_str().expect("card_text");
+    assert!(
+        card_text.contains("numenomics speedup receipt")
+            && card_text.contains("parity PASS")
+            && card_text.contains("VERIFIED"),
+        "card_text:\n{card_text}"
+    );
+    assert_eq!(doc["svg_path"].as_str(), Some(svg_str));
+
+    let svg = fs::read_to_string(&svg_path).expect("read generated SVG");
+    assert!(
+        svg.starts_with("<svg ") && svg.trim_end().ends_with("</svg>"),
+        "invalid SVG:\n{svg}"
+    );
+    assert!(
+        svg.contains("schools") && svg.contains("parity PASS"),
+        "SVG missing expected fields:\n{svg}"
+    );
+}
+
+#[test]
 fn gate9_zero_unsafe_across_all_ppl_v2_crates() {
     let workspace_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     let crates = [
