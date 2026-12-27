@@ -356,4 +356,130 @@ model bad_spd[K]() {
             "expected tailored SPD hint for spd, got: {err:?}"
         );
     }
+
+    #[test]
+    fn hygiene_rejects_caller_plate_var_capture_in_submodel_fn_and_dist_issue_212() {
+        let reg = ModuleRegistry::new();
+
+        let leaky_cases = [
+            (
+                "submodel",
+                r"
+model leaky[S](x: real[S]) {
+    return x[k]
+}
+model caller[K](x: real[K], y: real[K]) {
+    plate k in K {
+        v = leaky[K](x)
+        observe y[k] ~ normal(v, 1)
+    }
+}
+",
+            ),
+            (
+                "fn",
+                r"
+fn leaky(x) {
+    return x[k]
+}
+model caller[K](x: real[K], y: real[K]) {
+    plate k in K {
+        observe y[k] ~ normal(leaky(x), 1)
+    }
+}
+",
+            ),
+            (
+                "dist",
+                r"
+dist leaky_norm(x) |y| {
+    return -0.5 * (y - x[k]) ^ 2
+}
+model caller[K](x: real[K], y: real[K]) {
+    plate k in K {
+        observe y[k] ~ leaky_norm(x)
+    }
+}
+",
+            ),
+        ];
+
+        for (label, src) in leaky_cases {
+            let err = compile_source(src, &reg, Some("caller")).expect_err(label);
+            assert!(
+                matches!(err, CompileError::Lower(ref le) if le.message.contains("unknown identifier `k`")),
+                "expected unknown identifier `k` for leaky {label}, got: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn hygiene_preserves_ir_hash_active_plate_check_and_scan_carry_shadowing_issue_212() {
+        let reg = ModuleRegistry::new();
+
+        // Duplicate active plate DimId detection (#209) still holds inside `fn` scans.
+        let fn_nested_scan = r"
+fn bad_scan(x) {
+    return scan u in T init 0.0 with |acc| { acc + x[u] }
+}
+model caller[seq T](x: real[T], y: real[T]) {
+    plate t in T {
+        observe y[t] ~ normal(bad_scan(x), 1)
+    }
+}
+";
+        let err = compile_source(fn_nested_scan, &reg, Some("caller"))
+            .expect_err("fn scan over caller's active plate dim T must still be rejected");
+        assert!(
+            matches!(
+                err,
+                CompileError::Lower(ref le)
+                    if le.message.contains("already-active plate/scan dimension `T`")
+            ),
+            "expected duplicate active dim rejection inside fn, got: {err:?}"
+        );
+
+        // Parameter `k` vs `q` in submodel produces identical lowered Model IR hash.
+        let sub_k = r"
+model at[S](x: real[S], k: index[S]) {
+    return x[k]
+}
+model caller[K](x: real[K], g: index[K][K], y: real[K]) {
+    plate k in K {
+        v = at[K](x, g[k])
+        observe y[k] ~ normal(v, 1)
+    }
+}
+";
+        let sub_q = r"
+model at[S](x: real[S], q: index[S]) {
+    return x[q]
+}
+model caller[K](x: real[K], g: index[K][K], y: real[K]) {
+    plate k in K {
+        v = at[K](x, g[k])
+        observe y[k] ~ normal(v, 1)
+    }
+}
+";
+        let mk = compile_source(sub_k, &reg, Some("caller")).expect("compile sub_k");
+        let mq = compile_source(sub_q, &reg, Some("caller")).expect("compile sub_q");
+        assert_eq!(
+            mk.content_hash(),
+            mq.content_hash(),
+            "renaming submodel parameter `k` -> `q` must yield identical Model IR"
+        );
+
+        // Scan carry variable named `k` cleanly shadows outer `plate k in K`.
+        let scan_carry_shadow = r"
+model carry_shadow[K, seq T](x: real[K], w: real[T], y: real[K]) {
+    plate k in K {
+        s = scan t in T init x[k] with |k| { k + w[t] }
+        observe y[k] ~ normal(s, 1)
+    }
+}
+";
+        compile_source(scan_carry_shadow, &reg, Some("carry_shadow"))
+            .expect("scan carry variable `k` must shadow outer plate index `k`");
+    }
 }
