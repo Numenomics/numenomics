@@ -11,8 +11,8 @@ use std::f64::consts::PI;
 
 /// Draws one event from `family(args...)`.
 ///
-/// `target_shape` is the shape of the variable being sampled; only `lkj_corr_chol`,
-/// whose arguments do not determine its dimension, reads it.
+/// `event_shape` is the shape of the event being sampled; only `lkj_corr_chol`, whose
+/// arguments do not determine its dimension, reads it.
 ///
 /// # Errors
 /// Returns an error string on missing or non-scalar arguments, arguments outside the parameter
@@ -22,7 +22,7 @@ use std::f64::consts::PI;
 pub(crate) fn sample_dist(
     family: DistFamily,
     args: &[Tensor],
-    target_shape: Option<&[usize]>,
+    event_shape: Option<&[usize]>,
     rng: &mut Substream,
     site: SourceSpan,
 ) -> Result<Vec<f64>, String> {
@@ -195,28 +195,18 @@ pub(crate) fn sample_dist(
         DistFamily::MvNormal => {
             let mu = vector_arg(family, args, 0, site)?;
             let cov = vector_arg(family, args, 1, site)?;
-            let chol = cholesky_lower(cov.len().isqrt(), &cov)
-                .ok_or_else(|| "MvNormal covariance is not positive definite".to_owned())?;
+            let chol = covariance_factor(&cov).map_err(|e| format!("`mv_normal` {e}"))?;
             sample_mv_normal_chol(&mu, &chol, rng)?
         }
         DistFamily::MvNormalChol => {
             let mu = vector_arg(family, args, 0, site)?;
             let chol = vector_arg(family, args, 1, site)?;
-            let stride = chol.len().isqrt() + 1;
-            if let Some(bad) = chol
-                .iter()
-                .step_by(stride)
-                .find(|&&d| d.is_nan() || d <= 0.0)
-            {
-                return Err(format!(
-                    "`mv_normal_chol` needs a factor with diagonal > 0, got {bad}"
-                ));
-            }
+            check_cholesky_factor(&chol).map_err(|e| format!("`mv_normal_chol` {e}"))?;
             sample_mv_normal_chol(&mu, &chol, rng)?
         }
         DistFamily::LkjCorrChol => {
             let eta = sarg(0)?;
-            let dim = target_shape
+            let dim = event_shape
                 .and_then(|s| (s.len() == 2 && s[0] == s[1]).then_some(s[0]))
                 .ok_or_else(|| {
                     "lkj_corr_chol requires a square [K, K] target variable".to_owned()
@@ -335,6 +325,67 @@ fn sample_lkj_corr_chol(dim: usize, eta: f64, rng: &mut Substream) -> Result<Vec
         chol[row * dim + row] = (1.0 - sq_radius).max(1e-15).sqrt();
     }
     Ok(chol)
+}
+
+/// Largest rounding error of an entry of a matrix argument, relative to the scale of its row
+/// and column.
+const MATRIX_TOL: f64 = 1e-8;
+
+/// Cholesky factor of a covariance matrix.
+///
+/// The factorization reads the lower triangle only, so a matrix that is not symmetric has to
+/// be refused first.
+fn covariance_factor(cov: &[f64]) -> Result<Vec<f64>, String> {
+    let k = square_dim("covariance matrix", cov)?;
+    for i in 0..k {
+        for j in 0..i {
+            let (lower, upper) = (cov[i * k + j], cov[j * k + i]);
+            let scale = (cov[i * k + i].abs() * cov[j * k + j].abs()).sqrt();
+            if (lower - upper).abs() > MATRIX_TOL * scale {
+                return Err(format!(
+                    "needs a symmetric covariance matrix, but entry [{i}, {j}] is {lower} and \
+                     [{j}, {i}] is {upper}"
+                ));
+            }
+        }
+    }
+    cholesky_lower(k, cov).ok_or_else(|| "needs a positive definite covariance matrix".to_owned())
+}
+
+/// Checks that `chol` is lower triangular with a positive diagonal.
+fn check_cholesky_factor(chol: &[f64]) -> Result<(), String> {
+    let k = square_dim("Cholesky factor", chol)?;
+    for (i, row) in chol.chunks(k.max(1)).enumerate() {
+        if row[i] <= 0.0 {
+            return Err(format!(
+                "needs a Cholesky factor with diagonal > 0, but entry [{i}, {i}] is {}",
+                row[i]
+            ));
+        }
+        let scale = row[..=i].iter().map(|v| v * v).sum::<f64>().sqrt();
+        if let Some(j) = (i + 1..k).find(|&j| row[j].abs() > MATRIX_TOL * scale) {
+            return Err(format!(
+                "needs a lower triangular Cholesky factor, but entry [{i}, {j}] is {}",
+                row[j]
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Dimension of a square matrix of finite entries in row-major order.
+fn square_dim(what: &str, matrix: &[f64]) -> Result<usize, String> {
+    let k = matrix.len().isqrt();
+    if k * k != matrix.len() {
+        return Err(format!(
+            "needs a square {what}, got {} entries",
+            matrix.len()
+        ));
+    }
+    if let Some(bad) = matrix.iter().find(|v| !v.is_finite()) {
+        return Err(format!("needs a finite {what}, got an entry {bad}"));
+    }
+    Ok(k)
 }
 
 /// `mu + L z`; a length-one `mu` broadcasts over the event dimension of `chol`.
@@ -605,5 +656,51 @@ mod tests {
         assert!(sample(F::Dirichlet, &[vector(&[1.0, 0.0])]).is_err());
         assert!(sample(F::OrderedLogistic, &[zero.clone(), vector(&[1.0, 0.0])]).is_err());
         assert!(sample(F::MvNormalChol, &[vector(&[0.0]), vector(&[-1.0])]).is_err());
+    }
+
+    #[test]
+    fn matrix_parameters_are_validated() {
+        use DistFamily as F;
+        let mut rng = Substream::new(1, PhaseDomain::Production, 0, 0);
+        let mut sample = |family, matrix: &[f64]| {
+            let mean = Tensor::from_f64(vec![DimId(0)], vec![2], &[0.0, 0.0]);
+            let matrix = Tensor::from_f64(vec![DimId(0)], vec![matrix.len()], matrix);
+            sample_dist(
+                family,
+                &[mean, matrix],
+                None,
+                &mut rng,
+                SourceSpan::SYNTHETIC,
+            )
+        };
+        for (family, matrix, why) in [
+            (F::MvNormal, vec![1.0, 99.0, 0.0, 1.0], "symmetric"),
+            (F::MvNormal, vec![1.0, 0.0, 99.0, 1.0], "symmetric"),
+            (F::MvNormal, vec![1e-12, 1e-12, 0.0, 4e-12], "symmetric"),
+            (F::MvNormal, vec![1.0, 2.0, 2.0, 1.0], "positive definite"),
+            (F::MvNormal, vec![1.0, 1.0, 1.0, 1.0], "positive definite"),
+            (F::MvNormal, vec![-1.0, 0.0, 0.0, 1.0], "positive definite"),
+            (F::MvNormal, vec![0.0; 4], "positive definite"),
+            (F::MvNormal, vec![1.0, f64::NAN, 0.0, 1.0], "finite"),
+            (F::MvNormal, vec![1.0, 0.0, 1.0], "square"),
+            (F::MvNormalChol, vec![1.0, 99.0, 0.0, 1.0], "triangular"),
+            (F::MvNormalChol, vec![1e-9, 1e-9, 0.0, 1e-9], "triangular"),
+            (F::MvNormalChol, vec![1.0, 0.0, 0.5, 0.0], "diagonal"),
+            (F::MvNormalChol, vec![1.0, 0.0, 0.5, -1.0], "diagonal"),
+            (F::MvNormalChol, vec![1.0, f64::NAN, 0.5, 1.0], "finite"),
+            (F::MvNormalChol, vec![1.0, 0.0, 0.5], "square"),
+        ] {
+            let err = sample(family, &matrix).expect_err(why);
+            assert!(err.contains(why), "{family:?} {matrix:?}: {err}");
+        }
+        // Rounding in the triangle that is not read, and badly scaled but valid matrices.
+        for (family, matrix) in [
+            (F::MvNormal, vec![2.0, 0.3, 0.3 + 1e-15, 1.0]),
+            (F::MvNormal, vec![1e12, 1e-2, 1e-2 + 1e-9, 1e-12]),
+            (F::MvNormalChol, vec![1.0, 1e-17, 0.5, 1.0]),
+            (F::MvNormalChol, vec![1e6, 0.0, 1e-6, 1e-6]),
+        ] {
+            assert!(sample(family, &matrix).is_ok(), "{family:?} {matrix:?}");
+        }
     }
 }

@@ -373,6 +373,48 @@ fn predict_evaluates_structured_covariance_of_varying_slopes() {
     }
 }
 
+/// Draws for a new group land on its own elements and respect the declared bound, so no scale
+/// is negative or left at 0. The runtime cannot fit this model yet; its draws are made up.
+#[test]
+fn unseen_groups_are_drawn_inside_the_support_at_their_own_index() {
+    let source = "model m[G, K, N](g: index[G][N], k: index[K][N], y: real[N]) {
+    plate a in G {
+        plate b in K {
+            s[a, b]: positive ~ normal(0, 1)
+        }
+    }
+    plate i in N {
+        observe y[i] ~ normal(s[g[i], k[i]], 1)
+    }
+}
+";
+    let (_, mut fit, _) = fit(SLOPES, &slopes_data());
+    fit.num_source = source.to_owned();
+    fit.model_name = "m".to_owned();
+    fit.dim_sizes = [("G", 2), ("K", 2), ("N", 4)]
+        .map(|(name, size)| (name.to_owned(), size))
+        .into();
+    fit.param_names = (0..4).map(|i| format!("s[{i}]")).collect();
+    fit.draws_per_chain = 1000;
+    fit.draws = vec![vec![10.0, 11.0, 12.0, 13.0]; 1000 * fit.chains];
+    let newdata = PredictData::new()
+        .with_dim("G", 4)
+        .with_dim("K", 2)
+        .with_dim("N", 8)
+        .with_indices("g", &[0, 0, 1, 1, 2, 2, 3, 3])
+        .with_indices("k", &[0, 1, 0, 1, 0, 1, 0, 1])
+        .with_allow_new_levels(true);
+    let predicted = posterior_linpred(&fit, &newdata, 3).expect("linpred");
+    for draw in &predicted.draws {
+        assert_eq!(draw[..4], [10.0, 11.0, 12.0, 13.0]);
+        assert!(draw[4..].iter().all(|&s| s > 0.0), "{draw:?}");
+    }
+    for summary in &predicted.summaries[4..] {
+        // The mean of a half-normal.
+        assert!((summary.mean - 0.798).abs() < 0.08, "{}", summary.mean);
+    }
+}
+
 #[test]
 fn priorsense_scales_only_top_level_priors() {
     // The prior of `mu` contradicts the data; `a[g] ~ normal(mu, tau)` is part of the model.

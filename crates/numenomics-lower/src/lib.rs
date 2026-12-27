@@ -12,6 +12,7 @@ pub mod fit;
 pub mod loo;
 mod replicate;
 pub mod sbc;
+mod target;
 
 pub use cascade::{
     ParamSummary, PosteriorEvalAdapter, PosteriorOracle, RNG_ABI_VERSION, SAMPLER_ABI_VERSION,

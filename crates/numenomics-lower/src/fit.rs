@@ -4,9 +4,10 @@
 use crate::cascade::{SampleConfig, SampleOutput, rhat_and_ess};
 use crate::dist_sample::sample_dist;
 use crate::effects::{
-    EffectEnv, outcome_to_string, resolve_target_offset, root_var_id, shape_len,
+    EffectEnv, MAX_PRIOR_ATTEMPTS, outcome_to_string, root_var_id, sample_modified, shape_len,
     try_eval_deterministics, var_shape,
 };
+use crate::target::{Target, check_prior_event, element_bounds};
 use numenomics_core::rng::{PhaseDomain, Substream};
 use numenomics_core::stats::quantile_sorted;
 use numenomics_model::{
@@ -894,8 +895,6 @@ pub fn predict_with_kind(
             let Some(var) = model.var(vid) else {
                 continue;
             };
-            let shape = var_shape(&var.ty.dims, &dim_sizes);
-            let var_strides = compute_strides(&shape);
             let plate_shape: Vec<usize> = factor.plates.iter().map(|d| dim_sizes[d]).collect();
             let total = shape_len(&plate_shape);
             let plate_strides = compute_strides(&plate_shape);
@@ -906,40 +905,69 @@ pub fn predict_with_kind(
                 for (&dim, &coord) in factor.plates.iter().zip(&coords) {
                     env.plate_indices.insert(dim, coord);
                 }
-                let offset = resolve_target_offset(&model, *value, &mut env, &var_strides)?;
-                let already_seen = seen_masks
-                    .get(&vid)
-                    .and_then(|m| m.get(offset))
-                    .copied()
-                    .unwrap_or(false);
-                if already_seen {
+                let target = Target::resolve(&model, *value, &mut env)?;
+                let indices = target.indices();
+                let Some((buf, mask)) = latent_bufs.get_mut(&vid).zip(seen_masks.get_mut(&vid))
+                else {
+                    continue;
+                };
+                if indices.iter().all(|&i| mask[i]) {
                     continue;
                 }
+                if indices.iter().any(|&i| mask[i]) {
+                    return Err(format!(
+                        "`{}` draws all levels of `{}` at once, so new levels cannot be added to \
+                         a fitted draw",
+                        family.as_str(),
+                        var.name
+                    ));
+                }
+                check_prior_event(var, *family, &target)?;
                 let mut arg_tensors = Vec::with_capacity(args.len());
                 for &aid in args {
                     arg_tensors.push(env.eval_expr(aid).map_err(outcome_to_string)?);
                 }
-                let sampled =
-                    sample_dist(*family, &arg_tensors, Some(&shape), &mut rng, factor.span)?;
-                if let Some(buf) = latent_bufs.get_mut(&vid) {
-                    let end = offset + sampled.len();
-                    if end > buf.len() {
+                let bounds = (indices.iter())
+                    .map(|&i| element_bounds(&mut env, var, i))
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(outcome_to_string)?;
+                let shape = target.event_shape();
+                let mut attempts = 0;
+                let sampled = loop {
+                    let draw =
+                        sample_modified(*family, &arg_tensors, &shape, factor, &mut env, &mut rng)?;
+                    if draw.len() != indices.len() {
                         return Err(format!(
-                            "out-of-bounds latent write for `{}` ({end} > {})",
-                            var.name,
-                            buf.len()
+                            "`{}` draws {} values for {} elements of `{}`",
+                            family.as_str(),
+                            draw.len(),
+                            indices.len(),
+                            var.name
                         ));
                     }
-                    buf[offset..end].copy_from_slice(&sampled);
-                }
-                if let Some(mask) = seen_masks.get_mut(&vid) {
-                    for slot in &mut mask[offset..offset + sampled.len()] {
-                        *slot = true;
+                    if draw
+                        .iter()
+                        .zip(&bounds)
+                        .all(|(v, (lo, hi))| lo < v && v < hi)
+                    {
+                        break draw;
                     }
+                    attempts += 1;
+                    if attempts == MAX_PRIOR_ATTEMPTS {
+                        return Err(format!(
+                            "none of {attempts} draws of `{}` lies inside its bounds",
+                            var.name
+                        ));
+                    }
+                };
+                for (&index, v) in indices.iter().zip(sampled) {
+                    buf[index] = v;
+                    mask[index] = true;
                 }
             }
             env.plate_indices.clear();
             if let Some(buf) = latent_bufs.remove(&vid) {
+                let shape = var_shape(&var.ty.dims, &dim_sizes);
                 env.vars
                     .insert(vid, Tensor::from_f64(var.ty.dims.clone(), shape, &buf));
                 seen_masks.remove(&vid);

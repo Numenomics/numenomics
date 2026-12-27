@@ -8,11 +8,12 @@
 //!   latent priors cleanly and evaluate via [`RefInterpreter`].
 
 use crate::dist_sample::sample_dist;
+use crate::target::{Target, check_prior_event, check_support, is_exchangeable, var_len};
 use numenomics_core::rng::{PhaseDomain, Substream};
 use numenomics_model::{
     Atom, DimId, DistFamily, DistModifier, Draw, Dtype, ExprId, ExprKind, Factor, FactorId,
     FactorKind, FactorRole, FaultKind, LinOp, Literal, MapOp, Model, Outcome, Size, SourceSpan,
-    Support, VarId, VarKind, is_ode_kernel,
+    Support, VarDecl, VarId, VarKind, is_ode_kernel,
 };
 use numenomics_ref::math::{
     dirichlet_logp, log_sum_exp, mv_normal_chol_logp, mv_normal_logp, mv_normal_prec_logp,
@@ -33,7 +34,7 @@ pub struct PriorPredictiveSample {
 }
 
 /// Attempts of a rejection step before the target region counts as unreachable.
-const MAX_PRIOR_ATTEMPTS: usize = 4_096;
+pub(crate) const MAX_PRIOR_ATTEMPTS: usize = 4_096;
 
 /// Forward-simulation effect handler generating `(params, y_sim)` from a [`Model`].
 #[derive(Debug, Clone, Copy, Default)]
@@ -104,23 +105,22 @@ impl PriorPredictive {
         let mut params = ParamEnv::new();
         let mut y_sim: BTreeMap<String, Vec<f64>> = BTreeMap::new();
 
-        // Pre-allocate storage for all Param and Observed target tensors.
-        let mut latent_bufs: BTreeMap<VarId, Vec<f64>> = BTreeMap::new();
-        let mut obs_bufs: BTreeMap<VarId, Vec<f64>> = BTreeMap::new();
-        let mut discrete_bufs: BTreeMap<VarId, Vec<usize>> = BTreeMap::new();
+        // Values of every parameter and observed target; states of a finite latent are whole.
+        // A parameter element is NaN until it is drawn, so that reading it early is an error.
+        let mut values: BTreeMap<VarId, Vec<f64>> = BTreeMap::new();
         let mut drawn: BTreeMap<VarId, Vec<bool>> = BTreeMap::new();
         let mut unchecked: Vec<VarId> = Vec::new();
 
         for var in &model.vars {
-            let shape = var_shape(var.ty.dims.as_slice(), &env.dim_sizes);
-            let len = shape_len(&shape);
-            if var.kind == VarKind::Param {
-                drawn.insert(var.id, vec![false; len]);
-                if matches!(var.ty.support, Support::Finite(_)) {
-                    discrete_bufs.insert(var.id, vec![0usize; len]);
+            if var.kind == VarKind::Param || observed_target_ids.contains(&var.id) {
+                let len = var_len(&env, var);
+                let undrawn = if var.kind == VarKind::Param {
+                    f64::NAN
                 } else {
-                    latent_bufs.insert(var.id, vec![0.0_f64; len]);
-                }
+                    0.0
+                };
+                values.insert(var.id, vec![undrawn; len]);
+                drawn.insert(var.id, vec![false; len]);
             }
         }
 
@@ -142,10 +142,18 @@ impl PriorPredictive {
             let total = shape_len(&plate_shape);
             let strides = compute_strides(&plate_shape);
 
-            // Identify target variable and optional index coordinates.
-            let target_var_id = root_var_id(model, *value);
-            let self_referencing = target_var_id
-                .is_some_and(|vid| any_reachable(model, args, |k| is_ref_to(k, |v| v == vid)));
+            let var = root_var_id(model, *value)
+                .and_then(|vid| model.var(vid))
+                .filter(|var| values.contains_key(&var.id))
+                .ok_or_else(|| {
+                    format!(
+                        "the target of `{}` is not a parameter or data variable",
+                        family.as_str()
+                    )
+                })?;
+            let latent = *role == FactorRole::Latent;
+            let self_referencing =
+                latent && any_reachable(model, args, |k| is_ref_to(k, |v| v == var.id));
 
             for flat in 0..total {
                 let coords = unflatten(flat, &strides, &plate_shape);
@@ -162,13 +170,14 @@ impl PriorPredictive {
                     arg_tensors.push(env.eval_expr(aid).map_err(outcome_to_string)?);
                 }
 
-                let target_shape = target_var_id
-                    .and_then(|vid| model.var(vid))
-                    .map(|var| var_shape(&var.ty.dims, &env.dim_sizes));
+                let target = Target::resolve(model, *value, &mut env)?;
+                if latent {
+                    check_prior_event(var, *family, &target)?;
+                }
                 let sampled = sample_modified(
                     *family,
                     &arg_tensors,
-                    target_shape.as_deref(),
+                    &target.event_shape(),
                     factor,
                     &mut env,
                     rng,
@@ -180,107 +189,55 @@ impl PriorPredictive {
                     )
                 })?;
 
-                if let Some(vid) = target_var_id {
-                    let var = model
-                        .var(vid)
-                        .ok_or_else(|| format!("unknown target var {vid:?}"))?;
-                    let shape = var_shape(&var.ty.dims, &env.dim_sizes);
-                    let var_strides = compute_strides(&shape);
-                    let write_offset =
-                        resolve_target_offset(model, *value, &mut env, &var_strides)?;
-                    mark_drawn(
-                        drawn
-                            .entry(vid)
-                            .or_insert_with(|| vec![false; shape_len(&shape)]),
-                        write_offset,
+                let indices = target.indices();
+                if indices.len() != sampled.len() {
+                    return Err(format!(
+                        "`{}` draws {} values for the {} elements of its target in `{}`",
+                        family.as_str(),
                         sampled.len(),
-                        &var.name,
-                    )?;
-
-                    match role {
-                        FactorRole::Latent => {
-                            if matches!(var.ty.support, Support::Finite(_)) {
-                                let buf = discrete_bufs
-                                    .entry(vid)
-                                    .or_insert_with(|| vec![0usize; shape_len(&shape)]);
-                                for (k, &v) in sampled.iter().enumerate() {
-                                    #[allow(
-                                        clippy::cast_sign_loss,
-                                        clippy::cast_possible_truncation
-                                    )]
-                                    {
-                                        buf[write_offset + k] = v.round() as usize;
-                                    }
-                                }
-                                if self_referencing {
-                                    let i64_vals: Vec<i64> = buf
-                                        .iter()
-                                        .map(|&u| i64::try_from(u).unwrap_or(0))
-                                        .collect();
-                                    env.vars.insert(
-                                        vid,
-                                        Tensor::from_i64(var.ty.dims.clone(), shape, &i64_vals),
-                                    );
-                                }
-                            } else {
-                                let buf = latent_bufs
-                                    .entry(vid)
-                                    .or_insert_with(|| vec![0.0_f64; shape_len(&shape)]);
-                                buf[write_offset..write_offset + sampled.len()]
-                                    .copy_from_slice(&sampled);
-                                if self_referencing {
-                                    env.vars.insert(
-                                        vid,
-                                        Tensor::from_f64(var.ty.dims.clone(), shape, buf),
-                                    );
-                                }
-                            }
-                        }
-                        FactorRole::Observed => {
-                            let buf = obs_bufs
-                                .entry(vid)
-                                .or_insert_with(|| vec![0.0_f64; shape_len(&shape)]);
-                            buf[write_offset..write_offset + sampled.len()]
-                                .copy_from_slice(&sampled);
-                        }
+                        indices.len(),
+                        var.name
+                    ));
+                }
+                let buf = values.entry(var.id).or_default();
+                let seen = drawn.entry(var.id).or_default();
+                for (index, v) in indices.into_iter().zip(sampled) {
+                    if std::mem::replace(&mut seen[index], true) {
+                        return Err(format!(
+                            "`{}[{index}]` is the target of more than one `~` or `observe`; the \
+                             product of their densities cannot be simulated",
+                            var.name
+                        ));
                     }
+                    buf[index] = v;
+                }
+                if self_referencing {
+                    env.bind(var, buf);
                 }
             }
             env.plate_indices.clear();
 
-            // Commit the completed latent tensor once per factor (O(N), not O(N^2)).
-            if matches!(role, FactorRole::Latent)
-                && !self_referencing
-                && let Some(vid) = target_var_id
-                && let Some(var) = model.var(vid)
-            {
-                let shape = var_shape(&var.ty.dims, &env.dim_sizes);
-                if matches!(var.ty.support, Support::Finite(_)) {
-                    if let Some(buf) = discrete_bufs.get(&vid) {
-                        let i64_vals: Vec<i64> =
-                            buf.iter().map(|&u| i64::try_from(u).unwrap_or(0)).collect();
-                        env.vars
-                            .insert(vid, Tensor::from_i64(var.ty.dims.clone(), shape, &i64_vals));
-                    }
-                } else if let Some(buf) = latent_bufs.get_mut(&vid) {
-                    if matches!(var.ty.support, Support::Ordered(_)) && shape.len() == 1 {
-                        buf.sort_by(f64::total_cmp);
-                    }
-                    env.vars
-                        .insert(vid, Tensor::from_f64(var.ty.dims.clone(), shape, buf));
-                }
+            if !latent {
+                continue;
             }
-
-            // Reject before a later factor reads the value, unless its bounds are not drawn yet.
-            if matches!(role, FactorRole::Latent)
-                && let Some(var) = target_var_id.and_then(|vid| model.var(vid))
-                && let Some(buf) = latent_bufs.get(&var.id)
-                && drawn[&var.id].iter().all(|&d| d)
-            {
-                match check_support_for_values(&mut env, &var.ty.support, buf, var.span) {
-                    Ok(()) => {}
-                    Err(Outcome::OutsideSupport) => return Ok(None),
-                    Err(_) => unchecked.push(var.id),
+            let complete = drawn[&var.id].iter().all(|&d| d);
+            if let Some(buf) = values.get_mut(&var.id) {
+                if let Support::Ordered(dim) = var.ty.support
+                    && complete
+                    && is_exchangeable(model, factor, dim)
+                {
+                    for event in buf.chunks_mut(env.dim_sizes[&dim].max(1)) {
+                        event.sort_by(f64::total_cmp);
+                    }
+                }
+                env.bind(var, buf);
+                // Reject before a later factor reads the value, unless its bounds are not drawn.
+                if complete {
+                    match check_support(&mut env, var, buf) {
+                        Ok(()) => {}
+                        Err(Outcome::OutsideSupport) => return Ok(None),
+                        Err(_) => unchecked.push(var.id),
+                    }
                 }
             }
         }
@@ -295,12 +252,7 @@ impl PriorPredictive {
         }
         try_eval_deterministics(model, &mut env);
         for var in unchecked.into_iter().filter_map(|vid| model.var(vid)) {
-            match check_support_for_values(
-                &mut env,
-                &var.ty.support,
-                &latent_bufs[&var.id],
-                var.span,
-            ) {
+            match check_support(&mut env, var, &values[&var.id]) {
                 Ok(()) => {}
                 Err(Outcome::OutsideSupport) => return Ok(None),
                 Err(fault) => return Err(outcome_to_string(fault)),
@@ -308,14 +260,18 @@ impl PriorPredictive {
         }
 
         for var in &model.vars {
-            if let Some(vals) = latent_bufs.remove(&var.id) {
-                params.reals.insert(var.name.clone(), vals);
-            }
-            if let Some(vals) = discrete_bufs.remove(&var.id) {
-                params.discrete.insert(var.name.clone(), vals);
-            }
-            if let Some(vals) = obs_bufs.remove(&var.id) {
-                y_sim.insert(var.name.clone(), vals);
+            let Some(vals) = values.remove(&var.id) else {
+                continue;
+            };
+            let name = var.name.clone();
+            if var.kind != VarKind::Param {
+                y_sim.insert(name, vals);
+            } else if matches!(var.ty.support, Support::Finite(_)) {
+                #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+                let states = vals.iter().map(|&v| v as usize).collect();
+                params.discrete.insert(name, states);
+            } else {
+                params.reals.insert(name, vals);
             }
         }
 
@@ -323,35 +279,19 @@ impl PriorPredictive {
     }
 }
 
-/// Marks `len` elements of `name` from `offset` as drawn, each at most once.
-fn mark_drawn(drawn: &mut [bool], offset: usize, len: usize, name: &str) -> Result<(), String> {
-    let size = drawn.len();
-    let elements = drawn
-        .get_mut(offset..offset + len)
-        .ok_or_else(|| format!("draw for `{name}` ends at {}, past {size}", offset + len))?;
-    if elements.iter().any(|&d| d) {
-        return Err(format!(
-            "`{name}[{offset}]` is the target of more than one `~` or `observe`; the product of \
-             their densities cannot be simulated"
-        ));
-    }
-    elements.fill(true);
-    Ok(())
-}
-
 /// Draws one event of `factor`, honouring `| trunc(lo, hi)` by rejection.
 ///
 /// `mi` and `weight` do not change what is drawn, and `cens` yields the uncensored value.
-fn sample_modified(
+pub(crate) fn sample_modified(
     family: DistFamily,
     args: &[Tensor],
-    target_shape: Option<&[usize]>,
+    event_shape: &[usize],
     factor: &Factor,
     env: &mut EffectEnv<'_>,
     rng: &mut Substream,
 ) -> Result<Vec<f64>, String> {
     let Some(DistModifier::Trunc(bounds)) = &factor.modifier else {
-        return sample_dist(family, args, target_shape, rng, factor.span);
+        return sample_dist(family, args, Some(event_shape), rng, factor.span);
     };
     let mut bound = |expr: Option<ExprId>, open: f64| {
         expr.map_or(Ok(open), |e| {
@@ -366,7 +306,7 @@ fn sample_modified(
         bound(bounds.hi, f64::INFINITY)?,
     );
     for _ in 0..MAX_PRIOR_ATTEMPTS {
-        let draw = sample_dist(family, args, target_shape, rng, factor.span)?;
+        let draw = sample_dist(family, args, Some(event_shape), rng, factor.span)?;
         if draw.iter().all(|v| (lo..=hi).contains(v)) {
             return Ok(draw);
         }
@@ -563,7 +503,7 @@ impl Condition {
             {
                 let dim_sizes = resolve_dim_sizes(model, data).map_err(outcome_to_string)?;
                 let mut check_env = EffectEnv::from_data_only(model, &aug_data, dim_sizes, &[])?;
-                match check_support_for_values(&mut check_env, &var.ty.support, vals, var.span) {
+                match check_support(&mut check_env, var, vals) {
                     Ok(()) => {}
                     Err(outcome) => return Ok(outcome),
                 }
@@ -632,88 +572,6 @@ pub(crate) fn root_var_id(model: &Model, expr: ExprId) -> Option<VarId> {
         ExprKind::Gather { source, .. } => root_var_id(model, *source),
         _ => None,
     }
-}
-
-pub(crate) fn resolve_target_offset(
-    model: &Model,
-    expr: ExprId,
-    env: &mut EffectEnv<'_>,
-    var_strides: &[usize],
-) -> Result<usize, String> {
-    let node = model
-        .exprs
-        .get(expr)
-        .ok_or_else(|| format!("invalid target expr {expr:?}"))?;
-    match &node.kind {
-        ExprKind::Atom {
-            atom: Atom::Ref(_), ..
-        } => Ok(0),
-        ExprKind::Gather {
-            source,
-            axis,
-            index,
-            ..
-        } => {
-            let base = resolve_target_offset(model, *source, env, var_strides)?;
-            let idx = env
-                .eval_expr(*index)
-                .map_err(outcome_to_string)?
-                .to_scalar(node.span)
-                .and_then(|s| s.as_i64(node.span))
-                .map_err(outcome_to_string)?;
-            if idx < 0 {
-                return Err(format!("negative target index {idx}"));
-            }
-            #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
-            let u = idx as usize;
-            let stride = var_strides.get(*axis).copied().unwrap_or(1);
-            Ok(base + u * stride)
-        }
-        other => Err(format!(
-            "unsupported distribution target expression {other:?}"
-        )),
-    }
-}
-
-fn check_support_for_values(
-    env: &mut EffectEnv<'_>,
-    support: &Support,
-    values: &[f64],
-    site: SourceSpan,
-) -> Result<(), Outcome> {
-    match *support {
-        Support::Lower(lo_id) => {
-            let lo = env.eval_expr(lo_id)?.to_scalar(site)?.as_f64(site)?;
-            if values.iter().any(|&v| v <= lo) {
-                return Err(Outcome::OutsideSupport);
-            }
-        }
-        Support::Upper(hi_id) => {
-            let hi = env.eval_expr(hi_id)?.to_scalar(site)?.as_f64(site)?;
-            if values.iter().any(|&v| v >= hi) {
-                return Err(Outcome::OutsideSupport);
-            }
-        }
-        Support::Interval(lower, upper) => {
-            let lo = env.eval_expr(lower)?.to_scalar(site)?.as_f64(site)?;
-            let hi = env.eval_expr(upper)?.to_scalar(site)?.as_f64(site)?;
-            if values.iter().any(|&v| v <= lo || v >= hi) {
-                return Err(Outcome::OutsideSupport);
-            }
-        }
-        Support::Ordered(dim) | Support::ZeroSum(dim) | Support::UnitVector(dim) => {
-            let inside = |event: &[f64]| match support {
-                Support::Ordered(_) => event.windows(2).all(|w| w[0] < w[1]),
-                Support::ZeroSum(_) => event.iter().sum::<f64>().abs() <= 1e-6,
-                _ => (event.iter().map(|v| v * v).sum::<f64>() - 1.0).abs() <= 1e-6,
-            };
-            if !values.chunks(env.dim_sizes[&dim].max(1)).all(inside) {
-                return Err(Outcome::OutsideSupport);
-            }
-        }
-        _ => {}
-    }
-    Ok(())
 }
 
 /// Direct operand expressions of one node, including those inside a [`LinOp`].
@@ -790,6 +648,22 @@ pub(crate) struct EffectEnv<'a> {
 }
 
 impl<'a> EffectEnv<'a> {
+    /// Binds simulated values of `var`; an undrawn state becomes the invalid index -1.
+    fn bind(&mut self, var: &VarDecl, values: &[f64]) {
+        let dims = var.ty.dims.clone();
+        let shape = var_shape(&dims, &self.dim_sizes);
+        let tensor = if matches!(var.ty.support, Support::Finite(_)) {
+            #[allow(clippy::cast_possible_truncation)]
+            let states: Vec<i64> = (values.iter())
+                .map(|&v| if v.is_nan() { -1 } else { v as i64 })
+                .collect();
+            Tensor::from_i64(dims, shape, &states)
+        } else {
+            Tensor::from_f64(dims, shape, values)
+        };
+        self.vars.insert(var.id, tensor);
+    }
+
     fn from_data_only(
         model: &'a Model,
         data: &DataEnv,

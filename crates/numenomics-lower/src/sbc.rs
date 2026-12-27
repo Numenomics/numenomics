@@ -9,8 +9,9 @@
 //!   parameter rejection bounds during forward prior-predictive simulation.
 
 use crate::cascade::{SampleConfig, sample_posterior};
-use crate::effects::{Condition, PointwiseLogLik, PriorPredictive, draw_to_param_env};
+use crate::effects::{Condition, PointwiseLogLik, PriorPredictive, draw_to_param_env, root_var_id};
 use crate::replicate::ReplicatedModel;
+use crate::target::check_prior;
 use numenomics_cert::verify_certificate;
 use numenomics_core::rng::{PhaseDomain, Substream};
 use numenomics_model::{
@@ -1195,7 +1196,20 @@ impl SimSeeds {
 fn check_simulable(model: &Model, mode: SbcMode) -> Result<(), String> {
     for factor in &model.factors {
         let role = match &factor.kind {
-            FactorKind::Dist { role, .. } => Some(*role),
+            FactorKind::Dist {
+                role,
+                value,
+                family,
+                ..
+            } => {
+                if mode == SbcMode::Prior
+                    && *role == FactorRole::Latent
+                    && let Some(var) = root_var_id(model, *value).and_then(|id| model.var(id))
+                {
+                    check_prior(var, *family)?;
+                }
+                Some(*role)
+            }
             _ => None,
         };
         if mode == SbcMode::Posterior && role != Some(FactorRole::Observed) {

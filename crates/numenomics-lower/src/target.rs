@@ -1,0 +1,363 @@
+//! Where a draw from a factor lands in its variable, and whether it may land there.
+
+use crate::effects::{EffectEnv, any_reachable, outcome_to_string, shape_len, var_shape};
+use numenomics_model::{
+    Atom, DimId, DistFamily, DistModifier, Dtype, ExprId, ExprKind, Factor, FactorKind, FaultKind,
+    Model, Outcome, Support, VarDecl,
+};
+use numenomics_ref::math::cholesky_lower;
+use numenomics_ref::tensor::{compute_strides, unflatten};
+
+/// Tolerance of the equality constraints, as in `numenomics-ref`.
+const CONSTRAINT_TOL: f64 = 1e-6;
+
+/// Elements of a variable selected by the left side of `~`, as a strided view.
+///
+/// `y[i, j]` starts from every axis of `y` and each index removes one, exactly as the density
+/// evaluates it, so what is left are the axes of one event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Target {
+    offset: usize,
+    event: Vec<Axis>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Axis {
+    dim: DimId,
+    len: usize,
+    stride: usize,
+}
+
+impl Target {
+    /// Resolves `expr` under the plate indices bound in `env`.
+    ///
+    /// # Errors
+    /// Returns an error string if `expr` is not a variable indexed by scalars, or an index is
+    /// out of bounds.
+    pub(crate) fn resolve(
+        model: &Model,
+        expr: ExprId,
+        env: &mut EffectEnv<'_>,
+    ) -> Result<Self, String> {
+        let node = model
+            .exprs
+            .get(expr)
+            .ok_or_else(|| format!("invalid target expr {expr:?}"))?;
+        match &node.kind {
+            ExprKind::Atom {
+                atom: Atom::Ref(vid),
+                ..
+            } => {
+                let dims = &model
+                    .var(*vid)
+                    .ok_or_else(|| format!("unknown target var {vid:?}"))?
+                    .ty
+                    .dims;
+                let shape = var_shape(dims, &env.dim_sizes);
+                let strides = compute_strides(&shape);
+                let event = dims.iter().zip(shape).zip(strides);
+                Ok(Self {
+                    offset: 0,
+                    event: event
+                        .map(|((&dim, len), stride)| Axis { dim, len, stride })
+                        .collect(),
+                })
+            }
+            ExprKind::Gather {
+                source,
+                dim,
+                axis,
+                index,
+            } => {
+                let mut target = Self::resolve(model, *source, env)?;
+                let index = env
+                    .eval_expr(*index)
+                    .and_then(|t| t.to_scalar(node.span))
+                    .and_then(|s| s.as_i64(node.span))
+                    .map_err(outcome_to_string)?;
+                // `axis` counts the occurrences of `dim` among the axes that are left.
+                let position = (target.event.iter().enumerate())
+                    .filter(|(_, a)| a.dim == *dim)
+                    .nth(*axis)
+                    .map(|(position, _)| position)
+                    .ok_or_else(|| format!("target has no axis {axis} of dimension {dim:?}"))?;
+                let Axis { len, stride, .. } = target.event.remove(position);
+                let index = usize::try_from(index)
+                    .ok()
+                    .filter(|&i| i < len)
+                    .ok_or_else(|| format!("target index {index} is outside 0..{len}"))?;
+                target.offset += index * stride;
+                Ok(target)
+            }
+            other => Err(format!(
+                "unsupported distribution target expression {other:?}"
+            )),
+        }
+    }
+
+    /// Shape of one event.
+    pub(crate) fn event_shape(&self) -> Vec<usize> {
+        self.event.iter().map(|a| a.len).collect()
+    }
+
+    /// Flat index in the variable of each element of the event, in row-major order.
+    pub(crate) fn indices(&self) -> Vec<usize> {
+        self.event.iter().fold(vec![self.offset], |starts, axis| {
+            let steps = |start| (0..axis.len).map(move |i| start + i * axis.stride);
+            starts.into_iter().flat_map(steps).collect()
+        })
+    }
+
+    /// Whether the event covers the last axes of its variable, where structured supports live.
+    fn is_trailing(&self) -> bool {
+        let mut stride = 1;
+        self.event.iter().rev().all(|axis| {
+            let expected = stride;
+            stride *= axis.len;
+            axis.stride == expected
+        })
+    }
+}
+
+/// Refuses a prior whose draws cannot be draws of the parameter.
+///
+/// Discarding draws outside the support turns the prior into the density of the model only if
+/// the support has positive volume, as `positive` or `ordered` do. A simplex, a zero-sum or unit
+/// vector and a correlation factor have none: every draw of `normal` misses them.
+///
+/// # Errors
+/// Names the prior, the parameter and, if there is one, the family to use.
+pub(crate) fn check_prior(var: &VarDecl, family: DistFamily) -> Result<(), String> {
+    let refuse = |constraint: &str, needs: &str| {
+        Err(format!(
+            "cannot simulate `{}` from `{}`: {constraint} {needs}",
+            var.name,
+            family.as_str()
+        ))
+    };
+    let only = |needed: DistFamily, constraint: &str| {
+        if family == needed {
+            Ok(())
+        } else {
+            refuse(constraint, &format!("needs a `{}` prior", needed.as_str()))
+        }
+    };
+    let none = "has no prior with a sampler";
+    match var.ty.support {
+        Support::Simplex(_) => only(DistFamily::Dirichlet, "a `simplex`"),
+        Support::CholCorr(_) => only(DistFamily::LkjCorrChol, "a `chol_corr`"),
+        Support::ZeroSum(_) => refuse("a `zero_sum` vector", none),
+        Support::UnitVector(_) => refuse("a `unit_vector`", none),
+        Support::Spd(_) => refuse("an `spd` matrix", none),
+        Support::Real
+        | Support::Lower(_)
+        | Support::Upper(_)
+        | Support::Interval(..)
+        | Support::Ordered(_)
+        | Support::Finite(_) => {
+            let discrete =
+                matches!(var.ty.support, Support::Finite(_)) || var.ty.dtype != Dtype::Real;
+            match family {
+                DistFamily::Dirichlet => refuse("its draws", "need a `simplex` parameter"),
+                DistFamily::LkjCorrChol => refuse("its draws", "need a `chol_corr` parameter"),
+                _ if discrete && !family.is_discrete() => {
+                    refuse("a discrete parameter", "needs a discrete prior")
+                }
+                _ if !discrete && family.is_discrete() => {
+                    refuse("a real parameter", "needs a continuous prior")
+                }
+                _ => Ok(()),
+            }
+        }
+    }
+}
+
+/// [`check_prior`], and that the event is the constrained part of the parameter: a `dirichlet`
+/// over the columns of a matrix of row simplices is not.
+pub(crate) fn check_prior_event(
+    var: &VarDecl,
+    family: DistFamily,
+    target: &Target,
+) -> Result<(), String> {
+    check_prior(var, family)?;
+    let structured = matches!(var.ty.support, Support::Simplex(_) | Support::CholCorr(_));
+    if structured && !target.is_trailing() {
+        return Err(format!(
+            "cannot simulate `{}` from `{}`: the draw is not over its constrained axes",
+            var.name,
+            family.as_str()
+        ));
+    }
+    Ok(())
+}
+
+/// Whether sorting the draws of `factor` along `dim` gives a draw conditional on their order.
+///
+/// That holds for draws that are independent and identically distributed along `dim`, so
+/// `c ~ normal(0, 1)` qualifies and `c[k] ~ normal(m[k], 1)` does not.
+pub(crate) fn is_exchangeable(model: &Model, factor: &Factor, dim: DimId) -> bool {
+    let FactorKind::Dist {
+        value,
+        args,
+        family,
+        ..
+    } = &factor.kind
+    else {
+        return false;
+    };
+    let mut value = *value;
+    // Every axis must be indexed by its own plate: `c[j, k]`, not `c[g[k], k]`.
+    while let Some(ExprKind::Gather {
+        source, dim, index, ..
+    }) = model.exprs.get(value).map(|n| &n.kind)
+    {
+        let own = model.exprs.get(*index).is_some_and(
+            |n| matches!(n.kind, ExprKind::Atom { atom: Atom::PlateIndex(d), .. } if d == *dim),
+        );
+        if !own {
+            return false;
+        }
+        value = *source;
+    }
+    let mut roots = args.clone();
+    roots.extend(factor.modifier.iter().flat_map(DistModifier::exprs));
+    family.event_rank() == 0
+        && !any_reachable(
+            model,
+            &roots,
+            |k| matches!(k, ExprKind::Atom { atom: Atom::PlateIndex(d), .. } if *d == dim),
+        )
+}
+
+/// Bounds of element `flat` of `var`: `x[m]: interval(lo[m], hi[m])` has its own for every `m`.
+pub(crate) fn element_bounds(
+    env: &mut EffectEnv<'_>,
+    var: &VarDecl,
+    flat: usize,
+) -> Result<(f64, f64), Outcome> {
+    let shape = var_shape(&var.ty.dims, &env.dim_sizes);
+    let coords = unflatten(flat, &compute_strides(&shape), &shape);
+    let outer = std::mem::take(&mut env.plate_indices);
+    for (&dim, coord) in var.ty.dims.iter().zip(coords) {
+        // Plates come before the axes of the type itself.
+        env.plate_indices.entry(dim).or_insert(coord);
+    }
+    let mut bound = |expr: ExprId| {
+        let value = env.eval_expr(expr)?.to_scalar(var.span)?;
+        let value = value.as_f64(var.span)?;
+        if value.is_nan() {
+            return Err(Outcome::Fault {
+                site: var.span,
+                kind: FaultKind::NaN,
+                message: format!("a bound of `{}` is NaN", var.name),
+            });
+        }
+        Ok(value)
+    };
+    let bounds = match var.ty.support {
+        Support::Lower(lo) => bound(lo).map(|lo| (lo, f64::INFINITY)),
+        Support::Upper(hi) => bound(hi).map(|hi| (f64::NEG_INFINITY, hi)),
+        Support::Interval(lo, hi) => bound(lo).and_then(|lo| Ok((lo, bound(hi)?))),
+        _ => Ok((f64::NEG_INFINITY, f64::INFINITY)),
+    };
+    env.plate_indices = outer;
+    bounds
+}
+
+/// Checks a whole variable against its declared support.
+///
+/// # Errors
+/// [`Outcome::OutsideSupport`], or a fault if a bound cannot be evaluated.
+pub(crate) fn check_support(
+    env: &mut EffectEnv<'_>,
+    var: &VarDecl,
+    values: &[f64],
+) -> Result<(), Outcome> {
+    let expected = var_len(env, var);
+    if values.len() != expected {
+        return Err(Outcome::Fault {
+            site: var.span,
+            kind: FaultKind::DimensionMismatch,
+            message: format!(
+                "`{}` expected {expected} elements, got {}",
+                var.name,
+                values.len()
+            ),
+        });
+    }
+    if values.is_empty() {
+        return Ok(());
+    }
+    let bounds = var.ty.support.bound_exprs();
+    if !bounds.is_empty() {
+        let per_element = any_reachable(env.model, &bounds, |k| {
+            matches!(
+                k,
+                ExprKind::Atom {
+                    atom: Atom::PlateIndex(_),
+                    ..
+                }
+            )
+        });
+        let mut limits = element_bounds(env, var, 0)?;
+        for (flat, &v) in values.iter().enumerate() {
+            if per_element && flat > 0 {
+                limits = element_bounds(env, var, flat)?;
+            }
+            if v <= limits.0 || v >= limits.1 {
+                return Err(Outcome::OutsideSupport);
+            }
+        }
+        return Ok(());
+    }
+
+    let (dim, axes) = match var.ty.support {
+        Support::Ordered(d)
+        | Support::Simplex(d)
+        | Support::ZeroSum(d)
+        | Support::UnitVector(d) => (d, 1),
+        Support::CholCorr(d) | Support::Spd(d) => (d, 2),
+        Support::Finite(d) => (d, 0),
+        _ => return Ok(()),
+    };
+    let k = env.dim_sizes[&dim];
+    let mut events = values.chunks(k.pow(axes));
+    if events.all(|event| is_inside(&var.ty.support, k, event)) {
+        Ok(())
+    } else {
+        Err(Outcome::OutsideSupport)
+    }
+}
+
+/// Whether one event lies in a structured support over a dimension of size `k`.
+fn is_inside(support: &Support, k: usize, x: &[f64]) -> bool {
+    let near = |x: f64, y: f64| (x - y).abs() <= CONSTRAINT_TOL;
+    let sum_of_squares = |x: &[f64]| x.iter().map(|v| v * v).sum::<f64>();
+    match support {
+        Support::Ordered(_) => x.windows(2).all(|w| w[0] < w[1]),
+        Support::Simplex(_) => x.iter().all(|&v| v > 0.0) && near(x.iter().sum(), 1.0),
+        Support::ZeroSum(_) => near(x.iter().sum(), 0.0),
+        Support::UnitVector(_) => near(sum_of_squares(x), 1.0),
+        Support::CholCorr(_) => x.chunks(k).enumerate().all(|(i, row)| {
+            row[i] > 0.0
+                && row[i + 1..].iter().all(|&v| near(v, 0.0))
+                && near(sum_of_squares(row), 1.0)
+        }),
+        Support::Spd(_) => {
+            (0..x.len()).all(|i| near(x[i], x[(i % k) * k + i / k]))
+                && cholesky_lower(k, x).is_some()
+        }
+        Support::Finite(_) => {
+            #[allow(clippy::cast_precision_loss)]
+            let states = k as f64;
+            x.iter()
+                .all(|v| (0.0..states).contains(v) && v.fract() == 0.0)
+        }
+        Support::Real | Support::Lower(_) | Support::Upper(_) | Support::Interval(..) => true,
+    }
+}
+
+/// Number of elements of `var`.
+pub(crate) fn var_len(env: &EffectEnv<'_>, var: &VarDecl) -> usize {
+    shape_len(&var_shape(&var.ty.dims, &env.dim_sizes))
+}
