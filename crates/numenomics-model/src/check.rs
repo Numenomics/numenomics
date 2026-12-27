@@ -1956,12 +1956,15 @@ impl<'a> Checker<'a> {
             .filter_map(|(pos, &d)| (d == dim).then_some(pos))
             .collect();
         let Some(&remove_pos) = matching_positions.get(axis) else {
+            let src_dim_names: Vec<String> =
+                src_ty.dims.iter().map(|&d| self.fmt_dim_name(d)).collect();
+            let target_dim = self.fmt_dim_name(dim);
             self.err(
                 CheckErrorKind::InvalidGather,
                 span,
                 format!(
-                    "source dims {:?} do not contain dim {dim:?} at occurrence {axis}",
-                    src_ty.dims
+                    "source dims [{}] do not contain dim `{target_dim}` at occurrence {axis}",
+                    src_dim_names.join(", ")
                 ),
             );
             return Ty::scalar_real(src_ty.stage.join(idx_ty.stage));
@@ -1977,12 +1980,14 @@ impl<'a> Checker<'a> {
             _ => false,
         };
         if !index_valid {
+            let target_dim = self.fmt_dim_name(dim);
+            let idx_dtype = self.fmt_dtype_with_dims(idx_ty.dtype);
+            let idx_support = self.fmt_support_with_dims(&idx_ty.support);
             self.err(
                 CheckErrorKind::InvalidGather,
                 span,
                 format!(
-                    "cannot index dim {dim:?} with index of dtype {:?} / support {:?}",
-                    idx_ty.dtype, idx_ty.support
+                    "cannot index dim `{target_dim}` with index of dtype {idx_dtype} / support {idx_support}"
                 ),
             );
         }
@@ -2405,6 +2410,34 @@ impl<'a> Checker<'a> {
             dims: out_dims,
             support: Support::Real,
             stage: init_ty.stage.join(body_ty.stage),
+        }
+    }
+
+    fn fmt_dim_name(&self, dim: DimId) -> String {
+        self.model
+            .dim(dim)
+            .map_or_else(|| format!("{dim:?}"), |d| d.name.clone())
+    }
+
+    fn fmt_dtype_with_dims(&self, dtype: Dtype) -> String {
+        match dtype {
+            Dtype::Real => "real".to_owned(),
+            Dtype::Int => "int".to_owned(),
+            Dtype::Bool => "bool".to_owned(),
+            Dtype::Index(d) => format!("index[{}]", self.fmt_dim_name(d)),
+        }
+    }
+
+    fn fmt_support_with_dims(&self, support: &Support) -> String {
+        match support {
+            Support::Finite(d) => format!("finite[{}]", self.fmt_dim_name(*d)),
+            Support::Simplex(d) => format!("simplex[{}]", self.fmt_dim_name(*d)),
+            Support::Ordered(d) => format!("ordered[{}]", self.fmt_dim_name(*d)),
+            Support::ZeroSum(d) => format!("zero_sum[{}]", self.fmt_dim_name(*d)),
+            Support::CholCorr(d) => format!("chol_corr[{}]", self.fmt_dim_name(*d)),
+            Support::Spd(d) => format!("spd[{}]", self.fmt_dim_name(*d)),
+            Support::UnitVector(d) => format!("unit_vector[{}]", self.fmt_dim_name(*d)),
+            other => format!("{other:?}"),
         }
     }
 }
@@ -3128,6 +3161,184 @@ mod tests {
         assert!(
             check_model(&good).is_ok(),
             "Pass 0 must accept scalar Potential after `sum(a[i] * b)`"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn invalid_gather_formats_human_readable_dim_names() {
+        let mut m = Model::new("gather_names", None, SourceSpan::SYNTHETIC);
+        let obs = m.add_dim(
+            "Obs",
+            Size::Dynamic("Obs".into()),
+            DimKind::Set,
+            SourceSpan::SYNTHETIC,
+        );
+        let comp = m.add_dim(
+            "Comp",
+            Size::Dynamic("Comp".into()),
+            DimKind::Set,
+            SourceSpan::SYNTHETIC,
+        );
+        let p_dim = m.add_dim(
+            "P",
+            Size::Dynamic("P".into()),
+            DimKind::Set,
+            SourceSpan::SYNTHETIC,
+        );
+        let y_id = m.add_var(
+            "y",
+            VarKind::Data,
+            Ty {
+                dtype: Dtype::Real,
+                dims: vec![obs],
+                support: Support::Real,
+                stage: Stage::Data,
+            },
+            None,
+            SourceSpan::SYNTHETIC,
+        );
+        let idx_id = m.add_var(
+            "comp_idx",
+            VarKind::Data,
+            Ty {
+                dtype: Dtype::Index(comp),
+                dims: vec![obs],
+                support: Support::Real,
+                stage: Stage::Data,
+            },
+            None,
+            SourceSpan::SYNTHETIC,
+        );
+        let theta_id = m.add_var(
+            "theta",
+            VarKind::Param,
+            Ty {
+                dtype: Dtype::Real,
+                dims: vec![p_dim],
+                support: Support::Real,
+                stage: Stage::Param,
+            },
+            None,
+            SourceSpan::SYNTHETIC,
+        );
+        let i_idx = m.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::PlateIndex(obs),
+                dims: Vec::new(),
+            },
+            SourceSpan::SYNTHETIC,
+        );
+        let idx_ref = m.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Ref(idx_id),
+                dims: vec![obs],
+            },
+            SourceSpan::SYNTHETIC,
+        );
+        let idx_i = m.exprs.push(
+            ExprKind::Gather {
+                source: idx_ref,
+                dim: obs,
+                axis: 0,
+                index: i_idx,
+            },
+            SourceSpan::SYNTHETIC,
+        );
+        let theta_ref = m.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Ref(theta_id),
+                dims: vec![p_dim],
+            },
+            SourceSpan::SYNTHETIC,
+        );
+        // Case 1: wrong index dtype (`index[Comp]` indexing `P`).
+        let bad_index_gather = m.exprs.push(
+            ExprKind::Gather {
+                source: theta_ref,
+                dim: p_dim,
+                axis: 0,
+                index: idx_i,
+            },
+            SourceSpan::SYNTHETIC,
+        );
+        // Case 2: source dims `[P]` do not contain dim `Comp`.
+        let missing_dim_gather = m.exprs.push(
+            ExprKind::Gather {
+                source: theta_ref,
+                dim: comp,
+                axis: 0,
+                index: idx_i,
+            },
+            SourceSpan::SYNTHETIC,
+        );
+        let y_ref = m.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Ref(y_id),
+                dims: vec![obs],
+            },
+            SourceSpan::SYNTHETIC,
+        );
+        let y_i = m.exprs.push(
+            ExprKind::Gather {
+                source: y_ref,
+                dim: obs,
+                axis: 0,
+                index: i_idx,
+            },
+            SourceSpan::SYNTHETIC,
+        );
+        let one = m.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Const(Literal::Real(1.0)),
+                dims: Vec::new(),
+            },
+            SourceSpan::SYNTHETIC,
+        );
+        m.add_factor(
+            vec![obs],
+            FactorKind::Dist {
+                family: DistFamily::Normal,
+                value: y_i,
+                args: vec![bad_index_gather, one],
+                role: FactorRole::Observed,
+            },
+            SourceSpan::SYNTHETIC,
+        );
+        m.add_factor(
+            vec![obs],
+            FactorKind::Dist {
+                family: DistFamily::Normal,
+                value: y_i,
+                args: vec![missing_dim_gather, one],
+                role: FactorRole::Observed,
+            },
+            SourceSpan::SYNTHETIC,
+        );
+        let errs = check_model(&m).expect_err("expected InvalidGather errors");
+        let gather_errs: Vec<&str> = errs
+            .iter()
+            .filter(|e| e.kind == CheckErrorKind::InvalidGather)
+            .map(|e| e.message.as_str())
+            .collect();
+        assert_eq!(gather_errs.len(), 2, "{gather_errs:?}");
+        for msg in &gather_errs {
+            assert!(
+                !msg.contains("DimId("),
+                "N23 error must not expose raw DimId: {msg}"
+            );
+        }
+        assert!(
+            gather_errs
+                .iter()
+                .any(|m| m.contains("dim `P`") && m.contains("index[Comp]")),
+            "expected human-readable dim names in index mismatch error: {gather_errs:?}"
+        );
+        assert!(
+            gather_errs
+                .iter()
+                .any(|m| m.contains("source dims [P]") && m.contains("dim `Comp`")),
+            "expected human-readable dim names in missing-dim error: {gather_errs:?}"
         );
     }
 }

@@ -11,8 +11,8 @@ use crate::target::{Target, check_prior_event, element_bounds, is_exchangeable};
 use numenomics_core::rng::{PhaseDomain, Substream};
 use numenomics_core::stats::quantile_sorted;
 use numenomics_model::{
-    DimId, DistFamily, Dtype, FactorKind, FactorRole, Model, Size, SourceSpan, Support, VarDecl,
-    VarId, VarKind,
+    DimId, DistFamily, Dtype, FactorKind, FactorRole, Model, Size, SourceSpan, Stage, Support,
+    VarDecl, VarId, VarKind,
 };
 use numenomics_ref::ParamEnv;
 use numenomics_ref::math::sigmoid;
@@ -134,6 +134,7 @@ impl NumFit {
         config: &SampleConfig,
         output: &SampleOutput,
     ) -> Result<Self, String> {
+        let model_name = model_name.into();
         let num_source = num_source.into();
         if num_source.trim().is_empty() {
             return Err("NumFit requires non-empty canonical `num_source`".to_owned());
@@ -141,10 +142,17 @@ impl NumFit {
         let Some(first) = output.reconstructed_draws.first() else {
             return Err("SampleOutput contains zero reconstructed draws".to_owned());
         };
+        let compiled_model =
+            compile_source(&num_source, &ModuleRegistry::new(), Some(&model_name)).ok();
 
         let mut layout: Vec<(&str, usize)> = Vec::with_capacity(first.values.len());
         let mut param_names = Vec::new();
         for (name, vals) in &first.values {
+            if let Some(model) = &compiled_model
+                && !is_public_fit_quantity(model, name)
+            {
+                continue;
+            }
             layout.push((name.as_str(), vals.len()));
             if vals.len() == 1 {
                 param_names.push(name.clone());
@@ -191,7 +199,7 @@ impl NumFit {
 
         let mut fit = Self {
             schema_version: NUMFIT_SCHEMA_VERSION.to_owned(),
-            model_name: model_name.into(),
+            model_name,
             model_hash: model_hash.into(),
             num_source,
             dim_sizes,
@@ -514,8 +522,11 @@ impl PredictData {
                 .as_object()
                 .ok_or_else(|| "JSON field `reals` must be an object".to_owned())?;
             for (k, v) in reals_obj {
-                out.reals
-                    .insert(k.clone(), json_as_f64_vec(v, &format!("reals.{k}"))?);
+                let expected_rank = model.var_by_name(k).map(|var| var.ty.dims.len());
+                out.reals.insert(
+                    k.clone(),
+                    json_as_f64_vec(v, &format!("reals.{k}"), expected_rank)?,
+                );
             }
         }
         if let Some(ints_val) = obj.get("ints") {
@@ -523,8 +534,11 @@ impl PredictData {
                 .as_object()
                 .ok_or_else(|| "JSON field `ints` must be an object".to_owned())?;
             for (k, v) in ints_obj {
-                out.ints
-                    .insert(k.clone(), json_as_i64_vec(v, &format!("ints.{k}"))?);
+                let expected_rank = model.var_by_name(k).map(|var| var.ty.dims.len());
+                out.ints.insert(
+                    k.clone(),
+                    json_as_i64_vec(v, &format!("ints.{k}"), expected_rank)?,
+                );
             }
         }
 
@@ -536,10 +550,13 @@ impl PredictData {
             }
             match item {
                 Value::Array(_) => {
+                    let expected_rank = model.var_by_name(key).map(|var| var.ty.dims.len());
                     if is_int_like_var(model, key) {
-                        out.ints.insert(key.clone(), json_as_i64_vec(item, key)?);
+                        out.ints
+                            .insert(key.clone(), json_as_i64_vec(item, key, expected_rank)?);
                     } else {
-                        out.reals.insert(key.clone(), json_as_f64_vec(item, key)?);
+                        out.reals
+                            .insert(key.clone(), json_as_f64_vec(item, key, expected_rank)?);
                     }
                 }
                 Value::Number(_) => {
@@ -1317,29 +1334,109 @@ fn json_as_f64(val: &Value, ctx: &str) -> Result<f64, String> {
     Ok(f)
 }
 
-fn json_as_f64_vec(val: &Value, ctx: &str) -> Result<Vec<f64>, String> {
+/// Whether a reconstructed draw variable belongs in public [`NumFit`] draws and summaries.
+///
+/// Keeps constrained model parameters, parameter-dependent deterministics (`Stage >= Param`),
+/// and user `emit` quantities, while filtering out Pass 5 internal non-centering auxiliaries
+/// (not declared in `model`) and constant `Stage::Static`/`Stage::Data` deterministics.
+fn is_public_fit_quantity(model: &Model, name: &str) -> bool {
+    if model.emits.iter().any(|e| e.name == name) {
+        return true;
+    }
+    match model.var_by_name(name) {
+        Some(var) => match var.kind {
+            VarKind::Param => true,
+            VarKind::Deterministic => var.ty.stage >= Stage::Param,
+            VarKind::Data | VarKind::Local => false,
+        },
+        None => false,
+    }
+}
+
+fn json_as_f64_vec(
+    val: &Value,
+    ctx: &str,
+    expected_rank: Option<usize>,
+) -> Result<Vec<f64>, String> {
     let arr = val
         .as_array()
         .ok_or_else(|| format!("expected array for `{ctx}`, got {val}"))?;
     let mut out = Vec::with_capacity(arr.len());
-    for (i, item) in arr.iter().enumerate() {
-        out.push(json_as_f64(item, &format!("{ctx}[{i}]"))?);
-    }
+    flatten_json_array(arr, ctx, 1, expected_rank, &mut out, &json_as_f64)?;
     Ok(out)
 }
 
-fn json_as_i64_vec(val: &Value, ctx: &str) -> Result<Vec<i64>, String> {
+fn json_as_i64_vec(
+    val: &Value,
+    ctx: &str,
+    expected_rank: Option<usize>,
+) -> Result<Vec<i64>, String> {
     let arr = val
         .as_array()
         .ok_or_else(|| format!("expected array for `{ctx}`, got {val}"))?;
     let mut out = Vec::with_capacity(arr.len());
-    for (i, item) in arr.iter().enumerate() {
-        let v = item
-            .as_i64()
-            .ok_or_else(|| format!("expected integer for `{ctx}[{i}]`, got {item}"))?;
-        out.push(v);
-    }
+    flatten_json_array(arr, ctx, 1, expected_rank, &mut out, &|item, path| {
+        item.as_i64()
+            .ok_or_else(|| format!("expected integer for `{path}`, got {item}"))
+    })?;
     Ok(out)
+}
+
+fn flatten_json_array<T, F>(
+    arr: &[Value],
+    ctx: &str,
+    depth: usize,
+    expected_rank: Option<usize>,
+    out: &mut Vec<T>,
+    parse_leaf: &F,
+) -> Result<(), String>
+where
+    F: Fn(&Value, &str) -> Result<T, String>,
+{
+    let Some(first) = arr.first() else {
+        return Ok(());
+    };
+    if first.is_array() {
+        if let Some(rank) = expected_rank
+            && depth >= rank
+        {
+            return Err(format!(
+                "nested array for `{ctx}` exceeds expected rank {rank}; pass a flat row-major 1D array or a rectangular {rank}D array"
+            ));
+        }
+        let expected_len = first.as_array().map_or(0, Vec::len);
+        for (i, item) in arr.iter().enumerate() {
+            let sub = item.as_array().ok_or_else(|| {
+                format!(
+                    "mixed nested array and scalar at `{ctx}[{i}]`; pass a rectangular nested array or a flat row-major 1D array"
+                )
+            })?;
+            if sub.len() != expected_len {
+                return Err(format!(
+                    "ragged nested array for `{ctx}` (row {i} has length {}, expected {expected_len}); pass a rectangular nested array or a flat row-major 1D array",
+                    sub.len()
+                ));
+            }
+            flatten_json_array(
+                sub,
+                &format!("{ctx}[{i}]"),
+                depth + 1,
+                expected_rank,
+                out,
+                parse_leaf,
+            )?;
+        }
+        return Ok(());
+    }
+    for (i, item) in arr.iter().enumerate() {
+        if item.is_array() {
+            return Err(format!(
+                "mixed scalar and nested array at `{ctx}[{i}]`; pass a rectangular nested array or a flat row-major 1D array"
+            ));
+        }
+        out.push(parse_leaf(item, &format!("{ctx}[{i}]"))?);
+    }
+    Ok(())
 }
 
 fn bind_predict_data_var(

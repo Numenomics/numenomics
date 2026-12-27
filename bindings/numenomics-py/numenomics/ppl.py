@@ -822,7 +822,7 @@ class NumFit:
     def __repr__(self) -> str:
         return (
             f"NumFit(model={self.model_name!r}, hash={self.model_hash[:12]!r}, "
-            f"dims={self.reduced_dim}->{self.orig_dim}, draws={len(self.draws)})"
+            f"dims={self.orig_dim}->{self.reduced_dim}, draws={len(self.draws)})"
         )
 
 
@@ -831,9 +831,7 @@ def loo_compare(named_loos: dict[str, dict[str, Any]]) -> dict[str, Any]:
     native = _native_module()
     if native is not None and hasattr(native, "ppl_loo_compare"):
         return json.loads(native.ppl_loo_compare(json.dumps(named_loos)))
-    raise RuntimeError(
-        "loo_compare() requires the compiled `numenomics._numenomics` native extension"
-    )
+    return _cli_loo_compare(named_loos)
 
 
 def import_stan(
@@ -1035,6 +1033,17 @@ def _cli_loo(fit: NumFit, data: dict[str, Any]) -> dict[str, Any]:
         data_path.write_text(json.dumps(data), encoding="utf-8")
         args = ["loo", str(fit_path), "--data", str(data_path), "--json"]
         return json.loads(_run_cli(args, allow_nonzero_json=True))
+
+
+def _cli_loo_compare(named_loos: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    with tempfile.TemporaryDirectory() as tmp:
+        loos_path = Path(tmp) / "loos.json"
+        loos_path.write_text(json.dumps(named_loos), encoding="utf-8")
+        doc = json.loads(_run_cli(["loo-compare", "--loos", str(loos_path), "--json"]))
+        return {
+            "comparison": doc["comparison"],
+            "stacking_weights": doc["stacking_weights"],
+        }
 
 
 def _cli_priorsense(fit: NumFit, data: dict[str, Any], alpha: float) -> dict[str, Any]:

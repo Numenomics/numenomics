@@ -26,12 +26,16 @@ use numenomics_cert::{
     RULE_NON_CENTER, UnverifiedEntry, VerificationReceipt,
 };
 use numenomics_lower::{
-    DEFAULT_POWER_SCALE_ALPHA, NumFit, PredictData, PredictKind, SampleConfig, SbcConfig, SbcMode,
-    attach_emits, compute_loo, power_scale_sensitivity, predict_with_kind, sample_posterior,
+    DEFAULT_POWER_SCALE_ALPHA, LooResult, NumFit, PredictData, PredictKind, SampleConfig,
+    SbcConfig, SbcMode, attach_emits, compute_loo, loo_compare, power_scale_sensitivity,
+    predict_with_kind, sample_posterior, stacking_weights,
 };
-use numenomics_model::{DecisionStatus, DimId, Dtype, Evidence, Model, Size, VarDecl, VarKind};
+use numenomics_model::{
+    BijectorKind, DecisionStatus, DimId, Dtype, Evidence, Model, Size, VarDecl, VarKind,
+};
 use numenomics_passes::{
-    BoundData, CompileOptions, CompiledPlan, PlanCache, ReducedPosterior, compile_plan,
+    BoundData, CompileOptions, CompiledPlan, CoordinateSpace, PlanCache, ReducedPosterior,
+    compile_plan,
 };
 use numenomics_ref::DataEnv;
 use numenomics_stan_import::import_stan;
@@ -71,6 +75,8 @@ pub enum Command {
     Predict(PredictArgs),
     /// Compute PSIS-LOO and WAIC from a persisted `.numfit` artifact.
     Loo(LooArgs),
+    /// Compare multiple models by PSIS-LOO ELPD and Bayesian stacking weights.
+    LooCompare(LooCompareArgs),
     /// Run Kallioinen et al. (2024) `priorsense` power-scaling sensitivity.
     Priorsense(PriorsenseArgs),
     /// Run Simulation-Based Calibration (Talts / Säilynoja / Modrák + Primed-Prior SBC).
@@ -191,6 +197,21 @@ pub struct LooArgs {
     pub fit: PathBuf,
     /// Path to JSON data file.
     pub data: PathBuf,
+    /// Emit structured JSON output.
+    pub json: bool,
+}
+
+/// Arguments for `numenomics loo-compare`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LooCompareArgs {
+    /// Paths to persisted `.numfit` artifacts (with `--data`) or precomputed LOO JSON files.
+    pub inputs: Vec<PathBuf>,
+    /// Optional JSON data file required when comparing `.numfit` artifacts.
+    pub data: Option<PathBuf>,
+    /// Optional explicit model names matching `inputs`.
+    pub names: Option<Vec<String>>,
+    /// Optional path to a single JSON file mapping model names to precomputed `LooResult` objects.
+    pub loos: Option<PathBuf>,
     /// Emit structured JSON output.
     pub json: bool,
 }
@@ -318,6 +339,7 @@ fn execute(command: Command, stdin_text: Option<&str>) -> Result<String, String>
         Command::Sample(a) => cmd_sample(&a),
         Command::Predict(a) => cmd_predict(&a),
         Command::Loo(a) => cmd_loo(&a),
+        Command::LooCompare(a) => cmd_loo_compare(&a),
         Command::Priorsense(a) => cmd_priorsense(&a),
         Command::Sbc(a) => cmd_sbc(&a),
         Command::Audit(a) => cmd_audit(&a),
@@ -351,6 +373,7 @@ pub fn parse_command(args: &[String]) -> Result<Command, String> {
         "sample" => Ok(Command::Sample(parse_sample(rest)?)),
         "predict" => Ok(Command::Predict(parse_predict(rest)?)),
         "loo" => Ok(Command::Loo(parse_loo(rest)?)),
+        "loo-compare" => Ok(Command::LooCompare(parse_loo_compare(rest)?)),
         "priorsense" => Ok(Command::Priorsense(parse_priorsense(rest)?)),
         "sbc" => Ok(Command::Sbc(parse_sbc(rest)?)),
         "audit" => Ok(Command::Audit(parse_audit(rest)?)),
@@ -427,17 +450,14 @@ pub fn load_json_value_data(val: &Value, model: &Model) -> Result<BoundData, Str
         }
         match item {
             Value::Array(arr) => {
+                let expected_rank = model.var_by_name(key).map(|v| v.ty.dims.len());
                 if is_int_like_var(model, key) {
                     let mut ints = Vec::with_capacity(arr.len());
-                    for (idx, elem) in arr.iter().enumerate() {
-                        ints.push(value_as_i64(elem, &format!("{key}[{idx}]"))?);
-                    }
+                    flatten_json_array(arr, key, 1, expected_rank, &mut ints, &value_as_i64)?;
                     bound.ints.insert(key.clone(), ints);
                 } else {
                     let mut reals = Vec::with_capacity(arr.len());
-                    for (idx, elem) in arr.iter().enumerate() {
-                        reals.push(value_as_f64(elem, &format!("{key}[{idx}]"))?);
-                    }
+                    flatten_json_array(arr, key, 1, expected_rank, &mut reals, &value_as_f64)?;
                     bound.reals.insert(key.clone(), reals);
                 }
             }
@@ -497,6 +517,63 @@ fn value_as_f64(val: &Value, ctx: &str) -> Result<f64, String> {
         return Err(format!("non-finite number for `{ctx}`"));
     }
     Ok(f)
+}
+
+fn flatten_json_array<T, F>(
+    arr: &[Value],
+    ctx: &str,
+    depth: usize,
+    expected_rank: Option<usize>,
+    out: &mut Vec<T>,
+    parse_leaf: &F,
+) -> Result<(), String>
+where
+    F: Fn(&Value, &str) -> Result<T, String>,
+{
+    let Some(first) = arr.first() else {
+        return Ok(());
+    };
+    if first.is_array() {
+        if let Some(rank) = expected_rank
+            && depth >= rank
+        {
+            return Err(format!(
+                "nested array for `{ctx}` exceeds expected rank {rank}; pass a flat row-major 1D array or a rectangular {rank}D array"
+            ));
+        }
+        let expected_len = first.as_array().map_or(0, Vec::len);
+        for (i, item) in arr.iter().enumerate() {
+            let sub = item.as_array().ok_or_else(|| {
+                format!(
+                    "mixed nested array and scalar at `{ctx}[{i}]`; pass a rectangular nested array or a flat row-major 1D array"
+                )
+            })?;
+            if sub.len() != expected_len {
+                return Err(format!(
+                    "ragged nested array for `{ctx}` (row {i} has length {}, expected {expected_len}); pass a rectangular nested array or a flat row-major 1D array",
+                    sub.len()
+                ));
+            }
+            flatten_json_array(
+                sub,
+                &format!("{ctx}[{i}]"),
+                depth + 1,
+                expected_rank,
+                out,
+                parse_leaf,
+            )?;
+        }
+        return Ok(());
+    }
+    for (i, item) in arr.iter().enumerate() {
+        if item.is_array() {
+            return Err(format!(
+                "mixed scalar and nested array at `{ctx}[{i}]`; pass a rectangular nested array or a flat row-major 1D array"
+            ));
+        }
+        out.push(parse_leaf(item, &format!("{ctx}[{i}]"))?);
+    }
+    Ok(())
 }
 
 pub(crate) fn bound_to_ref_data(bound: &BoundData) -> DataEnv {
@@ -979,7 +1056,7 @@ fn should_skip_dir(name: &str) -> bool {
 #[must_use]
 pub fn plan_to_mermaid(plan: &CompiledPlan, dim_sizes: &BTreeMap<String, usize>) -> String {
     let orig_dim = count_state_coords(&plan.pre_density.state_vars, &plan.model, dim_sizes);
-    let reduced_dim = count_state_coords(&plan.post_constrained.state_vars, &plan.model, dim_sizes);
+    let reduced_dim = count_reduced_coords(plan, dim_sizes);
 
     let mut out = String::from("flowchart LR\n");
     let model_label = escape_mermaid_label(&plan.model.name);
@@ -1111,10 +1188,11 @@ pub(crate) fn explain_model_json(
         )
         .map_err(|e| e.to_string())?;
     let compile_us = t0.elapsed().as_micros();
-    let explain_text = plan.explain(dim_sizes);
-    let mermaid = plan_to_mermaid(&plan, dim_sizes);
     let orig_dim = count_state_coords(&plan.pre_density.state_vars, &plan.model, dim_sizes);
-    let reduced_dim = count_state_coords(&plan.post_constrained.state_vars, &plan.model, dim_sizes);
+    let reduced_dim = count_reduced_coords(&plan, dim_sizes);
+    let explain_text =
+        normalize_explain_dim_header(&plan.explain(dim_sizes), orig_dim, reduced_dim);
+    let mermaid = plan_to_mermaid(&plan, dim_sizes);
     let hash = plan.model_hash.to_hex();
     let decisions = collect_explain_decisions(&plan);
 
@@ -1244,6 +1322,69 @@ pub(crate) fn count_state_coords(
         total += prod;
     }
     total
+}
+
+fn count_reduced_coords(plan: &CompiledPlan, dim_sizes: &BTreeMap<String, usize>) -> usize {
+    if plan.coordinates != CoordinateSpace::Unconstrained {
+        return count_state_coords(&plan.post_constrained.state_vars, &plan.model, dim_sizes);
+    }
+    let mut total = 0usize;
+    for v in &plan.post_constrained.state_vars {
+        let mut c_len = 1usize;
+        for &did in &v.ty.dims {
+            c_len *= resolve_dim_len(&plan.model, did, dim_sizes);
+        }
+        let bij = plan
+            .bijectors
+            .iter()
+            .find(|b| b.var == v.id)
+            .map(|b| &b.bijector);
+        let u_len = match bij {
+            Some(BijectorKind::Simplex { dim } | BijectorKind::ZeroSum { dim }) => {
+                let k = resolve_dim_len(&plan.model, *dim, dim_sizes);
+                if k > 0 && c_len.is_multiple_of(k) {
+                    (c_len / k) * k.saturating_sub(1)
+                } else {
+                    c_len
+                }
+            }
+            Some(BijectorKind::CholCorr { dim }) => {
+                let k = resolve_dim_len(&plan.model, *dim, dim_sizes);
+                if k > 0 && c_len.is_multiple_of(k * k) {
+                    (c_len / (k * k)) * (k * k.saturating_sub(1) / 2)
+                } else {
+                    c_len
+                }
+            }
+            Some(BijectorKind::SpdChol { dim }) => {
+                let k = resolve_dim_len(&plan.model, *dim, dim_sizes);
+                if k > 0 && c_len.is_multiple_of(k * k) {
+                    (c_len / (k * k)) * (k * (k + 1) / 2)
+                } else {
+                    c_len
+                }
+            }
+            _ => c_len,
+        };
+        total += u_len;
+    }
+    total
+}
+
+fn normalize_explain_dim_header(explain: &str, orig_dim: usize, reduced_dim: usize) -> String {
+    let header = if orig_dim > 0 {
+        #[allow(clippy::cast_precision_loss)]
+        let pct = 100.0 * ((orig_dim.saturating_sub(reduced_dim)) as f64) / (orig_dim as f64);
+        format!("  {orig_dim} → {reduced_dim} sampling dimensions  ({pct:.2}% reduced)")
+    } else {
+        "  0 → 0 sampling dimensions".to_owned()
+    };
+    match explain.split_once('\n') {
+        Some((first, rest)) if first.contains("sampling dimensions") => {
+            format!("{header}\n{rest}")
+        }
+        _ => explain.to_owned(),
+    }
 }
 
 fn resolve_dim_len(model: &Model, dim_id: DimId, dim_sizes: &BTreeMap<String, usize>) -> usize {
@@ -1379,7 +1520,7 @@ fn cmd_sample(args: &SampleArgs) -> Result<String, String> {
     let _ = writeln!(
         out,
         "Dims: {} → {}  |  Draws: {}  |  Divergences: {}",
-        output.reduced_dim, output.full_dim, output.total_draws, output.divergences
+        output.full_dim, output.reduced_dim, output.total_draws, output.divergences
     );
     let _ = writeln!(
         out,
@@ -1507,6 +1648,234 @@ fn cmd_loo(args: &LooArgs) -> Result<String, String> {
             .map_err(|e| format!("JSON serialization failed: {e}"));
     }
     Ok(loo.to_text())
+}
+
+fn cmd_loo_compare(args: &LooCompareArgs) -> Result<String, String> {
+    let named_loos = if let Some(loos_path) = &args.loos {
+        let raw = fs::read_to_string(loos_path).map_err(|e| {
+            format!(
+                "failed to read LOO comparison file `{}`: {e}",
+                loos_path.display()
+            )
+        })?;
+        let val: Value = serde_json::from_str(&raw).map_err(|e| {
+            format!(
+                "failed to parse LOO comparison JSON `{}`: {e}",
+                loos_path.display()
+            )
+        })?;
+        parse_named_loos_value(&val)?
+    } else {
+        if let Some(names) = &args.names
+            && names.len() != args.inputs.len()
+        {
+            return Err(format!(
+                "`--names` supplied {} label(s) for {} input file(s)",
+                names.len(),
+                args.inputs.len()
+            ));
+        }
+        let labels = resolve_compare_labels(&args.inputs, args.names.as_deref())?;
+        let mut named = Vec::with_capacity(args.inputs.len());
+        if let Some(data_path) = &args.data {
+            for (path, label) in args.inputs.iter().zip(labels) {
+                let fit = NumFit::load(path)?;
+                let model = compile_text(
+                    &fit.num_source,
+                    Some(&fit.model_name),
+                    &path.display().to_string(),
+                )?;
+                let bound = load_json_data(data_path, &model)?;
+                let loo = compute_loo(&fit, &bound)?;
+                named.push((label, loo));
+            }
+        } else {
+            for (path, label) in args.inputs.iter().zip(labels) {
+                let raw = fs::read_to_string(path)
+                    .map_err(|e| format!("failed to read LOO input `{}`: {e}", path.display()))?;
+                let val: Value = serde_json::from_str(&raw)
+                    .map_err(|e| format!("failed to parse JSON input `{}`: {e}", path.display()))?;
+                if val.get("schema_version").and_then(Value::as_str) == Some("numfit/v1") {
+                    return Err(format!(
+                        "missing required `--data <data.json>` to compute PSIS-LOO for `{}` (or pass precomputed LOO JSON files)",
+                        path.display()
+                    ));
+                }
+                let loo = parse_loo_result_value(&val, &label)?;
+                named.push((label, loo));
+            }
+        }
+        named
+    };
+
+    let (doc, text) = format_loo_compare(&named_loos)?;
+    if args.json {
+        return fmt_json_string(&doc);
+    }
+    Ok(text)
+}
+
+fn resolve_compare_labels(
+    inputs: &[PathBuf],
+    explicit: Option<&[String]>,
+) -> Result<Vec<String>, String> {
+    let mut seen = BTreeSet::new();
+    if let Some(names) = explicit {
+        let mut out = Vec::with_capacity(names.len());
+        for raw in names {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err("`--names` entries must be non-empty".to_owned());
+            }
+            if !seen.insert(trimmed.to_owned()) {
+                return Err(format!("duplicate model name `{trimmed}` in `--names`"));
+            }
+            out.push(trimmed.to_owned());
+        }
+        return Ok(out);
+    }
+    let mut out = Vec::with_capacity(inputs.len());
+    for (idx, path) in inputs.iter().enumerate() {
+        let base = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .map_or_else(|| format!("model_{}", idx + 1), str::to_owned);
+        let label = if seen.insert(base.clone()) {
+            base
+        } else {
+            let disambiguated = format!("{base}_{}", idx + 1);
+            seen.insert(disambiguated.clone());
+            disambiguated
+        };
+        out.push(label);
+    }
+    Ok(out)
+}
+
+pub(crate) fn parse_named_loos_value(val: &Value) -> Result<Vec<(String, LooResult)>, String> {
+    match val {
+        Value::Object(map) => {
+            if map.is_empty() {
+                return Err("LOO comparison requires at least one model".to_owned());
+            }
+            let mut out = Vec::with_capacity(map.len());
+            for (name, entry) in map {
+                out.push((name.clone(), parse_loo_result_value(entry, name)?));
+            }
+            Ok(out)
+        }
+        Value::Array(items) => {
+            if items.is_empty() {
+                return Err("LOO comparison requires at least one model".to_owned());
+            }
+            let mut out = Vec::with_capacity(items.len());
+            for (idx, item) in items.iter().enumerate() {
+                let obj = item.as_object().ok_or_else(|| {
+                    format!("loos[{idx}] must be an object with `name` and `loo`")
+                })?;
+                let name = obj
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| format!("loos[{idx}] missing string field `name`"))?;
+                let loo_val = obj
+                    .get("loo")
+                    .ok_or_else(|| format!("loos[{idx}] missing object field `loo`"))?;
+                out.push((name.to_owned(), parse_loo_result_value(loo_val, name)?));
+            }
+            Ok(out)
+        }
+        other => Err(format!(
+            "named LOO results must be a JSON object or array of {{name, loo}}, got {other}"
+        )),
+    }
+}
+
+pub(crate) fn parse_loo_result_value(val: &Value, label: &str) -> Result<LooResult, String> {
+    let mut normalized = val.clone();
+    if let Some(obj) = normalized.as_object_mut() {
+        if !obj.contains_key("model_name") {
+            let fallback = obj
+                .get("model")
+                .and_then(Value::as_str)
+                .unwrap_or(label)
+                .to_owned();
+            obj.insert("model_name".to_owned(), Value::String(fallback));
+        }
+        // JSON serializes non-finite Pareto-k as `null`; restore a numeric sentinel so
+        // `LooResult` deserialization succeeds cleanly.
+        if obj.get("max_pareto_k").is_some_and(Value::is_null) {
+            obj.insert("max_pareto_k".to_owned(), json!(f64::MAX));
+        }
+        if let Some(Value::Array(ks)) = obj.get_mut("pointwise_pareto_k") {
+            for k in ks {
+                if k.is_null() {
+                    *k = json!(f64::MAX);
+                }
+            }
+        }
+    }
+    serde_json::from_value(normalized)
+        .map_err(|e| format!("invalid LOO result for model `{label}`: {e}"))
+}
+
+pub(crate) fn format_loo_compare(
+    named_loos: &[(String, LooResult)],
+) -> Result<(Value, String), String> {
+    let compare_refs: Vec<(&str, &LooResult)> = named_loos
+        .iter()
+        .map(|(name, res)| (name.as_str(), res))
+        .collect();
+    let loo_refs: Vec<&LooResult> = named_loos.iter().map(|(_, res)| res).collect();
+    let comparison = loo_compare(&compare_refs)?;
+    let weights = stacking_weights(&loo_refs)?;
+    let weight_map: BTreeMap<String, f64> = named_loos
+        .iter()
+        .zip(weights)
+        .map(|((name, _), w)| (name.clone(), w))
+        .collect();
+    let n_obs = named_loos.first().map_or(0, |(_, res)| res.n_obs);
+
+    let mut text = String::new();
+    let _ = writeln!(
+        text,
+        "PSIS-LOO Model Comparison ({} models, {} obs)\n",
+        comparison.len(),
+        n_obs
+    );
+    let _ = writeln!(
+        text,
+        "{:<24} | {:>10} | {:>8} | {:>10} | {:>8} | {:>7} | {:>6} | {:>7}",
+        "model", "elpd_loo", "se_elpd", "elpd_diff", "se_diff", "p_loo", "max_k", "weight"
+    );
+    let _ = writeln!(
+        text,
+        "{:-<24}-+-{:-<10}-+-{:-<8}-+-{:-<10}-+-{:-<8}-+-{:-<7}-+-{:-<6}-+-{:-<7}",
+        "", "", "", "", "", "", "", ""
+    );
+    for row in &comparison {
+        let weight = weight_map.get(&row.name).copied().unwrap_or(0.0);
+        let _ = writeln!(
+            text,
+            "{:<24} | {:>10.3} | {:>8.3} | {:>10.3} | {:>8.3} | {:>7.3} | {:>6.3} | {:>7.4}",
+            row.name,
+            row.elpd_loo,
+            row.se_elpd_loo,
+            row.elpd_diff,
+            row.se_diff,
+            row.p_loo,
+            row.max_pareto_k,
+            weight
+        );
+    }
+
+    let doc = json!({
+        "ok": true,
+        "n_obs": n_obs,
+        "comparison": comparison,
+        "stacking_weights": weight_map,
+    });
+    Ok((doc, text))
 }
 
 fn cmd_priorsense(args: &PriorsenseArgs) -> Result<String, String> {
@@ -2474,6 +2843,62 @@ fn parse_loo(args: &[String]) -> Result<LooArgs, String> {
     Ok(LooArgs {
         fit: fit.ok_or_else(|| "missing <fit.numfit> for `loo`".to_owned())?,
         data: data.ok_or_else(|| "missing required `--data <data.json>` for `loo`".to_owned())?,
+        json,
+    })
+}
+
+fn parse_loo_compare(args: &[String]) -> Result<LooCompareArgs, String> {
+    let mut inputs = Vec::new();
+    let mut data: Option<PathBuf> = None;
+    let mut names: Option<Vec<String>> = None;
+    let mut loos: Option<PathBuf> = None;
+    let mut json = false;
+    let mut i = 0;
+
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--json" {
+            json = true;
+            i += 1;
+        } else if let Some(val) = consume_flag_value(args, &mut i, "--data")? {
+            data = Some(PathBuf::from(val));
+        } else if let Some(val) = consume_flag_value(args, &mut i, "--names")? {
+            let parsed: Vec<String> = val.split(',').map(|s| s.trim().to_owned()).collect();
+            if parsed.is_empty() || parsed.iter().any(String::is_empty) {
+                return Err(
+                    "`--names` must be a comma-separated list of non-empty names".to_owned(),
+                );
+            }
+            names = Some(parsed);
+        } else if let Some(val) = consume_flag_value(args, &mut i, "--loos")? {
+            loos = Some(PathBuf::from(val));
+        } else if arg.starts_with('-') {
+            return Err(format!("unknown flag `{arg}` for `loo-compare`"));
+        } else {
+            inputs.push(PathBuf::from(arg));
+            i += 1;
+        }
+    }
+
+    if loos.is_some() {
+        if !inputs.is_empty() {
+            return Err(
+                "`--loos` cannot be combined with positional fit/LOO files in `loo-compare`"
+                    .to_owned(),
+            );
+        }
+    } else if inputs.is_empty() {
+        return Err(
+            "missing <fit1.numfit> <fit2.numfit> [...] (or `--loos <loos.json>`) for `loo-compare`"
+                .to_owned(),
+        );
+    }
+
+    Ok(LooCompareArgs {
+        inputs,
+        data,
+        names,
+        loos,
         json,
     })
 }

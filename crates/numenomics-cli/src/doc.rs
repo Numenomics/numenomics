@@ -59,6 +59,7 @@ Key CLI verbs:
   numenomics bench schools.num --data data.json --card --svg card.svg
   numenomics sample schools.num --data data.json --save-fit schools.numfit
   numenomics loo schools.numfit --data data.json
+  numenomics loo-compare m1.numfit m2.numfit --data data.json --names m1,m2
   numenomics priorsense schools.numfit --data data.json --alpha 1.05
   numenomics predict schools.numfit --newdata new.json --kind predict
   numenomics sbc schools.num --data data.json --mode prior|posterior
@@ -82,7 +83,7 @@ Top-level declarations:
 Dimension kinds inside `[Dims...]`:
   School                              Unordered `set` dim (default; index arithmetic forbidden)
   seq Time                            Ordered sequence dim (allows `t - 1` with N30 guards)
-  nested Child in Parent              Hierarchical jagged nesting map
+  Child: nested(Parent, map_var)      Hierarchical jagged nesting map
 
 Statements inside `model { ... }`:
   mu ~ normal(0, 5)                   Latent parameter prior (default support: `real`)
@@ -109,8 +110,12 @@ Flow-sensitive sequence guards (`N30`):
   }
 
 Tier 2 user-defined extensions:
-  fn soft_clip(x, lo, hi) = select(x < lo, lo, select(x > hi, hi, x))
-  dist custom_prior(mu, s) |y| = -0.5 * ((y - mu) / s)^2 - log(s)
+  fn soft_clip(x: real, lo: real, hi: real) -> real {
+      return select(x < lo, lo, select(x > hi, hi, x))
+  }
+  dist custom_prior(mu, s) |y| {
+      return -0.5 * ((y - mu) / s)^2 - log(s)
+  }
   sol = ode_rk45(y0, t0, ts) with |t, y| { ... }   Explicit DOPRI5 solver
   sol = ode_bdf(y0, t0, ts) with |t, y| { ... }    Stiff implicit TR-BDF2 solver",
     },
@@ -310,6 +315,7 @@ End-to-end Bayesian verification workflow (every command supports `--json`):
 
   8. Model criticism & leave-one-out CV:
        numenomics loo fit.numfit --data data.json [--json]
+       numenomics loo-compare m1.numfit m2.numfit --data data.json [--names m1,m2] [--json]
        numenomics priorsense fit.numfit --data data.json [--alpha 1.05] [--json]
 
   9. Serve MCP tools over stdio:
@@ -442,5 +448,83 @@ mod tests {
         assert_eq!(listed.iter().copied().collect::<BTreeSet<_>>(), known);
         let topic = doc_json(Some("distributions")).expect("topic")["content"].to_string();
         assert!(topic.contains(&format!("All {} built-in", listed.len())));
+    }
+
+    #[test]
+    fn doc_num_snippets_parse_and_check_cleanly() {
+        let overview = doc_json(Some("overview")).expect("overview")["content"]
+            .as_str()
+            .expect("overview str")
+            .to_owned();
+        let quickstart = overview
+            .split("Quickstart (`schools.num`):\n")
+            .nth(1)
+            .expect("quickstart header")
+            .split("\n\nKey CLI verbs:")
+            .next()
+            .expect("quickstart body");
+        let quickstart_src: String = quickstart
+            .lines()
+            .map(|line| line.strip_prefix("  ").unwrap_or(line))
+            .collect::<Vec<_>>()
+            .join("\n");
+        numenomics_syntax::compile_source(
+            &quickstart_src,
+            &numenomics_syntax::ModuleRegistry::new(),
+            Some("schools"),
+        )
+        .unwrap_or_else(|e| panic!("overview quickstart failed to compile: {e}\n{quickstart_src}"));
+
+        let syntax = doc_json(Some("syntax")).expect("syntax")["content"]
+            .as_str()
+            .expect("syntax str")
+            .to_owned();
+        // Verify old invalid `=` syntax for `fn` and `dist` is gone.
+        assert!(
+            !syntax.contains(") = select("),
+            "stale fn `=` syntax:\n{syntax}"
+        );
+        assert!(
+            !syntax.contains("|y| = "),
+            "stale dist `=` syntax:\n{syntax}"
+        );
+
+        // Extract the documented `fn soft_clip` and `dist custom_prior` definitions verbatim
+        // from `doc("syntax")` and verify they compile inside a `.num` module.
+        let tier2 = syntax
+            .split("Tier 2 user-defined extensions:\n")
+            .nth(1)
+            .expect("Tier 2 section");
+        let mut fn_and_dist = String::new();
+        for line in tier2.lines() {
+            let trimmed = line.strip_prefix("  ").unwrap_or(line);
+            if trimmed.starts_with("sol =") {
+                break;
+            }
+            fn_and_dist.push_str(trimmed);
+            fn_and_dist.push('\n');
+        }
+        assert!(fn_and_dist.contains("fn soft_clip"), "{fn_and_dist}");
+        assert!(fn_and_dist.contains("dist custom_prior"), "{fn_and_dist}");
+
+        let module_src = format!(
+            "{fn_and_dist}\nmodel doc_check[Obs](y: real[Obs]) {{\n    mu ~ custom_prior(0, 5)\n    c = soft_clip(mu, -2, 2)\n    plate i in Obs {{\n        observe y[i] ~ normal(c, 1)\n    }}\n}}\n"
+        );
+        numenomics_syntax::compile_source(
+            &module_src,
+            &numenomics_syntax::ModuleRegistry::new(),
+            Some("doc_check"),
+        )
+        .unwrap_or_else(|e| panic!("syntax fn/dist snippet failed to compile: {e}\n{module_src}"));
+
+        // Verify the documented `nested` dim declaration syntax compiles cleanly too.
+        assert!(syntax.contains("Child: nested(Parent, map_var)"));
+        let nested_src = "model nested_doc[Parent, Child: nested(Parent, map_var)](map_var: index[Parent][Child], y: real[Child]) {\n    mu ~ normal(0, 5)\n    plate c in Child {\n        observe y[c] ~ normal(mu, 1)\n    }\n}\n";
+        numenomics_syntax::compile_source(
+            nested_src,
+            &numenomics_syntax::ModuleRegistry::new(),
+            Some("nested_doc"),
+        )
+        .unwrap_or_else(|e| panic!("nested syntax snippet failed to compile: {e}"));
     }
 }

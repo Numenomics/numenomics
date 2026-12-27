@@ -4,15 +4,15 @@
 //! core plus `num_tool_search` / `num_tool_call` for deferred tools), async
 //! sampling jobs with `clientRequestId` idempotency and cancellation, optional
 //! `fitPath` artifact offloading, and actionable `next` guidance. Direct
-//! `tools/call` remains enabled for all 17 tools.
+//! `tools/call` remains enabled for all 18 tools.
 
 use crate::atomic_write::write_atomic;
 use crate::doc::{distribution_names, doc_json};
 use crate::sbc_cache::SbcRun;
 use crate::{
     DEFAULT_IMPORT_MODEL, audit_model_json, bound_to_ref_data, check_source_json, compile_text,
-    explain_model_json, import_stan_json, load_json_value_data, parse_primed_bounds,
-    sample_model_json_with_fit,
+    explain_model_json, format_loo_compare, import_stan_json, load_json_value_data,
+    parse_named_loos_value, parse_primed_bounds, sample_model_json_with_fit,
 };
 use numenomics_lower::effects::PriorPredictive;
 use numenomics_lower::{
@@ -23,7 +23,7 @@ use numenomics_model::{CanonicalEncoder, ContentHash, Model};
 use numenomics_passes::{BoundData, PlanCache};
 use numenomics_syntax::format_source;
 use serde_json::{Map, Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, BufRead, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
@@ -668,7 +668,7 @@ const TOOL_CATALOG: &[ToolMeta] = &[
         name: "num_tool_search",
         tier: ToolTier::Eager,
         keywords: &["search", "discover", "lazy", "deferred", "tools", "schema"],
-        description: "Search deferred Numenomics tools (`doc`, `fmt`, `prior_predictive`, `predict`, `loo`, `priorsense`, `sbc`, `audit`, `import_stan`, `job_cancel`, `capabilities`). Returns compact matching tool schemas.",
+        description: "Search deferred Numenomics tools (`doc`, `fmt`, `prior_predictive`, `predict`, `loo`, `loo_compare`, `priorsense`, `sbc`, `audit`, `import_stan`, `job_cancel`, `capabilities`). Returns compact matching tool schemas.",
         schema: schema_num_tool_search,
     },
     ToolMeta {
@@ -731,8 +731,24 @@ const TOOL_CATALOG: &[ToolMeta] = &[
         keywords: &[
             "loo", "psis", "waic", "elpd", "pareto", "cv", "compare", "stacking",
         ],
-        description: "Compute Hurwitz-Zeta PSIS-LOO and WAIC diagnostics from a `numfit/v1` artifact (`fitPath` or inline `fitJson`) and inline `data`.",
+        description: "Compute Hurwitz-Zeta PSIS-LOO and WAIC diagnostics (including pointwise_elpd) from a `numfit/v1` artifact (`fitPath` or inline `fitJson`) and inline `data`.",
         schema: schema_num_loo,
+    },
+    ToolMeta {
+        name: "num_loo_compare",
+        tier: ToolTier::Lazy,
+        keywords: &[
+            "loo",
+            "compare",
+            "loo_compare",
+            "stacking",
+            "elpd",
+            "elpd_diff",
+            "se_diff",
+            "selection",
+        ],
+        description: "Compare multiple fitted models by PSIS-LOO `elpd_diff`, paired `se_diff`, and Yao et al. (2018) Bayesian stacking weights from `fits` (+ `data`) or precomputed `loos`.",
+        schema: schema_num_loo_compare,
     },
     ToolMeta {
         name: "num_priorsense",
@@ -972,6 +988,33 @@ fn schema_num_loo() -> Value {
     )
 }
 
+fn schema_num_loo_compare() -> Value {
+    schema_with_summary(
+        &[],
+        map_from(json!({
+            "fits": {
+                "type": "array",
+                "description": "Array of `{ name, fitPath | fitJson, data? }` entries to evaluate with PSIS-LOO and compare (requires top-level `data` unless each entry supplies `data`).",
+                "items": {
+                    "type": "object",
+                    "required": ["name"],
+                    "properties": {
+                        "name": { "type": "string", "description": "Unique label for this model in the comparison table." },
+                        "fitPath": { "type": "string", "description": "Path to a persisted numfit/v1 JSON artifact." },
+                        "fitJson": { "type": ["string", "object"], "description": "Inline numfit/v1 JSON string or object." },
+                        "data": { "type": "object", "description": "Optional per-model data override." }
+                    }
+                }
+            },
+            "data": { "type": "object", "description": "Shared inline JSON data binding dims and observations when comparing `fits`." },
+            "loos": {
+                "type": ["object", "array"],
+                "description": "Precomputed named `num_loo` results (`{ \"m1\": loo1, \"m2\": loo2 }` or `[{ \"name\": \"m1\", \"loo\": loo1 }, ...]`). Alternative to `fits`."
+            }
+        })),
+    )
+}
+
 fn schema_num_priorsense() -> Value {
     schema_with_summary(
         &["data"],
@@ -1073,6 +1116,7 @@ fn dispatch_tool(plans: &mut PlanCache, name: &str, args: &Value) -> Option<(Val
         "num_prior_predictive" => tool_num_prior_predictive(args),
         "num_predict" => tool_num_predict(args),
         "num_loo" => tool_num_loo(args),
+        "num_loo_compare" => tool_num_loo_compare(args),
         "num_priorsense" => tool_num_priorsense(args),
         "num_sbc" => tool_num_sbc(args),
         "num_audit" => tool_num_audit(plans, args),
@@ -1568,7 +1612,7 @@ fn tool_num_loo(args: &Value) -> (Value, bool) {
             let next = if loo.n_k_bad > 0 {
                 "High Pareto-k observations detected (> 0.7); run num_priorsense to inspect prior-data conflict or consider a heavier-tailed likelihood."
             } else {
-                "All Pareto-k values are <= 0.7; run num_priorsense via num_tool_call to check prior sensitivity."
+                "All Pareto-k values are <= 0.7; compare candidate models with num_loo_compare or check sensitivity with num_priorsense via num_tool_call."
             };
             (
                 json!({
@@ -1586,6 +1630,8 @@ fn tool_num_loo(args: &Value) -> (Value, bool) {
                     "n_k_ok": loo.n_k_ok,
                     "n_k_bad": loo.n_k_bad,
                     "n_k_very_bad": loo.n_k_very_bad,
+                    "pointwise_elpd": loo.pointwise_elpd,
+                    "pointwise_pareto_k": loo.pointwise_pareto_k,
                     "next": next,
                 }),
                 false,
@@ -1593,6 +1639,102 @@ fn tool_num_loo(args: &Value) -> (Value, bool) {
         }
         Err(msg) => (error_doc(&msg), true),
     }
+}
+
+fn tool_num_loo_compare(args: &Value) -> (Value, bool) {
+    let has_fits = args.get("fits").is_some_and(|v| !v.is_null());
+    let has_loos = args.get("loos").is_some_and(|v| !v.is_null());
+    if has_fits && has_loos {
+        return (
+            error_doc("pass either `fits` or `loos` to `num_loo_compare`, not both"),
+            true,
+        );
+    }
+    if !has_fits && !has_loos {
+        return (
+            error_doc("missing required argument `fits` (with `data`) or `loos`"),
+            true,
+        );
+    }
+
+    let named_loos = if let Some(loos_val) = args.get("loos").filter(|v| !v.is_null()) {
+        match parse_named_loos_value(loos_val) {
+            Ok(v) => v,
+            Err(msg) => return (error_doc(&msg), true),
+        }
+    } else {
+        match compute_named_loos_from_fits(args) {
+            Ok(v) => v,
+            Err(msg) => return (error_doc(&msg), true),
+        }
+    };
+
+    match format_loo_compare(&named_loos) {
+        Ok((mut doc, _)) => {
+            let best_name = doc["comparison"]
+                .as_array()
+                .and_then(|rows| rows.first())
+                .and_then(|row| row["name"].as_str())
+                .unwrap_or("top model");
+            let best_weight = doc["stacking_weights"]
+                .get(best_name)
+                .and_then(Value::as_f64)
+                .unwrap_or(1.0);
+            let next = format!(
+                "Top model by PSIS-LOO is `{best_name}` (stacking weight {best_weight:.3}); inspect `elpd_diff` vs `se_diff` and verify sensitivity with num_priorsense."
+            );
+            if let Some(obj) = doc.as_object_mut() {
+                obj.insert("next".to_owned(), Value::String(next));
+            }
+            (doc, false)
+        }
+        Err(msg) => (error_doc(&msg), true),
+    }
+}
+
+fn compute_named_loos_from_fits(
+    args: &Value,
+) -> Result<Vec<(String, numenomics_lower::LooResult)>, String> {
+    let entries = args
+        .get("fits")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "`fits` must be a JSON array".to_owned())?;
+    if entries.is_empty() {
+        return Err("`fits` must contain at least one model entry".to_owned());
+    }
+    let shared_data = args.get("data").filter(|v| !v.is_null());
+    let mut seen_names = BTreeSet::new();
+    let mut out = Vec::with_capacity(entries.len());
+    for (idx, entry) in entries.iter().enumerate() {
+        let obj = entry
+            .as_object()
+            .ok_or_else(|| format!("`fits[{idx}]` must be a JSON object"))?;
+        let name = obj
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("`fits[{idx}]` missing non-empty string field `name`"))?;
+        if !seen_names.insert(name.to_owned()) {
+            return Err(format!("duplicate model name `{name}` in `fits`"));
+        }
+        let fit =
+            load_fit_from_args(entry).map_err(|msg| format!("`fits[{idx}]` (`{name}`): {msg}"))?;
+        let data_val = obj
+            .get("data")
+            .filter(|v| !v.is_null())
+            .or(shared_data)
+            .ok_or_else(|| {
+                format!(
+                    "missing `data` for `fits[{idx}]` (`{name}`); pass top-level `data` or per-entry `data`"
+                )
+            })?;
+        let model = compile_text(&fit.num_source, Some(&fit.model_name), name)?;
+        let bound = load_json_value_data(data_val, &model)?;
+        let loo = compute_loo(&fit, &bound)?;
+        out.push((name.to_owned(), loo));
+    }
+    Ok(out)
 }
 
 fn tool_num_priorsense(args: &Value) -> (Value, bool) {
@@ -1701,6 +1843,12 @@ fn tool_num_sbc(args: &Value) -> (Value, bool) {
         Ok(pair) => pair,
         Err(msg) => return (error_doc(&msg), true),
     };
+    if mode == SbcMode::Posterior && !cfg.primed_bounds.is_empty() {
+        return (
+            error_doc("`primedBounds` is only supported in prior SBC mode (`mode: \"prior\"`)"),
+            true,
+        );
+    }
 
     match SbcRun::new(cfg, mode).and_then(|run| run.execute(&model, &bound)) {
         Ok(report) => {
@@ -1719,7 +1867,14 @@ fn tool_num_sbc(args: &Value) -> (Value, bool) {
                 })
                 .collect();
             let next = if report.passed {
-                "SBC calibration passed across all tracked quantities; proceed to num_sample on observed data."
+                match report.mode {
+                    SbcMode::Prior => {
+                        "Prior SBC calibration passed across all tracked quantities; proceed to num_sample on observed data."
+                    }
+                    SbcMode::Posterior => {
+                        "Posterior SBC calibration passed conditioned on observed data; proceed to num_loo, num_priorsense, or num_predict."
+                    }
+                }
             } else {
                 "SBC flagged potential miscalibration or simulation failures; inspect low log_gamma quantities and run num_explain/num_audit."
             };
