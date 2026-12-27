@@ -1086,15 +1086,29 @@ impl<'a> LowerCtx<'a> {
                 }
                 let rows = lv.c_len / k_dim;
                 let mut out = Vec::with_capacity(lv.c_len);
+                #[allow(clippy::cast_precision_loss)]
+                let inv_k = 1.0 / k_dim as f64;
                 for r in 0..rows {
                     let base = lv.u_offset + r * k_dim;
-                    let mut prev = Expr::slot(base);
-                    out.push(prev.clone());
+                    let u0 = Expr::slot(base);
+                    let mut cum = Vec::with_capacity(k_dim);
+                    cum.push(Expr::c(0.0));
+                    let mut prev = Expr::c(0.0);
                     for j in 1..k_dim {
                         let u = Expr::slot(base + j);
-                        prev = self.builder.bind(&(prev + u.clone().exp()))?;
-                        out.push(prev.clone());
-                        jac_terms.push(u);
+                        let gap = self.builder.bind(&u.clone().softplus())?;
+                        prev = self.builder.bind(&(prev + gap))?;
+                        cum.push(prev.clone());
+                        let neg_u = -u;
+                        jac_terms.push(-(neg_u.softplus()));
+                    }
+                    let mean_c = self
+                        .builder
+                        .bind(&(Expr::c(inv_k) * sum_exprs(cum.clone())))?;
+                    let shift = self.builder.bind(&(u0 - mean_c))?;
+                    for c in cum {
+                        let x = self.builder.bind(&(shift.clone() + c))?;
+                        out.push(x);
                     }
                 }
                 out

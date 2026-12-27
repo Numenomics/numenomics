@@ -867,7 +867,11 @@ impl ProbeSupport {
             Self::Ordered(k) => x
                 .chunks_exact(k.max(1))
                 .flat_map(|row| row.windows(2))
-                .map(|w| (w[1] - w[0]).ln())
+                .map(|w| {
+                    let d = w[1] - w[0];
+                    // log(sigmoid(softplus^{-1}(d))) = log(1 - exp(-d))
+                    (-(-d).exp()).ln_1p()
+                })
                 .sum(),
             Self::Simplex(_) => x.iter().map(|v| v.ln()).sum(),
             Self::CholCorr(k) => x

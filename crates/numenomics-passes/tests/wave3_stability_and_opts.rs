@@ -254,8 +254,13 @@ fn ordered_and_zero_sum_match_fd() {
         check_fd(&ordered, &q, 1e-3, 1e-8);
     }
     check_round_trip(&ordered, &[0.4, -0.9, 0.3, 0.1], 1e-14);
+    // Centered OrderedSoftplus does not overflow at u = 710 (unlike exp(710)), while genuine
+    // floating-point overflow (sum exceeding f64::MAX) is still reported.
+    check_round_trip(&ordered, &[0.0, 710.0, 0.0, 0.0], 1e-12);
     assert!(
-        ordered.forward_transform(&[0.0, 710.0, 0.0, 0.0]).is_err(),
+        ordered
+            .forward_transform(&[0.0, f64::MAX, f64::MAX, 0.0])
+            .is_err(),
         "an overflowing step is reported"
     );
     assert!(ordered.inverse_transform(&[0.0, 1.0, 1.0, 2.0]).is_err());
