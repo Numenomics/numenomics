@@ -10,6 +10,8 @@
 
 use std::time::Instant;
 
+use numenomics_cascade::cascade::engine::{V06RunConfig, run_cascade_v06_with_model};
+use numenomics_cascade::target::Target;
 use numenomics_core::oracle::NormalizationProvenance;
 use numenomics_core::rng::{PhaseDomain, Substream};
 use numenomics_diag::ess::bulk_tail_ess;
@@ -20,8 +22,6 @@ use numenomics_ir::graph::{
 use numenomics_ir::planner::{PlannerConfig, compile};
 use numenomics_ir::schema::{SupportConstraint, VarType};
 use numenomics_ir::{CompiledDensity, DensityScratch, ModelGraph};
-use numenomics_cascade::cascade::engine::{V06RunConfig, run_cascade_v06_with_model};
-use numenomics_cascade::target::Target;
 
 struct FactorGraphTarget {
     graph: FactorGraph,

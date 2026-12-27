@@ -842,6 +842,8 @@ fn eval_const_node(tape: &LocalTape, node: u32) -> Option<f64> {
                     BinOp::Div => x / y,
                     BinOp::LogAddExp => f64::log_add_exp(&x, &y),
                     BinOp::LogDiffExp => f64::log_diff_exp(&x, &y),
+                    BinOp::Max => f64::fmax(&x, &y),
+                    BinOp::Min => f64::fmin(&x, &y),
                 };
                 z.is_finite().then_some(z)
             }
@@ -2578,32 +2580,7 @@ fn small_cholesky_f64(a: &mut [f64], n: usize) -> IrResult<()> {
         a[3] = d1.sqrt();
         return Ok(());
     }
-    for j in 0..n {
-        let mut d = a[j * n + j];
-        for k in 0..j {
-            let v = a[j * n + k];
-            d -= v * v;
-        }
-        if !(d > 0.0) || !d.is_finite() {
-            return Err(IrError::NotPositiveDefinite(format!(
-                "block pivot {j} = {d}"
-            )));
-        }
-        let ljj = d.sqrt();
-        a[j * n + j] = ljj;
-        let inv = 1.0 / ljj;
-        for i in (j + 1)..n {
-            let mut s = a[i * n + j];
-            for k in 0..j {
-                s -= a[i * n + k] * a[j * n + k];
-            }
-            a[i * n + j] = s * inv;
-        }
-        for i in 0..j {
-            a[i * n + j] = 0.0;
-        }
-    }
-    Ok(())
+    linalg::cholesky_f64(a, n)
 }
 
 /// Inline lower-triangular solve `L x = b` specialized for `n = 1, 2`.
@@ -2970,8 +2947,7 @@ impl BlockArrowhead {
                     )));
                 }
                 let l00 = p00.sqrt();
-                let inv_l00 = 1.0 / l00;
-                let l10 = p10 * inv_l00;
+                let l10 = p10 / l00;
                 let d1 = p11 - l10 * l10;
                 if !(d1 > 0.0) || !d1.is_finite() {
                     return Err(IrError::NotPositiveDefinite(format!(
@@ -2979,17 +2955,17 @@ impl BlockArrowhead {
                     )));
                 }
                 let l11 = d1.sqrt();
-                let inv_l11 = 1.0 / l11;
                 log_det += (l00.ln() + l11.ln()) * 2.0;
 
-                let y0 = b0 * inv_l00;
-                let y1 = (b1 - l10 * y0) * inv_l11;
-                quad += y0 * y0 + y1 * y1;
+                let y0 = b0 / l00;
+                let y1 = (b1 - l10 * y0) / l11;
+                quad += y0 * y0;
+                quad += y1 * y1;
 
-                let u00 = c00 * inv_l00;
-                let u10 = (c10 - l10 * u00) * inv_l11;
-                let u01 = c01 * inv_l00;
-                let u11 = (c11 - l10 * u01) * inv_l11;
+                let u00 = c00 / l00;
+                let u10 = (c10 - l10 * u00) / l11;
+                let u01 = c01 / l00;
+                let u11 = (c11 - l10 * u01) / l11;
                 r0 -= u00 * y0 + u10 * y1;
                 r1 -= u01 * y0 + u11 * y1;
                 s00 -= u00 * u00 + u10 * u10;
@@ -3006,7 +2982,7 @@ impl BlockArrowhead {
             }
             let ls00 = s00.sqrt();
             let inv_ls00 = 1.0 / ls00;
-            let ls10 = s10 * inv_ls00;
+            let ls10 = s10 / ls00;
             let ds1 = s11 - ls10 * ls10;
             if !(ds1 > 0.0) || !ds1.is_finite() {
                 return Err(IrError::NotPositiveDefinite(format!("hub pivot 1 = {ds1}")));
@@ -3015,9 +2991,10 @@ impl BlockArrowhead {
             let inv_ls11 = 1.0 / ls11;
             log_det += (ls00.ln() + ls11.ln()) * 2.0;
 
-            let ry0 = r0 * inv_ls00;
-            let ry1 = (r1 - ls10 * ry0) * inv_ls11;
-            quad += ry0 * ry0 + ry1 * ry1;
+            let ry0 = r0 / ls00;
+            let ry1 = (r1 - ls10 * ry0) / ls11;
+            quad += ry0 * ry0;
+            quad += ry1 * ry1;
 
             let mh1 = ry1 * inv_ls11;
             let mh0 = (ry0 - ls10 * mh1) * inv_ls00;
@@ -3771,35 +3748,9 @@ fn build_multigroup(form: HoistedForm) -> HoistedMultiGroup {
 
 /// Auto-vectorizing lower-triangle `f64` Cholesky (`A = L L^T`, leaves upper triangle untouched
 /// for `d < 48`; dispatches to `linalg::cholesky_f64` / `faer::Par::Seq` for `d >= 48`).
+#[inline]
 fn fast_cholesky_f64(a: &mut [f64], n: usize) -> IrResult<()> {
-    if n >= 48 {
-        return linalg::cholesky_f64(a, n);
-    }
-    for j in 0..n {
-        let j_off = j * n;
-        let mut d = a[j_off + j];
-        for &v in &a[j_off..j_off + j] {
-            d -= v * v;
-        }
-        if !(d > 0.0) || !d.is_finite() {
-            return Err(IrError::NotPositiveDefinite(format!("pivot {j} = {d}")));
-        }
-        let ljj = d.sqrt();
-        a[j_off + j] = ljj;
-        let inv = 1.0 / ljj;
-        for i in (j + 1)..n {
-            let i_off = i * n;
-            let (head, tail) = a.split_at_mut(i_off);
-            let row_j = &head[j_off..j_off + j];
-            let row_i = &mut tail[..=j];
-            let mut s = row_i[j];
-            for (&ri, &rj) in row_i[..j].iter().zip(row_j) {
-                s -= ri * rj;
-            }
-            row_i[j] = s * inv;
-        }
-    }
-    Ok(())
+    linalg::cholesky_f64(a, n)
 }
 
 /// Compute lower-triangular inverse `L^{-1}` stored column-major (`li[j * d + i] = (L^{-1})_{ij}`
