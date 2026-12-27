@@ -162,7 +162,7 @@ fn cli_smoke_all_six_commands() {
     ]))
     .expect("sample");
     assert!(sample_out.contains("param"), "sample out:\n{sample_out}");
-    assert!(sample_out.contains("3 → 7"), "sample dims:\n{sample_out}");
+    assert!(sample_out.contains("7 → 3"), "sample dims:\n{sample_out}");
     assert!(sample_out.contains("mu"), "sample mu:\n{sample_out}");
     assert!(fit_path.exists(), "expected saved fit at {fit_str}");
 

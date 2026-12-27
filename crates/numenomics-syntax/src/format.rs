@@ -483,7 +483,7 @@ fn format_stmt(
             target,
             ty,
             dist,
-            modifier,
+            modifiers,
             ..
         } => {
             format_lvalue(out, target);
@@ -493,7 +493,7 @@ fn format_stmt(
             }
             out.push_str(" ~ ");
             format_dist_call(out, dist);
-            if let Some(m) = modifier {
+            for m in modifiers {
                 format_dist_modifier(out, m);
             }
             if let Some(c) = ce.as_deref_mut() {
@@ -504,14 +504,14 @@ fn format_stmt(
         Stmt::Observe {
             value,
             dist,
-            modifier,
+            modifiers,
             ..
         } => {
             out.push_str("observe ");
             format_expr(out, value);
             out.push_str(" ~ ");
             format_dist_call(out, dist);
-            if let Some(m) = modifier {
+            for m in modifiers {
                 format_dist_modifier(out, m);
             }
             if let Some(c) = ce.as_deref_mut() {

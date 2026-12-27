@@ -6,6 +6,7 @@
 //! module and never shares evaluation kernels with the independent `numenomics-ref`
 //! Reference Interpreter.
 
+use crate::non_center::NonCenterRewrite;
 use crate::plan::{CompiledPlan, CoordinateSpace, resolve_dim_len_checked};
 use crate::runtime::BoundData;
 use numenomics_core::special::{HALF_LN_2PI, LN_PI, lgamma};
@@ -63,6 +64,53 @@ impl SymTensor {
     }
 }
 
+/// Compiled pure-Rust evaluator for Pass 5 non-centered reconstruction
+/// (`theta -> [centered_0..., centered_1..., ..., nc_log_jacobian]`).
+#[derive(Debug, Clone)]
+pub(crate) struct NcReconEvaluator {
+    /// `(centered_name, offset, len)` slices inside `map`'s output vector.
+    pub(crate) slices: Vec<(String, usize, usize)>,
+    /// Compiled map from constrained surviving `theta` (`total_c_dim`) to
+    /// reconstructed centered coordinates plus the total Pass 5 log-Jacobian.
+    pub(crate) map: CompiledVectorMap,
+}
+
+impl NcReconEvaluator {
+    pub(crate) fn eval_centered(&self, theta: &[f64]) -> Result<Vec<(String, Vec<f64>)>, String> {
+        if theta.len() != self.map.dim() {
+            return Err(format!(
+                "nc_recon input len {} != expected {}",
+                theta.len(),
+                self.map.dim()
+            ));
+        }
+        let mut flat_out = vec![0.0_f64; self.map.out_dim()];
+        self.map.eval(theta, &mut flat_out);
+        Ok(self
+            .slices
+            .iter()
+            .map(|(name, off, len)| (name.clone(), flat_out[*off..*off + *len].to_vec()))
+            .collect())
+    }
+
+    pub(crate) fn eval_jacobian(&self, theta: &[f64]) -> Result<f64, String> {
+        if theta.len() != self.map.dim() {
+            return Err(format!(
+                "nc_recon input len {} != expected {}",
+                theta.len(),
+                self.map.dim()
+            ));
+        }
+        let mut flat_out = vec![0.0_f64; self.map.out_dim()];
+        self.map.eval(theta, &mut flat_out);
+        let jac = flat_out.last().copied().unwrap_or(0.0);
+        if !jac.is_finite() {
+            return Err("non-centered scale must be strictly positive".into());
+        }
+        Ok(jac)
+    }
+}
+
 /// Result of lowering `plan.post_constrained` (minus certified Pass 3/4/5 factors)
 /// into a batched SIMD [`CompiledDensity`].
 #[derive(Debug, Clone)]
@@ -76,6 +124,9 @@ pub(crate) struct LoweredDensity {
     /// Compiled map from unconstrained `q` -> constrained surviving `theta` (used by
     /// `forward_transform`, `reconstruct`, and hybrid Pass 3/4 evaluations).
     pub(crate) forward_map: CompiledVectorMap,
+    /// Optional compiled evaluator for Pass 5 non-centered reconstruction and log-Jacobian
+    /// (supports nested/plate-indexed `loc` and `scale` expressions).
+    pub(crate) nc_recon: Option<NcReconEvaluator>,
     pub(crate) total_u_dim: usize,
     pub(crate) total_c_dim: usize,
 }
@@ -234,14 +285,65 @@ pub(crate) fn lower_post_constrained(
     theta_and_jac.push(sum_exprs(fwd_jac_terms));
     let forward_map = fwd_ctx.builder.finish_vector_map(&theta_and_jac)?;
 
-    // 5. Lower all `deterministic_vars` in declaration order.
-    for dv in &density.deterministic_vars {
-        let init = dv
-            .init
-            .ok_or_else(|| format!("deterministic var `{}` missing init expr", dv.name))?;
-        let tensor = ctx.lower_expr(init)?;
-        ctx.vars.insert(dv.id, tensor);
+    // 5. Lower all `deterministic_vars` in topological dependency order (using plate-free
+    //    vectorized `nc.loc` / `nc.scale` for Pass 5 non-centered bindings).
+    let nc_by_centered: BTreeMap<VarId, &NonCenterRewrite> = plan
+        .non_centerings
+        .iter()
+        .map(|nc| (nc.centered_var, nc))
+        .collect();
+    let det_topo_order = topo_sort_deterministic_vars(density, &nc_by_centered)?;
+    for &idx in &det_topo_order {
+        let dv = &density.deterministic_vars[idx];
+        let _ = ctx.lower_det_var(dv, &nc_by_centered)?;
     }
+
+    // 5b. When Pass 5 non-centerings are present, compile a direct constrained-space
+    //     reconstruction map `theta -> [centered_0..., ..., nc_log_jacobian]`.
+    let nc_recon = if plan.non_centerings.is_empty() {
+        None
+    } else {
+        let mut nc_ctx = LowerCtx::new(
+            density,
+            &plan.model,
+            &dim_sizes,
+            data,
+            total_constrained_dim,
+        )?;
+        for lv in &lowered_vars {
+            let slots: Vec<Expr> = (lv.c_offset..lv.c_offset + lv.c_len)
+                .map(Expr::slot)
+                .collect();
+            nc_ctx.vars.insert(
+                lv.id,
+                SymTensor::from_vec(lv.dims.clone(), lv.shape.clone(), slots),
+            );
+        }
+        let mut nc_jac_terms = Vec::new();
+        for &idx in &det_topo_order {
+            let dv = &density.deterministic_vars[idx];
+            if let Some(jac_terms) = nc_ctx.lower_det_var(dv, &nc_by_centered)? {
+                nc_jac_terms.extend(jac_terms);
+            }
+        }
+        let mut slices = Vec::with_capacity(plan.non_centerings.len());
+        let mut out_exprs = Vec::new();
+        for nc in &plan.non_centerings {
+            let t = nc_ctx.vars.get(&nc.centered_var).ok_or_else(|| {
+                format!(
+                    "missing lowered non-centered variable `{}`",
+                    nc.centered_name
+                )
+            })?;
+            let off = out_exprs.len();
+            let len = t.data.len();
+            out_exprs.extend(t.data.iter().cloned());
+            slices.push((nc.centered_name.clone(), off, len));
+        }
+        out_exprs.push(sum_exprs(nc_jac_terms));
+        let map = nc_ctx.builder.finish_vector_map(&out_exprs)?;
+        Some(NcReconEvaluator { slices, map })
+    };
 
     // 6. Lower EVERY surviving factor not in `claimed_factors` (strict claim-every-factor invariant).
     for f in &density.factors {
@@ -258,6 +360,7 @@ pub(crate) fn lower_post_constrained(
         always_outside_support,
         vars: lowered_vars,
         forward_map,
+        nc_recon,
         total_u_dim: total_unconstrained_dim,
         total_c_dim: total_constrained_dim,
     })
@@ -522,6 +625,143 @@ fn topo_sort_state_vars(
     Ok(order)
 }
 
+fn topo_sort_deterministic_vars(
+    density: &Density<numenomics_model::Constrained>,
+    nc_by_centered: &BTreeMap<VarId, &NonCenterRewrite>,
+) -> Result<Vec<usize>, String> {
+    fn dfs(
+        u: usize,
+        deps: &[Vec<usize>],
+        state: &mut [u8],
+        order: &mut Vec<usize>,
+    ) -> Result<(), String> {
+        state[u] = 1;
+        for &d in &deps[u] {
+            match state[d] {
+                1 => return Err("cyclic deterministic variable dependency".into()),
+                0 => dfs(d, deps, state, order)?,
+                _ => {}
+            }
+        }
+        state[u] = 2;
+        order.push(u);
+        Ok(())
+    }
+
+    let n = density.deterministic_vars.len();
+    let id_to_idx: BTreeMap<VarId, usize> = density
+        .deterministic_vars
+        .iter()
+        .enumerate()
+        .map(|(i, v)| (v.id, i))
+        .collect();
+    let mut deps: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (i, dv) in density.deterministic_vars.iter().enumerate() {
+        let mut refs = Vec::new();
+        if let Some(init) = dv.init {
+            collect_direct_vars_in_expr(density, init, &mut refs);
+        }
+        if let Some(nc) = nc_by_centered.get(&dv.id) {
+            collect_direct_vars_in_expr(density, nc.loc, &mut refs);
+            collect_direct_vars_in_expr(density, nc.scale, &mut refs);
+            refs.push(nc.non_centered_var);
+        }
+        for r in refs {
+            if let Some(&dep_idx) = id_to_idx.get(&r)
+                && !deps[i].contains(&dep_idx)
+            {
+                deps[i].push(dep_idx);
+            }
+        }
+    }
+    let mut state = vec![0u8; n];
+    let mut order = Vec::with_capacity(n);
+    for i in 0..n {
+        if state[i] == 0 {
+            dfs(i, &deps, &mut state, &mut order)?;
+        }
+    }
+    Ok(order)
+}
+
+fn extract_certified_nc_init(
+    density: &Density<numenomics_model::Constrained>,
+    init: ExprId,
+    z_var: VarId,
+) -> Option<(ExprId, ExprId)> {
+    let ExprKind::Map {
+        op: MapOp::Add,
+        args,
+    } = &density.exprs.get(init)?.kind
+    else {
+        return None;
+    };
+    if args.len() != 2 {
+        return None;
+    }
+    let ExprKind::Map {
+        op: MapOp::Mul,
+        args: mul_args,
+    } = &density.exprs.get(args[1])?.kind
+    else {
+        return None;
+    };
+    if mul_args.len() != 2 {
+        return None;
+    }
+    matches!(
+        density.exprs.get(mul_args[1]).map(|n| &n.kind),
+        Some(ExprKind::Atom {
+            atom: Atom::Ref(vid),
+            ..
+        }) if *vid == z_var
+    )
+    .then_some((args[0], mul_args[0]))
+}
+
+fn collect_direct_vars_in_expr(
+    density: &Density<numenomics_model::Constrained>,
+    expr: ExprId,
+    out: &mut Vec<VarId>,
+) {
+    let Some(node) = density.exprs.get(expr) else {
+        return;
+    };
+    match &node.kind {
+        ExprKind::Atom {
+            atom: Atom::Ref(vid),
+            ..
+        } => out.push(*vid),
+        ExprKind::Atom { .. } => {}
+        ExprKind::Map { args, .. } | ExprKind::Call { args, .. } => {
+            for &a in args {
+                collect_direct_vars_in_expr(density, a, out);
+            }
+        }
+        ExprKind::Reduce { arg, .. } => collect_direct_vars_in_expr(density, *arg, out),
+        ExprKind::Gather { source, index, .. } => {
+            collect_direct_vars_in_expr(density, *source, out);
+            collect_direct_vars_in_expr(density, *index, out);
+        }
+        ExprKind::Contract { inputs, .. } => {
+            for &(e, _) in inputs {
+                collect_direct_vars_in_expr(density, e, out);
+            }
+        }
+        ExprKind::Scan { init, body, .. } => {
+            collect_direct_vars_in_expr(density, *init, out);
+            collect_direct_vars_in_expr(density, *body, out);
+        }
+        ExprKind::LinOp(lo) => {
+            let mut exprs = Vec::new();
+            lo.collect_exprs(&mut exprs);
+            for e in exprs {
+                collect_direct_vars_in_expr(density, e, out);
+            }
+        }
+    }
+}
+
 fn collect_vars_in_expr(
     density: &Density<numenomics_model::Constrained>,
     expr: ExprId,
@@ -686,6 +926,75 @@ impl<'a> LowerCtx<'a> {
             unit_u_tensors: BTreeMap::new(),
             always_outside_support: false,
         })
+    }
+
+    /// Lowers one deterministic variable into `self.vars` from its certified `dv.init`.
+    /// For Pass 5 non-centered bindings, verifies `dv.init` matches the certified affine
+    /// form `loc + scale * z` and returns the per-block log-Jacobian terms `∑ ln(scale_g)`.
+    fn lower_det_var(
+        &mut self,
+        dv: &VarDecl,
+        nc_by_centered: &BTreeMap<VarId, &NonCenterRewrite>,
+    ) -> Result<Option<Vec<Expr>>, String> {
+        let init = dv
+            .init
+            .ok_or_else(|| format!("deterministic var `{}` missing init expr", dv.name))?;
+        if let Some(nc) = nc_by_centered.get(&dv.id) {
+            let (cert_loc, cert_scale) = extract_certified_nc_init(
+                self.density,
+                init,
+                nc.non_centered_var,
+            )
+            .ok_or_else(|| {
+                format!(
+                    "non-centered deterministic `{}` init does not match certified affine form",
+                    dv.name
+                )
+            })?;
+            if cert_loc != nc.loc || cert_scale != nc.scale {
+                return Err(format!(
+                    "non-centered metadata for `{}` diverges from certified deterministic init",
+                    dv.name
+                ));
+            }
+            let tensor = self.lower_expr(init)?;
+            let g_len = self.dim_sizes[&nc.plate_dim];
+            if tensor.data.len() != g_len {
+                return Err(format!(
+                    "non-centered variable `{}` lowered len {} != plate dim `{}` len {g_len}",
+                    nc.centered_name,
+                    tensor.data.len(),
+                    nc.plate_dim_name
+                ));
+            }
+            self.vars.insert(dv.id, tensor);
+
+            let scale_t = self.lower_expr(cert_scale)?;
+            if scale_t.data.len() != 1 && scale_t.data.len() != g_len {
+                return Err(format!(
+                    "non-centered scale for `{}` len {} != 1 or {g_len}",
+                    nc.centered_name,
+                    scale_t.data.len()
+                ));
+            }
+            let mut jac_terms = Vec::new();
+            if g_len > 0 {
+                if scale_t.data.len() == 1 {
+                    #[allow(clippy::cast_precision_loss)]
+                    let g_f = g_len as f64;
+                    jac_terms.push(Expr::c(g_f) * scale_t.data[0].clone().ln());
+                } else {
+                    for s in &scale_t.data {
+                        jac_terms.push(s.clone().ln());
+                    }
+                }
+            }
+            return Ok(Some(jac_terms));
+        }
+
+        let tensor = self.lower_expr(init)?;
+        self.vars.insert(dv.id, tensor);
+        Ok(None)
     }
 
     #[allow(clippy::too_many_lines)]
@@ -1037,6 +1346,16 @@ impl<'a> LowerCtx<'a> {
                 MapOp::Logit => elems[0].clone().ln() - (-elems[0].clone()).apply(UnOp::Ln1p),
                 MapOp::Sin => elems[0].clone().apply(UnOp::Sin),
                 MapOp::Cos => elems[0].clone().apply(UnOp::Cos),
+                MapOp::Atan => elems[0].clone().apply(UnOp::Atan),
+                MapOp::CauchitInv => {
+                    let x = elems[0].clone();
+                    let neg_tail = (-x.clone().recip()).apply(UnOp::Atan)
+                        * Expr::c(std::f64::consts::FRAC_1_PI);
+                    let main_branch = Expr::c(0.5)
+                        + x.clone().apply(UnOp::Atan) * Expr::c(std::f64::consts::FRAC_1_PI);
+                    self.cond_or(BranchCmp::Lt, x, Expr::c(-1.0), neg_tail, main_branch)?
+                }
+                MapOp::TanHalfInv => Expr::c(2.0) * elems[0].clone().apply(UnOp::Atan),
                 MapOp::Square => elems[0].clone().square(),
                 MapOp::Inv => elems[0].clone().recip(),
                 MapOp::Relu => elems[0].clone().fmax(Expr::c(0.0)),
@@ -1054,7 +1373,9 @@ impl<'a> LowerCtx<'a> {
                 MapOp::Mul => elems[0].clone() * elems[1].clone(),
                 MapOp::Div => elems[0].clone() / elems[1].clone(),
                 MapOp::Pow => {
-                    if let Some(p) = elems[1].as_const() {
+                    if let (Some(b), Some(p)) = (elems[0].as_const(), elems[1].as_const()) {
+                        Expr::c(b.powf(p))
+                    } else if let Some(p) = elems[1].as_const() {
                         let p_round = p.round();
                         #[allow(clippy::cast_precision_loss)]
                         let max_int_exp = (i64::MAX / 2) as f64;
@@ -2246,8 +2567,8 @@ impl<'a> LowerCtx<'a> {
         modifier: Option<&DistModifier>,
     ) -> Result<(), String> {
         // Handle `| mi(is_missing)` before evaluating `value_expr`.
-        if let Some(DistModifier::Mi { is_missing }) = modifier {
-            let m = self.lower_expr(*is_missing)?;
+        if let Some(is_missing) = modifier.and_then(DistModifier::missing_indicator) {
+            let m = self.lower_expr(is_missing)?;
             let mv = m
                 .as_scalar()?
                 .as_const()
@@ -2586,8 +2907,8 @@ impl<'a> LowerCtx<'a> {
         }
 
         // Check if `value_expr` refers directly (or via plate/axis gather) to a `unit`
-        // IntervalLogit(0, 1) variable for saturation-safe `Beta` priors.
-        let unit_u_tensor = if family == DistFamily::Beta {
+        // IntervalLogit(0, 1) variable for saturation-safe `Beta` / `Kumaraswamy` priors.
+        let unit_u_tensor = if matches!(family, DistFamily::Beta | DistFamily::Kumaraswamy) {
             self.resolve_unit_u_tensor(value_expr)
         } else {
             None
@@ -2614,34 +2935,25 @@ impl<'a> LowerCtx<'a> {
                 Some(ut) => Some(index_broadcast(ut, &dims, &shape, flat)?),
                 None => None,
             };
-            let base_lp = match modifier {
-                Some(DistModifier::Cens(bounds)) => self.scalar_cens_logp(family, &a, bounds)?,
-                Some(DistModifier::Trunc(bounds)) => {
-                    let raw = scalar_dist_expr(family, x.clone(), &a, unit_u.clone())?;
-                    let norm = self.scalar_trunc_log_norm(family, &a, bounds)?;
-                    let mut guarded = self.apply_family_support_guards(
-                        family,
-                        &x,
-                        &a,
-                        unit_u.is_some(),
-                        raw - norm,
-                    )?;
-                    if let Some(lo_e) = bounds.lo {
-                        let lo = self.lower_expr(lo_e)?.as_scalar()?.clone();
-                        guarded =
-                            self.guard_outside_neg_inf(BranchCmp::Lt, x.clone(), lo, guarded)?;
-                    }
-                    if let Some(hi_e) = bounds.hi {
-                        let hi = self.lower_expr(hi_e)?.as_scalar()?.clone();
-                        guarded =
-                            self.guard_outside_neg_inf(BranchCmp::Gt, x.clone(), hi, guarded)?;
-                    }
-                    guarded
+            let base_lp = if let Some(bounds) = modifier.and_then(DistModifier::cens_bounds) {
+                self.scalar_cens_logp(family, &a, bounds)?
+            } else if let Some(bounds) = modifier.and_then(DistModifier::trunc_bounds) {
+                let raw = scalar_dist_expr(family, x.clone(), &a, unit_u.clone())?;
+                let norm = self.scalar_trunc_log_norm(family, &a, bounds)?;
+                let mut guarded =
+                    self.apply_family_support_guards(family, &x, &a, unit_u.is_some(), raw - norm)?;
+                if let Some(lo_e) = bounds.lo {
+                    let lo = self.lower_expr(lo_e)?.as_scalar()?.clone();
+                    guarded = self.guard_outside_neg_inf(BranchCmp::Lt, x.clone(), lo, guarded)?;
                 }
-                _ => {
-                    let raw = scalar_dist_expr(family, x.clone(), &a, unit_u.clone())?;
-                    self.apply_family_support_guards(family, &x, &a, unit_u.is_some(), raw)?
+                if let Some(hi_e) = bounds.hi {
+                    let hi = self.lower_expr(hi_e)?.as_scalar()?.clone();
+                    guarded = self.guard_outside_neg_inf(BranchCmp::Gt, x.clone(), hi, guarded)?;
                 }
+                guarded
+            } else {
+                let raw = scalar_dist_expr(family, x.clone(), &a, unit_u.clone())?;
+                self.apply_family_support_guards(family, &x, &a, unit_u.is_some(), raw)?
             };
             self.emit_modified_scalar_lp(base_lp, modifier)?;
         }
@@ -2858,19 +3170,18 @@ impl<'a> LowerCtx<'a> {
         lp: Expr,
         modifier: Option<&DistModifier>,
     ) -> Result<(), String> {
-        let final_lp = match modifier {
-            Some(DistModifier::Weight(w_expr)) => {
-                let w = self.lower_expr(*w_expr)?.as_scalar()?.clone();
-                let lp = self.builder.bind(&lp)?;
-                let ninf = Expr::c(f64::NEG_INFINITY);
-                // Guard `-inf` ahead of `w * lp` so constant/data `w == 0` cannot fold
-                // away support/parameter guards inside `lp` (use `Le`, not `Eq`, since
-                // `-inf - -inf` is NaN).
-                let weighted =
-                    self.guard_outside_neg_inf(BranchCmp::Le, lp.clone(), ninf, w.clone() * lp)?;
-                self.guard_outside_neg_inf(BranchCmp::Lt, w, Expr::c(0.0), weighted)?
-            }
-            _ => lp,
+        let final_lp = if let Some(w_expr) = modifier.and_then(DistModifier::weight_expr) {
+            let w = self.lower_expr(w_expr)?.as_scalar()?.clone();
+            let lp = self.builder.bind(&lp)?;
+            let ninf = Expr::c(f64::NEG_INFINITY);
+            // Guard `-inf` ahead of `w * lp` so constant/data `w == 0` cannot fold
+            // away support/parameter guards inside `lp` (use `Le`, not `Eq`, since
+            // `-inf - -inf` is NaN).
+            let weighted =
+                self.guard_outside_neg_inf(BranchCmp::Le, lp.clone(), ninf, w.clone() * lp)?;
+            self.guard_outside_neg_inf(BranchCmp::Lt, w, Expr::c(0.0), weighted)?
+        } else {
+            lp
         };
         if final_lp.as_const() == Some(f64::NEG_INFINITY) {
             self.always_outside_support = true;
@@ -3051,6 +3362,19 @@ fn scalar_dist_expr(
                 - b.clone().apply(UnOp::Lgamma)
                 + (a - Expr::c(1.0)) * ln_x
                 + (b - Expr::c(1.0)) * ln_1mx)
+        }
+        DistFamily::Kumaraswamy => {
+            let (a, b) = (args[0].clone(), args[1].clone());
+            let ln_x = if let Some(u) = unit_u {
+                -(-u).softplus()
+            } else {
+                x.ln()
+            };
+            let ln_1mxa = Expr::c(0.0).log_diff_exp(a.clone() * ln_x.clone());
+            Ok(a.clone().ln()
+                + b.clone().ln()
+                + (a - Expr::c(1.0)) * ln_x
+                + (b - Expr::c(1.0)) * ln_1mxa)
         }
         DistFamily::Gamma => {
             let (a, b) = (args[0].clone(), args[1].clone());

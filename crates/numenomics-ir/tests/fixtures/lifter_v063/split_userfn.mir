@@ -7,7 +7,7 @@
          (((pattern
             (Return
              (((pattern
-                (FunApp (StanLib atan FnPlain AoS)
+                (FunApp (StanLib asin FnPlain AoS)
                  (((pattern (Var x))
                    (meta ((type_ UReal) (loc <opaque>) (adlevel AutoDiffable)))))))
                (meta ((type_ UReal) (loc <opaque>) (adlevel AutoDiffable)))))))

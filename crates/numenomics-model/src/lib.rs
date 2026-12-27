@@ -26,6 +26,7 @@ pub use expr::{
 };
 pub use factor::{
     BijectorKind, BijectorTerm, Bounds, DistFamily, DistModifier, Factor, FactorKind, FactorRole,
+    PotentialRole,
 };
 pub use hash::{CanonicalEncoder, ContentHash};
 pub use model::{
@@ -146,6 +147,7 @@ mod tests {
             FactorKind::Potential {
                 expr,
                 scope: Vec::new(),
+                role: PotentialRole::Raw,
             },
             SourceSpan::SYNTHETIC,
         );
