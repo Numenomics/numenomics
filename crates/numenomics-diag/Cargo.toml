@@ -9,9 +9,12 @@ repository.workspace = true
 authors.workspace = true
 keywords.workspace = true
 categories.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+readme.workspace = true
 
 [dependencies]
-numenomics-core = { path = "../numenomics-core" }
+numenomics-core = { version = "0.8.0", path = "../numenomics-core" }
 serde.workspace = true
 thiserror.workspace = true
 

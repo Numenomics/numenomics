@@ -9,15 +9,27 @@ repository.workspace = true
 authors.workspace = true
 keywords.workspace = true
 categories.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+readme.workspace = true
 
 [[bin]]
 name = "numenomics-lsp"
 path = "src/main.rs"
 
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/numenomics-v{ version }-{ target }.tar.gz"
+bin-dir = "numenomics-v{ version }-{ target }/bin/{ bin }{ binary-ext }"
+pkg-fmt = "tgz"
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-url = "{ repo }/releases/download/v{ version }/numenomics-v{ version }-{ target }.zip"
+pkg-fmt = "zip"
+
 [dependencies]
-numenomics-model = { path = "../numenomics-model" }
-numenomics-passes = { path = "../numenomics-passes" }
-numenomics-syntax = { path = "../numenomics-syntax" }
+numenomics-model = { version = "0.8.0", path = "../numenomics-model" }
+numenomics-passes = { version = "0.8.0", path = "../numenomics-passes" }
+numenomics-syntax = { version = "0.8.0", path = "../numenomics-syntax" }
 serde_json.workspace = true
 
 [lints]

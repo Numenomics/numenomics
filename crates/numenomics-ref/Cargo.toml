@@ -9,13 +9,16 @@ repository.workspace = true
 authors.workspace = true
 keywords.workspace = true
 categories.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+readme.workspace = true
 
 [dependencies]
-numenomics-model = { path = "../numenomics-model" }
+numenomics-model = { version = "0.8.0", path = "../numenomics-model" }
 thiserror.workspace = true
 
 [dev-dependencies]
-numenomics-syntax = { path = "../numenomics-syntax" }
+numenomics-syntax = { version = "0.8.0", path = "../numenomics-syntax" }
 
 [lints]
 workspace = true

@@ -7,6 +7,7 @@ rust-version = "1.101"
 license = "Apache-2.0"
 homepage = "https://numenomics.com"
 repository = "https://github.com/Numenomics/numenomics"
+publish = false
 
 # Standalone workspace so root `cargo test --workspace` does not require libR.
 [workspace]

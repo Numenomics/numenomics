@@ -206,7 +206,11 @@ def _sanitize_crate_manifest(manifest_path: pathlib.Path) -> str:
                 continue
 
         if header == "[package]":
-            block = "".join(lines)
+            # Strip `readme` so staged R package builds do not require workspace README files.
+            kept_lines = [
+                ln for ln in lines if not re.match(r"^\s*readme(?:\.workspace)?\s*=", ln)
+            ]
+            block = "".join(kept_lines)
             additions: list[str] = []
             for flag in ("autobins", "autoexamples", "autotests", "autobenches"):
                 if not re.search(rf"^\s*{flag}\s*=", block, flags=re.MULTILINE):

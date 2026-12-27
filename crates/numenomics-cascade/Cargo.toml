@@ -9,6 +9,9 @@ repository.workspace = true
 authors.workspace = true
 keywords.workspace = true
 categories.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+readme.workspace = true
 
 [features]
 benchmark = []
@@ -21,12 +24,12 @@ parallel = ["dep:rayon", "numenomics-algo/parallel", "numenomics-sbi/parallel"]
 
 [dependencies]
 faer.workspace = true
-numenomics-core = { path = "../numenomics-core" }
-numenomics-diag = { path = "../numenomics-diag" }
-numenomics-kernels = { path = "../numenomics-kernels" }
-numenomics-ir = { path = "../numenomics-ir", default-features = false, features = ["faer"] }
-numenomics-algo = { path = "../numenomics-algo", default-features = false }
-numenomics-sbi = { path = "../numenomics-sbi" }
+numenomics-core = { version = "0.8.0", path = "../numenomics-core" }
+numenomics-diag = { version = "0.8.0", path = "../numenomics-diag" }
+numenomics-kernels = { version = "0.8.0", path = "../numenomics-kernels" }
+numenomics-ir = { version = "0.8.0", path = "../numenomics-ir", default-features = false, features = ["faer"] }
+numenomics-algo = { version = "0.8.0", path = "../numenomics-algo", default-features = false }
+numenomics-sbi = { version = "0.8.0", path = "../numenomics-sbi" }
 rayon = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
