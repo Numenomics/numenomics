@@ -227,8 +227,24 @@ fn cli_smoke_sbc_command() {
     let data_str = data_path.to_str().expect("utf8 path");
 
     let out = run_cli(&s(&[
-        "sbc", model_str, "--model", "schools", "--data", data_str, "--sims", "4", "--chains", "2",
-        "--warmup", "30", "--draws", "30", "--seed", "42", "--json",
+        "sbc",
+        model_str,
+        "--model",
+        "schools",
+        "--data",
+        data_str,
+        "--sims",
+        "4",
+        "--chains",
+        "2",
+        "--warmup",
+        "30",
+        "--draws",
+        "30",
+        "--seed",
+        "42",
+        "--no-cache",
+        "--json",
     ]))
     .unwrap_or_else(|text| text);
     let doc: serde_json::Value = serde_json::from_str(&out).expect("valid sbc JSON");
@@ -246,6 +262,85 @@ fn cli_smoke_sbc_command() {
         qs.iter().any(|q| q["name"] == "joint_log_lik"),
         "expected joint_log_lik in {qs:?}"
     );
+}
+
+#[test]
+fn cli_sbc_cache_dir_hits_and_no_cache_bypasses() {
+    let dir = TempDir::new("sbc_cache");
+    let model_path = dir.write("schools.num", SCHOOLS_NUM);
+    let data_path = dir.write("data.json", SCHOOLS_DATA_JSON);
+    let cache_path = dir.path.join("cache");
+    let cache_flag = format!("--cache-dir={}", cache_path.display());
+    let run = |extra: &[&str]| {
+        let mut args = s(&[
+            "sbc",
+            model_path.to_str().expect("utf8 path"),
+            "--data",
+            data_path.to_str().expect("utf8 path"),
+            "--sims=2",
+            "--chains=1",
+            "--warmup=20",
+            "--draws=20",
+        ]);
+        args.extend(s(extra));
+        run_cli(&args).unwrap_or_else(|text| text)
+    };
+    let run_json = |extra: &[&str]| {
+        let mut extra = extra.to_vec();
+        extra.push("--json");
+        let mut doc: serde_json::Value =
+            serde_json::from_str(&run(&extra)).expect("valid sbc JSON");
+        let cached = doc["cached"].as_bool().expect("cached flag");
+        let elapsed_ms = doc["elapsed_ms"].take().as_u64().expect("elapsed_ms");
+        doc["cached"].take();
+        (doc, cached, elapsed_ms)
+    };
+    let entries = || -> Vec<PathBuf> {
+        fs::read_dir(&cache_path).map_or_else(
+            |_| Vec::new(),
+            |dir| dir.map(|e| e.expect("entry").path()).collect(),
+        )
+    };
+
+    // `--no-cache` writes nothing, even with `--cache-dir`.
+    let (uncached, cached, _) = run_json(&[&cache_flag, "--no-cache"]);
+    assert!(!cached);
+    assert!(!cache_path.exists());
+
+    let (first, cached, _) = run_json(&[&cache_flag]);
+    assert!(!cached);
+    assert_eq!(first, uncached);
+    let written = entries();
+    assert_eq!(written.len(), 1, "one entry and no temporary: {written:?}");
+    assert_eq!(
+        written[0].extension().and_then(|e| e.to_str()),
+        Some("json")
+    );
+
+    let (hit, cached, elapsed_ms) = run_json(&[&cache_flag]);
+    assert!(cached);
+    assert_eq!(elapsed_ms, 0);
+    assert_eq!(hit, first);
+    assert!(run(&[&cache_flag]).contains("(cached)"));
+    let fresh_text = run(&[&cache_flag, "--no-cache"]);
+    assert!(!fresh_text.contains("(cached)"), "{fresh_text}");
+
+    // Another seed or mode is another entry; `--no-cache` does not read the existing one.
+    assert!(!run_json(&[&cache_flag, "--seed=43"]).1);
+    assert!(!run_json(&[&cache_flag, "--mode=posterior"]).1);
+    assert_eq!(entries().len(), 3);
+    assert!(!run_json(&[&cache_flag, "--no-cache"]).1);
+
+    // A corrupt entry is recomputed and repaired.
+    fs::write(&written[0], "{").expect("corrupt entry");
+    let (recomputed, cached, _) = run_json(&[&cache_flag]);
+    assert!(!cached);
+    assert_eq!(recomputed, first);
+    assert!(run_json(&[&cache_flag]).1);
+
+    let err = run_cli(&s(&["sbc", "m.num", "--data", "d.json", "--cache-dir="]))
+        .expect_err("empty cache dir");
+    assert!(err.contains("--cache-dir"), "{err}");
 }
 
 #[test]

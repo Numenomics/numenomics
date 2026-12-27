@@ -6,10 +6,12 @@
 //! `fitPath` artifact offloading, and actionable `next` guidance. Direct
 //! `tools/call` remains enabled for all 17 tools.
 
+use crate::atomic_write::write_atomic;
 use crate::doc::doc_json;
+use crate::sbc_cache::SbcRun;
 use crate::{
     audit_model_json, bound_to_ref_data, check_source_json, explain_model_json,
-    load_json_value_data, sample_model_json_with_fit, sbc_model_json,
+    load_json_value_data, sample_model_json_with_fit,
 };
 use numenomics_lower::effects::PriorPredictive;
 use numenomics_lower::{
@@ -17,12 +19,11 @@ use numenomics_lower::{
     compute_loo, power_scale_sensitivity, predict_with_kind,
 };
 use numenomics_model::{CanonicalEncoder, ContentHash, Model};
-use numenomics_passes::BoundData;
+use numenomics_passes::{BoundData, PlanCache};
 use numenomics_stan_import::import_stan;
 use numenomics_syntax::{ModuleRegistry, compile_source, format_source};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
-use std::fs;
 use std::io::{self, BufRead, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
@@ -440,16 +441,10 @@ fn snapshot_record(rec: &JobRecord, deduplicated: Option<bool>) -> (Value, bool)
 }
 
 fn write_fit_artifact(fit_path: &str, num_fit: &NumFit) -> Result<usize, String> {
-    let path = Path::new(fit_path);
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("failed creating parent directory for `{fit_path}`: {e}"))?;
-    }
     let json = num_fit.to_json_string()?;
     let bytes = json.as_bytes();
-    fs::write(path, bytes).map_err(|e| format!("failed writing fit artifact `{fit_path}`: {e}"))?;
+    write_atomic(Path::new(fit_path), "numfit", bytes)
+        .map_err(|e| format!("failed writing fit artifact `{fit_path}`: {e}"))?;
     Ok(bytes.len())
 }
 
@@ -461,13 +456,14 @@ pub fn serve_mcp_stdio() -> Result<(), String> {
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut out = io::BufWriter::new(stdout.lock());
+    let mut server = McpServer::new();
 
     for line_res in stdin.lock().lines() {
         let line = line_res.map_err(|e| format!("failed reading stdin: {e}"))?;
         if line.trim().is_empty() {
             continue;
         }
-        if let Some(resp) = handle_jsonrpc_request(&line) {
+        if let Some(resp) = server.handle_request(&line) {
             writeln!(out, "{resp}").map_err(|e| format!("failed writing stdout: {e}"))?;
             out.flush()
                 .map_err(|e| format!("failed flushing stdout: {e}"))?;
@@ -476,45 +472,75 @@ pub fn serve_mcp_stdio() -> Result<(), String> {
     Ok(())
 }
 
-/// Handles a single JSON-RPC 2.0 request line, returning `None` for notifications.
+/// Transport-independent MCP server state.
+///
+/// One server should answer a whole session, so that repeated tool calls on an unchanged model
+/// reuse its compiled plan. [`serve_mcp_stdio`] runs one over stdin/stdout.
+#[derive(Debug, Default)]
+pub struct McpServer {
+    plans: PlanCache,
+}
+
+impl McpServer {
+    /// Creates a server with an empty plan cache.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns the cache of compiled plans shared by the tools.
+    #[must_use]
+    pub const fn plan_cache(&self) -> &PlanCache {
+        &self.plans
+    }
+
+    /// Handles a single JSON-RPC 2.0 request line, returning `None` for notifications.
+    #[must_use]
+    pub fn handle_request(&mut self, line: &str) -> Option<String> {
+        let req: Value = match serde_json::from_str(line) {
+            Ok(v) => v,
+            Err(e) => {
+                let resp = jsonrpc_error(Value::Null, -32700, &format!("parse error: {e}"));
+                return serialize_response(&resp);
+            }
+        };
+
+        let Some(obj) = req.as_object() else {
+            let resp = jsonrpc_error(Value::Null, -32600, "invalid request: expected JSON object");
+            return serialize_response(&resp);
+        };
+
+        let id = obj.get("id").cloned();
+        let Some(method) = obj.get("method").and_then(Value::as_str) else {
+            let resp = jsonrpc_error(
+                id.unwrap_or(Value::Null),
+                -32600,
+                "invalid request: missing string `method`",
+            );
+            return serialize_response(&resp);
+        };
+
+        let req_id = id?;
+        if method == "notifications/initialized" {
+            return None;
+        }
+        let params = obj.get("params").unwrap_or(&Value::Null);
+
+        let resp = match method {
+            "initialize" => jsonrpc_result(req_id, initialize_result()),
+            "tools/list" => jsonrpc_result(req_id, tools_list_result()),
+            "tools/call" => handle_tools_call(&mut self.plans, req_id, params),
+            other => jsonrpc_error(req_id, -32601, &format!("method not found: `{other}`")),
+        };
+        serialize_response(&resp)
+    }
+}
+
+/// Handles a single JSON-RPC 2.0 request line on a fresh [`McpServer`], returning `None` for
+/// notifications.
 #[must_use]
 pub fn handle_jsonrpc_request(line: &str) -> Option<String> {
-    let req: Value = match serde_json::from_str(line) {
-        Ok(v) => v,
-        Err(e) => {
-            let resp = jsonrpc_error(Value::Null, -32700, &format!("parse error: {e}"));
-            return serialize_response(&resp);
-        }
-    };
-
-    let Some(obj) = req.as_object() else {
-        let resp = jsonrpc_error(Value::Null, -32600, "invalid request: expected JSON object");
-        return serialize_response(&resp);
-    };
-
-    let id = obj.get("id").cloned();
-    let Some(method) = obj.get("method").and_then(Value::as_str) else {
-        let resp = jsonrpc_error(
-            id.unwrap_or(Value::Null),
-            -32600,
-            "invalid request: missing string `method`",
-        );
-        return serialize_response(&resp);
-    };
-
-    let req_id = id?;
-    if method == "notifications/initialized" {
-        return None;
-    }
-    let params = obj.get("params").unwrap_or(&Value::Null);
-
-    let resp = match method {
-        "initialize" => jsonrpc_result(req_id, initialize_result()),
-        "tools/list" => jsonrpc_result(req_id, tools_list_result()),
-        "tools/call" => handle_tools_call(req_id, params),
-        other => jsonrpc_error(req_id, -32601, &format!("method not found: `{other}`")),
-    };
-    serialize_response(&resp)
+    McpServer::new().handle_request(line)
 }
 
 fn serialize_response(val: &Value) -> Option<String> {
@@ -968,13 +994,13 @@ fn schema_num_capabilities() -> Value {
     schema_with_summary(&[], Map::new())
 }
 
-fn handle_tools_call(id: Value, params: &Value) -> Value {
+fn handle_tools_call(plans: &mut PlanCache, id: Value, params: &Value) -> Value {
     let Some(name) = params.get("name").and_then(Value::as_str) else {
         return jsonrpc_error(id, -32602, "invalid params: missing string `name`");
     };
     let args = params.get("arguments").unwrap_or(&Value::Null);
 
-    let Some((structured, is_error)) = dispatch_tool(name, args) else {
+    let Some((structured, is_error)) = dispatch_tool(plans, name, args) else {
         return jsonrpc_error(id, -32601, &format!("unknown tool: `{name}`"));
     };
 
@@ -990,14 +1016,14 @@ fn handle_tools_call(id: Value, params: &Value) -> Value {
     )
 }
 
-fn dispatch_tool(name: &str, args: &Value) -> Option<(Value, bool)> {
+fn dispatch_tool(plans: &mut PlanCache, name: &str, args: &Value) -> Option<(Value, bool)> {
     let result = match name {
         "num_check" => tool_num_check(args),
-        "num_explain" => tool_num_explain(args),
+        "num_explain" => tool_num_explain(plans, args),
         "num_sample" => tool_num_sample(args),
         "num_job_status" => tool_num_job_status(args),
         "num_tool_search" => tool_num_tool_search(args),
-        "num_tool_call" => tool_num_tool_call(args),
+        "num_tool_call" => tool_num_tool_call(plans, args),
         "num_doc" => tool_num_doc(args),
         "num_fmt" => tool_num_fmt(args),
         "num_prior_predictive" => tool_num_prior_predictive(args),
@@ -1005,7 +1031,7 @@ fn dispatch_tool(name: &str, args: &Value) -> Option<(Value, bool)> {
         "num_loo" => tool_num_loo(args),
         "num_priorsense" => tool_num_priorsense(args),
         "num_sbc" => tool_num_sbc(args),
-        "num_audit" => tool_num_audit(args),
+        "num_audit" => tool_num_audit(plans, args),
         "num_import_stan" => tool_num_import_stan(args),
         "num_job_cancel" => tool_num_job_cancel(args),
         "num_capabilities" => tool_num_capabilities(),
@@ -1072,7 +1098,7 @@ fn tool_num_fmt(args: &Value) -> (Value, bool) {
     }
 }
 
-fn tool_num_explain(args: &Value) -> (Value, bool) {
+fn tool_num_explain(plans: &mut PlanCache, args: &Value) -> (Value, bool) {
     let model = match compile_inline_model(args) {
         Ok(m) => m,
         Err(msg) => return (error_doc(&msg), true),
@@ -1093,7 +1119,8 @@ fn tool_num_explain(args: &Value) -> (Value, bool) {
         Err(msg) => return (error_doc(&msg), true),
     };
 
-    match explain_model_json(&model, &dim_sizes, optimize) {
+    let hits_before = plans.hits();
+    match explain_model_json(plans, &model, &dim_sizes, optimize) {
         Ok((_, _, mut doc)) => {
             let orig = doc.get("orig_dim").and_then(Value::as_u64).unwrap_or(0);
             let reduced = doc.get("reduced_dim").and_then(Value::as_u64).unwrap_or(0);
@@ -1103,6 +1130,11 @@ fn tool_num_explain(args: &Value) -> (Value, bool) {
                 "Run num_sample to fit the posterior, or num_prior_predictive via num_tool_call to check prior scale."
             };
             if let Some(obj) = doc.as_object_mut() {
+                // On a hit, `compile_us` is the time of the lookup.
+                obj.insert(
+                    "plan_cached".to_owned(),
+                    Value::Bool(plans.hits() > hits_before),
+                );
                 obj.insert("next".to_owned(), Value::String(next.to_owned()));
             }
             (doc, false)
@@ -1364,7 +1396,7 @@ fn tool_matches_tokens(meta: &ToolMeta, tokens: &[String]) -> bool {
     })
 }
 
-fn tool_num_tool_call(args: &Value) -> (Value, bool) {
+fn tool_num_tool_call(plans: &mut PlanCache, args: &Value) -> (Value, bool) {
     let name = match required_str(args, "name") {
         Ok(n) => n,
         Err(msg) => return (error_doc(&msg), true),
@@ -1379,7 +1411,7 @@ fn tool_num_tool_call(args: &Value) -> (Value, bool) {
     if !target_args.is_null() && !target_args.is_object() {
         return (error_doc("`arguments` must be a JSON object"), true);
     }
-    dispatch_tool(name, target_args).unwrap_or_else(|| {
+    dispatch_tool(plans, name, target_args).unwrap_or_else(|| {
         (
             json!({
                 "ok": false,
@@ -1635,8 +1667,8 @@ fn tool_num_sbc(args: &Value) -> (Value, bool) {
         Err(msg) => return (error_doc(&msg), true),
     };
 
-    match sbc_model_json(&model, &bound, &cfg, mode) {
-        Ok((report, _)) => {
+    match SbcRun::new(cfg, mode).and_then(|run| run.execute(&model, &bound)) {
+        Ok(report) => {
             let quantities: Vec<Value> = report
                 .quantities
                 .iter()
@@ -1769,7 +1801,7 @@ fn parse_primed_bounds(args: &Value) -> Result<BTreeMap<String, (f64, f64)>, Str
     Ok(bounds)
 }
 
-fn tool_num_audit(args: &Value) -> (Value, bool) {
+fn tool_num_audit(plans: &mut PlanCache, args: &Value) -> (Value, bool) {
     let model = match compile_inline_model(args) {
         Ok(m) => m,
         Err(msg) => return (error_doc(&msg), true),
@@ -1793,7 +1825,7 @@ fn tool_num_audit(args: &Value) -> (Value, bool) {
         }
     };
 
-    match audit_model_json(&model, &bound) {
+    match audit_model_json(plans, &model, &bound) {
         Ok(outcome) => {
             let passed = outcome.passed;
             let receipt = outcome.receipt;

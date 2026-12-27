@@ -23,6 +23,7 @@ numenomics-passes = { path = "../numenomics-passes" }
 numenomics-ref = { path = "../numenomics-ref" }
 numenomics-stan-import = { path = "../numenomics-stan-import" }
 numenomics-syntax = { path = "../numenomics-syntax" }
+serde.workspace = true
 serde_json.workspace = true
 
 [lints]

@@ -326,3 +326,55 @@ fn lsp_formatting_multiline_unicode_comments_and_idempotence() {
         formatted_once
     );
 }
+
+#[test]
+fn repeated_hovers_reuse_the_compiled_plan() {
+    let mut server = LspServer::new();
+    let mut hover = |text: &str, needle: &str| {
+        server.handle_message(&json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didChange",
+            "params": {
+                "textDocument": { "uri": SCHOOLS_URI },
+                "contentChanges": [{ "text": text }],
+            }
+        }));
+        let (line, character) = cursor_on(text, needle);
+        let replies = server.handle_message(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "textDocument/hover",
+            "params": {
+                "textDocument": { "uri": SCHOOLS_URI },
+                "position": { "line": line, "character": character },
+            }
+        }));
+        let markdown = replies[0]["result"]["contents"]["value"]
+            .as_str()
+            .expect("hover markdown")
+            .to_owned();
+        let plans = server.plan_cache();
+        (markdown, plans.hits(), plans.misses())
+    };
+
+    let (first, hits, misses) = hover(VALID_SCHOOLS, "alpha[g]");
+    assert!(
+        first.contains("Automatically eliminated by Pass 4"),
+        "{first}"
+    );
+    assert_eq!((hits, misses), (0, 1));
+
+    let (again, hits, misses) = hover(VALID_SCHOOLS, "alpha[g]");
+    assert_eq!(again, first);
+    assert_eq!((hits, misses), (1, 1));
+    let (tau, hits, misses) = hover(VALID_SCHOOLS, "tau:");
+    assert!(tau.contains("Pass 6 bijector: `Exp`"), "{tau}");
+    assert_eq!((hits, misses), (2, 1));
+
+    // A dimension hover needs no plan, and an edit compiles anew.
+    let (_, hits, misses) = hover(VALID_SCHOOLS, "School");
+    assert_eq!((hits, misses), (2, 1));
+    let edited = VALID_SCHOOLS.replace("normal(0, 5)", "normal(0, 10)");
+    let (_, hits, misses) = hover(&edited, "alpha[g]");
+    assert_eq!((hits, misses), (2, 2));
+}

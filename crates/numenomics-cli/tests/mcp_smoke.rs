@@ -1,6 +1,6 @@
 //! Smoke tests for the zero-extra-dependency JSON-RPC 2.0 MCP server.
 
-use numenomics_cli::mcp::{MCP_PROTOCOL_VERSION, handle_jsonrpc_request};
+use numenomics_cli::mcp::{MCP_PROTOCOL_VERSION, McpServer, handle_jsonrpc_request};
 use serde_json::{Value, json};
 use std::fs;
 use std::time::{Duration, Instant};
@@ -599,4 +599,59 @@ fn assert_audit_receipt(audit: &Value) {
         64,
         "audit: {audit}"
     );
+}
+
+#[test]
+fn one_server_compiles_an_unchanged_model_once() {
+    let mut server = McpServer::new();
+    let mut call = |name: &str, arguments: Value| {
+        let line = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": name, "arguments": arguments },
+        })
+        .to_string();
+        let resp: Value =
+            serde_json::from_str(&server.handle_request(&line).expect("response")).expect("JSON");
+        assert_eq!(resp["result"]["isError"], false, "{resp}");
+        let plans = server.plan_cache();
+        let counts = (plans.hits(), plans.misses());
+        (resp["result"]["structuredContent"].clone(), counts)
+    };
+
+    let explain = json!({ "source": SCHOOLS_NUM, "data": schools_data() });
+    let (mut first, counts) = call("num_explain", explain.clone());
+    assert_eq!(first["plan_cached"], false);
+    assert_eq!(counts, (0, 1));
+
+    // Directly and through `num_tool_call`.
+    let (mut second, counts) = call("num_explain", explain.clone());
+    assert_eq!(second["plan_cached"], true);
+    assert_eq!(counts, (1, 1));
+    for doc in [&mut first, &mut second] {
+        doc["plan_cached"].take();
+        doc["compile_us"].take();
+    }
+    assert_eq!(first, second);
+    let (_, counts) = call(
+        "num_tool_call",
+        json!({ "name": "num_explain", "arguments": explain }),
+    );
+    assert_eq!(counts, (2, 1));
+
+    // An audit replays the certificates of the same plan.
+    let (audit, counts) = call(
+        "num_audit",
+        json!({ "source": SCHOOLS_NUM, "data": schools_data() }),
+    );
+    assert_eq!(audit["passed"], true);
+    assert_eq!(counts, (3, 1));
+
+    let (other, counts) = call(
+        "num_explain",
+        json!({ "source": SCHOOLS_NUM, "optimize": 3 }),
+    );
+    assert_eq!(other["optimize"], 3);
+    assert_eq!(counts, (3, 2));
 }
