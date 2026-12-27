@@ -473,3 +473,122 @@ model valid_plated[N, K] {
         "exact 1-to-1 plate + event coverage should remain Exact"
     );
 }
+
+#[test]
+fn open_stan_import_file_sanitizes_model_stan_and_digit_hyphen_filenames() {
+    let stan_src = r"
+data {
+  int<lower=1> J;
+  array[J] real y;
+  array[J] real<lower=0> sigma;
+}
+parameters {
+  real mu;
+  real<lower=0> tau;
+  vector[J] theta;
+}
+model {
+  mu ~ normal(0, 5);
+  tau ~ cauchy(0, 5);
+  theta ~ normal(mu, tau);
+  y ~ normal(theta, sigma);
+}
+";
+    let dir = std::env::temp_dir().join(format!(
+        "numenomics_stan_import_sanitize_{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let data_path = dir.join("data.json");
+    std::fs::write(&data_path, eight_schools_data().to_string()).expect("write data.json");
+
+    for filename in ["model.stan", "8-schools.stan", "plate.stan"] {
+        let stan_path = dir.join(filename);
+        std::fs::write(&stan_path, stan_src).expect("write stan file");
+        let session =
+            NativeCascadeSession::open_stan_import_file(&stan_path, Some(&data_path), None, &[])
+                .unwrap_or_else(|e| panic!("open_stan_import_file({filename}) failed: {e}"));
+        assert_eq!(
+            session.reduced_dim(),
+            2,
+            "{filename}: Pass 4 should still reduce 10D -> 2D"
+        );
+        assert_eq!(session.unc_dim(), 10);
+        let probes = session
+            .probe_unconstrained(&[vec![0.5, 0.2]])
+            .unwrap_or_else(|e| panic!("{filename}: probe_unconstrained failed: {e}"));
+        assert_eq!(
+            probes[0].status, "finite",
+            "{filename}: probe must be finite"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn open_stan_import_file_exp_stan_does_not_shadow_builtin_exp() {
+    // Regression: `exp.stan` calling `s = exp(a)` (both 0-dim and 1-dim) must compile and evaluate cleanly.
+    let dir =
+        std::env::temp_dir().join(format!("numenomics_stan_import_exp_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let exp_0d_stan = r"
+data {
+  real y;
+}
+parameters {
+  real a;
+}
+transformed parameters {
+  real s = exp(a);
+}
+model {
+  a ~ normal(0, 1);
+  y ~ normal(0, s);
+}
+";
+    let exp_0d_path = dir.join("exp.stan");
+    let exp_0d_data = dir.join("exp_0d.json");
+    std::fs::write(&exp_0d_path, exp_0d_stan).expect("write exp.stan (0d)");
+    std::fs::write(&exp_0d_data, json!({ "y": 1.2 }).to_string()).expect("write exp_0d.json");
+    let exp_0d_session =
+        NativeCascadeSession::open_stan_import_file(&exp_0d_path, Some(&exp_0d_data), None, &[])
+            .expect("open_stan_import_file(exp.stan 0d) must succeed");
+    let p0 = exp_0d_session
+        .probe_unconstrained(&[vec![0.3]])
+        .expect("probe exp.stan 0d");
+    assert_eq!(p0[0].status, "finite");
+
+    let exp_1d_stan = r"
+data {
+  int<lower=1> N;
+  vector[N] y;
+}
+parameters {
+  real a;
+}
+transformed parameters {
+  real s = exp(a);
+}
+model {
+  a ~ normal(0, 1);
+  y ~ normal(0, s);
+}
+";
+    let exp_1d_data = dir.join("exp_1d.json");
+    std::fs::write(&exp_0d_path, exp_1d_stan).expect("write exp.stan (1d)");
+    std::fs::write(
+        &exp_1d_data,
+        json!({ "N": 3, "y": [0.5, -0.2, 1.1] }).to_string(),
+    )
+    .expect("write exp_1d.json");
+    let exp_1d_session =
+        NativeCascadeSession::open_stan_import_file(&exp_0d_path, Some(&exp_1d_data), None, &[])
+            .expect("open_stan_import_file(exp.stan 1d) must succeed");
+    let p1 = exp_1d_session
+        .probe_unconstrained(&[vec![0.3]])
+        .expect("probe exp.stan 1d");
+    assert_eq!(p1[0].status, "finite");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

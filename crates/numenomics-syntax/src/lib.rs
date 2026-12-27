@@ -12,7 +12,7 @@ pub mod parser;
 pub use ast::{DistDef, FnDef, FnParam, FnStmt, ModelDef, SourceFile};
 pub use format::{format_file, format_source};
 pub use lexer::{Comment, LexError, Token, TokenKind, lex, scan_comments};
-pub use lower::{LowerError, ModuleRegistry, lower_file};
+pub use lower::{LowerError, ModuleRegistry, is_builtin_callable_name, lower_file};
 pub use numenomics_model::{CheckError, FileId, Model, check_model};
 pub use parser::{ParseError, parse_file};
 
@@ -1088,6 +1088,68 @@ model valid[School](y: real[School]) {
         assert!(
             matches!(err, ParseError::Syntax { ref message, .. } if message.contains("maximum parse nesting depth")),
             "expected nesting depth ParseError, got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn model_named_after_builtin_does_not_shadow_or_recurse() {
+        let reg = ModuleRegistry::new();
+        let src_0d = r"
+model exp(y: real) {
+    a ~ normal(0, 1)
+    s = exp(a)
+    observe y ~ normal(0, s)
+}
+";
+        let m0 = compile_source(src_0d, &reg, Some("exp"))
+            .expect("0-dim model named `exp` calling `s = exp(a)` must compile cleanly");
+        assert_eq!(m0.name, "exp");
+
+        let src_1d = r"
+model exp[N](y: real[N]) {
+    a ~ normal(0, 1)
+    s = exp(a)
+    plate n in N {
+        observe y[n] ~ normal(0, s)
+    }
+}
+";
+        let m1 = compile_source(src_1d, &reg, Some("exp"))
+            .expect("1-dim model named `exp` calling `s = exp(a)` must compile cleanly");
+        assert_eq!(m1.name, "exp");
+    }
+
+    #[test]
+    fn recursive_submodel_returns_clean_lower_error_instead_of_stack_overflow() {
+        let reg = ModuleRegistry::new();
+        let self_rec = r"
+model loop_m(x: real) {
+    y = loop_m(x)
+    return y
+}
+";
+        let err = compile_source(self_rec, &reg, Some("loop_m"))
+            .expect_err("self-recursive model must return a clean LowerError");
+        assert!(
+            matches!(err, CompileError::Lower(ref e) if e.message.contains("recursive submodel call cycle")),
+            "expected recursive submodel cycle error, got: {err:?}"
+        );
+
+        let mutual_rec = r"
+model ping(x: real) {
+    y = pong(x)
+    return y
+}
+model pong(x: real) {
+    y = ping(x)
+    return y
+}
+";
+        let err_m = compile_source(mutual_rec, &reg, Some("ping"))
+            .expect_err("mutually recursive submodels must return a clean LowerError");
+        assert!(
+            matches!(err_m, CompileError::Lower(ref e) if e.message.contains("recursive submodel call cycle")),
+            "expected recursive submodel cycle error, got: {err_m:?}"
         );
     }
 }

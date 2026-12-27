@@ -33,7 +33,7 @@ use numenomics_passes::{
     BoundData, CompileOptions, CompiledPlan, ReducedPosterior, ReducedScratch, compile_black_box,
     compile_plan,
 };
-use numenomics_stan_import::import_stan;
+use numenomics_stan_import::{import_stan, sanitize_model_name};
 use numenomics_syntax::{ModuleRegistry, compile_source};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -1288,7 +1288,7 @@ impl NativeCascadeSession {
     ) -> Result<Self, String> {
         let stan_source = fs::read_to_string(stan_path)
             .map_err(|e| format!("failed to read .stan file {}: {e}", stan_path.display()))?;
-        let derived_name = model_name.map_or_else(
+        let raw_name = model_name.map_or_else(
             || {
                 stan_path
                     .file_stem()
@@ -1298,6 +1298,7 @@ impl NativeCascadeSession {
             },
             str::to_owned,
         );
+        let derived_name = sanitize_model_name(&raw_name);
         let data_val = match data_path {
             Some(p) => {
                 let text = fs::read_to_string(p)

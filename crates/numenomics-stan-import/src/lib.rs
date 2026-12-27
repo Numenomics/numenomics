@@ -68,6 +68,54 @@ pub enum StanImportError {
     Compile(String),
 }
 
+/// Sanitizes a model name (such as a `.stan` file stem like `model`, `exp`, or
+/// `8-schools`) into a valid, non-keyword, non-builtin `.num` identifier.
+///
+/// Replaces any character outside `[A-Za-z0-9_]` with `_`, maps empty names to
+/// `imported_stan`, and prefixes leading ASCII digits or reserved `.num`
+/// keywords / built-in callables with `m_`.
+#[must_use]
+pub fn sanitize_model_name(raw: &str) -> String {
+    let mut sanitized: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if sanitized.is_empty() {
+        return "imported_stan".to_owned();
+    }
+    if sanitized.as_bytes()[0].is_ascii_digit() {
+        sanitized.insert_str(0, "m_");
+    }
+    if emit::is_reserved_model_name(&sanitized) {
+        format!("m_{sanitized}")
+    } else {
+        sanitized
+    }
+}
+
+/// Sanitizes a dotted `.num` module path (such as `demo.schools` or
+/// `8-schools.model`) by sanitizing each `.`-separated segment with
+/// [`sanitize_model_name`].
+#[must_use]
+pub fn sanitize_module_path(raw: &str) -> String {
+    let segments: Vec<String> = raw
+        .split('.')
+        .filter(|seg| !seg.is_empty())
+        .map(sanitize_model_name)
+        .collect();
+    if segments.is_empty() {
+        "imported_stan".to_owned()
+    } else {
+        segments.join(".")
+    }
+}
+
 /// Translates a supported Stan or `brms`-generated `.stan` source string into
 /// canonical `.num` source and a validated `ModelGraph` v2 [`Model`].
 ///
@@ -82,12 +130,13 @@ pub fn import_stan(
     model_name: &str,
     module: Option<&str>,
 ) -> Result<ImportedStan, StanImportError> {
+    let safe_name = sanitize_model_name(model_name);
     let program = parser::parse_stan(stan_source)?;
-    let (raw_num, warnings) = emit::emit_num(&program, model_name, module)?;
+    let (raw_num, warnings) = emit::emit_num(&program, &safe_name, module)?;
     let num_source =
         format_source(&raw_num).map_err(|err| StanImportError::Compile(err.to_string()))?;
     let registry = ModuleRegistry::new();
-    let model = compile_source(&num_source, &registry, Some(model_name))
+    let model = compile_source(&num_source, &registry, Some(&safe_name))
         .map_err(|err| StanImportError::Compile(err.to_string()))?;
     Ok(ImportedStan {
         model,
