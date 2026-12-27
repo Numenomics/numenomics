@@ -68,7 +68,8 @@ use crate::cascade::engine::compiled_target::CompiledTarget;
 use crate::cascade::engine::coordinate_symmetry::CoordinateSymmetry;
 use crate::cascade::engine::gp_collapse::{GP_CERTIFY_PROBE_EVALS, GpCollapsedTarget};
 use crate::cascade::engine::integral_estimate::{
-    output_contract_tag, run_integral_estimate, run_integral_estimate_mapped,
+    output_contract_tag, run_cross_fit_bridge_integral_estimate,
+    run_cross_fit_bridge_integral_estimate_mapped,
 };
 use crate::cascade::engine::schur::{MAX_WOODBURY_P_DIM, WoodburyCollapsedTarget};
 use crate::cascade::engine::scout::{keeps_basin_for_unfold, run_parallel_scout, with_all_copies};
@@ -2143,11 +2144,69 @@ struct ImhChainRun {
     init_failed: bool,
 }
 
+/// Frozen pilot-calibrated thinning stride for [`CascadeKernel::FrozenStudentImh`]
+/// (`CrossFitBridgeAndImhThin.lean`: `markov_pow_invariant`, `imh_thinned_iat_le_two`,
+/// `imh_thinned_iat_le_five_fourths`).
+///
+/// Computed strictly from held-out Round-1 pilot diagnostics (`pilot_imh_accept`,
+/// `pilot_rel_ess`, `pilot_max_lw_excess`) BEFORE production sampling starts, preserving
+/// exact `pi`-invariance.
+#[allow(clippy::cast_precision_loss)]
+fn frozen_imh_thinning_stride(
+    pilot_imh_accept: f64,
+    pilot_rel_ess: f64,
+    pilot_max_lw_excess: f64,
+    n_draws: usize,
+    per_chain_evals: u64,
+) -> usize {
+    let acc = pilot_imh_accept.clamp(0.01, 1.0);
+    let rho_avg = (1.0 - acc).clamp(0.0, 0.99);
+    // Bulk mixing (`imh_thinned_iat_le_five_fourths`): keep `thin = 1` when `rho_avg <= 1/9`,
+    // otherwise choose `k` with `rho_avg^k <= 1/32` (`<= 1/9`, giving `IAT <= 33/31 <= 5/4`
+    // and near-i.i.d. `ESS >= 0.94 * N`).
+    let thin_from_acc = if rho_avg <= 1.0 / 9.0 {
+        1_usize
+    } else {
+        ((1.0_f64 / 32.0_f64).ln() / rho_avg.ln()).ceil().max(1.0) as usize
+    };
+    // Tail persistence (`imh_thinned_iat_le_two`): Mengersen-Tweedie spectral rate
+    // `rho_tail = 1 - 1/M` where `M = exp(pilot_max_lw_excess)`; target `rho_tail^k <= 1/3`
+    // => tail `IAT <= 2`.
+    let thin_from_tail = if pilot_max_lw_excess.is_finite() && pilot_max_lw_excess > 0.0 {
+        let inv_m = (-pilot_max_lw_excess).exp().clamp(0.05, 1.0);
+        let rho_tail = (1.0 - inv_m).clamp(0.0, 0.95);
+        if rho_tail <= 1.0 / 3.0 {
+            1_usize
+        } else {
+            ((1.0_f64 / 3.0_f64).ln() / rho_tail.ln()).ceil().max(1.0) as usize
+        }
+    } else {
+        1_usize
+    };
+    let thin_from_ess = if pilot_rel_ess.is_finite() && pilot_rel_ess > 0.0 && pilot_rel_ess < 0.85
+    {
+        (1.0 / pilot_rel_ess).ceil().max(1.0) as usize
+    } else {
+        1_usize
+    };
+    let desired = thin_from_acc
+        .max(thin_from_tail)
+        .max(thin_from_ess)
+        .clamp(1, 8);
+    if per_chain_evals == u64::MAX {
+        desired
+    } else {
+        let usable = per_chain_evals.saturating_sub(32);
+        let max_affordable = (usable / (n_draws.max(1) as u64)).max(1) as usize;
+        desired.min(max_affordable).max(1)
+    }
+}
+
 /// Production [`CascadeKernel::FrozenStudentImh`] sampler: cached IMH transitions (1 `log_density`
-/// eval and 0 gradients per step, `thin = 1`) interleaved with a strictly state-independent
-/// fixed-schedule mixture-of-basins symmetric RWMH rescue step every `FROZEN_IMH_RESCUE_STRIDE`
-/// steps. Returns `None` if any chain fails to find a finite initial point so the caller can
-/// fall back cleanly to `MultiChartBridge` / `AdaptiveWalnuts`.
+/// eval and 0 gradients per step, with frozen pilot-calibrated thinning) interleaved with a
+/// strictly state-independent fixed-schedule mixture-of-basins symmetric RWMH rescue step every
+/// `FROZEN_IMH_RESCUE_STRIDE` internal steps. Returns `None` if any chain fails to find a finite
+/// initial point so the caller can fall back cleanly to `MultiChartBridge` / `AdaptiveWalnuts`.
 #[allow(clippy::too_many_arguments, clippy::cast_precision_loss)]
 fn run_frozen_student_imh<T: Target + Sync>(
     target: &T,
@@ -2170,10 +2229,22 @@ fn run_frozen_student_imh<T: Target + Sync>(
     } else {
         budget.remaining() / (c as u64)
     };
+    let thin = frozen_imh_thinning_stride(
+        plan.pilot_imh_accept,
+        plan.pilot_rel_ess,
+        plan.pilot_max_lw_excess,
+        n,
+        per_chain_evals,
+    );
+    let target_burnin = 16_usize.saturating_mul(thin).min(128);
     let burnin_steps = if per_chain_evals == u64::MAX {
-        16_usize
+        target_burnin
     } else {
-        16_usize.min((per_chain_evals.saturating_sub(3) / 2) as usize)
+        let avail_for_burnin = per_chain_evals
+            .saturating_sub(16)
+            .saturating_sub((n as u64).saturating_mul(thin as u64));
+        let min_burnin = 16_usize.min((per_chain_evals.saturating_sub(3) / 2) as usize);
+        target_burnin.min(avail_for_burnin as usize).max(min_burnin)
     };
     let run_one_chain = |c_idx: usize| -> ImhChainRun {
         let guard = BudgetedTarget::new(target, budget, cap, u64::MAX, deadline);
@@ -2242,74 +2313,80 @@ fn run_frozen_student_imh<T: Target + Sync>(
         }
 
         let mut draws = Vec::with_capacity(n);
-        let mut prop_lws = Vec::with_capacity(n);
+        let mut prop_lws = Vec::with_capacity(n.saturating_mul(thin));
         let (mut imh_acc, mut imh_try) = (0_usize, 0_usize);
         let (mut rw_acc, mut rw_try) = (0_usize, 0_usize);
-        for step in 0..n {
-            if chain_done(chain_evals) {
-                break;
-            }
-            if numenomics_kernels::heavy_tail::rescue_due(
-                (step + 1) as u32,
-                FROZEN_IMH_RESCUE_STRIDE as u32,
-            ) == 1
-            {
-                // Strictly state-independent mixture-of-basins symmetric RWMH rescue step
-                // (pi-invariant, 1 log_density eval, 0 gradients).
-                rw_try += 1;
-                let rescue_idx = if plan.rescue_chols.len() <= 1 {
-                    0
-                } else {
-                    let u = rng.uniform_f64();
-                    let mut cdf = 0.0_f64;
-                    let mut chosen = plan.rescue_chols.len() - 1;
-                    for (k, &w) in plan.rescue_weights.iter().enumerate() {
-                        cdf += w;
-                        if u < cdf {
-                            chosen = k;
-                            break;
+        'draw_loop: for draw_idx in 0..n {
+            for sub in 0..thin {
+                if chain_done(chain_evals) {
+                    break 'draw_loop;
+                }
+                // Run the strictly state-independent periodic RWMH rescue step on `sub == 0`
+                // every `FROZEN_IMH_RESCUE_STRIDE` draws so when `thin >= 2` it is always
+                // followed by `thin - 1` global IMH transitions before recording `draws`.
+                if sub == 0
+                    && numenomics_kernels::heavy_tail::rescue_due(
+                        (draw_idx + 1) as u32,
+                        FROZEN_IMH_RESCUE_STRIDE as u32,
+                    ) == 1
+                {
+                    // Strictly state-independent mixture-of-basins symmetric RWMH rescue step
+                    // (pi-invariant, 1 log_density eval, 0 gradients).
+                    rw_try += 1;
+                    let rescue_idx = if plan.rescue_chols.len() <= 1 {
+                        0
+                    } else {
+                        let u = rng.uniform_f64();
+                        let mut cdf = 0.0_f64;
+                        let mut chosen = plan.rescue_chols.len() - 1;
+                        for (k, &w) in plan.rescue_weights.iter().enumerate() {
+                            cdf += w;
+                            if u < cdf {
+                                chosen = k;
+                                break;
+                            }
+                        }
+                        chosen
+                    };
+                    let z = sampling::std_normal_vec(&mut rng, d);
+                    let delta = crate::linalg::mul_lower(&plan.rescue_chols[rescue_idx], d, &z);
+                    let x_prop: Vec<f64> = x.iter().zip(delta).map(|(a, b)| a + b).collect();
+                    let lp_prop = guard.log_density(&x_prop);
+                    chain_evals += 1;
+                    if guard.exhausted() {
+                        break 'draw_loop;
+                    }
+                    if lp_prop.is_finite() {
+                        let log_alpha = lp_prop - lp_cur;
+                        if log_alpha >= 0.0 || rng.uniform_f64().ln() < log_alpha {
+                            let lq_prop = plan.proposal.log_density(&x_prop);
+                            if lq_prop.is_finite() {
+                                x = x_prop;
+                                lp_cur = lp_prop;
+                                lq_cur = lq_prop;
+                                rw_acc += 1;
+                            }
                         }
                     }
-                    chosen
-                };
-                let z = sampling::std_normal_vec(&mut rng, d);
-                let delta = crate::linalg::mul_lower(&plan.rescue_chols[rescue_idx], d, &z);
-                let x_prop: Vec<f64> = x.iter().zip(delta).map(|(a, b)| a + b).collect();
-                let lp_prop = guard.log_density(&x_prop);
-                chain_evals += 1;
-                if guard.exhausted() {
-                    break;
-                }
-                if lp_prop.is_finite() {
-                    let log_alpha = lp_prop - lp_cur;
-                    if log_alpha >= 0.0 || rng.uniform_f64().ln() < log_alpha {
-                        let lq_prop = plan.proposal.log_density(&x_prop);
-                        if lq_prop.is_finite() {
+                } else {
+                    // Cached Student-t IMH transition (1 log_density eval, 0 gradients).
+                    imh_try += 1;
+                    let (x_prop, lq_prop) = plan.proposal.sample_with_log_density(&mut rng);
+                    let lp_prop = guard.log_density(&x_prop);
+                    chain_evals += 1;
+                    if guard.exhausted() {
+                        break 'draw_loop;
+                    }
+                    if lp_prop.is_finite() && lq_prop.is_finite() {
+                        let lw_prop = lp_prop - lq_prop;
+                        prop_lws.push(lw_prop);
+                        let log_alpha = lw_prop - (lp_cur - lq_cur);
+                        if log_alpha >= 0.0 || rng.uniform_f64().ln() < log_alpha {
                             x = x_prop;
                             lp_cur = lp_prop;
                             lq_cur = lq_prop;
-                            rw_acc += 1;
+                            imh_acc += 1;
                         }
-                    }
-                }
-            } else {
-                // Cached Student-t IMH transition (1 log_density eval, 0 gradients).
-                imh_try += 1;
-                let (x_prop, lq_prop) = plan.proposal.sample_with_log_density(&mut rng);
-                let lp_prop = guard.log_density(&x_prop);
-                chain_evals += 1;
-                if guard.exhausted() {
-                    break;
-                }
-                if lp_prop.is_finite() && lq_prop.is_finite() {
-                    let lw_prop = lp_prop - lq_prop;
-                    prop_lws.push(lw_prop);
-                    let log_alpha = lw_prop - (lp_cur - lq_cur);
-                    if log_alpha >= 0.0 || rng.uniform_f64().ln() < log_alpha {
-                        x = x_prop;
-                        lp_cur = lp_prop;
-                        lq_cur = lq_prop;
-                        imh_acc += 1;
                     }
                 }
             }
@@ -2366,7 +2443,7 @@ fn run_frozen_student_imh<T: Target + Sync>(
     let total_secs = clock.elapsed();
 
     diag.kernel = Some(CascadeKernel::FrozenStudentImh);
-    diag.thin = 1;
+    diag.thin = thin;
     diag.step_size = 2.38 / (d as f64).sqrt();
     diag.warmup_evals = warmup_evals_end;
     diag.kernel_warmup_evals = warmup_evals_end.saturating_sub(diag.scout_evals);
@@ -2687,7 +2764,7 @@ fn collapsed_core_cap(
             .saturating_sub(probe_evals_used)
             .saturating_sub(lift_reserve);
         let ie_reserve = if cfg.output_contract == OutputContract::IntegralEstimate {
-            (avail / 5).min(4_096)
+            (avail / 5).min(DEFAULT_INTEGRAL_ESTIMATE_BUDGET)
         } else {
             0
         };
@@ -3328,7 +3405,7 @@ fn run_on_target<T: Target + Sync>(
                                         None
                                     } else {
                                         let ie_rem = if cfg.max_evals == 0 {
-                                            4_096
+                                            DEFAULT_INTEGRAL_ESTIMATE_BUDGET
                                         } else {
                                             (cfg.max_evals as u64)
                                                 .saturating_sub(probe_evals_used)
@@ -3449,7 +3526,7 @@ fn run_on_target<T: Target + Sync>(
                 ));
             }
             let ie_rem = if cfg.max_evals == 0 {
-                4_096
+                DEFAULT_INTEGRAL_ESTIMATE_BUDGET
             } else {
                 budget.remaining()
             };
@@ -3483,7 +3560,7 @@ fn run_on_target<T: Target + Sync>(
                 diag,
             );
             let ie_rem = if cfg.max_evals == 0 {
-                4_096
+                DEFAULT_INTEGRAL_ESTIMATE_BUDGET
             } else {
                 budget.remaining()
             };
@@ -3505,7 +3582,7 @@ fn run_on_target<T: Target + Sync>(
     let (chains, log_weights, abstain_reason, mut diag) =
         run_cascade_core(target, cfg, &budget, None, clock, diag);
     let ie_rem = if cfg.max_evals == 0 {
-        4_096
+        DEFAULT_INTEGRAL_ESTIMATE_BUDGET
     } else {
         budget.remaining()
     };
@@ -3521,8 +3598,11 @@ fn run_on_target<T: Target + Sync>(
     }
 }
 
-/// Run frozen two-round digital-shift RQMC + antithetic integral estimation strictly when
-/// `OutputContract::IntegralEstimate` is requested (gated by Anneal-verified
+/// Default maximum evaluation budget allocated to post-sampling cross-fitted bridge evidence.
+const DEFAULT_INTEGRAL_ESTIMATE_BUDGET: u64 = 8_192;
+
+/// Run frozen cross-fitted optimal bridge sampling + digital-shift RQMC integral estimation
+/// strictly when `OutputContract::IntegralEstimate` is requested (gated by Anneal-verified
 /// `v06_output_contract_allows_rqmc`).
 fn maybe_run_integral_estimate<T: Target + Sync>(
     target: &T,
@@ -3534,14 +3614,14 @@ fn maybe_run_integral_estimate<T: Target + Sync>(
     if v06_output_contract_allows_rqmc(output_contract_tag(cfg.output_contract)) != 1 {
         return None;
     }
-    let pilot: Vec<Vec<f64>> = chains.iter().flatten().cloned().collect();
-    if pilot.len() < 8 {
+    let total_draws: usize = chains.iter().map(Vec::len).sum();
+    if total_draws < 8 {
         return None;
     }
     let ie_budget = if cfg.max_evals == 0 {
-        4_096
+        DEFAULT_INTEGRAL_ESTIMATE_BUDGET
     } else {
-        rem_budget.min(4_096)
+        rem_budget.min(DEFAULT_INTEGRAL_ESTIMATE_BUDGET)
     };
     if ie_budget < 32 {
         diag.notes
@@ -3550,7 +3630,13 @@ fn maybe_run_integral_estimate<T: Target + Sync>(
     }
     let counter = EvalCounter::new();
     let counted = Counted::new(target, &counter);
-    let result = run_integral_estimate(&counted, &pilot, cfg.output_contract, cfg.seed, ie_budget);
+    let result = run_cross_fit_bridge_integral_estimate(
+        &counted,
+        chains,
+        cfg.output_contract,
+        cfg.seed,
+        ie_budget,
+    );
     // A failed estimate has used evaluations as well.
     diag.total_evals = diag.total_evals.saturating_add(counter.total());
     match result {
@@ -3578,14 +3664,14 @@ fn maybe_run_mapped_integral_estimate<T: Target + Sync>(
     if v06_output_contract_allows_rqmc(output_contract_tag(cfg.output_contract)) != 1 {
         return None;
     }
-    let pilot: Vec<Vec<f64>> = v_chains.iter().flatten().cloned().collect();
-    if pilot.len() < 8 {
+    let total_draws: usize = v_chains.iter().map(Vec::len).sum();
+    if total_draws < 8 {
         return None;
     }
     let ie_budget = if cfg.max_evals == 0 {
-        4_096
+        DEFAULT_INTEGRAL_ESTIMATE_BUDGET
     } else {
-        rem_budget.min(4_096)
+        rem_budget.min(DEFAULT_INTEGRAL_ESTIMATE_BUDGET)
     };
     if ie_budget < 32 {
         diag.notes
@@ -3594,9 +3680,9 @@ fn maybe_run_mapped_integral_estimate<T: Target + Sync>(
     }
     let orig_dim = pulled.dim();
     let counter = EvalCounter::new();
-    let result = run_integral_estimate_mapped(
+    let result = run_cross_fit_bridge_integral_estimate_mapped(
         &Counted::new(pulled, &counter),
-        &pilot,
+        v_chains,
         cfg.output_contract,
         cfg.seed,
         ie_budget,
@@ -3690,14 +3776,14 @@ where
     if v06_output_contract_allows_rqmc(output_contract_tag(cfg.output_contract)) != 1 {
         return (None, 0);
     }
-    let pilot: Vec<Vec<f64>> = core_chains.iter().flatten().cloned().collect();
-    if pilot.len() < 8 {
+    let total_draws: usize = core_chains.iter().map(Vec::len).sum();
+    if total_draws < 8 {
         return (None, 0);
     }
     let ie_budget = if cfg.max_evals == 0 {
-        4_096
+        DEFAULT_INTEGRAL_ESTIMATE_BUDGET
     } else {
-        (rem_budget / inner_per_eval.max(1)).min(4_096)
+        (rem_budget / inner_per_eval.max(1)).min(DEFAULT_INTEGRAL_ESTIMATE_BUDGET)
     };
     if ie_budget < 32 {
         diag.notes
@@ -3707,9 +3793,9 @@ where
     let d = peeled.dim();
     let counter = EvalCounter::new();
     let counted = Counted::new(collapsed, &counter);
-    let res = run_integral_estimate_mapped(
+    let res = run_cross_fit_bridge_integral_estimate_mapped(
         &counted,
-        &pilot,
+        core_chains,
         cfg.output_contract,
         cfg.seed,
         ie_budget,
@@ -5624,5 +5710,210 @@ mod tests {
             "stale version prefix leaked into diagnostic notes: {:?}",
             out.diagnostics.notes
         );
+    }
+
+    #[test]
+    fn frozen_imh_thinning_stride_matches_lean_iat_bounds() {
+        // High acceptance (`rho_avg <= 1/9`), high rel_ess, small M (`rho_tail <= 1/3`) -> thin = 1.
+        assert_eq!(
+            frozen_imh_thinning_stride(0.92, 0.95, 0.25, 500, 100_000),
+            1
+        );
+        // Slightly below 0.89 (`rho_avg = 0.15`, `0.15^2 <= 1/32`) -> thin = 2.
+        assert_eq!(
+            frozen_imh_thinning_stride(0.85, 0.90, 0.40, 500, 100_000),
+            2
+        );
+        // Moderate acceptance (`rho_avg = 0.20`, `0.20^3 <= 1/32`) -> thin = 3.
+        assert_eq!(
+            frozen_imh_thinning_stride(0.80, 0.85, 0.40, 500, 100_000),
+            3
+        );
+        // Heavy tail stickiness (`M = exp(1.25) = 3.49`, `rho_tail = 0.713`, `0.713^4 <= 1/3`) -> thin = 4.
+        assert_eq!(
+            frozen_imh_thinning_stride(0.85, 0.90, 1.25, 500, 100_000),
+            4
+        );
+        // Low acceptance (`rho_avg = 0.60`, `0.60^7 <= 1/32`) -> thin = 7.
+        assert_eq!(
+            frozen_imh_thinning_stride(0.40, 0.30, 0.50, 500, 100_000),
+            7
+        );
+        // Tight evaluation budget caps thinning cleanly without starving draws.
+        assert_eq!(frozen_imh_thinning_stride(0.40, 0.30, 1.50, 500, 600), 1);
+        assert_eq!(frozen_imh_thinning_stride(0.40, 0.30, 1.50, 500, 1_100), 2);
+    }
+
+    #[test]
+    fn frozen_student_imh_10d_mixture_achieves_high_ess_within_low_eval_budget() {
+        use numenomics_core::special::{lgamma, log_sum_exp};
+        use numenomics_diag::rhat::rank_split_rhat_and_bulk_ess;
+
+        // Exact `student_t_mix_10d` frontier target: D=10, K=3, nu=3, sigma=0.85,
+        // weights [0.45, 0.35, 0.20].
+        struct StudentTMix10D {
+            mus: [[f64; 10]; 3],
+            log_w: [f64; 3],
+            nu: f64,
+            inv_var: f64,
+            log_norm: f64,
+        }
+
+        impl StudentTMix10D {
+            fn new() -> Self {
+                let d = 10.0_f64;
+                let nu = 3.0_f64;
+                let sigma = 0.85_f64;
+                let inv_var = 1.0 / (sigma * sigma);
+                let log_norm = lgamma(0.5 * (nu + d))
+                    - lgamma(0.5 * nu)
+                    - 0.5 * d * (nu * std::f64::consts::PI).ln()
+                    - d * sigma.ln();
+                let mut m0 = [0.0; 10];
+                m0[0] = -3.0;
+                m0[1] = -3.0;
+                let mut m1 = [0.0; 10];
+                m1[0] = 3.0;
+                m1[1] = 3.0;
+                let mut m2 = [0.0; 10];
+                m2[2] = 3.5;
+                m2[3] = -3.5;
+                Self {
+                    mus: [m0, m1, m2],
+                    log_w: [0.45_f64.ln(), 0.35_f64.ln(), 0.20_f64.ln()],
+                    nu,
+                    inv_var,
+                    log_norm,
+                }
+            }
+        }
+
+        impl Target for StudentTMix10D {
+            fn dim(&self) -> usize {
+                10
+            }
+            fn log_density(&self, x: &[f64]) -> f64 {
+                let mut terms = [0.0_f64; 3];
+                for k in 0..3 {
+                    let q: f64 = x
+                        .iter()
+                        .zip(&self.mus[k])
+                        .map(|(xi, mi)| (xi - mi) * (xi - mi) * self.inv_var)
+                        .sum();
+                    terms[k] = self.log_w[k] + self.log_norm
+                        - 0.5 * (self.nu + 10.0) * (q / self.nu).ln_1p();
+                }
+                log_sum_exp(&terms)
+            }
+            fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
+                let mut terms = [0.0_f64; 3];
+                let mut q_vals = [0.0_f64; 3];
+                for k in 0..3 {
+                    let q: f64 = x
+                        .iter()
+                        .zip(&self.mus[k])
+                        .map(|(xi, mi)| (xi - mi) * (xi - mi) * self.inv_var)
+                        .sum();
+                    q_vals[k] = q;
+                    terms[k] = self.log_w[k] + self.log_norm
+                        - 0.5 * (self.nu + 10.0) * (q / self.nu).ln_1p();
+                }
+                let lse = log_sum_exp(&terms);
+                grad.fill(0.0);
+                for k in 0..3 {
+                    let resp = (terms[k] - lse).exp();
+                    let factor = -resp * (self.nu + 10.0) / (self.nu + q_vals[k]) * self.inv_var;
+                    for j in 0..10 {
+                        grad[j] += factor * (x[j] - self.mus[k][j]);
+                    }
+                }
+                lse
+            }
+        }
+
+        let target = StudentTMix10D::new();
+        for seed in 1_u64..=5 {
+            let cfg = CascadeConfig {
+                n_chains: 4,
+                draws_per_chain: 500,
+                max_evals: 500_000,
+                seed,
+                parallel_chains: true,
+                ..CascadeConfig::default()
+            };
+            let out = run_cascade(&target, &cfg);
+            assert!(
+                !out.abstained,
+                "seed={seed} abstained: {:?}",
+                out.abstain_reason
+            );
+            assert_eq!(
+                out.diagnostics.kernel,
+                Some(CascadeKernel::FrozenStudentImh),
+                "seed={seed} unexpected kernel {:?}",
+                out.diagnostics.kernel
+            );
+            assert!(
+                out.diagnostics.total_evals < 25_000,
+                "seed={seed} total_evals={} too high",
+                out.diagnostics.total_evals
+            );
+            let mut min_ess = f64::INFINITY;
+            let mut max_rhat = 0.0_f64;
+            for j in 0..10 {
+                let series: Vec<Vec<f64>> = out
+                    .chains
+                    .iter()
+                    .map(|ch| ch.iter().map(|d| d[j]).collect())
+                    .collect();
+                let refs: Vec<&[f64]> = series.iter().map(Vec::as_slice).collect();
+                let (rhat_res, ess) = rank_split_rhat_and_bulk_ess(&refs);
+                min_ess = min_ess.min(ess);
+                max_rhat = max_rhat.max(rhat_res.value);
+            }
+            assert!(
+                min_ess > 1_500.0,
+                "seed={seed} thin={} min_ess={min_ess:.1} (expected > 1500)",
+                out.diagnostics.thin
+            );
+            assert!(
+                max_rhat < 1.03,
+                "seed={seed} thin={} max_rhat={max_rhat:.4}",
+                out.diagnostics.thin
+            );
+            // Verify all three mixture components match expected proportions [0.45, 0.35, 0.20].
+            let mut counts = [0_usize; 3];
+            let mut total = 0_usize;
+            for ch in &out.chains {
+                for x in ch {
+                    let best_k = (0..3)
+                        .min_by(|&a, &b| {
+                            let da: f64 = x
+                                .iter()
+                                .zip(&target.mus[a])
+                                .map(|(xi, mi)| (xi - mi).powi(2))
+                                .sum();
+                            let db: f64 = x
+                                .iter()
+                                .zip(&target.mus[b])
+                                .map(|(xi, mi)| (xi - mi).powi(2))
+                                .sum();
+                            da.total_cmp(&db)
+                        })
+                        .unwrap();
+                    counts[best_k] += 1;
+                    total += 1;
+                }
+            }
+            let expected = [0.45, 0.35, 0.20];
+            for k in 0..3 {
+                let frac = (counts[k] as f64) / (total as f64);
+                assert!(
+                    (frac - expected[k]).abs() < 0.05,
+                    "seed={seed} mode {k} frac={frac:.3} expected={}",
+                    expected[k]
+                );
+            }
+        }
     }
 }
