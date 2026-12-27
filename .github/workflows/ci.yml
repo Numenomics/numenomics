@@ -243,11 +243,16 @@ jobs:
       - name: Test numenomics-cascade integration tests (shard 1/2)
         run: |
           set -euo pipefail
-          mapfile -t targets < <(find crates/numenomics-cascade/tests -maxdepth 1 -name '*.rs' -printf '%f\n' | sed 's/\.rs$//' | sort)
-          args=()
-          for i in "${!targets[@]}"; do
+          mapfile -t standalone < <(
+            {
+              find crates/numenomics-cascade/tests -maxdepth 1 -name '*.rs' -printf '%f\n' | sed 's/\.rs$//'
+              find crates/numenomics-cascade/tests -mindepth 2 -maxdepth 2 -name 'main.rs' -printf '%h\n' | xargs -r -n1 basename
+            } | awk '$0 != "integration_a" && $0 != "integration_b"' | sort
+          )
+          args=(--test integration_a)
+          for i in "${!standalone[@]}"; do
             if [ $(( i % 2 )) -eq 0 ]; then
-              args+=(--test "${targets[$i]}")
+              args+=(--test "${standalone[$i]}")
             fi
           done
           cargo test --locked -p numenomics-cascade "${args[@]}"
@@ -276,11 +281,16 @@ jobs:
       - name: Test numenomics-cascade integration tests (shard 2/2)
         run: |
           set -euo pipefail
-          mapfile -t targets < <(find crates/numenomics-cascade/tests -maxdepth 1 -name '*.rs' -printf '%f\n' | sed 's/\.rs$//' | sort)
-          args=()
-          for i in "${!targets[@]}"; do
+          mapfile -t standalone < <(
+            {
+              find crates/numenomics-cascade/tests -maxdepth 1 -name '*.rs' -printf '%f\n' | sed 's/\.rs$//'
+              find crates/numenomics-cascade/tests -mindepth 2 -maxdepth 2 -name 'main.rs' -printf '%h\n' | xargs -r -n1 basename
+            } | awk '$0 != "integration_a" && $0 != "integration_b"' | sort
+          )
+          args=(--test integration_b)
+          for i in "${!standalone[@]}"; do
             if [ $(( i % 2 )) -eq 1 ]; then
-              args+=(--test "${targets[$i]}")
+              args+=(--test "${standalone[$i]}")
             fi
           done
           cargo test --locked -p numenomics-cascade "${args[@]}"

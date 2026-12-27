@@ -1,0 +1,14 @@
+//! Consolidated integration test suite (single binary to eliminate redundant
+//! LLVM codegen, linking, and target/ disk bloat across test targets).
+
+mod effects_loo_priorsense_regression;
+mod issue_216_prior_predictive;
+mod issue_217_regressions;
+mod model_comparison;
+mod numfit_contract;
+mod pass5_hygiene_end_to_end;
+mod posterior_sbc;
+mod prior_sbc;
+mod sampling_and_effects;
+mod sbc_certified_passes;
+mod v080_rc_blockers;
