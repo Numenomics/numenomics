@@ -469,10 +469,12 @@ impl Real for Interval {
         self.trig(true)
     }
     fn atan(&self) -> Self {
+        let hi_bound = core::f64::consts::FRAC_PI_2.next_up();
+        let lo_bound = (-core::f64::consts::FRAC_PI_2).next_down();
         self.monotone_inc(
             f64::atan,
-            |x| down(x, TRANSCENDENTAL_ULPS).max(-core::f64::consts::FRAC_PI_2),
-            |x| up(x, TRANSCENDENTAL_ULPS).min(core::f64::consts::FRAC_PI_2),
+            |x| down(x, TRANSCENDENTAL_ULPS).max(lo_bound),
+            |x| up(x, TRANSCENDENTAL_ULPS).min(hi_bound),
         )
     }
     fn ln_1p(&self) -> Self {
@@ -849,6 +851,39 @@ mod tests {
                 );
                 let v = -0.5 * ((xx - mm) / ll.exp()).powi(2) - ll - special::HALF_LN_2PI;
                 assert!(e.contains(v));
+            }
+        }
+    }
+
+    #[test]
+    fn atan_enclosure() {
+        // `FRAC_PI_2` in IEEE-754 f64 rounds down below exact pi/2, so outward rounding at
+        // extreme positive/negative inputs and [-inf, +inf] must strictly enclose +-FRAC_PI_2.
+        let huge_pos = Interval::new(1e20, 1e20).unwrap().atan();
+        assert!(
+            huge_pos.hi > core::f64::consts::FRAC_PI_2,
+            "huge_pos={huge_pos:?} must exceed FRAC_PI_2 to contain exact atan(1e20)"
+        );
+        assert!(huge_pos.contains(1e20_f64.atan()));
+
+        let huge_neg = Interval::new(-1e20, -1e20).unwrap().atan();
+        assert!(
+            huge_neg.lo < -core::f64::consts::FRAC_PI_2,
+            "huge_neg={huge_neg:?} must be strictly below -FRAC_PI_2"
+        );
+        assert!(huge_neg.contains((-1e20_f64).atan()));
+
+        let entire = Interval::ENTIRE.atan();
+        assert!(entire.lo < -core::f64::consts::FRAC_PI_2);
+        assert!(entire.hi > core::f64::consts::FRAC_PI_2);
+
+        let mut r = Rng(123);
+        for _ in 0..200 {
+            let iv = random_interval(&mut r, -50.0, 50.0);
+            let e = iv.atan();
+            for _ in 0..10 {
+                let x = r.range(iv.lo, iv.hi);
+                assert!(e.contains(x.atan()), "iv={iv:?} x={x} e={e:?}");
             }
         }
     }

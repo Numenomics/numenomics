@@ -789,11 +789,21 @@ impl<'a> Lowerer<'a> {
         extra: Option<DistModifier>,
         scope: &Scope,
     ) -> Result<Option<DistModifier>, LowerError> {
-        let mut lowered = Vec::with_capacity(modifiers.len() + usize::from(extra.is_some()));
+        let mut ordered: Vec<&DistModifierAst> = modifiers.iter().collect();
+        // Lower modifiers in canonical kind order (`Mi`, `Trunc`, `Cens`, `Weight`) so
+        // equivalent chains like `| cens | weight` and `| weight | cens` allocate identical
+        // `ExprId`s and produce identical `Model::content_hash()` digests.
+        ordered.sort_by_key(|m| match m {
+            DistModifierAst::Mi { .. } => 0u8,
+            DistModifierAst::Trunc { .. } => 1,
+            DistModifierAst::Cens { .. } => 2,
+            DistModifierAst::Weight(_) => 3,
+        });
+        let mut lowered = Vec::with_capacity(ordered.len() + usize::from(extra.is_some()));
         if let Some(m) = extra {
             lowered.push(m);
         }
-        for m in modifiers {
+        for m in ordered {
             lowered.push(self.lower_dist_modifier(m, scope)?);
         }
         Ok(DistModifier::from_vec(lowered))

@@ -282,6 +282,16 @@ impl<'a> Checker<'a> {
                         format!("parameter `{}` must have Param stage", var.name),
                     );
                 }
+                VarKind::Deterministic if var.ty.stage == Stage::Draw => {
+                    self.err(
+                        CheckErrorKind::StageViolation,
+                        var.span,
+                        format!(
+                            "deterministic variable `{}` cannot depend on Draw-stage expressions (`*_rng` is only valid inside `emit`)",
+                            var.name
+                        ),
+                    );
+                }
                 _ => {}
             }
             // Validate support dims and bound expressions

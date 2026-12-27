@@ -1039,8 +1039,12 @@ impl<'a> LowerCtx<'a> {
                 MapOp::Cos => elems[0].clone().apply(UnOp::Cos),
                 MapOp::Atan => elems[0].clone().apply(UnOp::Atan),
                 MapOp::CauchitInv => {
-                    Expr::c(0.5)
-                        + elems[0].clone().apply(UnOp::Atan) * Expr::c(std::f64::consts::FRAC_1_PI)
+                    let x = elems[0].clone();
+                    let neg_tail = (-x.clone().recip()).apply(UnOp::Atan)
+                        * Expr::c(std::f64::consts::FRAC_1_PI);
+                    let main_branch = Expr::c(0.5)
+                        + x.clone().apply(UnOp::Atan) * Expr::c(std::f64::consts::FRAC_1_PI);
+                    self.cond_or(BranchCmp::Lt, x, Expr::c(-1.0), neg_tail, main_branch)?
                 }
                 MapOp::TanHalfInv => Expr::c(2.0) * elems[0].clone().apply(UnOp::Atan),
                 MapOp::Square => elems[0].clone().square(),

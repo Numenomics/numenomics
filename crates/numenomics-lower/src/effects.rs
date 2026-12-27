@@ -20,7 +20,8 @@ use numenomics_model::{
 use numenomics_ref::math::{
     cauchit_inv, cloglog_inv, dirichlet_logp, erfcx_fn, lgamma, log_bessel_i0, log_diff_exp,
     log_mix, log_sum_exp, mv_normal_chol_logp, mv_normal_logp, mv_normal_prec_logp, phi_approx,
-    scalar_dist_logp, sigmoid, softplus, std_normal_lcdf, tan_half_inv,
+    scalar_dist_cens_logp, scalar_dist_logp, scalar_dist_trunc_logp, sigmoid, softplus,
+    std_normal_lcdf, tan_half_inv,
 };
 use numenomics_ref::ode::eval_ode_kernel;
 use numenomics_ref::tensor::{Scalar, Tensor, compute_strides, eval_contract, unflatten};
@@ -390,7 +391,13 @@ impl PointwiseLogLik {
                     env.plate_indices.insert(dim, coord);
                 }
 
-                let outcome = env.eval_dist_instance(*family, *value, args, factor.span);
+                let outcome = env.eval_dist_instance(
+                    *family,
+                    *value,
+                    args,
+                    factor.modifier.as_ref(),
+                    factor.span,
+                );
                 match outcome {
                     Outcome::Finite(v) => {
                         total += v;
@@ -809,8 +816,133 @@ impl<'a> EffectEnv<'a> {
         family: DistFamily,
         value_id: ExprId,
         arg_ids: &[ExprId],
+        modifier: Option<&DistModifier>,
         site: SourceSpan,
     ) -> Outcome {
+        if let Some(is_missing) = modifier.and_then(DistModifier::missing_indicator) {
+            let miss = match self
+                .eval_expr(is_missing)
+                .and_then(|t| t.to_scalar(site))
+                .and_then(|s| s.as_bool(site))
+            {
+                Ok(b) => b,
+                Err(o) => return o,
+            };
+            if miss {
+                return Outcome::Finite(0.0);
+            }
+        }
+
+        let weight = if let Some(w_id) = modifier.and_then(DistModifier::weight_expr) {
+            let w = match self
+                .eval_expr(w_id)
+                .and_then(|t| t.to_scalar(site))
+                .and_then(|s| s.as_f64(site))
+            {
+                Ok(v) => v,
+                Err(o) => return o,
+            };
+            if !w.is_finite() {
+                return Outcome::Fault {
+                    site,
+                    kind: FaultKind::NaN,
+                    message: "non-finite weight in distribution modifier".into(),
+                };
+            }
+            if w < 0.0 {
+                return Outcome::OutsideSupport;
+            }
+            Some(w)
+        } else {
+            None
+        };
+
+        let base = self.eval_dist_core(
+            family,
+            value_id,
+            arg_ids,
+            modifier.and_then(DistModifier::cens_bounds),
+            modifier.and_then(DistModifier::trunc_bounds),
+            site,
+        );
+
+        let Some(w) = weight else {
+            return base;
+        };
+        let w_is_zero = w.to_bits() == 0.0_f64.to_bits() || w.to_bits() == (-0.0_f64).to_bits();
+        match base {
+            Outcome::Finite(_)
+            | Outcome::Fault {
+                kind: FaultKind::Infinity,
+                ..
+            } if w_is_zero => Outcome::Finite(0.0),
+            Outcome::Finite(lp) => {
+                let weighted = w * lp;
+                if weighted.is_finite() {
+                    Outcome::Finite(weighted)
+                } else {
+                    Outcome::Fault {
+                        site,
+                        kind: if weighted.is_nan() {
+                            FaultKind::NaN
+                        } else {
+                            FaultKind::Infinity
+                        },
+                        message: "non-finite weighted log-density".into(),
+                    }
+                }
+            }
+            other => other,
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn eval_dist_core(
+        &mut self,
+        family: DistFamily,
+        value_id: ExprId,
+        arg_ids: &[ExprId],
+        cens: Option<&numenomics_model::Bounds>,
+        trunc: Option<&numenomics_model::Bounds>,
+        site: SourceSpan,
+    ) -> Outcome {
+        if let Some(bounds) = cens {
+            let mut f_args = Vec::with_capacity(arg_ids.len());
+            for &aid in arg_ids {
+                match self
+                    .eval_expr(aid)
+                    .and_then(|t| t.to_scalar(site))
+                    .and_then(|s| s.as_f64(site))
+                {
+                    Ok(v) => f_args.push(v),
+                    Err(o) => return o,
+                }
+            }
+            let lo = match bounds.lo {
+                Some(eid) => match self
+                    .eval_expr(eid)
+                    .and_then(|t| t.to_scalar(site))
+                    .and_then(|s| s.as_f64(site))
+                {
+                    Ok(v) => Some(v),
+                    Err(o) => return o,
+                },
+                None => None,
+            };
+            let hi = match bounds.hi {
+                Some(eid) => match self
+                    .eval_expr(eid)
+                    .and_then(|t| t.to_scalar(site))
+                    .and_then(|s| s.as_f64(site))
+                {
+                    Ok(v) => Some(v),
+                    Err(o) => return o,
+                },
+                None => None,
+            };
+            return scalar_dist_cens_logp(family, &f_args, lo, hi, site);
+        }
+
         let val_t = match self.eval_expr(value_id) {
             Ok(t) => t,
             Err(o) => return o,
@@ -920,7 +1052,33 @@ impl<'a> EffectEnv<'a> {
                         Err(o) => return o,
                     }
                 }
-                scalar_dist_logp(family, x, &f_args, site)
+                if let Some(bounds) = trunc {
+                    let lo = match bounds.lo {
+                        Some(eid) => match self
+                            .eval_expr(eid)
+                            .and_then(|t| t.to_scalar(site))
+                            .and_then(|s| s.as_f64(site))
+                        {
+                            Ok(v) => Some(v),
+                            Err(o) => return o,
+                        },
+                        None => None,
+                    };
+                    let hi = match bounds.hi {
+                        Some(eid) => match self
+                            .eval_expr(eid)
+                            .and_then(|t| t.to_scalar(site))
+                            .and_then(|s| s.as_f64(site))
+                        {
+                            Ok(v) => Some(v),
+                            Err(o) => return o,
+                        },
+                        None => None,
+                    };
+                    scalar_dist_trunc_logp(family, x, &f_args, lo, hi, site)
+                } else {
+                    scalar_dist_logp(family, x, &f_args, site)
+                }
             }
         }
     }
@@ -1267,7 +1425,28 @@ fn bind_data_var(
             }
             Ok(Tensor::from_i64(var.ty.dims.clone(), shape, raw))
         }
-        Dtype::Real | Dtype::Bool => {
+        Dtype::Bool => {
+            let bools: Vec<Scalar> = if let Some(raw) = data.ints.get(&var.name) {
+                raw.iter().map(|&v| Scalar::Bool(v != 0)).collect()
+            } else if let Some(raw) = data.reals.get(&var.name) {
+                raw.iter().map(|&v| Scalar::Bool(v != 0.0)).collect()
+            } else {
+                return Err(format!("missing boolean data `{}`", var.name));
+            };
+            if bools.len() != expected {
+                return Err(format!(
+                    "data `{}` expected {expected} elements, got {}",
+                    var.name,
+                    bools.len()
+                ));
+            }
+            Ok(Tensor {
+                dims: var.ty.dims.clone(),
+                shape,
+                data: bools,
+            })
+        }
+        Dtype::Real => {
             let raw = data
                 .reals
                 .get(&var.name)

@@ -233,7 +233,7 @@ fn unknown_functions_rejected_at_compile_time_and_check_model() {
         );
     }
 
-    // `<dist>_rng` is valid in `emit`, rejected in `observe` (StageViolation), and wrong arity is rejected.
+    // `<dist>_rng` is valid in `emit`, rejected on deterministic bindings and inside `observe`.
     let ok_emit = r"
 model ok_rng[Obs](y: real[Obs]) {
     mu ~ normal(0, 1)
@@ -244,6 +244,23 @@ model ok_rng[Obs](y: real[Obs]) {
 }
 ";
     compile_source(ok_emit, &reg, Some("ok_rng")).expect("normal_rng in emit must compile");
+
+    let bad_rng_in_det = r"
+model bad_rng_det[Obs](y: real[Obs]) {
+    mu ~ normal(0, 1)
+    z = normal_rng(mu, 1.0)
+    plate i in Obs {
+        observe y[i] ~ normal(mu, 1)
+    }
+    emit yrep = z
+}
+";
+    let err = compile_source(bad_rng_in_det, &reg, Some("bad_rng_det"))
+        .expect_err("normal_rng in deterministic binding must be rejected at compile time");
+    assert!(
+        err.to_string().contains("StageViolation") || err.to_string().contains("Draw"),
+        "expected StageViolation for deterministic *_rng binding, got: {err}"
+    );
 
     let bad_rng_in_obs = r"
 model bad_rng_obs[Obs](y: real[Obs]) {
@@ -257,8 +274,10 @@ model bad_rng_obs[Obs](y: real[Obs]) {
         compile_source(bad_rng_in_obs, &reg, Some("bad_rng_obs")).is_err(),
         "normal_rng inside observe must be rejected at compile time"
     );
+}
 
-    // Direct IR construction with an unknown kernel must ALSO be rejected by Pass 0 `check_model`.
+#[test]
+fn direct_ir_unknown_kernel_rejected_by_check_model() {
     let mut model = Model::new("direct_unknown_kernel", None, SourceSpan::SYNTHETIC);
     let mu = model.add_var(
         "mu",
@@ -341,7 +360,8 @@ fn chained_cens_and_weight_modifiers_roundtrip_parity_and_fd() {
         &[vec![-0.4], vec![0.2], vec![0.9]],
     );
 
-    // Reversed modifier order `| weight(...) | cens(...)` must yield identical log-density.
+    // Reversed modifier order `| weight(...) | cens(...)` must produce identical content_hash
+    // and identical log-density & gradient.
     let reversed = src.replace(
         "| cens(t_cens[j], _) | weight(w_cens[j])",
         "| weight(w_cens[j]) | cens(t_cens[j], _)",
@@ -349,6 +369,11 @@ fn chained_cens_and_weight_modifiers_roundtrip_parity_and_fd() {
     let reg = ModuleRegistry::new();
     let m1 = compile_source(src, &reg, Some("weighted_survival")).expect("m1");
     let m2 = compile_source(&reversed, &reg, Some("weighted_survival")).expect("m2");
+    assert_eq!(
+        m1.content_hash(),
+        m2.content_hash(),
+        "canonical modifier ordering must give identical content_hash"
+    );
     let p1 = ReducedPosterior::bind(
         compile_plan(&m1, CompileOptions::default()).expect("p1"),
         &bound,
@@ -547,5 +572,51 @@ fn direct_ir_conflicting_modifier_chain_is_rejected_by_check_model() {
             .any(|e| e.kind == CheckErrorKind::InvalidDist
                 && e.message.contains("cannot be combined")),
         "expected InvalidDist for trunc+cens, got: {errs:?}"
+    );
+}
+
+#[test]
+fn cauchit_inv_extreme_negative_tail_avoids_cancellation() {
+    let src = r"
+model cauchit_tail(y: real) {
+    eta ~ normal(0.0, 1.0)
+    observe y ~ bernoulli(cauchit_inv(eta))
+}
+";
+    let reg = ModuleRegistry::new();
+    let model = compile_source(src, &reg, Some("cauchit_tail")).expect("compile");
+    let bound = BoundData::new().with_reals("y", vec![1.0]);
+    let data = DataEnv::new().with_reals("y", vec![1.0]);
+    let plan = compile_plan(&model, CompileOptions::default()).expect("plan");
+    let post = ReducedPosterior::bind(plan, &bound).expect("bind");
+    let mut ev = post.evaluator();
+
+    for eta in [-1e12, -1e15, -1e17] {
+        let q = [eta];
+        let mut grad = [0.0];
+        let Outcome::Finite(compiled_lp) = ev.value_grad(&q, &mut grad) else {
+            panic!("cauchit_inv({eta}) cancelled or returned non-finite");
+        };
+        let Outcome::Finite(ref_lp) = ref_unconstrained_lp(&model, &post, &data, &q) else {
+            panic!("ref cauchit_inv({eta}) returned non-finite");
+        };
+        assert!(
+            (compiled_lp - ref_lp).abs() < 1e-10 * (1.0 + ref_lp.abs()),
+            "eta={eta}: compiled={compiled_lp:.12} ref={ref_lp:.12}"
+        );
+        assert!(
+            grad[0].is_finite(),
+            "eta={eta}: non-finite grad {}",
+            grad[0]
+        );
+    }
+
+    // Also verify smooth parity & FD gradient across the `x = -1` branch seam.
+    assert_parity_and_fd(
+        src,
+        "cauchit_tail",
+        &bound,
+        &data,
+        &[vec![-5.0], vec![-1.001], vec![-0.999], vec![0.5]],
     );
 }

@@ -3,10 +3,12 @@
 //! - `PriorPredictive` forward sampling for `pow(x, a)` and `atan(...)`
 //! - `PriorPredictive` / `SBC` handling of chained modifiers (`| trunc(...) | weight(...)`, `| cens(...) | weight(...)`)
 
-use numenomics_lower::{PriorPredictive, SbcConfig, run_sbc};
+use numenomics_lower::{PointwiseLogLik, PriorPredictive, SbcConfig, run_sbc};
+use numenomics_model::{FactorKind, FactorRole, Outcome};
 use numenomics_passes::BoundData;
-use numenomics_ref::DataEnv;
+use numenomics_ref::{DataEnv, ParamEnv, RefInterpreter};
 use numenomics_syntax::{ModuleRegistry, compile_source};
+use std::collections::BTreeMap;
 
 #[test]
 fn prior_predictive_samples_kumaraswamy_accurately() {
@@ -113,5 +115,119 @@ model trunc_weighted[N](y: real[N], w: real[N]) {
     assert!(
         err.contains("weight"),
         "expected weight refusal, got: {err}"
+    );
+}
+
+#[test]
+fn pointwise_log_lik_matches_ref_on_chained_modifiers() {
+    let reg = ModuleRegistry::new();
+
+    // 1. `| cens(...) | weight(...)`
+    let cens_src = r"
+model surv[NCens](t_cens: real[NCens], w_cens: real[NCens]) {
+    rate: positive ~ gamma(2.0, 1.0)
+    plate j in NCens {
+        observe t_cens[j] ~ exponential(rate) | cens(t_cens[j], _) | weight(w_cens[j])
+    }
+}
+";
+    let cens_model = compile_source(cens_src, &reg, Some("surv")).expect("compile surv");
+    let cens_data = DataEnv::new()
+        .with_dim("NCens", 3)
+        .with_reals("t_cens", vec![0.5, 1.2, 2.5])
+        .with_reals("w_cens", vec![1.0, 2.5, 0.0]);
+    let cens_params = ParamEnv {
+        reals: BTreeMap::from([("rate".into(), vec![1.4])]),
+        discrete: BTreeMap::new(),
+    };
+    let pw = PointwiseLogLik
+        .eval(&cens_model, &cens_data, &cens_params)
+        .expect("pointwise cens+weight");
+    let mut obs_only = cens_model.clone();
+    obs_only.factors.retain(|f| {
+        matches!(
+            f.kind,
+            FactorKind::Dist {
+                role: FactorRole::Observed,
+                ..
+            }
+        )
+    });
+    let Outcome::Finite(ref_total) =
+        RefInterpreter::new(&obs_only).eval_log_density(&cens_data, &cens_params)
+    else {
+        panic!("expected finite ref total for cens+weight");
+    };
+    assert_eq!(pw.log_lik.len(), 3);
+    // Exponential right-censored lccdf(t) = -rate * t, scaled by w.
+    for (idx, (&got, (&t, &w))) in pw
+        .log_lik
+        .iter()
+        .zip([0.5, 1.2, 2.5].iter().zip(&[1.0, 2.5, 0.0]))
+        .enumerate()
+    {
+        let want = w * (-1.4 * t);
+        assert!(
+            (got - want).abs() < 1e-12,
+            "cens+weight obs {idx}: got={got}, want={want}"
+        );
+    }
+    assert!(
+        (pw.total - ref_total).abs() < 1e-12,
+        "cens+weight total={}, ref={ref_total}",
+        pw.total
+    );
+}
+
+#[test]
+fn pointwise_log_lik_matches_ref_on_mi_trunc_weight() {
+    let reg = ModuleRegistry::new();
+    let mi_src = r"
+model mi_trunc_w[N](y: real[N], miss: bool[N], w: real[N]) {
+    mu ~ normal(0.0, 2.0)
+    sigma: positive ~ exponential(1.0)
+    plate i in N {
+        observe y[i] ~ normal(mu, sigma) | mi(miss[i]) | trunc(0.0, 5.0) | weight(w[i])
+    }
+}
+";
+    let mi_model = compile_source(mi_src, &reg, Some("mi_trunc_w")).expect("compile mi_trunc_w");
+    let mi_data = DataEnv::new()
+        .with_dim("N", 3)
+        .with_reals("y", vec![1.2, f64::NAN, 3.4])
+        .with_bools("miss", &[false, true, false])
+        .with_reals("w", vec![2.0, 1.5, 0.0]);
+    let mi_params = ParamEnv {
+        reals: BTreeMap::from([("mu".into(), vec![1.5]), ("sigma".into(), vec![0.8])]),
+        discrete: BTreeMap::new(),
+    };
+    let pw_mi = PointwiseLogLik
+        .eval(&mi_model, &mi_data, &mi_params)
+        .expect("pointwise mi+trunc+weight");
+    let mut mi_obs_only = mi_model.clone();
+    mi_obs_only.factors.retain(|f| {
+        matches!(
+            f.kind,
+            FactorKind::Dist {
+                role: FactorRole::Observed,
+                ..
+            }
+        )
+    });
+    let Outcome::Finite(ref_mi_total) =
+        RefInterpreter::new(&mi_obs_only).eval_log_density(&mi_data, &mi_params)
+    else {
+        panic!("expected finite ref total for mi+trunc+weight");
+    };
+    assert_eq!(pw_mi.log_lik.len(), 3);
+    assert_eq!(pw_mi.log_lik[1], 0.0, "missing entry must contribute 0.0");
+    assert_eq!(
+        pw_mi.log_lik[2], 0.0,
+        "zero-weight entry must contribute 0.0"
+    );
+    assert!(
+        (pw_mi.total - ref_mi_total).abs() < 1e-12,
+        "mi+trunc+weight total={}, ref={ref_mi_total}",
+        pw_mi.total
     );
 }

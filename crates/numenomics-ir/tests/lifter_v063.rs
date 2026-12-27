@@ -323,14 +323,35 @@ fn opaque_summand_is_isolated_and_siblings_keep_their_signs() {
 
 #[test]
 fn unliftable_user_function_under_minus_signs_is_one_leaf() {
-    // Slots: a, b, k. `weird` uses `atan`, which the lifter cannot lower.
+    // Slots: a, b, k. `weird` uses `asin`, which the lifter cannot lower.
     let mg = lift(mir!("split_userfn"), "{}");
     assert_eq!(mg.lift_level, LiftLevel::L1);
     assert_eq!(opaque_scopes(&mg), vec![vec![2]]);
     for [a, b] in [[0.0, 0.0], [1.3, -0.4], [-0.6, 2.1]] {
         // -(a^2 - (W - b^2)) - (-3 a b), without W.
         let want = -a * a - b * b + 3.0 * a * b;
-        assert_rel(white_lp(&mg, &[a, b, 9.0]), want, 1e-12, "signs");
+        assert_rel(white_lp(&mg, &[a, b, 0.5]), want, 1e-12, "signs");
+    }
+}
+
+#[test]
+fn stan_mir_atan_lifts_to_l2_with_exact_value_and_gradient() {
+    // Same model as `split_userfn`, but using `atan` which now lifts cleanly to `UnOp::Atan`.
+    let mir_atan = mir!("split_userfn").replace("(StanLib asin ", "(StanLib atan ");
+    let mg = lift(&mir_atan, "{}");
+    assert_eq!(mg.lift_level, LiftLevel::L2);
+    for [a, b, k] in [[0.0_f64, 0.0, 0.0], [1.3, -0.4, 2.5], [-0.6, 2.1, -3.0]] {
+        // -(a^2 - (atan(k) - b^2)) - (-3 a b) = -a^2 - b^2 + atan(k) + 3 a b.
+        let want = -a * a - b * b + k.atan() + 3.0 * a * b;
+        let mut grad = [0.0; 3];
+        let lp = mg
+            .graph
+            .eval_log_density_grad(&[a, b, k], &mut grad)
+            .unwrap();
+        assert_rel(lp, want, 1e-12, "atan l2 lp");
+        assert_rel(grad[0], -2.0 * a + 3.0 * b, 1e-12, "atan l2 da");
+        assert_rel(grad[1], -2.0 * b + 3.0 * a, 1e-12, "atan l2 db");
+        assert_rel(grad[2], 1.0 / (1.0 + k * k), 1e-12, "atan l2 dk");
     }
 }
 

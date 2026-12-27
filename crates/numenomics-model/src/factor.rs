@@ -588,6 +588,15 @@ impl DistModifier {
         for m in modifiers {
             push_flat(&mut flat, m);
         }
+        // Canonicalize distinct modifier order (`Mi`, `Trunc`, `Cens`, `Weight`) so
+        // equivalent chains like `| cens | weight` and `| weight | cens` hash identically.
+        flat.sort_by_key(|m| match m {
+            Self::Mi { .. } => 0u8,
+            Self::Trunc(_) => 1,
+            Self::Cens(_) => 2,
+            Self::Weight(_) => 3,
+            Self::Chain(_) => 4,
+        });
         match flat.len() {
             0 => None,
             1 => flat.pop(),
