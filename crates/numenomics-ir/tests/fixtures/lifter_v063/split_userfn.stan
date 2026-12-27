@@ -1,6 +1,6 @@
 functions {
   real weird(real x) {
-    return atan(x);
+    return asin(x);
   }
 }
 parameters {

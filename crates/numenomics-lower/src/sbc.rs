@@ -9,13 +9,16 @@
 //!   parameter rejection bounds during forward prior-predictive simulation.
 
 use crate::cascade::{SampleConfig, sample_posterior};
-use crate::effects::{Condition, PointwiseLogLik, PriorPredictive, draw_to_param_env, root_var_id};
+use crate::effects::{
+    Condition, PointwiseLogLik, PriorPredictive, any_reachable, draw_to_param_env, is_ref_to,
+    root_var_id,
+};
 use crate::replicate::ReplicatedModel;
 use crate::target::check_prior;
 use numenomics_core::rng::{PhaseDomain, Substream};
 use numenomics_model::{
-    Atom, DimId, DistModifier, Draw, Dtype, ExprId, ExprKind, FactorKind, FactorRole, Literal,
-    MapOp, Model, Size, Support, VarDecl, VarKind,
+    Atom, DimId, Draw, Dtype, ExprId, ExprKind, FactorKind, FactorRole, Literal, MapOp, Model,
+    PotentialRole, Size, Support, VarDecl, VarKind,
 };
 use numenomics_passes::{BoundData, CompileOptions, CompiledPlan, ReducedPosterior, compile_plan};
 use numenomics_ref::{DataEnv, ParamEnv};
@@ -912,7 +915,21 @@ fn build_conditioned_likelihood_model(model: &Model) -> Result<Model, String> {
             cond.interventions.insert(var.name.clone(), Vec::new());
         }
     }
-    cond.apply(model)
+    let mut cond_model = cond.apply(model)?;
+    // Posterior SBC already validated `check_simulable(model, SbcMode::Posterior)` and fixes
+    // every parameter as data; only observed `Dist` factors participate in forward-simulating
+    // `y_rep`, so any surviving prior `Potential` factors (e.g. raw prior penalties) can be
+    // dropped here.
+    cond_model.factors.retain(|f| {
+        matches!(
+            f.kind,
+            FactorKind::Dist {
+                role: FactorRole::Observed,
+                ..
+            }
+        )
+    });
+    Ok(cond_model)
 }
 
 fn build_cond_data_env(model: &Model, observed_ref: &DataEnv, params: &ParamEnv) -> DataEnv {
@@ -1153,6 +1170,13 @@ impl SimSeeds {
 ///
 /// Posterior SBC simulates only the outcomes, so there the rest of the model is free.
 fn check_simulable(model: &Model, mode: SbcMode) -> Result<(), String> {
+    let depends_on_data = |expr: ExprId| {
+        any_reachable(model, &[expr], |k| {
+            is_ref_to(k, |vid| {
+                model.var(vid).is_some_and(|v| v.kind == VarKind::Data)
+            })
+        })
+    };
     for factor in &model.factors {
         let role = match &factor.kind {
             FactorKind::Dist {
@@ -1169,16 +1193,38 @@ fn check_simulable(model: &Model, mode: SbcMode) -> Result<(), String> {
                 }
                 Some(*role)
             }
-            _ => None,
+            FactorKind::Potential {
+                role: PotentialRole::Prior { .. } | PotentialRole::FlatPrior { .. },
+                ..
+            } if mode == SbcMode::Posterior => continue,
+            FactorKind::Potential {
+                expr,
+                role: PotentialRole::Raw,
+                ..
+            } if mode == SbcMode::Posterior && !depends_on_data(*expr) => continue,
+            FactorKind::Potential { .. }
+            | FactorKind::LogQuad { .. }
+            | FactorKind::Table { .. } => None,
         };
-        if mode == SbcMode::Posterior && role != Some(FactorRole::Observed) {
+        if mode == SbcMode::Posterior && role == Some(FactorRole::Latent) {
             continue;
         }
-        let what = match &factor.modifier {
-            _ if role.is_none() => "a `potential` has no known distribution",
-            Some(DistModifier::Weight(_)) => "a `weight` changes the density but not the data",
-            Some(DistModifier::Cens(_)) => "censored outcomes are not simulated",
-            _ => continue,
+        let what = if role.is_none() {
+            "a `potential` has no known distribution"
+        } else if factor
+            .modifier
+            .as_ref()
+            .is_some_and(|m| m.weight_expr().is_some())
+        {
+            "a `weight` changes the density but not the data"
+        } else if factor
+            .modifier
+            .as_ref()
+            .is_some_and(|m| m.cens_bounds().is_some())
+        {
+            "censored outcomes are not simulated"
+        } else {
+            continue;
         };
         return Err(format!("SBC cannot simulate from this model: {what}"));
     }

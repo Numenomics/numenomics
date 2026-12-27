@@ -9,12 +9,13 @@
 
 use crate::audit::{AUDIT_TOL, interior_point, max_discrepancy, with_charts};
 use crate::{
-    compile_file, count_state_coords, fmt_json_string, load_json_data, replay_all_certificates,
-    short_hex,
+    compile_file, count_reduced_coords, count_state_coords, fmt_json_string, load_json_data,
+    replay_all_certificates, short_hex,
 };
 use numenomics_model::{Model, Outcome, Posterior, Support};
 use numenomics_passes::{
-    BoundData, CompileOptions, CompiledPlan, ReducedPosterior, compile_plan, non_center_one,
+    BoundData, CompileOptions, CompiledPlan, ReducedPosterior, compile_plan,
+    non_center_one_with_reserved,
 };
 use serde_json::{Value, json};
 use std::fmt::Write as _;
@@ -147,11 +148,7 @@ fn run_bench(args: &BenchArgs) -> Result<BenchReceipt, String> {
     let (replayed, _, _) = replay_all_certificates(&opt_plan)?;
     let certificates_verified = replayed.len();
 
-    let after_dim = count_state_coords(
-        &opt_plan.post_constrained.state_vars,
-        &opt_plan.model,
-        &bound.dim_sizes,
-    );
+    let after_dim = count_reduced_coords(&opt_plan, &bound.dim_sizes);
     let model_hash = opt_plan.model_hash.to_hex();
     let same_density = baseline == Baseline::NonCentered
         && opt_plan.eliminations.is_empty()
@@ -235,8 +232,15 @@ fn measure_baseline(
 /// `plan` with every Pass 5 rewrite that applies and no Pass 3 or 4 rewrite.
 fn non_centered(plan: &CompiledPlan) -> Result<CompiledPlan, String> {
     let mut out = plan.clone();
+    let reserved: Vec<&str> = plan
+        .model
+        .vars
+        .iter()
+        .map(|v| v.name.as_str())
+        .chain(plan.model.emits.iter().map(|e| e.name.as_str()))
+        .collect();
     let mut done = Vec::new();
-    while let Some(nc) = non_center_one(&out.post_constrained, &done)
+    while let Some(nc) = non_center_one_with_reserved(&out.post_constrained, &done, &reserved)
         .map_err(|err| format!("baseline non-centering failed: {err}"))?
     {
         done.push(nc.non_centered_var);

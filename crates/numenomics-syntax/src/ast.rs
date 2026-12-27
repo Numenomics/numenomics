@@ -282,19 +282,19 @@ pub enum Stmt {
         ty: Option<TypeExpr>,
         /// Prior distribution.
         dist: DistCall,
-        /// Optional sampling modifier (`| trunc(...)`, `| cens(...)`, `| mi(...)`).
-        modifier: Option<DistModifierAst>,
+        /// Optional chained sampling modifiers (`| trunc(...)`, `| cens(...)`, `| mi(...)`, `| weight(...)`).
+        modifiers: Vec<DistModifierAst>,
         /// Source span.
         span: SourceSpan,
     },
-    /// Observed likelihood statement: `observe y[i] ~ normal(mu, sigma) [| trunc/cens/mi]`.
+    /// Observed likelihood statement: `observe y[i] ~ normal(mu, sigma) [| trunc/cens/mi/weight]`.
     Observe {
         /// Observed expression.
         value: Expr,
         /// Likelihood distribution.
         dist: DistCall,
-        /// Optional observation modifier (`| trunc(...)`, `| cens(...)`, `| mi(...)`).
-        modifier: Option<DistModifierAst>,
+        /// Optional chained observation modifiers (`| trunc(...)`, `| cens(...)`, `| mi(...)`, `| weight(...)`).
+        modifiers: Vec<DistModifierAst>,
         /// Source span.
         span: SourceSpan,
     },

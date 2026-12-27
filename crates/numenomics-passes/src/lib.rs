@@ -20,7 +20,7 @@ pub use fp_stabilize::{FpStabilizeRewrite, stabilize_fp_expressions};
 pub use hmm_marginal::{HmmMarginalElimination, eliminate_hmm_marginal};
 pub use logquad::{BlockDiagElimination, derive_bijectors, eliminate_block_diag_logquad};
 pub use logquad_mv::{BlockDiagMvElimination, eliminate_block_diag_mv};
-pub use non_center::{NonCenterRewrite, non_center_one};
+pub use non_center::{NonCenterRewrite, non_center_one, non_center_one_with_reserved};
 pub use numenomics_cert::{
     CertError, CertWitness, FpRewriteRule, FpRewriteSite, FpStabilizeWitness, HmmMarginalWitness,
     LogQuadBlockDiagMvWitness, LogQuadBlockDiagWitness, NonCenterWitness, ObsIndexSpec,
@@ -34,5 +34,6 @@ pub use plan::{
     compile_black_box, compile_plan,
 };
 pub use runtime::{
-    BoundData, ReducedEvaluator, ReducedPosterior, ReducedScratch, reconstruction_seed,
+    BoundData, PASS5_AUX_FACT_PREFIX, ReducedEvaluator, ReducedPosterior, ReducedScratch,
+    pass5_auxiliary_names, reconstruction_seed,
 };

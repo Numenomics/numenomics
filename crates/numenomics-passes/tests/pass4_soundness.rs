@@ -460,6 +460,7 @@ fn unhandled_factors_and_modifiers_are_refused() {
         .push(extra(FactorKind::Potential {
             expr,
             scope: Vec::new(),
+            role: numenomics_model::PotentialRole::Raw,
         }));
     let pot_post = ReducedPosterior::bind(with_potential, &data).expect("potential binds");
     let q = [1.25_f64, 0.2, -0.3];
@@ -807,6 +808,7 @@ fn certificate_replay_rejects_tampered_marginal_potential() {
     marg.kind = FactorKind::Potential {
         expr: zero_expr,
         scope: Vec::new(),
+        role: numenomics_model::PotentialRole::Raw,
     };
     let resealed = RewriteCertificate::seal(
         &elim.certificate.rule_id,

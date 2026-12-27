@@ -140,7 +140,7 @@ fn mcp_lifecycle_and_eager_tools_list() {
 fn mcp_tool_search_and_deferred_dispatch() {
     let (search, is_err) = call_tool(20, "num_tool_search", &json!({ "query": "" }));
     assert!(!is_err, "num_tool_search: {search}");
-    assert_eq!(search["totalLazy"], 11);
+    assert_eq!(search["totalLazy"], 12);
     let matches = search["matches"].as_array().expect("matches array");
     let found: Vec<&str> = matches
         .iter()
@@ -152,6 +152,7 @@ fn mcp_tool_search_and_deferred_dispatch() {
         "num_prior_predictive",
         "num_predict",
         "num_loo",
+        "num_loo_compare",
         "num_priorsense",
         "num_sbc",
         "num_audit",
@@ -363,6 +364,20 @@ fn mcp_async_sample_idempotency_and_fit_path() {
             .is_finite()
     );
     assert!(loo["n_k_bad"].is_u64());
+    assert_eq!(
+        loo["pointwise_elpd"]
+            .as_array()
+            .expect("pointwise_elpd")
+            .len(),
+        12
+    );
+    assert_eq!(
+        loo["pointwise_pareto_k"]
+            .as_array()
+            .expect("pointwise_pareto_k")
+            .len(),
+        12
+    );
     assert!(loo["next"].is_string(), "num_loo missing next hint: {loo}");
 
     let (ps, is_err) = call_tool(

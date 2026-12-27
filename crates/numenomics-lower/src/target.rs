@@ -55,7 +55,7 @@ impl Target {
                     .ok_or_else(|| format!("unknown target var {vid:?}"))?
                     .ty
                     .dims;
-                let shape = var_shape(dims, &env.dim_sizes);
+                let shape = var_shape(dims, env.dim_sizes());
                 let strides = compute_strides(&shape);
                 let event = dims.iter().zip(shape).zip(strides);
                 Ok(Self {
@@ -247,12 +247,12 @@ pub(crate) fn element_bounds(
     var: &VarDecl,
     flat: usize,
 ) -> Result<(f64, f64), Outcome> {
-    let shape = var_shape(&var.ty.dims, &env.dim_sizes);
+    let shape = var_shape(&var.ty.dims, env.dim_sizes());
     let coords = unflatten(flat, &compute_strides(&shape), &shape);
-    let outer = std::mem::take(&mut env.plate_indices);
+    let outer = std::mem::take(env.plate_indices_mut());
     for (&dim, coord) in var.ty.dims.iter().zip(coords) {
         // Plates come before the axes of the type itself.
-        env.plate_indices.entry(dim).or_insert(coord);
+        env.plate_indices_mut().entry(dim).or_insert(coord);
     }
     let mut bound = |expr: ExprId| {
         let value = env.eval_expr(expr)?.to_scalar(var.span)?;
@@ -272,7 +272,7 @@ pub(crate) fn element_bounds(
         Support::Interval(lo, hi) => bound(lo).and_then(|lo| Ok((lo, bound(hi)?))),
         _ => Ok((f64::NEG_INFINITY, f64::INFINITY)),
     };
-    env.plate_indices = outer;
+    *env.plate_indices_mut() = outer;
     bounds
 }
 
@@ -302,7 +302,7 @@ pub(crate) fn check_support(
     }
     let bounds = var.ty.support.bound_exprs();
     if !bounds.is_empty() {
-        let per_element = any_reachable(env.model, &bounds, |k| {
+        let per_element = any_reachable(env.model(), &bounds, |k| {
             matches!(
                 k,
                 ExprKind::Atom {
@@ -332,7 +332,7 @@ pub(crate) fn check_support(
         Support::Finite(d) => (d, 0),
         _ => return Ok(()),
     };
-    let k = env.dim_sizes[&dim];
+    let k = env.dim_sizes()[&dim];
     let mut events = values.chunks(k.pow(axes));
     if events.all(|event| is_inside(&var.ty.support, k, event)) {
         Ok(())
@@ -371,5 +371,5 @@ fn is_inside(support: &Support, k: usize, x: &[f64]) -> bool {
 
 /// Number of elements of `var`.
 pub(crate) fn var_len(env: &EffectEnv<'_>, var: &VarDecl) -> usize {
-    shape_len(&var_shape(&var.ty.dims, &env.dim_sizes))
+    shape_len(&var_shape(&var.ty.dims, env.dim_sizes()))
 }

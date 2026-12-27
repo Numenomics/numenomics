@@ -558,57 +558,63 @@ impl Parser {
         let value = self.parse_expr()?;
         self.expect(&TokenKind::Tilde, "`~`")?;
         let dist = self.parse_dist_call()?;
-        let (modifier, mod_end) = self.parse_opt_dist_modifier()?;
+        let (modifiers, mod_end) = self.parse_dist_modifiers()?;
         let span = kw.span.merge(mod_end.unwrap_or(dist.span));
         Ok(Stmt::Observe {
             value,
             dist,
-            modifier,
+            modifiers,
             span,
         })
     }
 
-    fn parse_opt_dist_modifier(
+    fn parse_dist_modifiers(
         &mut self,
-    ) -> Result<(Option<DistModifierAst>, Option<SourceSpan>), ParseError> {
-        if self.eat(&TokenKind::Pipe).is_none() {
-            return Ok((None, None));
+    ) -> Result<(Vec<DistModifierAst>, Option<SourceSpan>), ParseError> {
+        let mut modifiers = Vec::new();
+        let mut last_end = None;
+        while self.eat(&TokenKind::Pipe).is_some() {
+            let (name, name_span) =
+                self.expect_ident("distribution modifier (`trunc`, `cens`, `mi`, or `weight`)")?;
+            self.expect(&TokenKind::LParen, "`(`")?;
+            let (modifier, close_span) = match name.as_str() {
+                "trunc" => {
+                    let lo = self.parse_opt_bound()?;
+                    self.expect(&TokenKind::Comma, "`,`")?;
+                    let hi = self.parse_opt_bound()?;
+                    let close = self.expect(&TokenKind::RParen, "`)`")?;
+                    (DistModifierAst::Trunc { lo, hi }, close.span)
+                }
+                "cens" => {
+                    let lo = self.parse_opt_bound()?;
+                    self.expect(&TokenKind::Comma, "`,`")?;
+                    let hi = self.parse_opt_bound()?;
+                    let close = self.expect(&TokenKind::RParen, "`)`")?;
+                    (DistModifierAst::Cens { lo, hi }, close.span)
+                }
+                "mi" => {
+                    let is_missing = Box::new(self.parse_expr()?);
+                    let close = self.expect(&TokenKind::RParen, "`)`")?;
+                    (DistModifierAst::Mi { is_missing }, close.span)
+                }
+                "weight" => {
+                    let w = Box::new(self.parse_expr()?);
+                    let close = self.expect(&TokenKind::RParen, "`)`")?;
+                    (DistModifierAst::Weight(w), close.span)
+                }
+                other => {
+                    return Err(ParseError::Syntax {
+                        span: name_span,
+                        message: format!(
+                            "unknown distribution modifier `{other}`; expected `trunc`, `cens`, `mi`, or `weight`"
+                        ),
+                    });
+                }
+            };
+            modifiers.push(modifier);
+            last_end = Some(close_span);
         }
-        let (name, name_span) =
-            self.expect_ident("distribution modifier (`trunc`, `cens`, `mi`, or `weight`)")?;
-        self.expect(&TokenKind::LParen, "`(`")?;
-        match name.as_str() {
-            "trunc" => {
-                let lo = self.parse_opt_bound()?;
-                self.expect(&TokenKind::Comma, "`,`")?;
-                let hi = self.parse_opt_bound()?;
-                let close = self.expect(&TokenKind::RParen, "`)`")?;
-                Ok((Some(DistModifierAst::Trunc { lo, hi }), Some(close.span)))
-            }
-            "cens" => {
-                let lo = self.parse_opt_bound()?;
-                self.expect(&TokenKind::Comma, "`,`")?;
-                let hi = self.parse_opt_bound()?;
-                let close = self.expect(&TokenKind::RParen, "`)`")?;
-                Ok((Some(DistModifierAst::Cens { lo, hi }), Some(close.span)))
-            }
-            "mi" => {
-                let is_missing = Box::new(self.parse_expr()?);
-                let close = self.expect(&TokenKind::RParen, "`)`")?;
-                Ok((Some(DistModifierAst::Mi { is_missing }), Some(close.span)))
-            }
-            "weight" => {
-                let w = Box::new(self.parse_expr()?);
-                let close = self.expect(&TokenKind::RParen, "`)`")?;
-                Ok((Some(DistModifierAst::Weight(w)), Some(close.span)))
-            }
-            other => Err(ParseError::Syntax {
-                span: name_span,
-                message: format!(
-                    "unknown distribution modifier `{other}`; expected `trunc`, `cens`, `mi`, or `weight`"
-                ),
-            }),
-        }
+        Ok((modifiers, last_end))
     }
 
     fn parse_opt_bound(&mut self) -> Result<Option<Box<Expr>>, ParseError> {
@@ -678,7 +684,7 @@ impl Parser {
 
         if self.eat(&TokenKind::Tilde).is_some() {
             let dist = self.parse_dist_call()?;
-            let (modifier, mod_end) = self.parse_opt_dist_modifier()?;
+            let (modifiers, mod_end) = self.parse_dist_modifiers()?;
             let span = start.merge(mod_end.unwrap_or(dist.span));
             Ok(Stmt::Sample {
                 target: LValue {
@@ -688,7 +694,7 @@ impl Parser {
                 },
                 ty,
                 dist,
-                modifier,
+                modifiers,
                 span,
             })
         } else if self.eat(&TokenKind::Eq).is_some() {
