@@ -45,11 +45,12 @@
 use crate::any_reachable;
 use numenomics_cert::{AssumedEntry, ProvenRewriteEntry, UnverifiedEntry, VerificationReceipt};
 use numenomics_model::{
-    Atom, DimId, EmitDecl, Evidence, ExprId, ExprKind, FactorKind, Literal, Model, Outcome,
-    Posterior as _, Size, Stage, Support, Ty, VarDecl, VarId, VarKind,
+    Atom, BijectorKind, DimId, EmitDecl, Evidence, ExprId, ExprKind, FactorKind, Literal, Model,
+    Outcome, Posterior as _, Size, Stage, Support, Ty, VarDecl, VarId, VarKind,
 };
 use numenomics_passes::{
     BoundData, CompiledPlan, CoordinateSpace, HmmMarginalElimination, ReducedPosterior,
+    derive_bijectors,
 };
 use numenomics_ref::math::{cholesky_lower, log_sum_exp};
 use numenomics_ref::{DataEnv, ParamEnv, RefInterpreter};
@@ -63,6 +64,16 @@ pub const AUDIT_TOL: f64 = 1e-10;
 /// trigger false failures from f64 summation rounding while genuine density bugs still fail.
 pub const AUDIT_REL_TOL: f64 = 1e-11;
 
+/// Base absolute central finite-difference gradient tolerance used by [`audit_plan`].
+pub const GRAD_AUDIT_TOL: f64 = 1e-5;
+
+/// Relative central finite-difference gradient tolerance used by [`audit_plan`].
+pub const GRAD_AUDIT_REL_TOL: f64 = 1e-4;
+
+/// Maximum number of unconstrained coordinates spot-checked via central finite differences
+/// during [`audit_plan`] so high-dimensional models stay fast.
+const MAX_GRAD_CHECK_COORDS: usize = 16;
+
 const N_THETA_PROBES: usize = 3;
 
 /// Offsets, in conditional standard deviations, at which removed latents are probed.
@@ -74,10 +85,18 @@ struct DifferentialOutcome {
     tolerance: f64,
     n_points: usize,
     passed: bool,
+    grad_max_diff: f64,
+    grad_tolerance: f64,
+    grad_coords_checked: usize,
+    grad_passed: bool,
 }
 
 fn point_tolerance(ref_lp: f64, cand_lp: f64) -> f64 {
     AUDIT_TOL + AUDIT_REL_TOL * ref_lp.abs().max(cand_lp.abs())
+}
+
+fn grad_tolerance(analytic: f64, fd: f64, log_p: f64) -> f64 {
+    GRAD_AUDIT_TOL + GRAD_AUDIT_REL_TOL * analytic.abs().max(fd.abs()) + 1e-9 * log_p.abs()
 }
 
 /// Metadata for a single rewrite certificate replayed against `numenomics-cert`.
@@ -110,12 +129,22 @@ pub struct AuditReport {
     pub model: String,
     /// Canonical SHA-256 hex digest of the compiled `Model` IR.
     pub model_hash: String,
-    /// `true` iff `max_diff < tolerance` and every emitted certificate replayed cleanly.
+    /// `true` iff both the value Bayes-factorization check and the FD gradient spot-check
+    /// passed and every emitted certificate replayed cleanly.
     pub passed: bool,
     /// Largest observed Bayes-factorization discrepancy across all probes and latent shifts.
     pub max_diff: f64,
-    /// Effective acceptance threshold (`AUDIT_TOL + AUDIT_REL_TOL * max |log p|`).
+    /// Effective value acceptance threshold (`AUDIT_TOL + AUDIT_REL_TOL * max |log p|`).
     pub tolerance: f64,
+    /// `true` iff every checked unconstrained coordinate matched its central finite-difference
+    /// gradient within [`Self::grad_tolerance`].
+    pub grad_passed: bool,
+    /// Largest observed analytic-vs-FD gradient discrepancy across checked coordinates.
+    pub grad_max_diff: f64,
+    /// Effective gradient acceptance threshold across checked coordinates.
+    pub grad_tolerance: f64,
+    /// Number of unconstrained coordinates checked via central finite differences.
+    pub grad_coords_checked: usize,
     /// Number of verified rewrite certificates across Passes 1, 3, 4 (1D & MV), and 5.
     pub certificates_verified: usize,
     /// Detailed metadata for each verified certificate in execution order.
@@ -191,27 +220,36 @@ pub fn audit_plan(plan: &CompiledPlan, bound: &BoundData) -> Result<AuditReport,
 
     let posterior = ReducedPosterior::bind(plan.clone(), bound)?;
     let diff = differential_audit(&posterior, bound)?;
-    let passed = diff.passed;
+    let passed = diff.passed && diff.grad_passed;
 
     let mut unverified = Vec::new();
     if !plan.bijectors.is_empty() {
         let bijector_reason = if passed {
             format!(
-                "{} unconstrained bijector transform(s) differentially checked against RefInterpreter \
-                 (passed: max_diff={:.3e} < tol={:.3e} across {} probes)",
+                "{} unconstrained bijector transform(s) differentially checked (value+grad) \
+                 against RefInterpreter and central FD (passed: max_diff={:.3e} < tol={:.3e} \
+                 across {} probes; grad_max_diff={:.3e} < grad_tol={:.3e} across {} coords)",
                 plan.bijectors.len(),
                 diff.max_diff,
                 diff.tolerance,
                 diff.n_points,
+                diff.grad_max_diff,
+                diff.grad_tolerance,
+                diff.grad_coords_checked,
             )
         } else {
             format!(
-                "{} unconstrained bijector transform(s) FAILED differential check against RefInterpreter \
-                 (max_diff={:.3e} >= tol={:.3e} across {} probes)",
+                "{} unconstrained bijector transform(s) FAILED differential check (value+grad) \
+                 (value_passed={}, max_diff={:.3e}, tol={:.3e}; grad_passed={}, \
+                 grad_max_diff={:.3e}, grad_tol={:.3e} across {} coords)",
                 plan.bijectors.len(),
+                diff.passed,
                 diff.max_diff,
                 diff.tolerance,
-                diff.n_points,
+                diff.grad_passed,
+                diff.grad_max_diff,
+                diff.grad_tolerance,
+                diff.grad_coords_checked,
             )
         };
         unverified.push(UnverifiedEntry {
@@ -220,14 +258,25 @@ pub fn audit_plan(plan: &CompiledPlan, bound: &BoundData) -> Result<AuditReport,
             reason: bijector_reason,
         });
     }
-    if !passed {
+    if !diff.passed {
         unverified.push(UnverifiedEntry {
             pass: 0,
             rule: "audit.differential".to_owned(),
             reason: format!(
-                "differential Bayes-factorization audit FAILED against RefInterpreter \
+                "differential Bayes-factorization value audit FAILED against RefInterpreter \
                  (max_diff={:.3e} >= tol={:.3e} across {} probes)",
                 diff.max_diff, diff.tolerance, diff.n_points,
+            ),
+        });
+    }
+    if !diff.grad_passed {
+        unverified.push(UnverifiedEntry {
+            pass: 0,
+            rule: "audit.gradient_fd".to_owned(),
+            reason: format!(
+                "finite-difference gradient spot-check FAILED (grad_max_diff={:.3e} >= \
+                 grad_tol={:.3e} across {} coords)",
+                diff.grad_max_diff, diff.grad_tolerance, diff.grad_coords_checked,
             ),
         });
     }
@@ -248,6 +297,10 @@ pub fn audit_plan(plan: &CompiledPlan, bound: &BoundData) -> Result<AuditReport,
         passed,
         max_diff: diff.max_diff,
         tolerance: diff.tolerance,
+        grad_passed: diff.grad_passed,
+        grad_max_diff: diff.grad_max_diff,
+        grad_tolerance: diff.grad_tolerance,
+        grad_coords_checked: diff.grad_coords_checked,
         certificates_verified,
         certificates,
         receipt,
@@ -260,13 +313,193 @@ pub fn audit_plan(plan: &CompiledPlan, bound: &BoundData) -> Result<AuditReport,
 /// Returns an error if a probe cannot be built for some support, or if either evaluator
 /// faults or leaves the support at a probe.
 pub fn max_discrepancy(posterior: &ReducedPosterior, bound: &BoundData) -> Result<f64, String> {
-    Ok(differential_audit(posterior, bound)?.max_diff)
+    Ok(differential_audit_values(posterior, bound)?.max_diff)
 }
 
-fn differential_audit(
+/// Sampling coordinates of audit probe `0`, a point inside the support of every parameter.
+///
+/// # Errors
+/// Returns an error if a state variable has a support without a probe.
+pub fn interior_point(posterior: &ReducedPosterior, bound: &BoundData) -> Result<Vec<f64>, String> {
+    ThetaProbe::build(posterior.plan(), bound, 0)?.sampling_coords(posterior)
+}
+
+/// Returns `plan` with Pass 6 charts applied to its constrained density, so vector parameters
+/// can be bound at `optimize < 6`. Charts change coordinates only, not the density under audit.
+#[must_use]
+pub fn with_charts(plan: &CompiledPlan) -> CompiledPlan {
+    let bijectors = derive_bijectors(&plan.post_constrained);
+    CompiledPlan {
+        unconstrained: plan
+            .post_constrained
+            .clone()
+            .into_unconstrained(bijectors.clone()),
+        bijectors,
+        optimize: 6,
+        coordinates: CoordinateSpace::Unconstrained,
+        ..plan.clone()
+    }
+}
+
+/// Resolves a dimension length from static declarations or `dim_sizes`, returning `None`
+/// when a dynamic dimension is not present in `dim_sizes`.
+#[must_use]
+pub fn try_resolve_dim_len(
+    model: &Model,
+    dim_id: DimId,
+    dim_sizes: &BTreeMap<String, usize>,
+) -> Option<usize> {
+    let d = model.dim(dim_id)?;
+    match &d.size {
+        Size::Static(n) => Some(*n),
+        Size::Dynamic(name) => dim_sizes
+            .get(name)
+            .or_else(|| dim_sizes.get(&d.name))
+            .copied(),
+    }
+}
+
+/// Counts total scalar coordinates across `vars` when every referenced dimension is known.
+#[must_use]
+pub fn try_count_state_coords(
+    vars: &[VarDecl],
+    model: &Model,
+    dim_sizes: &BTreeMap<String, usize>,
+) -> Option<usize> {
+    let mut total = 0usize;
+    for v in vars {
+        let mut prod = 1usize;
+        for &did in &v.ty.dims {
+            prod = prod.checked_mul(try_resolve_dim_len(model, did, dim_sizes)?)?;
+        }
+        total = total.checked_add(prod)?;
+    }
+    Some(total)
+}
+
+/// Counts total scalar coordinates across `vars`, defaulting unknown dynamic dimensions to `1`.
+#[must_use]
+pub fn count_state_coords(
+    vars: &[VarDecl],
+    model: &Model,
+    dim_sizes: &BTreeMap<String, usize>,
+) -> usize {
+    let mut total = 0usize;
+    for v in vars {
+        let mut prod = 1usize;
+        for &did in &v.ty.dims {
+            prod *= try_resolve_dim_len(model, did, dim_sizes).unwrap_or(1);
+        }
+        total += prod;
+    }
+    total
+}
+
+/// Counts the exact unconstrained sampling dimension of `plan` (accounting for `Simplex`,
+/// `ZeroSum`, `CholCorr`, and `SpdChol` bijectors) when every dynamic dimension is bound.
+#[must_use]
+pub fn try_count_reduced_coords(
+    plan: &CompiledPlan,
+    dim_sizes: &BTreeMap<String, usize>,
+) -> Option<usize> {
+    if plan.coordinates != CoordinateSpace::Unconstrained {
+        return try_count_state_coords(&plan.post_constrained.state_vars, &plan.model, dim_sizes);
+    }
+    let mut total = 0usize;
+    for v in &plan.post_constrained.state_vars {
+        let mut c_len = 1usize;
+        for &did in &v.ty.dims {
+            c_len = c_len.checked_mul(try_resolve_dim_len(&plan.model, did, dim_sizes)?)?;
+        }
+        let bij = plan
+            .bijectors
+            .iter()
+            .find(|b| b.var == v.id)
+            .map(|b| &b.bijector);
+        let u_len = match bij {
+            Some(BijectorKind::Simplex { dim } | BijectorKind::ZeroSum { dim }) => {
+                let k = try_resolve_dim_len(&plan.model, *dim, dim_sizes)?;
+                if k > 0 && c_len.is_multiple_of(k) {
+                    (c_len / k) * k.saturating_sub(1)
+                } else {
+                    c_len
+                }
+            }
+            Some(BijectorKind::CholCorr { dim }) => {
+                let k = try_resolve_dim_len(&plan.model, *dim, dim_sizes)?;
+                if k > 0 && c_len.is_multiple_of(k * k) {
+                    (c_len / (k * k)) * (k * k.saturating_sub(1) / 2)
+                } else {
+                    c_len
+                }
+            }
+            Some(BijectorKind::SpdChol { dim }) => {
+                let k = try_resolve_dim_len(&plan.model, *dim, dim_sizes)?;
+                if k > 0 && c_len.is_multiple_of(k * k) {
+                    (c_len / (k * k)) * (k * (k + 1) / 2)
+                } else {
+                    c_len
+                }
+            }
+            _ => c_len,
+        };
+        total = total.checked_add(u_len)?;
+    }
+    Some(total)
+}
+
+/// Counts the unconstrained sampling dimension of `plan`, falling back to constrained coords
+/// with default length `1` if any dynamic dimension is unbound.
+#[must_use]
+pub fn count_reduced_coords(plan: &CompiledPlan, dim_sizes: &BTreeMap<String, usize>) -> usize {
+    try_count_reduced_coords(plan, dim_sizes).unwrap_or_else(|| {
+        count_state_coords(&plan.post_constrained.state_vars, &plan.model, dim_sizes)
+    })
+}
+
+/// Replaces the first line of `plan.explain(...)` with concrete or symbolic sampling dimension
+/// counts consistent with `orig_dim` and `reduced_dim`.
+#[must_use]
+pub fn normalize_explain_dim_header(
+    explain: &str,
+    orig_dim: Option<usize>,
+    reduced_dim: Option<usize>,
+) -> String {
+    let header = match (orig_dim, reduced_dim) {
+        (Some(orig), Some(reduced)) if orig > 0 => {
+            #[allow(clippy::cast_precision_loss)]
+            let pct = 100.0 * ((orig.saturating_sub(reduced)) as f64) / (orig as f64);
+            format!("  {orig} → {reduced} sampling dimensions  ({pct:.2}% reduced)")
+        }
+        (Some(0), Some(0)) => "  0 → 0 sampling dimensions".to_owned(),
+        _ => "  symbolic sampling dimensions (pass --data to compute concrete counts)".to_owned(),
+    };
+    match explain.split_once('\n') {
+        Some((first, rest)) if first.contains("sampling dimensions") => {
+            format!("{header}\n{rest}")
+        }
+        _ => explain.to_owned(),
+    }
+}
+
+struct ProbeGradSnapshot {
+    q: Vec<f64>,
+    log_p: f64,
+    grad: Vec<f64>,
+}
+
+struct ValueAuditOutcome {
+    max_diff: f64,
+    tolerance: f64,
+    n_points: usize,
+    passed: bool,
+    probe0: Option<ProbeGradSnapshot>,
+}
+
+fn differential_audit_values(
     posterior: &ReducedPosterior,
     bound: &BoundData,
-) -> Result<DifferentialOutcome, String> {
+) -> Result<ValueAuditOutcome, String> {
     let plan = posterior.plan();
     let data = bound_to_ref_data(bound);
     let interp = RefInterpreter::new(&plan.model);
@@ -276,12 +509,20 @@ fn differential_audit(
     let mut max_tol = AUDIT_TOL;
     let mut n_points = 0usize;
     let mut all_passed = true;
+    let mut probe0: Option<ProbeGradSnapshot> = None;
 
     for probe_idx in 0..N_THETA_PROBES {
         let probe = ThetaProbe::build(plan, bound, probe_idx)?;
         let q = probe.sampling_coords(posterior)?;
-        let marginal =
-            finite(evaluator.value_grad(&q, &mut grad), "reduced evaluator")? - probe.log_jacobian;
+        let eval_lp = finite(evaluator.value_grad(&q, &mut grad), "reduced evaluator")?;
+        if probe_idx == 0 {
+            probe0 = Some(ProbeGradSnapshot {
+                q: q.clone(),
+                log_p: eval_lp,
+                grad: grad.clone(),
+            });
+        }
+        let marginal = eval_lp - probe.log_jacobian;
 
         let mut params = ParamEnv {
             reals: probe.model_reals(plan),
@@ -326,11 +567,104 @@ fn differential_audit(
             max_tol = max_tol.max(tol);
         }
     }
-    Ok(DifferentialOutcome {
+    Ok(ValueAuditOutcome {
         max_diff: max_disc,
         tolerance: max_tol,
         n_points,
         passed: all_passed,
+        probe0,
+    })
+}
+
+/// Spot-checks analytic gradients of `posterior` against central finite differences at
+/// probe 0 across up to [`MAX_GRAD_CHECK_COORDS`] evenly strided coordinates.
+fn check_gradients_fd(
+    posterior: &ReducedPosterior,
+    q0: &[f64],
+    log_p0: f64,
+    analytic_grad: &[f64],
+) -> Result<(f64, f64, usize, bool), String> {
+    let dim = q0.len();
+    if dim == 0 {
+        return Ok((0.0, GRAD_AUDIT_TOL, 0, true));
+    }
+
+    let indices: Vec<usize> = if dim <= MAX_GRAD_CHECK_COORDS {
+        (0..dim).collect()
+    } else {
+        (0..MAX_GRAD_CHECK_COORDS)
+            .map(|k| k * (dim - 1) / (MAX_GRAD_CHECK_COORDS - 1))
+            .collect()
+    };
+
+    let mut evaluator = posterior.evaluator();
+    let mut q_pert = q0.to_vec();
+    let mut scratch_grad = vec![0.0_f64; dim];
+    let mut max_diff = 0.0_f64;
+    let mut max_tol = GRAD_AUDIT_TOL;
+    let mut checked = 0usize;
+    let mut passed = true;
+
+    for idx in indices {
+        let g = analytic_grad[idx];
+        if !g.is_finite() {
+            return Err(format!(
+                "reduced evaluator returned non-finite gradient[{idx}] = {g}"
+            ));
+        }
+        let base_h = 1e-6 * (1.0 + q0[idx].abs());
+        let mut fd_val: Option<f64> = None;
+        for shrink in 0..4u32 {
+            let h = base_h * 0.5_f64.powi(shrink.cast_signed());
+            q_pert[idx] = q0[idx] + h;
+            let plus = evaluator.value_grad(&q_pert, &mut scratch_grad);
+            q_pert[idx] = q0[idx] - h;
+            let minus = evaluator.value_grad(&q_pert, &mut scratch_grad);
+            q_pert[idx] = q0[idx];
+            if let (Outcome::Finite(lp_p), Outcome::Finite(lp_m)) = (plus, minus) {
+                fd_val = Some((lp_p - lp_m) / (2.0 * h));
+                break;
+            }
+        }
+        let Some(fd) = fd_val else {
+            continue;
+        };
+        let err = (g - fd).abs();
+        if !err.is_finite() {
+            return Err(format!("non-finite gradient discrepancy at coord {idx}"));
+        }
+        let tol = grad_tolerance(g, fd, log_p0);
+        checked += 1;
+        if err >= tol {
+            passed = false;
+        }
+        max_diff = max_diff.max(err);
+        max_tol = max_tol.max(tol);
+    }
+
+    Ok((max_diff, max_tol, checked, passed))
+}
+
+fn differential_audit(
+    posterior: &ReducedPosterior,
+    bound: &BoundData,
+) -> Result<DifferentialOutcome, String> {
+    let val = differential_audit_values(posterior, bound)?;
+    let (grad_max_diff, grad_tolerance, grad_coords_checked, grad_passed) =
+        if let Some(snap) = val.probe0 {
+            check_gradients_fd(posterior, &snap.q, snap.log_p, &snap.grad)?
+        } else {
+            (0.0, GRAD_AUDIT_TOL, 0, true)
+        };
+    Ok(DifferentialOutcome {
+        max_diff: val.max_diff,
+        tolerance: val.tolerance,
+        n_points: val.n_points,
+        passed: val.passed,
+        grad_max_diff,
+        grad_tolerance,
+        grad_coords_checked,
+        grad_passed,
     })
 }
 
@@ -567,6 +901,10 @@ fn const_bound(plan: &CompiledPlan, expr: ExprId) -> Result<f64, String> {
             atom: Atom::Const(Literal::Int(v)),
             ..
         }) => Ok(*v as f64),
+        Some(ExprKind::Map {
+            op: numenomics_model::MapOp::Neg,
+            args,
+        }) if args.len() == 1 => const_bound(plan, args[0]).map(|v| -v),
         _ => Err(format!("expected constant bound expression at {expr:?}")),
     }
 }
@@ -1169,6 +1507,21 @@ model slopes[G, K, N](x: real[N, K], g: index[G][N], y: real[N]) {
         let mv_report = compile_and_audit(mv_src, &mv_bound);
         assert!(mv_report.passed, "max_diff = {}", mv_report.max_diff);
         assert!(
+            mv_report.grad_passed && mv_report.grad_coords_checked > 0,
+            "expected FD gradient check to pass: grad_max_diff={}, checked={}",
+            mv_report.grad_max_diff,
+            mv_report.grad_coords_checked
+        );
+        assert!(
+            mv_report
+                .receipt
+                .unverified
+                .iter()
+                .any(|u| u.rule == "bijectors.apply" && u.reason.contains("value+grad")),
+            "expected value+grad status in receipt: {:?}",
+            mv_report.receipt.unverified
+        );
+        assert!(
             mv_report
                 .certificates
                 .iter()
@@ -1176,5 +1529,71 @@ model slopes[G, K, N](x: real[N, K], g: index[G][N], y: real[N]) {
             "expected Pass 4 MV certificate, got {:?}",
             mv_report.certificates
         );
+    }
+
+    #[test]
+    fn with_charts_and_interior_point_work_for_vector_models() {
+        let src = r"
+model simplex_m[K](y: int[K]) {
+    p: simplex[K] ~ dirichlet(ones(K))
+    plate i in K {
+        observe y[i] ~ bernoulli(p[i])
+    }
+}
+";
+        let model = compile_source(src, &ModuleRegistry::new(), None).expect("compile");
+        let plan0 = compile_plan(
+            &model,
+            CompileOptions {
+                optimize: 0,
+                certified: false,
+            },
+        )
+        .expect("plan");
+        let charted = with_charts(&plan0);
+        let mut bound = BoundData::new();
+        bound.dim_sizes.insert("K".to_owned(), 3);
+        bound.ints.insert("y".to_owned(), vec![1, 0, 1]);
+        assert_eq!(
+            try_count_reduced_coords(&charted, &bound.dim_sizes),
+            Some(2)
+        );
+        let posterior = ReducedPosterior::bind(charted, &bound).expect("bind charted");
+        let q = interior_point(&posterior, &bound).expect("interior_point");
+        assert_eq!(q.len(), 2);
+        let mut grad = vec![0.0; q.len()];
+        assert!(matches!(
+            posterior.evaluator().value_grad(&q, &mut grad),
+            Outcome::Finite(_)
+        ));
+    }
+
+    #[test]
+    fn audit_negative_support_bounds_interval_lower_upper_issue_244() {
+        let src = r"
+model ar1_bounds[seq T](y: real[T]) {
+    phi: interval(-1, 1) ~ normal(0, 0.5)
+    lo_param: lower(-1) ~ normal(0, 2)
+    hi_param: upper(-1) ~ normal(-2, 2)
+    sigma: positive ~ half_normal(1)
+    plate t in T {
+        observe y[t] ~ normal(phi * lo_param + 0.1 * hi_param, sigma)
+    }
+}
+";
+        let mut bound = BoundData::new();
+        bound.dim_sizes.insert("T".to_owned(), 4);
+        bound
+            .reals
+            .insert("y".to_owned(), vec![0.2, -0.1, 0.4, 0.3]);
+
+        let report = compile_and_audit(src, &bound);
+        assert!(
+            report.passed && report.grad_passed,
+            "negative bounds audit failed: max_diff={}, grad_max_diff={}",
+            report.max_diff,
+            report.grad_max_diff
+        );
+        assert!(report.grad_coords_checked >= 4);
     }
 }

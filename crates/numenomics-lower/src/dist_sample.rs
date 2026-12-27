@@ -346,7 +346,9 @@ fn covariance_factor(cov: &[f64]) -> Result<Vec<f64>, String> {
     for i in 0..k {
         for j in 0..i {
             let (lower, upper) = (cov[i * k + j], cov[j * k + i]);
-            let scale = (cov[i * k + i].abs() * cov[j * k + j].abs()).sqrt();
+            // Take square roots before multiplying so large diagonals (e.g. `1e200`) never
+            // overflow `scale` to `+inf` and admit asymmetric matrices.
+            let scale = cov[i * k + i].abs().sqrt() * cov[j * k + j].abs().sqrt();
             if (lower - upper).abs() > MATRIX_TOL * scale {
                 return Err(format!(
                     "needs a symmetric covariance matrix, but entry [{i}, {j}] is {lower} and \
@@ -368,8 +370,18 @@ fn check_cholesky_factor(chol: &[f64]) -> Result<(), String> {
                 row[i]
             ));
         }
-        let scale = row[..=i].iter().map(|v| v * v).sum::<f64>().sqrt();
-        if let Some(j) = (i + 1..k).find(|&j| row[j].abs() > MATRIX_TOL * scale) {
+        // Scale by `max_abs` before squaring so entries near `1e200` (or `f64::MAX`) never
+        // overflow the row norm to `+inf` and admit non-triangular matrices.
+        let max_abs = row[..=i].iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+        let scaled_norm = row[..=i]
+            .iter()
+            .map(|v| {
+                let r = v / max_abs;
+                r * r
+            })
+            .sum::<f64>()
+            .sqrt();
+        if let Some(j) = (i + 1..k).find(|&j| row[j].abs() / max_abs > MATRIX_TOL * scaled_norm) {
             return Err(format!(
                 "needs a lower triangular Cholesky factor, but entry [{i}, {j}] is {}",
                 row[j]
@@ -683,6 +695,7 @@ mod tests {
             (F::MvNormal, vec![1.0, 99.0, 0.0, 1.0], "symmetric"),
             (F::MvNormal, vec![1.0, 0.0, 99.0, 1.0], "symmetric"),
             (F::MvNormal, vec![1e-12, 1e-12, 0.0, 4e-12], "symmetric"),
+            (F::MvNormal, vec![1e200, 1e195, 0.0, 1e200], "symmetric"),
             (F::MvNormal, vec![1.0, 2.0, 2.0, 1.0], "positive definite"),
             (F::MvNormal, vec![1.0, 1.0, 1.0, 1.0], "positive definite"),
             (F::MvNormal, vec![-1.0, 0.0, 0.0, 1.0], "positive definite"),
@@ -691,6 +704,11 @@ mod tests {
             (F::MvNormal, vec![1.0, 0.0, 1.0], "square"),
             (F::MvNormalChol, vec![1.0, 99.0, 0.0, 1.0], "triangular"),
             (F::MvNormalChol, vec![1e-9, 1e-9, 0.0, 1e-9], "triangular"),
+            (
+                F::MvNormalChol,
+                vec![1e200, 1e195, 0.0, 1e200],
+                "triangular",
+            ),
             (F::MvNormalChol, vec![1.0, 0.0, 0.5, 0.0], "diagonal"),
             (F::MvNormalChol, vec![1.0, 0.0, 0.5, -1.0], "diagonal"),
             (F::MvNormalChol, vec![1.0, f64::NAN, 0.5, 1.0], "finite"),
@@ -703,8 +721,10 @@ mod tests {
         for (family, matrix) in [
             (F::MvNormal, vec![2.0, 0.3, 0.3 + 1e-15, 1.0]),
             (F::MvNormal, vec![1e12, 1e-2, 1e-2 + 1e-9, 1e-12]),
+            (F::MvNormal, vec![1e200, 0.0, 0.0, 1e200]),
             (F::MvNormalChol, vec![1.0, 1e-17, 0.5, 1.0]),
             (F::MvNormalChol, vec![1e6, 0.0, 1e-6, 1e-6]),
+            (F::MvNormalChol, vec![1e200, 1e185, 0.0, 1e200]),
         ] {
             assert!(sample(family, &matrix).is_ok(), "{family:?} {matrix:?}");
         }

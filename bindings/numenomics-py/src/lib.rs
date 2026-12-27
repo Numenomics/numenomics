@@ -35,15 +35,15 @@ use numenomics_engine::{
     run_coalescence_parallel, run_importance_defensive, run_jet_sheaf_fd_fallback,
     run_jet_sheaf_local, run_nuts_local_with_config, run_nuts_parallel,
 };
+use numenomics_lower::fit::parse_json_tensor_f64;
 use numenomics_lower::{
     DEFAULT_POWER_SCALE_ALPHA, LooResult, NumFit, PointwiseLogLik, PosteriorSbcConfig, PredictData,
     PredictKind, SampleConfig, SbcConfig, SbcMode, audit_plan, compute_loo, loo_compare,
+    normalize_explain_dim_header, parse_bound_data_str, parse_named_loos_str,
     power_scale_sensitivity, predict_with_kind, replay_plan_certificates, run_posterior_sbc,
-    run_sbc, sample_posterior, stacking_weights,
+    run_sbc, sample_posterior, stacking_weights, try_count_reduced_coords, try_count_state_coords,
 };
-use numenomics_model::{
-    DecisionStatus, DimId, Dtype, FactorKind, FactorRole, Model, Outcome, Size, VarDecl, VarKind,
-};
+use numenomics_model::{DecisionStatus, FactorKind, FactorRole, Model, Outcome, VarKind};
 use numenomics_passes::{BoundData, CompileOptions, ReducedPosterior, compile_plan};
 use numenomics_ref::{DataEnv, ParamEnv, RefInterpreter};
 use numenomics_stan_import::import_stan as stan_import_to_num;
@@ -597,154 +597,8 @@ fn run_stan_nuts<'py>(
 // PPL native bindings (`.num` check/fmt/explain/sample/audit, Stan import, `.numfit` predict)
 // ---------------------------------------------------------------------------
 
-fn flatten_json_ints(key: &str, val: &Value, out: &mut Vec<i64>) -> Result<(), String> {
-    match val {
-        Value::Array(arr) => {
-            for elem in arr {
-                flatten_json_ints(key, elem, out)?;
-            }
-            Ok(())
-        }
-        Value::Number(n) => {
-            let v = n
-                .as_i64()
-                .ok_or_else(|| format!("expected integer for `{key}`, got {n}"))?;
-            out.push(v);
-            Ok(())
-        }
-        Value::Bool(b) => {
-            out.push(i64::from(*b));
-            Ok(())
-        }
-        other => Err(format!("expected integer for `{key}`, got {other}")),
-    }
-}
-
-fn flatten_json_reals(key: &str, val: &Value, out: &mut Vec<f64>) -> Result<(), String> {
-    match val {
-        Value::Array(arr) => {
-            for elem in arr {
-                flatten_json_reals(key, elem, out)?;
-            }
-            Ok(())
-        }
-        Value::Number(n) => {
-            let f = n
-                .as_f64()
-                .ok_or_else(|| format!("expected number for `{key}`, got {n}"))?;
-            if !f.is_finite() {
-                return Err(format!("non-finite number for `{key}`"));
-            }
-            out.push(f);
-            Ok(())
-        }
-        other => Err(format!("expected number for `{key}`, got {other}")),
-    }
-}
-
 fn ppl_parse_bound_data(data_json: &str, model: &Model) -> Result<BoundData, String> {
-    let val: Value =
-        serde_json::from_str(data_json).map_err(|e| format!("invalid data JSON: {e}"))?;
-    let obj = val
-        .as_object()
-        .ok_or_else(|| "JSON data root must be an object".to_owned())?;
-    let mut bound = BoundData::new();
-    if let Some(dims_val) = obj.get("dims") {
-        let dims_obj = dims_val
-            .as_object()
-            .ok_or_else(|| "JSON field `dims` must be an object".to_owned())?;
-        for (k, v) in dims_obj {
-            let n = v
-                .as_u64()
-                .ok_or_else(|| format!("expected non-negative integer for `dims.{k}`"))?;
-            let size =
-                usize::try_from(n).map_err(|_| format!("integer overflow for `dims.{k}`"))?;
-            bound.dim_sizes.insert(k.clone(), size);
-        }
-    }
-    for (key, item) in obj {
-        if key == "dims" {
-            continue;
-        }
-        let is_int = model
-            .var_by_name(key)
-            .is_some_and(|v| matches!(v.ty.dtype, Dtype::Int | Dtype::Index(_) | Dtype::Bool));
-        let is_dyn_dim = model.dims.iter().any(|d| match &d.size {
-            Size::Dynamic(dn) => dn == key || d.name == *key,
-            Size::Static(_) => false,
-        });
-        match item {
-            Value::Array(_) => {
-                if is_int {
-                    let mut ints = Vec::new();
-                    flatten_json_ints(key, item, &mut ints)?;
-                    bound.ints.insert(key.clone(), ints);
-                } else {
-                    let mut reals = Vec::new();
-                    flatten_json_reals(key, item, &mut reals)?;
-                    bound.reals.insert(key.clone(), reals);
-                }
-            }
-            Value::Number(_) => {
-                if is_dyn_dim && model.var_by_name(key).is_none() {
-                    let n = item
-                        .as_u64()
-                        .ok_or_else(|| format!("expected non-negative integer for `{key}`"))?;
-                    let size =
-                        usize::try_from(n).map_err(|_| format!("integer overflow for `{key}`"))?;
-                    bound.dim_sizes.insert(key.clone(), size);
-                } else if is_int {
-                    let v = item
-                        .as_i64()
-                        .ok_or_else(|| format!("expected integer for `{key}`"))?;
-                    bound.ints.insert(key.clone(), vec![v]);
-                } else {
-                    let f = item
-                        .as_f64()
-                        .ok_or_else(|| format!("expected number for `{key}`"))?;
-                    if !f.is_finite() {
-                        return Err(format!("non-finite number for `{key}`"));
-                    }
-                    bound.reals.insert(key.clone(), vec![f]);
-                }
-            }
-            Value::Bool(b) if is_int => {
-                bound.ints.insert(key.clone(), vec![i64::from(*b)]);
-            }
-            other => {
-                return Err(format!(
-                    "unsupported JSON value for `{key}`: expected number or array, got {other}"
-                ));
-            }
-        }
-    }
-    Ok(bound)
-}
-
-fn ppl_count_state_coords(
-    vars: &[VarDecl],
-    model: &Model,
-    dim_sizes: &BTreeMap<String, usize>,
-) -> usize {
-    let mut total = 0usize;
-    for v in vars {
-        let mut prod = 1usize;
-        for &did in &v.ty.dims {
-            prod *= ppl_resolve_dim_len(model, did, dim_sizes);
-        }
-        total += prod;
-    }
-    total
-}
-
-fn ppl_resolve_dim_len(model: &Model, dim_id: DimId, dim_sizes: &BTreeMap<String, usize>) -> usize {
-    let Some(d) = model.dim(dim_id) else {
-        return 1;
-    };
-    match &d.size {
-        Size::Static(n) => *n,
-        Size::Dynamic(name) => dim_sizes.get(name).copied().unwrap_or(1),
-    }
+    parse_bound_data_str(data_json, model)
 }
 
 fn ppl_compile_error_json(err: &CompileError) -> Value {
@@ -854,10 +708,10 @@ fn ppl_explain(
     )
     .map_err(|e| PyValueError::new_err(e.to_string()))?;
     let compile_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
-    let explain_text = plan.explain(&dim_sizes);
-    let orig_dim = ppl_count_state_coords(&plan.pre_density.state_vars, &plan.model, &dim_sizes);
-    let reduced_dim =
-        ppl_count_state_coords(&plan.post_constrained.state_vars, &plan.model, &dim_sizes);
+    let orig_dim = try_count_state_coords(&plan.pre_density.state_vars, &plan.model, &dim_sizes);
+    let reduced_dim = try_count_reduced_coords(&plan, &dim_sizes);
+    let explain_text =
+        normalize_explain_dim_header(&plan.explain(&dim_sizes), orig_dim, reduced_dim);
     let mut fp_iter = plan.fp_stabilizations.iter();
     let mut hmm_iter = plan.hmm_marginals.iter();
     let mut elim_iter = plan.eliminations.iter();
@@ -1147,41 +1001,7 @@ fn ppl_predict(
 }
 
 fn ppl_parse_named_loos(named_loos_json: &str) -> Result<Vec<(String, LooResult)>, String> {
-    let val: Value = serde_json::from_str(named_loos_json)
-        .map_err(|e| format!("invalid named_loos JSON: {e}"))?;
-    match val {
-        Value::Object(map) => {
-            let mut out = Vec::with_capacity(map.len());
-            for (name, entry) in map {
-                let loo: LooResult = serde_json::from_value(entry)
-                    .map_err(|e| format!("invalid LooResult for model `{name}`: {e}"))?;
-                out.push((name, loo));
-            }
-            Ok(out)
-        }
-        Value::Array(items) => {
-            let mut out = Vec::with_capacity(items.len());
-            for (idx, item) in items.into_iter().enumerate() {
-                let mut obj = item.as_object().cloned().ok_or_else(|| {
-                    format!("named_loos[{idx}] must be an object with `name` and `loo`")
-                })?;
-                let name = obj
-                    .remove("name")
-                    .and_then(|v| v.as_str().map(str::to_owned))
-                    .ok_or_else(|| format!("named_loos[{idx}] missing string field `name`"))?;
-                let loo_val = obj
-                    .remove("loo")
-                    .ok_or_else(|| format!("named_loos[{idx}] missing object field `loo`"))?;
-                let loo: LooResult = serde_json::from_value(loo_val)
-                    .map_err(|e| format!("invalid LooResult for model `{name}`: {e}"))?;
-                out.push((name, loo));
-            }
-            Ok(out)
-        }
-        other => Err(format!(
-            "named_loos JSON must be an object or array of {{name, loo}}, got {other}"
-        )),
-    }
+    parse_named_loos_str(named_loos_json)
 }
 
 /// Compute PSIS-LOO-CV and WAIC diagnostics from a serialized `numfit/v1` artifact and data JSON.
@@ -1265,8 +1085,21 @@ fn ppl_parse_params(params_json: &str) -> Result<ParamEnv, String> {
         .ok_or_else(|| "JSON params root must be an object".to_owned())?;
     let mut env = ParamEnv::new();
     for (key, item) in obj {
-        let mut reals = Vec::new();
-        flatten_json_reals(key, item, &mut reals)?;
+        let reals = match item {
+            Value::Array(_) => parse_json_tensor_f64(item, key)?.0,
+            Value::Number(n) => {
+                let f = n
+                    .as_f64()
+                    .ok_or_else(|| format!("expected number for `{key}`, got {n}"))?;
+                if !f.is_finite() {
+                    return Err(format!("non-finite number for `{key}`"));
+                }
+                vec![f]
+            }
+            other => {
+                return Err(format!("expected number or array for `{key}`, got {other}"));
+            }
+        };
         env.reals.insert(key.clone(), reals);
     }
     Ok(env)

@@ -16,8 +16,10 @@ pub mod sbc;
 mod target;
 
 pub use audit::{
-    AUDIT_REL_TOL, AUDIT_TOL, AuditReport, VerifiedCertificate, audit_plan, max_discrepancy,
-    replay_plan_certificates,
+    AUDIT_REL_TOL, AUDIT_TOL, AuditReport, GRAD_AUDIT_REL_TOL, GRAD_AUDIT_TOL, VerifiedCertificate,
+    audit_plan, count_reduced_coords, count_state_coords, interior_point, max_discrepancy,
+    normalize_explain_dim_header, replay_plan_certificates, try_count_reduced_coords,
+    try_count_state_coords, try_resolve_dim_len, with_charts,
 };
 
 pub use cascade::{
@@ -31,12 +33,13 @@ pub use effects::{
 pub use emit::attach_emits;
 pub use fit::{
     FitParamSummary, NUMFIT_SCHEMA_VERSION, NumFit, PredictData, PredictKind, PredictObsSummary,
-    PredictResult, posterior_epred, posterior_linpred, posterior_predict, predict_out_of_sample,
-    predict_with_kind,
+    PredictResult, parse_bound_data_str, parse_bound_data_value, posterior_epred,
+    posterior_linpred, posterior_predict, predict_out_of_sample, predict_with_kind,
 };
 pub use loo::{
     DEFAULT_POWER_SCALE_ALPHA, LooCompareRow, LooResult, PowerScaleParam, PowerScaleResult,
-    compute_loo, loo_compare, power_scale_sensitivity, stacking_weights,
+    compute_loo, loo_compare, parse_loo_result_value, parse_named_loos_str, parse_named_loos_value,
+    power_scale_sensitivity, stacking_weights,
 };
 pub use sbc::{
     JOINT_LOG_LIK_NAME, PosteriorSbcConfig, SBC_ABI_VERSION, SbcConfig, SbcMode, SbcQuantityResult,
