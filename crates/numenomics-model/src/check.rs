@@ -9,6 +9,7 @@
 
 use crate::expr::{
     Atom, ExprKind, LinOp, Literal, MapOp, ScanOutput, VEC_LIKE_KERNEL, is_ode_kernel,
+    parse_user_ode_kernel,
 };
 use crate::factor::{DistFamily, DistModifier, Factor, FactorKind, FactorRole};
 use crate::model::{Model, VarKind};
@@ -1335,10 +1336,147 @@ impl<'a> Checker<'a> {
         if is_ode_kernel(kernel) {
             return self.infer_ode_call(kernel, &arg_tys, stage, span);
         }
+        if let Some((stiff, ode_id)) = parse_user_ode_kernel(kernel) {
+            return self.infer_user_ode_call(
+                kernel,
+                stiff,
+                ode_id,
+                &arg_tys,
+                stage,
+                span,
+                active_plates,
+            );
+        }
         if kernel == VEC_LIKE_KERNEL {
             return self.infer_vec_like_call(&arg_tys, stage, span);
         }
         Ty::scalar_real(stage)
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn infer_user_ode_call(
+        &mut self,
+        kernel: &str,
+        stiff: bool,
+        ode_id: u32,
+        arg_tys: &[Ty],
+        mut stage: Stage,
+        span: SourceSpan,
+        active_plates: &[DimId],
+    ) -> Ty {
+        if arg_tys.len() != 3 {
+            self.err(
+                CheckErrorKind::TypeMismatch,
+                span,
+                format!(
+                    "user ODE kernel `{kernel}` expects 3 arguments (y0, t0, ts), got {}",
+                    arg_tys.len()
+                ),
+            );
+            return Ty::scalar_real(stage);
+        }
+        for (i, t) in arg_tys.iter().enumerate() {
+            if t.dtype != Dtype::Real && t.dtype != Dtype::Int {
+                self.err(
+                    CheckErrorKind::TypeMismatch,
+                    span,
+                    format!(
+                        "user ODE kernel `{kernel}` argument {i} must be numeric, got {:?}",
+                        t.dtype
+                    ),
+                );
+            }
+        }
+        if arg_tys[0].dims.len() != 1 {
+            self.err(
+                CheckErrorKind::DimMismatch,
+                span,
+                format!(
+                    "user ODE kernel `{kernel}` expects 1D initial state y0, got dims {:?}",
+                    arg_tys[0].dims
+                ),
+            );
+        }
+        if !arg_tys[1].dims.is_empty() {
+            self.err(
+                CheckErrorKind::DimMismatch,
+                span,
+                format!(
+                    "user ODE kernel `{kernel}` expects scalar t0, got dims {:?}",
+                    arg_tys[1].dims
+                ),
+            );
+        }
+        if arg_tys[2].dims.len() != 1 {
+            self.err(
+                CheckErrorKind::DimMismatch,
+                span,
+                format!(
+                    "user ODE kernel `{kernel}` expects 1D time grid ts, got dims {:?}",
+                    arg_tys[2].dims
+                ),
+            );
+        }
+        let Some(ode) = self.model.user_ode(ode_id).cloned() else {
+            self.err(
+                CheckErrorKind::UnknownRef,
+                span,
+                format!("user ODE kernel `{kernel}` references unknown UserOdeDef id {ode_id}"),
+            );
+            return Ty::scalar_real(stage);
+        };
+        if ode.stiff != stiff {
+            self.err(
+                CheckErrorKind::TypeMismatch,
+                span,
+                format!(
+                    "user ODE kernel `{kernel}` stiffness mismatch against UserOdeDef {ode_id}"
+                ),
+            );
+        }
+        if arg_tys[0].dims.len() == 1 && arg_tys[0].dims[0] != ode.state_dim {
+            self.err(
+                CheckErrorKind::DimMismatch,
+                span,
+                format!(
+                    "user ODE kernel `{kernel}` y0 dim {:?} does not match RHS state dim {:?}",
+                    arg_tys[0].dims[0], ode.state_dim
+                ),
+            );
+        }
+        let rhs_ty = self.infer_expr(ode.rhs, active_plates, false);
+        if rhs_ty.dtype != Dtype::Real && rhs_ty.dtype != Dtype::Int {
+            self.err(
+                CheckErrorKind::TypeMismatch,
+                ode.span,
+                format!(
+                    "user ODE RHS `{kernel}` must be numeric, got {:?}",
+                    rhs_ty.dtype
+                ),
+            );
+        }
+        if rhs_ty.dims != [ode.state_dim] {
+            self.err(
+                CheckErrorKind::DimMismatch,
+                ode.span,
+                format!(
+                    "user ODE RHS `{kernel}` must have dims [{:?}], got {:?}",
+                    ode.state_dim, rhs_ty.dims
+                ),
+            );
+        }
+        stage = stage.join(rhs_ty.stage);
+        let out_dims = if arg_tys[2].dims.len() == 1 && arg_tys[0].dims.len() == 1 {
+            vec![arg_tys[2].dims[0], arg_tys[0].dims[0]]
+        } else {
+            Vec::new()
+        };
+        Ty {
+            dtype: Dtype::Real,
+            dims: out_dims,
+            support: Support::Real,
+            stage,
+        }
     }
 
     fn infer_ode_call(

@@ -747,6 +747,10 @@ pub const ODE_RK45_ONE_COMP_MM: &str = "ode_rk45_one_comp_mm";
 pub const ODE_BDF_TWO_POOL: &str = "ode_bdf_two_pool";
 /// Registered kernel name for constructing a 1D vector matching a template tensor's named dim.
 pub const VEC_LIKE_KERNEL: &str = "vec_like";
+/// Kernel name prefix for user-defined explicit RK4(5) symbolic ODE RHS definitions.
+pub const ODE_RK45_USER_PREFIX: &str = "ode_rk45.user:";
+/// Kernel name prefix for user-defined stiff TR-BDF2 symbolic ODE RHS definitions.
+pub const ODE_BDF_USER_PREFIX: &str = "ode_bdf.user:";
 
 /// Returns `true` if `name` is one of the registered ODE solver kernels callable via [`ExprKind::Call`].
 #[must_use]
@@ -755,6 +759,19 @@ pub fn is_ode_kernel(name: &str) -> bool {
         name,
         ODE_RK45_LOTKA_VOLTERRA | ODE_RK45_SIR | ODE_RK45_ONE_COMP_MM | ODE_BDF_TWO_POOL
     )
+}
+
+/// Parses a user-defined symbolic ODE kernel name (`"ode_rk45.user:<id>"` or `"ode_bdf.user:<id>"`),
+/// returning `(stiff, id)`.
+#[must_use]
+pub fn parse_user_ode_kernel(name: &str) -> Option<(bool, u32)> {
+    if let Some(rest) = name.strip_prefix(ODE_RK45_USER_PREFIX) {
+        rest.parse::<u32>().ok().map(|id| (false, id))
+    } else if let Some(rest) = name.strip_prefix(ODE_BDF_USER_PREFIX) {
+        rest.parse::<u32>().ok().map(|id| (true, id))
+    } else {
+        None
+    }
 }
 
 impl ExprKind {

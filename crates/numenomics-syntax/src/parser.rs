@@ -1,8 +1,9 @@
 //! Recursive-descent parser for `.num` with Pratt expression precedence and full spans.
 
 use crate::ast::{
-    BinOp, DimParam, DimParamKind, DistCall, DistModifierAst, Expr, ExprKind, ImportDecl, LValue,
-    ModelDef, ModulePath, ParamDecl, SourceFile, Stmt, SupportSpec, TypeExpr, UnOp,
+    BinOp, DimParam, DimParamKind, DistCall, DistDef, DistModifierAst, Expr, ExprKind, FnDef,
+    FnParam, FnStmt, ImportDecl, LValue, ModelDef, ModulePath, ParamDecl, SourceFile, Stmt,
+    SupportSpec, TypeExpr, UnOp,
 };
 use crate::lexer::{LexError, Token, TokenKind, lex};
 use numenomics_model::{FileId, SourceSpan};
@@ -111,18 +112,159 @@ impl Parser {
             imports.push(self.parse_import()?);
         }
 
+        let mut functions = Vec::new();
+        let mut dists = Vec::new();
         let mut models = Vec::new();
         while !self.check(&TokenKind::Eof) {
-            models.push(self.parse_model_def()?);
+            match self.peek().kind {
+                TokenKind::Model => models.push(self.parse_model_def()?),
+                TokenKind::Fn => functions.push(self.parse_fn_def()?),
+                TokenKind::Dist => dists.push(self.parse_dist_def()?),
+                _ => {
+                    let tok = self.peek();
+                    return Err(ParseError::Syntax {
+                        span: tok.span,
+                        message: format!("expected `model`, `fn`, or `dist`, found {:?}", tok.kind),
+                    });
+                }
+            }
         }
 
         let end_span = self.peek().span;
         Ok(SourceFile {
             module,
             imports,
+            functions,
+            dists,
             models,
             span: start_span.merge(end_span),
         })
+    }
+
+    fn parse_fn_def(&mut self) -> Result<FnDef, ParseError> {
+        let kw = self.expect(&TokenKind::Fn, "`fn`")?;
+        let (name, _) = self.expect_ident("function name")?;
+        let params = self.parse_fn_params()?;
+        let return_ty = if self.eat(&TokenKind::Arrow).is_some() {
+            Some(self.parse_type_expr()?)
+        } else {
+            None
+        };
+        self.expect(&TokenKind::LBrace, "`{`")?;
+        let body = self.parse_fn_body("fn")?;
+        let close = self.expect(&TokenKind::RBrace, "`}`")?;
+        Ok(FnDef {
+            name,
+            params,
+            return_ty,
+            body,
+            span: kw.span.merge(close.span),
+        })
+    }
+
+    fn parse_dist_def(&mut self) -> Result<DistDef, ParseError> {
+        let kw = self.expect(&TokenKind::Dist, "`dist`")?;
+        let (name, _) = self.expect_ident("distribution name")?;
+        let params = self.parse_fn_params()?;
+        self.expect(&TokenKind::Pipe, "`|`")?;
+        let (value_var, _) = self.expect_ident("distribution value binder")?;
+        self.expect(&TokenKind::Pipe, "`|`")?;
+        self.expect(&TokenKind::LBrace, "`{`")?;
+        let body = self.parse_fn_body("dist")?;
+        let close = self.expect(&TokenKind::RBrace, "`}`")?;
+        Ok(DistDef {
+            name,
+            params,
+            value_var,
+            body,
+            span: kw.span.merge(close.span),
+        })
+    }
+
+    fn parse_fn_params(&mut self) -> Result<Vec<FnParam>, ParseError> {
+        self.expect(&TokenKind::LParen, "`(`")?;
+        let mut params = Vec::new();
+        while !self.check(&TokenKind::RParen) && !self.check(&TokenKind::Eof) {
+            let (name, start) = self.expect_ident("parameter name")?;
+            let (ty, span) = if self.eat(&TokenKind::Colon).is_some() {
+                let t = self.parse_type_expr()?;
+                let end = t.span;
+                (Some(t), start.merge(end))
+            } else {
+                (None, start)
+            };
+            params.push(FnParam { name, ty, span });
+            if self.eat(&TokenKind::Comma).is_none() {
+                break;
+            }
+        }
+        self.expect(&TokenKind::RParen, "`)`")?;
+        Ok(params)
+    }
+
+    fn parse_fn_body(&mut self, kind_label: &str) -> Result<Vec<FnStmt>, ParseError> {
+        let mut body = Vec::new();
+        while !self.check(&TokenKind::RBrace) && !self.check(&TokenKind::Eof) {
+            if self.check(&TokenKind::Observe) {
+                let tok = self.peek();
+                return Err(ParseError::Syntax {
+                    span: tok.span,
+                    message: format!(
+                        "`observe` is not allowed inside a pure `{kind_label}` body; use a `model` submodel instead"
+                    ),
+                });
+            }
+            if let Some(kw) = self.eat(&TokenKind::Return) {
+                let value = self.parse_expr()?;
+                let span = kw.span.merge(value.span);
+                body.push(FnStmt::Return { value, span });
+            } else if matches!(self.peek().kind, TokenKind::Ident(_))
+                && matches!(
+                    self.peek_at(1).kind,
+                    TokenKind::Eq | TokenKind::Colon | TokenKind::Tilde
+                )
+            {
+                let (name, start) = self.expect_ident("local variable name")?;
+                let ty = if self.eat(&TokenKind::Colon).is_some() {
+                    Some(self.parse_type_expr()?)
+                } else {
+                    None
+                };
+                if self.check(&TokenKind::Tilde) {
+                    let tok = self.peek();
+                    return Err(ParseError::Syntax {
+                        span: tok.span,
+                        message: format!(
+                            "stochastic sampling `~` is not allowed inside a pure `{kind_label}` body; use a `model` submodel instead"
+                        ),
+                    });
+                }
+                self.expect(&TokenKind::Eq, "`=`")?;
+                let value = self.parse_expr()?;
+                let span = start.merge(value.span);
+                body.push(FnStmt::Bind {
+                    name,
+                    ty,
+                    value,
+                    span,
+                });
+            } else {
+                let value = self.parse_expr()?;
+                if self.check(&TokenKind::Tilde) {
+                    let tok = self.peek();
+                    return Err(ParseError::Syntax {
+                        span: tok.span,
+                        message: format!(
+                            "stochastic sampling `~` is not allowed inside a pure `{kind_label}` body; use a `model` submodel instead"
+                        ),
+                    });
+                }
+                let span = value.span;
+                body.push(FnStmt::Expr { value, span });
+            }
+            let _ = self.eat(&TokenKind::Semicolon);
+        }
+        Ok(body)
     }
 
     fn parse_module_path(&mut self) -> Result<ModulePath, ParseError> {
@@ -574,7 +716,13 @@ impl Parser {
     }
 
     fn parse_dist_call(&mut self) -> Result<DistCall, ParseError> {
-        let (name, start) = self.expect_ident("distribution name")?;
+        let (first, start) = self.expect_ident("distribution name")?;
+        let mut segments = vec![first];
+        while self.eat(&TokenKind::Dot).is_some() {
+            let (seg, _) = self.expect_ident("distribution path segment")?;
+            segments.push(seg);
+        }
+        let name = segments.join(".");
         self.expect(&TokenKind::LParen, "`(`")?;
         let mut args = Vec::new();
         while !self.check(&TokenKind::RParen) && !self.check(&TokenKind::Eof) {
@@ -784,7 +932,7 @@ impl Parser {
             });
         }
 
-        // Standard function/submodel call: `foo(a, b)`
+        // Standard function/submodel call: `foo(a, b)` or user-defined ODE `ode_rk45(y0, t0, ts) with |t, y| { ... }`
         if self.eat(&TokenKind::LParen).is_some() {
             let mut args = Vec::new();
             while !self.check(&TokenKind::RParen) && !self.check(&TokenKind::Eof) {
@@ -794,6 +942,45 @@ impl Parser {
                 }
             }
             let close = self.expect(&TokenKind::RParen, "`)`")?;
+            if path.len() == 1
+                && (path[0] == "ode_rk45" || path[0] == "ode_bdf")
+                && self.eat(&TokenKind::With).is_some()
+            {
+                if args.len() != 3 {
+                    return Err(ParseError::Syntax {
+                        span: span.merge(close.span),
+                        message: format!(
+                            "`{}` with RHS closure expects 3 arguments (y0, t0, ts), got {}",
+                            path[0],
+                            args.len()
+                        ),
+                    });
+                }
+                self.expect(&TokenKind::Pipe, "`|`")?;
+                let (time_var, _) = self.expect_ident("ODE time variable")?;
+                self.expect(&TokenKind::Comma, "`,`")?;
+                let (state_var, _) = self.expect_ident("ODE state variable")?;
+                self.expect(&TokenKind::Pipe, "`|`")?;
+                self.expect(&TokenKind::LBrace, "`{`")?;
+                let rhs = self.parse_expr()?;
+                let end = self.expect(&TokenKind::RBrace, "`}`")?;
+                let mut iter = args.into_iter();
+                let y0 = Box::new(iter.next().expect("checked len 3"));
+                let t0 = Box::new(iter.next().expect("checked len 3"));
+                let ts = Box::new(iter.next().expect("checked len 3"));
+                return Ok(Expr {
+                    kind: ExprKind::UserOde {
+                        stiff: path[0] == "ode_bdf",
+                        y0,
+                        t0,
+                        ts,
+                        time_var,
+                        state_var,
+                        rhs: Box::new(rhs),
+                    },
+                    span: span.merge(end.span),
+                });
+            }
             return Ok(Expr {
                 kind: ExprKind::Call {
                     callee: path,

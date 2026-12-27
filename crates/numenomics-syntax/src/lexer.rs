@@ -21,6 +21,8 @@ pub enum TokenKind {
     Import,
     As,
     Model,
+    Fn,
+    Dist,
     Plate,
     In,
     Observe,
@@ -56,6 +58,7 @@ pub enum TokenKind {
     Semicolon,
 
     // Operators
+    Arrow,
     Tilde,
     Eq,
     PlusEq,
@@ -88,6 +91,97 @@ pub struct Token {
     pub span: SourceSpan,
 }
 
+/// A source comment extracted alongside lexing for comment-preserving formatting.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Comment {
+    /// Raw comment text (including `//`, `#`, or `/* ... */` delimiters).
+    pub text: String,
+    /// 0-based starting line index in the source text.
+    pub line: usize,
+    /// Byte offset of the first character of the comment.
+    pub start: usize,
+    /// Byte offset immediately past the end of the comment.
+    pub end: usize,
+    /// `true` if non-whitespace code precedes this comment on the same line.
+    pub is_trailing_on_code_line: bool,
+}
+
+/// Scans all `//`, `#`, and `/* ... */` comments in `source` without altering
+/// the parser token stream.
+#[must_use]
+pub fn scan_comments(source: &str) -> Vec<Comment> {
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    let mut pos = 0usize;
+    let mut line = 0usize;
+    let mut seen_code_on_line = false;
+    let mut comments = Vec::new();
+
+    while pos < len {
+        let b = bytes[pos];
+        if b == b'\n' {
+            pos += 1;
+            line += 1;
+            seen_code_on_line = false;
+            continue;
+        }
+        if b.is_ascii_whitespace() {
+            pos += 1;
+            continue;
+        }
+        // Line comment: // ... or # ...
+        if b == b'#' || (b == b'/' && pos + 1 < len && bytes[pos + 1] == b'/') {
+            let start = pos;
+            pos += if b == b'#' { 1 } else { 2 };
+            while pos < len && bytes[pos] != b'\n' {
+                pos += 1;
+            }
+            let mut end = pos;
+            if end > start && bytes[end - 1] == b'\r' {
+                end -= 1;
+            }
+            comments.push(Comment {
+                text: source[start..end].to_owned(),
+                line,
+                start,
+                end,
+                is_trailing_on_code_line: seen_code_on_line,
+            });
+            continue;
+        }
+        // Block comment: /* ... */
+        if b == b'/' && pos + 1 < len && bytes[pos + 1] == b'*' {
+            let start = pos;
+            let start_line = line;
+            let is_trailing = seen_code_on_line;
+            pos += 2;
+            while pos + 1 < len {
+                if bytes[pos] == b'\n' {
+                    line += 1;
+                    seen_code_on_line = false;
+                }
+                if bytes[pos] == b'*' && bytes[pos + 1] == b'/' {
+                    pos += 2;
+                    break;
+                }
+                pos += 1;
+            }
+            comments.push(Comment {
+                text: source[start..pos].to_owned(),
+                line: start_line,
+                start,
+                end: pos,
+                is_trailing_on_code_line: is_trailing,
+            });
+            continue;
+        }
+        seen_code_on_line = true;
+        pos += 1;
+    }
+
+    comments
+}
+
 /// Lexes `.num` source text into a token stream ending with [`TokenKind::Eof`].
 ///
 /// # Errors
@@ -109,9 +203,9 @@ pub fn lex(source: &str, file_id: FileId) -> Result<Vec<Token>, LexError> {
             continue;
         }
 
-        // Line comment: // ...
-        if b == b'/' && pos + 1 < len && bytes[pos + 1] == b'/' {
-            pos += 2;
+        // Line comment: // ... or # ...
+        if b == b'#' || (b == b'/' && pos + 1 < len && bytes[pos + 1] == b'/') {
+            pos += if b == b'#' { 1 } else { 2 };
             while pos < len && bytes[pos] != b'\n' {
                 pos += 1;
             }
@@ -154,6 +248,8 @@ pub fn lex(source: &str, file_id: FileId) -> Result<Vec<Token>, LexError> {
                 "import" => TokenKind::Import,
                 "as" => TokenKind::As,
                 "model" => TokenKind::Model,
+                "fn" => TokenKind::Fn,
+                "dist" => TokenKind::Dist,
                 "plate" => TokenKind::Plate,
                 "in" => TokenKind::In,
                 "observe" => TokenKind::Observe,
@@ -232,6 +328,7 @@ pub fn lex(source: &str, file_id: FileId) -> Result<Vec<Token>, LexError> {
         if pos + 1 < len {
             let pair = (b, bytes[pos + 1]);
             let two = match pair {
+                (b'-', b'>') => Some(TokenKind::Arrow),
                 (b'+', b'=') => Some(TokenKind::PlusEq),
                 (b'=', b'=') => Some(TokenKind::EqEq),
                 (b'!', b'=') => Some(TokenKind::BangEq),

@@ -84,6 +84,39 @@ impl EmitDecl {
     }
 }
 
+/// User-defined symbolic ODE right-hand side `dy/dt = rhs(t, y)` stored on [`Model`].
+///
+/// Referenced via [`crate::ExprKind::Call`] with kernel name
+/// `"ode_rk45.user:<id>"` (explicit DOPRI5) or `"ode_bdf.user:<id>"` (stiff TR-BDF2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserOdeDef {
+    /// Unique identifier within the owning [`Model`].
+    pub id: u32,
+    /// Local variable bound to the current scalar time `t`.
+    pub time_var: VarId,
+    /// Local variable bound to the current state vector `y: real[state_dim]`.
+    pub state_var: VarId,
+    /// Named state dimension matching `y0` and the returned `dy/dt` vector.
+    pub state_dim: DimId,
+    /// Symbolic RHS expression producing `real[state_dim]`.
+    pub rhs: ExprId,
+    /// `true` for stiff implicit TR-BDF2 (`ode_bdf`), `false` for explicit DOPRI5 (`ode_rk45`).
+    pub stiff: bool,
+    /// Source provenance span.
+    pub span: SourceSpan,
+}
+
+impl UserOdeDef {
+    pub(crate) fn encode_canonical(&self, enc: &mut CanonicalEncoder) {
+        enc.write_u32(self.id);
+        enc.write_u32(self.time_var.0);
+        enc.write_u32(self.state_var.0);
+        enc.write_u32(self.state_dim.0);
+        enc.write_u32(self.rhs.0);
+        enc.write_bool(self.stiff);
+    }
+}
+
 /// Level 1 IR: immutable generative probabilistic model.
 ///
 /// `Model` is never mutated by optimization passes. Prior/posterior predictive
@@ -105,6 +138,9 @@ pub struct Model {
     pub factors: Vec<Factor>,
     /// Emitted generated quantities.
     pub emits: Vec<EmitDecl>,
+    /// User-defined symbolic ODE right-hand sides referenced via `ode_*.user:<id>` calls.
+    #[serde(default)]
+    pub user_odes: Vec<UserOdeDef>,
     /// Source span of the model definition.
     pub span: SourceSpan,
 }
@@ -121,6 +157,7 @@ impl Model {
             exprs: ExprStore::new(),
             factors: Vec::new(),
             emits: Vec::new(),
+            user_odes: Vec::new(),
             span,
         }
     }
@@ -238,6 +275,36 @@ impl Model {
         });
     }
 
+    /// Looks up a user-defined symbolic ODE definition by identifier.
+    #[must_use]
+    pub fn user_ode(&self, id: u32) -> Option<&UserOdeDef> {
+        self.user_odes.iter().find(|ode| ode.id == id)
+    }
+
+    /// Appends a user-defined symbolic ODE definition and returns its unique `id`.
+    #[allow(clippy::cast_possible_truncation)]
+    pub fn add_user_ode(
+        &mut self,
+        time_var: VarId,
+        state_var: VarId,
+        state_dim: DimId,
+        rhs: ExprId,
+        stiff: bool,
+        span: SourceSpan,
+    ) -> u32 {
+        let id = self.user_odes.len() as u32;
+        self.user_odes.push(UserOdeDef {
+            id,
+            time_var,
+            state_var,
+            state_dim,
+            rhs,
+            stiff,
+            span,
+        });
+        id
+    }
+
     /// Serializes the model's canonical semantic representation (excluding source spans)
     /// into deterministic bytes.
     #[must_use]
@@ -253,6 +320,10 @@ impl Model {
         self.exprs.encode_canonical(&mut enc);
         enc.write_slice(&self.factors, |e, f| f.encode_canonical(e));
         enc.write_slice(&self.emits, |e, em| em.encode_canonical(e));
+        if !self.user_odes.is_empty() {
+            enc.write_tag(0x55);
+            enc.write_slice(&self.user_odes, |e, ode| ode.encode_canonical(e));
+        }
         enc.into_bytes()
     }
 

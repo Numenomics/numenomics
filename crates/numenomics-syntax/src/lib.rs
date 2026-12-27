@@ -7,9 +7,9 @@ pub mod lexer;
 pub mod lower;
 pub mod parser;
 
-pub use ast::{ModelDef, SourceFile};
+pub use ast::{DistDef, FnDef, FnParam, FnStmt, ModelDef, SourceFile};
 pub use format::{format_file, format_source};
-pub use lexer::{LexError, Token, TokenKind, lex};
+pub use lexer::{Comment, LexError, Token, TokenKind, lex, scan_comments};
 pub use lower::{LowerError, ModuleRegistry, lower_file};
 pub use numenomics_model::{CheckError, FileId, Model, check_model};
 pub use parser::{ParseError, parse_file};

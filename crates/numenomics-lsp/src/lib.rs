@@ -177,6 +177,9 @@ impl LspServer {
 
         match format_source(text) {
             Ok(formatted) => {
+                if formatted == *text {
+                    return jsonrpc_result(id, Value::Array(Vec::new()));
+                }
                 let end_offset = u32::try_from(text.len()).unwrap_or(u32::MAX);
                 let (end_line, end_char) = byte_offset_to_lsp_pos(text, end_offset);
                 let edit = json!([{
@@ -516,7 +519,7 @@ fn lsp_pos_to_byte_offset(text: &str, line: u32, character: u32) -> usize {
             cur_line = cur_line.saturating_add(1);
             cur_char = 0;
         } else if ch == '\r' && iter.peek().is_some_and(|&(_, next)| next == '\n') {
-            if cur_line == line && cur_char >= character {
+            if cur_line == line {
                 return byte_idx;
             }
         } else {

@@ -209,7 +209,7 @@ pub fn eval_ode_kernel(kernel: &str, args: &[Tensor], site: SourceSpan) -> Resul
     ))
 }
 
-fn validate_finite_slice(
+pub(crate) fn validate_finite_slice(
     vals: &[f64],
     label: &str,
     kernel: &str,
@@ -231,7 +231,7 @@ fn validate_finite_slice(
     Ok(())
 }
 
-fn validate_time_grid(t0: f64, ts: &[f64], site: SourceSpan) -> Result<(), Outcome> {
+pub(crate) fn validate_time_grid(t0: f64, ts: &[f64], site: SourceSpan) -> Result<(), Outcome> {
     if !t0.is_finite() {
         return Err(Outcome::Fault {
             site,
@@ -265,7 +265,7 @@ fn validate_time_grid(t0: f64, ts: &[f64], site: SourceSpan) -> Result<(), Outco
 
 /// Adaptive Dormand-Prince RK4(5) (DOPRI5) integrator with FSAL property.
 #[allow(clippy::too_many_lines)]
-fn solve_dopri5<F>(
+pub(crate) fn solve_dopri5<F>(
     y0: &[f64],
     t0: f64,
     ts: &[f64],
@@ -634,4 +634,291 @@ fn trbdf2_step_linear2(y: [f64; 2], mat: [f64; 4], h: f64) -> Option<[f64; 2]> {
     } else {
         None
     }
+}
+
+/// Adaptive L-stable implicit TR-BDF2 integrator for general `N`-dimensional
+/// (potentially stiff or nonlinear) ODEs `dy/dt = f(t, y)`.
+///
+/// Uses central finite-difference Jacobians, modified Newton iteration, and
+/// pure-Rust Gaussian elimination with partial pivoting (zero shared kernels).
+#[allow(clippy::too_many_lines)]
+pub(crate) fn solve_trbdf2_general<F>(
+    y0: &[f64],
+    t0: f64,
+    ts: &[f64],
+    site: SourceSpan,
+    mut rhs: F,
+) -> Result<Vec<f64>, Outcome>
+where
+    F: FnMut(f64, &[f64], &mut [f64]) -> Result<(), Outcome>,
+{
+    let n = y0.len();
+    let mut out = Vec::with_capacity(ts.len() * n);
+    if ts.is_empty() {
+        return Ok(out);
+    }
+
+    let mut t = t0;
+    let mut y = y0.to_vec();
+    let mut f0 = vec![0.0_f64; n];
+    let mut f_mid = vec![0.0_f64; n];
+    rhs(t, &y, &mut f0)?;
+
+    let mut step_size = (ts[ts.len() - 1] - t0).max(1e-12) * 1e-3;
+    let mut steps = 0usize;
+
+    for &t_target in ts {
+        if (t_target - t).abs() <= 0.0 {
+            out.extend_from_slice(&y);
+            continue;
+        }
+        while t < t_target {
+            if steps >= TRBDF2_MAX_STEPS {
+                return Err(Outcome::Fault {
+                    site,
+                    kind: FaultKind::BudgetExceeded,
+                    message: format!("TR-BDF2 ODE solver exceeded max steps ({TRBDF2_MAX_STEPS})"),
+                });
+            }
+            let remaining = t_target - t;
+            let step = step_size.min(remaining);
+            if step <= 0.0 {
+                return Err(Outcome::Fault {
+                    site,
+                    kind: FaultKind::DomainError,
+                    message: "TR-BDF2 step size underflowed to zero".into(),
+                });
+            }
+            steps += 1;
+
+            let full = trbdf2_step_general(t, &y, &f0, step, &mut rhs)?;
+            let half1 = trbdf2_step_general(t, &y, &f0, 0.5 * step, &mut rhs)?;
+            let half2 = match half1 {
+                Some(ref y_mid) => {
+                    rhs(t + 0.5 * step, y_mid, &mut f_mid)?;
+                    trbdf2_step_general(t + 0.5 * step, y_mid, &f_mid, 0.5 * step, &mut rhs)?
+                }
+                None => None,
+            };
+
+            let (Some(y_full), Some(y_half2)) = (full, half2) else {
+                step_size = 0.5 * step;
+                if (t + step_size - t).abs() <= 0.0 {
+                    return Err(Outcome::Fault {
+                        site,
+                        kind: FaultKind::BudgetExceeded,
+                        message: "TR-BDF2 implicit solver failed down to machine precision".into(),
+                    });
+                }
+                continue;
+            };
+
+            let mut sum_sq = 0.0_f64;
+            for i in 0..n {
+                let err_i = (y_half2[i] - y_full[i]).abs() / 3.0;
+                let scale = TRBDF2_ATOL + TRBDF2_RTOL * y[i].abs().max(y_half2[i].abs());
+                let ratio = err_i / scale;
+                sum_sq += ratio * ratio;
+            }
+            #[allow(clippy::cast_precision_loss)]
+            let err_norm = (sum_sq / (n as f64)).sqrt();
+            let hit_target = (remaining - step).abs() <= f64::EPSILON * t_target.abs().max(1.0);
+
+            if err_norm <= 1.0 && y_half2.iter().all(|v| v.is_finite()) {
+                t = if hit_target { t_target } else { t + step };
+                y = y_half2;
+                rhs(t, &y, &mut f0)?;
+                let factor = if err_norm <= 0.0 {
+                    4.0
+                } else {
+                    (0.9 * err_norm.powf(-1.0 / 3.0)).clamp(0.25, 4.0)
+                };
+                if !hit_target {
+                    step_size = step * factor;
+                } else if factor > 1.0 {
+                    step_size = step_size.max(step * factor.min(2.0));
+                }
+            } else {
+                let factor = if err_norm.is_finite() && err_norm > 0.0 {
+                    (0.9 * err_norm.powf(-1.0 / 3.0)).clamp(0.1, 0.5)
+                } else {
+                    0.25
+                };
+                step_size = step * factor;
+                if (t + step_size - t).abs() <= 0.0 {
+                    return Err(Outcome::Fault {
+                        site,
+                        kind: FaultKind::BudgetExceeded,
+                        message: "TR-BDF2 step size collapsed below machine precision".into(),
+                    });
+                }
+            }
+        }
+        out.extend_from_slice(&y);
+    }
+
+    Ok(out)
+}
+
+fn trbdf2_step_general<F>(
+    t: f64,
+    y: &[f64],
+    f0: &[f64],
+    h: f64,
+    rhs: &mut F,
+) -> Result<Option<Vec<f64>>, Outcome>
+where
+    F: FnMut(f64, &[f64], &mut [f64]) -> Result<(), Outcome>,
+{
+    let dim = y.len();
+    let gamma = 2.0 - std::f64::consts::SQRT_2;
+    let half_gamma = 0.5 * gamma;
+    let denom_w = gamma * (2.0 - gamma);
+    let c_g = 1.0 / denom_w;
+    let c_n = -((1.0 - gamma) * (1.0 - gamma)) / denom_w;
+    let dh = half_gamma * h;
+
+    // Stage 1 (TR): y_g - d*h * f(t + gamma*h, y_g) = y + d*h * f(t, y)
+    let mut base1 = vec![0.0_f64; dim];
+    for i in 0..dim {
+        base1[i] = y[i] + dh * f0[i];
+    }
+    let Some(y_g) = newton_solve_stage(t + gamma * h, y, &base1, dh, rhs)? else {
+        return Ok(None);
+    };
+
+    // Stage 2 (BDF2): y_next - d*h * f(t + h, y_next) = c_g * y_g + c_n * y
+    let mut base2 = vec![0.0_f64; dim];
+    for i in 0..dim {
+        base2[i] = c_g * y_g[i] + c_n * y[i];
+    }
+    newton_solve_stage(t + h, &y_g, &base2, dh, rhs)
+}
+
+fn newton_solve_stage<F>(
+    t_stage: f64,
+    y_init: &[f64],
+    base_rhs: &[f64],
+    dh: f64,
+    rhs: &mut F,
+) -> Result<Option<Vec<f64>>, Outcome>
+where
+    F: FnMut(f64, &[f64], &mut [f64]) -> Result<(), Outcome>,
+{
+    let n = y_init.len();
+    let mut y_cur = y_init.to_vec();
+    let mut f_cur = vec![0.0_f64; n];
+    let mut res = vec![0.0_f64; n];
+    let mut mat = build_implicit_matrix(t_stage, &y_cur, dh, rhs)?;
+
+    for iter in 0..12usize {
+        if iter == 4 || iter == 8 {
+            mat = build_implicit_matrix(t_stage, &y_cur, dh, rhs)?;
+        }
+        rhs(t_stage, &y_cur, &mut f_cur)?;
+        for i in 0..n {
+            res[i] = base_rhs[i] + dh * f_cur[i] - y_cur[i];
+        }
+        let Some(delta) = solve_linear_system(n, &mat, &res) else {
+            return Ok(None);
+        };
+        let mut max_rel = 0.0_f64;
+        for i in 0..n {
+            let next_val = y_cur[i] + delta[i];
+            if !next_val.is_finite() {
+                return Ok(None);
+            }
+            let scale = TRBDF2_ATOL + TRBDF2_RTOL * y_cur[i].abs().max(next_val.abs());
+            max_rel = max_rel.max((delta[i] / scale).abs());
+            y_cur[i] = next_val;
+        }
+        if max_rel <= 1e-2 {
+            return Ok(Some(y_cur));
+        }
+    }
+    Ok(None)
+}
+
+fn build_implicit_matrix<F>(t: f64, y: &[f64], dh: f64, rhs: &mut F) -> Result<Vec<f64>, Outcome>
+where
+    F: FnMut(f64, &[f64], &mut [f64]) -> Result<(), Outcome>,
+{
+    let n = y.len();
+    let mut mat = vec![0.0_f64; n * n];
+    let mut y_pert = y.to_vec();
+    let mut f_plus = vec![0.0_f64; n];
+    let mut f_minus = vec![0.0_f64; n];
+
+    for col in 0..n {
+        let orig = y[col];
+        let eps = 1e-7 * (1.0 + orig.abs());
+        y_pert[col] = orig + eps;
+        rhs(t, &y_pert, &mut f_plus)?;
+        y_pert[col] = orig - eps;
+        rhs(t, &y_pert, &mut f_minus)?;
+        y_pert[col] = orig;
+
+        let inv_2eps = 0.5 / eps;
+        for row in 0..n {
+            let j_rc = (f_plus[row] - f_minus[row]) * inv_2eps;
+            let eye = if row == col { 1.0 } else { 0.0 };
+            mat[row * n + col] = eye - dh * j_rc;
+        }
+    }
+    Ok(mat)
+}
+
+/// Solves dense linear system `A x = b` (`n × n`, row-major) via Gaussian
+/// elimination with partial pivoting (pure safe Rust, zero external deps).
+fn solve_linear_system(n: usize, mat: &[f64], rhs: &[f64]) -> Option<Vec<f64>> {
+    let mut work = mat.to_vec();
+    let mut sol_rhs = rhs.to_vec();
+
+    for pivot_col in 0..n {
+        let mut pivot_row = pivot_col;
+        let mut pivot_abs = work[pivot_col * n + pivot_col].abs();
+        for row in (pivot_col + 1)..n {
+            let cand = work[row * n + pivot_col].abs();
+            if cand > pivot_abs {
+                pivot_abs = cand;
+                pivot_row = row;
+            }
+        }
+        if !pivot_abs.is_finite() || pivot_abs <= 1e-30 {
+            return None;
+        }
+        if pivot_row != pivot_col {
+            for col in pivot_col..n {
+                work.swap(pivot_col * n + col, pivot_row * n + col);
+            }
+            sol_rhs.swap(pivot_col, pivot_row);
+        }
+        let diag = work[pivot_col * n + pivot_col];
+        for row in (pivot_col + 1)..n {
+            let factor = work[row * n + pivot_col] / diag;
+            work[row * n + pivot_col] = 0.0;
+            for col in (pivot_col + 1)..n {
+                work[row * n + col] -= factor * work[pivot_col * n + col];
+            }
+            sol_rhs[row] -= factor * sol_rhs[pivot_col];
+        }
+    }
+
+    let mut result = vec![0.0_f64; n];
+    for row in (0..n).rev() {
+        let mut sum = sol_rhs[row];
+        for col in (row + 1)..n {
+            sum -= work[row * n + col] * result[col];
+        }
+        let diag = work[row * n + row];
+        if !diag.is_finite() || diag.abs() <= 1e-30 {
+            return None;
+        }
+        let val = sum / diag;
+        if !val.is_finite() {
+            return None;
+        }
+        result[row] = val;
+    }
+    Some(result)
 }

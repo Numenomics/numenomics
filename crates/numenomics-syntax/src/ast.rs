@@ -9,9 +9,84 @@ pub struct SourceFile {
     pub module: Option<ModulePath>,
     /// `import ...` declarations.
     pub imports: Vec<ImportDecl>,
+    /// Pure deterministic `fn ...` definitions.
+    pub functions: Vec<FnDef>,
+    /// User-defined `dist ...` definitions.
+    pub dists: Vec<DistDef>,
     /// `model ...` definitions in declaration order.
     pub models: Vec<ModelDef>,
     /// Full file span.
+    pub span: SourceSpan,
+}
+
+/// Parameter declaration in a pure `fn` or custom `dist` definition.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FnParam {
+    /// Parameter name.
+    pub name: String,
+    /// Optional type annotation.
+    pub ty: Option<TypeExpr>,
+    /// Source span.
+    pub span: SourceSpan,
+}
+
+/// Statement inside a pure `fn` or custom `dist` body.
+#[derive(Debug, Clone, PartialEq)]
+pub enum FnStmt {
+    /// Local deterministic binding: `z = logit(x)`.
+    Bind {
+        /// Bound variable name.
+        name: String,
+        /// Optional type annotation.
+        ty: Option<TypeExpr>,
+        /// Right-hand expression.
+        value: Expr,
+        /// Source span.
+        span: SourceSpan,
+    },
+    /// Explicit return statement: `return expr`.
+    Return {
+        /// Returned expression.
+        value: Expr,
+        /// Source span.
+        span: SourceSpan,
+    },
+    /// Trailing expression value (implicit return).
+    Expr {
+        /// Expression value.
+        value: Expr,
+        /// Source span.
+        span: SourceSpan,
+    },
+}
+
+/// Top-level pure deterministic function: `fn name(params) [-> ret_ty] { body }`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FnDef {
+    /// Function name.
+    pub name: String,
+    /// Value parameters (optional type annotations).
+    pub params: Vec<FnParam>,
+    /// Optional return type annotation.
+    pub return_ty: Option<TypeExpr>,
+    /// Pure body statements.
+    pub body: Vec<FnStmt>,
+    /// Source span.
+    pub span: SourceSpan,
+}
+
+/// Top-level user-defined custom distribution: `dist name(params) |y| { body }`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DistDef {
+    /// Distribution name.
+    pub name: String,
+    /// Distribution parameter declarations.
+    pub params: Vec<FnParam>,
+    /// Target value binder name (`|y|`).
+    pub value_var: String,
+    /// Pure log-density body statements.
+    pub body: Vec<FnStmt>,
+    /// Source span.
     pub span: SourceSpan,
 }
 
@@ -405,6 +480,24 @@ pub enum ExprKind {
         body: Box<Expr>,
         /// `true` for `scan_all`, `false` for `scan` (final).
         collect_all: bool,
+    },
+    /// User-defined symbolic ODE solver expression:
+    /// `ode_rk45(y0, t0, ts) with |t, y| { rhs }` or `ode_bdf(y0, t0, ts) with |t, y| { rhs }`.
+    UserOde {
+        /// `true` for stiff `ode_bdf`, `false` for explicit `ode_rk45`.
+        stiff: bool,
+        /// Initial state vector expression `y0`.
+        y0: Box<Expr>,
+        /// Initial scalar time expression `t0`.
+        t0: Box<Expr>,
+        /// Output time grid expression `ts`.
+        ts: Box<Expr>,
+        /// Scalar time binder name (`t`).
+        time_var: String,
+        /// State vector binder name (`y`).
+        state_var: String,
+        /// Symbolic RHS expression returning `dy/dt`.
+        rhs: Box<Expr>,
     },
     /// Parenthesized expression (preserved for clean precedence formatting).
     Paren(Box<Expr>),

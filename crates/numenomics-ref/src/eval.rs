@@ -14,6 +14,7 @@ use numenomics_model::{
     Atom, DimId, DistFamily, DistModifier, Dtype, Evaluator, ExprId, ExprKind, FactorKind,
     FaultKind, GpKernel, Layout, LinOp, Literal, MapOp, Model, Outcome, ScanOutput, Size,
     SourceSpan, Support, VEC_LIKE_KERNEL, VarId, VarKind, VarLayout, is_ode_kernel,
+    parse_user_ode_kernel,
 };
 use std::collections::BTreeMap;
 
@@ -1353,6 +1354,8 @@ impl<'a> EvalContext<'a> {
                         evaluated.push(self.eval_expr(a)?);
                     }
                     crate::ode::eval_ode_kernel(&kernel.0, &evaluated, site)
+                } else if let Some((stiff, ode_id)) = parse_user_ode_kernel(&kernel.0) {
+                    self.eval_user_ode(&kernel.0, stiff, ode_id, &args, site)
                 } else if kernel.0 == VEC_LIKE_KERNEL {
                     if args.len() < 2 {
                         return Err(Outcome::Fault {
@@ -1406,6 +1409,126 @@ impl<'a> EvalContext<'a> {
                 }
             }
         }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn eval_user_ode(
+        &mut self,
+        kernel: &str,
+        stiff: bool,
+        ode_id: u32,
+        args: &[ExprId],
+        site: SourceSpan,
+    ) -> Result<Tensor, Outcome> {
+        if args.len() != 3 {
+            return Err(Outcome::Fault {
+                site,
+                kind: FaultKind::DimensionMismatch,
+                message: format!(
+                    "user ODE kernel `{kernel}` expects 3 arguments (y0, t0, ts), got {}",
+                    args.len()
+                ),
+            });
+        }
+        let y0_t = self.eval_expr(args[0])?;
+        let init_time_t = self.eval_expr(args[1])?;
+        let grid_times_t = self.eval_expr(args[2])?;
+        if y0_t.dims.len() != 1 || grid_times_t.dims.len() != 1 {
+            return Err(Outcome::Fault {
+                site,
+                kind: FaultKind::DimensionMismatch,
+                message: format!("user ODE kernel `{kernel}` expects 1D y0 and ts tensors"),
+            });
+        }
+        let state_dim = y0_t.dims[0];
+        let time_dim = grid_times_t.dims[0];
+        let y0 = y0_t.to_f64_vec(site)?;
+        let t0 = init_time_t.to_scalar(site)?.as_f64(site)?;
+        let ts = grid_times_t.to_f64_vec(site)?;
+        crate::ode::validate_time_grid(t0, &ts, site)?;
+        crate::ode::validate_finite_slice(&y0, "y0", kernel, site)?;
+
+        let Some(ode_def) = self.model.user_ode(ode_id).cloned() else {
+            return Err(Outcome::Fault {
+                site,
+                kind: FaultKind::MissingBinding,
+                message: format!("missing UserOdeDef id {ode_id} for `{kernel}`"),
+            });
+        };
+        if ode_def.stiff != stiff {
+            return Err(Outcome::Fault {
+                site,
+                kind: FaultKind::UnsupportedOperation,
+                message: format!("stiffness mismatch for user ODE kernel `{kernel}`"),
+            });
+        }
+
+        let prev_time = self.vars.get(&ode_def.time_var).cloned();
+        let prev_state = self.vars.get(&ode_def.state_var).cloned();
+        let state_shape = vec![y0.len()];
+        let time_var = ode_def.time_var;
+        let state_var = ode_def.state_var;
+        let rhs_expr = ode_def.rhs;
+        let rhs_dim = ode_def.state_dim;
+
+        let mut eval_rhs = |t: f64, y: &[f64], dy: &mut [f64]| -> Result<(), Outcome> {
+            self.vars.insert(time_var, Tensor::scalar(Scalar::Real(t)));
+            self.vars.insert(
+                state_var,
+                Tensor::from_f64(vec![rhs_dim], state_shape.clone(), y),
+            );
+            let out = self.eval_expr(rhs_expr)?;
+            if out.shape != state_shape {
+                return Err(Outcome::Fault {
+                    site,
+                    kind: FaultKind::DimensionMismatch,
+                    message: format!(
+                        "user ODE RHS `{kernel}` expected shape {state_shape:?}, got {:?}",
+                        out.shape
+                    ),
+                });
+            }
+            for (dst, &src) in dy.iter_mut().zip(&out.data) {
+                let v = src.as_f64(site)?;
+                if !v.is_finite() {
+                    return Err(Outcome::Fault {
+                        site,
+                        kind: if v.is_nan() {
+                            FaultKind::NaN
+                        } else {
+                            FaultKind::Infinity
+                        },
+                        message: format!("non-finite entry from user ODE RHS `{kernel}`"),
+                    });
+                }
+                *dst = v;
+            }
+            Ok(())
+        };
+
+        let result = if stiff {
+            crate::ode::solve_trbdf2_general(&y0, t0, &ts, site, &mut eval_rhs)
+        } else {
+            crate::ode::solve_dopri5(&y0, t0, &ts, site, &mut eval_rhs)
+        };
+
+        if let Some(prev) = prev_time {
+            self.vars.insert(time_var, prev);
+        } else {
+            self.vars.remove(&time_var);
+        }
+        if let Some(prev) = prev_state {
+            self.vars.insert(state_var, prev);
+        } else {
+            self.vars.remove(&state_var);
+        }
+
+        let out_data = result?;
+        Ok(Tensor::from_f64(
+            vec![time_dim, state_dim],
+            vec![ts.len(), y0.len()],
+            &out_data,
+        ))
     }
 
     #[allow(clippy::too_many_lines)]

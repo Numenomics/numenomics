@@ -246,3 +246,83 @@ fn lsp_byte_offset_and_stdio_framing_roundtrip() {
     assert_eq!(decoded, msg);
     assert!(read_lsp_frame(&mut reader).expect("eof read").is_none());
 }
+
+#[test]
+fn lsp_formatting_multiline_unicode_comments_and_idempotence() {
+    let mut server = LspServer::new();
+    let uri = "file:///models/unicode_fmt.num";
+    // Intentional non-canonical spacing + Unicode `→` / `μ` + multi-line comment (no trailing newline).
+    let unformatted = "model schools[School,Obs](school:index[School][Obs],y:real[Obs]){\n  // Prior for μ → center\n  mu~normal(0,5)\n  /* block comment: τ → scale */\n  tau:positive~half_normal(5)\n  plate g in School{alpha[g]~normal(mu,tau)}\n  plate i in Obs{observe y[i]~normal(alpha[school[i]],1)}\n} // end μ → Ω";
+
+    let open_replies = server.handle_message(&json!({
+        "jsonrpc": "2.0",
+        "method": "textDocument/didOpen",
+        "params": {
+            "textDocument": {
+                "uri": uri,
+                "languageId": "num",
+                "version": 1,
+                "text": unformatted,
+            }
+        }
+    }));
+    assert!(
+        find_diagnostics(&open_replies).is_empty(),
+        "valid model with Unicode comments must emit 0 diagnostics"
+    );
+
+    let first_fmt = server.handle_message(&json!({
+        "jsonrpc": "2.0",
+        "id": 10,
+        "method": "textDocument/formatting",
+        "params": { "textDocument": { "uri": uri } }
+    }));
+    let first_edits = first_fmt[0]["result"]
+        .as_array()
+        .expect("formatting edits must be array");
+    assert_eq!(first_edits.len(), 1);
+    let edit = &first_edits[0];
+    let last_line = unformatted.lines().last().expect("last line");
+    let expected_end_utf16 = u32::try_from(last_line.encode_utf16().count()).expect("utf16 len");
+    let expected_end_line =
+        u32::try_from(unformatted.lines().count() - 1).expect("line count fits u32");
+    assert_eq!(edit["range"]["start"]["line"], 0);
+    assert_eq!(edit["range"]["start"]["character"], 0);
+    assert_eq!(edit["range"]["end"]["line"], expected_end_line);
+    assert_eq!(edit["range"]["end"]["character"], expected_end_utf16);
+    assert_ne!(
+        expected_end_utf16,
+        u32::try_from(last_line.len()).expect("byte len"),
+        "Unicode end character must count UTF-16 code units, not UTF-8 bytes"
+    );
+
+    let formatted_once = edit["newText"].as_str().expect("newText string").to_owned();
+    assert_eq!(formatted_once, format_source(unformatted).expect("format"));
+
+    // Formatting the canonical output must be idempotent (no-op edit list).
+    server.handle_message(&json!({
+        "jsonrpc": "2.0",
+        "method": "textDocument/didChange",
+        "params": {
+            "textDocument": { "uri": uri, "version": 2 },
+            "contentChanges": [{ "text": formatted_once }],
+        }
+    }));
+    let second_fmt = server.handle_message(&json!({
+        "jsonrpc": "2.0",
+        "id": 11,
+        "method": "textDocument/formatting",
+        "params": { "textDocument": { "uri": uri } }
+    }));
+    let second_edits = second_fmt[0]["result"]
+        .as_array()
+        .expect("second formatting edits must be array");
+    assert!(
+        second_edits.is_empty(),
+        "second formatting pass must be idempotent no-op, got: {second_edits:?}"
+    );
+    assert_eq!(
+        format_source(&formatted_once).expect("reformat"),
+        formatted_once
+    );
+}

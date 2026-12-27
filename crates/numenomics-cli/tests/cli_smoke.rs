@@ -1,6 +1,6 @@
 //! In-process smoke tests exercising all six RFC-000 §9.1 CLI subcommands.
 
-use numenomics_cli::run_cli;
+use numenomics_cli::{run_cli, run_cli_with_stdin};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -49,6 +49,9 @@ impl TempDir {
 
     fn write(&self, name: &str, contents: &str) -> PathBuf {
         let file = self.path.join(name);
+        if let Some(parent) = file.parent() {
+            fs::create_dir_all(parent).expect("create parent dirs");
+        }
         fs::write(&file, contents).expect("write temp file");
         file
     }
@@ -185,4 +188,78 @@ fn cli_smoke_sbc_command() {
         qs.iter().any(|q| q["name"] == "joint_log_lik"),
         "expected joint_log_lik in {qs:?}"
     );
+}
+
+#[test]
+fn cli_fmt_recursive_dir_check_write_json_and_stdin() {
+    let dir = TempDir::new("fmt_dir");
+    let root_str = dir.path.to_str().expect("utf8 dir");
+    let messy_a =
+        "model alpha[Obs](y:real[Obs]){mu~normal(0,1)plate i in Obs{observe y[i]~normal(mu,1)}}";
+    let messy_b = "model beta{x:positive~exponential(1)}";
+    let path_a = dir.write("a.num", messy_a);
+    let path_b = dir.write("nested/b.num", messy_b);
+
+    // Files that MUST be ignored by recursive directory discovery.
+    dir.write("README.md", "not a num model");
+    dir.write(".git/ignored.num", "model broken {{{");
+    dir.write("target/ignored.num", "model broken {{{");
+    dir.write("node_modules/ignored.num", "model broken {{{");
+    dir.write(".astro/ignored.num", "model broken {{{");
+
+    // 1. Directory without --check/--write refuses to dump multiple files to stdout.
+    let no_mode_err = run_cli(&s(&["fmt", root_str])).expect_err("must require --check or --write");
+    assert!(
+        no_mode_err.contains("--check") && no_mode_err.contains("--write"),
+        "expected helpful error, got: {no_mode_err}"
+    );
+
+    // 2. Recursive --check fails cleanly listing both unformatted .num files.
+    let check_err = run_cli(&s(&["fmt", root_str, "--check"])).expect_err("must fail check");
+    assert!(
+        check_err.contains(path_a.to_str().expect("utf8 path_a"))
+            && check_err.contains(path_b.to_str().expect("utf8 path_b")),
+        "expected unformatted paths in check output:\n{check_err}"
+    );
+    assert!(
+        !check_err.contains("ignored.num") && !check_err.contains("README.md"),
+        "ignored files must not appear in check output:\n{check_err}"
+    );
+
+    // 3. Recursive --write formats all nested .num files in place.
+    let write_json =
+        run_cli(&s(&["fmt", root_str, "--write", "--json"])).expect("fmt --write --json");
+    let write_doc: serde_json::Value =
+        serde_json::from_str(&write_json).expect("valid fmt write JSON");
+    assert_eq!(write_doc["ok"], true, "write doc:\n{write_json}");
+    assert_eq!(write_doc["checked"], 2, "write doc:\n{write_json}");
+    assert_eq!(write_doc["changed"], 2, "write doc:\n{write_json}");
+
+    // 4. Subsequent --check --json reports ok: true, checked: 2, changed: 0.
+    let after_json =
+        run_cli(&s(&["fmt", root_str, "--check", "--json"])).expect("fmt --check --json");
+    let after_doc: serde_json::Value =
+        serde_json::from_str(&after_json).expect("valid fmt after JSON");
+    assert_eq!(after_doc["ok"], true, "after doc:\n{after_json}");
+    assert_eq!(after_doc["checked"], 2, "after doc:\n{after_json}");
+    assert_eq!(after_doc["changed"], 0, "after doc:\n{after_json}");
+    let files = after_doc["files"].as_array().expect("files array");
+    assert_eq!(files.len(), 2, "after doc:\n{after_json}");
+
+    // 5. Stdin mode (`-` and `--stdin --check`).
+    let formatted_stdin = run_cli_with_stdin(&s(&["fmt", "-"]), Some(messy_b)).expect("fmt -");
+    assert!(
+        formatted_stdin.contains("model beta() {\n    x: positive ~ exponential(1)\n}\n"),
+        "stdin formatted:\n{formatted_stdin}"
+    );
+    let stdin_dirty =
+        run_cli_with_stdin(&s(&["fmt", "--stdin", "--check", "--json"]), Some(messy_b))
+            .expect_err("dirty stdin must fail --check");
+    let dirty_doc: serde_json::Value =
+        serde_json::from_str(&stdin_dirty).expect("valid dirty stdin JSON");
+    assert_eq!(dirty_doc["ok"], false, "dirty stdin:\n{stdin_dirty}");
+    assert_eq!(dirty_doc["changed"], 1, "dirty stdin:\n{stdin_dirty}");
+
+    run_cli_with_stdin(&s(&["fmt", "-", "--check"]), Some(&formatted_stdin))
+        .expect("canonical stdin passes --check");
 }

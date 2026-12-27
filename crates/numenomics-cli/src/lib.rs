@@ -16,10 +16,11 @@ use numenomics_passes::{BoundData, CompileOptions, CompiledPlan, ReducedPosterio
 use numenomics_ref::{DataEnv, ParamEnv, RefInterpreter};
 use numenomics_syntax::{CompileError, ModuleRegistry, compile_source, format_source};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::PI;
 use std::fmt::Write as _;
 use std::fs;
+use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -35,7 +36,7 @@ USAGE:
 
 COMMANDS:
     check   <file.num> [--model <name>] [--json]
-    fmt     <file.num> [--check] [--write]
+    fmt     <file.num|dir|->... [--stdin] [--check] [--write] [--json]
     explain <file.num> [--model <name>] [--data <data.json>] [--optimize <0..7>] [--json]
     sample  <file.num> --data <data.json> [--model <name>] [--chains N] [--warmup N] [--draws N] [--seed S] [--json]
     sbc     <file.num> --data <data.json> [--model <name>] [--sims N] [--chains N] [--warmup N] [--draws N] [--seed S] [--json]
@@ -80,13 +81,18 @@ pub struct CheckArgs {
 
 /// Arguments for `numenomics fmt`.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct FmtArgs {
-    /// Path to `.num` source file.
-    pub file: PathBuf,
-    /// Fail without writing if the file is not already canonically formatted.
+    /// Paths to `.num` files or directories to format recursively.
+    pub paths: Vec<PathBuf>,
+    /// Read `.num` source from stdin instead of files.
+    pub stdin: bool,
+    /// Fail without writing if any input is not already canonically formatted.
     pub check: bool,
-    /// Rewrite the file in place with canonical formatting.
+    /// Rewrite files in place with canonical formatting.
     pub write: bool,
+    /// Emit structured JSON output for CI and agents.
+    pub json: bool,
 }
 
 /// Arguments for `numenomics explain`.
@@ -177,12 +183,21 @@ pub struct BisectArgs {
 /// Executes the `numenomics` CLI for `args` (excluding `argv[0]`).
 ///
 /// # Errors
-/// Returns a human-readable (or JSON, for `check --json`) error string on
+/// Returns a human-readable (or JSON, for `check --json` / `fmt --json`) error string on
 /// argument, I/O, parse, check, certificate, audit, or sampling failures.
 pub fn run_cli(args: &[String]) -> Result<String, String> {
+    run_cli_with_stdin(args, None)
+}
+
+/// Executes the `numenomics` CLI using an optional in-memory stdin buffer (for `fmt -`/`--stdin`).
+///
+/// # Errors
+/// Returns a human-readable (or JSON, for `check --json` / `fmt --json`) error string on
+/// argument, I/O, parse, check, certificate, audit, or sampling failures.
+pub fn run_cli_with_stdin(args: &[String], stdin_text: Option<&str>) -> Result<String, String> {
     match parse_command(args)? {
         Command::Check(a) => cmd_check(&a),
-        Command::Fmt(a) => cmd_fmt(&a),
+        Command::Fmt(a) => cmd_fmt(&a, stdin_text),
         Command::Explain(a) => cmd_explain(&a),
         Command::Sample(a) => cmd_sample(&a),
         Command::Sbc(a) => cmd_sbc(&a),
@@ -520,33 +535,333 @@ pub(crate) fn compile_error_to_json(file_label: Option<&str>, err: &CompileError
     doc
 }
 
-fn cmd_fmt(args: &FmtArgs) -> Result<String, String> {
+fn cmd_fmt(args: &FmtArgs, stdin_text: Option<&str>) -> Result<String, String> {
     if args.check && args.write {
         return Err("`fmt` accepts either `--check` or `--write`, not both".to_owned());
     }
-    let src = read_source(&args.file)?;
+    if args.stdin {
+        if !args.paths.is_empty() {
+            return Err(
+                "`fmt` with `-`/`--stdin` does not accept file or directory paths".to_owned(),
+            );
+        }
+        if args.write {
+            return Err("`fmt --stdin` cannot be combined with `--write`".to_owned());
+        }
+        return cmd_fmt_stdin(args, stdin_text);
+    }
+    if args.paths.is_empty() {
+        return Err("missing <file.num | dir | -> for `fmt`".to_owned());
+    }
+
+    let (files, saw_directory) = collect_num_files(&args.paths)?;
+    let single_file = !saw_directory && args.paths.len() == 1 && files.len() == 1;
+
+    if !args.check && !args.write {
+        if single_file {
+            return format_single_stdout(&files[0], args.json);
+        }
+        return Err(
+            "formatting multiple files or a directory requires `--check` or `--write` (pass a single file or `-` to print formatted output to stdout)".to_owned(),
+        );
+    }
+
+    format_batch(&files, args.check, args.write, args.json)
+}
+
+fn cmd_fmt_stdin(args: &FmtArgs, stdin_text: Option<&str>) -> Result<String, String> {
+    let src = if let Some(text) = stdin_text {
+        std::borrow::Cow::Borrowed(text)
+    } else {
+        let mut buf = String::new();
+        io::stdin()
+            .read_to_string(&mut buf)
+            .map_err(|e| format!("failed to read stdin: {e}"))?;
+        std::borrow::Cow::Owned(buf)
+    };
+
     let formatted = format_source(&src).map_err(|e| e.to_string())?;
+    let changed = src.as_ref() != formatted.as_str();
 
     if args.check {
-        if src == formatted {
-            Ok(format!(
-                "OK: {} is canonically formatted\n",
-                args.file.display()
-            ))
-        } else {
-            Err(format!(
-                "{} is not canonically formatted (run `numenomics fmt {} --write`)",
-                args.file.display(),
-                args.file.display()
-            ))
+        let status = if changed { "needs_format" } else { "ok" };
+        if args.json {
+            let doc = json!({
+                "ok": !changed,
+                "checked": 1,
+                "changed": usize::from(changed),
+                "files": [{
+                    "path": "<stdin>",
+                    "status": status,
+                    "changed": changed,
+                }],
+            });
+            let text = fmt_json_string(&doc)?;
+            return if changed { Err(text) } else { Ok(text) };
         }
-    } else if args.write {
-        fs::write(&args.file, &formatted)
-            .map_err(|e| format!("failed to write `{}`: {e}", args.file.display()))?;
-        Ok(format!("Formatted {}\n", args.file.display()))
-    } else {
-        Ok(formatted)
+        return if changed {
+            Err("<stdin> is not canonically formatted (pipe through `numenomics fmt -`)".to_owned())
+        } else {
+            Ok("OK: <stdin> is canonically formatted\n".to_owned())
+        };
     }
+
+    if args.json {
+        let status = if changed { "needs_format" } else { "ok" };
+        let doc = json!({
+            "ok": true,
+            "checked": 1,
+            "changed": usize::from(changed),
+            "formatted": formatted,
+            "files": [{
+                "path": "<stdin>",
+                "status": status,
+                "changed": changed,
+            }],
+        });
+        return fmt_json_string(&doc);
+    }
+
+    Ok(formatted)
+}
+
+fn format_single_stdout(path: &Path, emit_json: bool) -> Result<String, String> {
+    let src = read_source(path)?;
+    let formatted = format_source(&src).map_err(|e| format!("{}: {e}", path.display()))?;
+    if !emit_json {
+        return Ok(formatted);
+    }
+    let changed = src != formatted;
+    let status = if changed { "needs_format" } else { "ok" };
+    let doc = json!({
+        "ok": true,
+        "checked": 1,
+        "changed": usize::from(changed),
+        "formatted": formatted,
+        "files": [{
+            "path": path.display().to_string(),
+            "status": status,
+            "changed": changed,
+        }],
+    });
+    fmt_json_string(&doc)
+}
+
+struct FmtFileOutcome {
+    path_display: String,
+    changed: bool,
+    error: Option<String>,
+}
+
+fn format_batch(
+    files: &[PathBuf],
+    check: bool,
+    write: bool,
+    emit_json: bool,
+) -> Result<String, String> {
+    let mut outcomes = Vec::with_capacity(files.len());
+    let mut changed_count = 0usize;
+    let mut error_count = 0usize;
+
+    for path in files {
+        let path_display = path.display().to_string();
+        match format_one_file(path, write) {
+            Ok(changed) => {
+                if changed {
+                    changed_count += 1;
+                }
+                outcomes.push(FmtFileOutcome {
+                    path_display,
+                    changed,
+                    error: None,
+                });
+            }
+            Err(err) => {
+                error_count += 1;
+                outcomes.push(FmtFileOutcome {
+                    path_display,
+                    changed: false,
+                    error: Some(err),
+                });
+            }
+        }
+    }
+
+    let checked_count = files.len();
+    let ok = error_count == 0 && (!check || changed_count == 0);
+
+    let text = if emit_json {
+        let entries: Vec<Value> = outcomes
+            .iter()
+            .map(|outcome| {
+                let status = if outcome.error.is_some() {
+                    "error"
+                } else if !outcome.changed {
+                    "ok"
+                } else if write {
+                    "formatted"
+                } else {
+                    "needs_format"
+                };
+                let mut entry = json!({
+                    "path": outcome.path_display,
+                    "status": status,
+                    "changed": outcome.changed,
+                });
+                if let (Some(err), Some(obj)) = (&outcome.error, entry.as_object_mut()) {
+                    obj.insert("error".to_owned(), Value::String(err.clone()));
+                }
+                entry
+            })
+            .collect();
+        let doc = json!({
+            "ok": ok,
+            "checked": checked_count,
+            "changed": changed_count,
+            "files": entries,
+        });
+        fmt_json_string(&doc)?
+    } else {
+        fmt_text_report(&outcomes, checked_count, changed_count, error_count, check)
+    };
+
+    if ok { Ok(text) } else { Err(text) }
+}
+
+fn format_one_file(path: &Path, write: bool) -> Result<bool, String> {
+    let src = read_source(path)?;
+    let formatted = format_source(&src).map_err(|e| e.to_string())?;
+    let changed = src != formatted;
+    if write && changed {
+        fs::write(path, &formatted)
+            .map_err(|e| format!("failed to write `{}`: {e}", path.display()))?;
+    }
+    Ok(changed)
+}
+
+fn fmt_text_report(
+    outcomes: &[FmtFileOutcome],
+    checked_count: usize,
+    changed_count: usize,
+    error_count: usize,
+    check: bool,
+) -> String {
+    if checked_count == 1 && error_count == 0 {
+        let outcome = &outcomes[0];
+        if check {
+            return if outcome.changed {
+                format!(
+                    "{} is not canonically formatted (run `numenomics fmt {} --write`)",
+                    outcome.path_display, outcome.path_display
+                )
+            } else {
+                format!("OK: {} is canonically formatted\n", outcome.path_display)
+            };
+        }
+        return if outcome.changed {
+            format!("Formatted {}\n", outcome.path_display)
+        } else {
+            format!(
+                "OK: {} already canonically formatted\n",
+                outcome.path_display
+            )
+        };
+    }
+
+    let mut out = String::new();
+    for outcome in outcomes {
+        if let Some(err) = &outcome.error {
+            let _ = writeln!(out, "error {}: {err}", outcome.path_display);
+        } else if outcome.changed {
+            if check {
+                let _ = writeln!(out, "would reformat {}", outcome.path_display);
+            } else {
+                let _ = writeln!(out, "Formatted {}", outcome.path_display);
+            }
+        }
+    }
+
+    if error_count > 0 {
+        let _ = writeln!(
+            out,
+            "{error_count} error(s) while formatting {checked_count} file(s)"
+        );
+    } else if check {
+        if changed_count == 0 {
+            let _ = writeln!(out, "OK: {checked_count} file(s) are canonically formatted");
+        } else {
+            let _ = writeln!(
+                out,
+                "{changed_count} of {checked_count} file(s) are not canonically formatted (run `numenomics fmt --write <paths>`)"
+            );
+        }
+    } else {
+        let _ = writeln!(out, "Formatted {changed_count} of {checked_count} file(s)");
+    }
+    out
+}
+
+fn fmt_json_string(doc: &Value) -> Result<String, String> {
+    serde_json::to_string_pretty(doc).map_err(|e| format!("JSON serialization failed: {e}"))
+}
+
+fn collect_num_files(paths: &[PathBuf]) -> Result<(Vec<PathBuf>, bool), String> {
+    let mut found = BTreeSet::new();
+    let mut saw_directory = false;
+
+    for path in paths {
+        let meta = fs::metadata(path)
+            .map_err(|e| format!("failed to access path `{}`: {e}", path.display()))?;
+        if meta.is_dir() {
+            saw_directory = true;
+            visit_num_dir(path, &mut found)?;
+        } else if meta.is_file() {
+            found.insert(path.clone());
+        } else {
+            return Err(format!(
+                "unsupported path `{}`: expected file or directory",
+                path.display()
+            ));
+        }
+    }
+
+    Ok((found.into_iter().collect(), saw_directory))
+}
+
+fn visit_num_dir(dir: &Path, found: &mut BTreeSet<PathBuf>) -> Result<(), String> {
+    let entries = fs::read_dir(dir)
+        .map_err(|e| format!("failed to read directory `{}`: {e}", dir.display()))?;
+    let mut child_paths = Vec::new();
+    for entry in entries {
+        let entry =
+            entry.map_err(|e| format!("failed to read entry in `{}`: {e}", dir.display()))?;
+        child_paths.push(entry.path());
+    }
+    child_paths.sort();
+
+    for child in child_paths {
+        let file_type = fs::symlink_metadata(&child)
+            .map_err(|e| format!("failed to inspect `{}`: {e}", child.display()))?
+            .file_type();
+        if file_type.is_dir() {
+            let should_skip = child
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(should_skip_dir);
+            if !should_skip {
+                visit_num_dir(&child, found)?;
+            }
+        } else if file_type.is_file()
+            && child.extension().and_then(|ext| ext.to_str()) == Some("num")
+        {
+            found.insert(child);
+        }
+    }
+    Ok(())
+}
+
+fn should_skip_dir(name: &str) -> bool {
+    name.starts_with('.') || matches!(name, "target" | "node_modules")
 }
 
 pub(crate) fn explain_model_json(
@@ -1289,24 +1604,45 @@ fn parse_check(args: &[String]) -> Result<CheckArgs, String> {
 }
 
 fn parse_fmt(args: &[String]) -> Result<FmtArgs, String> {
-    let mut file: Option<PathBuf> = None;
+    let mut paths = Vec::new();
+    let mut stdin = false;
     let mut check = false;
     let mut write = false;
+    let mut json = false;
 
     for arg in args {
         match arg.as_str() {
             "--check" => check = true,
             "--write" => write = true,
+            "--json" => json = true,
+            "-" | "--stdin" => stdin = true,
             s if s.starts_with('-') => return Err(format!("unknown flag `{s}` for `fmt`")),
-            s if file.is_none() => file = Some(PathBuf::from(s)),
-            s => return Err(format!("unexpected positional argument `{s}` for `fmt`")),
+            s => paths.push(PathBuf::from(s)),
         }
     }
 
+    if check && write {
+        return Err("`fmt` accepts either `--check` or `--write`, not both".to_owned());
+    }
+    if stdin {
+        if !paths.is_empty() {
+            return Err(
+                "`fmt` with `-`/`--stdin` does not accept file or directory paths".to_owned(),
+            );
+        }
+        if write {
+            return Err("`fmt --stdin` cannot be combined with `--write`".to_owned());
+        }
+    } else if paths.is_empty() {
+        return Err("missing <file.num | dir | -> for `fmt`".to_owned());
+    }
+
     Ok(FmtArgs {
-        file: file.ok_or_else(|| "missing <file.num> for `fmt`".to_owned())?,
+        paths,
+        stdin,
         check,
         write,
+        json,
     })
 }
 
