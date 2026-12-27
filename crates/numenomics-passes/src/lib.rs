@@ -10,6 +10,7 @@ pub mod fp_stabilize;
 pub mod hmm_marginal;
 pub mod logquad;
 pub mod logquad_mv;
+pub mod logquad_nc;
 mod lower_density;
 pub mod non_center;
 pub mod plan;
@@ -20,14 +21,20 @@ pub use fp_stabilize::{FpStabilizeRewrite, stabilize_fp_expressions};
 pub use hmm_marginal::{HmmMarginalElimination, eliminate_hmm_marginal};
 pub use logquad::{BlockDiagElimination, derive_bijectors, eliminate_block_diag_logquad};
 pub use logquad_mv::{BlockDiagMvElimination, eliminate_block_diag_mv};
+pub use logquad_nc::{
+    BlockDiagNcMvElimination, NonCenteredMvTerm, eliminate_non_centered_block_diag_logquad,
+    eliminate_non_centered_block_diag_mv,
+};
 pub use non_center::{NonCenterRewrite, non_center_one, non_center_one_with_reserved};
 pub use numenomics_cert::{
     CertError, CertWitness, FpRewriteRule, FpRewriteSite, FpStabilizeWitness, HmmMarginalWitness,
-    LogQuadBlockDiagMvWitness, LogQuadBlockDiagWitness, NonCenterWitness, ObsIndexSpec,
+    LogQuadBlockDiagMvWitness, LogQuadBlockDiagWitness, LogQuadNonCenteredBlockDiagMvWitness,
+    LogQuadNonCenteredBlockDiagWitness, NonCenterWitness, NonCenteredMvTermWitness, ObsIndexSpec,
     RULE_FP_STABILIZE, RULE_HMM_MARGINAL, RULE_LOGQUAD_BLOCK_DIAG, RULE_LOGQUAD_BLOCK_DIAG_MV,
-    RULE_NON_CENTER, RewriteCertificate, THEOREM_FP_STABILIZE, THEOREM_HMM_MARGINAL,
-    THEOREM_LOGQUAD_BLOCK_DIAG, THEOREM_LOGQUAD_BLOCK_DIAG_MV, THEOREM_NON_CENTER,
-    verify_certificate,
+    RULE_LOGQUAD_NC_BLOCK_DIAG, RULE_LOGQUAD_NC_BLOCK_DIAG_MV, RULE_NON_CENTER, RewriteCertificate,
+    THEOREM_FP_STABILIZE, THEOREM_HMM_MARGINAL, THEOREM_LOGQUAD_BLOCK_DIAG,
+    THEOREM_LOGQUAD_BLOCK_DIAG_MV, THEOREM_LOGQUAD_NC_BLOCK_DIAG, THEOREM_LOGQUAD_NC_BLOCK_DIAG_MV,
+    THEOREM_NON_CENTER, verify_certificate,
 };
 pub use plan::{
     CompileOptions, CompiledPlan, CoordinateSpace, PassError, PlanCertificateStep,

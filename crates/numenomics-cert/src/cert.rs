@@ -28,6 +28,19 @@ pub const RULE_LOGQUAD_BLOCK_DIAG_MV: &str = "logquad.block_diag_mv_eliminate";
 /// Canonical Lean 4 theorem proved in `pudding/lean/src/NumenomicsPPL/LogQuadMv.lean`.
 pub const THEOREM_LOGQUAD_BLOCK_DIAG_MV: &str = "NumenomicsPPL.logQuad_blockDiag_mv_sound";
 
+/// Canonical rule identifier for Pass 4 1D non-centered block-diagonal Gaussian elimination.
+pub const RULE_LOGQUAD_NC_BLOCK_DIAG: &str = "logquad.non_centered_block_diag_eliminate";
+
+/// Canonical Lean 4 theorem proved in `pudding/lean/src/NumenomicsPPL/LogQuadNonCentered.lean`.
+pub const THEOREM_LOGQUAD_NC_BLOCK_DIAG: &str = "NumenomicsPPL.logQuad_nonCentered_blockDiag_sound";
+
+/// Canonical rule identifier for Pass 4 multivariate `BlockDiag(k)` non-centered elimination.
+pub const RULE_LOGQUAD_NC_BLOCK_DIAG_MV: &str = "logquad.non_centered_block_diag_mv_eliminate";
+
+/// Canonical Lean 4 theorem proved in `pudding/lean/src/NumenomicsPPL/LogQuadNonCentered.lean`.
+pub const THEOREM_LOGQUAD_NC_BLOCK_DIAG_MV: &str =
+    "NumenomicsPPL.logQuad_nonCentered_blockDiag_mv_sound";
+
 /// Canonical rule identifier for Pass 1 floating-point stabilization.
 pub const RULE_FP_STABILIZE: &str = "fp_stabilize";
 
@@ -193,6 +206,16 @@ fn encode_opt_var(enc: &mut CanonicalEncoder, opt: Option<VarId>) {
     }
 }
 
+fn encode_opt_expr(enc: &mut CanonicalEncoder, opt: Option<ExprId>) {
+    match opt {
+        None => enc.write_tag(0),
+        Some(e) => {
+            enc.write_tag(1);
+            enc.write_u32(e.0);
+        }
+    }
+}
+
 /// Witness payload for [`THEOREM_LOGQUAD_BLOCK_DIAG_MV`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LogQuadBlockDiagMvWitness {
@@ -273,6 +296,108 @@ impl FpStabilizeWitness {
     }
 }
 
+/// Witness payload for [`THEOREM_LOGQUAD_NC_BLOCK_DIAG`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogQuadNonCenteredBlockDiagWitness {
+    /// Eliminated standardized latent variable (`z[plate_dim] ~ normal(0, 1)`).
+    pub eliminated_var: VarId,
+    /// Plate dimension over which `eliminated_var` is independent.
+    pub plate_dim: DimId,
+    /// Factor ID of the standard-normal prior `z[g] ~ normal(0, 1)`.
+    pub prior_factor_id: FactorId,
+    /// Factor ID of the Gaussian observation likelihood `observe y[...] ~ normal(mu + tau * z[...], obs_sd)`.
+    pub obs_factor_id: FactorId,
+    /// Direct plate vs. hierarchical `IndexMap` indexing.
+    pub obs_index: ObsIndexSpec,
+    /// Optional scalar location expression `mu` (`None` denotes implicit `0.0`).
+    pub prior_mean: Option<ExprId>,
+    /// Optional scalar scale expression `tau` (`None` denotes implicit `1.0`; any finite real allowed).
+    pub prior_sd: Option<ExprId>,
+    /// Observed response data variable `y`.
+    pub obs_var: VarId,
+    /// Observation standard deviation expression (`sigma`, `se[i]`, or `se[g[i]]`, strictly positive).
+    pub obs_sd: ExprId,
+    /// Dead deterministic variables depending on `eliminated_var` pruned from `post.deterministic_vars`.
+    pub pruned_det_vars: Vec<VarId>,
+    /// Replacement marginal factor ID in the post-rewrite density.
+    pub marginal_factor_id: FactorId,
+}
+
+impl LogQuadNonCenteredBlockDiagWitness {
+    pub(crate) fn encode_canonical(&self, enc: &mut CanonicalEncoder) {
+        enc.write_u32(self.eliminated_var.0);
+        enc.write_u32(self.plate_dim.0);
+        enc.write_u32(self.prior_factor_id.0);
+        enc.write_u32(self.obs_factor_id.0);
+        self.obs_index.encode_canonical(enc);
+        encode_opt_expr(enc, self.prior_mean);
+        encode_opt_expr(enc, self.prior_sd);
+        enc.write_u32(self.obs_var.0);
+        enc.write_u32(self.obs_sd.0);
+        enc.write_slice(&self.pruned_det_vars, |e, v| e.write_u32(v.0));
+        enc.write_u32(self.marginal_factor_id.0);
+    }
+}
+
+/// One standardized random-effect component inside [`LogQuadNonCenteredBlockDiagMvWitness`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NonCenteredMvTermWitness {
+    /// Eliminated standardized latent variable (`z_r[group_dim] ~ normal(0, 1)`).
+    pub eliminated_var: VarId,
+    /// Factor ID of the standard-normal prior `z_r[g] ~ normal(0, 1)`.
+    pub prior_factor_id: FactorId,
+    /// Optional scalar location expression `mu_r` (`None` denotes implicit `0.0`).
+    pub prior_mean: Option<ExprId>,
+    /// Optional scalar scale expression `tau_r` (`None` denotes implicit `1.0`; any finite real allowed).
+    pub prior_sd: Option<ExprId>,
+    /// Optional per-observation covariate data variable `x_r: real[obs_dim]` (`None` denotes `1.0`).
+    pub covariate_var: Option<VarId>,
+}
+
+impl NonCenteredMvTermWitness {
+    pub(crate) fn encode_canonical(&self, enc: &mut CanonicalEncoder) {
+        enc.write_u32(self.eliminated_var.0);
+        enc.write_u32(self.prior_factor_id.0);
+        encode_opt_expr(enc, self.prior_mean);
+        encode_opt_expr(enc, self.prior_sd);
+        encode_opt_var(enc, self.covariate_var);
+    }
+}
+
+/// Witness payload for [`THEOREM_LOGQUAD_NC_BLOCK_DIAG_MV`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogQuadNonCenteredBlockDiagMvWitness {
+    /// Coupled standardized group random-effect blocks (`K >= 2`), in additive term order.
+    pub terms: Vec<NonCenteredMvTermWitness>,
+    /// Shared group plate dimension (`Group`).
+    pub group_dim: DimId,
+    /// Factor ID of the shared Gaussian observation likelihood.
+    pub obs_factor_id: FactorId,
+    /// Direct plate vs. hierarchical `IndexMap` indexing shared by all terms.
+    pub obs_index: ObsIndexSpec,
+    /// Observed response data variable `y`.
+    pub obs_var: VarId,
+    /// Observation standard deviation expression (`sigma`, `se[i]`, or `se[g[i]]`, strictly positive).
+    pub obs_sd: ExprId,
+    /// Dead deterministic variables depending on eliminated vars pruned from `post.deterministic_vars`.
+    pub pruned_det_vars: Vec<VarId>,
+    /// Replacement marginal factor ID in the post-rewrite density.
+    pub marginal_factor_id: FactorId,
+}
+
+impl LogQuadNonCenteredBlockDiagMvWitness {
+    pub(crate) fn encode_canonical(&self, enc: &mut CanonicalEncoder) {
+        enc.write_slice(&self.terms, |e, term| term.encode_canonical(e));
+        enc.write_u32(self.group_dim.0);
+        enc.write_u32(self.obs_factor_id.0);
+        self.obs_index.encode_canonical(enc);
+        enc.write_u32(self.obs_var.0);
+        enc.write_u32(self.obs_sd.0);
+        enc.write_slice(&self.pruned_det_vars, |e, v| e.write_u32(v.0));
+        enc.write_u32(self.marginal_factor_id.0);
+    }
+}
+
 /// Rule-specific structural witness carried inside a [`RewriteCertificate`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CertWitness {
@@ -287,6 +412,12 @@ pub enum CertWitness {
     LogQuadBlockDiagMv(LogQuadBlockDiagMvWitness),
     /// Floating-point stabilization of expressions (`NumenomicsPPL.soundRewrite_expr_congr`).
     FpStabilize(FpStabilizeWitness),
+    /// 1D non-centered block-diagonal Gaussian elimination
+    /// (`NumenomicsPPL.logQuad_nonCentered_blockDiag_sound`).
+    LogQuadNonCenteredBlockDiag(LogQuadNonCenteredBlockDiagWitness),
+    /// Multivariate `BlockDiag(k)` non-centered multi-block Gaussian elimination
+    /// (`NumenomicsPPL.logQuad_nonCentered_blockDiag_mv_sound`).
+    LogQuadNonCenteredBlockDiagMv(LogQuadNonCenteredBlockDiagMvWitness),
 }
 
 impl CertWitness {
@@ -310,6 +441,14 @@ impl CertWitness {
             }
             Self::FpStabilize(w) => {
                 enc.write_tag(4);
+                w.encode_canonical(enc);
+            }
+            Self::LogQuadNonCenteredBlockDiag(w) => {
+                enc.write_tag(5);
+                w.encode_canonical(enc);
+            }
+            Self::LogQuadNonCenteredBlockDiagMv(w) => {
+                enc.write_tag(6);
                 w.encode_canonical(enc);
             }
         }

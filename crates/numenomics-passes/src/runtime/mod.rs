@@ -11,8 +11,9 @@ mod priors;
 use bijectors::{VarBijector, resolve_var_bijector};
 use hmm::{HmmBlock, bind_hmm_blocks, ffbs_sample, hmm_forward_val_grad};
 use logquad_mv::{
-    BlockDiagMvStats, bind_mv_block, mv_block_val_grad, mv_conditional_moments,
-    reconstruct_mv_block,
+    BlockDiagMvStats, BlockDiagNcMvStats, bind_mv_block, bind_nc_mv_block, mv_block_val_grad,
+    mv_conditional_moments, nc_mv_block_val_grad, nc_mv_conditional_moments, reconstruct_mv_block,
+    reconstruct_nc_mv_block,
 };
 use logquad_scalar::{
     BlockSuffStats, GroupMarginal, IidNormalObs, bind_1d_blocks, bind_iid_normal_obs_factor,
@@ -159,6 +160,7 @@ pub struct ReducedPosterior {
     hmm_blocks: Vec<HmmBlock>,
     blocks: Vec<BlockSuffStats>,
     mv_blocks: Vec<BlockDiagMvStats>,
+    nc_mv_blocks: Vec<BlockDiagNcMvStats>,
     nc_blocks: Vec<NonCenterBlock>,
     nc_obs: Vec<NonCenterObsFactor>,
     compiled_general: Option<LoweredDensity>,
@@ -182,13 +184,24 @@ impl ReducedPosterior {
             }
         }
         for elim in &plan.eliminations {
-            if let CertWitness::LogQuadBlockDiag(w) = &elim.certificate.witness {
-                certified_pass34_factors.insert(w.marginal_factor_id);
+            match &elim.certificate.witness {
+                CertWitness::LogQuadBlockDiag(w) => {
+                    certified_pass34_factors.insert(w.marginal_factor_id);
+                }
+                CertWitness::LogQuadNonCenteredBlockDiag(w) => {
+                    certified_pass34_factors.insert(w.marginal_factor_id);
+                }
+                _ => {}
             }
         }
         for mv in &plan.mv_eliminations {
             if let CertWitness::LogQuadBlockDiagMv(w) = &mv.certificate.witness {
                 certified_pass34_factors.insert(w.marginal_factor);
+            }
+        }
+        for nc_mv in &plan.nc_mv_eliminations {
+            if let CertWitness::LogQuadNonCenteredBlockDiagMv(w) = &nc_mv.certificate.witness {
+                certified_pass34_factors.insert(w.marginal_factor_id);
             }
         }
 
@@ -304,6 +317,10 @@ impl ReducedPosterior {
         for mv in &plan.mv_eliminations {
             mv_blocks.push(bind_mv_block(mv, &plan, &var_c_offset_map, data)?);
         }
+        let mut nc_mv_blocks = Vec::with_capacity(plan.nc_mv_eliminations.len());
+        for nc_mv in &plan.nc_mv_eliminations {
+            nc_mv_blocks.push(bind_nc_mv_block(nc_mv, &plan, &var_c_offset_map, data)?);
+        }
 
         // Build `storage` for all surviving variables whenever all bijectors have
         // static/data bounds (used by `inverse_transform` and hybrid Pass 3/4 VJP).
@@ -332,7 +349,11 @@ impl ReducedPosterior {
                     bijector,
                 }),
                 Err(e) => {
-                    if !hmm_blocks.is_empty() || !blocks.is_empty() || !mv_blocks.is_empty() {
+                    if !hmm_blocks.is_empty()
+                        || !blocks.is_empty()
+                        || !mv_blocks.is_empty()
+                        || !nc_mv_blocks.is_empty()
+                    {
                         return Err(e);
                     }
                     storage_ok = false;
@@ -358,6 +379,7 @@ impl ReducedPosterior {
             hmm_blocks,
             blocks,
             mv_blocks,
+            nc_mv_blocks,
             nc_blocks,
             nc_obs: Vec::new(),
             compiled_general: Some(lowered),
@@ -686,6 +708,10 @@ impl ReducedPosterior {
         for mv in &plan.mv_eliminations {
             mv_blocks.push(bind_mv_block(mv, &plan, &var_c_offset_map, data)?);
         }
+        let mut nc_mv_blocks = Vec::with_capacity(plan.nc_mv_eliminations.len());
+        for nc_mv in &plan.nc_mv_eliminations {
+            nc_mv_blocks.push(bind_nc_mv_block(nc_mv, &plan, &var_c_offset_map, data)?);
+        }
 
         let facts = build_posterior_facts(&plan, data);
 
@@ -700,6 +726,7 @@ impl ReducedPosterior {
             hmm_blocks,
             blocks,
             mv_blocks,
+            nc_mv_blocks,
             nc_blocks,
             nc_obs,
             compiled_general: None,
@@ -825,8 +852,34 @@ impl ReducedPosterior {
         Ok(blk
             .groups
             .iter()
-            .map(|g| g.conditional(mu, tau, sigma))
+            .map(|g| {
+                if blk.is_non_centered {
+                    g.conditional_non_centered(mu, tau, sigma)
+                } else {
+                    g.conditional(mu, tau, sigma)
+                }
+            })
             .collect())
+    }
+
+    /// Computes exact analytical conditional multivariate Gaussian posterior `(mean_g, precision_g)`
+    /// for each group `g` in eliminated non-centered multi-block `block_idx` given `q`.
+    ///
+    /// # Errors
+    /// Returns an error string if `q` has the wrong length, lies outside support,
+    /// or `block_idx` is out of range.
+    #[allow(clippy::type_complexity)]
+    pub fn conditional_nc_mv_moments(
+        &self,
+        q: &[f64],
+        block_idx: usize,
+    ) -> Result<Vec<(Vec<f64>, Vec<f64>)>, String> {
+        let (theta, _) = self.unconstrain_to_constrained(q)?;
+        let blk = self
+            .nc_mv_blocks
+            .get(block_idx)
+            .ok_or_else(|| format!("nc mv block {block_idx} out of range"))?;
+        nc_mv_conditional_moments(blk, &theta)
     }
 
     /// Computes exact analytical conditional multivariate Gaussian posterior
@@ -913,7 +966,10 @@ impl ReducedPosterior {
             if !lp.is_finite() {
                 return Outcome::OutsideSupport;
             }
-            if !self.hmm_blocks.is_empty() || !self.blocks.is_empty() || !self.mv_blocks.is_empty()
+            if !self.hmm_blocks.is_empty()
+                || !self.blocks.is_empty()
+                || !self.mv_blocks.is_empty()
+                || !self.nc_mv_blocks.is_empty()
             {
                 if scratch.theta.len() != self.constrained_dim + 1 {
                     scratch.theta.resize(self.constrained_dim + 1, 0.0);
@@ -986,7 +1042,10 @@ impl ReducedPosterior {
                 g_out.fill(0.0);
                 return Outcome::OutsideSupport;
             }
-            if !self.hmm_blocks.is_empty() || !self.blocks.is_empty() || !self.mv_blocks.is_empty()
+            if !self.hmm_blocks.is_empty()
+                || !self.blocks.is_empty()
+                || !self.mv_blocks.is_empty()
+                || !self.nc_mv_blocks.is_empty()
             {
                 if scratch.theta.len() != self.constrained_dim + 1 {
                     scratch.theta.resize(self.constrained_dim + 1, 0.0);
@@ -1059,6 +1118,9 @@ impl ReducedPosterior {
         }
         for mv in &self.mv_blocks {
             logp += mv_block_val_grad(mv, theta, g_theta, self.plan.model.span)?;
+        }
+        for nc_mv in &self.nc_mv_blocks {
+            logp += nc_mv_block_val_grad(nc_mv, theta, g_theta, self.plan.model.span)?;
         }
         Ok(logp)
     }
@@ -1379,6 +1441,15 @@ impl Posterior for ReducedPosterior {
             draw.values.insert(blk.eliminated_name.clone(), samples);
         }
 
+        // 2a2. Exact QR conditional reconstruction for every non-centered multi-block BlockDiag(k) block
+        for (b_idx, blk) in self.nc_mv_blocks.iter().enumerate() {
+            let mut rng = ReconstructedBlock::GaussianNcMv.stream(seed, b_idx);
+            let per_var = reconstruct_nc_mv_block(blk, &theta, &mut rng)?;
+            for (name, samples) in blk.eliminated_names.iter().zip(per_var) {
+                draw.values.insert(name.clone(), samples);
+            }
+        }
+
         // 2b. Exact FFBS discrete state reconstruction for every Pass 3 HMM block
         for (name, z_path) in self.reconstruct_discrete(q, seed)? {
             #[allow(clippy::cast_precision_loss)]
@@ -1424,6 +1495,7 @@ enum ReconstructedBlock {
     Gaussian = 1,
     GaussianMv = 2,
     HmmPath = 3,
+    GaussianNcMv = 4,
 }
 
 impl ReconstructedBlock {

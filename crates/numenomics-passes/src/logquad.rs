@@ -37,6 +37,9 @@ pub struct BlockDiagElimination {
     pub prior_sd: ExprId,
     /// Observation sd expression (`sigma`, `se[i]`, or `se[g[i]]`).
     pub obs_sd: ExprId,
+    /// `true` when this elimination collapsed a non-centered `z ~ normal(0, 1)` block
+    /// (`NumenomicsPPL.logQuad_nonCentered_blockDiag_sound`); `false` for centered `alpha ~ normal(mu, tau)`.
+    pub is_non_centered: bool,
     /// Verified rewrite certificate.
     pub certificate: RewriteCertificate,
     /// Exact proof-carrying rewrite (`Density<Constrained> -> Density<Constrained>`).
@@ -252,6 +255,7 @@ pub fn eliminate_block_diag_logquad(
             prior_mean,
             prior_sd,
             obs_sd,
+            is_non_centered: false,
             certificate: cert,
             rewrite,
         }));
@@ -465,7 +469,7 @@ fn is_const_scalar_expr(d: &Density<Constrained>, expr: ExprId) -> bool {
     }
 }
 
-fn is_scalar_prior_param(d: &Density<Constrained>, expr: ExprId) -> bool {
+pub(crate) fn is_scalar_prior_param(d: &Density<Constrained>, expr: ExprId) -> bool {
     if is_const_scalar_expr(d, expr) {
         return true;
     }
@@ -632,7 +636,7 @@ fn non_location_args(family: DistFamily, args: &[ExprId]) -> &[ExprId] {
     }
 }
 
-fn factor_uses_var(d: &Density<Constrained>, factor: &Factor, target: VarId) -> bool {
+pub(crate) fn factor_uses_var(d: &Density<Constrained>, factor: &Factor, target: VarId) -> bool {
     if factor.modifier.as_ref().is_some_and(|modifier| {
         modifier
             .exprs()

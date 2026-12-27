@@ -136,6 +136,19 @@ impl CenteredStats {
             )
         }
     }
+
+    /// Mean and sd of the standardized latent `z | y` (`z ~ N(0, 1)`, `y_i ~ N(mu + tau * z, sigma * s_i)`).
+    /// Valid for all finite real `tau` (including `tau == 0` and negative `tau`).
+    pub(super) fn conditional_non_centered(&self, mu: f64, tau: f64, sigma: f64) -> (f64, f64) {
+        if self.count == 0 {
+            return (0.0, 1.0);
+        }
+        let sqrt_w = self.weight.sqrt() / sigma;
+        let s = tau * sqrt_w;
+        let inv_h = 1.0 / 1.0_f64.hypot(s);
+        let mean = (s * inv_h) * (inv_h * sqrt_w * self.mean_minus(mu));
+        (mean, inv_h)
+    }
 }
 
 /// Data-bound eliminated `BlockDiag` Gaussian block.
@@ -150,14 +163,21 @@ pub(super) struct BlockSuffStats {
     pub(super) prior_sd: ScalarParamRef,
     /// Shared observation sd multiplying the scales in `groups` (`1` if those are known).
     pub(super) obs_sd: ScalarParamRef,
+    /// `true` when this block eliminated standardized `z ~ normal(0, 1)` (allowing any real `tau`).
+    pub(super) is_non_centered: bool,
 }
 
 impl BlockSuffStats {
-    /// Resolves `(mu, tau, sigma)`, or `None` if a scale is not strictly positive.
+    /// Resolves `(mu, tau, sigma)`, or `None` if a required scale is not strictly positive.
     pub(super) fn hyperparameters(&self, theta: &[f64]) -> Option<(f64, f64, f64)> {
         let tau = self.prior_sd.eval(theta);
         let sigma = self.obs_sd.eval(theta);
-        (tau > 0.0 && sigma > 0.0).then(|| (self.prior_mean.eval(theta), tau, sigma))
+        let tau_ok = if self.is_non_centered {
+            tau.is_finite()
+        } else {
+            tau > 0.0
+        };
+        (tau_ok && sigma > 0.0).then(|| (self.prior_mean.eval(theta), tau, sigma))
     }
 }
 
@@ -393,6 +413,7 @@ pub(super) fn bind_1d_blocks(
                 ObsScale::Shared(sd) => sd,
                 ObsScale::Known(_) => ScalarParamRef::Const(1.0),
             },
+            is_non_centered: elim.is_non_centered,
         });
     }
     Ok(blocks)

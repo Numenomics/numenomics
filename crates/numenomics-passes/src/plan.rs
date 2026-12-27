@@ -6,6 +6,10 @@ use crate::logquad::{
     BlockDiagElimination, derive_bijectors, eliminate_block_diag_logquad, skipped_logquad_decisions,
 };
 use crate::logquad_mv::{BlockDiagMvElimination, eliminate_block_diag_mv};
+use crate::logquad_nc::{
+    BlockDiagNcMvElimination, eliminate_non_centered_block_diag_logquad,
+    eliminate_non_centered_block_diag_mv,
+};
 use crate::non_center::{NonCenterRewrite, non_center_one_with_reserved};
 use numenomics_cert::{
     CertError, CertWitness, ObsIndexSpec, RewriteCertificate, verify_certificate,
@@ -99,6 +103,8 @@ pub struct CompiledPlan {
     pub eliminations: Vec<BlockDiagElimination>,
     /// Certified Pass 4 multivariate `BlockDiag(k)` varying-slopes eliminations applied in order.
     pub mv_eliminations: Vec<BlockDiagMvElimination>,
+    /// Certified Pass 4 multivariate `BlockDiag(k)` non-centered multi-block eliminations applied in order.
+    pub nc_mv_eliminations: Vec<BlockDiagNcMvElimination>,
     /// Certified Pass 5 automatic Gaussian non-centerings applied in order.
     pub non_centerings: Vec<NonCenterRewrite>,
     /// Typed Pass 6 bijectors applied (`Constrained -> Unconstrained`).
@@ -122,6 +128,7 @@ impl CompiledPlan {
                 + self.hmm_marginals.len()
                 + self.eliminations.len()
                 + self.mv_eliminations.len()
+                + self.nc_mv_eliminations.len()
                 + self.non_centerings.len(),
         );
         for fp in &self.fp_stabilizations {
@@ -162,6 +169,22 @@ impl CompiledPlan {
                 evidence: &mv.rewrite.evidence,
                 post: &mv.rewrite.post,
                 certificate: &mv.certificate,
+            });
+        }
+        for nc_mv in &self.nc_mv_eliminations {
+            let names = nc_mv
+                .terms
+                .iter()
+                .map(|t| t.eliminated_name.as_str())
+                .collect::<Vec<_>>()
+                .join(",");
+            steps.push(PlanCertificateStep {
+                pass: 4,
+                target: Cow::Owned(names),
+                family: "non-centered multivariate BlockDiag",
+                evidence: &nc_mv.rewrite.evidence,
+                post: &nc_mv.rewrite.post,
+                certificate: &nc_mv.certificate,
             });
         }
         for nc in &self.non_centerings {
@@ -234,7 +257,9 @@ impl CompiledPlan {
             );
         }
 
-        let has_gauss_elim = !self.eliminations.is_empty() || !self.mv_eliminations.is_empty();
+        let has_gauss_elim = !self.eliminations.is_empty()
+            || !self.mv_eliminations.is_empty()
+            || !self.nc_mv_eliminations.is_empty();
         let recon_note = if !self.hmm_marginals.is_empty() && has_gauss_elim {
             "FFBS + exact conditional reconstruction enabled"
         } else if !self.hmm_marginals.is_empty() {
@@ -330,6 +355,7 @@ fn compile_with_passes(
     let mut hmm_marginals = Vec::new();
     let mut eliminations = Vec::new();
     let mut mv_eliminations = Vec::new();
+    let mut nc_mv_eliminations = Vec::new();
     let mut non_centerings = Vec::new();
 
     // Pass 1: Floating-point expression stabilization (to fixed point).
@@ -376,6 +402,25 @@ fn compile_with_passes(
             current = elim.rewrite.post.clone();
             eliminations.push(elim);
         }
+        while let Some(elim) = eliminate_non_centered_block_diag_logquad(&current)? {
+            opts.admit(&elim.rewrite, &elim.certificate)?;
+            if let ObsIndexSpec::IndexedMap { .. } = elim.obs_index {
+                decisions.push(Decision {
+                    pass: 2,
+                    rule: RuleId::new("sufficient_stats"),
+                    status: DecisionStatus::Fired,
+                    reason: format!(
+                        "{} → {} sufficient stats at data load",
+                        elim.obs_dim_name, elim.plate_dim_name
+                    ),
+                    spans: elim.rewrite.explain.spans.clone(),
+                    predicted_cost: Some(0.0),
+                });
+            }
+            decisions.push(elim.rewrite.explain.clone());
+            current = elim.rewrite.post.clone();
+            eliminations.push(elim);
+        }
         while let Some(mv) = eliminate_block_diag_mv(&current)? {
             opts.admit(&mv.rewrite, &mv.certificate)?;
             decisions.push(Decision {
@@ -392,6 +437,23 @@ fn compile_with_passes(
             decisions.push(mv.rewrite.explain.clone());
             current = mv.rewrite.post.clone();
             mv_eliminations.push(mv);
+        }
+        while let Some(nc_mv) = eliminate_non_centered_block_diag_mv(&current)? {
+            opts.admit(&nc_mv.rewrite, &nc_mv.certificate)?;
+            decisions.push(Decision {
+                pass: 2,
+                rule: RuleId::new("sufficient_stats"),
+                status: DecisionStatus::Fired,
+                reason: format!(
+                    "{} → {} k×k non-centered sufficient stats at data load",
+                    nc_mv.obs_dim_name, nc_mv.group_dim_name
+                ),
+                spans: nc_mv.rewrite.explain.spans.clone(),
+                predicted_cost: Some(0.0),
+            });
+            decisions.push(nc_mv.rewrite.explain.clone());
+            current = nc_mv.rewrite.post.clone();
+            nc_mv_eliminations.push(nc_mv);
         }
         decisions.extend(skipped_logquad_decisions(&current));
     }
@@ -416,6 +478,22 @@ fn compile_with_passes(
                 status: DecisionStatus::Skipped,
                 reason: format!("{} already eliminated by Pass 4", mv.eliminated_name),
                 spans: mv.rewrite.explain.spans.clone(),
+                predicted_cost: None,
+            });
+        }
+        for nc_mv in &nc_mv_eliminations {
+            let names = nc_mv
+                .terms
+                .iter()
+                .map(|t| t.eliminated_name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            decisions.push(Decision {
+                pass: 5,
+                rule: RuleId::new("non_center_chart"),
+                status: DecisionStatus::Skipped,
+                reason: format!("[{names}] already eliminated by Pass 4"),
+                spans: nc_mv.rewrite.explain.spans.clone(),
                 predicted_cost: None,
             });
         }
@@ -459,6 +537,7 @@ fn compile_with_passes(
         hmm_marginals,
         eliminations,
         mv_eliminations,
+        nc_mv_eliminations,
         non_centerings,
         bijectors,
         decisions,

@@ -14,10 +14,13 @@ pub mod tono;
 
 pub use cert::{
     CertWitness, FpRewriteSite, FpStabilizeWitness, HmmMarginalWitness, LogQuadBlockDiagMvWitness,
-    LogQuadBlockDiagWitness, NonCenterWitness, ObsIndexSpec, RULE_FP_STABILIZE, RULE_HMM_MARGINAL,
-    RULE_LOGQUAD_BLOCK_DIAG, RULE_LOGQUAD_BLOCK_DIAG_MV, RULE_NON_CENTER, RewriteCertificate,
+    LogQuadBlockDiagWitness, LogQuadNonCenteredBlockDiagMvWitness,
+    LogQuadNonCenteredBlockDiagWitness, NonCenterWitness, NonCenteredMvTermWitness, ObsIndexSpec,
+    RULE_FP_STABILIZE, RULE_HMM_MARGINAL, RULE_LOGQUAD_BLOCK_DIAG, RULE_LOGQUAD_BLOCK_DIAG_MV,
+    RULE_LOGQUAD_NC_BLOCK_DIAG, RULE_LOGQUAD_NC_BLOCK_DIAG_MV, RULE_NON_CENTER, RewriteCertificate,
     THEOREM_FP_STABILIZE, THEOREM_HMM_MARGINAL, THEOREM_LOGQUAD_BLOCK_DIAG,
-    THEOREM_LOGQUAD_BLOCK_DIAG_MV, THEOREM_NON_CENTER,
+    THEOREM_LOGQUAD_BLOCK_DIAG_MV, THEOREM_LOGQUAD_NC_BLOCK_DIAG, THEOREM_LOGQUAD_NC_BLOCK_DIAG_MV,
+    THEOREM_NON_CENTER,
 };
 pub use checker::{CertError, ObsScaleSpec, classify_obs_scale, verify_certificate};
 pub use fp::FpRewriteRule;
