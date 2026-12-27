@@ -294,3 +294,170 @@ test_that("PPL entry points accept brms_to_num() results directly and preserve S
     expect_equal(sbc$evidence, "assumed:stan-import")
   })
 })
+
+test_that("caught native errors emit zero Rust panic noise on stderr", {
+  without_cli({
+    bad_calls <- list(
+      format = function() format_num("model ("),
+      explain = function() explain_num("model bad() { x ~ normal(0, ) }"),
+      sample_chains = function() sample_num(schools, schools_data, chains = 0L),
+      sample_missing = function() sample_num(schools, list(dims = list(G = 2L, N = 4L))),
+      audit_missing = function() audit_num(schools, list(dims = list(G = 2L, N = 4L))),
+      import_stan = function() import_stan("not valid stan {{{"),
+      brms_to_num = function() brms_to_num("not valid stan {{{"),
+      golden = function() numenomics_sample_golden(target = "nonexistent_target")
+    )
+    for (nm in names(bad_calls)) {
+      caught_msg <- NULL
+      r_stderr <- capture.output(
+        tryCatch(
+          bad_calls[[nm]](),
+          error = function(e) {
+            caught_msg <<- conditionMessage(e)
+          }
+        ),
+        type = "message"
+      )
+      expect_true(is.character(caught_msg) && nzchar(caught_msg), info = nm)
+      expect_false(any(grepl("panicked at|into_robj\\.rs|RUST_BACKTRACE", r_stderr)), info = nm)
+      expect_length(r_stderr, 0L)
+    }
+  })
+
+  # Verify raw OS fd-2 stderr (where Rust's default panic hook writes directly).
+  err_file <- tempfile(fileext = ".stderr")
+  script_file <- tempfile(fileext = ".R")
+  on.exit(unlink(c(err_file, script_file)), add = TRUE)
+  lib_expr <- paste(sprintf('"%s"', gsub("\\\\", "/", .libPaths())), collapse = ", ")
+  writeLines(
+    c(
+      sprintf(".libPaths(c(%s))", lib_expr),
+      "suppressPackageStartupMessages(library(numenomics))",
+      "check_err <- function(expr) {",
+      "  msg <- tryCatch({ force(expr); '' }, error = function(e) conditionMessage(e))",
+      "  stopifnot(nzchar(msg))",
+      "}",
+      "check_err(format_num('model ('))",
+      "check_err(explain_num('model bad() { x ~ normal(0, ) }'))",
+      "check_err(sample_num('model m() { x ~ normal(0, 1) }', list(), chains = 0L))",
+      "check_err(audit_num('model m[N](y: real[N]) { mu ~ normal(0, 1); plate i in N { observe y[i] ~ normal(mu, 1) } }', list(dims = list(N = 2L))))",
+      "check_err(import_stan('not valid stan {{{'))",
+      "check_err(brms_to_num('not valid stan {{{'))",
+      "check_err(numenomics_sample_golden(target = 'nonexistent_target'))"
+    ),
+    script_file
+  )
+  rscript <- file.path(R.home("bin"), "Rscript")
+  out <- system2(rscript, args = c("--vanilla", script_file), stdout = TRUE, stderr = err_file)
+  status <- attr(out, "status")
+  if (is.null(status)) status <- 0L
+  os_stderr <- if (file.exists(err_file)) paste(readLines(err_file, warn = FALSE), collapse = "\n") else ""
+  expect_equal(status, 0L, info = os_stderr)
+  expect_equal(os_stderr, "")
+})
+
+test_that("model() lowers Rosetta Stone unplated array parameters and typed dim args", {
+  without_cli({
+    # Rosetta Stone #12 (`corr_slopes`): unplated `mu[K] ~ normal(0, 5)`
+    corr_slopes <- model({
+      Group <- dim_set()
+      K <- dim_set()
+      y[Group, K] <- data(real())
+      L: chol_corr(K) ~ lkj_corr_chol(2.0)
+      mu[K] ~ normal(0, 5)
+      plate(g, Group, {
+        observe(y[g] ~ mv_normal_chol(mu, L))
+      })
+    }, name = "corr_slopes")
+    expect_match(export_num(corr_slopes), "mu: real[K] ~ normal(0, 5)", fixed = TRUE)
+    expect_true(check_num(corr_slopes)$ok)
+
+    # Equivalent explicit typed forms: `mu: real(K)` and `mu: real[K]`
+    corr_slopes_paren <- model({
+      Group <- dim_set()
+      K <- dim_set()
+      y[Group, K] <- data(real())
+      L: chol_corr(K) ~ lkj_corr_chol(2.0)
+      mu: real(K) ~ normal(0, 5)
+      plate(g, Group, {
+        observe(y[g] ~ mv_normal_chol(mu, L))
+      })
+    }, name = "corr_slopes")
+    corr_slopes_bracket <- model({
+      Group <- dim_set()
+      K <- dim_set()
+      y[Group, K] <- data(real())
+      L: chol_corr(K) ~ lkj_corr_chol(2.0)
+      mu: real[K] ~ normal(0, 5)
+      plate(g, Group, {
+        observe(y[g] ~ mv_normal_chol(mu, L))
+      })
+    }, name = "corr_slopes")
+    expect_equal(export_num(corr_slopes_paren), export_num(corr_slopes))
+    expect_equal(export_num(corr_slopes_bracket), export_num(corr_slopes))
+
+    # Rosetta Stone #6 (`bnn`): 2D & 1D unplated arrays `w1[In, H]`, `b1[H]`, `w2[H]`
+    bnn <- model({
+      Obs <- dim_set()
+      In <- dim_set()
+      H <- dim_set()
+      X[Obs, In] <- data(real())
+      y[Obs] <- data(real())
+      w1[In, H] ~ normal(0, 1)
+      b1[H] ~ normal(0, 1)
+      w2[H] ~ normal(0, 1)
+      b2 ~ normal(0, 1)
+      sigma: positive() ~ exponential(1)
+      plate(i, Obs, {
+        observe(y[i] ~ normal(dot(tanh(X[i] %*% w1 + b1), w2) + b2, sigma))
+      })
+    }, name = "bnn")
+    bnn_src <- export_num(bnn)
+    expect_match(bnn_src, "w1: real[In, H] ~ normal(0, 1)", fixed = TRUE)
+    expect_match(bnn_src, "b1: real[H] ~ normal(0, 1)", fixed = TRUE)
+    expect_match(bnn_src, "w2: real[H] ~ normal(0, 1)", fixed = TRUE)
+    expect_true(check_num(bnn)$ok)
+
+    # Unplated arrays with explicit support annotations (`:`, `|`, `positive(P)`, `positive[P]`)
+    hs_forms <- list(
+      model({
+        P <- dim_set()
+        lam[P]: positive() ~ half_cauchy(1)
+      }),
+      model({
+        P <- dim_set()
+        lam[P] ~ half_cauchy(1) | positive()
+      }),
+      model({
+        P <- dim_set()
+        lam: positive(P) ~ half_cauchy(1)
+      }),
+      model({
+        P <- dim_set()
+        lam: positive[P] ~ half_cauchy(1)
+      })
+    )
+    for (hm in hs_forms) {
+      expect_match(export_num(hm), "lam: positive[P] ~ half_cauchy(1)", fixed = TRUE)
+      expect_true(check_num(hm)$ok)
+    }
+
+    # Mixed active plate index + trailing unplated dim
+    mixed <- model({
+      G <- dim_set()
+      H <- dim_set()
+      plate(g, G, {
+        w[g, H] ~ normal(0, 1)
+      })
+    })
+    expect_match(export_num(mixed), "w[g]: real[H] ~ normal(0, 1)", fixed = TRUE)
+    expect_true(check_num(mixed)$ok)
+
+    # Unknown index is NOT misclassified as a dimension and still fails check_num()
+    bad_idx <- model({
+      K <- dim_set()
+      mu[unknown_idx] ~ normal(0, 5)
+    })
+    expect_false(check_num(bad_idx)$ok)
+  })
+})
