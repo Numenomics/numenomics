@@ -1,4 +1,4 @@
-//! Real multi-chain Rayon-parallel Cascade / NUTS sampling bridge for `ModelGraph` v2.
+//! Real multi-chain Rayon-parallel Cascade / NUTS sampling bridge for PPL posteriors.
 //!
 //! Adapts any [`numenomics_model::Posterior`] into a [`numenomics_core::oracle::SyncOracle`],
 //! validates it through [`InferencePlan::prepare_parallel`], runs real
@@ -22,6 +22,18 @@ use std::time::Instant;
 
 /// Maximum number of scalar parameters included in [`SampleOutput::summaries`].
 const MAX_SUMMARIES: usize = 16;
+
+/// Version of the draws produced by [`sample_posterior`], keyed into persistent caches.
+///
+/// Bump it whenever a change to the sampler, its adaptation, or the reconstruction alters the draws
+/// for a fixed posterior, configuration, and seed.
+pub const SAMPLER_ABI_VERSION: u32 = 1;
+
+/// Version of the random streams behind sampling and simulation, keyed into persistent caches.
+///
+/// Bump it whenever a seed maps to other `Philox-4x32-10` numbers, or a stream is assigned
+/// or consumed differently.
+pub const RNG_ABI_VERSION: u32 = 1;
 
 /// Configuration for [`sample_posterior`].
 #[derive(Debug, Clone)]

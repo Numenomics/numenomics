@@ -13,7 +13,7 @@ use numenomics_model::{
     BijectorKind, CheckError, CheckErrorKind, DimKind, Dtype, FileId, Model, Size, SourceSpan,
     Stage, Support, VarKind, check_model,
 };
-use numenomics_passes::{CompileOptions, CompiledPlan, ObsIndexSpec, compile_plan};
+use numenomics_passes::{CompileOptions, CompiledPlan, ObsIndexSpec, PlanCache};
 use numenomics_syntax::{
     LowerError, ModuleRegistry, ParseError, format_source, lower_file, parse_file,
 };
@@ -35,6 +35,8 @@ const JSONRPC_INTERNAL_ERROR: i32 = -32603;
 #[derive(Debug, Default)]
 pub struct LspServer {
     documents: BTreeMap<String, String>,
+    /// Plans behind hovers, so that hovering over an unchanged document compiles it once.
+    plans: PlanCache,
     shutdown_requested: bool,
     exit_requested: bool,
 }
@@ -62,6 +64,12 @@ impl LspServer {
     #[must_use]
     pub fn document(&self, uri: &str) -> Option<&str> {
         self.documents.get(uri).map(String::as_str)
+    }
+
+    /// Returns the cache of compiled plans that answers hover requests.
+    #[must_use]
+    pub const fn plan_cache(&self) -> &PlanCache {
+        &self.plans
     }
 
     /// Processes a single incoming JSON-RPC / LSP message and returns zero or more
@@ -192,7 +200,7 @@ impl LspServer {
         }
     }
 
-    fn handle_hover(&self, id: Value, params: Option<&Value>) -> Value {
+    fn handle_hover(&mut self, id: Value, params: Option<&Value>) -> Value {
         let Some(params) = params else {
             return jsonrpc_result(id, Value::Null);
         };
@@ -222,7 +230,8 @@ impl LspServer {
             return jsonrpc_result(id, Value::Null);
         };
 
-        let Some(markdown) = build_hover_markdown(text, &ident, dotted.as_deref()) else {
+        let Some(markdown) = build_hover_markdown(&mut self.plans, text, &ident, dotted.as_deref())
+        else {
             return jsonrpc_result(id, Value::Null);
         };
 
@@ -581,11 +590,15 @@ fn ident_at_cursor(text: &str, line: u32, character: u32) -> Option<(String, Opt
     Some((simple, dotted))
 }
 
-fn build_hover_markdown(text: &str, ident: &str, dotted: Option<&str>) -> Option<String> {
+fn build_hover_markdown(
+    plans: &mut PlanCache,
+    text: &str,
+    ident: &str,
+    dotted: Option<&str>,
+) -> Option<String> {
     let ast = parse_file(text, FileId(0)).ok()?;
     let registry = ModuleRegistry::new();
     let model = lower_file(&ast, &registry, None).ok()?;
-    let plan = compile_plan(&model, CompileOptions::default()).ok();
 
     if let Some(dim) = model.dim_by_name(ident) {
         return Some(format_dim_hover(
@@ -600,7 +613,8 @@ fn build_hover_markdown(text: &str, ident: &str, dotted: Option<&str>) -> Option
         .and_then(|path| model.var_by_name(path))
         .or_else(|| model.var_by_name(ident))?;
 
-    Some(format_var_hover(&model, var.id, plan.as_ref()))
+    let plan = plans.get_or_compile(&model, CompileOptions::default()).ok();
+    Some(format_var_hover(&model, var.id, plan.as_deref()))
 }
 
 fn format_dim_hover(model: &Model, name: &str, kind: &DimKind, size: &Size) -> String {

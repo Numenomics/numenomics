@@ -1,26 +1,18 @@
-//! Tier 2 fused L1-tiled CPU megakernel lowering, compact `vec4<u32>` GPU-ready
-//! bytecode, Blood-style evidence-passing PPL effect handlers, and the Cascade /
-//! NUTS sampling bridge for `ModelGraph` v2.
+//! Sampling and analysis layer of the Numenomics PPL: the Cascade / NUTS sampling bridge,
+//! evidence-passing PPL effect handlers, persisted fits and prediction, PSIS-LOO and power-scaling
+//! diagnostics, and simulation-based calibration.
 
 #![forbid(unsafe_code)]
 
-pub mod arena;
-pub mod bytecode;
 pub mod cascade;
 pub mod effects;
 pub mod fit;
 pub mod loo;
 pub mod sbc;
 
-pub use arena::BumpArena;
-pub use bytecode::{
-    BytecodeProgram, BytecodeScratch, DEFAULT_TILE, FusedGlmmEvaluator, FusedGlmmPosterior,
-    GlmmData, GlmmFusedPlan, GlmmLikelihood, GlmmSpec, INSTR_WORDS, bernoulli_logit_val_sig,
-    compile_glmm_bytecode, gaussian_val_deriv,
-};
 pub use cascade::{
-    ParamSummary, PosteriorEvalAdapter, PosteriorOracle, SampleConfig, SampleOutput,
-    sample_posterior,
+    ParamSummary, PosteriorEvalAdapter, PosteriorOracle, RNG_ABI_VERSION, SAMPLER_ABI_VERSION,
+    SampleConfig, SampleOutput, sample_posterior,
 };
 pub use effects::{
     Condition, PointwiseLogLik, PointwiseLogLikResult, PriorPredictive, PriorPredictiveSample,
@@ -35,6 +27,6 @@ pub use loo::{
     compute_loo, loo_compare, power_scale_sensitivity, stacking_weights,
 };
 pub use sbc::{
-    JOINT_LOG_LIK_NAME, PosteriorSbcConfig, SbcConfig, SbcMode, SbcQuantityResult, SbcReport,
-    evaluate_sbc_ranks, run_posterior_sbc, run_sbc,
+    JOINT_LOG_LIK_NAME, PosteriorSbcConfig, SBC_ABI_VERSION, SbcConfig, SbcMode, SbcQuantityResult,
+    SbcReport, evaluate_sbc_ranks, run_posterior_sbc, run_sbc,
 };

@@ -832,6 +832,7 @@ dependencies = [
  "numenomics-ref",
  "numenomics-stan-import",
  "numenomics-syntax",
+ "serde",
  "serde_json",
 ]
 

@@ -291,7 +291,10 @@ End-to-end Bayesian verification workflow (every command supports `--json`):
 
   7. Calibration (Simulation-Based Calibration):
        numenomics sbc model.num --data data.json [--mode prior|posterior] [--sims N]
-                      [--chains N] [--warmup N] [--draws N] [--seed S] [--json]
+                      [--chains N] [--warmup N] [--draws N] [--seed S]
+                      [--cache-dir DIR] [--no-cache] [--json]
+       An identical earlier run is answered from disk (`$XDG_CACHE_HOME/numenomics/sbc`, else
+       `~/.cache/numenomics/sbc`) and marked `(cached)` / `\"cached\": true`; `--no-cache` recomputes.
        Note: Primed-Prior SBC (2408.06504) is available via MCP `num_sbc` (`primedBounds`).
 
   8. Model criticism & leave-one-out CV:

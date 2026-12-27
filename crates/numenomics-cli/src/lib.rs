@@ -6,11 +6,16 @@
 
 #![forbid(unsafe_code)]
 
+mod atomic_write;
 mod bench;
 mod doc;
 pub mod mcp;
+mod sbc_cache;
 
 pub use bench::BenchArgs;
+
+use atomic_write::write_atomic;
+use sbc_cache::{SbcCache, SbcRun};
 
 use numenomics_cert::{
     AssumedEntry, AssumptionLedger, LedgerStatus, ProvenRewriteEntry, RECEIPT_SCHEMA_VERSION,
@@ -18,15 +23,16 @@ use numenomics_cert::{
     UnverifiedEntry, VerificationReceipt, verify_certificate,
 };
 use numenomics_lower::{
-    DEFAULT_POWER_SCALE_ALPHA, NumFit, PosteriorSbcConfig, PredictData, PredictKind, SampleConfig,
-    SbcConfig, SbcMode, SbcReport, compute_loo, power_scale_sensitivity, predict_with_kind,
-    run_posterior_sbc, run_sbc, sample_posterior,
+    DEFAULT_POWER_SCALE_ALPHA, NumFit, PredictData, PredictKind, SampleConfig, SbcConfig, SbcMode,
+    compute_loo, power_scale_sensitivity, predict_with_kind, sample_posterior,
 };
 use numenomics_model::{
     Atom, BijectorKind, DecisionStatus, DimId, Dtype, Evidence, ExprId, ExprKind, Literal, Model,
     Outcome, Posterior, Size, Support, VarDecl, VarKind,
 };
-use numenomics_passes::{BoundData, CompileOptions, CompiledPlan, ReducedPosterior, compile_plan};
+use numenomics_passes::{
+    BoundData, CompileOptions, CompiledPlan, PlanCache, ReducedPosterior, compile_plan,
+};
 use numenomics_ref::{DataEnv, ParamEnv, RefInterpreter};
 use numenomics_syntax::{CompileError, ModuleRegistry, compile_source, format_source};
 use serde_json::{Value, json};
@@ -36,6 +42,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Instant;
 
 /// Maximum allowable Bayes-factorization discrepancy against the Reference Interpreter.
@@ -58,7 +65,7 @@ COMMANDS:
     predict    <fit.numfit> --newdata <data.json> [--kind linpred|epred|predict] [--allow-new-levels|--no-allow-new-levels] [--seed S] [--json]
     loo        <fit.numfit> --data <data.json> [--json]
     priorsense <fit.numfit> --data <data.json> [--alpha 1.05] [--json]
-    sbc        <file.num> --data <data.json> [--model <name>] [--mode prior|posterior] [--sims N] [--chains N] [--warmup N] [--draws N] [--seed S] [--json]
+    sbc        <file.num> --data <data.json> [--model <name>] [--mode prior|posterior] [--sims N] [--chains N] [--warmup N] [--draws N] [--seed S] [--cache-dir <dir>] [--no-cache] [--json]
     audit   <file.num> --data <data.json> [--model <name>] [--receipt] [--ndjson] [--ledger <path.json>] [--json]
     bisect  <file.num> --data <data.json> [--model <name>] [--json]
     mcp     Serve JSON-RPC 2.0 MCP tools over stdio
@@ -235,6 +242,11 @@ pub struct SbcArgs {
     pub draws: usize,
     /// Base PRNG seed (default `42`).
     pub seed: u64,
+    /// Directory of cached reports (default `$XDG_CACHE_HOME/numenomics/sbc`, else
+    /// `$HOME/.cache/numenomics/sbc`).
+    pub cache_dir: Option<PathBuf>,
+    /// Neither read nor write cached reports; wins over `cache_dir`.
+    pub no_cache: bool,
     /// Emit structured JSON output.
     pub json: bool,
 }
@@ -1071,19 +1083,21 @@ pub(crate) fn short_hex(hex: &str) -> &str {
 }
 
 pub(crate) fn explain_model_json(
+    plans: &mut PlanCache,
     model: &Model,
     dim_sizes: &BTreeMap<String, usize>,
     optimize: u8,
-) -> Result<(CompiledPlan, String, Value), String> {
+) -> Result<(Arc<CompiledPlan>, String, Value), String> {
     let t0 = Instant::now();
-    let plan = compile_plan(
-        model,
-        CompileOptions {
-            optimize,
-            certified: true,
-        },
-    )
-    .map_err(|e| e.to_string())?;
+    let plan = plans
+        .get_or_compile(
+            model,
+            CompileOptions {
+                optimize,
+                certified: true,
+            },
+        )
+        .map_err(|e| e.to_string())?;
     let compile_us = t0.elapsed().as_micros();
     let explain_text = plan.explain(dim_sizes);
     let mermaid = plan_to_mermaid(&plan, dim_sizes);
@@ -1219,7 +1233,8 @@ fn cmd_explain(args: &ExplainArgs) -> Result<String, String> {
         BTreeMap::new()
     };
 
-    let (plan, explain_text, doc) = explain_model_json(&model, &dim_sizes, args.optimize)?;
+    let (plan, explain_text, doc) =
+        explain_model_json(&mut PlanCache::new(), &model, &dim_sizes, args.optimize)?;
     if args.json {
         return serde_json::to_string_pretty(&doc)
             .map_err(|e| format!("JSON serialization failed: {e}"));
@@ -1462,37 +1477,6 @@ fn cmd_priorsense(args: &PriorsenseArgs) -> Result<String, String> {
     Ok(result.to_text())
 }
 
-pub(crate) fn sbc_model_json(
-    model: &Model,
-    bound: &BoundData,
-    cfg: &SbcConfig,
-    mode: SbcMode,
-) -> Result<(SbcReport, Value), String> {
-    let report = match mode {
-        SbcMode::Prior => run_sbc(model, bound, cfg)?,
-        SbcMode::Posterior => {
-            if !cfg.primed_bounds.is_empty() {
-                return Err(
-                    "primed_bounds is only supported in prior SBC mode (`--mode prior`)".to_owned(),
-                );
-            }
-            let post_cfg = PosteriorSbcConfig {
-                n_sims: cfg.n_sims,
-                baseline_sample: cfg.sample.clone(),
-                refit_sample: cfg.sample.clone(),
-                optimize_level: cfg.optimize_level,
-                include_joint_log_lik: cfg.include_joint_log_lik,
-                max_tracked_params: cfg.max_tracked_params,
-                log_gamma_threshold: cfg.log_gamma_threshold,
-            };
-            run_posterior_sbc(model, bound, &post_cfg)?
-        }
-    };
-    let doc = serde_json::to_value(&report)
-        .map_err(|e| format!("failed to serialize SBC report JSON: {e}"))?;
-    Ok((report, doc))
-}
-
 fn cmd_sbc(args: &SbcArgs) -> Result<String, String> {
     let model = compile_file(&args.file, args.model.as_deref())?;
     let bound = load_json_data(&args.data, &model)?;
@@ -1507,11 +1491,31 @@ fn cmd_sbc(args: &SbcArgs) -> Result<String, String> {
         ..SbcConfig::default()
     };
 
-    let (report, doc) = sbc_model_json(&model, &bound, &cfg, args.mode)?;
-    let text = if args.json {
-        serde_json::to_string_pretty(&doc).map_err(|e| format!("JSON serialization failed: {e}"))?
+    let run = SbcRun::new(cfg, args.mode)?;
+    let cache = if args.no_cache {
+        None
     } else {
-        report.to_text()
+        SbcCache::locate(args.cache_dir.as_deref())
+    };
+    let (report, cached) = match &cache {
+        Some(cache) => cache.get_or_execute(&run, &model, &bound)?,
+        None => (run.execute(&model, &bound)?, false),
+    };
+    let text = if args.json {
+        let mut doc = serde_json::to_value(&report)
+            .map_err(|e| format!("failed to serialize SBC report JSON: {e}"))?;
+        if let Some(obj) = doc.as_object_mut() {
+            obj.insert("cached".to_owned(), Value::Bool(cached));
+        }
+        fmt_json_string(&doc)?
+    } else {
+        let mut text = report.to_text();
+        if cached {
+            text.push_str(
+                "(cached) report of an identical earlier run; --no-cache recomputes it\n",
+            );
+        }
+        text
     };
     if report.passed { Ok(text) } else { Err(text) }
 }
@@ -1662,19 +1666,9 @@ fn load_assumption_ledger(ledger_path: &Path) -> Result<AssumptionLedger, String
 }
 
 fn save_assumption_ledger(ledger_path: &Path, ledger: &AssumptionLedger) -> Result<(), String> {
-    if let Some(parent) = ledger_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent).map_err(|e| {
-            format!(
-                "failed to create ledger parent directory `{}`: {e}",
-                parent.display()
-            )
-        })?;
-    }
     let encoded = serde_json::to_string_pretty(ledger)
         .map_err(|e| format!("failed to serialize ledger: {e}"))?;
-    fs::write(ledger_path, encoded)
+    write_atomic(ledger_path, "ledger", encoded.as_bytes())
         .map_err(|e| format!("failed to write ledger `{}`: {e}", ledger_path.display()))
 }
 
@@ -1729,7 +1723,7 @@ fn reconcile_ledger_file(
 }
 
 pub(crate) struct AuditOutcome {
-    pub(crate) plan: CompiledPlan,
+    pub(crate) plan: Arc<CompiledPlan>,
     pub(crate) cert_report: String,
     pub(crate) verified_certs: usize,
     pub(crate) max_disc: f64,
@@ -1738,8 +1732,14 @@ pub(crate) struct AuditOutcome {
     pub(crate) doc: Value,
 }
 
-pub(crate) fn audit_model_json(model: &Model, bound: &BoundData) -> Result<AuditOutcome, String> {
-    let plan = compile_plan(model, CompileOptions::default()).map_err(|e| e.to_string())?;
+pub(crate) fn audit_model_json(
+    plans: &mut PlanCache,
+    model: &Model,
+    bound: &BoundData,
+) -> Result<AuditOutcome, String> {
+    let plan = plans
+        .get_or_compile(model, CompileOptions::default())
+        .map_err(|e| e.to_string())?;
     let model_hash_hex = plan.model_hash.to_hex();
 
     // 1. Replay every emitted RewriteCertificate across all 4 certificate families.
@@ -1830,7 +1830,7 @@ fn cmd_audit(args: &AuditArgs) -> Result<String, String> {
         passed,
         receipt,
         mut doc,
-    } = audit_model_json(&model, &bound)?;
+    } = audit_model_json(&mut PlanCache::new(), &model, &bound)?;
 
     let mut ledger_status_out: Option<String> = None;
     if let Some(ledger_path) = &args.ledger {
@@ -2677,6 +2677,8 @@ fn parse_sbc(args: &[String]) -> Result<SbcArgs, String> {
     let mut warmup = 80usize;
     let mut draws = 80usize;
     let mut seed = 42u64;
+    let mut cache_dir: Option<PathBuf> = None;
+    let mut no_cache = false;
     let mut json = false;
     let mut i = 0;
 
@@ -2685,6 +2687,14 @@ fn parse_sbc(args: &[String]) -> Result<SbcArgs, String> {
         if arg == "--json" {
             json = true;
             i += 1;
+        } else if arg == "--no-cache" {
+            no_cache = true;
+            i += 1;
+        } else if let Some(val) = consume_flag_value(args, &mut i, "--cache-dir")? {
+            if val.is_empty() {
+                return Err("`--cache-dir` must not be empty".to_owned());
+            }
+            cache_dir = Some(PathBuf::from(val));
         } else if arg == "--posterior" {
             mode = SbcMode::Posterior;
             i += 1;
@@ -2726,6 +2736,8 @@ fn parse_sbc(args: &[String]) -> Result<SbcArgs, String> {
         warmup,
         draws,
         seed,
+        cache_dir,
+        no_cache,
         json,
     })
 }

@@ -34,6 +34,12 @@ const SEED_MIX: u64 = 0x9E37_79B9_7F4A_7C15;
 /// Name of the Modrák et al. (2023) derived joint log-likelihood test quantity.
 pub const JOINT_LOG_LIK_NAME: &str = "joint_log_lik";
 
+/// Version of the calibration procedure and of [`SbcReport`], keyed into persistent caches.
+///
+/// Bump it whenever a change to the simulation loop, tie-breaking, tracked quantities, or
+/// statistics alters the report for a fixed model, data, and configuration.
+pub const SBC_ABI_VERSION: u32 = 1;
+
 /// Configuration for [`run_sbc`].
 #[derive(Debug, Clone)]
 pub struct SbcConfig {

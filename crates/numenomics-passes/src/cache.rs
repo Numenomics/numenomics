@@ -1,0 +1,204 @@
+//! Bounded in-memory cache of certified [`CompiledPlan`]s, addressed by content.
+//!
+//! The cache is an owned value: no global state, no clock, and no filesystem, so it also runs on
+//! `wasm32-unknown-unknown`.
+
+use crate::plan::{CompileOptions, CompiledPlan, PassError, compile_plan};
+use numenomics_model::{Atom, CanonicalEncoder, ContentHash, ExprKind, Literal, Model, SourceSpan};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+/// Version of the plans produced by [`compile_plan`], keyed into every cache built on them.
+///
+/// Bump it whenever a change to the pass stack alters the plan, or the reduced posterior bound from
+/// it, for an unchanged model and options.
+pub const COMPILER_ABI_VERSION: u32 = 1;
+
+/// Default number of plans held by a [`PlanCache`].
+pub const DEFAULT_PLAN_CACHE_CAP: usize = 32;
+
+/// Least-recently-used cache in front of [`compile_plan`].
+#[derive(Debug, Clone)]
+pub struct PlanCache {
+    entries: BTreeMap<ContentHash, Entry>,
+    capacity: usize,
+    /// Logical access counter that orders entries by recency.
+    clock: u64,
+    hits: u64,
+    misses: u64,
+}
+
+#[derive(Debug, Clone)]
+struct Entry {
+    plan: Arc<CompiledPlan>,
+    last_used: u64,
+}
+
+impl Default for PlanCache {
+    fn default() -> Self {
+        Self::with_capacity(DEFAULT_PLAN_CACHE_CAP)
+    }
+}
+
+impl PlanCache {
+    /// Creates an empty cache holding up to [`DEFAULT_PLAN_CACHE_CAP`] plans.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Creates an empty cache holding up to `capacity` plans (at least one).
+    #[must_use]
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            entries: BTreeMap::new(),
+            capacity: capacity.max(1),
+            clock: 0,
+            hits: 0,
+            misses: 0,
+        }
+    }
+
+    /// Returns the plan of `model` under `opts`, compiling it only if it is not cached.
+    ///
+    /// The returned plan equals what [`compile_plan`] would produce, source spans included: a model
+    /// that differs only in formatting is compiled anew.
+    ///
+    /// # Errors
+    /// Returns the [`PassError`] of [`compile_plan`]. Failures are never cached.
+    pub fn get_or_compile(
+        &mut self,
+        model: &Model,
+        opts: CompileOptions,
+    ) -> Result<Arc<CompiledPlan>, PassError> {
+        let key = plan_key(model, opts);
+        self.clock += 1;
+        if let Some(entry) = self.entries.get_mut(&key) {
+            entry.last_used = self.clock;
+            self.hits += 1;
+            return Ok(Arc::clone(&entry.plan));
+        }
+
+        self.misses += 1;
+        let plan = Arc::new(compile_plan(model, opts)?);
+        if self.entries.len() >= self.capacity {
+            self.evict_least_recently_used();
+        }
+        self.entries.insert(
+            key,
+            Entry {
+                plan: Arc::clone(&plan),
+                last_used: self.clock,
+            },
+        );
+        Ok(plan)
+    }
+
+    /// Number of lookups answered from the cache.
+    #[must_use]
+    pub const fn hits(&self) -> u64 {
+        self.hits
+    }
+
+    /// Number of lookups that had to compile, failed compiles included.
+    #[must_use]
+    pub const fn misses(&self) -> u64 {
+        self.misses
+    }
+
+    /// Number of plans currently held.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Returns `true` if no plan is held.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Drops every cached plan. The hit and miss counts are kept.
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    fn evict_least_recently_used(&mut self) {
+        let oldest = self
+            .entries
+            .iter()
+            .min_by_key(|(_, entry)| entry.last_used)
+            .map(|(&key, _)| key);
+        if let Some(key) = oldest {
+            self.entries.remove(&key);
+        }
+    }
+}
+
+/// Digest of everything [`compile_plan`] reads.
+///
+/// `optimize` is keyed verbatim, although levels `0..=2` run the same passes, because
+/// [`CompiledPlan::optimize`] records it verbatim.
+fn plan_key(model: &Model, opts: CompileOptions) -> ContentHash {
+    let CompileOptions {
+        optimize,
+        certified,
+    } = opts;
+    let mut enc = CanonicalEncoder::new("numenomics.cache.plan.v1");
+    enc.write_u32(COMPILER_ABI_VERSION);
+    enc.write_slice(&model.content_hash().0, |e, &b| e.write_tag(b));
+    enc.write_tag(optimize);
+    enc.write_bool(certified);
+    enc.write_slice(&source_fingerprint(model).0, |e, &b| e.write_tag(b));
+    enc.finish_hash()
+}
+
+/// Digest of what [`Model::content_hash`] leaves out but a plan carries: every source span, and the
+/// exact bits of real constants (the content hash folds `-0.0` into `0.0` and all NaNs into one).
+fn source_fingerprint(model: &Model) -> ContentHash {
+    // Destructured without `..`, so that a new field must be considered here.
+    let Model {
+        name: _,
+        module: _,
+        dims,
+        vars,
+        exprs,
+        factors,
+        emits,
+        user_odes,
+        span,
+    } = model;
+    let mut enc = CanonicalEncoder::new("numenomics.cache.spans.v1");
+    write_span(&mut enc, *span);
+    enc.write_slice(dims, |e, d| write_span(e, d.span));
+    enc.write_slice(vars, |e, v| write_span(e, v.span));
+    enc.write_slice(exprs.nodes(), |e, node| {
+        write_span(e, node.span);
+        if let ExprKind::Atom {
+            atom:
+                Atom::Const(Literal::Real(value))
+                | Atom::Fill {
+                    value: Literal::Real(value),
+                },
+            ..
+        } = node.kind
+        {
+            e.write_u64(value.to_bits());
+        }
+    });
+    enc.write_slice(factors, |e, f| write_span(e, f.span));
+    enc.write_slice(emits, |e, em| write_span(e, em.span));
+    enc.write_slice(user_odes, |e, ode| write_span(e, ode.span));
+    enc.finish_hash()
+}
+
+fn write_span(enc: &mut CanonicalEncoder, span: SourceSpan) {
+    let SourceSpan {
+        file_id,
+        start,
+        end,
+    } = span;
+    enc.write_u32(file_id.0);
+    enc.write_u32(start);
+    enc.write_u32(end);
+}

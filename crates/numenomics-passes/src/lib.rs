@@ -5,6 +5,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod cache;
 pub mod hmm_marginal;
 pub mod logquad;
 pub mod logquad_mv;
@@ -12,6 +13,7 @@ pub mod non_center;
 pub mod plan;
 pub mod runtime;
 
+pub use cache::{COMPILER_ABI_VERSION, DEFAULT_PLAN_CACHE_CAP, PlanCache};
 pub use hmm_marginal::{HmmMarginalElimination, eliminate_hmm_marginal};
 pub use logquad::{BlockDiagElimination, derive_bijectors, eliminate_block_diag_logquad};
 pub use logquad_mv::{BlockDiagMvElimination, eliminate_block_diag_mv};
