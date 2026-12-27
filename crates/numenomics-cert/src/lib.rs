@@ -8,16 +8,19 @@
 
 pub mod cert;
 pub mod checker;
+pub mod fp;
 pub mod receipt;
 pub mod tono;
 
 pub use cert::{
-    CertWitness, HmmMarginalWitness, LogQuadBlockDiagMvWitness, LogQuadBlockDiagWitness,
-    NonCenterWitness, ObsIndexSpec, RULE_HMM_MARGINAL, RULE_LOGQUAD_BLOCK_DIAG,
-    RULE_LOGQUAD_BLOCK_DIAG_MV, RULE_NON_CENTER, RewriteCertificate, THEOREM_HMM_MARGINAL,
-    THEOREM_LOGQUAD_BLOCK_DIAG, THEOREM_LOGQUAD_BLOCK_DIAG_MV, THEOREM_NON_CENTER,
+    CertWitness, FpRewriteSite, FpStabilizeWitness, HmmMarginalWitness, LogQuadBlockDiagMvWitness,
+    LogQuadBlockDiagWitness, NonCenterWitness, ObsIndexSpec, RULE_FP_STABILIZE, RULE_HMM_MARGINAL,
+    RULE_LOGQUAD_BLOCK_DIAG, RULE_LOGQUAD_BLOCK_DIAG_MV, RULE_NON_CENTER, RewriteCertificate,
+    THEOREM_FP_STABILIZE, THEOREM_HMM_MARGINAL, THEOREM_LOGQUAD_BLOCK_DIAG,
+    THEOREM_LOGQUAD_BLOCK_DIAG_MV, THEOREM_NON_CENTER,
 };
 pub use checker::{CertError, ObsScaleSpec, classify_obs_scale, verify_certificate};
+pub use fp::FpRewriteRule;
 pub use receipt::{
     AssumedEntry, AssumptionLedger, LEDGER_SCHEMA_VERSION, LedgerEntry, LedgerStatus,
     ProvenRewriteEntry, RECEIPT_SCHEMA_VERSION, UnverifiedEntry, VerificationReceipt,

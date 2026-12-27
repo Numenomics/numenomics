@@ -1,0 +1,522 @@
+//! The floating-point identities behind the `fp_stabilize` certificate, as syntactic patterns.
+//!
+//! [`FpRewriteRule`] states each identity once: [`FpRewriteRule::match_lhs`] recognizes the
+//! unstable form and [`FpRewriteRule::match_rhs`] its replacement. The optimizer finds its rewrites
+//! with the first; the checker verifies them with both.
+
+use numenomics_model::{
+    Atom, Bounds, CanonicalEncoder, Constrained, Density, DistModifier, ExprId, ExprKind, Factor,
+    FactorKind, LinOp, Literal, MapOp, Support,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+
+/// A real identity whose right-hand side is stable where its left-hand side overflows or cancels.
+///
+/// The lemma names refer to `pudding/lean/src/NumenomicsPPL/FpRewrite.lean`. Both operands of an
+/// addition or multiplication may be in either order.
+///
+/// Except for [`Self::LogMix`], the two sides of a rule are defined on the same set, so no side
+/// condition is needed. `log(x / (1 - x))` and `logit(x)`, for example, both need `0 < x < 1`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum FpRewriteRule {
+    /// `log(1 + x) = log1p(x)` (`fp_log_one_add`, `fp_log_add_one`).
+    LogOneAdd,
+    /// `exp(x) - 1 = expm1(x)`, also as `exp(x) + -1` (`fp_exp_sub_one`).
+    ExpSubOne,
+    /// `log(1 + exp(x)) = log1p_exp(x)`, also from `log1p(exp(x))` (`fp_log_one_add_exp`,
+    /// `fp_log_exp_add_one`, `fp_log1p_exp`).
+    LogOneAddExp,
+    /// `log(sigmoid(x)) = -log1p_exp(-x)` (`fp_log_sigmoid`).
+    LogSigmoid,
+    /// `log(1 - sigmoid(x)) = -log1p_exp(x)`, also from `log1p(-sigmoid(x))`
+    /// (`fp_log_one_sub_sigmoid`).
+    LogOneSubSigmoid,
+    /// `log(exp(a) + exp(b)) = select(a > b, a + log1p_exp(b - a), b + log1p_exp(a - b))`
+    /// (`fp_log_add_exp_select`, `fp_log_add_exp_arg_nonpos`).
+    LogAddExpSelect,
+    /// `log(exp(a) - exp(b)) = log_diff_exp(a, b)` (`fp_log_diff_exp_stable`).
+    LogDiffExp,
+    /// `log(x / (1 - x)) = logit(x)` (`fp_log_div_one_sub`).
+    LogDivOneSub,
+    /// `1 - exp(-exp(x)) = cloglog_inv(x)` (`fp_cloglog_inv`).
+    CloglogInv,
+    /// `log(p * exp(a) + (1 - p) * exp(b)) = log_mix(p, a, b)` (`fp_log_mix_stable`).
+    ///
+    /// Needs `0 < p < 1`: for `p > 1` the left-hand side can be finite where `log_mix` is not
+    /// defined. The pattern therefore includes a proof of it from the form of `p`.
+    LogMix,
+}
+
+impl FpRewriteRule {
+    /// Every rule. Where two match one expression, the more specific is first.
+    pub const ALL: [Self; 10] = [
+        Self::LogOneAddExp,
+        Self::LogSigmoid,
+        Self::LogOneSubSigmoid,
+        Self::LogAddExpSelect,
+        Self::LogDiffExp,
+        Self::LogMix,
+        Self::LogDivOneSub,
+        Self::LogOneAdd,
+        Self::CloglogInv,
+        Self::ExpSubOne,
+    ];
+
+    /// Name used in explanations.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::LogOneAdd => "log_one_add",
+            Self::ExpSubOne => "exp_sub_one",
+            Self::LogOneAddExp => "log_one_add_exp",
+            Self::LogSigmoid => "log_sigmoid",
+            Self::LogOneSubSigmoid => "log_one_sub_sigmoid",
+            Self::LogAddExpSelect => "log_add_exp_select",
+            Self::LogDiffExp => "log_diff_exp",
+            Self::LogDivOneSub => "log_div_one_sub",
+            Self::CloglogInv => "cloglog_inv",
+            Self::LogMix => "log_mix",
+        }
+    }
+
+    pub(crate) fn encode_canonical(self, enc: &mut CanonicalEncoder) {
+        enc.write_tag(match self {
+            Self::LogOneAdd => 0,
+            Self::ExpSubOne => 1,
+            Self::LogOneAddExp => 2,
+            Self::LogSigmoid => 3,
+            Self::LogOneSubSigmoid => 4,
+            Self::LogAddExpSelect => 5,
+            Self::LogDiffExp => 6,
+            Self::LogDivOneSub => 7,
+            Self::CloglogInv => 8,
+            Self::LogMix => 9,
+        });
+    }
+
+    /// Matches `expr` against the left-hand side and returns the operands of the rule: `[x]`,
+    /// `[a, b]`, or `[p, a, b]`.
+    #[must_use]
+    pub fn match_lhs(self, d: &Density<Constrained>, expr: ExprId) -> Option<Vec<ExprId>> {
+        match self {
+            Self::LogOneAdd => {
+                let [sum] = map_args(d, expr, MapOp::Log)?;
+                Some(vec![one_plus(d, sum)?])
+            }
+            Self::ExpSubOne => {
+                let exp = if let Some([exp, one]) = map_args(d, expr, MapOp::Sub) {
+                    is_const_one(d, one).then_some(exp)?
+                } else {
+                    let (exp, _) = commuted(map_args(d, expr, MapOp::Add)?)
+                        .into_iter()
+                        .find(|&(_, term)| is_const_neg_one(d, term))?;
+                    exp
+                };
+                Some(vec![exp_arg(d, exp)?])
+            }
+            Self::LogOneAddExp => {
+                let exp = if let Some([exp]) = map_args(d, expr, MapOp::Log1p) {
+                    exp
+                } else {
+                    let [sum] = map_args(d, expr, MapOp::Log)?;
+                    one_plus(d, sum)?
+                };
+                Some(vec![exp_arg(d, exp)?])
+            }
+            Self::LogSigmoid => {
+                let [p] = map_args(d, expr, MapOp::Log)?;
+                map_args::<1>(d, p, MapOp::Sigmoid).map(Vec::from)
+            }
+            Self::LogOneSubSigmoid => {
+                let p = if let Some([neg]) = map_args(d, expr, MapOp::Log1p) {
+                    let [p] = map_args(d, neg, MapOp::Neg)?;
+                    p
+                } else {
+                    let [difference] = map_args(d, expr, MapOp::Log)?;
+                    one_minus(d, difference)?
+                };
+                map_args::<1>(d, p, MapOp::Sigmoid).map(Vec::from)
+            }
+            Self::LogAddExpSelect | Self::LogDiffExp => {
+                let inner = if self == Self::LogDiffExp {
+                    MapOp::Sub
+                } else {
+                    MapOp::Add
+                };
+                let [arg] = map_args(d, expr, MapOp::Log)?;
+                let [lhs, rhs] = map_args(d, arg, inner)?;
+                Some(vec![exp_arg(d, lhs)?, exp_arg(d, rhs)?])
+            }
+            Self::LogDivOneSub => {
+                let [odds] = map_args(d, expr, MapOp::Log)?;
+                let [x, rest] = map_args(d, odds, MapOp::Div)?;
+                same_expr(d, x, one_minus(d, rest)?).then(|| vec![x])
+            }
+            Self::CloglogInv => {
+                let [neg] = map_args(d, exp_arg(d, one_minus(d, expr)?)?, MapOp::Neg)?;
+                Some(vec![exp_arg(d, neg)?])
+            }
+            Self::LogMix => {
+                let [sum] = map_args(d, expr, MapOp::Log)?;
+                commuted(map_args(d, sum, MapOp::Add)?)
+                    .into_iter()
+                    .find_map(|(first, second)| match_mixture(d, first, second))
+            }
+        }
+    }
+
+    /// Matches `expr` against the right-hand side and returns the operands in the order of
+    /// [`Self::match_lhs`].
+    #[must_use]
+    pub fn match_rhs(self, d: &Density<Constrained>, expr: ExprId) -> Option<Vec<ExprId>> {
+        match self {
+            Self::LogOneAdd => map_args::<1>(d, expr, MapOp::Log1p).map(Vec::from),
+            Self::ExpSubOne => map_args::<1>(d, expr, MapOp::Expm1).map(Vec::from),
+            Self::LogOneAddExp => map_args::<1>(d, expr, MapOp::Log1pExp).map(Vec::from),
+            Self::LogSigmoid => {
+                let [softplus] = map_args(d, expr, MapOp::Neg)?;
+                let [neg] = map_args(d, softplus, MapOp::Log1pExp)?;
+                map_args::<1>(d, neg, MapOp::Neg).map(Vec::from)
+            }
+            Self::LogOneSubSigmoid => {
+                let [softplus] = map_args(d, expr, MapOp::Neg)?;
+                map_args::<1>(d, softplus, MapOp::Log1pExp).map(Vec::from)
+            }
+            Self::LogAddExpSelect => {
+                let [cond, above, below] = map_args(d, expr, MapOp::Select)?;
+                let [a, b] = map_args(d, cond, MapOp::Gt)?;
+                let is_shift = |branch, hi, lo| {
+                    let [base, softplus] = map_args(d, branch, MapOp::Add)?;
+                    let [difference] = map_args(d, softplus, MapOp::Log1pExp)?;
+                    let operands: [ExprId; 2] = map_args(d, difference, MapOp::Sub)?;
+                    (base == hi && operands == [lo, hi]).then_some(())
+                };
+                is_shift(above, a, b)?;
+                is_shift(below, b, a)?;
+                Some(vec![a, b])
+            }
+            Self::LogDiffExp => map_args::<2>(d, expr, MapOp::LogDiffExp).map(Vec::from),
+            Self::LogDivOneSub => map_args::<1>(d, expr, MapOp::Logit).map(Vec::from),
+            Self::CloglogInv => map_args::<1>(d, expr, MapOp::CloglogInv).map(Vec::from),
+            Self::LogMix => map_args::<3>(d, expr, MapOp::LogMix).map(Vec::from),
+        }
+    }
+}
+
+/// Matches `p * exp(a)` and `(1 - p) * exp(b)` with `0 < p < 1`, returning `[p, a, b]`.
+fn match_mixture(d: &Density<Constrained>, first: ExprId, second: ExprId) -> Option<Vec<ExprId>> {
+    let first = commuted(map_args(d, first, MapOp::Mul)?);
+    let second = commuted(map_args(d, second, MapOp::Mul)?);
+    for (p, exp_a) in first {
+        for (rest, exp_b) in second {
+            if let (Some(a), Some(b), Some(q)) =
+                (exp_arg(d, exp_a), exp_arg(d, exp_b), one_minus(d, rest))
+                && same_expr(d, p, q)
+                && is_probability(d, p)
+            {
+                return Some(vec![p, a, b]);
+            }
+        }
+    }
+    None
+}
+
+/// Operands of `expr` if it is `op` applied to `N` of them.
+fn map_args<const N: usize>(
+    d: &Density<Constrained>,
+    expr: ExprId,
+    op: MapOp,
+) -> Option<[ExprId; N]> {
+    match &d.exprs.get(expr)?.kind {
+        ExprKind::Map { op: found, args } if *found == op => args.as_slice().try_into().ok(),
+        _ => None,
+    }
+}
+
+const fn commuted([lhs, rhs]: [ExprId; 2]) -> [(ExprId, ExprId); 2] {
+    [(lhs, rhs), (rhs, lhs)]
+}
+
+fn exp_arg(d: &Density<Constrained>, expr: ExprId) -> Option<ExprId> {
+    map_args(d, expr, MapOp::Exp).map(|[x]| x)
+}
+
+/// `x` if `expr` is `1 + x` or `x + 1`.
+fn one_plus(d: &Density<Constrained>, expr: ExprId) -> Option<ExprId> {
+    commuted(map_args(d, expr, MapOp::Add)?)
+        .into_iter()
+        .find_map(|(one, x)| is_const_one(d, one).then_some(x))
+}
+
+/// `x` if `expr` is `1 - x`.
+fn one_minus(d: &Density<Constrained>, expr: ExprId) -> Option<ExprId> {
+    let [one, x] = map_args(d, expr, MapOp::Sub)?;
+    is_const_one(d, one).then_some(x)
+}
+
+/// Value of a scalar constant. A filled tensor is not one: dropping it would drop its dimensions.
+#[allow(clippy::cast_precision_loss)]
+fn const_value(d: &Density<Constrained>, expr: ExprId) -> Option<f64> {
+    match &d.exprs.get(expr)?.kind {
+        ExprKind::Atom {
+            atom: Atom::Const(literal),
+            dims,
+        } if dims.is_empty() => match *literal {
+            Literal::Real(v) => Some(v),
+            Literal::Int(v) => Some(v as f64),
+            Literal::Bool(_) => None,
+        },
+        _ => None,
+    }
+}
+
+#[allow(clippy::float_cmp)]
+fn is_const_one(d: &Density<Constrained>, expr: ExprId) -> bool {
+    const_value(d, expr) == Some(1.0)
+}
+
+#[allow(clippy::float_cmp)]
+fn is_const_neg_one(d: &Density<Constrained>, expr: ExprId) -> bool {
+    const_value(d, expr) == Some(-1.0)
+        || map_args(d, expr, MapOp::Neg).is_some_and(|[one]| is_const_one(d, one))
+}
+
+/// Whether the form of `expr` proves `0 < expr < 1`: a constant, a sigmoid, a parameter or data
+/// variable declared on that interval, an entry of one of these, or a deterministic name for one.
+#[allow(clippy::float_cmp)]
+fn is_probability(d: &Density<Constrained>, mut expr: ExprId) -> bool {
+    // Each step goes to an operand or to a definition, so an acyclic density needs fewer steps.
+    for _ in 0..=d.exprs.len() {
+        if let Some(v) = const_value(d, expr) {
+            return v > 0.0 && v < 1.0;
+        }
+        match d.exprs.get(expr).map(|n| &n.kind) {
+            Some(ExprKind::Map {
+                op: MapOp::Sigmoid, ..
+            }) => return true,
+            Some(ExprKind::Gather { source, .. }) => expr = *source,
+            Some(ExprKind::Atom {
+                atom: Atom::Ref(vid),
+                ..
+            }) => {
+                if let Some(var) = d
+                    .state_vars
+                    .iter()
+                    .chain(&d.data_vars)
+                    .find(|v| v.id == *vid)
+                {
+                    return matches!(
+                        var.ty.support,
+                        Support::Interval(lo, hi)
+                            if const_value(d, lo) == Some(0.0) && const_value(d, hi) == Some(1.0)
+                    );
+                }
+                let definition = d
+                    .deterministic_vars
+                    .iter()
+                    .find(|v| v.id == *vid)
+                    .and_then(|v| v.init);
+                match definition {
+                    Some(init) => expr = init,
+                    None => return false,
+                }
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Whether two expressions are the same term, node by node. The arena does not share equal nodes:
+/// each mention of a variable in the source has its own.
+fn same_expr(d: &Density<Constrained>, a: ExprId, b: ExprId) -> bool {
+    let mut seen = BTreeSet::new();
+    let mut pending = vec![(a, b)];
+    while let Some((a, b)) = pending.pop() {
+        if a == b || !seen.insert((a, b)) {
+            continue;
+        }
+        let (Some(a), Some(b)) = (d.exprs.get(a), d.exprs.get(b)) else {
+            return false;
+        };
+        match zip_children(&a.kind, &b.kind, map_expr_children) {
+            Some(pairs) => pending.extend(pairs),
+            None => return false,
+        }
+    }
+    true
+}
+
+/// Pairs the expressions that `a` and `b` refer to, if the two are otherwise equal.
+///
+/// `map` rebuilds a value with each expression it refers to replaced, in a fixed order.
+pub(crate) fn zip_children<T: PartialEq>(
+    a: &T,
+    b: &T,
+    map: fn(&T, &mut dyn FnMut(ExprId) -> ExprId) -> T,
+) -> Option<Vec<(ExprId, ExprId)>> {
+    let children = |t: &T| {
+        let mut out = Vec::new();
+        map(t, &mut |e| {
+            out.push(e);
+            e
+        });
+        out
+    };
+    let (of_a, of_b) = (children(a), children(b));
+    if of_a.len() != of_b.len() {
+        return None;
+    }
+    let mut next = of_b.iter().copied();
+    let substituted = map(a, &mut |e| next.next().unwrap_or(e));
+    (substituted == *b).then(|| of_a.into_iter().zip(of_b).collect())
+}
+
+/// Rebuilds `kind` with each operand `e` replaced by `f(e)`.
+#[must_use]
+pub fn map_expr_children(kind: &ExprKind, f: &mut dyn FnMut(ExprId) -> ExprId) -> ExprKind {
+    let mut out = kind.clone();
+    // No wildcard: a new kind or field must be considered here.
+    match &mut out {
+        ExprKind::Atom { atom: _, dims: _ } => {}
+        ExprKind::Map { op: _, args } | ExprKind::Call { kernel: _, args } => map_all(args, f),
+        ExprKind::Reduce {
+            op: _,
+            arg,
+            dims: _,
+        } => *arg = f(*arg),
+        ExprKind::Gather {
+            source,
+            dim: _,
+            axis: _,
+            index,
+        } => {
+            *source = f(*source);
+            *index = f(*index);
+        }
+        ExprKind::Contract { inputs, output: _ } => {
+            for (e, _) in inputs {
+                *e = f(*e);
+            }
+        }
+        ExprKind::LinOp(op) => map_linop(op, f),
+        ExprKind::Scan {
+            seq_dim: _,
+            init,
+            carry_var: _,
+            body,
+            output: _,
+        } => {
+            *init = f(*init);
+            *body = f(*body);
+        }
+    }
+    out
+}
+
+/// Rebuilds `factor` with each expression `e` it refers to, modifier included, replaced by `f(e)`.
+#[must_use]
+pub fn map_factor_exprs(factor: &Factor, f: &mut dyn FnMut(ExprId) -> ExprId) -> Factor {
+    let mut out = factor.clone();
+    match &mut out.kind {
+        FactorKind::Dist {
+            family: _,
+            value,
+            args,
+            role: _,
+        } => {
+            *value = f(*value);
+            map_all(args, f);
+        }
+        FactorKind::LogQuad {
+            block: _,
+            precision,
+            linear,
+            constant,
+        } => {
+            map_linop(precision, f);
+            *linear = f(*linear);
+            *constant = f(*constant);
+        }
+        FactorKind::Table {
+            finite_vars: _,
+            logits,
+        } => *logits = f(*logits),
+        FactorKind::Potential { expr, scope: _ } => *expr = f(*expr),
+    }
+    match &mut out.modifier {
+        None => {}
+        Some(DistModifier::Trunc(Bounds { lo, hi }) | DistModifier::Cens(Bounds { lo, hi })) => {
+            for bound in [lo, hi].into_iter().flatten() {
+                *bound = f(*bound);
+            }
+        }
+        Some(DistModifier::Mi { is_missing: e } | DistModifier::Weight(e)) => *e = f(*e),
+    }
+    out
+}
+
+fn map_all(exprs: &mut [ExprId], f: &mut dyn FnMut(ExprId) -> ExprId) {
+    for e in exprs {
+        *e = f(*e);
+    }
+}
+
+fn map_linop(op: &mut LinOp, f: &mut dyn FnMut(ExprId) -> ExprId) {
+    match op {
+        LinOp::Diag { dim: _, diag: e }
+        | LinOp::Dense { dim: _, matrix: e }
+        | LinOp::Sparse {
+            dim: _,
+            rows: _,
+            cols: _,
+            values: e,
+        } => *e = f(*e),
+        LinOp::LowRank {
+            dim: _,
+            factor,
+            diag,
+        } => {
+            *factor = f(*factor);
+            *diag = f(*diag);
+        }
+        LinOp::Kron(a, b) => {
+            map_linop(a, f);
+            map_linop(b, f);
+        }
+        LinOp::BlockDiag { dim: _, block } => map_linop(block, f),
+        LinOp::Kernel {
+            dim: _,
+            kernel: _,
+            inputs,
+            params,
+        } => {
+            *inputs = f(*inputs);
+            map_all(params, f);
+        }
+        LinOp::StateSpace {
+            seq_dim: _,
+            transition,
+            process_cov,
+        } => {
+            *transition = f(*transition);
+            *process_cov = f(*process_cov);
+        }
+        LinOp::Sum(ops) => {
+            for op in ops {
+                map_linop(op, f);
+            }
+        }
+        LinOp::Scale { scalar, op } => {
+            *scalar = f(*scalar);
+            map_linop(op, f);
+        }
+        LinOp::Congruence { design, inner } => {
+            *design = f(*design);
+            if let Some(m) = inner {
+                map_linop(m, f);
+            }
+        }
+    }
+}

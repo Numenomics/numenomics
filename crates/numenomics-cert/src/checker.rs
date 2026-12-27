@@ -2,16 +2,19 @@
 //! auditable, zero `unsafe`, zero floating-point heuristics).
 
 use crate::cert::{
-    CertWitness, HmmMarginalWitness, LogQuadBlockDiagMvWitness, LogQuadBlockDiagWitness,
-    NonCenterWitness, ObsIndexSpec, RULE_HMM_MARGINAL, RULE_LOGQUAD_BLOCK_DIAG,
-    RULE_LOGQUAD_BLOCK_DIAG_MV, RULE_NON_CENTER, RewriteCertificate, THEOREM_HMM_MARGINAL,
-    THEOREM_LOGQUAD_BLOCK_DIAG, THEOREM_LOGQUAD_BLOCK_DIAG_MV, THEOREM_NON_CENTER,
+    CertWitness, FpStabilizeWitness, HmmMarginalWitness, LogQuadBlockDiagMvWitness,
+    LogQuadBlockDiagWitness, NonCenterWitness, ObsIndexSpec, RULE_FP_STABILIZE, RULE_HMM_MARGINAL,
+    RULE_LOGQUAD_BLOCK_DIAG, RULE_LOGQUAD_BLOCK_DIAG_MV, RULE_NON_CENTER, RewriteCertificate,
+    THEOREM_FP_STABILIZE, THEOREM_HMM_MARGINAL, THEOREM_LOGQUAD_BLOCK_DIAG,
+    THEOREM_LOGQUAD_BLOCK_DIAG_MV, THEOREM_NON_CENTER,
 };
+use crate::fp::{map_expr_children, map_factor_exprs, zip_children};
 use crate::tono::{block_diag_precision_obligation, replay_tono_cert};
 use numenomics_model::{
     Atom, Constrained, Density, DimId, DimKind, DistFamily, Dtype, ExprId, ExprKind, Factor,
     FactorKind, FactorRole, LinOp, Literal, MapOp, Support, VarId, VarKind,
 };
+use std::collections::BTreeMap;
 use thiserror::Error;
 
 /// Deterministic certificate rejection reason.
@@ -87,6 +90,9 @@ pub enum CertError {
     /// Pass 4 multivariate `BlockDiag(k)` varying-slopes witness failed verification.
     #[error("invalid multivariate BlockDiag elimination: {0}")]
     InvalidBlockDiagMv(String),
+    /// Pass 1 floating-point stabilization witness failed verification.
+    #[error("invalid floating-point stabilization: {0}")]
+    InvalidFpStabilize(String),
 }
 
 /// Verifies `cert` against `(pre, post)` directly, rejecting any tampered or unsound rewrite.
@@ -167,7 +173,166 @@ pub fn verify_certificate(
             }
             verify_logquad_block_diag_mv(pre, post, w)
         }
+        CertWitness::FpStabilize(w) => {
+            if cert.rule_id != RULE_FP_STABILIZE || cert.theorem != THEOREM_FP_STABILIZE {
+                return Err(CertError::UnknownTheorem {
+                    rule: cert.rule_id.clone(),
+                    theorem: cert.theorem.clone(),
+                });
+            }
+            verify_fp_stabilize(pre, post, w)
+        }
     }
+}
+
+/// Verifies that `post` is `pre` with the expressions in `w.sites` replaced, and nothing else.
+///
+/// Walks the pairs `old -> new` that the factors and deterministic definitions put in
+/// correspondence. Each pair is one of three: a site, whose two sides must match its rule; the
+/// same expression, with no site below it; or a copy of the old node over corresponding children.
+fn verify_fp_stabilize(
+    pre: &Density<Constrained>,
+    post: &Density<Constrained>,
+    w: &FpStabilizeWitness,
+) -> Result<(), CertError> {
+    let invalid = |message: String| CertError::InvalidFpStabilize(message);
+
+    // 1. Every site is listed once and introduces a fresh expression.
+    if w.sites.is_empty() {
+        return Err(CertError::VacuousRewrite(
+            "fp_stabilize witness lists no site".into(),
+        ));
+    }
+    let mut sites = BTreeMap::new();
+    for site in &w.sites {
+        if (site.new_expr.0 as usize) < pre.exprs.len() {
+            return Err(invalid(format!("{:?} is not fresh", site.new_expr)));
+        }
+        if sites.insert(site.old_expr, site).is_some() {
+            return Err(invalid(format!("duplicate site {:?}", site.old_expr)));
+        }
+    }
+
+    // 2. Only expressions change.
+    if post.state_vars != pre.state_vars {
+        return Err(CertError::SurvivingStateMismatch);
+    }
+    if post.dims != pre.dims || post.data_vars != pre.data_vars {
+        return Err(invalid("dimensions or data variables altered".into()));
+    }
+    ensure_exprs_preserved(pre, post)?;
+
+    // 3. Factors and deterministic definitions agree up to the expressions they refer to.
+    let mut pending = BTreeMap::new();
+    if post.factors.len() != pre.factors.len() {
+        return Err(CertError::InvalidPostFactors(
+            "post.factors count mismatch for fp_stabilize".into(),
+        ));
+    }
+    for (old, new) in pre.factors.iter().zip(&post.factors) {
+        let pairs = zip_children(old, new, map_factor_exprs).ok_or_else(|| {
+            CertError::InvalidPostFactors(format!("factor {:?} altered by fp_stabilize", old.id))
+        })?;
+        for (old_expr, new_expr) in pairs {
+            relate(&mut pending, old_expr, new_expr)?;
+        }
+    }
+    if post.deterministic_vars.len() != pre.deterministic_vars.len() {
+        return Err(invalid("deterministic variable count mismatch".into()));
+    }
+    for (old, new) in pre.deterministic_vars.iter().zip(&post.deterministic_vars) {
+        let mut expected = old.clone();
+        expected.init = new.init;
+        if expected != *new || old.init.is_some() != new.init.is_some() {
+            return Err(invalid(format!(
+                "deterministic variable `{}` altered",
+                old.name
+            )));
+        }
+        if let (Some(old_expr), Some(new_expr)) = (old.init, new.init) {
+            relate(&mut pending, old_expr, new_expr)?;
+        }
+    }
+
+    // 4. Resolve the pairs from the highest old expression down. Operands precede their node in
+    //    the arena, so a pair is complete when it is reached, and the walk terminates.
+    while let Some((old, new)) = pending.pop_last() {
+        let (Some(old_node), Some(new_node)) = (pre.exprs.get(old), post.exprs.get(new)) else {
+            return Err(invalid(format!("dangling pair {old:?} -> {new:?}")));
+        };
+        let pairs: Vec<(ExprId, ExprId)> = if let Some(site) = sites.remove(&old) {
+            if site.new_expr != new {
+                return Err(invalid(format!(
+                    "{old:?} is replaced by {new:?}, not by its certified {:?}",
+                    site.new_expr
+                )));
+            }
+            let lhs = site.rule.match_lhs(pre, old).ok_or_else(|| {
+                invalid(format!(
+                    "{old:?} does not match the pattern of {:?}",
+                    site.rule
+                ))
+            })?;
+            let rhs = site.rule.match_rhs(post, new).ok_or_else(|| {
+                invalid(format!("{new:?} is not the replacement of {:?}", site.rule))
+            })?;
+            lhs.into_iter().zip(rhs).collect()
+        } else {
+            zip_children(&old_node.kind, &new_node.kind, map_expr_children)
+                .ok_or_else(|| invalid(format!("{new:?} is not a copy of {old:?}")))?
+        };
+        for (old_child, new_child) in pairs {
+            if old_child >= old {
+                return Err(invalid(format!(
+                    "{old:?} precedes its operand {old_child:?}"
+                )));
+            }
+            relate(&mut pending, old_child, new_child)?;
+        }
+    }
+
+    // 5. A site that nothing refers to certifies nothing.
+    if let Some(unused) = sites.keys().next() {
+        return Err(CertError::VacuousRewrite(format!(
+            "no factor or deterministic variable uses the site {unused:?}"
+        )));
+    }
+    Ok(())
+}
+
+/// Records that `new` replaces `old`. An expression has one replacement throughout.
+fn relate(
+    pending: &mut BTreeMap<ExprId, ExprId>,
+    old: ExprId,
+    new: ExprId,
+) -> Result<(), CertError> {
+    let known = *pending.entry(old).or_insert(new);
+    if known != new {
+        return Err(CertError::InvalidFpStabilize(format!(
+            "{old:?} is replaced by both {known:?} and {new:?}"
+        )));
+    }
+    Ok(())
+}
+
+/// Checks that `post.exprs` extends `pre.exprs`.
+fn ensure_exprs_preserved(
+    pre: &Density<Constrained>,
+    post: &Density<Constrained>,
+) -> Result<(), CertError> {
+    if post.exprs.len() < pre.exprs.len() {
+        return Err(CertError::InvalidPostFactors(
+            "post.exprs truncated pre.exprs".into(),
+        ));
+    }
+    for (idx, (old, new)) in pre.exprs.nodes().iter().zip(post.exprs.nodes()).enumerate() {
+        if old.kind != new.kind {
+            return Err(CertError::InvalidPostFactors(format!(
+                "post.exprs altered pre-existing expression ExprId({idx})"
+            )));
+        }
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_lines)]
@@ -292,22 +457,7 @@ fn verify_logquad_block_diag(
 
     // 7. Post expressions preserve every pre-existing expression node, and post factors equal
     //    surviving pre factors plus the certified fresh marginal factor.
-    if post.exprs.len() < pre.exprs.len() {
-        return Err(CertError::InvalidPostFactors(
-            "post.exprs truncated pre.exprs".into(),
-        ));
-    }
-    for idx in 0..pre.exprs.len() {
-        #[allow(clippy::cast_possible_truncation)]
-        let eid = ExprId(idx as u32);
-        let pre_kind = pre.exprs.get(eid).map(|n| &n.kind);
-        let post_kind = post.exprs.get(eid).map(|n| &n.kind);
-        if pre_kind != post_kind {
-            return Err(CertError::InvalidPostFactors(format!(
-                "post.exprs altered pre-existing expression {eid:?}"
-            )));
-        }
-    }
+    ensure_exprs_preserved(pre, post)?;
     ensure_fresh_factor_id(pre, w.marginal_factor_id, "marginal_factor_id")?;
     let surviving_pre: Vec<_> = pre
         .factors

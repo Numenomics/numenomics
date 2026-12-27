@@ -1,5 +1,6 @@
 //! Canonical proof-carrying rewrite certificate format for `ModelGraph` v2.
 
+use crate::fp::FpRewriteRule;
 use numenomics_model::{CanonicalEncoder, ContentHash, DimId, ExprId, FactorId, VarId};
 use serde::{Deserialize, Serialize};
 
@@ -26,6 +27,15 @@ pub const RULE_LOGQUAD_BLOCK_DIAG_MV: &str = "logquad.block_diag_mv_eliminate";
 
 /// Canonical Lean 4 theorem proved in `pudding/lean/src/NumenomicsPPL/LogQuadMv.lean`.
 pub const THEOREM_LOGQUAD_BLOCK_DIAG_MV: &str = "NumenomicsPPL.logQuad_blockDiag_mv_sound";
+
+/// Canonical rule identifier for Pass 1 floating-point stabilization.
+pub const RULE_FP_STABILIZE: &str = "fp_stabilize";
+
+/// Canonical Lean 4 theorem proved in `pudding/lean/src/NumenomicsPPL/FpRewrite.lean`.
+///
+/// It lifts a pointwise identity between two factors to the whole density. The identities are the
+/// `fp_*` lemmas of the same file, one group per [`FpRewriteRule`].
+pub const THEOREM_FP_STABILIZE: &str = "NumenomicsPPL.soundRewrite_expr_congr";
 
 /// How observed data indexes into an eliminated Gaussian plate variable `alpha[plate_dim]`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -232,6 +242,37 @@ impl LogQuadBlockDiagMvWitness {
     }
 }
 
+/// One rewritten expression of an [`FpStabilizeWitness`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FpRewriteSite {
+    /// Expression of the pre-rewrite density that matches the left-hand side of `rule`.
+    pub old_expr: ExprId,
+    /// Fresh expression of the post-rewrite density that matches the right-hand side of `rule`.
+    pub new_expr: ExprId,
+    /// Identity that relates the two.
+    pub rule: FpRewriteRule,
+}
+
+/// Witness payload for [`THEOREM_FP_STABILIZE`].
+///
+/// Lists the rewritten expressions only. Their ancestors, which are copied to refer to the new
+/// expressions, are recognized by the checker.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FpStabilizeWitness {
+    /// Rewritten expressions, at most one entry per `old_expr`.
+    pub sites: Vec<FpRewriteSite>,
+}
+
+impl FpStabilizeWitness {
+    pub(crate) fn encode_canonical(&self, enc: &mut CanonicalEncoder) {
+        enc.write_slice(&self.sites, |e, site| {
+            e.write_u32(site.old_expr.0);
+            e.write_u32(site.new_expr.0);
+            site.rule.encode_canonical(e);
+        });
+    }
+}
+
 /// Rule-specific structural witness carried inside a [`RewriteCertificate`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CertWitness {
@@ -244,6 +285,8 @@ pub enum CertWitness {
     /// Multivariate `BlockDiag(k)` varying-slopes elimination
     /// (`NumenomicsPPL.logQuad_blockDiag_mv_sound`).
     LogQuadBlockDiagMv(LogQuadBlockDiagMvWitness),
+    /// Floating-point stabilization of expressions (`NumenomicsPPL.soundRewrite_expr_congr`).
+    FpStabilize(FpStabilizeWitness),
 }
 
 impl CertWitness {
@@ -263,6 +306,10 @@ impl CertWitness {
             }
             Self::LogQuadBlockDiagMv(w) => {
                 enc.write_tag(3);
+                w.encode_canonical(enc);
+            }
+            Self::FpStabilize(w) => {
+                enc.write_tag(4);
                 w.encode_canonical(enc);
             }
         }
