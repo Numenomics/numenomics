@@ -328,7 +328,8 @@ impl Parser {
                 span = span.merge(end.span);
                 SupportSpec::Interval(Box::new(lo), Box::new(hi))
             }
-            "ordered" | "simplex" | "zero_sum" | "chol_corr" | "spd" | "finite" | "index" => {
+            "ordered" | "simplex" | "zero_sum" | "chol_corr" | "spd" | "unit_vector" | "finite"
+            | "index" => {
                 self.expect(&TokenKind::LBracket, "`[`")?;
                 let (dim, _) = self.expect_ident("dimension name")?;
                 let end = self.expect(&TokenKind::RBracket, "`]`")?;
@@ -339,6 +340,7 @@ impl Parser {
                     "zero_sum" => SupportSpec::ZeroSum(dim),
                     "chol_corr" => SupportSpec::CholCorr(dim),
                     "spd" => SupportSpec::Spd(dim),
+                    "unit_vector" => SupportSpec::UnitVector(dim),
                     "finite" => SupportSpec::Finite(dim),
                     _ => SupportSpec::Index(dim),
                 }
@@ -431,7 +433,7 @@ impl Parser {
             return Ok((None, None));
         }
         let (name, name_span) =
-            self.expect_ident("distribution modifier (`trunc`, `cens`, or `mi`)")?;
+            self.expect_ident("distribution modifier (`trunc`, `cens`, `mi`, or `weight`)")?;
         self.expect(&TokenKind::LParen, "`(`")?;
         match name.as_str() {
             "trunc" => {
@@ -453,10 +455,15 @@ impl Parser {
                 let close = self.expect(&TokenKind::RParen, "`)`")?;
                 Ok((Some(DistModifierAst::Mi { is_missing }), Some(close.span)))
             }
+            "weight" => {
+                let w = Box::new(self.parse_expr()?);
+                let close = self.expect(&TokenKind::RParen, "`)`")?;
+                Ok((Some(DistModifierAst::Weight(w)), Some(close.span)))
+            }
             other => Err(ParseError::Syntax {
                 span: name_span,
                 message: format!(
-                    "unknown distribution modifier `{other}`; expected `trunc`, `cens`, or `mi`"
+                    "unknown distribution modifier `{other}`; expected `trunc`, `cens`, `mi`, or `weight`"
                 ),
             }),
         }

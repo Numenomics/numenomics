@@ -74,10 +74,12 @@ pub fn eliminate_block_diag_logquad(
             continue;
         };
 
-        // Ensure no other factor or hyperparameter references `var.id`
+        // Ensure no other factor, modifier, scale, or hyperparameter references `var.id`
+        // (explicit GDSEM/DFLVM latent-to-scale & heteroscedastic coupling guard).
         if expr_uses_var(pre, prior_mean, var.id)
             || expr_uses_var(pre, prior_sd, var.id)
             || expr_uses_var(pre, obs_sd, var.id)
+            || var_feeds_non_location_or_scale(pre, var.id)
             || pre.factors.iter().any(|f| {
                 f.id != prior_factor.id && f.id != obs_factor.id && factor_uses_var(pre, f, var.id)
             })
@@ -423,7 +425,154 @@ pub(crate) fn is_positive_expr(d: &Density<Constrained>, expr: ExprId) -> bool {
     }
 }
 
+/// Reports Pass 4 skip decisions for surviving 1D Gaussian latent variables that
+/// could not be eliminated, explicitly flagging GDSEM/heteroscedastic latent-to-scale
+/// coupling and distribution modifiers.
+pub(crate) fn skipped_logquad_decisions(d: &Density<Constrained>) -> Vec<Decision> {
+    let mut decisions = Vec::new();
+    for var in &d.state_vars {
+        if var.ty.dtype != Dtype::Real || var.ty.support != Support::Real || var.ty.dims.len() != 1
+        {
+            continue;
+        }
+        let plate_dim = var.ty.dims[0];
+        let Some((prior_factor, prior_mean, prior_sd)) = find_prior_normal(d, var.id, plate_dim)
+        else {
+            if has_modified_prior_normal(d, var.id, plate_dim) {
+                decisions.push(Decision {
+                    pass: 4,
+                    rule: RuleId::new(RULE_LOGQUAD_BLOCK_DIAG),
+                    status: DecisionStatus::Skipped,
+                    reason: format!(
+                        "{}: skipped: prior factor carries a distribution modifier",
+                        var.name
+                    ),
+                    spans: vec![var.span],
+                    predicted_cost: None,
+                });
+            }
+            continue;
+        };
+
+        let feeds_scale =
+            expr_uses_var(d, prior_sd, var.id) || var_feeds_non_location_or_scale(d, var.id);
+        if feeds_scale {
+            decisions.push(Decision {
+                pass: 4,
+                rule: RuleId::new(RULE_LOGQUAD_BLOCK_DIAG),
+                status: DecisionStatus::Skipped,
+                reason: format!(
+                    "{}: skipped: latent variable feeds into non-location/scale expression (GDSEM/heteroscedastic coupling)",
+                    var.name
+                ),
+                spans: vec![prior_factor.span],
+                predicted_cost: None,
+            });
+            continue;
+        }
+
+        if let Some((obs_factor, _, obs_sd, _)) = find_obs_normal(d, var.id, plate_dim) {
+            let reason = if expr_uses_var(d, obs_sd, var.id) {
+                format!(
+                    "{}: skipped: latent variable feeds into non-location/scale expression (GDSEM/heteroscedastic coupling)",
+                    var.name
+                )
+            } else if expr_uses_var(d, prior_mean, var.id)
+                || d.factors.iter().any(|f| {
+                    f.id != prior_factor.id
+                        && f.id != obs_factor.id
+                        && factor_uses_var(d, f, var.id)
+                })
+            {
+                format!(
+                    "{}: skipped: latent variable referenced outside conjugate Normal pair",
+                    var.name
+                )
+            } else if !is_positive_expr(d, prior_sd) || !is_positive_expr(d, obs_sd) {
+                format!(
+                    "{}: skipped: could not prove strict positivity of scale parameter",
+                    var.name
+                )
+            } else {
+                continue;
+            };
+            decisions.push(Decision {
+                pass: 4,
+                rule: RuleId::new(RULE_LOGQUAD_BLOCK_DIAG),
+                status: DecisionStatus::Skipped,
+                reason,
+                spans: vec![prior_factor.span, obs_factor.span],
+                predicted_cost: None,
+            });
+        }
+    }
+    decisions
+}
+
+fn has_modified_prior_normal(d: &Density<Constrained>, var: VarId, plate_dim: DimId) -> bool {
+    d.factors.iter().any(|factor| {
+        factor.plates == [plate_dim]
+            && factor.modifier.is_some()
+            && matches!(
+                &factor.kind,
+                FactorKind::Dist {
+                    family: DistFamily::Normal,
+                    value,
+                    args,
+                    role: FactorRole::Latent,
+                } if args.len() == 2 && matches_plate_gather(d, *value, var, plate_dim)
+            )
+    })
+}
+
+/// Returns `true` if `target` feeds (directly or through deterministic bindings)
+/// into any factor's scale/variance/rate/shape/dispersion parameter, a `DistModifier`,
+/// or a `LogQuad` precision operator.
+fn var_feeds_non_location_or_scale(d: &Density<Constrained>, target: VarId) -> bool {
+    d.factors.iter().any(|factor| {
+        if factor.modifier.as_ref().is_some_and(|modifier| {
+            modifier
+                .exprs()
+                .into_iter()
+                .any(|e| expr_uses_var(d, e, target))
+        }) {
+            return true;
+        }
+        match &factor.kind {
+            FactorKind::Dist { family, args, .. } => non_location_args(*family, args)
+                .iter()
+                .any(|&e| expr_uses_var(d, e, target)),
+            FactorKind::LogQuad { precision, .. } => {
+                let mut linop_exprs = Vec::new();
+                precision.collect_exprs(&mut linop_exprs);
+                linop_exprs.iter().any(|&e| expr_uses_var(d, e, target))
+            }
+            FactorKind::Table { .. } | FactorKind::Potential { .. } => false,
+        }
+    })
+}
+
+fn non_location_args(family: DistFamily, args: &[ExprId]) -> &[ExprId] {
+    match family {
+        DistFamily::Normal
+        | DistFamily::Cauchy
+        | DistFamily::LogNormal
+        | DistFamily::BernoulliLogit
+        | DistFamily::PoissonLog => args.get(1..).unwrap_or(&[]),
+        DistFamily::BinomialLogit | DistFamily::StudentT => args.get(2..).unwrap_or(&[]),
+        _ => args,
+    }
+}
+
 fn factor_uses_var(d: &Density<Constrained>, factor: &Factor, target: VarId) -> bool {
+    if factor.modifier.as_ref().is_some_and(|modifier| {
+        modifier
+            .exprs()
+            .into_iter()
+            .any(|e| expr_uses_var(d, e, target))
+    }) {
+        return true;
+    }
     match &factor.kind {
         FactorKind::Dist { value, args, .. } => {
             expr_uses_var(d, *value, target) || args.iter().any(|&a| expr_uses_var(d, a, target))
@@ -458,6 +607,16 @@ pub(crate) fn expr_uses_var(d: &Density<Constrained>, expr: ExprId, target: VarI
 }
 
 pub(crate) fn collect_expr_vars(d: &Density<Constrained>, expr: ExprId, out: &mut Vec<VarId>) {
+    let mut visited = Vec::new();
+    collect_expr_vars_inner(d, expr, out, &mut visited);
+}
+
+fn collect_expr_vars_inner(
+    d: &Density<Constrained>,
+    expr: ExprId,
+    out: &mut Vec<VarId>,
+    visited: &mut Vec<VarId>,
+) {
     let Some(node) = d.exprs.get(expr) else {
         return;
     };
@@ -467,41 +626,45 @@ pub(crate) fn collect_expr_vars(d: &Density<Constrained>, expr: ExprId, out: &mu
             ..
         } => {
             out.push(*vid);
+            if visited.contains(vid) {
+                return;
+            }
+            visited.push(*vid);
             if let Some(init) = d
                 .deterministic_vars
                 .iter()
                 .find(|v| v.id == *vid)
                 .and_then(|v| v.init)
             {
-                collect_expr_vars(d, init, out);
+                collect_expr_vars_inner(d, init, out, visited);
             }
         }
         ExprKind::Atom { .. } => {}
         ExprKind::Map { args, .. } | ExprKind::Call { args, .. } => {
             for &a in args {
-                collect_expr_vars(d, a, out);
+                collect_expr_vars_inner(d, a, out, visited);
             }
         }
-        ExprKind::Reduce { arg, .. } => collect_expr_vars(d, *arg, out),
+        ExprKind::Reduce { arg, .. } => collect_expr_vars_inner(d, *arg, out, visited),
         ExprKind::Gather { source, index, .. } => {
-            collect_expr_vars(d, *source, out);
-            collect_expr_vars(d, *index, out);
+            collect_expr_vars_inner(d, *source, out, visited);
+            collect_expr_vars_inner(d, *index, out, visited);
         }
         ExprKind::Contract { inputs, .. } => {
             for &(e, _) in inputs {
-                collect_expr_vars(d, e, out);
+                collect_expr_vars_inner(d, e, out, visited);
             }
         }
         ExprKind::LinOp(op) => {
             let mut exprs = Vec::new();
             op.collect_exprs(&mut exprs);
             for e in exprs {
-                collect_expr_vars(d, e, out);
+                collect_expr_vars_inner(d, e, out, visited);
             }
         }
         ExprKind::Scan { init, body, .. } => {
-            collect_expr_vars(d, *init, out);
-            collect_expr_vars(d, *body, out);
+            collect_expr_vars_inner(d, *init, out, visited);
+            collect_expr_vars_inner(d, *body, out, visited);
         }
     }
 }
@@ -512,7 +675,7 @@ pub fn derive_bijectors(d: &Density<Constrained>) -> Vec<numenomics_model::Bijec
     let mut out = Vec::new();
     for var in &d.state_vars {
         let kind = match var.ty.support {
-            Support::Real | Support::Finite(_) => continue,
+            Support::Real | Support::Finite(_) | Support::UnitVector(_) => continue,
             Support::Lower(lower) => numenomics_model::BijectorKind::LowerExp { lower },
             Support::Upper(upper) => numenomics_model::BijectorKind::UpperNegExp { upper },
             Support::Interval(lower, upper) => {

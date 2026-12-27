@@ -597,6 +597,14 @@ fn var_has_nonneg_lower_support(d: &Density<Constrained>, vid: VarId) -> bool {
 }
 
 fn factor_refs_var(d: &Density<Constrained>, factor: &Factor, target: VarId) -> bool {
+    if factor.modifier.as_ref().is_some_and(|modifier| {
+        modifier
+            .exprs()
+            .into_iter()
+            .any(|e| expr_refs_var(d, e, target))
+    }) {
+        return true;
+    }
     match &factor.kind {
         FactorKind::Dist { value, args, .. } => {
             expr_refs_var(d, *value, target) || args.iter().any(|&a| expr_refs_var(d, a, target))
@@ -625,6 +633,16 @@ fn factor_refs_var(d: &Density<Constrained>, factor: &Factor, target: VarId) -> 
 }
 
 fn expr_refs_var(d: &Density<Constrained>, expr: ExprId, target: VarId) -> bool {
+    let mut visited = Vec::new();
+    expr_refs_var_inner(d, expr, target, &mut visited)
+}
+
+fn expr_refs_var_inner(
+    d: &Density<Constrained>,
+    expr: ExprId,
+    target: VarId,
+    visited: &mut Vec<VarId>,
+) -> bool {
     let Some(node) = d.exprs.get(expr) else {
         return false;
     };
@@ -636,30 +654,38 @@ fn expr_refs_var(d: &Density<Constrained>, expr: ExprId, target: VarId) -> bool 
             if *vid == target {
                 return true;
             }
+            if visited.contains(vid) {
+                return false;
+            }
+            visited.push(*vid);
             d.deterministic_vars
                 .iter()
                 .find(|v| v.id == *vid)
                 .and_then(|v| v.init)
-                .is_some_and(|init| expr_refs_var(d, init, target))
+                .is_some_and(|init| expr_refs_var_inner(d, init, target, visited))
         }
         ExprKind::Atom { .. } => false,
-        ExprKind::Map { args, .. } | ExprKind::Call { args, .. } => {
-            args.iter().any(|&a| expr_refs_var(d, a, target))
-        }
-        ExprKind::Reduce { arg, .. } => expr_refs_var(d, *arg, target),
+        ExprKind::Map { args, .. } | ExprKind::Call { args, .. } => args
+            .iter()
+            .any(|&a| expr_refs_var_inner(d, a, target, visited)),
+        ExprKind::Reduce { arg, .. } => expr_refs_var_inner(d, *arg, target, visited),
         ExprKind::Gather { source, index, .. } => {
-            expr_refs_var(d, *source, target) || expr_refs_var(d, *index, target)
+            expr_refs_var_inner(d, *source, target, visited)
+                || expr_refs_var_inner(d, *index, target, visited)
         }
-        ExprKind::Contract { inputs, .. } => {
-            inputs.iter().any(|&(e, _)| expr_refs_var(d, e, target))
-        }
+        ExprKind::Contract { inputs, .. } => inputs
+            .iter()
+            .any(|&(e, _)| expr_refs_var_inner(d, e, target, visited)),
         ExprKind::LinOp(op) => {
             let mut exprs = Vec::new();
             op.collect_exprs(&mut exprs);
-            exprs.iter().any(|&e| expr_refs_var(d, e, target))
+            exprs
+                .iter()
+                .any(|&e| expr_refs_var_inner(d, e, target, visited))
         }
         ExprKind::Scan { init, body, .. } => {
-            expr_refs_var(d, *init, target) || expr_refs_var(d, *body, target)
+            expr_refs_var_inner(d, *init, target, visited)
+                || expr_refs_var_inner(d, *body, target, visited)
         }
     }
 }

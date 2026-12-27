@@ -2,12 +2,12 @@
 //!
 //! Exposes [`run_cli`] so both the thin `numenomics` binary and in-process
 //! integration tests can exercise all subcommands: `check`, `fmt`,
-//! `explain`, `sample`, `bisect`, `audit`, and `mcp`.
+//! `explain`, `sample`, `sbc`, `bisect`, `audit`, and `mcp`.
 
 pub mod mcp;
 
 use numenomics_cert::verify_certificate;
-use numenomics_lower::{SampleConfig, sample_posterior};
+use numenomics_lower::{SampleConfig, SbcConfig, SbcReport, run_sbc, sample_posterior};
 use numenomics_model::{
     Atom, BijectorKind, DecisionStatus, DimId, Dtype, ExprId, ExprKind, Literal, Model, Outcome,
     Posterior, Size, Support, VarDecl, VarKind,
@@ -38,6 +38,7 @@ COMMANDS:
     fmt     <file.num> [--check] [--write]
     explain <file.num> [--model <name>] [--data <data.json>] [--optimize <0..7>] [--json]
     sample  <file.num> --data <data.json> [--model <name>] [--chains N] [--warmup N] [--draws N] [--seed S] [--json]
+    sbc     <file.num> --data <data.json> [--model <name>] [--sims N] [--chains N] [--warmup N] [--draws N] [--seed S] [--json]
     audit   <file.num> --data <data.json> [--model <name>] [--json]
     bisect  <file.num> --data <data.json> [--model <name>] [--json]
     mcp     Serve JSON-RPC 2.0 MCP tools over stdio
@@ -54,6 +55,8 @@ pub enum Command {
     Explain(ExplainArgs),
     /// Compile, bind, and sample posterior draws.
     Sample(SampleArgs),
+    /// Run Simulation-Based Calibration (Talts / Säilynoja / Modrák + Primed-Prior SBC).
+    Sbc(SbcArgs),
     /// Replay certificates and run differential Bayes-factorization audit.
     Audit(AuditArgs),
     /// Sweep optimization levels `0..=6` to isolate any discrepancy.
@@ -122,6 +125,29 @@ pub struct SampleArgs {
     pub json: bool,
 }
 
+/// Arguments for `numenomics sbc`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SbcArgs {
+    /// Path to `.num` source file.
+    pub file: PathBuf,
+    /// Path to JSON data file.
+    pub data: PathBuf,
+    /// Optional entry model name.
+    pub model: Option<String>,
+    /// Number of SBC simulation replications (default `24`).
+    pub sims: usize,
+    /// Number of Markov chains per simulation (default `2`).
+    pub chains: usize,
+    /// Warmup iterations per chain (default `80`).
+    pub warmup: usize,
+    /// Post-warmup draws per chain (default `80`).
+    pub draws: usize,
+    /// Base PRNG seed (default `42`).
+    pub seed: u64,
+    /// Emit structured JSON output.
+    pub json: bool,
+}
+
 /// Arguments for `numenomics audit`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuditArgs {
@@ -159,6 +185,7 @@ pub fn run_cli(args: &[String]) -> Result<String, String> {
         Command::Fmt(a) => cmd_fmt(&a),
         Command::Explain(a) => cmd_explain(&a),
         Command::Sample(a) => cmd_sample(&a),
+        Command::Sbc(a) => cmd_sbc(&a),
         Command::Audit(a) => cmd_audit(&a),
         Command::Bisect(a) => cmd_bisect(&a),
         Command::Mcp => mcp::serve_mcp_stdio().map(|()| String::new()),
@@ -180,6 +207,7 @@ pub fn parse_command(args: &[String]) -> Result<Command, String> {
         "fmt" => Ok(Command::Fmt(parse_fmt(rest)?)),
         "explain" => Ok(Command::Explain(parse_explain(rest)?)),
         "sample" => Ok(Command::Sample(parse_sample(rest)?)),
+        "sbc" => Ok(Command::Sbc(parse_sbc(rest)?)),
         "audit" => Ok(Command::Audit(parse_audit(rest)?)),
         "bisect" => Ok(Command::Bisect(parse_bisect(rest)?)),
         "mcp" => {
@@ -725,6 +753,40 @@ fn cmd_sample(args: &SampleArgs) -> Result<String, String> {
         );
     }
     Ok(out)
+}
+
+pub(crate) fn sbc_model_json(
+    model: &Model,
+    bound: &BoundData,
+    cfg: &SbcConfig,
+) -> Result<(SbcReport, Value), String> {
+    let report = run_sbc(model, bound, cfg)?;
+    let doc = serde_json::to_value(&report)
+        .map_err(|e| format!("failed to serialize SBC report JSON: {e}"))?;
+    Ok((report, doc))
+}
+
+fn cmd_sbc(args: &SbcArgs) -> Result<String, String> {
+    let model = compile_file(&args.file, args.model.as_deref())?;
+    let bound = load_json_data(&args.data, &model)?;
+    let cfg = SbcConfig {
+        n_sims: args.sims,
+        sample: SampleConfig {
+            n_chains: args.chains,
+            n_warmup: args.warmup,
+            n_draws: args.draws,
+            seed: args.seed,
+        },
+        ..SbcConfig::default()
+    };
+
+    let (report, doc) = sbc_model_json(&model, &bound, &cfg)?;
+    let text = if args.json {
+        serde_json::to_string_pretty(&doc).map_err(|e| format!("JSON serialization failed: {e}"))?
+    } else {
+        report.to_text()
+    };
+    if report.passed { Ok(text) } else { Err(text) }
 }
 
 pub(crate) fn audit_model_json(
@@ -1342,6 +1404,62 @@ fn parse_sample(args: &[String]) -> Result<SampleArgs, String> {
         data: data
             .ok_or_else(|| "missing required `--data <data.json>` for `sample`".to_owned())?,
         model,
+        chains,
+        warmup,
+        draws,
+        seed,
+        json,
+    })
+}
+
+fn parse_sbc(args: &[String]) -> Result<SbcArgs, String> {
+    let mut file: Option<PathBuf> = None;
+    let mut data: Option<PathBuf> = None;
+    let mut model: Option<String> = None;
+    let mut sims = 24usize;
+    let mut chains = 2usize;
+    let mut warmup = 80usize;
+    let mut draws = 80usize;
+    let mut seed = 42u64;
+    let mut json = false;
+    let mut i = 0;
+
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--json" {
+            json = true;
+            i += 1;
+        } else if let Some(val) = consume_flag_value(args, &mut i, "--model")? {
+            model = Some(val.to_owned());
+        } else if let Some(val) = consume_flag_value(args, &mut i, "--data")? {
+            data = Some(PathBuf::from(val));
+        } else if let Some(val) = consume_flag_value(args, &mut i, "--sims")? {
+            sims = parse_usize_flag("--sims", val)?;
+        } else if let Some(val) = consume_flag_value(args, &mut i, "--chains")? {
+            chains = parse_usize_flag("--chains", val)?;
+        } else if let Some(val) = consume_flag_value(args, &mut i, "--warmup")? {
+            warmup = parse_usize_flag("--warmup", val)?;
+        } else if let Some(val) = consume_flag_value(args, &mut i, "--draws")? {
+            draws = parse_usize_flag("--draws", val)?;
+        } else if let Some(val) = consume_flag_value(args, &mut i, "--seed")? {
+            seed = val
+                .parse()
+                .map_err(|_| format!("invalid `--seed` value `{val}`"))?;
+        } else if arg.starts_with('-') {
+            return Err(format!("unknown flag `{arg}` for `sbc`"));
+        } else if file.is_none() {
+            file = Some(PathBuf::from(arg));
+            i += 1;
+        } else {
+            return Err(format!("unexpected positional argument `{arg}` for `sbc`"));
+        }
+    }
+
+    Ok(SbcArgs {
+        file: file.ok_or_else(|| "missing <file.num> for `sbc`".to_owned())?,
+        data: data.ok_or_else(|| "missing required `--data <data.json>` for `sbc`".to_owned())?,
+        model,
+        sims,
         chains,
         warmup,
         draws,

@@ -1,11 +1,13 @@
 //! Fixed pass stack (Passes 0..6) and user-facing `explain()` reporting (RFC §4.3, §5.2).
 
-use crate::logquad::{BlockDiagElimination, derive_bijectors, eliminate_block_diag_logquad};
+use crate::logquad::{
+    BlockDiagElimination, derive_bijectors, eliminate_block_diag_logquad, skipped_logquad_decisions,
+};
 use crate::non_center::{NonCenterRewrite, non_center_one};
 use numenomics_cert::{CertError, ObsIndexSpec};
 use numenomics_model::{
     BijectorKind, BijectorTerm, CheckError, Constrained, ContentHash, Decision, DecisionStatus,
-    Density, DimId, Model, RuleId, Size, Unconstrained, VarDecl, check_model,
+    Density, DimId, Model, RuleId, Size, Support, Unconstrained, VarDecl, check_model,
 };
 use std::collections::BTreeMap;
 use std::fmt::Write;
@@ -149,6 +151,7 @@ pub fn compile_plan(model: &Model, opts: CompileOptions) -> Result<CompiledPlan,
             current = elim.rewrite.post.clone();
             eliminations.push(elim);
         }
+        decisions.extend(skipped_logquad_decisions(&current));
     }
 
     // Pass 5: Non-centering chart — skipped for already-eliminated blocks,
@@ -175,40 +178,7 @@ pub fn compile_plan(model: &Model, opts: CompileOptions) -> Result<CompiledPlan,
 
     // Pass 6: Support bijectors (`Constrained -> Unconstrained`), applied exactly once
     let bijectors = if opts.optimize >= 6 {
-        let bs = derive_bijectors(&current);
-        let summary: Vec<String> = bs
-            .iter()
-            .map(|b| {
-                let name = current
-                    .state_vars
-                    .iter()
-                    .find(|v| v.id == b.var)
-                    .map_or("?", |v| v.name.as_str());
-                let kind = match b.bijector {
-                    BijectorKind::LowerExp { .. } => "Exp",
-                    BijectorKind::UpperNegExp { .. } => "NegExp",
-                    BijectorKind::IntervalLogit { .. } => "Logit",
-                    BijectorKind::Simplex { .. } => "Simplex",
-                    BijectorKind::OrderedExp { .. } => "OrderedExp",
-                    BijectorKind::ZeroSum { .. } => "ZeroSum",
-                    BijectorKind::CholCorr { .. } => "CholCorr",
-                    BijectorKind::SpdChol { .. } => "SpdChol",
-                    BijectorKind::Identity => "Id",
-                };
-                format!("{name}: {kind}")
-            })
-            .collect();
-        if !bs.is_empty() {
-            decisions.push(Decision {
-                pass: 6,
-                rule: RuleId::new("bijectors"),
-                status: DecisionStatus::Fired,
-                reason: summary.join(", "),
-                spans: bs.iter().map(|b| b.span).collect(),
-                predicted_cost: Some(0.0),
-            });
-        }
-        bs
+        apply_pass6_bijectors(&current, &mut decisions)
     } else {
         Vec::new()
     };
@@ -257,4 +227,59 @@ pub(crate) fn resolve_dim_len(
         Size::Static(n) => *n,
         Size::Dynamic(name) => dim_sizes.get(name).copied().unwrap_or(1),
     }
+}
+
+fn apply_pass6_bijectors(
+    current: &Density<Constrained>,
+    decisions: &mut Vec<Decision>,
+) -> Vec<numenomics_model::BijectorTerm> {
+    let bs = derive_bijectors(current);
+    let summary: Vec<String> = bs
+        .iter()
+        .map(|b| {
+            let name = current
+                .state_vars
+                .iter()
+                .find(|v| v.id == b.var)
+                .map_or("?", |v| v.name.as_str());
+            let kind = match b.bijector {
+                BijectorKind::LowerExp { .. } => "Exp",
+                BijectorKind::UpperNegExp { .. } => "NegExp",
+                BijectorKind::IntervalLogit { .. } => "Logit",
+                BijectorKind::Simplex { .. } => "Simplex",
+                BijectorKind::OrderedExp { .. } => "OrderedExp",
+                BijectorKind::ZeroSum { .. } => "ZeroSum",
+                BijectorKind::CholCorr { .. } => "CholCorr",
+                BijectorKind::SpdChol { .. } => "SpdChol",
+                BijectorKind::UnitVector { .. } => "UnitVector",
+                BijectorKind::Identity => "Id",
+            };
+            format!("{name}: {kind}")
+        })
+        .collect();
+    if !bs.is_empty() {
+        decisions.push(Decision {
+            pass: 6,
+            rule: RuleId::new("bijectors"),
+            status: DecisionStatus::Fired,
+            reason: summary.join(", "),
+            spans: bs.iter().map(|b| b.span).collect(),
+            predicted_cost: Some(0.0),
+        });
+    }
+    for v in &current.state_vars {
+        if !matches!(v.ty.support, Support::Real | Support::Finite(_))
+            && !bs.iter().any(|b| b.var == v.id)
+        {
+            decisions.push(Decision {
+                pass: 6,
+                rule: RuleId::new("bijectors"),
+                status: DecisionStatus::Skipped,
+                reason: format!("{}: unsupported bijector for {:?}", v.name, v.ty.support),
+                spans: vec![v.span],
+                predicted_cost: None,
+            });
+        }
+    }
+    bs
 }

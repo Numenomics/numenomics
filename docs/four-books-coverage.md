@@ -350,3 +350,104 @@ numenomics-diag::sbc::evaluate(ranks, test_quantities)    // Talts 2018 + Säily
 | **Pass 6 bijectors** | `LowerExp`, `UpperNegExp`, `IntervalLogit`, `OrderedExp`, `Simplex` (Dirichlet & Logistic-Normal), `ZeroSum`, `CholCorr` (LKJ), `SpdChol` | Sign/factor error in `log|det J|` or mismatch between `forward` and `inverse` (tilted marginal ranks + shifted joint log-density). |
 | **`\| trunc(lo, hi)`, `\| cens(lo, hi)`, `mi()`** | Truncated Normal/Gamma, right-censored Weibull/Exponential, `mi()` measurement error | Dropped `log(CDF(hi) - CDF(lo))` normalizing constant, wrong `lccdf` branch, or dropped missing-data Jacobian (joint `log p(y\|θ)` failure). |
 | **Custom families & links (Wave 2b/3)** | `beta_prime`, `laplace`, `kumaraswamy`, `frechet`, `gompertz`, `cauchit_inv`, `cloglog_inv` | Parameterization mismatch between `PriorPredictive` sampler and `logp` evaluator (instant rank skew). |
+
+---
+
+## 6. `posteriordb`, `brms`, and `bayesfam` Closure Audit
+
+> **Scope & Grounding:** Audited against the live `numenomics-model` IR ([types.rs](file:///home/m0hawk/.t3/worktrees/numenomics/feat-numenomics-ppl-v2-eebad559a0ed6538/numenomics/crates/numenomics-model/src/types.rs), [factor.rs](file:///home/m0hawk/.t3/worktrees/numenomics/feat-numenomics-ppl-v2-eebad559a0ed6538/numenomics/crates/numenomics-model/src/factor.rs), [expr.rs](file:///home/m0hawk/.t3/worktrees/numenomics/feat-numenomics-ppl-v2-eebad559a0ed6538/numenomics/crates/numenomics-model/src/expr.rs)) and Sections 1–5 above. **Only genuinely missing / net-new items** are proposed as new primitives; items already declared in IR or already queued in Sections 2 and 5 are cross-referenced rather than duplicated.
+>
+> **Note on `DistModifier`:** `Trunc`, `Cens`, and `Mi` are already implemented in [factor.rs](file:///home/m0hawk/.t3/worktrees/numenomics/feat-numenomics-ppl-v2-eebad559a0ed6538/numenomics/crates/numenomics-model/src/factor.rs#L376-L398).
+>
+> **Catalog Grounding:** `stan-dev/posteriordb` comprises ~120 representative Stan models and ~147 posteriors (Magnusson et al., [arXiv:2407.04967](https://arxiv.org/abs/2407.04967), *AISTATS* 2025). The table below audits every major unique model family; automated per-file `.stan` conformance should be verified against a local clone of `stan-dev/posteriordb`.
+
+### 6.1 `posteriordb` Model-Family Audit
+
+| Model Family (`posteriordb` Representatives) | Status vs IR + Sec. 1–5 | Net-New Requirement Beyond Sec. 1–5 |
+| :--- | :--- | :--- |
+| **Linear & hierarchical normal** (`eight_schools`, `radon`, `pilots`, `kilpisjarvi`, `earnings`, `kidiq`, `mesquite`, `diamonds`, `nes`, `sblrc`, `blr`, `surgical`, `sesame_street`) | `Supported` (IR/`ref`) / `Wave 1` (runtime parity) | None (runtime parity for `log_normal`, `half_student_t`, `mv_normal_chol`, `lkj_corr_chol`, and `CholCorr`/`OrderedExp` bijectors already queued). Add `DistModifier::Weight` for weighted survey/meta-analysis variants. |
+| **GLMs & sparse regression** (`wells`, `roaches`, `glm_*`, `election88`, `ovarian`, `prostate` / `logistic_regression_rhs`, `rat_tumor`) | `Wave 1–2` (`bernoulli_logit`, `binomial_logit`, `poisson_log`, `neg_binomial_2_log`, `beta_binomial`, `normal_cdf`) | None beyond Sec. 2 runtime parity & Wave 2 count dists. |
+| **Item Response Theory** (`irt_2pl`, `2pl_latent_reg_irt`) | `Wave 1` (`bernoulli_logit` + hierarchical `normal`/`lkj_corr_chol`) | None (expressible directly via `bernoulli_logit` + varying slopes/intercepts). |
+| **Finite mixtures** (`low_dim_gauss_mix*`, `normal_mixture*`) | `Wave 2` (`log_mix` + `ordered[K]` runtime bijector) | None beyond Sec. 2 (`log_mix` + `OrderedExp`). |
+| **HMMs & discrete-latent / occupancy** (`hmm_example`, `hmm_drive` / `bball_drive_event`, `dogs`, `butterfly`) | `Supported` (IR/`ref`) / `Wave 3` (Pass 3 exact elimination) | None beyond Sec. 2 (`ReduceOp::LogSumExp`, `finite[State]`, `Scan`, Pass 3 HMM forward-backward). |
+| **Text / topic models** (`prideprejudice` / LDA) | `Wave 1` (`dirichlet` + `ReduceOp::LogSumExp`) | Marginalized per-token topic likelihood uses `dirichlet` + `log_sum_exp`; add `dirichlet_multinomial` if bag-of-words count-table form is used directly. |
+| **Gaussian processes & splines** (`gp_regr`, `gp_pois_regr`, `mcycle_gp` / `accel_gp`, `accel_splines`) | `Wave 1–3` (`LinOp::Kernel`, `cov_exp_quad(_dist)`, `cholesky`, `b_spline`) | None beyond Sec. 2. |
+| **Bayesian neural networks** (`bnn`) | `Supported` (`Contract` + `MapOp::{Tanh, Relu}` + `normal`) | None (pure composition of existing IR ops). |
+| **Time series & stochastic volatility** (`arK`, `arma11`, `garch11`) | `Gap (Scan lag window)` | `ExprKind::Scan` currently carries a single `carry_var: VarId`. General `AR(K)` and `GARCH(p, q)` need **lag-window / vector-carry `Scan`** (or `lag(x, k)` indexing) — queued in **Gate 5b**. |
+| **Legacy covariance priors** (any Stan models using `wishart` / `inv_wishart`) | `Gap (optional dist)` | Sec. 2 noted `inv_wishart` as low-priority Wave 3; pair with `wishart(nu, S)` only if literal legacy Stan reproduction is required. |
+| **Non-stiff ODEs** (`hudson_lynx_hare` / `lotka_volterra`, `sir`, `one_comp_mm_elim_abs`) | `Wave 4` (`ode_rk45` wrapping [ode.rs](file:///home/m0hawk/.t3/worktrees/numenomics/feat-numenomics-ppl-v2-eebad559a0ed6538/numenomics/crates/numenomics-ir/src/ode.rs)) | Expose existing Boost-exact `Rk45` forward-sensitivity solver behind `KernelId("ode_rk45")` — queued in **Gate 5b**. |
+| **Stiff / high-curvature ODEs** (`soil_incubation` / `soil_carbon`, stiff PK/PD) | `Wave 4` (`ode_bdf`) | Add BDF stiff ODE solver kernel `KernelId("ode_bdf")` — queued in **Gate 5b** (note: `algebra_solver` is also optional only for steady-state PK/PD models outside core `posteriordb`). |
+
+### 6.2 `brms` & `bayesfam` Response Families Audit (Net-New Beyond Sec. 2 & 5)
+
+| Family | Source | Category / Support | Status vs Sec. 2 & 5 | Action / Minimal Representation |
+| :--- | :---: | :--- | :--- | :--- |
+| `gaussian`, `student`, `Gamma`, `exponential`, `beta`, `uniform`, `lognormal`, `bernoulli`, `binomial`, `poisson`, `categorical`, `dirichlet` | `brms` | Core GLMs | Already in IR (`FactorKind::Dist`) | Close Pass 6 runtime parity (Sec. 2 Wave 1). |
+| `weibull`, `negbinomial`, `beta_binomial`, `multinomial`, `cumulative` (`ordered_logistic` / `ordered_probit`), `frechet`, `beta_prime`, `kumaraswamy`, `gompertz`, `laplace`, `simplex_dist` | `brms` / `bayesfam` | Count, ordinal, positive, bounded | Already queued in Sec. 2 & 5 | Consolidate into Gate 5a below (`simplex_dist` stays optional). |
+| `skew_normal(mu, sigma, alpha)` | `brms` | Continuous skewed, `ℝ` | **Net-new** | **Add to Gate 5a** (`DistFamily::SkewNormal`; uses `normal_cdf` already queued). |
+| `shifted_lognormal(mu, sigma, ndt)` | `brms` | Reaction times, `(ndt, ∞)` | **Net-new** | **Add to Gate 5a** (`DistFamily::ShiftedLogNormal`; requires `ndt < min(y)` support validation). |
+| `exgaussian(mu, sigma, beta)` | `brms` | Reaction times, `ℝ` | **Net-new** | **Add to Gate 5a** (`DistFamily::ExGaussian`, mean-parameterized `mu = xi + beta`; uses `erfcx` for overflow-free tails). |
+| `asym_laplace(mu, sigma, quantile)` | `brms` | Quantile regression, `ℝ` | **Net-new** | **Add to Gate 5a** (`DistFamily::AsymLaplace`; generalizes `laplace` at `quantile = 0.5`). |
+| `inv_gaussian(mu, shape)` (`inverse.gaussian`) | `brms` / `bayesfam` | Positive / Wald, `(0, ∞)` | **Net-new** | **Add to Gate 5a** (`DistFamily::InvGaussian`; `1/mu^2` link already covered by `MapOp::{Inv, Square}`). |
+| `gen_extreme_value(mu, sigma, xi)` (`gev`) | `brms` | Extreme values, `ℝ` (bounded when `xi != 0`) | **Net-new** | **Add to Gate 5a** (`DistFamily::GenExtremeValue`; guarded `select` for `xi → 0` Gumbel branch). |
+| `dirichlet_multinomial(n, alpha)` | `brms` / `bayesfam` / Stan | Overdispersed multinomial counts | **Net-new** | **Add to Gate 5a** (`DistFamily::DirichletMultinomial`; closed-form via `lgamma`, avoids discrete latent blowup). |
+| `von_mises(mu, kappa)` | `brms` | Circular, `[-π, π]` | **Net-new** | **Add to Gate 5a** (`DistFamily::VonMises`; requires `log_bessel_i0` kernel + `tan_half_inv` link). |
+| `wiener(alpha, ndt, beta, delta)` | `brms` | Drift-diffusion RT + choice | Queued in Sec. 2 (already built in [wiener.rs](file:///home/m0hawk/.t3/worktrees/numenomics/feat-numenomics-ppl-v2-eebad559a0ed6538/numenomics/crates/numenomics-ir/src/wiener.rs)) | **Gate 5b** — wrap existing `numenomics-ir/src/wiener.rs` exact density + Girsanov drift collapse. |
+| `sratio`, `cratio`, `acat` | `brms` | Non-cumulative ordinal | **Net-new** | **Add to Gate 5a** as compact ordinal helpers/variants (`ordered_sratio`, `ordered_cratio`, `ordered_acat`) reusing `ordered[K-1]` cutpoints + link. |
+| `lomax(alpha, lambda)` | `bayesfam` | Heavy-tailed positive / Pareto II, `(0, ∞)` | **Net-new** | **Optional / low-priority** (`DistFamily::Lomax`; 3-line closed-form log-PDF). |
+| `generalized_gamma(mu, sigma, q)`, `generalized_normal(mu, alpha, beta)` | `bayesfam` | Flexible positive / symmetric | **Net-new** | **Optional / low-priority** (`generalized_normal` subsumes `normal` at `beta=2` & `laplace` at `beta=1`). |
+| `logit_normal`, `softplus_normal`, `logistic_normal` | `bayesfam` / `brms` | Transformed-normal bounded / simplex | **Derived (no new IR)** | Lower to `normal` on transformed `y` + Jacobian (`logit(y)`, `inv_softplus(y)`, or `softmax(mv_normal(...))` as in Sec. 5 GDR2). |
+| `geometric(mu)` | `brms` | Count, `ℕ₀` | **Derived (no new IR)** | Desugar to `neg_binomial_2(mu, 1)`. |
+| `zero_inflated_*`, `hurdle_*`, `zero_one_inflated_beta`, `ordbeta`, `xbeta` | `brms` | Inflated / hurdle / `[0,1]` boundary mass | **Derived (no new IR)** | Express via `log_mix` + `select` + `beta`/`poisson`/`neg_binomial_2`/`gamma`/`log_normal`/`ordered_logistic`. |
+| `cox` | `brms` | Semi-parametric proportional hazards | **Derived (no new IR)** | Express via baseline M-/B-spline (`b_spline`) hazard or piecewise exponential + `\| cens`. |
+| `com_poisson(mu, nu)` | `brms` | Under/overdispersed counts | **Deferred (not Gate 5a)** | Normalizing constant `Z(λ, ν) = Σ λ^k / (k!)^ν` has no closed form and requires truncated/asymptotic summation with fragile higher-order autodiff. |
+| `wishart(nu, S)`, `inv_wishart(nu, S)` | Stan / `posteriordb` | Matrix-variate SPD prior | Noted low-priority in Sec. 2 | Optional only for literal legacy Stan reproduction; prefer `lkj_corr_chol`. |
+
+### 6.3 `brms` Links & Structural Features Audit (Net-New Beyond Sec. 2 & 5)
+
+| Feature / Link | Source | Current Status | Action / IR Representation |
+| :--- | :---: | :--- | :--- |
+| `identity`, `log`, `logit`, `softplus`, `sqrt`, `inverse`, `1/mu^2` | `brms` | **Already in IR** | Covered by `MapOp::{Exp, Sigmoid, Softplus, Square, Inv, Pow}` in [expr.rs](file:///home/m0hawk/.t3/worktrees/numenomics/feat-numenomics-ppl-v2-eebad559a0ed6538/numenomics/crates/numenomics-model/src/expr.rs#L61-L113). |
+| `probit` / `probit_approx` (`Phi`, `Phi_approx`), `cloglog`, `cauchit` | `brms` / `bayesfam` | Queued in Sec. 2 & 5 | `MapOp::NormalCdf`, `MapOp::PhiApprox`, `MapOp::Atan` (for `cauchit_inv`), `expm1` (for stable `cloglog_inv`). |
+| `tan_half` (`2 * atan(eta)`) | `brms` (`von_mises`) | **Net-new** | Sugar over **`MapOp::Atan`** (same op needed for `cauchit_inv`!). |
+| `logm1` (`ln(x - 1)` / inverse `1 + exp(eta)`) | `brms` (`student_t` `nu` default) | **Net-new (trivial sugar)** | Lower inverse directly to `1 + exp(eta)`; no new `MapOp` needed. |
+| `log_bessel_i0(x)` & `erfcx(x)` | `brms` (`von_mises`, `exgaussian`) | **Net-new** | Scalar math kernels / `MapOp` with analytic derivatives (`I₁/I₀` for `log_bessel_i0`, `2x·erfcx(x) - 2/√π` for `erfcx`). |
+| **`\| weight(w)`** (observation weights) | `brms` / `posteriordb` | **Net-new** | **Add `DistModifier::Weight(ExprId)`** in [factor.rs](file:///home/m0hawk/.t3/worktrees/numenomics/feat-numenomics-ppl-v2-eebad559a0ed6538/numenomics/crates/numenomics-model/src/factor.rs#L376). Multiplies factor log-density (and `LogQuad` precision/linear/constant terms) by `w >= 0`. |
+| `\| trunc`, `\| cens`, `\| mi` | `brms` | **Already in IR** | `DistModifier::{Trunc, Cens, Mi}` landed in [factor.rs](file:///home/m0hawk/.t3/worktrees/numenomics/feat-numenomics-ppl-v2-eebad559a0ed6538/numenomics/crates/numenomics-model/src/factor.rs#L376-L398). |
+| `mo()` monotonic effects | `brms` | Queued in Sec. 2 | Express via `simplex[K]` + `cumsum` (`ScanOutput::All`). |
+| `me()` measurement error | `brms` | **Already expressible** | Latent `x_true ~ normal(...)` + observed `x_obs ~ normal(x_true, sdx)` (paired with `mi()` when missing). |
+| `mm()` multi-membership random effects | `brms` | **Already expressible** | Weighted `Gather` sum `Σ w_m * u[g_m]` or sparse `LinOp::Congruence` with membership matrix `Z` (no new IR). |
+| `car` / `icar` spatial precision | `brms` / `posteriordb` | Partial (`LinOp::Sparse` exists) | Add optional **`LinOp::Laplacian { dim, adj_rows, adj_cols, weights, rho }`** (or `icar_normal` helper) to express `D - ρ W` cleanly without raw coordinate assembly. |
+| `nl = TRUE` nonlinear formulas | `brms` | **Already supported** | Arbitrary `ExprKind` DAGs are first-class in `.num`. |
+| `rescor` multivariate residual correlations | `brms` | Wave 1 parity | `mv_normal_chol` + `lkj_corr_chol` + `diag_pre_multiply` (Sec. 2 Wave 1). |
+| `ar(p)`, `ma(q)`, `arma(p, q)`, `garch(1, 1)` | `brms` / `posteriordb` | **Gate 5b** | Generalizes `ExprKind::Scan` with lag window `K` / vector carry (Sec. 6.1). |
+
+### 6.4 Gate 5 Consolidated Primitive Closure List
+
+#### Gate 5a — Core Closure (Right Now)
+*Unlocks **100% of Four Books (non-ODE)**, **~95% of `posteriordb`**, **core `brms` & `bayesfam`**, and **Scholz / Aguilar / Fazio**.*
+
+| Layer | Exact Additions / Parity Fixes |
+| :--- | :--- |
+| **`Support` (1 new)** | `Support::UnitVector(DimId)` |
+| **`DistModifier` (1 new)** | `DistModifier::Weight(ExprId)` (`\| weight(w)` — scales factor `logp` and `LogQuad` `P, b, c`) |
+| **`DistFamily` (parity + 23 core / 26 incl. Wave 3)** | **Parity:** Finish remaining 20 existing variants in `passes/src/runtime.rs`; `LkjCorrChol` in `numenomics-ref` & `PriorPredictive`; `MvNormalPrec` in `PriorPredictive`.<br>**From Sec. 2 (10):** `weibull`, `scaled_inv_chi_square`, `neg_binomial_2`, `neg_binomial_2_log`, `beta_binomial`, `beta_binomial_logit`, `multinomial`, `multinomial_logit`, `ordered_logistic`, `ordered_probit`.<br>**From Sec. 5 (2 core + 3 Wave 3):** `beta_prime`, `laplace` *(+ `kumaraswamy`, `frechet`, `gompertz`)*.<br>**Net-new from Sec. 6 (8 + 3 ordinal):** `skew_normal`, `shifted_lognormal`, `exgaussian`, `asym_laplace`, `inv_gaussian`, `gen_extreme_value`, `dirichlet_multinomial`, `von_mises`, plus `ordered_sratio`, `ordered_cratio`, `ordered_acat`. |
+| **`MapOp` / Math Kernels / `LinOp` / `GpKernel`** | **`MapOp`:** `NormalCdf` (`Phi`), `PhiApprox`, `Atan` (unlocks `cauchit_inv` + `tan_half_inv`), `Expm1` (unlocks `cloglog_inv` + `inv_softplus`), `Lgamma`, `Log1pExp`, `LogDiffExp`, `LogMix` (3-ary or LSE sugar), `Erfcx`, `LogBesselI0`.<br>**Kernels / Sugar:** `softmax`, `cumsum` (via `Scan`), `cholesky`, `diag_pre_multiply`, `b_spline` (Data-stage), `dist_lcdf` / `dist_lccdf`, `cov_exp_quad(_dist)`.<br>**`GpKernel`:** `OrnsteinUhlenbeck`, `Periodic` (+ distance-matrix overload).<br>**`LinOp`:** optional `Laplacian` for proper/intrinsic CAR (`D - ρ W`). |
+| **Runtime Bijectors (Pass 6)** | `OrderedExp`, `Simplex`, `ZeroSum`, `CholCorr`, `SpdChol`, plus new `UnitVector`. |
+| **Workflow & Elimination** | Pass 3 exact HMM elimination; Pass 4 `StateSpace` Kalman collapse + GDSEM latent-variance non-collapse guard; `PosteriorPredictive`, `.numfit`, `predict(fit, newdata)` (MRP), `loo`/`waic`/`loo_compare`/`stacking_weights`, `SbcRunner` (with primed-prior mode + `priorsense` power-scaling). |
+
+#### Gate 5b — Specialized Solvers & Remaining ~5%
+*Unlocks the remaining **~5% of `posteriordb`** and specialized cognitive / econometric / time-series `brms` models.*
+
+| Solver / Feature | Reuse Asset / Design | Models Unlocked |
+| :--- | :--- | :--- |
+| **`ode_rk45`** (`KernelId`) | Wrap existing Boost-exact forward-sensitivity solver in [numenomics-ir/src/ode.rs](file:///home/m0hawk/.t3/worktrees/numenomics/feat-numenomics-ppl-v2-eebad559a0ed6538/numenomics/crates/numenomics-ir/src/ode.rs) | `hudson_lynx_hare` / `lotka_volterra`, `sir`, `one_comp_mm_elim_abs`, non-stiff PK/PD |
+| **`ode_bdf`** (`KernelId`) | Add stiff BDF solver with Jacobian sensitivities | `soil_incubation` (`soil_carbon`), stiff PK/PD & epidemic ODEs |
+| **`wiener`** (`DistFamily`) | Wrap existing exact first-passage density & Girsanov drift collapse in [numenomics-ir/src/wiener.rs](file:///home/m0hawk/.t3/worktrees/numenomics/feat-numenomics-ppl-v2-eebad559a0ed6538/numenomics/crates/numenomics-ir/src/wiener.rs) | `brms` Wiener drift-diffusion models |
+| **`Scan` lag window `K`** | Extend `ExprKind::Scan` with lag window `K` / vector carry state (preserving static `N30` checks) | `posteriordb` `arK`, `arma11`, `garch11`; `brms` `ar(p)`, `ma(q)`, `arma(p, q)` |
+
+#### Explicitly Deferred / Optional / Derived
+- **Derived (no new IR):** `geometric`, `logit_normal`, `softplus_normal`, `logistic_normal`, `zero_inflated_*`, `hurdle_*`, `zero_one_inflated_beta`, `ordbeta`, `xbeta`, `cox`, `logm1`, `mm()`, `me()`, `mo()`.
+- **Optional low-priority `DistFamily`:** `lomax`, `generalized_gamma`, `generalized_normal`, `simplex_dist`, `lkj_corr`, `wishart`, `inv_wishart`.
+- **Deferred (intractable normalizing constant):** `com_poisson` (Conway-Maxwell-Poisson).
+- **Deferred (niche):** `algebra_solver` (only for steady-state nonlinear algebraic PK/PD systems).

@@ -719,6 +719,10 @@ fn format_support(model: &Model, support: &Support) -> String {
         }
         Support::Spd(d) => format!("Spd[{}]", model.dim(*d).map_or("?", |x| x.name.as_str())),
         Support::Finite(d) => format!("Finite[{}]", model.dim(*d).map_or("?", |x| x.name.as_str())),
+        Support::UnitVector(d) => format!(
+            "UnitVector[{}]",
+            model.dim(*d).map_or("?", |x| x.name.as_str())
+        ),
     }
 }
 
@@ -741,6 +745,7 @@ const fn format_bijector_kind(kind: &BijectorKind) -> &'static str {
         BijectorKind::ZeroSum { .. } => "ZeroSum",
         BijectorKind::CholCorr { .. } => "CholCorr",
         BijectorKind::SpdChol { .. } => "SpdChol",
+        BijectorKind::UnitVector { .. } => "UnitVector",
         BijectorKind::Identity => "Id",
     }
 }

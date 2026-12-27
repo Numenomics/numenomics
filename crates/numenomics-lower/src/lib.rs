@@ -7,6 +7,7 @@ pub mod bytecode;
 pub mod cascade;
 pub mod effects;
 pub mod fit;
+pub mod sbc;
 
 pub use arena::BumpArena;
 pub use bytecode::{
@@ -24,4 +25,7 @@ pub use effects::{
 pub use fit::{
     FitParamSummary, NUMFIT_SCHEMA_VERSION, NumFit, PredictData, PredictObsSummary, PredictResult,
     predict_out_of_sample,
+};
+pub use sbc::{
+    JOINT_LOG_LIK_NAME, SbcConfig, SbcQuantityResult, SbcReport, evaluate_sbc_ranks, run_sbc,
 };

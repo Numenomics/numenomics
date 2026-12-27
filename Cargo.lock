@@ -921,6 +921,7 @@ name = "numenomics-lower"
 version = "0.5.3"
 dependencies = [
  "numenomics-algo",
+ "numenomics-cert",
  "numenomics-core",
  "numenomics-diag",
  "numenomics-model",

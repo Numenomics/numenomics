@@ -373,7 +373,10 @@ impl<'a> Checker<'a> {
                     }
                 }
             }
-            Support::Ordered(d) | Support::Simplex(d) | Support::ZeroSum(d) => {
+            Support::Ordered(d)
+            | Support::Simplex(d)
+            | Support::ZeroSum(d)
+            | Support::UnitVector(d) => {
                 if self.model.dim(d).is_none() {
                     self.err(
                         CheckErrorKind::UnknownRef,
@@ -622,6 +625,7 @@ impl<'a> Checker<'a> {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn check_dist_modifier(
         &mut self,
         factor: &Factor,
@@ -706,6 +710,33 @@ impl<'a> Checker<'a> {
                         format!(
                             "`mi` indicator has unconsumed dims {:?} outside plates {:?}",
                             m_ty.dims, factor.plates
+                        ),
+                    );
+                }
+            }
+            DistModifier::Weight(w) => {
+                let w_ty = self.infer_expr(*w, &factor.plates, false);
+                if w_ty.dtype != Dtype::Real && w_ty.dtype != Dtype::Int {
+                    self.err(
+                        CheckErrorKind::TypeMismatch,
+                        factor.span,
+                        format!("`weight` must be real or int, got {:?}", w_ty.dtype),
+                    );
+                }
+                if w_ty.stage == Stage::Draw {
+                    self.err(
+                        CheckErrorKind::StageViolation,
+                        factor.span,
+                        "`weight` cannot reference Draw-stage values",
+                    );
+                }
+                if !w_ty.dims.is_empty() {
+                    self.err(
+                        CheckErrorKind::DimMismatch,
+                        factor.span,
+                        format!(
+                            "`weight` has unconsumed dims {:?} outside plates {:?}",
+                            w_ty.dims, factor.plates
                         ),
                     );
                 }
@@ -850,14 +881,47 @@ impl<'a> Checker<'a> {
                     );
                 }
             }
-            DistFamily::Dirichlet => {
+            DistFamily::Dirichlet
+            | DistFamily::Multinomial
+            | DistFamily::MultinomialLogit
+            | DistFamily::DirichletMultinomial => {
                 if val_ty.dims != arg_tys[0].dims {
                     self.err(
                         CheckErrorKind::DimMismatch,
                         factor.span,
                         format!(
-                            "dirichlet value event dims {:?} != concentration dims {:?}",
-                            val_ty.dims, arg_tys[0].dims
+                            "`{}` value event dims {:?} != parameter dims {:?}",
+                            family.as_str(),
+                            val_ty.dims,
+                            arg_tys[0].dims
+                        ),
+                    );
+                }
+            }
+            DistFamily::OrderedLogistic
+            | DistFamily::OrderedProbit
+            | DistFamily::OrderedSratio
+            | DistFamily::OrderedCratio
+            | DistFamily::OrderedAcat => {
+                if !arg_tys[0].dims.is_empty() {
+                    self.err(
+                        CheckErrorKind::DimMismatch,
+                        factor.span,
+                        format!(
+                            "`{}` linear predictor `eta` must be scalar within plates, got {:?}",
+                            family.as_str(),
+                            arg_tys[0].dims
+                        ),
+                    );
+                }
+                if arg_tys[1].dims.len() != 1 {
+                    self.err(
+                        CheckErrorKind::InvalidDist,
+                        factor.span,
+                        format!(
+                            "`{}` cutpoints `c` must have 1 dimension, got {:?}",
+                            family.as_str(),
+                            arg_tys[1].dims
                         ),
                     );
                 }
@@ -1563,7 +1627,10 @@ impl<'a> Checker<'a> {
 
         // Preserve element support when slicing an array of simplices / positive reals
         let out_support = match &src_ty.support {
-            Support::Simplex(sd) | Support::Ordered(sd) | Support::ZeroSum(sd)
+            Support::Simplex(sd)
+            | Support::Ordered(sd)
+            | Support::ZeroSum(sd)
+            | Support::UnitVector(sd)
                 if out_dims.contains(sd) =>
             {
                 src_ty.support.clone()

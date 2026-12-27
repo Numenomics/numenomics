@@ -222,6 +222,8 @@ pub enum Support {
     CholCorr(DimId),
     /// Symmetric positive-definite matrix over `DimId × DimId`.
     Spd(DimId),
+    /// Unit-length vector over `DimId` (`‖x‖₂ = 1`).
+    UnitVector(DimId),
     /// Discrete finite latent support taking integer values `0..size(DimId)`.
     Finite(DimId),
 }
@@ -239,6 +241,7 @@ impl Support {
             | Self::ZeroSum(_)
             | Self::CholCorr(_)
             | Self::Spd(_)
+            | Self::UnitVector(_)
             | Self::Finite(_) => Vec::new(),
         }
     }
@@ -287,6 +290,10 @@ impl Support {
             }
             Self::Finite(d) => {
                 enc.write_tag(9);
+                enc.write_u32(d.0);
+            }
+            Self::UnitVector(d) => {
+                enc.write_tag(10);
                 enc.write_u32(d.0);
             }
         }

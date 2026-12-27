@@ -77,6 +77,58 @@ pub enum DistFamily {
     MvNormalPrec,
     /// `lkj_corr_chol(eta)` on `CholCorr(D)`
     LkjCorrChol,
+    /// `weibull(alpha, sigma)` on `(0, +∞)`
+    Weibull,
+    /// `scaled_inv_chi_square(nu, s)` on `(0, +∞)`
+    ScaledInvChiSquare,
+    /// `neg_binomial_2(mu, phi)` on `ℕ₀`
+    NegBinomial2,
+    /// `neg_binomial_2_log(eta, phi)` on `ℕ₀`
+    NegBinomial2Log,
+    /// `beta_binomial(n, alpha, beta)` on `0..=n`
+    BetaBinomial,
+    /// `beta_binomial_logit(n, eta, phi)` on `0..=n`
+    BetaBinomialLogit,
+    /// `multinomial(probs)` on count vector `int[K]`
+    Multinomial,
+    /// `multinomial_logit(logits)` on count vector `int[K]`
+    MultinomialLogit,
+    /// `ordered_logistic(eta, c)` on `0..=K`
+    OrderedLogistic,
+    /// `ordered_probit(eta, c)` on `0..=K`
+    OrderedProbit,
+    /// `beta_prime(alpha, beta)` on `(0, +∞)`
+    BetaPrime,
+    /// `laplace(mu, b)` on `ℝ`
+    Laplace,
+    /// `kumaraswamy(a, b)` on `(0, 1)`
+    Kumaraswamy,
+    /// `frechet(alpha, sigma)` on `(0, +∞)`
+    Frechet,
+    /// `gompertz(eta, b)` on `(0, +∞)`
+    Gompertz,
+    /// `skew_normal(xi, omega, alpha)` on `ℝ`
+    SkewNormal,
+    /// `shifted_lognormal(mu, sigma, ndt)` on `(ndt, +∞)`
+    ShiftedLogNormal,
+    /// `exgaussian(mu, sigma, beta)` on `ℝ`
+    ExGaussian,
+    /// `asym_laplace(mu, sigma, p)` on `ℝ`
+    AsymLaplace,
+    /// `inv_gaussian(mu, lambda)` on `(0, +∞)`
+    InvGaussian,
+    /// `gen_extreme_value(mu, sigma, xi)` on valid support
+    GenExtremeValue,
+    /// `dirichlet_multinomial(alpha)` on count vector `int[K]`
+    DirichletMultinomial,
+    /// `von_mises(mu, kappa)` on `ℝ` (circular)
+    VonMises,
+    /// `ordered_sratio(eta, c)` stopping-ratio ordinal on `0..=K`
+    OrderedSratio,
+    /// `ordered_cratio(eta, c)` continuation-ratio ordinal on `0..=K`
+    OrderedCratio,
+    /// `ordered_acat(eta, c)` adjacent-category ordinal on `0..=K`
+    OrderedAcat,
 }
 
 impl DistFamily {
@@ -109,6 +161,32 @@ impl DistFamily {
             Self::MvNormalChol => "mv_normal_chol",
             Self::MvNormalPrec => "mv_normal_prec",
             Self::LkjCorrChol => "lkj_corr_chol",
+            Self::Weibull => "weibull",
+            Self::ScaledInvChiSquare => "scaled_inv_chi_square",
+            Self::NegBinomial2 => "neg_binomial_2",
+            Self::NegBinomial2Log => "neg_binomial_2_log",
+            Self::BetaBinomial => "beta_binomial",
+            Self::BetaBinomialLogit => "beta_binomial_logit",
+            Self::Multinomial => "multinomial",
+            Self::MultinomialLogit => "multinomial_logit",
+            Self::OrderedLogistic => "ordered_logistic",
+            Self::OrderedProbit => "ordered_probit",
+            Self::BetaPrime => "beta_prime",
+            Self::Laplace => "laplace",
+            Self::Kumaraswamy => "kumaraswamy",
+            Self::Frechet => "frechet",
+            Self::Gompertz => "gompertz",
+            Self::SkewNormal => "skew_normal",
+            Self::ShiftedLogNormal => "shifted_lognormal",
+            Self::ExGaussian => "exgaussian",
+            Self::AsymLaplace => "asym_laplace",
+            Self::InvGaussian => "inv_gaussian",
+            Self::GenExtremeValue => "gen_extreme_value",
+            Self::DirichletMultinomial => "dirichlet_multinomial",
+            Self::VonMises => "von_mises",
+            Self::OrderedSratio => "ordered_sratio",
+            Self::OrderedCratio => "ordered_cratio",
+            Self::OrderedAcat => "ordered_acat",
         }
     }
 
@@ -141,6 +219,32 @@ impl DistFamily {
             "mv_normal_chol" => Some(Self::MvNormalChol),
             "mv_normal_prec" => Some(Self::MvNormalPrec),
             "lkj_corr_chol" => Some(Self::LkjCorrChol),
+            "weibull" => Some(Self::Weibull),
+            "scaled_inv_chi_square" => Some(Self::ScaledInvChiSquare),
+            "neg_binomial_2" => Some(Self::NegBinomial2),
+            "neg_binomial_2_log" => Some(Self::NegBinomial2Log),
+            "beta_binomial" => Some(Self::BetaBinomial),
+            "beta_binomial_logit" => Some(Self::BetaBinomialLogit),
+            "multinomial" => Some(Self::Multinomial),
+            "multinomial_logit" => Some(Self::MultinomialLogit),
+            "ordered_logistic" => Some(Self::OrderedLogistic),
+            "ordered_probit" => Some(Self::OrderedProbit),
+            "beta_prime" => Some(Self::BetaPrime),
+            "laplace" => Some(Self::Laplace),
+            "kumaraswamy" => Some(Self::Kumaraswamy),
+            "frechet" => Some(Self::Frechet),
+            "gompertz" => Some(Self::Gompertz),
+            "skew_normal" => Some(Self::SkewNormal),
+            "shifted_lognormal" => Some(Self::ShiftedLogNormal),
+            "exgaussian" => Some(Self::ExGaussian),
+            "asym_laplace" => Some(Self::AsymLaplace),
+            "inv_gaussian" => Some(Self::InvGaussian),
+            "gen_extreme_value" => Some(Self::GenExtremeValue),
+            "dirichlet_multinomial" => Some(Self::DirichletMultinomial),
+            "von_mises" => Some(Self::VonMises),
+            "ordered_sratio" => Some(Self::OrderedSratio),
+            "ordered_cratio" => Some(Self::OrderedCratio),
+            "ordered_acat" => Some(Self::OrderedAcat),
             _ => None,
         }
     }
@@ -159,7 +263,10 @@ impl DistFamily {
             | Self::Categorical
             | Self::CategoricalLogit
             | Self::Dirichlet
-            | Self::LkjCorrChol => 1,
+            | Self::LkjCorrChol
+            | Self::Multinomial
+            | Self::MultinomialLogit
+            | Self::DirichletMultinomial => 1,
             Self::Normal
             | Self::HalfStudentT
             | Self::Cauchy
@@ -172,8 +279,31 @@ impl DistFamily {
             | Self::BinomialLogit
             | Self::MvNormal
             | Self::MvNormalChol
-            | Self::MvNormalPrec => 2,
-            Self::StudentT => 3,
+            | Self::MvNormalPrec
+            | Self::Weibull
+            | Self::ScaledInvChiSquare
+            | Self::NegBinomial2
+            | Self::NegBinomial2Log
+            | Self::OrderedLogistic
+            | Self::OrderedProbit
+            | Self::BetaPrime
+            | Self::Laplace
+            | Self::Kumaraswamy
+            | Self::Frechet
+            | Self::Gompertz
+            | Self::InvGaussian
+            | Self::VonMises
+            | Self::OrderedSratio
+            | Self::OrderedCratio
+            | Self::OrderedAcat => 2,
+            Self::StudentT
+            | Self::BetaBinomial
+            | Self::BetaBinomialLogit
+            | Self::SkewNormal
+            | Self::ShiftedLogNormal
+            | Self::ExGaussian
+            | Self::AsymLaplace
+            | Self::GenExtremeValue => 3,
         }
     }
 
@@ -181,7 +311,13 @@ impl DistFamily {
     #[must_use]
     pub const fn event_rank(self) -> usize {
         match self {
-            Self::Dirichlet | Self::MvNormal | Self::MvNormalChol | Self::MvNormalPrec => 1,
+            Self::Dirichlet
+            | Self::MvNormal
+            | Self::MvNormalChol
+            | Self::MvNormalPrec
+            | Self::Multinomial
+            | Self::MultinomialLogit
+            | Self::DirichletMultinomial => 1,
             Self::LkjCorrChol => 2,
             _ => 0,
         }
@@ -200,6 +336,18 @@ impl DistFamily {
                 | Self::PoissonLog
                 | Self::Categorical
                 | Self::CategoricalLogit
+                | Self::NegBinomial2
+                | Self::NegBinomial2Log
+                | Self::BetaBinomial
+                | Self::BetaBinomialLogit
+                | Self::Multinomial
+                | Self::MultinomialLogit
+                | Self::OrderedLogistic
+                | Self::OrderedProbit
+                | Self::DirichletMultinomial
+                | Self::OrderedSratio
+                | Self::OrderedCratio
+                | Self::OrderedAcat
         )
     }
 
@@ -230,6 +378,32 @@ impl DistFamily {
             Self::MvNormalChol => 22,
             Self::MvNormalPrec => 23,
             Self::LkjCorrChol => 24,
+            Self::Weibull => 25,
+            Self::ScaledInvChiSquare => 26,
+            Self::NegBinomial2 => 27,
+            Self::NegBinomial2Log => 28,
+            Self::BetaBinomial => 29,
+            Self::BetaBinomialLogit => 30,
+            Self::Multinomial => 31,
+            Self::MultinomialLogit => 32,
+            Self::OrderedLogistic => 33,
+            Self::OrderedProbit => 34,
+            Self::BetaPrime => 35,
+            Self::Laplace => 36,
+            Self::Kumaraswamy => 37,
+            Self::Frechet => 38,
+            Self::Gompertz => 39,
+            Self::SkewNormal => 40,
+            Self::ShiftedLogNormal => 41,
+            Self::ExGaussian => 42,
+            Self::AsymLaplace => 43,
+            Self::InvGaussian => 44,
+            Self::GenExtremeValue => 45,
+            Self::DirichletMultinomial => 46,
+            Self::VonMises => 47,
+            Self::OrderedSratio => 48,
+            Self::OrderedCratio => 49,
+            Self::OrderedAcat => 50,
         };
         enc.write_tag(tag);
     }
@@ -382,6 +556,10 @@ pub enum DistModifier {
         /// Boolean missingness indicator expression (scalar within enclosing plates).
         is_missing: ExprId,
     },
+    /// Case-weight modifier `| weight(w)`.
+    ///
+    /// Multiplies the factor's log-density contribution by nonnegative scalar `w`.
+    Weight(ExprId),
 }
 
 impl DistModifier {
@@ -391,6 +569,7 @@ impl DistModifier {
         match self {
             Self::Trunc(b) | Self::Cens(b) => b.exprs(),
             Self::Mi { is_missing } => vec![*is_missing],
+            Self::Weight(w) => vec![*w],
         }
     }
 
@@ -407,6 +586,10 @@ impl DistModifier {
             Self::Mi { is_missing } => {
                 enc.write_tag(2);
                 enc.write_u32(is_missing.0);
+            }
+            Self::Weight(w) => {
+                enc.write_tag(3);
+                enc.write_u32(w.0);
             }
         }
     }
@@ -485,6 +668,11 @@ pub enum BijectorKind {
     /// Lower-triangular log-diagonal Cholesky bijection for `Spd(dim)`.
     SpdChol {
         /// Matrix dimension.
+        dim: DimId,
+    },
+    /// Unit-sphere / radial-Gaussian bijection for `UnitVector(dim)`.
+    UnitVector {
+        /// Vector dimension.
         dim: DimId,
     },
 }

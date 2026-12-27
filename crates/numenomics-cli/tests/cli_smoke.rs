@@ -156,3 +156,33 @@ fn cli_check_json_failure_reports_diagnostics() {
     assert!(err.contains("\"ok\": false"), "bad json:\n{err}");
     assert!(err.contains("\"diagnostics\""), "bad json:\n{err}");
 }
+
+#[test]
+fn cli_smoke_sbc_command() {
+    let dir = TempDir::new("sbc");
+    let model_path = dir.write("schools.num", SCHOOLS_NUM);
+    let data_path = dir.write("data.json", SCHOOLS_DATA_JSON);
+    let model_str = model_path.to_str().expect("utf8 path");
+    let data_str = data_path.to_str().expect("utf8 path");
+
+    let out = run_cli(&s(&[
+        "sbc", model_str, "--model", "schools", "--data", data_str, "--sims", "4", "--chains", "2",
+        "--warmup", "30", "--draws", "30", "--seed", "42", "--json",
+    ]))
+    .unwrap_or_else(|text| text);
+    let doc: serde_json::Value = serde_json::from_str(&out).expect("valid sbc JSON");
+    assert_eq!(doc["model_name"], "schools", "sbc doc:\n{out}");
+    assert_eq!(doc["orig_dim"], 7, "sbc doc:\n{out}");
+    assert_eq!(doc["reduced_dim"], 3, "sbc doc:\n{out}");
+    assert_eq!(doc["n_sims"], 4, "sbc doc:\n{out}");
+    assert_eq!(doc["n_failed_sims"], 0, "sbc doc:\n{out}");
+    assert!(
+        doc["certificates_verified"].as_u64().expect("certs") >= 1,
+        "sbc doc:\n{out}"
+    );
+    let qs = doc["quantities"].as_array().expect("quantities array");
+    assert!(
+        qs.iter().any(|q| q["name"] == "joint_log_lik"),
+        "expected joint_log_lik in {qs:?}"
+    );
+}

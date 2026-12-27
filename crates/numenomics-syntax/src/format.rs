@@ -157,6 +157,9 @@ fn format_type_expr(out: &mut String, ty: &TypeExpr) {
         SupportSpec::Spd(d) => {
             let _ = write!(out, "spd[{d}]");
         }
+        SupportSpec::UnitVector(d) => {
+            let _ = write!(out, "unit_vector[{d}]");
+        }
         SupportSpec::Finite(d) => {
             let _ = write!(out, "finite[{d}]");
         }
@@ -297,6 +300,11 @@ fn format_dist_modifier(out: &mut String, modifier: &DistModifierAst) {
         DistModifierAst::Mi { is_missing } => {
             out.push_str(" | mi(");
             format_expr(out, is_missing);
+            out.push(')');
+        }
+        DistModifierAst::Weight(w) => {
+            out.push_str(" | weight(");
+            format_expr(out, w);
             out.push(')');
         }
     }

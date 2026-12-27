@@ -140,7 +140,7 @@ fn mcp_lifecycle_and_eager_tools_list() {
 fn mcp_tool_search_and_deferred_dispatch() {
     let (search, is_err) = call_tool(20, "num_tool_search", &json!({ "query": "" }));
     assert!(!is_err, "num_tool_search: {search}");
-    assert_eq!(search["totalLazy"], 6);
+    assert_eq!(search["totalLazy"], 7);
     let matches = search["matches"].as_array().expect("matches array");
     let found: Vec<&str> = matches
         .iter()
@@ -149,6 +149,7 @@ fn mcp_tool_search_and_deferred_dispatch() {
     for expected in [
         "num_fmt",
         "num_prior_predictive",
+        "num_sbc",
         "num_audit",
         "num_import_stan",
         "num_job_cancel",
@@ -159,6 +160,14 @@ fn mcp_tool_search_and_deferred_dispatch() {
             "missing deferred tool `{expected}` in {found:?}"
         );
     }
+
+    // Search narrowed to sbc.
+    let (sbc_search, is_err) = call_tool(201, "num_tool_search", &json!({ "query": "sbc" }));
+    assert!(!is_err, "sbc search: {sbc_search}");
+    assert_eq!(
+        sbc_search["matches"][0]["name"], "num_sbc",
+        "expected num_sbc: {sbc_search}"
+    );
 
     // Search narrowed by purpose.
     let (stan_search, is_err) = call_tool(21, "num_tool_search", &json!({ "query": "stan" }));
@@ -409,4 +418,39 @@ fn mcp_prior_audit_sample_smoke() {
     assert_eq!(samp["full_dim"], 7);
     assert_eq!(samp["total_draws"], 100);
     assert_ne!(samp["summaries"].as_array().expect("summaries").len(), 0);
+
+    // 7. num_sbc (deferred tool invoked via num_tool_call, lightweight smoke config)
+    let (sbc, _is_err) = call_tool(
+        17,
+        "num_tool_call",
+        &json!({
+            "name": "num_sbc",
+            "arguments": {
+                "source": SCHOOLS_NUM,
+                "model": "schools",
+                "data": schools_data(),
+                "sims": 4,
+                "chains": 2,
+                "warmup": 30,
+                "draws": 30,
+                "seed": 42,
+                "toolSummary": "Run lightweight SBC smoke"
+            }
+        }),
+    );
+    assert_eq!(sbc["model"], "schools", "num_sbc: {sbc}");
+    assert_eq!(sbc["orig_dim"], 7, "num_sbc: {sbc}");
+    assert_eq!(sbc["reduced_dim"], 3, "num_sbc: {sbc}");
+    assert_eq!(sbc["n_sims"], 4, "num_sbc: {sbc}");
+    assert_eq!(sbc["n_failed_sims"], 0, "num_sbc: {sbc}");
+    assert!(
+        sbc["certificates_verified"].as_u64().expect("certs") >= 1,
+        "num_sbc: {sbc}"
+    );
+    let sbc_qs = sbc["quantities"].as_array().expect("quantities");
+    assert!(
+        sbc_qs.iter().any(|q| q["name"] == "joint_log_lik"),
+        "expected joint_log_lik in {sbc_qs:?}"
+    );
+    assert!(sbc["next"].is_string(), "num_sbc missing next hint: {sbc}");
 }

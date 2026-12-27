@@ -2,9 +2,12 @@
 
 use crate::env::{DataEnv, ParamEnv};
 use crate::math::{
-    cholesky_lower, dirichlet_logp, log_sum_exp, mv_normal_chol_logp, mv_normal_logp,
-    mv_normal_prec_logp, scalar_dist_cens_logp, scalar_dist_logp, scalar_dist_trunc_logp, sigmoid,
-    softplus,
+    cauchit_inv, cholesky_lower, cloglog_inv, dirichlet_logp, dirichlet_multinomial_logp, erfcx_fn,
+    lgamma, lkj_corr_chol_logp, log_bessel_i0, log_diff_exp, log_mix, log_sum_exp,
+    multinomial_logit_logp, multinomial_logp, mv_normal_chol_logp, mv_normal_logp,
+    mv_normal_prec_logp, ordered_acat_logp, ordered_cratio_logp, ordered_logistic_logp,
+    ordered_probit_logp, ordered_sratio_logp, phi_approx, scalar_dist_cens_logp, scalar_dist_logp,
+    scalar_dist_trunc_logp, sigmoid, softplus, std_normal_lcdf, tan_half_inv,
 };
 use crate::tensor::{Scalar, Tensor, compute_strides, eval_contract, unflatten};
 use numenomics_model::{
@@ -671,6 +674,16 @@ impl<'a> EvalContext<'a> {
                         }
                     }
                 }
+                Support::UnitVector(dim) => {
+                    let k = self.dim_sizes[&dim];
+                    let vals = tensor.to_f64_vec(var.span)?;
+                    for chunk in vals.chunks_exact(k) {
+                        let norm_sq: f64 = chunk.iter().map(|v| v * v).sum();
+                        if (norm_sq - 1.0).abs() > 1e-6 {
+                            return Err(Outcome::OutsideSupport);
+                        }
+                    }
+                }
                 Support::Spd(dim) => {
                     let k = self.dim_sizes[&dim];
                     let vals = tensor.to_f64_vec(var.span)?;
@@ -807,6 +820,54 @@ impl<'a> EvalContext<'a> {
         modifier: Option<&DistModifier>,
         site: SourceSpan,
     ) -> Outcome {
+        // Check `| weight(w)` modifier: validate weight before evaluating inner density.
+        if let Some(DistModifier::Weight(w_id)) = modifier {
+            let w = match self
+                .eval_expr(*w_id)
+                .and_then(|t| t.to_scalar(site))
+                .and_then(|s| s.as_f64(site))
+            {
+                Ok(v) => v,
+                Err(o) => return o,
+            };
+            if !w.is_finite() {
+                return Outcome::Fault {
+                    site,
+                    kind: FaultKind::NaN,
+                    message: "non-finite weight in distribution modifier".into(),
+                };
+            }
+            if w < 0.0 {
+                return Outcome::OutsideSupport;
+            }
+            let w_is_zero = w.to_bits() == 0.0_f64.to_bits() || w.to_bits() == (-0.0_f64).to_bits();
+            let base = self.eval_dist_instance(family, value_id, arg_ids, None, site);
+            return match base {
+                Outcome::Finite(_)
+                | Outcome::Fault {
+                    kind: FaultKind::Infinity,
+                    ..
+                } if w_is_zero => Outcome::Finite(0.0),
+                Outcome::Finite(lp) => {
+                    let weighted = w * lp;
+                    if weighted.is_finite() {
+                        Outcome::Finite(weighted)
+                    } else {
+                        Outcome::Fault {
+                            site,
+                            kind: if weighted.is_nan() {
+                                FaultKind::NaN
+                            } else {
+                                FaultKind::Infinity
+                            },
+                            message: "non-finite weighted log-density".into(),
+                        }
+                    }
+                }
+                other => other,
+            };
+        }
+
         // Check `| mi(is_missing)` FIRST so missing entries never read `value` (safe with NaN!).
         if let Some(DistModifier::Mi { is_missing }) = modifier {
             let miss = match self
@@ -928,6 +989,67 @@ impl<'a> EvalContext<'a> {
                     };
                 };
                 dirichlet_logp(&x, &a, site)
+            }
+            DistFamily::LkjCorrChol => {
+                let k = val_t.shape.first().copied().unwrap_or(0);
+                let l = match val_t.to_f64_vec(site) {
+                    Ok(v) => v,
+                    Err(o) => return o,
+                };
+                let eta = match arg_ts[0].to_scalar(site).and_then(|s| s.as_f64(site)) {
+                    Ok(v) => v,
+                    Err(o) => return o,
+                };
+                lkj_corr_chol_logp(k, &l, eta, site)
+            }
+            DistFamily::Multinomial
+            | DistFamily::MultinomialLogit
+            | DistFamily::DirichletMultinomial => {
+                let mut counts = Vec::with_capacity(val_t.data.len());
+                for &s in &val_t.data {
+                    match s.as_i64(site) {
+                        Ok(v) => counts.push(v),
+                        Err(o) => return o,
+                    }
+                }
+                let param = match arg_ts[0].to_f64_vec(site) {
+                    Ok(v) => v,
+                    Err(o) => return o,
+                };
+                match family {
+                    DistFamily::Multinomial => multinomial_logp(&counts, &param, site),
+                    DistFamily::MultinomialLogit => multinomial_logit_logp(&counts, &param, site),
+                    DistFamily::DirichletMultinomial => {
+                        dirichlet_multinomial_logp(&counts, &param, site)
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            DistFamily::OrderedLogistic
+            | DistFamily::OrderedProbit
+            | DistFamily::OrderedSratio
+            | DistFamily::OrderedCratio
+            | DistFamily::OrderedAcat => {
+                let y = match val_t.to_scalar(site).and_then(|s| s.as_i64(site)) {
+                    Ok(v) => v,
+                    Err(o) => return o,
+                };
+                let eta = match arg_ts[0].to_scalar(site).and_then(|s| s.as_f64(site)) {
+                    Ok(v) => v,
+                    Err(o) => return o,
+                };
+                let c = match arg_ts[1].to_f64_vec(site) {
+                    Ok(v) => v,
+                    Err(o) => return o,
+                };
+                match family {
+                    DistFamily::OrderedLogistic => ordered_logistic_logp(y, eta, &c, site),
+                    DistFamily::OrderedProbit => ordered_probit_logp(y, eta, &c, site),
+                    DistFamily::OrderedSratio => ordered_sratio_logp(y, eta, &c, site),
+                    DistFamily::OrderedCratio => ordered_cratio_logp(y, eta, &c, site),
+                    DistFamily::OrderedAcat => ordered_acat_logp(y, eta, &c, site),
+                    _ => unreachable!(),
+                }
             }
             DistFamily::MvNormal | DistFamily::MvNormalChol | DistFamily::MvNormalPrec => {
                 let x = match val_t.to_f64_vec(site) {
@@ -1266,6 +1388,16 @@ impl<'a> EvalContext<'a> {
             });
         }
 
+        if op == MapOp::LogMix {
+            let p_t = self.eval_expr(args[0])?;
+            let lp1_t = self.eval_expr(args[1])?;
+            let lp2_t = self.eval_expr(args[2])?;
+            return eval_ternary_map(&p_t, &lp1_t, &lp2_t, site, |p, lp1, lp2| {
+                log_mix(p.as_f64(site)?, lp1.as_f64(site)?, lp2.as_f64(site)?, site)
+                    .map(Scalar::Real)
+            });
+        }
+
         if let MapOp::Expand(dim) = op {
             let inner = self.eval_expr(args[0])?;
             let len = self.dim_sizes[&dim];
@@ -1456,6 +1588,21 @@ impl<'a> EvalContext<'a> {
                                     0.0
                                 }
                             }
+                            GpKernel::OrnsteinUhlenbeck => {
+                                let (alpha, rho) = (ps[0], ps[1]);
+                                if alpha <= 0.0 || rho <= 0.0 {
+                                    return Err(Outcome::OutsideSupport);
+                                }
+                                (alpha * alpha) * (-sq_dist.sqrt() / rho).exp()
+                            }
+                            GpKernel::Periodic => {
+                                let (alpha, rho, period) = (ps[0], ps[1], ps[2]);
+                                if alpha <= 0.0 || rho <= 0.0 || period <= 0.0 {
+                                    return Err(Outcome::OutsideSupport);
+                                }
+                                let s = (std::f64::consts::PI * sq_dist.sqrt() / period).sin();
+                                (alpha * alpha) * (-2.0 * s * s / (rho * rho)).exp()
+                            }
                         };
                         mat[i * n + j] = k_ij;
                     }
@@ -1577,7 +1724,7 @@ fn eval_unary_f64(op: MapOp, x: f64, site: SourceSpan) -> Result<f64, Outcome> {
         MapOp::Abs => x.abs(),
         MapOp::Tanh => x.tanh(),
         MapOp::Sigmoid => sigmoid(x),
-        MapOp::Softplus => softplus(x),
+        MapOp::Softplus | MapOp::Log1pExp => softplus(x),
         MapOp::Logit => {
             if x <= 0.0 || x >= 1.0 {
                 return Err(Outcome::Fault {
@@ -1602,6 +1749,25 @@ fn eval_unary_f64(op: MapOp, x: f64, site: SourceSpan) -> Result<f64, Outcome> {
             1.0 / x
         }
         MapOp::Relu => x.max(0.0),
+        MapOp::Atan => x.atan(),
+        MapOp::Expm1 => x.exp_m1(),
+        MapOp::Lgamma => {
+            if x <= 0.0 {
+                return Err(Outcome::Fault {
+                    site,
+                    kind: FaultKind::DomainError,
+                    message: format!("lgamma({x}) domain error"),
+                });
+            }
+            lgamma(x)
+        }
+        MapOp::NormalCdf => std_normal_lcdf(x).exp(),
+        MapOp::PhiApprox => phi_approx(x),
+        MapOp::Erfcx => erfcx_fn(x),
+        MapOp::LogBesselI0 => log_bessel_i0(x),
+        MapOp::CauchitInv => cauchit_inv(x),
+        MapOp::CloglogInv => cloglog_inv(x),
+        MapOp::TanHalfInv => tan_half_inv(x),
         _ => {
             return Err(Outcome::Fault {
                 site,
@@ -1623,6 +1789,108 @@ fn eval_unary_f64(op: MapOp, x: f64, site: SourceSpan) -> Result<f64, Outcome> {
             message: format!("non-finite result in {op:?}({x})"),
         })
     }
+}
+
+fn eval_ternary_map<F>(
+    a: &Tensor,
+    b: &Tensor,
+    c: &Tensor,
+    site: SourceSpan,
+    mut f: F,
+) -> Result<Tensor, Outcome>
+where
+    F: FnMut(Scalar, Scalar, Scalar) -> Result<Scalar, Outcome>,
+{
+    if a.is_scalar() && b.is_scalar() && c.is_scalar() {
+        return Ok(Tensor::scalar(f(a.data[0], b.data[0], c.data[0])?));
+    }
+    if a.dims == b.dims && b.dims == c.dims {
+        if a.shape != b.shape || b.shape != c.shape {
+            return Err(Outcome::Fault {
+                site,
+                kind: FaultKind::DimensionMismatch,
+                message: format!(
+                    "ternary shape mismatch {:?} vs {:?} vs {:?}",
+                    a.shape, b.shape, c.shape
+                ),
+            });
+        }
+        let mut out = Vec::with_capacity(a.data.len());
+        for ((&va, &vb), &vc) in a.data.iter().zip(&b.data).zip(&c.data) {
+            out.push(f(va, vb, vc)?);
+        }
+        return Ok(Tensor {
+            dims: a.dims.clone(),
+            shape: a.shape.clone(),
+            data: out,
+        });
+    }
+    // General strict subset broadcast across 3 operands.
+    let mut out_dims = a.dims.clone();
+    let mut out_shape = a.shape.clone();
+    for other in [b, c] {
+        if other.dims.is_empty() {
+            continue;
+        }
+        if out_dims.is_empty() || out_dims.iter().all(|d| other.dims.contains(d)) {
+            out_dims.clone_from(&other.dims);
+            out_shape.clone_from(&other.shape);
+        } else if !other.dims.iter().all(|d| out_dims.contains(d)) {
+            return Err(Outcome::Fault {
+                site,
+                kind: FaultKind::DimensionMismatch,
+                message: format!(
+                    "incompatible dims {:?}, {:?}, {:?} in ternary map",
+                    a.dims, b.dims, c.dims
+                ),
+            });
+        }
+    }
+    let out_strides = compute_strides(&out_shape);
+    let a_strides = a.strides();
+    let b_strides = b.strides();
+    let c_strides = c.strides();
+    let a_map = ternary_axis_map(&a.dims, &out_dims, site)?;
+    let b_map = ternary_axis_map(&b.dims, &out_dims, site)?;
+    let c_map = ternary_axis_map(&c.dims, &out_dims, site)?;
+    let total: usize = out_shape.iter().product();
+    let mut out_data = Vec::with_capacity(total);
+    for flat in 0..total {
+        let coords = unflatten(flat, &out_strides, &out_shape);
+        let ai = broadcast_flat(&coords, &a_map, &a_strides);
+        let bi = broadcast_flat(&coords, &b_map, &b_strides);
+        let ci = broadcast_flat(&coords, &c_map, &c_strides);
+        out_data.push(f(a.data[ai], b.data[bi], c.data[ci])?);
+    }
+    Ok(Tensor {
+        dims: out_dims,
+        shape: out_shape,
+        data: out_data,
+    })
+}
+
+fn ternary_axis_map(sub: &[DimId], sup: &[DimId], site: SourceSpan) -> Result<Vec<usize>, Outcome> {
+    let mut map = Vec::with_capacity(sub.len());
+    for &d in sub {
+        let pos = sup
+            .iter()
+            .position(|&x| x == d)
+            .ok_or_else(|| Outcome::Fault {
+                site,
+                kind: FaultKind::DimensionMismatch,
+                message: format!("dim {d:?} not found in target dims {sup:?}"),
+            })?;
+        map.push(pos);
+    }
+    Ok(map)
+}
+
+fn broadcast_flat(coords: &[usize], axis_map: &[usize], strides: &[usize]) -> usize {
+    axis_map
+        .iter()
+        .zip(strides)
+        .map(|(&ax, &st)| coords[ax] * st)
+        .sum()
 }
 
 fn eval_binary_scalar(
@@ -1684,6 +1952,16 @@ fn eval_binary_scalar(
             fa / fb
         }
         MapOp::Pow => fa.powf(fb),
+        MapOp::LogDiffExp => {
+            if fa < fb {
+                return Err(Outcome::Fault {
+                    site,
+                    kind: FaultKind::DomainError,
+                    message: format!("log_diff_exp({fa}, {fb}) requires a >= b"),
+                });
+            }
+            log_diff_exp(fa, fb)
+        }
         _ => {
             return Err(Outcome::Fault {
                 site,

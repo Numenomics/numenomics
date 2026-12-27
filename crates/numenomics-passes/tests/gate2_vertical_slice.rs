@@ -740,3 +740,370 @@ fn gate4_pass5_automatic_non_centering_logistic_funnel() {
         Err(CertError::UnprovedPositiveDefiniteness(_))
     ));
 }
+
+// ============================================================================
+// 6. GATE 5a: PASS 4 GDSEM/DFLVM LATENT-TO-SCALE NON-COLLAPSE GUARD
+// ============================================================================
+
+const GDSEM_SCALE_NUM: &str = r"
+module demo.gdsem_scale
+
+model gdsem_scale[School, Obs](school: index[School][Obs], y: real[Obs]) {
+    beta ~ normal(0, 5)
+    plate g in School {
+        alpha[g] ~ normal(0, 1)
+    }
+    plate i in Obs {
+        observe y[i] ~ normal(beta, exp(alpha[school[i]]))
+    }
+}
+";
+
+#[test]
+fn gate5a_pass4_gdsem_latent_to_scale_guard_skips_collapse() {
+    let reg = ModuleRegistry::new();
+    let model = compile_source(GDSEM_SCALE_NUM, &reg, Some("gdsem_scale")).expect("compile gdsem");
+    let plan = compile_plan(&model, CompileOptions::default()).expect("compile plan");
+
+    assert!(
+        plan.eliminations.is_empty(),
+        "Pass 4 must NOT eliminate latent variable feeding into heteroscedastic scale"
+    );
+
+    let mut dim_sizes = BTreeMap::new();
+    dim_sizes.insert("School".to_owned(), 4);
+    dim_sizes.insert("Obs".to_owned(), 12);
+    let explanation = plan.explain(&dim_sizes);
+    assert!(
+        explanation.contains("[pass 4] logquad.block_diag_eliminate"),
+        "expected Pass 4 entry in explain:\n{explanation}"
+    );
+    assert!(
+        explanation.contains("SKIPPED"),
+        "expected Pass 4 SKIPPED status in explain:\n{explanation}"
+    );
+    assert!(
+        explanation.contains("GDSEM/heteroscedastic coupling"),
+        "expected explicit GDSEM guard reason in explain:\n{explanation}"
+    );
+}
+
+#[test]
+fn gate5a_cert_rejects_leaked_var_in_dist_modifier() {
+    let reg = ModuleRegistry::new();
+    let model = compile_source(SCHOOLS_NUM, &reg, Some("schools")).expect("compile");
+    let plan = compile_plan(&model, CompileOptions::default()).expect("compile plan");
+    let elim = &plan.eliminations[0];
+    let valid_cert = &elim.certificate;
+
+    let mut mod_pre = plan.pre_density.clone();
+    let alpha_ref = mod_pre.exprs.push(
+        ExprKind::Atom {
+            atom: Atom::Ref(elim.eliminated_var),
+            dims: Vec::new(),
+        },
+        SourceSpan::SYNTHETIC,
+    );
+    let extra_val = mod_pre.exprs.push(
+        ExprKind::Atom {
+            atom: Atom::Const(numenomics_model::Literal::Real(0.5)),
+            dims: Vec::new(),
+        },
+        SourceSpan::SYNTHETIC,
+    );
+    let extra_mu = mod_pre.exprs.push(
+        ExprKind::Atom {
+            atom: Atom::Const(numenomics_model::Literal::Real(0.0)),
+            dims: Vec::new(),
+        },
+        SourceSpan::SYNTHETIC,
+    );
+    let extra_sd = mod_pre.exprs.push(
+        ExprKind::Atom {
+            atom: Atom::Const(numenomics_model::Literal::Real(1.0)),
+            dims: Vec::new(),
+        },
+        SourceSpan::SYNTHETIC,
+    );
+    let mod_factor = Factor {
+        id: FactorId(998),
+        plates: Vec::new(),
+        kind: FactorKind::Dist {
+            family: numenomics_model::DistFamily::Normal,
+            value: extra_val,
+            args: vec![extra_mu, extra_sd],
+            role: numenomics_model::FactorRole::Observed,
+        },
+        modifier: Some(numenomics_model::DistModifier::Trunc(
+            numenomics_model::Bounds {
+                lo: Some(alpha_ref),
+                hi: None,
+            },
+        )),
+        span: SourceSpan::SYNTHETIC,
+    };
+    mod_pre.factors.push(mod_factor.clone());
+    let mut mod_post = plan.post_constrained.clone();
+    mod_post.factors.push(mod_factor);
+
+    let forged = RewriteCertificate::seal(
+        valid_cert.rule_id.clone(),
+        valid_cert.theorem.clone(),
+        mod_pre.model_hash,
+        mod_pre.content_hash(),
+        mod_post.content_hash(),
+        valid_cert.witness.clone(),
+    );
+    assert_eq!(
+        verify_certificate(&mod_pre, &mod_post, &forged),
+        Err(CertError::LeakedVariableReference(elim.eliminated_var))
+    );
+}
+
+// ============================================================================
+// 7. GATE 5a: PASS 6 MULTI-DIMENSIONAL BIJECTORS & ANALYTIC GRADIENTS
+// ============================================================================
+
+const BIJECTORS_ORDERED_NUM: &str = r"
+module demo.bij_ordered
+
+model bij_ordered[K]() {
+    c: ordered[K] ~ normal(0, 5)
+}
+";
+
+const BIJECTORS_SIMPLEX_NUM: &str = r"
+module demo.bij_simplex
+
+model bij_simplex[K]() {
+    pi: simplex[K] ~ dirichlet(ones(K))
+}
+";
+
+const BIJECTORS_ZERO_SUM_NUM: &str = r"
+module demo.bij_zero_sum
+
+model bij_zero_sum[K]() {
+    b: zero_sum[K] ~ normal(0, 2)
+}
+";
+
+const BIJECTORS_CHOL_CORR_NUM: &str = r"
+module demo.bij_chol_corr
+
+model bij_chol_corr[K]() {
+    L: chol_corr[K] ~ lkj_corr_chol(2.5)
+}
+";
+
+fn verify_bijector_grad_fd(posterior: &ReducedPosterior, q: &[f64], label: &str) {
+    let mut eval = posterior.evaluator();
+    let mut g_analytic = vec![0.0_f64; q.len()];
+    let _ = eval
+        .value_grad(q, &mut g_analytic)
+        .as_finite()
+        .unwrap_or_else(|| panic!("{label}: expected finite logp"));
+
+    let eps = 1e-6;
+    let mut dummy = vec![0.0_f64; q.len()];
+    for j in 0..q.len() {
+        let mut qp = q.to_vec();
+        let mut qm = q.to_vec();
+        qp[j] += eps;
+        qm[j] -= eps;
+        let lp = eval
+            .value_grad(&qp, &mut dummy)
+            .as_finite()
+            .expect("finite plus");
+        let lm = eval
+            .value_grad(&qm, &mut dummy)
+            .as_finite()
+            .expect("finite minus");
+        let g_fd = (lp - lm) / (2.0 * eps);
+        assert_close(
+            g_analytic[j],
+            g_fd,
+            1e-6 * (1.0 + g_analytic[j].abs()),
+            &format!("{label} grad[{j}]"),
+        );
+    }
+}
+
+#[test]
+fn gate5a_pass6_ordered_simplex_zerosum_cholcorr_bijectors() {
+    let reg = ModuleRegistry::new();
+
+    // 1. OrderedExp (K = 4)
+    {
+        let model = compile_source(BIJECTORS_ORDERED_NUM, &reg, Some("bij_ordered"))
+            .expect("compile ordered");
+        let plan = compile_plan(&model, CompileOptions::default()).expect("plan ordered");
+        let bound = BoundData::new().with_dim("K", 4);
+        let post = ReducedPosterior::bind(plan, &bound).expect("bind ordered");
+        assert_eq!(post.layout().total_dim, 4);
+        assert_eq!(post.constrained_dim(), 4);
+
+        let q = [-1.2, -0.4, 0.3, 0.7];
+        let (x, _) = post.forward_transform(&q).expect("ordered fwd");
+        for i in 1..4 {
+            assert!(x[i] > x[i - 1], "ordered invariant failed: {x:?}");
+        }
+        let q_rt = post.inverse_transform(&x).expect("ordered inv");
+        for (a, b) in q_rt.iter().zip(&q) {
+            assert_close(*a, *b, 1e-12, "ordered round-trip");
+        }
+        verify_bijector_grad_fd(&post, &q, "OrderedExp[4]");
+    }
+
+    // 2. Simplex (K = 4, u_dim = 3)
+    {
+        let model = compile_source(BIJECTORS_SIMPLEX_NUM, &reg, Some("bij_simplex"))
+            .expect("compile simplex");
+        let plan = compile_plan(&model, CompileOptions::default()).expect("plan simplex");
+        let bound = BoundData::new().with_dim("K", 4);
+        let post = ReducedPosterior::bind(plan, &bound).expect("bind simplex");
+        assert_eq!(post.layout().total_dim, 3);
+        assert_eq!(post.constrained_dim(), 4);
+
+        let q = [0.5, -0.7, 1.1];
+        let (x, _) = post.forward_transform(&q).expect("simplex fwd");
+        assert!(x.iter().all(|&v| v > 0.0), "simplex positivity: {x:?}");
+        let sum: f64 = x.iter().sum();
+        assert_close(sum, 1.0, 1e-12, "simplex sum == 1");
+
+        let q_rt = post.inverse_transform(&x).expect("simplex inv");
+        for (a, b) in q_rt.iter().zip(&q) {
+            assert_close(*a, *b, 1e-12, "simplex round-trip");
+        }
+        verify_bijector_grad_fd(&post, &q, "Simplex[4]");
+    }
+
+    // 3. ZeroSum (K = 5, u_dim = 4)
+    {
+        let model = compile_source(BIJECTORS_ZERO_SUM_NUM, &reg, Some("bij_zero_sum"))
+            .expect("compile zero_sum");
+        let plan = compile_plan(&model, CompileOptions::default()).expect("plan zero_sum");
+        let bound = BoundData::new().with_dim("K", 5);
+        let post = ReducedPosterior::bind(plan, &bound).expect("bind zero_sum");
+        assert_eq!(post.layout().total_dim, 4);
+        assert_eq!(post.constrained_dim(), 5);
+
+        let q = [0.9, -1.3, 0.4, -0.2];
+        let (x, log_jac) = post.forward_transform(&q).expect("zero_sum fwd");
+        assert_close(log_jac, 0.0, 1e-14, "zero_sum isometry log|J| == 0");
+        let sum: f64 = x.iter().sum();
+        assert_close(sum, 0.0, 1e-12, "zero_sum sum == 0");
+
+        let q_rt = post.inverse_transform(&x).expect("zero_sum inv");
+        for (a, b) in q_rt.iter().zip(&q) {
+            assert_close(*a, *b, 1e-12, "zero_sum round-trip");
+        }
+        verify_bijector_grad_fd(&post, &q, "ZeroSum[5]");
+    }
+
+    // 4. CholCorr (K = 4, u_dim = 6, c_dim = 16)
+    {
+        let k = 4usize;
+        let model = compile_source(BIJECTORS_CHOL_CORR_NUM, &reg, Some("bij_chol_corr"))
+            .expect("compile chol_corr");
+        let plan = compile_plan(&model, CompileOptions::default()).expect("plan chol_corr");
+        let bound = BoundData::new().with_dim("K", k);
+        let post = ReducedPosterior::bind(plan, &bound).expect("bind chol_corr");
+        assert_eq!(post.layout().total_dim, 6);
+        assert_eq!(post.constrained_dim(), 16);
+
+        let q = [0.4, -0.6, 0.8, 0.25, -0.9, 0.5];
+        let (mat, _) = post.forward_transform(&q).expect("chol_corr fwd");
+        for row in 0..k {
+            assert!(mat[row * k + row] > 0.0, "chol_corr positive diag");
+            for col in (row + 1)..k {
+                assert_close(mat[row * k + col], 0.0, 1e-14, "chol_corr lower-tri");
+            }
+            let row_norm_sq: f64 = (0..k).map(|col| mat[row * k + col].powi(2)).sum();
+            assert_close(
+                row_norm_sq,
+                1.0,
+                1e-12,
+                "chol_corr unit row norm (L L^T diag)",
+            );
+        }
+
+        let q_rt = post.inverse_transform(&mat).expect("chol_corr inv");
+        for (a, b) in q_rt.iter().zip(&q) {
+            assert_close(*a, *b, 1e-12, "chol_corr round-trip");
+        }
+        verify_bijector_grad_fd(&post, &q, "CholCorr[4]");
+    }
+}
+
+// ============================================================================
+// 8. GATE 5a: EXPANDED SCALAR PRIORS PARITY vs `numenomics-ref` + FD GRAD
+// ============================================================================
+
+const EXPANDED_PRIORS_NUM: &str = r"
+module demo.expanded_priors
+
+model expanded_priors() {
+    g: positive ~ gamma(2.5, 1.3)
+    ig: positive ~ inv_gamma(3.2, 1.7)
+    b: unit ~ beta(0.4, 2.8)
+    ln_x: positive ~ log_normal(-0.3, 0.9)
+    c ~ cauchy(1.2, 0.8)
+    hst: positive ~ half_student_t(3.5, 1.4)
+    u: unit ~ uniform(0, 1)
+}
+";
+
+#[test]
+fn gate5a_expanded_scalar_priors_match_ref_and_analytic_grad() {
+    let reg = ModuleRegistry::new();
+    let model =
+        compile_source(EXPANDED_PRIORS_NUM, &reg, Some("expanded_priors")).expect("compile");
+    let plan = compile_plan(&model, CompileOptions::default()).expect("plan");
+    let bound = BoundData::new();
+    let post = ReducedPosterior::bind(plan, &bound).expect("bind");
+    assert_eq!(post.layout().total_dim, 7);
+
+    // Constrained parameter values
+    let g_val = 1.8_f64;
+    let ig_val = 0.75_f64;
+    let b_val = 0.28_f64;
+    let ln_val = 1.35_f64;
+    let c_val = 0.45_f64;
+    let hst_val = 0.9_f64;
+    let u_val = 0.62_f64;
+
+    let theta = [g_val, ig_val, b_val, ln_val, c_val, hst_val, u_val];
+    let q = post.inverse_transform(&theta).expect("inverse");
+    let (_, log_jac) = post.forward_transform(&q).expect("forward");
+
+    let mut eval = post.evaluator();
+    let mut g_analytic = [0.0_f64; 7];
+    let logp_unconstrained = eval
+        .value_grad(&q, &mut g_analytic)
+        .as_finite()
+        .expect("finite logp");
+
+    let ref_data = DataEnv::new();
+    let ref_params = ParamEnv::new()
+        .with_real("g", g_val)
+        .with_real("ig", ig_val)
+        .with_real("b", b_val)
+        .with_real("ln_x", ln_val)
+        .with_real("c", c_val)
+        .with_real("hst", hst_val)
+        .with_real("u", u_val);
+    let logp_ref = RefInterpreter::new(&model)
+        .eval_log_density(&ref_data, &ref_params)
+        .as_finite()
+        .expect("ref logp");
+
+    assert_close(
+        logp_unconstrained - log_jac,
+        logp_ref,
+        1e-7,
+        "expanded scalar priors vs numenomics-ref",
+    );
+
+    verify_bijector_grad_fd(&post, &q, "expanded_scalar_priors");
+}

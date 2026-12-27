@@ -97,6 +97,8 @@ pub enum SupportSpec {
     CholCorr(String),
     /// `spd[Dim]`
     Spd(String),
+    /// `unit_vector[Dim]`
+    UnitVector(String),
     /// `finite[Dim]`
     Finite(String),
     /// `int`
@@ -190,6 +192,8 @@ pub enum DistModifierAst {
         /// Boolean missingness indicator expression.
         is_missing: Box<Expr>,
     },
+    /// Case-weight modifier `| weight(w)`.
+    Weight(Box<Expr>),
 }
 
 /// Statements inside a `model` or `plate` block.

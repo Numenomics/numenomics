@@ -295,6 +295,24 @@ pub fn scalar_dist_logp(family: DistFamily, x: f64, args: &[f64], site: SourceSp
             }
             x * eta - eta.exp() - lgamma(x + 1.0)
         }
+        DistFamily::Weibull
+        | DistFamily::ScaledInvChiSquare
+        | DistFamily::NegBinomial2
+        | DistFamily::NegBinomial2Log
+        | DistFamily::BetaBinomial
+        | DistFamily::BetaBinomialLogit
+        | DistFamily::BetaPrime
+        | DistFamily::Laplace
+        | DistFamily::Kumaraswamy
+        | DistFamily::Frechet
+        | DistFamily::Gompertz
+        | DistFamily::SkewNormal
+        | DistFamily::ShiftedLogNormal
+        | DistFamily::ExGaussian
+        | DistFamily::AsymLaplace
+        | DistFamily::InvGaussian
+        | DistFamily::GenExtremeValue
+        | DistFamily::VonMises => return scalar_dist_ext_logp(family, x, args, site),
         _ => {
             return Outcome::Fault {
                 site,
@@ -304,6 +322,10 @@ pub fn scalar_dist_logp(family: DistFamily, x: f64, args: &[f64], site: SourceSp
         }
     };
 
+    check_finite_logp(val, family.as_str(), site)
+}
+
+fn check_finite_logp(val: f64, label: &str, site: SourceSpan) -> Outcome {
     if val.is_finite() {
         Outcome::Finite(val)
     } else {
@@ -314,9 +336,218 @@ pub fn scalar_dist_logp(family: DistFamily, x: f64, args: &[f64], site: SourceSp
             } else {
                 FaultKind::Infinity
             },
-            message: format!("non-finite log-density in `{}`", family.as_str()),
+            message: format!("non-finite log-density in `{label}`"),
         }
     }
+}
+
+fn is_integer_valued(x: f64) -> bool {
+    x.is_finite() && (x - x.round()).abs() < 1e-12
+}
+
+/// Extended scalar distributions added in Gate 5a.
+#[allow(clippy::too_many_lines)]
+fn scalar_dist_ext_logp(family: DistFamily, x: f64, args: &[f64], site: SourceSpan) -> Outcome {
+    let val = match family {
+        DistFamily::Weibull => {
+            let (alpha, sigma) = (args[0], args[1]);
+            if x <= 0.0 || alpha <= 0.0 || sigma <= 0.0 {
+                return Outcome::OutsideSupport;
+            }
+            let r = x / sigma;
+            alpha.ln() - sigma.ln() + (alpha - 1.0) * r.ln() - r.powf(alpha)
+        }
+        DistFamily::ScaledInvChiSquare => {
+            let (nu, s) = (args[0], args[1]);
+            if x <= 0.0 || nu <= 0.0 || s <= 0.0 {
+                return Outcome::OutsideSupport;
+            }
+            let half_nu = 0.5 * nu;
+            half_nu * half_nu.ln() - lgamma(half_nu) + nu * s.ln()
+                - (half_nu + 1.0) * x.ln()
+                - 0.5 * nu * s * s / x
+        }
+        DistFamily::NegBinomial2 => {
+            let (mu, phi) = (args[0], args[1]);
+            if x < 0.0 || !is_integer_valued(x) || mu < 0.0 || phi <= 0.0 {
+                return Outcome::OutsideSupport;
+            }
+            if mu.to_bits() == 0.0_f64.to_bits() || mu.to_bits() == (-0.0_f64).to_bits() {
+                return if x.abs() < 1e-12 {
+                    Outcome::Finite(0.0)
+                } else {
+                    Outcome::OutsideSupport
+                };
+            }
+            let denom = (mu + phi).ln();
+            lgamma(x + phi) - lgamma(x + 1.0) - lgamma(phi)
+                + x * (mu.ln() - denom)
+                + phi * (phi.ln() - denom)
+        }
+        DistFamily::NegBinomial2Log => {
+            let (eta, phi) = (args[0], args[1]);
+            if x < 0.0 || !is_integer_valued(x) || phi <= 0.0 {
+                return Outcome::OutsideSupport;
+            }
+            let log_phi = phi.ln();
+            let denom = log_sum_exp(&[eta, log_phi]);
+            lgamma(x + phi) - lgamma(x + 1.0) - lgamma(phi)
+                + x * (eta - denom)
+                + phi * (log_phi - denom)
+        }
+        DistFamily::BetaBinomial => {
+            let (n, alpha, beta) = (args[0], args[1], args[2]);
+            if n < 0.0
+                || !is_integer_valued(n)
+                || x < 0.0
+                || x > n
+                || !is_integer_valued(x)
+                || alpha <= 0.0
+                || beta <= 0.0
+            {
+                return Outcome::OutsideSupport;
+            }
+            lgamma(n + 1.0) - lgamma(x + 1.0) - lgamma(n - x + 1.0)
+                + lgamma(x + alpha)
+                + lgamma(n - x + beta)
+                - lgamma(n + alpha + beta)
+                + lgamma(alpha + beta)
+                - lgamma(alpha)
+                - lgamma(beta)
+        }
+        DistFamily::BetaBinomialLogit => {
+            let (n, eta, phi) = (args[0], args[1], args[2]);
+            if phi <= 0.0 {
+                return Outcome::OutsideSupport;
+            }
+            let alpha = (-softplus(-eta)).exp() * phi;
+            let beta = (-softplus(eta)).exp() * phi;
+            return scalar_dist_ext_logp(DistFamily::BetaBinomial, x, &[n, alpha, beta], site);
+        }
+        DistFamily::BetaPrime => {
+            let (alpha, beta) = (args[0], args[1]);
+            if x <= 0.0 || alpha <= 0.0 || beta <= 0.0 {
+                return Outcome::OutsideSupport;
+            }
+            (alpha - 1.0) * x.ln() - (alpha + beta) * x.ln_1p() + lgamma(alpha + beta)
+                - lgamma(alpha)
+                - lgamma(beta)
+        }
+        DistFamily::Laplace => {
+            let (mu, b) = (args[0], args[1]);
+            if b <= 0.0 {
+                return Outcome::OutsideSupport;
+            }
+            -(2.0 * b).ln() - (x - mu).abs() / b
+        }
+        DistFamily::Kumaraswamy => {
+            let (a, b) = (args[0], args[1]);
+            if x <= 0.0 || x >= 1.0 || a <= 0.0 || b <= 0.0 {
+                return Outcome::OutsideSupport;
+            }
+            let lx = x.ln();
+            a.ln() + b.ln() + (a - 1.0) * lx + (b - 1.0) * (-(a * lx).exp()).ln_1p()
+        }
+        DistFamily::Frechet => {
+            let (alpha, sigma) = (args[0], args[1]);
+            if x <= 0.0 || alpha <= 0.0 || sigma <= 0.0 {
+                return Outcome::OutsideSupport;
+            }
+            let r = x / sigma;
+            alpha.ln() - sigma.ln() - (alpha + 1.0) * r.ln() - r.powf(-alpha)
+        }
+        DistFamily::Gompertz => {
+            let (eta, b) = (args[0], args[1]);
+            if x <= 0.0 || eta <= 0.0 || b <= 0.0 {
+                return Outcome::OutsideSupport;
+            }
+            let bx = b * x;
+            b.ln() + eta.ln() + bx - eta * bx.exp_m1()
+        }
+        DistFamily::SkewNormal => {
+            let (xi, omega, alpha) = (args[0], args[1], args[2]);
+            if omega <= 0.0 {
+                return Outcome::OutsideSupport;
+            }
+            let z = (x - xi) / omega;
+            LN_2 - 0.5 * (2.0 * PI).ln() - omega.ln() - 0.5 * z * z + std_normal_lcdf(alpha * z)
+        }
+        DistFamily::ShiftedLogNormal => {
+            let (mu, sigma, ndt) = (args[0], args[1], args[2]);
+            if x <= ndt || sigma <= 0.0 {
+                return Outcome::OutsideSupport;
+            }
+            let d = x - ndt;
+            let ld = d.ln();
+            let z = (ld - mu) / sigma;
+            -ld - 0.5 * (2.0 * PI).ln() - sigma.ln() - 0.5 * z * z
+        }
+        DistFamily::ExGaussian => {
+            let (mu, sigma, beta) = (args[0], args[1], args[2]);
+            if sigma <= 0.0 || beta <= 0.0 {
+                return Outcome::OutsideSupport;
+            }
+            let z = (x - mu) / sigma;
+            let k = sigma / beta;
+            let u = (k - z) * std::f64::consts::FRAC_1_SQRT_2;
+            if u >= 0.0 {
+                -(2.0 * beta).ln() - 0.5 * z * z + erfcx_fn(u).ln()
+            } else {
+                -beta.ln() + 0.5 * k * k - k * z + std_normal_lcdf(z - k)
+            }
+        }
+        DistFamily::AsymLaplace => {
+            let (mu, sigma, p) = (args[0], args[1], args[2]);
+            if sigma <= 0.0 || p <= 0.0 || p >= 1.0 {
+                return Outcome::OutsideSupport;
+            }
+            let u = x - mu;
+            let rho = if u < 0.0 { u * (p - 1.0) } else { u * p };
+            p.ln() + (-p).ln_1p() - sigma.ln() - rho / sigma
+        }
+        DistFamily::InvGaussian => {
+            let (mu, lambda) = (args[0], args[1]);
+            if x <= 0.0 || mu <= 0.0 || lambda <= 0.0 {
+                return Outcome::OutsideSupport;
+            }
+            let diff = x - mu;
+            0.5 * (lambda.ln() - (2.0 * PI).ln() - 3.0 * x.ln())
+                - lambda * diff * diff / (2.0 * mu * mu * x)
+        }
+        DistFamily::GenExtremeValue => {
+            let (mu, sigma, xi) = (args[0], args[1], args[2]);
+            if sigma <= 0.0 {
+                return Outcome::OutsideSupport;
+            }
+            let z = (x - mu) / sigma;
+            if xi.abs() < 1e-8 {
+                -sigma.ln() - z - (-z).exp()
+            } else {
+                let t = 1.0 + xi * z;
+                if t <= 0.0 {
+                    return Outcome::OutsideSupport;
+                }
+                let lt = t.ln();
+                -sigma.ln() - (1.0 + 1.0 / xi) * lt - (-lt / xi).exp()
+            }
+        }
+        DistFamily::VonMises => {
+            let (mu, kappa) = (args[0], args[1]);
+            if kappa < 0.0 {
+                return Outcome::OutsideSupport;
+            }
+            -(2.0 * PI).ln() - log_bessel_i0(kappa) + kappa * (x - mu).cos()
+        }
+        _ => {
+            return Outcome::Fault {
+                site,
+                kind: FaultKind::UnsupportedOperation,
+                message: format!("unexpected extended scalar dist `{}`", family.as_str()),
+            };
+        }
+    };
+
+    check_finite_logp(val, family.as_str(), site)
 }
 
 /// Evaluates `dirichlet(alpha)` log-density at simplex vector `x`.
@@ -476,14 +707,447 @@ pub fn mv_normal_prec_logp(x: &[f64], mu: &[f64], prec: &[f64], site: SourceSpan
     let log_det_half: f64 = (0..n).map(|i| l[i * n + i].ln()).sum();
     #[allow(clippy::cast_precision_loss)]
     let logp = -0.5 * (n as f64) * (2.0 * PI).ln() + log_det_half - 0.5 * quad;
-    if logp.is_finite() {
-        Outcome::Finite(logp)
-    } else {
-        Outcome::Fault {
+    check_finite_logp(logp, "mv_normal_prec", site)
+}
+
+/// Evaluates normalized `lkj_corr_chol(eta)` log-density on a `k × k` lower-triangular
+/// Cholesky factor `l` of a correlation matrix (`l_{ii} > 0`, unit row norms).
+#[must_use]
+pub fn lkj_corr_chol_logp(k: usize, l: &[f64], eta: f64, site: SourceSpan) -> Outcome {
+    if k == 0 || l.len() != k * k {
+        return Outcome::Fault {
             site,
-            kind: FaultKind::Infinity,
-            message: "non-finite mv_normal_prec log-density".into(),
+            kind: FaultKind::DimensionMismatch,
+            message: "lkj_corr_chol matrix dimension mismatch".into(),
+        };
+    }
+    if !eta.is_finite() || l.iter().any(|v| !v.is_finite()) {
+        return Outcome::Fault {
+            site,
+            kind: FaultKind::NaN,
+            message: "non-finite input to lkj_corr_chol".into(),
+        };
+    }
+    if eta <= 0.0 {
+        return Outcome::OutsideSupport;
+    }
+    for i in 0..k {
+        if l[i * k + i] <= 0.0 {
+            return Outcome::OutsideSupport;
         }
+        for j in (i + 1)..k {
+            if l[i * k + j].abs() > 1e-6 {
+                return Outcome::OutsideSupport;
+            }
+        }
+        let row_norm_sq: f64 = (0..=i).map(|j| l[i * k + j] * l[i * k + j]).sum();
+        if (row_norm_sq - 1.0).abs() > 1e-6 {
+            return Outcome::OutsideSupport;
+        }
+    }
+    let mut logp = 0.0_f64;
+    let mut log_norm = 0.0_f64;
+    #[allow(clippy::cast_precision_loss)]
+    let half_km1_plus_eta = 0.5 * ((k - 1) as f64) + eta;
+    for i in 1..k {
+        #[allow(clippy::cast_precision_loss)]
+        let m = i as f64;
+        #[allow(clippy::cast_precision_loss)]
+        let k_minus_row = (k - 1 - i) as f64;
+        log_norm += 0.5 * m * PI.ln() + lgamma(0.5 * k_minus_row + eta) - lgamma(half_km1_plus_eta);
+        logp += (k_minus_row + 2.0 * eta - 2.0) * l[i * k + i].ln();
+    }
+    check_finite_logp(logp - log_norm, "lkj_corr_chol", site)
+}
+
+/// Evaluates `multinomial(probs)` log-pmf at count vector `counts`.
+#[must_use]
+pub fn multinomial_logp(counts: &[i64], probs: &[f64], site: SourceSpan) -> Outcome {
+    if counts.len() != probs.len() || counts.is_empty() {
+        return Outcome::Fault {
+            site,
+            kind: FaultKind::DimensionMismatch,
+            message: "multinomial count and probability lengths differ".into(),
+        };
+    }
+    let mut sum_p = 0.0;
+    let mut total_n = 0_i64;
+    let mut logp = 0.0;
+    for (&yi, &pi) in counts.iter().zip(probs) {
+        if !pi.is_finite() {
+            return Outcome::Fault {
+                site,
+                kind: FaultKind::NaN,
+                message: "non-finite probability in multinomial".into(),
+            };
+        }
+        if yi < 0 || pi <= 0.0 {
+            return Outcome::OutsideSupport;
+        }
+        sum_p += pi;
+        total_n += yi;
+        #[allow(clippy::cast_precision_loss)]
+        let yf = yi as f64;
+        logp -= lgamma(yf + 1.0);
+        if yi > 0 {
+            logp += yf * pi.ln();
+        }
+    }
+    if (sum_p - 1.0).abs() > 1e-6 {
+        return Outcome::OutsideSupport;
+    }
+    #[allow(clippy::cast_precision_loss)]
+    {
+        logp += lgamma((total_n as f64) + 1.0);
+    }
+    check_finite_logp(logp, "multinomial", site)
+}
+
+/// Evaluates `multinomial_logit(logits)` log-pmf at count vector `counts`.
+#[must_use]
+pub fn multinomial_logit_logp(counts: &[i64], logits: &[f64], site: SourceSpan) -> Outcome {
+    if counts.len() != logits.len() || counts.is_empty() {
+        return Outcome::Fault {
+            site,
+            kind: FaultKind::DimensionMismatch,
+            message: "multinomial_logit count and logit lengths differ".into(),
+        };
+    }
+    if logits.iter().any(|v| !v.is_finite()) {
+        return Outcome::Fault {
+            site,
+            kind: FaultKind::NaN,
+            message: "non-finite logit in multinomial_logit".into(),
+        };
+    }
+    let lse = log_sum_exp(logits);
+    let mut total_n = 0_i64;
+    let mut logp = 0.0;
+    for (&yi, &li) in counts.iter().zip(logits) {
+        if yi < 0 {
+            return Outcome::OutsideSupport;
+        }
+        total_n += yi;
+        #[allow(clippy::cast_precision_loss)]
+        let yf = yi as f64;
+        logp += yf * (li - lse) - lgamma(yf + 1.0);
+    }
+    #[allow(clippy::cast_precision_loss)]
+    {
+        logp += lgamma((total_n as f64) + 1.0);
+    }
+    check_finite_logp(logp, "multinomial_logit", site)
+}
+
+/// Evaluates `dirichlet_multinomial(alpha)` log-pmf at count vector `counts`.
+#[must_use]
+pub fn dirichlet_multinomial_logp(counts: &[i64], alpha: &[f64], site: SourceSpan) -> Outcome {
+    if counts.len() != alpha.len() || counts.is_empty() {
+        return Outcome::Fault {
+            site,
+            kind: FaultKind::DimensionMismatch,
+            message: "dirichlet_multinomial count and concentration lengths differ".into(),
+        };
+    }
+    let mut total_n = 0.0;
+    let mut total_a = 0.0;
+    let mut logp = 0.0;
+    for (&yi, &ai) in counts.iter().zip(alpha) {
+        if !ai.is_finite() {
+            return Outcome::Fault {
+                site,
+                kind: FaultKind::NaN,
+                message: "non-finite concentration in dirichlet_multinomial".into(),
+            };
+        }
+        if yi < 0 || ai <= 0.0 {
+            return Outcome::OutsideSupport;
+        }
+        #[allow(clippy::cast_precision_loss)]
+        let yf = yi as f64;
+        total_n += yf;
+        total_a += ai;
+        logp += lgamma(yf + ai) - lgamma(yf + 1.0) - lgamma(ai);
+    }
+    logp += lgamma(total_n + 1.0) + lgamma(total_a) - lgamma(total_n + total_a);
+    check_finite_logp(logp, "dirichlet_multinomial", site)
+}
+
+fn check_ordered_cutpoints(c: &[f64], site: SourceSpan) -> Result<(), Outcome> {
+    if c.is_empty() {
+        return Err(Outcome::Fault {
+            site,
+            kind: FaultKind::DimensionMismatch,
+            message: "ordered cutpoint vector must be non-empty".into(),
+        });
+    }
+    if c.iter().any(|v| !v.is_finite()) {
+        return Err(Outcome::Fault {
+            site,
+            kind: FaultKind::NaN,
+            message: "non-finite ordered cutpoint".into(),
+        });
+    }
+    for w in c.windows(2) {
+        if w[1] <= w[0] {
+            return Err(Outcome::OutsideSupport);
+        }
+    }
+    Ok(())
+}
+
+/// Evaluates 0-based `ordered_logistic(eta, c)` log-pmf (`y in 0..=c.len()`).
+#[must_use]
+pub fn ordered_logistic_logp(y: i64, eta: f64, c: &[f64], site: SourceSpan) -> Outcome {
+    if !eta.is_finite() {
+        return Outcome::Fault {
+            site,
+            kind: FaultKind::NaN,
+            message: "non-finite eta in ordered_logistic".into(),
+        };
+    }
+    if let Err(o) = check_ordered_cutpoints(c, site) {
+        return o;
+    }
+    let k = c.len();
+    #[allow(clippy::cast_possible_wrap)]
+    if y < 0 || y > k as i64 {
+        return Outcome::OutsideSupport;
+    }
+    #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+    let yi = y as usize;
+    let logp = if yi == 0 {
+        -softplus(eta - c[0])
+    } else if yi == k {
+        -softplus(c[k - 1] - eta)
+    } else {
+        let z_hi = c[yi] - eta;
+        let z_lo = c[yi - 1] - eta;
+        if z_lo > 0.0 {
+            log_diff_exp(-softplus(z_lo), -softplus(z_hi))
+        } else {
+            log_diff_exp(-softplus(-z_hi), -softplus(-z_lo))
+        }
+    };
+    check_finite_logp(logp, "ordered_logistic", site)
+}
+
+/// Evaluates 0-based `ordered_probit(eta, c)` log-pmf (`y in 0..=c.len()`).
+#[must_use]
+pub fn ordered_probit_logp(y: i64, eta: f64, c: &[f64], site: SourceSpan) -> Outcome {
+    if !eta.is_finite() {
+        return Outcome::Fault {
+            site,
+            kind: FaultKind::NaN,
+            message: "non-finite eta in ordered_probit".into(),
+        };
+    }
+    if let Err(o) = check_ordered_cutpoints(c, site) {
+        return o;
+    }
+    let k = c.len();
+    #[allow(clippy::cast_possible_wrap)]
+    if y < 0 || y > k as i64 {
+        return Outcome::OutsideSupport;
+    }
+    #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+    let yi = y as usize;
+    let logp = if yi == 0 {
+        std_normal_lcdf(c[0] - eta)
+    } else if yi == k {
+        std_normal_lcdf(eta - c[k - 1])
+    } else {
+        let z_hi = c[yi] - eta;
+        let z_lo = c[yi - 1] - eta;
+        if z_lo > 0.0 {
+            log_diff_exp(std_normal_lcdf(-z_lo), std_normal_lcdf(-z_hi))
+        } else {
+            log_diff_exp(std_normal_lcdf(z_hi), std_normal_lcdf(z_lo))
+        }
+    };
+    check_finite_logp(logp, "ordered_probit", site)
+}
+
+fn ordered_ratio_logp(y: i64, eta: f64, c: &[f64], label: &str, site: SourceSpan) -> Outcome {
+    if !eta.is_finite() || c.iter().any(|v| !v.is_finite()) {
+        return Outcome::Fault {
+            site,
+            kind: FaultKind::NaN,
+            message: format!("non-finite input to {label}"),
+        };
+    }
+    let k = c.len();
+    #[allow(clippy::cast_possible_wrap)]
+    if k == 0 || y < 0 || y > k as i64 {
+        return Outcome::OutsideSupport;
+    }
+    #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+    let yi = y as usize;
+    let mut logp = 0.0;
+    for &cj in c.iter().take(yi) {
+        logp -= softplus(cj - eta);
+    }
+    if yi < k {
+        logp -= softplus(eta - c[yi]);
+    }
+    check_finite_logp(logp, label, site)
+}
+
+/// Evaluates 0-based stopping-ratio `ordered_sratio(eta, c)` log-pmf (`y in 0..=c.len()`).
+#[must_use]
+pub fn ordered_sratio_logp(y: i64, eta: f64, c: &[f64], site: SourceSpan) -> Outcome {
+    ordered_ratio_logp(y, eta, c, "ordered_sratio", site)
+}
+
+/// Evaluates 0-based continuation-ratio `ordered_cratio(eta, c)` log-pmf (`y in 0..=c.len()`).
+#[must_use]
+pub fn ordered_cratio_logp(y: i64, eta: f64, c: &[f64], site: SourceSpan) -> Outcome {
+    ordered_ratio_logp(y, eta, c, "ordered_cratio", site)
+}
+
+/// Evaluates 0-based adjacent-category `ordered_acat(eta, c)` log-pmf (`y in 0..=c.len()`).
+#[must_use]
+pub fn ordered_acat_logp(y: i64, eta: f64, c: &[f64], site: SourceSpan) -> Outcome {
+    if !eta.is_finite() || c.iter().any(|v| !v.is_finite()) {
+        return Outcome::Fault {
+            site,
+            kind: FaultKind::NaN,
+            message: "non-finite input to ordered_acat".into(),
+        };
+    }
+    let k = c.len();
+    #[allow(clippy::cast_possible_wrap)]
+    if k == 0 || y < 0 || y > k as i64 {
+        return Outcome::OutsideSupport;
+    }
+    #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+    let yi = y as usize;
+    let mut unnorm = Vec::with_capacity(k + 1);
+    unnorm.push(0.0);
+    let mut acc = 0.0;
+    for &cj in c {
+        acc += eta - cj;
+        unnorm.push(acc);
+    }
+    let lse = log_sum_exp(&unnorm);
+    check_finite_logp(unnorm[yi] - lse, "ordered_acat", site)
+}
+
+/// Full-domain scaled complementary error function `erfcx(x) = exp(x^2) * erfc(x)`.
+#[must_use]
+pub fn erfcx_fn(x: f64) -> f64 {
+    if x > 2.0 {
+        erfcx_cf(x)
+    } else {
+        (x * x).exp() * erfc_approx(x)
+    }
+}
+
+/// Natural log of the modified Bessel function of the first kind `ln I₀(x)`.
+///
+/// Uses the positive-term Taylor series for `|x| <= 20` (zero cancellation) and
+/// Hankel's asymptotic series for `|x| > 20` (overflow-free for arbitrarily large `|x|`).
+#[must_use]
+pub fn log_bessel_i0(x: f64) -> f64 {
+    let ax = x.abs();
+    if ax <= 20.0 {
+        let half_sq = 0.25 * ax * ax;
+        let mut term = 1.0_f64;
+        let mut sum = 1.0_f64;
+        for k in 1..=200 {
+            let kf = f64::from(k);
+            term *= half_sq / (kf * kf);
+            sum += term;
+            if term <= sum * 1e-16 {
+                break;
+            }
+        }
+        sum.ln()
+    } else {
+        let mut term = 1.0_f64;
+        let mut sum = 1.0_f64;
+        let mut prev = f64::INFINITY;
+        for k in 1..=200 {
+            let kf = f64::from(k);
+            let odd = 2.0 * kf - 1.0;
+            term *= (odd * odd) / (8.0 * kf * ax);
+            if term > prev {
+                break;
+            }
+            sum += term;
+            prev = term;
+            if term <= sum * 1e-16 {
+                break;
+            }
+        }
+        ax - 0.5 * (2.0 * PI * ax).ln() + sum.ln()
+    }
+}
+
+/// Bowling et al. (2009) logistic approximation to the standard normal CDF `Φ(x)`.
+#[must_use]
+pub fn phi_approx(x: f64) -> f64 {
+    sigmoid(0.07056 * x * x * x + 1.5976 * x)
+}
+
+/// Tail-stable inverse Cauchy link `0.5 + atan(x) / π`.
+#[must_use]
+pub fn cauchit_inv(x: f64) -> f64 {
+    if x < -1.0 {
+        (-1.0 / x).atan() / PI
+    } else {
+        0.5 + x.atan() / PI
+    }
+}
+
+/// Overflow-safe inverse complementary log-log link `1 - exp(-exp(x))`.
+#[must_use]
+pub fn cloglog_inv(x: f64) -> f64 {
+    if x > 709.0 { 1.0 } else { -(-x.exp()).exp_m1() }
+}
+
+/// Inverse tangent-half circular link `2 * atan(x)`.
+#[must_use]
+pub fn tan_half_inv(x: f64) -> f64 {
+    2.0 * x.atan()
+}
+
+/// Numerically stable `log(p * exp(lp1) + (1 - p) * exp(lp2))`, returning `OutsideSupport`
+/// if `p < 0.0` or `p > 1.0`.
+///
+/// # Errors
+/// Returns [`Outcome::OutsideSupport`] if `p` is outside `[0, 1]` or [`Outcome::Fault`] on non-finite values.
+#[allow(clippy::float_cmp)]
+pub fn log_mix(p: f64, lp1: f64, lp2: f64, site: SourceSpan) -> Result<f64, Outcome> {
+    if !p.is_finite() || lp1.is_nan() || lp2.is_nan() {
+        return Err(Outcome::Fault {
+            site,
+            kind: FaultKind::NaN,
+            message: "non-finite argument to log_mix".into(),
+        });
+    }
+    if !(0.0..=1.0).contains(&p) {
+        return Err(Outcome::OutsideSupport);
+    }
+    let res = if p == 0.0 {
+        lp2
+    } else if p == 1.0 {
+        lp1
+    } else {
+        log_sum_exp(&[p.ln() + lp1, (-p).ln_1p() + lp2])
+    };
+    if res.is_finite() {
+        Ok(res)
+    } else {
+        Err(Outcome::Fault {
+            site,
+            kind: if res.is_nan() {
+                FaultKind::NaN
+            } else {
+                FaultKind::Infinity
+            },
+            message: "non-finite result in log_mix".into(),
+        })
     }
 }
 
@@ -651,7 +1315,17 @@ fn cauchy_lcdf_lccdf(x: f64, loc: f64, scale: f64) -> Result<(f64, f64), Outcome
     Ok((lower_tail.ln(), upper_tail.ln()))
 }
 
+/// Numerically stable `log(1 - exp(-u))` for `u > 0` (Mächler 2012).
+fn log1mexp_neg(u: f64) -> f64 {
+    if u > LN_2 {
+        (-(-u).exp()).ln_1p()
+    } else {
+        (-(-u).exp_m1()).ln()
+    }
+}
+
 /// Evaluates `(lcdf, lccdf)` for supported scalar distribution families.
+#[allow(clippy::too_many_lines)]
 fn scalar_dist_lcdf_lccdf(
     family: DistFamily,
     x: f64,
@@ -718,12 +1392,82 @@ fn scalar_dist_lcdf_lccdf(
                 ))
             }
         }
+        DistFamily::Weibull if args[0] > 0.0 && args[1] > 0.0 => {
+            if x <= 0.0 {
+                Ok((f64::NEG_INFINITY, 0.0))
+            } else {
+                let z = (x / args[1]).powf(args[0]);
+                Ok((log1mexp_neg(z), -z))
+            }
+        }
+        DistFamily::Laplace if args[1] > 0.0 => {
+            let z = (x - args[0]) / args[1];
+            if z <= 0.0 {
+                Ok((-LN_2 + z, (-0.5 * z.exp()).ln_1p()))
+            } else {
+                Ok(((-0.5 * (-z).exp()).ln_1p(), -LN_2 - z))
+            }
+        }
+        DistFamily::Frechet if args[0] > 0.0 && args[1] > 0.0 => {
+            if x <= 0.0 {
+                Ok((f64::NEG_INFINITY, 0.0))
+            } else {
+                let u = (x / args[1]).powf(-args[0]);
+                Ok((-u, log1mexp_neg(u)))
+            }
+        }
+        DistFamily::Gompertz if args[0] > 0.0 && args[1] > 0.0 => {
+            if x <= 0.0 {
+                Ok((f64::NEG_INFINITY, 0.0))
+            } else {
+                let u = args[0] * (args[1] * x).exp_m1();
+                Ok((log1mexp_neg(u), -u))
+            }
+        }
+        DistFamily::ShiftedLogNormal if args[1] > 0.0 => {
+            let d = x - args[2];
+            if d <= 0.0 {
+                Ok((f64::NEG_INFINITY, 0.0))
+            } else {
+                let ld = d.ln();
+                Ok((
+                    normal_lcdf(ld, args[0], args[1]),
+                    normal_lccdf(ld, args[0], args[1]),
+                ))
+            }
+        }
+        DistFamily::GenExtremeValue if args[1] > 0.0 => {
+            let z = (x - args[0]) / args[1];
+            let xi = args[2];
+            if xi.abs() < 1e-8 {
+                let u = (-z).exp();
+                Ok((-u, log1mexp_neg(u)))
+            } else {
+                let t = 1.0 + xi * z;
+                if t <= 0.0 {
+                    if xi > 0.0 {
+                        Ok((f64::NEG_INFINITY, 0.0))
+                    } else {
+                        Ok((0.0, f64::NEG_INFINITY))
+                    }
+                } else {
+                    let u = (-t.ln() / xi).exp();
+                    Ok((-u, log1mexp_neg(u)))
+                }
+            }
+        }
         DistFamily::Normal
         | DistFamily::HalfNormal
         | DistFamily::Exponential
         | DistFamily::LogNormal
         | DistFamily::Uniform
-        | DistFamily::HalfCauchy => Err(Outcome::OutsideSupport),
+        | DistFamily::HalfCauchy
+        | DistFamily::Weibull
+        | DistFamily::Laplace
+        | DistFamily::Frechet
+        | DistFamily::Gompertz
+        | DistFamily::ShiftedLogNormal
+        | DistFamily::GenExtremeValue => Err(Outcome::OutsideSupport),
         other => Err(Outcome::Fault {
             site,
             kind: FaultKind::UnsupportedOperation,

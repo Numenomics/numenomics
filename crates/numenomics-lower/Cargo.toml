@@ -12,17 +12,16 @@ categories.workspace = true
 
 [dependencies]
 numenomics-algo = { path = "../numenomics-algo" }
+numenomics-cert = { path = "../numenomics-cert" }
 numenomics-core = { path = "../numenomics-core" }
 numenomics-diag = { path = "../numenomics-diag" }
 numenomics-model = { path = "../numenomics-model" }
+numenomics-passes = { path = "../numenomics-passes" }
 numenomics-ref = { path = "../numenomics-ref" }
 numenomics-syntax = { path = "../numenomics-syntax" }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-
-[dev-dependencies]
-numenomics-passes = { path = "../numenomics-passes" }
 
 [lints]
 workspace = true

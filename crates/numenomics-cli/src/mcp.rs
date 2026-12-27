@@ -4,14 +4,14 @@
 //! core plus `num_tool_search` / `num_tool_call` for deferred tools), async
 //! sampling jobs with `clientRequestId` idempotency and cancellation, optional
 //! `fitPath` artifact offloading, and actionable `next` guidance. Direct
-//! `tools/call` remains enabled for all 12 tools.
+//! `tools/call` remains enabled for all 13 tools.
 
 use crate::{
     audit_model_json, bound_to_ref_data, check_source_json, explain_model_json,
-    load_json_value_data, sample_model_json,
+    load_json_value_data, sample_model_json, sbc_model_json,
 };
-use numenomics_lower::SampleConfig;
 use numenomics_lower::effects::PriorPredictive;
+use numenomics_lower::{SampleConfig, SbcConfig};
 use numenomics_model::{Draw, Model};
 use numenomics_passes::BoundData;
 use numenomics_stan_import::import_stan;
@@ -496,7 +496,7 @@ const TOOL_CATALOG: &[ToolMeta] = &[
         name: "num_tool_search",
         tier: ToolTier::Eager,
         keywords: &["search", "discover", "lazy", "deferred", "tools", "schema"],
-        description: "Search deferred Numenomics tools (`fmt`, `prior_predictive`, `audit`, `import_stan`, `job_cancel`, `capabilities`). Returns compact matching tool schemas.",
+        description: "Search deferred Numenomics tools (`fmt`, `prior_predictive`, `sbc`, `audit`, `import_stan`, `job_cancel`, `capabilities`). Returns compact matching tool schemas.",
         schema: schema_num_tool_search,
     },
     ToolMeta {
@@ -519,6 +519,21 @@ const TOOL_CATALOG: &[ToolMeta] = &[
         keywords: &["prior", "predictive", "simulate", "forward", "philox"],
         description: "Run the deterministic `PriorPredictive` effect handler over a `.num` model. Returns simulated parameters and `y_sim`.",
         schema: schema_num_prior_predictive,
+    },
+    ToolMeta {
+        name: "num_sbc",
+        tier: ToolTier::Lazy,
+        keywords: &[
+            "sbc",
+            "calibration",
+            "ranks",
+            "gamma",
+            "primed",
+            "simulation",
+            "verify",
+        ],
+        description: "Run Simulation-Based Calibration (Talts / Säilynoja / Modrák + Primed-Prior SBC 2408.06504). Returns compact per-quantity `log_gamma`, coverage, contraction, and `passed`.",
+        schema: schema_num_sbc,
     },
     ToolMeta {
         name: "num_audit",
@@ -693,6 +708,23 @@ fn schema_num_prior_predictive() -> Value {
     )
 }
 
+fn schema_num_sbc() -> Value {
+    schema_with_summary(
+        &["source", "data"],
+        map_from(json!({
+            "source": { "type": "string", "description": "Inline .num model source code." },
+            "model": { "type": "string", "description": "Optional entry model name." },
+            "data": { "type": "object", "description": "Inline JSON data binding dims and covariates." },
+            "sims": { "type": "integer", "minimum": 1, "description": "Number of SBC simulation replications (default 24)." },
+            "chains": { "type": "integer", "minimum": 1, "description": "Markov chains per simulation (default 2)." },
+            "warmup": { "type": "integer", "minimum": 1, "description": "Warmup iterations per chain (default 80)." },
+            "draws": { "type": "integer", "minimum": 1, "description": "Post-warmup draws per chain (default 80)." },
+            "seed": { "type": "integer", "minimum": 0, "description": "Base Philox PRNG seed (default 42)." },
+            "primedBounds": { "type": "object", "description": "Optional Primed-Prior SBC (2408.06504) bounds map `{ \"param\": [lo, hi] }`." }
+        })),
+    )
+}
+
 fn schema_num_audit() -> Value {
     schema_with_summary(
         &["source", "data"],
@@ -760,6 +792,7 @@ fn dispatch_tool(name: &str, args: &Value) -> Option<(Value, bool)> {
         "num_tool_call" => tool_num_tool_call(args),
         "num_fmt" => tool_num_fmt(args),
         "num_prior_predictive" => tool_num_prior_predictive(args),
+        "num_sbc" => tool_num_sbc(args),
         "num_audit" => tool_num_audit(args),
         "num_import_stan" => tool_num_import_stan(args),
         "num_job_cancel" => tool_num_job_cancel(args),
@@ -1116,6 +1149,143 @@ fn tool_num_tool_call(args: &Value) -> (Value, bool) {
             true,
         )
     })
+}
+
+fn tool_num_sbc(args: &Value) -> (Value, bool) {
+    let model = match compile_inline_model(args) {
+        Ok(m) => m,
+        Err(msg) => return (error_doc(&msg), true),
+    };
+    let Some(data_val) = args.get("data") else {
+        return (error_doc("missing required argument `data`"), true);
+    };
+    let bound = match load_json_value_data(data_val, &model) {
+        Ok(b) => b,
+        Err(msg) => return (error_doc(&msg), true),
+    };
+    let cfg = match parse_sbc_config(args) {
+        Ok(c) => c,
+        Err(msg) => return (error_doc(&msg), true),
+    };
+
+    match sbc_model_json(&model, &bound, &cfg) {
+        Ok((report, _)) => {
+            let quantities: Vec<Value> = report
+                .quantities
+                .iter()
+                .map(|q| {
+                    json!({
+                        "name": q.name,
+                        "log_gamma": q.log_gamma,
+                        "coverage_50": q.coverage_50,
+                        "coverage_90": q.coverage_90,
+                        "contraction": q.contraction,
+                        "passed": q.passed,
+                    })
+                })
+                .collect();
+            let next = if report.passed {
+                "SBC calibration passed across all tracked quantities; proceed to num_sample on observed data."
+            } else {
+                "SBC flagged potential miscalibration or simulation failures; inspect low log_gamma quantities and run num_explain/num_audit."
+            };
+            (
+                json!({
+                    "ok": report.passed,
+                    "model": report.model_name,
+                    "model_hash": report.model_hash,
+                    "orig_dim": report.orig_dim,
+                    "reduced_dim": report.reduced_dim,
+                    "certificates_verified": report.certificates_verified,
+                    "n_sims": report.n_sims,
+                    "n_failed_sims": report.n_failed_sims,
+                    "total_divergences": report.total_divergences,
+                    "primed_acceptance_rate": report.primed_acceptance_rate,
+                    "elapsed_ms": report.elapsed_ms,
+                    "min_log_gamma": report.min_log_gamma,
+                    "passed": report.passed,
+                    "quantities": quantities,
+                    "next": next,
+                }),
+                !report.passed,
+            )
+        }
+        Err(msg) => (error_doc(&msg), true),
+    }
+}
+
+fn parse_sbc_config(args: &Value) -> Result<SbcConfig, String> {
+    let n_sims = match optional_usize(args, "sims")? {
+        Some(v) if v >= 1 => v,
+        Some(_) => return Err("`sims` must be >= 1".to_owned()),
+        None => 24,
+    };
+    let n_chains = match optional_usize(args, "chains")? {
+        Some(v) if v >= 1 => v,
+        Some(_) => return Err("`chains` must be >= 1".to_owned()),
+        None => 2,
+    };
+    let n_warmup = match optional_usize(args, "warmup")? {
+        Some(v) if v >= 1 => v,
+        Some(_) => return Err("`warmup` must be >= 1".to_owned()),
+        None => 80,
+    };
+    let n_draws = match optional_usize(args, "draws")? {
+        Some(v) if v >= 1 => v,
+        Some(_) => return Err("`draws` must be >= 1".to_owned()),
+        None => 80,
+    };
+    let seed = optional_u64(args, "seed")?.unwrap_or(42);
+    let primed_bounds = parse_primed_bounds(args)?;
+
+    Ok(SbcConfig {
+        n_sims,
+        sample: SampleConfig {
+            n_chains,
+            n_warmup,
+            n_draws,
+            seed,
+        },
+        primed_bounds,
+        ..SbcConfig::default()
+    })
+}
+
+fn parse_primed_bounds(args: &Value) -> Result<BTreeMap<String, (f64, f64)>, String> {
+    let mut bounds = BTreeMap::new();
+    let Some(val) = args.get("primedBounds") else {
+        return Ok(bounds);
+    };
+    if val.is_null() {
+        return Ok(bounds);
+    }
+    let obj = val.as_object().ok_or_else(|| {
+        "`primedBounds` must be a JSON object mapping param -> [lo, hi]".to_owned()
+    })?;
+    for (param, entry) in obj {
+        let arr = entry
+            .as_array()
+            .ok_or_else(|| format!("`primedBounds.{param}` must be a 2-element array [lo, hi]"))?;
+        if arr.len() != 2 {
+            return Err(format!(
+                "`primedBounds.{param}` must have exactly 2 elements [lo, hi], got {}",
+                arr.len()
+            ));
+        }
+        let lo = arr[0]
+            .as_f64()
+            .ok_or_else(|| format!("`primedBounds.{param}[0]` must be a finite number"))?;
+        let hi = arr[1]
+            .as_f64()
+            .ok_or_else(|| format!("`primedBounds.{param}[1]` must be a finite number"))?;
+        if !(lo.is_finite() && hi.is_finite() && lo <= hi) {
+            return Err(format!(
+                "`primedBounds.{param}` must be finite with lo <= hi, got [{lo}, {hi}]"
+            ));
+        }
+        bounds.insert(param.clone(), (lo, hi));
+    }
+    Ok(bounds)
 }
 
 fn tool_num_audit(args: &Value) -> (Value, bool) {

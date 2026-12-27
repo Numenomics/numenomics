@@ -129,6 +129,34 @@ pub enum MapOp {
     // Guarded conditional (RFC §8 Rule 2: never evaluates untaken branch)
     /// Guarded ternary `select(cond, then_expr, else_expr)`.
     Select,
+
+    // Extended special / link / numerically stable ops (Gate 5a)
+    /// Inverse tangent `atan(x)`.
+    Atan,
+    /// Numerically stable `exp(x) - 1`.
+    Expm1,
+    /// Log-gamma function `ln Γ(x)`.
+    Lgamma,
+    /// Numerically stable `ln(1 + exp(x))` (alias of `Softplus`).
+    Log1pExp,
+    /// Standard normal CDF `Φ(x)`.
+    NormalCdf,
+    /// Bowling et al. (2009) logistic approximation to `Φ(x)`.
+    PhiApprox,
+    /// Scaled complementary error function `exp(x^2) * erfc(x)`.
+    Erfcx,
+    /// Natural log of modified Bessel function `ln I₀(x)`.
+    LogBesselI0,
+    /// Inverse Cauchy link `0.5 + atan(x) / π`.
+    CauchitInv,
+    /// Inverse complementary log-log link `1 - exp(-exp(x))`.
+    CloglogInv,
+    /// Inverse tangent-half circular link `2 * atan(x)`.
+    TanHalfInv,
+    /// Numerically stable `ln(exp(a) - exp(b))` for `a >= b`.
+    LogDiffExp,
+    /// Numerically stable `ln(p * exp(lp1) + (1 - p) * exp(lp2))`.
+    LogMix,
 }
 
 impl MapOp {
@@ -152,7 +180,18 @@ impl MapOp {
             | Self::Inv
             | Self::Relu
             | Self::Not
-            | Self::Expand(_) => 1,
+            | Self::Expand(_)
+            | Self::Atan
+            | Self::Expm1
+            | Self::Lgamma
+            | Self::Log1pExp
+            | Self::NormalCdf
+            | Self::PhiApprox
+            | Self::Erfcx
+            | Self::LogBesselI0
+            | Self::CauchitInv
+            | Self::CloglogInv
+            | Self::TanHalfInv => 1,
             Self::Add
             | Self::Sub
             | Self::Mul
@@ -165,8 +204,9 @@ impl MapOp {
             | Self::Eq
             | Self::Ne
             | Self::And
-            | Self::Or => 2,
-            Self::Select => 3,
+            | Self::Or
+            | Self::LogDiffExp => 2,
+            Self::Select | Self::LogMix => 3,
         }
     }
 
@@ -207,6 +247,19 @@ impl MapOp {
             Self::And => 28,
             Self::Or => 29,
             Self::Select => 30,
+            Self::Atan => 31,
+            Self::Expm1 => 32,
+            Self::Lgamma => 33,
+            Self::Log1pExp => 34,
+            Self::NormalCdf => 35,
+            Self::PhiApprox => 36,
+            Self::Erfcx => 37,
+            Self::LogBesselI0 => 38,
+            Self::CauchitInv => 39,
+            Self::CloglogInv => 40,
+            Self::TanHalfInv => 41,
+            Self::LogDiffExp => 42,
+            Self::LogMix => 43,
         };
         enc.write_tag(tag);
     }
@@ -256,6 +309,10 @@ pub enum GpKernel {
     Linear,
     /// White-noise diagonal kernel: `σ² δ_{ij}`.
     WhiteNoise,
+    /// Ornstein-Uhlenbeck (Matérn 1/2): `α² exp(-d / ρ)`.
+    OrnsteinUhlenbeck,
+    /// Periodic kernel: `α² exp(-2 sin²(π d / period) / ρ²)`.
+    Periodic,
 }
 
 impl GpKernel {
@@ -263,8 +320,9 @@ impl GpKernel {
     #[must_use]
     pub const fn param_count(self) -> usize {
         match self {
-            Self::Rbf | Self::Matern32 | Self::Matern52 => 2, // (alpha, lengthscale)
-            Self::Linear | Self::WhiteNoise => 1,             // (scale/variance)
+            Self::Rbf | Self::Matern32 | Self::Matern52 | Self::OrnsteinUhlenbeck => 2, // (alpha, lengthscale)
+            Self::Linear | Self::WhiteNoise => 1, // (scale/variance)
+            Self::Periodic => 3,                  // (alpha, lengthscale, period)
         }
     }
 
@@ -275,6 +333,8 @@ impl GpKernel {
             Self::Matern52 => 2,
             Self::Linear => 3,
             Self::WhiteNoise => 4,
+            Self::OrnsteinUhlenbeck => 5,
+            Self::Periodic => 6,
         };
         enc.write_tag(tag);
     }
@@ -462,9 +522,12 @@ impl LinOp {
                         PsdStatus::RequiresCheck
                     }
                 }
-                GpKernel::Rbf | GpKernel::Matern32 | GpKernel::Matern52 | GpKernel::Linear => {
-                    PsdStatus::GuaranteedPsd
-                }
+                GpKernel::Rbf
+                | GpKernel::Matern32
+                | GpKernel::Matern52
+                | GpKernel::Linear
+                | GpKernel::OrnsteinUhlenbeck
+                | GpKernel::Periodic => PsdStatus::GuaranteedPsd,
             },
             Self::Sum(ops) => {
                 let mut any_pd = false;

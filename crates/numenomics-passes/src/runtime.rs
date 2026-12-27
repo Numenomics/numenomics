@@ -5,7 +5,7 @@ use crate::plan::{CompiledPlan, resolve_dim_len};
 use numenomics_cert::ObsIndexSpec;
 use numenomics_model::{
     Atom, BijectorKind, DistFamily, Draw, Evaluator, ExprId, ExprKind, FactorKind, Facts,
-    FaultKind, Layout, Literal, Outcome, Posterior, SourceSpan, VarId, VarLayout,
+    FaultKind, Layout, Literal, Outcome, Posterior, SourceSpan, Support, VarId, VarLayout,
 };
 use std::collections::BTreeMap;
 use std::f64::consts::{LN_2, PI};
@@ -105,22 +105,156 @@ impl ScalarParamRef {
     }
 }
 
-/// Surviving scalar prior factor on reduced state variables.
+/// Surviving prior factor on reduced state variables (scalar, broadcast, or vector).
 #[derive(Debug, Clone)]
-struct ScalarPrior {
-    var_idx: usize,
+enum PriorKind {
+    /// Scalar distribution applied elementwise over `[c_offset .. c_offset + c_len]`.
+    Elementwise(Vec<ScalarParamRef>),
+    /// `dirichlet(alpha)` on a `Simplex(K)` variable.
+    Dirichlet(Vec<f64>),
+    /// `lkj_corr_chol(eta)` kernel on a `CholCorr(K)` variable.
+    LkjCorrChol { dim: usize, eta: f64 },
+}
+
+#[derive(Debug, Clone)]
+struct PriorFactor {
+    c_offset: usize,
+    c_len: usize,
     family: DistFamily,
-    args: Vec<ScalarParamRef>,
+    kind: PriorKind,
     span: SourceSpan,
 }
 
-/// Surviving scalar bijector transform on a reduced coordinate.
+/// Typed Pass 6 bijector transform for a surviving state variable.
 #[derive(Debug, Clone, Copy)]
-enum ScalarBijector {
+enum VarBijector {
     Identity,
     LowerExp(f64),
     UpperNegExp(f64),
     IntervalLogit(f64, f64),
+    OrderedExp { dim: usize },
+    Simplex { dim: usize },
+    ZeroSum { dim: usize },
+    CholCorr { dim: usize },
+}
+
+impl VarBijector {
+    const fn unconstrained_len(self, constrained_len: usize) -> usize {
+        match self {
+            Self::Identity | Self::OrderedExp { .. } => constrained_len,
+            Self::LowerExp(_) | Self::UpperNegExp(_) | Self::IntervalLogit(_, _) => 1,
+            Self::Simplex { dim } | Self::ZeroSum { dim } => dim.saturating_sub(1),
+            Self::CholCorr { dim } => dim * dim.saturating_sub(1) / 2,
+        }
+    }
+
+    fn forward(self, u: &[f64], x_out: &mut [f64]) -> Result<f64, String> {
+        match self {
+            Self::Identity => {
+                x_out.copy_from_slice(u);
+                Ok(0.0)
+            }
+            Self::LowerExp(lo) => {
+                x_out[0] = lo + u[0].exp();
+                Ok(u[0])
+            }
+            Self::UpperNegExp(hi) => {
+                x_out[0] = hi - u[0].exp();
+                Ok(u[0])
+            }
+            Self::IntervalLogit(lo, hi) => {
+                let width = hi - lo;
+                if width <= 0.0 || !width.is_finite() {
+                    return Err("interval bijector requires hi > lo".into());
+                }
+                let val = u[0];
+                x_out[0] = lo + width * sigmoid(val);
+                Ok(width.ln() - softplus(-val) - softplus(val))
+            }
+            Self::OrderedExp { dim } => ordered_forward(dim, u, x_out),
+            Self::Simplex { dim } => simplex_forward(dim, u, x_out),
+            Self::ZeroSum { dim } => {
+                zero_sum_forward(dim, u, x_out);
+                Ok(0.0)
+            }
+            Self::CholCorr { dim } => chol_corr_forward(dim, u, x_out),
+        }
+    }
+
+    fn inverse(self, x: &[f64], u_out: &mut [f64]) -> Result<(), String> {
+        match self {
+            Self::Identity => {
+                u_out.copy_from_slice(x);
+                Ok(())
+            }
+            Self::LowerExp(lo) => {
+                let diff = x[0] - lo;
+                if diff <= 0.0 || !diff.is_finite() {
+                    return Err(format!("LowerExp inverse: value {} <= {lo}", x[0]));
+                }
+                u_out[0] = diff.ln();
+                Ok(())
+            }
+            Self::UpperNegExp(hi) => {
+                let diff = hi - x[0];
+                if diff <= 0.0 || !diff.is_finite() {
+                    return Err(format!("UpperNegExp inverse: value {} >= {hi}", x[0]));
+                }
+                u_out[0] = diff.ln();
+                Ok(())
+            }
+            Self::IntervalLogit(lo, hi) => {
+                let width = hi - lo;
+                if width <= 0.0 || x[0] <= lo || x[0] >= hi || !x[0].is_finite() {
+                    return Err(format!(
+                        "IntervalLogit inverse: value {} outside ({lo}, {hi})",
+                        x[0]
+                    ));
+                }
+                let prob = (x[0] - lo) / width;
+                u_out[0] = (prob / (1.0 - prob)).ln();
+                Ok(())
+            }
+            Self::OrderedExp { dim } => ordered_inverse(dim, x, u_out),
+            Self::Simplex { dim } => simplex_inverse(dim, x, u_out),
+            Self::ZeroSum { dim } => zero_sum_inverse(dim, x, u_out),
+            Self::CholCorr { dim } => chol_corr_inverse(dim, x, u_out),
+        }
+    }
+
+    fn vjp(self, u: &[f64], x: &[f64], grad_x: &[f64], grad_u_out: &mut [f64]) {
+        match self {
+            Self::Identity => {
+                grad_u_out.copy_from_slice(grad_x);
+            }
+            Self::LowerExp(_) => {
+                grad_u_out[0] = grad_x[0] * u[0].exp() + 1.0;
+            }
+            Self::UpperNegExp(_) => {
+                grad_u_out[0] = -grad_x[0] * u[0].exp() + 1.0;
+            }
+            Self::IntervalLogit(lo, hi) => {
+                let sig = sigmoid(u[0]);
+                let width = hi - lo;
+                grad_u_out[0] = grad_x[0] * width * sig * (1.0 - sig) + (1.0 - 2.0 * sig);
+            }
+            Self::OrderedExp { dim } => ordered_vjp(dim, u, grad_x, grad_u_out),
+            Self::Simplex { dim } => simplex_vjp(dim, u, grad_x, grad_u_out),
+            Self::ZeroSum { dim } => zero_sum_transpose(dim, grad_x, grad_u_out),
+            Self::CholCorr { dim } => chol_corr_vjp(dim, u, x, grad_x, grad_u_out),
+        }
+    }
+}
+
+/// Mapping between unconstrained sampling coordinates `q` and constrained state `theta`.
+#[derive(Debug, Clone)]
+struct VarStorage {
+    name: String,
+    c_offset: usize,
+    c_len: usize,
+    u_offset: usize,
+    u_len: usize,
+    bijector: VarBijector,
 }
 
 /// Pass 5 non-centered hierarchical Gaussian block (`theta[g] = loc + scale * z[g]`).
@@ -159,9 +293,10 @@ struct NonCenterObsFactor {
 pub struct ReducedPosterior {
     plan: CompiledPlan,
     layout: Layout,
+    constrained_dim: usize,
     facts: Facts,
-    bijectors: Vec<ScalarBijector>,
-    priors: Vec<ScalarPrior>,
+    storage: Vec<VarStorage>,
+    priors: Vec<PriorFactor>,
     blocks: Vec<BlockSuffStats>,
     nc_blocks: Vec<NonCenterBlock>,
     nc_obs: Vec<NonCenterObsFactor>,
@@ -173,12 +308,15 @@ impl ReducedPosterior {
     ///
     /// # Errors
     /// Returns an error string if required data bindings are missing, shapes mismatch,
-    /// or any `IndexMap` entry is out of bounds.
+    /// any bijector/support is unsupported, or any `IndexMap` entry is out of bounds.
     #[allow(clippy::too_many_lines)]
     pub fn bind(plan: CompiledPlan, data: &BoundData) -> Result<Self, String> {
         let mut vars = Vec::new();
-        let mut var_idx_map: BTreeMap<VarId, usize> = BTreeMap::new();
-        let mut offset = 0usize;
+        let mut storage = Vec::new();
+        let mut var_c_offset_map: BTreeMap<VarId, usize> = BTreeMap::new();
+        let mut var_storage_map: BTreeMap<VarId, usize> = BTreeMap::new();
+        let mut c_offset = 0usize;
+        let mut u_offset = 0usize;
 
         let nc_z_ids: Vec<VarId> = plan
             .non_centerings
@@ -191,80 +329,86 @@ impl ReducedPosterior {
             .map(|nc| nc.std_prior_factor_id)
             .collect();
 
+        let unconstrained = plan.optimize >= 6;
+        let bijector_map: BTreeMap<VarId, &BijectorKind> = plan
+            .bijectors
+            .iter()
+            .map(|bt| (bt.var, &bt.bijector))
+            .collect();
+
         for v in &plan.post_constrained.state_vars {
             let shape: Vec<usize> =
                 v.ty.dims
                     .iter()
                     .map(|&d| resolve_dim_len(&plan.model, d, &data.dim_sizes))
                     .collect();
-            let len: usize = shape
+            let c_len: usize = shape
                 .iter()
                 .product::<usize>()
                 .max(usize::from(shape.is_empty()));
-            if len != 1 && !nc_z_ids.contains(&v.id) {
+
+            let bijector = if !unconstrained || nc_z_ids.contains(&v.id) {
+                if c_len != 1 && !nc_z_ids.contains(&v.id) {
+                    return Err(format!(
+                        "ReducedPosterior does not support unconstrained vector parameter `{}` (len {c_len}) without a Pass 6 bijector",
+                        v.name
+                    ));
+                }
+                VarBijector::Identity
+            } else if let Some(&bij_kind) = bijector_map.get(&v.id) {
+                resolve_var_bijector(&plan, data, &v.name, c_len, bij_kind)?
+            } else if matches!(v.ty.support, Support::Real | Support::Finite(_)) {
+                if c_len != 1 {
+                    return Err(format!(
+                        "ReducedPosterior currently supports scalar surviving params, Pass 5 non-centered vectors, or Pass 6 vector bijectors; `{}` has len {c_len}",
+                        v.name
+                    ));
+                }
+                VarBijector::Identity
+            } else {
                 return Err(format!(
-                    "Gate 2 ReducedPosterior currently supports scalar surviving params (or Pass 5 non-centered vectors); `{}` has len {len}",
-                    v.name
+                    "ReducedPosterior does not yet support bijector for `{}` ({:?})",
+                    v.name, v.ty.support
                 ));
-            }
-            var_idx_map.insert(v.id, offset);
+            };
+
+            let u_len = bijector.unconstrained_len(c_len);
+            var_c_offset_map.insert(v.id, c_offset);
+            var_storage_map.insert(v.id, storage.len());
+            storage.push(VarStorage {
+                name: v.name.clone(),
+                c_offset,
+                c_len,
+                u_offset,
+                u_len,
+                bijector,
+            });
             vars.push(VarLayout {
                 name: v.name.clone(),
                 dims: v.ty.dims.clone(),
                 shape,
-                offset,
-                len,
+                offset: u_offset,
+                len: u_len,
             });
-            offset += len;
+            c_offset += c_len;
+            u_offset += u_len;
         }
 
-        let unconstrained = plan.optimize >= 6;
+        let constrained_dim = c_offset;
         let layout = Layout {
             vars,
-            total_dim: offset,
+            total_dim: u_offset,
             unconstrained,
         };
-
-        // Resolve per-coordinate Pass 6 bijectors
-        let mut bijectors = vec![ScalarBijector::Identity; offset];
-        if unconstrained {
-            for bt in &plan.bijectors {
-                if let Some(&idx) = var_idx_map.get(&bt.var) {
-                    if nc_z_ids.contains(&bt.var) {
-                        continue;
-                    }
-                    bijectors[idx] = match bt.bijector {
-                        BijectorKind::Identity => ScalarBijector::Identity,
-                        BijectorKind::LowerExp { lower } => {
-                            ScalarBijector::LowerExp(const_f64(&plan, lower)?)
-                        }
-                        BijectorKind::UpperNegExp { upper } => {
-                            ScalarBijector::UpperNegExp(const_f64(&plan, upper)?)
-                        }
-                        BijectorKind::IntervalLogit { lower, upper } => {
-                            ScalarBijector::IntervalLogit(
-                                const_f64(&plan, lower)?,
-                                const_f64(&plan, upper)?,
-                            )
-                        }
-                        ref other => {
-                            return Err(format!(
-                                "Gate 2 ReducedPosterior does not yet support vector bijector {other:?}"
-                            ));
-                        }
-                    };
-                }
-            }
-        }
 
         // Build Pass 5 non-centered block descriptors
         let mut nc_blocks = Vec::with_capacity(plan.non_centerings.len());
         let mut nc_centered_to_idx: BTreeMap<VarId, usize> = BTreeMap::new();
         for (b_idx, nc) in plan.non_centerings.iter().enumerate() {
             let group_count = resolve_dim_len(&plan.model, nc.plate_dim, &data.dim_sizes);
-            let z_offset = var_idx_map[&nc.non_centered_var];
-            let loc = resolve_scalar_expr(&plan, nc.loc, &var_idx_map)?;
-            let scale = resolve_scalar_expr(&plan, nc.scale, &var_idx_map)?;
+            let z_offset = var_c_offset_map[&nc.non_centered_var];
+            let loc = resolve_scalar_expr(&plan, nc.loc, &var_c_offset_map)?;
+            let scale = resolve_scalar_expr(&plan, nc.scale, &var_c_offset_map)?;
             nc_centered_to_idx.insert(nc.centered_var, b_idx);
             nc_blocks.push(NonCenterBlock {
                 centered_name: nc.centered_name.clone(),
@@ -275,7 +419,7 @@ impl ReducedPosterior {
             });
         }
 
-        // Resolve surviving scalar priors and non-centered observation likelihoods
+        // Resolve surviving priors and non-centered observation likelihoods
         let mut priors = Vec::new();
         let mut nc_obs = Vec::new();
         for f in &plan.post_constrained.factors {
@@ -297,7 +441,7 @@ impl ReducedPosterior {
                         *value,
                         args,
                         &nc_centered_to_idx,
-                        &var_idx_map,
+                        &var_c_offset_map,
                         data,
                     )? {
                         nc_obs.push(obs_factor);
@@ -308,25 +452,70 @@ impl ReducedPosterior {
                         f.id
                     ));
                 }
-                let Some(vid) = extract_var_ref(&plan, *value) else {
-                    return Err(format!(
-                        "unsupported non-var surviving Dist factor {:?}",
-                        f.id
-                    ));
-                };
-                let Some(&var_idx) = var_idx_map.get(&vid) else {
+                let vid = extract_var_ref(&plan, *value)
+                    .or_else(|| {
+                        if f.plates.len() == 1 {
+                            extract_plate_gather_var(&plan, *value, f.plates[0])
+                        } else {
+                            None
+                        }
+                    })
+                    .ok_or_else(|| {
+                        format!("unsupported non-var surviving Dist factor {:?}", f.id)
+                    })?;
+                let Some(&st_idx) = var_storage_map.get(&vid) else {
                     return Err(format!(
                         "surviving factor references unknown state var {vid:?}"
                     ));
                 };
-                let mut resolved_args = Vec::with_capacity(args.len());
-                for &aid in args {
-                    resolved_args.push(resolve_scalar_expr(&plan, aid, &var_idx_map)?);
-                }
-                priors.push(ScalarPrior {
-                    var_idx,
+                let st = &storage[st_idx];
+                let kind = match *family {
+                    DistFamily::Dirichlet => {
+                        if args.len() != 1 {
+                            return Err(format!(
+                                "dirichlet factor {:?} expects 1 arg, got {}",
+                                f.id,
+                                args.len()
+                            ));
+                        }
+                        let alpha = resolve_dirichlet_alpha(&plan, args[0], st.c_len)?;
+                        PriorKind::Dirichlet(alpha)
+                    }
+                    DistFamily::LkjCorrChol => {
+                        if args.len() != 1 {
+                            return Err(format!(
+                                "lkj_corr_chol factor {:?} expects 1 arg, got {}",
+                                f.id,
+                                args.len()
+                            ));
+                        }
+                        let VarBijector::CholCorr { dim } = st.bijector else {
+                            return Err(format!(
+                                "lkj_corr_chol factor {:?} requires CholCorr variable",
+                                f.id
+                            ));
+                        };
+                        let eta = const_f64(&plan, args[0])?;
+                        if eta <= 0.0 || !eta.is_finite() {
+                            return Err(format!(
+                                "lkj_corr_chol concentration eta must be > 0, got {eta}"
+                            ));
+                        }
+                        PriorKind::LkjCorrChol { dim, eta }
+                    }
+                    _ => {
+                        let mut resolved_args = Vec::with_capacity(args.len());
+                        for &aid in args {
+                            resolved_args.push(resolve_scalar_expr(&plan, aid, &var_c_offset_map)?);
+                        }
+                        PriorKind::Elementwise(resolved_args)
+                    }
+                };
+                priors.push(PriorFactor {
+                    c_offset: st.c_offset,
+                    c_len: st.c_len,
                     family: *family,
-                    args: resolved_args,
+                    kind,
                     span: f.span,
                 });
             }
@@ -395,8 +584,8 @@ impl ReducedPosterior {
                 }
             }
 
-            let prior_mean = resolve_scalar_expr(&plan, elim.prior_mean, &var_idx_map)?;
-            let prior_sd = resolve_scalar_expr(&plan, elim.prior_sd, &var_idx_map)?;
+            let prior_mean = resolve_scalar_expr(&plan, elim.prior_mean, &var_c_offset_map)?;
+            let prior_sd = resolve_scalar_expr(&plan, elim.prior_sd, &var_c_offset_map)?;
 
             // obs_sd may be a scalar param/const (`sigma`) OR a known per-group data vector (`se[s]`)
             let (obs_sd, known_se_g) =
@@ -416,7 +605,10 @@ impl ReducedPosterior {
                     }
                     (ScalarParamRef::Const(1.0), Some(se_vals.clone()))
                 } else {
-                    (resolve_scalar_expr(&plan, elim.obs_sd, &var_idx_map)?, None)
+                    (
+                        resolve_scalar_expr(&plan, elim.obs_sd, &var_c_offset_map)?,
+                        None,
+                    )
                 };
 
             blocks.push(BlockSuffStats {
@@ -441,13 +633,49 @@ impl ReducedPosterior {
         Ok(Self {
             plan,
             layout,
+            constrained_dim,
             facts,
-            bijectors,
+            storage,
             priors,
             blocks,
             nc_blocks,
             nc_obs,
         })
+    }
+
+    /// Returns the total dimension in constrained parameter space.
+    #[must_use]
+    pub const fn constrained_dim(&self) -> usize {
+        self.constrained_dim
+    }
+
+    /// Transforms an unconstrained coordinate vector `q` into `(constrained_theta, log_abs_det_jacobian)`.
+    ///
+    /// # Errors
+    /// Returns an error string if `q` has the wrong length or contains non-finite values.
+    pub fn forward_transform(&self, q: &[f64]) -> Result<(Vec<f64>, f64), String> {
+        self.unconstrain_to_constrained(q)
+    }
+
+    /// Transforms a constrained parameter vector `theta` back into unconstrained coordinates `q`.
+    ///
+    /// # Errors
+    /// Returns an error string if `theta` has the wrong length or lies outside support.
+    pub fn inverse_transform(&self, theta: &[f64]) -> Result<Vec<f64>, String> {
+        if theta.len() != self.constrained_dim {
+            return Err(format!(
+                "expected theta of len {}, got {}",
+                self.constrained_dim,
+                theta.len()
+            ));
+        }
+        let mut q = vec![0.0_f64; self.layout.total_dim];
+        for st in &self.storage {
+            let x_slice = &theta[st.c_offset..st.c_offset + st.c_len];
+            let u_slice = &mut q[st.u_offset..st.u_offset + st.u_len];
+            st.bijector.inverse(x_slice, u_slice)?;
+        }
+        Ok(q)
     }
 
     /// Computes the Pass 5 non-centering Jacobian term `∑ G_k * ln(scale_k)` at `q`.
@@ -530,40 +758,30 @@ impl ReducedPosterior {
                 q.len()
             ));
         }
-        let mut theta = vec![0.0; q.len()];
-        let mut log_jac = 0.0;
-        for (i, (&qi, &bij)) in q.iter().zip(&self.bijectors).enumerate() {
+        for &qi in q {
             if !qi.is_finite() {
                 return Err("non-finite coordinate in q".into());
             }
-            match bij {
-                ScalarBijector::Identity => theta[i] = qi,
-                ScalarBijector::LowerExp(lo) => {
-                    theta[i] = lo + qi.exp();
-                    log_jac += qi;
-                }
-                ScalarBijector::UpperNegExp(hi) => {
-                    theta[i] = hi - qi.exp();
-                    log_jac += qi;
-                }
-                ScalarBijector::IntervalLogit(lo, hi) => {
-                    let s = sigmoid(qi);
-                    theta[i] = lo + (hi - lo) * s;
-                    log_jac += (hi - lo).ln() + s.ln() + (1.0 - s).ln();
-                }
-            }
+        }
+        let mut theta = vec![0.0; self.constrained_dim];
+        let mut log_jac = 0.0;
+        for st in &self.storage {
+            let u_slice = &q[st.u_offset..st.u_offset + st.u_len];
+            let x_slice = &mut theta[st.c_offset..st.c_offset + st.c_len];
+            log_jac += st.bijector.forward(u_slice, x_slice)?;
         }
         Ok((theta, log_jac))
     }
 
     #[allow(clippy::too_many_lines)]
     fn eval_value_grad_impl(&self, q: &[f64], g_out: &mut [f64]) -> Outcome {
-        let d = self.layout.total_dim;
-        if q.len() != d || g_out.len() != d {
+        let u_dim = self.layout.total_dim;
+        let c_dim = self.constrained_dim;
+        if q.len() != u_dim || g_out.len() != u_dim {
             return Outcome::Fault {
                 site: self.plan.model.span,
                 kind: FaultKind::DimensionMismatch,
-                message: format!("expected len {d}, got ({}, {})", q.len(), g_out.len()),
+                message: format!("expected len {u_dim}, got ({}, {})", q.len(), g_out.len()),
             };
         }
         for &qi in q {
@@ -580,52 +798,75 @@ impl ReducedPosterior {
             }
         }
 
-        let mut theta = vec![0.0; d];
-        let mut dx_du = vec![1.0; d];
-        let mut dlogjac_du = vec![0.0; d];
+        let mut theta = vec![0.0; c_dim];
         let mut logp = 0.0;
 
-        for (i, (&qi, &bij)) in q.iter().zip(&self.bijectors).enumerate() {
-            match bij {
-                ScalarBijector::Identity => {
-                    theta[i] = qi;
-                }
-                ScalarBijector::LowerExp(lo) => {
-                    let ex = qi.exp();
-                    theta[i] = lo + ex;
-                    dx_du[i] = ex;
-                    dlogjac_du[i] = 1.0;
-                    logp += qi;
-                }
-                ScalarBijector::UpperNegExp(hi) => {
-                    let ex = qi.exp();
-                    theta[i] = hi - ex;
-                    dx_du[i] = -ex;
-                    dlogjac_du[i] = 1.0;
-                    logp += qi;
-                }
-                ScalarBijector::IntervalLogit(lo, hi) => {
-                    let s = sigmoid(qi);
-                    let width = hi - lo;
-                    theta[i] = lo + width * s;
-                    dx_du[i] = width * s * (1.0 - s);
-                    dlogjac_du[i] = 1.0 - 2.0 * s;
-                    logp += width.ln() + s.ln() + (1.0 - s).ln();
+        for st in &self.storage {
+            let u_slice = &q[st.u_offset..st.u_offset + st.u_len];
+            let x_slice = &mut theta[st.c_offset..st.c_offset + st.c_len];
+            match st.bijector.forward(u_slice, x_slice) {
+                Ok(jac) => logp += jac,
+                Err(msg) => {
+                    return Outcome::Fault {
+                        site: self.plan.model.span,
+                        kind: FaultKind::DomainError,
+                        message: msg,
+                    };
                 }
             }
         }
 
-        let mut g_theta = vec![0.0; d];
+        let mut g_theta = vec![0.0; c_dim];
 
-        // 1. Surviving scalar priors + exact derivatives
+        // 1. Surviving priors (scalar, elementwise broadcast, Dirichlet, LKJ Cholesky)
         for pr in &self.priors {
-            let x = theta[pr.var_idx];
-            match scalar_prior_val_grad(pr.family, x, &pr.args, &theta, pr.span) {
-                Ok((lp, dx)) => {
-                    logp += lp;
-                    g_theta[pr.var_idx] += dx;
+            match &pr.kind {
+                PriorKind::Elementwise(args) => {
+                    for k in 0..pr.c_len {
+                        let c_idx = pr.c_offset + k;
+                        let x = theta[c_idx];
+                        match scalar_prior_val_grad(pr.family, x, args, &theta, pr.span) {
+                            Ok((lp, dx)) => {
+                                logp += lp;
+                                g_theta[c_idx] += dx;
+                            }
+                            Err(outcome) => return outcome,
+                        }
+                    }
                 }
-                Err(outcome) => return outcome,
+                PriorKind::Dirichlet(alpha) => {
+                    let x_slice = &theta[pr.c_offset..pr.c_offset + pr.c_len];
+                    let sum_alpha: f64 = alpha.iter().sum();
+                    let mut sum_x = 0.0;
+                    for (&xi, &ai) in x_slice.iter().zip(alpha) {
+                        if xi <= 0.0 || ai <= 0.0 {
+                            return Outcome::OutsideSupport;
+                        }
+                        sum_x += xi;
+                    }
+                    if (sum_x - 1.0).abs() > 1e-6 {
+                        return Outcome::OutsideSupport;
+                    }
+                    logp += lgamma_simple(sum_alpha);
+                    for (k, (&xi, &ai)) in x_slice.iter().zip(alpha).enumerate() {
+                        logp += (ai - 1.0) * xi.ln() - lgamma_simple(ai);
+                        g_theta[pr.c_offset + k] += (ai - 1.0) / xi;
+                    }
+                }
+                PriorKind::LkjCorrChol { dim, eta } => {
+                    // LKJ Cholesky log-density kernel (exact up to additive constant in K, eta).
+                    for row in 1..*dim {
+                        let diag_idx = pr.c_offset + row * *dim + row;
+                        let diag = theta[diag_idx];
+                        if diag <= 0.0 {
+                            return Outcome::OutsideSupport;
+                        }
+                        #[allow(clippy::cast_precision_loss)]
+                        let exponent = ((*dim - 1 - row) as f64) + 2.0 * *eta - 2.0;
+                        logp += exponent * diag.ln();
+                        g_theta[diag_idx] += exponent / diag;
+                    }
+                }
             }
         }
 
@@ -806,10 +1047,16 @@ impl ReducedPosterior {
             }
         }
 
-        // Chain rule from constrained theta to coordinate frame q + Jacobian grad
-        for i in 0..d {
-            g_out[i] = g_theta[i] * dx_du[i] + dlogjac_du[i];
-            if !g_out[i].is_finite() {
+        // Reverse-mode pullback from constrained theta to unconstrained q + Jacobian grad
+        for st in &self.storage {
+            let u_slice = &q[st.u_offset..st.u_offset + st.u_len];
+            let x_slice = &theta[st.c_offset..st.c_offset + st.c_len];
+            let grad_x = &g_theta[st.c_offset..st.c_offset + st.c_len];
+            let grad_u = &mut g_out[st.u_offset..st.u_offset + st.u_len];
+            st.bijector.vjp(u_slice, x_slice, grad_x, grad_u);
+        }
+        for (i, &gi) in g_out.iter().enumerate() {
+            if !gi.is_finite() {
                 return Outcome::Fault {
                     site: self.plan.model.span,
                     kind: FaultKind::NaN,
@@ -870,10 +1117,10 @@ impl Posterior for ReducedPosterior {
         let mut draw = Draw::default();
 
         // 1. Store surviving constrained state variables under original names
-        for vl in &self.layout.vars {
+        for st in &self.storage {
             draw.values.insert(
-                vl.name.clone(),
-                theta[vl.offset..vl.offset + vl.len].to_vec(),
+                st.name.clone(),
+                theta[st.c_offset..st.c_offset + st.c_len].to_vec(),
             );
         }
 
@@ -947,6 +1194,18 @@ fn scalar_prior_val_grad(
             let dx = -x / (s * s);
             Ok((lp, dx))
         }
+        DistFamily::Cauchy => {
+            let loc = args[0].eval(theta);
+            let scale = args[1].eval(theta);
+            if scale <= 0.0 {
+                return Err(Outcome::OutsideSupport);
+            }
+            let diff = x - loc;
+            let z = diff / scale;
+            let lp = -PI.ln() - scale.ln() - (z * z).ln_1p();
+            let dx = -2.0 * diff / (scale * scale + diff * diff);
+            Ok((lp, dx))
+        }
         DistFamily::HalfCauchy => {
             let s = args[0].eval(theta);
             if x <= 0.0 || s <= 0.0 {
@@ -983,6 +1242,12 @@ fn scalar_prior_val_grad(
             let dx = -(nu + 1.0) * (x - mu) / (nu * s * s + (x - mu) * (x - mu));
             Ok((lp, dx))
         }
+        DistFamily::HalfStudentT
+        | DistFamily::Beta
+        | DistFamily::Gamma
+        | DistFamily::InvGamma
+        | DistFamily::LogNormal
+        | DistFamily::Uniform => scalar_prior_ext_val_grad(family, x, args, theta),
         other => Err(Outcome::Fault {
             site,
             kind: FaultKind::UnsupportedOperation,
@@ -991,6 +1256,479 @@ fn scalar_prior_val_grad(
                 other.as_str()
             ),
         }),
+    }
+}
+
+fn scalar_prior_ext_val_grad(
+    family: DistFamily,
+    x: f64,
+    args: &[ScalarParamRef],
+    theta: &[f64],
+) -> Result<(f64, f64), Outcome> {
+    match family {
+        DistFamily::HalfStudentT => {
+            let nu = args[0].eval(theta);
+            let sigma = args[1].eval(theta);
+            if x <= 0.0 || nu <= 0.0 || sigma <= 0.0 {
+                return Err(Outcome::OutsideSupport);
+            }
+            let z = x / sigma;
+            let half_p1 = f64::midpoint(nu, 1.0);
+            let lp = LN_2 + lgamma_simple(half_p1)
+                - lgamma_simple(0.5 * nu)
+                - 0.5 * (nu * PI).ln()
+                - sigma.ln()
+                - half_p1 * (z * z / nu).ln_1p();
+            let dx = -(nu + 1.0) * x / (nu * sigma * sigma + x * x);
+            Ok((lp, dx))
+        }
+        DistFamily::Beta => {
+            let alpha = args[0].eval(theta);
+            let beta = args[1].eval(theta);
+            if x <= 0.0 || x >= 1.0 || alpha <= 0.0 || beta <= 0.0 {
+                return Err(Outcome::OutsideSupport);
+            }
+            let lp = lgamma_simple(alpha + beta) - lgamma_simple(alpha) - lgamma_simple(beta)
+                + (alpha - 1.0) * x.ln()
+                + (beta - 1.0) * (-x).ln_1p();
+            let dx = (alpha - 1.0) / x - (beta - 1.0) / (1.0 - x);
+            Ok((lp, dx))
+        }
+        DistFamily::Gamma => {
+            let alpha = args[0].eval(theta);
+            let beta = args[1].eval(theta);
+            if x <= 0.0 || alpha <= 0.0 || beta <= 0.0 {
+                return Err(Outcome::OutsideSupport);
+            }
+            let lp = alpha * beta.ln() - lgamma_simple(alpha) + (alpha - 1.0) * x.ln() - beta * x;
+            let dx = (alpha - 1.0) / x - beta;
+            Ok((lp, dx))
+        }
+        DistFamily::InvGamma => {
+            let alpha = args[0].eval(theta);
+            let beta = args[1].eval(theta);
+            if x <= 0.0 || alpha <= 0.0 || beta <= 0.0 {
+                return Err(Outcome::OutsideSupport);
+            }
+            let lp = alpha * beta.ln() - lgamma_simple(alpha) - (alpha + 1.0) * x.ln() - beta / x;
+            let dx = -(alpha + 1.0) / x + beta / (x * x);
+            Ok((lp, dx))
+        }
+        DistFamily::LogNormal => {
+            let mu = args[0].eval(theta);
+            let sigma = args[1].eval(theta);
+            if x <= 0.0 || sigma <= 0.0 {
+                return Err(Outcome::OutsideSupport);
+            }
+            let lx = x.ln();
+            let z = (lx - mu) / sigma;
+            let lp = -lx - 0.5 * (2.0 * PI).ln() - sigma.ln() - 0.5 * z * z;
+            let dx = -(1.0 + (lx - mu) / (sigma * sigma)) / x;
+            Ok((lp, dx))
+        }
+        DistFamily::Uniform => {
+            let lo = args[0].eval(theta);
+            let hi = args[1].eval(theta);
+            if hi <= lo || x < lo || x > hi {
+                return Err(Outcome::OutsideSupport);
+            }
+            Ok((-(hi - lo).ln(), 0.0))
+        }
+        _ => unreachable!(),
+    }
+}
+
+fn resolve_var_bijector(
+    plan: &CompiledPlan,
+    data: &BoundData,
+    var_name: &str,
+    c_len: usize,
+    bij_kind: &BijectorKind,
+) -> Result<VarBijector, String> {
+    match bij_kind {
+        BijectorKind::Identity => Ok(VarBijector::Identity),
+        BijectorKind::LowerExp { lower } => {
+            if c_len != 1 {
+                return Err(format!("LowerExp requires scalar var `{var_name}`"));
+            }
+            Ok(VarBijector::LowerExp(const_f64(plan, *lower)?))
+        }
+        BijectorKind::UpperNegExp { upper } => {
+            if c_len != 1 {
+                return Err(format!("UpperNegExp requires scalar var `{var_name}`"));
+            }
+            Ok(VarBijector::UpperNegExp(const_f64(plan, *upper)?))
+        }
+        BijectorKind::IntervalLogit { lower, upper } => {
+            if c_len != 1 {
+                return Err(format!("IntervalLogit requires scalar var `{var_name}`"));
+            }
+            Ok(VarBijector::IntervalLogit(
+                const_f64(plan, *lower)?,
+                const_f64(plan, *upper)?,
+            ))
+        }
+        BijectorKind::OrderedExp { dim } => {
+            let dim_len = resolve_dim_len(&plan.model, *dim, &data.dim_sizes);
+            if c_len != dim_len {
+                return Err(format!(
+                    "OrderedExp `{var_name}` constrained len {c_len} != dim len {dim_len}"
+                ));
+            }
+            Ok(VarBijector::OrderedExp { dim: dim_len })
+        }
+        BijectorKind::Simplex { dim } => {
+            let dim_len = resolve_dim_len(&plan.model, *dim, &data.dim_sizes);
+            if dim_len == 0 || c_len != dim_len {
+                return Err(format!(
+                    "Simplex `{var_name}` constrained len {c_len} != dim len {dim_len} (must be >= 1)"
+                ));
+            }
+            Ok(VarBijector::Simplex { dim: dim_len })
+        }
+        BijectorKind::ZeroSum { dim } => {
+            let dim_len = resolve_dim_len(&plan.model, *dim, &data.dim_sizes);
+            if dim_len == 0 || c_len != dim_len {
+                return Err(format!(
+                    "ZeroSum `{var_name}` constrained len {c_len} != dim len {dim_len} (must be >= 1)"
+                ));
+            }
+            Ok(VarBijector::ZeroSum { dim: dim_len })
+        }
+        BijectorKind::CholCorr { dim } => {
+            let dim_len = resolve_dim_len(&plan.model, *dim, &data.dim_sizes);
+            if dim_len == 0 || c_len != dim_len * dim_len {
+                return Err(format!(
+                    "CholCorr `{var_name}` constrained len {c_len} != {dim_len}*{dim_len}"
+                ));
+            }
+            Ok(VarBijector::CholCorr { dim: dim_len })
+        }
+        other => Err(format!(
+            "ReducedPosterior does not yet support bijector {other:?} for `{var_name}`"
+        )),
+    }
+}
+
+fn resolve_dirichlet_alpha(
+    plan: &CompiledPlan,
+    expr: ExprId,
+    expected_len: usize,
+) -> Result<Vec<f64>, String> {
+    match plan.post_constrained.exprs.get(expr).map(|n| &n.kind) {
+        Some(ExprKind::Atom {
+            atom:
+                Atom::Fill {
+                    value: Literal::Real(val),
+                }
+                | Atom::Const(Literal::Real(val)),
+            ..
+        }) => Ok(vec![*val; expected_len]),
+        #[allow(clippy::cast_precision_loss)]
+        Some(ExprKind::Atom {
+            atom:
+                Atom::Fill {
+                    value: Literal::Int(val),
+                }
+                | Atom::Const(Literal::Int(val)),
+            ..
+        }) => Ok(vec![*val as f64; expected_len]),
+        _ => Err(format!(
+            "unsupported dirichlet concentration expression at {expr:?}"
+        )),
+    }
+}
+
+// ============================================================================
+// Pass 6 Multi-Dimensional Bijectors (forward, inverse, log|det J|, exact VJP)
+// ============================================================================
+
+fn ordered_forward(dim: usize, u: &[f64], x_out: &mut [f64]) -> Result<f64, String> {
+    if dim == 0 {
+        return Ok(0.0);
+    }
+    x_out[0] = u[0];
+    let mut log_jac = 0.0;
+    for idx in 1..dim {
+        x_out[idx] = x_out[idx - 1] + u[idx].exp();
+        log_jac += u[idx];
+    }
+    if x_out.iter().any(|v| !v.is_finite()) || !log_jac.is_finite() {
+        return Err("OrderedExp forward overflowed".into());
+    }
+    Ok(log_jac)
+}
+
+fn ordered_inverse(dim: usize, x: &[f64], u_out: &mut [f64]) -> Result<(), String> {
+    if dim == 0 {
+        return Ok(());
+    }
+    if !x[0].is_finite() {
+        return Err("OrderedExp inverse: non-finite element".into());
+    }
+    u_out[0] = x[0];
+    for idx in 1..dim {
+        let diff = x[idx] - x[idx - 1];
+        if diff <= 0.0 || !diff.is_finite() {
+            return Err(format!(
+                "OrderedExp inverse: vector not strictly increasing at index {idx}"
+            ));
+        }
+        u_out[idx] = diff.ln();
+    }
+    Ok(())
+}
+
+fn ordered_vjp(dim: usize, u: &[f64], grad_x: &[f64], grad_u_out: &mut [f64]) {
+    if dim == 0 {
+        return;
+    }
+    let mut suffix = 0.0;
+    for idx in (1..dim).rev() {
+        suffix += grad_x[idx];
+        grad_u_out[idx] = suffix * u[idx].exp() + 1.0;
+    }
+    suffix += grad_x[0];
+    grad_u_out[0] = suffix;
+}
+
+fn simplex_forward(dim: usize, u: &[f64], x_out: &mut [f64]) -> Result<f64, String> {
+    if dim == 0 {
+        return Err("Simplex requires dim >= 1".into());
+    }
+    if dim == 1 {
+        x_out[0] = 1.0;
+        return Ok(0.0);
+    }
+    let k_minus_1 = dim - 1;
+    let mut rem = 1.0;
+    let mut log_rem = 0.0;
+    let mut log_jac = 0.0;
+    for idx in 0..k_minus_1 {
+        #[allow(clippy::cast_precision_loss)]
+        let shift = ((k_minus_1 - idx) as f64).ln();
+        let shifted = u[idx] - shift;
+        let stick = sigmoid(shifted);
+        x_out[idx] = rem * stick;
+        log_jac += log_rem - softplus(-shifted) - softplus(shifted);
+        log_rem -= softplus(shifted);
+        rem *= 1.0 - stick;
+    }
+    x_out[k_minus_1] = rem;
+    if x_out.iter().any(|v| !v.is_finite()) || !log_jac.is_finite() {
+        return Err("Simplex forward produced non-finite value".into());
+    }
+    Ok(log_jac)
+}
+
+fn simplex_inverse(dim: usize, x: &[f64], u_out: &mut [f64]) -> Result<(), String> {
+    if dim == 0 {
+        return Err("Simplex requires dim >= 1".into());
+    }
+    let mut sum = 0.0;
+    for &xi in x {
+        if xi <= 0.0 || !xi.is_finite() {
+            return Err("Simplex inverse: entries must be strictly positive and finite".into());
+        }
+        sum += xi;
+    }
+    if (sum - 1.0).abs() > 1e-6 {
+        return Err(format!("Simplex inverse: sum={sum} != 1.0"));
+    }
+    let k_minus_1 = dim - 1;
+    let mut rem = 1.0;
+    for idx in 0..k_minus_1 {
+        let stick = x[idx] / rem;
+        if stick <= 0.0 || stick >= 1.0 || !stick.is_finite() {
+            return Err(format!(
+                "Simplex inverse: invalid stick proportion {stick} at index {idx}"
+            ));
+        }
+        #[allow(clippy::cast_precision_loss)]
+        let shift = ((k_minus_1 - idx) as f64).ln();
+        u_out[idx] = (stick / (1.0 - stick)).ln() + shift;
+        rem *= 1.0 - stick;
+    }
+    Ok(())
+}
+
+fn simplex_vjp(dim: usize, u: &[f64], grad_x: &[f64], grad_u_out: &mut [f64]) {
+    if dim <= 1 {
+        return;
+    }
+    let k_minus_1 = dim - 1;
+    let mut rems = Vec::with_capacity(k_minus_1);
+    let mut sticks = Vec::with_capacity(k_minus_1);
+    let mut rem = 1.0;
+    for (idx, &u_val) in u.iter().enumerate().take(k_minus_1) {
+        #[allow(clippy::cast_precision_loss)]
+        let shift = ((k_minus_1 - idx) as f64).ln();
+        let stick = sigmoid(u_val - shift);
+        rems.push(rem);
+        sticks.push(stick);
+        rem *= 1.0 - stick;
+    }
+    let mut grad_rem = grad_x[k_minus_1];
+    let mut grad_log_rem = 0.0;
+    for idx in (0..k_minus_1).rev() {
+        let stick = sticks[idx];
+        let rem_k = rems[idx];
+        let gx = grad_x[idx];
+        let grad_stick = rem_k * (gx - grad_rem);
+        grad_u_out[idx] =
+            grad_stick * stick * (1.0 - stick) + (1.0 - 2.0 * stick) - grad_log_rem * stick;
+        grad_rem = grad_rem * (1.0 - stick) + gx * stick;
+        grad_log_rem += 1.0;
+    }
+}
+
+fn zero_sum_forward(dim: usize, u: &[f64], x_out: &mut [f64]) {
+    if dim == 0 {
+        return;
+    }
+    let mut suffix = 0.0;
+    for idx in (0..dim.saturating_sub(1)).rev() {
+        #[allow(clippy::cast_precision_loss)]
+        let mult = (idx + 1) as f64;
+        let scaled = u[idx] / (mult * (mult + 1.0)).sqrt();
+        x_out[idx + 1] = suffix - mult * scaled;
+        suffix += scaled;
+    }
+    x_out[0] = suffix;
+}
+
+fn zero_sum_transpose(dim: usize, vec_x: &[f64], out_u: &mut [f64]) {
+    if dim <= 1 {
+        return;
+    }
+    let mut prefix = 0.0;
+    for idx in 0..(dim - 1) {
+        prefix += vec_x[idx];
+        #[allow(clippy::cast_precision_loss)]
+        let mult = (idx + 1) as f64;
+        out_u[idx] = (prefix - mult * vec_x[idx + 1]) / (mult * (mult + 1.0)).sqrt();
+    }
+}
+
+fn zero_sum_inverse(dim: usize, x: &[f64], u_out: &mut [f64]) -> Result<(), String> {
+    if dim == 0 {
+        return Ok(());
+    }
+    if x.iter().any(|v| !v.is_finite()) {
+        return Err("ZeroSum inverse: non-finite entry".into());
+    }
+    let sum: f64 = x.iter().sum();
+    if sum.abs() > 1e-6 {
+        return Err(format!("ZeroSum inverse: sum={sum} != 0.0"));
+    }
+    zero_sum_transpose(dim, x, u_out);
+    Ok(())
+}
+
+fn log1m_tanh_sq(u: f64) -> f64 {
+    let abs_u = u.abs();
+    2.0 * (LN_2 - abs_u - (-2.0 * abs_u).exp().ln_1p())
+}
+
+fn chol_corr_forward(dim: usize, u: &[f64], mat_out: &mut [f64]) -> Result<f64, String> {
+    if dim == 0 {
+        return Err("CholCorr requires dim >= 1".into());
+    }
+    mat_out.fill(0.0);
+    mat_out[0] = 1.0;
+    let mut u_idx = 0usize;
+    let mut log_jac = 0.0;
+    for row in 1..dim {
+        let mut rem_sq = 1.0_f64;
+        for col in 0..row {
+            let u_val = u[u_idx];
+            let z_val = u_val.tanh();
+            mat_out[row * dim + col] = z_val * rem_sq.sqrt();
+            #[allow(clippy::cast_precision_loss)]
+            let coeff = 1.0 + 0.5 * ((row - 1 - col) as f64);
+            log_jac += coeff * log1m_tanh_sq(u_val);
+            rem_sq *= 1.0 - z_val * z_val;
+            u_idx += 1;
+        }
+        mat_out[row * dim + row] = rem_sq.sqrt();
+    }
+    if mat_out.iter().any(|v| !v.is_finite()) || !log_jac.is_finite() {
+        return Err("CholCorr forward produced non-finite value".into());
+    }
+    Ok(log_jac)
+}
+
+fn chol_corr_inverse(dim: usize, mat: &[f64], u_out: &mut [f64]) -> Result<(), String> {
+    if dim == 0 {
+        return Err("CholCorr requires dim >= 1".into());
+    }
+    if (mat[0] - 1.0).abs() > 1e-6 {
+        return Err(format!("CholCorr inverse: L[0,0]={} != 1.0", mat[0]));
+    }
+    for (col, &entry) in mat.iter().enumerate().take(dim).skip(1) {
+        if entry.abs() > 1e-6 {
+            return Err(format!(
+                "CholCorr inverse: non-zero upper-triangular entry at (0, {col})"
+            ));
+        }
+    }
+    let mut u_idx = 0usize;
+    for row in 1..dim {
+        if mat[row * dim + row] <= 0.0 || !mat[row * dim + row].is_finite() {
+            return Err(format!(
+                "CholCorr inverse: non-positive diagonal at row {row}"
+            ));
+        }
+        for col in (row + 1)..dim {
+            if mat[row * dim + col].abs() > 1e-6 {
+                return Err(format!(
+                    "CholCorr inverse: non-zero upper-triangular entry at ({row}, {col})"
+                ));
+            }
+        }
+        let mut rem_sq = 1.0_f64;
+        for col in 0..row {
+            let z_val = mat[row * dim + col] / rem_sq.sqrt();
+            if z_val.abs() >= 1.0 || !z_val.is_finite() {
+                return Err(format!(
+                    "CholCorr inverse: invalid partial correlation {z_val} at ({row}, {col})"
+                ));
+            }
+            u_out[u_idx] = z_val.atanh();
+            rem_sq *= 1.0 - z_val * z_val;
+            u_idx += 1;
+        }
+    }
+    Ok(())
+}
+
+fn chol_corr_vjp(dim: usize, u: &[f64], mat: &[f64], grad_mat: &[f64], grad_u_out: &mut [f64]) {
+    let mut row_u_offset = 0usize;
+    for row in 1..dim {
+        let mut rem_sqs = Vec::with_capacity(row);
+        let mut zs = Vec::with_capacity(row);
+        let mut rem_sq = 1.0_f64;
+        for col in 0..row {
+            let z_val = u[row_u_offset + col].tanh();
+            rem_sqs.push(rem_sq);
+            zs.push(z_val);
+            rem_sq *= 1.0 - z_val * z_val;
+        }
+        let diag = mat[row * dim + row];
+        let mut grad_rem_sq = 0.5 * grad_mat[row * dim + row] / diag;
+        for col in (0..row).rev() {
+            let z_val = zs[col];
+            let rem_k = rem_sqs[col];
+            let sqrt_rem = rem_k.sqrt();
+            let one_minus_z2 = 1.0 - z_val * z_val;
+            let grad_entry = grad_mat[row * dim + col];
+            let grad_z = grad_entry * sqrt_rem - 2.0 * z_val * rem_k * grad_rem_sq;
+            #[allow(clippy::cast_precision_loss)]
+            let coeff = 1.0 + 0.5 * ((row - 1 - col) as f64);
+            grad_u_out[row_u_offset + col] = grad_z * one_minus_z2 - 2.0 * coeff * z_val;
+            grad_rem_sq = grad_rem_sq * one_minus_z2 + 0.5 * grad_entry * z_val / sqrt_rem;
+        }
+        row_u_offset += row;
     }
 }
 
@@ -1210,6 +1948,10 @@ fn lgamma_simple(z: f64) -> f64 {
         9.984_369_578_019_571_6e-6,
         1.505_632_735_149_311_6e-7,
     ];
+    if z < 0.5 {
+        let sin_val = (PI * z).sin();
+        return PI.ln() - sin_val.abs().ln() - lgamma_simple(1.0 - z);
+    }
     let zm1 = z - 1.0;
     let mut x = C[0];
     for (i, &ci) in C.iter().enumerate().skip(1) {
@@ -1232,6 +1974,10 @@ fn const_f64(plan: &CompiledPlan, expr: ExprId) -> Result<f64, String> {
             atom: Atom::Const(Literal::Int(v)),
             ..
         }) => Ok(*v as f64),
+        Some(ExprKind::Map {
+            op: numenomics_model::MapOp::Neg,
+            args,
+        }) if args.len() == 1 => const_f64(plan, args[0]).map(|v| -v),
         _ => Err(format!("expected constant bound expression at {expr:?}")),
     }
 }
@@ -1261,6 +2007,10 @@ fn resolve_scalar_expr(
             atom: Atom::Const(Literal::Int(v)),
             ..
         }) => Ok(ScalarParamRef::Const(*v as f64)),
+        Some(ExprKind::Map {
+            op: numenomics_model::MapOp::Neg,
+            args,
+        }) if args.len() == 1 => const_f64(plan, args[0]).map(|v| ScalarParamRef::Const(-v)),
         Some(ExprKind::Atom {
             atom: Atom::Ref(vid),
             ..

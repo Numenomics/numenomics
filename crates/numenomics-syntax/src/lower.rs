@@ -311,21 +311,8 @@ impl<'a> Lowerer<'a> {
                     body,
                     span,
                 } => {
-                    let dim_id = *scope.dims.get(dim).ok_or_else(|| LowerError {
-                        span: *span,
-                        message: format!("unknown dimension `{dim}` in plate"),
-                    })?;
-                    let prev_plate_var = scope.plate_vars.insert(var.clone(), dim_id);
-                    scope.active_plates.push(dim_id);
-                    let sub_ret = self.lower_stmts(body, scope)?;
-                    if sub_ret.is_some() {
-                        returned = sub_ret;
-                    }
-                    scope.active_plates.pop();
-                    if let Some(old) = prev_plate_var {
-                        scope.plate_vars.insert(var.clone(), old);
-                    } else {
-                        scope.plate_vars.remove(var);
+                    if let Some(sub_ret) = self.lower_plate(var, dim, body, *span, scope)? {
+                        returned = Some(sub_ret);
                     }
                 }
                 Stmt::Emit { name, value, span } => {
@@ -369,6 +356,42 @@ impl<'a> Lowerer<'a> {
             }
         }
         Ok(returned)
+    }
+
+    fn lower_plate(
+        &mut self,
+        var: &str,
+        dim: &str,
+        body: &[Stmt],
+        span: SourceSpan,
+        scope: &mut Scope,
+    ) -> Result<Option<LoweredExpr>, LowerError> {
+        let dim_id = *scope.dims.get(dim).ok_or_else(|| LowerError {
+            span,
+            message: format!("unknown dimension `{dim}` in plate"),
+        })?;
+        let prev_plate_var = scope.plate_vars.insert(var.to_owned(), dim_id);
+        let prev_vars: BTreeMap<String, Binding> = scope.vars.clone();
+        scope.active_plates.push(dim_id);
+        let sub_ret = self.lower_stmts(body, scope)?;
+        scope.active_plates.pop();
+        // Keep `Var` declarations (e.g., plated `alpha[g] ~ ...`) visible outside the
+        // plate for downstream `observe`/`emit`, while scoping plate-local `Expr`
+        // aliases to the plate body so their `PlateIndex` never escapes.
+        scope
+            .vars
+            .retain(|k, v| !matches!(v, Binding::Expr(_)) || prev_vars.contains_key(k));
+        for (k, v) in prev_vars {
+            if matches!(scope.vars.get(&k), Some(Binding::Expr(_))) {
+                scope.vars.insert(k, v);
+            }
+        }
+        if let Some(old) = prev_plate_var {
+            scope.plate_vars.insert(var.to_owned(), old);
+        } else {
+            scope.plate_vars.remove(var);
+        }
+        Ok(sub_ret)
     }
 
     #[allow(clippy::too_many_lines)]
@@ -588,6 +611,10 @@ impl<'a> Lowerer<'a> {
                 let m = self.lower_expr(is_missing, scope)?;
                 Ok(DistModifier::Mi { is_missing: m.id })
             }
+            DistModifierAst::Weight(w) => {
+                let we = self.lower_expr(w, scope)?;
+                Ok(DistModifier::Weight(we.id))
+            }
         }
     }
 
@@ -676,6 +703,12 @@ impl<'a> Lowerer<'a> {
         }
 
         let lowered = self.lower_expr(value, scope)?;
+        if !scope.active_plates.is_empty() {
+            scope
+                .vars
+                .insert(name.to_owned(), Binding::Expr(lowered.id));
+            return Ok(());
+        }
         let var_ty = if let Some(t) = ty_ann {
             self.lower_type_expr(t, lowered.ty.stage, scope)?
         } else {
@@ -852,6 +885,10 @@ impl<'a> Lowerer<'a> {
             SupportSpec::Spd(d) => {
                 let did = lookup_dim(scope, d, ty.span)?;
                 (Dtype::Real, Support::Spd(did), vec![did, did])
+            }
+            SupportSpec::UnitVector(d) => {
+                let did = lookup_dim(scope, d, ty.span)?;
+                (Dtype::Real, Support::UnitVector(did), vec![did])
             }
             SupportSpec::Finite(d) => {
                 let did = lookup_dim(scope, d, ty.span)?;
@@ -1375,11 +1412,13 @@ impl<'a> Lowerer<'a> {
             return self.lower_matmul(&a, &b, span);
         }
 
-        // Structured LinOp constructors: rbf, matern32, matern52, linear_kernel, white_noise, diag, dense
+        // Structured LinOp constructors: rbf, matern32, matern52, ou/ornstein_uhlenbeck, periodic, linear_kernel, diag, dense
         if let Some(kernel) = match name {
             "rbf" => Some(GpKernel::Rbf),
             "matern32" => Some(GpKernel::Matern32),
             "matern52" => Some(GpKernel::Matern52),
+            "ou" | "ornstein_uhlenbeck" => Some(GpKernel::OrnsteinUhlenbeck),
+            "periodic" => Some(GpKernel::Periodic),
             "linear_kernel" => Some(GpKernel::Linear),
             _ => None,
         } {
@@ -1505,6 +1544,19 @@ impl<'a> Lowerer<'a> {
             ));
         }
 
+        // Softmax: exp(v - log_sum_exp(v))
+        if name == "softmax" {
+            return self.lower_softmax(args, span, scope);
+        }
+
+        // Binary log_diff_exp(a, b) and ternary log_mix(p, lp1, lp2)
+        if name == "log_diff_exp" {
+            return self.lower_nary_map(name, MapOp::LogDiffExp, args, span, scope);
+        }
+        if name == "log_mix" {
+            return self.lower_nary_map(name, MapOp::LogMix, args, span, scope);
+        }
+
         // Unary pointwise math primitives
         if let Some(map_op) = match name {
             "exp" => Some(MapOp::Exp),
@@ -1515,9 +1567,20 @@ impl<'a> Lowerer<'a> {
             "tanh" => Some(MapOp::Tanh),
             "sigmoid" | "inv_logit" => Some(MapOp::Sigmoid),
             "softplus" => Some(MapOp::Softplus),
+            "log1p_exp" => Some(MapOp::Log1pExp),
             "logit" => Some(MapOp::Logit),
             "sin" => Some(MapOp::Sin),
             "cos" => Some(MapOp::Cos),
+            "atan" => Some(MapOp::Atan),
+            "expm1" => Some(MapOp::Expm1),
+            "lgamma" => Some(MapOp::Lgamma),
+            "normal_cdf" | "Phi" => Some(MapOp::NormalCdf),
+            "phi_approx" | "Phi_approx" => Some(MapOp::PhiApprox),
+            "erfcx" => Some(MapOp::Erfcx),
+            "log_bessel_i0" => Some(MapOp::LogBesselI0),
+            "cauchit_inv" => Some(MapOp::CauchitInv),
+            "cloglog_inv" => Some(MapOp::CloglogInv),
+            "tan_half_inv" => Some(MapOp::TanHalfInv),
             "square" => Some(MapOp::Square),
             "inv" => Some(MapOp::Inv),
             "relu" => Some(MapOp::Relu),
@@ -1566,6 +1629,103 @@ impl<'a> Lowerer<'a> {
         ))
     }
 
+    fn lower_softmax(
+        &mut self,
+        args: &[Expr],
+        span: SourceSpan,
+        scope: &Scope,
+    ) -> Result<LoweredExpr, LowerError> {
+        if args.len() != 1 {
+            return Err(LowerError {
+                span,
+                message: format!("`softmax` expects 1 argument, got {}", args.len()),
+            });
+        }
+        let v = self.lower_expr(&args[0], scope)?;
+        let lse = self.push_expr(
+            ExprKind::Reduce {
+                op: ReduceOp::LogSumExp,
+                arg: v.id,
+                dims: v.ty.dims.clone(),
+            },
+            Ty::scalar_real(v.ty.stage),
+            None,
+            span,
+        );
+        let shifted = self.push_expr(
+            ExprKind::Map {
+                op: MapOp::Sub,
+                args: vec![v.id, lse.id],
+            },
+            Ty {
+                dtype: Dtype::Real,
+                dims: v.ty.dims.clone(),
+                support: Support::Real,
+                stage: v.ty.stage,
+            },
+            None,
+            span,
+        );
+        let out_support = if v.ty.dims.len() == 1 {
+            Support::Simplex(v.ty.dims[0])
+        } else {
+            Support::Real
+        };
+        Ok(self.push_expr(
+            ExprKind::Map {
+                op: MapOp::Exp,
+                args: vec![shifted.id],
+            },
+            Ty {
+                dtype: Dtype::Real,
+                dims: v.ty.dims,
+                support: out_support,
+                stage: v.ty.stage,
+            },
+            None,
+            span,
+        ))
+    }
+
+    fn lower_nary_map(
+        &mut self,
+        name: &str,
+        op: MapOp,
+        args: &[Expr],
+        span: SourceSpan,
+        scope: &Scope,
+    ) -> Result<LoweredExpr, LowerError> {
+        let expected = op.arity();
+        if args.len() != expected {
+            return Err(LowerError {
+                span,
+                message: format!("`{name}` expects {expected} arguments, got {}", args.len()),
+            });
+        }
+        let mut arg_ids = Vec::with_capacity(expected);
+        let mut stage = Stage::Static;
+        let mut out_dims: Vec<DimId> = Vec::new();
+        for a in args {
+            let lowered = self.lower_expr(a, scope)?;
+            stage = stage.join(lowered.ty.stage);
+            if out_dims.is_empty() && !lowered.ty.dims.is_empty() {
+                out_dims.clone_from(&lowered.ty.dims);
+            }
+            arg_ids.push(lowered.id);
+        }
+        Ok(self.push_expr(
+            ExprKind::Map { op, args: arg_ids },
+            Ty {
+                dtype: Dtype::Real,
+                dims: out_dims,
+                support: Support::Real,
+                stage,
+            },
+            None,
+            span,
+        ))
+    }
+
     fn gather_expr(
         &mut self,
         source: &LoweredExpr,
@@ -1589,7 +1749,10 @@ impl<'a> Lowerer<'a> {
             }
         }
         let out_support = match &source.ty.support {
-            Support::Simplex(sd) | Support::Ordered(sd) | Support::ZeroSum(sd)
+            Support::Simplex(sd)
+            | Support::Ordered(sd)
+            | Support::ZeroSum(sd)
+            | Support::UnitVector(sd)
                 if out_dims.contains(sd) =>
             {
                 source.ty.support.clone()
