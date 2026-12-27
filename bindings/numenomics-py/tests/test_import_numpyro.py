@@ -1004,8 +1004,8 @@ class TestNumPyroUnsupportedRejections(unittest.TestCase):
         self.assert_rejected(plated_scalar_obs, pattern="multiplicity|broadcast")
 
     def test_spoofed_custom_jvp_rejected(self) -> None:
-        # Regression (Bug 3): arbitrary custom_jvp containing softmax primitives with
-        # altered dataflow must be rejected, NEVER matched as `softmax`.
+        # Regression (Bug 3 + P1): arbitrary custom_jvp containing softmax primitives with
+        # altered dataflow OR wrong broadcast_dimensions must be rejected, NEVER matched as `softmax`.
         @jax.custom_jvp
         def fake_softmax(x):
             m = jnp.max(x, axis=-1, keepdims=True)
@@ -1017,11 +1017,32 @@ class TestNumPyroUnsupportedRejections(unittest.TestCase):
             (x,), (t,) = primals, tangents
             return fake_softmax(x), t
 
+        @jax.custom_jvp
+        def fake_softmax_wrong_bcast(x):
+            e = jnp.exp(x - jnp.max(x, axis=-1, keepdims=True))
+            return e / jnp.sum(e, axis=-1)[None, :]
+
+        @fake_softmax_wrong_bcast.defjvp
+        def _fake_wrong_bcast_jvp(primals, tangents):
+            (x,), (t,) = primals, tangents
+            return fake_softmax_wrong_bcast(x), t
+
         def model():
             logits = numpyro.sample("logits", dist.Normal(0.0, 1.0).expand([2]))
             numpyro.sample("y", dist.Normal(jnp.sum(fake_softmax(logits)), 1.0), obs=jnp.array(0.5))
 
+        def model_wrong_bcast():
+            with numpyro.plate("R", 2, dim=-2):
+                with numpyro.plate("C", 2, dim=-1):
+                    logits = numpyro.sample("logits", dist.Normal(0.0, 1.0))
+            numpyro.sample(
+                "y",
+                dist.Normal(jnp.sum(fake_softmax_wrong_bcast(logits)), 1.0),
+                obs=jnp.array(0.5),
+            )
+
         self.assert_rejected(model, pattern="custom_jvp_call")
+        self.assert_rejected(model_wrong_bcast, pattern="custom_jvp_call")
 
     def test_lossy_symbolic_int32_to_float32_cast_rejected(self) -> None:
         # Regression (Bug 4): symbolic `int32 -> float32` cast loses precision above 2^24.

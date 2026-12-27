@@ -1968,21 +1968,71 @@ class _NumPyroTranslator:
     def _is_lit(atom: Any, value: float) -> bool:
         return hasattr(atom, "val") and float(atom.val) == value
 
+    @staticmethod
+    def _var_shape(var: Any) -> tuple[int, ...] | None:
+        aval = getattr(var, "aval", None)
+        shape = getattr(aval, "shape", None)
+        if shape is None:
+            return None
+        return tuple(int(s) for s in shape)
+
+    @staticmethod
+    def _is_standard_broadcast(
+        in_shape: tuple[int, ...] | None,
+        out_shape: tuple[int, ...] | None,
+        bdims: tuple[int, ...],
+    ) -> bool:
+        if in_shape is None or out_shape is None:
+            return False
+        if len(in_shape) > len(out_shape) or len(bdims) != len(in_shape):
+            return False
+        expected = tuple(range(len(out_shape) - len(in_shape), len(out_shape)))
+        if bdims != expected:
+            return False
+        return all(
+            in_shape[i] == out_shape[d] or in_shape[i] == 1
+            for i, d in enumerate(expected)
+        )
+
+    def _is_keepdims_broadcast(
+        self,
+        eqn: Any,
+        x_shape: tuple[int, ...],
+        axes: tuple[int, ...],
+    ) -> bool:
+        in_shape = self._var_shape(eqn.invars[0])
+        out_shape = self._var_shape(eqn.outvars[0])
+        kept_axes = tuple(i for i in range(len(x_shape)) if i not in axes)
+        reduced_shape = tuple(x_shape[i] for i in kept_axes)
+        keepdims_shape = tuple(
+            1 if i in axes else x_shape[i] for i in range(len(x_shape))
+        )
+        b_shape = tuple(int(s) for s in eqn.params.get("shape", ()))
+        bdims = tuple(int(d) for d in eqn.params.get("broadcast_dimensions", ()))
+        return (
+            in_shape == reduced_shape
+            and bdims == kept_axes
+            and b_shape in (keepdims_shape, x_shape)
+            and out_shape == b_shape
+        )
+
     def _match_diag_jaxpr(self, jaxpr: Any, in_node: _Node, out_shape: tuple[int, ...]) -> bool:
         """Prove wire-by-wire that `jaxpr` computes `jnp.diag(v, k=0)` on a 1D vector `v`."""
         if len(jaxpr.invars) != 1 or len(jaxpr.outvars) != 1:
             return False
-        if len(in_node.shape) != 1 or len(out_shape) != 2 or out_shape[0] != out_shape[1]:
+        if len(in_node.shape) != 1 or out_shape != (in_node.shape[0], in_node.shape[0]):
             return False
         v_var = jaxpr.invars[0]
         n = in_node.shape[0]
+        if self._var_shape(v_var) != (n,) or self._var_shape(jaxpr.outvars[0]) != (n, n):
+            return False
         eqns = self._live_eqns(jaxpr)
         # Expected JAX _diag structure on 1D vector:
         # 1. Optional pad(v, ((0,0,0),), 0)
         # 2. i0 = iota[dim=0, shape=(n,n)], i1 = iota[dim=1, shape=(n,n)]
         # 3. i0k = add(i0, k)  (if k != 0, explicitly reject as non-zero offset!)
         # 4. mask = eq(i0k, i1)
-        # 5. vb = broadcast_in_dim[bdims=(0,)](padded_v)
+        # 5. vb = broadcast_in_dim[bdims=(0,), shape in ((n,1),(n,n))](padded_v)
         # 6. out = _where(mask, vb, 0.0) or select_n(mask, 0.0, vb)
         v_cur = v_var
         iota0 = None
@@ -1995,7 +2045,7 @@ class _NumPyroTranslator:
             p = eqn.primitive.name
             if p == "pad" and eqn.invars[0] is v_cur and self._is_lit(eqn.invars[1], 0.0):
                 cfg = eqn.params.get("padding_config")
-                if cfg == ((0, 0, 0),):
+                if cfg == ((0, 0, 0),) and self._var_shape(eqn.outvars[0]) == (n,):
                     v_cur = eqn.outvars[0]
                     continue
                 return False
@@ -2014,15 +2064,21 @@ class _NumPyroTranslator:
                     raise UnsupportedNumPyroModelError(
                         f"jnp.diag with non-zero offset k={k} is not supported"
                     )
+                if self._var_shape(eqn.outvars[0]) != (n, n):
+                    return False
                 i0_shifted = eqn.outvars[0]
                 continue
             if p == "eq" and eqn.invars[0] in (iota0, i0_shifted) and eqn.invars[1] is iota1:
+                if self._var_shape(eqn.outvars[0]) != (n, n):
+                    return False
                 mask_var = eqn.outvars[0]
                 continue
             if (
                 p == "broadcast_in_dim"
                 and eqn.invars[0] is v_cur
-                and tuple(eqn.params.get("broadcast_dimensions", ())) == (0,)
+                and tuple(int(d) for d in eqn.params.get("broadcast_dimensions", ())) == (0,)
+                and tuple(int(s) for s in eqn.params.get("shape", ())) in ((n, 1), (n, n))
+                and self._var_shape(eqn.outvars[0]) == tuple(int(s) for s in eqn.params.get("shape", ()))
             ):
                 vb_var = eqn.outvars[0]
                 continue
@@ -2032,6 +2088,7 @@ class _NumPyroTranslator:
                     and eqn.invars[0] is mask_var
                     and eqn.invars[1] is vb_var
                     and self._is_lit(eqn.invars[2], 0.0)
+                    and self._var_shape(eqn.outvars[0]) == (n, n)
                 ):
                     sub = eqn.params.get("jaxpr")
                     sub_jx = getattr(sub, "jaxpr", sub)
@@ -2047,6 +2104,7 @@ class _NumPyroTranslator:
                 and eqn.invars[0] is mask_var
                 and self._is_lit(eqn.invars[1], 0.0)
                 and eqn.invars[2] is vb_var
+                and self._var_shape(eqn.outvars[0]) == (n, n)
             ):
                 out_var = eqn.outvars[0]
                 continue
@@ -2054,16 +2112,36 @@ class _NumPyroTranslator:
         return out_var is jaxpr.outvars[0] and mask_var is not None and vb_var is not None
 
     def _match_where_jaxpr(self, jaxpr: Any) -> bool:
-        """Prove wire-by-wire that `jaxpr(cond, x, y)` computes `select_n(cond, y, x)`."""
+        """Prove wire-by-wire that `jaxpr(cond, x, y)` computes `select_n(cond, y, x)` with standard NumPy broadcasting."""
         if len(jaxpr.invars) != 3 or len(jaxpr.outvars) != 1:
             return False
         c_var, x_var, y_var = jaxpr.invars
+        c_shape = self._var_shape(c_var)
+        x_shape = self._var_shape(x_var)
+        y_shape = self._var_shape(y_var)
+        out_shape = self._var_shape(jaxpr.outvars[0])
+        if None in (c_shape, x_shape, y_shape, out_shape):
+            return False
+        try:
+            if out_shape != self.np.broadcast_shapes(c_shape, x_shape, y_shape):
+                return False
+        except ValueError:
+            return False
         eqns = self._live_eqns(jaxpr)
         c_cur, x_cur, y_cur = c_var, x_var, y_var
         out_var = None
         for eqn in eqns:
             p = eqn.primitive.name
             if p == "broadcast_in_dim":
+                b_shape = tuple(int(s) for s in eqn.params.get("shape", ()))
+                bdims = tuple(int(d) for d in eqn.params.get("broadcast_dimensions", ()))
+                in_s = self._var_shape(eqn.invars[0])
+                if (
+                    b_shape != out_shape
+                    or self._var_shape(eqn.outvars[0]) != out_shape
+                    or not self._is_standard_broadcast(in_s, b_shape, bdims)
+                ):
+                    return False
                 if eqn.invars[0] is c_cur:
                     c_cur = eqn.outvars[0]
                     continue
@@ -2080,6 +2158,10 @@ class _NumPyroTranslator:
                 and eqn.invars[0] is c_cur
                 and eqn.invars[1] is y_cur
                 and eqn.invars[2] is x_cur
+                and self._var_shape(c_cur) == out_shape
+                and self._var_shape(x_cur) == out_shape
+                and self._var_shape(y_cur) == out_shape
+                and self._var_shape(eqn.outvars[0]) == out_shape
             ):
                 out_var = eqn.outvars[0]
                 continue
@@ -2087,13 +2169,18 @@ class _NumPyroTranslator:
         return out_var is jaxpr.outvars[0]
 
     def _match_softmax_jaxpr(self, jaxpr: Any) -> tuple[int, ...] | None:
-        """Prove wire-by-wire that `jaxpr(x)` computes `exp(x - max(x)) / sum(exp(x - max(x)))`."""
+        """Prove wire-by-wire (including exact shapes & broadcast_dimensions) that `jaxpr(x)` computes `softmax(x, axis=A)`."""
         if len(jaxpr.invars) != 1 or len(jaxpr.outvars) != 1:
             return None
         x_var = jaxpr.invars[0]
+        x_shape = self._var_shape(x_var)
+        out_shape = self._var_shape(jaxpr.outvars[0])
+        if x_shape is None or out_shape != x_shape or len(x_shape) < 1:
+            return None
         eqns = self._live_eqns(jaxpr)
         rm_var = None
         axes: tuple[int, ...] | None = None
+        reduced_shape: tuple[int, ...] | None = None
         bm_var = None
         sub_var = None
         exp_var = None
@@ -2102,8 +2189,13 @@ class _NumPyroTranslator:
         out_var = None
         for eqn in eqns:
             p = eqn.primitive.name
-            if p == "reduce_max" and eqn.invars[0] is x_var and rm_var is None:
+            if p == "reduce_max" and eqn.invars == [x_var] and rm_var is None:
                 axes = tuple(int(a) for a in eqn.params["axes"])
+                if not axes or len(set(axes)) != len(axes) or any(a < 0 or a >= len(x_shape) for a in axes):
+                    return None
+                reduced_shape = tuple(x_shape[i] for i in range(len(x_shape)) if i not in axes)
+                if self._var_shape(eqn.outvars[0]) != reduced_shape:
+                    return None
                 rm_var = eqn.outvars[0]
                 continue
             if (
@@ -2114,27 +2206,62 @@ class _NumPyroTranslator:
                     (eqn.invars[0] is rm_var and hasattr(eqn.invars[1], "val") and float(eqn.invars[1].val) == float("-inf"))
                     or (eqn.invars[1] is rm_var and hasattr(eqn.invars[0], "val") and float(eqn.invars[0].val) == float("-inf"))
                 )
+                and self._var_shape(eqn.outvars[0]) == reduced_shape
             ):
                 rm_var = eqn.outvars[0]
                 continue
-            if p == "broadcast_in_dim" and rm_var is not None and eqn.invars[0] is rm_var and bm_var is None:
+            if (
+                p == "broadcast_in_dim"
+                and rm_var is not None
+                and axes is not None
+                and eqn.invars == [rm_var]
+                and bm_var is None
+                and self._is_keepdims_broadcast(eqn, x_shape, axes)
+            ):
                 bm_var = eqn.outvars[0]
                 continue
-            if p == "sub" and bm_var is not None and eqn.invars[0] is x_var and eqn.invars[1] is bm_var and sub_var is None:
+            if (
+                p == "sub"
+                and bm_var is not None
+                and eqn.invars == [x_var, bm_var]
+                and sub_var is None
+                and self._var_shape(eqn.outvars[0]) == x_shape
+            ):
                 sub_var = eqn.outvars[0]
                 continue
-            if p == "exp" and sub_var is not None and eqn.invars[0] is sub_var and exp_var is None:
+            if (
+                p == "exp"
+                and sub_var is not None
+                and eqn.invars == [sub_var]
+                and exp_var is None
+                and self._var_shape(eqn.outvars[0]) == x_shape
+            ):
                 exp_var = eqn.outvars[0]
                 continue
-            if p == "reduce_sum" and exp_var is not None and eqn.invars[0] is exp_var and rs_var is None:
+            if p == "reduce_sum" and exp_var is not None and eqn.invars == [exp_var] and rs_var is None:
                 if tuple(int(a) for a in eqn.params["axes"]) != axes:
+                    return None
+                if self._var_shape(eqn.outvars[0]) != reduced_shape:
                     return None
                 rs_var = eqn.outvars[0]
                 continue
-            if p == "broadcast_in_dim" and rs_var is not None and eqn.invars[0] is rs_var and bs_var is None:
+            if (
+                p == "broadcast_in_dim"
+                and rs_var is not None
+                and axes is not None
+                and eqn.invars == [rs_var]
+                and bs_var is None
+                and self._is_keepdims_broadcast(eqn, x_shape, axes)
+            ):
                 bs_var = eqn.outvars[0]
                 continue
-            if p == "div" and exp_var is not None and bs_var is not None and eqn.invars[0] is exp_var and eqn.invars[1] is bs_var:
+            if (
+                p == "div"
+                and exp_var is not None
+                and bs_var is not None
+                and eqn.invars == [exp_var, bs_var]
+                and self._var_shape(eqn.outvars[0]) == x_shape
+            ):
                 out_var = eqn.outvars[0]
                 continue
             return None
@@ -2143,14 +2270,26 @@ class _NumPyroTranslator:
         return None
 
     def _match_logaddexp_jaxpr(self, jaxpr: Any) -> bool:
-        """Prove wire-by-wire that `jaxpr(a, b)` computes exact `logaddexp(a, b)`."""
+        """Prove wire-by-wire (including exact shapes) that `jaxpr(a, b)` computes exact `logaddexp(a, b)`."""
         if len(jaxpr.invars) != 2 or len(jaxpr.outvars) != 1:
             return False
         a_var, b_var = jaxpr.invars
+        a_shape = self._var_shape(a_var)
+        b_shape = self._var_shape(b_var)
+        out_shape = self._var_shape(jaxpr.outvars[0])
+        if None in (a_shape, b_shape, out_shape):
+            return False
+        try:
+            if out_shape != self.np.broadcast_shapes(a_shape, b_shape):
+                return False
+        except ValueError:
+            return False
         eqns = self._live_eqns(jaxpr)
         m_var = d_var = nan_var = s_var = abs_var = neg_var = exp_var = log1p_var = add_var = out_var = None
         for eqn in eqns:
             p = eqn.primitive.name
+            if self._var_shape(eqn.outvars[0]) != out_shape:
+                return False
             if p == "max" and eqn.invars == [a_var, b_var] and m_var is None:
                 m_var = eqn.outvars[0]
             elif p == "sub" and eqn.invars == [a_var, b_var] and d_var is None:
@@ -2176,40 +2315,55 @@ class _NumPyroTranslator:
         return out_var is jaxpr.outvars[0]
 
     def _match_relu_jaxpr(self, jaxpr: Any) -> bool:
-        """Prove wire-by-wire that `jaxpr(x)` computes `max(x, 0.0)`."""
+        """Prove wire-by-wire (including exact shapes) that `jaxpr(x)` computes `max(x, 0.0)`."""
         if len(jaxpr.invars) != 1 or len(jaxpr.outvars) != 1:
+            return False
+        x_var = jaxpr.invars[0]
+        x_shape = self._var_shape(x_var)
+        out_shape = self._var_shape(jaxpr.outvars[0])
+        if x_shape is None or out_shape != x_shape:
             return False
         eqns = self._live_eqns(jaxpr)
         if len(eqns) == 1 and eqns[0].primitive.name in ("jit", "pjit"):
-            if eqns[0].invars == [jaxpr.invars[0]] and eqns[0].outvars == [jaxpr.outvars[0]]:
+            if eqns[0].invars == [x_var] and eqns[0].outvars == [jaxpr.outvars[0]]:
                 sub = eqns[0].params.get("jaxpr")
                 sub_jx = getattr(sub, "jaxpr", sub)
                 return sub_jx is not None and self._match_relu_jaxpr(sub_jx)
             return False
         if len(eqns) == 1 and eqns[0].primitive.name == "max":
-            x_var = jaxpr.invars[0]
             iv = eqns[0].invars
             return (
                 eqns[0].outvars == [jaxpr.outvars[0]]
+                and self._var_shape(eqns[0].outvars[0]) == x_shape
                 and (
-                    (iv[0] is x_var and self._is_lit(iv[1], 0.0))
-                    or (iv[1] is x_var and self._is_lit(iv[0], 0.0))
+                    (iv[0] is x_var and self._is_lit(iv[1], 0.0) and self._var_shape(iv[1]) == ())
+                    or (iv[1] is x_var and self._is_lit(iv[0], 0.0) and self._var_shape(iv[0]) == ())
                 )
             )
         return False
 
     def _match_logsumexp_jaxpr(self, jaxpr: Any) -> tuple[int, ...] | None:
-        """Prove wire-by-wire that `jaxpr(x)` computes exact `logsumexp(x, axis=A)`."""
+        """Prove wire-by-wire (including exact shapes & broadcast_dimensions) that `jaxpr(x)` computes exact `logsumexp(x, axis=A)`."""
         if len(jaxpr.invars) != 1 or len(jaxpr.outvars) != 1:
             return None
         x_var = jaxpr.invars[0]
+        x_shape = self._var_shape(x_var)
+        out_shape = self._var_shape(jaxpr.outvars[0])
+        if x_shape is None or out_shape is None or len(x_shape) < 1:
+            return None
         eqns = self._live_eqns(jaxpr)
         axes: tuple[int, ...] | None = None
-        rm_var = max_var = fin_var = sel_var = sg_var = bcast_var = sub_var = exp_var = rs_var = abs_var = log_var = out_var = None
+        reduced_shape: tuple[int, ...] | None = None
+        rm_var = max_var = fin_var = zero_bcast_var = sel_var = sg_var = bcast_var = sub_var = exp_var = rs_var = abs_var = log_var = out_var = None
         for eqn in eqns:
             p = eqn.primitive.name
             if p == "reduce_max" and eqn.invars == [x_var] and rm_var is None:
                 axes = tuple(int(a) for a in eqn.params["axes"])
+                if not axes or len(set(axes)) != len(axes) or any(a < 0 or a >= len(x_shape) for a in axes):
+                    return None
+                reduced_shape = tuple(x_shape[i] for i in range(len(x_shape)) if i not in axes)
+                if out_shape != reduced_shape or self._var_shape(eqn.outvars[0]) != reduced_shape:
+                    return None
                 rm_var = eqn.outvars[0]
             elif (
                 p == "max"
@@ -2219,29 +2373,103 @@ class _NumPyroTranslator:
                     (eqn.invars[0] is rm_var and hasattr(eqn.invars[1], "val") and float(eqn.invars[1].val) == float("-inf"))
                     or (eqn.invars[1] is rm_var and hasattr(eqn.invars[0], "val") and float(eqn.invars[0].val) == float("-inf"))
                 )
+                and self._var_shape(eqn.outvars[0]) == reduced_shape
             ):
                 max_var = eqn.outvars[0]
-            elif p == "is_finite" and max_var is not None and eqn.invars == [max_var] and fin_var is None:
+            elif (
+                p == "is_finite"
+                and max_var is not None
+                and eqn.invars == [max_var]
+                and fin_var is None
+                and self._var_shape(eqn.outvars[0]) == reduced_shape
+            ):
                 fin_var = eqn.outvars[0]
-            elif p == "select_n" and fin_var is not None and max_var is not None and len(eqn.invars) == 3 and eqn.invars[0] is fin_var and self._is_lit(eqn.invars[1], 0.0) and eqn.invars[2] is max_var:
+            elif (
+                p == "broadcast_in_dim"
+                and fin_var is not None
+                and sel_var is None
+                and zero_bcast_var is None
+                and len(eqn.invars) == 1
+                and self._is_lit(eqn.invars[0], 0.0)
+                and self._var_shape(eqn.invars[0]) == ()
+                and tuple(int(d) for d in eqn.params.get("broadcast_dimensions", ())) == ()
+                and tuple(int(s) for s in eqn.params.get("shape", ())) == reduced_shape
+                and self._var_shape(eqn.outvars[0]) == reduced_shape
+            ):
+                zero_bcast_var = eqn.outvars[0]
+            elif (
+                p == "select_n"
+                and fin_var is not None
+                and max_var is not None
+                and sel_var is None
+                and len(eqn.invars) == 3
+                and eqn.invars[0] is fin_var
+                and (
+                    (zero_bcast_var is not None and eqn.invars[1] is zero_bcast_var)
+                    or (zero_bcast_var is None and self._is_lit(eqn.invars[1], 0.0) and reduced_shape == ())
+                )
+                and eqn.invars[2] is max_var
+                and self._var_shape(eqn.outvars[0]) == reduced_shape
+            ):
                 sel_var = eqn.outvars[0]
-            elif p == "stop_gradient" and sel_var is not None and eqn.invars == [sel_var]:
+            elif (
+                p == "stop_gradient"
+                and sel_var is not None
+                and eqn.invars == [sel_var]
+                and self._var_shape(eqn.outvars[0]) == reduced_shape
+            ):
                 sg_var = eqn.outvars[0]
-            elif p == "broadcast_in_dim" and eqn.invars == [sg_var if sg_var is not None else sel_var] and bcast_var is None:
+            elif (
+                p == "broadcast_in_dim"
+                and axes is not None
+                and eqn.invars == [sg_var if sg_var is not None else sel_var]
+                and bcast_var is None
+                and self._is_keepdims_broadcast(eqn, x_shape, axes)
+            ):
                 bcast_var = eqn.outvars[0]
-            elif p == "sub" and bcast_var is not None and eqn.invars == [x_var, bcast_var] and sub_var is None:
+            elif (
+                p == "sub"
+                and bcast_var is not None
+                and eqn.invars == [x_var, bcast_var]
+                and sub_var is None
+                and self._var_shape(eqn.outvars[0]) == x_shape
+            ):
                 sub_var = eqn.outvars[0]
-            elif p == "exp" and sub_var is not None and eqn.invars == [sub_var] and exp_var is None:
+            elif (
+                p == "exp"
+                and sub_var is not None
+                and eqn.invars == [sub_var]
+                and exp_var is None
+                and self._var_shape(eqn.outvars[0]) == x_shape
+            ):
                 exp_var = eqn.outvars[0]
             elif p == "reduce_sum" and exp_var is not None and eqn.invars == [exp_var] and rs_var is None:
                 if tuple(int(a) for a in eqn.params["axes"]) != axes:
                     return None
+                if self._var_shape(eqn.outvars[0]) != reduced_shape:
+                    return None
                 rs_var = eqn.outvars[0]
-            elif p == "abs" and rs_var is not None and eqn.invars == [rs_var] and abs_var is None:
+            elif (
+                p == "abs"
+                and rs_var is not None
+                and eqn.invars == [rs_var]
+                and abs_var is None
+                and self._var_shape(eqn.outvars[0]) == reduced_shape
+            ):
                 abs_var = eqn.outvars[0]
-            elif p == "log" and eqn.invars == [abs_var if abs_var is not None else rs_var] and log_var is None:
+            elif (
+                p == "log"
+                and eqn.invars == [abs_var if abs_var is not None else rs_var]
+                and log_var is None
+                and self._var_shape(eqn.outvars[0]) == reduced_shape
+            ):
                 log_var = eqn.outvars[0]
-            elif p == "add" and log_var is not None and eqn.invars in ([log_var, sg_var], [sg_var, log_var], [log_var, sel_var], [sel_var, log_var]):
+            elif (
+                p == "add"
+                and log_var is not None
+                and eqn.invars in ([log_var, sg_var], [sg_var, log_var], [log_var, sel_var], [sel_var, log_var])
+                and self._var_shape(eqn.outvars[0]) == reduced_shape
+            ):
                 out_var = eqn.outvars[0]
             else:
                 return None
@@ -2250,13 +2478,19 @@ class _NumPyroTranslator:
         return None
 
     def _match_logit_jaxpr(self, jaxpr: Any) -> bool:
-        """Prove wire-by-wire that `jaxpr(p)` computes JAX's exact piecewise `logit(p)`."""
+        """Prove wire-by-wire (including exact shapes) that `jaxpr(p)` computes JAX's exact piecewise `logit(p)`."""
         if len(jaxpr.invars) != 1 or len(jaxpr.outvars) != 1:
             return False
         o_var = jaxpr.invars[0]
+        o_shape = self._var_shape(o_var)
+        out_shape = self._var_shape(jaxpr.outvars[0])
+        if o_shape is None or out_shape != o_shape:
+            return False
         eqns = self._live_eqns(jaxpr)
         # Verify every single eqn in JAX's `_logit` implementation!
         if len(eqns) != 18:
+            return False
+        if any(len(eqn.outvars) != 1 or self._var_shape(eqn.outvars[0]) != o_shape for eqn in eqns):
             return False
 
         def is_where(e: Any, cond: Any, tv: Any, fv: Any) -> bool:
