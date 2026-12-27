@@ -6,6 +6,7 @@
 
 use crate::dims::DimTable;
 use crate::expr::{BinOp, Dim, Expr, Node, Plate, VarKind};
+use crate::range::Need;
 use crate::refusal::{Refusal, refuse};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -130,7 +131,7 @@ impl Facts {
                 self.check_subscripts(base.ty.dims(), subs)
             }
             Node::Map("select", args)
-                if !expr.ty.is_scalar() && !args.iter().all(|a| a.is_total(false)) =>
+                if !expr.ty.is_scalar() && !args.iter().all(|a| a.is_defined(Need::Num)) =>
             {
                 refuse(
                     "vector conditional with a branch that may be undefined",

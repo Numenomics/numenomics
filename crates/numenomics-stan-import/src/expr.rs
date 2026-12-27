@@ -6,6 +6,7 @@
 //! index through elementwise operations and matrix products down to the
 //! variables. Integer values stay 1-based here; [`crate::render`] converts.
 
+use crate::range::Need;
 use crate::range::Range;
 use crate::refusal::{Refusal, refuse};
 
@@ -185,8 +186,13 @@ pub(crate) enum VarKind {
     /// Integer data, which may be stored as a 0-based `index[D]`.
     IntData,
     Param,
-    /// Top-level binding; `true` when it depends on a parameter.
-    Binding(bool),
+    /// Top-level binding, with what its definition says.
+    Binding {
+        /// It depends on a parameter.
+        param: bool,
+        /// It is defined for all data and every draw.
+        defined: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -644,6 +650,16 @@ impl Expr {
                 return Self::resolve_index(*base, subs, ty);
             }
             Node::Comp { mut vars, body } if kept.is_none() => {
+                // Stan factorizes the other elements too, and can reject them.
+                if !matches!(idx.node, Node::Plate(_))
+                    && body.depends_on_param()
+                    && body.any(&|node| matches!(node, Node::Cholesky(_)))
+                {
+                    return refuse(
+                        "one element of an array of factors",
+                        "read the array in a loop over its full size",
+                    );
+                }
                 if axis >= vars.len() {
                     let body = Box::new(body.at(axis - vars.len(), idx)?);
                     Node::Comp { vars, body }
@@ -901,7 +917,7 @@ impl Expr {
             matches!(
                 node,
                 Node::Var {
-                    kind: VarKind::Param | VarKind::Binding(true),
+                    kind: VarKind::Param | VarKind::Binding { param: true, .. },
                     ..
                 }
             )
@@ -984,7 +1000,7 @@ impl Expr {
                 Node::Index { base, subs }
             }
             // Only a scalar `select` skips the branch it does not take.
-            Node::Map("select", ref args) if !args.iter().all(|a| a.is_total(false)) => {
+            Node::Map("select", ref args) if !args.iter().all(|a| a.is_defined(Need::Num)) => {
                 return Err(not_liftable());
             }
             // A `select` has the shape of its branches, not of its condition.

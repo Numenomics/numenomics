@@ -12,7 +12,7 @@ use crate::dists::{self, Category};
 use crate::expr::{BinOp, Dim, Expr, Node, Plate, Scalar, Shape, Tri, Ty, VarKind};
 use crate::functions::NOT_SYMMETRIC;
 use crate::order::topological;
-use crate::range::Range;
+use crate::range::{Need, Range};
 use crate::refusal::{Refusal, refuse};
 use crate::render::{BoundLocal, Facts, Renderer, lag};
 use crate::translate::{Name, Translator, assign};
@@ -84,11 +84,12 @@ impl Support {
         match self {
             Self::Real | Self::Ordered(_) => Range::ALL,
             Self::Positive => Range::POSITIVE,
-            Self::Unit | Self::Simplex(_) => Range::UNIT,
-            Self::CholeskyCorr(_) => Range::new(-1.0, 1.0, false),
-            Self::Lower(lo) => Range::new(lo.range().lo, f64::INFINITY, true),
-            Self::Upper(hi) => Range::new(f64::NEG_INFINITY, hi.range().hi, true),
-            Self::Interval(lo, hi) => Range::new(lo.range().lo, hi.range().hi, true),
+            Self::Unit => Range::UNIT,
+            Self::Simplex(_) => Range::SIMPLEX,
+            Self::CholeskyCorr(_) => Range::closed(-1.0, 1.0),
+            Self::Lower(lo) => Range::open(lo.range().lo, f64::INFINITY),
+            Self::Upper(hi) => Range::open(f64::NEG_INFINITY, hi.range().hi),
+            Self::Interval(lo, hi) => Range::open(lo.range().lo, hi.range().hi),
         }
     }
 }
@@ -250,7 +251,7 @@ impl Density {
 fn collect_names<'a>(expr: &'a Expr, out: &mut BTreeSet<&'a str>) {
     if let Node::Var {
         name,
-        kind: VarKind::Param | VarKind::Binding(_),
+        kind: VarKind::Param | VarKind::Binding { .. },
         ..
     } = &expr.node
     {
@@ -344,6 +345,7 @@ pub(crate) fn emit_num(
             dims,
             functions: program.functions.clone(),
             reads: BTreeSet::new(),
+            need: Need::EveryDraw,
         },
         block: Block::TransformedData,
         loops: Vec::new(),
@@ -432,11 +434,11 @@ impl Emitter {
         };
         let lo = bound(&decl.ty.constraint.lower).map_or(f64::NEG_INFINITY, |r| r.lo);
         let hi = bound(&decl.ty.constraint.upper).map_or(f64::INFINITY, |r| r.hi);
-        let range = Range::new(lo, hi, lo > 0.0 || hi < 0.0);
+        // Data can lie on a bound.
         match decl.ty.base {
-            StanBaseType::Simplex => range.meet(Range::UNIT),
-            StanBaseType::PositiveOrdered => range.meet(Range::POSITIVE),
-            _ => range,
+            StanBaseType::Simplex => Range::closed(0.0, 1.0),
+            StanBaseType::PositiveOrdered => Range::NONNEGATIVE,
+            _ => Range::closed(lo, hi),
         }
     }
 
@@ -455,7 +457,11 @@ impl Emitter {
             ));
         }
         for affine in [offset, multiplier].into_iter().flatten() {
-            if !self.scope.expr(affine, decl.line)?.is_total(true) {
+            if !self
+                .scope
+                .expr(affine, decl.line)?
+                .is_defined(Need::EveryDraw)
+            {
                 return refuse(
                     format!(
                         "offset or multiplier of {} that may be undefined",
@@ -467,7 +473,10 @@ impl Emitter {
             }
         }
         if let Some(multiplier) = multiplier
-            && !self.scope.expr(multiplier, decl.line)?.is_valid_scale()
+            && !self
+                .scope
+                .expr(multiplier, decl.line)?
+                .is_valid_scale(Need::EveryDraw)
         {
             return refuse(
                 format!("multiplier of {} that may be negative", decl.name),
@@ -882,10 +891,14 @@ impl Emitter {
         }
         // Without parameters the check has the same result for every draw.
         if !value.depends_on_param() && !bounds.iter().flatten().any(Expr::depends_on_param) {
-            return Ok(known.meet(self.declared_range(decl)));
+            return Ok(known.within(self.declared_range(decl)));
         }
         // NaN violates every constraint, so the range alone proves nothing.
-        let defined = value.is_total(true) && bounds.iter().flatten().all(|b| b.is_total(true));
+        let defined = value.is_defined(Need::EveryDraw)
+            && bounds
+                .iter()
+                .flatten()
+                .all(|b| b.is_defined(Need::EveryDraw));
         let upper = bounds.pop().flatten();
         let lower = bounds.pop().flatten();
         let holds = match decl.ty.base {
@@ -993,7 +1006,7 @@ impl Emitter {
     fn bind(&mut self, name: &str, value: Expr, range: Range, line: usize) {
         if self.block != Block::GeneratedQuantities
             && value.depends_on_param()
-            && !value.is_total(true)
+            && !value.is_defined(Need::EveryDraw)
         {
             // Another loop may have had a variable with this name.
             self.scope.reads.remove(name);
@@ -1003,7 +1016,7 @@ impl Emitter {
         // `.num` evaluates bindings for every draw, needed or not.
         let bound = if structural
             || self.block == Block::GeneratedQuantities
-            || !value.is_total(true)
+            || !value.is_defined(Need::EveryDraw)
         {
             value
         } else if !self.loops.is_empty() {
@@ -1057,7 +1070,10 @@ impl Emitter {
         self.facts = facts;
         let node = Node::Var {
             name: name.to_owned(),
-            kind: VarKind::Binding(value.depends_on_param()),
+            kind: VarKind::Binding {
+                param: value.depends_on_param(),
+                defined: value.is_defined(Need::Always),
+            },
             range,
         };
         let var = Expr::new(node, value.ty.clone());
@@ -1611,7 +1627,9 @@ impl Emitter {
             return refuse(format!("truncated {}", family.as_str()), CDF_FAMILIES);
         }
         let mut bounds = lower.iter().chain(upper);
-        if dists::has_nonnegative_cdf(family) && !bounds.all(Expr::is_valid_nonnegative) {
+        if dists::has_nonnegative_cdf(family)
+            && !bounds.all(|b| b.is_valid_nonnegative(Need::EveryDraw))
+        {
             return refuse(
                 format!(
                     "truncated {} with a bound that may be negative",
@@ -1818,6 +1836,10 @@ impl Emitter {
             self.warnings.push(format!(
                 "`{name}` is omitted; the density does not use it ({err})."
             ));
+        }
+        // A statement need not mention the dimension it is repeated over.
+        for frame in self.leaves.iter().flat_map(|l| &l.frames) {
+            self.facts.dims.insert(frame.plate.dim.clone());
         }
         let mut index_types = self.facts.index_of.clone();
         for (name, dim) in &self.category_dims {

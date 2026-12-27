@@ -919,6 +919,266 @@ fn a_direct_cholesky_factor_must_be_proven() {
 }
 
 #[test]
+fn a_failure_in_data_matters_if_a_parameter_picks_the_branch() {
+    // For `d < 0`, Stan rejects `x > 0` and nothing else.
+    for (td, tp) in [
+        ("", "real z = sqrt(d);"),
+        ("", "real z; z = 2 * sqrt(d);"),
+        ("", "real w = sqrt(d); real z = w + 1;"),
+        ("real z = sqrt(d);", ""),
+        ("real w = sqrt(d);", "real z = exp(w);"),
+        ("real z = 1 / d;", ""),
+        ("real z = normal_cdf(0 | 0, 1) * lgamma(d);", ""),
+    ] {
+        for (definition, construct) in [
+            (
+                "real<lower=0> s = x > 0 ? exp(z) : 1;",
+                "constraint on transformed parameter s",
+            ),
+            (
+                "real<lower=0> s = x > 0 ? 1 : exp(z);",
+                "constraint on transformed parameter s",
+            ),
+            (
+                "real<lower=0> s = square(x > 0 ? z : 1);",
+                "constraint on transformed parameter s",
+            ),
+            ("real s = x > 0 ? z : 1;", "unused variable s"),
+            (
+                "real t = x > 0 ? z : 1; real<lower=0> s = exp(t);",
+                "constraint on transformed parameter s",
+            ),
+            ("real s = fmax(x > 0 ? z : 1, 0);", "fmax"),
+            ("real s = x > 0 ? fmax(z, 0) : 1;", "fmax"),
+            ("real s = x > 0 && z > 0 ? 1 : 0;", "comparison"),
+            (
+                "real s = rows(rep_vector(x > 0 ? z : 1, 2));",
+                "rows of a value",
+            ),
+        ] {
+            assert_refused(
+                &format!(
+                    "data {{ real d; }} transformed data {{ {td} }} parameters {{ real x; }}
+                     transformed parameters {{ {tp} {definition} }} model {{ x ~ std_normal(); }}"
+                ),
+                construct,
+            );
+        }
+    }
+    // The data can be proven valid, or read outside the conditional.
+    for (data, definition) in [
+        (
+            "real<lower=1> d;",
+            "real z = sqrt(d); real<lower=0> s = x > 0 ? z : 1;",
+        ),
+        (
+            "real d;",
+            "real z = tanh(d); real<lower=-1> s = x > 0 ? z : 1;",
+        ),
+    ] {
+        let imported = import(&format!(
+            "data {{ {data} }} parameters {{ real x; }} transformed parameters {{ {definition} }}
+             model {{ x ~ std_normal(); target += -s; }}"
+        ));
+        let value = if data.contains("lower") {
+            2.0
+        } else {
+            4.0_f64.tanh()
+        };
+        let points = [1.0, -1.0, 0.5].map(|x| {
+            let s = if x > 0.0 { value } else { 1.0 };
+            (real("x", x), std_normal(x) - s)
+        });
+        assert_same_density(&imported, &DataEnv::new().with_real("d", 4.0), &points);
+    }
+}
+
+#[test]
+fn a_check_on_data_inside_a_parameter_branch_is_not_skipped() {
+    for term in [
+        "normal_cdf(1 | 0, d)",
+        "exponential_cdf(1 | d)",
+        "exponential_cdf(d | 1)",
+        "log_mix(d, 0, 1)",
+        "lgamma(d)",
+    ] {
+        assert_model_refused_with("real d;", &format!("target += x > 0 ? {term} : 0;"));
+        // For every draw alike, the check cannot tell draws apart.
+        import(&format!(
+            "data {{ real d; }} parameters {{ real x; }}
+             model {{ x ~ std_normal(); target += x * {term}; }}"
+        ));
+    }
+}
+
+#[track_caller]
+fn assert_model_refused_with(data: &str, model: &str) {
+    refused(&format!(
+        "data {{ {data} }} parameters {{ real x; }} model {{ x ~ std_normal(); {model} }}"
+    ));
+}
+
+#[test]
+fn an_index_that_can_be_out_of_bounds_is_not_dropped() {
+    let data = "int N; array[2] matrix[2, 2] A; matrix[2, 2] M; vector[2] v; array[2] int g;";
+    for index in ["x > 0 ? 1 : 3", "(x > 0) + 1", "x > 0 ? 1 : 2"] {
+        for value in [
+            format!("rows(A[{index}])"),
+            format!("cols(A[{index}])"),
+            format!("size(M[{index}])"),
+            format!("num_elements(A[{index}])"),
+            format!("rows(M[, {index}])"),
+            format!("v[{index}]"),
+            format!("rep_vector(x, 2)[{index}]"),
+            format!("(v + x)[{index}]"),
+        ] {
+            for model in [
+                format!("target += {value} * x;"),
+                format!("real s = {value};"),
+            ] {
+                assert_refused(
+                    &format!(
+                        "data {{ {data} }} parameters {{ real x; }}
+                         model {{ x ~ std_normal(); {model} }}"
+                    ),
+                    "index that depends on parameters",
+                );
+            }
+        }
+        assert_refused(
+            &format!(
+                "data {{ {data} }} parameters {{ real x; }}
+                 transformed parameters {{ real<lower=0> s = exp(v[{index}]); }} model {{ x ~ std_normal(); }}"
+            ),
+            "index that depends on parameters",
+        );
+    }
+    // A fixed index is evaluated for some draws only.
+    for value in [
+        "v[N]",
+        "v[3]",
+        "v[g[1]]",
+        "rows(A[3])",
+        "rep_vector(1, 2)[3]",
+        "rows(A[g[1]])",
+    ] {
+        for definition in [
+            format!("real<lower=0> s = x > 0 ? exp({value}) : 1;"),
+            format!("real s = x > 0 ? {value} : 1;"),
+        ] {
+            refused(&format!(
+                "data {{ {data} }} parameters {{ real x; }} transformed parameters {{ {definition} }}
+                 model {{ x ~ std_normal(); }}"
+            ));
+        }
+    }
+    // Loop variables over the size of the container are in bounds.
+    import(&format!(
+        "data {{ {data} }} parameters {{ real x; }}
+         transformed parameters {{ vector<lower=0>[2] s; for (i in 1:2) s[i] = x > 0 ? exp(v[i]) : 1; }}
+         model {{ x ~ std_normal(); target += -s[1]; }}"
+    ));
+}
+
+#[test]
+fn one_factor_of_an_array_does_not_stand_for_the_others() {
+    refused(
+        "data { vector[2] y; } parameters { real<lower=0> x; }
+         model { x ~ exponential(1); array[2] matrix[2, 2] A;
+           for (j in 1:2) A[j] = cholesky_decompose(diag_matrix(rep_vector(x - j, 2)));
+           y ~ multi_normal_cholesky(rep_vector(0, 2), A[1]); }",
+    );
+}
+
+#[test]
+fn partial_functions_need_arguments_with_finite_results() {
+    // (function of `ARG`, arguments that can leave its domain, arguments that cannot)
+    type Row = (
+        &'static str,
+        &'static [&'static str],
+        &'static [&'static str],
+    );
+    let rows: [Row; 13] = [
+        (
+            "logit(ARG)",
+            &["x", "fmin(s, 1)", "fmax(x, 0)", "step", "1 - fmin(s, 1)"],
+            &["p", "1 - p", "inv_logit(x)"],
+        ),
+        (
+            "log1m(ARG)",
+            &["x", "s", "fmin(x, 1)", "step"],
+            &["p", "-s", "fmin(x, 0.5)", "p * p"],
+        ),
+        (
+            "log1p(ARG)",
+            &["x", "-s", "fmax(x, -1)"],
+            &["s", "-p", "square(x)"],
+        ),
+        (
+            "log1m_exp(ARG)",
+            &["x", "s", "fmin(x, 0)"],
+            &["-s", "log(p)"],
+        ),
+        (
+            "log_diff_exp(ARG, 0)",
+            &["x", "fmax(x, 0)", "-s"],
+            &["s", "exp(x)", "1 + p"],
+        ),
+        ("asin(ARG)", &["x", "s", "fmin(s, 1)"], &["p", "p * p"]),
+        (
+            "log(ARG)",
+            &["x", "fmax(x, 0)", "square(x)", "step", "1 - fmin(s, 1)"],
+            &["s", "p", "1 - p", "exp(x)"],
+        ),
+        (
+            "sqrt(ARG)",
+            &["x", "s - 1", "-s"],
+            &["s", "square(x)", "fmax(x, 0)", "step"],
+        ),
+        (
+            "inv(ARG)",
+            &["x", "fmax(x, 0)", "step", "s - p"],
+            &["s", "-s", "exp(x)", "1 + square(x)"],
+        ),
+        (
+            "(1 / ARG)",
+            &["x", "fmax(x, 0)", "step"],
+            &["s", "(-s)", "(p + s)"],
+        ),
+        ("inv_sqrt(ARG)", &["x", "fmax(x, 0)"], &["s", "1 + step"]),
+        ("pow(ARG, x)", &["x", "fmax(x, 0)", "-s"], &["s", "p"]),
+        ("pow(ARG, -1)", &["x", "step"], &["s", "1 + step"]),
+    ];
+    let model = |value: &str| {
+        format!(
+            "parameters {{ real x; real<lower=0> s; real<lower=0, upper=1> p; }}
+             transformed parameters {{ real step = x > 0 ? 1 : 0;
+               real<lower=-1, upper=1> t = sin({value}); }}
+             model {{ x ~ std_normal(); s ~ exponential(1); p ~ beta(2, 2); }}"
+        )
+    };
+    for (function, partial, total) in rows {
+        for argument in partial {
+            assert_refused(
+                &model(&function.replace("ARG", argument)),
+                "constraint on transformed parameter t",
+            );
+        }
+        for argument in total {
+            import(&model(&function.replace("ARG", argument)));
+        }
+    }
+    // `acos` and `atanh` have no `.num` form.
+    for function in ["acos(p)", "atanh(p)"] {
+        assert_refused(&model(function), "function a");
+    }
+    // A simplex with one entry is exactly 1.
+    refused(
+        "parameters { simplex[1] q; } transformed parameters { real<lower=-1> t = sin(logit(q[1])); } model { }",
+    );
+}
+
+#[test]
 fn an_operand_that_stan_may_ignore_must_be_defined() {
     // `fmax(NaN, 1)` is 1 and `NaN > 0` is false in Stan.
     for (term, construct) in [
@@ -951,6 +1211,16 @@ fn a_conditional_loop_does_not_evaluate_the_other_branch() {
         .with_reals("z", vec![-1.0, 3.0]);
     let points = [0.0, 1.0, -2.0].map(|x| (real("x", x), std_normal(x) + 3.0_f64.ln() * x));
     assert_same_density(&imported, &data, &points);
+}
+
+#[test]
+fn a_repeated_term_declares_the_dimension_it_repeats_over() {
+    for model in ["target += rep_vector(x, 3);", "for (i in 1:3) target += x;"] {
+        let imported = import(&format!(
+            "parameters {{ real x; }} model {{ x ~ std_normal(); {model} }}"
+        ));
+        assert_density_of_x(&imported, &[0.0, 1.0, -2.0], |x| std_normal(x) + 3.0 * x);
+    }
 }
 
 #[test]

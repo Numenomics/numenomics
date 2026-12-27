@@ -7,6 +7,7 @@ use crate::ast::{
 use crate::dims::DimTable;
 use crate::expr::{BinOp, Dim, Expr, Node, Scalar, Shape, Tri, Ty};
 use crate::functions::{self, SKIPS_NAN};
+use crate::range::Need;
 use crate::refusal::{Refusal, refuse};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -35,6 +36,8 @@ pub(crate) struct Translator {
     pub(crate) functions: BTreeSet<String>,
     /// Names whose value was used.
     pub(crate) reads: BTreeSet<String>,
+    /// What the expression being translated has to satisfy.
+    pub(crate) need: Need,
 }
 
 impl Translator {
@@ -50,6 +53,42 @@ impl Translator {
                 .map_err(|r| r.at(line));
         }
         Ok(cond.into_bool())
+    }
+
+    /// Translates what Stan evaluates only for some values of `cond`.
+    fn guarded_by<T>(
+        &mut self,
+        cond: &Expr,
+        translate: impl FnOnce(&mut Self) -> Res<T>,
+    ) -> Res<T> {
+        let outer = self.need;
+        if cond.depends_on_param() {
+            self.need = Need::Always;
+        }
+        let result = translate(self);
+        self.need = outer;
+        result
+    }
+
+    /// Stan rejects an index out of bounds. `.num` does too, unless reading the
+    /// element removes the index: `rep_vector(x, 3)[i]` is `x`.
+    fn check_bounds(&self, base: &Expr, idx: &Expr) -> Result<(), Refusal> {
+        if idx.depends_on_param() {
+            return refuse(
+                "index that depends on parameters",
+                "`.num` has no such index; write `cond ? x[1] : x[2]`",
+            );
+        }
+        if self.need == Need::Always
+            && !matches!(idx.node, Node::Plate(_))
+            && base.any(&|node| matches!(node, Node::Fill(..) | Node::Comp { .. }))
+        {
+            return refuse(
+                "index of a computed container in a conditional",
+                "Stan can reject the index for some draws only; use a loop variable, or read the element before the conditional",
+            );
+        }
+        Ok(())
     }
 
     fn value(&mut self, expr: &StanExpr, line: usize) -> Res<Expr> {
@@ -68,12 +107,13 @@ impl Translator {
                 lhs,
                 rhs,
             } => {
-                let (lhs, rhs) = (self.condition(lhs, line)?, self.condition(rhs, line)?);
-                binary(*op, lhs, rhs).map_err(at)
+                let lhs = self.condition(lhs, line)?;
+                let rhs = self.guarded_by(&lhs, |scope| scope.condition(rhs, line))?;
+                binary(*op, lhs, rhs, self.need).map_err(at)
             }
             StanExpr::Binary { op, lhs, rhs } => {
                 let (lhs, rhs) = (self.expr(lhs, line)?, self.expr(rhs, line)?);
-                binary(*op, lhs, rhs).map_err(at)
+                binary(*op, lhs, rhs, self.need).map_err(at)
             }
             StanExpr::Transpose(inner) => self.expr(inner, line)?.transpose().map_err(at),
             StanExpr::Ternary {
@@ -82,7 +122,10 @@ impl Translator {
                 otherwise,
             } => {
                 let cond = self.condition(cond, line)?;
-                let args = vec![cond, self.expr(then, line)?, self.expr(otherwise, line)?];
+                let (then, otherwise) = self.guarded_by(&cond, |scope| {
+                    Ok((scope.expr(then, line)?, scope.expr(otherwise, line)?))
+                })?;
+                let args = vec![cond, then, otherwise];
                 Expr::map("select", args).map_err(at)
             }
             StanExpr::Index { base, indices } => {
@@ -100,6 +143,7 @@ impl Translator {
                         }
                         StanIndex::At(idx) => {
                             let idx = self.expr(idx, line)?;
+                            self.check_bounds(&out, &idx).map_err(at)?;
                             let keeps_axis = !idx.ty.is_scalar();
                             out = out.at(axis, idx).map_err(at)?;
                             axis += usize::from(keeps_axis);
@@ -120,7 +164,7 @@ impl Translator {
                 };
                 let value = self.expr(value, line)?;
                 let args = self.exprs(args, line)?;
-                functions::cdf(dist, value, args).map_err(at)
+                functions::cdf(dist, value, args, self.need).map_err(at)
             }
         }
     }
@@ -195,7 +239,7 @@ impl Translator {
             ("rows" | "cols" | "size" | "num_elements", [x]) => {
                 let value = self.expr(x, line)?;
                 // The size alone would lose a rejection inside the argument.
-                if !value.is_total(true) {
+                if !value.is_defined(self.need) {
                     return refuse(
                         format!("{name} of a value that may be undefined"),
                         "Stan evaluates the argument and can reject the draw; use the size variable instead",
@@ -212,7 +256,7 @@ impl Translator {
             }
             _ => {
                 let args = self.exprs(args, line)?;
-                functions::call(name, args).map_err(at)
+                functions::call(name, args, self.need).map_err(at)
             }
         }
     }
@@ -292,7 +336,7 @@ fn type_of(ty: &StanType, array: Vec<Dim>, sizes: &[Dim]) -> Option<Ty> {
     Some(out)
 }
 
-fn binary(op: StanBinOp, lhs: Expr, rhs: Expr) -> Result<Expr, Refusal> {
+fn binary(op: StanBinOp, lhs: Expr, rhs: Expr, need: Need) -> Result<Expr, Refusal> {
     let op = match op {
         StanBinOp::Mul => return Expr::mul(lhs, rhs),
         StanBinOp::Div => return Expr::div(lhs, rhs),
@@ -322,7 +366,7 @@ fn binary(op: StanBinOp, lhs: Expr, rhs: Expr) -> Result<Expr, Refusal> {
     if op.is_comparison() && !(lhs.ty.is_scalar() && rhs.ty.is_scalar()) {
         return refuse("comparison of containers", "Stan compares scalars only");
     }
-    if op.is_comparison() && !(lhs.is_total(true) && rhs.is_total(true)) {
+    if op.is_comparison() && !(lhs.is_defined(need) && rhs.is_defined(need)) {
         return refuse("comparison with a value that may be undefined", SKIPS_NAN);
     }
     Expr::bin(op, lhs, rhs)

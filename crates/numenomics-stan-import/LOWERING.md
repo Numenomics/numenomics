@@ -16,7 +16,17 @@ things:
 - It refuses the construct.
 
 A check that involves no parameters needs no proof. It gives the same answer for
-every draw, so if it fails, Stan has no posterior to preserve.
+every draw, so if it fails, Stan has no posterior to preserve. This holds only
+where Stan evaluates the check for every draw. In a branch that a parameter picks
+(`x > 0 ? sqrt(d) : 1`), a failure in data rejects some draws only, so there data
+needs the same proof as parameters. A named value carries this with it:
+`z = sqrt(d)` counts as possibly undefined wherever such a branch reads `z`.
+
+"Defined" means a finite value. `log(x)`, `1 / x` and `x^-1` need `x` away from 0,
+`logit(p)` needs `0 < p < 1`, `log1m(p)` needs `p < 1`, and `log_diff_exp(a, b)`
+needs `a > b`. An end of a range that is reached only with probability zero counts
+as excluded. The proofs ignore overflow and rounding, and assume that sizes are at
+least one.
 
 Pipeline: `lexer → parser → translate (typed expressions) → emit (statements,
 ordering, printing)`.
@@ -65,6 +75,8 @@ Stan is 1-based and `.num` is 0-based.
 - An integer data array used as an index has type `index[D]`, where `D` is the
   dimension it indexes. The caller subtracts 1 when binding (warning).
 - The same array, or a loop variable, used as a *number* is emitted as `g + 1`.
+- An index that depends on parameters (`A[x > 0 ? 1 : 3]`) is `Unsupported`, also
+  inside `rows(...)`: Stan rejects the draws for which it is out of bounds.
 - `x[, j]` is supported if `.num` can select that axis. Ranges are `Unsupported`.
 
 ## 4. Vectorized statements

@@ -1,16 +1,17 @@
 //! Stan math functions with an exact `.num` form.
 
 use crate::expr::{BinOp, Dim, Expr, Node, Scalar, Shape, Tri, Ty};
+use crate::range::Need;
 use crate::refusal::{Refusal, refuse};
 
 type Res<T> = Result<T, Refusal>;
 
 /// Lowers a call whose arguments are all values (no sizes).
 #[allow(clippy::too_many_lines)]
-pub(crate) fn call(name: &str, args: Vec<Expr>) -> Res<Expr> {
+pub(crate) fn call(name: &str, args: Vec<Expr>, need: Need) -> Res<Expr> {
     if let Some(op) = pointwise(name) {
         let [x] = take(name, args)?;
-        if op == "lgamma" && !x.is_valid_nonnegative() {
+        if op == "lgamma" && !x.is_valid_nonnegative(need) {
             return refuse(
                 "lgamma of a possibly negative value",
                 "`.num` defines `lgamma` for positive arguments only; give the parameter a `<lower=0>` bound",
@@ -19,7 +20,7 @@ pub(crate) fn call(name: &str, args: Vec<Expr>) -> Res<Expr> {
         return Ok(Expr::map1(op, x));
     }
     if let Some(kernel) = covariance_function(name) {
-        return covariance(name, kernel, args);
+        return covariance(name, kernel, args, need);
     }
     match name {
         "log1m" => {
@@ -67,7 +68,7 @@ pub(crate) fn call(name: &str, args: Vec<Expr>) -> Res<Expr> {
         }
         "fmin" | "fmax" => {
             let [a, b] = take(name, args)?;
-            if !(a.is_total(true) && b.is_total(true)) {
+            if !(a.is_defined(need) && b.is_defined(need)) {
                 return refuse(name, SKIPS_NAN);
             }
             let op = if name == "fmin" { BinOp::Lt } else { BinOp::Gt };
@@ -80,7 +81,7 @@ pub(crate) fn call(name: &str, args: Vec<Expr>) -> Res<Expr> {
         }
         "log_mix" => {
             let [p, a, b] = take(name, args)?;
-            if p.depends_on_param() && !p.range().is_probability() {
+            if (p.depends_on_param() || need == Need::Always) && !p.range().is_probability() {
                 return refuse(
                     "log_mix with an unbounded weight",
                     "Stan rejects a weight outside [0, 1]; declare it with `<lower=0, upper=1>`",
@@ -99,7 +100,7 @@ pub(crate) fn call(name: &str, args: Vec<Expr>) -> Res<Expr> {
             if x.ty.is_scalar() {
                 return Ok(x);
             }
-            if matches!(name, "max" | "min") && !x.is_total(true) {
+            if matches!(name, "max" | "min") && !x.is_defined(need) {
                 return refuse(name, SKIPS_NAN);
             }
             let op = REDUCTIONS.iter().find(|op| **op == name);
@@ -248,7 +249,12 @@ fn covariance_function(name: &str) -> Option<(&'static str, usize)> {
     })
 }
 
-fn covariance(name: &str, (kernel, params): (&'static str, usize), args: Vec<Expr>) -> Res<Expr> {
+fn covariance(
+    name: &str,
+    (kernel, params): (&'static str, usize),
+    args: Vec<Expr>,
+    need: Need,
+) -> Res<Expr> {
     if args.len() != params + 1 {
         return refuse(
             format!("cross-covariance {name}"),
@@ -265,7 +271,7 @@ fn covariance(name: &str, (kernel, params): (&'static str, usize), args: Vec<Exp
             "expected an array of inputs and scalar hyperparameters",
         );
     }
-    if !args[1..].iter().all(Expr::is_valid_scale) {
+    if !args[1..].iter().all(|a| a.is_valid_scale(need)) {
         return refuse(
             format!("{name} with a possibly negative hyperparameter"),
             "Stan rejects hyperparameters that are not positive; declare them with `<lower=0>`",
@@ -279,16 +285,18 @@ fn covariance(name: &str, (kernel, params): (&'static str, usize), args: Vec<Exp
 }
 
 /// Scalar CDF values `d_cdf(x | args)` on their support.
-pub(crate) fn cdf(dist: &str, x: Expr, args: Vec<Expr>) -> Res<Expr> {
+pub(crate) fn cdf(dist: &str, mut x: Expr, args: Vec<Expr>, need: Need) -> Res<Expr> {
+    // Stan promotes integer arguments to real.
+    x.ty.scalar = Scalar::Real;
     let name = format!("{dist}_cdf");
     if !x.ty.is_scalar() || args.iter().any(|a| !a.ty.is_scalar()) {
         return refuse(name, "only the scalar form is supported");
     }
     // Stan rejects the draw; the formulas below would not.
     let invalid = match dist {
-        "normal" => args.get(1).is_some_and(|sigma| !sigma.is_valid_scale()),
+        "normal" => args.get(1).is_some_and(|sigma| !sigma.is_valid_scale(need)),
         "exponential" | "rayleigh" => {
-            !x.is_valid_nonnegative() || args.first().is_some_and(|a| !a.is_valid_scale())
+            !x.is_valid_nonnegative(need) || args.first().is_some_and(|a| !a.is_valid_scale(need))
         }
         _ => false,
     };
