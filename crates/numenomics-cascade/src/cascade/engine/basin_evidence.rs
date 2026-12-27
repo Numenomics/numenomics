@@ -951,6 +951,9 @@ fn same_level_two_sample(a: &[f64], b: &[f64]) -> bool {
         wins += lo as f64 + 0.5 * (hi - lo) as f64;
     }
     let p_hat = wins / (sa.len() as f64 * sb.len() as f64);
+    if !(p_hat > 0.0 && p_hat < 1.0) {
+        return false;
+    }
     let eps = (p_hat - 0.5).abs();
     let na = effective_draws(a);
     let nb = effective_draws(b);
@@ -1655,13 +1658,22 @@ mod tests {
         assert!(!same_level_two_sample(&level(0.0), &level(9.0)));
         assert!(!same_level_two_sample(&[], &level(0.0)));
 
-        // Low-ESS correlated neck excursion (ess ~ 1-2) vs higher-ESS body chain:
-        // harmonic n_eff <= min(ess_a, ess_b) avoids falsely splitting a connected funnel basin.
+        // Completely disjoint levels (e.g. a low-ESS chain stuck on a 40-nat trap/shoulder)
+        // must always be rejected even when `n_eff` is small.
         let body: Vec<f64> = (0..55).map(|_| 20.0 + r.normal_f64()).collect();
-        let neck: Vec<f64> = (0..24).map(|k| 45.0 + 0.05 * k as f64).collect();
+        let disjoint_trap: Vec<f64> = (0..24).map(|k| -20.0 + 0.05 * k as f64).collect();
+        assert!(
+            !same_level_two_sample(&body, &disjoint_trap),
+            "completely disjoint low-ESS trap must not merge into main basin"
+        );
+        assert!(!same_level_two_sample(&disjoint_trap, &body));
+
+        // Overlapping low-ESS correlated neck excursion (ess ~ 1-2) vs higher-ESS body chain:
+        // harmonic n_eff <= min(ess_a, ess_b) avoids falsely splitting a connected funnel basin.
+        let neck: Vec<f64> = (0..24).map(|k| 19.5 + 0.8 * k as f64).collect();
         assert!(
             same_level_two_sample(&body, &neck),
-            "low-ESS funnel neck excursion must not be falsely split from higher-ESS body"
+            "overlapping low-ESS funnel neck excursion must not be falsely split from body"
         );
         assert!(same_level_two_sample(&neck, &body));
     }
