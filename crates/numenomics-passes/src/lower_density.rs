@@ -2196,6 +2196,30 @@ impl<'a> LowerCtx<'a> {
                 ));
             }
         }
+        // When `sigma` is provably strictly positive on all finite unconstrained inputs,
+        // elide the two per-element `CondBranch`es (`sd > 0` and `sd < inf`).
+        //
+        // Edge-case parity with `RefInterpreter`:
+        // `ProgramBuilder` algebraically folds `ln(exp(u)) -> u`, so `raw` alone can evaluate
+        // to `-inf` on underflow (`sd = exp(-1000) == 0.0`, `x != mu`) or remain finite/`-inf`
+        // on overflow (`sd = exp(1000) == +inf`), which `log_mix(-inf, finite)` would swallow
+        // into a finite value even though `RefInterpreter` rejects `sd <= 0` (`OutsideSupport`)
+        // and non-finite `sd` (`Fault(Infinity/NaN)`).
+        //
+        // Adding the branchless domain witness `w = (0.0 * sd + 0.0 / sd)^2` handles ALL three
+        // edge cases with zero branches and zero runtime overhead on finite scales:
+        // - Every finite `sd > 0` (including subnormals down to `5e-324` and up to `f64::MAX`):
+        //   `0.0 * sd == 0.0`, `0.0 / sd == 0.0`, `w == 0.0`, and `dw/dsd == 0.0` (exact!).
+        //   For constant `sd`, `w` constant-folds away completely; for shared dynamic `sd`,
+        //   `ProgramBuilder` CSEs `w` to 4 scalar ops computed once per evaluation; `.square()`
+        //   prevents `ProgramBuilder::linearize` from dropping the witness at top-level.
+        // - Underflow (`sd == 0.0`): `0.0 / 0.0 == NaN` -> `w == NaN` (both `x == mu` and `x != mu`).
+        // - Overflow (`sd == +inf`): `0.0 * (+inf) == NaN` -> `w == NaN`.
+        // - `sd == NaN`: `w == NaN`.
+        // In all non-positive / non-finite cases `NaN` propagates out of `+`, `log_mix`, and
+        // `log_sum_exp`, causing `CompiledDensity` (`finite_or_rejected`) to return
+        // `Outcome::OutsideSupport` with zeroed gradient in both `eval_value` and `eval_value_grad`.
+        let sd_provably_positive = crate::logquad::is_provably_positive_expr(self.density, args[2]);
         let mut terms = Vec::with_capacity(n);
         for i in 0..n {
             let x = if x_t.data.len() == 1 {
@@ -2215,23 +2239,38 @@ impl<'a> LowerCtx<'a> {
             };
             let z = (x.clone() - mu.clone()) / sd.clone();
             let raw = Expr::c(-HALF_LN_2PI) - sd.clone().ln() - Expr::c(0.5) * z.square();
-            let pos = self.cond_or(
-                BranchCmp::Gt,
-                sd.clone(),
-                Expr::c(0.0),
-                raw,
-                Expr::c(f64::NEG_INFINITY),
-            )?;
-            let guarded = self.cond_or(
-                BranchCmp::Lt,
-                sd.clone(),
-                Expr::c(f64::INFINITY),
-                pos,
-                Expr::c(f64::NEG_INFINITY),
-            )?;
-            terms.push(guarded);
+            if sd_provably_positive {
+                if sd_t.data.len() == 1 {
+                    terms.push(raw);
+                } else {
+                    let witness = (Expr::c(0.0) * sd.clone() + Expr::c(0.0) / sd.clone()).square();
+                    terms.push(raw + witness);
+                }
+            } else {
+                let pos = self.cond_or(
+                    BranchCmp::Gt,
+                    sd.clone(),
+                    Expr::c(0.0),
+                    raw,
+                    Expr::c(f64::NEG_INFINITY),
+                )?;
+                let guarded = self.cond_or(
+                    BranchCmp::Lt,
+                    sd.clone(),
+                    Expr::c(f64::INFINITY),
+                    pos,
+                    Expr::c(f64::NEG_INFINITY),
+                )?;
+                terms.push(guarded);
+            }
         }
-        Ok(SymTensor::scalar(self.builder.bind(&sum_exprs(terms))?))
+        let mut total = sum_exprs(terms);
+        if sd_provably_positive && sd_t.data.len() == 1 {
+            let sd = &sd_t.data[0];
+            let witness = (Expr::c(0.0) * sd.clone() + Expr::c(0.0) / sd.clone()).square();
+            total = total + witness;
+        }
+        Ok(SymTensor::scalar(self.builder.bind(&total)?))
     }
 
     fn guard_symmetric_covariance(
@@ -2836,7 +2875,8 @@ impl<'a> LowerCtx<'a> {
                         .iter()
                         .product::<usize>()
                         .max(usize::from(shape.is_empty()));
-                    let fast_normal = crate::logquad::is_positive_expr(self.density, arg_exprs[1]);
+                    let fast_normal =
+                        crate::logquad::is_provably_positive_expr(self.density, arg_exprs[1]);
                     for flat in 0..total {
                         let x = index_broadcast(&all[0], &dims, &shape, flat)?;
                         let mu = index_broadcast(&all[1], &dims, &shape, flat)?;

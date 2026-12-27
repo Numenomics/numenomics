@@ -1,0 +1,562 @@
+//! Parity and adversarial edge-case tests for strengthened `is_positive_expr`
+//! and `lower_normal_lpdf_call` guard elision.
+//!
+//! Covers:
+//! 1. Exact value + analytic/FD gradient parity between `CompiledDensity` and
+//!    `RefInterpreter` on `low_dim_gauss_mix`, `stochastic_volatility`, and `garch11`
+//!    shapes, plus `Deterministic` positive scales (`exp`, `softplus`, `log1p_exp`).
+//! 2. Adversarial underflow (`sd = exp(-1000.0) == 0.0`), overflow (`sd = exp(1000.0) == +inf`),
+//!    zero-residual underflow (`y == mu`, `sd == 0.0`), and `NaN` both at top-level
+//!    `potential += normal_lpdf(...)` and inside `log_mix(theta, normal_lpdf(...), normal_lpdf(...))`.
+//! 3. Non-positive scale counterexamples (`sd ~ flat()`) remain guarded and rejected.
+
+use numenomics_model::{Model, Outcome, Posterior};
+use numenomics_passes::{
+    BoundData, CompileOptions, ReducedPosterior, ReducedScratch, compile_plan,
+};
+use numenomics_ref::{DataEnv, ParamEnv, RefInterpreter};
+use numenomics_syntax::{ModuleRegistry, compile_source};
+use std::collections::BTreeMap;
+
+fn fd_grad(post: &ReducedPosterior, q: &[f64], h: f64) -> Vec<f64> {
+    let mut ev = post.evaluator();
+    let mut dummy = vec![0.0; q.len()];
+    let mut out = vec![0.0; q.len()];
+    let mut qp = q.to_vec();
+    for i in 0..q.len() {
+        qp[i] = q[i] + h;
+        let Outcome::Finite(plus) = ev.value_grad(&qp, &mut dummy) else {
+            panic!("plus eval failed at coord {i}");
+        };
+        qp[i] = q[i] - h;
+        let Outcome::Finite(minus) = ev.value_grad(&qp, &mut dummy) else {
+            panic!("minus eval failed at coord {i}");
+        };
+        qp[i] = q[i];
+        out[i] = (plus - minus) / (2.0 * h);
+    }
+    out
+}
+
+fn ref_unconstrained_lp(
+    model: &Model,
+    post: &ReducedPosterior,
+    data: &DataEnv,
+    q: &[f64],
+) -> Outcome {
+    let Ok((_, jac)) = post.forward_transform(q) else {
+        return Outcome::OutsideSupport;
+    };
+    let Ok(draw) = post.reconstruct(q, 0) else {
+        return Outcome::OutsideSupport;
+    };
+    let param_env = ParamEnv {
+        reals: draw.values,
+        discrete: BTreeMap::new(),
+    };
+    let interp = RefInterpreter::new(model);
+    match interp.eval_log_density(data, &param_env) {
+        Outcome::Finite(lp) => Outcome::Finite(lp + jac),
+        other => other,
+    }
+}
+
+fn assert_parity_and_fd(
+    src: &str,
+    model_name: &str,
+    bound: &BoundData,
+    data_env: &DataEnv,
+    points: &[Vec<f64>],
+) {
+    let reg = ModuleRegistry::new();
+    let model = compile_source(src, &reg, Some(model_name)).expect("compile");
+    let plan = compile_plan(&model, CompileOptions::default()).expect("plan");
+    let post = ReducedPosterior::bind(plan, bound).expect("bind");
+    let mut ev = post.evaluator();
+    let mut scratch = ReducedScratch::default();
+
+    for q in points {
+        let mut grad = vec![0.0; q.len()];
+        let Outcome::Finite(val_only) = post.eval_value(q, &mut scratch) else {
+            panic!("expected finite compiled value for {model_name} at q={q:?}");
+        };
+        let Outcome::Finite(compiled_lp) = ev.value_grad(q, &mut grad) else {
+            panic!("expected finite compiled value_grad for {model_name} at q={q:?}");
+        };
+        assert!(
+            (val_only - compiled_lp).abs() < 1e-12,
+            "{model_name}: value ({val_only}) != value_grad ({compiled_lp})"
+        );
+        let Outcome::Finite(ref_lp) = ref_unconstrained_lp(&model, &post, data_env, q) else {
+            panic!("expected finite ref logp for {model_name} at q={q:?}");
+        };
+        assert!(
+            (compiled_lp - ref_lp).abs() < 1e-10 * (1.0 + ref_lp.abs()),
+            "{model_name} at {q:?}: compiled={compiled_lp:.12} ref={ref_lp:.12}"
+        );
+        let fd = fd_grad(&post, q, 1e-6);
+        for (i, (&ga, &gf)) in grad.iter().zip(&fd).enumerate() {
+            assert!(
+                (ga - gf).abs() < 1e-5 * (1.0 + gf.abs()),
+                "{model_name} at {q:?} coord {i}: analytic={ga:.10}, fd={gf:.10}"
+            );
+        }
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn positive_scale_shapes_value_and_grad_parity() {
+    // 1. `low_dim_gauss_mix`: `log_mix` + `normal_lpdf` with positive vector `sigma`.
+    let mix_src = r"
+model low_dim_gauss_mix[N, seq K = 2](y: real[N]) {
+    mu: ordered[K] ~ normal(0, 2)
+    sigma: positive[K] ~ half_normal(2)
+    theta: unit ~ beta(5, 5)
+    plate n in N {
+        potential(theta, mu, sigma) += log_mix(
+            theta,
+            normal_lpdf(y[n], mu[0], sigma[0]),
+            normal_lpdf(y[n], mu[1], sigma[1])
+        )
+    }
+}
+";
+    let y_mix = vec![-2.1, -1.7, 0.2, 1.9, 2.3, -0.5];
+    assert_parity_and_fd(
+        mix_src,
+        "low_dim_gauss_mix",
+        &BoundData::new()
+            .with_dim("N", y_mix.len())
+            .with_reals("y", y_mix.clone()),
+        &DataEnv::new()
+            .with_dim("N", y_mix.len())
+            .with_reals("y", y_mix),
+        &[
+            vec![0.1, 0.4, -0.3, 0.2, 0.0],
+            vec![-0.8, 1.1, 0.5, -0.7, -0.6],
+        ],
+    );
+
+    // 2. `stochastic_volatility`: `observe y[t] ~ normal(0, exp(0.5 * h[t]))`.
+    let sv_src = r"
+model stochastic_volatility[seq T](y: real[T]) {
+    mu ~ normal(0, 2)
+    phi_unit: unit ~ beta(18, 2)
+    sigma: positive ~ exponential(2)
+    h_std: real[T] ~ normal(0, 1)
+    phi = 2 * phi_unit - 1
+    h0 = mu + h_std[0] * sigma / sqrt(4 * phi_unit * (1 - phi_unit))
+    h = scan_all t in T init h0 with |prev| {
+        select(t == 0, h0, mu + phi * (prev - mu) + h_std[t] * sigma)
+    }
+    plate t in T {
+        observe y[t] ~ normal(0, exp(0.5 * h[t]))
+    }
+}
+";
+    let y_sv = vec![0.4, -1.2, 0.8, -0.3, 1.5, -0.7];
+    assert_parity_and_fd(
+        sv_src,
+        "stochastic_volatility",
+        &BoundData::new()
+            .with_dim("T", y_sv.len())
+            .with_reals("y", y_sv.clone()),
+        &DataEnv::new()
+            .with_dim("T", y_sv.len())
+            .with_reals("y", y_sv),
+        &[vec![-0.2, 1.5, -0.5, 0.1, -0.3, 0.2, -0.1, 0.4, -0.2]],
+    );
+
+    // 3. `garch11`: `Scan` + `Select` + `Sqrt(alpha0 + alpha1*(y[t-1]-mu)^2 + beta1*prev^2)`.
+    let garch_src = r"
+model garch11[seq T](y: real[T], sigma1: positive) {
+    mu ~ flat()
+    alpha0: positive ~ flat()
+    alpha1: unit ~ flat()
+    beta1: interval(0, 1 - alpha1) ~ flat()
+    sigma = scan_all t in T init sigma1 with |prev_s| {
+        select(
+            t == 0,
+            sigma1,
+            sqrt(alpha0 + alpha1 * (y[t - 1] - mu) ^ 2 + beta1 * prev_s ^ 2)
+        )
+    }
+    plate t in T {
+        observe y[t] ~ normal(mu, sigma[t])
+    }
+}
+";
+    let y_garch = vec![5.0, 5.4, 4.1, 6.2, 4.8, 5.1];
+    assert_parity_and_fd(
+        garch_src,
+        "garch11",
+        &BoundData::new()
+            .with_dim("T", y_garch.len())
+            .with_reals("y", y_garch.clone())
+            .with_reals("sigma1", vec![1.2]),
+        &DataEnv::new()
+            .with_dim("T", y_garch.len())
+            .with_reals("y", y_garch)
+            .with_reals("sigma1", vec![1.2]),
+        &[vec![4.9, 0.1, -0.4, 0.2], vec![5.2, -0.5, 0.3, -0.7]],
+    );
+
+    // 4. `Deterministic` positive scales (`exp`, `softplus`, `log1p_exp`) in `normal_lpdf`.
+    let det_src = r"
+model det_pos_lpdf[N](y: real[N]) {
+    a ~ normal(0, 1)
+    b ~ normal(0, 1)
+    c ~ normal(0, 1)
+    s1 = exp(a)
+    s2 = softplus(b)
+    s3 = log1p_exp(c)
+    potential(a, b, c) += normal_lpdf(y, 0.0, s1)
+        + normal_lpdf(y, 0.0, s2)
+        + normal_lpdf(y, 0.0, s3)
+}
+";
+    let y_det = vec![-0.5, 0.0, 0.7, 1.2];
+    assert_parity_and_fd(
+        det_src,
+        "det_pos_lpdf",
+        &BoundData::new()
+            .with_dim("N", y_det.len())
+            .with_reals("y", y_det.clone()),
+        &DataEnv::new()
+            .with_dim("N", y_det.len())
+            .with_reals("y", y_det),
+        &[vec![0.2, -0.3, 0.5], vec![-1.1, 0.8, -0.7]],
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn normal_lpdf_underflow_overflow_and_log_mix_edge_parity() {
+    let reg = ModuleRegistry::new();
+
+    // (A) Top-level `normal_lpdf(y, mu, exp(log_sd))`:
+    //   - `log_sd = -1000.0` (underflow to `0.0`), both `y != mu` and `y == mu`:
+    //     BOTH CompiledDensity (`value` and `value_grad`) and RefInterpreter return `OutsideSupport`.
+    //   - `log_sd = +1000.0` (overflow to `+inf`), both `y != mu` and `y == mu`:
+    //     BOTH reject (CompiledDensity -> `OutsideSupport`, RefInterpreter -> `Fault(Infinity)`).
+    let top_src = r"
+model top_exp_lpdf(y: real) {
+    mu ~ flat()
+    log_sd ~ flat()
+    potential(mu, log_sd) += normal_lpdf(y, mu, exp(log_sd))
+}
+";
+    let top_model = compile_source(top_src, &reg, Some("top_exp_lpdf")).expect("compile");
+    for y in [1.0_f64, 0.0_f64] {
+        let bound = BoundData::new().with_reals("y", vec![y]);
+        let data = DataEnv::new().with_real("y", y);
+        let plan = compile_plan(&top_model, CompileOptions::default()).expect("plan");
+        let post = ReducedPosterior::bind(plan, &bound).expect("bind");
+        let mut ev = post.evaluator();
+        let mut scratch = ReducedScratch::default();
+
+        // Underflow (`sd = exp(-1000.0) == 0.0`) with `mu = 0.0` covers both `y != mu` and `y == mu`.
+        let q_under = [0.0, -1000.0];
+        let mut g = [1.0, 1.0];
+        assert!(
+            matches!(
+                post.eval_value(&q_under, &mut scratch),
+                Outcome::OutsideSupport
+            ),
+            "top-level underflow value (y={y}) must be OutsideSupport"
+        );
+        assert!(
+            matches!(ev.value_grad(&q_under, &mut g), Outcome::OutsideSupport),
+            "top-level underflow value_grad (y={y}) must be OutsideSupport"
+        );
+        assert_eq!(g, [0.0, 0.0]);
+        assert!(
+            matches!(
+                ref_unconstrained_lp(&top_model, &post, &data, &q_under),
+                Outcome::OutsideSupport
+            ),
+            "ref top-level underflow (y={y}) must be OutsideSupport"
+        );
+
+        // Overflow (`sd = exp(1000.0) == +inf`).
+        let q_over = [0.0, 1000.0];
+        let mut g = [1.0, 1.0];
+        assert!(
+            matches!(
+                post.eval_value(&q_over, &mut scratch),
+                Outcome::OutsideSupport
+            ),
+            "top-level overflow value (y={y}) must reject"
+        );
+        assert!(
+            matches!(ev.value_grad(&q_over, &mut g), Outcome::OutsideSupport),
+            "top-level overflow value_grad (y={y}) must reject"
+        );
+        assert_eq!(g, [0.0, 0.0]);
+        assert!(
+            !matches!(
+                ref_unconstrained_lp(&top_model, &post, &data, &q_over),
+                Outcome::Finite(_)
+            ),
+            "ref top-level overflow (y={y}) must reject"
+        );
+    }
+
+    // (B) Inside `log_mix(0.5, normal_lpdf(y, mu1, exp(log_sd1)), normal_lpdf(y, 0.0, 1.0))`
+    // with `flat()` priors so ONLY the mixture branch touches `log_sd1`!
+    //   - Underflow `log_sd1 = -1000.0` (both `y != mu1` and `y == mu1`):
+    //     `raw = NaN` propagates through `log_mix` -> `OutsideSupport` in BOTH `value` and
+    //     `value_grad`, matching `RefInterpreter`'s `OutsideSupport`!
+    //   - Overflow `log_sd1 = +1000.0` (both `y != mu1` and `y == mu1`):
+    //     `0.0 * (+inf) = NaN` propagates through `log_mix` -> `OutsideSupport` in BOTH
+    //     `value` and `value_grad` (NEVER swallowed into a finite value!), matching
+    //     `RefInterpreter`'s rejection!
+    let mix_exp_src = r"
+model mix_exp_lpdf(y: real) {
+    mu1 ~ flat()
+    log_sd1 ~ flat()
+    potential(mu1, log_sd1) += log_mix(
+        0.5,
+        normal_lpdf(y, mu1, exp(log_sd1)),
+        normal_lpdf(y, 0.0, 1.0)
+    )
+}
+";
+    let mix_model = compile_source(mix_exp_src, &reg, Some("mix_exp_lpdf")).expect("compile");
+    for y in [1.0_f64, 0.0_f64] {
+        let bound = BoundData::new().with_reals("y", vec![y]);
+        let data = DataEnv::new().with_real("y", y);
+        let plan = compile_plan(&mix_model, CompileOptions::default()).expect("plan");
+        let post = ReducedPosterior::bind(plan, &bound).expect("bind");
+        let mut ev = post.evaluator();
+        let mut scratch = ReducedScratch::default();
+
+        // Sanity: finite point matches RefInterpreter to <1e-12.
+        let q_ok = [0.3, -0.2];
+        let mut g_ok = [0.0, 0.0];
+        let Outcome::Finite(c_lp) = ev.value_grad(&q_ok, &mut g_ok) else {
+            panic!("expected finite mix_exp_lpdf at finite point");
+        };
+        let Outcome::Finite(r_lp) = ref_unconstrained_lp(&mix_model, &post, &data, &q_ok) else {
+            panic!("expected finite ref mix_exp_lpdf at finite point");
+        };
+        assert!((c_lp - r_lp).abs() < 1e-12);
+
+        // Underflow (`sd1 = exp(-1000.0) == 0.0`).
+        let q_under = [0.0, -1000.0];
+        let mut g = [1.0, 1.0];
+        assert!(
+            matches!(
+                post.eval_value(&q_under, &mut scratch),
+                Outcome::OutsideSupport
+            ),
+            "log_mix underflow value (y={y}) must be OutsideSupport"
+        );
+        assert!(
+            matches!(ev.value_grad(&q_under, &mut g), Outcome::OutsideSupport),
+            "log_mix underflow value_grad (y={y}) must be OutsideSupport"
+        );
+        assert_eq!(g, [0.0, 0.0]);
+        assert!(
+            matches!(
+                ref_unconstrained_lp(&mix_model, &post, &data, &q_under),
+                Outcome::OutsideSupport
+            ),
+            "ref log_mix underflow (y={y}) must be OutsideSupport"
+        );
+
+        // Overflow (`sd1 = exp(1000.0) == +inf`).
+        let q_over = [0.0, 1000.0];
+        let mut g = [1.0, 1.0];
+        assert!(
+            matches!(
+                post.eval_value(&q_over, &mut scratch),
+                Outcome::OutsideSupport
+            ),
+            "log_mix overflow value (y={y}) must NOT be swallowed into Finite"
+        );
+        assert!(
+            matches!(ev.value_grad(&q_over, &mut g), Outcome::OutsideSupport),
+            "log_mix overflow value_grad (y={y}) must NOT be swallowed into Finite"
+        );
+        assert_eq!(g, [0.0, 0.0]);
+        assert!(
+            !matches!(
+                ref_unconstrained_lp(&mix_model, &post, &data, &q_over),
+                Outcome::Finite(_)
+            ),
+            "ref log_mix overflow (y={y}) must reject"
+        );
+    }
+
+    // (C) Same `log_mix` check with a `positive` state parameter (`LowerExp` bijector)
+    // and flat prior: `u = -1000.0` (underflow) and `u = +1000.0` (overflow) must BOTH
+    // reject cleanly in `value`, `value_grad`, and `RefInterpreter`.
+    let mix_pos_src = r"
+model mix_pos_lpdf(y: real) {
+    sd1: positive ~ flat()
+    potential(sd1) += log_mix(
+        0.5,
+        normal_lpdf(y, 0.0, sd1),
+        normal_lpdf(y, 0.0, 1.0)
+    )
+}
+";
+    let mix_pos_model = compile_source(mix_pos_src, &reg, Some("mix_pos_lpdf")).expect("compile");
+    let bound_pos = BoundData::new().with_reals("y", vec![0.5]);
+    let data_pos = DataEnv::new().with_real("y", 0.5);
+    let post_pos = ReducedPosterior::bind(
+        compile_plan(&mix_pos_model, CompileOptions::default()).expect("plan"),
+        &bound_pos,
+    )
+    .expect("bind");
+    let mut ev_pos = post_pos.evaluator();
+    let mut scratch_pos = ReducedScratch::default();
+    for extreme_u in [-1000.0_f64, 1000.0_f64] {
+        let q = [extreme_u];
+        let mut g = [1.0];
+        assert!(
+            matches!(
+                post_pos.eval_value(&q, &mut scratch_pos),
+                Outcome::OutsideSupport
+            ),
+            "mix_pos_lpdf value at u={extreme_u} must reject"
+        );
+        assert!(
+            matches!(ev_pos.value_grad(&q, &mut g), Outcome::OutsideSupport),
+            "mix_pos_lpdf value_grad at u={extreme_u} must reject"
+        );
+        assert_eq!(g, [0.0]);
+        assert!(
+            !matches!(
+                ref_unconstrained_lp(&mix_pos_model, &post_pos, &data_pos, &q),
+                Outcome::Finite(_)
+            ),
+            "ref mix_pos_lpdf at u={extreme_u} must reject"
+        );
+    }
+
+    // (D) Vectorized `normal_lpdf` inside `log_mix` (both scalar-`sd` and vector-`sd` paths)
+    // rejects overflow/underflow cleanly.
+    let mix_vec_src = r"
+model mix_vec_lpdf[N](y: real[N]) {
+    log_sd: real[N] ~ flat()
+    potential(log_sd) += log_mix(
+        0.5,
+        normal_lpdf(y, 0.0, exp(log_sd)),
+        normal_lpdf(y, 0.0, 1.0)
+    )
+}
+";
+    let mix_vec_model = compile_source(mix_vec_src, &reg, Some("mix_vec_lpdf")).expect("compile");
+    let bound_v = BoundData::new()
+        .with_dim("N", 2)
+        .with_reals("y", vec![0.0, 1.0]);
+    let data_v = DataEnv::new()
+        .with_dim("N", 2)
+        .with_reals("y", vec![0.0, 1.0]);
+    let post_v = ReducedPosterior::bind(
+        compile_plan(&mix_vec_model, CompileOptions::default()).expect("plan"),
+        &bound_v,
+    )
+    .expect("bind");
+    let mut ev_v = post_v.evaluator();
+    let mut scratch_v = ReducedScratch::default();
+    for q in [[0.0, -1000.0], [0.0, 1000.0]] {
+        let mut g = [1.0, 1.0];
+        assert!(matches!(
+            post_v.eval_value(&q, &mut scratch_v),
+            Outcome::OutsideSupport
+        ));
+        assert!(matches!(
+            ev_v.value_grad(&q, &mut g),
+            Outcome::OutsideSupport
+        ));
+        assert_eq!(g, [0.0, 0.0]);
+        assert!(!matches!(
+            ref_unconstrained_lp(&mix_vec_model, &post_v, &data_v, &q),
+            Outcome::Finite(_)
+        ));
+    }
+
+    // (E) Non-positive scale counterexample (`sd ~ flat()`): NOT provably positive, so
+    // `CondBranch` guards stay in place and reject `sd <= 0`.
+    let unguarded_src = r"
+model unguarded_sd_lpdf() {
+    x ~ flat()
+    sd ~ flat()
+    potential(x, sd) += normal_lpdf(x, 0.0, sd)
+}
+";
+    let unguarded_model =
+        compile_source(unguarded_src, &reg, Some("unguarded_sd_lpdf")).expect("compile");
+    let post_u = ReducedPosterior::bind(
+        compile_plan(&unguarded_model, CompileOptions::default()).expect("plan"),
+        &BoundData::new(),
+    )
+    .expect("bind");
+    let mut ev_u = post_u.evaluator();
+    let mut scratch_u = ReducedScratch::default();
+    for bad_sd in [0.0, -0.5, -10.0] {
+        let q = [0.2, bad_sd];
+        let mut g = [1.0, 1.0];
+        assert!(matches!(
+            post_u.eval_value(&q, &mut scratch_u),
+            Outcome::OutsideSupport
+        ));
+        assert!(matches!(
+            ev_u.value_grad(&q, &mut g),
+            Outcome::OutsideSupport
+        ));
+        assert_eq!(g, [0.0, 0.0]);
+        assert!(matches!(
+            ref_unconstrained_lp(&unguarded_model, &post_u, &DataEnv::new(), &q),
+            Outcome::OutsideSupport
+        ));
+    }
+
+    // (F) Valid positive subnormal scale (`exp(-730.0) > 0`) with zero residual stays finite
+    // and matches `RefInterpreter` (the branchless domain witness must not reject subnormals).
+    {
+        let bound_sub = BoundData::new().with_reals("y", vec![0.0]);
+        let data_sub = DataEnv::new().with_real("y", 0.0);
+        let post_sub = ReducedPosterior::bind(
+            compile_plan(&top_model, CompileOptions::default()).expect("plan"),
+            &bound_sub,
+        )
+        .expect("bind");
+        let mut ev_sub = post_sub.evaluator();
+        let mut scratch_sub = ReducedScratch::default();
+        let q_sub = [0.0, -730.0];
+        let mut g_sub = [0.0, 0.0];
+        let Outcome::Finite(val_sub) = post_sub.eval_value(&q_sub, &mut scratch_sub) else {
+            panic!("valid subnormal scale must remain finite in eval_value");
+        };
+        let Outcome::Finite(vg_sub) = ev_sub.value_grad(&q_sub, &mut g_sub) else {
+            panic!("valid subnormal scale must remain finite in value_grad");
+        };
+        let Outcome::Finite(ref_sub) =
+            ref_unconstrained_lp(&top_model, &post_sub, &data_sub, &q_sub)
+        else {
+            panic!("valid subnormal scale must remain finite in RefInterpreter");
+        };
+        // `exp(-730.0)` is a subnormal with only ~21 bits of mantissa (~5e-7 rounding in
+        // `RefInterpreter`'s `exp(-730).ln()`), whereas `CompiledDensity` folds `ln(exp(u)) -> u`.
+        assert!((val_sub - vg_sub).abs() < 1e-12);
+        assert!((vg_sub - ref_sub).abs() < 1e-5);
+        assert!((g_sub[1] + 1.0).abs() < 1e-12);
+    }
+
+    // (G) NaN input rejected consistently.
+    let q_nan = [0.0, f64::NAN];
+    let mut g_nan = [1.0, 1.0];
+    assert!(!matches!(
+        post_u.eval_value(&q_nan, &mut scratch_u),
+        Outcome::Finite(_)
+    ));
+    assert!(!matches!(
+        ev_u.value_grad(&q_nan, &mut g_nan),
+        Outcome::Finite(_)
+    ));
+}
