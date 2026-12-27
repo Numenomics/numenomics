@@ -11,7 +11,9 @@ use std::sync::OnceLock;
 
 use numenomics_core::oracle::NormalizationProvenance;
 use numenomics_core::rng::{PhaseDomain, Substream};
+use numenomics_core::simd;
 use numenomics_core::special::{HALF_LN_2PI, lgamma, log_add_exp, log_sum_exp, normal_quantile};
+use numenomics_diag::ess::bulk_ess;
 use numenomics_diag::psis::{TiedWeightsPolicy, compute_hz_psis};
 use numenomics_kernels::v06_checkers::{
     v06_defensive_alpha_bps_valid, v06_output_contract_allows_rqmc, v06_sobol_digital_shift_xor,
@@ -191,6 +193,55 @@ enum ProposalScale {
     Dense(Vec<f64>),
 }
 
+impl ProposalScale {
+    /// Scale factor applied to diagonal or dense Cholesky factor.
+    fn scaled(&self, factor: f64) -> Self {
+        match self {
+            Self::Diag(s) => Self::Diag(s.iter().map(|v| v * factor).collect()),
+            Self::Dense(chol) => Self::Dense(chol.iter().map(|v| v * factor).collect()),
+        }
+    }
+
+    /// Log determinant of `L` (`sum_i ln L_ii`).
+    fn log_det(&self, dim: usize) -> f64 {
+        match self {
+            Self::Diag(s) => s.iter().map(|v| v.ln()).sum::<f64>(),
+            Self::Dense(chol) => linalg::chol_log_det(chol, dim) * 0.5,
+        }
+    }
+
+    /// Compute `||L^{-1} (x - mu)||^2`.
+    fn whitened_norm_sq(&self, dim: usize, mu: &[f64], x: &[f64]) -> f64 {
+        match self {
+            Self::Diag(s) => {
+                let mut acc = 0.0_f64;
+                for ((&xi, &mi), &si) in x.iter().zip(mu).zip(s) {
+                    let z = (xi - mi) / si;
+                    acc += z * z;
+                }
+                acc
+            }
+            Self::Dense(chol) => {
+                let mut diff: Vec<f64> = x.iter().zip(mu).map(|(a, b)| a - b).collect();
+                linalg::solve_lower(chol, dim, &mut diff);
+                simd::dot(&diff, &diff)
+            }
+        }
+    }
+
+    #[inline]
+    fn mul_lower_into(&self, dim: usize, eps: &[f64], delta: &mut [f64]) {
+        match self {
+            Self::Diag(s) => {
+                for ((d, &si), &ei) in delta.iter_mut().zip(s).zip(eps) {
+                    *d = si * ei;
+                }
+            }
+            Self::Dense(chol) => linalg::mul_lower_into(chol, dim, eps, delta),
+        }
+    }
+}
+
 /// Frozen defensive mixture proposal `(1 - alpha) N(mu, L L^T) + alpha t_3(mu, c^2 L L^T)`.
 #[derive(Clone, Debug)]
 struct FrozenDefensiveProposal {
@@ -207,10 +258,7 @@ struct FrozenDefensiveProposal {
 impl FrozenDefensiveProposal {
     fn from_mu_scale(mu: Vec<f64>, scale: ProposalScale, alpha: f64) -> Result<Self, VNextError> {
         let dim = mu.len();
-        let log_det_chol = match &scale {
-            ProposalScale::Diag(s) => s.iter().map(|v| v.ln()).sum::<f64>(),
-            ProposalScale::Dense(chol) => linalg::chol_log_det(chol, dim) * 0.5,
-        };
+        let log_det_chol = scale.log_det(dim);
         if !log_det_chol.is_finite() {
             return Err(VNextError::Numerical("non-finite proposal log_det".into()));
         }
@@ -234,14 +282,7 @@ impl FrozenDefensiveProposal {
 
     #[inline]
     fn mul_lower_into(&self, eps: &[f64], delta: &mut [f64]) {
-        match &self.scale {
-            ProposalScale::Diag(s) => {
-                for ((d, &si), &ei) in delta.iter_mut().zip(s).zip(eps) {
-                    *d = si * ei;
-                }
-            }
-            ProposalScale::Dense(chol) => linalg::mul_lower_into(chol, self.dim, eps, delta),
-        }
+        self.scale.mul_lower_into(self.dim, eps, delta);
     }
 
     /// Log proposal density for a displacement `delta = L * (scale * eps)` where
@@ -258,6 +299,97 @@ impl FrozenDefensiveProposal {
             self.log_one_minus_alpha + log_core,
             self.log_alpha + log_def,
         )
+    }
+
+    /// Exact log proposal density at an arbitrary point `x`.
+    #[inline]
+    fn log_density(&self, x: &[f64]) -> f64 {
+        let r2 = self.scale.whitened_norm_sq(self.dim, &self.mu, x);
+        self.log_pdf_from_whitened(r2)
+    }
+}
+
+/// Multivariate Student-t component `t_df(mu, L L^T)` used inside two-component bridge mixtures.
+#[derive(Clone, Debug)]
+struct StudentTComponent {
+    dim: usize,
+    mu: Vec<f64>,
+    scale: ProposalScale,
+    df: f64,
+    log_norm: f64,
+}
+
+impl StudentTComponent {
+    fn from_mu_scale(mu: Vec<f64>, scale: ProposalScale, df: f64) -> Result<Self, VNextError> {
+        let dim = mu.len();
+        let log_det_chol = scale.log_det(dim);
+        if !log_det_chol.is_finite() {
+            return Err(VNextError::Numerical("non-finite Student-t log_det".into()));
+        }
+        let log_norm = lgamma(0.5 * (df + dim as f64))
+            - lgamma(0.5 * df)
+            - 0.5 * (dim as f64) * (df * core::f64::consts::PI).ln()
+            - log_det_chol;
+        Ok(Self {
+            dim,
+            mu,
+            scale,
+            df,
+            log_norm,
+        })
+    }
+
+    #[inline]
+    fn log_density(&self, x: &[f64]) -> f64 {
+        let r2 = self.scale.whitened_norm_sq(self.dim, &self.mu, x);
+        self.log_norm - 0.5 * (self.df + self.dim as f64) * (r2 / self.df).ln_1p()
+    }
+}
+
+/// Frozen bridge-sampling proposal fitted strictly on one cross-fit training half
+/// (`CrossFitBridgeAndImhThin.lean`: `two_component_mixture_valid`).
+#[derive(Clone, Debug)]
+enum BridgeProposal {
+    /// Single defensive Gaussian + Student-t_3 mixture (optimal for unimodal / near-Gaussian targets).
+    Single(FrozenDefensiveProposal),
+    /// Exact normalized 2-component Student-t_5 mixture `w1 * c1 + (1 - w1) * c2` (captures
+    /// heteroscedastic funnel necks + mouths or two-cluster geometries).
+    TwoMix {
+        w1: f64,
+        log_w1: f64,
+        log_w2: f64,
+        c1: StudentTComponent,
+        c2: StudentTComponent,
+    },
+}
+
+impl BridgeProposal {
+    fn dim(&self) -> usize {
+        match self {
+            Self::Single(p) => p.dim,
+            Self::TwoMix { c1, .. } => c1.dim,
+        }
+    }
+
+    fn defensive_alpha(&self) -> f64 {
+        match self {
+            Self::Single(p) => p.alpha,
+            Self::TwoMix { w1, .. } => w1.min(1.0 - *w1),
+        }
+    }
+
+    #[inline]
+    fn log_density(&self, x: &[f64]) -> f64 {
+        match self {
+            Self::Single(p) => p.log_density(x),
+            Self::TwoMix {
+                log_w1,
+                log_w2,
+                c1,
+                c2,
+                ..
+            } => log_add_exp(*log_w1 + c1.log_density(x), *log_w2 + c2.log_density(x)),
+        }
     }
 }
 
@@ -457,11 +589,11 @@ impl SobolNet {
     }
 }
 
-/// Fit `(mu, ProposalScale)` from draws with mild ridge regularization guaranteeing SPD Cholesky.
-/// Uses `O(D)` diagonal `sqrt` whenever `draws.len() < dim + 2` (zero `D x D` allocation and
-/// zero `O(D^3)` Cholesky, matching `DiagonalChartAndRqmc.lean`: `diagonal_cholesky_sqrt`).
-fn fit_proposal_from_draws(
-    draws: &[Vec<f64>],
+/// Fit `(mu, ProposalScale)` from borrowed draw slices with mild ridge regularization
+/// guaranteeing SPD Cholesky. Uses `O(D)` diagonal `sqrt` whenever `draws.len() < dim + 2`
+/// (matching `DiagonalChartAndRqmc.lean`: `diagonal_cholesky_sqrt`).
+fn fit_proposal_from_slices(
+    draws: &[&[f64]],
     dim: usize,
 ) -> Result<(Vec<f64>, ProposalScale), VNextError> {
     if draws.len() < 2 {
@@ -479,7 +611,6 @@ fn fit_proposal_from_draws(
     }
 
     if draws.len() < dim + 2 {
-        // Diagonal variance fallback when pilot sample count is small: exact O(D) Cholesky = sqrt.
         let mut var = vec![0.0_f64; dim];
         for x in draws {
             for j in 0..dim {
@@ -540,6 +671,15 @@ fn fit_proposal_from_draws(
     Err(VNextError::Numerical(
         "failed to factorize pilot proposal covariance".into(),
     ))
+}
+
+/// Fit `(mu, ProposalScale)` from owned draws.
+fn fit_proposal_from_draws(
+    draws: &[Vec<f64>],
+    dim: usize,
+) -> Result<(Vec<f64>, ProposalScale), VNextError> {
+    let refs: Vec<&[f64]> = draws.iter().map(Vec::as_slice).collect();
+    fit_proposal_from_slices(&refs, dim)
 }
 
 /// Shared Round-1 frozen pilot + Round-2 replicate preparation.
@@ -1050,6 +1190,851 @@ where
     )
 }
 
+/// Number of independent digital-shift RQMC replicates per cross-fit bridge fold (`df = 15`).
+const BRIDGE_REPLICATES_PER_FOLD: usize = 16;
+/// Defensive Student-t weight for unimodal bridge proposals (`10%`, ensuring strong tail overlap).
+const BRIDGE_SINGLE_ALPHA: f64 = 0.10;
+/// Degrees of freedom for each component in a 2-component funnel/bimodal bridge mixture.
+const BRIDGE_TWO_MIX_DF: f64 = 5.0;
+/// Mild scale inflation applied to 2-component Student-t factors for robust overlap.
+const BRIDGE_TWO_MIX_SCALE_INFLATE: f64 = 1.08;
+/// Average training log-likelihood gain (nats/draw) required to activate a 2-component mixture.
+const BRIDGE_TWO_MIX_LL_GAIN: f64 = 0.25;
+
+/// Median of a non-empty slice of finite floats.
+fn finite_median_slice(values: &[f64]) -> Option<f64> {
+    let mut finite: Vec<f64> = values.iter().copied().filter(|v| v.is_finite()).collect();
+    if finite.is_empty() {
+        return None;
+    }
+    finite.sort_by(f64::total_cmp);
+    let mid = finite.len() / 2;
+    if finite.len().is_multiple_of(2) {
+        Some(0.5 * (finite[mid - 1] + finite[mid]))
+    } else {
+        Some(finite[mid])
+    }
+}
+
+/// Fit a strictly frozen [`BridgeProposal`] on one cross-fit training half `train`.
+///
+/// Always fits a defensive Gaussian+`t_3` proposal; when `train` exhibits strong funnel
+/// heteroscedasticity or bimodality (measured strictly on `train` via >0.25 nats/draw average
+/// log-likelihood gain), upgrades to an exact normalized 2-component Student-t_5 mixture
+/// (`CrossFitBridgeAndImhThin.lean`: `two_component_mixture_valid`).
+fn fit_bridge_proposal_from_slices(
+    train: &[&[f64]],
+    dim: usize,
+) -> Result<BridgeProposal, VNextError> {
+    let (mu_all, scale_all) = fit_proposal_from_slices(train, dim)?;
+    let single = FrozenDefensiveProposal::from_mu_scale(mu_all, scale_all, BRIDGE_SINGLE_ALPHA)?;
+    let mut best = BridgeProposal::Single(single);
+
+    if train.len() < 2 * (dim + 4) {
+        return Ok(best);
+    }
+
+    let n = train.len() as f64;
+    let ll_single = train.iter().map(|x| best.log_density(x)).sum::<f64>() / n;
+    if !ll_single.is_finite() {
+        return Ok(best);
+    }
+
+    // Identify candidate split axes: strongest heteroscedastic funnel driver and max-variance axis.
+    let mut j_var = 0_usize;
+    let mut max_var = -1.0_f64;
+    let mut j_asym = 0_usize;
+    let mut max_asym = -1.0_f64;
+
+    let mut coord_vals = Vec::with_capacity(train.len());
+    for j in 0..dim {
+        coord_vals.clear();
+        for x in train {
+            coord_vals.push(x[j]);
+        }
+        let v_j = variance(&coord_vals);
+        if v_j > max_var {
+            max_var = v_j;
+            j_var = j;
+        }
+        if dim >= 2 {
+            let Some(med) = finite_median_slice(&coord_vals) else {
+                continue;
+            };
+            let mut n_lo = 0_usize;
+            let mut n_hi = 0_usize;
+            let mut sum_lo = vec![0.0_f64; dim];
+            let mut sum_hi = vec![0.0_f64; dim];
+            let mut sq_lo = vec![0.0_f64; dim];
+            let mut sq_hi = vec![0.0_f64; dim];
+            for x in train {
+                if x[j] < med {
+                    n_lo += 1;
+                    for k in 0..dim {
+                        sum_lo[k] += x[k];
+                        sq_lo[k] += x[k] * x[k];
+                    }
+                } else {
+                    n_hi += 1;
+                    for k in 0..dim {
+                        sum_hi[k] += x[k];
+                        sq_hi[k] += x[k] * x[k];
+                    }
+                }
+            }
+            if n_lo >= dim + 3 && n_hi >= dim + 3 {
+                let nf_lo = n_lo as f64;
+                let nf_hi = n_hi as f64;
+                let mut diff_sum = 0.0_f64;
+                for k in 0..dim {
+                    if k == j {
+                        continue;
+                    }
+                    let m_lo = sum_lo[k] / nf_lo;
+                    let m_hi = sum_hi[k] / nf_hi;
+                    let var_lo = (sq_lo[k] / nf_lo - m_lo * m_lo).max(1e-12);
+                    let var_hi = (sq_hi[k] / nf_hi - m_hi * m_hi).max(1e-12);
+                    diff_sum += (var_hi.ln() - var_lo.ln()).abs();
+                }
+                let asym = diff_sum / ((dim - 1) as f64);
+                if asym > max_asym {
+                    max_asym = asym;
+                    j_asym = j;
+                }
+            }
+        }
+    }
+
+    let mut candidates = Vec::with_capacity(2);
+    if dim >= 2 && max_asym > 0.35 {
+        candidates.push(j_asym);
+    }
+    if !candidates.contains(&j_var) {
+        candidates.push(j_var);
+    }
+
+    let mut best_ll = ll_single;
+    for j_split in candidates {
+        coord_vals.clear();
+        for x in train {
+            coord_vals.push(x[j_split]);
+        }
+        let Some(med) = finite_median_slice(&coord_vals) else {
+            continue;
+        };
+        let mut low = Vec::with_capacity(train.len() / 2 + 1);
+        let mut high = Vec::with_capacity(train.len() / 2 + 1);
+        for &x in train {
+            if x[j_split] < med {
+                low.push(x);
+            } else {
+                high.push(x);
+            }
+        }
+        if low.len() < dim + 3 || high.len() < dim + 3 {
+            continue;
+        }
+        let Ok((mu1, sc1)) = fit_proposal_from_slices(&low, dim) else {
+            continue;
+        };
+        let Ok((mu2, sc2)) = fit_proposal_from_slices(&high, dim) else {
+            continue;
+        };
+        let Ok(c1) = StudentTComponent::from_mu_scale(
+            mu1,
+            sc1.scaled(BRIDGE_TWO_MIX_SCALE_INFLATE),
+            BRIDGE_TWO_MIX_DF,
+        ) else {
+            continue;
+        };
+        let Ok(c2) = StudentTComponent::from_mu_scale(
+            mu2,
+            sc2.scaled(BRIDGE_TWO_MIX_SCALE_INFLATE),
+            BRIDGE_TWO_MIX_DF,
+        ) else {
+            continue;
+        };
+        let w1 = (low.len() as f64 / n).clamp(0.2, 0.8);
+        let cand = BridgeProposal::TwoMix {
+            w1,
+            log_w1: w1.ln(),
+            log_w2: (1.0 - w1).ln(),
+            c1,
+            c2,
+        };
+        let ll_mix = train.iter().map(|x| cand.log_density(x)).sum::<f64>() / n;
+        if ll_mix.is_finite() && ll_mix > best_ll && (ll_mix - ll_single) > BRIDGE_TWO_MIX_LL_GAIN {
+            best_ll = ll_mix;
+            best = cand;
+        }
+    }
+
+    Ok(best)
+}
+
+/// Evaluate one independent digital-shift RQMC + antithetic replicate from a [`BridgeProposal`],
+/// returning `(rep_lw, flat_rep_xs)` where `rep_lw[i] = log p*(y_i) - log q(y_i)` (or `-inf`
+/// outside target support).
+fn eval_bridge_rqmc_replicate<T: Target + Sync>(
+    target: &T,
+    proposal: &BridgeProposal,
+    sobol_dirs: &[[u32; 32]],
+    seed: u64,
+    fold: usize,
+    r: usize,
+    pairs_per_rep: usize,
+) -> (Vec<f64>, Vec<f64>) {
+    let dim = proposal.dim();
+    let sobol_dims = dim + 2;
+    let points_per_rep = 2 * pairs_per_rep;
+    let mut rng = sampling::stream(
+        seed,
+        PhaseDomain::Production,
+        (fold * 64 + r) as u64,
+        StreamTag::Proposal,
+        4,
+    );
+    let shifts: Vec<u32> = (0..sobol_dims).map(|_| rng.next_u32()).collect();
+    let mut sobol_state = vec![0u32; sobol_dims];
+
+    let mut eps = vec![0.0_f64; dim];
+    let mut delta = vec![0.0_f64; dim];
+    let mut theta_p = vec![0.0_f64; dim];
+    let mut theta_m = vec![0.0_f64; dim];
+
+    let mut rep_lw = Vec::with_capacity(points_per_rep);
+    let mut rep_xs = Vec::with_capacity(points_per_rep * dim);
+
+    for i in 0..pairs_per_rep {
+        if i > 0 {
+            let c = i.trailing_zeros() as usize;
+            for (st, dir) in sobol_state.iter_mut().zip(sobol_dirs) {
+                *st ^= dir[c];
+            }
+        }
+        let u_mix = SobolNet::unit_from_raw(sobol_state[dim + 1], shifts[dim + 1]);
+        let mut eps_sq = 0.0_f64;
+        for j in 0..dim {
+            let u = SobolNet::unit_from_raw(sobol_state[j], shifts[j]);
+            let z = normal_quantile(u);
+            eps_sq += z * z;
+            eps[j] = z;
+        }
+        let (log_q_p, log_q_m) = match proposal {
+            BridgeProposal::Single(p) => {
+                let is_def = u_mix < p.alpha;
+                let scale = if is_def {
+                    let u_rad = SobolNet::unit_from_raw(sobol_state[dim], shifts[dim]);
+                    DEFENSIVE_SCALE / chi2_over_nu_quantile(u_rad, DEFENSIVE_DF).sqrt()
+                } else {
+                    1.0
+                };
+                let whitened_sq = scale * scale * eps_sq;
+                for e in &mut eps {
+                    *e *= scale;
+                }
+                p.mul_lower_into(&eps, &mut delta);
+                for j in 0..dim {
+                    theta_p[j] = p.mu[j] + delta[j];
+                    theta_m[j] = p.mu[j] - delta[j];
+                }
+                let lq = p.log_pdf_from_whitened(whitened_sq);
+                (lq, lq)
+            }
+            BridgeProposal::TwoMix { w1, c1, c2, .. } => {
+                let comp = if u_mix < *w1 { c1 } else { c2 };
+                let u_rad = SobolNet::unit_from_raw(sobol_state[dim], shifts[dim]);
+                let rad_scale = 1.0 / chi2_over_nu_quantile(u_rad, comp.df).sqrt();
+                for e in &mut eps {
+                    *e *= rad_scale;
+                }
+                comp.scale.mul_lower_into(dim, &eps, &mut delta);
+                for j in 0..dim {
+                    theta_p[j] = comp.mu[j] + delta[j];
+                    theta_m[j] = comp.mu[j] - delta[j];
+                }
+                (
+                    proposal.log_density(&theta_p),
+                    proposal.log_density(&theta_m),
+                )
+            }
+        };
+
+        let lp_p = target.log_density(&theta_p);
+        let lp_m = target.log_density(&theta_m);
+        let lw_p = if lp_p.is_finite() && log_q_p.is_finite() {
+            lp_p - log_q_p
+        } else {
+            f64::NEG_INFINITY
+        };
+        let lw_m = if lp_m.is_finite() && log_q_m.is_finite() {
+            lp_m - log_q_m
+        } else {
+            f64::NEG_INFINITY
+        };
+        rep_lw.push(lw_p);
+        rep_lw.push(lw_m);
+        rep_xs.extend_from_slice(&theta_p);
+        rep_xs.extend_from_slice(&theta_m);
+    }
+
+    (rep_lw, rep_xs)
+}
+
+/// Solve the unique strictly-decreasing Meng–Wong optimal bridge estimating equation
+/// `bridgeScore(c) = 0` in log space (`CrossFitBridgeAndImhThin.lean`: `bridgeScore_strictAnti`,
+/// `bridgeScore_shift_invariant`).
+fn solve_meng_wong_bridge(l1: &[f64], l2: &[f64]) -> Result<f64, VNextError> {
+    if l1.is_empty() || l2.is_empty() {
+        return Err(VNextError::Numerical("empty bridge sample set".into()));
+    }
+    if !l1.iter().any(|v| v.is_finite()) || !l2.iter().any(|v| v.is_finite()) {
+        return Err(VNextError::Numerical(
+            "bridge log-ratios are all non-finite".into(),
+        ));
+    }
+    let n1 = l1.len() as f64;
+    let n2 = l2.len() as f64;
+    let log_s1 = (n1 / (n1 + n2)).ln();
+    let log_s2 = (n2 / (n1 + n2)).ln();
+    let ln_n1 = n1.ln();
+    let ln_n2 = n2.ln();
+
+    let eval_fixed_point = |c: f64| -> (f64, f64) {
+        let mut terms1 = Vec::with_capacity(l1.len());
+        for &l in l1 {
+            let t = if l.is_finite() {
+                -log_add_exp(log_s1 + l, log_s2 + c)
+            } else {
+                -(log_s2 + c)
+            };
+            terms1.push(t);
+        }
+        let mut terms2 = Vec::with_capacity(l2.len());
+        for &l in l2 {
+            let t = if l.is_finite() {
+                l - log_add_exp(log_s1 + l, log_s2 + c)
+            } else {
+                f64::NEG_INFINITY
+            };
+            terms2.push(t);
+        }
+        let log_mean_f1 = log_sum_exp(&terms1) - ln_n1;
+        let log_mean_f2 = log_sum_exp(&terms2) - ln_n2;
+        let next = log_mean_f2 - log_mean_f1;
+        (next, next - c)
+    };
+
+    let mut c = finite_median_slice(l1)
+        .or_else(|| finite_median_slice(l2))
+        .ok_or_else(|| VNextError::Numerical("no finite bridge starting value".into()))?;
+    for _ in 0..250 {
+        let (next, residual) = eval_fixed_point(c);
+        if !next.is_finite() {
+            break;
+        }
+        c = next;
+        if residual.abs() < 1e-11 {
+            return Ok(c);
+        }
+    }
+
+    // Fallback bracketed bisection guaranteed by `bridgeScore_strictAnti`.
+    let (_, res0) = eval_fixed_point(c);
+    if res0.is_finite() && res0.abs() < 1e-9 {
+        return Ok(c);
+    }
+    let mut step = 1.0_f64;
+    let (mut lo, mut hi) = (c, c);
+    if res0 > 0.0 {
+        while step <= 1e4 {
+            hi = c + step;
+            let (_, r_hi) = eval_fixed_point(hi);
+            if r_hi <= 0.0 {
+                break;
+            }
+            step *= 2.0;
+        }
+    } else {
+        while step <= 1e4 {
+            lo = c - step;
+            let (_, r_lo) = eval_fixed_point(lo);
+            if r_lo >= 0.0 {
+                break;
+            }
+            step *= 2.0;
+        }
+    }
+    let (_, r_lo) = eval_fixed_point(lo);
+    let (_, r_hi) = eval_fixed_point(hi);
+    if !r_lo.is_finite() || !r_hi.is_finite() || r_lo < 0.0 || r_hi > 0.0 {
+        return Err(VNextError::Numerical(
+            "failed to bracket Meng-Wong bridge root".into(),
+        ));
+    }
+    for _ in 0..80 {
+        let mid = 0.5 * (lo + hi);
+        let (_, r_mid) = eval_fixed_point(mid);
+        if r_mid.abs() < 1e-11 || (hi - lo) < 1e-12 {
+            return Ok(mid);
+        }
+        if r_mid > 0.0 {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    Ok(0.5 * (lo + hi))
+}
+
+/// Per-fold bridge estimate and variance components at the Meng–Wong root `c_f`.
+struct FoldBridgeStats {
+    log_z: f64,
+    /// Autocorrelation-adjusted Frühwirth-Schnatter posterior variance `Var(mean_P[a]) / mu^2`.
+    v1_ess: f64,
+    /// Independent RQMC replicate proposal variance `Var(mean_Q[b]) / mu^2`.
+    v2_rqmc: f64,
+    /// Per-chain centered relative posterior score `(mean_{chain c}[a] / mu) - 1.0` for
+    /// cross-fold full-chain empirical variance.
+    chain_rel_scores: Vec<f64>,
+}
+
+/// Compute exact first-order Frühwirth-Schnatter (2004) / RQMC bridge variance at root `c_f`.
+fn fold_bridge_stats(
+    chain_l1: &[Vec<f64>],
+    rep_l2: &[Vec<f64>],
+    c_f: f64,
+) -> Result<FoldBridgeStats, VNextError> {
+    let n1: usize = chain_l1.iter().map(Vec::len).sum();
+    let n2: usize = rep_l2.iter().map(Vec::len).sum();
+    if n1 == 0 || n2 == 0 || rep_l2.len() < 2 {
+        return Err(VNextError::Numerical(
+            "insufficient samples for bridge variance".into(),
+        ));
+    }
+    let s1 = (n1 as f64) / ((n1 + n2) as f64);
+    let s2 = (n2 as f64) / ((n1 + n2) as f64);
+    let log_s1 = s1.ln();
+    let log_s2 = s2.ln();
+
+    // `a_i = 1 / (s_1 * exp(l_i - c_f) + s_2) in (0, 1/s_2]` (bounded by `bridgeF1_bounds`).
+    let mut a_by_chain: Vec<Vec<f64>> = Vec::with_capacity(chain_l1.len());
+    let mut all_a = Vec::with_capacity(n1);
+    for ch in chain_l1 {
+        let mut a_ch = Vec::with_capacity(ch.len());
+        for &l in ch {
+            let a = if l.is_finite() {
+                (-log_add_exp(log_s1 + (l - c_f), log_s2)).exp()
+            } else {
+                1.0 / s2
+            };
+            a_ch.push(a);
+            all_a.push(a);
+        }
+        a_by_chain.push(a_ch);
+    }
+
+    // `b_j = exp(l_j - c_f) / (s_1 * exp(l_j - c_f) + s_2) in [0, 1/s_1)` (`bridgeF2_bounds`).
+    let mut b_rep_means = Vec::with_capacity(rep_l2.len());
+    for rep in rep_l2 {
+        let mut sum_b = 0.0_f64;
+        for &l in rep {
+            if l.is_finite() {
+                let d = l - c_f;
+                let b = (d - log_add_exp(log_s1 + d, log_s2)).exp();
+                sum_b += b;
+            }
+        }
+        b_rep_means.push(sum_b / (rep.len() as f64));
+    }
+
+    let mu1 = all_a.iter().sum::<f64>() / (n1 as f64);
+    let mu2 = b_rep_means.iter().sum::<f64>() / (b_rep_means.len() as f64);
+    let mu = 0.5 * (mu1 + mu2);
+    if !mu.is_finite() || mu <= 1e-300 {
+        return Err(VNextError::Numerical(
+            "degenerate bridge overlap (mu <= 0)".into(),
+        ));
+    }
+    let mu_sq = mu * mu;
+
+    // 1. Autocorrelation-adjusted posterior variance via split bulk ESS.
+    let var_a = variance(&all_a);
+    let non_empty_chains: Vec<&[f64]> = a_by_chain
+        .iter()
+        .filter(|c| c.len() >= 4)
+        .map(Vec::as_slice)
+        .collect();
+    let ess_1 = if !non_empty_chains.is_empty() {
+        let raw_ess = bulk_ess(&non_empty_chains);
+        if raw_ess.is_finite() && raw_ess > 0.0 {
+            raw_ess.clamp(1.0, n1 as f64)
+        } else {
+            (non_empty_chains.len() as f64).max(1.0)
+        }
+    } else {
+        (a_by_chain.len() as f64).max(1.0)
+    };
+    let v1_ess = var_a / (ess_1 * mu_sq);
+
+    // 2. Independent digital-shift RQMC replicate variance for proposal draws.
+    let r_f = b_rep_means.len() as f64;
+    let v2_rqmc = variance(&b_rep_means) / (r_f * mu_sq);
+
+    // 3. Per-chain relative means for cross-fold between-chain variance.
+    let chain_rel_scores: Vec<f64> = a_by_chain
+        .iter()
+        .map(|a_ch| {
+            if a_ch.is_empty() {
+                0.0
+            } else {
+                (a_ch.iter().sum::<f64>() / (a_ch.len() as f64)) / mu - 1.0
+            }
+        })
+        .collect();
+
+    Ok(FoldBridgeStats {
+        log_z: c_f,
+        v1_ess,
+        v2_rqmc,
+        chain_rel_scores,
+    })
+}
+
+/// Cross-fitted 2-fold optimal Meng–Wong bridge sampling + RQMC integral estimator
+/// (`CrossFitBridgeAndImhThin.lean`).
+///
+/// Splits each MCMC chain into disjoint first/second time halves `H_0` and `H_1`, fits a frozen
+/// proposal `q_f` strictly on `H_f` (upgrading to a 2-component Student-t_5 neck+mouth mixture on
+/// funnels/bimodal geometries), evaluates held-out posterior draws `H_{1-f}` and `16` independent
+/// digital-shift RQMC replicates from `q_f`, solves the unique Meng–Wong estimating equation, and
+/// computes an autocorrelation-aware, chain-validated standard error.
+///
+/// Falls back to [`run_integral_estimate_mapped`] if the supplied chains do not have enough draws
+/// per chain to form two non-empty time halves.
+///
+/// # Errors
+/// Returns [`VNextError::InvalidInput`] if called under [`OutputContract::IndependentBatch`] or on
+/// a zero-dimensional target/moment vector, or [`VNextError::Numerical`] if proposal fitting or
+/// bridge root-finding fails.
+pub fn run_cross_fit_bridge_integral_estimate_mapped<T, F>(
+    target: &T,
+    chains: &[Vec<Vec<f64>>],
+    contract: OutputContract,
+    seed: u64,
+    budget: u64,
+    moment_dim: usize,
+    map_moments: F,
+) -> Result<IntegralEstimateSummary, VNextError>
+where
+    T: Target + Sync,
+    F: Fn(&[f64]) -> Result<(Vec<f64>, Vec<f64>), VNextError> + Sync,
+{
+    if v06_output_contract_allows_rqmc(output_contract_tag(contract)) != 1 {
+        return Err(VNextError::InvalidInput(
+            "RQMC/antithetic integral estimation is forbidden under OutputContract::IndependentBatch"
+                .into(),
+        ));
+    }
+    let dim = target.dim();
+    if dim == 0 || moment_dim == 0 {
+        return Err(VNextError::InvalidInput("zero-dimensional target".into()));
+    }
+
+    let valid_chains: Vec<&[Vec<f64>]> = chains
+        .iter()
+        .filter(|c| c.len() >= 4)
+        .map(Vec::as_slice)
+        .collect();
+    let total_chain_draws: usize = valid_chains.iter().map(|c| c.len()).sum();
+    let min_budget_for_bridge = (2 * BRIDGE_REPLICATES_PER_FOLD * 2 + 8) as u64;
+    if valid_chains.is_empty() || total_chain_draws < 16 || budget < min_budget_for_bridge {
+        let pilot: Vec<Vec<f64>> = chains.iter().flatten().cloned().collect();
+        return run_integral_estimate_mapped(
+            target,
+            &pilot,
+            contract,
+            seed,
+            budget,
+            moment_dim,
+            map_moments,
+        );
+    }
+
+    // Build disjoint time halves `H_0` and `H_1` preserving per-chain structure.
+    let mut halves_by_chain: [Vec<&[Vec<f64>]>; 2] = [
+        Vec::with_capacity(valid_chains.len()),
+        Vec::with_capacity(valid_chains.len()),
+    ];
+    for ch in &valid_chains {
+        let mid = ch.len() / 2;
+        halves_by_chain[0].push(&ch[..mid]);
+        halves_by_chain[1].push(&ch[mid..]);
+    }
+
+    // Stride-subsample held-out posterior draws only if evaluating all of them would exceed 50%
+    // of the budget, keeping uniform time spacing within every chain for exact `bulk_ess`.
+    let max_p_total = ((budget / 2) as usize).max(8);
+    let p_stride = total_chain_draws.div_ceil(max_p_total).max(1);
+    let eval_p_per_fold: usize = halves_by_chain[0]
+        .iter()
+        .map(|c| c.len().div_ceil(p_stride))
+        .sum::<usize>()
+        + halves_by_chain[1]
+            .iter()
+            .map(|c| c.len().div_ceil(p_stride))
+            .sum::<usize>();
+    let rem_for_q = budget.saturating_sub(eval_p_per_fold as u64);
+    let n_reps_per_fold = BRIDGE_REPLICATES_PER_FOLD;
+    let max_pairs_per_rep = (rem_for_q / ((2 * n_reps_per_fold * 2) as u64)) as usize;
+    if max_pairs_per_rep == 0 {
+        let pilot: Vec<Vec<f64>> = chains.iter().flatten().cloned().collect();
+        return run_integral_estimate_mapped(
+            target,
+            &pilot,
+            contract,
+            seed,
+            budget,
+            moment_dim,
+            map_moments,
+        );
+    }
+    let pairs_per_rep = max_pairs_per_rep
+        .checked_next_power_of_two()
+        .map_or(max_pairs_per_rep, |p| {
+            if p > max_pairs_per_rep { p / 2 } else { p }
+        })
+        .max(1);
+    let points_per_rep = 2 * pairs_per_rep;
+    let sobol = SobolNet::new(dim + 2);
+    let sobol_dirs = sobol.dirs();
+
+    let mut fold_stats: Vec<FoldBridgeStats> = Vec::with_capacity(2);
+    let mut all_lw = Vec::with_capacity(2 * n_reps_per_fold * points_per_rep);
+    let mut rep_means = vec![Vec::with_capacity(2 * n_reps_per_fold); moment_dim];
+    let mut rep_m2 = vec![Vec::with_capacity(2 * n_reps_per_fold); moment_dim];
+    let mut total_evals = 0_u64;
+    let mut defensive_alpha = BRIDGE_SINGLE_ALPHA;
+
+    for fold in 0..2 {
+        let train_chains = &halves_by_chain[fold];
+        let eval_chains = &halves_by_chain[1 - fold];
+
+        let train_slices: Vec<&[f64]> = train_chains
+            .iter()
+            .flat_map(|ch| ch.iter().map(Vec::as_slice))
+            .collect();
+        let proposal = fit_bridge_proposal_from_slices(&train_slices, dim)?;
+        if fold == 0 {
+            defensive_alpha = proposal.defensive_alpha();
+        }
+
+        // 1. Evaluate held-out posterior draws `P_f = H_{1-f}` against frozen `q_f`.
+        let chain_l1: Vec<Vec<f64>> = par::par_map(eval_chains.len(), |c_idx| {
+            let ch = eval_chains[c_idx];
+            let mut lws = Vec::with_capacity(ch.len().div_ceil(p_stride));
+            for x in ch.iter().step_by(p_stride) {
+                let lp = target.log_density(x);
+                let lq = proposal.log_density(x);
+                if lp.is_finite() && lq.is_finite() {
+                    lws.push(lp - lq);
+                } else {
+                    lws.push(f64::NEG_INFINITY);
+                }
+            }
+            lws
+        });
+        for ch_lw in &chain_l1 {
+            total_evals += ch_lw.len() as u64;
+        }
+        let l1_flat: Vec<f64> = chain_l1.iter().flatten().copied().collect();
+
+        // 2. Evaluate `n_reps_per_fold` independent digital-shift RQMC replicates from `q_f`.
+        let rep_evals: Vec<(Vec<f64>, Vec<f64>)> = par::par_map(n_reps_per_fold, |r| {
+            eval_bridge_rqmc_replicate(target, &proposal, sobol_dirs, seed, fold, r, pairs_per_rep)
+        });
+        total_evals += (n_reps_per_fold * points_per_rep) as u64;
+
+        let mut rep_l2 = Vec::with_capacity(n_reps_per_fold);
+        for (rep_lw, rep_xs) in rep_evals {
+            all_lw.extend_from_slice(&rep_lw);
+            // Accumulate RQMC importance-weighted moments when the replicate hits finite mass.
+            let lz_r = log_sum_exp(&rep_lw) - (points_per_rep as f64).ln();
+            if lz_r.is_finite() {
+                let w_r = normalize_log_weights(&rep_lw);
+                if w_r.iter().all(|w| w.is_finite()) && w_r.iter().sum::<f64>() > 0.0 {
+                    let mut m1_acc = vec![0.0_f64; moment_dim];
+                    let mut m2_acc = vec![0.0_f64; moment_dim];
+                    let mut all_ok = true;
+                    for (idx, &wi) in w_r.iter().enumerate() {
+                        if wi == 0.0 {
+                            continue;
+                        }
+                        let x = &rep_xs[idx * dim..(idx + 1) * dim];
+                        let (m1_x, m2_x) = map_moments(x)?;
+                        if m1_x.len() != moment_dim || m2_x.len() != moment_dim {
+                            return Err(VNextError::InvalidInput(
+                                "mapped moment dimension mismatch".into(),
+                            ));
+                        }
+                        for j in 0..moment_dim {
+                            if !m1_x[j].is_finite() || !m2_x[j].is_finite() {
+                                all_ok = false;
+                                break;
+                            }
+                            m1_acc[j] += wi * m1_x[j];
+                            m2_acc[j] += wi * m2_x[j];
+                        }
+                        if !all_ok {
+                            break;
+                        }
+                    }
+                    if all_ok {
+                        for j in 0..moment_dim {
+                            rep_means[j].push(m1_acc[j]);
+                            rep_m2[j].push(m2_acc[j]);
+                        }
+                    }
+                }
+            }
+            rep_l2.push(rep_lw);
+        }
+        let l2_flat: Vec<f64> = rep_l2.iter().flatten().copied().collect();
+
+        let c_f = solve_meng_wong_bridge(&l1_flat, &l2_flat)?;
+        let stats = fold_bridge_stats(&chain_l1, &rep_l2, c_f)?;
+        fold_stats.push(stats);
+    }
+
+    let s0 = &fold_stats[0];
+    let s1 = &fold_stats[1];
+    let log_z_hat = 0.5 * (s0.log_z + s1.log_z);
+
+    // Cross-fit variance combining:
+    // - Independent proposal RQMC variance: `0.25 * (v2_0 + v2_1)` (disjoint RNG streams)
+    // - Correlation-safe posterior variance (`CrossFitBridgeAndImhThin.lean`:
+    //   `cross_fit_var_le_avg`): `0.5 * (v1_ess_0 + v1_ess_1)` (accounts for arbitrary
+    //   dependence between folds whose proposals are fitted on opposite chain halves)
+    // - Full-chain between-chain empirical posterior variance (automatically captures any
+    //   slow mixing or within-chain lag correlation across both halves)
+    // - Fold-discrepancy guard `0.25 * (c_0 - c_1)^2` against non-stationary drift.
+    let v2_pooled = 0.25 * (s0.v2_rqmc + s1.v2_rqmc);
+    let v1_ess_pooled = 0.5 * (s0.v1_ess + s1.v1_ess);
+    let n_ch = valid_chains.len();
+    let v1_chains_full = if n_ch >= 2 {
+        let full_chain_scores: Vec<f64> = (0..n_ch)
+            .map(|c| 0.5 * (s0.chain_rel_scores[c] + s1.chain_rel_scores[c]))
+            .collect();
+        variance(&full_chain_scores) / (n_ch as f64)
+    } else {
+        0.0
+    };
+    let v1_pooled = v1_ess_pooled.max(v1_chains_full);
+    let v_fold_disc = 0.25 * (s0.log_z - s1.log_z).powi(2);
+    let log_z_mcse = (v1_pooled + v2_pooled).max(v_fold_disc).sqrt();
+
+    let n_valid_moment_reps = rep_means.first().map_or(0, Vec::len);
+    let (mean_estimate, mean_mcse, second_moment_estimate) = if n_valid_moment_reps >= 2 {
+        let r_f = n_valid_moment_reps as f64;
+        let mut m1 = Vec::with_capacity(moment_dim);
+        let mut mcse = Vec::with_capacity(moment_dim);
+        let mut m2 = Vec::with_capacity(moment_dim);
+        for j in 0..moment_dim {
+            m1.push(rep_means[j].iter().sum::<f64>() / r_f);
+            mcse.push(variance(&rep_means[j]).sqrt() / r_f.sqrt());
+            m2.push(rep_m2[j].iter().sum::<f64>() / r_f);
+        }
+        (m1, mcse, m2)
+    } else {
+        // Fallback to mapped chain moments when every RQMC replicate had extreme weight sparsity.
+        let mut ch_m1 = vec![Vec::with_capacity(n_ch); moment_dim];
+        let mut ch_m2 = vec![Vec::with_capacity(n_ch); moment_dim];
+        for ch in &valid_chains {
+            let mut m1_c = vec![0.0_f64; moment_dim];
+            let mut m2_c = vec![0.0_f64; moment_dim];
+            let mut cnt = 0_usize;
+            for x in ch.iter().step_by(p_stride) {
+                let (m1_x, m2_x) = map_moments(x)?;
+                for j in 0..moment_dim {
+                    m1_c[j] += m1_x[j];
+                    m2_c[j] += m2_x[j];
+                }
+                cnt += 1;
+            }
+            let nf = cnt.max(1) as f64;
+            for j in 0..moment_dim {
+                ch_m1[j].push(m1_c[j] / nf);
+                ch_m2[j].push(m2_c[j] / nf);
+            }
+        }
+        let cf = n_ch as f64;
+        let mut m1 = Vec::with_capacity(moment_dim);
+        let mut mcse = Vec::with_capacity(moment_dim);
+        let mut m2 = Vec::with_capacity(moment_dim);
+        for j in 0..moment_dim {
+            m1.push(ch_m1[j].iter().sum::<f64>() / cf);
+            mcse.push(if n_ch >= 2 {
+                variance(&ch_m1[j]).sqrt() / cf.sqrt()
+            } else {
+                f64::NAN
+            });
+            m2.push(ch_m2[j].iter().sum::<f64>() / cf);
+        }
+        (m1, mcse, m2)
+    };
+
+    let normalization_provenance = target.normalization();
+    let is_absolute_evidence = matches!(normalization_provenance, NormalizationProvenance::Exact);
+    let ess = kish_ess(&normalize_log_weights(&all_lw));
+    let psis_khat = compute_hz_psis(&all_lw, TiedWeightsPolicy::Undefined)
+        .k_hat
+        .unwrap_or(f64::NAN);
+
+    Ok(IntegralEstimateSummary {
+        normalization_provenance,
+        is_absolute_evidence,
+        absolute_log_z_hat: is_absolute_evidence.then_some(log_z_hat),
+        log_z_hat,
+        log_z_mcse,
+        mean_estimate,
+        mean_mcse,
+        second_moment_estimate,
+        kish_ess: ess,
+        psis_khat,
+        defensive_alpha,
+        n_replicates: 2 * n_reps_per_fold,
+        points_per_replicate: points_per_rep,
+        total_evals,
+    })
+}
+
+/// Cross-fitted 2-fold optimal Meng–Wong bridge sampling + RQMC integral estimator in identity
+/// coordinates (`x`, `x^2`).
+///
+/// # Errors
+/// See [`run_cross_fit_bridge_integral_estimate_mapped`].
+pub fn run_cross_fit_bridge_integral_estimate<T: Target + Sync>(
+    target: &T,
+    chains: &[Vec<Vec<f64>>],
+    contract: OutputContract,
+    seed: u64,
+    budget: u64,
+) -> Result<IntegralEstimateSummary, VNextError> {
+    let dim = target.dim();
+    run_cross_fit_bridge_integral_estimate_mapped(
+        target,
+        chains,
+        contract,
+        seed,
+        budget,
+        dim,
+        |x| {
+            let m2 = x.iter().map(|v| v * v).collect();
+            Ok((x.to_vec(), m2))
+        },
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1444,5 +2429,122 @@ mod tests {
             (prop_diag.log_pdf_from_whitened(sq) - prop_dense.log_pdf_from_whitened(sq)).abs()
                 < 1e-13
         );
+    }
+
+    /// Exact normalized 10D Neal funnel: `v ~ N(0, 1.5^2)`, `x_i | v ~ N(0, exp(v))` (`log Z = 0`).
+    struct NealFunnel10D;
+
+    impl Target for NealFunnel10D {
+        fn dim(&self) -> usize {
+            10
+        }
+        fn log_density(&self, x: &[f64]) -> f64 {
+            let v = x[0];
+            let lp_v = -HALF_LN_2PI - 1.5_f64.ln() - 0.5 * (v / 1.5).powi(2);
+            let inv_var = (-v).exp();
+            let sq: f64 = x[1..].iter().map(|xi| xi * xi).sum();
+            let lp_x = -9.0 * HALF_LN_2PI - 4.5 * v - 0.5 * sq * inv_var;
+            lp_v + lp_x
+        }
+        fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
+            let v = x[0];
+            let inv_var = (-v).exp();
+            let sq: f64 = x[1..].iter().map(|xi| xi * xi).sum();
+            grad[0] = -v / (1.5 * 1.5) - 4.5 + 0.5 * sq * inv_var;
+            for j in 1..10 {
+                grad[j] = -x[j] * inv_var;
+            }
+            self.log_density(x)
+        }
+    }
+
+    #[test]
+    fn cross_fit_bridge_recovers_10d_neal_funnel_without_negative_bias() {
+        let target = NealFunnel10D;
+        let mut lzs = Vec::new();
+        let mut covered = 0_usize;
+        for seed in 1_u64..=10 {
+            // Draw 4 independent chains x 500 exact funnel samples.
+            let mut chains = Vec::with_capacity(4);
+            for c in 0..4_u32 {
+                let mut rng = Substream::new(seed * 100 + 7, PhaseDomain::Pilot, c, 0);
+                let mut ch = Vec::with_capacity(500);
+                for _ in 0..500 {
+                    let v = 1.5 * rng.normal_f64();
+                    let sd = (0.5 * v).exp();
+                    let mut x = Vec::with_capacity(10);
+                    x.push(v);
+                    for _ in 1..10 {
+                        x.push(sd * rng.normal_f64());
+                    }
+                    ch.push(x);
+                }
+                chains.push(ch);
+            }
+            let summary = run_cross_fit_bridge_integral_estimate(
+                &target,
+                &chains,
+                OutputContract::IntegralEstimate,
+                seed,
+                8_192,
+            )
+            .expect("cross-fit bridge succeeds on 10D Neal funnel");
+            assert!(summary.log_z_hat.is_finite());
+            assert!(summary.log_z_mcse.is_finite() && summary.log_z_mcse > 0.0);
+            if summary.log_z_hat.abs() <= 2.0 * summary.log_z_mcse {
+                covered += 1;
+            }
+            lzs.push(summary.log_z_hat);
+        }
+        let mean_lz = lzs.iter().sum::<f64>() / (lzs.len() as f64);
+        assert!(
+            mean_lz.abs() < 0.03,
+            "10D Neal funnel bridge estimate biased: mean_lz={mean_lz:.5} (lzs={lzs:?})"
+        );
+        assert!(
+            covered >= 8,
+            "10D Neal funnel 95% CI under-covered: {covered}/10 (lzs={lzs:?})"
+        );
+    }
+
+    #[test]
+    fn cross_fit_bridge_calibrated_se_on_4d_correlated_gaussian() {
+        let target = CorrelatedGaussian4D::new();
+        let mut lzs = Vec::new();
+        let mut covered = 0_usize;
+        for seed in 1_u64..=12 {
+            let mut chains = Vec::with_capacity(4);
+            for c in 0..4_u32 {
+                let mut rng = Substream::new(seed * 53 + 11, PhaseDomain::Pilot, c, 0);
+                let mut ch = Vec::with_capacity(250);
+                for _ in 0..250 {
+                    let z = [
+                        rng.normal_f64(),
+                        rng.normal_f64(),
+                        rng.normal_f64(),
+                        rng.normal_f64(),
+                    ];
+                    let delta = linalg::mul_lower(&target.chol, 4, &z);
+                    ch.push((0..4).map(|j| target.mu[j] + delta[j]).collect());
+                }
+                chains.push(ch);
+            }
+            let summary = run_cross_fit_bridge_integral_estimate(
+                &target,
+                &chains,
+                OutputContract::IntegralEstimate,
+                seed,
+                4_096,
+            )
+            .expect("cross-fit bridge succeeds on 4D Gaussian");
+            assert!(summary.log_z_hat.abs() < 0.03, "lz={}", summary.log_z_hat);
+            if summary.log_z_hat.abs() <= 2.0 * summary.log_z_mcse {
+                covered += 1;
+            }
+            lzs.push(summary.log_z_hat);
+        }
+        let mean_lz = lzs.iter().sum::<f64>() / (lzs.len() as f64);
+        assert!(mean_lz.abs() < 0.01, "mean_lz={mean_lz:.5}");
+        assert!(covered >= 10, "4D Gaussian 95% CI coverage={covered}/12");
     }
 }
