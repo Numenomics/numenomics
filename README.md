@@ -204,11 +204,9 @@ let result = run_nuts_plan_parallel(prepared, &NutsConfig::default())?;
 | [`numenomics-syntax`](crates/numenomics-syntax/src/lib.rs) | `.num` lexer, span-preserving parser, canonical formatter, and module/submodel resolver (portable to `wasm32`) |
 | [`numenomics-model`](crates/numenomics-model/src/lib.rs) | `ModelGraph` v2 IR, typed supports, dimensions, and stage checks (portable to `wasm32`) |
 | [`numenomics-engine`](crates/numenomics-engine/src/lib.rs) | Top-level Rust facade, versioned `cascade` module, `numenomics-worker` binary, and runnable examples |
-| [`numenomics-vnext`](crates/numenomics-vnext/src/lib.rs) | Cascade v0.8 (`cascade::v06`, default), Cascade v0.5 (`cascade`), and Cascade v0.3 (`tce`, structural dispatcher, `StateGraph` MBAR) |
+| [`numenomics-cascade`](crates/numenomics-cascade/src/lib.rs) | Cascade v0.8 two-layer posterior inference engine (`cascade::engine`, default) and Cascade v0.5 (`cascade`, CGTT + ROW-MHMC + multi-chart bridge) |
 | [`numenomics-algo`](crates/numenomics-algo/src/lib.rs) | NUTS, MAMS, importance sampling, and specialized samplers (`default-features = false` portable to `wasm32`) |
-| [`cascade-next`](crates/cascade-next/src/lib.rs) | Cascade v0.4 frozen-transport and conditional-shell kernels |
 | [`numenomics-sbi`](crates/numenomics-sbi/src/lib.rs) | `Prism` simulation-based posterior estimation and `DeFinettiEpistemicPFN` joint predictive networks |
-| [`numenomics-cert-pdmp`](crates/numenomics-cert-pdmp/src/lib.rs) | Certified bounds and piecewise deterministic Markov process samplers |
 | [`numenomics-ir`](crates/numenomics-ir/src/lib.rs) | Factor-graph intermediate representation and exact structural reductions |
 | [`numenomics-gpu`](crates/numenomics-gpu/src/lib.rs) | Vulkan (`wgpu` + `SHADER_F64`) compute kernels, Spatial-JIT Krylov–Magnus, Speculative HMC, and batched SoA ROW-MHMC |
 | [`numenomics-stan`](crates/numenomics-stan/src/lib.rs) | BridgeStan C ABI loader and process-isolated worker pool |

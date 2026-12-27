@@ -20,6 +20,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
+use numenomics_cascade::cascade::engine::{
+    CascadeConfig, CascadeDiagnostics, OutputContract, run_cascade,
+};
+use numenomics_cascade::target::Target;
 use numenomics_core::oracle::NormalizationProvenance;
 use numenomics_model::{
     Atom, DecisionStatus, DistFamily, Dtype, ExprKind, FactorKind, Model, Outcome, Posterior, Size,
@@ -31,10 +35,6 @@ use numenomics_passes::{
 };
 use numenomics_stan_import::import_stan;
 use numenomics_syntax::{ModuleRegistry, compile_source};
-use numenomics_vnext::cascade::engine::{
-    CascadeConfig, CascadeDiagnostics, OutputContract, run_cascade,
-};
-use numenomics_vnext::target::Target;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -174,7 +174,7 @@ pub struct NativeRunConfig {
     /// Request `OutputContract::IntegralEstimate` for `log_z` (only honored when provenance is `Exact`).
     pub with_evidence: bool,
     /// Optional forced Cascade kernel (for matched-sampler ablations).
-    pub force_kernel: Option<numenomics_vnext::cascade::engine::CascadeKernel>,
+    pub force_kernel: Option<numenomics_cascade::cascade::engine::CascadeKernel>,
 }
 
 impl Default for NativeRunConfig {

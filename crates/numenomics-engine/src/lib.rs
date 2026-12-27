@@ -11,7 +11,6 @@
 
 pub mod native_cascade;
 pub mod stan_lift;
-pub mod vnext_accel;
 
 pub use native_cascade::{
     BenchOutput, CascadeRegime, NativeCascadeSession, NativeRunConfig, NativeRunResult,
@@ -20,7 +19,7 @@ pub use native_cascade::{
 };
 
 pub use numenomics_algo as algo;
-pub use numenomics_cert_pdmp as cert_pdmp;
+pub use numenomics_cascade as cascade_core;
 pub use numenomics_core as core;
 pub use numenomics_diag as diag;
 pub use numenomics_gpu as gpu;
@@ -28,47 +27,28 @@ pub use numenomics_ir as ir;
 pub use numenomics_sbi as sbi;
 pub use numenomics_sbi::prism;
 pub use numenomics_stan as stan;
-pub use numenomics_vnext as vnext;
-pub use vnext_accel::{EngineSoaBackend, StanVNextSession};
 
 /// **Cascade** posterior inference namespace.
 ///
 /// The root [`cascade`] module re-exports the current default two-layer engine
 /// ([`cascade::CascadeConfig`] / [`cascade::run_cascade`] /
-/// [`cascade::run_cascade_with_model`]), while historical releases live under
-/// [`cascade::v05`], [`cascade::v04`], [`cascade::v03`], and [`cascade::v02`].
+/// [`cascade::run_cascade_with_model`]) and [`cascade::target`], while earlier
+/// addressable releases live under [`cascade::v05`] and [`cascade::v02`].
 pub mod cascade {
     /// Current default Cascade engine: Layer-1 Adaptive-WALNUTS + black-box funnel &
     /// conditional-Gaussian transports + ELBO Scout stacked with Layer-2 always-on white-box
     /// `ModelGraph` structural passes (Pass 0 affine peeling, Pass 1 structural non-centering
     /// & group whitening, Pass 2 certified Schur / Woodbury / GP collapse) and explicit
     /// `OutputContract` separation.
-    pub use numenomics_vnext::cascade::engine::*;
+    pub use numenomics_cascade::cascade::engine::*;
 
-    /// Backwards-compatible alias matching the default [`cascade`] root.
-    pub mod v06 {
-        pub use numenomics_vnext::cascade::engine::*;
-    }
+    /// Target trait and adapters (`FnTarget`, `GraphTarget`, `SyncOracleTarget`,
+    /// `SyncHvpOracleTarget`).
+    pub use numenomics_cascade::target;
 
     /// Cascade v0.5: two-phase CGTT + ROW-MHMC / WALNUTS-NUTS / Multi-Chart Bridge engine.
     pub mod v05 {
-        pub use numenomics_vnext::cascade::*;
-    }
-
-    /// Cascade v0.4: frozen-transport and conditional-shell prototypes (`cascade-next`).
-    pub mod v04 {
-        pub use cascade_next::*;
-    }
-
-    /// Cascade v0.3: Tempered Coupled Ensemble (`TCE`) and structural dispatcher (`numenomics-vnext`).
-    pub mod v03 {
-        pub use numenomics_vnext::{
-            CertifiedScope, ClaimDomain, ClaimKind, ClaimResult, EvidenceTier, FastApproxResult,
-            GlsSolution, HardwareProfile, IncompleteResult, InferenceOutcome, MbarSolution,
-            ModelInput, RequestedTier, Route, RouteDecision, SoaBackend, SoaCheesOutput,
-            StateGraph, TceConfig, TceOutput, TvSubject, UnresolvedClaim, UserContract, VNextError,
-            VNextResult, dispatch, infer, infer_fast_approx, infer_sbi, tce,
-        };
+        pub use numenomics_cascade::cascade::*;
     }
 
     /// Cascade v0.2: discrete five-route Cascade sampler (`numenomics-algo::cascade`).
@@ -76,13 +56,6 @@ pub mod cascade {
         pub use numenomics_algo::cascade::*;
     }
 }
-
-pub use numenomics_vnext::{
-    CertifiedScope, ClaimDomain, FastApproxResult, HardwareProfile, IncompleteResult,
-    InferenceOutcome, ModelInput, Route, RouteDecision, TvSubject, UserContract, VNextError,
-    VNextResult, dispatch as dispatch_vnext, infer as infer_vnext,
-    infer_fast_approx as infer_vnext_fast_approx, infer_sbi as infer_vnext_sbi,
-};
 
 pub use numenomics_algo::cascade::{
     CascadeConfig, CascadeOutcome, CascadeRoute, DefensiveMixture, HighDPolicy, RoutingGate,

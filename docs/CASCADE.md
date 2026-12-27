@@ -1,25 +1,23 @@
 # Cascade versions and Rust guides
 
-Numenomics organizes **Cascade** under the versioned `numenomics_engine::cascade` namespace. The root module always re-exports the current default release (`v06`), while earlier releases stay addressable under explicit version submodules (`v05`, `v04`, `v03`, `v02`) for reproducibility and side-by-side comparison in [Inference Atlas](https://atlas.numenomics.com) and [APIN](https://apin.numenomics.com).
+Numenomics organizes **Cascade** under the versioned `numenomics_engine::cascade` namespace. The root module always re-exports the current default release (`numenomics-cascade`), while earlier releases stay addressable under explicit version submodules (`v05`, `v02`) for reproducibility and side-by-side comparison in [Inference Atlas](https://atlas.numenomics.com) and [APIN](https://apin.numenomics.com).
 
 ## Versioned Cascade modules
 
 | Module | Release | Entry points | Reference |
 | :--- | :--- | :--- | :--- |
-| `numenomics_engine::cascade` / `cascade::v06` | **Cascade v0.8** (default) | `run_cascade_v06`, `run_cascade_v06_with_model`, `V06RunConfig`, `OutputContract`, `ModelGraph` | Layer-1 Adaptive-WALNUTS + `FrozenStudentImh` heavy-tail fast path (black-box `CondGaussianTransport` + `SubspaceFunnel` + `ChildFunnels`, smooth early exit & WALNUTS disable) + Layer-2 Always-On White-Box IR (`stanc3 --debug-mir` → `ModelGraph`, Schur + Woodbury collapse, plate-shared metrics) |
+| `numenomics_engine::cascade` | **Cascade v0.8** (default) | `run_cascade`, `run_cascade_with_model`, `CascadeConfig`, `OutputContract`, `ModelGraph` | Layer-1 Adaptive-WALNUTS + `FrozenStudentImh` heavy-tail fast path (black-box `CondGaussianTransport` + `SubspaceFunnel` + `ChildFunnels`, smooth early exit & WALNUTS disable) + Layer-2 Always-On White-Box IR (`stanc3 --debug-mir` → `ModelGraph`, Schur + Woodbury collapse, plate-shared metrics) |
 | `numenomics_engine::cascade::v05` | **Cascade v0.5** | `run_cascade`, `run_cascade_with_plan`, `fit_cascade_plan`, `CascadePlan`, `CascadeRunConfig` | [Paper 16](https://papers.numenomics.com/html/16-sota-posterior-engine.html) |
-| `numenomics_engine::cascade::v04` | **Cascade v0.4** | `shell_plan`, `sample_shell`, `sample_slices`, `sample_hmc` | Frozen-transport & conditional-shell prototypes (`cascade-next`) |
-| `numenomics_engine::cascade::v03` | **Cascade v0.3** | `infer`, `infer_fast_approx`, `infer_sbi`, `dispatch`, `tce::run_tce` | [Paper 15](https://papers.numenomics.com/html/15-cascade.html) |
 | `numenomics_engine::cascade::v02` | **Cascade v0.2** | `run_cascade_parallel`, `run_cascade_local`, `CascadeConfig` | Discrete five-route baseline (`numenomics-algo::cascade`) |
 
 ### Running Cascade v0.8 (default)
 
 ```rust
+use numenomics_engine::cascade::target::FnTarget;
 use numenomics_engine::cascade::{
-    OutputContract, V06RunConfig, run_cascade_v06, run_cascade_v06_with_model,
+    CascadeConfig, OutputContract, run_cascade, run_cascade_with_model,
 };
 use numenomics_engine::ir::ModelGraph;
-use numenomics_engine::vnext::target::FnTarget;
 
 let target = FnTarget::new(
     4,
@@ -144,8 +142,8 @@ Under a time limit, the search may use up the warmup window but no more. The ker
 ### Running Cascade v0.5 (addressable legacy release)
 
 ```rust
+use numenomics_engine::cascade::target::FnTarget;
 use numenomics_engine::cascade::v05::{CascadeRunConfig, run_cascade};
-use numenomics_engine::vnext::target::FnTarget;
 
 let target = FnTarget::new(
     4,

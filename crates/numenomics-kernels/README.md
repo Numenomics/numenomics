@@ -2,7 +2,7 @@
 
 Zero-dependency `#![no_std]` leaf crate holding the discrete, bit-level, and index-arithmetic primitives whose compiled MIR is deductively verified by [`cargo-anneal`](https://github.com/google/anneal) (`proofs/`) and dynamically checked under Miri.
 
-Every production crate (`numenomics-core`, `numenomics-algo`, `numenomics-vnext`, `numenomics-gpu`, `numenomics-sbi`) calls directly into `numenomics-kernels`, eliminating cross-repository source copies: the exact `.rs` files compiled into `numenomics` are the exact files `cargo anneal verify` extracts MIR from.
+Every production crate (`numenomics-core`, `numenomics-algo`, `numenomics-cascade`, `numenomics-gpu`, `numenomics-sbi`) calls directly into `numenomics-kernels`, eliminating cross-repository source copies: the exact `.rs` files compiled into `numenomics` are the exact files `cargo anneal verify` extracts MIR from.
 
 ## Verified Modules
 

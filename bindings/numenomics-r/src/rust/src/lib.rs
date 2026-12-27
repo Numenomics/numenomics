@@ -28,7 +28,7 @@ use numenomics_engine::cascade::{CascadeConfig, CascadeOutput, run_cascade_with_
 use numenomics_engine::ir::ModelGraph;
 use numenomics_engine::stan::{gq_seed_from_root, model_construction_seed_from_root};
 use numenomics_engine::stan_lift::{StanSource, lift_stan_model};
-use numenomics_engine::vnext::target::{SyncHvpOracleTarget, SyncOracleTarget, Target};
+use numenomics_engine::cascade::target::{SyncHvpOracleTarget, SyncOracleTarget, Target};
 use numenomics_engine::{
     BridgeStanConfig, BridgeStanOracle, NonThreadedPolicy, NutsConfig, run_nuts_local_with_config,
     run_nuts_parallel,

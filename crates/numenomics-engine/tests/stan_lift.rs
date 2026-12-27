@@ -5,10 +5,10 @@ use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 
+use numenomics_engine::cascade::target::FnTarget;
 use numenomics_engine::cascade::{CascadeConfig, run_cascade_with_model};
 use numenomics_engine::ir::DensityScratch;
 use numenomics_engine::stan_lift::{StanLift, StanSource, lift_stan_model};
-use numenomics_engine::vnext::FnTarget;
 
 /// `x ~ std_normal()`, as `stanc --debug-mir` prints it without the metadata.
 const MIR: &str = "((functions_block ()) (input_vars ()) (prepare_data ())

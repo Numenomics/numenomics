@@ -393,7 +393,7 @@ pub struct PriorShiftDraws {
 /// Frozen, serializable Prism amortized posterior artifact.
 ///
 /// Implements [`ExternalProposalAdapter`] directly so `Arc<PrismArtifact>` integrates
-/// seamlessly with `numenomics_vnext::tce::sbi_bridge::DefensiveSbiProposal`.
+/// seamlessly with `numenomics_cascade::tce::proposal::ExternalProposal`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PrismArtifact {
     support: SupportTransform,

@@ -20,12 +20,10 @@ numenomics-stan-import = { path = "../numenomics-stan-import" }
 numenomics-syntax = { path = "../numenomics-syntax" }
 numenomics-diag = { path = "../numenomics-diag" }
 numenomics-algo = { path = "../numenomics-algo" }
-numenomics-cert-pdmp = { path = "../numenomics-cert-pdmp" }
 numenomics-sbi = { path = "../numenomics-sbi", features = ["parallel"] }
-numenomics-vnext = { path = "../numenomics-vnext" }
+numenomics-cascade = { path = "../numenomics-cascade" }
 numenomics-gpu = { path = "../numenomics-gpu" }
 numenomics-stan = { path = "../numenomics-stan" }
-cascade-next = { path = "../cascade-next" }
 rayon.workspace = true
 serde.workspace = true
 serde_json.workspace = true

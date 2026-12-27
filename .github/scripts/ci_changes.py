@@ -22,7 +22,7 @@ ALL_JOBS = (
     "msrv",
     "test_workspace",
     "test_ppl",
-    "test_vnext",
+    "test_cascade",
     "test_algo",
     "wasm",
     "bindings",
@@ -187,14 +187,14 @@ def compute_flags(root: pathlib.Path, base_sha: str, event_name: str) -> dict[st
                 stack.append(nxt)
 
     has_workspace_rust = bool(affected)
-    workspace_non_algo_vnext = affected - {"numenomics-algo", "numenomics-vnext"} - PPL_CRATES
+    workspace_non_algo_cascade = affected - {"numenomics-algo", "numenomics-cascade"} - PPL_CRATES
 
     return {
         "lint": has_workspace_rust,
         "msrv": has_workspace_rust,
-        "test_workspace": bool(workspace_non_algo_vnext),
+        "test_workspace": bool(workspace_non_algo_cascade),
         "test_ppl": bool(affected & PPL_CRATES),
-        "test_vnext": "numenomics-vnext" in affected,
+        "test_cascade": "numenomics-cascade" in affected,
         "test_algo": "numenomics-algo" in affected,
         "wasm": bool(affected & WASM_CRATES),
         "bindings": bindings_direct or bool(affected & BINDINGS_DEPS),

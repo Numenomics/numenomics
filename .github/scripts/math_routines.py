@@ -52,7 +52,6 @@ ALLOWED = {
         "outward-rounded intervals",
         "softplus sigmoid erf normal_lcdf lgamma polygamma log_add_exp logsumexp",
     ),
-    "crates/numenomics-cert-pdmp/src/enclosure.rs": ("outward-rounded intervals", "erf"),
     "crates/numenomics-ir/src/graph/expr.rs": (
         "builds expression nodes",
         "softplus sigmoid log_sigmoid normal_lcdf normal_lccdf log_add_exp log_diff_exp",
