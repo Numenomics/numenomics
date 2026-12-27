@@ -709,7 +709,9 @@ class TestLivePyMc(ModelTestCase):
         ]
         for case, build in enumerate(cases):
             with self.subTest(case=case):
-                self.assert_not_translated(build, ValueError, message, 0.0)
+                # PyMC >= 5.28 returns -inf for NegativeBinomial(mu=0) (older PyMC returned 0.0).
+                expected_logp = None if case == 1 else 0.0
+                self.assert_not_translated(build, ValueError, message, expected_logp)
 
     def test_constant_probability_vector(self) -> None:
         def constant() -> None:

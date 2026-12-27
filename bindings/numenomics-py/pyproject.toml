@@ -50,6 +50,10 @@ Issues = "https://github.com/Numenomics/numenomics/issues"
 
 [project.optional-dependencies]
 arviz = ["arviz>=0.18"]
+jax = ["jax>=0.4.30"]
+numpyro = ["jax>=0.4.30", "numpyro>=0.15"]
+pymc = ["pymc>=5.16"]
+bambi = ["bambi>=0.14", "pymc>=5.16"]
 dev = ["pytest>=8.0"]
 
 [tool.maturin]

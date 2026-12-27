@@ -24,7 +24,9 @@ use numenomics_core::golden::{
     CorrelatedGaussian, NealsFunnel, Rosenbrock2D, StandardNormal, StudentT,
 };
 use numenomics_core::oracle::{
-    DensityOracle, ExecutionAffinity, GradEvaluator, LocalOracle, SyncOracle,
+    CapabilitySet, DensityEvaluator, DensityOracle, DensitySemantics, DerivativeSource,
+    EvalOutcome, ExecutionAffinity, GradEvaluator, LocalOracle, OracleDescriptor, OracleError,
+    OracleKind, SyncOracle,
 };
 use numenomics_core::plan::{ExecutionDevice, InferencePlan};
 use numenomics_core::result::{ChainDrawsArchive, InferenceResult, ResultPayload};
@@ -34,19 +36,23 @@ use numenomics_engine::{
     run_jet_sheaf_local, run_nuts_local_with_config, run_nuts_parallel,
 };
 use numenomics_lower::{
-    DEFAULT_POWER_SCALE_ALPHA, LooResult, NumFit, PosteriorSbcConfig, PredictData, PredictKind,
-    SampleConfig, SbcConfig, SbcMode, audit_plan, compute_loo, loo_compare,
+    DEFAULT_POWER_SCALE_ALPHA, LooResult, NumFit, PointwiseLogLik, PosteriorSbcConfig, PredictData,
+    PredictKind, SampleConfig, SbcConfig, SbcMode, audit_plan, compute_loo, loo_compare,
     power_scale_sensitivity, predict_with_kind, replay_plan_certificates, run_posterior_sbc,
     run_sbc, sample_posterior, stacking_weights,
 };
-use numenomics_model::{DecisionStatus, DimId, Dtype, Model, Size, VarDecl, VarKind};
+use numenomics_model::{
+    DecisionStatus, DimId, Dtype, FactorKind, FactorRole, Model, Outcome, Size, VarDecl, VarKind,
+};
 use numenomics_passes::{BoundData, CompileOptions, ReducedPosterior, compile_plan};
+use numenomics_ref::{DataEnv, ParamEnv, RefInterpreter};
 use numenomics_stan_import::import_stan as stan_import_to_num;
 use numenomics_syntax::{CompileError, ModuleRegistry, compile_source, format_source};
 use numpy::npyffi::{
     NPY_ARRAY_F_CONTIGUOUS, NPY_ARRAY_WRITEABLE, NPY_TYPES, NpyTypes, PY_ARRAY_API, PyArrayObject,
     get_type_object, npy_intp,
 };
+use numpy::{PyArray1, PyReadonlyArray1};
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyCapsule, PyDict};
@@ -253,6 +259,8 @@ fn chain_draws_result_to_py<'py>(
     out.set_item("split_rank_rhat", &diagnostics.split_rank_rhat)?;
     out.set_item("ess_bulk", &diagnostics.ess_bulk)?;
     out.set_item("ess_tail", &diagnostics.ess_tail)?;
+    out.set_item("mcse", &diagnostics.mcse)?;
+    out.set_item("e_bfmi", &diagnostics.e_bfmi)?;
     Ok(out)
 }
 
@@ -589,6 +597,51 @@ fn run_stan_nuts<'py>(
 // PPL native bindings (`.num` check/fmt/explain/sample/audit, Stan import, `.numfit` predict)
 // ---------------------------------------------------------------------------
 
+fn flatten_json_ints(key: &str, val: &Value, out: &mut Vec<i64>) -> Result<(), String> {
+    match val {
+        Value::Array(arr) => {
+            for elem in arr {
+                flatten_json_ints(key, elem, out)?;
+            }
+            Ok(())
+        }
+        Value::Number(n) => {
+            let v = n
+                .as_i64()
+                .ok_or_else(|| format!("expected integer for `{key}`, got {n}"))?;
+            out.push(v);
+            Ok(())
+        }
+        Value::Bool(b) => {
+            out.push(i64::from(*b));
+            Ok(())
+        }
+        other => Err(format!("expected integer for `{key}`, got {other}")),
+    }
+}
+
+fn flatten_json_reals(key: &str, val: &Value, out: &mut Vec<f64>) -> Result<(), String> {
+    match val {
+        Value::Array(arr) => {
+            for elem in arr {
+                flatten_json_reals(key, elem, out)?;
+            }
+            Ok(())
+        }
+        Value::Number(n) => {
+            let f = n
+                .as_f64()
+                .ok_or_else(|| format!("expected number for `{key}`, got {n}"))?;
+            if !f.is_finite() {
+                return Err(format!("non-finite number for `{key}`"));
+            }
+            out.push(f);
+            Ok(())
+        }
+        other => Err(format!("expected number for `{key}`, got {other}")),
+    }
+}
+
 fn ppl_parse_bound_data(data_json: &str, model: &Model) -> Result<BoundData, String> {
     let val: Value =
         serde_json::from_str(data_json).map_err(|e| format!("invalid data JSON: {e}"))?;
@@ -615,33 +668,20 @@ fn ppl_parse_bound_data(data_json: &str, model: &Model) -> Result<BoundData, Str
         }
         let is_int = model
             .var_by_name(key)
-            .is_some_and(|v| matches!(v.ty.dtype, Dtype::Int | Dtype::Index(_)));
+            .is_some_and(|v| matches!(v.ty.dtype, Dtype::Int | Dtype::Index(_) | Dtype::Bool));
         let is_dyn_dim = model.dims.iter().any(|d| match &d.size {
             Size::Dynamic(dn) => dn == key || d.name == *key,
             Size::Static(_) => false,
         });
         match item {
-            Value::Array(arr) => {
+            Value::Array(_) => {
                 if is_int {
-                    let mut ints = Vec::with_capacity(arr.len());
-                    for (i, e) in arr.iter().enumerate() {
-                        ints.push(
-                            e.as_i64()
-                                .ok_or_else(|| format!("expected integer for `{key}[{i}]`"))?,
-                        );
-                    }
+                    let mut ints = Vec::new();
+                    flatten_json_ints(key, item, &mut ints)?;
                     bound.ints.insert(key.clone(), ints);
                 } else {
-                    let mut reals = Vec::with_capacity(arr.len());
-                    for (i, e) in arr.iter().enumerate() {
-                        let f = e
-                            .as_f64()
-                            .ok_or_else(|| format!("expected number for `{key}[{i}]`"))?;
-                        if !f.is_finite() {
-                            return Err(format!("non-finite number for `{key}[{i}]`"));
-                        }
-                        reals.push(f);
-                    }
+                    let mut reals = Vec::new();
+                    flatten_json_reals(key, item, &mut reals)?;
                     bound.reals.insert(key.clone(), reals);
                 }
             }
@@ -667,6 +707,9 @@ fn ppl_parse_bound_data(data_json: &str, model: &Model) -> Result<BoundData, Str
                     }
                     bound.reals.insert(key.clone(), vec![f]);
                 }
+            }
+            Value::Bool(b) if is_int => {
+                bound.ints.insert(key.clone(), vec![i64::from(*b)]);
             }
             other => {
                 return Err(format!(
@@ -1206,6 +1249,360 @@ fn ppl_priorsense(py: Python<'_>, fit_json: &str, data_json: &str, alpha: f64) -
     })
 }
 
+fn bound_to_ref_data(bound: &BoundData) -> DataEnv {
+    DataEnv {
+        dim_sizes: bound.dim_sizes.clone(),
+        reals: bound.reals.clone(),
+        ints: bound.ints.clone(),
+    }
+}
+
+fn ppl_parse_params(params_json: &str) -> Result<ParamEnv, String> {
+    let val: Value =
+        serde_json::from_str(params_json).map_err(|e| format!("invalid params JSON: {e}"))?;
+    let obj = val
+        .as_object()
+        .ok_or_else(|| "JSON params root must be an object".to_owned())?;
+    let mut env = ParamEnv::new();
+    for (key, item) in obj {
+        let mut reals = Vec::new();
+        flatten_json_reals(key, item, &mut reals)?;
+        env.reals.insert(key.clone(), reals);
+    }
+    Ok(env)
+}
+
+/// Evaluate exact constrained joint log-density `log p(params, data)` of a `.num` model via
+/// `numenomics-ref`'s zero-shared-kernel `RefInterpreter`.
+#[pyfunction]
+#[pyo3(signature = (source, data_json, params_json, model=None))]
+fn ppl_log_density(
+    py: Python<'_>,
+    source: &str,
+    data_json: &str,
+    params_json: &str,
+    model: Option<&str>,
+) -> PyResult<String> {
+    py.detach(|| {
+        let m = compile_source(source, &ModuleRegistry::new(), model)
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let bound = ppl_parse_bound_data(data_json, &m).map_err(PyValueError::new_err)?;
+        let params = ppl_parse_params(params_json).map_err(PyValueError::new_err)?;
+        let ref_data = bound_to_ref_data(&bound);
+        let outcome = RefInterpreter::new(&m).eval_log_density(&ref_data, &params);
+        let doc = match outcome {
+            Outcome::Finite(v) => json!({ "status": "finite", "log_density": v }),
+            Outcome::OutsideSupport => json!({ "status": "outside_support" }),
+            Outcome::Fault {
+                kind,
+                message,
+                site,
+            } => json!({
+                "status": "fault",
+                "kind": format!("{kind}"),
+                "site": site.to_string(),
+                "message": message,
+            }),
+        };
+        serde_json::to_string(&doc).map_err(|e| PyRuntimeError::new_err(e.to_string()))
+    })
+}
+
+fn observed_factor_name(model: &Model, value_expr: numenomics_model::ExprId, idx: usize) -> String {
+    let mut cur = value_expr;
+    loop {
+        let Some(node) = model.exprs.get(cur) else {
+            return format!("obs_{idx}");
+        };
+        match &node.kind {
+            numenomics_model::ExprKind::Atom {
+                atom: numenomics_model::Atom::Ref(vid),
+                ..
+            } => {
+                return model
+                    .var(*vid)
+                    .map_or_else(|| format!("obs_{idx}"), |v| v.name.clone());
+            }
+            numenomics_model::ExprKind::Gather { source, .. } => cur = *source,
+            _ => return format!("obs_{idx}"),
+        }
+    }
+}
+
+/// Evaluate pointwise observed log-likelihoods for every draw in a serialized `numfit/v1` artifact.
+#[pyfunction]
+fn ppl_log_likelihood(py: Python<'_>, fit_json: &str, data_json: &str) -> PyResult<String> {
+    py.detach(|| {
+        let fit = NumFit::from_json_str(fit_json).map_err(PyValueError::new_err)?;
+        let m = compile_source(
+            &fit.num_source,
+            &ModuleRegistry::new(),
+            Some(&fit.model_name),
+        )
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let bound = ppl_parse_bound_data(data_json, &m).map_err(PyValueError::new_err)?;
+        let ref_data = bound_to_ref_data(&bound);
+
+        // Map each parameter variable to its ordered column indices in `fit.draws`.
+        let mut var_cols: Vec<(String, Vec<usize>)> = Vec::new();
+        for var in &m.vars {
+            if var.kind != VarKind::Param {
+                continue;
+            }
+            let prefix = format!("{}[", var.name);
+            let mut cols: Vec<usize> = Vec::new();
+            for (c, col_name) in fit.param_names.iter().enumerate() {
+                if col_name == &var.name || col_name.starts_with(&prefix) {
+                    cols.push(c);
+                }
+            }
+            if !cols.is_empty() {
+                var_cols.push((var.name.clone(), cols));
+            }
+        }
+
+        // Collect observed factor names in model factor order.
+        let mut factor_names: Vec<String> = Vec::new();
+        let mut seen_counts: BTreeMap<String, usize> = BTreeMap::new();
+        for (idx, factor) in m.factors.iter().enumerate() {
+            if let FactorKind::Dist {
+                value,
+                role: FactorRole::Observed,
+                ..
+            } = &factor.kind
+            {
+                let base = observed_factor_name(&m, *value, idx);
+                let count = seen_counts.entry(base.clone()).or_insert(0);
+                let unique = if *count == 0 {
+                    base
+                } else {
+                    format!("{base}_{count}")
+                };
+                *count += 1;
+                factor_names.push(unique);
+            }
+        }
+
+        let n_draws = fit.draws.len();
+        let mut by_name: BTreeMap<String, Vec<Vec<f64>>> = BTreeMap::new();
+        for name in &factor_names {
+            by_name.insert(name.clone(), Vec::with_capacity(n_draws));
+        }
+
+        for row in &fit.draws {
+            let mut params = ParamEnv::new();
+            for (vname, cols) in &var_cols {
+                let vals: Vec<f64> = cols.iter().map(|&c| row[c]).collect();
+                params.reals.insert(vname.clone(), vals);
+            }
+            let res = PointwiseLogLik
+                .eval(&m, &ref_data, &params)
+                .map_err(PyRuntimeError::new_err)?;
+            for (name, (_, vals)) in factor_names.iter().zip(res.by_factor) {
+                if let Some(slot) = by_name.get_mut(name) {
+                    slot.push(vals);
+                }
+            }
+        }
+
+        let doc = json!({
+            "chains": fit.chains,
+            "draws_per_chain": fit.draws_per_chain,
+            "obs_names": factor_names,
+            "log_likelihood": by_name,
+        });
+        serde_json::to_string(&doc).map_err(|e| PyRuntimeError::new_err(e.to_string()))
+    })
+}
+
+/// Caller-thread `DensityOracle` wrapping a Python `value_and_grad(theta_1d) -> (lp, grad_1d)`
+/// callback (e.g. `jax.jit(jax.value_and_grad(log_prob_fn))`) for black-box NUTS sampling.
+struct PyCallbackOracle<'py> {
+    py: Python<'py>,
+    callback: Bound<'py, PyAny>,
+    descriptor: OracleDescriptor,
+}
+
+struct PyCallbackEvaluator<'a, 'py> {
+    py: Python<'py>,
+    callback: &'a Bound<'py, PyAny>,
+    dim: usize,
+}
+
+impl LocalOracle for PyCallbackOracle<'_> {
+    fn descriptor(&self) -> OracleDescriptor {
+        self.descriptor.clone()
+    }
+}
+
+impl DensityOracle for PyCallbackOracle<'_> {
+    type Evaluator<'a>
+        = PyCallbackEvaluator<'a, 'a>
+    where
+        Self: 'a;
+
+    fn acquire_evaluator(&self) -> Result<Self::Evaluator<'_>, OracleError> {
+        Ok(PyCallbackEvaluator {
+            py: self.py,
+            callback: &self.callback,
+            dim: self.descriptor.dim,
+        })
+    }
+}
+
+impl PyCallbackEvaluator<'_, '_> {
+    fn eval_callback(&self, theta: &[f64]) -> Result<(f64, Vec<f64>), OracleError> {
+        if theta.len() != self.dim {
+            return Err(OracleError::DimensionMismatch {
+                expected: self.dim,
+                actual: theta.len(),
+            });
+        }
+        let arr = PyArray1::from_slice(self.py, theta);
+        let result = self
+            .callback
+            .call1((arr,))
+            .map_err(|e| OracleError::BackendFailure {
+                message: format!("Python log_prob/grad callback raised: {e}"),
+            })?;
+        let (lp, grad_obj): (f64, Bound<'_, PyAny>) =
+            result.extract().map_err(|e| OracleError::BackendFailure {
+                message: format!(
+                    "Python callback must return (float, 1D float64 array) of length {}: {e}",
+                    self.dim
+                ),
+            })?;
+        let grad: Vec<f64> = if let Ok(ro) = grad_obj.extract::<PyReadonlyArray1<'_, f64>>() {
+            ro.as_slice()
+                .map_err(|e| OracleError::BackendFailure {
+                    message: format!("callback gradient array must be contiguous float64: {e}"),
+                })?
+                .to_vec()
+        } else {
+            grad_obj
+                .extract::<Vec<f64>>()
+                .map_err(|e| OracleError::BackendFailure {
+                    message: format!("failed to extract float64 gradient vector: {e}"),
+                })?
+        };
+        if grad.len() != self.dim {
+            return Err(OracleError::DimensionMismatch {
+                expected: self.dim,
+                actual: grad.len(),
+            });
+        }
+        Ok((lp, grad))
+    }
+}
+
+impl DensityEvaluator for PyCallbackEvaluator<'_, '_> {
+    fn dim(&self) -> usize {
+        self.dim
+    }
+
+    fn log_density(&mut self, theta: &[f64]) -> Result<EvalOutcome<f64>, OracleError> {
+        let (lp, _) = self.eval_callback(theta)?;
+        if lp.is_finite() {
+            Ok(EvalOutcome::Finite(lp))
+        } else {
+            Ok(EvalOutcome::OutsideSupport)
+        }
+    }
+}
+
+impl GradEvaluator for PyCallbackEvaluator<'_, '_> {
+    fn log_density_grad(
+        &mut self,
+        theta: &[f64],
+        grad_out: &mut [f64],
+    ) -> Result<EvalOutcome<f64>, OracleError> {
+        if grad_out.len() != self.dim {
+            return Err(OracleError::DimensionMismatch {
+                expected: self.dim,
+                actual: grad_out.len(),
+            });
+        }
+        let (lp, grad) = self.eval_callback(theta)?;
+        if !lp.is_finite() || grad.iter().any(|g| !g.is_finite()) {
+            return Ok(EvalOutcome::OutsideSupport);
+        }
+        grad_out.copy_from_slice(&grad);
+        Ok(EvalOutcome::Finite(lp))
+    }
+}
+
+/// Run Multinomial NUTS on an arbitrary Python `value_and_grad(theta_1d) -> (lp, grad_1d)`
+/// callback (such as `jax.jit(jax.value_and_grad(log_prob_fn))`).
+#[pyfunction]
+#[pyo3(signature = (value_and_grad_fn, dim, n_chains=4, n_warmup=200, n_draws=200, seed=42, param_names=None, target_accept=0.8, max_tree_depth=10))]
+#[allow(clippy::too_many_arguments)]
+fn run_callback_nuts<'py>(
+    py: Python<'py>,
+    value_and_grad_fn: Bound<'py, PyAny>,
+    dim: usize,
+    n_chains: usize,
+    n_warmup: usize,
+    n_draws: usize,
+    seed: u64,
+    param_names: Option<Vec<String>>,
+    target_accept: f64,
+    max_tree_depth: usize,
+) -> PyResult<Bound<'py, PyDict>> {
+    if dim == 0 {
+        return Err(PyValueError::new_err("dim must be >= 1"));
+    }
+    if n_chains == 0 || n_draws == 0 {
+        return Err(PyValueError::new_err(
+            "n_chains and n_draws must both be >= 1",
+        ));
+    }
+    if !(0.0 < target_accept && target_accept < 1.0) {
+        return Err(PyValueError::new_err(format!(
+            "target_accept must be in (0, 1), got {target_accept}"
+        )));
+    }
+    let names = match param_names {
+        Some(v) => {
+            if v.len() != dim {
+                return Err(PyValueError::new_err(format!(
+                    "param_names length {} does not match dim {dim}",
+                    v.len()
+                )));
+            }
+            v
+        }
+        None => (0..dim).map(|i| format!("theta[{i}]")).collect(),
+    };
+    let descriptor = OracleDescriptor {
+        name: "jax_callback".to_owned(),
+        dim,
+        kind: OracleKind::Density(DensitySemantics::exact_lebesgue()),
+        affinity: ExecutionAffinity::CallerThreadOnly,
+        capabilities: CapabilitySet::LOG_DENSITY | CapabilitySet::GRAD,
+        grad_source: Some(DerivativeSource::ExactAd),
+        hessian_source: None,
+        param_names: names,
+    };
+    let oracle = PyCallbackOracle {
+        py,
+        callback: value_and_grad_fn,
+        descriptor,
+    };
+    let device = ExecutionDevice::cpu();
+    let plan = InferencePlan::nuts(n_chains, n_warmup, n_draws, seed);
+    let prepared = plan
+        .prepare(&oracle, &device)
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let cfg = NutsConfig {
+        target_accept,
+        max_tree_depth,
+        ..NutsConfig::default()
+    };
+    let result = run_nuts_local_with_config(prepared, &cfg)
+        .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+    chain_draws_result_to_py(py, &result)
+}
+
 #[pymodule]
 fn _numenomics(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(run_nuts_golden, m)?)?;
@@ -1213,12 +1610,15 @@ fn _numenomics(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(run_jet_sheaf_golden, m)?)?;
     m.add_function(wrap_pyfunction!(run_coalescence_golden, m)?)?;
     m.add_function(wrap_pyfunction!(run_stan_nuts, m)?)?;
+    m.add_function(wrap_pyfunction!(run_callback_nuts, m)?)?;
     m.add_function(wrap_pyfunction!(ppl_check, m)?)?;
     m.add_function(wrap_pyfunction!(ppl_format, m)?)?;
     m.add_function(wrap_pyfunction!(ppl_explain, m)?)?;
     m.add_function(wrap_pyfunction!(ppl_sample, m)?)?;
     m.add_function(wrap_pyfunction!(ppl_sbc, m)?)?;
     m.add_function(wrap_pyfunction!(ppl_audit, m)?)?;
+    m.add_function(wrap_pyfunction!(ppl_log_density, m)?)?;
+    m.add_function(wrap_pyfunction!(ppl_log_likelihood, m)?)?;
     m.add_function(wrap_pyfunction!(ppl_import_stan, m)?)?;
     m.add_function(wrap_pyfunction!(ppl_predict, m)?)?;
     m.add_function(wrap_pyfunction!(ppl_loo, m)?)?;

@@ -45,6 +45,7 @@ boundary of a continuous family, such as an `Exponential` observation of 0.
 from __future__ import annotations
 
 import math
+import re
 import warnings
 from contextlib import ExitStack
 from dataclasses import InitVar, dataclass, field
@@ -68,7 +69,38 @@ from .ppl import (
     dot,
     literal,
     ones,
+    select,
     zeros,
+)
+
+_PYMC_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_PYMC_NUM_KEYWORDS = frozenset(
+    {
+        "as",
+        "bool",
+        "emit",
+        "false",
+        "import",
+        "in",
+        "init",
+        "int",
+        "let",
+        "model",
+        "module",
+        "nested",
+        "observe",
+        "plate",
+        "positive",
+        "potential",
+        "real",
+        "return",
+        "scan",
+        "scan_all",
+        "seq",
+        "true",
+        "unit",
+        "with",
+    }
 )
 
 # ============================================================================
@@ -354,9 +386,17 @@ _BINARY_OPS: dict[str, Any] = {
     "mul": lambda a, b: a * b,
     "div": lambda a, b: a / b,
     "pow": lambda a, b: a**b,
+    "eq": lambda a, b: a.eq(b),
+    "ne": lambda a, b: Expr(f"({a.render()} != {b.render()})"),
+    "lt": lambda a, b: Expr(f"({a.render()} < {b.render()})"),
+    "le": lambda a, b: Expr(f"({a.render()} <= {b.render()})"),
+    "gt": lambda a, b: Expr(f"({a.render()} > {b.render()})"),
+    "ge": lambda a, b: Expr(f"({a.render()} >= {b.render()})"),
+    "and": lambda a, b: Expr(f"({a.render()} && {b.render()})"),
+    "or": lambda a, b: Expr(f"({a.render()} || {b.render()})"),
 }
 
-_BINARY_ALIASES = {"truediv": "div", "true_div": "div", "power": "pow"}
+_BINARY_ALIASES = {"truediv": "div", "true_div": "div", "power": "pow", "neq": "ne"}
 
 # PyMC / PyTensor name -> `.num` function
 _UNARY_FNS: dict[str, str] = {
@@ -575,7 +615,8 @@ def _packed_lower_triangle(var: Any) -> Any | None:
         return None
     base, packed, rows, cols = inputs
     n = var.type.shape[0]
-    if tuple(var.owner.op.idx_list) != (0, 1) or n is None or not _is_zero_matrix(base, n):
+    idx_list = getattr(var.owner.op, "idx_list", (0, 1))
+    if tuple(idx_list) != (0, 1) or n is None or not _is_zero_matrix(base, n):
         return None
     if str(base.dtype) not in ("float32", "float64"):  # an integer base truncates `packed`
         return None
@@ -731,12 +772,63 @@ class _PyMcTranslator:
         self.untranslatable: dict[str, str] = {}
         self.det_exprs: dict[str, Any] = {}
         self.sites: dict[str, _Site] = {}
+        # PyMC -> valid `.num` identifier map (populated only when sanitization is needed,
+        # plus identity entries for easy lookup) and extracted concrete data arrays.
+        self.used_num_names: set[str] = set()
+        self.name_map: dict[str, str] = {}
+        self.extracted_data: dict[str, Any] = {}
+        self._lifted_const_counter = 0
+        self._lifted_const_cache: dict[tuple[Any, ...], str] = {}
+        self._current_target_dims: tuple[str, ...] = ()
+
+    def _num_ident(self, raw_name: str) -> str:
+        """Return a valid `.num` identifier for `raw_name`, keeping valid names unchanged."""
+        if raw_name in self.name_map:
+            return self.name_map[raw_name]
+        if _PYMC_IDENT_RE.fullmatch(raw_name) and raw_name not in _PYMC_NUM_KEYWORDS:
+            self.name_map[raw_name] = raw_name
+            self.used_num_names.add(raw_name)
+            return raw_name
+        cleaned = re.sub(r"[^A-Za-z0-9_]", "_", raw_name)
+        if not cleaned or cleaned[0].isdigit() or cleaned in _PYMC_NUM_KEYWORDS:
+            cleaned = f"v_{cleaned}"
+        candidate = cleaned
+        suffix = 1
+        while candidate in self.used_num_names or candidate in _PYMC_NUM_KEYWORDS:
+            candidate = f"{cleaned}_{suffix}"
+            suffix += 1
+        self.used_num_names.add(candidate)
+        self.name_map[raw_name] = candidate
+        return candidate
+
+    def _lift_const_data(
+        self, arr: Any, dims: tuple[str, ...], *, is_int: bool = False, hint: str = "const"
+    ) -> PyMcExpr:
+        """Lift a constant array into a `.num` data variable and record its values."""
+        key = (tuple(arr.shape), str(arr.dtype), arr.tobytes(), dims, is_int)
+        cached = self._lifted_const_cache.get(key)
+        if cached is not None:
+            return PyMcExpr("ref", name=cached)
+        self._lifted_const_counter += 1
+        raw = f"{hint}_{self._lifted_const_counter}"
+        while raw in self.dims or raw in self.used_num_names:
+            self._lifted_const_counter += 1
+            raw = f"{hint}_{self._lifted_const_counter}"
+        name = self._num_ident(raw)
+        self._lifted_const_cache[key] = name
+        self.dims[name] = dims
+        self.data_types[name] = Int if is_int else Real
+        self.extracted_data[name] = (
+            arr.astype("int64").tolist() if is_int else arr.astype("float64").tolist()
+        )
+        return PyMcExpr("ref", name=name)
 
     # ---------------------------------------------------------------- driver
 
     def translate(self) -> ModelBuilder:
         for var in (*self.data, *self.free, *self.observed, *self.dets):
             self.registry[str(var.name)] = var
+            self._num_ident(str(var.name))
         self._register_data()
         self._register_rvs()
         dets = [det for det in self.dets if str(det.name) not in self.lkj_dets]
@@ -746,25 +838,66 @@ class _PyMcTranslator:
         for det in dets:
             name = str(det.name)
             inner = det.expr if isinstance(det, PyMcExpr) else det
-            expr = self._normalize(inner, definition=True)
-            self.det_exprs[name] = expr
             declared = self._declared_dims(det)
+            prev_target = self._current_target_dims
+            self._current_target_dims = declared
+            try:
+                expr = self._normalize(inner, definition=True)
+            finally:
+                self._current_target_dims = prev_target
+            self.det_exprs[name] = expr
             if declared:
                 self._check_dims(name, expr, declared)
             # `.num` infers the dims of a binding from its expression.
             self.dims[name] = declared if isinstance(expr, Expr) else self._dims_of(expr)
         for rv in (*self.free, *self.observed):
-            self.sites[str(rv.name)] = self._site(rv)
+            prev_target = self._current_target_dims
+            self._current_target_dims = self.dims.get(str(rv.name), ())
+            try:
+                self.sites[str(rv.name)] = self._site(rv)
+            finally:
+                self._current_target_dims = prev_target
         self._infer_index_types()
 
+        dim_sizes_out: dict[str, int] = {}
         for dim in self.coords:
-            (self.out.dim_seq if dim in self.seq_dims else self.out.dim_set)(dim)
+            num_dim = self._num_ident(dim)
+            (self.out.dim_seq if dim in self.seq_dims else self.out.dim_set)(num_dim)
+            sz = self._coord_size(dim)
+            if sz is not None:
+                dim_sizes_out[num_dim] = int(sz)
         for name, ty in self.data_types.items():
             if name in self.index_of:
-                ty = Index(self.index_of[name])
-            self.out.data(name, ty[self.dims[name]] if self.dims[name] else ty)
+                ty = Index(self._num_ident(self.index_of[name]))
+            num_dims = tuple(self._num_ident(d) for d in self.dims[name])
+            self.out.data(self._num_ident(name), ty[num_dims] if num_dims else ty)
+
+        # Populate extracted concrete data for live PyMC/Bambi execution
+        extracted: dict[str, Any] = {"dims": dim_sizes_out}
+        for name, val in self.extracted_data.items():
+            extracted[self._num_ident(name)] = val
+        for var in self.data:
+            vname = self._num_ident(str(var.name))
+            getter = getattr(var, "get_value", None)
+            if callable(getter):
+                arr = getter()
+                extracted[vname] = arr.tolist() if hasattr(arr, "tolist") else arr
+        rvs_to_values = dict(getattr(self.model, "rvs_to_values", None) or {})
+        for rv in self.observed:
+            if isinstance(rv, PyMcExpr):
+                continue
+            obs_val = rvs_to_values.get(rv)
+            if obs_val is not None:
+                cdata = _constant_data(obs_val)
+                if cdata is not None:
+                    vname = self._num_ident(self.alias[str(rv.name)])
+                    extracted.setdefault(
+                        vname, cdata.tolist() if hasattr(cdata, "tolist") else cdata
+                    )
 
         self._emit_body(dets)
+        self.out.extracted_data = extracted  # type: ignore[attr-defined]
+        self.out.name_map = dict(self.name_map)  # type: ignore[attr-defined]
         return self.out
 
     def _emit_body(self, dets: list[Any]) -> None:
@@ -788,7 +921,7 @@ class _PyMcTranslator:
                 progressed = False
                 for name in list(binds):
                     if undefined.isdisjoint(_refs(self.det_exprs[name])):
-                        self.out.bind(name, self._render(self.det_exprs[name], ()))
+                        self.out.bind(self._num_ident(name), self._render(self.det_exprs[name], ()))
                         binds.remove(name)
                         undefined.discard(name)
                         progressed = True
@@ -804,7 +937,7 @@ class _PyMcTranslator:
         for rv in self.observed:
             self._emit_observed(self.sites[str(rv.name)])
         for name in emits:
-            self.out.emit(name, self._render(self.det_exprs[name], ()))
+            self.out.emit(self._num_ident(name), self._render(self.det_exprs[name], ()))
 
     # ---------------------------------------------------------- registration
 
@@ -1064,6 +1197,8 @@ class _PyMcTranslator:
             for arg in args[1:]:
                 tree = _call(op, tree, arg)
             return tree
+        if op == "switch" and len(args) == 3:
+            return _call("select", *args)
         if op in _BINARY_OPS and len(args) == 2:
             return _call(op, *args)
         if op in ("matmul", "dot") and len(args) == 2:
@@ -1147,6 +1282,9 @@ class _PyMcTranslator:
                 raise NotImplementedError("cannot translate a transposed array")
             array, removed = _squeezed(var)
             if removed and _apply_of(array, "Dot") is not None:
+                bambi_dot = self._try_bambi_design_dot(array, removed)
+                if bambi_dot is not None:
+                    return bambi_dot
                 return self._normalize_product(array, removed)
             node = self._normalize(inputs[0])
             removed = {axis - inputs[0].ndim for axis in range(inputs[0].ndim) if axis not in kept}
@@ -1202,23 +1340,131 @@ class _PyMcTranslator:
             idx_list = getattr(op, "idx_list", None)
             if idx_list is None:
                 idx_list = tuple(range(len(inputs) - 1))
+            base = self._normalize(inputs[0])
+            self._require_named_axes(inputs[0], base)
             elems = []
             arrays: list[int] = []
+            next_input = 1
             for pos, entry in enumerate(idx_list):
-                is_position = isinstance(entry, int)
-                elem = self._index_elem(inputs[1 + entry] if is_position else entry)
-                if is_position:
-                    self._require_named_axes(inputs[1 + entry], elem)
-                    if cls == "advancedsubtensor":
-                        arrays.append(pos)
+                if isinstance(entry, int):
+                    idx_var = inputs[1 + entry]
+                    is_position = True
+                elif isinstance(entry, slice):
+                    idx_var = entry
+                    is_position = False
+                else:
+                    # PyTensor >= 2.38 stores Type objects (e.g. ScalarType(int64)) in `idx_list`.
+                    idx_var = inputs[next_input]
+                    next_input += 1
+                    is_position = True
+                bambi_idx = (
+                    self._try_bambi_const_index(base, pos, idx_var)
+                    if is_position and cls == "advancedsubtensor"
+                    else None
+                )
+                if bambi_idx is not None:
+                    elem = bambi_idx
+                    arrays.append(pos)
+                else:
+                    elem = self._index_elem(idx_var)
+                    if is_position:
+                        self._require_named_axes(idx_var, elem)
+                        if cls == "advancedsubtensor":
+                            arrays.append(pos)
                 elems.append(elem)
             # NumPy moves the axis of array indices that a slice separates to the front.
             if arrays and arrays != list(range(arrays[0], arrays[-1] + 1)):
                 raise NotImplementedError("cannot translate array indices separated by a slice")
-            base = self._normalize(inputs[0])
-            self._require_named_axes(inputs[0], base)
             return self._index(base, elems)
         raise NotImplementedError(f"unsupported PyMC expression node: {op} in {var!r}")
+
+    def _try_bambi_const_index(self, base: Any, pos: int, idx_var: Any) -> PyMcExpr | None:
+        """Lift a Bambi constant 1D integer group-index array when unambiguous."""
+        cdata = _constant_data(idx_var)
+        if cdata is None or getattr(cdata, "ndim", 0) != 1:
+            return None
+        if getattr(cdata.dtype, "kind", "") not in ("i", "u"):
+            return None
+        # Keep uniform constant arrays rejecting (e.g. `np.zeros(2, int)`).
+        flat = cdata.reshape(-1).tolist()
+        if not flat or all(v == flat[0] for v in flat[1:]):
+            return None
+        base_dims = self._dims_of(base)
+        if pos >= len(base_dims):
+            return None
+        target_dim = base_dims[pos]
+        target_size = self._coord_size(target_dim)
+        if target_size is not None and any(v < 0 or v >= target_size for v in flat):
+            return None
+        # Require an enclosing 1D target dim whose size matches `len(flat)`.
+        obs_dim = next(
+            (d for d in self._current_target_dims if self._coord_size(d) == len(flat)),
+            None,
+        )
+        if obs_dim is None:
+            return None
+        ref = self._lift_const_data(cdata, (obs_dim,), is_int=True, hint="idx")
+        self.index_of[str(ref.name)] = target_dim
+        return ref
+
+    def _try_bambi_design_dot(self, dot_var: Any, removed: set[int]) -> Any | None:
+        """Recognize Bambi's `Squeeze{axis=1}(Dot(X_const_(N,P), ExpandDims{axis=1}(v_(P,))))`."""
+        if removed != {-1}:
+            return None
+        lhs, rhs = dot_var.owner.inputs
+        x_const = _constant_data(lhs)
+        if x_const is None or getattr(x_const, "ndim", 0) != 2:
+            return None
+        n_rows, n_cols = int(x_const.shape[0]), int(x_const.shape[1])
+        obs_dim = next(
+            (d for d in self._current_target_dims if self._coord_size(d) == n_rows),
+            None,
+        )
+        if obs_dim is None:
+            return None
+        # Unwrap outer ExpandDims{axis=1} on rhs
+        rhs_inner = _strip_new_axes(rhs)
+        # Collect 1D pieces (either a single scalar/1D var or `Join(axis=0, ...)`)
+        join_inputs = _apply_of(rhs_inner, "Join")
+        if join_inputs is not None:
+            axis_val = _constant_data(join_inputs[0])
+            if axis_val is None or int(axis_val) != 0:
+                return None
+            raw_pieces = join_inputs[1:]
+        else:
+            raw_pieces = [rhs_inner]
+
+        terms: list[Any] = []
+        col_cursor = 0
+        for piece in raw_pieces:
+            unwrapped = _strip_new_axes(piece)
+            p_node = self._normalize(unwrapped)
+            p_dims = self._dims_of(p_node)
+            if not p_dims:
+                if col_cursor >= n_cols:
+                    return None
+                col_vec = x_const[:, col_cursor]
+                col_cursor += 1
+                col_ref = self._lift_const_data(col_vec, (obs_dim,), is_int=False, hint="X")
+                terms.append(_call("mul", col_ref, p_node))
+            elif len(p_dims) == 1:
+                p_size = self._coord_size(p_dims[0])
+                if p_size is None or col_cursor + p_size > n_cols:
+                    return None
+                block = x_const[:, col_cursor : col_cursor + p_size]
+                col_cursor += p_size
+                block_ref = self._lift_const_data(
+                    block, (obs_dim, p_dims[0]), is_int=False, hint="X"
+                )
+                terms.append(_call("matmul", block_ref, p_node))
+            else:
+                return None
+        if col_cursor != n_cols or not terms:
+            return None
+        acc = terms[0]
+        for t in terms[1:]:
+            acc = _call("add", acc, t)
+        return acc
 
     def _normalize_product(self, var: Any, removed: set[int]) -> Any:
         """Normalize the matrix product `var`, of which a squeeze drops the axes `removed`.
@@ -1252,7 +1498,7 @@ class _PyMcTranslator:
             if exponent is None or exponent < 0:  # PyTensor rounds `n ** -1` to 0
                 raise NotImplementedError("cannot translate a negative integer power")
         value = self._constant(node)
-        if dtype == "float64" or (value is not None and _fits_dtype(value, dtype)):
+        if dtype in ("float64", "bool") or (value is not None and _fits_dtype(value, dtype)):
             return node
         if value is not None or "int" not in dtype:
             raise NotImplementedError(
@@ -1388,12 +1634,22 @@ class _PyMcTranslator:
         if _is_scalar(node):
             return literal(node)
         if node.op == "ref":
-            return self._render_indexed(Expr(node.name), self._dims_of(node), [], plates)
+            return self._render_indexed(
+                Expr(self._num_ident(node.name)), self._dims_of(node), [], plates
+            )
         if node.op == "index":
             base, *elems = node.args
             return self._render_indexed(
                 self._render(base, ()), self._dims_of(base), elems, plates
             )
+        if node.op == "select":
+            c, t, f = (self._render(a, plates) for a in node.args)
+            plate_dims = {d for _, d in plates}
+            out_dims = [d for d in self._dims_of(node) if d not in plate_dims]
+            then_dims = [d for d in self._dims_of(node.args[1]) if d not in plate_dims]
+            if out_dims and not then_dims:
+                t = t * ones(*(self._num_ident(d) for d in out_dims))
+            return select(c, t, f)
         if node.op in ("zeros", "ones"):
             rest = [d for d in node.dims if d not in {dim for _, dim in plates}]
             if not rest:
@@ -1547,7 +1803,31 @@ class _PyMcTranslator:
             if chol is not None:
                 params = {"mu": self._normalize(values[0]), "chol": self._normalize(chol)}
                 return self._make_site(name, key, family, params, None, None, None)
-        params = {n: self._normalize(v) for n, v in zip(names, values)}
+        # PyMC lowers `Exponential(lam)` and `Gamma(alpha, beta)` via `scale = Reciprocal(rate)`.
+        # Unwrap `Reciprocal(inner)` before normalizing so PyTensor >= 2.38's float32 scalar
+        # constants (e.g. `3.0`) do not fail precision checks on `1 / 3.0`.
+        unwrapped_rate = False
+        if key in ("exponential", "gamma"):
+            scale_idx = 0 if key == "exponential" else 1
+            rec_in = _apply_of(_strip_new_axes(values[scale_idx]), "Reciprocal")
+            if rec_in is not None:
+                values[scale_idx] = rec_in[0]
+                unwrapped_rate = True
+        params = {}
+        for n, v in zip(names, values):
+            cdata = _constant_data(v)
+            if (
+                cdata is not None
+                and getattr(cdata, "ndim", 0) == 1
+                and len(self.dims.get(name, ())) == 1
+                and int(cdata.shape[0]) == self._coord_size(self.dims[name][0])
+                and len(set(cdata.reshape(-1).tolist())) > 1
+            ):
+                params[n] = self._lift_const_data(
+                    cdata, self.dims[name], is_int=False, hint=f"{name}_{n}"
+                )
+            else:
+                params[n] = self._normalize(v)
         if name and key == "categorical":
             self._align_batch(rv, name, values[0], params["p"])
         elif name:
@@ -1555,8 +1835,10 @@ class _PyMcTranslator:
             self._align([(rv, self.dims[name]), *(operands[:1] if family.event_rank else operands)])
         if params.pop("loc", 0) != 0:
             raise NotImplementedError(f"{key!r} with a nonzero location on RV {name!r}")
+        if key == "exponential" and unwrapped_rate:
+            params["lam"] = params.pop("scale")
         if key == "gamma":
-            params["beta"] = _reciprocal(params.pop("scale"))
+            params["beta"] = params.pop("scale") if unwrapped_rate else _reciprocal(params.pop("scale"))
         if key == "negativebinomial":
             params = {"mu": self._neg_binomial_mean(**params), "alpha": params["n"]}
         trunc = (params.pop("lower"), params.pop("upper")) if is_truncated_normal else None
@@ -1758,9 +2040,12 @@ class _PyMcTranslator:
         plates = self._plates_for(batch)
         support = self._support(site, event)
         with ExitStack() as stack:
-            index = tuple(stack.enter_context(self.out.plate(var, dim)) for var, dim in plates)
+            index = tuple(
+                stack.enter_context(self.out.plate(var, self._num_ident(dim)))
+                for var, dim in plates
+            )
             dist = self._dist(site, plates, event)
-            self.out.rv(site.name, dist, support=support, index=index or None)
+            self.out.rv(self._num_ident(site.name), dist, support=support, index=index or None)
 
     def _emit_observed(self, site: _Site) -> None:
         batch, event = self._split_dims(site)
@@ -1768,7 +2053,7 @@ class _PyMcTranslator:
         data_name = self.alias[site.name]
         with ExitStack() as stack:
             for var, dim in plates:
-                stack.enter_context(self.out.plate(var, dim))
+                stack.enter_context(self.out.plate(var, self._num_ident(dim)))
             target = self._render(PyMcExpr("ref", name=data_name), plates)
             self.out.observe(target, self._dist(site, plates, event))
 
