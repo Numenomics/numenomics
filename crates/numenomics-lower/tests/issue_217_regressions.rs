@@ -211,4 +211,70 @@ fn predict_data_accepts_nested_2d_json_matrices_and_hints_on_ragged_arrays() {
     });
     let err = PredictData::from_json_value(&wrong_rank, &model).expect_err("wrong rank rejected");
     assert!(err.contains("row-major 1D array"), "unexpected err: {err}");
+
+    // Transposed 2D matrix (`2x3` supplied for `real[3, 2]`) must be rejected.
+    let transposed = json!({
+        "dims": { "N": 3, "K": 2 },
+        "X": [[1.0, 3.0, 5.0], [2.0, 4.0, 6.0]]
+    });
+    let err = PredictData::from_json_value(&transposed, &model)
+        .expect_err("transposed 2D matrix must be rejected");
+    assert!(
+        err.contains("[2, 3]") && err.contains("N=3") && err.contains("K=2"),
+        "expected actual vs expected shape in error: {err}"
+    );
+
+    // Valid 3D nested tensor plus ragged-across-parents 3D, mixed-depth 3D, and wrong-rank 3D.
+    let src_3d = r"model cube_pred[A, seq B, seq C](T: real[A, B, C], y: real[A]) {
+    mu ~ normal(0, 5)
+    plate i in A {
+        observe y[i] ~ normal(mu + T[i, 0, 0], 1)
+    }
+}
+";
+    let model_3d = compile_source(src_3d, &ModuleRegistry::new(), None).expect("compile 3D");
+
+    let valid_3d = json!({
+        "dims": { "A": 2, "B": 2, "C": 2 },
+        "T": [[[1.0, 2.0], [3.0, 4.0]], [[5.0, 6.0], [7.0, 8.0]]]
+    });
+    let parsed_3d =
+        PredictData::from_json_value(&valid_3d, &model_3d).expect("valid 3D tensor accepted");
+    assert_eq!(
+        parsed_3d.reals["T"],
+        vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]
+    );
+
+    let ragged_across_parents = json!({
+        "dims": { "A": 2, "B": 2, "C": 3 },
+        "T": [[[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]], [[7.0], [8.0]]]
+    });
+    let err = PredictData::from_json_value(&ragged_across_parents, &model_3d)
+        .expect_err("ragged-across-parents 3D must be rejected");
+    assert!(
+        err.contains("ragged") && err.contains("[2, 3]") && err.contains("[2, 1]"),
+        "unexpected ragged 3D err: {err}"
+    );
+
+    let mixed_depth_3d = json!({
+        "dims": { "A": 2, "B": 2, "C": 3 },
+        "T": [[[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]], [7.0, 8.0]]
+    });
+    let err = PredictData::from_json_value(&mixed_depth_3d, &model_3d)
+        .expect_err("mixed-depth 3D must be rejected");
+    assert!(
+        err.contains("mixed nesting depth") && err.contains("[2, 3]") && err.contains("[2]"),
+        "unexpected mixed-depth 3D err: {err}"
+    );
+
+    let wrong_rank_3d = json!({
+        "dims": { "A": 2, "B": 2, "C": 2 },
+        "T": [[1.0, 2.0, 3.0, 4.0], [5.0, 6.0, 7.0, 8.0]]
+    });
+    let err = PredictData::from_json_value(&wrong_rank_3d, &model_3d)
+        .expect_err("2x4 matrix for real[2,2,2] must be rejected");
+    assert!(
+        err.contains("rank 2") && err.contains("expected rank 3"),
+        "unexpected wrong-rank 3D err: {err}"
+    );
 }

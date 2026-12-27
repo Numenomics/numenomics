@@ -1212,13 +1212,26 @@ fn tool_num_explain(plans: &mut PlanCache, args: &Value) -> (Value, bool) {
 
     let hits_before = plans.hits();
     match explain_model_json(plans, &model, &dim_sizes, optimize) {
-        Ok((_, _, mut doc)) => {
-            let orig = doc.get("orig_dim").and_then(Value::as_u64).unwrap_or(0);
-            let reduced = doc.get("reduced_dim").and_then(Value::as_u64).unwrap_or(0);
-            let next = if reduced < orig {
-                "Analytical reduction fired; run num_sample to fit the collapsed posterior or num_audit via num_tool_call."
-            } else {
-                "Run num_sample to fit the posterior, or num_prior_predictive via num_tool_call to check prior scale."
+        Ok((plan, _, mut doc)) => {
+            let has_structural_reduction = !plan.hmm_marginals.is_empty()
+                || !plan.eliminations.is_empty()
+                || !plan.mv_eliminations.is_empty();
+            let next = match (
+                doc.get("orig_dim").and_then(Value::as_u64),
+                doc.get("reduced_dim").and_then(Value::as_u64),
+            ) {
+                (Some(orig), Some(reduced)) if reduced < orig => {
+                    "Analytical reduction fired; run num_sample to fit the collapsed posterior or num_audit via num_tool_call."
+                }
+                (None, _) | (_, None) if has_structural_reduction => {
+                    "Analytical reduction fired (pass `data` for concrete dimension counts); run num_sample to fit the collapsed posterior or num_audit via num_tool_call."
+                }
+                (None, _) | (_, None) => {
+                    "Dimensions are symbolic (pass `data` for concrete dimension counts); run num_sample with `data` to fit the posterior."
+                }
+                _ => {
+                    "Run num_sample to fit the posterior, or num_prior_predictive via num_tool_call to check prior scale."
+                }
             };
             if let Some(obj) = doc.as_object_mut() {
                 // On a hit, `compile_us` is the time of the lookup.

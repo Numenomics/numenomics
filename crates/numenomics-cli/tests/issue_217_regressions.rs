@@ -437,6 +437,7 @@ fn mcp_num_sbc_posterior_primed_error_and_next_hint_are_mcp_native() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn cli_and_mcp_accept_nested_2d_json_matrices_and_hint_on_ragged_input() {
     let dir = TempDir::new("nested_2d");
     let mat_model = r"model mat_linreg[N, K](X: real[N, K], y: real[N]) {
@@ -483,5 +484,336 @@ fn cli_and_mcp_accept_nested_2d_json_matrices_and_hint_on_ragged_input() {
     assert!(
         ragged_err.contains("row-major 1D array"),
         "expected row-major flattening hint: {ragged_err}"
+    );
+
+    // Transposed 2D matrix (`2x4` passed for `real[4, 2]`) must be rejected with expected vs actual shape.
+    let transposed_path = dir.write(
+        "transposed.json",
+        r#"{
+  "dims": { "N": 4, "K": 2 },
+  "X": [[1.0, 1.0, 1.0, 1.0], [0.0, 1.0, 2.0, 3.0]],
+  "y": [1.0, 2.1, 2.9, 4.1]
+}
+"#,
+    );
+    let transposed_err = run_cli(&s(&[
+        "audit",
+        model_path.to_str().expect("utf8"),
+        "--data",
+        transposed_path.to_str().expect("utf8"),
+    ]))
+    .expect_err("transposed 2D matrix must fail");
+    assert!(
+        transposed_err.contains("[2, 4]") && transposed_err.contains("N=4"),
+        "expected shape mismatch error: {transposed_err}"
+    );
+
+    // 3D nested tensor: valid 2x2x2 accepted, ragged-across-parents / mixed-depth / wrong-rank rejected.
+    let cube_model = r"model cube_cli[A, seq B, seq C](T: real[A, B, C], y: real[A]) {
+    mu ~ normal(0, 5)
+    plate i in A {
+        observe y[i] ~ normal(mu + T[i, 0, 0], 1)
+    }
+}
+";
+    let cube_path = dir.write("cube.num", cube_model);
+    let cube_ok = dir.write(
+        "cube_ok.json",
+        r#"{
+  "dims": { "A": 2, "B": 2, "C": 2 },
+  "T": [[[1.0, 2.0], [3.0, 4.0]], [[5.0, 6.0], [7.0, 8.0]]],
+  "y": [1.0, 5.0]
+}"#,
+    );
+    let cube_explain = run_cli(&s(&[
+        "explain",
+        cube_path.to_str().expect("utf8"),
+        "--data",
+        cube_ok.to_str().expect("utf8"),
+        "--json",
+    ]))
+    .expect("valid 3D JSON tensor accepted");
+    let cube_doc: Value = serde_json::from_str(&cube_explain).expect("cube explain JSON");
+    assert_eq!(cube_doc["ok"], true);
+
+    for (label, json_body, expected_substr) in [
+        (
+            "ragged_3d.json",
+            r#"{"dims":{"A":2,"B":2,"C":3},"T":[[[1,2,3],[4,5,6]],[[7],[8]]],"y":[1,2]}"#,
+            "ragged",
+        ),
+        (
+            "mixed_3d.json",
+            r#"{"dims":{"A":2,"B":2,"C":3},"T":[[[1,2,3],[4,5,6]],[7,8]],"y":[1,2]}"#,
+            "mixed nesting depth",
+        ),
+        (
+            "wrong_rank_3d.json",
+            r#"{"dims":{"A":2,"B":2,"C":2},"T":[[1,2,3,4],[5,6,7,8]],"y":[1,2]}"#,
+            "expected rank 3",
+        ),
+    ] {
+        let p = dir.write(label, json_body);
+        let err = run_cli(&s(&[
+            "explain",
+            cube_path.to_str().expect("utf8"),
+            "--data",
+            p.to_str().expect("utf8"),
+        ]))
+        .unwrap_or_else(|e| e);
+        assert!(
+            err.contains(expected_substr),
+            "{label}: expected `{expected_substr}` in error, got: {err}"
+        );
+    }
+}
+
+#[test]
+fn loo_compare_rejects_duplicate_names_invalid_flag_combos_and_preserves_null_pareto_k() {
+    let dir = TempDir::new("loo_edge");
+    let sample_loo = |elpd: f64, pareto_k: Value| {
+        json!({
+            "model_name": "m",
+            "n_draws": 10,
+            "n_obs": 2,
+            "elpd_loo": elpd,
+            "se_elpd_loo": 0.5,
+            "p_loo": 0.4,
+            "elpd_waic": elpd,
+            "p_waic": 0.4,
+            "max_pareto_k": pareto_k,
+            "n_k_good": 1,
+            "n_k_ok": 0,
+            "n_k_bad": 1,
+            "n_k_very_bad": 1,
+            "pointwise_elpd": [elpd / 2.0, elpd / 2.0],
+            "pointwise_pareto_k": [0.2, pareto_k]
+        })
+    };
+
+    // 1. Duplicate names in array-form `loos` must fail in both CLI and MCP.
+    let dup_loos = json!([
+        { "name": "a", "loo": sample_loo(-2.0, json!(0.2)) },
+        { "name": "a", "loo": sample_loo(-8.0, json!(0.2)) }
+    ]);
+    let dup_path = dir.write("dup_loos.json", &dup_loos.to_string());
+    let cli_err = run_cli(&s(&[
+        "loo-compare",
+        "--loos",
+        dup_path.to_str().expect("utf8"),
+        "--json",
+    ]))
+    .expect_err("CLI must reject duplicate names in --loos");
+    assert!(
+        cli_err.contains("duplicate model name `a`"),
+        "unexpected dup CLI error: {cli_err}"
+    );
+    let (mcp_doc, is_err) = call_mcp_tool(20, "num_loo_compare", &json!({ "loos": dup_loos }));
+    assert!(is_err, "MCP must reject duplicate names in loos: {mcp_doc}");
+    assert!(
+        mcp_doc["error"]
+            .as_str()
+            .expect("error")
+            .contains("duplicate model name `a`"),
+        "unexpected dup MCP error: {mcp_doc}"
+    );
+
+    // 2. Null Pareto-k renders as `inf` in text and serializes back as `null` in JSON (never 1.797e308).
+    let null_k_loos = json!({
+        "good": sample_loo(-2.0, json!(0.2)),
+        "bad_tail": sample_loo(-5.0, Value::Null)
+    });
+    let null_k_path = dir.write("null_k.json", &null_k_loos.to_string());
+    let text = run_cli(&s(&[
+        "loo-compare",
+        "--loos",
+        null_k_path.to_str().expect("utf8"),
+    ]))
+    .expect("loo-compare with null Pareto-k text");
+    assert!(
+        text.contains("inf"),
+        "expected `inf` in text table:\n{text}"
+    );
+    assert!(
+        !text.contains("179769313486"),
+        "must not print f64::MAX:\n{text}"
+    );
+    let json_str = run_cli(&s(&[
+        "loo-compare",
+        "--loos",
+        null_k_path.to_str().expect("utf8"),
+        "--json",
+    ]))
+    .expect("loo-compare with null Pareto-k JSON");
+    let doc: Value = serde_json::from_str(&json_str).expect("valid JSON");
+    let bad_row = doc["comparison"]
+        .as_array()
+        .expect("comparison")
+        .iter()
+        .find(|r| r["name"] == "bad_tail")
+        .expect("bad_tail row");
+    assert!(
+        bad_row["max_pareto_k"].is_null(),
+        "expected JSON null for infinite max_pareto_k, got: {bad_row}"
+    );
+
+    // 3. Combining `--loos` with `--names` or `--data` must error explicitly.
+    let err_names = run_cli(&s(&[
+        "loo-compare",
+        "--loos",
+        null_k_path.to_str().expect("utf8"),
+        "--names",
+        "x,y",
+    ]))
+    .expect_err("--loos with --names must fail");
+    assert!(err_names.contains("--names"), "{err_names}");
+
+    let err_data = run_cli(&s(&[
+        "loo-compare",
+        "--loos",
+        null_k_path.to_str().expect("utf8"),
+        "--data",
+        null_k_path.to_str().expect("utf8"),
+    ]))
+    .expect_err("--loos with --data must fail");
+    assert!(err_data.contains("--data"), "{err_data}");
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn explain_without_data_reports_symbolic_dims_and_bench_matches_chol_corr_reduced_dim() {
+    let dir = TempDir::new("explain_unbound_and_bench");
+    let simplex_src = r"model simplex_unbound[K, Obs](X: real[Obs, K], y: real[Obs]) {
+    p: simplex[K] ~ dirichlet(ones(K))
+    plate i in Obs {
+        observe y[i] ~ normal(dot(X[i], p), 1)
+    }
+}
+";
+    let chol_src = r"model chol_bench[K, N](y: real[N, K]) {
+    l_omega: chol_corr[K] ~ lkj_corr_chol(2)
+    plate i in N {
+        observe y[i] ~ mv_normal_chol(zeros(K), l_omega)
+    }
+}
+";
+    let simplex_path = dir.write("simplex_unbound.num", simplex_src);
+    let chol_path = dir.write("chol_bench.num", chol_src);
+
+    // 1. CLI `explain` without `--data` on `simplex[K]` and `chol_corr[K]` reports symbolic dims.
+    for (label, path) in [("simplex", &simplex_path), ("chol_corr", &chol_path)] {
+        let json_str = run_cli(&s(&["explain", path.to_str().expect("utf8"), "--json"]))
+            .expect("explain without data");
+        let doc: Value = serde_json::from_str(&json_str).expect("valid JSON");
+        assert!(
+            doc["orig_dim"].is_null() && doc["reduced_dim"].is_null(),
+            "{label}: expected null symbolic dims without --data, got {doc}"
+        );
+        let explain_text = doc["explain"].as_str().expect("explain text");
+        assert!(
+            explain_text.contains("symbolic sampling dimensions"),
+            "{label}: expected symbolic dims header:\n{explain_text}"
+        );
+        assert!(
+            !explain_text.contains("1 → 0"),
+            "{label}: must not fabricate 1 → 0:\n{explain_text}"
+        );
+    }
+
+    // 2. MCP `num_explain` without `data` on `simplex[K]` must not claim `"Analytical reduction fired"`.
+    let (mcp_exp, is_err) = call_mcp_tool(30, "num_explain", &json!({ "source": simplex_src }));
+    assert!(!is_err, "num_explain unbound: {mcp_exp}");
+    assert!(mcp_exp["orig_dim"].is_null() && mcp_exp["reduced_dim"].is_null());
+    let next = mcp_exp["next"].as_str().expect("next");
+    assert!(
+        !next.contains("Analytical reduction fired"),
+        "unbound simplex must not claim analytical reduction: {next}"
+    );
+
+    // 3. With concrete data (`K = 3`), `explain`, `sample` saved `.numfit` `explain_text`,
+    //    and `bench` all agree on `9 → 3` for `chol_corr[3]`.
+    let chol_data = dir.write(
+        "chol_data.json",
+        r#"{
+  "dims": { "K": 3, "N": 4 },
+  "y": [
+    [0.1, -0.2, 0.3],
+    [-0.4, 0.2, 0.1],
+    [0.3, 0.5, -0.2],
+    [-0.1, -0.3, 0.4]
+  ]
+}"#,
+    );
+    let exp_json = run_cli(&s(&[
+        "explain",
+        chol_path.to_str().expect("utf8"),
+        "--data",
+        chol_data.to_str().expect("utf8"),
+        "--json",
+    ]))
+    .expect("explain chol_corr");
+    let exp_doc: Value = serde_json::from_str(&exp_json).expect("explain JSON");
+    assert_eq!(
+        (
+            exp_doc["orig_dim"].as_u64(),
+            exp_doc["reduced_dim"].as_u64()
+        ),
+        (Some(9), Some(3))
+    );
+
+    let bench_json = run_cli(&s(&[
+        "bench",
+        chol_path.to_str().expect("utf8"),
+        "--data",
+        chol_data.to_str().expect("utf8"),
+        "--iters",
+        "5",
+        "--json",
+    ]))
+    .expect("bench chol_corr");
+    let bench_doc: Value = serde_json::from_str(&bench_json).expect("bench JSON");
+    assert_eq!(
+        (
+            bench_doc["before_dim"].as_u64(),
+            bench_doc["after_dim"].as_u64()
+        ),
+        (Some(9), Some(3)),
+        "bench dims mismatch: {bench_doc}"
+    );
+
+    let fit_path = dir.path.join("chol.numfit");
+    run_cli(&s(&[
+        "sample",
+        chol_path.to_str().expect("utf8"),
+        "--data",
+        chol_data.to_str().expect("utf8"),
+        "--chains",
+        "2",
+        "--warmup",
+        "30",
+        "--draws",
+        "30",
+        "--seed",
+        "3",
+        "--save-fit",
+        fit_path.to_str().expect("utf8"),
+    ]))
+    .expect("sample chol_corr");
+    let fit_doc: Value = serde_json::from_str(&fs::read_to_string(&fit_path).expect("read numfit"))
+        .expect("parse numfit");
+    assert_eq!(
+        (
+            fit_doc["orig_dim"].as_u64(),
+            fit_doc["reduced_dim"].as_u64()
+        ),
+        (Some(9), Some(3))
+    );
+    assert!(
+        fit_doc["explain_text"]
+            .as_str()
+            .expect("explain_text")
+            .contains("9 → 3 sampling dimensions"),
+        "saved .numfit explain_text mismatch: {}",
+        fit_doc["explain_text"]
     );
 }

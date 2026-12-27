@@ -25,6 +25,9 @@ use numenomics_cert::{
     RULE_FP_STABILIZE, RULE_HMM_MARGINAL, RULE_LOGQUAD_BLOCK_DIAG, RULE_LOGQUAD_BLOCK_DIAG_MV,
     RULE_NON_CENTER, UnverifiedEntry, VerificationReceipt,
 };
+use numenomics_lower::fit::{
+    parse_json_tensor_f64, parse_json_tensor_i64, validate_json_tensor_shape,
+};
 use numenomics_lower::{
     DEFAULT_POWER_SCALE_ALPHA, LooResult, NumFit, PredictData, PredictKind, SampleConfig,
     SbcConfig, SbcMode, attach_emits, compute_loo, loo_compare, power_scale_sensitivity,
@@ -41,6 +44,7 @@ use numenomics_ref::DataEnv;
 use numenomics_stan_import::import_stan;
 use numenomics_syntax::{ModuleRegistry, compile_source, format_source};
 use sbc_cache::{SbcCache, SbcRun};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -444,28 +448,39 @@ pub fn load_json_value_data(val: &Value, model: &Model) -> Result<BoundData, Str
         }
     }
 
+    // Bind top-level dynamic dimension scalars first so nested array shapes can be
+    // validated against all declared dimensions regardless of JSON key order.
+    for (key, item) in obj {
+        if key == "dims" {
+            continue;
+        }
+        if item.is_number() && is_dynamic_dim_name(model, key) && model.var_by_name(key).is_none() {
+            let size = value_as_usize(item, key)?;
+            bound.dim_sizes.insert(key.clone(), size);
+        }
+    }
+
     for (key, item) in obj {
         if key == "dims" {
             continue;
         }
         match item {
-            Value::Array(arr) => {
-                let expected_rank = model.var_by_name(key).map(|v| v.ty.dims.len());
+            Value::Array(_) => {
                 if is_int_like_var(model, key) {
-                    let mut ints = Vec::with_capacity(arr.len());
-                    flatten_json_array(arr, key, 1, expected_rank, &mut ints, &value_as_i64)?;
+                    let (ints, shape) = parse_json_tensor_i64(item, key)?;
+                    validate_json_tensor_shape(model, key, &shape, &bound.dim_sizes)?;
                     bound.ints.insert(key.clone(), ints);
                 } else {
-                    let mut reals = Vec::with_capacity(arr.len());
-                    flatten_json_array(arr, key, 1, expected_rank, &mut reals, &value_as_f64)?;
+                    let (reals, shape) = parse_json_tensor_f64(item, key)?;
+                    validate_json_tensor_shape(model, key, &shape, &bound.dim_sizes)?;
                     bound.reals.insert(key.clone(), reals);
                 }
             }
             Value::Number(_) => {
                 if is_dynamic_dim_name(model, key) && model.var_by_name(key).is_none() {
-                    let size = value_as_usize(item, key)?;
-                    bound.dim_sizes.insert(key.clone(), size);
-                } else if is_int_like_var(model, key) {
+                    continue;
+                }
+                if is_int_like_var(model, key) {
                     let v = value_as_i64(item, key)?;
                     bound.ints.insert(key.clone(), vec![v]);
                 } else {
@@ -517,63 +532,6 @@ fn value_as_f64(val: &Value, ctx: &str) -> Result<f64, String> {
         return Err(format!("non-finite number for `{ctx}`"));
     }
     Ok(f)
-}
-
-fn flatten_json_array<T, F>(
-    arr: &[Value],
-    ctx: &str,
-    depth: usize,
-    expected_rank: Option<usize>,
-    out: &mut Vec<T>,
-    parse_leaf: &F,
-) -> Result<(), String>
-where
-    F: Fn(&Value, &str) -> Result<T, String>,
-{
-    let Some(first) = arr.first() else {
-        return Ok(());
-    };
-    if first.is_array() {
-        if let Some(rank) = expected_rank
-            && depth >= rank
-        {
-            return Err(format!(
-                "nested array for `{ctx}` exceeds expected rank {rank}; pass a flat row-major 1D array or a rectangular {rank}D array"
-            ));
-        }
-        let expected_len = first.as_array().map_or(0, Vec::len);
-        for (i, item) in arr.iter().enumerate() {
-            let sub = item.as_array().ok_or_else(|| {
-                format!(
-                    "mixed nested array and scalar at `{ctx}[{i}]`; pass a rectangular nested array or a flat row-major 1D array"
-                )
-            })?;
-            if sub.len() != expected_len {
-                return Err(format!(
-                    "ragged nested array for `{ctx}` (row {i} has length {}, expected {expected_len}); pass a rectangular nested array or a flat row-major 1D array",
-                    sub.len()
-                ));
-            }
-            flatten_json_array(
-                sub,
-                &format!("{ctx}[{i}]"),
-                depth + 1,
-                expected_rank,
-                out,
-                parse_leaf,
-            )?;
-        }
-        return Ok(());
-    }
-    for (i, item) in arr.iter().enumerate() {
-        if item.is_array() {
-            return Err(format!(
-                "mixed scalar and nested array at `{ctx}[{i}]`; pass a rectangular nested array or a flat row-major 1D array"
-            ));
-        }
-        out.push(parse_leaf(item, &format!("{ctx}[{i}]"))?);
-    }
-    Ok(())
 }
 
 pub(crate) fn bound_to_ref_data(bound: &BoundData) -> DataEnv {
@@ -1055,12 +1013,13 @@ fn should_skip_dir(name: &str) -> bool {
 /// Renders a `lang.foundation`-style Mermaid `flowchart LR` graph for `plan`.
 #[must_use]
 pub fn plan_to_mermaid(plan: &CompiledPlan, dim_sizes: &BTreeMap<String, usize>) -> String {
-    let orig_dim = count_state_coords(&plan.pre_density.state_vars, &plan.model, dim_sizes);
-    let reduced_dim = count_reduced_coords(plan, dim_sizes);
+    let orig_dim = try_count_state_coords(&plan.pre_density.state_vars, &plan.model, dim_sizes);
+    let reduced_dim = try_count_reduced_coords(plan, dim_sizes);
 
     let mut out = String::from("flowchart LR\n");
     let model_label = escape_mermaid_label(&plan.model.name);
-    let _ = writeln!(out, "  Model[\"{model_label} ({orig_dim} coords)\"]");
+    let orig_coords = orig_dim.map_or_else(|| "symbolic".to_owned(), |n| n.to_string());
+    let _ = writeln!(out, "  Model[\"{model_label} ({orig_coords} coords)\"]");
 
     let mut prev = String::from("Model");
     let mut step = 0usize;
@@ -1153,9 +1112,10 @@ pub fn plan_to_mermaid(plan: &CompiledPlan, dim_sizes: &BTreeMap<String, usize>)
         prev = id;
     }
 
+    let reduced_coords = reduced_dim.map_or_else(|| "symbolic".to_owned(), |n| n.to_string());
     let _ = writeln!(
         out,
-        "  Reduced[\"ReducedPosterior ({reduced_dim} coords)\"]"
+        "  Reduced[\"ReducedPosterior ({reduced_coords} coords)\"]"
     );
     let _ = writeln!(out, "  Recon[\"Reconstruction Kernel K(q, seed)\"]");
     let _ = writeln!(out, "  {prev} --> Reduced");
@@ -1188,8 +1148,8 @@ pub(crate) fn explain_model_json(
         )
         .map_err(|e| e.to_string())?;
     let compile_us = t0.elapsed().as_micros();
-    let orig_dim = count_state_coords(&plan.pre_density.state_vars, &plan.model, dim_sizes);
-    let reduced_dim = count_reduced_coords(&plan, dim_sizes);
+    let orig_dim = try_count_state_coords(&plan.pre_density.state_vars, &plan.model, dim_sizes);
+    let reduced_dim = try_count_reduced_coords(&plan, dim_sizes);
     let explain_text =
         normalize_explain_dim_header(&plan.explain(dim_sizes), orig_dim, reduced_dim);
     let mermaid = plan_to_mermaid(&plan, dim_sizes);
@@ -1324,15 +1284,43 @@ pub(crate) fn count_state_coords(
     total
 }
 
-fn count_reduced_coords(plan: &CompiledPlan, dim_sizes: &BTreeMap<String, usize>) -> usize {
+fn try_count_state_coords(
+    vars: &[VarDecl],
+    model: &Model,
+    dim_sizes: &BTreeMap<String, usize>,
+) -> Option<usize> {
+    let mut total = 0usize;
+    for v in vars {
+        let mut prod = 1usize;
+        for &did in &v.ty.dims {
+            prod = prod.checked_mul(try_resolve_dim_len(model, did, dim_sizes)?)?;
+        }
+        total = total.checked_add(prod)?;
+    }
+    Some(total)
+}
+
+pub(crate) fn count_reduced_coords(
+    plan: &CompiledPlan,
+    dim_sizes: &BTreeMap<String, usize>,
+) -> usize {
+    try_count_reduced_coords(plan, dim_sizes).unwrap_or_else(|| {
+        count_state_coords(&plan.post_constrained.state_vars, &plan.model, dim_sizes)
+    })
+}
+
+fn try_count_reduced_coords(
+    plan: &CompiledPlan,
+    dim_sizes: &BTreeMap<String, usize>,
+) -> Option<usize> {
     if plan.coordinates != CoordinateSpace::Unconstrained {
-        return count_state_coords(&plan.post_constrained.state_vars, &plan.model, dim_sizes);
+        return try_count_state_coords(&plan.post_constrained.state_vars, &plan.model, dim_sizes);
     }
     let mut total = 0usize;
     for v in &plan.post_constrained.state_vars {
         let mut c_len = 1usize;
         for &did in &v.ty.dims {
-            c_len *= resolve_dim_len(&plan.model, did, dim_sizes);
+            c_len = c_len.checked_mul(try_resolve_dim_len(&plan.model, did, dim_sizes)?)?;
         }
         let bij = plan
             .bijectors
@@ -1341,7 +1329,7 @@ fn count_reduced_coords(plan: &CompiledPlan, dim_sizes: &BTreeMap<String, usize>
             .map(|b| &b.bijector);
         let u_len = match bij {
             Some(BijectorKind::Simplex { dim } | BijectorKind::ZeroSum { dim }) => {
-                let k = resolve_dim_len(&plan.model, *dim, dim_sizes);
+                let k = try_resolve_dim_len(&plan.model, *dim, dim_sizes)?;
                 if k > 0 && c_len.is_multiple_of(k) {
                     (c_len / k) * k.saturating_sub(1)
                 } else {
@@ -1349,7 +1337,7 @@ fn count_reduced_coords(plan: &CompiledPlan, dim_sizes: &BTreeMap<String, usize>
                 }
             }
             Some(BijectorKind::CholCorr { dim }) => {
-                let k = resolve_dim_len(&plan.model, *dim, dim_sizes);
+                let k = try_resolve_dim_len(&plan.model, *dim, dim_sizes)?;
                 if k > 0 && c_len.is_multiple_of(k * k) {
                     (c_len / (k * k)) * (k * k.saturating_sub(1) / 2)
                 } else {
@@ -1357,7 +1345,7 @@ fn count_reduced_coords(plan: &CompiledPlan, dim_sizes: &BTreeMap<String, usize>
                 }
             }
             Some(BijectorKind::SpdChol { dim }) => {
-                let k = resolve_dim_len(&plan.model, *dim, dim_sizes);
+                let k = try_resolve_dim_len(&plan.model, *dim, dim_sizes)?;
                 if k > 0 && c_len.is_multiple_of(k * k) {
                     (c_len / (k * k)) * (k * (k + 1) / 2)
                 } else {
@@ -1366,18 +1354,24 @@ fn count_reduced_coords(plan: &CompiledPlan, dim_sizes: &BTreeMap<String, usize>
             }
             _ => c_len,
         };
-        total += u_len;
+        total = total.checked_add(u_len)?;
     }
-    total
+    Some(total)
 }
 
-fn normalize_explain_dim_header(explain: &str, orig_dim: usize, reduced_dim: usize) -> String {
-    let header = if orig_dim > 0 {
-        #[allow(clippy::cast_precision_loss)]
-        let pct = 100.0 * ((orig_dim.saturating_sub(reduced_dim)) as f64) / (orig_dim as f64);
-        format!("  {orig_dim} → {reduced_dim} sampling dimensions  ({pct:.2}% reduced)")
-    } else {
-        "  0 → 0 sampling dimensions".to_owned()
+fn normalize_explain_dim_header(
+    explain: &str,
+    orig_dim: Option<usize>,
+    reduced_dim: Option<usize>,
+) -> String {
+    let header = match (orig_dim, reduced_dim) {
+        (Some(orig), Some(reduced)) if orig > 0 => {
+            #[allow(clippy::cast_precision_loss)]
+            let pct = 100.0 * ((orig.saturating_sub(reduced)) as f64) / (orig as f64);
+            format!("  {orig} → {reduced} sampling dimensions  ({pct:.2}% reduced)")
+        }
+        (Some(0), Some(0)) => "  0 → 0 sampling dimensions".to_owned(),
+        _ => "  symbolic sampling dimensions (pass --data to compute concrete counts)".to_owned(),
     };
     match explain.split_once('\n') {
         Some((first, rest)) if first.contains("sampling dimensions") => {
@@ -1387,14 +1381,23 @@ fn normalize_explain_dim_header(explain: &str, orig_dim: usize, reduced_dim: usi
     }
 }
 
-fn resolve_dim_len(model: &Model, dim_id: DimId, dim_sizes: &BTreeMap<String, usize>) -> usize {
-    let Some(d) = model.dim(dim_id) else {
-        return 1;
-    };
+fn try_resolve_dim_len(
+    model: &Model,
+    dim_id: DimId,
+    dim_sizes: &BTreeMap<String, usize>,
+) -> Option<usize> {
+    let d = model.dim(dim_id)?;
     match &d.size {
-        Size::Static(n) => *n,
-        Size::Dynamic(name) => dim_sizes.get(name).copied().unwrap_or(1),
+        Size::Static(n) => Some(*n),
+        Size::Dynamic(name) => dim_sizes
+            .get(name)
+            .or_else(|| dim_sizes.get(&d.name))
+            .copied(),
     }
+}
+
+fn resolve_dim_len(model: &Model, dim_id: DimId, dim_sizes: &BTreeMap<String, usize>) -> usize {
+    try_resolve_dim_len(model, dim_id, dim_sizes).unwrap_or(1)
 }
 
 fn cmd_explain(args: &ExplainArgs) -> Result<String, String> {
@@ -1433,7 +1436,11 @@ pub(crate) fn sample_model_json_with_fit(
     let t0 = Instant::now();
     let plan = compile_plan(model, CompileOptions::default()).map_err(|e| e.to_string())?;
     let model_hash_hex = plan.model_hash.to_hex();
-    let explain_text = plan.explain(&bound.dim_sizes);
+    let orig_dim =
+        try_count_state_coords(&plan.pre_density.state_vars, &plan.model, &bound.dim_sizes);
+    let reduced_dim = try_count_reduced_coords(&plan, &bound.dim_sizes);
+    let explain_text =
+        normalize_explain_dim_header(&plan.explain(&bound.dim_sizes), orig_dim, reduced_dim);
     let certs_verified = count_verified_certificates(&plan)?;
     let posterior = ReducedPosterior::bind(plan, bound)?;
     let local_compile_us = t0.elapsed().as_micros();
@@ -1759,9 +1766,19 @@ pub(crate) fn parse_named_loos_value(val: &Value) -> Result<Vec<(String, LooResu
             if map.is_empty() {
                 return Err("LOO comparison requires at least one model".to_owned());
             }
+            let mut seen = BTreeSet::new();
             let mut out = Vec::with_capacity(map.len());
             for (name, entry) in map {
-                out.push((name.clone(), parse_loo_result_value(entry, name)?));
+                let trimmed = name.trim();
+                if trimmed.is_empty() {
+                    return Err("LOO comparison model names must be non-empty".to_owned());
+                }
+                if !seen.insert(trimmed.to_owned()) {
+                    return Err(format!(
+                        "duplicate model name `{trimmed}` in LOO comparison"
+                    ));
+                }
+                out.push((trimmed.to_owned(), parse_loo_result_value(entry, trimmed)?));
             }
             Ok(out)
         }
@@ -1769,6 +1786,7 @@ pub(crate) fn parse_named_loos_value(val: &Value) -> Result<Vec<(String, LooResu
             if items.is_empty() {
                 return Err("LOO comparison requires at least one model".to_owned());
             }
+            let mut seen = BTreeSet::new();
             let mut out = Vec::with_capacity(items.len());
             for (idx, item) in items.iter().enumerate() {
                 let obj = item.as_object().ok_or_else(|| {
@@ -1777,7 +1795,12 @@ pub(crate) fn parse_named_loos_value(val: &Value) -> Result<Vec<(String, LooResu
                 let name = obj
                     .get("name")
                     .and_then(Value::as_str)
-                    .ok_or_else(|| format!("loos[{idx}] missing string field `name`"))?;
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| format!("loos[{idx}] missing non-empty string field `name`"))?;
+                if !seen.insert(name.to_owned()) {
+                    return Err(format!("duplicate model name `{name}` in LOO comparison"));
+                }
                 let loo_val = obj
                     .get("loo")
                     .ok_or_else(|| format!("loos[{idx}] missing object field `loo`"))?;
@@ -1791,37 +1814,67 @@ pub(crate) fn parse_named_loos_value(val: &Value) -> Result<Vec<(String, LooResu
     }
 }
 
+/// Wire deserialization helper for [`LooResult`] so JSON `null` Pareto-k values decode to
+/// `f64::INFINITY` (printing as `inf` and re-serializing as JSON `null`).
+#[derive(Deserialize)]
+struct LooResultWire {
+    model_name: Option<String>,
+    model: Option<String>,
+    n_draws: usize,
+    n_obs: usize,
+    elpd_loo: f64,
+    se_elpd_loo: f64,
+    p_loo: f64,
+    elpd_waic: f64,
+    p_waic: f64,
+    max_pareto_k: Option<f64>,
+    n_k_good: usize,
+    n_k_ok: usize,
+    n_k_bad: usize,
+    n_k_very_bad: usize,
+    pointwise_elpd: Vec<f64>,
+    pointwise_pareto_k: Vec<Option<f64>>,
+}
+
 pub(crate) fn parse_loo_result_value(val: &Value, label: &str) -> Result<LooResult, String> {
-    let mut normalized = val.clone();
-    if let Some(obj) = normalized.as_object_mut() {
-        if !obj.contains_key("model_name") {
-            let fallback = obj
-                .get("model")
-                .and_then(Value::as_str)
-                .unwrap_or(label)
-                .to_owned();
-            obj.insert("model_name".to_owned(), Value::String(fallback));
-        }
-        // JSON serializes non-finite Pareto-k as `null`; restore a numeric sentinel so
-        // `LooResult` deserialization succeeds cleanly.
-        if obj.get("max_pareto_k").is_some_and(Value::is_null) {
-            obj.insert("max_pareto_k".to_owned(), json!(f64::MAX));
-        }
-        if let Some(Value::Array(ks)) = obj.get_mut("pointwise_pareto_k") {
-            for k in ks {
-                if k.is_null() {
-                    *k = json!(f64::MAX);
-                }
-            }
-        }
-    }
-    serde_json::from_value(normalized)
-        .map_err(|e| format!("invalid LOO result for model `{label}`: {e}"))
+    let wire: LooResultWire = serde_json::from_value(val.clone())
+        .map_err(|e| format!("invalid LOO result for model `{label}`: {e}"))?;
+    let model_name = wire
+        .model_name
+        .or(wire.model)
+        .unwrap_or_else(|| label.to_owned());
+    Ok(LooResult {
+        model_name,
+        n_draws: wire.n_draws,
+        n_obs: wire.n_obs,
+        elpd_loo: wire.elpd_loo,
+        se_elpd_loo: wire.se_elpd_loo,
+        p_loo: wire.p_loo,
+        elpd_waic: wire.elpd_waic,
+        p_waic: wire.p_waic,
+        max_pareto_k: wire.max_pareto_k.unwrap_or(f64::INFINITY),
+        n_k_good: wire.n_k_good,
+        n_k_ok: wire.n_k_ok,
+        n_k_bad: wire.n_k_bad,
+        n_k_very_bad: wire.n_k_very_bad,
+        pointwise_elpd: wire.pointwise_elpd,
+        pointwise_pareto_k: wire
+            .pointwise_pareto_k
+            .into_iter()
+            .map(|k| k.unwrap_or(f64::INFINITY))
+            .collect(),
+    })
 }
 
 pub(crate) fn format_loo_compare(
     named_loos: &[(String, LooResult)],
 ) -> Result<(Value, String), String> {
+    let mut seen = BTreeSet::new();
+    for (name, _) in named_loos {
+        if !seen.insert(name.as_str()) {
+            return Err(format!("duplicate model name `{name}` in LOO comparison"));
+        }
+    }
     let compare_refs: Vec<(&str, &LooResult)> = named_loos
         .iter()
         .map(|(name, res)| (name.as_str(), res))
@@ -2884,6 +2937,15 @@ fn parse_loo_compare(args: &[String]) -> Result<LooCompareArgs, String> {
         if !inputs.is_empty() {
             return Err(
                 "`--loos` cannot be combined with positional fit/LOO files in `loo-compare`"
+                    .to_owned(),
+            );
+        }
+        if data.is_some() {
+            return Err("`--loos` cannot be combined with `--data` in `loo-compare`".to_owned());
+        }
+        if names.is_some() {
+            return Err(
+                "`--loos` cannot be combined with `--names` in `loo-compare` (names come from the `--loos` JSON)"
                     .to_owned(),
             );
         }
