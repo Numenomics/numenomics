@@ -14,7 +14,7 @@ use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::mem::{MaybeUninit, size_of};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::ThreadId;
 use std::time::Instant;
@@ -45,7 +45,7 @@ use numenomics_diag::cascade_audit::{
 };
 use numenomics_diag::ess::bulk_tail_ess;
 use numenomics_diag::rhat::rank_split_rhat;
-use numenomics_engine::cascade::target::{SyncOracleTarget, Target};
+use numenomics_engine::cascade::target::Target;
 use numenomics_engine::cascade::{
     CascadeConfig as ProdCascadeConfig, CascadeKernel, CascadeOutput, OutputContract,
     run_cascade as run_prod_cascade,
@@ -469,6 +469,98 @@ impl FfiOracleInner {
         }
         Ok(())
     }
+
+    fn eval_log_density_with_buf(
+        &self,
+        theta: &[f64],
+        err_buf: &mut [u8; 512],
+    ) -> Result<EvalOutcome<f64>, OracleError> {
+        self.check_thread_affinity()?;
+        if theta.len() != self.descriptor.dim {
+            return Err(OracleError::DimensionMismatch {
+                expected: self.descriptor.dim,
+                actual: theta.len(),
+            });
+        }
+        let mut lp = f64::NAN;
+        let mut err_written = 0_usize;
+        let ser_guard = self.guard.lock_if_serialized();
+        // SAFETY: `theta` has length `dim`, `out_lp` and `err_written` are valid writable pointers,
+        // `err_buf` has length 512, and `context` is retained by `self.guard`.
+        let status = unsafe {
+            (self.log_density)(
+                self.guard.context,
+                theta.as_ptr(),
+                theta.len(),
+                &raw mut lp,
+                err_buf.as_mut_ptr(),
+                err_buf.len(),
+                &raw mut err_written,
+            )
+        };
+        drop(ser_guard);
+        let res = map_eval_status(status, lp, err_buf, err_written);
+        if status != NUMENOMICS_EVAL_OK && status != NUMENOMICS_EVAL_OUTSIDE_SUPPORT {
+            let n = err_written.min(err_buf.len());
+            err_buf[..n].fill(0);
+        }
+        res
+    }
+
+    fn eval_log_density_grad_with_buf(
+        &self,
+        theta: &[f64],
+        grad_out: &mut [f64],
+        err_buf: &mut [u8; 512],
+    ) -> Result<EvalOutcome<f64>, OracleError> {
+        self.check_thread_affinity()?;
+        let dim = self.descriptor.dim;
+        if theta.len() != dim {
+            return Err(OracleError::DimensionMismatch {
+                expected: dim,
+                actual: theta.len(),
+            });
+        }
+        if grad_out.len() != dim {
+            return Err(OracleError::DimensionMismatch {
+                expected: dim,
+                actual: grad_out.len(),
+            });
+        }
+        let grad_fn = self
+            .log_density_grad
+            .ok_or(OracleError::UnsupportedCapability(CapabilitySet::GRAD))?;
+        let mut lp = f64::NAN;
+        let mut err_written = 0_usize;
+        let ser_guard = self.guard.lock_if_serialized();
+        // SAFETY: `theta` and `grad_out` both have length `dim`, output pointers are valid,
+        // and `context` is retained by `self.guard`.
+        let status = unsafe {
+            grad_fn(
+                self.guard.context,
+                theta.as_ptr(),
+                dim,
+                &raw mut lp,
+                grad_out.as_mut_ptr(),
+                err_buf.as_mut_ptr(),
+                err_buf.len(),
+                &raw mut err_written,
+            )
+        };
+        drop(ser_guard);
+        let outcome = map_eval_status(status, lp, err_buf, err_written);
+        if status != NUMENOMICS_EVAL_OK && status != NUMENOMICS_EVAL_OUTSIDE_SUPPORT {
+            let n = err_written.min(err_buf.len());
+            err_buf[..n].fill(0);
+        }
+        let outcome = outcome?;
+        if matches!(outcome, EvalOutcome::Finite(_)) && grad_out.iter().any(|g| !g.is_finite()) {
+            return Err(OracleError::NonFiniteOutput {
+                detail: "foreign callback returned non-finite gradient element".to_owned(),
+            });
+        }
+        Ok(outcome)
+    }
 }
 
 /// Opaque C-ABI Oracle handle registered via [`numenomics_oracle_register`].
@@ -549,36 +641,8 @@ impl DensityEvaluator for FfiEvaluator {
     }
 
     fn log_density(&mut self, theta: &[f64]) -> Result<EvalOutcome<f64>, OracleError> {
-        self.inner.check_thread_affinity()?;
-        if theta.len() != self.inner.descriptor.dim {
-            return Err(OracleError::DimensionMismatch {
-                expected: self.inner.descriptor.dim,
-                actual: theta.len(),
-            });
-        }
-        let mut lp = f64::NAN;
-        let mut err_written = 0_usize;
-        let ser_guard = self.inner.guard.lock_if_serialized();
-        // SAFETY: `theta` has length `dim`, `out_lp` and `err_written` are valid writable pointers,
-        // `err_buf` has length 512, and `context` is retained by `self.inner.guard`.
-        let status = unsafe {
-            (self.inner.log_density)(
-                self.inner.guard.context,
-                theta.as_ptr(),
-                theta.len(),
-                &raw mut lp,
-                self.err_buf.as_mut_ptr(),
-                self.err_buf.len(),
-                &raw mut err_written,
-            )
-        };
-        drop(ser_guard);
-        let res = map_eval_status(status, lp, &self.err_buf, err_written);
-        if status != NUMENOMICS_EVAL_OK && status != NUMENOMICS_EVAL_OUTSIDE_SUPPORT {
-            let n = err_written.min(self.err_buf.len());
-            self.err_buf[..n].fill(0);
-        }
-        res
+        self.inner
+            .eval_log_density_with_buf(theta, &mut self.err_buf)
     }
 }
 
@@ -588,54 +652,8 @@ impl GradEvaluator for FfiEvaluator {
         theta: &[f64],
         grad_out: &mut [f64],
     ) -> Result<EvalOutcome<f64>, OracleError> {
-        self.inner.check_thread_affinity()?;
-        let dim = self.inner.descriptor.dim;
-        if theta.len() != dim {
-            return Err(OracleError::DimensionMismatch {
-                expected: dim,
-                actual: theta.len(),
-            });
-        }
-        if grad_out.len() != dim {
-            return Err(OracleError::DimensionMismatch {
-                expected: dim,
-                actual: grad_out.len(),
-            });
-        }
-        let grad_fn = self
-            .inner
-            .log_density_grad
-            .ok_or(OracleError::UnsupportedCapability(CapabilitySet::GRAD))?;
-        let mut lp = f64::NAN;
-        let mut err_written = 0_usize;
-        let ser_guard = self.inner.guard.lock_if_serialized();
-        // SAFETY: `theta` and `grad_out` both have length `dim`, output pointers are valid,
-        // and `context` is retained by `self.inner.guard`.
-        let status = unsafe {
-            grad_fn(
-                self.inner.guard.context,
-                theta.as_ptr(),
-                dim,
-                &raw mut lp,
-                grad_out.as_mut_ptr(),
-                self.err_buf.as_mut_ptr(),
-                self.err_buf.len(),
-                &raw mut err_written,
-            )
-        };
-        drop(ser_guard);
-        let outcome = map_eval_status(status, lp, &self.err_buf, err_written);
-        if status != NUMENOMICS_EVAL_OK && status != NUMENOMICS_EVAL_OUTSIDE_SUPPORT {
-            let n = err_written.min(self.err_buf.len());
-            self.err_buf[..n].fill(0);
-        }
-        let outcome = outcome?;
-        if matches!(outcome, EvalOutcome::Finite(_)) && grad_out.iter().any(|g| !g.is_finite()) {
-            return Err(OracleError::NonFiniteOutput {
-                detail: "foreign callback returned non-finite gradient element".to_owned(),
-            });
-        }
-        Ok(outcome)
+        self.inner
+            .eval_log_density_grad_with_buf(theta, grad_out, &mut self.err_buf)
     }
 }
 
@@ -1467,14 +1485,62 @@ fn build_prod_cascade_config(
     cfg
 }
 
+/// Shared fatal-error latch for scoped FFI / `BridgeStan` Cascade targets.
+///
+/// Captures the first fatal [`OracleError`] (`WrongThread`, `Cancelled`, `BackendFailure`)
+/// and short-circuits further evaluations until `run_prod_cascade` unwinds back to the FFI
+/// entry point.
+struct FatalErrorSlot {
+    has_fatal: AtomicBool,
+    err: Mutex<Option<OracleError>>,
+}
+
+impl FatalErrorSlot {
+    fn new() -> Self {
+        Self {
+            has_fatal: AtomicBool::new(false),
+            err: Mutex::new(None),
+        }
+    }
+
+    fn is_set(&self) -> bool {
+        self.has_fatal.load(Ordering::Relaxed)
+    }
+
+    fn record_if_fatal(&self, err: OracleError) {
+        if matches!(
+            err,
+            OracleError::WrongThread { .. }
+                | OracleError::Cancelled
+                | OracleError::BackendFailure { .. }
+        ) {
+            let mut slot = self
+                .err
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if slot.is_none() {
+                *slot = Some(err);
+                self.has_fatal.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    fn take(&self) -> Option<OracleError> {
+        self.err
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+}
+
 /// Caller-thread-safe [`Target`] adapter wrapping a single [`FfiEvaluator`] for
 /// `CallerThreadOnly` and `AnyThreadSerialized` FFI oracles. Always invoked with
-/// `parallel_chains = false` so `CallerThreadOnly` callbacks execute strictly on the
-/// registering OS thread.
+/// `parallel_chains = false` and under `with_serial_execution` so `CallerThreadOnly`
+/// callbacks execute strictly on the registering OS thread.
 struct LocalFfiTarget {
     desc: OracleDescriptor,
     eval: Mutex<FfiEvaluator>,
-    fatal_err: Mutex<Option<OracleError>>,
+    fatal: FatalErrorSlot,
 }
 
 impl LocalFfiTarget {
@@ -1482,25 +1548,12 @@ impl LocalFfiTarget {
         Self {
             desc,
             eval: Mutex::new(eval),
-            fatal_err: Mutex::new(None),
-        }
-    }
-
-    fn record_error(&self, err: OracleError) {
-        let mut slot = self
-            .fatal_err
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if slot.is_none() {
-            *slot = Some(err);
+            fatal: FatalErrorSlot::new(),
         }
     }
 
     fn take_fatal_error(&self) -> Option<OracleError> {
-        self.fatal_err
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
+        self.fatal.take()
     }
 }
 
@@ -1510,6 +1563,9 @@ impl Target for LocalFfiTarget {
     }
 
     fn log_density(&self, x: &[f64]) -> f64 {
+        if self.fatal.is_set() {
+            return f64::NEG_INFINITY;
+        }
         let mut ev = self
             .eval
             .lock()
@@ -1518,20 +1574,17 @@ impl Target for LocalFfiTarget {
             Ok(EvalOutcome::Finite(v)) if v.is_finite() => v,
             Ok(_) => f64::NEG_INFINITY,
             Err(e) => {
-                if matches!(
-                    e,
-                    OracleError::WrongThread { .. }
-                        | OracleError::Cancelled
-                        | OracleError::BackendFailure { .. }
-                ) {
-                    self.record_error(e);
-                }
+                self.fatal.record_if_fatal(e);
                 f64::NEG_INFINITY
             }
         }
     }
 
     fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
+        if self.fatal.is_set() {
+            grad.fill(0.0);
+            return f64::NEG_INFINITY;
+        }
         let mut ev = self
             .eval
             .lock()
@@ -1544,14 +1597,227 @@ impl Target for LocalFfiTarget {
             }
             Err(e) => {
                 grad.fill(0.0);
-                if matches!(
-                    e,
-                    OracleError::WrongThread { .. }
-                        | OracleError::Cancelled
-                        | OracleError::BackendFailure { .. }
-                ) {
-                    self.record_error(e);
-                }
+                self.fatal.record_if_fatal(e);
+                f64::NEG_INFINITY
+            }
+        }
+    }
+
+    fn normalization(&self) -> NormalizationProvenance {
+        if let OracleKind::Density(sem) = &self.desc.kind {
+            sem.normalization.clone()
+        } else {
+            NormalizationProvenance::Unknown
+        }
+    }
+
+    fn param_names(&self) -> Vec<String> {
+        self.desc.param_names.clone()
+    }
+}
+
+/// Scoped concurrent [`Target`] borrowing `&FfiOracleInner` directly without touching
+/// process-wide TLS.
+///
+/// Because zero `Arc<FfiOracleInner>` / `Arc<FfiContextGuard>` clones escape into Rayon
+/// worker TLS, `numenomics_oracle_free` deterministically drops the last guard and invokes
+/// `release_context(context)` before returning.
+struct ConcurrentFfiTarget<'a> {
+    inner: &'a FfiOracleInner,
+    fatal: FatalErrorSlot,
+}
+
+impl<'a> ConcurrentFfiTarget<'a> {
+    fn new(inner: &'a FfiOracleInner) -> Self {
+        Self {
+            inner,
+            fatal: FatalErrorSlot::new(),
+        }
+    }
+
+    fn take_fatal_error(&self) -> Option<OracleError> {
+        self.fatal.take()
+    }
+}
+
+impl Target for ConcurrentFfiTarget<'_> {
+    fn dim(&self) -> usize {
+        self.inner.descriptor.dim
+    }
+
+    fn log_density(&self, x: &[f64]) -> f64 {
+        if self.fatal.is_set() {
+            return f64::NEG_INFINITY;
+        }
+        let mut err_buf = [0_u8; 512];
+        match self.inner.eval_log_density_with_buf(x, &mut err_buf) {
+            Ok(EvalOutcome::Finite(v)) if v.is_finite() => v,
+            Ok(_) => f64::NEG_INFINITY,
+            Err(e) => {
+                self.fatal.record_if_fatal(e);
+                f64::NEG_INFINITY
+            }
+        }
+    }
+
+    fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
+        if self.fatal.is_set() {
+            grad.fill(0.0);
+            return f64::NEG_INFINITY;
+        }
+        let mut err_buf = [0_u8; 512];
+        match self
+            .inner
+            .eval_log_density_grad_with_buf(x, grad, &mut err_buf)
+        {
+            Ok(EvalOutcome::Finite(v)) if v.is_finite() && grad.iter().all(|g| g.is_finite()) => v,
+            Ok(_) => {
+                grad.fill(0.0);
+                f64::NEG_INFINITY
+            }
+            Err(e) => {
+                grad.fill(0.0);
+                self.fatal.record_if_fatal(e);
+                f64::NEG_INFINITY
+            }
+        }
+    }
+
+    fn normalization(&self) -> NormalizationProvenance {
+        if let OracleKind::Density(sem) = &self.inner.descriptor.kind {
+            sem.normalization.clone()
+        } else {
+            NormalizationProvenance::Unknown
+        }
+    }
+
+    fn param_names(&self) -> Vec<String> {
+        self.inner.descriptor.param_names.clone()
+    }
+}
+
+/// Panic-safe checkout guard returning a pooled worker evaluator on drop.
+struct PoolCheckout<'p, E> {
+    pool: &'p Mutex<Vec<E>>,
+    eval: Option<E>,
+}
+
+impl<E> Drop for PoolCheckout<'_, E> {
+    fn drop(&mut self) {
+        if let Some(eval) = self.eval.take() {
+            let mut guard = self
+                .pool
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.push(eval);
+        }
+    }
+}
+
+/// Scoped pooled [`Target`] for [`SyncOracle`] (used by `numenomics_run_cascade_stan`).
+///
+/// Owns a local `Mutex<Vec<O::WorkerEvaluator>>` pool that is dropped synchronously before
+/// `numenomics_run_cascade_stan` returns, so no `BridgeStanEvaluator` / `Arc<BridgeStanModel>`
+/// ever leaks into process-wide Rayon TLS.
+struct ScopedSyncOracleTarget<'a, O: SyncOracle> {
+    oracle: &'a O,
+    desc: OracleDescriptor,
+    pool: Mutex<Vec<O::WorkerEvaluator>>,
+    fatal: FatalErrorSlot,
+}
+
+impl<'a, O: SyncOracle> ScopedSyncOracleTarget<'a, O> {
+    fn new(oracle: &'a O, desc: OracleDescriptor) -> Self {
+        Self {
+            oracle,
+            desc,
+            pool: Mutex::new(Vec::new()),
+            fatal: FatalErrorSlot::new(),
+        }
+    }
+
+    fn checkout(&self) -> Result<PoolCheckout<'_, O::WorkerEvaluator>, OracleError> {
+        let maybe_ev = {
+            let mut guard = self
+                .pool
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.pop()
+        };
+        let eval = match maybe_ev {
+            Some(ev) => ev,
+            None => self.oracle.spawn_worker_evaluator()?,
+        };
+        Ok(PoolCheckout {
+            pool: &self.pool,
+            eval: Some(eval),
+        })
+    }
+
+    fn take_fatal_error(&self) -> Option<OracleError> {
+        self.fatal.take()
+    }
+}
+
+impl<O: SyncOracle> Target for ScopedSyncOracleTarget<'_, O>
+where
+    O::WorkerEvaluator: GradEvaluator,
+{
+    fn dim(&self) -> usize {
+        self.desc.dim
+    }
+
+    fn log_density(&self, x: &[f64]) -> f64 {
+        if self.fatal.is_set() {
+            return f64::NEG_INFINITY;
+        }
+        let mut checkout = match self.checkout() {
+            Ok(c) => c,
+            Err(e) => {
+                self.fatal.record_if_fatal(e);
+                return f64::NEG_INFINITY;
+            }
+        };
+        let ev = checkout
+            .eval
+            .as_mut()
+            .expect("PoolCheckout always holds evaluator until drop");
+        match ev.log_density(x) {
+            Ok(EvalOutcome::Finite(v)) if v.is_finite() => v,
+            Ok(_) => f64::NEG_INFINITY,
+            Err(e) => {
+                self.fatal.record_if_fatal(e);
+                f64::NEG_INFINITY
+            }
+        }
+    }
+
+    fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
+        if self.fatal.is_set() {
+            grad.fill(0.0);
+            return f64::NEG_INFINITY;
+        }
+        let mut checkout = match self.checkout() {
+            Ok(c) => c,
+            Err(e) => {
+                grad.fill(0.0);
+                self.fatal.record_if_fatal(e);
+                return f64::NEG_INFINITY;
+            }
+        };
+        let ev = checkout
+            .eval
+            .as_mut()
+            .expect("PoolCheckout always holds evaluator until drop");
+        match ev.log_density_grad(x, grad) {
+            Ok(EvalOutcome::Finite(v)) if v.is_finite() && grad.iter().all(|g| g.is_finite()) => v,
+            Ok(_) => {
+                grad.fill(0.0);
+                f64::NEG_INFINITY
+            }
+            Err(e) => {
+                grad.fill(0.0);
+                self.fatal.record_if_fatal(e);
                 f64::NEG_INFINITY
             }
         }
@@ -1897,8 +2163,12 @@ pub unsafe extern "C" fn numenomics_run_cascade(
         );
 
         let out = if inner.guard.affinity == ExecutionAffinity::ConcurrentWorkers {
-            let target = SyncOracleTarget::new(adapter);
-            run_prod_cascade(&target, &cfg)
+            let target = ConcurrentFfiTarget::new(&inner);
+            let out = run_prod_cascade(&target, &cfg);
+            if let Some(fatal) = target.take_fatal_error() {
+                return write_error(out_err, oracle_error_code(&fatal), fatal.to_string());
+            }
+            out
         } else {
             let eval = match adapter.acquire_evaluator() {
                 Ok(ev) => ev,
@@ -2090,14 +2360,17 @@ pub unsafe extern "C" fn numenomics_run_cascade_stan(
             mode_flags,
             parallel_chains,
         );
-        let target = SyncOracleTarget::new(oracle);
-        let out = if parallel_chains {
+        let target = ScopedSyncOracleTarget::new(&oracle, desc.clone());
+        let out = if desc.affinity == ExecutionAffinity::ConcurrentWorkers {
             run_prod_cascade(&target, &cfg)
         } else {
             numenomics_engine::cascade_core::par::with_serial_execution(|| {
                 run_prod_cascade(&target, &cfg)
             })
         };
+        if let Some(fatal) = target.take_fatal_error() {
+            return write_error(out_err, oracle_error_code(&fatal), fatal.to_string());
+        }
 
         match cascade_output_to_result(&desc, device, seed, &out) {
             Ok(result) => {
