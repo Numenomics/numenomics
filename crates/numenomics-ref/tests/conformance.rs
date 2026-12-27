@@ -1480,3 +1480,157 @@ model good_pot_nested[J, K](a: real[J, K]) {
         .expect("finite good_pot_nested");
     assert_close(lp_nested, expected, 1e-12, "good_pot_nested");
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn submodel_mi_nan_safe_eval_and_non_aliasing_issue_224() {
+    // 1. Caller `| mi(q_c)` + submodel `| mi(q_s)` + deterministic alias `w = v` outside plate:
+    // Both masks combine via Or, so NaN entries masked by either `q_c` or `q_s` are skipped.
+    let combined_src = r"
+model obs_sub[S](q_s: bool[S], v: real[S] | mi(q_s)) {
+    w = v
+    mu ~ normal(0, 5)
+    plate j in S {
+        observe w[j] ~ normal(mu, 1)
+    }
+    return mu
+}
+model caller[K](q_c: bool[K], q_s: bool[K], x: real[K] | mi(q_c)) {
+    m = obs_sub[K](q_s, x)
+    emit mu_out = m
+}
+";
+    let m_comb = check_roundtrip_and_compile(combined_src, "caller");
+    let lp_comb = RefInterpreter::new(&m_comb)
+        .eval_log_density(
+            &DataEnv::new()
+                .with_dim("K", 3)
+                .with_ints("q_c", vec![1, 0, 0])
+                .with_ints("q_s", vec![0, 1, 0])
+                .with_reals("x", vec![f64::NAN, f64::NAN, 1.5]),
+            &ParamEnv::new().with_real("m.mu", 0.5),
+        )
+        .as_finite()
+        .expect("combined caller+submodel mi mask must skip both NaN positions");
+    let expected = normal_logpdf(0.5, 0.0, 5.0) + normal_logpdf(1.5, 0.5, 1.0);
+    assert_close(lp_comb, expected, 1e-12, "combined caller+submodel mi");
+
+    // 2. Shared ExprId non-clobbering: `sub(q1, v, q2, v)` gives `a` mask `q1` and `b` mask `q2`.
+    let distinct_src = r"
+model sub_two[S](q1: bool[S], a: real[S] | mi(q1), q2: bool[S], b: real[S] | mi(q2)) {
+    mu ~ normal(0, 5)
+    plate j in S {
+        observe a[j] ~ normal(mu, 1)
+        observe b[j] ~ normal(mu, 1)
+    }
+    return mu
+}
+model caller[K](q1: bool[K], q2: bool[K], x: real[K]) {
+    v = x
+    m = sub_two[K](q1, v, q2, v)
+    emit mu_out = m
+}
+";
+    let m_two = check_roundtrip_and_compile(distinct_src, "caller");
+    // Entry 0 is finite (1.0), entry 1 is finite (2.0); q1 masks index 0, q2 masks index 1.
+    // So `a` scores ONLY index 1 (2.0) and `b` scores ONLY index 0 (1.0).
+    let lp_two = RefInterpreter::new(&m_two)
+        .eval_log_density(
+            &DataEnv::new()
+                .with_dim("K", 2)
+                .with_ints("q1", vec![1, 0])
+                .with_ints("q2", vec![0, 1])
+                .with_reals("x", vec![1.0, 2.0]),
+            &ParamEnv::new().with_real("m.mu", 0.5),
+        )
+        .as_finite()
+        .expect("distinct masks on shared ExprId must both evaluate cleanly");
+    let expected_two =
+        normal_logpdf(0.5, 0.0, 5.0) + normal_logpdf(2.0, 0.5, 1.0) + normal_logpdf(1.0, 0.5, 1.0);
+    assert_close(
+        lp_two,
+        expected_two,
+        1e-12,
+        "distinct masks q1/q2 on shared ExprId",
+    );
+
+    // 3. Shared ExprId non-aliasing: `sub(q, v, v)` with unannotated `b` must NOT mask `b`.
+    let unmasked_b_src = r"
+model sub_pair[S](q: bool[S], a: real[S] | mi(q), b: real[S]) {
+    mu ~ normal(0, 5)
+    plate j in S {
+        observe a[j] ~ normal(mu, 1)
+        observe b[j] ~ normal(mu, 1)
+    }
+    return mu
+}
+model caller[K](q: bool[K], x: real[K]) {
+    v = x
+    m = sub_pair[K](q, v, v)
+    emit mu_out = m
+}
+";
+    let m_pair = check_roundtrip_and_compile(unmasked_b_src, "caller");
+    let lp_pair = RefInterpreter::new(&m_pair)
+        .eval_log_density(
+            &DataEnv::new()
+                .with_dim("K", 2)
+                .with_ints("q", vec![1, 0])
+                .with_reals("x", vec![1.0, 2.0]),
+            &ParamEnv::new().with_real("m.mu", 0.5),
+        )
+        .as_finite()
+        .expect("finite pair eval");
+    // `a` skips index 0 (scores 2.0); `b` is unmasked (scores BOTH 1.0 and 2.0).
+    let expected_pair = normal_logpdf(0.5, 0.0, 5.0)
+        + normal_logpdf(2.0, 0.5, 1.0)
+        + normal_logpdf(1.0, 0.5, 1.0)
+        + normal_logpdf(2.0, 0.5, 1.0);
+    assert_close(
+        lp_pair,
+        expected_pair,
+        1e-12,
+        "unannotated sibling b must not inherit a's mi mask",
+    );
+
+    // 4. Out-of-order 2D `| mi` indexing: `x[k, j]` on `x: real[J, K] | mi(q)` (both directly
+    // and through a submodel) must gather both `K` and `J` on `q` and skip the NaN cell.
+    let ooo_2d_src = r"
+model obs_2d[A, B](v: real[A, B]) {
+    mu ~ normal(0, 5)
+    plate a in A {
+        plate b in B {
+            observe v[b, a] ~ normal(mu, 1)
+        }
+    }
+    return mu
+}
+model caller[J, K](q: bool[J, K], x: real[J, K] | mi(q)) {
+    m = obs_2d[J, K](x)
+    emit mu_out = m
+}
+";
+    let m_ooo = check_roundtrip_and_compile(ooo_2d_src, "caller");
+    // Shape [J=2, K=2], row-major: (0,0)=1.0, (0,1)=NaN (masked), (1,0)=2.0, (1,1)=3.0.
+    let lp_ooo = RefInterpreter::new(&m_ooo)
+        .eval_log_density(
+            &DataEnv::new()
+                .with_dim("J", 2)
+                .with_dim("K", 2)
+                .with_ints("q", vec![0, 1, 0, 0])
+                .with_reals("x", vec![1.0, f64::NAN, 2.0, 3.0]),
+            &ParamEnv::new().with_real("m.mu", 0.5),
+        )
+        .as_finite()
+        .expect("out-of-order 2D `v[b, a]` must mask (0, 1) NaN cell");
+    let expected_ooo = normal_logpdf(0.5, 0.0, 5.0)
+        + normal_logpdf(1.0, 0.5, 1.0)
+        + normal_logpdf(2.0, 0.5, 1.0)
+        + normal_logpdf(3.0, 0.5, 1.0);
+    assert_close(
+        lp_ooo,
+        expected_ooo,
+        1e-12,
+        "out-of-order 2D mi indexing in submodel",
+    );
+}
