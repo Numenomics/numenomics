@@ -1573,7 +1573,7 @@ fn coalesced_row_reduce_f64_wg256(@builtin(global_invocation_id) gid: vec3<u32>)
 
     impl fmt::Debug for VulkanScratchPool {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            let idle = self.slots.lock().map(|g| g.len()).unwrap_or_default();
+            let idle = self.slots.lock().map_or_default(|g| g.len());
             f.debug_struct("VulkanScratchPool")
                 .field("idle_slots", &idle)
                 .field("max_cached_slots", &self.max_cached_slots)
