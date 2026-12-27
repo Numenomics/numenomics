@@ -2,7 +2,7 @@
 
 use numenomics_model::Evidence;
 use numenomics_passes::{CompileOptions, compile_plan, verify_certificate};
-use numenomics_stan_import::{StanImportError, import_stan};
+use numenomics_stan_import::{StanImportError, import_stan, sanitize_model_name};
 use numenomics_syntax::{ModuleRegistry, compile_source, format_source};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -685,4 +685,82 @@ fn deeply_nested_parens_stan_returns_parse_error_issue_252() {
         msg.contains("maximum parse nesting depth"),
         "expected nesting depth parse error, got: {msg}"
     );
+}
+
+#[test]
+fn stan_import_sanitizes_reserved_keywords_hyphens_and_leading_digits() {
+    let simple_stan = r"
+data {
+  int<lower=1> J;
+  array[J] real y;
+  array[J] real<lower=0> sigma;
+}
+parameters {
+  real mu;
+  real<lower=0> tau;
+  vector[J] theta;
+}
+model {
+  mu ~ normal(0, 5);
+  tau ~ cauchy(0, 5);
+  theta ~ normal(mu, tau);
+  y ~ normal(theta, sigma);
+}
+";
+
+    assert_eq!(sanitize_model_name(""), "imported_stan");
+    assert_eq!(sanitize_model_name("model"), "imported_model");
+    assert_eq!(sanitize_model_name("8-schools"), "m_8_schools");
+    assert_eq!(sanitize_model_name("my-cool.model!"), "my_cool_model_");
+    assert_eq!(sanitize_model_name("eight_schools"), "eight_schools");
+
+    let reserved_and_tricky = [
+        ("model", "imported_model"),
+        ("8-schools", "m_8_schools"),
+        ("", "imported_stan"),
+        ("module", "imported_module"),
+        ("import", "imported_import"),
+        ("as", "imported_as"),
+        ("fn", "imported_fn"),
+        ("dist", "imported_dist"),
+        ("plate", "imported_plate"),
+        ("in", "imported_in"),
+        ("observe", "imported_observe"),
+        ("emit", "imported_emit"),
+        ("return", "imported_return"),
+        ("scan", "imported_scan"),
+        ("scan_all", "imported_scan_all"),
+        ("init", "imported_init"),
+        ("with", "imported_with"),
+        ("potential", "imported_potential"),
+        ("set", "imported_set"),
+        ("seq", "imported_seq"),
+        ("nested", "imported_nested"),
+        ("true", "imported_true"),
+        ("false", "imported_false"),
+        ("real", "imported_real"),
+        ("int", "imported_int"),
+        ("index", "imported_index"),
+    ];
+
+    for (raw, expected) in reserved_and_tricky {
+        assert_eq!(sanitize_model_name(raw), expected);
+        assert_eq!(
+            sanitize_model_name(expected),
+            expected,
+            "sanitization must be idempotent for {raw:?}"
+        );
+        let imported = import_stan(simple_stan, raw, None)
+            .unwrap_or_else(|e| panic!("import_stan failed for model_name={raw:?}: {e}"));
+        assert_eq!(imported.model.name, expected);
+        assert!(
+            imported
+                .num_source
+                .starts_with(&format!("model {expected}")),
+            "emitted .num for {raw:?} should start with `model {expected}`, got:\n{}",
+            imported.num_source
+        );
+        compile_plan(&imported.model, CompileOptions::default())
+            .unwrap_or_else(|e| panic!("compile_plan failed for model_name={raw:?}: {e}"));
+    }
 }

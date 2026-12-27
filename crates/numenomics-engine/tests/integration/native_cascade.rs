@@ -473,3 +473,55 @@ model valid_plated[N, K] {
         "exact 1-to-1 plate + event coverage should remain Exact"
     );
 }
+
+#[test]
+fn open_stan_import_file_sanitizes_model_stan_and_digit_hyphen_filenames() {
+    let stan_src = r"
+data {
+  int<lower=1> J;
+  array[J] real y;
+  array[J] real<lower=0> sigma;
+}
+parameters {
+  real mu;
+  real<lower=0> tau;
+  vector[J] theta;
+}
+model {
+  mu ~ normal(0, 5);
+  tau ~ cauchy(0, 5);
+  theta ~ normal(mu, tau);
+  y ~ normal(theta, sigma);
+}
+";
+    let dir = std::env::temp_dir().join(format!(
+        "numenomics_stan_import_sanitize_{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let data_path = dir.join("data.json");
+    std::fs::write(&data_path, eight_schools_data().to_string()).expect("write data.json");
+
+    for filename in ["model.stan", "8-schools.stan", "plate.stan"] {
+        let stan_path = dir.join(filename);
+        std::fs::write(&stan_path, stan_src).expect("write stan file");
+        let session =
+            NativeCascadeSession::open_stan_import_file(&stan_path, Some(&data_path), None, &[])
+                .unwrap_or_else(|e| panic!("open_stan_import_file({filename}) failed: {e}"));
+        assert_eq!(
+            session.reduced_dim(),
+            2,
+            "{filename}: Pass 4 should still reduce 10D -> 2D"
+        );
+        assert_eq!(session.unc_dim(), 10);
+        let probes = session
+            .probe_unconstrained(&[vec![0.5, 0.2]])
+            .unwrap_or_else(|e| panic!("{filename}: probe_unconstrained failed: {e}"));
+        assert_eq!(
+            probes[0].status, "finite",
+            "{filename}: probe must be finite"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

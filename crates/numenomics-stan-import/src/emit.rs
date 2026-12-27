@@ -47,6 +47,15 @@ const KEYWORDS: [&str; 21] = [
     "false",
 ];
 
+/// Additional `.num` type, builtin, and contextual names avoided as emitted model names.
+const EXTRA_RESERVED_MODEL_NAMES: [&str; 10] = [
+    "submodel", "let", "select", "if", "else", "real", "int", "bool", "index", "finite",
+];
+
+pub(crate) fn is_reserved_model_name(name: &str) -> bool {
+    KEYWORDS.contains(&name) || EXTRA_RESERVED_MODEL_NAMES.contains(&name)
+}
+
 const CDF_FAMILIES: &str = "`.num` evaluates the CDF of normal, cauchy, double_exponential, exponential, lognormal, weibull and frechet only";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -381,7 +390,8 @@ pub(crate) fn emit_num(
     emitter.implicit_priors(first_param_leaf)?;
     emitter.check_everything_counted()?;
     let emits = emitter.generated_quantities(&program.generated_quantities);
-    emitter.print(&data, &emits, model_name, module)
+    let safe_name = crate::sanitize_model_name(model_name);
+    emitter.print(&data, &emits, &safe_name, module)
 }
 
 impl Emitter {
