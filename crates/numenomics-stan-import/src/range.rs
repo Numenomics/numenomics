@@ -359,6 +359,12 @@ impl Expr {
                 a.range().is_positive()
                     || (exponent.is_nonnegative() && (whole || a.range().is_nonnegative()))
             }
+            // Stan skips the right operand if the left one decides.
+            Node::Bin(BinOp::And | BinOp::Or, a, b)
+                if need == Need::EveryDraw && a.depends_on_param() =>
+            {
+                return a.is_defined(need) && b.is_defined(Need::Always);
+            }
             Node::Map("select", args) if need == Need::EveryDraw => {
                 // A parameter that picks the branch makes a failure in it depend
                 // on parameters, whatever the branch reads.
@@ -423,7 +429,7 @@ fn map_range(op: &str, args: &[Expr]) -> Range {
     let x = args[0].range();
     match op {
         "exp" => x.image(f64::exp),
-        "sqrt" => x.image(|v| v.max(0.0).sqrt()),
+        "sqrt" => x.max(Range::point(0.0)).image(f64::sqrt),
         "abs" => x.abs(),
         "square" => x.square(),
         "inv" => x.inverse(),

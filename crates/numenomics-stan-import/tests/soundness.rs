@@ -1019,6 +1019,59 @@ fn assert_model_refused_with(data: &str, model: &str) {
 }
 
 #[test]
+fn a_square_root_can_be_zero() {
+    // `h` is 0 for every `x <= 0.7`, and Stan rejects a rate of 0.
+    for (scale, term) in [
+        ("sqrt(h)", "exponential_cdf(1 | r)"),
+        ("sqrt(h)", "normal_cdf(1 | 0, r)"),
+        ("sqrt(fmax(x, 0))", "exponential_cdf(1 | r)"),
+        ("2 * sqrt(h)", "rayleigh_cdf(1 | r)"),
+    ] {
+        assert_model_refused(
+            &format!("real h = x > 0.7 ? x - 0.7 : 0; real r = {scale}; target += {term};"),
+            "with a possibly invalid argument",
+        );
+    }
+    let imported = import(
+        "parameters { real<lower=0> x; } model { x ~ exponential(1); target += exponential_cdf(1 | sqrt(x)); }",
+    );
+    assert_density_of_x(&imported, &[0.5, 1.0, 4.0], |x| 1.0 - x - (-x.sqrt()).exp());
+}
+
+#[test]
+fn a_skipped_operand_can_fail_for_some_draws() {
+    // Stan evaluates `g[3]`, which does not exist, only for `x > 0`.
+    let model = |tp: &str, model: &str| {
+        format!(
+            "data {{ array[2] int g; int n; }} parameters {{ real x; }} transformed parameters {{ {tp} }}
+             model {{ x ~ std_normal(); {model} }}"
+        )
+    };
+    for (left, op) in [("x > 0", "&&"), ("x > 0", "||"), ("(n > 0 && x > 0)", "&&")] {
+        let cond = format!("{left} {op} g[3]");
+        assert_refused(
+            &model("", &format!("target += rows(rep_vector({cond}, 2)) * x;")),
+            "rows of a value",
+        );
+        assert_refused(
+            &model(&format!("real<lower=0> s = {cond} ? 1 : 2;"), ""),
+            "constraint on transformed parameter s",
+        );
+        assert_refused(
+            &model(&format!("real s = {cond};"), ""),
+            "unused variable s",
+        );
+    }
+    // Evaluated for every draw, or always defined.
+    for cond in ["g[2] && x > 0", "x > 0 && n"] {
+        import(&model(
+            &format!("real<lower=0> s = {cond} ? 1 : 2;"),
+            "target += -s;",
+        ));
+    }
+}
+
+#[test]
 fn an_index_that_can_be_out_of_bounds_is_not_dropped() {
     let data = "int N; array[2] matrix[2, 2] A; matrix[2, 2] M; vector[2] v; array[2] int g;";
     for index in ["x > 0 ? 1 : 3", "(x > 0) + 1", "x > 0 ? 1 : 2"] {

@@ -25,7 +25,10 @@ needs the same proof as parameters. A named value carries this with it:
 "Defined" means a finite value. `log(x)`, `1 / x` and `x^-1` need `x` away from 0,
 `logit(p)` needs `0 < p < 1`, `log1m(p)` needs `p < 1`, and `log_diff_exp(a, b)`
 needs `a > b`. An end of a range that is reached only with probability zero counts
-as excluded. The proofs ignore overflow and rounding, and assume that sizes are at
+as excluded. `.num` faults on an infinite intermediate value, also inside
+`target +=`, where Stan can turn it into a finite one: `exp(-1 / 0)` is 0 in Stan,
+and so is `log_sum_exp(log(0), 0)`. The import then rejects draws that Stan
+accepts. The proofs ignore overflow and rounding, and assume that sizes are at
 least one.
 
 Pipeline: `lexer → parser → translate (typed expressions) → emit (statements,
