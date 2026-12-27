@@ -12,8 +12,9 @@
 use core::fmt::{self, Write as _};
 use numenomics_algo::nuts::run_nuts_local;
 use numenomics_cert::{
-    ProvenRewriteEntry, RULE_HMM_MARGINAL, RULE_LOGQUAD_BLOCK_DIAG, RULE_LOGQUAD_BLOCK_DIAG_MV,
-    RULE_NON_CENTER, RewriteCertificate, UnverifiedEntry, VerificationReceipt, verify_certificate,
+    ProvenRewriteEntry, RULE_FP_STABILIZE, RULE_HMM_MARGINAL, RULE_LOGQUAD_BLOCK_DIAG,
+    RULE_LOGQUAD_BLOCK_DIAG_MV, RULE_NON_CENTER, RewriteCertificate, UnverifiedEntry,
+    VerificationReceipt,
 };
 use numenomics_core::oracle::{
     CapabilitySet, DensityEvaluator, DensityOracle, DensitySemantics, DerivativeSource,
@@ -24,8 +25,8 @@ use numenomics_core::plan::{ExecutionDevice, InferencePlan};
 use numenomics_core::result::ResultPayload;
 use numenomics_diag::rhat::rank_split_rhat_and_bulk_ess;
 use numenomics_model::{
-    Constrained, DecisionStatus, Density, DimId, Draw, Dtype, Evaluator, Evidence, Model, Outcome,
-    Posterior, Size, VarDecl, VarKind,
+    DecisionStatus, DimId, Draw, Dtype, Evaluator, Evidence, Model, Outcome, Posterior, Size,
+    VarDecl, VarKind,
 };
 use numenomics_passes::{
     BoundData, CompileOptions, CompiledPlan, ReducedPosterior, compile_plan, reconstruction_seed,
@@ -223,6 +224,7 @@ struct ExplainResponse {
     orig_dim: usize,
     reduced_dim: usize,
     certificates_verified: usize,
+    fp_stabilizations: usize,
     hmm_marginals: usize,
     eliminations: usize,
     mv_eliminations: usize,
@@ -261,6 +263,7 @@ struct SampleResponse {
     reduced_dim: usize,
     total_params: usize,
     certificates_verified: usize,
+    fp_stabilizations: usize,
     hmm_marginals: usize,
     mv_eliminations: usize,
     chains: usize,
@@ -331,7 +334,7 @@ pub fn format_num_str(source: &str) -> Result<String, String> {
 }
 
 /// Pure-Rust core for [`explain_num`]: compiles a [`CompiledPlan`], verifies every emitted
-/// certificate via [`verify_certificate`], and returns structured JSON.
+/// certificate via [`CompiledPlan::replay_certificates`], and returns structured JSON.
 ///
 /// # Errors
 /// Returns an error string if compilation, data JSON parsing, or certificate replay fails.
@@ -374,6 +377,7 @@ pub fn explain_num_json(
         orig_dim,
         reduced_dim,
         certificates_verified,
+        fp_stabilizations: plan.fp_stabilizations.len(),
         hmm_marginals: plan.hmm_marginals.len(),
         eliminations: plan.eliminations.len(),
         mv_eliminations: plan.mv_eliminations.len(),
@@ -438,6 +442,7 @@ pub fn sample_num_json(
         compile_plan(&compiled_model, CompileOptions::default()).map_err(|e| e.to_string())?;
 
     let certificates_verified = verify_all_certificates(&plan)?.len();
+    let fp_stabilizations = plan.fp_stabilizations.len();
     let hmm_marginals = plan.hmm_marginals.len();
     let mv_eliminations = plan.mv_eliminations.len();
     let orig_dim = count_state_coords(&plan.pre_density.state_vars, &plan.model, &bound.dim_sizes);
@@ -490,6 +495,7 @@ pub fn sample_num_json(
         reduced_dim,
         total_params: orig_dim,
         certificates_verified,
+        fp_stabilizations,
         hmm_marginals,
         mv_eliminations,
         chains: out_chains,
@@ -635,71 +641,20 @@ fn compile_error_diagnostics(err: &CompileError) -> (&'static str, Vec<Value>) {
     }
 }
 
-fn verify_cert_step(
-    current: &mut Density<Constrained>,
-    post: &Density<Constrained>,
-    cert: &RewriteCertificate,
-    pass_label: &str,
-    target: &str,
-) -> Result<ProvenRewriteEntry, String> {
-    verify_certificate(current, post, cert)
-        .map_err(|e| format!("{pass_label} certificate verification failed for `{target}`: {e}"))?;
-    let entry = ProvenRewriteEntry {
-        rule: cert.rule_id.clone(),
-        theorem: cert.theorem.clone(),
-        cert_digest: cert.digest.to_hex(),
-        pre_hash: cert.pre_density_hash.to_hex(),
-        post_hash: cert.post_density_hash.to_hex(),
-    };
-    current.clone_from(post);
-    Ok(entry)
-}
-
 fn verify_all_certificates(plan: &CompiledPlan) -> Result<Vec<ProvenRewriteEntry>, String> {
-    let mut proven = Vec::with_capacity(
-        plan.hmm_marginals.len()
-            + plan.eliminations.len()
-            + plan.mv_eliminations.len()
-            + plan.non_centerings.len(),
-    );
-    let mut current = plan.pre_density.clone();
-    for hmm in &plan.hmm_marginals {
-        proven.push(verify_cert_step(
-            &mut current,
-            &hmm.rewrite.post,
-            &hmm.certificate,
-            "Pass 3",
-            &hmm.discrete_name,
-        )?);
-    }
-    for elim in &plan.eliminations {
-        proven.push(verify_cert_step(
-            &mut current,
-            &elim.rewrite.post,
-            &elim.certificate,
-            "Pass 4",
-            &elim.eliminated_name,
-        )?);
-    }
-    for mv in &plan.mv_eliminations {
-        proven.push(verify_cert_step(
-            &mut current,
-            &mv.rewrite.post,
-            &mv.certificate,
-            "Pass 4 multivariate",
-            &mv.eliminated_name,
-        )?);
-    }
-    for nc in &plan.non_centerings {
-        proven.push(verify_cert_step(
-            &mut current,
-            &nc.rewrite.post,
-            &nc.certificate,
-            "Pass 5",
-            &nc.centered_name,
-        )?);
-    }
-    Ok(proven)
+    let steps = plan
+        .replay_certificates()
+        .map_err(|e| format!("certificate verification failed: {e}"))?;
+    Ok(steps
+        .into_iter()
+        .map(|step| ProvenRewriteEntry {
+            rule: step.certificate.rule_id.clone(),
+            theorem: step.certificate.theorem.clone(),
+            cert_digest: step.certificate.digest.to_hex(),
+            pre_hash: step.certificate.pre_density_hash.to_hex(),
+            post_hash: step.certificate.post_density_hash.to_hex(),
+        })
+        .collect())
 }
 
 fn build_verification_receipt(
@@ -730,6 +685,17 @@ fn render_mermaid_graph(plan: &CompiledPlan, orig_dim: usize, reduced_dim: usize
     let mut prev = String::from("Model");
     let mut step = 0usize;
 
+    for fp in &plan.fp_stabilizations {
+        step += 1;
+        let title = format!("Pass 1: FP Stabilize {} expr(s)", fp.sites_rewritten);
+        prev = push_mermaid_cert_node(
+            &mut out,
+            &prev,
+            &format!("P1_{step}"),
+            &title,
+            &fp.certificate,
+        );
+    }
     for hmm in &plan.hmm_marginals {
         step += 1;
         let title = format!("Pass 3: HMM Forward {}", hmm.discrete_name);
@@ -825,6 +791,7 @@ fn escape_mermaid_label(raw: &str) -> String {
 }
 
 fn build_decision_list(plan: &CompiledPlan) -> Vec<DecisionJson> {
+    let mut fp_iter = plan.fp_stabilizations.iter();
     let mut hmm_iter = plan.hmm_marginals.iter();
     let mut elim_iter = plan.eliminations.iter();
     let mut mv_iter = plan.mv_eliminations.iter();
@@ -840,6 +807,9 @@ fn build_decision_list(plan: &CompiledPlan) -> Vec<DecisionJson> {
             let rule = d.rule.to_string();
             let certificate_digest = if d.status == DecisionStatus::Fired {
                 match (d.pass, rule.as_str()) {
+                    (1, RULE_FP_STABILIZE) => {
+                        fp_iter.next().map(|fp| fp.certificate.digest.to_hex())
+                    }
                     (3, RULE_HMM_MARGINAL) => {
                         hmm_iter.next().map(|h| h.certificate.digest.to_hex())
                     }
@@ -1514,5 +1484,46 @@ model varying_slopes[Group, K, Obs](
                 );
             }
         }
+    }
+
+    #[test]
+    fn wasm_ppl_pass1_fp_stabilize_explain_and_receipt() {
+        let src = r"
+model fp_wasm[Obs](w: real[Obs], z: real[Obs]) {
+    raw ~ normal(0, 1)
+    scale = log(1 + exp(raw))
+    plate i in Obs {
+        observe z[i] ~ normal(exp(raw * w[i]) - 1, scale)
+    }
+}
+";
+        let data_json = r#"{ "dims": { "Obs": 3 }, "w": [0.2, -0.5, 0.8], "z": [0.1, 0.3, -0.2] }"#;
+        let explain_raw = explain_num_json(src, data_json, Some("fp_wasm"), 6).expect("explain");
+        let v: Value = serde_json::from_str(&explain_raw).expect("valid JSON");
+        assert_eq!(v["fp_stabilizations"], 1);
+        assert_eq!(v["certificates_verified"], 1);
+        assert!(
+            v["mermaid"]
+                .as_str()
+                .is_some_and(|m| m.contains("Pass 1: FP Stabilize 2 expr(s)")),
+            "expected Pass 1 node in mermaid: {explain_raw}"
+        );
+        let receipt: VerificationReceipt =
+            serde_json::from_value(v["receipt"].clone()).expect("receipt");
+        assert!(receipt.verify_digest());
+        assert_eq!(receipt.proven.len(), 1);
+        assert_eq!(receipt.proven[0].rule, RULE_FP_STABILIZE);
+        assert!(
+            v["decisions"]
+                .as_array()
+                .expect("decisions")
+                .iter()
+                .any(|d| d["pass"] == 1
+                    && d["rule"] == RULE_FP_STABILIZE
+                    && d["status"] == "fired"
+                    && d["certificate_digest"].as_str()
+                        == Some(receipt.proven[0].cert_digest.as_str())),
+            "expected Pass 1 decision digest matching receipt: {explain_raw}"
+        );
     }
 }

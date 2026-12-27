@@ -12,7 +12,6 @@ use crate::cascade::{SampleConfig, sample_posterior};
 use crate::effects::{Condition, PointwiseLogLik, PriorPredictive, draw_to_param_env, root_var_id};
 use crate::replicate::ReplicatedModel;
 use crate::target::check_prior;
-use numenomics_cert::verify_certificate;
 use numenomics_core::rng::{PhaseDomain, Substream};
 use numenomics_model::{
     Atom, DimId, DistModifier, Draw, Dtype, ExprId, ExprKind, FactorKind, FactorRole, Literal,
@@ -784,49 +783,9 @@ fn validate_config(cfg: &SbcConfig) -> Result<(), String> {
 }
 
 fn verify_plan_certificates(plan: &CompiledPlan) -> Result<usize, String> {
-    let mut verified = 0usize;
-    let mut current = plan.pre_density.clone();
-    for hmm in &plan.hmm_marginals {
-        verify_certificate(&current, &hmm.rewrite.post, &hmm.certificate).map_err(|e| {
-            format!(
-                "Pass 3 HMM certificate verification failed for `{}`: {e}",
-                hmm.discrete_name
-            )
-        })?;
-        current = hmm.rewrite.post.clone();
-        verified += 1;
-    }
-    for elim in &plan.eliminations {
-        verify_certificate(&current, &elim.rewrite.post, &elim.certificate).map_err(|e| {
-            format!(
-                "Pass 4 certificate verification failed for `{}`: {e}",
-                elim.eliminated_name
-            )
-        })?;
-        current = elim.rewrite.post.clone();
-        verified += 1;
-    }
-    for mv in &plan.mv_eliminations {
-        verify_certificate(&current, &mv.rewrite.post, &mv.certificate).map_err(|e| {
-            format!(
-                "Pass 4 mv certificate verification failed for `{}`: {e}",
-                mv.eliminated_name
-            )
-        })?;
-        current = mv.rewrite.post.clone();
-        verified += 1;
-    }
-    for nc in &plan.non_centerings {
-        verify_certificate(&current, &nc.rewrite.post, &nc.certificate).map_err(|e| {
-            format!(
-                "Pass 5 certificate verification failed for `{}`: {e}",
-                nc.centered_name
-            )
-        })?;
-        current = nc.rewrite.post.clone();
-        verified += 1;
-    }
-    Ok(verified)
+    plan.replay_certificates()
+        .map(|steps| steps.len())
+        .map_err(|e| format!("certificate replay failed: {e}"))
 }
 
 fn bound_to_ref_data(bound: &BoundData) -> DataEnv {
@@ -1426,5 +1385,48 @@ mod tests {
             assert_eq!(distinct.len(), seeds.len());
             assert!(!distinct.contains(&root));
         }
+    }
+
+    #[test]
+    fn verify_plan_certificates_includes_pass1_alone_and_with_pass4() {
+        let pass1_only = numenomics_syntax::compile_source(
+            r"
+model pass1_only(y: real) {
+    x ~ normal(0, 1)
+    observe y ~ normal(log(1 + exp(x)), 1)
+}
+",
+            &numenomics_syntax::ModuleRegistry::new(),
+            None,
+        )
+        .expect("compile pass1_only");
+        let plan1 = compile_plan(&pass1_only, CompileOptions::default()).expect("compile plan1");
+        assert_eq!(plan1.fp_stabilizations.len(), 1);
+        assert_eq!(verify_plan_certificates(&plan1).expect("replay pass1"), 1);
+
+        let composed = numenomics_syntax::compile_source(
+            r"
+model pass1_and_4[G](y: real[G], z: real) {
+    mu ~ normal(0, 5)
+    tau: positive ~ half_normal(5)
+    raw ~ normal(0, 1)
+    plate g in G {
+        alpha[g] ~ normal(mu, tau)
+        observe y[g] ~ normal(alpha[g], 1)
+    }
+    observe z ~ normal(log(1 + exp(raw)), 1)
+}
+",
+            &numenomics_syntax::ModuleRegistry::new(),
+            None,
+        )
+        .expect("compile composed");
+        let plan2 = compile_plan(&composed, CompileOptions::default()).expect("compile plan2");
+        assert_eq!(plan2.fp_stabilizations.len(), 1);
+        assert_eq!(plan2.eliminations.len(), 1);
+        assert_eq!(
+            verify_plan_certificates(&plan2).expect("replay composed"),
+            2
+        );
     }
 }

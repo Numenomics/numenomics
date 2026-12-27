@@ -30,7 +30,8 @@ pub use numenomics_cert::{
     verify_certificate,
 };
 pub use plan::{
-    CompileOptions, CompiledPlan, CoordinateSpace, PassError, compile_black_box, compile_plan,
+    CompileOptions, CompiledPlan, CoordinateSpace, PassError, PlanCertificateStep,
+    compile_black_box, compile_plan,
 };
 pub use runtime::{
     BoundData, ReducedEvaluator, ReducedPosterior, ReducedScratch, reconstruction_seed,

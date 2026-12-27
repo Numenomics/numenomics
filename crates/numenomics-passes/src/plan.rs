@@ -1,20 +1,25 @@
 //! Fixed pass stack (Passes 0..6) and user-facing `explain()` reporting (RFC §4.3, §5.2).
 
+use crate::fp_stabilize::{FpStabilizeRewrite, stabilize_fp_expressions};
 use crate::hmm_marginal::{HmmMarginalElimination, eliminate_hmm_marginal};
 use crate::logquad::{
     BlockDiagElimination, derive_bijectors, eliminate_block_diag_logquad, skipped_logquad_decisions,
 };
 use crate::logquad_mv::{BlockDiagMvElimination, eliminate_block_diag_mv};
 use crate::non_center::{NonCenterRewrite, non_center_one};
-use numenomics_cert::{CertError, ObsIndexSpec, RewriteCertificate};
+use numenomics_cert::{CertError, ObsIndexSpec, RewriteCertificate, verify_certificate};
 use numenomics_model::{
     BijectorKind, BijectorTerm, CheckError, Constrained, ContentHash, Decision, DecisionStatus,
     Density, DimId, Evidence, Model, Rewrite, RuleId, Size, Support, Unconstrained, VarDecl,
     check_model,
 };
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt::Write;
 use thiserror::Error;
+
+/// Upper bound on fixed-point Pass 1 floating-point stabilization rounds.
+const MAX_FP_STABILIZE_ROUNDS: usize = 8;
 
 /// Error returned while running the fixed pass stack.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -54,6 +59,23 @@ pub enum CoordinateSpace {
     Unconstrained,
 }
 
+/// One certified pass rewrite step inside a [`CompiledPlan`], in pass order.
+#[derive(Debug, Clone)]
+pub struct PlanCertificateStep<'a> {
+    /// Fixed pass index (`1`, `3`, `4`, or `5`).
+    pub pass: u8,
+    /// Human-readable target label (rewritten site summary or eliminated/centered variable name).
+    pub target: Cow<'a, str>,
+    /// Short family description for diagnostics and reports.
+    pub family: &'static str,
+    /// Evidence level attached to the rewrite.
+    pub evidence: &'a Evidence,
+    /// Post-rewrite constrained density produced by this step.
+    pub post: &'a Density<Constrained>,
+    /// Certified rewrite certificate verified against this step's `(pre, post)` densities.
+    pub certificate: &'a RewriteCertificate,
+}
+
 /// Output of running Passes `0..=optimize` on an immutable Level 1 [`Model`].
 #[derive(Debug, Clone)]
 pub struct CompiledPlan {
@@ -67,6 +89,8 @@ pub struct CompiledPlan {
     pub post_constrained: Density<Constrained>,
     /// Final unconstrained density after Pass 6 bijectors.
     pub unconstrained: Density<Unconstrained>,
+    /// Certified Pass 1 floating-point expression stabilizations applied in order.
+    pub fp_stabilizations: Vec<FpStabilizeRewrite>,
     /// Certified Pass 3 exact HMM forward discrete marginalizations applied in order.
     pub hmm_marginals: Vec<HmmMarginalElimination>,
     /// Certified Pass 4 `LogQuad`/`BlockDiag` eliminations applied in order.
@@ -86,6 +110,91 @@ pub struct CompiledPlan {
 }
 
 impl CompiledPlan {
+    /// Returns every certified rewrite step of this plan in exact pass order:
+    /// Pass 1 (`fp_stabilizations`), Pass 3 (`hmm_marginals`), Pass 4 (`eliminations`,
+    /// `mv_eliminations`), and Pass 5 (`non_centerings`).
+    #[must_use]
+    pub fn certificate_steps(&self) -> Vec<PlanCertificateStep<'_>> {
+        let mut steps = Vec::with_capacity(
+            self.fp_stabilizations.len()
+                + self.hmm_marginals.len()
+                + self.eliminations.len()
+                + self.mv_eliminations.len()
+                + self.non_centerings.len(),
+        );
+        for fp in &self.fp_stabilizations {
+            steps.push(PlanCertificateStep {
+                pass: 1,
+                target: Cow::Owned(format!("{} expr(s)", fp.sites_rewritten)),
+                family: "FP stabilization",
+                evidence: &fp.rewrite.evidence,
+                post: &fp.rewrite.post,
+                certificate: &fp.certificate,
+            });
+        }
+        for hmm in &self.hmm_marginals {
+            steps.push(PlanCertificateStep {
+                pass: 3,
+                target: Cow::Borrowed(&hmm.discrete_name),
+                family: "HMM marginalization",
+                evidence: &hmm.rewrite.evidence,
+                post: &hmm.rewrite.post,
+                certificate: &hmm.certificate,
+            });
+        }
+        for elim in &self.eliminations {
+            steps.push(PlanCertificateStep {
+                pass: 4,
+                target: Cow::Borrowed(&elim.eliminated_name),
+                family: "LogQuad 1D",
+                evidence: &elim.rewrite.evidence,
+                post: &elim.rewrite.post,
+                certificate: &elim.certificate,
+            });
+        }
+        for mv in &self.mv_eliminations {
+            steps.push(PlanCertificateStep {
+                pass: 4,
+                target: Cow::Borrowed(&mv.eliminated_name),
+                family: "multivariate BlockDiag",
+                evidence: &mv.rewrite.evidence,
+                post: &mv.rewrite.post,
+                certificate: &mv.certificate,
+            });
+        }
+        for nc in &self.non_centerings {
+            steps.push(PlanCertificateStep {
+                pass: 5,
+                target: Cow::Borrowed(&nc.centered_name),
+                family: "non-centering",
+                evidence: &nc.rewrite.evidence,
+                post: &nc.rewrite.post,
+                certificate: &nc.certificate,
+            });
+        }
+        steps
+    }
+
+    /// Replays every certified rewrite in pass order starting from [`Self::pre_density`] via
+    /// [`verify_certificate`] and checks that the final chained density hash matches
+    /// [`Self::post_constrained`].
+    ///
+    /// # Errors
+    /// Returns [`CertError`] if any certificate fails verification or if the terminal density hash
+    /// diverges from [`Self::post_constrained`].
+    pub fn replay_certificates(&self) -> Result<Vec<PlanCertificateStep<'_>>, CertError> {
+        let steps = self.certificate_steps();
+        let mut cur = &self.pre_density;
+        for step in &steps {
+            verify_certificate(cur, step.post, step.certificate)?;
+            cur = step.post;
+        }
+        if cur.content_hash() != self.post_constrained.content_hash() {
+            return Err(CertError::PostDensityHashMismatch);
+        }
+        Ok(steps)
+    }
+
     /// Formats a human-readable `numenomics explain` report (RFC §5.2).
     #[must_use]
     pub fn explain(&self, dim_sizes: &BTreeMap<String, usize>) -> String {
@@ -180,8 +289,9 @@ pub fn compile_plan(model: &Model, opts: CompileOptions) -> Result<CompiledPlan,
 }
 
 /// Compiles `model` in pure black-box mode: Pass 0 static validation plus Pass 6
-/// support bijectors (`Constrained -> Unconstrained`) with zero Passes 2–5
-/// structural elimination, sufficient-statistic compression, or non-centering.
+/// support bijectors (`Constrained -> Unconstrained`) with zero Passes 1–5
+/// floating-point stabilization, structural elimination, sufficient-statistic compression,
+/// or non-centering.
 ///
 /// # Errors
 /// Returns [`PassError::Check`] on static model errors.
@@ -209,10 +319,24 @@ fn compile_with_passes(
     let pre_density = model.to_constrained_density();
     let mut current = pre_density.clone();
     let mut decisions = Vec::new();
+    let mut fp_stabilizations = Vec::new();
     let mut hmm_marginals = Vec::new();
     let mut eliminations = Vec::new();
     let mut mv_eliminations = Vec::new();
     let mut non_centerings = Vec::new();
+
+    // Pass 1: Floating-point expression stabilization (to fixed point).
+    if optimize >= 1 {
+        for _ in 0..MAX_FP_STABILIZE_ROUNDS {
+            let Some(fp) = stabilize_fp_expressions(&current)? else {
+                break;
+            };
+            opts.admit(&fp.rewrite, &fp.certificate)?;
+            decisions.push(fp.rewrite.explain.clone());
+            current = fp.rewrite.post.clone();
+            fp_stabilizations.push(fp);
+        }
+    }
 
     // Pass 3: Exact discrete marginalization (HMM forward algorithm + FFBS reconstruction)
     if optimize >= 3 {
@@ -318,6 +442,7 @@ fn compile_with_passes(
         pre_density,
         post_constrained: current,
         unconstrained,
+        fp_stabilizations,
         hmm_marginals,
         eliminations,
         mv_eliminations,

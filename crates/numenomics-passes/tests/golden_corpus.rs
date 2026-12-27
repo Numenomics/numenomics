@@ -11,7 +11,6 @@
 //!    `non_centerings`) via `numenomics_cert::verify_certificate`.
 //! 4. Finite exact log-density evaluation in the zero-shared-kernel `RefInterpreter`.
 
-use numenomics_cert::verify_certificate;
 use numenomics_model::Outcome;
 use numenomics_passes::{CompileOptions, CompiledPlan, compile_plan};
 use numenomics_ref::{DataEnv, ParamEnv, RefInterpreter};
@@ -550,51 +549,9 @@ model custom_fn_dist_ode[seq Time, seq State = 2, seq Param = 4](
 ";
 
 fn verify_plan_certificates(name: &str, plan: &CompiledPlan) -> usize {
-    let mut current = plan.pre_density.clone();
-    let mut verified = 0usize;
-
-    for hmm in &plan.hmm_marginals {
-        verify_certificate(&current, &hmm.rewrite.post, &hmm.certificate).unwrap_or_else(|e| {
-            panic!(
-                "[{name}] Pass 3 HMM cert failed for `{}`: {e}",
-                hmm.discrete_name
-            )
-        });
-        current = hmm.rewrite.post.clone();
-        verified += 1;
-    }
-    for elim in &plan.eliminations {
-        verify_certificate(&current, &elim.rewrite.post, &elim.certificate).unwrap_or_else(|e| {
-            panic!(
-                "[{name}] Pass 4 1D cert failed for `{}`: {e}",
-                elim.eliminated_name
-            )
-        });
-        current = elim.rewrite.post.clone();
-        verified += 1;
-    }
-    for mv in &plan.mv_eliminations {
-        verify_certificate(&current, &mv.rewrite.post, &mv.certificate).unwrap_or_else(|e| {
-            panic!(
-                "[{name}] Pass 4 BlockDiag(k) cert failed for `{}`: {e}",
-                mv.eliminated_name
-            )
-        });
-        current = mv.rewrite.post.clone();
-        verified += 1;
-    }
-    for nc in &plan.non_centerings {
-        verify_certificate(&current, &nc.rewrite.post, &nc.certificate).unwrap_or_else(|e| {
-            panic!(
-                "[{name}] Pass 5 non-centering cert failed for `{}`: {e}",
-                nc.centered_name
-            )
-        });
-        current = nc.rewrite.post.clone();
-        verified += 1;
-    }
-
-    verified
+    plan.replay_certificates()
+        .unwrap_or_else(|e| panic!("[{name}] certificate chain replay failed: {e}"))
+        .len()
 }
 
 fn check_case(case: &GoldenCase) -> usize {

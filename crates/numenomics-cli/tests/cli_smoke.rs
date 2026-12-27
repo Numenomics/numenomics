@@ -468,6 +468,198 @@ fn cli_explain_mermaid_and_json_fields() {
         doc["mv_eliminations"].is_array(),
         "explain doc:\n{json_out}"
     );
+    assert!(
+        doc["fp_stabilizations"].is_array(),
+        "explain doc:\n{json_out}"
+    );
+}
+
+#[test]
+fn cli_pass1_fp_stabilize_only_explain_audit_bisect() {
+    let dir = TempDir::new("pass1_fp_only");
+    let fp_only_src = r"
+model fp_only[Obs](w: real[Obs], z: real[Obs]) {
+    raw ~ normal(0, 1)
+    scale = log(1 + exp(raw))
+    plate i in Obs {
+        observe z[i] ~ normal(exp(raw * w[i]) - 1, scale) | weight(log(1 + exp(w[i])))
+    }
+}
+";
+    let fp_only_data = r#"{
+        "dims": { "Obs": 4 },
+        "w": [0.2, -0.6, 1.1, 0.3],
+        "z": [0.1, 0.5, -0.4, 0.2]
+    }"#;
+    let fp_only_path = dir.write("fp_only.num", fp_only_src);
+    let fp_only_data_path = dir.write("fp_only.json", fp_only_data);
+    let fp_only_str = fp_only_path.to_str().expect("utf8 path");
+    let fp_only_data_str = fp_only_data_path.to_str().expect("utf8 path");
+
+    let explain_json = run_cli(&s(&[
+        "explain",
+        fp_only_str,
+        "--data",
+        fp_only_data_str,
+        "--json",
+    ]))
+    .expect("explain fp_only --json");
+    let explain_doc: serde_json::Value =
+        serde_json::from_str(&explain_json).expect("valid explain JSON");
+    assert_eq!(
+        explain_doc["fp_stabilizations"]
+            .as_array()
+            .expect("fp_stabilizations")
+            .len(),
+        1,
+        "explain doc:\n{explain_json}"
+    );
+    assert!(
+        explain_doc["mermaid"]
+            .as_str()
+            .is_some_and(|m| m.contains("Pass 1: FP Stabilize 3 expr(s)")),
+        "expected Pass 1 node in mermaid:\n{explain_json}"
+    );
+    assert!(
+        explain_doc["decisions"]
+            .as_array()
+            .expect("decisions")
+            .iter()
+            .any(|d| d["pass"] == 1
+                && d["rule"] == "fp_stabilize"
+                && d["status"] == "fired"
+                && d["certificate_digest"]
+                    .as_str()
+                    .is_some_and(|h| h.len() == 64)),
+        "expected fired Pass 1 decision with 64-hex digest:\n{explain_json}"
+    );
+
+    let audit_json = run_cli(&s(&[
+        "audit",
+        fp_only_str,
+        "--data",
+        fp_only_data_str,
+        "--json",
+    ]))
+    .expect("audit fp_only --json");
+    let audit_doc: serde_json::Value = serde_json::from_str(&audit_json).expect("valid audit JSON");
+    assert_eq!(audit_doc["ok"], true, "audit:\n{audit_json}");
+    assert_eq!(
+        audit_doc["certificates_verified"], 1,
+        "audit:\n{audit_json}"
+    );
+    assert_eq!(audit_doc["certificates"][0]["pass"], 1);
+    assert_eq!(audit_doc["certificates"][0]["rule_id"], "fp_stabilize");
+    assert_eq!(audit_doc["receipt"]["all_certificates_verified"], true);
+
+    let bisect_json = run_cli(&s(&[
+        "bisect",
+        fp_only_str,
+        "--data",
+        fp_only_data_str,
+        "--json",
+    ]))
+    .expect("bisect fp_only --json");
+    let bisect_doc: serde_json::Value =
+        serde_json::from_str(&bisect_json).expect("valid bisect JSON");
+    assert_eq!(bisect_doc["clean"], true, "bisect:\n{bisect_json}");
+    assert_eq!(bisect_doc["skipped"], serde_json::json!([]));
+    let passes = bisect_doc["passes"].as_array().expect("passes");
+    assert_eq!(passes[0]["mode"], "identity");
+    assert_ne!(
+        passes[1]["mode"], "identity",
+        "Pass 1 rewrite must be audited rather than treated as identity:\n{bisect_json}"
+    );
+}
+
+#[test]
+fn cli_pass1_and_pass4_composed_explain_audit_bisect() {
+    let dir = TempDir::new("pass1_and_pass4");
+    let combined_src = r"
+model fp_and_pass4[Group, Obs](g: index[Group][Obs], y: real[Obs], z: real[Obs], w: real[Obs]) {
+    mu ~ normal(0, 5)
+    tau: positive ~ half_normal(5)
+    raw ~ normal(0, 1)
+    scale = log(1 + exp(raw))
+    plate j in Group {
+        alpha[j] ~ normal(mu, tau)
+    }
+    plate i in Obs {
+        observe y[i] ~ normal(alpha[g[i]], 1)
+        observe z[i] ~ normal(exp(raw * w[i]) - 1, scale) | weight(log(1 + exp(w[i])))
+    }
+}
+";
+    let combined_data = r#"{
+        "dims": { "Group": 2, "Obs": 4 },
+        "g": [0, 0, 1, 1],
+        "y": [0.3, -1.0, 2.0, 0.7],
+        "z": [0.1, 0.5, -0.4, 0.2],
+        "w": [0.2, -0.6, 1.1, 0.3]
+    }"#;
+    let combined_path = dir.write("combined.num", combined_src);
+    let combined_data_path = dir.write("combined.json", combined_data);
+    let combined_str = combined_path.to_str().expect("utf8 path");
+    let combined_data_str = combined_data_path.to_str().expect("utf8 path");
+
+    let comb_explain_json = run_cli(&s(&[
+        "explain",
+        combined_str,
+        "--data",
+        combined_data_str,
+        "--json",
+    ]))
+    .expect("explain combined --json");
+    let comb_explain: serde_json::Value =
+        serde_json::from_str(&comb_explain_json).expect("valid explain JSON");
+    assert_eq!(comb_explain["orig_dim"], 5);
+    assert_eq!(comb_explain["reduced_dim"], 3);
+    assert_eq!(
+        comb_explain["fp_stabilizations"]
+            .as_array()
+            .expect("fp_stabilizations")
+            .len(),
+        1
+    );
+    let comb_mermaid = comb_explain["mermaid"].as_str().expect("mermaid");
+    assert!(comb_mermaid.contains("Pass 1: FP Stabilize 3 expr(s)"));
+    assert!(comb_mermaid.contains("Pass 4: LogQuad 1D alpha"));
+
+    let comb_audit_json = run_cli(&s(&[
+        "audit",
+        combined_str,
+        "--data",
+        combined_data_str,
+        "--json",
+    ]))
+    .expect("audit combined --json");
+    let comb_audit: serde_json::Value =
+        serde_json::from_str(&comb_audit_json).expect("valid audit JSON");
+    assert_eq!(comb_audit["ok"], true, "audit:\n{comb_audit_json}");
+    assert_eq!(
+        comb_audit["certificates_verified"], 2,
+        "audit:\n{comb_audit_json}"
+    );
+    assert_eq!(comb_audit["certificates"][0]["pass"], 1);
+    assert_eq!(comb_audit["certificates"][0]["rule_id"], "fp_stabilize");
+    assert_eq!(comb_audit["certificates"][1]["pass"], 4);
+    assert_eq!(
+        comb_audit["certificates"][1]["rule_id"],
+        "logquad.block_diag_eliminate"
+    );
+
+    let comb_bisect_json = run_cli(&s(&[
+        "bisect",
+        combined_str,
+        "--data",
+        combined_data_str,
+        "--json",
+    ]))
+    .expect("bisect combined --json");
+    let comb_bisect: serde_json::Value =
+        serde_json::from_str(&comb_bisect_json).expect("valid bisect JSON");
+    assert_eq!(comb_bisect["clean"], true, "bisect:\n{comb_bisect_json}");
+    assert_eq!(comb_bisect["skipped"], serde_json::json!([]));
 }
 
 #[test]

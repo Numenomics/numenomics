@@ -12,7 +12,7 @@ use std::sync::Arc;
 ///
 /// Bump it whenever a change to the pass stack alters the plan, or the reduced posterior bound from
 /// it, for an unchanged model and options.
-pub const COMPILER_ABI_VERSION: u32 = 1;
+pub const COMPILER_ABI_VERSION: u32 = 2;
 
 /// Default number of plans held by a [`PlanCache`].
 pub const DEFAULT_PLAN_CACHE_CAP: usize = 32;
@@ -137,7 +137,7 @@ impl PlanCache {
 
 /// Digest of everything [`compile_plan`] reads.
 ///
-/// `optimize` is keyed verbatim, although levels `0..=2` run the same passes, because
+/// `optimize` is keyed verbatim, although levels `1..=2` run the same passes, because
 /// [`CompiledPlan::optimize`] records it verbatim.
 fn plan_key(model: &Model, opts: CompileOptions) -> ContentHash {
     let CompileOptions {
