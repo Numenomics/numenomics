@@ -14,6 +14,7 @@ crate-type = ["cdylib", "rlib"]
 numenomics-core = { path = "../../crates/numenomics-core" }
 numenomics-diag = { path = "../../crates/numenomics-diag" }
 numenomics-algo = { path = "../../crates/numenomics-algo", default-features = false }
+numenomics-cascade = { path = "../../crates/numenomics-cascade", default-features = false }
 numenomics-model = { path = "../../crates/numenomics-model" }
 numenomics-syntax = { path = "../../crates/numenomics-syntax" }
 numenomics-cert = { path = "../../crates/numenomics-cert" }

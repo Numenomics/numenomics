@@ -1,8 +1,8 @@
 //! Thin PPL v2 browser WebAssembly bindings (`numenomics-wasm::ppl`).
 //!
 //! Exposes client-side `.num` checking, canonical formatting, Pass 0–6 `explain()`,
-//! Stan/`brms` import, and live sequential Multinomial NUTS sampling over
-//! [`ReducedPosterior`] strictly through `InferencePlan::prepare(oracle, &ExecutionDevice::wasm())`.
+//! Stan/`brms` import, and live sequential sampling (NUTS, Cascade, or MAMS; see [`Sampler`]) over
+//! [`ReducedPosterior`].
 //!
 //! Zero `unsafe`, zero Rayon/OS threads, and zero `std::time::Instant` calls so the
 //! entire module compiles cleanly for `wasm32-unknown-unknown`.
@@ -10,7 +10,9 @@
 #![forbid(unsafe_code)]
 
 use core::fmt::{self, Write as _};
+use numenomics_algo::mams::{MamsConfig, run_mams_local};
 use numenomics_algo::nuts::run_nuts_local;
+use numenomics_cascade::{CascadeConfig, Target, run_cascade};
 use numenomics_cert::{
     ProvenRewriteEntry, RULE_FP_STABILIZE, RULE_HMM_MARGINAL, RULE_LOGQUAD_BLOCK_DIAG,
     RULE_LOGQUAD_BLOCK_DIAG_MV, RULE_NON_CENTER, RewriteCertificate, UnverifiedEntry,
@@ -25,11 +27,12 @@ use numenomics_core::plan::{ExecutionDevice, InferencePlan};
 use numenomics_core::result::ResultPayload;
 use numenomics_diag::rhat::rank_split_rhat_and_bulk_ess;
 use numenomics_model::{
-    DecisionStatus, DimId, Draw, Dtype, Evaluator, Evidence, Model, Outcome, Posterior, Size,
-    VarDecl, VarKind,
+    BijectorKind, DecisionStatus, DimId, Draw, Dtype, Evaluator, Evidence, Model, Outcome,
+    Posterior, Size, VarDecl, VarKind,
 };
 use numenomics_passes::{
-    BoundData, CompileOptions, CompiledPlan, ReducedPosterior, compile_plan, reconstruction_seed,
+    BoundData, CompileOptions, CompiledPlan, CoordinateSpace, ReducedPosterior, ReducedScratch,
+    compile_plan, reconstruction_seed,
 };
 use numenomics_stan_import::import_stan;
 use numenomics_syntax::{CompileError, ModuleRegistry, compile_source, format_source};
@@ -188,6 +191,186 @@ fn map_outcome(outcome: Outcome) -> Result<EvalOutcome<f64>, OracleError> {
 }
 
 // ============================================================================
+// Samplers
+// ============================================================================
+
+/// Posterior samplers that run single-threaded in the browser.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Sampler {
+    /// Multinomial NUTS with an adapted diagonal metric.
+    #[default]
+    Nuts,
+    /// Cascade: scouting, then Adaptive-WALNUTS or a specialised kernel.
+    Cascade,
+    /// Metropolis-adjusted microcanonical sampler.
+    Mams,
+}
+
+/// Draws in unconstrained coordinates (`[chain][draw][coordinate]`) and the divergence count.
+struct RawDraws {
+    chains: Vec<Vec<Vec<f64>>>,
+    divergences: usize,
+}
+
+impl Sampler {
+    /// Every sampler, in display order.
+    pub const ALL: [Self; 3] = [Self::Nuts, Self::Cascade, Self::Mams];
+
+    /// Name accepted by [`sample_num`] and returned in its response.
+    #[must_use]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Nuts => "nuts",
+            Self::Cascade => "cascade",
+            Self::Mams => "mams",
+        }
+    }
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Nuts => "NUTS",
+            Self::Cascade => "Cascade",
+            Self::Mams => "MAMS",
+        }
+    }
+
+    const fn description(self) -> &'static str {
+        match self {
+            Self::Nuts => "No-U-Turn sampler with an adapted diagonal metric.",
+            Self::Cascade => "Scouts the posterior, then picks a kernel. Schedules its own warmup.",
+            Self::Mams => {
+                "Metropolis-adjusted microcanonical sampler for two or more sampling dimensions."
+            }
+        }
+    }
+
+    /// Resolves an optional sampler name; `None` and blank names select NUTS.
+    ///
+    /// # Errors
+    /// Returns an error listing the valid names if `name` is unknown.
+    pub fn parse(name: Option<&str>) -> Result<Self, String> {
+        let name = name.map_or("", str::trim);
+        if name.is_empty() {
+            return Ok(Self::default());
+        }
+        Self::ALL
+            .into_iter()
+            .find(|s| s.id().eq_ignore_ascii_case(name))
+            .ok_or_else(|| {
+                let valid = Self::ALL.map(Self::id).join(", ");
+                format!("unknown sampler `{name}`; expected one of: {valid}")
+            })
+    }
+
+    /// Whether the caller's warmup length is used.
+    const fn uses_warmup(self) -> bool {
+        !matches!(self, Self::Cascade)
+    }
+
+    fn run(
+        self,
+        posterior: &ReducedPosterior,
+        model_name: &str,
+        n_chains: usize,
+        n_warmup: usize,
+        n_draws: usize,
+        seed: u64,
+    ) -> Result<RawDraws, String> {
+        if self == Self::Cascade {
+            return run_cascade_draws(posterior, n_chains, n_draws, seed);
+        }
+        // The native implementation switches to leapfrog HMC in one dimension.
+        if self == Self::Mams && posterior.layout().total_dim < 2 {
+            return Err("MAMS needs at least two sampling dimensions. Choose NUTS instead.".into());
+        }
+        let oracle = WasmPosteriorOracle::new(posterior, model_name);
+        let plan = InferencePlan::nuts(n_chains, n_warmup, n_draws, seed);
+        let prepared = plan
+            .prepare(&oracle, &ExecutionDevice::wasm())
+            .map_err(|e| e.to_string())?;
+        let result = if self == Self::Mams {
+            run_mams_local(prepared, &MamsConfig::default())
+        } else {
+            run_nuts_local(prepared)
+        }
+        .map_err(|e| e.to_string())?;
+        let ResultPayload::ChainDraws { data, diagnostics } = result.payload() else {
+            return Err("sampler returned no chain draws".to_owned());
+        };
+        let dim = posterior.layout().total_dim;
+        let mut chains = Vec::with_capacity(data.n_chains());
+        for c in 0..data.n_chains() {
+            let mut chain = Vec::with_capacity(data.n_draws());
+            for d in 0..data.n_draws() {
+                let q: Option<Vec<f64>> = (0..dim).map(|p| data.get(d, c, p)).collect();
+                chain.push(q.ok_or_else(|| format!("missing draw {d} of chain {c}"))?);
+            }
+            chains.push(chain);
+        }
+        Ok(RawDraws {
+            chains,
+            divergences: usize::try_from(diagnostics.n_divergent).unwrap_or(usize::MAX),
+        })
+    }
+}
+
+/// [`Target`] over a [`ReducedPosterior`] for Cascade.
+struct CascadeTarget<'a>(&'a ReducedPosterior);
+
+impl CascadeTarget<'_> {
+    fn eval(&self, x: &[f64], grad: &mut [f64]) -> f64 {
+        match self
+            .0
+            .eval_value_grad(x, grad, &mut ReducedScratch::default())
+        {
+            Outcome::Finite(v) if v.is_finite() && grad.iter().all(|g| g.is_finite()) => v,
+            _ => {
+                grad.fill(0.0);
+                f64::NEG_INFINITY
+            }
+        }
+    }
+}
+
+impl Target for CascadeTarget<'_> {
+    fn dim(&self) -> usize {
+        self.0.layout().total_dim
+    }
+
+    fn log_density(&self, x: &[f64]) -> f64 {
+        self.eval(x, &mut vec![0.0; x.len()])
+    }
+
+    fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
+        self.eval(x, grad)
+    }
+}
+
+fn run_cascade_draws(
+    posterior: &ReducedPosterior,
+    n_chains: usize,
+    n_draws: usize,
+    seed: u64,
+) -> Result<RawDraws, String> {
+    let config = CascadeConfig {
+        n_chains,
+        draws_per_chain: n_draws,
+        seed,
+        parallel_chains: false,
+        ..CascadeConfig::default()
+    };
+    let out = run_cascade(&CascadeTarget(posterior), &config);
+    if out.abstained || out.chains.iter().all(Vec::is_empty) {
+        let reason = out.abstain_reason.as_deref().unwrap_or("no draws returned");
+        return Err(format!("Cascade abstained: {reason}"));
+    }
+    Ok(RawDraws {
+        divergences: usize::try_from(out.diagnostics.n_divergent).unwrap_or(usize::MAX),
+        chains: out.chains,
+    })
+}
+
+// ============================================================================
 // JSON Response Schemas
 // ============================================================================
 
@@ -258,6 +441,7 @@ struct ParamSummaryJson {
 #[derive(Serialize)]
 struct SampleResponse {
     model_name: String,
+    sampler: &'static str,
     model_hash: String,
     orig_dim: usize,
     reduced_dim: usize,
@@ -267,7 +451,8 @@ struct SampleResponse {
     hmm_marginals: usize,
     mv_eliminations: usize,
     chains: usize,
-    warmup: usize,
+    /// `None` if the sampler schedules its own warmup.
+    warmup: Option<usize>,
     draws: usize,
     divergences: usize,
     total_draws: usize,
@@ -344,8 +529,8 @@ pub fn explain_num_json(
     model: Option<&str>,
     optimize: u8,
 ) -> Result<String, String> {
-    let compiled_model =
-        compile_source(source, &ModuleRegistry::new(), model).map_err(|e| e.to_string())?;
+    let compiled_model = compile_source(source, &ModuleRegistry::new(), model)
+        .map_err(|e| compile_error_message(&e))?;
     let bound = parse_data_json(data_json, &compiled_model)?;
     let plan = compile_plan(
         &compiled_model,
@@ -358,13 +543,9 @@ pub fn explain_num_json(
 
     let proven = verify_all_certificates(&plan)?;
     let certificates_verified = proven.len();
-    let explain_text = plan.explain(&bound.dim_sizes);
     let orig_dim = count_state_coords(&plan.pre_density.state_vars, &plan.model, &bound.dim_sizes);
-    let reduced_dim = count_state_coords(
-        &plan.post_constrained.state_vars,
-        &plan.model,
-        &bound.dim_sizes,
-    );
+    let reduced_dim = count_sampling_coords(&plan, &bound.dim_sizes);
+    let explain_text = with_dim_header(&plan.explain(&bound.dim_sizes), orig_dim, reduced_dim);
     let model_hash = plan.model_hash.to_hex();
     let mermaid = render_mermaid_graph(&plan, orig_dim, reduced_dim);
     let receipt = build_verification_receipt(&compiled_model.name, &model_hash, proven, &plan);
@@ -416,12 +597,13 @@ pub fn import_stan_to_num_json(
 }
 
 /// Pure-Rust core for [`sample_num`]: compiles [`ReducedPosterior`], verifies all emitted
-/// certificates, runs sequential Multinomial NUTS on `ExecutionDevice::wasm()`, reconstructs
+/// certificates, runs `sampler` (`None` = NUTS; see [`Sampler`]) sequentially, reconstructs
 /// full-space draws, and summarizes parameters with `rank_split_rhat_and_bulk_ess`.
 ///
 /// # Errors
 /// Returns an error string if compilation, data binding, certificate verification,
-/// NUTS execution, or draw reconstruction fails.
+/// sampler execution, or draw reconstruction fails, or if `sampler` is unknown.
+#[allow(clippy::too_many_arguments)]
 pub fn sample_num_json(
     source: &str,
     data_json: &str,
@@ -430,13 +612,15 @@ pub fn sample_num_json(
     warmup: usize,
     draws: usize,
     seed: u64,
+    sampler: Option<&str>,
 ) -> Result<String, String> {
+    let sampler = Sampler::parse(sampler)?;
     let n_chains = chains.clamp(1, MAX_CHAINS);
     let n_warmup = warmup.min(MAX_WARMUP);
     let n_draws = draws.clamp(1, MAX_DRAWS);
 
-    let compiled_model =
-        compile_source(source, &ModuleRegistry::new(), model).map_err(|e| e.to_string())?;
+    let compiled_model = compile_source(source, &ModuleRegistry::new(), model)
+        .map_err(|e| compile_error_message(&e))?;
     let bound = parse_data_json(data_json, &compiled_model)?;
     let plan =
         compile_plan(&compiled_model, CompileOptions::default()).map_err(|e| e.to_string())?;
@@ -446,43 +630,34 @@ pub fn sample_num_json(
     let hmm_marginals = plan.hmm_marginals.len();
     let mv_eliminations = plan.mv_eliminations.len();
     let orig_dim = count_state_coords(&plan.pre_density.state_vars, &plan.model, &bound.dim_sizes);
-    let reduced_dim = count_state_coords(
-        &plan.post_constrained.state_vars,
-        &plan.model,
-        &bound.dim_sizes,
-    );
     let model_hash = plan.model_hash.to_hex();
     let posterior = ReducedPosterior::bind(plan, &bound)?;
+    let reduced_dim = posterior.layout().total_dim;
 
-    let oracle = WasmPosteriorOracle::new(&posterior, &compiled_model.name);
-    let inf_plan = InferencePlan::nuts(n_chains, n_warmup, n_draws, seed);
-    let prepared = inf_plan
-        .prepare(&oracle, &ExecutionDevice::wasm())
-        .map_err(|e| e.to_string())?;
-    let result = run_nuts_local(prepared).map_err(|e| e.to_string())?;
-
-    let ResultPayload::ChainDraws { data, diagnostics } = result.payload() else {
-        return Err("unexpected non-ChainDraws payload from run_nuts_local".to_owned());
-    };
-
-    let out_chains = data.n_chains();
-    let out_draws = data.n_draws();
+    let raw = sampler.run(
+        &posterior,
+        &compiled_model.name,
+        n_chains,
+        n_warmup,
+        n_draws,
+        seed,
+    )?;
+    let out_chains = raw.chains.len();
+    let out_draws = raw.chains.first().map_or(0, Vec::len);
+    if out_draws == 0 || raw.chains.iter().any(|chain| chain.len() != out_draws) {
+        return Err(format!(
+            "{} returned empty or unequal chains",
+            sampler.label()
+        ));
+    }
     let total_draws = out_chains * out_draws;
-    let divergences = usize::try_from(diagnostics.n_divergent).unwrap_or(usize::MAX);
-    let q_dim = posterior.layout().total_dim;
 
     let mut reconstructed = Vec::with_capacity(total_draws);
-    let mut q = vec![0.0_f64; q_dim];
-    for c in 0..out_chains {
-        for d in 0..out_draws {
-            for (p, qp) in q.iter_mut().enumerate() {
-                *qp = data
-                    .get(d, c, p)
-                    .ok_or_else(|| format!("missing draw ({d}, {c}, {p}) in ChainDrawsArchive"))?;
-            }
-            let draw_seed =
-                reconstruction_seed(seed, u32::try_from(c).map_err(|e| e.to_string())?, d as u64);
-            reconstructed.push(posterior.reconstruct(&q, draw_seed)?);
+    for (c, chain) in raw.chains.iter().enumerate() {
+        let chain_id = u32::try_from(c).map_err(|e| e.to_string())?;
+        for (d, q) in chain.iter().enumerate() {
+            let draw_seed = reconstruction_seed(seed, chain_id, d as u64);
+            reconstructed.push(posterior.reconstruct(q, draw_seed)?);
         }
     }
 
@@ -490,6 +665,7 @@ pub fn sample_num_json(
 
     let resp = SampleResponse {
         model_name: compiled_model.name,
+        sampler: sampler.id(),
         model_hash,
         orig_dim,
         reduced_dim,
@@ -499,9 +675,9 @@ pub fn sample_num_json(
         hmm_marginals,
         mv_eliminations,
         chains: out_chains,
-        warmup: n_warmup,
+        warmup: sampler.uses_warmup().then_some(n_warmup),
         draws: out_draws,
-        divergences,
+        divergences: raw.divergences,
         total_draws,
         summaries,
     };
@@ -563,15 +739,31 @@ pub fn import_stan_to_num(
         .map_err(|e| JsValue::from_str(&e))
 }
 
-/// Compiles [`ReducedPosterior`], verifies all certificates, runs sequential Multinomial NUTS
-/// in-browser (clamped to `chains <= 4`, `warmup <= 500`, `draws <= 500`), reconstructs full-space
+/// Lists the samplers accepted by [`sample_num`] as JSON
+/// `[{id, label, description, uses_warmup}]`.
+#[wasm_bindgen]
+#[must_use]
+pub fn list_samplers() -> String {
+    let list = Sampler::ALL.map(|s| {
+        serde_json::json!({
+            "id": s.id(),
+            "label": s.label(),
+            "description": s.description(),
+            "uses_warmup": s.uses_warmup(),
+        })
+    });
+    Value::from(list.to_vec()).to_string()
+}
+
+/// Compiles [`ReducedPosterior`], verifies all certificates, runs `sampler` (omitted = NUTS;
+/// see [`list_samplers`]) in-browser (clamped to `chains <= 4`, `warmup <= 500`, `draws <= 500`), reconstructs full-space
 /// draws, and returns compact JSON posterior summaries with `R-hat` and bulk ESS.
 ///
 /// # Errors
 /// Returns a `JsValue` error string on compile, data binding, certificate verification,
 /// or sampling failures.
 #[wasm_bindgen]
-#[allow(clippy::needless_pass_by_value)]
+#[allow(clippy::needless_pass_by_value, clippy::too_many_arguments)]
 pub fn sample_num(
     source: &str,
     data_json: &str,
@@ -580,6 +772,7 @@ pub fn sample_num(
     warmup: usize,
     draws: usize,
     seed: u64,
+    sampler: Option<String>,
 ) -> Result<String, JsValue> {
     sample_num_json(
         source,
@@ -589,6 +782,7 @@ pub fn sample_num(
         warmup,
         draws,
         seed,
+        sampler.as_deref(),
     )
     .map_err(|e| JsValue::from_str(&e))
 }
@@ -596,6 +790,15 @@ pub fn sample_num(
 // ============================================================================
 // Internal Helpers
 // ============================================================================
+
+// Preserve the diagnostic code in the string errors thrown by Explain and Sample.
+fn compile_error_message(err: &CompileError) -> String {
+    let (_, diagnostics) = compile_error_diagnostics(err);
+    match diagnostics.iter().find_map(|d| d["code"].as_str()) {
+        Some(code) => format!("{code}: {err}"),
+        None => err.to_string(),
+    }
+}
 
 fn compile_error_diagnostics(err: &CompileError) -> (&'static str, Vec<Value>) {
     match err {
@@ -1011,31 +1214,46 @@ fn parse_data_json(data_json: &str, model: &Model) -> Result<BoundData, String> 
         }
     }
 
+    // Collect top-level dynamic dimension sizes before parsing arrays so nested
+    // shapes can be checked regardless of JSON key order.
+    for (key, item) in obj {
+        if key != "dims"
+            && item.is_number()
+            && is_dynamic_dim_name(model, key)
+            && model.var_by_name(key).is_none()
+        {
+            bound
+                .dim_sizes
+                .insert(key.clone(), value_as_usize(item, key)?);
+        }
+    }
+
     for (key, item) in obj {
         if key == "dims" {
             continue;
         }
         match item {
-            Value::Array(arr) => {
+            Value::Array(_) => {
+                let mut leaves = Vec::new();
+                let shape = flatten_array(item, key, &mut leaves)?;
+                validate_nested_array_shape(model, &bound.dim_sizes, key, &shape)?;
                 if is_int_like_var(model, key) {
-                    let mut ints = Vec::with_capacity(arr.len());
-                    for (idx, elem) in arr.iter().enumerate() {
-                        ints.push(value_as_i64(elem, &format!("{key}[{idx}]"))?);
-                    }
+                    let ints = leaves
+                        .iter()
+                        .map(|(path, v)| value_as_i64(v, path))
+                        .collect::<Result<_, _>>()?;
                     bound.ints.insert(key.clone(), ints);
                 } else {
-                    let mut reals = Vec::with_capacity(arr.len());
-                    for (idx, elem) in arr.iter().enumerate() {
-                        reals.push(value_as_f64(elem, &format!("{key}[{idx}]"))?);
-                    }
+                    let reals = leaves
+                        .iter()
+                        .map(|(path, v)| value_as_f64(v, path))
+                        .collect::<Result<_, _>>()?;
                     bound.reals.insert(key.clone(), reals);
                 }
             }
             Value::Number(_) => {
                 if is_dynamic_dim_name(model, key) && model.var_by_name(key).is_none() {
-                    bound
-                        .dim_sizes
-                        .insert(key.clone(), value_as_usize(item, key)?);
+                    // Already inserted in the dimension pass above.
                 } else if is_int_like_var(model, key) {
                     bound
                         .ints
@@ -1045,6 +1263,11 @@ fn parse_data_json(data_json: &str, model: &Model) -> Result<BoundData, String> 
                         .reals
                         .insert(key.clone(), vec![value_as_f64(item, key)?]);
                 }
+            }
+            Value::Bool(_) if is_int_like_var(model, key) => {
+                bound
+                    .ints
+                    .insert(key.clone(), vec![value_as_i64(item, key)?]);
             }
             other => {
                 return Err(format!(
@@ -1057,10 +1280,87 @@ fn parse_data_json(data_json: &str, model: &Model) -> Result<BoundData, String> 
     Ok(bound)
 }
 
+/// Appends the scalars of a (nested) JSON array in row-major order, each with its path, and
+/// returns the array's shape. Ragged arrays are errors.
+fn flatten_array<'v>(
+    val: &'v Value,
+    path: &str,
+    out: &mut Vec<(String, &'v Value)>,
+) -> Result<Vec<usize>, String> {
+    let Some(items) = val.as_array() else {
+        out.push((path.to_owned(), val));
+        return Ok(Vec::new());
+    };
+    let mut inner: Option<Vec<usize>> = None;
+    for (i, item) in items.iter().enumerate() {
+        let shape = flatten_array(item, &format!("{path}[{i}]"), out)?;
+        match &inner {
+            Some(first) if *first != shape => {
+                return Err(format!(
+                    "ragged array `{path}`: element 0 has shape {first:?}, element {i} has shape {shape:?}"
+                ));
+            }
+            Some(_) => {}
+            None => inner = Some(shape),
+        }
+    }
+    let mut shape = vec![items.len()];
+    shape.extend(inner.unwrap_or_default());
+    Ok(shape)
+}
+
+/// Validates nested (rank >= 2) JSON arrays against the model variable's declared
+/// dimensions, while keeping 1D flat row-major arrays compatible.
+fn validate_nested_array_shape(
+    model: &Model,
+    dim_sizes: &BTreeMap<String, usize>,
+    key: &str,
+    shape: &[usize],
+) -> Result<(), String> {
+    if shape.len() <= 1 {
+        return Ok(());
+    }
+    let Some(var) = model.var_by_name(key) else {
+        return Ok(());
+    };
+    if var.ty.dims.len() != shape.len() {
+        return Err(format!(
+            "data field `{key}` has nested shape {shape:?}, expected rank {}",
+            var.ty.dims.len()
+        ));
+    }
+    let mut expected = Vec::with_capacity(var.ty.dims.len());
+    let mut mismatch = false;
+    for (&actual, &dim_id) in shape.iter().zip(&var.ty.dims) {
+        let resolved = model.dim(dim_id).and_then(|d| match &d.size {
+            Size::Static(n) => Some(*n),
+            Size::Dynamic(name) => dim_sizes
+                .get(name)
+                .or_else(|| dim_sizes.get(&d.name))
+                .copied(),
+        });
+        if let Some(exp) = resolved {
+            expected.push(exp.to_string());
+            if actual != exp {
+                mismatch = true;
+            }
+        } else {
+            expected.push("?".to_owned());
+        }
+    }
+    if mismatch {
+        return Err(format!(
+            "data field `{key}` has shape {shape:?}, expected [{}]",
+            expected.join(", ")
+        ));
+    }
+    Ok(())
+}
+
 fn is_int_like_var(model: &Model, name: &str) -> bool {
     model
         .var_by_name(name)
-        .is_some_and(|v| matches!(v.ty.dtype, Dtype::Int | Dtype::Index(_)))
+        .is_some_and(|v| matches!(v.ty.dtype, Dtype::Int | Dtype::Index(_) | Dtype::Bool))
 }
 
 fn is_dynamic_dim_name(model: &Model, name: &str) -> bool {
@@ -1079,6 +1379,7 @@ fn value_as_usize(val: &Value, ctx: &str) -> Result<usize, String> {
 
 fn value_as_i64(val: &Value, ctx: &str) -> Result<i64, String> {
     val.as_i64()
+        .or_else(|| val.as_bool().map(i64::from))
         .ok_or_else(|| format!("expected integer for `{ctx}`, got {val}"))
 }
 
@@ -1106,6 +1407,53 @@ fn count_state_coords(
         total += prod;
     }
     total
+}
+
+/// Counts the unconstrained coordinates the sampler operates on after bijectors
+/// drop redundant entries from simplexes, zero-sum vectors, and triangular matrix factors.
+///
+/// Mirrors `numenomics_lower::count_reduced_coords` without depending on `numenomics-lower`,
+/// which would enable the `parallel` (Rayon) and `faer` features that this crate disables.
+fn count_sampling_coords(plan: &CompiledPlan, dim_sizes: &BTreeMap<String, usize>) -> usize {
+    let transformed = plan.coordinates == CoordinateSpace::Unconstrained;
+    let size = |dim: &DimId| resolve_dim_len(&plan.model, *dim, dim_sizes);
+    plan.post_constrained
+        .state_vars
+        .iter()
+        .map(|v| {
+            let len = count_state_coords(std::slice::from_ref(v), &plan.model, dim_sizes);
+            let bijector = plan.bijectors.iter().find(|b| transformed && b.var == v.id);
+            // Constrained and unconstrained sizes of one transformed block.
+            let (from, to) = match bijector.map(|b| &b.bijector) {
+                Some(BijectorKind::Simplex { dim } | BijectorKind::ZeroSum { dim }) => {
+                    let k = size(dim);
+                    (k, k.saturating_sub(1))
+                }
+                Some(BijectorKind::CholCorr { dim }) => {
+                    let k = size(dim);
+                    (k * k, k * k.saturating_sub(1) / 2)
+                }
+                Some(BijectorKind::SpdChol { dim }) => {
+                    let k = size(dim);
+                    (k * k, k * (k + 1) / 2)
+                }
+                _ => (1, 1),
+            };
+            len.checked_div(from).map_or(0, |blocks| blocks * to)
+        })
+        .sum()
+}
+
+/// Replaces the dimension counts on the first line of an `explain` report.
+fn with_dim_header(explain: &str, orig_dim: usize, reduced_dim: usize) -> String {
+    match explain.split_once('\n') {
+        Some((first, rest)) if first.contains("sampling dimensions") && orig_dim > 0 => {
+            #[allow(clippy::cast_precision_loss)]
+            let pct = 100.0 * orig_dim.saturating_sub(reduced_dim) as f64 / orig_dim as f64;
+            format!("  {orig_dim} → {reduced_dim} sampling dimensions  ({pct:.2}% reduced)\n{rest}")
+        }
+        _ => explain.to_owned(),
+    }
 }
 
 fn resolve_dim_len(model: &Model, dim_id: DimId, dim_sizes: &BTreeMap<String, usize>) -> usize {
@@ -1266,7 +1614,7 @@ model hmm[seq Time, State](y: real[Time]) {
             "school": [0, 1, 2, 3, 4, 5, 6, 7],
             "y": [28.0, 8.0, -3.0, 7.0, -1.0, 1.0, 18.0, 12.0]
         }"#;
-        let raw = sample_num_json(SCHOOLS_NUM, data_json, Some("schools"), 2, 50, 60, 42)
+        let raw = sample_num_json(SCHOOLS_NUM, data_json, Some("schools"), 2, 50, 60, 42, None)
             .expect("sample_num_json");
         let v: Value = serde_json::from_str(&raw).expect("valid sample JSON");
         assert_eq!(v["model_name"], "schools");
@@ -1306,7 +1654,7 @@ model hmm[seq Time, State](y: real[Time]) {
         let explain_v: Value = serde_json::from_str(&explain_raw).expect("valid HMM explain JSON");
         assert_eq!(explain_v["model_name"], "hmm");
         assert_eq!(explain_v["orig_dim"], 20);
-        assert_eq!(explain_v["reduced_dim"], 10);
+        assert_eq!(explain_v["reduced_dim"], 7);
         assert_eq!(explain_v["hmm_marginals"], 1);
         assert!(
             explain_v["certificates_verified"]
@@ -1331,12 +1679,12 @@ model hmm[seq Time, State](y: real[Time]) {
             "expected fired Pass 3 decision with certificate_digest: {explain_raw}"
         );
 
-        let sample_raw =
-            sample_num_json(HMM_NUM, data_json, Some("hmm"), 2, 50, 60, 42).expect("sample hmm");
+        let sample_raw = sample_num_json(HMM_NUM, data_json, Some("hmm"), 2, 50, 60, 42, None)
+            .expect("sample hmm");
         let v: Value = serde_json::from_str(&sample_raw).expect("valid HMM sample JSON");
         assert_eq!(v["model_name"], "hmm");
         assert_eq!(v["orig_dim"], 20);
-        assert_eq!(v["reduced_dim"], 10);
+        assert_eq!(v["reduced_dim"], 7);
         assert_eq!(v["hmm_marginals"], 1);
         assert!(
             v["certificates_verified"].as_u64().is_some_and(|n| n >= 1),
@@ -1458,9 +1806,17 @@ model varying_slopes[Group, K, Obs](
             "expected Pass 4 mv decision digest to match receipt: {explain_raw}"
         );
 
-        let sample_raw =
-            sample_num_json(RADON_NUM, data_json, Some("varying_slopes"), 2, 40, 40, 42)
-                .expect("sample radon");
+        let sample_raw = sample_num_json(
+            RADON_NUM,
+            data_json,
+            Some("varying_slopes"),
+            2,
+            40,
+            40,
+            42,
+            None,
+        )
+        .expect("sample radon");
         let sample_v: Value = serde_json::from_str(&sample_raw).expect("valid sample JSON");
         assert_eq!(sample_v["model_name"], "varying_slopes");
         assert_eq!(sample_v["mv_eliminations"], 1);
@@ -1525,5 +1881,227 @@ model fp_wasm[Obs](w: real[Obs], z: real[Obs]) {
                         == Some(receipt.proven[0].cert_digest.as_str())),
             "expected Pass 1 decision digest matching receipt: {explain_raw}"
         );
+    }
+
+    /// Presets offered by the docs playground (`site/docs/src/data/playground-presets.json`
+    /// is a copy of this file).
+    const PRESETS: &str = include_str!("../playground/presets.json");
+
+    fn json(raw: &str) -> Value {
+        serde_json::from_str(raw).expect("valid JSON")
+    }
+
+    /// `(id, .num source, data JSON)` of every preset that compiles, with Stan imported first.
+    fn runnable_presets() -> Vec<(String, String, String)> {
+        let presets = json(PRESETS);
+        let mut out = Vec::new();
+        for p in presets.as_array().expect("preset array") {
+            let id = p["id"].as_str().expect("id");
+            if id == "hmm_n30" {
+                continue;
+            }
+            let mut source = p["source"].as_str().expect("source").to_owned();
+            if p["lang"] == "stan" {
+                let raw =
+                    import_stan_to_num_json(&source, p["module"].as_str(), p["model"].as_str())
+                        .unwrap_or_else(|e| panic!("{id}: import: {e}"));
+                json(&raw)["num_source"]
+                    .as_str()
+                    .expect("num_source")
+                    .clone_into(&mut source);
+            }
+            out.push((id.to_owned(), source, p["data"].to_string()));
+        }
+        assert_eq!(out.len(), 6);
+        out
+    }
+
+    #[test]
+    fn playground_presets_check_format_and_explain() {
+        for (id, source, data) in runnable_presets() {
+            let check = json(&check_num_json(&source, None));
+            assert_eq!(check["ok"], true, "{id}: {check}");
+
+            let formatted = format_num_str(&source).unwrap_or_else(|e| panic!("{id}: {e}"));
+            assert_eq!(format_num_str(&formatted).as_ref(), Ok(&formatted), "{id}");
+            let reformatted = json(&check_num_json(&formatted, None));
+            assert_eq!(reformatted["hash"], check["hash"], "{id}");
+
+            let explain = explain_num_json(&source, &data, None, 6);
+            let explain = json(&explain.unwrap_or_else(|e| panic!("{id}: explain: {e}")));
+            let (orig, reduced) = match id.as_str() {
+                "schools" | "schools_stan" => (11, 3),
+                "schools_logit" => (10, 10),
+                "hmm" => (20, 7),
+                "custom_dist" => (3, 3),
+                "radon" => (21, 6),
+                other => panic!("no expected dimensions for `{other}`"),
+            };
+            assert_eq!(explain["orig_dim"], orig, "{id}");
+            assert_eq!(explain["reduced_dim"], reduced, "{id}");
+        }
+    }
+
+    #[test]
+    fn playground_scale_dims_explain_but_do_not_sample() {
+        for p in json(PRESETS).as_array().expect("preset array") {
+            if p["scaleDims"].is_null() {
+                continue;
+            }
+            let source = p["source"].as_str().expect("source");
+            let imported;
+            let source = if p["lang"] == "stan" {
+                imported = json(&import_stan_to_num_json(source, None, None).expect("Stan import"));
+                imported["num_source"].as_str().expect("num_source")
+            } else {
+                source
+            };
+            let dims = p["scaleDims"].to_string();
+            let explain = json(&explain_num_json(source, &dims, None, 6).expect("explain"));
+            assert!(explain["reduced_dim"].as_u64() < Some(20), "{explain}");
+            let err = sample_num_json(source, &dims, None, 1, 10, 10, 1, None).unwrap_err();
+            assert!(err.contains("missing"), "{err}");
+        }
+    }
+
+    #[test]
+    fn playground_n30_preset_reports_a_counterexample() {
+        let presets = json(PRESETS);
+        let preset = presets
+            .as_array()
+            .and_then(|a| a.iter().find(|p| p["id"] == "hmm_n30"))
+            .expect("hmm_n30 preset");
+        let source = preset["source"].as_str().expect("source");
+        let check = json(&check_num_json(source, None));
+        assert_eq!(check["ok"], false);
+        let diag = &check["diagnostics"][0];
+        assert_eq!(diag["code"], "N30", "{diag}");
+        assert_eq!(diag["counterexample"]["Time"], 0, "{diag}");
+        let formatted = format_num_str(source).expect("format N30");
+        assert_eq!(format_num_str(&formatted).as_ref(), Ok(&formatted));
+        let explain = explain_num_json(source, "{}", None, 6).unwrap_err();
+        assert!(
+            explain.contains("N30") && explain.contains("Time = 0"),
+            "{explain}"
+        );
+        for sampler in Sampler::ALL {
+            let err =
+                sample_num_json(source, "{}", None, 1, 10, 10, 1, Some(sampler.id())).unwrap_err();
+            assert!(err.contains("N30"), "{err}");
+        }
+    }
+
+    /// Every sampler converges on every preset and agrees with NUTS within Monte Carlo error.
+    #[test]
+    fn playground_presets_sample_with_every_sampler() {
+        for (id, source, data) in runnable_presets() {
+            let run = |sampler: Option<&str>| {
+                let raw = sample_num_json(&source, &data, None, 4, 500, 500, 42, sampler);
+                json(&raw.unwrap_or_else(|e| panic!("{id}/{sampler:?}: {e}")))
+            };
+            let nuts = run(None);
+            assert_eq!(nuts["sampler"], "nuts");
+            for sampler in Sampler::ALL {
+                let res = run(Some(sampler.id()));
+                let ctx = format!("{id}/{}", sampler.id());
+                assert_eq!(res["sampler"], sampler.id(), "{ctx}");
+                assert_eq!(res["total_draws"], 2000, "{ctx}");
+                assert_eq!(res["warmup"].is_null(), !sampler.uses_warmup(), "{ctx}");
+                let rows = res["summaries"].as_array().expect("summaries");
+                let reference = nuts["summaries"].as_array().expect("summaries");
+                assert!(!rows.is_empty(), "{ctx}");
+                assert_eq!(rows.len(), reference.len(), "{ctx}");
+                for (row, base) in rows.iter().zip(reference) {
+                    let num = |r: &Value, k: &str| r[k].as_f64().expect("finite summary");
+                    assert_eq!(row["name"], base["name"], "{ctx}");
+                    for key in ["mean", "sd", "q05", "q50", "q95", "ess_bulk"] {
+                        assert!(num(row, key).is_finite(), "{ctx}: {row}");
+                    }
+                    let Some(rhat) = row["rhat"].as_f64() else {
+                        assert!(num(row, "sd") < 1e-9, "{ctx}: no R-hat: {row}");
+                        continue;
+                    };
+                    assert!(rhat < 1.05, "{ctx}: {row}");
+                    let var = |r: &Value| num(r, "sd").powi(2) / num(r, "ess_bulk").max(1.0);
+                    let mcse = (var(row) + var(base)).sqrt();
+                    let gap = (num(row, "mean") - num(base, "mean")).abs();
+                    assert!(gap < 5.0 * mcse, "{ctx}: {row} vs {base}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mams_does_not_silently_switch_to_hmc() {
+        let source = "model scalar() { x ~ normal(0, 1) }";
+        let err = sample_num_json(source, "{}", None, 1, 10, 10, 1, Some("mams")).unwrap_err();
+        assert!(err.contains("at least two sampling dimensions"), "{err}");
+    }
+
+    #[test]
+    fn sampler_names_are_listed_and_validated() {
+        let listed = json(&list_samplers());
+        let ids: Vec<&str> = listed
+            .as_array()
+            .expect("array")
+            .iter()
+            .map(|s| s["id"].as_str().expect("id"))
+            .collect();
+        assert_eq!(ids, ["nuts", "cascade", "mams"]);
+        assert_eq!(listed[1]["uses_warmup"], false);
+        assert_eq!(Sampler::parse(None), Ok(Sampler::Nuts));
+        assert_eq!(Sampler::parse(Some("Cascade")), Ok(Sampler::Cascade));
+        let err = Sampler::parse(Some("gibbs")).unwrap_err();
+        assert!(err.contains("nuts, cascade, mams"), "{err}");
+    }
+
+    /// Verifies that `explain` and `sample` report unconstrained dimension counts for both
+    /// a 4-element simplex and a 3x3 correlation Cholesky factor.
+    #[test]
+    fn explain_and_sample_report_the_dimension_the_sampler_uses() {
+        let source = "model dims[K, C, N](y: real[N]) {
+    p: simplex[K] ~ dirichlet(ones(K))
+    l: chol_corr[C] ~ lkj_corr_chol(2)
+    m ~ normal(0, 1)
+    plate i in N {
+        observe y[i] ~ normal(m, 1)
+    }
+}
+";
+        let data = r#"{"dims": {"K": 4, "C": 3, "N": 2}, "y": [0.1, 0.4]}"#;
+        let explain = json(&explain_num_json(source, data, None, 6).expect("explain"));
+        let sample =
+            json(&sample_num_json(source, data, None, 1, 20, 20, 1, None).expect("sample"));
+        // Unconstrained: (4 - 1) + 3 * 2 / 2 + 1 = 7; constrained: 4 + 9 + 1 = 14.
+        for res in [&explain, &sample] {
+            assert_eq!(
+                (&res["orig_dim"], &res["reduced_dim"]),
+                (&14.into(), &7.into())
+            );
+        }
+        let text = explain["explain_text"].as_str().expect("text");
+        assert!(
+            text.starts_with("  14 → 7 sampling dimensions  (50.00% reduced)"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn nested_data_arrays_match_flat_ones_and_ragged_ones_fail() {
+        let model = compile_source(RADON_NUM, &ModuleRegistry::new(), None).expect("model");
+        let nested = parse_data_json(r#"{"X": [[1, 2], [3, 4]], "group": [0, 1]}"#, &model);
+        let flat = parse_data_json(r#"{"X": [1, 2, 3, 4], "group": [0, 1]}"#, &model);
+        let transposed = parse_data_json(
+            r#"{"dims": {"Group": 2, "Obs": 3, "K": 2}, "X": [[1, 2, 3], [4, 5, 6]]}"#,
+            &model,
+        )
+        .unwrap_err();
+        assert!(
+            transposed.contains("shape [2, 3], expected [3, 2]"),
+            "{transposed}"
+        );
+        assert_eq!(nested.expect("nested").reals, flat.expect("flat").reals);
+        let err = parse_data_json(r#"{"X": [[1, 2], [3]]}"#, &model).unwrap_err();
+        assert!(err.contains("ragged array `X`"), "{err}");
     }
 }

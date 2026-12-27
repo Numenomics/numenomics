@@ -1,0 +1,385 @@
+[
+  {
+    "id": "schools",
+    "title": "Eight Schools (Gaussian)",
+    "description": "The compiler integrates out eight school effects so the sampler estimates just three parameters.",
+    "lang": "num",
+    "model": "schools",
+    "module": "demo.schools",
+    "source": "module demo.schools\n\nmodel schools[School, Obs](\n    school: index[School][Obs],\n    y: real[Obs]\n) {\n    mu ~ normal(0, 5)\n    tau: positive ~ half_normal(5)\n    sigma: positive ~ exponential(1)\n    plate g in School {\n        alpha[g] ~ normal(mu, tau)\n    }\n    plate i in Obs {\n        observe y[i] ~ normal(alpha[school[i]], sigma)\n    }\n    emit school_mean = alpha\n}\n",
+    "data": {
+      "dims": {
+        "School": 8,
+        "Obs": 8
+      },
+      "school": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7
+      ],
+      "y": [
+        28,
+        8,
+        -3,
+        7,
+        -1,
+        1,
+        18,
+        12
+      ]
+    },
+    "scaleDims": {
+      "School": 10000,
+      "Obs": 50000
+    }
+  },
+  {
+    "id": "schools_logit",
+    "title": "Eight Schools (Logistic)",
+    "description": "This model estimates how the probability of a positive outcome varies across eight schools.",
+    "lang": "num",
+    "model": "schools_logit",
+    "module": "demo.schools_logit",
+    "source": "module demo.schools_logit\n\nmodel schools_logit[School, Obs: nested(School, school)](\n    school: index[School][Obs],\n    y: int[Obs]\n) {\n    mu ~ normal(0, 5)\n    tau: positive ~ half_normal(5)\n    plate g in School {\n        alpha[g] ~ normal(mu, tau)\n    }\n    plate i in Obs {\n        observe y[i] ~ bernoulli_logit(alpha[school[i]])\n    }\n    emit school_effect = alpha\n}\n",
+    "data": {
+      "dims": {
+        "School": 8,
+        "Obs": 40
+      },
+      "school": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        1,
+        1,
+        1,
+        1,
+        1,
+        2,
+        2,
+        2,
+        2,
+        2,
+        3,
+        3,
+        3,
+        3,
+        3,
+        4,
+        4,
+        4,
+        4,
+        4,
+        5,
+        5,
+        5,
+        5,
+        5,
+        6,
+        6,
+        6,
+        6,
+        6,
+        7,
+        7,
+        7,
+        7,
+        7
+      ],
+      "y": [
+        1,
+        1,
+        1,
+        0,
+        1,
+        0,
+        1,
+        1,
+        0,
+        1,
+        0,
+        0,
+        1,
+        0,
+        0,
+        1,
+        0,
+        1,
+        1,
+        0,
+        0,
+        0,
+        0,
+        1,
+        0,
+        1,
+        0,
+        0,
+        1,
+        0,
+        1,
+        1,
+        0,
+        1,
+        1,
+        1,
+        1,
+        1,
+        0,
+        1
+      ]
+    },
+    "scaleDims": null
+  },
+  {
+    "id": "hmm",
+    "title": "Hidden Markov Model",
+    "description": "Ordered means distinguish two hidden states whose probabilities the compiler computes with the forward algorithm.",
+    "lang": "num",
+    "model": "hmm",
+    "module": "demo.hmm",
+    "source": "module demo.hmm\n\nmodel hmm[seq Time, State](y: real[Time]) {\n    pi: simplex[State] ~ dirichlet(ones(State))\n    plate s in State {\n        trans[s]: simplex[State] ~ dirichlet(ones(State))\n        sigma[s]: positive ~ half_normal(2)\n    }\n    // Ordered means stop the two states from swapping labels between chains.\n    mu: ordered[State] ~ normal(0, 5)\n    plate t in Time {\n        z[t]: finite[State] ~ categorical(select(t == 0, pi, trans[z[t - 1]]))\n        observe y[t] ~ normal(mu[z[t]], sigma[z[t]])\n    }\n}\n",
+    "data": {
+      "dims": {
+        "Time": 10,
+        "State": 2
+      },
+      "y": [
+        -2.2,
+        -1.9,
+        -2.1,
+        -1.8,
+        2,
+        2.3,
+        1.9,
+        2.1,
+        -2,
+        2.2
+      ]
+    },
+    "scaleDims": null
+  },
+  {
+    "id": "hmm_n30",
+    "title": "Unguarded Sequence (N30)",
+    "description": "The first time step reads z[-1], so Check reports N30 and shows the failing index.",
+    "lang": "num",
+    "model": "bad_hmm",
+    "module": "",
+    "source": "model bad_hmm[seq Time, State](\n    pi: simplex[State],\n    trans: simplex[State][State],\n    mu: real[State],\n    sigma: positive,\n    y: real[Time]\n) {\n    plate t in Time {\n        z[t]: finite[State] ~ categorical(trans[z[t - 1]])\n        observe y[t] ~ normal(mu[z[t]], sigma)\n    }\n}\n",
+    "data": {},
+    "scaleDims": null
+  },
+  {
+    "id": "custom_dist",
+    "title": "Custom Distribution",
+    "description": "This model defines a logit-normal distribution and a helper function in .num.",
+    "lang": "num",
+    "model": "custom_dist",
+    "module": "demo.custom_dist",
+    "source": "// Tier 2 extensibility: pure helper `fn` + custom `dist` family\nmodule demo.custom_dist\n\n// Pure helper compiled inline into ModelGraph v2 IR\nfn shifted_loc(mu: real, x: real, beta: real) -> real {\n    return mu + beta * x\n}\n\n// Custom bounded distribution on (0, 1) with exact Jacobian\ndist logit_normal(mu: real, sigma: real) |y| {\n    z = logit(y)\n    return -0.5 * ((z - mu) / sigma)^2 - log(sigma) - 0.5 * log(2.0 * 3.141592653589793) - log(y) - log1p(-y)\n}\n\nmodel custom_dist[Obs](\n    x: real[Obs],\n    y: real[Obs]\n) {\n    // Population-level hyperparameters\n    mu ~ normal(0.0, 2.0)\n    beta ~ normal(0.0, 1.0)\n    sigma: positive ~ exponential(1.0)\n    plate i in Obs {\n        loc = shifted_loc(mu, x[i], beta)\n        observe y[i] ~ logit_normal(loc, sigma)\n    }\n}\n",
+    "data": {
+      "dims": {
+        "Obs": 6
+      },
+      "x": [
+        -1.5,
+        -0.8,
+        -0.2,
+        0.3,
+        0.9,
+        1.6
+      ],
+      "y": [
+        0.18,
+        0.32,
+        0.46,
+        0.57,
+        0.71,
+        0.84
+      ]
+    },
+    "scaleDims": null
+  },
+  {
+    "id": "schools_stan",
+    "title": "Import from Stan",
+    "description": "The browser translates a Stan model for eight schools into .num.",
+    "lang": "stan",
+    "model": "schools",
+    "module": "demo.schools",
+    "source": "data {\n  int<lower=1> School;\n  int<lower=1> Obs;\n  array[Obs] int<lower=1, upper=School> school;\n  vector[Obs] y;\n}\nparameters {\n  real mu;\n  real<lower=0> tau;\n  real<lower=0> sigma;\n  vector[School] alpha;\n}\nmodel {\n  mu ~ normal(0, 5);\n  tau ~ normal(0, 5);\n  sigma ~ exponential(1);\n  alpha ~ normal(mu, tau);\n  y ~ normal(alpha[school], sigma);\n}\ngenerated quantities {\n  vector[School] school_mean = alpha;\n}\n",
+    "data": {
+      "dims": {
+        "School": 8,
+        "Obs": 8
+      },
+      "school": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7
+      ],
+      "y": [
+        28,
+        8,
+        -3,
+        7,
+        -1,
+        1,
+        18,
+        12
+      ]
+    },
+    "scaleDims": {
+      "School": 10000,
+      "Obs": 50000
+    }
+  },
+  {
+    "id": "radon",
+    "title": "Varying Slopes (Radon)",
+    "description": "This regression lets each group have its own correlated intercept and slope.",
+    "lang": "num",
+    "model": "varying_slopes",
+    "module": "demo.radon",
+    "source": "module demo.radon\n\nmodel varying_slopes[Group, K, Obs](\n    X: real[Obs, K],\n    group: index[Group][Obs],\n    y: real[Obs]\n) {\n    mu: real[K] ~ normal(0, 5)\n    tau: positive[K] ~ half_normal(2)\n    l_omega: chol_corr[K] ~ lkj_corr_chol(2)\n    sigma: positive ~ half_normal(2)\n    l_cov = diag(tau) @ l_omega\n    plate g in Group {\n        beta[g]: real[K] ~ mv_normal_chol(mu, l_cov)\n    }\n    plate i in Obs {\n        observe y[i] ~ normal(dot(X[i], beta[group[i]]), sigma)\n    }\n}\n",
+    "data": {
+      "dims": {
+        "Group": 6,
+        "K": 2,
+        "Obs": 18
+      },
+      "X": [
+        [
+          1,
+          -1.2
+        ],
+        [
+          1,
+          0.1
+        ],
+        [
+          1,
+          1.1
+        ],
+        [
+          1,
+          -0.9
+        ],
+        [
+          1,
+          0.2
+        ],
+        [
+          1,
+          1.4
+        ],
+        [
+          1,
+          -1.4
+        ],
+        [
+          1,
+          -0.1
+        ],
+        [
+          1,
+          0.9
+        ],
+        [
+          1,
+          -0.7
+        ],
+        [
+          1,
+          0.3
+        ],
+        [
+          1,
+          1.3
+        ],
+        [
+          1,
+          -1.1
+        ],
+        [
+          1,
+          0
+        ],
+        [
+          1,
+          1.2
+        ],
+        [
+          1,
+          -1
+        ],
+        [
+          1,
+          0.4
+        ],
+        [
+          1,
+          1.5
+        ]
+      ],
+      "group": [
+        0,
+        0,
+        0,
+        1,
+        1,
+        1,
+        2,
+        2,
+        2,
+        3,
+        3,
+        3,
+        4,
+        4,
+        4,
+        5,
+        5,
+        5
+      ],
+      "y": [
+        2.95,
+        1.65,
+        0.78,
+        1.61,
+        1.16,
+        0.45,
+        3.21,
+        1.66,
+        0.56,
+        1.14,
+        0.84,
+        0.34,
+        3.04,
+        2.02,
+        1.19,
+        2.05,
+        1.31,
+        0.55
+      ]
+    },
+    "scaleDims": {
+      "Group": 1000,
+      "K": 2,
+      "Obs": 5000
+    }
+  }
+]
