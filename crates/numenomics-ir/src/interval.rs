@@ -549,33 +549,38 @@ impl Real for Interval {
         if xs.is_empty() {
             return Self::point(f64::NEG_INFINITY);
         }
-        let mut m_lo = f64::NEG_INFINITY;
-        let mut m_hi = f64::NEG_INFINITY;
-        for x in xs {
-            m_lo = m_lo.max(x.lo);
-            m_hi = m_hi.max(x.hi);
-        }
-        let (lo, hi) = if m_lo.is_finite() && m_hi.is_finite() {
-            let (mut s_lo, mut s_hi) = (0.0, 0.0);
-            for x in xs {
-                s_lo += (x.lo - m_lo).exp();
-                s_hi += (x.hi - m_hi).exp();
+        let (mut at_lo, mut m_lo) = (0_usize, f64::NEG_INFINITY);
+        let (mut at_hi, mut m_hi) = (0_usize, f64::NEG_INFINITY);
+        for (i, x) in xs.iter().enumerate() {
+            if x.lo.is_nan() || x.hi.is_nan() {
+                return Self::ENTIRE;
             }
-            (m_lo + s_lo.ln(), m_hi + s_hi.ln())
+            if x.lo > m_lo {
+                (at_lo, m_lo) = (i, x.lo);
+            }
+            if x.hi > m_hi {
+                (at_hi, m_hi) = (i, x.hi);
+            }
+        }
+        let lo = if m_lo.is_finite() {
+            let s: f64 = xs[..at_lo]
+                .iter()
+                .chain(&xs[at_lo + 1..])
+                .map(|x| (x.lo - m_lo).exp())
+                .sum();
+            m_lo + s.ln_1p()
         } else {
-            let lo = if m_lo == f64::NEG_INFINITY || !m_lo.is_finite() {
-                m_lo
-            } else {
-                let s: f64 = xs.iter().map(|x| (x.lo - m_lo).exp()).sum();
-                m_lo + s.ln()
-            };
-            let hi = if m_hi == f64::NEG_INFINITY || !m_hi.is_finite() {
-                m_hi
-            } else {
-                let s: f64 = xs.iter().map(|x| (x.hi - m_hi).exp()).sum();
-                m_hi + s.ln()
-            };
-            (lo, hi)
+            m_lo
+        };
+        let hi = if m_hi.is_finite() {
+            let s: f64 = xs[..at_hi]
+                .iter()
+                .chain(&xs[at_hi + 1..])
+                .map(|x| (x.hi - m_hi).exp())
+                .sum();
+            m_hi + s.ln_1p()
+        } else {
+            m_hi
         };
         let k = TRANSCENDENTAL_ULPS * 2 + u32::try_from(xs.len()).unwrap_or(u32::MAX).min(4096);
         Self::sanitize(
