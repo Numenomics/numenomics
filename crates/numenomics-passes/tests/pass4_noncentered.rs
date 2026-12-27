@@ -1313,3 +1313,51 @@ model nc_extra_z[J](y: real[J]) {
         "extra direct use of z outside affine deterministic must not trigger Pass 4 NC"
     );
 }
+
+#[test]
+fn rosetta_stone_11_gmm_skips_pass4_on_latent_finite_index_issue_249() {
+    let reg = ModuleRegistry::new();
+    let gmm_src = r"
+model gmm[Obs, K](y: real[Obs]) {
+    w: simplex[K] ~ dirichlet(ones(K))
+    plate k in K {
+        mu[k] ~ normal(0, 5)
+    }
+    sigma: positive ~ exponential(1)
+    plate i in Obs {
+        z[i]: finite[K] ~ categorical(w)
+        observe y[i] ~ normal(mu[z[i]], sigma)
+    }
+}
+";
+    let model = compile_source(gmm_src, &reg, None).expect("compile Rosetta Stone #11 GMM");
+    let plan = compile_plan(&model, CompileOptions::default()).expect("compile GMM plan");
+    assert!(
+        plan.eliminations.is_empty()
+            && plan.mv_eliminations.is_empty()
+            && plan.nc_mv_eliminations.is_empty(),
+        "Pass 4 must NOT fire on latent finite[K] index z[i]: decisions = {:?}",
+        plan.decisions
+    );
+    assert!(
+        !plan
+            .decisions
+            .iter()
+            .any(|d| d.pass == 2 && d.rule.0 == "sufficient_stats"),
+        "Pass 2 sufficient_stats must NOT fire on latent finite[K] index z[i]"
+    );
+    plan.replay_certificates()
+        .expect("GMM plan certificates must replay cleanly");
+
+    let mut data = BoundData::default();
+    data.dim_sizes.insert("Obs".into(), 5);
+    data.dim_sizes.insert("K".into(), 2);
+    data.reals
+        .insert("y".into(), vec![-2.0, -1.8, 2.1, 1.9, 2.3]);
+    let err = ReducedPosterior::bind(plan, &data)
+        .expect_err("un-marginalized finite latent z must be rejected cleanly");
+    assert!(
+        err.contains("un-marginalized discrete finite latent `z`"),
+        "expected clean un-marginalized discrete error, got: {err}"
+    );
+}

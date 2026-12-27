@@ -526,14 +526,14 @@ model caller[K](q: bool[K], x: real[K] | mi(q)) {
 
         // 2. Passing gathered `x[i]` into a scalar submodel observing `v` must also attach `Mi`.
         let src_gathered = r"
-model obs_scalar(v: real) {
-    mu ~ normal(0, 5)
+model obs_scalar(v: real, mu: real) {
     observe v ~ normal(mu, 1)
     return mu
 }
 model caller[K](q: bool[K], x: real[K] | mi(q)) {
+    mu ~ normal(0, 5)
     plate i in K {
-        _s = obs_scalar(x[i])
+        _s = obs_scalar(x[i], mu)
     }
 }
 ";
@@ -984,5 +984,110 @@ model caller[K](y: real) {
                 "{label}: expected `{expected}`, got: {err:?}"
             );
         }
+    }
+
+    #[test]
+    fn unindexed_latent_prior_and_custom_observe_param_rejected_issue_250() {
+        let reg = ModuleRegistry::new();
+
+        // 1. Unindexed built-in latent prior inside `plate` -> N16 PlateMismatch.
+        let src_plate_builtin = r"
+model plate_typo[School](y: real[School]) {
+    mu ~ normal(0, 5)
+    plate g in School {
+        beta ~ normal(mu, 1)
+        observe y[g] ~ normal(beta, 1)
+    }
+}
+";
+        let err = compile_source(src_plate_builtin, &reg, None)
+            .expect_err("unindexed latent prior inside plate must fail with PlateMismatch");
+        assert!(
+            matches!(
+                err,
+                CompileError::Check(ref errs)
+                    if errs.iter().any(|e| e.kind == numenomics_model::CheckErrorKind::PlateMismatch)
+            ),
+            "expected PlateMismatch, got: {err:?}"
+        );
+
+        // 2. Unindexed custom `dist` latent prior inside `plate` -> N16 PlateMismatch.
+        let src_plate_custom = r"
+dist custom_prior(mu: real) |x| {
+    return -0.5 * (x - mu) * (x - mu)
+}
+model plate_custom[School](y: real[School]) {
+    mu ~ normal(0, 5)
+    plate g in School {
+        beta ~ custom_prior(mu)
+        observe y[g] ~ normal(beta, 1)
+    }
+}
+";
+        let err = compile_source(src_plate_custom, &reg, None)
+            .expect_err("unindexed custom latent prior inside plate must fail with PlateMismatch");
+        assert!(
+            matches!(
+                err,
+                CompileError::Check(ref errs)
+                    if errs.iter().any(|e| e.kind == numenomics_model::CheckErrorKind::PlateMismatch)
+            ),
+            "expected PlateMismatch for custom prior, got: {err:?}"
+        );
+
+        // 3. `observe <param> ~ custom_dist(...)` -> N14 StageViolation.
+        let src_obs_param = r"
+dist custom_pen(tau: positive) |x| {
+    return -0.5 * tau * x * x
+}
+model bad_obs[Obs](y: real[Obs]) {
+    a ~ normal(0, 5)
+    tau: positive ~ exponential(1)
+    observe a ~ custom_pen(tau)
+    plate i in Obs {
+        observe y[i] ~ normal(a, 1.0)
+    }
+}
+";
+        let err = compile_source(src_obs_param, &reg, None)
+            .expect_err("observe <param> ~ custom_dist must fail with StageViolation");
+        assert!(
+            matches!(
+                err,
+                CompileError::Check(ref errs)
+                    if errs.iter().any(|e| e.kind == numenomics_model::CheckErrorKind::StageViolation)
+            ),
+            "expected StageViolation, got: {err:?}"
+        );
+
+        // 4. Legitimate plated latent prior & data-stage custom observe still pass.
+        let src_valid = r"
+dist custom_lik(mu: real) |x| {
+    return -0.5 * (x - mu) * (x - mu)
+}
+model valid[School](y: real[School]) {
+    mu ~ normal(0, 5)
+    plate g in School {
+        beta[g] ~ normal(mu, 1)
+        observe y[g] ~ custom_lik(beta[g])
+    }
+}
+";
+        compile_source(src_valid, &reg, None).expect("valid plated prior & custom observe");
+    }
+
+    #[test]
+    fn deeply_nested_parens_returns_syntax_error_issue_252() {
+        let open = "(".repeat(5_000);
+        let close = ")".repeat(5_000);
+        let src = format!(
+            "model m[A](y: real[A]) {{ mu ~ normal({open}0{close}, 1)\n plate i in A {{ observe y[i] ~ normal(mu, 1) }} }}"
+        );
+        let err = parse_file(&src, FileId(0))
+            .expect_err("5000 nested parens must return a clean ParseError instead of aborting");
+        assert!(
+            matches!(err, ParseError::Syntax { ref message, .. } if message.contains("maximum parse nesting depth")),
+            "expected nesting depth ParseError, got: {err:?}"
+        );
     }
 }

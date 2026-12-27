@@ -358,6 +358,13 @@ fn find_obs_normal(
         let Some(obs_var) = extract_plate_gather_var(d, *value, obs_plate) else {
             continue;
         };
+        if !d
+            .data_vars
+            .iter()
+            .any(|v| v.id == obs_var && v.ty.dtype == Dtype::Real && v.ty.dims == [obs_plate])
+        {
+            continue;
+        }
         if obs_plate == plate_dim && matches_plate_gather(d, args[0], var, plate_dim) {
             return Some((factor, obs_var, args[1], ObsIndexSpec::DirectPlate));
         }
@@ -439,7 +446,13 @@ fn extract_indexed_gather(
     if vid != var {
         return None;
     }
-    extract_plate_gather_var(d, index, obs_dim)
+    let index_map_var = extract_plate_gather_var(d, index, obs_dim)?;
+    d.data_vars
+        .iter()
+        .any(|v| {
+            v.id == index_map_var && v.ty.dtype == Dtype::Index(plate_dim) && v.ty.dims == [obs_dim]
+        })
+        .then_some(index_map_var)
 }
 
 pub(crate) fn support_bounds_use_var(d: &Density<Constrained>, target: VarId) -> bool {
@@ -723,8 +736,10 @@ pub(crate) fn factor_uses_var(d: &Density<Constrained>, factor: &Factor, target:
                 || matches!(
                     role,
                     numenomics_model::PotentialRole::Observed {
-                        is_missing: Some(miss)
-                    } if expr_uses_var(d, *miss, target)
+                        is_missing,
+                        value,
+                    } if is_missing.is_some_and(|miss| expr_uses_var(d, miss, target))
+                        || value.is_some_and(|val| expr_uses_var(d, val, target))
                 )
         }
     }

@@ -387,7 +387,7 @@ model valid_cond {
 #[test]
 fn audit_provenance_enforces_plate_and_index_coverage() {
     // 1. Repeated scalar prior inside a plate: `plate n in N { t ~ normal(0, 1) }`
-    //    multiplies N copies of N(t; 0, 1), whose integral is NOT 1 for N != 1 -> Unknown.
+    //    multiplies N copies of N(t; 0, 1), which Pass 0 now rejects with N16 PlateMismatch.
     let repeated_scalar = r"
 model repeated_scalar[N] {
     plate n in N {
@@ -395,17 +395,16 @@ model repeated_scalar[N] {
     }
 }
 ";
-    let sess_rep = NativeCascadeSession::open_num_source(
+    let err_rep = NativeCascadeSession::open_num_source(
         repeated_scalar,
         None,
         &json!({ "N": 3 }),
         CascadeRegime::FullNative,
     )
-    .expect("open repeated_scalar");
-    assert_eq!(
-        sess_rep.provenance(),
-        NormalizationProvenance::Unknown,
-        "plate n in N {{ t ~ normal(0, 1) }} must NOT claim Exact evidence"
+    .expect_err("plate n in N { t ~ normal(0, 1) } must be rejected at Pass 0");
+    assert!(
+        err_rep.contains("PlateMismatch"),
+        "expected N16 PlateMismatch for repeated_scalar, got: {err_rep}"
     );
 
     // 2. Diagonal-only matrix prior: `plate k in K { t[k, k] ~ normal(0, 1) }`
@@ -430,7 +429,7 @@ model diag_only[K] {
     );
 
     // 3. Vector parameter repeated over an unrelated enclosing plate:
-    //    `plate n in N { t: real[K] ~ normal(0, 1) }` -> Unknown.
+    //    `plate n in N { t: real[K] ~ normal(0, 1) }` is also rejected at Pass 0 (N16).
     let repeated_vec = r"
 model repeated_vec[N, K] {
     plate n in N {
@@ -438,17 +437,16 @@ model repeated_vec[N, K] {
     }
 }
 ";
-    let sess_rep_vec = NativeCascadeSession::open_num_source(
+    let err_rep_vec = NativeCascadeSession::open_num_source(
         repeated_vec,
         None,
         &json!({ "N": 3, "K": 2 }),
         CascadeRegime::FullNative,
     )
-    .expect("open repeated_vec");
-    assert_eq!(
-        sess_rep_vec.provenance(),
-        NormalizationProvenance::Unknown,
-        "plate n in N {{ t: real[K] ~ normal(0, 1) }} must NOT claim Exact evidence"
+    .expect_err("plate n in N { t: real[K] ~ normal(0, 1) } must be rejected at Pass 0");
+    assert!(
+        err_rep_vec.contains("PlateMismatch"),
+        "expected N16 PlateMismatch for repeated_vec, got: {err_rep_vec}"
     );
 
     // 4. Positive controls: exact 1-to-1 plate + event coverage MUST remain Exact.

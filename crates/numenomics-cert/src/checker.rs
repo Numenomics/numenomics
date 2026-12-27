@@ -458,6 +458,29 @@ fn verify_logquad_block_diag(
         ObsIndexSpec::DirectPlate => w.plate_dim,
         ObsIndexSpec::IndexedMap { obs_dim, .. } => obs_dim,
     };
+    if !pre
+        .data_vars
+        .iter()
+        .any(|v| v.id == w.obs_var && v.ty.dtype == Dtype::Real && v.ty.dims == [obs_plate])
+    {
+        return Err(CertError::InvalidObsFactor(
+            "obs_var must be Real[obs_plate] in data_vars".into(),
+        ));
+    }
+    if let ObsIndexSpec::IndexedMap {
+        obs_dim,
+        index_map_var,
+    } = w.obs_index
+        && !pre.data_vars.iter().any(|v| {
+            v.id == index_map_var
+                && v.ty.dtype == Dtype::Index(w.plate_dim)
+                && v.ty.dims == [obs_dim]
+        })
+    {
+        return Err(CertError::InvalidObsFactor(
+            "index_map_var must be Index(plate_dim)[obs_dim] in data_vars".into(),
+        ));
+    }
     match &obs.kind {
         FactorKind::Dist {
             family: DistFamily::Normal,
@@ -3255,8 +3278,10 @@ fn factor_refs_var(d: &Density<Constrained>, factor: &Factor, target: VarId) -> 
                 || matches!(
                     role,
                     numenomics_model::PotentialRole::Observed {
-                        is_missing: Some(miss)
-                    } if expr_refs_var(d, *miss, target)
+                        is_missing,
+                        value,
+                    } if is_missing.is_some_and(|miss| expr_refs_var(d, miss, target))
+                        || value.is_some_and(|val| expr_refs_var(d, val, target))
                 )
         }
     }

@@ -787,8 +787,10 @@ fn factor_uses_var(d: &Density<Constrained>, factor: &Factor, target: VarId) -> 
                 || matches!(
                     role,
                     numenomics_model::PotentialRole::Observed {
-                        is_missing: Some(miss)
-                    } if expr_uses_var(d, *miss, target)
+                        is_missing,
+                        value,
+                    } if is_missing.is_some_and(|miss| expr_uses_var(d, miss, target))
+                        || value.is_some_and(|val| expr_uses_var(d, val, target))
                 )
         }
     }

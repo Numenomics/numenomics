@@ -848,7 +848,7 @@ impl<'a> EvalContext<'a> {
             (FactorKind::Dist { .. }, Some(modifier)) => modifier.missing_indicator(),
             (
                 FactorKind::Potential {
-                    role: PotentialRole::Observed { is_missing },
+                    role: PotentialRole::Observed { is_missing, .. },
                     ..
                 },
                 _,

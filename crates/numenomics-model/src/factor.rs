@@ -436,6 +436,11 @@ pub enum PotentialRole {
         /// Optional missingness indicator expression from `| mi(is_missing)` or `real?`.
         #[serde(default)]
         is_missing: Option<ExprId>,
+        /// Observed target value expression (`y` in `observe y ~ my_dist(...)`), preserved so
+        /// Pass 0 enforces `N14 StageViolation` and `N16 PlateMismatch` identically to built-in
+        /// `Dist` observations.
+        #[serde(default)]
+        value: Option<ExprId>,
     },
 }
 
@@ -451,10 +456,14 @@ impl PotentialRole {
                 enc.write_tag(2);
                 enc.write_u32(target.0);
             }
-            Self::Observed { is_missing } => {
+            Self::Observed { is_missing, value } => {
                 enc.write_tag(3);
                 enc.write_bool(is_missing.is_some());
                 if let Some(id) = is_missing {
+                    enc.write_u32(id.0);
+                }
+                enc.write_bool(value.is_some());
+                if let Some(id) = value {
                     enc.write_u32(id.0);
                 }
             }

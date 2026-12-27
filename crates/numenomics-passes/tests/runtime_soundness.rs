@@ -276,9 +276,9 @@ model weibull_prior {
     let fd = fd_grad(&post, &[0.2], 1e-6);
     assert!(lp.is_finite() && (g[0] - fd[0]).abs() < 1e-7);
 
-    // Unsupported family (wiener) must still fail at bind time (never fault silently during sampling).
-    let src_bad = r"
-model bad_prior[Obs](rt: real[Obs]) {
+    // Wiener now lowers cleanly to CompiledDensity with exact AD gradients.
+    let src_wiener = r"
+model wiener_ok[Obs](rt: real[Obs]) {
     alpha: positive ~ normal(1.5, 0.5)
     tau: positive ~ normal(0.2, 0.1)
     beta: unit ~ beta(2.0, 2.0)
@@ -288,14 +288,43 @@ model bad_prior[Obs](rt: real[Obs]) {
     }
 }
 ";
-    let mb = compile_source(src_bad, &reg, Some("bad_prior")).expect("compile");
-    let pb = compile_plan(&mb, CompileOptions::default()).expect("plan");
-    let db = BoundData::new()
+    let mw2 = compile_source(src_wiener, &reg, Some("wiener_ok")).expect("compile");
+    let pw2 = compile_plan(&mw2, CompileOptions::default()).expect("plan");
+    let dw2 = BoundData::new()
         .with_dim("Obs", 1)
         .with_reals("rt", vec![0.7]);
+    let post_w = ReducedPosterior::bind(pw2, &dw2).expect("bind wiener");
+    let qw = [0.2, -1.6, 0.1, 0.3];
+    let mut gw = vec![0.0; 4];
+    let Outcome::Finite(lp_w) = post_w.evaluator().value_grad(&qw, &mut gw) else {
+        panic!("expected finite wiener");
+    };
+    let fd_w = fd_grad(&post_w, &qw, 1e-6);
+    assert!(lp_w.is_finite());
+    for (a, b) in gw.iter().zip(&fd_w) {
+        assert!((a - b).abs() < 1e-6, "wiener grad mismatch: {a} vs {b}");
+    }
+
+    // Un-marginalized discrete latent and unsupported truncation CDF must still fail at bind time.
+    let src_disc = r"
+model unmarg_disc[Obs, K](y: real[Obs]) {
+    w: simplex[K] ~ dirichlet(ones(K))
+    plate k in K { mu[k] ~ normal(0, 5) }
+    plate i in Obs {
+        z[i]: finite[K] ~ categorical(w)
+        observe y[i] ~ normal(mu[z[i]], 1.0)
+    }
+}
+";
+    let md = compile_source(src_disc, &reg, Some("unmarg_disc")).expect("compile");
+    let pd = compile_plan(&md, CompileOptions::default()).expect("plan");
+    let dd = BoundData::new()
+        .with_dim("Obs", 2)
+        .with_dim("K", 2)
+        .with_reals("y", vec![-1.0, 1.0]);
     let err =
-        ReducedPosterior::bind(pb, &db).expect_err("unsupported family wiener must fail at bind");
-    assert!(err.contains("wiener"), "unexpected: {err}");
+        ReducedPosterior::bind(pd, &dd).expect_err("un-marginalized discrete latent must fail");
+    assert!(err.contains("discrete finite latent"), "unexpected: {err}");
 }
 
 #[test]

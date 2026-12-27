@@ -559,48 +559,7 @@ impl<'a> Checker<'a> {
                 logits,
             } => self.check_table_factor(factor, finite_vars, *logits),
             FactorKind::Potential { expr, scope, role } => {
-                for &vid in scope {
-                    if self.model.var(vid).is_none() {
-                        self.err(
-                            CheckErrorKind::UnknownRef,
-                            factor.span,
-                            format!("Potential scope references unknown variable {vid:?}"),
-                        );
-                    }
-                }
-                let ty = self.infer_expr(*expr, &factor.plates, false);
-                if ty.stage == Stage::Draw {
-                    self.err(
-                        CheckErrorKind::StageViolation,
-                        factor.span,
-                        "Potential factor cannot depend on Draw-stage expressions",
-                    );
-                }
-                if !ty.dims.is_empty() {
-                    self.err(
-                        CheckErrorKind::PlateMismatch,
-                        factor.span,
-                        format!(
-                            "Potential expr must be scalar within enclosing plates {:?}, got leftover dims {:?} (index all remaining dimensions or reduce with `sum(...)`)",
-                            factor.plates, ty.dims
-                        ),
-                    );
-                }
-                if let PotentialRole::Prior { target } | PotentialRole::FlatPrior { target } = role
-                    && self.model.var(*target).is_none()
-                {
-                    self.err(
-                        CheckErrorKind::UnknownRef,
-                        factor.span,
-                        format!("Potential prior target references unknown variable {target:?}"),
-                    );
-                }
-                if let PotentialRole::Observed {
-                    is_missing: Some(miss),
-                } = role
-                {
-                    self.check_mi_indicator(factor, *miss);
-                }
+                self.check_potential_factor(factor, *expr, scope, *role);
             }
         }
         if !matches!(factor.kind, FactorKind::Dist { .. })
@@ -611,6 +570,100 @@ impl<'a> Checker<'a> {
                 factor.span,
                 format!("distribution modifier {modifier:?} is only valid on Dist factors"),
             );
+        }
+    }
+
+    fn check_potential_factor(
+        &mut self,
+        factor: &Factor,
+        expr: ExprId,
+        scope: &[VarId],
+        role: PotentialRole,
+    ) {
+        for &vid in scope {
+            if self.model.var(vid).is_none() {
+                self.err(
+                    CheckErrorKind::UnknownRef,
+                    factor.span,
+                    format!("Potential scope references unknown variable {vid:?}"),
+                );
+            }
+        }
+        let ty = self.infer_expr(expr, &factor.plates, false);
+        if ty.stage == Stage::Draw {
+            self.err(
+                CheckErrorKind::StageViolation,
+                factor.span,
+                "Potential factor cannot depend on Draw-stage expressions",
+            );
+        }
+        if !ty.dims.is_empty() {
+            self.err(
+                CheckErrorKind::PlateMismatch,
+                factor.span,
+                format!(
+                    "Potential expr must be scalar within enclosing plates {:?}, got leftover dims {:?} (index all remaining dimensions or reduce with `sum(...)`)",
+                    factor.plates, ty.dims
+                ),
+            );
+        }
+        if let PotentialRole::Prior { target } | PotentialRole::FlatPrior { target } = role {
+            match self.model.var(target) {
+                None => {
+                    self.err(
+                        CheckErrorKind::UnknownRef,
+                        factor.span,
+                        format!("Potential prior target references unknown variable {target:?}"),
+                    );
+                }
+                Some(v) => {
+                    for &p in &factor.plates {
+                        if !v.ty.dims.contains(&p) {
+                            self.err(
+                                CheckErrorKind::PlateMismatch,
+                                factor.span,
+                                format!(
+                                    "latent prior for `{}` does not consume declared plate dim {p:?}",
+                                    v.name
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        if let PotentialRole::Observed { is_missing, value } = role {
+            if let Some(miss) = is_missing {
+                self.check_mi_indicator(factor, miss);
+            }
+            if let Some(val_id) = value {
+                let val_ty = self.infer_expr(val_id, &factor.plates, false);
+                if val_ty.stage > Stage::Data {
+                    self.err(
+                        CheckErrorKind::StageViolation,
+                        factor.span,
+                        format!(
+                            "observed value in custom distribution must be Static or Data stage, got {:?}",
+                            val_ty.stage
+                        ),
+                    );
+                }
+                if !factor.plates.is_empty() {
+                    let mut consumed = BTreeSet::new();
+                    self.collect_plate_uses(val_id, &mut consumed);
+                    for &p in &factor.plates {
+                        if !consumed.contains(&p) {
+                            self.err(
+                                CheckErrorKind::PlateMismatch,
+                                factor.span,
+                                format!(
+                                    "observed custom distribution does not consume declared plate dim {p:?}"
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -953,17 +1006,22 @@ impl<'a> Checker<'a> {
             );
         }
 
-        // For observed factors, verify every declared plate is actually consumed by value.
-        if role == FactorRole::Observed && !factor.plates.is_empty() {
+        // Verify every declared plate is actually consumed by value (both Observed and Latent
+        // factors; an unindexed latent prior inside `plate` would silently over-count by |Dim|x).
+        if !factor.plates.is_empty() {
             let mut consumed = BTreeSet::new();
             self.collect_plate_uses(value, &mut consumed);
+            let role_label = match role {
+                FactorRole::Observed => "observed",
+                FactorRole::Latent => "latent",
+            };
             for &p in &factor.plates {
                 if !consumed.contains(&p) {
                     self.err(
                         CheckErrorKind::PlateMismatch,
                         factor.span,
                         format!(
-                            "observed `{}` does not consume declared plate dim {:?}",
+                            "{role_label} `{}` does not consume declared plate dim {:?}",
                             family.as_str(),
                             p
                         ),
