@@ -18,8 +18,9 @@ use numenomics_model::{
     Support, VarDecl, VarId, VarKind, is_ode_kernel,
 };
 use numenomics_ref::math::{
-    dirichlet_logp, log_sum_exp, mv_normal_chol_logp, mv_normal_logp, mv_normal_prec_logp,
-    scalar_dist_logp, sigmoid, softplus,
+    cauchit_inv, cloglog_inv, dirichlet_logp, erfcx_fn, lgamma, log_bessel_i0, log_diff_exp,
+    log_mix, log_sum_exp, mv_normal_chol_logp, mv_normal_logp, mv_normal_prec_logp, phi_approx,
+    scalar_dist_logp, sigmoid, softplus, std_normal_lcdf, tan_half_inv,
 };
 use numenomics_ref::ode::eval_ode_kernel;
 use numenomics_ref::tensor::{Scalar, Tensor, compute_strides, eval_contract, unflatten};
@@ -298,7 +299,11 @@ pub(crate) fn sample_modified(
     env: &mut EffectEnv<'_>,
     rng: &mut Substream,
 ) -> Result<Vec<f64>, String> {
-    let Some(DistModifier::Trunc(bounds)) = &factor.modifier else {
+    let Some(bounds) = factor
+        .modifier
+        .as_ref()
+        .and_then(DistModifier::trunc_bounds)
+    else {
         return sample_dist(family, args, Some(event_shape), rng, factor.span);
     };
     let mut bound = |expr: Option<ExprId>, open: f64| {
@@ -1173,6 +1178,31 @@ impl<'a> EffectEnv<'a> {
                 let len = self.dim_sizes[&dim];
                 Ok(t.expand(dim, len))
             }
+            MapOp::LogMix => {
+                let p_t = self.eval_expr(args[0])?;
+                let lp1_t = self.eval_expr(args[1])?;
+                let lp2_t = self.eval_expr(args[2])?;
+                let (out_dims, out_shape) = if !lp1_t.is_scalar() {
+                    (lp1_t.dims.clone(), lp1_t.shape.clone())
+                } else if !lp2_t.is_scalar() {
+                    (lp2_t.dims.clone(), lp2_t.shape.clone())
+                } else {
+                    (p_t.dims.clone(), p_t.shape.clone())
+                };
+                let n = out_shape.iter().product::<usize>().max(1);
+                let mut data = Vec::with_capacity(n);
+                for idx in 0..n {
+                    let p = p_t.data[if p_t.is_scalar() { 0 } else { idx }].as_f64(site)?;
+                    let a = lp1_t.data[if lp1_t.is_scalar() { 0 } else { idx }].as_f64(site)?;
+                    let b = lp2_t.data[if lp2_t.is_scalar() { 0 } else { idx }].as_f64(site)?;
+                    data.push(Scalar::Real(log_mix(p, a, b, site)?));
+                }
+                Ok(Tensor {
+                    dims: out_dims,
+                    shape: out_shape,
+                    data,
+                })
+            }
             MapOp::Neg
             | MapOp::Exp
             | MapOp::Log
@@ -1182,9 +1212,20 @@ impl<'a> EffectEnv<'a> {
             | MapOp::Tanh
             | MapOp::Sigmoid
             | MapOp::Softplus
+            | MapOp::Log1pExp
             | MapOp::Logit
             | MapOp::Sin
             | MapOp::Cos
+            | MapOp::Atan
+            | MapOp::Expm1
+            | MapOp::Lgamma
+            | MapOp::NormalCdf
+            | MapOp::PhiApprox
+            | MapOp::Erfcx
+            | MapOp::LogBesselI0
+            | MapOp::CauchitInv
+            | MapOp::CloglogInv
+            | MapOp::TanHalfInv
             | MapOp::Square
             | MapOp::Inv
             | MapOp::Relu
@@ -1257,10 +1298,20 @@ fn eval_unary(op: MapOp, s: Scalar, site: SourceSpan) -> Result<Scalar, Outcome>
         MapOp::Abs => x.abs(),
         MapOp::Tanh => x.tanh(),
         MapOp::Sigmoid => sigmoid(x),
-        MapOp::Softplus => softplus(x),
+        MapOp::Softplus | MapOp::Log1pExp => softplus(x),
         MapOp::Logit => (x / (1.0 - x)).ln(),
         MapOp::Sin => x.sin(),
         MapOp::Cos => x.cos(),
+        MapOp::Atan => x.atan(),
+        MapOp::Expm1 => x.exp_m1(),
+        MapOp::Lgamma => lgamma(x),
+        MapOp::NormalCdf => std_normal_lcdf(x).exp(),
+        MapOp::PhiApprox => phi_approx(x),
+        MapOp::Erfcx => erfcx_fn(x),
+        MapOp::LogBesselI0 => log_bessel_i0(x),
+        MapOp::CauchitInv => cauchit_inv(x),
+        MapOp::CloglogInv => cloglog_inv(x),
+        MapOp::TanHalfInv => tan_half_inv(x),
         MapOp::Square => x * x,
         MapOp::Inv => 1.0 / x,
         MapOp::Relu => x.max(0.0),
@@ -1297,6 +1348,7 @@ fn eval_binary(op: MapOp, lhs: Scalar, rhs: Scalar, site: SourceSpan) -> Result<
                 MapOp::Mul => Scalar::Real(a * b),
                 MapOp::Div => Scalar::Real(a / b),
                 MapOp::Pow => Scalar::Real(a.powf(b)),
+                MapOp::LogDiffExp => Scalar::Real(log_diff_exp(a, b)),
                 MapOp::Lt => Scalar::Bool(a < b),
                 MapOp::Le => Scalar::Bool(a <= b),
                 MapOp::Gt => Scalar::Bool(a > b),

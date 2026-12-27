@@ -468,6 +468,13 @@ impl Real for Interval {
     fn cos(&self) -> Self {
         self.trig(true)
     }
+    fn atan(&self) -> Self {
+        self.monotone_inc(
+            f64::atan,
+            |x| down(x, TRANSCENDENTAL_ULPS).max(-core::f64::consts::FRAC_PI_2),
+            |x| up(x, TRANSCENDENTAL_ULPS).min(core::f64::consts::FRAC_PI_2),
+        )
+    }
     fn ln_1p(&self) -> Self {
         if self.hi < -1.0 {
             return Self::ENTIRE;

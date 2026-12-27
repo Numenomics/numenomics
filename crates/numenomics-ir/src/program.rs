@@ -1410,6 +1410,7 @@ impl ProgramBuilder {
                     UnOp::PowI(k) if k > 0 && lo >= 0.0 && hi <= 1.0 => (0.0, 1.0),
                     UnOp::PowI(_) | UnOp::Recip | UnOp::Ln1p if lo >= 0.0 => NONNEGATIVE,
                     UnOp::Sin | UnOp::Cos => (-1.0, 1.0),
+                    UnOp::Atan => (lo.atan(), hi.atan()),
                     _ => ANY,
                 }
             }
@@ -1475,6 +1476,11 @@ impl ProgramBuilder {
                         UnOp::Cos => {
                             let s = self.un(UnOp::Sin, x);
                             self.un(UnOp::Neg, s)
+                        }
+                        UnOp::Atan => {
+                            let x2 = self.un(UnOp::Square, x);
+                            let denom = self.bin(BinOp::Add, one, x2);
+                            self.un(UnOp::Recip, denom)
                         }
                         UnOp::Ln1p => {
                             let y = self.bin(BinOp::Add, one, x);

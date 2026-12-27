@@ -4776,6 +4776,7 @@ fn stanlib(name: &str, v: &[Tensor]) -> IrResult<Tensor> {
         "inv_sqrt" => Ok(arg(0)?.map(&|e| e.sqrt().recip())),
         "sin" => un(UnOp::Sin),
         "cos" => un(UnOp::Cos),
+        "atan" => un(UnOp::Atan),
         "log1p" => un(UnOp::Ln1p),
         "log1m" => Ok(arg(0)?.map(&|e| (-e).apply(UnOp::Ln1p))),
         "expm1" => un(UnOp::Expm1),

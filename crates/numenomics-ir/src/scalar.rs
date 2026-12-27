@@ -66,6 +66,9 @@ pub trait Real:
     /// `cos x`.
     #[must_use]
     fn cos(&self) -> Self;
+    /// `atan x`.
+    #[must_use]
+    fn atan(&self) -> Self;
     /// `ln(1 + x)`.
     #[must_use]
     fn ln_1p(&self) -> Self;
@@ -281,6 +284,10 @@ impl Real for f64 {
         f64::cos(*self)
     }
     #[inline]
+    fn atan(&self) -> Self {
+        f64::atan(*self)
+    }
+    #[inline]
     fn ln_1p(&self) -> Self {
         f64::ln_1p(*self)
     }
@@ -490,6 +497,11 @@ impl<T: Real> Real for Jet2<T> {
     fn cos(&self) -> Self {
         let c = self.v.cos();
         self.chain(c.clone(), -self.v.sin(), -c)
+    }
+    fn atan(&self) -> Self {
+        let f1 = self.v.sq().add_f(1.0).recip();
+        let f2 = -(self.v.clone() * f1.sq()).scale(2.0);
+        self.chain(self.v.atan(), f1, f2)
     }
     fn ln_1p(&self) -> Self {
         let r = self.v.add_f(1.0).recip();
@@ -751,6 +763,9 @@ impl<T: Real> Real for Dual<T> {
     }
     fn cos(&self) -> Self {
         self.chain(self.v.cos(), -self.v.sin())
+    }
+    fn atan(&self) -> Self {
+        self.chain(self.v.atan(), self.v.sq().add_f(1.0).recip())
     }
     fn ln_1p(&self) -> Self {
         self.chain(self.v.ln_1p(), self.v.add_f(1.0).recip())
