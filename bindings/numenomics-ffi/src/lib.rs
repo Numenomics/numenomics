@@ -68,6 +68,8 @@ use numenomics_gpu::cascade_vulkan::{
 use numenomics_gpu::device::probe_vulkan_adapter;
 use serde::{Deserialize, Serialize};
 
+pub mod ppl;
+
 // ============================================================================
 // ABI Version & Status Constants
 // ============================================================================

@@ -19,7 +19,9 @@ module Numenomics
 
 using JSON3
 using Libdl
+using LinearAlgebra
 using LogDensityProblems
+import Base: summary
 
 export NumenomicsOracleHandle,
        NumenomicsResultHandle,
@@ -29,7 +31,23 @@ export NumenomicsOracleHandle,
        run_importance,
        draws_view,
        copy_draws,
-       diagnostics_dict
+       diagnostics_dict,
+       set_library_path!,
+       # Native PPL API & Turing/MCMCChains interop
+       UnsupportedTuringModelError,
+       TuringLoweringResult,
+       NumFitParamSummary,
+       NumFit,
+       check_num,
+       explain_num,
+       audit_num,
+       sample_num,
+       import_stan,
+       log_density_num,
+       from_turing,
+       to_chains,
+       draws,
+       diagnostics
 
 # ============================================================================
 # Library Discovery
@@ -679,7 +697,9 @@ function diagnostics_dict(res::NumenomicsResultHandle)::Dict{String, Any}
     end
     str = unsafe_string(json_ref[])
     ccall(_dlsym(:numenomics_string_free), Cvoid, (Ptr{Cchar},), json_ref[])
-    return Dict{String, Any}(JSON3.read(str))
+    return _json_to_plain(JSON3.read(str))
 end
+
+include("ppl.jl")
 
 end # module Numenomics
