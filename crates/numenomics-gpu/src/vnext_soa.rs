@@ -934,7 +934,7 @@ struct HmcParams {
 @group(0) @binding(3) var<storage, read> target_mean: array<f32>;
 @group(0) @binding(4) var<storage, read> target_inv_var: array<f32>;
 @group(0) @binding(5) var<storage, read> inv_mass: array<f32>;
-@group(0) @binding(6) var<storage, read_write> accept_counts: array<u32>;
+@group(0) @binding(6) var<storage, read_write> accept_counts: array<u32>; // [0..n]: accepts, [n..2*n]: divergences
 @group(0) @binding(7) var<storage, read_write> q_prop_soa: array<f32>;
 @group(0) @binding(8) var<storage, read_write> p_prop_soa: array<f32>;
 
@@ -1128,6 +1128,7 @@ fn persistent_chees_hmc_soa(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     var accepted: u32 = 0u;
+    var divergent: u32 = 0u;
     let eps = params.step_size;
     let half_eps = 0.5f * eps;
     let two_pi: f32 = 6.283185307179586f;
@@ -1201,12 +1202,20 @@ fn persistent_chees_hmc_soa(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
         let h1 = df_add(eval_potential_df(pid, true), kin1);
 
-        // 3. Exact Dekker double-float Metropolis-Hastings accept/reject (no f32 comparison!).
+        // 3. Exact Dekker double-float Metropolis-Hastings accept/reject + divergence guard
+        //    (matches CPU `CHEES_DIVERGENCE_ENERGY_THRESHOLD = 1000.0`).
         let dh_df = df_sub(h0, h1);
+        let h1_finite = (h1.x == h1.x) && (h1.y == h1.y) && (abs(h1.x) < 3.4e38f);
+        let dh_finite = (dh_df.x == dh_df.x) && (dh_df.y == dh_df.y) && (abs(dh_df.x) < 3.4e38f);
+        let delta_h = -(dh_df.x + dh_df.y);
+        let is_div = !h1_finite || !dh_finite || !(delta_h == delta_h) || (delta_h > 1000.0f);
+        if (is_div) {
+            divergent = divergent + 1u;
+        }
         let mh_rnd = philox4x32_10(vec4<u32>(0xFFFFFFFFu, step_lo, step_hi, pid), vec2<u32>(params.key0, params.key1));
         let u_mh = u32_to_open_uniform(mh_rnd.x);
         let log_u_df = vec2<f32>(log(u_mh), 0.0f);
-        let do_accept = df_lt(log_u_df, dh_df);
+        let do_accept = !is_div && df_lt(log_u_df, dh_df);
         if (do_accept) {
             accepted = accepted + 1u;
             for (var j: u32 = 0u; j < params.dim; j = j + 1u) {
@@ -1224,6 +1233,7 @@ fn persistent_chees_hmc_soa(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     accept_counts[pid] = accepted;
+    accept_counts[params.n_particles + pid] = divergent;
 }
 ";
 
@@ -1699,10 +1709,15 @@ fn f32_ulp_at(x: f64) -> f64 {
     (f64::from(f.next_up()) - f64::from(f)).abs()
 }
 
+/// Static (state-independent) check for whether the `f32`-state Vulkan WGSL kernel preserves
+/// leapfrog step resolution for `(spec, inv_mass, config)`.
+///
+/// Crucially, this predicate depends **exclusively** on static target and sampler parameters
+/// (never on current particle positions `q`), so `MixedFp32ForcesDoubleFloatMh` never switches
+/// transition kernels based on a particle's or ensemble's state.
 #[allow(clippy::cast_possible_truncation)]
 fn f32_device_quantization_safe(
     spec: &GpuSoaTargetSpec,
-    q: &SoaParticleBuffer,
     inv_mass: &[f64],
     config: &CheesHmcSoaConfig,
 ) -> bool {
@@ -1717,9 +1732,8 @@ fn f32_device_quantization_safe(
     {
         return false;
     }
-    let d = q.dim();
-    for j in 0..d {
-        let inv_mass_j = inv_mass[j];
+    let d = inv_mass.len();
+    for (j, &inv_mass_j) in inv_mass.iter().enumerate().take(d) {
         let inv_mass_f32 = inv_mass_j as f32;
         if !inv_mass_j.is_finite()
             || inv_mass_j <= 0.0
@@ -1730,13 +1744,6 @@ fn f32_device_quantization_safe(
             return false;
         }
         let drift_scale = eps * inv_mass_j.sqrt();
-        let max_q = q
-            .coord_slice(j)
-            .iter()
-            .fold(0.0_f64, |acc, &v| acc.max(v.abs()));
-        if !max_q.is_finite() {
-            return false;
-        }
         match spec {
             GpuSoaTargetSpec::AnisotropicGaussian { mean, inv_var } => {
                 let mean_j = mean[j];
@@ -1755,8 +1762,11 @@ fn f32_device_quantization_safe(
                 }
                 let sigma = (1.0 / inv_var_j).sqrt();
                 let tol = sqrt_eps * drift_scale.min(sigma);
-                let ref_scale = max_q.max(mean_j.abs());
-                if f32_ulp_at(ref_scale) > tol || (mean_j - f64::from(mean_f32)).abs() > tol {
+                let ref_scale = mean_j.abs() + 4.0 * sigma;
+                if !ref_scale.is_finite()
+                    || f32_ulp_at(ref_scale) > tol
+                    || (mean_j - f64::from(mean_f32)).abs() > tol
+                {
                     return false;
                 }
             }
@@ -1774,8 +1784,8 @@ fn f32_device_quantization_safe(
                 {
                     return false;
                 }
-                let ref_scale = max_q.max(a.abs()).max(a * a);
-                if f32_ulp_at(ref_scale) > sqrt_eps * drift_scale {
+                let ref_scale = a.abs().max(a * a) + 4.0;
+                if !ref_scale.is_finite() || f32_ulp_at(ref_scale) > sqrt_eps * drift_scale {
                     return false;
                 }
             }
@@ -1801,13 +1811,16 @@ fn try_run_persistent_chees_hmc_wgpu(
     config: &CheesHmcSoaConfig,
     pred_roundoff_err: f64,
 ) -> Option<Result<CheesHmcSoaResult, GpuError>> {
-    if !f32_device_quantization_safe(spec, q, inv_mass, config) {
+    if !f32_device_quantization_safe(spec, inv_mass, config) {
+        return None;
+    }
+    let d = q.dim();
+    let n = q.n_particles();
+    if d == 0 || n == 0 || d.div_ceil(2) >= MH_ACCEPT_COUNTER_LANE as usize {
         return None;
     }
     let (_adapter_name, device, queue) = get_or_init_vulkan_soa_device()?;
 
-    let d = q.dim();
-    let n = q.n_particles();
     let stride = q.stride();
     let phase_key = Philox4x32::derive_phase_key(config.seed, PhaseDomain::Production);
     let rho = config.momentum_persistence as f32;
@@ -1856,8 +1869,9 @@ fn try_run_persistent_chees_hmc_wgpu(
 
     let q_bytes = f32_slice_as_bytes(&q.to_f32_soa());
     let p_bytes = f32_slice_as_bytes(&momentum.to_f32_soa());
-    let zero_accepts = vec![0_u32; n];
-    let accept_bytes = u32_slice_as_bytes(&zero_accepts);
+    // Dual-section stats buffer: [0..n] = accept counts, [n..2*n] = divergence counts.
+    let zero_stats = vec![0_u32; 2 * n];
+    let accept_bytes = u32_slice_as_bytes(&zero_stats);
 
     let (pipeline, bind_group_layout) = crate::device::vulkan::compile_pipeline(
         device,
@@ -2050,7 +2064,8 @@ fn try_run_persistent_chees_hmc_wgpu(
         *dst = f64::from(src);
     }
 
-    let accept_counts: Vec<usize> = accept_out.iter().map(|&c| c as usize).collect();
+    let accept_counts: Vec<usize> = accept_out[..n].iter().map(|&c| c as usize).collect();
+    let n_divergent: usize = accept_out[n..2 * n].iter().map(|&c| c as usize).sum();
     let total_accepts: usize = accept_counts.iter().sum();
     let denom = (n * config.n_steps).max(1) as f64;
     let mut total_grad_evals = 0_usize;
@@ -2070,7 +2085,7 @@ fn try_run_persistent_chees_hmc_wgpu(
     Some(Ok(CheesHmcSoaResult {
         accept_rate: (total_accepts as f64) / denom,
         accept_counts,
-        n_divergent: 0,
+        n_divergent,
         used_f32_forces: true,
         executed_on_device: true,
         predicted_f32_roundoff_err: pred_roundoff_err,
@@ -2921,6 +2936,23 @@ fn halton_base2(mut index: u64) -> f64 {
     r
 }
 
+/// Reserved Philox counter lane (`0xFFFF_FFFF`) for Metropolis–Hastings accept/reject draws
+/// under the same `phase_key` as momentum refreshment (which uses lanes `0..dim.div_ceil(2)`).
+///
+/// Because `Philox-4x32-10` is a 128-bit bijection for any fixed key, keeping momentum lanes
+/// strictly below `MH_ACCEPT_COUNTER_LANE` gives a literal, collision-free guarantee matching
+/// [`PERSISTENT_CHEES_HMC_SOA_WGSL`] with zero key-hash truncation assumptions.
+pub const MH_ACCEPT_COUNTER_LANE: u32 = u32::MAX;
+
+/// Draw an exact 52-bit open uniform `f64` in `[2^-53, 1.0 - 2^-53]` from the reserved
+/// [`MH_ACCEPT_COUNTER_LANE`] under the fixed `phase_key` via [`Substream::from_phase_key_at_lane`].
+#[inline]
+fn draw_mh_accept_uniform_f64(phase_key: [u32; 2], pid: u32, step_id: u64) -> f64 {
+    let mut rng =
+        Substream::from_phase_key_at_lane(phase_key, pid, step_id, MH_ACCEPT_COUNTER_LANE);
+    rng.uniform_f64()
+}
+
 /// Draw a standard normal pair `(z0, z1)` via Box–Muller from a [`Substream`].
 #[inline]
 fn next_normal_pair(rng: &mut Substream) -> (f64, f64) {
@@ -2998,6 +3030,11 @@ pub fn select_force_precision_from_pilot<T: SoaTarget>(
             "n_leapfrog must be >= 1".to_owned(),
         ));
     }
+    if d.div_ceil(2) >= MH_ACCEPT_COUNTER_LANE as usize {
+        return Err(GpuError::InvalidLaunchShape(
+            "dimension exceeds disjoint Philox counter-lane budget".to_owned(),
+        ));
+    }
     let inv_mass = validate_inv_mass_diag(&config.inv_mass_diag, d)?;
     if n == 0 || d == 0 {
         return Ok(ForcePrecisionMode::Fp64);
@@ -3014,7 +3051,7 @@ pub fn select_force_precision_from_pilot<T: SoaTarget>(
     let gpu_spec = target.gpu_target_spec();
     let quant_safe = gpu_spec
         .as_ref()
-        .is_none_or(|s| f32_device_quantization_safe(s, pilot_q, &inv_mass, config));
+        .is_none_or(|s| f32_device_quantization_safe(s, &inv_mass, config));
     let forces_fit_f32 = (0..d).all(|c| {
         grad_cur.coord_slice(c).iter().all(|&g| {
             if g.is_finite() {
@@ -3160,7 +3197,6 @@ fn run_chees_hmc_fp64_chunk_serial<T: SoaTarget>(
     sqrt_mass: &[f64],
     config: &CheesHmcSoaConfig,
     phase_key: [u32; 2],
-    mh_phase_key: [u32; 2],
     record_steps: bool,
 ) -> (
     SoaParticleBuffer,
@@ -3291,11 +3327,11 @@ fn run_chees_hmc_fp64_chunk_serial<T: SoaTarget>(
             }
         }
 
-        // 3. Exact f64 Metropolis–Hastings accept/reject using isolated `PhaseDomain::MetropolisAccept`.
+        // 3. Exact f64 Metropolis–Hastings accept/reject using reserved disjoint counter lane
+        //    `MH_ACCEPT_COUNTER_LANE` under `phase_key` (literal bijection separation).
         let mut step_acc = 0_usize;
         for p in 0..chunk_n {
-            let mut rng = Substream::from_phase_key(mh_phase_key, (p_start + p) as u32, step_id);
-            let u = rng.uniform_f64();
+            let u = draw_mh_accept_uniform_f64(phase_key, (p_start + p) as u32, step_id);
             let log_alpha = (-lp_cur[p] + kin_cur[p]) - (-lp_prop[p] + kin_prop[p]);
             let is_div = !log_alpha.is_finite()
                 || !lp_prop[p].is_finite()
@@ -3396,6 +3432,11 @@ fn run_persistent_chees_hmc_soa_with_snapshots<T: SoaTarget>(
             "n_leapfrog must be >= 1".to_owned(),
         ));
     }
+    if d.div_ceil(2) >= MH_ACCEPT_COUNTER_LANE as usize {
+        return Err(GpuError::InvalidLaunchShape(
+            "dimension exceeds disjoint Philox counter-lane budget".to_owned(),
+        ));
+    }
 
     let inv_mass = validate_inv_mass_diag(&config.inv_mass_diag, d)?;
     let sqrt_mass: Vec<f64> = inv_mass.iter().map(|&im| (1.0 / im).sqrt()).collect();
@@ -3421,7 +3462,7 @@ fn run_persistent_chees_hmc_soa_with_snapshots<T: SoaTarget>(
             ForcePrecisionMode::MixedFp32ForcesDoubleFloatMh
         )
         && let Some(spec) = target.gpu_target_spec()
-        && f32_device_quantization_safe(&spec, q, &inv_mass, config)
+        && f32_device_quantization_safe(&spec, &inv_mass, config)
         && let Some(device_res) = try_run_persistent_chees_hmc_wgpu(
             &spec,
             q,
@@ -3435,7 +3476,6 @@ fn run_persistent_chees_hmc_soa_with_snapshots<T: SoaTarget>(
     }
 
     let phase_key = Philox4x32::derive_phase_key(config.seed, PhaseDomain::Production);
-    let mh_phase_key = Philox4x32::derive_phase_key(config.seed, PhaseDomain::MetropolisAccept);
 
     // Fast path for pure-`f64` persistent ChEES-HMC: partition `n` particles into L1/L2-sized
     // chunks and execute ALL `config.n_steps` inside ONE single Rayon fork-join (zero per-step
@@ -3477,7 +3517,6 @@ fn run_persistent_chees_hmc_soa_with_snapshots<T: SoaTarget>(
                     &sqrt_mass,
                     config,
                     phase_key,
-                    mh_phase_key,
                     record_steps,
                 )
             })
@@ -3756,12 +3795,11 @@ fn run_persistent_chees_hmc_soa_with_snapshots<T: SoaTarget>(
 
         compute_kinetic_chees_soa(&p_prop, &inv_mass, &mut kin_prop);
 
-        // 3. Exact Metropolis–Hastings accept/reject in native `f64` using isolated
-        //    `PhaseDomain::MetropolisAccept`.
+        // 3. Exact Metropolis–Hastings accept/reject in native `f64` using reserved disjoint
+        //    counter lane `MH_ACCEPT_COUNTER_LANE` under `phase_key`.
         let mut step_accepts = 0_usize;
         for p in 0..n {
-            let mut rng = Substream::from_phase_key(mh_phase_key, p as u32, step_id);
-            let u = rng.uniform_f64();
+            let u = draw_mh_accept_uniform_f64(phase_key, p as u32, step_id);
             let log_alpha = (-lp_cur[p] + kin_cur[p]) - (-lp_prop[p] + kin_prop[p]);
             let is_div = !log_alpha.is_finite()
                 || !lp_prop[p].is_finite()

@@ -39,8 +39,6 @@ pub enum PhaseDomain {
     /// Conditional reconstruction of analytically eliminated variables, per retained draw
     /// (strictly separate from the `Production` stream that proposed the draw).
     Reconstruction = 7,
-    /// Metropolis–Hastings accept/reject uniforms (strictly disjoint from momentum draws).
-    MetropolisAccept = 8,
 }
 
 impl PhaseDomain {
@@ -109,6 +107,12 @@ impl Philox4x32 {
     }
 
     /// Derive a 64-bit substream key from `(root_seed, phase)` via a keyed Philox mix.
+    ///
+    /// Note: this hashes `(root_seed, phase)` to a 64-bit key (practical separation across
+    /// top-level phases). For a **literal, provably collision-free** separation within a single
+    /// phase (e.g., momentum refresh vs. Metropolis–Hastings acceptance), fix one `phase_key` and
+    /// reserve disjoint `subdraw_lane` counter ranges via [`Substream::from_phase_key_at_lane`],
+    /// relying directly on `Philox-4x32-10` being a 128-bit bijection for any fixed key.
     #[inline]
     #[must_use]
     pub const fn derive_phase_key(root_seed: u64, phase: PhaseDomain) -> [u32; 2] {
@@ -150,11 +154,29 @@ impl Substream {
     #[inline]
     #[must_use]
     pub const fn from_phase_key(key: [u32; 2], chain_id: u32, step_idx: u64) -> Self {
+        Self::from_phase_key_at_lane(key, chain_id, step_idx, 0)
+    }
+
+    /// Construct a new substream from a pre-derived phase key starting at an explicit
+    /// `subdraw_lane`.
+    ///
+    /// Because `Philox-4x32-10` is a 128-bit bijection on `[subdraw_lane, step_lo, step_hi, chain_id]`
+    /// for any fixed `key`, reserving disjoint `subdraw_lane` ranges under the same `key`
+    /// (for example, `0..d.div_ceil(2)` for momentum draws and `u32::MAX` for Metropolis–Hastings
+    /// acceptance) gives a literal, zero-truncation collision-free guarantee.
+    #[inline]
+    #[must_use]
+    pub const fn from_phase_key_at_lane(
+        key: [u32; 2],
+        chain_id: u32,
+        step_idx: u64,
+        subdraw_lane: u32,
+    ) -> Self {
         Self {
             key,
             chain_id,
             step_idx,
-            subdraw_lane: 0,
+            subdraw_lane,
             buffer: [0; 4],
             buf_idx: 4,
             spare_normal: None,
@@ -871,5 +893,46 @@ mod tests {
             assert!((v - s2.normal_f64()).abs() < 5e-15);
         }
         assert_eq!(s1.next_u32(), s2.next_u32());
+    }
+
+    #[test]
+    #[allow(clippy::cast_possible_truncation)]
+    fn disjoint_counter_lane_matches_philox_block_without_key_truncation() {
+        let key = Philox4x32::derive_phase_key(185, PhaseDomain::Production);
+        let chain_id = 7_u32;
+        let step_idx = 0x0000_0002_0000_0005_u64;
+        let reserved_lane = u32::MAX;
+
+        let mut s_reserved =
+            Substream::from_phase_key_at_lane(key, chain_id, step_idx, reserved_lane);
+        let expected = Philox4x32::block(
+            [
+                reserved_lane,
+                step_idx as u32,
+                (step_idx >> 32) as u32,
+                chain_id,
+            ],
+            key,
+        );
+        let got = [
+            s_reserved.next_u32(),
+            s_reserved.next_u32(),
+            s_reserved.next_u32(),
+            s_reserved.next_u32(),
+        ];
+        assert_eq!(got, expected);
+
+        // Under the same fixed key, lanes 0..16 evaluate distinct inputs to the 128-bit
+        // Philox-4x32-10 bijection and therefore cannot collide with `reserved_lane = u32::MAX`.
+        let mut s_low = Substream::from_phase_key(key, chain_id, step_idx);
+        for _ in 0..16 {
+            let block = [
+                s_low.next_u32(),
+                s_low.next_u32(),
+                s_low.next_u32(),
+                s_low.next_u32(),
+            ];
+            assert_ne!(block, got);
+        }
     }
 }
