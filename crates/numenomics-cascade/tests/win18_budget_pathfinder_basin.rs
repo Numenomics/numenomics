@@ -5,7 +5,9 @@
 
 #![allow(clippy::cast_precision_loss)]
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant};
 
 use numenomics_cascade::cascade::plan::{BudgetedTarget, ChainBudgetGuard, EvalBudget, Stopwatch};
@@ -431,6 +433,357 @@ fn adaptive_deadline_stops_cleanly_on_slow_and_fast_targets() {
         "fast target overshot 10 ms deadline: {:?}",
         t0.elapsed()
     );
+}
+
+/// P1 #1 regression: unsupported `log_density_hvp` refunds must NEVER bypass deadline polling
+/// on capped `BudgetedTarget`, capped `ChainBudgetGuard`, or uncapped `ChainBudgetGuard`
+/// (both when the deadline is already expired and when it expires after fast-stride warmup).
+#[test]
+fn expired_deadline_stops_repeated_unsupported_hvp_on_capped_and_uncapped_guards() {
+    let target = FnTarget::new(
+        2,
+        |x: &[f64]| -0.5 * (x[0] * x[0] + x[1] * x[1]),
+        |x: &[f64], g: &mut [f64]| {
+            g[0] = -x[0];
+            g[1] = -x[1];
+            -0.5 * (x[0] * x[0] + x[1] * x[1])
+        },
+    );
+    let x = [0.25, -0.5];
+    let v = [1.0, 0.0];
+
+    for warm_up_stride in [false, true] {
+        // (a) Capped `BudgetedTarget`
+        let sw = Stopwatch::start();
+        let dl = sw.deadline(Some(0.004));
+        let budget = EvalBudget::new(10_000);
+        let guard = BudgetedTarget::new(&target, &budget, 10_000, u64::MAX, dl);
+        if warm_up_stride {
+            for _ in 0..40 {
+                let _ = guard.log_density(&x);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+        let mut hv = [0.0; 2];
+        let mut refused = false;
+        for _ in 0..64 {
+            if let Some(lp) = guard.log_density_hvp(&x, &v, &mut hv) {
+                assert_eq!(lp, f64::NEG_INFINITY);
+                refused = true;
+                break;
+            }
+        }
+        assert!(
+            refused && guard.exhausted(),
+            "capped BudgetedTarget bypassed expired deadline on unsupported HVP (warm={warm_up_stride})"
+        );
+
+        // (b) Capped `ChainBudgetGuard`
+        let sw2 = Stopwatch::start();
+        let dl2 = sw2.deadline(Some(0.004));
+        let budget2 = EvalBudget::new(10_000);
+        let cguard = ChainBudgetGuard::new(&target, &budget2, 10_000, u64::MAX, dl2);
+        if warm_up_stride {
+            for _ in 0..40 {
+                let _ = cguard.log_density(&x);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+        let mut refused2 = false;
+        for _ in 0..64 {
+            if let Some(lp) = cguard.log_density_hvp(&x, &v, &mut hv) {
+                assert_eq!(lp, f64::NEG_INFINITY);
+                refused2 = true;
+                break;
+            }
+        }
+        assert!(
+            refused2 && cguard.exhausted(),
+            "capped ChainBudgetGuard bypassed expired deadline on unsupported HVP (warm={warm_up_stride})"
+        );
+
+        // (c) Uncapped `ChainBudgetGuard`
+        let sw3 = Stopwatch::start();
+        let dl3 = sw3.deadline(Some(0.004));
+        let budget3 = EvalBudget::new(u64::MAX);
+        let uguard = ChainBudgetGuard::new(&target, &budget3, u64::MAX, u64::MAX, dl3);
+        if warm_up_stride {
+            for _ in 0..40 {
+                let _ = uguard.log_density(&x);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+        let mut refused3 = false;
+        for _ in 0..64 {
+            if let Some(lp) = uguard.log_density_hvp(&x, &v, &mut hv) {
+                assert_eq!(lp, f64::NEG_INFINITY);
+                refused3 = true;
+                break;
+            }
+        }
+        assert!(
+            refused3 && uguard.exhausted(),
+            "uncapped ChainBudgetGuard bypassed expired deadline on unsupported HVP (warm={warm_up_stride})"
+        );
+    }
+}
+
+/// P1 #2 & P2 #9 regression: true contention on a SINGLE shared `Arc<BudgetedTarget>` with
+/// finite `local_cap = 100`, shared `cap = 1600`, and 4 barrier-synchronized threads MUST
+/// complete all 100 evaluations without premature exhaustion and report exact `used()`.
+#[test]
+fn shared_arc_budgeted_target_finite_local_cap_no_premature_exhaustion() {
+    for _trial in 0..16 {
+        let actual_calls = AtomicU64::new(0);
+        let target = FnTarget::new(
+            2,
+            |x: &[f64]| {
+                actual_calls.fetch_add(1, Ordering::Relaxed);
+                -0.5 * (x[0] * x[0] + x[1] * x[1])
+            },
+            |x: &[f64], g: &mut [f64]| {
+                actual_calls.fetch_add(1, Ordering::Relaxed);
+                g[0] = -x[0];
+                g[1] = -x[1];
+                -0.5 * (x[0] * x[0] + x[1] * x[1])
+            },
+        );
+        let budget = EvalBudget::new(1_600);
+        let guard = Arc::new(BudgetedTarget::new(&target, &budget, 1_600, 100, None));
+        let barrier = Arc::new(Barrier::new(4));
+        let accepted = AtomicU64::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                let g = Arc::clone(&guard);
+                let b = Arc::clone(&barrier);
+                let acc = &accepted;
+                s.spawn(move || {
+                    b.wait();
+                    for _ in 0..120 {
+                        let lp = g.log_density(&[0.1, -0.2]);
+                        assert!(g.used() <= 100, "used() exceeded local_cap: {}", g.used());
+                        if lp.is_finite() {
+                            acc.fetch_add(1, Ordering::Relaxed);
+                        } else {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        assert_eq!(
+            accepted.load(Ordering::Relaxed),
+            100,
+            "premature exhaustion on shared Arc<BudgetedTarget>"
+        );
+        assert_eq!(actual_calls.load(Ordering::Relaxed), 100);
+        assert_eq!(guard.used(), 100);
+        assert!(guard.exhausted());
+        drop(guard);
+        assert_eq!(budget.used(), 100);
+    }
+}
+
+/// P1 #3 regression: barrier-controlled parallel chains with `local_cap = per_chain_evals`
+/// cannot starve a sibling chain even when one chain holds its guard alive past completion.
+#[test]
+fn parallel_chain_guards_with_per_chain_local_cap_cannot_starve_sibling() {
+    let target = FnTarget::new(
+        2,
+        |x: &[f64]| -0.5 * (x[0] * x[0] + x[1] * x[1]),
+        |x: &[f64], g: &mut [f64]| {
+            g[0] = -x[0];
+            g[1] = -x[1];
+            -0.5 * (x[0] * x[0] + x[1] * x[1])
+        },
+    );
+    let cap = 1_000_u64;
+    let per_chain = cap / 2;
+    let budget = EvalBudget::new(cap);
+    let first_done = Barrier::new(2);
+    let second_done = Barrier::new(2);
+    let (target_ref, budget_ref, first_barrier, second_barrier) =
+        (&target, &budget, &first_done, &second_done);
+    std::thread::scope(|s| {
+        s.spawn(move || {
+            let guard = BudgetedTarget::new(target_ref, budget_ref, cap, per_chain, None);
+            for _ in 0..per_chain {
+                assert!(guard.log_density(&[0.0, 0.0]).is_finite());
+            }
+            // Hold `guard` alive while Chain B runs its full `per_chain` allocation.
+            first_barrier.wait();
+            second_barrier.wait();
+            assert_eq!(guard.used(), per_chain);
+        });
+        s.spawn(move || {
+            first_barrier.wait();
+            let guard = BudgetedTarget::new(target_ref, budget_ref, cap, per_chain, None);
+            let mut ok = 0_u64;
+            for _ in 0..per_chain {
+                if guard.log_density(&[0.0, 0.0]).is_finite() {
+                    ok += 1;
+                }
+            }
+            second_barrier.wait();
+            assert_eq!(ok, per_chain, "sibling chain starved by live guard lease");
+            assert!(!guard.exhausted());
+        });
+    });
+    assert_eq!(budget.used(), cap);
+}
+
+/// P2 #9 regression: mixed supported HVP (charges 2 evals) and unsupported HVP (refunds 2
+/// evals) across capped and uncapped `BudgetedTarget` and `ChainBudgetGuard`, including
+/// tight-remainder refusal when only 1 eval remains.
+#[test]
+fn mixed_supported_and_unsupported_hvp_metering_for_both_guards() {
+    struct HvpQuadratic {
+        hvp_calls: AtomicU64,
+        val_calls: AtomicU64,
+    }
+    impl Target for HvpQuadratic {
+        fn dim(&self) -> usize {
+            2
+        }
+        fn log_density(&self, x: &[f64]) -> f64 {
+            self.val_calls.fetch_add(1, Ordering::Relaxed);
+            -0.5 * (x[0] * x[0] + x[1] * x[1])
+        }
+        fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
+            self.val_calls.fetch_add(1, Ordering::Relaxed);
+            grad[0] = -x[0];
+            grad[1] = -x[1];
+            -0.5 * (x[0] * x[0] + x[1] * x[1])
+        }
+        fn log_density_hvp(&self, x: &[f64], v: &[f64], hvp_out: &mut [f64]) -> Option<f64> {
+            self.hvp_calls.fetch_add(1, Ordering::Relaxed);
+            hvp_out[0] = -v[0];
+            hvp_out[1] = -v[1];
+            Some(-0.5 * (x[0] * x[0] + x[1] * x[1]))
+        }
+    }
+
+    let unsupported = FnTarget::new(
+        2,
+        |x: &[f64]| -0.5 * (x[0] * x[0] + x[1] * x[1]),
+        |x: &[f64], g: &mut [f64]| {
+            g[0] = -x[0];
+            g[1] = -x[1];
+            -0.5 * (x[0] * x[0] + x[1] * x[1])
+        },
+    );
+    let x = [0.5, -0.5];
+    let v = [1.0, 2.0];
+    let mut hv = [0.0; 2];
+
+    for &cap in &[5_u64, u64::MAX] {
+        // 1. Supported HVP on `BudgetedTarget`
+        let quad = HvpQuadratic {
+            hvp_calls: AtomicU64::new(0),
+            val_calls: AtomicU64::new(0),
+        };
+        let budget = EvalBudget::new(cap);
+        {
+            let g = BudgetedTarget::new(&quad, &budget, cap, 5, None);
+            assert!(g.log_density(&x).is_finite()); // 1
+            assert!(g.log_density_hvp(&x, &v, &mut hv).unwrap().is_finite()); // +2 = 3
+            assert_eq!(hv, [-1.0, -2.0]);
+            assert!(g.log_density_hvp(&x, &v, &mut hv).unwrap().is_finite()); // +2 = 5
+            assert_eq!(g.used(), 5);
+            // Next HVP exceeds local_cap=5 -> refused with Some(-inf)
+            assert_eq!(g.log_density_hvp(&x, &v, &mut hv), Some(f64::NEG_INFINITY));
+            assert!(g.exhausted());
+            assert_eq!(g.used(), 5);
+        }
+        assert_eq!(quad.val_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(quad.hvp_calls.load(Ordering::Relaxed), 2);
+        assert_eq!(budget.used(), 5);
+
+        // 2. Supported HVP on `ChainBudgetGuard` (also check remainder 1 < 2 refuses HVP)
+        let quad2 = HvpQuadratic {
+            hvp_calls: AtomicU64::new(0),
+            val_calls: AtomicU64::new(0),
+        };
+        let budget2 = EvalBudget::new(cap);
+        {
+            let g = ChainBudgetGuard::new(&quad2, &budget2, cap, 4, None);
+            assert!(g.log_density(&x).is_finite()); // 1
+            assert!(g.log_density_hvp(&x, &v, &mut hv).unwrap().is_finite()); // +2 = 3
+            assert_eq!(g.used(), 3);
+            // Only 1 eval left (< 2 needed for HVP) -> must refuse cleanly
+            assert_eq!(g.log_density_hvp(&x, &v, &mut hv), Some(f64::NEG_INFINITY));
+            assert!(g.exhausted());
+            assert_eq!(g.used(), 3);
+        }
+        assert_eq!(quad2.val_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(quad2.hvp_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(budget2.used(), 3);
+
+        // 3. Unsupported HVP interleaved with `log_density` refunds cleanly for both guards
+        let budget3 = EvalBudget::new(cap);
+        {
+            let g = BudgetedTarget::new(&unsupported, &budget3, cap, 5, None);
+            assert!(g.log_density(&x).is_finite());
+            assert!(g.log_density_hvp(&x, &v, &mut hv).is_none());
+            assert!(g.log_density(&x).is_finite());
+            assert_eq!(g.used(), 2);
+        }
+        assert_eq!(budget3.used(), 2);
+
+        let budget4 = EvalBudget::new(cap);
+        {
+            let g = ChainBudgetGuard::new(&unsupported, &budget4, cap, 5, None);
+            assert!(g.log_density(&x).is_finite());
+            assert!(g.log_density_hvp(&x, &v, &mut hv).is_none());
+            assert!(g.log_density(&x).is_finite());
+            assert_eq!(g.used(), 2);
+        }
+        assert_eq!(budget4.used(), 2);
+    }
+}
+
+/// P2 #9 regression: panicking mid-lease inside `inner` unwinds and runs `Drop::drop` on
+/// both `BudgetedTarget` and `ChainBudgetGuard`, refunding every unspent leased evaluation.
+#[test]
+fn catch_unwind_refunds_unspent_partial_lease_for_both_guards() {
+    for use_chain_guard in [false, true] {
+        let calls = AtomicU64::new(0);
+        let panicking = FnTarget::new(
+            2,
+            |x: &[f64]| {
+                let c = calls.fetch_add(1, Ordering::Relaxed) + 1;
+                assert!(c != 4, "deliberate panic on eval 4");
+                -0.5 * (x[0] * x[0] + x[1] * x[1])
+            },
+            |x: &[f64], g: &mut [f64]| {
+                g[0] = -x[0];
+                g[1] = -x[1];
+                -0.5 * (x[0] * x[0] + x[1] * x[1])
+            },
+        );
+        let budget = EvalBudget::new(10_000);
+        let res = catch_unwind(AssertUnwindSafe(|| {
+            if use_chain_guard {
+                let guard = ChainBudgetGuard::new(&panicking, &budget, 10_000, u64::MAX, None);
+                for _ in 0..10 {
+                    let _ = guard.log_density(&[0.1, 0.2]);
+                }
+            } else {
+                let guard = BudgetedTarget::new(&panicking, &budget, 10_000, u64::MAX, None);
+                for _ in 0..10 {
+                    let _ = guard.log_density(&[0.1, 0.2]);
+                }
+            }
+        }));
+        assert!(res.is_err(), "expected deliberate panic on eval 4");
+        assert_eq!(calls.load(Ordering::Relaxed), 4);
+        assert_eq!(
+            budget.used(),
+            4,
+            "Drop after unwind leaked unspent lease (chain_guard={use_chain_guard}): budget.used()={}",
+            budget.used()
+        );
+    }
 }
 
 // ==========================================================================================

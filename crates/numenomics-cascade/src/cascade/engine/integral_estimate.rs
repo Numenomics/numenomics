@@ -1383,7 +1383,7 @@ fn fit_bridge_proposal_from_slices(
 /// `NaN`, `+inf` target log-density, any non-finite proposal log-density, or overflowing
 /// `lp - lq` fails cleanly rather than silently biasing the integral estimate.
 #[inline]
-fn checked_bridge_log_ratio(lp: f64, lq: f64) -> Result<f64, VNextError> {
+pub(super) fn checked_bridge_log_ratio(lp: f64, lq: f64) -> Result<f64, VNextError> {
     if !lq.is_finite() {
         return Err(VNextError::Numerical(format!(
             "non-finite bridge proposal log-density (lq={lq})"
