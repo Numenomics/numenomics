@@ -216,6 +216,17 @@ pub trait Real:
     fn log_sigmoid(&self) -> Self {
         -(-self.clone()).softplus()
     }
+    /// Branchless positive-finite domain witness: `0.0` when `x > 0` and finite, `NaN` otherwise.
+    #[must_use]
+    fn assert_pos_finite(&self) -> Self {
+        let lo = self.lower();
+        let hi = self.upper();
+        if lo > 0.0 && hi.is_finite() {
+            Self::cst(0.0)
+        } else {
+            Self::cst(f64::NAN)
+        }
+    }
     /// Widen an enclosure by `+-eps` (identity for point scalars).
     #[must_use]
     fn widen_abs(&self, eps: f64) -> Self {

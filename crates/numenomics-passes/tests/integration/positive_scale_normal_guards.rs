@@ -560,3 +560,306 @@ model unguarded_sd_lpdf() {
         Outcome::Finite(_)
     ));
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn astra_review_regressions_all_six_counterexamples() {
+    let reg = ModuleRegistry::new();
+
+    // 1a (P0): `s = select(z > 0.0, y, -1.0)` (inherits `y`'s `positive` support in syntax)
+    // in `normal_lpdf(0, 0, s) - normal_lpdf(0, 1, s)` MUST reject at `y = 1, z = -1`.
+    {
+        let src = r"
+model select_neg_scale() {
+    y: positive ~ flat()
+    z ~ flat()
+    s = select(z > 0.0, y, -1.0)
+    potential(y, z) += normal_lpdf(0.0, 0.0, s) - normal_lpdf(0.0, 1.0, s)
+}
+";
+        let model = compile_source(src, &reg, Some("select_neg_scale")).expect("compile");
+        let plan = compile_plan(&model, CompileOptions::default()).expect("plan");
+        let post = ReducedPosterior::bind(plan, &BoundData::new()).expect("bind");
+        let mut ev = post.evaluator();
+        let mut scratch = ReducedScratch::default();
+        // `y = exp(0.0) = 1.0`, `z = -1.0` -> `s = -1.0` -> MUST reject!
+        let q = [0.0, -1.0];
+        let mut g = [1.0, 1.0];
+        assert!(
+            matches!(post.eval_value(&q, &mut scratch), Outcome::OutsideSupport),
+            "select(z>0, y, -1.0) value must be OutsideSupport"
+        );
+        assert!(
+            matches!(ev.value_grad(&q, &mut g), Outcome::OutsideSupport),
+            "select(z>0, y, -1.0) value_grad must be OutsideSupport"
+        );
+        assert_eq!(g, [0.0, 0.0]);
+        assert!(matches!(
+            ref_unconstrained_lp(&model, &post, &DataEnv::new(), &q),
+            Outcome::OutsideSupport
+        ));
+    }
+
+    // 1b (P0): `s: positive = z` (deterministic support annotation must NOT override failed init proof).
+    {
+        let src = r"
+model det_pos_annot() {
+    z ~ flat()
+    s: positive = z
+    potential(z) += normal_lpdf(0.0, 0.0, s) - normal_lpdf(0.0, 1.0, s)
+}
+";
+        let model = compile_source(src, &reg, Some("det_pos_annot")).expect("compile");
+        let plan = compile_plan(&model, CompileOptions::default()).expect("plan");
+        let post = ReducedPosterior::bind(plan, &BoundData::new()).expect("bind");
+        let mut ev = post.evaluator();
+        let mut scratch = ReducedScratch::default();
+        for bad_z in [-1.0_f64, 0.0_f64] {
+            let q = [bad_z];
+            let mut g = [1.0];
+            assert!(matches!(
+                post.eval_value(&q, &mut scratch),
+                Outcome::OutsideSupport
+            ));
+            assert!(matches!(ev.value_grad(&q, &mut g), Outcome::OutsideSupport));
+            assert_eq!(g, [0.0]);
+            assert!(matches!(
+                ref_unconstrained_lp(&model, &post, &DataEnv::new(), &q),
+                Outcome::OutsideSupport
+            ));
+        }
+    }
+
+    // 1c (P0): Negative supplied `positive` data multiplied by `exp(z)` MUST NOT trust unchecked data Support.
+    {
+        let src = r"
+model neg_pos_data(s_data: positive) {
+    z ~ flat()
+    s = s_data * exp(z)
+    potential(z) += normal_lpdf(0.0, 0.0, s) - normal_lpdf(0.0, 1.0, s)
+}
+";
+        let model = compile_source(src, &reg, Some("neg_pos_data")).expect("compile");
+        let plan = compile_plan(&model, CompileOptions::default()).expect("plan");
+        let bound = BoundData::new().with_reals("s_data", vec![-2.0]);
+        let data = DataEnv::new().with_real("s_data", -2.0);
+        let post = ReducedPosterior::bind(plan, &bound).expect("bind");
+        let mut ev = post.evaluator();
+        let mut scratch = ReducedScratch::default();
+        let q = [0.0];
+        let mut g = [1.0];
+        assert!(matches!(
+            post.eval_value(&q, &mut scratch),
+            Outcome::OutsideSupport
+        ));
+        assert!(matches!(ev.value_grad(&q, &mut g), Outcome::OutsideSupport));
+        assert_eq!(g, [0.0]);
+        assert!(matches!(
+            ref_unconstrained_lp(&model, &post, &data, &q),
+            Outcome::OutsideSupport
+        ));
+    }
+
+    // 2a (P1): Negative objective coefficients (`0.0 - normal_lpdf(...)`) and cancellation
+    // (`normal_lpdf(y, 0, exp(z)) - normal_lpdf(y, 1, exp(z))`) MUST NOT defeat `AssertPosFinite`.
+    for (name, src) in [
+        (
+            "neg_normal_lpdf",
+            r"
+model neg_normal_lpdf(y: real) {
+    z ~ flat()
+    potential(z) += 0.0 - normal_lpdf(y, 0.0, exp(z))
+}
+",
+        ),
+        (
+            "diff_normal_lpdf",
+            r"
+model diff_normal_lpdf(y: real) {
+    z ~ flat()
+    potential(z) += normal_lpdf(y, 0.0, exp(z)) - normal_lpdf(y, 1.0, exp(z))
+}
+",
+        ),
+    ] {
+        let model = compile_source(src, &reg, Some(name)).expect("compile");
+        let plan = compile_plan(&model, CompileOptions::default()).expect("plan");
+        let bound = BoundData::new().with_reals("y", vec![1.0]);
+        let data = DataEnv::new().with_real("y", 1.0);
+        let post = ReducedPosterior::bind(plan, &bound).expect("bind");
+        let mut ev = post.evaluator();
+        let mut scratch = ReducedScratch::default();
+
+        // Finite point matches RefInterpreter + FD.
+        let q_ok = [0.3];
+        let mut g_ok = [0.0];
+        let Outcome::Finite(c_lp) = ev.value_grad(&q_ok, &mut g_ok) else {
+            panic!("{name} finite eval failed");
+        };
+        let Outcome::Finite(r_lp) = ref_unconstrained_lp(&model, &post, &data, &q_ok) else {
+            panic!("{name} ref eval failed");
+        };
+        assert!((c_lp - r_lp).abs() < 1e-12);
+        let fd = fd_grad(&post, &q_ok, 1e-6);
+        assert!((g_ok[0] - fd[0]).abs() < 1e-5 * (1.0 + fd[0].abs()));
+
+        // Overflow (`z = 1000`) and underflow (`z = -1000`) MUST both reject!
+        for extreme_z in [1000.0_f64, -1000.0_f64] {
+            let q = [extreme_z];
+            let mut g = [1.0];
+            assert!(
+                matches!(post.eval_value(&q, &mut scratch), Outcome::OutsideSupport),
+                "{name} value at z={extreme_z} must reject"
+            );
+            assert!(
+                matches!(ev.value_grad(&q, &mut g), Outcome::OutsideSupport),
+                "{name} value_grad at z={extreme_z} must reject"
+            );
+            assert_eq!(g, [0.0]);
+            assert!(!matches!(
+                ref_unconstrained_lp(&model, &post, &data, &q),
+                Outcome::Finite(_)
+            ));
+        }
+    }
+
+    // 2b (P1): Single-obs fast Normal `observe y ~ normal(0, exp(z))` at `z = ±1000` MUST reject.
+    {
+        let src = r"
+model single_obs_fast_normal(y: real) {
+    z ~ flat()
+    observe y ~ normal(0.0, exp(z))
+}
+";
+        let model = compile_source(src, &reg, Some("single_obs_fast_normal")).expect("compile");
+        let plan = compile_plan(&model, CompileOptions::default()).expect("plan");
+        let bound = BoundData::new().with_reals("y", vec![1.0]);
+        let data = DataEnv::new().with_real("y", 1.0);
+        let post = ReducedPosterior::bind(plan, &bound).expect("bind");
+        let mut ev = post.evaluator();
+        let mut scratch = ReducedScratch::default();
+        for extreme_z in [1000.0_f64, -1000.0_f64] {
+            let q = [extreme_z];
+            let mut g = [1.0];
+            assert!(
+                matches!(post.eval_value(&q, &mut scratch), Outcome::OutsideSupport),
+                "single-obs observe normal at z={extreme_z} value must reject"
+            );
+            assert!(
+                matches!(ev.value_grad(&q, &mut g), Outcome::OutsideSupport),
+                "single-obs observe normal at z={extreme_z} value_grad must reject"
+            );
+            assert_eq!(g, [0.0]);
+            assert!(!matches!(
+                ref_unconstrained_lp(&model, &post, &data, &q),
+                Outcome::Finite(_)
+            ));
+        }
+    }
+
+    // 3 (P1): Shared tiny scale `N=2, y=[0,0], z=-460` (`sigma^2` underflows to `0.0`)
+    // MUST stay finite (`918.1621229335907`, `grad = [-2.0]`), matching `RefInterpreter`.
+    {
+        let src = r"
+model shared_tiny_sigma[N](y: real[N]) {
+    z ~ flat()
+    plate i in N {
+        observe y[i] ~ normal(0.0, exp(z))
+    }
+}
+";
+        let model = compile_source(src, &reg, Some("shared_tiny_sigma")).expect("compile");
+        let plan = compile_plan(&model, CompileOptions::default()).expect("plan");
+        let bound = BoundData::new()
+            .with_dim("N", 2)
+            .with_reals("y", vec![0.0, 0.0]);
+        let data = DataEnv::new()
+            .with_dim("N", 2)
+            .with_reals("y", vec![0.0, 0.0]);
+        let post = ReducedPosterior::bind(plan, &bound).expect("bind");
+        let mut ev = post.evaluator();
+        let mut scratch = ReducedScratch::default();
+        let q = [-460.0];
+        let mut g = [0.0];
+        let Outcome::Finite(val_only) = post.eval_value(&q, &mut scratch) else {
+            panic!("shared tiny sigma value must be finite at z=-460");
+        };
+        let Outcome::Finite(vg_lp) = ev.value_grad(&q, &mut g) else {
+            panic!("shared tiny sigma value_grad must be finite at z=-460");
+        };
+        let Outcome::Finite(ref_lp) = ref_unconstrained_lp(&model, &post, &data, &q) else {
+            panic!("shared tiny sigma ref must be finite at z=-460");
+        };
+        assert!((val_only - vg_lp).abs() < 1e-12);
+        assert!(
+            (vg_lp - ref_lp).abs() < 1e-10,
+            "compiled={vg_lp} ref={ref_lp}"
+        );
+        assert!((g[0] - (-2.0)).abs() < 1e-12, "grad={}", g[0]);
+
+        // Also verify shared overflow `z = 1000` rejects cleanly.
+        let mut g_over = [1.0];
+        assert!(matches!(
+            post.eval_value(&[1000.0], &mut scratch),
+            Outcome::OutsideSupport
+        ));
+        assert!(matches!(
+            ev.value_grad(&[1000.0], &mut g_over),
+            Outcome::OutsideSupport
+        ));
+        assert_eq!(g_over, [0.0]);
+    }
+
+    // 4 (P1): Dynamic positive `select(z > 0.0, 1.0, 2.0)` as Normal scale MUST bind cleanly
+    // (never fail with `scale is not known to lie in [0, inf]`) and match `RefInterpreter` + FD.
+    {
+        let src = r"
+model dynamic_select_pos_scale[N](y: real[N]) {
+    mu ~ normal(0.0, 5.0)
+    z ~ normal(0.0, 2.0)
+    plate i in N {
+        observe y[i] ~ normal(mu, select(z > 0.0, 1.0, 2.0))
+    }
+}
+";
+        let y = vec![-0.3, 0.7, 1.2];
+        assert_parity_and_fd(
+            src,
+            "dynamic_select_pos_scale",
+            &BoundData::new()
+                .with_dim("N", y.len())
+                .with_reals("y", y.clone()),
+            &DataEnv::new().with_dim("N", y.len()).with_reals("y", y),
+            &[vec![0.4, 1.0], vec![0.4, -1.0]],
+        );
+    }
+
+    // 5 (P1): 32 left-associated `+ 1.0` terms on unconstrained `z` MUST compile/bind in O(N) time.
+    {
+        let mut expr = String::from("z");
+        for _ in 0..32 {
+            expr = format!("({expr} + 1.0)");
+        }
+        let src = format!(
+            "model deep_add_chain(y: real) {{\n    z ~ normal(0.0, 1.0)\n    observe y ~ normal(0.0, {expr})\n}}\n"
+        );
+        let t0 = std::time::Instant::now();
+        let model = compile_source(&src, &reg, Some("deep_add_chain")).expect("compile");
+        let plan = compile_plan(&model, CompileOptions::default()).expect("plan");
+        let bound = BoundData::new().with_reals("y", vec![0.5]);
+        let post = ReducedPosterior::bind(plan, &bound).expect("bind");
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_millis(500),
+            "32-term left-associated + 1.0 chain took {elapsed:?} (expected O(N))"
+        );
+        // Verify guarded evaluation works for both positive (`z = 0` -> `32 > 0`) and negative (`z = -40` -> `-8 <= 0`).
+        let mut ev = post.evaluator();
+        let mut g = [0.0];
+        assert!(matches!(ev.value_grad(&[0.0], &mut g), Outcome::Finite(_)));
+        assert!(matches!(
+            ev.value_grad(&[-40.0], &mut g),
+            Outcome::OutsideSupport
+        ));
+    }
+}

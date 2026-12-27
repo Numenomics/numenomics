@@ -12,7 +12,7 @@ use numenomics_model::{
     ExprId, ExprKind, Factor, FactorId, FactorKind, FactorRole, Kernel, KernelKind, LinOp, Literal,
     MapOp, ReduceOp, Rewrite, RuleId, SourceSpan, Support, VarId,
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 /// Discovered and certified block-diagonal Gaussian elimination record.
 #[derive(Debug, Clone)]
@@ -569,258 +569,304 @@ pub(crate) fn is_positive_expr(d: &Density<Constrained>, expr: ExprId) -> bool {
 }
 
 /// Returns `true` iff `expr` is mathematically provably strictly positive (`> 0`) for
-/// every finite unconstrained parameter vector (and valid data/support bounds).
+/// every finite unconstrained parameter vector and the bound data values in `positive_data_vars`.
 ///
-/// Soundness invariant: never returns `true` for an expression that can evaluate to
-/// `<= 0` on finite unconstrained inputs (e.g. `sqrt(x)` requires `x > 0`, not `x >= 0`;
-/// `a - b` is rejected; `Scan` requires both `init > 0` and an inductive proof that
-/// `body > 0` whenever `carry_var > 0`).
-pub(crate) fn is_provably_positive_expr(d: &Density<Constrained>, expr: ExprId) -> bool {
+/// Soundness invariants:
+/// - Never trusts unchecked `Support` annotations on `deterministic_vars` (strictly proved
+///   from `init`) or `data_vars` (strictly proved from actual bound values in `positive_data_vars`).
+/// - Only trusts `Support::Lower(>= 0)` / `Support::Interval(lo >= 0, hi > lo)` / `Support::Simplex`
+///   on `state_vars` when `trust_param_supports` is `true` (unconstrained coordinates where
+///   Pass 6 bijectors enforce the declared support).
+/// - Never returns `true` for an expression that can evaluate to `<= 0` on finite unconstrained
+///   inputs (`sqrt(x)` requires `x > 0`, not `x >= 0`; `a - b` is rejected; `Pow` requires a
+///   finite constant exponent; `Scan` requires both `init > 0` and an inductive proof that
+///   `body > 0` whenever `carry_var > 0`).
+/// - Runs in O(N) time via memoized single-pass `(is_positive, is_nonneg)` classification.
+pub(crate) fn is_provably_positive_expr(
+    d: &Density<Constrained>,
+    expr: ExprId,
+    positive_data_vars: &BTreeSet<VarId>,
+    trust_param_supports: bool,
+) -> bool {
+    let ctx = PositivityCtx {
+        d,
+        positive_data_vars,
+        trust_param_supports,
+    };
     let mut visited = BTreeSet::new();
     let mut assumed_positive = BTreeSet::new();
-    is_positive_expr_inner(d, expr, &mut visited, &mut assumed_positive)
+    let mut memo = HashMap::new();
+    let mut hit_cycle = false;
+    ctx.classify(
+        expr,
+        &mut visited,
+        &mut assumed_positive,
+        &mut memo,
+        &mut hit_cycle,
+    )
+    .0
 }
 
-fn support_is_positive(
-    d: &Density<Constrained>,
-    support: &Support,
-    visited: &mut BTreeSet<VarId>,
-    assumed_positive: &mut BTreeSet<VarId>,
-) -> bool {
-    match support {
-        // Open lower bound `(lo, +inf)` is enforced by `LowerExp` (`lo + exp(u) > lo`)
-        // and `RefInterpreter::check_supports` (`x <= lo => OutsideSupport`), so any
-        // `lo >= 0` guarantees strict positivity `x > 0`.
-        Support::Lower(lo) => {
-            const_f64(d, *lo).is_some_and(|c| c >= 0.0)
-                || is_nonneg_expr_inner(d, *lo, visited, assumed_positive)
-        }
-        // Open interval `(lo, hi)` guarantees `x > lo >= 0` on all valid points; reject
-        // statically degenerate intervals `hi <= lo`.
-        Support::Interval(lo, hi) => {
-            let lo_nonneg = const_f64(d, *lo).is_some_and(|c| c >= 0.0)
-                || is_nonneg_expr_inner(d, *lo, visited, assumed_positive);
-            if !lo_nonneg {
-                return false;
-            }
-            if let (Some(a), Some(b)) = (const_f64(d, *lo), const_f64(d, *hi)) {
-                b > a
-            } else {
-                true
-            }
-        }
-        Support::Simplex(_) => true,
-        _ => false,
-    }
+struct PositivityCtx<'a> {
+    d: &'a Density<Constrained>,
+    positive_data_vars: &'a BTreeSet<VarId>,
+    trust_param_supports: bool,
 }
 
-#[allow(clippy::too_many_lines)]
-fn is_positive_expr_inner(
-    d: &Density<Constrained>,
-    expr: ExprId,
-    visited: &mut BTreeSet<VarId>,
-    assumed_positive: &mut BTreeSet<VarId>,
-) -> bool {
-    let Some(node) = d.exprs.get(expr) else {
-        return false;
-    };
-    match &node.kind {
-        ExprKind::Atom {
-            atom:
-                Atom::Const(Literal::Real(v))
-                | Atom::Fill {
-                    value: Literal::Real(v),
-                },
-            ..
-        } => *v > 0.0 && v.is_finite(),
-        ExprKind::Atom {
-            atom:
-                Atom::Const(Literal::Int(v))
-                | Atom::Fill {
-                    value: Literal::Int(v),
-                },
-            ..
-        } => *v > 0,
-        ExprKind::Atom {
-            atom: Atom::Ref(vid),
-            ..
-        } => {
-            if assumed_positive.contains(vid) {
-                return true;
+impl PositivityCtx<'_> {
+    fn support_is_positive(
+        &self,
+        support: &Support,
+        visited: &mut BTreeSet<VarId>,
+        assumed_positive: &mut BTreeSet<VarId>,
+        memo: &mut HashMap<ExprId, (bool, bool)>,
+        hit_cycle: &mut bool,
+    ) -> bool {
+        match support {
+            // Open lower bound `(lo, +inf)` is enforced by `LowerExp` (`lo + exp(u) > lo`)
+            // and `RefInterpreter::check_supports` (`x <= lo => OutsideSupport`), so any
+            // `lo >= 0` guarantees strict positivity `x > 0`.
+            Support::Lower(lo) => {
+                const_f64(self.d, *lo).is_some_and(|c| c >= 0.0)
+                    || self
+                        .classify(*lo, visited, assumed_positive, memo, hit_cycle)
+                        .1
             }
-            if let Some(dv) = d.deterministic_vars.iter().find(|v| v.id == *vid) {
-                if !visited.insert(*vid) {
+            // Open interval `(lo, hi)` guarantees `x > lo >= 0` on all valid points; reject
+            // statically degenerate intervals `hi <= lo`.
+            Support::Interval(lo, hi) => {
+                let lo_nonneg = const_f64(self.d, *lo).is_some_and(|c| c >= 0.0)
+                    || self
+                        .classify(*lo, visited, assumed_positive, memo, hit_cycle)
+                        .1;
+                if !lo_nonneg {
                     return false;
                 }
-                let init_pos = dv
-                    .init
-                    .is_some_and(|e| is_positive_expr_inner(d, e, visited, assumed_positive));
-                let ok =
-                    init_pos || support_is_positive(d, &dv.ty.support, visited, assumed_positive);
-                visited.remove(vid);
-                return ok;
+                if let (Some(a), Some(b)) = (const_f64(self.d, *lo), const_f64(self.d, *hi)) {
+                    b > a
+                } else {
+                    true
+                }
             }
-            d.state_vars
-                .iter()
-                .chain(&d.data_vars)
-                .find(|v| v.id == *vid)
-                .is_some_and(|v| {
-                    if !visited.insert(*vid) {
-                        return false;
+            Support::Simplex(_) => true,
+            _ => false,
+        }
+    }
+
+    /// Returns `(is_strictly_positive, is_nonnegative)` in O(N) via `memo`.
+    /// Invariant: whenever `.0` is `true`, `.1` is also `true`.
+    #[allow(clippy::too_many_lines)]
+    fn classify(
+        &self,
+        expr: ExprId,
+        visited: &mut BTreeSet<VarId>,
+        assumed_positive: &mut BTreeSet<VarId>,
+        memo: &mut HashMap<ExprId, (bool, bool)>,
+        hit_cycle: &mut bool,
+    ) -> (bool, bool) {
+        if let Some(&cached) = memo.get(&expr) {
+            return cached;
+        }
+        let Some(node) = self.d.exprs.get(expr) else {
+            return (false, false);
+        };
+        let mut local_cycle = false;
+        let res = match &node.kind {
+            ExprKind::Atom {
+                atom:
+                    Atom::Const(Literal::Real(v))
+                    | Atom::Fill {
+                        value: Literal::Real(v),
+                    },
+                ..
+            } => {
+                if v.is_finite() {
+                    (*v > 0.0, *v >= 0.0)
+                } else {
+                    (false, false)
+                }
+            }
+            ExprKind::Atom {
+                atom:
+                    Atom::Const(Literal::Int(v))
+                    | Atom::Fill {
+                        value: Literal::Int(v),
+                    },
+                ..
+            } => (*v > 0, *v >= 0),
+            ExprKind::Atom {
+                atom: Atom::PlateIndex(_),
+                ..
+            } => (false, true),
+            ExprKind::Atom {
+                atom: Atom::Ref(vid),
+                ..
+            } => {
+                if assumed_positive.contains(vid) {
+                    (true, true)
+                } else if let Some(dv) = self.d.deterministic_vars.iter().find(|v| v.id == *vid) {
+                    // Never trust declared `Support` on deterministic vars; prove strictly from `init`.
+                    if visited.insert(*vid) {
+                        let out = dv.init.map_or((false, false), |e| {
+                            self.classify(e, visited, assumed_positive, memo, &mut local_cycle)
+                        });
+                        visited.remove(vid);
+                        out
+                    } else {
+                        local_cycle = true;
+                        (false, false)
                     }
-                    let ok = support_is_positive(d, &v.ty.support, visited, assumed_positive);
-                    visited.remove(vid);
-                    ok
-                })
-        }
-        ExprKind::Gather { source, .. } => {
-            is_positive_expr_inner(d, *source, visited, assumed_positive)
-        }
-        ExprKind::Map { op, args } => match op {
-            MapOp::Exp | MapOp::Softplus | MapOp::Log1pExp | MapOp::Sigmoid => args.len() == 1,
-            MapOp::Sqrt | MapOp::Inv | MapOp::Square | MapOp::Expand(_) => {
-                args.len() == 1 && is_positive_expr_inner(d, args[0], visited, assumed_positive)
-            }
-            MapOp::Add => {
-                args.len() == 2
-                    && ((is_positive_expr_inner(d, args[0], visited, assumed_positive)
-                        && is_nonneg_expr_inner(d, args[1], visited, assumed_positive))
-                        || (is_nonneg_expr_inner(d, args[0], visited, assumed_positive)
-                            && is_positive_expr_inner(d, args[1], visited, assumed_positive)))
-            }
-            MapOp::Mul | MapOp::Div => {
-                args.len() == 2
-                    && is_positive_expr_inner(d, args[0], visited, assumed_positive)
-                    && is_positive_expr_inner(d, args[1], visited, assumed_positive)
-            }
-            MapOp::Pow => {
-                args.len() == 2 && is_positive_expr_inner(d, args[0], visited, assumed_positive)
-            }
-            MapOp::Select => {
-                args.len() == 3
-                    && is_positive_expr_inner(d, args[1], visited, assumed_positive)
-                    && is_positive_expr_inner(d, args[2], visited, assumed_positive)
-            }
-            _ => false,
-        },
-        ExprKind::Reduce {
-            op: ReduceOp::Sum | ReduceOp::Mean | ReduceOp::Prod | ReduceOp::Min | ReduceOp::Max,
-            arg,
-            ..
-        } => is_positive_expr_inner(d, *arg, visited, assumed_positive),
-        ExprKind::Scan {
-            init,
-            carry_var,
-            body,
-            ..
-        } => {
-            if !is_positive_expr_inner(d, *init, visited, assumed_positive) {
-                return false;
-            }
-            let inserted = assumed_positive.insert(*carry_var);
-            let ok = is_positive_expr_inner(d, *body, visited, assumed_positive);
-            if inserted {
-                assumed_positive.remove(carry_var);
-            }
-            ok
-        }
-        _ => false,
-    }
-}
-
-/// Returns `true` iff `expr` is mathematically provably non-negative (`>= 0`) for
-/// every finite unconstrained parameter vector. Used only as a helper inside
-/// `is_positive_expr_inner` (e.g. `pos + nonneg > 0`, `Lower(nonneg)`).
-fn is_nonneg_expr_inner(
-    d: &Density<Constrained>,
-    expr: ExprId,
-    visited: &mut BTreeSet<VarId>,
-    assumed_positive: &mut BTreeSet<VarId>,
-) -> bool {
-    if is_positive_expr_inner(d, expr, visited, assumed_positive) {
-        return true;
-    }
-    let Some(node) = d.exprs.get(expr) else {
-        return false;
-    };
-    match &node.kind {
-        ExprKind::Atom {
-            atom:
-                Atom::Const(Literal::Real(v))
-                | Atom::Fill {
-                    value: Literal::Real(v),
-                },
-            ..
-        } => *v >= 0.0 && v.is_finite(),
-        ExprKind::Atom {
-            atom:
-                Atom::Const(Literal::Int(v))
-                | Atom::Fill {
-                    value: Literal::Int(v),
-                },
-            ..
-        } => *v >= 0,
-        ExprKind::Atom {
-            atom: Atom::PlateIndex(_),
-            ..
-        } => true,
-        ExprKind::Atom {
-            atom: Atom::Ref(vid),
-            ..
-        } => {
-            if let Some(dv) = d.deterministic_vars.iter().find(|v| v.id == *vid) {
-                if !visited.insert(*vid) {
-                    return false;
+                } else if let Some(sv) = self.d.state_vars.iter().find(|v| v.id == *vid) {
+                    if !self.trust_param_supports {
+                        (false, false)
+                    } else if !visited.insert(*vid) {
+                        local_cycle = true;
+                        (false, false)
+                    } else {
+                        let is_pos = self.support_is_positive(
+                            &sv.ty.support,
+                            visited,
+                            assumed_positive,
+                            memo,
+                            &mut local_cycle,
+                        );
+                        visited.remove(vid);
+                        if is_pos {
+                            (true, true)
+                        } else {
+                            (false, matches!(sv.ty.support, Support::Finite(_)))
+                        }
+                    }
+                } else if self.d.data_vars.iter().any(|v| v.id == *vid) {
+                    // Never trust unchecked `Support` on data vars; only trust verified bound values.
+                    if self.positive_data_vars.contains(vid) {
+                        (true, true)
+                    } else {
+                        (false, false)
+                    }
+                } else {
+                    (false, false)
                 }
-                let ok = dv
-                    .init
-                    .is_some_and(|e| is_nonneg_expr_inner(d, e, visited, assumed_positive));
-                visited.remove(vid);
-                return ok;
             }
-            d.state_vars
-                .iter()
-                .chain(&d.data_vars)
-                .find(|v| v.id == *vid)
-                .is_some_and(|v| matches!(v.ty.support, Support::Finite(_)))
+            ExprKind::Gather { source, .. } => {
+                self.classify(*source, visited, assumed_positive, memo, &mut local_cycle)
+            }
+            ExprKind::Map { op, args } => match op {
+                MapOp::Exp | MapOp::Softplus | MapOp::Log1pExp | MapOp::Sigmoid
+                    if args.len() == 1 =>
+                {
+                    (true, true)
+                }
+                MapOp::Square if args.len() == 1 => {
+                    let (pos, _) =
+                        self.classify(args[0], visited, assumed_positive, memo, &mut local_cycle);
+                    (pos, true)
+                }
+                MapOp::Abs | MapOp::Relu if args.len() == 1 => (false, true),
+                MapOp::Sqrt | MapOp::Expand(_) if args.len() == 1 => {
+                    self.classify(args[0], visited, assumed_positive, memo, &mut local_cycle)
+                }
+                MapOp::Inv if args.len() == 1 => {
+                    let (pos, _) =
+                        self.classify(args[0], visited, assumed_positive, memo, &mut local_cycle);
+                    (pos, pos)
+                }
+                MapOp::Add if args.len() == 2 => {
+                    let (p0, n0) =
+                        self.classify(args[0], visited, assumed_positive, memo, &mut local_cycle);
+                    let (p1, n1) =
+                        self.classify(args[1], visited, assumed_positive, memo, &mut local_cycle);
+                    let pos = (p0 && n1) || (n0 && p1);
+                    let nonneg = pos || (n0 && n1);
+                    (pos, nonneg)
+                }
+                MapOp::Mul if args.len() == 2 => {
+                    let (p0, n0) =
+                        self.classify(args[0], visited, assumed_positive, memo, &mut local_cycle);
+                    let (p1, n1) =
+                        self.classify(args[1], visited, assumed_positive, memo, &mut local_cycle);
+                    let pos = p0 && p1;
+                    let nonneg = pos || (n0 && n1);
+                    (pos, nonneg)
+                }
+                MapOp::Div if args.len() == 2 => {
+                    let (p0, n0) =
+                        self.classify(args[0], visited, assumed_positive, memo, &mut local_cycle);
+                    let (p1, _) =
+                        self.classify(args[1], visited, assumed_positive, memo, &mut local_cycle);
+                    let pos = p0 && p1;
+                    let nonneg = pos || (n0 && p1);
+                    (pos, nonneg)
+                }
+                MapOp::Pow if args.len() == 2 => {
+                    if let Some(exp) = const_f64(self.d, args[1]) {
+                        let (p0, n0) = self.classify(
+                            args[0],
+                            visited,
+                            assumed_positive,
+                            memo,
+                            &mut local_cycle,
+                        );
+                        if p0 {
+                            (true, true)
+                        } else if is_even_positive_int_const(self.d, args[1]) || (n0 && exp >= 0.0)
+                        {
+                            (false, true)
+                        } else {
+                            (false, false)
+                        }
+                    } else {
+                        (false, false)
+                    }
+                }
+                MapOp::Select if args.len() == 3 => {
+                    let (p1, n1) =
+                        self.classify(args[1], visited, assumed_positive, memo, &mut local_cycle);
+                    let (p2, n2) =
+                        self.classify(args[2], visited, assumed_positive, memo, &mut local_cycle);
+                    (p1 && p2, n1 && n2)
+                }
+                _ => (false, false),
+            },
+            ExprKind::Reduce {
+                op: ReduceOp::Sum | ReduceOp::Mean | ReduceOp::Prod | ReduceOp::Min | ReduceOp::Max,
+                arg,
+                ..
+            } => self.classify(*arg, visited, assumed_positive, memo, &mut local_cycle),
+            ExprKind::Scan {
+                init,
+                carry_var,
+                body,
+                ..
+            } => {
+                let (init_pos, _) =
+                    self.classify(*init, visited, assumed_positive, memo, &mut local_cycle);
+                if init_pos {
+                    let inserted = assumed_positive.insert(*carry_var);
+                    let mut body_memo = HashMap::new();
+                    let (body_pos, _) = self.classify(
+                        *body,
+                        visited,
+                        assumed_positive,
+                        &mut body_memo,
+                        &mut local_cycle,
+                    );
+                    if inserted {
+                        assumed_positive.remove(carry_var);
+                    }
+                    (body_pos, body_pos)
+                } else {
+                    (false, false)
+                }
+            }
+            _ => (false, false),
+        };
+        if local_cycle {
+            *hit_cycle = true;
+        } else {
+            memo.insert(expr, res);
         }
-        ExprKind::Gather { source, .. } => {
-            is_nonneg_expr_inner(d, *source, visited, assumed_positive)
-        }
-        ExprKind::Map { op, args } => match op {
-            MapOp::Square | MapOp::Abs | MapOp::Relu => args.len() == 1,
-            MapOp::Sqrt | MapOp::Expand(_) => {
-                args.len() == 1 && is_nonneg_expr_inner(d, args[0], visited, assumed_positive)
-            }
-            MapOp::Add | MapOp::Mul => {
-                args.len() == 2
-                    && is_nonneg_expr_inner(d, args[0], visited, assumed_positive)
-                    && is_nonneg_expr_inner(d, args[1], visited, assumed_positive)
-            }
-            MapOp::Div => {
-                args.len() == 2
-                    && is_nonneg_expr_inner(d, args[0], visited, assumed_positive)
-                    && is_positive_expr_inner(d, args[1], visited, assumed_positive)
-            }
-            MapOp::Pow => {
-                args.len() == 2
-                    && (is_even_positive_int_const(d, args[1])
-                        || (is_nonneg_expr_inner(d, args[0], visited, assumed_positive)
-                            && const_f64(d, args[1]).is_some_and(|p| p >= 0.0)))
-            }
-            MapOp::Select => {
-                args.len() == 3
-                    && is_nonneg_expr_inner(d, args[1], visited, assumed_positive)
-                    && is_nonneg_expr_inner(d, args[2], visited, assumed_positive)
-            }
-            _ => false,
-        },
-        ExprKind::Reduce {
-            op: ReduceOp::Sum | ReduceOp::Mean | ReduceOp::Prod | ReduceOp::Min | ReduceOp::Max,
-            arg,
-            ..
-        } => is_nonneg_expr_inner(d, *arg, visited, assumed_positive),
-        _ => false,
+        res
     }
 }
 
@@ -1757,7 +1803,90 @@ mod tests {
             },
         );
 
-        // Positive assertions.
+        // Deterministic variable with unchecked `Lower(0)` support whose `init` is unconstrained
+        // (`s: positive = x` or `s = select(cond, s_pos, -1.0)` inheriting `Lower(0)`): MUST be false!
+        let mut det_fake_pos = real_var(
+            23,
+            "det_fake_pos",
+            VarKind::Deterministic,
+            Support::Lower(c_zero),
+            vec![],
+        );
+        det_fake_pos.init = Some(x_real_ref);
+        let det_fake_pos_ref = push(
+            &mut d.exprs,
+            ExprKind::Atom {
+                atom: Atom::Ref(VarId(23)),
+                dims: vec![],
+            },
+        );
+        let select_neg = push(
+            &mut d.exprs,
+            ExprKind::Map {
+                op: MapOp::Select,
+                args: vec![cond_t0, s_pos_ref, c_neg],
+            },
+        );
+        let mut det_select_neg = real_var(
+            24,
+            "det_select_neg",
+            VarKind::Deterministic,
+            Support::Lower(c_zero),
+            vec![],
+        );
+        det_select_neg.init = Some(select_neg);
+        let det_select_neg_ref = push(
+            &mut d.exprs,
+            ExprKind::Atom {
+                atom: Atom::Ref(VarId(24)),
+                dims: vec![],
+            },
+        );
+        d.deterministic_vars.extend([det_fake_pos, det_select_neg]);
+
+        // Data variable with `Lower(0)` support: trusted ONLY when in `positive_data_vars`.
+        let pos_data_id = VarId(25);
+        d.data_vars.push(real_var(
+            25,
+            "s_data",
+            VarKind::Data,
+            Support::Lower(c_zero),
+            vec![],
+        ));
+        let pos_data_ref = push(
+            &mut d.exprs,
+            ExprKind::Atom {
+                atom: Atom::Ref(pos_data_id),
+                dims: vec![],
+            },
+        );
+
+        // Non-constant exponent `Pow(pos, x)`: MUST be false!
+        let pow_nonconst_exp = push(
+            &mut d.exprs,
+            ExprKind::Map {
+                op: MapOp::Pow,
+                args: vec![s_pos_ref, x_real_ref],
+            },
+        );
+
+        // 32 left-associated `+ 1.0` terms on unconstrained `x`: O(N) memoization check!
+        let mut deep_chain = x_real_ref;
+        for _ in 0..32 {
+            deep_chain = push(
+                &mut d.exprs,
+                ExprKind::Map {
+                    op: MapOp::Add,
+                    args: vec![deep_chain, c_one],
+                },
+            );
+        }
+
+        let empty_pos_data = std::collections::BTreeSet::new();
+        let mut verified_pos_data = std::collections::BTreeSet::new();
+        verified_pos_data.insert(pos_data_id);
+
+        // Positive assertions (unconstrained mode, trusting bijector-enforced param supports).
         for (label, expr) in [
             ("const 1.0", c_one),
             ("const 2", c_two),
@@ -1781,12 +1910,34 @@ mod tests {
             ("garch11 scan", garch_scan),
         ] {
             assert!(
-                is_provably_positive_expr(&d, expr),
+                is_provably_positive_expr(&d, expr, &empty_pos_data, true),
                 "expected positive for {label}"
             );
         }
 
+        // Verified bound positive data is accepted, unverified `positive` data is rejected.
+        assert!(is_provably_positive_expr(
+            &d,
+            pos_data_ref,
+            &verified_pos_data,
+            true
+        ));
+        assert!(!is_provably_positive_expr(
+            &d,
+            pos_data_ref,
+            &empty_pos_data,
+            true
+        ));
+        // Constrained mode (`trust_param_supports = false`) must not trust parameter `Support`.
+        assert!(!is_provably_positive_expr(
+            &d,
+            s_pos_ref,
+            &empty_pos_data,
+            false
+        ));
+
         // Negative / soundness counterexample assertions.
+        let t0 = std::time::Instant::now();
         for (label, expr) in [
             ("const 0.0", c_zero),
             ("const -1.0", c_neg),
@@ -1798,6 +1949,13 @@ mod tests {
             ("Lower(-1)", s_lower_neg_ref),
             ("degenerate Interval(1, 1)", s_bad_interval_ref),
             ("cyclic det", det_cyc_ref),
+            ("det with unchecked Lower(0) = x", det_fake_pos_ref),
+            (
+                "det with inherited Lower(0) = select(cond, pos, -1)",
+                det_select_neg_ref,
+            ),
+            ("pow with non-const exp", pow_nonconst_exp),
+            ("32 left-associated + 1.0 chain", deep_chain),
             ("sqrt(real)", sqrt_real),
             ("sqrt(x^2)", sqrt_sq),
             ("sqrt(abs(x))", sqrt_abs),
@@ -1810,9 +1968,14 @@ mod tests {
             ("scan with sub body", scan_sub),
         ] {
             assert!(
-                !is_provably_positive_expr(&d, expr),
+                !is_provably_positive_expr(&d, expr, &empty_pos_data, true),
                 "expected NOT positive for {label}"
             );
         }
+        assert!(
+            t0.elapsed() < std::time::Duration::from_millis(50),
+            "positivity analysis took {:?} on 32-deep chain (expected O(N))",
+            t0.elapsed()
+        );
     }
 }

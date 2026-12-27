@@ -54,6 +54,8 @@ pub enum UnOp {
     Lgamma,
     /// `x^n`.
     PowI(i32),
+    /// Branchless positive-finite domain witness: `0.0` iff `x > 0 && x.is_finite()`, else `NaN`.
+    AssertPosFinite,
 }
 
 /// Binary operations.
@@ -409,6 +411,11 @@ fn fold_unary(op: UnOp, x: f64) -> Option<f64> {
         UnOp::Neg => Some(-x),
         UnOp::Abs => Some(x.abs()),
         UnOp::Square => Some(x * x),
+        UnOp::AssertPosFinite => Some(if x > 0.0 && x.is_finite() {
+            0.0
+        } else {
+            f64::NAN
+        }),
         _ => None,
     }
 }
@@ -487,6 +494,7 @@ pub(crate) fn apply_un<T: Real>(op: UnOp, x: &T) -> T {
         UnOp::NormalLccdf => x.normal_lccdf(),
         UnOp::Lgamma => x.lgamma(),
         UnOp::PowI(n) => x.powi(n),
+        UnOp::AssertPosFinite => x.assert_pos_finite(),
     }
 }
 
@@ -540,6 +548,13 @@ pub(crate) fn un_derivative(op: UnOp, va: f64, vi: f64) -> f64 {
         UnOp::PowI(0) => 0.0,
         UnOp::PowI(1) => 1.0,
         UnOp::PowI(n) => f64::from(n) * va.powi(n - 1),
+        UnOp::AssertPosFinite => {
+            if va > 0.0 && va.is_finite() {
+                0.0
+            } else {
+                f64::NAN
+            }
+        }
         UnOp::Erf => core::f64::consts::FRAC_2_SQRT_PI * (-(va * va)).exp(),
         UnOp::NormalLcdf => {
             if va < -1e4 {

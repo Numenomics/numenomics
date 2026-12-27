@@ -444,6 +444,18 @@ impl Program {
                         UnOp::NormalLcdf => vmath::normal_lcdf(a, out),
                         UnOp::NormalLccdf => vmath::normal_lccdf(a, out),
                         UnOp::Erf => vmath::erf(a, out),
+                        UnOp::AssertPosFinite => vmath::zip_with_inlined(
+                            |x, _| {
+                                if x > 0.0 && x.is_finite() {
+                                    0.0
+                                } else {
+                                    f64::NAN
+                                }
+                            },
+                            x,
+                            none,
+                            out,
+                        ),
                         _ => {
                             for (o, a) in out.iter_mut().zip(a) {
                                 *o = apply_un(*op, a);
@@ -775,6 +787,21 @@ impl Program {
                         }
                     }
                 },
+                Op::Un(UnOp::AssertPosFinite, a) => {
+                    // Derivative is identically 0 whenever forward succeeded (`x > 0 && finite`).
+                    if out.iter().any(|v| !v.is_finite()) {
+                        let x = a.slice(vals, n, ta);
+                        tb.clear();
+                        tb.extend(x.iter().zip(out).zip(&*g).map(|((&x, &v), &g)| {
+                            if g == 0.0 {
+                                0.0
+                            } else {
+                                un_derivative(UnOp::AssertPosFinite, x, v)
+                            }
+                        }));
+                        a.scatter_add_inlined::<FMA>(done, tb, one);
+                    }
+                }
                 Op::Un(op, a) => {
                     let x = a.slice(vals, n, ta);
                     tb.clear();
@@ -1411,6 +1438,7 @@ impl ProgramBuilder {
                     UnOp::PowI(_) | UnOp::Recip | UnOp::Ln1p if lo >= 0.0 => NONNEGATIVE,
                     UnOp::Sin | UnOp::Cos => (-1.0, 1.0),
                     UnOp::Atan => (lo.atan(), hi.atan()),
+                    UnOp::AssertPosFinite => (0.0, 0.0),
                     _ => ANY,
                 }
             }
@@ -1492,6 +1520,7 @@ impl ProgramBuilder {
                             let q = self.bin(BinOp::Sub, one, id);
                             self.bin(BinOp::Mul, id, q)
                         }
+                        UnOp::AssertPosFinite => self.constant(0.0),
                         op => return Err(format!("no symbolic derivative of {op:?}")),
                     };
                     parts.push((x, self.bin(BinOp::Mul, g, d)));
@@ -1535,6 +1564,13 @@ impl ProgramBuilder {
         }
         // Operands precede their node, so the largest pending id has its final coefficient.
         while let Some((id, k)) = work.pop_last() {
+            // Preserve `AssertPosFinite` with fixed `+1.0` weight so subtracting two terms
+            // that share a scale (`normal_lpdf(y, 0, s) - normal_lpdf(y, 1, s)`) or scaling
+            // by `-1.0` never cancels or drops the domain witness.
+            if matches!(self.node(id), TNode::Un(UnOp::AssertPosFinite, _)) {
+                row.terms.push((id, 1.0));
+                continue;
+            }
             if k == 0.0 {
                 continue;
             }

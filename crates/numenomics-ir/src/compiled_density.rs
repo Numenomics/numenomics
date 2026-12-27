@@ -297,31 +297,65 @@ impl CompiledDensity {
         }
         for g in &self.gaussians {
             let sigma = g.sigma.map_or(1.0, |s| vals[s as usize]);
-            if !(sigma > 0.0) {
+            if !(sigma > 0.0 && sigma.is_finite()) {
                 return f64::NEG_INFINITY;
             }
             let prec = 1.0 / (sigma * sigma);
-            let mut rss = g.rss_0;
-            for rows in &g.narrow {
-                rss += rows.accumulate::<GRAD>(prec, vals, adj, ta, tb);
-            }
-            for row in &g.wide {
-                let z = row.atoms.slice(vals, row.coefs.len(), ta);
-                let res = row.c + simd::dot(&row.coefs, z);
-                rss += res * res;
-                if GRAD {
-                    row.atoms
-                        .scatter_add(adj, &row.coefs, Operand::Same(-prec * res));
+            if prec.is_finite() && prec > 0.0 {
+                let mut rss = g.rss_0;
+                for rows in &g.narrow {
+                    rss += rows.accumulate::<GRAD>(prec, vals, adj, ta, tb);
                 }
-            }
-            for d in &g.dense {
-                rss += d.accumulate::<GRAD>(prec, vals, adj, ta, tb);
-            }
-            lp -= 0.5 * prec * rss;
-            if let Some(s) = g.sigma {
-                lp -= g.n * sigma.ln();
-                if GRAD {
-                    adj[s as usize] += (prec * rss - g.n) / sigma;
+                for row in &g.wide {
+                    let z = row.atoms.slice(vals, row.coefs.len(), ta);
+                    let res = row.c + simd::dot(&row.coefs, z);
+                    rss += res * res;
+                    if GRAD {
+                        row.atoms
+                            .scatter_add(adj, &row.coefs, Operand::Same(-prec * res));
+                    }
+                }
+                for d in &g.dense {
+                    rss += d.accumulate::<GRAD>(prec, vals, adj, ta, tb);
+                }
+                lp -= 0.5 * prec * rss;
+                if let Some(s) = g.sigma {
+                    lp -= g.n * sigma.ln();
+                    if GRAD {
+                        adj[s as usize] += (prec * rss - g.n) / sigma;
+                    }
+                }
+            } else {
+                // `sigma^2` underflowed to `0.0` (e.g. `sigma ~ 1e-200`) or overflowed to `+inf`
+                // while `sigma` itself is finite and positive: divide residuals by `sigma` directly
+                // so zero residuals never trigger `inf * 0 = NaN`.
+                let mut z_sq = if g.rss_0 == 0.0 {
+                    0.0
+                } else {
+                    let z0 = g.rss_0.sqrt() / sigma;
+                    z0 * z0
+                };
+                for rows in &g.narrow {
+                    z_sq += rows.accumulate_scaled::<GRAD>(sigma, vals, adj, ta, tb);
+                }
+                for row in &g.wide {
+                    let z = row.atoms.slice(vals, row.coefs.len(), ta);
+                    let res = (row.c + simd::dot(&row.coefs, z)) / sigma;
+                    z_sq += res * res;
+                    if GRAD {
+                        let g_res = if res == 0.0 { 0.0 } else { -res / sigma };
+                        row.atoms.scatter_add(adj, &row.coefs, Operand::Same(g_res));
+                    }
+                }
+                for d in &g.dense {
+                    z_sq += d.accumulate_scaled::<GRAD>(sigma, vals, adj, ta, tb);
+                }
+                lp -= 0.5 * z_sq;
+                if let Some(s) = g.sigma {
+                    lp -= g.n * sigma.ln();
+                    if GRAD {
+                        adj[s as usize] += (z_sq - g.n) / sigma;
+                    }
                 }
             }
         }
@@ -357,6 +391,36 @@ impl ColumnRows {
         }
         rss
     }
+
+    /// Scaled fallback when `sigma^2` underflows/overflows: accumulates `sum (r_i / sigma)^2`.
+    fn accumulate_scaled<const GRAD: bool>(
+        &self,
+        sigma: f64,
+        vals: &[f64],
+        adj: &mut [f64],
+        buf: &mut Vec<f64>,
+        res: &mut Vec<f64>,
+    ) -> f64 {
+        let n = self.c.len();
+        res.clear();
+        res.extend_from_slice(&self.c);
+        for (atoms, k) in &self.columns {
+            vmath::add_product(res, atoms.slice(vals, n, buf), k.operand());
+        }
+        for r in res.iter_mut() {
+            *r /= sigma;
+        }
+        let z_sq = simd::norm_sq(res);
+        if GRAD {
+            for r in res.iter_mut() {
+                *r = if *r == 0.0 { 0.0 } else { -*r / sigma };
+            }
+            for (atoms, k) in &self.columns {
+                atoms.scatter_add(adj, res, k.operand());
+            }
+        }
+        z_sq
+    }
 }
 
 impl DenseRows {
@@ -386,6 +450,35 @@ impl DenseRows {
             self.atoms.scatter_add(adj, back, Operand::Same(1.0));
         }
         rss
+    }
+
+    /// Scaled fallback when `sigma^2` underflows/overflows: accumulates `|(q + R z) / sigma|^2`.
+    fn accumulate_scaled<const GRAD: bool>(
+        &self,
+        sigma: f64,
+        vals: &[f64],
+        adj: &mut [f64],
+        z: &mut Vec<f64>,
+        back: &mut Vec<f64>,
+    ) -> f64 {
+        let p = self.q.len();
+        let z = self.atoms.slice(vals, p, z);
+        back.clear();
+        back.resize(p, 0.0);
+        let mut z_sq = 0.0;
+        for (i, &q) in self.q.iter().enumerate() {
+            let row = &self.r[i * p + i..(i + 1) * p];
+            let res = (q + simd::dot(row, &z[i..])) / sigma;
+            z_sq += res * res;
+            if GRAD {
+                let g_res = if res == 0.0 { 0.0 } else { -res / sigma };
+                simd::axpy(&mut back[i..], g_res, row);
+            }
+        }
+        if GRAD {
+            self.atoms.scatter_add(adj, back, Operand::Same(1.0));
+        }
+        z_sq
     }
 }
 
@@ -517,6 +610,14 @@ impl DensityBuilder {
     pub(crate) fn add_factor(&mut self, kind: &FactorKind, args: &[Expr]) -> Result<(), String> {
         let args = self.nodes(args)?;
         self.factor(kind, &args)
+    }
+
+    /// Returns `true` iff `expr`'s statically propagated IR interval lies in `[0, +inf]`,
+    /// matching `FactorKind::Normal`'s structural scale check.
+    pub(crate) fn is_known_nonneg(&mut self, expr: &Expr) -> Result<bool, String> {
+        let id = self.program.expr(expr)?;
+        let (lo, hi) = self.program.range(id);
+        Ok(lo >= 0.0 && hi <= f64::INFINITY)
     }
 
     fn nodes(&mut self, exprs: &[Expr]) -> Result<Vec<u32>, String> {
@@ -1386,6 +1487,10 @@ impl DensityBuilder {
                 *self.linear.entry(z2).or_default() -= 0.5;
                 let ls = self.un(UnOp::Ln, sigma);
                 self.term(ls, -1.0);
+                // Guard against underflow/overflow (`sigma == 0.0` or `+inf`) even when
+                // `ln(exp(u)) -> u` folds away the `ln(sigma)` pole.
+                let chk = self.un(UnOp::AssertPosFinite, sigma);
+                self.term(chk, 1.0);
             } else {
                 let rows = self.expand_products(g.rows);
                 reduced.push((Some(sigma), g.n, reduce_rows(rows)));

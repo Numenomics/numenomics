@@ -251,6 +251,7 @@ pub(crate) fn lower_post_constrained(
         &dim_sizes,
         data,
         total_unconstrained_dim,
+        unconstrained,
     )?;
     let mut fwd_ctx = LowerCtx::new(
         density,
@@ -258,6 +259,7 @@ pub(crate) fn lower_post_constrained(
         &dim_sizes,
         data,
         total_unconstrained_dim,
+        unconstrained,
     )?;
 
     // 3. Lower state variables in topological support-bound dependency order.
@@ -312,6 +314,7 @@ pub(crate) fn lower_post_constrained(
             &dim_sizes,
             data,
             total_constrained_dim,
+            false,
         )?;
         for lv in &lowered_vars {
             let slots: Vec<Expr> = (lv.c_offset..lv.c_offset + lv.c_len)
@@ -407,7 +410,7 @@ pub(crate) fn compile_emits_evaluator(
         total_dim += len;
     }
 
-    let mut ctx = LowerCtx::new(&density, model, &dim_sizes, data, total_dim)?;
+    let mut ctx = LowerCtx::new(&density, model, &dim_sizes, data, total_dim, false)?;
     for (vid, dims, shape, off, len) in param_slices {
         let data_exprs: Vec<Expr> = (off..off + len).map(Expr::slot).collect();
         ctx.vars
@@ -832,6 +835,10 @@ struct LowerCtx<'a> {
     /// carrying the exact `(dims, shape)` of `vars[var_id]`, so `Beta`, `LogMix`, and `1 - a`
     /// dependent bounds stay finite at extreme `u` and match `val_t` stride-for-stride.
     unit_u_tensors: BTreeMap<VarId, SymTensor>,
+    /// Data variables whose actual bound values were verified strictly positive and finite.
+    positive_data_vars: BTreeSet<VarId>,
+    /// `true` when lowering in unconstrained space (Pass 6 bijectors enforce param supports).
+    unconstrained: bool,
     always_outside_support: bool,
 }
 
@@ -842,8 +849,10 @@ impl<'a> LowerCtx<'a> {
         dim_sizes: &'a BTreeMap<DimId, usize>,
         data: &BoundData,
         total_u_dim: usize,
+        unconstrained: bool,
     ) -> Result<Self, String> {
         let mut vars = BTreeMap::new();
+        let mut positive_data_vars = BTreeSet::new();
 
         for dv in &density.data_vars {
             let shape: Vec<usize> = dv.ty.dims.iter().map(|d| dim_sizes[d]).collect();
@@ -890,6 +899,9 @@ impl<'a> LowerCtx<'a> {
                             raw.len()
                         ));
                     }
+                    if dv.ty.dtype == Dtype::Int && !raw.is_empty() && raw.iter().all(|&v| v > 0) {
+                        positive_data_vars.insert(dv.id);
+                    }
                     #[allow(clippy::cast_precision_loss)]
                     let exprs: Vec<Expr> = raw.iter().map(|&v| Expr::c(v as f64)).collect();
                     vars.insert(dv.id, SymTensor::from_vec(dv.ty.dims.clone(), shape, exprs));
@@ -913,6 +925,9 @@ impl<'a> LowerCtx<'a> {
                     if raw.iter().any(|v| !v.is_finite()) {
                         return Err(format!("non-finite entry in real data `{}`", dv.name));
                     }
+                    if !raw.is_empty() && raw.iter().all(|v| v.is_finite() && *v > 0.0) {
+                        positive_data_vars.insert(dv.id);
+                    }
                     let exprs: Vec<Expr> = raw.into_iter().map(Expr::c).collect();
                     vars.insert(dv.id, SymTensor::from_vec(dv.ty.dims.clone(), shape, exprs));
                 }
@@ -927,6 +942,8 @@ impl<'a> LowerCtx<'a> {
             vars,
             plate_indices: BTreeMap::new(),
             unit_u_tensors: BTreeMap::new(),
+            positive_data_vars,
+            unconstrained,
             always_outside_support: false,
         })
     }
@@ -2197,29 +2214,25 @@ impl<'a> LowerCtx<'a> {
             }
         }
         // When `sigma` is provably strictly positive on all finite unconstrained inputs,
-        // elide the two per-element `CondBranch`es (`sd > 0` and `sd < inf`).
+        // elide the two per-element `CondBranch`es (`sd > 0` and `sd < inf`) and attach a
+        // first-class branchless `UnOp::AssertPosFinite` domain witness once per distinct `sd`.
         //
         // Edge-case parity with `RefInterpreter`:
-        // `ProgramBuilder` algebraically folds `ln(exp(u)) -> u`, so `raw` alone can evaluate
-        // to `-inf` on underflow (`sd = exp(-1000) == 0.0`, `x != mu`) or remain finite/`-inf`
-        // on overflow (`sd = exp(1000) == +inf`), which `log_mix(-inf, finite)` would swallow
-        // into a finite value even though `RefInterpreter` rejects `sd <= 0` (`OutsideSupport`)
-        // and non-finite `sd` (`Fault(Infinity/NaN)`).
-        //
-        // Adding the branchless domain witness `w = (0.0 * sd + 0.0 / sd)^2` handles ALL three
-        // edge cases with zero branches and zero runtime overhead on finite scales:
-        // - Every finite `sd > 0` (including subnormals down to `5e-324` and up to `f64::MAX`):
-        //   `0.0 * sd == 0.0`, `0.0 / sd == 0.0`, `w == 0.0`, and `dw/dsd == 0.0` (exact!).
-        //   For constant `sd`, `w` constant-folds away completely; for shared dynamic `sd`,
-        //   `ProgramBuilder` CSEs `w` to 4 scalar ops computed once per evaluation; `.square()`
-        //   prevents `ProgramBuilder::linearize` from dropping the witness at top-level.
-        // - Underflow (`sd == 0.0`): `0.0 / 0.0 == NaN` -> `w == NaN` (both `x == mu` and `x != mu`).
-        // - Overflow (`sd == +inf`): `0.0 * (+inf) == NaN` -> `w == NaN`.
-        // - `sd == NaN`: `w == NaN`.
-        // In all non-positive / non-finite cases `NaN` propagates out of `+`, `log_mix`, and
-        // `log_sum_exp`, causing `CompiledDensity` (`finite_or_rejected`) to return
-        // `Outcome::OutsideSupport` with zeroed gradient in both `eval_value` and `eval_value_grad`.
-        let sd_provably_positive = crate::logquad::is_provably_positive_expr(self.density, args[2]);
+        // - `AssertPosFinite(sd)` evaluates to `0.0` with exact zero derivative for every
+        //   finite `sd > 0` (including subnormals down to `5e-324` up to `f64::MAX`), folds
+        //   away for constant `sd`, CSEs for shared dynamic `sd`, is preserved with fixed
+        //   `+1.0` weight by `ProgramBuilder::linearize` (so negative coefficients or
+        //   `normal_lpdf(..., s) - normal_lpdf(..., s)` cannot cancel or extract it as a
+        //   Gaussian square), and evaluates to `NaN` for `sd <= 0.0`, `sd == +inf`, or `NaN`.
+        // - In all non-positive / non-finite cases `NaN` propagates out of `+`, `-`, `log_mix`,
+        //   and `log_sum_exp`, causing `CompiledDensity` (`finite_or_rejected`) to return
+        //   `Outcome::OutsideSupport` with zeroed gradient in both `eval_value` and `eval_value_grad`.
+        let sd_provably_positive = crate::logquad::is_provably_positive_expr(
+            self.density,
+            args[2],
+            &self.positive_data_vars,
+            self.unconstrained,
+        );
         let mut terms = Vec::with_capacity(n);
         for i in 0..n {
             let x = if x_t.data.len() == 1 {
@@ -2243,8 +2256,7 @@ impl<'a> LowerCtx<'a> {
                 if sd_t.data.len() == 1 {
                     terms.push(raw);
                 } else {
-                    let witness = (Expr::c(0.0) * sd.clone() + Expr::c(0.0) / sd.clone()).square();
-                    terms.push(raw + witness);
+                    terms.push(raw + sd.clone().apply(UnOp::AssertPosFinite));
                 }
             } else {
                 let pos = self.cond_or(
@@ -2266,9 +2278,7 @@ impl<'a> LowerCtx<'a> {
         }
         let mut total = sum_exprs(terms);
         if sd_provably_positive && sd_t.data.len() == 1 {
-            let sd = &sd_t.data[0];
-            let witness = (Expr::c(0.0) * sd.clone() + Expr::c(0.0) / sd.clone()).square();
-            total = total + witness;
+            total = total + sd_t.data[0].clone().apply(UnOp::AssertPosFinite);
         }
         Ok(SymTensor::scalar(self.builder.bind(&total)?))
     }
@@ -2875,15 +2885,33 @@ impl<'a> LowerCtx<'a> {
                         .iter()
                         .product::<usize>()
                         .max(usize::from(shape.is_empty()));
-                    let fast_normal =
-                        crate::logquad::is_provably_positive_expr(self.density, arg_exprs[1]);
+                    let fast_normal = crate::logquad::is_provably_positive_expr(
+                        self.density,
+                        arg_exprs[1],
+                        &self.positive_data_vars,
+                        self.unconstrained,
+                    );
                     for flat in 0..total {
                         let x = index_broadcast(&all[0], &dims, &shape, flat)?;
                         let mu = index_broadcast(&all[1], &dims, &shape, flat)?;
                         let sig = index_broadcast(&all[2], &dims, &shape, flat)?;
                         if fast_normal {
-                            self.builder
-                                .add_factor(&IrFactorKind::Normal, &[x, mu, sig])?;
+                            if self.builder.is_known_nonneg(&sig)? {
+                                self.builder
+                                    .add_factor(&IrFactorKind::Normal, &[x, mu, sig])?;
+                            } else {
+                                // `sig` is provably positive (e.g. dynamic `select(z > 0, 1, 2)`
+                                // or dependent `interval(0, 1 - a)`) but outside `numenomics-ir`'s
+                                // static interval analysis: emit branchless Normal + `AssertPosFinite`.
+                                let raw = scalar_dist_expr(
+                                    DistFamily::Normal,
+                                    x,
+                                    &[mu, sig.clone()],
+                                    None,
+                                )?;
+                                let lp = raw + sig.apply(UnOp::AssertPosFinite);
+                                self.builder.add_log_density(&lp)?;
+                            }
                         } else {
                             let raw = scalar_dist_expr(
                                 DistFamily::Normal,

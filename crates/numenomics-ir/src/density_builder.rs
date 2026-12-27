@@ -126,6 +126,14 @@ impl NativeDensityBuilder {
         self.inner.add_factor(kind, args)
     }
 
+    /// Returns `true` iff `expr`'s statically propagated IR interval lies in `[0, +inf]`.
+    ///
+    /// # Errors
+    /// Returns an error string if `expr` fails lowering.
+    pub fn is_known_nonneg(&mut self, expr: &Expr) -> Result<bool, String> {
+        self.inner.is_known_nonneg(expr)
+    }
+
     /// Lower-triangular Cholesky decomposition `A = L L^T` on a row-packed lower triangle.
     ///
     /// # Errors
