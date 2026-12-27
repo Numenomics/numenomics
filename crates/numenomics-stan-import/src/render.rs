@@ -174,6 +174,20 @@ impl Facts {
                 "cholesky_decompose",
                 "it is supported only as the factor of `multi_normal_cholesky`; for a latent Gaussian process write `f ~ multi_normal(mu, K)`",
             ),
+            Node::Scan {
+                plate, init, step, ..
+            } => {
+                self.seq.insert(plate.dim.clone());
+                self.dims.insert(plate.dim.clone());
+                self.check(init)?;
+                let before = self.first.insert(plate.dim.clone(), 2);
+                let result = self.check(step);
+                match before {
+                    Some(first) => self.first.insert(plate.dim.clone(), first),
+                    None => self.first.remove(&plate.dim),
+                };
+                result
+            }
             Node::Comp { .. } => refuse(
                 "whole use of a loop-assigned container",
                 "its elements have no vectorized `.num` form",
@@ -393,6 +407,22 @@ impl Renderer<'_> {
                 // Outside the plate that binds it, write the definition out.
                 None => self.print(def),
             },
+            Node::Scan {
+                plate,
+                init,
+                carry,
+                step,
+            } => {
+                let init_s = self.value(init);
+                let step_s = self.value(step);
+                (
+                    format!(
+                        "scan_all {} in {} init {} with |{}| {{ select({} == 0, {}, {}) }}",
+                        plate.var, plate.dim, init_s, carry, plate.var, init_s, step_s
+                    ),
+                    prec::ATOM,
+                )
+            }
             Node::Transpose(_) | Node::Flat(_) | Node::Cholesky(_) | Node::Comp { .. } => {
                 unreachable!("`Facts::check` refuses this node: {expr:?}")
             }

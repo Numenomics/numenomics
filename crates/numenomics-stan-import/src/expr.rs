@@ -193,6 +193,11 @@ pub(crate) enum VarKind {
         /// It is defined for all data and every draw.
         defined: bool,
     },
+    /// Carry binder inside `scan_all`.
+    Carry {
+        /// Whether the recurrence depends on a parameter.
+        param: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -249,6 +254,13 @@ pub(crate) enum Node {
     Comp {
         vars: Vec<Plate>,
         body: Box<Expr>,
+    },
+    /// First-order 1D recurrence lowered to `scan_all`.
+    Scan {
+        plate: Plate,
+        init: Box<Expr>,
+        carry: String,
+        step: Box<Expr>,
     },
 }
 
@@ -732,8 +744,11 @@ impl Expr {
                 }
                 Node::Fill(value, dims)
             }
-            node
-            @ (Node::Var { .. } | Node::Local { .. } | Node::Whole(..) | Node::Comp { .. }) => {
+            node @ (Node::Var { .. }
+            | Node::Local { .. }
+            | Node::Whole(..)
+            | Node::Comp { .. }
+            | Node::Scan { .. }) => {
                 let mut subs = vec![None; self.ty.rank()];
                 subs[axis] = Some(idx);
                 Node::Index {
@@ -864,6 +879,17 @@ impl Expr {
                 vars,
                 body: one(body)?,
             },
+            Node::Scan {
+                plate,
+                init,
+                carry,
+                step,
+            } => Node::Scan {
+                plate,
+                init: one(init)?,
+                carry,
+                step: one(step)?,
+            },
             leaf @ (Node::Int(_)
             | Node::Real(_)
             | Node::Var { .. }
@@ -890,7 +916,11 @@ impl Expr {
             | Node::Cholesky(a)
             | Node::Local { def: a, .. }
             | Node::Comp { body: a, .. } => f(a),
-            Node::Bin(_, a, b) | Node::MatMul { lhs: a, rhs: b, .. } => {
+            Node::Bin(_, a, b)
+            | Node::MatMul { lhs: a, rhs: b, .. }
+            | Node::Scan {
+                init: a, step: b, ..
+            } => {
                 f(a);
                 f(b);
             }
@@ -917,7 +947,9 @@ impl Expr {
             matches!(
                 node,
                 Node::Var {
-                    kind: VarKind::Param | VarKind::Binding { param: true, .. },
+                    kind: VarKind::Param
+                        | VarKind::Binding { param: true, .. }
+                        | VarKind::Carry { param: true },
                     ..
                 }
             )
@@ -934,6 +966,28 @@ impl Expr {
             && let Some((_, idx)) = with.iter().find(|(from, _)| from.var == p.var)
         {
             return Ok(idx.clone());
+        }
+        if let Node::Scan {
+            plate,
+            init,
+            carry,
+            step,
+        } = self.node
+        {
+            let inner: Vec<(Plate, Self)> = with
+                .iter()
+                .filter(|(from, _)| from.var != plate.var)
+                .cloned()
+                .collect();
+            return Ok(Self::new(
+                Node::Scan {
+                    plate,
+                    init: Box::new(init.replace_plates(with)?),
+                    carry,
+                    step: Box::new(step.replace_plates(&inner)?),
+                },
+                self.ty,
+            ));
         }
         self.map_children(&mut |child| child.replace_plates(with))
     }

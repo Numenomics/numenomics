@@ -139,6 +139,13 @@ indexed *structurally*: `X * beta` → `X[i] @ beta`, `alpha[g]` → `alpha[g[i]
   triangular, because Stan ignores the upper triangle.
 - A covariance or precision that depends on parameters must be symmetric by
   construction, because Stan rejects one that is not.
+- `cov_matrix[D]`, `corr_matrix[D]`, and `cholesky_factor_cov[D]` (or `[M, N]`)
+  are accepted in `data` (emitted as `real[D, D]` / `real[M, N]`; a square
+  `cholesky_factor_cov[D]` is a proven Cholesky factor by Stan's data validation)
+  and in `generated quantities` (emitted or omitted with a warning per §9). In
+  `parameters`, they are `Unsupported` because `.num` has no support bijector for
+  them; in `transformed parameters` and `model`, parameter-dependent assignments
+  to them are `Unsupported` because their runtime constraint cannot be dropped.
 - The hyperparameters of a kernel and the arguments of a CDF must be provably
   valid.
 - `variance(y)` and `sd(y)` are 0 for a single element, as in Stan.
@@ -156,7 +163,7 @@ The right-hand side splits at `+` and `-` when a term is a density call.
 | `d_lccdf(y \| ...)` / `d_lcdf(y \| ...)` | `observe y ~ d(...) \| cens(y, _)` / `cens(_, y)` |
 | free of parameters | dropped as a constant, with a warning |
 | any other expression | `potential(vars) += expr`, plated if it is a vector |
-| a density call inside another expression | `Unsupported` |
+| scalar normalized `d_lpdf(y \| ...)` inside an expression | exact closed-form `.num` expression for `normal`, `std_normal`, `cauchy`, `double_exponential`, `exponential`, `lognormal` when all arguments are scalar and domain bounds are proven by `range.rs` (including outcome support even for fixed/data inputs: `y >= 0` for `exponential_lpdf` and `y > 0` for `lognormal_lpdf`, since Stan returns `LOG_ZERO` rather than rejecting the draw inside expressions such as `log_mix`); `*_lupdf`, vector reductions, and other families remain `Unsupported` |
 
 Weights in data need a declaration that says so: `vector<lower=0>[N] w`.
 
@@ -176,6 +183,18 @@ bounds that are free of parameters it is `uniform(a, b)`, and on a simplex it is
 `for (n in 1:N) p[n] = f(n);` becomes the binding `p = f(...)` when `f` can be
 written over whole vectors. If not, `f(n)` is inlined where `p[n]` is used.
 Loop-local variables become bindings inside the plate.
+
+A first-order 1D recurrence written as `x[1] = init;` followed by
+`for (t in 2:T) { ... x[t] = step(t, x[t - 1]); }` (optionally with non-recursive
+auxiliary 1D helpers `h[1] = ...; h[t] = ...;` defined before `x[t]`) becomes
+`scan_all t in T init init_val with |prev| { select(t == 0, init_val, step) }`
+with `T` declared `seq`, provided `x` has no other assignments, reads of `x` in
+the loop are solely `x[t - 1]`, and both `init_val` and `step` (evaluated with
+conservative `prev ∈ (-∞, +∞)`) are proven defined and satisfy any declared
+constraint on `x`. When a local residual `err` is defined elementwise as
+`y - loc` for parameter-free data `y`, a location-family likelihood
+`err ~ d(m, ...)` (for `normal`, `cauchy`, `student_t`, `double_exponential`)
+lowers identically to `observe y ~ d(loc + m, ...)`.
 
 A variable whose definition has no `.num` form is an error in `transformed
 parameters` and `model`, even if nothing reads it: its definition may call a

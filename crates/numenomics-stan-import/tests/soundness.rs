@@ -1675,3 +1675,436 @@ fn invalid_draws_stay_invalid() {
     }
     assert_model_refused("target += normal_cdf(0 | 0, x);", "normal_cdf");
 }
+
+fn normal_lpdf(y: f64, mu: f64, sigma: f64) -> f64 {
+    -0.5 * (2.0 * std::f64::consts::PI).ln() - sigma.ln() - 0.5 * ((y - mu) / sigma).powi(2)
+}
+
+#[test]
+fn matrix_constrained_types_work_in_data_and_gq_and_refuse_in_parameters() {
+    // `cov_matrix`, `corr_matrix`, and square `cholesky_factor_cov` in `data {}`,
+    // plus `corr_matrix` in `generated quantities {}` (as in `hier_2pl.stan`).
+    let stan = r"
+data {
+  int<lower=1> D;
+  vector[D] y;
+  cov_matrix[D] Sigma;
+  cholesky_factor_cov[D] L;
+  corr_matrix[D] R;
+}
+parameters {
+  vector[D] mu;
+  cholesky_factor_corr[D] L_Omega;
+}
+model {
+  mu ~ std_normal();
+  L_Omega ~ lkj_corr_cholesky(2);
+  y ~ multi_normal(mu, Sigma);
+  y ~ multi_normal_cholesky(mu, L);
+}
+generated quantities {
+  corr_matrix[D] Omega;
+  Omega = multiply_lower_tri_self_transpose(L_Omega);
+}
+";
+    let imported = import(stan);
+    // `corr_matrix` in `generated quantities` parses cleanly and omits `L @ L'` with a warning per §9.
+    assert!(
+        imported
+            .warnings
+            .iter()
+            .any(|w| w.contains("generated quantity `Omega` is omitted")),
+        "expected omission warning for `Omega`, got {:?}",
+        imported.warnings
+    );
+    // Verify exact density at two points against closed-form 2D MVN with L = diag(1, 2), Sigma = diag(1, 4).
+    let data = DataEnv::new()
+        .with_dim("D", 2)
+        .with_reals("y", vec![0.5, -1.0])
+        .with_reals("Sigma", vec![1.0, 0.0, 0.0, 4.0])
+        .with_reals("L", vec![1.0, 0.0, 0.0, 2.0])
+        .with_reals("R", vec![1.0, 0.0, 0.0, 1.0]);
+    let l_id = vec![1.0, 0.0, 0.0, 1.0];
+    let points = [[0.0, 0.0], [0.4, -0.7], [-1.1, 0.3]].map(|mu| {
+        let lp_mu = std_normal(mu[0]) + std_normal(mu[1]);
+        // Two identical MVNs with Sigma = L L^T = diag(1, 4):
+        let lp_y = 2.0 * (normal_lpdf(0.5, mu[0], 1.0) + normal_lpdf(-1.0, mu[1], 2.0));
+        (
+            ParamEnv::new()
+                .with_reals("mu", mu.to_vec())
+                .with_reals("L_Omega", l_id.clone()),
+            lp_mu + lp_y,
+        )
+    });
+    assert_same_density(&imported, &data, &points);
+
+    // Parameter declarations of `cov_matrix`, `corr_matrix`, `cholesky_factor_cov` MUST refuse.
+    for (decl, expected) in [
+        ("cov_matrix[2] S;", "cov_matrix parameter"),
+        ("corr_matrix[2] R;", "corr_matrix parameter"),
+        ("cholesky_factor_cov[2] L;", "cholesky_factor_cov parameter"),
+    ] {
+        let (construct, ..) = refused(&format!("parameters {{ {decl} }} model {{ }}"));
+        assert!(construct.contains(expected), "`{decl}` gave `{construct}`");
+    }
+
+    // Parameter-dependent `cov_matrix` in `transformed parameters` MUST refuse (unverified SPD constraint).
+    let (construct, ..) = refused(
+        "data { matrix[2, 2] M; } parameters { real<lower=0> x; }
+         transformed parameters { cov_matrix[2] S = x * M; }
+         model { x ~ exponential(1); }",
+    );
+    assert!(
+        construct.contains("constraint on transformed parameter"),
+        "got `{construct}`"
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn scalar_lpdf_expressions_match_stan_and_require_valid_domains() {
+    // 1. Exact `low_dim_gauss_mix` pattern (`log_mix` + `normal_lpdf`).
+    let stan = r"
+data {
+  int<lower=1> N;
+  vector[N] y;
+}
+parameters {
+  ordered[2] mu;
+  array[2] real<lower=0> sigma;
+  real<lower=0, upper=1> theta;
+}
+model {
+  sigma ~ normal(0, 2);
+  mu ~ normal(0, 2);
+  theta ~ beta(5, 5);
+  for (n in 1 : N) {
+    target += log_mix(theta, normal_lpdf(y[n] | mu[1], sigma[1]),
+                      normal_lpdf(y[n] | mu[2], sigma[2]));
+  }
+}
+";
+    let imported = import(stan);
+    let ys = vec![-1.2, 0.3, 2.1];
+    let data = DataEnv::new().with_dim("N", 3).with_reals("y", ys.clone());
+    let points = [
+        ([-0.8, 1.5], [0.7, 1.3], 0.35),
+        ([0.1, 2.2], [1.4, 0.5], 0.72),
+    ]
+    .map(|(mu, sig, th): ([f64; 2], [f64; 2], f64)| {
+        let mut lp = normal_lpdf(sig[0], 0.0, 2.0)
+            + normal_lpdf(sig[1], 0.0, 2.0)
+            + normal_lpdf(mu[0], 0.0, 2.0)
+            + normal_lpdf(mu[1], 0.0, 2.0)
+            + 4.0 * th.ln()
+            + 4.0 * (1.0 - th).ln();
+        for &y in &ys {
+            let a = th.ln() + normal_lpdf(y, mu[0], sig[0]);
+            let b = (1.0 - th).ln() + normal_lpdf(y, mu[1], sig[1]);
+            let m = a.max(b);
+            lp += m + ((a - m).exp() + (b - m).exp()).ln();
+        }
+        (
+            ParamEnv::new()
+                .with_reals("mu", mu.to_vec())
+                .with_reals("sigma", sig.to_vec())
+                .with_reals("theta", vec![th]),
+            lp,
+        )
+    });
+    assert_same_density(&imported, &data, &points);
+
+    // 2. Mixed-family `log_mix` verifies exact normalizing constants across all 6 scalar `_lpdf` forms.
+    let mixed = r"
+parameters {
+  real<lower=0, upper=1> w;
+  real<lower=0> s;
+  real<lower=0> y_pos;
+}
+model {
+  w ~ beta(2, 2);
+  s ~ exponential(1);
+  y_pos ~ exponential(1);
+  target += log_mix(w, cauchy_lpdf(0.4 | 0, s), double_exponential_lpdf(0.4 | 0, s));
+  target += log_mix(w, exponential_lpdf(y_pos | s), lognormal_lpdf(y_pos | 0, s));
+  target += log_mix(w, std_normal_lpdf(y_pos), normal_lpdf(y_pos | 0, s));
+}
+";
+    let imp_mix = import(mixed);
+    let log_mix_f = |w: f64, a: f64, b: f64| {
+        let la = w.ln() + a;
+        let lb = (1.0 - w).ln() + b;
+        let m = la.max(lb);
+        m + ((la - m).exp() + (lb - m).exp()).ln()
+    };
+    let pts_mix = [(0.3_f64, 0.8_f64, 1.4_f64), (0.75, 1.9, 0.5)].map(|(w, s, yp)| {
+        let mut lp = w.ln() + (1.0 - w).ln() - s - yp;
+        let cauchy = -std::f64::consts::PI.ln() - s.ln() - (1.0 + (0.4 / s).powi(2)).ln();
+        let laplace = -std::f64::consts::LN_2 - s.ln() - 0.4 / s;
+        let expon = s.ln() - s * yp;
+        let logn = -0.5 * (2.0 * std::f64::consts::PI).ln()
+            - s.ln()
+            - yp.ln()
+            - 0.5 * (yp.ln() / s).powi(2);
+        lp += log_mix_f(w, cauchy, laplace);
+        lp += log_mix_f(w, expon, logn);
+        lp += log_mix_f(w, std_normal(yp), normal_lpdf(yp, 0.0, s));
+        (
+            ParamEnv::new()
+                .with_reals("w", vec![w])
+                .with_reals("s", vec![s])
+                .with_reals("y_pos", vec![yp]),
+            lp,
+        )
+    });
+    assert_same_density(&imp_mix, &DataEnv::new(), &pts_mix);
+
+    // 3. Domain & normalization soundness refusals:
+    // - Unbounded scale inside `normal_lpdf`
+    assert_model_refused(
+        "target += log_mix(0.5, normal_lpdf(0 | 0, x), 0);",
+        "normal_lpdf",
+    );
+    // - Unnormalized `normal_lupdf` inside expression (drops constants, would distort mixture weights!)
+    assert_model_refused(
+        "target += log_mix(0.5, normal_lupdf(0 | 0, 1), 0);",
+        "inside an expression",
+    );
+    // - Vector `normal_lpdf` inside expression
+    let (c, ..) = refused(
+        "data { vector[3] y; } parameters { real a; }
+         model { a ~ std_normal(); target += log_mix(0.5, normal_lpdf(y | a, 1), 0); }",
+    );
+    assert!(c.contains("inside an expression"), "got `{c}`");
+
+    // 4. Fixed/data outcome support boundaries inside `log_mix` (Astra P1):
+    // - `lognormal_lpdf(0 | a, 1)` returns `LOG_ZERO` in Stan while `.num` faults on `log(0)` -> refuse!
+    let (c, ..) = refused(
+        "parameters { real a; }
+         model { a ~ std_normal(); target += log_mix(0.5, lognormal_lpdf(0 | a, 1), normal_lpdf(0 | a, 1)); }",
+    );
+    assert!(c.contains("lognormal_lpdf"), "got `{c}`");
+    // - Data `<lower=0>` can equal 0 -> `lognormal_lpdf` must refuse it inside an expression!
+    let (c, ..) = refused(
+        "data { real<lower=0> y; } parameters { real a; }
+         model { a ~ std_normal(); target += log_mix(0.5, lognormal_lpdf(y | a, 1), normal_lpdf(y | a, 1)); }",
+    );
+    assert!(c.contains("lognormal_lpdf"), "got `{c}`");
+    // - Negative fixed outcome in `exponential_lpdf(-1 | a)` returns `LOG_ZERO` in Stan -> refuse!
+    let (c, ..) = refused(
+        "parameters { real<lower=0> a; }
+         model { a ~ exponential(1); target += log_mix(0.5, exponential_lpdf(-1 | a), normal_lpdf(0 | a, 1)); }",
+    );
+    assert!(c.contains("exponential_lpdf"), "got `{c}`");
+    // - Unbounded fixed data in `exponential_lpdf(y | a)` -> refuse!
+    let (c, ..) = refused(
+        "data { real y; } parameters { real<lower=0> a; }
+         model { a ~ exponential(1); target += log_mix(0.5, exponential_lpdf(y | a), normal_lpdf(0 | a, 1)); }",
+    );
+    assert!(c.contains("exponential_lpdf"), "got `{c}`");
+
+    // - Positive fixed outcomes `1.5` (and `0` for `exponential_lpdf`) MUST import and match Stan exactly!
+    let fixed_pos = r"
+parameters {
+  real a;
+  real<lower=0> s;
+}
+model {
+  a ~ std_normal();
+  s ~ exponential(1);
+  target += log_mix(0.5, lognormal_lpdf(1.5 | a, 1), normal_lpdf(1.5 | a, 1));
+  target += log_mix(0.5, exponential_lpdf(1.5 | s), exponential_lpdf(0 | s));
+}
+";
+    let imp_fixed = import(fixed_pos);
+    let pts_fixed = [(0.3_f64, 1.2_f64), (-0.7, 0.5)].map(|(a, s)| {
+        let ln15 = 1.5_f64.ln();
+        let logn15 = -0.5 * (2.0 * std::f64::consts::PI).ln() - ln15 - 0.5 * (ln15 - a).powi(2);
+        let lp = std_normal(a) - s
+            + log_mix_f(0.5, logn15, normal_lpdf(1.5, a, 1.0))
+            + log_mix_f(0.5, s.ln() - 1.5 * s, s.ln());
+        (
+            ParamEnv::new()
+                .with_reals("a", vec![a])
+                .with_reals("s", vec![s]),
+            lp,
+        )
+    });
+    assert_same_density(&imp_fixed, &DataEnv::new(), &pts_fixed);
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn first_order_recurrence_lowers_to_scan_all_and_matches_stan() {
+    // 1. ARMA(1, 1) with helper `nu` + recursive `err` + additive data-residual likelihood `err ~ normal(0, sigma)`.
+    let arma = r"
+data {
+  int<lower=1> T;
+  array[T] real y;
+}
+parameters {
+  real mu;
+  real phi;
+  real theta;
+  real<lower=0> sigma;
+}
+model {
+  vector[T] nu;
+  vector[T] err;
+  mu ~ normal(0, 10);
+  phi ~ normal(0, 2);
+  theta ~ normal(0, 2);
+  sigma ~ cauchy(0, 2.5);
+  nu[1] = mu + phi * mu;
+  err[1] = y[1] - nu[1];
+  for (t in 2 : T) {
+    nu[t] = mu + phi * y[t - 1] + theta * err[t - 1];
+    err[t] = y[t] - nu[t];
+  }
+  err ~ normal(0, sigma);
+}
+";
+    let imp_arma = import(arma);
+    assert!(imp_arma.num_source.contains("scan_all"));
+    for ys in [vec![1.2], vec![1.2, -0.4, 0.8, 1.5, -0.9]] {
+        let data = DataEnv::new()
+            .with_dim("T", ys.len())
+            .with_reals("y", ys.clone());
+        let points = [
+            (0.3_f64, 0.5_f64, -0.2_f64, 1.1_f64),
+            (-0.7, -0.3, 0.4, 0.6),
+        ]
+        .map(|(mu, phi, th, sig)| {
+            let mut lp =
+                normal_lpdf(mu, 0.0, 10.0) + normal_lpdf(phi, 0.0, 2.0) + normal_lpdf(th, 0.0, 2.0)
+                    - (1.0 + (sig / 2.5).powi(2)).ln();
+            let mut prev_err = ys[0] - (mu + phi * mu);
+            lp += normal_lpdf(prev_err, 0.0, sig);
+            for t in 1..ys.len() {
+                let nu_t = mu + phi * ys[t - 1] + th * prev_err;
+                let err_t = ys[t] - nu_t;
+                lp += normal_lpdf(err_t, 0.0, sig);
+                prev_err = err_t;
+            }
+            (
+                ParamEnv::new()
+                    .with_reals("mu", vec![mu])
+                    .with_reals("phi", vec![phi])
+                    .with_reals("theta", vec![th])
+                    .with_reals("sigma", vec![sig]),
+                lp,
+            )
+        });
+        assert_same_density(&imp_arma, &data, &points);
+    }
+
+    // 2. GARCH(1, 1) with proper priors: `sqrt(alpha0 + alpha1*(y[t-1]-mu)^2 + beta1*sigma[t-1]^2)`.
+    let garch = r"
+data {
+  int<lower=1> T;
+  array[T] real y;
+  real<lower=0> sigma1;
+}
+parameters {
+  real mu;
+  real<lower=0> alpha0;
+  real<lower=0, upper=1> alpha1;
+  real<lower=0, upper=(1 - alpha1)> beta1;
+}
+model {
+  mu ~ normal(0, 5);
+  alpha0 ~ exponential(1);
+  alpha1 ~ beta(2, 2);
+  beta1 ~ uniform(0, 1 - alpha1);
+  array[T] real sigma;
+  sigma[1] = sigma1;
+  for (t in 2 : T) {
+    sigma[t] = sqrt(alpha0 + alpha1 * square(y[t - 1] - mu) + beta1 * square(sigma[t - 1]));
+  }
+  y ~ normal(mu, sigma);
+}
+";
+    let imp_garch = import(garch);
+    assert!(imp_garch.num_source.contains("scan_all"));
+    let ys = vec![0.5, -1.3, 0.9, 2.1, -0.4];
+    let sigma1 = 0.8_f64;
+    let data = DataEnv::new()
+        .with_dim("T", ys.len())
+        .with_reals("y", ys.clone())
+        .with_reals("sigma1", vec![sigma1]);
+    let points =
+        [(0.2_f64, 0.4_f64, 0.3_f64, 0.5_f64), (-0.5, 1.1, 0.2, 0.4)].map(|(mu, a0, a1, b1)| {
+            let mut lp =
+                normal_lpdf(mu, 0.0, 5.0) - a0 + a1.ln() + (1.0 - a1).ln() - (1.0 - a1).ln();
+            let mut prev_s = sigma1;
+            lp += normal_lpdf(ys[0], mu, prev_s);
+            for t in 1..ys.len() {
+                let s_t = (a0 + a1 * (ys[t - 1] - mu).powi(2) + b1 * prev_s.powi(2)).sqrt();
+                lp += normal_lpdf(ys[t], mu, s_t);
+                prev_s = s_t;
+            }
+            (
+                ParamEnv::new()
+                    .with_reals("mu", vec![mu])
+                    .with_reals("alpha0", vec![a0])
+                    .with_reals("alpha1", vec![a1])
+                    .with_reals("beta1", vec![b1]),
+                lp,
+            )
+        });
+    assert_same_density(&imp_garch, &data, &points);
+
+    // 3. Recurrence soundness refusals:
+    // - Unbounded `alpha0` can make `sqrt` negative -> must refuse!
+    let (c, ..) = refused(
+        "data { int<lower=1> T; array[T] real y; real<lower=0> sigma1; }
+         parameters { real alpha0; }
+         model {
+           alpha0 ~ std_normal();
+           array[T] real s;
+           s[1] = sigma1;
+           for (t in 2:T) s[t] = sqrt(alpha0 + square(s[t - 1]));
+           y ~ normal(0, s);
+         }",
+    );
+    assert!(c.contains("may be undefined"), "got `{c}`");
+
+    // - Lag-2 recurrence `x[t - 2]` -> must refuse!
+    refused(
+        "data { int<lower=1> T; array[T] real y; }
+         parameters { real phi; }
+         model {
+           phi ~ std_normal();
+           vector[T] x;
+           x[1] = 0;
+           for (t in 2:T) x[t] = phi * x[t - 2];
+           y ~ normal(x, 1);
+         }",
+    );
+}
+
+#[test]
+fn target_lpdf_on_transformed_expr_matches_stan() {
+    let stan = r"
+parameters {
+  real x;
+  real<lower=0> s;
+}
+model {
+  x ~ std_normal();
+  s ~ exponential(1);
+  target += normal_lpdf(2 * x + 1 | 0, s);
+}
+";
+    let imported = import(stan);
+    let points = [(0.3, 1.2), (-0.8, 0.7)].map(|(x, s)| {
+        let lp = std_normal(x) - s + normal_lpdf(2.0 * x + 1.0, 0.0, s);
+        (
+            ParamEnv::new()
+                .with_reals("x", vec![x])
+                .with_reals("s", vec![s]),
+            lp,
+        )
+    });
+    assert_same_density(&imported, &DataEnv::new(), &points);
+}

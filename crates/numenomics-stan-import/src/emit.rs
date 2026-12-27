@@ -298,6 +298,9 @@ struct Emitter {
     globals: BTreeSet<String>,
     /// Every declared Stan name; generated plate variables avoid them.
     idents: BTreeSet<String>,
+    /// Local residual bindings `err = y - loc` (parameter-free data `y`) eligible for exact
+    /// location-family rewrite `err ~ d(m, ...)` -> `observe y ~ d(loc + m, ...)`.
+    residuals: BTreeMap<String, (Expr, Expr)>,
     /// Variables without a `.num` form. Using one is an error, so those left
     /// when the model is complete are unused.
     omitted: Vec<(String, StanImportError)>,
@@ -346,6 +349,8 @@ pub(crate) fn emit_num(
             functions: program.functions.clone(),
             reads: BTreeSet::new(),
             need: Need::EveryDraw,
+            recurrence_carry: None,
+            recurrence_step_helpers: BTreeMap::new(),
         },
         block: Block::TransformedData,
         loops: Vec::new(),
@@ -359,6 +364,7 @@ pub(crate) fn emit_num(
         facts: Facts::default(),
         globals,
         idents,
+        residuals: BTreeMap::new(),
         omitted: Vec::new(),
         warnings: Vec::new(),
     };
@@ -437,6 +443,7 @@ impl Emitter {
         // Data can lie on a bound.
         match decl.ty.base {
             StanBaseType::Simplex => Range::closed(0.0, 1.0),
+            StanBaseType::CorrMatrix => Range::closed(-1.0, 1.0),
             StanBaseType::PositiveOrdered => Range::NONNEGATIVE,
             _ => Range::closed(lo, hi),
         }
@@ -514,6 +521,27 @@ impl Emitter {
                 return refuse(
                     "positive_ordered",
                     "`.num` has `ordered[K]` without a lower bound; model the logarithm as `ordered`",
+                )
+                .map_err(|r| r.at(decl.line));
+            }
+            (StanBaseType::CovMatrix, _) => {
+                return refuse(
+                    "cov_matrix parameter",
+                    "`.num` has no `cov_matrix` parameter bijector; parameterize via `chol_corr` + positive scales (`diag(tau) @ L`)",
+                )
+                .map_err(|r| r.at(decl.line));
+            }
+            (StanBaseType::CorrMatrix, _) => {
+                return refuse(
+                    "corr_matrix parameter",
+                    "`.num` has no `corr_matrix` parameter bijector; use `cholesky_factor_corr`",
+                )
+                .map_err(|r| r.at(decl.line));
+            }
+            (StanBaseType::CholeskyFactorCov, _) => {
+                return refuse(
+                    "cholesky_factor_cov parameter",
+                    "`.num` has no `cholesky_factor_cov` parameter bijector; use `cholesky_factor_corr` with positive scales",
                 )
                 .map_err(|r| r.at(decl.line));
             }
@@ -619,7 +647,7 @@ impl Emitter {
                 indices,
                 value,
                 line,
-            } => self.assignment(target, indices, value, *line),
+            } => self.assignment(target, indices, value, *line, rest),
             StanStmt::VarPlusEq { name, expr, line } => {
                 match self.scope.names.get(name) {
                     Some(Name::Accumulator) => {}
@@ -695,6 +723,12 @@ impl Emitter {
         line: usize,
     ) -> Res<()> {
         let at = |r: Refusal| r.at(line);
+        if is_two(start)
+            && self.loops.is_empty()
+            && self.try_recurrence_loop(var, end, body, line)?
+        {
+            return Ok(());
+        }
         if !is_one(start) {
             return refuse(
                 "for loop starting != 1",
@@ -743,6 +777,293 @@ impl Emitter {
             None => self.scope.names.remove(var),
         };
         result
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn try_recurrence_loop(
+        &mut self,
+        var: &str,
+        end: &StanExpr,
+        body: &[StanStmt],
+        line: usize,
+    ) -> Res<bool> {
+        struct RecurrenceEntry<'a> {
+            name: &'a str,
+            value: &'a StanExpr,
+            line: usize,
+            ty: Ty,
+            decl: Box<StanDecl>,
+            init: Expr,
+        }
+        if body.is_empty() {
+            return Ok(false);
+        }
+        let at = |r: Refusal| r.at(line);
+        let Ok(dim) = self.scope.dims.resolve(end) else {
+            return Ok(false);
+        };
+
+        // Every statement in the loop must be `target[var] = value` for a distinct
+        // `Name::RecurrenceInit` 1D variable declared over `dim`.
+        let mut entries: Vec<RecurrenceEntry<'_>> = Vec::new();
+        let mut seen_targets = BTreeSet::new();
+        for stmt in body {
+            let StanStmt::Assign {
+                target,
+                indices,
+                value,
+                line: sline,
+            } = stmt
+            else {
+                return Ok(false);
+            };
+            let [StanIndex::At(idx)] = indices.as_slice() else {
+                return Ok(false);
+            };
+            if !matches!(strip_parens(idx), StanExpr::Ident(id) if id == var) {
+                return Ok(false);
+            }
+            if !seen_targets.insert(target.as_str()) {
+                return Ok(false);
+            }
+            let Some(Name::RecurrenceInit { ty, decl, init }) = self.scope.names.get(target) else {
+                return Ok(false);
+            };
+            if ty.dims() != [dim.clone()] {
+                return Ok(false);
+            }
+            entries.push(RecurrenceEntry {
+                name: target.as_str(),
+                value,
+                line: *sline,
+                ty: ty.clone(),
+                decl: decl.clone(),
+                init: init.clone(),
+            });
+        }
+
+        // Identify which recurrence targets are read at `[var - 1]` inside the loop body.
+        let mut lagged = BTreeSet::new();
+        for entry in &entries {
+            collect_lagged_targets(entry.value, var, &seen_targets, &mut lagged);
+        }
+        if lagged.len() != 1 {
+            return Ok(false);
+        }
+        let state_var = lagged.into_iter().next().expect("len == 1").to_owned();
+
+        check_name(var).map_err(at)?;
+        if self.globals.contains(var) || self.is_loop_var(var) {
+            return Err(redeclared(var, line));
+        }
+        if self.scope.dims.is_alias(var) || self.leaves.iter().any(|l| l.defines() == Some(var)) {
+            return refuse(
+                format!("loop variable named like the variable {var}"),
+                "`.num` has one scope for both; rename one of them",
+            )
+            .map_err(at);
+        }
+
+        let plate = Plate {
+            var: var.to_owned(),
+            dim: dim.clone(),
+        };
+        let mut carry_name = format!("prev_{state_var}");
+        while self.idents.contains(&carry_name) || self.globals.contains(&carry_name) {
+            carry_name.push('_');
+        }
+        self.idents.insert(carry_name.clone());
+
+        let state_entry = entries
+            .iter()
+            .find(|e| e.name == state_var)
+            .expect("state_var in entries");
+        let (state_line, state_ty, state_decl, state_init) = (
+            state_entry.line,
+            state_entry.ty.clone(),
+            state_entry.decl.clone(),
+            state_entry.init.clone(),
+        );
+        let state_el_ty = state_ty.first_removed();
+
+        let shadowed = self
+            .scope
+            .names
+            .insert(var.to_owned(), Name::Value(Expr::plate(&plate)));
+
+        // Translate step expressions: first with `param = false`, then re-run with `param = true`
+        // if any input depends on parameters so `range.rs` proves definedness conservatively.
+        let translate_pass = |this: &mut Self, carry_param: bool| -> Res<Expr> {
+            let carry_expr = Expr::new(
+                Node::Var {
+                    name: carry_name.clone(),
+                    kind: VarKind::Carry { param: carry_param },
+                    range: Range::ALL,
+                },
+                state_el_ty.clone(),
+            );
+            this.scope.recurrence_carry = Some((state_var.clone(), var.to_owned(), carry_expr));
+            this.scope.recurrence_step_helpers.clear();
+            let mut state_step = None;
+            for entry in &entries {
+                let raw = this.scope.expr(entry.value, entry.line)?;
+                let step = assign(&entry.ty.first_removed(), raw).map_err(|r| r.at(entry.line))?;
+                if entry.name == state_var {
+                    state_step = Some(step);
+                } else {
+                    this.scope
+                        .recurrence_step_helpers
+                        .insert(entry.name.to_owned(), (var.to_owned(), step));
+                }
+            }
+            this.scope.recurrence_carry = None;
+            this.scope.recurrence_step_helpers.clear();
+            Ok(state_step.expect("state_var translated"))
+        };
+
+        let step_result = translate_pass(self, false).and_then(|step| {
+            if state_init.depends_on_param() || step.depends_on_param() {
+                translate_pass(self, true)
+            } else {
+                Ok(step)
+            }
+        });
+        let state_step = match step_result {
+            Ok(s) => s,
+            Err(err) => {
+                self.scope.recurrence_carry = None;
+                self.scope.recurrence_step_helpers.clear();
+                match shadowed {
+                    Some(previous) => self.scope.names.insert(var.to_owned(), previous),
+                    None => self.scope.names.remove(var),
+                };
+                return self.refuse_name(&state_var, err).map(|()| true);
+            }
+        };
+
+        // Check definedness and declared constraints on both base case and inductive step.
+        let init_range = self.enforced_range(&state_decl, &state_init);
+        let step_range = init_range.and_then(|ir| {
+            let sr = self.enforced_range(&state_decl, &state_step)?;
+            Ok(ir.join(sr))
+        });
+        let scan_range = match step_range {
+            Ok(r) => r,
+            Err(err) => {
+                match shadowed {
+                    Some(previous) => self.scope.names.insert(var.to_owned(), previous),
+                    None => self.scope.names.remove(var),
+                };
+                return self.refuse_name(&state_var, err).map(|()| true);
+            }
+        };
+        if !state_init.is_defined(Need::EveryDraw) || !state_step.is_defined(Need::EveryDraw) {
+            match shadowed {
+                Some(previous) => self.scope.names.insert(var.to_owned(), previous),
+                None => self.scope.names.remove(var),
+            };
+            return self
+                .refuse_name(
+                    &state_var,
+                    Refusal::new(
+                        format!("recurrence {state_var} that may be undefined"),
+                        "both the initial value and recurrence step must be defined for every draw",
+                    )
+                    .at(state_line),
+                )
+                .map(|()| true);
+        }
+
+        let scan_expr = Expr::new(
+            Node::Scan {
+                plate: plate.clone(),
+                init: Box::new(state_init.clone()),
+                carry: carry_name.clone(),
+                step: Box::new(state_step.clone()),
+            },
+            state_ty.clone(),
+        );
+        self.bind(&state_var, scan_expr, scan_range, state_line);
+
+        // If `state_var` is an exact additive data residual `y - loc` (parameter-free data `y`),
+        // record `(y, loc)` so `state_var ~ normal(m, s)` lowers cleanly to `observe y ~ normal(loc + m, s)`.
+        if let Some(Name::Value(bound_state)) = self.scope.names.get(&state_var).cloned()
+            && let Some((data_y, rhs_1, rhs_t)) =
+                extract_data_residual(&state_init, &state_step, &plate)
+        {
+            let lag_idx = Expr::bin(BinOp::Sub, Expr::plate(&plate), Expr::int(1))
+                .expect("plate - 1 is scalar");
+            if let Ok(state_lag) = bound_state.at(0, lag_idx)
+                && let Ok(rhs_t_bound) = replace_carry_with_expr(rhs_t, &carry_name, &state_lag)
+                && let Ok(is_first) = Expr::bin(BinOp::Eq, Expr::plate(&plate), Expr::int(1))
+                && let Ok(loc_body) = Expr::map("select", vec![is_first, rhs_1, rhs_t_bound])
+            {
+                let mut fresh = self.new_frame(plate.clone());
+                let _ = write!(fresh.plate.var, "#{}", fresh.id);
+                if let Ok(renamed) =
+                    loc_body.replace_plates(&[(plate.clone(), Expr::plate(&fresh.plate))])
+                {
+                    let loc_comp = Expr::new(
+                        Node::Comp {
+                            vars: vec![fresh.plate],
+                            body: Box::new(renamed),
+                        },
+                        state_ty.clone(),
+                    );
+                    self.residuals.insert(state_var.clone(), (data_y, loc_comp));
+                }
+            }
+        }
+
+        // Now bind any auxiliary non-recursive helpers in the loop using the bound `state_var`.
+        for RecurrenceEntry {
+            name,
+            value,
+            line: sline,
+            ty,
+            decl,
+            init,
+        } in &entries
+        {
+            if *name == state_var {
+                continue;
+            }
+            let h_res = self
+                .scope
+                .expr(value, *sline)
+                .and_then(|v| assign(&ty.first_removed(), v).map_err(|r| r.at(*sline)))
+                .and_then(|step| {
+                    let is_first = Expr::bin(BinOp::Eq, Expr::plate(&plate), Expr::int(1))
+                        .map_err(|r| r.at(*sline))?;
+                    let body_sel = Expr::map("select", vec![is_first, init.clone(), step.clone()])
+                        .map_err(|r| r.at(*sline))?;
+                    let r1 = self.enforced_range(decl, init)?;
+                    let r2 = self.enforced_range(decl, &step)?;
+                    let mut fresh = self.new_frame(plate.clone());
+                    let _ = write!(fresh.plate.var, "#{}", fresh.id);
+                    let renamed = body_sel
+                        .replace_plates(&[(plate.clone(), Expr::plate(&fresh.plate))])
+                        .map_err(|r| r.at(*sline))?;
+                    let comp = Expr::new(
+                        Node::Comp {
+                            vars: vec![fresh.plate],
+                            body: Box::new(renamed),
+                        },
+                        ty.clone(),
+                    );
+                    Ok((comp, r1.join(r2)))
+                });
+            match h_res {
+                Ok((comp, range)) => self.bind(name, comp, range, *sline),
+                Err(err) => self.refuse_name(name, err)?,
+            }
+        }
+
+        match shadowed {
+            Some(previous) => self.scope.names.insert(var.to_owned(), previous),
+            None => self.scope.names.remove(var),
+        };
+        Ok(true)
     }
 
     fn is_loop_var(&self, name: &str) -> bool {
@@ -799,7 +1120,12 @@ impl Emitter {
             }
             return Ok(());
         }
-        if writes.total() + usize::from(decl.init.is_some()) > 1 {
+        let is_recurrence = writes.assigned == 2
+            && writes.accumulated == 0
+            && decl.init.is_none()
+            && self.loops.is_empty()
+            && is_recurrence_in_rest(name, rest);
+        if writes.total() + usize::from(decl.init.is_some()) > 1 && !is_recurrence {
             // The construct around the writes explains more than their number.
             for stmt in rest {
                 if let StanStmt::Unsupported {
@@ -835,7 +1161,7 @@ impl Emitter {
             Err(err) => return self.refuse_name(name, err),
         }
         match &decl.init {
-            Some(init) => self.assignment(name, &[], init, decl.line),
+            Some(init) => self.assignment(name, &[], init, decl.line, rest),
             None => Ok(()),
         }
     }
@@ -846,7 +1172,30 @@ impl Emitter {
         indices: &[StanIndex],
         value: &StanExpr,
         line: usize,
+        rest: &[StanStmt],
     ) -> Res<()> {
+        if self.loops.is_empty()
+            && let [StanIndex::At(idx)] = indices
+            && is_one(idx)
+            && has_recurrence_loop_for(target, rest)
+            && let Some(Name::Declared { ty, depth: 0, decl }) =
+                self.scope.names.get(target).cloned()
+            && ty.dims().len() == 1
+        {
+            let res = self
+                .scope
+                .expr(value, line)
+                .and_then(|v| assign(&ty.first_removed(), v).map_err(|r| r.at(line)));
+            match res {
+                Ok(init) => {
+                    self.scope
+                        .names
+                        .insert(target.to_owned(), Name::RecurrenceInit { ty, decl, init });
+                    return Ok(());
+                }
+                Err(err) => return self.refuse_name(target, err),
+            }
+        }
         let result = match self.scope.names.get(target).cloned() {
             Some(Name::Declared { ty, depth, decl }) => self
                 .assigned_value(&ty, depth, indices, value, line)
@@ -905,7 +1254,10 @@ impl Emitter {
             StanBaseType::Simplex => is_softmax(value),
             StanBaseType::Ordered
             | StanBaseType::PositiveOrdered
-            | StanBaseType::CholeskyFactorCorr => false,
+            | StanBaseType::CholeskyFactorCorr
+            | StanBaseType::CovMatrix
+            | StanBaseType::CorrMatrix
+            | StanBaseType::CholeskyFactorCov => false,
             _ => {
                 lower.is_none_or(|lo| known.lo >= lo.range().hi)
                     && upper.is_none_or(|hi| known.hi <= hi.range().lo)
@@ -1405,7 +1757,26 @@ impl Emitter {
             .map_err(at);
         }
 
-        let target = self.scope.expr(target, line)?;
+        let mut target = self.scope.expr(target, line)?;
+        // Exact location-family residual rewrite: `err = y - loc` (data `y`) with `err ~ d(m, ...)`
+        // has identical density to `observe y ~ d(loc + m, ...)`.
+        if matches!(role, Role::Sample(None))
+            && let Node::Var { name, .. } = &target.node
+            && let Some((data_y, loc_expr)) = self.residuals.get(name).cloned()
+            && let Some(loc_idx) = match family {
+                DistFamily::Normal | DistFamily::Cauchy | DistFamily::Laplace => Some(0),
+                DistFamily::StudentT => Some(1),
+                _ => None,
+            }
+            && let Some(old_loc) = args.get(loc_idx).cloned()
+        {
+            target = data_y;
+            args[loc_idx] = if old_loc.is_literal(0.0) {
+                loc_expr
+            } else {
+                Expr::bin(BinOp::Add, loc_expr, old_loc).map_err(at)?
+            };
+        }
         let param = self.target_param(&target);
         // Intrinsic vectors are declared whole; `.num` broadcasts a scalar
         // family over them.
@@ -1449,6 +1820,7 @@ impl Emitter {
             drawn.push(arg.lift_comps().map_err(at)?);
         }
 
+        let is_target_role = matches!(role, Role::Target(_));
         let modifier = match role {
             Role::Target(Some(weight)) => Modifier::Weight(weight),
             Role::Target(None) | Role::Sample(None) => Modifier::None,
@@ -1500,6 +1872,21 @@ impl Emitter {
             return Ok(leaf);
         }
         if target.depends_on_param() {
+            if is_target_role
+                && matches!(density.modifier, Modifier::None | Modifier::Weight(_))
+                && let Ok(mut lp_expr) = crate::functions::lpdf(
+                    dist,
+                    target.clone(),
+                    density.args.clone(),
+                    self.scope.need,
+                )
+            {
+                if let Modifier::Weight(w) = density.modifier {
+                    lp_expr = Expr::bin(BinOp::Mul, w, lp_expr).map_err(at)?;
+                }
+                self.facts.check(&lp_expr).map_err(at)?;
+                return Ok(self.leaf(new, LeafKind::Potential(lp_expr), line));
+            }
             return refuse(
                 "sampling statement on a transformed parameter",
                 "`.num` declares parameters with `~`; put the prior on the parameter itself, or add the log density with `target +=`",
@@ -2166,7 +2553,159 @@ fn is_zero(expr: &StanExpr) -> bool {
 }
 
 fn is_one(expr: &StanExpr) -> bool {
-    matches!(expr, StanExpr::Num(n) if n.is_one())
+    matches!(strip_parens(expr), StanExpr::Num(n) if n.is_one())
+}
+
+fn is_two(expr: &StanExpr) -> bool {
+    matches!(strip_parens(expr), StanExpr::Num(StanNum::Int(2)))
+}
+
+fn is_recurrence_in_rest(name: &str, rest: &[StanStmt]) -> bool {
+    for (idx, stmt) in rest.iter().enumerate() {
+        if let StanStmt::Assign {
+            target, indices, ..
+        } = stmt
+            && target == name
+            && let [StanIndex::At(i)] = indices.as_slice()
+            && is_one(i)
+        {
+            return has_recurrence_loop_for(name, &rest[idx + 1..]);
+        }
+        if Writes::of(name, std::slice::from_ref(stmt)).total() > 0 {
+            return false;
+        }
+    }
+    false
+}
+
+fn has_recurrence_loop_for(name: &str, rest: &[StanStmt]) -> bool {
+    rest.iter().any(|stmt| {
+        if let StanStmt::For {
+            var, start, body, ..
+        } = stmt
+            && is_two(start)
+        {
+            body.iter().any(|s| {
+                matches!(
+                    s,
+                    StanStmt::Assign { target, indices, .. }
+                        if target == name
+                            && matches!(indices.as_slice(), [StanIndex::At(i)] if matches!(strip_parens(i), StanExpr::Ident(id) if id == var))
+                )
+            })
+        } else {
+            false
+        }
+    })
+}
+
+fn collect_lagged_targets<'a>(
+    expr: &'a StanExpr,
+    loop_var: &str,
+    candidates: &BTreeSet<&str>,
+    out: &mut BTreeSet<&'a str>,
+) {
+    match expr {
+        StanExpr::Index { base, indices } => {
+            if let StanExpr::Ident(name) = strip_parens(base)
+                && candidates.contains(name.as_str())
+                && let [StanIndex::At(idx)] = indices.as_slice()
+                && matches!(
+                    strip_parens(idx),
+                    StanExpr::Binary {
+                        op: StanBinOp::Sub,
+                        lhs,
+                        rhs,
+                    } if matches!(strip_parens(lhs), StanExpr::Ident(id) if id == loop_var) && is_one(rhs)
+                )
+            {
+                out.insert(name.as_str());
+            }
+            collect_lagged_targets(base, loop_var, candidates, out);
+            for idx in indices {
+                if let StanIndex::At(e) = idx {
+                    collect_lagged_targets(e, loop_var, candidates, out);
+                }
+            }
+        }
+        StanExpr::Unary { expr: e, .. } | StanExpr::Paren(e) | StanExpr::Transpose(e) => {
+            collect_lagged_targets(e, loop_var, candidates, out);
+        }
+        StanExpr::Binary { lhs, rhs, .. } => {
+            collect_lagged_targets(lhs, loop_var, candidates, out);
+            collect_lagged_targets(rhs, loop_var, candidates, out);
+        }
+        StanExpr::Call { args, .. } => {
+            for a in args {
+                collect_lagged_targets(a, loop_var, candidates, out);
+            }
+        }
+        StanExpr::DistCall { value, args, .. } => {
+            collect_lagged_targets(value, loop_var, candidates, out);
+            for a in args {
+                collect_lagged_targets(a, loop_var, candidates, out);
+            }
+        }
+        StanExpr::Ternary {
+            cond,
+            then,
+            otherwise,
+        } => {
+            collect_lagged_targets(cond, loop_var, candidates, out);
+            collect_lagged_targets(then, loop_var, candidates, out);
+            collect_lagged_targets(otherwise, loop_var, candidates, out);
+        }
+        StanExpr::Num(_) | StanExpr::Ident(_) => {}
+    }
+}
+
+fn extract_data_residual(init: &Expr, step: &Expr, plate: &Plate) -> Option<(Expr, Expr, Expr)> {
+    let Node::Bin(BinOp::Sub, lhs_1, rhs_1) = &init.node else {
+        return None;
+    };
+    let Node::Bin(BinOp::Sub, lhs_t, rhs_t) = &step.node else {
+        return None;
+    };
+    let Node::Index {
+        base: base_1,
+        subs: subs_1,
+    } = &lhs_1.node
+    else {
+        return None;
+    };
+    let Node::Index {
+        base: base_t,
+        subs: subs_t,
+    } = &lhs_t.node
+    else {
+        return None;
+    };
+    if base_1 != base_t || base_1.depends_on_param() || base_1.ty.dims() != [plate.dim.clone()] {
+        return None;
+    }
+    let [Some(idx_1)] = subs_1.as_slice() else {
+        return None;
+    };
+    let [Some(idx_t)] = subs_t.as_slice() else {
+        return None;
+    };
+    if !matches!(idx_1.node, Node::Int(1)) || !matches!(&idx_t.node, Node::Plate(p) if p == plate) {
+        return None;
+    }
+    Some(((**base_1).clone(), (**rhs_1).clone(), (**rhs_t).clone()))
+}
+
+fn replace_carry_with_expr(expr: Expr, carry: &str, replacement: &Expr) -> Result<Expr, Refusal> {
+    if let Node::Var {
+        name,
+        kind: VarKind::Carry { .. },
+        ..
+    } = &expr.node
+        && name == carry
+    {
+        return Ok(replacement.clone());
+    }
+    expr.map_children(&mut |child| replace_carry_with_expr(child, carry, replacement))
 }
 
 fn strip_parens(mut expr: &StanExpr) -> &StanExpr {

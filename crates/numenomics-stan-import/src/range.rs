@@ -104,7 +104,7 @@ impl Range {
     }
 
     /// Values that lie in either range.
-    fn join(self, other: Self) -> Self {
+    pub(crate) fn join(self, other: Self) -> Self {
         let (hi, hi_open) = Self::larger_end((self.hi, self.hi_open), (other.hi, other.hi_open));
         let (lo, lo_open) = Self::larger_end((-self.lo, self.lo_open), (-other.lo, other.lo_open));
         Self {
@@ -322,6 +322,7 @@ impl Expr {
             | Node::Flat(a)
             | Node::Local { def: a, .. }
             | Node::Comp { body: a, .. } => a.range(),
+            Node::Scan { init, step, .. } => init.range().join(step.range()),
             Node::Reduce(..)
             | Node::Whole(..)
             | Node::MatMul { .. }
