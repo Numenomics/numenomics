@@ -68,99 +68,8 @@ fn res_mlp_forward_scratch(
     net.l2.forward(&h1[..h], out);
 }
 
-/// 4x4 register-blocked pure-Rust batched linear forward (`out = x * W^T + b`).
-/// Bit-identical to `Linear::forward` per row (identical left-to-right summation order).
-fn linear_forward_batch_blocked(layer: &Linear, x: &[f64], batch: usize, out: &mut [f64]) {
-    let in_d = layer.in_dim;
-    let out_d = layer.out_dim;
-    let mut b = 0;
-    while b + 4 <= batch {
-        let x0 = &x[b * in_d..(b + 1) * in_d];
-        let x1 = &x[(b + 1) * in_d..(b + 2) * in_d];
-        let x2 = &x[(b + 2) * in_d..(b + 3) * in_d];
-        let x3 = &x[(b + 3) * in_d..(b + 4) * in_d];
-        let mut o = 0;
-        while o + 4 <= out_d {
-            let w0 = &layer.w[o * in_d..(o + 1) * in_d];
-            let w1 = &layer.w[(o + 1) * in_d..(o + 2) * in_d];
-            let w2 = &layer.w[(o + 2) * in_d..(o + 3) * in_d];
-            let w3 = &layer.w[(o + 3) * in_d..(o + 4) * in_d];
-            let (b0, b1, b2, b3) = (layer.b[o], layer.b[o + 1], layer.b[o + 2], layer.b[o + 3]);
-            let (mut c00, mut c01, mut c02, mut c03) = (b0, b1, b2, b3);
-            let (mut c10, mut c11, mut c12, mut c13) = (b0, b1, b2, b3);
-            let (mut c20, mut c21, mut c22, mut c23) = (b0, b1, b2, b3);
-            let (mut c30, mut c31, mut c32, mut c33) = (b0, b1, b2, b3);
-            for i in 0..in_d {
-                let (v0, v1, v2, v3) = (x0[i], x1[i], x2[i], x3[i]);
-                let (r0, r1, r2, r3) = (w0[i], w1[i], w2[i], w3[i]);
-                c00 += r0 * v0;
-                c01 += r1 * v0;
-                c02 += r2 * v0;
-                c03 += r3 * v0;
-                c10 += r0 * v1;
-                c11 += r1 * v1;
-                c12 += r2 * v1;
-                c13 += r3 * v1;
-                c20 += r0 * v2;
-                c21 += r1 * v2;
-                c22 += r2 * v2;
-                c23 += r3 * v2;
-                c30 += r0 * v3;
-                c31 += r1 * v3;
-                c32 += r2 * v3;
-                c33 += r3 * v3;
-            }
-            let r0 = &mut out[b * out_d + o..b * out_d + o + 4];
-            r0[0] = c00;
-            r0[1] = c01;
-            r0[2] = c02;
-            r0[3] = c03;
-            let r1 = &mut out[(b + 1) * out_d + o..(b + 1) * out_d + o + 4];
-            r1[0] = c10;
-            r1[1] = c11;
-            r1[2] = c12;
-            r1[3] = c13;
-            let r2 = &mut out[(b + 2) * out_d + o..(b + 2) * out_d + o + 4];
-            r2[0] = c20;
-            r2[1] = c21;
-            r2[2] = c22;
-            r2[3] = c23;
-            let r3 = &mut out[(b + 3) * out_d + o..(b + 3) * out_d + o + 4];
-            r3[0] = c30;
-            r3[1] = c31;
-            r3[2] = c32;
-            r3[3] = c33;
-            o += 4;
-        }
-        while o < out_d {
-            let row = &layer.w[o * in_d..(o + 1) * in_d];
-            let bias = layer.b[o];
-            let (mut a0, mut a1, mut a2, mut a3) = (bias, bias, bias, bias);
-            for i in 0..in_d {
-                let w = row[i];
-                a0 += w * x0[i];
-                a1 += w * x1[i];
-                a2 += w * x2[i];
-                a3 += w * x3[i];
-            }
-            out[b * out_d + o] = a0;
-            out[(b + 1) * out_d + o] = a1;
-            out[(b + 2) * out_d + o] = a2;
-            out[(b + 3) * out_d + o] = a3;
-            o += 1;
-        }
-        b += 4;
-    }
-    while b < batch {
-        layer.forward(
-            &x[b * in_d..(b + 1) * in_d],
-            &mut out[b * out_d..(b + 1) * out_d],
-        );
-        b += 1;
-    }
-}
-
 /// Bit-exact 4x4 register-blocked batched `ResMlp` forward pass.
+#[inline]
 fn res_mlp_forward_batch_blocked(
     net: &ResMlp,
     x: &[f64],
@@ -168,25 +77,7 @@ fn res_mlp_forward_batch_blocked(
     out: &mut [f64],
     ws: &mut ResMlpBatchWorkspace,
 ) {
-    if batch == 0 {
-        return;
-    }
-    let h = net.hidden_dim;
-    let n = batch * h;
-    ws.ensure_forward(batch, h);
-    let z0 = &mut ws.z0[..n];
-    let h0 = &mut ws.h0[..n];
-    let z1 = &mut ws.z1[..n];
-    let h1 = &mut ws.h1[..n];
-    linear_forward_batch_blocked(&net.l0, x, batch, z0);
-    for i in 0..n {
-        h0[i] = silu(z0[i]);
-    }
-    linear_forward_batch_blocked(&net.l1, h0, batch, z1);
-    for i in 0..n {
-        h1[i] = h0[i] + silu(z1[i]);
-    }
-    linear_forward_batch_blocked(&net.l2, h1, batch, out);
+    net.forward_batch_blocked(x, batch, out, ws);
 }
 
 // ============================================================================
@@ -425,11 +316,11 @@ impl DeepSetEncoder {
         let mut z0 = vec![0.0; m * eh];
         let mut h0 = vec![0.0; m * eh];
         let mut z1 = vec![0.0; m * eh];
-        linear_forward_batch_blocked(&self.elem_l0, packed_items, m, &mut z0);
+        self.elem_l0.forward_batch_blocked(packed_items, m, &mut z0);
         for i in 0..(m * eh) {
             h0[i] = silu(z0[i]);
         }
-        linear_forward_batch_blocked(&self.elem_l1, &h0, m, &mut z1);
+        self.elem_l1.forward_batch_blocked(&h0, m, &mut z1);
 
         let mut sum = vec![0.0; eh];
         let mut max_v = vec![f64::NEG_INFINITY; eh];
@@ -498,11 +389,12 @@ impl DeepSetEncoder {
         let mut z0 = vec![0.0; m * eh];
         let mut h0 = vec![0.0; m * eh];
         let mut z1 = vec![0.0; m * eh];
-        linear_forward_batch_blocked(&self.elem_l0, &packed_items, m, &mut z0);
+        self.elem_l0
+            .forward_batch_blocked(&packed_items, m, &mut z0);
         for i in 0..(m * eh) {
             h0[i] = silu(z0[i]);
         }
-        linear_forward_batch_blocked(&self.elem_l1, &h0, m, &mut z1);
+        self.elem_l1.forward_batch_blocked(&h0, m, &mut z1);
 
         let mut sum = vec![0.0; eh];
         let mut max_v = vec![f64::NEG_INFINITY; eh];
@@ -2508,10 +2400,34 @@ where
     let cand_log_qs = cand_log_qs.ok_or_else(|| SbiError::InvalidConfig {
         detail: "block_csir_step requires a proposal with exact log_prob".to_owned(),
     })?;
-    if cand_log_qs.len() != candidates.len() {
+    if candidates.len() != k_candidates {
         return Err(SbiError::DimensionMismatch {
-            expected: candidates.len(),
+            expected: k_candidates,
+            actual: candidates.len(),
+        });
+    }
+    if cand_log_qs.len() != k_candidates {
+        return Err(SbiError::DimensionMismatch {
+            expected: k_candidates,
             actual: cand_log_qs.len(),
+        });
+    }
+    for cand in &candidates {
+        if cand.len() != d {
+            return Err(SbiError::DimensionMismatch {
+                expected: d,
+                actual: cand.len(),
+            });
+        }
+    }
+    if !candidates[0]
+        .iter()
+        .zip(incumbent)
+        .all(|(a, b)| a.to_bits() == b.to_bits())
+    {
+        return Err(SbiError::InvalidConfig {
+            detail: "sample_and_log_prob_with_incumbent must return incumbent at index 0"
+                .to_owned(),
         });
     }
 

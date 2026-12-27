@@ -31,23 +31,48 @@ fn tail_student_t3(x: f64) -> f64 {
     let t = ax * INV_SQRT_3;
     if t <= 1.0 {
         (0.5 - (t.atan() + t / (1.0 + t * t)) * std::f64::consts::FRAC_1_PI).max(0.0)
-    } else if t < 10.0 {
+    } else if t < 2.0 {
         let s = 1.0 / t;
         ((s.atan() - s / (1.0 + s * s)) * std::f64::consts::FRAC_1_PI).max(0.0)
     } else {
-        // Convergent series for (atan(s) - s / (1 + s^2)) / pi
+        // Convergent alternating series for (atan(s) - s / (1 + s^2)) / pi
         // = (2 * s^3 / pi) * sum_{k=0}^inf (-1)^k * (k + 1) / (2k + 3) * s^{2k}.
-        // For s <= 0.1, 8 Horner terms give full IEEE-754 f64 relative accuracy.
+        // Switching at t >= 2.0 (s <= 0.5) avoids cancellation in `atan(s) - s/(1+s^2)`;
+        // 26 Horner terms cover s^2 <= 0.25 to full IEEE-754 f64 accuracy (< 2^-52).
+        const COEFFS: [f64; 26] = [
+            1.0 / 3.0,
+            2.0 / 5.0,
+            3.0 / 7.0,
+            4.0 / 9.0,
+            5.0 / 11.0,
+            6.0 / 13.0,
+            7.0 / 15.0,
+            8.0 / 17.0,
+            9.0 / 19.0,
+            10.0 / 21.0,
+            11.0 / 23.0,
+            12.0 / 25.0,
+            13.0 / 27.0,
+            14.0 / 29.0,
+            15.0 / 31.0,
+            16.0 / 33.0,
+            17.0 / 35.0,
+            18.0 / 37.0,
+            19.0 / 39.0,
+            20.0 / 41.0,
+            21.0 / 43.0,
+            22.0 / 45.0,
+            23.0 / 47.0,
+            24.0 / 49.0,
+            25.0 / 51.0,
+            26.0 / 53.0,
+        ];
         let s = 1.0 / t;
         let s2 = s * s;
-        let poly = 8.0 / 17.0;
-        let poly = 7.0 / 15.0 - s2 * poly;
-        let poly = 6.0 / 13.0 - s2 * poly;
-        let poly = 5.0 / 11.0 - s2 * poly;
-        let poly = 4.0 / 9.0 - s2 * poly;
-        let poly = 3.0 / 7.0 - s2 * poly;
-        let poly = 2.0 / 5.0 - s2 * poly;
-        let poly = 1.0 / 3.0 - s2 * poly;
+        let mut poly = COEFFS[COEFFS.len() - 1];
+        for &c in COEFFS[..COEFFS.len() - 1].iter().rev() {
+            poly = c - s2 * poly;
+        }
         (2.0 * std::f64::consts::FRAC_1_PI * s * s2 * poly).max(0.0)
     }
 }
@@ -78,7 +103,7 @@ pub(super) enum TailEvaluator {
     Normal,
     StudentT1,
     StudentT3,
-    StudentTGeneral { a: f64, inv_nu: f64 },
+    StudentTGeneral { a: f64, nu: f64, inv_nu: f64 },
 }
 
 impl TailEvaluator {
@@ -95,6 +120,7 @@ impl TailEvaluator {
         }
         Self::StudentTGeneral {
             a: 0.5 * nu,
+            nu,
             inv_nu: 1.0 / nu,
         }
     }
@@ -105,14 +131,18 @@ impl TailEvaluator {
             Self::Normal => normal_cdf(-x.abs()),
             Self::StudentT1 => tail_student_t1(x),
             Self::StudentT3 => tail_student_t3(x),
-            Self::StudentTGeneral { a, inv_nu } => {
+            Self::StudentTGeneral { a, nu, inv_nu } => {
                 if x.is_nan() {
                     return f64::NAN;
                 }
                 if x == 0.0 {
                     return 0.5;
                 }
-                let u = x * x * inv_nu;
+                let u = if inv_nu.is_finite() {
+                    x * x * inv_nu
+                } else {
+                    (x * x) / nu
+                };
                 if u.is_infinite() {
                     return 0.0;
                 }
@@ -124,9 +154,9 @@ impl TailEvaluator {
 }
 
 /// Sequential lower-triangular Cholesky factor `L` (`A = L L^T`) using explicit `Par::Seq`.
-/// For small/medium SPD matrices (`n <= 128`), uses a zero-allocation pure-Rust Banachiewicz
-/// loop; for larger matrices delegates to `faer::linalg::cholesky::llt::factor::cholesky_in_place`
-/// with `Par::Seq`.
+/// For small/medium SPD matrices (`n <= 128`), uses a pure-Rust Banachiewicz loop over a
+/// row-major scratch buffer and writes `L` back into `a`; for larger matrices delegates to
+/// `faer::linalg::cholesky::llt::factor::cholesky_in_place` with `Par::Seq`.
 pub(super) fn llt_lower_seq(mut a: Mat<f64>) -> Result<Mat<f64>> {
     let n = a.nrows();
     if n == 0 {
@@ -159,14 +189,16 @@ pub(super) fn llt_lower_seq(mut a: Mat<f64>) -> Result<Mat<f64>> {
             }
             l[row_i + i] = diag.sqrt();
         }
-        let mut out = Mat::<f64>::zeros(n, n);
         for i in 0..n {
             let row_i = i * n;
             for j in 0..=i {
-                out[(i, j)] = l[row_i + j];
+                a[(i, j)] = l[row_i + j];
+            }
+            for j in (i + 1)..n {
+                a[(i, j)] = 0.0;
             }
         }
-        return Ok(out);
+        return Ok(a);
     }
     let mut mem = MemBuffer::new(cholesky_in_place_scratch::<f64>(
         n,
@@ -551,6 +583,56 @@ mod fast_runtime_tests {
                     (fast - ref_v).abs() < 1e-14,
                     "t({df}) mismatch at x={x}: fast={fast:e}, ref={ref_v:e}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn student_t_general_subnormal_df_matches_reference() {
+        for &df in &[1e-309, 1e-315, f64::MIN_POSITIVE * 0.5] {
+            let eval = TailEvaluator::new(Some(df));
+            for &x in &[1e-5, 0.1, 1.0, 10.0] {
+                let fast = eval.eval(x);
+                let ref_v = tail_beta_reference(x, df);
+                assert!(
+                    fast.is_finite() && (fast - ref_v).abs() <= 1e-14,
+                    "subnormal df={df:e} mismatch at x={x}: fast={fast:e}, ref={ref_v:e}"
+                );
+            }
+            assert!(
+                eval.eval(1e-5) > 0.4,
+                "subnormal df={df:e} at x=1e-5 must not collapse to 0"
+            );
+        }
+        assert!(
+            TailEvaluator::new(Some(1e-309)).eval(0.1) > 0.4,
+            "subnormal df=1e-309 at x=0.1 must not collapse to 0"
+        );
+    }
+
+    #[test]
+    fn student_t3_monotonic_across_branch_boundaries() {
+        // Adjacent inputs around the old t=10 boundary and current t=1, t=2 boundaries.
+        let pairs = [
+            (17.320_508_075_688_74_f64, 17.320_508_075_688_743_f64),
+            ((1.0 / INV_SQRT_3).next_down(), 1.0 / INV_SQRT_3),
+            (1.0 / INV_SQRT_3, (1.0 / INV_SQRT_3).next_up()),
+            ((2.0 / INV_SQRT_3).next_down(), 2.0 / INV_SQRT_3),
+            (2.0 / INV_SQRT_3, (2.0 / INV_SQRT_3).next_up()),
+        ];
+        for (a, b) in pairs {
+            assert!(a < b);
+            let va = tail(a, Some(3.0));
+            let vb = tail(b, Some(3.0));
+            assert!(
+                vb <= va,
+                "non-monotonic t(3) tail across ({a:.17e}, {b:.17e}): va={va:.17e} < vb={vb:.17e}"
+            );
+            for x in [a, b] {
+                let fast = tail(x, Some(3.0));
+                let ref_v = tail_beta_reference(x, 3.0);
+                let rel = (fast - ref_v).abs() / ref_v.max(1e-30);
+                assert!(rel < 1e-13, "t(3) rel err {rel:e} at x={x}");
             }
         }
     }

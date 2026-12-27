@@ -2550,7 +2550,9 @@ impl ChartMixtureRqs {
     }
 
     /// Batched exact normalized `log q_u(u_i | s_i)` across `n` paired `(u_i, s_i)` rows.
+    /// Processes inputs in bounded chunks so peak scratch memory stays small even for large `n`.
     pub(crate) fn log_prob_u_pairs_batch(&self, us: &[f64], ss: &[f64], n: usize, out: &mut [f64]) {
+        const MAX_FLOW_ROWS: usize = 2048;
         if n == 0 {
             return;
         }
@@ -2560,58 +2562,77 @@ impl ChartMixtureRqs {
         let tril = tril_count(d);
         let raw_dim = chart_raw_dim(d, k_n);
         let cond_dim = sd + k_n;
+        let chunk_n = (MAX_FLOW_ROWS / k_n).max(1).min(n);
+        let chunk_nk_cap = chunk_n * k_n;
 
-        let mut raw_buf = vec![0.0; n * raw_dim];
+        let mut raw_buf = vec![0.0; chunk_n * raw_dim];
         let mut ws = ResMlpBatchWorkspace::new();
-        res_mlp_forward_batch_blocked(&self.chart_net, ss, n, &mut raw_buf, &mut ws);
-
-        let nk = n * k_n;
-        let mut v_nk = vec![0.0; nk * d];
-        let mut cond_nk = vec![0.0; nk * cond_dim];
-        let mut ld_l_nk = vec![0.0; nk];
-
-        for i in 0..n {
-            let s = &ss[i * sd..(i + 1) * sd];
-            let u = &us[i * d..(i + 1) * d];
-            let raw = &raw_buf[i * raw_dim..(i + 1) * raw_dim];
-            for k in 0..k_n {
-                let ik = i * k_n + k;
-                let (_, mu_off, l_off) = chart_offsets(d, k_n, k);
-                ld_l_nk[ik] = chart_whiten(
-                    u,
-                    &raw[mu_off..mu_off + d],
-                    &raw[l_off..l_off + tril],
-                    &mut v_nk[ik * d..(ik + 1) * d],
-                );
-                let c_row = &mut cond_nk[ik * cond_dim..(ik + 1) * cond_dim];
-                c_row[..sd].copy_from_slice(s);
-                c_row[sd + k] = 1.0;
-            }
-        }
-
-        let mut z_nk = vec![0.0; nk * d];
-        let mut ld_psi_nk = vec![0.0; nk];
-        self.residual_flow
-            .forward_batch(&v_nk, &cond_nk, nk, &mut z_nk, &mut ld_psi_nk);
-
+        let mut v_nk = vec![0.0; chunk_nk_cap * d];
+        let mut cond_nk = vec![0.0; chunk_nk_cap * cond_dim];
+        let mut ld_l_nk = vec![0.0; chunk_nk_cap];
+        let mut z_nk = vec![0.0; chunk_nk_cap * d];
+        let mut ld_psi_nk = vec![0.0; chunk_nk_cap];
         let mut comp_lps = [f64::NEG_INFINITY; PRISM_MAX_CHARTS];
-        for i in 0..n {
-            let raw = &raw_buf[i * raw_dim..(i + 1) * raw_dim];
-            let logits = &raw[0..k_n];
-            let lse_logits = log_sum_exp(logits);
-            for k in 0..k_n {
-                let ik = i * k_n + k;
-                let z = &z_nk[ik * d..(ik + 1) * d];
-                comp_lps[k] = (logits[k] - lse_logits)
-                    + log_pdf_standard_normal(z)
-                    + ld_psi_nk[ik]
-                    + ld_l_nk[ik];
+
+        for start in (0..n).step_by(chunk_n) {
+            let count = (n - start).min(chunk_n);
+            let nk = count * k_n;
+            let raw_slice = &mut raw_buf[..count * raw_dim];
+            res_mlp_forward_batch_blocked(
+                &self.chart_net,
+                &ss[start * sd..(start + count) * sd],
+                count,
+                raw_slice,
+                &mut ws,
+            );
+            cond_nk[..nk * cond_dim].fill(0.0);
+            for i in 0..count {
+                let gi = start + i;
+                let s = &ss[gi * sd..(gi + 1) * sd];
+                let u = &us[gi * d..(gi + 1) * d];
+                let raw = &raw_slice[i * raw_dim..(i + 1) * raw_dim];
+                for k in 0..k_n {
+                    let ik = i * k_n + k;
+                    let (_, mu_off, l_off) = chart_offsets(d, k_n, k);
+                    ld_l_nk[ik] = chart_whiten(
+                        u,
+                        &raw[mu_off..mu_off + d],
+                        &raw[l_off..l_off + tril],
+                        &mut v_nk[ik * d..(ik + 1) * d],
+                    );
+                    let c_row = &mut cond_nk[ik * cond_dim..(ik + 1) * cond_dim];
+                    c_row[..sd].copy_from_slice(s);
+                    c_row[sd + k] = 1.0;
+                }
             }
-            out[i] = log_sum_exp(&comp_lps[..k_n]);
+
+            self.residual_flow.forward_batch(
+                &v_nk[..nk * d],
+                &cond_nk[..nk * cond_dim],
+                nk,
+                &mut z_nk[..nk * d],
+                &mut ld_psi_nk[..nk],
+            );
+
+            for i in 0..count {
+                let raw = &raw_slice[i * raw_dim..(i + 1) * raw_dim];
+                let logits = &raw[0..k_n];
+                let lse_logits = log_sum_exp(logits);
+                for k in 0..k_n {
+                    let ik = i * k_n + k;
+                    let z = &z_nk[ik * d..(ik + 1) * d];
+                    comp_lps[k] = (logits[k] - lse_logits)
+                        + log_pdf_standard_normal(z)
+                        + ld_psi_nk[ik]
+                        + ld_l_nk[ik];
+                }
+                out[start + i] = log_sum_exp(&comp_lps[..k_n]);
+            }
         }
     }
 
     /// Batched exact normalized `log q_u(u_i | summary)` for `n` points sharing pre-evaluated `raw`.
+    /// Processes inputs in bounded chunks so peak scratch memory stays small even for large `n`.
     pub(crate) fn log_prob_u_batch_from_raw(
         &self,
         us: &[f64],
@@ -2620,6 +2641,7 @@ impl ChartMixtureRqs {
         n: usize,
         out: &mut [f64],
     ) {
+        const MAX_FLOW_ROWS: usize = 2048;
         if n == 0 {
             return;
         }
@@ -2631,44 +2653,60 @@ impl ChartMixtureRqs {
         let logits = &raw[0..k_n];
         let lse_logits = log_sum_exp(logits);
 
-        let nk = n * k_n;
-        let mut v_nk = vec![0.0; nk * d];
-        let mut cond_nk = vec![0.0; nk * cond_dim];
-        let mut ld_l_nk = vec![0.0; nk];
-
-        for i in 0..n {
-            let u = &us[i * d..(i + 1) * d];
+        let chunk_n = (MAX_FLOW_ROWS / k_n).max(1).min(n);
+        let chunk_nk_cap = chunk_n * k_n;
+        let mut v_nk = vec![0.0; chunk_nk_cap * d];
+        let mut cond_nk = vec![0.0; chunk_nk_cap * cond_dim];
+        let mut ld_l_nk = vec![0.0; chunk_nk_cap];
+        let mut z_nk = vec![0.0; chunk_nk_cap * d];
+        let mut ld_psi_nk = vec![0.0; chunk_nk_cap];
+        // Pre-populate constant conditioning rows once and reuse across chunks.
+        for i in 0..chunk_n {
             for k in 0..k_n {
                 let ik = i * k_n + k;
-                let (_, mu_off, l_off) = chart_offsets(d, k_n, k);
-                ld_l_nk[ik] = chart_whiten(
-                    u,
-                    &raw[mu_off..mu_off + d],
-                    &raw[l_off..l_off + tril],
-                    &mut v_nk[ik * d..(ik + 1) * d],
-                );
                 let c_row = &mut cond_nk[ik * cond_dim..(ik + 1) * cond_dim];
                 c_row[..sd].copy_from_slice(summary);
                 c_row[sd + k] = 1.0;
             }
         }
-
-        let mut z_nk = vec![0.0; nk * d];
-        let mut ld_psi_nk = vec![0.0; nk];
-        self.residual_flow
-            .forward_batch(&v_nk, &cond_nk, nk, &mut z_nk, &mut ld_psi_nk);
-
         let mut comp_lps = [f64::NEG_INFINITY; PRISM_MAX_CHARTS];
-        for i in 0..n {
-            for k in 0..k_n {
-                let ik = i * k_n + k;
-                let z = &z_nk[ik * d..(ik + 1) * d];
-                comp_lps[k] = (logits[k] - lse_logits)
-                    + log_pdf_standard_normal(z)
-                    + ld_psi_nk[ik]
-                    + ld_l_nk[ik];
+
+        for start in (0..n).step_by(chunk_n) {
+            let count = (n - start).min(chunk_n);
+            let nk = count * k_n;
+            for i in 0..count {
+                let u = &us[(start + i) * d..(start + i + 1) * d];
+                for k in 0..k_n {
+                    let ik = i * k_n + k;
+                    let (_, mu_off, l_off) = chart_offsets(d, k_n, k);
+                    ld_l_nk[ik] = chart_whiten(
+                        u,
+                        &raw[mu_off..mu_off + d],
+                        &raw[l_off..l_off + tril],
+                        &mut v_nk[ik * d..(ik + 1) * d],
+                    );
+                }
             }
-            out[i] = log_sum_exp(&comp_lps[..k_n]);
+
+            self.residual_flow.forward_batch(
+                &v_nk[..nk * d],
+                &cond_nk[..nk * cond_dim],
+                nk,
+                &mut z_nk[..nk * d],
+                &mut ld_psi_nk[..nk],
+            );
+
+            for i in 0..count {
+                for k in 0..k_n {
+                    let ik = i * k_n + k;
+                    let z = &z_nk[ik * d..(ik + 1) * d];
+                    comp_lps[k] = (logits[k] - lse_logits)
+                        + log_pdf_standard_normal(z)
+                        + ld_psi_nk[ik]
+                        + ld_l_nk[ik];
+                }
+                out[start + i] = log_sum_exp(&comp_lps[..k_n]);
+            }
         }
     }
 
@@ -2692,7 +2730,7 @@ impl ChartMixtureRqs {
         (probs, k_n)
     }
 
-    /// Batched inverse transform `(k_i, z_i) -> u_i` using one `HaarRqsStack::inverse_batch` call.
+    /// Batched inverse transform `(k_i, z_i) -> u_i` using bounded-chunk `HaarRqsStack::inverse_batch`.
     pub(crate) fn sample_u_batch_from_kz(
         &self,
         ks: &[usize],
@@ -2701,6 +2739,7 @@ impl ChartMixtureRqs {
         raw: &[f64],
         u_out: &mut [f64],
     ) {
+        const MAX_FLOW_ROWS: usize = 2048;
         let n = ks.len();
         if n == 0 {
             return;
@@ -2710,26 +2749,38 @@ impl ChartMixtureRqs {
         let k_n = self.n_charts;
         let tril = tril_count(d);
         let cond_dim = sd + k_n;
+        let chunk_n = MAX_FLOW_ROWS.min(n);
 
-        let mut conds = vec![0.0; n * cond_dim];
-        for (i, &k) in ks.iter().enumerate() {
-            let row = &mut conds[i * cond_dim..(i + 1) * cond_dim];
-            row[..sd].copy_from_slice(summary);
-            row[sd + k] = 1.0;
-        }
-        let mut vs = vec![0.0; n * d];
-        let mut lds = vec![0.0; n];
-        self.residual_flow
-            .inverse_batch(zs, &conds, n, &mut vs, &mut lds);
+        let mut conds = vec![0.0; chunk_n * cond_dim];
+        let mut vs = vec![0.0; chunk_n * d];
+        let mut lds = vec![0.0; chunk_n];
 
-        for (i, &k) in ks.iter().enumerate() {
-            let (_, mu_off, l_off) = chart_offsets(d, k_n, k);
-            chart_unwhiten(
-                &vs[i * d..(i + 1) * d],
-                &raw[mu_off..mu_off + d],
-                &raw[l_off..l_off + tril],
-                &mut u_out[i * d..(i + 1) * d],
+        for start in (0..n).step_by(chunk_n) {
+            let count = (n - start).min(chunk_n);
+            let cond_slice = &mut conds[..count * cond_dim];
+            cond_slice.fill(0.0);
+            for (i, &k) in ks[start..start + count].iter().enumerate() {
+                let row = &mut cond_slice[i * cond_dim..(i + 1) * cond_dim];
+                row[..sd].copy_from_slice(summary);
+                row[sd + k] = 1.0;
+            }
+            self.residual_flow.inverse_batch(
+                &zs[start * d..(start + count) * d],
+                cond_slice,
+                count,
+                &mut vs[..count * d],
+                &mut lds[..count],
             );
+
+            for (i, &k) in ks[start..start + count].iter().enumerate() {
+                let (_, mu_off, l_off) = chart_offsets(d, k_n, k);
+                chart_unwhiten(
+                    &vs[i * d..(i + 1) * d],
+                    &raw[mu_off..mu_off + d],
+                    &raw[l_off..l_off + tril],
+                    &mut u_out[(start + i) * d..(start + i + 1) * d],
+                );
+            }
         }
     }
 

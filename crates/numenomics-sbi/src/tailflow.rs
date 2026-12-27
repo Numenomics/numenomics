@@ -2245,7 +2245,7 @@ impl TailFlowSbi {
 
             // Factorized bilinear-input layer `ratio_net.l0`:
             // `W0 [s_i; x_j] + b0 = (W0_s s_i + b0) + W0_x x_j` in O(B) GEMMs instead of O(B^2).
-            // Proven in Lean (`CascadeVNext.SbiFastRuntime.tailflow_factorized_ratio_layer`).
+            // Proven in Lean (`Cascade.SbiFastRuntime.tailflow_factorized_ratio_layer`).
             for r in 0..h {
                 let row = &self.ratio_net.l0.w[r * rat_in_dim..(r + 1) * rat_in_dim];
                 bufs.rat_ws_w[r * sd..(r + 1) * sd].copy_from_slice(&row[..sd]);
@@ -2980,6 +2980,13 @@ impl TailFlowSbi {
         thetas_coupled: &[Vec<f64>],
         mf_config: &MultiFidelityConfig,
     ) -> Result<TailFlowTrainingSummary, SbiError> {
+        if self.trial_encoder.is_some() {
+            return Err(SbiError::InvalidConfig {
+                detail:
+                    "model has a DeepSetEncoder; fit_multifidelity requires a flat summary encoder"
+                        .to_owned(),
+            });
+        }
         let n_l = ys_low_only.len();
         let n_c = ys_coupled_high.len();
         if n_l < 4
@@ -3073,6 +3080,9 @@ impl TailFlowSbi {
         let mut enc_grads = ResMlpGrads::zeros_like(&self.encoder);
         let mut vel_grads = ResMlpGrads::zeros_like(&self.velocity_net);
         let mut rat_grads = ResMlpGrads::zeros_like(&self.ratio_net);
+        let mut cpl_enc_grads = ResMlpGrads::zeros_like(&self.encoder);
+        let mut cpl_vel_grads = ResMlpGrads::zeros_like(&self.velocity_net);
+        let mut cpl_rat_grads = ResMlpGrads::zeros_like(&self.ratio_net);
         let mut mf_ws = MfBatchScratch::new(max_bs, dy, d, sd);
 
         let mut y_batch = vec![0.0; max_bs * dy];
@@ -3125,7 +3135,11 @@ impl TailFlowSbi {
                 );
 
                 // 2. Coupled high/low control-variate gradient: +mean(g_H) - mean(g_L_coupled)
-                //    with exact common-random-number (x0, t) coupling!
+                //    accumulated separately before adding to mean(g_L) so large cancelling
+                //    coupled terms cannot erase a small low-only gradient.
+                cpl_enc_grads.zero();
+                cpl_vel_grads.zero();
+                cpl_rat_grads.zero();
                 let c_start = (step * bs_c) % n_c;
                 for k in 0..bs_c {
                     let idx = cpl_order[(c_start + k) % n_c];
@@ -3150,9 +3164,9 @@ impl TailFlowSbi {
                     bs_c,
                     inv_c,
                     &mut mf_ws,
-                    &mut enc_grads,
-                    &mut vel_grads,
-                    &mut rat_grads,
+                    &mut cpl_enc_grads,
+                    &mut cpl_vel_grads,
+                    &mut cpl_rat_grads,
                 );
                 self.accumulate_mf_batch_grad(
                     &y_cl_batch[..bs_c * dy],
@@ -3163,10 +3177,13 @@ impl TailFlowSbi {
                     bs_c,
                     -inv_c,
                     &mut mf_ws,
-                    &mut enc_grads,
-                    &mut vel_grads,
-                    &mut rat_grads,
+                    &mut cpl_enc_grads,
+                    &mut cpl_vel_grads,
+                    &mut cpl_rat_grads,
                 );
+                enc_grads.add_assign(&cpl_enc_grads);
+                vel_grads.add_assign(&cpl_vel_grads);
+                rat_grads.add_assign(&cpl_rat_grads);
 
                 // 3. Zero-allocation in-place AdamW update.
                 let grad_sq =

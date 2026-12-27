@@ -191,16 +191,22 @@ impl<'a> Conditioned<'a> {
         }
         if inference {
             if trained_gate {
-                let mut residuals = vec![0.0; states];
+                const GATE_CHUNK: usize = 256;
+                let gate_net = model.networks(grid.binary()).0;
+                let mut residuals = vec![0.0; GATE_CHUNK.min(states)];
                 let mut ws = ResMlpBatchWorkspace::new();
-                model.networks(grid.binary()).0.forward_batch(
-                    &gate_tokens,
-                    states,
-                    &mut residuals,
-                    &mut ws,
-                );
-                for (&offset, &res) in offsets.iter().zip(&residuals) {
-                    gate.push(offset + res);
+                for start in (0..states).step_by(GATE_CHUNK) {
+                    let count = (states - start).min(GATE_CHUNK);
+                    let res = &mut residuals[..count];
+                    gate_net.forward_batch_blocked(
+                        &gate_tokens[start * GATE_WIDTH..(start + count) * GATE_WIDTH],
+                        count,
+                        res,
+                        &mut ws,
+                    );
+                    for (&offset, &r) in offsets[start..start + count].iter().zip(res.iter()) {
+                        gate.push(offset + r);
+                    }
                 }
             } else {
                 gate.extend_from_slice(&offsets);
@@ -277,6 +283,12 @@ impl<'a> Conditioned<'a> {
         let n = size(self.offsets.len(), m)?;
         let k = self.grid.cells();
         let needs_logits = self.gate.is_empty() || self.model.trained(self.grid.binary());
+        let total_logits = size(n, k)?;
+        let total_tokens = if needs_logits {
+            size(n, HEAD_WIDTH)?
+        } else {
+            0
+        };
         let forecasts = self.process.forecasts(&queries, self.latent)?;
         let scales = self.query_scales(&forecasts, m)?;
 
@@ -368,11 +380,11 @@ impl<'a> Conditioned<'a> {
             .collect::<Result<Vec<_>>>()?;
 
         let mut tokens = if needs_logits {
-            Vec::with_capacity(size(n, HEAD_WIDTH)?)
+            Vec::with_capacity(total_tokens)
         } else {
             vec![]
         };
-        let mut logits = Vec::with_capacity(size(n, k)?);
+        let mut logits = Vec::with_capacity(total_logits);
         let mut scores = Vec::with_capacity(n);
         for (dt, dl, ds) in per_design {
             if needs_logits {
@@ -462,40 +474,51 @@ impl<'a> Conditioned<'a> {
         let head = self.model.networks(self.grid.binary()).1;
         let mut shifts = vec![0.; r * m];
         if !data.tokens.is_empty() {
+            const HEAD_CHUNK: usize = 256;
             let n_rows = r * m;
             let out_dim = head.out_dim;
-            let mut residuals = vec![0.; n_rows * out_dim];
+            let chunk_cap = HEAD_CHUNK.min(n_rows);
+            let mut residuals = vec![0.; chunk_cap * out_dim];
             let mut head_ws = ResMlpBatchWorkspace::new();
-            head.forward_batch(&data.tokens, n_rows, &mut residuals, &mut head_ws);
             let cell_means: Vec<f64> = self
                 .grid
                 .cell_moments()
                 .into_iter()
                 .map(|c| c.mean)
                 .collect();
-            for ((residual, logits), shift) in residuals
-                .chunks_exact(out_dim)
-                .zip(data.logits.chunks_exact_mut(k))
-                .zip(&mut shifts)
-            {
-                // The first moment of the learned cell tilt gives a query-local
-                // shift. Only trained heads produce tokens at inference.
-                let mut base_mean = 0.0;
-                for (&l, &cm) in logits.iter().zip(&cell_means) {
-                    base_mean += l.exp() * cm;
+            for start in (0..n_rows).step_by(HEAD_CHUNK) {
+                let count = (n_rows - start).min(HEAD_CHUNK);
+                let chunk_res = &mut residuals[..count * out_dim];
+                head.forward_batch_blocked(
+                    &data.tokens[start * HEAD_WIDTH..(start + count) * HEAD_WIDTH],
+                    count,
+                    chunk_res,
+                    &mut head_ws,
+                );
+                for ((residual, logits), shift) in chunk_res
+                    .chunks_exact(out_dim)
+                    .zip(data.logits[start * k..(start + count) * k].chunks_exact_mut(k))
+                    .zip(&mut shifts[start..start + count])
+                {
+                    // The first moment of the learned cell tilt gives a query-local
+                    // shift. Only trained heads produce tokens at inference.
+                    let mut base_mean = 0.0;
+                    for (&l, &cm) in logits.iter().zip(&cell_means) {
+                        base_mean += l.exp() * cm;
+                    }
+                    *shift = -base_mean;
+                    for (l, &delta) in logits.iter_mut().zip(residual) {
+                        *l += delta;
+                    }
+                    log_softmax(logits)?;
+                    let mut tilted_mean = 0.0;
+                    for (l, &cm) in logits.iter_mut().zip(&cell_means) {
+                        let p = l.exp();
+                        tilted_mean += p * cm;
+                        *l = p;
+                    }
+                    *shift += tilted_mean;
                 }
-                *shift = -base_mean;
-                for (l, &delta) in logits.iter_mut().zip(residual) {
-                    *l += delta;
-                }
-                log_softmax(logits)?;
-                let mut tilted_mean = 0.0;
-                for (l, &cm) in logits.iter_mut().zip(&cell_means) {
-                    let p = l.exp();
-                    tilted_mean += p * cm;
-                    *l = p;
-                }
-                *shift += tilted_mean;
             }
         }
         let (gate_counts, counts) = match cfg.mode {
@@ -621,12 +644,19 @@ fn baseline_with_evaluator(
         row[grid.grid_edges.partition_point(|&edge| edge <= location)] = 1.;
     } else {
         let inv_sd = 1.0 / sd;
+        let use_reciprocal = inv_sd.is_finite() && inv_sd != 0.0;
         let mut left = f64::NEG_INFINITY;
         let mut previous = 0.;
         let mut iter = row.iter_mut().zip(
             grid.grid_edges
                 .iter()
-                .map(|x| (x - location) * inv_sd)
+                .map(|x| {
+                    if use_reciprocal {
+                        (x - location) * inv_sd
+                    } else {
+                        (x - location) / sd
+                    }
+                })
                 .chain([f64::INFINITY]),
         );
         for (mass, right) in &mut iter {
@@ -822,8 +852,20 @@ impl Batch {
         dimension(task.queries.len(), task.outcomes.len())?;
         let cache = Conditioned::build(model, &task.context, &task.spec, false)?;
         let data = cache.emissions(&task.queries)?;
-        size(1, self.gate_inputs.len() + cache.gate_tokens.len())?;
-        size(1, self.head_inputs.len() + data.tokens.len())?;
+        size(
+            1,
+            self.gate_inputs
+                .len()
+                .checked_add(cache.gate_tokens.len())
+                .ok_or_else(|| invalid("PFN dense array exceeds 2^24 elements"))?,
+        )?;
+        size(
+            1,
+            self.head_inputs
+                .len()
+                .checked_add(data.tokens.len())
+                .ok_or_else(|| invalid("PFN dense array exceeds 2^24 elements"))?,
+        )?;
         self.gate_inputs.extend(cache.gate_tokens);
         self.head_inputs.extend(data.tokens);
         let mut shape = 0.;
