@@ -901,6 +901,10 @@ fn const_bound(plan: &CompiledPlan, expr: ExprId) -> Result<f64, String> {
             atom: Atom::Const(Literal::Int(v)),
             ..
         }) => Ok(*v as f64),
+        Some(ExprKind::Map {
+            op: numenomics_model::MapOp::Neg,
+            args,
+        }) if args.len() == 1 => const_bound(plan, args[0]).map(|v| -v),
         _ => Err(format!("expected constant bound expression at {expr:?}")),
     }
 }
@@ -1562,5 +1566,34 @@ model simplex_m[K](y: int[K]) {
             posterior.evaluator().value_grad(&q, &mut grad),
             Outcome::Finite(_)
         ));
+    }
+
+    #[test]
+    fn audit_negative_support_bounds_interval_lower_upper_issue_244() {
+        let src = r"
+model ar1_bounds[seq T](y: real[T]) {
+    phi: interval(-1, 1) ~ normal(0, 0.5)
+    lo_param: lower(-1) ~ normal(0, 2)
+    hi_param: upper(-1) ~ normal(-2, 2)
+    sigma: positive ~ half_normal(1)
+    plate t in T {
+        observe y[t] ~ normal(phi * lo_param + 0.1 * hi_param, sigma)
+    }
+}
+";
+        let mut bound = BoundData::new();
+        bound.dim_sizes.insert("T".to_owned(), 4);
+        bound
+            .reals
+            .insert("y".to_owned(), vec![0.2, -0.1, 0.4, 0.3]);
+
+        let report = compile_and_audit(src, &bound);
+        assert!(
+            report.passed && report.grad_passed,
+            "negative bounds audit failed: max_diff={}, grad_max_diff={}",
+            report.max_diff,
+            report.grad_max_diff
+        );
+        assert!(report.grad_coords_checked >= 4);
     }
 }

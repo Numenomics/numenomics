@@ -1097,9 +1097,7 @@ fn ppl_parse_params(params_json: &str) -> Result<ParamEnv, String> {
                 vec![f]
             }
             other => {
-                return Err(format!(
-                    "expected number or array for `{key}`, got {other}"
-                ));
+                return Err(format!("expected number or array for `{key}`, got {other}"));
             }
         };
         env.reals.insert(key.clone(), reals);
