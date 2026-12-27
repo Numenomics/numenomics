@@ -412,7 +412,7 @@ fn cli_audit_receipt_json() {
         !proven.is_empty(),
         "expected proven entries:\n{receipt_out}"
     );
-    assert_eq!(proven[0]["pass"], 4);
+    assert_eq!(audit_doc["certificates"][0]["pass"], 4);
     assert_eq!(proven[0]["rule"], "logquad.block_diag_eliminate");
     assert_eq!(
         proven[0]["theorem"],
@@ -423,6 +423,11 @@ fn cli_audit_receipt_json() {
             .as_str()
             .expect("cert_digest")
             .len(),
+        64
+    );
+    assert_eq!(proven[0]["pre_hash"].as_str().expect("pre_hash").len(), 64);
+    assert_eq!(
+        proven[0]["post_hash"].as_str().expect("post_hash").len(),
         64
     );
     assert!(receipt["assumed"].is_array());

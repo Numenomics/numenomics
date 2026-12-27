@@ -16,6 +16,7 @@ from .ppl import (
     Beta,
     Bool,
     Categorical,
+    CholCorr,
     DimRef,
     Dirichlet,
     Dist,
@@ -26,8 +27,11 @@ from .ppl import (
     HalfNormal,
     Index,
     Int,
+    LkjCorrChol,
     ModelBuilder,
     MvNormal,
+    MvNormalChol,
+    NegBinomial2Log,
     Normal,
     PoissonLog,
     Positive,
@@ -36,6 +40,8 @@ from .ppl import (
     TypeSpec,
     Uniform,
     Unit,
+    diag,
+    dot,
     exp,
     log,
     sigmoid,
@@ -207,12 +213,24 @@ _PYTENSOR_RV_MAP: dict[str, str] = {
     "poisson": "poisson_log",
     "poissonrv": "poisson_log",
     "poissonlog": "poisson_log",
+    "negativebinomial": "neg_binomial_2_log",
+    "negativebinomialrv": "neg_binomial_2_log",
+    "negbinomial2log": "neg_binomial_2_log",
+    "negbinomial2logrv": "neg_binomial_2_log",
     "categorical": "categorical",
     "categoricalrv": "categorical",
     "dirichlet": "dirichlet",
     "dirichletrv": "dirichlet",
     "mvnormal": "mv_normal",
     "mvnormalrv": "mv_normal",
+    "mvnormalchol": "mv_normal_chol",
+    "mvnormalcholrv": "mv_normal_chol",
+    "lkjcorrchol": "lkj_corr_chol",
+    "lkjcorrcholrv": "lkj_corr_chol",
+    "lkjcholeskycov": "lkj_corr_chol",
+    "lkjcholeskycovrv": "lkj_corr_chol",
+    "truncated": "truncated",
+    "truncatedrv": "truncated",
 }
 
 _BINARY_OP_MAP: dict[str, str] = {
@@ -331,7 +349,7 @@ def _extract_rv_spec(rv: Any) -> tuple[str, tuple[Any, ...], dict[str, Any]]:
         raw_name = str(dist_name).lower().replace("_", "")
         canon = _PYTENSOR_RV_MAP.get(raw_name, str(dist_name).lower())
         params = tuple(getattr(rv, "params", None) or getattr(rv, "args", ()) or ())
-        return canon, params, kwargs
+        return _normalize_rv_spec(canon, params, kwargs)
 
     # Real PyTensor RandomVariable node via `rv.owner.op` and `rv.owner.inputs`
     owner = getattr(rv, "owner", None)
@@ -351,13 +369,70 @@ def _extract_rv_spec(rv: Any) -> tuple[str, tuple[Any, ...], dict[str, Any]]:
             # Older PyTensor includes a scalar integer dtype code before dist params
             if sliced and isinstance(sliced[0], int) and len(sliced) > 1:
                 sliced = sliced[1:]
-            return canon, sliced, kwargs
-        return canon, inputs, kwargs
+            return _normalize_rv_spec(canon, sliced, kwargs)
+        return _normalize_rv_spec(canon, inputs, kwargs)
 
     raise ValueError(
         f"cannot inspect distribution of RV {getattr(rv, 'name', '<unnamed>')!r}; "
         "expected `.dist_name` or PyTensor `.owner.op`"
     )
+
+
+def _normalize_rv_spec(
+    canon: str,
+    params: tuple[Any, ...],
+    kwargs: dict[str, Any],
+) -> tuple[str, tuple[Any, ...], dict[str, Any]]:
+    """Normalizes `pm.Truncated`, `mvnormal(chol=...)`, and bound kwargs."""
+    if canon == "truncated" and params:
+        trunc_bounds = kwargs.get("trunc")
+        if trunc_bounds is None and ("lower" in kwargs or "upper" in kwargs):
+            trunc_bounds = (kwargs.get("lower"), kwargs.get("upper"))
+        inner = params[0]
+        if isinstance(inner, str):
+            raw_inner = inner.lower().replace("_", "")
+            inner_canon = _PYTENSOR_RV_MAP.get(raw_inner, inner.lower())
+            inner_params = params[1:]
+            merged = dict(kwargs)
+        else:
+            inner_canon, inner_params, inner_kwargs = _extract_rv_spec(inner)
+            merged = {**inner_kwargs, **kwargs}
+        if trunc_bounds is not None:
+            merged["trunc"] = trunc_bounds
+        merged.pop("lower", None)
+        merged.pop("upper", None)
+        return _normalize_rv_spec(inner_canon, inner_params, merged)
+
+    if canon == "mv_normal" and "chol" in kwargs:
+        chol = kwargs["chol"]
+        rest = {k: v for k, v in kwargs.items() if k != "chol"}
+        new_params = (params[0], chol) if len(params) == 1 else params
+        return "mv_normal_chol", new_params, rest
+
+    if "trunc" not in kwargs and ("lower" in kwargs or "upper" in kwargs):
+        kwargs = dict(kwargs)
+        kwargs["trunc"] = (kwargs.pop("lower", None), kwargs.pop("upper", None))
+
+    return canon, params, kwargs
+
+
+def _apply_dist_modifiers(
+    dist: Dist,
+    kwargs: dict[str, Any],
+    var_dims: dict[str, tuple[str, ...]],
+    plate: tuple[str, str] | None,
+) -> Dist:
+    trunc = kwargs.get("trunc")
+    if trunc is not None:
+        lo_raw, hi_raw = trunc
+        lo = None if lo_raw is None else _render_node(lo_raw, var_dims, plate)
+        hi = None if hi_raw is None else _render_node(hi_raw, var_dims, plate)
+        if lo is not None or hi is not None:
+            dist = dist.trunc(lo, hi)
+    weight_raw = kwargs.get("weight")
+    if weight_raw is not None:
+        dist = dist.weight(_render_node(weight_raw, var_dims, plate))
+    return dist
 
 
 def _build_dist(canon_name: str, args: list[Expr], kwargs: dict[str, Any]) -> Dist:
@@ -384,18 +459,32 @@ def _build_dist(canon_name: str, args: list[Expr], kwargs: dict[str, Any]) -> Di
         return BernoulliLogit(args[0])
     if canon_name == "poisson_log":
         return PoissonLog(args[0])
+    if canon_name == "neg_binomial_2_log":
+        return NegBinomial2Log(args[0], args[1])
     if canon_name == "categorical":
         return Categorical(args[0])
     if canon_name == "dirichlet":
         return Dirichlet(args[0])
     if canon_name == "mv_normal":
         return MvNormal(args[0], args[1])
+    if canon_name == "mv_normal_chol":
+        return MvNormalChol(args[0], args[1])
+    if canon_name == "lkj_corr_chol":
+        return LkjCorrChol(args[0])
     return Dist(canon_name, tuple(args))
 
 
-def _infer_support(canon_name: str, explicit: str | None) -> TypeSpec | None:
+def _infer_support(
+    canon_name: str,
+    explicit: str | None,
+    dims: tuple[str, ...] = (),
+) -> TypeSpec | None:
     if explicit is not None:
+        if explicit.lower() == "chol_corr" and dims:
+            return CholCorr(dims[0])
         return _SUPPORT_CONSTRUCTORS.get(explicit.lower())
+    if canon_name == "lkj_corr_chol" and dims:
+        return CholCorr(dims[0])
     if canon_name in ("half_normal", "half_cauchy", "exponential", "gamma", "inv_gamma", "log_normal"):
         return Positive
     if canon_name == "beta":
@@ -407,6 +496,10 @@ def _collect_referenced_names(node: Any, out: set[str]) -> None:
     if node is None or isinstance(node, (bool, int, float, str)):
         return
     if isinstance(node, Expr):
+        return
+    if isinstance(node, (tuple, list)):
+        for item in node:
+            _collect_referenced_names(item, out)
         return
     name = getattr(node, "name", None)
     if isinstance(name, str) and getattr(node, "op", None) in ("data", "rv", "deterministic", None):
@@ -468,6 +561,11 @@ def _render_node(
         inner = _render_node(node.args[0], var_dims, plate)
         return Expr(f"-{inner.render()}")
 
+    if op == "dot" and len(node.args) == 2:
+        lhs = _render_node(node.args[0], var_dims, plate)
+        rhs = _render_node(node.args[1], var_dims, plate)
+        return dot(lhs, rhs)
+
     if op in _BINARY_OP_MAP:
         sym = _BINARY_OP_MAP[op]
         lhs = _render_node(node.args[0], var_dims, plate)
@@ -477,6 +575,14 @@ def _render_node(
     if op in _UNARY_FN_MAP:
         inner = _render_node(node.args[0], var_dims, plate)
         return _UNARY_FN_MAP[op](inner)
+
+    if op == "diag":
+        inner = _render_node(node.args[0], var_dims, plate)
+        if len(node.args) == 2:
+            dim_arg = node.args[1]
+            dim_name = dim_arg if isinstance(dim_arg, str) else getattr(dim_arg, "name", dim_arg)
+            return diag(inner, dim_name)
+        return diag(inner)
 
     # Named PyTensor tensor / variable leaf without an op (or RV/Data leaf)
     owner = getattr(node, "owner", None)
@@ -530,6 +636,9 @@ def _render_node(
             if key == "neg" and len(inputs) == 1:
                 inner = _render_node(inputs[0], var_dims, plate)
                 return Expr(f"-{inner.render()}")
+            if key == "diag" and len(inputs) == 1:
+                inner = _render_node(inputs[0], var_dims, plate)
+                return diag(inner)
 
     if isinstance(name, str):
         if not is_target and plate is not None:
@@ -566,6 +675,13 @@ def _infer_expr_dims(node: Any, var_dims: dict[str, tuple[str, ...]]) -> tuple[s
         return ld if len(ld) >= len(rd) else rd
     if op == "neg" and getattr(node, "args", ()):
         return _infer_expr_dims(node.args[0], var_dims)
+    if op == "diag" and getattr(node, "args", ()):
+        inner_dims = _infer_expr_dims(node.args[0], var_dims)
+        if len(inner_dims) == 1:
+            return (inner_dims[0], inner_dims[0])
+        return ()
+    if op == "dot":
+        return ()
     if op == "index" and len(getattr(node, "args", ())) >= 2:
         return _infer_expr_dims(node.args[1], var_dims)
     name = getattr(node, "name", None)
@@ -641,34 +757,24 @@ def from_pymc(
         else:
             emit_dets.append(det)
 
-    # 2. Free random variables
-    for rv in free_rvs:
-        rv_name = str(getattr(rv, "name", ""))
-        dims = var_dims.get(rv_name, ())
-        canon_name, raw_params, kwargs = _extract_rv_spec(rv)
-        support = _infer_support(canon_name, getattr(rv, "support", None))
-
-        if len(dims) == 1 and canon_name not in ("dirichlet", "mv_normal"):
-            dim_name = dims[0]
-            plate_var = _choose_plate_var(dim_name)
-            plate_ctx = (plate_var, dim_name)
-            dist_args = [
-                _render_node(p, var_dims, plate_ctx) for p in raw_params
-            ]
-            if canon_name == "bernoulli_logit" and not dist_args and "logit_p" in kwargs:
-                dist_args = [_render_node(kwargs["logit_p"], var_dims, plate_ctx)]
-            dist = _build_dist(canon_name, dist_args, kwargs)
-            with m.plate(plate_var, dim_name) as idx:
-                m.rv(rv_name, dist, support=support, index=idx)
-        else:
-            dist_args = [_render_node(p, var_dims, None) for p in raw_params]
-            if canon_name == "bernoulli_logit" and not dist_args and "logit_p" in kwargs:
-                dist_args = [_render_node(kwargs["logit_p"], var_dims, None)]
-            dist = _build_dist(canon_name, dist_args, kwargs)
-            m.rv(rv_name, dist, support=support)
-
-    # 3. Intermediate deterministic bindings (used by likelihoods)
+    # 2. Free random variables (flushing ready intermediate deterministics on dependency satisfaction)
+    emitted_vars: set[str] = set(var_dims) - {
+        str(getattr(n, "name", "")) for n in (*free_rvs, *bind_dets) if getattr(n, "name", None)
+    }
+    pending_binds: list[tuple[Any, set[str]]] = []
+    deferred_names = {
+        str(getattr(n, "name", "")) for n in (*free_rvs, *bind_dets) if getattr(n, "name", None)
+    }
     for det in bind_dets:
+        deps: set[str] = set()
+        inner = getattr(det, "expr", None)
+        if inner is not None:
+            _collect_referenced_names(inner, deps)
+        det_name = str(getattr(det, "name", ""))
+        deps.discard(det_name)
+        pending_binds.append((det, deps & deferred_names))
+
+    def _emit_bind(det: Any) -> None:
         det_name = str(getattr(det, "name", ""))
         inner = getattr(det, "expr", None)
         if inner is None:
@@ -676,6 +782,68 @@ def from_pymc(
             inner = det if owner is not None else None
         if inner is not None:
             m.bind(det_name, _render_node(inner, var_dims, None))
+            emitted_vars.add(det_name)
+
+    def _flush_binds() -> None:
+        while True:
+            progressed = False
+            still_waiting: list[tuple[Any, set[str]]] = []
+            for det, deps in pending_binds:
+                if deps <= emitted_vars:
+                    _emit_bind(det)
+                    progressed = True
+                else:
+                    still_waiting.append((det, deps))
+            pending_binds[:] = still_waiting
+            if not progressed:
+                break
+
+    _flush_binds()
+
+    non_plated_dists = ("dirichlet", "mv_normal", "mv_normal_chol", "lkj_corr_chol")
+    for rv in free_rvs:
+        rv_name = str(getattr(rv, "name", ""))
+        dims = var_dims.get(rv_name, ())
+        canon_name, raw_params, kwargs = _extract_rv_spec(rv)
+        support = _infer_support(canon_name, getattr(rv, "support", None), dims)
+
+        if len(dims) == 1 and canon_name not in non_plated_dists:
+            dim_name = dims[0]
+            plate_var = _choose_plate_var(dim_name)
+            plate_ctx = (plate_var, dim_name)
+            dist_args = [_render_node(p, var_dims, plate_ctx) for p in raw_params]
+            if canon_name == "bernoulli_logit" and not dist_args and "logit_p" in kwargs:
+                dist_args = [_render_node(kwargs["logit_p"], var_dims, plate_ctx)]
+            dist = _apply_dist_modifiers(
+                _build_dist(canon_name, dist_args, kwargs), kwargs, var_dims, plate_ctx
+            )
+            with m.plate(plate_var, dim_name) as idx:
+                m.rv(rv_name, dist, support=support, index=idx)
+        elif len(dims) == 2 and canon_name in ("mv_normal", "mv_normal_chol"):
+            plate_dim, event_dim = dims
+            plate_var = _choose_plate_var(plate_dim)
+            plate_ctx = (plate_var, plate_dim)
+            dist_args = [_render_node(p, var_dims, plate_ctx) for p in raw_params]
+            dist = _apply_dist_modifiers(
+                _build_dist(canon_name, dist_args, kwargs), kwargs, var_dims, plate_ctx
+            )
+            vec_support = support if support is not None else Real[event_dim]
+            with m.plate(plate_var, plate_dim) as idx:
+                m.rv(rv_name, dist, support=vec_support, index=idx)
+        else:
+            dist_args = [_render_node(p, var_dims, None) for p in raw_params]
+            if canon_name == "bernoulli_logit" and not dist_args and "logit_p" in kwargs:
+                dist_args = [_render_node(kwargs["logit_p"], var_dims, None)]
+            dist = _apply_dist_modifiers(
+                _build_dist(canon_name, dist_args, kwargs), kwargs, var_dims, None
+            )
+            m.rv(rv_name, dist, support=support)
+        emitted_vars.add(rv_name)
+        _flush_binds()
+
+    # 3. Any remaining intermediate deterministic bindings (used by likelihoods)
+    for det, _deps in pending_binds:
+        _emit_bind(det)
 
     # 4. Observed random variables (likelihoods)
     for rv in obs_rvs:
@@ -696,14 +864,16 @@ def from_pymc(
                 m.data(obs_name, _infer_data_type(obs_target, obs_dims))
             obs_expr = obs_target
 
-        if len(dims) == 1 and canon_name not in ("dirichlet", "mv_normal"):
+        if len(dims) == 1 and canon_name not in non_plated_dists:
             dim_name = dims[0]
             plate_var = _choose_plate_var(dim_name)
             plate_ctx = (plate_var, dim_name)
             dist_args = [_render_node(p, var_dims, plate_ctx) for p in raw_params]
             if canon_name == "bernoulli_logit" and not dist_args and "logit_p" in kwargs:
                 dist_args = [_render_node(kwargs["logit_p"], var_dims, plate_ctx)]
-            dist = _build_dist(canon_name, dist_args, kwargs)
+            dist = _apply_dist_modifiers(
+                _build_dist(canon_name, dist_args, kwargs), kwargs, var_dims, plate_ctx
+            )
             target_rendered = (
                 Expr(f"{obs_expr.name}[{plate_var}]")
                 if getattr(obs_expr, "name", None)
@@ -711,11 +881,28 @@ def from_pymc(
             )
             with m.plate(plate_var, dim_name):
                 m.observe(target_rendered, dist)
+        elif len(dims) == 2 and canon_name in ("mv_normal", "mv_normal_chol"):
+            plate_dim = dims[0]
+            plate_var = _choose_plate_var(plate_dim)
+            plate_ctx = (plate_var, plate_dim)
+            dist_args = [_render_node(p, var_dims, plate_ctx) for p in raw_params]
+            dist = _apply_dist_modifiers(
+                _build_dist(canon_name, dist_args, kwargs), kwargs, var_dims, plate_ctx
+            )
+            target_rendered = (
+                Expr(f"{obs_expr.name}[{plate_var}]")
+                if getattr(obs_expr, "name", None)
+                else _render_node(obs_expr, var_dims, plate_ctx)
+            )
+            with m.plate(plate_var, plate_dim):
+                m.observe(target_rendered, dist)
         else:
             dist_args = [_render_node(p, var_dims, None) for p in raw_params]
             if canon_name == "bernoulli_logit" and not dist_args and "logit_p" in kwargs:
                 dist_args = [_render_node(kwargs["logit_p"], var_dims, None)]
-            dist = _build_dist(canon_name, dist_args, kwargs)
+            dist = _apply_dist_modifiers(
+                _build_dist(canon_name, dist_args, kwargs), kwargs, var_dims, None
+            )
             target_rendered = _render_node(obs_expr, var_dims, None)
             m.observe(target_rendered, dist)
 

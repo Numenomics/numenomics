@@ -7,9 +7,12 @@
 //! Zero `unsafe`, zero Rayon/OS threads, and zero `std::time::Instant` calls so the
 //! entire module compiles cleanly for `wasm32-unknown-unknown`.
 
-use core::fmt;
+use core::fmt::{self, Write as _};
 use numenomics_algo::nuts::run_nuts_local;
-use numenomics_cert::verify_certificate;
+use numenomics_cert::{
+    ProvenRewriteEntry, RULE_HMM_MARGINAL, RULE_LOGQUAD_BLOCK_DIAG, RULE_LOGQUAD_BLOCK_DIAG_MV,
+    RULE_NON_CENTER, RewriteCertificate, UnverifiedEntry, VerificationReceipt, verify_certificate,
+};
 use numenomics_core::oracle::{
     CapabilitySet, DensityEvaluator, DensityOracle, DensitySemantics, DerivativeSource,
     EvalOutcome, ExecutionAffinity, GradEvaluator, LocalOracle, OracleDescriptor, OracleError,
@@ -19,8 +22,8 @@ use numenomics_core::plan::{ExecutionDevice, InferencePlan};
 use numenomics_core::result::ResultPayload;
 use numenomics_diag::rhat::rank_split_rhat_and_bulk_ess;
 use numenomics_model::{
-    DecisionStatus, DimId, Draw, Dtype, Evaluator, Evidence, Model, Outcome, Posterior, Size,
-    VarDecl, VarKind,
+    Constrained, DecisionStatus, Density, DimId, Draw, Dtype, Evaluator, Evidence, Model, Outcome,
+    Posterior, Size, VarDecl, VarKind,
 };
 use numenomics_passes::{BoundData, CompileOptions, CompiledPlan, ReducedPosterior, compile_plan};
 use numenomics_stan_import::import_stan;
@@ -218,8 +221,11 @@ struct ExplainResponse {
     certificates_verified: usize,
     hmm_marginals: usize,
     eliminations: usize,
+    mv_eliminations: usize,
     non_centerings: usize,
     explain_text: String,
+    mermaid: String,
+    receipt: VerificationReceipt,
     decisions: Vec<DecisionJson>,
 }
 
@@ -252,6 +258,7 @@ struct SampleResponse {
     total_params: usize,
     certificates_verified: usize,
     hmm_marginals: usize,
+    mv_eliminations: usize,
     chains: usize,
     warmup: usize,
     draws: usize,
@@ -342,7 +349,8 @@ pub fn explain_num_json(
     )
     .map_err(|e| e.to_string())?;
 
-    let certificates_verified = verify_all_certificates(&plan)?;
+    let proven = verify_all_certificates(&plan)?;
+    let certificates_verified = proven.len();
     let explain_text = plan.explain(&bound.dim_sizes);
     let orig_dim = count_state_coords(&plan.pre_density.state_vars, &plan.model, &bound.dim_sizes);
     let reduced_dim = count_state_coords(
@@ -350,19 +358,25 @@ pub fn explain_num_json(
         &plan.model,
         &bound.dim_sizes,
     );
+    let model_hash = plan.model_hash.to_hex();
+    let mermaid = render_mermaid_graph(&plan, orig_dim, reduced_dim);
+    let receipt = build_verification_receipt(&compiled_model.name, &model_hash, proven, &plan);
     let decisions = build_decision_list(&plan);
 
     let resp = ExplainResponse {
         model_name: compiled_model.name,
-        model_hash: plan.model_hash.to_hex(),
+        model_hash,
         optimize,
         orig_dim,
         reduced_dim,
         certificates_verified,
         hmm_marginals: plan.hmm_marginals.len(),
         eliminations: plan.eliminations.len(),
+        mv_eliminations: plan.mv_eliminations.len(),
         non_centerings: plan.non_centerings.len(),
         explain_text,
+        mermaid,
+        receipt,
         decisions,
     };
     serde_json::to_string(&resp).map_err(|e| e.to_string())
@@ -419,8 +433,9 @@ pub fn sample_num_json(
     let plan =
         compile_plan(&compiled_model, CompileOptions::default()).map_err(|e| e.to_string())?;
 
-    let certificates_verified = verify_all_certificates(&plan)?;
+    let certificates_verified = verify_all_certificates(&plan)?.len();
     let hmm_marginals = plan.hmm_marginals.len();
+    let mv_eliminations = plan.mv_eliminations.len();
     let orig_dim = count_state_coords(&plan.pre_density.state_vars, &plan.model, &bound.dim_sizes);
     let reduced_dim = count_state_coords(
         &plan.post_constrained.state_vars,
@@ -473,6 +488,7 @@ pub fn sample_num_json(
         total_params: orig_dim,
         certificates_verified,
         hmm_marginals,
+        mv_eliminations,
         chains: out_chains,
         warmup: n_warmup,
         draws: out_draws,
@@ -616,45 +632,199 @@ fn compile_error_diagnostics(err: &CompileError) -> (&'static str, Vec<Value>) {
     }
 }
 
-fn verify_all_certificates(plan: &CompiledPlan) -> Result<usize, String> {
-    let mut verified = 0usize;
+fn verify_cert_step(
+    current: &mut Density<Constrained>,
+    post: &Density<Constrained>,
+    cert: &RewriteCertificate,
+    pass_label: &str,
+    target: &str,
+) -> Result<ProvenRewriteEntry, String> {
+    verify_certificate(current, post, cert)
+        .map_err(|e| format!("{pass_label} certificate verification failed for `{target}`: {e}"))?;
+    let entry = ProvenRewriteEntry {
+        rule: cert.rule_id.clone(),
+        theorem: cert.theorem.clone(),
+        cert_digest: cert.digest.to_hex(),
+        pre_hash: cert.pre_density_hash.to_hex(),
+        post_hash: cert.post_density_hash.to_hex(),
+    };
+    current.clone_from(post);
+    Ok(entry)
+}
+
+fn verify_all_certificates(plan: &CompiledPlan) -> Result<Vec<ProvenRewriteEntry>, String> {
+    let mut proven = Vec::with_capacity(
+        plan.hmm_marginals.len()
+            + plan.eliminations.len()
+            + plan.mv_eliminations.len()
+            + plan.non_centerings.len(),
+    );
     let mut current = plan.pre_density.clone();
     for hmm in &plan.hmm_marginals {
-        verify_certificate(&current, &hmm.rewrite.post, &hmm.certificate).map_err(|e| {
-            format!(
-                "Pass 3 certificate verification failed for `{}`: {e}",
-                hmm.discrete_name
-            )
-        })?;
-        current = hmm.rewrite.post.clone();
-        verified += 1;
+        proven.push(verify_cert_step(
+            &mut current,
+            &hmm.rewrite.post,
+            &hmm.certificate,
+            "Pass 3",
+            &hmm.discrete_name,
+        )?);
     }
     for elim in &plan.eliminations {
-        verify_certificate(&current, &elim.rewrite.post, &elim.certificate).map_err(|e| {
-            format!(
-                "Pass 4 certificate verification failed for `{}`: {e}",
-                elim.eliminated_name
-            )
-        })?;
-        current = elim.rewrite.post.clone();
-        verified += 1;
+        proven.push(verify_cert_step(
+            &mut current,
+            &elim.rewrite.post,
+            &elim.certificate,
+            "Pass 4",
+            &elim.eliminated_name,
+        )?);
+    }
+    for mv in &plan.mv_eliminations {
+        proven.push(verify_cert_step(
+            &mut current,
+            &mv.rewrite.post,
+            &mv.certificate,
+            "Pass 4 multivariate",
+            &mv.eliminated_name,
+        )?);
     }
     for nc in &plan.non_centerings {
-        verify_certificate(&current, &nc.rewrite.post, &nc.certificate).map_err(|e| {
-            format!(
-                "Pass 5 certificate verification failed for `{}`: {e}",
-                nc.centered_name
-            )
-        })?;
-        current = nc.rewrite.post.clone();
-        verified += 1;
+        proven.push(verify_cert_step(
+            &mut current,
+            &nc.rewrite.post,
+            &nc.certificate,
+            "Pass 5",
+            &nc.centered_name,
+        )?);
     }
-    Ok(verified)
+    Ok(proven)
+}
+
+fn build_verification_receipt(
+    model_name: &str,
+    model_hash: &str,
+    proven: Vec<ProvenRewriteEntry>,
+    plan: &CompiledPlan,
+) -> VerificationReceipt {
+    let mut unverified = Vec::new();
+    if !plan.bijectors.is_empty() {
+        unverified.push(UnverifiedEntry {
+            pass: 6,
+            rule: "bijectors.apply".to_owned(),
+            reason: format!(
+                "{} constrained-to-unconstrained transforms",
+                plan.bijectors.len()
+            ),
+        });
+    }
+    VerificationReceipt::new(model_name, model_hash, proven, Vec::new(), unverified, true)
+}
+
+fn render_mermaid_graph(plan: &CompiledPlan, orig_dim: usize, reduced_dim: usize) -> String {
+    let mut out = String::from("flowchart LR\n");
+    let model_label = escape_mermaid_label(&plan.model.name);
+    let _ = writeln!(out, "  Model[\"{model_label} ({orig_dim} coords)\"]");
+
+    let mut prev = String::from("Model");
+    let mut step = 0usize;
+
+    for hmm in &plan.hmm_marginals {
+        step += 1;
+        let title = format!("Pass 3: HMM Forward {}", hmm.discrete_name);
+        prev = push_mermaid_cert_node(
+            &mut out,
+            &prev,
+            &format!("P3_{step}"),
+            &title,
+            &hmm.certificate,
+        );
+    }
+    for elim in &plan.eliminations {
+        step += 1;
+        let title = format!("Pass 4: LogQuad 1D {}", elim.eliminated_name);
+        prev = push_mermaid_cert_node(
+            &mut out,
+            &prev,
+            &format!("P4_{step}"),
+            &title,
+            &elim.certificate,
+        );
+    }
+    for mv in &plan.mv_eliminations {
+        step += 1;
+        let title = format!(
+            "Pass 4: BlockDiag({}) {}",
+            mv.feature_dim_name, mv.eliminated_name
+        );
+        prev = push_mermaid_cert_node(
+            &mut out,
+            &prev,
+            &format!("P4MV_{step}"),
+            &title,
+            &mv.certificate,
+        );
+    }
+    for nc in &plan.non_centerings {
+        step += 1;
+        let title = format!("Pass 5: NonCenter {}", nc.centered_name);
+        prev = push_mermaid_cert_node(
+            &mut out,
+            &prev,
+            &format!("P5_{step}"),
+            &title,
+            &nc.certificate,
+        );
+    }
+    if !plan.bijectors.is_empty() {
+        step += 1;
+        let id = format!("P6_{step}");
+        let _ = writeln!(
+            out,
+            "  {id}[\"Pass 6: Bijectors ({} transforms)\"]",
+            plan.bijectors.len()
+        );
+        let _ = writeln!(out, "  {prev} --> {id}");
+        prev = id;
+    }
+
+    let _ = writeln!(
+        out,
+        "  Reduced[\"ReducedPosterior ({orig_dim} -> {reduced_dim} coords)\"]"
+    );
+    let _ = writeln!(out, "  {prev} --> Reduced");
+    out
+}
+
+fn push_mermaid_cert_node(
+    out: &mut String,
+    prev: &str,
+    id: &str,
+    title: &str,
+    cert: &RewriteCertificate,
+) -> String {
+    let safe_title = escape_mermaid_label(title);
+    let safe_theorem = escape_mermaid_label(&cert.theorem);
+    let digest_hex = cert.digest.to_hex();
+    let short_digest = if digest_hex.len() > 8 {
+        &digest_hex[..8]
+    } else {
+        &digest_hex
+    };
+    let _ = writeln!(
+        out,
+        "  {id}[\"{safe_title}<br/>{safe_theorem} ({short_digest})\"]"
+    );
+    let _ = writeln!(out, "  {prev} --> {id}");
+    id.to_owned()
+}
+
+fn escape_mermaid_label(raw: &str) -> String {
+    raw.replace('"', "'").replace(['\n', '\r'], " ")
 }
 
 fn build_decision_list(plan: &CompiledPlan) -> Vec<DecisionJson> {
     let mut hmm_iter = plan.hmm_marginals.iter();
     let mut elim_iter = plan.eliminations.iter();
+    let mut mv_iter = plan.mv_eliminations.iter();
     let mut nc_iter = plan.non_centerings.iter();
     plan.decisions
         .iter()
@@ -664,18 +834,27 @@ fn build_decision_list(plan: &CompiledPlan) -> Vec<DecisionJson> {
                 DecisionStatus::Refused => "refused",
                 DecisionStatus::Skipped => "skipped",
             };
-            let certificate_digest = if d.status == DecisionStatus::Fired && d.pass == 3 {
-                hmm_iter.next().map(|h| h.certificate.digest.to_hex())
-            } else if d.status == DecisionStatus::Fired && d.pass == 4 {
-                elim_iter.next().map(|e| e.certificate.digest.to_hex())
-            } else if d.status == DecisionStatus::Fired && d.pass == 5 {
-                nc_iter.next().map(|nc| nc.certificate.digest.to_hex())
+            let rule = d.rule.to_string();
+            let certificate_digest = if d.status == DecisionStatus::Fired {
+                match (d.pass, rule.as_str()) {
+                    (3, RULE_HMM_MARGINAL) => {
+                        hmm_iter.next().map(|h| h.certificate.digest.to_hex())
+                    }
+                    (4, RULE_LOGQUAD_BLOCK_DIAG) => {
+                        elim_iter.next().map(|e| e.certificate.digest.to_hex())
+                    }
+                    (4, RULE_LOGQUAD_BLOCK_DIAG_MV) => {
+                        mv_iter.next().map(|mv| mv.certificate.digest.to_hex())
+                    }
+                    (5, RULE_NON_CENTER) => nc_iter.next().map(|nc| nc.certificate.digest.to_hex()),
+                    _ => None,
+                }
             } else {
                 None
             };
             DecisionJson {
                 pass: d.pass,
-                rule: d.rule.to_string(),
+                rule,
                 status,
                 reason: d.reason.clone(),
                 predicted_cost: d.predicted_cost,
@@ -727,43 +906,19 @@ fn build_summaries(
         }
     }
 
-    // 2. Reconstructed eliminated (Pass 3 FFBS HMM, Pass 4 `LogQuad`) and Pass 5 non-centered variables.
-    for hmm in &plan.hmm_marginals {
-        let name = hmm.discrete_name.as_str();
-        if seen_vars.insert(name)
-            && let Some(vals) = first.values.get(name)
-        {
-            push_var_summaries(
-                name,
-                vals.len(),
-                cap_vectors,
-                draws,
-                n_chains,
-                n_draws,
-                &mut chain_buf,
-                &mut summaries,
-            );
-        }
-    }
-    for elim in &plan.eliminations {
-        let name = elim.eliminated_name.as_str();
-        if seen_vars.insert(name)
-            && let Some(vals) = first.values.get(name)
-        {
-            push_var_summaries(
-                name,
-                vals.len(),
-                cap_vectors,
-                draws,
-                n_chains,
-                n_draws,
-                &mut chain_buf,
-                &mut summaries,
-            );
-        }
-    }
-    for nc in &plan.non_centerings {
-        let name = nc.centered_name.as_str();
+    // 2. Reconstructed eliminated (Pass 3 FFBS HMM, Pass 4 `LogQuad` 1D/MV) and Pass 5 non-centered variables.
+    let reconstructed_names = plan
+        .hmm_marginals
+        .iter()
+        .map(|h| h.discrete_name.as_str())
+        .chain(plan.eliminations.iter().map(|e| e.eliminated_name.as_str()))
+        .chain(
+            plan.mv_eliminations
+                .iter()
+                .map(|m| m.eliminated_name.as_str()),
+        )
+        .chain(plan.non_centerings.iter().map(|n| n.centered_name.as_str()));
+    for name in reconstructed_names {
         if seen_vars.insert(name)
             && let Some(vals) = first.values.get(name)
         {
@@ -1261,5 +1416,117 @@ model hmm[seq Time, State](y: real[Time]) {
             (0.0..=1.0).contains(&z0_mean),
             "expected z[0] mean in [0, 1], got {z0_mean}"
         );
+    }
+
+    const RADON_NUM: &str = r"
+module demo.radon
+
+model varying_slopes[Group, K, Obs](
+    X: real[Obs, K],
+    group: index[Group][Obs],
+    y: real[Obs]
+) {
+    mu: real[K] ~ normal(0, 5)
+    tau: positive[K] ~ half_normal(2)
+    l_omega: chol_corr[K] ~ lkj_corr_chol(2)
+    sigma: positive ~ half_normal(2)
+    l_cov = diag(tau) @ l_omega
+    plate g in Group {
+        beta[g]: real[K] ~ mv_normal_chol(mu, l_cov)
+    }
+    plate i in Obs {
+        observe y[i] ~ normal(dot(X[i], beta[group[i]]), sigma)
+    }
+}
+";
+
+    #[test]
+    fn wasm_ppl_pass4_radon_varying_slopes_explain_receipt_and_sample() {
+        let data_json = r#"{
+            "dims": { "Group": 6, "K": 2, "Obs": 18 },
+            "X": [
+                1.0, -1.2, 1.0,  0.1, 1.0,  1.1,
+                1.0, -0.9, 1.0,  0.2, 1.0,  1.4,
+                1.0, -1.4, 1.0, -0.1, 1.0,  0.9,
+                1.0, -0.7, 1.0,  0.3, 1.0,  1.3,
+                1.0, -1.1, 1.0,  0.0, 1.0,  1.2,
+                1.0, -1.0, 1.0,  0.4, 1.0,  1.5
+            ],
+            "group": [0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4, 4, 5, 5, 5],
+            "y": [
+                2.95, 1.65, 0.78,
+                1.61, 1.16, 0.45,
+                3.21, 1.66, 0.56,
+                1.14, 0.84, 0.34,
+                3.04, 2.02, 1.19,
+                2.05, 1.31, 0.55
+            ]
+        }"#;
+
+        let explain_raw = explain_num_json(RADON_NUM, data_json, Some("varying_slopes"), 6)
+            .expect("explain radon");
+        let explain_v: Value = serde_json::from_str(&explain_raw).expect("valid radon JSON");
+        assert_eq!(explain_v["model_name"], "varying_slopes");
+        assert_eq!(explain_v["mv_eliminations"], 1);
+        assert_eq!(explain_v["certificates_verified"], 1);
+        let orig_dim = explain_v["orig_dim"].as_u64().expect("orig_dim");
+        let reduced_dim = explain_v["reduced_dim"].as_u64().expect("reduced_dim");
+        assert!(
+            reduced_dim < orig_dim,
+            "expected dim reduction, got {orig_dim} -> {reduced_dim}"
+        );
+        assert!(
+            explain_v["mermaid"]
+                .as_str()
+                .is_some_and(|m| m.contains("flowchart")),
+            "expected Mermaid flowchart in explain response: {explain_raw}"
+        );
+        let receipt: VerificationReceipt =
+            serde_json::from_value(explain_v["receipt"].clone()).expect("valid receipt JSON");
+        assert!(
+            receipt.verify_digest(),
+            "receipt digest verification failed"
+        );
+        assert_eq!(receipt.proven.len(), 1);
+        assert_eq!(receipt.proven[0].rule, RULE_LOGQUAD_BLOCK_DIAG_MV);
+        assert!(
+            explain_v["decisions"]
+                .as_array()
+                .expect("decisions array")
+                .iter()
+                .any(|d| d["pass"] == 4
+                    && d["rule"] == RULE_LOGQUAD_BLOCK_DIAG_MV
+                    && d["status"] == "fired"
+                    && d["certificate_digest"].as_str()
+                        == Some(receipt.proven[0].cert_digest.as_str())),
+            "expected Pass 4 mv decision digest to match receipt: {explain_raw}"
+        );
+
+        let sample_raw =
+            sample_num_json(RADON_NUM, data_json, Some("varying_slopes"), 2, 40, 40, 42)
+                .expect("sample radon");
+        let sample_v: Value = serde_json::from_str(&sample_raw).expect("valid sample JSON");
+        assert_eq!(sample_v["model_name"], "varying_slopes");
+        assert_eq!(sample_v["mv_eliminations"], 1);
+        assert_eq!(sample_v["certificates_verified"], 1);
+        assert_eq!(sample_v["orig_dim"], orig_dim);
+        assert_eq!(sample_v["reduced_dim"], reduced_dim);
+        assert_eq!(sample_v["total_draws"], 80);
+
+        let summaries = sample_v["summaries"].as_array().expect("summaries array");
+        for required in ["mu[0]", "mu[1]", "tau[0]", "tau[1]", "sigma", "beta[0]"] {
+            assert!(
+                summaries.iter().any(|s| s["name"] == required),
+                "missing `{required}` summary: {summaries:?}"
+            );
+        }
+        for s in summaries {
+            for field in ["mean", "sd", "q05", "q50", "q95"] {
+                assert!(
+                    s[field].as_f64().is_some_and(f64::is_finite),
+                    "non-finite `{field}` in summary {s}"
+                );
+            }
+        }
     }
 }

@@ -62,6 +62,7 @@ pub(crate) enum StanBaseType {
     Simplex,
     Ordered,
     PositiveOrdered,
+    CholeskyFactorCorr,
 }
 
 /// Variable declaration with optional initializer.
@@ -71,6 +72,13 @@ pub(crate) struct StanDecl {
     pub(crate) name: String,
     pub(crate) init: Option<StanExpr>,
     pub(crate) line: usize,
+}
+
+/// Optional Stan truncation suffix `T[lower, upper]`.
+#[derive(Debug, Clone)]
+pub(crate) struct StanTrunc {
+    pub(crate) lower: Option<StanExpr>,
+    pub(crate) upper: Option<StanExpr>,
 }
 
 /// Statement inside `transformed data`, `transformed parameters`, `model`, or `generated quantities`.
@@ -87,6 +95,7 @@ pub(crate) enum StanStmt {
         target: StanExpr,
         dist: String,
         args: Vec<StanExpr>,
+        trunc: Option<StanTrunc>,
         line: usize,
     },
     TargetPlusEq {

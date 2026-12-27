@@ -3,7 +3,7 @@
 use crate::StanImportError;
 use crate::ast::{
     StanBaseType, StanBinOp, StanConstraint, StanDecl, StanExpr, StanNum, StanProgram, StanStmt,
-    StanType, StanUnOp,
+    StanTrunc, StanType, StanUnOp,
 };
 use crate::lexer::{Token, TokenKind, lex};
 
@@ -92,6 +92,7 @@ impl Parser {
                         | "simplex"
                         | "ordered"
                         | "positive_ordered"
+                        | "cholesky_factor_corr"
                 )
         )
     }
@@ -241,6 +242,7 @@ impl Parser {
             "simplex" => StanBaseType::Simplex,
             "ordered" => StanBaseType::Ordered,
             "positive_ordered" => StanBaseType::PositiveOrdered,
+            "cholesky_factor_corr" => StanBaseType::CholeskyFactorCorr,
             other => {
                 return Err(StanImportError::Unsupported {
                     line,
@@ -398,11 +400,13 @@ impl Parser {
                 let (dist, _) = self.expect_ident("distribution name")?;
                 self.expect(&TokenKind::LParen, "`(`")?;
                 let args = self.parse_expr_list(&TokenKind::RParen)?;
+                let trunc = self.parse_opt_trunc()?;
                 self.expect(&TokenKind::Semi, "`;`")?;
                 Ok(StanStmt::Sample {
                     target: lhs,
                     dist,
                     args,
+                    trunc,
                     line,
                 })
             }
@@ -461,6 +465,29 @@ impl Parser {
                 })
             }
         }
+    }
+
+    fn parse_opt_trunc(&mut self) -> Result<Option<StanTrunc>, StanImportError> {
+        if !(matches!(&self.peek().kind, TokenKind::Ident(s) if s == "T")
+            && self.peek_at(1).kind == TokenKind::LBracket)
+        {
+            return Ok(None);
+        }
+        self.advance(); // consume `T`
+        self.advance(); // consume `[`
+        let lower = if self.peek().kind == TokenKind::Comma {
+            None
+        } else {
+            Some(self.parse_expr(0)?)
+        };
+        self.expect(&TokenKind::Comma, "`,`")?;
+        let upper = if self.peek().kind == TokenKind::RBracket {
+            None
+        } else {
+            Some(self.parse_expr(0)?)
+        };
+        self.expect(&TokenKind::RBracket, "`]`")?;
+        Ok(Some(StanTrunc { lower, upper }))
     }
 
     fn parse_expr_list(&mut self, closing: &TokenKind) -> Result<Vec<StanExpr>, StanImportError> {

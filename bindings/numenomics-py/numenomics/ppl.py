@@ -115,6 +115,11 @@ def Finite(dim: DimRef | str) -> TypeSpec:
     return TypeSpec(f"finite[{d}]")
 
 
+def CholCorr(dim: DimRef | str) -> TypeSpec:
+    d = dim.name if isinstance(dim, DimRef) else str(dim)
+    return TypeSpec(f"chol_corr[{d}]")
+
+
 @dataclass(frozen=True)
 class Expr:
     """Pure symbolic expression node lowering directly to `.num`."""
@@ -172,10 +177,24 @@ class Dist:
 
     name: str
     args: tuple[Any, ...]
+    modifier: str | None = None
+
+    def trunc(self, lo: Any = None, hi: Any = None) -> Dist:
+        """Returns a copy of this distribution truncated to `[lo, hi]` (`None` renders as `_`)."""
+        lo_str = "_" if lo is None else _fmt_num(lo)
+        hi_str = "_" if hi is None else _fmt_num(hi)
+        return Dist(self.name, self.args, modifier=f"trunc({lo_str}, {hi_str})")
+
+    def weight(self, w: Any) -> Dist:
+        """Returns a copy of this distribution weighted by `w` (`| weight(w)`)."""
+        return Dist(self.name, self.args, modifier=f"weight({_fmt_num(w)})")
 
     def render(self) -> str:
         rendered = ", ".join(_fmt_num(a) for a in self.args)
-        return f"{self.name}({rendered})"
+        base = f"{self.name}({rendered})"
+        if self.modifier is not None:
+            return f"{base} | {self.modifier}"
+        return base
 
 
 def Normal(mu: Any, sigma: Any) -> Dist:
@@ -218,6 +237,10 @@ def PoissonLog(eta: Any) -> Dist:
     return Dist("poisson_log", (eta,))
 
 
+def NegBinomial2Log(eta: Any, phi: Any) -> Dist:
+    return Dist("neg_binomial_2_log", (eta, phi))
+
+
 def Categorical(probs: Any) -> Dist:
     return Dist("categorical", (probs,))
 
@@ -228,6 +251,14 @@ def Dirichlet(alpha: Any) -> Dist:
 
 def MvNormal(mu: Any, cov: Any) -> Dist:
     return Dist("mv_normal", (mu, cov))
+
+
+def MvNormalChol(mu: Any, l_cov: Any) -> Dist:
+    return Dist("mv_normal_chol", (mu, l_cov))
+
+
+def LkjCorrChol(eta: Any) -> Dist:
+    return Dist("lkj_corr_chol", (eta,))
 
 
 def exp(x: Any) -> Expr:
@@ -269,6 +300,10 @@ def diag(val: Any, dim: DimRef | str | None = None) -> Expr:
         return Expr(f"diag({_fmt_num(val)})")
     d = dim.name if isinstance(dim, DimRef) else str(dim)
     return Expr(f"diag({_fmt_num(val)}, {d})")
+
+
+def dot(a: Any, b: Any) -> Expr:
+    return Expr(f"dot({_fmt_num(a)}, {_fmt_num(b)})")
 
 
 @dataclass

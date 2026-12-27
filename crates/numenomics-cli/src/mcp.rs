@@ -774,7 +774,8 @@ fn schema_num_audit() -> Value {
         map_from(json!({
             "source": { "type": "string", "description": "Inline .num model source code." },
             "model": { "type": "string", "description": "Optional entry model name." },
-            "data": { "type": "object", "description": "Inline JSON data binding dims and observations." }
+            "data": { "type": "object", "description": "Inline JSON data binding dims and observations." },
+            "ndjson": { "type": "boolean", "description": "When true, include Tenet-style NDJSON receipt output under `ndjson`." }
         })),
     )
 }
@@ -1497,14 +1498,31 @@ fn tool_num_audit(args: &Value) -> (Value, bool) {
         Err(msg) => return (error_doc(&msg), true),
     };
 
+    let emit_ndjson = match args.get("ndjson") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(flag)) => *flag,
+        Some(other) => {
+            return (
+                error_doc(&format!("expected boolean for `ndjson`, got {other}")),
+                true,
+            );
+        }
+    };
+
     match audit_model_json(&model, &bound) {
-        Ok((_, _, _, _, passed, mut doc)) => {
+        Ok(outcome) => {
+            let passed = outcome.passed;
+            let receipt = outcome.receipt;
+            let mut doc = outcome.doc;
             let next = if passed {
                 "Certificates verified and Bayes factorization holds; proceed to num_sample."
             } else {
                 "Audit discrepancy exceeded tolerance; inspect pass decisions with num_explain."
             };
             if let Some(obj) = doc.as_object_mut() {
+                if emit_ndjson {
+                    obj.insert("ndjson".to_owned(), Value::String(receipt.to_ndjson()));
+                }
                 obj.insert("next".to_owned(), Value::String(next.to_owned()));
             }
             (doc, !passed)

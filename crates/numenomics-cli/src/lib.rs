@@ -7,16 +7,17 @@
 pub mod mcp;
 
 use numenomics_cert::{
+    AssumedEntry, AssumptionLedger, LedgerStatus, ProvenRewriteEntry, RECEIPT_SCHEMA_VERSION,
     RULE_HMM_MARGINAL, RULE_LOGQUAD_BLOCK_DIAG, RULE_LOGQUAD_BLOCK_DIAG_MV, RULE_NON_CENTER,
-    verify_certificate,
+    UnverifiedEntry, VerificationReceipt, verify_certificate,
 };
 use numenomics_lower::{
     DEFAULT_POWER_SCALE_ALPHA, NumFit, SampleConfig, SbcConfig, SbcReport, compute_loo,
     power_scale_sensitivity, run_sbc, sample_posterior,
 };
 use numenomics_model::{
-    Atom, BijectorKind, CanonicalEncoder, DecisionStatus, DimId, Dtype, Evidence, ExprId, ExprKind,
-    Literal, Model, Outcome, Posterior, Size, Support, VarDecl, VarKind,
+    Atom, BijectorKind, DecisionStatus, DimId, Dtype, Evidence, ExprId, ExprKind, Literal, Model,
+    Outcome, Posterior, Size, Support, VarDecl, VarKind,
 };
 use numenomics_passes::{BoundData, CompileOptions, CompiledPlan, ReducedPosterior, compile_plan};
 use numenomics_ref::{DataEnv, ParamEnv, RefInterpreter};
@@ -33,12 +34,6 @@ use std::time::Instant;
 /// Maximum allowable Bayes-factorization discrepancy against the Reference Interpreter.
 const AUDIT_TOL: f64 = 1e-10;
 
-/// Schema version tag for Anneal-style verification receipts.
-const RECEIPT_SCHEMA_VERSION: &str = "numenomics-receipt/v1";
-
-/// Schema version tag for Couplet-style assumption ledgers.
-const LEDGER_SCHEMA_VERSION: &str = "numenomics-ledger/v1";
-
 /// Usage summary displayed on `--help` or missing command.
 const USAGE: &str = "\
 numenomics — unified CLI for the Numenomics PPL
@@ -54,7 +49,7 @@ COMMANDS:
     loo        <fit.numfit> --data <data.json> [--json]
     priorsense <fit.numfit> --data <data.json> [--alpha 1.05] [--json]
     sbc        <file.num> --data <data.json> [--model <name>] [--sims N] [--chains N] [--warmup N] [--draws N] [--seed S] [--json]
-    audit   <file.num> --data <data.json> [--model <name>] [--receipt] [--ledger <path.json>] [--json]
+    audit   <file.num> --data <data.json> [--model <name>] [--receipt] [--ndjson] [--ledger <path.json>] [--json]
     bisect  <file.num> --data <data.json> [--model <name>] [--json]
     mcp     Serve JSON-RPC 2.0 MCP tools over stdio
 ";
@@ -202,6 +197,7 @@ pub struct SbcArgs {
 
 /// Arguments for `numenomics audit`.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct AuditArgs {
     /// Path to `.num` source file.
     pub file: PathBuf,
@@ -211,6 +207,8 @@ pub struct AuditArgs {
     pub model: Option<String>,
     /// Emit an Anneal-style `numenomics-receipt/v1` verification receipt.
     pub receipt: bool,
+    /// Emit Tenet-style newline-delimited JSON (`NDJSON`) verification receipt lines.
+    pub ndjson: bool,
     /// Optional path to a Couplet-style `numenomics-ledger/v1` JSON assumption ledger.
     pub ledger: Option<PathBuf>,
     /// Emit structured JSON output.
@@ -1391,13 +1389,9 @@ struct ReplayedCert {
     rule_id: String,
     theorem: String,
     digest_hex: String,
+    pre_hash: String,
+    post_hash: String,
     target: String,
-}
-
-struct AssumedEntry {
-    key: String,
-    by: String,
-    reason: String,
 }
 
 struct CertReplayState {
@@ -1419,6 +1413,8 @@ impl CertReplayState {
     ) -> Result<(), String> {
         verify_certificate(&self.current, post, cert)
             .map_err(|e| format!("{label} certificate verification failed for `{target}`: {e}"))?;
+        let pre_hash = self.current.content_hash().to_hex();
+        let post_hash = post.content_hash().to_hex();
         let digest_hex = cert.digest.to_hex();
         let _ = writeln!(
             self.report,
@@ -1438,6 +1434,8 @@ impl CertReplayState {
             rule_id: cert.rule_id.clone(),
             theorem: cert.theorem.clone(),
             digest_hex,
+            pre_hash,
+            post_hash,
             target: target.to_owned(),
         });
         self.current = post.clone();
@@ -1513,91 +1511,25 @@ fn replay_all_certificates(
     Ok((state.replayed, state.assumed, state.report))
 }
 
-fn build_verification_receipt(
-    model_name: &str,
-    model_hash: &str,
-    proven: &[ReplayedCert],
-    assumed: &[AssumedEntry],
-    all_certificates_verified: bool,
-    max_diff: f64,
-) -> Value {
-    let mut enc = CanonicalEncoder::new(RECEIPT_SCHEMA_VERSION);
-    enc.write_str(RECEIPT_SCHEMA_VERSION);
-    enc.write_str(model_name);
-    enc.write_str(model_hash);
-    enc.write_slice(proven, |encoder, item| {
-        encoder.write_u32(u32::from(item.pass));
-        encoder.write_str(&item.rule_id);
-        encoder.write_str(&item.theorem);
-        encoder.write_str(&item.digest_hex);
-    });
-    enc.write_slice(assumed, |encoder, item| {
-        encoder.write_str(&item.key);
-        encoder.write_str(&item.by);
-        encoder.write_str(&item.reason);
-    });
-    enc.write_bool(all_certificates_verified);
-    enc.write_f64(max_diff);
-    let receipt_digest = enc.finish_hash().to_hex();
-
-    let proven_json: Vec<Value> = proven
-        .iter()
-        .map(|item| {
-            json!({
-                "pass": item.pass,
-                "rule": item.rule_id,
-                "theorem": item.theorem,
-                "cert_digest": item.digest_hex,
-            })
-        })
-        .collect();
-    let assumed_json: Vec<Value> = assumed
-        .iter()
-        .map(|item| {
-            json!({
-                "key": item.key,
-                "by": item.by,
-                "reason": item.reason,
-            })
-        })
-        .collect();
-
-    json!({
-        "schema_version": RECEIPT_SCHEMA_VERSION,
-        "model_name": model_name,
-        "model_hash": model_hash,
-        "proven": proven_json,
-        "assumed": assumed_json,
-        "all_certificates_verified": all_certificates_verified,
-        "max_diff": max_diff,
-        "receipt_digest": receipt_digest,
-    })
+fn ledger_status_label(status: LedgerStatus) -> &'static str {
+    match status {
+        LedgerStatus::Accepted => "ACCEPTED",
+        LedgerStatus::New => "NEW",
+        LedgerStatus::Revised => "REVISED",
+    }
 }
 
-fn load_ledger_entries(ledger_path: &Path) -> Result<serde_json::Map<String, Value>, String> {
+fn load_assumption_ledger(ledger_path: &Path) -> Result<AssumptionLedger, String> {
     if !ledger_path.exists() {
-        return Ok(serde_json::Map::new());
+        return Ok(AssumptionLedger::new());
     }
     let raw = fs::read_to_string(ledger_path)
         .map_err(|e| format!("failed to read ledger `{}`: {e}", ledger_path.display()))?;
-    let parsed: Value = serde_json::from_str(&raw)
-        .map_err(|e| format!("failed to parse ledger `{}`: {e}", ledger_path.display()))?;
-    parsed
-        .get("entries")
-        .and_then(Value::as_object)
-        .cloned()
-        .ok_or_else(|| {
-            format!(
-                "ledger `{}` is missing object field `entries`",
-                ledger_path.display()
-            )
-        })
+    serde_json::from_str::<AssumptionLedger>(&raw)
+        .map_err(|e| format!("failed to parse ledger `{}`: {e}", ledger_path.display()))
 }
 
-fn write_ledger_entries(
-    ledger_path: &Path,
-    entries: serde_json::Map<String, Value>,
-) -> Result<(), String> {
+fn save_assumption_ledger(ledger_path: &Path, ledger: &AssumptionLedger) -> Result<(), String> {
     if let Some(parent) = ledger_path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -1608,77 +1540,50 @@ fn write_ledger_entries(
             )
         })?;
     }
-    let ledger_doc = json!({
-        "schema_version": LEDGER_SCHEMA_VERSION,
-        "entries": Value::Object(entries),
-    });
-    let encoded = fmt_json_string(&ledger_doc)?;
+    let encoded = serde_json::to_string_pretty(ledger)
+        .map_err(|e| format!("failed to serialize ledger: {e}"))?;
     fs::write(ledger_path, encoded)
         .map_err(|e| format!("failed to write ledger `{}`: {e}", ledger_path.display()))
 }
 
-fn reconcile_ledger(ledger_path: &Path, receipt: &Value) -> Result<(String, Vec<Value>), String> {
-    let mut entries = load_ledger_entries(ledger_path)?;
-    let model_name = receipt["model_name"].as_str().unwrap_or("");
-    let model_hash = receipt["model_hash"].as_str().unwrap_or("");
-    let receipt_digest = receipt["receipt_digest"].as_str().unwrap_or("");
+fn reconcile_ledger_file(
+    ledger_path: &Path,
+    receipt: &VerificationReceipt,
+) -> Result<(String, Vec<Value>), String> {
+    let mut ledger = load_assumption_ledger(ledger_path)?;
 
-    let targets: Vec<(String, String, String)> = match receipt["assumed"].as_array() {
-        Some(items) if !items.is_empty() => items
-            .iter()
-            .map(|item| {
-                let raw_key = item["key"].as_str().unwrap_or("assumption");
-                let by = item["by"].as_str().unwrap_or("unknown").to_owned();
-                let reason = item["reason"].as_str().unwrap_or("").to_owned();
-                (format!("{model_name}:{raw_key}"), by, reason)
-            })
-            .collect(),
-        _ => vec![(
-            format!("{model_name}:model_hash"),
-            "numenomics-cert".to_owned(),
-            "model IR hash".to_owned(),
-        )],
+    let reconciled = if receipt.assumed.is_empty() {
+        let tracking = VerificationReceipt::new(
+            &receipt.model_name,
+            &receipt.model_hash,
+            receipt.proven.clone(),
+            vec![AssumedEntry {
+                key: format!("{}:model_hash", receipt.model_name),
+                by: "numenomics-cert".to_owned(),
+                reason: "model IR hash".to_owned(),
+            }],
+            receipt.unverified.clone(),
+            receipt.all_certificates_verified,
+        );
+        ledger.reconcile_ledger(&tracking)
+    } else {
+        ledger.reconcile_ledger(receipt)
     };
 
-    let mut saw_revised = false;
-    let mut saw_new = false;
-    let mut summary = Vec::with_capacity(targets.len());
-
-    for (entry_key, by, reason) in targets {
-        let status = match entries.get(&entry_key) {
-            None => {
-                saw_new = true;
-                "NEW"
-            }
-            Some(existing)
-                if existing.get("model_hash").and_then(Value::as_str) == Some(model_hash) =>
-            {
-                "ACCEPTED"
-            }
-            Some(_) => {
-                saw_revised = true;
-                "REVISED"
-            }
-        };
-        entries.insert(
-            entry_key.clone(),
+    let saw_revised = reconciled.iter().any(|e| e.status == LedgerStatus::Revised);
+    let saw_new = reconciled.iter().any(|e| e.status == LedgerStatus::New);
+    let summary: Vec<Value> = reconciled
+        .into_iter()
+        .map(|entry| {
             json!({
-                "model_name": model_name,
-                "model_hash": model_hash,
-                "receipt_digest": receipt_digest,
-                "by": by,
-                "reason": reason,
-                "status": status,
-            }),
-        );
-        summary.push(json!({
-            "key": entry_key,
-            "by": by,
-            "reason": reason,
-            "model_hash": model_hash,
-            "status": status,
-        }));
-    }
+                "key": entry.key,
+                "by": entry.by,
+                "reason": entry.reason,
+                "model_hash": entry.model_hash,
+                "status": ledger_status_label(entry.status),
+            })
+        })
+        .collect();
 
     let overall_status = if saw_revised {
         "REVISED"
@@ -1687,14 +1592,21 @@ fn reconcile_ledger(ledger_path: &Path, receipt: &Value) -> Result<(String, Vec<
     } else {
         "ACCEPTED"
     };
-    write_ledger_entries(ledger_path, entries)?;
+    save_assumption_ledger(ledger_path, &ledger)?;
     Ok((overall_status.to_owned(), summary))
 }
 
-pub(crate) fn audit_model_json(
-    model: &Model,
-    bound: &BoundData,
-) -> Result<(CompiledPlan, String, usize, f64, bool, Value), String> {
+pub(crate) struct AuditOutcome {
+    pub(crate) plan: CompiledPlan,
+    pub(crate) cert_report: String,
+    pub(crate) verified_certs: usize,
+    pub(crate) max_disc: f64,
+    pub(crate) passed: bool,
+    pub(crate) receipt: VerificationReceipt,
+    pub(crate) doc: Value,
+}
+
+pub(crate) fn audit_model_json(model: &Model, bound: &BoundData) -> Result<AuditOutcome, String> {
     let plan = compile_plan(model, CompileOptions::default()).map_err(|e| e.to_string())?;
     let model_hash_hex = plan.model_hash.to_hex();
 
@@ -1709,25 +1621,50 @@ pub(crate) fn audit_model_json(
                 "rule_id": item.rule_id,
                 "theorem": item.theorem,
                 "digest": item.digest_hex,
+                "pre_hash": item.pre_hash,
+                "post_hash": item.post_hash,
                 "eliminated": item.target,
                 "verified": true,
             })
         })
         .collect();
+    let proven: Vec<ProvenRewriteEntry> = replayed
+        .into_iter()
+        .map(|item| ProvenRewriteEntry {
+            rule: item.rule_id,
+            theorem: item.theorem,
+            cert_digest: item.digest_hex,
+            pre_hash: item.pre_hash,
+            post_hash: item.post_hash,
+        })
+        .collect();
+    let mut unverified = Vec::new();
+    if !plan.bijectors.is_empty() {
+        unverified.push(UnverifiedEntry {
+            pass: 6,
+            rule: "bijectors.apply".to_owned(),
+            reason: format!(
+                "{} unconstrained bijector transform(s) verified differentially against RefInterpreter",
+                plan.bijectors.len()
+            ),
+        });
+    }
 
     // 2. Differential Bayes-factorization audit against zero-shared-kernel RefInterpreter.
     let max_disc = differential_bayes_audit(&plan, bound)?;
     let passed = max_disc < AUDIT_TOL;
 
     // 3. Build tamper-evident Anneal-style verification receipt (`numenomics-receipt/v1`).
-    let receipt = build_verification_receipt(
+    let receipt = VerificationReceipt::new(
         &model.name,
         &model_hash_hex,
-        &replayed,
-        &assumed,
+        proven,
+        assumed,
+        unverified,
         true,
-        max_disc,
     );
+    let receipt_json = serde_json::to_value(&receipt)
+        .map_err(|e| format!("failed to serialize verification receipt: {e}"))?;
 
     let doc = json!({
         "model": model.name,
@@ -1737,20 +1674,35 @@ pub(crate) fn audit_model_json(
         "tolerance": AUDIT_TOL,
         "certificates_verified": verified_certs,
         "certificates": certs_json,
-        "receipt": receipt,
+        "receipt": receipt_json,
     });
-    Ok((plan, cert_report, verified_certs, max_disc, passed, doc))
+    Ok(AuditOutcome {
+        plan,
+        cert_report,
+        verified_certs,
+        max_disc,
+        passed,
+        receipt,
+        doc,
+    })
 }
 
 fn cmd_audit(args: &AuditArgs) -> Result<String, String> {
     let model = compile_file(&args.file, args.model.as_deref())?;
     let bound = load_json_data(&args.data, &model)?;
-    let (plan, cert_report, verified_certs, max_disc, passed, mut doc) =
-        audit_model_json(&model, &bound)?;
+    let AuditOutcome {
+        plan,
+        cert_report,
+        verified_certs,
+        max_disc,
+        passed,
+        receipt,
+        mut doc,
+    } = audit_model_json(&model, &bound)?;
 
     let mut ledger_status_out: Option<String> = None;
     if let Some(ledger_path) = &args.ledger {
-        let (status, entries) = reconcile_ledger(ledger_path, &doc["receipt"])?;
+        let (status, entries) = reconcile_ledger_file(ledger_path, &receipt)?;
         if let Some(obj) = doc.as_object_mut() {
             obj.insert("ledger_status".to_owned(), Value::String(status.clone()));
             obj.insert(
@@ -1763,7 +1715,16 @@ fn cmd_audit(args: &AuditArgs) -> Result<String, String> {
     }
 
     if args.json {
+        if args.ndjson
+            && let Some(obj) = doc.as_object_mut()
+        {
+            obj.insert("ndjson".to_owned(), Value::String(receipt.to_ndjson()));
+        }
         let text = fmt_json_string(&doc)?;
+        return if passed { Ok(text) } else { Err(text) };
+    }
+    if args.ndjson {
+        let text = receipt.to_ndjson();
         return if passed { Ok(text) } else { Err(text) };
     }
     if args.receipt {
@@ -1783,14 +1744,12 @@ fn cmd_audit(args: &AuditArgs) -> Result<String, String> {
         out,
         "  [diff] max |log p_ref_joint - (log p_marg + log p_cond)| = {max_disc:.3e} (tol={AUDIT_TOL:.1e})"
     );
-    if let Some(digest) = doc["receipt"]["receipt_digest"].as_str() {
-        let _ = writeln!(
-            out,
-            "  [receipt] {} ({})",
-            RECEIPT_SCHEMA_VERSION,
-            short_hex(digest)
-        );
-    }
+    let _ = writeln!(
+        out,
+        "  [receipt] {} ({})",
+        RECEIPT_SCHEMA_VERSION,
+        short_hex(&receipt.receipt_digest)
+    );
     if let (Some(status), Some(ledger_path)) = (ledger_status_out, &args.ledger) {
         let _ = writeln!(out, "  [ledger] {status} ({})", ledger_path.display());
     }
@@ -2496,6 +2455,7 @@ fn parse_audit(args: &[String]) -> Result<AuditArgs, String> {
     let mut data: Option<PathBuf> = None;
     let mut model: Option<String> = None;
     let mut receipt = false;
+    let mut ndjson = false;
     let mut ledger: Option<PathBuf> = None;
     let mut json = false;
     let mut i = 0;
@@ -2507,6 +2467,9 @@ fn parse_audit(args: &[String]) -> Result<AuditArgs, String> {
             i += 1;
         } else if arg == "--receipt" {
             receipt = true;
+            i += 1;
+        } else if arg == "--ndjson" {
+            ndjson = true;
             i += 1;
         } else if let Some(val) = consume_flag_value(args, &mut i, "--model")? {
             model = Some(val.to_owned());
@@ -2534,6 +2497,7 @@ fn parse_audit(args: &[String]) -> Result<AuditArgs, String> {
         data,
         model,
         receipt,
+        ndjson,
         ledger,
         json,
     })
@@ -2609,4 +2573,105 @@ fn consume_flag_value<'a>(
 fn parse_usize_flag(flag: &str, val: &str) -> Result<usize, String> {
     val.parse()
         .map_err(|_| format!("invalid `{flag}` value `{val}` (expected non-negative integer)"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SCHOOLS_NUM: &str = r"module demo.schools
+
+model schools[School, Obs](school: index[School][Obs], y: real[Obs]) {
+    mu ~ normal(0, 5)
+    tau: positive ~ half_normal(5)
+    sigma: positive ~ exponential(1)
+    plate g in School {
+        alpha[g] ~ normal(mu, tau)
+    }
+    plate i in Obs {
+        observe y[i] ~ normal(alpha[school[i]], sigma)
+    }
+}
+";
+
+    const SCHOOLS_DATA_JSON: &str = r#"{
+  "dims": { "School": 4, "Obs": 12 },
+  "school": [0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3],
+  "y": [1.1, 0.9, 1.4, -0.5, -0.8, -0.2, 2.0, 2.3, 1.8, 0.1, 0.4, -0.2]
+}
+"#;
+
+    #[test]
+    fn audit_ndjson_emits_valid_lines_and_verifies_receipt_digest() {
+        let dir =
+            std::env::temp_dir().join(format!("numenomics_cli_ndjson_unit_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let model_path = dir.join("schools.num");
+        let data_path = dir.join("data.json");
+        let ledger_path = dir.join("ledger.json");
+        fs::write(&model_path, SCHOOLS_NUM).expect("write model");
+        fs::write(&data_path, SCHOOLS_DATA_JSON).expect("write data");
+
+        let args = vec![
+            "audit".to_owned(),
+            model_path.to_str().expect("utf8 model").to_owned(),
+            "--model".to_owned(),
+            "schools".to_owned(),
+            "--data".to_owned(),
+            data_path.to_str().expect("utf8 data").to_owned(),
+            "--ledger".to_owned(),
+            ledger_path.to_str().expect("utf8 ledger").to_owned(),
+            "--ndjson".to_owned(),
+        ];
+        let ndjson = run_cli(&args).expect("audit --ndjson");
+        assert!(ndjson.ends_with('\n'));
+        let parsed: Vec<Value> = ndjson
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("valid NDJSON line"))
+            .collect();
+        assert!(parsed.len() >= 2, "expected header + proven lines");
+        assert_eq!(parsed[0]["kind"], "header");
+        assert_eq!(parsed[0]["schema_version"], RECEIPT_SCHEMA_VERSION);
+        assert_eq!(parsed[0]["model_name"], "schools");
+        assert_eq!(parsed[0]["all_certificates_verified"], true);
+        let proven_line = parsed
+            .iter()
+            .find(|v| v["kind"] == "proven")
+            .expect("expected kind=proven line");
+        assert_eq!(proven_line["rule"], RULE_LOGQUAD_BLOCK_DIAG);
+        assert_eq!(
+            proven_line["pre_hash"].as_str().expect("pre_hash").len(),
+            64
+        );
+        assert_eq!(
+            proven_line["post_hash"].as_str().expect("post_hash").len(),
+            64
+        );
+        assert!(
+            parsed.iter().any(|v| v["kind"] == "unverified"),
+            "expected Pass 6 unverified bijector entry"
+        );
+        assert!(ledger_path.exists(), "expected --ledger reconciled");
+
+        let receipt_args = vec![
+            "audit".to_owned(),
+            model_path.to_str().expect("utf8 model").to_owned(),
+            "--model".to_owned(),
+            "schools".to_owned(),
+            "--data".to_owned(),
+            data_path.to_str().expect("utf8 data").to_owned(),
+            "--receipt".to_owned(),
+        ];
+        let receipt_str = run_cli(&receipt_args).expect("audit --receipt");
+        let receipt: VerificationReceipt =
+            serde_json::from_str(&receipt_str).expect("deserialize VerificationReceipt");
+        assert!(receipt.verify_digest(), "receipt digest must verify");
+        assert_eq!(
+            receipt.receipt_digest,
+            parsed[0]["receipt_digest"].as_str().expect("digest")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

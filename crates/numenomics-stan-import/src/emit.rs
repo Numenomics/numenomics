@@ -2,7 +2,8 @@
 
 use crate::StanImportError;
 use crate::ast::{
-    StanBaseType, StanBinOp, StanDecl, StanExpr, StanNum, StanProgram, StanStmt, StanType, StanUnOp,
+    StanBaseType, StanBinOp, StanDecl, StanExpr, StanNum, StanProgram, StanStmt, StanTrunc,
+    StanType, StanUnOp,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
@@ -22,12 +23,28 @@ struct VarInfo {
     index_target: Option<String>,
 }
 
+#[derive(Clone, Copy)]
+struct FactorModifiers<'a> {
+    from_target_lpdf: bool,
+    trunc: Option<&'a StanTrunc>,
+    weight: Option<&'a StanExpr>,
+}
+
+struct PendingBinding {
+    deps: BTreeSet<String>,
+    stmt: StanStmt,
+}
+
 struct Emitter {
     vars: BTreeMap<String, VarInfo>,
     dim_names: BTreeSet<String>,
+    param_names: BTreeSet<String>,
+    emitted_vars: BTreeSet<String>,
     warnings: Vec<String>,
     /// Deferred `lprior += ...` statements (common `brms` pattern).
     accumulators: BTreeMap<String, Vec<(StanExpr, usize)>>,
+    /// Deferred `transformed parameters` bindings waiting on parameter declarations in `model`.
+    pending_bindings: Vec<PendingBinding>,
     out: Vec<String>,
 }
 
@@ -39,8 +56,11 @@ pub(crate) fn emit_num(
     let mut emitter = Emitter {
         vars: BTreeMap::new(),
         dim_names: BTreeSet::new(),
+        param_names: BTreeSet::new(),
+        emitted_vars: BTreeSet::new(),
         warnings: Vec::new(),
         accumulators: BTreeMap::new(),
+        pending_bindings: Vec::new(),
         out: Vec::new(),
     };
 
@@ -73,6 +93,7 @@ pub(crate) fn emit_num(
     // Register all model parameters
     for decl in &program.parameters {
         emitter.register_var(decl, true, false)?;
+        emitter.param_names.insert(decl.name.clone());
     }
 
     // Transformed data (simple deterministic bindings)
@@ -80,14 +101,21 @@ pub(crate) fn emit_num(
         emitter.emit_binding_stmt(stmt, None)?;
     }
 
-    // Transformed parameters (deterministic bindings)
+    // Transformed parameters (defer bindings referencing un-emitted parameters)
     for stmt in &program.transformed_parameters {
-        emitter.emit_binding_stmt(stmt, None)?;
+        emitter.emit_or_defer_binding(stmt)?;
     }
 
     // Model block
     for stmt in &program.model {
         emitter.emit_model_stmt(stmt, None)?;
+        emitter.flush_ready_bindings()?;
+    }
+
+    // Emit any remaining deferred bindings (e.g. unused transformed parameters)
+    let remaining: Vec<PendingBinding> = std::mem::take(&mut emitter.pending_bindings);
+    for pending in remaining {
+        emitter.emit_binding_stmt(&pending.stmt, None)?;
     }
 
     // Generated quantities -> `emit name = value`
@@ -191,7 +219,10 @@ impl Emitter {
         if info.dims.is_empty()
             || matches!(
                 info.ty.base,
-                StanBaseType::Simplex | StanBaseType::Ordered | StanBaseType::PositiveOrdered
+                StanBaseType::Simplex
+                    | StanBaseType::Ordered
+                    | StanBaseType::PositiveOrdered
+                    | StanBaseType::CholeskyFactorCorr
             )
         {
             base
@@ -211,6 +242,10 @@ impl Emitter {
                 .dims
                 .last()
                 .map_or_else(|| "real".into(), |d| format!("ordered[{d}]")),
+            StanBaseType::CholeskyFactorCorr => info
+                .dims
+                .last()
+                .map_or_else(|| "real".into(), |d| format!("chol_corr[{d}]")),
             _ => {
                 if info.is_positive {
                     "positive".into()
@@ -235,6 +270,61 @@ impl Emitter {
         }
     }
 
+    fn emit_or_defer_binding(&mut self, stmt: &StanStmt) -> Result<(), StanImportError> {
+        let mut refs = BTreeSet::new();
+        match stmt {
+            StanStmt::Decl(decl) => {
+                let _ = self.register_var(decl, false, false)?;
+                if let Some(init) = &decl.init {
+                    collect_expr_idents(init, &mut refs);
+                } else {
+                    return Ok(());
+                }
+            }
+            StanStmt::Assign { value, .. } => {
+                collect_expr_idents(value, &mut refs);
+            }
+            StanStmt::For { body, .. } => {
+                collect_stmt_idents(body, &mut refs);
+            }
+            _ => return self.emit_binding_stmt(stmt, None),
+        }
+        let deps: BTreeSet<String> = refs
+            .into_iter()
+            .filter(|name| self.param_names.contains(name) && !self.emitted_vars.contains(name))
+            .collect();
+        if deps.is_empty() {
+            self.emit_binding_stmt(stmt, None)
+        } else {
+            self.pending_bindings.push(PendingBinding {
+                deps,
+                stmt: stmt.clone(),
+            });
+            Ok(())
+        }
+    }
+
+    fn flush_ready_bindings(&mut self) -> Result<(), StanImportError> {
+        loop {
+            let mut progressed = false;
+            let mut still_pending = Vec::new();
+            let pending = std::mem::take(&mut self.pending_bindings);
+            for item in pending {
+                if item.deps.iter().all(|dep| self.emitted_vars.contains(dep)) {
+                    self.emit_binding_stmt(&item.stmt, None)?;
+                    progressed = true;
+                } else {
+                    still_pending.push(item);
+                }
+            }
+            self.pending_bindings = still_pending;
+            if !progressed {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     fn emit_binding_stmt(
         &mut self,
         stmt: &StanStmt,
@@ -247,6 +337,7 @@ impl Emitter {
                     let rhs = self.render_expr(init, active_plate, false);
                     let indent = if active_plate.is_some() { "        " } else { "    " };
                     self.out.push(format!("{indent}{} = {rhs}", decl.name));
+                    self.emitted_vars.insert(decl.name.clone());
                 }
                 Ok(())
             }
@@ -266,6 +357,7 @@ impl Emitter {
                 let rhs = self.render_expr(value, active_plate, false);
                 let indent = if active_plate.is_some() { "        " } else { "    " };
                 self.out.push(format!("{indent}{target} = {rhs}"));
+                self.emitted_vars.insert(target.clone());
                 Ok(())
             }
             StanStmt::For {
@@ -341,9 +433,21 @@ impl Emitter {
                 target,
                 dist,
                 args,
+                trunc,
                 line,
             } => {
-                self.emit_factor(target, dist, args, *line, active_plate, false);
+                self.emit_factor(
+                    target,
+                    dist,
+                    args,
+                    *line,
+                    active_plate,
+                    FactorModifiers {
+                        from_target_lpdf: false,
+                        trunc: trunc.as_ref(),
+                        weight: None,
+                    },
+                );
                 Ok(())
             }
             StanStmt::TargetPlusEq { expr, line } => {
@@ -368,8 +472,8 @@ impl Emitter {
             return Ok(());
         }
 
-        // Handle `target += dist_lpdf(y | args);` (brms style)
-        if let StanExpr::DistCall { name, value, args } = expr
+        // Handle `target += dist_lpdf(y | args);` / `*_lpmf` (brms style)
+        if let StanExpr::DistCall { name, value, args } = strip_parens(expr)
             && let Some((dist, unnormalized)) = strip_lpdf_suffix(name)
         {
             if unnormalized {
@@ -377,7 +481,42 @@ impl Emitter {
                     "Line {line}: `{name}` drops normalizing constants; emitted as normalized `{dist}` factor."
                 ));
             }
-            self.emit_factor(value, dist, args, line, active_plate, true);
+            self.emit_factor(
+                value,
+                dist,
+                args,
+                line,
+                active_plate,
+                FactorModifiers {
+                    from_target_lpdf: true,
+                    trunc: None,
+                    weight: None,
+                },
+            );
+            return Ok(());
+        }
+
+        // Handle `brms` weighted likelihood: `target += w[n] * normal_lpdf(y[n] | mu[n], sigma);`
+        if let Some((weight_expr, name, value, args)) = extract_weighted_dist_call(expr)
+            && let Some((dist, unnormalized)) = strip_lpdf_suffix(name)
+        {
+            if unnormalized {
+                self.warnings.push(format!(
+                    "Line {line}: `{name}` drops normalizing constants; emitted as normalized `{dist}` factor."
+                ));
+            }
+            self.emit_factor(
+                value,
+                dist,
+                args,
+                line,
+                active_plate,
+                FactorModifiers {
+                    from_target_lpdf: true,
+                    trunc: None,
+                    weight: Some(weight_expr),
+                },
+            );
             return Ok(());
         }
 
@@ -395,7 +534,7 @@ impl Emitter {
         raw_args: &[StanExpr],
         line: usize,
         active_plate: Option<(&str, &str)>,
-        from_target_lpdf: bool,
+        mods: FactorModifiers<'_>,
     ) {
         let base_name = base_ident(target);
         let var_info = base_name.and_then(|n| self.vars.get(n)).cloned();
@@ -406,7 +545,7 @@ impl Emitter {
         let vectorized_dim = if active_plate.is_some() {
             None
         } else {
-            Self::infer_vectorized_dim(target, var_info.as_ref())
+            Self::infer_vectorized_dim(target, var_info.as_ref(), raw_dist)
         };
 
         let plate_var_owned = vectorized_dim.as_deref().map(choose_plate_var);
@@ -427,7 +566,7 @@ impl Emitter {
             raw_dist,
             raw_args,
             line,
-            from_target_lpdf,
+            mods.from_target_lpdf,
         );
 
         let args_str = dist_args
@@ -455,12 +594,20 @@ impl Emitter {
             ""
         };
 
-        // Handle explicit simplex/ordered parameter type annotations
+        // Handle explicit simplex/ordered/chol_corr and plated multivariate vector annotations.
         let owned_ty_ann = if is_param && ty_suffix.is_empty() {
             var_info.as_ref().and_then(|v| match v.ty.base {
                 StanBaseType::Simplex => v.dims.last().map(|d| format!(": simplex[{d}]")),
                 StanBaseType::Ordered | StanBaseType::PositiveOrdered => {
                     v.dims.last().map(|d| format!(": ordered[{d}]"))
+                }
+                StanBaseType::CholeskyFactorCorr => {
+                    v.dims.last().map(|d| format!(": chol_corr[{d}]"))
+                }
+                StanBaseType::Vector | StanBaseType::RowVector | StanBaseType::Matrix
+                    if matches!(dist_name.as_str(), "mv_normal" | "mv_normal_chol") =>
+                {
+                    v.dims.last().map(|d| format!(": real[{d}]"))
                 }
                 _ => None,
             })
@@ -469,11 +616,17 @@ impl Emitter {
         };
         let ann = owned_ty_ann.as_deref().unwrap_or(ty_suffix);
 
+        let modifier_suffix = self.format_modifier(effective_plate, mods);
+
         let stmt_line = if is_observed {
-            format!("observe {target_str} ~ {dist_name}({args_str})")
+            format!("observe {target_str} ~ {dist_name}({args_str}){modifier_suffix}")
         } else {
-            format!("{target_str}{ann} ~ {dist_name}({args_str})")
+            format!("{target_str}{ann} ~ {dist_name}({args_str}){modifier_suffix}")
         };
+
+        if let Some(name) = base_name {
+            self.emitted_vars.insert(name.to_owned());
+        }
 
         if let (None, Some(dim), Some(var)) = (active_plate, vectorized_dim, plate_var_owned) {
             self.out.push(format!("    plate {var} in {dim} {{"));
@@ -483,6 +636,31 @@ impl Emitter {
             self.out.push(format!("        {stmt_line}"));
         } else {
             self.out.push(format!("    {stmt_line}"));
+        }
+    }
+
+    fn format_modifier(
+        &self,
+        effective_plate: Option<(&str, &str)>,
+        mods: FactorModifiers<'_>,
+    ) -> String {
+        match (mods.trunc, mods.weight) {
+            (Some(t), _) if t.lower.is_some() || t.upper.is_some() => {
+                let lo = t.lower.as_ref().map_or_else(
+                    || "_".to_owned(),
+                    |e| self.render_expr(e, effective_plate, false),
+                );
+                let hi = t.upper.as_ref().map_or_else(
+                    || "_".to_owned(),
+                    |e| self.render_expr(e, effective_plate, false),
+                );
+                format!(" | trunc({lo}, {hi})")
+            }
+            (_, Some(w)) => {
+                let w_str = self.render_expr(w, effective_plate, false);
+                format!(" | weight({w_str})")
+            }
+            _ => String::new(),
         }
     }
 
@@ -497,7 +675,7 @@ impl Emitter {
     ) -> (String, Vec<StanExpr>) {
         if from_target_lpdf {
             self.warnings.push(format!(
-                "Line {line}: translated `target += {raw_dist}_lpdf(...)` to declarative `{raw_dist}` factor."
+                "Line {line}: translated `target += {raw_dist}` density call to declarative `{raw_dist}` factor."
             ));
         }
 
@@ -543,6 +721,8 @@ impl Emitter {
             "binomial_logit" => "binomial_logit",
             "poisson" => "poisson",
             "poisson_log" => "poisson_log",
+            "neg_binomial_2" => "neg_binomial_2",
+            "neg_binomial_2_log" => "neg_binomial_2_log",
             "categorical" => "categorical",
             "categorical_logit" => "categorical_logit",
             "dirichlet" => "dirichlet",
@@ -554,15 +734,35 @@ impl Emitter {
         (mapped.into(), raw_args.to_vec())
     }
 
-    fn infer_vectorized_dim(target: &StanExpr, info: Option<&VarInfo>) -> Option<String> {
+    fn infer_vectorized_dim(
+        target: &StanExpr,
+        info: Option<&VarInfo>,
+        raw_dist: &str,
+    ) -> Option<String> {
         if !matches!(target, StanExpr::Ident(_)) {
             return None;
         }
         let v = info?;
-        // Simplex/ordered vectors are intrinsic 1D events, not plated scalar draws.
+        // Vectorized multivariate normal over an outer array dim: `array[G] vector[K] beta; beta ~ multi_normal_cholesky(mu, L);`
+        if matches!(
+            raw_dist,
+            "multi_normal" | "mv_normal" | "multi_normal_cholesky" | "mv_normal_chol"
+        ) {
+            return (v.dims.len() == 2).then(|| v.dims[0].clone());
+        }
+        if matches!(
+            raw_dist,
+            "lkj_corr_cholesky" | "lkj_corr_chol" | "dirichlet"
+        ) {
+            return (v.dims.len() == 2 && v.ty.array_dims.len() == 1).then(|| v.dims[0].clone());
+        }
+        // Simplex/ordered/chol_corr vectors are intrinsic events, not plated scalar draws.
         if matches!(
             v.ty.base,
-            StanBaseType::Simplex | StanBaseType::Ordered | StanBaseType::PositiveOrdered
+            StanBaseType::Simplex
+                | StanBaseType::Ordered
+                | StanBaseType::PositiveOrdered
+                | StanBaseType::CholeskyFactorCorr
         ) {
             return None;
         }
@@ -661,8 +861,14 @@ impl Emitter {
                 format!("{base_str}[{}]", idx_strs.join(", "))
             }
             StanExpr::Call { name, args } => {
+                if name == "diag_pre_multiply" && args.len() == 2 {
+                    let diag_arg = self.render_expr(&args[0], active_plate, false);
+                    let mat_arg = self.render_expr(&args[1], active_plate, false);
+                    return format!("diag({diag_arg}) @ {mat_arg}");
+                }
                 let mapped = match name.as_str() {
                     "inv_logit" => "sigmoid",
+                    "dot_product" => "dot",
                     other => other,
                 };
                 let rendered: Vec<String> = args
@@ -802,6 +1008,105 @@ fn collect_referenced_dims(program: &StanProgram) -> BTreeSet<String> {
     collect_dims_in_stmts(&program.model, &mut dims);
     collect_dims_in_stmts(&program.generated_quantities, &mut dims);
     dims
+}
+
+fn strip_parens(mut expr: &StanExpr) -> &StanExpr {
+    while let StanExpr::Paren(inner) = expr {
+        expr = inner.as_ref();
+    }
+    expr
+}
+
+fn extract_weighted_dist_call(
+    expr: &StanExpr,
+) -> Option<(&StanExpr, &str, &StanExpr, &[StanExpr])> {
+    let StanExpr::Binary {
+        op: StanBinOp::Mul | StanBinOp::ElMul,
+        lhs,
+        rhs,
+    } = strip_parens(expr)
+    else {
+        return None;
+    };
+    if let StanExpr::DistCall { name, value, args } = strip_parens(rhs.as_ref()) {
+        Some((lhs.as_ref(), name.as_str(), value.as_ref(), args.as_slice()))
+    } else if let StanExpr::DistCall { name, value, args } = strip_parens(lhs.as_ref()) {
+        Some((rhs.as_ref(), name.as_str(), value.as_ref(), args.as_slice()))
+    } else {
+        None
+    }
+}
+
+fn collect_expr_idents(expr: &StanExpr, idents: &mut BTreeSet<String>) {
+    match expr {
+        StanExpr::Num(_) => {}
+        StanExpr::Ident(name) => {
+            idents.insert(name.clone());
+        }
+        StanExpr::Unary { expr: inner, .. } | StanExpr::Paren(inner) => {
+            collect_expr_idents(inner, idents);
+        }
+        StanExpr::Binary { lhs, rhs, .. } => {
+            collect_expr_idents(lhs, idents);
+            collect_expr_idents(rhs, idents);
+        }
+        StanExpr::Call { args, .. } => {
+            for arg in args {
+                collect_expr_idents(arg, idents);
+            }
+        }
+        StanExpr::DistCall { value, args, .. } => {
+            collect_expr_idents(value, idents);
+            for arg in args {
+                collect_expr_idents(arg, idents);
+            }
+        }
+        StanExpr::Index { base, indices } => {
+            collect_expr_idents(base, idents);
+            for idx in indices {
+                collect_expr_idents(idx, idents);
+            }
+        }
+    }
+}
+
+fn collect_stmt_idents(stmts: &[StanStmt], idents: &mut BTreeSet<String>) {
+    for stmt in stmts {
+        match stmt {
+            StanStmt::Decl(decl) => {
+                if let Some(init) = &decl.init {
+                    collect_expr_idents(init, idents);
+                }
+            }
+            StanStmt::Assign { value, .. }
+            | StanStmt::TargetPlusEq { expr: value, .. }
+            | StanStmt::VarPlusEq { expr: value, .. } => {
+                collect_expr_idents(value, idents);
+            }
+            StanStmt::Sample {
+                target,
+                args,
+                trunc,
+                ..
+            } => {
+                collect_expr_idents(target, idents);
+                for arg in args {
+                    collect_expr_idents(arg, idents);
+                }
+                if let Some(t) = trunc {
+                    if let Some(lo) = &t.lower {
+                        collect_expr_idents(lo, idents);
+                    }
+                    if let Some(hi) = &t.upper {
+                        collect_expr_idents(hi, idents);
+                    }
+                }
+            }
+            StanStmt::For { body, .. } => {
+                collect_stmt_idents(body, idents);
+            }
+        }
+    }
 }
 
 fn collect_dims_in_stmts(stmts: &[StanStmt], dims: &mut BTreeSet<String>) {
