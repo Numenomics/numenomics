@@ -338,6 +338,101 @@ pub(crate) fn cdf(dist: &str, mut x: Expr, args: Vec<Expr>, need: Need) -> Res<E
     }
 }
 
+/// Scalar normalized log-density values `d_lpdf(x | args)` inside expressions (such as
+/// `log_mix`), lowered to exact closed-form `.num` expressions with normalizing constants
+/// preserved and Stan's argument domain constraints proven by `range.rs`.
+pub(crate) fn lpdf(dist: &str, mut x: Expr, args: Vec<Expr>, need: Need) -> Res<Expr> {
+    x.ty.scalar = Scalar::Real;
+    let name = format!("{dist}_lpdf");
+    if !x.ty.is_scalar() || args.iter().any(|a| !a.ty.is_scalar()) {
+        return refuse(
+            format!("{name} inside an expression"),
+            "only the scalar normalized form is supported inside an expression",
+        );
+    }
+    let half_ln_2pi = Expr::real(0.5 * (2.0 * std::f64::consts::PI).ln());
+    let ln_pi = Expr::real(std::f64::consts::PI.ln());
+    let ln_2 = Expr::real(std::f64::consts::LN_2);
+    let invalid_domain = || {
+        refuse(
+            format!("{name} with a possibly invalid argument"),
+            "Stan rejects a non-positive scale/rate or out-of-support outcome; declare the parameters with `<lower=0>`",
+        )
+    };
+    match dist {
+        "std_normal" => {
+            let [] = take(&name, args)?;
+            let quad = Expr::bin(BinOp::Mul, Expr::real(0.5), Expr::map1("square", x))?;
+            Expr::bin(BinOp::Sub, Expr::neg(half_ln_2pi), quad)
+        }
+        "normal" => {
+            let [mu, sigma] = take(&name, args)?;
+            if !sigma.is_valid_scale(need) {
+                return invalid_domain();
+            }
+            let z = Expr::bin(BinOp::Div, Expr::bin(BinOp::Sub, x, mu)?, sigma.clone())?;
+            let head = Expr::bin(BinOp::Sub, Expr::neg(half_ln_2pi), Expr::map1("log", sigma))?;
+            let quad = Expr::bin(BinOp::Mul, Expr::real(0.5), Expr::map1("square", z))?;
+            Expr::bin(BinOp::Sub, head, quad)
+        }
+        "cauchy" => {
+            let [loc, scale] = take(&name, args)?;
+            if !scale.is_valid_scale(need) {
+                return invalid_domain();
+            }
+            let z = Expr::bin(BinOp::Div, Expr::bin(BinOp::Sub, x, loc)?, scale.clone())?;
+            let head = Expr::bin(BinOp::Sub, Expr::neg(ln_pi), Expr::map1("log", scale))?;
+            let tail = Expr::map1("log1p", Expr::map1("square", z));
+            Expr::bin(BinOp::Sub, head, tail)
+        }
+        "double_exponential" => {
+            let [mu, sigma] = take(&name, args)?;
+            if !sigma.is_valid_scale(need) {
+                return invalid_domain();
+            }
+            let head = Expr::bin(
+                BinOp::Sub,
+                Expr::neg(ln_2),
+                Expr::map1("log", sigma.clone()),
+            )?;
+            let abs_z = Expr::bin(
+                BinOp::Div,
+                Expr::map1("abs", Expr::bin(BinOp::Sub, x, mu)?),
+                sigma,
+            )?;
+            Expr::bin(BinOp::Sub, head, abs_z)
+        }
+        "exponential" => {
+            let [rate] = take(&name, args)?;
+            if !x.is_valid_nonnegative(need) || !rate.is_valid_scale(need) {
+                return invalid_domain();
+            }
+            let term = Expr::bin(BinOp::Mul, rate.clone(), x)?;
+            Expr::bin(BinOp::Sub, Expr::map1("log", rate), term)
+        }
+        "lognormal" => {
+            let [mu, sigma] = take(&name, args)?;
+            if !x.is_valid_scale(need) || !sigma.is_valid_scale(need) {
+                return invalid_domain();
+            }
+            let log_x = Expr::map1("log", x);
+            let z = Expr::bin(
+                BinOp::Div,
+                Expr::bin(BinOp::Sub, log_x.clone(), mu)?,
+                sigma.clone(),
+            )?;
+            let head = Expr::bin(BinOp::Sub, Expr::neg(half_ln_2pi), Expr::map1("log", sigma))?;
+            let head = Expr::bin(BinOp::Sub, head, log_x)?;
+            let quad = Expr::bin(BinOp::Mul, Expr::real(0.5), Expr::map1("square", z))?;
+            Expr::bin(BinOp::Sub, head, quad)
+        }
+        _ => refuse(
+            format!("{name} inside an expression"),
+            "a density is supported as its own `target +=` term, or as a scalar `normal`/`std_normal`/`cauchy`/`double_exponential`/`exponential`/`lognormal` `_lpdf` expression",
+        ),
+    }
+}
+
 fn variance(name: &str, x: Expr) -> Res<Expr> {
     if x.ty.is_scalar() {
         return refuse(name, "the argument must be a vector, matrix or array");

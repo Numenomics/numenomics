@@ -93,6 +93,9 @@ impl Parser {
                         | "ordered"
                         | "positive_ordered"
                         | "cholesky_factor_corr"
+                        | "cov_matrix"
+                        | "corr_matrix"
+                        | "cholesky_factor_cov"
                 )
         )
     }
@@ -270,6 +273,9 @@ impl Parser {
             "ordered" => StanBaseType::Ordered,
             "positive_ordered" => StanBaseType::PositiveOrdered,
             "cholesky_factor_corr" => StanBaseType::CholeskyFactorCorr,
+            "cov_matrix" => StanBaseType::CovMatrix,
+            "corr_matrix" => StanBaseType::CorrMatrix,
+            "cholesky_factor_cov" => StanBaseType::CholeskyFactorCov,
             other => {
                 return Err(StanImportError::Unsupported {
                     line,

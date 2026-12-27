@@ -23,6 +23,12 @@ pub(crate) enum Name {
         depth: usize,
         decl: Box<StanDecl>,
     },
+    /// First element `x[1]` assigned before a `for (t in 2:T)` recurrence loop.
+    RecurrenceInit {
+        ty: Ty,
+        decl: Box<StanDecl>,
+        init: Expr,
+    },
     /// `real lprior = 0;` followed only by `lprior += ...`.
     Accumulator,
     /// Its definition has no `.num` form; reading it reports why.
@@ -38,6 +44,10 @@ pub(crate) struct Translator {
     pub(crate) reads: BTreeSet<String>,
     /// What the expression being translated has to satisfy.
     pub(crate) need: Need,
+    /// Active `(var_name, loop_var, carry_expr)` while translating a 1D recurrence step.
+    pub(crate) recurrence_carry: Option<(String, String, Expr)>,
+    /// Active loop-local element values `h[t]` for earlier non-recursive helpers in a 1D recurrence.
+    pub(crate) recurrence_step_helpers: BTreeMap<String, (String, Expr)>,
 }
 
 impl Translator {
@@ -91,6 +101,7 @@ impl Translator {
         Ok(())
     }
 
+    #[allow(clippy::too_many_lines)]
     fn value(&mut self, expr: &StanExpr, line: usize) -> Res<Expr> {
         let at = |refusal: Refusal| refusal.at(line);
         match expr {
@@ -129,6 +140,29 @@ impl Translator {
                 Expr::map("select", args).map_err(at)
             }
             StanExpr::Index { base, indices } => {
+                if let StanExpr::Ident(name) = base.as_ref()
+                    && let [StanIndex::At(idx)] = indices.as_slice()
+                {
+                    if let Some((carry_var, loop_var, carry_expr)) = &self.recurrence_carry
+                        && name == carry_var
+                        && is_lag_one_expr(idx, loop_var)
+                    {
+                        self.reads.insert(name.clone());
+                        return Ok(carry_expr.clone());
+                    }
+                    if let Some((loop_var, helper_expr)) = self.recurrence_step_helpers.get(name)
+                        && is_ident_expr(idx, loop_var)
+                    {
+                        self.reads.insert(name.clone());
+                        return Ok(helper_expr.clone());
+                    }
+                    if let Some(Name::RecurrenceInit { init, .. }) = self.names.get(name)
+                        && is_literal_one_expr(idx)
+                    {
+                        self.reads.insert(name.clone());
+                        return Ok(init.clone());
+                    }
+                }
                 let mut out = self.expr(base, line)?;
                 let mut axis = 0;
                 for index in indices {
@@ -155,16 +189,21 @@ impl Translator {
             StanExpr::Call { name, args } => self.call(name, args, line),
             StanExpr::DistCall { name, value, args } => {
                 self.check_not_user_defined(name, line)?;
-                let Some(dist) = name.strip_suffix("_cdf") else {
-                    return refuse(
-                        format!("{name} inside an expression"),
-                        "a density is supported as its own `target +=` term, optionally weighted; `.num` has no density-valued expressions",
-                    )
-                    .map_err(at);
-                };
-                let value = self.expr(value, line)?;
-                let args = self.exprs(args, line)?;
-                functions::cdf(dist, value, args, self.need).map_err(at)
+                if let Some(dist) = name.strip_suffix("_cdf") {
+                    let value = self.expr(value, line)?;
+                    let args = self.exprs(args, line)?;
+                    return functions::cdf(dist, value, args, self.need).map_err(at);
+                }
+                if let Some(dist) = name.strip_suffix("_lpdf") {
+                    let value = self.expr(value, line)?;
+                    let args = self.exprs(args, line)?;
+                    return functions::lpdf(dist, value, args, self.need).map_err(at);
+                }
+                refuse(
+                    format!("{name} inside an expression"),
+                    "a density is supported as its own `target +=` term, optionally weighted, or as a scalar normalized `_lpdf` expression",
+                )
+                .map_err(at)
             }
         }
     }
@@ -178,7 +217,7 @@ impl Translator {
         match self.names.get(name) {
             Some(Name::Value(value)) => Ok(value.clone()),
             Some(Name::Refused(err)) => Err(err.clone()),
-            Some(Name::Declared { .. }) => refuse(
+            Some(Name::Declared { .. } | Name::RecurrenceInit { .. }) => refuse(
                 format!("{name} used before it is assigned"),
                 "assign the whole variable once, or every element in one `for` loop",
             )
@@ -325,15 +364,51 @@ fn type_of(ty: &StanType, array: Vec<Dim>, sizes: &[Dim]) -> Option<Ty> {
             [d],
         ) => Shape::Vector(d.clone()),
         (StanBaseType::RowVector, [d]) => Shape::RowVector(d.clone()),
-        (StanBaseType::Matrix, [r, c]) => Shape::Matrix(r.clone(), c.clone()),
-        (StanBaseType::CholeskyFactorCorr, [d]) => Shape::Matrix(d.clone(), d.clone()),
+        (StanBaseType::Matrix | StanBaseType::CholeskyFactorCov, [r, c]) => {
+            Shape::Matrix(r.clone(), c.clone())
+        }
+        (
+            StanBaseType::CholeskyFactorCorr
+            | StanBaseType::CovMatrix
+            | StanBaseType::CorrMatrix
+            | StanBaseType::CholeskyFactorCov,
+            [d],
+        ) => Shape::Matrix(d.clone(), d.clone()),
         _ => return None,
     };
     let mut out = Ty::new(scalar, array, shape);
-    if ty.base == StanBaseType::CholeskyFactorCorr {
+    if ty.base == StanBaseType::CholeskyFactorCorr
+        || (ty.base == StanBaseType::CholeskyFactorCov && sizes.len() == 1)
+    {
         out.tri = Tri::Cholesky;
     }
     Some(out)
+}
+
+fn strip_parens_expr(mut expr: &StanExpr) -> &StanExpr {
+    while let StanExpr::Paren(inner) = expr {
+        expr = inner;
+    }
+    expr
+}
+
+fn is_literal_one_expr(expr: &StanExpr) -> bool {
+    matches!(strip_parens_expr(expr), StanExpr::Num(n) if n.is_one())
+}
+
+fn is_ident_expr(expr: &StanExpr, name: &str) -> bool {
+    matches!(strip_parens_expr(expr), StanExpr::Ident(id) if id == name)
+}
+
+fn is_lag_one_expr(expr: &StanExpr, loop_var: &str) -> bool {
+    matches!(
+        strip_parens_expr(expr),
+        StanExpr::Binary {
+            op: StanBinOp::Sub,
+            lhs,
+            rhs,
+        } if is_ident_expr(lhs, loop_var) && is_literal_one_expr(rhs)
+    )
 }
 
 fn binary(op: StanBinOp, lhs: Expr, rhs: Expr, need: Need) -> Result<Expr, Refusal> {

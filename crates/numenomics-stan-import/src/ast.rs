@@ -55,6 +55,9 @@ impl StanType {
                     | StanBaseType::Ordered
                     | StanBaseType::PositiveOrdered
                     | StanBaseType::CholeskyFactorCorr
+                    | StanBaseType::CovMatrix
+                    | StanBaseType::CorrMatrix
+                    | StanBaseType::CholeskyFactorCov
             )
     }
 
@@ -75,6 +78,9 @@ pub(crate) enum StanBaseType {
     Ordered,
     PositiveOrdered,
     CholeskyFactorCorr,
+    CovMatrix,
+    CorrMatrix,
+    CholeskyFactorCov,
 }
 
 /// Variable declaration with optional initializer.
