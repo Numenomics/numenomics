@@ -21,6 +21,12 @@ pub const RULE_HMM_MARGINAL: &str = "hmm.forward_marginal";
 /// Canonical Lean 4 theorem proved in `pudding/lean/src/NumenomicsPPL/HmmMarginal.lean`.
 pub const THEOREM_HMM_MARGINAL: &str = "NumenomicsPPL.hmm_marginal_sound";
 
+/// Canonical rule identifier for Pass 4 multivariate `BlockDiag(k)` varying-slopes elimination.
+pub const RULE_LOGQUAD_BLOCK_DIAG_MV: &str = "logquad.block_diag_mv_eliminate";
+
+/// Canonical Lean 4 theorem proved in `pudding/lean/src/NumenomicsPPL/LogQuadMv.lean`.
+pub const THEOREM_LOGQUAD_BLOCK_DIAG_MV: &str = "NumenomicsPPL.logQuad_blockDiag_mv_sound";
+
 /// How observed data indexes into an eliminated Gaussian plate variable `alpha[plate_dim]`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ObsIndexSpec {
@@ -167,6 +173,65 @@ impl HmmMarginalWitness {
     }
 }
 
+fn encode_opt_var(enc: &mut CanonicalEncoder, opt: Option<VarId>) {
+    match opt {
+        None => enc.write_tag(0),
+        Some(v) => {
+            enc.write_tag(1);
+            enc.write_u32(v.0);
+        }
+    }
+}
+
+/// Witness payload for [`THEOREM_LOGQUAD_BLOCK_DIAG_MV`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogQuadBlockDiagMvWitness {
+    /// Eliminated 2D `Real[group_dim, feature_dim]` latent varying-slopes variable.
+    pub eliminated_var: VarId,
+    /// Group plate dimension (`Group`).
+    pub group_dim: DimId,
+    /// Feature dimension (`K`).
+    pub feature_dim: DimId,
+    /// Factor ID of the multivariate Gaussian prior `beta[g] ~ mv_normal_chol(mu, L_cov)`.
+    pub prior_factor: FactorId,
+    /// Factor ID of the observation factor `observe y[i] ~ normal(dot(X[i], beta[group[i]]), sigma)`.
+    pub obs_factor: FactorId,
+    /// Replacement marginal factor ID in the post-rewrite density.
+    pub marginal_factor: FactorId,
+    /// Prior mean vector variable `mu: real[feature_dim]`.
+    pub prior_mu_var: VarId,
+    /// Optional prior scale vector variable `tau: positive[feature_dim]`.
+    pub prior_tau_var: Option<VarId>,
+    /// Optional prior Cholesky correlation factor variable `l_omega: chol_corr[feature_dim]`.
+    pub prior_chol_corr_var: Option<VarId>,
+    /// Observation standard deviation variable `sigma: positive`.
+    pub obs_sigma_var: VarId,
+    /// Design matrix data variable `X: real[obs_dim, feature_dim]`.
+    pub design_var: VarId,
+    /// Group index map data variable `group: index[group_dim][obs_dim]`.
+    pub group_map_var: VarId,
+    /// Observed response data variable `y: real[obs_dim]`.
+    pub obs_y_var: VarId,
+}
+
+impl LogQuadBlockDiagMvWitness {
+    pub(crate) fn encode_canonical(&self, enc: &mut CanonicalEncoder) {
+        enc.write_u32(self.eliminated_var.0);
+        enc.write_u32(self.group_dim.0);
+        enc.write_u32(self.feature_dim.0);
+        enc.write_u32(self.prior_factor.0);
+        enc.write_u32(self.obs_factor.0);
+        enc.write_u32(self.marginal_factor.0);
+        enc.write_u32(self.prior_mu_var.0);
+        encode_opt_var(enc, self.prior_tau_var);
+        encode_opt_var(enc, self.prior_chol_corr_var);
+        enc.write_u32(self.obs_sigma_var.0);
+        enc.write_u32(self.design_var.0);
+        enc.write_u32(self.group_map_var.0);
+        enc.write_u32(self.obs_y_var.0);
+    }
+}
+
 /// Rule-specific structural witness carried inside a [`RewriteCertificate`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CertWitness {
@@ -176,6 +241,9 @@ pub enum CertWitness {
     NonCenter(NonCenterWitness),
     /// Exact HMM forward discrete marginalization (`NumenomicsPPL.hmm_marginal_sound`).
     HmmMarginal(HmmMarginalWitness),
+    /// Multivariate `BlockDiag(k)` varying-slopes elimination
+    /// (`NumenomicsPPL.logQuad_blockDiag_mv_sound`).
+    LogQuadBlockDiagMv(LogQuadBlockDiagMvWitness),
 }
 
 impl CertWitness {
@@ -191,6 +259,10 @@ impl CertWitness {
             }
             Self::HmmMarginal(w) => {
                 enc.write_tag(2);
+                w.encode_canonical(enc);
+            }
+            Self::LogQuadBlockDiagMv(w) => {
+                enc.write_tag(3);
                 w.encode_canonical(enc);
             }
         }

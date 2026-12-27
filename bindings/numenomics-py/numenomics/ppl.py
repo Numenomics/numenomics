@@ -607,11 +607,19 @@ class NumFit:
         )
 
     def loo(self, data: dict[str, Any]) -> dict[str, Any]:
-        """Compute PSIS-LOO-CV diagnostics via the `numenomics loo --json` CLI."""
+        """Compute PSIS-LOO-CV diagnostics (native extension with CLI fallback)."""
+        native = _native_module()
+        if native is not None and hasattr(native, "ppl_loo"):
+            return json.loads(native.ppl_loo(self.to_json(), json.dumps(data)))
         return _cli_loo(self, data)
 
     def priorsense(self, data: dict[str, Any], alpha: float = 1.05) -> dict[str, Any]:
-        """Compute power-scaling prior sensitivity diagnostics via `numenomics priorsense --json`."""
+        """Compute power-scaling prior sensitivity diagnostics (native extension with CLI fallback)."""
+        native = _native_module()
+        if native is not None and hasattr(native, "ppl_priorsense"):
+            return json.loads(
+                native.ppl_priorsense(self.to_json(), json.dumps(data), float(alpha))
+            )
         return _cli_priorsense(self, data, alpha)
 
     def __repr__(self) -> str:
@@ -619,6 +627,16 @@ class NumFit:
             f"NumFit(model={self.model_name!r}, hash={self.model_hash[:12]!r}, "
             f"dims={self.reduced_dim}->{self.orig_dim}, draws={len(self.draws)})"
         )
+
+
+def loo_compare(named_loos: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    """Compare PSIS-LOO results and compute Yao et al. (2018) Bayesian stacking weights."""
+    native = _native_module()
+    if native is not None and hasattr(native, "ppl_loo_compare"):
+        return json.loads(native.ppl_loo_compare(json.dumps(named_loos)))
+    raise RuntimeError(
+        "loo_compare() requires the compiled `numenomics._numenomics` native extension"
+    )
 
 
 def import_stan(

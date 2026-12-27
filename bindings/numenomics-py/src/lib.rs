@@ -32,7 +32,9 @@ use numenomics_engine::{
     run_jet_sheaf_local, run_nuts_local_with_config, run_nuts_parallel,
 };
 use numenomics_lower::{
-    NumFit, PredictData, SampleConfig, SbcConfig, predict_out_of_sample, run_sbc, sample_posterior,
+    DEFAULT_POWER_SCALE_ALPHA, LooResult, NumFit, PredictData, SampleConfig, SbcConfig,
+    compute_loo, loo_compare, power_scale_sensitivity, predict_out_of_sample, run_sbc,
+    sample_posterior, stacking_weights,
 };
 use numenomics_model::{
     Atom, BijectorKind, DecisionStatus, DimId, Dtype, ExprId, ExprKind, Literal, Model, Outcome,
@@ -1266,6 +1268,109 @@ fn ppl_predict(py: Python<'_>, fit_json: &str, newdata_json: &str, seed: u64) ->
     })
 }
 
+fn ppl_parse_named_loos(named_loos_json: &str) -> Result<Vec<(String, LooResult)>, String> {
+    let val: Value = serde_json::from_str(named_loos_json)
+        .map_err(|e| format!("invalid named_loos JSON: {e}"))?;
+    match val {
+        Value::Object(map) => {
+            let mut out = Vec::with_capacity(map.len());
+            for (name, entry) in map {
+                let loo: LooResult = serde_json::from_value(entry)
+                    .map_err(|e| format!("invalid LooResult for model `{name}`: {e}"))?;
+                out.push((name, loo));
+            }
+            Ok(out)
+        }
+        Value::Array(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for (idx, item) in items.into_iter().enumerate() {
+                let mut obj = item.as_object().cloned().ok_or_else(|| {
+                    format!("named_loos[{idx}] must be an object with `name` and `loo`")
+                })?;
+                let name = obj
+                    .remove("name")
+                    .and_then(|v| v.as_str().map(str::to_owned))
+                    .ok_or_else(|| format!("named_loos[{idx}] missing string field `name`"))?;
+                let loo_val = obj
+                    .remove("loo")
+                    .ok_or_else(|| format!("named_loos[{idx}] missing object field `loo`"))?;
+                let loo: LooResult = serde_json::from_value(loo_val)
+                    .map_err(|e| format!("invalid LooResult for model `{name}`: {e}"))?;
+                out.push((name, loo));
+            }
+            Ok(out)
+        }
+        other => Err(format!(
+            "named_loos JSON must be an object or array of {{name, loo}}, got {other}"
+        )),
+    }
+}
+
+/// Compute PSIS-LOO-CV and WAIC diagnostics from a serialized `numfit/v1` artifact and data JSON.
+#[pyfunction]
+fn ppl_loo(py: Python<'_>, fit_json: &str, data_json: &str) -> PyResult<String> {
+    py.detach(|| {
+        let fit = NumFit::from_json_str(fit_json).map_err(PyValueError::new_err)?;
+        let m = compile_source(
+            &fit.num_source,
+            &ModuleRegistry::new(),
+            Some(&fit.model_name),
+        )
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let bound = ppl_parse_bound_data(data_json, &m).map_err(PyValueError::new_err)?;
+        let res = compute_loo(&fit, &bound).map_err(PyRuntimeError::new_err)?;
+        serde_json::to_string(&res).map_err(|e| PyRuntimeError::new_err(e.to_string()))
+    })
+}
+
+/// Compare multiple PSIS-LOO results and compute Yao et al. (2018) Bayesian stacking weights.
+#[pyfunction]
+fn ppl_loo_compare(py: Python<'_>, named_loos_json: &str) -> PyResult<String> {
+    py.detach(|| {
+        let named = ppl_parse_named_loos(named_loos_json).map_err(PyValueError::new_err)?;
+        let compare_refs: Vec<(&str, &LooResult)> = named
+            .iter()
+            .map(|(name, res)| (name.as_str(), res))
+            .collect();
+        let loo_refs: Vec<&LooResult> = named.iter().map(|(_, res)| res).collect();
+        let comparison = loo_compare(&compare_refs).map_err(PyValueError::new_err)?;
+        let weights = stacking_weights(&loo_refs).map_err(PyValueError::new_err)?;
+        let weight_map: BTreeMap<String, f64> = named
+            .iter()
+            .zip(weights)
+            .map(|((name, _), w)| (name.clone(), w))
+            .collect();
+        let doc = json!({
+            "comparison": comparison,
+            "stacking_weights": weight_map,
+        });
+        serde_json::to_string(&doc).map_err(|e| PyRuntimeError::new_err(e.to_string()))
+    })
+}
+
+/// Compute Kallioinen et al. (2024) `priorsense` power-scaling sensitivity diagnostics.
+#[pyfunction]
+#[pyo3(signature = (fit_json, data_json, alpha=DEFAULT_POWER_SCALE_ALPHA))]
+fn ppl_priorsense(py: Python<'_>, fit_json: &str, data_json: &str, alpha: f64) -> PyResult<String> {
+    if !alpha.is_finite() || alpha <= 1.0 {
+        return Err(PyValueError::new_err(format!(
+            "power-scaling exponent `alpha` must be finite and > 1.0, got {alpha}"
+        )));
+    }
+    py.detach(|| {
+        let fit = NumFit::from_json_str(fit_json).map_err(PyValueError::new_err)?;
+        let m = compile_source(
+            &fit.num_source,
+            &ModuleRegistry::new(),
+            Some(&fit.model_name),
+        )
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let bound = ppl_parse_bound_data(data_json, &m).map_err(PyValueError::new_err)?;
+        let res = power_scale_sensitivity(&fit, &bound, alpha).map_err(PyRuntimeError::new_err)?;
+        serde_json::to_string(&res).map_err(|e| PyRuntimeError::new_err(e.to_string()))
+    })
+}
+
 #[pymodule]
 fn _numenomics(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(run_nuts_golden, m)?)?;
@@ -1281,5 +1386,8 @@ fn _numenomics(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(ppl_audit, m)?)?;
     m.add_function(wrap_pyfunction!(ppl_import_stan, m)?)?;
     m.add_function(wrap_pyfunction!(ppl_predict, m)?)?;
+    m.add_function(wrap_pyfunction!(ppl_loo, m)?)?;
+    m.add_function(wrap_pyfunction!(ppl_loo_compare, m)?)?;
+    m.add_function(wrap_pyfunction!(ppl_priorsense, m)?)?;
     Ok(())
 }

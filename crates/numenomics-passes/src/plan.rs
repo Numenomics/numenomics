@@ -4,6 +4,7 @@ use crate::hmm_marginal::{HmmMarginalElimination, eliminate_hmm_marginal};
 use crate::logquad::{
     BlockDiagElimination, derive_bijectors, eliminate_block_diag_logquad, skipped_logquad_decisions,
 };
+use crate::logquad_mv::{BlockDiagMvElimination, eliminate_block_diag_mv};
 use crate::non_center::{NonCenterRewrite, non_center_one};
 use numenomics_cert::{CertError, ObsIndexSpec};
 use numenomics_model::{
@@ -60,6 +61,8 @@ pub struct CompiledPlan {
     pub hmm_marginals: Vec<HmmMarginalElimination>,
     /// Certified Pass 4 `LogQuad`/`BlockDiag` eliminations applied in order.
     pub eliminations: Vec<BlockDiagElimination>,
+    /// Certified Pass 4 multivariate `BlockDiag(k)` varying-slopes eliminations applied in order.
+    pub mv_eliminations: Vec<BlockDiagMvElimination>,
     /// Certified Pass 5 automatic Gaussian non-centerings applied in order.
     pub non_centerings: Vec<NonCenterRewrite>,
     /// Typed Pass 6 bijectors applied (`Constrained -> Unconstrained`).
@@ -103,11 +106,12 @@ impl CompiledPlan {
             );
         }
 
-        let recon_note = if !self.hmm_marginals.is_empty() && !self.eliminations.is_empty() {
+        let has_gauss_elim = !self.eliminations.is_empty() || !self.mv_eliminations.is_empty();
+        let recon_note = if !self.hmm_marginals.is_empty() && has_gauss_elim {
             "FFBS + exact conditional reconstruction enabled"
         } else if !self.hmm_marginals.is_empty() {
             "FFBS discrete reconstruction enabled"
-        } else if !self.eliminations.is_empty() {
+        } else if has_gauss_elim {
             "exact conditional reconstruction enabled"
         } else if !self.non_centerings.is_empty() {
             "non-centered reconstruction enabled"
@@ -128,6 +132,7 @@ impl CompiledPlan {
 /// # Errors
 /// Returns [`PassError::Check`] on static model errors or [`PassError::Cert`] if
 /// any emitted certificate fails trusted replay verification.
+#[allow(clippy::too_many_lines)]
 pub fn compile_plan(model: &Model, opts: CompileOptions) -> Result<CompiledPlan, PassError> {
     check_model(model).map_err(PassError::Check)?;
 
@@ -137,6 +142,7 @@ pub fn compile_plan(model: &Model, opts: CompileOptions) -> Result<CompiledPlan,
     let mut decisions = Vec::new();
     let mut hmm_marginals = Vec::new();
     let mut eliminations = Vec::new();
+    let mut mv_eliminations = Vec::new();
     let mut non_centerings = Vec::new();
 
     // Pass 3: Exact discrete marginalization (HMM forward algorithm + FFBS reconstruction)
@@ -148,7 +154,7 @@ pub fn compile_plan(model: &Model, opts: CompileOptions) -> Result<CompiledPlan,
         }
     }
 
-    // Pass 2 + Pass 4: sufficient statistics + BlockDiag LogQuad Gaussian elimination
+    // Pass 2 + Pass 4: sufficient statistics + BlockDiag LogQuad Gaussian elimination (1D & mv)
     if opts.optimize >= 4 {
         while let Some(elim) = eliminate_block_diag_logquad(&current)? {
             if let ObsIndexSpec::IndexedMap { .. } = elim.obs_index {
@@ -168,6 +174,22 @@ pub fn compile_plan(model: &Model, opts: CompileOptions) -> Result<CompiledPlan,
             current = elim.rewrite.post.clone();
             eliminations.push(elim);
         }
+        while let Some(mv) = eliminate_block_diag_mv(&current)? {
+            decisions.push(Decision {
+                pass: 2,
+                rule: RuleId::new("sufficient_stats"),
+                status: DecisionStatus::Fired,
+                reason: format!(
+                    "{} → {} k×k sufficient stats at data load",
+                    mv.obs_dim_name, mv.group_dim_name
+                ),
+                spans: mv.rewrite.explain.spans.clone(),
+                predicted_cost: Some(0.0),
+            });
+            decisions.push(mv.rewrite.explain.clone());
+            current = mv.rewrite.post.clone();
+            mv_eliminations.push(mv);
+        }
         decisions.extend(skipped_logquad_decisions(&current));
     }
 
@@ -181,6 +203,16 @@ pub fn compile_plan(model: &Model, opts: CompileOptions) -> Result<CompiledPlan,
                 status: DecisionStatus::Skipped,
                 reason: format!("{} already eliminated by Pass 4", elim.eliminated_name),
                 spans: elim.rewrite.explain.spans.clone(),
+                predicted_cost: None,
+            });
+        }
+        for mv in &mv_eliminations {
+            decisions.push(Decision {
+                pass: 5,
+                rule: RuleId::new("non_center_chart"),
+                status: DecisionStatus::Skipped,
+                reason: format!("{} already eliminated by Pass 4", mv.eliminated_name),
+                spans: mv.rewrite.explain.spans.clone(),
                 predicted_cost: None,
             });
         }
@@ -210,6 +242,7 @@ pub fn compile_plan(model: &Model, opts: CompileOptions) -> Result<CompiledPlan,
         unconstrained,
         hmm_marginals,
         eliminations,
+        mv_eliminations,
         non_centerings,
         bijectors,
         decisions,

@@ -692,22 +692,83 @@ sbc_num <- function(
   .num_from_json(.num_run_cli(args, allow_nonzero_json = TRUE))
 }
 
+.num_fit_to_json <- function(fit) {
+  if (!is.null(fit$raw_json) && nzchar(fit$raw_json)) {
+    fit$raw_json
+  } else {
+    stripped <- unclass(fit)
+    stripped$raw_json <- NULL
+    as.character(.num_to_json(stripped))
+  }
+}
+
+.num_box_loo_vectors <- function(loo) {
+  if (!is.list(loo)) {
+    stop("each LOO entry must be a list returned by loo_num()", call. = FALSE)
+  }
+  if (!is.null(loo$pointwise_elpd)) {
+    loo$pointwise_elpd <- I(as.numeric(loo$pointwise_elpd))
+  }
+  if (!is.null(loo$pointwise_pareto_k)) {
+    loo$pointwise_pareto_k <- I(as.numeric(loo$pointwise_pareto_k))
+  }
+  loo
+}
+
 #' Compute PSIS-LOO-CV diagnostics for a `numfit` artifact
 #'
 #' @param fit A `numfit` object created by [sample_num()] or [load_numfit()].
 #' @param data Named list of bound data and dimension sizes.
-#' @return Parsed JSON PSIS-LOO-CV report list from `numenomics loo --json`.
+#' @return Parsed JSON PSIS-LOO-CV report list.
 #' @export
 loo_num <- function(fit, data) {
   if (!inherits(fit, "numfit")) {
     stop("loo_num() expects a `numfit` object", call. = FALSE)
   }
+  data_json <- as.character(.num_to_json(data))
+  fn <- .num_native_fn("numenomics_ppl_loo")
+  if (!is.null(fn)) {
+    return(.num_from_json(fn(.num_fit_to_json(fit), data_json)))
+  }
   ff <- tempfile(fileext = ".numfit")
   df <- tempfile(fileext = ".json")
   on.exit(unlink(c(ff, df)), add = TRUE)
   save_numfit(fit, ff)
-  writeLines(as.character(.num_to_json(data)), df, useBytes = TRUE)
+  writeLines(data_json, df, useBytes = TRUE)
   .num_from_json(.num_run_cli(c("loo", ff, "--data", df, "--json"), allow_nonzero_json = TRUE))
+}
+
+#' Compare multiple PSIS-LOO results and compute Bayesian stacking weights
+#'
+#' @param named_loos Either a named list mapping model labels to `loo_num()`
+#'   results, or a list of `list(name = ..., loo = ...)` entries.
+#' @return Parsed JSON list containing `comparison` and `stacking_weights`.
+#' @export
+loo_compare_num <- function(named_loos) {
+  if (!is.list(named_loos) || length(named_loos) == 0L) {
+    stop("loo_compare_num() expects a non-empty list of LOO results", call. = FALSE)
+  }
+  fn <- .num_native_fn("numenomics_ppl_loo_compare")
+  if (is.null(fn)) {
+    stop(
+      "loo_compare_num() requires the compiled `numenomics` native extendr library",
+      call. = FALSE
+    )
+  }
+  payload <- if (!is.null(names(named_loos)) && all(nzchar(names(named_loos)))) {
+    lapply(named_loos, .num_box_loo_vectors)
+  } else {
+    lapply(named_loos, function(entry) {
+      if (!is.list(entry) || is.null(entry$name) || is.null(entry$loo)) {
+        stop(
+          "unnamed entries in loo_compare_num() must be list(name = ..., loo = ...)",
+          call. = FALSE
+        )
+      }
+      list(name = as.character(entry$name)[[1L]], loo = .num_box_loo_vectors(entry$loo))
+    })
+  }
+  .num_from_json(fn(as.character(.num_to_json(payload))))
 }
 
 #' Compute power-scaling prior sensitivity diagnostics for a `numfit` artifact
@@ -715,18 +776,24 @@ loo_num <- function(fit, data) {
 #' @param fit A `numfit` object created by [sample_num()] or [load_numfit()].
 #' @param data Named list of bound data and dimension sizes.
 #' @param alpha Power-scaling exponent (default `1.05`).
-#' @return Parsed JSON prior sensitivity report list from `numenomics priorsense --json`.
+#' @return Parsed JSON prior sensitivity report list.
 #' @export
 priorsense_num <- function(fit, data, alpha = 1.05) {
   if (!inherits(fit, "numfit")) {
     stop("priorsense_num() expects a `numfit` object", call. = FALSE)
   }
+  data_json <- as.character(.num_to_json(data))
+  alpha_num <- as.numeric(alpha)[[1L]]
+  fn <- .num_native_fn("numenomics_ppl_priorsense")
+  if (!is.null(fn)) {
+    return(.num_from_json(fn(.num_fit_to_json(fit), data_json, alpha_num)))
+  }
   ff <- tempfile(fileext = ".numfit")
   df <- tempfile(fileext = ".json")
   on.exit(unlink(c(ff, df)), add = TRUE)
   save_numfit(fit, ff)
-  writeLines(as.character(.num_to_json(data)), df, useBytes = TRUE)
-  args <- c("priorsense", ff, "--data", df, "--alpha", as.character(as.numeric(alpha)), "--json")
+  writeLines(data_json, df, useBytes = TRUE)
+  args <- c("priorsense", ff, "--data", df, "--alpha", as.character(alpha_num), "--json")
   .num_from_json(.num_run_cli(args, allow_nonzero_json = TRUE))
 }
 

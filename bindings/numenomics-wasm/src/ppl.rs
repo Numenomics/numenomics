@@ -216,6 +216,7 @@ struct ExplainResponse {
     orig_dim: usize,
     reduced_dim: usize,
     certificates_verified: usize,
+    hmm_marginals: usize,
     eliminations: usize,
     non_centerings: usize,
     explain_text: String,
@@ -250,6 +251,7 @@ struct SampleResponse {
     reduced_dim: usize,
     total_params: usize,
     certificates_verified: usize,
+    hmm_marginals: usize,
     chains: usize,
     warmup: usize,
     draws: usize,
@@ -357,6 +359,7 @@ pub fn explain_num_json(
         orig_dim,
         reduced_dim,
         certificates_verified,
+        hmm_marginals: plan.hmm_marginals.len(),
         eliminations: plan.eliminations.len(),
         non_centerings: plan.non_centerings.len(),
         explain_text,
@@ -417,6 +420,7 @@ pub fn sample_num_json(
         compile_plan(&compiled_model, CompileOptions::default()).map_err(|e| e.to_string())?;
 
     let certificates_verified = verify_all_certificates(&plan)?;
+    let hmm_marginals = plan.hmm_marginals.len();
     let orig_dim = count_state_coords(&plan.pre_density.state_vars, &plan.model, &bound.dim_sizes);
     let reduced_dim = count_state_coords(
         &plan.post_constrained.state_vars,
@@ -468,6 +472,7 @@ pub fn sample_num_json(
         reduced_dim,
         total_params: orig_dim,
         certificates_verified,
+        hmm_marginals,
         chains: out_chains,
         warmup: n_warmup,
         draws: out_draws,
@@ -614,6 +619,16 @@ fn compile_error_diagnostics(err: &CompileError) -> (&'static str, Vec<Value>) {
 fn verify_all_certificates(plan: &CompiledPlan) -> Result<usize, String> {
     let mut verified = 0usize;
     let mut current = plan.pre_density.clone();
+    for hmm in &plan.hmm_marginals {
+        verify_certificate(&current, &hmm.rewrite.post, &hmm.certificate).map_err(|e| {
+            format!(
+                "Pass 3 certificate verification failed for `{}`: {e}",
+                hmm.discrete_name
+            )
+        })?;
+        current = hmm.rewrite.post.clone();
+        verified += 1;
+    }
     for elim in &plan.eliminations {
         verify_certificate(&current, &elim.rewrite.post, &elim.certificate).map_err(|e| {
             format!(
@@ -638,6 +653,7 @@ fn verify_all_certificates(plan: &CompiledPlan) -> Result<usize, String> {
 }
 
 fn build_decision_list(plan: &CompiledPlan) -> Vec<DecisionJson> {
+    let mut hmm_iter = plan.hmm_marginals.iter();
     let mut elim_iter = plan.eliminations.iter();
     let mut nc_iter = plan.non_centerings.iter();
     plan.decisions
@@ -648,7 +664,9 @@ fn build_decision_list(plan: &CompiledPlan) -> Vec<DecisionJson> {
                 DecisionStatus::Refused => "refused",
                 DecisionStatus::Skipped => "skipped",
             };
-            let certificate_digest = if d.status == DecisionStatus::Fired && d.pass == 4 {
+            let certificate_digest = if d.status == DecisionStatus::Fired && d.pass == 3 {
+                hmm_iter.next().map(|h| h.certificate.digest.to_hex())
+            } else if d.status == DecisionStatus::Fired && d.pass == 4 {
                 elim_iter.next().map(|e| e.certificate.digest.to_hex())
             } else if d.status == DecisionStatus::Fired && d.pass == 5 {
                 nc_iter.next().map(|nc| nc.certificate.digest.to_hex())
@@ -709,7 +727,24 @@ fn build_summaries(
         }
     }
 
-    // 2. Reconstructed eliminated (`LogQuad`) and non-centered original variables.
+    // 2. Reconstructed eliminated (Pass 3 FFBS HMM, Pass 4 `LogQuad`) and Pass 5 non-centered variables.
+    for hmm in &plan.hmm_marginals {
+        let name = hmm.discrete_name.as_str();
+        if seen_vars.insert(name)
+            && let Some(vals) = first.values.get(name)
+        {
+            push_var_summaries(
+                name,
+                vals.len(),
+                cap_vectors,
+                draws,
+                n_chains,
+                n_draws,
+                &mut chain_buf,
+                &mut summaries,
+            );
+        }
+    }
     for elim in &plan.eliminations {
         let name = elim.eliminated_name.as_str();
         if seen_vars.insert(name)
@@ -1096,6 +1131,23 @@ generated quantities {
         );
     }
 
+    const HMM_NUM: &str = r"
+module demo.hmm
+
+model hmm[seq Time, State](y: real[Time]) {
+    pi: simplex[State] ~ dirichlet(ones(State))
+    plate s in State {
+        trans[s]: simplex[State] ~ dirichlet(ones(State))
+        mu[s] ~ normal(0, 5)
+        sigma[s]: positive ~ half_normal(2)
+    }
+    plate t in Time {
+        z[t]: finite[State] ~ categorical(select(t == 0, pi, trans[z[t - 1]]))
+        observe y[t] ~ normal(mu[z[t]], sigma[z[t]])
+    }
+}
+";
+
     #[test]
     fn wasm_ppl_sample_schools_collapses_and_reconstructs() {
         let data_json = r#"{
@@ -1129,6 +1181,85 @@ generated quantities {
         assert!(
             summaries.iter().any(|s| s["name"] == "alpha[0]"),
             "missing reconstructed alpha[0] summary: {summaries:?}"
+        );
+    }
+
+    #[test]
+    fn wasm_ppl_pass3_hmm_explain_and_sample() {
+        let data_json = r#"{
+            "dims": { "Time": 10, "State": 2 },
+            "y": [-2.2, -1.9, -2.1, -1.8, 2.0, 2.3, 1.9, 2.1, -2.0, 2.2]
+        }"#;
+        let explain_raw =
+            explain_num_json(HMM_NUM, data_json, Some("hmm"), 6).expect("explain hmm");
+        let explain_v: Value = serde_json::from_str(&explain_raw).expect("valid HMM explain JSON");
+        assert_eq!(explain_v["model_name"], "hmm");
+        assert_eq!(explain_v["orig_dim"], 20);
+        assert_eq!(explain_v["reduced_dim"], 10);
+        assert_eq!(explain_v["hmm_marginals"], 1);
+        assert!(
+            explain_v["certificates_verified"]
+                .as_u64()
+                .is_some_and(|n| n >= 1),
+            "expected at least 1 verified Pass 3 certificate: {explain_raw}"
+        );
+        assert!(
+            explain_v["explain_text"]
+                .as_str()
+                .is_some_and(|t| t.contains("hmm.forward_marginal")),
+            "expected hmm.forward_marginal in explain_text: {explain_raw}"
+        );
+        assert!(
+            explain_v["decisions"]
+                .as_array()
+                .expect("decisions array")
+                .iter()
+                .any(|d| d["pass"] == 3
+                    && d["status"] == "fired"
+                    && d["certificate_digest"].is_string()),
+            "expected fired Pass 3 decision with certificate_digest: {explain_raw}"
+        );
+
+        let sample_raw =
+            sample_num_json(HMM_NUM, data_json, Some("hmm"), 2, 50, 60, 42).expect("sample hmm");
+        let v: Value = serde_json::from_str(&sample_raw).expect("valid HMM sample JSON");
+        assert_eq!(v["model_name"], "hmm");
+        assert_eq!(v["orig_dim"], 20);
+        assert_eq!(v["reduced_dim"], 10);
+        assert_eq!(v["hmm_marginals"], 1);
+        assert!(
+            v["certificates_verified"].as_u64().is_some_and(|n| n >= 1),
+            "expected at least 1 verified Pass 3 certificate: {sample_raw}"
+        );
+        assert_eq!(v["total_draws"], 120);
+
+        let summaries = v["summaries"].as_array().expect("summaries array");
+        for required in ["pi[0]", "trans[0]", "mu[0]", "sigma[0]", "z[0]", "z[9]"] {
+            assert!(
+                summaries.iter().any(|s| s["name"] == required),
+                "missing `{required}` summary: {summaries:?}"
+            );
+        }
+        for s in summaries {
+            for field in ["mean", "sd", "q05", "q50", "q95"] {
+                assert!(
+                    s[field].as_f64().is_some_and(f64::is_finite),
+                    "non-finite `{field}` in summary {s}"
+                );
+            }
+            assert!(
+                s["ess_bulk"].as_f64().is_some_and(f64::is_finite),
+                "non-finite ess_bulk in summary {s}"
+            );
+        }
+        let z0_mean = summaries
+            .iter()
+            .find(|s| s["name"] == "z[0]")
+            .and_then(|s| s["mean"].as_f64())
+            .expect("z[0] mean");
+        assert!(
+            (0.0..=1.0).contains(&z0_mean),
+            "expected z[0] mean in [0, 1], got {z0_mean}"
         );
     }
 }

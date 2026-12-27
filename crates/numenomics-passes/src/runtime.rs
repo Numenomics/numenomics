@@ -409,8 +409,35 @@ struct IidNormalObs {
     sigma: ScalarParamRef,
 }
 
+/// Precomputed data-load sufficient statistics for one eliminated multivariate
+/// `BlockDiag(k)` varying-slopes Gaussian block.
+#[derive(Debug, Clone)]
+struct BlockDiagMvStats {
+    eliminated_name: String,
+    group_count: usize,
+    feature_dim: usize,
+    /// Per-group observation counts `n_g` (length `group_count`).
+    n_g: Vec<usize>,
+    /// Per-group symmetric `K × K` design Gram matrices `X_g^T X_g` (row-major,
+    /// length `group_count * K * K`).
+    gram_xx: Vec<f64>,
+    /// Per-group `K`-vectors `X_g^T y_g` (length `group_count * K`).
+    cross_xy: Vec<f64>,
+    /// Per-group scalar sums of squares `y_g^T y_g` (length `group_count`).
+    sum_sq_y: Vec<f64>,
+    /// Offset of `mu: real[K]` in constrained state vector `theta`.
+    mu_offset: usize,
+    /// Optional offset of `tau: positive[K]` in constrained state vector `theta`.
+    tau_offset: Option<usize>,
+    /// Optional offset of `l_omega: chol_corr[K]` in constrained state vector `theta`.
+    chol_corr_offset: Option<usize>,
+    /// Offset of scalar `sigma: positive` in constrained state vector `theta`.
+    sigma_offset: usize,
+}
+
 /// Data-bound reduced posterior produced by Gate 2 (`10,003 → 3 → 10,003`),
-/// Gate 4 Pass 5 automatic non-centering, and Gate 7 Pass 3 HMM marginalization.
+/// Gate 4 Pass 5 automatic non-centering, Gate 7 Pass 3 HMM marginalization,
+/// and Gate 8 Pass 4 multivariate `BlockDiag(k)` varying-slopes elimination.
 ///
 /// Implements [`Posterior`], evaluating the exact reduced marginal log-density
 /// (or non-centered joint log-density) and exact analytic gradient, and
@@ -426,6 +453,7 @@ pub struct ReducedPosterior {
     iid_normal_obs: Vec<IidNormalObs>,
     hmm_blocks: Vec<HmmBlock>,
     blocks: Vec<BlockSuffStats>,
+    mv_blocks: Vec<BlockDiagMvStats>,
     nc_blocks: Vec<NonCenterBlock>,
     nc_obs: Vec<NonCenterObsFactor>,
 }
@@ -842,6 +870,12 @@ impl ReducedPosterior {
             });
         }
 
+        // Compute Pass 2 k×k sufficient statistics ONCE for each eliminated mv BlockDiag block
+        let mut mv_blocks = Vec::with_capacity(plan.mv_eliminations.len());
+        for mv in &plan.mv_eliminations {
+            mv_blocks.push(bind_mv_block(mv, &plan, &var_c_offset_map, data)?);
+        }
+
         let facts = Facts {
             plate_count: plan.model.dims.len(),
             has_discrete_latents: false,
@@ -858,6 +892,7 @@ impl ReducedPosterior {
             iid_normal_obs,
             hmm_blocks,
             blocks,
+            mv_blocks,
             nc_blocks,
             nc_obs,
         })
@@ -990,6 +1025,68 @@ impl ReducedPosterior {
         Ok(moments)
     }
 
+    /// Computes exact analytical conditional multivariate Gaussian posterior
+    /// `(mean_g, precision_g)` for each group `g` in eliminated multivariate block
+    /// `block_idx` given unconstrained coordinate vector `q`.
+    ///
+    /// # Errors
+    /// Returns an error string if `q` has the wrong length, lies outside support,
+    /// or `block_idx` is out of range.
+    #[allow(clippy::type_complexity)]
+    pub fn conditional_mv_moments(
+        &self,
+        q: &[f64],
+        block_idx: usize,
+    ) -> Result<Vec<(Vec<f64>, Vec<f64>)>, String> {
+        let (theta, _) = self.unconstrain_to_constrained(q)?;
+        let blk = self
+            .mv_blocks
+            .get(block_idx)
+            .ok_or_else(|| format!("mv block {block_idx} out of range"))?;
+        let dim = blk.feature_dim;
+        let l0 = build_prior_chol(blk, &theta)
+            .ok_or_else(|| "prior Cholesky factor outside positive support".to_owned())?;
+        let inv_l0 = invert_lower(dim, &l0)
+            .ok_or_else(|| "prior Cholesky factor not invertible".to_owned())?;
+        let p0 = gram_lower_transpose(dim, &inv_l0);
+        let mu = &theta[blk.mu_offset..blk.mu_offset + dim];
+        let b0 = mat_vec(dim, &p0, mu);
+        let sigma = theta[blk.sigma_offset];
+        if sigma <= 0.0 || !sigma.is_finite() {
+            return Err("sigma must be strictly positive".into());
+        }
+        let inv_sig2 = 1.0 / (sigma * sigma);
+
+        let mat_len = dim * dim;
+        let mut out = Vec::with_capacity(blk.group_count);
+        for grp in 0..blk.group_count {
+            let mat_off = grp * mat_len;
+            let vec_off = grp * dim;
+            let mut pg = vec![0.0_f64; mat_len];
+            for ((dst, &p0_v), &g_v) in pg
+                .iter_mut()
+                .zip(&p0)
+                .zip(&blk.gram_xx[mat_off..mat_off + mat_len])
+            {
+                *dst = p0_v + inv_sig2 * g_v;
+            }
+            let mut bg = vec![0.0_f64; dim];
+            for ((dst, &b0_v), &c_v) in bg
+                .iter_mut()
+                .zip(&b0)
+                .zip(&blk.cross_xy[vec_off..vec_off + dim])
+            {
+                *dst = b0_v + inv_sig2 * c_v;
+            }
+            let rg = cholesky_lower(dim, &pg)
+                .ok_or_else(|| "posterior precision matrix not positive definite".to_owned())?;
+            let tmp = solve_lower(dim, &rg, &bg);
+            let mean = solve_upper_from_lower_t(dim, &rg, &tmp);
+            out.push((mean, pg));
+        }
+        Ok(out)
+    }
+
     fn unconstrain_to_constrained(&self, q: &[f64]) -> Result<(Vec<f64>, f64), String> {
         if q.len() != self.layout.total_dim {
             return Err(format!(
@@ -1113,7 +1210,10 @@ impl ReducedPosterior {
                     }
                 }
                 PriorKind::LkjCorrChol { dim, eta } => {
-                    // LKJ Cholesky log-density kernel (exact up to additive constant in K, eta).
+                    // Exact normalized LKJ Cholesky log-density matching numenomics-ref.
+                    let mut log_norm = 0.0_f64;
+                    #[allow(clippy::cast_precision_loss)]
+                    let half_km1_plus_eta = 0.5 * ((*dim - 1) as f64) + *eta;
                     for row in 1..*dim {
                         let diag_idx = pr.c_offset + row * *dim + row;
                         let diag = theta[diag_idx];
@@ -1121,10 +1221,16 @@ impl ReducedPosterior {
                             return Outcome::OutsideSupport;
                         }
                         #[allow(clippy::cast_precision_loss)]
-                        let exponent = ((*dim - 1 - row) as f64) + 2.0 * *eta - 2.0;
+                        let row_f = row as f64;
+                        #[allow(clippy::cast_precision_loss)]
+                        let k_minus_row = (*dim - 1 - row) as f64;
+                        log_norm += 0.5 * row_f * PI.ln() + lgamma_simple(0.5 * k_minus_row + *eta)
+                            - lgamma_simple(half_km1_plus_eta);
+                        let exponent = k_minus_row + 2.0 * *eta - 2.0;
                         logp += exponent * diag.ln();
                         g_theta[diag_idx] += exponent / diag;
                     }
+                    logp -= log_norm;
                 }
             }
         }
@@ -1332,6 +1438,14 @@ impl ReducedPosterior {
             }
         }
 
+        // 3b. Eliminated multivariate BlockDiag(k) varying-slopes marginal log-density + grad
+        for mv in &self.mv_blocks {
+            match mv_block_val_grad(mv, &theta, &mut g_theta, self.plan.model.span) {
+                Ok(mv_lp) => logp += mv_lp,
+                Err(outcome) => return outcome,
+            }
+        }
+
         // Reverse-mode pullback from constrained theta to unconstrained q + Jacobian grad
         for st in &self.storage {
             let u_slice = &q[st.u_offset..st.u_offset + st.u_len];
@@ -1430,6 +1544,12 @@ impl Posterior for ReducedPosterior {
                 let z = rng.next_standard_normal();
                 samples.push(mean + sd * z);
             }
+            draw.values.insert(blk.eliminated_name.clone(), samples);
+        }
+
+        // 2a. Exact Cholesky conditional reconstruction for every multivariate BlockDiag(k) block
+        for blk in &self.mv_blocks {
+            let samples = reconstruct_mv_block(blk, &theta, &mut rng)?;
             draw.values.insert(blk.eliminated_name.clone(), samples);
         }
 
@@ -2651,4 +2771,502 @@ impl SplitMix64 {
         self.spare = Some(r * theta.sin());
         r * theta.cos()
     }
+}
+
+// ============================================================================
+// Pass 4 Multivariate BlockDiag(k) Varying-Slopes Kernels (O(G * K^3))
+// ============================================================================
+
+#[allow(clippy::too_many_lines)]
+fn bind_mv_block(
+    mv: &crate::logquad_mv::BlockDiagMvElimination,
+    plan: &CompiledPlan,
+    var_c_offset_map: &BTreeMap<VarId, usize>,
+    data: &BoundData,
+) -> Result<BlockDiagMvStats, String> {
+    let group_count = resolve_dim_len(&plan.model, mv.group_dim, &data.dim_sizes);
+    let feature_dim = resolve_dim_len(&plan.model, mv.feature_dim, &data.dim_sizes);
+    let obs_count = resolve_dim_len(&plan.model, mv.obs_dim, &data.dim_sizes);
+
+    let x_mat = data
+        .reals
+        .get(&mv.design_name)
+        .ok_or_else(|| format!("missing mv BlockDiag design matrix `{}`", mv.design_name))?;
+    if x_mat.len() != obs_count * feature_dim {
+        return Err(format!(
+            "design matrix `{}` len {} != {obs_count} * {feature_dim}",
+            mv.design_name,
+            x_mat.len()
+        ));
+    }
+    let y_vec = data
+        .reals
+        .get(&mv.obs_y_name)
+        .ok_or_else(|| format!("missing mv BlockDiag response `{}`", mv.obs_y_name))?;
+    if y_vec.len() != obs_count {
+        return Err(format!(
+            "response `{}` len {} != {obs_count}",
+            mv.obs_y_name,
+            y_vec.len()
+        ));
+    }
+    let group_map = data
+        .ints
+        .get(&mv.group_map_name)
+        .ok_or_else(|| format!("missing mv BlockDiag group map `{}`", mv.group_map_name))?;
+    if group_map.len() != obs_count {
+        return Err(format!(
+            "group map `{}` len {} != {obs_count}",
+            mv.group_map_name,
+            group_map.len()
+        ));
+    }
+
+    let mu_offset = *var_c_offset_map
+        .get(&mv.prior_mu_var)
+        .ok_or_else(|| format!("missing prior mu var `{}`", mv.prior_mu_name))?;
+    let tau_offset = match mv.prior_tau_var {
+        Some(vid) => Some(
+            *var_c_offset_map
+                .get(&vid)
+                .ok_or_else(|| format!("missing prior tau var {vid:?}"))?,
+        ),
+        None => None,
+    };
+    let chol_corr_offset = match mv.prior_chol_corr_var {
+        Some(vid) => Some(
+            *var_c_offset_map
+                .get(&vid)
+                .ok_or_else(|| format!("missing prior chol_corr var {vid:?}"))?,
+        ),
+        None => None,
+    };
+    let sigma_offset = *var_c_offset_map
+        .get(&mv.obs_sigma_var)
+        .ok_or_else(|| format!("missing obs sigma var {:?}", mv.obs_sigma_var))?;
+
+    let mat_len = feature_dim * feature_dim;
+    let mut n_g = vec![0usize; group_count];
+    let mut gram_xx = vec![0.0_f64; group_count * mat_len];
+    let mut cross_xy = vec![0.0_f64; group_count * feature_dim];
+    let mut sum_sq_y = vec![0.0_f64; group_count];
+
+    for (obs_idx, (&yi, &raw_g)) in y_vec.iter().zip(group_map).enumerate() {
+        if !yi.is_finite() {
+            return Err(format!(
+                "non-finite entry in `{}` at {obs_idx}",
+                mv.obs_y_name
+            ));
+        }
+        #[allow(clippy::cast_possible_wrap)]
+        if raw_g < 0 || raw_g >= group_count as i64 {
+            return Err(format!(
+                "IndexMap `{}` entry {raw_g} out of bounds for `{}` (size {group_count})",
+                mv.group_map_name, mv.group_dim_name
+            ));
+        }
+        #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+        let grp = raw_g as usize;
+        let x_row = &x_mat[obs_idx * feature_dim..(obs_idx + 1) * feature_dim];
+        n_g[grp] += 1;
+        sum_sq_y[grp] += yi * yi;
+        let v_off = grp * feature_dim;
+        let m_off = grp * mat_len;
+        for (row, &xr) in x_row.iter().enumerate() {
+            if !xr.is_finite() {
+                return Err(format!(
+                    "non-finite entry in `{}` at ({obs_idx}, {row})",
+                    mv.design_name
+                ));
+            }
+            cross_xy[v_off + row] += xr * yi;
+            for (col, &xc) in x_row.iter().enumerate() {
+                gram_xx[m_off + row * feature_dim + col] += xr * xc;
+            }
+        }
+    }
+
+    Ok(BlockDiagMvStats {
+        eliminated_name: mv.eliminated_name.clone(),
+        group_count,
+        feature_dim,
+        n_g,
+        gram_xx,
+        cross_xy,
+        sum_sq_y,
+        mu_offset,
+        tau_offset,
+        chol_corr_offset,
+        sigma_offset,
+    })
+}
+
+fn build_prior_chol(blk: &BlockDiagMvStats, theta: &[f64]) -> Option<Vec<f64>> {
+    let dim = blk.feature_dim;
+    let mut l0 = vec![0.0_f64; dim * dim];
+    match (blk.tau_offset, blk.chol_corr_offset) {
+        (Some(tau_off), Some(chol_off)) => {
+            for row in 0..dim {
+                let scale = theta[tau_off + row];
+                if scale <= 0.0 || !scale.is_finite() {
+                    return None;
+                }
+                for col in 0..=row {
+                    l0[row * dim + col] = scale * theta[chol_off + row * dim + col];
+                }
+            }
+        }
+        (None, Some(chol_off)) => {
+            for row in 0..dim {
+                for col in 0..=row {
+                    l0[row * dim + col] = theta[chol_off + row * dim + col];
+                }
+            }
+        }
+        (Some(tau_off), None) => {
+            for row in 0..dim {
+                let scale = theta[tau_off + row];
+                if scale <= 0.0 || !scale.is_finite() {
+                    return None;
+                }
+                l0[row * dim + row] = scale;
+            }
+        }
+        (None, None) => return None,
+    }
+    for diag in 0..dim {
+        let val = l0[diag * dim + diag];
+        if val <= 0.0 || !val.is_finite() {
+            return None;
+        }
+    }
+    Some(l0)
+}
+
+fn cholesky_lower(dim: usize, mat: &[f64]) -> Option<Vec<f64>> {
+    let mut chol = vec![0.0_f64; dim * dim];
+    for row in 0..dim {
+        for col in 0..=row {
+            let mut sum = mat[row * dim + col];
+            for idx in 0..col {
+                sum -= chol[row * dim + idx] * chol[col * dim + idx];
+            }
+            if row == col {
+                if sum <= 0.0 || !sum.is_finite() {
+                    return None;
+                }
+                chol[row * dim + row] = sum.sqrt();
+            } else {
+                chol[row * dim + col] = sum / chol[col * dim + col];
+            }
+        }
+    }
+    Some(chol)
+}
+
+fn solve_lower(dim: usize, lower: &[f64], rhs: &[f64]) -> Vec<f64> {
+    let mut sol = vec![0.0_f64; dim];
+    for row in 0..dim {
+        let mut sum = rhs[row];
+        for col in 0..row {
+            sum -= lower[row * dim + col] * sol[col];
+        }
+        sol[row] = sum / lower[row * dim + row];
+    }
+    sol
+}
+
+fn solve_upper_from_lower_t(dim: usize, lower: &[f64], rhs: &[f64]) -> Vec<f64> {
+    let mut sol = vec![0.0_f64; dim];
+    for row in (0..dim).rev() {
+        let mut sum = rhs[row];
+        for col in (row + 1)..dim {
+            sum -= lower[col * dim + row] * sol[col];
+        }
+        sol[row] = sum / lower[row * dim + row];
+    }
+    sol
+}
+
+fn invert_lower(dim: usize, lower: &[f64]) -> Option<Vec<f64>> {
+    let mut inv = vec![0.0_f64; dim * dim];
+    for row in 0..dim {
+        let diag = lower[row * dim + row];
+        if diag <= 0.0 || !diag.is_finite() {
+            return None;
+        }
+        inv[row * dim + row] = 1.0 / diag;
+        for col in (0..row).rev() {
+            let mut sum = 0.0_f64;
+            for mid in col..row {
+                sum += lower[row * dim + mid] * inv[mid * dim + col];
+            }
+            inv[row * dim + col] = -sum / diag;
+        }
+    }
+    Some(inv)
+}
+
+/// Computes `M^T * M` where `M` is lower-triangular (used for `P = R^{-T} R^{-1}`).
+fn gram_lower_transpose(dim: usize, lower: &[f64]) -> Vec<f64> {
+    let mut out = vec![0.0_f64; dim * dim];
+    for row in 0..dim {
+        for col in 0..dim {
+            let start = row.max(col);
+            let mut sum = 0.0_f64;
+            for mid in start..dim {
+                sum += lower[mid * dim + row] * lower[mid * dim + col];
+            }
+            out[row * dim + col] = sum;
+        }
+    }
+    out
+}
+
+/// Computes `L * L^T` where `L` is lower-triangular (used for `Sigma_0 = L_0 L_0^T`).
+fn gram_lower(dim: usize, lower: &[f64]) -> Vec<f64> {
+    let mut out = vec![0.0_f64; dim * dim];
+    for row in 0..dim {
+        for col in 0..dim {
+            let end = row.min(col);
+            let mut sum = 0.0_f64;
+            for mid in 0..=end {
+                sum += lower[row * dim + mid] * lower[col * dim + mid];
+            }
+            out[row * dim + col] = sum;
+        }
+    }
+    out
+}
+
+fn mat_vec(dim: usize, mat: &[f64], vec: &[f64]) -> Vec<f64> {
+    let mut out = vec![0.0_f64; dim];
+    for row in 0..dim {
+        let mut sum = 0.0_f64;
+        for col in 0..dim {
+            sum += mat[row * dim + col] * vec[col];
+        }
+        out[row] = sum;
+    }
+    out
+}
+
+fn mat_mul_sq(dim: usize, lhs: &[f64], rhs: &[f64]) -> Vec<f64> {
+    let mut out = vec![0.0_f64; dim * dim];
+    for row in 0..dim {
+        for col in 0..dim {
+            let mut sum = 0.0_f64;
+            for mid in 0..dim {
+                sum += lhs[row * dim + mid] * rhs[mid * dim + col];
+            }
+            out[row * dim + col] = sum;
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_lines)]
+fn mv_block_val_grad(
+    blk: &BlockDiagMvStats,
+    theta: &[f64],
+    g_theta: &mut [f64],
+    site: SourceSpan,
+) -> Result<f64, Outcome> {
+    let dim = blk.feature_dim;
+    let mat_len = dim * dim;
+    let Some(l0) = build_prior_chol(blk, theta) else {
+        return Err(Outcome::OutsideSupport);
+    };
+    let Some(inv_l0) = invert_lower(dim, &l0) else {
+        return Err(Outcome::OutsideSupport);
+    };
+    let sigma = theta[blk.sigma_offset];
+    if sigma <= 0.0 || !sigma.is_finite() {
+        return Err(Outcome::OutsideSupport);
+    }
+
+    let p0 = gram_lower_transpose(dim, &inv_l0);
+    let sigma0 = gram_lower(dim, &l0);
+    let mu = &theta[blk.mu_offset..blk.mu_offset + dim];
+    let b0 = mat_vec(dim, &p0, mu);
+    let mu_p0_mu: f64 = mu.iter().zip(&b0).map(|(&mi, &bi)| mi * bi).sum();
+    let log_det_l0: f64 = (0..dim).map(|d| l0[d * dim + d].ln()).sum();
+
+    let sig2 = sigma * sigma;
+    let inv_sig2 = 1.0 / sig2;
+    let inv_sig3 = inv_sig2 / sigma;
+    let ln_sigma = sigma.ln();
+    let half_ln_2pi = 0.5 * (2.0 * PI).ln();
+
+    let mut logp = 0.0_f64;
+    let mut g_mu = vec![0.0_f64; dim];
+    let mut g_p0 = vec![0.0_f64; mat_len];
+    let mut g_sigma = 0.0_f64;
+    let mut pg = vec![0.0_f64; mat_len];
+    let mut bg = vec![0.0_f64; dim];
+    let mut diff = vec![0.0_f64; dim];
+
+    for grp in 0..blk.group_count {
+        let mat_off = grp * mat_len;
+        let vec_off = grp * dim;
+        for ((dst, &p0_v), &g_v) in pg
+            .iter_mut()
+            .zip(&p0)
+            .zip(&blk.gram_xx[mat_off..mat_off + mat_len])
+        {
+            *dst = p0_v + inv_sig2 * g_v;
+        }
+        for ((dst, &b0_v), &c_v) in bg
+            .iter_mut()
+            .zip(&b0)
+            .zip(&blk.cross_xy[vec_off..vec_off + dim])
+        {
+            *dst = b0_v + inv_sig2 * c_v;
+        }
+        let Some(rg) = cholesky_lower(dim, &pg) else {
+            return Err(Outcome::Fault {
+                site,
+                kind: FaultKind::NonPositiveDefinite,
+                message: format!(
+                    "posterior precision matrix not positive definite for group {grp}"
+                ),
+            });
+        };
+        let Some(inv_rg) = invert_lower(dim, &rg) else {
+            return Err(Outcome::OutsideSupport);
+        };
+        let post_cov = gram_lower_transpose(dim, &inv_rg);
+        let tmp = solve_lower(dim, &rg, &bg);
+        let mg = solve_upper_from_lower_t(dim, &rg, &tmp);
+
+        let log_det_rg: f64 = (0..dim).map(|d| rg[d * dim + d].ln()).sum();
+        let bg_mg: f64 = bg.iter().zip(&mg).map(|(&bi, &mi)| bi * mi).sum();
+        #[allow(clippy::cast_precision_loss)]
+        let ng_f = blk.n_g[grp] as f64;
+
+        logp += 0.5 * bg_mg
+            - log_det_rg
+            - 0.5 * mu_p0_mu
+            - log_det_l0
+            - 0.5 * inv_sig2 * blk.sum_sq_y[grp]
+            - ng_f * (ln_sigma + half_ln_2pi);
+
+        for ((dst, &m_val), &mu_val) in diff.iter_mut().zip(&mg).zip(mu) {
+            *dst = m_val - mu_val;
+        }
+        let p0_diff = mat_vec(dim, &p0, &diff);
+        for (gm, &pd) in g_mu.iter_mut().zip(&p0_diff) {
+            *gm += pd;
+        }
+        let mut tr_inv_pg_xtx = 0.0_f64;
+        let mut quad_m_xtx_m = 0.0_f64;
+        for row in 0..dim {
+            for col in 0..dim {
+                let idx = row * dim + col;
+                g_p0[idx] += 0.5 * ((sigma0[idx] - post_cov[idx]) - diff[row] * diff[col]);
+                let xtx_rc = blk.gram_xx[mat_off + idx];
+                tr_inv_pg_xtx += post_cov[idx] * xtx_rc;
+                quad_m_xtx_m += mg[row] * xtx_rc * mg[col];
+            }
+        }
+        let m_xty: f64 = mg
+            .iter()
+            .zip(&blk.cross_xy[vec_off..vec_off + dim])
+            .map(|(&m_val, &c_val)| m_val * c_val)
+            .sum();
+        let rss_m = quad_m_xtx_m - 2.0 * m_xty + blk.sum_sq_y[grp];
+        g_sigma += (tr_inv_pg_xtx + rss_m) * inv_sig3 - ng_f / sigma;
+    }
+
+    for (row, &gm) in g_mu.iter().enumerate() {
+        g_theta[blk.mu_offset + row] += gm;
+    }
+    g_theta[blk.sigma_offset] += g_sigma;
+
+    // Pull symmetric g_p0 back through P_0 = L_0^{-T} L_0^{-1}:
+    //   g_L0 = -2 * P_0 * g_P0 * L_0^{-T}
+    let p0_gp0 = mat_mul_sq(dim, &p0, &g_p0);
+    for row in 0..dim {
+        for col in 0..=row {
+            let mut acc = 0.0_f64;
+            for mid in 0..=col {
+                acc += p0_gp0[row * dim + mid] * inv_l0[col * dim + mid];
+            }
+            let gl0_rc = -2.0 * acc;
+            match (blk.tau_offset, blk.chol_corr_offset) {
+                (Some(tau_off), Some(chol_off)) => {
+                    g_theta[tau_off + row] += gl0_rc * theta[chol_off + row * dim + col];
+                    g_theta[chol_off + row * dim + col] += theta[tau_off + row] * gl0_rc;
+                }
+                (None, Some(chol_off)) => {
+                    g_theta[chol_off + row * dim + col] += gl0_rc;
+                }
+                (Some(tau_off), None) => {
+                    if row == col {
+                        g_theta[tau_off + row] += gl0_rc;
+                    }
+                }
+                (None, None) => unreachable!(),
+            }
+        }
+    }
+
+    Ok(logp)
+}
+
+fn reconstruct_mv_block(
+    blk: &BlockDiagMvStats,
+    theta: &[f64],
+    rng: &mut SplitMix64,
+) -> Result<Vec<f64>, String> {
+    let dim = blk.feature_dim;
+    let mat_len = dim * dim;
+    let l0 = build_prior_chol(blk, theta)
+        .ok_or_else(|| "prior Cholesky factor outside positive support".to_owned())?;
+    let inv_l0 =
+        invert_lower(dim, &l0).ok_or_else(|| "prior Cholesky factor not invertible".to_owned())?;
+    let p0 = gram_lower_transpose(dim, &inv_l0);
+    let mu = &theta[blk.mu_offset..blk.mu_offset + dim];
+    let b0 = mat_vec(dim, &p0, mu);
+    let sigma = theta[blk.sigma_offset];
+    if sigma <= 0.0 || !sigma.is_finite() {
+        return Err("sigma must be strictly positive".into());
+    }
+    let inv_sig2 = 1.0 / (sigma * sigma);
+
+    let mut samples = Vec::with_capacity(blk.group_count * dim);
+    let mut pg = vec![0.0_f64; mat_len];
+    let mut bg = vec![0.0_f64; dim];
+    let mut z_draw = vec![0.0_f64; dim];
+
+    for grp in 0..blk.group_count {
+        let mat_off = grp * mat_len;
+        let vec_off = grp * dim;
+        for ((dst, &p0_v), &g_v) in pg
+            .iter_mut()
+            .zip(&p0)
+            .zip(&blk.gram_xx[mat_off..mat_off + mat_len])
+        {
+            *dst = p0_v + inv_sig2 * g_v;
+        }
+        for ((dst, &b0_v), &c_v) in bg
+            .iter_mut()
+            .zip(&b0)
+            .zip(&blk.cross_xy[vec_off..vec_off + dim])
+        {
+            *dst = b0_v + inv_sig2 * c_v;
+        }
+        let rg = cholesky_lower(dim, &pg)
+            .ok_or_else(|| format!("posterior precision not SPD for group {grp}"))?;
+        let tmp = solve_lower(dim, &rg, &bg);
+        let mean = solve_upper_from_lower_t(dim, &rg, &tmp);
+        for z_val in &mut z_draw {
+            *z_val = rng.next_standard_normal();
+        }
+        let delta = solve_upper_from_lower_t(dim, &rg, &z_draw);
+        for (&m_val, &d_val) in mean.iter().zip(&delta) {
+            samples.push(m_val + d_val);
+        }
+    }
+    Ok(samples)
 }

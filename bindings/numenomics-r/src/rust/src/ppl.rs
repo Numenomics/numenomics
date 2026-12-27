@@ -9,7 +9,8 @@ use std::time::Instant;
 use extendr_api::prelude::*;
 use numenomics_cert::verify_certificate;
 use numenomics_lower::{
-    NumFit, PredictData, SampleConfig, SbcConfig, predict_out_of_sample, run_sbc, sample_posterior,
+    LooResult, NumFit, PredictData, SampleConfig, SbcConfig, compute_loo, loo_compare,
+    power_scale_sensitivity, predict_out_of_sample, run_sbc, sample_posterior, stacking_weights,
 };
 use numenomics_model::{
     Atom, BijectorKind, DecisionStatus, DimId, Dtype, ExprId, ExprKind, Literal, Model, Outcome,
@@ -765,6 +766,112 @@ pub fn numenomics_ppl_predict(
     serde_json::to_string(&pred).map_err(|e| Error::Other(e.to_string()))
 }
 
+fn ppl_parse_named_loos(
+    named_loos_json: &str,
+) -> std::result::Result<Vec<(String, LooResult)>, String> {
+    let val: Value = serde_json::from_str(named_loos_json)
+        .map_err(|e| format!("invalid named_loos JSON: {e}"))?;
+    match val {
+        Value::Object(map) => {
+            let mut out = Vec::with_capacity(map.len());
+            for (name, entry) in map {
+                let loo: LooResult = serde_json::from_value(entry)
+                    .map_err(|e| format!("invalid LooResult for model `{name}`: {e}"))?;
+                out.push((name, loo));
+            }
+            Ok(out)
+        }
+        Value::Array(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for (idx, item) in items.into_iter().enumerate() {
+                let mut obj = item.as_object().cloned().ok_or_else(|| {
+                    format!("named_loos[{idx}] must be an object with `name` and `loo`")
+                })?;
+                let name = obj
+                    .remove("name")
+                    .and_then(|v| v.as_str().map(str::to_owned))
+                    .ok_or_else(|| format!("named_loos[{idx}] missing string field `name`"))?;
+                let loo_val = obj
+                    .remove("loo")
+                    .ok_or_else(|| format!("named_loos[{idx}] missing object field `loo`"))?;
+                let loo: LooResult = serde_json::from_value(loo_val)
+                    .map_err(|e| format!("invalid LooResult for model `{name}`: {e}"))?;
+                out.push((name, loo));
+            }
+            Ok(out)
+        }
+        other => Err(format!(
+            "named_loos JSON must be an object or array of {{name, loo}}, got {other}"
+        )),
+    }
+}
+
+/// Compute PSIS-LOO-CV and WAIC diagnostics from a serialized `numfit/v1` artifact and data JSON.
+///
+/// # Errors
+/// Returns an `extendr_api::Error` if fit/data JSON is invalid, compilation fails, or LOO fails.
+#[extendr]
+pub fn numenomics_ppl_loo(fit_json: &str, data_json: &str) -> extendr_api::Result<String> {
+    let fit = NumFit::from_json_str(fit_json).map_err(Error::Other)?;
+    let m = compile_source(
+        &fit.num_source,
+        &ModuleRegistry::new(),
+        Some(&fit.model_name),
+    )
+    .map_err(|e| Error::Other(e.to_string()))?;
+    let bound = ppl_parse_bound_data(data_json, &m).map_err(Error::Other)?;
+    let res = compute_loo(&fit, &bound).map_err(Error::Other)?;
+    serde_json::to_string(&res).map_err(|e| Error::Other(e.to_string()))
+}
+
+/// Compare multiple PSIS-LOO results and compute Yao et al. (2018) Bayesian stacking weights.
+///
+/// # Errors
+/// Returns an `extendr_api::Error` if `named_loos_json` is invalid or models are incompatible.
+#[extendr]
+pub fn numenomics_ppl_loo_compare(named_loos_json: &str) -> extendr_api::Result<String> {
+    let named = ppl_parse_named_loos(named_loos_json).map_err(Error::Other)?;
+    let compare_refs: Vec<(&str, &LooResult)> = named
+        .iter()
+        .map(|(name, res)| (name.as_str(), res))
+        .collect();
+    let loo_refs: Vec<&LooResult> = named.iter().map(|(_, res)| res).collect();
+    let comparison = loo_compare(&compare_refs).map_err(Error::Other)?;
+    let weights = stacking_weights(&loo_refs).map_err(Error::Other)?;
+    let weight_map: BTreeMap<String, f64> = named
+        .iter()
+        .zip(weights)
+        .map(|((name, _), w)| (name.clone(), w))
+        .collect();
+    let doc = json!({
+        "comparison": comparison,
+        "stacking_weights": weight_map,
+    });
+    serde_json::to_string(&doc).map_err(|e| Error::Other(e.to_string()))
+}
+
+/// Compute Kallioinen et al. (2024) `priorsense` power-scaling sensitivity diagnostics.
+///
+/// # Errors
+/// Returns an `extendr_api::Error` if `alpha <= 1.0`, JSON is invalid, or evaluation fails.
+#[extendr]
+pub fn numenomics_ppl_priorsense(
+    fit_json: &str,
+    data_json: &str,
+    alpha: f64,
+) -> extendr_api::Result<String> {
+    let fit = NumFit::from_json_str(fit_json).map_err(Error::Other)?;
+    let m = compile_source(
+        &fit.num_source,
+        &ModuleRegistry::new(),
+        Some(&fit.model_name),
+    )
+    .map_err(|e| Error::Other(e.to_string()))?;
+    let bound = ppl_parse_bound_data(data_json, &m).map_err(Error::Other)?;
+    let res = power_scale_sensitivity(&fit, &bound, alpha).map_err(Error::Other)?;
+    serde_json::to_string(&res).map_err(|e| Error::Other(e.to_string()))
+}
+
 extendr_module! {
     mod ppl;
     fn numenomics_ppl_check;
@@ -775,4 +882,7 @@ extendr_module! {
     fn numenomics_ppl_audit;
     fn numenomics_ppl_import_stan;
     fn numenomics_ppl_predict;
+    fn numenomics_ppl_loo;
+    fn numenomics_ppl_loo_compare;
+    fn numenomics_ppl_priorsense;
 }

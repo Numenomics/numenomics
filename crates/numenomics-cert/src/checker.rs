@@ -2,14 +2,15 @@
 //! auditable, zero `unsafe`, zero floating-point heuristics).
 
 use crate::cert::{
-    CertWitness, HmmMarginalWitness, LogQuadBlockDiagWitness, NonCenterWitness, ObsIndexSpec,
-    RULE_HMM_MARGINAL, RULE_LOGQUAD_BLOCK_DIAG, RULE_NON_CENTER, RewriteCertificate,
-    THEOREM_HMM_MARGINAL, THEOREM_LOGQUAD_BLOCK_DIAG, THEOREM_NON_CENTER,
+    CertWitness, HmmMarginalWitness, LogQuadBlockDiagMvWitness, LogQuadBlockDiagWitness,
+    NonCenterWitness, ObsIndexSpec, RULE_HMM_MARGINAL, RULE_LOGQUAD_BLOCK_DIAG,
+    RULE_LOGQUAD_BLOCK_DIAG_MV, RULE_NON_CENTER, RewriteCertificate, THEOREM_HMM_MARGINAL,
+    THEOREM_LOGQUAD_BLOCK_DIAG, THEOREM_LOGQUAD_BLOCK_DIAG_MV, THEOREM_NON_CENTER,
 };
 use crate::tono::{block_diag_precision_obligation, replay_tono_cert};
 use numenomics_model::{
     Atom, Constrained, Density, DimId, DimKind, DistFamily, Dtype, ExprId, ExprKind, Factor,
-    FactorKind, FactorRole, Literal, MapOp, Support, VarId, VarKind,
+    FactorKind, FactorRole, LinOp, Literal, MapOp, Support, VarId, VarKind,
 };
 use thiserror::Error;
 
@@ -69,6 +70,9 @@ pub enum CertError {
     /// Pass 3 HMM forward marginalization witness failed verification.
     #[error("invalid HMM marginalization rewrite: {0}")]
     InvalidHmmMarginal(String),
+    /// Pass 4 multivariate `BlockDiag(k)` varying-slopes witness failed verification.
+    #[error("invalid multivariate BlockDiag elimination: {0}")]
+    InvalidBlockDiagMv(String),
 }
 
 /// Verifies `cert` against `(pre, post)` directly, rejecting any tampered or unsound rewrite.
@@ -125,6 +129,17 @@ pub fn verify_certificate(
                 });
             }
             verify_hmm_marginal(pre, post, w)
+        }
+        CertWitness::LogQuadBlockDiagMv(w) => {
+            if cert.rule_id != RULE_LOGQUAD_BLOCK_DIAG_MV
+                || cert.theorem != THEOREM_LOGQUAD_BLOCK_DIAG_MV
+            {
+                return Err(CertError::UnknownTheorem {
+                    rule: cert.rule_id.clone(),
+                    theorem: cert.theorem.clone(),
+                });
+            }
+            verify_logquad_block_diag_mv(pre, post, w)
         }
     }
 }
@@ -643,6 +658,366 @@ fn verify_hmm_marginal(
     }
 
     Ok(())
+}
+
+#[allow(clippy::too_many_lines)]
+fn verify_logquad_block_diag_mv(
+    pre: &Density<Constrained>,
+    post: &Density<Constrained>,
+    w: &LogQuadBlockDiagMvWitness,
+) -> Result<(), CertError> {
+    // 1. Validate dimensions and eliminated 2D unconstrained Real[group_dim, feature_dim] variable.
+    if w.group_dim == w.feature_dim
+        || !pre.dims.iter().any(|d| d.id == w.group_dim)
+        || !pre.dims.iter().any(|d| d.id == w.feature_dim)
+    {
+        return Err(CertError::InvalidBlockDiagMv(
+            "group_dim and feature_dim must exist and be distinct".into(),
+        ));
+    }
+    let elim = pre
+        .state_vars
+        .iter()
+        .find(|v| v.id == w.eliminated_var)
+        .ok_or_else(|| {
+            CertError::InvalidEliminatedVar(w.eliminated_var, "not in pre.state_vars".into())
+        })?;
+    if elim.ty.dtype != Dtype::Real
+        || elim.ty.support != Support::Real
+        || elim.ty.dims != [w.group_dim, w.feature_dim]
+    {
+        return Err(CertError::InvalidEliminatedVar(
+            w.eliminated_var,
+            "must be Real[group_dim, feature_dim] with unconstrained Support::Real".into(),
+        ));
+    }
+
+    // 2. Post state vars must equal pre state vars minus eliminated_var.
+    let expected_post_vars: Vec<_> = pre
+        .state_vars
+        .iter()
+        .filter(|v| v.id != w.eliminated_var)
+        .cloned()
+        .collect();
+    if post.state_vars != expected_post_vars {
+        return Err(CertError::SurvivingStateMismatch);
+    }
+
+    // 3. Validate prior parameters (mu, tau?, l_omega?) and observation scale (sigma).
+    let obs_dim = verify_mv_vars(pre, w)?;
+
+    // 4. Verify unmodified Latent MvNormalChol prior over [group_dim].
+    let prior = find_factor(&pre.factors, w.prior_factor)
+        .ok_or_else(|| CertError::InvalidPriorFactor("prior_factor not found".into()))?;
+    match &prior.kind {
+        FactorKind::Dist {
+            family: DistFamily::MvNormalChol,
+            value,
+            args,
+            role: FactorRole::Latent,
+        } if prior.modifier.is_none()
+            && prior.plates == [w.group_dim]
+            && args.len() == 2
+            && is_plate_gather(pre, *value, w.eliminated_var, w.group_dim)
+            && is_var_ref(pre, args[0], w.prior_mu_var)
+            && matches_mv_chol_scale(pre, args[1], w) => {}
+        _ => {
+            return Err(CertError::InvalidPriorFactor(
+                "must be unmodified Latent MvNormalChol over beta[g] with mu and certified Cholesky scale"
+                    .into(),
+            ));
+        }
+    }
+
+    // 5. Verify unmodified Observed Normal over [obs_dim] with dot(X[i], beta[group[i]]).
+    let obs = find_factor(&pre.factors, w.obs_factor)
+        .ok_or_else(|| CertError::InvalidObsFactor("obs_factor not found".into()))?;
+    match &obs.kind {
+        FactorKind::Dist {
+            family: DistFamily::Normal,
+            value,
+            args,
+            role: FactorRole::Observed,
+        } if obs.modifier.is_none()
+            && obs.plates == [obs_dim]
+            && args.len() == 2
+            && is_plate_gather(pre, *value, w.obs_y_var, obs_dim)
+            && matches_mv_dot_mean(pre, args[0], w, obs_dim)
+            && is_var_ref(pre, args[1], w.obs_sigma_var) =>
+        {
+            if !is_algebraically_positive(pre, args[1]) {
+                return Err(CertError::UnprovedPositiveDefiniteness(args[1]));
+            }
+        }
+        _ => {
+            return Err(CertError::InvalidObsFactor(
+                "must be unmodified Observed Normal over y[i] with dot(X[i], beta[group[i]]) and positive sigma"
+                    .into(),
+            ));
+        }
+    }
+
+    // 6. Exhaustiveness: eliminated_var must not leak into any other pre/post factor.
+    for factor in &pre.factors {
+        if factor.id != w.prior_factor
+            && factor.id != w.obs_factor
+            && factor_refs_var(pre, factor, w.eliminated_var)
+        {
+            return Err(CertError::LeakedVariableReference(w.eliminated_var));
+        }
+    }
+    for factor in &post.factors {
+        if factor_refs_var(post, factor, w.eliminated_var) {
+            return Err(CertError::LeakedVariableReference(w.eliminated_var));
+        }
+    }
+
+    // 7. Post factors must equal surviving pre factors plus certified Potential/Table marginal.
+    let surviving_pre: Vec<_> = pre
+        .factors
+        .iter()
+        .filter(|f| f.id != w.prior_factor && f.id != w.obs_factor)
+        .collect();
+    if post.factors.len() != surviving_pre.len() + 1 {
+        return Err(CertError::InvalidPostFactors(
+            "post.factors count mismatch for multivariate BlockDiag elimination".into(),
+        ));
+    }
+    for f in surviving_pre {
+        if !post.factors.iter().any(|pf| pf == f) {
+            return Err(CertError::InvalidPostFactors(format!(
+                "surviving factor {:?} missing or altered in post",
+                f.id
+            )));
+        }
+    }
+    let marginal = find_factor(&post.factors, w.marginal_factor).ok_or_else(|| {
+        CertError::InvalidPostFactors("marginal_factor not found in post.factors".into())
+    })?;
+    if !matches!(
+        marginal.kind,
+        FactorKind::Potential { .. } | FactorKind::Table { .. }
+    ) {
+        return Err(CertError::InvalidPostFactors(
+            "multivariate BlockDiag marginal_factor must be Potential or Table".into(),
+        ));
+    }
+
+    Ok(())
+}
+
+fn verify_mv_vars(
+    pre: &Density<Constrained>,
+    w: &LogQuadBlockDiagMvWitness,
+) -> Result<DimId, CertError> {
+    if w.prior_tau_var.is_none() && w.prior_chol_corr_var.is_none() {
+        return Err(CertError::InvalidBlockDiagMv(
+            "at least one of prior_tau_var or prior_chol_corr_var must be present".into(),
+        ));
+    }
+    let mu_decl = pre
+        .state_vars
+        .iter()
+        .chain(&pre.data_vars)
+        .find(|v| v.id == w.prior_mu_var)
+        .ok_or_else(|| CertError::InvalidBlockDiagMv("prior_mu_var not found".into()))?;
+    if mu_decl.ty.dtype != Dtype::Real || mu_decl.ty.dims != [w.feature_dim] {
+        return Err(CertError::InvalidBlockDiagMv(
+            "prior_mu_var must be Real[feature_dim]".into(),
+        ));
+    }
+    if let Some(tau_id) = w.prior_tau_var {
+        let tau_decl = pre
+            .state_vars
+            .iter()
+            .chain(&pre.data_vars)
+            .find(|v| v.id == tau_id)
+            .ok_or_else(|| CertError::InvalidBlockDiagMv("prior_tau_var not found".into()))?;
+        if tau_decl.ty.dtype != Dtype::Real
+            || tau_decl.ty.dims != [w.feature_dim]
+            || !var_has_nonneg_lower_support(pre, tau_id)
+        {
+            return Err(CertError::InvalidBlockDiagMv(
+                "prior_tau_var must be strictly positive Real[feature_dim]".into(),
+            ));
+        }
+    }
+    if let Some(chol_id) = w.prior_chol_corr_var {
+        let chol_decl = pre
+            .state_vars
+            .iter()
+            .chain(&pre.data_vars)
+            .find(|v| v.id == chol_id)
+            .ok_or_else(|| CertError::InvalidBlockDiagMv("prior_chol_corr_var not found".into()))?;
+        let valid_support = chol_decl.ty.support == Support::CholCorr(w.feature_dim)
+            || chol_decl.ty.support == Support::Spd(w.feature_dim);
+        if chol_decl.ty.dtype != Dtype::Real
+            || chol_decl.ty.dims != [w.feature_dim, w.feature_dim]
+            || !valid_support
+        {
+            return Err(CertError::InvalidBlockDiagMv(
+                "prior_chol_corr_var must be CholCorr/Spd[feature_dim, feature_dim]".into(),
+            ));
+        }
+    }
+    let sigma_decl = pre
+        .state_vars
+        .iter()
+        .chain(&pre.data_vars)
+        .find(|v| v.id == w.obs_sigma_var)
+        .ok_or_else(|| CertError::InvalidBlockDiagMv("obs_sigma_var not found".into()))?;
+    if sigma_decl.ty.dtype != Dtype::Real
+        || !sigma_decl.ty.dims.is_empty()
+        || !var_has_nonneg_lower_support(pre, w.obs_sigma_var)
+    {
+        return Err(CertError::InvalidBlockDiagMv(
+            "obs_sigma_var must be strictly positive scalar Real".into(),
+        ));
+    }
+    let design_decl = pre
+        .data_vars
+        .iter()
+        .find(|v| v.id == w.design_var)
+        .ok_or_else(|| CertError::InvalidBlockDiagMv("design_var not in data_vars".into()))?;
+    if design_decl.ty.dtype != Dtype::Real
+        || design_decl.ty.dims.len() != 2
+        || design_decl.ty.dims[1] != w.feature_dim
+    {
+        return Err(CertError::InvalidBlockDiagMv(
+            "design_var must be Real[obs_dim, feature_dim]".into(),
+        ));
+    }
+    let obs_dim = design_decl.ty.dims[0];
+    let group_decl = pre
+        .data_vars
+        .iter()
+        .find(|v| v.id == w.group_map_var)
+        .ok_or_else(|| CertError::InvalidBlockDiagMv("group_map_var not in data_vars".into()))?;
+    if group_decl.ty.dtype != Dtype::Index(w.group_dim) || group_decl.ty.dims != [obs_dim] {
+        return Err(CertError::InvalidBlockDiagMv(
+            "group_map_var must be Index(group_dim)[obs_dim]".into(),
+        ));
+    }
+    let y_decl = pre
+        .data_vars
+        .iter()
+        .find(|v| v.id == w.obs_y_var)
+        .ok_or_else(|| CertError::InvalidBlockDiagMv("obs_y_var not in data_vars".into()))?;
+    if y_decl.ty.dtype != Dtype::Real || y_decl.ty.dims != [obs_dim] {
+        return Err(CertError::InvalidBlockDiagMv(
+            "obs_y_var must be Real[obs_dim]".into(),
+        ));
+    }
+    Ok(obs_dim)
+}
+
+fn unwrap_deterministic(d: &Density<Constrained>, mut expr: ExprId) -> ExprId {
+    let mut visited = Vec::new();
+    while let Some(ExprKind::Atom {
+        atom: Atom::Ref(vid),
+        ..
+    }) = d.exprs.get(expr).map(|n| &n.kind)
+    {
+        if visited.contains(vid) {
+            break;
+        }
+        let Some(init) = d
+            .deterministic_vars
+            .iter()
+            .find(|v| v.id == *vid)
+            .and_then(|v| v.init)
+        else {
+            break;
+        };
+        visited.push(*vid);
+        expr = init;
+    }
+    expr
+}
+
+fn is_diag_of_var(d: &Density<Constrained>, expr: ExprId, dim: DimId, var: VarId) -> bool {
+    let expr = unwrap_deterministic(d, expr);
+    matches!(
+        d.exprs.get(expr).map(|n| &n.kind),
+        Some(ExprKind::LinOp(LinOp::Diag {
+            dim: op_dim,
+            diag,
+        })) if *op_dim == dim && is_var_ref(d, *diag, var)
+    )
+}
+
+fn matches_mv_chol_scale(
+    d: &Density<Constrained>,
+    expr: ExprId,
+    w: &LogQuadBlockDiagMvWitness,
+) -> bool {
+    let expr = unwrap_deterministic(d, expr);
+    match (w.prior_tau_var, w.prior_chol_corr_var) {
+        (Some(tau_id), Some(chol_id)) => match d.exprs.get(expr).map(|n| &n.kind) {
+            Some(ExprKind::Contract { inputs, output }) => {
+                inputs.len() == 2
+                    && output.as_slice() == [0, 2]
+                    && inputs[0].1.as_slice() == [0, 1]
+                    && inputs[1].1.as_slice() == [1, 2]
+                    && is_diag_of_var(d, inputs[0].0, w.feature_dim, tau_id)
+                    && is_var_ref(d, unwrap_deterministic(d, inputs[1].0), chol_id)
+            }
+            Some(ExprKind::Map {
+                op: MapOp::Mul,
+                args,
+            }) => {
+                args.len() == 2
+                    && is_var_ref(d, unwrap_deterministic(d, args[0]), tau_id)
+                    && is_var_ref(d, unwrap_deterministic(d, args[1]), chol_id)
+            }
+            _ => false,
+        },
+        (None, Some(chol_id)) => is_var_ref(d, expr, chol_id),
+        (Some(tau_id), None) => is_diag_of_var(d, expr, w.feature_dim, tau_id),
+        (None, None) => false,
+    }
+}
+
+fn is_indexed_beta_gather(
+    d: &Density<Constrained>,
+    expr: ExprId,
+    w: &LogQuadBlockDiagMvWitness,
+    obs_dim: DimId,
+) -> bool {
+    let Some(ExprKind::Gather {
+        source,
+        dim,
+        axis: 0,
+        index,
+    }) = d.exprs.get(expr).map(|n| &n.kind)
+    else {
+        return false;
+    };
+    *dim == w.group_dim
+        && is_var_ref(d, *source, w.eliminated_var)
+        && is_plate_gather(d, *index, w.group_map_var, obs_dim)
+}
+
+fn matches_mv_dot_mean(
+    d: &Density<Constrained>,
+    expr: ExprId,
+    w: &LogQuadBlockDiagMvWitness,
+    obs_dim: DimId,
+) -> bool {
+    let Some(ExprKind::Contract { inputs, output }) = d.exprs.get(expr).map(|n| &n.kind) else {
+        return false;
+    };
+    if inputs.len() != 2 || !output.is_empty() || inputs[0].1.len() != 1 || inputs[1].1.len() != 1 {
+        return false;
+    }
+    if inputs[0].1[0] != inputs[1].1[0] {
+        return false;
+    }
+    let a = inputs[0].0;
+    let b = inputs[1].0;
+    (is_plate_gather(d, a, w.design_var, obs_dim) && is_indexed_beta_gather(d, b, w, obs_dim))
+        || (is_plate_gather(d, b, w.design_var, obs_dim)
+            && is_indexed_beta_gather(d, a, w, obs_dim))
 }
 
 fn is_var_ref(d: &Density<Constrained>, expr: ExprId, target: VarId) -> bool {
