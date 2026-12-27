@@ -1,5 +1,7 @@
 //! Thin binary wrapper around [`numenomics_cli::run_cli`].
 
+#![forbid(unsafe_code)]
+
 use std::process::ExitCode;
 
 fn main() -> ExitCode {

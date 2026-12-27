@@ -4,6 +4,8 @@
 //! kernels, AD tapes, or linear-algebra routines with `numenomics-ir`,
 //! `numenomics-kernels`, or `faer`.
 
+#![forbid(unsafe_code)]
+
 pub mod env;
 pub mod eval;
 pub mod math;

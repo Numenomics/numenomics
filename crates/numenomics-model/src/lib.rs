@@ -5,6 +5,8 @@
 //! certificates, canonical SHA-256 IR hashing, and the Pass 0 static
 //! dim/stage/support checker.
 
+#![forbid(unsafe_code)]
+
 pub mod check;
 pub mod expr;
 pub mod factor;
@@ -243,6 +245,95 @@ mod tests {
         assert_eq!(
             gp_cov.structural_psd(&|id| id == jitter || id == alpha || id == ell),
             PsdStatus::GuaranteedPd
+        );
+    }
+
+    #[test]
+    fn periodic_kernel_is_not_structurally_psd() {
+        // Unit period and lengthscale at (0,0), (1,0), (1,1): the two unit distances give
+        // correlation 1, the diagonal sqrt(2) does not, so the Gram determinant is -(1 - c)^2.
+        let pts = [[0.0_f64, 0.0], [1.0, 0.0], [1.0, 1.0]];
+        let k = |a: [f64; 2], b: [f64; 2]| {
+            let s = (std::f64::consts::PI * (a[0] - b[0]).hypot(a[1] - b[1])).sin();
+            (-2.0 * s * s).exp()
+        };
+        let (ab, bc, ac) = (k(pts[0], pts[1]), k(pts[1], pts[2]), k(pts[0], pts[2]));
+        let det = 1.0 + 2.0 * ab * bc * ac - ab * ab - bc * bc - ac * ac;
+        assert!((det + 0.7124).abs() < 1e-3, "det = {det}");
+
+        let kernel = |kernel| LinOp::Kernel {
+            dim: DimId(0),
+            kernel,
+            inputs: ExprId(0),
+            params: vec![ExprId(1), ExprId(2), ExprId(3)],
+        };
+        let positive = |_: ExprId| true;
+        assert_eq!(
+            kernel(GpKernel::Periodic).structural_psd(&positive),
+            PsdStatus::RequiresCheck
+        );
+        assert_eq!(
+            kernel(GpKernel::Rbf).structural_psd(&positive),
+            PsdStatus::GuaranteedPsd
+        );
+        // Jitter does not repair an indefinite kernel, so no closure rule may upgrade it.
+        let jittered = LinOp::Sum(vec![
+            kernel(GpKernel::Periodic),
+            LinOp::Diag {
+                dim: DimId(0),
+                diag: ExprId(4),
+            },
+        ]);
+        assert_eq!(jittered.structural_psd(&positive), PsdStatus::RequiresCheck);
+    }
+
+    #[test]
+    fn density_hash_covers_every_bijector_field() {
+        let density = Model::new("m", None, SourceSpan::SYNTHETIC).to_constrained_density();
+        let hash = |var, bijector, span| {
+            density
+                .clone()
+                .into_unconstrained(vec![BijectorTerm {
+                    var: VarId(var),
+                    bijector,
+                    span,
+                }])
+                .content_hash()
+        };
+        let interval = |lower, upper| BijectorKind::IntervalLogit {
+            lower: ExprId(lower),
+            upper: ExprId(upper),
+        };
+        let syn = SourceSpan::SYNTHETIC;
+        let mut hashes = vec![
+            hash(0, BijectorKind::Identity, syn),
+            hash(1, BijectorKind::Identity, syn),
+            hash(0, BijectorKind::LowerExp { lower: ExprId(0) }, syn),
+            hash(0, BijectorKind::LowerExp { lower: ExprId(1) }, syn),
+            hash(0, BijectorKind::UpperNegExp { upper: ExprId(0) }, syn),
+            hash(0, interval(0, 1), syn),
+            hash(0, interval(1, 0), syn),
+        ];
+        for dim in [DimId(0), DimId(1)] {
+            hashes.extend(
+                [
+                    BijectorKind::OrderedExp { dim },
+                    BijectorKind::Simplex { dim },
+                    BijectorKind::ZeroSum { dim },
+                    BijectorKind::CholCorr { dim },
+                    BijectorKind::SpdChol { dim },
+                    BijectorKind::UnitVector { dim },
+                ]
+                .map(|b| hash(0, b, syn)),
+            );
+        }
+        for (i, a) in hashes.iter().enumerate() {
+            assert!(!hashes[..i].contains(a), "bijector hash collision at {i}");
+        }
+        assert_eq!(
+            hashes[0],
+            hash(0, BijectorKind::Identity, SourceSpan::new(FileId(3), 1, 2)),
+            "source spans must not enter the hash"
         );
     }
 }

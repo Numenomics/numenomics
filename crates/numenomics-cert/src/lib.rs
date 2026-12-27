@@ -4,6 +4,8 @@
 //! trusted verification kernel replayed on every compile, strictly smaller and
 //! simpler than the untrusted optimizer passes that emit its certificates.
 
+#![forbid(unsafe_code)]
+
 pub mod cert;
 pub mod checker;
 pub mod receipt;
@@ -15,7 +17,7 @@ pub use cert::{
     RULE_LOGQUAD_BLOCK_DIAG_MV, RULE_NON_CENTER, RewriteCertificate, THEOREM_HMM_MARGINAL,
     THEOREM_LOGQUAD_BLOCK_DIAG, THEOREM_LOGQUAD_BLOCK_DIAG_MV, THEOREM_NON_CENTER,
 };
-pub use checker::{CertError, verify_certificate};
+pub use checker::{CertError, ObsScaleSpec, classify_obs_scale, verify_certificate};
 pub use receipt::{
     AssumedEntry, AssumptionLedger, LEDGER_SCHEMA_VERSION, LedgerEntry, LedgerStatus,
     ProvenRewriteEntry, RECEIPT_SCHEMA_VERSION, UnverifiedEntry, VerificationReceipt,

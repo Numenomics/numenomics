@@ -17,6 +17,7 @@ use numenomics_core::plan::{ExecutionDevice, InferencePlan};
 use numenomics_core::result::ResultPayload;
 use numenomics_diag::rhat::rank_split_rhat_and_bulk_ess;
 use numenomics_model::{Draw, Evaluator, Outcome, Posterior};
+use numenomics_passes::reconstruction_seed;
 use std::time::Instant;
 
 /// Maximum number of scalar parameters included in [`SampleOutput::summaries`].
@@ -293,10 +294,11 @@ pub fn sample_posterior(
                     .get(d, c, p)
                     .ok_or_else(|| format!("missing draw ({d}, {c}, {p}) in ChainDrawsArchive"))?;
             }
-            let draw_seed = config
-                .seed
-                .wrapping_add((u64::try_from(c).unwrap_or(0) << 32) ^ u64::try_from(d).unwrap_or(0))
-                .wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let draw_seed = reconstruction_seed(
+                config.seed,
+                u32::try_from(c).map_err(|e| e.to_string())?,
+                d as u64,
+            );
             let draw = posterior.reconstruct(&q, draw_seed)?;
             reconstructed_draws.push(draw);
         }

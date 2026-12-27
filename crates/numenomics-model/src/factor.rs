@@ -683,6 +683,27 @@ pub enum BijectorKind {
     },
 }
 
+impl BijectorKind {
+    fn encode_canonical(&self, enc: &mut CanonicalEncoder) {
+        let (tag, operands): (u8, &[u32]) = match self {
+            Self::Identity => (0, &[]),
+            Self::LowerExp { lower } => (1, &[lower.0]),
+            Self::UpperNegExp { upper } => (2, &[upper.0]),
+            Self::IntervalLogit { lower, upper } => (3, &[lower.0, upper.0]),
+            Self::OrderedExp { dim } => (4, &[dim.0]),
+            Self::Simplex { dim } => (5, &[dim.0]),
+            Self::ZeroSum { dim } => (6, &[dim.0]),
+            Self::CholCorr { dim } => (7, &[dim.0]),
+            Self::SpdChol { dim } => (8, &[dim.0]),
+            Self::UnitVector { dim } => (9, &[dim.0]),
+        };
+        enc.write_tag(tag);
+        for &operand in operands {
+            enc.write_u32(operand);
+        }
+    }
+}
+
 /// Typed Jacobian record attached exclusively to [`crate::Density<crate::Unconstrained>`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BijectorTerm {
@@ -692,4 +713,13 @@ pub struct BijectorTerm {
     pub bijector: BijectorKind,
     /// Source provenance span.
     pub span: SourceSpan,
+}
+
+impl BijectorTerm {
+    /// Encodes the transformed variable, the bijector kind, and its bounds or dimension
+    /// (source spans are excluded, as in every canonical encoding).
+    pub(crate) fn encode_canonical(&self, enc: &mut CanonicalEncoder) {
+        enc.write_u32(self.var.0);
+        self.bijector.encode_canonical(enc);
+    }
 }

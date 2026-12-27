@@ -2,14 +2,17 @@
 //! and exact Gaussian conditional reconstruction kernel `K(q, seed)` for Gate 2.
 
 use crate::plan::{CompiledPlan, resolve_dim_len};
-use numenomics_cert::ObsIndexSpec;
+use numenomics_cert::{CertWitness, ObsIndexSpec, ObsScaleSpec, classify_obs_scale};
+use numenomics_core::rng::{PhaseDomain, Substream};
 use numenomics_core::simd::cholesky_in_place;
-use numenomics_core::special::{sigmoid, softplus};
-use numenomics_model::{
-    Atom, BijectorKind, DistFamily, Draw, Evaluator, ExprId, ExprKind, FactorKind, Facts,
-    FaultKind, Layout, Literal, Outcome, Posterior, SourceSpan, Support, VarId, VarLayout,
+use numenomics_core::special::{
+    HALF_LN_2PI, LN_PI, digamma, lgamma, log_sum_exp, sigmoid, softplus,
 };
-use std::collections::BTreeMap;
+use numenomics_model::{
+    Atom, BijectorKind, DimId, DistFamily, Draw, Evaluator, ExprId, ExprKind, FactorId, FactorKind,
+    Facts, FaultKind, Layout, Literal, Outcome, Posterior, SourceSpan, Support, VarId, VarLayout,
+};
+use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::{LN_2, PI};
 
 /// Bound concrete data for executing a [`CompiledPlan`].
@@ -65,25 +68,164 @@ impl BoundData {
     }
 }
 
-/// Precomputed data-load sufficient statistics for one eliminated `BlockDiag` Gaussian block.
+/// Centered weighted sufficient statistics of independent `y_i ~ normal(m, s_i)` with common `m`.
+///
+/// The mean is held as `anchor + offset`, where `anchor` is the first observation. All sums run
+/// over `y_i - anchor`, so data with a large common level lose no digits to it.
+#[derive(Debug, Clone, Copy, Default)]
+struct CenteredStats {
+    /// Observation count `n`.
+    count: usize,
+    /// Total precision `W = ∑ s_i^-2`.
+    weight: f64,
+    /// First observation, the origin of `offset`.
+    anchor: f64,
+    /// Weighted mean of `y_i - anchor`.
+    offset: f64,
+    /// Weighted scatter `S = ∑ s_i^-2 (y_i - ȳ)^2` about the weighted mean.
+    scatter: f64,
+    /// Log-scale sum `D = ∑ ln s_i`.
+    log_scale: f64,
+}
+
+/// Marginal log-density of one group and its partials.
+#[derive(Debug, Clone, Copy, Default)]
+struct GroupMarginal {
+    logp: f64,
+    d_mu: f64,
+    d_tau: f64,
+    d_sigma: f64,
+}
+
+impl CenteredStats {
+    /// Adds observation `y` with scale `sd` (West's update of the weighted mean and scatter).
+    fn push(&mut self, y: f64, sd: f64) -> Result<(), String> {
+        if !y.is_finite() {
+            return Err(format!("non-finite observation {y}"));
+        }
+        let old_weight = self.weight;
+        let w = 1.0 / (sd * sd);
+        let weight = old_weight + w;
+        if sd <= 0.0 || w <= 0.0 || !weight.is_finite() {
+            return Err(format!(
+                "observation scale {sd} must be positive with a finite, nonzero precision"
+            ));
+        }
+        if self.count == 0 {
+            self.anchor = y;
+        }
+        let delta = (y - self.anchor) - self.offset;
+        let frac = w / weight;
+        self.offset += delta * frac;
+        // Order-invariant non-negative weighted scatter increment (avoids catastrophic
+        // cancellation when `w >> old_weight` rounds `y - mean` to zero).
+        self.scatter += old_weight * frac * delta * delta;
+        self.weight = weight;
+        self.log_scale += sd.ln();
+        self.count += 1;
+        Ok(())
+    }
+
+    /// `ȳ - mu`, or `0` without observations.
+    fn mean_minus(&self, mu: f64) -> f64 {
+        if self.count == 0 {
+            0.0
+        } else {
+            (self.anchor - mu) + self.offset
+        }
+    }
+
+    #[allow(clippy::cast_precision_loss)]
+    const fn n(&self) -> f64 {
+        self.count as f64
+    }
+
+    /// `∑ ln normal(y_i | mu, sigma s_i)` and its partials in `mu` and `sigma`.
+    fn log_density(&self, mu: f64, sigma: f64) -> GroupMarginal {
+        self.marginal(mu, 0.0, sigma)
+    }
+
+    /// `ln ∫ normal(a | mu, tau) ∏ normal(y_i | a, sigma s_i) da` and its exact partials.
+    ///
+    /// With `W`, `S`, `D` taken at `sigma`, `v = 1 + tau² W` and `d = ȳ - mu`, the value is
+    /// `-n/2 ln 2π - D - ½ ln v - ½ (S + W d² / v)`. An empty group contributes exactly `0`.
+    fn marginal(&self, mu: f64, tau: f64, sigma: f64) -> GroupMarginal {
+        if self.count == 0 {
+            return GroupMarginal::default();
+        }
+        let inv_sig2 = 1.0 / (sigma * sigma);
+        let weight = self.weight * inv_sig2;
+        let scatter = self.scatter * inv_sig2;
+        let spread = tau * tau * weight;
+        // Precision of `ȳ` around `mu`: `1 / (tau² + 1/W)`.
+        let precision = weight / (1.0 + spread);
+        let d = self.mean_minus(mu);
+        let quad = precision * d * d;
+        GroupMarginal {
+            logp: -self.n() * (HALF_LN_2PI + sigma.ln())
+                - self.log_scale
+                - 0.5 * (spread.ln_1p() + scatter + quad),
+            d_mu: precision * d,
+            d_tau: tau * precision * (quad - 1.0),
+            d_sigma: (tau * tau * precision + scatter + quad / (1.0 + spread) - self.n()) / sigma,
+        }
+    }
+
+    /// Mean and sd of the latent `a | y`; the prior `(mu, tau)` itself without observations.
+    fn conditional(&self, mu: f64, tau: f64, sigma: f64) -> (f64, f64) {
+        if self.count == 0 {
+            return (mu, tau);
+        }
+        let inv_sig2 = 1.0 / (sigma * sigma);
+        let weight = self.weight * inv_sig2;
+        let spread = tau * tau * weight;
+        if spread >= 1.0 {
+            // Anchor at the observation mean `ȳ` when data precision dominates prior
+            // precision so `mu + shrink * (ȳ - mu)` cannot cancel `ȳ` against `mu`.
+            let y_bar = self.anchor + self.offset;
+            let mean = y_bar + (mu - y_bar) / (1.0 + spread);
+            let sd = 1.0 / (weight + 1.0 / (tau * tau)).sqrt();
+            (mean, sd)
+        } else {
+            let shrink = spread / (1.0 + spread);
+            (
+                mu + shrink * self.mean_minus(mu),
+                tau / (1.0 + spread).sqrt(),
+            )
+        }
+    }
+}
+
+/// Data-bound eliminated `BlockDiag` Gaussian block.
 #[derive(Debug, Clone)]
 struct BlockSuffStats {
     eliminated_name: String,
-    group_count: usize,
-    /// Per-group observation counts `n_g`.
-    n_g: Vec<usize>,
-    /// Per-group observation sums `∑_{i ∈ g} y_i`.
-    sum_y_g: Vec<f64>,
-    /// Per-group sum of squares `∑_{i ∈ g} y_i^2`.
-    sum_y2_g: Vec<f64>,
-    /// Optional known per-group observation sd `se_g` (for `DirectPlate` with data `se`).
-    known_se_g: Option<Vec<f64>>,
+    /// Per-group statistics. Known scales are folded in; a shared scale is not.
+    groups: Vec<CenteredStats>,
     /// Prior mean binding (scalar var index in reduced layout, or constant).
     prior_mean: ScalarParamRef,
     /// Prior sd binding.
     prior_sd: ScalarParamRef,
-    /// Observation sd binding (used when `known_se_g` is `None`).
+    /// Shared observation sd multiplying the scales in `groups` (`1` if those are known).
     obs_sd: ScalarParamRef,
+}
+
+impl BlockSuffStats {
+    /// Resolves `(mu, tau, sigma)`, or `None` if a scale is not strictly positive.
+    fn hyperparameters(&self, theta: &[f64]) -> Option<(f64, f64, f64)> {
+        let tau = self.prior_sd.eval(theta);
+        let sigma = self.obs_sd.eval(theta);
+        (tau > 0.0 && sigma > 0.0).then(|| (self.prior_mean.eval(theta), tau, sigma))
+    }
+}
+
+/// Observation scale resolved at data load.
+#[derive(Debug, Clone)]
+enum ObsScale {
+    /// One scalar for all observations.
+    Shared(ScalarParamRef),
+    /// Known strictly positive scale `s_i` of each observation.
+    Known(Vec<f64>),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -103,6 +245,14 @@ impl ScalarParamRef {
     fn add_grad(self, grad: f64, g_theta: &mut [f64]) {
         if let Self::StateIdx(i) = self {
             g_theta[i] += grad;
+        }
+    }
+
+    /// Partial with respect to this argument, computed only if it is a state variable.
+    fn partial(self, f: impl FnOnce() -> f64) -> f64 {
+        match self {
+            Self::Const(_) => 0.0,
+            Self::StateIdx(_) => f(),
         }
     }
 }
@@ -339,10 +489,8 @@ struct NonCenterObsFactor {
     group_idx: Vec<usize>,
     /// Per-observation response value (`f64`).
     y: Vec<f64>,
-    /// Optional scalar observation sd (used for `DistFamily::Normal`).
-    obs_sd: Option<ScalarParamRef>,
-    /// Optional per-group known observation sd (used for `DistFamily::Normal` with data `se[g]`).
-    known_se_g: Option<Vec<f64>>,
+    /// Observation sd (present exactly for `DistFamily::Normal`).
+    obs_sd: Option<ObsScale>,
     span: SourceSpan,
 }
 
@@ -401,12 +549,10 @@ struct HmmBlock {
 }
 
 /// Data-bound iid scalar Normal observation block (`observe y[i] ~ normal(mu, sigma)`)
-/// compressed to O(1) sufficient statistics `(n, sum_y, sum_sq_y)`.
+/// compressed to O(1) centered sufficient statistics.
 #[derive(Debug, Clone)]
 struct IidNormalObs {
-    n: usize,
-    sum_y: f64,
-    sum_sq_y: f64,
+    stats: CenteredStats,
     mu: ScalarParamRef,
     sigma: ScalarParamRef,
 }
@@ -466,7 +612,8 @@ impl ReducedPosterior {
     ///
     /// # Errors
     /// Returns an error string if required data bindings are missing, shapes mismatch,
-    /// any bijector/support is unsupported, or any `IndexMap` entry is out of bounds.
+    /// any bijector/support is unsupported, any `IndexMap` entry is out of bounds, or any
+    /// surviving factor (or modifier on one) has no evaluator. No factor is ever skipped.
     #[allow(clippy::too_many_lines)]
     pub fn bind(plan: CompiledPlan, data: &BoundData) -> Result<Self, String> {
         let mut vars = Vec::new();
@@ -481,7 +628,7 @@ impl ReducedPosterior {
             .iter()
             .map(|nc| nc.non_centered_var)
             .collect();
-        let nc_std_prior_ids: Vec<numenomics_model::FactorId> = plan
+        let nc_std_prior_ids: Vec<FactorId> = plan
             .non_centerings
             .iter()
             .map(|nc| nc.std_prior_factor_id)
@@ -565,8 +712,8 @@ impl ReducedPosterior {
         for (b_idx, nc) in plan.non_centerings.iter().enumerate() {
             let group_count = resolve_dim_len(&plan.model, nc.plate_dim, &data.dim_sizes);
             let z_offset = var_c_offset_map[&nc.non_centered_var];
-            let loc = resolve_scalar_expr(&plan, nc.loc, &var_c_offset_map)?;
-            let scale = resolve_scalar_expr(&plan, nc.scale, &var_c_offset_map)?;
+            let loc = resolve_scalar_expr(&plan, nc.loc, &var_c_offset_map, data)?;
+            let scale = resolve_scalar_expr(&plan, nc.scale, &var_c_offset_map, data)?;
             nc_centered_to_idx.insert(nc.centered_var, b_idx);
             nc_blocks.push(NonCenterBlock {
                 centered_name: nc.centered_name.clone(),
@@ -581,119 +728,192 @@ impl ReducedPosterior {
         let mut priors = Vec::new();
         let mut nc_obs = Vec::new();
         let mut iid_normal_obs = Vec::new();
+        let marginal_kernels = certified_marginal_kernels(&plan)?;
+        let mut seen_factor_ids = BTreeSet::new();
+        let mut seen_marginals = BTreeSet::new();
         for f in &plan.post_constrained.factors {
-            if nc_std_prior_ids.contains(&f.id) {
+            if !seen_factor_ids.insert(f.id) {
+                return Err(format!(
+                    "duplicate factor id {:?} in post_constrained.factors",
+                    f.id
+                ));
+            }
+            if let Some(modifier) = &f.modifier {
+                return Err(format!(
+                    "unsupported modifier on surviving factor {:?}: {modifier:?}",
+                    f.id
+                ));
+            }
+            // Certified rewrite factors must still match their expected structural shape.
+            if let Some(&expected_kernel) = marginal_kernels.get(&f.id) {
+                let FactorKind::Potential { expr, .. } = &f.kind else {
+                    return Err(format!(
+                        "certified marginal factor {:?} must be a Potential, got {}",
+                        f.id,
+                        factor_kind_name(&f.kind)
+                    ));
+                };
+                if !f.plates.is_empty() {
+                    return Err(format!(
+                        "certified marginal factor {:?} must have empty plates",
+                        f.id
+                    ));
+                }
+                let matches_kernel = plan.post_constrained.exprs.get(*expr).is_some_and(|node| {
+                    matches!(
+                        &node.kind,
+                        ExprKind::Call { kernel, .. } if kernel.0 == expected_kernel
+                    )
+                });
+                if !matches_kernel {
+                    return Err(format!(
+                        "certified marginal factor {:?} does not match expected kernel `{expected_kernel}`",
+                        f.id
+                    ));
+                }
+                seen_marginals.insert(f.id);
                 continue;
             }
-            if let FactorKind::Dist {
+            if nc_std_prior_ids.contains(&f.id) {
+                let is_std_normal_prior = matches!(
+                    &f.kind,
+                    FactorKind::Dist {
+                        family: DistFamily::Normal,
+                        role: numenomics_model::FactorRole::Latent,
+                        ..
+                    }
+                );
+                if !is_std_normal_prior {
+                    return Err(format!(
+                        "certified non-centered prior {:?} must be an unmodified Normal prior",
+                        f.id
+                    ));
+                }
+                continue;
+            }
+            let FactorKind::Dist {
                 family,
                 value,
                 args,
                 role,
             } = &f.kind
-            {
-                if *role == numenomics_model::FactorRole::Observed {
-                    if let Some(obs_factor) = bind_nc_obs_factor(
-                        &plan,
-                        f,
-                        *family,
-                        *value,
-                        args,
-                        &nc_centered_to_idx,
-                        &var_c_offset_map,
-                        data,
-                    )? {
-                        nc_obs.push(obs_factor);
-                        continue;
+            else {
+                return Err(format!(
+                    "unsupported surviving {} factor {:?}",
+                    factor_kind_name(&f.kind),
+                    f.id
+                ));
+            };
+            if args.len() != family.arity() {
+                return Err(format!(
+                    "`{}` factor {:?} expects {} argument(s), got {}",
+                    family.as_str(),
+                    f.id,
+                    family.arity(),
+                    args.len()
+                ));
+            }
+            if *role == numenomics_model::FactorRole::Observed {
+                if let Some(obs_factor) = bind_nc_obs_factor(
+                    &plan,
+                    f,
+                    *family,
+                    *value,
+                    args,
+                    &nc_centered_to_idx,
+                    &var_c_offset_map,
+                    data,
+                )? {
+                    nc_obs.push(obs_factor);
+                    continue;
+                }
+                if let Some(iid_obs) = bind_iid_normal_obs_factor(
+                    &plan,
+                    f,
+                    *family,
+                    *value,
+                    args,
+                    &var_c_offset_map,
+                    data,
+                )? {
+                    iid_normal_obs.push(iid_obs);
+                    continue;
+                }
+                return Err(format!(
+                    "unsupported surviving Observed Dist factor {:?}",
+                    f.id
+                ));
+            }
+            let vid = match f.plates.as_slice() {
+                [] => extract_var_ref(&plan, *value),
+                [plate] => extract_plate_gather_var(&plan, *value, *plate),
+                _ => None,
+            }
+            .ok_or_else(|| format!("unsupported non-var surviving Dist factor {:?}", f.id))?;
+            let Some(&st_idx) = var_storage_map.get(&vid) else {
+                return Err(format!(
+                    "surviving factor references unknown state var {vid:?}"
+                ));
+            };
+            let st = &storage[st_idx];
+            let kind = match *family {
+                DistFamily::Dirichlet => {
+                    let alpha_len = match st.bijector {
+                        VarBijector::Simplex { dim, .. } => dim,
+                        _ => st.c_len,
+                    };
+                    let alpha = resolve_dirichlet_alpha(&plan, args[0], alpha_len)?;
+                    PriorKind::Dirichlet(alpha)
+                }
+                DistFamily::LkjCorrChol => {
+                    let VarBijector::CholCorr { dim } = st.bijector else {
+                        return Err(format!(
+                            "lkj_corr_chol factor {:?} requires CholCorr variable",
+                            f.id
+                        ));
+                    };
+                    let eta = const_f64(&plan, args[0])?;
+                    if eta <= 0.0 || !eta.is_finite() {
+                        return Err(format!(
+                            "lkj_corr_chol concentration eta must be > 0, got {eta}"
+                        ));
                     }
-                    if let Some(iid_obs) = bind_iid_normal_obs_factor(
-                        &plan,
-                        f,
-                        *family,
-                        *value,
-                        args,
-                        &var_c_offset_map,
-                        data,
-                    )? {
-                        iid_normal_obs.push(iid_obs);
-                        continue;
+                    PriorKind::LkjCorrChol { dim, eta }
+                }
+                family if has_scalar_prior(family) => {
+                    let mut resolved_args = Vec::with_capacity(args.len());
+                    for &aid in args {
+                        resolved_args.push(resolve_scalar_expr(
+                            &plan,
+                            aid,
+                            &var_c_offset_map,
+                            data,
+                        )?);
                     }
+                    PriorKind::Elementwise(resolved_args)
+                }
+                other => {
                     return Err(format!(
-                        "unsupported surviving Observed Dist factor {:?}",
+                        "unsupported surviving prior family `{}` in factor {:?}",
+                        other.as_str(),
                         f.id
                     ));
                 }
-                let vid = extract_var_ref(&plan, *value)
-                    .or_else(|| {
-                        if f.plates.len() == 1 {
-                            extract_plate_gather_var(&plan, *value, f.plates[0])
-                        } else {
-                            None
-                        }
-                    })
-                    .ok_or_else(|| {
-                        format!("unsupported non-var surviving Dist factor {:?}", f.id)
-                    })?;
-                let Some(&st_idx) = var_storage_map.get(&vid) else {
-                    return Err(format!(
-                        "surviving factor references unknown state var {vid:?}"
-                    ));
-                };
-                let st = &storage[st_idx];
-                let kind = match *family {
-                    DistFamily::Dirichlet => {
-                        if args.len() != 1 {
-                            return Err(format!(
-                                "dirichlet factor {:?} expects 1 arg, got {}",
-                                f.id,
-                                args.len()
-                            ));
-                        }
-                        let alpha_len = match st.bijector {
-                            VarBijector::Simplex { dim, .. } => dim,
-                            _ => st.c_len,
-                        };
-                        let alpha = resolve_dirichlet_alpha(&plan, args[0], alpha_len)?;
-                        PriorKind::Dirichlet(alpha)
-                    }
-                    DistFamily::LkjCorrChol => {
-                        if args.len() != 1 {
-                            return Err(format!(
-                                "lkj_corr_chol factor {:?} expects 1 arg, got {}",
-                                f.id,
-                                args.len()
-                            ));
-                        }
-                        let VarBijector::CholCorr { dim } = st.bijector else {
-                            return Err(format!(
-                                "lkj_corr_chol factor {:?} requires CholCorr variable",
-                                f.id
-                            ));
-                        };
-                        let eta = const_f64(&plan, args[0])?;
-                        if eta <= 0.0 || !eta.is_finite() {
-                            return Err(format!(
-                                "lkj_corr_chol concentration eta must be > 0, got {eta}"
-                            ));
-                        }
-                        PriorKind::LkjCorrChol { dim, eta }
-                    }
-                    _ => {
-                        let mut resolved_args = Vec::with_capacity(args.len());
-                        for &aid in args {
-                            resolved_args.push(resolve_scalar_expr(&plan, aid, &var_c_offset_map)?);
-                        }
-                        PriorKind::Elementwise(resolved_args)
-                    }
-                };
-                priors.push(PriorFactor {
-                    c_offset: st.c_offset,
-                    c_len: st.c_len,
-                    family: *family,
-                    kind,
-                    span: f.span,
-                });
-            }
+            };
+            priors.push(PriorFactor {
+                c_offset: st.c_offset,
+                c_len: st.c_len,
+                family: *family,
+                kind,
+                span: f.span,
+            });
+        }
+        if seen_marginals.len() != marginal_kernels.len() {
+            return Err(format!(
+                "missing certified marginal factor(s) in post_constrained.factors (found {}, expected {})",
+                seen_marginals.len(),
+                marginal_kernels.len()
+            ));
         }
 
         // Bind Pass 3 exact HMM marginalized blocks (forward algorithm + FFBS)
@@ -778,97 +998,57 @@ impl ReducedPosterior {
                 .get(&elim.obs_var_name)
                 .ok_or_else(|| format!("missing observed data `{}`", elim.obs_var_name))?;
 
-            let mut n_g = vec![0usize; group_count];
-            let mut sum_y_g = vec![0.0_f64; group_count];
-            let mut sum_sq_y_g = vec![0.0_f64; group_count];
-
-            match &elim.obs_index {
-                ObsIndexSpec::DirectPlate => {
-                    if y.len() != group_count {
-                        return Err(format!(
-                            "observed `{}` len {} != plate dim `{}` len {group_count}",
-                            elim.obs_var_name,
-                            y.len(),
-                            elim.plate_dim_name
-                        ));
-                    }
-                    for g in 0..group_count {
-                        n_g[g] = 1;
-                        sum_y_g[g] = y[g];
-                        sum_sq_y_g[g] = y[g] * y[g];
-                    }
-                }
+            let group_idx = match &elim.obs_index {
+                ObsIndexSpec::DirectPlate => (0..group_count).collect(),
                 ObsIndexSpec::IndexedMap { obs_dim, .. } => {
                     let obs_count = resolve_dim_len(&plan.model, *obs_dim, &data.dim_sizes);
                     let im_name = elim
                         .index_map_name
                         .as_deref()
                         .ok_or_else(|| "missing index map name".to_owned())?;
-                    let idx_map = data
-                        .ints
-                        .get(im_name)
-                        .ok_or_else(|| format!("missing index map data `{im_name}`"))?;
-                    if y.len() != obs_count || idx_map.len() != obs_count {
-                        return Err(format!(
-                            "data length mismatch: y={}, {im_name}={}, expected {obs_count}",
-                            y.len(),
-                            idx_map.len()
-                        ));
-                    }
-                    for (&yi, &raw_g) in y.iter().zip(idx_map) {
-                        #[allow(clippy::cast_possible_wrap)]
-                        if raw_g < 0 || raw_g >= group_count as i64 {
-                            return Err(format!(
-                                "IndexMap `{im_name}` entry {raw_g} out of bounds for `{}` (size {group_count})",
-                                elim.plate_dim_name
-                            ));
-                        }
-                        #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
-                        let g = raw_g as usize;
-                        n_g[g] += 1;
-                        sum_y_g[g] += yi;
-                        sum_sq_y_g[g] += yi * yi;
-                    }
+                    bind_index_map(data, im_name, obs_count, &elim.plate_dim_name, group_count)?
                 }
+            };
+            if y.len() != group_idx.len() {
+                return Err(format!(
+                    "observed `{}` len {} != plate dim `{}` len {}",
+                    elim.obs_var_name,
+                    y.len(),
+                    elim.obs_dim_name,
+                    group_idx.len()
+                ));
             }
 
-            let prior_mean = resolve_scalar_expr(&plan, elim.prior_mean, &var_c_offset_map)?;
-            let prior_sd = resolve_scalar_expr(&plan, elim.prior_sd, &var_c_offset_map)?;
-
-            // obs_sd may be a scalar param/const (`sigma`) OR a known per-group data vector (`se[s]`)
-            let (obs_sd, known_se_g) =
-                if let Some(se_name) = extract_gathered_data_name(&plan, elim.obs_sd) {
-                    let se_vals = data
-                        .reals
-                        .get(&se_name)
-                        .ok_or_else(|| format!("missing data `{se_name}`"))?;
-                    if se_vals.len() != group_count {
-                        return Err(format!(
-                            "data `{se_name}` len {} != {group_count}",
-                            se_vals.len()
-                        ));
-                    }
-                    if se_vals.iter().any(|&v| v <= 0.0 || !v.is_finite()) {
-                        return Err(format!("data `{se_name}` must be strictly positive"));
-                    }
-                    (ScalarParamRef::Const(1.0), Some(se_vals.clone()))
-                } else {
-                    (
-                        resolve_scalar_expr(&plan, elim.obs_sd, &var_c_offset_map)?,
-                        None,
-                    )
+            let scale = bind_obs_scale(
+                &plan,
+                elim.obs_sd,
+                elim.plate_dim,
+                &elim.obs_index,
+                &group_idx,
+                group_count,
+                &var_c_offset_map,
+                data,
+            )?;
+            let mut groups = vec![CenteredStats::default(); group_count];
+            for (i, (&g, &yi)) in group_idx.iter().zip(y).enumerate() {
+                let sd = match &scale {
+                    ObsScale::Shared(_) => 1.0,
+                    ObsScale::Known(sds) => sds[i],
                 };
+                groups[g]
+                    .push(yi, sd)
+                    .map_err(|e| format!("observed `{}` at {i}: {e}", elim.obs_var_name))?;
+            }
 
             blocks.push(BlockSuffStats {
                 eliminated_name: elim.eliminated_name.clone(),
-                group_count,
-                n_g,
-                sum_y_g,
-                sum_y2_g: sum_sq_y_g,
-                known_se_g,
-                prior_mean,
-                prior_sd,
-                obs_sd,
+                groups,
+                prior_mean: resolve_scalar_expr(&plan, elim.prior_mean, &var_c_offset_map, data)?,
+                prior_sd: resolve_scalar_expr(&plan, elim.prior_sd, &var_c_offset_map, data)?,
+                obs_sd: match scale {
+                    ObsScale::Shared(sd) => sd,
+                    ObsScale::Known(_) => ScalarParamRef::Const(1.0),
+                },
             });
         }
 
@@ -911,13 +1091,17 @@ impl ReducedPosterior {
         seed: u64,
     ) -> Result<BTreeMap<String, Vec<usize>>, String> {
         let (theta, _) = self.unconstrain_to_constrained(q)?;
-        let mut rng = SplitMix64::new(seed);
-        let mut out = BTreeMap::new();
-        for hmm in &self.hmm_blocks {
-            let z_path = ffbs_sample(hmm, &theta, &mut rng)?;
-            out.insert(hmm.discrete_name.clone(), z_path);
-        }
-        Ok(out)
+        self.hmm_blocks
+            .iter()
+            .enumerate()
+            .map(|(idx, hmm)| {
+                let mut rng = ReconstructedBlock::HmmPath.stream(seed, idx);
+                Ok((
+                    hmm.discrete_name.clone(),
+                    ffbs_sample(hmm, &theta, &mut rng)?,
+                ))
+            })
+            .collect()
     }
 
     /// Returns the total dimension in constrained parameter space.
@@ -995,36 +1179,15 @@ impl ReducedPosterior {
             .blocks
             .get(block_idx)
             .ok_or_else(|| format!("block {block_idx} out of range"))?;
-        let mu = blk.prior_mean.eval(&theta);
-        let tau = blk.prior_sd.eval(&theta);
-        if tau <= 0.0 || !tau.is_finite() {
-            return Err("tau must be strictly positive".into());
-        }
-        let inv_tau2 = 1.0 / (tau * tau);
-
-        let mut moments = Vec::with_capacity(blk.group_count);
-        if let Some(se_g) = &blk.known_se_g {
-            for g in 0..blk.group_count {
-                let inv_se2 = 1.0 / (se_g[g] * se_g[g]);
-                let prec = inv_tau2 + inv_se2;
-                let lin = mu * inv_tau2 + blk.sum_y_g[g] * inv_se2;
-                moments.push((lin / prec, (1.0 / prec).sqrt()));
-            }
-        } else {
-            let sigma = blk.obs_sd.eval(&theta);
-            if sigma <= 0.0 || !sigma.is_finite() {
-                return Err("sigma must be strictly positive".into());
-            }
-            let inv_sig2 = 1.0 / (sigma * sigma);
-            for g in 0..blk.group_count {
-                #[allow(clippy::cast_precision_loss)]
-                let ng = blk.n_g[g] as f64;
-                let prec = inv_tau2 + ng * inv_sig2;
-                let lin = mu * inv_tau2 + blk.sum_y_g[g] * inv_sig2;
-                moments.push((lin / prec, (1.0 / prec).sqrt()));
-            }
-        }
-        Ok(moments)
+        let (mu, tau, sigma) = blk
+            .hyperparameters(&theta)
+            .filter(|(_, tau, sigma)| tau.is_finite() && sigma.is_finite())
+            .ok_or_else(|| "prior and observation sd must be strictly positive".to_owned())?;
+        Ok(blk
+            .groups
+            .iter()
+            .map(|g| g.conditional(mu, tau, sigma))
+            .collect())
     }
 
     /// Computes exact analytical conditional multivariate Gaussian posterior
@@ -1165,9 +1328,12 @@ impl ReducedPosterior {
                         let c_idx = pr.c_offset + k;
                         let x = theta[c_idx];
                         match scalar_prior_val_grad(pr.family, x, args, &theta, pr.span) {
-                            Ok((lp, dx)) => {
-                                logp += lp;
-                                g_theta[c_idx] += dx;
+                            Ok(prior) => {
+                                logp += prior.logp;
+                                g_theta[c_idx] += prior.d_x;
+                                for (&arg, d_arg) in args.iter().zip(prior.d_args) {
+                                    arg.add_grad(d_arg, &mut g_theta);
+                                }
                             }
                             Err(outcome) => return outcome,
                         }
@@ -1187,8 +1353,8 @@ impl ReducedPosterior {
                     }
                     let rows = pr.c_len / dim;
                     let sum_alpha: f64 = alpha.iter().sum();
-                    let lgamma_sum_alpha = lgamma_simple(sum_alpha);
-                    let lgamma_alphas: Vec<f64> = alpha.iter().map(|&a| lgamma_simple(a)).collect();
+                    let lgamma_sum_alpha = lgamma(sum_alpha);
+                    let lgamma_alphas: Vec<f64> = alpha.iter().map(|&a| lgamma(a)).collect();
                     for row in 0..rows {
                         let row_off = pr.c_offset + row * dim;
                         let x_slice = &theta[row_off..row_off + dim];
@@ -1226,8 +1392,8 @@ impl ReducedPosterior {
                         let row_f = row as f64;
                         #[allow(clippy::cast_precision_loss)]
                         let k_minus_row = (*dim - 1 - row) as f64;
-                        log_norm += 0.5 * row_f * PI.ln() + lgamma_simple(0.5 * k_minus_row + *eta)
-                            - lgamma_simple(half_km1_plus_eta);
+                        log_norm += 0.5 * row_f * LN_PI + lgamma(0.5 * k_minus_row + *eta)
+                            - lgamma(half_km1_plus_eta);
                         let exponent = k_minus_row + 2.0 * *eta - 2.0;
                         logp += exponent * diag.ln();
                         g_theta[diag_idx] += exponent / diag;
@@ -1238,11 +1404,10 @@ impl ReducedPosterior {
         }
 
         // 2. Pass 5 non-centered standard-normal priors: z[g] ~ normal(0, 1)
-        let half_ln_2pi = 0.5 * (2.0 * PI).ln();
         for blk in &self.nc_blocks {
             for g in 0..blk.group_count {
                 let zg = theta[blk.z_offset + g];
-                logp += -half_ln_2pi - 0.5 * zg * zg;
+                logp += -HALF_LN_2PI - 0.5 * zg * zg;
                 g_theta[blk.z_offset + g] -= zg;
             }
         }
@@ -1275,7 +1440,7 @@ impl ReducedPosterior {
                         let zg = theta[blk.z_offset + g];
                         let eta = loc + scale * zg;
                         let lam = eta.exp();
-                        logp += yi * eta - lam - lgamma_simple(yi + 1.0);
+                        logp += yi * eta - lam - lgamma(yi + 1.0);
                         let d_eta = yi - lam;
                         d_loc += d_eta;
                         d_scale += d_eta * zg;
@@ -1283,36 +1448,33 @@ impl ReducedPosterior {
                     }
                 }
                 DistFamily::Normal => {
-                    for (i, (&g, &yi)) in obs.group_idx.iter().zip(&obs.y).enumerate() {
-                        let sd = if let Some(se_g) = &obs.known_se_g {
-                            se_g[g]
-                        } else if let Some(sr) = obs.obs_sd {
-                            let s = sr.eval(&theta);
-                            if s <= 0.0 {
-                                return Outcome::OutsideSupport;
-                            }
-                            s
-                        } else {
-                            return Outcome::Fault {
-                                site: obs.span,
-                                kind: FaultKind::MissingBinding,
-                                message: "missing observation scale for non-centered Normal".into(),
-                            };
+                    let Some(scale_ref) = &obs.obs_sd else {
+                        return Outcome::Fault {
+                            site: obs.span,
+                            kind: FaultKind::MissingBinding,
+                            message: "missing observation scale for non-centered Normal".into(),
                         };
+                    };
+                    for (i, (&g, &yi)) in obs.group_idx.iter().zip(&obs.y).enumerate() {
+                        let sd = match scale_ref {
+                            ObsScale::Known(sds) => sds[i],
+                            ObsScale::Shared(sr) => sr.eval(&theta),
+                        };
+                        if sd <= 0.0 {
+                            return Outcome::OutsideSupport;
+                        }
                         let zg = theta[blk.z_offset + g];
                         let eta = loc + scale * zg;
                         let diff = yi - eta;
                         let inv_sd2 = 1.0 / (sd * sd);
-                        logp += -half_ln_2pi - sd.ln() - 0.5 * diff * diff * inv_sd2;
+                        logp += -HALF_LN_2PI - sd.ln() - 0.5 * diff * diff * inv_sd2;
                         let d_eta = diff * inv_sd2;
                         d_loc += d_eta;
                         d_scale += d_eta * zg;
                         g_theta[blk.z_offset + g] += d_eta * scale;
-                        if obs.known_se_g.is_none() && i < obs.y.len() {
-                            d_sigma += (diff * diff * inv_sd2 - 1.0) / sd;
-                        }
+                        d_sigma += (diff * diff * inv_sd2 - 1.0) / sd;
                     }
-                    if let Some(sr) = obs.obs_sd {
+                    if let ObsScale::Shared(sr) = scale_ref {
                         sr.add_grad(d_sigma, &mut g_theta);
                     }
                 }
@@ -1338,15 +1500,10 @@ impl ReducedPosterior {
             if sigma <= 0.0 {
                 return Outcome::OutsideSupport;
             }
-            #[allow(clippy::cast_precision_loss)]
-            let n_f = obs.n as f64;
-            let inv_sig2 = 1.0 / (sigma * sigma);
-            let quad = obs.sum_sq_y - 2.0 * mu * obs.sum_y + n_f * mu * mu;
-            logp += -n_f * (half_ln_2pi + sigma.ln()) - 0.5 * quad * inv_sig2;
-            let d_mu = (obs.sum_y - n_f * mu) * inv_sig2;
-            let d_sigma = quad * inv_sig2 / sigma - n_f / sigma;
-            obs.mu.add_grad(d_mu, &mut g_theta);
-            obs.sigma.add_grad(d_sigma, &mut g_theta);
+            let lik = obs.stats.log_density(mu, sigma);
+            logp += lik.logp;
+            obs.mu.add_grad(lik.d_mu, &mut g_theta);
+            obs.sigma.add_grad(lik.d_sigma, &mut g_theta);
         }
 
         // 2c. Pass 3 exact HMM forward algorithm marginal likelihood + reverse-mode analytic grad
@@ -1359,85 +1516,21 @@ impl ReducedPosterior {
 
         // 3. Eliminated BlockDiag LogQuad marginal log-density + exact analytic gradient
         for blk in &self.blocks {
-            let mu = blk.prior_mean.eval(&theta);
-            let tau = blk.prior_sd.eval(&theta);
-            if tau <= 0.0 {
+            let Some((mu, tau, sigma)) = blk.hyperparameters(&theta) else {
                 return Outcome::OutsideSupport;
+            };
+            let mut total = GroupMarginal::default();
+            for group in &blk.groups {
+                let marg = group.marginal(mu, tau, sigma);
+                total.logp += marg.logp;
+                total.d_mu += marg.d_mu;
+                total.d_tau += marg.d_tau;
+                total.d_sigma += marg.d_sigma;
             }
-            let tau2 = tau * tau;
-            let inv_tau2 = 1.0 / tau2;
-            let ln_tau = tau.ln();
-
-            let mut d_mu = 0.0;
-            let mut d_tau = 0.0;
-            let mut d_sigma = 0.0;
-
-            if let Some(se_g) = &blk.known_se_g {
-                for g in 0..blk.group_count {
-                    let se = se_g[g];
-                    let var = tau2 + se * se;
-                    let diff = blk.sum_y_g[g] - mu;
-                    logp += -half_ln_2pi - 0.5 * var.ln() - 0.5 * diff * diff / var;
-                    d_mu += diff / var;
-                    d_tau += tau * (diff * diff / (var * var) - 1.0 / var);
-                }
-            } else {
-                let sigma = blk.obs_sd.eval(&theta);
-                if sigma <= 0.0 {
-                    return Outcome::OutsideSupport;
-                }
-                let sig2 = sigma * sigma;
-                let inv_sig2 = 1.0 / sig2;
-                let ln_sigma = sigma.ln();
-
-                // Exact marginalization per school g (from Lean 4 `logQuad_blockDiag_sound`):
-                // P_g = 1/τ^2 + n_g/σ^2
-                // b_g = μ/τ^2 + sum_y_g/σ^2
-                // c_g = -μ^2/(2τ^2) - ln τ - ½ ln(2π) - sum_y2_g/(2σ^2) - n_g(ln σ + ½ ln(2π))
-                // marg_g = ½ b_g^2 / P_g + ½ ln(2π) - ½ ln P_g + c_g
-                for g in 0..blk.group_count {
-                    #[allow(clippy::cast_precision_loss)]
-                    let ng = blk.n_g[g] as f64;
-                    let p_g = inv_tau2 + ng * inv_sig2;
-                    let b_g = mu * inv_tau2 + blk.sum_y_g[g] * inv_sig2;
-                    let m_g = b_g / p_g;
-
-                    let c_g = -0.5 * mu * mu * inv_tau2
-                        - ln_tau
-                        - half_ln_2pi
-                        - 0.5 * blk.sum_y2_g[g] * inv_sig2
-                        - ng * (ln_sigma + half_ln_2pi);
-                    logp += 0.5 * b_g * m_g + half_ln_2pi - 0.5 * p_g.ln() + c_g;
-
-                    // Exact reverse-mode derivatives of marg_g:
-                    // d(marg)/db = m_g
-                    // d(marg)/dP = -0.5 * (m_g^2 + 1/P_g)
-                    let grad_lin = m_g;
-                    let grad_prec = -0.5 * (m_g * m_g + 1.0 / p_g);
-
-                    // wrt mu: db/dmu = 1/τ^2, dc/dmu = -μ/τ^2
-                    d_mu += (grad_lin - mu) * inv_tau2;
-
-                    // wrt tau: d(1/τ^2)/dτ = -2/τ^3
-                    let d_inv_tau2 = -2.0 / (tau2 * tau);
-                    d_tau += grad_prec * d_inv_tau2 + grad_lin * (mu * d_inv_tau2)
-                        - 0.5 * mu * mu * d_inv_tau2
-                        - 1.0 / tau;
-
-                    // wrt sigma: d(1/σ^2)/dσ = -2/σ^3
-                    let d_inv_sig2 = -2.0 / (sig2 * sigma);
-                    d_sigma += grad_prec * (ng * d_inv_sig2)
-                        + grad_lin * (blk.sum_y_g[g] * d_inv_sig2)
-                        - 0.5 * blk.sum_y2_g[g] * d_inv_sig2
-                        - ng / sigma;
-                }
-            }
-
-            blk.prior_mean.add_grad(d_mu, &mut g_theta);
-            blk.prior_sd.add_grad(d_tau, &mut g_theta);
-            if blk.known_se_g.is_none() {
-                blk.obs_sd.add_grad(d_sigma, &mut g_theta);
-            }
+            logp += total.logp;
+            blk.prior_mean.add_grad(total.d_mu, &mut g_theta);
+            blk.prior_sd.add_grad(total.d_tau, &mut g_theta);
+            blk.obs_sd.add_grad(total.d_sigma, &mut g_theta);
         }
 
         // 3b. Eliminated multivariate BlockDiag(k) varying-slopes marginal log-density + grad
@@ -1538,30 +1631,29 @@ impl Posterior for ReducedPosterior {
         }
 
         // 2. Exact conditional Gaussian reconstruction K(q, seed) for every eliminated block
-        let mut rng = SplitMix64::new(seed);
         for (b_idx, blk) in self.blocks.iter().enumerate() {
+            let mut rng = ReconstructedBlock::Gaussian.stream(seed, b_idx);
             let moments = self.conditional_moments(q, b_idx)?;
             let mut samples = Vec::with_capacity(moments.len());
             for (mean, sd) in moments {
-                let z = rng.next_standard_normal();
+                let z = rng.normal_f64();
                 samples.push(mean + sd * z);
             }
             draw.values.insert(blk.eliminated_name.clone(), samples);
         }
 
         // 2a. Exact Cholesky conditional reconstruction for every multivariate BlockDiag(k) block
-        for blk in &self.mv_blocks {
+        for (b_idx, blk) in self.mv_blocks.iter().enumerate() {
+            let mut rng = ReconstructedBlock::GaussianMv.stream(seed, b_idx);
             let samples = reconstruct_mv_block(blk, &theta, &mut rng)?;
             draw.values.insert(blk.eliminated_name.clone(), samples);
         }
 
         // 2b. Exact FFBS discrete state reconstruction for every Pass 3 HMM block
-        let mut ffbs_rng = SplitMix64::new(seed);
-        for hmm in &self.hmm_blocks {
-            let z_path = ffbs_sample(hmm, &theta, &mut ffbs_rng)?;
+        for (name, z_path) in self.reconstruct_discrete(q, seed)? {
             #[allow(clippy::cast_precision_loss)]
             let z_f64: Vec<f64> = z_path.into_iter().map(|s| s as f64).collect();
-            draw.values.insert(hmm.discrete_name.clone(), z_f64);
+            draw.values.insert(name, z_f64);
         }
 
         // 3. Populate `emit` quantities that directly alias a reconstructed variable
@@ -1581,176 +1673,327 @@ impl Posterior for ReducedPosterior {
     }
 }
 
+/// Scalar prior log-density with partials in `x` and in each state-valued argument.
+#[derive(Debug, Clone, Copy)]
+struct ScalarPrior {
+    logp: f64,
+    d_x: f64,
+    d_args: [f64; 3],
+}
+
+/// Families that [`scalar_prior_val_grad`] evaluates.
+const fn has_scalar_prior(family: DistFamily) -> bool {
+    matches!(
+        family,
+        DistFamily::Normal
+            | DistFamily::HalfNormal
+            | DistFamily::Cauchy
+            | DistFamily::HalfCauchy
+            | DistFamily::StudentT
+            | DistFamily::HalfStudentT
+            | DistFamily::Exponential
+            | DistFamily::Gamma
+            | DistFamily::InvGamma
+            | DistFamily::Beta
+            | DistFamily::LogNormal
+            | DistFamily::Uniform
+    )
+}
+
+/// Exact log-density of `x ~ family(args)` and its partials, including the partials in
+/// hyperparameters that are themselves sampled.
+#[allow(clippy::too_many_lines, clippy::many_single_char_names)]
 fn scalar_prior_val_grad(
     family: DistFamily,
     x: f64,
     args: &[ScalarParamRef],
     theta: &[f64],
     site: SourceSpan,
-) -> Result<(f64, f64), Outcome> {
-    match family {
+) -> Result<ScalarPrior, Outcome> {
+    let arg = |i: usize| args[i].eval(theta);
+    let supported = |ok: bool| {
+        if ok {
+            Ok(())
+        } else {
+            Err(Outcome::OutsideSupport)
+        }
+    };
+    let (logp, d_x, d_args) = match family {
         DistFamily::Normal => {
-            let mu = args[0].eval(theta);
-            let s = args[1].eval(theta);
-            if s <= 0.0 {
-                return Err(Outcome::OutsideSupport);
-            }
+            let (mu, s) = (arg(0), arg(1));
+            supported(s > 0.0)?;
             let z = (x - mu) / s;
-            let lp = -0.5 * (2.0 * PI).ln() - s.ln() - 0.5 * z * z;
-            let dx = -(x - mu) / (s * s);
-            Ok((lp, dx))
+            (
+                -HALF_LN_2PI - s.ln() - 0.5 * z * z,
+                -z / s,
+                [z / s, (z * z - 1.0) / s, 0.0],
+            )
         }
         DistFamily::HalfNormal => {
-            let s = args[0].eval(theta);
-            if x <= 0.0 || s <= 0.0 {
-                return Err(Outcome::OutsideSupport);
-            }
+            let s = arg(0);
+            supported(x > 0.0 && s > 0.0)?;
             let z = x / s;
-            let lp = LN_2 - 0.5 * (2.0 * PI).ln() - s.ln() - 0.5 * z * z;
-            let dx = -x / (s * s);
-            Ok((lp, dx))
+            (
+                LN_2 - HALF_LN_2PI - s.ln() - 0.5 * z * z,
+                -z / s,
+                [(z * z - 1.0) / s, 0.0, 0.0],
+            )
+        }
+        DistFamily::LogNormal => {
+            let (mu, s) = (arg(0), arg(1));
+            supported(x > 0.0 && s > 0.0)?;
+            let lx = x.ln();
+            let z = (lx - mu) / s;
+            (
+                -lx - HALF_LN_2PI - s.ln() - 0.5 * z * z,
+                -(1.0 + z / s) / x,
+                [z / s, (z * z - 1.0) / s, 0.0],
+            )
         }
         DistFamily::Cauchy => {
-            let loc = args[0].eval(theta);
-            let scale = args[1].eval(theta);
-            if scale <= 0.0 {
-                return Err(Outcome::OutsideSupport);
-            }
-            let diff = x - loc;
-            let z = diff / scale;
-            let lp = -PI.ln() - scale.ln() - (z * z).ln_1p();
-            let dx = -2.0 * diff / (scale * scale + diff * diff);
-            Ok((lp, dx))
+            let (loc, s) = (arg(0), arg(1));
+            supported(s > 0.0)?;
+            let z = (x - loc) / s;
+            let d_loc = 2.0 * z / (s * (1.0 + z * z));
+            (
+                -LN_PI - s.ln() - (z * z).ln_1p(),
+                -d_loc,
+                [d_loc, (z * z - 1.0) / (s * (1.0 + z * z)), 0.0],
+            )
         }
         DistFamily::HalfCauchy => {
-            let s = args[0].eval(theta);
-            if x <= 0.0 || s <= 0.0 {
-                return Err(Outcome::OutsideSupport);
-            }
+            let s = arg(0);
+            supported(x > 0.0 && s > 0.0)?;
             let z = x / s;
-            let lp = LN_2 - PI.ln() - s.ln() - (z * z).ln_1p();
-            let dx = -(2.0 * x) / (s * s + x * x);
-            Ok((lp, dx))
+            (
+                LN_2 - LN_PI - s.ln() - (z * z).ln_1p(),
+                -2.0 * z / (s * (1.0 + z * z)),
+                [(z * z - 1.0) / (s * (1.0 + z * z)), 0.0, 0.0],
+            )
         }
-        DistFamily::Exponential => {
-            let rate = args[0].eval(theta);
-            if x <= 0.0 || rate <= 0.0 {
-                return Err(Outcome::OutsideSupport);
-            }
-            let lp = rate.ln() - rate * x;
-            let dx = -rate;
-            Ok((lp, dx))
-        }
-        DistFamily::StudentT => {
-            let nu = args[0].eval(theta);
-            let mu = args[1].eval(theta);
-            let s = args[2].eval(theta);
-            if nu <= 0.0 || s <= 0.0 {
-                return Err(Outcome::OutsideSupport);
-            }
+        DistFamily::StudentT | DistFamily::HalfStudentT => {
+            let half = family == DistFamily::HalfStudentT;
+            let nu = arg(0);
+            let (mu, s) = if half {
+                (0.0, arg(1))
+            } else {
+                (arg(1), arg(2))
+            };
+            supported(nu > 0.0 && s > 0.0 && (!half || x > 0.0))?;
             let z = (x - mu) / s;
+            let z2 = z * z;
             let half_p1 = f64::midpoint(nu, 1.0);
-            let lp = lgamma_simple(half_p1)
-                - lgamma_simple(0.5 * nu)
+            let log_kernel = (z2 / nu).ln_1p();
+            let logp = lgamma(half_p1)
+                - lgamma(0.5 * nu)
                 - 0.5 * (nu * PI).ln()
                 - s.ln()
-                - half_p1 * (z * z / nu).ln_1p();
-            let dx = -(nu + 1.0) * (x - mu) / (nu * s * s + (x - mu) * (x - mu));
-            Ok((lp, dx))
+                - half_p1 * log_kernel;
+            let d_mu = (nu + 1.0) * z / (s * (nu + z2));
+            let d_s = nu * (z2 - 1.0) / (s * (nu + z2));
+            let d_dof = args[0].partial(|| {
+                let d_norm = digamma(half_p1) - digamma(0.5 * nu);
+                let d_kernel = (z2 - 1.0) / (nu + z2) - log_kernel;
+                f64::midpoint(d_norm, d_kernel)
+            });
+            if half {
+                (logp + LN_2, -d_mu, [d_dof, d_s, 0.0])
+            } else {
+                (logp, -d_mu, [d_dof, d_mu, d_s])
+            }
         }
-        DistFamily::HalfStudentT
-        | DistFamily::Beta
-        | DistFamily::Gamma
-        | DistFamily::InvGamma
-        | DistFamily::LogNormal
-        | DistFamily::Uniform => scalar_prior_ext_val_grad(family, x, args, theta),
-        other => Err(Outcome::Fault {
-            site,
-            kind: FaultKind::UnsupportedOperation,
-            message: format!(
-                "unsupported surviving scalar prior `{}` in Gate 2 evaluator",
-                other.as_str()
-            ),
-        }),
+        DistFamily::Exponential => {
+            let rate = arg(0);
+            supported(x > 0.0 && rate > 0.0)?;
+            (rate.ln() - rate * x, -rate, [1.0 / rate - x, 0.0, 0.0])
+        }
+        DistFamily::Beta => {
+            let (a, b) = (arg(0), arg(1));
+            supported(x > 0.0 && x < 1.0 && a > 0.0 && b > 0.0)?;
+            let (lx, l1mx) = (x.ln(), (-x).ln_1p());
+            (
+                lgamma(a + b) - lgamma(a) - lgamma(b) + (a - 1.0) * lx + (b - 1.0) * l1mx,
+                (a - 1.0) / x - (b - 1.0) / (1.0 - x),
+                [
+                    args[0].partial(|| lx + digamma(a + b) - digamma(a)),
+                    args[1].partial(|| l1mx + digamma(a + b) - digamma(b)),
+                    0.0,
+                ],
+            )
+        }
+        DistFamily::Gamma => {
+            let (a, b) = (arg(0), arg(1));
+            supported(x > 0.0 && a > 0.0 && b > 0.0)?;
+            let (lx, lb) = (x.ln(), b.ln());
+            (
+                a * lb - lgamma(a) + (a - 1.0) * lx - b * x,
+                (a - 1.0) / x - b,
+                [args[0].partial(|| lb - digamma(a) + lx), a / b - x, 0.0],
+            )
+        }
+        DistFamily::InvGamma => {
+            let (a, b) = (arg(0), arg(1));
+            supported(x > 0.0 && a > 0.0 && b > 0.0)?;
+            let (lx, lb) = (x.ln(), b.ln());
+            (
+                a * lb - lgamma(a) - (a + 1.0) * lx - b / x,
+                -(a + 1.0) / x + b / (x * x),
+                [
+                    args[0].partial(|| lb - digamma(a) - lx),
+                    a / b - 1.0 / x,
+                    0.0,
+                ],
+            )
+        }
+        DistFamily::Uniform => {
+            let (lo, hi) = (arg(0), arg(1));
+            supported(hi > lo && x >= lo && x <= hi)?;
+            let width = hi - lo;
+            (-width.ln(), 0.0, [1.0 / width, -1.0 / width, 0.0])
+        }
+        other => {
+            return Err(Outcome::Fault {
+                site,
+                kind: FaultKind::UnsupportedOperation,
+                message: format!("unsupported surviving scalar prior `{}`", other.as_str()),
+            });
+        }
+    };
+    Ok(ScalarPrior { logp, d_x, d_args })
+}
+
+/// IDs of the placeholder factors that certified eliminations left for their marginals.
+fn certified_marginal_kernels(
+    plan: &CompiledPlan,
+) -> Result<BTreeMap<FactorId, &'static str>, String> {
+    let mut out = BTreeMap::new();
+    let certificates = plan
+        .hmm_marginals
+        .iter()
+        .map(|e| &e.certificate)
+        .chain(plan.eliminations.iter().map(|e| &e.certificate))
+        .chain(plan.mv_eliminations.iter().map(|e| &e.certificate));
+    for cert in certificates {
+        let entry = match &cert.witness {
+            CertWitness::LogQuadBlockDiag(w) => {
+                Some((w.marginal_factor_id, "logquad.block_diag_marginal"))
+            }
+            CertWitness::LogQuadBlockDiagMv(w) => Some((
+                w.marginal_factor,
+                numenomics_cert::RULE_LOGQUAD_BLOCK_DIAG_MV,
+            )),
+            CertWitness::HmmMarginal(w) => {
+                Some((w.marginal_factor, numenomics_cert::RULE_HMM_MARGINAL))
+            }
+            CertWitness::NonCenter(_) => None,
+        };
+        if let Some((fid, kernel)) = entry
+            && out.insert(fid, kernel).is_some()
+        {
+            return Err(format!(
+                "duplicate certified marginal factor id {fid:?} across rewrites"
+            ));
+        }
+    }
+    Ok(out)
+}
+
+const fn factor_kind_name(kind: &FactorKind) -> &'static str {
+    match kind {
+        FactorKind::Dist { .. } => "Dist",
+        FactorKind::LogQuad { .. } => "LogQuad",
+        FactorKind::Table { .. } => "Table",
+        FactorKind::Potential { .. } => "Potential",
     }
 }
 
-fn scalar_prior_ext_val_grad(
-    family: DistFamily,
-    x: f64,
-    args: &[ScalarParamRef],
-    theta: &[f64],
-) -> Result<(f64, f64), Outcome> {
-    match family {
-        DistFamily::HalfStudentT => {
-            let nu = args[0].eval(theta);
-            let sigma = args[1].eval(theta);
-            if x <= 0.0 || nu <= 0.0 || sigma <= 0.0 {
-                return Err(Outcome::OutsideSupport);
-            }
-            let z = x / sigma;
-            let half_p1 = f64::midpoint(nu, 1.0);
-            let lp = LN_2 + lgamma_simple(half_p1)
-                - lgamma_simple(0.5 * nu)
-                - 0.5 * (nu * PI).ln()
-                - sigma.ln()
-                - half_p1 * (z * z / nu).ln_1p();
-            let dx = -(nu + 1.0) * x / (nu * sigma * sigma + x * x);
-            Ok((lp, dx))
+/// Reads an `IndexMap` of length `obs_count` and checks every entry against `group_count`.
+fn bind_index_map(
+    data: &BoundData,
+    name: &str,
+    obs_count: usize,
+    group_dim_name: &str,
+    group_count: usize,
+) -> Result<Vec<usize>, String> {
+    let raw = data
+        .ints
+        .get(name)
+        .ok_or_else(|| format!("missing index map data `{name}`"))?;
+    if raw.len() != obs_count {
+        return Err(format!(
+            "index map `{name}` len {} != {obs_count}",
+            raw.len()
+        ));
+    }
+    raw.iter()
+        .map(|&g| {
+            usize::try_from(g)
+                .ok()
+                .filter(|&g| g < group_count)
+                .ok_or_else(|| {
+                    format!(
+                        "IndexMap `{name}` entry {g} out of bounds for `{group_dim_name}` (size {group_count})"
+                    )
+                })
+        })
+        .collect()
+}
+
+/// Resolves the scale of every observation as [`classify_obs_scale`] certified it: a shared
+/// scalar, `se[i]`, or `se[g[i]]`. Known scales must be strictly positive and finite.
+#[allow(clippy::too_many_arguments)]
+fn bind_obs_scale(
+    plan: &CompiledPlan,
+    obs_sd: ExprId,
+    plate_dim: DimId,
+    obs_index: &ObsIndexSpec,
+    group_idx: &[usize],
+    group_count: usize,
+    var_idx_map: &BTreeMap<VarId, usize>,
+    data: &BoundData,
+) -> Result<ObsScale, String> {
+    let load = |vid: VarId, expected: usize| {
+        let name = &plan
+            .model
+            .var(vid)
+            .ok_or_else(|| format!("missing observation scale var {vid:?}"))?
+            .name;
+        let sds = data
+            .reals
+            .get(name)
+            .ok_or_else(|| format!("missing data `{name}`"))?;
+        if sds.len() != expected {
+            return Err(format!("data `{name}` len {} != {expected}", sds.len()));
         }
-        DistFamily::Beta => {
-            let alpha = args[0].eval(theta);
-            let beta = args[1].eval(theta);
-            if x <= 0.0 || x >= 1.0 || alpha <= 0.0 || beta <= 0.0 {
-                return Err(Outcome::OutsideSupport);
-            }
-            let lp = lgamma_simple(alpha + beta) - lgamma_simple(alpha) - lgamma_simple(beta)
-                + (alpha - 1.0) * x.ln()
-                + (beta - 1.0) * (-x).ln_1p();
-            let dx = (alpha - 1.0) / x - (beta - 1.0) / (1.0 - x);
-            Ok((lp, dx))
+        if let Some(bad) = sds.iter().find(|&&v| v <= 0.0 || !v.is_finite()) {
+            return Err(format!(
+                "data `{name}` must be strictly positive and finite, got {bad}"
+            ));
         }
-        DistFamily::Gamma => {
-            let alpha = args[0].eval(theta);
-            let beta = args[1].eval(theta);
-            if x <= 0.0 || alpha <= 0.0 || beta <= 0.0 {
-                return Err(Outcome::OutsideSupport);
+        Ok(sds)
+    };
+    match classify_obs_scale(&plan.post_constrained, obs_sd, plate_dim, obs_index) {
+        Some(ObsScaleSpec::Scalar) => {
+            let scale = resolve_scalar_expr(plan, obs_sd, var_idx_map, data)?;
+            if let ScalarParamRef::Const(c) = scale
+                && (c <= 0.0 || !c.is_finite())
+            {
+                return Err(format!(
+                    "observation sd must be strictly positive and finite, got {c}"
+                ));
             }
-            let lp = alpha * beta.ln() - lgamma_simple(alpha) + (alpha - 1.0) * x.ln() - beta * x;
-            let dx = (alpha - 1.0) / x - beta;
-            Ok((lp, dx))
+            Ok(ObsScale::Shared(scale))
         }
-        DistFamily::InvGamma => {
-            let alpha = args[0].eval(theta);
-            let beta = args[1].eval(theta);
-            if x <= 0.0 || alpha <= 0.0 || beta <= 0.0 {
-                return Err(Outcome::OutsideSupport);
-            }
-            let lp = alpha * beta.ln() - lgamma_simple(alpha) - (alpha + 1.0) * x.ln() - beta / x;
-            let dx = -(alpha + 1.0) / x + beta / (x * x);
-            Ok((lp, dx))
+        Some(ObsScaleSpec::PerObservation(vid)) => {
+            Ok(ObsScale::Known(load(vid, group_idx.len())?.clone()))
         }
-        DistFamily::LogNormal => {
-            let mu = args[0].eval(theta);
-            let sigma = args[1].eval(theta);
-            if x <= 0.0 || sigma <= 0.0 {
-                return Err(Outcome::OutsideSupport);
-            }
-            let lx = x.ln();
-            let z = (lx - mu) / sigma;
-            let lp = -lx - 0.5 * (2.0 * PI).ln() - sigma.ln() - 0.5 * z * z;
-            let dx = -(1.0 + (lx - mu) / (sigma * sigma)) / x;
-            Ok((lp, dx))
+        Some(ObsScaleSpec::PerGroup(vid)) => {
+            let sds = load(vid, group_count)?;
+            Ok(ObsScale::Known(group_idx.iter().map(|&g| sds[g]).collect()))
         }
-        DistFamily::Uniform => {
-            let lo = args[0].eval(theta);
-            let hi = args[1].eval(theta);
-            if hi <= lo || x < lo || x > hi {
-                return Err(Outcome::OutsideSupport);
-            }
-            Ok((-(hi - lo).ln(), 0.0))
-        }
-        _ => unreachable!(),
+        None => Err(format!(
+            "unsupported indexing in observation scale expression {obs_sd:?}"
+        )),
     }
 }
 
@@ -2152,10 +2395,10 @@ fn bind_iid_normal_obs_factor(
     {
         return Ok(None);
     }
-    let Ok(mu) = resolve_scalar_expr(plan, args[0], var_idx_map) else {
+    let Ok(mu) = resolve_scalar_expr(plan, args[0], var_idx_map, data) else {
         return Ok(None);
     };
-    let Ok(sigma) = resolve_scalar_expr(plan, args[1], var_idx_map) else {
+    let Ok(sigma) = resolve_scalar_expr(plan, args[1], var_idx_map, data) else {
         return Ok(None);
     };
     let (obs_vid, expected_len) = if f.plates.is_empty() {
@@ -2188,22 +2431,13 @@ fn bind_iid_normal_obs_factor(
             y.len()
         ));
     }
-    let mut sum_y = 0.0;
-    let mut sum_sq_y = 0.0;
-    for &yi in y {
-        if !yi.is_finite() {
-            return Err(format!("non-finite entry in observed data `{obs_name}`"));
-        }
-        sum_y += yi;
-        sum_sq_y += yi * yi;
+    let mut stats = CenteredStats::default();
+    for (i, &yi) in y.iter().enumerate() {
+        stats
+            .push(yi, 1.0)
+            .map_err(|e| format!("observed data `{obs_name}` at {i}: {e}"))?;
     }
-    Ok(Some(IidNormalObs {
-        n: y.len(),
-        sum_y,
-        sum_sq_y,
-        mu,
-        sigma,
-    }))
+    Ok(Some(IidNormalObs { stats, mu, sigma }))
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
@@ -2268,7 +2502,7 @@ fn bind_nc_obs_factor(
     };
     let group_count = resolve_dim_len(&plan.model, *target_dim, &data.dim_sizes);
 
-    let group_idx: Vec<usize> = if obs_plate == *target_dim
+    let (group_idx, obs_index): (Vec<usize>, _) = if obs_plate == *target_dim
         && matches!(
             plan.post_constrained.exprs.get(*index).map(|n| &n.kind),
             Some(ExprKind::Atom {
@@ -2276,38 +2510,23 @@ fn bind_nc_obs_factor(
                 ..
             }) if *p == obs_plate
         ) {
-        (0..obs_count).collect()
+        ((0..obs_count).collect(), ObsIndexSpec::DirectPlate)
     } else if let Some(im_vid) = extract_plate_gather_var(plan, *index, obs_plate) {
-        let im_name = plan
+        let im_name = &plan
             .post_constrained
             .data_vars
             .iter()
             .find(|v| v.id == im_vid)
             .ok_or_else(|| format!("missing index map var {im_vid:?}"))?
-            .name
-            .clone();
-        let raw_idx = data
-            .ints
-            .get(&im_name)
-            .ok_or_else(|| format!("missing index map data `{im_name}`"))?;
-        if raw_idx.len() != obs_count {
-            return Err(format!(
-                "index map `{im_name}` len {} != {obs_count}",
-                raw_idx.len()
-            ));
-        }
-        let mut out = Vec::with_capacity(obs_count);
-        for &g_raw in raw_idx {
-            #[allow(clippy::cast_possible_wrap)]
-            if g_raw < 0 || g_raw >= group_count as i64 {
-                return Err(format!(
-                    "IndexMap `{im_name}` entry {g_raw} out of bounds for size {group_count}"
-                ));
-            }
-            #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
-            out.push(g_raw as usize);
-        }
-        out
+            .name;
+        let dim_name = plan.model.dim(*target_dim).map_or("?", |d| d.name.as_str());
+        (
+            bind_index_map(data, im_name, obs_count, dim_name, group_count)?,
+            ObsIndexSpec::IndexedMap {
+                obs_dim: obs_plate,
+                index_map_var: im_vid,
+            },
+        )
     } else {
         return Ok(None);
     };
@@ -2326,25 +2545,41 @@ fn bind_nc_obs_factor(
             y.len()
         ));
     }
-
-    let (obs_sd, known_se_g) = if family == DistFamily::Normal {
-        if let Some(se_name) = extract_gathered_data_name(plan, args[1]) {
-            let se_vals = data
-                .reals
-                .get(&se_name)
-                .ok_or_else(|| format!("missing data `{se_name}`"))?;
-            if se_vals.len() != group_count {
+    if let Some(bad) = y.iter().find(|v| !v.is_finite()) {
+        return Err(format!("non-finite entry {bad} in `{obs_var_name}`"));
+    }
+    match family {
+        DistFamily::BernoulliLogit => {
+            #[allow(clippy::float_cmp)]
+            if let Some(&bad) = y.iter().find(|&&v| v != 0.0 && v != 1.0) {
                 return Err(format!(
-                    "data `{se_name}` len {} != {group_count}",
-                    se_vals.len()
+                    "bernoulli_logit observation `{obs_var_name}` must be 0 or 1, got {bad}"
                 ));
             }
-            (None, Some(se_vals.clone()))
-        } else {
-            (Some(resolve_scalar_expr(plan, args[1], var_idx_map)?), None)
         }
+        DistFamily::PoissonLog => {
+            if let Some(&bad) = y.iter().find(|&&v| v < 0.0 || v.fract() != 0.0) {
+                return Err(format!(
+                    "poisson_log observation `{obs_var_name}` must be a non-negative integer, got {bad}"
+                ));
+            }
+        }
+        _ => {}
+    }
+
+    let obs_sd = if family == DistFamily::Normal {
+        Some(bind_obs_scale(
+            plan,
+            args[1],
+            *target_dim,
+            &obs_index,
+            &group_idx,
+            group_count,
+            var_idx_map,
+            data,
+        )?)
     } else {
-        (None, None)
+        None
     };
 
     Ok(Some(NonCenterObsFactor {
@@ -2353,16 +2588,11 @@ fn bind_nc_obs_factor(
         group_idx,
         y,
         obs_sd,
-        known_se_g,
         span: f.span,
     }))
 }
 
-fn extract_plate_gather_var(
-    plan: &CompiledPlan,
-    expr: ExprId,
-    dim: numenomics_model::DimId,
-) -> Option<VarId> {
+fn extract_plate_gather_var(plan: &CompiledPlan, expr: ExprId, dim: DimId) -> Option<VarId> {
     let ExprKind::Gather {
         source,
         dim: gdim,
@@ -2390,34 +2620,6 @@ fn extract_plate_gather_var(
         return None;
     };
     (p == dim).then_some(vid)
-}
-
-#[allow(clippy::excessive_precision)]
-fn lgamma_simple(z: f64) -> f64 {
-    const C: [f64; 9] = [
-        0.999_999_999_999_809_93,
-        676.520_368_121_885_1,
-        -1_259.139_216_722_402_8,
-        771.323_428_777_653_13,
-        -176.615_029_162_140_59,
-        12.507_343_278_686_905,
-        -0.138_571_095_265_720_12,
-        9.984_369_578_019_571_6e-6,
-        1.505_632_735_149_311_6e-7,
-    ];
-    if z < 0.5 {
-        let sin_val = (PI * z).sin();
-        return PI.ln() - sin_val.abs().ln() - lgamma_simple(1.0 - z);
-    }
-    let zm1 = z - 1.0;
-    let mut x = C[0];
-    for (i, &ci) in C.iter().enumerate().skip(1) {
-        #[allow(clippy::cast_precision_loss)]
-        let denom = zm1 + (i as f64);
-        x += ci / denom;
-    }
-    let t = zm1 + 7.5;
-    0.5 * (2.0 * PI).ln() + (zm1 + 0.5) * t.ln() - t + x.ln()
 }
 
 fn const_f64(plan: &CompiledPlan, expr: ExprId) -> Result<f64, String> {
@@ -2449,10 +2651,13 @@ fn extract_var_ref(plan: &CompiledPlan, expr: ExprId) -> Option<VarId> {
     }
 }
 
+/// Resolves a scalar constant, scalar data value, or scalar state variable. A reference to a
+/// vector is an error: reading its first entry would silently drop the others.
 fn resolve_scalar_expr(
     plan: &CompiledPlan,
     expr: ExprId,
     var_idx_map: &BTreeMap<VarId, usize>,
+    data: &BoundData,
 ) -> Result<ScalarParamRef, String> {
     match plan.post_constrained.exprs.get(expr).map(|n| &n.kind) {
         Some(ExprKind::Atom {
@@ -2471,47 +2676,43 @@ fn resolve_scalar_expr(
         Some(ExprKind::Atom {
             atom: Atom::Ref(vid),
             ..
-        }) => var_idx_map
-            .get(vid)
-            .copied()
-            .map(ScalarParamRef::StateIdx)
-            .ok_or_else(|| format!("unresolved scalar variable {vid:?}")),
+        }) => {
+            let d = &plan.post_constrained;
+            let var = d
+                .state_vars
+                .iter()
+                .chain(&d.data_vars)
+                .find(|v| v.id == *vid)
+                .ok_or_else(|| format!("unresolved scalar variable {vid:?}"))?;
+            if !var.ty.dims.is_empty() {
+                return Err(format!(
+                    "expected a scalar argument, got the array `{}`",
+                    var.name
+                ));
+            }
+            if let Some(&offset) = var_idx_map.get(vid) {
+                return Ok(ScalarParamRef::StateIdx(offset));
+            }
+            #[allow(clippy::cast_precision_loss)]
+            let value = match (data.reals.get(&var.name), data.ints.get(&var.name)) {
+                (Some(v), _) if v.len() == 1 => v[0],
+                (None, Some(v)) if v.len() == 1 => v[0] as f64,
+                _ => return Err(format!("missing scalar data `{}`", var.name)),
+            };
+            if !value.is_finite() {
+                return Err(format!("scalar data `{}` is not finite", var.name));
+            }
+            Ok(ScalarParamRef::Const(value))
+        }
         _ => Err(format!(
             "unsupported scalar expression {expr:?} in Gate 2 evaluator"
         )),
     }
 }
 
-fn extract_gathered_data_name(plan: &CompiledPlan, expr: ExprId) -> Option<String> {
-    let ExprKind::Gather { source, .. } = plan.pre_density.exprs.get(expr)?.kind else {
-        return None;
-    };
-    let ExprKind::Atom {
-        atom: Atom::Ref(vid),
-        ..
-    } = plan.pre_density.exprs.get(source)?.kind
-    else {
-        return None;
-    };
-    plan.pre_density
-        .data_vars
-        .iter()
-        .find(|v| v.id == vid)
-        .map(|v| v.name.clone())
-}
-
 // ============================================================================
 // Pass 3 Exact HMM Forward Algorithm, Reverse-Mode AD, and FFBS Sampling
 // ============================================================================
-
-fn logsumexp_slice(vals: &[f64]) -> f64 {
-    let max_val = vals.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    if !max_val.is_finite() {
-        return max_val;
-    }
-    let sum_exp: f64 = vals.iter().map(|&v| (v - max_val).exp()).sum();
-    max_val + sum_exp.ln()
-}
 
 fn validate_hmm_params(hmm: &HmmBlock, theta: &[f64]) -> Option<(Vec<f64>, Vec<f64>)> {
     let states = hmm.state_count;
@@ -2555,7 +2756,6 @@ fn hmm_forward_val_grad(
         return Err(Outcome::OutsideSupport);
     };
 
-    let half_ln_2pi = 0.5 * (2.0 * PI).ln();
     let mut emit_lp = vec![0.0_f64; time_len * states];
     let mut alpha_buf = vec![f64::NEG_INFINITY; time_len * states];
     let mut scratch = vec![0.0_f64; states];
@@ -2565,7 +2765,7 @@ fn hmm_forward_val_grad(
         let mu = theta[hmm.mu_offset + state_idx];
         let sd = hmm.sigma.eval(theta, state_idx);
         let diff = hmm.y[0] - mu;
-        let lp = -half_ln_2pi - sd.ln() - 0.5 * diff * diff / (sd * sd);
+        let lp = -HALF_LN_2PI - sd.ln() - 0.5 * diff * diff / (sd * sd);
         emit_lp[state_idx] = lp;
         alpha_buf[state_idx] = log_pi[state_idx] + lp;
     }
@@ -2580,18 +2780,18 @@ fn hmm_forward_val_grad(
                 scratch[prev_s] =
                     alpha_buf[prev_off + prev_s] + log_trans[prev_s * states + next_s];
             }
-            let lse = logsumexp_slice(&scratch);
+            let lse = log_sum_exp(&scratch);
             let mu = theta[hmm.mu_offset + next_s];
             let sd = hmm.sigma.eval(theta, next_s);
             let diff = obs_val - mu;
-            let lp = -half_ln_2pi - sd.ln() - 0.5 * diff * diff / (sd * sd);
+            let lp = -HALF_LN_2PI - sd.ln() - 0.5 * diff * diff / (sd * sd);
             emit_lp[curr_off + next_s] = lp;
             alpha_buf[curr_off + next_s] = lse + lp;
         }
     }
 
     let last_off = (time_len - 1) * states;
-    let log_z = logsumexp_slice(&alpha_buf[last_off..last_off + states]);
+    let log_z = log_sum_exp(&alpha_buf[last_off..last_off + states]);
 
     // Reverse-mode backpropagation through forward DP recursion
     let mut grad_alpha = vec![0.0_f64; time_len * states];
@@ -2645,11 +2845,11 @@ fn hmm_forward_val_grad(
     Ok(log_z)
 }
 
-fn sample_categorical_log_probs(log_probs: &[f64], rng: &mut SplitMix64) -> usize {
+fn sample_categorical_log_probs(log_probs: &[f64], rng: &mut Substream) -> usize {
     let max_lp = log_probs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
     let weights: Vec<f64> = log_probs.iter().map(|&lp| (lp - max_lp).exp()).collect();
     let total: f64 = weights.iter().sum();
-    let target = rng.next_open01() * total;
+    let target = rng.uniform_f64() * total;
     let mut cdf = 0.0;
     for (idx, &wt) in weights.iter().enumerate() {
         cdf += wt;
@@ -2660,7 +2860,7 @@ fn sample_categorical_log_probs(log_probs: &[f64], rng: &mut SplitMix64) -> usiz
     weights.len().saturating_sub(1)
 }
 
-fn ffbs_sample(hmm: &HmmBlock, theta: &[f64], rng: &mut SplitMix64) -> Result<Vec<usize>, String> {
+fn ffbs_sample(hmm: &HmmBlock, theta: &[f64], rng: &mut Substream) -> Result<Vec<usize>, String> {
     let time_len = hmm.time_len;
     let states = hmm.state_count;
     if time_len == 0 {
@@ -2669,7 +2869,6 @@ fn ffbs_sample(hmm: &HmmBlock, theta: &[f64], rng: &mut SplitMix64) -> Result<Ve
     let (log_pi, log_trans) = validate_hmm_params(hmm, theta)
         .ok_or_else(|| "HMM parameters lie outside support during FFBS".to_owned())?;
 
-    let half_ln_2pi = 0.5 * (2.0 * PI).ln();
     let mut alpha_buf = vec![f64::NEG_INFINITY; time_len * states];
     let mut scratch = vec![0.0_f64; states];
 
@@ -2678,7 +2877,7 @@ fn ffbs_sample(hmm: &HmmBlock, theta: &[f64], rng: &mut SplitMix64) -> Result<Ve
         let sd = hmm.sigma.eval(theta, state_idx);
         let diff = hmm.y[0] - mu;
         alpha_buf[state_idx] =
-            log_pi[state_idx] - half_ln_2pi - sd.ln() - 0.5 * diff * diff / (sd * sd);
+            log_pi[state_idx] - HALF_LN_2PI - sd.ln() - 0.5 * diff * diff / (sd * sd);
     }
 
     for step in 1..time_len {
@@ -2690,12 +2889,12 @@ fn ffbs_sample(hmm: &HmmBlock, theta: &[f64], rng: &mut SplitMix64) -> Result<Ve
                 scratch[prev_s] =
                     alpha_buf[prev_off + prev_s] + log_trans[prev_s * states + next_s];
             }
-            let lse = logsumexp_slice(&scratch);
+            let lse = log_sum_exp(&scratch);
             let mu = theta[hmm.mu_offset + next_s];
             let sd = hmm.sigma.eval(theta, next_s);
             let diff = obs_val - mu;
             alpha_buf[curr_off + next_s] =
-                lse - half_ln_2pi - sd.ln() - 0.5 * diff * diff / (sd * sd);
+                lse - HALF_LN_2PI - sd.ln() - 0.5 * diff * diff / (sd * sd);
         }
     }
 
@@ -2716,46 +2915,38 @@ fn ffbs_sample(hmm: &HmmBlock, theta: &[f64], rng: &mut SplitMix64) -> Result<Ve
     Ok(path)
 }
 
-/// Deterministic, zero-dependency PRNG + Box-Muller for exact conditional reconstruction.
-struct SplitMix64 {
-    state: u64,
-    spare: Option<f64>,
+/// Kinds of eliminated blocks that [`Posterior::reconstruct`] samples back.
+///
+/// Within a single draw (`seed: u64`), every block draws from a strictly disjoint Philox
+/// counter tuple `(seed, PhaseDomain::Reconstruction, chain_id = kind as u32, step_idx = block_idx as u64)`,
+/// valid for up to `2^32` 4-word Philox blocks (~`8.5e9` scalar uniforms) per reconstructed block.
+#[derive(Debug, Clone, Copy)]
+#[repr(u32)]
+enum ReconstructedBlock {
+    Gaussian = 1,
+    GaussianMv = 2,
+    HmmPath = 3,
 }
 
-impl SplitMix64 {
-    const fn new(seed: u64) -> Self {
-        Self {
-            state: seed,
-            spare: None,
-        }
+impl ReconstructedBlock {
+    fn stream(self, seed: u64, block_idx: usize) -> Substream {
+        Substream::new(
+            seed,
+            PhaseDomain::Reconstruction,
+            self as u32,
+            block_idx as u64,
+        )
     }
+}
 
-    const fn next_u64(&mut self) -> u64 {
-        self.state = self.state.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^ (z >> 31)
-    }
-
-    fn next_open01(&mut self) -> f64 {
-        // Uniform in (0, 1) using top 53 bits, strictly avoiding 0.0 for log(u)
-        #[allow(clippy::cast_precision_loss)]
-        let u = ((self.next_u64() >> 11) as f64 + 0.5) * (1.0 / ((1u64 << 53) as f64));
-        u
-    }
-
-    fn next_standard_normal(&mut self) -> f64 {
-        if let Some(s) = self.spare.take() {
-            return s;
-        }
-        let u1 = self.next_open01();
-        let u2 = self.next_open01();
-        let r = (-2.0 * u1.ln()).sqrt();
-        let theta = 2.0 * PI * u2;
-        self.spare = Some(r * theta.sin());
-        r * theta.cos()
-    }
+/// Seed for [`Posterior::reconstruct`] at retained draw `draw` of chain `chain`.
+///
+/// Each `(root_seed, chain, draw)` draws a 64-bit collision-resistant seed from its own
+/// disjoint Philox substream (`Posterior::reconstruct` accepts a `u64` seed). An arithmetic
+/// progression of seeds would instead hand shifted copies of one stream to successive draws.
+#[must_use]
+pub fn reconstruction_seed(root_seed: u64, chain: u32, draw: u64) -> u64 {
+    Substream::new(root_seed, PhaseDomain::Reconstruction, chain, draw).next_u64()
 }
 
 // ============================================================================
@@ -3071,7 +3262,6 @@ fn mv_block_val_grad(
     let inv_sig2 = 1.0 / sig2;
     let inv_sig3 = inv_sig2 / sigma;
     let ln_sigma = sigma.ln();
-    let half_ln_2pi = 0.5 * (2.0 * PI).ln();
 
     let mut logp = 0.0_f64;
     let mut g_mu = vec![0.0_f64; dim];
@@ -3124,7 +3314,7 @@ fn mv_block_val_grad(
             - 0.5 * mu_p0_mu
             - log_det_l0
             - 0.5 * inv_sig2 * blk.sum_sq_y[grp]
-            - ng_f * (ln_sigma + half_ln_2pi);
+            - ng_f * (ln_sigma + HALF_LN_2PI);
 
         for ((dst, &m_val), &mu_val) in diff.iter_mut().zip(&mg).zip(mu) {
             *dst = m_val - mu_val;
@@ -3192,7 +3382,7 @@ fn mv_block_val_grad(
 fn reconstruct_mv_block(
     blk: &BlockDiagMvStats,
     theta: &[f64],
-    rng: &mut SplitMix64,
+    rng: &mut Substream,
 ) -> Result<Vec<f64>, String> {
     let dim = blk.feature_dim;
     let mat_len = dim * dim;
@@ -3236,7 +3426,7 @@ fn reconstruct_mv_block(
         let tmp = solve_lower(dim, &rg, &bg);
         let mean = solve_upper_from_lower_t(dim, &rg, &tmp);
         for z_val in &mut z_draw {
-            *z_val = rng.next_standard_normal();
+            *z_val = rng.normal_f64();
         }
         let delta = solve_upper_from_lower_t(dim, &rg, &z_draw);
         for (&m_val, &d_val) in mean.iter().zip(&delta) {

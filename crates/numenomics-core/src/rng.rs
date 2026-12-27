@@ -36,6 +36,9 @@ pub enum PhaseDomain {
     StanModelConstruction = 5,
     /// `BridgeStan` per-draw `generated quantities` `bs_rng*` seed.
     StanGeneratedQuantities = 6,
+    /// Conditional reconstruction of analytically eliminated variables, per retained draw
+    /// (strictly separate from the `Production` stream that proposed the draw).
+    Reconstruction = 7,
 }
 
 impl PhaseDomain {
