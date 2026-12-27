@@ -17,6 +17,7 @@ const SQRT3_DD: (f64, f64) = (1.732_050_807_568_877_2, 1.003_508_422_180_690_3e-
 const INV_SQRT3_DD: (f64, f64) = (0.577_350_269_189_625_7, 3.345_028_073_935_634_5e-17);
 const INV_PI_DD: (f64, f64) = (std::f64::consts::FRAC_1_PI, -1.967_867_667_518_248_6e-17);
 const TWO_OVER_PI_DD: (f64, f64) = (std::f64::consts::FRAC_2_PI, -3.935_735_335_036_497e-17);
+const TWO_SQRT3_OVER_PI_DD: (f64, f64) = (1.102_657_790_843_584_2, -7.447_865_976_517_442e-17);
 
 #[inline]
 fn dd_two_sum(a: f64, b: f64) -> (f64, f64) {
@@ -83,6 +84,19 @@ fn tail_student_t3(x: f64) -> f64 {
     if ax.is_infinite() {
         return 0.0;
     }
+    if ax >= 1e50 {
+        // For |x| >= 1e50, s^2 = 3 / x^2 <= 3e-100 so the series reduces to (2*sqrt(3)/pi) / |x|^3
+        // to >100 decimal digits. Scale |x| by an exact power of 2 (2^-300) so `1 / x_s^3` stays
+        // normal in double-double arithmetic, then apply a single exact exponent shift (2^-900)
+        // to avoid subnormal double-rounding across [1e100, 1e108].
+        const SCALE_UP: f64 = f64::from_bits(0x2d30_0000_0000_0000); // 2^-300
+        const SCALE_DOWN: f64 = f64::from_bits(0x07b0_0000_0000_0000); // 2^-900
+        let inv = dd_div((1.0, 0.0), (ax * SCALE_UP, 0.0));
+        let inv2 = dd_mul(inv, inv);
+        let inv3 = dd_mul(inv, inv2);
+        let res = dd_mul(TWO_SQRT3_OVER_PI_DD, inv3);
+        return (res.0 * SCALE_DOWN).max(0.0);
+    }
     let t = dd_mul((ax, 0.0), INV_SQRT3_DD);
     if t.0 <= 0.5 {
         // 0.5 - (2 / pi) * t * sum_{k=0}^{29} (-1)^k * (k + 1) / (2k + 1) * t^{2k}
@@ -142,12 +156,40 @@ fn tail_student_t1(x: f64) -> f64 {
     }
 }
 
+// Hill (1970) / A&S 26.7.5 3-term asymptotic expansion of the smaller Student-t(nu) tail
+// for `nu >= 1e8`: avoids `lgamma(a + 0.5) - lgamma(a)` cancellation and `beta_inc` overflow
+// across the entire large-df regime `[1e8, +inf]`.
+#[inline]
+fn tail_student_t_large(x: f64, inv_nu: f64) -> f64 {
+    const INV_SQRT_2PI: f64 =
+        0.5 * std::f64::consts::FRAC_2_SQRT_PI * std::f64::consts::FRAC_1_SQRT_2;
+    if x.is_nan() {
+        return f64::NAN;
+    }
+    let ax = x.abs();
+    if ax == 0.0 {
+        return 0.5;
+    }
+    if ax >= 40.0 {
+        return 0.0;
+    }
+    let ncdf = normal_cdf(-ax);
+    let x2 = ax * ax;
+    let phi = (-0.5 * x2).exp() * INV_SQRT_2PI;
+    let g1 = 0.25 * ax * (x2 + 1.0);
+    let g2 = ax * (((3.0 * x2 - 7.0) * x2 - 5.0) * x2 - 3.0) / 96.0;
+    let g3 = ax * (((((x2 - 11.0) * x2 + 14.0) * x2 + 6.0) * x2 - 3.0) * x2 - 15.0) / 384.0;
+    let out = ncdf + phi * (inv_nu * (g1 + inv_nu * (g2 + inv_nu * g3)));
+    out.clamp(0.0, 0.5)
+}
+
 /// Pre-hoisted evaluator for `numerics::tail(x, df)` across many grid knots sharing the same `df`.
 #[derive(Clone, Copy, Debug)]
 pub(super) enum TailEvaluator {
     Normal,
     StudentT1,
     StudentT3,
+    StudentTLarge { inv_nu: f64 },
     StudentTGeneral { a: f64, nu: f64, inv_nu: f64 },
 }
 
@@ -163,11 +205,8 @@ impl TailEvaluator {
         if nu.to_bits() == 1.0_f64.to_bits() {
             return Self::StudentT1;
         }
-        // For `nu >= 1e24`, Student-t(nu) agrees with Standard Normal to < 1e-18 relative error
-        // for all |x| < 40, and both underflow to 0.0 for all |x| >= 40. Routing directly to
-        // `Normal` avoids `lgamma` / `beta_fraction` overflow at huge `nu` (e.g. `1e300`, `1e307`).
-        if nu >= 1e24 {
-            return Self::Normal;
+        if nu >= 1e8 {
+            return Self::StudentTLarge { inv_nu: 1.0 / nu };
         }
         Self::StudentTGeneral {
             a: 0.5 * nu,
@@ -182,6 +221,7 @@ impl TailEvaluator {
             Self::Normal => normal_cdf(-x.abs()),
             Self::StudentT1 => tail_student_t1(x),
             Self::StudentT3 => tail_student_t3(x),
+            Self::StudentTLarge { inv_nu } => tail_student_t_large(x, inv_nu),
             Self::StudentTGeneral { a, nu, inv_nu } => {
                 if x.is_nan() {
                     return f64::NAN;
@@ -223,16 +263,10 @@ impl TailEvaluator {
                 if z > 1e-18 {
                     return 0.5 * beta_inc(a, 0.5, z, one_minus_z);
                 }
-                // For z <= 1e-18, `2F1(a, 1/2; a + 1; z) = 1 + O(z)` to better than 1e-18 relative
-                // error for all a > 0. Use Stirling's ratio `-0.5 ln(a) - 1/(8a)` for `a >= 1e8`
-                // so huge `nu` (e.g. `1e307`) never overflows `lgamma` into `inf - inf = NaN`.
+                // For z <= 1e-18 (with nu < 1e8, so a < 5e7 never overflows lgamma),
+                // `2F1(a, 1/2; a + 1; z) = 1 + O(z)` to better than 1e-18 relative error.
                 let ln_z = nu.ln() - 2.0 * ax.ln();
-                let ln_gamma_ratio = if a >= 1e8 {
-                    -0.5 * a.ln() - 0.125 / a
-                } else {
-                    lgamma(a + 0.5) - lgamma(a + 1.0)
-                };
-                let ln_val = a * ln_z + ln_gamma_ratio - lgamma(0.5);
+                let ln_val = a * ln_z + lgamma(a + 0.5) - lgamma(a + 1.0) - lgamma(0.5);
                 let out = 0.5 * ln_val.exp();
                 if out > 0.5 { 0.5 } else { out }
             }
@@ -358,8 +392,8 @@ pub(super) fn tail_beta_reference(x: f64, nu: f64) -> f64 {
     if nu > 0.0 && nu.is_subnormal() {
         return 0.5;
     }
-    if nu >= 1e24 {
-        return normal_cdf(-ax);
+    if nu >= 1e8 {
+        return tail_student_t_large(x, 1.0 / nu);
     }
     let (z, one_minus_z) = if ax <= 1.0 {
         let x2 = ax * ax;
@@ -718,16 +752,25 @@ mod fast_runtime_tests {
             assert_eq!(eval.eval(f64::INFINITY), 0.0);
             assert!(eval.eval(f64::NAN).is_nan());
         }
-        // Huge `nu` (1e300, 1e307) must not overflow `lgamma` or `beta_fraction` into NaN/0.5.
-        assert_eq!(TailEvaluator::new(Some(1e307)).eval(1e200), 0.0);
-        assert_eq!(TailEvaluator::new(Some(1e307)).eval(1e155), 0.0);
-        assert_eq!(TailEvaluator::new(Some(1e300)).eval(1e155), 0.0);
+        // Huge `nu` (1e8..1e307) must use the Hill asymptotic expansion cleanly without
+        // `lgamma` cancellation (e.g. `nu = 1e23, x = 1.0`) or `beta_inc` overflow (`x = 1e155`).
+        for &huge_nu in &[1e10, 1e14, 1e23, 1e300, 1e307] {
+            let eval = TailEvaluator::new(Some(huge_nu));
+            assert_eq!(eval.eval(1e200), 0.0);
+            assert_eq!(eval.eval(1e155), 0.0);
+            let at_one = eval.eval(1.0);
+            assert!(
+                (at_one - normal_cdf(-1.0)).abs() < 1e-9,
+                "t({huge_nu:e}) at x=1.0 diverged from normal tail: got {at_one:.17e}"
+            );
+        }
         assert!(
-            (TailEvaluator::new(Some(1e307)).eval(1.0) - normal_cdf(-1.0)).abs() < 1e-15,
-            "t(1e307) at x=1.0 must match normal tail"
+            (TailEvaluator::new(Some(1e23)).eval(1.0) - normal_cdf(-1.0)).abs() < 1e-15,
+            "t(1e23) at x=1.0 must match normal tail to machine precision"
         );
-        // Subnormal t(3) far tail must round cleanly to 0.0 without double-rounding underflow.
+        // Subnormal t(3) far tail must round cleanly to <= 0.5 ULP across [1e100, 1e108].
         assert_eq!(tail(8.8e107, Some(3.0)), 0.0);
+        assert_eq!(tail(4.45e102, Some(3.0)).to_bits(), 0x0008_ff6f_bad9_d806);
         // Normal df with huge x must match exact asymptotic decay without overflowing x^2.
         let eval_25 = TailEvaluator::new(Some(2.5));
         let tail_1e10 = eval_25.eval(1e10);
