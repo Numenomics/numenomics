@@ -618,7 +618,9 @@ fn verify_non_center(
         return Err(CertError::UnprovedPositiveDefiniteness(w.scale));
     }
 
-    // 6. `post.state_vars` equals `pre.state_vars` with `centered_var` replaced by `non_centered_var`.
+    // 6. `post.exprs` preserves `pre.exprs` and `post.state_vars` equals `pre.state_vars`
+    //    with `centered_var` replaced by `non_centered_var` (whose name is also fresh in `pre`).
+    ensure_exprs_preserved(pre, post)?;
     if post.state_vars.len() != pre.state_vars.len() {
         return Err(CertError::SurvivingStateMismatch);
     }
@@ -634,6 +636,23 @@ fn verify_non_center(
                     "replacement state var must be fresh Real[plate_dim] with Support::Real".into(),
                 ));
             }
+            if post_v.name.trim().is_empty() {
+                return Err(CertError::InvalidNonCenter(
+                    "non_centered_var name must be non-empty".into(),
+                ));
+            }
+            let name_exists_in_pre = pre
+                .state_vars
+                .iter()
+                .chain(&pre.data_vars)
+                .chain(&pre.deterministic_vars)
+                .any(|v| v.name == post_v.name);
+            if name_exists_in_pre {
+                return Err(CertError::InvalidNonCenter(format!(
+                    "non_centered_var name `{}` collides with an existing pre variable",
+                    post_v.name
+                )));
+            }
             saw_z = true;
         } else if pre_v != post_v {
             return Err(CertError::SurvivingStateMismatch);
@@ -644,7 +663,7 @@ fn verify_non_center(
     }
 
     // 7. `post.deterministic_vars` preserves `pre.deterministic_vars` and appends the exact
-    //    affine pushforward binding `centered_var = loc + scale * non_centered_var`.
+    //    plate-free affine pushforward binding `centered_var = lifted(loc) + lifted(scale) * non_centered_var`.
     if post.deterministic_vars.len() != pre.deterministic_vars.len() + 1 {
         return Err(CertError::InvalidNonCenter(
             "post.deterministic_vars must equal pre plus the single affine binding".into(),
@@ -661,11 +680,13 @@ fn verify_non_center(
         CertError::InvalidNonCenter("missing affine deterministic binding".into())
     })?;
     if binding.id != w.centered_var
+        || binding.name != centered.name
         || binding.kind != VarKind::Deterministic
-        || binding.ty.dims != [w.plate_dim]
+        || binding.ty != centered.ty
     {
         return Err(CertError::InvalidNonCenter(
-            "affine binding must define centered_var as Deterministic over [plate_dim]".into(),
+            "affine binding must preserve centered_var name and type as Deterministic over [plate_dim]"
+                .into(),
         ));
     }
     let Some(init_expr) = binding.init else {
@@ -673,9 +694,21 @@ fn verify_non_center(
             "affine binding missing init expression".into(),
         ));
     };
-    if !is_affine_non_center(post, init_expr, w.loc, w.scale, w.non_centered_var) {
+    let Some((post_loc, post_scale)) =
+        extract_affine_non_center(post, init_expr, w.non_centered_var)
+    else {
         return Err(CertError::InvalidNonCenter(
             "affine binding init must equal `loc + scale * non_centered_var`".into(),
+        ));
+    };
+    if check_lifted_plate_expr(pre, post, w.loc, post_loc, w.plate_dim).is_none() {
+        return Err(CertError::InvalidNonCenter(
+            "affine binding location is not a valid plate-free lifting of witness `loc`".into(),
+        ));
+    }
+    if check_lifted_plate_expr(pre, post, w.scale, post_scale, w.plate_dim).is_none() {
+        return Err(CertError::InvalidNonCenter(
+            "affine binding scale is not a valid plate-free lifting of witness `scale`".into(),
         ));
     }
 
@@ -1491,39 +1524,283 @@ fn matches_emission_sigma(
     }
 }
 
-fn is_affine_non_center(
+fn extract_affine_non_center(
     d: &Density<Constrained>,
     expr: ExprId,
-    loc: ExprId,
-    scale: ExprId,
     z_var: VarId,
-) -> bool {
-    let Some(ExprKind::Map {
+) -> Option<(ExprId, ExprId)> {
+    let ExprKind::Map {
         op: MapOp::Add,
         args,
-    }) = d.exprs.get(expr).map(|n| &n.kind)
+    } = &d.exprs.get(expr)?.kind
     else {
-        return false;
+        return None;
     };
-    if args.len() != 2 || args[0] != loc {
-        return false;
+    if args.len() != 2 {
+        return None;
     }
-    let Some(ExprKind::Map {
+    let ExprKind::Map {
         op: MapOp::Mul,
         args: mul_args,
-    }) = d.exprs.get(args[1]).map(|n| &n.kind)
+    } = &d.exprs.get(args[1])?.kind
     else {
+        return None;
+    };
+    if mul_args.len() != 2 {
+        return None;
+    }
+    matches!(
+        d.exprs.get(mul_args[1]).map(|n| &n.kind),
+        Some(ExprKind::Atom {
+            atom: Atom::Ref(vid),
+            ..
+        }) if *vid == z_var
+    )
+    .then_some((args[0], mul_args[0]))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LiftedKind {
+    Scalar,
+    Vector,
+}
+
+/// Verifies that `lifted` in `post.exprs` is a sound, plate-free lifting of `raw` in `pre.exprs`
+/// over `plate_dim`: either `raw` has no `PlateIndex` and `lifted == raw`, or `lifted` is a
+/// plate-free 1D expression over `[plate_dim]` whose entry `g` equals `raw | PlateIndex(plate_dim)=g`.
+fn check_lifted_plate_expr(
+    pre: &Density<Constrained>,
+    post: &Density<Constrained>,
+    raw: ExprId,
+    lifted: ExprId,
+    plate_dim: DimId,
+) -> Option<LiftedKind> {
+    if !expr_has_plate_index(pre, raw) {
+        return (raw == lifted).then_some(LiftedKind::Scalar);
+    }
+    match &pre.exprs.get(raw)?.kind {
+        ExprKind::Gather {
+            source: raw_src,
+            dim: raw_dim,
+            axis: 0,
+            index: raw_idx,
+        } => {
+            if *raw_src >= raw || *raw_idx >= raw {
+                return None;
+            }
+            if expr_has_plate_index(pre, *raw_src) || expr_1d_dim(pre, *raw_src) != Some(*raw_dim) {
+                return None;
+            }
+            if matches!(
+                pre.exprs.get(*raw_idx).map(|n| &n.kind),
+                Some(ExprKind::Atom {
+                    atom: Atom::PlateIndex(p),
+                    ..
+                }) if *p == plate_dim
+            ) {
+                return (*raw_dim == plate_dim && lifted == *raw_src).then_some(LiftedKind::Vector);
+            }
+            let ExprKind::Gather {
+                source: lift_src,
+                dim: lift_dim,
+                axis: 0,
+                index: lift_idx,
+            } = &post.exprs.get(lifted)?.kind
+            else {
+                return None;
+            };
+            if *lift_src != *raw_src || *lift_dim != *raw_dim {
+                return None;
+            }
+            (check_lifted_plate_expr(pre, post, *raw_idx, *lift_idx, plate_dim)
+                == Some(LiftedKind::Vector))
+            .then_some(LiftedKind::Vector)
+        }
+        ExprKind::Map {
+            op: raw_op,
+            args: raw_args,
+        } if is_liftable_map_op(*raw_op) => {
+            let ExprKind::Map {
+                op: lift_op,
+                args: lift_args,
+            } = &post.exprs.get(lifted)?.kind
+            else {
+                return None;
+            };
+            if *lift_op != *raw_op || raw_args.len() != lift_args.len() {
+                return None;
+            }
+            let mut any_vec = false;
+            for (&ra, &la) in raw_args.iter().zip(lift_args) {
+                if ra >= raw {
+                    return None;
+                }
+                match check_lifted_plate_expr(pre, post, ra, la, plate_dim)? {
+                    LiftedKind::Scalar => {}
+                    LiftedKind::Vector => any_vec = true,
+                }
+            }
+            any_vec.then_some(LiftedKind::Vector)
+        }
+        _ => None,
+    }
+}
+
+fn expr_has_plate_index(d: &Density<Constrained>, expr: ExprId) -> bool {
+    let Some(node) = d.exprs.get(expr) else {
         return false;
     };
-    mul_args.len() == 2
-        && mul_args[0] == scale
-        && matches!(
-            d.exprs.get(mul_args[1]).map(|n| &n.kind),
-            Some(ExprKind::Atom {
-                atom: Atom::Ref(vid),
-                ..
-            }) if *vid == z_var
-        )
+    match &node.kind {
+        ExprKind::Atom {
+            atom: Atom::PlateIndex(_),
+            ..
+        } => true,
+        ExprKind::Atom { .. } => false,
+        ExprKind::Map { args, .. } | ExprKind::Call { args, .. } => {
+            args.iter().any(|&a| a < expr && expr_has_plate_index(d, a))
+        }
+        ExprKind::Reduce { arg, .. } => *arg < expr && expr_has_plate_index(d, *arg),
+        ExprKind::Gather { source, index, .. } => {
+            (*source < expr && expr_has_plate_index(d, *source))
+                || (*index < expr && expr_has_plate_index(d, *index))
+        }
+        ExprKind::Contract { inputs, .. } => inputs
+            .iter()
+            .any(|&(e, _)| e < expr && expr_has_plate_index(d, e)),
+        ExprKind::Scan { init, body, .. } => {
+            (*init < expr && expr_has_plate_index(d, *init))
+                || (*body < expr && expr_has_plate_index(d, *body))
+        }
+        ExprKind::LinOp(lo) => {
+            let mut exprs = Vec::new();
+            lo.collect_exprs(&mut exprs);
+            exprs
+                .iter()
+                .any(|&e| e < expr && expr_has_plate_index(d, e))
+        }
+    }
+}
+
+fn expr_1d_dim(d: &Density<Constrained>, expr: ExprId) -> Option<DimId> {
+    let node = d.exprs.get(expr)?;
+    match &node.kind {
+        ExprKind::Atom {
+            atom: Atom::Ref(vid),
+            ..
+        } => d
+            .state_vars
+            .iter()
+            .chain(&d.data_vars)
+            .chain(&d.deterministic_vars)
+            .find(|v| v.id == *vid)
+            .and_then(|v| (v.ty.dims.len() == 1).then_some(v.ty.dims[0])),
+        ExprKind::Atom {
+            atom: Atom::Fill { .. },
+            dims,
+        } => (dims.len() == 1).then_some(dims[0]),
+        ExprKind::Gather {
+            source,
+            dim,
+            axis: 0,
+            index,
+        } => (*source < expr && *index < expr && expr_1d_dim(d, *source) == Some(*dim))
+            .then(|| expr_1d_dim(d, *index))?,
+        ExprKind::Map { op, args } if is_liftable_map_op(*op) => {
+            let mut common: Option<DimId> = None;
+            for &a in args {
+                if a >= expr {
+                    return None;
+                }
+                if expr_is_scalar(d, a) {
+                    continue;
+                }
+                let dim = expr_1d_dim(d, a)?;
+                if let Some(prev) = common {
+                    if prev != dim {
+                        return None;
+                    }
+                } else {
+                    common = Some(dim);
+                }
+            }
+            common
+        }
+        _ => None,
+    }
+}
+
+fn expr_is_scalar(d: &Density<Constrained>, expr: ExprId) -> bool {
+    let Some(node) = d.exprs.get(expr) else {
+        return false;
+    };
+    match &node.kind {
+        ExprKind::Atom {
+            atom: Atom::Const(_),
+            ..
+        } => true,
+        ExprKind::Atom {
+            atom: Atom::Ref(vid),
+            ..
+        } => d
+            .state_vars
+            .iter()
+            .chain(&d.data_vars)
+            .chain(&d.deterministic_vars)
+            .find(|v| v.id == *vid)
+            .is_some_and(|v| v.ty.dims.is_empty()),
+        ExprKind::Atom {
+            atom: Atom::Fill { .. },
+            dims,
+        } => dims.is_empty(),
+        ExprKind::Gather {
+            source,
+            dim,
+            axis: 0,
+            index,
+        } => {
+            *source < expr
+                && *index < expr
+                && expr_1d_dim(d, *source) == Some(*dim)
+                && expr_is_scalar(d, *index)
+        }
+        ExprKind::Map { op, args } if is_liftable_map_op(*op) => {
+            args.iter().all(|&a| a < expr && expr_is_scalar(d, a))
+        }
+        _ => false,
+    }
+}
+
+const fn is_liftable_map_op(op: MapOp) -> bool {
+    matches!(
+        op,
+        MapOp::Neg
+            | MapOp::Exp
+            | MapOp::Log
+            | MapOp::Log1p
+            | MapOp::Sqrt
+            | MapOp::Abs
+            | MapOp::Tanh
+            | MapOp::Sigmoid
+            | MapOp::Softplus
+            | MapOp::Log1pExp
+            | MapOp::Logit
+            | MapOp::Sin
+            | MapOp::Cos
+            | MapOp::Square
+            | MapOp::Inv
+            | MapOp::Relu
+            | MapOp::Expm1
+            | MapOp::Lgamma
+            | MapOp::NormalCdf
+            | MapOp::PhiApprox
+            | MapOp::CloglogInv
+            | MapOp::Add
+            | MapOp::Sub
+            | MapOp::Mul
+            | MapOp::Div
+            | MapOp::Pow
+            | MapOp::LogDiffExp
+    )
 }
 
 #[allow(clippy::float_cmp, clippy::cast_precision_loss)]

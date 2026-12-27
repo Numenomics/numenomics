@@ -14,7 +14,8 @@ use crate::{
 };
 use numenomics_model::{Model, Outcome, Posterior, Support};
 use numenomics_passes::{
-    BoundData, CompileOptions, CompiledPlan, ReducedPosterior, compile_plan, non_center_one,
+    BoundData, CompileOptions, CompiledPlan, ReducedPosterior, compile_plan,
+    non_center_one_with_reserved,
 };
 use serde_json::{Value, json};
 use std::fmt::Write as _;
@@ -231,8 +232,15 @@ fn measure_baseline(
 /// `plan` with every Pass 5 rewrite that applies and no Pass 3 or 4 rewrite.
 fn non_centered(plan: &CompiledPlan) -> Result<CompiledPlan, String> {
     let mut out = plan.clone();
+    let reserved: Vec<&str> = plan
+        .model
+        .vars
+        .iter()
+        .map(|v| v.name.as_str())
+        .chain(plan.model.emits.iter().map(|e| e.name.as_str()))
+        .collect();
     let mut done = Vec::new();
-    while let Some(nc) = non_center_one(&out.post_constrained, &done)
+    while let Some(nc) = non_center_one_with_reserved(&out.post_constrained, &done, &reserved)
         .map_err(|err| format!("baseline non-centering failed: {err}"))?
     {
         done.push(nc.non_centered_var);

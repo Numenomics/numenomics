@@ -88,6 +88,12 @@ pub fn eliminate_block_diag_logquad(
             continue;
         }
 
+        // Prior mean and sd must be shared scalar parameters/constants bindable by Pass 4;
+        // group-varying / nested hierarchical priors (e.g. `v[h[j]]`) fall through to Pass 5.
+        if !is_scalar_prior_param(pre, prior_mean) || !is_scalar_prior_param(pre, prior_sd) {
+            continue;
+        }
+
         // Check algebraic positivity of prior_sd and obs_sd before proposing elimination
         if !is_positive_expr(pre, prior_sd) || !is_positive_expr(pre, obs_sd) {
             continue;
@@ -445,6 +451,38 @@ pub(crate) fn is_positive_expr(d: &Density<Constrained>, expr: ExprId) -> bool {
     }
 }
 
+fn is_const_scalar_expr(d: &Density<Constrained>, expr: ExprId) -> bool {
+    match d.exprs.get(expr).map(|n| &n.kind) {
+        Some(ExprKind::Atom {
+            atom: Atom::Const(Literal::Real(_) | Literal::Int(_)),
+            ..
+        }) => true,
+        Some(ExprKind::Map {
+            op: numenomics_model::MapOp::Neg,
+            args,
+        }) if args.len() == 1 => is_const_scalar_expr(d, args[0]),
+        _ => false,
+    }
+}
+
+fn is_scalar_prior_param(d: &Density<Constrained>, expr: ExprId) -> bool {
+    if is_const_scalar_expr(d, expr) {
+        return true;
+    }
+    matches!(
+        d.exprs.get(expr).map(|n| &n.kind),
+        Some(ExprKind::Atom {
+            atom: Atom::Ref(vid),
+            ..
+        }) if d
+            .state_vars
+            .iter()
+            .chain(&d.data_vars)
+            .find(|v| v.id == *vid)
+            .is_some_and(|v| v.ty.dims.is_empty())
+    )
+}
+
 /// Reports Pass 4 skip decisions for surviving 1D Gaussian latent variables that
 /// could not be eliminated, explicitly flagging GDSEM/heteroscedastic latent-to-scale
 /// coupling and distribution modifiers.
@@ -506,6 +544,11 @@ pub(crate) fn skipped_logquad_decisions(d: &Density<Constrained>) -> Vec<Decisio
             {
                 format!(
                     "{}: skipped: latent variable referenced outside conjugate Normal pair",
+                    var.name
+                )
+            } else if !is_scalar_prior_param(d, prior_mean) || !is_scalar_prior_param(d, prior_sd) {
+                format!(
+                    "{}: skipped: prior mean/sd is not a shared scalar parameter",
                     var.name
                 )
             } else if !is_positive_expr(d, prior_sd) || !is_positive_expr(d, obs_sd) {
