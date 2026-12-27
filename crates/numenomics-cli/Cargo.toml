@@ -1,0 +1,29 @@
+[package]
+name = "numenomics-cli"
+description = "Unified CLI for the Numenomics PPL (`numenomics check | fmt | explain | sample | bisect | audit`)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[[bin]]
+name = "numenomics"
+path = "src/main.rs"
+
+[dependencies]
+numenomics-cert = { path = "../numenomics-cert" }
+numenomics-core = { path = "../numenomics-core" }
+numenomics-lower = { path = "../numenomics-lower" }
+numenomics-model = { path = "../numenomics-model" }
+numenomics-passes = { path = "../numenomics-passes" }
+numenomics-ref = { path = "../numenomics-ref" }
+numenomics-stan-import = { path = "../numenomics-stan-import" }
+numenomics-syntax = { path = "../numenomics-syntax" }
+serde_json.workspace = true
+
+[lints]
+workspace = true

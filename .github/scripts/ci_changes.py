@@ -46,6 +46,11 @@ WASM_CRATES = frozenset(
         "numenomics-core",
         "numenomics-diag",
         "numenomics-algo",
+        "numenomics-model",
+        "numenomics-syntax",
+        "numenomics-passes",
+        "numenomics-cert",
+        "numenomics-stan-import",
         "numenomics-wasm",
     }
 )
@@ -66,6 +71,13 @@ BINDINGS_DEPS = frozenset(
         "numenomics-algo",
         "numenomics-stan",
         "numenomics-engine",
+        "numenomics-model",
+        "numenomics-syntax",
+        "numenomics-ref",
+        "numenomics-passes",
+        "numenomics-cert",
+        "numenomics-lower",
+        "numenomics-stan-import",
     }
 )
 

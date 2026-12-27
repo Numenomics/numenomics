@@ -1,0 +1,2163 @@
+//! Zero-shared-kernel direct Reference Interpreter over `numenomics_model::Model`.
+
+use crate::env::{DataEnv, ParamEnv};
+use crate::math::{
+    cauchit_inv, cholesky_lower, cloglog_inv, dirichlet_logp, dirichlet_multinomial_logp, erfcx_fn,
+    lgamma, lkj_corr_chol_logp, log_bessel_i0, log_diff_exp, log_mix, log_sum_exp,
+    multinomial_logit_logp, multinomial_logp, mv_normal_chol_logp, mv_normal_logp,
+    mv_normal_prec_logp, ordered_acat_logp, ordered_cratio_logp, ordered_logistic_logp,
+    ordered_probit_logp, ordered_sratio_logp, phi_approx, scalar_dist_cens_logp, scalar_dist_logp,
+    scalar_dist_trunc_logp, sigmoid, softplus, std_normal_lcdf, tan_half_inv,
+};
+use crate::tensor::{Scalar, Tensor, compute_strides, eval_contract, unflatten};
+use numenomics_model::{
+    Atom, DimId, DistFamily, DistModifier, Dtype, Evaluator, ExprId, ExprKind, FactorKind,
+    FaultKind, GpKernel, Layout, LinOp, Literal, MapOp, Model, Outcome, ScanOutput, Size,
+    SourceSpan, Support, VEC_LIKE_KERNEL, VarId, VarKind, VarLayout, is_ode_kernel,
+    parse_user_ode_kernel,
+};
+use std::collections::BTreeMap;
+
+/// Direct, zero-shared-kernel Reference Interpreter for [`Model`].
+#[derive(Debug, Clone, Copy)]
+pub struct RefInterpreter<'a> {
+    model: &'a Model,
+}
+
+impl<'a> RefInterpreter<'a> {
+    /// Creates a Reference Interpreter bound to an immutable [`Model`].
+    #[must_use]
+    pub const fn new(model: &'a Model) -> Self {
+        Self { model }
+    }
+
+    /// Evaluates the exact joint constrained log-density `log p(params, data)`.
+    #[must_use]
+    pub fn eval_log_density(&self, data: &DataEnv, params: &ParamEnv) -> Outcome {
+        let mut ctx = match EvalContext::build(self.model, data, params) {
+            Ok(c) => c,
+            Err(outcome) => return outcome,
+        };
+
+        if let Err(outcome) = ctx.check_supports() {
+            return outcome;
+        }
+        if let Err(outcome) = ctx.eval_deterministics() {
+            return outcome;
+        }
+
+        let mut total = 0.0_f64;
+        for factor in &self.model.factors {
+            match ctx.eval_factor(factor) {
+                Outcome::Finite(v) => total += v,
+                other => return other,
+            }
+        }
+        if total.is_finite() {
+            Outcome::Finite(total)
+        } else {
+            Outcome::Fault {
+                site: self.model.span,
+                kind: if total.is_nan() {
+                    FaultKind::NaN
+                } else {
+                    FaultKind::Infinity
+                },
+                message: "non-finite total log-density".into(),
+            }
+        }
+    }
+
+    /// Evaluates the exact marginal log-density `log ∑_z exp(log p(θ, z, data))`
+    /// by summing over all unbound `Support::Finite` discrete latent variables,
+    /// enforcing an explicit state-space budget `max_states` (RFC §8 Rule 3).
+    #[must_use]
+    pub fn eval_marginal_log_density(
+        &self,
+        data: &DataEnv,
+        params: &ParamEnv,
+        max_states: usize,
+    ) -> Outcome {
+        let dim_sizes = match resolve_dim_sizes(self.model, data) {
+            Ok(ds) => ds,
+            Err(outcome) => return outcome,
+        };
+
+        // Collect all Finite(dim) Param variables not fixed in `params.discrete`
+        let mut unbound: Vec<(String, usize, usize)> = Vec::new(); // (name, elem_count, num_states)
+        let mut total_configs: usize = 1;
+        for var in &self.model.vars {
+            if var.kind != VarKind::Param {
+                continue;
+            }
+            if let Support::Finite(state_dim) = var.ty.support
+                && !params.discrete.contains_key(&var.name)
+            {
+                let k = dim_sizes[&state_dim];
+                let n_elems: usize = var.ty.dims.iter().map(|d| dim_sizes[d]).product::<usize>();
+                for _ in 0..n_elems {
+                    let Some(next) = total_configs.checked_mul(k) else {
+                        return Outcome::Fault {
+                            site: var.span,
+                            kind: FaultKind::BudgetExceeded,
+                            message: format!(
+                                "discrete state space overflowed budget ({max_states}) on `{}`",
+                                var.name
+                            ),
+                        };
+                    };
+                    total_configs = next;
+                    if total_configs > max_states {
+                        return Outcome::Fault {
+                            site: var.span,
+                            kind: FaultKind::BudgetExceeded,
+                            message: format!(
+                                "discrete state space ({total_configs}) exceeds budget {max_states} on `{}`",
+                                var.name
+                            ),
+                        };
+                    }
+                }
+                unbound.push((var.name.clone(), n_elems, k));
+            }
+        }
+
+        if unbound.is_empty() {
+            return self.eval_log_density(data, params);
+        }
+
+        let mut logps = Vec::with_capacity(total_configs);
+        let mut trial = params.clone();
+        for config_idx in 0..total_configs {
+            let mut rem = config_idx;
+            for (name, n_elems, k) in &unbound {
+                let mut vals = vec![0usize; *n_elems];
+                for v in vals.iter_mut().rev() {
+                    *v = rem % *k;
+                    rem /= *k;
+                }
+                trial.discrete.insert(name.clone(), vals);
+            }
+            match self.eval_log_density(data, &trial) {
+                Outcome::Finite(v) => logps.push(v),
+                Outcome::OutsideSupport => logps.push(f64::NEG_INFINITY),
+                fault @ Outcome::Fault { .. } => return fault,
+            }
+        }
+
+        let res = log_sum_exp(&logps);
+        if res == f64::NEG_INFINITY {
+            Outcome::OutsideSupport
+        } else if res.is_finite() {
+            Outcome::Finite(res)
+        } else {
+            Outcome::Fault {
+                site: self.model.span,
+                kind: FaultKind::NaN,
+                message: "non-finite marginalized log-density".into(),
+            }
+        }
+    }
+
+    /// Independent central finite-difference gradient oracle `(f(x+h) - f(x-h)) / (2h)`
+    /// over all continuous parameters in `params`.
+    ///
+    /// # Errors
+    /// Returns the non-finite [`Outcome`] if evaluation at `params` or any perturbed point fails.
+    pub fn eval_grad_fd(
+        &self,
+        data: &DataEnv,
+        params: &ParamEnv,
+        eps: f64,
+    ) -> Result<(f64, BTreeMap<String, Vec<f64>>), Outcome> {
+        self.eval_grad_fd_with(data, params, eps, |p| self.eval_log_density(data, p))
+    }
+
+    /// Independent central finite-difference gradient oracle over the exact
+    /// discrete-marginalized log-density.
+    ///
+    /// # Errors
+    /// Returns the non-finite [`Outcome`] if evaluation fails or exceeds `max_states`.
+    pub fn eval_marginal_grad_fd(
+        &self,
+        data: &DataEnv,
+        params: &ParamEnv,
+        max_states: usize,
+        eps: f64,
+    ) -> Result<(f64, BTreeMap<String, Vec<f64>>), Outcome> {
+        self.eval_grad_fd_with(data, params, eps, |p| {
+            self.eval_marginal_log_density(data, p, max_states)
+        })
+    }
+
+    fn eval_grad_fd_with<F>(
+        self,
+        _data: &DataEnv,
+        params: &ParamEnv,
+        eps: f64,
+        f: F,
+    ) -> Result<(f64, BTreeMap<String, Vec<f64>>), Outcome>
+    where
+        F: Fn(&ParamEnv) -> Outcome,
+    {
+        let base = match f(params) {
+            Outcome::Finite(v) => v,
+            other => return Err(other),
+        };
+        let mut grads = BTreeMap::new();
+        let mut perturbed = params.clone();
+
+        for var in &self.model.vars {
+            if var.kind != VarKind::Param || var.ty.support.is_finite() {
+                continue;
+            }
+            let Some(vals) = params.reals.get(&var.name) else {
+                continue;
+            };
+            let mut g = vec![0.0_f64; vals.len()];
+            for i in 0..vals.len() {
+                let orig = vals[i];
+                let step = eps * (1.0 + orig.abs());
+
+                perturbed.reals.get_mut(&var.name).expect("exists")[i] = orig + step;
+                let plus = match f(&perturbed) {
+                    Outcome::Finite(v) => v,
+                    other => return Err(other),
+                };
+
+                perturbed.reals.get_mut(&var.name).expect("exists")[i] = orig - step;
+                let minus = match f(&perturbed) {
+                    Outcome::Finite(v) => v,
+                    other => return Err(other),
+                };
+
+                perturbed.reals.get_mut(&var.name).expect("exists")[i] = orig;
+                g[i] = (plus - minus) / (2.0 * step);
+            }
+            grads.insert(var.name.clone(), g);
+        }
+        Ok((base, grads))
+    }
+
+    /// Evaluates all `Model.emits` generated quantities directly from `Model`.
+    ///
+    /// # Errors
+    /// Returns [`Outcome`] if data/params are invalid or expression evaluation faults.
+    pub fn eval_emits(
+        &self,
+        data: &DataEnv,
+        params: &ParamEnv,
+    ) -> Result<BTreeMap<String, Vec<f64>>, Outcome> {
+        let mut ctx = EvalContext::build(self.model, data, params)?;
+        ctx.eval_deterministics()?;
+        let mut out = BTreeMap::new();
+        for emit in &self.model.emits {
+            let t = ctx.eval_expr(emit.expr)?;
+            out.insert(emit.name.clone(), t.to_f64_vec(emit.span)?);
+        }
+        Ok(out)
+    }
+
+    /// Builds a flat continuous coordinate [`Layout`] and pure [`BoundRefEvaluator`]
+    /// implementing `numenomics_model::Evaluator`.
+    ///
+    /// # Errors
+    /// Returns [`Outcome`] if required dimension sizes are missing from `data`.
+    pub fn bind_evaluator(
+        &self,
+        data: DataEnv,
+        fixed_discrete: BTreeMap<String, Vec<usize>>,
+        fd_eps: f64,
+    ) -> Result<BoundRefEvaluator, Outcome> {
+        let dim_sizes = resolve_dim_sizes(self.model, &data)?;
+        let mut vars = Vec::new();
+        let mut offset = 0usize;
+        for var in &self.model.vars {
+            if var.kind != VarKind::Param || var.ty.support.is_finite() {
+                continue;
+            }
+            let shape: Vec<usize> = var.ty.dims.iter().map(|d| dim_sizes[d]).collect();
+            let len: usize = shape
+                .iter()
+                .product::<usize>()
+                .max(usize::from(shape.is_empty()));
+            vars.push(VarLayout {
+                name: var.name.clone(),
+                dims: var.ty.dims.clone(),
+                shape,
+                offset,
+                len,
+            });
+            offset += len;
+        }
+        let layout = Layout {
+            vars,
+            total_dim: offset,
+            unconstrained: false,
+        };
+        Ok(BoundRefEvaluator {
+            model: self.model.clone(),
+            data,
+            fixed_discrete,
+            layout,
+            fd_eps,
+        })
+    }
+}
+
+/// Owned, data-bound Reference Interpreter implementing `numenomics_model::Evaluator`.
+#[derive(Debug, Clone)]
+pub struct BoundRefEvaluator {
+    model: Model,
+    data: DataEnv,
+    fixed_discrete: BTreeMap<String, Vec<usize>>,
+    layout: Layout,
+    fd_eps: f64,
+}
+
+impl BoundRefEvaluator {
+    /// Coordinate layout of this bound evaluator.
+    #[must_use]
+    pub const fn layout(&self) -> &Layout {
+        &self.layout
+    }
+
+    fn unpack_q(&self, q: &[f64]) -> ParamEnv {
+        let mut env = ParamEnv {
+            reals: BTreeMap::new(),
+            discrete: self.fixed_discrete.clone(),
+        };
+        for vl in &self.layout.vars {
+            env.reals
+                .insert(vl.name.clone(), q[vl.offset..vl.offset + vl.len].to_vec());
+        }
+        env
+    }
+}
+
+impl Evaluator for BoundRefEvaluator {
+    fn dim(&self) -> usize {
+        self.layout.total_dim
+    }
+
+    fn value_grad(&mut self, q: &[f64], g: &mut [f64]) -> Outcome {
+        if q.len() != self.layout.total_dim || g.len() != self.layout.total_dim {
+            return Outcome::Fault {
+                site: self.model.span,
+                kind: FaultKind::DimensionMismatch,
+                message: format!(
+                    "expected q/g length {}, got ({}, {})",
+                    self.layout.total_dim,
+                    q.len(),
+                    g.len()
+                ),
+            };
+        }
+        let params = self.unpack_q(q);
+        let interp = RefInterpreter::new(&self.model);
+        match interp.eval_grad_fd(&self.data, &params, self.fd_eps) {
+            Ok((val, grad_map)) => {
+                for vl in &self.layout.vars {
+                    if let Some(vg) = grad_map.get(&vl.name) {
+                        g[vl.offset..vl.offset + vl.len].copy_from_slice(vg);
+                    }
+                }
+                Outcome::Finite(val)
+            }
+            Err(outcome) => outcome,
+        }
+    }
+}
+
+fn resolve_dim_sizes(model: &Model, data: &DataEnv) -> Result<BTreeMap<DimId, usize>, Outcome> {
+    let mut map = BTreeMap::new();
+    for dim in &model.dims {
+        let size = match &dim.size {
+            Size::Static(n) => *n,
+            Size::Dynamic(name) => *data.dim_sizes.get(name).ok_or_else(|| Outcome::Fault {
+                site: dim.span,
+                kind: FaultKind::MissingBinding,
+                message: format!("missing concrete size for dimension `{name}`"),
+            })?,
+        };
+        map.insert(dim.id, size);
+    }
+    Ok(map)
+}
+
+struct EvalContext<'a> {
+    model: &'a Model,
+    dim_sizes: BTreeMap<DimId, usize>,
+    vars: BTreeMap<VarId, Tensor>,
+    plate_indices: BTreeMap<DimId, usize>,
+}
+
+impl<'a> EvalContext<'a> {
+    #[allow(clippy::too_many_lines)]
+    fn build(model: &'a Model, data: &DataEnv, params: &ParamEnv) -> Result<Self, Outcome> {
+        let dim_sizes = resolve_dim_sizes(model, data)?;
+        let mut vars = BTreeMap::new();
+
+        for var in &model.vars {
+            let shape: Vec<usize> = var.ty.dims.iter().map(|d| dim_sizes[d]).collect();
+            let expected_len: usize = shape
+                .iter()
+                .product::<usize>()
+                .max(usize::from(shape.is_empty()));
+            match var.kind {
+                VarKind::Data => {
+                    let tensor = match var.ty.dtype {
+                        Dtype::Index(target_dim) => {
+                            let raw = data.ints.get(&var.name).ok_or_else(|| Outcome::Fault {
+                                site: var.span,
+                                kind: FaultKind::MissingBinding,
+                                message: format!("missing index data `{}`", var.name),
+                            })?;
+                            if raw.len() != expected_len {
+                                return Err(Outcome::Fault {
+                                    site: var.span,
+                                    kind: FaultKind::DimensionMismatch,
+                                    message: format!(
+                                        "data `{}` expected {expected_len} elements, got {}",
+                                        var.name,
+                                        raw.len()
+                                    ),
+                                });
+                            }
+                            // RFC §8 Rule 4: bounds checked once at data load via typed IndexMap!
+                            let limit = dim_sizes[&target_dim];
+                            for &idx in raw {
+                                #[allow(clippy::cast_possible_wrap)]
+                                if idx < 0 || idx >= limit as i64 {
+                                    return Err(Outcome::Fault {
+                                        site: var.span,
+                                        kind: FaultKind::IndexOutOfBounds,
+                                        message: format!(
+                                            "IndexMap `{}` entry {idx} out of bounds for dim {target_dim:?} (size {limit})",
+                                            var.name
+                                        ),
+                                    });
+                                }
+                            }
+                            Tensor::from_i64(var.ty.dims.clone(), shape, raw)
+                        }
+                        Dtype::Int => {
+                            let raw = data.ints.get(&var.name).ok_or_else(|| Outcome::Fault {
+                                site: var.span,
+                                kind: FaultKind::MissingBinding,
+                                message: format!("missing integer data `{}`", var.name),
+                            })?;
+                            if raw.len() != expected_len {
+                                return Err(Outcome::Fault {
+                                    site: var.span,
+                                    kind: FaultKind::DimensionMismatch,
+                                    message: format!(
+                                        "data `{}` expected {expected_len} elements, got {}",
+                                        var.name,
+                                        raw.len()
+                                    ),
+                                });
+                            }
+                            Tensor::from_i64(var.ty.dims.clone(), shape, raw)
+                        }
+                        Dtype::Bool => {
+                            let bools: Vec<bool> = if let Some(raw_i) = data.ints.get(&var.name) {
+                                if raw_i.len() != expected_len {
+                                    return Err(Outcome::Fault {
+                                        site: var.span,
+                                        kind: FaultKind::DimensionMismatch,
+                                        message: format!(
+                                            "data `{}` expected {expected_len} elements, got {}",
+                                            var.name,
+                                            raw_i.len()
+                                        ),
+                                    });
+                                }
+                                raw_i.iter().map(|&v| v != 0).collect()
+                            } else if let Some(raw_f) = data.reals.get(&var.name) {
+                                if raw_f.len() != expected_len {
+                                    return Err(Outcome::Fault {
+                                        site: var.span,
+                                        kind: FaultKind::DimensionMismatch,
+                                        message: format!(
+                                            "data `{}` expected {expected_len} elements, got {}",
+                                            var.name,
+                                            raw_f.len()
+                                        ),
+                                    });
+                                }
+                                raw_f.iter().map(|&v| v != 0.0).collect()
+                            } else {
+                                return Err(Outcome::Fault {
+                                    site: var.span,
+                                    kind: FaultKind::MissingBinding,
+                                    message: format!("missing boolean data `{}`", var.name),
+                                });
+                            };
+                            Tensor {
+                                dims: var.ty.dims.clone(),
+                                shape,
+                                data: bools.into_iter().map(Scalar::Bool).collect(),
+                            }
+                        }
+                        Dtype::Real => {
+                            let raw = data.reals.get(&var.name).ok_or_else(|| Outcome::Fault {
+                                site: var.span,
+                                kind: FaultKind::MissingBinding,
+                                message: format!("missing real data `{}`", var.name),
+                            })?;
+                            if raw.len() != expected_len {
+                                return Err(Outcome::Fault {
+                                    site: var.span,
+                                    kind: FaultKind::DimensionMismatch,
+                                    message: format!(
+                                        "data `{}` expected {expected_len} elements, got {}",
+                                        var.name,
+                                        raw.len()
+                                    ),
+                                });
+                            }
+                            Tensor::from_f64(var.ty.dims.clone(), shape, raw)
+                        }
+                    };
+                    vars.insert(var.id, tensor);
+                }
+                VarKind::Param => {
+                    if let Support::Finite(_) = var.ty.support {
+                        let raw = params
+                            .discrete
+                            .get(&var.name)
+                            .ok_or_else(|| Outcome::Fault {
+                                site: var.span,
+                                kind: FaultKind::MissingBinding,
+                                message: format!("missing discrete latent `{}`", var.name),
+                            })?;
+                        if raw.len() != expected_len {
+                            return Err(Outcome::Fault {
+                                site: var.span,
+                                kind: FaultKind::DimensionMismatch,
+                                message: format!(
+                                    "discrete latent `{}` expected {expected_len} elements, got {}",
+                                    var.name,
+                                    raw.len()
+                                ),
+                            });
+                        }
+                        #[allow(clippy::cast_possible_wrap)]
+                        let ints: Vec<i64> = raw.iter().map(|&u| u as i64).collect();
+                        vars.insert(var.id, Tensor::from_i64(var.ty.dims.clone(), shape, &ints));
+                    } else {
+                        let raw = params.reals.get(&var.name).ok_or_else(|| Outcome::Fault {
+                            site: var.span,
+                            kind: FaultKind::MissingBinding,
+                            message: format!("missing parameter `{}`", var.name),
+                        })?;
+                        if raw.len() != expected_len {
+                            return Err(Outcome::Fault {
+                                site: var.span,
+                                kind: FaultKind::DimensionMismatch,
+                                message: format!(
+                                    "parameter `{}` expected {expected_len} elements, got {}",
+                                    var.name,
+                                    raw.len()
+                                ),
+                            });
+                        }
+                        for &v in raw {
+                            if !v.is_finite() {
+                                return Err(Outcome::Fault {
+                                    site: var.span,
+                                    kind: if v.is_nan() {
+                                        FaultKind::NaN
+                                    } else {
+                                        FaultKind::Infinity
+                                    },
+                                    message: format!(
+                                        "non-finite parameter value in `{}`",
+                                        var.name
+                                    ),
+                                });
+                            }
+                        }
+                        vars.insert(var.id, Tensor::from_f64(var.ty.dims.clone(), shape, raw));
+                    }
+                }
+                VarKind::Deterministic | VarKind::Local => {}
+            }
+        }
+
+        Ok(Self {
+            model,
+            dim_sizes,
+            vars,
+            plate_indices: BTreeMap::new(),
+        })
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn check_supports(&mut self) -> Result<(), Outcome> {
+        for var in &self.model.vars {
+            if var.kind != VarKind::Param {
+                continue;
+            }
+            let tensor = self.vars[&var.id].clone();
+            match var.ty.support {
+                Support::Real => {}
+                Support::Lower(lo_id) => {
+                    let lo = self
+                        .eval_expr(lo_id)?
+                        .to_scalar(var.span)?
+                        .as_f64(var.span)?;
+                    for &s in &tensor.data {
+                        if s.as_f64(var.span)? <= lo {
+                            return Err(Outcome::OutsideSupport);
+                        }
+                    }
+                }
+                Support::Upper(hi_id) => {
+                    let hi = self
+                        .eval_expr(hi_id)?
+                        .to_scalar(var.span)?
+                        .as_f64(var.span)?;
+                    for &s in &tensor.data {
+                        if s.as_f64(var.span)? >= hi {
+                            return Err(Outcome::OutsideSupport);
+                        }
+                    }
+                }
+                Support::Interval(lo_id, hi_id) => {
+                    let lo = self
+                        .eval_expr(lo_id)?
+                        .to_scalar(var.span)?
+                        .as_f64(var.span)?;
+                    let hi = self
+                        .eval_expr(hi_id)?
+                        .to_scalar(var.span)?
+                        .as_f64(var.span)?;
+                    for &s in &tensor.data {
+                        let v = s.as_f64(var.span)?;
+                        if v <= lo || v >= hi {
+                            return Err(Outcome::OutsideSupport);
+                        }
+                    }
+                }
+                Support::Ordered(dim) => {
+                    let k = self.dim_sizes[&dim];
+                    let vals = tensor.to_f64_vec(var.span)?;
+                    for chunk in vals.chunks_exact(k) {
+                        for w in chunk.windows(2) {
+                            if w[1] <= w[0] {
+                                return Err(Outcome::OutsideSupport);
+                            }
+                        }
+                    }
+                }
+                Support::Simplex(dim) => {
+                    let k = self.dim_sizes[&dim];
+                    let vals = tensor.to_f64_vec(var.span)?;
+                    for chunk in vals.chunks_exact(k) {
+                        if chunk.iter().any(|&v| v <= 0.0) {
+                            return Err(Outcome::OutsideSupport);
+                        }
+                        let sum: f64 = chunk.iter().sum();
+                        if (sum - 1.0).abs() > 1e-6 {
+                            return Err(Outcome::OutsideSupport);
+                        }
+                    }
+                }
+                Support::ZeroSum(dim) => {
+                    let k = self.dim_sizes[&dim];
+                    let vals = tensor.to_f64_vec(var.span)?;
+                    for chunk in vals.chunks_exact(k) {
+                        let sum: f64 = chunk.iter().sum();
+                        if sum.abs() > 1e-6 {
+                            return Err(Outcome::OutsideSupport);
+                        }
+                    }
+                }
+                Support::UnitVector(dim) => {
+                    let k = self.dim_sizes[&dim];
+                    let vals = tensor.to_f64_vec(var.span)?;
+                    for chunk in vals.chunks_exact(k) {
+                        let norm_sq: f64 = chunk.iter().map(|v| v * v).sum();
+                        if (norm_sq - 1.0).abs() > 1e-6 {
+                            return Err(Outcome::OutsideSupport);
+                        }
+                    }
+                }
+                Support::Spd(dim) => {
+                    let k = self.dim_sizes[&dim];
+                    let vals = tensor.to_f64_vec(var.span)?;
+                    for chunk in vals.chunks_exact(k * k) {
+                        if cholesky_lower(k, chunk).is_none() {
+                            return Err(Outcome::OutsideSupport);
+                        }
+                    }
+                }
+                Support::CholCorr(dim) => {
+                    let k = self.dim_sizes[&dim];
+                    let vals = tensor.to_f64_vec(var.span)?;
+                    for chunk in vals.chunks_exact(k * k) {
+                        for i in 0..k {
+                            if chunk[i * k + i] <= 0.0 {
+                                return Err(Outcome::OutsideSupport);
+                            }
+                        }
+                    }
+                }
+                Support::Finite(dim) => {
+                    let k = self.dim_sizes[&dim];
+                    for &s in &tensor.data {
+                        let v = s.as_i64(var.span)?;
+                        #[allow(clippy::cast_possible_wrap)]
+                        if v < 0 || v >= k as i64 {
+                            return Err(Outcome::OutsideSupport);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn eval_deterministics(&mut self) -> Result<(), Outcome> {
+        for var in &self.model.vars {
+            if var.kind == VarKind::Deterministic
+                && let Some(init_id) = var.init
+            {
+                let val = self.eval_expr(init_id)?;
+                self.vars.insert(var.id, val);
+            }
+        }
+        Ok(())
+    }
+
+    fn eval_factor(&mut self, factor: &numenomics_model::Factor) -> Outcome {
+        let plate_shape: Vec<usize> = factor.plates.iter().map(|d| self.dim_sizes[d]).collect();
+        let total: usize = plate_shape
+            .iter()
+            .product::<usize>()
+            .max(usize::from(plate_shape.is_empty()));
+        let strides = compute_strides(&plate_shape);
+
+        let mut acc = 0.0_f64;
+        for flat in 0..total {
+            let coords = unflatten(flat, &strides, &plate_shape);
+            self.plate_indices.clear();
+            for (&dim, &coord) in factor.plates.iter().zip(&coords) {
+                self.plate_indices.insert(dim, coord);
+            }
+            let step = self.eval_factor_instance(factor);
+            match step {
+                Outcome::Finite(v) => acc += v,
+                other => return other,
+            }
+        }
+        self.plate_indices.clear();
+        if acc.is_finite() {
+            Outcome::Finite(acc)
+        } else {
+            Outcome::Fault {
+                site: factor.span,
+                kind: if acc.is_nan() {
+                    FaultKind::NaN
+                } else {
+                    FaultKind::Infinity
+                },
+                message: "non-finite factor contribution".into(),
+            }
+        }
+    }
+
+    fn eval_factor_instance(&mut self, factor: &numenomics_model::Factor) -> Outcome {
+        match &factor.kind {
+            FactorKind::Dist {
+                family,
+                value,
+                args,
+                ..
+            } => self.eval_dist_instance(
+                *family,
+                *value,
+                args,
+                factor.modifier.as_ref(),
+                factor.span,
+            ),
+            FactorKind::LogQuad {
+                block,
+                precision,
+                linear,
+                constant,
+            } => self.eval_logquad_instance(block, precision, *linear, *constant, factor.span),
+            FactorKind::Table {
+                finite_vars,
+                logits,
+            } => self.eval_table_instance(finite_vars, *logits, factor.span),
+            FactorKind::Potential { expr, .. } => match self.eval_expr(*expr) {
+                Ok(t) => match t.to_scalar(factor.span).and_then(|s| s.as_f64(factor.span)) {
+                    Ok(v) if v.is_finite() => Outcome::Finite(v),
+                    Ok(v) => Outcome::Fault {
+                        site: factor.span,
+                        kind: if v.is_nan() {
+                            FaultKind::NaN
+                        } else {
+                            FaultKind::Infinity
+                        },
+                        message: "non-finite Potential value".into(),
+                    },
+                    Err(o) => o,
+                },
+                Err(o) => o,
+            },
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn eval_dist_instance(
+        &mut self,
+        family: DistFamily,
+        value_id: ExprId,
+        arg_ids: &[ExprId],
+        modifier: Option<&DistModifier>,
+        site: SourceSpan,
+    ) -> Outcome {
+        // Check `| weight(w)` modifier: validate weight before evaluating inner density.
+        if let Some(DistModifier::Weight(w_id)) = modifier {
+            let w = match self
+                .eval_expr(*w_id)
+                .and_then(|t| t.to_scalar(site))
+                .and_then(|s| s.as_f64(site))
+            {
+                Ok(v) => v,
+                Err(o) => return o,
+            };
+            if !w.is_finite() {
+                return Outcome::Fault {
+                    site,
+                    kind: FaultKind::NaN,
+                    message: "non-finite weight in distribution modifier".into(),
+                };
+            }
+            if w < 0.0 {
+                return Outcome::OutsideSupport;
+            }
+            let w_is_zero = w.to_bits() == 0.0_f64.to_bits() || w.to_bits() == (-0.0_f64).to_bits();
+            let base = self.eval_dist_instance(family, value_id, arg_ids, None, site);
+            return match base {
+                Outcome::Finite(_)
+                | Outcome::Fault {
+                    kind: FaultKind::Infinity,
+                    ..
+                } if w_is_zero => Outcome::Finite(0.0),
+                Outcome::Finite(lp) => {
+                    let weighted = w * lp;
+                    if weighted.is_finite() {
+                        Outcome::Finite(weighted)
+                    } else {
+                        Outcome::Fault {
+                            site,
+                            kind: if weighted.is_nan() {
+                                FaultKind::NaN
+                            } else {
+                                FaultKind::Infinity
+                            },
+                            message: "non-finite weighted log-density".into(),
+                        }
+                    }
+                }
+                other => other,
+            };
+        }
+
+        // Check `| mi(is_missing)` FIRST so missing entries never read `value` (safe with NaN!).
+        if let Some(DistModifier::Mi { is_missing }) = modifier {
+            let miss = match self
+                .eval_expr(*is_missing)
+                .and_then(|t| t.to_scalar(site))
+                .and_then(|s| s.as_bool(site))
+            {
+                Ok(b) => b,
+                Err(o) => return o,
+            };
+            if miss {
+                return Outcome::Finite(0.0);
+            }
+        }
+
+        // For censoring modifiers, evaluate bounds and args without requiring finite `value`.
+        if let Some(DistModifier::Cens(bounds)) = modifier {
+            let mut f_args = Vec::with_capacity(arg_ids.len());
+            for &aid in arg_ids {
+                match self
+                    .eval_expr(aid)
+                    .and_then(|t| t.to_scalar(site))
+                    .and_then(|s| s.as_f64(site))
+                {
+                    Ok(v) => f_args.push(v),
+                    Err(o) => return o,
+                }
+            }
+            let lo = match bounds.lo {
+                Some(eid) => match self
+                    .eval_expr(eid)
+                    .and_then(|t| t.to_scalar(site))
+                    .and_then(|s| s.as_f64(site))
+                {
+                    Ok(v) => Some(v),
+                    Err(o) => return o,
+                },
+                None => None,
+            };
+            let hi = match bounds.hi {
+                Some(eid) => match self
+                    .eval_expr(eid)
+                    .and_then(|t| t.to_scalar(site))
+                    .and_then(|s| s.as_f64(site))
+                {
+                    Ok(v) => Some(v),
+                    Err(o) => return o,
+                },
+                None => None,
+            };
+            return scalar_dist_cens_logp(family, &f_args, lo, hi, site);
+        }
+
+        let val_t = match self.eval_expr(value_id) {
+            Ok(t) => t,
+            Err(o) => return o,
+        };
+        let mut arg_ts = Vec::with_capacity(arg_ids.len());
+        for &aid in arg_ids {
+            match self.eval_expr(aid) {
+                Ok(t) => arg_ts.push(t),
+                Err(o) => return o,
+            }
+        }
+
+        match family {
+            DistFamily::Categorical => {
+                let k = match val_t.to_scalar(site).and_then(|s| s.as_i64(site)) {
+                    Ok(v) => v,
+                    Err(o) => return o,
+                };
+                let probs = match arg_ts[0].to_f64_vec(site) {
+                    Ok(v) => v,
+                    Err(o) => return o,
+                };
+                let sum: f64 = probs.iter().sum();
+                if probs.iter().any(|&p| p <= 0.0 || !p.is_finite()) || (sum - 1.0).abs() > 1e-6 {
+                    return Outcome::OutsideSupport;
+                }
+                #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+                if k < 0 || (k as usize) >= probs.len() {
+                    return Outcome::OutsideSupport;
+                }
+                #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+                Outcome::Finite(probs[k as usize].ln())
+            }
+            DistFamily::CategoricalLogit => {
+                let k = match val_t.to_scalar(site).and_then(|s| s.as_i64(site)) {
+                    Ok(v) => v,
+                    Err(o) => return o,
+                };
+                let logits = match arg_ts[0].to_f64_vec(site) {
+                    Ok(v) => v,
+                    Err(o) => return o,
+                };
+                #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+                if k < 0 || (k as usize) >= logits.len() {
+                    return Outcome::OutsideSupport;
+                }
+                let lse = log_sum_exp(&logits);
+                #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+                let logp = logits[k as usize] - lse;
+                if logp.is_finite() {
+                    Outcome::Finite(logp)
+                } else {
+                    Outcome::Fault {
+                        site,
+                        kind: FaultKind::NaN,
+                        message: "non-finite categorical_logit logp".into(),
+                    }
+                }
+            }
+            DistFamily::Dirichlet => {
+                let (Ok(x), Ok(a)) = (val_t.to_f64_vec(site), arg_ts[0].to_f64_vec(site)) else {
+                    return Outcome::Fault {
+                        site,
+                        kind: FaultKind::DomainError,
+                        message: "non-real dirichlet arguments".into(),
+                    };
+                };
+                dirichlet_logp(&x, &a, site)
+            }
+            DistFamily::LkjCorrChol => {
+                let k = val_t.shape.first().copied().unwrap_or(0);
+                let l = match val_t.to_f64_vec(site) {
+                    Ok(v) => v,
+                    Err(o) => return o,
+                };
+                let eta = match arg_ts[0].to_scalar(site).and_then(|s| s.as_f64(site)) {
+                    Ok(v) => v,
+                    Err(o) => return o,
+                };
+                lkj_corr_chol_logp(k, &l, eta, site)
+            }
+            DistFamily::Multinomial
+            | DistFamily::MultinomialLogit
+            | DistFamily::DirichletMultinomial => {
+                let mut counts = Vec::with_capacity(val_t.data.len());
+                for &s in &val_t.data {
+                    match s.as_i64(site) {
+                        Ok(v) => counts.push(v),
+                        Err(o) => return o,
+                    }
+                }
+                let param = match arg_ts[0].to_f64_vec(site) {
+                    Ok(v) => v,
+                    Err(o) => return o,
+                };
+                match family {
+                    DistFamily::Multinomial => multinomial_logp(&counts, &param, site),
+                    DistFamily::MultinomialLogit => multinomial_logit_logp(&counts, &param, site),
+                    DistFamily::DirichletMultinomial => {
+                        dirichlet_multinomial_logp(&counts, &param, site)
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            DistFamily::OrderedLogistic
+            | DistFamily::OrderedProbit
+            | DistFamily::OrderedSratio
+            | DistFamily::OrderedCratio
+            | DistFamily::OrderedAcat => {
+                let y = match val_t.to_scalar(site).and_then(|s| s.as_i64(site)) {
+                    Ok(v) => v,
+                    Err(o) => return o,
+                };
+                let eta = match arg_ts[0].to_scalar(site).and_then(|s| s.as_f64(site)) {
+                    Ok(v) => v,
+                    Err(o) => return o,
+                };
+                let c = match arg_ts[1].to_f64_vec(site) {
+                    Ok(v) => v,
+                    Err(o) => return o,
+                };
+                match family {
+                    DistFamily::OrderedLogistic => ordered_logistic_logp(y, eta, &c, site),
+                    DistFamily::OrderedProbit => ordered_probit_logp(y, eta, &c, site),
+                    DistFamily::OrderedSratio => ordered_sratio_logp(y, eta, &c, site),
+                    DistFamily::OrderedCratio => ordered_cratio_logp(y, eta, &c, site),
+                    DistFamily::OrderedAcat => ordered_acat_logp(y, eta, &c, site),
+                    _ => unreachable!(),
+                }
+            }
+            DistFamily::MvNormal | DistFamily::MvNormalChol | DistFamily::MvNormalPrec => {
+                let x = match val_t.to_f64_vec(site) {
+                    Ok(v) => v,
+                    Err(o) => return o,
+                };
+                let mu = if arg_ts[0].is_scalar() {
+                    let m0 = match arg_ts[0].to_scalar(site).and_then(|s| s.as_f64(site)) {
+                        Ok(v) => v,
+                        Err(o) => return o,
+                    };
+                    vec![m0; x.len()]
+                } else {
+                    match arg_ts[0].to_f64_vec(site) {
+                        Ok(v) => v,
+                        Err(o) => return o,
+                    }
+                };
+                let mat = match arg_ts[1].to_f64_vec(site) {
+                    Ok(v) => v,
+                    Err(o) => return o,
+                };
+                match family {
+                    DistFamily::MvNormal => mv_normal_logp(&x, &mu, &mat, site),
+                    DistFamily::MvNormalChol => mv_normal_chol_logp(&x, &mu, &mat, site),
+                    DistFamily::MvNormalPrec => mv_normal_prec_logp(&x, &mu, &mat, site),
+                    _ => unreachable!(),
+                }
+            }
+            _ => {
+                let x = match val_t.to_scalar(site).and_then(|s| s.as_f64(site)) {
+                    Ok(v) => v,
+                    Err(o) => return o,
+                };
+                let mut f_args = Vec::with_capacity(arg_ts.len());
+                for t in &arg_ts {
+                    match t.to_scalar(site).and_then(|s| s.as_f64(site)) {
+                        Ok(v) => f_args.push(v),
+                        Err(o) => return o,
+                    }
+                }
+                if let Some(DistModifier::Trunc(bounds)) = modifier {
+                    let lo = match bounds.lo {
+                        Some(eid) => match self
+                            .eval_expr(eid)
+                            .and_then(|t| t.to_scalar(site))
+                            .and_then(|s| s.as_f64(site))
+                        {
+                            Ok(v) => Some(v),
+                            Err(o) => return o,
+                        },
+                        None => None,
+                    };
+                    let hi = match bounds.hi {
+                        Some(eid) => match self
+                            .eval_expr(eid)
+                            .and_then(|t| t.to_scalar(site))
+                            .and_then(|s| s.as_f64(site))
+                        {
+                            Ok(v) => Some(v),
+                            Err(o) => return o,
+                        },
+                        None => None,
+                    };
+                    scalar_dist_trunc_logp(family, x, &f_args, lo, hi, site)
+                } else {
+                    scalar_dist_logp(family, x, &f_args, site)
+                }
+            }
+        }
+    }
+
+    fn eval_logquad_instance(
+        &mut self,
+        block: &[VarId],
+        precision: &LinOp,
+        linear_id: ExprId,
+        const_id: ExprId,
+        site: SourceSpan,
+    ) -> Outcome {
+        let mut x = Vec::new();
+        for &vid in block {
+            let Some(t) = self.vars.get(&vid) else {
+                return Outcome::Fault {
+                    site,
+                    kind: FaultKind::MissingBinding,
+                    message: format!("missing LogQuad block var {vid:?}"),
+                };
+            };
+            match t.to_f64_vec(site) {
+                Ok(vs) => x.extend(vs),
+                Err(o) => return o,
+            }
+        }
+        let p_tensor = match self.materialize_linop(precision, site) {
+            Ok(t) => t,
+            Err(o) => return o,
+        };
+        let p_mat = match p_tensor.to_f64_vec(site) {
+            Ok(v) => v,
+            Err(o) => return o,
+        };
+        let b_vec = match self.eval_expr(linear_id).and_then(|t| t.to_f64_vec(site)) {
+            Ok(v) => v,
+            Err(o) => return o,
+        };
+        let c = match self
+            .eval_expr(const_id)
+            .and_then(|t| t.to_scalar(site))
+            .and_then(|s| s.as_f64(site))
+        {
+            Ok(v) => v,
+            Err(o) => return o,
+        };
+        let n = x.len();
+        if p_mat.len() != n * n || b_vec.len() != n {
+            return Outcome::Fault {
+                site,
+                kind: FaultKind::DimensionMismatch,
+                message: "LogQuad block / precision / linear length mismatch".into(),
+            };
+        }
+        let mut quad = 0.0;
+        let mut lin = 0.0;
+        for i in 0..n {
+            lin += b_vec[i] * x[i];
+            let mut px_i = 0.0;
+            for j in 0..n {
+                px_i += p_mat[i * n + j] * x[j];
+            }
+            quad += x[i] * px_i;
+        }
+        let res = -0.5 * quad + lin + c;
+        if res.is_finite() {
+            Outcome::Finite(res)
+        } else {
+            Outcome::Fault {
+                site,
+                kind: FaultKind::NaN,
+                message: "non-finite LogQuad log-density".into(),
+            }
+        }
+    }
+
+    fn eval_table_instance(
+        &mut self,
+        finite_vars: &[VarId],
+        logits_id: ExprId,
+        site: SourceSpan,
+    ) -> Outcome {
+        let mut cur = match self.eval_expr(logits_id) {
+            Ok(t) => t,
+            Err(o) => return o,
+        };
+        for &vid in finite_vars {
+            let Some(val_t) = self.vars.get(&vid).cloned() else {
+                return Outcome::Fault {
+                    site,
+                    kind: FaultKind::MissingBinding,
+                    message: format!("missing Table finite var {vid:?}"),
+                };
+            };
+            let Some(&dim) = cur.dims.first() else {
+                return Outcome::Fault {
+                    site,
+                    kind: FaultKind::DimensionMismatch,
+                    message: "Table logits tensor rank smaller than finite_vars".into(),
+                };
+            };
+            cur = match cur.gather(dim, 0, &val_t, site) {
+                Ok(t) => t,
+                Err(o) => return o,
+            };
+        }
+        match cur.to_scalar(site).and_then(|s| s.as_f64(site)) {
+            Ok(v) if v.is_finite() => Outcome::Finite(v),
+            Ok(_) => Outcome::Fault {
+                site,
+                kind: FaultKind::NaN,
+                message: "non-finite Table logit".into(),
+            },
+            Err(o) => o,
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn eval_expr(&mut self, id: ExprId) -> Result<Tensor, Outcome> {
+        let node = self
+            .model
+            .exprs
+            .get(id)
+            .ok_or_else(|| Outcome::Fault {
+                site: SourceSpan::SYNTHETIC,
+                kind: FaultKind::UnsupportedOperation,
+                message: format!("unknown expr {id:?}"),
+            })?
+            .clone();
+        let site = node.span;
+
+        match node.kind {
+            ExprKind::Atom { atom, dims } => match atom {
+                Atom::Const(lit) => Ok(Tensor::scalar(literal_to_scalar(lit))),
+                Atom::Fill { value } => {
+                    let shape: Vec<usize> = dims.iter().map(|d| self.dim_sizes[d]).collect();
+                    let n: usize = shape
+                        .iter()
+                        .product::<usize>()
+                        .max(usize::from(shape.is_empty()));
+                    Ok(Tensor {
+                        dims,
+                        shape,
+                        data: vec![literal_to_scalar(value); n],
+                    })
+                }
+                Atom::Ref(vid) => self.vars.get(&vid).cloned().ok_or_else(|| Outcome::Fault {
+                    site,
+                    kind: FaultKind::MissingBinding,
+                    message: format!("unbound variable {vid:?}"),
+                }),
+                Atom::PlateIndex(dim) => {
+                    let idx = *self.plate_indices.get(&dim).ok_or_else(|| Outcome::Fault {
+                        site,
+                        kind: FaultKind::MissingBinding,
+                        message: format!("plate index for {dim:?} evaluated outside plate"),
+                    })?;
+                    #[allow(clippy::cast_possible_wrap)]
+                    Ok(Tensor::scalar(Scalar::Int(idx as i64)))
+                }
+            },
+            ExprKind::Map { op, args } => self.eval_map(op, &args, site),
+            ExprKind::Reduce { op, arg, dims } => {
+                let t = self.eval_expr(arg)?;
+                t.reduce(op, &dims, site)
+            }
+            ExprKind::Gather {
+                source,
+                dim,
+                axis,
+                index,
+            } => {
+                let src = self.eval_expr(source)?;
+                let idx = self.eval_expr(index)?;
+                src.gather(dim, axis, &idx, site)
+            }
+            ExprKind::Contract { inputs, output } => {
+                let mut evaluated = Vec::with_capacity(inputs.len());
+                for (eid, labels) in &inputs {
+                    evaluated.push((self.eval_expr(*eid)?, labels.as_slice()));
+                }
+                let refs: Vec<(&Tensor, &[u8])> = evaluated.iter().map(|(t, l)| (t, *l)).collect();
+                eval_contract(&refs, &output, site)
+            }
+            ExprKind::LinOp(op) => self.materialize_linop(&op, site),
+            ExprKind::Scan {
+                seq_dim,
+                init,
+                carry_var,
+                body,
+                output,
+            } => {
+                let len = self.dim_sizes[&seq_dim];
+                let mut carry = self.eval_expr(init)?;
+                let prev_plate = self.plate_indices.get(&seq_dim).copied();
+                let mut all_steps = if output == ScanOutput::All {
+                    Vec::with_capacity(len * carry.data.len())
+                } else {
+                    Vec::new()
+                };
+                for t in 0..len {
+                    self.plate_indices.insert(seq_dim, t);
+                    self.vars.insert(carry_var, carry);
+                    carry = self.eval_expr(body)?;
+                    if output == ScanOutput::All {
+                        all_steps.extend_from_slice(&carry.data);
+                    }
+                }
+                self.vars.remove(&carry_var);
+                if let Some(old) = prev_plate {
+                    self.plate_indices.insert(seq_dim, old);
+                } else {
+                    self.plate_indices.remove(&seq_dim);
+                }
+                if output == ScanOutput::All {
+                    let mut out_dims = vec![seq_dim];
+                    out_dims.extend_from_slice(&carry.dims);
+                    let mut out_shape = vec![len];
+                    out_shape.extend_from_slice(&carry.shape);
+                    Ok(Tensor {
+                        dims: out_dims,
+                        shape: out_shape,
+                        data: all_steps,
+                    })
+                } else {
+                    Ok(carry)
+                }
+            }
+            ExprKind::Call { kernel, args } => {
+                if is_ode_kernel(&kernel.0) {
+                    let mut evaluated = Vec::with_capacity(args.len());
+                    for a in args {
+                        evaluated.push(self.eval_expr(a)?);
+                    }
+                    crate::ode::eval_ode_kernel(&kernel.0, &evaluated, site)
+                } else if let Some((stiff, ode_id)) = parse_user_ode_kernel(&kernel.0) {
+                    self.eval_user_ode(&kernel.0, stiff, ode_id, &args, site)
+                } else if kernel.0 == VEC_LIKE_KERNEL {
+                    if args.len() < 2 {
+                        return Err(Outcome::Fault {
+                            site,
+                            kind: FaultKind::DimensionMismatch,
+                            message: format!(
+                                "`{VEC_LIKE_KERNEL}` expects template vector and at least 1 element"
+                            ),
+                        });
+                    }
+                    let tmpl = self.eval_expr(args[0])?;
+                    if tmpl.dims.len() != 1 {
+                        return Err(Outcome::Fault {
+                            site,
+                            kind: FaultKind::DimensionMismatch,
+                            message: format!(
+                                "`{VEC_LIKE_KERNEL}` template must be 1D, got shape {:?}",
+                                tmpl.shape
+                            ),
+                        });
+                    }
+                    let expected_len = tmpl.shape[0];
+                    if args.len() - 1 != expected_len {
+                        return Err(Outcome::Fault {
+                            site,
+                            kind: FaultKind::DimensionMismatch,
+                            message: format!(
+                                "`{VEC_LIKE_KERNEL}` expected {expected_len} element(s), got {}",
+                                args.len() - 1
+                            ),
+                        });
+                    }
+                    let mut data = Vec::with_capacity(expected_len);
+                    for &a in &args[1..] {
+                        let s = self.eval_expr(a)?.to_scalar(site)?;
+                        data.push(Scalar::Real(s.as_f64(site)?));
+                    }
+                    Ok(Tensor {
+                        dims: tmpl.dims,
+                        shape: tmpl.shape,
+                        data,
+                    })
+                } else {
+                    Err(Outcome::Fault {
+                        site,
+                        kind: FaultKind::UnsupportedOperation,
+                        message: format!(
+                            "unregistered kernel call `{kernel}` in reference interpreter"
+                        ),
+                    })
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn eval_user_ode(
+        &mut self,
+        kernel: &str,
+        stiff: bool,
+        ode_id: u32,
+        args: &[ExprId],
+        site: SourceSpan,
+    ) -> Result<Tensor, Outcome> {
+        if args.len() != 3 {
+            return Err(Outcome::Fault {
+                site,
+                kind: FaultKind::DimensionMismatch,
+                message: format!(
+                    "user ODE kernel `{kernel}` expects 3 arguments (y0, t0, ts), got {}",
+                    args.len()
+                ),
+            });
+        }
+        let y0_t = self.eval_expr(args[0])?;
+        let init_time_t = self.eval_expr(args[1])?;
+        let grid_times_t = self.eval_expr(args[2])?;
+        if y0_t.dims.len() != 1 || grid_times_t.dims.len() != 1 {
+            return Err(Outcome::Fault {
+                site,
+                kind: FaultKind::DimensionMismatch,
+                message: format!("user ODE kernel `{kernel}` expects 1D y0 and ts tensors"),
+            });
+        }
+        let state_dim = y0_t.dims[0];
+        let time_dim = grid_times_t.dims[0];
+        let y0 = y0_t.to_f64_vec(site)?;
+        let t0 = init_time_t.to_scalar(site)?.as_f64(site)?;
+        let ts = grid_times_t.to_f64_vec(site)?;
+        crate::ode::validate_time_grid(t0, &ts, site)?;
+        crate::ode::validate_finite_slice(&y0, "y0", kernel, site)?;
+
+        let Some(ode_def) = self.model.user_ode(ode_id).cloned() else {
+            return Err(Outcome::Fault {
+                site,
+                kind: FaultKind::MissingBinding,
+                message: format!("missing UserOdeDef id {ode_id} for `{kernel}`"),
+            });
+        };
+        if ode_def.stiff != stiff {
+            return Err(Outcome::Fault {
+                site,
+                kind: FaultKind::UnsupportedOperation,
+                message: format!("stiffness mismatch for user ODE kernel `{kernel}`"),
+            });
+        }
+
+        let prev_time = self.vars.get(&ode_def.time_var).cloned();
+        let prev_state = self.vars.get(&ode_def.state_var).cloned();
+        let state_shape = vec![y0.len()];
+        let time_var = ode_def.time_var;
+        let state_var = ode_def.state_var;
+        let rhs_expr = ode_def.rhs;
+        let rhs_dim = ode_def.state_dim;
+
+        let mut eval_rhs = |t: f64, y: &[f64], dy: &mut [f64]| -> Result<(), Outcome> {
+            self.vars.insert(time_var, Tensor::scalar(Scalar::Real(t)));
+            self.vars.insert(
+                state_var,
+                Tensor::from_f64(vec![rhs_dim], state_shape.clone(), y),
+            );
+            let out = self.eval_expr(rhs_expr)?;
+            if out.shape != state_shape {
+                return Err(Outcome::Fault {
+                    site,
+                    kind: FaultKind::DimensionMismatch,
+                    message: format!(
+                        "user ODE RHS `{kernel}` expected shape {state_shape:?}, got {:?}",
+                        out.shape
+                    ),
+                });
+            }
+            for (dst, &src) in dy.iter_mut().zip(&out.data) {
+                let v = src.as_f64(site)?;
+                if !v.is_finite() {
+                    return Err(Outcome::Fault {
+                        site,
+                        kind: if v.is_nan() {
+                            FaultKind::NaN
+                        } else {
+                            FaultKind::Infinity
+                        },
+                        message: format!("non-finite entry from user ODE RHS `{kernel}`"),
+                    });
+                }
+                *dst = v;
+            }
+            Ok(())
+        };
+
+        let result = if stiff {
+            crate::ode::solve_trbdf2_general(&y0, t0, &ts, site, &mut eval_rhs)
+        } else {
+            crate::ode::solve_dopri5(&y0, t0, &ts, site, &mut eval_rhs)
+        };
+
+        if let Some(prev) = prev_time {
+            self.vars.insert(time_var, prev);
+        } else {
+            self.vars.remove(&time_var);
+        }
+        if let Some(prev) = prev_state {
+            self.vars.insert(state_var, prev);
+        } else {
+            self.vars.remove(&state_var);
+        }
+
+        let out_data = result?;
+        Ok(Tensor::from_f64(
+            vec![time_dim, state_dim],
+            vec![ts.len(), y0.len()],
+            &out_data,
+        ))
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn eval_map(
+        &mut self,
+        op: MapOp,
+        args: &[ExprId],
+        site: SourceSpan,
+    ) -> Result<Tensor, Outcome> {
+        // Guarded Select: ONLY evaluate the taken branch when condition is scalar! (RFC §8 Rule 2)
+        if op == MapOp::Select {
+            let cond = self.eval_expr(args[0])?;
+            if cond.is_scalar() {
+                return if cond.to_scalar(site)?.as_bool(site)? {
+                    self.eval_expr(args[1])
+                } else {
+                    self.eval_expr(args[2])
+                };
+            }
+            let then_t = self.eval_expr(args[1])?;
+            let else_t = self.eval_expr(args[2])?;
+            let mut out = Vec::with_capacity(cond.data.len());
+            for (i, &c) in cond.data.iter().enumerate() {
+                if c.as_bool(site)? {
+                    out.push(then_t.data[if then_t.is_scalar() { 0 } else { i }]);
+                } else {
+                    out.push(else_t.data[if else_t.is_scalar() { 0 } else { i }]);
+                }
+            }
+            return Ok(Tensor {
+                dims: then_t.dims,
+                shape: then_t.shape,
+                data: out,
+            });
+        }
+
+        if op == MapOp::LogMix {
+            let p_t = self.eval_expr(args[0])?;
+            let lp1_t = self.eval_expr(args[1])?;
+            let lp2_t = self.eval_expr(args[2])?;
+            return eval_ternary_map(&p_t, &lp1_t, &lp2_t, site, |p, lp1, lp2| {
+                log_mix(p.as_f64(site)?, lp1.as_f64(site)?, lp2.as_f64(site)?, site)
+                    .map(Scalar::Real)
+            });
+        }
+
+        if let MapOp::Expand(dim) = op {
+            let inner = self.eval_expr(args[0])?;
+            let len = self.dim_sizes[&dim];
+            return Ok(inner.expand(dim, len));
+        }
+
+        if op.arity() == 1 {
+            let a = self.eval_expr(args[0])?;
+            let mut out = Vec::with_capacity(a.data.len());
+            for &s in &a.data {
+                let res = match op {
+                    MapOp::Not => Scalar::Bool(!s.as_bool(site)?),
+                    MapOp::Neg => match s {
+                        Scalar::Int(i) => Scalar::Int(-i),
+                        Scalar::Real(v) => Scalar::Real(-v),
+                        Scalar::Bool(_) => {
+                            return Err(Outcome::Fault {
+                                site,
+                                kind: FaultKind::DomainError,
+                                message: "cannot negate Bool".into(),
+                            });
+                        }
+                    },
+                    _ => {
+                        let x = s.as_f64(site)?;
+                        let y = eval_unary_f64(op, x, site)?;
+                        Scalar::Real(y)
+                    }
+                };
+                out.push(res);
+            }
+            return Ok(Tensor {
+                dims: a.dims,
+                shape: a.shape,
+                data: out,
+            });
+        }
+
+        // Binary ops
+        let lhs = self.eval_expr(args[0])?;
+        let rhs = self.eval_expr(args[1])?;
+        Tensor::zip_map(&lhs, &rhs, site, |a, b| eval_binary_scalar(op, a, b, site))
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn materialize_linop(&mut self, op: &LinOp, site: SourceSpan) -> Result<Tensor, Outcome> {
+        match op {
+            LinOp::Diag { dim, diag } => {
+                let n = self.dim_sizes[dim];
+                let d_t = self.eval_expr(*diag)?;
+                let mut mat = vec![0.0_f64; n * n];
+                if d_t.is_scalar() {
+                    let v = d_t.to_scalar(site)?.as_f64(site)?;
+                    for i in 0..n {
+                        mat[i * n + i] = v;
+                    }
+                } else {
+                    let vs = d_t.to_f64_vec(site)?;
+                    if vs.len() != n {
+                        return Err(Outcome::Fault {
+                            site,
+                            kind: FaultKind::DimensionMismatch,
+                            message: format!("Diag length {} != {n}", vs.len()),
+                        });
+                    }
+                    for i in 0..n {
+                        mat[i * n + i] = vs[i];
+                    }
+                }
+                Ok(Tensor::from_f64(vec![*dim, *dim], vec![n, n], &mat))
+            }
+            LinOp::Dense { dim, matrix } => {
+                let n = self.dim_sizes[dim];
+                let m = self.eval_expr(*matrix)?;
+                if m.shape != [n, n] {
+                    return Err(Outcome::Fault {
+                        site,
+                        kind: FaultKind::DimensionMismatch,
+                        message: format!("Dense shape {:?} != [{n}, {n}]", m.shape),
+                    });
+                }
+                Ok(m)
+            }
+            LinOp::Sparse {
+                dim,
+                rows,
+                cols,
+                values,
+            } => {
+                let n = self.dim_sizes[dim];
+                let vals = self.eval_expr(*values)?.to_f64_vec(site)?;
+                let mut mat = vec![0.0_f64; n * n];
+                for ((&r, &c), &v) in rows.iter().zip(cols).zip(&vals) {
+                    if r >= n || c >= n {
+                        return Err(Outcome::Fault {
+                            site,
+                            kind: FaultKind::IndexOutOfBounds,
+                            message: "sparse LinOp index out of bounds".into(),
+                        });
+                    }
+                    mat[r * n + c] += v;
+                }
+                Ok(Tensor::from_f64(vec![*dim, *dim], vec![n, n], &mat))
+            }
+            LinOp::LowRank { dim, factor, diag } => {
+                let n = self.dim_sizes[dim];
+                let u_t = self.eval_expr(*factor)?;
+                let u = u_t.to_f64_vec(site)?;
+                let r = u_t.shape.get(1).copied().unwrap_or(0);
+                let d_t = self.eval_expr(*diag)?;
+                let mut mat = vec![0.0_f64; n * n];
+                for i in 0..n {
+                    for j in 0..n {
+                        let mut acc = 0.0;
+                        for k in 0..r {
+                            acc += u[i * r + k] * u[j * r + k];
+                        }
+                        mat[i * n + j] = acc;
+                    }
+                    let di = if d_t.is_scalar() {
+                        d_t.to_scalar(site)?.as_f64(site)?
+                    } else {
+                        d_t.data[i].as_f64(site)?
+                    };
+                    mat[i * n + i] += di;
+                }
+                Ok(Tensor::from_f64(vec![*dim, *dim], vec![n, n], &mat))
+            }
+            LinOp::Kernel {
+                dim,
+                kernel,
+                inputs,
+                params,
+            } => {
+                let n = self.dim_sizes[dim];
+                let x_t = self.eval_expr(*inputs)?;
+                let x = x_t.to_f64_vec(site)?;
+                let feat_dim = if x_t.shape.len() == 2 {
+                    x_t.shape[1]
+                } else {
+                    1
+                };
+                let mut ps = Vec::with_capacity(params.len());
+                for &pid in params {
+                    ps.push(self.eval_expr(pid)?.to_scalar(site)?.as_f64(site)?);
+                }
+                let mut mat = vec![0.0_f64; n * n];
+                for i in 0..n {
+                    for j in 0..n {
+                        let mut sq_dist = 0.0;
+                        let mut dot = 0.0;
+                        for f in 0..feat_dim {
+                            let xi = x[i * feat_dim + f];
+                            let xj = x[j * feat_dim + f];
+                            let d = xi - xj;
+                            sq_dist += d * d;
+                            dot += xi * xj;
+                        }
+                        let k_ij = match kernel {
+                            GpKernel::Rbf => {
+                                let (alpha, ell) = (ps[0], ps[1]);
+                                if alpha <= 0.0 || ell <= 0.0 {
+                                    return Err(Outcome::OutsideSupport);
+                                }
+                                (alpha * alpha) * (-0.5 * sq_dist / (ell * ell)).exp()
+                            }
+                            GpKernel::Matern32 => {
+                                let (alpha, ell) = (ps[0], ps[1]);
+                                if alpha <= 0.0 || ell <= 0.0 {
+                                    return Err(Outcome::OutsideSupport);
+                                }
+                                let r = 3.0_f64.sqrt() * sq_dist.sqrt() / ell;
+                                (alpha * alpha) * (1.0 + r) * (-r).exp()
+                            }
+                            GpKernel::Matern52 => {
+                                let (alpha, ell) = (ps[0], ps[1]);
+                                if alpha <= 0.0 || ell <= 0.0 {
+                                    return Err(Outcome::OutsideSupport);
+                                }
+                                let r = 5.0_f64.sqrt() * sq_dist.sqrt() / ell;
+                                (alpha * alpha) * (1.0 + r + r * r / 3.0) * (-r).exp()
+                            }
+                            GpKernel::Linear => (ps[0] * ps[0]) * dot,
+                            GpKernel::WhiteNoise => {
+                                if i == j {
+                                    ps[0] * ps[0]
+                                } else {
+                                    0.0
+                                }
+                            }
+                            GpKernel::OrnsteinUhlenbeck => {
+                                let (alpha, rho) = (ps[0], ps[1]);
+                                if alpha <= 0.0 || rho <= 0.0 {
+                                    return Err(Outcome::OutsideSupport);
+                                }
+                                (alpha * alpha) * (-sq_dist.sqrt() / rho).exp()
+                            }
+                            GpKernel::Periodic => {
+                                let (alpha, rho, period) = (ps[0], ps[1], ps[2]);
+                                if alpha <= 0.0 || rho <= 0.0 || period <= 0.0 {
+                                    return Err(Outcome::OutsideSupport);
+                                }
+                                let s = (std::f64::consts::PI * sq_dist.sqrt() / period).sin();
+                                (alpha * alpha) * (-2.0 * s * s / (rho * rho)).exp()
+                            }
+                        };
+                        mat[i * n + j] = k_ij;
+                    }
+                }
+                Ok(Tensor::from_f64(vec![*dim, *dim], vec![n, n], &mat))
+            }
+            LinOp::Sum(ops) => {
+                let mut acc = self.materialize_linop(&ops[0], site)?;
+                let mut acc_f = acc.to_f64_vec(site)?;
+                for other in ops.iter().skip(1) {
+                    let t = self.materialize_linop(other, site)?;
+                    if t.shape != acc.shape {
+                        return Err(Outcome::Fault {
+                            site,
+                            kind: FaultKind::DimensionMismatch,
+                            message: "LinOp::Sum shape mismatch".into(),
+                        });
+                    }
+                    let tf = t.to_f64_vec(site)?;
+                    for (a, b) in acc_f.iter_mut().zip(tf) {
+                        *a += b;
+                    }
+                }
+                acc.data = acc_f.into_iter().map(Scalar::Real).collect();
+                Ok(acc)
+            }
+            LinOp::Scale { scalar, op } => {
+                let c = self.eval_expr(*scalar)?.to_scalar(site)?.as_f64(site)?;
+                let mut t = self.materialize_linop(op, site)?;
+                let tf = t.to_f64_vec(site)?;
+                t.data = tf.into_iter().map(|v| Scalar::Real(c * v)).collect();
+                Ok(t)
+            }
+            LinOp::Congruence { design, inner } => {
+                let a_t = self.eval_expr(*design)?;
+                let a = a_t.to_f64_vec(site)?;
+                let (m, n) = (a_t.shape[0], a_t.shape[1]);
+                let col_dim = a_t.dims[1];
+                let inner_mat = match inner {
+                    Some(op_m) => Some(self.materialize_linop(op_m, site)?.to_f64_vec(site)?),
+                    None => None,
+                };
+                let mut out = vec![0.0_f64; n * n];
+                for i in 0..n {
+                    for j in 0..n {
+                        let mut sum = 0.0;
+                        if let Some(m_mat) = &inner_mat {
+                            for r in 0..m {
+                                let mut ma_rj = 0.0;
+                                for k in 0..m {
+                                    ma_rj += m_mat[r * m + k] * a[k * n + j];
+                                }
+                                sum += a[r * n + i] * ma_rj;
+                            }
+                        } else {
+                            for r in 0..m {
+                                sum += a[r * n + i] * a[r * n + j];
+                            }
+                        }
+                        out[i * n + j] = sum;
+                    }
+                }
+                Ok(Tensor::from_f64(vec![col_dim, col_dim], vec![n, n], &out))
+            }
+            LinOp::Kron(_, _) | LinOp::BlockDiag { .. } | LinOp::StateSpace { .. } => {
+                Err(Outcome::Fault {
+                    site,
+                    kind: FaultKind::UnsupportedOperation,
+                    message: format!(
+                        "LinOp variant {op:?} materialization not yet implemented in Gate 1 ref"
+                    ),
+                })
+            }
+        }
+    }
+}
+
+const fn literal_to_scalar(lit: Literal) -> Scalar {
+    match lit {
+        Literal::Real(v) => Scalar::Real(v),
+        Literal::Int(i) => Scalar::Int(i),
+        Literal::Bool(b) => Scalar::Bool(b),
+    }
+}
+
+fn eval_unary_f64(op: MapOp, x: f64, site: SourceSpan) -> Result<f64, Outcome> {
+    let y = match op {
+        MapOp::Exp => x.exp(),
+        MapOp::Log => {
+            if x <= 0.0 {
+                return Err(Outcome::Fault {
+                    site,
+                    kind: FaultKind::DomainError,
+                    message: format!("log({x}) domain error"),
+                });
+            }
+            x.ln()
+        }
+        MapOp::Log1p => {
+            if x <= -1.0 {
+                return Err(Outcome::Fault {
+                    site,
+                    kind: FaultKind::DomainError,
+                    message: format!("log1p({x}) domain error"),
+                });
+            }
+            x.ln_1p()
+        }
+        MapOp::Sqrt => {
+            if x < 0.0 {
+                return Err(Outcome::Fault {
+                    site,
+                    kind: FaultKind::DomainError,
+                    message: format!("sqrt({x}) domain error"),
+                });
+            }
+            x.sqrt()
+        }
+        MapOp::Abs => x.abs(),
+        MapOp::Tanh => x.tanh(),
+        MapOp::Sigmoid => sigmoid(x),
+        MapOp::Softplus | MapOp::Log1pExp => softplus(x),
+        MapOp::Logit => {
+            if x <= 0.0 || x >= 1.0 {
+                return Err(Outcome::Fault {
+                    site,
+                    kind: FaultKind::DomainError,
+                    message: format!("logit({x}) domain error"),
+                });
+            }
+            (x / (1.0 - x)).ln()
+        }
+        MapOp::Sin => x.sin(),
+        MapOp::Cos => x.cos(),
+        MapOp::Square => x * x,
+        MapOp::Inv => {
+            if x == 0.0 {
+                return Err(Outcome::Fault {
+                    site,
+                    kind: FaultKind::DivisionByZero,
+                    message: "division by zero in inv(0)".into(),
+                });
+            }
+            1.0 / x
+        }
+        MapOp::Relu => x.max(0.0),
+        MapOp::Atan => x.atan(),
+        MapOp::Expm1 => x.exp_m1(),
+        MapOp::Lgamma => {
+            if x <= 0.0 {
+                return Err(Outcome::Fault {
+                    site,
+                    kind: FaultKind::DomainError,
+                    message: format!("lgamma({x}) domain error"),
+                });
+            }
+            lgamma(x)
+        }
+        MapOp::NormalCdf => std_normal_lcdf(x).exp(),
+        MapOp::PhiApprox => phi_approx(x),
+        MapOp::Erfcx => erfcx_fn(x),
+        MapOp::LogBesselI0 => log_bessel_i0(x),
+        MapOp::CauchitInv => cauchit_inv(x),
+        MapOp::CloglogInv => cloglog_inv(x),
+        MapOp::TanHalfInv => tan_half_inv(x),
+        _ => {
+            return Err(Outcome::Fault {
+                site,
+                kind: FaultKind::UnsupportedOperation,
+                message: format!("unexpected unary op {op:?}"),
+            });
+        }
+    };
+    if y.is_finite() {
+        Ok(y)
+    } else {
+        Err(Outcome::Fault {
+            site,
+            kind: if y.is_nan() {
+                FaultKind::NaN
+            } else {
+                FaultKind::Infinity
+            },
+            message: format!("non-finite result in {op:?}({x})"),
+        })
+    }
+}
+
+fn eval_ternary_map<F>(
+    a: &Tensor,
+    b: &Tensor,
+    c: &Tensor,
+    site: SourceSpan,
+    mut f: F,
+) -> Result<Tensor, Outcome>
+where
+    F: FnMut(Scalar, Scalar, Scalar) -> Result<Scalar, Outcome>,
+{
+    if a.is_scalar() && b.is_scalar() && c.is_scalar() {
+        return Ok(Tensor::scalar(f(a.data[0], b.data[0], c.data[0])?));
+    }
+    if a.dims == b.dims && b.dims == c.dims {
+        if a.shape != b.shape || b.shape != c.shape {
+            return Err(Outcome::Fault {
+                site,
+                kind: FaultKind::DimensionMismatch,
+                message: format!(
+                    "ternary shape mismatch {:?} vs {:?} vs {:?}",
+                    a.shape, b.shape, c.shape
+                ),
+            });
+        }
+        let mut out = Vec::with_capacity(a.data.len());
+        for ((&va, &vb), &vc) in a.data.iter().zip(&b.data).zip(&c.data) {
+            out.push(f(va, vb, vc)?);
+        }
+        return Ok(Tensor {
+            dims: a.dims.clone(),
+            shape: a.shape.clone(),
+            data: out,
+        });
+    }
+    // General strict subset broadcast across 3 operands.
+    let mut out_dims = a.dims.clone();
+    let mut out_shape = a.shape.clone();
+    for other in [b, c] {
+        if other.dims.is_empty() {
+            continue;
+        }
+        if out_dims.is_empty() || out_dims.iter().all(|d| other.dims.contains(d)) {
+            out_dims.clone_from(&other.dims);
+            out_shape.clone_from(&other.shape);
+        } else if !other.dims.iter().all(|d| out_dims.contains(d)) {
+            return Err(Outcome::Fault {
+                site,
+                kind: FaultKind::DimensionMismatch,
+                message: format!(
+                    "incompatible dims {:?}, {:?}, {:?} in ternary map",
+                    a.dims, b.dims, c.dims
+                ),
+            });
+        }
+    }
+    let out_strides = compute_strides(&out_shape);
+    let a_strides = a.strides();
+    let b_strides = b.strides();
+    let c_strides = c.strides();
+    let a_map = ternary_axis_map(&a.dims, &out_dims, site)?;
+    let b_map = ternary_axis_map(&b.dims, &out_dims, site)?;
+    let c_map = ternary_axis_map(&c.dims, &out_dims, site)?;
+    let total: usize = out_shape.iter().product();
+    let mut out_data = Vec::with_capacity(total);
+    for flat in 0..total {
+        let coords = unflatten(flat, &out_strides, &out_shape);
+        let ai = broadcast_flat(&coords, &a_map, &a_strides);
+        let bi = broadcast_flat(&coords, &b_map, &b_strides);
+        let ci = broadcast_flat(&coords, &c_map, &c_strides);
+        out_data.push(f(a.data[ai], b.data[bi], c.data[ci])?);
+    }
+    Ok(Tensor {
+        dims: out_dims,
+        shape: out_shape,
+        data: out_data,
+    })
+}
+
+fn ternary_axis_map(sub: &[DimId], sup: &[DimId], site: SourceSpan) -> Result<Vec<usize>, Outcome> {
+    let mut map = Vec::with_capacity(sub.len());
+    for &d in sub {
+        let pos = sup
+            .iter()
+            .position(|&x| x == d)
+            .ok_or_else(|| Outcome::Fault {
+                site,
+                kind: FaultKind::DimensionMismatch,
+                message: format!("dim {d:?} not found in target dims {sup:?}"),
+            })?;
+        map.push(pos);
+    }
+    Ok(map)
+}
+
+fn broadcast_flat(coords: &[usize], axis_map: &[usize], strides: &[usize]) -> usize {
+    axis_map
+        .iter()
+        .zip(strides)
+        .map(|(&ax, &st)| coords[ax] * st)
+        .sum()
+}
+
+fn eval_binary_scalar(
+    op: MapOp,
+    a: Scalar,
+    b: Scalar,
+    site: SourceSpan,
+) -> Result<Scalar, Outcome> {
+    // Preserve integer arithmetic for Seq index math like `t - 1`, `t == 0`
+    if let (Scalar::Int(ia), Scalar::Int(ib)) = (a, b) {
+        match op {
+            MapOp::Add => return Ok(Scalar::Int(ia + ib)),
+            MapOp::Sub => return Ok(Scalar::Int(ia - ib)),
+            MapOp::Mul => return Ok(Scalar::Int(ia * ib)),
+            MapOp::Eq => return Ok(Scalar::Bool(ia == ib)),
+            MapOp::Ne => return Ok(Scalar::Bool(ia != ib)),
+            MapOp::Lt => return Ok(Scalar::Bool(ia < ib)),
+            MapOp::Le => return Ok(Scalar::Bool(ia <= ib)),
+            MapOp::Gt => return Ok(Scalar::Bool(ia > ib)),
+            MapOp::Ge => return Ok(Scalar::Bool(ia >= ib)),
+            _ => {}
+        }
+    }
+
+    if matches!(op, MapOp::And | MapOp::Or) {
+        let ba = a.as_bool(site)?;
+        let bb = b.as_bool(site)?;
+        return Ok(Scalar::Bool(if op == MapOp::And {
+            ba && bb
+        } else {
+            ba || bb
+        }));
+    }
+
+    let fa = a.as_f64(site)?;
+    let fb = b.as_f64(site)?;
+    match op {
+        MapOp::Lt => return Ok(Scalar::Bool(fa < fb)),
+        MapOp::Le => return Ok(Scalar::Bool(fa <= fb)),
+        MapOp::Gt => return Ok(Scalar::Bool(fa > fb)),
+        MapOp::Ge => return Ok(Scalar::Bool(fa >= fb)),
+        MapOp::Eq => return Ok(Scalar::Bool(fa.to_bits() == fb.to_bits())),
+        MapOp::Ne => return Ok(Scalar::Bool(fa.to_bits() != fb.to_bits())),
+        _ => {}
+    }
+
+    let res = match op {
+        MapOp::Add => fa + fb,
+        MapOp::Sub => fa - fb,
+        MapOp::Mul => fa * fb,
+        MapOp::Div => {
+            if fb.to_bits() == 0.0_f64.to_bits() || fb.to_bits() == (-0.0_f64).to_bits() {
+                return Err(Outcome::Fault {
+                    site,
+                    kind: FaultKind::DivisionByZero,
+                    message: "division by zero".into(),
+                });
+            }
+            fa / fb
+        }
+        MapOp::Pow => fa.powf(fb),
+        MapOp::LogDiffExp => {
+            if fa < fb {
+                return Err(Outcome::Fault {
+                    site,
+                    kind: FaultKind::DomainError,
+                    message: format!("log_diff_exp({fa}, {fb}) requires a >= b"),
+                });
+            }
+            log_diff_exp(fa, fb)
+        }
+        _ => {
+            return Err(Outcome::Fault {
+                site,
+                kind: FaultKind::UnsupportedOperation,
+                message: format!("unexpected binary op {op:?}"),
+            });
+        }
+    };
+    if res.is_finite() {
+        Ok(Scalar::Real(res))
+    } else {
+        Err(Outcome::Fault {
+            site,
+            kind: if res.is_nan() {
+                FaultKind::NaN
+            } else {
+                FaultKind::Infinity
+            },
+            message: format!("non-finite result in {op:?}({fa}, {fb})"),
+        })
+    }
+}

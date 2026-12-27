@@ -1,0 +1,336 @@
+//! Fixed pass stack (Passes 0..6) and user-facing `explain()` reporting (RFC §4.3, §5.2).
+
+use crate::hmm_marginal::{HmmMarginalElimination, eliminate_hmm_marginal};
+use crate::logquad::{
+    BlockDiagElimination, derive_bijectors, eliminate_block_diag_logquad, skipped_logquad_decisions,
+};
+use crate::logquad_mv::{BlockDiagMvElimination, eliminate_block_diag_mv};
+use crate::non_center::{NonCenterRewrite, non_center_one};
+use numenomics_cert::{CertError, ObsIndexSpec};
+use numenomics_model::{
+    BijectorKind, BijectorTerm, CheckError, Constrained, ContentHash, Decision, DecisionStatus,
+    Density, DimId, Model, RuleId, Size, Support, Unconstrained, VarDecl, check_model,
+};
+use std::collections::BTreeMap;
+use std::fmt::Write;
+use thiserror::Error;
+
+/// Error returned while running the fixed pass stack.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum PassError {
+    /// Pass 0 static validation failed.
+    #[error("Pass 0 validation failed with {} error(s): {}", .0.len(), .0[0])]
+    Check(Vec<CheckError>),
+    /// Emitted rewrite certificate failed trusted replay verification.
+    #[error("certificate verification failed: {0}")]
+    Cert(#[from] CertError),
+}
+
+/// Configuration controlling the fixed pass stack prefix (`optimize = 0..=7`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CompileOptions {
+    /// Maximum pass number to run (`0..=7`). Default is `6`.
+    pub optimize: u8,
+    /// If `true`, refuse any unproved (`Tested`/`Assumed`) rewrite.
+    pub certified: bool,
+}
+
+impl Default for CompileOptions {
+    fn default() -> Self {
+        Self {
+            optimize: 6,
+            certified: true,
+        }
+    }
+}
+
+/// Output of running Passes `0..=optimize` on an immutable Level 1 [`Model`].
+#[derive(Debug, Clone)]
+pub struct CompiledPlan {
+    /// Canonical SHA-256 hash of the originating immutable [`Model`].
+    pub model_hash: ContentHash,
+    /// Original immutable Level 1 [`Model`] (retained for `emits`, LOO, and reference audits).
+    pub model: Model,
+    /// Initial constrained density before structural elimination.
+    pub pre_density: Density<Constrained>,
+    /// Post-elimination constrained density (before Pass 6 bijectors).
+    pub post_constrained: Density<Constrained>,
+    /// Final unconstrained density after Pass 6 bijectors.
+    pub unconstrained: Density<Unconstrained>,
+    /// Certified Pass 3 exact HMM forward discrete marginalizations applied in order.
+    pub hmm_marginals: Vec<HmmMarginalElimination>,
+    /// Certified Pass 4 `LogQuad`/`BlockDiag` eliminations applied in order.
+    pub eliminations: Vec<BlockDiagElimination>,
+    /// Certified Pass 4 multivariate `BlockDiag(k)` varying-slopes eliminations applied in order.
+    pub mv_eliminations: Vec<BlockDiagMvElimination>,
+    /// Certified Pass 5 automatic Gaussian non-centerings applied in order.
+    pub non_centerings: Vec<NonCenterRewrite>,
+    /// Typed Pass 6 bijectors applied (`Constrained -> Unconstrained`).
+    pub bijectors: Vec<BijectorTerm>,
+    /// Chronological explanation log across all passes (`numenomics explain`).
+    pub decisions: Vec<Decision>,
+    /// Optimization level used.
+    pub optimize: u8,
+}
+
+impl CompiledPlan {
+    /// Formats a human-readable `numenomics explain` report (RFC §5.2).
+    #[must_use]
+    pub fn explain(&self, dim_sizes: &BTreeMap<String, usize>) -> String {
+        let orig_dim = count_state_coords(&self.pre_density.state_vars, &self.model, dim_sizes);
+        let reduced_dim =
+            count_state_coords(&self.post_constrained.state_vars, &self.model, dim_sizes);
+
+        let mut out = String::new();
+        if orig_dim > 0 {
+            #[allow(clippy::cast_precision_loss)]
+            let pct = 100.0 * ((orig_dim.saturating_sub(reduced_dim)) as f64) / (orig_dim as f64);
+            let _ = writeln!(
+                out,
+                "  {orig_dim} → {reduced_dim} sampling dimensions  ({pct:.2}% reduced)"
+            );
+        } else {
+            let _ = writeln!(out, "  0 → 0 sampling dimensions");
+        }
+
+        for d in &self.decisions {
+            let status = match d.status {
+                DecisionStatus::Fired => "FIRED  ",
+                DecisionStatus::Refused => "REFUSED",
+                DecisionStatus::Skipped => "SKIPPED",
+            };
+            let _ = writeln!(
+                out,
+                "  [pass {}] {:<28} {status} ({})",
+                d.pass, d.rule, d.reason
+            );
+        }
+
+        let has_gauss_elim = !self.eliminations.is_empty() || !self.mv_eliminations.is_empty();
+        let recon_note = if !self.hmm_marginals.is_empty() && has_gauss_elim {
+            "FFBS + exact conditional reconstruction enabled"
+        } else if !self.hmm_marginals.is_empty() {
+            "FFBS discrete reconstruction enabled"
+        } else if has_gauss_elim {
+            "exact conditional reconstruction enabled"
+        } else if !self.non_centerings.is_empty() {
+            "non-centered reconstruction enabled"
+        } else {
+            "direct"
+        };
+        let _ = writeln!(
+            out,
+            "  Model hash: {} · Execution: CPU · f64 · {recon_note}",
+            &self.model_hash.to_hex()[..12]
+        );
+        out
+    }
+}
+
+/// Runs the fixed pass stack (`0..=opts.optimize`) on `model`.
+///
+/// # Errors
+/// Returns [`PassError::Check`] on static model errors or [`PassError::Cert`] if
+/// any emitted certificate fails trusted replay verification.
+#[allow(clippy::too_many_lines)]
+pub fn compile_plan(model: &Model, opts: CompileOptions) -> Result<CompiledPlan, PassError> {
+    check_model(model).map_err(PassError::Check)?;
+
+    let model_hash = model.content_hash();
+    let pre_density = model.to_constrained_density();
+    let mut current = pre_density.clone();
+    let mut decisions = Vec::new();
+    let mut hmm_marginals = Vec::new();
+    let mut eliminations = Vec::new();
+    let mut mv_eliminations = Vec::new();
+    let mut non_centerings = Vec::new();
+
+    // Pass 3: Exact discrete marginalization (HMM forward algorithm + FFBS reconstruction)
+    if opts.optimize >= 3 {
+        while let Some(hmm) = eliminate_hmm_marginal(&current)? {
+            decisions.push(hmm.rewrite.explain.clone());
+            current = hmm.rewrite.post.clone();
+            hmm_marginals.push(hmm);
+        }
+    }
+
+    // Pass 2 + Pass 4: sufficient statistics + BlockDiag LogQuad Gaussian elimination (1D & mv)
+    if opts.optimize >= 4 {
+        while let Some(elim) = eliminate_block_diag_logquad(&current)? {
+            if let ObsIndexSpec::IndexedMap { .. } = elim.obs_index {
+                decisions.push(Decision {
+                    pass: 2,
+                    rule: RuleId::new("sufficient_stats"),
+                    status: DecisionStatus::Fired,
+                    reason: format!(
+                        "{} → {} sufficient stats at data load",
+                        elim.obs_dim_name, elim.plate_dim_name
+                    ),
+                    spans: elim.rewrite.explain.spans.clone(),
+                    predicted_cost: Some(0.0),
+                });
+            }
+            decisions.push(elim.rewrite.explain.clone());
+            current = elim.rewrite.post.clone();
+            eliminations.push(elim);
+        }
+        while let Some(mv) = eliminate_block_diag_mv(&current)? {
+            decisions.push(Decision {
+                pass: 2,
+                rule: RuleId::new("sufficient_stats"),
+                status: DecisionStatus::Fired,
+                reason: format!(
+                    "{} → {} k×k sufficient stats at data load",
+                    mv.obs_dim_name, mv.group_dim_name
+                ),
+                spans: mv.rewrite.explain.spans.clone(),
+                predicted_cost: Some(0.0),
+            });
+            decisions.push(mv.rewrite.explain.clone());
+            current = mv.rewrite.post.clone();
+            mv_eliminations.push(mv);
+        }
+        decisions.extend(skipped_logquad_decisions(&current));
+    }
+
+    // Pass 5: Non-centering chart — skipped for already-eliminated blocks,
+    // fired automatically on surviving hierarchical Gaussian funnels (RFC §4.3).
+    if opts.optimize >= 5 {
+        for elim in &eliminations {
+            decisions.push(Decision {
+                pass: 5,
+                rule: RuleId::new("non_center_chart"),
+                status: DecisionStatus::Skipped,
+                reason: format!("{} already eliminated by Pass 4", elim.eliminated_name),
+                spans: elim.rewrite.explain.spans.clone(),
+                predicted_cost: None,
+            });
+        }
+        for mv in &mv_eliminations {
+            decisions.push(Decision {
+                pass: 5,
+                rule: RuleId::new("non_center_chart"),
+                status: DecisionStatus::Skipped,
+                reason: format!("{} already eliminated by Pass 4", mv.eliminated_name),
+                spans: mv.rewrite.explain.spans.clone(),
+                predicted_cost: None,
+            });
+        }
+        let mut nc_done = Vec::new();
+        while let Some(nc) = non_center_one(&current, &nc_done)? {
+            nc_done.push(nc.non_centered_var);
+            decisions.push(nc.rewrite.explain.clone());
+            current = nc.rewrite.post.clone();
+            non_centerings.push(nc);
+        }
+    }
+
+    // Pass 6: Support bijectors (`Constrained -> Unconstrained`), applied exactly once
+    let bijectors = if opts.optimize >= 6 {
+        apply_pass6_bijectors(&current, &mut decisions)
+    } else {
+        Vec::new()
+    };
+
+    let unconstrained = current.clone().into_unconstrained(bijectors.clone());
+
+    Ok(CompiledPlan {
+        model_hash,
+        model: model.clone(),
+        pre_density,
+        post_constrained: current,
+        unconstrained,
+        hmm_marginals,
+        eliminations,
+        mv_eliminations,
+        non_centerings,
+        bijectors,
+        decisions,
+        optimize: opts.optimize,
+    })
+}
+
+fn count_state_coords(
+    vars: &[VarDecl],
+    model: &Model,
+    dim_sizes: &BTreeMap<String, usize>,
+) -> usize {
+    let mut total = 0usize;
+    for v in vars {
+        let mut prod = 1usize;
+        for &did in &v.ty.dims {
+            prod *= resolve_dim_len(model, did, dim_sizes);
+        }
+        total += prod;
+    }
+    total
+}
+
+pub(crate) fn resolve_dim_len(
+    model: &Model,
+    dim_id: DimId,
+    dim_sizes: &BTreeMap<String, usize>,
+) -> usize {
+    let Some(d) = model.dim(dim_id) else {
+        return 1;
+    };
+    match &d.size {
+        Size::Static(n) => *n,
+        Size::Dynamic(name) => dim_sizes.get(name).copied().unwrap_or(1),
+    }
+}
+
+fn apply_pass6_bijectors(
+    current: &Density<Constrained>,
+    decisions: &mut Vec<Decision>,
+) -> Vec<numenomics_model::BijectorTerm> {
+    let bs = derive_bijectors(current);
+    let summary: Vec<String> = bs
+        .iter()
+        .map(|b| {
+            let name = current
+                .state_vars
+                .iter()
+                .find(|v| v.id == b.var)
+                .map_or("?", |v| v.name.as_str());
+            let kind = match b.bijector {
+                BijectorKind::LowerExp { .. } => "Exp",
+                BijectorKind::UpperNegExp { .. } => "NegExp",
+                BijectorKind::IntervalLogit { .. } => "Logit",
+                BijectorKind::Simplex { .. } => "Simplex",
+                BijectorKind::OrderedExp { .. } => "OrderedExp",
+                BijectorKind::ZeroSum { .. } => "ZeroSum",
+                BijectorKind::CholCorr { .. } => "CholCorr",
+                BijectorKind::SpdChol { .. } => "SpdChol",
+                BijectorKind::UnitVector { .. } => "UnitVector",
+                BijectorKind::Identity => "Id",
+            };
+            format!("{name}: {kind}")
+        })
+        .collect();
+    if !bs.is_empty() {
+        decisions.push(Decision {
+            pass: 6,
+            rule: RuleId::new("bijectors"),
+            status: DecisionStatus::Fired,
+            reason: summary.join(", "),
+            spans: bs.iter().map(|b| b.span).collect(),
+            predicted_cost: Some(0.0),
+        });
+    }
+    for v in &current.state_vars {
+        if !matches!(v.ty.support, Support::Real | Support::Finite(_))
+            && !bs.iter().any(|b| b.var == v.id)
+        {
+            decisions.push(Decision {
+                pass: 6,
+                rule: RuleId::new("bijectors"),
+                status: DecisionStatus::Skipped,
+                reason: format!("{}: unsupported bijector for {:?}", v.name, v.ty.support),
+                spans: vec![v.span],
+                predicted_cost: None,
+            });
+        }
+    }
+    bs
+}

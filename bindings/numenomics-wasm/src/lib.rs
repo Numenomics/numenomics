@@ -23,6 +23,8 @@ use numenomics_core::result::{
 use serde::Serialize;
 use wasm_bindgen::prelude::*;
 
+pub mod ppl;
+
 #[derive(Serialize)]
 struct NutsMetadataJson {
     provenance: RunProvenance,

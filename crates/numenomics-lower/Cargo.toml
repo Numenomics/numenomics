@@ -1,0 +1,27 @@
+[package]
+name = "numenomics-lower"
+description = "Lowering from ModelGraph v2 to Tier 2 fused L1-tiled CPU megakernels, compact vec4<u32> GPU-ready bytecode, evidence-passing PPL effect handlers, and Cascade/NUTS sampling bridge"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+numenomics-algo = { path = "../numenomics-algo" }
+numenomics-cert = { path = "../numenomics-cert" }
+numenomics-core = { path = "../numenomics-core" }
+numenomics-diag = { path = "../numenomics-diag" }
+numenomics-model = { path = "../numenomics-model" }
+numenomics-passes = { path = "../numenomics-passes" }
+numenomics-ref = { path = "../numenomics-ref" }
+numenomics-syntax = { path = "../numenomics-syntax" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

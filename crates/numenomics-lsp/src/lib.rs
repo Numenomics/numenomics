@@ -1,0 +1,749 @@
+//! Zero-dependency Language Server Protocol (LSP) server for `.num` models.
+//!
+//! Provides:
+//! - Sub-5ms diagnostics with exact byte-span mapping and structured `N30` JSON counterexamples.
+//! - Canonical formatting via [`numenomics_syntax::format_source`].
+//! - Rich Markdown hover for dimensions, variables, Pass 4 automatic `LogQuad`/`BlockDiag`
+//!   eliminations, and Pass 6 support bijectors.
+//! - Clean `Content-Length: N\r\n\r\n` stdio framing loop ([`serve_stdio`]).
+
+use numenomics_model::{
+    BijectorKind, CheckError, CheckErrorKind, DimKind, Dtype, FileId, Model, Size, SourceSpan,
+    Stage, Support, VarKind, check_model,
+};
+use numenomics_passes::{CompileOptions, CompiledPlan, ObsIndexSpec, compile_plan};
+use numenomics_syntax::{
+    LowerError, ModuleRegistry, ParseError, format_source, lower_file, parse_file,
+};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::io::{self, BufRead, BufWriter, Write};
+
+const LSP_SOURCE: &str = "numenomics-lsp";
+const SEVERITY_ERROR: u32 = 1;
+const JSONRPC_INVALID_PARAMS: i32 = -32602;
+const JSONRPC_METHOD_NOT_FOUND: i32 = -32601;
+const JSONRPC_INTERNAL_ERROR: i32 = -32603;
+
+/// Stateful, transport-independent LSP server for `.num` documents.
+///
+/// Use [`LspServer::handle_message`] for deterministic in-process testing or
+/// [`serve_stdio`] to run over standard input/output with `Content-Length` framing.
+#[derive(Debug, Default)]
+pub struct LspServer {
+    documents: BTreeMap<String, String>,
+    shutdown_requested: bool,
+    exit_requested: bool,
+}
+
+impl LspServer {
+    /// Creates a new LSP server with no open documents.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns `true` after a `shutdown` request has been handled.
+    #[must_use]
+    pub const fn is_shutdown(&self) -> bool {
+        self.shutdown_requested
+    }
+
+    /// Returns `true` after an `exit` notification has been handled.
+    #[must_use]
+    pub const fn should_exit(&self) -> bool {
+        self.exit_requested
+    }
+
+    /// Returns the currently tracked source text for `uri`, if open.
+    #[must_use]
+    pub fn document(&self, uri: &str) -> Option<&str> {
+        self.documents.get(uri).map(String::as_str)
+    }
+
+    /// Processes a single incoming JSON-RPC / LSP message and returns zero or more
+    /// outgoing responses or notifications.
+    pub fn handle_message(&mut self, msg: &Value) -> Vec<Value> {
+        let Some(method) = msg.get("method").and_then(Value::as_str) else {
+            return Vec::new();
+        };
+        let id = msg.get("id").cloned();
+        let params = msg.get("params");
+
+        match method {
+            "initialize" => id.map_or_default(|req_id| vec![handle_initialize(req_id)]),
+            "initialized" => Vec::new(),
+            "shutdown" => {
+                self.shutdown_requested = true;
+                id.map_or_default(|req_id| vec![jsonrpc_result(req_id, Value::Null)])
+            }
+            "exit" => {
+                self.exit_requested = true;
+                Vec::new()
+            }
+            "textDocument/didOpen" => self.handle_did_open(params),
+            "textDocument/didChange" => self.handle_did_change(params),
+            "textDocument/didClose" => self.handle_did_close(params),
+            "textDocument/formatting" => {
+                id.map_or_default(|req_id| vec![self.handle_formatting(req_id, params)])
+            }
+            "textDocument/hover" => {
+                id.map_or_default(|req_id| vec![self.handle_hover(req_id, params)])
+            }
+            _ => id.map_or_default(|req_id| {
+                vec![jsonrpc_error(
+                    req_id,
+                    JSONRPC_METHOD_NOT_FOUND,
+                    &format!("method not found: {method}"),
+                )]
+            }),
+        }
+    }
+
+    fn handle_did_open(&mut self, params: Option<&Value>) -> Vec<Value> {
+        let Some(doc) = params.and_then(|p| p.get("textDocument")) else {
+            return Vec::new();
+        };
+        let Some(uri) = doc.get("uri").and_then(Value::as_str) else {
+            return Vec::new();
+        };
+        let Some(text) = doc.get("text").and_then(Value::as_str) else {
+            return Vec::new();
+        };
+        self.documents.insert(uri.to_owned(), text.to_owned());
+        vec![publish_diagnostics_notification(uri, text)]
+    }
+
+    fn handle_did_change(&mut self, params: Option<&Value>) -> Vec<Value> {
+        let Some(params) = params else {
+            return Vec::new();
+        };
+        let Some(uri) = params
+            .get("textDocument")
+            .and_then(|d| d.get("uri"))
+            .and_then(Value::as_str)
+        else {
+            return Vec::new();
+        };
+        let Some(text) = params
+            .get("contentChanges")
+            .and_then(Value::as_array)
+            .and_then(|changes| changes.last())
+            .and_then(|change| change.get("text"))
+            .and_then(Value::as_str)
+        else {
+            return Vec::new();
+        };
+        self.documents.insert(uri.to_owned(), text.to_owned());
+        vec![publish_diagnostics_notification(uri, text)]
+    }
+
+    fn handle_did_close(&mut self, params: Option<&Value>) -> Vec<Value> {
+        let Some(uri) = params
+            .and_then(|p| p.get("textDocument"))
+            .and_then(|d| d.get("uri"))
+            .and_then(Value::as_str)
+        else {
+            return Vec::new();
+        };
+        self.documents.remove(uri);
+        vec![json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/publishDiagnostics",
+            "params": {
+                "uri": uri,
+                "diagnostics": [],
+            }
+        })]
+    }
+
+    fn handle_formatting(&self, id: Value, params: Option<&Value>) -> Value {
+        let Some(uri) = params
+            .and_then(|p| p.get("textDocument"))
+            .and_then(|d| d.get("uri"))
+            .and_then(Value::as_str)
+        else {
+            return jsonrpc_error(id, JSONRPC_INVALID_PARAMS, "missing textDocument.uri");
+        };
+        let Some(text) = self.documents.get(uri) else {
+            return jsonrpc_result(id, Value::Array(Vec::new()));
+        };
+
+        match format_source(text) {
+            Ok(formatted) => {
+                if formatted == *text {
+                    return jsonrpc_result(id, Value::Array(Vec::new()));
+                }
+                let end_offset = u32::try_from(text.len()).unwrap_or(u32::MAX);
+                let (end_line, end_char) = byte_offset_to_lsp_pos(text, end_offset);
+                let edit = json!([{
+                    "range": {
+                        "start": { "line": 0, "character": 0 },
+                        "end": { "line": end_line, "character": end_char },
+                    },
+                    "newText": formatted,
+                }]);
+                jsonrpc_result(id, edit)
+            }
+            Err(err) => jsonrpc_error(id, JSONRPC_INTERNAL_ERROR, &err.to_string()),
+        }
+    }
+
+    fn handle_hover(&self, id: Value, params: Option<&Value>) -> Value {
+        let Some(params) = params else {
+            return jsonrpc_result(id, Value::Null);
+        };
+        let Some(uri) = params
+            .get("textDocument")
+            .and_then(|d| d.get("uri"))
+            .and_then(Value::as_str)
+        else {
+            return jsonrpc_result(id, Value::Null);
+        };
+        let Some(pos) = params.get("position") else {
+            return jsonrpc_result(id, Value::Null);
+        };
+        let Some(line) = pos.get("line").and_then(Value::as_u64) else {
+            return jsonrpc_result(id, Value::Null);
+        };
+        let Some(character) = pos.get("character").and_then(Value::as_u64) else {
+            return jsonrpc_result(id, Value::Null);
+        };
+        let line = u32::try_from(line).unwrap_or(u32::MAX);
+        let character = u32::try_from(character).unwrap_or(u32::MAX);
+
+        let Some(text) = self.documents.get(uri) else {
+            return jsonrpc_result(id, Value::Null);
+        };
+        let Some((ident, dotted)) = ident_at_cursor(text, line, character) else {
+            return jsonrpc_result(id, Value::Null);
+        };
+
+        let Some(markdown) = build_hover_markdown(text, &ident, dotted.as_deref()) else {
+            return jsonrpc_result(id, Value::Null);
+        };
+
+        jsonrpc_result(
+            id,
+            json!({
+                "contents": {
+                    "kind": "markdown",
+                    "value": markdown,
+                }
+            }),
+        )
+    }
+}
+
+/// Converts a byte offset in `text` to a 0-based LSP `(line, character)` position.
+///
+/// `character` counts UTF-16 code units as mandated by the LSP specification
+/// (identical to byte/char offsets for ASCII `.num` sources). Offsets past the
+/// end of `text` clamp cleanly to EOF; offsets inside a multibyte UTF-8 scalar
+/// stop at the preceding scalar boundary.
+#[must_use]
+pub fn byte_offset_to_lsp_pos(text: &str, offset: u32) -> (u32, u32) {
+    let target = (offset as usize).min(text.len());
+    let mut line: u32 = 0;
+    let mut character: u32 = 0;
+    let mut iter = text.char_indices().peekable();
+
+    while let Some((byte_idx, ch)) = iter.next() {
+        if byte_idx >= target {
+            break;
+        }
+        if ch == '\n' {
+            line = line.saturating_add(1);
+            character = 0;
+        } else if ch == '\r' && iter.peek().is_some_and(|&(_, next)| next == '\n') {
+            // Treat CRLF as a single line ending without advancing character.
+        } else {
+            let units = u32::try_from(ch.len_utf16()).unwrap_or(1);
+            character = character.saturating_add(units);
+        }
+    }
+
+    (line, character)
+}
+
+/// Runs the LSP server over standard input and output using standard
+/// `Content-Length: N\r\n\r\n` framing.
+///
+/// # Errors
+/// Returns [`io::Error`] on unexpected stdio read/write failures.
+pub fn serve_stdio() -> io::Result<()> {
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let mut reader = stdin.lock();
+    let mut writer = BufWriter::new(stdout.lock());
+    let mut server = LspServer::new();
+
+    while let Some(msg) = read_lsp_frame(&mut reader)? {
+        let outgoing = server.handle_message(&msg);
+        for reply in &outgoing {
+            write_lsp_frame(&mut writer, reply)?;
+        }
+        if server.should_exit() {
+            break;
+        }
+    }
+
+    Ok(())
+}
+
+/// Reads a single `Content-Length`-framed JSON-RPC message from `reader`.
+///
+/// Returns `Ok(None)` on clean EOF before the next header block.
+///
+/// # Errors
+/// Returns [`io::Error`] on I/O failures, malformed headers, or invalid JSON.
+pub fn read_lsp_frame<R: BufRead>(reader: &mut R) -> io::Result<Option<Value>> {
+    let mut content_length: Option<usize> = None;
+    let mut header_line = String::new();
+    let mut saw_any_header = false;
+
+    loop {
+        header_line.clear();
+        let bytes_read = reader.read_line(&mut header_line)?;
+        if bytes_read == 0 {
+            if !saw_any_header {
+                return Ok(None);
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "EOF while reading LSP headers",
+            ));
+        }
+        let trimmed = header_line.trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            break;
+        }
+        saw_any_header = true;
+        if let Some((name, val)) = trimmed.split_once(':')
+            && name.trim().eq_ignore_ascii_case("content-length")
+        {
+            let parsed = val.trim().parse::<usize>().map_err(|err| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("invalid Content-Length header: {err}"),
+                )
+            })?;
+            content_length = Some(parsed);
+        }
+    }
+
+    let len = content_length.ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidData, "missing Content-Length header")
+    })?;
+    let mut body = vec![0u8; len];
+    reader.read_exact(&mut body)?;
+    let value = serde_json::from_slice::<Value>(&body)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+    Ok(Some(value))
+}
+
+/// Writes a single JSON-RPC message using `Content-Length: N\r\n\r\n` framing.
+///
+/// # Errors
+/// Returns [`io::Error`] on serialization or write failures.
+pub fn write_lsp_frame<W: Write>(writer: &mut W, msg: &Value) -> io::Result<()> {
+    let body =
+        serde_json::to_vec(msg).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+    write!(writer, "Content-Length: {}\r\n\r\n", body.len())?;
+    writer.write_all(&body)?;
+    writer.flush()
+}
+
+fn handle_initialize(id: Value) -> Value {
+    jsonrpc_result(
+        id,
+        json!({
+            "capabilities": {
+                "textDocumentSync": 1,
+                "hoverProvider": true,
+                "documentFormattingProvider": true,
+            },
+            "serverInfo": {
+                "name": LSP_SOURCE,
+                "version": env!("CARGO_PKG_VERSION"),
+            }
+        }),
+    )
+}
+
+fn jsonrpc_result(id: Value, result: Value) -> Value {
+    let mut map = serde_json::Map::with_capacity(3);
+    map.insert("jsonrpc".into(), Value::String("2.0".into()));
+    map.insert("id".into(), id);
+    map.insert("result".into(), result);
+    Value::Object(map)
+}
+
+fn jsonrpc_error(id: Value, code: i32, message: &str) -> Value {
+    let mut map = serde_json::Map::with_capacity(3);
+    map.insert("jsonrpc".into(), Value::String("2.0".into()));
+    map.insert("id".into(), id);
+    map.insert(
+        "error".into(),
+        json!({
+            "code": code,
+            "message": message,
+        }),
+    );
+    Value::Object(map)
+}
+
+fn span_to_lsp_range(text: &str, span: SourceSpan) -> Value {
+    let (start_line, start_char) = byte_offset_to_lsp_pos(text, span.start);
+    let end_offset = span.end.max(span.start);
+    let (end_line, end_char) = byte_offset_to_lsp_pos(text, end_offset);
+    json!({
+        "start": { "line": start_line, "character": start_char },
+        "end": { "line": end_line, "character": end_char },
+    })
+}
+
+fn publish_diagnostics_notification(uri: &str, text: &str) -> Value {
+    let diagnostics = collect_diagnostics(text);
+    json!({
+        "jsonrpc": "2.0",
+        "method": "textDocument/publishDiagnostics",
+        "params": {
+            "uri": uri,
+            "diagnostics": diagnostics,
+        }
+    })
+}
+
+fn collect_diagnostics(text: &str) -> Vec<Value> {
+    let ast = match parse_file(text, FileId(0)) {
+        Ok(ast) => ast,
+        Err(err) => return vec![parse_error_diagnostic(text, &err)],
+    };
+    let registry = ModuleRegistry::new();
+    let model = match lower_file(&ast, &registry, None) {
+        Ok(model) => model,
+        Err(err) => return vec![lower_error_diagnostic(text, &err)],
+    };
+    match check_model(&model) {
+        Ok(_) => Vec::new(),
+        Err(errs) => errs
+            .iter()
+            .map(|err| check_error_diagnostic(text, err))
+            .collect(),
+    }
+}
+
+fn parse_error_diagnostic(text: &str, err: &ParseError) -> Value {
+    let (code, span, message) = match err {
+        ParseError::Lex(lex) => ("N00", lex.span, lex.message.as_str()),
+        ParseError::Syntax { span, message } => ("N01", *span, message.as_str()),
+    };
+    json!({
+        "range": span_to_lsp_range(text, span),
+        "severity": SEVERITY_ERROR,
+        "code": code,
+        "source": LSP_SOURCE,
+        "message": message,
+    })
+}
+
+fn lower_error_diagnostic(text: &str, err: &LowerError) -> Value {
+    json!({
+        "range": span_to_lsp_range(text, err.span),
+        "severity": SEVERITY_ERROR,
+        "code": "N02",
+        "source": LSP_SOURCE,
+        "message": err.message,
+    })
+}
+
+fn check_error_diagnostic(text: &str, err: &CheckError) -> Value {
+    let mut diag = json!({
+        "range": span_to_lsp_range(text, err.span),
+        "severity": SEVERITY_ERROR,
+        "code": check_error_code(err.kind),
+        "source": LSP_SOURCE,
+        "message": err.message,
+    });
+    if let Some(raw_json) = &err.counterexample_json
+        && let Some(obj) = diag.as_object_mut()
+    {
+        let data = serde_json::from_str::<Value>(raw_json)
+            .unwrap_or_else(|_| Value::String(raw_json.clone()));
+        obj.insert("data".to_owned(), data);
+    }
+    diag
+}
+
+const fn check_error_code(kind: CheckErrorKind) -> &'static str {
+    match kind {
+        CheckErrorKind::SetIndexRead => "N10",
+        CheckErrorKind::DimMismatch => "N11",
+        CheckErrorKind::ExpectedSeqDim => "N12",
+        CheckErrorKind::InvalidNestedDim => "N13",
+        CheckErrorKind::StageViolation => "N14",
+        CheckErrorKind::CyclicSupport => "N15",
+        CheckErrorKind::PlateMismatch => "N16",
+        CheckErrorKind::TypeMismatch => "N17",
+        CheckErrorKind::InvalidDist => "N18",
+        CheckErrorKind::UnknownRef => "N20",
+        CheckErrorKind::DuplicateName => "N21",
+        CheckErrorKind::InvalidContract => "N22",
+        CheckErrorKind::InvalidGather => "N23",
+        CheckErrorKind::InvalidReduce => "N24",
+        CheckErrorKind::InvalidLinOp => "N25",
+        CheckErrorKind::UnguardedIndex => "N30",
+    }
+}
+
+fn lsp_pos_to_byte_offset(text: &str, line: u32, character: u32) -> usize {
+    let mut cur_line: u32 = 0;
+    let mut cur_char: u32 = 0;
+    let mut iter = text.char_indices().peekable();
+
+    while let Some((byte_idx, ch)) = iter.next() {
+        if cur_line == line && cur_char >= character {
+            return byte_idx;
+        }
+        if ch == '\n' {
+            if cur_line == line {
+                return byte_idx;
+            }
+            cur_line = cur_line.saturating_add(1);
+            cur_char = 0;
+        } else if ch == '\r' && iter.peek().is_some_and(|&(_, next)| next == '\n') {
+            if cur_line == line {
+                return byte_idx;
+            }
+        } else {
+            let units = u32::try_from(ch.len_utf16()).unwrap_or(1);
+            cur_char = cur_char.saturating_add(units);
+        }
+    }
+
+    text.len()
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn ident_at_cursor(text: &str, line: u32, character: u32) -> Option<(String, Option<String>)> {
+    let bytes = text.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut offset = lsp_pos_to_byte_offset(text, line, character);
+    if offset >= bytes.len() || !is_ident_byte(bytes[offset]) {
+        if offset > 0 && is_ident_byte(bytes[offset - 1]) {
+            offset -= 1;
+        } else {
+            return None;
+        }
+    }
+
+    let mut start = offset;
+    while start > 0 && is_ident_byte(bytes[start - 1]) {
+        start -= 1;
+    }
+    let mut end = offset;
+    while end < bytes.len() && is_ident_byte(bytes[end]) {
+        end += 1;
+    }
+    let simple = text.get(start..end)?.to_owned();
+
+    // Expand backwards/forwards across `.` separators for hygienic names like `a.alpha`.
+    let mut path_start = start;
+    while path_start > 1 && bytes[path_start - 1] == b'.' && is_ident_byte(bytes[path_start - 2]) {
+        path_start -= 1;
+        while path_start > 0 && is_ident_byte(bytes[path_start - 1]) {
+            path_start -= 1;
+        }
+    }
+    let mut path_end = end;
+    while path_end + 1 < bytes.len()
+        && bytes[path_end] == b'.'
+        && is_ident_byte(bytes[path_end + 1])
+    {
+        path_end += 1;
+        while path_end < bytes.len() && is_ident_byte(bytes[path_end]) {
+            path_end += 1;
+        }
+    }
+
+    let dotted = (path_start < start || path_end > end)
+        .then(|| text.get(path_start..path_end).map(str::to_owned))
+        .flatten();
+    Some((simple, dotted))
+}
+
+fn build_hover_markdown(text: &str, ident: &str, dotted: Option<&str>) -> Option<String> {
+    let ast = parse_file(text, FileId(0)).ok()?;
+    let registry = ModuleRegistry::new();
+    let model = lower_file(&ast, &registry, None).ok()?;
+    let plan = compile_plan(&model, CompileOptions::default()).ok();
+
+    if let Some(dim) = model.dim_by_name(ident) {
+        return Some(format_dim_hover(
+            &model,
+            dim.name.as_str(),
+            &dim.kind,
+            &dim.size,
+        ));
+    }
+
+    let var = dotted
+        .and_then(|path| model.var_by_name(path))
+        .or_else(|| model.var_by_name(ident))?;
+
+    Some(format_var_hover(&model, var.id, plan.as_ref()))
+}
+
+fn format_dim_hover(model: &Model, name: &str, kind: &DimKind, size: &Size) -> String {
+    let kind_str = match kind {
+        DimKind::Set => "Set".to_owned(),
+        DimKind::Seq => "Seq".to_owned(),
+        DimKind::Nested { parent, map } => {
+            let parent_name = model.dim(*parent).map_or("?", |d| d.name.as_str());
+            let map_name = model.var(map.var).map_or("?", |v| v.name.as_str());
+            format!("Nested(parent: `{parent_name}`, map: `{map_name}`)")
+        }
+    };
+    let size_str = match size {
+        Size::Static(n) => format!("static {n}"),
+        Size::Dynamic(s) => format!("dynamic `{s}`"),
+    };
+    format!("```num\ndim {name}: {kind_str}\n```\nSize: {size_str}")
+}
+
+fn format_var_hover(
+    model: &Model,
+    var_id: numenomics_model::VarId,
+    plan: Option<&CompiledPlan>,
+) -> String {
+    let Some(var) = model.var(var_id) else {
+        return String::new();
+    };
+    let dtype_str = match var.ty.dtype {
+        Dtype::Real => "real".to_owned(),
+        Dtype::Int => "int".to_owned(),
+        Dtype::Bool => "bool".to_owned(),
+        Dtype::Index(dim_id) => {
+            let dim_name = model.dim(dim_id).map_or("?", |d| d.name.as_str());
+            format!("index[{dim_name}]")
+        }
+    };
+    let dims_str = if var.ty.dims.is_empty() {
+        String::new()
+    } else {
+        let names: Vec<&str> = var
+            .ty
+            .dims
+            .iter()
+            .map(|&d| model.dim(d).map_or("?", |dim| dim.name.as_str()))
+            .collect();
+        format!("[{}]", names.join(", "))
+    };
+    let support_str = format_support(model, &var.ty.support);
+    let stage_str = format_stage(var.ty.stage);
+    let role_str = match var.kind {
+        VarKind::Data => "data",
+        VarKind::Param => "param",
+        VarKind::Deterministic => "deterministic",
+        VarKind::Local => "local",
+    };
+
+    let mut out = format!(
+        "```num\nvar {}: {dtype_str}{dims_str}\n```\nsupport: `{support_str}`, stage: `{stage_str}`, role: `{role_str}`",
+        var.name
+    );
+
+    if let Some(plan) = plan {
+        if let Some(elim) = plan
+            .eliminations
+            .iter()
+            .find(|e| e.eliminated_var == var.id)
+        {
+            let short_hash = &elim.certificate.digest.to_hex()[..6];
+            let _ = write!(
+                out,
+                "\n\n⚡ Automatically eliminated by Pass 4 (LogQuad / BlockDiag, Proved@{short_hash})"
+            );
+            if matches!(elim.obs_index, ObsIndexSpec::IndexedMap { .. }) {
+                let _ = write!(
+                    out,
+                    "\n- Pass 2 sufficient stats: `{}` → `{}`",
+                    elim.obs_dim_name, elim.plate_dim_name
+                );
+            }
+            let _ = write!(out, "\n- Exact conditional reconstruction enabled");
+        } else if let Some(bij) = plan.bijectors.iter().find(|b| b.var == var.id) {
+            let _ = write!(
+                out,
+                "\n\nPass 6 bijector: `{}`",
+                format_bijector_kind(&bij.bijector)
+            );
+        }
+    }
+
+    out
+}
+
+fn format_support(model: &Model, support: &Support) -> String {
+    match support {
+        Support::Real => "Real".to_owned(),
+        Support::Lower(_) => "Lower".to_owned(),
+        Support::Upper(_) => "Upper".to_owned(),
+        Support::Interval(_, _) => "Interval".to_owned(),
+        Support::Ordered(d) => format!(
+            "Ordered[{}]",
+            model.dim(*d).map_or("?", |x| x.name.as_str())
+        ),
+        Support::Simplex(d) => format!(
+            "Simplex[{}]",
+            model.dim(*d).map_or("?", |x| x.name.as_str())
+        ),
+        Support::ZeroSum(d) => format!(
+            "ZeroSum[{}]",
+            model.dim(*d).map_or("?", |x| x.name.as_str())
+        ),
+        Support::CholCorr(d) => {
+            format!(
+                "CholCorr[{}]",
+                model.dim(*d).map_or("?", |x| x.name.as_str())
+            )
+        }
+        Support::Spd(d) => format!("Spd[{}]", model.dim(*d).map_or("?", |x| x.name.as_str())),
+        Support::Finite(d) => format!("Finite[{}]", model.dim(*d).map_or("?", |x| x.name.as_str())),
+        Support::UnitVector(d) => format!(
+            "UnitVector[{}]",
+            model.dim(*d).map_or("?", |x| x.name.as_str())
+        ),
+    }
+}
+
+const fn format_stage(stage: Stage) -> &'static str {
+    match stage {
+        Stage::Static => "Static",
+        Stage::Data => "Data",
+        Stage::Param => "Param",
+        Stage::Draw => "Draw",
+    }
+}
+
+const fn format_bijector_kind(kind: &BijectorKind) -> &'static str {
+    match kind {
+        BijectorKind::LowerExp { .. } => "Exp",
+        BijectorKind::UpperNegExp { .. } => "NegExp",
+        BijectorKind::IntervalLogit { .. } => "Logit",
+        BijectorKind::Simplex { .. } => "Simplex",
+        BijectorKind::OrderedExp { .. } => "OrderedExp",
+        BijectorKind::ZeroSum { .. } => "ZeroSum",
+        BijectorKind::CholCorr { .. } => "CholCorr",
+        BijectorKind::SpdChol { .. } => "SpdChol",
+        BijectorKind::UnitVector { .. } => "UnitVector",
+        BijectorKind::Identity => "Id",
+    }
+}

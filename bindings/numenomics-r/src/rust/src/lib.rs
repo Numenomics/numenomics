@@ -627,10 +627,13 @@ fn r_sample_stan_cascade(
     )
 }
 
+mod ppl;
+
 extendr_module! {
     mod numenomics;
     fn r_sample_golden;
     fn r_sample_stan;
     fn r_sample_golden_cascade;
     fn r_sample_stan_cascade;
+    use ppl;
 }

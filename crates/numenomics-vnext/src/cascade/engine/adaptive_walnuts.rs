@@ -773,7 +773,7 @@ fn symmetrize_plate_metric(
     // Two independent orbit probes verify cross-block orbit alignment and flag any intra-block
     // coordinate orbit collisions in O(d).
     let mut p1: Vec<f64> = (0..d)
-        .map(|i| 2.0 + ((i as f64 + 1.0) * 1.618_033_988_749_895).sin())
+        .map(|i| 2.0 + ((i as f64 + 1.0) * std::f64::consts::GOLDEN_RATIO).sin())
         .collect();
     let mut p2: Vec<f64> = (0..d)
         .map(|i| 2.0 + ((i as f64 + 1.0) * core::f64::consts::E).cos())

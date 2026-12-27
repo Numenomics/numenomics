@@ -1,0 +1,18 @@
+[package]
+name = "numenomics-model"
+description = "Clean-slate ModelGraph v2 IR for the Numenomics PPL: immutable Model, typed Density<Frame>, structured LinOp/LogQuad normal form, Rewrite<A, B> certificates, canonical SHA-256 hashing, and strict dim/stage/support checker (portable to wasm32)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

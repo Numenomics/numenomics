@@ -255,32 +255,26 @@ pub fn parse_info(text: &str) -> IrResult<StanInfo> {
         message: e.to_string(),
     })?;
     let dims = |key: &str| -> BTreeMap<String, usize> {
-        v.get(key)
-            .and_then(Json::as_object)
-            .map(|o| {
-                o.iter()
-                    .map(|(k, x)| {
-                        (
-                            k.clone(),
-                            x.get("dimensions")
-                                .and_then(Json::as_u64)
-                                .and_then(|d| usize::try_from(d).ok())
-                                .unwrap_or(0),
-                        )
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
+        v.get(key).and_then(Json::as_object).map_or_default(|o| {
+            o.iter()
+                .map(|(k, x)| {
+                    (
+                        k.clone(),
+                        x.get("dimensions")
+                            .and_then(Json::as_u64)
+                            .and_then(|d| usize::try_from(d).ok())
+                            .unwrap_or(0),
+                    )
+                })
+                .collect()
+        })
     };
     let strings = |key: &str| -> Vec<String> {
-        v.get(key)
-            .and_then(Json::as_array)
-            .map(|a| {
-                a.iter()
-                    .filter_map(|x| x.as_str().map(String::from))
-                    .collect()
-            })
-            .unwrap_or_default()
+        v.get(key).and_then(Json::as_array).map_or_default(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(String::from))
+                .collect()
+        })
     };
     Ok(StanInfo {
         parameters: dims("parameters"),

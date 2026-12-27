@@ -1,0 +1,328 @@
+//! Canonical proof-carrying rewrite certificate format for `ModelGraph` v2.
+
+use numenomics_model::{CanonicalEncoder, ContentHash, DimId, ExprId, FactorId, VarId};
+use serde::{Deserialize, Serialize};
+
+/// Canonical rule identifier for Pass 4 block-diagonal Gaussian elimination.
+pub const RULE_LOGQUAD_BLOCK_DIAG: &str = "logquad.block_diag_eliminate";
+
+/// Canonical Lean 4 theorem proved in `pudding/lean/src/NumenomicsPPL/LogQuad.lean`.
+pub const THEOREM_LOGQUAD_BLOCK_DIAG: &str = "NumenomicsPPL.logQuad_blockDiag_sound";
+
+/// Canonical rule identifier for Pass 5 automatic Gaussian non-centering.
+pub const RULE_NON_CENTER: &str = "non_center_chart";
+
+/// Canonical Lean 4 theorem proved in `pudding/lean/src/NumenomicsPPL/NonCenter.lean`.
+pub const THEOREM_NON_CENTER: &str = "NumenomicsPPL.nonCenter_sound";
+
+/// Canonical rule identifier for Pass 3 exact HMM forward discrete marginalization.
+pub const RULE_HMM_MARGINAL: &str = "hmm.forward_marginal";
+
+/// Canonical Lean 4 theorem proved in `pudding/lean/src/NumenomicsPPL/HmmMarginal.lean`.
+pub const THEOREM_HMM_MARGINAL: &str = "NumenomicsPPL.hmm_marginal_sound";
+
+/// Canonical rule identifier for Pass 4 multivariate `BlockDiag(k)` varying-slopes elimination.
+pub const RULE_LOGQUAD_BLOCK_DIAG_MV: &str = "logquad.block_diag_mv_eliminate";
+
+/// Canonical Lean 4 theorem proved in `pudding/lean/src/NumenomicsPPL/LogQuadMv.lean`.
+pub const THEOREM_LOGQUAD_BLOCK_DIAG_MV: &str = "NumenomicsPPL.logQuad_blockDiag_mv_sound";
+
+/// How observed data indexes into an eliminated Gaussian plate variable `alpha[plate_dim]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ObsIndexSpec {
+    /// Direct 1-to-1 indexing on the same plate: `observe y[g] ~ normal(alpha[g], sigma)`.
+    DirectPlate,
+    /// Many-to-one hierarchical indexing via a typed `IndexMap`:
+    /// `observe y[i] ~ normal(alpha[index_map[i]], sigma)`.
+    IndexedMap {
+        /// Observation plate dimension (`Obs`).
+        obs_dim: DimId,
+        /// Validated `Index(plate_dim)[obs_dim]` data variable.
+        index_map_var: VarId,
+    },
+}
+
+impl ObsIndexSpec {
+    pub(crate) fn encode_canonical(&self, enc: &mut CanonicalEncoder) {
+        match *self {
+            Self::DirectPlate => enc.write_tag(0),
+            Self::IndexedMap {
+                obs_dim,
+                index_map_var,
+            } => {
+                enc.write_tag(1);
+                enc.write_u32(obs_dim.0);
+                enc.write_u32(index_map_var.0);
+            }
+        }
+    }
+}
+
+/// Witness payload for [`THEOREM_LOGQUAD_BLOCK_DIAG`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogQuadBlockDiagWitness {
+    /// Eliminated latent Gaussian vector variable (`alpha[plate_dim]`).
+    pub eliminated_var: VarId,
+    /// Plate dimension over which `eliminated_var` is conditionally independent.
+    pub plate_dim: DimId,
+    /// Factor ID of the Gaussian prior `alpha[g] ~ normal(prior_mean, prior_sd)`.
+    pub prior_factor_id: FactorId,
+    /// Factor ID of the Gaussian observation likelihood `observe y[...] ~ normal(alpha[...], obs_sd)`.
+    pub obs_factor_id: FactorId,
+    /// Direct plate vs. hierarchical `IndexMap` indexing.
+    pub obs_index: ObsIndexSpec,
+    /// Prior mean expression `mu`.
+    pub prior_mean: ExprId,
+    /// Prior standard deviation expression `tau` (must be algebraically strictly positive).
+    pub prior_sd: ExprId,
+    /// Observed response data variable `y`.
+    pub obs_var: VarId,
+    /// Observation standard deviation expression `sigma` or `se[g]` (algebraically strictly positive).
+    pub obs_sd: ExprId,
+    /// Replacement marginal factor ID in the post-rewrite density.
+    pub marginal_factor_id: FactorId,
+    /// Flat word-array Tono certificate proving strict posterior precision
+    /// (`1/tau^2 + n_g/sigma^2 > 0`).
+    pub precision_tono_cert: Vec<i64>,
+}
+
+impl LogQuadBlockDiagWitness {
+    pub(crate) fn encode_canonical(&self, enc: &mut CanonicalEncoder) {
+        enc.write_u32(self.eliminated_var.0);
+        enc.write_u32(self.plate_dim.0);
+        enc.write_u32(self.prior_factor_id.0);
+        enc.write_u32(self.obs_factor_id.0);
+        self.obs_index.encode_canonical(enc);
+        enc.write_u32(self.prior_mean.0);
+        enc.write_u32(self.prior_sd.0);
+        enc.write_u32(self.obs_var.0);
+        enc.write_u32(self.obs_sd.0);
+        enc.write_u32(self.marginal_factor_id.0);
+        enc.write_slice(&self.precision_tono_cert, |e, &word| e.write_i64(word));
+    }
+}
+
+/// Witness payload for [`THEOREM_NON_CENTER`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NonCenterWitness {
+    /// Original centered hierarchical latent variable (`theta[plate_dim]`).
+    pub centered_var: VarId,
+    /// Fresh standardized latent variable (`z[plate_dim] ~ normal(0, 1)`).
+    pub non_centered_var: VarId,
+    /// Plate dimension over which `centered_var` is independent.
+    pub plate_dim: DimId,
+    /// Factor ID of the original centered prior `theta[g] ~ normal(loc, scale)`.
+    pub prior_factor_id: FactorId,
+    /// Factor ID of the replacement standardized prior `z[g] ~ normal(0, 1)`.
+    pub std_prior_factor_id: FactorId,
+    /// Location expression `mu`.
+    pub loc: ExprId,
+    /// Scale expression `sigma` (must be algebraically strictly positive).
+    pub scale: ExprId,
+}
+
+impl NonCenterWitness {
+    pub(crate) fn encode_canonical(&self, enc: &mut CanonicalEncoder) {
+        enc.write_u32(self.centered_var.0);
+        enc.write_u32(self.non_centered_var.0);
+        enc.write_u32(self.plate_dim.0);
+        enc.write_u32(self.prior_factor_id.0);
+        enc.write_u32(self.std_prior_factor_id.0);
+        enc.write_u32(self.loc.0);
+        enc.write_u32(self.scale.0);
+    }
+}
+
+/// Witness payload for [`THEOREM_HMM_MARGINAL`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HmmMarginalWitness {
+    /// Eliminated 1D `Finite(state_dim)` latent state sequence (`z[time_dim]`).
+    pub discrete_var: VarId,
+    /// Ordered sequence dimension (`DimKind::Seq`).
+    pub time_dim: DimId,
+    /// Discrete state dimension.
+    pub state_dim: DimId,
+    /// Factor ID of the Markov transition factor `z[t] ~ categorical(select(...))`.
+    pub transition_factor: FactorId,
+    /// Factor ID of the Normal emission factor `observe y[t] ~ normal(mu[z[t]], sigma[...])`.
+    pub emission_factor: FactorId,
+    /// Initial state distribution variable `pi: simplex[state_dim]`.
+    pub init_probs_var: VarId,
+    /// Transition matrix variable `trans: simplex[state_dim][state_dim]`.
+    pub trans_var: VarId,
+    /// State emission mean vector `mu: real[state_dim]`.
+    pub emission_mu_var: VarId,
+    /// Emission standard deviation variable (`sigma: positive` or `sigma: positive[state_dim]`).
+    pub emission_sigma_var: VarId,
+    /// Replacement marginalized HMM likelihood factor ID in `post`.
+    pub marginal_factor: FactorId,
+}
+
+impl HmmMarginalWitness {
+    pub(crate) fn encode_canonical(&self, enc: &mut CanonicalEncoder) {
+        enc.write_u32(self.discrete_var.0);
+        enc.write_u32(self.time_dim.0);
+        enc.write_u32(self.state_dim.0);
+        enc.write_u32(self.transition_factor.0);
+        enc.write_u32(self.emission_factor.0);
+        enc.write_u32(self.init_probs_var.0);
+        enc.write_u32(self.trans_var.0);
+        enc.write_u32(self.emission_mu_var.0);
+        enc.write_u32(self.emission_sigma_var.0);
+        enc.write_u32(self.marginal_factor.0);
+    }
+}
+
+fn encode_opt_var(enc: &mut CanonicalEncoder, opt: Option<VarId>) {
+    match opt {
+        None => enc.write_tag(0),
+        Some(v) => {
+            enc.write_tag(1);
+            enc.write_u32(v.0);
+        }
+    }
+}
+
+/// Witness payload for [`THEOREM_LOGQUAD_BLOCK_DIAG_MV`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogQuadBlockDiagMvWitness {
+    /// Eliminated 2D `Real[group_dim, feature_dim]` latent varying-slopes variable.
+    pub eliminated_var: VarId,
+    /// Group plate dimension (`Group`).
+    pub group_dim: DimId,
+    /// Feature dimension (`K`).
+    pub feature_dim: DimId,
+    /// Factor ID of the multivariate Gaussian prior `beta[g] ~ mv_normal_chol(mu, L_cov)`.
+    pub prior_factor: FactorId,
+    /// Factor ID of the observation factor `observe y[i] ~ normal(dot(X[i], beta[group[i]]), sigma)`.
+    pub obs_factor: FactorId,
+    /// Replacement marginal factor ID in the post-rewrite density.
+    pub marginal_factor: FactorId,
+    /// Prior mean vector variable `mu: real[feature_dim]`.
+    pub prior_mu_var: VarId,
+    /// Optional prior scale vector variable `tau: positive[feature_dim]`.
+    pub prior_tau_var: Option<VarId>,
+    /// Optional prior Cholesky correlation factor variable `l_omega: chol_corr[feature_dim]`.
+    pub prior_chol_corr_var: Option<VarId>,
+    /// Observation standard deviation variable `sigma: positive`.
+    pub obs_sigma_var: VarId,
+    /// Design matrix data variable `X: real[obs_dim, feature_dim]`.
+    pub design_var: VarId,
+    /// Group index map data variable `group: index[group_dim][obs_dim]`.
+    pub group_map_var: VarId,
+    /// Observed response data variable `y: real[obs_dim]`.
+    pub obs_y_var: VarId,
+}
+
+impl LogQuadBlockDiagMvWitness {
+    pub(crate) fn encode_canonical(&self, enc: &mut CanonicalEncoder) {
+        enc.write_u32(self.eliminated_var.0);
+        enc.write_u32(self.group_dim.0);
+        enc.write_u32(self.feature_dim.0);
+        enc.write_u32(self.prior_factor.0);
+        enc.write_u32(self.obs_factor.0);
+        enc.write_u32(self.marginal_factor.0);
+        enc.write_u32(self.prior_mu_var.0);
+        encode_opt_var(enc, self.prior_tau_var);
+        encode_opt_var(enc, self.prior_chol_corr_var);
+        enc.write_u32(self.obs_sigma_var.0);
+        enc.write_u32(self.design_var.0);
+        enc.write_u32(self.group_map_var.0);
+        enc.write_u32(self.obs_y_var.0);
+    }
+}
+
+/// Rule-specific structural witness carried inside a [`RewriteCertificate`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CertWitness {
+    /// Block-diagonal Gaussian elimination (`NumenomicsPPL.logQuad_blockDiag_sound`).
+    LogQuadBlockDiag(LogQuadBlockDiagWitness),
+    /// Automatic Gaussian non-centering (`NumenomicsPPL.nonCenter_sound`).
+    NonCenter(NonCenterWitness),
+    /// Exact HMM forward discrete marginalization (`NumenomicsPPL.hmm_marginal_sound`).
+    HmmMarginal(HmmMarginalWitness),
+    /// Multivariate `BlockDiag(k)` varying-slopes elimination
+    /// (`NumenomicsPPL.logQuad_blockDiag_mv_sound`).
+    LogQuadBlockDiagMv(LogQuadBlockDiagMvWitness),
+}
+
+impl CertWitness {
+    pub(crate) fn encode_canonical(&self, enc: &mut CanonicalEncoder) {
+        match self {
+            Self::LogQuadBlockDiag(w) => {
+                enc.write_tag(0);
+                w.encode_canonical(enc);
+            }
+            Self::NonCenter(w) => {
+                enc.write_tag(1);
+                w.encode_canonical(enc);
+            }
+            Self::HmmMarginal(w) => {
+                enc.write_tag(2);
+                w.encode_canonical(enc);
+            }
+            Self::LogQuadBlockDiagMv(w) => {
+                enc.write_tag(3);
+                w.encode_canonical(enc);
+            }
+        }
+    }
+}
+
+/// Tamper-evident certificate emitted by the untrusted optimizer and replayed
+/// by [`crate::verify_certificate`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RewriteCertificate {
+    /// Rewrite rule ID.
+    pub rule_id: String,
+    /// Qualified Lean 4 theorem name proved in `pudding`.
+    pub theorem: String,
+    /// Content hash of the originating Level 1 `Model`.
+    pub model_hash: ContentHash,
+    /// Content hash of the pre-rewrite `Density<Constrained>`.
+    pub pre_density_hash: ContentHash,
+    /// Content hash of the post-rewrite `Density<Constrained>`.
+    pub post_density_hash: ContentHash,
+    /// Minimal structural witness checked by the trusted kernel.
+    pub witness: CertWitness,
+    /// SHA-256 digest binding every field of this certificate.
+    pub digest: ContentHash,
+}
+
+impl RewriteCertificate {
+    /// Creates and cryptographically seals a new [`RewriteCertificate`].
+    #[must_use]
+    pub fn seal(
+        rule_id: impl Into<String>,
+        theorem: impl Into<String>,
+        model_hash: ContentHash,
+        pre_density_hash: ContentHash,
+        post_density_hash: ContentHash,
+        witness: CertWitness,
+    ) -> Self {
+        let mut cert = Self {
+            rule_id: rule_id.into(),
+            theorem: theorem.into(),
+            model_hash,
+            pre_density_hash,
+            post_density_hash,
+            witness,
+            digest: ContentHash::default(),
+        };
+        cert.digest = cert.compute_digest();
+        cert
+    }
+
+    /// Recomputes the canonical SHA-256 digest over all certificate payload fields.
+    #[must_use]
+    pub fn compute_digest(&self) -> ContentHash {
+        let mut enc = CanonicalEncoder::new("numenomics.cert.v2");
+        enc.write_str(&self.rule_id);
+        enc.write_str(&self.theorem);
+        enc.write_slice(&self.model_hash.0, |e, &b| e.write_tag(b));
+        enc.write_slice(&self.pre_density_hash.0, |e, &b| e.write_tag(b));
+        enc.write_slice(&self.post_density_hash.0, |e, &b| e.write_tag(b));
+        self.witness.encode_canonical(&mut enc);
+        enc.finish_hash()
+    }
+}

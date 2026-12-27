@@ -799,6 +799,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "numenomics-cert"
+version = "0.5.3"
+dependencies = [
+ "numenomics-model",
+ "serde",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "numenomics-cert-pdmp"
 version = "0.5.3"
 dependencies = [
@@ -809,6 +818,21 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "numenomics-cli"
+version = "0.5.3"
+dependencies = [
+ "numenomics-cert",
+ "numenomics-core",
+ "numenomics-lower",
+ "numenomics-model",
+ "numenomics-passes",
+ "numenomics-ref",
+ "numenomics-stan-import",
+ "numenomics-syntax",
+ "serde_json",
 ]
 
 [[package]]
@@ -894,6 +918,62 @@ name = "numenomics-kernels"
 version = "0.5.3"
 
 [[package]]
+name = "numenomics-lower"
+version = "0.5.3"
+dependencies = [
+ "numenomics-algo",
+ "numenomics-cert",
+ "numenomics-core",
+ "numenomics-diag",
+ "numenomics-model",
+ "numenomics-passes",
+ "numenomics-ref",
+ "numenomics-syntax",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "numenomics-lsp"
+version = "0.5.3"
+dependencies = [
+ "numenomics-model",
+ "numenomics-passes",
+ "numenomics-syntax",
+ "serde_json",
+]
+
+[[package]]
+name = "numenomics-model"
+version = "0.5.3"
+dependencies = [
+ "serde",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "numenomics-passes"
+version = "0.5.3"
+dependencies = [
+ "numenomics-cert",
+ "numenomics-core",
+ "numenomics-model",
+ "numenomics-ref",
+ "numenomics-syntax",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "numenomics-ref"
+version = "0.5.3"
+dependencies = [
+ "numenomics-model",
+ "numenomics-syntax",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "numenomics-sbi"
 version = "0.5.3"
 dependencies = [
@@ -916,6 +996,25 @@ dependencies = [
  "numenomics-core",
  "serde",
  "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "numenomics-stan-import"
+version = "0.5.3"
+dependencies = [
+ "numenomics-model",
+ "numenomics-passes",
+ "numenomics-ref",
+ "numenomics-syntax",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "numenomics-syntax"
+version = "0.5.3"
+dependencies = [
+ "numenomics-model",
  "thiserror 2.0.21",
 ]
 
@@ -953,8 +1052,13 @@ name = "numenomics-wasm"
 version = "0.5.3"
 dependencies = [
  "numenomics-algo",
+ "numenomics-cert",
  "numenomics-core",
  "numenomics-diag",
+ "numenomics-model",
+ "numenomics-passes",
+ "numenomics-stan-import",
+ "numenomics-syntax",
  "serde",
  "serde_json",
  "wasm-bindgen",

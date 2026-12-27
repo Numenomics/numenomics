@@ -1,0 +1,631 @@
+//! Recursive-descent parser for the directly supported Stan / `brms` subset.
+
+use crate::StanImportError;
+use crate::ast::{
+    StanBaseType, StanBinOp, StanConstraint, StanDecl, StanExpr, StanNum, StanProgram, StanStmt,
+    StanTrunc, StanType, StanUnOp,
+};
+use crate::lexer::{Token, TokenKind, lex};
+
+pub(crate) fn parse_stan(source: &str) -> Result<StanProgram, StanImportError> {
+    let tokens = lex(source)?;
+    let mut parser = Parser { tokens, pos: 0 };
+    parser.parse_program()
+}
+
+struct Parser {
+    tokens: Vec<Token>,
+    pos: usize,
+}
+
+impl Parser {
+    fn peek(&self) -> &Token {
+        self.tokens
+            .get(self.pos)
+            .unwrap_or_else(|| self.tokens.last().expect("lexer always appends Eof"))
+    }
+
+    fn peek_at(&self, offset: usize) -> &Token {
+        self.tokens
+            .get(self.pos + offset)
+            .unwrap_or_else(|| self.tokens.last().expect("lexer always appends Eof"))
+    }
+
+    fn advance(&mut self) -> Token {
+        let tok = self.peek().clone();
+        if self.pos + 1 < self.tokens.len() {
+            self.pos += 1;
+        }
+        tok
+    }
+
+    fn expect(&mut self, expected: &TokenKind, what: &str) -> Result<Token, StanImportError> {
+        if &self.peek().kind == expected {
+            Ok(self.advance())
+        } else {
+            let tok = self.peek();
+            Err(StanImportError::Parse {
+                line: tok.line,
+                message: format!("expected {what}, found {:?}", tok.kind),
+            })
+        }
+    }
+
+    fn expect_ident(&mut self, what: &str) -> Result<(String, usize), StanImportError> {
+        if let TokenKind::Ident(_) = &self.peek().kind {
+            let tok = self.advance();
+            if let TokenKind::Ident(s) = tok.kind {
+                Ok((s, tok.line))
+            } else {
+                unreachable!()
+            }
+        } else {
+            let tok = self.peek();
+            Err(StanImportError::Parse {
+                line: tok.line,
+                message: format!("expected {what}, found {:?}", tok.kind),
+            })
+        }
+    }
+
+    fn match_kind(&mut self, kind: &TokenKind) -> bool {
+        if &self.peek().kind == kind {
+            self.advance();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn is_type_start(&self) -> bool {
+        matches!(
+            &self.peek().kind,
+            TokenKind::Ident(s)
+                if matches!(
+                    s.as_str(),
+                    "array"
+                        | "int"
+                        | "real"
+                        | "vector"
+                        | "row_vector"
+                        | "matrix"
+                        | "simplex"
+                        | "ordered"
+                        | "positive_ordered"
+                        | "cholesky_factor_corr"
+                )
+        )
+    }
+
+    fn parse_program(&mut self) -> Result<StanProgram, StanImportError> {
+        let mut program = StanProgram::default();
+        while self.peek().kind != TokenKind::Eof {
+            let (kw, line) = self.expect_ident("Stan block keyword")?;
+            match kw.as_str() {
+                "functions" => {
+                    return Err(StanImportError::Unsupported {
+                        line,
+                        construct: "functions".into(),
+                        hint: "custom Stan/C++ user-defined functions are not supported by the direct importer; rewrite them as .num submodels or inline expressions".into(),
+                    });
+                }
+                "data" => {
+                    self.expect(&TokenKind::LBrace, "`{`")?;
+                    while self.peek().kind != TokenKind::RBrace {
+                        if self.peek().kind == TokenKind::Eof {
+                            return Err(StanImportError::Parse {
+                                line,
+                                message: "unterminated `data` block".into(),
+                            });
+                        }
+                        program.data.push(self.parse_decl()?);
+                    }
+                    self.expect(&TokenKind::RBrace, "`}`")?;
+                }
+                "transformed" => {
+                    let (sub, sub_line) = self.expect_ident("`data` or `parameters`")?;
+                    match sub.as_str() {
+                        "data" => {
+                            program.transformed_data.extend(self.parse_stmt_block()?);
+                        }
+                        "parameters" => {
+                            program
+                                .transformed_parameters
+                                .extend(self.parse_stmt_block()?);
+                        }
+                        other => {
+                            return Err(StanImportError::Parse {
+                                line: sub_line,
+                                message: format!("unexpected block `transformed {other}`"),
+                            });
+                        }
+                    }
+                }
+                "parameters" => {
+                    self.expect(&TokenKind::LBrace, "`{`")?;
+                    while self.peek().kind != TokenKind::RBrace {
+                        if self.peek().kind == TokenKind::Eof {
+                            return Err(StanImportError::Parse {
+                                line,
+                                message: "unterminated `parameters` block".into(),
+                            });
+                        }
+                        program.parameters.push(self.parse_decl()?);
+                    }
+                    self.expect(&TokenKind::RBrace, "`}`")?;
+                }
+                "model" => {
+                    program.model.extend(self.parse_stmt_block()?);
+                }
+                "generated" => {
+                    let (sub, sub_line) = self.expect_ident("`quantities`")?;
+                    if sub != "quantities" {
+                        return Err(StanImportError::Parse {
+                            line: sub_line,
+                            message: format!(
+                                "expected `generated quantities`, found `generated {sub}`"
+                            ),
+                        });
+                    }
+                    program
+                        .generated_quantities
+                        .extend(self.parse_stmt_block()?);
+                }
+                other => {
+                    return Err(StanImportError::Unsupported {
+                        line,
+                        construct: other.to_owned(),
+                        hint: "expected a standard Stan block (`data`, `parameters`, `transformed parameters`, `model`, `generated quantities`)".into(),
+                    });
+                }
+            }
+        }
+        Ok(program)
+    }
+
+    fn parse_stmt_block(&mut self) -> Result<Vec<StanStmt>, StanImportError> {
+        let open = self.expect(&TokenKind::LBrace, "`{`")?;
+        let mut stmts = Vec::new();
+        while self.peek().kind != TokenKind::RBrace {
+            if self.peek().kind == TokenKind::Eof {
+                return Err(StanImportError::Parse {
+                    line: open.line,
+                    message: "unterminated `{` block".into(),
+                });
+            }
+            stmts.push(self.parse_stmt()?);
+        }
+        self.expect(&TokenKind::RBrace, "`}`")?;
+        Ok(stmts)
+    }
+
+    fn parse_decl(&mut self) -> Result<StanDecl, StanImportError> {
+        let line = self.peek().line;
+        let mut ty = self.parse_type()?;
+        let (name, _) = self.expect_ident("variable name")?;
+
+        // Support legacy array declaration syntax: `int<lower=1, upper=School> school[Obs];`
+        if self.match_kind(&TokenKind::LBracket) {
+            let legacy_dims = self.parse_expr_list(&TokenKind::RBracket)?;
+            ty.array_dims.extend(legacy_dims);
+        }
+
+        let init = if self.match_kind(&TokenKind::Eq) {
+            Some(self.parse_expr(0)?)
+        } else {
+            None
+        };
+        self.expect(&TokenKind::Semi, "`;`")?;
+        Ok(StanDecl {
+            ty,
+            name,
+            init,
+            line,
+        })
+    }
+
+    fn parse_type(&mut self) -> Result<StanType, StanImportError> {
+        let mut array_dims = Vec::new();
+        let (mut kw, mut line) = self.expect_ident("Stan type")?;
+        if kw == "array" {
+            self.expect(&TokenKind::LBracket, "`[`")?;
+            array_dims = self.parse_expr_list(&TokenKind::RBracket)?;
+            (kw, line) = self.expect_ident("array element type")?;
+        }
+
+        let base = match kw.as_str() {
+            "int" => StanBaseType::Int,
+            "real" => StanBaseType::Real,
+            "vector" => StanBaseType::Vector,
+            "row_vector" => StanBaseType::RowVector,
+            "matrix" => StanBaseType::Matrix,
+            "simplex" => StanBaseType::Simplex,
+            "ordered" => StanBaseType::Ordered,
+            "positive_ordered" => StanBaseType::PositiveOrdered,
+            "cholesky_factor_corr" => StanBaseType::CholeskyFactorCorr,
+            other => {
+                return Err(StanImportError::Unsupported {
+                    line,
+                    construct: other.to_owned(),
+                    hint: "use supported scalar/array/vector/matrix/simplex/ordered Stan types or author the model directly in .num".into(),
+                });
+            }
+        };
+
+        let constraint = if self.match_kind(&TokenKind::LAngle) {
+            self.parse_constraint()?
+        } else {
+            StanConstraint::default()
+        };
+
+        let type_dims = if self.match_kind(&TokenKind::LBracket) {
+            self.parse_expr_list(&TokenKind::RBracket)?
+        } else {
+            Vec::new()
+        };
+
+        Ok(StanType {
+            base,
+            constraint,
+            type_dims,
+            array_dims,
+        })
+    }
+
+    fn parse_constraint(&mut self) -> Result<StanConstraint, StanImportError> {
+        let mut constraint = StanConstraint::default();
+        loop {
+            let (bound, line) = self.expect_ident("constraint name (`lower` or `upper`)")?;
+            self.expect(&TokenKind::Eq, "`=`")?;
+            let expr = self.parse_constraint_expr()?;
+            match bound.as_str() {
+                "lower" => constraint.lower = Some(expr),
+                "upper" => constraint.upper = Some(expr),
+                other => {
+                    return Err(StanImportError::Unsupported {
+                        line,
+                        construct: format!("constraint `{other}`"),
+                        hint: "only `<lower=..., upper=...>` bounds are supported by the direct Stan importer".into(),
+                    });
+                }
+            }
+            if !self.match_kind(&TokenKind::Comma) {
+                break;
+            }
+        }
+        self.expect(&TokenKind::RAngle, "`>`")?;
+        Ok(constraint)
+    }
+
+    /// Parses a bound expression inside `<lower=..., upper=...>`, stopping before `,` and `>`.
+    fn parse_constraint_expr(&mut self) -> Result<StanExpr, StanImportError> {
+        let mut expr = self.parse_unary_or_primary()?;
+        while matches!(
+            self.peek().kind,
+            TokenKind::Plus | TokenKind::Minus | TokenKind::Star | TokenKind::Slash
+        ) {
+            let op = match self.advance().kind {
+                TokenKind::Plus => StanBinOp::Add,
+                TokenKind::Minus => StanBinOp::Sub,
+                TokenKind::Star => StanBinOp::Mul,
+                TokenKind::Slash => StanBinOp::Div,
+                _ => unreachable!(),
+            };
+            let rhs = self.parse_unary_or_primary()?;
+            expr = StanExpr::Binary {
+                op,
+                lhs: Box::new(expr),
+                rhs: Box::new(rhs),
+            };
+        }
+        Ok(expr)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn parse_stmt(&mut self) -> Result<StanStmt, StanImportError> {
+        if self.is_type_start() {
+            return Ok(StanStmt::Decl(self.parse_decl()?));
+        }
+
+        if let TokenKind::Ident(kw) = &self.peek().kind {
+            let line = self.peek().line;
+            match kw.as_str() {
+                "while" => {
+                    return Err(StanImportError::Unsupported {
+                        line,
+                        construct: "while".into(),
+                        hint: "replace `while` loops with bounded `for (i in 1:N)` loops or rewrite in `.num` using `scan`/`plate`".into(),
+                    });
+                }
+                "if" => {
+                    return Err(StanImportError::Unsupported {
+                        line,
+                        construct: "if".into(),
+                        hint: "replace branching `if` statements with `select(cond, then_expr, else_expr)` in `.num`".into(),
+                    });
+                }
+                "reject" | "fatal_error" | "print" => {
+                    let construct = kw.clone();
+                    return Err(StanImportError::Unsupported {
+                        line,
+                        construct,
+                        hint: "imperative runtime control/logging statements are not part of declarative `.num` models".into(),
+                    });
+                }
+                "for" => {
+                    self.advance();
+                    self.expect(&TokenKind::LParen, "`(`")?;
+                    let (var, _) = self.expect_ident("loop index variable")?;
+                    let (in_kw, in_line) = self.expect_ident("`in`")?;
+                    if in_kw != "in" {
+                        return Err(StanImportError::Parse {
+                            line: in_line,
+                            message: format!("expected `in`, found `{in_kw}`"),
+                        });
+                    }
+                    let start = self.parse_expr(0)?;
+                    self.expect(&TokenKind::Colon, "`:`")?;
+                    let end = self.parse_expr(0)?;
+                    self.expect(&TokenKind::RParen, "`)`")?;
+                    let body = if self.peek().kind == TokenKind::LBrace {
+                        self.parse_stmt_block()?
+                    } else {
+                        vec![self.parse_stmt()?]
+                    };
+                    return Ok(StanStmt::For {
+                        var,
+                        start,
+                        end,
+                        body,
+                        line,
+                    });
+                }
+                "target" if self.peek_at(1).kind == TokenKind::PlusEq => {
+                    self.advance();
+                    self.advance();
+                    let expr = self.parse_expr(0)?;
+                    self.expect(&TokenKind::Semi, "`;`")?;
+                    return Ok(StanStmt::TargetPlusEq { expr, line });
+                }
+                _ => {}
+            }
+        }
+
+        let line = self.peek().line;
+        let lhs = self.parse_expr(0)?;
+
+        match self.peek().kind {
+            TokenKind::Tilde => {
+                self.advance();
+                let (dist, _) = self.expect_ident("distribution name")?;
+                self.expect(&TokenKind::LParen, "`(`")?;
+                let args = self.parse_expr_list(&TokenKind::RParen)?;
+                let trunc = self.parse_opt_trunc()?;
+                self.expect(&TokenKind::Semi, "`;`")?;
+                Ok(StanStmt::Sample {
+                    target: lhs,
+                    dist,
+                    args,
+                    trunc,
+                    line,
+                })
+            }
+            TokenKind::Eq => {
+                self.advance();
+                let value = self.parse_expr(0)?;
+                self.expect(&TokenKind::Semi, "`;`")?;
+                let (target, indices) = match lhs {
+                    StanExpr::Ident(name) => (name, Vec::new()),
+                    StanExpr::Index { base, indices } => {
+                        if let StanExpr::Ident(name) = *base {
+                            (name, indices)
+                        } else {
+                            return Err(StanImportError::Parse {
+                                line,
+                                message:
+                                    "assignment target must be an identifier or indexed identifier"
+                                        .into(),
+                            });
+                        }
+                    }
+                    _ => {
+                        return Err(StanImportError::Parse {
+                            line,
+                            message: "assignment target must be an identifier".into(),
+                        });
+                    }
+                };
+                Ok(StanStmt::Assign {
+                    target,
+                    indices,
+                    value,
+                    line,
+                })
+            }
+            TokenKind::PlusEq => {
+                self.advance();
+                let expr = self.parse_expr(0)?;
+                self.expect(&TokenKind::Semi, "`;`")?;
+                if let StanExpr::Ident(name) = lhs {
+                    Ok(StanStmt::VarPlusEq { name, expr, line })
+                } else {
+                    Err(StanImportError::Unsupported {
+                        line,
+                        construct: "+=".into(),
+                        hint: "only `target +=` and scalar accumulator `lprior +=` statements are supported".into(),
+                    })
+                }
+            }
+            _ => {
+                let tok = self.peek();
+                Err(StanImportError::Unsupported {
+                    line: tok.line,
+                    construct: format!("{lhs:?}"),
+                    hint: "expected `~`, `=`, or `+=` statement; unsupported Stan statements must be rewritten in `.num`".into(),
+                })
+            }
+        }
+    }
+
+    fn parse_opt_trunc(&mut self) -> Result<Option<StanTrunc>, StanImportError> {
+        if !(matches!(&self.peek().kind, TokenKind::Ident(s) if s == "T")
+            && self.peek_at(1).kind == TokenKind::LBracket)
+        {
+            return Ok(None);
+        }
+        self.advance(); // consume `T`
+        self.advance(); // consume `[`
+        let lower = if self.peek().kind == TokenKind::Comma {
+            None
+        } else {
+            Some(self.parse_expr(0)?)
+        };
+        self.expect(&TokenKind::Comma, "`,`")?;
+        let upper = if self.peek().kind == TokenKind::RBracket {
+            None
+        } else {
+            Some(self.parse_expr(0)?)
+        };
+        self.expect(&TokenKind::RBracket, "`]`")?;
+        Ok(Some(StanTrunc { lower, upper }))
+    }
+
+    fn parse_expr_list(&mut self, closing: &TokenKind) -> Result<Vec<StanExpr>, StanImportError> {
+        let mut items = Vec::new();
+        if &self.peek().kind == closing {
+            self.advance();
+            return Ok(items);
+        }
+        loop {
+            items.push(self.parse_expr(0)?);
+            if !self.match_kind(&TokenKind::Comma) {
+                break;
+            }
+        }
+        self.expect(closing, "closing delimiter")?;
+        Ok(items)
+    }
+
+    fn parse_expr(&mut self, min_bp: u8) -> Result<StanExpr, StanImportError> {
+        let mut lhs = self.parse_unary_or_primary()?;
+
+        while let Some((op, l_bp, r_bp)) = infix_bp(&self.peek().kind) {
+            if l_bp < min_bp {
+                break;
+            }
+            self.advance();
+            let rhs = self.parse_expr(r_bp)?;
+            lhs = StanExpr::Binary {
+                op,
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+            };
+        }
+
+        Ok(lhs)
+    }
+
+    fn parse_unary_or_primary(&mut self) -> Result<StanExpr, StanImportError> {
+        let expr = match self.peek().kind.clone() {
+            TokenKind::Minus => {
+                self.advance();
+                StanExpr::Unary {
+                    op: StanUnOp::Neg,
+                    expr: Box::new(self.parse_expr(14)?),
+                }
+            }
+            TokenKind::Bang => {
+                self.advance();
+                StanExpr::Unary {
+                    op: StanUnOp::Not,
+                    expr: Box::new(self.parse_expr(14)?),
+                }
+            }
+            TokenKind::Int(n) => {
+                self.advance();
+                StanExpr::Num(StanNum::Int(n))
+            }
+            TokenKind::Float(v, raw) => {
+                self.advance();
+                StanExpr::Num(StanNum::Float(v, raw))
+            }
+            TokenKind::Ident(name) => {
+                self.advance();
+                if self.match_kind(&TokenKind::LParen) {
+                    self.parse_call_args(name)?
+                } else {
+                    StanExpr::Ident(name)
+                }
+            }
+            TokenKind::LParen => {
+                self.advance();
+                let inner = self.parse_expr(0)?;
+                self.expect(&TokenKind::RParen, "`)`")?;
+                StanExpr::Paren(Box::new(inner))
+            }
+            _ => {
+                let tok = self.peek();
+                return Err(StanImportError::Parse {
+                    line: tok.line,
+                    message: format!("unexpected token {:?} in expression", tok.kind),
+                });
+            }
+        };
+
+        // Postfix indexing `a[i]` / `a[i, j]`
+        let mut cur = expr;
+        while self.match_kind(&TokenKind::LBracket) {
+            let indices = self.parse_expr_list(&TokenKind::RBracket)?;
+            cur = StanExpr::Index {
+                base: Box::new(cur),
+                indices,
+            };
+        }
+        Ok(cur)
+    }
+
+    fn parse_call_args(&mut self, name: String) -> Result<StanExpr, StanImportError> {
+        if self.match_kind(&TokenKind::RParen) {
+            return Ok(StanExpr::Call {
+                name,
+                args: Vec::new(),
+            });
+        }
+        let first = self.parse_expr(0)?;
+        if self.match_kind(&TokenKind::Bar) {
+            let args = self.parse_expr_list(&TokenKind::RParen)?;
+            return Ok(StanExpr::DistCall {
+                name,
+                value: Box::new(first),
+                args,
+            });
+        }
+        let mut args = vec![first];
+        while self.match_kind(&TokenKind::Comma) {
+            args.push(self.parse_expr(0)?);
+        }
+        self.expect(&TokenKind::RParen, "`)`")?;
+        Ok(StanExpr::Call { name, args })
+    }
+}
+
+fn infix_bp(kind: &TokenKind) -> Option<(StanBinOp, u8, u8)> {
+    match kind {
+        TokenKind::OrOr => Some((StanBinOp::Or, 1, 2)),
+        TokenKind::AndAnd => Some((StanBinOp::And, 3, 4)),
+        TokenKind::EqEq => Some((StanBinOp::Eq, 5, 6)),
+        TokenKind::BangEq => Some((StanBinOp::Ne, 5, 6)),
+        TokenKind::LAngle => Some((StanBinOp::Lt, 7, 8)),
+        TokenKind::LtEq => Some((StanBinOp::Le, 7, 8)),
+        TokenKind::RAngle => Some((StanBinOp::Gt, 7, 8)),
+        TokenKind::GtEq => Some((StanBinOp::Ge, 7, 8)),
+        TokenKind::Plus => Some((StanBinOp::Add, 9, 10)),
+        TokenKind::Minus => Some((StanBinOp::Sub, 9, 10)),
+        TokenKind::Star => Some((StanBinOp::Mul, 11, 12)),
+        TokenKind::DotStar => Some((StanBinOp::ElMul, 11, 12)),
+        TokenKind::Slash => Some((StanBinOp::Div, 11, 12)),
+        TokenKind::DotSlash => Some((StanBinOp::ElDiv, 11, 12)),
+        TokenKind::Caret => Some((StanBinOp::Pow, 15, 14)),
+        _ => None,
+    }
+}

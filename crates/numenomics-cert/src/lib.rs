@@ -1,0 +1,28 @@
+//! Minimal trusted certificate format and replay verifier for `ModelGraph` v2.
+//!
+//! Designed under the RFC-000 Gate 2 Stop Condition: this crate is the small
+//! trusted verification kernel replayed on every compile, strictly smaller and
+//! simpler than the untrusted optimizer passes that emit its certificates.
+
+pub mod cert;
+pub mod checker;
+pub mod receipt;
+pub mod tono;
+
+pub use cert::{
+    CertWitness, HmmMarginalWitness, LogQuadBlockDiagMvWitness, LogQuadBlockDiagWitness,
+    NonCenterWitness, ObsIndexSpec, RULE_HMM_MARGINAL, RULE_LOGQUAD_BLOCK_DIAG,
+    RULE_LOGQUAD_BLOCK_DIAG_MV, RULE_NON_CENTER, RewriteCertificate, THEOREM_HMM_MARGINAL,
+    THEOREM_LOGQUAD_BLOCK_DIAG, THEOREM_LOGQUAD_BLOCK_DIAG_MV, THEOREM_NON_CENTER,
+};
+pub use checker::{CertError, verify_certificate};
+pub use receipt::{
+    AssumedEntry, AssumptionLedger, LEDGER_SCHEMA_VERSION, LedgerEntry, LedgerStatus,
+    ProvenRewriteEntry, RECEIPT_SCHEMA_VERSION, UnverifiedEntry, VerificationReceipt,
+};
+pub use tono::{
+    MAX_TONO_OPS, MAX_TONO_WORDS, OP_ASSERT_GOAL, OP_ASSUME, OP_FARKAS_COMBINE, OP_NONNEG_DIV_SQ,
+    OP_POS_INV_SQ, TONO_MAGIC, TONO_VERSION, TonoAtomKind, TonoError, TonoLinearFact,
+    TonoObligationSpec, block_diag_precision_obligation, emit_block_diag_precision_cert,
+    replay_tono_cert,
+};

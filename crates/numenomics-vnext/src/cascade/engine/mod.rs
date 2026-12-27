@@ -586,7 +586,7 @@ pub(crate) fn select_symmetry_plate_blocks(
     }
 
     let mut orbit_p1: Vec<f64> = (0..dim)
-        .map(|i| 2.0 + ((i as f64 + 1.0) * 1.618_033_988_749_895).sin())
+        .map(|i| 2.0 + ((i as f64 + 1.0) * std::f64::consts::GOLDEN_RATIO).sin())
         .collect();
     let mut orbit_p2: Vec<f64> = (0..dim)
         .map(|i| 2.0 + ((i as f64 + 1.0) * core::f64::consts::E).cos())
