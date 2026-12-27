@@ -3,13 +3,14 @@
 use crate::env::{DataEnv, ParamEnv};
 use crate::math::{
     cholesky_lower, dirichlet_logp, log_sum_exp, mv_normal_chol_logp, mv_normal_logp,
-    mv_normal_prec_logp, scalar_dist_logp, sigmoid, softplus,
+    mv_normal_prec_logp, scalar_dist_cens_logp, scalar_dist_logp, scalar_dist_trunc_logp, sigmoid,
+    softplus,
 };
 use crate::tensor::{Scalar, Tensor, compute_strides, eval_contract, unflatten};
 use numenomics_model::{
-    Atom, DimId, DistFamily, Dtype, Evaluator, ExprId, ExprKind, FactorKind, FaultKind, GpKernel,
-    Layout, LinOp, Literal, MapOp, Model, Outcome, ScanOutput, Size, SourceSpan, Support, VarId,
-    VarKind, VarLayout,
+    Atom, DimId, DistFamily, DistModifier, Dtype, Evaluator, ExprId, ExprKind, FactorKind,
+    FaultKind, GpKernel, Layout, LinOp, Literal, MapOp, Model, Outcome, ScanOutput, Size,
+    SourceSpan, Support, VarId, VarKind, VarLayout,
 };
 use std::collections::BTreeMap;
 
@@ -455,7 +456,47 @@ impl<'a> EvalContext<'a> {
                             }
                             Tensor::from_i64(var.ty.dims.clone(), shape, raw)
                         }
-                        Dtype::Real | Dtype::Bool => {
+                        Dtype::Bool => {
+                            let bools: Vec<bool> = if let Some(raw_i) = data.ints.get(&var.name) {
+                                if raw_i.len() != expected_len {
+                                    return Err(Outcome::Fault {
+                                        site: var.span,
+                                        kind: FaultKind::DimensionMismatch,
+                                        message: format!(
+                                            "data `{}` expected {expected_len} elements, got {}",
+                                            var.name,
+                                            raw_i.len()
+                                        ),
+                                    });
+                                }
+                                raw_i.iter().map(|&v| v != 0).collect()
+                            } else if let Some(raw_f) = data.reals.get(&var.name) {
+                                if raw_f.len() != expected_len {
+                                    return Err(Outcome::Fault {
+                                        site: var.span,
+                                        kind: FaultKind::DimensionMismatch,
+                                        message: format!(
+                                            "data `{}` expected {expected_len} elements, got {}",
+                                            var.name,
+                                            raw_f.len()
+                                        ),
+                                    });
+                                }
+                                raw_f.iter().map(|&v| v != 0.0).collect()
+                            } else {
+                                return Err(Outcome::Fault {
+                                    site: var.span,
+                                    kind: FaultKind::MissingBinding,
+                                    message: format!("missing boolean data `{}`", var.name),
+                                });
+                            };
+                            Tensor {
+                                dims: var.ty.dims.clone(),
+                                shape,
+                                data: bools.into_iter().map(Scalar::Bool).collect(),
+                            }
+                        }
+                        Dtype::Real => {
                             let raw = data.reals.get(&var.name).ok_or_else(|| Outcome::Fault {
                                 site: var.span,
                                 kind: FaultKind::MissingBinding,
@@ -721,7 +762,13 @@ impl<'a> EvalContext<'a> {
                 value,
                 args,
                 ..
-            } => self.eval_dist_instance(*family, *value, args, factor.span),
+            } => self.eval_dist_instance(
+                *family,
+                *value,
+                args,
+                factor.modifier.as_ref(),
+                factor.span,
+            ),
             FactorKind::LogQuad {
                 block,
                 precision,
@@ -757,8 +804,62 @@ impl<'a> EvalContext<'a> {
         family: DistFamily,
         value_id: ExprId,
         arg_ids: &[ExprId],
+        modifier: Option<&DistModifier>,
         site: SourceSpan,
     ) -> Outcome {
+        // Check `| mi(is_missing)` FIRST so missing entries never read `value` (safe with NaN!).
+        if let Some(DistModifier::Mi { is_missing }) = modifier {
+            let miss = match self
+                .eval_expr(*is_missing)
+                .and_then(|t| t.to_scalar(site))
+                .and_then(|s| s.as_bool(site))
+            {
+                Ok(b) => b,
+                Err(o) => return o,
+            };
+            if miss {
+                return Outcome::Finite(0.0);
+            }
+        }
+
+        // For censoring modifiers, evaluate bounds and args without requiring finite `value`.
+        if let Some(DistModifier::Cens(bounds)) = modifier {
+            let mut f_args = Vec::with_capacity(arg_ids.len());
+            for &aid in arg_ids {
+                match self
+                    .eval_expr(aid)
+                    .and_then(|t| t.to_scalar(site))
+                    .and_then(|s| s.as_f64(site))
+                {
+                    Ok(v) => f_args.push(v),
+                    Err(o) => return o,
+                }
+            }
+            let lo = match bounds.lo {
+                Some(eid) => match self
+                    .eval_expr(eid)
+                    .and_then(|t| t.to_scalar(site))
+                    .and_then(|s| s.as_f64(site))
+                {
+                    Ok(v) => Some(v),
+                    Err(o) => return o,
+                },
+                None => None,
+            };
+            let hi = match bounds.hi {
+                Some(eid) => match self
+                    .eval_expr(eid)
+                    .and_then(|t| t.to_scalar(site))
+                    .and_then(|s| s.as_f64(site))
+                {
+                    Ok(v) => Some(v),
+                    Err(o) => return o,
+                },
+                None => None,
+            };
+            return scalar_dist_cens_logp(family, &f_args, lo, hi, site);
+        }
+
         let val_t = match self.eval_expr(value_id) {
             Ok(t) => t,
             Err(o) => return o,
@@ -868,7 +969,33 @@ impl<'a> EvalContext<'a> {
                         Err(o) => return o,
                     }
                 }
-                scalar_dist_logp(family, x, &f_args, site)
+                if let Some(DistModifier::Trunc(bounds)) = modifier {
+                    let lo = match bounds.lo {
+                        Some(eid) => match self
+                            .eval_expr(eid)
+                            .and_then(|t| t.to_scalar(site))
+                            .and_then(|s| s.as_f64(site))
+                        {
+                            Ok(v) => Some(v),
+                            Err(o) => return o,
+                        },
+                        None => None,
+                    };
+                    let hi = match bounds.hi {
+                        Some(eid) => match self
+                            .eval_expr(eid)
+                            .and_then(|t| t.to_scalar(site))
+                            .and_then(|s| s.as_f64(site))
+                        {
+                            Ok(v) => Some(v),
+                            Err(o) => return o,
+                        },
+                        None => None,
+                    };
+                    scalar_dist_trunc_logp(family, x, &f_args, lo, hi, site)
+                } else {
+                    scalar_dist_logp(family, x, &f_args, site)
+                }
             }
         }
     }

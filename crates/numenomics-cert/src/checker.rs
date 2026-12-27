@@ -2,13 +2,13 @@
 //! auditable, zero `unsafe`, zero floating-point heuristics).
 
 use crate::cert::{
-    CertWitness, LogQuadBlockDiagWitness, ObsIndexSpec, RULE_LOGQUAD_BLOCK_DIAG,
-    RewriteCertificate, THEOREM_LOGQUAD_BLOCK_DIAG,
+    CertWitness, LogQuadBlockDiagWitness, NonCenterWitness, ObsIndexSpec, RULE_LOGQUAD_BLOCK_DIAG,
+    RULE_NON_CENTER, RewriteCertificate, THEOREM_LOGQUAD_BLOCK_DIAG, THEOREM_NON_CENTER,
 };
 use crate::tono::{block_diag_precision_obligation, replay_tono_cert};
 use numenomics_model::{
     Atom, Constrained, Density, DimId, DistFamily, Dtype, ExprId, ExprKind, Factor, FactorKind,
-    FactorRole, Literal, Support, VarId,
+    FactorRole, Literal, MapOp, Support, VarId, VarKind,
 };
 use thiserror::Error;
 
@@ -62,6 +62,9 @@ pub enum CertError {
     /// Post-rewrite factor list does not match replacing `{prior, obs}` with `marginal`.
     #[error("post-rewrite factor structure invalid: {0}")]
     InvalidPostFactors(String),
+    /// Pass 5 non-centering witness or affine pushforward specification failed verification.
+    #[error("invalid non-centering rewrite: {0}")]
+    InvalidNonCenter(String),
 }
 
 /// Verifies `cert` against `(pre, post)` directly, rejecting any tampered or unsound rewrite.
@@ -100,6 +103,15 @@ pub fn verify_certificate(
                 });
             }
             verify_logquad_block_diag(pre, post, w)
+        }
+        CertWitness::NonCenter(w) => {
+            if cert.rule_id != RULE_NON_CENTER || cert.theorem != THEOREM_NON_CENTER {
+                return Err(CertError::UnknownTheorem {
+                    rule: cert.rule_id.clone(),
+                    theorem: cert.theorem.clone(),
+                });
+            }
+            verify_non_center(pre, post, w)
         }
     }
 }
@@ -148,12 +160,14 @@ fn verify_logquad_block_diag(
             value,
             args,
             role: FactorRole::Latent,
-        } if prior.plates == [w.plate_dim]
+        } if prior.modifier.is_none()
+            && prior.plates == [w.plate_dim]
             && args.as_slice() == [w.prior_mean, w.prior_sd]
             && is_plate_gather(pre, *value, w.eliminated_var, w.plate_dim) => {}
         _ => {
             return Err(CertError::InvalidPriorFactor(
-                "must be Latent Normal over Gather(eliminated_var, plate_dim, PlateIndex)".into(),
+                "must be unmodified Latent Normal over Gather(eliminated_var, plate_dim, PlateIndex)"
+                    .into(),
             ));
         }
     }
@@ -171,14 +185,15 @@ fn verify_logquad_block_diag(
             value,
             args,
             role: FactorRole::Observed,
-        } if obs.plates == [obs_plate]
+        } if obs.modifier.is_none()
+            && obs.plates == [obs_plate]
             && args.len() == 2
             && args[1] == w.obs_sd
             && is_plate_gather(pre, *value, w.obs_var, obs_plate)
             && matches_obs_mean(pre, args[0], w) => {}
         _ => {
             return Err(CertError::InvalidObsFactor(
-                "must be Observed Normal referencing eliminated_var via DirectPlate or IndexedMap"
+                "must be unmodified Observed Normal referencing eliminated_var via DirectPlate or IndexedMap"
                     .into(),
             ));
         }
@@ -239,6 +254,228 @@ fn verify_logquad_block_diag(
     }
 
     Ok(())
+}
+
+#[allow(clippy::too_many_lines)]
+fn verify_non_center(
+    pre: &Density<Constrained>,
+    post: &Density<Constrained>,
+    w: &NonCenterWitness,
+) -> Result<(), CertError> {
+    // 1. Centered variable must be an unconstrained real vector over `[plate_dim]`.
+    let centered = pre
+        .state_vars
+        .iter()
+        .find(|v| v.id == w.centered_var)
+        .ok_or_else(|| {
+            CertError::InvalidNonCenter("centered_var not found in pre.state_vars".into())
+        })?;
+    if centered.ty.dtype != Dtype::Real
+        || centered.ty.support != Support::Real
+        || centered.ty.dims != [w.plate_dim]
+    {
+        return Err(CertError::InvalidNonCenter(
+            "centered_var must be Real[plate_dim] with unconstrained Support::Real".into(),
+        ));
+    }
+
+    // 2. Non-centered variable ID must be fresh in `pre`.
+    let id_exists_in_pre = pre
+        .state_vars
+        .iter()
+        .chain(&pre.data_vars)
+        .chain(&pre.deterministic_vars)
+        .any(|v| v.id == w.non_centered_var);
+    if id_exists_in_pre {
+        return Err(CertError::InvalidNonCenter(
+            "non_centered_var ID collides with an existing pre variable".into(),
+        ));
+    }
+
+    // 3. Prior factor in `pre` matches unmodified `theta[g] ~ normal(loc, scale)`.
+    let prior = find_factor(&pre.factors, w.prior_factor_id)
+        .ok_or_else(|| CertError::InvalidPriorFactor("prior factor not found".into()))?;
+    match &prior.kind {
+        FactorKind::Dist {
+            family: DistFamily::Normal,
+            value,
+            args,
+            role: FactorRole::Latent,
+        } if prior.modifier.is_none()
+            && prior.plates == [w.plate_dim]
+            && args.as_slice() == [w.loc, w.scale]
+            && is_plate_gather(pre, *value, w.centered_var, w.plate_dim) => {}
+        _ => {
+            return Err(CertError::InvalidPriorFactor(
+                "must be unmodified Latent Normal over Gather(centered_var, plate_dim, PlateIndex)"
+                    .into(),
+            ));
+        }
+    }
+
+    // 4. Acyclicity: `loc` and `scale` may not depend on `centered_var`.
+    if expr_refs_var(pre, w.loc, w.centered_var) || expr_refs_var(pre, w.scale, w.centered_var) {
+        return Err(CertError::LeakedVariableReference(w.centered_var));
+    }
+
+    // 5. Algebraic strict positivity of `scale` (`σ > 0` pushforward diffeomorphism).
+    if !is_algebraically_positive(pre, w.scale) {
+        return Err(CertError::UnprovedPositiveDefiniteness(w.scale));
+    }
+
+    // 6. `post.state_vars` equals `pre.state_vars` with `centered_var` replaced by `non_centered_var`.
+    if post.state_vars.len() != pre.state_vars.len() {
+        return Err(CertError::SurvivingStateMismatch);
+    }
+    let mut saw_z = false;
+    for (pre_v, post_v) in pre.state_vars.iter().zip(&post.state_vars) {
+        if pre_v.id == w.centered_var {
+            if post_v.id != w.non_centered_var
+                || post_v.ty.dtype != Dtype::Real
+                || post_v.ty.support != Support::Real
+                || post_v.ty.dims != [w.plate_dim]
+            {
+                return Err(CertError::InvalidNonCenter(
+                    "replacement state var must be fresh Real[plate_dim] with Support::Real".into(),
+                ));
+            }
+            saw_z = true;
+        } else if pre_v != post_v {
+            return Err(CertError::SurvivingStateMismatch);
+        }
+    }
+    if !saw_z {
+        return Err(CertError::SurvivingStateMismatch);
+    }
+
+    // 7. `post.deterministic_vars` preserves `pre.deterministic_vars` and appends the exact
+    //    affine pushforward binding `centered_var = loc + scale * non_centered_var`.
+    if post.deterministic_vars.len() != pre.deterministic_vars.len() + 1 {
+        return Err(CertError::InvalidNonCenter(
+            "post.deterministic_vars must equal pre plus the single affine binding".into(),
+        ));
+    }
+    for (pre_d, post_d) in pre.deterministic_vars.iter().zip(&post.deterministic_vars) {
+        if pre_d != post_d {
+            return Err(CertError::InvalidNonCenter(
+                "existing deterministic variable altered during non-centering".into(),
+            ));
+        }
+    }
+    let binding = post.deterministic_vars.last().ok_or_else(|| {
+        CertError::InvalidNonCenter("missing affine deterministic binding".into())
+    })?;
+    if binding.id != w.centered_var
+        || binding.kind != VarKind::Deterministic
+        || binding.ty.dims != [w.plate_dim]
+    {
+        return Err(CertError::InvalidNonCenter(
+            "affine binding must define centered_var as Deterministic over [plate_dim]".into(),
+        ));
+    }
+    let Some(init_expr) = binding.init else {
+        return Err(CertError::InvalidNonCenter(
+            "affine binding missing init expression".into(),
+        ));
+    };
+    if !is_affine_non_center(post, init_expr, w.loc, w.scale, w.non_centered_var) {
+        return Err(CertError::InvalidNonCenter(
+            "affine binding init must equal `loc + scale * non_centered_var`".into(),
+        ));
+    }
+
+    // 8. `post.factors` replaces `prior_factor_id` with `z[g] ~ normal(0, 1)` and preserves all others.
+    if post.factors.len() != pre.factors.len() {
+        return Err(CertError::InvalidPostFactors(
+            "post.factors count mismatch for non-centering".into(),
+        ));
+    }
+    let surviving_pre: Vec<_> = pre
+        .factors
+        .iter()
+        .filter(|f| f.id != w.prior_factor_id)
+        .collect();
+    for f in surviving_pre {
+        if !post.factors.iter().any(|pf| pf == f) {
+            return Err(CertError::InvalidPostFactors(format!(
+                "surviving factor {:?} missing or altered in post",
+                f.id
+            )));
+        }
+    }
+    let std_prior = find_factor(&post.factors, w.std_prior_factor_id).ok_or_else(|| {
+        CertError::InvalidPostFactors("std_prior_factor_id not found in post.factors".into())
+    })?;
+    match &std_prior.kind {
+        FactorKind::Dist {
+            family: DistFamily::Normal,
+            value,
+            args,
+            role: FactorRole::Latent,
+        } if std_prior.modifier.is_none()
+            && std_prior.plates == [w.plate_dim]
+            && args.len() == 2
+            && is_const_num(post, args[0], 0.0)
+            && is_const_num(post, args[1], 1.0)
+            && is_plate_gather(post, *value, w.non_centered_var, w.plate_dim) => {}
+        _ => {
+            return Err(CertError::InvalidPostFactors(
+                "std_prior must be unmodified Latent Normal(0, 1) over non_centered_var".into(),
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+fn is_affine_non_center(
+    d: &Density<Constrained>,
+    expr: ExprId,
+    loc: ExprId,
+    scale: ExprId,
+    z_var: VarId,
+) -> bool {
+    let Some(ExprKind::Map {
+        op: MapOp::Add,
+        args,
+    }) = d.exprs.get(expr).map(|n| &n.kind)
+    else {
+        return false;
+    };
+    if args.len() != 2 || args[0] != loc {
+        return false;
+    }
+    let Some(ExprKind::Map {
+        op: MapOp::Mul,
+        args: mul_args,
+    }) = d.exprs.get(args[1]).map(|n| &n.kind)
+    else {
+        return false;
+    };
+    mul_args.len() == 2
+        && mul_args[0] == scale
+        && matches!(
+            d.exprs.get(mul_args[1]).map(|n| &n.kind),
+            Some(ExprKind::Atom {
+                atom: Atom::Ref(vid),
+                ..
+            }) if *vid == z_var
+        )
+}
+
+#[allow(clippy::float_cmp, clippy::cast_precision_loss)]
+fn is_const_num(d: &Density<Constrained>, expr: ExprId, target: f64) -> bool {
+    match d.exprs.get(expr).map(|n| &n.kind) {
+        Some(ExprKind::Atom {
+            atom: Atom::Const(Literal::Real(v)),
+            ..
+        }) => *v == target,
+        Some(ExprKind::Atom {
+            atom: Atom::Const(Literal::Int(v)),
+            ..
+        }) => (*v as f64) == target,
+        _ => false,
+    }
 }
 
 fn find_factor(factors: &[Factor], id: numenomics_model::FactorId) -> Option<&Factor> {

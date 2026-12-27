@@ -8,8 +8,13 @@ byte-identical to `.num` and R.
 
 from __future__ import annotations
 
+import json
+import shutil
+import subprocess
+import tempfile
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Iterator
 
 
@@ -384,6 +389,354 @@ class ModelBuilder:
                 out.append(f"{pad}}}")
             else:
                 out.append(f"{pad}{st}")
+
+    def check(self) -> dict[str, Any]:
+        """Parse, lower, and Pass-0 check this model, returning structured JSON metadata."""
+        source = self.export_num()
+        native = _native_module()
+        if native is not None and hasattr(native, "ppl_check"):
+            return json.loads(native.ppl_check(source, self.name))
+        return _cli_check(source, self.name)
+
+    def format(self) -> str:
+        """Return canonically formatted `.num` source text for this model."""
+        source = self.export_num()
+        native = _native_module()
+        if native is not None and hasattr(native, "ppl_format"):
+            return str(native.ppl_format(source))
+        return _cli_format(source)
+
+    def explain(
+        self,
+        data: dict[str, Any] | None = None,
+        *,
+        optimize: int = 6,
+    ) -> dict[str, Any]:
+        """Compile this model and return its RFC `explain()` report and decisions."""
+        source = self.export_num()
+        data_json = json.dumps(data or {})
+        native = _native_module()
+        if native is not None and hasattr(native, "ppl_explain"):
+            return json.loads(native.ppl_explain(source, data_json, self.name, optimize))
+        return _cli_explain(source, data, self.name, optimize)
+
+    def sample(
+        self,
+        data: dict[str, Any],
+        *,
+        chains: int = 4,
+        warmup: int = 200,
+        draws: int = 200,
+        seed: int = 42,
+    ) -> NumFit:
+        """Compile, certify, sample via Cascade NUTS, and return a persisted `NumFit`."""
+        source = self.export_num()
+        data_json = json.dumps(data)
+        native = _native_module()
+        if native is not None and hasattr(native, "ppl_sample"):
+            fit_json = native.ppl_sample(
+                source, data_json, self.name, chains, warmup, draws, seed
+            )
+            return NumFit.from_json(fit_json)
+        return _cli_sample(source, data, self.name, chains, warmup, draws, seed)
+
+    def audit(self, data: dict[str, Any]) -> dict[str, Any]:
+        """Replay rewrite certificates and run differential Bayes-factorization audit."""
+        source = self.export_num()
+        data_json = json.dumps(data)
+        native = _native_module()
+        if native is not None and hasattr(native, "ppl_audit"):
+            return json.loads(native.ppl_audit(source, data_json, self.name))
+        return _cli_audit(source, data, self.name)
+
+
+class NumFit:
+    """Self-contained versioned `.numfit` artifact (`schema_version = "numfit/v1"`)."""
+
+    def __init__(self, payload: dict[str, Any]) -> None:
+        version = payload.get("schema_version")
+        if version != "numfit/v1":
+            raise ValueError(
+                f"unsupported NumFit schema_version {version!r} (expected 'numfit/v1')"
+            )
+        self._payload = payload
+
+    @property
+    def schema_version(self) -> str:
+        return str(self._payload["schema_version"])
+
+    @property
+    def model_name(self) -> str:
+        return str(self._payload["model_name"])
+
+    @property
+    def model_hash(self) -> str:
+        return str(self._payload["model_hash"])
+
+    @property
+    def num_source(self) -> str:
+        return str(self._payload["num_source"])
+
+    @property
+    def dim_sizes(self) -> dict[str, int]:
+        return dict(self._payload["dim_sizes"])
+
+    @property
+    def orig_dim(self) -> int:
+        return int(self._payload["orig_dim"])
+
+    @property
+    def reduced_dim(self) -> int:
+        return int(self._payload["reduced_dim"])
+
+    @property
+    def explain_text(self) -> str:
+        return str(self._payload.get("explain_text", ""))
+
+    @property
+    def certificates_verified(self) -> int:
+        return int(self._payload.get("certificates_verified", 0))
+
+    @property
+    def param_names(self) -> list[str]:
+        return list(self._payload.get("param_names", []))
+
+    @property
+    def draws(self) -> list[list[float]]:
+        return self._payload.get("draws", [])
+
+    @property
+    def summaries(self) -> list[dict[str, Any]]:
+        return list(self._payload.get("summaries", []))
+
+    @property
+    def divergences(self) -> int:
+        return int(self._payload.get("divergences", 0))
+
+    @property
+    def chains(self) -> int:
+        return int(self._payload.get("chains", 0))
+
+    @property
+    def warmup(self) -> int:
+        return int(self._payload.get("warmup", 0))
+
+    @property
+    def draws_per_chain(self) -> int:
+        return int(self._payload.get("draws_per_chain", 0))
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return the underlying `numfit/v1` JSON-compatible dictionary."""
+        return dict(self._payload)
+
+    def to_json(self) -> str:
+        """Serialize this `NumFit` artifact to a JSON string."""
+        return json.dumps(self._payload)
+
+    def save(self, path: str | Path) -> Path:
+        """Persist this `NumFit` artifact as a `.numfit` JSON file."""
+        dest = Path(path)
+        dest.write_text(self.to_json(), encoding="utf-8")
+        return dest
+
+    @classmethod
+    def from_json(cls, text: str) -> NumFit:
+        """Deserialize and validate a `NumFit` artifact from a JSON string."""
+        return cls(json.loads(text))
+
+    @classmethod
+    def load(cls, path: str | Path) -> NumFit:
+        """Load and validate a persisted `.numfit` file from disk."""
+        return cls.from_json(Path(path).read_text(encoding="utf-8"))
+
+    def summary(self) -> list[dict[str, Any]]:
+        """Return per-parameter posterior summaries and convergence diagnostics."""
+        return self.summaries
+
+    def predict(
+        self,
+        newdata: dict[str, Any],
+        *,
+        seed: int = 42,
+        allow_new_levels: bool | None = None,
+    ) -> dict[str, Any]:
+        """Evaluate out-of-sample posterior predictive draws (supporting unseen `Set` levels)."""
+        payload = dict(newdata)
+        if allow_new_levels is not None:
+            payload["allow_new_levels"] = bool(allow_new_levels)
+        native = _native_module()
+        if native is not None and hasattr(native, "ppl_predict"):
+            return json.loads(native.ppl_predict(self.to_json(), json.dumps(payload), seed))
+        raise RuntimeError(
+            "out-of-sample predict() requires the compiled `numenomics._numenomics` native extension"
+        )
+
+    def __repr__(self) -> str:
+        return (
+            f"NumFit(model={self.model_name!r}, hash={self.model_hash[:12]!r}, "
+            f"dims={self.reduced_dim}->{self.orig_dim}, draws={len(self.draws)})"
+        )
+
+
+def import_stan(
+    stan_source: str,
+    *,
+    module_name: str | None = None,
+    model_name: str | None = None,
+) -> dict[str, Any]:
+    """Translate a supported Stan / `brms` `.stan` program into canonical `.num` source."""
+    native = _native_module()
+    if native is not None and hasattr(native, "ppl_import_stan"):
+        return json.loads(native.ppl_import_stan(stan_source, module_name, model_name))
+    raise RuntimeError(
+        "import_stan() requires the compiled `numenomics._numenomics` native extension"
+    )
+
+
+def _native_module() -> Any | None:
+    try:
+        from . import _numenomics
+
+        return _numenomics
+    except ImportError:
+        return None
+
+
+def _find_cli_binary() -> str:
+    found = shutil.which("numenomics")
+    if found:
+        return found
+    repo_root = Path(__file__).resolve().parents[3]
+    for profile in ("release", "release-fast", "debug"):
+        candidate = repo_root / "target" / profile / "numenomics"
+        if candidate.is_file():
+            return str(candidate)
+    raise RuntimeError(
+        "neither `numenomics._numenomics` native extension nor `numenomics` CLI binary was found"
+    )
+
+
+def _run_cli(args: list[str], *, allow_nonzero_json: bool = False) -> str:
+    cli = _find_cli_binary()
+    proc = subprocess.run([cli, *args], capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        if allow_nonzero_json and proc.stderr.strip().startswith("{"):
+            return proc.stderr
+        detail = proc.stderr.strip() or proc.stdout.strip()
+        raise RuntimeError(f"numenomics CLI failed ({proc.returncode}): {detail}")
+    return proc.stdout
+
+
+def _cli_check(source: str, model_name: str | None) -> dict[str, Any]:
+    with tempfile.TemporaryDirectory() as tmp:
+        src_path = Path(tmp) / "model.num"
+        src_path.write_text(source, encoding="utf-8")
+        args = ["check", str(src_path), "--json"]
+        if model_name:
+            args.extend(["--model", model_name])
+        return json.loads(_run_cli(args, allow_nonzero_json=True))
+
+
+def _cli_format(source: str) -> str:
+    with tempfile.TemporaryDirectory() as tmp:
+        src_path = Path(tmp) / "model.num"
+        src_path.write_text(source, encoding="utf-8")
+        return _run_cli(["fmt", str(src_path)])
+
+
+def _cli_explain(
+    source: str,
+    data: dict[str, Any] | None,
+    model_name: str | None,
+    optimize: int,
+) -> dict[str, Any]:
+    with tempfile.TemporaryDirectory() as tmp:
+        src_path = Path(tmp) / "model.num"
+        src_path.write_text(source, encoding="utf-8")
+        args = ["explain", str(src_path), "--optimize", str(optimize), "--json"]
+        if model_name:
+            args.extend(["--model", model_name])
+        if data is not None:
+            data_path = Path(tmp) / "data.json"
+            data_path.write_text(json.dumps(data), encoding="utf-8")
+            args.extend(["--data", str(data_path)])
+        return json.loads(_run_cli(args))
+
+
+def _cli_sample(
+    source: str,
+    data: dict[str, Any],
+    model_name: str | None,
+    chains: int,
+    warmup: int,
+    draws: int,
+    seed: int,
+) -> NumFit:
+    with tempfile.TemporaryDirectory() as tmp:
+        src_path = Path(tmp) / "model.num"
+        data_path = Path(tmp) / "data.json"
+        src_path.write_text(source, encoding="utf-8")
+        data_path.write_text(json.dumps(data), encoding="utf-8")
+        args = [
+            "sample",
+            str(src_path),
+            "--data",
+            str(data_path),
+            "--chains",
+            str(chains),
+            "--warmup",
+            str(warmup),
+            "--draws",
+            str(draws),
+            "--seed",
+            str(seed),
+            "--json",
+        ]
+        if model_name:
+            args.extend(["--model", model_name])
+        doc = json.loads(_run_cli(args))
+        raw_dims = data.get("dims", {}) if isinstance(data.get("dims"), dict) else {}
+        dim_sizes = {
+            str(k): int(v)
+            for k, v in (raw_dims or data).items()
+            if isinstance(v, int) and not isinstance(v, bool)
+        }
+        return NumFit(
+            {
+                "schema_version": "numfit/v1",
+                "model_name": str(doc["model"]),
+                "model_hash": str(doc["model_hash"]),
+                "num_source": source,
+                "dim_sizes": dim_sizes,
+                "orig_dim": int(doc["full_dim"]),
+                "reduced_dim": int(doc["reduced_dim"]),
+                "explain_text": "",
+                "certificates_verified": 0,
+                "param_names": [],
+                "draws": [],
+                "summaries": doc.get("summaries", []),
+                "divergences": int(doc.get("divergences", 0)),
+                "chains": chains,
+                "warmup": warmup,
+                "draws_per_chain": draws,
+            }
+        )
+
+
+def _cli_audit(
+    source: str,
+    data: dict[str, Any],
+    model_name: str | None,
+) -> dict[str, Any]:
+    with tempfile.TemporaryDirectory() as tmp:
+        src_path = Path(tmp) / "model.num"
+        data_path = Path(tmp) / "data.json"
+        src_path.write_text(source, encoding="utf-8")
+        data_path.write_text(json.dumps(data), encoding="utf-8")
+        args = ["audit", str(src_path), "--data", str(data_path), "--json"]
+        if model_name:
+            args.extend(["--model", model_name])
+        return json.loads(_run_cli(args, allow_nonzero_json=True))
 
 
 def model(name: str = "model", module: str | None = None) -> ModelBuilder:

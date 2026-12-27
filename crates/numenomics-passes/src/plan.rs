@@ -1,6 +1,7 @@
 //! Fixed pass stack (Passes 0..6) and user-facing `explain()` reporting (RFC §4.3, §5.2).
 
 use crate::logquad::{BlockDiagElimination, derive_bijectors, eliminate_block_diag_logquad};
+use crate::non_center::{NonCenterRewrite, non_center_one};
 use numenomics_cert::{CertError, ObsIndexSpec};
 use numenomics_model::{
     BijectorKind, BijectorTerm, CheckError, Constrained, ContentHash, Decision, DecisionStatus,
@@ -54,6 +55,8 @@ pub struct CompiledPlan {
     pub unconstrained: Density<Unconstrained>,
     /// Certified Pass 4 `LogQuad`/`BlockDiag` eliminations applied in order.
     pub eliminations: Vec<BlockDiagElimination>,
+    /// Certified Pass 5 automatic Gaussian non-centerings applied in order.
+    pub non_centerings: Vec<NonCenterRewrite>,
     /// Typed Pass 6 bijectors applied (`Constrained -> Unconstrained`).
     pub bijectors: Vec<BijectorTerm>,
     /// Chronological explanation log across all passes (`numenomics explain`).
@@ -95,10 +98,12 @@ impl CompiledPlan {
             );
         }
 
-        let recon_note = if self.eliminations.is_empty() {
-            "direct"
-        } else {
+        let recon_note = if !self.eliminations.is_empty() {
             "exact conditional reconstruction enabled"
+        } else if !self.non_centerings.is_empty() {
+            "non-centered reconstruction enabled"
+        } else {
+            "direct"
         };
         let _ = writeln!(
             out,
@@ -122,6 +127,7 @@ pub fn compile_plan(model: &Model, opts: CompileOptions) -> Result<CompiledPlan,
     let mut current = pre_density.clone();
     let mut decisions = Vec::new();
     let mut eliminations = Vec::new();
+    let mut non_centerings = Vec::new();
 
     // Pass 2 + Pass 4: sufficient statistics + BlockDiag LogQuad Gaussian elimination
     if opts.optimize >= 4 {
@@ -145,7 +151,8 @@ pub fn compile_plan(model: &Model, opts: CompileOptions) -> Result<CompiledPlan,
         }
     }
 
-    // Pass 5: Non-centering chart — skipped for already-eliminated blocks (RFC §4.3)
+    // Pass 5: Non-centering chart — skipped for already-eliminated blocks,
+    // fired automatically on surviving hierarchical Gaussian funnels (RFC §4.3).
     if opts.optimize >= 5 {
         for elim in &eliminations {
             decisions.push(Decision {
@@ -156,6 +163,13 @@ pub fn compile_plan(model: &Model, opts: CompileOptions) -> Result<CompiledPlan,
                 spans: elim.rewrite.explain.spans.clone(),
                 predicted_cost: None,
             });
+        }
+        let mut nc_done = Vec::new();
+        while let Some(nc) = non_center_one(&current, &nc_done)? {
+            nc_done.push(nc.non_centered_var);
+            decisions.push(nc.rewrite.explain.clone());
+            current = nc.rewrite.post.clone();
+            non_centerings.push(nc);
         }
     }
 
@@ -208,6 +222,7 @@ pub fn compile_plan(model: &Model, opts: CompileOptions) -> Result<CompiledPlan,
         post_constrained: current,
         unconstrained,
         eliminations,
+        non_centerings,
         bijectors,
         decisions,
         optimize: opts.optimize,

@@ -1,8 +1,10 @@
 //! Zero-extra-dependency JSON-RPC 2.0 stdio MCP server for Numenomics.
 //!
-//! Exposes six agent-oriented tools (`num_check`, `num_fmt`, `num_explain`,
-//! `num_prior_predictive`, `num_sample`, `num_audit`) accepting inline `.num`
-//! sources and inline JSON data objects — no temporary files required.
+//! Adopts progressive tool discovery (`tools/list` exposes a lean 6-tool eager
+//! core plus `num_tool_search` / `num_tool_call` for deferred tools), async
+//! sampling jobs with `clientRequestId` idempotency and cancellation, optional
+//! `fitPath` artifact offloading, and actionable `next` guidance. Direct
+//! `tools/call` remains enabled for all 12 tools.
 
 use crate::{
     audit_model_json, bound_to_ref_data, check_source_json, explain_model_json,
@@ -10,14 +12,346 @@ use crate::{
 };
 use numenomics_lower::SampleConfig;
 use numenomics_lower::effects::PriorPredictive;
-use numenomics_model::Model;
+use numenomics_model::{Draw, Model};
+use numenomics_passes::BoundData;
+use numenomics_stan_import::import_stan;
 use numenomics_syntax::{ModuleRegistry, compile_source, format_source};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
+use std::fs;
 use std::io::{self, BufRead, Write};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
+use std::thread;
+use std::time::{Duration, Instant};
 
 /// MCP protocol version advertised during `initialize`.
 pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
+
+/// Maximum wait timeout accepted by `num_sample` in `"wait"` mode (milliseconds).
+const MAX_WAIT_TIMEOUT_MS: u64 = 45_000;
+
+/// Maximum scalar parameter summaries included by `numenomics_lower::sample_posterior`.
+const MAX_SUMMARIES: usize = 16;
+
+/// Tool discovery tier controlling inclusion in `tools/list`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ToolTier {
+    Eager,
+    Lazy,
+}
+
+/// Static metadata describing an MCP tool for discovery and dispatch.
+struct ToolMeta {
+    name: &'static str,
+    tier: ToolTier,
+    keywords: &'static [&'static str],
+    description: &'static str,
+    schema: fn() -> Value,
+}
+
+/// Execution state of an in-process sampling job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JobState {
+    Running,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+impl JobState {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    const fn is_terminal(self) -> bool {
+        !matches!(self, Self::Running)
+    }
+}
+
+struct JobRecord {
+    id: String,
+    model: String,
+    state: JobState,
+    result: Option<Value>,
+    error: Option<String>,
+    fit_path: Option<String>,
+    fit_bytes: Option<usize>,
+    started_at: Instant,
+    finished_at: Option<Instant>,
+}
+
+struct JobSlot {
+    record: Mutex<JobRecord>,
+    done: Condvar,
+    cancel_flag: AtomicBool,
+}
+
+struct RegistryInner {
+    next_seq: u64,
+    jobs: BTreeMap<String, Arc<JobSlot>>,
+    by_request_id: BTreeMap<String, String>,
+}
+
+struct JobRegistry {
+    inner: Mutex<RegistryInner>,
+}
+
+struct SampleJobRequest {
+    model: Model,
+    bound: BoundData,
+    config: SampleConfig,
+    fit_path: Option<String>,
+}
+
+struct SampleWaitSpec {
+    is_async: bool,
+    timeout_ms: u64,
+}
+
+impl JobRegistry {
+    const fn new() -> Self {
+        Self {
+            inner: Mutex::new(RegistryInner {
+                next_seq: 1,
+                jobs: BTreeMap::new(),
+                by_request_id: BTreeMap::new(),
+            }),
+        }
+    }
+
+    fn get(&self, job_id: &str) -> Option<Arc<JobSlot>> {
+        let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.jobs.get(job_id).cloned()
+    }
+
+    fn submit_or_get(
+        &self,
+        client_request_id: Option<String>,
+        req: SampleJobRequest,
+    ) -> (Arc<JobSlot>, bool) {
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(ref req_id) = client_request_id
+            && let Some(existing_id) = guard.by_request_id.get(req_id)
+            && let Some(slot) = guard.jobs.get(existing_id)
+        {
+            return (Arc::clone(slot), true);
+        }
+
+        let id = format!("job-{}", guard.next_seq);
+        guard.next_seq += 1;
+        let slot = Arc::new(JobSlot {
+            record: Mutex::new(JobRecord {
+                id: id.clone(),
+                model: req.model.name.clone(),
+                state: JobState::Running,
+                result: None,
+                error: None,
+                fit_path: req.fit_path.clone(),
+                fit_bytes: None,
+                started_at: Instant::now(),
+                finished_at: None,
+            }),
+            done: Condvar::new(),
+            cancel_flag: AtomicBool::new(false),
+        });
+        guard.jobs.insert(id.clone(), Arc::clone(&slot));
+        if let Some(req_id) = client_request_id {
+            guard.by_request_id.insert(req_id, id.clone());
+        }
+        drop(guard);
+
+        let worker_slot = Arc::clone(&slot);
+        let spawn_res = thread::Builder::new()
+            .name(format!("num-sample-{id}"))
+            .spawn(move || run_sample_worker(&worker_slot, &req));
+        if let Err(err) = spawn_res {
+            finish_job_failed(&slot, format!("failed to spawn sampling thread: {err}"));
+        }
+        (slot, false)
+    }
+}
+
+fn job_registry() -> &'static JobRegistry {
+    static REGISTRY: OnceLock<JobRegistry> = OnceLock::new();
+    REGISTRY.get_or_init(JobRegistry::new)
+}
+
+fn run_sample_worker(slot: &Arc<JobSlot>, req: &SampleJobRequest) {
+    if slot.cancel_flag.load(Ordering::Acquire) {
+        return;
+    }
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        let (_, output, _, doc) = sample_model_json(&req.model, &req.bound, &req.config)?;
+        if slot.cancel_flag.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        let fit_bytes = req
+            .fit_path
+            .as_deref()
+            .map(|path| write_fit_artifact(path, &doc, &output.reconstructed_draws))
+            .transpose()?;
+        Ok::<Option<(Value, Option<usize>)>, String>(Some((doc, fit_bytes)))
+    }));
+
+    match outcome {
+        Ok(Ok(Some((doc, fit_bytes)))) => finish_job_completed(slot, doc, fit_bytes),
+        Ok(Ok(None)) => {}
+        Ok(Err(msg)) => finish_job_failed(slot, msg),
+        Err(_) => finish_job_failed(slot, "sampling worker panicked".to_owned()),
+    }
+}
+
+fn finish_job_completed(slot: &Arc<JobSlot>, doc: Value, fit_bytes: Option<usize>) {
+    let mut rec = slot.record.lock().unwrap_or_else(PoisonError::into_inner);
+    if rec.state == JobState::Cancelled || slot.cancel_flag.load(Ordering::Acquire) {
+        return;
+    }
+    rec.state = JobState::Completed;
+    rec.result = Some(doc);
+    rec.fit_bytes = fit_bytes;
+    rec.finished_at = Some(Instant::now());
+    drop(rec);
+    slot.done.notify_all();
+}
+
+fn finish_job_failed(slot: &Arc<JobSlot>, error: String) {
+    let mut rec = slot.record.lock().unwrap_or_else(PoisonError::into_inner);
+    if rec.state == JobState::Cancelled || slot.cancel_flag.load(Ordering::Acquire) {
+        return;
+    }
+    rec.state = JobState::Failed;
+    rec.error = Some(error);
+    rec.finished_at = Some(Instant::now());
+    drop(rec);
+    slot.done.notify_all();
+}
+
+fn wait_for_job(slot: &Arc<JobSlot>, timeout_ms: u64) -> (Value, bool) {
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    let mut rec = slot.record.lock().unwrap_or_else(PoisonError::into_inner);
+    while !rec.state.is_terminal() {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        if remaining.is_zero() {
+            break;
+        }
+        let (next_rec, wait_res) = slot
+            .done
+            .wait_timeout(rec, remaining)
+            .unwrap_or_else(PoisonError::into_inner);
+        rec = next_rec;
+        if wait_res.timed_out() {
+            break;
+        }
+    }
+    snapshot_record(&rec, None)
+}
+
+fn snapshot_record(rec: &JobRecord, deduplicated: Option<bool>) -> (Value, bool) {
+    let elapsed_ms = rec
+        .finished_at
+        .unwrap_or_else(Instant::now)
+        .duration_since(rec.started_at)
+        .as_millis();
+    let elapsed_ms_u64 = u64::try_from(elapsed_ms).unwrap_or(u64::MAX);
+
+    let (mut doc, is_error) = match rec.state {
+        JobState::Running => (
+            json!({
+                "ok": true,
+                "model": rec.model,
+                "next": "Call num_job_status with this jobId after work finishes; do not poll in a tight loop.",
+            }),
+            false,
+        ),
+        JobState::Completed => {
+            let mut val = rec.result.clone().unwrap_or_else(|| json!({}));
+            let divergences = val.get("divergences").and_then(Value::as_u64).unwrap_or(0);
+            let next = if divergences > 0 {
+                "Divergences detected; run num_explain to inspect geometry and num_audit via num_tool_call to verify rewrites."
+            } else {
+                "Fit is divergence-free; run num_audit or num_prior_predictive via num_tool_call to validate assumptions."
+            };
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("ok".to_owned(), Value::Bool(true));
+                obj.insert("next".to_owned(), Value::String(next.to_owned()));
+            }
+            (val, false)
+        }
+        JobState::Failed => (
+            json!({
+                "ok": false,
+                "model": rec.model,
+                "error": rec.error.clone().unwrap_or_else(|| "sampling failed".to_owned()),
+                "next": "Fix the reported model or data error using num_check and num_explain before retrying.",
+            }),
+            true,
+        ),
+        JobState::Cancelled => (
+            json!({
+                "ok": false,
+                "model": rec.model,
+                "next": "Job was cancelled; start a new num_sample run with a fresh clientRequestId if needed.",
+            }),
+            false,
+        ),
+    };
+
+    if let Some(obj) = doc.as_object_mut() {
+        obj.insert("jobId".to_owned(), Value::String(rec.id.clone()));
+        obj.insert(
+            "state".to_owned(),
+            Value::String(rec.state.as_str().to_owned()),
+        );
+        obj.insert("elapsed_ms".to_owned(), json!(elapsed_ms_u64));
+        if let Some(dedup) = deduplicated {
+            obj.insert("deduplicated".to_owned(), Value::Bool(dedup));
+        }
+        if let Some(ref path) = rec.fit_path {
+            obj.insert("fitPath".to_owned(), Value::String(path.clone()));
+        }
+        if let Some(bytes) = rec.fit_bytes {
+            obj.insert("fitBytes".to_owned(), json!(bytes));
+        }
+    }
+    (doc, is_error)
+}
+
+fn write_fit_artifact(fit_path: &str, summary: &Value, draws: &[Draw]) -> Result<usize, String> {
+    let path = Path::new(fit_path);
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed creating parent directory for `{fit_path}`: {e}"))?;
+    }
+    let artifact = json!({
+        "model": summary.get("model"),
+        "model_hash": summary.get("model_hash"),
+        "reduced_dim": summary.get("reduced_dim"),
+        "full_dim": summary.get("full_dim"),
+        "total_draws": summary.get("total_draws"),
+        "divergences": summary.get("divergences"),
+        "compile_us": summary.get("compile_us"),
+        "sample_ms": summary.get("sample_ms"),
+        "summaries": summary.get("summaries"),
+        "draws": draws,
+    });
+    let bytes = serde_json::to_vec(&artifact)
+        .map_err(|e| format!("failed serializing fit artifact `{fit_path}`: {e}"))?;
+    fs::write(path, &bytes)
+        .map_err(|e| format!("failed writing fit artifact `{fit_path}`: {e}"))?;
+    Ok(bytes.len())
+}
 
 /// Runs the line-delimited JSON-RPC 2.0 MCP server over stdin/stdout.
 ///
@@ -68,7 +402,6 @@ pub fn handle_jsonrpc_request(line: &str) -> Option<String> {
         return serialize_response(&resp);
     };
 
-    // Notifications carry no `id` and never receive a JSON-RPC response.
     let req_id = id?;
     if method == "notifications/initialized" {
         return None;
@@ -89,7 +422,7 @@ fn serialize_response(val: &Value) -> Option<String> {
 }
 
 fn jsonrpc_result(id: Value, result: Value) -> Value {
-    let mut map = serde_json::Map::with_capacity(3);
+    let mut map = Map::with_capacity(3);
     map.insert("jsonrpc".into(), Value::String("2.0".into()));
     map.insert("id".into(), id);
     map.insert("result".into(), result);
@@ -97,25 +430,17 @@ fn jsonrpc_result(id: Value, result: Value) -> Value {
 }
 
 fn jsonrpc_error(id: Value, code: i64, message: &str) -> Value {
-    let mut map = serde_json::Map::with_capacity(3);
+    let mut map = Map::with_capacity(3);
     map.insert("jsonrpc".into(), Value::String("2.0".into()));
     map.insert("id".into(), id);
-    map.insert(
-        "error".into(),
-        json!({
-            "code": code,
-            "message": message,
-        }),
-    );
+    map.insert("error".into(), json!({ "code": code, "message": message }));
     Value::Object(map)
 }
 
 fn initialize_result() -> Value {
     json!({
         "protocolVersion": MCP_PROTOCOL_VERSION,
-        "capabilities": {
-            "tools": {},
-        },
+        "capabilities": { "tools": {} },
         "serverInfo": {
             "name": "numenomics",
             "version": env!("CARGO_PKG_VERSION"),
@@ -123,92 +448,284 @@ fn initialize_result() -> Value {
     })
 }
 
-fn tools_list_result() -> Value {
+const TOOL_CATALOG: &[ToolMeta] = &[
+    ToolMeta {
+        name: "num_check",
+        tier: ToolTier::Eager,
+        keywords: &["check", "validate", "parse", "n30", "hash", "diagnostics"],
+        description: "Parse and Pass-0 validate an inline `.num` model. Returns canonical SHA-256 hash or structured diagnostics including `N30` counterexamples.",
+        schema: schema_num_check,
+    },
+    ToolMeta {
+        name: "num_explain",
+        tier: ToolTier::Eager,
+        keywords: &[
+            "explain",
+            "compile",
+            "passes",
+            "cert",
+            "dimension",
+            "collapse",
+        ],
+        description: "Compile a `.num` model through Passes 0-6 with certificate replay. Returns dimension collapse, pass decisions, and compile time.",
+        schema: schema_num_explain,
+    },
+    ToolMeta {
+        name: "num_sample",
+        tier: ToolTier::Eager,
+        keywords: &[
+            "sample",
+            "nuts",
+            "mcmc",
+            "cascade",
+            "async",
+            "fit",
+            "posterior",
+        ],
+        description: "Compile and run Cascade NUTS sampling in `wait` or `async` mode with optional `clientRequestId` deduplication. Returns compact summaries or a running `jobId`.",
+        schema: schema_num_sample,
+    },
+    ToolMeta {
+        name: "num_job_status",
+        tier: ToolTier::Eager,
+        keywords: &["job", "status", "async", "poll", "progress", "sample"],
+        description: "Inspect an async `num_sample` job by `jobId`. Returns `running`, `completed`, `failed`, or `cancelled` plus compact results and `next` guidance.",
+        schema: schema_num_job_status,
+    },
+    ToolMeta {
+        name: "num_tool_search",
+        tier: ToolTier::Eager,
+        keywords: &["search", "discover", "lazy", "deferred", "tools", "schema"],
+        description: "Search deferred Numenomics tools (`fmt`, `prior_predictive`, `audit`, `import_stan`, `job_cancel`, `capabilities`). Returns compact matching tool schemas.",
+        schema: schema_num_tool_search,
+    },
+    ToolMeta {
+        name: "num_tool_call",
+        tier: ToolTier::Eager,
+        keywords: &["call", "invoke", "dispatch", "lazy", "deferred", "tool"],
+        description: "Invoke any Numenomics MCP tool (eager or deferred) by exact name and `arguments`. Direct `tools/call` also remains supported for every tool.",
+        schema: schema_num_tool_call,
+    },
+    ToolMeta {
+        name: "num_fmt",
+        tier: ToolTier::Lazy,
+        keywords: &["fmt", "format", "canonical", "pretty", "style"],
+        description: "Canonically format an inline `.num` source string.",
+        schema: schema_num_fmt,
+    },
+    ToolMeta {
+        name: "num_prior_predictive",
+        tier: ToolTier::Lazy,
+        keywords: &["prior", "predictive", "simulate", "forward", "philox"],
+        description: "Run the deterministic `PriorPredictive` effect handler over a `.num` model. Returns simulated parameters and `y_sim`.",
+        schema: schema_num_prior_predictive,
+    },
+    ToolMeta {
+        name: "num_audit",
+        tier: ToolTier::Lazy,
+        keywords: &[
+            "audit",
+            "verify",
+            "certificate",
+            "bayes",
+            "reference",
+            "oracle",
+        ],
+        description: "Replay rewrite certificates via `numenomics-cert` and run differential Bayes-factorization checks against the Reference Interpreter.",
+        schema: schema_num_audit,
+    },
+    ToolMeta {
+        name: "num_import_stan",
+        tier: ToolTier::Lazy,
+        keywords: &["import", "stan", "brms", "migrate", "convert", "hash"],
+        description: "Translate Stan or `brms` `.stan` source into canonical `.num` and `ModelGraph` v2 IR without C++ or `stanc`. Tags provenance as `Evidence::Assumed`.",
+        schema: schema_num_import_stan,
+    },
+    ToolMeta {
+        name: "num_job_cancel",
+        tier: ToolTier::Lazy,
+        keywords: &["job", "cancel", "abort", "stop", "async", "sample"],
+        description: "Request best-effort cancellation for a running `num_sample` job by `jobId`.",
+        schema: schema_num_job_cancel,
+    },
+    ToolMeta {
+        name: "num_capabilities",
+        tier: ToolTier::Lazy,
+        keywords: &[
+            "capabilities",
+            "version",
+            "passes",
+            "distributions",
+            "importers",
+            "limits",
+        ],
+        description: "Return supported `.num` capabilities, compiler passes (0-6), distributions, importers, and MCP runtime limits in one compact object.",
+        schema: schema_num_capabilities,
+    },
+];
+
+fn tool_descriptor(meta: &ToolMeta) -> Value {
     json!({
-        "tools": [
-            {
-                "name": "num_check",
-                "description": "Parse, lower, and Pass-0 check a .num model source, returning canonical SHA-256 hash and counts or structured diagnostics (including N30 guard counterexamples).",
-                "inputSchema": {
-                    "type": "object",
-                    "required": ["source"],
-                    "properties": {
-                        "source": { "type": "string", "description": "Inline .num model source code." },
-                        "model": { "type": "string", "description": "Optional entry model name." }
-                    }
-                }
-            },
-            {
-                "name": "num_fmt",
-                "description": "Canonically format a .num source string.",
-                "inputSchema": {
-                    "type": "object",
-                    "required": ["source"],
-                    "properties": {
-                        "source": { "type": "string", "description": "Inline .num source code." }
-                    }
-                }
-            },
-            {
-                "name": "num_explain",
-                "description": "Compile a .num model and return its RFC explain report, dimension reduction summary, compile time, SHA-256 hash, and pass decisions with certificate digests.",
-                "inputSchema": {
-                    "type": "object",
-                    "required": ["source"],
-                    "properties": {
-                        "source": { "type": "string", "description": "Inline .num model source code." },
-                        "model": { "type": "string", "description": "Optional entry model name." },
-                        "data": { "type": "object", "description": "Optional inline JSON data object for concrete dimension sizes." },
-                        "optimize": { "type": "integer", "minimum": 0, "maximum": 7, "description": "Pass stack optimization level (default 6)." }
-                    }
-                }
-            },
-            {
-                "name": "num_prior_predictive",
-                "description": "Run the PriorPredictive effect handler over an immutable .num Model and return deterministic simulated parameters and observations.",
-                "inputSchema": {
-                    "type": "object",
-                    "required": ["source", "data"],
-                    "properties": {
-                        "source": { "type": "string", "description": "Inline .num model source code." },
-                        "model": { "type": "string", "description": "Optional entry model name." },
-                        "data": { "type": "object", "description": "Inline JSON data object binding dims and covariates." },
-                        "seed": { "type": "integer", "minimum": 0, "description": "Deterministic Philox seed (default 0)." }
-                    }
-                }
-            },
-            {
-                "name": "num_sample",
-                "description": "Compile, bind ReducedPosterior, run Cascade NUTS sampling, and return posterior summaries and timing metrics.",
-                "inputSchema": {
-                    "type": "object",
-                    "required": ["source", "data"],
-                    "properties": {
-                        "source": { "type": "string", "description": "Inline .num model source code." },
-                        "model": { "type": "string", "description": "Optional entry model name." },
-                        "data": { "type": "object", "description": "Inline JSON data object binding dims and observations." },
-                        "chains": { "type": "integer", "minimum": 1, "description": "Number of Markov chains." },
-                        "warmup": { "type": "integer", "minimum": 1, "description": "Warmup iterations per chain." },
-                        "draws": { "type": "integer", "minimum": 1, "description": "Post-warmup draws per chain." },
-                        "seed": { "type": "integer", "minimum": 0, "description": "Root Philox PRNG seed." }
-                    }
-                }
-            },
-            {
-                "name": "num_audit",
-                "description": "Replay emitted RewriteCertificates through numenomics-cert and run differential Bayes-factorization audit against the zero-shared-kernel Reference Interpreter.",
-                "inputSchema": {
-                    "type": "object",
-                    "required": ["source", "data"],
-                    "properties": {
-                        "source": { "type": "string", "description": "Inline .num model source code." },
-                        "model": { "type": "string", "description": "Optional entry model name." },
-                        "data": { "type": "object", "description": "Inline JSON data object binding dims and observations." }
-                    }
-                }
-            }
-        ]
+        "name": meta.name,
+        "description": meta.description,
+        "inputSchema": (meta.schema)(),
     })
+}
+
+fn tools_list_result() -> Value {
+    let tools: Vec<Value> = TOOL_CATALOG
+        .iter()
+        .filter(|m| m.tier == ToolTier::Eager)
+        .map(tool_descriptor)
+        .collect();
+    json!({ "tools": tools })
+}
+
+fn schema_with_summary(required: &[&str], mut properties: Map<String, Value>) -> Value {
+    properties.insert(
+        "toolSummary".to_owned(),
+        json!({ "type": "string", "description": "Optional 2-5 word noun phrase for host UIs." }),
+    );
+    let mut obj = Map::with_capacity(3);
+    obj.insert("type".to_owned(), Value::String("object".to_owned()));
+    if !required.is_empty() {
+        obj.insert("required".to_owned(), json!(required));
+    }
+    obj.insert("properties".to_owned(), Value::Object(properties));
+    Value::Object(obj)
+}
+
+fn map_from(val: Value) -> Map<String, Value> {
+    match val {
+        Value::Object(map) => map,
+        _ => Map::new(),
+    }
+}
+
+fn schema_num_check() -> Value {
+    schema_with_summary(
+        &["source"],
+        map_from(json!({
+            "source": { "type": "string", "description": "Inline .num model source code." },
+            "model": { "type": "string", "description": "Optional entry model name." }
+        })),
+    )
+}
+
+fn schema_num_explain() -> Value {
+    schema_with_summary(
+        &["source"],
+        map_from(json!({
+            "source": { "type": "string", "description": "Inline .num model source code." },
+            "model": { "type": "string", "description": "Optional entry model name." },
+            "data": { "type": "object", "description": "Optional inline JSON data for concrete dim sizes." },
+            "optimize": { "type": "integer", "minimum": 0, "maximum": 7, "description": "Pass stack level (default 6)." }
+        })),
+    )
+}
+
+fn schema_num_sample() -> Value {
+    schema_with_summary(
+        &["source", "data"],
+        map_from(json!({
+            "source": { "type": "string", "description": "Inline .num model source code." },
+            "model": { "type": "string", "description": "Optional entry model name." },
+            "data": { "type": "object", "description": "Inline JSON data binding dims and observations." },
+            "chains": { "type": "integer", "minimum": 1, "description": "Number of Markov chains." },
+            "warmup": { "type": "integer", "minimum": 1, "description": "Warmup iterations per chain." },
+            "draws": { "type": "integer", "minimum": 1, "description": "Post-warmup draws per chain." },
+            "seed": { "type": "integer", "minimum": 0, "description": "Root Philox PRNG seed." },
+            "mode": { "type": "string", "enum": ["wait", "async"], "description": "Execution mode (default `wait`)." },
+            "timeoutMs": { "type": "integer", "minimum": 0, "maximum": MAX_WAIT_TIMEOUT_MS, "description": "Wait timeout in ms; returns running jobId if exceeded." },
+            "clientRequestId": { "type": "string", "description": "Optional idempotency key deduplicating repeated calls." },
+            "fitPath": { "type": "string", "description": "Optional file path to write compact fit summary and draws JSON." }
+        })),
+    )
+}
+
+fn schema_num_job_status() -> Value {
+    schema_with_summary(
+        &["jobId"],
+        map_from(json!({
+            "jobId": { "type": "string", "description": "Job identifier returned by num_sample." }
+        })),
+    )
+}
+
+fn schema_num_tool_search() -> Value {
+    schema_with_summary(
+        &[],
+        map_from(json!({
+            "query": { "type": "string", "description": "Keyword(s) matching tool name or purpose." },
+            "tier": { "type": "string", "enum": ["lazy", "eager", "all"], "description": "Tool tier filter (default `lazy`)." }
+        })),
+    )
+}
+
+fn schema_num_tool_call() -> Value {
+    schema_with_summary(
+        &["name"],
+        map_from(json!({
+            "name": { "type": "string", "description": "Exact MCP tool name to invoke." },
+            "arguments": { "type": "object", "description": "Arguments passed to the target tool." }
+        })),
+    )
+}
+
+fn schema_num_fmt() -> Value {
+    schema_with_summary(
+        &["source"],
+        map_from(json!({
+            "source": { "type": "string", "description": "Inline .num source code." }
+        })),
+    )
+}
+
+fn schema_num_prior_predictive() -> Value {
+    schema_with_summary(
+        &["source", "data"],
+        map_from(json!({
+            "source": { "type": "string", "description": "Inline .num model source code." },
+            "model": { "type": "string", "description": "Optional entry model name." },
+            "data": { "type": "object", "description": "Inline JSON data binding dims and covariates." },
+            "seed": { "type": "integer", "minimum": 0, "description": "Deterministic Philox seed (default 0)." }
+        })),
+    )
+}
+
+fn schema_num_audit() -> Value {
+    schema_with_summary(
+        &["source", "data"],
+        map_from(json!({
+            "source": { "type": "string", "description": "Inline .num model source code." },
+            "model": { "type": "string", "description": "Optional entry model name." },
+            "data": { "type": "object", "description": "Inline JSON data binding dims and observations." }
+        })),
+    )
+}
+
+fn schema_num_import_stan() -> Value {
+    schema_with_summary(
+        &["source"],
+        map_from(json!({
+            "source": { "type": "string", "description": "Inline Stan or brms `.stan` source code." },
+            "model": { "type": "string", "description": "Target `.num` model name (default `imported_model`)." },
+            "module": { "type": "string", "description": "Optional `.num` module path." }
+        })),
+    )
+}
+
+fn schema_num_job_cancel() -> Value {
+    schema_with_summary(
+        &["jobId"],
+        map_from(json!({
+            "jobId": { "type": "string", "description": "Running job identifier to cancel." }
+        })),
+    )
+}
+
+fn schema_num_capabilities() -> Value {
+    schema_with_summary(&[], Map::new())
 }
 
 fn handle_tools_call(id: Value, params: &Value) -> Value {
@@ -217,16 +734,8 @@ fn handle_tools_call(id: Value, params: &Value) -> Value {
     };
     let args = params.get("arguments").unwrap_or(&Value::Null);
 
-    let (structured, is_error) = match name {
-        "num_check" => tool_num_check(args),
-        "num_fmt" => tool_num_fmt(args),
-        "num_explain" => tool_num_explain(args),
-        "num_prior_predictive" => tool_num_prior_predictive(args),
-        "num_sample" => tool_num_sample(args),
-        "num_audit" => tool_num_audit(args),
-        other => {
-            return jsonrpc_error(id, -32601, &format!("unknown tool: `{other}`"));
-        }
+    let Some((structured, is_error)) = dispatch_tool(name, args) else {
+        return jsonrpc_error(id, -32601, &format!("unknown tool: `{name}`"));
     };
 
     let text = serde_json::to_string_pretty(&structured)
@@ -241,13 +750,42 @@ fn handle_tools_call(id: Value, params: &Value) -> Value {
     )
 }
 
+fn dispatch_tool(name: &str, args: &Value) -> Option<(Value, bool)> {
+    let result = match name {
+        "num_check" => tool_num_check(args),
+        "num_explain" => tool_num_explain(args),
+        "num_sample" => tool_num_sample(args),
+        "num_job_status" => tool_num_job_status(args),
+        "num_tool_search" => tool_num_tool_search(args),
+        "num_tool_call" => tool_num_tool_call(args),
+        "num_fmt" => tool_num_fmt(args),
+        "num_prior_predictive" => tool_num_prior_predictive(args),
+        "num_audit" => tool_num_audit(args),
+        "num_import_stan" => tool_num_import_stan(args),
+        "num_job_cancel" => tool_num_job_cancel(args),
+        "num_capabilities" => tool_num_capabilities(),
+        _ => return None,
+    };
+    Some(result)
+}
+
 fn tool_num_check(args: &Value) -> (Value, bool) {
     let source = match required_str(args, "source") {
         Ok(s) => s,
         Err(msg) => return (error_doc(&msg), true),
     };
     let model = optional_str(args, "model");
-    let (ok, doc) = check_source_json(source, model, None);
+    let (ok, mut doc) = check_source_json(source, model, None);
+    let next = if ok {
+        "Run num_explain to inspect dimension reduction and certificates, or num_sample to fit."
+    } else if doc.to_string().contains("N30") {
+        "Guard sequence lag indexing with select(t > 0, init, ...) and re-run num_check."
+    } else {
+        "Fix the reported diagnostic and re-run num_check."
+    };
+    if let Some(obj) = doc.as_object_mut() {
+        obj.insert("next".to_owned(), Value::String(next.to_owned()));
+    }
     (doc, !ok)
 }
 
@@ -257,7 +795,14 @@ fn tool_num_fmt(args: &Value) -> (Value, bool) {
         Err(msg) => return (error_doc(&msg), true),
     };
     match format_source(source) {
-        Ok(formatted) => (json!({ "ok": true, "formatted": formatted }), false),
+        Ok(formatted) => (
+            json!({
+                "ok": true,
+                "formatted": formatted,
+                "next": "Run num_check to validate the formatted source.",
+            }),
+            false,
+        ),
         Err(e) => (error_doc(&e.to_string()), true),
     }
 }
@@ -284,7 +829,19 @@ fn tool_num_explain(args: &Value) -> (Value, bool) {
     };
 
     match explain_model_json(&model, &dim_sizes, optimize) {
-        Ok((_, _, doc)) => (doc, false),
+        Ok((_, _, mut doc)) => {
+            let orig = doc.get("orig_dim").and_then(Value::as_u64).unwrap_or(0);
+            let reduced = doc.get("reduced_dim").and_then(Value::as_u64).unwrap_or(0);
+            let next = if reduced < orig {
+                "Analytical reduction fired; run num_sample to fit the collapsed posterior or num_audit via num_tool_call."
+            } else {
+                "Run num_sample to fit the posterior, or num_prior_predictive via num_tool_call to check prior scale."
+            };
+            if let Some(obj) = doc.as_object_mut() {
+                obj.insert("next".to_owned(), Value::String(next.to_owned()));
+            }
+            (doc, false)
+        }
         Err(msg) => (error_doc(&msg), true),
     }
 }
@@ -318,6 +875,7 @@ fn tool_num_prior_predictive(args: &Value) -> (Value, bool) {
                     "discrete": sample.params.discrete,
                 },
                 "y_sim": sample.y_sim,
+                "next": "Inspect simulated scales; run num_sample to fit observed data or adjust priors and re-run.",
             }),
             false,
         ),
@@ -337,37 +895,227 @@ fn tool_num_sample(args: &Value) -> (Value, bool) {
         Ok(b) => b,
         Err(msg) => return (error_doc(&msg), true),
     };
-
-    let defaults = SampleConfig::default();
-    let config = SampleConfig {
-        n_chains: match optional_usize(args, "chains") {
-            Ok(Some(v)) if v >= 1 => v,
-            Ok(Some(_)) => return (error_doc("`chains` must be >= 1"), true),
-            Ok(None) => defaults.n_chains,
-            Err(msg) => return (error_doc(&msg), true),
-        },
-        n_warmup: match optional_usize(args, "warmup") {
-            Ok(Some(v)) if v >= 1 => v,
-            Ok(Some(_)) => return (error_doc("`warmup` must be >= 1"), true),
-            Ok(None) => defaults.n_warmup,
-            Err(msg) => return (error_doc(&msg), true),
-        },
-        n_draws: match optional_usize(args, "draws") {
-            Ok(Some(v)) if v >= 1 => v,
-            Ok(Some(_)) => return (error_doc("`draws` must be >= 1"), true),
-            Ok(None) => defaults.n_draws,
-            Err(msg) => return (error_doc(&msg), true),
-        },
-        seed: match optional_u64(args, "seed") {
-            Ok(v) => v.unwrap_or(defaults.seed),
-            Err(msg) => return (error_doc(&msg), true),
-        },
+    let config = match parse_sample_config(args) {
+        Ok(c) => c,
+        Err(msg) => return (error_doc(&msg), true),
+    };
+    let wait_spec = match parse_sample_wait_spec(args) {
+        Ok(s) => s,
+        Err(msg) => return (error_doc(&msg), true),
     };
 
-    match sample_model_json(&model, &bound, &config) {
-        Ok((_, _, _, doc)) => (doc, false),
-        Err(msg) => (error_doc(&msg), true),
+    let client_request_id = optional_str(args, "clientRequestId").map(str::to_owned);
+    let req = SampleJobRequest {
+        model,
+        bound,
+        config,
+        fit_path: optional_str(args, "fitPath").map(str::to_owned),
+    };
+    let (slot, deduplicated) = job_registry().submit_or_get(client_request_id, req);
+    if wait_spec.is_async {
+        let rec = slot.record.lock().unwrap_or_else(PoisonError::into_inner);
+        return snapshot_record(&rec, Some(deduplicated));
     }
+
+    let (mut doc, is_error) = wait_for_job(&slot, wait_spec.timeout_ms);
+    if let Some(obj) = doc.as_object_mut() {
+        obj.insert("deduplicated".to_owned(), Value::Bool(deduplicated));
+    }
+    (doc, is_error)
+}
+
+fn parse_sample_config(args: &Value) -> Result<SampleConfig, String> {
+    let defaults = SampleConfig::default();
+    let n_chains = match optional_usize(args, "chains")? {
+        Some(v) if v >= 1 => v,
+        Some(_) => return Err("`chains` must be >= 1".to_owned()),
+        None => defaults.n_chains,
+    };
+    let n_warmup = match optional_usize(args, "warmup")? {
+        Some(v) if v >= 1 => v,
+        Some(_) => return Err("`warmup` must be >= 1".to_owned()),
+        None => defaults.n_warmup,
+    };
+    let n_draws = match optional_usize(args, "draws")? {
+        Some(v) if v >= 1 => v,
+        Some(_) => return Err("`draws` must be >= 1".to_owned()),
+        None => defaults.n_draws,
+    };
+    let seed = optional_u64(args, "seed")?.unwrap_or(defaults.seed);
+    Ok(SampleConfig {
+        n_chains,
+        n_warmup,
+        n_draws,
+        seed,
+    })
+}
+
+fn parse_sample_wait_spec(args: &Value) -> Result<SampleWaitSpec, String> {
+    let is_async = match optional_str(args, "mode") {
+        None | Some("wait") => false,
+        Some("async") => true,
+        Some(other) => return Err(format!("`mode` must be `wait` or `async`, got `{other}`")),
+    };
+    let timeout_ms = optional_u64(args, "timeoutMs")?
+        .map_or(MAX_WAIT_TIMEOUT_MS, |ms| ms.min(MAX_WAIT_TIMEOUT_MS));
+    Ok(SampleWaitSpec {
+        is_async,
+        timeout_ms,
+    })
+}
+
+fn tool_num_job_status(args: &Value) -> (Value, bool) {
+    let job_id = match required_str(args, "jobId") {
+        Ok(id) => id,
+        Err(msg) => return (error_doc(&msg), true),
+    };
+    let Some(slot) = job_registry().get(job_id) else {
+        return (
+            json!({
+                "ok": false,
+                "jobId": job_id,
+                "error": format!("unknown jobId `{job_id}`"),
+                "next": "Start a new sampling run with num_sample.",
+            }),
+            true,
+        );
+    };
+    let rec = slot.record.lock().unwrap_or_else(PoisonError::into_inner);
+    snapshot_record(&rec, None)
+}
+
+fn tool_num_job_cancel(args: &Value) -> (Value, bool) {
+    let job_id = match required_str(args, "jobId") {
+        Ok(id) => id,
+        Err(msg) => return (error_doc(&msg), true),
+    };
+    let Some(slot) = job_registry().get(job_id) else {
+        return (
+            json!({
+                "ok": false,
+                "jobId": job_id,
+                "error": format!("unknown jobId `{job_id}`"),
+                "next": "Verify the jobId returned by num_sample.",
+            }),
+            true,
+        );
+    };
+    slot.cancel_flag.store(true, Ordering::Release);
+    let mut rec = slot.record.lock().unwrap_or_else(PoisonError::into_inner);
+    let cancelled = if rec.state == JobState::Running {
+        rec.state = JobState::Cancelled;
+        rec.finished_at = Some(Instant::now());
+        true
+    } else {
+        false
+    };
+    let state = rec.state.as_str();
+    drop(rec);
+    slot.done.notify_all();
+    let next = if cancelled {
+        "Cancellation recorded; start a new num_sample run with a fresh clientRequestId if needed."
+    } else {
+        "Job was already terminal; call num_job_status to inspect its final outcome."
+    };
+    (
+        json!({
+            "ok": true,
+            "jobId": job_id,
+            "state": state,
+            "cancelled": cancelled,
+            "next": next,
+        }),
+        false,
+    )
+}
+
+fn tool_num_tool_search(args: &Value) -> (Value, bool) {
+    let query = optional_str(args, "query").unwrap_or("").trim();
+    let tier_filter = optional_str(args, "tier").unwrap_or("lazy");
+    if !matches!(tier_filter, "lazy" | "eager" | "all") {
+        return (error_doc("`tier` must be `lazy`, `eager`, or `all`"), true);
+    }
+    let tokens: Vec<String> = query
+        .split_whitespace()
+        .map(str::to_ascii_lowercase)
+        .collect();
+
+    let matches: Vec<Value> = TOOL_CATALOG
+        .iter()
+        .filter(|meta| match tier_filter {
+            "lazy" => meta.tier == ToolTier::Lazy,
+            "eager" => meta.tier == ToolTier::Eager,
+            _ => true,
+        })
+        .filter(|meta| tool_matches_tokens(meta, &tokens))
+        .map(|meta| {
+            let mut desc = tool_descriptor(meta);
+            if let Some(obj) = desc.as_object_mut() {
+                let tier_name = match meta.tier {
+                    ToolTier::Eager => "eager",
+                    ToolTier::Lazy => "lazy",
+                };
+                obj.insert("tier".to_owned(), Value::String(tier_name.to_owned()));
+            }
+            desc
+        })
+        .collect();
+
+    let total_lazy = TOOL_CATALOG
+        .iter()
+        .filter(|m| m.tier == ToolTier::Lazy)
+        .count();
+    (
+        json!({
+            "ok": true,
+            "query": query,
+            "tier": tier_filter,
+            "totalLazy": total_lazy,
+            "matches": matches,
+            "next": "Invoke any returned tool via num_tool_call with its exact name and arguments.",
+        }),
+        false,
+    )
+}
+
+fn tool_matches_tokens(meta: &ToolMeta, tokens: &[String]) -> bool {
+    if tokens.is_empty() {
+        return true;
+    }
+    let haystack_name = meta.name.to_ascii_lowercase();
+    let haystack_desc = meta.description.to_ascii_lowercase();
+    tokens.iter().all(|tok| {
+        haystack_name.contains(tok)
+            || haystack_desc.contains(tok)
+            || meta.keywords.iter().any(|kw| kw.contains(tok.as_str()))
+    })
+}
+
+fn tool_num_tool_call(args: &Value) -> (Value, bool) {
+    let name = match required_str(args, "name") {
+        Ok(n) => n,
+        Err(msg) => return (error_doc(&msg), true),
+    };
+    if name == "num_tool_call" {
+        return (
+            error_doc("refusing recursive call to `num_tool_call`"),
+            true,
+        );
+    }
+    let target_args = args.get("arguments").unwrap_or(&Value::Null);
+    if !target_args.is_null() && !target_args.is_object() {
+        return (error_doc("`arguments` must be a JSON object"), true);
+    }
+    dispatch_tool(name, target_args).unwrap_or_else(|| {
+        (
+            json!({
+                "ok": false,
+                "error": format!("unknown tool: `{name}`"),
+                "next": "Run num_tool_search to discover valid tool names.",
+            }),
+            true,
+        )
+    })
 }
 
 fn tool_num_audit(args: &Value) -> (Value, bool) {
@@ -384,9 +1132,108 @@ fn tool_num_audit(args: &Value) -> (Value, bool) {
     };
 
     match audit_model_json(&model, &bound) {
-        Ok((_, _, _, _, passed, doc)) => (doc, !passed),
+        Ok((_, _, _, _, passed, mut doc)) => {
+            let next = if passed {
+                "Certificates verified and Bayes factorization holds; proceed to num_sample."
+            } else {
+                "Audit discrepancy exceeded tolerance; inspect pass decisions with num_explain."
+            };
+            if let Some(obj) = doc.as_object_mut() {
+                obj.insert("next".to_owned(), Value::String(next.to_owned()));
+            }
+            (doc, !passed)
+        }
         Err(msg) => (error_doc(&msg), true),
     }
+}
+
+fn tool_num_import_stan(args: &Value) -> (Value, bool) {
+    let stan_source = match required_str(args, "source") {
+        Ok(s) => s,
+        Err(msg) => return (error_doc(&msg), true),
+    };
+    let model_name = optional_str(args, "model").unwrap_or("imported_model");
+    let module = optional_str(args, "module");
+
+    match import_stan(stan_source, model_name, module) {
+        Ok(imported) => {
+            let hash = imported.model.content_hash().to_hex();
+            (
+                json!({
+                    "ok": true,
+                    "model": imported.model.name,
+                    "module": imported.model.module,
+                    "hash": hash,
+                    "model_hash": hash,
+                    "num_source": imported.num_source,
+                    "evidence": imported.evidence,
+                    "warnings": imported.warnings,
+                    "next": "Imported with Evidence::Assumed; run num_explain and num_audit to verify equivalence and certificates.",
+                }),
+                false,
+            )
+        }
+        Err(err) => (error_doc(&err.to_string()), true),
+    }
+}
+
+fn tool_num_capabilities() -> (Value, bool) {
+    let eager: Vec<&str> = TOOL_CATALOG
+        .iter()
+        .filter(|m| m.tier == ToolTier::Eager)
+        .map(|m| m.name)
+        .collect();
+    let lazy: Vec<&str> = TOOL_CATALOG
+        .iter()
+        .filter(|m| m.tier == ToolTier::Lazy)
+        .map(|m| m.name)
+        .collect();
+    (
+        json!({
+            "ok": true,
+            "server": "numenomics",
+            "version": env!("CARGO_PKG_VERSION"),
+            "protocolVersion": MCP_PROTOCOL_VERSION,
+            "language": {
+                "format": ".num",
+                "ir": "ModelGraph v2",
+            },
+            "compiler": {
+                "passes": [
+                    { "pass": 0, "name": "static_check", "description": "Dim, stage, support, and N30 guard verification." },
+                    { "pass": 1, "name": "normalize", "description": "Canonical ModelGraph normalization." },
+                    { "pass": 2, "name": "sufficient_stats", "description": "Indexed observation sufficient-statistics reduction." },
+                    { "pass": 3, "name": "factorize", "description": "Density factor partitioning." },
+                    { "pass": 4, "name": "logquad_block_diag", "description": "Certified Gaussian block-diagonal marginalization." },
+                    { "pass": 5, "name": "non_center_chart", "description": "Non-centering chart selection." },
+                    { "pass": 6, "name": "bijectors", "description": "Constrained-to-unconstrained support bijectors." }
+                ],
+                "optimizeRange": [0, 7],
+                "certifiedByDefault": true,
+            },
+            "distributions": [
+                "normal", "half_normal", "student_t", "half_student_t", "cauchy", "half_cauchy",
+                "exponential", "gamma", "inv_gamma", "beta", "uniform", "log_normal",
+                "bernoulli", "bernoulli_logit", "binomial", "binomial_logit",
+                "poisson", "poisson_log", "categorical", "categorical_logit",
+                "dirichlet", "mv_normal", "mv_normal_chol", "mv_normal_prec", "lkj_corr_chol"
+            ],
+            "importers": ["stan", "brms", "pymc"],
+            "tools": {
+                "eager": eager,
+                "lazy": lazy,
+            },
+            "limits": {
+                "maxWaitTimeoutMs": MAX_WAIT_TIMEOUT_MS,
+                "maxSummaries": MAX_SUMMARIES,
+                "asyncJobsSupported": true,
+                "idempotencyKey": "clientRequestId",
+                "fitArtifactParam": "fitPath",
+            },
+            "next": "Use num_check, num_explain, and num_sample directly, or num_tool_search to discover deferred tools.",
+        }),
+        false,
+    )
 }
 
 fn compile_inline_model(args: &Value) -> Result<Model, String> {

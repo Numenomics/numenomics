@@ -380,3 +380,380 @@ export_num <- function(m) {
     stop("unknown stmt kind: ", st$kind, call. = FALSE)
   )
 }
+
+# ---------------------------------------------------------------------------
+# End-to-end PPL v2 workflow helpers (native extendr + CLI fallback)
+# ---------------------------------------------------------------------------
+
+.num_as_source <- function(x) {
+  if (inherits(x, "numenomics_model")) {
+    return(export_num(x))
+  }
+  if (is.character(x) && length(x) == 1L && nzchar(x)) {
+    return(x)
+  }
+  stop("expected a `numenomics_model` object or a length-1 `.num` character string", call. = FALSE)
+}
+
+.num_infer_model_name <- function(x, model = NULL) {
+  if (!is.null(model)) {
+    return(as.character(model)[[1L]])
+  }
+  if (inherits(x, "numenomics_model") && is.character(x$name) && length(x$name) == 1L) {
+    return(x$name)
+  }
+  NULL
+}
+
+.num_native_fn <- function(name) {
+  ns <- tryCatch(asNamespace("numenomics"), error = function(e) NULL)
+  if (!is.null(ns) && exists(name, envir = ns, inherits = FALSE, mode = "function")) {
+    return(get(name, envir = ns, inherits = FALSE))
+  }
+  if (exists(name, envir = globalenv(), inherits = FALSE, mode = "function")) {
+    return(get(name, envir = globalenv(), inherits = FALSE))
+  }
+  NULL
+}
+
+.num_find_cli <- function() {
+  found <- Sys.which("numenomics")
+  if (nzchar(found)) {
+    return(unname(found))
+  }
+  candidates <- c(
+    file.path("target", "release", "numenomics"),
+    file.path("target", "release-fast", "numenomics"),
+    file.path("target", "debug", "numenomics"),
+    file.path("..", "..", "target", "release", "numenomics"),
+    file.path("..", "..", "target", "release-fast", "numenomics"),
+    file.path("..", "..", "target", "debug", "numenomics")
+  )
+  for (cand in candidates) {
+    if (file.exists(cand)) {
+      return(normalizePath(cand, mustWork = TRUE))
+    }
+  }
+  stop(
+    "neither native extendr PPL functions nor the `numenomics` CLI binary were found",
+    call. = FALSE
+  )
+}
+
+.num_run_cli <- function(args, allow_nonzero_json = FALSE) {
+  cli <- .num_find_cli()
+  err_file <- tempfile(fileext = ".err")
+  on.exit(unlink(err_file), add = TRUE)
+  out <- suppressWarnings(system2(cli, args = args, stdout = TRUE, stderr = err_file))
+  status <- attr(out, "status")
+  if (is.null(status)) status <- 0L
+  out_text <- paste(out, collapse = "\n")
+  err_text <- if (file.exists(err_file)) {
+    paste(readLines(err_file, warn = FALSE), collapse = "\n")
+  } else {
+    ""
+  }
+  if (status != 0L) {
+    if (isTRUE(allow_nonzero_json) && grepl("^\\s*\\{", err_text)) {
+      return(err_text)
+    }
+    detail <- if (nzchar(err_text)) err_text else out_text
+    stop("numenomics CLI failed (", status, "): ", detail, call. = FALSE)
+  }
+  out_text
+}
+
+.num_to_json <- function(x) {
+  jsonlite::toJSON(x, auto_unbox = TRUE, digits = NA, null = "null")
+}
+
+.num_from_json <- function(text) {
+  jsonlite::fromJSON(text, simplifyVector = TRUE)
+}
+
+.num_wrap_numfit <- function(raw_json) {
+  parsed <- .num_from_json(raw_json)
+  if (!identical(parsed$schema_version, "numfit/v1")) {
+    stop(
+      "unsupported NumFit schema_version: ",
+      deparse(parsed$schema_version),
+      " (expected \"numfit/v1\")",
+      call. = FALSE
+    )
+  }
+  parsed$raw_json <- as.character(raw_json)[[1L]]
+  structure(parsed, class = "numfit")
+}
+
+#' Check and validate a Numenomics model
+#'
+#' @param x A `numenomics_model` or a `.num` character string.
+#' @param model Optional entry model name.
+#' @return Parsed JSON metadata/diagnostics list.
+#' @export
+check_num <- function(x, model = NULL) {
+  src <- .num_as_source(x)
+  mname <- .num_infer_model_name(x, model)
+  fn <- .num_native_fn("numenomics_ppl_check")
+  if (!is.null(fn)) {
+    return(.num_from_json(fn(src, mname)))
+  }
+  tf <- tempfile(fileext = ".num")
+  on.exit(unlink(tf), add = TRUE)
+  writeLines(src, tf, useBytes = TRUE)
+  args <- c("check", tf, "--json")
+  if (!is.null(mname)) args <- c(args, "--model", mname)
+  .num_from_json(.num_run_cli(args, allow_nonzero_json = TRUE))
+}
+
+#' Canonically format a Numenomics model
+#'
+#' @param x A `numenomics_model` or a `.num` character string.
+#' @return Length-1 character string containing canonically formatted `.num` source.
+#' @export
+format_num <- function(x) {
+  src <- .num_as_source(x)
+  fn <- .num_native_fn("numenomics_ppl_format")
+  if (!is.null(fn)) {
+    return(fn(src))
+  }
+  tf <- tempfile(fileext = ".num")
+  on.exit(unlink(tf), add = TRUE)
+  writeLines(src, tf, useBytes = TRUE)
+  .num_run_cli(c("fmt", tf))
+}
+
+#' Explain compiler rewrites and dimension reductions for a `.num` model
+#'
+#' @param x A `numenomics_model` or a `.num` character string.
+#' @param data Optional named list of data/dimension bindings.
+#' @param model Optional entry model name.
+#' @param optimize Optimization pass level (`0L..7L`, default `6L`).
+#' @return Parsed JSON explain report list.
+#' @export
+explain_num <- function(x, data = NULL, model = NULL, optimize = 6L) {
+  src <- .num_as_source(x)
+  mname <- .num_infer_model_name(x, model)
+  data_json <- if (is.null(data)) "{}" else as.character(.num_to_json(data))
+  fn <- .num_native_fn("numenomics_ppl_explain")
+  if (!is.null(fn)) {
+    return(.num_from_json(fn(src, data_json, mname, as.integer(optimize))))
+  }
+  tf <- tempfile(fileext = ".num")
+  on.exit(unlink(tf), add = TRUE)
+  writeLines(src, tf, useBytes = TRUE)
+  args <- c("explain", tf, "--optimize", as.character(as.integer(optimize)), "--json")
+  if (!is.null(mname)) args <- c(args, "--model", mname)
+  if (!is.null(data)) {
+    df <- tempfile(fileext = ".json")
+    on.exit(unlink(df), add = TRUE)
+    writeLines(data_json, df, useBytes = TRUE)
+    args <- c(args, "--data", df)
+  }
+  .num_from_json(.num_run_cli(args))
+}
+
+#' Sample a `.num` model via Cascade NUTS and return a persisted `numfit` object
+#'
+#' @param x A `numenomics_model` or a `.num` character string.
+#' @param data Named list of bound data and dimension sizes.
+#' @param model Optional entry model name.
+#' @param chains Number of Markov chains (default `4L`).
+#' @param warmup Warmup iterations per chain (default `200L`).
+#' @param draws Post-warmup draws per chain (default `200L`).
+#' @param seed Deterministic root PRNG seed (default `42`).
+#' @return An S3 object of class `"numfit"` (`schema_version = "numfit/v1"`).
+#' @export
+sample_num <- function(
+    x,
+    data,
+    model = NULL,
+    chains = 4L,
+    warmup = 200L,
+    draws = 200L,
+    seed = 42) {
+  src <- .num_as_source(x)
+  mname <- .num_infer_model_name(x, model)
+  data_json <- as.character(.num_to_json(data))
+  fn <- .num_native_fn("numenomics_ppl_sample")
+  if (!is.null(fn)) {
+    raw_json <- fn(
+      src,
+      data_json,
+      mname,
+      as.integer(chains),
+      as.integer(warmup),
+      as.integer(draws),
+      as.numeric(seed)
+    )
+    return(.num_wrap_numfit(raw_json))
+  }
+  tf <- tempfile(fileext = ".num")
+  df <- tempfile(fileext = ".json")
+  on.exit(unlink(c(tf, df)), add = TRUE)
+  writeLines(src, tf, useBytes = TRUE)
+  writeLines(data_json, df, useBytes = TRUE)
+  args <- c(
+    "sample", tf,
+    "--data", df,
+    "--chains", as.character(as.integer(chains)),
+    "--warmup", as.character(as.integer(warmup)),
+    "--draws", as.character(as.integer(draws)),
+    "--seed", as.character(as.numeric(seed)),
+    "--json"
+  )
+  if (!is.null(mname)) args <- c(args, "--model", mname)
+  doc <- .num_from_json(.num_run_cli(args))
+  dims_raw <- if (is.list(data$dims)) data$dims else data
+  dim_sizes <- Filter(function(v) is.numeric(v) && length(v) == 1L, dims_raw)
+  artifact <- list(
+    schema_version = "numfit/v1",
+    model_name = doc$model,
+    model_hash = doc$model_hash,
+    num_source = src,
+    dim_sizes = dim_sizes,
+    orig_dim = as.integer(doc$full_dim),
+    reduced_dim = as.integer(doc$reduced_dim),
+    explain_text = "",
+    certificates_verified = 0L,
+    param_names = character(0L),
+    draws = list(),
+    summaries = doc$summaries,
+    divergences = as.integer(doc$divergences),
+    chains = as.integer(chains),
+    warmup = as.integer(warmup),
+    draws_per_chain = as.integer(draws)
+  )
+  .num_wrap_numfit(as.character(.num_to_json(artifact)))
+}
+
+#' Replay rewrite certificates and run the differential Bayes-factorization audit
+#'
+#' @param x A `numenomics_model` or a `.num` character string.
+#' @param data Named list of bound data and dimension sizes.
+#' @param model Optional entry model name.
+#' @return Parsed JSON audit report list.
+#' @export
+audit_num <- function(x, data, model = NULL) {
+  src <- .num_as_source(x)
+  mname <- .num_infer_model_name(x, model)
+  data_json <- as.character(.num_to_json(data))
+  fn <- .num_native_fn("numenomics_ppl_audit")
+  if (!is.null(fn)) {
+    return(.num_from_json(fn(src, data_json, mname)))
+  }
+  tf <- tempfile(fileext = ".num")
+  df <- tempfile(fileext = ".json")
+  on.exit(unlink(c(tf, df)), add = TRUE)
+  writeLines(src, tf, useBytes = TRUE)
+  writeLines(data_json, df, useBytes = TRUE)
+  args <- c("audit", tf, "--data", df, "--json")
+  if (!is.null(mname)) args <- c(args, "--model", mname)
+  .num_from_json(.num_run_cli(args, allow_nonzero_json = TRUE))
+}
+
+#' Save a `numfit` object to a `.numfit` JSON file
+#'
+#' @param fit A `numfit` object created by [sample_num()] or [load_numfit()].
+#' @param path Output file path.
+#' @return Invisibly returns `path`.
+#' @export
+save_numfit <- function(fit, path) {
+  if (!inherits(fit, "numfit")) {
+    stop("save_numfit() expects a `numfit` object", call. = FALSE)
+  }
+  payload <- if (!is.null(fit$raw_json) && nzchar(fit$raw_json)) {
+    fit$raw_json
+  } else {
+    stripped <- unclass(fit)
+    stripped$raw_json <- NULL
+    as.character(.num_to_json(stripped))
+  }
+  writeLines(payload, path, useBytes = TRUE)
+  invisible(path)
+}
+
+#' Load a persisted `.numfit` artifact from disk
+#'
+#' @param path Path to a `.numfit` JSON file.
+#' @return An S3 object of class `"numfit"`.
+#' @export
+load_numfit <- function(path) {
+  raw_json <- paste(readLines(path, warn = FALSE), collapse = "\n")
+  .num_wrap_numfit(raw_json)
+}
+
+#' Out-of-sample posterior predictive simulation from a `numfit` artifact
+#'
+#' @param fit A `numfit` object.
+#' @param newdata Named list of new covariate/index/dimension bindings.
+#' @param seed Deterministic Philox PRNG seed (default `42`).
+#' @param allow_new_levels Optional logical override enabling fresh random-effect
+#'   draws for unseen `Set`-dim group indices.
+#' @return Parsed posterior predictive result list (`summaries`, `draws`,
+#'   `n_seen_groups`, `n_unseen_groups_drawn`, ...).
+#' @export
+predict_numfit <- function(fit, newdata, seed = 42, allow_new_levels = NULL) {
+  if (!inherits(fit, "numfit")) {
+    stop("predict_numfit() expects a `numfit` object", call. = FALSE)
+  }
+  nd <- newdata
+  if (!is.null(allow_new_levels)) {
+    nd$allow_new_levels <- isTRUE(allow_new_levels)
+  }
+  fit_json <- if (!is.null(fit$raw_json) && nzchar(fit$raw_json)) {
+    fit$raw_json
+  } else {
+    stripped <- unclass(fit)
+    stripped$raw_json <- NULL
+    as.character(.num_to_json(stripped))
+  }
+  fn <- .num_native_fn("numenomics_ppl_predict")
+  if (is.null(fn)) {
+    stop(
+      "predict_numfit() requires the compiled `numenomics` native extendr library",
+      call. = FALSE
+    )
+  }
+  .num_from_json(fn(fit_json, as.character(.num_to_json(nd)), as.numeric(seed)))
+}
+
+#' Translate a Stan or `brms` `.stan` program into canonical `.num` source
+#'
+#' @param stan_source Length-1 character string containing Stan code.
+#' @param module_name Optional dotted `.num` module name.
+#' @param model_name Optional `.num` model name.
+#' @return Parsed JSON list containing `num_source`, `model_hash`, `warnings`, and `evidence`.
+#' @export
+import_stan <- function(stan_source, module_name = NULL, model_name = NULL) {
+  fn <- .num_native_fn("numenomics_ppl_import_stan")
+  if (is.null(fn)) {
+    stop(
+      "import_stan() requires the compiled `numenomics` native extendr library",
+      call. = FALSE
+    )
+  }
+  .num_from_json(fn(as.character(stan_source)[[1L]], module_name, model_name))
+}
+
+#' Convert a `brms` model or `brms::make_stancode()` string to canonical `.num`
+#'
+#' @param x Either a `brmsfit` object (converted via `brms::stancode(x)`) or a
+#'   character string produced by `brms::make_stancode(...)`.
+#' @param module_name Optional dotted `.num` module name.
+#' @param model_name Optional `.num` model name.
+#' @return Parsed JSON list from [import_stan()].
+#' @export
+brms_to_num <- function(x, module_name = NULL, model_name = NULL) {
+  stan_code <- if (inherits(x, "brmsfit")) {
+    if (!requireNamespace("brms", quietly = TRUE)) {
+      stop("converting a `brmsfit` requires the `brms` package", call. = FALSE)
+    }
+    paste(as.character(brms::stancode(x)), collapse = "\n")
+  } else if (is.character(x)) {
+    paste(x, collapse = "\n")
+  } else {
+    stop("brms_to_num() expects a `brmsfit` object or a Stan code character string", call. = FALSE)
+  }
+  import_stan(stan_code, module_name = module_name, model_name = model_name)
+}

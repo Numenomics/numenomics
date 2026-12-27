@@ -20,7 +20,9 @@ pub use expr::{
     Atom, ExprKind, ExprNode, ExprStore, GpKernel, LinOp, Literal, MapOp, PsdStatus, ReduceOp,
     ScanOutput,
 };
-pub use factor::{BijectorKind, BijectorTerm, DistFamily, Factor, FactorKind, FactorRole};
+pub use factor::{
+    BijectorKind, BijectorTerm, Bounds, DistFamily, DistModifier, Factor, FactorKind, FactorRole,
+};
 pub use hash::{CanonicalEncoder, ContentHash};
 pub use model::{Constrained, Density, EmitDecl, Frame, Model, Unconstrained, VarDecl, VarKind};
 pub use outcome::{Caps, Draw, Evaluator, Facts, FaultKind, Layout, Outcome, Posterior, VarLayout};

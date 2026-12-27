@@ -69,3 +69,13 @@ Statistical modeling is increasingly driven jointly by humans and coding/researc
   - `/llms.txt` and `/llms-full.txt` curated indices for LLM ingestion.
   - Raw `.md` mirrors of every reference page.
   - Side-by-side **Stan / PyMC / R / Python → `.num` Rosetta Stone** guides grounded in verified examples.
+
+### 5.1 T3 Code MCP Patterns Adopted (`numenomics mcp`)
+
+To keep agent context windows lean and avoid blocking stdio on long MCMC runs, `numenomics mcp` adopts five core patterns from T3 Code's MCP server:
+
+- **Eager vs. Lazy Tool Discovery:** `tools/list` exposes a compact 6-tool eager core (`num_check`, `num_explain`, `num_sample`, `num_job_status`, `num_tool_search`, `num_tool_call`). Specialized tools (`num_fmt`, `num_prior_predictive`, `num_audit`, `num_import_stan`, `num_job_cancel`, `num_capabilities`) are discovered on demand via `num_tool_search` and invoked via `num_tool_call`, while direct `tools/call` stays enabled for all 12 tools for backward compatibility.
+- **Async Sampling Jobs & Wait-with-Timeout:** An in-process thread-safe `JobRegistry` (`std::sync::{Arc, Condvar, Mutex, OnceLock}` + `std::thread::spawn`, zero async runtime dependencies) lets `num_sample` run in `mode: "wait"` (default, up to `timeoutMs <= 45000`; transitions cleanly to `state: "running"` with a `jobId` on timeout without cancelling) or `mode: "async"`.
+- **Idempotency & Cancellation:** Repeating `num_sample` with the same `clientRequestId` deduplicates against the existing job instead of launching duplicate chains; `num_job_cancel` provides best-effort cancellation.
+- **Context-Window Hygiene & `fitPath` Offloading:** Compact summaries and metadata are returned instead of raw draw arrays; optional `fitPath` writes full reconstructed draws to disk. Every response includes a concise `next` hint steering the agent's next step (e.g., `select(t > 0, ...)` guards on `N30`, geometry checks on divergences), and every tool accepts an optional `toolSummary` UI label.
+- **Self-Describing Capabilities & Inline Migration:** `num_capabilities` returns supported passes (0–6), distributions, importers, and runtime limits in one small JSON object, and `num_import_stan` translates Stan/`brms` models directly to `.num` + canonical SHA-256 hash tagged `Evidence::Assumed`.

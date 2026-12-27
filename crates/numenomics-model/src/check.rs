@@ -8,7 +8,7 @@
 //! - Rejects cyclic `Support` bound dependencies and stage violations (`Static < Data < Param < Draw`).
 
 use crate::expr::{Atom, ExprKind, LinOp, Literal, MapOp, ScanOutput};
-use crate::factor::{DistFamily, Factor, FactorKind, FactorRole};
+use crate::factor::{DistFamily, DistModifier, Factor, FactorKind, FactorRole};
 use crate::model::{Model, VarKind};
 use crate::span::SourceSpan;
 use crate::types::{DimId, DimKind, Dtype, ExprId, Stage, Support, Ty, VarId};
@@ -510,61 +510,22 @@ impl<'a> Checker<'a> {
                 value,
                 args,
                 role,
-            } => self.check_dist_factor(factor, *family, *value, args, *role),
+            } => {
+                self.check_dist_factor(factor, *family, *value, args, *role);
+                if let Some(modifier) = &factor.modifier {
+                    self.check_dist_modifier(factor, *family, modifier);
+                }
+            }
             FactorKind::LogQuad {
                 block,
                 precision,
                 linear,
                 constant,
-            } => {
-                for &vid in block {
-                    if self.model.var(vid).is_none() {
-                        self.err(
-                            CheckErrorKind::UnknownRef,
-                            factor.span,
-                            format!("LogQuad references unknown variable {vid:?}"),
-                        );
-                    }
-                }
-                self.check_linop(precision, &factor.plates, factor.span);
-                let lin_ty = self.infer_expr(*linear, &factor.plates, false);
-                let const_ty = self.infer_expr(*constant, &factor.plates, false);
-                if lin_ty.stage == Stage::Draw || const_ty.stage == Stage::Draw {
-                    self.err(
-                        CheckErrorKind::StageViolation,
-                        factor.span,
-                        "LogQuad factor cannot depend on Draw-stage expressions",
-                    );
-                }
-            }
+            } => self.check_logquad_factor(factor, block, precision, *linear, *constant),
             FactorKind::Table {
                 finite_vars,
                 logits,
-            } => {
-                for &vid in finite_vars {
-                    match self.model.var(vid) {
-                        None => self.err(
-                            CheckErrorKind::UnknownRef,
-                            factor.span,
-                            format!("Table references unknown variable {vid:?}"),
-                        ),
-                        Some(v) if !v.ty.support.is_finite() => self.err(
-                            CheckErrorKind::TypeMismatch,
-                            factor.span,
-                            format!("Table variable `{}` must have Finite support", v.name),
-                        ),
-                        Some(_) => {}
-                    }
-                }
-                let ty = self.infer_expr(*logits, &factor.plates, false);
-                if ty.stage == Stage::Draw {
-                    self.err(
-                        CheckErrorKind::StageViolation,
-                        factor.span,
-                        "Table logits cannot depend on Draw-stage expressions",
-                    );
-                }
-            }
+            } => self.check_table_factor(factor, finite_vars, *logits),
             FactorKind::Potential { expr, scope } => {
                 for &vid in scope {
                     if self.model.var(vid).is_none() {
@@ -590,6 +551,161 @@ impl<'a> Checker<'a> {
                         format!(
                             "Potential expr dims {:?} exceed enclosing plates {:?}",
                             ty.dims, factor.plates
+                        ),
+                    );
+                }
+            }
+        }
+        if !matches!(factor.kind, FactorKind::Dist { .. })
+            && let Some(modifier) = &factor.modifier
+        {
+            self.err(
+                CheckErrorKind::InvalidDist,
+                factor.span,
+                format!("distribution modifier {modifier:?} is only valid on Dist factors"),
+            );
+        }
+    }
+
+    fn check_logquad_factor(
+        &mut self,
+        factor: &Factor,
+        block: &[VarId],
+        precision: &LinOp,
+        linear: ExprId,
+        constant: ExprId,
+    ) {
+        for &vid in block {
+            if self.model.var(vid).is_none() {
+                self.err(
+                    CheckErrorKind::UnknownRef,
+                    factor.span,
+                    format!("LogQuad references unknown variable {vid:?}"),
+                );
+            }
+        }
+        self.check_linop(precision, &factor.plates, factor.span);
+        let lin_ty = self.infer_expr(linear, &factor.plates, false);
+        let const_ty = self.infer_expr(constant, &factor.plates, false);
+        if lin_ty.stage == Stage::Draw || const_ty.stage == Stage::Draw {
+            self.err(
+                CheckErrorKind::StageViolation,
+                factor.span,
+                "LogQuad factor cannot depend on Draw-stage expressions",
+            );
+        }
+    }
+
+    fn check_table_factor(&mut self, factor: &Factor, finite_vars: &[VarId], logits: ExprId) {
+        for &vid in finite_vars {
+            match self.model.var(vid) {
+                None => self.err(
+                    CheckErrorKind::UnknownRef,
+                    factor.span,
+                    format!("Table references unknown variable {vid:?}"),
+                ),
+                Some(v) if !v.ty.support.is_finite() => self.err(
+                    CheckErrorKind::TypeMismatch,
+                    factor.span,
+                    format!("Table variable `{}` must have Finite support", v.name),
+                ),
+                Some(_) => {}
+            }
+        }
+        let ty = self.infer_expr(logits, &factor.plates, false);
+        if ty.stage == Stage::Draw {
+            self.err(
+                CheckErrorKind::StageViolation,
+                factor.span,
+                "Table logits cannot depend on Draw-stage expressions",
+            );
+        }
+    }
+
+    fn check_dist_modifier(
+        &mut self,
+        factor: &Factor,
+        family: DistFamily,
+        modifier: &DistModifier,
+    ) {
+        match modifier {
+            DistModifier::Trunc(bounds) | DistModifier::Cens(bounds) => {
+                let label = if matches!(modifier, DistModifier::Trunc(_)) {
+                    "trunc"
+                } else {
+                    "cens"
+                };
+                if family.event_rank() != 0 {
+                    self.err(
+                        CheckErrorKind::InvalidDist,
+                        factor.span,
+                        format!(
+                            "`{label}` modifier is only supported on scalar distributions, got `{}`",
+                            family.as_str()
+                        ),
+                    );
+                }
+                if bounds.lo.is_none() && bounds.hi.is_none() {
+                    self.err(
+                        CheckErrorKind::InvalidDist,
+                        factor.span,
+                        format!("`{label}(_, _)` must specify at least one bound"),
+                    );
+                }
+                for b_id in bounds.exprs() {
+                    let b_ty = self.infer_expr(b_id, &factor.plates, false);
+                    if b_ty.dtype != Dtype::Real && b_ty.dtype != Dtype::Int {
+                        self.err(
+                            CheckErrorKind::TypeMismatch,
+                            factor.span,
+                            format!("`{label}` bound must be real or int, got {:?}", b_ty.dtype),
+                        );
+                    }
+                    if b_ty.stage == Stage::Draw {
+                        self.err(
+                            CheckErrorKind::StageViolation,
+                            factor.span,
+                            format!("`{label}` bound cannot reference Draw-stage values"),
+                        );
+                    }
+                    if !b_ty.dims.is_empty() {
+                        self.err(
+                            CheckErrorKind::DimMismatch,
+                            factor.span,
+                            format!(
+                                "`{label}` bound has unconsumed dims {:?} outside plates {:?}",
+                                b_ty.dims, factor.plates
+                            ),
+                        );
+                    }
+                }
+            }
+            DistModifier::Mi { is_missing } => {
+                let m_ty = self.infer_expr(*is_missing, &factor.plates, false);
+                if m_ty.dtype != Dtype::Bool {
+                    self.err(
+                        CheckErrorKind::TypeMismatch,
+                        factor.span,
+                        format!("`mi` indicator must have dtype Bool, got {:?}", m_ty.dtype),
+                    );
+                }
+                if m_ty.stage > Stage::Data {
+                    self.err(
+                        CheckErrorKind::StageViolation,
+                        factor.span,
+                        format!(
+                            "`mi` indicator must be Static or Data stage, got {:?}",
+                            m_ty.stage
+                        ),
+                    );
+                }
+                if !m_ty.dims.is_empty() {
+                    self.err(
+                        CheckErrorKind::DimMismatch,
+                        factor.span,
+                        format!(
+                            "`mi` indicator has unconsumed dims {:?} outside plates {:?}",
+                            m_ty.dims, factor.plates
                         ),
                     );
                 }

@@ -2,6 +2,8 @@
 
 use numenomics_cli::mcp::{MCP_PROTOCOL_VERSION, handle_jsonrpc_request};
 use serde_json::{Value, json};
+use std::fs;
+use std::time::{Duration, Instant};
 
 const SCHOOLS_NUM: &str = r"module demo.schools
 
@@ -16,6 +18,31 @@ model schools[School, Obs](school: index[School][Obs], y: real[Obs]) {
         observe y[i] ~ normal(alpha[school[i]], sigma)
     }
     emit school_mean = alpha
+}
+";
+
+const SCHOOLS_STAN: &str = r"
+data {
+  int<lower=1> School;
+  int<lower=1> Obs;
+  array[Obs] int<lower=1, upper=School> school;
+  vector[Obs] y;
+}
+parameters {
+  real mu;
+  real<lower=0> tau;
+  real<lower=0> sigma;
+  vector[School] alpha;
+}
+model {
+  mu ~ normal(0, 5);
+  tau ~ normal(0, 5);
+  sigma ~ exponential(1);
+  alpha ~ normal(mu, tau);
+  y ~ normal(alpha[school], sigma);
+}
+generated quantities {
+  vector[School] school_mean = alpha;
 }
 ";
 
@@ -57,7 +84,7 @@ fn call_tool(id: u64, name: &str, arguments: &Value) -> (Value, bool) {
 }
 
 #[test]
-fn mcp_lifecycle_and_tools_list() {
+fn mcp_lifecycle_and_eager_tools_list() {
     let init = call_raw(&json!({
         "jsonrpc": "2.0",
         "id": 1,
@@ -90,17 +117,164 @@ fn mcp_lifecycle_and_tools_list() {
         .collect();
     for expected in [
         "num_check",
-        "num_fmt",
         "num_explain",
-        "num_prior_predictive",
         "num_sample",
-        "num_audit",
+        "num_job_status",
+        "num_tool_search",
+        "num_tool_call",
     ] {
         assert!(
             names.contains(&expected),
-            "missing tool `{expected}` in {names:?}"
+            "missing eager tool `{expected}` in {names:?}"
         );
     }
+    for tool in tools {
+        assert!(
+            tool["inputSchema"]["properties"]["toolSummary"].is_object(),
+            "tool missing toolSummary: {tool}"
+        );
+    }
+}
+
+#[test]
+fn mcp_tool_search_and_deferred_dispatch() {
+    let (search, is_err) = call_tool(20, "num_tool_search", &json!({ "query": "" }));
+    assert!(!is_err, "num_tool_search: {search}");
+    assert_eq!(search["totalLazy"], 6);
+    let matches = search["matches"].as_array().expect("matches array");
+    let found: Vec<&str> = matches
+        .iter()
+        .map(|m| m["name"].as_str().expect("name"))
+        .collect();
+    for expected in [
+        "num_fmt",
+        "num_prior_predictive",
+        "num_audit",
+        "num_import_stan",
+        "num_job_cancel",
+        "num_capabilities",
+    ] {
+        assert!(
+            found.contains(&expected),
+            "missing deferred tool `{expected}` in {found:?}"
+        );
+    }
+
+    // Search narrowed by purpose.
+    let (stan_search, is_err) = call_tool(21, "num_tool_search", &json!({ "query": "stan" }));
+    assert!(!is_err, "stan search: {stan_search}");
+    assert_eq!(
+        stan_search["matches"][0]["name"], "num_import_stan",
+        "expected num_import_stan: {stan_search}"
+    );
+
+    // Dispatch num_capabilities via num_tool_call.
+    let (caps, is_err) = call_tool(
+        22,
+        "num_tool_call",
+        &json!({
+            "name": "num_capabilities",
+            "arguments": { "toolSummary": "Inspect server capabilities" }
+        }),
+    );
+    assert!(!is_err, "num_capabilities: {caps}");
+    assert_eq!(caps["protocolVersion"], MCP_PROTOCOL_VERSION);
+    assert_eq!(
+        caps["compiler"]["passes"].as_array().expect("passes").len(),
+        7
+    );
+    assert_eq!(caps["distributions"].as_array().expect("dists").len(), 25);
+    assert_eq!(caps["importers"], json!(["stan", "brms", "pymc"]));
+    assert!(caps["next"].is_string());
+
+    // Dispatch num_import_stan via num_tool_call and verify byte-identical hash vs SCHOOLS_NUM.
+    let (native_check, is_err) = call_tool(
+        23,
+        "num_check",
+        &json!({ "source": SCHOOLS_NUM, "model": "schools" }),
+    );
+    assert!(!is_err, "native check: {native_check}");
+    let native_hash = native_check["hash"].as_str().expect("native hash");
+
+    let (imported, is_err) = call_tool(
+        24,
+        "num_tool_call",
+        &json!({
+            "name": "num_import_stan",
+            "arguments": {
+                "source": SCHOOLS_STAN,
+                "model": "schools",
+                "module": "demo.schools",
+                "toolSummary": "Import Stan schools model"
+            }
+        }),
+    );
+    assert!(!is_err, "num_import_stan: {imported}");
+    assert_eq!(imported["hash"].as_str().expect("stan hash"), native_hash);
+    assert_eq!(imported["evidence"]["Assumed"]["by"], "stan-import");
+    assert!(imported["next"].is_string());
+}
+
+#[test]
+fn mcp_async_sample_idempotency_and_fit_path() {
+    let fit_path =
+        std::env::temp_dir().join(format!("numenomics-mcp-fit-{}.json", std::process::id()));
+    let _ = fs::remove_file(&fit_path);
+    let req_args = json!({
+        "source": SCHOOLS_NUM,
+        "model": "schools",
+        "data": schools_data(),
+        "chains": 2,
+        "warmup": 40,
+        "draws": 40,
+        "seed": 11,
+        "mode": "async",
+        "clientRequestId": "smoke-schools-async-1",
+        "fitPath": fit_path.display().to_string(),
+        "toolSummary": "Async sample schools"
+    });
+
+    let (first, is_err) = call_tool(30, "num_sample", &req_args);
+    assert!(!is_err, "first async num_sample: {first}");
+    let job_id = first["jobId"].as_str().expect("jobId").to_owned();
+    assert_eq!(first["deduplicated"], false);
+    assert!(first["next"].is_string());
+
+    // Repeating with same clientRequestId must return the existing jobId.
+    let (dup, is_err) = call_tool(31, "num_sample", &req_args);
+    assert!(!is_err, "dup async num_sample: {dup}");
+    assert_eq!(dup["jobId"], job_id);
+    assert_eq!(dup["deduplicated"], true);
+
+    // Wait for completion via num_job_status.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let final_status = loop {
+        let (status, is_err) = call_tool(32, "num_job_status", &json!({ "jobId": job_id }));
+        assert!(!is_err, "num_job_status: {status}");
+        if status["state"] != "running" {
+            break status;
+        }
+        assert!(Instant::now() < deadline, "async job timed out: {status}");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+
+    assert_eq!(final_status["state"], "completed");
+    assert_eq!(final_status["reduced_dim"], 3);
+    assert_eq!(final_status["full_dim"], 7);
+    assert_eq!(final_status["total_draws"], 80);
+    assert_ne!(
+        final_status["summaries"]
+            .as_array()
+            .expect("summaries")
+            .len(),
+        0
+    );
+    assert!(final_status["next"].is_string());
+    assert!(fit_path.exists(), "expected fit artifact at {fit_path:?}");
+    let fit_raw = fs::read_to_string(&fit_path).expect("read fit artifact");
+    let fit_doc: Value = serde_json::from_str(&fit_raw).expect("parse fit artifact");
+    assert_eq!(fit_doc["draws"].as_array().expect("draws").len(), 80);
+    let _ = fs::remove_file(&fit_path);
 }
 
 #[test]
@@ -117,6 +291,7 @@ fn mcp_check_fmt_explain_smoke() {
     assert_eq!(ok_check["params"], 4);
     assert_eq!(ok_check["factors"], 5);
     assert_eq!(ok_check["emits"], 1);
+    assert!(ok_check["next"].is_string());
 
     let (n30_check, is_err) = call_tool(11, "num_check", &json!({ "source": UNGUARDED_HMM_NUM }));
     assert!(is_err, "unguarded HMM must fail: {n30_check}");
@@ -127,8 +302,15 @@ fn mcp_check_fmt_explain_smoke() {
         n30_str.contains("counterexample"),
         "expected counterexample in {n30_str}"
     );
+    assert!(
+        n30_check["next"]
+            .as_str()
+            .expect("next hint")
+            .contains("select"),
+        "expected select guard hint in {n30_check}"
+    );
 
-    // 2. num_fmt
+    // 2. num_fmt (direct tools/call backwards compatibility)
     let (fmt, is_err) = call_tool(12, "num_fmt", &json!({ "source": SCHOOLS_NUM }));
     assert!(!is_err, "num_fmt: {fmt}");
     assert!(
@@ -166,7 +348,7 @@ fn mcp_check_fmt_explain_smoke() {
 
 #[test]
 fn mcp_prior_audit_sample_smoke() {
-    // 4. num_prior_predictive
+    // 4. num_prior_predictive (direct tools/call backwards compatibility)
     let (pp, is_err) = call_tool(
         14,
         "num_prior_predictive",
@@ -187,7 +369,7 @@ fn mcp_prior_audit_sample_smoke() {
         4
     );
 
-    // 5. num_audit
+    // 5. num_audit (direct tools/call backwards compatibility)
     let (audit, is_err) = call_tool(
         15,
         "num_audit",
@@ -207,7 +389,7 @@ fn mcp_prior_audit_sample_smoke() {
             >= 1
     );
 
-    // 6. num_sample (lightweight smoke config)
+    // 6. num_sample (default wait mode, lightweight smoke config)
     let (samp, is_err) = call_tool(
         16,
         "num_sample",
@@ -222,6 +404,7 @@ fn mcp_prior_audit_sample_smoke() {
         }),
     );
     assert!(!is_err, "num_sample: {samp}");
+    assert_eq!(samp["state"], "completed");
     assert_eq!(samp["reduced_dim"], 3);
     assert_eq!(samp["full_dim"], 7);
     assert_eq!(samp["total_draws"], 100);

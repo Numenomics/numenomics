@@ -1,8 +1,8 @@
 //! Recursive-descent parser for `.num` with Pratt expression precedence and full spans.
 
 use crate::ast::{
-    BinOp, DimParam, DimParamKind, DistCall, Expr, ExprKind, ImportDecl, LValue, ModelDef,
-    ModulePath, ParamDecl, SourceFile, Stmt, SupportSpec, TypeExpr, UnOp,
+    BinOp, DimParam, DimParamKind, DistCall, DistModifierAst, Expr, ExprKind, ImportDecl, LValue,
+    ModelDef, ModulePath, ParamDecl, SourceFile, Stmt, SupportSpec, TypeExpr, UnOp,
 };
 use crate::lexer::{LexError, Token, TokenKind, lex};
 use numenomics_model::{FileId, SourceSpan};
@@ -272,8 +272,29 @@ impl Parser {
         let (name, start) = self.expect_ident("parameter name")?;
         self.expect(&TokenKind::Colon, "`:`")?;
         let ty = self.parse_type_expr()?;
-        let span = start.merge(ty.span);
-        Ok(ParamDecl { name, ty, span })
+        let mut span = start.merge(ty.span);
+        let missing_mask = if self.eat(&TokenKind::Pipe).is_some() {
+            let (mod_name, mod_span) = self.expect_ident("parameter modifier (`mi`)")?;
+            if mod_name != "mi" {
+                return Err(ParseError::Syntax {
+                    span: mod_span,
+                    message: format!("unknown parameter modifier `{mod_name}`; expected `mi`"),
+                });
+            }
+            self.expect(&TokenKind::LParen, "`(`")?;
+            let (mask, _) = self.expect_ident("missingness indicator parameter name")?;
+            let close = self.expect(&TokenKind::RParen, "`)`")?;
+            span = span.merge(close.span);
+            Some(mask)
+        } else {
+            None
+        };
+        Ok(ParamDecl {
+            name,
+            ty,
+            missing_mask,
+            span,
+        })
     }
 
     fn parse_type_expr(&mut self) -> Result<TypeExpr, ParseError> {
@@ -393,8 +414,61 @@ impl Parser {
         let value = self.parse_expr()?;
         self.expect(&TokenKind::Tilde, "`~`")?;
         let dist = self.parse_dist_call()?;
-        let span = kw.span.merge(dist.span);
-        Ok(Stmt::Observe { value, dist, span })
+        let (modifier, mod_end) = self.parse_opt_dist_modifier()?;
+        let span = kw.span.merge(mod_end.unwrap_or(dist.span));
+        Ok(Stmt::Observe {
+            value,
+            dist,
+            modifier,
+            span,
+        })
+    }
+
+    fn parse_opt_dist_modifier(
+        &mut self,
+    ) -> Result<(Option<DistModifierAst>, Option<SourceSpan>), ParseError> {
+        if self.eat(&TokenKind::Pipe).is_none() {
+            return Ok((None, None));
+        }
+        let (name, name_span) =
+            self.expect_ident("distribution modifier (`trunc`, `cens`, or `mi`)")?;
+        self.expect(&TokenKind::LParen, "`(`")?;
+        match name.as_str() {
+            "trunc" => {
+                let lo = self.parse_opt_bound()?;
+                self.expect(&TokenKind::Comma, "`,`")?;
+                let hi = self.parse_opt_bound()?;
+                let close = self.expect(&TokenKind::RParen, "`)`")?;
+                Ok((Some(DistModifierAst::Trunc { lo, hi }), Some(close.span)))
+            }
+            "cens" => {
+                let lo = self.parse_opt_bound()?;
+                self.expect(&TokenKind::Comma, "`,`")?;
+                let hi = self.parse_opt_bound()?;
+                let close = self.expect(&TokenKind::RParen, "`)`")?;
+                Ok((Some(DistModifierAst::Cens { lo, hi }), Some(close.span)))
+            }
+            "mi" => {
+                let is_missing = Box::new(self.parse_expr()?);
+                let close = self.expect(&TokenKind::RParen, "`)`")?;
+                Ok((Some(DistModifierAst::Mi { is_missing }), Some(close.span)))
+            }
+            other => Err(ParseError::Syntax {
+                span: name_span,
+                message: format!(
+                    "unknown distribution modifier `{other}`; expected `trunc`, `cens`, or `mi`"
+                ),
+            }),
+        }
+    }
+
+    fn parse_opt_bound(&mut self) -> Result<Option<Box<Expr>>, ParseError> {
+        if matches!(&self.peek().kind, TokenKind::Ident(s) if s == "_") {
+            self.advance();
+            Ok(None)
+        } else {
+            Ok(Some(Box::new(self.parse_expr()?)))
+        }
     }
 
     fn parse_emit_stmt(&mut self) -> Result<Stmt, ParseError> {
@@ -455,7 +529,8 @@ impl Parser {
 
         if self.eat(&TokenKind::Tilde).is_some() {
             let dist = self.parse_dist_call()?;
-            let span = start.merge(dist.span);
+            let (modifier, mod_end) = self.parse_opt_dist_modifier()?;
+            let span = start.merge(mod_end.unwrap_or(dist.span));
             Ok(Stmt::Sample {
                 target: LValue {
                     name,
@@ -464,6 +539,7 @@ impl Parser {
                 },
                 ty,
                 dist,
+                modifier,
                 span,
             })
         } else if self.eat(&TokenKind::Eq).is_some() {

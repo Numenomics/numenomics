@@ -60,6 +60,21 @@ impl DataEnv {
             .insert(name.into(), indices.iter().map(|&i| i as i64).collect());
         self
     }
+
+    /// Binds a boolean data variable (stored as `0`/`1` integers for compatibility).
+    #[must_use]
+    pub fn with_bools(mut self, name: impl Into<String>, values: &[bool]) -> Self {
+        self.ints
+            .insert(name.into(), values.iter().map(|&b| i64::from(b)).collect());
+        self
+    }
+
+    /// Binds a scalar boolean data variable.
+    #[must_use]
+    pub fn with_bool(mut self, name: impl Into<String>, value: bool) -> Self {
+        self.ints.insert(name.into(), vec![i64::from(value)]);
+        self
+    }
 }
 
 /// Constrained parameter point (continuous + optional discrete `Finite` assignments).

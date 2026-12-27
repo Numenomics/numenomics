@@ -20,6 +20,7 @@ numenomics-lower = { path = "../numenomics-lower" }
 numenomics-model = { path = "../numenomics-model" }
 numenomics-passes = { path = "../numenomics-passes" }
 numenomics-ref = { path = "../numenomics-ref" }
+numenomics-stan-import = { path = "../numenomics-stan-import" }
 numenomics-syntax = { path = "../numenomics-syntax" }
 serde_json.workspace = true
 

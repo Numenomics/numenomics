@@ -29,6 +29,7 @@ from .ppl import (
     ModelBuilder,
     MvNormal,
     Normal,
+    NumFit,
     Ordered,
     PoissonLog,
     Positive,
@@ -42,6 +43,7 @@ from .ppl import (
     diag,
     exp,
     export_num,
+    import_stan,
     log,
     model,
     ones,
@@ -73,6 +75,7 @@ __all__ = [
     "ModelBuilder",
     "MvNormal",
     "Normal",
+    "NumFit",
     "Ordered",
     "PoissonLog",
     "Positive",
@@ -92,6 +95,7 @@ __all__ = [
     "exp",
     "export_num",
     "from_pymc",
+    "import_stan",
     "log",
     "model",
     "ones",
@@ -104,6 +108,13 @@ __all__ = [
 
 try:
     from ._numenomics import (
+        ppl_audit,
+        ppl_check,
+        ppl_explain,
+        ppl_format,
+        ppl_import_stan,
+        ppl_predict,
+        ppl_sample,
         run_coalescence_golden,
         run_importance_golden,
         run_jet_sheaf_golden,
@@ -112,6 +123,13 @@ try:
     )
 
     __all__ += [
+        "ppl_audit",
+        "ppl_check",
+        "ppl_explain",
+        "ppl_format",
+        "ppl_import_stan",
+        "ppl_predict",
+        "ppl_sample",
         "run_coalescence_golden",
         "run_importance_golden",
         "run_jet_sheaf_golden",

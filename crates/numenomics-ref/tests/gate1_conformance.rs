@@ -813,3 +813,238 @@ model ar_sum[seq Time](x: real[Time]) {
     }
     assert_close(emits["out"][0], expected, 1e-12, "scan final value");
 }
+
+// ============================================================================
+// GATE 4: APPLIED-STATS MODIFIERS (| trunc, | cens, | mi) + CDF/CCDF ACCURACY
+// ============================================================================
+
+#[test]
+fn gate4_special_functions_accuracy_and_tail_stability() {
+    use numenomics_ref::math::{
+        exponential_lccdf, exponential_lcdf, log_diff_exp, normal_lccdf, normal_lcdf,
+    };
+
+    // Standard normal CDF at textbook points (< 1e-12 error)
+    assert_close(normal_lcdf(0.0, 0.0, 1.0).exp(), 0.5, 1e-14, "Phi(0)");
+    assert_close(
+        normal_lcdf(1.0, 0.0, 1.0).exp(),
+        0.841_344_746_068_542_9,
+        1e-13,
+        "Phi(1)",
+    );
+    assert_close(
+        normal_lcdf(-1.0, 0.0, 1.0).exp(),
+        0.158_655_253_931_457_07,
+        1e-13,
+        "Phi(-1)",
+    );
+    assert_close(
+        normal_lcdf(1.959_963_984_540_054, 0.0, 1.0).exp(),
+        0.975,
+        1e-12,
+        "Phi(1.96)",
+    );
+    assert_close(
+        normal_lccdf(1.0, 0.0, 1.0),
+        normal_lcdf(-1.0, 0.0, 1.0),
+        1e-15,
+        "normal lccdf symmetry",
+    );
+
+    // Far left tail must remain finite and match asymptotic Mills ratio ln(phi(z) / |z|)
+    let z = -20.0;
+    let lcdf_far = normal_lcdf(z, 0.0, 1.0);
+    assert!(lcdf_far.is_finite());
+    let mills = normal_logpdf(z, 0.0, 1.0) - z.abs().ln();
+    assert_close(lcdf_far, mills, 5e-3, "far tail Mills ratio bound");
+    assert_close(
+        normal_lcdf(20.0, 0.0, 1.0),
+        0.0,
+        1e-15,
+        "far right tail lcdf -> 0",
+    );
+
+    // Exponential CDF/CCDF
+    assert_close(
+        exponential_lcdf(2.0, 0.5),
+        (1.0 - (-1.0_f64).exp()).ln(),
+        1e-14,
+        "exp lcdf",
+    );
+    assert_close(exponential_lccdf(2.0, 0.5), -1.0, 1e-15, "exp lccdf");
+
+    // log_diff_exp stability near equal arguments
+    assert_close(
+        log_diff_exp(5.0_f64.ln(), 2.0_f64.ln()),
+        3.0_f64.ln(),
+        1e-14,
+        "log_diff_exp(ln5, ln2)",
+    );
+    assert_close(
+        log_diff_exp(0.0, -1e-10),
+        (-1e-10_f64).abs().ln(),
+        1e-8,
+        "log_diff_exp close args",
+    );
+}
+
+#[test]
+fn gate4_truncation_modifiers_analytic_and_outside_support() {
+    use numenomics_ref::math::{exponential_lcdf, normal_lccdf, normal_lcdf};
+
+    let src = r"
+model trunc_demo[Obs](y: real[Obs], w: real[Obs]) {
+    mu ~ normal(0, 5)
+    sigma: positive ~ half_normal(2)
+    rate: positive ~ exponential(1)
+    plate i in Obs {
+        observe y[i] ~ normal(mu, sigma) | trunc(0.0, 10.0)
+        observe w[i] ~ exponential(rate) | trunc(_, 5.0)
+    }
+}
+";
+    let model = check_roundtrip_and_compile(src, "trunc_demo");
+    let interp = RefInterpreter::new(&model);
+
+    let y = vec![0.5, 2.0, 7.5];
+    let w = vec![0.4, 1.5, 4.9];
+    let mu = 1.0;
+    let sigma = 2.0;
+    let rate = 0.8;
+    let data = DataEnv::new()
+        .with_dim("Obs", 3)
+        .with_reals("y", y.clone())
+        .with_reals("w", w.clone());
+    let params = ParamEnv::new()
+        .with_real("mu", mu)
+        .with_real("sigma", sigma)
+        .with_real("rate", rate);
+
+    let actual = interp
+        .eval_log_density(&data, &params)
+        .as_finite()
+        .expect("finite truncated logp");
+
+    let norm_y = (normal_lcdf(10.0, mu, sigma).exp() - normal_lcdf(0.0, mu, sigma).exp()).ln();
+    let norm_w = exponential_lcdf(5.0, rate);
+    let mut expected =
+        normal_logpdf(mu, 0.0, 5.0) + half_normal_logpdf(sigma, 2.0) + exp_logpdf(rate, 1.0);
+    for i in 0..3 {
+        expected += normal_logpdf(y[i], mu, sigma) - norm_y;
+        expected += exp_logpdf(w[i], rate) - norm_w;
+    }
+    assert_close(actual, expected, 1e-12, "truncated normal+exp logp");
+
+    // Lower-only truncation on normal: | trunc(0, _)
+    let src_lo = r"
+model trunc_lo(y: real) {
+    mu ~ normal(0, 2)
+    observe y ~ normal(mu, 1.5) | trunc(0.0, _)
+}
+";
+    let m_lo = check_roundtrip_and_compile(src_lo, "trunc_lo");
+    let actual_lo = RefInterpreter::new(&m_lo)
+        .eval_log_density(
+            &DataEnv::new().with_real("y", 1.2),
+            &ParamEnv::new().with_real("mu", 0.5),
+        )
+        .as_finite()
+        .expect("finite lower-trunc");
+    let expected_lo =
+        normal_logpdf(0.5, 0.0, 2.0) + normal_logpdf(1.2, 0.5, 1.5) - normal_lccdf(0.0, 0.5, 1.5);
+    assert_close(actual_lo, expected_lo, 1e-12, "lower-only trunc normal");
+
+    // Outside truncation bounds must return Outcome::OutsideSupport
+    let oob = interp.eval_log_density(
+        &DataEnv::new()
+            .with_dim("Obs", 3)
+            .with_reals("y", vec![-0.1, 2.0, 7.5])
+            .with_reals("w", w),
+        &params,
+    );
+    assert!(oob.is_outside_support());
+}
+
+#[test]
+fn gate4_censoring_left_right_interval() {
+    use numenomics_ref::math::{exponential_lccdf, log_diff_exp, normal_lcdf};
+
+    let src = r"
+model cens_demo(y_r: real, y_l: real, y_iv: real) {
+    mu ~ normal(0, 5)
+    rate: positive ~ exponential(1)
+    observe y_r ~ exponential(rate) | cens(3.0, _)
+    observe y_l ~ normal(mu, 2.0) | cens(_, -1.0)
+    observe y_iv ~ normal(mu, 2.0) | cens(0.0, 2.5)
+}
+";
+    let model = check_roundtrip_and_compile(src, "cens_demo");
+    let mu = 0.7;
+    let rate = 0.4;
+    let data = DataEnv::new()
+        .with_real("y_r", f64::NAN)
+        .with_real("y_l", f64::NAN)
+        .with_real("y_iv", f64::NAN);
+    let params = ParamEnv::new().with_real("mu", mu).with_real("rate", rate);
+
+    let actual = RefInterpreter::new(&model)
+        .eval_log_density(&data, &params)
+        .as_finite()
+        .expect("finite censored logp");
+
+    let expected = normal_logpdf(mu, 0.0, 5.0)
+        + exp_logpdf(rate, 1.0)
+        + exponential_lccdf(3.0, rate)
+        + normal_lcdf(-1.0, mu, 2.0)
+        + log_diff_exp(normal_lcdf(2.5, mu, 2.0), normal_lcdf(0.0, mu, 2.0));
+    assert_close(actual, expected, 1e-12, "censored left+right+interval logp");
+}
+
+#[test]
+fn gate4_missing_data_mi_modifier_and_param_decl() {
+    // 1. Statement-level `| mi(miss[i])` with NaN in missing observations
+    let src_stmt = r"
+model mi_stmt[Obs](y: real[Obs], miss: bool[Obs]) {
+    mu ~ normal(0, 5)
+    plate i in Obs {
+        observe y[i] ~ normal(mu, 1.5) | mi(miss[i])
+    }
+}
+";
+    let m_stmt = check_roundtrip_and_compile(src_stmt, "mi_stmt");
+
+    // 2. Parameter-level `y: real[Obs] | mi(miss)` automatically synthesizes the guard
+    let src_param = r"
+model mi_param[Obs](y: real[Obs] | mi(miss), miss: bool[Obs]) {
+    mu ~ normal(0, 5)
+    plate i in Obs {
+        observe y[i] ~ normal(mu, 1.5)
+    }
+}
+";
+    let m_param = check_roundtrip_and_compile(src_param, "mi_param");
+
+    let y = vec![1.0, f64::NAN, 2.5, f64::NAN];
+    let miss = vec![false, true, false, true];
+    let mu = 0.8;
+    let data = DataEnv::new()
+        .with_dim("Obs", 4)
+        .with_reals("y", y)
+        .with_bools("miss", &miss);
+    let params = ParamEnv::new().with_real("mu", mu);
+
+    let expected =
+        normal_logpdf(mu, 0.0, 5.0) + normal_logpdf(1.0, mu, 1.5) + normal_logpdf(2.5, mu, 1.5);
+
+    let actual_stmt = RefInterpreter::new(&m_stmt)
+        .eval_log_density(&data, &params)
+        .as_finite()
+        .expect("mi stmt logp");
+    let actual_param = RefInterpreter::new(&m_param)
+        .eval_log_density(&data, &params)
+        .as_finite()
+        .expect("mi param logp");
+
+    assert_close(actual_stmt, expected, 1e-12, "mi stmt logp");
+    assert_close(actual_param, expected, 1e-12, "mi param logp");
+}

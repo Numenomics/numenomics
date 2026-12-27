@@ -128,6 +128,7 @@ pub fn eliminate_block_diag_logquad(
                 expr: marg_expr,
                 scope,
             },
+            modifier: None,
             span,
         });
 
@@ -250,7 +251,7 @@ fn find_prior_normal(
     plate_dim: DimId,
 ) -> Option<(&Factor, ExprId, ExprId)> {
     for factor in &d.factors {
-        if factor.plates != [plate_dim] {
+        if factor.plates != [plate_dim] || factor.modifier.is_some() {
             continue;
         }
         if let FactorKind::Dist {
@@ -274,7 +275,7 @@ fn find_obs_normal(
     plate_dim: DimId,
 ) -> Option<(&Factor, VarId, ExprId, ObsIndexSpec)> {
     for factor in &d.factors {
-        if factor.plates.len() != 1 {
+        if factor.plates.len() != 1 || factor.modifier.is_some() {
             continue;
         }
         let obs_plate = factor.plates[0];
@@ -377,7 +378,7 @@ fn extract_indexed_gather(
     extract_plate_gather_var(d, index, obs_dim)
 }
 
-fn is_positive_expr(d: &Density<Constrained>, expr: ExprId) -> bool {
+pub(crate) fn is_positive_expr(d: &Density<Constrained>, expr: ExprId) -> bool {
     let Some(node) = d.exprs.get(expr) else {
         return false;
     };
@@ -450,13 +451,13 @@ fn factor_uses_var(d: &Density<Constrained>, factor: &Factor, target: VarId) -> 
     }
 }
 
-fn expr_uses_var(d: &Density<Constrained>, expr: ExprId, target: VarId) -> bool {
+pub(crate) fn expr_uses_var(d: &Density<Constrained>, expr: ExprId, target: VarId) -> bool {
     let mut vars = Vec::new();
     collect_expr_vars(d, expr, &mut vars);
     vars.contains(&target)
 }
 
-fn collect_expr_vars(d: &Density<Constrained>, expr: ExprId, out: &mut Vec<VarId>) {
+pub(crate) fn collect_expr_vars(d: &Density<Constrained>, expr: ExprId, out: &mut Vec<VarId>) {
     let Some(node) = d.exprs.get(expr) else {
         return;
     };

@@ -486,3 +486,393 @@ pub fn mv_normal_prec_logp(x: &[f64], mu: &[f64], prec: &[f64], site: SourceSpan
         }
     }
 }
+
+// ============================================================================
+// Pure-Rust CDF, CCDF, erfc, log_diff_exp, truncation, and censoring routines
+// ============================================================================
+
+/// Numerically stable `log(exp(a) - exp(b))` for `a >= b` (Mächler 2012 `log1mexp`).
+#[must_use]
+#[allow(clippy::float_cmp)]
+pub fn log_diff_exp(a: f64, b: f64) -> f64 {
+    if a == f64::NEG_INFINITY && b == f64::NEG_INFINITY {
+        return f64::NEG_INFINITY;
+    }
+    if b == f64::NEG_INFINITY {
+        return a;
+    }
+    if a < b {
+        return f64::NAN;
+    }
+    if a == b {
+        return f64::NEG_INFINITY;
+    }
+    let diff = b - a; // strictly negative
+    if diff > -LN_2 {
+        a + (-diff.exp_m1()).ln()
+    } else {
+        a + (-diff.exp()).ln_1p()
+    }
+}
+
+/// Positive-term Maclaurin series for `erf(x)` (all terms share the sign of `x`, zero cancellation).
+/// Accurate to full `f64` precision for `|x| <= 2.5`.
+fn erf_series(x: f64) -> f64 {
+    let x2 = x * x;
+    let two_x2 = 2.0 * x2;
+    let mut term = 1.0_f64;
+    let mut sum = 1.0_f64;
+    for n in 1..=200 {
+        let denom = f64::from(2 * n + 1);
+        term *= two_x2 / denom;
+        sum += term;
+        if term <= sum * 1e-17 {
+            break;
+        }
+    }
+    (2.0 / PI.sqrt()) * x * (-x2).exp() * sum
+}
+
+/// Scaled complementary error function `erfcx(u) = exp(u^2) * erfc(u)` for `u > 0`
+/// via Laplace's continued fraction and modified Lentz's algorithm.
+#[must_use]
+pub fn erfcx_cf(u: f64) -> f64 {
+    const TINY: f64 = 1e-300;
+    let mut frac = u;
+    let mut num = frac;
+    let mut den = 0.0_f64;
+    for n in 1..=250 {
+        let coeff = 0.5 * f64::from(n);
+        den = u + coeff * den;
+        if den.abs() < TINY {
+            den = TINY;
+        }
+        num = u + coeff / num;
+        if num.abs() < TINY {
+            num = TINY;
+        }
+        den = 1.0 / den;
+        let delta = num * den;
+        frac *= delta;
+        if (delta - 1.0).abs() < 1e-15 {
+            break;
+        }
+    }
+    1.0 / (PI.sqrt() * frac)
+}
+
+/// Complementary error function `erfc(x)` accurate to `< 1e-13` across `ℝ`.
+#[must_use]
+pub fn erfc_approx(x: f64) -> f64 {
+    if x < 0.0 {
+        2.0 - erfc_approx(-x)
+    } else if x <= 2.0 {
+        1.0 - erf_series(x)
+    } else {
+        (-x * x).exp() * erfcx_cf(x)
+    }
+}
+
+/// Error function `erf(x)` accurate to `< 1e-13` across `ℝ`.
+#[must_use]
+pub fn erf_approx(x: f64) -> f64 {
+    let ax = x.abs();
+    let mag = if ax <= 2.0 {
+        erf_series(ax)
+    } else {
+        1.0 - (-ax * ax).exp() * erfcx_cf(ax)
+    };
+    mag.copysign(x)
+}
+
+/// Log standard normal CDF `ln Φ(z)` accurate to `< 1e-13` with zero underflow in far left tails.
+#[must_use]
+pub fn std_normal_lcdf(z: f64) -> f64 {
+    let u = -z * std::f64::consts::FRAC_1_SQRT_2;
+    if z > 0.0 {
+        // Right half: Φ(z) = 1 - ½ erfc(z / √2)
+        (-0.5 * erfc_approx(-u)).ln_1p()
+    } else if u <= 2.0 {
+        // Moderate left half: erfc(u) >= 0.0046, no underflow
+        (0.5 * erfc_approx(u)).ln()
+    } else {
+        // Far left tail: ln(½ exp(-u²) erfcx(u)) = -ln 2 - u² + ln(erfcx(u))
+        -LN_2 - u * u + erfcx_cf(u).ln()
+    }
+}
+
+/// Log normal CDF `ln F(x; μ, σ)` for `σ > 0`.
+#[must_use]
+pub fn normal_lcdf(x: f64, mu: f64, sigma: f64) -> f64 {
+    std_normal_lcdf((x - mu) / sigma)
+}
+
+/// Log normal complementary CDF `ln (1 - F(x; μ, σ))` for `σ > 0`.
+#[must_use]
+pub fn normal_lccdf(x: f64, mu: f64, sigma: f64) -> f64 {
+    std_normal_lcdf(-(x - mu) / sigma)
+}
+
+/// Log exponential CDF `ln (1 - exp(-rate * x))` for `rate > 0`.
+#[must_use]
+pub fn exponential_lcdf(x: f64, rate: f64) -> f64 {
+    if x <= 0.0 {
+        return f64::NEG_INFINITY;
+    }
+    let rx = rate * x;
+    if rx > LN_2 {
+        (-(-rx).exp()).ln_1p()
+    } else {
+        (-(-rx).exp_m1()).ln()
+    }
+}
+
+/// Log exponential complementary CDF `-rate * x` for `rate > 0`.
+#[must_use]
+pub fn exponential_lccdf(x: f64, rate: f64) -> f64 {
+    if x <= 0.0 { 0.0 } else { -rate * x }
+}
+
+fn cauchy_lcdf_lccdf(x: f64, loc: f64, scale: f64) -> Result<(f64, f64), Outcome> {
+    if scale <= 0.0 {
+        return Err(Outcome::OutsideSupport);
+    }
+    let z = (x - loc) / scale;
+    let lower_tail = if z < -1.0 {
+        (-1.0 / z).atan() / PI
+    } else {
+        0.5 + z.atan() / PI
+    };
+    let upper_tail = if z > 1.0 {
+        (1.0 / z).atan() / PI
+    } else {
+        0.5 - z.atan() / PI
+    };
+    Ok((lower_tail.ln(), upper_tail.ln()))
+}
+
+/// Evaluates `(lcdf, lccdf)` for supported scalar distribution families.
+fn scalar_dist_lcdf_lccdf(
+    family: DistFamily,
+    x: f64,
+    args: &[f64],
+    site: SourceSpan,
+) -> Result<(f64, f64), Outcome> {
+    if !x.is_finite() || args.iter().any(|a| !a.is_finite()) {
+        return Err(Outcome::Fault {
+            site,
+            kind: FaultKind::NaN,
+            message: format!("non-finite input to `{}` CDF/CCDF", family.as_str()),
+        });
+    }
+    match family {
+        DistFamily::Normal if args[1] > 0.0 => Ok((
+            normal_lcdf(x, args[0], args[1]),
+            normal_lccdf(x, args[0], args[1]),
+        )),
+        DistFamily::HalfNormal if args[0] > 0.0 => {
+            if x <= 0.0 {
+                Ok((f64::NEG_INFINITY, 0.0))
+            } else {
+                let z = x / args[0];
+                Ok((
+                    erf_approx(z * std::f64::consts::FRAC_1_SQRT_2).ln(),
+                    LN_2 + std_normal_lcdf(-z),
+                ))
+            }
+        }
+        DistFamily::Exponential if args[0] > 0.0 => {
+            Ok((exponential_lcdf(x, args[0]), exponential_lccdf(x, args[0])))
+        }
+        DistFamily::LogNormal if args[1] > 0.0 => {
+            if x <= 0.0 {
+                Ok((f64::NEG_INFINITY, 0.0))
+            } else {
+                let lx = x.ln();
+                Ok((
+                    normal_lcdf(lx, args[0], args[1]),
+                    normal_lccdf(lx, args[0], args[1]),
+                ))
+            }
+        }
+        DistFamily::Uniform if args[1] > args[0] => {
+            let (lo, hi) = (args[0], args[1]);
+            if x <= lo {
+                Ok((f64::NEG_INFINITY, 0.0))
+            } else if x >= hi {
+                Ok((0.0, f64::NEG_INFINITY))
+            } else {
+                let w = hi - lo;
+                Ok((((x - lo) / w).ln(), ((hi - x) / w).ln()))
+            }
+        }
+        DistFamily::Cauchy => cauchy_lcdf_lccdf(x, args[0], args[1]),
+        DistFamily::HalfCauchy if args[0] > 0.0 => {
+            if x <= 0.0 {
+                Ok((f64::NEG_INFINITY, 0.0))
+            } else {
+                let z = x / args[0];
+                Ok((
+                    (2.0 * z.atan() / PI).ln(),
+                    (2.0 * (1.0 / z).atan() / PI).ln(),
+                ))
+            }
+        }
+        DistFamily::Normal
+        | DistFamily::HalfNormal
+        | DistFamily::Exponential
+        | DistFamily::LogNormal
+        | DistFamily::Uniform
+        | DistFamily::HalfCauchy => Err(Outcome::OutsideSupport),
+        other => Err(Outcome::Fault {
+            site,
+            kind: FaultKind::UnsupportedOperation,
+            message: format!(
+                "truncation/censoring CDF not implemented for `{}` in reference interpreter",
+                other.as_str()
+            ),
+        }),
+    }
+}
+
+/// Evaluates `log(F(hi) - F(lo))` stably in log space, handling one-sided bounds.
+fn scalar_interval_log_prob(
+    family: DistFamily,
+    args: &[f64],
+    lo: Option<f64>,
+    hi: Option<f64>,
+    site: SourceSpan,
+) -> Result<f64, Outcome> {
+    if let (Some(a), Some(b)) = (lo, hi) {
+        if !a.is_finite() || !b.is_finite() {
+            return Err(Outcome::Fault {
+                site,
+                kind: FaultKind::NaN,
+                message: format!("non-finite bound in `{}`", family.as_str()),
+            });
+        }
+        if b <= a {
+            return Err(Outcome::OutsideSupport);
+        }
+        let (lower_a, upper_a) = scalar_dist_lcdf_lccdf(family, a, args, site)?;
+        let (lower_b, upper_b) = scalar_dist_lcdf_lccdf(family, b, args, site)?;
+        let logp = if lower_a > -LN_2 && lower_b > -LN_2 {
+            log_diff_exp(upper_a, upper_b)
+        } else {
+            log_diff_exp(lower_b, lower_a)
+        };
+        if logp == f64::NEG_INFINITY {
+            return Err(Outcome::OutsideSupport);
+        }
+        if logp.is_finite() {
+            Ok(logp)
+        } else {
+            Err(Outcome::Fault {
+                site,
+                kind: FaultKind::NaN,
+                message: format!("non-finite interval probability in `{}`", family.as_str()),
+            })
+        }
+    } else if let Some(a) = lo {
+        let (_, lccdf_a) = scalar_dist_lcdf_lccdf(family, a, args, site)?;
+        if lccdf_a == f64::NEG_INFINITY {
+            Err(Outcome::OutsideSupport)
+        } else {
+            Ok(lccdf_a)
+        }
+    } else if let Some(b) = hi {
+        let (lcdf_b, _) = scalar_dist_lcdf_lccdf(family, b, args, site)?;
+        if lcdf_b == f64::NEG_INFINITY {
+            Err(Outcome::OutsideSupport)
+        } else {
+            Ok(lcdf_b)
+        }
+    } else {
+        Ok(0.0)
+    }
+}
+
+/// Evaluates a truncated scalar distribution: `log p(x) - log(F(hi) - F(lo))`.
+#[must_use]
+pub fn scalar_dist_trunc_logp(
+    family: DistFamily,
+    x: f64,
+    args: &[f64],
+    lo: Option<f64>,
+    hi: Option<f64>,
+    site: SourceSpan,
+) -> Outcome {
+    if !x.is_finite() {
+        return Outcome::Fault {
+            site,
+            kind: FaultKind::NaN,
+            message: format!("non-finite value in truncated `{}`", family.as_str()),
+        };
+    }
+    if let Some(a) = lo {
+        if !a.is_finite() {
+            return Outcome::Fault {
+                site,
+                kind: FaultKind::NaN,
+                message: format!("non-finite lower truncation bound in `{}`", family.as_str()),
+            };
+        }
+        if x < a {
+            return Outcome::OutsideSupport;
+        }
+    }
+    if let Some(b) = hi {
+        if !b.is_finite() {
+            return Outcome::Fault {
+                site,
+                kind: FaultKind::NaN,
+                message: format!("non-finite upper truncation bound in `{}`", family.as_str()),
+            };
+        }
+        if x > b {
+            return Outcome::OutsideSupport;
+        }
+    }
+    let log_norm = match scalar_interval_log_prob(family, args, lo, hi, site) {
+        Ok(v) => v,
+        Err(o) => return o,
+    };
+    let lp = match scalar_dist_logp(family, x, args, site) {
+        Outcome::Finite(v) => v,
+        other => return other,
+    };
+    let res = lp - log_norm;
+    if res.is_finite() {
+        Outcome::Finite(res)
+    } else {
+        Outcome::Fault {
+            site,
+            kind: if res.is_nan() {
+                FaultKind::NaN
+            } else {
+                FaultKind::Infinity
+            },
+            message: format!("non-finite truncated log-density in `{}`", family.as_str()),
+        }
+    }
+}
+
+/// Evaluates a censored scalar distribution (`lccdf(lo)`, `lcdf(hi)`, or `log(F(hi) - F(lo))`).
+#[must_use]
+pub fn scalar_dist_cens_logp(
+    family: DistFamily,
+    args: &[f64],
+    lo: Option<f64>,
+    hi: Option<f64>,
+    site: SourceSpan,
+) -> Outcome {
+    match scalar_interval_log_prob(family, args, lo, hi, site) {
+        Ok(v) if v.is_finite() => Outcome::Finite(v),
+        Ok(_) => Outcome::Fault {
+            site,
+            kind: FaultKind::Infinity,
+            message: format!("non-finite censored log-density in `{}`", family.as_str()),
+        },
+        Err(o) => o,
+    }
+}

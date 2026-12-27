@@ -508,6 +508,7 @@ fn gate2_deterministically_rejects_corrupted_and_unsound_certificates() {
             expr: alpha_ref,
             scope: vec![elim.eliminated_var],
         },
+        modifier: None,
         span: SourceSpan::SYNTHETIC,
     };
     leaky_pre.factors.push(extra_factor.clone());
@@ -550,6 +551,192 @@ fn gate2_deterministically_rejects_corrupted_and_unsound_certificates() {
     );
     assert!(matches!(
         verify_certificate(&non_pos_pre, &non_pos_post, &forged_non_pos),
+        Err(CertError::UnprovedPositiveDefiniteness(_))
+    ));
+}
+
+// ============================================================================
+// 5. GATE 4: PASS 5 AUTOMATIC NON-CENTERING ON HIERARCHICAL LOGISTIC FUNNEL
+// ============================================================================
+
+const SCHOOLS_LOGIT_NUM: &str = r"
+module demo.schools_logit
+
+model schools_logit[School, Obs: nested(School, school)](
+    school: index[School][Obs],
+    y: int[Obs]
+) {
+    mu ~ normal(0, 5)
+    tau: positive ~ half_normal(5)
+    plate g in School {
+        alpha[g] ~ normal(mu, tau)
+    }
+    plate i in Obs {
+        observe y[i] ~ bernoulli_logit(alpha[school[i]])
+    }
+    emit school_effect = alpha
+}
+";
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn gate4_pass5_automatic_non_centering_logistic_funnel() {
+    let reg = ModuleRegistry::new();
+    let model = compile_source(SCHOOLS_LOGIT_NUM, &reg, Some("schools_logit"))
+        .expect("compile schools_logit");
+
+    let plan = compile_plan(&model, CompileOptions::default()).expect("compile plan");
+    assert!(
+        plan.eliminations.is_empty(),
+        "non-conjugate bernoulli_logit must not be eliminated by Pass 4"
+    );
+    assert_eq!(
+        plan.non_centerings.len(),
+        1,
+        "Pass 5 must automatically non-center hierarchical Gaussian funnel"
+    );
+    let nc = &plan.non_centerings[0];
+    assert_eq!(nc.centered_name, "alpha");
+    assert_eq!(nc.non_centered_name, "alpha_z");
+    verify_certificate(&plan.pre_density, &plan.post_constrained, &nc.certificate)
+        .expect("Pass 5 certificate must pass trusted replay");
+
+    let n_schools = 5usize;
+    let school_idx = vec![0, 0, 1, 1, 2, 2, 3, 3, 4, 4];
+    let y: Vec<i64> = vec![1, 0, 1, 1, 0, 0, 1, 0, 1, 1];
+    let n_obs = y.len();
+
+    let mut dim_sizes = BTreeMap::new();
+    dim_sizes.insert("School".to_owned(), n_schools);
+    dim_sizes.insert("Obs".to_owned(), n_obs);
+    let explanation = plan.explain(&dim_sizes);
+    assert!(
+        explanation.contains("[pass 5] non_center_chart"),
+        "expected Pass 5 in explain:\n{explanation}"
+    );
+    assert!(explanation.contains("FIRED"));
+    assert!(explanation.contains("cert=Proved@"));
+    assert!(explanation.contains("non-centered reconstruction enabled"));
+
+    let bound = BoundData::new()
+        .with_dim("School", n_schools)
+        .with_dim("Obs", n_obs)
+        .with_indices("school", &school_idx)
+        .with_ints("y", y.clone());
+    let posterior = ReducedPosterior::bind(plan.clone(), &bound).expect("bind non-centered");
+    assert_eq!(posterior.layout().total_dim, 2 + n_schools);
+
+    let mu = 0.35_f64;
+    let tau = 1.25_f64;
+    let z = vec![-0.8, 0.4, 1.1, -0.3, 0.6];
+    let mut q = vec![mu, tau.ln()];
+    q.extend_from_slice(&z);
+
+    let mut g_analytic = vec![0.0_f64; q.len()];
+    let mut eval = posterior.evaluator();
+    let logp_unconstrained = eval
+        .value_grad(&q, &mut g_analytic)
+        .as_finite()
+        .expect("finite non-centered logp");
+
+    // Cross-check exact analytic gradient vs central finite differences
+    let eps = 1e-6;
+    let mut dummy_g = vec![0.0_f64; q.len()];
+    for j in 0..q.len() {
+        let mut qp = q.clone();
+        let mut qm = q.clone();
+        qp[j] += eps;
+        qm[j] -= eps;
+        let lp = eval
+            .value_grad(&qp, &mut dummy_g)
+            .as_finite()
+            .expect("plus");
+        let lm = eval
+            .value_grad(&qm, &mut dummy_g)
+            .as_finite()
+            .expect("minus");
+        let g_fd = (lp - lm) / (2.0 * eps);
+        assert_close(
+            g_analytic[j],
+            g_fd,
+            1e-6 * (1.0 + g_analytic[j].abs()),
+            &format!("non-centered analytic vs FD grad[{j}]"),
+        );
+    }
+
+    // Differential identity vs zero-shared-kernel `numenomics-ref`:
+    //   logp_nc_constrained(mu, tau, z) - G * ln(tau) == logp_ref(mu, tau, mu + tau * z)
+    let logp_nc_constrained = logp_unconstrained - tau.ln();
+    let nc_jac = posterior.non_center_jacobian(&q).expect("nc jacobian");
+    #[allow(clippy::cast_precision_loss)]
+    assert_close(nc_jac, (n_schools as f64) * tau.ln(), 1e-14, "nc jac");
+
+    let alpha: Vec<f64> = z.iter().map(|&zg| mu + tau * zg).collect();
+    let ref_data = DataEnv::new()
+        .with_dim("School", n_schools)
+        .with_dim("Obs", n_obs)
+        .with_indices("school", &school_idx)
+        .with_ints("y", y);
+    let ref_params = ParamEnv::new()
+        .with_real("mu", mu)
+        .with_real("tau", tau)
+        .with_reals("alpha", alpha.clone());
+    let logp_ref = RefInterpreter::new(&model)
+        .eval_log_density(&ref_data, &ref_params)
+        .as_finite()
+        .expect("ref logp");
+
+    assert_close(
+        logp_nc_constrained - nc_jac,
+        logp_ref,
+        1e-12,
+        "Pass 5 non-centered log-density + Jacobian == ref log-density",
+    );
+
+    // Deterministic reconstruction K(q, seed): exact `alpha[g] = mu + tau * z[g]`
+    let draw = posterior.reconstruct(&q, 7).expect("reconstruct");
+    assert_close(draw.values["mu"][0], mu, 1e-12, "reconstructed mu");
+    assert_close(draw.values["tau"][0], tau, 1e-12, "reconstructed tau");
+    for g in 0..n_schools {
+        assert_close(
+            draw.values["alpha"][g],
+            alpha[g],
+            1e-12,
+            &format!("reconstructed alpha[{g}]"),
+        );
+    }
+    assert_eq!(draw.values["school_effect"], draw.values["alpha"]);
+
+    // Tamper tests: digest flip and unproved positivity must be rejected
+    let mut bad_digest = nc.certificate.clone();
+    bad_digest.digest.0[0] ^= 0x80;
+    assert_eq!(
+        verify_certificate(&plan.pre_density, &plan.post_constrained, &bad_digest),
+        Err(CertError::DigestMismatch)
+    );
+
+    let mut non_pos_pre = plan.pre_density.clone();
+    let mut non_pos_post = plan.post_constrained.clone();
+    for v in &mut non_pos_pre.state_vars {
+        if v.name == "tau" {
+            v.ty.support = Support::Real;
+        }
+    }
+    for v in &mut non_pos_post.state_vars {
+        if v.name == "tau" {
+            v.ty.support = Support::Real;
+        }
+    }
+    let forged = RewriteCertificate::seal(
+        nc.certificate.rule_id.clone(),
+        nc.certificate.theorem.clone(),
+        non_pos_pre.model_hash,
+        non_pos_pre.content_hash(),
+        non_pos_post.content_hash(),
+        nc.certificate.witness.clone(),
+    );
+    assert!(matches!(
+        verify_certificate(&non_pos_pre, &non_pos_post, &forged),
         Err(CertError::UnprovedPositiveDefiniteness(_))
     ));
 }

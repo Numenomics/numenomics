@@ -4,13 +4,16 @@
 //! by `numenomics-cert::verify_certificate` before any rewrite is marked `Proved`.
 
 pub mod logquad;
+pub mod non_center;
 pub mod plan;
 pub mod runtime;
 
 pub use logquad::{BlockDiagElimination, derive_bijectors, eliminate_block_diag_logquad};
+pub use non_center::{NonCenterRewrite, non_center_one};
 pub use numenomics_cert::{
-    CertError, CertWitness, LogQuadBlockDiagWitness, ObsIndexSpec, RULE_LOGQUAD_BLOCK_DIAG,
-    RewriteCertificate, THEOREM_LOGQUAD_BLOCK_DIAG, verify_certificate,
+    CertError, CertWitness, LogQuadBlockDiagWitness, NonCenterWitness, ObsIndexSpec,
+    RULE_LOGQUAD_BLOCK_DIAG, RULE_NON_CENTER, RewriteCertificate, THEOREM_LOGQUAD_BLOCK_DIAG,
+    THEOREM_NON_CENTER, verify_certificate,
 };
 pub use plan::{CompileOptions, CompiledPlan, PassError, compile_plan};
 pub use runtime::{BoundData, ReducedEvaluator, ReducedPosterior};

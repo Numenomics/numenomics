@@ -9,6 +9,12 @@ pub const RULE_LOGQUAD_BLOCK_DIAG: &str = "logquad.block_diag_eliminate";
 /// Canonical Lean 4 theorem proved in `pudding/lean/src/NumenomicsPPL/LogQuad.lean`.
 pub const THEOREM_LOGQUAD_BLOCK_DIAG: &str = "NumenomicsPPL.logQuad_blockDiag_sound";
 
+/// Canonical rule identifier for Pass 5 automatic Gaussian non-centering.
+pub const RULE_NON_CENTER: &str = "non_center_chart";
+
+/// Canonical Lean 4 theorem proved in `pudding/lean/src/NumenomicsPPL/NonCenter.lean`.
+pub const THEOREM_NON_CENTER: &str = "NumenomicsPPL.nonCenter_sound";
+
 /// How observed data indexes into an eliminated Gaussian plate variable `alpha[plate_dim]`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ObsIndexSpec {
@@ -84,11 +90,44 @@ impl LogQuadBlockDiagWitness {
     }
 }
 
+/// Witness payload for [`THEOREM_NON_CENTER`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NonCenterWitness {
+    /// Original centered hierarchical latent variable (`theta[plate_dim]`).
+    pub centered_var: VarId,
+    /// Fresh standardized latent variable (`z[plate_dim] ~ normal(0, 1)`).
+    pub non_centered_var: VarId,
+    /// Plate dimension over which `centered_var` is independent.
+    pub plate_dim: DimId,
+    /// Factor ID of the original centered prior `theta[g] ~ normal(loc, scale)`.
+    pub prior_factor_id: FactorId,
+    /// Factor ID of the replacement standardized prior `z[g] ~ normal(0, 1)`.
+    pub std_prior_factor_id: FactorId,
+    /// Location expression `mu`.
+    pub loc: ExprId,
+    /// Scale expression `sigma` (must be algebraically strictly positive).
+    pub scale: ExprId,
+}
+
+impl NonCenterWitness {
+    pub(crate) fn encode_canonical(&self, enc: &mut CanonicalEncoder) {
+        enc.write_u32(self.centered_var.0);
+        enc.write_u32(self.non_centered_var.0);
+        enc.write_u32(self.plate_dim.0);
+        enc.write_u32(self.prior_factor_id.0);
+        enc.write_u32(self.std_prior_factor_id.0);
+        enc.write_u32(self.loc.0);
+        enc.write_u32(self.scale.0);
+    }
+}
+
 /// Rule-specific structural witness carried inside a [`RewriteCertificate`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CertWitness {
     /// Block-diagonal Gaussian elimination (`NumenomicsPPL.logQuad_blockDiag_sound`).
     LogQuadBlockDiag(LogQuadBlockDiagWitness),
+    /// Automatic Gaussian non-centering (`NumenomicsPPL.nonCenter_sound`).
+    NonCenter(NonCenterWitness),
 }
 
 impl CertWitness {
@@ -96,6 +135,10 @@ impl CertWitness {
         match self {
             Self::LogQuadBlockDiag(w) => {
                 enc.write_tag(0);
+                w.encode_canonical(enc);
+            }
+            Self::NonCenter(w) => {
+                enc.write_tag(1);
                 w.encode_canonical(enc);
             }
         }

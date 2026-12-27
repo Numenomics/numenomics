@@ -829,6 +829,7 @@ dependencies = [
  "numenomics-model",
  "numenomics-passes",
  "numenomics-ref",
+ "numenomics-stan-import",
  "numenomics-syntax",
  "serde_json",
 ]
@@ -926,6 +927,8 @@ dependencies = [
  "numenomics-passes",
  "numenomics-ref",
  "numenomics-syntax",
+ "serde",
+ "serde_json",
  "thiserror 2.0.21",
 ]
 

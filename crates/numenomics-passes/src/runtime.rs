@@ -54,6 +54,13 @@ impl BoundData {
             .insert(name.into(), indices.iter().map(|&i| i as i64).collect());
         self
     }
+
+    /// Binds integer data values (e.g., binary `0`/`1` or count observations).
+    #[must_use]
+    pub fn with_ints(mut self, name: impl Into<String>, vals: Vec<i64>) -> Self {
+        self.ints.insert(name.into(), vals);
+        self
+    }
 }
 
 /// Precomputed data-load sufficient statistics for one eliminated `BlockDiag` Gaussian block.
@@ -116,11 +123,38 @@ enum ScalarBijector {
     IntervalLogit(f64, f64),
 }
 
-/// Data-bound reduced posterior produced by Gate 2 (`10,003 → 3 → 10,003`).
+/// Pass 5 non-centered hierarchical Gaussian block (`theta[g] = loc + scale * z[g]`).
+#[derive(Debug, Clone)]
+struct NonCenterBlock {
+    centered_name: String,
+    z_offset: usize,
+    group_count: usize,
+    loc: ScalarParamRef,
+    scale: ScalarParamRef,
+}
+
+/// Observation likelihood term referencing a non-centered latent vector `theta`.
+#[derive(Debug, Clone)]
+struct NonCenterObsFactor {
+    block_idx: usize,
+    family: DistFamily,
+    /// Per-observation group index into `block_idx`'s plate.
+    group_idx: Vec<usize>,
+    /// Per-observation response value (`f64`).
+    y: Vec<f64>,
+    /// Optional scalar observation sd (used for `DistFamily::Normal`).
+    obs_sd: Option<ScalarParamRef>,
+    /// Optional per-group known observation sd (used for `DistFamily::Normal` with data `se[g]`).
+    known_se_g: Option<Vec<f64>>,
+    span: SourceSpan,
+}
+
+/// Data-bound reduced posterior produced by Gate 2 (`10,003 → 3 → 10,003`)
+/// and Gate 4 Pass 5 automatic non-centering.
 ///
 /// Implements [`Posterior`], evaluating the exact reduced marginal log-density
-/// and exact analytic gradient in `O(G)` time and reconstructing all eliminated
-/// coordinates via the exact conditional Gaussian kernel `K(q, seed)`.
+/// (or non-centered joint log-density) and exact analytic gradient, and
+/// reconstructing all eliminated or non-centered coordinates via `K(q, seed)`.
 #[derive(Debug, Clone)]
 pub struct ReducedPosterior {
     plan: CompiledPlan,
@@ -129,6 +163,8 @@ pub struct ReducedPosterior {
     bijectors: Vec<ScalarBijector>,
     priors: Vec<ScalarPrior>,
     blocks: Vec<BlockSuffStats>,
+    nc_blocks: Vec<NonCenterBlock>,
+    nc_obs: Vec<NonCenterObsFactor>,
 }
 
 impl ReducedPosterior {
@@ -144,6 +180,17 @@ impl ReducedPosterior {
         let mut var_idx_map: BTreeMap<VarId, usize> = BTreeMap::new();
         let mut offset = 0usize;
 
+        let nc_z_ids: Vec<VarId> = plan
+            .non_centerings
+            .iter()
+            .map(|nc| nc.non_centered_var)
+            .collect();
+        let nc_std_prior_ids: Vec<numenomics_model::FactorId> = plan
+            .non_centerings
+            .iter()
+            .map(|nc| nc.std_prior_factor_id)
+            .collect();
+
         for v in &plan.post_constrained.state_vars {
             let shape: Vec<usize> =
                 v.ty.dims
@@ -154,9 +201,9 @@ impl ReducedPosterior {
                 .iter()
                 .product::<usize>()
                 .max(usize::from(shape.is_empty()));
-            if len != 1 {
+            if len != 1 && !nc_z_ids.contains(&v.id) {
                 return Err(format!(
-                    "Gate 2 ReducedPosterior currently supports scalar surviving params; `{}` has len {len}",
+                    "Gate 2 ReducedPosterior currently supports scalar surviving params (or Pass 5 non-centered vectors); `{}` has len {len}",
                     v.name
                 ));
             }
@@ -183,6 +230,9 @@ impl ReducedPosterior {
         if unconstrained {
             for bt in &plan.bijectors {
                 if let Some(&idx) = var_idx_map.get(&bt.var) {
+                    if nc_z_ids.contains(&bt.var) {
+                        continue;
+                    }
                     bijectors[idx] = match bt.bijector {
                         BijectorKind::Identity => ScalarBijector::Identity,
                         BijectorKind::LowerExp { lower } => {
@@ -207,16 +257,57 @@ impl ReducedPosterior {
             }
         }
 
-        // Resolve surviving scalar priors
+        // Build Pass 5 non-centered block descriptors
+        let mut nc_blocks = Vec::with_capacity(plan.non_centerings.len());
+        let mut nc_centered_to_idx: BTreeMap<VarId, usize> = BTreeMap::new();
+        for (b_idx, nc) in plan.non_centerings.iter().enumerate() {
+            let group_count = resolve_dim_len(&plan.model, nc.plate_dim, &data.dim_sizes);
+            let z_offset = var_idx_map[&nc.non_centered_var];
+            let loc = resolve_scalar_expr(&plan, nc.loc, &var_idx_map)?;
+            let scale = resolve_scalar_expr(&plan, nc.scale, &var_idx_map)?;
+            nc_centered_to_idx.insert(nc.centered_var, b_idx);
+            nc_blocks.push(NonCenterBlock {
+                centered_name: nc.centered_name.clone(),
+                z_offset,
+                group_count,
+                loc,
+                scale,
+            });
+        }
+
+        // Resolve surviving scalar priors and non-centered observation likelihoods
         let mut priors = Vec::new();
+        let mut nc_obs = Vec::new();
         for f in &plan.post_constrained.factors {
+            if nc_std_prior_ids.contains(&f.id) {
+                continue;
+            }
             if let FactorKind::Dist {
                 family,
                 value,
                 args,
-                ..
+                role,
             } = &f.kind
             {
+                if *role == numenomics_model::FactorRole::Observed {
+                    if let Some(obs_factor) = bind_nc_obs_factor(
+                        &plan,
+                        f,
+                        *family,
+                        *value,
+                        args,
+                        &nc_centered_to_idx,
+                        &var_idx_map,
+                        data,
+                    )? {
+                        nc_obs.push(obs_factor);
+                        continue;
+                    }
+                    return Err(format!(
+                        "unsupported surviving Observed Dist factor {:?}",
+                        f.id
+                    ));
+                }
                 let Some(vid) = extract_var_ref(&plan, *value) else {
                     return Err(format!(
                         "unsupported non-var surviving Dist factor {:?}",
@@ -354,7 +445,28 @@ impl ReducedPosterior {
             bijectors,
             priors,
             blocks,
+            nc_blocks,
+            nc_obs,
         })
+    }
+
+    /// Computes the Pass 5 non-centering Jacobian term `∑ G_k * ln(scale_k)` at `q`.
+    ///
+    /// # Errors
+    /// Returns an error string if `q` has wrong length or any scale is non-positive.
+    pub fn non_center_jacobian(&self, q: &[f64]) -> Result<f64, String> {
+        let (theta, _) = self.unconstrain_to_constrained(q)?;
+        let mut jac = 0.0;
+        for blk in &self.nc_blocks {
+            let scale = blk.scale.eval(&theta);
+            if scale <= 0.0 || !scale.is_finite() {
+                return Err("non-centered scale must be strictly positive".into());
+            }
+            #[allow(clippy::cast_precision_loss)]
+            let g_f = blk.group_count as f64;
+            jac += g_f * scale.ln();
+        }
+        Ok(jac)
     }
 
     /// Returns the underlying [`CompiledPlan`].
@@ -517,8 +629,101 @@ impl ReducedPosterior {
             }
         }
 
-        // 2. Eliminated BlockDiag LogQuad marginal log-density + exact analytic gradient
+        // 2. Pass 5 non-centered standard-normal priors: z[g] ~ normal(0, 1)
         let half_ln_2pi = 0.5 * (2.0 * PI).ln();
+        for blk in &self.nc_blocks {
+            for g in 0..blk.group_count {
+                let zg = theta[blk.z_offset + g];
+                logp += -half_ln_2pi - 0.5 * zg * zg;
+                g_theta[blk.z_offset + g] -= zg;
+            }
+        }
+
+        // 2b. Surviving observed likelihoods referencing non-centered latents
+        for obs in &self.nc_obs {
+            let blk = &self.nc_blocks[obs.block_idx];
+            let loc = blk.loc.eval(&theta);
+            let scale = blk.scale.eval(&theta);
+            if scale <= 0.0 {
+                return Outcome::OutsideSupport;
+            }
+            let mut d_loc = 0.0;
+            let mut d_scale = 0.0;
+            let mut d_sigma = 0.0;
+            match obs.family {
+                DistFamily::BernoulliLogit => {
+                    for (&g, &yi) in obs.group_idx.iter().zip(&obs.y) {
+                        let zg = theta[blk.z_offset + g];
+                        let eta = loc + scale * zg;
+                        logp += yi * (-softplus(-eta)) + (1.0 - yi) * (-softplus(eta));
+                        let d_eta = yi - sigmoid(eta);
+                        d_loc += d_eta;
+                        d_scale += d_eta * zg;
+                        g_theta[blk.z_offset + g] += d_eta * scale;
+                    }
+                }
+                DistFamily::PoissonLog => {
+                    for (&g, &yi) in obs.group_idx.iter().zip(&obs.y) {
+                        let zg = theta[blk.z_offset + g];
+                        let eta = loc + scale * zg;
+                        let lam = eta.exp();
+                        logp += yi * eta - lam - lgamma_simple(yi + 1.0);
+                        let d_eta = yi - lam;
+                        d_loc += d_eta;
+                        d_scale += d_eta * zg;
+                        g_theta[blk.z_offset + g] += d_eta * scale;
+                    }
+                }
+                DistFamily::Normal => {
+                    for (i, (&g, &yi)) in obs.group_idx.iter().zip(&obs.y).enumerate() {
+                        let sd = if let Some(se_g) = &obs.known_se_g {
+                            se_g[g]
+                        } else if let Some(sr) = obs.obs_sd {
+                            let s = sr.eval(&theta);
+                            if s <= 0.0 {
+                                return Outcome::OutsideSupport;
+                            }
+                            s
+                        } else {
+                            return Outcome::Fault {
+                                site: obs.span,
+                                kind: FaultKind::MissingBinding,
+                                message: "missing observation scale for non-centered Normal".into(),
+                            };
+                        };
+                        let zg = theta[blk.z_offset + g];
+                        let eta = loc + scale * zg;
+                        let diff = yi - eta;
+                        let inv_sd2 = 1.0 / (sd * sd);
+                        logp += -half_ln_2pi - sd.ln() - 0.5 * diff * diff * inv_sd2;
+                        let d_eta = diff * inv_sd2;
+                        d_loc += d_eta;
+                        d_scale += d_eta * zg;
+                        g_theta[blk.z_offset + g] += d_eta * scale;
+                        if obs.known_se_g.is_none() && i < obs.y.len() {
+                            d_sigma += (diff * diff * inv_sd2 - 1.0) / sd;
+                        }
+                    }
+                    if let Some(sr) = obs.obs_sd {
+                        sr.add_grad(d_sigma, &mut g_theta);
+                    }
+                }
+                other => {
+                    return Outcome::Fault {
+                        site: obs.span,
+                        kind: FaultKind::UnsupportedOperation,
+                        message: format!(
+                            "unsupported non-centered observation family `{}`",
+                            other.as_str()
+                        ),
+                    };
+                }
+            }
+            blk.loc.add_grad(d_loc, &mut g_theta);
+            blk.scale.add_grad(d_scale, &mut g_theta);
+        }
+
+        // 3. Eliminated BlockDiag LogQuad marginal log-density + exact analytic gradient
         for blk in &self.blocks {
             let mu = blk.prior_mean.eval(&theta);
             let tau = blk.prior_sd.eval(&theta);
@@ -665,8 +870,23 @@ impl Posterior for ReducedPosterior {
         let mut draw = Draw::default();
 
         // 1. Store surviving constrained state variables under original names
-        for (i, vl) in self.layout.vars.iter().enumerate() {
-            draw.values.insert(vl.name.clone(), vec![theta[i]]);
+        for vl in &self.layout.vars {
+            draw.values.insert(
+                vl.name.clone(),
+                theta[vl.offset..vl.offset + vl.len].to_vec(),
+            );
+        }
+
+        // 1b. Exact deterministic reconstruction for Pass 5 non-centered blocks:
+        //     theta[g] = loc + scale * z[g]
+        for blk in &self.nc_blocks {
+            let loc = blk.loc.eval(&theta);
+            let scale = blk.scale.eval(&theta);
+            let mut vals = Vec::with_capacity(blk.group_count);
+            for g in 0..blk.group_count {
+                vals.push(loc + scale * theta[blk.z_offset + g]);
+            }
+            draw.values.insert(blk.centered_name.clone(), vals);
         }
 
         // 2. Exact conditional Gaussian reconstruction K(q, seed) for every eliminated block
@@ -772,6 +992,200 @@ fn scalar_prior_val_grad(
             ),
         }),
     }
+}
+
+fn softplus(x: f64) -> f64 {
+    if x > 0.0 {
+        x + (-x).exp().ln_1p()
+    } else {
+        x.exp().ln_1p()
+    }
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn bind_nc_obs_factor(
+    plan: &CompiledPlan,
+    f: &numenomics_model::Factor,
+    family: DistFamily,
+    value: ExprId,
+    args: &[ExprId],
+    nc_centered_to_idx: &BTreeMap<VarId, usize>,
+    var_idx_map: &BTreeMap<VarId, usize>,
+    data: &BoundData,
+) -> Result<Option<NonCenterObsFactor>, String> {
+    if nc_centered_to_idx.is_empty() || f.plates.len() != 1 || f.modifier.is_some() {
+        return Ok(None);
+    }
+    if !matches!(
+        family,
+        DistFamily::BernoulliLogit | DistFamily::PoissonLog | DistFamily::Normal
+    ) {
+        return Ok(None);
+    }
+    let obs_plate = f.plates[0];
+    let obs_count = resolve_dim_len(&plan.model, obs_plate, &data.dim_sizes);
+    let Some(obs_var_id) = extract_plate_gather_var(plan, value, obs_plate) else {
+        return Ok(None);
+    };
+    let obs_var_name = plan
+        .post_constrained
+        .data_vars
+        .iter()
+        .find(|v| v.id == obs_var_id)
+        .ok_or_else(|| format!("missing observed data var {obs_var_id:?}"))?
+        .name
+        .clone();
+
+    // Parse linear predictor expression `alpha[school[i]]` or `alpha[g]`.
+    let lin_expr = args[0];
+    let ExprKind::Gather {
+        source,
+        dim: target_dim,
+        axis: 0,
+        index,
+    } = plan
+        .post_constrained
+        .exprs
+        .get(lin_expr)
+        .map(|n| &n.kind)
+        .ok_or_else(|| format!("missing expr {lin_expr:?}"))?
+    else {
+        return Ok(None);
+    };
+    let Some(ExprKind::Atom {
+        atom: Atom::Ref(alpha_vid),
+        ..
+    }) = plan.post_constrained.exprs.get(*source).map(|n| &n.kind)
+    else {
+        return Ok(None);
+    };
+    let Some(&block_idx) = nc_centered_to_idx.get(alpha_vid) else {
+        return Ok(None);
+    };
+    let group_count = resolve_dim_len(&plan.model, *target_dim, &data.dim_sizes);
+
+    let group_idx: Vec<usize> = if obs_plate == *target_dim
+        && matches!(
+            plan.post_constrained.exprs.get(*index).map(|n| &n.kind),
+            Some(ExprKind::Atom {
+                atom: Atom::PlateIndex(p),
+                ..
+            }) if *p == obs_plate
+        ) {
+        (0..obs_count).collect()
+    } else if let Some(im_vid) = extract_plate_gather_var(plan, *index, obs_plate) {
+        let im_name = plan
+            .post_constrained
+            .data_vars
+            .iter()
+            .find(|v| v.id == im_vid)
+            .ok_or_else(|| format!("missing index map var {im_vid:?}"))?
+            .name
+            .clone();
+        let raw_idx = data
+            .ints
+            .get(&im_name)
+            .ok_or_else(|| format!("missing index map data `{im_name}`"))?;
+        if raw_idx.len() != obs_count {
+            return Err(format!(
+                "index map `{im_name}` len {} != {obs_count}",
+                raw_idx.len()
+            ));
+        }
+        let mut out = Vec::with_capacity(obs_count);
+        for &g_raw in raw_idx {
+            #[allow(clippy::cast_possible_wrap)]
+            if g_raw < 0 || g_raw >= group_count as i64 {
+                return Err(format!(
+                    "IndexMap `{im_name}` entry {g_raw} out of bounds for size {group_count}"
+                ));
+            }
+            #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+            out.push(g_raw as usize);
+        }
+        out
+    } else {
+        return Ok(None);
+    };
+
+    let y: Vec<f64> = if let Some(rv) = data.reals.get(&obs_var_name) {
+        rv.clone()
+    } else if let Some(iv) = data.ints.get(&obs_var_name) {
+        #[allow(clippy::cast_precision_loss)]
+        iv.iter().map(|&v| v as f64).collect()
+    } else {
+        return Err(format!("missing observed data `{obs_var_name}`"));
+    };
+    if y.len() != obs_count {
+        return Err(format!(
+            "observed `{obs_var_name}` len {} != {obs_count}",
+            y.len()
+        ));
+    }
+
+    let (obs_sd, known_se_g) = if family == DistFamily::Normal {
+        if let Some(se_name) = extract_gathered_data_name(plan, args[1]) {
+            let se_vals = data
+                .reals
+                .get(&se_name)
+                .ok_or_else(|| format!("missing data `{se_name}`"))?;
+            if se_vals.len() != group_count {
+                return Err(format!(
+                    "data `{se_name}` len {} != {group_count}",
+                    se_vals.len()
+                ));
+            }
+            (None, Some(se_vals.clone()))
+        } else {
+            (Some(resolve_scalar_expr(plan, args[1], var_idx_map)?), None)
+        }
+    } else {
+        (None, None)
+    };
+
+    Ok(Some(NonCenterObsFactor {
+        block_idx,
+        family,
+        group_idx,
+        y,
+        obs_sd,
+        known_se_g,
+        span: f.span,
+    }))
+}
+
+fn extract_plate_gather_var(
+    plan: &CompiledPlan,
+    expr: ExprId,
+    dim: numenomics_model::DimId,
+) -> Option<VarId> {
+    let ExprKind::Gather {
+        source,
+        dim: gdim,
+        axis: 0,
+        index,
+    } = plan.post_constrained.exprs.get(expr)?.kind
+    else {
+        return None;
+    };
+    if gdim != dim {
+        return None;
+    }
+    let ExprKind::Atom {
+        atom: Atom::Ref(vid),
+        ..
+    } = plan.post_constrained.exprs.get(source)?.kind
+    else {
+        return None;
+    };
+    let ExprKind::Atom {
+        atom: Atom::PlateIndex(p),
+        ..
+    } = plan.post_constrained.exprs.get(index)?.kind
+    else {
+        return None;
+    };
+    (p == dim).then_some(vid)
 }
 
 fn sigmoid(x: f64) -> f64 {

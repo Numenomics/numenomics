@@ -16,11 +16,13 @@ numenomics-core = { path = "../numenomics-core" }
 numenomics-diag = { path = "../numenomics-diag" }
 numenomics-model = { path = "../numenomics-model" }
 numenomics-ref = { path = "../numenomics-ref" }
+numenomics-syntax = { path = "../numenomics-syntax" }
+serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
 numenomics-passes = { path = "../numenomics-passes" }
-numenomics-syntax = { path = "../numenomics-syntax" }
 
 [lints]
 workspace = true

@@ -323,6 +323,95 @@ impl FactorKind {
     }
 }
 
+/// Optional lower/upper bounds for truncation or censoring modifiers.
+///
+/// `None` represents an unbounded side (written `_` in `.num` syntax).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Bounds {
+    /// Optional lower bound expression (`lo`).
+    pub lo: Option<ExprId>,
+    /// Optional upper bound expression (`hi`).
+    pub hi: Option<ExprId>,
+}
+
+impl Bounds {
+    /// Collects all present bound expression IDs.
+    #[must_use]
+    pub fn exprs(self) -> Vec<ExprId> {
+        let mut out = Vec::with_capacity(2);
+        if let Some(lo) = self.lo {
+            out.push(lo);
+        }
+        if let Some(hi) = self.hi {
+            out.push(hi);
+        }
+        out
+    }
+
+    pub(crate) fn encode_canonical(self, enc: &mut CanonicalEncoder) {
+        enc.write_bool(self.lo.is_some());
+        if let Some(lo) = self.lo {
+            enc.write_u32(lo.0);
+        }
+        enc.write_bool(self.hi.is_some());
+        if let Some(hi) = self.hi {
+            enc.write_u32(hi.0);
+        }
+    }
+}
+
+/// Observation / sampling modifier attached to a [`FactorKind::Dist`] factor.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum DistModifier {
+    /// Truncation modifier `| trunc(lo, hi)`.
+    ///
+    /// Renormalizes density to `log p(y) - log(F(hi) - F(lo))` and treats values
+    /// outside `[lo, hi]` as [`crate::Outcome::OutsideSupport`].
+    Trunc(Bounds),
+    /// Censoring modifier `| cens(lo, hi)`.
+    ///
+    /// - `(Some(a), None)`: right-censored (`Y >= a`) via `lccdf(a)`.
+    /// - `(None, Some(b))`: left-censored (`Y <= b`) via `lcdf(b)`.
+    /// - `(Some(a), Some(b))`: interval-censored (`a <= Y <= b`) via `log(F(b) - F(a))`.
+    Cens(Bounds),
+    /// Missing-data indicator modifier `| mi(is_missing)`.
+    ///
+    /// When `is_missing` evaluates to `true`, the observation factor contributes `0.0`
+    /// without reading `value` (exact marginalization over missing entries).
+    Mi {
+        /// Boolean missingness indicator expression (scalar within enclosing plates).
+        is_missing: ExprId,
+    },
+}
+
+impl DistModifier {
+    /// Collects all expression IDs referenced by this modifier.
+    #[must_use]
+    pub fn exprs(&self) -> Vec<ExprId> {
+        match self {
+            Self::Trunc(b) | Self::Cens(b) => b.exprs(),
+            Self::Mi { is_missing } => vec![*is_missing],
+        }
+    }
+
+    pub(crate) fn encode_canonical(&self, enc: &mut CanonicalEncoder) {
+        match self {
+            Self::Trunc(b) => {
+                enc.write_tag(0);
+                b.encode_canonical(enc);
+            }
+            Self::Cens(b) => {
+                enc.write_tag(1);
+                b.encode_canonical(enc);
+            }
+            Self::Mi { is_missing } => {
+                enc.write_tag(2);
+                enc.write_u32(is_missing.0);
+            }
+        }
+    }
+}
+
 /// Factor entry inside a [`crate::Model`] or [`crate::Density`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Factor {
@@ -332,6 +421,9 @@ pub struct Factor {
     pub plates: Vec<DimId>,
     /// Semantic factor payload.
     pub kind: FactorKind,
+    /// Optional distribution modifier (`| trunc(...)`, `| cens(...)`, `| mi(...)`).
+    #[serde(default)]
+    pub modifier: Option<DistModifier>,
     /// Source provenance span.
     pub span: SourceSpan,
 }
@@ -341,6 +433,10 @@ impl Factor {
         enc.write_u32(self.id.0);
         enc.write_slice(&self.plates, |e, d| e.write_u32(d.0));
         self.kind.encode_canonical(enc);
+        enc.write_bool(self.modifier.is_some());
+        if let Some(m) = &self.modifier {
+            m.encode_canonical(enc);
+        }
     }
 }
 

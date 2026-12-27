@@ -205,11 +205,24 @@ impl Model {
         kind: crate::factor::FactorKind,
         span: SourceSpan,
     ) -> FactorId {
+        self.add_factor_with_modifier(plates, kind, None, span)
+    }
+
+    /// Appends a factor with an optional [`crate::factor::DistModifier`] and returns its [`FactorId`].
+    #[allow(clippy::cast_possible_truncation)]
+    pub fn add_factor_with_modifier(
+        &mut self,
+        plates: Vec<DimId>,
+        kind: crate::factor::FactorKind,
+        modifier: Option<crate::factor::DistModifier>,
+        span: SourceSpan,
+    ) -> FactorId {
         let id = FactorId(self.factors.len() as u32);
         self.factors.push(Factor {
             id,
             plates,
             kind,
+            modifier,
             span,
         });
         id

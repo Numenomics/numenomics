@@ -1,13 +1,13 @@
 //! Hygienic module/submodel resolver and lowerer from `.num` AST to `numenomics_model::Model`.
 
 use crate::ast::{
-    BinOp, DimParamKind, DistCall, Expr, ExprKind as AstExprKind, ModelDef, SourceFile, Stmt,
-    SupportSpec, TypeExpr, UnOp,
+    BinOp, DimParamKind, DistCall, DistModifierAst, Expr, ExprKind as AstExprKind, ModelDef,
+    SourceFile, Stmt, SupportSpec, TypeExpr, UnOp,
 };
 use numenomics_model::{
-    Atom, DimId, DimKind, DistFamily, Dtype, ExprId, ExprKind, FactorKind, FactorRole, GpKernel,
-    IndexMap, KernelId, LinOp, Literal, MapOp, Model, ReduceOp, ScanOutput, Size, SourceSpan,
-    Stage, Support, Ty, VarId, VarKind,
+    Atom, Bounds, DimId, DimKind, DistFamily, DistModifier, Dtype, ExprId, ExprKind, FactorKind,
+    FactorRole, GpKernel, IndexMap, KernelId, LinOp, Literal, MapOp, Model, ReduceOp, ScanOutput,
+    Size, SourceSpan, Stage, Support, Ty, VarId, VarKind,
 };
 use std::collections::BTreeMap;
 use thiserror::Error;
@@ -97,6 +97,8 @@ struct Scope {
     prefix: String,
     dims: BTreeMap<String, DimId>,
     vars: BTreeMap<String, Binding>,
+    /// Data variables annotated with `| mi(mask_var)` mapped to their boolean mask `VarId`.
+    missing_masks: BTreeMap<VarId, VarId>,
     /// Active plate loop variables: `loop_var_name -> DimId`
     plate_vars: BTreeMap<String, DimId>,
     /// Ordered stack of enclosing plate `DimId`s
@@ -109,6 +111,7 @@ impl Scope {
             prefix,
             dims: BTreeMap::new(),
             vars: BTreeMap::new(),
+            missing_masks: BTreeMap::new(),
             plate_vars: BTreeMap::new(),
             active_plates: Vec::new(),
         }
@@ -208,12 +211,32 @@ impl<'a> Lowerer<'a> {
         }
 
         // Pass 2: register data parameters
+        let mut deferred_missing: Vec<(VarId, String, SourceSpan)> = Vec::new();
         for param in &def.params {
             let ty = self.lower_type_expr(&param.ty, Stage::Data, &scope)?;
             let var_id = self
                 .model
                 .add_var(&param.name, VarKind::Data, ty, None, param.span);
             scope.vars.insert(param.name.clone(), Binding::Var(var_id));
+            if let Some(mask_name) = &param.missing_mask {
+                deferred_missing.push((var_id, mask_name.clone(), param.span));
+            }
+        }
+
+        // Resolve deferred `| mi(mask)` parameter annotations now that all data vars exist
+        for (data_var, mask_name, span) in deferred_missing {
+            let mask_var = match scope.vars.get(&mask_name) {
+                Some(Binding::Var(vid)) => *vid,
+                _ => {
+                    return Err(LowerError {
+                        span,
+                        message: format!(
+                            "unknown missingness indicator parameter `{mask_name}` in `mi({mask_name})`"
+                        ),
+                    });
+                }
+            };
+            scope.missing_masks.insert(data_var, mask_var);
         }
 
         // Resolve deferred Nested dim kinds now that both parent dims and map vars exist
@@ -261,12 +284,18 @@ impl<'a> Lowerer<'a> {
                     target,
                     ty,
                     dist,
+                    modifier,
                     span,
                 } => {
-                    self.lower_sample(target, ty.as_ref(), dist, *span, scope)?;
+                    self.lower_sample(target, ty.as_ref(), dist, modifier.as_ref(), *span, scope)?;
                 }
-                Stmt::Observe { value, dist, span } => {
-                    self.lower_observe(value, dist, *span, scope)?;
+                Stmt::Observe {
+                    value,
+                    dist,
+                    modifier,
+                    span,
+                } => {
+                    self.lower_observe(value, dist, modifier.as_ref(), *span, scope)?;
                 }
                 Stmt::Bind {
                     name,
@@ -348,6 +377,7 @@ impl<'a> Lowerer<'a> {
         target: &crate::ast::LValue,
         ty_ann: Option<&TypeExpr>,
         dist: &DistCall,
+        modifier: Option<&DistModifierAst>,
         span: SourceSpan,
         scope: &mut Scope,
     ) -> Result<(), LowerError> {
@@ -467,7 +497,11 @@ impl<'a> Lowerer<'a> {
             value_expr = self.gather_expr(&value_expr, d, 0, &p_idx, target.span);
         }
 
-        self.model.add_factor(
+        let lowered_mod = match modifier {
+            Some(m) => Some(self.lower_dist_modifier(m, scope)?),
+            None => None,
+        };
+        self.model.add_factor_with_modifier(
             plates,
             FactorKind::Dist {
                 family,
@@ -475,6 +509,7 @@ impl<'a> Lowerer<'a> {
                 args: arg_ids,
                 role: FactorRole::Latent,
             },
+            lowered_mod,
             span,
         );
         Ok(())
@@ -484,6 +519,7 @@ impl<'a> Lowerer<'a> {
         &mut self,
         value: &Expr,
         dist: &DistCall,
+        modifier: Option<&DistModifierAst>,
         span: SourceSpan,
         scope: &Scope,
     ) -> Result<(), LowerError> {
@@ -496,7 +532,11 @@ impl<'a> Lowerer<'a> {
         for arg in &dist.args {
             arg_ids.push(self.lower_expr(arg, scope)?.id);
         }
-        self.model.add_factor(
+        let lowered_mod = match modifier {
+            Some(m) => Some(self.lower_dist_modifier(m, scope)?),
+            None => self.synthesize_missing_modifier(val.id, scope, span),
+        };
+        self.model.add_factor_with_modifier(
             scope.active_plates.clone(),
             FactorKind::Dist {
                 family,
@@ -504,9 +544,114 @@ impl<'a> Lowerer<'a> {
                 args: arg_ids,
                 role: FactorRole::Observed,
             },
+            lowered_mod,
             span,
         );
         Ok(())
+    }
+
+    fn lower_dist_modifier(
+        &mut self,
+        modifier: &DistModifierAst,
+        scope: &Scope,
+    ) -> Result<DistModifier, LowerError> {
+        match modifier {
+            DistModifierAst::Trunc { lo, hi } => {
+                let lo_id = match lo {
+                    Some(e) => Some(self.lower_expr(e, scope)?.id),
+                    None => None,
+                };
+                let hi_id = match hi {
+                    Some(e) => Some(self.lower_expr(e, scope)?.id),
+                    None => None,
+                };
+                Ok(DistModifier::Trunc(Bounds {
+                    lo: lo_id,
+                    hi: hi_id,
+                }))
+            }
+            DistModifierAst::Cens { lo, hi } => {
+                let lo_id = match lo {
+                    Some(e) => Some(self.lower_expr(e, scope)?.id),
+                    None => None,
+                };
+                let hi_id = match hi {
+                    Some(e) => Some(self.lower_expr(e, scope)?.id),
+                    None => None,
+                };
+                Ok(DistModifier::Cens(Bounds {
+                    lo: lo_id,
+                    hi: hi_id,
+                }))
+            }
+            DistModifierAst::Mi { is_missing } => {
+                let m = self.lower_expr(is_missing, scope)?;
+                Ok(DistModifier::Mi { is_missing: m.id })
+            }
+        }
+    }
+
+    /// Automatically attaches `DistModifier::Mi` to an `observe` statement when the observed
+    /// data variable was declared with `| mi(mask_var)` in the model parameter list.
+    fn synthesize_missing_modifier(
+        &mut self,
+        val_expr: ExprId,
+        scope: &Scope,
+        span: SourceSpan,
+    ) -> Option<DistModifier> {
+        let node = self.model.exprs.get(val_expr)?.kind.clone();
+        match node {
+            ExprKind::Atom {
+                atom: Atom::Ref(vid),
+                ..
+            } => {
+                let mask_vid = *scope.missing_masks.get(&vid)?;
+                let mask_ty = self.model.var(mask_vid)?.ty.clone();
+                let mask_ref = self.push_expr(
+                    ExprKind::Atom {
+                        atom: Atom::Ref(mask_vid),
+                        dims: Vec::new(),
+                    },
+                    mask_ty,
+                    None,
+                    span,
+                );
+                Some(DistModifier::Mi {
+                    is_missing: mask_ref.id,
+                })
+            }
+            ExprKind::Gather {
+                source,
+                dim,
+                axis,
+                index,
+            } => {
+                let ExprKind::Atom {
+                    atom: Atom::Ref(src_vid),
+                    ..
+                } = self.model.exprs.get(source)?.kind
+                else {
+                    return None;
+                };
+                let mask_vid = *scope.missing_masks.get(&src_vid)?;
+                let mask_ty = self.model.var(mask_vid)?.ty.clone();
+                let mask_ref = self.push_expr(
+                    ExprKind::Atom {
+                        atom: Atom::Ref(mask_vid),
+                        dims: Vec::new(),
+                    },
+                    mask_ty,
+                    None,
+                    span,
+                );
+                let idx_info = self.expr_info[index.0 as usize].clone();
+                let gathered = self.gather_expr(&mask_ref, dim, axis, &idx_info, span);
+                Some(DistModifier::Mi {
+                    is_missing: gathered.id,
+                })
+            }
+            _ => None,
+        }
     }
 
     fn lower_bind(

@@ -118,13 +118,15 @@ pub struct TypeExpr {
     pub span: SourceSpan,
 }
 
-/// Data or submodel input parameter: `name: TypeExpr`.
+/// Data or submodel input parameter: `name: TypeExpr [| mi(mask)]`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ParamDecl {
     /// Parameter name.
     pub name: String,
     /// Parameter type annotation.
     pub ty: TypeExpr,
+    /// Optional missing-data indicator parameter name (`| mi(is_missing)`).
+    pub missing_mask: Option<String>,
     /// Source span.
     pub span: SourceSpan,
 }
@@ -166,10 +168,34 @@ pub struct DistCall {
     pub span: SourceSpan,
 }
 
+/// Distribution modifier attached to a sample or observe statement.
+#[derive(Debug, Clone, PartialEq)]
+pub enum DistModifierAst {
+    /// Truncation modifier `| trunc(lo, hi)` (`None` represents `_`).
+    Trunc {
+        /// Optional lower truncation bound.
+        lo: Option<Box<Expr>>,
+        /// Optional upper truncation bound.
+        hi: Option<Box<Expr>>,
+    },
+    /// Censoring modifier `| cens(lo, hi)` (`None` represents `_`).
+    Cens {
+        /// Optional lower censoring bound.
+        lo: Option<Box<Expr>>,
+        /// Optional upper censoring bound.
+        hi: Option<Box<Expr>>,
+    },
+    /// Missing-data indicator modifier `| mi(is_missing)`.
+    Mi {
+        /// Boolean missingness indicator expression.
+        is_missing: Box<Expr>,
+    },
+}
+
 /// Statements inside a `model` or `plate` block.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Stmt {
-    /// Latent random variable declaration: `alpha[g]: positive ~ normal(mu, tau)`.
+    /// Latent random variable declaration: `alpha[g]: positive ~ normal(mu, tau) [| trunc(lo, hi)]`.
     Sample {
         /// Variable target (optionally indexed by plate vars).
         target: LValue,
@@ -177,15 +203,19 @@ pub enum Stmt {
         ty: Option<TypeExpr>,
         /// Prior distribution.
         dist: DistCall,
+        /// Optional sampling modifier (`| trunc(...)`, `| cens(...)`, `| mi(...)`).
+        modifier: Option<DistModifierAst>,
         /// Source span.
         span: SourceSpan,
     },
-    /// Observed likelihood statement: `observe y[i] ~ normal(mu, sigma)`.
+    /// Observed likelihood statement: `observe y[i] ~ normal(mu, sigma) [| trunc/cens/mi]`.
     Observe {
         /// Observed expression.
         value: Expr,
         /// Likelihood distribution.
         dist: DistCall,
+        /// Optional observation modifier (`| trunc(...)`, `| cens(...)`, `| mi(...)`).
+        modifier: Option<DistModifierAst>,
         /// Source span.
         span: SourceSpan,
     },

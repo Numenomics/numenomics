@@ -1,8 +1,8 @@
 //! Canonical deterministic pretty-printer / formatter (`numenomics fmt`).
 
 use crate::ast::{
-    DimParam, DimParamKind, DistCall, Expr, ExprKind, ImportDecl, LValue, ModelDef, ParamDecl,
-    SourceFile, Stmt, SupportSpec, TypeExpr, UnOp,
+    DimParam, DimParamKind, DistCall, DistModifierAst, Expr, ExprKind, ImportDecl, LValue,
+    ModelDef, ParamDecl, SourceFile, Stmt, SupportSpec, TypeExpr, UnOp,
 };
 use crate::parser::{ParseError, parse_file};
 use numenomics_model::FileId;
@@ -113,6 +113,9 @@ fn format_dim_param(out: &mut String, d: &DimParam) {
 fn format_param(out: &mut String, p: &ParamDecl) {
     let _ = write!(out, "{}: ", p.name);
     format_type_expr(out, &p.ty);
+    if let Some(mask) = &p.missing_mask {
+        let _ = write!(out, " | mi({mask})");
+    }
 }
 
 fn format_type_expr(out: &mut String, ty: &TypeExpr) {
@@ -178,7 +181,11 @@ fn format_stmt(out: &mut String, stmt: &Stmt, indent: usize) {
     push_indent(out, indent);
     match stmt {
         Stmt::Sample {
-            target, ty, dist, ..
+            target,
+            ty,
+            dist,
+            modifier,
+            ..
         } => {
             format_lvalue(out, target);
             if let Some(t) = ty {
@@ -187,13 +194,24 @@ fn format_stmt(out: &mut String, stmt: &Stmt, indent: usize) {
             }
             out.push_str(" ~ ");
             format_dist_call(out, dist);
+            if let Some(m) = modifier {
+                format_dist_modifier(out, m);
+            }
             out.push('\n');
         }
-        Stmt::Observe { value, dist, .. } => {
+        Stmt::Observe {
+            value,
+            dist,
+            modifier,
+            ..
+        } => {
             out.push_str("observe ");
             format_expr(out, value);
             out.push_str(" ~ ");
             format_dist_call(out, dist);
+            if let Some(m) = modifier {
+                format_dist_modifier(out, m);
+            }
             out.push('\n');
         }
         Stmt::Bind {
@@ -258,6 +276,37 @@ fn format_dist_call(out: &mut String, dist: &DistCall) {
         format_expr(out, arg);
     }
     out.push(')');
+}
+
+fn format_dist_modifier(out: &mut String, modifier: &DistModifierAst) {
+    match modifier {
+        DistModifierAst::Trunc { lo, hi } => {
+            out.push_str(" | trunc(");
+            format_opt_bound(out, lo.as_deref());
+            out.push_str(", ");
+            format_opt_bound(out, hi.as_deref());
+            out.push(')');
+        }
+        DistModifierAst::Cens { lo, hi } => {
+            out.push_str(" | cens(");
+            format_opt_bound(out, lo.as_deref());
+            out.push_str(", ");
+            format_opt_bound(out, hi.as_deref());
+            out.push(')');
+        }
+        DistModifierAst::Mi { is_missing } => {
+            out.push_str(" | mi(");
+            format_expr(out, is_missing);
+            out.push(')');
+        }
+    }
+}
+
+fn format_opt_bound(out: &mut String, bound: Option<&Expr>) {
+    match bound {
+        Some(e) => format_expr(out, e),
+        None => out.push('_'),
+    }
 }
 
 fn format_expr(out: &mut String, expr: &Expr) {
