@@ -1030,6 +1030,7 @@ name = "numenomics-wasm"
 version = "0.8.0"
 dependencies = [
  "numenomics-algo",
+ "numenomics-cascade",
  "numenomics-cert",
  "numenomics-core",
  "numenomics-diag",
