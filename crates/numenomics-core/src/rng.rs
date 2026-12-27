@@ -39,6 +39,8 @@ pub enum PhaseDomain {
     /// Conditional reconstruction of analytically eliminated variables, per retained draw
     /// (strictly separate from the `Production` stream that proposed the draw).
     Reconstruction = 7,
+    /// Metropolis–Hastings accept/reject uniforms (strictly disjoint from momentum draws).
+    MetropolisAccept = 8,
 }
 
 impl PhaseDomain {

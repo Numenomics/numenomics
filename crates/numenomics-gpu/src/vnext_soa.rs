@@ -969,7 +969,7 @@ fn philox4x32_10(ctr_in: vec4<u32>, key_in: vec2<u32>) -> vec4<u32> {
 }
 
 fn u32_to_open_uniform(w: u32) -> f32 {
-    return (f32(w >> 8u) + 0.5f) * 5.960464477539063e-8f;
+    return f32(((w >> 9u) << 1u) | 1u) * 5.960464477539063e-8f;
 }
 
 fn halton_base2_u64(lo_in: u32, hi_in: u32) -> f32 {
@@ -2070,6 +2070,7 @@ fn try_run_persistent_chees_hmc_wgpu(
     Some(Ok(CheesHmcSoaResult {
         accept_rate: (total_accepts as f64) / denom,
         accept_counts,
+        n_divergent: 0,
         used_f32_forces: true,
         executed_on_device: true,
         predicted_f32_roundoff_err: pred_roundoff_err,
@@ -2863,6 +2864,23 @@ impl Default for CheesHmcSoaConfig {
     }
 }
 
+/// Hamiltonian energy error threshold above which a ChEES-HMC transition is classified
+/// as a divergence (matching Stan / Numenomics NUTS `max_delta_h`).
+const CHEES_DIVERGENCE_ENERGY_THRESHOLD: f64 = 1000.0;
+
+/// Exact 23-bit midpoint open-interval uniform map matching WGSL `u32_to_open_uniform`:
+/// `u = ((w >> 9) + 0.5) * 2^-23 = (2 * (w / 512) + 1) * 2^-24`, strictly inside `(0, 1)`.
+///
+/// Backed by the Anneal-verified kernel `numenomics_kernels::soa_index::midpoint_uniform23_numerator`
+/// and Lean 4 proof `NumenomicsPPL.midpointUniform23_eq_dyadic24` / `midpointUniform23_lt_one`.
+#[inline]
+#[must_use]
+pub fn u32_to_open_uniform_f32(w: u32) -> f32 {
+    #[allow(clippy::cast_precision_loss)]
+    let num = numenomics_kernels::soa_index::midpoint_uniform23_numerator(w) as f32;
+    num * 5.960_464_5e-8_f32
+}
+
 /// Output summary from [`run_persistent_chees_hmc_soa`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CheesHmcSoaResult {
@@ -2870,6 +2888,9 @@ pub struct CheesHmcSoaResult {
     pub accept_rate: f64,
     /// Per-particle acceptance counts (`len == n_particles`).
     pub accept_counts: Vec<usize>,
+    /// Number of divergent transitions (non-finite proposed energy/kinetic energy or
+    /// `Delta H > 1000.0`) across all particles and steps.
+    pub n_divergent: usize,
     /// Whether mixed `f32` inner forces + Dekker [`DoubleFloat`] MH verification was active.
     pub used_f32_forces: bool,
     /// Whether the kernel executed on a real Vulkan `wgpu` device (vs. CPU SoA host fallback).
@@ -2944,6 +2965,151 @@ fn compute_kinetic_chees_soa(buf: &SoaParticleBuffer, inv_mass: &[f64], out: &mu
         });
 }
 
+/// Evaluates the §4 roundoff and quantization gate once on a warmup/pilot ensemble and returns
+/// a **frozen** production [`ForcePrecisionMode`] (`Fp64` or `MixedFp32ForcesDoubleFloatMh`).
+///
+/// Freezing the precision choice before production preserves exact detailed balance across
+/// multi-step batches and allows safe dispatch to the WGSL device path when representable.
+///
+/// # Errors
+/// Returns [`GpuError`] on invalid shapes, step size, or inverse mass vector.
+#[allow(clippy::cast_precision_loss)]
+pub fn select_force_precision_from_pilot<T: SoaTarget>(
+    target: &T,
+    pilot_q: &SoaParticleBuffer,
+    config: &CheesHmcSoaConfig,
+    integrator_err_budget: f64,
+) -> Result<ForcePrecisionMode, GpuError> {
+    let d = target.dim();
+    let n = pilot_q.n_particles();
+    if pilot_q.dim() != d {
+        return Err(GpuError::ShapeMismatch {
+            expected: d,
+            actual: pilot_q.dim(),
+        });
+    }
+    if !(config.step_size.is_finite() && config.step_size > 0.0) {
+        return Err(GpuError::InvalidLaunchShape(
+            "step_size must be finite and > 0".to_owned(),
+        ));
+    }
+    if config.n_leapfrog == 0 {
+        return Err(GpuError::InvalidLaunchShape(
+            "n_leapfrog must be >= 1".to_owned(),
+        ));
+    }
+    let inv_mass = validate_inv_mass_diag(&config.inv_mass_diag, d)?;
+    if n == 0 || d == 0 {
+        return Ok(ForcePrecisionMode::Fp64);
+    }
+    let mut lp_cur = vec![0.0; n];
+    let mut grad_cur = SoaParticleBuffer::new(d, n, pilot_q.warp_align())?;
+    target.eval_soa(pilot_q, &mut lp_cur, &mut grad_cur);
+    let grad_sq_sum: f64 = (0..d)
+        .map(|c| grad_cur.coord_slice(c).iter().map(|&g| g * g).sum::<f64>())
+        .sum();
+    let grad_rms = (grad_sq_sum / ((d * n) as f64)).sqrt().max(1e-12);
+    let pred_roundoff_err =
+        estimate_f32_roundoff_energy_err(d, config.n_leapfrog, config.step_size, grad_rms);
+    let gpu_spec = target.gpu_target_spec();
+    let quant_safe = gpu_spec
+        .as_ref()
+        .is_none_or(|s| f32_device_quantization_safe(s, pilot_q, &inv_mass, config));
+    let forces_fit_f32 = (0..d).all(|c| {
+        grad_cur.coord_slice(c).iter().all(|&g| {
+            if g.is_finite() {
+                #[allow(clippy::cast_possible_truncation)]
+                let g32 = g as f32;
+                g32.is_finite() && (g == 0.0 || g32 != 0.0)
+            } else {
+                true
+            }
+        })
+    });
+    if quant_safe && forces_fit_f32 && allow_f32_forces(pred_roundoff_err, integrator_err_budget) {
+        Ok(ForcePrecisionMode::MixedFp32ForcesDoubleFloatMh)
+    } else {
+        Ok(ForcePrecisionMode::Fp64)
+    }
+}
+
+/// Validate `inv_mass_diag` (empty defaults to `vec![1.0; d]`): every entry must be finite,
+/// strictly positive, and have a finite reciprocal and square-root mass.
+fn validate_inv_mass_diag(inv_mass_diag: &[f64], d: usize) -> Result<Vec<f64>, GpuError> {
+    if inv_mass_diag.is_empty() {
+        return Ok(vec![1.0; d]);
+    }
+    if inv_mass_diag.len() != d {
+        return Err(GpuError::ShapeMismatch {
+            expected: d,
+            actual: inv_mass_diag.len(),
+        });
+    }
+    for (coord, &im) in inv_mass_diag.iter().enumerate() {
+        if !im.is_finite() || im <= 0.0 || !(1.0 / im).is_finite() || !(1.0 / im).sqrt().is_finite()
+        {
+            return Err(GpuError::InvalidLaunchShape(format!(
+                "inv_mass_diag[{coord}] must be finite, strictly positive, and have finite sqrt(1/im); got {im}"
+            )));
+        }
+    }
+    Ok(inv_mass_diag.to_vec())
+}
+
+/// Strictly particle-local, position-only deterministic force kick for [`ForcePrecisionMode::Auto`].
+///
+/// For each particle `p` independently, inspects only `grad_buf[*, p]` at the current knot `q_p`
+/// and rounds particle `p`'s kick to `f32 as f64` iff particle `p`'s own gradient fits finite
+/// non-subnormal `f32` and passes [`allow_f32_forces`]. Because the resulting force map
+/// `F_auto(q_p)` depends exclusively on `q_p` (independent of initial state, momentum, step count,
+/// or other particles), velocity-Verlet remains exactly volume-preserving and time-reversible
+/// (`NumenomicsPPL.leapfrogRollout_reversible` / `leapfrogRollout_measurePreserving`).
+#[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+fn kick_auto_local_forces(
+    step_mult: f64,
+    n_leapfrog: usize,
+    eps: f64,
+    integrator_err_budget: f64,
+    grad_buf: &SoaParticleBuffer,
+    p_buf: &mut SoaParticleBuffer,
+    any_f32_used: &mut bool,
+) {
+    let d = grad_buf.dim();
+    let n = grad_buf.n_particles();
+    let inv_d = 1.0 / (d.max(1) as f64);
+    for p in 0..n {
+        let mut sq_sum = 0.0_f64;
+        let mut fits_f32 = true;
+        for coord in 0..d {
+            let g = grad_buf.coord_slice(coord)[p];
+            if g.is_finite() {
+                sq_sum += g * g;
+                let g32 = g as f32;
+                if !g32.is_finite() || (g != 0.0 && g32 == 0.0) {
+                    fits_f32 = false;
+                }
+            } else {
+                fits_f32 = false;
+            }
+        }
+        let g_rms = (sq_sum * inv_d).sqrt().max(1e-12);
+        let pred_err = estimate_f32_roundoff_energy_err(d, n_leapfrog, eps, g_rms);
+        let use_f32_p = fits_f32 && allow_f32_forces(pred_err, integrator_err_budget);
+        if use_f32_p {
+            *any_f32_used = true;
+            for coord in 0..d {
+                let g32 = grad_buf.coord_slice(coord)[p] as f32;
+                p_buf.coord_slice_mut(coord)[p] += step_mult * f64::from(g32);
+            }
+        } else {
+            for coord in 0..d {
+                let g64 = grad_buf.coord_slice(coord)[p];
+                p_buf.coord_slice_mut(coord)[p] += step_mult * g64;
+            }
+        }
+    }
+}
+
 /// Execute persistent multi-step branchless ChEES-HMC in coalesced SoA layout.
 ///
 /// Updates `q` and `momentum` in place across all `config.n_steps` transitions without
@@ -2994,11 +3160,13 @@ fn run_chees_hmc_fp64_chunk_serial<T: SoaTarget>(
     sqrt_mass: &[f64],
     config: &CheesHmcSoaConfig,
     phase_key: [u32; 2],
+    mh_phase_key: [u32; 2],
     record_steps: bool,
 ) -> (
     SoaParticleBuffer,
     SoaParticleBuffer,
     Vec<usize>,
+    usize,
     usize,
     Vec<f64>,
     Vec<usize>,
@@ -3048,6 +3216,7 @@ fn run_chees_hmc_fp64_chunk_serial<T: SoaTarget>(
     let eps = config.step_size;
     let half_eps = 0.5 * eps;
     let mut total_grad_evals = 0_usize;
+    let mut n_divergent = 0_usize;
 
     for step in 0..config.n_steps {
         let step_id = config.step_offset + (step as u64);
@@ -3122,14 +3291,20 @@ fn run_chees_hmc_fp64_chunk_serial<T: SoaTarget>(
             }
         }
 
-        // 3. Exact f64 Metropolis–Hastings accept/reject.
-        let mh_step_id = step_id.wrapping_add(0x1000_0000_u64);
+        // 3. Exact f64 Metropolis–Hastings accept/reject using isolated `PhaseDomain::MetropolisAccept`.
         let mut step_acc = 0_usize;
         for p in 0..chunk_n {
-            let mut rng = Substream::from_phase_key(phase_key, (p_start + p) as u32, mh_step_id);
+            let mut rng = Substream::from_phase_key(mh_phase_key, (p_start + p) as u32, step_id);
             let u = rng.uniform_f64();
             let log_alpha = (-lp_cur[p] + kin_cur[p]) - (-lp_prop[p] + kin_prop[p]);
-            let accept = log_alpha.is_finite() && u.ln() < log_alpha;
+            let is_div = !log_alpha.is_finite()
+                || !lp_prop[p].is_finite()
+                || !kin_prop[p].is_finite()
+                || (-log_alpha) > CHEES_DIVERGENCE_ENERGY_THRESHOLD;
+            if is_div {
+                n_divergent += 1;
+            }
+            let accept = !is_div && u.ln() < log_alpha;
             accepted_mask[p] = accept;
             if accept {
                 accept_counts[p] += 1;
@@ -3170,6 +3345,7 @@ fn run_chees_hmc_fp64_chunk_serial<T: SoaTarget>(
         q,
         momentum,
         accept_counts,
+        n_divergent,
         total_grad_evals,
         snapshots,
         step_accepts_vec,
@@ -3221,17 +3397,7 @@ fn run_persistent_chees_hmc_soa_with_snapshots<T: SoaTarget>(
         ));
     }
 
-    let inv_mass: Vec<f64> = if config.inv_mass_diag.is_empty() {
-        vec![1.0; d]
-    } else {
-        if config.inv_mass_diag.len() != d {
-            return Err(GpuError::ShapeMismatch {
-                expected: d,
-                actual: config.inv_mass_diag.len(),
-            });
-        }
-        config.inv_mass_diag.clone()
-    };
+    let inv_mass = validate_inv_mass_diag(&config.inv_mass_diag, d)?;
     let sqrt_mass: Vec<f64> = inv_mass.iter().map(|&im| (1.0 / im).sqrt()).collect();
 
     let align = q.warp_align();
@@ -3240,7 +3406,7 @@ fn run_persistent_chees_hmc_soa_with_snapshots<T: SoaTarget>(
     let mut grad_cur = SoaParticleBuffer::new(d, n, align)?;
     target.eval_soa(q, &mut lp_cur, &mut grad_cur);
 
-    // Measure initial RMS gradient for §4 zero-magic-number roundoff gate.
+    // Diagnostic-only initial RMS gradient summary (never used to switch Auto dynamics).
     let grad_sq_sum: f64 = (0..d)
         .map(|c| grad_cur.coord_slice(c).iter().map(|&g| g * g).sum::<f64>())
         .sum();
@@ -3248,38 +3414,14 @@ fn run_persistent_chees_hmc_soa_with_snapshots<T: SoaTarget>(
     let pred_roundoff_err =
         estimate_f32_roundoff_energy_err(d, config.n_leapfrog, config.step_size, grad_rms);
 
-    let gpu_spec = target.gpu_target_spec();
-    let quant_safe = gpu_spec
-        .as_ref()
-        .is_none_or(|s| f32_device_quantization_safe(s, q, &inv_mass, config));
-    let forces_fit_f32 = (0..d).all(|c| {
-        grad_cur.coord_slice(c).iter().all(|&g| {
-            if g.is_finite() {
-                #[allow(clippy::cast_possible_truncation)]
-                let g32 = g as f32;
-                g32.is_finite() && (g == 0.0 || g32 != 0.0)
-            } else {
-                true
-            }
-        })
-    });
-    let use_f32_forces = match config.force_precision {
-        ForcePrecisionMode::Fp64 => false,
-        ForcePrecisionMode::MixedFp32ForcesDoubleFloatMh => true,
-        ForcePrecisionMode::Auto {
-            integrator_err_budget,
-        } => {
-            quant_safe
-                && forces_fit_f32
-                && allow_f32_forces(pred_roundoff_err, integrator_err_budget)
-        }
-    };
-
     #[cfg(feature = "vulkan")]
     if allow_device_path
-        && use_f32_forces
-        && quant_safe
-        && let Some(spec) = gpu_spec
+        && matches!(
+            config.force_precision,
+            ForcePrecisionMode::MixedFp32ForcesDoubleFloatMh
+        )
+        && let Some(spec) = target.gpu_target_spec()
+        && f32_device_quantization_safe(&spec, q, &inv_mass, config)
         && let Some(device_res) = try_run_persistent_chees_hmc_wgpu(
             &spec,
             q,
@@ -3293,6 +3435,7 @@ fn run_persistent_chees_hmc_soa_with_snapshots<T: SoaTarget>(
     }
 
     let phase_key = Philox4x32::derive_phase_key(config.seed, PhaseDomain::Production);
+    let mh_phase_key = Philox4x32::derive_phase_key(config.seed, PhaseDomain::MetropolisAccept);
 
     // Fast path for pure-`f64` persistent ChEES-HMC: partition `n` particles into L1/L2-sized
     // chunks and execute ALL `config.n_steps` inside ONE single Rayon fork-join (zero per-step
@@ -3301,7 +3444,12 @@ fn run_persistent_chees_hmc_soa_with_snapshots<T: SoaTarget>(
         .saturating_mul(d)
         .saturating_mul(config.n_steps)
         .saturating_mul(config.n_leapfrog);
-    if !cfg!(miri) && !use_f32_forces && config.n_steps > 0 && n >= 64 && total_work >= 131_072 {
+    if !cfg!(miri)
+        && matches!(config.force_precision, ForcePrecisionMode::Fp64)
+        && config.n_steps > 0
+        && n >= 64
+        && total_work >= 131_072
+    {
         let max_chunks = rayon::current_num_threads().max(1);
         let chunk_n = n.div_ceil(max_chunks).clamp(16, 128);
         let chunk_ranges: Vec<(usize, usize)> = (0..n)
@@ -3329,12 +3477,14 @@ fn run_persistent_chees_hmc_soa_with_snapshots<T: SoaTarget>(
                     &sqrt_mass,
                     config,
                     phase_key,
+                    mh_phase_key,
                     record_steps,
                 )
             })
             .collect();
 
         let mut accept_counts = vec![0_usize; n];
+        let mut n_divergent = 0_usize;
         let mut total_grad_evals = 0_usize;
         let mut per_step_accepts = if record_steps {
             vec![0_usize; config.n_steps]
@@ -3342,7 +3492,7 @@ fn run_persistent_chees_hmc_soa_with_snapshots<T: SoaTarget>(
             Vec::new()
         };
 
-        for ((p0, len), (q_ch, p_ch, acc_ch, evals_ch, snaps_ch, step_acc_ch)) in
+        for ((p0, len), (q_ch, p_ch, acc_ch, div_ch, evals_ch, snaps_ch, step_acc_ch)) in
             chunk_ranges.into_iter().zip(chunk_results)
         {
             for coord in 0..d {
@@ -3351,6 +3501,7 @@ fn run_persistent_chees_hmc_soa_with_snapshots<T: SoaTarget>(
                     .copy_from_slice(p_ch.coord_slice(coord));
             }
             accept_counts[p0..p0 + len].copy_from_slice(&acc_ch);
+            n_divergent += div_ch;
             total_grad_evals += evals_ch;
             if let Some((ref mut dst_buf, base_stride, _, _)) = step_sink {
                 for step in 0..config.n_steps {
@@ -3381,6 +3532,7 @@ fn run_persistent_chees_hmc_soa_with_snapshots<T: SoaTarget>(
         return Ok(CheesHmcSoaResult {
             accept_rate: (total_accepts as f64) / denom,
             accept_counts,
+            n_divergent,
             used_f32_forces: false,
             executed_on_device: false,
             predicted_f32_roundoff_err: pred_roundoff_err,
@@ -3390,16 +3542,21 @@ fn run_persistent_chees_hmc_soa_with_snapshots<T: SoaTarget>(
         });
     }
 
-    // Serial/small or mixed-f32-force path (zero per-step heap allocations).
+    // Serial/small, mixed-f32-force, or particle-local Auto path (zero per-step heap allocations).
     let mut lp_prop = vec![0.0; n];
     let mut grad_prop = SoaParticleBuffer::new(d, n, align)?;
     let mut q_prop = SoaParticleBuffer::new(d, n, align)?;
     let mut p_prop = SoaParticleBuffer::new(d, n, align)?;
-    let mut grad_f32_buf = if use_f32_forces {
+    let is_mixed_f32 = matches!(
+        config.force_precision,
+        ForcePrecisionMode::MixedFp32ForcesDoubleFloatMh
+    );
+    let mut grad_f32_buf = if is_mixed_f32 {
         vec![0.0_f32; q.backing_len()]
     } else {
         Vec::new()
     };
+    let mut used_f32_forces = is_mixed_f32;
 
     let rho = config.momentum_persistence;
     let noise_scale = (1.0 - rho * rho).sqrt();
@@ -3414,6 +3571,7 @@ fn run_persistent_chees_hmc_soa_with_snapshots<T: SoaTarget>(
     };
     let mut accepted_mask = vec![false; n];
     let mut accept_counts = vec![0_usize; n];
+    let mut n_divergent = 0_usize;
     let mut total_grad_evals = 0_usize;
     let mut kin_cur = vec![0.0; n];
     let mut kin_prop = vec![0.0; n];
@@ -3458,67 +3616,51 @@ fn run_persistent_chees_hmc_soa_with_snapshots<T: SoaTarget>(
         p_prop.raw_slice_mut().copy_from_slice(momentum.raw_slice());
 
         // 2. Branchless symplectic leapfrog rollout (`l_steps` substeps).
-        if use_f32_forces {
-            let kick_symmetric_f32 = |step_mult: f64,
-                                      q_buf: &SoaParticleBuffer,
-                                      p_buf: &mut SoaParticleBuffer,
-                                      g32_buf: &mut [f32],
-                                      lp_tmp: &mut [f64],
-                                      g64_tmp: &mut SoaParticleBuffer,
-                                      evals: &mut usize| {
-                target.eval_grad_f32_soa(q_buf, g32_buf);
-                *evals += n;
-                let has_overflow = (0..d).any(|c| {
-                    g32_buf[c * stride..c * stride + n]
-                        .iter()
-                        .any(|g| !g.is_finite())
-                });
-                if has_overflow {
-                    target.eval_soa(q_buf, lp_tmp, g64_tmp);
-                    *evals += n;
-                    for coord in 0..d {
-                        let g32 = &g32_buf[coord * stride..coord * stride + n];
-                        let g64 = g64_tmp.coord_slice(coord);
-                        let ps = p_buf.coord_slice_mut(coord);
-                        for p in 0..n {
-                            let force = if g32[p].is_finite() {
-                                f64::from(g32[p])
-                            } else {
-                                g64[p]
-                            };
-                            ps[p] += step_mult * force;
+        match config.force_precision {
+            ForcePrecisionMode::MixedFp32ForcesDoubleFloatMh => {
+                let kick_symmetric_f32 =
+                    |step_mult: f64,
+                     q_buf: &SoaParticleBuffer,
+                     p_buf: &mut SoaParticleBuffer,
+                     g32_buf: &mut [f32],
+                     lp_tmp: &mut [f64],
+                     g64_tmp: &mut SoaParticleBuffer,
+                     evals: &mut usize| {
+                        target.eval_grad_f32_soa(q_buf, g32_buf);
+                        *evals += n;
+                        let has_overflow = (0..d).any(|c| {
+                            g32_buf[c * stride..c * stride + n]
+                                .iter()
+                                .any(|g| !g.is_finite())
+                        });
+                        if has_overflow {
+                            target.eval_soa(q_buf, lp_tmp, g64_tmp);
+                            *evals += n;
+                            for coord in 0..d {
+                                let g32 = &g32_buf[coord * stride..coord * stride + n];
+                                let g64 = g64_tmp.coord_slice(coord);
+                                let ps = p_buf.coord_slice_mut(coord);
+                                for p in 0..n {
+                                    let force = if g32[p].is_finite() {
+                                        f64::from(g32[p])
+                                    } else {
+                                        g64[p]
+                                    };
+                                    ps[p] += step_mult * force;
+                                }
+                            }
+                        } else {
+                            for coord in 0..d {
+                                let g32 = &g32_buf[coord * stride..coord * stride + n];
+                                let ps = p_buf.coord_slice_mut(coord);
+                                for p in 0..n {
+                                    ps[p] += step_mult * f64::from(g32[p]);
+                                }
+                            }
                         }
-                    }
-                } else {
-                    for coord in 0..d {
-                        let g32 = &g32_buf[coord * stride..coord * stride + n];
-                        let ps = p_buf.coord_slice_mut(coord);
-                        for p in 0..n {
-                            ps[p] += step_mult * f64::from(g32[p]);
-                        }
-                    }
-                }
-            };
-            kick_symmetric_f32(
-                half_eps,
-                &q_prop,
-                &mut p_prop,
-                &mut grad_f32_buf,
-                &mut lp_prop,
-                &mut grad_prop,
-                &mut total_grad_evals,
-            );
-            for lf in 0..l_steps {
-                for (coord, &im) in inv_mass.iter().enumerate() {
-                    let qs = q_prop.coord_slice_mut(coord);
-                    let ps = p_prop.coord_slice(coord);
-                    for p in 0..n {
-                        qs[p] += eps * im * ps[p];
-                    }
-                }
-                let step_mult = if lf + 1 == l_steps { half_eps } else { eps };
+                    };
                 kick_symmetric_f32(
-                    step_mult,
+                    half_eps,
                     &q_prop,
                     &mut p_prop,
                     &mut grad_f32_buf,
@@ -3526,48 +3668,109 @@ fn run_persistent_chees_hmc_soa_with_snapshots<T: SoaTarget>(
                     &mut grad_prop,
                     &mut total_grad_evals,
                 );
-            }
-            target.eval_soa(&q_prop, &mut lp_prop, &mut grad_prop);
-            total_grad_evals += n;
-        } else {
-            for coord in 0..d {
-                let gs = grad_cur.coord_slice(coord);
-                let ps = p_prop.coord_slice_mut(coord);
-                for p in 0..n {
-                    ps[p] += half_eps * gs[p];
-                }
-            }
-            for lf in 0..l_steps {
-                for (coord, &im) in inv_mass.iter().enumerate() {
-                    let qs = q_prop.coord_slice_mut(coord);
-                    let ps = p_prop.coord_slice(coord);
-                    for p in 0..n {
-                        qs[p] += eps * im * ps[p];
+                for lf in 0..l_steps {
+                    for (coord, &im) in inv_mass.iter().enumerate() {
+                        let qs = q_prop.coord_slice_mut(coord);
+                        let ps = p_prop.coord_slice(coord);
+                        for p in 0..n {
+                            qs[p] += eps * im * ps[p];
+                        }
                     }
+                    let step_mult = if lf + 1 == l_steps { half_eps } else { eps };
+                    kick_symmetric_f32(
+                        step_mult,
+                        &q_prop,
+                        &mut p_prop,
+                        &mut grad_f32_buf,
+                        &mut lp_prop,
+                        &mut grad_prop,
+                        &mut total_grad_evals,
+                    );
                 }
                 target.eval_soa(&q_prop, &mut lp_prop, &mut grad_prop);
-                let step_mult = if lf + 1 == l_steps { half_eps } else { eps };
+                total_grad_evals += n;
+            }
+            ForcePrecisionMode::Auto {
+                integrator_err_budget,
+            } => {
+                kick_auto_local_forces(
+                    half_eps,
+                    config.n_leapfrog,
+                    eps,
+                    integrator_err_budget,
+                    &grad_cur,
+                    &mut p_prop,
+                    &mut used_f32_forces,
+                );
+                for lf in 0..l_steps {
+                    for (coord, &im) in inv_mass.iter().enumerate() {
+                        let qs = q_prop.coord_slice_mut(coord);
+                        let ps = p_prop.coord_slice(coord);
+                        for p in 0..n {
+                            qs[p] += eps * im * ps[p];
+                        }
+                    }
+                    target.eval_soa(&q_prop, &mut lp_prop, &mut grad_prop);
+                    let step_mult = if lf + 1 == l_steps { half_eps } else { eps };
+                    kick_auto_local_forces(
+                        step_mult,
+                        config.n_leapfrog,
+                        eps,
+                        integrator_err_budget,
+                        &grad_prop,
+                        &mut p_prop,
+                        &mut used_f32_forces,
+                    );
+                }
+                total_grad_evals += n * l_steps;
+            }
+            ForcePrecisionMode::Fp64 => {
                 for coord in 0..d {
-                    let gs = grad_prop.coord_slice(coord);
+                    let gs = grad_cur.coord_slice(coord);
                     let ps = p_prop.coord_slice_mut(coord);
                     for p in 0..n {
-                        ps[p] += step_mult * gs[p];
+                        ps[p] += half_eps * gs[p];
                     }
                 }
+                for lf in 0..l_steps {
+                    for (coord, &im) in inv_mass.iter().enumerate() {
+                        let qs = q_prop.coord_slice_mut(coord);
+                        let ps = p_prop.coord_slice(coord);
+                        for p in 0..n {
+                            qs[p] += eps * im * ps[p];
+                        }
+                    }
+                    target.eval_soa(&q_prop, &mut lp_prop, &mut grad_prop);
+                    let step_mult = if lf + 1 == l_steps { half_eps } else { eps };
+                    for coord in 0..d {
+                        let gs = grad_prop.coord_slice(coord);
+                        let ps = p_prop.coord_slice_mut(coord);
+                        for p in 0..n {
+                            ps[p] += step_mult * gs[p];
+                        }
+                    }
+                }
+                total_grad_evals += n * l_steps;
             }
-            total_grad_evals += n * l_steps;
         }
 
         compute_kinetic_chees_soa(&p_prop, &inv_mass, &mut kin_prop);
 
-        // 3. Exact Metropolis–Hastings accept/reject in native `f64`.
-        let mh_step_id = step_id.wrapping_add(0x1000_0000_u64);
+        // 3. Exact Metropolis–Hastings accept/reject in native `f64` using isolated
+        //    `PhaseDomain::MetropolisAccept`.
         let mut step_accepts = 0_usize;
         for p in 0..n {
-            let mut rng = Substream::from_phase_key(phase_key, p as u32, mh_step_id);
+            let mut rng = Substream::from_phase_key(mh_phase_key, p as u32, step_id);
             let u = rng.uniform_f64();
             let log_alpha = (-lp_cur[p] + kin_cur[p]) - (-lp_prop[p] + kin_prop[p]);
-            let accept = log_alpha.is_finite() && u.ln() < log_alpha;
+            let is_div = !log_alpha.is_finite()
+                || !lp_prop[p].is_finite()
+                || !kin_prop[p].is_finite()
+                || (-log_alpha) > CHEES_DIVERGENCE_ENERGY_THRESHOLD;
+            if is_div {
+                n_divergent += 1;
+            }
+            let accept = !is_div && u.ln() < log_alpha;
             accepted_mask[p] = accept;
             if accept {
                 accept_counts[p] += 1;
@@ -3613,7 +3816,8 @@ fn run_persistent_chees_hmc_soa_with_snapshots<T: SoaTarget>(
     Ok(CheesHmcSoaResult {
         accept_rate: (total_accepts as f64) / denom,
         accept_counts,
-        used_f32_forces: use_f32_forces,
+        n_divergent,
+        used_f32_forces,
         executed_on_device: false,
         predicted_f32_roundoff_err: pred_roundoff_err,
         final_means: q.coord_means(),

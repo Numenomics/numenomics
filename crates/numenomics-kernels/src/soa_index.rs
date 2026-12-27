@@ -31,3 +31,12 @@ pub fn total_len(dim: usize, stride: usize) -> Option<usize> {
 pub const fn flat_index(coord: usize, stride: usize, particle: usize) -> usize {
     coord * stride + particle
 }
+
+/// Exact 24-bit odd integer numerator `2 * (w / 512) + 1` in `[1, 2^24 - 1]` for the 23-bit
+/// midpoint open-interval uniform map `u = ((w >> 9) + 0.5) * 2^-23 = num * 2^-24`.
+///
+/// Because `num` is odd and at most `2^24 - 1`, `num as f32` is exact in IEEE-754 binary32 and
+/// `num as f32 * 2^-24` lies strictly in `(0, 1)` without rounding to `1.0f32`.
+pub const fn midpoint_uniform23_numerator(w: u32) -> u32 {
+    (w >> 9_u32) * 2 + 1
+}
