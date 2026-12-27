@@ -117,8 +117,7 @@ fn tail_student_t3(x: f64) -> f64 {
             let kf = f64::from(k);
             poly = dd_sub(dd_ratio(kf + 1.0, 2.0 * kf + 3.0), dd_mul(s2, poly));
         }
-        let s3 = dd_mul(s, s2);
-        let res = dd_mul(TWO_OVER_PI_DD, dd_mul(s3, poly));
+        let res = dd_mul(dd_mul(dd_mul(TWO_OVER_PI_DD, poly), s), s2);
         res.0.max(0.0)
     }
 }
@@ -163,6 +162,12 @@ impl TailEvaluator {
         }
         if nu.to_bits() == 1.0_f64.to_bits() {
             return Self::StudentT1;
+        }
+        // For `nu >= 1e24`, Student-t(nu) agrees with Standard Normal to < 1e-18 relative error
+        // for all |x| < 40, and both underflow to 0.0 for all |x| >= 40. Routing directly to
+        // `Normal` avoids `lgamma` / `beta_fraction` overflow at huge `nu` (e.g. `1e300`, `1e307`).
+        if nu >= 1e24 {
+            return Self::Normal;
         }
         Self::StudentTGeneral {
             a: 0.5 * nu,
@@ -352,6 +357,9 @@ pub(super) fn tail_beta_reference(x: f64, nu: f64) -> f64 {
     }
     if nu > 0.0 && nu.is_subnormal() {
         return 0.5;
+    }
+    if nu >= 1e24 {
+        return normal_cdf(-ax);
     }
     let (z, one_minus_z) = if ax <= 1.0 {
         let x2 = ax * ax;
@@ -710,9 +718,16 @@ mod fast_runtime_tests {
             assert_eq!(eval.eval(f64::INFINITY), 0.0);
             assert!(eval.eval(f64::NAN).is_nan());
         }
-        // Huge `nu = 1e307` and `x = 1e200` must underflow cleanly to 0.0, never NaN or 0.5.
-        let eval_huge = TailEvaluator::new(Some(1e307));
-        assert_eq!(eval_huge.eval(1e200), 0.0);
+        // Huge `nu` (1e300, 1e307) must not overflow `lgamma` or `beta_fraction` into NaN/0.5.
+        assert_eq!(TailEvaluator::new(Some(1e307)).eval(1e200), 0.0);
+        assert_eq!(TailEvaluator::new(Some(1e307)).eval(1e155), 0.0);
+        assert_eq!(TailEvaluator::new(Some(1e300)).eval(1e155), 0.0);
+        assert!(
+            (TailEvaluator::new(Some(1e307)).eval(1.0) - normal_cdf(-1.0)).abs() < 1e-15,
+            "t(1e307) at x=1.0 must match normal tail"
+        );
+        // Subnormal t(3) far tail must round cleanly to 0.0 without double-rounding underflow.
+        assert_eq!(tail(8.8e107, Some(3.0)), 0.0);
         // Normal df with huge x must match exact asymptotic decay without overflowing x^2.
         let eval_25 = TailEvaluator::new(Some(2.5));
         let tail_1e10 = eval_25.eval(1e10);
