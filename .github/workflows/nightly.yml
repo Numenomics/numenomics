@@ -1,11 +1,13 @@
 name: Nightly Releases
 
 # Builds and publishes rolling nightly prebuilt binaries to the `nightly`
-# GitHub pre-release:
-#   - Native CLI + C/Julia FFI archives (`numenomics-worker`, `numenomics-stan-worker`,
-#     `libnumenomics_ffi`, `include/numenomics.h`) for Linux x86_64, macOS arm64, Windows x86_64
-#   - Python wheels (`numenomics-*.whl`) for Linux x86_64 (manylinux), macOS arm64, Windows x86_64
-#   - R binary packages (`.tar.gz` / `.tgz` / `.zip`) and source tarball for Linux, macOS arm64, Windows x86_64
+# GitHub pre-release and syncs the self-contained `r-universe` branch:
+#   - Native CLI + LSP + workers + C/Julia FFI archives (`numenomics`, `numenomics-lsp`,
+#     `numenomics-worker`, `numenomics-stan-worker`, `libnumenomics_ffi`, `include/numenomics.h`)
+#     for Linux x86_64, Linux aarch64, macOS arm64, Windows x86_64
+#   - Python cp310-abi3 wheels (`numenomics-*.whl`) for Linux x86_64/aarch64 (manylinux),
+#     macOS arm64, Windows x64, plus standalone sdist (`numenomics-*.tar.gz`)
+#   - Self-contained R source tarball + Linux/macOS/Windows binary packages
 #   - SHA-256 checksums (`SHA256SUMS.txt`)
 on:
   schedule:
@@ -14,6 +16,9 @@ on:
   pull_request:
     paths:
       - ".github/workflows/nightly.yml"
+      - "scripts/bump_version.py"
+      - "scripts/stage_r_package.py"
+      - "bindings/numenomics-r/src/Makevars"
       - "bindings/numenomics-r/src/Makevars.win"
 
 concurrency:
@@ -39,6 +44,11 @@ jobs:
             archive: tar.gz
             lib_name: libnumenomics_ffi.so
             exe_ext: ""
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            archive: tar.gz
+            lib_name: libnumenomics_ffi.so
+            exe_ext: ""
           - os: macos-latest
             target: aarch64-apple-darwin
             archive: tar.gz
@@ -59,10 +69,12 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Build CLI binaries and C/Julia FFI library
+      - name: Build CLI, LSP, workers, and C/Julia FFI library
         shell: bash
         run: |
           cargo build --locked --release \
+            -p numenomics-cli --bin numenomics \
+            -p numenomics-lsp --bin numenomics-lsp \
             -p numenomics-engine --bin numenomics-worker \
             -p numenomics-stan --bin numenomics-stan-worker
           cargo build --locked --release -p numenomics-ffi --lib
@@ -74,8 +86,11 @@ jobs:
           LIB_NAME: ${{ matrix.lib_name }}
           EXE_EXT: ${{ matrix.exe_ext }}
         run: |
+          set -euo pipefail
           stage="dist/numenomics-nightly-${TARGET}"
           mkdir -p "${stage}/bin" "${stage}/lib" "${stage}/include"
+          cp "target/release/numenomics${EXE_EXT}" "${stage}/bin/"
+          cp "target/release/numenomics-lsp${EXE_EXT}" "${stage}/bin/"
           cp "target/release/numenomics-worker${EXE_EXT}" "${stage}/bin/"
           cp "target/release/numenomics-stan-worker${EXE_EXT}" "${stage}/bin/"
           cp "target/release/${LIB_NAME}" "${stage}/lib/"
@@ -94,7 +109,7 @@ jobs:
           if-no-files-found: error
 
   python:
-    name: Python wheel (${{ matrix.os }})
+    name: Python abi3 wheel (${{ matrix.platform_tag }})
     permissions:
       contents: read
     strategy:
@@ -102,14 +117,22 @@ jobs:
       matrix:
         include:
           - os: ubuntu-24.04
+            platform_tag: linux-x86_64
             target: x86_64
             manylinux: auto
-            args: --release --out ../../artifacts --find-interpreter
+            args: --release --out ../../artifacts -i python3.10
+          - os: ubuntu-24.04-arm
+            platform_tag: linux-aarch64
+            target: aarch64
+            manylinux: auto
+            args: --release --out ../../artifacts -i python3.10
           - os: macos-latest
+            platform_tag: macos-arm64
             target: aarch64
             manylinux: ""
             args: --release --out ../../artifacts
           - os: windows-2022
+            platform_tag: windows-x64
             target: x64
             manylinux: ""
             args: --release --out ../../artifacts
@@ -119,8 +142,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-      - name: Build Python wheel(s)
+      - name: Build Python cp310-abi3 wheel
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
           target: ${{ matrix.target }}
@@ -129,12 +155,44 @@ jobs:
           manylinux: ${{ matrix.manylinux }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: python-${{ matrix.os }}
+          name: python-${{ matrix.platform_tag }}
           path: artifacts/*.whl
           if-no-files-found: error
 
+  python-sdist:
+    name: Python sdist
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - name: Build Python source distribution
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
+        with:
+          command: sdist
+          working-directory: bindings/numenomics-py
+          args: --out ../../artifacts
+      - name: Verify sdist metadata with twine
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet twine
+          python3 -m twine check --strict artifacts/*.tar.gz
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: python-sdist
+          path: artifacts/*.tar.gz
+          if-no-files-found: error
+
   r-package:
-    name: R package (${{ matrix.os }})
+    name: R package (${{ matrix.platform_tag }})
     permissions:
       contents: read
     strategy:
@@ -159,13 +217,19 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: ${{ matrix.rust_target }}
+      - name: Stage self-contained R package
+        shell: bash
+        run: python3 scripts/stage_r_package.py --out staged-r-pkg
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: |
-            bindings/numenomics-r/src/rust -> bindings/numenomics-r/src/rust/target
+            staged-r-pkg/src/rust -> staged-r-pkg/src/rust/target
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: r-lib/actions/setup-r@1e03434f9fdf4224c0fdecbfa86c12cc9505979a # v2
         with:
@@ -174,7 +238,7 @@ jobs:
         shell: bash
         run: |
           Rscript -e 'install.packages(c("posterior", "jsonlite"), repos = "https://cloud.r-project.org")'
-      - name: Build R binary package
+      - name: Build R source and binary packages
         shell: bash
         env:
           PLATFORM_TAG: ${{ matrix.platform_tag }}
@@ -182,12 +246,12 @@ jobs:
           # Oldest macOS that CRAN's R supports. The default is the version of the runner.
           MACOSX_DEPLOYMENT_TARGET: "14.0"
         run: |
-          mkdir -p artifacts
+          set -euo pipefail
+          mkdir -p artifacts r-build-out
           if [[ "${BUILD_SOURCE}" == "true" ]]; then
-            (cd artifacts && R CMD build --no-build-vignettes ../bindings/numenomics-r)
+            (cd artifacts && R CMD build --no-build-vignettes ../staged-r-pkg)
           fi
-          mkdir -p r-build-out
-          (cd r-build-out && R CMD INSTALL --build --no-multiarch ../bindings/numenomics-r)
+          (cd r-build-out && R CMD INSTALL --build --no-multiarch ../staged-r-pkg)
           shopt -s nullglob
           for f in r-build-out/numenomics_*; do
             base=$(basename "$f")
@@ -204,6 +268,21 @@ jobs:
             esac
           done
           ls -la artifacts
+      - name: Smoke-test standalone R source tarball
+        if: matrix.build_source == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp_lib=$(mktemp -d)
+          trap 'rm -rf "${tmp_lib}"' EXIT
+          tarball=$(ls artifacts/numenomics_*.tar.gz | head -n 1)
+          R CMD INSTALL --no-multiarch --library="${tmp_lib}" "${tarball}"
+          R_LIBS="${tmp_lib}" Rscript -e '
+            library(numenomics)
+            res <- check_num("model m() { x ~ normal(0, 1) }")
+            stopifnot(isTRUE(res$ok), identical(res$params, 1L))
+            cat("Standalone R tarball smoke test passed!\n")
+          '
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: r-package-${{ matrix.platform_tag }}
@@ -215,8 +294,8 @@ jobs:
     if: >-
       (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
       && github.ref == 'refs/heads/main'
-    needs: [native, python, r-package]
-    runs-on: ubuntu-latest
+    needs: [native, python, python-sdist, r-package]
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
       contents: write
@@ -228,6 +307,7 @@ jobs:
       - name: Generate SHA-256 checksums
         shell: bash
         run: |
+          set -euo pipefail
           cd release-assets
           sha256sum * > SHA256SUMS.txt
           cat SHA256SUMS.txt
@@ -238,15 +318,16 @@ jobs:
           GITHUB_SHA: ${{ github.sha }}
           GITHUB_REPOSITORY: ${{ github.repository }}
         run: |
+          set -euo pipefail
           build_date=$(date -u +"%Y-%m-%d")
           short_sha="${GITHUB_SHA:0:7}"
           notes=$(cat <<EOF
           Rolling nightly build from \`main\` commit \`${short_sha}\` (${build_date} UTC).
 
           ### Included assets
-          - **CLI & C/Julia FFI** (\`numenomics-nightly-<target>.{tar.gz,zip}\`): \`numenomics-worker\`, \`numenomics-stan-worker\`, \`libnumenomics_ffi\`, and \`include/numenomics.h\`
-          - **Python wheels** (\`numenomics-*.whl\`): install with \`pip install <wheel-url>\`
-          - **R packages** (\`numenomics-nightly-r-<platform>.{tar.gz,tgz,zip}\` + source tarball): install with \`install.packages("<url>", repos = NULL)\`
+          - **Native CLI, LSP & FFI** (\`numenomics-nightly-<target>.{tar.gz,zip}\`): \`numenomics\`, \`numenomics-lsp\`, \`numenomics-worker\`, \`numenomics-stan-worker\`, \`libnumenomics_ffi\`, and \`include/numenomics.h\` for Linux x86_64, Linux aarch64, macOS arm64, and Windows x86_64
+          - **Python cp310-abi3 wheels & sdist** (\`numenomics-*.whl\`, \`numenomics-*.tar.gz\`): install with \`pip install <wheel-url>\` (Python 3.10+)
+          - **R packages** (self-contained source tarball + platform binaries, also mirrored to [numenomics.r-universe.dev](https://numenomics.r-universe.dev)): install with \`install.packages("numenomics", repos = c("https://numenomics.r-universe.dev", "https://cloud.r-project.org"))\`
           - **Checksums**: \`SHA256SUMS.txt\`
           EOF
           )
@@ -272,3 +353,42 @@ jobs:
               --title "Nightly (${build_date})" \
               --notes "${notes}"
           fi
+
+  sync-r-universe:
+    name: Sync r-universe branch
+    if: >-
+      (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+      && github.ref == 'refs/heads/main'
+    needs: [r-package]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - name: Stage and push self-contained r-universe branch
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_SHA: ${{ github.sha }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          python3 scripts/stage_r_package.py --out staged-r-pkg
+          pkg_version=$(python3 scripts/bump_version.py --print-version)
+          short_sha="${GITHUB_SHA:0:7}"
+          auth_header=$(printf 'x-access-token:%s' "${GH_TOKEN}" | base64 -w0)
+          cd staged-r-pkg
+          git init -b r-universe
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add --all
+          git commit -m "chore(r-universe): sync numenomics ${pkg_version} from main@${short_sha}"
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${auth_header}" \
+            push --force "https://github.com/${GITHUB_REPOSITORY}.git" r-universe:refs/heads/r-universe

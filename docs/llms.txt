@@ -10,6 +10,12 @@ This index follows the `llms.txt` format so coding agents can write valid `.num`
 - [Architecture RFC-000](RFC-000-numenomics-ppl.md): Three-level IR (`Model -> Density<Frame> -> Program`), certified rewrites, Pass 0..6 stack, and formal verification design.
 - [Astro Starlight Docs Plan](astro-docs-plan.md): Hosting blueprint for `numenomics.com` docs, `/llms.txt`, `/llms-full.txt`, raw `.md` mirrors, and WASM playground.
 
+## Installation
+
+- **Python (PyPI, `cp310-abi3` wheels for Python 3.10+):** `pip install numenomics`
+- **R (R-universe, prebuilt binaries):** `install.packages("numenomics", repos = c("https://numenomics.r-universe.dev", "https://cloud.r-project.org"))`
+- **CLI & LSP (`numenomics`, `numenomics-lsp`):** Prebuilt archives on [GitHub Releases](https://github.com/Numenomics/numenomics/releases) (Linux `x86_64`/`aarch64`, macOS `arm64`, Windows `x86_64`), or `cargo build --profile dist -p numenomics-cli -p numenomics-lsp`
+
 ## Quick Grammar Reference (`.num`)
 
 ```text
@@ -51,13 +57,19 @@ Comments: `// line` and `/* block */`. Binary ops: `||`, `&&`, `==`, `!=`, `<`, 
 
 ## CLI & MCP Tooling
 
+- `numenomics doc [topic] [--json]` — Print offline agent-learnable `.num` documentation.
 - `numenomics check <file.num> [--model <name>] [--json]` — Parse, lower, Pass-0 validate, emit canonical SHA-256 IR hash or structured JSON error diagnostics (`N00`–`N30`).
 - `numenomics fmt <file.num> [--check] [--write]` — Canonical idempotent formatter.
 - `numenomics explain <file.num> [--model <name>] [--data <data.json>] [--optimize <0..7>]` — Show Pass 2/4/5/6 decisions and sampling dimension reduction.
-- `numenomics sample <file.num> --data <data.json> [--chains N] [--warmup N] [--draws N] [--seed S]` — Compile and draw posterior samples.
+- `numenomics bench <file.num> --data <data.json>` — Benchmark `optimize=0` vs `optimize=6` and emit a verifiable speedup receipt.
+- `numenomics sample <file.num> --data <data.json> [--chains N] [--warmup N] [--draws N] [--seed S] [--save-fit fit.numfit]` — Compile and draw posterior samples.
+- `numenomics predict <fit.numfit> --newdata <data.json> [--kind linpred|epred|predict]` — Posterior predictions from a persisted `.numfit` artifact.
+- `numenomics loo <fit.numfit> --data <data.json>` / `numenomics priorsense <fit.numfit> --data <data.json>` — PSIS-LOO/WAIC and power-scaling prior sensitivity.
+- `numenomics sbc <file.num> --data <data.json>` — Simulation-Based Calibration (prior & posterior SBC).
 - `numenomics audit <file.num> --data <data.json>` — Replay certificates and verify Bayes factorization against the Reference Interpreter.
 - `numenomics bisect <file.num> --data <data.json>` — Binary-search `optimize=0..6` to isolate any discrepancy.
-- `numenomics mcp` — Planned/companion MCP stdio server exposing check, fmt, explain, and audit tools for agent workflows.
+- `numenomics import-stan <file.stan> [-o <out.num>]` — Translate supported Stan / `brms` models to canonical `.num` (zero C++ required).
+- `numenomics mcp` — JSON-RPC 2.0 stdio MCP server exposing check, fmt, explain, sample, audit, and workflow tools for coding agents.
 - `numenomics-lsp` — Zero-dependency stdio LSP server (`initialize`, `didOpen`/`didChange` diagnostics with `N30` JSON counterexamples, `formatting`, and `hover` with Pass 4 elimination & Pass 6 bijector insights).
 
 ## Common Pitfalls & Diagnostic Codes

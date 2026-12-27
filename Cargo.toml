@@ -54,10 +54,12 @@ members = [
 ]
 
 [workspace.package]
-version = "0.5.3"
+version = "0.8.0"
 edition = "2024"
 rust-version = "1.101"
 license = "Apache-2.0"
+homepage = "https://numenomics.com"
+documentation = "https://numenomics.com/docs/"
 repository = "https://github.com/Numenomics/numenomics"
 authors = ["Maximilian Scholz"]
 keywords = ["bayesian", "mcmc", "inference", "stan", "statistics"]

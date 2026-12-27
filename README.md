@@ -2,10 +2,11 @@
 
 <img align="right" src="assets/branding/numenomics-logo.webp" alt="Hand-painted Numenomics logo of a snail pulling a plow under the Big Dipper" width="160" height="160">
 
-Numenomics is a Rust library for Bayesian posterior inference, with bindings for Python, R, Julia, C, BridgeStan, Vulkan GPUs, and WebAssembly.
+Numenomics is a Rust probabilistic programming language (**Numenomics PPL**, `.num`) and Bayesian posterior inference engine (**Cascade**), with prebuilt packages for **Python** (PyPI), **R** (R-universe), and **CLI / LSP / C ABI** (GitHub Releases), plus bindings for Julia, BridgeStan, Vulkan GPUs, and WebAssembly.
 
-- **Flagship sampler:** **Cascade** (`numenomics_engine::cascade`, currently v0.8) adapts to computational budgets and model geometry, with versioned submodules (`cascade::v02`–`cascade::v06`) kept for reproducibility. See [docs/CASCADE.md](docs/CASCADE.md) for version details and extended examples.
-- **Ecosystem:** [numenomics.com](https://numenomics.com) · [APIN benchmarks](https://apin.numenomics.com) · [Inference Atlas](https://atlas.numenomics.com) · [Research papers](https://papers.numenomics.com) · [Mechanized proofs (`pudding`)](https://github.com/Numenomics/pudding)
+- **Numenomics PPL (`.num`):** Structure-preserving declarative modeling with certificate-checked graph rewrites (Pass 4 `LogQuad`/`BlockDiag` elimination), an independent Reference Interpreter (`audit` / `bisect`), Stan/PyMC/`brms` importers, `numenomics` CLI/MCP server, and `numenomics-lsp`. See [docs/rosetta-stone.md](docs/rosetta-stone.md) and [docs/llms.txt](docs/llms.txt).
+- **Flagship sampler:** **Cascade** (`numenomics_engine::cascade`, v0.8) adapts to computational budgets and model geometry, with versioned submodules (`cascade::v02`–`cascade::v06`) kept for reproducibility. See [docs/CASCADE.md](docs/CASCADE.md) for version details and extended examples.
+- **Ecosystem:** [numenomics.com](https://numenomics.com) · [Docs](https://numenomics.com/docs/) · [PyPI](https://pypi.org/project/numenomics/) · [R-universe](https://numenomics.r-universe.dev) · [APIN benchmarks](https://apin.numenomics.com) · [Inference Atlas](https://atlas.numenomics.com) · [Research papers](https://papers.numenomics.com) · [Mechanized proofs (`pudding`)](https://github.com/Numenomics/pudding)
 
 The logo was painted by my [lovely mom](https://www.artandfun.net/).
 
@@ -13,25 +14,45 @@ The logo was painted by my [lovely mom](https://www.artandfun.net/).
 
 ## Quickstart by language
 
-### Rust
-
-```rust
-use numenomics_engine::core::golden::StandardNormal;
-use numenomics_engine::{ExecutionDevice, NutsConfig, NutsPlan, run_nuts_plan_parallel};
-
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let oracle = StandardNormal::new(8);
-    let prepared = NutsPlan::new(4, 250, 500, 42).prepare_parallel(&oracle, &ExecutionDevice::cpu())?;
-    let _result = run_nuts_plan_parallel(prepared, &NutsConfig::default())?;
-    Ok(())
-}
-```
-
-For custom log-density oracles, Cascade (`run_cascade_v06` / `run_cascade_v06_with_model`), simulation-based inference (`Prism`, `DeFinettiEpistemicPFN`), and specialized samplers, see [docs/CASCADE.md](docs/CASCADE.md) and [`crates/numenomics-engine/examples/`](crates/numenomics-engine/examples/).
-
 ### Python
 
-Build the PyO3 extension with `cd bindings/numenomics-py && maturin develop --release`:
+Install prebuilt universal `cp310-abi3` wheels (Python 3.10+, zero C++ toolchain) from [PyPI](https://pypi.org/project/numenomics/):
+
+```bash
+pip install numenomics
+# Optional ArviZ integration:
+pip install "numenomics[arviz]"
+```
+
+Or build from source with `cd bindings/numenomics-py && maturin develop --release`.
+
+#### Declarative Numenomics PPL
+
+```python
+import numenomics as nm
+
+with nm.model("schools") as m:
+    G = m.dim_set("G")
+    N = m.dim_set("N")
+    g = m.data("g", nm.Index(G)[N])
+    y = m.data("y", nm.Real[N])
+
+    mu = m.rv("mu", nm.Normal(0, 5))
+    tau = m.rv("tau", nm.HalfNormal(5), support=nm.Positive)
+    sigma = m.rv("sigma", nm.Exponential(1), support=nm.Positive)
+    with m.plate("j", G) as j:
+        a = m.rv("a", nm.Normal(mu, tau), index=j)
+    with m.plate("i", N) as i:
+        m.observe(y[i], nm.Normal(a[g[i]], sigma))
+
+data = {"dims": {"G": 2, "N": 4}, "g": [0, 0, 1, 1], "y": [1.0, 1.2, 2.0, 2.1]}
+print(m.explain(data))
+fit = m.sample(data, chains=4, warmup=200, draws=500, seed=42)
+```
+
+PyMC and Stan models can also be translated directly to `.num` via `nm.from_pymc(...)` and `nm.import_stan(...)`.
+
+#### Direct Sampling & BridgeStan
 
 ```python
 import numenomics
@@ -42,7 +63,45 @@ funnel = numenomics.run_nuts_golden("neals_funnel", dim=10, n_chains=4, n_draws=
 
 ### R
 
-Install the R package from source (`R CMD INSTALL bindings/numenomics-r`, requires Cargo / `rustc >= 1.101`). Results convert directly to `posterior::draws_array`:
+Install prebuilt binaries from [Numenomics R-universe](https://numenomics.r-universe.dev) (no local Rust or C++ toolchain required on macOS/Windows/Ubuntu):
+
+```r
+install.packages(
+  "numenomics",
+  repos = c("https://numenomics.r-universe.dev", "https://cloud.r-project.org")
+)
+```
+
+Or install from a local checkout (`R CMD INSTALL bindings/numenomics-r`, requires Cargo / `rustc >= 1.101`; use `python3 scripts/stage_r_package.py --out /tmp/numenomics-r` to stage a standalone source tarball).
+
+#### Declarative Numenomics PPL
+
+```r
+library(numenomics)
+
+schools <- model({
+  G <- dim_set()
+  N <- dim_set()
+  g[N] <- data(index(G))
+  y[N] <- data(real())
+  mu ~ normal(0, 5)
+  tau: positive ~ half_normal(5)
+  sigma: positive ~ exponential(1)
+  for (j in G) { a[j] ~ normal(mu, tau) }
+  for (i in N) { observe(y[i] ~ normal(a[g[i]], sigma)) }
+}, name = "schools")
+
+dat <- list(dims = list(G = 2L, N = 4L), g = c(0L, 0L, 1L, 1L), y = c(1.0, 1.2, 2.0, 2.1))
+explain_num(schools, dat)
+fit <- sample_num(schools, dat, chains = 4L, warmup = 200L, draws = 500L)
+loo_num(fit, dat)
+```
+
+Stan and `brms` models can also be imported into `.num` via `import_stan()` and `brms_to_num()`.
+
+#### BridgeStan & `brms` with Cascade
+
+Results convert directly to `posterior::draws_array`:
 
 ```r
 # Latest Cascade sampler on a BridgeStan-compiled model (returns constrained draws + lp__)
@@ -70,9 +129,47 @@ For a model from `numenomics_compile_stan()`, and so for `brm_cascade()`, Cascad
 
 For NUTS on BridgeStan models, `numenomics::numenomics_sample_stan()` is also available.
 
+### CLI, LSP & MCP
+
+Download prebuilt archives (`numenomics`, `numenomics-lsp`, `numenomics-worker`, `numenomics-stan-worker`, `libnumenomics_ffi`, and `include/numenomics.h`) for Linux (`x86_64`, `aarch64`), macOS (`arm64`), and Windows (`x86_64`) from [GitHub Releases](https://github.com/Numenomics/numenomics/releases) (tagged releases or the rolling `nightly` pre-release), or build from source:
+
+```bash
+# Build release binaries from source
+cargo build --profile dist -p numenomics-cli --bin numenomics -p numenomics-lsp --bin numenomics-lsp
+
+# Core CLI workflow
+numenomics check model.num
+numenomics fmt --check model.num
+numenomics explain model.num --data data.json
+numenomics sample model.num --data data.json --chains 4 --draws 500 --save-fit fit.numfit
+numenomics loo fit.numfit --data data.json
+numenomics audit model.num --data data.json
+numenomics import-stan model.stan -o model.num
+numenomics mcp            # JSON-RPC 2.0 stdio MCP server for coding agents
+numenomics-lsp            # Stdio LSP server for .num models
+```
+
+`crates/numenomics-cli/Cargo.toml` also ships `[package.metadata.binstall]` metadata matching the GitHub Release archive layout for `cargo binstall numenomics-cli` once crates.io publishing is enabled.
+
+### Rust
+
+```rust
+use numenomics_engine::core::golden::StandardNormal;
+use numenomics_engine::{ExecutionDevice, NutsConfig, NutsPlan, run_nuts_plan_parallel};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let oracle = StandardNormal::new(8);
+    let prepared = NutsPlan::new(4, 250, 500, 42).prepare_parallel(&oracle, &ExecutionDevice::cpu())?;
+    let _result = run_nuts_plan_parallel(prepared, &NutsConfig::default())?;
+    Ok(())
+}
+```
+
+For custom log-density oracles, Cascade (`run_cascade_v06` / `run_cascade_v06_with_model`), simulation-based inference (`Prism`, `DeFinettiEpistemicPFN`), and specialized samplers, see [docs/CASCADE.md](docs/CASCADE.md) and [`crates/numenomics-engine/examples/`](crates/numenomics-engine/examples/).
+
 ### Julia & C ABI
 
-Build `libnumenomics_ffi` (`cargo build --release -p numenomics-ffi`; header at [`bindings/numenomics-ffi/include/numenomics.h`](bindings/numenomics-ffi/include/numenomics.h)):
+Download `libnumenomics_ffi` + `include/numenomics.h` from [GitHub Releases](https://github.com/Numenomics/numenomics/releases) or build from source (`cargo build --release -p numenomics-ffi`; header at [`bindings/numenomics-ffi/include/numenomics.h`](bindings/numenomics-ffi/include/numenomics.h)):
 
 ```julia
 include("bindings/julia/src/Numenomics.jl")
@@ -97,9 +194,18 @@ let result = run_nuts_plan_parallel(prepared, &NutsConfig::default())?;
 
 | Crate | Role |
 | :--- | :--- |
+| [`numenomics-cli`](crates/numenomics-cli/src/lib.rs) | Unified CLI & MCP server (`doc`, `check`, `fmt`, `explain`, `bench`, `sample`, `predict`, `loo`, `priorsense`, `sbc`, `audit`, `bisect`, `import-stan`, `mcp`) |
+| [`numenomics-lsp`](crates/numenomics-lsp/src/main.rs) | Zero-dependency stdio LSP server for `.num` models (diagnostics with `N30` counterexamples, canonical formatting, elimination/bijector hover) |
+| [`numenomics-lower`](crates/numenomics-lower/src/lib.rs) | PPL posterior sampling, `NumFit` persistence, predictions, PSIS-LOO/WAIC, `priorsense`, and SBC |
+| [`numenomics-passes`](crates/numenomics-passes/src/lib.rs) | Fixed Pass 0–6 compiler stack: sufficient statistics, certificate-emitting `LogQuad`/`BlockDiag` elimination, bijectors, and `explain()` |
+| [`numenomics-cert`](crates/numenomics-cert/src/lib.rs) | Minimal certificate format, verification receipts, and replay verifier (portable to `wasm32`) |
+| [`numenomics-ref`](crates/numenomics-ref/src/lib.rs) | Zero-shared-kernel Reference Interpreter for differential Bayes-factorization auditing (portable to `wasm32`) |
+| [`numenomics-stan-import`](crates/numenomics-stan-import/src/lib.rs) | Quarantined Stan / `brms` importer lowering supported `.stan` models directly to canonical `.num` (zero C++ required) |
+| [`numenomics-syntax`](crates/numenomics-syntax/src/lib.rs) | `.num` lexer, span-preserving parser, canonical formatter, and module/submodel resolver (portable to `wasm32`) |
+| [`numenomics-model`](crates/numenomics-model/src/lib.rs) | `ModelGraph` v2 IR, typed supports, dimensions, and stage checks (portable to `wasm32`) |
 | [`numenomics-engine`](crates/numenomics-engine/src/lib.rs) | Top-level Rust facade, versioned `cascade` module, `numenomics-worker` binary, and runnable examples |
 | [`numenomics-vnext`](crates/numenomics-vnext/src/lib.rs) | Cascade v0.8 (`cascade::v06`, default), Cascade v0.5 (`cascade`), and Cascade v0.3 (`tce`, structural dispatcher, `StateGraph` MBAR) |
-| [`numenomics-algo`](crates/numenomics-algo/src/lib.rs) | NUTS, MAMS, Jet-Sheaf Atlas, Polished INLA, Coalescence HMC, Compiler-Reparam HMC, CROWN-OS\*, Stein-SOS, Aegis-ABI, GenBayes, Bayes-AFL, Lévy-Curl, and Cascade v0.2 |
+| [`numenomics-algo`](crates/numenomics-algo/src/lib.rs) | NUTS, MAMS, importance sampling, and specialized samplers (`default-features = false` portable to `wasm32`) |
 | [`cascade-next`](crates/cascade-next/src/lib.rs) | Cascade v0.4 frozen-transport and conditional-shell kernels |
 | [`numenomics-sbi`](crates/numenomics-sbi/src/lib.rs) | `Prism` simulation-based posterior estimation and `DeFinettiEpistemicPFN` joint predictive networks |
 | [`numenomics-cert-pdmp`](crates/numenomics-cert-pdmp/src/lib.rs) | Certified bounds and piecewise deterministic Markov process samplers |
@@ -109,7 +215,14 @@ let result = run_nuts_plan_parallel(prepared, &NutsConfig::default())?;
 | [`numenomics-diag`](crates/numenomics-diag/src/lib.rs) | HZ-PSIS, rank-normalized split-$\hat{R}$, and bulk/tail ESS |
 | [`numenomics-core`](crates/numenomics-core/src/lib.rs) | Oracle traits, run plans, `Philox-4x32-10` RNG, result types, and pure-Rust certificate verifiers |
 | [`numenomics-kernels`](crates/numenomics-kernels/README.md) | `#![no_std]` discrete and bit-level primitives with colocated `cargo-anneal` MIR proofs (`proofs/`) |
-| [`bindings/`](bindings/) | Python (`numenomics-py`), R (`numenomics-r`, with Cascade and `brms` support), C/Julia (`numenomics-ffi`, `julia/`), and WebAssembly (`numenomics-wasm`) |
+| [`bindings/`](bindings/) | Python (`numenomics-py`, PyPI `cp310-abi3`), R (`numenomics-r`, R-universe, Cascade & `brms`), C/Julia (`numenomics-ffi`, `julia/`), and WebAssembly (`numenomics-wasm`) |
+
+## Releases, nightlies & versioning
+
+- **Unified versioning:** All Cargo, Python, R, and WASM manifests stay locked to one version via [`scripts/bump_version.py`](scripts/bump_version.py) (`python3 scripts/bump_version.py --check` runs in CI and release verification; `python3 scripts/bump_version.py bump X.Y.Z` updates all manifests in lockstep).
+- **Rolling nightlies:** [`.github/workflows/nightly.yml`](.github/workflows/nightly.yml) builds cross-platform CLI/LSP/FFI archives, universal Python `cp310-abi3` wheels + sdist, and self-contained R source/binary packages daily, publishing to the rolling `nightly` GitHub pre-release (`SHA256SUMS.txt` included) and syncing the `r-universe` branch.
+- **Tagged releases (`v*`):** [`.github/workflows/release.yml`](.github/workflows/release.yml) verifies version/tag parity, builds `--profile dist` native archives, publishes Python wheels & sdist to PyPI via OIDC Trusted Publishing (`pypa/gh-action-pypi-publish`, zero static tokens), publishes the GitHub Release with `SHA256SUMS.txt`, and syncs the `r-universe` branch for [Numenomics/numenomics.r-universe.dev](https://github.com/Numenomics/numenomics.r-universe.dev).
+- **Standalone R packaging:** [`scripts/stage_r_package.py`](scripts/stage_r_package.py) stages a self-contained R package tree (bundling only transitive workspace library crates and a generated `src/rust/Cargo.lock`) suitable for standalone `R CMD build`, `R CMD check`, and R-universe.
 
 ## Build and test
 
@@ -119,6 +232,7 @@ cargo test -p numenomics-algo --no-default-features
 cargo check -p numenomics-wasm --target wasm32-unknown-unknown
 cargo test -p numenomics-gpu --features vulkan
 cargo +nightly miri test -p numenomics-kernels
+python3 scripts/bump_version.py --check
 bash crates/numenomics-kernels/proofs/verify.sh
 ```
 
