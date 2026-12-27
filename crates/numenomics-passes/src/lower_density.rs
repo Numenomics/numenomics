@@ -1412,6 +1412,7 @@ impl<'a> LowerCtx<'a> {
                         (elems[1].clone() * elems[0].clone().ln()).exp()
                     }
                 }
+                MapOp::LogAddExp => elems[0].clone().log_add_exp(elems[1].clone()),
                 MapOp::LogDiffExp => elems[0].clone().log_diff_exp(elems[1].clone()),
                 MapOp::Not => {
                     let c = elems[0]
@@ -2654,10 +2655,11 @@ impl<'a> LowerCtx<'a> {
         Ok(SymTensor::scalar(lp))
     }
 
+    #[allow(clippy::too_many_lines)]
     fn lower_ode_rk45_lotka_volterra(&mut self, args: &[ExprId]) -> Result<SymTensor, String> {
-        if args.len() != 4 {
+        if args.len() != 4 && args.len() != 7 {
             return Err(format!(
-                "{ODE_RK45_LOTKA_VOLTERRA} expects 4 args (y0, t0, ts, theta), got {}",
+                "{ODE_RK45_LOTKA_VOLTERRA} expects 4 or 7 args (y0, t0, ts, theta[, rtol, atol, max_steps]), got {}",
                 args.len()
             ));
         }
@@ -2681,6 +2683,48 @@ impl<'a> LowerCtx<'a> {
                     .ok_or_else(|| "ODE time grid ts must be constant".to_owned())?,
             );
         }
+        let (rtol, atol, max_steps) = if args.len() == 7 {
+            let rtol = self
+                .lower_expr(args[4])?
+                .as_scalar()?
+                .as_const()
+                .ok_or_else(|| format!("{ODE_RK45_LOTKA_VOLTERRA} rtol must be constant"))?;
+            let atol = self
+                .lower_expr(args[5])?
+                .as_scalar()?
+                .as_const()
+                .ok_or_else(|| format!("{ODE_RK45_LOTKA_VOLTERRA} atol must be constant"))?;
+            let max_steps_f = self
+                .lower_expr(args[6])?
+                .as_scalar()?
+                .as_const()
+                .ok_or_else(|| format!("{ODE_RK45_LOTKA_VOLTERRA} max_steps must be constant"))?;
+            if !rtol.is_finite() || rtol <= 0.0 {
+                return Err(format!(
+                    "{ODE_RK45_LOTKA_VOLTERRA} rtol must be finite and > 0, got {rtol}"
+                ));
+            }
+            if !atol.is_finite() || atol <= 0.0 {
+                return Err(format!(
+                    "{ODE_RK45_LOTKA_VOLTERRA} atol must be finite and > 0, got {atol}"
+                ));
+            }
+            let max_safe = f64::from(u32::MAX);
+            if !max_steps_f.is_finite()
+                || max_steps_f < 1.0
+                || max_steps_f.fract() != 0.0
+                || max_steps_f > max_safe
+            {
+                return Err(format!(
+                    "{ODE_RK45_LOTKA_VOLTERRA} max_steps must be a positive integer >= 1, got {max_steps_f}"
+                ));
+            }
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let max_steps = max_steps_f as usize;
+            (rtol, atol, max_steps)
+        } else {
+            (1e-10, 1e-12, 100_000)
+        };
         // Slots: 0 = t, 1 = u, 2 = v, 3 = alpha, 4 = beta, 5 = gamma, 6 = delta.
         let u = Expr::slot(1);
         let v = Expr::slot(2);
@@ -2701,15 +2745,12 @@ impl<'a> LowerCtx<'a> {
             (1, 4, -v.clone()),
             (1, 5, u * v),
         ];
-        // Match Stan's `lotka_volterra.stan` RK45 tolerances (1e-5, 1e-3, 500) OR tight
-        // tolerances? Use `numenomics-ref`'s exact `1e-10 / 1e-12 / 100_000` so native `.num`
-        // matches `RefInterpreter` to machine precision; Stan parity uses tight-tol verification.
         let out = self.builder.rk45(
             t0,
             ts,
-            1e-10,
-            1e-12,
-            100_000,
+            rtol,
+            atol,
+            max_steps,
             &y0_t.data,
             &params_t.data,
             &[du, dv],

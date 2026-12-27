@@ -63,8 +63,8 @@ ALLOWED = {
     ),
     "crates/numenomics-ref/src/math.rs": (
         "zero-shared-kernel independent reference oracle (RFC-000); intentionally avoids numenomics-core",
-        "log_sum_exp softplus sigmoid lgamma cholesky_lower log_diff_exp erfc_approx erf_approx "
-        "normal_lcdf normal_lccdf",
+        "log_add_exp log_sum_exp softplus sigmoid lgamma cholesky_lower log_diff_exp erfc_approx "
+        "erf_approx normal_lcdf normal_lccdf",
     ),
 }
 

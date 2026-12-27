@@ -34,27 +34,75 @@ const TRBDF2_RTOL: f64 = 1e-10;
 const TRBDF2_ATOL: f64 = 1e-12;
 const TRBDF2_MAX_STEPS: usize = 200_000;
 
-/// Evaluates one of the registered ODE solver kernels on tensor arguments `(y0, t0, ts, theta)`.
+/// Evaluates one of the registered ODE solver kernels on tensor arguments `(y0, t0, ts, theta)`
+/// (or `(y0, t0, ts, theta, rtol, atol, max_steps)` for `ode_rk45_lotka_volterra`).
 ///
 /// # Errors
-/// Returns [`Outcome::Fault`] on invalid argument shapes, non-increasing `ts`,
+/// Returns [`Outcome::Fault`] on invalid argument shapes, invalid tolerances, non-increasing `ts`,
 /// non-finite values, domain singularities, or step-limit exhaustion.
 #[allow(clippy::too_many_lines)]
 pub fn eval_ode_kernel(kernel: &str, args: &[Tensor], site: SourceSpan) -> Result<Tensor, Outcome> {
-    if args.len() != 4 {
+    let accepts_tol = kernel == ODE_RK45_LOTKA_VOLTERRA;
+    if args.len() != 4 && !(accepts_tol && args.len() == 7) {
         return Err(Outcome::Fault {
             site,
             kind: FaultKind::DimensionMismatch,
-            message: format!(
-                "ODE kernel `{kernel}` expects 4 arguments (y0, t0, ts, theta), got {}",
-                args.len()
-            ),
+            message: if accepts_tol {
+                format!(
+                    "ODE kernel `{kernel}` expects 4 or 7 arguments (y0, t0, ts, theta[, rtol, atol, max_steps]), got {}",
+                    args.len()
+                )
+            } else {
+                format!(
+                    "ODE kernel `{kernel}` expects 4 arguments (y0, t0, ts, theta), got {}",
+                    args.len()
+                )
+            },
         });
     }
     let y0_t = &args[0];
     let init_time_t = &args[1];
     let grid_times_t = &args[2];
     let theta_t = &args[3];
+
+    let (rtol, atol, max_steps) = if args.len() == 7 {
+        let rtol = args[4].to_scalar(site)?.as_f64(site)?;
+        let atol = args[5].to_scalar(site)?.as_f64(site)?;
+        let max_steps_f = args[6].to_scalar(site)?.as_f64(site)?;
+        if !rtol.is_finite() || rtol <= 0.0 {
+            return Err(Outcome::Fault {
+                site,
+                kind: FaultKind::DomainError,
+                message: format!("ODE kernel `{kernel}` rtol must be finite and > 0, got {rtol}"),
+            });
+        }
+        if !atol.is_finite() || atol <= 0.0 {
+            return Err(Outcome::Fault {
+                site,
+                kind: FaultKind::DomainError,
+                message: format!("ODE kernel `{kernel}` atol must be finite and > 0, got {atol}"),
+            });
+        }
+        let max_safe = f64::from(u32::MAX);
+        if !max_steps_f.is_finite()
+            || max_steps_f < 1.0
+            || max_steps_f.fract() != 0.0
+            || max_steps_f > max_safe
+        {
+            return Err(Outcome::Fault {
+                site,
+                kind: FaultKind::DomainError,
+                message: format!(
+                    "ODE kernel `{kernel}` max_steps must be a positive integer >= 1, got {max_steps_f}"
+                ),
+            });
+        }
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let max_steps = max_steps_f as usize;
+        (rtol, atol, max_steps)
+    } else {
+        (RK45_RTOL, RK45_ATOL, RK45_MAX_STEPS)
+    };
 
     if y0_t.dims.len() != 1 || grid_times_t.dims.len() != 1 || theta_t.dims.len() != 1 {
         return Err(Outcome::Fault {
@@ -89,7 +137,7 @@ pub fn eval_ode_kernel(kernel: &str, args: &[Tensor], site: SourceSpan) -> Resul
                 });
             }
             let (alpha, beta, gamma, delta) = (theta[0], theta[1], theta[2], theta[3]);
-            solve_dopri5(&y0, t0, &ts, site, |_t, y, dy| {
+            solve_dopri5_with_tol(&y0, t0, &ts, rtol, atol, max_steps, site, |_t, y, dy| {
                 let u = y[0];
                 let v = y[1];
                 dy[0] = alpha * u - beta * u * v;
@@ -263,12 +311,29 @@ pub(crate) fn validate_time_grid(t0: f64, ts: &[f64], site: SourceSpan) -> Resul
     Ok(())
 }
 
-/// Adaptive Dormand-Prince RK4(5) (DOPRI5) integrator with FSAL property.
-#[allow(clippy::too_many_lines)]
+/// Adaptive Dormand-Prince RK4(5) (DOPRI5) integrator with FSAL property using default tolerances.
 pub(crate) fn solve_dopri5<F>(
     y0: &[f64],
     t0: f64,
     ts: &[f64],
+    site: SourceSpan,
+    rhs: F,
+) -> Result<Vec<f64>, Outcome>
+where
+    F: FnMut(f64, &[f64], &mut [f64]) -> Result<(), Outcome>,
+{
+    solve_dopri5_with_tol(y0, t0, ts, RK45_RTOL, RK45_ATOL, RK45_MAX_STEPS, site, rhs)
+}
+
+/// Adaptive Dormand-Prince RK4(5) (DOPRI5) integrator with FSAL property and explicit tolerances.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub(crate) fn solve_dopri5_with_tol<F>(
+    y0: &[f64],
+    t0: f64,
+    ts: &[f64],
+    rtol: f64,
+    atol: f64,
+    max_steps: usize,
     site: SourceSpan,
     mut rhs: F,
 ) -> Result<Vec<f64>, Outcome>
@@ -294,7 +359,7 @@ where
     let mut y_next = vec![0.0_f64; n];
 
     rhs(t, &y, &mut k1)?;
-    let mut step_size = initial_step_size(&y, &k1, ts[ts.len() - 1] - t0);
+    let mut step_size = initial_step_size(&y, &k1, ts[ts.len() - 1] - t0, rtol, atol);
     let mut steps = 0usize;
 
     for &t_target in ts {
@@ -303,11 +368,11 @@ where
             continue;
         }
         while t < t_target {
-            if steps >= RK45_MAX_STEPS {
+            if steps >= max_steps {
                 return Err(Outcome::Fault {
                     site,
                     kind: FaultKind::BudgetExceeded,
-                    message: format!("RK45 ODE solver exceeded max steps ({RK45_MAX_STEPS})"),
+                    message: format!("RK45 ODE solver exceeded max steps ({max_steps})"),
                 });
             }
             let remaining = t_target - t;
@@ -337,7 +402,8 @@ where
             )?;
             steps += 1;
 
-            let err_norm = dopri5_error_norm(&y, &y_next, &k1, &k3, &k4, &k5, &k6, &k7, step);
+            let err_norm =
+                dopri5_error_norm(&y, &y_next, &k1, &k3, &k4, &k5, &k6, &k7, step, rtol, atol);
             let hit_target = (remaining - step).abs() <= f64::EPSILON * t_target.abs().max(1.0);
 
             if err_norm <= 1.0 && y_next.iter().all(|v| v.is_finite()) {
@@ -450,6 +516,8 @@ fn dopri5_error_norm(
     k6: &[f64],
     k7: &[f64],
     h: f64,
+    rtol: f64,
+    atol: f64,
 ) -> f64 {
     let n = y.len();
     let mut sum_sq = 0.0_f64;
@@ -459,7 +527,7 @@ fn dopri5_error_norm(
                 - (17_253.0 / 339_200.0) * k5[i]
                 + (22.0 / 525.0) * k6[i]
                 - 0.025 * k7[i]);
-        let scale = RK45_ATOL + RK45_RTOL * y[i].abs().max(y_next[i].abs());
+        let scale = atol + rtol * y[i].abs().max(y_next[i].abs());
         let ratio = err_i / scale;
         sum_sq += ratio * ratio;
     }
@@ -467,12 +535,12 @@ fn dopri5_error_norm(
     (sum_sq / (n as f64)).sqrt()
 }
 
-fn initial_step_size(y0: &[f64], f0: &[f64], span: f64) -> f64 {
+fn initial_step_size(y0: &[f64], f0: &[f64], span: f64, rtol: f64, atol: f64) -> f64 {
     let n = y0.len();
     let mut norm_y = 0.0_f64;
     let mut norm_f = 0.0_f64;
     for i in 0..n {
-        let sc = RK45_ATOL + RK45_RTOL * y0[i].abs();
+        let sc = atol + rtol * y0[i].abs();
         norm_y += (y0[i] / sc).powi(2);
         norm_f += (f0[i] / sc).powi(2);
     }

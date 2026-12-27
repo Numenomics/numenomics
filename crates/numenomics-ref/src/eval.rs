@@ -3,7 +3,7 @@
 use crate::env::{DataEnv, ParamEnv};
 use crate::math::{
     cauchit_inv, cholesky_lower, cloglog_inv, dirichlet_logp, dirichlet_multinomial_logp, erfcx_fn,
-    lgamma, lkj_corr_chol_logp, log_bessel_i0, log_diff_exp, log_mix, log_sum_exp,
+    lgamma, lkj_corr_chol_logp, log_add_exp, log_bessel_i0, log_diff_exp, log_mix, log_sum_exp,
     multinomial_logit_logp, multinomial_logp, mv_normal_chol_logp, mv_normal_logp,
     mv_normal_mix_logp, mv_normal_prec_logp, mv_student_t_logp, mv_student_t_mix_logp,
     ordered_acat_logp, ordered_cratio_logp, ordered_logistic_logp, ordered_probit_logp,
@@ -2434,6 +2434,7 @@ fn eval_binary_scalar(
             fa / fb
         }
         MapOp::Pow => fa.powf(fb),
+        MapOp::LogAddExp => log_add_exp(fa, fb),
         MapOp::LogDiffExp => {
             if fa < fb {
                 return Err(Outcome::Fault {

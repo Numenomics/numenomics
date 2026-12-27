@@ -1363,3 +1363,429 @@ model empty_mix_k[D, K](log_w: real[K], mu: real[K, D], Sigma: real[D, D]) {
         ));
     }
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn log_add_exp_parity_gradients_edge_cases_and_hmm_fusion() {
+    // 1. Scalar/vector broadcasting + extreme values (1000.0, -1000.0) value & AD grad parity
+    let src = r"
+model lae_parity[N](c: real[N]) {
+    x ~ normal(0, 1)
+    y: real[N] ~ normal(0, 1)
+    s = log_add_exp(x + 1000.0, 1000.0 - x)
+    t = log_add_exp(x - 1000.0, -1000.0 - x)
+    v = log_add_exp(y, c)
+    w = log_add_exp(x, y)
+    potential(x, y) += s + t + sum(v) + sum(w)
+}
+";
+    let bound = BoundData::new()
+        .with_dim("N", 3)
+        .with_reals("c", vec![-1000.0, 0.5, 1000.0]);
+    let data = DataEnv::new()
+        .with_dim("N", 3)
+        .with_reals("c", vec![-1000.0, 0.5, 1000.0]);
+    assert_parity_and_fd(
+        src,
+        "lae_parity",
+        &bound,
+        &data,
+        &[vec![0.0, 0.3, -0.7, 1.2], vec![-0.8, 2.5, -1.5, 0.1]],
+        1e-12,
+        1e-6,
+    );
+    // Extreme-value exact AD gradient parity at (1000, 1000) and (-1000, -1000)
+    let extreme_src = r"
+model lae_extreme {
+    a ~ flat()
+    b ~ flat()
+    c ~ flat()
+    d ~ flat()
+    potential(a, b, c, d) += log_add_exp(a, b) + log_add_exp(c, d)
+}
+";
+    assert_parity_and_fd(
+        extreme_src,
+        "lae_extreme",
+        &BoundData::new(),
+        &DataEnv::new(),
+        &[
+            vec![1000.0, 1000.0, -1000.0, -1000.0],
+            vec![1000.0, 999.0, -1000.0, -1001.0],
+        ],
+        1e-12,
+        1e-6,
+    );
+
+    // 2. Runtime edge cases in CompiledDensity (`BinOp::LogAddExp`):
+    //    (-inf, x) -> finite x with exact gradient (1);
+    //    (-inf, -inf), (+inf, +inf), (+inf, x), (NaN, x) -> cleanly rejected as non-finite.
+    let reg = ModuleRegistry::new();
+    let finite_big_u = BoundData::new().with_reals("u", vec![1000.0]);
+    {
+        let neg_inf_src = r"
+model lae_neg_inf(u: real) {
+    x ~ normal(0, 1)
+    potential(x) += log_add_exp(-exp(u), x)
+}
+";
+        let m = compile_source(neg_inf_src, &reg, Some("lae_neg_inf")).expect("compile");
+        let post = ReducedPosterior::bind(
+            compile_plan(&m, CompileOptions::default()).expect("plan"),
+            &finite_big_u,
+        )
+        .expect("bind");
+        let mut ev = post.evaluator();
+        let mut g = [0.0];
+        // u = 1000.0 => -exp(u) = -inf; log_add_exp(-inf, 1.25) = 1.25, grad_x = -x + 1.
+        let Outcome::Finite(lp) = ev.value_grad(&[1.25], &mut g) else {
+            panic!("expected finite lp for log_add_exp(-inf, 1.25)");
+        };
+        let expected_lp = -0.5 * 1.25_f64.powi(2) - 0.5 * (2.0 * std::f64::consts::PI).ln() + 1.25;
+        assert!(
+            (lp - expected_lp).abs() < 1e-12,
+            "lp={lp} exp={expected_lp}"
+        );
+        assert!(
+            (g[0] - (-1.25 + 1.0)).abs() < 1e-12,
+            "expected grad_x {}, got {}",
+            -1.25 + 1.0,
+            g[0]
+        );
+    }
+    for (name, body) in [
+        ("lae_both_neg_inf", "log_add_exp(-exp(u), -exp(u))"),
+        ("lae_both_pos_inf", "log_add_exp(exp(u), exp(u))"),
+        ("lae_pos_inf_x", "log_add_exp(exp(u), x)"),
+        ("lae_nan_x", "log_add_exp(sqrt(-u), x)"),
+    ] {
+        let edge_src = format!(
+            r"
+model {name} {{
+    x ~ normal(0, 1)
+    u ~ flat()
+    potential(x, u) += {body}
+}}
+"
+        );
+        let m = compile_source(&edge_src, &reg, Some(name)).expect("compile");
+        let post = ReducedPosterior::bind(
+            compile_plan(&m, CompileOptions::default()).expect("plan"),
+            &BoundData::new(),
+        )
+        .expect("bind");
+        let mut ev = post.evaluator();
+        let mut g = [0.0, 0.0];
+        let out = ev.value_grad(&[0.5, 1000.0], &mut g);
+        assert!(
+            !matches!(out, Outcome::Finite(_)),
+            "expected non-finite rejection for {name}, got {out:?}"
+        );
+    }
+
+    // 3. `.num` HMM using `log_add_exp` triggers `ProgramBuilder::fuse_hmm_pass` AND matches RefInterpreter
+    let hmm_src = r"
+fn lse3(a: real, b: real, c: real) -> real {
+    log_add_exp(log_add_exp(a, b), c)
+}
+
+model hmm_lae[seq T = 8, seq K = 3](y: real[T]) {
+    mu0 ~ normal(-1.0, 1.0)
+    mu1 ~ normal(0.0, 1.0)
+    mu2 ~ normal(1.0, 1.0)
+    tr0 ~ normal(0.0, 1.0)
+    tr1 ~ normal(0.0, 1.0)
+    tr2 ~ normal(0.0, 1.0)
+    tr3 ~ normal(0.0, 1.0)
+    tr4 ~ normal(0.0, 1.0)
+    tr5 ~ normal(0.0, 1.0)
+
+    lse0 = lse3(0.0, tr0, tr1)
+    la00 = 0.0 - lse0
+    la01 = tr0 - lse0
+    la02 = tr1 - lse0
+
+    lse1 = lse3(tr2, 0.0, tr3)
+    la10 = tr2 - lse1
+    la11 = 0.0 - lse1
+    la12 = tr3 - lse1
+
+    lse2 = lse3(tr4, tr5, 0.0)
+    la20 = tr4 - lse2
+    la21 = tr5 - lse2
+    la22 = 0.0 - lse2
+
+    init_alpha = scan_all k in K init 0.0 with |_| {
+        select(
+            k == 0,
+            normal_lpdf(y[0], mu0, 1.0),
+            select(
+                k == 1,
+                normal_lpdf(y[0], mu1, 1.0),
+                normal_lpdf(y[0], mu2, 1.0)
+            )
+        )
+    }
+
+    final_alpha = scan t in T init init_alpha with |prev| {
+        select(
+            t == 0,
+            prev,
+            scan_all j in K init 0.0 with |_| {
+                select(
+                    j == 0,
+                    normal_lpdf(y[t], mu0, 1.0)
+                        + lse3(prev[0] + la00, prev[1] + la10, prev[2] + la20),
+                    select(
+                        j == 1,
+                        normal_lpdf(y[t], mu1, 1.0)
+                            + lse3(prev[0] + la01, prev[1] + la11, prev[2] + la21),
+                        normal_lpdf(y[t], mu2, 1.0)
+                            + lse3(prev[0] + la02, prev[1] + la12, prev[2] + la22)
+                    )
+                )
+            }
+        )
+    }
+    potential(mu0, mu1, mu2, tr0, tr1, tr2, tr3, tr4, tr5) += log_sum_exp(final_alpha)
+}
+";
+    let y_hmm = vec![-1.2, -0.8, 0.1, 0.4, 1.3, 0.9, -0.5, 0.2];
+    let hmm_bound = BoundData::new().with_reals("y", y_hmm.clone());
+    let hmm_data = DataEnv::new().with_reals("y", y_hmm);
+    let hmm_model = compile_source(hmm_src, &reg, Some("hmm_lae")).expect("compile hmm");
+    let hmm_plan = compile_plan(&hmm_model, CompileOptions::default()).expect("plan hmm");
+    let hmm_post = ReducedPosterior::bind(hmm_plan, &hmm_bound).expect("bind hmm");
+    assert!(
+        format!("{hmm_post:?}").contains("Hmm("),
+        "expected ProgramBuilder::fuse_hmm_pass to fuse log_add_exp HMM into ArrayMap::Hmm"
+    );
+    assert_parity_and_fd(
+        hmm_src,
+        "hmm_lae",
+        &hmm_bound,
+        &hmm_data,
+        &[
+            vec![-0.9, 0.1, 1.1, 0.2, -0.3, 0.4, -0.1, -0.2, 0.5],
+            vec![-1.3, -0.2, 0.8, -0.5, 0.6, -0.2, 0.3, 0.7, -0.4],
+        ],
+        1e-12,
+        1e-6,
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn ode_rk45_lotka_volterra_optional_tolerances_parity_and_validation() {
+    let reg = ModuleRegistry::new();
+    let lv_body = |call: &str| {
+        format!(
+            r"
+model lv_tol[N, seq S = 2, seq P = 4](
+    ts: real[N],
+    y_init: positive[S],
+    y: positive[N, S]
+) {{
+    theta: positive[P] ~ flat()
+    z_init: positive[S] ~ log_normal(log(10), 1)
+    sigma: positive[S] ~ log_normal(-1, 1)
+    potential(theta) += normal_lpdf(theta[0], 1, 0.5)
+        + normal_lpdf(theta[2], 1, 0.5)
+        + normal_lpdf(theta[1], 0.05, 0.05)
+        + normal_lpdf(theta[3], 0.05, 0.05)
+    z = {call}
+    plate k in S {{
+        observe y_init[k] ~ log_normal(log(z_init[k]), sigma[k])
+        plate n in N {{
+            observe y[n, k] ~ log_normal(log(z[n, k]), sigma[k])
+        }}
+    }}
+}}
+"
+        )
+    };
+
+    let bound = BoundData::new()
+        .with_dim("N", 3)
+        .with_reals("ts", vec![1.0, 2.0, 3.0])
+        .with_reals("y_init", vec![30.0, 4.0])
+        .with_reals("y", vec![47.2, 6.1, 70.2, 9.8, 77.4, 35.2]);
+    let data = DataEnv::new()
+        .with_dim("N", 3)
+        .with_reals("ts", vec![1.0, 2.0, 3.0])
+        .with_reals("y_init", vec![30.0, 4.0])
+        .with_reals("y", vec![47.2, 6.1, 70.2, 9.8, 77.4, 35.2]);
+    let q = vec![-0.5, -3.5, -0.2, -3.6, 3.4, 1.4, -1.2, -1.1];
+
+    // 1. 4-arg and 7-arg tight-tolerance forms match RefInterpreter to < 1e-12 in value,
+    //    match each other's analytic gradients to < 1e-12, and match central FD gradients!
+    let src4 = lv_body("ode_rk45_lotka_volterra(z_init, 0.0, ts, theta)");
+    let src7_tight =
+        lv_body("ode_rk45_lotka_volterra(z_init, 0.0, ts, theta, 1e-12, 1e-13, 200000)");
+    let src7_stan = lv_body("ode_rk45_lotka_volterra(z_init, 0.0, ts, theta, 1e-5, 1e-3, 500)");
+
+    let m4 = compile_source(&src4, &reg, Some("lv_tol")).expect("compile 4-arg");
+    let p4 = ReducedPosterior::bind(
+        compile_plan(&m4, CompileOptions::default()).expect("plan 4"),
+        &bound,
+    )
+    .expect("bind 4");
+
+    let m7t = compile_source(&src7_tight, &reg, Some("lv_tol")).expect("compile 7-arg tight");
+    let p7t = ReducedPosterior::bind(
+        compile_plan(&m7t, CompileOptions::default()).expect("plan 7t"),
+        &bound,
+    )
+    .expect("bind 7t");
+
+    let mut g4 = vec![0.0; q.len()];
+    let mut grad_tight = vec![0.0; q.len()];
+    let Outcome::Finite(lp4) = p4.evaluator().value_grad(&q, &mut g4) else {
+        panic!("4-arg finite");
+    };
+    let Outcome::Finite(lp_tight) = p7t.evaluator().value_grad(&q, &mut grad_tight) else {
+        panic!("7-arg tight finite");
+    };
+    let Outcome::Finite(ref4) = ref_unconstrained_lp(&m4, &p4, &data, &q) else {
+        panic!("4-arg ref finite");
+    };
+    let Outcome::Finite(ref_tight) = ref_unconstrained_lp(&m7t, &p7t, &data, &q) else {
+        panic!("7-arg tight ref finite");
+    };
+    // Compare against RefInterpreter: value parity < 1e-12 at tight tolerances (1e-12 / 1e-13)
+    // and 4-arg vs RefInterpreter value parity < 1e-9 (default 1e-10 / 1e-12).
+    assert!(
+        (lp_tight - ref_tight).abs() < 1e-12,
+        "7-arg tight lp={lp_tight:.15} ref={ref_tight:.15}"
+    );
+    assert!(
+        (lp4 - ref4).abs() < 1e-9,
+        "4-arg lp={lp4:.15} ref={ref4:.15}"
+    );
+    // Exact gradient parity: 4-arg vs 7-arg with identical (1e-10, 1e-12, 100000) match bit-for-bit!
+    let src7_default =
+        lv_body("ode_rk45_lotka_volterra(z_init, 0.0, ts, theta, 1e-10, 1e-12, 100000)");
+    let m7d = compile_source(&src7_default, &reg, Some("lv_tol")).expect("compile 7-arg def");
+    let p7d = ReducedPosterior::bind(
+        compile_plan(&m7d, CompileOptions::default()).expect("plan 7d"),
+        &bound,
+    )
+    .expect("bind 7d");
+    let mut grad_default = vec![0.0; q.len()];
+    let Outcome::Finite(lp_default) = p7d.evaluator().value_grad(&q, &mut grad_default) else {
+        panic!("7-arg def finite");
+    };
+    assert_eq!(lp4, lp_default);
+    assert_eq!(g4, grad_default);
+
+    // Independent RefInterpreter finite-difference gradient check against 7-arg tight analytic grad
+    let h = 1e-6;
+    let mut qp = q.clone();
+    for i in 0..q.len() {
+        qp[i] = q[i] + h;
+        let Outcome::Finite(plus) = ref_unconstrained_lp(&m7t, &p7t, &data, &qp) else {
+            panic!("ref plus");
+        };
+        qp[i] = q[i] - h;
+        let Outcome::Finite(minus) = ref_unconstrained_lp(&m7t, &p7t, &data, &qp) else {
+            panic!("ref minus");
+        };
+        qp[i] = q[i];
+        let fd = (plus - minus) / (2.0 * h);
+        assert!(
+            (grad_tight[i] - fd).abs() < 1e-6 * (1.0 + fd.abs()),
+            "coord {i}: analytic={:.12} ref_fd={fd:.12}",
+            grad_tight[i]
+        );
+    }
+
+    // 2. 7-arg Stan tolerances (1e-5, 1e-3, 500) compile and pass internal FD gradient parity
+    let m7s = compile_source(&src7_stan, &reg, Some("lv_tol")).expect("compile 7-arg stan");
+    let p7s = ReducedPosterior::bind(
+        compile_plan(&m7s, CompileOptions::default()).expect("plan 7s"),
+        &bound,
+    )
+    .expect("bind 7s");
+    let mut grad_stan = vec![0.0; q.len()];
+    let Outcome::Finite(lp_stan) = p7s.evaluator().value_grad(&q, &mut grad_stan) else {
+        panic!("7-arg stan finite");
+    };
+    let fd_stan = fd_grad(&p7s, &q, 1e-6);
+    for (i, (&ga, &gf)) in grad_stan.iter().zip(&fd_stan).enumerate() {
+        assert!(
+            (ga - gf).abs() < 1e-4 * (1.0 + gf.abs()),
+            "stan tol coord {i}: analytic={ga:.10} fd={gf:.10}"
+        );
+    }
+    assert!(
+        (lp_stan - lp4).abs() < 1e-2,
+        "stan tol vs tight: {lp_stan} vs {lp4}"
+    );
+
+    // 3. Invalid tolerances cleanly rejected at compile time (Pass 0 / syntax)
+    for bad_call in [
+        "ode_rk45_lotka_volterra(z_init, 0.0, ts, theta, 0.0, 1e-3, 500)",
+        "ode_rk45_lotka_volterra(z_init, 0.0, ts, theta, -1e-5, 1e-3, 500)",
+        "ode_rk45_lotka_volterra(z_init, 0.0, ts, theta, 1e-5, 0.0, 500)",
+        "ode_rk45_lotka_volterra(z_init, 0.0, ts, theta, 1e-5, -1e-3, 500)",
+        "ode_rk45_lotka_volterra(z_init, 0.0, ts, theta, 1e-5, 1e-3, 0)",
+        "ode_rk45_lotka_volterra(z_init, 0.0, ts, theta, 1e-5, 1e-3, -5)",
+        "ode_rk45_lotka_volterra(z_init, 0.0, ts, theta, 1e-5, 1e-3, 1.5)",
+        "ode_rk45_lotka_volterra(z_init, 0.0, ts, theta, theta[0], 1e-3, 500)",
+        "ode_rk45_lotka_volterra(z_init, 0.0, ts, theta, 1e-5, theta[1], 500)",
+        "ode_rk45_lotka_volterra(z_init, 0.0, ts, theta, 1e-5, 1e-3, theta[0])",
+        "ode_rk45_lotka_volterra(z_init, 0.0, ts, theta, ts, 1e-3, 500)",
+        "ode_rk45_lotka_volterra(z_init, 0.0, ts, theta, 1e-5)",
+        "ode_rk45_lotka_volterra(z_init, 0.0, ts, theta, 1e-5, 1e-3)",
+    ] {
+        let bad_src = lv_body(bad_call);
+        assert!(
+            compile_source(&bad_src, &reg, Some("lv_tol")).is_err(),
+            "expected compile_source rejection for `{bad_call}`"
+        );
+    }
+
+    // 4. Data-staged tolerances pass Pass 0, work when valid, and fail cleanly when invalid
+    let data_tol_src = r"
+model lv_data_tol[N, seq S = 2, seq P = 4](
+    ts: real[N],
+    y_init: positive[S],
+    y: positive[N, S],
+    rtol: real,
+    atol: real,
+    max_steps: int
+) {
+    theta: positive[P] ~ flat()
+    z_init: positive[S] ~ log_normal(log(10), 1)
+    sigma: positive[S] ~ log_normal(-1, 1)
+    z = ode_rk45_lotka_volterra(z_init, 0.0, ts, theta, rtol, atol, max_steps)
+    plate k in S {
+        observe y_init[k] ~ log_normal(log(z_init[k]), sigma[k])
+        plate n in N {
+            observe y[n, k] ~ log_normal(log(z[n, k]), sigma[k])
+        }
+    }
+}
+";
+    let m_dt = compile_source(data_tol_src, &reg, Some("lv_data_tol")).expect("compile data tol");
+    let plan_dt = compile_plan(&m_dt, CompileOptions::default()).expect("plan data tol");
+    let bad_bound = bound
+        .clone()
+        .with_reals("rtol", vec![-1e-5])
+        .with_reals("atol", vec![1e-3])
+        .with_ints("max_steps", vec![500]);
+    assert!(
+        ReducedPosterior::bind(plan_dt.clone(), &bad_bound).is_err(),
+        "expected bind error for negative data rtol"
+    );
+    let good_bound = bound
+        .with_reals("rtol", vec![1e-5])
+        .with_reals("atol", vec![1e-3])
+        .with_ints("max_steps", vec![500]);
+    let p_dt = ReducedPosterior::bind(plan_dt, &good_bound).expect("bind valid data tol");
+    let mut g_dt = vec![0.0; q.len()];
+    assert!(matches!(
+        p_dt.evaluator().value_grad(&q, &mut g_dt),
+        Outcome::Finite(_)
+    ));
+}

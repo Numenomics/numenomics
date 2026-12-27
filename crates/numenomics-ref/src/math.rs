@@ -5,6 +5,25 @@
 use numenomics_model::{DistFamily, FaultKind, Outcome, SourceSpan};
 use std::f64::consts::{LN_2, PI};
 
+/// Numerically stable `log(exp(a) + exp(b))`.
+#[must_use]
+pub fn log_add_exp(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() {
+        return f64::NAN;
+    }
+    if a == f64::INFINITY || b == f64::INFINITY {
+        return f64::INFINITY;
+    }
+    if a == f64::NEG_INFINITY {
+        return b;
+    }
+    if b == f64::NEG_INFINITY {
+        return a;
+    }
+    let m = a.max(b);
+    m + (-(a - b).abs()).exp().ln_1p()
+}
+
 /// Numerically stable `log(sum_i exp(xs[i]))`.
 #[must_use]
 pub fn log_sum_exp(xs: &[f64]) -> f64 {

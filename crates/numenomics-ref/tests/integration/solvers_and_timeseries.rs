@@ -743,3 +743,195 @@ model garch11[seq Time, seq State = 2](y: real[Time], sigma1: real) {
     }
     assert_close(actual, expected, 1e-12, "garch11 exact logp");
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn log_add_exp_math_and_ref_interpreter_edge_cases_and_broadcasting() {
+    use numenomics_ref::math::log_add_exp;
+    use std::f64::consts::LN_2;
+
+    // Exact edge cases in `numenomics_ref::math::log_add_exp`
+    assert!(log_add_exp(f64::NAN, 0.0).is_nan());
+    assert!(log_add_exp(0.0, f64::NAN).is_nan());
+    assert!(log_add_exp(f64::NAN, f64::INFINITY).is_nan());
+    assert!(log_add_exp(f64::NEG_INFINITY, f64::NAN).is_nan());
+    assert_eq!(
+        log_add_exp(f64::NEG_INFINITY, f64::NEG_INFINITY),
+        f64::NEG_INFINITY
+    );
+    assert_eq!(log_add_exp(f64::NEG_INFINITY, -5.0), -5.0);
+    assert_eq!(log_add_exp(3.25, f64::NEG_INFINITY), 3.25);
+    assert_eq!(log_add_exp(f64::INFINITY, f64::INFINITY), f64::INFINITY);
+    assert_eq!(log_add_exp(f64::INFINITY, f64::NEG_INFINITY), f64::INFINITY);
+    assert_eq!(log_add_exp(f64::NEG_INFINITY, f64::INFINITY), f64::INFINITY);
+    assert_eq!(log_add_exp(f64::INFINITY, -1000.0), f64::INFINITY);
+    assert_eq!(log_add_exp(-1000.0, f64::INFINITY), f64::INFINITY);
+    assert_close(
+        log_add_exp(1000.0, 1000.0),
+        1000.0 + LN_2,
+        1e-12,
+        "large pos",
+    );
+    assert_close(
+        log_add_exp(-1000.0, -1000.0),
+        -1000.0 + LN_2,
+        1e-12,
+        "large neg",
+    );
+    assert_close(log_add_exp(1000.0, -1000.0), 1000.0, 1e-12, "wide pos");
+    assert_close(log_add_exp(-1000.0, 1000.0), 1000.0, 1e-12, "wide commuted");
+
+    // RefInterpreter scalar + vector broadcasting and extreme values
+    let src = r"
+model lae_test[N](a: real[N], b: real[N]) {
+    x ~ normal(0, 1)
+    v1 = log_add_exp(a, b)
+    v2 = log_add_exp(a, x)
+    v3 = log_add_exp(x, b)
+    potential(x) += sum(v1) + sum(v2) + sum(v3)
+}
+";
+    let model = check_roundtrip_and_compile(src, "lae_test");
+    let a = vec![1000.0, -1000.0, 1.5];
+    let b = vec![1000.0, -1000.0, -2.5];
+    let x = 0.75;
+    let data = DataEnv {
+        dim_sizes: BTreeMap::from([("N".into(), 3)]),
+        reals: BTreeMap::from([("a".into(), a.clone()), ("b".into(), b.clone())]),
+        ints: BTreeMap::new(),
+    };
+    let params = ParamEnv {
+        reals: BTreeMap::from([("x".into(), vec![x])]),
+        discrete: BTreeMap::new(),
+    };
+    let got = expect_finite(
+        RefInterpreter::new(&model).eval_log_density(&data, &params),
+        "lae_test",
+    );
+    let mut expected = normal_logpdf(x, 0.0, 1.0);
+    for i in 0..3 {
+        expected += log_add_exp(a[i], b[i]) + log_add_exp(a[i], x) + log_add_exp(x, b[i]);
+    }
+    assert_close(got, expected, 1e-11, "lae_test exact");
+
+    // Edge-case fault classification in RefInterpreter:
+    // (-inf, -inf) -> Infinity fault (not NaN), (+inf, +inf) -> Infinity fault (not NaN),
+    // (-inf, finite) -> finite, (NaN, finite) -> NaN fault.
+    let edge_src = r"
+model lae_edge(a: real, b: real) {
+    x ~ normal(0, 1)
+    potential(x) += log_add_exp(a, b)
+}
+";
+    let edge_model = check_roundtrip_and_compile(edge_src, "lae_edge");
+    let edge_interp = RefInterpreter::new(&edge_model);
+    let p0 = ParamEnv {
+        reals: BTreeMap::from([("x".into(), vec![0.0])]),
+        discrete: BTreeMap::new(),
+    };
+    let eval_edge = |a: f64, b: f64| {
+        let d = DataEnv {
+            dim_sizes: BTreeMap::new(),
+            reals: BTreeMap::from([("a".into(), vec![a]), ("b".into(), vec![b])]),
+            ints: BTreeMap::new(),
+        };
+        edge_interp.eval_log_density(&d, &p0)
+    };
+    assert!(matches!(
+        eval_edge(f64::NAN, 1.0),
+        Outcome::Fault {
+            kind: FaultKind::NaN,
+            ..
+        }
+    ));
+    assert!(matches!(
+        eval_edge(f64::NEG_INFINITY, f64::NEG_INFINITY),
+        Outcome::Fault {
+            kind: FaultKind::Infinity,
+            ..
+        }
+    ));
+    assert!(matches!(
+        eval_edge(f64::INFINITY, f64::INFINITY),
+        Outcome::Fault {
+            kind: FaultKind::Infinity,
+            ..
+        }
+    ));
+    let fin_neg_inf = expect_finite(eval_edge(f64::NEG_INFINITY, 2.5), "(-inf, 2.5)");
+    assert_close(
+        fin_neg_inf,
+        normal_logpdf(0.0, 0.0, 1.0) + 2.5,
+        1e-12,
+        "(-inf, 2.5)",
+    );
+}
+
+#[test]
+fn ode_lotka_volterra_optional_tolerances_and_invalid_rejection() {
+    let ts: Vec<f64> = (1..=6).map(f64::from).collect();
+    let y0 = [30.0_f64, 4.0_f64];
+    let theta = [0.55, 0.028, 0.84, 0.026];
+
+    let base_args = vec![
+        Tensor::from_f64(vec![DimId(1)], vec![2], &y0),
+        Tensor::scalar(numenomics_ref::Scalar::Real(0.0)),
+        Tensor::from_f64(vec![DimId(0)], vec![ts.len()], &ts),
+        Tensor::from_f64(vec![DimId(2)], vec![4], &theta),
+    ];
+    let sol4 = eval_ode_kernel("ode_rk45_lotka_volterra", &base_args, SourceSpan::SYNTHETIC)
+        .expect("4-arg lv");
+
+    let mut args7 = base_args.clone();
+    args7.push(Tensor::scalar(numenomics_ref::Scalar::Real(1e-10)));
+    args7.push(Tensor::scalar(numenomics_ref::Scalar::Real(1e-12)));
+    args7.push(Tensor::scalar(numenomics_ref::Scalar::Int(100_000)));
+    let sol7 = eval_ode_kernel("ode_rk45_lotka_volterra", &args7, SourceSpan::SYNTHETIC)
+        .expect("7-arg lv matching defaults");
+
+    let v4 = sol4.to_f64_vec(SourceSpan::SYNTHETIC).expect("v4");
+    let v7 = sol7.to_f64_vec(SourceSpan::SYNTHETIC).expect("v7");
+    assert_eq!(
+        v4, v7,
+        "7-arg explicit defaults must match 4-arg bit-for-bit"
+    );
+
+    // Step-limit enforcement
+    let mut low_steps = base_args.clone();
+    low_steps.push(Tensor::scalar(numenomics_ref::Scalar::Real(1e-10)));
+    low_steps.push(Tensor::scalar(numenomics_ref::Scalar::Real(1e-12)));
+    low_steps.push(Tensor::scalar(numenomics_ref::Scalar::Int(1)));
+    assert!(matches!(
+        eval_ode_kernel("ode_rk45_lotka_volterra", &low_steps, SourceSpan::SYNTHETIC),
+        Err(Outcome::Fault {
+            kind: FaultKind::BudgetExceeded,
+            ..
+        })
+    ));
+
+    // Invalid tolerance / max_steps rejections at runtime
+    for (rtol, atol, max_steps) in [
+        (0.0, 1e-3, 500.0),
+        (-1e-5, 1e-3, 500.0),
+        (1e-5, 0.0, 500.0),
+        (1e-5, -1e-3, 500.0),
+        (1e-5, 1e-3, 0.0),
+        (1e-5, 1e-3, -10.0),
+        (1e-5, 1e-3, 2.5),
+    ] {
+        let mut bad = base_args.clone();
+        bad.push(Tensor::scalar(numenomics_ref::Scalar::Real(rtol)));
+        bad.push(Tensor::scalar(numenomics_ref::Scalar::Real(atol)));
+        bad.push(Tensor::scalar(numenomics_ref::Scalar::Real(max_steps)));
+        assert!(
+            matches!(
+                eval_ode_kernel("ode_rk45_lotka_volterra", &bad, SourceSpan::SYNTHETIC),
+                Err(Outcome::Fault {
+                    kind: FaultKind::DomainError,
+                    ..
+                })
+            ),
+            "expected DomainError for ({rtol}, {atol}, {max_steps})"
+        );
+    }
+}

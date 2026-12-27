@@ -388,9 +388,8 @@ impl Expr {
                     "log_mix" => fixed(&args[0]) || x.is_probability(),
                     // Defined for every finite argument.
                     "exp" | "expm1" | "abs" | "square" | "tanh" | "sin" | "cos" | "atan"
-                    | "sigmoid" | "log1p_exp" | "Phi" | "phi_approx" | "cloglog_inv" | "select" => {
-                        true
-                    }
+                    | "sigmoid" | "log1p_exp" | "log_add_exp" | "Phi" | "phi_approx"
+                    | "cloglog_inv" | "select" => true,
                     _ => false,
                 }
             }
@@ -438,6 +437,7 @@ fn map_range(op: &str, args: &[Expr]) -> Range {
         "log1p" => x.image(f64::ln_1p),
         "log" => x.image(f64::ln),
         "log1p_exp" => Range::POSITIVE,
+        "log_add_exp" => Range::open(x.max(args[1].range()).lo, f64::INFINITY),
         "sigmoid" | "Phi" | "phi_approx" | "cloglog_inv" => Range::UNIT,
         "tanh" => Range::open(-1.0, 1.0),
         "sin" | "cos" => Range::closed(-1.0, 1.0),

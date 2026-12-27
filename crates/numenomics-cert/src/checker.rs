@@ -2708,6 +2708,7 @@ const fn is_liftable_map_op(op: MapOp) -> bool {
             | MapOp::Mul
             | MapOp::Div
             | MapOp::Pow
+            | MapOp::LogAddExp
             | MapOp::LogDiffExp
     )
 }

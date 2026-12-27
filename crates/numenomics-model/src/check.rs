@@ -8,8 +8,8 @@
 //! - Rejects cyclic `Support` bound dependencies and stage violations (`Static < Data < Param < Draw`).
 
 use crate::expr::{
-    Atom, DensityKernel, ExprKind, LinOp, Literal, MapOp, ScanOutput, VEC_LIKE_KERNEL,
-    is_ode_kernel, parse_user_ode_kernel,
+    Atom, DensityKernel, ExprKind, LinOp, Literal, MapOp, ODE_RK45_LOTKA_VOLTERRA, ScanOutput,
+    VEC_LIKE_KERNEL, is_ode_kernel, parse_user_ode_kernel,
 };
 use crate::factor::{DistFamily, DistModifier, Factor, FactorKind, FactorRole, PotentialRole};
 use crate::model::{Model, VarKind};
@@ -1534,7 +1534,7 @@ impl<'a> Checker<'a> {
             .fold(Stage::Static, |acc, t| acc.join(t.stage));
 
         if is_ode_kernel(kernel) {
-            return self.infer_ode_call(kernel, &arg_tys, stage, span);
+            return self.infer_ode_call(kernel, args, &arg_tys, stage, span);
         }
         if let Some((stiff, ode_id)) = parse_user_ode_kernel(kernel) {
             return self.infer_user_ode_call(
@@ -1938,21 +1938,31 @@ impl<'a> Checker<'a> {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn infer_ode_call(
         &mut self,
         kernel: &str,
+        args: &[ExprId],
         arg_tys: &[Ty],
         stage: Stage,
         span: SourceSpan,
     ) -> Ty {
-        if arg_tys.len() != 4 {
+        let accepts_tol = kernel == ODE_RK45_LOTKA_VOLTERRA;
+        if arg_tys.len() != 4 && !(accepts_tol && arg_tys.len() == 7) {
             self.err(
                 CheckErrorKind::TypeMismatch,
                 span,
-                format!(
-                    "ODE kernel `{kernel}` expects 4 arguments (y0, t0, ts, theta), got {}",
-                    arg_tys.len()
-                ),
+                if accepts_tol {
+                    format!(
+                        "ODE kernel `{kernel}` expects 4 or 7 arguments (y0, t0, ts, theta[, rtol, atol, max_steps]), got {}",
+                        arg_tys.len()
+                    )
+                } else {
+                    format!(
+                        "ODE kernel `{kernel}` expects 4 arguments (y0, t0, ts, theta), got {}",
+                        arg_tys.len()
+                    )
+                },
             );
             return Ty::scalar_real(stage);
         }
@@ -2008,6 +2018,54 @@ impl<'a> Checker<'a> {
                 ),
             );
         }
+        if arg_tys.len() == 7 {
+            for (idx, label) in [(4, "rtol"), (5, "atol"), (6, "max_steps")] {
+                if !arg_tys[idx].dims.is_empty() {
+                    self.err(
+                        CheckErrorKind::DimMismatch,
+                        span,
+                        format!(
+                            "ODE kernel `{kernel}` expects scalar {label}, got dims {:?}",
+                            arg_tys[idx].dims
+                        ),
+                    );
+                }
+                if arg_tys[idx].stage > Stage::Data {
+                    self.err(
+                        CheckErrorKind::StageViolation,
+                        span,
+                        format!(
+                            "ODE kernel `{kernel}` `{label}` must be Stage::Static or Stage::Data, got {:?}",
+                            arg_tys[idx].stage
+                        ),
+                    );
+                }
+                if let Some(val) = self.eval_static_scalar_f64(args[idx], 0) {
+                    if idx < 6 {
+                        if !val.is_finite() || val <= 0.0 {
+                            self.err(
+                                CheckErrorKind::TypeMismatch,
+                                span,
+                                format!(
+                                    "ODE kernel `{kernel}` `{label}` must be finite and strictly positive, got {val}"
+                                ),
+                            );
+                        }
+                    } else {
+                        let max_safe = f64::from(u32::MAX);
+                        if !val.is_finite() || val < 1.0 || val.fract() != 0.0 || val > max_safe {
+                            self.err(
+                                CheckErrorKind::TypeMismatch,
+                                span,
+                                format!(
+                                    "ODE kernel `{kernel}` `max_steps` must be a positive integer >= 1, got {val}"
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+        }
         let out_dims = if arg_tys[2].dims.len() == 1 && arg_tys[0].dims.len() == 1 {
             vec![arg_tys[2].dims[0], arg_tys[0].dims[0]]
         } else {
@@ -2018,6 +2076,34 @@ impl<'a> Checker<'a> {
             dims: out_dims,
             support: Support::Real,
             stage,
+        }
+    }
+
+    fn eval_static_scalar_f64(&self, id: ExprId, depth: usize) -> Option<f64> {
+        if depth > 16 {
+            return None;
+        }
+        match &self.model.exprs.get(id)?.kind {
+            ExprKind::Atom { atom, dims } if dims.is_empty() => match *atom {
+                Atom::Const(Literal::Real(v)) => Some(v),
+                #[allow(clippy::cast_precision_loss)]
+                Atom::Const(Literal::Int(i)) => Some(i as f64),
+                Atom::Ref(vid) => {
+                    let var = self.model.var(vid)?;
+                    if var.kind == VarKind::Deterministic && var.ty.stage == Stage::Static {
+                        var.init
+                            .and_then(|e| self.eval_static_scalar_f64(e, depth + 1))
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            },
+            ExprKind::Map {
+                op: MapOp::Neg,
+                args,
+            } if args.len() == 1 => self.eval_static_scalar_f64(args[0], depth + 1).map(|v| -v),
+            _ => None,
         }
     }
 
