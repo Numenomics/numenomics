@@ -755,6 +755,89 @@ pub const ODE_RK45_USER_PREFIX: &str = "ode_rk45.user:";
 /// Kernel name prefix for user-defined stiff TR-BDF2 symbolic ODE RHS definitions.
 pub const ODE_BDF_USER_PREFIX: &str = "ode_bdf.user:";
 
+/// Built-in log-density kernel callable via [`ExprKind::Call`].
+///
+/// Single canonical source of truth shared across `.num` lowering (`numenomics-syntax`),
+/// Pass 0 static checking (`numenomics-model::check`), reference evaluation (`numenomics-ref`),
+/// and compiled density lowering (`numenomics-passes`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DensityKernel {
+    /// `normal_lpdf(x, mu, sigma)` — scalar or matching-dim Normal log-density sum.
+    NormalLpdf,
+    /// `mv_normal_lpdf(x, mu, Sigma)` — multivariate Normal log-density with covariance `Sigma`.
+    MvNormalLpdf,
+    /// `mv_normal_chol_lpdf(x, mu, L)` — multivariate Normal log-density with Cholesky factor `L`.
+    MvNormalCholLpdf,
+    /// `mv_student_t_lpdf(x, nu, mu, Sigma)` — multivariate Student-t log-density.
+    MvStudentTLpdf,
+    /// `mv_normal_mix_lpdf(x, log_w, mu, Sigma)` — K-component multivariate Normal mixture log-density.
+    MvNormalMixLpdf,
+    /// `mv_student_t_mix_lpdf(x, log_w, nu, mu, Sigma)` — K-component multivariate Student-t mixture log-density.
+    MvStudentTMixLpdf,
+}
+
+impl DensityKernel {
+    /// All registered built-in density kernels in canonical order.
+    pub const ALL: &'static [Self] = &[
+        Self::NormalLpdf,
+        Self::MvNormalLpdf,
+        Self::MvNormalCholLpdf,
+        Self::MvStudentTLpdf,
+        Self::MvNormalMixLpdf,
+        Self::MvStudentTMixLpdf,
+    ];
+
+    /// Canonical kernel identifier string.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NormalLpdf => "normal_lpdf",
+            Self::MvNormalLpdf => "mv_normal_lpdf",
+            Self::MvNormalCholLpdf => "mv_normal_chol_lpdf",
+            Self::MvStudentTLpdf => "mv_student_t_lpdf",
+            Self::MvNormalMixLpdf => "mv_normal_mix_lpdf",
+            Self::MvStudentTMixLpdf => "mv_student_t_mix_lpdf",
+        }
+    }
+
+    /// Resolves a kernel name to a registered [`DensityKernel`].
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "normal_lpdf" => Some(Self::NormalLpdf),
+            "mv_normal_lpdf" => Some(Self::MvNormalLpdf),
+            "mv_normal_chol_lpdf" => Some(Self::MvNormalCholLpdf),
+            "mv_student_t_lpdf" => Some(Self::MvStudentTLpdf),
+            "mv_normal_mix_lpdf" => Some(Self::MvNormalMixLpdf),
+            "mv_student_t_mix_lpdf" => Some(Self::MvStudentTMixLpdf),
+            _ => None,
+        }
+    }
+
+    /// Exact expected argument count.
+    #[must_use]
+    pub const fn arity(self) -> usize {
+        match self {
+            Self::NormalLpdf | Self::MvNormalLpdf | Self::MvNormalCholLpdf => 3,
+            Self::MvStudentTLpdf | Self::MvNormalMixLpdf => 4,
+            Self::MvStudentTMixLpdf => 5,
+        }
+    }
+
+    /// Human-readable argument signature for diagnostics.
+    #[must_use]
+    pub const fn signature(self) -> &'static str {
+        match self {
+            Self::NormalLpdf => "(x, mu, sigma)",
+            Self::MvNormalLpdf => "(x, mu, Sigma)",
+            Self::MvNormalCholLpdf => "(x, mu, L)",
+            Self::MvStudentTLpdf => "(x, nu, mu, Sigma)",
+            Self::MvNormalMixLpdf => "(x, log_w, mu, Sigma)",
+            Self::MvStudentTMixLpdf => "(x, log_w, nu, mu, Sigma)",
+        }
+    }
+}
+
 /// Returns `true` if `name` is one of the registered ODE solver kernels callable via [`ExprKind::Call`].
 #[must_use]
 pub fn is_ode_kernel(name: &str) -> bool {

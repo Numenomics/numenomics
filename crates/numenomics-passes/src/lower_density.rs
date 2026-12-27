@@ -16,13 +16,16 @@ use numenomics_ir::density_builder::{
 };
 use numenomics_ir::graph::{Expr, FactorKind as IrFactorKind, UnOp};
 use numenomics_model::{
-    Atom, BijectorKind, Bounds, Density, DimId, DistFamily, DistModifier, Dtype, ExprId, ExprKind,
-    Factor, FactorId, FactorKind, GpKernel, LinOp, Literal, MapOp, Model, ODE_RK45_LOTKA_VOLTERRA,
-    ODE_RK45_ONE_COMP_MM, ODE_RK45_SIR, ReduceOp, ScanOutput, Support, VEC_LIKE_KERNEL, VarDecl,
-    VarId, VarKind,
+    Atom, BijectorKind, Bounds, Density, DensityKernel, DimId, DistFamily, DistModifier, Dtype,
+    ExprId, ExprKind, Factor, FactorId, FactorKind, GpKernel, LinOp, Literal, MapOp, Model,
+    ODE_RK45_LOTKA_VOLTERRA, ODE_RK45_ONE_COMP_MM, ODE_RK45_SIR, ReduceOp, ScanOutput, Support,
+    VEC_LIKE_KERNEL, VarDecl, VarId, VarKind,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::{LN_2, PI};
+
+/// Tolerance for symmetry of covariance matrices and zero upper triangle of Cholesky factors.
+const MATRIX_STRUCTURE_TOL: f64 = 1e-8;
 
 /// Minimum multiply-add work before emitting a fused BLAS/SIMD `ConstMatMul` or `MatMul`.
 const MIN_MATMUL_WORK: usize = 64;
@@ -2131,23 +2134,15 @@ impl<'a> LowerCtx<'a> {
                 .map_or(DimId(u32::MAX), |d| d.id);
             return Ok(SymTensor::from_vec(vec![dim], vec![n], vals));
         }
-        if kernel == "normal_lpdf" {
-            return self.lower_normal_lpdf_call(args);
-        }
-        if kernel == "mv_normal_lpdf" {
-            return self.lower_mv_normal_lpdf_call(args, false);
-        }
-        if kernel == "mv_normal_chol_lpdf" {
-            return self.lower_mv_normal_lpdf_call(args, true);
-        }
-        if kernel == "mv_student_t_lpdf" {
-            return self.lower_mv_student_t_lpdf_call(args);
-        }
-        if kernel == "mv_normal_mix_lpdf" {
-            return self.lower_mv_normal_mix_lpdf_call(args);
-        }
-        if kernel == "mv_student_t_mix_lpdf" {
-            return self.lower_mv_student_t_mix_lpdf_call(args);
+        if let Some(density) = DensityKernel::from_name(kernel) {
+            return match density {
+                DensityKernel::NormalLpdf => self.lower_normal_lpdf_call(args),
+                DensityKernel::MvNormalLpdf => self.lower_mv_normal_lpdf_call(args, false),
+                DensityKernel::MvNormalCholLpdf => self.lower_mv_normal_lpdf_call(args, true),
+                DensityKernel::MvStudentTLpdf => self.lower_mv_student_t_lpdf_call(args),
+                DensityKernel::MvNormalMixLpdf => self.lower_mv_normal_mix_lpdf_call(args),
+                DensityKernel::MvStudentTMixLpdf => self.lower_mv_student_t_mix_lpdf_call(args),
+            };
         }
         if kernel == ODE_RK45_LOTKA_VOLTERRA {
             return self.lower_ode_rk45_lotka_volterra(args);
@@ -2172,6 +2167,9 @@ impl<'a> LowerCtx<'a> {
         let x_t = self.lower_expr(args[0])?;
         let mu_t = self.lower_expr(args[1])?;
         let sd_t = self.lower_expr(args[2])?;
+        if x_t.data.is_empty() || mu_t.data.is_empty() || sd_t.data.is_empty() {
+            return Err("normal_lpdf arguments must be non-empty".to_owned());
+        }
         let n = x_t.data.len().max(mu_t.data.len()).max(sd_t.data.len());
         for (label, len) in [
             ("x", x_t.data.len()),
@@ -2202,45 +2200,163 @@ impl<'a> LowerCtx<'a> {
                 &sd_t.data[i]
             };
             let z = (x.clone() - mu.clone()) / sd.clone();
-            terms.push(Expr::c(-HALF_LN_2PI) - sd.clone().ln() - Expr::c(0.5) * z.square());
+            let raw = Expr::c(-HALF_LN_2PI) - sd.clone().ln() - Expr::c(0.5) * z.square();
+            let pos = self.cond_or(
+                BranchCmp::Gt,
+                sd.clone(),
+                Expr::c(0.0),
+                raw,
+                Expr::c(f64::NEG_INFINITY),
+            )?;
+            let guarded = self.cond_or(
+                BranchCmp::Lt,
+                sd.clone(),
+                Expr::c(f64::INFINITY),
+                pos,
+                Expr::c(f64::NEG_INFINITY),
+            )?;
+            terms.push(guarded);
         }
         Ok(SymTensor::scalar(self.builder.bind(&sum_exprs(terms))?))
     }
 
+    fn guard_symmetric_covariance(
+        &mut self,
+        dim: usize,
+        mat: &[Expr],
+        mut lp: Expr,
+    ) -> Result<Expr, String> {
+        for row in 0..dim {
+            for col in (row + 1)..dim {
+                let upper = mat[row * dim + col].clone();
+                let lower_ij = mat[col * dim + row].clone();
+                lp = self.cond_or(
+                    BranchCmp::Lt,
+                    upper.clone().abs(),
+                    Expr::c(f64::INFINITY),
+                    lp,
+                    Expr::c(f64::NEG_INFINITY),
+                )?;
+                lp = self.cond_or(
+                    BranchCmp::Lt,
+                    lower_ij.clone().abs(),
+                    Expr::c(f64::INFINITY),
+                    lp,
+                    Expr::c(f64::NEG_INFINITY),
+                )?;
+                let diff = (upper.clone() - lower_ij.clone()).abs();
+                let upper_abs = upper.abs();
+                let lower_abs = lower_ij.abs();
+                let max_abs = self.cond_or(
+                    BranchCmp::Gt,
+                    upper_abs.clone(),
+                    lower_abs.clone(),
+                    upper_abs,
+                    lower_abs,
+                )?;
+                let tol = Expr::c(MATRIX_STRUCTURE_TOL) + Expr::c(MATRIX_STRUCTURE_TOL) * max_abs;
+                lp = self.cond_or(BranchCmp::Le, diff, tol, lp, Expr::c(f64::NEG_INFINITY))?;
+            }
+        }
+        Ok(lp)
+    }
+
+    fn guard_lower_triangular_chol(
+        &mut self,
+        dim: usize,
+        mat: &[Expr],
+        mut lp: Expr,
+    ) -> Result<Expr, String> {
+        for row in 0..dim {
+            let diag = mat[row * dim + row].clone();
+            lp = self.cond_or(
+                BranchCmp::Gt,
+                diag.clone(),
+                Expr::c(0.0),
+                lp,
+                Expr::c(f64::NEG_INFINITY),
+            )?;
+            lp = self.cond_or(
+                BranchCmp::Lt,
+                diag.clone(),
+                Expr::c(f64::INFINITY),
+                lp,
+                Expr::c(f64::NEG_INFINITY),
+            )?;
+            for col in (row + 1)..dim {
+                let upper = mat[row * dim + col].clone();
+                let diag_col = mat[col * dim + col].clone();
+                lp = self.cond_or(
+                    BranchCmp::Lt,
+                    upper.clone().abs(),
+                    Expr::c(f64::INFINITY),
+                    lp,
+                    Expr::c(f64::NEG_INFINITY),
+                )?;
+                let da = diag.clone().abs();
+                let db = diag_col.abs();
+                let diag_scale = self.cond_or(BranchCmp::Gt, da.clone(), db.clone(), da, db)?;
+                let tol =
+                    Expr::c(MATRIX_STRUCTURE_TOL) + Expr::c(MATRIX_STRUCTURE_TOL) * diag_scale;
+                lp = self.cond_or(
+                    BranchCmp::Le,
+                    upper.abs(),
+                    tol,
+                    lp,
+                    Expr::c(f64::NEG_INFINITY),
+                )?;
+            }
+        }
+        Ok(lp)
+    }
+
     fn cholesky_lower_packed_or_const(
         &mut self,
-        n: usize,
+        dim: usize,
         mat: &[Expr],
-    ) -> Result<Vec<Expr>, String> {
-        let mut lower = Vec::with_capacity(n * (n + 1) / 2);
+    ) -> Result<Option<(Vec<Expr>, bool)>, String> {
+        let mut lower = Vec::with_capacity(dim * (dim + 1) / 2);
         let mut all_const = true;
-        let mut const_mat = Vec::with_capacity(n * n);
-        for i in 0..n {
-            for j in 0..n {
-                if let Some(c) = mat[i * n + j].as_const() {
-                    const_mat.push(c);
+        let mut const_mat = Vec::with_capacity(dim * dim);
+        for row in 0..dim {
+            for col in 0..dim {
+                if let Some(val) = mat[row * dim + col].as_const() {
+                    const_mat.push(val);
                 } else {
                     all_const = false;
                 }
-                if j <= i {
-                    lower.push(mat[i * n + j].clone());
+                if col <= row {
+                    lower.push(mat[row * dim + col].clone());
                 }
             }
         }
         if all_const {
-            let mut chol = const_mat;
-            if numenomics_core::simd::cholesky_in_place(&mut chol, n).is_err() {
-                return Err("constant covariance matrix in kernel call is not SPD".to_owned());
+            if const_mat.iter().any(|v| !v.is_finite()) {
+                return Ok(None);
             }
-            let mut packed = Vec::with_capacity(n * (n + 1) / 2);
-            for i in 0..n {
-                for j in 0..=i {
-                    packed.push(Expr::c(chol[i * n + j]));
+            for row in 0..dim {
+                for col in (row + 1)..dim {
+                    let upper = const_mat[row * dim + col];
+                    let lower_ij = const_mat[col * dim + row];
+                    let scale = 1.0 + upper.abs().max(lower_ij.abs());
+                    if (upper - lower_ij).abs() > MATRIX_STRUCTURE_TOL * scale {
+                        return Ok(None);
+                    }
                 }
             }
-            Ok(packed)
+            let mut chol = const_mat;
+            if numenomics_core::simd::cholesky_in_place(&mut chol, dim).is_err() {
+                return Ok(None);
+            }
+            let mut packed = Vec::with_capacity(dim * (dim + 1) / 2);
+            for row in 0..dim {
+                for col in 0..=row {
+                    packed.push(Expr::c(chol[row * dim + col]));
+                }
+            }
+            Ok(Some((packed, true)))
         } else {
-            self.builder.cholesky_op(n, &lower)
+            Ok(Some((self.builder.cholesky_op(dim, &lower)?, false)))
         }
     }
 
@@ -2259,26 +2375,64 @@ impl<'a> LowerCtx<'a> {
         let x_t = self.lower_expr(args[0])?;
         let mu_t = self.lower_expr(args[1])?;
         let mat_t = self.lower_expr(args[2])?;
-        let n = x_t.data.len();
-        if mu_t.data.len() != n || mat_t.data.len() != n * n {
+        let dim = x_t.data.len();
+        if dim == 0 || mu_t.data.len() != dim || mat_t.data.len() != dim * dim {
             return Err(format!(
-                "mv_normal lpdf shape mismatch: x={n}, mu={}, mat={}",
+                "mv_normal lpdf shape mismatch: x={dim}, mu={}, mat={}",
                 mu_t.data.len(),
                 mat_t.data.len()
             ));
         }
-        let l_packed = if is_chol {
-            let mut packed = Vec::with_capacity(n * (n + 1) / 2);
-            for i in 0..n {
-                for j in 0..=i {
-                    packed.push(mat_t.data[i * n + j].clone());
+        let (l_packed, all_const) = if is_chol {
+            let mut all_c = true;
+            let mut const_mat = Vec::with_capacity(dim * dim);
+            let mut packed = Vec::with_capacity(dim * (dim + 1) / 2);
+            for row in 0..dim {
+                for col in 0..dim {
+                    if let Some(val) = mat_t.data[row * dim + col].as_const() {
+                        const_mat.push(val);
+                    } else {
+                        all_c = false;
+                    }
+                    if col <= row {
+                        packed.push(mat_t.data[row * dim + col].clone());
+                    }
                 }
             }
-            packed
+            if all_c {
+                if const_mat.iter().any(|v| !v.is_finite()) {
+                    return Ok(SymTensor::scalar(Expr::c(f64::NEG_INFINITY)));
+                }
+                for row in 0..dim {
+                    let diag_r = const_mat[row * dim + row];
+                    if diag_r <= 0.0 {
+                        return Ok(SymTensor::scalar(Expr::c(f64::NEG_INFINITY)));
+                    }
+                    for col in (row + 1)..dim {
+                        let upper = const_mat[row * dim + col];
+                        let diag_c = const_mat[col * dim + col];
+                        let diag_scale = diag_r.abs().max(diag_c.abs());
+                        if upper.abs() > MATRIX_STRUCTURE_TOL * (1.0 + diag_scale) {
+                            return Ok(SymTensor::scalar(Expr::c(f64::NEG_INFINITY)));
+                        }
+                    }
+                }
+            }
+            (packed, all_c)
         } else {
-            self.cholesky_lower_packed_or_const(n, &mat_t.data)?
+            let Some(res) = self.cholesky_lower_packed_or_const(dim, &mat_t.data)? else {
+                return Ok(SymTensor::scalar(Expr::c(f64::NEG_INFINITY)));
+            };
+            res
         };
-        let lp = self.mv_normal_chol_expr(n, &x_t.data, &mu_t.data, &l_packed)?;
+        let mut lp = self.mv_normal_chol_expr(dim, &x_t.data, &mu_t.data, &l_packed)?;
+        if !all_const {
+            lp = if is_chol {
+                self.guard_lower_triangular_chol(dim, &mat_t.data, lp)?
+            } else {
+                self.guard_symmetric_covariance(dim, &mat_t.data, lp)?
+            };
+        }
         Ok(SymTensor::scalar(self.builder.bind(&lp)?))
     }
 
@@ -2293,39 +2447,62 @@ impl<'a> LowerCtx<'a> {
         let nu = self.lower_expr(args[1])?.as_scalar()?.clone();
         let mu_t = self.lower_expr(args[2])?;
         let cov_t = self.lower_expr(args[3])?;
-        let n = x_t.data.len();
-        if mu_t.data.len() != n || cov_t.data.len() != n * n {
+        let dim = x_t.data.len();
+        if dim == 0 || mu_t.data.len() != dim || cov_t.data.len() != dim * dim {
             return Err(format!(
-                "mv_student_t_lpdf shape mismatch: x={n}, mu={}, Sigma={}",
+                "mv_student_t_lpdf shape mismatch: x={dim}, mu={}, Sigma={}",
                 mu_t.data.len(),
                 cov_t.data.len()
             ));
         }
-        let l_packed = self.cholesky_lower_packed_or_const(n, &cov_t.data)?;
-        let r: Vec<Expr> = x_t
+        if nu.as_const().is_some_and(|v| !v.is_finite() || v <= 0.0) {
+            return Ok(SymTensor::scalar(Expr::c(f64::NEG_INFINITY)));
+        }
+        let Some((l_packed, all_const)) = self.cholesky_lower_packed_or_const(dim, &cov_t.data)?
+        else {
+            return Ok(SymTensor::scalar(Expr::c(f64::NEG_INFINITY)));
+        };
+        let diff: Vec<Expr> = x_t
             .data
             .iter()
             .zip(&mu_t.data)
             .map(|(xi, mi)| xi.clone() - mi.clone())
             .collect();
-        let z = self.builder.solve_lower(n, &l_packed, &r)?;
+        let whitened = self.builder.solve_lower(dim, &l_packed, &diff)?;
         let quad = self
             .builder
-            .bind(&sum_exprs(z.into_iter().map(Expr::square).collect()))?;
+            .bind(&sum_exprs(whitened.into_iter().map(Expr::square).collect()))?;
         let log_det = sum_exprs(
-            (0..n)
+            (0..dim)
                 .map(|i| l_packed[packed_lower_idx(i, i)].clone().ln())
                 .collect(),
         );
         #[allow(clippy::cast_precision_loss)]
-        let d_f = n as f64;
+        let d_f = dim as f64;
         let half_nu = Expr::c(0.5) * nu.clone();
         let half_nu_p_d = Expr::c(0.5) * (nu.clone() + Expr::c(d_f));
-        let lp = half_nu_p_d.clone().apply(UnOp::Lgamma)
+        let mut lp = half_nu_p_d.clone().apply(UnOp::Lgamma)
             - half_nu.apply(UnOp::Lgamma)
             - Expr::c(0.5 * d_f) * (nu.clone() * Expr::c(PI)).ln()
             - log_det
-            - half_nu_p_d * (quad / nu).apply(UnOp::Ln1p);
+            - half_nu_p_d * (quad / nu.clone()).apply(UnOp::Ln1p);
+        lp = self.cond_or(
+            BranchCmp::Gt,
+            nu.clone(),
+            Expr::c(0.0),
+            lp,
+            Expr::c(f64::NEG_INFINITY),
+        )?;
+        lp = self.cond_or(
+            BranchCmp::Lt,
+            nu,
+            Expr::c(f64::INFINITY),
+            lp,
+            Expr::c(f64::NEG_INFINITY),
+        )?;
+        if !all_const {
+            lp = self.guard_symmetric_covariance(dim, &cov_t.data, lp)?;
+        }
         Ok(SymTensor::scalar(self.builder.bind(&lp)?))
     }
 
@@ -2340,24 +2517,39 @@ impl<'a> LowerCtx<'a> {
         let lw_t = self.lower_expr(args[1])?;
         let mu_t = self.lower_expr(args[2])?;
         let cov_t = self.lower_expr(args[3])?;
-        let d = x_t.data.len();
-        let k = lw_t.data.len();
-        if mu_t.data.len() != k * d || cov_t.data.len() != d * d {
+        let dim = x_t.data.len();
+        let n_comp = lw_t.data.len();
+        if dim == 0
+            || n_comp == 0
+            || mu_t.data.len() != n_comp * dim
+            || cov_t.data.len() != dim * dim
+        {
             return Err(format!(
-                "mv_normal_mix_lpdf shape mismatch: x={d}, log_w={k}, mu={}, Sigma={}",
+                "mv_normal_mix_lpdf shape mismatch: x={dim}, log_w={n_comp}, mu={}, Sigma={}",
                 mu_t.data.len(),
                 cov_t.data.len()
             ));
         }
-        let l_packed = self.cholesky_lower_packed_or_const(d, &cov_t.data)?;
-        let mut lps = Vec::with_capacity(k);
-        for c in 0..k {
-            let comp =
-                self.mv_normal_chol_expr(d, &x_t.data, &mu_t.data[c * d..(c + 1) * d], &l_packed)?;
-            lps.push(self.builder.bind(&(lw_t.data[c].clone() + comp))?);
+        let Some((l_packed, all_const)) = self.cholesky_lower_packed_or_const(dim, &cov_t.data)?
+        else {
+            return Ok(SymTensor::scalar(Expr::c(f64::NEG_INFINITY)));
+        };
+        let mut lps = Vec::with_capacity(n_comp);
+        for comp in 0..n_comp {
+            let comp_lp = self.mv_normal_chol_expr(
+                dim,
+                &x_t.data,
+                &mu_t.data[comp * dim..(comp + 1) * dim],
+                &l_packed,
+            )?;
+            lps.push(self.builder.bind(&(lw_t.data[comp].clone() + comp_lp))?);
         }
-        let lse = self.builder.log_sum_exp_rows(1, k, false, &lps)?;
-        Ok(SymTensor::scalar(lse.into_iter().next().unwrap()))
+        let lse = self.builder.log_sum_exp_rows(1, n_comp, false, &lps)?;
+        let mut lp = lse.into_iter().next().unwrap();
+        if !all_const {
+            lp = self.guard_symmetric_covariance(dim, &cov_t.data, lp)?;
+        }
+        Ok(SymTensor::scalar(lp))
     }
 
     fn lower_mv_student_t_mix_lpdf_call(&mut self, args: &[ExprId]) -> Result<SymTensor, String> {
@@ -2372,23 +2564,33 @@ impl<'a> LowerCtx<'a> {
         let nu = self.lower_expr(args[2])?.as_scalar()?.clone();
         let mu_t = self.lower_expr(args[3])?;
         let cov_t = self.lower_expr(args[4])?;
-        let d = x_t.data.len();
-        let k = lw_t.data.len();
-        if mu_t.data.len() != k * d || cov_t.data.len() != d * d {
+        let dim = x_t.data.len();
+        let n_comp = lw_t.data.len();
+        if dim == 0
+            || n_comp == 0
+            || mu_t.data.len() != n_comp * dim
+            || cov_t.data.len() != dim * dim
+        {
             return Err(format!(
-                "mv_student_t_mix_lpdf shape mismatch: x={d}, log_w={k}, mu={}, Sigma={}",
+                "mv_student_t_mix_lpdf shape mismatch: x={dim}, log_w={n_comp}, mu={}, Sigma={}",
                 mu_t.data.len(),
                 cov_t.data.len()
             ));
         }
-        let l_packed = self.cholesky_lower_packed_or_const(d, &cov_t.data)?;
+        if nu.as_const().is_some_and(|v| !v.is_finite() || v <= 0.0) {
+            return Ok(SymTensor::scalar(Expr::c(f64::NEG_INFINITY)));
+        }
+        let Some((l_packed, all_const)) = self.cholesky_lower_packed_or_const(dim, &cov_t.data)?
+        else {
+            return Ok(SymTensor::scalar(Expr::c(f64::NEG_INFINITY)));
+        };
         let log_det = self.builder.bind(&sum_exprs(
-            (0..d)
+            (0..dim)
                 .map(|i| l_packed[packed_lower_idx(i, i)].clone().ln())
                 .collect(),
         ))?;
         #[allow(clippy::cast_precision_loss)]
-        let d_f = d as f64;
+        let d_f = dim as f64;
         let half_nu = Expr::c(0.5) * nu.clone();
         let half_nu_p_d = self
             .builder
@@ -2399,25 +2601,43 @@ impl<'a> LowerCtx<'a> {
                 - Expr::c(0.5 * d_f) * (nu.clone() * Expr::c(PI)).ln()
                 - log_det),
         )?;
-        let mut lps = Vec::with_capacity(k);
-        for c in 0..k {
-            let mu_c = &mu_t.data[c * d..(c + 1) * d];
-            let r: Vec<Expr> = x_t
+        let mut lps = Vec::with_capacity(n_comp);
+        for comp in 0..n_comp {
+            let mu_c = &mu_t.data[comp * dim..(comp + 1) * dim];
+            let diff: Vec<Expr> = x_t
                 .data
                 .iter()
                 .zip(mu_c)
                 .map(|(xi, mi)| xi.clone() - mi.clone())
                 .collect();
-            let z = self.builder.solve_lower(d, &l_packed, &r)?;
+            let whitened = self.builder.solve_lower(dim, &l_packed, &diff)?;
             let quad = self
                 .builder
-                .bind(&sum_exprs(z.into_iter().map(Expr::square).collect()))?;
-            let comp =
+                .bind(&sum_exprs(whitened.into_iter().map(Expr::square).collect()))?;
+            let comp_lp =
                 const_part.clone() - half_nu_p_d.clone() * (quad / nu.clone()).apply(UnOp::Ln1p);
-            lps.push(self.builder.bind(&(lw_t.data[c].clone() + comp))?);
+            lps.push(self.builder.bind(&(lw_t.data[comp].clone() + comp_lp))?);
         }
-        let lse = self.builder.log_sum_exp_rows(1, k, false, &lps)?;
-        Ok(SymTensor::scalar(lse.into_iter().next().unwrap()))
+        let lse = self.builder.log_sum_exp_rows(1, n_comp, false, &lps)?;
+        let mut lp = lse.into_iter().next().unwrap();
+        lp = self.cond_or(
+            BranchCmp::Gt,
+            nu.clone(),
+            Expr::c(0.0),
+            lp,
+            Expr::c(f64::NEG_INFINITY),
+        )?;
+        lp = self.cond_or(
+            BranchCmp::Lt,
+            nu,
+            Expr::c(f64::INFINITY),
+            lp,
+            Expr::c(f64::NEG_INFINITY),
+        )?;
+        if !all_const {
+            lp = self.guard_symmetric_covariance(dim, &cov_t.data, lp)?;
+        }
+        Ok(SymTensor::scalar(lp))
     }
 
     fn lower_ode_rk45_lotka_volterra(&mut self, args: &[ExprId]) -> Result<SymTensor, String> {
@@ -2531,6 +2751,13 @@ impl<'a> LowerCtx<'a> {
                     }
                     let t = self.lower_expr(*expr)?;
                     let lp = sum_exprs(t.data);
+                    if lp
+                        .as_const()
+                        .is_some_and(|v| v.is_infinite() && v.is_sign_negative())
+                    {
+                        self.always_outside_support = true;
+                        continue;
+                    }
                     self.builder.add_log_density(&lp)?;
                 }
                 FactorKind::LogQuad { .. } => {

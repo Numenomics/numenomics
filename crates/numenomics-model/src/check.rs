@@ -8,8 +8,8 @@
 //! - Rejects cyclic `Support` bound dependencies and stage violations (`Static < Data < Param < Draw`).
 
 use crate::expr::{
-    Atom, ExprKind, LinOp, Literal, MapOp, ScanOutput, VEC_LIKE_KERNEL, is_ode_kernel,
-    parse_user_ode_kernel,
+    Atom, DensityKernel, ExprKind, LinOp, Literal, MapOp, ScanOutput, VEC_LIKE_KERNEL,
+    is_ode_kernel, parse_user_ode_kernel,
 };
 use crate::factor::{DistFamily, DistModifier, Factor, FactorKind, FactorRole, PotentialRole};
 use crate::model::{Model, VarKind};
@@ -1492,6 +1492,9 @@ impl<'a> Checker<'a> {
         if kernel == VEC_LIKE_KERNEL {
             return self.infer_vec_like_call(&arg_tys, stage, span);
         }
+        if let Some(density) = DensityKernel::from_name(kernel) {
+            return self.infer_density_kernel_call(density, &arg_tys, stage, span);
+        }
         if let Some(family) = kernel.strip_suffix("_rng").and_then(DistFamily::from_name) {
             if arg_tys.len() != family.arity() {
                 self.err(
@@ -1511,6 +1514,243 @@ impl<'a> Checker<'a> {
             span,
             format!("unknown function or kernel `{kernel}`"),
         );
+        Ty::scalar_real(stage)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn infer_density_kernel_call(
+        &mut self,
+        density: DensityKernel,
+        arg_tys: &[Ty],
+        stage: Stage,
+        span: SourceSpan,
+    ) -> Ty {
+        let name = density.as_str();
+        if arg_tys.len() != density.arity() {
+            self.err(
+                CheckErrorKind::InvalidDist,
+                span,
+                format!(
+                    "`{name}` expects {} argument(s) {}, got {}",
+                    density.arity(),
+                    density.signature(),
+                    arg_tys.len()
+                ),
+            );
+            return Ty::scalar_real(stage);
+        }
+        for (i, t) in arg_tys.iter().enumerate() {
+            if !matches!(t.dtype, Dtype::Real | Dtype::Int | Dtype::Index(_)) {
+                self.err(
+                    CheckErrorKind::TypeMismatch,
+                    span,
+                    format!("`{name}` argument {i} must be numeric, got {:?}", t.dtype),
+                );
+            }
+        }
+        match density {
+            DensityKernel::NormalLpdf => {
+                let mut common_dims: Option<&[DimId]> = None;
+                for t in arg_tys {
+                    if !t.dims.is_empty() {
+                        if let Some(prev) = common_dims {
+                            if prev != t.dims.as_slice() {
+                                self.err(
+                                    CheckErrorKind::DimMismatch,
+                                    span,
+                                    format!(
+                                        "`{name}` argument dims {:?} do not match {:?}",
+                                        t.dims, prev
+                                    ),
+                                );
+                            }
+                        } else {
+                            common_dims = Some(&t.dims);
+                        }
+                    }
+                }
+            }
+            DensityKernel::MvNormalLpdf | DensityKernel::MvNormalCholLpdf => {
+                if arg_tys[0].dims.len() == 1 {
+                    let d = arg_tys[0].dims[0];
+                    if arg_tys[1].dims != [d] {
+                        self.err(
+                            CheckErrorKind::DimMismatch,
+                            span,
+                            format!(
+                                "`{name}` expects `mu` with dims [{d:?}], got {:?}",
+                                arg_tys[1].dims
+                            ),
+                        );
+                    }
+                    if arg_tys[2].dims != [d, d] {
+                        self.err(
+                            CheckErrorKind::DimMismatch,
+                            span,
+                            format!(
+                                "`{name}` expects 2D matrix with dims [{d:?}, {d:?}], got {:?}",
+                                arg_tys[2].dims
+                            ),
+                        );
+                    }
+                } else {
+                    self.err(
+                        CheckErrorKind::DimMismatch,
+                        span,
+                        format!(
+                            "`{name}` expects 1D vector `x`, got dims {:?}",
+                            arg_tys[0].dims
+                        ),
+                    );
+                }
+            }
+            DensityKernel::MvStudentTLpdf => {
+                if !arg_tys[1].dims.is_empty() {
+                    self.err(
+                        CheckErrorKind::DimMismatch,
+                        span,
+                        format!(
+                            "`{name}` expects scalar `nu`, got dims {:?}",
+                            arg_tys[1].dims
+                        ),
+                    );
+                }
+                if arg_tys[0].dims.len() == 1 {
+                    let d = arg_tys[0].dims[0];
+                    if arg_tys[2].dims != [d] {
+                        self.err(
+                            CheckErrorKind::DimMismatch,
+                            span,
+                            format!(
+                                "`{name}` expects `mu` with dims [{d:?}], got {:?}",
+                                arg_tys[2].dims
+                            ),
+                        );
+                    }
+                    if arg_tys[3].dims != [d, d] {
+                        self.err(
+                            CheckErrorKind::DimMismatch,
+                            span,
+                            format!(
+                                "`{name}` expects `Sigma` with dims [{d:?}, {d:?}], got {:?}",
+                                arg_tys[3].dims
+                            ),
+                        );
+                    }
+                } else {
+                    self.err(
+                        CheckErrorKind::DimMismatch,
+                        span,
+                        format!(
+                            "`{name}` expects 1D vector `x`, got dims {:?}",
+                            arg_tys[0].dims
+                        ),
+                    );
+                }
+            }
+            DensityKernel::MvNormalMixLpdf => {
+                if arg_tys[0].dims.len() != 1 {
+                    self.err(
+                        CheckErrorKind::DimMismatch,
+                        span,
+                        format!(
+                            "`{name}` expects 1D vector `x`, got dims {:?}",
+                            arg_tys[0].dims
+                        ),
+                    );
+                }
+                if arg_tys[1].dims.len() != 1 {
+                    self.err(
+                        CheckErrorKind::DimMismatch,
+                        span,
+                        format!(
+                            "`{name}` expects 1D vector `log_w`, got dims {:?}",
+                            arg_tys[1].dims
+                        ),
+                    );
+                }
+                if arg_tys[0].dims.len() == 1 && arg_tys[1].dims.len() == 1 {
+                    let d = arg_tys[0].dims[0];
+                    let k = arg_tys[1].dims[0];
+                    if arg_tys[2].dims != [k, d] {
+                        self.err(
+                            CheckErrorKind::DimMismatch,
+                            span,
+                            format!(
+                                "`{name}` expects `mu` with dims [{k:?}, {d:?}], got {:?}",
+                                arg_tys[2].dims
+                            ),
+                        );
+                    }
+                    if arg_tys[3].dims != [d, d] {
+                        self.err(
+                            CheckErrorKind::DimMismatch,
+                            span,
+                            format!(
+                                "`{name}` expects `Sigma` with dims [{d:?}, {d:?}], got {:?}",
+                                arg_tys[3].dims
+                            ),
+                        );
+                    }
+                }
+            }
+            DensityKernel::MvStudentTMixLpdf => {
+                if !arg_tys[2].dims.is_empty() {
+                    self.err(
+                        CheckErrorKind::DimMismatch,
+                        span,
+                        format!(
+                            "`{name}` expects scalar `nu`, got dims {:?}",
+                            arg_tys[2].dims
+                        ),
+                    );
+                }
+                if arg_tys[0].dims.len() != 1 {
+                    self.err(
+                        CheckErrorKind::DimMismatch,
+                        span,
+                        format!(
+                            "`{name}` expects 1D vector `x`, got dims {:?}",
+                            arg_tys[0].dims
+                        ),
+                    );
+                }
+                if arg_tys[1].dims.len() != 1 {
+                    self.err(
+                        CheckErrorKind::DimMismatch,
+                        span,
+                        format!(
+                            "`{name}` expects 1D vector `log_w`, got dims {:?}",
+                            arg_tys[1].dims
+                        ),
+                    );
+                }
+                if arg_tys[0].dims.len() == 1 && arg_tys[1].dims.len() == 1 {
+                    let d = arg_tys[0].dims[0];
+                    let k = arg_tys[1].dims[0];
+                    if arg_tys[3].dims != [k, d] {
+                        self.err(
+                            CheckErrorKind::DimMismatch,
+                            span,
+                            format!(
+                                "`{name}` expects `mu` with dims [{k:?}, {d:?}], got {:?}",
+                                arg_tys[3].dims
+                            ),
+                        );
+                    }
+                    if arg_tys[4].dims != [d, d] {
+                        self.err(
+                            CheckErrorKind::DimMismatch,
+                            span,
+                            format!(
+                                "`{name}` expects `Sigma` with dims [{d:?}, {d:?}], got {:?}",
+                                arg_tys[4].dims
+                            ),
+                        );
+                    }
+                }
+            }
+        }
         Ty::scalar_real(stage)
     }
 
