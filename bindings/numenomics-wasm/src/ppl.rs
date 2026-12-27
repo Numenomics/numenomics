@@ -27,12 +27,12 @@ use numenomics_core::plan::{ExecutionDevice, InferencePlan};
 use numenomics_core::result::ResultPayload;
 use numenomics_diag::rhat::rank_split_rhat_and_bulk_ess;
 use numenomics_model::{
-    DecisionStatus, DimId, Draw, Dtype, Evaluator, Evidence, Model, Outcome, Posterior, Size,
-    VarDecl, VarKind,
+    BijectorKind, DecisionStatus, DimId, Draw, Dtype, Evaluator, Evidence, Model, Outcome,
+    Posterior, Size, VarDecl, VarKind,
 };
 use numenomics_passes::{
-    BoundData, CompileOptions, CompiledPlan, ReducedPosterior, ReducedScratch, compile_plan,
-    reconstruction_seed,
+    BoundData, CompileOptions, CompiledPlan, CoordinateSpace, ReducedPosterior, ReducedScratch,
+    compile_plan, reconstruction_seed,
 };
 use numenomics_stan_import::import_stan;
 use numenomics_syntax::{CompileError, ModuleRegistry, compile_source, format_source};
@@ -543,13 +543,9 @@ pub fn explain_num_json(
 
     let proven = verify_all_certificates(&plan)?;
     let certificates_verified = proven.len();
-    let explain_text = plan.explain(&bound.dim_sizes);
     let orig_dim = count_state_coords(&plan.pre_density.state_vars, &plan.model, &bound.dim_sizes);
-    let reduced_dim = count_state_coords(
-        &plan.post_constrained.state_vars,
-        &plan.model,
-        &bound.dim_sizes,
-    );
+    let reduced_dim = count_sampling_coords(&plan, &bound.dim_sizes);
+    let explain_text = with_dim_header(&plan.explain(&bound.dim_sizes), orig_dim, reduced_dim);
     let model_hash = plan.model_hash.to_hex();
     let mermaid = render_mermaid_graph(&plan, orig_dim, reduced_dim);
     let receipt = build_verification_receipt(&compiled_model.name, &model_hash, proven, &plan);
@@ -634,13 +630,9 @@ pub fn sample_num_json(
     let hmm_marginals = plan.hmm_marginals.len();
     let mv_eliminations = plan.mv_eliminations.len();
     let orig_dim = count_state_coords(&plan.pre_density.state_vars, &plan.model, &bound.dim_sizes);
-    let reduced_dim = count_state_coords(
-        &plan.post_constrained.state_vars,
-        &plan.model,
-        &bound.dim_sizes,
-    );
     let model_hash = plan.model_hash.to_hex();
     let posterior = ReducedPosterior::bind(plan, &bound)?;
+    let reduced_dim = posterior.layout().total_dim;
 
     let raw = sampler.run(
         &posterior,
@@ -1417,6 +1409,53 @@ fn count_state_coords(
     total
 }
 
+/// Counts the unconstrained coordinates the sampler operates on after bijectors
+/// drop redundant entries from simplexes, zero-sum vectors, and triangular matrix factors.
+///
+/// Mirrors `numenomics_lower::count_reduced_coords` without depending on `numenomics-lower`,
+/// which would enable the `parallel` (Rayon) and `faer` features that this crate disables.
+fn count_sampling_coords(plan: &CompiledPlan, dim_sizes: &BTreeMap<String, usize>) -> usize {
+    let transformed = plan.coordinates == CoordinateSpace::Unconstrained;
+    let size = |dim: &DimId| resolve_dim_len(&plan.model, *dim, dim_sizes);
+    plan.post_constrained
+        .state_vars
+        .iter()
+        .map(|v| {
+            let len = count_state_coords(std::slice::from_ref(v), &plan.model, dim_sizes);
+            let bijector = plan.bijectors.iter().find(|b| transformed && b.var == v.id);
+            // Constrained and unconstrained sizes of one transformed block.
+            let (from, to) = match bijector.map(|b| &b.bijector) {
+                Some(BijectorKind::Simplex { dim } | BijectorKind::ZeroSum { dim }) => {
+                    let k = size(dim);
+                    (k, k.saturating_sub(1))
+                }
+                Some(BijectorKind::CholCorr { dim }) => {
+                    let k = size(dim);
+                    (k * k, k * k.saturating_sub(1) / 2)
+                }
+                Some(BijectorKind::SpdChol { dim }) => {
+                    let k = size(dim);
+                    (k * k, k * (k + 1) / 2)
+                }
+                _ => (1, 1),
+            };
+            len.checked_div(from).map_or(0, |blocks| blocks * to)
+        })
+        .sum()
+}
+
+/// Replaces the dimension counts on the first line of an `explain` report.
+fn with_dim_header(explain: &str, orig_dim: usize, reduced_dim: usize) -> String {
+    match explain.split_once('\n') {
+        Some((first, rest)) if first.contains("sampling dimensions") && orig_dim > 0 => {
+            #[allow(clippy::cast_precision_loss)]
+            let pct = 100.0 * orig_dim.saturating_sub(reduced_dim) as f64 / orig_dim as f64;
+            format!("  {orig_dim} → {reduced_dim} sampling dimensions  ({pct:.2}% reduced)\n{rest}")
+        }
+        _ => explain.to_owned(),
+    }
+}
+
 fn resolve_dim_len(model: &Model, dim_id: DimId, dim_sizes: &BTreeMap<String, usize>) -> usize {
     let Some(d) = model.dim(dim_id) else {
         return 1;
@@ -1615,7 +1654,7 @@ model hmm[seq Time, State](y: real[Time]) {
         let explain_v: Value = serde_json::from_str(&explain_raw).expect("valid HMM explain JSON");
         assert_eq!(explain_v["model_name"], "hmm");
         assert_eq!(explain_v["orig_dim"], 20);
-        assert_eq!(explain_v["reduced_dim"], 10);
+        assert_eq!(explain_v["reduced_dim"], 7);
         assert_eq!(explain_v["hmm_marginals"], 1);
         assert!(
             explain_v["certificates_verified"]
@@ -1645,7 +1684,7 @@ model hmm[seq Time, State](y: real[Time]) {
         let v: Value = serde_json::from_str(&sample_raw).expect("valid HMM sample JSON");
         assert_eq!(v["model_name"], "hmm");
         assert_eq!(v["orig_dim"], 20);
-        assert_eq!(v["reduced_dim"], 10);
+        assert_eq!(v["reduced_dim"], 7);
         assert_eq!(v["hmm_marginals"], 1);
         assert!(
             v["certificates_verified"].as_u64().is_some_and(|n| n >= 1),
@@ -1893,9 +1932,9 @@ model fp_wasm[Obs](w: real[Obs], z: real[Obs]) {
             let (orig, reduced) = match id.as_str() {
                 "schools" | "schools_stan" => (11, 3),
                 "schools_logit" => (10, 10),
-                "hmm" => (20, 10),
+                "hmm" => (20, 7),
                 "custom_dist" => (3, 3),
-                "radon" => (21, 9),
+                "radon" => (21, 6),
                 other => panic!("no expected dimensions for `{other}`"),
             };
             assert_eq!(explain["orig_dim"], orig, "{id}");
@@ -2014,6 +2053,37 @@ model fp_wasm[Obs](w: real[Obs], z: real[Obs]) {
         assert_eq!(Sampler::parse(Some("Cascade")), Ok(Sampler::Cascade));
         let err = Sampler::parse(Some("gibbs")).unwrap_err();
         assert!(err.contains("nuts, cascade, mams"), "{err}");
+    }
+
+    /// Verifies that `explain` and `sample` report unconstrained dimension counts for both
+    /// a 4-element simplex and a 3x3 correlation Cholesky factor.
+    #[test]
+    fn explain_and_sample_report_the_dimension_the_sampler_uses() {
+        let source = "model dims[K, C, N](y: real[N]) {
+    p: simplex[K] ~ dirichlet(ones(K))
+    l: chol_corr[C] ~ lkj_corr_chol(2)
+    m ~ normal(0, 1)
+    plate i in N {
+        observe y[i] ~ normal(m, 1)
+    }
+}
+";
+        let data = r#"{"dims": {"K": 4, "C": 3, "N": 2}, "y": [0.1, 0.4]}"#;
+        let explain = json(&explain_num_json(source, data, None, 6).expect("explain"));
+        let sample =
+            json(&sample_num_json(source, data, None, 1, 20, 20, 1, None).expect("sample"));
+        // Unconstrained: (4 - 1) + 3 * 2 / 2 + 1 = 7; constrained: 4 + 9 + 1 = 14.
+        for res in [&explain, &sample] {
+            assert_eq!(
+                (&res["orig_dim"], &res["reduced_dim"]),
+                (&14.into(), &7.into())
+            );
+        }
+        let text = explain["explain_text"].as_str().expect("text");
+        assert!(
+            text.starts_with("  14 → 7 sampling dimensions  (50.00% reduced)"),
+            "{text}"
+        );
     }
 
     #[test]
