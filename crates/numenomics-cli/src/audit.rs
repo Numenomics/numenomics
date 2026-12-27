@@ -145,6 +145,7 @@ pub(crate) fn with_charts(plan: &CompiledPlan) -> CompiledPlan {
             .into_unconstrained(bijectors.clone()),
         bijectors,
         optimize: 6,
+        coordinates: numenomics_passes::CoordinateSpace::Unconstrained,
         ..plan.clone()
     }
 }
@@ -173,7 +174,7 @@ struct ThetaProbe {
 
 impl ThetaProbe {
     fn build(plan: &CompiledPlan, bound: &BoundData, probe_idx: usize) -> Result<Self, String> {
-        let charted = plan.optimize >= 6;
+        let charted = plan.coordinates == numenomics_passes::CoordinateSpace::Unconstrained;
         let mut values = Vec::with_capacity(plan.post_constrained.state_vars.len());
         let mut log_jacobian = 0.0;
         for (var_idx, var) in plan.post_constrained.state_vars.iter().enumerate() {

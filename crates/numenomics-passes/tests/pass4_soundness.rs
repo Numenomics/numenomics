@@ -430,7 +430,7 @@ fn unhandled_factors_and_modifiers_are_refused() {
         assert!(err.contains(needle), "`{err}` lacks `{needle}`");
     };
     let clean = plan(&model);
-    ReducedPosterior::bind(clean.clone(), &data).expect("clean plan binds");
+    let clean_post = ReducedPosterior::bind(clean.clone(), &data).expect("clean plan binds");
 
     let extra = |kind| Factor {
         id: FactorId(1_000),
@@ -440,16 +440,8 @@ fn unhandled_factors_and_modifiers_are_refused() {
         span: SourceSpan::SYNTHETIC,
     };
     let expr = ExprId(0);
-    let mut with_potential = clean.clone();
-    with_potential
-        .post_constrained
-        .factors
-        .push(extra(FactorKind::Potential {
-            expr,
-            scope: Vec::new(),
-        }));
-    refused(with_potential, "Potential");
-    let mut with_table = clean;
+    // Unhandled factor kinds (`Table`, `LogQuad`) must still be refused loudly.
+    let mut with_table = clean.clone();
     with_table
         .post_constrained
         .factors
@@ -459,12 +451,52 @@ fn unhandled_factors_and_modifiers_are_refused() {
         }));
     refused(with_table, "Table");
 
+    // Surviving `Potential` factors are now lowered through `CompiledDensity` (not skipped!).
+    // Adding `Potential(mu)` (`ExprId(0)` is `mu`) must shift log-density by exact `+mu`.
+    let mut with_potential = clean;
+    with_potential
+        .post_constrained
+        .factors
+        .push(extra(FactorKind::Potential {
+            expr,
+            scope: Vec::new(),
+        }));
+    let pot_post = ReducedPosterior::bind(with_potential, &data).expect("potential binds");
+    let q = [1.25_f64, 0.2, -0.3];
+    assert_close(
+        value(&pot_post, &q) - value(&clean_post, &q),
+        1.25,
+        1e-12,
+        "potential factor is evaluated rather than skipped",
+    );
+    check_gradient(&pot_post, &q, "potential");
+
+    // Surviving distribution modifiers (`weight`, `trunc`, `cens`) are lowered and must match
+    // `RefInterpreter` exactly (and enforce truncation support bounds).
     for modifier in ["weight(0.5)", "trunc(-1, 1)", "cens(0, _)"] {
         let modified = HOMOSCEDASTIC.replace(
             "mu ~ normal(0, 5)",
             &format!("mu ~ normal(0, 5) | {modifier}"),
         );
-        refused(plan(&compile(&modified)), "modifier");
+        let mod_model = compile(&modified);
+        let mod_post = ReducedPosterior::bind(plan(&mod_model), &data).expect(modifier);
+        let (mu, tau, sigma) = (0.35_f64, 0.9_f64, 1.1_f64);
+        let q_mod = [mu, tau.ln(), sigma.ln()];
+        let params = ParamEnv::new()
+            .with_real("mu", mu)
+            .with_real("tau", tau)
+            .with_real("sigma", sigma);
+        let expected = reference_marginal(&mod_model, &data, &mod_post, &q_mod, params, 0.4);
+        let actual = value(&mod_post, &q_mod) - tau.ln() - sigma.ln();
+        assert_close(actual, expected, 1e-11, modifier);
+        check_gradient(&mod_post, &q_mod, modifier);
+        if modifier == "trunc(-1, 1)" {
+            let mut g = [0.0; 3];
+            assert_eq!(
+                mod_post.evaluator().value_grad(&[2.0, 0.0, 0.0], &mut g),
+                numenomics_model::Outcome::OutsideSupport
+            );
+        }
     }
 }
 

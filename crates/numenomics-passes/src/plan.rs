@@ -45,6 +45,15 @@ impl Default for CompileOptions {
     }
 }
 
+/// Coordinate representation exposed by a [`CompiledPlan`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoordinateSpace {
+    /// Original constrained parameter coordinates (e.g., `optimize = 0` baseline).
+    Constrained,
+    /// Unconstrained `R^d` coordinates induced by Pass 6 support bijectors.
+    Unconstrained,
+}
+
 /// Output of running Passes `0..=optimize` on an immutable Level 1 [`Model`].
 #[derive(Debug, Clone)]
 pub struct CompiledPlan {
@@ -72,6 +81,8 @@ pub struct CompiledPlan {
     pub decisions: Vec<Decision>,
     /// Optimization level used.
     pub optimize: u8,
+    /// Coordinate representation exposed when binding a posterior evaluator.
+    pub coordinates: CoordinateSpace,
 }
 
 impl CompiledPlan {
@@ -164,9 +175,35 @@ impl CompileOptions {
 /// # Errors
 /// Returns [`PassError::Check`] on static model errors, or [`PassError::Cert`] if any emitted
 /// certificate fails trusted replay or, under `opts.certified`, if a rewrite is not `Proved`.
-#[allow(clippy::too_many_lines)]
 pub fn compile_plan(model: &Model, opts: CompileOptions) -> Result<CompiledPlan, PassError> {
+    compile_with_passes(model, opts, opts.optimize >= 6)
+}
+
+/// Compiles `model` in pure black-box mode: Pass 0 static validation plus Pass 6
+/// support bijectors (`Constrained -> Unconstrained`) with zero Passes 2–5
+/// structural elimination, sufficient-statistic compression, or non-centering.
+///
+/// # Errors
+/// Returns [`PassError::Check`] on static model errors.
+pub fn compile_black_box(model: &Model) -> Result<CompiledPlan, PassError> {
+    compile_with_passes(
+        model,
+        CompileOptions {
+            optimize: 0,
+            certified: true,
+        },
+        true,
+    )
+}
+
+#[allow(clippy::too_many_lines)]
+fn compile_with_passes(
+    model: &Model,
+    opts: CompileOptions,
+    apply_bijectors: bool,
+) -> Result<CompiledPlan, PassError> {
     check_model(model).map_err(PassError::Check)?;
+    let optimize = opts.optimize;
 
     let model_hash = model.content_hash();
     let pre_density = model.to_constrained_density();
@@ -178,7 +215,7 @@ pub fn compile_plan(model: &Model, opts: CompileOptions) -> Result<CompiledPlan,
     let mut non_centerings = Vec::new();
 
     // Pass 3: Exact discrete marginalization (HMM forward algorithm + FFBS reconstruction)
-    if opts.optimize >= 3 {
+    if optimize >= 3 {
         while let Some(hmm) = eliminate_hmm_marginal(&current)? {
             opts.admit(&hmm.rewrite, &hmm.certificate)?;
             decisions.push(hmm.rewrite.explain.clone());
@@ -188,7 +225,7 @@ pub fn compile_plan(model: &Model, opts: CompileOptions) -> Result<CompiledPlan,
     }
 
     // Pass 2 + Pass 4: sufficient statistics + BlockDiag LogQuad Gaussian elimination (1D & mv)
-    if opts.optimize >= 4 {
+    if optimize >= 4 {
         while let Some(elim) = eliminate_block_diag_logquad(&current)? {
             opts.admit(&elim.rewrite, &elim.certificate)?;
             if let ObsIndexSpec::IndexedMap { .. } = elim.obs_index {
@@ -230,7 +267,7 @@ pub fn compile_plan(model: &Model, opts: CompileOptions) -> Result<CompiledPlan,
 
     // Pass 5: Non-centering chart — skipped for already-eliminated blocks,
     // fired automatically on surviving hierarchical Gaussian funnels (RFC §4.3).
-    if opts.optimize >= 5 {
+    if optimize >= 5 {
         for elim in &eliminations {
             decisions.push(Decision {
                 pass: 5,
@@ -262,12 +299,17 @@ pub fn compile_plan(model: &Model, opts: CompileOptions) -> Result<CompiledPlan,
     }
 
     // Pass 6: Support bijectors (`Constrained -> Unconstrained`), applied exactly once
-    let bijectors = if opts.optimize >= 6 {
+    let bijectors = if apply_bijectors {
         apply_pass6_bijectors(&current, &mut decisions)
     } else {
         Vec::new()
     };
 
+    let coordinates = if apply_bijectors {
+        CoordinateSpace::Unconstrained
+    } else {
+        CoordinateSpace::Constrained
+    };
     let unconstrained = current.clone().into_unconstrained(bijectors.clone());
 
     Ok(CompiledPlan {
@@ -282,7 +324,8 @@ pub fn compile_plan(model: &Model, opts: CompileOptions) -> Result<CompiledPlan,
         non_centerings,
         bijectors,
         decisions,
-        optimize: opts.optimize,
+        optimize,
+        coordinates,
     })
 }
 
@@ -307,12 +350,23 @@ pub(crate) fn resolve_dim_len(
     dim_id: DimId,
     dim_sizes: &BTreeMap<String, usize>,
 ) -> usize {
-    let Some(d) = model.dim(dim_id) else {
-        return 1;
-    };
+    resolve_dim_len_checked(model, dim_id, dim_sizes).unwrap_or(1)
+}
+
+pub(crate) fn resolve_dim_len_checked(
+    model: &Model,
+    dim_id: DimId,
+    dim_sizes: &BTreeMap<String, usize>,
+) -> Result<usize, String> {
+    let d = model
+        .dim(dim_id)
+        .ok_or_else(|| format!("unknown dimension {dim_id:?}"))?;
     match &d.size {
-        Size::Static(n) => *n,
-        Size::Dynamic(name) => dim_sizes.get(name).copied().unwrap_or(1),
+        Size::Static(n) => Ok(*n),
+        Size::Dynamic(name) => dim_sizes
+            .get(name)
+            .copied()
+            .ok_or_else(|| format!("missing concrete size for dynamic dimension `{name}`")),
     }
 }
 

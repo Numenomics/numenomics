@@ -1,0 +1,2139 @@
+//! Self-hosted native `.num` -> `ReducedPosterior` -> Cascade [`Target`] session.
+//!
+//! Eliminates runtime `stanc3` / C++ / `BridgeStan` compilation during evaluation and
+//! provides one unified execution path for both `num_bench` and `numenomics-worker`
+//! across all three Cascade regimes:
+//!
+//! 1. [`CascadeRegime::FullNative`]: native `.num` compiled through the full certified
+//!    pass stack (`optimize = 6, certified = true`: Passes 2–6).
+//! 2. [`CascadeRegime::Ported`]: zero-`stanc` `.stan` import via `numenomics-stan-import`
+//!    compiled through the full certified pass stack (`optimize = 6, certified = true`).
+//! 3. [`CascadeRegime::BlackBox`]: native `.num` compiled via `compile_black_box`
+//!    (Pass 0 + Pass 6 support bijectors only; Passes 2–5 disabled), evaluated strictly as
+//!    an opaque `(logp, grad)` Cascade target.
+
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
+
+use numenomics_core::oracle::NormalizationProvenance;
+use numenomics_model::{
+    Atom, DecisionStatus, DistFamily, Dtype, ExprKind, FactorKind, Model, Outcome, Posterior, Size,
+    Support, VarId, VarKind,
+};
+use numenomics_passes::{
+    BoundData, CompileOptions, CompiledPlan, ReducedPosterior, ReducedScratch, compile_black_box,
+    compile_plan, verify_certificate,
+};
+use numenomics_stan_import::import_stan;
+use numenomics_syntax::{ModuleRegistry, compile_source};
+use numenomics_vnext::cascade::engine::{
+    CascadeConfig, CascadeDiagnostics, OutputContract, run_cascade,
+};
+use numenomics_vnext::target::Target;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+thread_local! {
+    static NATIVE_TARGET_SCRATCH: RefCell<Option<ReducedScratch>> = const { RefCell::new(None) };
+}
+
+/// Evaluation regime separating white-box compiler wins from pure black-box Cascade.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CascadeRegime {
+    /// Hand-authored native `.num` with full certified pass stack (`optimize = 6`).
+    FullNative,
+    /// Zero-`stanc` imported `.stan` with full certified pass stack (`optimize = 6`).
+    Ported,
+    /// Native `.num` with Passes 2–5 disabled (`compile_black_box`), opaque `(logp, grad)`.
+    BlackBox,
+}
+
+impl CascadeRegime {
+    /// Parses CLI regime names (`native`, `full_native`, `ported`, `blackbox`, `black_box`).
+    ///
+    /// # Errors
+    /// Returns an error string on unrecognized regime tags.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "native" | "full_native" | "full-native" | "whitebox" => Ok(Self::FullNative),
+            "ported" | "stan_import" | "stan-import" => Ok(Self::Ported),
+            "blackbox" | "black_box" | "black-box" | "bb" => Ok(Self::BlackBox),
+            other => Err(format!(
+                "unknown regime '{other}' (expected native, ported, or blackbox)"
+            )),
+        }
+    }
+
+    /// Canonical machine-readable regime name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::FullNative => "full_native",
+            Self::Ported => "ported",
+            Self::BlackBox => "blackbox",
+        }
+    }
+
+    /// Explicit access-contract label recorded in `apin` diagnostics.
+    #[must_use]
+    pub const fn access_contract(self) -> &'static str {
+        match self {
+            Self::FullNative => "whitebox_native",
+            Self::Ported => "whitebox_ported",
+            Self::BlackBox => "blackbox_native",
+        }
+    }
+}
+
+/// Shared benchmark output schema (exact `stan_bench.rs` compatibility + native provenance).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BenchOutput {
+    /// Engine identifier (`"Cascade_Native"` / `"Cascade_Ported"` / `"Cascade_BlackBox"`).
+    pub engine: String,
+    /// Root RNG seed.
+    pub seed: u64,
+    /// Original continuous unconstrained dimension of the full model.
+    pub unc_dim: usize,
+    /// Constrained output vector dimension (`param_names.len()`).
+    pub constrained_dim: usize,
+    /// Stan-style 1-based parameter (and emit) names in column order of `draws_constrained`.
+    pub param_names: Vec<String>,
+    /// Legacy MIR level field kept for `stan_bench.rs` compatibility.
+    pub mir_level: Option<String>,
+    /// Selected Cascade route/kernel name.
+    pub route: String,
+    /// Whether inference completed without abstention.
+    pub completed: bool,
+    /// Inference wall-clock seconds (excluding compile; includes sampling + reconstruction).
+    pub wall_time_s: f64,
+    /// Total target evaluations reported by the engine counter (never double-counted).
+    pub n_evals: u64,
+    /// Total production divergences.
+    pub n_divergences: u64,
+    /// Audited absolute log-evidence `log Z` (only populated when provenance is `Exact` and
+    /// requested or obtained analytically in 0-D).
+    pub log_z: Option<f64>,
+    /// Constrained posterior draws `[C*N][constrained_dim]` in `param_names` order.
+    pub draws_constrained: Vec<Vec<f64>>,
+    /// Unconstrained posterior draws `[C*N][unc_dim]` in original continuous parameter order.
+    pub draws_unconstrained: Vec<Vec<f64>>,
+    // ---- Additive native observability fields ----
+    /// Evaluation regime (`full_native`, `ported`, `blackbox`).
+    pub regime: String,
+    /// Compiler optimization level (`6` or `0`).
+    pub optimize_level: u8,
+    /// Surviving reduced target dimension seen by Cascade.
+    pub reduced_dim: usize,
+    /// Certified compiler passes that fired (e.g. `"pass4:logquad_block_diag"`).
+    pub passes_fired: Vec<String>,
+    /// Number of rewrite certificates replayed and verified by `numenomics-cert`.
+    pub certificates_verified: usize,
+    /// Hex prefix of canonical Level-1 model SHA-256 hash.
+    pub model_hash: String,
+    /// Evaluation faults mapped to `-inf` by [`ReducedPosteriorTarget`].
+    pub n_faults: u64,
+    /// Chains returned.
+    pub n_chains: usize,
+    /// Draws per chain returned.
+    pub n_draws: usize,
+    /// Parse + compile + certificate replay + data-bind seconds.
+    pub compile_s: f64,
+    /// Conditional reconstruction + emit evaluation seconds.
+    pub reconstruct_s: f64,
+    /// Monte Carlo standard error of `log_z` (when estimated via `IntegralEstimate`; `0.0` in 0-D).
+    pub log_z_se: Option<f64>,
+    /// Evaluation counter provenance (`"native_engine_counter"` or `"exact_0d_analytic"`).
+    pub evals_source: String,
+}
+
+/// Runtime knobs for [`NativeCascadeSession::run`].
+#[derive(Clone, Debug)]
+pub struct NativeRunConfig {
+    /// Root RNG seed.
+    pub seed: u64,
+    /// Hard evaluation cap (`0` = uncapped default schedule, identical policy across regimes).
+    pub max_evals: usize,
+    /// Optional wall-clock limit in seconds.
+    pub max_seconds: Option<f64>,
+    /// Number of chains `C`.
+    pub n_chains: usize,
+    /// Draws per chain `N`.
+    pub draws_per_chain: usize,
+    /// Warmup budget fraction when `max_evals > 0`.
+    pub warmup_frac: f64,
+    /// Optional Rayon thread count (`Some(1)` or `Some(0)` forces serial execution).
+    pub threads: Option<usize>,
+    /// Explicit parallel-chain override (`None` follows `threads`).
+    pub parallel_chains: Option<bool>,
+    /// Request `OutputContract::IntegralEstimate` for `log_z` (only honored when provenance is `Exact`).
+    pub with_evidence: bool,
+    /// Optional forced Cascade kernel (for matched-sampler ablations).
+    pub force_kernel: Option<numenomics_vnext::cascade::engine::CascadeKernel>,
+}
+
+impl Default for NativeRunConfig {
+    fn default() -> Self {
+        Self {
+            seed: 0,
+            max_evals: 0,
+            max_seconds: None,
+            n_chains: 4,
+            draws_per_chain: 1000,
+            warmup_frac: 0.30,
+            threads: None,
+            parallel_chains: None,
+            with_evidence: false,
+            force_kernel: None,
+        }
+    }
+}
+
+/// Complete output of [`NativeCascadeSession::run`] serving both `num_bench` and `numenomics-worker`.
+#[derive(Clone, Debug)]
+pub struct NativeRunResult {
+    /// Full `BenchOutput` record for `num_bench`.
+    pub bench: BenchOutput,
+    /// Chain-structured constrained draws `[C][N][constrained_dim]` for `approx_v2.bin`.
+    pub chains_constrained: Vec<Vec<Vec<f64>>>,
+    /// Optional importance log-weights (length `C*N`) when non-uniform.
+    pub log_weights: Option<Vec<f64>>,
+    /// Honest abstention flag.
+    pub abstained: bool,
+    /// Abstention reason when `abstained == true`.
+    pub abstain_reason: Option<String>,
+    /// Rich diagnostics JSON embedded into `approx_v2.bin` and sidecar `.json`.
+    pub worker_diagnostics: Value,
+}
+
+/// Single point evaluation returned by [`NativeCascadeSession::probe_unconstrained`].
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ParityProbeResult {
+    /// Unconstrained input coordinates `q`.
+    pub q: Vec<f64>,
+    /// Reduced log-density `log p(q)` (including Pass 6 Jacobian).
+    pub logp: Option<f64>,
+    /// Exact gradient `∇_q log p(q)`.
+    pub grad: Vec<f64>,
+    /// Constrained surviving parameter vector `theta = T(q)`.
+    pub theta: Vec<f64>,
+    /// Pass 6 log-abs-det Jacobian `log |det JT(q)|`.
+    pub log_jac: f64,
+    /// Outcome tag (`"finite"`, `"outside_support"`, `"fault"`).
+    pub status: String,
+    /// Optional fault diagnostic message.
+    pub message: Option<String>,
+}
+
+/// Thread-safe Cascade [`Target`] adapter around a data-bound [`ReducedPosterior`].
+#[derive(Debug)]
+pub struct ReducedPosteriorTarget {
+    posterior: Arc<ReducedPosterior>,
+    provenance: NormalizationProvenance,
+    param_names: Vec<String>,
+    faults: AtomicU64,
+}
+
+impl ReducedPosteriorTarget {
+    /// Wraps `posterior` with audited normalization provenance.
+    #[must_use]
+    pub fn new(posterior: Arc<ReducedPosterior>, provenance: NormalizationProvenance) -> Self {
+        let mut param_names = Vec::with_capacity(posterior.layout().total_dim);
+        for v in &posterior.layout().vars {
+            if v.len == 1 {
+                param_names.push(v.name.clone());
+            } else {
+                for i in 0..v.len {
+                    param_names.push(format!("{}.{}", v.name, i + 1));
+                }
+            }
+        }
+        Self {
+            posterior,
+            provenance,
+            param_names,
+            faults: AtomicU64::new(0),
+        }
+    }
+
+    /// Number of evaluation faults (`NaN`, non-finite gradient, IR fault) mapped to `-inf`.
+    #[must_use]
+    pub fn faults(&self) -> u64 {
+        self.faults.load(Ordering::Relaxed)
+    }
+
+    /// Underlying [`ReducedPosterior`].
+    #[must_use]
+    pub fn posterior(&self) -> &ReducedPosterior {
+        &self.posterior
+    }
+
+    fn with_scratch<R>(f: impl FnOnce(&mut ReducedScratch) -> R) -> R {
+        NATIVE_TARGET_SCRATCH.with(|cell| {
+            if let Ok(mut guard) = cell.try_borrow_mut() {
+                let scratch = guard.get_or_insert_with(ReducedScratch::default);
+                f(scratch)
+            } else {
+                let mut fallback = ReducedScratch::default();
+                f(&mut fallback)
+            }
+        })
+    }
+}
+
+impl Target for ReducedPosteriorTarget {
+    fn dim(&self) -> usize {
+        self.posterior.layout().total_dim
+    }
+
+    fn log_density(&self, x: &[f64]) -> f64 {
+        let outcome = Self::with_scratch(|scratch| self.posterior.eval_value(x, scratch));
+        match outcome {
+            Outcome::Finite(v) if v.is_finite() => v,
+            Outcome::OutsideSupport => f64::NEG_INFINITY,
+            Outcome::Finite(_) | Outcome::Fault { .. } => {
+                self.faults.fetch_add(1, Ordering::Relaxed);
+                f64::NEG_INFINITY
+            }
+        }
+    }
+
+    fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
+        let outcome =
+            Self::with_scratch(|scratch| self.posterior.eval_value_grad(x, grad, scratch));
+        match outcome {
+            Outcome::Finite(v) if v.is_finite() && grad.iter().all(|g| g.is_finite()) => v,
+            Outcome::OutsideSupport => {
+                grad.fill(0.0);
+                f64::NEG_INFINITY
+            }
+            Outcome::Finite(_) | Outcome::Fault { .. } => {
+                grad.fill(0.0);
+                self.faults.fetch_add(1, Ordering::Relaxed);
+                f64::NEG_INFINITY
+            }
+        }
+    }
+
+    fn normalization(&self) -> NormalizationProvenance {
+        self.provenance.clone()
+    }
+
+    fn param_names(&self) -> Vec<String> {
+        self.param_names.clone()
+    }
+}
+
+/// Audits whether a Level-1 [`Model`] has provably normalized absolute evidence `Z`.
+///
+/// Returns [`NormalizationProvenance::Exact`] only when:
+/// - the model is native (not `Evidence::Assumed` from `stan-import`),
+/// - no arbitrary `Potential` factor is present,
+/// - no distribution modifier (`Trunc`/`Cens`/`Mi`/`Weight`) is present,
+/// - no `Ordered` support variable is present (ordered iid normals integrate to `1/K!`),
+/// - every `Parameter` has **exactly one** proper normalized `Dist` prior factor whose
+///   natural support matches the parameter's declared [`Support`] (e.g. `Normal` requires
+///   `Support::Real`, `HalfNormal` requires `Lower(0)`, `Beta` requires `Interval(0, 1)`),
+///   whose gather indices are distinct `PlateIndex` atoms matching `factor.plates` one-to-one,
+///   and whose plate dimensions plus distribution event dimensions cover `var.ty.dims` exactly once,
+/// - the parameter prior and support-bound dependency graph is strictly acyclic (no
+///   self-referential `x ~ normal(x, 1)` or mutual cycles `x ~ normal(y, 1); y ~ normal(x, 1)`).
+///
+/// Otherwise returns [`NormalizationProvenance::Unknown`], preventing improper flat-prior
+/// models (e.g. `garch11`), cyclic priors, or mismatched-support priors (`x: positive ~ normal(0, 1)`)
+/// from emitting biased absolute evidence.
+#[must_use]
+pub fn audit_normalization_provenance(
+    model: &Model,
+    is_stan_import: bool,
+) -> NormalizationProvenance {
+    if is_stan_import {
+        return NormalizationProvenance::Unknown;
+    }
+    let mut param_ids: BTreeSet<VarId> = BTreeSet::new();
+    let mut det_init: BTreeMap<VarId, numenomics_model::ExprId> = BTreeMap::new();
+    for v in &model.vars {
+        if v.kind == VarKind::Param {
+            if matches!(v.ty.support, Support::Ordered(_)) {
+                return NormalizationProvenance::Unknown;
+            }
+            param_ids.insert(v.id);
+        } else if v.kind == VarKind::Deterministic
+            && let Some(init) = v.init
+        {
+            det_init.insert(v.id, init);
+        }
+    }
+
+    let mut prior_counts: BTreeMap<VarId, usize> = BTreeMap::new();
+    let mut deps: BTreeMap<VarId, BTreeSet<VarId>> = BTreeMap::new();
+    for v in &model.vars {
+        if v.kind == VarKind::Param {
+            let entry = deps.entry(v.id).or_default();
+            for bound_e in v.ty.support.bound_exprs() {
+                collect_transitive_param_refs(model, bound_e, &param_ids, &det_init, entry);
+            }
+        }
+    }
+
+    for f in &model.factors {
+        if f.modifier.is_some() {
+            return NormalizationProvenance::Unknown;
+        }
+        let FactorKind::Dist {
+            family,
+            value,
+            args,
+            role,
+        } = &f.kind
+        else {
+            return NormalizationProvenance::Unknown;
+        };
+        if !matches!(
+            family,
+            DistFamily::Normal
+                | DistFamily::HalfNormal
+                | DistFamily::Cauchy
+                | DistFamily::HalfCauchy
+                | DistFamily::Exponential
+                | DistFamily::StudentT
+                | DistFamily::HalfStudentT
+                | DistFamily::Beta
+                | DistFamily::Gamma
+                | DistFamily::InvGamma
+                | DistFamily::LogNormal
+                | DistFamily::Weibull
+                | DistFamily::Dirichlet
+                | DistFamily::LkjCorrChol
+                | DistFamily::MvNormal
+                | DistFamily::MvNormalChol
+                | DistFamily::Categorical
+                | DistFamily::Bernoulli
+                | DistFamily::BernoulliLogit
+                | DistFamily::Poisson
+                | DistFamily::PoissonLog
+                | DistFamily::Binomial
+                | DistFamily::BinomialLogit
+                | DistFamily::NegBinomial2
+                | DistFamily::CategoricalLogit
+                | DistFamily::OrderedLogistic
+        ) {
+            return NormalizationProvenance::Unknown;
+        }
+        if *role == numenomics_model::FactorRole::Latent {
+            let Some(vid) = extract_full_coverage_prior_target(model, &f.plates, *family, *value)
+            else {
+                return NormalizationProvenance::Unknown;
+            };
+            let Some(var) = model.var(vid) else {
+                return NormalizationProvenance::Unknown;
+            };
+            if !prior_matches_declared_support(model, *family, &var.ty.support)
+                || !prior_args_provably_in_domain(model, *family, args, &det_init)
+            {
+                return NormalizationProvenance::Unknown;
+            }
+            *prior_counts.entry(vid).or_insert(0) += 1;
+            let entry = deps.entry(vid).or_default();
+            for &aid in args {
+                collect_transitive_param_refs(model, aid, &param_ids, &det_init, entry);
+            }
+        }
+    }
+    for &pid in &param_ids {
+        if prior_counts.get(&pid).copied().unwrap_or(0) != 1 {
+            return NormalizationProvenance::Unknown;
+        }
+    }
+    // Verify the parameter prior + support-bound dependency graph is strictly acyclic (DAG).
+    if has_dependency_cycle(&param_ids, &deps) {
+        return NormalizationProvenance::Unknown;
+    }
+    NormalizationProvenance::Exact
+}
+
+fn collect_transitive_param_refs(
+    model: &Model,
+    root: numenomics_model::ExprId,
+    param_ids: &BTreeSet<VarId>,
+    det_init: &BTreeMap<VarId, numenomics_model::ExprId>,
+    out: &mut BTreeSet<VarId>,
+) {
+    let mut stack = vec![root];
+    let mut visited_exprs = BTreeSet::new();
+    let mut visited_dets = BTreeSet::new();
+    while let Some(eid) = stack.pop() {
+        if !visited_exprs.insert(eid) {
+            continue;
+        }
+        let Some(node) = model.exprs.get(eid) else {
+            continue;
+        };
+        match &node.kind {
+            ExprKind::Atom {
+                atom: Atom::Ref(vid),
+                ..
+            } => {
+                if param_ids.contains(vid) {
+                    out.insert(*vid);
+                } else if let Some(&init_e) = det_init.get(vid)
+                    && visited_dets.insert(*vid)
+                {
+                    stack.push(init_e);
+                }
+            }
+            ExprKind::Atom { .. } => {}
+            ExprKind::Map { args, .. } | ExprKind::Call { args, .. } => {
+                stack.extend(args.iter().copied());
+            }
+            ExprKind::Reduce { arg, .. } => stack.push(*arg),
+            ExprKind::Gather { source, index, .. } => {
+                stack.push(*source);
+                stack.push(*index);
+            }
+            ExprKind::Contract { inputs, .. } => {
+                for &(e, _) in inputs {
+                    stack.push(e);
+                }
+            }
+            ExprKind::Scan { init, body, .. } => {
+                stack.push(*init);
+                stack.push(*body);
+            }
+            ExprKind::LinOp(op) => collect_linop_exprs(op, &mut stack),
+        }
+    }
+}
+
+fn collect_linop_exprs(op: &numenomics_model::LinOp, out: &mut Vec<numenomics_model::ExprId>) {
+    use numenomics_model::LinOp;
+    match op {
+        LinOp::Diag { diag, .. } => out.push(*diag),
+        LinOp::Dense { matrix, .. } => out.push(*matrix),
+        LinOp::Sparse { values, .. } => out.push(*values),
+        LinOp::LowRank { factor, diag, .. } => {
+            out.push(*factor);
+            out.push(*diag);
+        }
+        LinOp::Kron(a, b) => {
+            collect_linop_exprs(a, out);
+            collect_linop_exprs(b, out);
+        }
+        LinOp::BlockDiag { block, .. } => collect_linop_exprs(block, out),
+        LinOp::Kernel { inputs, params, .. } => {
+            out.push(*inputs);
+            out.extend(params.iter().copied());
+        }
+        LinOp::StateSpace {
+            transition,
+            process_cov,
+            ..
+        } => {
+            out.push(*transition);
+            out.push(*process_cov);
+        }
+        LinOp::Sum(ops) => {
+            for inner in ops {
+                collect_linop_exprs(inner, out);
+            }
+        }
+        LinOp::Scale { scalar, op } => {
+            out.push(*scalar);
+            collect_linop_exprs(op, out);
+        }
+        LinOp::Congruence { design, inner } => {
+            out.push(*design);
+            if let Some(m) = inner {
+                collect_linop_exprs(m, out);
+            }
+        }
+    }
+}
+
+fn has_dependency_cycle(nodes: &BTreeSet<VarId>, deps: &BTreeMap<VarId, BTreeSet<VarId>>) -> bool {
+    fn dfs(
+        u: VarId,
+        deps: &BTreeMap<VarId, BTreeSet<VarId>>,
+        color: &mut BTreeMap<VarId, u8>,
+    ) -> bool {
+        color.insert(u, 1);
+        if let Some(nbrs) = deps.get(&u) {
+            for &v in nbrs {
+                match color.get(&v).copied().unwrap_or(0) {
+                    1 => return true,
+                    0 if dfs(v, deps, color) => return true,
+                    _ => {}
+                }
+            }
+        }
+        color.insert(u, 2);
+        false
+    }
+    // 0 = unvisited, 1 = visiting (on current recursion stack), 2 = done.
+    let mut color: BTreeMap<VarId, u8> = BTreeMap::new();
+    for &u in nodes {
+        if color.get(&u).copied().unwrap_or(0) == 0 && dfs(u, deps, &mut color) {
+            return true;
+        }
+    }
+    false
+}
+
+fn expr_provably_positive(
+    model: &Model,
+    expr_id: numenomics_model::ExprId,
+    det_init: &BTreeMap<VarId, numenomics_model::ExprId>,
+    visited_dets: &mut BTreeSet<VarId>,
+) -> bool {
+    let Some(node) = model.exprs.get(expr_id) else {
+        return false;
+    };
+    match &node.kind {
+        ExprKind::Atom {
+            atom:
+                Atom::Const(numenomics_model::Literal::Real(v))
+                | Atom::Fill {
+                    value: numenomics_model::Literal::Real(v),
+                },
+            ..
+        } => *v > 0.0 && v.is_finite(),
+        ExprKind::Atom {
+            atom:
+                Atom::Const(numenomics_model::Literal::Int(v))
+                | Atom::Fill {
+                    value: numenomics_model::Literal::Int(v),
+                },
+            ..
+        } => *v > 0,
+        ExprKind::Atom {
+            atom: Atom::Ref(vid),
+            ..
+        } => {
+            if let Some(&init_e) = det_init.get(vid) {
+                if !visited_dets.insert(*vid) {
+                    return false;
+                }
+                let ok = expr_provably_positive(model, init_e, det_init, visited_dets);
+                visited_dets.remove(vid);
+                return ok;
+            }
+            let Some(var) = model.var(*vid) else {
+                return false;
+            };
+            match &var.ty.support {
+                Support::Lower(lo) => expr_const_f64(model, *lo).is_some_and(|v| v >= 0.0),
+                Support::Interval(lo, hi) => {
+                    matches!(
+                        (expr_const_f64(model, *lo), expr_const_f64(model, *hi)),
+                        (Some(a), Some(b)) if a >= 0.0 && b > a
+                    )
+                }
+                _ => false,
+            }
+        }
+        ExprKind::Gather { source, .. } => {
+            expr_provably_positive(model, *source, det_init, visited_dets)
+        }
+        ExprKind::Map { op, args } => match op {
+            numenomics_model::MapOp::Exp
+            | numenomics_model::MapOp::Softplus
+            | numenomics_model::MapOp::Log1pExp => true,
+            numenomics_model::MapOp::Add
+            | numenomics_model::MapOp::Mul
+            | numenomics_model::MapOp::Div => {
+                args.len() == 2
+                    && expr_provably_positive(model, args[0], det_init, visited_dets)
+                    && expr_provably_positive(model, args[1], det_init, visited_dets)
+            }
+            numenomics_model::MapOp::Inv => {
+                args.len() == 1 && expr_provably_positive(model, args[0], det_init, visited_dets)
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn expr_provably_unit(
+    model: &Model,
+    expr_id: numenomics_model::ExprId,
+    det_init: &BTreeMap<VarId, numenomics_model::ExprId>,
+    visited_dets: &mut BTreeSet<VarId>,
+) -> bool {
+    let Some(node) = model.exprs.get(expr_id) else {
+        return false;
+    };
+    match &node.kind {
+        ExprKind::Atom {
+            atom:
+                Atom::Const(numenomics_model::Literal::Real(v))
+                | Atom::Fill {
+                    value: numenomics_model::Literal::Real(v),
+                },
+            ..
+        } => *v > 0.0 && *v < 1.0,
+        ExprKind::Atom {
+            atom: Atom::Ref(vid),
+            ..
+        } => {
+            if let Some(&init_e) = det_init.get(vid) {
+                if !visited_dets.insert(*vid) {
+                    return false;
+                }
+                let ok = expr_provably_unit(model, init_e, det_init, visited_dets);
+                visited_dets.remove(vid);
+                return ok;
+            }
+            let Some(var) = model.var(*vid) else {
+                return false;
+            };
+            matches!(
+                &var.ty.support,
+                Support::Interval(lo, hi)
+                    if matches!(
+                        (expr_const_f64(model, *lo), expr_const_f64(model, *hi)),
+                        (Some(a), Some(b)) if a >= 0.0 && b <= 1.0 && b > a
+                    )
+            )
+        }
+        ExprKind::Gather { source, .. } => {
+            expr_provably_unit(model, *source, det_init, visited_dets)
+        }
+        ExprKind::Map {
+            op: numenomics_model::MapOp::Sigmoid,
+            ..
+        } => true,
+        _ => false,
+    }
+}
+
+fn expr_provably_simplex(model: &Model, expr_id: numenomics_model::ExprId) -> bool {
+    let Some(node) = model.exprs.get(expr_id) else {
+        return false;
+    };
+    match &node.kind {
+        ExprKind::Atom {
+            atom: Atom::Ref(vid),
+            ..
+        } => model
+            .var(*vid)
+            .is_some_and(|v| matches!(v.ty.support, Support::Simplex(_))),
+        ExprKind::Gather { source, .. } => expr_provably_simplex(model, *source),
+        ExprKind::Map {
+            op: numenomics_model::MapOp::Select,
+            args,
+        } if args.len() == 3 => {
+            expr_provably_simplex(model, args[1]) && expr_provably_simplex(model, args[2])
+        }
+        _ => false,
+    }
+}
+
+fn prior_args_provably_in_domain(
+    model: &Model,
+    family: DistFamily,
+    args: &[numenomics_model::ExprId],
+    det_init: &BTreeMap<VarId, numenomics_model::ExprId>,
+) -> bool {
+    let pos = |e| expr_provably_positive(model, e, det_init, &mut BTreeSet::new());
+    let unit = |e| expr_provably_unit(model, e, det_init, &mut BTreeSet::new());
+    match family {
+        DistFamily::Normal | DistFamily::Cauchy | DistFamily::LogNormal => {
+            args.len() == 2 && pos(args[1])
+        }
+        DistFamily::HalfNormal
+        | DistFamily::HalfCauchy
+        | DistFamily::Exponential
+        | DistFamily::Poisson
+        | DistFamily::Dirichlet
+        | DistFamily::LkjCorrChol => args.len() == 1 && pos(args[0]),
+        DistFamily::StudentT => args.len() == 3 && pos(args[0]) && pos(args[2]),
+        DistFamily::HalfStudentT
+        | DistFamily::Beta
+        | DistFamily::Gamma
+        | DistFamily::InvGamma
+        | DistFamily::Weibull => args.len() == 2 && pos(args[0]) && pos(args[1]),
+        DistFamily::Bernoulli => args.len() == 1 && unit(args[0]),
+        DistFamily::BernoulliLogit | DistFamily::PoissonLog | DistFamily::CategoricalLogit => {
+            args.len() == 1
+        }
+        DistFamily::Categorical => args.len() == 1 && expr_provably_simplex(model, args[0]),
+        _ => false,
+    }
+}
+
+fn expr_const_f64(model: &Model, expr_id: numenomics_model::ExprId) -> Option<f64> {
+    match model.exprs.get(expr_id).map(|n| &n.kind)? {
+        ExprKind::Atom {
+            atom: Atom::Const(numenomics_model::Literal::Real(v)),
+            ..
+        } => Some(*v),
+        ExprKind::Atom {
+            atom: Atom::Const(numenomics_model::Literal::Int(v)),
+            ..
+        } =>
+        {
+            #[allow(clippy::cast_precision_loss)]
+            Some(*v as f64)
+        }
+        _ => None,
+    }
+}
+
+fn prior_matches_declared_support(model: &Model, family: DistFamily, support: &Support) -> bool {
+    match family {
+        DistFamily::Normal
+        | DistFamily::Cauchy
+        | DistFamily::StudentT
+        | DistFamily::MvNormal
+        | DistFamily::MvNormalChol => matches!(support, Support::Real),
+        DistFamily::HalfNormal
+        | DistFamily::HalfCauchy
+        | DistFamily::HalfStudentT
+        | DistFamily::Exponential
+        | DistFamily::Gamma
+        | DistFamily::InvGamma
+        | DistFamily::LogNormal
+        | DistFamily::Weibull => {
+            matches!(support, Support::Lower(lo) if expr_const_f64(model, *lo) == Some(0.0))
+        }
+        DistFamily::Beta => matches!(
+            support,
+            Support::Interval(lo, hi)
+                if expr_const_f64(model, *lo) == Some(0.0)
+                    && expr_const_f64(model, *hi) == Some(1.0)
+        ),
+        DistFamily::Dirichlet => matches!(support, Support::Simplex(_)),
+        DistFamily::LkjCorrChol => matches!(support, Support::CholCorr(_)),
+        DistFamily::Categorical
+        | DistFamily::CategoricalLogit
+        | DistFamily::Bernoulli
+        | DistFamily::BernoulliLogit => matches!(support, Support::Finite(_)),
+        _ => false,
+    }
+}
+
+fn extract_full_coverage_prior_target(
+    model: &Model,
+    plates: &[numenomics_model::DimId],
+    family: DistFamily,
+    expr_id: numenomics_model::ExprId,
+) -> Option<VarId> {
+    // 1. Unwind nested `Gather` nodes to the base `Atom::Ref(vid)`, requiring every gather
+    //    index to be `Atom::PlateIndex(dim)` matching the gathered dimension.
+    let mut gathers_outer_to_inner: Vec<(numenomics_model::DimId, usize)> = Vec::new();
+    let mut cur = expr_id;
+    let vid = loop {
+        let node = model.exprs.get(cur)?;
+        match &node.kind {
+            ExprKind::Atom {
+                atom: Atom::Ref(vid),
+                ..
+            } => break *vid,
+            ExprKind::Gather {
+                source,
+                dim,
+                axis,
+                index,
+            } => {
+                let idx_node = model.exprs.get(*index)?;
+                let ExprKind::Atom {
+                    atom: Atom::PlateIndex(idx_dim),
+                    ..
+                } = idx_node.kind
+                else {
+                    return None;
+                };
+                if idx_dim != *dim {
+                    return None;
+                }
+                gathers_outer_to_inner.push((*dim, *axis));
+                cur = *source;
+            }
+            _ => return None,
+        }
+    };
+
+    // 2. Require `factor.plates` and the gather `PlateIndex` dimensions to each be distinct
+    //    and match one-to-one (rejecting unindexed plated repeats like `plate n in N { t ~ ... }`,
+    //    repeated-index gathers like `plate k in K { t[k, k] ~ ... }`, and extra enclosing plates
+    //    like `plate n in N { t: real[K] ~ ... }`).
+    let mut plate_set = BTreeSet::new();
+    for &p in plates {
+        if !plate_set.insert(p) {
+            return None;
+        }
+    }
+    let mut gather_set = BTreeSet::new();
+    for &(dim, _) in &gathers_outer_to_inner {
+        if !gather_set.insert(dim) {
+            return None;
+        }
+    }
+    if gather_set != plate_set {
+        return None;
+    }
+
+    // 3. Removing the gathered axes from `var.ty.dims` in inner-to-outer order must leave
+    //    exactly the distribution's event dimensions.
+    let var = model.var(vid)?;
+    let mut remaining_dims = var.ty.dims.clone();
+    for &(dim, axis) in gathers_outer_to_inner.iter().rev() {
+        let pos = remaining_dims
+            .iter()
+            .enumerate()
+            .filter(|&(_, &d)| d == dim)
+            .nth(axis)
+            .map(|(i, _)| i)?;
+        remaining_dims.remove(pos);
+    }
+    if remaining_dims.len() != family.event_rank() {
+        return None;
+    }
+    match (&var.ty.support, family) {
+        (Support::Simplex(d), DistFamily::Dirichlet) if remaining_dims != [*d] => return None,
+        (Support::CholCorr(d), DistFamily::LkjCorrChol) if remaining_dims != [*d, *d] => {
+            return None;
+        }
+        _ => {}
+    }
+    Some(vid)
+}
+
+/// Loads [`BoundData`] for `model` from a JSON file, supporting nested N-D row-major arrays
+/// (e.g. `blr` design matrix `X`, `lotka_volterra` `y[N][2]`, `frontier` covariance matrices)
+/// and explicit 1-based index rebasing.
+///
+/// # Errors
+/// Returns an error string on I/O, JSON parse, missing data, or shape mismatch failures.
+pub fn load_bound_data_from_file(
+    path: &Path,
+    model: &Model,
+    rebase_1based: &[String],
+) -> Result<BoundData, String> {
+    let text = fs::read_to_string(path)
+        .map_err(|e| format!("failed to read data file {}: {e}", path.display()))?;
+    let val: Value = serde_json::from_str(&text)
+        .map_err(|e| format!("failed to parse JSON data {}: {e}", path.display()))?;
+    load_bound_data_from_value(&val, model, rebase_1based)
+}
+
+/// Loads [`BoundData`] for `model` from a parsed `serde_json::Value`.
+///
+/// # Errors
+/// Returns an error string if the root is not a JSON object, a required dynamic dimension or
+/// data array is missing, or any nested array is ragged / disagrees with the declared shape.
+#[allow(clippy::too_many_lines)]
+pub fn load_bound_data_from_value(
+    raw: &Value,
+    model: &Model,
+    rebase_1based: &[String],
+) -> Result<BoundData, String> {
+    let Some(obj) = raw.as_object() else {
+        return Err("JSON data root must be an object".to_owned());
+    };
+    let rebase_set: BTreeSet<&str> = rebase_1based.iter().map(String::as_str).collect();
+    let mut data = BoundData::new();
+
+    // 1. Bind explicitly provided dynamic dimensions from integer fields in JSON.
+    for d in &model.dims {
+        if let Size::Dynamic(name) = &d.size
+            && let Some(v) = obj.get(name)
+        {
+            let n = json_to_usize(v, name)?;
+            data.dim_sizes.insert(name.clone(), n);
+        }
+    }
+
+    // 2. Infer any still-missing dynamic dimensions from declared `Data` JSON array shapes.
+    for var in &model.vars {
+        if var.kind != VarKind::Data {
+            continue;
+        }
+        let Some(val) = obj.get(&var.name) else {
+            continue;
+        };
+        if var.ty.dims.is_empty() {
+            continue;
+        }
+        let shape = infer_json_shape(val, &var.name)?;
+        if shape.len() == var.ty.dims.len() {
+            for (&did, &dim_len) in var.ty.dims.iter().zip(&shape) {
+                if let Some(dim_decl) = model.dim(did)
+                    && let Size::Dynamic(dname) = &dim_decl.size
+                {
+                    if let Some(&existing) = data.dim_sizes.get(dname) {
+                        if existing != dim_len {
+                            return Err(format!(
+                                "dimension `{dname}` conflict: JSON declared {existing}, but data `{}` axis has length {dim_len}",
+                                var.name
+                            ));
+                        }
+                    } else {
+                        data.dim_sizes.insert(dname.clone(), dim_len);
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Validate and flatten all `Data` variables into `BoundData::reals` / `BoundData::ints`.
+    for var in &model.vars {
+        if var.kind != VarKind::Data {
+            continue;
+        }
+        let Some(val) = obj.get(&var.name) else {
+            return Err(format!(
+                "missing required data variable `{}` in JSON",
+                var.name
+            ));
+        };
+        let mut expected_shape = Vec::with_capacity(var.ty.dims.len());
+        for &did in &var.ty.dims {
+            let dim_decl = model
+                .dim(did)
+                .ok_or_else(|| format!("unknown dim {did:?} on data `{}`", var.name))?;
+            let len = match &dim_decl.size {
+                Size::Static(n) => *n,
+                Size::Dynamic(dname) => *data.dim_sizes.get(dname).ok_or_else(|| {
+                    format!("missing dynamic dimension `{dname}` for `{}`", var.name)
+                })?,
+            };
+            expected_shape.push(len);
+        }
+        let actual_shape = infer_json_shape(val, &var.name)?;
+        if actual_shape != expected_shape {
+            return Err(format!(
+                "data `{}` shape mismatch: expected {:?}, got {:?}",
+                var.name, expected_shape, actual_shape
+            ));
+        }
+
+        let is_int = matches!(var.ty.dtype, Dtype::Int | Dtype::Index(_))
+            || matches!(var.ty.support, Support::Finite(_));
+        if is_int {
+            let mut flat = Vec::new();
+            flatten_json_ints(val, &var.name, &mut flat)?;
+            if rebase_set.contains(var.name.as_str()) {
+                for (idx, elem) in flat.iter_mut().enumerate() {
+                    if *elem < 1 {
+                        return Err(format!(
+                            "1-based index rebase on `{}`[{idx}] saw value {} < 1",
+                            var.name, *elem
+                        ));
+                    }
+                    *elem -= 1;
+                }
+            }
+            data.ints.insert(var.name.clone(), flat);
+        } else {
+            let mut flat = Vec::new();
+            flatten_json_reals(val, &var.name, &mut flat)?;
+            data.reals.insert(var.name.clone(), flat);
+        }
+    }
+
+    Ok(data)
+}
+
+fn json_to_usize(v: &Value, name: &str) -> Result<usize, String> {
+    if let Some(u) = v.as_u64() {
+        usize::try_from(u).map_err(|_| format!("dimension `{name}` = {u} overflows usize"))
+    } else if let Some(i) = v.as_i64() {
+        usize::try_from(i).map_err(|_| format!("dimension `{name}` must be non-negative, got {i}"))
+    } else {
+        Err(format!("dimension `{name}` must be a non-negative integer"))
+    }
+}
+
+fn infer_json_shape(val: &Value, name: &str) -> Result<Vec<usize>, String> {
+    match val {
+        Value::Number(_) | Value::Bool(_) => Ok(Vec::new()),
+        Value::Array(items) => {
+            if items.is_empty() {
+                return Ok(vec![0]);
+            }
+            let first = infer_json_shape(&items[0], name)?;
+            for (idx, item) in items.iter().enumerate().skip(1) {
+                let s = infer_json_shape(item, name)?;
+                if s != first {
+                    return Err(format!(
+                        "ragged JSON array for `{name}`: element 0 has shape {first:?}, element {idx} has shape {s:?}"
+                    ));
+                }
+            }
+            let mut out = Vec::with_capacity(1 + first.len());
+            out.push(items.len());
+            out.extend(first);
+            Ok(out)
+        }
+        other => Err(format!(
+            "unsupported JSON value kind for data `{name}`: {other}"
+        )),
+    }
+}
+
+fn flatten_json_reals(val: &Value, name: &str, out: &mut Vec<f64>) -> Result<(), String> {
+    match val {
+        Value::Number(n) => {
+            let f = n
+                .as_f64()
+                .ok_or_else(|| format!("non-representable number in `{name}`"))?;
+            if !f.is_finite() {
+                return Err(format!("non-finite number in `{name}`"));
+            }
+            out.push(f);
+            Ok(())
+        }
+        Value::Bool(b) => {
+            out.push(if *b { 1.0 } else { 0.0 });
+            Ok(())
+        }
+        Value::Array(items) => {
+            for item in items {
+                flatten_json_reals(item, name, out)?;
+            }
+            Ok(())
+        }
+        other => Err(format!("expected number/array for `{name}`, got {other}")),
+    }
+}
+
+fn flatten_json_ints(val: &Value, name: &str, out: &mut Vec<i64>) -> Result<(), String> {
+    match val {
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                out.push(i);
+                Ok(())
+            } else if let Some(u) = n.as_u64() {
+                let i =
+                    i64::try_from(u).map_err(|_| format!("integer overflow in `{name}`: {u}"))?;
+                out.push(i);
+                Ok(())
+            } else if let Some(f) = n.as_f64() {
+                #[allow(clippy::cast_possible_truncation)]
+                let rounded = f.round() as i64;
+                #[allow(clippy::cast_precision_loss)]
+                if f.is_finite() && (f - rounded as f64).abs() == 0.0 {
+                    out.push(rounded);
+                    Ok(())
+                } else {
+                    Err(format!("expected integer in `{name}`, got float {f}"))
+                }
+            } else {
+                Err(format!("invalid integer in `{name}`"))
+            }
+        }
+        Value::Bool(b) => {
+            out.push(i64::from(*b));
+            Ok(())
+        }
+        Value::Array(items) => {
+            for item in items {
+                flatten_json_ints(item, name, out)?;
+            }
+            Ok(())
+        }
+        other => Err(format!("expected integer/array for `{name}`, got {other}")),
+    }
+}
+
+/// Output slot specification mapping reconstructed `Draw` entries into Stan-ordered columns.
+#[derive(Clone, Debug)]
+struct OutputSlot {
+    /// Variable or emit name in `Draw::values`.
+    var_name: String,
+    /// Shape of the variable/emit in row-major `.num` order.
+    shape: Vec<usize>,
+    /// Linear element index into `Draw::values[var_name]` (column-major for 2D Stan matrices).
+    row_major_index: usize,
+    /// Stan-style 1-based column name (e.g. `mu`, `theta.1`, `A.2.1`).
+    stan_name: String,
+}
+
+/// Mapping from reduced `q` + reconstructed `Draw` into original continuous unconstrained vector.
+#[derive(Clone, Debug)]
+struct UnconstrainedSlot {
+    var_name: String,
+    /// If the parameter survived into `post_constrained`, copy directly from `q[u_off..u_off+u_len]`.
+    surviving_q_range: Option<(usize, usize)>,
+    /// Otherwise (Pass 4 eliminated or Pass 5 non-centered — both `Support::Real`), copy from `Draw`.
+    expected_len: usize,
+}
+
+/// Ready-to-run self-hosted native Cascade session for one `.num` or imported `.stan` model.
+#[derive(Debug)]
+pub struct NativeCascadeSession {
+    regime: CascadeRegime,
+    posterior: Arc<ReducedPosterior>,
+    provenance: NormalizationProvenance,
+    compile_s: f64,
+    certificates_verified: usize,
+    passes_fired: Vec<String>,
+    output_slots: Vec<OutputSlot>,
+    param_names: Vec<String>,
+    unc_slots: Vec<UnconstrainedSlot>,
+    unc_dim: usize,
+    import_warnings: Vec<String>,
+}
+
+impl NativeCascadeSession {
+    /// Opens a native `.num` file in either [`CascadeRegime::FullNative`] or [`CascadeRegime::BlackBox`].
+    ///
+    /// # Errors
+    /// Returns an error string on file read, parse, pass compilation, certificate verification,
+    /// or data binding failure.
+    pub fn open_num_file(
+        num_path: &Path,
+        data_path: Option<&Path>,
+        regime: CascadeRegime,
+        model_name: Option<&str>,
+    ) -> Result<Self, String> {
+        Self::open_num_file_with_rebase(num_path, data_path, regime, model_name, &[])
+    }
+
+    /// Opens a native `.num` file with optional 1-based index rebasing for Stan JSON data.
+    ///
+    /// # Errors
+    /// Returns an error string on file read, parse, pass compilation, certificate verification,
+    /// or data binding failure.
+    pub fn open_num_file_with_rebase(
+        num_path: &Path,
+        data_path: Option<&Path>,
+        regime: CascadeRegime,
+        model_name: Option<&str>,
+        rebase_1based: &[String],
+    ) -> Result<Self, String> {
+        let source = fs::read_to_string(num_path)
+            .map_err(|e| format!("failed to read .num file {}: {e}", num_path.display()))?;
+        let data_val = match data_path {
+            Some(p) => {
+                let text = fs::read_to_string(p)
+                    .map_err(|e| format!("failed to read data file {}: {e}", p.display()))?;
+                serde_json::from_str(&text)
+                    .map_err(|e| format!("failed to parse JSON data {}: {e}", p.display()))?
+            }
+            None => Value::Object(Map::new()),
+        };
+        Self::open_num_source_with_rebase(&source, model_name, &data_val, regime, rebase_1based)
+    }
+
+    /// Opens a native `.num` source string with parsed JSON data.
+    ///
+    /// # Errors
+    /// Returns an error string on parse, pass compilation, certificate verification, or bind failure.
+    pub fn open_num_source(
+        source: &str,
+        model_name: Option<&str>,
+        data_json: &Value,
+        regime: CascadeRegime,
+    ) -> Result<Self, String> {
+        Self::open_num_source_with_rebase(source, model_name, data_json, regime, &[])
+    }
+
+    /// Opens a native `.num` source string with parsed JSON data and explicit 1-based index rebasing.
+    ///
+    /// # Errors
+    /// Returns an error string on parse, pass compilation, certificate verification, or bind failure.
+    pub fn open_num_source_with_rebase(
+        source: &str,
+        model_name: Option<&str>,
+        data_json: &Value,
+        regime: CascadeRegime,
+        rebase_1based: &[String],
+    ) -> Result<Self, String> {
+        if regime == CascadeRegime::Ported {
+            return Err(
+                "open_num_source requires FullNative or BlackBox regime (use open_stan_import_* for Ported)"
+                    .to_owned(),
+            );
+        }
+        let t0 = Instant::now();
+        let registry = ModuleRegistry::new();
+        let model = compile_source(source, &registry, model_name)
+            .map_err(|e| format!("compile .num source: {e}"))?;
+        let data = load_bound_data_from_value(data_json, &model, rebase_1based)?;
+        let plan = match regime {
+            CascadeRegime::FullNative => compile_plan(
+                &model,
+                CompileOptions {
+                    optimize: 6,
+                    certified: true,
+                },
+            )
+            .map_err(|e| format!("compile_plan failed: {e}"))?,
+            CascadeRegime::BlackBox => {
+                compile_black_box(&model).map_err(|e| format!("compile_black_box failed: {e}"))?
+            }
+            CascadeRegime::Ported => unreachable!(),
+        };
+        Self::from_plan(regime, plan, &data, false, Vec::new(), t0)
+    }
+
+    /// Imports a `.stan` file via zero-`stanc` `numenomics-stan-import` (`CascadeRegime::Ported`).
+    ///
+    /// # Errors
+    /// Returns an error string on file read, Stan import, compilation, certificate verification,
+    /// or data binding failure.
+    pub fn open_stan_import_file(
+        stan_path: &Path,
+        data_path: Option<&Path>,
+        model_name: Option<&str>,
+        rebase_1based: &[String],
+    ) -> Result<Self, String> {
+        let stan_source = fs::read_to_string(stan_path)
+            .map_err(|e| format!("failed to read .stan file {}: {e}", stan_path.display()))?;
+        let derived_name = model_name.map_or_else(
+            || {
+                stan_path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("imported_stan")
+                    .to_owned()
+            },
+            str::to_owned,
+        );
+        let data_val = match data_path {
+            Some(p) => {
+                let text = fs::read_to_string(p)
+                    .map_err(|e| format!("failed to read data file {}: {e}", p.display()))?;
+                serde_json::from_str(&text)
+                    .map_err(|e| format!("failed to parse JSON data {}: {e}", p.display()))?
+            }
+            None => Value::Object(Map::new()),
+        };
+        Self::open_stan_import_source(&stan_source, &derived_name, &data_val, rebase_1based)
+    }
+
+    /// Imports a `.stan` source string via zero-`stanc` `numenomics-stan-import` (`CascadeRegime::Ported`).
+    ///
+    /// # Errors
+    /// Returns an error string on Stan import, compilation, certificate verification, or bind failure.
+    pub fn open_stan_import_source(
+        stan_source: &str,
+        model_name: &str,
+        data_json: &Value,
+        rebase_1based: &[String],
+    ) -> Result<Self, String> {
+        let t0 = Instant::now();
+        let imported = import_stan(stan_source, model_name, None)
+            .map_err(|e| format!("stan-import failed: {e}"))?;
+        let mut merged_rebase: Vec<String> = imported
+            .model
+            .vars
+            .iter()
+            .filter(|v| {
+                v.kind == VarKind::Data && matches!(v.ty.dtype, numenomics_model::Dtype::Index(_))
+            })
+            .map(|v| v.name.clone())
+            .collect();
+        for name in rebase_1based {
+            if !merged_rebase.contains(name) {
+                merged_rebase.push(name.clone());
+            }
+        }
+        let data = load_bound_data_from_value(data_json, &imported.model, &merged_rebase)?;
+        let plan = compile_plan(
+            &imported.model,
+            CompileOptions {
+                optimize: 6,
+                certified: true,
+            },
+        )
+        .map_err(|e| format!("compile_plan on imported stan failed: {e}"))?;
+        Self::from_plan(
+            CascadeRegime::Ported,
+            plan,
+            &data,
+            true,
+            imported.warnings,
+            t0,
+        )
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn from_plan(
+        regime: CascadeRegime,
+        plan: CompiledPlan,
+        data: &BoundData,
+        is_stan_import: bool,
+        import_warnings: Vec<String>,
+        t0: Instant,
+    ) -> Result<Self, String> {
+        // Independently replay every emitted rewrite certificate through `numenomics-cert`.
+        let certificates_verified = verify_all_plan_certificates(&plan)?;
+        let provenance = audit_normalization_provenance(&plan.model, is_stan_import);
+
+        let passes_fired: Vec<String> = plan
+            .decisions
+            .iter()
+            .filter(|d| d.status == DecisionStatus::Fired)
+            .map(|d| format!("pass{}:{}", d.pass, d.rule))
+            .collect();
+
+        let posterior = ReducedPosterior::bind(plan, data)
+            .map_err(|e| format!("ReducedPosterior::bind: {e}"))?;
+        let posterior = Arc::new(posterior);
+        let (output_slots, param_names) =
+            build_output_slots(posterior.plan(), data, is_stan_import)?;
+        let (unc_slots, unc_dim) = build_unconstrained_slots(&posterior, data)?;
+        let compile_s = t0.elapsed().as_secs_f64();
+
+        Ok(Self {
+            regime,
+            posterior,
+            provenance,
+            compile_s,
+            certificates_verified,
+            passes_fired,
+            output_slots,
+            param_names,
+            unc_slots,
+            unc_dim,
+            import_warnings,
+        })
+    }
+
+    /// Evaluation regime.
+    #[must_use]
+    pub const fn regime(&self) -> CascadeRegime {
+        self.regime
+    }
+
+    /// Surviving reduced target dimension seen by Cascade.
+    #[must_use]
+    pub fn reduced_dim(&self) -> usize {
+        self.posterior.layout().total_dim
+    }
+
+    /// Original continuous unconstrained dimension.
+    #[must_use]
+    pub const fn unc_dim(&self) -> usize {
+        self.unc_dim
+    }
+
+    /// Constrained output dimension (parameters + emits).
+    #[must_use]
+    pub fn constrained_dim(&self) -> usize {
+        self.param_names.len()
+    }
+
+    /// Stan-style 1-based parameter and emit names matching `draws_constrained`.
+    #[must_use]
+    pub fn param_names(&self) -> &[String] {
+        &self.param_names
+    }
+
+    /// Audited normalization provenance.
+    #[must_use]
+    pub fn provenance(&self) -> NormalizationProvenance {
+        self.provenance.clone()
+    }
+
+    /// Underlying [`ReducedPosterior`].
+    #[must_use]
+    pub fn posterior(&self) -> &Arc<ReducedPosterior> {
+        &self.posterior
+    }
+
+    /// Evaluates `(logp, grad, theta, log_jac)` at one or more unconstrained probes `q`
+    /// for automated differential parity checks against `BridgeStan` and `RefInterpreter`.
+    ///
+    /// # Errors
+    /// Returns an error string if any probe has the wrong dimension.
+    pub fn probe_unconstrained(
+        &self,
+        points: &[Vec<f64>],
+    ) -> Result<Vec<ParityProbeResult>, String> {
+        let dim = self.reduced_dim();
+        let mut scratch = ReducedScratch::default();
+        let mut results = Vec::with_capacity(points.len());
+        for q in points {
+            if q.len() != dim {
+                return Err(format!("probe length {} != reduced_dim {dim}", q.len()));
+            }
+            let mut grad = vec![0.0_f64; dim];
+            let outcome = self.posterior.eval_value_grad(q, &mut grad, &mut scratch);
+            let (theta, log_jac) = self
+                .posterior
+                .forward_transform(q)
+                .unwrap_or_else(|_| (Vec::new(), f64::NAN));
+            let (logp, status, message) = match outcome {
+                Outcome::Finite(v) => (Some(v), "finite".to_owned(), None),
+                Outcome::OutsideSupport => (None, "outside_support".to_owned(), None),
+                Outcome::Fault { message, .. } => (None, "fault".to_owned(), Some(message)),
+            };
+            results.push(ParityProbeResult {
+                q: q.clone(),
+                logp,
+                grad,
+                theta,
+                log_jac,
+                status,
+                message,
+            });
+        }
+        Ok(results)
+    }
+
+    /// Runs Cascade inference on the reduced target, reconstructs full constrained/unconstrained
+    /// draws and `emits`, and returns both [`BenchOutput`] and `approx_v2.bin`-ready chains.
+    ///
+    /// Handles `reduced_dim == 0` analytically before calling Cascade (which abstains on 0-D).
+    ///
+    /// # Errors
+    /// Returns an error string if reconstruction or thread-pool creation fails.
+    #[allow(clippy::too_many_lines)]
+    pub fn run(&self, cfg: &NativeRunConfig) -> Result<NativeRunResult, String> {
+        let n_chains = cfg.n_chains.max(1);
+        let draws_per_chain = cfg.draws_per_chain.max(2);
+        let reduced_dim = self.reduced_dim();
+        let plan = self.posterior.plan();
+        let model_hash = plan.model_hash.to_hex()[..16].to_owned();
+        let engine_name = match self.regime {
+            CascadeRegime::FullNative => "Cascade_Native",
+            CascadeRegime::Ported => "Cascade_Ported",
+            CascadeRegime::BlackBox => "Cascade_BlackBox",
+        }
+        .to_owned();
+
+        // Special case: 0-D exact elimination (all latents analytically marginalized).
+        if reduced_dim == 0 {
+            return self.run_exact_zero_dim(
+                cfg,
+                n_chains,
+                draws_per_chain,
+                &engine_name,
+                &model_hash,
+            );
+        }
+
+        let target =
+            ReducedPosteriorTarget::new(Arc::clone(&self.posterior), self.provenance.clone());
+        let threads_allow_par = !matches!(cfg.threads, Some(0 | 1));
+        let parallel_chains = cfg.parallel_chains.unwrap_or(threads_allow_par);
+        let output_contract =
+            if cfg.with_evidence && self.provenance == NormalizationProvenance::Exact {
+                OutputContract::IntegralEstimate
+            } else {
+                OutputContract::IndependentBatch
+            };
+
+        let cascade_cfg = CascadeConfig {
+            max_evals: cfg.max_evals,
+            max_seconds: cfg
+                .max_seconds
+                .and_then(|s| (s > 0.0 && s.is_finite()).then_some((s * 0.96).max(0.05))),
+            n_chains,
+            draws_per_chain,
+            warmup_frac: cfg.warmup_frac,
+            seed: cfg.seed,
+            parallel_chains,
+            output_contract,
+            force_kernel: cfg.force_kernel,
+            ..CascadeConfig::default()
+        };
+
+        let t_infer = Instant::now();
+        let out = if parallel_chains
+            && let Some(k) = cfg.threads
+            && k > 1
+        {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(k)
+                .build()
+                .map_err(|e| format!("build rayon thread pool ({k}): {e}"))?;
+            pool.install(|| run_cascade(&target, &cascade_cfg))
+        } else {
+            run_cascade(&target, &cascade_cfg)
+        };
+
+        let n_faults = target.faults();
+        let route = out
+            .diagnostics
+            .kernel
+            .map_or_else(|| "Abstained".to_owned(), |k| format!("{k:?}"));
+        let (log_z, log_z_se) = match &out.integral_estimate {
+            Some(ie) if ie.is_absolute_evidence => (ie.absolute_log_z_hat, Some(ie.log_z_mcse)),
+            _ => (None, None),
+        };
+
+        let t_recon = Instant::now();
+        let mut chains_constrained: Vec<Vec<Vec<f64>>> = Vec::new();
+        let mut draws_constrained: Vec<Vec<f64>> = Vec::new();
+        let mut draws_unconstrained: Vec<Vec<f64>> = Vec::new();
+        let abstained = out.abstained || out.n_chains() == 0 || out.draws_per_chain() < 2;
+
+        if !abstained {
+            let total_draws = out.n_chains() * out.draws_per_chain();
+            chains_constrained.reserve(out.n_chains());
+            draws_constrained.reserve(total_draws);
+            draws_unconstrained.reserve(total_draws);
+            for (c_idx, chain) in out.chains.iter().enumerate() {
+                let mut chain_c = Vec::with_capacity(chain.len());
+                for (d_idx, q) in chain.iter().enumerate() {
+                    let recon_seed = draw_reconstruct_seed(cfg.seed, c_idx, d_idx);
+                    let draw = self.posterior.reconstruct(q, recon_seed)?;
+                    let c_row = self.extract_constrained_row(&draw)?;
+                    let u_row = self.extract_unconstrained_row(q, &draw)?;
+                    chain_c.push(c_row.clone());
+                    draws_constrained.push(c_row);
+                    draws_unconstrained.push(u_row);
+                }
+                chains_constrained.push(chain_c);
+            }
+        }
+        let reconstruct_s = t_recon.elapsed().as_secs_f64();
+        let wall_time_s = t_infer.elapsed().as_secs_f64();
+
+        let ret_chains = chains_constrained.len();
+        let ret_draws = chains_constrained.first().map_or(0, Vec::len);
+        let evals_source = "native_engine_counter".to_owned();
+        let bench = BenchOutput {
+            engine: engine_name,
+            seed: cfg.seed,
+            unc_dim: self.unc_dim,
+            constrained_dim: self.param_names.len(),
+            param_names: self.param_names.clone(),
+            mir_level: Some(format!("NumPassStack(O{})", plan.optimize)),
+            route,
+            completed: !abstained,
+            wall_time_s,
+            n_evals: out.diagnostics.total_evals,
+            n_divergences: out.diagnostics.n_divergent,
+            log_z,
+            draws_constrained,
+            draws_unconstrained,
+            regime: self.regime.as_str().to_owned(),
+            optimize_level: plan.optimize,
+            reduced_dim,
+            passes_fired: self.passes_fired.clone(),
+            certificates_verified: self.certificates_verified,
+            model_hash: model_hash.clone(),
+            n_faults,
+            n_chains: ret_chains,
+            n_draws: ret_draws,
+            compile_s: self.compile_s,
+            reconstruct_s,
+            log_z_se,
+            evals_source: evals_source.clone(),
+        };
+
+        let worker_diagnostics = self.build_worker_diagnostics(
+            &out.diagnostics,
+            &bench,
+            &evals_source,
+            out.abstain_reason.as_deref(),
+        )?;
+
+        Ok(NativeRunResult {
+            bench,
+            chains_constrained,
+            log_weights: out.log_weights,
+            abstained,
+            abstain_reason: out.abstain_reason,
+            worker_diagnostics,
+        })
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn run_exact_zero_dim(
+        &self,
+        cfg: &NativeRunConfig,
+        n_chains: usize,
+        draws_per_chain: usize,
+        engine_name: &str,
+        model_hash: &str,
+    ) -> Result<NativeRunResult, String> {
+        let plan = self.posterior.plan();
+        let t_infer = Instant::now();
+        let mut scratch = ReducedScratch::default();
+        let outcome = self.posterior.eval_value(&[], &mut scratch);
+        let (logp, abstained, abstain_reason) = match outcome {
+            Outcome::Finite(v) if v.is_finite() => (Some(v), false, None),
+            Outcome::OutsideSupport => (
+                None,
+                true,
+                Some("0-D exact elimination evaluated outside support".to_owned()),
+            ),
+            Outcome::Finite(_) => (
+                None,
+                true,
+                Some("0-D exact elimination returned non-finite log-density".to_owned()),
+            ),
+            Outcome::Fault { message, .. } => (
+                None,
+                true,
+                Some(format!("0-D exact elimination fault: {message}")),
+            ),
+        };
+
+        let t_recon = Instant::now();
+        let mut chains_constrained = Vec::new();
+        let mut draws_constrained = Vec::new();
+        let mut draws_unconstrained = Vec::new();
+        if !abstained {
+            let total = n_chains * draws_per_chain;
+            chains_constrained.reserve(n_chains);
+            draws_constrained.reserve(total);
+            draws_unconstrained.reserve(total);
+            for c_idx in 0..n_chains {
+                let mut chain_c = Vec::with_capacity(draws_per_chain);
+                for d_idx in 0..draws_per_chain {
+                    let recon_seed = draw_reconstruct_seed(cfg.seed, c_idx, d_idx);
+                    let draw = self.posterior.reconstruct(&[], recon_seed)?;
+                    let c_row = self.extract_constrained_row(&draw)?;
+                    let u_row = self.extract_unconstrained_row(&[], &draw)?;
+                    chain_c.push(c_row.clone());
+                    draws_constrained.push(c_row);
+                    draws_unconstrained.push(u_row);
+                }
+                chains_constrained.push(chain_c);
+            }
+        }
+        let reconstruct_s = t_recon.elapsed().as_secs_f64();
+        let wall_time_s = t_infer.elapsed().as_secs_f64();
+        let (log_z, log_z_se) = match (logp, &self.provenance) {
+            (Some(v), NormalizationProvenance::Exact) => (Some(v), Some(0.0)),
+            _ => (None, None),
+        };
+        let evals_source = "exact_0d_analytic".to_owned();
+        let diag = CascadeDiagnostics {
+            cascade_version: "native-0d-exact".to_owned(),
+            output_contract: OutputContract::IndependentBatch,
+            dim: 0,
+            whitebox_active: true,
+            total_evals: 1,
+            max_evals: cfg.max_evals as u64,
+            sampling_seconds: reconstruct_s,
+            total_seconds: wall_time_s,
+            n_chains: chains_constrained.len(),
+            draws_per_chain: chains_constrained.first().map_or(0, Vec::len),
+            requested_draws_per_chain: draws_per_chain,
+            notes: vec!["0-D exact analytic elimination + conditional reconstruction".to_owned()],
+            ..CascadeDiagnostics::default()
+        };
+
+        let bench = BenchOutput {
+            engine: engine_name.to_owned(),
+            seed: cfg.seed,
+            unc_dim: self.unc_dim,
+            constrained_dim: self.param_names.len(),
+            param_names: self.param_names.clone(),
+            mir_level: Some(format!("NumPassStack(O{})", plan.optimize)),
+            route: "ExactElimination0D".to_owned(),
+            completed: !abstained,
+            wall_time_s,
+            n_evals: 1,
+            n_divergences: 0,
+            log_z,
+            draws_constrained,
+            draws_unconstrained,
+            regime: self.regime.as_str().to_owned(),
+            optimize_level: plan.optimize,
+            reduced_dim: 0,
+            passes_fired: self.passes_fired.clone(),
+            certificates_verified: self.certificates_verified,
+            model_hash: model_hash.to_owned(),
+            n_faults: u64::from(abstained),
+            n_chains: chains_constrained.len(),
+            n_draws: chains_constrained.first().map_or(0, Vec::len),
+            compile_s: self.compile_s,
+            reconstruct_s,
+            log_z_se,
+            evals_source: evals_source.clone(),
+        };
+
+        let worker_diagnostics =
+            self.build_worker_diagnostics(&diag, &bench, &evals_source, abstain_reason.as_deref())?;
+
+        Ok(NativeRunResult {
+            bench,
+            chains_constrained,
+            log_weights: None,
+            abstained,
+            abstain_reason,
+            worker_diagnostics,
+        })
+    }
+
+    fn build_worker_diagnostics(
+        &self,
+        diag: &CascadeDiagnostics,
+        bench: &BenchOutput,
+        evals_source: &str,
+        abstain_reason: Option<&str>,
+    ) -> Result<Value, String> {
+        let mut val =
+            serde_json::to_value(diag).map_err(|e| format!("serialize diagnostics: {e}"))?;
+        let Some(obj) = val.as_object_mut() else {
+            return Err("CascadeDiagnostics did not serialize to JSON object".to_owned());
+        };
+        obj.insert(
+            "coordinate_space".to_owned(),
+            Value::String("constrained".to_owned()),
+        );
+        obj.insert(
+            "param_names".to_owned(),
+            serde_json::to_value(&self.param_names).map_err(|e| e.to_string())?,
+        );
+        obj.insert("regime".to_owned(), Value::String(bench.regime.clone()));
+        obj.insert(
+            "access_contract".to_owned(),
+            Value::String(self.regime.access_contract().to_owned()),
+        );
+        obj.insert(
+            "evals_source".to_owned(),
+            Value::String(evals_source.to_owned()),
+        );
+        obj.insert(
+            "optimize_level".to_owned(),
+            Value::from(bench.optimize_level),
+        );
+        obj.insert("reduced_dim".to_owned(), Value::from(bench.reduced_dim));
+        obj.insert("original_dim".to_owned(), Value::from(self.unc_dim));
+        obj.insert(
+            "constrained_dim".to_owned(),
+            Value::from(bench.constrained_dim),
+        );
+        obj.insert(
+            "passes_fired".to_owned(),
+            serde_json::to_value(&bench.passes_fired).map_err(|e| e.to_string())?,
+        );
+        obj.insert(
+            "certificates_verified".to_owned(),
+            Value::from(bench.certificates_verified),
+        );
+        obj.insert(
+            "model_hash".to_owned(),
+            Value::String(bench.model_hash.clone()),
+        );
+        obj.insert("n_faults".to_owned(), Value::from(bench.n_faults));
+        obj.insert("compile_s".to_owned(), Value::from(bench.compile_s));
+        obj.insert("reconstruct_s".to_owned(), Value::from(bench.reconstruct_s));
+        obj.insert(
+            "normalization_provenance".to_owned(),
+            Value::String(format!("{:?}", self.provenance)),
+        );
+        if let Some(lz) = bench.log_z {
+            obj.insert("log_z".to_owned(), Value::from(lz));
+        }
+        if let Some(se) = bench.log_z_se {
+            obj.insert("log_z_se".to_owned(), Value::from(se));
+        }
+        if !self.import_warnings.is_empty() {
+            obj.insert(
+                "import_warnings".to_owned(),
+                serde_json::to_value(&self.import_warnings).map_err(|e| e.to_string())?,
+            );
+        }
+        if let Some(reason) = abstain_reason {
+            obj.insert(
+                "abstain_reason".to_owned(),
+                Value::String(reason.to_owned()),
+            );
+        }
+        // Mark whitebox_active true when any Pass 2..5 compiler pass fired.
+        let compiler_wb = bench.passes_fired.iter().any(|p| {
+            p.starts_with("pass2:")
+                || p.starts_with("pass3:")
+                || p.starts_with("pass4:")
+                || p.starts_with("pass5:")
+        });
+        obj.insert("whitebox_active".to_owned(), Value::Bool(compiler_wb));
+        Ok(val)
+    }
+
+    fn extract_constrained_row(&self, draw: &numenomics_model::Draw) -> Result<Vec<f64>, String> {
+        let mut row = Vec::with_capacity(self.output_slots.len());
+        for slot in &self.output_slots {
+            let vals = draw.values.get(&slot.var_name).ok_or_else(|| {
+                format!(
+                    "reconstructed draw missing parameter/emit `{}` (needed for `{}`)",
+                    slot.var_name, slot.stan_name
+                )
+            })?;
+            let &v = vals.get(slot.row_major_index).ok_or_else(|| {
+                format!(
+                    "reconstructed `{}` len {} out of bounds at index {} (shape {:?})",
+                    slot.var_name,
+                    vals.len(),
+                    slot.row_major_index,
+                    slot.shape
+                )
+            })?;
+            if !v.is_finite() {
+                return Err(format!(
+                    "non-finite reconstructed value for `{}`: {v}",
+                    slot.stan_name
+                ));
+            }
+            row.push(v);
+        }
+        Ok(row)
+    }
+
+    fn extract_unconstrained_row(
+        &self,
+        q: &[f64],
+        draw: &numenomics_model::Draw,
+    ) -> Result<Vec<f64>, String> {
+        let mut row = Vec::with_capacity(self.unc_dim);
+        for slot in &self.unc_slots {
+            if let Some((off, len)) = slot.surviving_q_range {
+                row.extend_from_slice(&q[off..off + len]);
+            } else {
+                let vals = draw.values.get(&slot.var_name).ok_or_else(|| {
+                    format!(
+                        "reconstructed draw missing real-support parameter `{}`",
+                        slot.var_name
+                    )
+                })?;
+                if vals.len() != slot.expected_len {
+                    return Err(format!(
+                        "unconstrained slot `{}` len {} != expected {}",
+                        slot.var_name,
+                        vals.len(),
+                        slot.expected_len
+                    ));
+                }
+                row.extend_from_slice(vals);
+            }
+        }
+        Ok(row)
+    }
+}
+
+fn verify_all_plan_certificates(plan: &CompiledPlan) -> Result<usize, String> {
+    let mut count = 0usize;
+    let mut cur = &plan.pre_density;
+    for hmm in &plan.hmm_marginals {
+        verify_certificate(cur, &hmm.rewrite.post, &hmm.certificate)
+            .map_err(|e| format!("HMM certificate replay failed: {e}"))?;
+        cur = &hmm.rewrite.post;
+        count += 1;
+    }
+    for elim in &plan.eliminations {
+        verify_certificate(cur, &elim.rewrite.post, &elim.certificate)
+            .map_err(|e| format!("LogQuad 1D certificate replay failed: {e}"))?;
+        cur = &elim.rewrite.post;
+        count += 1;
+    }
+    for mv in &plan.mv_eliminations {
+        verify_certificate(cur, &mv.rewrite.post, &mv.certificate)
+            .map_err(|e| format!("LogQuad MV certificate replay failed: {e}"))?;
+        cur = &mv.rewrite.post;
+        count += 1;
+    }
+    for nc in &plan.non_centerings {
+        verify_certificate(cur, &nc.rewrite.post, &nc.certificate)
+            .map_err(|e| format!("NonCenter certificate replay failed: {e}"))?;
+        cur = &nc.rewrite.post;
+        count += 1;
+    }
+    if cur.content_hash() != plan.post_constrained.content_hash() {
+        return Err(
+            "certificate chain terminal density hash does not match plan.post_constrained"
+                .to_owned(),
+        );
+    }
+    Ok(count)
+}
+
+fn resolve_shape(
+    model: &Model,
+    dims: &[numenomics_model::DimId],
+    data: &BoundData,
+) -> Result<Vec<usize>, String> {
+    let mut shape = Vec::with_capacity(dims.len());
+    for &did in dims {
+        let d = model
+            .dim(did)
+            .ok_or_else(|| format!("unknown dim {did:?}"))?;
+        let n = match &d.size {
+            Size::Static(n) => *n,
+            Size::Dynamic(name) => *data
+                .dim_sizes
+                .get(name)
+                .ok_or_else(|| format!("missing size for dynamic dimension `{name}`"))?,
+        };
+        shape.push(n);
+    }
+    Ok(shape)
+}
+
+fn push_stan_ordered_slots(
+    var_name: &str,
+    shape: &[usize],
+    slots: &mut Vec<OutputSlot>,
+    names: &mut Vec<String>,
+) {
+    match shape {
+        [] => {
+            slots.push(OutputSlot {
+                var_name: var_name.to_owned(),
+                shape: Vec::new(),
+                row_major_index: 0,
+                stan_name: var_name.to_owned(),
+            });
+            names.push(var_name.to_owned());
+        }
+        &[n] => {
+            for i in 0..n {
+                let stan_name = format!("{var_name}.{}", i + 1);
+                slots.push(OutputSlot {
+                    var_name: var_name.to_owned(),
+                    shape: vec![n],
+                    row_major_index: i,
+                    stan_name: stan_name.clone(),
+                });
+                names.push(stan_name);
+            }
+        }
+        &[rows, cols] => {
+            // Stan flattens 2D matrices column-major (`var.1.1`, `var.2.1`, ..., `var.r.c`),
+            // whereas `.num` stores tensors row-major (`row * cols + col`).
+            for col in 0..cols {
+                for row in 0..rows {
+                    let stan_name = format!("{var_name}.{}.{}", row + 1, col + 1);
+                    slots.push(OutputSlot {
+                        var_name: var_name.to_owned(),
+                        shape: vec![rows, cols],
+                        row_major_index: row * cols + col,
+                        stan_name: stan_name.clone(),
+                    });
+                    names.push(stan_name);
+                }
+            }
+        }
+        dims => {
+            let total: usize = dims.iter().product();
+            for flat in 0..total {
+                let mut rem = flat;
+                let mut coords = vec![0usize; dims.len()];
+                for axis in (0..dims.len()).rev() {
+                    coords[axis] = rem % dims[axis];
+                    rem /= dims[axis];
+                }
+                let suffix: Vec<String> = coords.iter().map(|c| (c + 1).to_string()).collect();
+                let stan_name = format!("{var_name}.{}", suffix.join("."));
+                slots.push(OutputSlot {
+                    var_name: var_name.to_owned(),
+                    shape: dims.to_vec(),
+                    row_major_index: flat,
+                    stan_name: stan_name.clone(),
+                });
+                names.push(stan_name);
+            }
+        }
+    }
+}
+
+fn build_output_slots(
+    plan: &CompiledPlan,
+    data: &BoundData,
+    include_stan_tp: bool,
+) -> Result<(Vec<OutputSlot>, Vec<String>), String> {
+    let mut slots = Vec::new();
+    let mut names = Vec::new();
+    let mut seen_vars: BTreeSet<String> = BTreeSet::new();
+
+    for var in &plan.model.vars {
+        if var.kind != VarKind::Param {
+            continue;
+        }
+        let shape = resolve_shape(&plan.model, &var.ty.dims, data)?;
+        push_stan_ordered_slots(&var.name, &shape, &mut slots, &mut names);
+        seen_vars.insert(var.name.clone());
+    }
+
+    for emit in &plan.model.emits {
+        if seen_vars.contains(&emit.name) {
+            continue;
+        }
+        let shape = resolve_shape(&plan.model, &emit.ty.dims, data)?;
+        push_stan_ordered_slots(&emit.name, &shape, &mut slots, &mut names);
+        seen_vars.insert(emit.name.clone());
+    }
+
+    if include_stan_tp {
+        for var in &plan.model.vars {
+            if var.kind == VarKind::Deterministic
+                && var.ty.dims.len() <= 1
+                && !matches!(var.ty.support, Support::Spd(_))
+                && !seen_vars.contains(&var.name)
+            {
+                let shape = resolve_shape(&plan.model, &var.ty.dims, data)?;
+                push_stan_ordered_slots(&var.name, &shape, &mut slots, &mut names);
+                seen_vars.insert(var.name.clone());
+            }
+        }
+    }
+
+    Ok((slots, names))
+}
+
+fn build_unconstrained_slots(
+    posterior: &ReducedPosterior,
+    data: &BoundData,
+) -> Result<(Vec<UnconstrainedSlot>, usize), String> {
+    let plan = posterior.plan();
+    let surviving: BTreeMap<&str, (usize, usize)> = posterior
+        .layout()
+        .vars
+        .iter()
+        .map(|v| (v.name.as_str(), (v.offset, v.len)))
+        .collect();
+
+    let mut slots = Vec::new();
+    let mut unc_dim = 0usize;
+    for var in &plan.model.vars {
+        if var.kind != VarKind::Param {
+            continue;
+        }
+        // Discrete finite latents have no continuous unconstrained coordinates.
+        if matches!(var.ty.support, Support::Finite(_)) {
+            continue;
+        }
+        if let Some(&(off, len)) = surviving.get(var.name.as_str()) {
+            slots.push(UnconstrainedSlot {
+                var_name: var.name.clone(),
+                surviving_q_range: Some((off, len)),
+                expected_len: len,
+            });
+            unc_dim += len;
+        } else {
+            let shape = resolve_shape(&plan.model, &var.ty.dims, data)?;
+            let len = shape
+                .iter()
+                .product::<usize>()
+                .max(usize::from(shape.is_empty()));
+            slots.push(UnconstrainedSlot {
+                var_name: var.name.clone(),
+                surviving_q_range: None,
+                expected_len: len,
+            });
+            unc_dim += len;
+        }
+    }
+    Ok((slots, unc_dim))
+}
+
+/// Deterministic, domain-separated per-`(root_seed, chain_idx, draw_idx)` reconstruction seed.
+fn draw_reconstruct_seed(root_seed: u64, chain_idx: usize, draw_idx: usize) -> u64 {
+    let mut z = root_seed
+        ^ (chain_idx as u64)
+            .wrapping_add(1)
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ (draw_idx as u64)
+            .wrapping_add(1)
+            .wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}

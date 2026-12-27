@@ -1,13 +1,17 @@
 //! Data-load sufficient statistics, fast reduced-space evaluator (`Posterior`/`Evaluator`),
 //! and exact Gaussian conditional reconstruction kernel `K(q, seed)` for Gate 2.
 
-use crate::plan::{CompiledPlan, resolve_dim_len};
+use crate::lower_density::{
+    EmitsEvaluator, LoweredDensity, compile_emits_evaluator, lower_post_constrained,
+};
+use crate::plan::{CompiledPlan, CoordinateSpace, resolve_dim_len_checked};
 use numenomics_cert::{CertWitness, ObsIndexSpec, ObsScaleSpec, classify_obs_scale};
 use numenomics_core::rng::{PhaseDomain, Substream};
 use numenomics_core::simd::cholesky_in_place;
 use numenomics_core::special::{
     HALF_LN_2PI, LN_PI, digamma, lgamma, log_sum_exp, sigmoid, softplus,
 };
+use numenomics_ir::DensityScratch;
 use numenomics_model::{
     Atom, BijectorKind, DimId, DistFamily, Draw, Evaluator, ExprId, ExprKind, FactorId, FactorKind,
     Facts, FaultKind, Layout, Literal, Outcome, Posterior, SourceSpan, Support, VarId, VarLayout,
@@ -272,6 +276,8 @@ enum PriorKind {
 struct PriorFactor {
     c_offset: usize,
     c_len: usize,
+    u_offset: usize,
+    is_unit_interval: bool,
     family: DistFamily,
     kind: PriorKind,
     span: SourceSpan,
@@ -457,6 +463,22 @@ impl VarBijector {
             Self::CholCorr { dim } => chol_corr_vjp(dim, u, x, grad_x, grad_u_out),
         }
     }
+
+    /// Pure Jacobian pullback `DT(u)^T grad_x` WITHOUT adding `d(log|det DT(u)|)/du`
+    /// (used in hybrid mode where `CompiledDensity` already includes Pass 6 bijector Jacobians).
+    fn vjp_no_jac(self, u: &[f64], x: &[f64], grad_x: &[f64], grad_u_out: &mut [f64]) {
+        if grad_x.iter().all(|&g| g == 0.0) {
+            grad_u_out.fill(0.0);
+            return;
+        }
+        self.vjp(u, x, grad_x, grad_u_out);
+        let zeros = vec![0.0_f64; grad_x.len()];
+        let mut jac_grad = vec![0.0_f64; grad_u_out.len()];
+        self.vjp(u, x, &zeros, &mut jac_grad);
+        for (gu, jg) in grad_u_out.iter_mut().zip(&jac_grad) {
+            *gu -= *jg;
+        }
+    }
 }
 
 /// Mapping between unconstrained sampling coordinates `q` and constrained state `theta`.
@@ -583,9 +605,21 @@ struct BlockDiagMvStats {
     sigma_offset: usize,
 }
 
+/// Reusable per-thread scratch buffers for allocation-free evaluation of [`ReducedPosterior`].
+#[derive(Debug, Default, Clone)]
+pub struct ReducedScratch {
+    cd: DensityScratch,
+    theta: Vec<f64>,
+    g_theta: Vec<f64>,
+    g_u_direct: Vec<f64>,
+    g_u_extra: Vec<f64>,
+}
+
 /// Data-bound reduced posterior produced by Gate 2 (`10,003 → 3 → 10,003`),
 /// Gate 4 Pass 5 automatic non-centering, Gate 7 Pass 3 HMM marginalization,
-/// and Gate 8 Pass 4 multivariate `BlockDiag(k)` varying-slopes elimination.
+/// Gate 8 Pass 4 multivariate `BlockDiag(k)` varying-slopes elimination,
+/// and general `CompiledDensity` lowering for arbitrary surviving factors and
+/// `compile_black_box` (Regime 3) execution.
 ///
 /// Implements [`Posterior`], evaluating the exact reduced marginal log-density
 /// (or non-centered joint log-density) and exact analytic gradient, and
@@ -604,6 +638,8 @@ pub struct ReducedPosterior {
     mv_blocks: Vec<BlockDiagMvStats>,
     nc_blocks: Vec<NonCenterBlock>,
     nc_obs: Vec<NonCenterObsFactor>,
+    compiled_general: Option<LoweredDensity>,
+    emits_eval: Option<EmitsEvaluator>,
 }
 
 impl ReducedPosterior {
@@ -616,6 +652,210 @@ impl ReducedPosterior {
     /// surviving factor (or modifier on one) has no evaluator. No factor is ever skipped.
     #[allow(clippy::too_many_lines)]
     pub fn bind(plan: CompiledPlan, data: &BoundData) -> Result<Self, String> {
+        let mut certified_pass34_factors: BTreeSet<FactorId> = BTreeSet::new();
+        for hmm in &plan.hmm_marginals {
+            if let CertWitness::HmmMarginal(w) = &hmm.certificate.witness {
+                certified_pass34_factors.insert(w.marginal_factor);
+            }
+        }
+        for elim in &plan.eliminations {
+            if let CertWitness::LogQuadBlockDiag(w) = &elim.certificate.witness {
+                certified_pass34_factors.insert(w.marginal_factor_id);
+            }
+        }
+        for mv in &plan.mv_eliminations {
+            if let CertWitness::LogQuadBlockDiagMv(w) = &mv.certificate.witness {
+                certified_pass34_factors.insert(w.marginal_factor);
+            }
+        }
+
+        // Try the zero-overhead specialized fast path first when all deterministics are
+        // Pass 5 non-centering bindings; fall back seamlessly to `CompiledDensity` lowering
+        // for arbitrary surviving factors, vector/matrix latents, dependent bounds, GPs,
+        // scans, ODEs, and `compile_black_box` (Regime 3).
+        // Never swallow hard data-validation errors (e.g. non-positive observed scales or
+        // invalid count data) into the general fallback.
+        let can_try_specialized =
+            plan.post_constrained.deterministic_vars.len() == plan.non_centerings.len();
+        if can_try_specialized {
+            match Self::bind_specialized(plan.clone(), data) {
+                Ok(mut spec) => {
+                    spec.emits_eval = compile_emits_evaluator(&spec.plan.model, data)?;
+                    return Ok(spec);
+                }
+                Err(err) if is_fatal_data_bind_error(&err) => return Err(err),
+                Err(_) => {}
+            }
+        }
+
+        Self::bind_general(plan, data, &certified_pass34_factors)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn bind_general(
+        plan: CompiledPlan,
+        data: &BoundData,
+        certified_pass34_factors: &BTreeSet<FactorId>,
+    ) -> Result<Self, String> {
+        let marginal_kernels = certified_marginal_kernels(&plan)?;
+        let mut seen_factor_ids = BTreeSet::new();
+        let mut seen_marginals = BTreeSet::new();
+        for f in &plan.post_constrained.factors {
+            if !seen_factor_ids.insert(f.id) {
+                return Err(format!(
+                    "duplicate factor id {:?} in post_constrained.factors",
+                    f.id
+                ));
+            }
+            if let Some(&expected_kernel) = marginal_kernels.get(&f.id) {
+                let FactorKind::Potential { expr, .. } = &f.kind else {
+                    return Err(format!(
+                        "certified marginal factor {:?} must be a Potential, got {}",
+                        f.id,
+                        factor_kind_name(&f.kind)
+                    ));
+                };
+                if !f.plates.is_empty() || f.modifier.is_some() {
+                    return Err(format!(
+                        "certified marginal factor {:?} must have empty plates and no modifier",
+                        f.id
+                    ));
+                }
+                let matches_kernel = plan.post_constrained.exprs.get(*expr).is_some_and(|node| {
+                    matches!(
+                        &node.kind,
+                        ExprKind::Call { kernel, .. } if kernel.0 == expected_kernel
+                    )
+                });
+                if !matches_kernel {
+                    return Err(format!(
+                        "certified marginal factor {:?} does not match expected kernel `{expected_kernel}`",
+                        f.id
+                    ));
+                }
+                seen_marginals.insert(f.id);
+            }
+        }
+        if seen_marginals.len() != marginal_kernels.len() {
+            return Err(format!(
+                "missing certified marginal factor(s) in post_constrained.factors (found {}, expected {})",
+                seen_marginals.len(),
+                marginal_kernels.len()
+            ));
+        }
+
+        let lowered = lower_post_constrained(&plan, data, certified_pass34_factors)?;
+        let unconstrained = plan.coordinates == CoordinateSpace::Unconstrained;
+
+        let mut vars = Vec::with_capacity(lowered.vars.len());
+        let mut var_c_offset_map: BTreeMap<VarId, usize> = BTreeMap::new();
+        for lv in &lowered.vars {
+            var_c_offset_map.insert(lv.id, lv.c_offset);
+            vars.push(VarLayout {
+                name: lv.name.clone(),
+                dims: lv.dims.clone(),
+                shape: lv.shape.clone(),
+                offset: lv.u_offset,
+                len: lv.u_len,
+            });
+        }
+        let constrained_dim = lowered.total_c_dim;
+        let layout = Layout {
+            vars,
+            total_dim: lowered.total_u_dim,
+            unconstrained,
+        };
+
+        // Pass 5 non-centering reconstruction descriptors (log-density & grad are inside `lowered`).
+        let mut nc_blocks = Vec::with_capacity(plan.non_centerings.len());
+        for nc in &plan.non_centerings {
+            let group_count = resolve_dim_len_checked(&plan.model, nc.plate_dim, &data.dim_sizes)?;
+            let z_offset = var_c_offset_map[&nc.non_centered_var];
+            let loc = resolve_scalar_expr(&plan, nc.loc, &var_c_offset_map, data)?;
+            let scale = resolve_scalar_expr(&plan, nc.scale, &var_c_offset_map, data)?;
+            nc_blocks.push(NonCenterBlock {
+                centered_name: nc.centered_name.clone(),
+                z_offset,
+                group_count,
+                loc,
+                scale,
+            });
+        }
+
+        // Bind any Pass 3 HMM and Pass 4 1D/MV blocks for hybrid models.
+        let hmm_blocks = bind_hmm_blocks(&plan, &var_c_offset_map, data)?;
+        let blocks = bind_1d_blocks(&plan, &var_c_offset_map, data)?;
+        let mut mv_blocks = Vec::with_capacity(plan.mv_eliminations.len());
+        for mv in &plan.mv_eliminations {
+            mv_blocks.push(bind_mv_block(mv, &plan, &var_c_offset_map, data)?);
+        }
+
+        // Build `storage` for all surviving variables whenever all bijectors have
+        // static/data bounds (used by `inverse_transform` and hybrid Pass 3/4 VJP).
+        let mut storage = Vec::new();
+        let bijector_map: BTreeMap<VarId, &BijectorKind> = plan
+            .bijectors
+            .iter()
+            .map(|bt| (bt.var, &bt.bijector))
+            .collect();
+        let mut storage_ok = true;
+        for (v, lv) in plan.post_constrained.state_vars.iter().zip(&lowered.vars) {
+            let bij_res = if !unconstrained {
+                Ok(VarBijector::Identity)
+            } else if let Some(&bij_kind) = bijector_map.get(&v.id) {
+                resolve_var_bijector(&plan, data, &v.name, lv.c_len, bij_kind)
+            } else {
+                Ok(VarBijector::Identity)
+            };
+            match bij_res {
+                Ok(bijector) => storage.push(VarStorage {
+                    name: lv.name.clone(),
+                    c_offset: lv.c_offset,
+                    c_len: lv.c_len,
+                    u_offset: lv.u_offset,
+                    u_len: lv.u_len,
+                    bijector,
+                }),
+                Err(e) => {
+                    if !hmm_blocks.is_empty() || !blocks.is_empty() || !mv_blocks.is_empty() {
+                        return Err(e);
+                    }
+                    storage_ok = false;
+                    break;
+                }
+            }
+        }
+        if !storage_ok {
+            storage.clear();
+        }
+
+        let emits_eval = compile_emits_evaluator(&plan.model, data)?;
+        let facts = Facts {
+            plate_count: plan.model.dims.len(),
+            has_discrete_latents: false,
+            notes: vec![plan.explain(&data.dim_sizes)],
+        };
+
+        Ok(Self {
+            plan,
+            layout,
+            constrained_dim,
+            facts,
+            storage,
+            priors: Vec::new(),
+            iid_normal_obs: Vec::new(),
+            hmm_blocks,
+            blocks,
+            mv_blocks,
+            nc_blocks,
+            nc_obs: Vec::new(),
+            compiled_general: Some(lowered),
+            emits_eval,
+        })
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn bind_specialized(plan: CompiledPlan, data: &BoundData) -> Result<Self, String> {
         let mut vars = Vec::new();
         let mut storage = Vec::new();
         let mut var_c_offset_map: BTreeMap<VarId, usize> = BTreeMap::new();
@@ -634,7 +874,7 @@ impl ReducedPosterior {
             .map(|nc| nc.std_prior_factor_id)
             .collect();
 
-        let unconstrained = plan.optimize >= 6;
+        let unconstrained = plan.coordinates == CoordinateSpace::Unconstrained;
         let bijector_map: BTreeMap<VarId, &BijectorKind> = plan
             .bijectors
             .iter()
@@ -642,11 +882,16 @@ impl ReducedPosterior {
             .collect();
 
         for v in &plan.post_constrained.state_vars {
-            let shape: Vec<usize> =
-                v.ty.dims
-                    .iter()
-                    .map(|&d| resolve_dim_len(&plan.model, d, &data.dim_sizes))
-                    .collect();
+            if matches!(v.ty.support, Support::Finite(_)) {
+                return Err(format!(
+                    "ReducedPosterior cannot bind un-marginalized discrete finite latent `{}`",
+                    v.name
+                ));
+            }
+            let mut shape = Vec::with_capacity(v.ty.dims.len());
+            for &d in &v.ty.dims {
+                shape.push(resolve_dim_len_checked(&plan.model, d, &data.dim_sizes)?);
+            }
             let c_len: usize = shape
                 .iter()
                 .product::<usize>()
@@ -662,13 +907,7 @@ impl ReducedPosterior {
                 VarBijector::Identity
             } else if let Some(&bij_kind) = bijector_map.get(&v.id) {
                 resolve_var_bijector(&plan, data, &v.name, c_len, bij_kind)?
-            } else if matches!(v.ty.support, Support::Real | Support::Finite(_)) {
-                if c_len != 1 && v.ty.support != Support::Real {
-                    return Err(format!(
-                        "ReducedPosterior currently supports scalar surviving params, unconstrained Real vectors, Pass 5 non-centered vectors, or Pass 6 vector bijectors; `{}` has len {c_len}",
-                        v.name
-                    ));
-                }
+            } else if matches!(v.ty.support, Support::Real) {
                 VarBijector::Identity
             } else {
                 return Err(format!(
@@ -710,7 +949,7 @@ impl ReducedPosterior {
         let mut nc_blocks = Vec::with_capacity(plan.non_centerings.len());
         let mut nc_centered_to_idx: BTreeMap<VarId, usize> = BTreeMap::new();
         for (b_idx, nc) in plan.non_centerings.iter().enumerate() {
-            let group_count = resolve_dim_len(&plan.model, nc.plate_dim, &data.dim_sizes);
+            let group_count = resolve_dim_len_checked(&plan.model, nc.plate_dim, &data.dim_sizes)?;
             let z_offset = var_c_offset_map[&nc.non_centered_var];
             let loc = resolve_scalar_expr(&plan, nc.loc, &var_c_offset_map, data)?;
             let scale = resolve_scalar_expr(&plan, nc.scale, &var_c_offset_map, data)?;
@@ -827,15 +1066,17 @@ impl ReducedPosterior {
                     nc_obs.push(obs_factor);
                     continue;
                 }
-                if let Some(iid_obs) = bind_iid_normal_obs_factor(
-                    &plan,
-                    f,
-                    *family,
-                    *value,
-                    args,
-                    &var_c_offset_map,
-                    data,
-                )? {
+                if plan.optimize >= 2
+                    && let Some(iid_obs) = bind_iid_normal_obs_factor(
+                        &plan,
+                        f,
+                        *family,
+                        *value,
+                        args,
+                        &var_c_offset_map,
+                        data,
+                    )?
+                {
                     iid_normal_obs.push(iid_obs);
                     continue;
                 }
@@ -900,9 +1141,16 @@ impl ReducedPosterior {
                     ));
                 }
             };
+            #[allow(clippy::float_cmp)]
+            let is_unit_interval = matches!(
+                st.bijector,
+                VarBijector::IntervalLogit(lo, hi) if lo == 0.0 && hi == 1.0
+            );
             priors.push(PriorFactor {
                 c_offset: st.c_offset,
                 c_len: st.c_len,
+                u_offset: st.u_offset,
+                is_unit_interval,
                 family: *family,
                 kind,
                 span: f.span,
@@ -917,140 +1165,10 @@ impl ReducedPosterior {
         }
 
         // Bind Pass 3 exact HMM marginalized blocks (forward algorithm + FFBS)
-        let mut hmm_blocks = Vec::with_capacity(plan.hmm_marginals.len());
-        for hmm in &plan.hmm_marginals {
-            let time_len = resolve_dim_len(&plan.model, hmm.time_dim, &data.dim_sizes);
-            let state_count = resolve_dim_len(&plan.model, hmm.state_dim, &data.dim_sizes);
-            let y = data
-                .reals
-                .get(&hmm.obs_var_name)
-                .ok_or_else(|| format!("missing HMM observed data `{}`", hmm.obs_var_name))?;
-            if y.len() != time_len {
-                return Err(format!(
-                    "HMM observed `{}` len {} != seq dim `{}` len {time_len}",
-                    hmm.obs_var_name,
-                    y.len(),
-                    hmm.time_dim_name
-                ));
-            }
-            let pi_offset = *var_c_offset_map
-                .get(&hmm.init_probs_var)
-                .ok_or_else(|| format!("missing HMM init probs var `{}`", hmm.init_probs_name))?;
-            let trans_offset = *var_c_offset_map
-                .get(&hmm.trans_var)
-                .ok_or_else(|| format!("missing HMM transition var `{}`", hmm.trans_name))?;
-            let mu_offset = *var_c_offset_map
-                .get(&hmm.emission_mu_var)
-                .ok_or_else(|| format!("missing HMM emission mu var `{}`", hmm.emission_mu_name))?;
-            let sigma = if let Some(&offset) = var_c_offset_map.get(&hmm.emission_sigma_var) {
-                HmmSigmaRef::State {
-                    offset,
-                    per_state: hmm.emission_sigma_per_state,
-                }
-            } else {
-                let sigma_vals = data.reals.get(&hmm.emission_sigma_name).ok_or_else(|| {
-                    format!(
-                        "missing HMM emission sigma binding `{}`",
-                        hmm.emission_sigma_name
-                    )
-                })?;
-                let expected = if hmm.emission_sigma_per_state {
-                    state_count
-                } else {
-                    1
-                };
-                if sigma_vals.len() != expected {
-                    return Err(format!(
-                        "HMM sigma data `{}` len {} != expected {expected}",
-                        hmm.emission_sigma_name,
-                        sigma_vals.len()
-                    ));
-                }
-                if sigma_vals.iter().any(|&v| v <= 0.0 || !v.is_finite()) {
-                    return Err(format!(
-                        "HMM sigma data `{}` must be strictly positive",
-                        hmm.emission_sigma_name
-                    ));
-                }
-                HmmSigmaRef::Data {
-                    values: sigma_vals.clone(),
-                    per_state: hmm.emission_sigma_per_state,
-                }
-            };
-            hmm_blocks.push(HmmBlock {
-                discrete_name: hmm.discrete_name.clone(),
-                time_len,
-                state_count,
-                pi_offset,
-                trans_offset,
-                mu_offset,
-                sigma,
-                y: y.clone(),
-            });
-        }
+        let hmm_blocks = bind_hmm_blocks(&plan, &var_c_offset_map, data)?;
 
         // Compute Pass 2 sufficient statistics ONCE for each eliminated BlockDiag block
-        let mut blocks = Vec::with_capacity(plan.eliminations.len());
-        for elim in &plan.eliminations {
-            let group_count = resolve_dim_len(&plan.model, elim.plate_dim, &data.dim_sizes);
-            let y = data
-                .reals
-                .get(&elim.obs_var_name)
-                .ok_or_else(|| format!("missing observed data `{}`", elim.obs_var_name))?;
-
-            let group_idx = match &elim.obs_index {
-                ObsIndexSpec::DirectPlate => (0..group_count).collect(),
-                ObsIndexSpec::IndexedMap { obs_dim, .. } => {
-                    let obs_count = resolve_dim_len(&plan.model, *obs_dim, &data.dim_sizes);
-                    let im_name = elim
-                        .index_map_name
-                        .as_deref()
-                        .ok_or_else(|| "missing index map name".to_owned())?;
-                    bind_index_map(data, im_name, obs_count, &elim.plate_dim_name, group_count)?
-                }
-            };
-            if y.len() != group_idx.len() {
-                return Err(format!(
-                    "observed `{}` len {} != plate dim `{}` len {}",
-                    elim.obs_var_name,
-                    y.len(),
-                    elim.obs_dim_name,
-                    group_idx.len()
-                ));
-            }
-
-            let scale = bind_obs_scale(
-                &plan,
-                elim.obs_sd,
-                elim.plate_dim,
-                &elim.obs_index,
-                &group_idx,
-                group_count,
-                &var_c_offset_map,
-                data,
-            )?;
-            let mut groups = vec![CenteredStats::default(); group_count];
-            for (i, (&g, &yi)) in group_idx.iter().zip(y).enumerate() {
-                let sd = match &scale {
-                    ObsScale::Shared(_) => 1.0,
-                    ObsScale::Known(sds) => sds[i],
-                };
-                groups[g]
-                    .push(yi, sd)
-                    .map_err(|e| format!("observed `{}` at {i}: {e}", elim.obs_var_name))?;
-            }
-
-            blocks.push(BlockSuffStats {
-                eliminated_name: elim.eliminated_name.clone(),
-                groups,
-                prior_mean: resolve_scalar_expr(&plan, elim.prior_mean, &var_c_offset_map, data)?,
-                prior_sd: resolve_scalar_expr(&plan, elim.prior_sd, &var_c_offset_map, data)?,
-                obs_sd: match scale {
-                    ObsScale::Shared(sd) => sd,
-                    ObsScale::Known(_) => ScalarParamRef::Const(1.0),
-                },
-            });
-        }
+        let blocks = bind_1d_blocks(&plan, &var_c_offset_map, data)?;
 
         // Compute Pass 2 k×k sufficient statistics ONCE for each eliminated mv BlockDiag block
         let mut mv_blocks = Vec::with_capacity(plan.mv_eliminations.len());
@@ -1077,6 +1195,8 @@ impl ReducedPosterior {
             mv_blocks,
             nc_blocks,
             nc_obs,
+            compiled_general: None,
+            emits_eval: None,
         })
     }
 
@@ -1129,6 +1249,12 @@ impl ReducedPosterior {
                 self.constrained_dim,
                 theta.len()
             ));
+        }
+        if self.constrained_dim > 0 && self.storage.is_empty() {
+            return Err(
+                "inverse_transform is not available for parameter-dependent support bounds"
+                    .to_owned(),
+            );
         }
         let mut q = vec![0.0_f64; self.layout.total_dim];
         for st in &self.storage {
@@ -1265,6 +1391,15 @@ impl ReducedPosterior {
                 return Err("non-finite coordinate in q".into());
             }
         }
+        if let Some(lowered) = &self.compiled_general {
+            let mut out = vec![0.0; self.constrained_dim + 1];
+            lowered.forward_map.eval(q, &mut out);
+            if out.iter().any(|v| !v.is_finite()) {
+                return Err("non-finite constrained transform output".into());
+            }
+            let log_jac = out.pop().unwrap_or(0.0);
+            return Ok((out, log_jac));
+        }
         let mut theta = vec![0.0; self.constrained_dim];
         let mut log_jac = 0.0;
         for st in &self.storage {
@@ -1275,15 +1410,14 @@ impl ReducedPosterior {
         Ok((theta, log_jac))
     }
 
-    #[allow(clippy::too_many_lines)]
-    fn eval_value_grad_impl(&self, q: &[f64], g_out: &mut [f64]) -> Outcome {
+    /// Evaluates log-density only (without computing gradients) using reusable `scratch`.
+    pub fn eval_value(&self, q: &[f64], scratch: &mut ReducedScratch) -> Outcome {
         let u_dim = self.layout.total_dim;
-        let c_dim = self.constrained_dim;
-        if q.len() != u_dim || g_out.len() != u_dim {
+        if q.len() != u_dim {
             return Outcome::Fault {
                 site: self.plan.model.span,
                 kind: FaultKind::DimensionMismatch,
-                message: format!("expected len {u_dim}, got ({}, {})", q.len(), g_out.len()),
+                message: format!("expected len {u_dim}, got {}", q.len()),
             };
         }
         for &qi in q {
@@ -1299,8 +1433,189 @@ impl ReducedPosterior {
                 };
             }
         }
+        if let Some(lowered) = &self.compiled_general {
+            if lowered.always_outside_support {
+                return Outcome::OutsideSupport;
+            }
+            let mut lp = lowered.compiled.log_density(q, &mut scratch.cd);
+            if !lp.is_finite() {
+                return Outcome::OutsideSupport;
+            }
+            if !self.hmm_blocks.is_empty() || !self.blocks.is_empty() || !self.mv_blocks.is_empty()
+            {
+                if scratch.theta.len() != self.constrained_dim + 1 {
+                    scratch.theta.resize(self.constrained_dim + 1, 0.0);
+                }
+                if scratch.g_theta.len() != self.constrained_dim {
+                    scratch.g_theta.resize(self.constrained_dim, 0.0);
+                }
+                scratch.g_theta.fill(0.0);
+                lowered.forward_map.eval(q, &mut scratch.theta);
+                match self.eval_pass34_blocks(
+                    &scratch.theta[..self.constrained_dim],
+                    &mut scratch.g_theta,
+                ) {
+                    Ok(extra) => lp += extra,
+                    Err(o) => return o,
+                }
+            }
+            return if lp.is_finite() {
+                Outcome::Finite(lp)
+            } else {
+                Outcome::OutsideSupport
+            };
+        }
+        if scratch.g_u_extra.len() != u_dim {
+            scratch.g_u_extra.resize(u_dim, 0.0);
+        }
+        let mut g_tmp = core::mem::take(&mut scratch.g_u_extra);
+        let res = self.eval_value_grad(q, &mut g_tmp, scratch);
+        scratch.g_u_extra = g_tmp;
+        res
+    }
 
-        let mut theta = vec![0.0; c_dim];
+    /// Evaluates log-density and exact analytic gradient using reusable `scratch`
+    /// (zero heap allocations on the hot path once `scratch` is warmed up).
+    pub fn eval_value_grad(
+        &self,
+        q: &[f64],
+        g_out: &mut [f64],
+        scratch: &mut ReducedScratch,
+    ) -> Outcome {
+        let u_dim = self.layout.total_dim;
+        if q.len() != u_dim || g_out.len() != u_dim {
+            return Outcome::Fault {
+                site: self.plan.model.span,
+                kind: FaultKind::DimensionMismatch,
+                message: format!("expected len {u_dim}, got ({}, {})", q.len(), g_out.len()),
+            };
+        }
+        for &qi in q {
+            if !qi.is_finite() {
+                g_out.fill(0.0);
+                return Outcome::Fault {
+                    site: self.plan.model.span,
+                    kind: if qi.is_nan() {
+                        FaultKind::NaN
+                    } else {
+                        FaultKind::Infinity
+                    },
+                    message: "non-finite input coordinate".into(),
+                };
+            }
+        }
+        if let Some(lowered) = &self.compiled_general {
+            if lowered.always_outside_support {
+                g_out.fill(0.0);
+                return Outcome::OutsideSupport;
+            }
+            let mut lp = lowered.compiled.log_density_grad(q, g_out, &mut scratch.cd);
+            if !lp.is_finite() {
+                g_out.fill(0.0);
+                return Outcome::OutsideSupport;
+            }
+            if !self.hmm_blocks.is_empty() || !self.blocks.is_empty() || !self.mv_blocks.is_empty()
+            {
+                if scratch.theta.len() != self.constrained_dim + 1 {
+                    scratch.theta.resize(self.constrained_dim + 1, 0.0);
+                }
+                if scratch.g_theta.len() != self.constrained_dim {
+                    scratch.g_theta.resize(self.constrained_dim, 0.0);
+                }
+                if scratch.g_u_extra.len() != u_dim {
+                    scratch.g_u_extra.resize(u_dim, 0.0);
+                }
+                scratch.g_theta.fill(0.0);
+                lowered.forward_map.eval(q, &mut scratch.theta);
+                match self.eval_pass34_blocks(
+                    &scratch.theta[..self.constrained_dim],
+                    &mut scratch.g_theta,
+                ) {
+                    Ok(extra) => lp += extra,
+                    Err(o) => {
+                        g_out.fill(0.0);
+                        return o;
+                    }
+                }
+                for st in &self.storage {
+                    let u_slice = &q[st.u_offset..st.u_offset + st.u_len];
+                    let x_slice = &scratch.theta[st.c_offset..st.c_offset + st.c_len];
+                    let grad_x = &scratch.g_theta[st.c_offset..st.c_offset + st.c_len];
+                    let grad_u = &mut scratch.g_u_extra[st.u_offset..st.u_offset + st.u_len];
+                    st.bijector.vjp_no_jac(u_slice, x_slice, grad_x, grad_u);
+                    for (dst, &add) in g_out[st.u_offset..st.u_offset + st.u_len]
+                        .iter_mut()
+                        .zip(grad_u.iter())
+                    {
+                        *dst += add;
+                    }
+                }
+            }
+            if !lp.is_finite() || g_out.iter().any(|g| !g.is_finite()) {
+                g_out.fill(0.0);
+                return Outcome::Fault {
+                    site: self.plan.model.span,
+                    kind: FaultKind::NaN,
+                    message: "non-finite compiled density or gradient".into(),
+                };
+            }
+            return Outcome::Finite(lp);
+        }
+        self.eval_value_grad_specialized(q, g_out, scratch)
+    }
+
+    fn eval_pass34_blocks(&self, theta: &[f64], g_theta: &mut [f64]) -> Result<f64, Outcome> {
+        let mut logp = 0.0_f64;
+        for hmm in &self.hmm_blocks {
+            logp += hmm_forward_val_grad(hmm, theta, g_theta)?;
+        }
+        for blk in &self.blocks {
+            let Some((mu, tau, sigma)) = blk.hyperparameters(theta) else {
+                return Err(Outcome::OutsideSupport);
+            };
+            let mut total = GroupMarginal::default();
+            for group in &blk.groups {
+                let marg = group.marginal(mu, tau, sigma);
+                total.logp += marg.logp;
+                total.d_mu += marg.d_mu;
+                total.d_tau += marg.d_tau;
+                total.d_sigma += marg.d_sigma;
+            }
+            logp += total.logp;
+            blk.prior_mean.add_grad(total.d_mu, g_theta);
+            blk.prior_sd.add_grad(total.d_tau, g_theta);
+            blk.obs_sd.add_grad(total.d_sigma, g_theta);
+        }
+        for mv in &self.mv_blocks {
+            logp += mv_block_val_grad(mv, theta, g_theta, self.plan.model.span)?;
+        }
+        Ok(logp)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn eval_value_grad_specialized(
+        &self,
+        q: &[f64],
+        g_out: &mut [f64],
+        scratch: &mut ReducedScratch,
+    ) -> Outcome {
+        let u_dim = self.layout.total_dim;
+        let c_dim = self.constrained_dim;
+        if scratch.theta.len() != c_dim {
+            scratch.theta.resize(c_dim, 0.0);
+        }
+        if scratch.g_theta.len() != c_dim {
+            scratch.g_theta.resize(c_dim, 0.0);
+        }
+        if scratch.g_u_direct.len() != u_dim {
+            scratch.g_u_direct.resize(u_dim, 0.0);
+        }
+        scratch.g_theta.fill(0.0);
+        scratch.g_u_direct.fill(0.0);
+
+        let theta = scratch.theta.as_mut_slice();
+        let g_theta = scratch.g_theta.as_mut_slice();
+        let g_u_direct = scratch.g_u_direct.as_mut_slice();
         let mut logp = 0.0;
 
         for st in &self.storage {
@@ -1318,21 +1633,44 @@ impl ReducedPosterior {
             }
         }
 
-        let mut g_theta = vec![0.0; c_dim];
-
         // 1. Surviving priors (scalar, elementwise broadcast, Dirichlet, LKJ Cholesky)
+        // Accumulates exact gradients into BOTH the variable value AND all parameter-dependent args.
         for pr in &self.priors {
             match &pr.kind {
                 PriorKind::Elementwise(args) => {
                     for k in 0..pr.c_len {
                         let c_idx = pr.c_offset + k;
                         let x = theta[c_idx];
-                        match scalar_prior_val_grad(pr.family, x, args, &theta, pr.span) {
+                        if pr.family == DistFamily::Beta && pr.is_unit_interval {
+                            let u_val = q[pr.u_offset + k];
+                            let alpha = args[0].eval(theta);
+                            let beta = args[1].eval(theta);
+                            if alpha <= 0.0 || beta <= 0.0 {
+                                return Outcome::OutsideSupport;
+                            }
+                            // Saturation-safe Beta log-density directly in logit coordinates:
+                            // ln x = -softplus(-u), ln(1 - x) = -softplus(u),
+                            // and d/du [(a-1) ln x + (b-1) ln(1-x)] = (a-1)*sigmoid(-u) - (b-1)*sigmoid(u).
+                            // (The bijector log-Jacobian `ln sigma(u) + ln sigma(-u)` and its
+                            // derivative `1 - 2*sigma(u)` are handled by the Pass 6 bijector.)
+                            let ln_x = -softplus(-u_val);
+                            let ln_1mx = -softplus(u_val);
+                            logp += lgamma(alpha + beta) - lgamma(alpha) - lgamma(beta)
+                                + (alpha - 1.0) * ln_x
+                                + (beta - 1.0) * ln_1mx;
+                            g_u_direct[pr.u_offset + k] +=
+                                (alpha - 1.0) * sigmoid(-u_val) - (beta - 1.0) * sigmoid(u_val);
+                            let dg_ab = digamma(alpha + beta);
+                            args[0].add_grad(dg_ab - digamma(alpha) + ln_x, g_theta);
+                            args[1].add_grad(dg_ab - digamma(beta) + ln_1mx, g_theta);
+                            continue;
+                        }
+                        match scalar_prior_val_grad(pr.family, x, args, theta, pr.span) {
                             Ok(prior) => {
                                 logp += prior.logp;
                                 g_theta[c_idx] += prior.d_x;
                                 for (&arg, d_arg) in args.iter().zip(prior.d_args) {
-                                    arg.add_grad(d_arg, &mut g_theta);
+                                    arg.add_grad(d_arg, g_theta);
                                 }
                             }
                             Err(outcome) => return outcome,
@@ -1415,8 +1753,8 @@ impl ReducedPosterior {
         // 2b. Surviving observed likelihoods referencing non-centered latents
         for obs in &self.nc_obs {
             let blk = &self.nc_blocks[obs.block_idx];
-            let loc = blk.loc.eval(&theta);
-            let scale = blk.scale.eval(&theta);
+            let loc = blk.loc.eval(theta);
+            let scale = blk.scale.eval(theta);
             if scale <= 0.0 {
                 return Outcome::OutsideSupport;
             }
@@ -1458,7 +1796,7 @@ impl ReducedPosterior {
                     for (i, (&g, &yi)) in obs.group_idx.iter().zip(&obs.y).enumerate() {
                         let sd = match scale_ref {
                             ObsScale::Known(sds) => sds[i],
-                            ObsScale::Shared(sr) => sr.eval(&theta),
+                            ObsScale::Shared(sr) => sr.eval(theta),
                         };
                         if sd <= 0.0 {
                             return Outcome::OutsideSupport;
@@ -1475,7 +1813,7 @@ impl ReducedPosterior {
                         d_sigma += (diff * diff * inv_sd2 - 1.0) / sd;
                     }
                     if let ObsScale::Shared(sr) = scale_ref {
-                        sr.add_grad(d_sigma, &mut g_theta);
+                        sr.add_grad(d_sigma, g_theta);
                     }
                 }
                 other => {
@@ -1489,56 +1827,27 @@ impl ReducedPosterior {
                     };
                 }
             }
-            blk.loc.add_grad(d_loc, &mut g_theta);
-            blk.scale.add_grad(d_scale, &mut g_theta);
+            blk.loc.add_grad(d_loc, g_theta);
+            blk.scale.add_grad(d_scale, g_theta);
         }
 
-        // 2b2. Surviving iid scalar Normal observations (O(1) sufficient stats)
+        // 2b2. Surviving iid scalar Normal observations (O(1) centered sufficient stats)
         for obs in &self.iid_normal_obs {
-            let mu = obs.mu.eval(&theta);
-            let sigma = obs.sigma.eval(&theta);
+            let mu = obs.mu.eval(theta);
+            let sigma = obs.sigma.eval(theta);
             if sigma <= 0.0 {
                 return Outcome::OutsideSupport;
             }
             let lik = obs.stats.log_density(mu, sigma);
             logp += lik.logp;
-            obs.mu.add_grad(lik.d_mu, &mut g_theta);
-            obs.sigma.add_grad(lik.d_sigma, &mut g_theta);
+            obs.mu.add_grad(lik.d_mu, g_theta);
+            obs.sigma.add_grad(lik.d_sigma, g_theta);
         }
 
-        // 2c. Pass 3 exact HMM forward algorithm marginal likelihood + reverse-mode analytic grad
-        for hmm in &self.hmm_blocks {
-            match hmm_forward_val_grad(hmm, &theta, &mut g_theta) {
-                Ok(hmm_lp) => logp += hmm_lp,
-                Err(outcome) => return outcome,
-            }
-        }
-
-        // 3. Eliminated BlockDiag LogQuad marginal log-density + exact analytic gradient
-        for blk in &self.blocks {
-            let Some((mu, tau, sigma)) = blk.hyperparameters(&theta) else {
-                return Outcome::OutsideSupport;
-            };
-            let mut total = GroupMarginal::default();
-            for group in &blk.groups {
-                let marg = group.marginal(mu, tau, sigma);
-                total.logp += marg.logp;
-                total.d_mu += marg.d_mu;
-                total.d_tau += marg.d_tau;
-                total.d_sigma += marg.d_sigma;
-            }
-            logp += total.logp;
-            blk.prior_mean.add_grad(total.d_mu, &mut g_theta);
-            blk.prior_sd.add_grad(total.d_tau, &mut g_theta);
-            blk.obs_sd.add_grad(total.d_sigma, &mut g_theta);
-        }
-
-        // 3b. Eliminated multivariate BlockDiag(k) varying-slopes marginal log-density + grad
-        for mv in &self.mv_blocks {
-            match mv_block_val_grad(mv, &theta, &mut g_theta, self.plan.model.span) {
-                Ok(mv_lp) => logp += mv_lp,
-                Err(outcome) => return outcome,
-            }
+        // 2c–3b. Certified Pass 3 HMM and Pass 4 1D/MV BlockDiag marginal blocks
+        match self.eval_pass34_blocks(theta, g_theta) {
+            Ok(extra) => logp += extra,
+            Err(outcome) => return outcome,
         }
 
         // Reverse-mode pullback from constrained theta to unconstrained q + Jacobian grad
@@ -1549,8 +1858,12 @@ impl ReducedPosterior {
             let grad_u = &mut g_out[st.u_offset..st.u_offset + st.u_len];
             st.bijector.vjp(u_slice, x_slice, grad_x, grad_u);
         }
+        for (gu, &direct) in g_out.iter_mut().zip(g_u_direct.iter()) {
+            *gu += direct;
+        }
         for (i, &gi) in g_out.iter().enumerate() {
             if !gi.is_finite() {
+                g_out.fill(0.0);
                 return Outcome::Fault {
                     site: self.plan.model.span,
                     kind: FaultKind::NaN,
@@ -1562,6 +1875,7 @@ impl ReducedPosterior {
         if logp.is_finite() {
             Outcome::Finite(logp)
         } else {
+            g_out.fill(0.0);
             Outcome::Fault {
                 site: self.plan.model.span,
                 kind: if logp.is_nan() {
@@ -1579,6 +1893,7 @@ impl ReducedPosterior {
 #[derive(Debug, Clone)]
 pub struct ReducedEvaluator {
     posterior: ReducedPosterior,
+    scratch: ReducedScratch,
 }
 
 impl Evaluator for ReducedEvaluator {
@@ -1587,7 +1902,7 @@ impl Evaluator for ReducedEvaluator {
     }
 
     fn value_grad(&mut self, q: &[f64], g: &mut [f64]) -> Outcome {
-        self.posterior.eval_value_grad_impl(q, g)
+        self.posterior.eval_value_grad(q, g, &mut self.scratch)
     }
 }
 
@@ -1599,6 +1914,7 @@ impl Posterior for ReducedPosterior {
     fn evaluator(&self) -> Box<dyn Evaluator> {
         Box::new(ReducedEvaluator {
             posterior: self.clone(),
+            scratch: ReducedScratch::default(),
         })
     }
 
@@ -1611,11 +1927,20 @@ impl Posterior for ReducedPosterior {
         let mut draw = Draw::default();
 
         // 1. Store surviving constrained state variables under original names
-        for st in &self.storage {
-            draw.values.insert(
-                st.name.clone(),
-                theta[st.c_offset..st.c_offset + st.c_len].to_vec(),
-            );
+        if let Some(lowered) = &self.compiled_general {
+            for lv in &lowered.vars {
+                draw.values.insert(
+                    lv.name.clone(),
+                    theta[lv.c_offset..lv.c_offset + lv.c_len].to_vec(),
+                );
+            }
+        } else {
+            for st in &self.storage {
+                draw.values.insert(
+                    st.name.clone(),
+                    theta[st.c_offset..st.c_offset + st.c_len].to_vec(),
+                );
+            }
         }
 
         // 1b. Exact deterministic reconstruction for Pass 5 non-centered blocks:
@@ -1656,16 +1981,26 @@ impl Posterior for ReducedPosterior {
             draw.values.insert(name, z_f64);
         }
 
-        // 3. Populate `emit` quantities that directly alias a reconstructed variable
-        for emit in &self.plan.model.emits {
-            if let Some(ExprKind::Atom {
-                atom: Atom::Ref(vid),
-                ..
-            }) = self.plan.model.exprs.get(emit.expr).map(|n| &n.kind)
-                && let Some(var) = self.plan.model.var(*vid)
-                && let Some(vals) = draw.values.get(&var.name).cloned()
-            {
-                draw.values.insert(emit.name.clone(), vals);
+        // 3. Populate ALL `emit` generated quantities (general expressions via compiled
+        //    `EmitsEvaluator`, or direct `Atom::Ref` alias fallback).
+        if let Some(emits_eval) = &self.emits_eval {
+            let emitted = emits_eval.eval(&draw.values)?;
+            for (name, vals) in emitted {
+                if vals.iter().all(|v| v.is_finite()) {
+                    draw.values.insert(name, vals);
+                }
+            }
+        } else {
+            for emit in &self.plan.model.emits {
+                if let Some(ExprKind::Atom {
+                    atom: Atom::Ref(vid),
+                    ..
+                }) = self.plan.model.exprs.get(emit.expr).map(|n| &n.kind)
+                    && let Some(var) = self.plan.model.var(*vid)
+                    && let Some(vals) = draw.values.get(&var.name).cloned()
+                {
+                    draw.values.insert(emit.name.clone(), vals);
+                }
             }
         }
 
@@ -1997,6 +2332,16 @@ fn bind_obs_scale(
     }
 }
 
+fn is_fatal_data_bind_error(err: &str) -> bool {
+    err.contains("must be strictly positive and finite")
+        || err.contains("must be a non-negative integer")
+        || err.contains("must be 0 or 1")
+        || err.contains("must be positive with a finite, nonzero precision")
+        || err.contains("missing dynamic dim")
+        || err.contains("missing data `")
+        || err.contains("out of range")
+}
+
 fn resolve_var_bijector(
     plan: &CompiledPlan,
     data: &BoundData,
@@ -2015,7 +2360,7 @@ fn resolve_var_bijector(
             const_f64(plan, *upper)?,
         )),
         BijectorKind::OrderedExp { dim } => {
-            let dim_len = resolve_dim_len(&plan.model, *dim, &data.dim_sizes);
+            let dim_len = resolve_dim_len_checked(&plan.model, *dim, &data.dim_sizes)?;
             if c_len != dim_len {
                 return Err(format!(
                     "OrderedExp `{var_name}` constrained len {c_len} != dim len {dim_len}"
@@ -2024,7 +2369,7 @@ fn resolve_var_bijector(
             Ok(VarBijector::OrderedExp { dim: dim_len })
         }
         BijectorKind::Simplex { dim } => {
-            let dim_len = resolve_dim_len(&plan.model, *dim, &data.dim_sizes);
+            let dim_len = resolve_dim_len_checked(&plan.model, *dim, &data.dim_sizes)?;
             if dim_len == 0 || c_len == 0 || !c_len.is_multiple_of(dim_len) {
                 return Err(format!(
                     "Simplex `{var_name}` constrained len {c_len} is not a positive multiple of dim len {dim_len}"
@@ -2036,7 +2381,7 @@ fn resolve_var_bijector(
             })
         }
         BijectorKind::ZeroSum { dim } => {
-            let dim_len = resolve_dim_len(&plan.model, *dim, &data.dim_sizes);
+            let dim_len = resolve_dim_len_checked(&plan.model, *dim, &data.dim_sizes)?;
             if dim_len == 0 || c_len != dim_len {
                 return Err(format!(
                     "ZeroSum `{var_name}` constrained len {c_len} != dim len {dim_len} (must be >= 1)"
@@ -2045,7 +2390,7 @@ fn resolve_var_bijector(
             Ok(VarBijector::ZeroSum { dim: dim_len })
         }
         BijectorKind::CholCorr { dim } => {
-            let dim_len = resolve_dim_len(&plan.model, *dim, &data.dim_sizes);
+            let dim_len = resolve_dim_len_checked(&plan.model, *dim, &data.dim_sizes)?;
             if dim_len == 0 || c_len != dim_len * dim_len {
                 return Err(format!(
                     "CholCorr `{var_name}` constrained len {c_len} != {dim_len}*{dim_len}"
@@ -2413,7 +2758,7 @@ fn bind_iid_normal_obs_factor(
         };
         (
             vid,
-            resolve_dim_len(&plan.model, plate_dim, &data.dim_sizes),
+            resolve_dim_len_checked(&plan.model, plate_dim, &data.dim_sizes)?,
         )
     };
     let obs_name = plan
@@ -2461,7 +2806,7 @@ fn bind_nc_obs_factor(
         return Ok(None);
     }
     let obs_plate = f.plates[0];
-    let obs_count = resolve_dim_len(&plan.model, obs_plate, &data.dim_sizes);
+    let obs_count = resolve_dim_len_checked(&plan.model, obs_plate, &data.dim_sizes)?;
     let Some(obs_var_id) = extract_plate_gather_var(plan, value, obs_plate) else {
         return Ok(None);
     };
@@ -2500,7 +2845,7 @@ fn bind_nc_obs_factor(
     let Some(&block_idx) = nc_centered_to_idx.get(alpha_vid) else {
         return Ok(None);
     };
-    let group_count = resolve_dim_len(&plan.model, *target_dim, &data.dim_sizes);
+    let group_count = resolve_dim_len_checked(&plan.model, *target_dim, &data.dim_sizes)?;
 
     let (group_idx, obs_index): (Vec<usize>, _) = if obs_plate == *target_dim
         && matches!(
@@ -2954,15 +3299,165 @@ pub fn reconstruction_seed(root_seed: u64, chain: u32, draw: u64) -> u64 {
 // ============================================================================
 
 #[allow(clippy::too_many_lines)]
+fn bind_hmm_blocks(
+    plan: &CompiledPlan,
+    var_c_offset_map: &BTreeMap<VarId, usize>,
+    data: &BoundData,
+) -> Result<Vec<HmmBlock>, String> {
+    let mut hmm_blocks = Vec::with_capacity(plan.hmm_marginals.len());
+    for hmm in &plan.hmm_marginals {
+        let time_len = resolve_dim_len_checked(&plan.model, hmm.time_dim, &data.dim_sizes)?;
+        let state_count = resolve_dim_len_checked(&plan.model, hmm.state_dim, &data.dim_sizes)?;
+        let y = data
+            .reals
+            .get(&hmm.obs_var_name)
+            .ok_or_else(|| format!("missing HMM observed data `{}`", hmm.obs_var_name))?;
+        if y.len() != time_len {
+            return Err(format!(
+                "HMM observed `{}` len {} != seq dim `{}` len {time_len}",
+                hmm.obs_var_name,
+                y.len(),
+                hmm.time_dim_name
+            ));
+        }
+        let pi_offset = *var_c_offset_map
+            .get(&hmm.init_probs_var)
+            .ok_or_else(|| format!("missing HMM init probs var `{}`", hmm.init_probs_name))?;
+        let trans_offset = *var_c_offset_map
+            .get(&hmm.trans_var)
+            .ok_or_else(|| format!("missing HMM transition var `{}`", hmm.trans_name))?;
+        let mu_offset = *var_c_offset_map
+            .get(&hmm.emission_mu_var)
+            .ok_or_else(|| format!("missing HMM emission mu var `{}`", hmm.emission_mu_name))?;
+        let sigma = if let Some(&offset) = var_c_offset_map.get(&hmm.emission_sigma_var) {
+            HmmSigmaRef::State {
+                offset,
+                per_state: hmm.emission_sigma_per_state,
+            }
+        } else {
+            let sigma_vals = data.reals.get(&hmm.emission_sigma_name).ok_or_else(|| {
+                format!(
+                    "missing HMM emission sigma binding `{}`",
+                    hmm.emission_sigma_name
+                )
+            })?;
+            let expected = if hmm.emission_sigma_per_state {
+                state_count
+            } else {
+                1
+            };
+            if sigma_vals.len() != expected {
+                return Err(format!(
+                    "HMM sigma data `{}` len {} != expected {expected}",
+                    hmm.emission_sigma_name,
+                    sigma_vals.len()
+                ));
+            }
+            if sigma_vals.iter().any(|&v| v <= 0.0 || !v.is_finite()) {
+                return Err(format!(
+                    "HMM sigma data `{}` must be strictly positive",
+                    hmm.emission_sigma_name
+                ));
+            }
+            HmmSigmaRef::Data {
+                values: sigma_vals.clone(),
+                per_state: hmm.emission_sigma_per_state,
+            }
+        };
+        hmm_blocks.push(HmmBlock {
+            discrete_name: hmm.discrete_name.clone(),
+            time_len,
+            state_count,
+            pi_offset,
+            trans_offset,
+            mu_offset,
+            sigma,
+            y: y.clone(),
+        });
+    }
+    Ok(hmm_blocks)
+}
+
+#[allow(clippy::too_many_lines)]
+fn bind_1d_blocks(
+    plan: &CompiledPlan,
+    var_c_offset_map: &BTreeMap<VarId, usize>,
+    data: &BoundData,
+) -> Result<Vec<BlockSuffStats>, String> {
+    let mut blocks = Vec::with_capacity(plan.eliminations.len());
+    for elim in &plan.eliminations {
+        let group_count = resolve_dim_len_checked(&plan.model, elim.plate_dim, &data.dim_sizes)?;
+        let y = data
+            .reals
+            .get(&elim.obs_var_name)
+            .ok_or_else(|| format!("missing observed data `{}`", elim.obs_var_name))?;
+
+        let group_idx = match &elim.obs_index {
+            ObsIndexSpec::DirectPlate => (0..group_count).collect(),
+            ObsIndexSpec::IndexedMap { obs_dim, .. } => {
+                let obs_count = resolve_dim_len_checked(&plan.model, *obs_dim, &data.dim_sizes)?;
+                let im_name = elim
+                    .index_map_name
+                    .as_deref()
+                    .ok_or_else(|| "missing index map name".to_owned())?;
+                bind_index_map(data, im_name, obs_count, &elim.plate_dim_name, group_count)?
+            }
+        };
+        if y.len() != group_idx.len() {
+            return Err(format!(
+                "observed `{}` len {} != plate dim `{}` len {}",
+                elim.obs_var_name,
+                y.len(),
+                elim.obs_dim_name,
+                group_idx.len()
+            ));
+        }
+
+        let scale = bind_obs_scale(
+            plan,
+            elim.obs_sd,
+            elim.plate_dim,
+            &elim.obs_index,
+            &group_idx,
+            group_count,
+            var_c_offset_map,
+            data,
+        )?;
+        let mut groups = vec![CenteredStats::default(); group_count];
+        for (i, (&g, &yi)) in group_idx.iter().zip(y).enumerate() {
+            let sd = match &scale {
+                ObsScale::Shared(_) => 1.0,
+                ObsScale::Known(sds) => sds[i],
+            };
+            groups[g]
+                .push(yi, sd)
+                .map_err(|e| format!("observed `{}` at {i}: {e}", elim.obs_var_name))?;
+        }
+
+        blocks.push(BlockSuffStats {
+            eliminated_name: elim.eliminated_name.clone(),
+            groups,
+            prior_mean: resolve_scalar_expr(plan, elim.prior_mean, var_c_offset_map, data)?,
+            prior_sd: resolve_scalar_expr(plan, elim.prior_sd, var_c_offset_map, data)?,
+            obs_sd: match scale {
+                ObsScale::Shared(sd) => sd,
+                ObsScale::Known(_) => ScalarParamRef::Const(1.0),
+            },
+        });
+    }
+    Ok(blocks)
+}
+
+#[allow(clippy::too_many_lines)]
 fn bind_mv_block(
     mv: &crate::logquad_mv::BlockDiagMvElimination,
     plan: &CompiledPlan,
     var_c_offset_map: &BTreeMap<VarId, usize>,
     data: &BoundData,
 ) -> Result<BlockDiagMvStats, String> {
-    let group_count = resolve_dim_len(&plan.model, mv.group_dim, &data.dim_sizes);
-    let feature_dim = resolve_dim_len(&plan.model, mv.feature_dim, &data.dim_sizes);
-    let obs_count = resolve_dim_len(&plan.model, mv.obs_dim, &data.dim_sizes);
+    let group_count = resolve_dim_len_checked(&plan.model, mv.group_dim, &data.dim_sizes)?;
+    let feature_dim = resolve_dim_len_checked(&plan.model, mv.feature_dim, &data.dim_sizes)?;
+    let obs_count = resolve_dim_len_checked(&plan.model, mv.obs_dim, &data.dim_sizes)?;
 
     let x_mat = data
         .reals
@@ -3189,22 +3684,6 @@ fn gram_lower_transpose(dim: usize, lower: &[f64]) -> Vec<f64> {
     out
 }
 
-/// Computes `L * L^T` where `L` is lower-triangular (used for `Sigma_0 = L_0 L_0^T`).
-fn gram_lower(dim: usize, lower: &[f64]) -> Vec<f64> {
-    let mut out = vec![0.0_f64; dim * dim];
-    for row in 0..dim {
-        for col in 0..dim {
-            let end = row.min(col);
-            let mut sum = 0.0_f64;
-            for mid in 0..=end {
-                sum += lower[row * dim + mid] * lower[col * dim + mid];
-            }
-            out[row * dim + col] = sum;
-        }
-    }
-    out
-}
-
 fn mat_vec(dim: usize, mat: &[f64], vec: &[f64]) -> Vec<f64> {
     let mut out = vec![0.0_f64; dim];
     for row in 0..dim {
@@ -3217,20 +3696,6 @@ fn mat_vec(dim: usize, mat: &[f64], vec: &[f64]) -> Vec<f64> {
     out
 }
 
-fn mat_mul_sq(dim: usize, lhs: &[f64], rhs: &[f64]) -> Vec<f64> {
-    let mut out = vec![0.0_f64; dim * dim];
-    for row in 0..dim {
-        for col in 0..dim {
-            let mut sum = 0.0_f64;
-            for mid in 0..dim {
-                sum += lhs[row * dim + mid] * rhs[mid * dim + col];
-            }
-            out[row * dim + col] = sum;
-        }
-    }
-    out
-}
-
 #[allow(clippy::too_many_lines)]
 fn mv_block_val_grad(
     blk: &BlockDiagMvStats,
@@ -3238,12 +3703,12 @@ fn mv_block_val_grad(
     g_theta: &mut [f64],
     site: SourceSpan,
 ) -> Result<f64, Outcome> {
+    // Cancellation-free centered whitening parameterization (`beta_g = mu + L_0 * z_g`,
+    // `z_g ~ N(0, I_k)`): avoids forming `P_0 = L_0^{-T} L_0^{-1}` and remains smooth and
+    // accurate to machine precision even at funnel necks (`tau_j ~ 1e-9` or smaller).
     let dim = blk.feature_dim;
     let mat_len = dim * dim;
     let Some(l0) = build_prior_chol(blk, theta) else {
-        return Err(Outcome::OutsideSupport);
-    };
-    let Some(inv_l0) = invert_lower(dim, &l0) else {
         return Err(Outcome::OutsideSupport);
     };
     let sigma = theta[blk.sigma_offset];
@@ -3251,13 +3716,7 @@ fn mv_block_val_grad(
         return Err(Outcome::OutsideSupport);
     }
 
-    let p0 = gram_lower_transpose(dim, &inv_l0);
-    let sigma0 = gram_lower(dim, &l0);
     let mu = &theta[blk.mu_offset..blk.mu_offset + dim];
-    let b0 = mat_vec(dim, &p0, mu);
-    let mu_p0_mu: f64 = mu.iter().zip(&b0).map(|(&mi, &bi)| mi * bi).sum();
-    let log_det_l0: f64 = (0..dim).map(|d| l0[d * dim + d].ln()).sum();
-
     let sig2 = sigma * sigma;
     let inv_sig2 = 1.0 / sig2;
     let inv_sig3 = inv_sig2 / sigma;
@@ -3265,82 +3724,122 @@ fn mv_block_val_grad(
 
     let mut logp = 0.0_f64;
     let mut g_mu = vec![0.0_f64; dim];
-    let mut g_p0 = vec![0.0_f64; mat_len];
+    let mut g_l0 = vec![0.0_f64; mat_len];
     let mut g_sigma = 0.0_f64;
-    let mut pg = vec![0.0_f64; mat_len];
-    let mut bg = vec![0.0_f64; dim];
-    let mut diff = vec![0.0_f64; dim];
+
+    let mut g_l0_prod = vec![0.0_f64; mat_len];
+    let mut l0t_g_l0 = vec![0.0_f64; mat_len];
+    let mut mg_mat = vec![0.0_f64; mat_len];
+    let mut sz_mat = vec![0.0_f64; mat_len];
+    let mut cg = vec![0.0_f64; dim];
+    let mut hg = vec![0.0_f64; dim];
+    let mut delta = vec![0.0_f64; dim];
 
     for grp in 0..blk.group_count {
         let mat_off = grp * mat_len;
         let vec_off = grp * dim;
-        for ((dst, &p0_v), &g_v) in pg
-            .iter_mut()
-            .zip(&p0)
-            .zip(&blk.gram_xx[mat_off..mat_off + mat_len])
-        {
-            *dst = p0_v + inv_sig2 * g_v;
+        let gram = &blk.gram_xx[mat_off..mat_off + mat_len];
+        let xty = &blk.cross_xy[vec_off..vec_off + dim];
+        #[allow(clippy::cast_precision_loss)]
+        let ng_f = blk.n_g[grp] as f64;
+        if blk.n_g[grp] == 0 {
+            continue;
         }
-        for ((dst, &b0_v), &c_v) in bg
-            .iter_mut()
-            .zip(&b0)
-            .zip(&blk.cross_xy[vec_off..vec_off + dim])
-        {
-            *dst = b0_v + inv_sig2 * c_v;
+
+        // c_g = X_g^T (y_g - X_g mu) = X_g^T y_g - G_g mu
+        let g_mu_vec = mat_vec(dim, gram, mu);
+        for d in 0..dim {
+            cg[d] = xty[d] - g_mu_vec[d];
         }
-        let Some(rg) = lower_tri_factor(dim, &pg) else {
+        let mu_xty: f64 = mu.iter().zip(xty).map(|(&a, &b)| a * b).sum();
+        let mu_g_mu: f64 = mu.iter().zip(&g_mu_vec).map(|(&a, &b)| a * b).sum();
+        let norm_r2 = (blk.sum_sq_y[grp] - 2.0 * mu_xty + mu_g_mu).max(0.0);
+
+        // A_g = G_g * L_0 (exploiting L_0 lower-triangular)
+        for row in 0..dim {
+            for col in 0..dim {
+                let mut acc = 0.0_f64;
+                for mid in col..dim {
+                    acc += gram[row * dim + mid] * l0[mid * dim + col];
+                }
+                g_l0_prod[row * dim + col] = acc;
+            }
+        }
+        // L0^T * A_g and M_g = I_k + sigma^{-2} L_0^T G_g L_0
+        for row in 0..dim {
+            for col in 0..dim {
+                let mut acc = 0.0_f64;
+                for mid in row..dim {
+                    acc += l0[mid * dim + row] * g_l0_prod[mid * dim + col];
+                }
+                l0t_g_l0[row * dim + col] = acc;
+                let eye = if row == col { 1.0 } else { 0.0 };
+                mg_mat[row * dim + col] = eye + inv_sig2 * acc;
+            }
+        }
+        let Some(rg) = lower_tri_factor(dim, &mg_mat) else {
             return Err(Outcome::Fault {
                 site,
                 kind: FaultKind::NonPositiveDefinite,
-                message: format!(
-                    "posterior precision matrix not positive definite for group {grp}"
-                ),
+                message: format!("whitened precision matrix not positive definite for group {grp}"),
             });
         };
-        let Some(inv_rg) = invert_lower(dim, &rg) else {
+        let Some(inv_chol_m) = invert_lower(dim, &rg) else {
             return Err(Outcome::OutsideSupport);
         };
-        let post_cov = gram_lower_transpose(dim, &inv_rg);
-        let tmp = solve_lower(dim, &rg, &bg);
-        let mg = solve_upper_from_lower_t(dim, &rg, &tmp);
+        let inv_mg = gram_lower_transpose(dim, &inv_chol_m);
+
+        // h_g = sigma^{-2} L_0^T c_g, v_g = R_g^{-1} h_g, z_g* = R_g^{-T} v_g, delta* = L_0 z_g*
+        for col in 0..dim {
+            let mut acc = 0.0_f64;
+            for row in col..dim {
+                acc += l0[row * dim + col] * cg[row];
+            }
+            hg[col] = inv_sig2 * acc;
+        }
+        let vg = solve_lower(dim, &rg, &hg);
+        let z_star = solve_upper_from_lower_t(dim, &rg, &vg);
+        for row in 0..dim {
+            let mut acc = 0.0_f64;
+            for col in 0..=row {
+                acc += l0[row * dim + col] * z_star[col];
+            }
+            delta[row] = acc;
+        }
 
         let log_det_rg: f64 = (0..dim).map(|d| rg[d * dim + d].ln()).sum();
-        let bg_mg: f64 = bg.iter().zip(&mg).map(|(&bi, &mi)| bi * mi).sum();
-        #[allow(clippy::cast_precision_loss)]
-        let ng_f = blk.n_g[grp] as f64;
+        let whitened_quad: f64 = vg.iter().map(|&v| v * v).sum();
+        logp += -ng_f * (HALF_LN_2PI + ln_sigma) - log_det_rg - 0.5 * inv_sig2 * norm_r2
+            + 0.5 * whitened_quad;
 
-        logp += 0.5 * bg_mg
-            - log_det_rg
-            - 0.5 * mu_p0_mu
-            - log_det_l0
-            - 0.5 * inv_sig2 * blk.sum_sq_y[grp]
-            - ng_f * (ln_sigma + HALF_LN_2PI);
+        // grad_mu = sigma^{-2} (c_g - G_g delta*)
+        let g_delta = mat_vec(dim, gram, &delta);
+        for d in 0..dim {
+            g_mu[d] += inv_sig2 * (cg[d] - g_delta[d]);
+        }
 
-        for ((dst, &m_val), &mu_val) in diff.iter_mut().zip(&mg).zip(mu) {
-            *dst = m_val - mu_val;
-        }
-        let p0_diff = mat_vec(dim, &p0, &diff);
-        for (gm, &pd) in g_mu.iter_mut().zip(&p0_diff) {
-            *gm += pd;
-        }
-        let mut tr_inv_pg_xtx = 0.0_f64;
-        let mut quad_m_xtx_m = 0.0_f64;
-        for row in 0..dim {
-            for col in 0..dim {
-                let idx = row * dim + col;
-                g_p0[idx] += 0.5 * ((sigma0[idx] - post_cov[idx]) - diff[row] * diff[col]);
-                let xtx_rc = blk.gram_xx[mat_off + idx];
-                tr_inv_pg_xtx += post_cov[idx] * xtx_rc;
-                quad_m_xtx_m += mg[row] * xtx_rc * mg[col];
+        // grad_L0 = sigma^{-2} (c_g z_g*^T - A_g (M_g^{-1} + z_g* z_g*^T))
+        for r in 0..dim {
+            for c in 0..dim {
+                sz_mat[r * dim + c] = inv_mg[r * dim + c] + z_star[r] * z_star[c];
             }
         }
-        let m_xty: f64 = mg
-            .iter()
-            .zip(&blk.cross_xy[vec_off..vec_off + dim])
-            .map(|(&m_val, &c_val)| m_val * c_val)
-            .sum();
-        let rss_m = quad_m_xtx_m - 2.0 * m_xty + blk.sum_sq_y[grp];
-        g_sigma += (tr_inv_pg_xtx + rss_m) * inv_sig3 - ng_f / sigma;
+        for row in 0..dim {
+            for col in 0..=row {
+                let mut a_sz = 0.0_f64;
+                for mid in 0..dim {
+                    a_sz += g_l0_prod[row * dim + mid] * sz_mat[mid * dim + col];
+                }
+                g_l0[row * dim + col] += inv_sig2 * (cg[row] * z_star[col] - a_sz);
+            }
+        }
+
+        // grad_sigma = -n_g/sigma + sigma^{-3} (||y_g - X_g beta_hat||^2 + tr(L_0^T G_g L_0 M_g^{-1}))
+        let cg_delta: f64 = cg.iter().zip(&delta).map(|(&a, &b)| a * b).sum();
+        let delta_g_delta: f64 = delta.iter().zip(&g_delta).map(|(&a, &b)| a * b).sum();
+        let rss_hat = (norm_r2 - 2.0 * cg_delta + delta_g_delta).max(0.0);
+        let tr_term: f64 = l0t_g_l0.iter().zip(&inv_mg).map(|(&a, &b)| a * b).sum();
+        g_sigma += (rss_hat + tr_term) * inv_sig3 - ng_f / sigma;
     }
 
     for (row, &gm) in g_mu.iter().enumerate() {
@@ -3348,16 +3847,9 @@ fn mv_block_val_grad(
     }
     g_theta[blk.sigma_offset] += g_sigma;
 
-    // Pull symmetric g_p0 back through P_0 = L_0^{-T} L_0^{-1}:
-    //   g_L0 = -2 * P_0 * g_P0 * L_0^{-T}
-    let p0_gp0 = mat_mul_sq(dim, &p0, &g_p0);
     for row in 0..dim {
         for col in 0..=row {
-            let mut acc = 0.0_f64;
-            for mid in 0..=col {
-                acc += p0_gp0[row * dim + mid] * inv_l0[col * dim + mid];
-            }
-            let gl0_rc = -2.0 * acc;
+            let gl0_rc = g_l0[row * dim + col];
             match (blk.tau_offset, blk.chol_corr_offset) {
                 (Some(tau_off), Some(chol_off)) => {
                     g_theta[tau_off + row] += gl0_rc * theta[chol_off + row * dim + col];
@@ -3388,11 +3880,7 @@ fn reconstruct_mv_block(
     let mat_len = dim * dim;
     let l0 = build_prior_chol(blk, theta)
         .ok_or_else(|| "prior Cholesky factor outside positive support".to_owned())?;
-    let inv_l0 =
-        invert_lower(dim, &l0).ok_or_else(|| "prior Cholesky factor not invertible".to_owned())?;
-    let p0 = gram_lower_transpose(dim, &inv_l0);
     let mu = &theta[blk.mu_offset..blk.mu_offset + dim];
-    let b0 = mat_vec(dim, &p0, mu);
     let sigma = theta[blk.sigma_offset];
     if sigma <= 0.0 || !sigma.is_finite() {
         return Err("sigma must be strictly positive".into());
@@ -3400,37 +3888,61 @@ fn reconstruct_mv_block(
     let inv_sig2 = 1.0 / (sigma * sigma);
 
     let mut samples = Vec::with_capacity(blk.group_count * dim);
-    let mut pg = vec![0.0_f64; mat_len];
-    let mut bg = vec![0.0_f64; dim];
+    let mut g_l0_prod = vec![0.0_f64; mat_len];
+    let mut mg_mat = vec![0.0_f64; mat_len];
+    let mut cg = vec![0.0_f64; dim];
+    let mut hg = vec![0.0_f64; dim];
     let mut z_draw = vec![0.0_f64; dim];
 
     for grp in 0..blk.group_count {
         let mat_off = grp * mat_len;
         let vec_off = grp * dim;
-        for ((dst, &p0_v), &g_v) in pg
-            .iter_mut()
-            .zip(&p0)
-            .zip(&blk.gram_xx[mat_off..mat_off + mat_len])
-        {
-            *dst = p0_v + inv_sig2 * g_v;
+        let gram = &blk.gram_xx[mat_off..mat_off + mat_len];
+        let xty = &blk.cross_xy[vec_off..vec_off + dim];
+        let g_mu_vec = mat_vec(dim, gram, mu);
+        for d in 0..dim {
+            cg[d] = xty[d] - g_mu_vec[d];
         }
-        for ((dst, &b0_v), &c_v) in bg
-            .iter_mut()
-            .zip(&b0)
-            .zip(&blk.cross_xy[vec_off..vec_off + dim])
-        {
-            *dst = b0_v + inv_sig2 * c_v;
+        for row in 0..dim {
+            for col in 0..dim {
+                let mut acc = 0.0_f64;
+                for mid in col..dim {
+                    acc += gram[row * dim + mid] * l0[mid * dim + col];
+                }
+                g_l0_prod[row * dim + col] = acc;
+            }
         }
-        let rg = lower_tri_factor(dim, &pg)
-            .ok_or_else(|| format!("posterior precision not SPD for group {grp}"))?;
-        let tmp = solve_lower(dim, &rg, &bg);
-        let mean = solve_upper_from_lower_t(dim, &rg, &tmp);
+        for row in 0..dim {
+            for col in 0..dim {
+                let mut acc = 0.0_f64;
+                for mid in row..dim {
+                    acc += l0[mid * dim + row] * g_l0_prod[mid * dim + col];
+                }
+                let eye = if row == col { 1.0 } else { 0.0 };
+                mg_mat[row * dim + col] = eye + inv_sig2 * acc;
+            }
+        }
+        let rg = lower_tri_factor(dim, &mg_mat)
+            .ok_or_else(|| format!("whitened precision not SPD for group {grp}"))?;
+        for col in 0..dim {
+            let mut acc = 0.0_f64;
+            for row in col..dim {
+                acc += l0[row * dim + col] * cg[row];
+            }
+            hg[col] = inv_sig2 * acc;
+        }
+        let vg = solve_lower(dim, &rg, &hg);
+        let z_star = solve_upper_from_lower_t(dim, &rg, &vg);
         for z_val in &mut z_draw {
             *z_val = rng.normal_f64();
         }
-        let delta = solve_upper_from_lower_t(dim, &rg, &z_draw);
-        for (&m_val, &d_val) in mean.iter().zip(&delta) {
-            samples.push(m_val + d_val);
+        let z_noise = solve_upper_from_lower_t(dim, &rg, &z_draw);
+        for row in 0..dim {
+            let mut delta_r = 0.0_f64;
+            for col in 0..=row {
+                delta_r += l0[row * dim + col] * (z_star[col] + z_noise[col]);
+            }
+            samples.push(mu[row] + delta_r);
         }
     }
     Ok(samples)

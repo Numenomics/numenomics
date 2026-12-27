@@ -1,7 +1,7 @@
 //! Untrusted Pass 4 multivariate `BlockDiag(k)` varying-slopes discovery and
 //! certificate-emitting elimination (`(1 + x | group)` / `radon` / Statistical Rethinking ch. 14).
 
-use crate::logquad::{expr_uses_var, is_positive_expr};
+use crate::logquad::{expr_uses_var, is_positive_expr, support_bounds_use_var};
 use numenomics_cert::{
     CertError, CertWitness, LogQuadBlockDiagMvWitness, RULE_LOGQUAD_BLOCK_DIAG_MV,
     RewriteCertificate, THEOREM_LOGQUAD_BLOCK_DIAG_MV, verify_certificate,
@@ -103,10 +103,12 @@ pub fn eliminate_block_diag_mv(
             continue;
         }
 
-        // Exhaustiveness: eliminated variable must not leak into any other factor or modifier.
-        if pre.factors.iter().any(|f| {
-            f.id != prior.factor.id && f.id != obs.factor.id && factor_uses_var(pre, f, var.id)
-        }) {
+        // Exhaustiveness: eliminated variable must not leak into any other factor, modifier, or support bound.
+        if support_bounds_use_var(pre, var.id)
+            || pre.factors.iter().any(|f| {
+                f.id != prior.factor.id && f.id != obs.factor.id && factor_uses_var(pre, f, var.id)
+            })
+        {
             continue;
         }
 

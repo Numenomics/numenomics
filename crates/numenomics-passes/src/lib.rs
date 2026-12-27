@@ -10,6 +10,7 @@ pub mod fp_stabilize;
 pub mod hmm_marginal;
 pub mod logquad;
 pub mod logquad_mv;
+mod lower_density;
 pub mod non_center;
 pub mod plan;
 pub mod runtime;
@@ -28,5 +29,9 @@ pub use numenomics_cert::{
     THEOREM_LOGQUAD_BLOCK_DIAG, THEOREM_LOGQUAD_BLOCK_DIAG_MV, THEOREM_NON_CENTER,
     verify_certificate,
 };
-pub use plan::{CompileOptions, CompiledPlan, PassError, compile_plan};
-pub use runtime::{BoundData, ReducedEvaluator, ReducedPosterior, reconstruction_seed};
+pub use plan::{
+    CompileOptions, CompiledPlan, CoordinateSpace, PassError, compile_black_box, compile_plan,
+};
+pub use runtime::{
+    BoundData, ReducedEvaluator, ReducedPosterior, ReducedScratch, reconstruction_seed,
+};

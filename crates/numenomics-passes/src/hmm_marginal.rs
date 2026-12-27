@@ -1,7 +1,7 @@
 //! Untrusted Pass 3 exact discrete marginalization for 1D `Finite(State)` HMMs
 //! over ordered `Seq` dimensions (forward algorithm + FFBS reconstruction).
 
-use crate::logquad::{expr_uses_var, is_positive_expr};
+use crate::logquad::{expr_uses_var, is_positive_expr, support_bounds_use_var};
 use numenomics_cert::{
     CertError, CertWitness, HmmMarginalWitness, RULE_HMM_MARGINAL, RewriteCertificate,
     THEOREM_HMM_MARGINAL, verify_certificate,
@@ -122,10 +122,14 @@ pub fn eliminate_hmm_marginal(
             continue;
         }
 
-        // Exhaustiveness: `z_var` must not appear in any other factor or modifier.
-        if pre.factors.iter().any(|f| {
-            f.id != trans_factor.id && f.id != emit_factor.id && factor_uses_var(pre, f, z_var.id)
-        }) {
+        // Exhaustiveness: `z_var` must not appear in any other factor, modifier, or support bound.
+        if support_bounds_use_var(pre, z_var.id)
+            || pre.factors.iter().any(|f| {
+                f.id != trans_factor.id
+                    && f.id != emit_factor.id
+                    && factor_uses_var(pre, f, z_var.id)
+            })
+        {
             continue;
         }
 

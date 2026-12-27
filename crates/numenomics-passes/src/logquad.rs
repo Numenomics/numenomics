@@ -74,11 +74,12 @@ pub fn eliminate_block_diag_logquad(
             continue;
         };
 
-        // Ensure no other factor, modifier, scale, or hyperparameter references `var.id`
+        // Ensure no other factor, modifier, scale, support bound, or hyperparameter references `var.id`
         // (explicit GDSEM/DFLVM latent-to-scale & heteroscedastic coupling guard).
         if expr_uses_var(pre, prior_mean, var.id)
             || expr_uses_var(pre, prior_sd, var.id)
             || expr_uses_var(pre, obs_sd, var.id)
+            || support_bounds_use_var(pre, var.id)
             || var_feeds_non_location_or_scale(pre, var.id)
             || pre.factors.iter().any(|f| {
                 f.id != prior_factor.id && f.id != obs_factor.id && factor_uses_var(pre, f, var.id)
@@ -383,6 +384,19 @@ fn extract_indexed_gather(
         return None;
     }
     extract_plate_gather_var(d, index, obs_dim)
+}
+
+pub(crate) fn support_bounds_use_var(d: &Density<Constrained>, target: VarId) -> bool {
+    d.state_vars
+        .iter()
+        .chain(&d.deterministic_vars)
+        .filter(|v| v.id != target)
+        .any(|v| {
+            v.ty.support
+                .bound_exprs()
+                .into_iter()
+                .any(|e| expr_uses_var(d, e, target))
+        })
 }
 
 pub(crate) fn is_positive_expr(d: &Density<Constrained>, expr: ExprId) -> bool {

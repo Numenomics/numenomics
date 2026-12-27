@@ -16,7 +16,7 @@ numenomics-algo = { path = "../../crates/numenomics-algo", default-features = fa
 numenomics-model = { path = "../../crates/numenomics-model" }
 numenomics-syntax = { path = "../../crates/numenomics-syntax" }
 numenomics-cert = { path = "../../crates/numenomics-cert" }
-numenomics-passes = { path = "../../crates/numenomics-passes" }
+numenomics-passes = { path = "../../crates/numenomics-passes", default-features = false }
 numenomics-stan-import = { path = "../../crates/numenomics-stan-import" }
 wasm-bindgen.workspace = true
 serde.workspace = true

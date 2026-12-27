@@ -1,0 +1,3433 @@
+//! General `ModelGraph` v2 (`numenomics-model`) -> `numenomics-ir::CompiledDensity`
+//! lowering for surviving uncollapsed factors, vector/matrix latents, dependent support
+//! bounds, GPs, scans, ODEs, and `compile_black_box` (Regime 3) execution.
+//!
+//! Keeps all `numenomics-ir::density_builder` types strictly encapsulated inside this
+//! module and never shares evaluation kernels with the independent `numenomics-ref`
+//! Reference Interpreter.
+
+use crate::plan::{CompiledPlan, CoordinateSpace, resolve_dim_len_checked};
+use crate::runtime::BoundData;
+use numenomics_core::special::{HALF_LN_2PI, LN_PI, lgamma};
+use numenomics_ir::CompiledDensity;
+use numenomics_ir::density_builder::{
+    BranchCmp, CompiledVectorMap, NativeDensityBuilder, packed_lower_idx,
+};
+use numenomics_ir::graph::{Expr, FactorKind as IrFactorKind, UnOp};
+use numenomics_model::{
+    Atom, BijectorKind, Bounds, Density, DimId, DistFamily, DistModifier, Dtype, ExprId, ExprKind,
+    Factor, FactorId, FactorKind, GpKernel, LinOp, Literal, MapOp, Model, ODE_RK45_LOTKA_VOLTERRA,
+    ODE_RK45_ONE_COMP_MM, ODE_RK45_SIR, ReduceOp, ScanOutput, Support, VEC_LIKE_KERNEL, VarDecl,
+    VarId, VarKind,
+};
+use std::collections::{BTreeMap, BTreeSet};
+use std::f64::consts::{LN_2, PI};
+
+/// Minimum multiply-add work before emitting a fused BLAS/SIMD `ConstMatMul` or `MatMul`.
+const MIN_MATMUL_WORK: usize = 64;
+
+/// Symbolic row-major tensor of `numenomics-ir` [`Expr`] elements.
+#[derive(Clone, Debug)]
+struct SymTensor {
+    dims: Vec<DimId>,
+    shape: Vec<usize>,
+    data: Vec<Expr>,
+}
+
+impl SymTensor {
+    fn scalar(expr: Expr) -> Self {
+        Self {
+            dims: Vec::new(),
+            shape: Vec::new(),
+            data: vec![expr],
+        }
+    }
+
+    fn from_vec(dims: Vec<DimId>, shape: Vec<usize>, data: Vec<Expr>) -> Self {
+        Self { dims, shape, data }
+    }
+
+    fn is_scalar(&self) -> bool {
+        self.dims.is_empty() && self.data.len() == 1
+    }
+
+    fn as_scalar(&self) -> Result<&Expr, String> {
+        if self.data.len() == 1 {
+            Ok(&self.data[0])
+        } else {
+            Err(format!(
+                "expected scalar tensor, got shape {:?}",
+                self.shape
+            ))
+        }
+    }
+}
+
+/// Result of lowering `plan.post_constrained` (minus certified Pass 3/4/5 factors)
+/// into a batched SIMD [`CompiledDensity`].
+#[derive(Debug, Clone)]
+pub(crate) struct LoweredDensity {
+    pub(crate) compiled: CompiledDensity,
+    /// True if a static/data observation violated distribution support or truncation bounds
+    /// (`log p == -inf` everywhere).
+    pub(crate) always_outside_support: bool,
+    /// Ordered unconstrained variable layout `(name, c_offset, c_len, u_offset, u_len)`.
+    pub(crate) vars: Vec<LoweredVar>,
+    /// Compiled map from unconstrained `q` -> constrained surviving `theta` (used by
+    /// `forward_transform`, `reconstruct`, and hybrid Pass 3/4 evaluations).
+    pub(crate) forward_map: CompiledVectorMap,
+    pub(crate) total_u_dim: usize,
+    pub(crate) total_c_dim: usize,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct LoweredVar {
+    pub(crate) id: VarId,
+    pub(crate) name: String,
+    pub(crate) dims: Vec<DimId>,
+    pub(crate) shape: Vec<usize>,
+    pub(crate) c_offset: usize,
+    pub(crate) c_len: usize,
+    pub(crate) u_offset: usize,
+    pub(crate) u_len: usize,
+}
+
+/// Compiled pure-Rust evaluator for all `model.emits` given full original constrained
+/// continuous parameters.
+#[derive(Debug, Clone)]
+pub(crate) struct EmitsEvaluator {
+    pub(crate) param_order: Vec<(String, usize)>,
+    pub(crate) emit_slices: Vec<(String, usize, usize)>,
+    pub(crate) map: CompiledVectorMap,
+}
+
+impl EmitsEvaluator {
+    pub(crate) fn eval(
+        &self,
+        values: &BTreeMap<String, Vec<f64>>,
+    ) -> Result<BTreeMap<String, Vec<f64>>, String> {
+        let mut input = Vec::with_capacity(self.map.dim());
+        for (name, len) in &self.param_order {
+            let vals = values
+                .get(name)
+                .ok_or_else(|| format!("missing reconstructed parameter `{name}` for emit eval"))?;
+            if vals.len() != *len {
+                return Err(format!(
+                    "reconstructed parameter `{name}` len {} != expected {len}",
+                    vals.len()
+                ));
+            }
+            input.extend_from_slice(vals);
+        }
+        let mut flat_out = vec![0.0_f64; self.map.out_dim()];
+        self.map.eval(&input, &mut flat_out);
+        let mut out = BTreeMap::new();
+        for (name, offset, len) in &self.emit_slices {
+            out.insert(name.clone(), flat_out[*offset..*offset + *len].to_vec());
+        }
+        Ok(out)
+    }
+}
+
+/// Lowers `plan.post_constrained` (excluding factors in `claimed_factors`) into a
+/// [`CompiledDensity`] with exact reverse-mode AD and Pass 6 bijectors (including
+/// parameter-dependent bounds in topological dependency order).
+///
+/// # Errors
+/// Returns an explicit error string if any dynamic dimension is missing, any data array
+/// is missing or out of bounds, or any expression/distribution/kernel is unsupported.
+#[allow(clippy::too_many_lines)]
+pub(crate) fn lower_post_constrained(
+    plan: &CompiledPlan,
+    data: &BoundData,
+    claimed_factors: &BTreeSet<FactorId>,
+) -> Result<LoweredDensity, String> {
+    let density = &plan.post_constrained;
+    let dim_sizes = resolve_all_dims(&plan.model, data)?;
+    let unconstrained = plan.coordinates == CoordinateSpace::Unconstrained;
+
+    // 1. Assign canonical declaration-order offsets for every surviving state variable.
+    let bijector_map: BTreeMap<VarId, &BijectorKind> = plan
+        .bijectors
+        .iter()
+        .map(|bt| (bt.var, &bt.bijector))
+        .collect();
+
+    let mut lowered_vars = Vec::with_capacity(density.state_vars.len());
+    let mut c_offset = 0usize;
+    let mut u_offset = 0usize;
+    for v in &density.state_vars {
+        if matches!(v.ty.support, Support::Finite(_)) {
+            return Err(format!(
+                "cannot lower un-marginalized discrete finite latent `{}` into continuous CompiledDensity",
+                v.name
+            ));
+        }
+        let shape: Vec<usize> = v.ty.dims.iter().map(|d| dim_sizes[d]).collect();
+        let c_len: usize = shape
+            .iter()
+            .product::<usize>()
+            .max(usize::from(shape.is_empty()));
+        let u_len = if unconstrained {
+            unconstrained_len_for_var(v, bijector_map.get(&v.id).copied(), c_len, &dim_sizes)?
+        } else {
+            c_len
+        };
+        lowered_vars.push(LoweredVar {
+            id: v.id,
+            name: v.name.clone(),
+            dims: v.ty.dims.clone(),
+            shape,
+            c_offset,
+            c_len,
+            u_offset,
+            u_len,
+        });
+        c_offset += c_len;
+        u_offset += u_len;
+    }
+    let total_constrained_dim = c_offset;
+    let total_unconstrained_dim = u_offset;
+
+    // 2. Build lowering context on `NativeDensityBuilder::over_reals(total_unconstrained_dim)`
+    //    (and a mirror factor-free builder to compile `forward_map: q -> theta`).
+    let mut ctx = LowerCtx::new(
+        density,
+        &plan.model,
+        &dim_sizes,
+        data,
+        total_unconstrained_dim,
+    )?;
+    let mut fwd_ctx = LowerCtx::new(
+        density,
+        &plan.model,
+        &dim_sizes,
+        data,
+        total_unconstrained_dim,
+    )?;
+
+    // 3. Lower state variables in topological support-bound dependency order.
+    let topo_order = topo_sort_state_vars(density)?;
+    let mut fwd_jac_terms = Vec::new();
+    for idx in topo_order {
+        let v = &density.state_vars[idx];
+        let lv = &lowered_vars[idx];
+        let bij = if unconstrained {
+            bijector_map.get(&v.id).copied()
+        } else {
+            None
+        };
+        let _ = ctx.lower_state_var(v, lv, bij, true)?;
+        let lj = fwd_ctx.lower_state_var(v, lv, bij, false)?;
+        fwd_jac_terms.extend(lj);
+    }
+
+    // 4. Compile `forward_map: q -> [theta[0..total_constrained_dim], log_abs_det_jacobian]` in canonical order.
+    let mut theta_and_jac = Vec::with_capacity(total_constrained_dim + 1);
+    for lv in &lowered_vars {
+        let t = fwd_ctx
+            .vars
+            .get(&lv.id)
+            .ok_or_else(|| format!("missing lowered var `{}`", lv.name))?;
+        theta_and_jac.extend(t.data.iter().cloned());
+    }
+    theta_and_jac.push(sum_exprs(fwd_jac_terms));
+    let forward_map = fwd_ctx.builder.finish_vector_map(&theta_and_jac)?;
+
+    // 5. Lower all `deterministic_vars` in declaration order.
+    for dv in &density.deterministic_vars {
+        let init = dv
+            .init
+            .ok_or_else(|| format!("deterministic var `{}` missing init expr", dv.name))?;
+        let tensor = ctx.lower_expr(init)?;
+        ctx.vars.insert(dv.id, tensor);
+    }
+
+    // 6. Lower EVERY surviving factor not in `claimed_factors` (strict claim-every-factor invariant).
+    for f in &density.factors {
+        if claimed_factors.contains(&f.id) {
+            continue;
+        }
+        ctx.lower_factor(f)?;
+    }
+
+    let always_outside_support = ctx.always_outside_support;
+    let compiled = ctx.builder.finish()?;
+    Ok(LoweredDensity {
+        compiled,
+        always_outside_support,
+        vars: lowered_vars,
+        forward_map,
+        total_u_dim: total_unconstrained_dim,
+        total_c_dim: total_constrained_dim,
+    })
+}
+
+/// Compiles a pure-Rust [`EmitsEvaluator`] for all `model.emits` given full original
+/// constrained continuous parameters. Returns `Ok(None)` if `model.emits` is empty.
+///
+/// # Errors
+/// Returns an error string if dimensions/data are missing or an emit expression is unsupported.
+pub(crate) fn compile_emits_evaluator(
+    model: &Model,
+    data: &BoundData,
+) -> Result<Option<EmitsEvaluator>, String> {
+    type ParamSlice = (VarId, Vec<DimId>, Vec<usize>, usize, usize);
+    let density = model.to_constrained_density();
+    let has_scalar_or_vec_det = density.deterministic_vars.iter().any(|dv| {
+        dv.init.is_some() && dv.ty.dims.len() <= 1 && !matches!(dv.ty.support, Support::Spd(_))
+    });
+    if model.emits.is_empty() && !has_scalar_or_vec_det {
+        return Ok(None);
+    }
+    let dim_sizes = resolve_all_dims(model, data)?;
+
+    let mut param_order = Vec::new();
+    let mut total_dim = 0usize;
+    let mut param_slices: Vec<ParamSlice> = Vec::new();
+    let mut existing_names: BTreeSet<String> = BTreeSet::new();
+    for v in &model.vars {
+        if v.kind != VarKind::Param || matches!(v.ty.support, Support::Finite(_)) {
+            continue;
+        }
+        let shape: Vec<usize> = v.ty.dims.iter().map(|d| dim_sizes[d]).collect();
+        let len: usize = shape
+            .iter()
+            .product::<usize>()
+            .max(usize::from(shape.is_empty()));
+        param_order.push((v.name.clone(), len));
+        existing_names.insert(v.name.clone());
+        param_slices.push((v.id, v.ty.dims.clone(), shape, total_dim, len));
+        total_dim += len;
+    }
+
+    let mut ctx = LowerCtx::new(&density, model, &dim_sizes, data, total_dim)?;
+    for (vid, dims, shape, off, len) in param_slices {
+        let data_exprs: Vec<Expr> = (off..off + len).map(Expr::slot).collect();
+        ctx.vars
+            .insert(vid, SymTensor::from_vec(dims, shape, data_exprs));
+    }
+    let mut det_tensors: Vec<(String, SymTensor)> = Vec::new();
+    for dv in &density.deterministic_vars {
+        if let Some(init) = dv.init
+            && let Ok(t) = ctx.lower_expr(init)
+        {
+            if dv.ty.dims.len() <= 1
+                && !matches!(dv.ty.support, Support::Spd(_))
+                && !existing_names.contains(&dv.name)
+            {
+                det_tensors.push((dv.name.clone(), t.clone()));
+            }
+            ctx.vars.insert(dv.id, t);
+        }
+    }
+
+    let mut emit_slices = Vec::with_capacity(model.emits.len() + det_tensors.len());
+    let mut out_exprs = Vec::new();
+    let mut emitted_names: BTreeSet<String> = BTreeSet::new();
+    for emit in &model.emits {
+        // Stochastic `*_rng` generated quantities (`Stage::Draw`) are evaluated per draw by
+        // `numenomics_lower::emit::attach_emits` using Philox substreams, not in the
+        // deterministic `CompiledVectorMap`.
+        if expr_uses_rng(model, emit.expr) {
+            continue;
+        }
+        let t = ctx.lower_expr(emit.expr)?;
+        let off = out_exprs.len();
+        let len = t.data.len();
+        out_exprs.extend(t.data);
+        emit_slices.push((emit.name.clone(), off, len));
+        emitted_names.insert(emit.name.clone());
+    }
+    for (name, t) in det_tensors {
+        if emitted_names.contains(&name) {
+            continue;
+        }
+        let off = out_exprs.len();
+        let len = t.data.len();
+        out_exprs.extend(t.data);
+        emit_slices.push((name, off, len));
+    }
+    if out_exprs.is_empty() {
+        return Ok(None);
+    }
+    let map = ctx.builder.finish_vector_map(&out_exprs)?;
+    Ok(Some(EmitsEvaluator {
+        param_order,
+        emit_slices,
+        map,
+    }))
+}
+
+fn expr_uses_rng(model: &Model, root: ExprId) -> bool {
+    let mut stack = vec![root];
+    let mut seen_exprs = BTreeSet::new();
+    let mut seen_vars = BTreeSet::new();
+    while let Some(eid) = stack.pop() {
+        if !seen_exprs.insert(eid) {
+            continue;
+        }
+        let Some(node) = model.exprs.get(eid) else {
+            continue;
+        };
+        match &node.kind {
+            ExprKind::Call { kernel, args } => {
+                if kernel.0.ends_with("_rng") {
+                    return true;
+                }
+                stack.extend(args.iter().copied());
+            }
+            ExprKind::Atom {
+                atom: Atom::Ref(vid),
+                ..
+            } => {
+                if seen_vars.insert(*vid)
+                    && let Some(v) = model.var(*vid)
+                    && let Some(init) = v.init
+                {
+                    stack.push(init);
+                }
+            }
+            ExprKind::Atom { .. } => {}
+            ExprKind::Map { args, .. } => stack.extend(args.iter().copied()),
+            ExprKind::Reduce { arg, .. } => stack.push(*arg),
+            ExprKind::Gather { source, index, .. } => {
+                stack.push(*source);
+                stack.push(*index);
+            }
+            ExprKind::Contract { inputs, .. } => {
+                stack.extend(inputs.iter().map(|(e, _)| *e));
+            }
+            ExprKind::Scan { init, body, .. } => {
+                stack.push(*init);
+                stack.push(*body);
+            }
+            ExprKind::LinOp(linop) => linop.collect_exprs(&mut stack),
+        }
+    }
+    false
+}
+
+fn resolve_all_dims(model: &Model, data: &BoundData) -> Result<BTreeMap<DimId, usize>, String> {
+    let mut out = BTreeMap::new();
+    for d in &model.dims {
+        let sz = resolve_dim_len_checked(model, d.id, &data.dim_sizes)?;
+        out.insert(d.id, sz);
+    }
+    Ok(out)
+}
+
+fn unconstrained_len_for_var(
+    v: &VarDecl,
+    bij: Option<&BijectorKind>,
+    c_len: usize,
+    dim_sizes: &BTreeMap<DimId, usize>,
+) -> Result<usize, String> {
+    match bij {
+        None
+        | Some(
+            BijectorKind::Identity
+            | BijectorKind::LowerExp { .. }
+            | BijectorKind::UpperNegExp { .. }
+            | BijectorKind::IntervalLogit { .. }
+            | BijectorKind::OrderedExp { .. },
+        ) => Ok(c_len),
+        Some(BijectorKind::Simplex { dim }) => {
+            let k = dim_sizes[dim];
+            if k == 0 || c_len == 0 || !c_len.is_multiple_of(k) {
+                return Err(format!(
+                    "Simplex `{}` invalid len {c_len} for dim {k}",
+                    v.name
+                ));
+            }
+            Ok((c_len / k) * k.saturating_sub(1))
+        }
+        Some(BijectorKind::ZeroSum { dim }) => {
+            let k = dim_sizes[dim];
+            if k == 0 || c_len != k {
+                return Err(format!(
+                    "ZeroSum `{}` invalid len {c_len} for dim {k}",
+                    v.name
+                ));
+            }
+            Ok(k.saturating_sub(1))
+        }
+        Some(BijectorKind::CholCorr { dim }) => {
+            let k = dim_sizes[dim];
+            if k == 0 || c_len != k * k {
+                return Err(format!(
+                    "CholCorr `{}` invalid len {c_len} for dim {k}",
+                    v.name
+                ));
+            }
+            Ok(k * k.saturating_sub(1) / 2)
+        }
+        Some(other) => Err(format!(
+            "unsupported Pass 6 bijector {other:?} on `{}`",
+            v.name
+        )),
+    }
+}
+
+fn topo_sort_state_vars(
+    density: &Density<numenomics_model::Constrained>,
+) -> Result<Vec<usize>, String> {
+    fn dfs(
+        u: usize,
+        deps: &[Vec<usize>],
+        state: &mut [u8],
+        order: &mut Vec<usize>,
+    ) -> Result<(), String> {
+        state[u] = 1;
+        for &d in &deps[u] {
+            match state[d] {
+                1 => return Err("cyclic support bound dependency".into()),
+                0 => dfs(d, deps, state, order)?,
+                _ => {}
+            }
+        }
+        state[u] = 2;
+        order.push(u);
+        Ok(())
+    }
+    let n = density.state_vars.len();
+    let id_to_idx: BTreeMap<VarId, usize> = density
+        .state_vars
+        .iter()
+        .enumerate()
+        .map(|(i, v)| (v.id, i))
+        .collect();
+    let mut deps: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (i, v) in density.state_vars.iter().enumerate() {
+        let mut refs = Vec::new();
+        for b_expr in v.ty.support.bound_exprs() {
+            collect_vars_in_expr(density, b_expr, &mut refs);
+        }
+        for r in refs {
+            if let Some(&dep_idx) = id_to_idx.get(&r)
+                && dep_idx != i
+                && !deps[i].contains(&dep_idx)
+            {
+                deps[i].push(dep_idx);
+            }
+        }
+    }
+    let mut state = vec![0u8; n]; // 0 = unvisited, 1 = visiting, 2 = done
+    let mut order = Vec::with_capacity(n);
+    for i in 0..n {
+        if state[i] == 0 {
+            dfs(i, &deps, &mut state, &mut order)?;
+        }
+    }
+    Ok(order)
+}
+
+fn collect_vars_in_expr(
+    density: &Density<numenomics_model::Constrained>,
+    expr: ExprId,
+    out: &mut Vec<VarId>,
+) {
+    let Some(node) = density.exprs.get(expr) else {
+        return;
+    };
+    match &node.kind {
+        ExprKind::Atom {
+            atom: Atom::Ref(vid),
+            ..
+        } => {
+            out.push(*vid);
+            if let Some(dv) = density.deterministic_vars.iter().find(|v| v.id == *vid)
+                && let Some(init) = dv.init
+            {
+                collect_vars_in_expr(density, init, out);
+            }
+        }
+        ExprKind::Atom { .. } => {}
+        ExprKind::Map { args, .. } | ExprKind::Call { args, .. } => {
+            for &a in args {
+                collect_vars_in_expr(density, a, out);
+            }
+        }
+        ExprKind::Reduce { arg, .. } => collect_vars_in_expr(density, *arg, out),
+        ExprKind::Gather { source, index, .. } => {
+            collect_vars_in_expr(density, *source, out);
+            collect_vars_in_expr(density, *index, out);
+        }
+        ExprKind::Contract { inputs, .. } => {
+            for &(e, _) in inputs {
+                collect_vars_in_expr(density, e, out);
+            }
+        }
+        ExprKind::Scan { init, body, .. } => {
+            collect_vars_in_expr(density, *init, out);
+            collect_vars_in_expr(density, *body, out);
+        }
+        ExprKind::LinOp(lo) => collect_vars_in_linop(density, lo, out),
+    }
+}
+
+fn collect_vars_in_linop(
+    density: &Density<numenomics_model::Constrained>,
+    lo: &LinOp,
+    out: &mut Vec<VarId>,
+) {
+    let mut exprs = Vec::new();
+    lo.collect_exprs(&mut exprs);
+    for e in exprs {
+        collect_vars_in_expr(density, e, out);
+    }
+}
+
+struct LowerCtx<'a> {
+    density: &'a Density<numenomics_model::Constrained>,
+    model: &'a Model,
+    dim_sizes: &'a BTreeMap<DimId, usize>,
+    builder: NativeDensityBuilder,
+    vars: BTreeMap<VarId, SymTensor>,
+    plate_indices: BTreeMap<DimId, usize>,
+    /// Maps `var_id` -> unconstrained `Expr::slot(u)` tensor for `IntervalLogit(0, 1)` vars
+    /// carrying the exact `(dims, shape)` of `vars[var_id]`, so `Beta`, `LogMix`, and `1 - a`
+    /// dependent bounds stay finite at extreme `u` and match `val_t` stride-for-stride.
+    unit_u_tensors: BTreeMap<VarId, SymTensor>,
+    always_outside_support: bool,
+}
+
+impl<'a> LowerCtx<'a> {
+    fn new(
+        density: &'a Density<numenomics_model::Constrained>,
+        model: &'a Model,
+        dim_sizes: &'a BTreeMap<DimId, usize>,
+        data: &BoundData,
+        total_u_dim: usize,
+    ) -> Result<Self, String> {
+        let mut vars = BTreeMap::new();
+
+        for dv in &density.data_vars {
+            let shape: Vec<usize> = dv.ty.dims.iter().map(|d| dim_sizes[d]).collect();
+            let expected_len: usize = shape
+                .iter()
+                .product::<usize>()
+                .max(usize::from(shape.is_empty()));
+            match dv.ty.dtype {
+                Dtype::Index(target_dim) => {
+                    let raw = data
+                        .ints
+                        .get(&dv.name)
+                        .ok_or_else(|| format!("missing index data `{}`", dv.name))?;
+                    if raw.len() != expected_len {
+                        return Err(format!(
+                            "index data `{}` len {} != expected {expected_len}",
+                            dv.name,
+                            raw.len()
+                        ));
+                    }
+                    let limit = dim_sizes[&target_dim];
+                    for &idx in raw {
+                        #[allow(clippy::cast_possible_wrap)]
+                        if idx < 0 || idx >= limit as i64 {
+                            return Err(format!(
+                                "IndexMap `{}` entry {idx} out of bounds for dim size {limit}",
+                                dv.name
+                            ));
+                        }
+                    }
+                    #[allow(clippy::cast_precision_loss)]
+                    let exprs: Vec<Expr> = raw.iter().map(|&v| Expr::c(v as f64)).collect();
+                    vars.insert(dv.id, SymTensor::from_vec(dv.ty.dims.clone(), shape, exprs));
+                }
+                Dtype::Int | Dtype::Bool => {
+                    let raw = data
+                        .ints
+                        .get(&dv.name)
+                        .ok_or_else(|| format!("missing int data `{}`", dv.name))?;
+                    if raw.len() != expected_len {
+                        return Err(format!(
+                            "int data `{}` len {} != expected {expected_len}",
+                            dv.name,
+                            raw.len()
+                        ));
+                    }
+                    #[allow(clippy::cast_precision_loss)]
+                    let exprs: Vec<Expr> = raw.iter().map(|&v| Expr::c(v as f64)).collect();
+                    vars.insert(dv.id, SymTensor::from_vec(dv.ty.dims.clone(), shape, exprs));
+                }
+                Dtype::Real => {
+                    let raw = if let Some(rv) = data.reals.get(&dv.name) {
+                        rv.clone()
+                    } else if let Some(iv) = data.ints.get(&dv.name) {
+                        #[allow(clippy::cast_precision_loss)]
+                        iv.iter().map(|&v| v as f64).collect()
+                    } else {
+                        return Err(format!("missing real data `{}`", dv.name));
+                    };
+                    if raw.len() != expected_len {
+                        return Err(format!(
+                            "real data `{}` len {} != expected {expected_len}",
+                            dv.name,
+                            raw.len()
+                        ));
+                    }
+                    if raw.iter().any(|v| !v.is_finite()) {
+                        return Err(format!("non-finite entry in real data `{}`", dv.name));
+                    }
+                    let exprs: Vec<Expr> = raw.into_iter().map(Expr::c).collect();
+                    vars.insert(dv.id, SymTensor::from_vec(dv.ty.dims.clone(), shape, exprs));
+                }
+            }
+        }
+
+        Ok(Self {
+            density,
+            model,
+            dim_sizes,
+            builder: NativeDensityBuilder::over_reals(total_u_dim),
+            vars,
+            plate_indices: BTreeMap::new(),
+            unit_u_tensors: BTreeMap::new(),
+            always_outside_support: false,
+        })
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn lower_state_var(
+        &mut self,
+        v: &VarDecl,
+        lv: &LoweredVar,
+        bij: Option<&BijectorKind>,
+        add_jacobian: bool,
+    ) -> Result<Vec<Expr>, String> {
+        let mut jac_terms: Vec<Expr> = Vec::new();
+        let data: Vec<Expr> = match bij {
+            None | Some(BijectorKind::Identity) => (lv.u_offset..lv.u_offset + lv.u_len)
+                .map(Expr::slot)
+                .collect(),
+            Some(BijectorKind::LowerExp { lower }) => {
+                let lo_t = self.lower_expr(*lower)?;
+                let mut out = Vec::with_capacity(lv.c_len);
+                for k in 0..lv.c_len {
+                    let u = Expr::slot(lv.u_offset + k);
+                    let lo = bcast_elem(&lo_t, k)?;
+                    let x = self.builder.bind(&(lo + u.clone().exp()))?;
+                    out.push(x);
+                    jac_terms.push(u);
+                }
+                out
+            }
+            Some(BijectorKind::UpperNegExp { upper }) => {
+                let hi_t = self.lower_expr(*upper)?;
+                let mut out = Vec::with_capacity(lv.c_len);
+                for k in 0..lv.c_len {
+                    let u = Expr::slot(lv.u_offset + k);
+                    let hi = bcast_elem(&hi_t, k)?;
+                    let x = self.builder.bind(&(hi - u.clone().exp()))?;
+                    out.push(x);
+                    jac_terms.push(u);
+                }
+                out
+            }
+            Some(BijectorKind::IntervalLogit { lower, upper }) => {
+                let lo_t = self.lower_expr(*lower)?;
+                // Special stability check: when `upper` is `1 - alpha` where `alpha` is a
+                // `unit` IntervalLogit(0, 1) variable with slot `u_a`, compute `1 - alpha`
+                // directly as `sigmoid(-u_a)` to avoid cancellation at large positive `u_a`.
+                let hi_t = self
+                    .try_lower_one_minus_unit(*upper)?
+                    .unwrap_or(self.lower_expr(*upper)?);
+                let is_pure_unit = lo_t.is_scalar()
+                    && hi_t.is_scalar()
+                    && lo_t.data[0].as_const() == Some(0.0)
+                    && hi_t.data[0].as_const() == Some(1.0);
+                if is_pure_unit {
+                    let u_data: Vec<Expr> = (lv.u_offset..lv.u_offset + lv.c_len)
+                        .map(Expr::slot)
+                        .collect();
+                    self.unit_u_tensors.insert(
+                        v.id,
+                        SymTensor::from_vec(lv.dims.clone(), lv.shape.clone(), u_data),
+                    );
+                }
+                let mut out = Vec::with_capacity(lv.c_len);
+                for k in 0..lv.c_len {
+                    let u = Expr::slot(lv.u_offset + k);
+                    let lo = bcast_elem(&lo_t, k)?;
+                    let hi = bcast_elem(&hi_t, k)?;
+                    let sig = self.builder.bind(&u.clone().sigmoid())?;
+                    let x = if is_pure_unit {
+                        sig
+                    } else {
+                        let w = self.builder.bind(&(hi - lo.clone()))?;
+                        let x_val = self.builder.bind(&(lo + w.clone() * sig))?;
+                        jac_terms.push(w.ln());
+                        x_val
+                    };
+                    // log(sigmoid(u) * sigmoid(-u)) = -softplus(-u) - softplus(u)
+                    let neg_u = -u.clone();
+                    jac_terms.push(-(neg_u.softplus()) - u.softplus());
+                    out.push(x);
+                }
+                out
+            }
+            Some(BijectorKind::OrderedExp { dim }) => {
+                let k_dim = self.dim_sizes[dim];
+                if k_dim == 0 || !lv.c_len.is_multiple_of(k_dim) {
+                    return Err(format!("OrderedExp `{}` shape mismatch", v.name));
+                }
+                let rows = lv.c_len / k_dim;
+                let mut out = Vec::with_capacity(lv.c_len);
+                for r in 0..rows {
+                    let base = lv.u_offset + r * k_dim;
+                    let mut prev = Expr::slot(base);
+                    out.push(prev.clone());
+                    for j in 1..k_dim {
+                        let u = Expr::slot(base + j);
+                        prev = self.builder.bind(&(prev + u.clone().exp()))?;
+                        out.push(prev.clone());
+                        jac_terms.push(u);
+                    }
+                }
+                out
+            }
+            Some(BijectorKind::Simplex { dim }) => {
+                let k_dim = self.dim_sizes[dim];
+                let rows = lv.c_len / k_dim;
+                let u_row = k_dim.saturating_sub(1);
+                let mut out = Vec::with_capacity(lv.c_len);
+                for r in 0..rows {
+                    let u_base = lv.u_offset + r * u_row;
+                    let mut rem = Expr::c(1.0);
+                    for j in 0..u_row {
+                        #[allow(clippy::cast_precision_loss)]
+                        let offset = ((k_dim - 1 - j) as f64).ln();
+                        let u = Expr::slot(u_base + j);
+                        let logit = self.builder.bind(&(u - Expr::c(offset)))?;
+                        let z = self.builder.bind(&logit.clone().sigmoid())?;
+                        let omz = self.builder.bind(&(-logit.clone()).sigmoid())?;
+                        let xj = self.builder.bind(&(rem.clone() * z))?;
+                        out.push(xj);
+                        // log|det J| += ln(rem) + ln(z) + ln(1 - z)
+                        if j > 0 {
+                            jac_terms.push(rem.clone().ln());
+                        }
+                        jac_terms.push(-(-logit.clone()).softplus() - logit.softplus());
+                        rem = self.builder.bind(&(rem * omz))?;
+                    }
+                    out.push(rem);
+                }
+                out
+            }
+            Some(BijectorKind::ZeroSum { dim }) => {
+                let k_dim = self.dim_sizes[dim];
+                let u_len = k_dim.saturating_sub(1);
+                // Orthonormal Helmert matrix (matching runtime.rs zero_sum_forward), log|J| = 0.
+                let mut out = vec![Expr::c(0.0); k_dim];
+                for j in 0..u_len {
+                    #[allow(clippy::cast_precision_loss)]
+                    let jf = (j + 1) as f64;
+                    let u = Expr::slot(lv.u_offset + j);
+                    let pos = 1.0 / (jf * (jf + 1.0)).sqrt();
+                    let neg = -jf * pos;
+                    for slot in out.iter_mut().take(j + 1) {
+                        *slot = slot.clone() + Expr::c(pos) * u.clone();
+                    }
+                    out[j + 1] = out[j + 1].clone() + Expr::c(neg) * u;
+                }
+                for e in &mut out {
+                    *e = self.builder.bind(e)?;
+                }
+                out
+            }
+            Some(BijectorKind::CholCorr { dim }) => {
+                let n = self.dim_sizes[dim];
+                let mut mat = vec![Expr::c(0.0); n * n];
+                let mut u_idx = lv.u_offset;
+                for i in 0..n {
+                    let mut half_log_scale = Expr::c(0.0);
+                    for j in 0..i {
+                        let u = Expr::slot(u_idx);
+                        u_idx += 1;
+                        let two_u = Expr::c(2.0) * u;
+                        let z = self
+                            .builder
+                            .bind(&(Expr::c(2.0) * two_u.clone().sigmoid() - Expr::c(1.0)))?;
+                        let half_l = self.builder.bind(
+                            &(Expr::c(LN_2) + Expr::c(0.5) * two_u.clone() - two_u.softplus()),
+                        )?;
+                        let entry = self.builder.bind(&(z * half_log_scale.clone().exp()))?;
+                        mat[i * n + j] = entry;
+                        jac_terms.push(Expr::c(2.0) * half_l.clone());
+                        if j > 0 {
+                            jac_terms.push(half_log_scale.clone());
+                        }
+                        half_log_scale = self.builder.bind(&(half_log_scale + half_l))?;
+                    }
+                    mat[i * n + i] = self.builder.bind(&half_log_scale.exp())?;
+                }
+                mat
+            }
+            Some(other) => {
+                return Err(format!(
+                    "unsupported Pass 6 bijector {other:?} on `{}`",
+                    v.name
+                ));
+            }
+        };
+
+        if add_jacobian && !jac_terms.is_empty() {
+            let lj = sum_exprs(jac_terms.clone());
+            self.builder.add_log_density(&lj)?;
+        }
+        self.vars.insert(
+            v.id,
+            SymTensor::from_vec(lv.dims.clone(), lv.shape.clone(), data),
+        );
+        Ok(jac_terms)
+    }
+
+    /// Recognizes `1.0 - v` where `v` is a scalar `IntervalLogit(0, 1)` variable and returns
+    /// `sigmoid(-u_v)` directly to prevent catastrophic cancellation when `u_v >> 0`.
+    fn try_lower_one_minus_unit(&mut self, expr: ExprId) -> Result<Option<SymTensor>, String> {
+        let Some(ExprKind::Map {
+            op: MapOp::Sub,
+            args,
+        }) = self.density.exprs.get(expr).map(|n| &n.kind)
+        else {
+            return Ok(None);
+        };
+        if args.len() != 2 {
+            return Ok(None);
+        }
+        let is_one = matches!(
+            self.density.exprs.get(args[0]).map(|n| &n.kind),
+            Some(ExprKind::Atom {
+                atom: Atom::Const(Literal::Real(c)),
+                ..
+            }) if (*c - 1.0).abs() == 0.0
+        ) || matches!(
+            self.density.exprs.get(args[0]).map(|n| &n.kind),
+            Some(ExprKind::Atom {
+                atom: Atom::Const(Literal::Int(1)),
+                ..
+            })
+        );
+        if !is_one {
+            return Ok(None);
+        }
+        if let Some(ExprKind::Atom {
+            atom: Atom::Ref(vid),
+            ..
+        }) = self.density.exprs.get(args[1]).map(|n| &n.kind)
+            && let Some(u_tensor) = self.unit_u_tensors.get(vid)
+            && u_tensor.data.len() == 1
+        {
+            let om = self.builder.bind(&(-u_tensor.data[0].clone()).sigmoid())?;
+            return Ok(Some(SymTensor::scalar(om)));
+        }
+        Ok(None)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn lower_expr(&mut self, id: ExprId) -> Result<SymTensor, String> {
+        let node = self
+            .density
+            .exprs
+            .get(id)
+            .ok_or_else(|| format!("missing ExprId {id:?}"))?;
+        match &node.kind {
+            ExprKind::Atom { atom, dims } => match atom {
+                Atom::Const(lit) => Ok(SymTensor::scalar(Expr::c(lit_to_f64(lit)))),
+                Atom::PlateIndex(d) => {
+                    let idx = *self
+                        .plate_indices
+                        .get(d)
+                        .ok_or_else(|| format!("unbound plate index {d:?}"))?;
+                    #[allow(clippy::cast_precision_loss)]
+                    Ok(SymTensor::scalar(Expr::c(idx as f64)))
+                }
+                Atom::Fill { value } => {
+                    let shape: Vec<usize> = dims.iter().map(|d| self.dim_sizes[d]).collect();
+                    let len: usize = shape
+                        .iter()
+                        .product::<usize>()
+                        .max(usize::from(shape.is_empty()));
+                    let c = Expr::c(lit_to_f64(value));
+                    Ok(SymTensor::from_vec(dims.clone(), shape, vec![c; len]))
+                }
+                Atom::Ref(vid) => self
+                    .vars
+                    .get(vid)
+                    .cloned()
+                    .ok_or_else(|| format!("unresolved variable reference {vid:?}")),
+            },
+            ExprKind::Map { op, args } => self.lower_map(*op, args),
+            ExprKind::Reduce { op, arg, dims } => self.lower_reduce(*op, *arg, dims),
+            ExprKind::Gather {
+                source,
+                dim,
+                axis,
+                index,
+            } => self.lower_gather(*source, *dim, *axis, *index),
+            ExprKind::Contract { inputs, output } => self.lower_contract(inputs, output),
+            ExprKind::LinOp(lo) => self.lower_linop(lo),
+            ExprKind::Scan {
+                seq_dim,
+                init,
+                carry_var,
+                body,
+                output,
+            } => self.lower_scan(*seq_dim, *init, *carry_var, *body, *output),
+            ExprKind::Call { kernel, args } => self.lower_call(kernel.0.as_str(), args),
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn lower_map(&mut self, op: MapOp, args: &[ExprId]) -> Result<SymTensor, String> {
+        if op == MapOp::Select {
+            return self.lower_select(args);
+        }
+        if op == MapOp::LogMix {
+            return self.lower_log_mix(args);
+        }
+        if let MapOp::Expand(dim) = op {
+            let src = self.lower_expr(args[0])?;
+            let sz = self.dim_sizes[&dim];
+            let mut dims = src.dims.clone();
+            dims.push(dim);
+            let mut shape = src.shape.clone();
+            shape.push(sz);
+            let mut data = Vec::with_capacity(src.data.len() * sz);
+            for e in &src.data {
+                for _ in 0..sz {
+                    data.push(e.clone());
+                }
+            }
+            return Ok(SymTensor::from_vec(dims, shape, data));
+        }
+
+        let mut evaluated = Vec::with_capacity(args.len());
+        for &a in args {
+            evaluated.push(self.lower_expr(a)?);
+        }
+
+        // Broadcast across scalar/matching-shape tensors.
+        let (out_dims, out_shape) = broadcast_shape(&evaluated);
+        let total: usize = out_shape
+            .iter()
+            .product::<usize>()
+            .max(usize::from(out_shape.is_empty()));
+        let mut out_data = Vec::with_capacity(total);
+
+        for flat in 0..total {
+            let elems: Vec<Expr> = evaluated
+                .iter()
+                .map(|t| index_broadcast(t, &out_dims, &out_shape, flat))
+                .collect::<Result<_, _>>()?;
+            let e = match op {
+                MapOp::Neg => -elems[0].clone(),
+                MapOp::Exp => elems[0].clone().exp(),
+                MapOp::Log => elems[0].clone().ln(),
+                MapOp::Log1p => elems[0].clone().apply(UnOp::Ln1p),
+                MapOp::Sqrt => elems[0].clone().sqrt(),
+                MapOp::Abs => elems[0].clone().abs(),
+                MapOp::Tanh => {
+                    let two_x = Expr::c(2.0) * elems[0].clone();
+                    Expr::c(2.0) * two_x.sigmoid() - Expr::c(1.0)
+                }
+                MapOp::Sigmoid => elems[0].clone().sigmoid(),
+                MapOp::Softplus | MapOp::Log1pExp => elems[0].clone().softplus(),
+                MapOp::Logit => elems[0].clone().ln() - (-elems[0].clone()).apply(UnOp::Ln1p),
+                MapOp::Sin => elems[0].clone().apply(UnOp::Sin),
+                MapOp::Cos => elems[0].clone().apply(UnOp::Cos),
+                MapOp::Square => elems[0].clone().square(),
+                MapOp::Inv => elems[0].clone().recip(),
+                MapOp::Relu => elems[0].clone().fmax(Expr::c(0.0)),
+                MapOp::Expm1 => elems[0].clone().apply(UnOp::Expm1),
+                MapOp::Lgamma => elems[0].clone().apply(UnOp::Lgamma),
+                MapOp::NormalCdf => elems[0].clone().normal_lcdf().exp(),
+                MapOp::PhiApprox => {
+                    let x = elems[0].clone();
+                    let arg = Expr::c(0.07056) * x.clone().powi(3) + Expr::c(1.5976) * x;
+                    arg.sigmoid()
+                }
+                MapOp::CloglogInv => -(-elems[0].clone().exp()).apply(UnOp::Expm1),
+                MapOp::Add => elems[0].clone() + elems[1].clone(),
+                MapOp::Sub => elems[0].clone() - elems[1].clone(),
+                MapOp::Mul => elems[0].clone() * elems[1].clone(),
+                MapOp::Div => elems[0].clone() / elems[1].clone(),
+                MapOp::Pow => {
+                    if let Some(p) = elems[1].as_const() {
+                        let p_round = p.round();
+                        #[allow(clippy::cast_precision_loss)]
+                        let max_int_exp = (i64::MAX / 2) as f64;
+                        if p.is_finite()
+                            && (p_round - p).abs() == 0.0
+                            && p_round.abs() <= max_int_exp
+                        {
+                            #[allow(clippy::cast_possible_truncation)]
+                            let pi = p_round as i64;
+                            self.pow_int(elems[0].clone(), pi)?
+                        } else if (p - 0.5).abs() == 0.0 {
+                            elems[0].clone().sqrt()
+                        } else {
+                            (elems[1].clone() * elems[0].clone().ln()).exp()
+                        }
+                    } else {
+                        (elems[1].clone() * elems[0].clone().ln()).exp()
+                    }
+                }
+                MapOp::LogDiffExp => elems[0].clone().log_diff_exp(elems[1].clone()),
+                MapOp::Not => {
+                    let c = elems[0]
+                        .as_const()
+                        .ok_or_else(|| "dynamic boolean `Not` is not differentiable".to_owned())?;
+                    Expr::c(if c == 0.0 { 1.0 } else { 0.0 })
+                }
+                MapOp::Lt
+                | MapOp::Le
+                | MapOp::Gt
+                | MapOp::Ge
+                | MapOp::Eq
+                | MapOp::Ne
+                | MapOp::And
+                | MapOp::Or => {
+                    let a = elems[0].as_const().ok_or_else(|| {
+                        format!("comparison {op:?} outside `select` must be constant")
+                    })?;
+                    let b = elems[1].as_const().ok_or_else(|| {
+                        format!("comparison {op:?} outside `select` must be constant")
+                    })?;
+                    let res = match op {
+                        MapOp::Lt => a < b,
+                        MapOp::Le => a <= b,
+                        MapOp::Gt => a > b,
+                        MapOp::Ge => a >= b,
+                        MapOp::Eq => (a - b).abs() == 0.0,
+                        MapOp::Ne => (a - b).abs() != 0.0,
+                        MapOp::And => a != 0.0 && b != 0.0,
+                        MapOp::Or => a != 0.0 || b != 0.0,
+                        _ => unreachable!(),
+                    };
+                    Expr::c(if res { 1.0 } else { 0.0 })
+                }
+                other => {
+                    return Err(format!(
+                        "MapOp::{other:?} is not yet supported in CompiledDensity lowering"
+                    ));
+                }
+            };
+            let bound = self.builder.bind(&e)?;
+            out_data.push(bound);
+        }
+        Ok(SymTensor::from_vec(out_dims, out_shape, out_data))
+    }
+
+    fn lower_select(&mut self, args: &[ExprId]) -> Result<SymTensor, String> {
+        if args.len() != 3 {
+            return Err("select expects 3 arguments".into());
+        }
+        // Fast path: static/data condition (e.g. `t == 0` in Scan or `resp[i] == 1`).
+        if let Ok(cond_t) = self.lower_expr(args[0])
+            && cond_t.is_scalar()
+            && let Some(cv) = cond_t.data[0].as_const()
+        {
+            return if cv == 0.0 {
+                self.lower_expr(args[2])
+            } else {
+                self.lower_expr(args[1])
+            };
+        }
+
+        // Dynamic comparison condition -> `ArrayMap::CondBranch` (only active branch runs!).
+        let Some(ExprKind::Map { op, args: cmp_args }) =
+            self.density.exprs.get(args[0]).map(|n| &n.kind)
+        else {
+            return Err("dynamic select condition must be a comparison expression".into());
+        };
+        let cmp = match op {
+            MapOp::Lt => BranchCmp::Lt,
+            MapOp::Le => BranchCmp::Le,
+            MapOp::Gt => BranchCmp::Gt,
+            MapOp::Ge => BranchCmp::Ge,
+            MapOp::Eq => BranchCmp::Eq,
+            MapOp::Ne => BranchCmp::Ne,
+            _ => return Err(format!("unsupported dynamic select condition {op:?}")),
+        };
+        let lhs = self.lower_expr(cmp_args[0])?.as_scalar()?.clone();
+        let rhs = self.lower_expr(cmp_args[1])?.as_scalar()?.clone();
+        let then_t = self.lower_expr(args[1])?;
+        let else_t = self.lower_expr(args[2])?;
+        if then_t.shape != else_t.shape {
+            return Err("select branch shapes do not match".into());
+        }
+        let (captured, remapped) = capture_expr_slots(&[&then_t.data, &else_t.data]);
+        let out = self
+            .builder
+            .cond_branch(cmp, lhs, rhs, &captured, &remapped[0], &remapped[1])?;
+        Ok(SymTensor::from_vec(then_t.dims, then_t.shape, out))
+    }
+
+    fn lower_log_mix(&mut self, args: &[ExprId]) -> Result<SymTensor, String> {
+        if args.len() != 3 {
+            return Err("log_mix expects 3 arguments (p, lp1, lp2)".into());
+        }
+        let lp1_t = self.lower_expr(args[1])?;
+        let lp2_t = self.lower_expr(args[2])?;
+        // Saturation-safe path if `p` is a scalar `unit` IntervalLogit(0, 1) variable.
+        let unit_u = if let Some(ExprKind::Atom {
+            atom: Atom::Ref(vid),
+            ..
+        }) = self.density.exprs.get(args[0]).map(|n| &n.kind)
+        {
+            self.unit_u_tensors
+                .get(vid)
+                .and_then(|t| (t.data.len() == 1).then(|| t.data[0].clone()))
+        } else {
+            None
+        };
+        let (ln_p, ln_1mp) = if let Some(u) = unit_u {
+            (
+                SymTensor::scalar(self.builder.bind(&-(-u.clone()).softplus())?),
+                SymTensor::scalar(self.builder.bind(&-u.softplus())?),
+            )
+        } else {
+            let p_t = self.lower_expr(args[0])?;
+            let lp_data: Vec<Expr> = p_t
+                .data
+                .iter()
+                .map(|p| self.builder.bind(&p.clone().ln()))
+                .collect::<Result<_, _>>()?;
+            let l1mp_data: Vec<Expr> = p_t
+                .data
+                .iter()
+                .map(|p| self.builder.bind(&(-p.clone()).apply(UnOp::Ln1p)))
+                .collect::<Result<_, _>>()?;
+            (
+                SymTensor::from_vec(p_t.dims.clone(), p_t.shape.clone(), lp_data),
+                SymTensor::from_vec(p_t.dims, p_t.shape, l1mp_data),
+            )
+        };
+        let tensors = [ln_p, ln_1mp, lp1_t, lp2_t];
+        let (out_dims, out_shape) = broadcast_shape(&tensors);
+        let total: usize = out_shape
+            .iter()
+            .product::<usize>()
+            .max(usize::from(out_shape.is_empty()));
+        let mut out_data = Vec::with_capacity(total);
+        for flat in 0..total {
+            let a = index_broadcast(&tensors[0], &out_dims, &out_shape, flat)?
+                + index_broadcast(&tensors[2], &out_dims, &out_shape, flat)?;
+            let b = index_broadcast(&tensors[1], &out_dims, &out_shape, flat)?
+                + index_broadcast(&tensors[3], &out_dims, &out_shape, flat)?;
+            out_data.push(self.builder.bind(&a.log_add_exp(b))?);
+        }
+        Ok(SymTensor::from_vec(out_dims, out_shape, out_data))
+    }
+
+    fn lower_reduce(
+        &mut self,
+        op: ReduceOp,
+        arg: ExprId,
+        reduce_dims: &[DimId],
+    ) -> Result<SymTensor, String> {
+        let src = self.lower_expr(arg)?;
+        let red_set: BTreeSet<DimId> = reduce_dims.iter().copied().collect();
+        let mut kept_axes = Vec::new();
+        let mut out_dims = Vec::new();
+        let mut out_shape = Vec::new();
+        let mut red_count = 1usize;
+        for (ax, (&d, &s)) in src.dims.iter().zip(&src.shape).enumerate() {
+            if red_set.contains(&d) {
+                red_count *= s;
+            } else {
+                kept_axes.push(ax);
+                out_dims.push(d);
+                out_shape.push(s);
+            }
+        }
+        let out_total: usize = out_shape
+            .iter()
+            .product::<usize>()
+            .max(usize::from(out_shape.is_empty()));
+        let mut buckets: Vec<Vec<Expr>> = vec![Vec::with_capacity(red_count); out_total];
+        let src_strides = row_major_strides(&src.shape);
+        let out_strides = row_major_strides(&out_shape);
+        for (flat, expr) in src.data.into_iter().enumerate() {
+            let mut out_flat = 0usize;
+            for (out_ax, &src_ax) in kept_axes.iter().enumerate() {
+                let coord = (flat / src_strides[src_ax]) % src.shape[src_ax];
+                out_flat += coord * out_strides[out_ax];
+            }
+            buckets[out_flat].push(expr);
+        }
+        let mut out_data = Vec::with_capacity(out_total);
+        for vals in buckets {
+            if vals.is_empty() {
+                return Err("cannot reduce empty tensor".into());
+            }
+            let reduced = match op {
+                ReduceOp::Sum => sum_exprs(vals),
+                ReduceOp::Mean => {
+                    #[allow(clippy::cast_precision_loss)]
+                    let n = vals.len() as f64;
+                    sum_exprs(vals) * Expr::c(1.0 / n)
+                }
+                ReduceOp::Prod => vals.into_iter().reduce(|a, b| a * b).expect("non-empty"),
+                ReduceOp::LogSumExp => vals
+                    .into_iter()
+                    .reduce(Expr::log_add_exp)
+                    .expect("non-empty"),
+                ReduceOp::Max => vals.into_iter().reduce(Expr::fmax).expect("non-empty"),
+                ReduceOp::Min => vals.into_iter().reduce(Expr::fmin).expect("non-empty"),
+            };
+            out_data.push(self.builder.bind(&reduced)?);
+        }
+        Ok(SymTensor::from_vec(out_dims, out_shape, out_data))
+    }
+
+    /// Exact `O(log |exp|)` binary exponentiation for any constant integer exponent,
+    /// supporting negative bases identically at all integer powers (binding each square
+    /// step to avoid DAG blowup).
+    fn pow_int(&mut self, base: Expr, exp: i64) -> Result<Expr, String> {
+        if exp == 0 {
+            return Ok(Expr::c(1.0));
+        }
+        if exp == 1 {
+            return Ok(base);
+        }
+        if exp == -1 {
+            return Ok(base.recip());
+        }
+        let mut n = exp.unsigned_abs();
+        let mut cur = self.builder.bind(&base)?;
+        let mut acc: Option<Expr> = None;
+        while n > 0 {
+            if n & 1 == 1 {
+                acc = Some(match acc {
+                    None => cur.clone(),
+                    Some(prev) => self.builder.bind(&(prev * cur.clone()))?,
+                });
+            }
+            n >>= 1;
+            if n > 0 {
+                cur = self.builder.bind(&cur.square())?;
+            }
+        }
+        let pos = acc.expect("exp != 0");
+        if exp < 0 { Ok(pos.recip()) } else { Ok(pos) }
+    }
+
+    fn lower_gather(
+        &mut self,
+        source: ExprId,
+        dim: DimId,
+        axis_occ: usize,
+        index: ExprId,
+    ) -> Result<SymTensor, String> {
+        let src = self.lower_expr(source)?;
+        let idx_t = self.lower_expr(index)?;
+        gather_tensor(&src, dim, axis_occ, &idx_t)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn lower_contract(
+        &mut self,
+        inputs: &[(ExprId, Vec<u8>)],
+        output_labels: &[u8],
+    ) -> Result<SymTensor, String> {
+        let mut tensors = Vec::with_capacity(inputs.len());
+        for &(eid, _) in inputs {
+            tensors.push(self.lower_expr(eid)?);
+        }
+
+        // Fast BLAS/SIMD path for 2-operand matrix-vector (`[0, 1], [1] -> [0]`)
+        // and matrix-matrix (`[0, 1], [1, 2] -> [0, 2]`).
+        if inputs.len() == 2 {
+            let lhs_t = &tensors[0];
+            let rhs_t = &tensors[1];
+            let la = &inputs[0].1;
+            let lb = &inputs[1].1;
+            if la.len() == 2
+                && lb.len() == 1
+                && output_labels.len() == 1
+                && la[1] == lb[0]
+                && la[0] == output_labels[0]
+            {
+                let (nrows, ncols) = (lhs_t.shape[0], lhs_t.shape[1]);
+                if nrows * ncols >= MIN_MATMUL_WORK
+                    && lhs_t.data.iter().all(|e| e.as_const().is_some())
+                {
+                    let mut x_cm = vec![0.0; nrows * ncols];
+                    for row in 0..nrows {
+                        for col in 0..ncols {
+                            x_cm[row + nrows * col] =
+                                lhs_t.data[row * ncols + col].as_const().unwrap();
+                        }
+                    }
+                    let out = self
+                        .builder
+                        .const_mat_mul(nrows, ncols, x_cm, 1, &rhs_t.data)?;
+                    return Ok(SymTensor::from_vec(vec![lhs_t.dims[0]], vec![nrows], out));
+                }
+            }
+            if la.len() == 2
+                && lb.len() == 2
+                && output_labels.len() == 2
+                && la[1] == lb[0]
+                && la[0] == output_labels[0]
+                && lb[1] == output_labels[1]
+            {
+                let (nrows, kdim, ncols) = (lhs_t.shape[0], lhs_t.shape[1], rhs_t.shape[1]);
+                if nrows * kdim * ncols >= MIN_MATMUL_WORK {
+                    let a_const = lhs_t.data.iter().all(|e| e.as_const().is_some());
+                    let b_const = rhs_t.data.iter().all(|e| e.as_const().is_some());
+                    let mut b_cm = Vec::with_capacity(kdim * ncols);
+                    for col in 0..ncols {
+                        for row in 0..kdim {
+                            b_cm.push(rhs_t.data[row * ncols + col].clone());
+                        }
+                    }
+                    let col_major_out = if a_const && !b_const {
+                        let mut x_cm = vec![0.0; nrows * kdim];
+                        for row in 0..nrows {
+                            for col in 0..kdim {
+                                x_cm[row + nrows * col] =
+                                    lhs_t.data[row * kdim + col].as_const().unwrap();
+                            }
+                        }
+                        self.builder
+                            .const_mat_mul(nrows, kdim, x_cm, ncols, &b_cm)?
+                    } else {
+                        let mut a_cm = Vec::with_capacity(nrows * kdim);
+                        for col in 0..kdim {
+                            for row in 0..nrows {
+                                a_cm.push(lhs_t.data[row * kdim + col].clone());
+                            }
+                        }
+                        self.builder.mat_mul(
+                            nrows,
+                            kdim,
+                            ncols,
+                            [!a_const, !b_const],
+                            &a_cm,
+                            &b_cm,
+                        )?
+                    };
+                    // Transpose column-major `nrows x ncols` back to row-major `nrows x ncols`.
+                    let mut row_major_out = Vec::with_capacity(nrows * ncols);
+                    for row in 0..nrows {
+                        for col in 0..ncols {
+                            row_major_out.push(col_major_out[row + nrows * col].clone());
+                        }
+                    }
+                    return Ok(SymTensor::from_vec(
+                        vec![lhs_t.dims[0], rhs_t.dims[1]],
+                        vec![nrows, ncols],
+                        row_major_out,
+                    ));
+                }
+            }
+        }
+
+        // General Einstein contraction fallback.
+        let mut label_dim: BTreeMap<u8, (DimId, usize)> = BTreeMap::new();
+        for (t, (_, labels)) in tensors.iter().zip(inputs) {
+            if t.dims.len() != labels.len() {
+                return Err(format!(
+                    "Contract rank mismatch: tensor {:?} vs labels {labels:?}",
+                    t.dims
+                ));
+            }
+            for ((&d, &s), &lbl) in t.dims.iter().zip(&t.shape).zip(labels) {
+                if let Some(&(_, prev_s)) = label_dim.get(&lbl) {
+                    if prev_s != s {
+                        return Err(format!(
+                            "Contract label {lbl} size mismatch {prev_s} vs {s}"
+                        ));
+                    }
+                } else {
+                    label_dim.insert(lbl, (d, s));
+                }
+            }
+        }
+        let out_dims: Vec<DimId> = output_labels.iter().map(|l| label_dim[l].0).collect();
+        let out_shape: Vec<usize> = output_labels.iter().map(|l| label_dim[l].1).collect();
+        let out_set: BTreeSet<u8> = output_labels.iter().copied().collect();
+        let sum_labels: Vec<u8> = label_dim
+            .keys()
+            .copied()
+            .filter(|l| !out_set.contains(l))
+            .collect();
+        let sum_shape: Vec<usize> = sum_labels.iter().map(|l| label_dim[l].1).collect();
+        let out_total: usize = out_shape
+            .iter()
+            .product::<usize>()
+            .max(usize::from(out_shape.is_empty()));
+        let sum_total: usize = sum_shape
+            .iter()
+            .product::<usize>()
+            .max(usize::from(sum_shape.is_empty()));
+
+        let out_strides = row_major_strides(&out_shape);
+        let sum_strides = row_major_strides(&sum_shape);
+        let t_strides: Vec<Vec<usize>> = tensors
+            .iter()
+            .map(|t| row_major_strides(&t.shape))
+            .collect();
+
+        let mut coords: BTreeMap<u8, usize> = BTreeMap::new();
+        let mut out_data = Vec::with_capacity(out_total);
+        for of in 0..out_total {
+            for (ax, &lbl) in output_labels.iter().enumerate() {
+                coords.insert(lbl, (of / out_strides[ax]) % out_shape[ax]);
+            }
+            let mut terms = Vec::with_capacity(sum_total);
+            for sf in 0..sum_total {
+                for (ax, &lbl) in sum_labels.iter().enumerate() {
+                    coords.insert(lbl, (sf / sum_strides[ax]) % sum_shape[ax]);
+                }
+                let mut prod: Option<Expr> = None;
+                for ((t, (_, labels)), strides) in tensors.iter().zip(inputs).zip(&t_strides) {
+                    let mut idx = 0usize;
+                    for (ax, &lbl) in labels.iter().enumerate() {
+                        idx += coords[&lbl] * strides[ax];
+                    }
+                    let val = t.data[idx].clone();
+                    prod = Some(match prod {
+                        None => val,
+                        Some(p) => p * val,
+                    });
+                }
+                if let Some(p) = prod {
+                    terms.push(p);
+                }
+            }
+            let acc = self.builder.bind(&sum_exprs(terms))?;
+            out_data.push(acc);
+        }
+        Ok(SymTensor::from_vec(out_dims, out_shape, out_data))
+    }
+
+    fn lower_linop(&mut self, lo: &LinOp) -> Result<SymTensor, String> {
+        match lo {
+            LinOp::Diag { dim, diag } => {
+                let n = self.dim_sizes[dim];
+                let d_t = self.lower_expr(*diag)?;
+                let mut mat = vec![Expr::c(0.0); n * n];
+                for i in 0..n {
+                    mat[i * n + i] = bcast_elem(&d_t, i)?;
+                }
+                Ok(SymTensor::from_vec(vec![*dim, *dim], vec![n, n], mat))
+            }
+            LinOp::Dense { matrix, .. } => self.lower_expr(*matrix),
+            LinOp::Sum(ops) => {
+                let mut iter = ops.iter();
+                let first = iter.next().ok_or_else(|| "empty LinOp::Sum".to_owned())?;
+                let mut acc = self.lower_linop(first)?;
+                for next in iter {
+                    let rhs = self.lower_linop(next)?;
+                    if acc.shape != rhs.shape {
+                        return Err("LinOp::Sum shape mismatch".into());
+                    }
+                    for (a, b) in acc.data.iter_mut().zip(rhs.data) {
+                        *a = self.builder.bind(&(a.clone() + b))?;
+                    }
+                }
+                Ok(acc)
+            }
+            LinOp::Scale { scalar, op } => {
+                let s = self.lower_expr(*scalar)?.as_scalar()?.clone();
+                let mut inner = self.lower_linop(op)?;
+                for e in &mut inner.data {
+                    *e = self.builder.bind(&(s.clone() * e.clone()))?;
+                }
+                Ok(inner)
+            }
+            LinOp::Kernel {
+                dim,
+                kernel,
+                inputs,
+                params,
+            } => self.lower_gp_kernel(*dim, *kernel, *inputs, params),
+            other => Err(format!(
+                "LinOp::{other:?} is not yet supported in CompiledDensity lowering"
+            )),
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn lower_gp_kernel(
+        &mut self,
+        dim: DimId,
+        kernel: GpKernel,
+        inputs: ExprId,
+        params: &[ExprId],
+    ) -> Result<SymTensor, String> {
+        let n = self.dim_sizes[&dim];
+        let x_t = self.lower_expr(inputs)?;
+        let feat_dim = if x_t.shape.len() == 1 {
+            1
+        } else if x_t.shape.len() == 2 {
+            x_t.shape[1]
+        } else {
+            return Err(format!("GP inputs rank {} unsupported", x_t.shape.len()));
+        };
+        let mut p_exprs = Vec::with_capacity(params.len());
+        for &p in params {
+            p_exprs.push(self.lower_expr(p)?.as_scalar()?.clone());
+        }
+        let mut mat = vec![Expr::c(0.0); n * n];
+        match kernel {
+            GpKernel::Rbf => {
+                let a2 = self.builder.bind(&p_exprs[0].clone().square())?;
+                let inv_2l2 = self
+                    .builder
+                    .bind(&(Expr::c(-0.5) / p_exprs[1].clone().square()))?;
+                for i in 0..n {
+                    mat[i * n + i] = a2.clone();
+                    for j in 0..i {
+                        let sq = squared_dist(&x_t.data, feat_dim, i, j);
+                        let kij = self
+                            .builder
+                            .bind(&(a2.clone() * (sq * inv_2l2.clone()).exp()))?;
+                        mat[i * n + j] = kij.clone();
+                        mat[j * n + i] = kij;
+                    }
+                }
+            }
+            GpKernel::Matern32 => {
+                let a2 = self.builder.bind(&p_exprs[0].clone().square())?;
+                let sqrt3_inv_l = self
+                    .builder
+                    .bind(&(Expr::c(3.0_f64.sqrt()) / p_exprs[1].clone()))?;
+                for i in 0..n {
+                    mat[i * n + i] = a2.clone();
+                    for j in 0..i {
+                        let r = squared_dist(&x_t.data, feat_dim, i, j).sqrt();
+                        let s = self.builder.bind(&(r * sqrt3_inv_l.clone()))?;
+                        let kij = self
+                            .builder
+                            .bind(&(a2.clone() * (Expr::c(1.0) + s.clone()) * (-s).exp()))?;
+                        mat[i * n + j] = kij.clone();
+                        mat[j * n + i] = kij;
+                    }
+                }
+            }
+            GpKernel::Matern52 => {
+                let a2 = self.builder.bind(&p_exprs[0].clone().square())?;
+                let sqrt5_inv_l = self
+                    .builder
+                    .bind(&(Expr::c(5.0_f64.sqrt()) / p_exprs[1].clone()))?;
+                for i in 0..n {
+                    mat[i * n + i] = a2.clone();
+                    for j in 0..i {
+                        let r = squared_dist(&x_t.data, feat_dim, i, j).sqrt();
+                        let s = self.builder.bind(&(r * sqrt5_inv_l.clone()))?;
+                        let poly =
+                            Expr::c(1.0) + s.clone() + Expr::c(1.0 / 3.0) * s.clone().square();
+                        let kij = self.builder.bind(&(a2.clone() * poly * (-s).exp()))?;
+                        mat[i * n + j] = kij.clone();
+                        mat[j * n + i] = kij;
+                    }
+                }
+            }
+            GpKernel::OrnsteinUhlenbeck => {
+                let a2 = self.builder.bind(&p_exprs[0].clone().square())?;
+                let inv_l = self.builder.bind(&p_exprs[1].clone().recip())?;
+                for i in 0..n {
+                    mat[i * n + i] = a2.clone();
+                    for j in 0..i {
+                        let r = squared_dist(&x_t.data, feat_dim, i, j).sqrt();
+                        let kij = self
+                            .builder
+                            .bind(&(a2.clone() * (-r * inv_l.clone()).exp()))?;
+                        mat[i * n + j] = kij.clone();
+                        mat[j * n + i] = kij;
+                    }
+                }
+            }
+            GpKernel::WhiteNoise => {
+                let s2 = self.builder.bind(&p_exprs[0].clone().square())?;
+                for i in 0..n {
+                    mat[i * n + i] = s2.clone();
+                }
+            }
+            GpKernel::Linear => {
+                let a2 = self.builder.bind(&p_exprs[0].clone().square())?;
+                for i in 0..n {
+                    for j in 0..=i {
+                        let dot = sum_exprs(
+                            (0..feat_dim)
+                                .map(|f| {
+                                    x_t.data[i * feat_dim + f].clone()
+                                        * x_t.data[j * feat_dim + f].clone()
+                                })
+                                .collect(),
+                        );
+                        let kij = self.builder.bind(&(a2.clone() * dot))?;
+                        mat[i * n + j] = kij.clone();
+                        mat[j * n + i] = kij;
+                    }
+                }
+            }
+            GpKernel::Periodic => {
+                let a2 = self.builder.bind(&p_exprs[0].clone().square())?;
+                let inv_l2 = self
+                    .builder
+                    .bind(&(Expr::c(-2.0) / p_exprs[1].clone().square()))?;
+                let pi_inv_p = self.builder.bind(&(Expr::c(PI) / p_exprs[2].clone()))?;
+                for i in 0..n {
+                    mat[i * n + i] = a2.clone();
+                    for j in 0..i {
+                        let r = squared_dist(&x_t.data, feat_dim, i, j).sqrt();
+                        let sn = (r * pi_inv_p.clone()).apply(UnOp::Sin);
+                        let kij = self
+                            .builder
+                            .bind(&(a2.clone() * (inv_l2.clone() * sn.square()).exp()))?;
+                        mat[i * n + j] = kij.clone();
+                        mat[j * n + i] = kij;
+                    }
+                }
+            }
+        }
+        Ok(SymTensor::from_vec(vec![dim, dim], vec![n, n], mat))
+    }
+
+    fn lower_scan(
+        &mut self,
+        seq_dim: DimId,
+        init: ExprId,
+        carry_var: VarId,
+        body: ExprId,
+        output: ScanOutput,
+    ) -> Result<SymTensor, String> {
+        let len = self.dim_sizes[&seq_dim];
+        let mut carry = self.lower_expr(init)?;
+        let prev_plate = self.plate_indices.get(&seq_dim).copied();
+        let prev_carry = self.vars.get(&carry_var).cloned();
+        let mut all_steps = if output == ScanOutput::All {
+            Vec::with_capacity(len * carry.data.len())
+        } else {
+            Vec::new()
+        };
+        for t in 0..len {
+            self.plate_indices.insert(seq_dim, t);
+            self.vars.insert(carry_var, carry);
+            carry = self.lower_expr(body)?;
+            for e in &mut carry.data {
+                *e = self.builder.bind(e)?;
+            }
+            if output == ScanOutput::All {
+                all_steps.extend_from_slice(&carry.data);
+            }
+        }
+        if let Some(old) = prev_carry {
+            self.vars.insert(carry_var, old);
+        } else {
+            self.vars.remove(&carry_var);
+        }
+        if let Some(old) = prev_plate {
+            self.plate_indices.insert(seq_dim, old);
+        } else {
+            self.plate_indices.remove(&seq_dim);
+        }
+        if output == ScanOutput::All {
+            let mut dims = vec![seq_dim];
+            dims.extend_from_slice(&carry.dims);
+            let mut shape = vec![len];
+            shape.extend_from_slice(&carry.shape);
+            Ok(SymTensor::from_vec(dims, shape, all_steps))
+        } else {
+            Ok(carry)
+        }
+    }
+
+    fn lower_call(&mut self, kernel: &str, args: &[ExprId]) -> Result<SymTensor, String> {
+        if kernel == VEC_LIKE_KERNEL {
+            let mut vals = Vec::with_capacity(args.len());
+            for &a in args {
+                let t = self.lower_expr(a)?;
+                vals.push(t.as_scalar()?.clone());
+            }
+            // Match `numenomics-ref` synthetic vector dimension convention.
+            let n = vals.len();
+            let dim = self
+                .model
+                .dims
+                .iter()
+                .find(|d| self.dim_sizes[&d.id] == n)
+                .map_or(DimId(u32::MAX), |d| d.id);
+            return Ok(SymTensor::from_vec(vec![dim], vec![n], vals));
+        }
+        if kernel == "normal_lpdf" {
+            return self.lower_normal_lpdf_call(args);
+        }
+        if kernel == "mv_normal_lpdf" {
+            return self.lower_mv_normal_lpdf_call(args, false);
+        }
+        if kernel == "mv_normal_chol_lpdf" {
+            return self.lower_mv_normal_lpdf_call(args, true);
+        }
+        if kernel == "mv_student_t_lpdf" {
+            return self.lower_mv_student_t_lpdf_call(args);
+        }
+        if kernel == "mv_normal_mix_lpdf" {
+            return self.lower_mv_normal_mix_lpdf_call(args);
+        }
+        if kernel == "mv_student_t_mix_lpdf" {
+            return self.lower_mv_student_t_mix_lpdf_call(args);
+        }
+        if kernel == ODE_RK45_LOTKA_VOLTERRA {
+            return self.lower_ode_rk45_lotka_volterra(args);
+        }
+        if kernel == ODE_RK45_SIR || kernel == ODE_RK45_ONE_COMP_MM {
+            return Err(format!(
+                "ODE kernel `{kernel}` not yet lowered to CompiledDensity (only Lotka-Volterra is wired)"
+            ));
+        }
+        Err(format!(
+            "unsupported kernel call `{kernel}` in CompiledDensity lowering"
+        ))
+    }
+
+    fn lower_normal_lpdf_call(&mut self, args: &[ExprId]) -> Result<SymTensor, String> {
+        if args.len() != 3 {
+            return Err(format!(
+                "normal_lpdf expects 3 args (x, mu, sigma), got {}",
+                args.len()
+            ));
+        }
+        let x_t = self.lower_expr(args[0])?;
+        let mu_t = self.lower_expr(args[1])?;
+        let sd_t = self.lower_expr(args[2])?;
+        let n = x_t.data.len().max(mu_t.data.len()).max(sd_t.data.len());
+        for (label, len) in [
+            ("x", x_t.data.len()),
+            ("mu", mu_t.data.len()),
+            ("sigma", sd_t.data.len()),
+        ] {
+            if len != 1 && len != n {
+                return Err(format!(
+                    "normal_lpdf broadcast mismatch: `{label}` has len {len}, expected 1 or {n}"
+                ));
+            }
+        }
+        let mut terms = Vec::with_capacity(n);
+        for i in 0..n {
+            let x = if x_t.data.len() == 1 {
+                &x_t.data[0]
+            } else {
+                &x_t.data[i]
+            };
+            let mu = if mu_t.data.len() == 1 {
+                &mu_t.data[0]
+            } else {
+                &mu_t.data[i]
+            };
+            let sd = if sd_t.data.len() == 1 {
+                &sd_t.data[0]
+            } else {
+                &sd_t.data[i]
+            };
+            let z = (x.clone() - mu.clone()) / sd.clone();
+            terms.push(Expr::c(-HALF_LN_2PI) - sd.clone().ln() - Expr::c(0.5) * z.square());
+        }
+        Ok(SymTensor::scalar(self.builder.bind(&sum_exprs(terms))?))
+    }
+
+    fn cholesky_lower_packed_or_const(
+        &mut self,
+        n: usize,
+        mat: &[Expr],
+    ) -> Result<Vec<Expr>, String> {
+        let mut lower = Vec::with_capacity(n * (n + 1) / 2);
+        let mut all_const = true;
+        let mut const_mat = Vec::with_capacity(n * n);
+        for i in 0..n {
+            for j in 0..n {
+                if let Some(c) = mat[i * n + j].as_const() {
+                    const_mat.push(c);
+                } else {
+                    all_const = false;
+                }
+                if j <= i {
+                    lower.push(mat[i * n + j].clone());
+                }
+            }
+        }
+        if all_const {
+            let mut chol = const_mat;
+            if numenomics_core::simd::cholesky_in_place(&mut chol, n).is_err() {
+                return Err("constant covariance matrix in kernel call is not SPD".to_owned());
+            }
+            let mut packed = Vec::with_capacity(n * (n + 1) / 2);
+            for i in 0..n {
+                for j in 0..=i {
+                    packed.push(Expr::c(chol[i * n + j]));
+                }
+            }
+            Ok(packed)
+        } else {
+            self.builder.cholesky_op(n, &lower)
+        }
+    }
+
+    fn lower_mv_normal_lpdf_call(
+        &mut self,
+        args: &[ExprId],
+        is_chol: bool,
+    ) -> Result<SymTensor, String> {
+        if args.len() != 3 {
+            return Err(format!(
+                "mv_normal{}_lpdf expects 3 args (x, mu, mat), got {}",
+                if is_chol { "_chol" } else { "" },
+                args.len()
+            ));
+        }
+        let x_t = self.lower_expr(args[0])?;
+        let mu_t = self.lower_expr(args[1])?;
+        let mat_t = self.lower_expr(args[2])?;
+        let n = x_t.data.len();
+        if mu_t.data.len() != n || mat_t.data.len() != n * n {
+            return Err(format!(
+                "mv_normal lpdf shape mismatch: x={n}, mu={}, mat={}",
+                mu_t.data.len(),
+                mat_t.data.len()
+            ));
+        }
+        let l_packed = if is_chol {
+            let mut packed = Vec::with_capacity(n * (n + 1) / 2);
+            for i in 0..n {
+                for j in 0..=i {
+                    packed.push(mat_t.data[i * n + j].clone());
+                }
+            }
+            packed
+        } else {
+            self.cholesky_lower_packed_or_const(n, &mat_t.data)?
+        };
+        let lp = self.mv_normal_chol_expr(n, &x_t.data, &mu_t.data, &l_packed)?;
+        Ok(SymTensor::scalar(self.builder.bind(&lp)?))
+    }
+
+    fn lower_mv_student_t_lpdf_call(&mut self, args: &[ExprId]) -> Result<SymTensor, String> {
+        if args.len() != 4 {
+            return Err(format!(
+                "mv_student_t_lpdf expects 4 args (x, nu, mu, Sigma), got {}",
+                args.len()
+            ));
+        }
+        let x_t = self.lower_expr(args[0])?;
+        let nu = self.lower_expr(args[1])?.as_scalar()?.clone();
+        let mu_t = self.lower_expr(args[2])?;
+        let cov_t = self.lower_expr(args[3])?;
+        let n = x_t.data.len();
+        if mu_t.data.len() != n || cov_t.data.len() != n * n {
+            return Err(format!(
+                "mv_student_t_lpdf shape mismatch: x={n}, mu={}, Sigma={}",
+                mu_t.data.len(),
+                cov_t.data.len()
+            ));
+        }
+        let l_packed = self.cholesky_lower_packed_or_const(n, &cov_t.data)?;
+        let r: Vec<Expr> = x_t
+            .data
+            .iter()
+            .zip(&mu_t.data)
+            .map(|(xi, mi)| xi.clone() - mi.clone())
+            .collect();
+        let z = self.builder.solve_lower(n, &l_packed, &r)?;
+        let quad = self
+            .builder
+            .bind(&sum_exprs(z.into_iter().map(Expr::square).collect()))?;
+        let log_det = sum_exprs(
+            (0..n)
+                .map(|i| l_packed[packed_lower_idx(i, i)].clone().ln())
+                .collect(),
+        );
+        #[allow(clippy::cast_precision_loss)]
+        let d_f = n as f64;
+        let half_nu = Expr::c(0.5) * nu.clone();
+        let half_nu_p_d = Expr::c(0.5) * (nu.clone() + Expr::c(d_f));
+        let lp = half_nu_p_d.clone().apply(UnOp::Lgamma)
+            - half_nu.apply(UnOp::Lgamma)
+            - Expr::c(0.5 * d_f) * (nu.clone() * Expr::c(PI)).ln()
+            - log_det
+            - half_nu_p_d * (quad / nu).apply(UnOp::Ln1p);
+        Ok(SymTensor::scalar(self.builder.bind(&lp)?))
+    }
+
+    fn lower_mv_normal_mix_lpdf_call(&mut self, args: &[ExprId]) -> Result<SymTensor, String> {
+        if args.len() != 4 {
+            return Err(format!(
+                "mv_normal_mix_lpdf expects 4 args (x, log_w, mu, Sigma), got {}",
+                args.len()
+            ));
+        }
+        let x_t = self.lower_expr(args[0])?;
+        let lw_t = self.lower_expr(args[1])?;
+        let mu_t = self.lower_expr(args[2])?;
+        let cov_t = self.lower_expr(args[3])?;
+        let d = x_t.data.len();
+        let k = lw_t.data.len();
+        if mu_t.data.len() != k * d || cov_t.data.len() != d * d {
+            return Err(format!(
+                "mv_normal_mix_lpdf shape mismatch: x={d}, log_w={k}, mu={}, Sigma={}",
+                mu_t.data.len(),
+                cov_t.data.len()
+            ));
+        }
+        let l_packed = self.cholesky_lower_packed_or_const(d, &cov_t.data)?;
+        let mut lps = Vec::with_capacity(k);
+        for c in 0..k {
+            let comp =
+                self.mv_normal_chol_expr(d, &x_t.data, &mu_t.data[c * d..(c + 1) * d], &l_packed)?;
+            lps.push(self.builder.bind(&(lw_t.data[c].clone() + comp))?);
+        }
+        let lse = self.builder.log_sum_exp_rows(1, k, false, &lps)?;
+        Ok(SymTensor::scalar(lse.into_iter().next().unwrap()))
+    }
+
+    fn lower_mv_student_t_mix_lpdf_call(&mut self, args: &[ExprId]) -> Result<SymTensor, String> {
+        if args.len() != 5 {
+            return Err(format!(
+                "mv_student_t_mix_lpdf expects 5 args (x, log_w, nu, mu, Sigma), got {}",
+                args.len()
+            ));
+        }
+        let x_t = self.lower_expr(args[0])?;
+        let lw_t = self.lower_expr(args[1])?;
+        let nu = self.lower_expr(args[2])?.as_scalar()?.clone();
+        let mu_t = self.lower_expr(args[3])?;
+        let cov_t = self.lower_expr(args[4])?;
+        let d = x_t.data.len();
+        let k = lw_t.data.len();
+        if mu_t.data.len() != k * d || cov_t.data.len() != d * d {
+            return Err(format!(
+                "mv_student_t_mix_lpdf shape mismatch: x={d}, log_w={k}, mu={}, Sigma={}",
+                mu_t.data.len(),
+                cov_t.data.len()
+            ));
+        }
+        let l_packed = self.cholesky_lower_packed_or_const(d, &cov_t.data)?;
+        let log_det = self.builder.bind(&sum_exprs(
+            (0..d)
+                .map(|i| l_packed[packed_lower_idx(i, i)].clone().ln())
+                .collect(),
+        ))?;
+        #[allow(clippy::cast_precision_loss)]
+        let d_f = d as f64;
+        let half_nu = Expr::c(0.5) * nu.clone();
+        let half_nu_p_d = self
+            .builder
+            .bind(&(Expr::c(0.5) * (nu.clone() + Expr::c(d_f))))?;
+        let const_part = self.builder.bind(
+            &(half_nu_p_d.clone().apply(UnOp::Lgamma)
+                - half_nu.apply(UnOp::Lgamma)
+                - Expr::c(0.5 * d_f) * (nu.clone() * Expr::c(PI)).ln()
+                - log_det),
+        )?;
+        let mut lps = Vec::with_capacity(k);
+        for c in 0..k {
+            let mu_c = &mu_t.data[c * d..(c + 1) * d];
+            let r: Vec<Expr> = x_t
+                .data
+                .iter()
+                .zip(mu_c)
+                .map(|(xi, mi)| xi.clone() - mi.clone())
+                .collect();
+            let z = self.builder.solve_lower(d, &l_packed, &r)?;
+            let quad = self
+                .builder
+                .bind(&sum_exprs(z.into_iter().map(Expr::square).collect()))?;
+            let comp =
+                const_part.clone() - half_nu_p_d.clone() * (quad / nu.clone()).apply(UnOp::Ln1p);
+            lps.push(self.builder.bind(&(lw_t.data[c].clone() + comp))?);
+        }
+        let lse = self.builder.log_sum_exp_rows(1, k, false, &lps)?;
+        Ok(SymTensor::scalar(lse.into_iter().next().unwrap()))
+    }
+
+    fn lower_ode_rk45_lotka_volterra(&mut self, args: &[ExprId]) -> Result<SymTensor, String> {
+        if args.len() != 4 {
+            return Err(format!(
+                "{ODE_RK45_LOTKA_VOLTERRA} expects 4 args (y0, t0, ts, theta), got {}",
+                args.len()
+            ));
+        }
+        let y0_t = self.lower_expr(args[0])?;
+        let init_time_t = self.lower_expr(args[1])?;
+        let grid_times_t = self.lower_expr(args[2])?;
+        let params_t = self.lower_expr(args[3])?;
+        if y0_t.data.len() != 2 || params_t.data.len() != 4 {
+            return Err(format!(
+                "{ODE_RK45_LOTKA_VOLTERRA} expects y0 len 2 and theta len 4"
+            ));
+        }
+        let t0 = init_time_t
+            .as_scalar()?
+            .as_const()
+            .ok_or_else(|| "ODE t0 must be constant".to_owned())?;
+        let mut ts = Vec::with_capacity(grid_times_t.data.len());
+        for e in &grid_times_t.data {
+            ts.push(
+                e.as_const()
+                    .ok_or_else(|| "ODE time grid ts must be constant".to_owned())?,
+            );
+        }
+        // Slots: 0 = t, 1 = u, 2 = v, 3 = alpha, 4 = beta, 5 = gamma, 6 = delta.
+        let u = Expr::slot(1);
+        let v = Expr::slot(2);
+        let alpha = Expr::slot(3);
+        let beta = Expr::slot(4);
+        let gamma = Expr::slot(5);
+        let delta = Expr::slot(6);
+        let du = (alpha.clone() - beta.clone() * v.clone()) * u.clone();
+        let dv = (-gamma.clone() + delta.clone() * u.clone()) * v.clone();
+        // Jacobian wrt [u(0), v(1), alpha(2), beta(3), gamma(4), delta(5)]:
+        let jac = vec![
+            (0, 0, alpha - beta.clone() * v.clone()),
+            (0, 1, -beta * u.clone()),
+            (0, 2, u.clone()),
+            (0, 3, -(u.clone() * v.clone())),
+            (1, 0, delta.clone() * v.clone()),
+            (1, 1, -gamma + delta * u.clone()),
+            (1, 4, -v.clone()),
+            (1, 5, u * v),
+        ];
+        // Match Stan's `lotka_volterra.stan` RK45 tolerances (1e-5, 1e-3, 500) OR tight
+        // tolerances? Use `numenomics-ref`'s exact `1e-10 / 1e-12 / 100_000` so native `.num`
+        // matches `RefInterpreter` to machine precision; Stan parity uses tight-tol verification.
+        let out = self.builder.rk45(
+            t0,
+            ts,
+            1e-10,
+            1e-12,
+            100_000,
+            &y0_t.data,
+            &params_t.data,
+            &[du, dv],
+            &jac,
+        )?;
+        let time_dim = grid_times_t.dims[0];
+        let state_dim = y0_t.dims[0];
+        Ok(SymTensor::from_vec(
+            vec![time_dim, state_dim],
+            vec![grid_times_t.data.len(), 2],
+            out,
+        ))
+    }
+
+    fn lower_factor(&mut self, f: &Factor) -> Result<(), String> {
+        let mut plate_lens = Vec::with_capacity(f.plates.len());
+        for &p in &f.plates {
+            plate_lens.push(self.dim_sizes[&p]);
+        }
+        if plate_lens.contains(&0) {
+            return Ok(());
+        }
+        let total: usize = if plate_lens.is_empty() {
+            1
+        } else {
+            plate_lens.iter().product()
+        };
+        let strides = row_major_strides(&plate_lens);
+        let saved: Vec<(DimId, Option<usize>)> = f
+            .plates
+            .iter()
+            .map(|&p| (p, self.plate_indices.get(&p).copied()))
+            .collect();
+
+        for flat in 0..total {
+            for (ax, &p) in f.plates.iter().enumerate() {
+                let idx = (flat / strides[ax]) % plate_lens[ax];
+                self.plate_indices.insert(p, idx);
+            }
+            match &f.kind {
+                FactorKind::Dist {
+                    family,
+                    value,
+                    args,
+                    ..
+                } => self.lower_dist_factor(*family, *value, args, f.modifier.as_ref())?,
+                FactorKind::Potential { expr, .. } => {
+                    if f.modifier.is_some() {
+                        return Err(format!(
+                            "unexpected modifier on Potential factor {:?}",
+                            f.id
+                        ));
+                    }
+                    let t = self.lower_expr(*expr)?;
+                    let lp = sum_exprs(t.data);
+                    self.builder.add_log_density(&lp)?;
+                }
+                FactorKind::LogQuad { .. } => {
+                    return Err(format!(
+                        "unsupported surviving LogQuad factor {:?} in CompiledDensity lowering",
+                        f.id
+                    ));
+                }
+                FactorKind::Table { .. } => {
+                    return Err(format!(
+                        "unsupported surviving Table factor {:?} in CompiledDensity lowering",
+                        f.id
+                    ));
+                }
+            }
+        }
+
+        for (p, prev) in saved {
+            if let Some(v) = prev {
+                self.plate_indices.insert(p, v);
+            } else {
+                self.plate_indices.remove(&p);
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn lower_dist_factor(
+        &mut self,
+        family: DistFamily,
+        value_expr: ExprId,
+        arg_exprs: &[ExprId],
+        modifier: Option<&DistModifier>,
+    ) -> Result<(), String> {
+        // Handle `| mi(is_missing)` before evaluating `value_expr`.
+        if let Some(DistModifier::Mi { is_missing }) = modifier {
+            let m = self.lower_expr(*is_missing)?;
+            let mv = m
+                .as_scalar()?
+                .as_const()
+                .ok_or_else(|| "dynamic `mi(...)` indicator is unsupported".to_owned())?;
+            if mv != 0.0 {
+                return Ok(());
+            }
+        }
+
+        let val_t = self.lower_expr(value_expr)?;
+        let mut args_t = Vec::with_capacity(arg_exprs.len());
+        for &a in arg_exprs {
+            args_t.push(self.lower_expr(a)?);
+        }
+
+        // Fast direct `FactorKind` emission for unmodified scalar Normal / BernoulliLogit
+        // so `CompiledDensity` unlocks QR Gaussian reduction & `ConstMatMul` GLM fusion!
+        if modifier.is_none() {
+            match family {
+                DistFamily::Normal => {
+                    let all = [val_t, args_t.remove(0), args_t.remove(0)];
+                    let (dims, shape) = broadcast_shape(&all);
+                    let total: usize = shape
+                        .iter()
+                        .product::<usize>()
+                        .max(usize::from(shape.is_empty()));
+                    let fast_normal = crate::logquad::is_positive_expr(self.density, arg_exprs[1]);
+                    for flat in 0..total {
+                        let x = index_broadcast(&all[0], &dims, &shape, flat)?;
+                        let mu = index_broadcast(&all[1], &dims, &shape, flat)?;
+                        let sig = index_broadcast(&all[2], &dims, &shape, flat)?;
+                        if fast_normal {
+                            self.builder
+                                .add_factor(&IrFactorKind::Normal, &[x, mu, sig])?;
+                        } else {
+                            let raw = scalar_dist_expr(
+                                DistFamily::Normal,
+                                x.clone(),
+                                &[mu.clone(), sig.clone()],
+                                None,
+                            )?;
+                            let guarded = self.apply_family_support_guards(
+                                DistFamily::Normal,
+                                &x,
+                                &[mu, sig],
+                                false,
+                                raw,
+                            )?;
+                            self.emit_modified_scalar_lp(guarded, None)?;
+                        }
+                    }
+                    return Ok(());
+                }
+                DistFamily::BernoulliLogit => {
+                    let all = [val_t, args_t.remove(0)];
+                    let (dims, shape) = broadcast_shape(&all);
+                    let total: usize = shape
+                        .iter()
+                        .product::<usize>()
+                        .max(usize::from(shape.is_empty()));
+                    for flat in 0..total {
+                        let y = index_broadcast(&all[0], &dims, &shape, flat)?;
+                        let eta = index_broadcast(&all[1], &dims, &shape, flat)?;
+                        if let Some(yv) = y.as_const() {
+                            let yi = if (yv - 1.0).abs() == 0.0 {
+                                true
+                            } else if yv == 0.0 {
+                                false
+                            } else {
+                                return Err(format!(
+                                    "bernoulli_logit outcome {yv} outside {{0, 1}}"
+                                ));
+                            };
+                            self.builder
+                                .add_factor(&IrFactorKind::BernoulliLogit { y: yi }, &[eta])?;
+                        } else {
+                            let lp = y * eta.clone() - eta.softplus();
+                            self.builder.add_log_density(&lp)?;
+                        }
+                    }
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
+
+        // Multivariate families
+        match family {
+            DistFamily::MvNormal => {
+                let mu = &args_t[0];
+                let cov = &args_t[1];
+                let n = val_t.data.len();
+                let mut lower_cov = Vec::with_capacity(packed_lower_idx(n, 0));
+                for i in 0..n {
+                    for j in 0..=i {
+                        lower_cov.push(cov.data[i * n + j].clone());
+                    }
+                }
+                let l_packed = self.builder.cholesky_op(n, &lower_cov)?;
+                let lp = self.mv_normal_chol_expr(n, &val_t.data, &mu.data, &l_packed)?;
+                return self.emit_modified_scalar_lp(lp, modifier);
+            }
+            DistFamily::MvNormalChol => {
+                let mu = &args_t[0];
+                let l_mat = &args_t[1];
+                let n = val_t.data.len();
+                let mut l_packed = Vec::with_capacity(packed_lower_idx(n, 0));
+                for i in 0..n {
+                    for j in 0..=i {
+                        l_packed.push(l_mat.data[i * n + j].clone());
+                    }
+                }
+                let lp = self.mv_normal_chol_expr(n, &val_t.data, &mu.data, &l_packed)?;
+                return self.emit_modified_scalar_lp(lp, modifier);
+            }
+            DistFamily::MvNormalPrec => {
+                let mu = &args_t[0];
+                let prec = &args_t[1];
+                let n = val_t.data.len();
+                let mut lower_p = Vec::with_capacity(packed_lower_idx(n, 0));
+                for i in 0..n {
+                    for j in 0..=i {
+                        lower_p.push(prec.data[i * n + j].clone());
+                    }
+                }
+                let r_packed = self.builder.cholesky_op(n, &lower_p)?;
+                let diff: Vec<Expr> = (0..n)
+                    .map(|i| val_t.data[i].clone() - mu.data[i].clone())
+                    .collect();
+                // quad = diff^T P diff, log|P| = 2 sum ln R_ii
+                let mut quad_terms = Vec::with_capacity(n * n);
+                for i in 0..n {
+                    for j in 0..n {
+                        quad_terms
+                            .push(diff[i].clone() * prec.data[i * n + j].clone() * diff[j].clone());
+                    }
+                }
+                let log_det_r = sum_exprs(
+                    (0..n)
+                        .map(|i| r_packed[packed_lower_idx(i, i)].clone().ln())
+                        .collect(),
+                );
+                #[allow(clippy::cast_precision_loss)]
+                let lp = Expr::c(-(n as f64) * HALF_LN_2PI) + log_det_r
+                    - Expr::c(0.5) * sum_exprs(quad_terms);
+                return self.emit_modified_scalar_lp(lp, modifier);
+            }
+            DistFamily::Dirichlet => {
+                let alpha = &args_t[0];
+                let k = alpha.data.len();
+                if k == 0 || !val_t.data.len().is_multiple_of(k) {
+                    return Err(format!(
+                        "dirichlet value len {} is not a multiple of alpha len {k}",
+                        val_t.data.len()
+                    ));
+                }
+                let rows = val_t.data.len() / k;
+                // Build Dirichlet log-density without pre-binding `lgamma` outside the support
+                // guards so dynamic `alpha <= 0` or off-simplex `x` cleanly return `-inf`.
+                let sum_alpha = sum_exprs(alpha.data.clone());
+                let lg_sum = sum_alpha.apply(UnOp::Lgamma);
+                let lg_a: Vec<Expr> = alpha
+                    .data
+                    .iter()
+                    .map(|a| a.clone().apply(UnOp::Lgamma))
+                    .collect();
+                let mut terms = Vec::with_capacity(rows * (k + 1));
+                for r in 0..rows {
+                    terms.push(lg_sum.clone());
+                    for j in 0..k {
+                        let x = val_t.data[r * k + j].clone();
+                        terms.push(
+                            (alpha.data[j].clone() - Expr::c(1.0)) * x.ln() - lg_a[j].clone(),
+                        );
+                    }
+                }
+                let mut lp = sum_exprs(terms);
+                for a in &alpha.data {
+                    lp = self.guard_outside_neg_inf(BranchCmp::Le, a.clone(), Expr::c(0.0), lp)?;
+                }
+                for r in 0..rows {
+                    let row_slice = &val_t.data[r * k..(r + 1) * k];
+                    let row_sum = sum_exprs(row_slice.to_vec());
+                    lp = self.guard_outside_neg_inf(
+                        BranchCmp::Gt,
+                        (row_sum - Expr::c(1.0)).abs(),
+                        Expr::c(1e-6),
+                        lp,
+                    )?;
+                    for x in row_slice {
+                        lp =
+                            self.guard_outside_neg_inf(BranchCmp::Le, x.clone(), Expr::c(0.0), lp)?;
+                    }
+                }
+                return self.emit_modified_scalar_lp(lp, modifier);
+            }
+            DistFamily::LkjCorrChol => {
+                let eta = args_t[0].as_scalar()?.clone();
+                let n = val_t.data.len().isqrt();
+                if n == 0 || n * n != val_t.data.len() {
+                    return Err(format!(
+                        "lkj_corr_chol expects square k*k matrix, got len {}",
+                        val_t.data.len()
+                    ));
+                }
+                let mut terms = Vec::new();
+                #[allow(clippy::cast_precision_loss)]
+                let half_km1_plus_eta = Expr::c(0.5 * ((n - 1) as f64)) + eta.clone();
+                let lg_denom = half_km1_plus_eta.apply(UnOp::Lgamma);
+                for row in 1..n {
+                    let diag = val_t.data[row * n + row].clone();
+                    #[allow(clippy::cast_precision_loss)]
+                    let row_f = row as f64;
+                    #[allow(clippy::cast_precision_loss)]
+                    let k_minus_row = (n - 1 - row) as f64;
+                    let log_norm = Expr::c(0.5 * row_f * LN_PI)
+                        + (Expr::c(0.5 * k_minus_row) + eta.clone()).apply(UnOp::Lgamma)
+                        - lg_denom.clone();
+                    let exponent = Expr::c(k_minus_row - 2.0) + Expr::c(2.0) * eta.clone();
+                    terms.push(exponent * diag.ln() - log_norm);
+                }
+                let mut lp = sum_exprs(terms);
+                lp = self.guard_outside_neg_inf(BranchCmp::Le, eta, Expr::c(0.0), lp)?;
+                // Match `numenomics-ref::math::lkj_corr_chol_logp` support checks on every row
+                // (including row 0): positive diagonal, zero upper triangle, and unit row norms.
+                for row in 0..n {
+                    let diag = val_t.data[row * n + row].clone();
+                    lp = self.guard_outside_neg_inf(BranchCmp::Le, diag, Expr::c(0.0), lp)?;
+                    for col in (row + 1)..n {
+                        let upper = val_t.data[row * n + col].clone();
+                        lp = self.guard_outside_neg_inf(
+                            BranchCmp::Gt,
+                            upper.abs(),
+                            Expr::c(1e-6),
+                            lp,
+                        )?;
+                    }
+                    let row_norm_sq = sum_exprs(
+                        (0..=row)
+                            .map(|col| val_t.data[row * n + col].clone().square())
+                            .collect(),
+                    );
+                    lp = self.guard_outside_neg_inf(
+                        BranchCmp::Gt,
+                        (row_norm_sq - Expr::c(1.0)).abs(),
+                        Expr::c(1e-6),
+                        lp,
+                    )?;
+                }
+                return self.emit_modified_scalar_lp(lp, modifier);
+            }
+            DistFamily::OrderedLogistic => {
+                let eta = args_t[0].as_scalar()?.clone();
+                let cuts = &args_t[1].data;
+                let k_val = val_t.as_scalar()?.as_const().ok_or_else(|| {
+                    "ordered_logistic outcome must be constant integer".to_owned()
+                })?;
+                if k_val < 0.0 || (k_val - k_val.round()).abs() > 1e-9 {
+                    return Err(format!(
+                        "ordered_logistic outcome {k_val} must be non-negative integer"
+                    ));
+                }
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let k = k_val.round() as usize;
+                let n_cuts = cuts.len();
+                let lp = if k == 0 {
+                    -(eta - cuts[0].clone()).softplus()
+                } else if k == n_cuts {
+                    -(-(eta - cuts[n_cuts - 1].clone())).softplus()
+                } else if k < n_cuts {
+                    // log(sigmoid(c_k - eta) - sigmoid(c_{k-1} - eta))
+                    // = log_diff_exp(-softplus(eta - c_k), -softplus(eta - c_{k-1}))
+                    let hi = -(eta.clone() - cuts[k].clone()).softplus();
+                    let lo = -(eta - cuts[k - 1].clone()).softplus();
+                    hi.log_diff_exp(lo)
+                } else {
+                    return Err(format!("ordered_logistic outcome {k} > n_cuts {n_cuts}"));
+                };
+                return self.emit_modified_scalar_lp(lp, modifier);
+            }
+            DistFamily::OrderedProbit => {
+                let eta = args_t[0].as_scalar()?.clone();
+                let cuts = &args_t[1].data;
+                let k_val = val_t
+                    .as_scalar()?
+                    .as_const()
+                    .ok_or_else(|| "ordered_probit outcome must be constant integer".to_owned())?;
+                if k_val < 0.0 || (k_val - k_val.round()).abs() > 1e-9 {
+                    return Err(format!(
+                        "ordered_probit outcome {k_val} must be non-negative integer"
+                    ));
+                }
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let k = k_val.round() as usize;
+                let n_cuts = cuts.len();
+                let lp = if k == 0 {
+                    (cuts[0].clone() - eta).normal_lcdf()
+                } else if k == n_cuts {
+                    (eta - cuts[n_cuts - 1].clone()).normal_lcdf()
+                } else if k < n_cuts {
+                    let hi = (cuts[k].clone() - eta.clone()).normal_lcdf();
+                    let lo = (cuts[k - 1].clone() - eta).normal_lcdf();
+                    hi.log_diff_exp(lo)
+                } else {
+                    return Err(format!("ordered_probit outcome {k} > n_cuts {n_cuts}"));
+                };
+                return self.emit_modified_scalar_lp(lp, modifier);
+            }
+            DistFamily::CategoricalLogit => {
+                let logits = &args_t[0].data;
+                let k_val = val_t.as_scalar()?.as_const().ok_or_else(|| {
+                    "categorical_logit outcome must be constant integer".to_owned()
+                })?;
+                if k_val < 0.0 || (k_val - k_val.round()).abs() > 1e-9 {
+                    return Err(format!(
+                        "categorical_logit outcome {k_val} must be non-negative integer"
+                    ));
+                }
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let k = k_val.round() as usize;
+                if k >= logits.len() {
+                    return Err(format!(
+                        "categorical_logit outcome {k} out of range {}",
+                        logits.len()
+                    ));
+                }
+                let lse = logits
+                    .iter()
+                    .cloned()
+                    .reduce(Expr::log_add_exp)
+                    .ok_or_else(|| "empty logits".to_owned())?;
+                let lp = logits[k].clone() - lse;
+                return self.emit_modified_scalar_lp(lp, modifier);
+            }
+            _ => {}
+        }
+
+        // Check if `value_expr` refers directly (or via plate/axis gather) to a `unit`
+        // IntervalLogit(0, 1) variable for saturation-safe `Beta` priors.
+        let unit_u_tensor = if family == DistFamily::Beta {
+            self.resolve_unit_u_tensor(value_expr)
+        } else {
+            None
+        };
+
+        // Elementwise scalar distributions with full broadcasting + exact support & truncation guards.
+        let mut all = Vec::with_capacity(1 + args_t.len());
+        all.push(val_t);
+        all.extend(args_t);
+        let (dims, shape) = broadcast_shape(&all);
+        let total: usize = if shape.is_empty() {
+            1
+        } else {
+            shape.iter().product()
+        };
+
+        for flat in 0..total {
+            let x = index_broadcast(&all[0], &dims, &shape, flat)?;
+            let mut a = Vec::with_capacity(all.len() - 1);
+            for t in &all[1..] {
+                a.push(index_broadcast(t, &dims, &shape, flat)?);
+            }
+            let unit_u = match &unit_u_tensor {
+                Some(ut) => Some(index_broadcast(ut, &dims, &shape, flat)?),
+                None => None,
+            };
+            let base_lp = match modifier {
+                Some(DistModifier::Cens(bounds)) => self.scalar_cens_logp(family, &a, bounds)?,
+                Some(DistModifier::Trunc(bounds)) => {
+                    let raw = scalar_dist_expr(family, x.clone(), &a, unit_u.clone())?;
+                    let norm = self.scalar_trunc_log_norm(family, &a, bounds)?;
+                    let mut guarded = self.apply_family_support_guards(
+                        family,
+                        &x,
+                        &a,
+                        unit_u.is_some(),
+                        raw - norm,
+                    )?;
+                    if let Some(lo_e) = bounds.lo {
+                        let lo = self.lower_expr(lo_e)?.as_scalar()?.clone();
+                        guarded =
+                            self.guard_outside_neg_inf(BranchCmp::Lt, x.clone(), lo, guarded)?;
+                    }
+                    if let Some(hi_e) = bounds.hi {
+                        let hi = self.lower_expr(hi_e)?.as_scalar()?.clone();
+                        guarded =
+                            self.guard_outside_neg_inf(BranchCmp::Gt, x.clone(), hi, guarded)?;
+                    }
+                    guarded
+                }
+                _ => {
+                    let raw = scalar_dist_expr(family, x.clone(), &a, unit_u.clone())?;
+                    self.apply_family_support_guards(family, &x, &a, unit_u.is_some(), raw)?
+                }
+            };
+            self.emit_modified_scalar_lp(base_lp, modifier)?;
+        }
+        Ok(())
+    }
+
+    fn resolve_unit_u_tensor(&mut self, expr_id: ExprId) -> Option<SymTensor> {
+        let kind = self.density.exprs.get(expr_id)?.kind.clone();
+        match kind {
+            ExprKind::Atom {
+                atom: Atom::Ref(vid),
+                ..
+            } => self.unit_u_tensors.get(&vid).cloned(),
+            ExprKind::Gather {
+                source,
+                dim,
+                axis,
+                index,
+            } => {
+                let src_u = self.resolve_unit_u_tensor(source)?;
+                let idx_t = self.lower_expr(index).ok()?;
+                gather_tensor(&src_u, dim, axis, &idx_t).ok()
+            }
+            _ => None,
+        }
+    }
+
+    /// Evaluates `valid` ONLY when `!(lhs <cmp> rhs)`; returns `fallback` when `lhs <cmp> rhs`.
+    fn cond_or(
+        &mut self,
+        cmp: BranchCmp,
+        lhs: Expr,
+        rhs: Expr,
+        when_true: Expr,
+        when_false: Expr,
+    ) -> Result<Expr, String> {
+        if let (Some(a), Some(b)) = (lhs.as_const(), rhs.as_const()) {
+            let cond = match cmp {
+                BranchCmp::Lt => a < b,
+                BranchCmp::Le => a <= b,
+                BranchCmp::Gt => a > b,
+                BranchCmp::Ge => a >= b,
+                BranchCmp::Eq => (a - b).abs() == 0.0,
+                BranchCmp::Ne => (a - b).abs() != 0.0,
+            };
+            return Ok(if cond { when_true } else { when_false });
+        }
+        let t_arr = [when_true];
+        let f_arr = [when_false];
+        let (captured, remapped) = capture_expr_slots(&[&t_arr, &f_arr]);
+        let out = self
+            .builder
+            .cond_branch(cmp, lhs, rhs, &captured, &remapped[0], &remapped[1])?;
+        Ok(out.into_iter().next().unwrap())
+    }
+
+    /// Evaluates `valid` ONLY when `!(lhs <cmp> rhs)`; returns `-inf` (`OutsideSupport`)
+    /// without executing `valid` when `lhs <cmp> rhs` holds.
+    fn guard_outside_neg_inf(
+        &mut self,
+        cmp: BranchCmp,
+        lhs: Expr,
+        rhs: Expr,
+        valid: Expr,
+    ) -> Result<Expr, String> {
+        self.cond_or(cmp, lhs, rhs, Expr::c(f64::NEG_INFINITY), valid)
+    }
+
+    fn apply_family_param_guards(
+        &mut self,
+        family: DistFamily,
+        args: &[Expr],
+        mut lp: Expr,
+    ) -> Result<Expr, String> {
+        match family {
+            DistFamily::Normal
+            | DistFamily::Cauchy
+            | DistFamily::Laplace
+            | DistFamily::LogNormal
+            | DistFamily::NegBinomial2Log
+            | DistFamily::SkewNormal => {
+                lp =
+                    self.guard_outside_neg_inf(BranchCmp::Le, args[1].clone(), Expr::c(0.0), lp)?;
+            }
+            DistFamily::HalfNormal
+            | DistFamily::HalfCauchy
+            | DistFamily::Exponential
+            | DistFamily::Poisson => {
+                lp =
+                    self.guard_outside_neg_inf(BranchCmp::Le, args[0].clone(), Expr::c(0.0), lp)?;
+            }
+            DistFamily::Bernoulli => {
+                lp =
+                    self.guard_outside_neg_inf(BranchCmp::Le, args[0].clone(), Expr::c(0.0), lp)?;
+                lp =
+                    self.guard_outside_neg_inf(BranchCmp::Ge, args[0].clone(), Expr::c(1.0), lp)?;
+            }
+            DistFamily::Binomial => {
+                lp =
+                    self.guard_outside_neg_inf(BranchCmp::Lt, args[0].clone(), Expr::c(0.0), lp)?;
+                lp =
+                    self.guard_outside_neg_inf(BranchCmp::Le, args[1].clone(), Expr::c(0.0), lp)?;
+                lp =
+                    self.guard_outside_neg_inf(BranchCmp::Ge, args[1].clone(), Expr::c(1.0), lp)?;
+            }
+            DistFamily::BinomialLogit => {
+                lp =
+                    self.guard_outside_neg_inf(BranchCmp::Lt, args[0].clone(), Expr::c(0.0), lp)?;
+            }
+            DistFamily::BetaBinomial => {
+                lp =
+                    self.guard_outside_neg_inf(BranchCmp::Lt, args[0].clone(), Expr::c(0.0), lp)?;
+                lp =
+                    self.guard_outside_neg_inf(BranchCmp::Le, args[1].clone(), Expr::c(0.0), lp)?;
+                lp =
+                    self.guard_outside_neg_inf(BranchCmp::Le, args[2].clone(), Expr::c(0.0), lp)?;
+            }
+            DistFamily::StudentT => {
+                lp =
+                    self.guard_outside_neg_inf(BranchCmp::Le, args[0].clone(), Expr::c(0.0), lp)?;
+                lp =
+                    self.guard_outside_neg_inf(BranchCmp::Le, args[2].clone(), Expr::c(0.0), lp)?;
+            }
+            DistFamily::HalfStudentT
+            | DistFamily::Beta
+            | DistFamily::Gamma
+            | DistFamily::InvGamma
+            | DistFamily::Weibull
+            | DistFamily::ScaledInvChiSquare
+            | DistFamily::NegBinomial2
+            | DistFamily::BetaPrime
+            | DistFamily::Kumaraswamy
+            | DistFamily::Frechet
+            | DistFamily::Gompertz
+            | DistFamily::InvGaussian => {
+                lp =
+                    self.guard_outside_neg_inf(BranchCmp::Le, args[0].clone(), Expr::c(0.0), lp)?;
+                lp =
+                    self.guard_outside_neg_inf(BranchCmp::Le, args[1].clone(), Expr::c(0.0), lp)?;
+            }
+            DistFamily::Uniform => {
+                lp = self.guard_outside_neg_inf(
+                    BranchCmp::Le,
+                    args[1].clone(),
+                    args[0].clone(),
+                    lp,
+                )?;
+            }
+            _ => {}
+        }
+        Ok(lp)
+    }
+
+    fn apply_family_support_guards(
+        &mut self,
+        family: DistFamily,
+        x: &Expr,
+        args: &[Expr],
+        has_unit_u: bool,
+        mut lp: Expr,
+    ) -> Result<Expr, String> {
+        lp = self.apply_family_param_guards(family, args, lp)?;
+
+        // Guard value `x` against family support so out-of-support observations or
+        // wider-support parameters always evaluate to `-inf` (`OutsideSupport`).
+        match family {
+            DistFamily::HalfNormal
+            | DistFamily::HalfCauchy
+            | DistFamily::HalfStudentT
+            | DistFamily::Exponential
+            | DistFamily::Gamma
+            | DistFamily::InvGamma
+            | DistFamily::LogNormal
+            | DistFamily::Weibull
+            | DistFamily::ScaledInvChiSquare
+            | DistFamily::BetaPrime
+            | DistFamily::Frechet
+            | DistFamily::Gompertz
+            | DistFamily::InvGaussian => {
+                lp = self.guard_outside_neg_inf(BranchCmp::Le, x.clone(), Expr::c(0.0), lp)?;
+            }
+            DistFamily::Beta | DistFamily::Kumaraswamy if !has_unit_u => {
+                lp = self.guard_outside_neg_inf(BranchCmp::Le, x.clone(), Expr::c(0.0), lp)?;
+                lp = self.guard_outside_neg_inf(BranchCmp::Ge, x.clone(), Expr::c(1.0), lp)?;
+            }
+            DistFamily::Uniform => {
+                lp = self.guard_outside_neg_inf(BranchCmp::Lt, x.clone(), args[0].clone(), lp)?;
+                lp = self.guard_outside_neg_inf(BranchCmp::Gt, x.clone(), args[1].clone(), lp)?;
+            }
+            DistFamily::ShiftedLogNormal => {
+                lp = self.guard_outside_neg_inf(BranchCmp::Le, x.clone(), args[2].clone(), lp)?;
+            }
+            DistFamily::Bernoulli | DistFamily::BernoulliLogit => {
+                lp = self.guard_outside_neg_inf(BranchCmp::Lt, x.clone(), Expr::c(0.0), lp)?;
+                lp = self.guard_outside_neg_inf(BranchCmp::Gt, x.clone(), Expr::c(1.0), lp)?;
+            }
+            DistFamily::Binomial | DistFamily::BinomialLogit | DistFamily::BetaBinomial => {
+                lp = self.guard_outside_neg_inf(BranchCmp::Lt, x.clone(), Expr::c(0.0), lp)?;
+                lp = self.guard_outside_neg_inf(BranchCmp::Gt, x.clone(), args[0].clone(), lp)?;
+            }
+            DistFamily::Poisson
+            | DistFamily::PoissonLog
+            | DistFamily::NegBinomial2
+            | DistFamily::NegBinomial2Log => {
+                lp = self.guard_outside_neg_inf(BranchCmp::Lt, x.clone(), Expr::c(0.0), lp)?;
+            }
+            _ => {}
+        }
+        Ok(lp)
+    }
+
+    fn emit_modified_scalar_lp(
+        &mut self,
+        lp: Expr,
+        modifier: Option<&DistModifier>,
+    ) -> Result<(), String> {
+        let final_lp = match modifier {
+            Some(DistModifier::Weight(w_expr)) => {
+                let w = self.lower_expr(*w_expr)?.as_scalar()?.clone();
+                let lp = self.builder.bind(&lp)?;
+                let ninf = Expr::c(f64::NEG_INFINITY);
+                // Guard `-inf` ahead of `w * lp` so constant/data `w == 0` cannot fold
+                // away support/parameter guards inside `lp` (use `Le`, not `Eq`, since
+                // `-inf - -inf` is NaN).
+                let weighted =
+                    self.guard_outside_neg_inf(BranchCmp::Le, lp.clone(), ninf, w.clone() * lp)?;
+                self.guard_outside_neg_inf(BranchCmp::Lt, w, Expr::c(0.0), weighted)?
+            }
+            _ => lp,
+        };
+        if final_lp.as_const() == Some(f64::NEG_INFINITY) {
+            self.always_outside_support = true;
+            return Ok(());
+        }
+        let bound = self.builder.bind(&final_lp)?;
+        self.builder.add_log_density(&bound)
+    }
+
+    fn mv_normal_chol_expr(
+        &mut self,
+        n: usize,
+        y: &[Expr],
+        mu: &[Expr],
+        l_packed: &[Expr],
+    ) -> Result<Expr, String> {
+        let diff: Vec<Expr> = (0..n).map(|i| y[i].clone() - mu[i].clone()).collect();
+        let z = self.builder.solve_lower(n, l_packed, &diff)?;
+        let quad = sum_exprs(z.into_iter().map(Expr::square).collect());
+        let log_det = sum_exprs(
+            (0..n)
+                .map(|i| l_packed[packed_lower_idx(i, i)].clone().ln())
+                .collect(),
+        );
+        #[allow(clippy::cast_precision_loss)]
+        let lp = Expr::c(-0.5) * quad - log_det - Expr::c((n as f64) * HALF_LN_2PI);
+        self.builder.bind(&lp)
+    }
+
+    fn scalar_lcdf_clamped(
+        &mut self,
+        family: DistFamily,
+        x: Expr,
+        args: &[Expr],
+    ) -> Result<Expr, String> {
+        let raw = scalar_dist_lcdf(family, x.clone(), args)?;
+        if matches!(
+            family,
+            DistFamily::Exponential | DistFamily::LogNormal | DistFamily::Weibull
+        ) {
+            self.guard_outside_neg_inf(BranchCmp::Le, x, Expr::c(0.0), raw)
+        } else {
+            Ok(raw)
+        }
+    }
+
+    fn scalar_lccdf_clamped(
+        &mut self,
+        family: DistFamily,
+        x: Expr,
+        args: &[Expr],
+    ) -> Result<Expr, String> {
+        let raw = scalar_dist_lccdf(family, x.clone(), args)?;
+        if matches!(
+            family,
+            DistFamily::Exponential | DistFamily::LogNormal | DistFamily::Weibull
+        ) {
+            self.cond_or(BranchCmp::Le, x, Expr::c(0.0), Expr::c(0.0), raw)
+        } else {
+            Ok(raw)
+        }
+    }
+
+    fn scalar_cens_logp(
+        &mut self,
+        family: DistFamily,
+        args: &[Expr],
+        bounds: &Bounds,
+    ) -> Result<Expr, String> {
+        let raw = match (bounds.lo, bounds.hi) {
+            (Some(lo_e), None) => {
+                let lo = self.lower_expr(lo_e)?.as_scalar()?.clone();
+                self.scalar_lccdf_clamped(family, lo, args)?
+            }
+            (None, Some(hi_e)) => {
+                let hi = self.lower_expr(hi_e)?.as_scalar()?.clone();
+                self.scalar_lcdf_clamped(family, hi, args)?
+            }
+            (Some(lo_e), Some(hi_e)) => {
+                let lo = self.lower_expr(lo_e)?.as_scalar()?.clone();
+                let hi = self.lower_expr(hi_e)?.as_scalar()?.clone();
+                let interval_lp = if matches!(
+                    family,
+                    DistFamily::Exponential | DistFamily::LogNormal | DistFamily::Weibull
+                ) {
+                    let l_hi = self.scalar_lcdf_clamped(family, hi.clone(), args)?;
+                    let l_lo_raw = scalar_dist_lcdf(family, lo.clone(), args)?;
+                    let both_pos = l_hi.clone().log_diff_exp(l_lo_raw);
+                    let with_lo_clamp =
+                        self.cond_or(BranchCmp::Le, lo.clone(), Expr::c(0.0), l_hi, both_pos)?;
+                    self.guard_outside_neg_inf(
+                        BranchCmp::Le,
+                        hi.clone(),
+                        Expr::c(0.0),
+                        with_lo_clamp,
+                    )?
+                } else {
+                    let l_hi = scalar_dist_lcdf(family, hi.clone(), args)?;
+                    let l_lo = scalar_dist_lcdf(family, lo.clone(), args)?;
+                    l_hi.log_diff_exp(l_lo)
+                };
+                self.guard_outside_neg_inf(BranchCmp::Le, hi, lo, interval_lp)?
+            }
+            (None, None) => return Err("empty censoring bounds".into()),
+        };
+        self.apply_family_param_guards(family, args, raw)
+    }
+
+    fn scalar_trunc_log_norm(
+        &mut self,
+        family: DistFamily,
+        args: &[Expr],
+        bounds: &Bounds,
+    ) -> Result<Expr, String> {
+        self.scalar_cens_logp(family, args, bounds)
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn scalar_dist_expr(
+    family: DistFamily,
+    x: Expr,
+    args: &[Expr],
+    unit_u: Option<Expr>,
+) -> Result<Expr, String> {
+    match family {
+        DistFamily::Normal => {
+            let z = (x - args[0].clone()) / args[1].clone();
+            Ok(Expr::c(-HALF_LN_2PI) - args[1].clone().ln() - Expr::c(0.5) * z.square())
+        }
+        DistFamily::HalfNormal => {
+            let z = x / args[0].clone();
+            Ok(Expr::c(LN_2 - HALF_LN_2PI) - args[0].clone().ln() - Expr::c(0.5) * z.square())
+        }
+        DistFamily::Cauchy => {
+            let z = (x - args[0].clone()) / args[1].clone();
+            Ok(Expr::c(-LN_PI) - args[1].clone().ln() - z.square().apply(UnOp::Ln1p))
+        }
+        DistFamily::HalfCauchy => {
+            let z = x / args[0].clone();
+            Ok(Expr::c(LN_2 - LN_PI) - args[0].clone().ln() - z.square().apply(UnOp::Ln1p))
+        }
+        DistFamily::Exponential => Ok(args[0].clone().ln() - args[0].clone() * x),
+        DistFamily::StudentT => {
+            let (nu, mu, s) = (args[0].clone(), args[1].clone(), args[2].clone());
+            let half_p1 = Expr::c(0.5) * (nu.clone() + Expr::c(1.0));
+            let half_nu = Expr::c(0.5) * nu.clone();
+            let z = (x - mu) / s.clone();
+            Ok(half_p1.clone().apply(UnOp::Lgamma)
+                - half_nu.apply(UnOp::Lgamma)
+                - Expr::c(0.5 * LN_PI)
+                - Expr::c(0.5) * nu.clone().ln()
+                - s.ln()
+                - half_p1 * (z.square() / nu).apply(UnOp::Ln1p))
+        }
+        DistFamily::HalfStudentT => {
+            let (nu, s) = (args[0].clone(), args[1].clone());
+            let half_p1 = Expr::c(0.5) * (nu.clone() + Expr::c(1.0));
+            let half_nu = Expr::c(0.5) * nu.clone();
+            let z = x / s.clone();
+            Ok(
+                Expr::c(LN_2 - 0.5 * LN_PI) + half_p1.clone().apply(UnOp::Lgamma)
+                    - half_nu.apply(UnOp::Lgamma)
+                    - Expr::c(0.5) * nu.clone().ln()
+                    - s.ln()
+                    - half_p1 * (z.square() / nu).apply(UnOp::Ln1p),
+            )
+        }
+        DistFamily::Beta => {
+            let (a, b) = (args[0].clone(), args[1].clone());
+            let (ln_x, ln_1mx) = if let Some(u) = unit_u {
+                (-(-u.clone()).softplus(), -u.softplus())
+            } else {
+                (x.clone().ln(), (-x).apply(UnOp::Ln1p))
+            };
+            Ok((a.clone() + b.clone()).apply(UnOp::Lgamma)
+                - a.clone().apply(UnOp::Lgamma)
+                - b.clone().apply(UnOp::Lgamma)
+                + (a - Expr::c(1.0)) * ln_x
+                + (b - Expr::c(1.0)) * ln_1mx)
+        }
+        DistFamily::Gamma => {
+            let (a, b) = (args[0].clone(), args[1].clone());
+            Ok(a.clone() * b.clone().ln() - a.clone().apply(UnOp::Lgamma)
+                + (a - Expr::c(1.0)) * x.clone().ln()
+                - b * x)
+        }
+        DistFamily::InvGamma => {
+            let (a, b) = (args[0].clone(), args[1].clone());
+            Ok(a.clone() * b.clone().ln()
+                - a.clone().apply(UnOp::Lgamma)
+                - (a + Expr::c(1.0)) * x.clone().ln()
+                - b / x)
+        }
+        DistFamily::LogNormal => {
+            let lx = x.ln();
+            let z = (lx.clone() - args[0].clone()) / args[1].clone();
+            Ok(-lx - Expr::c(HALF_LN_2PI) - args[1].clone().ln() - Expr::c(0.5) * z.square())
+        }
+        DistFamily::Uniform => Ok(-(args[1].clone() - args[0].clone()).ln()),
+        DistFamily::Bernoulli => {
+            #[allow(clippy::float_cmp)]
+            if let Some(yv) = x.as_const()
+                && yv != 0.0
+                && yv != 1.0
+            {
+                return Err(format!("bernoulli observation must be 0 or 1, got {yv}"));
+            }
+            let p = args[0].clone();
+            Ok(x.clone() * p.clone().ln() + (Expr::c(1.0) - x) * (-p).apply(UnOp::Ln1p))
+        }
+        DistFamily::BernoulliLogit => {
+            #[allow(clippy::float_cmp)]
+            if let Some(yv) = x.as_const()
+                && yv != 0.0
+                && yv != 1.0
+            {
+                return Err(format!(
+                    "bernoulli_logit observation must be 0 or 1, got {yv}"
+                ));
+            }
+            let eta = args[0].clone();
+            Ok(x * eta.clone() - eta.softplus())
+        }
+        DistFamily::Binomial => {
+            if let Some(yv) = x.as_const() {
+                if !yv.is_finite() || yv < 0.0 || yv.fract() != 0.0 {
+                    return Err(format!(
+                        "binomial observation must be a non-negative integer, got {yv}"
+                    ));
+                }
+                if let Some(nv) = args[0].as_const()
+                    && yv > nv
+                {
+                    return Err(format!("binomial observation {yv} exceeds trials {nv}"));
+                }
+            }
+            let (n, p) = (args[0].clone(), args[1].clone());
+            let lc = (n.clone() + Expr::c(1.0)).apply(UnOp::Lgamma)
+                - (x.clone() + Expr::c(1.0)).apply(UnOp::Lgamma)
+                - (n.clone() - x.clone() + Expr::c(1.0)).apply(UnOp::Lgamma);
+            Ok(lc + x.clone() * p.clone().ln() + (n - x) * (-p).apply(UnOp::Ln1p))
+        }
+        DistFamily::BinomialLogit => {
+            if let Some(yv) = x.as_const() {
+                if !yv.is_finite() || yv < 0.0 || yv.fract() != 0.0 {
+                    return Err(format!(
+                        "binomial_logit observation must be a non-negative integer, got {yv}"
+                    ));
+                }
+                if let Some(nv) = args[0].as_const()
+                    && yv > nv
+                {
+                    return Err(format!(
+                        "binomial_logit observation {yv} exceeds trials {nv}"
+                    ));
+                }
+            }
+            let (n, eta) = (args[0].clone(), args[1].clone());
+            let lc = (n.clone() + Expr::c(1.0)).apply(UnOp::Lgamma)
+                - (x.clone() + Expr::c(1.0)).apply(UnOp::Lgamma)
+                - (n.clone() - x.clone() + Expr::c(1.0)).apply(UnOp::Lgamma);
+            Ok(lc + x * eta.clone() - n * eta.softplus())
+        }
+        DistFamily::Poisson => {
+            if let Some(yv) = x.as_const()
+                && (!yv.is_finite() || yv < 0.0 || yv.fract() != 0.0)
+            {
+                return Err(format!(
+                    "poisson observation must be a non-negative integer, got {yv}"
+                ));
+            }
+            let lam = args[0].clone();
+            Ok(x.clone() * lam.clone().ln() - lam - (x + Expr::c(1.0)).apply(UnOp::Lgamma))
+        }
+        DistFamily::PoissonLog => {
+            if let Some(yv) = x.as_const()
+                && (!yv.is_finite() || yv < 0.0 || yv.fract() != 0.0)
+            {
+                return Err(format!(
+                    "poisson_log observation must be a non-negative integer, got {yv}"
+                ));
+            }
+            let eta = args[0].clone();
+            Ok(x.clone() * eta.clone() - eta.exp() - (x + Expr::c(1.0)).apply(UnOp::Lgamma))
+        }
+        DistFamily::NegBinomial2Log => {
+            if let Some(yv) = x.as_const()
+                && (!yv.is_finite() || yv < 0.0 || yv.fract() != 0.0)
+            {
+                return Err(format!(
+                    "neg_binomial_2_log observation must be a non-negative integer, got {yv}"
+                ));
+            }
+            let (eta, phi) = (args[0].clone(), args[1].clone());
+            let log_phi = phi.clone().ln();
+            let log_mu_plus_phi = eta.clone().log_add_exp(log_phi.clone());
+            let c = if let Some(yv) = x.as_const() {
+                Expr::c(-lgamma(yv + 1.0))
+            } else {
+                -(x.clone() + Expr::c(1.0)).apply(UnOp::Lgamma)
+            };
+            Ok(
+                (x.clone() + phi.clone()).apply(UnOp::Lgamma) - phi.clone().apply(UnOp::Lgamma)
+                    + c
+                    + phi.clone() * log_phi
+                    + x.clone() * eta
+                    - (x + phi) * log_mu_plus_phi,
+            )
+        }
+        DistFamily::NegBinomial2 => {
+            if let Some(yv) = x.as_const()
+                && (!yv.is_finite() || yv < 0.0 || yv.fract() != 0.0)
+            {
+                return Err(format!(
+                    "neg_binomial_2 observation must be a non-negative integer, got {yv}"
+                ));
+            }
+            let (mu, phi) = (args[0].clone(), args[1].clone());
+            scalar_dist_expr(DistFamily::NegBinomial2Log, x, &[mu.ln(), phi], None)
+        }
+        DistFamily::Weibull => {
+            let (alpha, sigma) = (args[0].clone(), args[1].clone());
+            let ratio = x / sigma.clone();
+            let log_ratio = ratio.ln();
+            Ok(
+                alpha.clone().ln() - sigma.ln()
+                    + (alpha.clone() - Expr::c(1.0)) * log_ratio.clone()
+                    - (alpha * log_ratio).exp(),
+            )
+        }
+        DistFamily::Laplace => {
+            let (mu, b) = (args[0].clone(), args[1].clone());
+            Ok(Expr::c(-LN_2) - b.clone().ln() - (x - mu).abs() / b)
+        }
+        DistFamily::ScaledInvChiSquare => {
+            let (nu, s) = (args[0].clone(), args[1].clone());
+            let half_nu = Expr::c(0.5) * nu.clone();
+            let beta = half_nu.clone() * s.square();
+            scalar_dist_expr(DistFamily::InvGamma, x, &[half_nu, beta], None)
+        }
+        DistFamily::SkewNormal => {
+            let (xi, omega, alpha) = (args[0].clone(), args[1].clone(), args[2].clone());
+            let z = (x - xi) / omega.clone();
+            Ok(
+                Expr::c(LN_2 - HALF_LN_2PI) - omega.ln() - Expr::c(0.5) * z.clone().square()
+                    + (alpha * z).normal_lcdf(),
+            )
+        }
+        DistFamily::BetaBinomial => {
+            let (n, a, b) = (args[0].clone(), args[1].clone(), args[2].clone());
+            let lc = (n.clone() + Expr::c(1.0)).apply(UnOp::Lgamma)
+                - (x.clone() + Expr::c(1.0)).apply(UnOp::Lgamma)
+                - (n.clone() - x.clone() + Expr::c(1.0)).apply(UnOp::Lgamma);
+            Ok(lc
+                + (x.clone() + a.clone()).apply(UnOp::Lgamma)
+                + (n.clone() - x + b.clone()).apply(UnOp::Lgamma)
+                - (n + a.clone() + b.clone()).apply(UnOp::Lgamma)
+                + (a.clone() + b.clone()).apply(UnOp::Lgamma)
+                - a.apply(UnOp::Lgamma)
+                - b.apply(UnOp::Lgamma))
+        }
+        other => Err(format!(
+            "DistFamily `{}` is not yet supported in CompiledDensity lowering",
+            other.as_str()
+        )),
+    }
+}
+
+fn scalar_dist_lcdf(family: DistFamily, x: Expr, args: &[Expr]) -> Result<Expr, String> {
+    match family {
+        DistFamily::Normal => Ok(((x - args[0].clone()) / args[1].clone()).normal_lcdf()),
+        DistFamily::LogNormal => Ok(((x.ln() - args[0].clone()) / args[1].clone()).normal_lcdf()),
+        DistFamily::Exponential => {
+            let neg_rx = -(args[0].clone() * x);
+            Ok(Expr::c(0.0).log_diff_exp(neg_rx))
+        }
+        DistFamily::Weibull => {
+            let (alpha, sigma) = (args[0].clone(), args[1].clone());
+            let neg_h = -((alpha * (x / sigma).ln()).exp());
+            Ok(Expr::c(0.0).log_diff_exp(neg_h))
+        }
+        other => Err(format!(
+            "lcdf for `{}` is not yet supported in CompiledDensity lowering",
+            other.as_str()
+        )),
+    }
+}
+
+fn scalar_dist_lccdf(family: DistFamily, x: Expr, args: &[Expr]) -> Result<Expr, String> {
+    match family {
+        DistFamily::Normal => Ok(((x - args[0].clone()) / args[1].clone()).normal_lccdf()),
+        DistFamily::LogNormal => Ok(((x.ln() - args[0].clone()) / args[1].clone()).normal_lccdf()),
+        DistFamily::Exponential => Ok(-(args[0].clone() * x)),
+        DistFamily::Weibull => {
+            let (alpha, sigma) = (args[0].clone(), args[1].clone());
+            Ok(-((alpha * (x / sigma).ln()).exp()))
+        }
+        other => Err(format!(
+            "lccdf for `{}` is not yet supported in CompiledDensity lowering",
+            other.as_str()
+        )),
+    }
+}
+
+fn gather_tensor(
+    src: &SymTensor,
+    dim: DimId,
+    axis_occ: usize,
+    idx_t: &SymTensor,
+) -> Result<SymTensor, String> {
+    let mut occ = 0usize;
+    let mut target_axis = None;
+    for (ax, &d) in src.dims.iter().enumerate() {
+        if d == dim {
+            if occ == axis_occ {
+                target_axis = Some(ax);
+                break;
+            }
+            occ += 1;
+        }
+    }
+    let target_axis = target_axis.ok_or_else(|| {
+        format!(
+            "gather axis ({dim:?}, {axis_occ}) not found in {:?}",
+            src.dims
+        )
+    })?;
+    let axis_len = src.shape[target_axis];
+
+    let mut idx_vals = Vec::with_capacity(idx_t.data.len());
+    for e in &idx_t.data {
+        let v = e
+            .as_const()
+            .ok_or_else(|| "dynamic parameter-valued gather index is unsupported".to_owned())?;
+        #[allow(clippy::cast_possible_truncation)]
+        let vi = v.round() as i64;
+        #[allow(clippy::cast_possible_wrap)]
+        if vi < 0 || vi >= axis_len as i64 {
+            return Err(format!(
+                "gather index {vi} out of bounds for axis len {axis_len}"
+            ));
+        }
+        #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+        idx_vals.push(vi as usize);
+    }
+
+    let mut out_dims = Vec::new();
+    let mut out_shape = Vec::new();
+    for (ax, (&d, &s)) in src.dims.iter().zip(&src.shape).enumerate() {
+        if ax == target_axis {
+            out_dims.extend_from_slice(&idx_t.dims);
+            out_shape.extend_from_slice(&idx_t.shape);
+        } else {
+            out_dims.push(d);
+            out_shape.push(s);
+        }
+    }
+    let outer: usize = src.shape[..target_axis].iter().product();
+    let inner: usize = src.shape[target_axis + 1..].iter().product();
+    let mut out_data = Vec::with_capacity(outer * idx_vals.len() * inner);
+    for o in 0..outer {
+        for &ix in &idx_vals {
+            let base = (o * axis_len + ix) * inner;
+            out_data.extend_from_slice(&src.data[base..base + inner]);
+        }
+    }
+    Ok(SymTensor::from_vec(out_dims, out_shape, out_data))
+}
+
+fn lit_to_f64(lit: &Literal) -> f64 {
+    match *lit {
+        Literal::Real(v) => v,
+        #[allow(clippy::cast_precision_loss)]
+        Literal::Int(v) => v as f64,
+        Literal::Bool(b) => {
+            if b {
+                1.0
+            } else {
+                0.0
+            }
+        }
+    }
+}
+
+fn sum_exprs(exprs: Vec<Expr>) -> Expr {
+    exprs
+        .into_iter()
+        .reduce(|a, b| a + b)
+        .unwrap_or(Expr::c(0.0))
+}
+
+fn bcast_elem(t: &SymTensor, k: usize) -> Result<Expr, String> {
+    if t.data.len() == 1 {
+        Ok(t.data[0].clone())
+    } else if k < t.data.len() {
+        Ok(t.data[k].clone())
+    } else {
+        Err(format!("broadcast index {k} out of range {}", t.data.len()))
+    }
+}
+
+fn squared_dist(data: &[Expr], feat_dim: usize, i: usize, j: usize) -> Expr {
+    sum_exprs(
+        (0..feat_dim)
+            .map(|f| (data[i * feat_dim + f].clone() - data[j * feat_dim + f].clone()).square())
+            .collect(),
+    )
+}
+
+fn broadcast_shape(tensors: &[SymTensor]) -> (Vec<DimId>, Vec<usize>) {
+    let mut dims: Vec<DimId> = Vec::new();
+    let mut shape: Vec<usize> = Vec::new();
+    for t in tensors {
+        if t.dims.is_empty() {
+            continue;
+        }
+        if dims.is_empty() {
+            dims.clone_from(&t.dims);
+            shape.clone_from(&t.shape);
+        } else if dims != t.dims {
+            // Allow subset broadcasting by named DimId (appending any missing DimIds).
+            for (&d, &s) in t.dims.iter().zip(&t.shape) {
+                if !dims.contains(&d) {
+                    dims.push(d);
+                    shape.push(s);
+                }
+            }
+        }
+    }
+    (dims, shape)
+}
+
+fn index_broadcast(
+    t: &SymTensor,
+    out_dims: &[DimId],
+    out_shape: &[usize],
+    flat: usize,
+) -> Result<Expr, String> {
+    if t.is_scalar() {
+        return Ok(t.data[0].clone());
+    }
+    if t.dims == out_dims {
+        return Ok(t.data[flat].clone());
+    }
+    let out_strides = row_major_strides(out_shape);
+    let t_strides = row_major_strides(&t.shape);
+    let mut t_flat = 0usize;
+    for (t_ax, &td) in t.dims.iter().enumerate() {
+        let out_ax = out_dims
+            .iter()
+            .position(|&od| od == td)
+            .ok_or_else(|| format!("broadcast dim {td:?} missing from output"))?;
+        let coord = (flat / out_strides[out_ax]) % out_shape[out_ax];
+        t_flat += coord * t_strides[t_ax];
+    }
+    Ok(t.data[t_flat].clone())
+}
+
+fn row_major_strides(shape: &[usize]) -> Vec<usize> {
+    let mut strides = vec![1usize; shape.len()];
+    for i in (0..shape.len().saturating_sub(1)).rev() {
+        strides[i] = strides[i + 1] * shape[i + 1];
+    }
+    strides
+}
+
+fn collect_expr_slots(expr: &Expr, seen: &mut BTreeMap<usize, usize>, captured: &mut Vec<Expr>) {
+    match expr {
+        Expr::Slot(s) => {
+            if !seen.contains_key(s) {
+                let idx = captured.len();
+                seen.insert(*s, idx);
+                captured.push(Expr::slot(*s));
+            }
+        }
+        Expr::Un(_, inner) => collect_expr_slots(inner, seen, captured),
+        Expr::Bin(_, a, b) => {
+            collect_expr_slots(a, seen, captured);
+            collect_expr_slots(b, seen, captured);
+        }
+        Expr::Const(_) | Expr::Hole => {}
+    }
+}
+
+fn remap_expr_slots(expr: &Expr, mapping: &BTreeMap<usize, usize>) -> Expr {
+    match expr {
+        Expr::Slot(s) => Expr::slot(mapping[s]),
+        Expr::Un(op, inner) => Expr::Un(*op, std::sync::Arc::new(remap_expr_slots(inner, mapping))),
+        Expr::Bin(op, a, b) => Expr::Bin(
+            *op,
+            std::sync::Arc::new(remap_expr_slots(a, mapping)),
+            std::sync::Arc::new(remap_expr_slots(b, mapping)),
+        ),
+        Expr::Const(c) => Expr::Const(*c),
+        Expr::Hole => Expr::Hole,
+    }
+}
+
+fn capture_expr_slots(groups: &[&[Expr]]) -> (Vec<Expr>, Vec<Vec<Expr>>) {
+    let mut seen: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut captured: Vec<Expr> = Vec::new();
+    for grp in groups {
+        for e in *grp {
+            collect_expr_slots(e, &mut seen, &mut captured);
+        }
+    }
+    let remapped = groups
+        .iter()
+        .map(|grp| grp.iter().map(|e| remap_expr_slots(e, &seen)).collect())
+        .collect();
+    (captured, remapped)
+}

@@ -1,7 +1,7 @@
 //! Untrusted Pass 5 automatic Gaussian non-centering discovery and
 //! certificate-emitting reparameterization (`theta[g] = mu + tau * z[g]`).
 
-use crate::logquad::{collect_expr_vars, expr_uses_var, is_positive_expr};
+use crate::logquad::{collect_expr_vars, expr_uses_var, is_positive_expr, support_bounds_use_var};
 use numenomics_cert::{
     CertError, CertWitness, NonCenterWitness, RULE_NON_CENTER, RewriteCertificate,
     THEOREM_NON_CENTER, verify_certificate,
@@ -69,8 +69,11 @@ pub fn non_center_one(
             continue;
         };
 
-        // Ensure `loc` and `scale` do not reference `var.id` (acyclicity).
-        if expr_uses_var(pre, loc, var.id) || expr_uses_var(pre, scale, var.id) {
+        // Ensure `loc`, `scale`, and other variables' support bounds do not reference `var.id`.
+        if expr_uses_var(pre, loc, var.id)
+            || expr_uses_var(pre, scale, var.id)
+            || support_bounds_use_var(pre, var.id)
+        {
             continue;
         }
 
