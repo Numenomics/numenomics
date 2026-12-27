@@ -1,0 +1,778 @@
+//! Pass 1 floating-point stabilization: every rule fires, keeps the value where the original
+//! expression is accurate, repairs it where it is not, and leaves a certificate that only the
+//! rewrite it describes satisfies.
+
+use numenomics_model::{
+    Atom, Constrained, DecisionStatus, Density, DimId, Evidence, ExprId, ExprKind, FactorKind,
+    FactorRole, KernelKind, Literal, MapOp, Model, Outcome, SourceSpan,
+};
+use numenomics_passes::{
+    CertError, CertWitness, FpRewriteRule, FpRewriteSite, FpStabilizeRewrite, FpStabilizeWitness,
+    RULE_FP_STABILIZE, RewriteCertificate, THEOREM_FP_STABILIZE, THEOREM_NON_CENTER,
+    eliminate_block_diag_logquad, stabilize_fp_expressions, verify_certificate,
+};
+use numenomics_ref::{DataEnv, ParamEnv, RefInterpreter};
+use numenomics_syntax::{ModuleRegistry, compile_source};
+use std::f64::consts::LN_2;
+
+fn compile(source: &str) -> Model {
+    compile_source(source, &ModuleRegistry::new(), None).expect("compile")
+}
+
+/// A model whose log-density is `body` alone: the priors only declare the parameters.
+fn potential(body: &str) -> Model {
+    let mut model = compile(&format!(
+        r"
+model m() {{
+    x ~ normal(0, 1)
+    a ~ normal(0, 1)
+    b ~ normal(0, 1)
+    p: unit ~ beta(1, 1)
+    {body}
+}}
+"
+    ));
+    model
+        .factors
+        .retain(|f| matches!(f.kind, FactorKind::Potential { .. }));
+    model
+}
+
+fn expression(expr: &str) -> Model {
+    potential(&format!("potential(x, a, b, p) += {expr}"))
+}
+
+fn stabilize(model: &Model) -> FpStabilizeRewrite {
+    let pre = model.to_constrained_density();
+    let out = stabilize_fp_expressions(&pre)
+        .expect("certified")
+        .expect("fires");
+    verify_certificate(&pre, &out.rewrite.post, &out.certificate).expect("replay");
+    out
+}
+
+/// The model that `density` describes, for the reference interpreter.
+fn with_density(model: &Model, density: &Density<Constrained>) -> Model {
+    let mut out = model.clone();
+    out.exprs = density.exprs.clone();
+    out.factors.clone_from(&density.factors);
+    for var in &density.deterministic_vars {
+        out.vars[var.id.0 as usize] = var.clone();
+    }
+    out
+}
+
+fn eval(model: &Model, params: &[(&str, f64)]) -> Outcome {
+    let mut env = ParamEnv::default()
+        .with_real("x", 0.0)
+        .with_real("a", 0.0)
+        .with_real("b", 0.0)
+        .with_real("p", 0.5);
+    for &(name, value) in params {
+        env = env.with_real(name, value);
+    }
+    RefInterpreter::new(model).eval_log_density(&DataEnv::default(), &env)
+}
+
+#[track_caller]
+fn finite(outcome: &Outcome) -> f64 {
+    match outcome {
+        Outcome::Finite(v) => *v,
+        other => panic!("expected a finite value, got {other:?}"),
+    }
+}
+
+#[track_caller]
+fn assert_close(got: f64, want: f64, context: &str) {
+    assert!(
+        (got - want).abs() <= 1e-14 * want.abs(),
+        "{context}: got {got:e}, want {want:e}"
+    );
+}
+
+struct Case {
+    rule: FpRewriteRule,
+    /// Every accepted spelling of the left-hand side.
+    forms: &'static [&'static str],
+    /// Points where the original is accurate.
+    moderate: &'static [&'static [(&'static str, f64)]],
+    /// Points where it is not, with the true value.
+    extreme: &'static [(&'static [(&'static str, f64)], f64)],
+}
+
+const LINE: &[&[(&str, f64)]] = &[&[("x", -2.0)], &[("x", 0.3)], &[("x", 3.0)]];
+const PAIRS: &[&[(&str, f64)]] = &[
+    &[("a", 1.5), ("b", -0.5), ("p", 0.3)],
+    &[("a", 2.0), ("b", 1.0), ("p", 0.8)],
+];
+/// `ln(1 + e^-40)`, which rounds to `e^-40`.
+const E_M40: f64 = 4.248_354_255_291_589e-18;
+
+const CASES: [Case; 10] = [
+    Case {
+        rule: FpRewriteRule::LogOneAdd,
+        forms: &["log(1 + x)", "log(x + 1)", "log(1.0 + x)"],
+        moderate: &[&[("x", -0.5)], &[("x", 0.3)], &[("x", 3.0)]],
+        extreme: &[(&[("x", 1e-16)], 1e-16), (&[("x", -1e-17)], -1e-17)],
+    },
+    Case {
+        rule: FpRewriteRule::ExpSubOne,
+        forms: &["exp(x) - 1", "exp(x) + -1", "-1 + exp(x)", "exp(x) - 1.0"],
+        moderate: LINE,
+        extreme: &[(&[("x", 1e-16)], 1e-16), (&[("x", -1e-17)], -1e-17)],
+    },
+    Case {
+        rule: FpRewriteRule::LogOneAddExp,
+        forms: &["log(1 + exp(x))", "log(exp(x) + 1)", "log1p(exp(x))"],
+        moderate: LINE,
+        extreme: &[(&[("x", 1000.0)], 1000.0)],
+    },
+    Case {
+        rule: FpRewriteRule::LogSigmoid,
+        forms: &["log(sigmoid(x))"],
+        moderate: LINE,
+        extreme: &[(&[("x", -1000.0)], -1000.0), (&[("x", 40.0)], -E_M40)],
+    },
+    Case {
+        rule: FpRewriteRule::LogOneSubSigmoid,
+        forms: &["log(1 - sigmoid(x))", "log1p(-sigmoid(x))"],
+        moderate: LINE,
+        extreme: &[(&[("x", 1000.0)], -1000.0), (&[("x", 40.0)], -40.0)],
+    },
+    Case {
+        rule: FpRewriteRule::LogAddExpSelect,
+        forms: &["log(exp(a) + exp(b))", "log(exp(b) + exp(a))"],
+        moderate: PAIRS,
+        extreme: &[
+            (&[("a", 1000.0), ("b", 1000.0)], 1000.0 + LN_2),
+            (&[("a", 1000.0), ("b", -1000.0)], 1000.0),
+            (&[("a", -1000.0), ("b", 1000.0)], 1000.0),
+            (&[("a", -1000.0), ("b", -1000.0)], -1000.0 + LN_2),
+        ],
+    },
+    Case {
+        rule: FpRewriteRule::LogDiffExp,
+        forms: &["log(exp(a) - exp(b))"],
+        moderate: PAIRS,
+        extreme: &[
+            (&[("a", 1000.0), ("b", 999.0)], 999.541_324_854_612_9),
+            (&[("a", 1000.0), ("b", -1000.0)], 1000.0),
+            (&[("a", -999.0), ("b", -1000.0)], -999.458_675_145_387_1),
+        ],
+    },
+    // The reference interpreter evaluates `logit` as it is written here, so there is no point at
+    // which the two differ.
+    Case {
+        rule: FpRewriteRule::LogDivOneSub,
+        forms: &["log(p / (1 - p))"],
+        moderate: &[&[("p", 1e-300)], &[("p", 0.3)], &[("p", 0.999)]],
+        extreme: &[],
+    },
+    Case {
+        rule: FpRewriteRule::CloglogInv,
+        forms: &["1 - exp(-exp(x))"],
+        moderate: LINE,
+        extreme: &[(&[("x", -40.0)], E_M40), (&[("x", 1000.0)], 1.0)],
+    },
+    Case {
+        rule: FpRewriteRule::LogMix,
+        forms: &[
+            "log(p * exp(a) + (1 - p) * exp(b))",
+            "log(exp(a) * p + exp(b) * (1 - p))",
+            "log((1 - p) * exp(b) + p * exp(a))",
+            "log(exp(b) * (1 - p) + exp(a) * p)",
+        ],
+        moderate: PAIRS,
+        extreme: &[
+            (&[("a", 1000.0), ("b", 1000.0), ("p", 0.25)], 1000.0),
+            (&[("a", -1000.0), ("b", -1000.0), ("p", 0.25)], -1000.0),
+            (&[("a", 1000.0), ("b", 0.0), ("p", 0.5)], 1000.0 - LN_2),
+        ],
+    },
+];
+
+#[test]
+fn every_rule_fires_and_repairs_the_value() {
+    for rule in FpRewriteRule::ALL {
+        assert!(CASES.iter().any(|c| c.rule == rule), "{rule:?} untested");
+    }
+    for case in &CASES {
+        for form in case.forms {
+            let model = expression(form);
+            let out = stabilize(&model);
+            assert_eq!(out.sites_rewritten, 1, "{form}");
+            let CertWitness::FpStabilize(witness) = &out.certificate.witness else {
+                panic!("wrong witness for {form}");
+            };
+            assert_eq!(witness.sites[0].rule, case.rule, "{form}");
+            assert_eq!(
+                out.rewrite.evidence,
+                Evidence::Proved {
+                    theorem: THEOREM_FP_STABILIZE.to_owned(),
+                    witness_hash: out.certificate.digest,
+                }
+            );
+            assert_eq!(out.rewrite.reconstruct.kind, KernelKind::Identity);
+            assert_eq!(out.rewrite.explain.pass, 1);
+            assert_eq!(out.rewrite.explain.status, DecisionStatus::Fired);
+
+            let stable = with_density(&model, &out.rewrite.post);
+            for at in case.moderate {
+                let before = finite(&eval(&model, at));
+                assert_close(
+                    finite(&eval(&stable, at)),
+                    before,
+                    &format!("{form} {at:?}"),
+                );
+            }
+            for (at, want) in case.extreme {
+                if let Outcome::Finite(before) = eval(&model, at) {
+                    assert!(
+                        (before - want).abs() > 1e-3 * want.abs(),
+                        "{form} is accurate at {at:?} already"
+                    );
+                }
+                assert_close(finite(&eval(&stable, at)), *want, &format!("{form} {at:?}"));
+            }
+            assert!(
+                stabilize_fp_expressions(&out.rewrite.post)
+                    .expect("certified")
+                    .is_none(),
+                "{form} is not stable after one call"
+            );
+        }
+    }
+}
+
+#[test]
+fn nested_patterns_compose() {
+    let model = expression("log(1 + exp(log(1 + x)))");
+    let out = stabilize(&model);
+    assert_eq!(out.sites_rewritten, 2);
+    let stable = with_density(&model, &out.rewrite.post);
+    for x in [-0.5_f64, 1e-16, 1.0, 1e300] {
+        let want = x.ln_1p().exp().ln_1p();
+        assert_close(finite(&eval(&stable, &[("x", x)])), want, "nested");
+    }
+
+    let model = expression("2 * (log(sigmoid(x)) + log(1 - sigmoid(x)))");
+    let out = stabilize(&model);
+    assert_eq!(out.sites_rewritten, 2);
+    let stable = with_density(&model, &out.rewrite.post);
+    for (x, want) in [(1000.0, -2000.0), (-1000.0, -2000.0), (40.0, -80.0)] {
+        assert!(!matches!(eval(&model, &[("x", x)]), Outcome::Finite(_)));
+        assert_close(finite(&eval(&stable, &[("x", x)])), want, "sum");
+    }
+    let at = [("x", 0.7)];
+    let want = finite(&eval(&model, &at));
+    assert_close(finite(&eval(&stable, &at)), want, "sum");
+
+    // Operands that are used more than once, and that are rewritten themselves.
+    let model = expression("log(exp(log(1 + x)) + exp(exp(a) - 1))");
+    let out = stabilize(&model);
+    assert_eq!(out.sites_rewritten, 3);
+    let stable = with_density(&model, &out.rewrite.post);
+    let at = [("x", 0.4), ("a", 1.1)];
+    let want = finite(&eval(&model, &at));
+    assert_close(finite(&eval(&stable, &at)), want, "log_add_exp");
+}
+
+#[test]
+fn a_replacement_can_expose_another_pattern() {
+    let model = expression("log(1 + -sigmoid(x))");
+    let first = stabilize(&model);
+    let middle = with_density(&model, &first.rewrite.post);
+    let second = stabilize_fp_expressions(&first.rewrite.post)
+        .expect("certified")
+        .expect("log1p(-sigmoid(x))");
+    let stable = with_density(&middle, &second.rewrite.post);
+    assert_close(finite(&eval(&stable, &[("x", 1000.0)])), -1000.0, "second");
+    assert!(
+        stabilize_fp_expressions(&second.rewrite.post)
+            .expect("certified")
+            .is_none()
+    );
+}
+
+#[test]
+fn stable_models_are_left_alone() {
+    for expr in [
+        "x * a + b",
+        "log(2 + x)",
+        "log(1 - x)",
+        "exp(x) - 2",
+        "exp(x) + 1",
+        "1 - exp(x)",
+        "1 - exp(exp(x))",
+        "log(sigmoid(x) + a)",
+        "log(p / (1 - a))",
+        "log(p * exp(a) + (1 - x) * exp(b))",
+        "log1p(x) + log1p_exp(a)",
+    ] {
+        let pre = expression(expr).to_constrained_density();
+        assert!(
+            stabilize_fp_expressions(&pre).expect("ok").is_none(),
+            "{expr}"
+        );
+    }
+}
+
+/// `log(w exp(a) + (1 - w) exp(b))` can be finite for `w > 1`, where `log_mix` is undefined.
+#[test]
+fn log_mix_needs_a_probability() {
+    let form = |w: &str| format!("log({w} * exp(a) + (1 - {w}) * exp(b))");
+    let fires = |model: &Model| {
+        stabilize_fp_expressions(&model.to_constrained_density())
+            .expect("ok")
+            .is_some()
+    };
+    for w in ["x", "2", "0", "1", "exp(x)"] {
+        assert!(!fires(&expression(&form(w))), "{w}");
+    }
+    for w in ["p", "0.25", "sigmoid(x)"] {
+        assert!(fires(&expression(&form(w))), "{w}");
+    }
+    for (definition, expected) in [("sigmoid(x)", true), ("exp(x)", false)] {
+        let body = format!("w = {definition}\n    potential(x, a, b) += {}", form("w"));
+        assert_eq!(fires(&potential(&body)), expected, "{definition}");
+    }
+
+    let model = expression(&form("x"));
+    let outcome = eval(&model, &[("x", 2.0), ("a", 0.0), ("b", -1.0)]);
+    assert_close(finite(&outcome), (2.0 - (-1.0_f64).exp()).ln(), "w = 2");
+
+    // The checker refuses it as well.
+    let pre = model.to_constrained_density();
+    let (old_expr, operands) = {
+        let FactorKind::Potential { expr, .. } = &pre.factors[0].kind else {
+            unreachable!("potential");
+        };
+        let find = |name: &str| {
+            let id = model.var_by_name(name).expect("var").id;
+            let is_ref = |n: &numenomics_model::ExprNode| matches!(n.kind, ExprKind::Atom { atom: Atom::Ref(v), .. } if v == id);
+            let at = pre.exprs.nodes().iter().position(is_ref).expect("ref");
+            ExprId(u32::try_from(at).expect("id"))
+        };
+        (*expr, vec![find("x"), find("a"), find("b")])
+    };
+    let mut post = pre.clone();
+    let new_expr = push_map(&mut post, MapOp::LogMix, operands);
+    set_potential(&mut post, 0, new_expr);
+    let sites = vec![FpRewriteSite {
+        old_expr,
+        new_expr,
+        rule: FpRewriteRule::LogMix,
+    }];
+    assert!(matches!(
+        verify_certificate(&pre, &post, &seal(&pre, &post, sites)),
+        Err(CertError::InvalidFpStabilize(_))
+    ));
+}
+
+/// Dropping a filled tensor of ones would drop its dimensions.
+#[test]
+fn a_filled_tensor_is_not_the_constant_one() {
+    let mut model = expression("log(1 + x)");
+    let one = model
+        .exprs
+        .nodes()
+        .iter()
+        .find_map(|n| match &n.kind {
+            ExprKind::Map {
+                op: MapOp::Add,
+                args,
+            } => Some(args[0]),
+            _ => None,
+        })
+        .expect("1 + x");
+    let mut exprs = numenomics_model::ExprStore::new();
+    for (i, node) in model.exprs.nodes().iter().enumerate() {
+        let kind = if i == one.0 as usize {
+            ExprKind::Atom {
+                atom: Atom::Fill {
+                    value: Literal::Real(1.0),
+                },
+                dims: vec![DimId(0)],
+            }
+        } else {
+            node.kind.clone()
+        };
+        exprs.push(kind, node.span);
+    }
+    model.exprs = exprs;
+    let pre = model.to_constrained_density();
+    assert!(stabilize_fp_expressions(&pre).expect("ok").is_none());
+}
+
+const REGRESSION: &str = r"
+model regression[Group, Obs](g: index[Group][Obs], y: real[Obs], z: real[Obs], w: real[Obs]) {
+    mu ~ normal(0, 5)
+    tau: positive ~ half_normal(5)
+    raw ~ normal(0, 1)
+    scale = log(1 + exp(raw))
+    plate j in Group {
+        alpha[j] ~ normal(mu, tau)
+    }
+    plate i in Obs {
+        observe y[i] ~ normal(alpha[g[i]], 1)
+        observe z[i] ~ normal(exp(raw * w[i]) - 1, scale) | weight(log(1 + exp(w[i])))
+    }
+}
+";
+
+/// Arguments, modifiers, plates, and deterministic variables are rewritten; the rest is kept, and
+/// later passes still apply.
+#[test]
+fn rewrites_every_part_of_a_factor() {
+    let model = compile(REGRESSION);
+    let pre = model.to_constrained_density();
+    let out = stabilize(&model);
+    assert_eq!(out.sites_rewritten, 3);
+    let post = &out.rewrite.post;
+    assert_eq!(post.state_vars, pre.state_vars);
+    assert_eq!(
+        &post.exprs.nodes()[..pre.exprs.len()],
+        pre.exprs.nodes(),
+        "the arena is only extended"
+    );
+    let changed: Vec<bool> = pre
+        .factors
+        .iter()
+        .zip(&post.factors)
+        .map(|(a, b)| a != b)
+        .collect();
+    assert_eq!(changed.iter().filter(|&&c| c).count(), 1);
+    assert_ne!(
+        pre.deterministic_vars[0].init,
+        post.deterministic_vars[0].init
+    );
+
+    let data = DataEnv::default()
+        .with_dim("Group", 2)
+        .with_dim("Obs", 3)
+        .with_indices("g", &[0, 1, 1])
+        .with_reals("y", vec![0.3, -1.0, 2.0])
+        .with_reals("z", vec![0.1, 0.5, -0.4])
+        .with_reals("w", vec![0.2, -0.6, 1.1]);
+    let params = ParamEnv::default()
+        .with_real("mu", 0.4)
+        .with_real("tau", 1.3)
+        .with_real("raw", 0.8)
+        .with_reals("alpha", vec![0.1, 0.9]);
+    let before = RefInterpreter::new(&model).eval_log_density(&data, &params);
+    let stable = with_density(&model, post);
+    let after = RefInterpreter::new(&stable).eval_log_density(&data, &params);
+    assert_close(finite(&after), finite(&before), "regression");
+
+    let elim = eliminate_block_diag_logquad(post)
+        .expect("certified")
+        .expect("alpha is still eliminated");
+    verify_certificate(post, &elim.rewrite.post, &elim.certificate).expect("chain");
+}
+
+#[test]
+fn the_pass_is_deterministic() {
+    let pre = compile(REGRESSION).to_constrained_density();
+    let run = || {
+        stabilize_fp_expressions(&pre)
+            .expect("certified")
+            .expect("fires")
+    };
+    let (a, b) = (run(), run());
+    assert_eq!(a.certificate, b.certificate);
+    assert_eq!(a.rewrite.post, b.rewrite.post);
+}
+
+// ---------------------------------------------------------------------------
+// Tampering
+// ---------------------------------------------------------------------------
+
+fn seal(
+    pre: &Density<Constrained>,
+    post: &Density<Constrained>,
+    sites: Vec<FpRewriteSite>,
+) -> RewriteCertificate {
+    RewriteCertificate::seal(
+        RULE_FP_STABILIZE,
+        THEOREM_FP_STABILIZE,
+        pre.model_hash,
+        pre.content_hash(),
+        post.content_hash(),
+        CertWitness::FpStabilize(FpStabilizeWitness { sites }),
+    )
+}
+
+fn push_map(d: &mut Density<Constrained>, op: MapOp, args: Vec<ExprId>) -> ExprId {
+    d.exprs
+        .push(ExprKind::Map { op, args }, SourceSpan::default())
+}
+
+fn set_potential(d: &mut Density<Constrained>, factor: usize, new: ExprId) {
+    let FactorKind::Potential { expr, .. } = &mut d.factors[factor].kind else {
+        panic!("not a potential");
+    };
+    *expr = new;
+}
+
+/// Rebuilds the arena with the node `at` replaced.
+fn replace_node(d: &mut Density<Constrained>, at: ExprId, kind: &ExprKind) {
+    let nodes = d.exprs.nodes().to_vec();
+    d.exprs = numenomics_model::ExprStore::new();
+    for (i, node) in nodes.into_iter().enumerate() {
+        let kind = if i == at.0 as usize {
+            kind.clone()
+        } else {
+            node.kind
+        };
+        d.exprs.push(kind, node.span);
+    }
+}
+
+struct Rewritten {
+    pre: Density<Constrained>,
+    post: Density<Constrained>,
+    sites: Vec<FpRewriteSite>,
+}
+
+fn rewritten(model: &Model) -> Rewritten {
+    let out = stabilize(model);
+    let CertWitness::FpStabilize(witness) = out.certificate.witness else {
+        panic!("wrong witness");
+    };
+    Rewritten {
+        pre: model.to_constrained_density(),
+        post: out.rewrite.post,
+        sites: witness.sites,
+    }
+}
+
+impl Rewritten {
+    /// Applies `tamper`, seals the result anew so that every hash is right, and replays it.
+    fn replay(
+        &self,
+        tamper: impl FnOnce(&mut Density<Constrained>, &mut Vec<FpRewriteSite>),
+    ) -> Result<(), CertError> {
+        let mut post = self.post.clone();
+        let mut sites = self.sites.clone();
+        tamper(&mut post, &mut sites);
+        verify_certificate(&self.pre, &post, &seal(&self.pre, &post, sites))
+    }
+}
+
+#[test]
+fn rejects_tampered_witnesses() {
+    // Sites: log1p(x) first, then log1p_exp of it.
+    let r = rewritten(&expression("log(1 + exp(log(1 + x)))"));
+    r.replay(|_, _| {}).expect("untampered");
+
+    // Every rule but the right one.
+    for site in 0..2 {
+        for rule in FpRewriteRule::ALL {
+            if rule != r.sites[site].rule {
+                let result = r.replay(|_, sites| sites[site].rule = rule);
+                assert!(
+                    matches!(result, Err(CertError::InvalidFpStabilize(_))),
+                    "{rule:?} at {site}: {result:?}"
+                );
+            }
+        }
+    }
+    let invalid = |result: Result<(), CertError>| {
+        assert!(
+            matches!(result, Err(CertError::InvalidFpStabilize(_))),
+            "{result:?}"
+        );
+    };
+    // A missing, repeated, misplaced, or dangling site.
+    invalid(r.replay(|_, sites| *sites = vec![sites[1]]));
+    invalid(r.replay(|_, sites| sites.truncate(1)));
+    invalid(r.replay(|_, sites| sites.push(sites[0])));
+    invalid(r.replay(|_, sites| {
+        let new = sites[0].new_expr;
+        sites[0].new_expr = sites[1].new_expr;
+        sites[1].new_expr = new;
+    }));
+    invalid(r.replay(|_, sites| sites[0].old_expr = sites[1].old_expr));
+    invalid(r.replay(|_, sites| sites[1].new_expr = ExprId(9999)));
+    invalid(r.replay(|_, sites| sites[1].new_expr = sites[1].old_expr));
+}
+
+#[test]
+fn rejects_vacuous_rewrites() {
+    let r = rewritten(&expression("log(1 + x)"));
+    let vacuous = |result: Result<(), CertError>| {
+        assert!(
+            matches!(result, Err(CertError::VacuousRewrite(_))),
+            "{result:?}"
+        );
+    };
+    vacuous(r.replay(|_, sites| sites.clear()));
+    // No change at all.
+    vacuous(r.replay(|post, _| *post = r.pre.clone()));
+    // A second site at a node that the first one consumes, so that no factor refers to it.
+    vacuous(r.replay(|_, sites| {
+        sites.push(FpRewriteSite {
+            old_expr: ExprId(sites[0].old_expr.0 - 1),
+            ..sites[0]
+        });
+    }));
+    // The new node is there, but the factor still has the old one.
+    let unused = r.replay(|post, _| post.factors.clone_from(&r.pre.factors));
+    assert!(
+        matches!(unused, Err(CertError::InvalidFpStabilize(_))),
+        "{unused:?}"
+    );
+}
+
+#[test]
+fn rejects_an_altered_arena() {
+    let r = rewritten(&expression("log(exp(a) + exp(b)) + log(1 + x)"));
+    let select = r
+        .sites
+        .iter()
+        .find(|s| s.rule == FpRewriteRule::LogAddExpSelect)
+        .expect("site")
+        .new_expr;
+    let map = |e: ExprId| match &r.post.exprs.get(e).expect("node").kind {
+        ExprKind::Map { op, args } => (*op, args.clone()),
+        other => panic!("{other:?}"),
+    };
+    let with = |at: ExprId, op: MapOp, args: Vec<ExprId>| {
+        let result = r.replay(|post, _| replace_node(post, at, &ExprKind::Map { op, args }));
+        assert!(
+            matches!(result, Err(CertError::InvalidFpStabilize(_))),
+            "{at:?} {op:?}: {result:?}"
+        );
+    };
+    let (_, branches) = map(select);
+    let (_, compared) = map(branches[0]);
+    let (_, above) = map(branches[1]);
+    let (_, shifted) = map(above[1]);
+    let (_, difference) = map(shifted[0]);
+    // Swapped branches, a weaker comparison, the wrong base, softplus as log1p, a flipped sign.
+    with(
+        select,
+        MapOp::Select,
+        vec![branches[0], branches[2], branches[1]],
+    );
+    with(branches[0], MapOp::Lt, compared.clone());
+    with(branches[1], MapOp::Add, vec![compared[1], above[1]]);
+    with(above[1], MapOp::Log1p, shifted.clone());
+    with(shifted[0], MapOp::Sub, vec![difference[1], difference[0]]);
+    // The copied parent of the two sites.
+    let FactorKind::Potential { expr: root, .. } = r.post.factors[0].kind else {
+        panic!("not a potential");
+    };
+    let (op, args) = map(root);
+    assert_eq!(op, MapOp::Add);
+    with(root, MapOp::Sub, args.clone());
+    with(root, MapOp::Add, vec![args[1], args[0]]);
+    with(root, MapOp::Add, vec![args[0], args[0]]);
+
+    // An existing node.
+    let result = r.replay(|post, _| {
+        replace_node(
+            post,
+            ExprId(0),
+            &ExprKind::Atom {
+                atom: Atom::Const(Literal::Real(7.0)),
+                dims: Vec::new(),
+            },
+        );
+    });
+    assert!(matches!(result, Err(CertError::InvalidPostFactors(_))));
+}
+
+#[test]
+fn rejects_an_altered_density() {
+    let r = rewritten(&compile(REGRESSION));
+    r.replay(|_, _| {}).expect("untampered");
+    let observed = r
+        .post
+        .factors
+        .iter()
+        .zip(&r.pre.factors)
+        .position(|(new, old)| new != old)
+        .expect("rewritten factor");
+
+    let factors = |result: Result<(), CertError>| {
+        assert!(
+            matches!(result, Err(CertError::InvalidPostFactors(_))),
+            "{result:?}"
+        );
+    };
+    factors(r.replay(|post, _| drop(post.factors.pop())));
+    factors(r.replay(|post, _| post.factors.push(post.factors[0].clone())));
+    factors(r.replay(|post, _| post.factors.swap(0, 1)));
+    factors(r.replay(|post, _| post.factors[observed].modifier = None));
+    factors(r.replay(|post, _| post.factors[observed].plates.clear()));
+    factors(r.replay(|post, _| post.factors[0].id.0 += 100));
+    factors(r.replay(|post, _| {
+        if let FactorKind::Dist { role, .. } = &mut post.factors[observed].kind {
+            *role = FactorRole::Latent;
+        }
+    }));
+
+    let invalid = |result: Result<(), CertError>| {
+        assert!(
+            matches!(result, Err(CertError::InvalidFpStabilize(_))),
+            "{result:?}"
+        );
+    };
+    // An untouched factor whose argument changes, and arguments in the wrong order.
+    invalid(r.replay(|post, _| {
+        if let FactorKind::Dist { args, .. } = &mut post.factors[0].kind {
+            args[0] = args[1];
+        }
+    }));
+    invalid(r.replay(|post, _| {
+        if let FactorKind::Dist { args, .. } = &mut post.factors[observed].kind {
+            args.swap(0, 1);
+        }
+    }));
+    invalid(r.replay(|post, _| {
+        post.deterministic_vars
+            .clone_from(&r.pre.deterministic_vars);
+    }));
+    invalid(r.replay(|post, _| post.deterministic_vars[0].init = None));
+    invalid(r.replay(|post, _| post.deterministic_vars[0].name.push('_')));
+    invalid(r.replay(|post, _| post.deterministic_vars.clear()));
+    invalid(r.replay(|post, _| drop(post.data_vars.pop())));
+    invalid(r.replay(|post, _| drop(post.dims.pop())));
+    assert_eq!(
+        r.replay(|post, _| drop(post.state_vars.pop())),
+        Err(CertError::SurvivingStateMismatch)
+    );
+}
+
+#[test]
+fn rejects_a_certificate_for_something_else() {
+    let model = expression("log(1 + x)");
+    let pre = model.to_constrained_density();
+    let out = stabilize(&model);
+    let post = &out.rewrite.post;
+
+    // Not sealed again: the digest no longer covers the payload.
+    let mut cert = out.certificate.clone();
+    let CertWitness::FpStabilize(witness) = &mut cert.witness else {
+        panic!("wrong witness");
+    };
+    witness.sites[0].rule = FpRewriteRule::ExpSubOne;
+    assert_eq!(
+        verify_certificate(&pre, post, &cert),
+        Err(CertError::DigestMismatch)
+    );
+
+    let cert = RewriteCertificate::seal(
+        RULE_FP_STABILIZE,
+        THEOREM_NON_CENTER,
+        pre.model_hash,
+        pre.content_hash(),
+        post.content_hash(),
+        out.certificate.witness,
+    );
+    assert!(matches!(
+        verify_certificate(&pre, post, &cert),
+        Err(CertError::UnknownTheorem { .. })
+    ));
+}
