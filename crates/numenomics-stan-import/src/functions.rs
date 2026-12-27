@@ -99,7 +99,7 @@ pub(crate) fn call(name: &str, args: Vec<Expr>) -> Res<Expr> {
         }
         "dot_product" => {
             let [a, b] = take(name, args)?;
-            Expr::dot(a, b)
+            Expr::dot_node(a, b)
         }
         "dot_self" => {
             let [x] = take(name, args)?;

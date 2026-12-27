@@ -446,8 +446,8 @@ impl Expr {
         Ok(Self::new(node, ty))
     }
 
-    /// `dot_product(a, b)`.
-    pub(crate) fn dot(lhs: Self, rhs: Self) -> Res<Self> {
+    /// The expression `dot_product(a, b)`.
+    pub(crate) fn dot_node(lhs: Self, rhs: Self) -> Res<Self> {
         if lhs.ty.rank() != 1 || rhs.ty.rank() != 1 {
             return refuse("dot_product", "both arguments must be vectors");
         }
