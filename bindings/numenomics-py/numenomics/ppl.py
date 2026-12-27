@@ -9,6 +9,8 @@ byte-identical to `.num` and R.
 from __future__ import annotations
 
 import json
+import math
+import re
 import shutil
 import subprocess
 import tempfile
@@ -28,10 +30,75 @@ def _fmt_num(val: Any) -> str:
     if isinstance(val, int):
         return str(val)
     if isinstance(val, float):
+        if not math.isfinite(val):
+            raise ValueError(f"`.num` has no literal for the non-finite value {val!r}")
         if val.is_integer() and abs(val) < 1e15:
             return f"{int(val)}"
         return repr(val)
     raise TypeError(f"unsupported literal in numenomics expression: {val!r}")
+
+
+# Binding powers of the `.num` parser (`infix_binding_power` in `numenomics-syntax`).
+# All binary operators associate to the left except `^`.
+_PREC_CMP = 5
+_PREC_ADD = 7
+_PREC_MUL = 9
+_PREC_MATMUL = 11
+_PREC_NEG = 13
+_PREC_POW = 15
+_PREC_ATOM = 100
+
+_BINARY_PREC: dict[str, int] = {
+    "==": _PREC_CMP,
+    "+": _PREC_ADD,
+    "-": _PREC_ADD,
+    "*": _PREC_MUL,
+    "/": _PREC_MUL,
+    "@": _PREC_MATMUL,
+    "^": _PREC_POW,
+}
+
+_NUMBER_RE = re.compile(r"\d+(\.\d*)?([eE][+-]?\d+)?")
+
+
+def _text_prec(text: str) -> int:
+    """Precedence of raw source text: an atom, or 0 (always parenthesized) if in doubt."""
+    if _NUMBER_RE.fullmatch(text):
+        return _PREC_ATOM
+    depth = 0
+    for ch in text:
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        elif depth == 0 and not (ch.isalnum() or ch in "_."):
+            return 0
+    return _PREC_ATOM
+
+
+def literal(val: Any) -> Expr:
+    """`val` as an expression: a Python number, a dimension, or an expression itself."""
+    if isinstance(val, Expr):
+        return val
+    text = _fmt_num(val)
+    return Expr(text, _PREC_NEG if text.startswith("-") else _PREC_ATOM)
+
+
+def _operand(val: Any, min_prec: int) -> str:
+    """Render `val`, parenthesized when it binds more loosely than `min_prec`."""
+    expr = literal(val)
+    return expr.text if expr.prec >= min_prec else f"({expr.text})"
+
+
+def _binary(op: str, lhs: Any, rhs: Any) -> Expr:
+    """Render `lhs op rhs` so that the `.num` parser recovers exactly this tree."""
+    prec = _BINARY_PREC[op]
+    if op == "^":
+        # Right-associative, and a unary minus needs no parentheses in the exponent.
+        left, right = _operand(lhs, prec + 1), _operand(rhs, _PREC_NEG)
+    else:
+        left, right = _operand(lhs, prec), _operand(rhs, prec + 1)
+    return Expr(f"{left} {op} {right}", prec)
 
 
 @dataclass(frozen=True)
@@ -122,9 +189,19 @@ def CholCorr(dim: DimRef | str) -> TypeSpec:
 
 @dataclass(frozen=True)
 class Expr:
-    """Pure symbolic expression node lowering directly to `.num`."""
+    """Pure symbolic expression node lowering directly to `.num`.
+
+    `prec` is the binding power of the outermost operator in `text`. Operators use
+    it to add the parentheses the expression tree needs. Without it, `text` is
+    treated as an atom only if it visibly is one.
+    """
 
     text: str
+    prec: int = field(default=-1, compare=False, repr=False)
+
+    def __post_init__(self) -> None:
+        if self.prec < 0:
+            object.__setattr__(self, "prec", _text_prec(self.text))
 
     def render(self) -> str:
         return self.text
@@ -132,43 +209,46 @@ class Expr:
     def __getitem__(self, item: Any) -> Expr:
         items = item if isinstance(item, tuple) else (item,)
         idxs = ", ".join(_fmt_num(x) for x in items)
-        return Expr(f"{self.text}[{idxs}]")
+        return Expr(f"{_operand(self, _PREC_ATOM)}[{idxs}]", _PREC_ATOM)
 
     def __neg__(self) -> Expr:
-        return Expr(f"-{self.text}")
+        return Expr(f"-{_operand(self, _PREC_NEG + 1)}", _PREC_NEG)
 
     def __add__(self, other: Any) -> Expr:
-        return Expr(f"{self.text} + {_fmt_num(other)}")
+        return _binary("+", self, other)
 
     def __radd__(self, other: Any) -> Expr:
-        return Expr(f"{_fmt_num(other)} + {self.text}")
+        return _binary("+", other, self)
 
     def __sub__(self, other: Any) -> Expr:
-        return Expr(f"{self.text} - {_fmt_num(other)}")
+        return _binary("-", self, other)
 
     def __rsub__(self, other: Any) -> Expr:
-        return Expr(f"{_fmt_num(other)} - {self.text}")
+        return _binary("-", other, self)
 
     def __mul__(self, other: Any) -> Expr:
-        return Expr(f"{self.text} * {_fmt_num(other)}")
+        return _binary("*", self, other)
 
     def __rmul__(self, other: Any) -> Expr:
-        return Expr(f"{_fmt_num(other)} * {self.text}")
+        return _binary("*", other, self)
 
     def __truediv__(self, other: Any) -> Expr:
-        return Expr(f"{self.text} / {_fmt_num(other)}")
+        return _binary("/", self, other)
 
     def __rtruediv__(self, other: Any) -> Expr:
-        return Expr(f"{_fmt_num(other)} / {self.text}")
+        return _binary("/", other, self)
 
     def __pow__(self, other: Any) -> Expr:
-        return Expr(f"{self.text} ^ {_fmt_num(other)}")
+        return _binary("^", self, other)
+
+    def __rpow__(self, other: Any) -> Expr:
+        return _binary("^", other, self)
 
     def __matmul__(self, other: Any) -> Expr:
-        return Expr(f"{self.text} @ {_fmt_num(other)}")
+        return _binary("@", self, other)
 
     def eq(self, other: Any) -> Expr:
-        return Expr(f"{self.text} == {_fmt_num(other)}")
+        return _binary("==", self, other)
 
 
 @dataclass(frozen=True)
@@ -183,11 +263,19 @@ class Dist:
         """Returns a copy of this distribution truncated to `[lo, hi]` (`None` renders as `_`)."""
         lo_str = "_" if lo is None else _fmt_num(lo)
         hi_str = "_" if hi is None else _fmt_num(hi)
-        return Dist(self.name, self.args, modifier=f"trunc({lo_str}, {hi_str})")
+        return self._with_modifier(f"trunc({lo_str}, {hi_str})")
 
     def weight(self, w: Any) -> Dist:
         """Returns a copy of this distribution weighted by `w` (`| weight(w)`)."""
-        return Dist(self.name, self.args, modifier=f"weight({_fmt_num(w)})")
+        return self._with_modifier(f"weight({_fmt_num(w)})")
+
+    def _with_modifier(self, modifier: str) -> Dist:
+        if self.modifier is not None:
+            raise ValueError(
+                f"`.num` allows one modifier per distribution: cannot add `{modifier}` "
+                f"to `{self.render()}`"
+            )
+        return Dist(self.name, self.args, modifier=modifier)
 
     def render(self) -> str:
         rendered = ", ".join(_fmt_num(a) for a in self.args)
@@ -316,7 +404,7 @@ class _PlateBlock:
 class ModelBuilder:
     """Context-manager builder capturing a declarative Numenomics model."""
 
-    def __init__(self, name: str = "model", module: str | None = None) -> None:
+    def __init__(self, name: str = "m", module: str | None = None) -> None:
         self.name = name
         self.module = module
         self._dims: list[DimRef] = []
@@ -845,6 +933,7 @@ def _cli_sample(
     with tempfile.TemporaryDirectory() as tmp:
         src_path = Path(tmp) / "model.num"
         data_path = Path(tmp) / "data.json"
+        fit_path = Path(tmp) / "fit.numfit"
         src_path.write_text(source, encoding="utf-8")
         data_path.write_text(json.dumps(data), encoding="utf-8")
         args = [
@@ -860,37 +949,13 @@ def _cli_sample(
             str(draws),
             "--seed",
             str(seed),
-            "--json",
+            "--save-fit",
+            str(fit_path),
         ]
         if model_name:
             args.extend(["--model", model_name])
-        doc = json.loads(_run_cli(args))
-        raw_dims = data.get("dims", {}) if isinstance(data.get("dims"), dict) else {}
-        dim_sizes = {
-            str(k): int(v)
-            for k, v in (raw_dims or data).items()
-            if isinstance(v, int) and not isinstance(v, bool)
-        }
-        return NumFit(
-            {
-                "schema_version": "numfit/v1",
-                "model_name": str(doc["model"]),
-                "model_hash": str(doc["model_hash"]),
-                "num_source": source,
-                "dim_sizes": dim_sizes,
-                "orig_dim": int(doc["full_dim"]),
-                "reduced_dim": int(doc["reduced_dim"]),
-                "explain_text": "",
-                "certificates_verified": 0,
-                "param_names": [],
-                "draws": [],
-                "summaries": doc.get("summaries", []),
-                "divergences": int(doc.get("divergences", 0)),
-                "chains": chains,
-                "warmup": warmup,
-                "draws_per_chain": draws,
-            }
-        )
+        _run_cli(args)
+        return NumFit.load(fit_path)
 
 
 def _cli_sbc(
@@ -1006,7 +1071,7 @@ def _cli_audit(
         return json.loads(_run_cli(args, allow_nonzero_json=True))
 
 
-def model(name: str = "model", module: str | None = None) -> ModelBuilder:
+def model(name: str = "m", module: str | None = None) -> ModelBuilder:
     """Starts a `with model(...) as m:` declarative Numenomics model block."""
     return ModelBuilder(name=name, module=module)
 

@@ -42,7 +42,7 @@ funnel = numenomics.run_nuts_golden("neals_funnel", dim=10, n_chains=4, n_draws=
 
 ### R
 
-Install the R package from source (`R CMD INSTALL bindings/numenomics-r`, requires Cargo / `rustc >= 1.89`). Results convert directly to `posterior::draws_array`:
+Install the R package from source (`R CMD INSTALL bindings/numenomics-r`, requires Cargo / `rustc >= 1.101`). Results convert directly to `posterior::draws_array`:
 
 ```r
 # Latest Cascade sampler on a BridgeStan-compiled model (returns constrained draws + lp__)

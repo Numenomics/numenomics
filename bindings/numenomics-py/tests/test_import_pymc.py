@@ -98,7 +98,7 @@ model schools_poisson[School, Obs](school: index[School][Obs], y: int[Obs]) {
         )
 
         phi = PyMcRV("phi", "Exponential", 1)
-        nb_obs = PyMcRV("y_obs", "NegativeBinomial", alpha[school], phi, dims="Obs", observed=y)
+        nb_obs = PyMcRV("y_obs", "NegBinomial2Log", alpha[school], phi, dims="Obs", observed=y)
         nb_model = PyMcModel(
             name="schools_nb",
             coords={"School": range(5), "Obs": range(10)},
