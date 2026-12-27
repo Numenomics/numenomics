@@ -9,8 +9,13 @@
 #' @param x A `numenomics_cascade_fit`, `numenomics_fit`, or `posterior::draws_array`.
 #' @param exclude Optional character vector of parameter names (base or indexed)
 #'   to exclude from the resulting `stanfit`.
-#' @param ... Additional arguments passed to methods (e.g., `iter`, `warmup`, `thin`,
-#'   `empty`, `model_name`, `seed`).
+#' @param iter,warmup,thin Iteration counts and thinning interval to record in the `stanfit`.
+#'   `NULL` takes them from the draws and diagnostics.
+#' @param empty Logical; build a `stanfit` without draws (default `FALSE`).
+#' @param model_name Model name to record in the `stanfit`.
+#' @param seed Numeric seed to record in the `stanfit`.
+#' @param diagnostics Named list of Cascade diagnostics for the draws.
+#' @param ... Additional arguments passed to methods.
 #' @return An `rstan::stanfit` S4 object with Cascade diagnostics attached as
 #'   `attr(out, "numenomics_diagnostics")`.
 #' @export

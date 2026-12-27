@@ -832,7 +832,7 @@ fn ppl_differential_audit(plan: &CompiledPlan, bound: &BoundData) -> Result<f64,
     let interp = RefInterpreter::new(&plan.model);
 
     let vars = &plan.post_constrained.state_vars;
-    let mut probes = vec![Vec::with_capacity(vars.len()); 3];
+    let mut probes = [const { Vec::new() }; 3];
     for (v_idx, var) in vars.iter().enumerate() {
         for (p_idx, probe) in probes.iter_mut().enumerate() {
             #[allow(clippy::cast_precision_loss)]
@@ -1265,7 +1265,7 @@ fn ppl_import_stan(
     module_name: Option<&str>,
     model_name: Option<&str>,
 ) -> PyResult<String> {
-    let imported = stan_import_to_num(stan_source, model_name.unwrap_or("model"), module_name)
+    let imported = stan_import_to_num(stan_source, model_name.unwrap_or("stan_model"), module_name)
         .map_err(|e| PyValueError::new_err(e.to_string()))?;
     let doc = json!({
         "model_name": imported.model.name,

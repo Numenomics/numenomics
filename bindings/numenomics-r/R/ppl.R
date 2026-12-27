@@ -12,11 +12,11 @@
 #' returns a `numenomics_model` object supporting `export_num()`.
 #'
 #' @param expr Braced model body `{ ... }`.
-#' @param name Model name in canonical `.num` output.
+#' @param name Model name in canonical `.num` output (`model` is a reserved word in `.num`).
 #' @param module Optional dotted module name (e.g. `"demo.schools"`).
 #' @return An object of class `"numenomics_model"`.
 #' @export
-model <- function(expr, name = "model", module = NULL) {
+model <- function(expr, name = "m", module = NULL) {
   body_call <- substitute(expr)
   stmts <- if (is.call(body_call) && identical(body_call[[1L]], as.name("{"))) {
     as.list(body_call)[-1L]
@@ -333,7 +333,11 @@ export_num <- function(m) {
     return(paste0("-", .num_fmt_expr(args[[1L]])))
   }
   if (op == "!" && length(args) == 1L) {
-    return(paste0("!", .num_fmt_expr(args[[1L]])))
+    # `!` binds more tightly than any binary operator in `.num`, but more loosely than `==` in R.
+    inner <- .num_fmt_expr(args[[1L]])
+    is_binary <- is.call(args[[1L]]) && length(args[[1L]]) == 3L &&
+      !grepl("^[[:alpha:](\\[]", as.character(args[[1L]][[1L]])[[1L]])
+    return(if (is_binary) paste0("!(", inner, ")") else paste0("!", inner))
   }
   if (op == "%*%") {
     return(paste0(.num_fmt_expr(args[[1L]]), " @ ", .num_fmt_expr(args[[2L]])))
@@ -444,7 +448,7 @@ export_num <- function(m) {
   cli <- .num_find_cli()
   err_file <- tempfile(fileext = ".err")
   on.exit(unlink(err_file), add = TRUE)
-  out <- suppressWarnings(system2(cli, args = args, stdout = TRUE, stderr = err_file))
+  out <- suppressWarnings(system2(cli, args = shQuote(args), stdout = TRUE, stderr = err_file))
   status <- attr(out, "status")
   if (is.null(status)) status <- 0L
   out_text <- paste(out, collapse = "\n")
@@ -463,8 +467,25 @@ export_num <- function(m) {
   out_text
 }
 
+# `as.character(1e5)` is "1e+05", which the CLI does not accept as an integer.
+.num_fmt_seed <- function(seed) {
+  format(as.numeric(seed)[[1L]], scientific = FALSE, digits = 20L, trim = TRUE)
+}
+
 .num_to_json <- function(x) {
   jsonlite::toJSON(x, auto_unbox = TRUE, digits = NA, null = "null")
+}
+
+# Data, `dims` and bounds are JSON objects for both backends, also when they are empty.
+# `.num_to_json(list())` alone gives `[]`, which is right for an empty array such as `y = list()`.
+.num_data_to_json <- function(data) {
+  empty_object <- structure(list(), names = character())
+  if (length(data) == 0L) {
+    data <- empty_object
+  } else if (is.list(data) && is.list(data$dims) && length(data$dims) == 0L) {
+    data$dims <- empty_object
+  }
+  as.character(.num_to_json(data))
 }
 
 .num_from_json <- function(text) {
@@ -534,7 +555,7 @@ format_num <- function(x) {
 explain_num <- function(x, data = NULL, model = NULL, optimize = 6L) {
   src <- .num_as_source(x)
   mname <- .num_infer_model_name(x, model)
-  data_json <- if (is.null(data)) "{}" else as.character(.num_to_json(data))
+  data_json <- .num_data_to_json(data)
   fn <- .num_native_fn("numenomics_ppl_explain")
   if (!is.null(fn)) {
     return(.num_from_json(fn(src, data_json, mname, as.integer(optimize))))
@@ -574,7 +595,7 @@ sample_num <- function(
     seed = 42) {
   src <- .num_as_source(x)
   mname <- .num_infer_model_name(x, model)
-  data_json <- as.character(.num_to_json(data))
+  data_json <- .num_data_to_json(data)
   fn <- .num_native_fn("numenomics_ppl_sample")
   if (!is.null(fn)) {
     raw_json <- fn(
@@ -590,7 +611,8 @@ sample_num <- function(
   }
   tf <- tempfile(fileext = ".num")
   df <- tempfile(fileext = ".json")
-  on.exit(unlink(c(tf, df)), add = TRUE)
+  ff <- tempfile(fileext = ".numfit")
+  on.exit(unlink(c(tf, df, ff)), add = TRUE)
   writeLines(src, tf, useBytes = TRUE)
   writeLines(data_json, df, useBytes = TRUE)
   args <- c(
@@ -599,32 +621,12 @@ sample_num <- function(
     "--chains", as.character(as.integer(chains)),
     "--warmup", as.character(as.integer(warmup)),
     "--draws", as.character(as.integer(draws)),
-    "--seed", as.character(as.numeric(seed)),
-    "--json"
+    "--seed", .num_fmt_seed(seed),
+    "--save-fit", ff
   )
   if (!is.null(mname)) args <- c(args, "--model", mname)
-  doc <- .num_from_json(.num_run_cli(args))
-  dims_raw <- if (is.list(data$dims)) data$dims else data
-  dim_sizes <- Filter(function(v) is.numeric(v) && length(v) == 1L, dims_raw)
-  artifact <- list(
-    schema_version = "numfit/v1",
-    model_name = doc$model,
-    model_hash = doc$model_hash,
-    num_source = src,
-    dim_sizes = dim_sizes,
-    orig_dim = as.integer(doc$full_dim),
-    reduced_dim = as.integer(doc$reduced_dim),
-    explain_text = "",
-    certificates_verified = 0L,
-    param_names = character(0L),
-    draws = list(),
-    summaries = doc$summaries,
-    divergences = as.integer(doc$divergences),
-    chains = as.integer(chains),
-    warmup = as.integer(warmup),
-    draws_per_chain = as.integer(draws)
-  )
-  .num_wrap_numfit(as.character(.num_to_json(artifact)))
+  .num_run_cli(args)
+  load_numfit(ff)
 }
 
 #' Run Simulation-Based Calibration (Talts / Säilynoja / Modrák + Primed-Prior & Posterior SBC)
@@ -654,8 +656,8 @@ sbc_num <- function(
   mode <- match.arg(mode)
   src <- .num_as_source(model)
   mname <- .num_infer_model_name(model, NULL)
-  data_json <- as.character(.num_to_json(data))
-  pb_json <- if (is.null(primed_bounds)) NULL else as.character(.num_to_json(primed_bounds))
+  data_json <- .num_data_to_json(data)
+  pb_json <- if (is.null(primed_bounds)) NULL else .num_data_to_json(primed_bounds)
   fn <- .num_native_fn("numenomics_ppl_sbc")
   if (!is.null(fn)) {
     return(.num_from_json(fn(
@@ -690,7 +692,7 @@ sbc_num <- function(
     "--chains", as.character(as.integer(chains)),
     "--warmup", as.character(as.integer(warmup)),
     "--draws", as.character(as.integer(draws)),
-    "--seed", as.character(as.numeric(seed)),
+    "--seed", .num_fmt_seed(seed),
     "--json"
   )
   if (!is.null(mname)) args <- c(args, "--model", mname)
@@ -761,7 +763,7 @@ loo_num <- function(fit, data) {
   if (!inherits(fit, "numfit")) {
     stop("loo_num() expects a `numfit` object", call. = FALSE)
   }
-  data_json <- as.character(.num_to_json(data))
+  data_json <- .num_data_to_json(data)
   fn <- .num_native_fn("numenomics_ppl_loo")
   if (!is.null(fn)) {
     return(.num_from_json(fn(.num_fit_to_json(fit), data_json)))
@@ -818,7 +820,7 @@ priorsense_num <- function(fit, data, alpha = 1.05) {
   if (!inherits(fit, "numfit")) {
     stop("priorsense_num() expects a `numfit` object", call. = FALSE)
   }
-  data_json <- as.character(.num_to_json(data))
+  data_json <- .num_data_to_json(data)
   alpha_num <- as.numeric(alpha)[[1L]]
   fn <- .num_native_fn("numenomics_ppl_priorsense")
   if (!is.null(fn)) {
@@ -843,7 +845,7 @@ priorsense_num <- function(fit, data, alpha = 1.05) {
 audit_num <- function(x, data, model = NULL) {
   src <- .num_as_source(x)
   mname <- .num_infer_model_name(x, model)
-  data_json <- as.character(.num_to_json(data))
+  data_json <- .num_data_to_json(data)
   fn <- .num_native_fn("numenomics_ppl_audit")
   if (!is.null(fn)) {
     return(.num_from_json(fn(src, data_json, mname)))
@@ -868,14 +870,7 @@ save_numfit <- function(fit, path) {
   if (!inherits(fit, "numfit")) {
     stop("save_numfit() expects a `numfit` object", call. = FALSE)
   }
-  payload <- if (!is.null(fit$raw_json) && nzchar(fit$raw_json)) {
-    fit$raw_json
-  } else {
-    stripped <- unclass(fit)
-    stripped$raw_json <- NULL
-    as.character(.num_to_json(stripped))
-  }
-  writeLines(payload, path, useBytes = TRUE)
+  writeLines(.num_fit_to_json(fit), path, useBytes = TRUE)
   invisible(path)
 }
 
@@ -918,7 +913,7 @@ predict_numfit <- function(
   if (!is.null(fn)) {
     return(.num_from_json(fn(
       .num_fit_to_json(fit),
-      as.character(.num_to_json(nd)),
+      .num_data_to_json(nd),
       as.numeric(seed),
       kind
     )))
@@ -927,7 +922,7 @@ predict_numfit <- function(
   df <- tempfile(fileext = ".json")
   on.exit(unlink(c(ff, df)), add = TRUE)
   save_numfit(fit, ff)
-  writeLines(as.character(.num_to_json(nd)), df, useBytes = TRUE)
+  writeLines(.num_data_to_json(nd), df, useBytes = TRUE)
   allow_flag <- if (identical(allow_new_levels, FALSE)) {
     "--no-allow-new-levels"
   } else {
@@ -938,7 +933,7 @@ predict_numfit <- function(
     "--newdata", df,
     "--kind", kind,
     allow_flag,
-    "--seed", as.character(as.numeric(seed)),
+    "--seed", .num_fmt_seed(seed),
     "--json"
   )
   .num_from_json(.num_run_cli(args))
@@ -1033,7 +1028,7 @@ posterior_predict <- function(fit, newdata, allow_new_levels = TRUE, seed = 42L)
 #'
 #' @param stan_source Length-1 character string containing Stan code.
 #' @param module_name Optional dotted `.num` module name.
-#' @param model_name Optional `.num` model name.
+#' @param model_name Optional `.num` model name (default `"stan_model"`).
 #' @return Parsed JSON list containing `num_source`, `model_hash`, `warnings`, and `evidence`.
 #' @export
 import_stan <- function(stan_source, module_name = NULL, model_name = NULL) {
@@ -1049,22 +1044,40 @@ import_stan <- function(stan_source, module_name = NULL, model_name = NULL) {
 
 #' Convert a `brms` model or `brms::make_stancode()` string to canonical `.num`
 #'
-#' @param x Either a `brmsfit` object (converted via `brms::stancode(x)`) or a
-#'   character string produced by `brms::make_stancode(...)`.
+#' The Stan program is read from the `model` element of a fitted model, so this does not need the
+#' `brms` package. The program must be within the Stan subset that [import_stan()] accepts.
+#'
+#' @param x Either a `brmsfit` object, or a character string (or lines) with Stan code, for example
+#'   from `brms::make_stancode(...)`. A formula is not enough, because the Stan program also depends
+#'   on the data and the family.
 #' @param module_name Optional dotted `.num` module name.
-#' @param model_name Optional `.num` model name.
+#' @param model_name Optional `.num` model name (default `"stan_model"`).
 #' @return Parsed JSON list from [import_stan()].
 #' @export
 brms_to_num <- function(x, module_name = NULL, model_name = NULL) {
-  stan_code <- if (inherits(x, "brmsfit")) {
+  import_stan(.brms_stan_code(x), module_name = module_name, model_name = model_name)
+}
+
+.brms_stan_code <- function(x) {
+  if (inherits(x, c("formula", "brmsformula", "mvbrmsformula"))) {
+    stop(
+      "brms_to_num() cannot convert a formula without its data; use ",
+      "brms_to_num(brms::make_stancode(formula, data = data, family = family))",
+      call. = FALSE
+    )
+  }
+  code <- if (inherits(x, "brmsfit")) unclass(x)$model else x
+  if (inherits(x, "brmsfit") && !(is.character(code) && any(nzchar(code)))) {
     if (!requireNamespace("brms", quietly = TRUE)) {
-      stop("converting a `brmsfit` requires the `brms` package", call. = FALSE)
+      stop(
+        "this `brmsfit` has no Stan code in `$model`; install `brms` to generate the code again",
+        call. = FALSE
+      )
     }
-    paste(as.character(brms::stancode(x)), collapse = "\n")
-  } else if (is.character(x)) {
-    paste(x, collapse = "\n")
-  } else {
+    code <- brms::stancode(x)
+  }
+  if (!is.character(code) || !any(nzchar(code))) {
     stop("brms_to_num() expects a `brmsfit` object or a Stan code character string", call. = FALSE)
   }
-  import_stan(stan_code, module_name = module_name, model_name = model_name)
+  paste(as.character(code), collapse = "\n")
 }

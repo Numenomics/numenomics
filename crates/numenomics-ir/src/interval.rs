@@ -562,31 +562,45 @@ impl Real for Interval {
                 (at_hi, m_hi) = (i, x.hi);
             }
         }
+        // Directed outward rounding at every intermediate step so many small terms
+        // cannot round away in round-to-nearest accumulation and break enclosure.
         let lo = if m_lo.is_finite() {
-            let s: f64 = xs[..at_lo]
-                .iter()
-                .chain(&xs[at_lo + 1..])
-                .map(|x| (x.lo - m_lo).exp())
-                .sum();
-            m_lo + s.ln_1p()
+            let mut s_lo = 0.0_f64;
+            for x in xs[..at_lo].iter().chain(&xs[at_lo + 1..]) {
+                if x.lo == f64::NEG_INFINITY {
+                    continue;
+                }
+                let d_lo = down(x.lo - m_lo, 1);
+                let t_lo = down(d_lo.exp(), TRANSCENDENTAL_ULPS).max(0.0);
+                if t_lo > 0.0 {
+                    s_lo = down(s_lo + t_lo, 1).max(0.0);
+                }
+            }
+            let log_term = down(s_lo.ln_1p(), TRANSCENDENTAL_ULPS);
+            down(m_lo + log_term, 1) - SPECIAL_ABS_SLACK
         } else {
             m_lo
         };
         let hi = if m_hi.is_finite() {
-            let s: f64 = xs[..at_hi]
-                .iter()
-                .chain(&xs[at_hi + 1..])
-                .map(|x| (x.hi - m_hi).exp())
-                .sum();
-            m_hi + s.ln_1p()
+            let mut s_hi = 0.0_f64;
+            for x in xs[..at_hi].iter().chain(&xs[at_hi + 1..]) {
+                if x.hi == f64::NEG_INFINITY {
+                    continue;
+                }
+                let d_hi = up(x.hi - m_hi, 1);
+                // Even if `d_hi.exp()` underflows to `0.0`, `up(0.0, k)` returns a
+                // positive subnormal that strictly upper-bounds the true positive exp.
+                let t_hi = up(d_hi.exp(), TRANSCENDENTAL_ULPS);
+                if t_hi > 0.0 {
+                    s_hi = up(s_hi + t_hi, 1);
+                }
+            }
+            let log_term = up(s_hi.ln_1p(), TRANSCENDENTAL_ULPS);
+            up(m_hi + log_term, 1) + SPECIAL_ABS_SLACK
         } else {
             m_hi
         };
-        let k = TRANSCENDENTAL_ULPS * 2 + u32::try_from(xs.len()).unwrap_or(u32::MAX).min(4096);
-        Self::sanitize(
-            down(lo, k) - SPECIAL_ABS_SLACK,
-            up(hi, k) + SPECIAL_ABS_SLACK,
-        )
+        Self::sanitize(lo, hi)
     }
     fn wiener_log_g(u: &Self, w: &Self) -> IrResult<Self> {
         Ok(wiener::log_g_series::<Self>(u, w, false)?[0])

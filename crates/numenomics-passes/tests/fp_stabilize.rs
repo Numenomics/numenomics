@@ -776,3 +776,762 @@ fn rejects_a_certificate_for_something_else() {
         Err(CertError::UnknownTheorem { .. })
     ));
 }
+
+// ---------------------------------------------------------------------------
+// Astra Wave 2B review regressions (Findings 2–6)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn refuses_misaligned_tensor_log_add_exp_and_repeated_axis_log_mix() {
+    // Finding 2a: a[I, J] and b[J, I] have opposite axis orders, so `Select` branches
+    // would have mismatched flat layouts. Must NOT fire `LogAddExpSelect`.
+    let misaligned = compile(
+        r"
+model misaligned[I, J](a: real[I, J], b: real[J, I]) {
+    x ~ normal(0, 1)
+    potential(x) += sum(log(exp(a) + exp(b)))
+}
+",
+    );
+    assert!(
+        stabilize_fp_expressions(&misaligned.to_constrained_density())
+            .expect("ok")
+            .is_none(),
+        "LogAddExpSelect must refuse misaligned tensor axes [I, J] vs [J, I]"
+    );
+
+    // Same axis order [I, J] vs [I, J] IS safe and fires cleanly.
+    let aligned = compile(
+        r"
+model aligned[I, J](a: real[I, J], b: real[I, J]) {
+    x ~ normal(0, 1)
+    potential(x) += sum(log(exp(a) + exp(b)))
+}
+",
+    );
+    assert!(
+        stabilize_fp_expressions(&aligned.to_constrained_density())
+            .expect("certified")
+            .is_some(),
+        "LogAddExpSelect should still fire on identically aligned tensors [I, J]"
+    );
+
+    // Finding 2b: repeated axes [N, N] with scalar p mishandles axis mapping in RefInterpreter.
+    let repeated = compile(
+        r"
+model repeated[N](a: real[N, N], b: real[N, N]) {
+    p: interval(0, 1) ~ beta(2, 2)
+    potential(p) += sum(log(p * exp(a) + (1 - p) * exp(b)))
+}
+",
+    );
+    assert!(
+        stabilize_fp_expressions(&repeated.to_constrained_density())
+            .expect("ok")
+            .is_none(),
+        "LogMix must refuse repeated tensor axes [N, N]"
+    );
+}
+
+#[test]
+fn log_mix_refuses_unchecked_data_interval_variable() {
+    // Finding 3: `data_vars` support is not enforced at runtime, so `p = 2` is finite on LHS
+    // and OutsideSupport on RHS. Must NOT fire on data-declared `interval(0, 1)`.
+    let data_p = compile(
+        r"
+model data_mix(p: interval(0, 1)) {
+    a ~ normal(0, 1)
+    b ~ normal(0, 1)
+    potential(a, b) += log(p * exp(a) + (1 - p) * exp(b))
+}
+",
+    );
+    assert!(
+        stabilize_fp_expressions(&data_p.to_constrained_density())
+            .expect("ok")
+            .is_none(),
+        "LogMix must not trust unchecked data variable interval support"
+    );
+}
+
+#[test]
+fn rejects_signed_zero_literal_tampering() {
+    // Finding 4: flipping +0.0 to -0.0 in an unrelated pre-existing literal must be rejected.
+    let model = expression("select(x == 0.0, 1.0, 2.0) + log(1 + x)");
+    let r = rewritten(&model);
+    let zero_idx = r
+        .pre
+        .exprs
+        .nodes()
+        .iter()
+        .position(|n| {
+            matches!(
+                n.kind,
+                ExprKind::Atom {
+                    atom: Atom::Const(Literal::Real(v)),
+                    ..
+                } if v.to_bits() == 0.0_f64.to_bits()
+            )
+        })
+        .expect("must find +0.0 literal");
+    let zero_id = ExprId(u32::try_from(zero_idx).expect("id"));
+    let result = r.replay(|post, _| {
+        replace_node(
+            post,
+            zero_id,
+            &ExprKind::Atom {
+                atom: Atom::Const(Literal::Real(-0.0)),
+                dims: Vec::new(),
+            },
+        );
+    });
+    assert!(
+        matches!(result, Err(CertError::InvalidPostFactors(_))),
+        "flipping +0.0 to -0.0 must be rejected, got {result:?}"
+    );
+}
+
+#[test]
+fn refuses_integer_operands_that_could_overflow_sub_or_neg() {
+    // Finding 5: `LogAddExpSelect` inserts `Sub` and `LogSigmoid` inserts `Neg`, which overflow
+    // on integer `i64::MIN` / `a = 1`. Must refuse integer operands.
+    let int_lse = compile(
+        r"
+model int_lse(ia: int, ib: int) {
+    x ~ normal(0, 1)
+    potential(x) += log(exp(ia) + exp(ib))
+}
+",
+    );
+    assert!(
+        stabilize_fp_expressions(&int_lse.to_constrained_density())
+            .expect("ok")
+            .is_none(),
+        "LogAddExpSelect must refuse integer operands"
+    );
+
+    let int_sig = compile(
+        r"
+model int_sig(ix: int) {
+    x ~ normal(0, 1)
+    potential(x) += log(sigmoid(ix))
+}
+",
+    );
+    assert!(
+        stabilize_fp_expressions(&int_sig.to_constrained_density())
+            .expect("ok")
+            .is_none(),
+        "LogSigmoid must refuse integer operands"
+    );
+}
+
+#[test]
+fn rejects_cyclic_or_forward_referencing_post_arena_suffix() {
+    // Finding 6: unreachable cyclic/forward-referencing suffix node must be rejected.
+    let r = rewritten(&expression("log(1 + x)"));
+    let result = r.replay(|post, _| {
+        let bad_id = ExprId(u32::try_from(post.exprs.len()).expect("id"));
+        // Self-referencing unreachable suffix node (`bad_id` references `bad_id`).
+        post.exprs.push(
+            ExprKind::Map {
+                op: MapOp::Neg,
+                args: vec![bad_id],
+            },
+            SourceSpan::default(),
+        );
+    });
+    assert!(
+        matches!(result, Err(CertError::InvalidPostFactors(_))),
+        "self-referencing suffix node must be rejected, got {result:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Astra Wave 2B re-check regressions (P1 Findings 1–4)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn refuses_broadcast_transposed_and_unary_repeated_axis_layouts() {
+    // Re-check Finding 1a: `v[J] + a[I, J]` broadcasts to `[I, J]` (mirroring `Tensor::zip_map`),
+    // which does NOT match `b[J, I]`. Must NOT fire `LogAddExpSelect`.
+    let broadcast_transposed = compile(
+        r"
+model broadcast_transposed[I, J](v: real[J], a: real[I, J], b: real[J, I]) {
+    x ~ normal(0, 1)
+    potential(x) += sum(log(exp(v + a) + exp(b)))
+}
+",
+    );
+    assert!(
+        stabilize_fp_expressions(&broadcast_transposed.to_constrained_density())
+            .expect("ok")
+            .is_none(),
+        "LogAddExpSelect must infer [I, J] for v[J] + a[I, J] and refuse mismatch with b[J, I]"
+    );
+
+    // Re-check Finding 1b: unary `-a` must preserve repeated axes `[N, N]` (never deduplicate
+    // to `[N]`), so `LogMix` refuses `p * exp(-a) + (1 - p) * exp(-b)`.
+    let unary_repeated = compile(
+        r"
+model unary_repeated[N](a: real[N, N], b: real[N, N]) {
+    p: interval(0, 1) ~ beta(2, 2)
+    potential(p) += sum(log(p * exp(-a) + (1 - p) * exp(-b)))
+}
+",
+    );
+    assert!(
+        stabilize_fp_expressions(&unary_repeated.to_constrained_density())
+            .expect("ok")
+            .is_none(),
+        "LogMix must preserve [N, N] through unary Neg and refuse repeated axes"
+    );
+
+    // Re-check Finding 1c: scalar-condition `select(c, a[I, J], b[J, I])` has dynamic layout.
+    let select_dynamic = compile(
+        r"
+model select_dynamic[I, J](c: bool, a: real[I, J], b: real[J, I]) {
+    x ~ normal(0, 1)
+    potential(x) += sum(log(exp(select(c, a, b)) + exp(a)))
+}
+",
+    );
+    assert!(
+        stabilize_fp_expressions(&select_dynamic.to_constrained_density())
+            .expect("ok")
+            .is_none(),
+        "LogAddExpSelect must refuse dynamic-layout Select operand"
+    );
+}
+
+#[test]
+fn refuses_misaligned_gather_and_partial_reduce_layouts() {
+    // Re-check Finding 1d: `Gather` removes the `axis`-th occurrence of `dim`, NOT absolute
+    // axis `0`. On `a[I, J]`, gathering `dim = J, axis = 0` with scalar `idx_j: index[J]` yields
+    // `[I]`, NOT `[J]`. Comparing against `b[J]` must NOT fire `LogAddExpSelect`.
+    let mut gather_model = compile(
+        r"
+model gather_occ[I, J](a: real[I, J], b: real[J], idx_j: index[J]) {
+    x ~ normal(0, 1)
+    potential(x) += sum(log(exp(b) + exp(b)))
+}
+",
+    );
+    let src_var = gather_model.var_by_name("a").expect("a").id;
+    let rhs_var = gather_model.var_by_name("b").expect("b").id;
+    let idx_var = gather_model.var_by_name("idx_j").expect("idx_j").id;
+    let dim_j = gather_model
+        .dims
+        .iter()
+        .find(|d| d.name == "J")
+        .expect("J")
+        .id;
+    let src_ref = gather_model.exprs.push(
+        ExprKind::Atom {
+            atom: Atom::Ref(src_var),
+            dims: Vec::new(),
+        },
+        SourceSpan::default(),
+    );
+    let idx_ref = gather_model.exprs.push(
+        ExprKind::Atom {
+            atom: Atom::Ref(idx_var),
+            dims: Vec::new(),
+        },
+        SourceSpan::default(),
+    );
+    let gathered = gather_model.exprs.push(
+        ExprKind::Gather {
+            source: src_ref,
+            dim: dim_j,
+            axis: 0,
+            index: idx_ref,
+        },
+        SourceSpan::default(),
+    );
+    let rhs_ref = gather_model.exprs.push(
+        ExprKind::Atom {
+            atom: Atom::Ref(rhs_var),
+            dims: Vec::new(),
+        },
+        SourceSpan::default(),
+    );
+    let exp_lhs = gather_model.exprs.push(
+        ExprKind::Map {
+            op: MapOp::Exp,
+            args: vec![gathered],
+        },
+        SourceSpan::default(),
+    );
+    let exp_rhs = gather_model.exprs.push(
+        ExprKind::Map {
+            op: MapOp::Exp,
+            args: vec![rhs_ref],
+        },
+        SourceSpan::default(),
+    );
+    let sum_exp = gather_model.exprs.push(
+        ExprKind::Map {
+            op: MapOp::Add,
+            args: vec![exp_lhs, exp_rhs],
+        },
+        SourceSpan::default(),
+    );
+    let log_sum = gather_model.exprs.push(
+        ExprKind::Map {
+            op: MapOp::Log,
+            args: vec![sum_exp],
+        },
+        SourceSpan::default(),
+    );
+    let pot_idx = gather_model
+        .factors
+        .iter()
+        .position(|f| matches!(f.kind, FactorKind::Potential { .. }))
+        .expect("potential");
+    gather_model.factors[pot_idx].kind = FactorKind::Potential {
+        expr: log_sum,
+        scope: Vec::new(),
+    };
+    assert!(
+        stabilize_fp_expressions(&gather_model.to_constrained_density())
+            .expect("ok")
+            .is_none(),
+        "Gather(a[I, J], dim=J, axis=0, idx_j) has dims [I] != b[J] and must NOT fire"
+    );
+}
+
+#[test]
+fn refuses_partial_reduce_repeated_axis_layout() {
+    // Re-check Finding 1e: `Reduce` removes ONE occurrence per entry in `dims`, NOT all.
+    // Reducing `[N]` once from `a[N, N]` yields `[N]` (NOT scalar `[]`), so pairing with `b[M]`
+    // must NOT fire `LogAddExpSelect`.
+    let mut reduce_model = compile(
+        r"
+model reduce_occ[N, M](a: real[N, N], b: real[M]) {
+    x ~ normal(0, 1)
+    potential(x) += sum(log(exp(b) + exp(b)))
+}
+",
+    );
+    let matrix_var = reduce_model.var_by_name("a").expect("a").id;
+    let vector_var = reduce_model.var_by_name("b").expect("b").id;
+    let dim_n = reduce_model
+        .dims
+        .iter()
+        .find(|d| d.name == "N")
+        .expect("N")
+        .id;
+    let matrix_ref = reduce_model.exprs.push(
+        ExprKind::Atom {
+            atom: Atom::Ref(matrix_var),
+            dims: Vec::new(),
+        },
+        SourceSpan::default(),
+    );
+    let reduced = reduce_model.exprs.push(
+        ExprKind::Reduce {
+            op: numenomics_model::ReduceOp::Sum,
+            arg: matrix_ref,
+            dims: vec![dim_n],
+        },
+        SourceSpan::default(),
+    );
+    let vector_ref = reduce_model.exprs.push(
+        ExprKind::Atom {
+            atom: Atom::Ref(vector_var),
+            dims: Vec::new(),
+        },
+        SourceSpan::default(),
+    );
+    let exp_reduced = reduce_model.exprs.push(
+        ExprKind::Map {
+            op: MapOp::Exp,
+            args: vec![reduced],
+        },
+        SourceSpan::default(),
+    );
+    let exp_vector = reduce_model.exprs.push(
+        ExprKind::Map {
+            op: MapOp::Exp,
+            args: vec![vector_ref],
+        },
+        SourceSpan::default(),
+    );
+    let combined = reduce_model.exprs.push(
+        ExprKind::Map {
+            op: MapOp::Add,
+            args: vec![exp_reduced, exp_vector],
+        },
+        SourceSpan::default(),
+    );
+    let log_combined = reduce_model.exprs.push(
+        ExprKind::Map {
+            op: MapOp::Log,
+            args: vec![combined],
+        },
+        SourceSpan::default(),
+    );
+    let pot_idx = reduce_model
+        .factors
+        .iter()
+        .position(|f| matches!(f.kind, FactorKind::Potential { .. }))
+        .expect("potential");
+    reduce_model.factors[pot_idx].kind = FactorKind::Potential {
+        expr: log_combined,
+        scope: Vec::new(),
+    };
+    assert!(
+        stabilize_fp_expressions(&reduce_model.to_constrained_density())
+            .expect("ok")
+            .is_none(),
+        "Reduce(a[N, N], [N]) has dims [N] (not scalar []) != b[M] and must NOT fire"
+    );
+}
+
+#[test]
+fn refuses_deterministic_aliases_of_integer_or_mixed_select_operands() {
+    // Re-check Finding 2a: deterministic `z: real = ix` still holds `Scalar::Int` at runtime.
+    let det_int_lse = compile(
+        r"
+model det_int_lse(ix: int) {
+    x ~ normal(0, 1)
+    z: real = ix
+    w: real = 1
+    potential(x) += log(exp(z) + exp(w))
+}
+",
+    );
+    assert!(
+        stabilize_fp_expressions(&det_int_lse.to_constrained_density())
+            .expect("ok")
+            .is_none(),
+        "LogAddExpSelect must recursively inspect deterministic aliases of integer vars"
+    );
+
+    // Re-check Finding 2b: deterministic integer alias into `LogSigmoid`.
+    let det_int_sig = compile(
+        r"
+model det_int_sig(ix: int) {
+    x ~ normal(0, 1)
+    z: real = ix
+    potential(x) += log(sigmoid(z))
+}
+",
+    );
+    assert!(
+        stabilize_fp_expressions(&det_int_sig.to_constrained_density())
+            .expect("ok")
+            .is_none(),
+        "LogSigmoid must recursively inspect deterministic aliases of integer vars"
+    );
+
+    // Re-check Finding 2c: mixed-type `Select` deterministic alias.
+    let det_mixed_select = compile(
+        r"
+model det_mixed_select(c: bool, ix: int) {
+    x ~ normal(0, 1)
+    z: real = select(c, 1.0, ix)
+    w: real = 1.0
+    potential(x) += log(exp(z) + exp(w))
+}
+",
+    );
+    assert!(
+        stabilize_fp_expressions(&det_mixed_select.to_constrained_density())
+            .expect("ok")
+            .is_none(),
+        "LogAddExpSelect must refuse mixed-type Select deterministic alias"
+    );
+}
+
+#[test]
+fn rejects_signed_zero_tampering_in_copied_ancestors_and_fill_atoms() {
+    // Re-check Finding 3a: appending fresh `-0.0` and copied `x == -0.0` / `select` ancestors
+    // in `select(x == 0.0, 1.0, 2.0) + log(1 + x)` must be rejected by bit-exact child zipping.
+    let model = expression("select(x == 0.0, 1.0, 2.0) + log(1 + x)");
+    let r = rewritten(&model);
+    let result = r.replay(|post, _| {
+        let FactorKind::Potential { expr: old_root, .. } = r.pre.factors[0].kind else {
+            panic!("potential");
+        };
+        let FactorKind::Potential { expr: new_root, .. } = post.factors[0].kind else {
+            panic!("potential");
+        };
+        let ExprKind::Map {
+            op: MapOp::Add,
+            args: root_args,
+        } = post.exprs.get(new_root).expect("root").kind.clone()
+        else {
+            panic!("expected Add root");
+        };
+        let (old_select, new_log1p) = (root_args[0], root_args[1]);
+        let ExprKind::Map {
+            op: MapOp::Select,
+            args: sel_args,
+        } = r.pre.exprs.get(old_select).expect("select").kind.clone()
+        else {
+            panic!("expected Select");
+        };
+        let ExprKind::Map {
+            op: MapOp::Eq,
+            args: eq_args,
+        } = r.pre.exprs.get(sel_args[0]).expect("eq").kind.clone()
+        else {
+            panic!("expected Eq");
+        };
+        assert_ne!(old_root, new_root);
+        let neg_zero = post.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Const(Literal::Real(-0.0)),
+                dims: Vec::new(),
+            },
+            SourceSpan::default(),
+        );
+        let new_eq = push_map(post, MapOp::Eq, vec![eq_args[0], neg_zero]);
+        let new_select = push_map(post, MapOp::Select, vec![new_eq, sel_args[1], sel_args[2]]);
+        let forged_root = push_map(post, MapOp::Add, vec![new_select, new_log1p]);
+        set_potential(post, 0, forged_root);
+    });
+    assert!(
+        matches!(result, Err(CertError::InvalidFpStabilize(_))),
+        "copied ancestor swapping +0.0 for -0.0 must be rejected, got {result:?}"
+    );
+
+    // Re-check Finding 3b: flipping `Atom::Fill` +0.0 to -0.0 in pre-existing arena must fail.
+    let mut fill_model = expression("log(1 + x)");
+    let fill_id = fill_model.exprs.push(
+        ExprKind::Atom {
+            atom: Atom::Fill {
+                value: Literal::Real(0.0),
+            },
+            dims: vec![DimId(0)],
+        },
+        SourceSpan::default(),
+    );
+    let r_fill = rewritten(&fill_model);
+    let fill_result = r_fill.replay(|post, _| {
+        replace_node(
+            post,
+            fill_id,
+            &ExprKind::Atom {
+                atom: Atom::Fill {
+                    value: Literal::Real(-0.0),
+                },
+                dims: vec![DimId(0)],
+            },
+        );
+    });
+    assert!(
+        matches!(fill_result, Err(CertError::InvalidPostFactors(_))),
+        "flipping Atom::Fill +0.0 to -0.0 must be rejected, got {fill_result:?}"
+    );
+}
+
+#[test]
+fn refuses_rewrites_inside_bitwise_equality_operands() {
+    // Re-check Finding 4a: `log(1 + -0.0) == 0.0` is true while `log1p(-0.0) == 0.0` is false
+    // under bitwise `Eq`. Must NOT rewrite operands of `Eq`/`Ne`.
+    for expr in [
+        "select(log(1 + x) == 0.0, 1.0, 2.0)",
+        "select(exp(x) - 1 == 0.0, 1.0, 2.0)",
+        "select(log(1 + x) != 0.0, 1.0, 2.0)",
+    ] {
+        let model = expression(expr);
+        assert!(
+            stabilize_fp_expressions(&model.to_constrained_density())
+                .expect("ok")
+                .is_none(),
+            "must refuse rewrite inside bitwise Eq/Ne: {expr}"
+        );
+    }
+
+    // Re-check Finding 4b: deterministic alias feeding `Eq` must also be protected, and
+    // certificate replay must reject a forged rewrite of it.
+    let det_eq = potential(
+        r"
+    z = log(1 + x)
+    potential(x) += select(z == 0.0, 1.0, 2.0)
+",
+    );
+    let pre = det_eq.to_constrained_density();
+    assert!(
+        stabilize_fp_expressions(&pre).expect("ok").is_none(),
+        "must refuse rewrite of deterministic alias feeding bitwise Eq"
+    );
+    let old_init = pre.deterministic_vars[0].init.expect("z init");
+    let [x_arg] = FpRewriteRule::LogOneAdd
+        .match_lhs(&pre, old_init)
+        .expect("matches log(1 + x)")
+        .try_into()
+        .expect("1 operand");
+    let mut forged = pre.clone();
+    let new_init = push_map(&mut forged, MapOp::Log1p, vec![x_arg]);
+    forged.deterministic_vars[0].init = Some(new_init);
+    let sites = vec![FpRewriteSite {
+        old_expr: old_init,
+        new_expr: new_init,
+        rule: FpRewriteRule::LogOneAdd,
+    }];
+    let forged_result = verify_certificate(&pre, &forged, &seal(&pre, &forged, sites));
+    assert!(
+        matches!(forged_result, Err(CertError::InvalidFpStabilize(_))),
+        "trusted checker must reject forged rewrite of Eq-tainted expression, got {forged_result:?}"
+    );
+
+    // Re-check sanity: an unrelated sibling outside `Eq` STILL rewrites cleanly.
+    let sibling = expression("select(x == 0.0, 1.0, 2.0) + log(1 + x)");
+    let out = stabilize(&sibling);
+    assert_eq!(out.sites_rewritten, 1);
+}
+
+#[test]
+fn refuses_rewrites_tainted_by_unreferenced_arena_eq() {
+    // Re-check 2 Finding 1: an ODE RHS stored in `exprs` (not reachable from `factors` /
+    // `Call.args`) containing `z == 0.0` must still taint `z = log(1 + x)`.
+    let mut ode_like = potential(
+        r"
+    z = log(1 + x)
+    potential(x) += z
+",
+    );
+    let z_var = ode_like.var_by_name("z").expect("z").id;
+    let z_ref = ode_like.exprs.push(
+        ExprKind::Atom {
+            atom: Atom::Ref(z_var),
+            dims: Vec::new(),
+        },
+        SourceSpan::default(),
+    );
+    let zero_lit = ode_like.exprs.push(
+        ExprKind::Atom {
+            atom: Atom::Const(Literal::Real(0.0)),
+            dims: Vec::new(),
+        },
+        SourceSpan::default(),
+    );
+    let _ode_eq = ode_like.exprs.push(
+        ExprKind::Map {
+            op: MapOp::Eq,
+            args: vec![z_ref, zero_lit],
+        },
+        SourceSpan::default(),
+    );
+    assert!(
+        stabilize_fp_expressions(&ode_like.to_constrained_density())
+            .expect("ok")
+            .is_none(),
+        "Eq node anywhere in exprs (e.g. user ODE RHS) must taint referenced deterministic var"
+    );
+}
+
+#[test]
+fn refuses_scan_carry_shadowing_of_declared_var() {
+    // Re-check 2 Finding 2: a `Scan` whose `carry_var` shadows unit-support parameter `p`
+    // invalidates `p`'s `(0, 1)` proof (carry can be `2.0`), so `LogMix` must refuse it.
+    let mut scan_shadow = compile(
+        r"
+model scan_shadow[T]() {
+    p: unit ~ beta(1, 1)
+    potential(p) += p
+}
+",
+    );
+    let p_var = scan_shadow.var_by_name("p").expect("p").id;
+    let dim_t = scan_shadow
+        .dims
+        .iter()
+        .find(|d| d.name == "T")
+        .expect("T")
+        .id;
+    let mut push = |kind: ExprKind| scan_shadow.exprs.push(kind, SourceSpan::default());
+    let real = |v: f64| ExprKind::Atom {
+        atom: Atom::Const(Literal::Real(v)),
+        dims: Vec::new(),
+    };
+    let map = |op: MapOp, args: Vec<ExprId>| ExprKind::Map { op, args };
+
+    let init_two = push(real(2.0));
+    let zero_a = push(real(0.0));
+    let one_lit = push(real(1.0));
+    let p_ref = push(ExprKind::Atom {
+        atom: Atom::Ref(p_var),
+        dims: Vec::new(),
+    });
+    let one_minus_p = push(map(MapOp::Sub, vec![one_lit, p_ref]));
+    let exp_zero = push(map(MapOp::Exp, vec![zero_a]));
+    let term1 = push(map(MapOp::Mul, vec![p_ref, exp_zero]));
+    let term2 = push(map(MapOp::Mul, vec![one_minus_p, exp_zero]));
+    let sum_terms = push(map(MapOp::Add, vec![term1, term2]));
+    let body_log = push(map(MapOp::Log, vec![sum_terms]));
+    let scan_node = push(ExprKind::Scan {
+        seq_dim: dim_t,
+        init: init_two,
+        carry_var: p_var,
+        body: body_log,
+        output: numenomics_model::ScanOutput::Final,
+    });
+    let pot_idx = scan_shadow
+        .factors
+        .iter()
+        .position(|f| matches!(f.kind, FactorKind::Potential { .. }))
+        .expect("potential");
+    scan_shadow.factors[pot_idx].kind = FactorKind::Potential {
+        expr: scan_node,
+        scope: Vec::new(),
+    };
+    assert!(
+        stabilize_fp_expressions(&scan_shadow.to_constrained_density())
+            .expect("ok")
+            .is_none(),
+        "LogMix must refuse probability proof on VarId shadowed by Scan.carry_var"
+    );
+}
+
+#[test]
+fn refuses_rewrites_when_call_and_bitwise_equality_coexist() {
+    // Re-check 3 Finding: implicit dependencies cross opaque `Call` (user ODE) boundaries
+    // in both directions (input -> RHS Eq, and captured RHS var -> output Eq).
+    // When both `Call` and `Eq`/`Ne` exist in `exprs`, stabilization must not fire.
+    let mut model = potential(
+        r"
+    y0 = log(1 + x)
+    potential(x) += y0
+",
+    );
+    let y0_var = model.var_by_name("y0").expect("y0").id;
+    let y0_ref = model.exprs.push(
+        ExprKind::Atom {
+            atom: Atom::Ref(y0_var),
+            dims: Vec::new(),
+        },
+        SourceSpan::default(),
+    );
+    let zero = model.exprs.push(
+        ExprKind::Atom {
+            atom: Atom::Const(Literal::Real(0.0)),
+            dims: Vec::new(),
+        },
+        SourceSpan::default(),
+    );
+    // Opaque Call (e.g. ODE solve) + an Eq elsewhere in the arena (either in ODE RHS or on Call output).
+    let call_node = model.exprs.push(
+        ExprKind::Call {
+            kernel: numenomics_model::KernelId("user_ode".to_owned()),
+            args: vec![y0_ref],
+        },
+        SourceSpan::default(),
+    );
+    let _eq_node = model.exprs.push(
+        ExprKind::Map {
+            op: MapOp::Eq,
+            args: vec![call_node, zero],
+        },
+        SourceSpan::default(),
+    );
+    let pre = model.to_constrained_density();
+    assert!(
+        stabilize_fp_expressions(&pre).expect("ok").is_none(),
+        "must refuse stabilization when opaque Call and bitwise Eq coexist in arena"
+    );
+}
