@@ -13,7 +13,8 @@ pub mod receipt;
 pub mod tono;
 
 pub use cert::{
-    CertWitness, FpRewriteSite, FpStabilizeWitness, HmmMarginalWitness,
+    CertWitness, FpRewriteSite, FpStabilizeWitness, HmmMarginalWitness, KERNEL_LOGQUAD_COND_LINEAR,
+    KERNEL_LOGQUAD_COND_PREC, KERNEL_LOGQUAD_MV_COND_LINEAR, KERNEL_LOGQUAD_MV_COND_PREC,
     KERNEL_LOGQUAD_NC_COND_LINEAR, KERNEL_LOGQUAD_NC_COND_PREC, KERNEL_LOGQUAD_NC_MV_COND_LINEAR,
     KERNEL_LOGQUAD_NC_MV_COND_PREC, LogQuadBlockDiagMvWitness, LogQuadBlockDiagWitness,
     LogQuadNonCenteredBlockDiagMvWitness, LogQuadNonCenteredBlockDiagWitness, NonCenterWitness,

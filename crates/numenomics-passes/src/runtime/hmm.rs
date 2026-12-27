@@ -447,3 +447,157 @@ pub(super) fn ffbs_sample(
 
     Ok(path)
 }
+
+/// Exact single-sweep `O(T * S^2)` marginalized leave-one-out deletion log-likelihoods
+/// `log p(y_t | y_{-t}, theta)` for a 1D Gaussian-emission HMM.
+///
+/// Implements the identity proved in `NumenomicsPPL.hmm_deletion_loo_identity` and
+/// `NumenomicsPPL.hmm_deletion_state_marginal`:
+/// ```text
+/// log p(z_t = s | y_{-t}, theta) = alpha_pred[t, s] + beta[t, s] - lse_{s'}(alpha_pred[t, s'] + beta[t, s'])
+/// log p(y_t | y_{-t}, theta)     = lse_s(log p(z_t = s | y_{-t}, theta) + log p(y_t | z_t = s, theta))
+/// ```
+/// Normalizing `alpha_pred[t, s] + beta[t, s]` before adding the local emission log-density
+/// avoids catastrophic cancellation for long sequences.
+///
+/// # Errors
+/// Returns an error string if dimensions mismatch, parameters are non-finite or outside
+/// support, or any resulting deletion log-likelihood is non-finite.
+#[allow(clippy::too_many_lines)]
+pub fn hmm_pointwise_deletion_log_lik(
+    pi: &[f64],
+    trans: &[f64],
+    mu: &[f64],
+    sigma: &[f64],
+    sigma_per_state: bool,
+    y: &[f64],
+) -> Result<Vec<f64>, String> {
+    let states = pi.len();
+    if states == 0 {
+        return Err("HMM deletion LOO requires at least one state".to_owned());
+    }
+    if trans.len() != states * states {
+        return Err(format!(
+            "HMM transition matrix length {} != states^2 ({})",
+            trans.len(),
+            states * states
+        ));
+    }
+    if mu.len() != states {
+        return Err(format!(
+            "HMM emission mean length {} != states ({states})",
+            mu.len()
+        ));
+    }
+    let expected_sigma = if sigma_per_state { states } else { 1 };
+    if sigma.len() != expected_sigma {
+        return Err(format!(
+            "HMM emission sigma length {} != expected ({expected_sigma})",
+            sigma.len()
+        ));
+    }
+    let time_len = y.len();
+    if time_len == 0 {
+        return Ok(Vec::new());
+    }
+
+    let mut log_pi = Vec::with_capacity(states);
+    for &prob in pi {
+        if prob <= 0.0 || !prob.is_finite() {
+            return Err("HMM initial state probability outside support during deletion LOO".into());
+        }
+        log_pi.push(prob.ln());
+    }
+    let mut log_trans = Vec::with_capacity(states * states);
+    for &prob in trans {
+        if prob <= 0.0 || !prob.is_finite() {
+            return Err("HMM transition probability outside support during deletion LOO".into());
+        }
+        log_trans.push(prob.ln());
+    }
+    for &m in mu {
+        if !m.is_finite() {
+            return Err("HMM emission mean is non-finite during deletion LOO".into());
+        }
+    }
+    for &sd in sigma {
+        if sd <= 0.0 || !sd.is_finite() || !(1.0 / sd).is_finite() {
+            return Err("HMM emission sigma outside support during deletion LOO".into());
+        }
+    }
+
+    let mut log_emit = vec![0.0_f64; time_len * states];
+    for t in 0..time_len {
+        let yt = y[t];
+        if !yt.is_finite() {
+            return Err(format!(
+                "HMM observation y[{t}] is non-finite during deletion LOO"
+            ));
+        }
+        for s in 0..states {
+            let sd = if sigma_per_state { sigma[s] } else { sigma[0] };
+            let z = (yt - mu[s]) / sd;
+            log_emit[t * states + s] = -HALF_LN_2PI - sd.ln() - 0.5 * z * z;
+        }
+    }
+
+    let mut alpha_pred = vec![f64::NEG_INFINITY; time_len * states];
+    let mut alpha = vec![f64::NEG_INFINITY; time_len * states];
+    for s in 0..states {
+        alpha_pred[s] = log_pi[s];
+        alpha[s] = log_pi[s] + log_emit[s];
+    }
+    let mut scratch = vec![0.0_f64; states];
+    for t in 1..time_len {
+        let prev_off = (t - 1) * states;
+        let curr_off = t * states;
+        for next_s in 0..states {
+            for prev_s in 0..states {
+                scratch[prev_s] = alpha[prev_off + prev_s] + log_trans[prev_s * states + next_s];
+            }
+            let pred = log_sum_exp(&scratch);
+            alpha_pred[curr_off + next_s] = pred;
+            alpha[curr_off + next_s] = pred + log_emit[curr_off + next_s];
+        }
+    }
+
+    let mut beta = vec![0.0_f64; time_len * states];
+    for t in (0..time_len.saturating_sub(1)).rev() {
+        let curr_off = t * states;
+        let next_off = (t + 1) * states;
+        for prev_s in 0..states {
+            for next_s in 0..states {
+                scratch[next_s] = log_trans[prev_s * states + next_s]
+                    + log_emit[next_off + next_s]
+                    + beta[next_off + next_s];
+            }
+            beta[curr_off + prev_s] = log_sum_exp(&scratch);
+        }
+    }
+
+    let mut del_ll = Vec::with_capacity(time_len);
+    for t in 0..time_len {
+        let off = t * states;
+        for s in 0..states {
+            scratch[s] = alpha_pred[off + s] + beta[off + s];
+        }
+        let log_p_y_minus_t = log_sum_exp(&scratch);
+        if !log_p_y_minus_t.is_finite() {
+            return Err(format!(
+                "non-finite HMM deletion marginal log p(y_-{t} | theta)"
+            ));
+        }
+        for s in 0..states {
+            scratch[s] = (scratch[s] - log_p_y_minus_t) + log_emit[off + s];
+        }
+        let ll_t = log_sum_exp(&scratch);
+        if !ll_t.is_finite() {
+            return Err(format!(
+                "non-finite HMM deletion log-likelihood log p(y_{t} | y_-{t}, theta)"
+            ));
+        }
+        del_ll.push(ll_t);
+    }
+
+    Ok(del_ll)
+}

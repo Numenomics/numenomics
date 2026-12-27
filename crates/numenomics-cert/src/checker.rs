@@ -2,15 +2,16 @@
 //! auditable, zero `unsafe`, zero floating-point heuristics).
 
 use crate::cert::{
-    CertWitness, FpStabilizeWitness, HmmMarginalWitness, KERNEL_LOGQUAD_NC_COND_LINEAR,
-    KERNEL_LOGQUAD_NC_COND_PREC, KERNEL_LOGQUAD_NC_MV_COND_LINEAR, KERNEL_LOGQUAD_NC_MV_COND_PREC,
-    LogQuadBlockDiagMvWitness, LogQuadBlockDiagWitness, LogQuadNonCenteredBlockDiagMvWitness,
-    LogQuadNonCenteredBlockDiagWitness, NonCenterWitness, ObsIndexSpec, RULE_FP_STABILIZE,
-    RULE_HMM_MARGINAL, RULE_LOGQUAD_BLOCK_DIAG, RULE_LOGQUAD_BLOCK_DIAG_MV,
-    RULE_LOGQUAD_NC_BLOCK_DIAG, RULE_LOGQUAD_NC_BLOCK_DIAG_MV, RULE_NON_CENTER, RewriteCertificate,
-    THEOREM_FP_STABILIZE, THEOREM_HMM_MARGINAL, THEOREM_LOGQUAD_BLOCK_DIAG,
-    THEOREM_LOGQUAD_BLOCK_DIAG_MV, THEOREM_LOGQUAD_NC_BLOCK_DIAG, THEOREM_LOGQUAD_NC_BLOCK_DIAG_MV,
-    THEOREM_NON_CENTER,
+    CertWitness, FpStabilizeWitness, HmmMarginalWitness, KERNEL_LOGQUAD_COND_LINEAR,
+    KERNEL_LOGQUAD_COND_PREC, KERNEL_LOGQUAD_MV_COND_LINEAR, KERNEL_LOGQUAD_MV_COND_PREC,
+    KERNEL_LOGQUAD_NC_COND_LINEAR, KERNEL_LOGQUAD_NC_COND_PREC, KERNEL_LOGQUAD_NC_MV_COND_LINEAR,
+    KERNEL_LOGQUAD_NC_MV_COND_PREC, LogQuadBlockDiagMvWitness, LogQuadBlockDiagWitness,
+    LogQuadNonCenteredBlockDiagMvWitness, LogQuadNonCenteredBlockDiagWitness, NonCenterWitness,
+    ObsIndexSpec, RULE_FP_STABILIZE, RULE_HMM_MARGINAL, RULE_LOGQUAD_BLOCK_DIAG,
+    RULE_LOGQUAD_BLOCK_DIAG_MV, RULE_LOGQUAD_NC_BLOCK_DIAG, RULE_LOGQUAD_NC_BLOCK_DIAG_MV,
+    RULE_NON_CENTER, RewriteCertificate, THEOREM_FP_STABILIZE, THEOREM_HMM_MARGINAL,
+    THEOREM_LOGQUAD_BLOCK_DIAG, THEOREM_LOGQUAD_BLOCK_DIAG_MV, THEOREM_LOGQUAD_NC_BLOCK_DIAG,
+    THEOREM_LOGQUAD_NC_BLOCK_DIAG_MV, THEOREM_NON_CENTER,
 };
 use crate::fp::{
     bitwise_eq_tainted_exprs, expr_kind_bits_eq, map_expr_children, map_factor_exprs, zip_children,
@@ -571,6 +572,67 @@ fn verify_logquad_block_diag(
         return Err(CertError::LeakedVariableReference(w.eliminated_var));
     }
 
+    // 8. Verify certified centered conditional reconstruction expressions in `post.exprs`.
+    verify_centered_1d_reconstruct_exprs(post, w)?;
+
+    Ok(())
+}
+
+/// Verifies that `w.reconstruct_precision` and `w.reconstruct_linear` encode the exact
+/// centered 1D conditional posterior `P_g = 1/tau^2 + sum_{i: idx[i]=g} obs_sd_i^{-2}`
+/// and `b_g = mu/tau^2 + sum_{i: idx[i]=g} y_i / obs_sd_i^2`.
+fn verify_centered_1d_reconstruct_exprs(
+    post: &Density<Constrained>,
+    w: &LogQuadBlockDiagWitness,
+) -> Result<(), CertError> {
+    let index_map_var = match w.obs_index {
+        ObsIndexSpec::DirectPlate => None,
+        ObsIndexSpec::IndexedMap { index_map_var, .. } => Some(index_map_var),
+    };
+
+    let expected_prec_len = 2 + usize::from(index_map_var.is_some());
+    let valid_prec = post.exprs.get(w.reconstruct_precision).is_some_and(|node| {
+        matches!(
+            &node.kind,
+            ExprKind::Call { kernel, args }
+                if kernel.0 == KERNEL_LOGQUAD_COND_PREC
+                    && args.len() == expected_prec_len
+                    && args[0] == w.prior_sd
+                    && args[1] == w.obs_sd
+                    && index_map_var.is_none_or(|idx| is_direct_var_ref(post, args[2], idx))
+        )
+    });
+    if !valid_prec {
+        return Err(CertError::InvalidPostFactors(format!(
+            "reconstruct_precision must call `{KERNEL_LOGQUAD_COND_PREC}` with certified [prior_sd, obs_sd, index_map?] args"
+        )));
+    }
+
+    let expected_lin_len = 4 + usize::from(index_map_var.is_some());
+    let valid_lin = post.exprs.get(w.reconstruct_linear).is_some_and(|node| {
+        matches!(
+            &node.kind,
+            ExprKind::Call { kernel, args }
+                if kernel.0 == KERNEL_LOGQUAD_COND_LINEAR
+                    && args.len() == expected_lin_len
+                    && is_direct_var_ref(post, args[0], w.obs_var)
+                    && args[1] == w.prior_mean
+                    && args[2] == w.prior_sd
+                    && args[3] == w.obs_sd
+                    && index_map_var.is_none_or(|idx| is_direct_var_ref(post, args[4], idx))
+        )
+    });
+    if !valid_lin {
+        return Err(CertError::InvalidPostFactors(format!(
+            "reconstruct_linear must call `{KERNEL_LOGQUAD_COND_LINEAR}` with certified [obs_var, prior_mean, prior_sd, obs_sd, index_map?] args"
+        )));
+    }
+
+    for &expr in &[w.reconstruct_precision, w.reconstruct_linear] {
+        if expr_refs_var(post, expr, w.eliminated_var) {
+            return Err(CertError::LeakedVariableReference(w.eliminated_var));
+        }
+    }
     Ok(())
 }
 
@@ -1826,7 +1888,9 @@ fn verify_logquad_block_diag_mv(
         }
     }
 
-    // 7. Post factors must equal surviving pre factors plus certified fresh Potential/Table marginal.
+    // 7. Post expressions preserve every pre-existing expression node, and post factors must
+    //    equal surviving pre factors plus certified fresh Potential/Table marginal.
+    ensure_exprs_preserved(pre, post)?;
     ensure_fresh_factor_id(pre, w.marginal_factor, "marginal_factor")?;
     let surviving_pre: Vec<_> = pre
         .factors
@@ -1858,6 +1922,82 @@ fn verify_logquad_block_diag_mv(
         ));
     }
 
+    // 8. Verify certified centered MV conditional reconstruction expressions in `post.exprs`.
+    verify_centered_mv_reconstruct_exprs(post, w)?;
+
+    Ok(())
+}
+
+/// Verifies that `w.reconstruct_precision` and `w.reconstruct_linear` encode the exact
+/// centered MV conditional posterior `P_g = Sigma_0^{-1} + (X_g^T X_g) / sigma^2` and
+/// `b_g = Sigma_0^{-1} mu + (X_g^T y_g) / sigma^2`.
+fn verify_centered_mv_reconstruct_exprs(
+    post: &Density<Constrained>,
+    w: &LogQuadBlockDiagMvWitness,
+) -> Result<(), CertError> {
+    let mut expected_prec_vars = vec![w.obs_sigma_var, w.design_var, w.group_map_var];
+    if let Some(tau_id) = w.prior_tau_var {
+        expected_prec_vars.push(tau_id);
+    }
+    if let Some(chol_id) = w.prior_chol_corr_var {
+        expected_prec_vars.push(chol_id);
+    }
+
+    let valid_prec = post.exprs.get(w.reconstruct_precision).is_some_and(|node| {
+        matches!(
+            &node.kind,
+            ExprKind::Call { kernel, args }
+                if kernel.0 == KERNEL_LOGQUAD_MV_COND_PREC
+                    && args.len() == expected_prec_vars.len()
+                    && args
+                        .iter()
+                        .zip(&expected_prec_vars)
+                        .all(|(&arg, &var_id)| is_direct_var_ref(post, arg, var_id))
+        )
+    });
+    if !valid_prec {
+        return Err(CertError::InvalidPostFactors(format!(
+            "reconstruct_precision must call `{KERNEL_LOGQUAD_MV_COND_PREC}` with certified [obs_sigma, design, group_map, prior_tau?, prior_chol_corr?] args"
+        )));
+    }
+
+    let mut expected_lin_vars = vec![
+        w.obs_y_var,
+        w.obs_sigma_var,
+        w.design_var,
+        w.group_map_var,
+        w.prior_mu_var,
+    ];
+    if let Some(tau_id) = w.prior_tau_var {
+        expected_lin_vars.push(tau_id);
+    }
+    if let Some(chol_id) = w.prior_chol_corr_var {
+        expected_lin_vars.push(chol_id);
+    }
+
+    let valid_lin = post.exprs.get(w.reconstruct_linear).is_some_and(|node| {
+        matches!(
+            &node.kind,
+            ExprKind::Call { kernel, args }
+                if kernel.0 == KERNEL_LOGQUAD_MV_COND_LINEAR
+                    && args.len() == expected_lin_vars.len()
+                    && args
+                        .iter()
+                        .zip(&expected_lin_vars)
+                        .all(|(&arg, &var_id)| is_direct_var_ref(post, arg, var_id))
+        )
+    });
+    if !valid_lin {
+        return Err(CertError::InvalidPostFactors(format!(
+            "reconstruct_linear must call `{KERNEL_LOGQUAD_MV_COND_LINEAR}` with certified [obs_y, obs_sigma, design, group_map, prior_mu, prior_tau?, prior_chol_corr?] args"
+        )));
+    }
+
+    for &expr in &[w.reconstruct_precision, w.reconstruct_linear] {
+        if expr_refs_var(post, expr, w.eliminated_var) {
+            return Err(CertError::LeakedVariableReference(w.eliminated_var));
+        }
+    }
     Ok(())
 }
 
@@ -3210,6 +3350,8 @@ mod tests {
                 obs_sd: ExprId(2),
                 marginal_factor_id: numenomics_model::FactorId(2),
                 precision_tono_cert: emit_block_diag_precision_cert(),
+                reconstruct_precision: ExprId(3),
+                reconstruct_linear: ExprId(4),
             }),
         )
     }

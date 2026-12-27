@@ -42,5 +42,5 @@ pub use plan::{
 };
 pub use runtime::{
     BoundData, PASS5_AUX_FACT_PREFIX, ReducedEvaluator, ReducedPosterior, ReducedScratch,
-    pass5_auxiliary_names, reconstruction_seed,
+    hmm_pointwise_deletion_log_lik, pass5_auxiliary_names, reconstruction_seed,
 };

@@ -3,8 +3,9 @@
 
 use crate::logquad::{expr_uses_var, is_positive_expr, support_bounds_use_var};
 use numenomics_cert::{
-    CertError, CertWitness, LogQuadBlockDiagMvWitness, RULE_LOGQUAD_BLOCK_DIAG_MV,
-    RewriteCertificate, THEOREM_LOGQUAD_BLOCK_DIAG_MV, verify_certificate,
+    CertError, CertWitness, KERNEL_LOGQUAD_MV_COND_LINEAR, KERNEL_LOGQUAD_MV_COND_PREC,
+    LogQuadBlockDiagMvWitness, RULE_LOGQUAD_BLOCK_DIAG_MV, RewriteCertificate,
+    THEOREM_LOGQUAD_BLOCK_DIAG_MV, verify_certificate,
 };
 use numenomics_model::{
     Atom, Constrained, Decision, DecisionStatus, Density, DimId, DistFamily, Dtype, Evidence,
@@ -187,6 +188,96 @@ pub fn eliminate_block_diag_mv(
             span,
         });
 
+        let obs_y_ref = post.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Ref(obs.obs_y_var),
+                dims: Vec::new(),
+            },
+            span,
+        );
+        let obs_sigma_ref = post.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Ref(obs.sigma_var),
+                dims: Vec::new(),
+            },
+            span,
+        );
+        let design_ref = post.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Ref(obs.design_var),
+                dims: Vec::new(),
+            },
+            span,
+        );
+        let group_map_ref = post.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Ref(obs.group_map_var),
+                dims: Vec::new(),
+            },
+            span,
+        );
+        let prior_mu_ref = post.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Ref(prior.mu_var),
+                dims: Vec::new(),
+            },
+            span,
+        );
+        let prior_tau_ref = prior.tau_var.map(|tau_id| {
+            post.exprs.push(
+                ExprKind::Atom {
+                    atom: Atom::Ref(tau_id),
+                    dims: Vec::new(),
+                },
+                span,
+            )
+        });
+        let prior_chol_ref = prior.chol_corr_var.map(|chol_id| {
+            post.exprs.push(
+                ExprKind::Atom {
+                    atom: Atom::Ref(chol_id),
+                    dims: Vec::new(),
+                },
+                span,
+            )
+        });
+
+        let mut prec_args = vec![obs_sigma_ref, design_ref, group_map_ref];
+        if let Some(tau_e) = prior_tau_ref {
+            prec_args.push(tau_e);
+        }
+        if let Some(chol_e) = prior_chol_ref {
+            prec_args.push(chol_e);
+        }
+        let reconstruct_precision = post.exprs.push(
+            ExprKind::Call {
+                kernel: KernelId::new(KERNEL_LOGQUAD_MV_COND_PREC),
+                args: prec_args,
+            },
+            span,
+        );
+
+        let mut lin_args = vec![
+            obs_y_ref,
+            obs_sigma_ref,
+            design_ref,
+            group_map_ref,
+            prior_mu_ref,
+        ];
+        if let Some(tau_e) = prior_tau_ref {
+            lin_args.push(tau_e);
+        }
+        if let Some(chol_e) = prior_chol_ref {
+            lin_args.push(chol_e);
+        }
+        let reconstruct_linear = post.exprs.push(
+            ExprKind::Call {
+                kernel: KernelId::new(KERNEL_LOGQUAD_MV_COND_LINEAR),
+                args: lin_args,
+            },
+            span,
+        );
+
         let witness = LogQuadBlockDiagMvWitness {
             eliminated_var: var.id,
             group_dim,
@@ -201,6 +292,8 @@ pub fn eliminate_block_diag_mv(
             design_var: obs.design_var,
             group_map_var: obs.group_map_var,
             obs_y_var: obs.obs_y_var,
+            reconstruct_precision,
+            reconstruct_linear,
         };
 
         let cert = RewriteCertificate::seal(
@@ -227,13 +320,13 @@ pub fn eliminate_block_diag_mv(
             dim: group_dim,
             block: Box::new(LinOp::Dense {
                 dim: feature_dim,
-                matrix: prior.scale_expr,
+                matrix: reconstruct_precision,
             }),
         };
         let reconstruct = Kernel::new(KernelKind::GaussianConditional {
             eliminated: vec![var.id],
             precision: cond_prec,
-            linear: prior.mu_expr,
+            linear: reconstruct_linear,
         });
 
         let short_hash = &cert.digest.to_hex()[..6];
@@ -288,10 +381,8 @@ pub fn eliminate_block_diag_mv(
 struct MvPriorMatch<'a> {
     factor: &'a Factor,
     mu_var: VarId,
-    mu_expr: ExprId,
     tau_var: Option<VarId>,
     chol_corr_var: Option<VarId>,
-    scale_expr: ExprId,
 }
 
 struct MvObsMatch<'a> {
@@ -343,10 +434,8 @@ fn find_mv_prior(
         return Some(MvPriorMatch {
             factor,
             mu_var,
-            mu_expr: args[0],
             tau_var,
             chol_corr_var,
-            scale_expr: args[1],
         });
     }
     None

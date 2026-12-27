@@ -9,6 +9,7 @@ mod non_center;
 mod priors;
 
 use bijectors::{VarBijector, resolve_var_bijector};
+pub use hmm::hmm_pointwise_deletion_log_lik;
 use hmm::{HmmBlock, bind_hmm_blocks, ffbs_sample, hmm_forward_val_grad};
 use logquad_mv::{
     BlockDiagMvStats, BlockDiagNcMvStats, bind_mv_block, bind_nc_mv_block, mv_block_val_grad,
@@ -1456,7 +1457,8 @@ impl Posterior for ReducedPosterior {
         // 2b. Exact FFBS discrete state reconstruction for every Pass 3 HMM block
         for (name, z_path) in self.reconstruct_discrete(q, seed)? {
             #[allow(clippy::cast_precision_loss)]
-            let z_f64: Vec<f64> = z_path.into_iter().map(|s| s as f64).collect();
+            let z_f64: Vec<f64> = z_path.iter().map(|&s| s as f64).collect();
+            draw.discrete.insert(name.clone(), z_path);
             draw.values.insert(name, z_f64);
         }
 

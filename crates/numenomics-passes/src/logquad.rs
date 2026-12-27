@@ -2,9 +2,10 @@
 //! and certificate-emitting elimination.
 
 use numenomics_cert::{
-    CertError, CertWitness, LogQuadBlockDiagWitness, ObsIndexSpec, RULE_LOGQUAD_BLOCK_DIAG,
-    RewriteCertificate, THEOREM_LOGQUAD_BLOCK_DIAG, classify_obs_scale,
-    emit_block_diag_precision_cert, verify_certificate,
+    CertError, CertWitness, KERNEL_LOGQUAD_COND_LINEAR, KERNEL_LOGQUAD_COND_PREC,
+    LogQuadBlockDiagWitness, ObsIndexSpec, RULE_LOGQUAD_BLOCK_DIAG, RewriteCertificate,
+    THEOREM_LOGQUAD_BLOCK_DIAG, classify_obs_scale, emit_block_diag_precision_cert,
+    verify_certificate,
 };
 use numenomics_model::{
     Atom, Constrained, Decision, DecisionStatus, Density, DimId, DistFamily, Dtype, Evidence,
@@ -150,6 +151,48 @@ pub fn eliminate_block_diag_logquad(
             span,
         });
 
+        let obs_var_expr = post.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Ref(obs_var),
+                dims: Vec::new(),
+            },
+            span,
+        );
+        let index_map_expr = match obs_index {
+            ObsIndexSpec::DirectPlate => None,
+            ObsIndexSpec::IndexedMap { index_map_var, .. } => Some(post.exprs.push(
+                ExprKind::Atom {
+                    atom: Atom::Ref(index_map_var),
+                    dims: Vec::new(),
+                },
+                span,
+            )),
+        };
+
+        let mut prec_args = vec![prior_sd, obs_sd];
+        if let Some(idx_e) = index_map_expr {
+            prec_args.push(idx_e);
+        }
+        let reconstruct_precision = post.exprs.push(
+            ExprKind::Call {
+                kernel: numenomics_model::KernelId::new(KERNEL_LOGQUAD_COND_PREC),
+                args: prec_args,
+            },
+            span,
+        );
+
+        let mut lin_args = vec![obs_var_expr, prior_mean, prior_sd, obs_sd];
+        if let Some(idx_e) = index_map_expr {
+            lin_args.push(idx_e);
+        }
+        let reconstruct_linear = post.exprs.push(
+            ExprKind::Call {
+                kernel: numenomics_model::KernelId::new(KERNEL_LOGQUAD_COND_LINEAR),
+                args: lin_args,
+            },
+            span,
+        );
+
         let witness = LogQuadBlockDiagWitness {
             eliminated_var: var.id,
             plate_dim,
@@ -162,6 +205,8 @@ pub fn eliminate_block_diag_logquad(
             obs_sd,
             marginal_factor_id: next_factor_id,
             precision_tono_cert: emit_block_diag_precision_cert(),
+            reconstruct_precision,
+            reconstruct_linear,
         };
 
         let cert = RewriteCertificate::seal(
@@ -210,13 +255,13 @@ pub fn eliminate_block_diag_logquad(
             dim: plate_dim,
             block: Box::new(LinOp::Diag {
                 dim: plate_dim,
-                diag: prior_sd,
+                diag: reconstruct_precision,
             }),
         };
         let reconstruct = Kernel::new(KernelKind::GaussianConditional {
             eliminated: vec![var.id],
             precision: cond_prec,
-            linear: prior_mean,
+            linear: reconstruct_linear,
         });
 
         let short_hash = &cert.digest.to_hex()[..6];

@@ -181,7 +181,7 @@ impl PriorPredictive {
             let latent = *role == FactorRole::Latent;
             let reads_target =
                 |roots: &[ExprId]| any_reachable(model, roots, |k| is_ref_to(k, |v| v == var.id));
-            let self_referencing = latent && reads_target(&distribution_inputs(factor, args));
+            let self_referencing = reads_target(&distribution_inputs(factor, args));
             let dependents: Vec<VarId> = (model.vars.iter())
                 .filter(|v| v.kind == VarKind::Deterministic)
                 .filter(|v| v.init.is_some_and(|init| reads_target(&[init])))
@@ -251,6 +251,9 @@ impl PriorPredictive {
             env.plate_indices_mut().clear();
 
             if !latent {
+                if let Some(buf) = values.get(&var.id) {
+                    env.bind(var, buf, &dependents);
+                }
                 continue;
             }
             let complete = drawn[&var.id].iter().all(|&d| d);
@@ -753,10 +756,12 @@ impl<'a> EffectEnv<'a> {
         }
         let dims = var.ty.dims.clone();
         let shape = var_shape(&dims, self.ctx.dim_sizes());
-        let tensor = if matches!(var.ty.support, Support::Finite(_)) {
+        let tensor = if matches!(var.ty.support, Support::Finite(_))
+            || matches!(var.ty.dtype, Dtype::Int | Dtype::Index(_))
+        {
             #[allow(clippy::cast_possible_truncation)]
             let states: Vec<i64> = (values.iter())
-                .map(|&v| if v.is_nan() { -1 } else { v as i64 })
+                .map(|&v| if v.is_nan() { -1 } else { v.round() as i64 })
                 .collect();
             Tensor::from_i64(dims, shape, &states)
         } else {
@@ -982,6 +987,10 @@ pub(crate) fn rng_family(kernel: &str) -> Option<DistFamily> {
 pub(crate) fn draw_to_param_env(model: &Model, draw: &Draw, fallback: &ParamEnv) -> ParamEnv {
     let mut reals = draw.values.clone();
     let mut discrete = fallback.discrete.clone();
+    for (name, indices) in &draw.discrete {
+        reals.remove(name);
+        discrete.insert(name.clone(), indices.clone());
+    }
     for var in &model.vars {
         if var.kind == VarKind::Param
             && matches!(var.ty.support, Support::Finite(_))

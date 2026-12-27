@@ -593,8 +593,12 @@ pub fn run_posterior_sbc(
 
     let baseline_out = sample_baseline_posterior(model, &plan, observed_data, config)?;
     let n_base = baseline_out.reconstructed_draws.len();
-    if n_base == 0 {
-        return Err("Posterior SBC baseline sampling produced zero draws".to_owned());
+    if n_base < config.n_sims {
+        return Err(format!(
+            "Posterior SBC baseline sampling produced {n_base} draws, fewer than requested \
+             n_sims={}; increase baseline_sample.n_chains * baseline_sample.n_draws",
+            config.n_sims
+        ));
     }
     let selected_indices = select_thinned_indices(n_base, config.n_sims);
 
@@ -884,6 +888,17 @@ fn validate_posterior_config(config: &PosteriorSbcConfig) -> Result<(), String> 
             "PosteriorSbcConfig requires baseline_sample.n_chains >= 1 and n_draws >= 1".to_owned(),
         );
     }
+    let baseline_total = config
+        .baseline_sample
+        .n_chains
+        .saturating_mul(config.baseline_sample.n_draws);
+    if baseline_total < config.n_sims {
+        return Err(format!(
+            "PosteriorSbcConfig requires baseline_sample.n_chains * baseline_sample.n_draws \
+             ({baseline_total}) >= n_sims ({}) to avoid reusing baseline draws",
+            config.n_sims
+        ));
+    }
     if config.refit_sample.n_chains == 0 || config.refit_sample.n_draws == 0 {
         return Err(
             "PosteriorSbcConfig requires refit_sample.n_chains >= 1 and n_draws >= 1".to_owned(),
@@ -899,13 +914,13 @@ fn validate_posterior_config(config: &PosteriorSbcConfig) -> Result<(), String> 
 }
 
 fn select_thinned_indices(n_avail: usize, n_needed: usize) -> Vec<usize> {
-    if n_avail >= n_needed {
-        (0..n_needed)
-            .map(|idx| (idx * n_avail) / n_needed)
-            .collect()
-    } else {
-        (0..n_needed).map(|idx| idx % n_avail).collect()
-    }
+    debug_assert!(
+        n_avail >= n_needed,
+        "select_thinned_indices requires n_avail ({n_avail}) >= n_needed ({n_needed})"
+    );
+    (0..n_needed)
+        .map(|idx| (idx * n_avail) / n_needed)
+        .collect()
 }
 
 fn build_conditioned_likelihood_model(model: &Model) -> Result<Model, String> {

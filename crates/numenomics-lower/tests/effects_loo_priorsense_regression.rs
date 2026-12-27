@@ -1154,3 +1154,261 @@ model mixed_obs[Obs](y: real[Obs], z: real[Obs]) {
         .expect_err("Posterior SBC must reject custom-dist observed potential");
     assert!(sbc_err.contains("potential"), "{sbc_err}");
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn hmm_compute_loo_uses_exact_marginalized_deletion_log_lik() {
+    use numenomics_core::special::{HALF_LN_2PI, log_sum_exp};
+    use numenomics_diag::psis::{TiedWeightsPolicy, compute_hz_psis};
+
+    let hmm_src = r"
+model hmm_loo[seq Time, State](y: real[Time]) {
+    pi: simplex[State] ~ dirichlet(ones(State))
+    plate s in State {
+        trans[s]: simplex[State] ~ dirichlet(ones(State))
+        mu[s] ~ normal(0, 5)
+    }
+    sigma: positive ~ half_normal(2)
+    plate t in Time {
+        z[t]: finite[State] ~ categorical(select(t == 0, pi, trans[z[t - 1]]))
+        observe y[t] ~ normal(mu[z[t]], sigma)
+    }
+}
+";
+    let model = compile_source(hmm_src, &ModuleRegistry::new(), Some("hmm_loo")).expect("compile");
+    let y = vec![-1.5, -1.1, 0.3, 1.6, 1.2];
+    let t_len = y.len();
+    let mut dim_sizes = BTreeMap::new();
+    dim_sizes.insert("Time".to_owned(), t_len);
+    dim_sizes.insert("State".to_owned(), 2);
+    let data = BoundData::new()
+        .with_dim("Time", t_len)
+        .with_dim("State", 2)
+        .with_reals("y", y.clone());
+
+    // Build a deterministic synthetic NumFit with 12 draws of (pi, trans, mu, sigma) and
+    // deliberately wrong discrete `z` draws (all zeros) to prove `compute_loo` uses exact
+    // marginalized deletion likelihoods `log p(y_t | y_{-t}, theta)` independent of `z`.
+    let plan = compile_plan(&model, CompileOptions::default()).expect("plan");
+    let sample_cfg = SampleConfig {
+        n_chains: 1,
+        n_warmup: 10,
+        n_draws: 12,
+        seed: 7,
+    };
+    let mut draws = Vec::with_capacity(12);
+    let mut expected_del_matrix: Vec<Vec<f64>> = Vec::with_capacity(12);
+    let mut conditional_z0_matrix: Vec<Vec<f64>> = Vec::with_capacity(12);
+
+    for d in 0..12_u32 {
+        let df = f64::from(d);
+        let shift = (df - 5.5) * 0.05;
+        let pi = [0.45 + 0.01 * (df % 3.0), 0.55 - 0.01 * (df % 3.0)];
+        let trans = [0.80_f64, 0.20, 0.25, 0.75];
+        let mu = [-1.3 + shift, 1.4 - shift];
+        let sigma = 0.7 + 0.02 * (df % 4.0);
+
+        // Brute-force 2^5 = 32 path enumeration for exact log p(y_t | y_{-t}, theta)
+        let mut full_lps = Vec::with_capacity(32);
+        let mut del_lps = vec![Vec::with_capacity(32); t_len];
+        for mut code in 0..32usize {
+            let mut z = [0usize; 5];
+            for zt in &mut z {
+                *zt = code % 2;
+                code /= 2;
+            }
+            let mut lp_prior = pi[z[0]].ln();
+            for t in 1..t_len {
+                lp_prior += trans[z[t - 1] * 2 + z[t]].ln();
+            }
+            let emit: Vec<f64> = (0..t_len)
+                .map(|t| {
+                    let r = (y[t] - mu[z[t]]) / sigma;
+                    -HALF_LN_2PI - sigma.ln() - 0.5 * r * r
+                })
+                .collect();
+            let sum_e: f64 = emit.iter().sum();
+            full_lps.push(lp_prior + sum_e);
+            for t in 0..t_len {
+                del_lps[t].push(lp_prior + sum_e - emit[t]);
+            }
+        }
+        let log_z = log_sum_exp(&full_lps);
+        expected_del_matrix.push(
+            (0..t_len)
+                .map(|t| log_z - log_sum_exp(&del_lps[t]))
+                .collect(),
+        );
+        conditional_z0_matrix.push(
+            (0..t_len)
+                .map(|t| {
+                    let r = (y[t] - mu[0]) / sigma;
+                    -HALF_LN_2PI - sigma.ln() - 0.5 * r * r
+                })
+                .collect(),
+        );
+
+        let mut draw = Draw::default();
+        draw.values.insert("pi".to_owned(), pi.to_vec());
+        draw.values.insert("trans".to_owned(), trans.to_vec());
+        draw.values.insert("mu".to_owned(), mu.to_vec());
+        draw.values.insert("sigma".to_owned(), vec![sigma]);
+        draw.values.insert("z".to_owned(), vec![0.0; t_len]);
+        draw.discrete.insert("z".to_owned(), vec![0usize; t_len]);
+        draws.push(draw);
+    }
+
+    let sample_out = SampleOutput {
+        reduced_dim: 6,
+        full_dim: 14,
+        total_draws: 12,
+        divergences: 0,
+        compile_us: 0,
+        sample_ms: 0,
+        summaries: Vec::new(),
+        reconstructed_draws: draws,
+        auxiliary_names: BTreeSet::new(),
+    };
+    let fit = NumFit::from_sample_result(
+        "hmm_loo",
+        plan.model_hash.to_hex(),
+        hmm_src,
+        dim_sizes,
+        String::new(),
+        1,
+        &sample_cfg,
+        &sample_out,
+    )
+    .expect("build hmm NumFit");
+
+    let loo = compute_loo(&fit, &data).expect("compute marginalized HMM LOO");
+    assert_eq!(loo.n_obs, t_len);
+    assert_eq!(loo.n_draws, 12);
+
+    // Verify exact pointwise_elpd parity with brute-force deletion PSIS-LOO, and strict
+    // divergence from naive conditional-on-z=0 LOO.
+    let mut cond_elpd_total = 0.0;
+    for t in 0..t_len {
+        let obs_ll: Vec<f64> = expected_del_matrix.iter().map(|r| r[t]).collect();
+        let neg_ll: Vec<f64> = obs_ll.iter().map(|&v| -v).collect();
+        let psis = compute_hz_psis(&neg_ll, TiedWeightsPolicy::Sentinel(0.0));
+        let w_ll: Vec<f64> = psis
+            .smoothed_log_weights
+            .iter()
+            .zip(&obs_ll)
+            .map(|(w, l)| w + l)
+            .collect();
+        let expected_elpd = log_sum_exp(&w_ll);
+        assert_close(
+            loo.pointwise_elpd[t],
+            expected_elpd,
+            1e-11,
+            &format!("HMM marginalized deletion LOO t={t}"),
+        );
+
+        let c_ll: Vec<f64> = conditional_z0_matrix.iter().map(|r| r[t]).collect();
+        let c_neg: Vec<f64> = c_ll.iter().map(|&v| -v).collect();
+        let c_psis = compute_hz_psis(&c_neg, TiedWeightsPolicy::Sentinel(0.0));
+        let c_w: Vec<f64> = c_psis
+            .smoothed_log_weights
+            .iter()
+            .zip(&c_ll)
+            .map(|(w, l)| w + l)
+            .collect();
+        cond_elpd_total += log_sum_exp(&c_w);
+    }
+    assert!(
+        (loo.elpd_loo - cond_elpd_total).abs() > 5.0,
+        "marginalized HMM LOO ({}) must differ substantially from conditional z=0 LOO ({})",
+        loo.elpd_loo,
+        cond_elpd_total
+    );
+}
+
+#[test]
+fn prior_predictive_observed_ar1_refreshes_env_each_step() {
+    let ar1_src = r"
+model ar1_obs[seq Time](y: real[Time]) {
+    phi ~ normal(1.0, 1e-6)
+    plate t in Time {
+        observe y[t] ~ normal(select(t == 0, 10.0, phi * y[t - 1]), 1e-4)
+    }
+}
+";
+    let model = compile_source(ar1_src, &ModuleRegistry::new(), Some("ar1_obs")).expect("compile");
+    let data = DataEnv::new().with_dim("Time", 6);
+    let sample = PriorPredictive
+        .sample(&model, &data, 42)
+        .expect("simulate observed AR(1)");
+    let y = &sample.y_sim["y"];
+    assert_eq!(y.len(), 6);
+    for (t, &yt) in y.iter().enumerate() {
+        assert!(
+            (yt - 10.0).abs() < 0.05,
+            "AR(1) observed simulation must carry y[t-1] forward: y[{t}] = {yt} (full: {y:?})"
+        );
+    }
+
+    // Two-factor observed chain: second observed variable depends on the first observed variable.
+    let chain_src = r"
+model obs_chain[N](y1: real[N], y2: real[N]) {
+    mu ~ normal(7.0, 1e-6)
+    plate i in N {
+        observe y1[i] ~ normal(mu, 1e-4)
+    }
+    plate i in N {
+        observe y2[i] ~ normal(y1[i] + 3.0, 1e-4)
+    }
+}
+";
+    let chain_model =
+        compile_source(chain_src, &ModuleRegistry::new(), Some("obs_chain")).expect("compile");
+    let chain_data = DataEnv::new().with_dim("N", 4);
+    let chain_sample = PriorPredictive
+        .sample(&chain_model, &chain_data, 7)
+        .expect("simulate observed chain");
+    for (i, &val) in chain_sample.y_sim["y2"].iter().enumerate().take(4) {
+        assert!(
+            (val - 10.0).abs() < 0.05,
+            "dependent observed factor must see simulated y1[{i}], got {val}"
+        );
+    }
+}
+
+#[test]
+fn posterior_sbc_rejects_insufficient_baseline_draws() {
+    let src = r"
+model simple[N](y: real[N]) {
+    mu ~ normal(0, 2)
+    plate i in N {
+        observe y[i] ~ normal(mu, 1.0)
+    }
+}
+";
+    let model = compile_source(src, &ModuleRegistry::new(), Some("simple")).expect("compile");
+    let bound = BoundData::new()
+        .with_dim("N", 4)
+        .with_reals("y", vec![0.2, -0.1, 0.4, 0.0]);
+    let bad_cfg = PosteriorSbcConfig {
+        n_sims: 10,
+        baseline_sample: SampleConfig {
+            n_chains: 1,
+            n_warmup: 10,
+            n_draws: 5,
+            seed: 1,
+        },
+        refit_sample: SampleConfig {
+            n_chains: 1,
+            n_warmup: 10,
+            n_draws: 5,
+            seed: 2,
+        },
+        ..PosteriorSbcConfig::default()
+    };
+    let err = run_posterior_sbc(&model, &bound, &bad_cfg)
+        .expect_err("Posterior SBC must reject baseline_total < n_sims");
+    assert!(
+        err.contains("baseline_sample") && err.contains("n_sims"),
+        "expected actionable insufficient-baseline error, got: {err}"
+    );
+}
