@@ -1037,6 +1037,16 @@ impl<'a> LowerCtx<'a> {
                 MapOp::Logit => elems[0].clone().ln() - (-elems[0].clone()).apply(UnOp::Ln1p),
                 MapOp::Sin => elems[0].clone().apply(UnOp::Sin),
                 MapOp::Cos => elems[0].clone().apply(UnOp::Cos),
+                MapOp::Atan => elems[0].clone().apply(UnOp::Atan),
+                MapOp::CauchitInv => {
+                    let x = elems[0].clone();
+                    let neg_tail = (-x.clone().recip()).apply(UnOp::Atan)
+                        * Expr::c(std::f64::consts::FRAC_1_PI);
+                    let main_branch = Expr::c(0.5)
+                        + x.clone().apply(UnOp::Atan) * Expr::c(std::f64::consts::FRAC_1_PI);
+                    self.cond_or(BranchCmp::Lt, x, Expr::c(-1.0), neg_tail, main_branch)?
+                }
+                MapOp::TanHalfInv => Expr::c(2.0) * elems[0].clone().apply(UnOp::Atan),
                 MapOp::Square => elems[0].clone().square(),
                 MapOp::Inv => elems[0].clone().recip(),
                 MapOp::Relu => elems[0].clone().fmax(Expr::c(0.0)),
@@ -1054,7 +1064,9 @@ impl<'a> LowerCtx<'a> {
                 MapOp::Mul => elems[0].clone() * elems[1].clone(),
                 MapOp::Div => elems[0].clone() / elems[1].clone(),
                 MapOp::Pow => {
-                    if let Some(p) = elems[1].as_const() {
+                    if let (Some(b), Some(p)) = (elems[0].as_const(), elems[1].as_const()) {
+                        Expr::c(b.powf(p))
+                    } else if let Some(p) = elems[1].as_const() {
                         let p_round = p.round();
                         #[allow(clippy::cast_precision_loss)]
                         let max_int_exp = (i64::MAX / 2) as f64;
@@ -2246,8 +2258,8 @@ impl<'a> LowerCtx<'a> {
         modifier: Option<&DistModifier>,
     ) -> Result<(), String> {
         // Handle `| mi(is_missing)` before evaluating `value_expr`.
-        if let Some(DistModifier::Mi { is_missing }) = modifier {
-            let m = self.lower_expr(*is_missing)?;
+        if let Some(is_missing) = modifier.and_then(DistModifier::missing_indicator) {
+            let m = self.lower_expr(is_missing)?;
             let mv = m
                 .as_scalar()?
                 .as_const()
@@ -2586,8 +2598,8 @@ impl<'a> LowerCtx<'a> {
         }
 
         // Check if `value_expr` refers directly (or via plate/axis gather) to a `unit`
-        // IntervalLogit(0, 1) variable for saturation-safe `Beta` priors.
-        let unit_u_tensor = if family == DistFamily::Beta {
+        // IntervalLogit(0, 1) variable for saturation-safe `Beta` / `Kumaraswamy` priors.
+        let unit_u_tensor = if matches!(family, DistFamily::Beta | DistFamily::Kumaraswamy) {
             self.resolve_unit_u_tensor(value_expr)
         } else {
             None
@@ -2614,34 +2626,25 @@ impl<'a> LowerCtx<'a> {
                 Some(ut) => Some(index_broadcast(ut, &dims, &shape, flat)?),
                 None => None,
             };
-            let base_lp = match modifier {
-                Some(DistModifier::Cens(bounds)) => self.scalar_cens_logp(family, &a, bounds)?,
-                Some(DistModifier::Trunc(bounds)) => {
-                    let raw = scalar_dist_expr(family, x.clone(), &a, unit_u.clone())?;
-                    let norm = self.scalar_trunc_log_norm(family, &a, bounds)?;
-                    let mut guarded = self.apply_family_support_guards(
-                        family,
-                        &x,
-                        &a,
-                        unit_u.is_some(),
-                        raw - norm,
-                    )?;
-                    if let Some(lo_e) = bounds.lo {
-                        let lo = self.lower_expr(lo_e)?.as_scalar()?.clone();
-                        guarded =
-                            self.guard_outside_neg_inf(BranchCmp::Lt, x.clone(), lo, guarded)?;
-                    }
-                    if let Some(hi_e) = bounds.hi {
-                        let hi = self.lower_expr(hi_e)?.as_scalar()?.clone();
-                        guarded =
-                            self.guard_outside_neg_inf(BranchCmp::Gt, x.clone(), hi, guarded)?;
-                    }
-                    guarded
+            let base_lp = if let Some(bounds) = modifier.and_then(DistModifier::cens_bounds) {
+                self.scalar_cens_logp(family, &a, bounds)?
+            } else if let Some(bounds) = modifier.and_then(DistModifier::trunc_bounds) {
+                let raw = scalar_dist_expr(family, x.clone(), &a, unit_u.clone())?;
+                let norm = self.scalar_trunc_log_norm(family, &a, bounds)?;
+                let mut guarded =
+                    self.apply_family_support_guards(family, &x, &a, unit_u.is_some(), raw - norm)?;
+                if let Some(lo_e) = bounds.lo {
+                    let lo = self.lower_expr(lo_e)?.as_scalar()?.clone();
+                    guarded = self.guard_outside_neg_inf(BranchCmp::Lt, x.clone(), lo, guarded)?;
                 }
-                _ => {
-                    let raw = scalar_dist_expr(family, x.clone(), &a, unit_u.clone())?;
-                    self.apply_family_support_guards(family, &x, &a, unit_u.is_some(), raw)?
+                if let Some(hi_e) = bounds.hi {
+                    let hi = self.lower_expr(hi_e)?.as_scalar()?.clone();
+                    guarded = self.guard_outside_neg_inf(BranchCmp::Gt, x.clone(), hi, guarded)?;
                 }
+                guarded
+            } else {
+                let raw = scalar_dist_expr(family, x.clone(), &a, unit_u.clone())?;
+                self.apply_family_support_guards(family, &x, &a, unit_u.is_some(), raw)?
             };
             self.emit_modified_scalar_lp(base_lp, modifier)?;
         }
@@ -2858,19 +2861,18 @@ impl<'a> LowerCtx<'a> {
         lp: Expr,
         modifier: Option<&DistModifier>,
     ) -> Result<(), String> {
-        let final_lp = match modifier {
-            Some(DistModifier::Weight(w_expr)) => {
-                let w = self.lower_expr(*w_expr)?.as_scalar()?.clone();
-                let lp = self.builder.bind(&lp)?;
-                let ninf = Expr::c(f64::NEG_INFINITY);
-                // Guard `-inf` ahead of `w * lp` so constant/data `w == 0` cannot fold
-                // away support/parameter guards inside `lp` (use `Le`, not `Eq`, since
-                // `-inf - -inf` is NaN).
-                let weighted =
-                    self.guard_outside_neg_inf(BranchCmp::Le, lp.clone(), ninf, w.clone() * lp)?;
-                self.guard_outside_neg_inf(BranchCmp::Lt, w, Expr::c(0.0), weighted)?
-            }
-            _ => lp,
+        let final_lp = if let Some(w_expr) = modifier.and_then(DistModifier::weight_expr) {
+            let w = self.lower_expr(w_expr)?.as_scalar()?.clone();
+            let lp = self.builder.bind(&lp)?;
+            let ninf = Expr::c(f64::NEG_INFINITY);
+            // Guard `-inf` ahead of `w * lp` so constant/data `w == 0` cannot fold
+            // away support/parameter guards inside `lp` (use `Le`, not `Eq`, since
+            // `-inf - -inf` is NaN).
+            let weighted =
+                self.guard_outside_neg_inf(BranchCmp::Le, lp.clone(), ninf, w.clone() * lp)?;
+            self.guard_outside_neg_inf(BranchCmp::Lt, w, Expr::c(0.0), weighted)?
+        } else {
+            lp
         };
         if final_lp.as_const() == Some(f64::NEG_INFINITY) {
             self.always_outside_support = true;
@@ -3051,6 +3053,19 @@ fn scalar_dist_expr(
                 - b.clone().apply(UnOp::Lgamma)
                 + (a - Expr::c(1.0)) * ln_x
                 + (b - Expr::c(1.0)) * ln_1mx)
+        }
+        DistFamily::Kumaraswamy => {
+            let (a, b) = (args[0].clone(), args[1].clone());
+            let ln_x = if let Some(u) = unit_u {
+                -(-u).softplus()
+            } else {
+                x.ln()
+            };
+            let ln_1mxa = Expr::c(0.0).log_diff_exp(a.clone() * ln_x.clone());
+            Ok(a.clone().ln()
+                + b.clone().ln()
+                + (a - Expr::c(1.0)) * ln_x
+                + (b - Expr::c(1.0)) * ln_1mxa)
         }
         DistFamily::Gamma => {
             let (a, b) = (args[0].clone(), args[1].clone());

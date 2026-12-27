@@ -18,8 +18,10 @@ use numenomics_model::{
     Support, VarDecl, VarId, VarKind, is_ode_kernel,
 };
 use numenomics_ref::math::{
-    dirichlet_logp, log_sum_exp, mv_normal_chol_logp, mv_normal_logp, mv_normal_prec_logp,
-    scalar_dist_logp, sigmoid, softplus,
+    cauchit_inv, cloglog_inv, dirichlet_logp, erfcx_fn, lgamma, log_bessel_i0, log_diff_exp,
+    log_mix, log_sum_exp, mv_normal_chol_logp, mv_normal_logp, mv_normal_prec_logp, phi_approx,
+    scalar_dist_cens_logp, scalar_dist_logp, scalar_dist_trunc_logp, sigmoid, softplus,
+    std_normal_lcdf, tan_half_inv,
 };
 use numenomics_ref::ode::eval_ode_kernel;
 use numenomics_ref::tensor::{Scalar, Tensor, compute_strides, eval_contract, unflatten};
@@ -298,7 +300,11 @@ pub(crate) fn sample_modified(
     env: &mut EffectEnv<'_>,
     rng: &mut Substream,
 ) -> Result<Vec<f64>, String> {
-    let Some(DistModifier::Trunc(bounds)) = &factor.modifier else {
+    let Some(bounds) = factor
+        .modifier
+        .as_ref()
+        .and_then(DistModifier::trunc_bounds)
+    else {
         return sample_dist(family, args, Some(event_shape), rng, factor.span);
     };
     let mut bound = |expr: Option<ExprId>, open: f64| {
@@ -385,7 +391,34 @@ impl PointwiseLogLik {
                     env.plate_indices.insert(dim, coord);
                 }
 
-                let outcome = env.eval_dist_instance(*family, *value, args, factor.span);
+                if let Some(is_missing) = factor
+                    .modifier
+                    .as_ref()
+                    .and_then(DistModifier::missing_indicator)
+                {
+                    let miss = env
+                        .eval_expr(is_missing)
+                        .and_then(|t| t.to_scalar(factor.span))
+                        .and_then(|s| s.as_bool(factor.span))
+                        .map_err(|o| {
+                            format!(
+                                "PointwiseLogLik failed on factor {:?} obs {flat}: {}",
+                                factor.id,
+                                outcome_to_string(o)
+                            )
+                        })?;
+                    if miss {
+                        continue;
+                    }
+                }
+
+                let outcome = env.eval_dist_instance(
+                    *family,
+                    *value,
+                    args,
+                    factor.modifier.as_ref(),
+                    factor.span,
+                );
                 match outcome {
                     Outcome::Finite(v) => {
                         total += v;
@@ -804,8 +837,133 @@ impl<'a> EffectEnv<'a> {
         family: DistFamily,
         value_id: ExprId,
         arg_ids: &[ExprId],
+        modifier: Option<&DistModifier>,
         site: SourceSpan,
     ) -> Outcome {
+        if let Some(is_missing) = modifier.and_then(DistModifier::missing_indicator) {
+            let miss = match self
+                .eval_expr(is_missing)
+                .and_then(|t| t.to_scalar(site))
+                .and_then(|s| s.as_bool(site))
+            {
+                Ok(b) => b,
+                Err(o) => return o,
+            };
+            if miss {
+                return Outcome::Finite(0.0);
+            }
+        }
+
+        let weight = if let Some(w_id) = modifier.and_then(DistModifier::weight_expr) {
+            let w = match self
+                .eval_expr(w_id)
+                .and_then(|t| t.to_scalar(site))
+                .and_then(|s| s.as_f64(site))
+            {
+                Ok(v) => v,
+                Err(o) => return o,
+            };
+            if !w.is_finite() {
+                return Outcome::Fault {
+                    site,
+                    kind: FaultKind::NaN,
+                    message: "non-finite weight in distribution modifier".into(),
+                };
+            }
+            if w < 0.0 {
+                return Outcome::OutsideSupport;
+            }
+            Some(w)
+        } else {
+            None
+        };
+
+        let base = self.eval_dist_core(
+            family,
+            value_id,
+            arg_ids,
+            modifier.and_then(DistModifier::cens_bounds),
+            modifier.and_then(DistModifier::trunc_bounds),
+            site,
+        );
+
+        let Some(w) = weight else {
+            return base;
+        };
+        let w_is_zero = w.to_bits() == 0.0_f64.to_bits() || w.to_bits() == (-0.0_f64).to_bits();
+        match base {
+            Outcome::Finite(_)
+            | Outcome::Fault {
+                kind: FaultKind::Infinity,
+                ..
+            } if w_is_zero => Outcome::Finite(0.0),
+            Outcome::Finite(lp) => {
+                let weighted = w * lp;
+                if weighted.is_finite() {
+                    Outcome::Finite(weighted)
+                } else {
+                    Outcome::Fault {
+                        site,
+                        kind: if weighted.is_nan() {
+                            FaultKind::NaN
+                        } else {
+                            FaultKind::Infinity
+                        },
+                        message: "non-finite weighted log-density".into(),
+                    }
+                }
+            }
+            other => other,
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn eval_dist_core(
+        &mut self,
+        family: DistFamily,
+        value_id: ExprId,
+        arg_ids: &[ExprId],
+        cens: Option<&numenomics_model::Bounds>,
+        trunc: Option<&numenomics_model::Bounds>,
+        site: SourceSpan,
+    ) -> Outcome {
+        if let Some(bounds) = cens {
+            let mut f_args = Vec::with_capacity(arg_ids.len());
+            for &aid in arg_ids {
+                match self
+                    .eval_expr(aid)
+                    .and_then(|t| t.to_scalar(site))
+                    .and_then(|s| s.as_f64(site))
+                {
+                    Ok(v) => f_args.push(v),
+                    Err(o) => return o,
+                }
+            }
+            let lo = match bounds.lo {
+                Some(eid) => match self
+                    .eval_expr(eid)
+                    .and_then(|t| t.to_scalar(site))
+                    .and_then(|s| s.as_f64(site))
+                {
+                    Ok(v) => Some(v),
+                    Err(o) => return o,
+                },
+                None => None,
+            };
+            let hi = match bounds.hi {
+                Some(eid) => match self
+                    .eval_expr(eid)
+                    .and_then(|t| t.to_scalar(site))
+                    .and_then(|s| s.as_f64(site))
+                {
+                    Ok(v) => Some(v),
+                    Err(o) => return o,
+                },
+                None => None,
+            };
+            return scalar_dist_cens_logp(family, &f_args, lo, hi, site);
+        }
+
         let val_t = match self.eval_expr(value_id) {
             Ok(t) => t,
             Err(o) => return o,
@@ -915,7 +1073,33 @@ impl<'a> EffectEnv<'a> {
                         Err(o) => return o,
                     }
                 }
-                scalar_dist_logp(family, x, &f_args, site)
+                if let Some(bounds) = trunc {
+                    let lo = match bounds.lo {
+                        Some(eid) => match self
+                            .eval_expr(eid)
+                            .and_then(|t| t.to_scalar(site))
+                            .and_then(|s| s.as_f64(site))
+                        {
+                            Ok(v) => Some(v),
+                            Err(o) => return o,
+                        },
+                        None => None,
+                    };
+                    let hi = match bounds.hi {
+                        Some(eid) => match self
+                            .eval_expr(eid)
+                            .and_then(|t| t.to_scalar(site))
+                            .and_then(|s| s.as_f64(site))
+                        {
+                            Ok(v) => Some(v),
+                            Err(o) => return o,
+                        },
+                        None => None,
+                    };
+                    scalar_dist_trunc_logp(family, x, &f_args, lo, hi, site)
+                } else {
+                    scalar_dist_logp(family, x, &f_args, site)
+                }
             }
         }
     }
@@ -1173,6 +1357,31 @@ impl<'a> EffectEnv<'a> {
                 let len = self.dim_sizes[&dim];
                 Ok(t.expand(dim, len))
             }
+            MapOp::LogMix => {
+                let p_t = self.eval_expr(args[0])?;
+                let lp1_t = self.eval_expr(args[1])?;
+                let lp2_t = self.eval_expr(args[2])?;
+                let (out_dims, out_shape) = if !lp1_t.is_scalar() {
+                    (lp1_t.dims.clone(), lp1_t.shape.clone())
+                } else if !lp2_t.is_scalar() {
+                    (lp2_t.dims.clone(), lp2_t.shape.clone())
+                } else {
+                    (p_t.dims.clone(), p_t.shape.clone())
+                };
+                let n = out_shape.iter().product::<usize>().max(1);
+                let mut data = Vec::with_capacity(n);
+                for idx in 0..n {
+                    let p = p_t.data[if p_t.is_scalar() { 0 } else { idx }].as_f64(site)?;
+                    let a = lp1_t.data[if lp1_t.is_scalar() { 0 } else { idx }].as_f64(site)?;
+                    let b = lp2_t.data[if lp2_t.is_scalar() { 0 } else { idx }].as_f64(site)?;
+                    data.push(Scalar::Real(log_mix(p, a, b, site)?));
+                }
+                Ok(Tensor {
+                    dims: out_dims,
+                    shape: out_shape,
+                    data,
+                })
+            }
             MapOp::Neg
             | MapOp::Exp
             | MapOp::Log
@@ -1182,9 +1391,20 @@ impl<'a> EffectEnv<'a> {
             | MapOp::Tanh
             | MapOp::Sigmoid
             | MapOp::Softplus
+            | MapOp::Log1pExp
             | MapOp::Logit
             | MapOp::Sin
             | MapOp::Cos
+            | MapOp::Atan
+            | MapOp::Expm1
+            | MapOp::Lgamma
+            | MapOp::NormalCdf
+            | MapOp::PhiApprox
+            | MapOp::Erfcx
+            | MapOp::LogBesselI0
+            | MapOp::CauchitInv
+            | MapOp::CloglogInv
+            | MapOp::TanHalfInv
             | MapOp::Square
             | MapOp::Inv
             | MapOp::Relu
@@ -1226,7 +1446,28 @@ fn bind_data_var(
             }
             Ok(Tensor::from_i64(var.ty.dims.clone(), shape, raw))
         }
-        Dtype::Real | Dtype::Bool => {
+        Dtype::Bool => {
+            let bools: Vec<Scalar> = if let Some(raw) = data.ints.get(&var.name) {
+                raw.iter().map(|&v| Scalar::Bool(v != 0)).collect()
+            } else if let Some(raw) = data.reals.get(&var.name) {
+                raw.iter().map(|&v| Scalar::Bool(v != 0.0)).collect()
+            } else {
+                return Err(format!("missing boolean data `{}`", var.name));
+            };
+            if bools.len() != expected {
+                return Err(format!(
+                    "data `{}` expected {expected} elements, got {}",
+                    var.name,
+                    bools.len()
+                ));
+            }
+            Ok(Tensor {
+                dims: var.ty.dims.clone(),
+                shape,
+                data: bools,
+            })
+        }
+        Dtype::Real => {
             let raw = data
                 .reals
                 .get(&var.name)
@@ -1257,10 +1498,20 @@ fn eval_unary(op: MapOp, s: Scalar, site: SourceSpan) -> Result<Scalar, Outcome>
         MapOp::Abs => x.abs(),
         MapOp::Tanh => x.tanh(),
         MapOp::Sigmoid => sigmoid(x),
-        MapOp::Softplus => softplus(x),
+        MapOp::Softplus | MapOp::Log1pExp => softplus(x),
         MapOp::Logit => (x / (1.0 - x)).ln(),
         MapOp::Sin => x.sin(),
         MapOp::Cos => x.cos(),
+        MapOp::Atan => x.atan(),
+        MapOp::Expm1 => x.exp_m1(),
+        MapOp::Lgamma => lgamma(x),
+        MapOp::NormalCdf => std_normal_lcdf(x).exp(),
+        MapOp::PhiApprox => phi_approx(x),
+        MapOp::Erfcx => erfcx_fn(x),
+        MapOp::LogBesselI0 => log_bessel_i0(x),
+        MapOp::CauchitInv => cauchit_inv(x),
+        MapOp::CloglogInv => cloglog_inv(x),
+        MapOp::TanHalfInv => tan_half_inv(x),
         MapOp::Square => x * x,
         MapOp::Inv => 1.0 / x,
         MapOp::Relu => x.max(0.0),
@@ -1297,6 +1548,7 @@ fn eval_binary(op: MapOp, lhs: Scalar, rhs: Scalar, site: SourceSpan) -> Result<
                 MapOp::Mul => Scalar::Real(a * b),
                 MapOp::Div => Scalar::Real(a / b),
                 MapOp::Pow => Scalar::Real(a.powf(b)),
+                MapOp::LogDiffExp => Scalar::Real(log_diff_exp(a, b)),
                 MapOp::Lt => Scalar::Bool(a < b),
                 MapOp::Le => Scalar::Bool(a <= b),
                 MapOp::Gt => Scalar::Bool(a > b),

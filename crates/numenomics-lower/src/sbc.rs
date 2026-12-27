@@ -14,8 +14,8 @@ use crate::replicate::ReplicatedModel;
 use crate::target::check_prior;
 use numenomics_core::rng::{PhaseDomain, Substream};
 use numenomics_model::{
-    Atom, DimId, DistModifier, Draw, Dtype, ExprId, ExprKind, FactorKind, FactorRole, Literal,
-    MapOp, Model, Size, Support, VarDecl, VarKind,
+    Atom, DimId, Draw, Dtype, ExprId, ExprKind, FactorKind, FactorRole, Literal, MapOp, Model,
+    Size, Support, VarDecl, VarKind,
 };
 use numenomics_passes::{BoundData, CompileOptions, CompiledPlan, ReducedPosterior, compile_plan};
 use numenomics_ref::{DataEnv, ParamEnv};
@@ -1174,11 +1174,22 @@ fn check_simulable(model: &Model, mode: SbcMode) -> Result<(), String> {
         if mode == SbcMode::Posterior && role != Some(FactorRole::Observed) {
             continue;
         }
-        let what = match &factor.modifier {
-            _ if role.is_none() => "a `potential` has no known distribution",
-            Some(DistModifier::Weight(_)) => "a `weight` changes the density but not the data",
-            Some(DistModifier::Cens(_)) => "censored outcomes are not simulated",
-            _ => continue,
+        let what = if role.is_none() {
+            "a `potential` has no known distribution"
+        } else if factor
+            .modifier
+            .as_ref()
+            .is_some_and(|m| m.weight_expr().is_some())
+        {
+            "a `weight` changes the density but not the data"
+        } else if factor
+            .modifier
+            .as_ref()
+            .is_some_and(|m| m.cens_bounds().is_some())
+        {
+            "censored outcomes are not simulated"
+        } else {
+            continue;
         };
         return Err(format!("SBC cannot simulate from this model: {what}"));
     }

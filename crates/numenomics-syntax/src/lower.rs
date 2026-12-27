@@ -291,18 +291,18 @@ impl<'a> Lowerer<'a> {
                     target,
                     ty,
                     dist,
-                    modifier,
+                    modifiers,
                     span,
                 } => {
-                    self.lower_sample(target, ty.as_ref(), dist, modifier.as_ref(), *span, scope)?;
+                    self.lower_sample(target, ty.as_ref(), dist, modifiers, *span, scope)?;
                 }
                 Stmt::Observe {
                     value,
                     dist,
-                    modifier,
+                    modifiers,
                     span,
                 } => {
-                    self.lower_observe(value, dist, modifier.as_ref(), *span, scope)?;
+                    self.lower_observe(value, dist, modifiers, *span, scope)?;
                 }
                 Stmt::Bind {
                     name,
@@ -502,7 +502,7 @@ impl<'a> Lowerer<'a> {
         target: &crate::ast::LValue,
         ty_ann: Option<&TypeExpr>,
         dist: &DistCall,
-        modifier: Option<&DistModifierAst>,
+        modifiers: &[DistModifierAst],
         span: SourceSpan,
         scope: &mut Scope,
     ) -> Result<(), LowerError> {
@@ -530,7 +530,7 @@ impl<'a> Lowerer<'a> {
                     message: "`flat()` takes 0 arguments".into(),
                 });
             }
-            if modifier.is_some() {
+            if !modifiers.is_empty() {
                 return Err(LowerError {
                     span,
                     message: "`flat()` does not support distribution modifiers".into(),
@@ -692,7 +692,7 @@ impl<'a> Lowerer<'a> {
                 dist_file,
                 &value_expr,
                 &dist.args,
-                modifier,
+                modifiers,
                 plates,
                 span,
                 scope,
@@ -708,10 +708,7 @@ impl<'a> Lowerer<'a> {
             arg_ids.push(lowered.id);
         }
 
-        let lowered_mod = match modifier {
-            Some(m) => Some(self.lower_dist_modifier(m, scope)?),
-            None => None,
-        };
+        let lowered_mod = self.lower_dist_modifiers(modifiers, None, scope)?;
         self.model.add_factor_with_modifier(
             plates,
             FactorKind::Dist {
@@ -730,7 +727,7 @@ impl<'a> Lowerer<'a> {
         &mut self,
         value: &Expr,
         dist: &DistCall,
-        modifier: Option<&DistModifierAst>,
+        modifiers: &[DistModifierAst],
         span: SourceSpan,
         scope: &Scope,
     ) -> Result<(), LowerError> {
@@ -740,10 +737,15 @@ impl<'a> Lowerer<'a> {
             for arg in &dist.args {
                 arg_ids.push(self.lower_expr(arg, scope)?.id);
             }
-            let lowered_mod = match modifier {
-                Some(m) => Some(self.lower_dist_modifier(m, scope)?),
-                None => self.synthesize_missing_modifier(val.id, scope, span),
+            let auto_mi = if modifiers
+                .iter()
+                .any(|m| matches!(m, DistModifierAst::Mi { .. }))
+            {
+                None
+            } else {
+                self.synthesize_missing_modifier(val.id, scope, span)
             };
+            let lowered_mod = self.lower_dist_modifiers(modifiers, auto_mi, scope)?;
             self.model.add_factor_with_modifier(
                 scope.active_plates.clone(),
                 FactorKind::Dist {
@@ -766,7 +768,7 @@ impl<'a> Lowerer<'a> {
                 dist_file,
                 &val,
                 &dist.args,
-                modifier,
+                modifiers,
                 scope.active_plates.clone(),
                 span,
                 scope,
@@ -778,6 +780,32 @@ impl<'a> Lowerer<'a> {
             span: dist.span,
             message: format!("unknown distribution `{}`", dist.name),
         })
+    }
+
+    fn lower_dist_modifiers(
+        &mut self,
+        modifiers: &[DistModifierAst],
+        extra: Option<DistModifier>,
+        scope: &Scope,
+    ) -> Result<Option<DistModifier>, LowerError> {
+        let mut ordered: Vec<&DistModifierAst> = modifiers.iter().collect();
+        // Lower modifiers in canonical kind order (`Mi`, `Trunc`, `Cens`, `Weight`) so
+        // equivalent chains like `| cens | weight` and `| weight | cens` allocate identical
+        // `ExprId`s and produce identical `Model::content_hash()` digests.
+        ordered.sort_by_key(|m| match m {
+            DistModifierAst::Mi { .. } => 0u8,
+            DistModifierAst::Trunc { .. } => 1,
+            DistModifierAst::Cens { .. } => 2,
+            DistModifierAst::Weight(_) => 3,
+        });
+        let mut lowered = Vec::with_capacity(ordered.len() + usize::from(extra.is_some()));
+        if let Some(m) = extra {
+            lowered.push(m);
+        }
+        for m in ordered {
+            lowered.push(self.lower_dist_modifier(m, scope)?);
+        }
+        Ok(DistModifier::from_vec(lowered))
     }
 
     fn lower_dist_modifier(
@@ -1861,7 +1889,10 @@ impl<'a> Lowerer<'a> {
             return self.lower_softmax(args, span, scope);
         }
 
-        // Binary log_diff_exp(a, b) and ternary log_mix(p, lp1, lp2)
+        // Binary pow(x, y), log_diff_exp(a, b), and ternary log_mix(p, lp1, lp2)
+        if name == "pow" {
+            return self.lower_nary_map(name, MapOp::Pow, args, span, scope);
+        }
         if name == "log_diff_exp" {
             return self.lower_nary_map(name, MapOp::LogDiffExp, args, span, scope);
         }
@@ -2007,23 +2038,37 @@ impl<'a> Lowerer<'a> {
             return self.inline_fn(fn_key, fn_def, fn_file, args, span, scope);
         }
 
-        // Fallback: registered external kernel call
-        let mut arg_ids = Vec::with_capacity(args.len());
-        let mut stage = Stage::Static;
-        for a in args {
-            let lowered = self.lower_expr(a, scope)?;
-            stage = stage.join(lowered.ty.stage);
-            arg_ids.push(lowered.id);
+        // Generated-quantity random draws: `<dist>_rng(args...)` (legal inside `emit`)
+        if let Some(family) = name.strip_suffix("_rng").and_then(DistFamily::from_name) {
+            if args.len() != family.arity() {
+                return Err(LowerError {
+                    span,
+                    message: format!(
+                        "`{name}` expects {} argument(s), got {}",
+                        family.arity(),
+                        args.len()
+                    ),
+                });
+            }
+            let mut arg_ids = Vec::with_capacity(args.len());
+            for a in args {
+                arg_ids.push(self.lower_expr(a, scope)?.id);
+            }
+            return Ok(self.push_expr(
+                ExprKind::Call {
+                    kernel: KernelId::new(name),
+                    args: arg_ids,
+                },
+                Ty::scalar_real(Stage::Draw),
+                None,
+                span,
+            ));
         }
-        Ok(self.push_expr(
-            ExprKind::Call {
-                kernel: KernelId::new(name),
-                args: arg_ids,
-            },
-            Ty::scalar_real(stage),
-            None,
+
+        Err(LowerError {
             span,
-        ))
+            message: format!("unknown function `{}`", callee.join(".")),
+        })
     }
 
     fn resolve_fn(&self, callee: &[String]) -> Option<(String, &'a FnDef, &'a SourceFile)> {
@@ -2162,7 +2207,7 @@ impl<'a> Lowerer<'a> {
         dist_file: &'a SourceFile,
         value_expr: &LoweredExpr,
         args: &[Expr],
-        modifier: Option<&DistModifierAst>,
+        modifiers: &[DistModifierAst],
         plates: Vec<DimId>,
         span: SourceSpan,
         caller_scope: &Scope,
@@ -2208,13 +2253,88 @@ impl<'a> Lowerer<'a> {
         let lp_res = self.lower_fn_body(&dist_def.body, &mut dist_scope, span, &dist_def.name);
         self.current_file = prev_file;
         self.active_fns.pop();
-        let mut lp = lp_res?;
+        let lp =
+            self.apply_potential_modifiers(lp_res?, value_expr, modifiers, span, caller_scope)?;
 
-        if let Some(m) = modifier {
-            lp = self.apply_potential_modifier(&lp, m, span, caller_scope)?;
-        } else if let Some(DistModifier::Mi { is_missing }) =
-            self.synthesize_missing_modifier(value_expr.id, caller_scope, span)
+        let mut scope_set = BTreeSet::new();
+        self.collect_expr_var_ids(lp.id, &mut scope_set);
+        let scope_ids: Vec<VarId> = scope_set.into_iter().collect();
+        self.model.add_factor(
+            plates,
+            FactorKind::Potential {
+                expr: lp.id,
+                scope: scope_ids,
+            },
+            span,
+        );
+        Ok(())
+    }
+
+    fn apply_potential_modifiers(
+        &mut self,
+        mut lp: LoweredExpr,
+        value_expr: &LoweredExpr,
+        modifiers: &[DistModifierAst],
+        span: SourceSpan,
+        caller_scope: &Scope,
+    ) -> Result<LoweredExpr, LowerError> {
+        let mut weight_mod: Option<&Expr> = None;
+        let mut mi_mod: Option<ExprId> = None;
+        for m in modifiers {
+            match m {
+                DistModifierAst::Weight(w_ast) => {
+                    if weight_mod.is_some() {
+                        return Err(LowerError {
+                            span,
+                            message: "duplicate `weight` modifier on distribution".into(),
+                        });
+                    }
+                    weight_mod = Some(w_ast);
+                }
+                DistModifierAst::Mi { is_missing } => {
+                    if mi_mod.is_some() {
+                        return Err(LowerError {
+                            span,
+                            message: "duplicate `mi` modifier on distribution".into(),
+                        });
+                    }
+                    mi_mod = Some(self.lower_expr(is_missing, caller_scope)?.id);
+                }
+                DistModifierAst::Trunc { .. } | DistModifierAst::Cens { .. } => {
+                    return Err(LowerError {
+                        span,
+                        message:
+                            "`trunc`/`cens` modifiers are not yet supported on custom `dist` definitions"
+                                .into(),
+                    });
+                }
+            }
+        }
+        if mi_mod.is_none()
+            && let Some(DistModifier::Mi { is_missing }) =
+                self.synthesize_missing_modifier(value_expr.id, caller_scope, span)
         {
+            mi_mod = Some(is_missing);
+        }
+        if let Some(w_ast) = weight_mod {
+            let w = self.lower_expr(w_ast, caller_scope)?;
+            let out_ty = Ty {
+                dtype: Dtype::Real,
+                dims: lp.ty.dims.clone(),
+                support: Support::Real,
+                stage: w.ty.stage.join(lp.ty.stage),
+            };
+            lp = self.push_expr(
+                ExprKind::Map {
+                    op: MapOp::Mul,
+                    args: vec![w.id, lp.id],
+                },
+                out_ty,
+                None,
+                span,
+            );
+        }
+        if let Some(is_missing) = mi_mod {
             let m_ty = self.expr_info[is_missing.0 as usize].ty.clone();
             let zero = self.push_expr(
                 ExprKind::Atom {
@@ -2239,81 +2359,7 @@ impl<'a> Lowerer<'a> {
                 span,
             );
         }
-
-        let mut scope_set = BTreeSet::new();
-        self.collect_expr_var_ids(lp.id, &mut scope_set);
-        let scope_ids: Vec<VarId> = scope_set.into_iter().collect();
-        self.model.add_factor(
-            plates,
-            FactorKind::Potential {
-                expr: lp.id,
-                scope: scope_ids,
-            },
-            span,
-        );
-        Ok(())
-    }
-
-    fn apply_potential_modifier(
-        &mut self,
-        lp: &LoweredExpr,
-        modifier: &DistModifierAst,
-        span: SourceSpan,
-        scope: &Scope,
-    ) -> Result<LoweredExpr, LowerError> {
-        match modifier {
-            DistModifierAst::Weight(w_ast) => {
-                let w = self.lower_expr(w_ast, scope)?;
-                let out_ty = Ty {
-                    dtype: Dtype::Real,
-                    dims: lp.ty.dims.clone(),
-                    support: Support::Real,
-                    stage: w.ty.stage.join(lp.ty.stage),
-                };
-                Ok(self.push_expr(
-                    ExprKind::Map {
-                        op: MapOp::Mul,
-                        args: vec![w.id, lp.id],
-                    },
-                    out_ty,
-                    None,
-                    span,
-                ))
-            }
-            DistModifierAst::Mi { is_missing } => {
-                let m = self.lower_expr(is_missing, scope)?;
-                let zero = self.push_expr(
-                    ExprKind::Atom {
-                        atom: Atom::Const(Literal::Real(0.0)),
-                        dims: Vec::new(),
-                    },
-                    Ty::scalar_real(Stage::Static),
-                    None,
-                    span,
-                );
-                let out_ty = Ty {
-                    dtype: Dtype::Real,
-                    dims: lp.ty.dims.clone(),
-                    support: Support::Real,
-                    stage: m.ty.stage.join(lp.ty.stage),
-                };
-                Ok(self.push_expr(
-                    ExprKind::Map {
-                        op: MapOp::Select,
-                        args: vec![m.id, zero.id, lp.id],
-                    },
-                    out_ty,
-                    None,
-                    span,
-                ))
-            }
-            DistModifierAst::Trunc { .. } | DistModifierAst::Cens { .. } => Err(LowerError {
-                span,
-                message:
-                    "`trunc`/`cens` modifiers are not yet supported on custom `dist` definitions"
-                        .into(),
-            }),
-        }
+        Ok(lp)
     }
 
     fn lower_fn_body(

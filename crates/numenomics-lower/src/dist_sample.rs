@@ -97,6 +97,12 @@ pub(crate) fn sample_dist(
             let y = sample_gamma(positive(1, "second shape")?, 1.0, rng);
             vec![x / (x + y)]
         }
+        DistFamily::Kumaraswamy => {
+            let (a, b) = (positive(0, "first shape")?, positive(1, "second shape")?);
+            let one_minus_u = (1.0 - rng.uniform_f64_half_open()).clamp(1e-15, 1.0 - 1e-15);
+            let inner = -(one_minus_u.ln() / b).exp_m1();
+            vec![(inner.ln() / a).exp()]
+        }
         DistFamily::Uniform => {
             let (lo, hi) = (finite(0, "lower bound")?, finite(1, "upper bound")?);
             if lo >= hi {

@@ -374,20 +374,7 @@ impl<'m> PlateCopy<'m> {
         out: &mut ReplicatedModel,
         modifier: &DistModifier,
     ) -> Result<DistModifier, String> {
-        let mut bounds = |b: &numenomics_model::Bounds| -> Result<_, String> {
-            Ok(numenomics_model::Bounds {
-                lo: b.lo.map(|e| self.expr(out, e)).transpose()?,
-                hi: b.hi.map(|e| self.expr(out, e)).transpose()?,
-            })
-        };
-        Ok(match modifier {
-            DistModifier::Trunc(b) => DistModifier::Trunc(bounds(b)?),
-            DistModifier::Cens(b) => DistModifier::Cens(bounds(b)?),
-            DistModifier::Mi { is_missing } => DistModifier::Mi {
-                is_missing: self.expr(out, *is_missing)?,
-            },
-            DistModifier::Weight(w) => DistModifier::Weight(self.expr(out, *w)?),
-        })
+        modifier.try_map_exprs(&mut |e| self.expr(out, e))
     }
 
     /// `expr` with every dependence on element `j ∈ D` moved to element `i ∈ D__rep`.

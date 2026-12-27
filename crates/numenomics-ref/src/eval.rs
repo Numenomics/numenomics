@@ -833,10 +833,25 @@ impl<'a> EvalContext<'a> {
         modifier: Option<&DistModifier>,
         site: SourceSpan,
     ) -> Outcome {
-        // Check `| weight(w)` modifier: validate weight before evaluating inner density.
-        if let Some(DistModifier::Weight(w_id)) = modifier {
+        // Check `| mi(is_missing)` FIRST so missing entries never read `value` (safe with NaN!).
+        if let Some(is_missing) = modifier.and_then(DistModifier::missing_indicator) {
+            let miss = match self
+                .eval_expr(is_missing)
+                .and_then(|t| t.to_scalar(site))
+                .and_then(|s| s.as_bool(site))
+            {
+                Ok(b) => b,
+                Err(o) => return o,
+            };
+            if miss {
+                return Outcome::Finite(0.0);
+            }
+        }
+
+        // Validate `| weight(w)` before evaluating the inner (possibly censored/truncated) density.
+        let weight = if let Some(w_id) = modifier.and_then(DistModifier::weight_expr) {
             let w = match self
-                .eval_expr(*w_id)
+                .eval_expr(w_id)
                 .and_then(|t| t.to_scalar(site))
                 .and_then(|s| s.as_f64(site))
             {
@@ -853,51 +868,62 @@ impl<'a> EvalContext<'a> {
             if w < 0.0 {
                 return Outcome::OutsideSupport;
             }
-            let w_is_zero = w.to_bits() == 0.0_f64.to_bits() || w.to_bits() == (-0.0_f64).to_bits();
-            let base = self.eval_dist_instance(family, value_id, arg_ids, None, site);
-            return match base {
-                Outcome::Finite(_)
-                | Outcome::Fault {
-                    kind: FaultKind::Infinity,
-                    ..
-                } if w_is_zero => Outcome::Finite(0.0),
-                Outcome::Finite(lp) => {
-                    let weighted = w * lp;
-                    if weighted.is_finite() {
-                        Outcome::Finite(weighted)
-                    } else {
-                        Outcome::Fault {
-                            site,
-                            kind: if weighted.is_nan() {
-                                FaultKind::NaN
-                            } else {
-                                FaultKind::Infinity
-                            },
-                            message: "non-finite weighted log-density".into(),
-                        }
+            Some(w)
+        } else {
+            None
+        };
+
+        let base = self.eval_dist_core(
+            family,
+            value_id,
+            arg_ids,
+            modifier.and_then(DistModifier::cens_bounds),
+            modifier.and_then(DistModifier::trunc_bounds),
+            site,
+        );
+
+        let Some(w) = weight else {
+            return base;
+        };
+        let w_is_zero = w.to_bits() == 0.0_f64.to_bits() || w.to_bits() == (-0.0_f64).to_bits();
+        match base {
+            Outcome::Finite(_)
+            | Outcome::Fault {
+                kind: FaultKind::Infinity,
+                ..
+            } if w_is_zero => Outcome::Finite(0.0),
+            Outcome::Finite(lp) => {
+                let weighted = w * lp;
+                if weighted.is_finite() {
+                    Outcome::Finite(weighted)
+                } else {
+                    Outcome::Fault {
+                        site,
+                        kind: if weighted.is_nan() {
+                            FaultKind::NaN
+                        } else {
+                            FaultKind::Infinity
+                        },
+                        message: "non-finite weighted log-density".into(),
                     }
                 }
-                other => other,
-            };
-        }
-
-        // Check `| mi(is_missing)` FIRST so missing entries never read `value` (safe with NaN!).
-        if let Some(DistModifier::Mi { is_missing }) = modifier {
-            let miss = match self
-                .eval_expr(*is_missing)
-                .and_then(|t| t.to_scalar(site))
-                .and_then(|s| s.as_bool(site))
-            {
-                Ok(b) => b,
-                Err(o) => return o,
-            };
-            if miss {
-                return Outcome::Finite(0.0);
             }
+            other => other,
         }
+    }
 
+    #[allow(clippy::too_many_lines)]
+    fn eval_dist_core(
+        &mut self,
+        family: DistFamily,
+        value_id: ExprId,
+        arg_ids: &[ExprId],
+        cens: Option<&numenomics_model::Bounds>,
+        trunc: Option<&numenomics_model::Bounds>,
+        site: SourceSpan,
+    ) -> Outcome {
         // For censoring modifiers, evaluate bounds and args without requiring finite `value`.
-        if let Some(DistModifier::Cens(bounds)) = modifier {
+        if let Some(bounds) = cens {
             let mut f_args = Vec::with_capacity(arg_ids.len());
             for &aid in arg_ids {
                 match self
@@ -1104,7 +1130,7 @@ impl<'a> EvalContext<'a> {
                         Err(o) => return o,
                     }
                 }
-                if let Some(DistModifier::Trunc(bounds)) = modifier {
+                if let Some(bounds) = trunc {
                     let lo = match bounds.lo {
                         Some(eid) => match self
                             .eval_expr(eid)

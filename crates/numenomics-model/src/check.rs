@@ -282,6 +282,16 @@ impl<'a> Checker<'a> {
                         format!("parameter `{}` must have Param stage", var.name),
                     );
                 }
+                VarKind::Deterministic if var.ty.stage == Stage::Draw => {
+                    self.err(
+                        CheckErrorKind::StageViolation,
+                        var.span,
+                        format!(
+                            "deterministic variable `{}` cannot depend on Draw-stage expressions (`*_rng` is only valid inside `emit`)",
+                            var.name
+                        ),
+                    );
+                }
                 _ => {}
             }
             // Validate support dims and bound expressions
@@ -651,6 +661,80 @@ impl<'a> Checker<'a> {
         family: DistFamily,
         modifier: &DistModifier,
     ) {
+        let mut leaves = Vec::new();
+        modifier.visit(&mut |m| leaves.push(m));
+        if leaves.is_empty() {
+            self.err(
+                CheckErrorKind::InvalidDist,
+                factor.span,
+                "empty distribution modifier chain",
+            );
+            return;
+        }
+        let (mut has_trunc, mut has_cens, mut has_mi, mut has_weight) =
+            (false, false, false, false);
+        for leaf in leaves {
+            match leaf {
+                DistModifier::Trunc(_) => {
+                    if has_trunc {
+                        self.err(
+                            CheckErrorKind::InvalidDist,
+                            factor.span,
+                            "duplicate `trunc` modifier on distribution",
+                        );
+                    }
+                    has_trunc = true;
+                }
+                DistModifier::Cens(_) => {
+                    if has_cens {
+                        self.err(
+                            CheckErrorKind::InvalidDist,
+                            factor.span,
+                            "duplicate `cens` modifier on distribution",
+                        );
+                    }
+                    has_cens = true;
+                }
+                DistModifier::Mi { .. } => {
+                    if has_mi {
+                        self.err(
+                            CheckErrorKind::InvalidDist,
+                            factor.span,
+                            "duplicate `mi` modifier on distribution",
+                        );
+                    }
+                    has_mi = true;
+                }
+                DistModifier::Weight(_) => {
+                    if has_weight {
+                        self.err(
+                            CheckErrorKind::InvalidDist,
+                            factor.span,
+                            "duplicate `weight` modifier on distribution",
+                        );
+                    }
+                    has_weight = true;
+                }
+                DistModifier::Chain(_) => unreachable!(),
+            }
+            self.check_single_dist_modifier(factor, family, leaf);
+        }
+        if has_trunc && has_cens {
+            self.err(
+                CheckErrorKind::InvalidDist,
+                factor.span,
+                "`trunc` and `cens` modifiers cannot be combined on the same factor",
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn check_single_dist_modifier(
+        &mut self,
+        factor: &Factor,
+        family: DistFamily,
+        modifier: &DistModifier,
+    ) {
         match modifier {
             DistModifier::Trunc(bounds) | DistModifier::Cens(bounds) => {
                 let label = if matches!(modifier, DistModifier::Trunc(_)) {
@@ -760,6 +844,7 @@ impl<'a> Checker<'a> {
                     );
                 }
             }
+            DistModifier::Chain(_) => unreachable!(),
         }
     }
 
@@ -1390,6 +1475,25 @@ impl<'a> Checker<'a> {
         if kernel == VEC_LIKE_KERNEL {
             return self.infer_vec_like_call(&arg_tys, stage, span);
         }
+        if let Some(family) = kernel.strip_suffix("_rng").and_then(DistFamily::from_name) {
+            if arg_tys.len() != family.arity() {
+                self.err(
+                    CheckErrorKind::InvalidDist,
+                    span,
+                    format!(
+                        "`{kernel}` expects {} argument(s), got {}",
+                        family.arity(),
+                        arg_tys.len()
+                    ),
+                );
+            }
+            return Ty::scalar_real(Stage::Draw);
+        }
+        self.err(
+            CheckErrorKind::UnknownRef,
+            span,
+            format!("unknown function or kernel `{kernel}`"),
+        );
         Ty::scalar_real(stage)
     }
 
