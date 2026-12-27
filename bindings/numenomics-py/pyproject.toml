@@ -4,14 +4,49 @@ build-backend = "maturin"
 
 [project]
 name = "numenomics"
-version = "0.2.0"
-description = "Rust-core probabilistic inference engine with zero-copy read-only NumPy views and BridgeStan support"
+version = "0.8.0"
+description = "Native Rust probabilistic programming language (Numenomics PPL) and Cascade Bayesian inference engine with zero-copy NumPy views"
+readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "Apache-2.0" }
 authors = [{ name = "Maximilian Scholz" }]
+keywords = [
+    "bayesian",
+    "mcmc",
+    "ppl",
+    "probabilistic-programming",
+    "inference",
+    "nuts",
+    "cascade",
+    "statistics",
+    "stan",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: Apache Software License",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS",
+    "Operating System :: Microsoft :: Windows",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Rust",
+    "Topic :: Scientific/Engineering :: Mathematics",
+    "Topic :: Scientific/Engineering :: Information Analysis",
+]
 dependencies = [
     "numpy>=1.26",
 ]
+
+[project.urls]
+Homepage = "https://numenomics.com"
+Documentation = "https://numenomics.com/docs/"
+Repository = "https://github.com/Numenomics/numenomics"
+Issues = "https://github.com/Numenomics/numenomics/issues"
 
 [project.optional-dependencies]
 arviz = ["arviz>=0.18"]
@@ -19,4 +54,4 @@ dev = ["pytest>=8.0"]
 
 [tool.maturin]
 module-name = "numenomics._numenomics"
-features = ["pyo3/extension-module"]
+features = ["pyo3/extension-module", "pyo3/abi3-py310"]

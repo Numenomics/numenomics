@@ -1,17 +1,19 @@
 Package: numenomics
-Title: Rust-Core Probabilistic Inference Engine with BridgeStan Support
-Version: 0.2.0
+Title: Native Probabilistic Programming Language and Cascade Inference Engine
+Version: 0.8.0
 Authors@R: person(
     "Maximilian", "Scholz",
     role = c("aut", "cre"),
     email = "max@numenomics.org"
   )
-Description: High-performance probabilistic inference engine backed by a Rust core
-    (NUTS, Self-Normalized Importance Sampling, Paper 01 Jet-Sheaf Atlas, Paper 04
-    Levy Curl-Transport, Paper 08 Polished INLA, Paper 10 Coalescence Unbiased HMC,
-    and Paper 14 HZ-PSIS diagnostics) with BridgeStan shared-library support and
-    interrupt-safe R callback trampolines.
+Description: Native Rust probabilistic programming language (Numenomics PPL) and
+    Cascade Bayesian inference engine for R. Provides declarative '.num' model
+    compilation, certificate-checked graph rewrites, posterior sampling, LOO
+    cross-validation, prior sensitivity analysis, simulation-based calibration,
+    BridgeStan and 'brms' integration, and interrupt-safe R callbacks.
 License: Apache License (>= 2)
+URL: https://numenomics.com, https://github.com/Numenomics/numenomics
+BugReports: https://github.com/Numenomics/numenomics/issues
 Encoding: UTF-8
 Roxygen: list(markdown = TRUE)
 SystemRequirements: Cargo (rustc >= 1.101)

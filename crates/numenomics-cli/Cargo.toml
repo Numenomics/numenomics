@@ -5,6 +5,8 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+homepage.workspace = true
+documentation.workspace = true
 repository.workspace = true
 authors.workspace = true
 keywords.workspace = true
@@ -13,6 +15,15 @@ categories.workspace = true
 [[bin]]
 name = "numenomics"
 path = "src/main.rs"
+
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/numenomics-v{ version }-{ target }.tar.gz"
+bin-dir = "numenomics-v{ version }-{ target }/bin/{ bin }{ binary-ext }"
+pkg-fmt = "tgz"
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-url = "{ repo }/releases/download/v{ version }/numenomics-v{ version }-{ target }.zip"
+pkg-fmt = "zip"
 
 [dependencies]
 numenomics-cert = { path = "../numenomics-cert" }

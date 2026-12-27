@@ -13,6 +13,19 @@ The logo was painted by my [lovely mom](https://www.artandfun.net/).
 
 ## Quickstart by language
 
+### CLI & LSP
+
+Download prebuilt binaries (`numenomics`, `numenomics-lsp`, `numenomics-worker`, `numenomics-stan-worker`, plus `libnumenomics_ffi` and `include/numenomics.h`) for Linux (`x86_64`, `aarch64`), macOS (`arm64`), and Windows (`x86_64`) from [GitHub Releases](https://github.com/Numenomics/numenomics/releases) (tagged releases or the rolling `nightly` pre-release), or build from source:
+
+```bash
+# Quick install from the latest tagged GitHub release (Linux/macOS example):
+#   curl -fsSL https://github.com/Numenomics/numenomics/releases/latest/download/numenomics-v0.8.0-x86_64-unknown-linux-gnu.tar.gz | tar -xz
+# Or build from source:
+cargo build --profile dist -p numenomics-cli --bin numenomics -p numenomics-lsp --bin numenomics-lsp
+```
+
+`crates/numenomics-cli/Cargo.toml` also ships `[package.metadata.binstall]` metadata matching the GitHub Release archive layout for `cargo binstall numenomics-cli` once crates.io publishing is enabled.
+
 ### Rust
 
 ```rust
@@ -31,7 +44,13 @@ For custom log-density oracles, Cascade (`run_cascade_v06` / `run_cascade_v06_wi
 
 ### Python
 
-Build the PyO3 extension with `cd bindings/numenomics-py && maturin develop --release`:
+Install prebuilt universal `cp310-abi3` wheels (Python 3.10+) from PyPI:
+
+```bash
+pip install numenomics
+```
+
+Or build from source with `cd bindings/numenomics-py && maturin develop --release`:
 
 ```python
 import numenomics
@@ -42,7 +61,16 @@ funnel = numenomics.run_nuts_golden("neals_funnel", dim=10, n_chains=4, n_draws=
 
 ### R
 
-Install the R package from source (`R CMD INSTALL bindings/numenomics-r`, requires Cargo / `rustc >= 1.101`). Results convert directly to `posterior::draws_array`:
+Install prebuilt binaries from [Numenomics R-universe](https://numenomics.r-universe.dev) (no local Rust toolchain required on macOS/Windows/Ubuntu):
+
+```r
+install.packages(
+  "numenomics",
+  repos = c("https://numenomics.r-universe.dev", "https://cloud.r-project.org")
+)
+```
+
+Or install from a local checkout (`R CMD INSTALL bindings/numenomics-r`, requires Cargo / `rustc >= 1.101`; use `python3 scripts/stage_r_package.py --out /tmp/numenomics-r` to stage a standalone source tarball). Results convert directly to `posterior::draws_array`:
 
 ```r
 # Latest Cascade sampler on a BridgeStan-compiled model (returns constrained draws + lp__)
