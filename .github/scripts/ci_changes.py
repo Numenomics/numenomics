@@ -21,11 +21,26 @@ ALL_JOBS = (
     "lint",
     "msrv",
     "test_workspace",
+    "test_ppl",
     "test_vnext",
     "test_algo",
     "wasm",
     "bindings",
     "miri",
+)
+
+PPL_CRATES = frozenset(
+    {
+        "numenomics-model",
+        "numenomics-syntax",
+        "numenomics-ref",
+        "numenomics-cert",
+        "numenomics-passes",
+        "numenomics-lower",
+        "numenomics-stan-import",
+        "numenomics-lsp",
+        "numenomics-cli",
+    }
 )
 
 ROOT_TRIGGER_FILES = frozenset(
@@ -132,7 +147,7 @@ def compute_flags(root: pathlib.Path, base_sha: str, event_name: str) -> dict[st
     for name, pkg in pkgs.items():
         rel_dir = pathlib.Path(pkg["manifest_path"]).parent.relative_to(root).as_posix()
         crate_dirs.append((rel_dir + "/", name))
-    # Sort longest-prefix first so nested crates (e.g. numenomics-vnext/parallel) match accurately.
+    # Sort longest-prefix first so any nested crates match accurately.
     crate_dirs.sort(key=lambda item: -len(item[0]))
 
     rdeps: dict[str, set[str]] = {name: set() for name in pkgs}
@@ -172,13 +187,14 @@ def compute_flags(root: pathlib.Path, base_sha: str, event_name: str) -> dict[st
                 stack.append(nxt)
 
     has_workspace_rust = bool(affected)
-    workspace_non_algo_vnext = affected - {"numenomics-algo", "numenomics-vnext", "numenomics-vnext-parallel"}
+    workspace_non_algo_vnext = affected - {"numenomics-algo", "numenomics-vnext"} - PPL_CRATES
 
     return {
         "lint": has_workspace_rust,
         "msrv": has_workspace_rust,
         "test_workspace": bool(workspace_non_algo_vnext),
-        "test_vnext": "numenomics-vnext" in affected or "numenomics-vnext-parallel" in affected,
+        "test_ppl": bool(affected & PPL_CRATES),
+        "test_vnext": "numenomics-vnext" in affected,
         "test_algo": "numenomics-algo" in affected,
         "wasm": bool(affected & WASM_CRATES),
         "bindings": bindings_direct or bool(affected & BINDINGS_DEPS),

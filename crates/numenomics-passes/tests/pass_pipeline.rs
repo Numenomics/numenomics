@@ -1,4 +1,4 @@
-//! Gate 2 Vertical Slice & 3-Surface Conformance Suite (RFC-000 §9.2):
+//! Pass Pipeline & 3-Surface Conformance Suite (RFC-000 §9.2):
 //!
 //! 1. Byte-identical `Model` IR SHA-256 hashes across `.num`, R (`model({ ... })`),
 //!    and Python (`with model(...)`) via `export_num()`.
@@ -129,7 +129,7 @@ cat(export_num(schools))
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             // Runners without R (e.g. generic Rust workspace jobs) verify `.num == Python`;
-            // dedicated `ppl-v2-test` CI installs `r-base-core` and exercises all three surfaces.
+            // dedicated `ppl-test` / `test-ppl` CI installs `r-base-core` and exercises all three surfaces.
         }
         Err(err) => panic!("run Rscript: {err}"),
     }
@@ -171,7 +171,7 @@ print(export_num(m), end="")
         compile_source(&py_exported, &reg, Some("schools")).expect("compile Python export_num");
     let hash_py = model_py.content_hash();
 
-    // Hard Gate 2 assertion: byte-identical canonical .num AND byte-identical SHA-256 Model IR hash!
+    // Hard assertion: byte-identical canonical .num AND byte-identical SHA-256 Model IR hash!
     assert_eq!(
         py_exported, canon_num,
         "Python export_num must match canonical .num"
@@ -561,7 +561,7 @@ fn gate2_deterministically_rejects_corrupted_and_unsound_certificates() {
 }
 
 // ============================================================================
-// 5. GATE 4: PASS 5 AUTOMATIC NON-CENTERING ON HIERARCHICAL LOGISTIC FUNNEL
+// 5. PASS 5 AUTOMATIC NON-CENTERING ON HIERARCHICAL LOGISTIC FUNNEL
 // ============================================================================
 
 const SCHOOLS_LOGIT_NUM: &str = r"
@@ -747,7 +747,7 @@ fn gate4_pass5_automatic_non_centering_logistic_funnel() {
 }
 
 // ============================================================================
-// 6. GATE 5a: PASS 4 GDSEM/DFLVM LATENT-TO-SCALE NON-COLLAPSE GUARD
+// 6. PASS 4 GDSEM/DFLVM LATENT-TO-SCALE NON-COLLAPSE GUARD
 // ============================================================================
 
 const GDSEM_SCALE_NUM: &str = r"
@@ -866,7 +866,7 @@ fn gate5a_cert_rejects_leaked_var_in_dist_modifier() {
 }
 
 // ============================================================================
-// 7. GATE 5a: PASS 6 MULTI-DIMENSIONAL BIJECTORS & ANALYTIC GRADIENTS
+// 7. PASS 6 MULTI-DIMENSIONAL BIJECTORS & ANALYTIC GRADIENTS
 // ============================================================================
 
 const BIJECTORS_ORDERED_NUM: &str = r"
@@ -1042,7 +1042,7 @@ fn gate5a_pass6_ordered_simplex_zerosum_cholcorr_bijectors() {
 }
 
 // ============================================================================
-// 8. GATE 5a: EXPANDED SCALAR PRIORS PARITY vs `numenomics-ref` + FD GRAD
+// 8. EXPANDED SCALAR PRIORS PARITY vs `numenomics-ref` + FD GRAD
 // ============================================================================
 
 const EXPANDED_PRIORS_NUM: &str = r"

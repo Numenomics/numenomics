@@ -1,4 +1,4 @@
-//! Gate 10 Track 1: 30-Model Golden `.num` Corpus spanning all four North Stars
+//! 30-Model Golden `.num` Corpus spanning all four North Stars
 //! (*Statistical Rethinking 2e*, *BDA3*, *Regression and Other Stories*,
 //! *Bayesian Workflow*), Scholz/Aguilar/Fazio (`bayesfam`, R2D2M2, GDSEM),
 //! `brms`, `posteriordb`, and Tier 2 user extensibility (`fn`, `dist`, symbolic ODE).

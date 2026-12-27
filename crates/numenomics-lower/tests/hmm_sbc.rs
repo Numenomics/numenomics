@@ -1,4 +1,4 @@
-//! Gate 8 Track 2 tests:
+//! HMM SBC and large-scale compile/eval budget tests:
 //! 1. Pass 3 exact HMM marginalization live SBC calibration with verified rewrite
 //!    certificates on a label-identified 2-state HMM (`mu: ordered[State] ~ normal(0, 2)`
 //!    eliminating label switching via the Pass 6 `OrderedExp` bijector).

@@ -1,4 +1,4 @@
-//! Gate 7 Track 2 workflow conformance tests:
+//! Model comparison and prior-sensitivity workflow conformance tests:
 //! 1. PSIS-LOO, WAIC, `loo_compare`, and Yao et al. (2018) Bayesian `stacking_weights`
 //!    comparing a well-specified hierarchical schools model against a misspecified
 //!    tight-prior pooled model.

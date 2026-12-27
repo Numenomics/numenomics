@@ -1,4 +1,4 @@
-//! Gate 1 Conformance Suite: six canonical `.num` models (eight schools, horseshoe,
+//! Conformance suite: six canonical `.num` models (eight schools, horseshoe,
 //! GLMM, HMM, GP, BNN) + formatter round-trip hash parity + Day-1 trap rejections.
 
 use numenomics_model::{CheckErrorKind, Evaluator, FaultKind, Outcome};
@@ -815,7 +815,7 @@ model ar_sum[seq Time](x: real[Time]) {
 }
 
 // ============================================================================
-// GATE 4: APPLIED-STATS MODIFIERS (| trunc, | cens, | mi) + CDF/CCDF ACCURACY
+// APPLIED-STATS MODIFIERS (| trunc, | cens, | mi) + CDF/CCDF ACCURACY
 // ============================================================================
 
 #[test]

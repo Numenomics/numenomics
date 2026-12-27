@@ -1030,21 +1030,10 @@ dependencies = [
  "numenomics-ir",
  "numenomics-kernels",
  "numenomics-sbi",
- "numenomics-vnext-parallel",
+ "rayon",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
-]
-
-[[package]]
-name = "numenomics-vnext-parallel"
-version = "0.5.3"
-dependencies = [
- "numenomics-algo",
- "numenomics-cert-pdmp",
- "numenomics-ir",
- "numenomics-sbi",
- "rayon",
 ]
 
 [[package]]

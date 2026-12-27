@@ -4,11 +4,30 @@
 //! substream, so `par_map` returns bit-identical results with and without the `parallel`
 //! feature (Rayon) and for any worker count.
 
-#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
-pub use numenomics_vnext_parallel::{par_for_each_mut, par_map};
+#[cfg(feature = "parallel")]
+/// Map `f` over `0..n`, in parallel when the `parallel` feature is enabled.
+pub fn par_map<T, F>(n: usize, f: F) -> Vec<T>
+where
+    T: Send,
+    F: Fn(usize) -> T + Sync + Send,
+{
+    use rayon::prelude::*;
+    (0..n).into_par_iter().map(f).collect()
+}
+
+#[cfg(feature = "parallel")]
+/// Apply `f` to every element of `items` mutably, in parallel when enabled.
+pub fn par_for_each_mut<T, F>(items: &mut [T], f: F)
+where
+    T: Send,
+    F: Fn(usize, &mut T) + Sync + Send,
+{
+    use rayon::prelude::*;
+    items.par_iter_mut().enumerate().for_each(|(i, t)| f(i, t));
+}
 
 /// Map `f` over `0..n` (serial WASM-clean build).
-#[cfg(not(all(feature = "parallel", not(target_arch = "wasm32"))))]
+#[cfg(not(feature = "parallel"))]
 pub fn par_map<T, F>(n: usize, f: F) -> Vec<T>
 where
     T: Send,
@@ -18,7 +37,7 @@ where
 }
 
 /// Apply `f` to every element of `items` mutably (serial WASM-clean build).
-#[cfg(not(all(feature = "parallel", not(target_arch = "wasm32"))))]
+#[cfg(not(feature = "parallel"))]
 pub fn par_for_each_mut<T, F>(items: &mut [T], f: F)
 where
     T: Send,

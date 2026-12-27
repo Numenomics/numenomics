@@ -1,4 +1,4 @@
-//! Gate 5a Track 1 Conformance Suite: full core expressiveness closure spanning
+//! Expressiveness conformance suite: full core expressiveness closure spanning
 //! Statistical Rethinking 2e, BDA3, ROS, Bayesian Workflow, Scholz/Aguilar/Fazio
 //! (`bayesfam`, R2D2M2, GDSEM), `brms`, and `posteriordb`.
 

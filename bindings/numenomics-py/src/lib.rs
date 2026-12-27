@@ -587,7 +587,7 @@ fn run_stan_nuts<'py>(
 }
 
 // ---------------------------------------------------------------------------
-// PPL v2 native bindings (`.num` check/fmt/explain/sample/audit, Stan import, `.numfit` predict)
+// PPL native bindings (`.num` check/fmt/explain/sample/audit, Stan import, `.numfit` predict)
 // ---------------------------------------------------------------------------
 
 const PPL_AUDIT_TOL: f64 = 1e-10;

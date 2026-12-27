@@ -593,7 +593,7 @@ fn cli_bench_card_json_and_svg() {
 }
 
 #[test]
-fn gate9_zero_unsafe_across_all_ppl_v2_crates() {
+fn ppl_crates_contain_no_unsafe() {
     let workspace_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     let crates = [
         "numenomics-model",
@@ -644,7 +644,7 @@ fn gate9_zero_unsafe_across_all_ppl_v2_crates() {
     }
     assert!(
         violations.is_empty(),
-        "found forbidden `unsafe` in PPL v2 crates:\n{}",
+        "found forbidden `unsafe` in PPL crates:\n{}",
         violations.join("\n")
     );
 }
