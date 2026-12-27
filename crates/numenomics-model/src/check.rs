@@ -330,8 +330,10 @@ impl<'a> Checker<'a> {
     ) {
         match *support {
             Support::Real => {}
+            // Bounds are evaluated once per element of the variable, so a bound may index data by
+            // the plates the variable is declared under: `x[m]: interval(lo[m], hi[m])`.
             Support::Lower(e) | Support::Upper(e) => {
-                let ty = self.infer_expr(e, &[], false);
+                let ty = self.infer_expr(e, var_dims, false);
                 if ty.dtype != Dtype::Real && ty.dtype != Dtype::Int {
                     self.err(
                         CheckErrorKind::TypeMismatch,
@@ -359,7 +361,7 @@ impl<'a> Checker<'a> {
             }
             Support::Interval(lo, hi) => {
                 for bound in [lo, hi] {
-                    let ty = self.infer_expr(bound, &[], false);
+                    let ty = self.infer_expr(bound, var_dims, false);
                     if ty.dtype != Dtype::Real && ty.dtype != Dtype::Int {
                         self.err(
                             CheckErrorKind::TypeMismatch,

@@ -173,6 +173,66 @@ fn posterior_sbc_schools_pass4_and_logit_pass5() {
     assert!(report_logit.passed, "{summary_logit}");
 }
 
+/// Eight Schools: one observation per school, so the plate of `y` is the plate of `theta`.
+/// Doubling that plate would give `y_rep` its own schools instead of conditioning the same
+/// eight effects on both data sets.
+fn check_eight_schools(sigma_support: &str, eliminated: bool) {
+    let source = format!(
+        "model schools[School](y: real[School], sigma: {sigma_support}[School]) {{\n    \
+         mu ~ normal(0, 5)\n    tau: positive ~ half_normal(5)\n    plate j in School {{\n        \
+         theta[j] ~ normal(mu, tau)\n        observe y[j] ~ normal(theta[j], sigma[j])\n    }}\n}}\n"
+    );
+    let model = compile_source(&source, &ModuleRegistry::new(), None).expect("compile");
+    let plan = compile_plan(&model, CompileOptions::default()).expect("plan");
+    assert_eq!(plan.eliminations.len(), usize::from(eliminated));
+    assert_eq!(plan.non_centerings.len(), usize::from(!eliminated));
+
+    let data = BoundData::new()
+        .with_dim("School", 8)
+        .with_reals("y", vec![28.0, 8.0, -3.0, 7.0, -1.0, 1.0, 18.0, 12.0])
+        .with_reals("sigma", vec![15.0, 10.0, 16.0, 11.0, 9.0, 11.0, 10.0, 18.0]);
+    let cfg = PosteriorSbcConfig {
+        n_sims: 100,
+        // Every eighth draw starts a simulation, which keeps the ranks close to independent.
+        baseline_sample: SampleConfig {
+            n_chains: 4,
+            n_warmup: 400,
+            n_draws: 200,
+            seed: 11,
+        },
+        refit_sample: SampleConfig {
+            n_chains: 2,
+            n_warmup: 300,
+            n_draws: 200,
+            seed: 12,
+        },
+        ..posterior_sbc_cfg(0, 0)
+    };
+    let report = run_posterior_sbc(&model, &data, &cfg).expect("posterior SBC");
+    let text = report.to_text();
+    assert_eq!(report.n_failed_sims, 0, "{text}");
+    assert_eq!(report.certificates_verified, 1, "{text}");
+    assert!(report.passed, "{text}");
+    let names: Vec<&str> = report.quantities.iter().map(|q| q.name.as_str()).collect();
+    assert!(
+        names.contains(&"theta[7]") && !names.contains(&"theta[8]"),
+        "{names:?}"
+    );
+    // The refit sees twice the data, so it must be tighter than `p(theta | y_obs)`.
+    let theta = report.quantities.iter().find(|q| q.name == "theta[4]");
+    assert!(theta.is_some_and(|q| q.contraction > 0.1), "{text}");
+}
+
+#[test]
+fn eight_schools_ranks_are_uniform_with_eliminated_effects() {
+    check_eight_schools("positive", true);
+}
+
+#[test]
+fn eight_schools_ranks_are_uniform_with_non_centered_effects() {
+    check_eight_schools("real", false);
+}
+
 fn check_normal_predict_trinity(sample_cfg: &SampleConfig) {
     let mut schools_dims = BTreeMap::new();
     schools_dims.insert("School".to_owned(), 4);

@@ -9,18 +9,18 @@
 //!   parameter rejection bounds during forward prior-predictive simulation.
 
 use crate::cascade::{SampleConfig, sample_posterior};
-use crate::effects::{Condition, PointwiseLogLik, PriorPredictive, PriorPredictiveSample};
+use crate::effects::{
+    Condition, PointwiseLogLik, PriorPredictive, PriorPredictiveSample, draw_to_param_env,
+};
+use crate::replicate::ReplicatedModel;
 use numenomics_cert::verify_certificate;
 use numenomics_core::rng::{PhaseDomain, Substream};
-use numenomics_model::{
-    Atom, DimId, DimKind, Draw, Dtype, ExprId, ExprKind, FactorKind, FactorRole, Model, Size,
-    Support, VarDecl, VarKind,
-};
+use numenomics_model::{DimId, Draw, Dtype, Model, Size, VarDecl, VarKind};
 use numenomics_passes::{BoundData, CompileOptions, CompiledPlan, ReducedPosterior, compile_plan};
 use numenomics_ref::{DataEnv, ParamEnv};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::f64::consts::LN_2;
 use std::fmt::{self, Write as _};
 use std::time::Instant;
@@ -38,7 +38,7 @@ pub const JOINT_LOG_LIK_NAME: &str = "joint_log_lik";
 ///
 /// Bump it whenever a change to the simulation loop, tie-breaking, tracked quantities, or
 /// statistics alters the report for a fixed model, data, and configuration.
-pub const SBC_ABI_VERSION: u32 = 1;
+pub const SBC_ABI_VERSION: u32 = 2;
 
 /// Configuration for [`run_sbc`].
 #[derive(Debug, Clone)]
@@ -541,13 +541,15 @@ pub fn run_sbc(
 /// `model` conditioned on `observed_data`.
 ///
 /// Draws baseline reference parameters `theta* ~ p(theta | y_obs)`, simulates
-/// replicated datasets `y_rep ~ p(y | theta*)`, refits on the exact augmented
-/// dataset `(y_obs, y_rep)` via [`ReducedPosterior::bind`], and tests uniformity
-/// of the randomized tie-broken ranks of `theta*` (and optionally replicated
-/// `joint_log_lik`) among the refit posterior draws.
+/// replicated datasets `y_rep ~ p(y | theta*)`, refits `p(theta | y_obs, y_rep)` with the
+/// same latent `theta` for both datasets, and tests uniformity of the randomized
+/// tie-broken ranks of `theta*` (and optionally replicated `joint_log_lik`) among the
+/// refit posterior draws.
 ///
-/// Currently supports exchangeable `Set`-dim (or non-`Seq` `Nested`) observation
-/// plates whose dynamic size can be doubled cleanly.
+/// Every observed factor needs an exchangeable plate: a `Set` dimension, or a `Nested` one
+/// without a `Seq` parent. The plate may also index parameters, as in Eight Schools.
+/// `certificates_verified` counts the rewrites of `model` itself; the certificates of the
+/// refit model are verified too.
 ///
 /// # Errors
 /// Returns an error string if configuration is invalid, compilation or certificate
@@ -561,16 +563,17 @@ pub fn run_posterior_sbc(
     validate_posterior_config(config)?;
     let started = Instant::now();
 
-    let obs_plate = identify_obs_plate(model, observed_data)?;
-    let plan = compile_plan(
-        model,
-        CompileOptions {
-            optimize: config.optimize_level,
-            certified: true,
-        },
-    )
-    .map_err(|e| format!("Posterior SBC compile_plan failed: {e}"))?;
+    let options = CompileOptions {
+        optimize: config.optimize_level,
+        certified: true,
+    };
+    let plan = compile_plan(model, options)
+        .map_err(|e| format!("Posterior SBC compile_plan failed: {e}"))?;
     let certificates_verified = verify_plan_certificates(&plan)?;
+    let replicated = ReplicatedModel::build(model)?;
+    let replicated_plan = compile_plan(&replicated.model, options)
+        .map_err(|e| format!("Posterior SBC compile_plan of the replicated model failed: {e}"))?;
+    verify_plan_certificates(&replicated_plan)?;
     let orig_dim = count_state_coords(
         &plan.pre_density.state_vars,
         &plan.model,
@@ -616,10 +619,10 @@ pub fn run_posterior_sbc(
     let ctx = PosteriorSimCtx {
         model,
         cond_model: &cond_model,
-        plan: &plan,
+        replicated: &replicated,
+        replicated_plan: &replicated_plan,
         observed_data,
         observed_ref: &observed_ref,
-        obs_plate: &obs_plate,
         empty_params: &empty_params,
         tracked_specs: &tracked_specs,
         config,
@@ -830,19 +833,13 @@ fn bound_to_ref_data(bound: &BoundData) -> DataEnv {
     }
 }
 
-struct ObsPlateInfo {
-    dims: BTreeSet<DimId>,
-    dim_names: Vec<String>,
-    target_names: BTreeSet<String>,
-}
-
 struct PosteriorSimCtx<'a> {
     model: &'a Model,
     cond_model: &'a Model,
-    plan: &'a CompiledPlan,
+    replicated: &'a ReplicatedModel,
+    replicated_plan: &'a CompiledPlan,
     observed_data: &'a BoundData,
     observed_ref: &'a DataEnv,
-    obs_plate: &'a ObsPlateInfo,
     empty_params: &'a ParamEnv,
     tracked_specs: &'a [TrackedParamSpec],
     config: &'a PosteriorSbcConfig,
@@ -945,104 +942,6 @@ fn select_thinned_indices(n_avail: usize, n_needed: usize) -> Vec<usize> {
     }
 }
 
-fn identify_obs_plate(model: &Model, observed_data: &BoundData) -> Result<ObsPlateInfo, String> {
-    let mut obs_dims = BTreeSet::new();
-    let mut obs_target_names = BTreeSet::new();
-
-    for factor in &model.factors {
-        let FactorKind::Dist {
-            value,
-            role: FactorRole::Observed,
-            ..
-        } = &factor.kind
-        else {
-            continue;
-        };
-        for &dim_id in &factor.plates {
-            obs_dims.insert(dim_id);
-        }
-        if let Some(vid) = root_var_id(model, *value)
-            && let Some(var) = model.var(vid)
-        {
-            obs_target_names.insert(var.name.clone());
-            for &dim_id in &var.ty.dims {
-                obs_dims.insert(dim_id);
-            }
-        }
-    }
-
-    if obs_target_names.is_empty() {
-        return Err(format!(
-            "model `{}` has no observed likelihood factors for Posterior SBC",
-            model.name
-        ));
-    }
-    if obs_dims.is_empty() {
-        return Err(
-            "Posterior SBC currently supports exchangeable Set-dim observation plates; \
-             model has scalar observed data with no observation plate"
-                .to_owned(),
-        );
-    }
-
-    let mut obs_dim_names = Vec::with_capacity(obs_dims.len());
-    for &dim_id in &obs_dims {
-        let dim = model
-            .dim(dim_id)
-            .ok_or_else(|| format!("unknown observation dimension {dim_id:?}"))?;
-        match &dim.kind {
-            DimKind::Seq => {
-                return Err(format!(
-                    "Posterior SBC currently supports exchangeable Set-dim observation plates, \
-                     not Seq dimension `{}`",
-                    dim.name
-                ));
-            }
-            DimKind::Nested { parent, .. }
-                if model
-                    .dim(*parent)
-                    .is_some_and(|parent_dim| matches!(parent_dim.kind, DimKind::Seq)) =>
-            {
-                return Err(format!(
-                    "Posterior SBC does not support observation dimension `{}` nested under Seq parent",
-                    dim.name
-                ));
-            }
-            DimKind::Set | DimKind::Nested { .. } => {}
-        }
-        let Size::Dynamic(dyn_name) = &dim.size else {
-            return Err(format!(
-                "Posterior SBC requires dynamic observation dimension, found static `{}`",
-                dim.name
-            ));
-        };
-        if !observed_data.dim_sizes.contains_key(dyn_name) {
-            return Err(format!(
-                "Posterior SBC missing observed dimension size for `{dyn_name}`"
-            ));
-        }
-        obs_dim_names.push(dyn_name.clone());
-    }
-
-    Ok(ObsPlateInfo {
-        dims: obs_dims,
-        dim_names: obs_dim_names,
-        target_names: obs_target_names,
-    })
-}
-
-fn root_var_id(model: &Model, expr: ExprId) -> Option<numenomics_model::VarId> {
-    let node = model.exprs.get(expr)?;
-    match &node.kind {
-        ExprKind::Atom {
-            atom: Atom::Ref(vid),
-            ..
-        } => Some(*vid),
-        ExprKind::Gather { source, .. } => root_var_id(model, *source),
-        _ => None,
-    }
-}
-
 fn build_conditioned_likelihood_model(model: &Model) -> Result<Model, String> {
     let mut cond = Condition::new();
     for var in &model.vars {
@@ -1077,124 +976,6 @@ fn build_cond_data_env(model: &Model, observed_ref: &DataEnv, params: &ParamEnv)
     cond_data
 }
 
-fn build_augmented_data(
-    model: &Model,
-    observed_data: &BoundData,
-    y_rep: &BTreeMap<String, Vec<f64>>,
-    obs_plate: &ObsPlateInfo,
-) -> Result<BoundData, String> {
-    let mut aug = observed_data.clone();
-    for dyn_name in &obs_plate.dim_names {
-        let orig_len = observed_data.dim_sizes[dyn_name];
-        let doubled = orig_len
-            .checked_mul(2)
-            .ok_or_else(|| format!("dimension `{dyn_name}` overflow when doubled"))?;
-        aug.dim_sizes.insert(dyn_name.clone(), doubled);
-    }
-
-    for var in &model.vars {
-        if var.kind != VarKind::Data {
-            continue;
-        }
-        let obs_axes: Vec<usize> = var
-            .ty
-            .dims
-            .iter()
-            .enumerate()
-            .filter_map(|(axis, did)| obs_plate.dims.contains(did).then_some(axis))
-            .collect();
-        if obs_axes.is_empty() {
-            continue;
-        }
-        if obs_axes.len() > 1 {
-            return Err(format!(
-                "Posterior SBC does not yet support data variable `{}` indexed by multiple observation dimensions",
-                var.name
-            ));
-        }
-        let axis = obs_axes[0];
-        let shape: Vec<usize> = var
-            .ty
-            .dims
-            .iter()
-            .map(|&did| resolve_dim_len(model, did, &observed_data.dim_sizes))
-            .collect();
-        let is_target = obs_plate.target_names.contains(&var.name);
-        let is_int = matches!(var.ty.dtype, Dtype::Int | Dtype::Index(_));
-
-        if is_int {
-            let base = observed_data
-                .ints
-                .get(&var.name)
-                .ok_or_else(|| format!("missing observed integer data `{}`", var.name))?;
-            let tail: Vec<i64> = if is_target {
-                let raw_rep = y_rep
-                    .get(&var.name)
-                    .ok_or_else(|| format!("missing replicated data `{}`", var.name))?;
-                #[allow(clippy::cast_possible_truncation)]
-                raw_rep.iter().map(|&v| v.round() as i64).collect()
-            } else {
-                base.clone()
-            };
-            let merged = concat_along_axis(base, &tail, &shape, axis)?;
-            aug.ints.insert(var.name.clone(), merged);
-        } else {
-            let base = observed_data
-                .reals
-                .get(&var.name)
-                .ok_or_else(|| format!("missing observed real data `{}`", var.name))?;
-            let tail = if is_target {
-                y_rep
-                    .get(&var.name)
-                    .ok_or_else(|| format!("missing replicated data `{}`", var.name))?
-                    .as_slice()
-            } else {
-                base.as_slice()
-            };
-            let merged = concat_along_axis(base, tail, &shape, axis)?;
-            aug.reals.insert(var.name.clone(), merged);
-        }
-    }
-
-    Ok(aug)
-}
-
-fn concat_along_axis<T: Copy>(
-    first: &[T],
-    second: &[T],
-    shape: &[usize],
-    axis: usize,
-) -> Result<Vec<T>, String> {
-    if first.len() != second.len() {
-        return Err(format!(
-            "cannot concatenate arrays of mismatched lengths {} and {}",
-            first.len(),
-            second.len()
-        ));
-    }
-    let outer: usize = shape[..axis].iter().product();
-    let inner: usize = shape[axis..].iter().product();
-    if outer.saturating_mul(inner) != first.len() {
-        return Err(format!(
-            "array length {} does not match shape {shape:?}",
-            first.len()
-        ));
-    }
-    let mut out = Vec::with_capacity(first.len() * 2);
-    if outer <= 1 {
-        out.extend_from_slice(first);
-        out.extend_from_slice(second);
-    } else {
-        for block in 0..outer {
-            let start = block * inner;
-            let end = start + inner;
-            out.extend_from_slice(&first[start..end]);
-            out.extend_from_slice(&second[start..end]);
-        }
-    }
-    Ok(out)
-}
-
 fn run_single_posterior_sim(
     ctx: &PosteriorSimCtx<'_>,
     sim_idx: usize,
@@ -1210,7 +991,7 @@ fn run_single_posterior_sim(
     let theta_params = draw_to_param_env(ctx.model, theta_draw, ctx.empty_params);
     let cond_data = build_cond_data_env(ctx.model, ctx.observed_ref, &theta_params);
 
-    let (rep_ref, aug_bound, out) = match simulate_and_refit(ctx, sim_idx, sim_seed, &cond_data) {
+    let (rep_ref, out) = match simulate_and_refit(ctx, sim_idx, sim_seed, &cond_data) {
         Ok(tuple) => tuple,
         Err(msg) => {
             state.n_failed_sims += 1;
@@ -1218,7 +999,6 @@ fn run_single_posterior_sim(
             return;
         }
     };
-    let _ = aug_bound;
     state.reduced_dim = out.reduced_dim;
     state.max_rank = out.reconstructed_draws.len();
     state.total_divergences += out.divergences;
@@ -1277,14 +1057,16 @@ fn simulate_and_refit(
     sim_idx: usize,
     sim_seed: u64,
     cond_data: &DataEnv,
-) -> Result<(DataEnv, BoundData, crate::cascade::SampleOutput), String> {
+) -> Result<(DataEnv, crate::cascade::SampleOutput), String> {
     let pp = PriorPredictive
         .sample(ctx.cond_model, cond_data, sim_seed)
         .map_err(|msg| format!("sim {sim_idx} y_rep simulation failed: {msg}"))?;
     let (_, rep_ref) = build_sim_data(ctx.model, ctx.observed_data, ctx.observed_ref, &pp.y_sim);
-    let aug_bound = build_augmented_data(ctx.model, ctx.observed_data, &pp.y_sim, ctx.obs_plate)
+    let both = ctx
+        .replicated
+        .bind(ctx.observed_data, &pp.y_sim)
         .map_err(|msg| format!("sim {sim_idx} augment failed: {msg}"))?;
-    let aug_post = ReducedPosterior::bind(ctx.plan.clone(), &aug_bound)
+    let aug_post = ReducedPosterior::bind(ctx.replicated_plan.clone(), &both)
         .map_err(|msg| format!("sim {sim_idx} augmented bind failed: {msg}"))?;
     let refit_cfg = SampleConfig {
         n_chains: ctx.config.refit_sample.n_chains,
@@ -1294,7 +1076,7 @@ fn simulate_and_refit(
     };
     let out = sample_posterior(&aug_post, &refit_cfg, &ctx.model.name)
         .map_err(|msg| format!("sim {sim_idx} refit sampling failed: {msg}"))?;
-    Ok((rep_ref, aug_bound, out))
+    Ok((rep_ref, out))
 }
 
 fn eval_draws_joint_ll(
@@ -1473,22 +1255,6 @@ fn build_sim_data(
         }
     }
     (sim_bound, sim_ref)
-}
-
-fn draw_to_param_env(model: &Model, draw: &Draw, fallback: &ParamEnv) -> ParamEnv {
-    let mut reals = draw.values.clone();
-    let mut discrete = fallback.discrete.clone();
-    for var in &model.vars {
-        if var.kind == VarKind::Param
-            && matches!(var.ty.support, Support::Finite(_))
-            && let Some(vals) = reals.remove(&var.name)
-        {
-            #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
-            let indices: Vec<usize> = vals.into_iter().map(|v| v.round() as usize).collect();
-            discrete.insert(var.name.clone(), indices);
-        }
-    }
-    ParamEnv { reals, discrete }
 }
 
 fn lookup_param_value(params: &ParamEnv, var_name: &str, elem_index: usize) -> Option<f64> {

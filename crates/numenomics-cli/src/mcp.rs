@@ -7,11 +7,12 @@
 //! `tools/call` remains enabled for all 17 tools.
 
 use crate::atomic_write::write_atomic;
-use crate::doc::doc_json;
+use crate::doc::{distribution_names, doc_json};
 use crate::sbc_cache::SbcRun;
 use crate::{
-    audit_model_json, bound_to_ref_data, check_source_json, explain_model_json,
-    load_json_value_data, sample_model_json_with_fit,
+    DEFAULT_IMPORT_MODEL, audit_model_json, bound_to_ref_data, check_source_json, compile_text,
+    explain_model_json, import_stan_json, load_json_value_data, parse_primed_bounds,
+    sample_model_json_with_fit,
 };
 use numenomics_lower::effects::PriorPredictive;
 use numenomics_lower::{
@@ -20,8 +21,7 @@ use numenomics_lower::{
 };
 use numenomics_model::{CanonicalEncoder, ContentHash, Model};
 use numenomics_passes::{BoundData, PlanCache};
-use numenomics_stan_import::import_stan;
-use numenomics_syntax::{ModuleRegistry, compile_source, format_source};
+use numenomics_syntax::format_source;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, Write};
@@ -40,9 +40,6 @@ const MAX_WAIT_TIMEOUT_MS: u64 = 45_000;
 
 /// Finished `num_sample` jobs kept for `num_job_status`. Running jobs do not count.
 const MAX_FINISHED_MCP_JOBS: usize = 128;
-
-/// Maximum scalar parameter summaries included by `numenomics_lower::sample_posterior`.
-const MAX_SUMMARIES: usize = 16;
 
 /// Tool discovery tier controlling inclusion in `tools/list`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -370,6 +367,58 @@ fn wait_for_job(slot: &Arc<JobSlot>, timeout_ms: u64) -> (Value, bool) {
     snapshot_record(&rec, None)
 }
 
+/// Split R-hat above which chains disagree too much to report (Vehtari et al. 2021 use 1.01).
+const RHAT_LIMIT: f64 = 1.05;
+
+/// Bulk ESS per chain below which Vehtari et al. (2021) call R-hat itself unreliable.
+const MIN_ESS_PER_CHAIN: f64 = 100.0;
+
+/// Next step for a finished `num_sample`: the worst convergence problem, or validation.
+fn sample_next_hint(result: &Value) -> String {
+    let n_chains = result["n_chains"].as_f64().unwrap_or(4.0);
+    let worst = |field: &str, sign: f64| {
+        result["summaries"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|s| Some((s["name"].as_str()?, s[field].as_f64()?)))
+            .max_by(|a, b| (sign * a.1).total_cmp(&(sign * b.1)))
+    };
+
+    let mut problems = Vec::new();
+    if let Some(n) = result["divergences"].as_u64().filter(|&n| n > 0) {
+        problems.push(format!("{n} divergences"));
+    }
+    if let Some((name, rhat)) = worst("rhat", 1.0).filter(|w| w.1 > RHAT_LIMIT) {
+        problems.push(format!(
+            "max R-hat {rhat:.2} (`{name}`) exceeds {RHAT_LIMIT}"
+        ));
+    }
+    // Constants have neither spread nor R-hat. Spread without R-hat means stuck chains.
+    if let Some(name) = result["summaries"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|s| s["rhat"].is_null() && s["sd"].as_f64().is_some_and(|sd| sd > 0.0))
+        .and_then(|s| s["name"].as_str())
+    {
+        problems.push(format!("R-hat of `{name}` is undefined"));
+    }
+    let min_ess = MIN_ESS_PER_CHAIN * n_chains;
+    if let Some((name, ess)) = worst("ess_bulk", -1.0).filter(|w| w.1 < min_ess) {
+        problems.push(format!(
+            "min bulk ESS {ess:.0} (`{name}`) is below {min_ess:.0}"
+        ));
+    }
+    if problems.is_empty() {
+        return "Converged: no divergences, R-hat and bulk ESS within limits. Validate with num_audit, num_loo or num_priorsense via num_tool_call.".to_owned();
+    }
+    format!(
+        "Do not use this fit: {}. Re-run num_sample with more `warmup` and `draws`; if it persists, inspect geometry with num_explain or verify rewrites with num_audit via num_tool_call.",
+        problems.join("; ")
+    )
+}
+
 fn snapshot_record(rec: &JobRecord, deduplicated: Option<bool>) -> (Value, bool) {
     let elapsed_ms = rec
         .finished_at
@@ -389,15 +438,10 @@ fn snapshot_record(rec: &JobRecord, deduplicated: Option<bool>) -> (Value, bool)
         ),
         JobState::Completed => {
             let mut val = rec.result.clone().unwrap_or_else(|| json!({}));
-            let divergences = val.get("divergences").and_then(Value::as_u64).unwrap_or(0);
-            let next = if divergences > 0 {
-                "Divergences detected; run num_explain to inspect geometry and num_audit via num_tool_call to verify rewrites."
-            } else {
-                "Fit is divergence-free; run num_audit or num_prior_predictive via num_tool_call to validate assumptions."
-            };
+            let next = sample_next_hint(&val);
             if let Some(obj) = val.as_object_mut() {
                 obj.insert("ok".to_owned(), Value::Bool(true));
-                obj.insert("next".to_owned(), Value::String(next.to_owned()));
+                obj.insert("next".to_owned(), Value::String(next));
             }
             (val, false)
         }
@@ -1049,8 +1093,11 @@ fn tool_num_check(args: &Value) -> (Value, bool) {
     let (ok, mut doc) = check_source_json(source, model, None);
     let next = if ok {
         "Run num_explain to inspect dimension reduction and certificates, or num_sample to fit."
-    } else if doc.to_string().contains("N30") {
-        "Guard sequence lag indexing with select(t > 0, init, ...) and re-run num_check."
+    } else if doc["diagnostics"]
+        .as_array()
+        .is_some_and(|diags| diags.iter().any(|d| d["code"] == "N30"))
+    {
+        "Guard sequence lag indexing with select(t == 0, init, trans[z[t - 1]]) and re-run num_check."
     } else {
         "Fix the reported diagnostic and re-run num_check."
     };
@@ -1458,13 +1505,9 @@ fn tool_num_predict(args: &Value) -> (Value, bool) {
         Ok(f) => f,
         Err(msg) => return (error_doc(&msg), true),
     };
-    let model = match compile_source(
-        &fit.num_source,
-        &ModuleRegistry::new(),
-        Some(&fit.model_name),
-    ) {
+    let model = match compile_text(&fit.num_source, Some(&fit.model_name), "fit") {
         Ok(m) => m,
-        Err(err) => return (error_doc(&err.to_string()), true),
+        Err(msg) => return (error_doc(&msg), true),
     };
     let mut newdata = match PredictData::from_json_value(newdata_val, &model) {
         Ok(d) => d,
@@ -1512,13 +1555,9 @@ fn tool_num_loo(args: &Value) -> (Value, bool) {
     let Some(data_val) = args.get("data") else {
         return (error_doc("missing required argument `data`"), true);
     };
-    let model = match compile_source(
-        &fit.num_source,
-        &ModuleRegistry::new(),
-        Some(&fit.model_name),
-    ) {
+    let model = match compile_text(&fit.num_source, Some(&fit.model_name), "fit") {
         Ok(m) => m,
-        Err(err) => return (error_doc(&err.to_string()), true),
+        Err(msg) => return (error_doc(&msg), true),
     };
     let bound = match load_json_value_data(data_val, &model) {
         Ok(b) => b,
@@ -1568,13 +1607,9 @@ fn tool_num_priorsense(args: &Value) -> (Value, bool) {
         Ok(a) => a,
         Err(msg) => return (error_doc(&msg), true),
     };
-    let model = match compile_source(
-        &fit.num_source,
-        &ModuleRegistry::new(),
-        Some(&fit.model_name),
-    ) {
+    let model = match compile_text(&fit.num_source, Some(&fit.model_name), "fit") {
         Ok(m) => m,
-        Err(err) => return (error_doc(&err.to_string()), true),
+        Err(msg) => return (error_doc(&msg), true),
     };
     let bound = match load_json_value_data(data_val, &model) {
         Ok(b) => b,
@@ -1746,7 +1781,10 @@ fn parse_sbc_config(args: &Value) -> Result<(SbcConfig, SbcMode), String> {
             ));
         }
     };
-    let primed_bounds = parse_primed_bounds(args)?;
+    let primed_bounds = match args.get("primedBounds") {
+        None | Some(Value::Null) => BTreeMap::new(),
+        Some(doc) => parse_primed_bounds(doc, "primedBounds")?,
+    };
 
     Ok((
         SbcConfig {
@@ -1762,43 +1800,6 @@ fn parse_sbc_config(args: &Value) -> Result<(SbcConfig, SbcMode), String> {
         },
         mode,
     ))
-}
-
-fn parse_primed_bounds(args: &Value) -> Result<BTreeMap<String, (f64, f64)>, String> {
-    let mut bounds = BTreeMap::new();
-    let Some(val) = args.get("primedBounds") else {
-        return Ok(bounds);
-    };
-    if val.is_null() {
-        return Ok(bounds);
-    }
-    let obj = val.as_object().ok_or_else(|| {
-        "`primedBounds` must be a JSON object mapping param -> [lo, hi]".to_owned()
-    })?;
-    for (param, entry) in obj {
-        let arr = entry
-            .as_array()
-            .ok_or_else(|| format!("`primedBounds.{param}` must be a 2-element array [lo, hi]"))?;
-        if arr.len() != 2 {
-            return Err(format!(
-                "`primedBounds.{param}` must have exactly 2 elements [lo, hi], got {}",
-                arr.len()
-            ));
-        }
-        let lo = arr[0]
-            .as_f64()
-            .ok_or_else(|| format!("`primedBounds.{param}[0]` must be a finite number"))?;
-        let hi = arr[1]
-            .as_f64()
-            .ok_or_else(|| format!("`primedBounds.{param}[1]` must be a finite number"))?;
-        if !(lo.is_finite() && hi.is_finite() && lo <= hi) {
-            return Err(format!(
-                "`primedBounds.{param}` must be finite with lo <= hi, got [{lo}, {hi}]"
-            ));
-        }
-        bounds.insert(param.clone(), (lo, hi));
-    }
-    Ok(bounds)
 }
 
 fn tool_num_audit(plans: &mut PlanCache, args: &Value) -> (Value, bool) {
@@ -1852,28 +1853,15 @@ fn tool_num_import_stan(args: &Value) -> (Value, bool) {
         Ok(s) => s,
         Err(msg) => return (error_doc(&msg), true),
     };
-    let model_name = optional_str(args, "model").unwrap_or("imported_model");
-    let module = optional_str(args, "module");
-
-    match import_stan(stan_source, model_name, module) {
-        Ok(imported) => {
-            let hash = imported.model.content_hash().to_hex();
-            (
-                json!({
-                    "ok": true,
-                    "model": imported.model.name,
-                    "module": imported.model.module,
-                    "hash": hash,
-                    "model_hash": hash,
-                    "num_source": imported.num_source,
-                    "evidence": imported.evidence,
-                    "warnings": imported.warnings,
-                    "next": "Imported with Evidence::Assumed; run num_explain and num_audit to verify equivalence and certificates.",
-                }),
-                false,
-            )
+    let model_name = optional_str(args, "model").unwrap_or(DEFAULT_IMPORT_MODEL);
+    match import_stan_json(stan_source, model_name, optional_str(args, "module")) {
+        Ok(mut doc) => {
+            doc["next"] = json!(
+                "Imported with Evidence::Assumed; run num_explain and num_audit to verify equivalence and certificates."
+            );
+            (doc, false)
         }
-        Err(err) => (error_doc(&err.to_string()), true),
+        Err(msg) => (error_doc(&msg), true),
     }
 }
 
@@ -1911,21 +1899,15 @@ fn tool_num_capabilities() -> (Value, bool) {
                 "optimizeRange": [0, 7],
                 "certifiedByDefault": true,
             },
-            "distributions": [
-                "normal", "half_normal", "student_t", "half_student_t", "cauchy", "half_cauchy",
-                "exponential", "gamma", "inv_gamma", "beta", "uniform", "log_normal",
-                "bernoulli", "bernoulli_logit", "binomial", "binomial_logit",
-                "poisson", "poisson_log", "categorical", "categorical_logit",
-                "dirichlet", "mv_normal", "mv_normal_chol", "mv_normal_prec", "lkj_corr_chol"
-            ],
-            "importers": ["stan", "brms", "pymc"],
+            "distributions": distribution_names(),
+            // Source formats of `num_import_stan`, the only importer this server exposes.
+            "importers": ["stan", "brms"],
             "tools": {
                 "eager": eager,
                 "lazy": lazy,
             },
             "limits": {
                 "maxWaitTimeoutMs": MAX_WAIT_TIMEOUT_MS,
-                "maxSummaries": MAX_SUMMARIES,
                 "maxFinishedJobs": MAX_FINISHED_MCP_JOBS,
                 "asyncJobsSupported": true,
                 "idempotencyKey": "clientRequestId",
@@ -1940,7 +1922,7 @@ fn tool_num_capabilities() -> (Value, bool) {
 fn compile_inline_model(args: &Value) -> Result<Model, String> {
     let source = required_str(args, "source")?;
     let entry_model = optional_str(args, "model");
-    compile_source(source, &ModuleRegistry::new(), entry_model).map_err(|e| e.to_string())
+    compile_text(source, entry_model, "source")
 }
 
 fn required_str<'a>(args: &'a Value, field: &str) -> Result<&'a str, String> {
@@ -1994,7 +1976,7 @@ model tiny[Obs](y: real[Obs]) {
 
     fn request(edit: impl FnOnce(&mut SampleJobRequest)) -> SampleJobRequest {
         let mut req = SampleJobRequest {
-            model: compile_source(SOURCE, &ModuleRegistry::new(), None).expect("compile"),
+            model: compile_text(SOURCE, None, "tiny").expect("compile"),
             num_source: SOURCE.to_owned(),
             bound: BoundData::new()
                 .with_dim("Obs", 2)

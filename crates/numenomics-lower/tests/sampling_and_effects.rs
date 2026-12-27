@@ -118,10 +118,10 @@ fn gate3_schools_10003_to_3_cascade_nuts_end_to_end() {
     for s in &out.summaries {
         assert!(s.mean.is_finite(), "{} mean not finite", s.name);
         assert!(s.sd.is_finite(), "{} sd not finite", s.name);
-        assert!(s.ess_bulk.is_finite(), "{} ess not finite", s.name);
+        assert!(s.ess_bulk.is_some(), "{} ess undefined", s.name);
         assert!(
-            s.rhat.is_finite() && s.rhat < 1.15,
-            "{} rhat too high: {}",
+            s.rhat.is_some_and(|r| r < 1.15),
+            "{} rhat too high: {:?}",
             s.name,
             s.rhat
         );

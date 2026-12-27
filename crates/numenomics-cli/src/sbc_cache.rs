@@ -41,7 +41,17 @@ impl SbcRun {
             }
             SbcMode::Posterior => Ok(Self::Posterior(PosteriorSbcConfig {
                 n_sims: cfg.n_sims,
-                baseline_sample: cfg.sample.clone(),
+                // Each simulation starts from a baseline draw. Ranks are independent only if these
+                // draws are, so run a long baseline and keep every tenth draw or fewer.
+                baseline_sample: SampleConfig {
+                    n_warmup: cfg.sample.n_warmup.max(500),
+                    n_draws: cfg.sample.n_draws.max(
+                        cfg.n_sims
+                            .saturating_mul(10)
+                            .div_ceil(cfg.sample.n_chains.max(1)),
+                    ),
+                    ..cfg.sample.clone()
+                },
                 refit_sample: cfg.sample,
                 optimize_level: cfg.optimize_level,
                 include_joint_log_lik: cfg.include_joint_log_lik,

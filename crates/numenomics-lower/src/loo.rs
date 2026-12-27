@@ -10,18 +10,37 @@
 //! - **Power-Scaling Sensitivity** ([`power_scale_sensitivity`]): Kallioinen et al.
 //!   (2024) `priorsense` importance-sampling diagnostics distinguishing well-identified
 //!   parameters from prior-data conflict and weak-likelihood / prior dominance.
+//!
+//! # Power-scaling sensitivity
+//!
+//! The posterior is perturbed to `p(theta | y) * c(theta)^(a - 1)` for `a` in
+//! `{1 / alpha, alpha}`, where `c` is either the likelihood or the *top-level* prior. In a
+//! hierarchical prior `p(theta | phi) p(phi)` only `p(phi)` is scaled: scaling the
+//! intermediate level too would move `theta` twice (Kallioinen et al., Section 2.2).
+//!
+//! The change of each marginal is the cumulative Jensen-Shannon distance between the base
+//! ECDF `P` and the importance-weighted ECDF `Q`, integrated over the sorted draws:
+//!
+//! ```text
+//! CJS(P||Q)   = sum_j dx_j P_j log2(2 P_j / (P_j + Q_j)) + sum_j dx_j (Q_j - P_j) / (2 ln 2)
+//! CJS_dist    = sqrt( (CJS(P||Q) + CJS(Q||P)) / sum_j dx_j (P_j + Q_j) )
+//! ```
+//!
+//! taking the larger of the values for `x` and `-x`. Sensitivity is the mean distance per
+//! doubling, `(CJS_dist(1 / alpha) + CJS_dist(alpha)) / (2 log2(alpha))`, and `0.05` is the
+//! paper's threshold on that scale.
 
-use crate::effects::PointwiseLogLik;
-use crate::fit::NumFit;
+use crate::effects::{PointwiseLogLik, any_reachable, is_ref_to};
+use crate::fit::{DrawColumns, NumFit, mean_and_sd};
 use numenomics_core::result::TailIndexOutcome;
 use numenomics_diag::psis::{TiedWeightsPolicy, compute_hz_psis};
-use numenomics_model::{FactorKind, FactorRole, Model, Outcome};
+use numenomics_model::{DistModifier, Factor, FactorKind, FactorRole, Model, Outcome, VarKind};
 use numenomics_passes::BoundData;
 use numenomics_ref::math::log_sum_exp;
-use numenomics_ref::{DataEnv, ParamEnv, RefInterpreter};
+use numenomics_ref::{DataEnv, RefInterpreter};
 use numenomics_syntax::{ModuleRegistry, compile_source};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::f64::consts::LN_2;
 use std::fmt::Write as _;
 
 /// Default power-scaling exponent `alpha > 1.0` for Kallioinen et al. (2024) `priorsense`.
@@ -126,16 +145,18 @@ pub struct PowerScaleParam {
     pub mean: f64,
     /// Unweighted posterior sample standard deviation.
     pub sd: f64,
-    /// Combined symmetric prior power-scaling sensitivity (`W_2`-normalized).
+    /// Top-level prior power-scaling sensitivity (cumulative Jensen-Shannon distance per
+    /// doubling of the exponent).
     pub prior_sensitivity: f64,
-    /// Combined symmetric likelihood power-scaling sensitivity (`W_2`-normalized).
+    /// Likelihood power-scaling sensitivity (same scale as [`Self::prior_sensitivity`]).
     pub lik_sensitivity: f64,
     /// Normalized prior mean shift `|mu(alpha) - mu(1/alpha)| / (2 * ln(alpha) * sd)`.
     pub prior_mean_shift: f64,
     /// Normalized likelihood mean shift `|mu(alpha) - mu(1/alpha)| / (2 * ln(alpha) * sd)`.
     pub lik_mean_shift: f64,
     /// Human-readable classification (`"well-identified"`, `"prior-data conflict"`,
-    /// `"weak likelihood / prior-dominated"`, or `"likelihood-dominated"`).
+    /// `"weak likelihood / prior-dominated"`, or `"insensitive"` when neither component moves
+    /// the marginal, which in hierarchical models is common for group effects).
     pub diagnosis: String,
 }
 
@@ -512,10 +533,11 @@ pub fn stacking_weights(models: &[&LooResult]) -> Result<Vec<f64>, String> {
 
 /// Evaluates Kallioinen et al. (2024) `priorsense` power-scaling sensitivity over a [`NumFit`].
 ///
-/// Perturbs the prior and likelihood log-densities separately by exponents `alpha` and
+/// Perturbs the top-level prior and the likelihood separately by exponents `alpha` and
 /// `1 / alpha` (`alpha > 1.0`), stabilizes importance weights with `compute_hz_psis`,
-/// and reports normalized sensitivity metrics and conflict/dominance diagnoses for every
-/// tracked parameter.
+/// and reports the cumulative Jensen-Shannon sensitivity (see the module docs) and a
+/// diagnosis for every model parameter and emitted quantity. Sampler-internal columns, such
+/// as non-centering auxiliaries, are not model quantities and are skipped.
 ///
 /// # Errors
 /// Returns an error string if `alpha` is not finite and strictly greater than `1.0`,
@@ -536,21 +558,15 @@ pub fn power_scale_sensitivity(
     let log_lik: Vec<f64> = ll_matrix.iter().map(|row| row.iter().sum()).collect();
 
     let mut prior_model = model.clone();
-    prior_model.factors.retain(|factor| {
-        !matches!(
-            factor.kind,
-            FactorKind::Dist {
-                role: FactorRole::Observed,
-                ..
-            }
-        )
-    });
+    prior_model
+        .factors
+        .retain(|factor| is_top_level_prior(&model, factor));
     let prior_interp = RefInterpreter::new(&prior_model);
-    let columns = parse_param_columns(&fit.param_names);
+    let columns = DrawColumns::new(&model, &fit.param_names);
 
     let mut log_prior = Vec::with_capacity(n_draws);
     for (draw_idx, row) in fit.draws.iter().enumerate() {
-        let params = unpack_draw_to_params(&columns, row);
+        let params = columns.unpack(row);
         match prior_interp.eval_log_density(&ref_data, &params) {
             Outcome::Finite(val) => log_prior.push(val),
             Outcome::OutsideSupport => {
@@ -583,46 +599,42 @@ pub fn power_scale_sensitivity(
     let lik_lo_weights = exp_normalized_weights(&psis_lik_lo.smoothed_log_weights);
     let lik_hi_weights = exp_normalized_weights(&psis_lik_hi.smoothed_log_weights);
 
-    let delta_scale = 2.0 * alpha.ln();
     let mut col_buf = Vec::with_capacity(n_draws);
     let mut params = Vec::with_capacity(fit.param_names.len());
 
     for (col_idx, name) in fit.param_names.iter().enumerate() {
-        col_buf.clear();
-        for row in &fit.draws {
-            col_buf.push(row[col_idx]);
+        let base = name.split_once('[').map_or(name.as_str(), |(base, _)| base);
+        if model.var_by_name(base).is_none() && !model.emits.iter().any(|e| e.name == base) {
+            continue;
         }
-        let mean = sample_mean(&col_buf);
-        let sd = sample_variance(&col_buf).sqrt();
-
-        let (prior_mu_lo, prior_sd_lo) =
-            weighted_mean_and_sd(&fit.draws, col_idx, &prior_lo_weights);
-        let (prior_mu_hi, prior_sd_hi) =
-            weighted_mean_and_sd(&fit.draws, col_idx, &prior_hi_weights);
-        let (lik_mu_lo, lik_sd_lo) = weighted_mean_and_sd(&fit.draws, col_idx, &lik_lo_weights);
-        let (lik_mu_hi, lik_sd_hi) = weighted_mean_and_sd(&fit.draws, col_idx, &lik_hi_weights);
-
-        let (prior_mean_shift, prior_sensitivity) = compute_scaled_sensitivity(
-            prior_mu_lo,
-            prior_sd_lo,
-            prior_mu_hi,
-            prior_sd_hi,
-            sd,
-            delta_scale,
-        );
-        let (lik_mean_shift, lik_sensitivity) =
-            compute_scaled_sensitivity(lik_mu_lo, lik_sd_lo, lik_mu_hi, lik_sd_hi, sd, delta_scale);
-
-        let diagnosis = classify_power_scale(prior_sensitivity, lik_sensitivity).to_owned();
+        col_buf.clear();
+        col_buf.extend(fit.draws.iter().map(|row| row[col_idx]));
+        let (mean, sd) = mean_and_sd(&col_buf);
+        let mut order: Vec<usize> = (0..n_draws).collect();
+        order.sort_by(|&a, &b| col_buf[a].total_cmp(&col_buf[b]));
+        let sensitivity = |lo: &[f64], hi: &[f64]| {
+            (cjs_distance(&col_buf, &order, lo) + cjs_distance(&col_buf, &order, hi))
+                / (2.0 * alpha.log2())
+        };
+        let mean_shift = |lo: &[f64], hi: &[f64]| {
+            if sd > 0.0 {
+                (weighted_mean(&col_buf, hi) - weighted_mean(&col_buf, lo)).abs()
+                    / (2.0 * alpha.ln() * sd)
+            } else {
+                0.0
+            }
+        };
+        let prior_sensitivity = sensitivity(&prior_lo_weights, &prior_hi_weights);
+        let lik_sensitivity = sensitivity(&lik_lo_weights, &lik_hi_weights);
         params.push(PowerScaleParam {
             name: name.clone(),
             mean,
             sd,
             prior_sensitivity,
             lik_sensitivity,
-            prior_mean_shift,
-            lik_mean_shift,
-            diagnosis,
+            prior_mean_shift: mean_shift(&prior_lo_weights, &prior_hi_weights),
+            lik_mean_shift: mean_shift(&lik_lo_weights, &lik_hi_weights),
+            diagnosis: classify_power_scale(prior_sensitivity, lik_sensitivity).to_owned(),
         });
     }
 
@@ -641,12 +653,6 @@ pub fn power_scale_sensitivity(
 // ---------------------------------------------------------------------------
 // Internal helpers
 // ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone)]
-struct ParamColumn {
-    var_name: String,
-    index: Option<usize>,
-}
 
 fn evaluate_log_lik_matrix(
     fit: &NumFit,
@@ -684,11 +690,11 @@ fn evaluate_log_lik_matrix(
         reals: data.reals.clone(),
         ints: data.ints.clone(),
     };
-    let columns = parse_param_columns(&fit.param_names);
+    let columns = DrawColumns::new(&model, &fit.param_names);
     let mut ll_matrix = Vec::with_capacity(fit.draws.len());
 
     for (draw_idx, row) in fit.draws.iter().enumerate() {
-        let params = unpack_draw_to_params(&columns, row);
+        let params = columns.unpack(row);
         let res = PointwiseLogLik
             .eval(&model, &ref_data, &params)
             .map_err(|err| format!("PointwiseLogLik failed on draw {draw_idx}: {err}"))?;
@@ -696,47 +702,6 @@ fn evaluate_log_lik_matrix(
     }
 
     Ok((model, ref_data, ll_matrix))
-}
-
-fn parse_param_columns(names: &[String]) -> Vec<ParamColumn> {
-    names
-        .iter()
-        .map(|name| {
-            if let Some(open) = name.rfind('[')
-                && name.ends_with(']')
-                && let Ok(index) = name[open + 1..name.len() - 1].parse::<usize>()
-            {
-                ParamColumn {
-                    var_name: name[..open].to_owned(),
-                    index: Some(index),
-                }
-            } else {
-                ParamColumn {
-                    var_name: name.clone(),
-                    index: None,
-                }
-            }
-        })
-        .collect()
-}
-
-fn unpack_draw_to_params(columns: &[ParamColumn], row: &[f64]) -> ParamEnv {
-    let mut reals: BTreeMap<String, Vec<f64>> = BTreeMap::new();
-    for (col, &val) in columns.iter().zip(row) {
-        let entry = reals.entry(col.var_name.clone()).or_default();
-        if let Some(index) = col.index {
-            if entry.len() <= index {
-                entry.resize(index + 1, 0.0);
-            }
-            entry[index] = val;
-        } else {
-            entry.push(val);
-        }
-    }
-    ParamEnv {
-        reals,
-        discrete: BTreeMap::new(),
-    }
 }
 
 fn extract_pareto_k(outcome: TailIndexOutcome) -> f64 {
@@ -760,40 +725,61 @@ fn exp_normalized_weights(log_weights: &[f64]) -> Vec<f64> {
     weights
 }
 
-fn weighted_mean_and_sd(draws: &[Vec<f64>], col_idx: usize, weights: &[f64]) -> (f64, f64) {
-    let mut mean = 0.0_f64;
-    for (row, &weight) in draws.iter().zip(weights) {
-        mean += weight * row[col_idx];
+/// Whether `factor` belongs to the top level of the prior: a latent density whose
+/// arguments involve no other parameter, or a potential that touches no data.
+fn is_top_level_prior(model: &Model, factor: &Factor) -> bool {
+    let depends_on = |roots: &[_], kind: VarKind| {
+        any_reachable(model, roots, |k| {
+            is_ref_to(k, |vid| model.var(vid).is_some_and(|v| v.kind == kind))
+        })
+    };
+    match &factor.kind {
+        FactorKind::Dist {
+            args,
+            role: FactorRole::Latent,
+            ..
+        } => {
+            let mut roots = args.clone();
+            roots.extend(factor.modifier.iter().flat_map(DistModifier::exprs));
+            !depends_on(&roots, VarKind::Param)
+        }
+        FactorKind::Potential { expr, .. } => !depends_on(&[*expr], VarKind::Data),
+        FactorKind::Dist { .. } | FactorKind::LogQuad { .. } | FactorKind::Table { .. } => false,
     }
-    let mut var = 0.0_f64;
-    for (row, &weight) in draws.iter().zip(weights) {
-        let diff = row[col_idx] - mean;
-        var += weight * diff * diff;
-    }
-    (mean, var.max(0.0).sqrt())
 }
 
-fn compute_scaled_sensitivity(
-    mu_lo: f64,
-    sd_lo: f64,
-    mu_hi: f64,
-    sd_hi: f64,
-    posterior_sd: f64,
-    delta_scale: f64,
-) -> (f64, f64) {
-    if !posterior_sd.is_finite()
-        || posterior_sd <= 0.0
-        || !delta_scale.is_finite()
-        || delta_scale <= 0.0
-    {
-        return (0.0, 0.0);
-    }
-    let denom = delta_scale * posterior_sd;
-    let mean_diff = mu_hi - mu_lo;
-    let sd_diff = sd_hi - sd_lo;
-    let mean_shift = mean_diff.abs() / denom;
-    let combined = mean_diff.hypot(sd_diff) / denom;
-    (mean_shift, combined)
+fn weighted_mean(values: &[f64], weights: &[f64]) -> f64 {
+    values.iter().zip(weights).map(|(v, w)| v * w).sum()
+}
+
+/// Normalized cumulative Jensen-Shannon distance between the empirical distribution of
+/// `values` and its reweighting by the normalized `weights`; `order` sorts `values`.
+fn cjs_distance(values: &[f64], order: &[usize], weights: &[f64]) -> f64 {
+    let one_sided = |order: &mut dyn Iterator<Item = usize>| {
+        let base = 1.0 / usize_to_f64(values.len());
+        let (mut p, mut q) = (0.0_f64, 0.0_f64);
+        let (mut divergence, mut mass) = (0.0_f64, 0.0_f64);
+        let mut previous: Option<usize> = None;
+        for idx in order {
+            if let Some(prev) = previous {
+                let width = (values[idx] - values[prev]).abs();
+                // The two (Q - P) correction terms cancel in the symmetric sum.
+                let mid = f64::midpoint(p, q);
+                let term = |x: f64| if x > 0.0 { x * (x / mid).ln() } else { 0.0 };
+                divergence += width * (term(p) + term(q)) / LN_2;
+                mass += width * (p + q);
+            }
+            p += base;
+            q += weights[idx];
+            previous = Some(idx);
+        }
+        if mass > 0.0 {
+            (divergence / mass).max(0.0).sqrt()
+        } else {
+            0.0
+        }
+    };
+    one_sided(&mut order.iter().copied()).max(one_sided(&mut order.iter().rev().copied()))
 }
 
 fn classify_power_scale(prior_sens: f64, lik_sens: f64) -> &'static str {
@@ -804,7 +790,7 @@ fn classify_power_scale(prior_sens: f64, lik_sens: f64) -> &'static str {
     } else if lik_sens >= SENSITIVITY_THRESHOLD {
         "well-identified"
     } else {
-        "likelihood-dominated"
+        "insensitive"
     }
 }
 
@@ -891,4 +877,39 @@ fn normalize_simplex(weights: &mut [f64]) {
 #[allow(clippy::cast_precision_loss)]
 const fn usize_to_f64(val: usize) -> f64 {
     val as f64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Reference values from the R definition `cjs_dist(x, x, NULL, w)` evaluated by hand:
+    /// `x = (0, 1, 3)`, `w = (0.5, 0.3, 0.2)` gives ECDFs `P = (1/3, 2/3)`, `Q = (1/2, 4/5)`
+    /// on bins of width `(1, 2)`, and `P = (1/3, 2/3)`, `Q = (1/5, 1/2)` on `(2, 1)` for `-x`.
+    #[test]
+    fn cjs_distance_matches_the_definition_on_both_tails() {
+        let side = |bins: [(f64, f64, f64); 2]| {
+            let cjs = |p: f64, q: f64| p * (2.0 * p / (p + q)).log2() + (q - p) / (2.0 * LN_2);
+            let num: f64 = bins
+                .iter()
+                .map(|&(w, p, q)| w * (cjs(p, q) + cjs(q, p)))
+                .sum();
+            let den: f64 = bins.iter().map(|&(w, p, q)| w * (p + q)).sum();
+            (num / den).sqrt()
+        };
+        let third = 1.0 / 3.0;
+        let forward = side([(1.0, third, 0.5), (2.0, 2.0 * third, 0.8)]);
+        let backward = side([(2.0, third, 0.2), (1.0, 2.0 * third, 0.5)]);
+        // Values are supplied out of order to exercise `order`.
+        let got = cjs_distance(&[3.0, 0.0, 1.0], &[1, 2, 0], &[0.2, 0.5, 0.3]);
+        assert!((got - forward.max(backward)).abs() < 1e-14, "{got}");
+    }
+
+    #[test]
+    fn cjs_distance_is_zero_for_equal_weights_and_constant_columns() {
+        let uniform = [0.25; 4];
+        assert!(cjs_distance(&[1.0, 2.0, 3.0, 4.0], &[0, 1, 2, 3], &uniform) < 1e-7);
+        let skewed = [0.7, 0.1, 0.1, 0.1];
+        assert!(cjs_distance(&[2.0; 4], &[0, 1, 2, 3], &skewed).abs() < f64::EPSILON);
+    }
 }

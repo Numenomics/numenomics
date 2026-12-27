@@ -5,9 +5,12 @@
 #![forbid(unsafe_code)]
 
 pub mod cascade;
+mod dist_sample;
 pub mod effects;
+pub mod emit;
 pub mod fit;
 pub mod loo;
+mod replicate;
 pub mod sbc;
 
 pub use cascade::{
@@ -16,7 +19,9 @@ pub use cascade::{
 };
 pub use effects::{
     Condition, PointwiseLogLik, PointwiseLogLikResult, PriorPredictive, PriorPredictiveSample,
+    any_reachable,
 };
+pub use emit::attach_emits;
 pub use fit::{
     FitParamSummary, NUMFIT_SCHEMA_VERSION, NumFit, PredictData, PredictKind, PredictObsSummary,
     PredictResult, posterior_epred, posterior_linpred, posterior_predict, predict_out_of_sample,

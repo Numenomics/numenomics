@@ -1,0 +1,337 @@
+//! Contract of a `.numfit`: every constrained quantity under its own name, all generated
+//! quantities, no undefined number that breaks a later read, and usable by `loo`,
+//! `priorsense` and `predict`.
+
+use numenomics_lower::{
+    NumFit, PredictData, SampleConfig, attach_emits, compute_loo, posterior_epred,
+    posterior_linpred, posterior_predict, power_scale_sensitivity, sample_posterior,
+};
+use numenomics_model::Model;
+use numenomics_passes::{BoundData, CompileOptions, ReducedPosterior, compile_plan};
+use numenomics_syntax::{ModuleRegistry, compile_source};
+use serde_json::Value;
+use std::collections::BTreeMap;
+
+const HMM: &str = "model hmm[seq Time, State](y: real[Time]) {
+    pi: simplex[State] ~ dirichlet(ones(State))
+    plate s in State {
+        trans[s]: simplex[State] ~ dirichlet(ones(State))
+    }
+    mu: ordered[State] ~ normal(0, 5)
+    sigma: positive ~ exponential(1)
+    plate t in Time {
+        z[t]: finite[State] ~ categorical(select(t == 0, pi, trans[z[t - 1]]))
+        observe y[t] ~ normal(mu[z[t]], sigma)
+    }
+}
+";
+
+const SLOPES: &str = "model slopes[G, K, N](x: real[N, K], g: index[G][N], y: real[N]) {
+    mu: real[K] ~ normal(0, 5)
+    tau: positive[K] ~ half_normal(2)
+    l_omega: chol_corr[K] ~ lkj_corr_chol(2)
+    sigma: positive ~ half_normal(2)
+    l_cov = diag(tau) @ l_omega
+    plate h in G {
+        beta[h]: real[K] ~ mv_normal_chol(mu, l_cov)
+    }
+    plate i in N {
+        observe y[i] ~ normal(dot(x[i], beta[g[i]]), sigma)
+    }
+}
+";
+
+const POISSON: &str = "model pois[R, N](r: index[R][N], y: int[N]) {
+    mu ~ normal(0, 5)
+    tau: positive ~ half_normal(2)
+    plate g in R {
+        a[g] ~ normal(mu, tau)
+    }
+    plate i in N {
+        observe y[i] ~ poisson_log(a[r[i]])
+    }
+    emit p_center = sigmoid(mu)
+    emit a_rep = normal_rng(a, tau)
+    emit broken = log(0 - tau)
+}
+";
+
+fn hmm_data() -> BoundData {
+    BoundData::new()
+        .with_dim("Time", 12)
+        .with_dim("State", 2)
+        .with_reals(
+            "y",
+            vec![
+                -5.1, -4.9, -5.0, -5.2, 5.1, 4.8, 5.0, 5.2, -5.0, -4.8, -5.1, -5.0,
+            ],
+        )
+}
+
+fn slopes_data() -> BoundData {
+    let n = 24;
+    let groups: Vec<usize> = (0..n).map(|i| i % 4).collect();
+    #[allow(clippy::cast_precision_loss)]
+    let covariate = |i: usize| ((i * 7) % 11) as f64 / 5.0 - 1.0;
+    let x: Vec<f64> = (0..n).flat_map(|i| [1.0, covariate(i)]).collect();
+    #[allow(clippy::cast_precision_loss)]
+    let y: Vec<f64> = (0..n)
+        .map(|i| 0.5 * (i % 4) as f64 - 0.6 * covariate(i) + 0.1 * ((i * 5) % 7) as f64)
+        .collect();
+    BoundData::new()
+        .with_dim("G", 4)
+        .with_dim("K", 2)
+        .with_dim("N", n)
+        .with_reals("x", x)
+        .with_indices("g", &groups)
+        .with_reals("y", y)
+}
+
+fn poisson_data() -> BoundData {
+    BoundData::new()
+        .with_dim("R", 3)
+        .with_dim("N", 9)
+        .with_indices("r", &[0, 0, 0, 1, 1, 1, 2, 2, 2])
+        .with_ints("y", vec![1, 0, 2, 3, 2, 4, 6, 5, 4])
+}
+
+fn config() -> SampleConfig {
+    SampleConfig {
+        n_chains: 2,
+        n_warmup: 150,
+        n_draws: 100,
+        seed: 7,
+    }
+}
+
+fn fit(source: &str, data: &BoundData) -> (Model, NumFit, Vec<String>) {
+    let model = compile_source(source, &ModuleRegistry::new(), None).expect("compile");
+    let plan = compile_plan(&model, CompileOptions::default()).expect("plan");
+    let hash = plan.model_hash.to_hex();
+    let posterior = ReducedPosterior::bind(plan, data).expect("bind");
+    let cfg = config();
+    let mut out = sample_posterior(&posterior, &cfg, &model.name).expect("sample");
+    let warnings = attach_emits(&model, data, &cfg, &mut out).expect("emits");
+    let fit = NumFit::from_sample_result(
+        &model.name,
+        &hash,
+        source,
+        data.dim_sizes.clone(),
+        String::new(),
+        0,
+        &cfg,
+        &out,
+    )
+    .expect("NumFit");
+    (model, fit, warnings)
+}
+
+fn column(fit: &NumFit, name: &str) -> Vec<f64> {
+    let idx = fit
+        .param_names
+        .iter()
+        .position(|n| n == name)
+        .unwrap_or_else(|| panic!("no column {name}"));
+    fit.draws.iter().map(|row| row[idx]).collect()
+}
+
+#[test]
+fn simplex_summaries_are_constrained_and_named_by_element() {
+    let (_, fit, _) = fit(HMM, &hmm_data());
+    let mean = |name: &str| {
+        fit.summaries
+            .iter()
+            .find(|s| s.name == name)
+            .unwrap_or_else(|| panic!("no summary {name}"))
+            .mean
+    };
+    assert!((mean("pi[0]") + mean("pi[1]") - 1.0).abs() < 1e-12);
+    assert!((mean("trans[2]") + mean("trans[3]") - 1.0).abs() < 1e-12);
+    assert!(mean("mu[0]") < -4.0 && mean("mu[1]") > 4.0);
+    // A simplex of size 2 has one logit; neither it nor its name may appear.
+    assert!(fit.summaries.iter().all(|s| s.name != "pi"));
+    for s in &fit.summaries {
+        assert!(s.mean.is_finite() && s.sd.is_finite(), "{}", s.name);
+        assert!(s.q05 <= s.q50 && s.q50 <= s.q95, "{}", s.name);
+        let draws = column(&fit, &s.name);
+        #[allow(clippy::cast_precision_loss)]
+        let want = draws.iter().sum::<f64>() / draws.len() as f64;
+        assert!(
+            (s.mean - want).abs() < 1e-9 * want.abs().max(1.0),
+            "{}",
+            s.name
+        );
+    }
+}
+
+#[test]
+fn chol_corr_summaries_are_the_factor() {
+    let (_, fit, _) = fit(SLOPES, &slopes_data());
+    let get = |name: &str| {
+        fit.summaries
+            .iter()
+            .find(|s| s.name == name)
+            .unwrap_or_else(|| panic!("no summary {name}"))
+    };
+    assert_eq!(get("l_omega[0]").mean.to_bits(), 1.0_f64.to_bits());
+    assert_eq!(get("l_omega[0]").rhat, None);
+    assert_eq!(get("l_omega[0]").ess_bulk, None);
+    let (off, diag) = (column(&fit, "l_omega[2]"), column(&fit, "l_omega[3]"));
+    for (l, d) in off.iter().zip(&diag) {
+        assert!((l * l + d * d - 1.0).abs() < 1e-9, "unit row: {l} {d}");
+    }
+    assert!(get("l_omega[2]").rhat.is_some());
+}
+
+#[test]
+fn summaries_are_not_cut_and_every_element_has_one() {
+    let (_, fit, _) = fit(HMM, &hmm_data());
+    // pi 2, trans 4, mu 2, sigma 1, z 12.
+    assert_eq!(fit.summaries.len(), 21);
+    for t in 0..12 {
+        let name = format!("z[{t}]");
+        assert!(fit.summaries.iter().any(|s| s.name == name), "{name}");
+    }
+}
+
+#[test]
+fn undefined_diagnostics_survive_a_round_trip_into_loo_and_priorsense() {
+    let data = hmm_data();
+    let (_, fit, _) = fit(HMM, &data);
+    // Well separated states: some `z[t]` never change, so their R-hat is undefined.
+    assert!(
+        fit.summaries.iter().any(|s| s.rhat.is_none()),
+        "expected a constant state"
+    );
+    let text = fit.to_json_string().expect("write");
+    let reread = NumFit::from_json_str(&text).expect("read");
+    assert_eq!(reread.summaries.len(), fit.summaries.len());
+    let loo = compute_loo(&reread, &data).expect("loo");
+    assert!(loo.elpd_loo.is_finite());
+    let sens = power_scale_sensitivity(&reread, &data, 1.05).expect("priorsense");
+    assert!(sens.params.iter().any(|p| p.name == "pi[0]"));
+}
+
+#[test]
+fn files_written_with_null_moments_are_repaired_from_their_draws() {
+    let (_, fit, _) = fit(HMM, &hmm_data());
+    let mut doc: Value =
+        serde_json::from_str(&fit.to_json_string().expect("write")).expect("parse");
+    for summary in doc["summaries"].as_array_mut().expect("summaries") {
+        for field in ["mean", "sd", "q05", "q50", "q95", "rhat", "ess_bulk"] {
+            summary[field] = Value::Null;
+        }
+    }
+    let repaired = NumFit::from_json_str(&doc.to_string()).expect("old file");
+    for (got, want) in repaired.summaries.iter().zip(&fit.summaries) {
+        assert_eq!(got.name, want.name);
+        assert!((got.mean - want.mean).abs() < 1e-12, "{}", got.name);
+        assert!((got.q95 - want.q95).abs() < 1e-12, "{}", got.name);
+        assert_eq!(got.rhat, None);
+    }
+}
+
+#[test]
+fn emits_are_drawn_summarized_and_reproducible() {
+    let data = poisson_data();
+    let (_, first, warnings) = fit(POISSON, &data);
+    let (mu, p) = (column(&first, "mu"), column(&first, "p_center"));
+    for (m, p) in mu.iter().zip(&p) {
+        assert!((1.0 / (1.0 + (-m).exp()) - p).abs() < 1e-12);
+    }
+    assert!(first.summaries.iter().any(|s| s.name == "p_center"));
+
+    // `a_rep - a` has the scale of `tau` and is redrawn at every draw.
+    let (a, rep, tau) = (
+        column(&first, "a[1]"),
+        column(&first, "a_rep[1]"),
+        column(&first, "tau"),
+    );
+    let z: Vec<f64> = (0..a.len()).map(|i| (rep[i] - a[i]) / tau[i]).collect();
+    #[allow(clippy::cast_precision_loss)]
+    let (mean, square) = (
+        z.iter().sum::<f64>() / z.len() as f64,
+        z.iter().map(|v| v * v).sum::<f64>() / z.len() as f64,
+    );
+    assert!(
+        mean.abs() < 0.3 && (square - 1.0).abs() < 0.45,
+        "{mean} {square}"
+    );
+    let (_, second, _) = fit(POISSON, &data);
+    assert_eq!(rep, column(&second, "a_rep[1]"));
+
+    // A quantity that cannot be stored is named, and does not take the others with it.
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("`broken`"), "{warnings:?}");
+}
+
+#[test]
+fn predict_evaluates_structured_covariance_of_varying_slopes() {
+    let (_, fit, _) = fit(SLOPES, &slopes_data());
+    let newdata = |allow: bool| {
+        PredictData::new()
+            .with_dim("G", 5)
+            .with_dim("K", 2)
+            .with_dim("N", 2)
+            .with_reals("x", vec![1.0, 0.5, 1.0, 0.5])
+            .with_indices("g", &[1, 4])
+            .with_allow_new_levels(allow)
+    };
+    let seen = posterior_linpred(&fit, &newdata(true), 3).expect("linpred");
+    let (b0, b1) = (column(&fit, "beta[2]"), column(&fit, "beta[3]"));
+    for (row, (b0, b1)) in seen.draws.iter().zip(b0.iter().zip(&b1)) {
+        assert!((row[0] - (b0 + 0.5 * b1)).abs() < 1e-10);
+    }
+    assert_eq!((seen.n_seen_groups, seen.n_unseen_groups_drawn), (1, 1));
+    let epred = posterior_epred(&fit, &newdata(true), 3).expect("epred");
+    assert_eq!(epred.draws, seen.draws);
+    // An unseen group adds the spread of `mv_normal_chol(mu, diag(tau) @ l_omega)`.
+    let predicted = posterior_predict(&fit, &newdata(true), 3).expect("predict");
+    assert!(predicted.summaries[1].sd > predicted.summaries[0].sd);
+
+    let err = posterior_linpred(&fit, &newdata(false), 3).expect_err("unseen group");
+    for spelling in ["--allow-new-levels", "\"allowNewLevels\": true"] {
+        assert!(err.contains(spelling), "{err}");
+    }
+}
+
+#[test]
+fn priorsense_scales_only_top_level_priors() {
+    // The prior of `mu` contradicts the data; `a[g] ~ normal(mu, tau)` is part of the model.
+    let source = "model shift[G, N](g: index[G][N], y: real[N]) {
+    mu ~ normal(0, 0.3)
+    plate k in G {
+        a[k] ~ normal(mu, 0.15)
+    }
+    plate i in N {
+        observe y[i] ~ normal(a[g[i]], 1)
+    }
+}
+";
+    let groups: Vec<usize> = (0..40).map(|i| i % 4).collect();
+    let y: Vec<f64> = (0..40)
+        .map(|i| 2.0 + 0.2 * (f64::from(i * 3 % 9) - 4.0))
+        .collect();
+    let data = |shift: f64| {
+        BoundData::new()
+            .with_dim("G", 4)
+            .with_dim("N", 40)
+            .with_indices("g", &groups)
+            .with_reals("y", y.iter().map(|v| v - 2.0 + shift).collect())
+    };
+    let sensitivity = |shift: f64| -> BTreeMap<String, (f64, String)> {
+        let data = data(shift);
+        let (_, fit, _) = fit(source, &data);
+        power_scale_sensitivity(&fit, &data, 1.05)
+            .expect("priorsense")
+            .params
+            .into_iter()
+            .map(|p| (p.name, (p.prior_sensitivity, p.diagnosis)))
+            .collect()
+    };
+    let conflict = sensitivity(4.0);
+    assert_eq!(conflict["mu"].1, "prior-data conflict", "{conflict:?}");
+    let agree = sensitivity(0.0);
+    assert_ne!(agree["a[0]"].1, "prior-data conflict", "{agree:?}");
+    assert!(agree["a[0]"].0 < 0.05, "{agree:?}");
+}

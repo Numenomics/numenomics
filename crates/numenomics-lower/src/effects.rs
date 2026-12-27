@@ -7,19 +7,21 @@
 //! - [`Condition`]: Pearl-style `do` / fixed-parameter interventions that cut intervened
 //!   latent priors cleanly and evaluate via [`RefInterpreter`].
 
+use crate::dist_sample::sample_dist;
 use numenomics_core::rng::{PhaseDomain, Substream};
 use numenomics_model::{
-    Atom, DimId, DistFamily, Dtype, ExprId, ExprKind, FactorId, FactorKind, FactorRole, FaultKind,
-    LinOp, Literal, MapOp, Model, Outcome, Size, SourceSpan, Support, VarId, VarKind,
+    Atom, DimId, DistFamily, Draw, Dtype, ExprId, ExprKind, FactorId, FactorKind, FactorRole,
+    FaultKind, LinOp, Literal, MapOp, Model, Outcome, Size, SourceSpan, Support, VarId, VarKind,
+    is_ode_kernel,
 };
 use numenomics_ref::math::{
-    cholesky_lower, dirichlet_logp, log_sum_exp, mv_normal_chol_logp, mv_normal_logp,
-    mv_normal_prec_logp, scalar_dist_logp, sigmoid, softplus,
+    dirichlet_logp, log_sum_exp, mv_normal_chol_logp, mv_normal_logp, mv_normal_prec_logp,
+    scalar_dist_logp, sigmoid, softplus,
 };
+use numenomics_ref::ode::eval_ode_kernel;
 use numenomics_ref::tensor::{Scalar, Tensor, compute_strides, eval_contract, unflatten};
 use numenomics_ref::{DataEnv, ParamEnv, RefInterpreter};
-use std::collections::BTreeMap;
-use std::f64::consts::PI;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Result of running the [`PriorPredictive`] effect handler.
 #[derive(Debug, Clone)]
@@ -106,7 +108,7 @@ impl PriorPredictive {
             // Identify target variable and optional index coordinates.
             let target_var_id = root_var_id(model, *value);
             let self_referencing = target_var_id
-                .is_some_and(|vid| args.iter().any(|&a| expr_mentions_var(model, a, vid)));
+                .is_some_and(|vid| any_reachable(model, args, |k| is_ref_to(k, |v| v == vid)));
 
             for flat in 0..total {
                 let coords = unflatten(flat, &strides, &plate_shape);
@@ -444,7 +446,7 @@ impl Condition {
 // Shared internal environment & expression evaluator (reusing numenomics-ref)
 // ---------------------------------------------------------------------------
 
-fn outcome_to_string(outcome: Outcome) -> String {
+pub(crate) fn outcome_to_string(outcome: Outcome) -> String {
     match outcome {
         Outcome::Finite(v) => format!("unexpected finite outcome {v}"),
         Outcome::OutsideSupport => "outside target support".to_owned(),
@@ -456,18 +458,21 @@ fn outcome_to_string(outcome: Outcome) -> String {
     }
 }
 
-fn shape_len(shape: &[usize]) -> usize {
+pub(crate) fn shape_len(shape: &[usize]) -> usize {
     shape
         .iter()
         .product::<usize>()
         .max(usize::from(shape.is_empty()))
 }
 
-fn var_shape(dims: &[DimId], dim_sizes: &BTreeMap<DimId, usize>) -> Vec<usize> {
+pub(crate) fn var_shape(dims: &[DimId], dim_sizes: &BTreeMap<DimId, usize>) -> Vec<usize> {
     dims.iter().map(|d| dim_sizes[d]).collect()
 }
 
-fn resolve_dim_sizes(model: &Model, data: &DataEnv) -> Result<BTreeMap<DimId, usize>, Outcome> {
+pub(crate) fn resolve_dim_sizes(
+    model: &Model,
+    data: &DataEnv,
+) -> Result<BTreeMap<DimId, usize>, Outcome> {
     let mut map = BTreeMap::new();
     for dim in &model.dims {
         let size = match &dim.size {
@@ -483,7 +488,7 @@ fn resolve_dim_sizes(model: &Model, data: &DataEnv) -> Result<BTreeMap<DimId, us
     Ok(map)
 }
 
-fn root_var_id(model: &Model, expr: ExprId) -> Option<VarId> {
+pub(crate) fn root_var_id(model: &Model, expr: ExprId) -> Option<VarId> {
     let node = model.exprs.get(expr)?;
     match &node.kind {
         ExprKind::Atom {
@@ -495,7 +500,7 @@ fn root_var_id(model: &Model, expr: ExprId) -> Option<VarId> {
     }
 }
 
-fn resolve_target_offset(
+pub(crate) fn resolve_target_offset(
     model: &Model,
     expr: ExprId,
     env: &mut EffectEnv<'_>,
@@ -567,33 +572,58 @@ fn check_support_for_values(
     Ok(())
 }
 
-fn expr_mentions_var(model: &Model, expr_id: ExprId, target: VarId) -> bool {
-    let Some(node) = model.exprs.get(expr_id) else {
-        return false;
-    };
-    match &node.kind {
-        ExprKind::Atom {
-            atom: Atom::Ref(vid),
-            ..
-        } => *vid == target,
-        ExprKind::Atom { .. } | ExprKind::LinOp(_) => false,
-        ExprKind::Map { args, .. } | ExprKind::Call { args, .. } => {
-            args.iter().any(|&a| expr_mentions_var(model, a, target))
+/// Direct operand expressions of one node, including those inside a [`LinOp`].
+pub(crate) fn operands(kind: &ExprKind) -> Vec<ExprId> {
+    match kind {
+        ExprKind::Atom { .. } => Vec::new(),
+        ExprKind::LinOp(op) => {
+            let mut out = Vec::new();
+            op.collect_exprs(&mut out);
+            out
         }
-        ExprKind::Reduce { arg, .. } => expr_mentions_var(model, *arg, target),
-        ExprKind::Gather { source, index, .. } => {
-            expr_mentions_var(model, *source, target) || expr_mentions_var(model, *index, target)
-        }
-        ExprKind::Contract { inputs, .. } => inputs
-            .iter()
-            .any(|(id, _)| expr_mentions_var(model, *id, target)),
-        ExprKind::Scan { init, body, .. } => {
-            expr_mentions_var(model, *init, target) || expr_mentions_var(model, *body, target)
-        }
+        ExprKind::Map { args, .. } | ExprKind::Call { args, .. } => args.clone(),
+        ExprKind::Reduce { arg, .. } => vec![*arg],
+        ExprKind::Gather { source, index, .. } => vec![*source, *index],
+        ExprKind::Contract { inputs, .. } => inputs.iter().map(|(id, _)| *id).collect(),
+        ExprKind::Scan { init, body, .. } => vec![*init, *body],
     }
 }
 
-fn try_eval_deterministics(model: &Model, env: &mut EffectEnv<'_>) {
+/// Whether any node reachable from `roots` satisfies `pred`, looking through the
+/// definitions of deterministic variables.
+pub fn any_reachable(model: &Model, roots: &[ExprId], pred: impl Fn(&ExprKind) -> bool) -> bool {
+    let mut stack = roots.to_vec();
+    let mut visited = BTreeSet::new();
+    while let Some(id) = stack.pop() {
+        if !visited.insert(id) {
+            continue;
+        }
+        let Some(node) = model.exprs.get(id) else {
+            continue;
+        };
+        if pred(&node.kind) {
+            return true;
+        }
+        if let ExprKind::Atom {
+            atom: Atom::Ref(vid),
+            ..
+        } = node.kind
+            && let Some(var) = model.var(vid)
+            && var.kind == VarKind::Deterministic
+        {
+            stack.extend(var.init);
+        }
+        stack.extend(operands(&node.kind));
+    }
+    false
+}
+
+/// Matches a direct reference to a variable accepted by `pred`.
+pub(crate) fn is_ref_to(kind: &ExprKind, pred: impl Fn(VarId) -> bool) -> bool {
+    matches!(kind, ExprKind::Atom { atom: Atom::Ref(vid), .. } if pred(*vid))
+}
+
+pub(crate) fn try_eval_deterministics(model: &Model, env: &mut EffectEnv<'_>) {
     for var in &model.vars {
         if var.kind == VarKind::Deterministic
             && !env.vars.contains_key(&var.id)
@@ -605,11 +635,14 @@ fn try_eval_deterministics(model: &Model, env: &mut EffectEnv<'_>) {
     }
 }
 
-struct EffectEnv<'a> {
-    model: &'a Model,
-    dim_sizes: BTreeMap<DimId, usize>,
-    vars: BTreeMap<VarId, Tensor>,
-    plate_indices: BTreeMap<DimId, usize>,
+pub(crate) struct EffectEnv<'a> {
+    pub(crate) model: &'a Model,
+    pub(crate) dim_sizes: BTreeMap<DimId, usize>,
+    pub(crate) vars: BTreeMap<VarId, Tensor>,
+    pub(crate) plate_indices: BTreeMap<DimId, usize>,
+    /// Seed for `*_rng` generated-quantity calls; `None` where a model must stay
+    /// deterministic (densities, predictions).
+    pub(crate) rng_seed: Option<u64>,
 }
 
 impl<'a> EffectEnv<'a> {
@@ -634,10 +667,11 @@ impl<'a> EffectEnv<'a> {
             dim_sizes,
             vars,
             plate_indices: BTreeMap::new(),
+            rng_seed: None,
         })
     }
 
-    fn build(
+    pub(crate) fn build(
         model: &'a Model,
         data: &DataEnv,
         params: &ParamEnv,
@@ -713,6 +747,7 @@ impl<'a> EffectEnv<'a> {
             dim_sizes,
             vars,
             plate_indices: BTreeMap::new(),
+            rng_seed: None,
         })
     }
 
@@ -854,7 +889,7 @@ impl<'a> EffectEnv<'a> {
     }
 
     #[allow(clippy::too_many_lines)]
-    fn eval_expr(&mut self, expr_id: ExprId) -> Result<Tensor, Outcome> {
+    pub(crate) fn eval_expr(&mut self, expr_id: ExprId) -> Result<Tensor, Outcome> {
         let node = self
             .model
             .exprs
@@ -925,12 +960,98 @@ impl<'a> EffectEnv<'a> {
                 eval_contract(&refs, output, site)
             }
             ExprKind::LinOp(op) => self.materialize_linop(op, site),
+            ExprKind::Call { kernel, args } if is_ode_kernel(&kernel.0) => {
+                let args = args
+                    .iter()
+                    .map(|&a| self.eval_expr(a))
+                    .collect::<Result<Vec<_>, _>>()?;
+                eval_ode_kernel(&kernel.0, &args, site)
+            }
+            ExprKind::Call { kernel, args } if rng_family(&kernel.0).is_some() => {
+                self.eval_rng_call(expr_id, &kernel.0, args, site)
+            }
             other => Err(Outcome::Fault {
                 site,
                 kind: FaultKind::UnsupportedOperation,
                 message: format!("effect handler does not support expr {other:?}"),
             }),
         }
+    }
+
+    /// Draws `family_rng(args...)`, vectorized over the shared dimension of its arguments.
+    ///
+    /// The Philox substream is keyed by the call's [`ExprId`], so a random quantity that
+    /// several emits refer to has one value per posterior draw.
+    fn eval_rng_call(
+        &mut self,
+        expr_id: ExprId,
+        kernel: &str,
+        args: &[ExprId],
+        site: SourceSpan,
+    ) -> Result<Tensor, Outcome> {
+        let fault = |message: String| Outcome::Fault {
+            site,
+            kind: FaultKind::UnsupportedOperation,
+            message,
+        };
+        let family = rng_family(kernel).ok_or_else(|| fault(format!("unknown `{kernel}`")))?;
+        let seed = self.rng_seed.ok_or_else(|| {
+            fault(format!(
+                "`{kernel}` is only available in `emit` generated quantities"
+            ))
+        })?;
+        if args.len() != family.arity() {
+            return Err(fault(format!(
+                "`{kernel}` expects {} argument(s), got {}",
+                family.arity(),
+                args.len()
+            )));
+        }
+        let args = args
+            .iter()
+            .map(|&a| self.eval_expr(a))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut rng = Substream::new(seed, PhaseDomain::StanGeneratedQuantities, expr_id.0, 0);
+
+        // Families with a vector or matrix argument draw one event from the whole argument.
+        if family.event_rank() > 0
+            || matches!(
+                family,
+                DistFamily::Categorical
+                    | DistFamily::CategoricalLogit
+                    | DistFamily::OrderedLogistic
+            )
+        {
+            let draw = sample_dist(family, &args, None, &mut rng, site).map_err(fault)?;
+            return Ok(if family.event_rank() == 0 {
+                Tensor::from_f64(Vec::new(), Vec::new(), &draw)
+            } else {
+                let dims = args.iter().rev().find_map(|a| a.dims.first().copied());
+                Tensor::from_f64(dims.into_iter().collect(), vec![draw.len()], &draw)
+            });
+        }
+
+        let shape_of = args.iter().find(|a| !a.is_scalar()).cloned();
+        let len = shape_of.as_ref().map_or(1, |t| t.data.len());
+        if let Some(bad) = args
+            .iter()
+            .find(|a| !a.is_scalar() && Some(&a.dims) != shape_of.as_ref().map(|t| &t.dims))
+        {
+            return Err(fault(format!(
+                "`{kernel}` arguments must be scalars or share one shape, got {:?}",
+                bad.shape
+            )));
+        }
+        let mut out = Vec::with_capacity(len);
+        for idx in 0..len {
+            let elem: Vec<Tensor> = args
+                .iter()
+                .map(|a| Tensor::scalar(a.data[if a.is_scalar() { 0 } else { idx }]))
+                .collect();
+            out.extend(sample_dist(family, &elem, None, &mut rng, site).map_err(fault)?);
+        }
+        let (dims, shape) = shape_of.map_or_else(Default::default, |t| (t.dims, t.shape));
+        Ok(Tensor::from_f64(dims, shape, &out))
     }
 
     fn materialize_linop(&mut self, op: &LinOp, site: SourceSpan) -> Result<Tensor, Outcome> {
@@ -1158,308 +1279,25 @@ fn eval_binary(op: MapOp, lhs: Scalar, rhs: Scalar, site: SourceSpan) -> Result<
     }
 }
 
-// ---------------------------------------------------------------------------
-// Deterministic distribution samplers for PriorPredictive
-// ---------------------------------------------------------------------------
+/// Family sampled by a `<family>_rng` generated-quantity kernel name.
+pub(crate) fn rng_family(kernel: &str) -> Option<DistFamily> {
+    DistFamily::from_name(kernel.strip_suffix("_rng")?)
+}
 
-#[allow(clippy::too_many_lines)]
-fn sample_dist(
-    family: DistFamily,
-    args: &[Tensor],
-    target_shape: Option<&[usize]>,
-    rng: &mut Substream,
-    site: SourceSpan,
-) -> Result<Vec<f64>, String> {
-    let sarg = |i: usize| -> Result<f64, String> {
-        args.get(i)
-            .ok_or_else(|| format!("missing arg {i} for {}", family.as_str()))?
-            .to_scalar(site)
-            .and_then(|s| s.as_f64(site))
-            .map_err(outcome_to_string)
-    };
-
-    match family {
-        DistFamily::Normal => Ok(vec![sarg(0)? + sarg(1)? * rng.normal_f64()]),
-        DistFamily::HalfNormal => Ok(vec![(sarg(0)? * rng.normal_f64()).abs()]),
-        DistFamily::StudentT => {
-            let (nu, mu, sigma) = (sarg(0)?, sarg(1)?, sarg(2)?);
-            let z = rng.normal_f64();
-            let g = sample_gamma(0.5 * nu, 0.5, rng);
-            Ok(vec![mu + sigma * z / (g / nu).sqrt()])
-        }
-        DistFamily::HalfStudentT => {
-            let (nu, sigma) = (sarg(0)?, sarg(1)?);
-            let z = rng.normal_f64();
-            let g = sample_gamma(0.5 * nu, 0.5, rng);
-            Ok(vec![(sigma * z / (g / nu).sqrt()).abs()])
-        }
-        DistFamily::Cauchy => {
-            let u = rng.uniform_f64_half_open().clamp(1e-12, 1.0 - 1e-12);
-            Ok(vec![sarg(0)? + sarg(1)? * (PI * (u - 0.5)).tan()])
-        }
-        DistFamily::HalfCauchy => {
-            let u = rng.uniform_f64_half_open().clamp(1e-12, 1.0 - 1e-12);
-            Ok(vec![(sarg(0)? * (PI * (u - 0.5)).tan()).abs()])
-        }
-        DistFamily::Exponential => {
-            let rate = sarg(0)?;
-            let u = (1.0 - rng.uniform_f64_half_open()).max(1e-15);
-            Ok(vec![-u.ln() / rate])
-        }
-        DistFamily::Gamma => Ok(vec![sample_gamma(sarg(0)?, sarg(1)?, rng)]),
-        DistFamily::InvGamma => Ok(vec![
-            1.0 / sample_gamma(sarg(0)?, sarg(1)?, rng).max(1e-300),
-        ]),
-        DistFamily::Beta => {
-            let x = sample_gamma(sarg(0)?, 1.0, rng);
-            let y = sample_gamma(sarg(1)?, 1.0, rng);
-            Ok(vec![x / (x + y)])
-        }
-        DistFamily::Uniform => {
-            let (lo, hi) = (sarg(0)?, sarg(1)?);
-            Ok(vec![lo + (hi - lo) * rng.uniform_f64_half_open()])
-        }
-        DistFamily::LogNormal => Ok(vec![(sarg(0)? + sarg(1)? * rng.normal_f64()).exp()]),
-        DistFamily::Bernoulli => {
-            let p = sarg(0)?;
-            Ok(vec![if rng.uniform_f64_half_open() < p {
-                1.0
-            } else {
-                0.0
-            }])
-        }
-        DistFamily::BernoulliLogit => {
-            let p = sigmoid(sarg(0)?);
-            Ok(vec![if rng.uniform_f64_half_open() < p {
-                1.0
-            } else {
-                0.0
-            }])
-        }
-        DistFamily::Binomial => {
-            let (n, p) = (sarg(0)?, sarg(1)?);
-            #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
-            let trials = n.round() as usize;
-            let mut k = 0usize;
-            for _ in 0..trials {
-                if rng.uniform_f64_half_open() < p {
-                    k += 1;
-                }
-            }
-            #[allow(clippy::cast_precision_loss)]
-            Ok(vec![k as f64])
-        }
-        DistFamily::BinomialLogit => {
-            let (n, p) = (sarg(0)?, sigmoid(sarg(1)?));
-            #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
-            let trials = n.round() as usize;
-            let mut k = 0usize;
-            for _ in 0..trials {
-                if rng.uniform_f64_half_open() < p {
-                    k += 1;
-                }
-            }
-            #[allow(clippy::cast_precision_loss)]
-            Ok(vec![k as f64])
-        }
-        DistFamily::Poisson =>
+/// Converts a reconstructed draw into named constrained parameters, moving finite-support
+/// latents to [`ParamEnv::discrete`]. `fallback` supplies discrete values a draw lacks.
+pub(crate) fn draw_to_param_env(model: &Model, draw: &Draw, fallback: &ParamEnv) -> ParamEnv {
+    let mut reals = draw.values.clone();
+    let mut discrete = fallback.discrete.clone();
+    for var in &model.vars {
+        if var.kind == VarKind::Param
+            && matches!(var.ty.support, Support::Finite(_))
+            && let Some(vals) = reals.remove(&var.name)
         {
-            #[allow(clippy::cast_precision_loss)]
-            Ok(vec![sample_poisson(sarg(0)?, rng) as f64])
-        }
-        DistFamily::PoissonLog =>
-        {
-            #[allow(clippy::cast_precision_loss)]
-            Ok(vec![sample_poisson(sarg(0)?.exp(), rng) as f64])
-        }
-        DistFamily::Categorical => {
-            let probs = args[0].to_f64_vec(site).map_err(outcome_to_string)?;
-            let u = rng.uniform_f64_half_open();
-            let mut acc = 0.0_f64;
-            for (k, &p) in probs.iter().enumerate() {
-                acc += p;
-                if u < acc {
-                    #[allow(clippy::cast_precision_loss)]
-                    return Ok(vec![k as f64]);
-                }
-            }
-            #[allow(clippy::cast_precision_loss)]
-            Ok(vec![(probs.len().saturating_sub(1)) as f64])
-        }
-        DistFamily::CategoricalLogit => {
-            let logits = args[0].to_f64_vec(site).map_err(outcome_to_string)?;
-            let lse = log_sum_exp(&logits);
-            let u = rng.uniform_f64_half_open();
-            let mut acc = 0.0_f64;
-            for (k, &l) in logits.iter().enumerate() {
-                acc += (l - lse).exp();
-                if u < acc {
-                    #[allow(clippy::cast_precision_loss)]
-                    return Ok(vec![k as f64]);
-                }
-            }
-            #[allow(clippy::cast_precision_loss)]
-            Ok(vec![(logits.len().saturating_sub(1)) as f64])
-        }
-        DistFamily::Dirichlet => {
-            let alphas = args[0].to_f64_vec(site).map_err(outcome_to_string)?;
-            let mut gs: Vec<f64> = alphas.iter().map(|&a| sample_gamma(a, 1.0, rng)).collect();
-            let sum: f64 = gs.iter().sum();
-            for v in &mut gs {
-                *v /= sum;
-            }
-            Ok(gs)
-        }
-        DistFamily::MvNormal => {
-            let mu = args[0].to_f64_vec(site).map_err(outcome_to_string)?;
-            let cov = args[1].to_f64_vec(site).map_err(outcome_to_string)?;
-            let d = mu.len();
-            let chol = cholesky_lower(d, &cov)
-                .ok_or_else(|| "MvNormal covariance is not positive definite".to_owned())?;
-            sample_mv_normal_chol(&mu, &chol, rng)
-        }
-        DistFamily::MvNormalChol => {
-            let mu = args[0].to_f64_vec(site).map_err(outcome_to_string)?;
-            let chol = args[1].to_f64_vec(site).map_err(outcome_to_string)?;
-            sample_mv_normal_chol(&mu, &chol, rng)
-        }
-        DistFamily::LkjCorrChol => {
-            let eta = sarg(0)?;
-            let dim = target_shape
-                .and_then(|s| (s.len() == 2 && s[0] == s[1]).then_some(s[0]))
-                .ok_or_else(|| {
-                    "lkj_corr_chol requires a square [K, K] target variable".to_owned()
-                })?;
-            sample_lkj_corr_chol(dim, eta, rng)
-        }
-        other => Err(format!(
-            "PriorPredictive does not yet support sampling from {}",
-            other.as_str()
-        )),
-    }
-}
-
-/// Samples a `dim x dim` lower-triangular Cholesky correlation factor from
-/// `LKJ_corr_chol(eta)` via the exact onion-method polar/Beta decomposition
-/// (Lewandowski, Kurowicka, and Joe 2009, Section 3.2).
-fn sample_lkj_corr_chol(dim: usize, eta: f64, rng: &mut Substream) -> Result<Vec<f64>, String> {
-    if dim == 0 {
-        return Err("lkj_corr_chol requires dimension k >= 1".to_owned());
-    }
-    if !eta.is_finite() || eta <= 0.0 {
-        return Err(format!("lkj_corr_chol requires finite eta > 0, got {eta}"));
-    }
-    let mut chol = vec![0.0_f64; dim * dim];
-    chol[0] = 1.0;
-    for row in 1..dim {
-        #[allow(clippy::cast_precision_loss)]
-        let shape_a = 0.5 * (row as f64);
-        #[allow(clippy::cast_precision_loss)]
-        let shape_b = 0.5 * ((dim - 1 - row) as f64) + eta;
-        let gamma_a = sample_gamma(shape_a, 1.0, rng);
-        let gamma_b = sample_gamma(shape_b, 1.0, rng);
-        let gamma_sum = gamma_a + gamma_b;
-        let sq_radius = if gamma_sum > 0.0 {
-            (gamma_a / gamma_sum).clamp(0.0, 1.0 - 1e-15)
-        } else {
-            0.0
-        };
-        let radius = sq_radius.sqrt();
-
-        // Sample a unit direction uniformly on S^{row - 1}.
-        let mut dir = vec![0.0_f64; row];
-        let mut norm_sq = 0.0_f64;
-        for entry in &mut dir {
-            let draw = rng.normal_f64();
-            *entry = draw;
-            norm_sq += draw * draw;
-        }
-        let norm = norm_sq.sqrt();
-        if norm > 0.0 {
-            for (col, &entry) in dir.iter().enumerate() {
-                chol[row * dim + col] = radius * (entry / norm);
-            }
-        } else {
-            chol[row * dim] = radius;
-        }
-        chol[row * dim + row] = (1.0 - sq_radius).max(1e-15).sqrt();
-    }
-    Ok(chol)
-}
-
-fn sample_mv_normal_chol(
-    mu: &[f64],
-    chol: &[f64],
-    rng: &mut Substream,
-) -> Result<Vec<f64>, String> {
-    let d = mu.len();
-    if chol.len() != d * d {
-        return Err(format!(
-            "Cholesky factor expected len {}, got {}",
-            d * d,
-            chol.len()
-        ));
-    }
-    let z: Vec<f64> = (0..d).map(|_| rng.normal_f64()).collect();
-    let mut out = mu.to_vec();
-    for i in 0..d {
-        let mut acc = 0.0_f64;
-        for j in 0..=i {
-            acc += chol[i * d + j] * z[j];
-        }
-        out[i] += acc;
-    }
-    Ok(out)
-}
-
-/// Marsaglia-Tsang sampler for `Gamma(shape, rate)`.
-#[allow(clippy::many_single_char_names)]
-fn sample_gamma(shape: f64, rate: f64, rng: &mut Substream) -> f64 {
-    if shape < 1.0 {
-        let g = sample_gamma(shape + 1.0, 1.0, rng);
-        let u = rng.uniform_f64_half_open().max(1e-300);
-        return g * u.powf(1.0 / shape) / rate;
-    }
-    let d = shape - 1.0 / 3.0;
-    let c = 1.0 / (9.0 * d).sqrt();
-    loop {
-        let x = rng.normal_f64();
-        let v = (1.0 + c * x).powi(3);
-        if v <= 0.0 {
-            continue;
-        }
-        let u = rng.uniform_f64_half_open();
-        let x2 = x * x;
-        if u < 1.0 - 0.0331 * x2 * x2 {
-            return d * v / rate;
-        }
-        if u.ln() < 0.5 * x2 + d * (1.0 - v + v.ln()) {
-            return d * v / rate;
+            #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+            let indices: Vec<usize> = vals.into_iter().map(|v| v.round() as usize).collect();
+            discrete.insert(var.name.clone(), indices);
         }
     }
-}
-
-/// Knuth / transformed rejection sampler for `Poisson(lambda)`.
-fn sample_poisson(lambda: f64, rng: &mut Substream) -> u64 {
-    if lambda <= 0.0 {
-        return 0;
-    }
-    if lambda < 30.0 {
-        let l = (-lambda).exp();
-        let mut k = 0_u64;
-        let mut p = 1.0_f64;
-        loop {
-            k += 1;
-            p *= rng.uniform_f64_half_open();
-            if p <= l {
-                return k - 1;
-            }
-        }
-    }
-    // Normal approximation fallback for very large lambda in prior predictive checks.
-    let draw = lambda + lambda.sqrt() * rng.normal_f64();
-    #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
-    {
-        draw.max(0.0).round() as u64
-    }
+    ParamEnv { reals, discrete }
 }

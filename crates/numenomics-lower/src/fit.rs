@@ -2,18 +2,24 @@
 //! posterior predictive evaluation (including fresh draws for unseen `Set`-dim groups).
 
 use crate::cascade::{SampleConfig, SampleOutput};
-use numenomics_core::rng::{PhaseDomain, Substream};
-use numenomics_model::{
-    Atom, DimId, DistFamily, Dtype, ExprId, ExprKind, FactorKind, FactorRole, FaultKind, Literal,
-    MapOp, Model, Outcome, Size, SourceSpan, VarDecl, VarId, VarKind,
+use crate::dist_sample::sample_dist;
+use crate::effects::{
+    EffectEnv, outcome_to_string, resolve_target_offset, root_var_id, shape_len,
+    try_eval_deterministics, var_shape,
 };
-use numenomics_ref::math::{cholesky_lower, log_sum_exp, sigmoid, softplus};
-use numenomics_ref::tensor::{Scalar, Tensor, compute_strides, eval_contract, unflatten};
+use numenomics_core::rng::{PhaseDomain, Substream};
+use numenomics_core::stats::quantile_sorted;
+use numenomics_model::{
+    DimId, DistFamily, Dtype, FactorKind, FactorRole, Model, Size, SourceSpan, Support, VarDecl,
+    VarId, VarKind,
+};
+use numenomics_ref::ParamEnv;
+use numenomics_ref::math::sigmoid;
+use numenomics_ref::tensor::{Tensor, compute_strides, unflatten};
 use numenomics_syntax::{ModuleRegistry, compile_source};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
-use std::f64::consts::PI;
 use std::fmt;
 use std::fs;
 use std::path::Path;
@@ -24,6 +30,14 @@ pub const NUMFIT_SCHEMA_VERSION: &str = "numfit/v1";
 /// Upper bound on total posterior draws accepted during `.numfit` validation.
 pub const MAX_NUMFIT_DRAWS: usize = 1_000_000;
 
+/// Accepted spellings of the unseen-level opt-in inside a newdata object.
+const ALLOW_NEW_LEVELS_KEYS: [&str; 2] = ["allow_new_levels", "allowNewLevels"];
+
+/// How to opt in to unseen group levels on every public surface.
+const ALLOW_NEW_LEVELS_HINT: &str = "to draw fresh random effects for new levels, pass \
+    `--allow-new-levels` (CLI), `\"allowNewLevels\": true` (MCP), or `allow_new_levels = true` \
+    (newdata JSON / bindings)";
+
 /// Upper bound on parameter/dimension sizes accepted during `.numfit` validation.
 pub const MAX_NUMFIT_DIM: usize = 1_000_000;
 
@@ -33,19 +47,27 @@ pub struct FitParamSummary {
     /// Parameter name (constrained original model name where available).
     pub name: String,
     /// Posterior sample mean across all post-warmup draws.
+    #[serde(deserialize_with = "null_as_nan")]
     pub mean: f64,
     /// Sample standard deviation across all post-warmup draws.
+    #[serde(deserialize_with = "null_as_nan")]
     pub sd: f64,
     /// Posterior 5th percentile (linear interpolation, R type 7).
+    #[serde(deserialize_with = "null_as_nan")]
     pub q05: f64,
     /// Posterior median (50th percentile).
+    #[serde(deserialize_with = "null_as_nan")]
     pub q50: f64,
     /// Posterior 95th percentile (linear interpolation, R type 7).
+    #[serde(deserialize_with = "null_as_nan")]
     pub q95: f64,
-    /// Rank-normalized split-`Rhat` across chains (`numenomics-diag`).
-    pub rhat: f64,
-    /// Rank-normalized bulk effective sample size (`numenomics-diag`).
-    pub ess_bulk: f64,
+    /// Rank-normalized split-`Rhat` across chains, or `None` (JSON `null`) where it is
+    /// undefined, e.g. for a quantity that is constant across all draws.
+    #[serde(default)]
+    pub rhat: Option<f64>,
+    /// Rank-normalized bulk effective sample size, or `None` where it is undefined.
+    #[serde(default)]
+    pub ess_bulk: Option<f64>,
 }
 
 /// Self-contained versioned `.numfit` JSON artifact (`schema_version = "numfit/v1"`).
@@ -146,44 +168,22 @@ impl NumFit {
             draws.push(row);
         }
 
-        let name_to_col: BTreeMap<&str, usize> = param_names
+        let summaries = output
+            .summaries
             .iter()
-            .enumerate()
-            .map(|(idx, name)| (name.as_str(), idx))
-            .collect();
-
-        let mut summaries = Vec::with_capacity(output.summaries.len());
-        let mut col_buf = Vec::with_capacity(draws.len());
-        for s in &output.summaries {
-            col_buf.clear();
-            if let Some(&col) = name_to_col.get(s.name.as_str()) {
-                for row in &draws {
-                    col_buf.push(row[col]);
-                }
-            }
-            let (q05, q50, q95) = if col_buf.is_empty() {
-                (f64::NAN, f64::NAN, f64::NAN)
-            } else {
-                col_buf.sort_by(f64::total_cmp);
-                (
-                    numenomics_core::stats::quantile_sorted(&col_buf, 0.05),
-                    numenomics_core::stats::quantile_sorted(&col_buf, 0.50),
-                    numenomics_core::stats::quantile_sorted(&col_buf, 0.95),
-                )
-            };
-            summaries.push(FitParamSummary {
+            .map(|s| FitParamSummary {
                 name: s.name.clone(),
                 mean: s.mean,
                 sd: s.sd,
-                q05,
-                q50,
-                q95,
+                q05: f64::NAN,
+                q50: f64::NAN,
+                q95: f64::NAN,
                 rhat: s.rhat,
                 ess_bulk: s.ess_bulk,
-            });
-        }
+            })
+            .collect();
 
-        Ok(Self {
+        let mut fit = Self {
             schema_version: NUMFIT_SCHEMA_VERSION.to_owned(),
             model_name: model_name.into(),
             model_hash: model_hash.into(),
@@ -200,7 +200,37 @@ impl NumFit {
             chains: config.n_chains,
             warmup: config.n_warmup,
             draws_per_chain: config.n_draws,
-        })
+        };
+        fit.refresh_summary_moments();
+        Ok(fit)
+    }
+
+    /// Recomputes `mean`, `sd` and quantiles of every summary from its column of
+    /// [`Self::draws`], and drops summaries that name no column.
+    ///
+    /// `draws` is the single source of truth, so a summary can neither describe an
+    /// unconstrained coordinate nor carry a value the draws do not support.
+    fn refresh_summary_moments(&mut self) {
+        let columns: BTreeMap<&str, usize> = self
+            .param_names
+            .iter()
+            .enumerate()
+            .map(|(col, name)| (name.as_str(), col))
+            .collect();
+        let mut values = Vec::with_capacity(self.draws.len());
+        self.summaries.retain_mut(|summary| {
+            let Some(&col) = columns.get(summary.name.as_str()) else {
+                return false;
+            };
+            values.clear();
+            values.extend(self.draws.iter().map(|row| row[col]));
+            (summary.mean, summary.sd) = mean_and_sd(&values);
+            values.sort_by(f64::total_cmp);
+            summary.q05 = quantile_sorted(&values, 0.05);
+            summary.q50 = quantile_sorted(&values, 0.50);
+            summary.q95 = quantile_sorted(&values, 0.95);
+            true
+        });
     }
 
     /// Serializes this [`NumFit`] artifact to a JSON string.
@@ -213,13 +243,23 @@ impl NumFit {
 
     /// Parses and validates a [`NumFit`] artifact from a JSON string.
     ///
+    /// Summaries that an older writer stored as `null` (its non-finite sentinel) are
+    /// recomputed from the draws.
+    ///
     /// # Errors
     /// Returns an error string if JSON parsing fails, `schema_version` does not match
     /// [`NUMFIT_SCHEMA_VERSION`], or draw row lengths do not match `param_names.len()`.
     pub fn from_json_str(json: &str) -> Result<Self, String> {
-        let fit: Self =
+        let mut fit: Self =
             serde_json::from_str(json).map_err(|e| format!("failed to parse NumFit JSON: {e}"))?;
         fit.validate()?;
+        if fit.summaries.iter().any(|s| {
+            [s.mean, s.sd, s.q05, s.q50, s.q95]
+                .iter()
+                .any(|v| !v.is_finite())
+        }) {
+            fit.refresh_summary_moments();
+        }
         Ok(fit)
     }
 
@@ -319,6 +359,23 @@ impl NumFit {
     }
 }
 
+/// Reads a JSON number, mapping `null` (how JSON stores a non-finite float) to `NaN`.
+fn null_as_nan<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<f64, D::Error> {
+    Option::<f64>::deserialize(deserializer).map(|v| v.unwrap_or(f64::NAN))
+}
+
+/// Sample mean and `n - 1` standard deviation (`0` for fewer than two values).
+#[allow(clippy::cast_precision_loss)]
+pub(crate) fn mean_and_sd(values: &[f64]) -> (f64, f64) {
+    let n = values.len() as f64;
+    let mean = values.iter().sum::<f64>() / n;
+    if values.len() < 2 {
+        return (mean, 0.0);
+    }
+    let sum_sq = values.iter().map(|&x| (x - mean) * (x - mean)).sum::<f64>();
+    (mean, (sum_sq / (n - 1.0)).sqrt())
+}
+
 /// Out-of-sample covariate/dimension input for [`predict_out_of_sample`].
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct PredictData {
@@ -406,7 +463,7 @@ impl PredictData {
             .ok_or_else(|| "predict newdata JSON root must be an object".to_owned())?;
         let mut out = Self::new();
 
-        if let Some(allow_val) = obj.get("allow_new_levels") {
+        if let Some(allow_val) = ALLOW_NEW_LEVELS_KEYS.iter().find_map(|key| obj.get(*key)) {
             out.allow_new_levels = allow_val.as_bool().ok_or_else(|| {
                 format!("expected boolean for `allow_new_levels`, got {allow_val}")
             })?;
@@ -441,7 +498,9 @@ impl PredictData {
         }
 
         for (key, item) in obj {
-            if matches!(key.as_str(), "dims" | "reals" | "ints" | "allow_new_levels") {
+            if matches!(key.as_str(), "dims" | "reals" | "ints")
+                || ALLOW_NEW_LEVELS_KEYS.contains(&key.as_str())
+            {
                 continue;
             }
             match item {
@@ -693,7 +752,7 @@ pub fn predict_with_kind(
         base_vars.insert(var.id, tensor);
     }
 
-    let param_columns = parse_param_columns(&fit.param_names);
+    let param_columns = DrawColumns::new(&model, &fit.param_names);
     let mut draws_out: Vec<Vec<f64>> = Vec::with_capacity(fit.draws.len());
 
     let mut obs_total = 0usize;
@@ -709,13 +768,14 @@ pub fn predict_with_kind(
             0,
             u64::try_from(draw_idx).unwrap_or(0),
         );
-        let draw_map = unpack_draw_row(&param_columns, draw_row);
+        let draw_params = param_columns.unpack(draw_row);
 
-        let mut env = PredictEnv {
+        let mut env = EffectEnv {
             model: &model,
-            dim_sizes: &dim_sizes,
+            dim_sizes: dim_sizes.clone(),
             vars: base_vars.clone(),
             plate_indices: BTreeMap::new(),
+            rng_seed: None,
         };
 
         // Pre-populate posterior values for seen coordinates, reserving buffers for
@@ -729,7 +789,20 @@ pub fn predict_with_kind(
             let new_shape = var_shape(&var.ty.dims, &dim_sizes);
             let old_shape = var_shape(&var.ty.dims, &seen_dim_sizes);
             let new_len = shape_len(&new_shape);
-            let Some(saved) = draw_map.get(&var.name) else {
+            if let Some(states) = draw_params.discrete.get(&var.name) {
+                let states: Vec<i64> = states
+                    .iter()
+                    .map(|&s| i64::try_from(s).unwrap_or(0))
+                    .collect();
+                if states.len() == new_len {
+                    env.vars.insert(
+                        var.id,
+                        Tensor::from_i64(var.ty.dims.clone(), new_shape, &states),
+                    );
+                    continue;
+                }
+            }
+            let Some(saved) = draw_params.reals.get(&var.name) else {
                 latent_bufs.insert(var.id, vec![0.0_f64; new_len]);
                 seen_masks.insert(var.id, vec![false; new_len]);
                 continue;
@@ -771,7 +844,7 @@ pub fn predict_with_kind(
         }
 
         // Sample only unseen slots (or completely missing latents) from their priors.
-        refresh_deterministics(&model, &mut env);
+        try_eval_deterministics(&model, &mut env);
         for factor in &model.factors {
             let FactorKind::Dist {
                 family,
@@ -816,7 +889,8 @@ pub fn predict_with_kind(
                 for &aid in args {
                     arg_tensors.push(env.eval_expr(aid).map_err(outcome_to_string)?);
                 }
-                let sampled = sample_dist(*family, &arg_tensors, &mut rng, factor.span)?;
+                let sampled =
+                    sample_dist(*family, &arg_tensors, Some(&shape), &mut rng, factor.span)?;
                 if let Some(buf) = latent_bufs.get_mut(&vid) {
                     let end = offset + sampled.len();
                     if end > buf.len() {
@@ -839,12 +913,12 @@ pub fn predict_with_kind(
                 env.vars
                     .insert(vid, Tensor::from_f64(var.ty.dims.clone(), shape, &buf));
                 seen_masks.remove(&vid);
-                refresh_deterministics(&model, &mut env);
+                try_eval_deterministics(&model, &mut env);
             }
         }
 
         // Evaluate all observed likelihoods forward to generate posterior predictive draws.
-        refresh_deterministics(&model, &mut env);
+        try_eval_deterministics(&model, &mut env);
         let mut y_draw = Vec::with_capacity(obs_total);
         for factor in &observed_factors {
             let FactorKind::Dist { family, args, .. } = &factor.kind else {
@@ -947,7 +1021,7 @@ fn resolve_predict_dims(
             if idx >= seen_size {
                 if !newdata.allow_new_levels {
                     return Err(format!(
-                        "unseen group index {idx} for dimension `{target_name}` (seen count {seen_size}); set `allow_new_levels = true` to draw fresh random effects"
+                        "unseen group index {idx} for dimension `{target_name}` (seen count {seen_size}); {ALLOW_NEW_LEVELS_HINT}"
                     ));
                 }
                 unseen_groups.insert((target_dim, idx));
@@ -992,7 +1066,7 @@ fn resolve_predict_dims(
                 if let Some(n) = explicit {
                     if n > seen && !newdata.allow_new_levels && indexed_dims.contains(&dim.id) {
                         return Err(format!(
-                            "dimension `{}` expanded from {seen} to {n}; set `allow_new_levels = true` to draw fresh random effects",
+                            "dimension `{}` expanded from {seen} to {n}; {ALLOW_NEW_LEVELS_HINT}",
                             dim.name
                         ));
                     }
@@ -1019,7 +1093,7 @@ fn resolve_predict_dims(
                 })
             {
                 return Err(format!(
-                    "dimension `{}` expanded from {seen} to {eff}; set `allow_new_levels = true` to draw fresh random effects",
+                    "dimension `{}` expanded from {seen} to {eff}; {ALLOW_NEW_LEVELS_HINT}",
                     dim.name
                 ));
             }
@@ -1038,10 +1112,7 @@ fn resolve_predict_dims(
 }
 
 fn summarize_predictions(draws: &[Vec<f64>], n_obs: usize) -> Vec<PredictObsSummary> {
-    let n_draws = draws.len();
-    #[allow(clippy::cast_precision_loss)]
-    let n_f = n_draws as f64;
-    let mut col = Vec::with_capacity(n_draws);
+    let mut col = Vec::with_capacity(draws.len());
     let mut out = Vec::with_capacity(n_obs);
     for obs_index in 0..n_obs {
         col.clear();
@@ -1050,68 +1121,69 @@ fn summarize_predictions(draws: &[Vec<f64>], n_obs: usize) -> Vec<PredictObsSumm
                 col.push(v);
             }
         }
-        let mean = col.iter().sum::<f64>() / n_f;
-        let sd = if col.len() > 1 {
-            let var = col.iter().map(|&x| (x - mean) * (x - mean)).sum::<f64>() / (n_f - 1.0);
-            var.sqrt()
-        } else {
-            0.0
-        };
+        let (mean, sd) = mean_and_sd(&col);
         col.sort_by(f64::total_cmp);
         out.push(PredictObsSummary {
             obs_index,
             mean,
             sd,
-            q05: numenomics_core::stats::quantile_sorted(&col, 0.05),
-            q50: numenomics_core::stats::quantile_sorted(&col, 0.50),
-            q95: numenomics_core::stats::quantile_sorted(&col, 0.95),
+            q05: quantile_sorted(&col, 0.05),
+            q50: quantile_sorted(&col, 0.50),
+            q95: quantile_sorted(&col, 0.95),
         });
     }
     out
 }
 
-#[derive(Debug, Clone)]
-struct ParamColumn {
-    var_name: String,
-    index: Option<usize>,
+/// Column layout of [`NumFit::draws`]: maps a flat row back to named model tensors.
+pub(crate) struct DrawColumns {
+    columns: Vec<(String, usize)>,
+    finite: BTreeSet<String>,
 }
 
-fn parse_param_columns(names: &[String]) -> Vec<ParamColumn> {
-    names
-        .iter()
-        .map(|name| {
-            if let Some(open) = name.rfind('[')
-                && name.ends_with(']')
-                && let Ok(idx) = name[open + 1..name.len() - 1].parse::<usize>()
-            {
-                ParamColumn {
-                    var_name: name[..open].to_owned(),
-                    index: Some(idx),
-                }
-            } else {
-                ParamColumn {
-                    var_name: name.clone(),
-                    index: None,
-                }
-            }
-        })
-        .collect()
-}
-
-fn unpack_draw_row(cols: &[ParamColumn], row: &[f64]) -> BTreeMap<String, Vec<f64>> {
-    let mut map: BTreeMap<String, Vec<f64>> = BTreeMap::new();
-    for (col, &val) in cols.iter().zip(row) {
-        let entry = map.entry(col.var_name.clone()).or_default();
-        if let Some(idx) = col.index {
-            if entry.len() <= idx {
-                entry.resize(idx + 1, 0.0);
-            }
-            entry[idx] = val;
-        } else {
-            entry.push(val);
-        }
+impl DrawColumns {
+    /// Parses `name` / `name[k]` headers; `model` tells which variables are discrete.
+    pub(crate) fn new(model: &Model, names: &[String]) -> Self {
+        let columns = names
+            .iter()
+            .map(|name| {
+                name.strip_suffix(']')
+                    .and_then(|head| head.rsplit_once('['))
+                    .and_then(|(base, idx)| Some((base.to_owned(), idx.parse().ok()?)))
+                    .unwrap_or_else(|| (name.clone(), 0))
+            })
+            .collect();
+        let finite = model
+            .vars
+            .iter()
+            .filter(|v| matches!(v.ty.support, Support::Finite(_)))
+            .map(|v| v.name.clone())
+            .collect();
+        Self { columns, finite }
     }
-    map
+
+    /// Unpacks one draw into constrained parameters, with finite-support latents
+    /// (e.g. HMM states) in [`ParamEnv::discrete`] as the evaluators require.
+    pub(crate) fn unpack(&self, row: &[f64]) -> ParamEnv {
+        let mut env = ParamEnv::new();
+        for ((name, idx), &val) in self.columns.iter().zip(row) {
+            if self.finite.contains(name) {
+                #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+                let state = val.round() as usize;
+                store(env.discrete.entry(name.clone()).or_default(), *idx, state);
+            } else {
+                store(env.reals.entry(name.clone()).or_default(), *idx, val);
+            }
+        }
+        env
+    }
+}
+
+fn store<T: Default + Clone>(buf: &mut Vec<T>, idx: usize, val: T) {
+    if buf.len() <= idx {
+        buf.resize(idx + 1, T::default());
+    }
+    buf[idx] = val;
 }
 
 // ---------------------------------------------------------------------------
@@ -1173,41 +1245,6 @@ fn json_as_i64_vec(val: &Value, ctx: &str) -> Result<Vec<i64>, String> {
     Ok(out)
 }
 
-fn outcome_to_string(outcome: Outcome) -> String {
-    match outcome {
-        Outcome::Finite(v) => format!("unexpected finite outcome {v}"),
-        Outcome::OutsideSupport => "outside target support".to_owned(),
-        Outcome::Fault {
-            kind,
-            message,
-            site,
-        } => format!("{kind} at {site:?}: {message}"),
-    }
-}
-
-fn shape_len(shape: &[usize]) -> usize {
-    shape
-        .iter()
-        .product::<usize>()
-        .max(usize::from(shape.is_empty()))
-}
-
-fn var_shape(dims: &[DimId], dim_sizes: &BTreeMap<DimId, usize>) -> Vec<usize> {
-    dims.iter().map(|d| dim_sizes[d]).collect()
-}
-
-fn root_var_id(model: &Model, expr: ExprId) -> Option<VarId> {
-    let node = model.exprs.get(expr)?;
-    match &node.kind {
-        ExprKind::Atom {
-            atom: Atom::Ref(vid),
-            ..
-        } => Some(*vid),
-        ExprKind::Gather { source, .. } => root_var_id(model, *source),
-        _ => None,
-    }
-}
-
 fn bind_predict_data_var(
     var: &VarDecl,
     data: &PredictData,
@@ -1246,246 +1283,6 @@ fn bind_predict_data_var(
     }
 }
 
-fn refresh_deterministics(model: &Model, env: &mut PredictEnv<'_>) {
-    for var in &model.vars {
-        if var.kind == VarKind::Deterministic
-            && !env.vars.contains_key(&var.id)
-            && let Some(init) = var.init
-            && let Ok(t) = env.eval_expr(init)
-        {
-            env.vars.insert(var.id, t);
-        }
-    }
-}
-
-fn resolve_target_offset(
-    model: &Model,
-    expr: ExprId,
-    env: &mut PredictEnv<'_>,
-    var_strides: &[usize],
-) -> Result<usize, String> {
-    let node = model
-        .exprs
-        .get(expr)
-        .ok_or_else(|| format!("invalid target expr {expr:?}"))?;
-    match &node.kind {
-        ExprKind::Atom {
-            atom: Atom::Ref(_), ..
-        } => Ok(0),
-        ExprKind::Gather {
-            source,
-            axis,
-            index,
-            ..
-        } => {
-            let base = resolve_target_offset(model, *source, env, var_strides)?;
-            let idx = env
-                .eval_expr(*index)
-                .map_err(outcome_to_string)?
-                .to_scalar(node.span)
-                .and_then(|s| s.as_i64(node.span))
-                .map_err(outcome_to_string)?;
-            if idx < 0 {
-                return Err(format!("negative target index {idx}"));
-            }
-            #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
-            let u = idx as usize;
-            let stride = var_strides.get(*axis).copied().unwrap_or(1);
-            Ok(base + u * stride)
-        }
-        other => Err(format!(
-            "unsupported distribution target expression {other:?}"
-        )),
-    }
-}
-
-struct PredictEnv<'a> {
-    model: &'a Model,
-    dim_sizes: &'a BTreeMap<DimId, usize>,
-    vars: BTreeMap<VarId, Tensor>,
-    plate_indices: BTreeMap<DimId, usize>,
-}
-
-impl PredictEnv<'_> {
-    fn eval_expr(&mut self, expr_id: ExprId) -> Result<Tensor, Outcome> {
-        let node = self
-            .model
-            .exprs
-            .get(expr_id)
-            .ok_or_else(|| Outcome::Fault {
-                site: self.model.span,
-                kind: FaultKind::IndexOutOfBounds,
-                message: format!("invalid ExprId {expr_id:?}"),
-            })?;
-        let site = node.span;
-        match &node.kind {
-            ExprKind::Atom { atom, dims } => match *atom {
-                Atom::Const(Literal::Real(v)) => Ok(Tensor::scalar(Scalar::Real(v))),
-                Atom::Const(Literal::Int(v)) => Ok(Tensor::scalar(Scalar::Int(v))),
-                Atom::Const(Literal::Bool(v)) => Ok(Tensor::scalar(Scalar::Bool(v))),
-                Atom::Ref(vid) => self.vars.get(&vid).cloned().ok_or_else(|| Outcome::Fault {
-                    site,
-                    kind: FaultKind::MissingBinding,
-                    message: format!("unbound variable {vid:?}"),
-                }),
-                Atom::PlateIndex(dim) => {
-                    let idx = self.plate_indices.get(&dim).ok_or_else(|| Outcome::Fault {
-                        site,
-                        kind: FaultKind::MissingBinding,
-                        message: format!("unbound plate index {dim:?}"),
-                    })?;
-                    Ok(Tensor::scalar(Scalar::Int(
-                        i64::try_from(*idx).unwrap_or(0),
-                    )))
-                }
-                Atom::Fill { value } => {
-                    let shape = var_shape(dims, self.dim_sizes);
-                    let len = shape_len(&shape);
-                    let s = match value {
-                        Literal::Real(v) => Scalar::Real(v),
-                        Literal::Int(v) => Scalar::Int(v),
-                        Literal::Bool(v) => Scalar::Bool(v),
-                    };
-                    Ok(Tensor {
-                        dims: dims.clone(),
-                        shape,
-                        data: vec![s; len],
-                    })
-                }
-            },
-            ExprKind::Map { op, args } => self.eval_map(*op, args, site),
-            ExprKind::Reduce { op, arg, dims } => self.eval_expr(*arg)?.reduce(*op, dims, site),
-            ExprKind::Gather {
-                source,
-                dim,
-                axis,
-                index,
-            } => {
-                let src = self.eval_expr(*source)?;
-                let idx = self.eval_expr(*index)?;
-                src.gather(*dim, *axis, &idx, site)
-            }
-            ExprKind::Contract { inputs, output } => {
-                let mut resolved = Vec::with_capacity(inputs.len());
-                for (id, labels) in inputs {
-                    resolved.push((self.eval_expr(*id)?, labels.as_slice()));
-                }
-                let refs: Vec<(&Tensor, &[u8])> = resolved.iter().map(|(t, l)| (t, *l)).collect();
-                eval_contract(&refs, output, site)
-            }
-            other => Err(Outcome::Fault {
-                site,
-                kind: FaultKind::UnsupportedOperation,
-                message: format!("predict does not support expr {other:?}"),
-            }),
-        }
-    }
-
-    fn eval_map(
-        &mut self,
-        op: MapOp,
-        args: &[ExprId],
-        site: SourceSpan,
-    ) -> Result<Tensor, Outcome> {
-        match op {
-            MapOp::Select => {
-                let cond = self.eval_expr(args[0])?;
-                let then_v = self.eval_expr(args[1])?;
-                let else_v = self.eval_expr(args[2])?;
-                if cond.to_scalar(site)?.as_bool(site)? {
-                    Ok(then_v)
-                } else {
-                    Ok(else_v)
-                }
-            }
-            MapOp::Expand(dim) => {
-                let t = self.eval_expr(args[0])?;
-                Ok(t.expand(dim, self.dim_sizes[&dim]))
-            }
-            MapOp::Neg
-            | MapOp::Exp
-            | MapOp::Log
-            | MapOp::Log1p
-            | MapOp::Sqrt
-            | MapOp::Abs
-            | MapOp::Tanh
-            | MapOp::Sigmoid
-            | MapOp::Softplus
-            | MapOp::Logit
-            | MapOp::Sin
-            | MapOp::Cos
-            | MapOp::Square
-            | MapOp::Inv
-            | MapOp::Relu
-            | MapOp::Not => {
-                let mut out = self.eval_expr(args[0])?;
-                for s in &mut out.data {
-                    *s = eval_unary(op, *s, site)?;
-                }
-                Ok(out)
-            }
-            _ => {
-                let a = self.eval_expr(args[0])?;
-                let b = self.eval_expr(args[1])?;
-                Tensor::zip_map(&a, &b, site, |x, y| eval_binary(op, x, y, site))
-            }
-        }
-    }
-}
-
-fn eval_unary(op: MapOp, s: Scalar, site: SourceSpan) -> Result<Scalar, Outcome> {
-    if op == MapOp::Not {
-        return Ok(Scalar::Bool(!s.as_bool(site)?));
-    }
-    let x = s.as_f64(site)?;
-    let y = match op {
-        MapOp::Neg => -x,
-        MapOp::Exp => x.exp(),
-        MapOp::Log => x.ln(),
-        MapOp::Log1p => x.ln_1p(),
-        MapOp::Sqrt => x.sqrt(),
-        MapOp::Abs => x.abs(),
-        MapOp::Tanh => x.tanh(),
-        MapOp::Sigmoid => sigmoid(x),
-        MapOp::Softplus => softplus(x),
-        MapOp::Logit => (x / (1.0 - x)).ln(),
-        MapOp::Sin => x.sin(),
-        MapOp::Cos => x.cos(),
-        MapOp::Square => x * x,
-        MapOp::Inv => 1.0 / x,
-        MapOp::Relu => x.max(0.0),
-        _ => unreachable!(),
-    };
-    Ok(Scalar::Real(y))
-}
-
-fn eval_binary(op: MapOp, lhs: Scalar, rhs: Scalar, site: SourceSpan) -> Result<Scalar, Outcome> {
-    match op {
-        MapOp::And => Ok(Scalar::Bool(lhs.as_bool(site)? && rhs.as_bool(site)?)),
-        MapOp::Or => Ok(Scalar::Bool(lhs.as_bool(site)? || rhs.as_bool(site)?)),
-        _ => {
-            let a = lhs.as_f64(site)?;
-            let b = rhs.as_f64(site)?;
-            Ok(match op {
-                MapOp::Add => Scalar::Real(a + b),
-                MapOp::Sub => Scalar::Real(a - b),
-                MapOp::Mul => Scalar::Real(a * b),
-                MapOp::Div => Scalar::Real(a / b),
-                MapOp::Pow => Scalar::Real(a.powf(b)),
-                MapOp::Lt => Scalar::Bool(a < b),
-                MapOp::Le => Scalar::Bool(a <= b),
-                MapOp::Gt => Scalar::Bool(a > b),
-                MapOp::Ge => Scalar::Bool(a >= b),
-                #[allow(clippy::float_cmp)]
-                MapOp::Eq => Scalar::Bool(a == b),
-                #[allow(clippy::float_cmp)]
-                MapOp::Ne => Scalar::Bool(a != b),
-                _ => unreachable!(),
-            })
-        }
-    }
-}
-
 fn safe_logit(prob: f64) -> f64 {
     let clamped = prob.clamp(1e-12, 1.0 - 1e-12);
     (clamped / (1.0 - clamped)).ln()
@@ -1514,7 +1311,7 @@ fn eval_observed_dist(
     match kind {
         PredictKind::Linpred => eval_dist_linpred(family, args, site),
         PredictKind::Epred => eval_dist_epred(family, args, site),
-        PredictKind::Predict => sample_dist(family, args, rng, site),
+        PredictKind::Predict => sample_dist(family, args, None, rng, site),
     }
 }
 
@@ -1548,6 +1345,9 @@ fn eval_dist_linpred(
             let alpha = sarg(0)?;
             let beta = sarg(1)?;
             Ok(vec![safe_logit(alpha / (alpha + beta))])
+        }
+        DistFamily::MvNormal | DistFamily::MvNormalChol | DistFamily::MvNormalPrec => {
+            mv_location(args, site)
         }
         other => Err(format!(
             "linpred does not yet support distribution {}",
@@ -1595,6 +1395,9 @@ fn eval_dist_epred(
             let expected: f64 = cuts.iter().map(|&cut| sigmoid(eta - cut)).sum();
             Ok(vec![expected])
         }
+        DistFamily::MvNormal | DistFamily::MvNormalChol | DistFamily::MvNormalPrec => {
+            mv_location(args, site)
+        }
         other => Err(format!(
             "epred does not yet support distribution {}",
             other.as_str()
@@ -1602,283 +1405,14 @@ fn eval_dist_epred(
     }
 }
 
-#[allow(clippy::too_many_lines)]
-fn sample_dist(
-    family: DistFamily,
-    args: &[Tensor],
-    rng: &mut Substream,
-    site: SourceSpan,
-) -> Result<Vec<f64>, String> {
-    let sarg = |idx: usize| scalar_tensor_arg(family, args, idx, site);
-
-    match family {
-        DistFamily::Normal => Ok(vec![sarg(0)? + sarg(1)? * rng.normal_f64()]),
-        DistFamily::HalfNormal => Ok(vec![(sarg(0)? * rng.normal_f64()).abs()]),
-        DistFamily::StudentT => {
-            let (nu, mu, sigma) = (sarg(0)?, sarg(1)?, sarg(2)?);
-            let z = rng.normal_f64();
-            let g = sample_gamma(0.5 * nu, 0.5, rng);
-            Ok(vec![mu + sigma * z / (g / nu).sqrt()])
-        }
-        DistFamily::HalfStudentT => {
-            let (nu, sigma) = (sarg(0)?, sarg(1)?);
-            let z = rng.normal_f64();
-            let g = sample_gamma(0.5 * nu, 0.5, rng);
-            Ok(vec![(sigma * z / (g / nu).sqrt()).abs()])
-        }
-        DistFamily::Cauchy => {
-            let u = rng.uniform_f64_half_open().clamp(1e-12, 1.0 - 1e-12);
-            Ok(vec![sarg(0)? + sarg(1)? * (PI * (u - 0.5)).tan()])
-        }
-        DistFamily::HalfCauchy => {
-            let u = rng.uniform_f64_half_open().clamp(1e-12, 1.0 - 1e-12);
-            Ok(vec![(sarg(0)? * (PI * (u - 0.5)).tan()).abs()])
-        }
-        DistFamily::Exponential => {
-            let rate = sarg(0)?;
-            let u = (1.0 - rng.uniform_f64_half_open()).max(1e-15);
-            Ok(vec![-u.ln() / rate])
-        }
-        DistFamily::Gamma => Ok(vec![sample_gamma(sarg(0)?, sarg(1)?, rng)]),
-        DistFamily::InvGamma => Ok(vec![
-            1.0 / sample_gamma(sarg(0)?, sarg(1)?, rng).max(1e-300),
-        ]),
-        DistFamily::Beta => {
-            let x = sample_gamma(sarg(0)?, 1.0, rng);
-            let y = sample_gamma(sarg(1)?, 1.0, rng);
-            Ok(vec![x / (x + y)])
-        }
-        DistFamily::Uniform => {
-            let (lo, hi) = (sarg(0)?, sarg(1)?);
-            Ok(vec![lo + (hi - lo) * rng.uniform_f64_half_open()])
-        }
-        DistFamily::LogNormal => Ok(vec![(sarg(0)? + sarg(1)? * rng.normal_f64()).exp()]),
-        DistFamily::Bernoulli => {
-            let p = sarg(0)?;
-            Ok(vec![if rng.uniform_f64_half_open() < p {
-                1.0
-            } else {
-                0.0
-            }])
-        }
-        DistFamily::BernoulliLogit => {
-            let p = sigmoid(sarg(0)?);
-            Ok(vec![if rng.uniform_f64_half_open() < p {
-                1.0
-            } else {
-                0.0
-            }])
-        }
-        DistFamily::Binomial => {
-            let (n, p) = (sarg(0)?, sarg(1)?);
-            #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
-            let trials = n.round() as usize;
-            let mut k = 0usize;
-            for _ in 0..trials {
-                if rng.uniform_f64_half_open() < p {
-                    k += 1;
-                }
-            }
-            #[allow(clippy::cast_precision_loss)]
-            Ok(vec![k as f64])
-        }
-        DistFamily::BinomialLogit => {
-            let (n, p) = (sarg(0)?, sigmoid(sarg(1)?));
-            #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
-            let trials = n.round() as usize;
-            let mut k = 0usize;
-            for _ in 0..trials {
-                if rng.uniform_f64_half_open() < p {
-                    k += 1;
-                }
-            }
-            #[allow(clippy::cast_precision_loss)]
-            Ok(vec![k as f64])
-        }
-        DistFamily::Poisson =>
-        {
-            #[allow(clippy::cast_precision_loss)]
-            Ok(vec![sample_poisson(sarg(0)?, rng) as f64])
-        }
-        DistFamily::PoissonLog =>
-        {
-            #[allow(clippy::cast_precision_loss)]
-            Ok(vec![sample_poisson(sarg(0)?.exp(), rng) as f64])
-        }
-        DistFamily::NegBinomial2 => {
-            let mu = sarg(0)?;
-            let phi = sarg(1)?;
-            Ok(vec![sample_neg_binomial_2(mu, phi, rng)])
-        }
-        DistFamily::NegBinomial2Log => {
-            let mu = sarg(0)?.exp();
-            let phi = sarg(1)?;
-            Ok(vec![sample_neg_binomial_2(mu, phi, rng)])
-        }
-        DistFamily::Laplace => {
-            let loc = sarg(0)?;
-            let scale = sarg(1)?;
-            let centered = rng.uniform_f64_half_open() - 0.5;
-            let draw =
-                loc - scale * centered.signum() * (1.0 - 2.0 * centered.abs()).max(1e-15).ln();
-            Ok(vec![draw])
-        }
-        DistFamily::OrderedLogistic => {
-            let eta = sarg(0)?;
-            let cuts = args
-                .get(1)
-                .ok_or_else(|| "missing cutpoints arg for ordered_logistic".to_owned())?
-                .to_f64_vec(site)
-                .map_err(outcome_to_string)?;
-            let draw = rng.uniform_f64_half_open();
-            for (cat, &cut) in cuts.iter().enumerate() {
-                if draw < sigmoid(cut - eta) {
-                    #[allow(clippy::cast_precision_loss)]
-                    return Ok(vec![cat as f64]);
-                }
-            }
-            #[allow(clippy::cast_precision_loss)]
-            Ok(vec![cuts.len() as f64])
-        }
-        DistFamily::Categorical => {
-            let probs = args[0].to_f64_vec(site).map_err(outcome_to_string)?;
-            let u = rng.uniform_f64_half_open();
-            let mut acc = 0.0_f64;
-            for (k, &p) in probs.iter().enumerate() {
-                acc += p;
-                if u < acc {
-                    #[allow(clippy::cast_precision_loss)]
-                    return Ok(vec![k as f64]);
-                }
-            }
-            #[allow(clippy::cast_precision_loss)]
-            Ok(vec![(probs.len().saturating_sub(1)) as f64])
-        }
-        DistFamily::CategoricalLogit => {
-            let logits = args[0].to_f64_vec(site).map_err(outcome_to_string)?;
-            let lse = log_sum_exp(&logits);
-            let u = rng.uniform_f64_half_open();
-            let mut acc = 0.0_f64;
-            for (k, &l) in logits.iter().enumerate() {
-                acc += (l - lse).exp();
-                if u < acc {
-                    #[allow(clippy::cast_precision_loss)]
-                    return Ok(vec![k as f64]);
-                }
-            }
-            #[allow(clippy::cast_precision_loss)]
-            Ok(vec![(logits.len().saturating_sub(1)) as f64])
-        }
-        DistFamily::Dirichlet => {
-            let alphas = args[0].to_f64_vec(site).map_err(outcome_to_string)?;
-            let mut gs: Vec<f64> = alphas.iter().map(|&a| sample_gamma(a, 1.0, rng)).collect();
-            let sum: f64 = gs.iter().sum();
-            for v in &mut gs {
-                *v /= sum;
-            }
-            Ok(gs)
-        }
-        DistFamily::MvNormal => {
-            let mu = args[0].to_f64_vec(site).map_err(outcome_to_string)?;
-            let cov = args[1].to_f64_vec(site).map_err(outcome_to_string)?;
-            let d = mu.len();
-            let chol = cholesky_lower(d, &cov)
-                .ok_or_else(|| "MvNormal covariance is not positive definite".to_owned())?;
-            sample_mv_normal_chol(&mu, &chol, rng)
-        }
-        DistFamily::MvNormalChol => {
-            let mu = args[0].to_f64_vec(site).map_err(outcome_to_string)?;
-            let chol = args[1].to_f64_vec(site).map_err(outcome_to_string)?;
-            sample_mv_normal_chol(&mu, &chol, rng)
-        }
-        other => Err(format!(
-            "predict does not yet support sampling from {}",
-            other.as_str()
-        )),
+/// Location vector of a multivariate normal, broadcasting a scalar over the event size.
+fn mv_location(args: &[Tensor], site: SourceSpan) -> Result<Vec<f64>, String> {
+    let (Some(loc), Some(scale)) = (args.first(), args.get(1)) else {
+        return Err("multivariate normal requires a location and a scale matrix".to_owned());
+    };
+    let mut mean = loc.to_f64_vec(site).map_err(outcome_to_string)?;
+    if loc.is_scalar() {
+        mean = vec![mean[0]; scale.shape.first().copied().unwrap_or(1)];
     }
-}
-
-fn sample_mv_normal_chol(
-    mu: &[f64],
-    chol: &[f64],
-    rng: &mut Substream,
-) -> Result<Vec<f64>, String> {
-    let d = mu.len();
-    if chol.len() != d * d {
-        return Err(format!(
-            "Cholesky factor expected len {}, got {}",
-            d * d,
-            chol.len()
-        ));
-    }
-    let z: Vec<f64> = (0..d).map(|_| rng.normal_f64()).collect();
-    let mut out = mu.to_vec();
-    for i in 0..d {
-        let mut acc = 0.0_f64;
-        for j in 0..=i {
-            acc += chol[i * d + j] * z[j];
-        }
-        out[i] += acc;
-    }
-    Ok(out)
-}
-
-#[allow(clippy::many_single_char_names)]
-fn sample_gamma(shape: f64, rate: f64, rng: &mut Substream) -> f64 {
-    if shape < 1.0 {
-        let g = sample_gamma(shape + 1.0, 1.0, rng);
-        let u = rng.uniform_f64_half_open().max(1e-300);
-        return g * u.powf(1.0 / shape) / rate;
-    }
-    let d = shape - 1.0 / 3.0;
-    let c = 1.0 / (9.0 * d).sqrt();
-    loop {
-        let x = rng.normal_f64();
-        let v = (1.0 + c * x).powi(3);
-        if v <= 0.0 {
-            continue;
-        }
-        let u = rng.uniform_f64_half_open();
-        let x2 = x * x;
-        if u < 1.0 - 0.0331 * x2 * x2 {
-            return d * v / rate;
-        }
-        if u.ln() < 0.5 * x2 + d * (1.0 - v + v.ln()) {
-            return d * v / rate;
-        }
-    }
-}
-
-fn sample_poisson(lambda: f64, rng: &mut Substream) -> u64 {
-    if lambda <= 0.0 {
-        return 0;
-    }
-    if lambda < 30.0 {
-        let l = (-lambda).exp();
-        let mut k = 0_u64;
-        let mut p = 1.0_f64;
-        loop {
-            k += 1;
-            p *= rng.uniform_f64_half_open();
-            if p <= l {
-                return k - 1;
-            }
-        }
-    }
-    let draw = lambda + lambda.sqrt() * rng.normal_f64();
-    #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
-    {
-        draw.max(0.0).round() as u64
-    }
-}
-
-fn sample_neg_binomial_2(mu: f64, phi: f64, rng: &mut Substream) -> f64 {
-    if !mu.is_finite() || mu <= 0.0 || !phi.is_finite() || phi <= 0.0 {
-        return 0.0;
-    }
-    let lambda = sample_gamma(phi, phi / mu, rng);
-    #[allow(clippy::cast_precision_loss)]
-    {
-        sample_poisson(lambda, rng) as f64
-    }
+    Ok(mean)
 }

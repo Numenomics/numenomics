@@ -6,6 +6,7 @@
 //! to the original constrained model space via [`Posterior::reconstruct`], and computes
 //! rank-normalized split-`Rhat` and bulk ESS diagnostics via `numenomics-diag`.
 
+use crate::fit::mean_and_sd;
 use core::fmt;
 use numenomics_algo::nuts::{NutsConfig, run_nuts_parallel};
 use numenomics_core::oracle::{
@@ -19,9 +20,6 @@ use numenomics_diag::rhat::rank_split_rhat_and_bulk_ess;
 use numenomics_model::{Draw, Evaluator, Outcome, Posterior};
 use numenomics_passes::reconstruction_seed;
 use std::time::Instant;
-
-/// Maximum number of scalar parameters included in [`SampleOutput::summaries`].
-const MAX_SUMMARIES: usize = 16;
 
 /// Version of the draws produced by [`sample_posterior`], keyed into persistent caches.
 ///
@@ -68,10 +66,11 @@ pub struct ParamSummary {
     pub mean: f64,
     /// Sample standard deviation across all post-warmup draws.
     pub sd: f64,
-    /// Rank-normalized split-`Rhat` across chains (`numenomics-diag`).
-    pub rhat: f64,
-    /// Rank-normalized bulk effective sample size (`numenomics-diag`).
-    pub ess_bulk: f64,
+    /// Rank-normalized split-`Rhat` across chains (`numenomics-diag`), or `None` where it
+    /// is undefined, e.g. for a quantity that is constant across all draws.
+    pub rhat: Option<f64>,
+    /// Rank-normalized bulk effective sample size, or `None` where it is undefined.
+    pub ess_bulk: Option<f64>,
 }
 
 /// Complete output of [`sample_posterior`].
@@ -89,7 +88,9 @@ pub struct SampleOutput {
     pub compile_us: u128,
     /// Wall-clock sampling time (milliseconds).
     pub sample_ms: u128,
-    /// Per-parameter posterior summaries and convergence diagnostics.
+    /// One summary per scalar in [`Self::reconstructed_draws`] (never truncated), computed
+    /// on the constrained draws and named `name` or `name[k]`. Order: sampled scalars,
+    /// sampled vectors, reconstructed quantities, then `*_z` non-centering auxiliaries.
     pub summaries: Vec<ParamSummary>,
     /// Reconstructed constrained draws in original model space (`len() == total_draws`).
     pub reconstructed_draws: Vec<Draw>,
@@ -318,73 +319,8 @@ pub fn sample_posterior(
 
     let full_dim = infer_full_dim(posterior, &reconstructed_draws, reduced_dim);
 
-    // Compute mean, sd, rank-split R-hat, and bulk ESS for surviving parameters
-    // (capped at MAX_SUMMARIES so high-dimensional models stay snappy).
-    let mut summaries = Vec::new();
-    let mut chain_buf = vec![0.0_f64; total_draws];
-
-    'outer: for vl in &layout.vars {
-        for k in 0..vl.len {
-            if summaries.len() >= MAX_SUMMARIES {
-                break 'outer;
-            }
-            let p_idx = vl.offset + k;
-            let name = if vl.len == 1 {
-                vl.name.clone()
-            } else {
-                format!("{}[{k}]", vl.name)
-            };
-
-            let has_constrained = reconstructed_draws
-                .first()
-                .and_then(|d| d.values.get(&vl.name))
-                .is_some_and(|v| v.len() == vl.len);
-
-            for c in 0..n_chains {
-                for d in 0..n_draws {
-                    let slot = c * n_draws + d;
-                    chain_buf[slot] = if has_constrained {
-                        reconstructed_draws[slot].values[&vl.name][k]
-                    } else {
-                        data.get(d, c, p_idx).unwrap_or(f64::NAN)
-                    };
-                }
-            }
-            summaries.push(summarize_chains(&name, &chain_buf, n_chains, n_draws));
-        }
-    }
-
-    // If reduced space had fewer than MAX_SUMMARIES params, add a few reconstructed
-    // vector entries (e.g., alpha[0..]) for quick sanity inspection.
-    if summaries.len() < MAX_SUMMARIES
-        && let Some(first) = reconstructed_draws.first()
-    {
-        let reduced_names: Vec<&str> = layout.vars.iter().map(|v| v.name.as_str()).collect();
-        'extra: for (var_name, vals) in &first.values {
-            if reduced_names.contains(&var_name.as_str()) {
-                continue;
-            }
-            for k in 0..vals.len() {
-                if summaries.len() >= MAX_SUMMARIES {
-                    break 'extra;
-                }
-                for (slot, draw) in reconstructed_draws.iter().enumerate() {
-                    chain_buf[slot] = draw
-                        .values
-                        .get(var_name)
-                        .and_then(|v| v.get(k))
-                        .copied()
-                        .unwrap_or(f64::NAN);
-                }
-                let label = if vals.len() == 1 {
-                    var_name.clone()
-                } else {
-                    format!("{var_name}[{k}]")
-                };
-                summaries.push(summarize_chains(&label, &chain_buf, n_chains, n_draws));
-            }
-        }
-    }
+    let names = summary_order(posterior, &reconstructed_draws[0]);
+    let summaries = summarize_draws(&names, &reconstructed_draws, n_chains, n_draws)?;
 
     Ok(SampleOutput {
         reduced_dim,
@@ -398,27 +334,71 @@ pub fn sample_posterior(
     })
 }
 
-fn summarize_chains(name: &str, flat: &[f64], n_chains: usize, n_draws: usize) -> ParamSummary {
-    let total = flat.len();
-    #[allow(clippy::cast_precision_loss)]
-    let n_f = total as f64;
-    let mean = flat.iter().sum::<f64>() / n_f;
-    let sd = if total > 1 {
-        let var = flat.iter().map(|&x| (x - mean) * (x - mean)).sum::<f64>() / (n_f - 1.0);
-        var.sqrt()
-    } else {
-        0.0
-    };
-    let chain_slices: Vec<&[f64]> = (0..n_chains)
-        .map(|c| &flat[c * n_draws..(c + 1) * n_draws])
-        .collect();
-    let (rhat_res, ess_bulk) = rank_split_rhat_and_bulk_ess(&chain_slices);
+/// Names of all reconstructed variables in the display order of [`SampleOutput::summaries`].
+fn summary_order(posterior: &dyn Posterior, first: &Draw) -> Vec<String> {
+    let sampled = &posterior.layout().vars;
+    let mut names: Vec<String> = first.values.keys().cloned().collect();
+    names.sort_by_key(|name| {
+        let position = sampled.iter().position(|v| &v.name == name);
+        let is_auxiliary = position.is_some()
+            && name
+                .strip_suffix("_z")
+                .is_some_and(|centered| first.values.contains_key(centered));
+        let group = match position {
+            _ if is_auxiliary => 3,
+            Some(_) if first.values[name].len() == 1 => 0,
+            Some(_) => 1,
+            None => 2,
+        };
+        (group, position)
+    });
+    names
+}
+
+/// Summarizes every element of `names` over chain-major constrained `draws`.
+pub(crate) fn summarize_draws(
+    names: &[String],
+    draws: &[Draw],
+    n_chains: usize,
+    n_draws: usize,
+) -> Result<Vec<ParamSummary>, String> {
+    let mut summaries = Vec::new();
+    let mut column = Vec::with_capacity(draws.len());
+    for name in names {
+        let len = draws
+            .first()
+            .and_then(|d| d.values.get(name))
+            .map_or(0, Vec::len);
+        for k in 0..len {
+            column.clear();
+            for (idx, draw) in draws.iter().enumerate() {
+                let val = draw.values.get(name).and_then(|v| v.get(k)).copied();
+                column.push(val.ok_or_else(|| format!("draw {idx} is missing `{name}[{k}]`"))?);
+            }
+            let label = if len == 1 {
+                name.clone()
+            } else {
+                format!("{name}[{k}]")
+            };
+            summaries.push(summarize_chains(label, &column, n_chains, n_draws));
+        }
+    }
+    Ok(summaries)
+}
+
+fn summarize_chains(name: String, flat: &[f64], n_chains: usize, n_draws: usize) -> ParamSummary {
+    let (mean, sd) = mean_and_sd(flat);
+    let chains: Vec<&[f64]> = flat.chunks_exact(n_draws).take(n_chains).collect();
+    // Neither diagnostic is defined for a constant, such as `L[0, 0] = 1` of a `chol_corr`.
+    let constant = flat.iter().all(|v| Some(v) == flat.first());
+    let (rhat, ess_bulk) = rank_split_rhat_and_bulk_ess(&chains);
+    let defined = |v: f64| (!constant && v.is_finite()).then_some(v);
     ParamSummary {
-        name: name.to_owned(),
+        name,
         mean,
         sd,
-        rhat: rhat_res.value,
-        ess_bulk,
+        rhat: defined(rhat.value),
+        ess_bulk: defined(ess_bulk),
     }
 }
 
