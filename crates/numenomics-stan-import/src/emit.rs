@@ -9,10 +9,12 @@ use crate::ast::{
 };
 use crate::dims::DimTable;
 use crate::dists::{self, Category};
-use crate::expr::{BinOp, Dim, Expr, Node, Plate, Scalar, Shape, Ty, VarKind};
+use crate::expr::{BinOp, Dim, Expr, Node, Plate, Scalar, Shape, Tri, Ty, VarKind};
+use crate::functions::NOT_SYMMETRIC;
 use crate::order::topological;
+use crate::range::Range;
 use crate::refusal::{Refusal, refuse};
-use crate::render::{BoundLocal, Facts, Renderer};
+use crate::render::{BoundLocal, Facts, Renderer, lag};
 use crate::translate::{Name, Translator, assign};
 use numenomics_model::DistFamily;
 use std::collections::{BTreeMap, BTreeSet};
@@ -45,6 +47,8 @@ const KEYWORDS: [&str; 21] = [
     "false",
 ];
 
+const CDF_FAMILIES: &str = "`.num` evaluates the CDF of normal, cauchy, double_exponential, exponential, lognormal, weibull and frechet only";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Block {
     TransformedData,
@@ -73,6 +77,29 @@ enum Support {
     Simplex(Dim),
     Ordered(Dim),
     CholeskyCorr(Dim),
+}
+
+impl Support {
+    fn range(&self) -> Range {
+        match self {
+            Self::Real | Self::Ordered(_) => Range::ALL,
+            Self::Positive => Range::POSITIVE,
+            Self::Unit | Self::Simplex(_) => Range::UNIT,
+            Self::CholeskyCorr(_) => Range::new(-1.0, 1.0, false),
+            Self::Lower(lo) => Range::new(lo.range().lo, f64::INFINITY, true),
+            Self::Upper(hi) => Range::new(f64::NEG_INFINITY, hi.range().hi, true),
+            Self::Interval(lo, hi) => Range::new(lo.range().lo, hi.range().hi, true),
+        }
+    }
+}
+
+/// `real lp = 0; lp += ...;`, a sum of density terms.
+#[derive(Debug, Clone, Default)]
+struct Accumulator {
+    terms: Vec<Leaf>,
+    /// How many of `terms` a `target += lp` has already counted.
+    counted: usize,
+    line: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -160,14 +187,50 @@ impl Leaf {
         out
     }
 
+    /// Whether `name[t]` depends on itself only through earlier elements such as
+    /// `name[t - 1]`, along `axis` of its declaration.
+    fn reads_only_earlier(&self, name: &str, target: &[Option<Expr>], axis: usize) -> bool {
+        fn earlier(expr: &Expr, name: &str, axis: usize, plate: &str) -> bool {
+            let is_own = |e: &Expr| matches!(&e.node, Node::Var { name: n, .. } if n == name);
+            if is_own(expr) {
+                return false;
+            }
+            let mut ok = true;
+            if let Node::Index { base, subs } = &expr.node
+                && is_own(base)
+            {
+                let sub = subs.get(axis).and_then(Option::as_ref);
+                ok = sub
+                    .and_then(lag)
+                    .is_some_and(|(p, by)| p.var == plate && by < 0);
+                for sub in subs.iter().flatten() {
+                    ok = ok && earlier(sub, name, axis, plate);
+                }
+                return ok;
+            }
+            expr.for_children(&mut |child| ok = ok && earlier(child, name, axis, plate));
+            ok
+        }
+        let Some(Some(Node::Plate(plate))) = target.get(axis).map(|s| s.as_ref().map(|s| &s.node))
+        else {
+            return false;
+        };
+        self.exprs()
+            .into_iter()
+            .all(|expr| earlier(expr, name, axis, &plate.var))
+    }
+
     /// Parameters and top-level bindings this statement reads.
     fn uses(&self) -> BTreeSet<&str> {
         let mut out = BTreeSet::new();
         for expr in self.exprs() {
             collect_names(expr, &mut out);
         }
-        if let Some(own) = self.defines() {
-            out.remove(own);
+        if let LeafKind::Latent { name, target, .. } = &self.kind
+            && let Node::Index { subs, .. } = &target.node
+            && (0..subs.len()).any(|axis| self.reads_only_earlier(name, subs, axis))
+        {
+            out.remove(name.as_str());
         }
         out
     }
@@ -188,6 +251,7 @@ fn collect_names<'a>(expr: &'a Expr, out: &mut BTreeSet<&'a str>) {
     if let Node::Var {
         name,
         kind: VarKind::Param | VarKind::Binding(_),
+        ..
     } = &expr.node
     {
         out.insert(name);
@@ -224,7 +288,9 @@ struct Emitter {
     declared: BTreeSet<String>,
     /// Integer data declared `<lower=1, upper=D>`.
     category_dims: BTreeMap<String, Dim>,
-    accumulated: BTreeMap<String, Vec<Leaf>>,
+    accumulated: BTreeMap<String, Accumulator>,
+    /// Variables that hold a `cholesky_decompose` of parameters.
+    factorizations: Vec<(String, usize)>,
     leaves: Vec<Leaf>,
     facts: Facts,
     /// Data and parameters, which Stan does not let other names shadow.
@@ -248,15 +314,25 @@ pub(crate) fn emit_num(
     let is_int = |d: &&StanDecl| d.ty.base == StanBaseType::Int && d.ty.is_scalar();
     for decl in program.data.iter().filter(is_int) {
         if referenced.contains(&decl.name) {
+            check_name(&decl.name).map_err(|r| r.at(decl.line))?;
             dims.add_data_dim(&decl.name);
         } else {
             dims.add_int_data(&decl.name);
         }
     }
-    for stmt in &program.transformed_data {
+    let mut declarations = BTreeMap::new();
+    for block in statement_blocks(program) {
+        for_each_decl(block, &mut |d| {
+            *declarations.entry(d.name.as_str()).or_insert(0) += 1;
+        });
+    }
+    for (index, stmt) in program.transformed_data.iter().enumerate() {
         if let StanStmt::Decl(decl) = stmt
             && is_int(&decl)
             && let Some(init) = &decl.init
+            // The alias holds everywhere, so the name must mean one value.
+            && declarations.get(decl.name.as_str()) == Some(&1)
+            && Writes::of(&decl.name, &program.transformed_data[index + 1..]).total() == 0
         {
             dims.add_alias(&decl.name, init);
         }
@@ -267,6 +343,7 @@ pub(crate) fn emit_num(
             names: BTreeMap::new(),
             dims,
             functions: program.functions.clone(),
+            reads: BTreeSet::new(),
         },
         block: Block::TransformedData,
         loops: Vec::new(),
@@ -275,6 +352,7 @@ pub(crate) fn emit_num(
         declared: BTreeSet::new(),
         category_dims: BTreeMap::new(),
         accumulated: BTreeMap::new(),
+        factorizations: Vec::new(),
         leaves: Vec::new(),
         facts: Facts::default(),
         globals,
@@ -293,11 +371,7 @@ pub(crate) fn emit_num(
     emitter.block = Block::Model;
     emitter.statements(&program.model)?;
     emitter.implicit_priors(first_param_leaf)?;
-    for name in std::mem::take(&mut emitter.accumulated).keys() {
-        emitter.warnings.push(format!(
-            "`{name}` is accumulated but never added to `target`; Stan ignores it, and so does the import."
-        ));
-    }
+    emitter.check_everything_counted()?;
     let emits = emitter.generated_quantities(&program.generated_quantities);
     emitter.print(&data, &emits, model_name, module)
 }
@@ -315,24 +389,29 @@ impl Emitter {
             let ty = match result {
                 Ok(ty) => ty,
                 Err(err) => {
-                    self.refuse_name(name, err);
+                    self.omitted.push((name.clone(), err.clone()));
+                    self.scope.names.insert(name.clone(), Name::Refused(err));
                     continue;
                 }
             };
             self.facts.dims.extend(ty.dims());
+            let bounds = &decl.ty.constraint;
             let value = if self.scope.dims.is_data_dim(name) {
                 Expr::dim_size(name.clone())
             } else {
-                let kind = VarKind::Data;
                 let node = Node::Var {
                     name: name.clone(),
-                    kind,
+                    kind: if ty.scalar == Scalar::Int {
+                        VarKind::IntData
+                    } else {
+                        VarKind::Data
+                    },
+                    range: self.declared_range(decl),
                 };
                 out.push((name.clone(), decl.clone(), ty.clone()));
                 Expr::new(node, ty)
             };
             self.scope.names.insert(name.clone(), Name::Value(value));
-            let bounds = &decl.ty.constraint;
             if decl.ty.base == StanBaseType::Int
                 && bounds.lower.as_ref().is_some_and(is_one)
                 && let Some(StanExpr::Ident(upper)) = &bounds.upper
@@ -342,6 +421,23 @@ impl Emitter {
             }
         }
         out
+    }
+
+    /// What the declared constraint says about the elements. Bounds that cannot
+    /// be read are ignored, which only makes the range wider.
+    fn declared_range(&mut self, decl: &StanDecl) -> Range {
+        let mut bound = |bound: &Option<StanExpr>| {
+            let expr = bound.as_ref()?;
+            self.scope.expr(expr, decl.line).ok().map(|e| e.range())
+        };
+        let lo = bound(&decl.ty.constraint.lower).map_or(f64::NEG_INFINITY, |r| r.lo);
+        let hi = bound(&decl.ty.constraint.upper).map_or(f64::INFINITY, |r| r.hi);
+        let range = Range::new(lo, hi, lo > 0.0 || hi < 0.0);
+        match decl.ty.base {
+            StanBaseType::Simplex => range.meet(Range::UNIT),
+            StanBaseType::PositiveOrdered => range.meet(Range::POSITIVE),
+            _ => range,
+        }
     }
 
     fn parameter(&mut self, decl: &StanDecl) -> Res<()> {
@@ -355,9 +451,19 @@ impl Emitter {
                 decl.line, decl.name
             ));
         }
+        if let Some(multiplier) = &decl.ty.constraint.multiplier
+            && !self.scope.expr(multiplier, decl.line)?.is_valid_scale()
+        {
+            return refuse(
+                format!("multiplier of {} that may be negative", decl.name),
+                "Stan rejects a multiplier that is not positive; declare it with `<lower=0>`",
+            )
+            .map_err(at);
+        }
         let node = Node::Var {
             name: decl.name.clone(),
             kind: VarKind::Param,
+            range: support.range(),
         };
         self.scope
             .names
@@ -458,6 +564,7 @@ impl Emitter {
             let node = Node::Var {
                 name: param.name.clone(),
                 kind: VarKind::Param,
+                range: param.support.range(),
             };
             let target = Expr::new(node, param.ty.clone());
             let density = Density {
@@ -488,10 +595,7 @@ impl Emitter {
                 indices,
                 value,
                 line,
-            } => {
-                self.assignment(target, indices, value, *line);
-                Ok(())
-            }
+            } => self.assignment(target, indices, value, *line),
             StanStmt::VarPlusEq { name, expr, line } => {
                 match self.scope.names.get(name) {
                     Some(Name::Accumulator) => {}
@@ -505,11 +609,10 @@ impl Emitter {
                         .map_err(|r| r.at(*line));
                     }
                 }
-                let leaves = self.target_terms(expr, *line)?;
-                self.accumulated
-                    .entry(name.clone())
-                    .or_default()
-                    .extend(leaves);
+                let terms = self.target_terms(expr, *line)?;
+                let accumulator = self.accumulated.entry(name.clone()).or_default();
+                accumulator.terms.extend(terms);
+                accumulator.line = *line;
                 Ok(())
             }
             StanStmt::Sample {
@@ -579,7 +682,7 @@ impl Emitter {
         if self.globals.contains(var) || self.is_loop_var(var) {
             return Err(redeclared(var, line));
         }
-        if self.leaves.iter().any(|l| l.defines() == Some(var)) {
+        if self.scope.dims.is_alias(var) || self.leaves.iter().any(|l| l.defines() == Some(var)) {
             return refuse(
                 format!("loop variable named like the variable {var}"),
                 "`.num` has one scope for both; rename one of them",
@@ -598,6 +701,9 @@ impl Emitter {
         self.loops.push(frame);
         let result = self.statements(body);
         self.loops.pop();
+        for_each_decl(body, &mut |d| {
+            self.scope.names.remove(&d.name);
+        });
         match shadowed {
             Some(previous) => self.scope.names.insert(var.to_owned(), previous),
             None => self.scope.names.remove(var),
@@ -626,44 +732,58 @@ impl Emitter {
         if let Some(init) = &decl.init
             && self.block == Block::TransformedData
             && self.scope.dims.is_alias(name)
-            && writes.assigned + writes.accumulated == 0
+            && writes.total() == 0
         {
+            check_name(name).map_err(|r| r.at(decl.line))?;
             // The name may already belong to the dimension it sizes.
             match self.scope.expr(init, decl.line) {
                 Ok(value) => {
                     self.scope.names.insert(name.clone(), Name::Value(value));
                 }
-                Err(err) => self.refuse_name(name, err),
+                Err(err) => self.refuse_name(name, err)?,
             }
             return Ok(());
         }
         if decl.ty.base == StanBaseType::Real
             && decl.ty.is_scalar()
+            && !decl.ty.is_constrained()
             && writes.assigned == 0
             && writes.accumulated > 0
         {
             self.scope.names.insert(name.clone(), Name::Accumulator);
-            let leaves = match &decl.init {
+            let terms = match &decl.init {
                 Some(init) => self.target_terms(init, decl.line)?,
                 None => Vec::new(),
             };
-            self.accumulated.insert(name.clone(), leaves);
+            let accumulator = Accumulator {
+                terms,
+                counted: 0,
+                line: decl.line,
+            };
+            if let Some(previous) = self.accumulated.insert(name.clone(), accumulator) {
+                check_counted(name, &previous)?;
+            }
             return Ok(());
         }
-        if self.block == Block::TransformedParameters && decl.ty.is_constrained() {
-            self.warnings.push(format!(
-                "Line {}: the constraint on transformed parameter `{name}` is not enforced; Stan rejects draws that violate it.",
-                decl.line
-            ));
-        }
-        let total = writes.assigned + writes.accumulated + usize::from(decl.init.is_some());
-        if total > 1 {
+        if writes.total() + usize::from(decl.init.is_some()) > 1 {
+            // The construct around the writes explains more than their number.
+            for stmt in rest {
+                if let StanStmt::Unsupported {
+                    construct,
+                    hint,
+                    body,
+                    line,
+                } = stmt
+                    && Writes::of(name, body).total() > 0
+                {
+                    return self.refuse_name(name, Refusal::new(*construct, *hint).at(*line));
+                }
+            }
             let refusal = Refusal::new(
                 format!("reassignment of {name}"),
                 "`.num` bindings are immutable; write the final value as one expression",
             );
-            self.refuse_name(name, refusal.at(decl.line));
-            return Ok(());
+            return self.refuse_name(name, refusal.at(decl.line));
         }
         let ty = check_name(name)
             .map_err(|r| r.at(decl.line))
@@ -671,28 +791,36 @@ impl Emitter {
         match ty {
             Ok(ty) => {
                 let depth = self.loops.len();
-                let declared = Name::Declared { ty, depth };
+                let declared = Name::Declared {
+                    ty,
+                    depth,
+                    decl: Box::new(decl.clone()),
+                };
                 self.scope.names.insert(name.clone(), declared);
             }
-            Err(err) => {
-                self.refuse_name(name, err);
-                return Ok(());
-            }
+            Err(err) => return self.refuse_name(name, err),
         }
-        if let Some(init) = &decl.init {
-            self.assignment(name, &[], init, decl.line);
+        match &decl.init {
+            Some(init) => self.assignment(name, &[], init, decl.line),
+            None => Ok(()),
         }
-        Ok(())
     }
 
-    /// A value without a `.num` form is refused where it is *used*, so that
-    /// unused quantities do not block an import.
-    fn assignment(&mut self, target: &str, indices: &[StanIndex], value: &StanExpr, line: usize) {
+    fn assignment(
+        &mut self,
+        target: &str,
+        indices: &[StanIndex],
+        value: &StanExpr,
+        line: usize,
+    ) -> Res<()> {
         let result = match self.scope.names.get(target).cloned() {
-            Some(Name::Declared { ty, depth }) => {
-                self.assigned_value(&ty, depth, indices, value, line)
-            }
-            Some(Name::Refused(_)) => return,
+            Some(Name::Declared { ty, depth, decl }) => self
+                .assigned_value(&ty, depth, indices, value, line)
+                .and_then(|value| {
+                    let range = self.enforced_range(&decl, &value)?;
+                    Ok((value, range))
+                }),
+            Some(Name::Refused(_)) => return Ok(()),
             Some(_) => refuse(
                 format!("reassignment of {target}"),
                 "`.num` bindings are immutable; write the final value as one expression",
@@ -704,9 +832,53 @@ impl Emitter {
             }),
         };
         match result {
-            Ok(value) => self.bind(target, value, line),
+            Ok((value, range)) => {
+                self.bind(target, value, range, line);
+                Ok(())
+            }
             Err(err) => self.refuse_name(target, err),
         }
+    }
+
+    /// Stan rejects a draw whose transformed parameter violates its declared
+    /// constraint. `.num` has no such check, so the constraint must hold for
+    /// every draw. Returns the range that the value then has.
+    fn enforced_range(&mut self, decl: &StanDecl, value: &Expr) -> Res<Range> {
+        let known = value.range();
+        if self.block == Block::GeneratedQuantities || !decl.ty.is_constrained() {
+            return Ok(known);
+        }
+        let mut bounds = Vec::new();
+        for bound in [&decl.ty.constraint.lower, &decl.ty.constraint.upper] {
+            bounds.push(match bound {
+                Some(bound) => Some(self.scope.expr(bound, decl.line)?),
+                None => None,
+            });
+        }
+        // Without parameters the check has the same result for every draw.
+        if !value.depends_on_param() && !bounds.iter().flatten().any(Expr::depends_on_param) {
+            return Ok(known.meet(self.declared_range(decl)));
+        }
+        let upper = bounds.pop().flatten();
+        let lower = bounds.pop().flatten();
+        let holds = match decl.ty.base {
+            StanBaseType::Simplex => is_softmax(value),
+            StanBaseType::Ordered
+            | StanBaseType::PositiveOrdered
+            | StanBaseType::CholeskyFactorCorr => false,
+            _ => {
+                lower.is_none_or(|lo| known.lo >= lo.range().hi)
+                    && upper.is_none_or(|hi| known.hi <= hi.range().lo)
+            }
+        };
+        if holds {
+            return Ok(known);
+        }
+        refuse(
+            format!("constraint on transformed parameter {}", decl.name),
+            "Stan rejects draws that violate it, and `.num` has no such check; remove the constraint if it always holds, or give the parameters bounds that imply it",
+        )
+        .map_err(|r| r.at(decl.line))
     }
 
     fn assigned_value(
@@ -758,25 +930,52 @@ impl Emitter {
         if vars.is_empty() {
             return Ok(body);
         }
+        // Unique names keep nested containers from capturing each other's index.
+        let mut unique = Vec::new();
+        let mut renames = Vec::new();
+        for plate in vars {
+            let mut fresh = self.new_frame(plate.clone());
+            let _ = write!(fresh.plate.var, "#{}", fresh.id);
+            renames.push((plate, Expr::plate(&fresh.plate)));
+            unique.push(fresh.plate);
+        }
         let node = Node::Comp {
-            vars,
-            body: Box::new(body),
+            vars: unique,
+            body: Box::new(body.replace_plates(&renames).map_err(at)?),
         };
         Ok(Expr::new(node, ty.clone()))
     }
 
-    fn refuse_name(&mut self, name: &str, err: StanImportError) {
-        if self.block != Block::GeneratedQuantities {
-            self.omitted.push((name.to_owned(), err.clone()));
+    /// Records that `name` has no `.num` form; using it is then an error.
+    ///
+    /// # Errors
+    /// Statements that run for every draw may reject it or, in `_lp` functions,
+    /// change `target`, so there an unused definition is an error too.
+    fn refuse_name(&mut self, name: &str, err: StanImportError) -> Res<()> {
+        match self.block {
+            Block::TransformedParameters | Block::Model => return Err(err),
+            Block::TransformedData => self.omitted.push((name.to_owned(), err.clone())),
+            Block::GeneratedQuantities => {}
         }
         self.scope.names.insert(name.to_owned(), Name::Refused(err));
+        Ok(())
     }
 
     /// Makes `name` stand for `value`: as a `.num` binding when it has one,
     /// otherwise by substitution where it is used.
-    fn bind(&mut self, name: &str, value: Expr, line: usize) {
+    fn bind(&mut self, name: &str, value: Expr, range: Range, line: usize) {
+        if self.block != Block::GeneratedQuantities
+            && value.depends_on_param()
+            && value.any(&|node| matches!(node, Node::Cholesky(_)))
+        {
+            self.factorizations.push((name.to_owned(), line));
+        }
         let structural = value.is_covariance() || matches!(value.node, Node::Cholesky(_));
-        let bound = if structural || self.block == Block::GeneratedQuantities {
+        // `.num` evaluates bindings for every draw, needed or not.
+        let bound = if structural
+            || self.block == Block::GeneratedQuantities
+            || !value.is_total(true)
+        {
             value
         } else if !self.loops.is_empty() {
             if matches!(value.node, Node::Comp { .. }) {
@@ -790,7 +989,7 @@ impl Emitter {
                 Expr::new(node, ty)
             }
         } else {
-            match self.top_level_binding(name, value.clone(), line) {
+            match self.top_level_binding(name, value.clone(), range, line) {
                 Ok(var) => var,
                 Err(refusal) => {
                     self.warnings.push(format!(
@@ -804,7 +1003,13 @@ impl Emitter {
         self.scope.names.insert(name.to_owned(), Name::Value(bound));
     }
 
-    fn top_level_binding(&mut self, name: &str, value: Expr, line: usize) -> Result<Expr, Refusal> {
+    fn top_level_binding(
+        &mut self,
+        name: &str,
+        value: Expr,
+        range: Range,
+        line: usize,
+    ) -> Result<Expr, Refusal> {
         if self.leaves.iter().any(|l| l.defines() == Some(name)) {
             return refuse(
                 format!("two variables named {name}"),
@@ -824,6 +1029,7 @@ impl Emitter {
         let node = Node::Var {
             name: name.to_owned(),
             kind: VarKind::Binding(value.depends_on_param()),
+            range,
         };
         let var = Expr::new(node, value.ty.clone());
         self.leaves.push(Leaf {
@@ -894,13 +1100,38 @@ impl Emitter {
             )
             .map_err(|r| r.at(line));
         }
-        self.accumulated.remove(name).ok_or_else(|| {
-            Refusal::new(
-                format!("accumulator {name} added twice"),
-                "add it to `target` once",
+        let accumulator = self.accumulated.entry(name.to_owned()).or_default();
+        let declares = |leaf: &Leaf| leaf.defines().is_some();
+        if accumulator.terms[..accumulator.counted]
+            .iter()
+            .any(declares)
+        {
+            return refuse(
+                format!("prior in {name} counted twice"),
+                "`.num` declares each parameter with one prior; add the accumulator to `target` once",
             )
-            .at(line)
-        })
+            .map_err(|r| r.at(line));
+        }
+        accumulator.counted = accumulator.terms.len();
+        Ok(accumulator.terms.clone())
+    }
+
+    /// Every accumulated term must reach `target`, and every factorization that
+    /// can reject a draw must reach a density.
+    fn check_everything_counted(&self) -> Res<()> {
+        for (name, accumulator) in &self.accumulated {
+            check_counted(name, accumulator)?;
+        }
+        for (name, line) in &self.factorizations {
+            if !self.scope.reads.contains(name) {
+                return refuse(
+                    format!("unused cholesky_decompose in {name}"),
+                    "Stan rejects draws for which it fails; remove the variable if you do not need it",
+                )
+                .map_err(|r| r.at(*line));
+            }
+        }
+        Ok(())
     }
 
     fn weight(&mut self, factors: &[&StanExpr], line: usize) -> Res<Option<Expr>> {
@@ -935,7 +1166,27 @@ impl Emitter {
         self.scope.check_not_user_defined(name, line)?;
         let (dist, suffix) = density_name(name).expect("`split_weight` found a density");
         let cumulative = matches!(suffix, "lcdf" | "lccdf");
-        if negative || cumulative {
+        let unnormalized = matches!(suffix, "lupdf" | "lupmf");
+        let refusal = match &weight {
+            _ if negative => Some((
+                format!("subtracted {name}"),
+                "for truncation write `y ~ d(...) T[lower, upper]`",
+            )),
+            Some(_) if cumulative => Some((
+                format!("weighted {name}"),
+                "`.num` weights apply to densities, not to CDFs",
+            )),
+            Some(w) if !w.range().is_nonnegative() => Some((
+                format!("weight of {name} that may be negative"),
+                "`.num` weights must be nonnegative; declare the weight with `<lower=0>`",
+            )),
+            Some(w) if unnormalized && w.depends_on_param() => Some((
+                format!("{name} with a parameter as weight"),
+                "the weight multiplies the constants that Stan drops here; use the normalized density",
+            )),
+            _ => None,
+        };
+        if refusal.is_some() || cumulative {
             let mut inputs = vec![self.scope.expr(value, line)?];
             inputs.extend(self.scope.exprs(args, line)?);
             inputs.extend(weight.clone());
@@ -945,15 +1196,11 @@ impl Emitter {
                 ));
                 return Ok(None);
             }
-            if negative || weight.is_some() {
-                return refuse(
-                    format!("subtracted or weighted {name}"),
-                    "for truncation write `y ~ d(...) T[lower, upper]`",
-                )
-                .map_err(|r| r.at(line));
-            }
         }
-        if matches!(suffix, "lupdf" | "lupmf") {
+        if let Some((construct, hint)) = refusal {
+            return refuse(construct, hint).map_err(|r| r.at(line));
+        }
+        if unnormalized {
             self.warnings.push(format!(
                 "Line {line}: `{name}` drops normalizing constants; emitted as normalized `{dist}` factor."
             ));
@@ -1093,6 +1340,12 @@ impl Emitter {
             args[1] = (**cov).clone();
         }
 
+        if matches!(family, DistFamily::MvNormal | DistFamily::MvNormalPrec)
+            && !args[1].is_symmetric()
+        {
+            return refuse(format!("covariance of {raw_dist}"), NOT_SYMMETRIC).map_err(at);
+        }
+
         let target = self.scope.expr(target, line)?;
         let param = self.target_param(&target);
         // Intrinsic vectors are declared whole; `.num` broadcasts a scalar
@@ -1116,7 +1369,7 @@ impl Emitter {
         let mut drawn = Vec::with_capacity(args.len());
         for (index, arg) in args.into_iter().enumerate() {
             let rank = dists::arg_rank(family, index);
-            let arg = if arg.ty.rank() == rank || (arg.ty.is_scalar() && rank == 1) {
+            let arg = if arg.ty.rank() == rank {
                 arg
             } else if arg.ty.rank() == rank + batch {
                 arg.at_plates(&batch_plates).map_err(at)?
@@ -1160,10 +1413,10 @@ impl Emitter {
                 }
             }
             Role::AtMost | Role::AtLeast => {
-                if !dists::has_censoring(family) {
+                if !dists::has_cdf(family) {
                     return refuse(
                         format!("{raw_dist} CDF that depends on parameters"),
-                        "`.num` evaluates `| cens(...)` for normal, exponential, lognormal, uniform, Weibull, Laplace and Frechet",
+                        CDF_FAMILIES,
                     )
                     .map_err(at);
                 }
@@ -1211,6 +1464,7 @@ impl Emitter {
         let Node::Var {
             name,
             kind: VarKind::Param,
+            ..
         } = base
         else {
             return None;
@@ -1274,7 +1528,22 @@ impl Emitter {
             .map_err(at);
         }
 
+        let whole = match &param.support {
+            Support::Simplex(_) | Support::Ordered(_) => 1,
+            Support::CholeskyCorr(_) => 2,
+            _ => 0,
+        };
+        if leading + whole > param.ty.rank() {
+            return refuse(
+                format!("prior on single elements of {name}"),
+                "`.num` declares a simplex, an ordered vector or a Cholesky factor as a whole; give it one distribution",
+            )
+            .map_err(at);
+        }
+
         self.fold_half(param, &mut density, line);
+        Self::check_truncation(&density).map_err(at)?;
+        self.facts.check(&target).map_err(at)?;
         for expr in density.exprs() {
             self.facts.check(expr).map_err(at)?;
         }
@@ -1288,11 +1557,36 @@ impl Emitter {
         Ok(self.leaf(implicit, kind, line))
     }
 
+    /// Truncation divides by a CDF difference, which `.num` must be able to
+    /// evaluate exactly like Stan.
+    fn check_truncation(density: &Density) -> Result<(), Refusal> {
+        let Modifier::Trunc(lower, upper) = &density.modifier else {
+            return Ok(());
+        };
+        let family = density.family;
+        if !dists::has_cdf(family) {
+            return refuse(format!("truncated {}", family.as_str()), CDF_FAMILIES);
+        }
+        let mut bounds = lower.iter().chain(upper);
+        if dists::has_nonnegative_cdf(family) && !bounds.all(Expr::is_valid_nonnegative) {
+            return refuse(
+                format!(
+                    "truncated {} with a bound that may be negative",
+                    family.as_str()
+                ),
+                "Stan rejects a negative bound here; declare the parameters in it with `<lower=0>`",
+            );
+        }
+        Ok(())
+    }
+
     /// A zero-centered symmetric prior on a positive parameter is the
     /// normalized half distribution, with or without an explicit `T[0, ]`.
     fn fold_half(&mut self, param: &Param, density: &mut Density, line: usize) {
         let foldable = match &density.modifier {
-            Modifier::None | Modifier::Weight(_) => true,
+            Modifier::None => true,
+            // The half density adds `w * log(2)`, a constant only for a fixed `w`.
+            Modifier::Weight(w) => !w.depends_on_param(),
             Modifier::Trunc(Some(lo), None) => lo.is_literal(0.0),
             _ => false,
         };
@@ -1340,6 +1634,7 @@ impl Emitter {
             )
             .map_err(at);
         }
+        Self::check_truncation(&density).map_err(at)?;
         for expr in density.exprs() {
             self.facts.check(expr).map_err(at)?;
         }
@@ -1446,6 +1741,28 @@ impl Emitter {
         }
     }
 
+    /// Removes bindings that neither the density nor an `emit` reads.
+    fn drop_unused_bindings(&mut self, emits: &[(String, Expr)]) {
+        let is_binding = |leaf: &Leaf| matches!(leaf.kind, LeafKind::Bind { .. });
+        let mut live: BTreeSet<String> = BTreeSet::new();
+        for (_, value) in emits {
+            let mut names = BTreeSet::new();
+            collect_names(value, &mut names);
+            live.extend(names.into_iter().map(str::to_owned));
+        }
+        // A binding only reads names that were bound before it.
+        for leaf in self.leaves.iter().rev().filter(|l| !is_binding(l)) {
+            live.extend(leaf.uses().into_iter().map(str::to_owned));
+        }
+        for leaf in self.leaves.iter().rev().filter(|l| is_binding(l)) {
+            if leaf.defines().is_some_and(|name| live.contains(name)) {
+                live.extend(leaf.uses().into_iter().map(str::to_owned));
+            }
+        }
+        self.leaves
+            .retain(|leaf| !is_binding(leaf) || leaf.defines().is_some_and(|n| live.contains(n)));
+    }
+
     fn print(
         mut self,
         data: &[(String, StanDecl, Ty)],
@@ -1453,6 +1770,7 @@ impl Emitter {
         model_name: &str,
         module: Option<&str>,
     ) -> Result<(String, Vec<String>), StanImportError> {
+        self.drop_unused_bindings(emits);
         for (name, err) in std::mem::take(&mut self.omitted) {
             self.warnings.push(format!(
                 "`{name}` is omitted; the density does not use it ({err})."
@@ -1506,6 +1824,15 @@ impl Emitter {
                 index_types: &index_types,
                 locals: Vec::new(),
             },
+            reserved: data
+                .iter()
+                .map(|(name, ..)| name.as_str())
+                .chain(self.leaves.iter().filter_map(Leaf::defines))
+                .chain(self.leaves.iter().flat_map(|l| {
+                    let plates = l.frames.iter().map(|f| &f.plate);
+                    plates.flat_map(|p| [p.var.as_str(), p.dim.as_str()])
+                }))
+                .collect(),
         };
         for leaf in self.ordered_leaves()? {
             body.leaf(leaf);
@@ -1526,6 +1853,8 @@ struct Body<'a> {
     /// Open plates, each with the number of locals bound before it.
     open: Vec<(Frame, usize)>,
     renderer: Renderer<'a>,
+    /// Names that a plate-local binding must not hide.
+    reserved: BTreeSet<&'a str>,
 }
 
 impl Body<'_> {
@@ -1599,9 +1928,15 @@ impl Body<'_> {
                 }
                 self.bind_locals(def);
                 let printed = std::iter::once(name.clone())
-                    .chain((0..=self.renderer.locals.len()).map(|n| format!("{name}_{}", n + 2)))
-                    .find(|c| self.renderer.locals.iter().all(|l| l.printed != *c))
-                    .expect("more candidates than printed locals");
+                    .chain(
+                        (0..=self.renderer.locals.len() + self.reserved.len())
+                            .map(|n| format!("{name}_{}", n + 2)),
+                    )
+                    .find(|c| {
+                        !self.reserved.contains(c.as_str())
+                            && self.renderer.locals.iter().all(|l| l.printed != *c)
+                    })
+                    .expect("more candidates than names in scope");
                 let text = self.renderer.value(def);
                 let _ = writeln!(self.out, "{printed} = {text}");
                 self.renderer.locals.push(BoundLocal {
@@ -1730,7 +2065,7 @@ fn cholesky_factor(cov: &Expr) -> Option<Expr> {
     if let Node::MatMul { lhs, rhs, .. } = &cov.node
         && let Node::Transpose(inner) = &rhs.node
         && inner == lhs
-        && lhs.ty.chol
+        && lhs.ty.tri == Tri::Cholesky
     {
         return Some((**lhs).clone());
     }
@@ -1741,7 +2076,8 @@ fn data_name(expr: &Expr) -> Option<&str> {
     match &expr.node {
         Node::Var {
             name,
-            kind: VarKind::Data,
+            kind: VarKind::Data | VarKind::IntData,
+            ..
         } => Some(name),
         Node::Index { base, .. } => data_name(base),
         _ => None,
@@ -1804,6 +2140,26 @@ fn density_name(name: &str) -> Option<(&str, &str)> {
     })
 }
 
+fn check_counted(name: &str, accumulator: &Accumulator) -> Res<()> {
+    if accumulator.counted == accumulator.terms.len() {
+        return Ok(());
+    }
+    refuse(
+        format!("accumulator {name} that never reaches target"),
+        "Stan ignores its terms; remove them, or add `target += ...` after the last one",
+    )
+    .map_err(|r| r.at(accumulator.line))
+}
+
+/// Whether every element is a `softmax`, which is always a simplex.
+fn is_softmax(value: &Expr) -> bool {
+    match &value.node {
+        Node::Whole("softmax", _) => true,
+        Node::Local { def: inner, .. } | Node::Comp { body: inner, .. } => is_softmax(inner),
+        _ => false,
+    }
+}
+
 type WeightedDensity<'a> = (Vec<&'a StanExpr>, &'a str, &'a StanExpr, &'a [StanExpr]);
 
 /// Reads `w₁ * w₂ * d_lpdf(y | ...)` as weights and one density call.
@@ -1841,6 +2197,10 @@ impl Writes {
         let mut writes = Self::default();
         writes.count(name, stmts);
         writes
+    }
+
+    const fn total(&self) -> usize {
+        self.assigned + self.accumulated
     }
 
     fn count(&mut self, name: &str, stmts: &[StanStmt]) {

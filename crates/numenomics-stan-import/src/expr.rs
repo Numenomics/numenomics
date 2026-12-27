@@ -6,6 +6,7 @@
 //! index through elementwise operations and matrix products down to the
 //! variables. Integer values stay 1-based here; [`crate::render`] converts.
 
+use crate::range::Range;
 use crate::refusal::{Refusal, refuse};
 
 /// Name of a `.num` dimension.
@@ -18,6 +19,16 @@ pub(crate) enum Scalar {
     Int,
     Real,
     Bool,
+}
+
+/// What is known about the part of a matrix above and on its diagonal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Tri {
+    General,
+    /// Zero above the diagonal.
+    Lower,
+    /// Lower-triangular with a positive diagonal.
+    Cholesky,
 }
 
 /// Stan element type inside any `array` dimensions.
@@ -36,8 +47,7 @@ pub(crate) struct Ty {
     pub(crate) scalar: Scalar,
     pub(crate) array: Vec<Dim>,
     pub(crate) shape: Shape,
-    /// Known lower-triangular Cholesky factor.
-    pub(crate) chol: bool,
+    pub(crate) tri: Tri,
 }
 
 impl Ty {
@@ -46,7 +56,7 @@ impl Ty {
             scalar,
             array,
             shape,
-            chol: false,
+            tri: Tri::General,
         }
     }
 
@@ -97,7 +107,6 @@ impl Ty {
     /// The type after replacing `axis` by `with` (`None` removes it).
     fn index(&self, axis: usize, with: Option<&Dim>) -> Self {
         let mut ty = self.clone();
-        ty.chol = false;
         if axis < ty.array.len() {
             match with {
                 Some(d) => ty.array[axis].clone_from(d),
@@ -107,6 +116,7 @@ impl Ty {
             }
             return ty;
         }
+        ty.tri = Tri::General;
         ty.shape = match (ty.shape, axis - ty.array.len(), with) {
             (Shape::Vector(_), _, Some(d)) => Shape::Vector(d.clone()),
             (Shape::RowVector(_), _, Some(d)) => Shape::RowVector(d.clone()),
@@ -144,6 +154,17 @@ pub(crate) enum BinOp {
     Or,
 }
 
+impl Tri {
+    /// The structure after multiplying or dividing by a scalar.
+    fn scaled_by(self, scale: &Expr) -> Self {
+        if scale.range().is_nonnegative() {
+            self
+        } else {
+            self.min(Self::Lower)
+        }
+    }
+}
+
 impl BinOp {
     pub(crate) const fn is_comparison(self) -> bool {
         matches!(
@@ -161,6 +182,8 @@ impl BinOp {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum VarKind {
     Data,
+    /// Integer data, which may be stored as a 0-based `index[D]`.
+    IntData,
     Param,
     /// Top-level binding; `true` when it depends on a parameter.
     Binding(bool),
@@ -173,6 +196,7 @@ pub(crate) enum Node {
     Var {
         name: String,
         kind: VarKind,
+        range: Range,
     },
     /// Value of a loop variable (1-based, as in Stan).
     Plate(Plate),
@@ -268,7 +292,13 @@ impl Expr {
     }
 
     pub(crate) fn diag(value: Self, dim: Dim) -> Self {
-        let ty = Ty::matrix(dim.clone(), dim.clone());
+        let mut ty = Ty::matrix(dim.clone(), dim.clone());
+        // A zero entry makes Stan and `.num` reject alike.
+        ty.tri = if value.range().is_nonnegative() {
+            Tri::Cholesky
+        } else {
+            Tri::Lower
+        };
         Self::new(Node::Diag(Box::new(value), dim), ty)
     }
 
@@ -282,11 +312,21 @@ impl Expr {
 
     /// Elementwise function of one or more broadcast arguments.
     pub(crate) fn map(op: &'static str, args: Vec<Self>) -> Res<Self> {
-        elementwise(args, Scalar::Real, |args| Node::Map(op, args))
+        let ints = |args: &[Self]| args.iter().all(|a| a.ty.scalar == Scalar::Int);
+        let scalar = match op {
+            "select" if ints(&args[1..]) => Scalar::Int,
+            _ => Scalar::Real,
+        };
+        elementwise(args, scalar, |args| Node::Map(op, args))
     }
 
     pub(crate) fn map1(op: &'static str, arg: Self) -> Self {
-        Self::unary(arg, Scalar::Real, |a| Node::Map(op, vec![*a]))
+        // `abs(int)` is the one elementwise function that returns an integer.
+        let scalar = match op {
+            "abs" if arg.ty.scalar == Scalar::Int => Scalar::Int,
+            _ => Scalar::Real,
+        };
+        Self::unary(arg, scalar, |a| Node::Map(op, vec![*a]))
     }
 
     pub(crate) fn neg(arg: Self) -> Self {
@@ -301,7 +341,7 @@ impl Expr {
     fn unary(arg: Self, scalar: Scalar, make: impl FnOnce(Box<Self>) -> Node) -> Self {
         let mut ty = arg.ty.clone();
         ty.scalar = scalar;
-        ty.chol = false;
+        ty.tri = Tri::General;
         match arg.node {
             // Keep a transpose outermost, where products and indexing can use it.
             Node::Transpose(inner) => {
@@ -321,6 +361,21 @@ impl Expr {
         ty.scalar = Scalar::Bool;
         let zero = Box::new(Self::int(0));
         Self::new(Node::Bin(BinOp::Ne, Box::new(self), zero), ty)
+    }
+
+    /// Stan comparisons are the integers 0 and 1; `.num` has a separate type.
+    pub(crate) fn into_number(self) -> Self {
+        if self.ty.scalar != Scalar::Bool {
+            return self;
+        }
+        let ty = Ty {
+            scalar: Scalar::Int,
+            ..self.ty.clone()
+        };
+        Self::new(
+            Node::Map("select", vec![self, Self::int(1), Self::int(0)]),
+            ty,
+        )
     }
 
     /// Elementwise binary operation with scalar broadcasting.
@@ -385,7 +440,14 @@ impl Expr {
     /// Stan `*`.
     pub(crate) fn mul(lhs: Self, rhs: Self) -> Res<Self> {
         if lhs.ty.is_scalar() || rhs.ty.is_scalar() {
-            return Self::bin(BinOp::Mul, lhs, rhs);
+            let tri = if lhs.ty.is_scalar() {
+                rhs.ty.tri.scaled_by(&lhs)
+            } else {
+                lhs.ty.tri.scaled_by(&rhs)
+            };
+            let mut out = Self::bin(BinOp::Mul, lhs, rhs)?;
+            out.ty.tri = tri;
+            return Ok(out);
         }
         if !lhs.ty.array.is_empty() || !rhs.ty.array.is_empty() {
             return refuse("array product", "Stan arrays have no `*` operator");
@@ -399,7 +461,7 @@ impl Expr {
             ),
             (Shape::Matrix(r, a), Shape::Matrix(b, c)) => {
                 let mut ty = Ty::matrix(r.clone(), c.clone());
-                ty.chol = rhs.ty.chol && matches!(lhs.node, Node::Diag(..));
+                ty.tri = lhs.ty.tri.min(rhs.ty.tri);
                 ((a, b), ty)
             }
             _ => {
@@ -473,7 +535,27 @@ impl Expr {
         if lhs.is_covariance() {
             return Self::bin(BinOp::Mul, Self::map1("inv", rhs), lhs);
         }
-        Self::bin(BinOp::Div, lhs, rhs)
+        let tri = lhs.ty.tri.scaled_by(&rhs);
+        let mut out = Self::bin(BinOp::Div, lhs, rhs)?;
+        out.ty.tri = tri;
+        Ok(out)
+    }
+
+    /// Whether Stan's symmetry check on a covariance matrix always passes.
+    pub(crate) fn is_symmetric(&self) -> bool {
+        if !self.depends_on_param() {
+            return true;
+        }
+        match &self.node {
+            Node::Kernel(..) | Node::Diag(..) => true,
+            Node::Dense(a) => a.is_symmetric(),
+            Node::Fill(value, _) => value.ty.is_scalar(),
+            Node::Bin(_, a, b) => {
+                (a.ty.is_scalar() || a.is_symmetric()) && (b.ty.is_scalar() || b.is_symmetric())
+            }
+            Node::Local { def, .. } => def.is_symmetric(),
+            _ => false,
+        }
     }
 
     /// Postfix `'`.
@@ -482,7 +564,7 @@ impl Expr {
             return refuse("array transpose", "Stan arrays have no `'` operator");
         }
         let mut ty = self.ty.clone();
-        ty.chol = false;
+        ty.tri = Tri::General;
         ty.shape = match ty.shape {
             Shape::Vector(d) => Shape::RowVector(d),
             Shape::RowVector(d) => Shape::Vector(d),
@@ -505,7 +587,7 @@ impl Expr {
 
     /// `to_vector(x)`.
     pub(crate) fn flattened(self) -> Res<Self> {
-        let mut ty = Ty::scalar(self.ty.scalar);
+        let mut ty = Ty::scalar(Scalar::Real);
         match (self.ty.array.as_slice(), &self.ty.shape) {
             ([], Shape::Vector(d) | Shape::RowVector(d)) | ([d], Shape::Scalar) => {
                 ty.shape = Shape::Vector(d.clone());
@@ -831,7 +913,7 @@ impl Expr {
     }
 
     /// Simultaneously replaces loop variables by index expressions.
-    fn replace_plates(self, with: &[(Plate, Self)]) -> Res<Self> {
+    pub(crate) fn replace_plates(self, with: &[(Plate, Self)]) -> Res<Self> {
         if let Node::Plate(p) = &self.node
             && let Some((_, idx)) = with.iter().find(|(from, _)| from.var == p.var)
         {
@@ -871,7 +953,7 @@ impl Expr {
             return Ok(self);
         }
         let mut ty = self.ty.clone();
-        ty.chol = false;
+        ty.tri = Tri::General;
         ty.shape = match ty.shape {
             _ if !ty.array.is_empty() => return Err(not_liftable()),
             Shape::Scalar => Shape::Vector(var.dim.clone()),
@@ -900,6 +982,22 @@ impl Expr {
                     return Ok(Self::new(base.node, ty));
                 }
                 Node::Index { base, subs }
+            }
+            // Only a scalar `select` skips the branch it does not take.
+            Node::Map("select", ref args) if !args.iter().all(|a| a.is_total(false)) => {
+                return Err(not_liftable());
+            }
+            // A `select` has the shape of its branches, not of its condition.
+            Node::Map(op @ "select", mut args)
+                if self.ty.is_scalar() && !args[1..].iter().any(|a| a.mentions(&var.var)) =>
+            {
+                let shape = Ty {
+                    scalar: args[1].ty.scalar,
+                    ..ty.clone()
+                };
+                let (cond, then) = (args.remove(0).lift(var)?, args.remove(0));
+                args.splice(0..0, [cond, Self::fill(then, shape)]);
+                Node::Map(op, args)
             }
             Node::Neg(_) | Node::Not(_) | Node::Bin(..) | Node::Map(..) if self.ty.is_scalar() => {
                 return Ok(Self::new(self.map_children(&mut |c| c.lift(var))?.node, ty));
@@ -948,7 +1046,7 @@ fn elementwise(args: Vec<Expr>, scalar: Scalar, make: impl FnOnce(Vec<Expr>) -> 
     };
     let mut ty = first.ty.clone();
     ty.scalar = scalar;
-    ty.chol = false;
+    ty.tri = Tri::General;
     for other in &containers[1..] {
         let (a, b) = (ty.dims(), other.ty.dims());
         if a.len() != b.len()

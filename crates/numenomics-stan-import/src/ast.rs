@@ -22,6 +22,7 @@ pub(crate) struct StanConstraint {
     pub(crate) upper: Option<StanExpr>,
     /// `offset` or `multiplier` was given; neither changes the density.
     pub(crate) affine: bool,
+    pub(crate) multiplier: Option<StanExpr>,
 }
 
 /// Stan variable type specification (covers both `array[N] T x;` and legacy `T x[N];`).

@@ -5,7 +5,7 @@ use crate::ast::{
     StanBaseType, StanBinOp, StanDecl, StanExpr, StanIndex, StanNum, StanType, StanUnOp,
 };
 use crate::dims::DimTable;
-use crate::expr::{BinOp, Dim, Expr, Node, Scalar, Shape, Ty};
+use crate::expr::{BinOp, Dim, Expr, Node, Scalar, Shape, Tri, Ty};
 use crate::functions;
 use crate::refusal::{Refusal, refuse};
 use std::collections::{BTreeMap, BTreeSet};
@@ -20,6 +20,7 @@ pub(crate) enum Name {
     Declared {
         ty: Ty,
         depth: usize,
+        decl: Box<StanDecl>,
     },
     /// `real lprior = 0;` followed only by `lprior += ...`.
     Accumulator,
@@ -32,22 +33,43 @@ pub(crate) struct Translator {
     pub(crate) dims: DimTable,
     /// Names from the `functions` block.
     pub(crate) functions: BTreeSet<String>,
+    /// Names whose value was used.
+    pub(crate) reads: BTreeSet<String>,
 }
 
 impl Translator {
     pub(crate) fn expr(&mut self, expr: &StanExpr, line: usize) -> Res<Expr> {
+        Ok(self.value(expr, line)?.into_number())
+    }
+
+    /// Like `expr`, but a comparison stays a truth value.
+    fn condition(&mut self, expr: &StanExpr, line: usize) -> Res<Expr> {
+        let cond = self.value(expr, line)?;
+        if !cond.ty.is_scalar() {
+            return refuse("container as a condition", "Stan conditions are scalars")
+                .map_err(|r| r.at(line));
+        }
+        Ok(cond.into_bool())
+    }
+
+    fn value(&mut self, expr: &StanExpr, line: usize) -> Res<Expr> {
         let at = |refusal: Refusal| refusal.at(line);
         match expr {
             StanExpr::Num(StanNum::Int(n)) => Ok(Expr::int(*n)),
             StanExpr::Num(StanNum::Float(v)) => Ok(Expr::real(*v)),
-            StanExpr::Paren(inner) => self.expr(inner, line),
+            StanExpr::Paren(inner) => self.value(inner, line),
             StanExpr::Ident(name) => self.ident(name, line),
-            StanExpr::Unary { op, expr: inner } => {
-                let arg = self.expr(inner, line)?;
-                Ok(match op {
-                    StanUnOp::Neg => Expr::neg(arg),
-                    StanUnOp::Not => Expr::not(arg),
-                })
+            StanExpr::Unary { op, expr: inner } => Ok(match op {
+                StanUnOp::Neg => Expr::neg(self.expr(inner, line)?),
+                StanUnOp::Not => Expr::not(self.condition(inner, line)?),
+            }),
+            StanExpr::Binary {
+                op: op @ (StanBinOp::And | StanBinOp::Or),
+                lhs,
+                rhs,
+            } => {
+                let (lhs, rhs) = (self.condition(lhs, line)?, self.condition(rhs, line)?);
+                binary(*op, lhs, rhs).map_err(at)
             }
             StanExpr::Binary { op, lhs, rhs } => {
                 let (lhs, rhs) = (self.expr(lhs, line)?, self.expr(rhs, line)?);
@@ -59,7 +81,7 @@ impl Translator {
                 then,
                 otherwise,
             } => {
-                let cond = self.expr(cond, line)?.into_bool();
+                let cond = self.condition(cond, line)?;
                 let args = vec![cond, self.expr(then, line)?, self.expr(otherwise, line)?];
                 Expr::map("select", args).map_err(at)
             }
@@ -107,7 +129,8 @@ impl Translator {
         exprs.iter().map(|e| self.expr(e, line)).collect()
     }
 
-    fn ident(&self, name: &str, line: usize) -> Res<Expr> {
+    fn ident(&mut self, name: &str, line: usize) -> Res<Expr> {
+        self.reads.insert(name.to_owned());
         match self.names.get(name) {
             Some(Name::Value(value)) => Ok(value.clone()),
             Some(Name::Refused(err)) => Err(err.clone()),
@@ -170,20 +193,13 @@ impl Translator {
                 Ok(Expr::diag(Expr::int(1), dim))
             }
             ("rows" | "cols" | "size" | "num_elements", [x]) => {
-                let dims = self.expr(x, line)?.ty.dims();
-                let sizes: &[Dim] = match name {
-                    "cols" => &dims[dims.len().saturating_sub(1)..],
-                    "num_elements" => &dims,
-                    _ => &dims[..dims.len().min(1)],
-                };
-                sizes.iter().try_fold(Expr::int(1), |acc, d| {
-                    let size = Expr::dim_size(d.clone());
-                    if acc.is_literal(1.0) {
-                        Ok(size)
-                    } else {
-                        Expr::bin(BinOp::Mul, acc, size).map_err(at)
-                    }
-                })
+                let ty = self.expr(x, line)?.ty;
+                let sizes = counted_dims(name, &ty).map_err(at)?;
+                let mut sizes = sizes.into_iter().map(Expr::dim_size);
+                let first = sizes.next().unwrap_or(Expr::int(1));
+                sizes
+                    .try_fold(first, |acc, size| Expr::bin(BinOp::Mul, acc, size))
+                    .map_err(at)
             }
             _ => {
                 let args = self.exprs(args, line)?;
@@ -217,6 +233,29 @@ impl Translator {
     }
 }
 
+/// The dimensions whose product is `rows(x)`, `cols(x)`, `size(x)` or
+/// `num_elements(x)`.
+fn counted_dims(function: &str, ty: &Ty) -> Result<Vec<Dim>, Refusal> {
+    if function == "num_elements" || (function == "size" && ty.array.is_empty()) {
+        return Ok(ty.dims());
+    }
+    if function == "size" {
+        return Ok(ty.array[..1].to_vec());
+    }
+    let rows = function == "rows";
+    Ok(match &ty.shape {
+        _ if !ty.array.is_empty() => {
+            return refuse(function, "it applies to vectors and matrices, not arrays");
+        }
+        Shape::Scalar => return refuse(function, "it applies to vectors and matrices"),
+        Shape::Vector(d) if rows => vec![d.clone()],
+        Shape::RowVector(d) if !rows => vec![d.clone()],
+        Shape::Flat(r, c) if rows => vec![r.clone(), c.clone()],
+        Shape::Vector(_) | Shape::RowVector(_) | Shape::Flat(..) => Vec::new(),
+        Shape::Matrix(r, c) => vec![if rows { r.clone() } else { c.clone() }],
+    })
+}
+
 fn type_of(ty: &StanType, array: Vec<Dim>, sizes: &[Dim]) -> Option<Ty> {
     let scalar = if ty.base == StanBaseType::Int {
         Scalar::Int
@@ -238,7 +277,9 @@ fn type_of(ty: &StanType, array: Vec<Dim>, sizes: &[Dim]) -> Option<Ty> {
         _ => return None,
     };
     let mut out = Ty::new(scalar, array, shape);
-    out.chol = ty.base == StanBaseType::CholeskyFactorCorr;
+    if ty.base == StanBaseType::CholeskyFactorCorr {
+        out.tri = Tri::Cholesky;
+    }
     Some(out)
 }
 
@@ -269,13 +310,16 @@ fn binary(op: StanBinOp, lhs: Expr, rhs: Expr) -> Result<Expr, Refusal> {
         StanBinOp::And => BinOp::And,
         StanBinOp::Or => BinOp::Or,
     };
+    if op.is_comparison() && !(lhs.ty.is_scalar() && rhs.ty.is_scalar()) {
+        return refuse("comparison of containers", "Stan compares scalars only");
+    }
     Expr::bin(op, lhs, rhs)
 }
 
 /// Gives `value` the declared type, checking that the sizes agree.
 pub(crate) fn assign(ty: &Ty, value: Expr) -> Result<Expr, Refusal> {
     let mut ty = ty.clone();
-    ty.chol |= value.ty.chol;
+    ty.tri = ty.tri.max(value.ty.tri);
     if matches!(value.ty.shape, Shape::Flat(..)) || matches!(value.node, Node::Flat(_)) {
         return refuse(
             "storing to_vector(matrix)",

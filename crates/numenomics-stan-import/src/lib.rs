@@ -19,6 +19,7 @@ mod functions;
 mod lexer;
 mod order;
 mod parser;
+mod range;
 mod refusal;
 mod render;
 mod translate;

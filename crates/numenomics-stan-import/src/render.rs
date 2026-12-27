@@ -5,7 +5,7 @@
 //! `index[D]`, and whether a dimension must be `seq`.
 
 use crate::dims::DimTable;
-use crate::expr::{BinOp, Dim, Expr, Node, Scalar, VarKind};
+use crate::expr::{BinOp, Dim, Expr, Node, Plate, VarKind};
 use crate::refusal::{Refusal, refuse};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -21,6 +21,9 @@ pub(crate) struct Facts {
     pub(crate) index_of: BTreeMap<String, Dim>,
     /// Integer data used as a number.
     pub(crate) numbers: BTreeSet<String>,
+    /// Smallest value of the loop over a dimension, where a surrounding
+    /// `t == 1 ? ... : ...` rules out earlier ones.
+    first: BTreeMap<Dim, i64>,
 }
 
 /// The integer data variable behind an index expression.
@@ -28,8 +31,9 @@ fn int_data(expr: &Expr) -> Option<(&str, &[Option<Expr>])> {
     match &expr.node {
         Node::Var {
             name,
-            kind: VarKind::Data,
-        } if expr.ty.scalar == Scalar::Int => Some((name, &[])),
+            kind: VarKind::IntData,
+            ..
+        } => Some((name, &[])),
         Node::Index { base, subs } => match int_data(base) {
             Some((name, [])) => Some((name, subs)),
             _ => None,
@@ -39,16 +43,64 @@ fn int_data(expr: &Expr) -> Option<(&str, &[Option<Expr>])> {
 }
 
 /// `t + c` / `t - c` as a signed offset from a loop variable.
-fn lag(expr: &Expr) -> Option<(&str, i64)> {
+pub(crate) fn lag(expr: &Expr) -> Option<(&Plate, i64)> {
     let Node::Bin(op, lhs, rhs) = &expr.node else {
         return None;
     };
     match (op, &lhs.node, &rhs.node) {
         (BinOp::Add, Node::Plate(p), Node::Int(c)) | (BinOp::Add, Node::Int(c), Node::Plate(p)) => {
-            Some((&p.var, *c))
+            Some((p, *c))
         }
-        (BinOp::Sub, Node::Plate(p), Node::Int(c)) => Some((&p.var, -c)),
+        (BinOp::Sub, Node::Plate(p), Node::Int(c)) => Some((p, -c)),
         _ => None,
+    }
+}
+
+/// A loop condition that sets the first iteration of one branch of a
+/// conditional: `t == 1 ? _ : (t >= 2 here)`.
+struct Guard<'a> {
+    plate: &'a Plate,
+    /// Whether the bound holds in the branch where the condition is true.
+    when: bool,
+    first: i64,
+}
+
+impl<'a> Guard<'a> {
+    /// `first` is the first iteration that is possible around the conditional.
+    fn of(cond: &'a Expr, known: &BTreeMap<Dim, i64>) -> Option<Self> {
+        let Node::Bin(op, lhs, rhs) = &cond.node else {
+            return None;
+        };
+        let (op, plate, k) = match (&lhs.node, &rhs.node) {
+            (Node::Plate(p), Node::Int(k)) => (*op, p, *k),
+            (Node::Int(k), Node::Plate(p)) => {
+                let mirrored = match op {
+                    BinOp::Lt => BinOp::Gt,
+                    BinOp::Le => BinOp::Ge,
+                    BinOp::Gt => BinOp::Lt,
+                    BinOp::Ge => BinOp::Le,
+                    same => *same,
+                };
+                (mirrored, p, *k)
+            }
+            _ => return None,
+        };
+        let now = known.get(&plate.dim).copied().unwrap_or(1);
+        let (when, first) = match op {
+            // Excluding one iteration helps only if it is the first.
+            BinOp::Eq if k == now => (false, k + 1),
+            BinOp::Ne if k == now => (true, k + 1),
+            BinOp::Gt if k > 0 => (true, k + 1),
+            BinOp::Le if k > 0 => (false, k + 1),
+            BinOp::Ge if k > 1 => (true, k),
+            BinOp::Lt if k > 1 => (false, k),
+            _ => return None,
+        };
+        Some(Self {
+            plate,
+            when,
+            first: first.max(now),
+        })
     }
 }
 
@@ -76,6 +128,38 @@ impl Facts {
             Node::Index { base, subs } => {
                 self.check(base)?;
                 self.check_subscripts(base.ty.dims(), subs)
+            }
+            Node::Map("select", args)
+                if !expr.ty.is_scalar() && !args.iter().all(|a| a.is_total(false)) =>
+            {
+                refuse(
+                    "vector conditional with a branch that may be undefined",
+                    "`.num` evaluates both branches of a vector `select`; assign the elements in a loop",
+                )
+            }
+            Node::Map("select", args) if let Some(guard) = Guard::of(&args[0], &self.first) => {
+                self.check(&args[0])?;
+                for (branch, arg) in [(true, &args[1]), (false, &args[2])] {
+                    if branch == guard.when {
+                        let before = self.first.insert(guard.plate.dim.clone(), guard.first);
+                        let result = self.check(arg);
+                        match before {
+                            Some(first) => self.first.insert(guard.plate.dim.clone(), first),
+                            None => self.first.remove(&guard.plate.dim),
+                        };
+                        result?;
+                    } else {
+                        self.check(arg)?;
+                    }
+                }
+                Ok(())
+            }
+            // Bound in front of the statement, outside its conditionals.
+            Node::Local { def, .. } => {
+                let first = std::mem::take(&mut self.first);
+                let result = self.check(def);
+                self.first = first;
+                result
             }
             Node::Transpose(_) => refuse(
                 "transpose",
@@ -167,7 +251,15 @@ impl Facts {
         match &idx.node {
             Node::Plate(p) if p.dim == *dim => return Ok(true),
             Node::Int(n) if *n >= 1 => {}
-            _ if lag(idx).is_some() => {}
+            _ if let Some((plate, by)) = lag(idx) => {
+                let first = self.first.get(&plate.dim).copied().unwrap_or(1);
+                if first.saturating_add(by) < 1 {
+                    return refuse(
+                        "lag before the first element",
+                        "guard it with the loop variable, for example `t == 1 ? start : x[t - 1]`",
+                    );
+                }
+            }
             _ => {
                 return refuse(
                     "index expression",
@@ -295,7 +387,11 @@ impl Renderer<'_> {
                 }
             }
             Node::Dense(a) => call("dense", self.value(a)),
-            Node::Local { name, def } => (self.local(name, def).to_owned(), prec::ATOM),
+            Node::Local { name, def } => match self.local(name, def) {
+                Some(printed) => (printed.to_owned(), prec::ATOM),
+                // Outside the plate that binds it, write the definition out.
+                None => self.print(def),
+            },
             Node::Transpose(_) | Node::Flat(_) | Node::Cholesky(_) | Node::Comp { .. } => {
                 unreachable!("`Facts::check` refuses this node: {expr:?}")
             }
@@ -339,13 +435,12 @@ impl Renderer<'_> {
         self.infix(lhs, text, rhs, prec)
     }
 
-    fn local(&self, name: &str, def: &Expr) -> &str {
+    fn local(&self, name: &str, def: &Expr) -> Option<&str> {
         self.locals
             .iter()
             .rev()
             .find(|l| l.name == name && l.def == *def)
             .map(|l| l.printed.as_str())
-            .expect("locals are bound before the statement that uses them")
     }
 
     /// Prints `expr` as a 0-based index.
@@ -357,9 +452,10 @@ impl Renderer<'_> {
             Node::Local { def, .. } => self.index(def),
             Node::Index { base, subs } => self.subscripts(self.index(base), subs),
             _ => {
-                let (var, offset) = lag(expr).expect("checked index expression");
+                let (plate, offset) = lag(expr).expect("checked index expression");
+                let var = &plate.var;
                 match offset {
-                    0 => var.to_owned(),
+                    0 => var.clone(),
                     o if o < 0 => format!("{var} - {}", o.unsigned_abs()),
                     o => format!("{var} + {o}"),
                 }

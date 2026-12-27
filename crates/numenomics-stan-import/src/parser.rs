@@ -309,7 +309,11 @@ impl Parser {
                 "lower" => constraint.lower = Some(expr),
                 "upper" => constraint.upper = Some(expr),
                 // These rescale the sampler's unconstrained space, not the density.
-                "offset" | "multiplier" => constraint.affine = true,
+                "offset" => constraint.affine = true,
+                "multiplier" => {
+                    constraint.affine = true;
+                    constraint.multiplier = Some(expr);
+                }
                 other => {
                     return Err(StanImportError::Unsupported {
                         line,

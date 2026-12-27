@@ -1,6 +1,6 @@
 //! Stan math functions with an exact `.num` form.
 
-use crate::expr::{BinOp, Dim, Expr, Node, Scalar, Shape, Ty};
+use crate::expr::{BinOp, Dim, Expr, Node, Scalar, Shape, Tri, Ty};
 use crate::refusal::{Refusal, refuse};
 
 type Res<T> = Result<T, Refusal>;
@@ -10,6 +10,12 @@ type Res<T> = Result<T, Refusal>;
 pub(crate) fn call(name: &str, args: Vec<Expr>) -> Res<Expr> {
     if let Some(op) = pointwise(name) {
         let [x] = take(name, args)?;
+        if op == "lgamma" && !x.is_valid_nonnegative() {
+            return refuse(
+                "lgamma of a possibly negative value",
+                "`.num` defines `lgamma` for positive arguments only; give the parameter a `<lower=0>` bound",
+            );
+        }
         return Ok(Expr::map1(op, x));
     }
     if let Some(kernel) = covariance_function(name) {
@@ -71,6 +77,12 @@ pub(crate) fn call(name: &str, args: Vec<Expr>) -> Res<Expr> {
         }
         "log_mix" => {
             let [p, a, b] = take(name, args)?;
+            if p.depends_on_param() && !p.range().is_probability() {
+                return refuse(
+                    "log_mix with an unbounded weight",
+                    "Stan rejects a weight outside [0, 1]; declare it with `<lower=0, upper=1>`",
+                );
+            }
             Expr::map("log_mix", vec![p, a, b])
         }
         "log_sum_exp" if args.len() == 2 => {
@@ -154,12 +166,21 @@ pub(crate) fn call(name: &str, args: Vec<Expr>) -> Res<Expr> {
         }
         "cholesky_decompose" => {
             let [k] = take(name, args)?;
+            if !k.is_symmetric() {
+                return refuse(name, NOT_SYMMETRIC);
+            }
             let mut ty = k.ty.clone();
-            ty.chol = true;
+            ty.tri = Tri::Cholesky;
             Ok(Expr::new(Node::Cholesky(Box::new(k)), ty))
         }
         "multiply_lower_tri_self_transpose" | "tcrossprod" => {
             let [l] = take(name, args)?;
+            if name != "tcrossprod" && l.ty.tri == Tri::General {
+                return refuse(
+                    name,
+                    "Stan ignores the entries above the diagonal, so the argument must be a known lower-triangular matrix such as a Cholesky factor",
+                );
+            }
             Expr::mul(l.clone(), l.transpose()?)
         }
         "pi" => Ok(Expr::real(std::f64::consts::PI)),
@@ -174,6 +195,9 @@ pub(crate) fn call(name: &str, args: Vec<Expr>) -> Res<Expr> {
         ),
     }
 }
+
+/// Hint for a covariance matrix whose symmetry Stan would have to check.
+pub(crate) const NOT_SYMMETRIC: &str = "Stan rejects a covariance matrix that is not symmetric; build it from `gp_*_cov`, `diag_matrix` or a Cholesky factor";
 
 const REDUCTIONS: [&str; 6] = ["sum", "prod", "mean", "max", "min", "log_sum_exp"];
 
@@ -232,6 +256,12 @@ fn covariance(name: &str, (kernel, params): (&'static str, usize), args: Vec<Exp
             "expected an array of inputs and scalar hyperparameters",
         );
     }
+    if !args[1..].iter().all(Expr::is_valid_scale) {
+        return refuse(
+            format!("{name} with a possibly negative hyperparameter"),
+            "Stan rejects hyperparameters that are not positive; declare them with `<lower=0>`",
+        );
+    }
     let dim = args[0].ty.array[0].clone();
     Ok(Expr::new(
         Node::Kernel(kernel, args),
@@ -244,6 +274,20 @@ pub(crate) fn cdf(dist: &str, x: Expr, args: Vec<Expr>) -> Res<Expr> {
     let name = format!("{dist}_cdf");
     if !x.ty.is_scalar() || args.iter().any(|a| !a.ty.is_scalar()) {
         return refuse(name, "only the scalar form is supported");
+    }
+    // Stan rejects the draw; the formulas below would not.
+    let invalid = match dist {
+        "normal" => args.get(1).is_some_and(|sigma| !sigma.is_valid_scale()),
+        "exponential" | "rayleigh" => {
+            !x.is_valid_nonnegative() || args.first().is_some_and(|a| !a.is_valid_scale())
+        }
+        _ => false,
+    };
+    if invalid {
+        return refuse(
+            format!("{name} with a possibly invalid argument"),
+            "Stan rejects a negative scale, rate or outcome; declare the parameters with `<lower=0>`",
+        );
     }
     let one_minus_exp = |exponent: Expr| Expr::neg(Expr::map1("expm1", exponent));
     match dist {
@@ -289,9 +333,12 @@ fn variance(name: &str, x: Expr) -> Res<Expr> {
             .expect("nonscalar");
     let centered = Expr::bin(BinOp::Sub, x.clone(), Expr::reduce("mean", x))?;
     let squares = Expr::reduce("sum", Expr::map1("square", centered));
-    let mut df = Expr::bin(BinOp::Sub, count, Expr::int(1))?;
-    df.ty.scalar = Scalar::Real;
-    Expr::bin(BinOp::Div, squares, df)
+    // One value has variance 0 in Stan: divide its zero sum by 1, not by 0.
+    let several = Expr::bin(BinOp::Gt, count.clone(), Expr::int(1))?;
+    let degrees = Expr::bin(BinOp::Sub, count, Expr::int(1))?;
+    let mut divisor = Expr::map("select", vec![several, degrees, Expr::int(1)])?;
+    divisor.ty.scalar = Scalar::Real;
+    Expr::bin(BinOp::Div, squares, divisor)
 }
 
 /// A reduction over every element ignores orientation.

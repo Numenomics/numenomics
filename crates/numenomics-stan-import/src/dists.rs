@@ -96,16 +96,26 @@ pub(crate) const fn category(family: DistFamily) -> Option<Category> {
     }
 }
 
-/// Continuous families for which `.num` evaluates `| cens(...)`.
-pub(crate) const fn has_censoring(family: DistFamily) -> bool {
+/// Continuous families whose CDF `.num` evaluates exactly like Stan, for
+/// `| trunc(...)` and `| cens(...)`. `uniform` is missing because Stan's
+/// `uniform_lcdf` is zero above the upper bound.
+pub(crate) const fn has_cdf(family: DistFamily) -> bool {
     matches!(
         family,
         DistFamily::Normal
+            | DistFamily::Cauchy
+            | DistFamily::Laplace
             | DistFamily::Exponential
             | DistFamily::LogNormal
-            | DistFamily::Uniform
             | DistFamily::Weibull
-            | DistFamily::Laplace
             | DistFamily::Frechet
+    )
+}
+
+/// Whether Stan's CDF rejects negative arguments.
+pub(crate) const fn has_nonnegative_cdf(family: DistFamily) -> bool {
+    matches!(
+        family,
+        DistFamily::Exponential | DistFamily::LogNormal | DistFamily::Weibull | DistFamily::Frechet
     )
 }

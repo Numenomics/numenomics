@@ -4,79 +4,12 @@
 //! fidelity test writes the Stan density by hand and compares it with the
 //! reference interpreter at several parameter points.
 
-use numenomics_model::Outcome;
-use numenomics_passes::{CompileOptions, compile_plan};
-use numenomics_ref::{DataEnv, ParamEnv, RefInterpreter};
-use numenomics_stan_import::{ImportedStan, StanImportError, import_stan};
-use numenomics_syntax::{ModuleRegistry, compile_source, format_source};
+mod common;
+
+use common::{assert_same_density, import, import_model, refused, warns};
+use numenomics_ref::{DataEnv, ParamEnv};
+use numenomics_stan_import::{StanImportError, import_stan};
 use std::f64::consts::PI;
-
-// ---- Harness ---------------------------------------------------------------
-
-/// Imports `stan` and checks that the emitted text stands on its own: it is
-/// canonical, parses, type-checks and compiles to a plan.
-#[track_caller]
-fn import(stan: &str) -> ImportedStan {
-    let imported = import_stan(stan, "m", None).unwrap_or_else(|e| panic!("{e}\n{stan}"));
-    let num = &imported.num_source;
-    assert_eq!(&format_source(num).expect("emitted .num parses"), num);
-    compile_source(num, &ModuleRegistry::new(), Some("m")).expect("emitted .num type-checks");
-    compile_plan(&imported.model, CompileOptions::default())
-        .unwrap_or_else(|e| panic!("{e}\n{num}"));
-    imported
-}
-
-/// Imports a statement list over the given declarations.
-#[track_caller]
-fn import_model(data: &str, parameters: &str, model: &str) -> ImportedStan {
-    import(&format!(
-        "data {{ {data} }} parameters {{ {parameters} }} model {{ {model} }}"
-    ))
-}
-
-#[track_caller]
-fn refused(stan: &str) -> (String, usize, String) {
-    match import_stan(stan, "m", None) {
-        Err(StanImportError::Unsupported {
-            construct,
-            line,
-            hint,
-        }) => {
-            assert!(line > 0 && !hint.is_empty(), "{construct}: {line}, {hint}");
-            (construct, line, hint)
-        }
-        other => panic!("expected Unsupported, got {other:#?}\n{stan}"),
-    }
-}
-
-#[track_caller]
-fn log_density(imported: &ImportedStan, data: &DataEnv, params: &ParamEnv) -> f64 {
-    match RefInterpreter::new(&imported.model).eval_log_density(data, params) {
-        Outcome::Finite(v) => v,
-        other => panic!("{other:?}\n{}", imported.num_source),
-    }
-}
-
-/// Checks `imported - stan` is the same constant at every point.
-#[track_caller]
-fn assert_same_density(imported: &ImportedStan, data: &DataEnv, points: &[(ParamEnv, f64)]) {
-    assert!(points.len() >= 2, "one point cannot show a difference");
-    let offsets: Vec<f64> = points
-        .iter()
-        .map(|(params, stan)| log_density(imported, data, params) - stan)
-        .collect();
-    for offset in &offsets {
-        assert!(
-            (offset - offsets[0]).abs() < 1e-8,
-            "offsets differ: {offsets:?}\n{}",
-            imported.num_source
-        );
-    }
-}
-
-fn warns(imported: &ImportedStan, needle: &str) -> bool {
-    imported.warnings.iter().any(|w| w.contains(needle))
-}
 
 // ---- Stan densities --------------------------------------------------------
 
@@ -833,7 +766,7 @@ fn target_increments_keep_every_term() {
     ];
     for (model, stan) in cases {
         let imported = import_model(
-            "int N; vector[N] y; vector[N] w;",
+            "int N; vector[N] y; vector<lower=0>[N] w;",
             "real m; real<lower=0> s;",
             model,
         );
@@ -887,15 +820,6 @@ fn parameter_bounds_are_kept() {
             point(4.0, -1.0, -1.0, 0.9, 3.0),
         ],
     );
-}
-
-#[test]
-fn constraints_on_transformed_parameters_are_reported() {
-    let imported = import(
-        "parameters { real a; } transformed parameters { real<lower=0> b = a + 1; }
-         model { a ~ normal(0, 1); target += log(b); }",
-    );
-    assert!(warns(&imported, "constraint on transformed parameter `b`"));
 }
 
 #[test]
@@ -1173,10 +1097,7 @@ parameters { real a; real<lower=0> s; vector[N] v; }";
         ),
         ("for (k in 1:K) y ~ normal(a, s);", "likelihood repeated"),
         ("target += log(normal_lpdf(y | a, s));", ""),
-        (
-            "target += -normal_lpdf(y | a, s);",
-            "subtracted or weighted",
-        ),
+        ("target += -normal_lpdf(y | a, s);", "subtracted"),
         ("y ~ skew_double_exponential(a, s, 1, 0.5);", "distribution"),
         ("y[1:2] ~ normal(a, s);", ""),
         ("r0 ~ normal(a, s) T[lo, ];", "vector truncation bound"),
