@@ -1,8 +1,8 @@
 //! Untrusted Pass 1 discovery of floating-point expressions that overflow or cancel, and their
 //! certificate-emitting replacement by stable operators.
 //!
-//! [`compile_plan`](crate::compile_plan) does not run this pass yet: every consumer that replays
-//! the certificates of a plan has to know of it first.
+//! Wired as Pass 1 in [`compile_plan`](crate::compile_plan) whenever `optimize >= 1` (run to fixed
+//! point before Passes 2–6 and replayed by [`CompiledPlan::replay_certificates`](crate::CompiledPlan::replay_certificates)).
 
 use crate::plan::PassError;
 use numenomics_cert::fp::{bitwise_eq_tainted_exprs, map_expr_children, map_factor_exprs};

@@ -22,8 +22,8 @@ use atomic_write::write_atomic;
 use audit::{AUDIT_TOL, max_discrepancy, with_charts};
 use numenomics_cert::{
     AssumedEntry, AssumptionLedger, LedgerStatus, ProvenRewriteEntry, RECEIPT_SCHEMA_VERSION,
-    RULE_HMM_MARGINAL, RULE_LOGQUAD_BLOCK_DIAG, RULE_LOGQUAD_BLOCK_DIAG_MV, RULE_NON_CENTER,
-    UnverifiedEntry, VerificationReceipt, verify_certificate,
+    RULE_FP_STABILIZE, RULE_HMM_MARGINAL, RULE_LOGQUAD_BLOCK_DIAG, RULE_LOGQUAD_BLOCK_DIAG_MV,
+    RULE_NON_CENTER, UnverifiedEntry, VerificationReceipt,
 };
 use numenomics_lower::{
     DEFAULT_POWER_SCALE_ALPHA, NumFit, PredictData, PredictKind, SampleConfig, SbcConfig, SbcMode,
@@ -988,6 +988,21 @@ pub fn plan_to_mermaid(plan: &CompiledPlan, dim_sizes: &BTreeMap<String, usize>)
     let mut prev = String::from("Model");
     let mut step = 0usize;
 
+    for fp in &plan.fp_stabilizations {
+        step += 1;
+        let id = format!("P1_{step}");
+        let target = escape_mermaid_label(&format!("{} expr(s)", fp.sites_rewritten));
+        let theorem = escape_mermaid_label(&fp.certificate.theorem);
+        let digest_hex = fp.certificate.digest.to_hex();
+        let short_digest = short_hex(&digest_hex);
+        let _ = writeln!(
+            out,
+            "  {id}[\"Pass 1: FP Stabilize {target}<br/>{theorem} ({short_digest})\"]"
+        );
+        let _ = writeln!(out, "  {prev} --> {id}");
+        prev = id;
+    }
+
     for hmm in &plan.hmm_marginals {
         step += 1;
         let id = format!("P3_{step}");
@@ -1103,6 +1118,19 @@ pub(crate) fn explain_model_json(
     let hash = plan.model_hash.to_hex();
     let decisions = collect_explain_decisions(&plan);
 
+    let fp_stabilizations: Vec<Value> = plan
+        .fp_stabilizations
+        .iter()
+        .map(|fp| {
+            json!({
+                "sites_rewritten": fp.sites_rewritten,
+                "rule_id": fp.certificate.rule_id,
+                "theorem": fp.certificate.theorem,
+                "certificate_digest": fp.certificate.digest.to_hex(),
+            })
+        })
+        .collect();
+
     let hmm_marginals: Vec<Value> = plan
         .hmm_marginals
         .iter()
@@ -1145,6 +1173,7 @@ pub(crate) fn explain_model_json(
         "compile_us": compile_us_u64,
         "explain": explain_text,
         "mermaid": mermaid,
+        "fp_stabilizations": fp_stabilizations,
         "hmm_marginals": hmm_marginals,
         "mv_eliminations": mv_eliminations,
         "decisions": decisions,
@@ -1153,6 +1182,7 @@ pub(crate) fn explain_model_json(
 }
 
 fn collect_explain_decisions(plan: &CompiledPlan) -> Vec<Value> {
+    let mut fp_iter = plan.fp_stabilizations.iter();
     let mut hmm_iter = plan.hmm_marginals.iter();
     let mut elim_iter = plan.eliminations.iter();
     let mut mv_iter = plan.mv_eliminations.iter();
@@ -1168,6 +1198,9 @@ fn collect_explain_decisions(plan: &CompiledPlan) -> Vec<Value> {
             let rule_str = d.rule.to_string();
             let cert_digest = if d.status == DecisionStatus::Fired {
                 match (d.pass, rule_str.as_str()) {
+                    (1, RULE_FP_STABILIZE) => {
+                        fp_iter.next().map(|item| item.certificate.digest.to_hex())
+                    }
                     (3, RULE_HMM_MARGINAL) => {
                         hmm_iter.next().map(|item| item.certificate.digest.to_hex())
                     }
@@ -1623,121 +1656,50 @@ pub(crate) struct ReplayedCert {
     pub(crate) target: String,
 }
 
-struct CertReplayState {
-    current: numenomics_model::Density<numenomics_model::Constrained>,
-    replayed: Vec<ReplayedCert>,
-    assumed: Vec<AssumedEntry>,
-    report: String,
-}
+pub(crate) fn replay_all_certificates(
+    plan: &CompiledPlan,
+) -> Result<(Vec<ReplayedCert>, Vec<AssumedEntry>, String), String> {
+    let steps = plan
+        .replay_certificates()
+        .map_err(|e| format!("certificate verification failed: {e}"))?;
+    let mut replayed = Vec::with_capacity(steps.len());
+    let mut assumed = Vec::new();
+    let mut report = String::new();
 
-impl CertReplayState {
-    fn step(
-        &mut self,
-        pass: u8,
-        cert: &numenomics_cert::RewriteCertificate,
-        evidence: &Evidence,
-        post: &numenomics_model::Density<numenomics_model::Constrained>,
-        target: &str,
-        label: &str,
-    ) -> Result<(), String> {
-        verify_certificate(&self.current, post, cert)
-            .map_err(|e| format!("{label} certificate verification failed for `{target}`: {e}"))?;
-        let pre_hash = self.current.content_hash().to_hex();
-        let post_hash = post.content_hash().to_hex();
+    for step in steps {
+        let cert = step.certificate;
+        let pre_hash = cert.pre_density_hash.to_hex();
+        let post_hash = cert.post_density_hash.to_hex();
         let digest_hex = cert.digest.to_hex();
+        let target = step.target.into_owned();
         let _ = writeln!(
-            self.report,
+            report,
             "  [cert] {}@{} ({target}) VERIFIED",
             cert.rule_id,
             short_hex(&digest_hex)
         );
-        if let Evidence::Assumed { by } = evidence {
-            self.assumed.push(AssumedEntry {
+        if let Evidence::Assumed { by } = step.evidence {
+            assumed.push(AssumedEntry {
                 key: format!("{}:{target}", cert.rule_id),
                 by: by.clone(),
-                reason: format!("pass {pass} rewrite `{}` marked Assumed", cert.rule_id),
+                reason: format!(
+                    "pass {} rewrite `{}` marked Assumed",
+                    step.pass, cert.rule_id
+                ),
             });
         }
-        self.replayed.push(ReplayedCert {
-            pass,
+        replayed.push(ReplayedCert {
+            pass: step.pass,
             rule_id: cert.rule_id.clone(),
             theorem: cert.theorem.clone(),
             digest_hex,
             pre_hash,
             post_hash,
-            target: target.to_owned(),
+            target,
         });
-        self.current = post.clone();
-        Ok(())
-    }
-}
-
-pub(crate) fn replay_all_certificates(
-    plan: &CompiledPlan,
-) -> Result<(Vec<ReplayedCert>, Vec<AssumedEntry>, String), String> {
-    let mut state = CertReplayState {
-        current: plan.pre_density.clone(),
-        replayed: Vec::new(),
-        assumed: Vec::new(),
-        report: String::new(),
-    };
-
-    for hmm in &plan.hmm_marginals {
-        state.step(
-            3,
-            &hmm.certificate,
-            &hmm.rewrite.evidence,
-            &hmm.rewrite.post,
-            &hmm.discrete_name,
-            "HMM marginalization",
-        )?;
-    }
-    for elim in &plan.eliminations {
-        state.step(
-            4,
-            &elim.certificate,
-            &elim.rewrite.evidence,
-            &elim.rewrite.post,
-            &elim.eliminated_name,
-            "LogQuad 1D",
-        )?;
-    }
-    for mv in &plan.mv_eliminations {
-        state.step(
-            4,
-            &mv.certificate,
-            &mv.rewrite.evidence,
-            &mv.rewrite.post,
-            &mv.eliminated_name,
-            "multivariate BlockDiag",
-        )?;
-    }
-    for nc in &plan.non_centerings {
-        state.step(
-            5,
-            &nc.certificate,
-            &nc.rewrite.evidence,
-            &nc.rewrite.post,
-            &nc.centered_name,
-            "non-centering",
-        )?;
     }
 
-    if state.replayed.len() == 1 {
-        let single_cert = plan
-            .hmm_marginals
-            .first()
-            .map(|item| &item.certificate)
-            .or_else(|| plan.eliminations.first().map(|item| &item.certificate))
-            .or_else(|| plan.mv_eliminations.first().map(|item| &item.certificate))
-            .or_else(|| plan.non_centerings.first().map(|item| &item.certificate));
-        if let Some(cert) = single_cert {
-            verify_certificate(&plan.pre_density, &plan.post_constrained, cert)
-                .map_err(|e| format!("end-to-end certificate replay failed: {e}"))?;
-        }
-    }
-
-    Ok((state.replayed, state.assumed, state.report))
+    Ok((replayed, assumed, report))
 }
 
 fn ledger_status_label(status: LedgerStatus) -> &'static str {
@@ -1835,7 +1797,7 @@ pub(crate) fn audit_model_json(
         .map_err(|e| e.to_string())?;
     let model_hash_hex = plan.model_hash.to_hex();
 
-    // 1. Replay every emitted RewriteCertificate across all 4 certificate families.
+    // 1. Replay every emitted RewriteCertificate across all 5 certificate families.
     let (replayed, assumed, cert_report) = replay_all_certificates(&plan)?;
     let verified_certs = replayed.len();
     let certs_json: Vec<Value> = replayed
@@ -1999,10 +1961,7 @@ fn bisect_level(model: &Model, bound: &BoundData, opt: u8) -> Result<(LevelStatu
     )
     .map_err(|e| format!("compile_plan failed at optimize={opt}: {e}"))?;
 
-    let rewrites = plan.hmm_marginals.len()
-        + plan.eliminations.len()
-        + plan.mv_eliminations.len()
-        + plan.non_centerings.len();
+    let rewrites = plan.certificate_steps().len();
     if rewrites == 0 && opt < 6 {
         // No rewrite and no chart: the density must be the model density itself.
         let unchanged = plan.pre_density.state_vars == plan.post_constrained.state_vars

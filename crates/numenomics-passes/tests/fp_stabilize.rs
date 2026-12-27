@@ -4,12 +4,14 @@
 
 use numenomics_model::{
     Atom, Constrained, DecisionStatus, Density, DimId, Evidence, ExprId, ExprKind, FactorKind,
-    FactorRole, KernelKind, Literal, MapOp, Model, Outcome, SourceSpan,
+    FactorRole, KernelKind, Literal, MapOp, Model, Outcome, Posterior, SourceSpan,
 };
 use numenomics_passes::{
-    CertError, CertWitness, FpRewriteRule, FpRewriteSite, FpStabilizeRewrite, FpStabilizeWitness,
-    RULE_FP_STABILIZE, RewriteCertificate, THEOREM_FP_STABILIZE, THEOREM_NON_CENTER,
-    eliminate_block_diag_logquad, stabilize_fp_expressions, verify_certificate,
+    BoundData, CertError, CertWitness, CompileOptions, FpRewriteRule, FpRewriteSite,
+    FpStabilizeRewrite, FpStabilizeWitness, RULE_FP_STABILIZE, RULE_LOGQUAD_BLOCK_DIAG,
+    ReducedPosterior, RewriteCertificate, THEOREM_FP_STABILIZE, THEOREM_NON_CENTER,
+    compile_black_box, compile_plan, eliminate_block_diag_logquad, stabilize_fp_expressions,
+    verify_certificate,
 };
 use numenomics_ref::{DataEnv, ParamEnv, RefInterpreter};
 use numenomics_syntax::{ModuleRegistry, compile_source};
@@ -1533,5 +1535,227 @@ fn refuses_rewrites_when_call_and_bitwise_equality_coexist() {
     assert!(
         stabilize_fp_expressions(&pre).expect("ok").is_none(),
         "must refuse stabilization when opaque Call and bitwise Eq coexist in arena"
+    );
+}
+
+#[test]
+fn compile_plan_wires_pass1_to_fixed_point_composes_with_pass4_and_skips_in_black_box() {
+    // 1. Default compile_plan fires Pass 1 + Pass 4 on REGRESSION and replays cleanly.
+    let reg = compile(REGRESSION);
+    let plan = compile_plan(&reg, CompileOptions::default()).expect("compile_plan");
+    assert_eq!(plan.fp_stabilizations.len(), 1);
+    assert_eq!(plan.fp_stabilizations[0].sites_rewritten, 3);
+    assert_eq!(plan.eliminations.len(), 1);
+    assert!(
+        plan.decisions.iter().any(|d| d.pass == 1
+            && d.rule.0 == RULE_FP_STABILIZE
+            && d.status == DecisionStatus::Fired),
+        "expected Pass 1 fired decision in {:?}",
+        plan.decisions
+    );
+
+    let steps = plan.replay_certificates().expect("replay_certificates");
+    assert_eq!(steps.len(), 2);
+    assert_eq!(steps[0].pass, 1);
+    assert_eq!(steps[0].certificate.rule_id, RULE_FP_STABILIZE);
+    assert_eq!(steps[0].target, "3 expr(s)");
+    assert_eq!(steps[1].pass, 4);
+    assert_eq!(steps[1].certificate.rule_id, RULE_LOGQUAD_BLOCK_DIAG);
+    assert_eq!(steps[1].target, "alpha");
+
+    // Tampering with post_constrained breaks terminal hash verification in replay_certificates.
+    let mut tampered = plan.clone();
+    tampered.post_constrained = tampered.pre_density.clone();
+    assert_eq!(
+        tampered.replay_certificates().unwrap_err(),
+        CertError::PostDensityHashMismatch
+    );
+
+    // 2. Multi-round fixed point: `log(1 + -sigmoid(x))` takes 2 Pass 1 rounds.
+    let two_round = compile(
+        r"
+model two_round() {
+    x ~ normal(0, 1)
+    potential(x) += log(1 + -sigmoid(x))
+}
+",
+    );
+    let two_plan = compile_plan(&two_round, CompileOptions::default()).expect("compile two_round");
+    assert_eq!(two_plan.fp_stabilizations.len(), 2);
+    let two_steps = two_plan
+        .replay_certificates()
+        .expect("replay multi-round Pass 1");
+    assert_eq!(two_steps.len(), 2);
+    assert!(two_steps.iter().all(|s| s.pass == 1));
+    assert!(
+        stabilize_fp_expressions(&two_plan.post_constrained)
+            .expect("ok")
+            .is_none(),
+        "must reach fixed point"
+    );
+
+    // 3. `optimize == 0` and `compile_black_box` skip Pass 1 completely.
+    let opt0 = compile_plan(
+        &reg,
+        CompileOptions {
+            optimize: 0,
+            certified: true,
+        },
+    )
+    .expect("optimize=0");
+    assert!(opt0.fp_stabilizations.is_empty());
+    assert!(opt0.eliminations.is_empty());
+    assert!(opt0.replay_certificates().expect("replay opt0").is_empty());
+
+    let bb = compile_black_box(&reg).expect("compile_black_box");
+    assert!(bb.fp_stabilizations.is_empty());
+    assert!(bb.eliminations.is_empty());
+    assert!(bb.replay_certificates().expect("replay bb").is_empty());
+}
+
+#[test]
+fn vectorized_log_add_exp_select_binds_and_matches_ref_value_and_gradients() {
+    let model = compile(
+        r"
+model vec_log_add_exp[N]() {
+    a: real[N] ~ normal(0, 5)
+    b: real[N] ~ normal(0, 5)
+    potential(a, b) += sum(log(exp(a) + exp(b)))
+}
+",
+    );
+    let plan = compile_plan(&model, CompileOptions::default()).expect("compile_plan");
+    assert_eq!(plan.fp_stabilizations.len(), 1);
+    let CertWitness::FpStabilize(witness) = &plan.fp_stabilizations[0].certificate.witness else {
+        panic!("expected FpStabilize witness");
+    };
+    assert_eq!(witness.sites.len(), 1);
+    assert_eq!(witness.sites[0].rule, FpRewriteRule::LogAddExpSelect);
+    assert_eq!(
+        plan.replay_certificates()
+            .expect("replay_certificates")
+            .len(),
+        1
+    );
+
+    let mut bound = BoundData::new();
+    bound.dim_sizes.insert("N".to_owned(), 4);
+    let posterior = ReducedPosterior::bind(plan, &bound).expect("ReducedPosterior::bind");
+    let mut evaluator = posterior.evaluator();
+
+    // Mix of a > b, a < b, a == b, and negative values.
+    let a = [1.7_f64, -0.8, 0.5, -2.3];
+    let b = [-0.4_f64, 1.2, 0.5, -0.9];
+    let q: Vec<f64> = a.iter().chain(&b).copied().collect();
+    let mut grad = vec![0.0_f64; q.len()];
+    let got_val = finite(&evaluator.value_grad(&q, &mut grad));
+
+    let ref_data = DataEnv::default().with_dim("N", 4);
+    let eval_ref = |qv: &[f64]| {
+        let params = ParamEnv::default()
+            .with_reals("a", qv[..4].to_vec())
+            .with_reals("b", qv[4..].to_vec());
+        finite(&RefInterpreter::new(&model).eval_log_density(&ref_data, &params))
+    };
+    let ref_val = eval_ref(&q);
+    assert!(
+        (got_val - ref_val).abs() < 1e-12,
+        "value mismatch: got {got_val}, ref {ref_val}, diff {:e}",
+        (got_val - ref_val).abs()
+    );
+
+    // Check analytical gradients against central finite differences of RefInterpreter.
+    let eps = 1e-6_f64;
+    for i in 0..q.len() {
+        let mut qp = q.clone();
+        let mut qm = q.clone();
+        qp[i] += eps;
+        qm[i] -= eps;
+        let fd = (eval_ref(&qp) - eval_ref(&qm)) / (2.0 * eps);
+        assert!(
+            (grad[i] - fd).abs() < 1e-8,
+            "grad[{i}] mismatch: analytical {}, fd {fd}, diff {:e}",
+            grad[i],
+            (grad[i] - fd).abs()
+        );
+    }
+
+    // Extreme magnitudes: naive `log(exp(a) + exp(b))` overflows/underflows, stabilized stays exact.
+    let extreme_a = [1000.0_f64, -1000.0, 1000.0, -1000.0];
+    let extreme_b = [-1000.0_f64, 1000.0, 1000.0, -1000.0];
+    let q_ext: Vec<f64> = extreme_a.iter().chain(&extreme_b).copied().collect();
+    let mut grad_ext = vec![0.0_f64; q_ext.len()];
+    let val_ext = finite(&evaluator.value_grad(&q_ext, &mut grad_ext));
+    let normal_lp =
+        |x: f64| -0.5 * (std::f64::consts::TAU.ln()) - 5.0_f64.ln() - 0.5 * (x / 5.0).powi(2);
+    let expected_ext: f64 = q_ext.iter().copied().map(normal_lp).sum::<f64>()
+        + 1000.0
+        + 1000.0
+        + (1000.0 + LN_2)
+        + (-1000.0 + LN_2);
+    assert!(
+        (val_ext - expected_ext).abs() < 1e-9,
+        "extreme value mismatch: got {val_ext}, want {expected_ext}"
+    );
+    assert!(
+        grad_ext.iter().all(|g| g.is_finite()),
+        "non-finite extreme gradient: {grad_ext:?}"
+    );
+}
+
+#[test]
+fn lower_select_rejects_misaligned_and_scalar_then_tensor_layouts() {
+    // Transposed `else` branch `[J, I]` vs condition `[I, J]` must be rejected at bind.
+    let transposed_else = compile(
+        r"
+model transposed_else[I, J](b: real[J, I]) {
+    a: real[I, J] ~ normal(0, 1)
+    potential(a) += sum(select(a > 0, a, b))
+}
+",
+    );
+    let plan = compile_plan(&transposed_else, CompileOptions::default()).expect("compile");
+    let mut bound = BoundData::new();
+    bound.dim_sizes.insert("I".to_owned(), 2);
+    bound.dim_sizes.insert("J".to_owned(), 2);
+    bound.reals.insert("b".to_owned(), vec![1.0, 2.0, 3.0, 4.0]);
+    assert!(
+        ReducedPosterior::bind(plan, &bound).is_err(),
+        "vectorized select must reject transposed else layout [J, I] vs cond [I, J]"
+    );
+
+    // Scalar `then` with vector condition `[I]` produces a malformed tensor in RefInterpreter
+    // and must be rejected by `lower_select`.
+    let scalar_then = compile(
+        r"
+model scalar_then[I]() {
+    a: real[I] ~ normal(0, 1)
+    potential(a) += sum(select(a > 0, 1.0, a))
+}
+",
+    );
+    let scalar_then_plan = compile_plan(&scalar_then, CompileOptions::default()).expect("compile");
+    let mut scalar_then_bound = BoundData::new();
+    scalar_then_bound.dim_sizes.insert("I".to_owned(), 3);
+    assert!(
+        ReducedPosterior::bind(scalar_then_plan, &scalar_then_bound).is_err(),
+        "vectorized select must reject scalar `then` with non-scalar condition"
+    );
+
+    // Scalar condition with transposed branches `[I, J]` vs `[J, I]` must be rejected.
+    let scalar_cond_transposed = compile(
+        r"
+model scalar_cond_transposed[I, J](b: real[J, I]) {
+    s ~ normal(0, 1)
+    a: real[I, J] ~ normal(0, 1)
+    potential(s, a) += sum(select(s > 0, a, b))
+}
+",
+    );
+    let scalar_cond_plan =
+        compile_plan(&scalar_cond_transposed, CompileOptions::default()).expect("compile");
+    assert!(
+        ReducedPosterior::bind(scalar_cond_plan, &bound).is_err(),
+        "scalar select must reject transposed branch layouts [I, J] vs [J, I]"
     );
 }

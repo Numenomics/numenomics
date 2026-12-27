@@ -1151,18 +1151,71 @@ impl<'a> LowerCtx<'a> {
             MapOp::Ne => BranchCmp::Ne,
             _ => return Err(format!("unsupported dynamic select condition {op:?}")),
         };
-        let lhs = self.lower_expr(cmp_args[0])?.as_scalar()?.clone();
-        let rhs = self.lower_expr(cmp_args[1])?.as_scalar()?.clone();
+        if cmp_args.len() != 2 {
+            return Err("dynamic select comparison expects 2 arguments".into());
+        }
+        let lhs_t = self.lower_expr(cmp_args[0])?;
+        let rhs_t = self.lower_expr(cmp_args[1])?;
         let then_t = self.lower_expr(args[1])?;
         let else_t = self.lower_expr(args[2])?;
-        if then_t.shape != else_t.shape {
-            return Err("select branch shapes do not match".into());
+        if lhs_t.is_scalar() && rhs_t.is_scalar() {
+            if then_t.dims != else_t.dims || then_t.shape != else_t.shape {
+                return Err("select branch dims/shapes do not match".into());
+            }
+            let lhs = lhs_t.as_scalar()?.clone();
+            let rhs = rhs_t.as_scalar()?.clone();
+            let (captured, remapped) = capture_expr_slots(&[&then_t.data, &else_t.data]);
+            let out =
+                self.builder
+                    .cond_branch(cmp, lhs, rhs, &captured, &remapped[0], &remapped[1])?;
+            return Ok(SymTensor::from_vec(then_t.dims, then_t.shape, out));
         }
-        let (captured, remapped) = capture_expr_slots(&[&then_t.data, &else_t.data]);
-        let out = self
-            .builder
-            .cond_branch(cmp, lhs, rhs, &captured, &remapped[0], &remapped[1])?;
-        Ok(SymTensor::from_vec(then_t.dims, then_t.shape, out))
+
+        // Vectorized elementwise `Select`: mirror `RefInterpreter` (`Tensor::zip_map` for
+        // `lhs cmp rhs`, then flat elementwise select preserving `then_t.dims`). Refuse any
+        // layout that `RefInterpreter` would fault on, panic on, or evaluate with misaligned axes.
+        let (cond_dims, cond_shape) = zip_map_shape(&lhs_t, &rhs_t)?;
+        if then_t.dims != cond_dims || then_t.shape != cond_shape {
+            return Err(format!(
+                "vectorized select `then` layout {:?}/{:?} must match condition {:?}/{:?}",
+                then_t.dims, then_t.shape, cond_dims, cond_shape
+            ));
+        }
+        if !else_t.is_scalar() && (else_t.dims != cond_dims || else_t.shape != cond_shape) {
+            return Err(format!(
+                "vectorized select `else` layout {:?}/{:?} must be scalar or match condition {:?}/{:?}",
+                else_t.dims, else_t.shape, cond_dims, cond_shape
+            ));
+        }
+        let total: usize = cond_shape
+            .iter()
+            .product::<usize>()
+            .max(usize::from(cond_shape.is_empty()));
+        let mut out_data = Vec::with_capacity(total);
+        for flat in 0..total {
+            let lhs_e = index_broadcast(&lhs_t, &cond_dims, &cond_shape, flat)?;
+            let rhs_e = index_broadcast(&rhs_t, &cond_dims, &cond_shape, flat)?;
+            let then_e = then_t.data[flat].clone();
+            let else_e = if else_t.is_scalar() {
+                else_t.data[0].clone()
+            } else {
+                else_t.data[flat].clone()
+            };
+            let (captured, remapped) = capture_expr_slots(&[&[then_e], &[else_e]]);
+            let mut out = self.builder.cond_branch(
+                cmp,
+                lhs_e,
+                rhs_e,
+                &captured,
+                &remapped[0],
+                &remapped[1],
+            )?;
+            out_data.push(
+                out.pop()
+                    .ok_or_else(|| "cond_branch returned empty output".to_owned())?,
+            );
+        }
+        Ok(SymTensor::from_vec(cond_dims, cond_shape, out_data))
     }
 
     fn lower_log_mix(&mut self, args: &[ExprId]) -> Result<SymTensor, String> {
@@ -3326,6 +3379,60 @@ fn squared_dist(data: &[Expr], feat_dim: usize, i: usize, j: usize) -> Expr {
             .map(|f| (data[i * feat_dim + f].clone() - data[j * feat_dim + f].clone()).square())
             .collect(),
     )
+}
+
+/// Strict binary broadcast layout matching `numenomics-ref`'s `Tensor::zip_map`
+/// (exact dim-list match, scalar broadcast, or strict distinct-dim subset broadcast).
+fn zip_map_shape(lhs: &SymTensor, rhs: &SymTensor) -> Result<(Vec<DimId>, Vec<usize>), String> {
+    if lhs.dims == rhs.dims {
+        if lhs.shape != rhs.shape {
+            return Err(format!(
+                "vectorized select comparison shape mismatch {:?} vs {:?}",
+                lhs.shape, rhs.shape
+            ));
+        }
+        return Ok((lhs.dims.clone(), lhs.shape.clone()));
+    }
+    if lhs.is_scalar() {
+        return Ok((rhs.dims.clone(), rhs.shape.clone()));
+    }
+    if rhs.is_scalar() {
+        return Ok((lhs.dims.clone(), lhs.shape.clone()));
+    }
+    let has_distinct = |dims: &[DimId]| {
+        let mut seen = BTreeSet::new();
+        dims.iter().all(|&d| seen.insert(d))
+    };
+    if !has_distinct(&lhs.dims) || !has_distinct(&rhs.dims) {
+        return Err(format!(
+            "repeated dims in vectorized select comparison broadcast {:?} vs {:?}",
+            lhs.dims, rhs.dims
+        ));
+    }
+    let check_subset = |sub: &SymTensor, sup: &SymTensor| -> Result<bool, String> {
+        for (&sd, &ss) in sub.dims.iter().zip(&sub.shape) {
+            let Some(pos) = sup.dims.iter().position(|&d| d == sd) else {
+                return Ok(false);
+            };
+            if sup.shape[pos] != ss {
+                return Err(format!(
+                    "mismatched size for dim {sd:?} in vectorized select comparison ({ss} vs {})",
+                    sup.shape[pos]
+                ));
+            }
+        }
+        Ok(true)
+    };
+    if check_subset(rhs, lhs)? {
+        Ok((lhs.dims.clone(), lhs.shape.clone()))
+    } else if check_subset(lhs, rhs)? {
+        Ok((rhs.dims.clone(), rhs.shape.clone()))
+    } else {
+        Err(format!(
+            "incompatible dims {:?} and {:?} in vectorized select comparison",
+            lhs.dims, rhs.dims
+        ))
+    }
 }
 
 fn broadcast_shape(tensors: &[SymTensor]) -> (Vec<DimId>, Vec<usize>) {

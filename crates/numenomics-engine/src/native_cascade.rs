@@ -27,7 +27,7 @@ use numenomics_model::{
 };
 use numenomics_passes::{
     BoundData, CompileOptions, CompiledPlan, ReducedPosterior, ReducedScratch, compile_black_box,
-    compile_plan, verify_certificate,
+    compile_plan,
 };
 use numenomics_stan_import::import_stan;
 use numenomics_syntax::{ModuleRegistry, compile_source};
@@ -1910,39 +1910,9 @@ impl NativeCascadeSession {
 }
 
 fn verify_all_plan_certificates(plan: &CompiledPlan) -> Result<usize, String> {
-    let mut count = 0usize;
-    let mut cur = &plan.pre_density;
-    for hmm in &plan.hmm_marginals {
-        verify_certificate(cur, &hmm.rewrite.post, &hmm.certificate)
-            .map_err(|e| format!("HMM certificate replay failed: {e}"))?;
-        cur = &hmm.rewrite.post;
-        count += 1;
-    }
-    for elim in &plan.eliminations {
-        verify_certificate(cur, &elim.rewrite.post, &elim.certificate)
-            .map_err(|e| format!("LogQuad 1D certificate replay failed: {e}"))?;
-        cur = &elim.rewrite.post;
-        count += 1;
-    }
-    for mv in &plan.mv_eliminations {
-        verify_certificate(cur, &mv.rewrite.post, &mv.certificate)
-            .map_err(|e| format!("LogQuad MV certificate replay failed: {e}"))?;
-        cur = &mv.rewrite.post;
-        count += 1;
-    }
-    for nc in &plan.non_centerings {
-        verify_certificate(cur, &nc.rewrite.post, &nc.certificate)
-            .map_err(|e| format!("NonCenter certificate replay failed: {e}"))?;
-        cur = &nc.rewrite.post;
-        count += 1;
-    }
-    if cur.content_hash() != plan.post_constrained.content_hash() {
-        return Err(
-            "certificate chain terminal density hash does not match plan.post_constrained"
-                .to_owned(),
-        );
-    }
-    Ok(count)
+    plan.replay_certificates()
+        .map(|steps| steps.len())
+        .map_err(|e| format!("certificate replay failed: {e}"))
 }
 
 fn resolve_shape(

@@ -7,7 +7,10 @@ use std::f64::consts::PI;
 use std::time::Instant;
 
 use extendr_api::prelude::*;
-use numenomics_cert::verify_certificate;
+use numenomics_cert::{
+    RULE_FP_STABILIZE, RULE_HMM_MARGINAL, RULE_LOGQUAD_BLOCK_DIAG, RULE_LOGQUAD_BLOCK_DIAG_MV,
+    RULE_NON_CENTER,
+};
 use numenomics_lower::{
     LooResult, NumFit, PosteriorSbcConfig, PredictData, PredictKind, SampleConfig, SbcConfig,
     SbcMode, compute_loo, loo_compare, power_scale_sensitivity, predict_with_kind,
@@ -388,25 +391,22 @@ fn ppl_differential_audit(
 }
 
 fn ppl_verify_plan_certs(plan: &CompiledPlan) -> std::result::Result<Vec<Value>, String> {
-    let mut current = plan.pre_density.clone();
-    let mut certs = Vec::with_capacity(plan.eliminations.len());
-    for elim in &plan.eliminations {
-        let post = &elim.rewrite.post;
-        verify_certificate(&current, post, &elim.certificate).map_err(|e| {
-            format!(
-                "certificate verification failed for `{}`: {e}",
-                elim.eliminated_name
-            )
-        })?;
-        certs.push(json!({
-            "rule_id": elim.certificate.rule_id,
-            "digest": elim.certificate.digest.to_hex(),
-            "eliminated": elim.eliminated_name,
-            "verified": true,
-        }));
-        current = post.clone();
-    }
-    Ok(certs)
+    let steps = plan
+        .replay_certificates()
+        .map_err(|e| format!("certificate verification failed: {e}"))?;
+    Ok(steps
+        .into_iter()
+        .map(|step| {
+            json!({
+                "pass": step.pass,
+                "rule_id": step.certificate.rule_id,
+                "theorem": step.certificate.theorem,
+                "digest": step.certificate.digest.to_hex(),
+                "eliminated": step.target,
+                "verified": true,
+            })
+        })
+        .collect())
 }
 
 /// Parse, lower, and Pass-0 check a `.num` source string, returning JSON.
@@ -492,7 +492,11 @@ pub fn numenomics_ppl_explain(
     let orig_dim = ppl_count_state_coords(&plan.pre_density.state_vars, &plan.model, &dim_sizes);
     let reduced_dim =
         ppl_count_state_coords(&plan.post_constrained.state_vars, &plan.model, &dim_sizes);
+    let mut fp_iter = plan.fp_stabilizations.iter();
+    let mut hmm_iter = plan.hmm_marginals.iter();
     let mut elim_iter = plan.eliminations.iter();
+    let mut mv_iter = plan.mv_eliminations.iter();
+    let mut nc_iter = plan.non_centerings.iter();
     let decisions: Vec<Value> = plan
         .decisions
         .iter()
@@ -502,14 +506,32 @@ pub fn numenomics_ppl_explain(
                 DecisionStatus::Refused => "refused",
                 DecisionStatus::Skipped => "skipped",
             };
-            let cert_digest = if d.pass == 4 && d.status == DecisionStatus::Fired {
-                elim_iter.next().map(|e| e.certificate.digest.to_hex())
+            let rule_str = d.rule.to_string();
+            let cert_digest = if d.status == DecisionStatus::Fired {
+                match (d.pass, rule_str.as_str()) {
+                    (1, RULE_FP_STABILIZE) => {
+                        fp_iter.next().map(|item| item.certificate.digest.to_hex())
+                    }
+                    (3, RULE_HMM_MARGINAL) => {
+                        hmm_iter.next().map(|item| item.certificate.digest.to_hex())
+                    }
+                    (4, RULE_LOGQUAD_BLOCK_DIAG) => elim_iter
+                        .next()
+                        .map(|item| item.certificate.digest.to_hex()),
+                    (4, RULE_LOGQUAD_BLOCK_DIAG_MV) => {
+                        mv_iter.next().map(|item| item.certificate.digest.to_hex())
+                    }
+                    (5, RULE_NON_CENTER) => {
+                        nc_iter.next().map(|item| item.certificate.digest.to_hex())
+                    }
+                    _ => None,
+                }
             } else {
                 None
             };
             json!({
                 "pass": d.pass,
-                "rule": d.rule.to_string(),
+                "rule": rule_str,
                 "status": status,
                 "reason": d.reason,
                 "predicted_cost": d.predicted_cost,
