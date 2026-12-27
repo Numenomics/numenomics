@@ -7,7 +7,8 @@
 check_num(x, model = NULL)
 }
 \arguments{
-\item{x}{A \code{numenomics_model} or a \code{.num} character string.}
+\item{x}{A \code{numenomics_model}, a result from \code{\link[=import_stan]{import_stan()}} / \code{\link[=brms_to_num]{brms_to_num()}},
+or a \code{.num} character string.}
 
 \item{model}{Optional entry model name.}
 }
