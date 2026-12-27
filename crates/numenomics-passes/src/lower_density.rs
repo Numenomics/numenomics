@@ -2247,9 +2247,14 @@ impl<'a> LowerCtx<'a> {
                 let diff = (upper.clone() - lower_ij.clone()).abs();
                 let upper_abs = upper.abs();
                 let lower_abs = lower_ij.abs();
-                let max_abs = Expr::c(0.5)
-                    * (upper_abs.clone() + lower_abs.clone() + (upper_abs - lower_abs).abs());
-                let tol = Expr::c(MATRIX_STRUCTURE_TOL) * (Expr::c(1.0) + max_abs);
+                let max_abs = self.cond_or(
+                    BranchCmp::Gt,
+                    upper_abs.clone(),
+                    lower_abs.clone(),
+                    upper_abs,
+                    lower_abs,
+                )?;
+                let tol = Expr::c(MATRIX_STRUCTURE_TOL) + Expr::c(MATRIX_STRUCTURE_TOL) * max_abs;
                 lp = self.cond_or(BranchCmp::Le, diff, tol, lp, Expr::c(f64::NEG_INFINITY))?;
             }
         }
@@ -2290,8 +2295,9 @@ impl<'a> LowerCtx<'a> {
                 )?;
                 let da = diag.clone().abs();
                 let db = diag_col.abs();
-                let diag_scale = Expr::c(0.5) * (da.clone() + db.clone() + (da - db).abs());
-                let tol = Expr::c(MATRIX_STRUCTURE_TOL) * (Expr::c(1.0) + diag_scale);
+                let diag_scale = self.cond_or(BranchCmp::Gt, da.clone(), db.clone(), da, db)?;
+                let tol =
+                    Expr::c(MATRIX_STRUCTURE_TOL) + Expr::c(MATRIX_STRUCTURE_TOL) * diag_scale;
                 lp = self.cond_or(
                     BranchCmp::Le,
                     upper.abs(),

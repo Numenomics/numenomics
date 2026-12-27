@@ -1052,7 +1052,61 @@ model dyn_mv_t_mix[D, K](log_w: real[K], nu: positive, mu: real[K, D], base: rea
         );
     }
 
-    // 3. Valid dynamic symmetric covariance preserves exact analytic gradients against FD.
+    // 3. Extreme finite dynamic upper-triangle (`[[1.0, 1e308], [0.0, 1.0]]`) MUST NOT overflow
+    //    the tolerance to `+inf` in either `guard_symmetric_covariance` or `guard_lower_triangular_chol`.
+    for (name, src) in [
+        (
+            "dyn_overflow_mv_norm",
+            r"
+model dyn_overflow_mv_norm[D](mu: real[D], base: real[D, D], e01: real[D, D]) {
+    x: real[D] ~ flat()
+    u ~ flat()
+    M = base + u * e01
+    potential(x, u) += mv_normal_lpdf(x, mu, M)
+}
+",
+        ),
+        (
+            "dyn_overflow_mv_chol",
+            r"
+model dyn_overflow_mv_chol[D](mu: real[D], base: real[D, D], e01: real[D, D]) {
+    x: real[D] ~ flat()
+    u ~ flat()
+    M = base + u * e01
+    potential(x, u) += mv_normal_chol_lpdf(x, mu, M)
+}
+",
+        ),
+    ] {
+        let model = compile_source(src, &reg, Some(name)).expect("compile");
+        let plan = compile_plan(&model, CompileOptions::default()).expect("plan");
+        let bound = BoundData::new()
+            .with_dim("D", 2)
+            .with_reals("mu", vec![0.0, 0.0])
+            .with_reals("base", eye.clone())
+            .with_reals("e01", e01.clone());
+        let data = DataEnv::new()
+            .with_dim("D", 2)
+            .with_reals("mu", vec![0.0, 0.0])
+            .with_reals("base", eye.clone())
+            .with_reals("e01", e01.clone());
+        let post = ReducedPosterior::bind(plan, &bound).expect("bind");
+        let mut ev = post.evaluator();
+        let q_huge = [0.0, 0.0, 1e308];
+        let mut g = [0.0; 3];
+        let compiled_out = ev.value_grad(&q_huge, &mut g);
+        let ref_out = ref_unconstrained_lp(&model, &post, &data, &q_huge);
+        assert!(
+            matches!(compiled_out, Outcome::OutsideSupport),
+            "{name} compiled 1e308 upper triangle must be OutsideSupport, got {compiled_out:?}"
+        );
+        assert!(
+            matches!(ref_out, Outcome::OutsideSupport),
+            "{name} ref 1e308 upper triangle must be OutsideSupport, got {ref_out:?}"
+        );
+    }
+
+    // 4. Valid dynamic symmetric covariance preserves exact analytic gradients against FD.
     let dyn_sym_src = r"
 model dyn_sym_cov[D](mu: real[D], base: real[D, D], offdiag: real[D, D]) {
     x: real[D] ~ flat()
