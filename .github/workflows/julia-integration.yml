@@ -48,10 +48,10 @@ jobs:
         run: cargo test --locked -p numenomics-ffi --test ppl_ffi_tests
       - name: Build libnumenomics_ffi (release)
         run: cargo build --locked --release -p numenomics-ffi
-      - uses: julia-actions/setup-julia@4c0cb0fce8556fdb04a90347310e5db8b1f98fb9 # v2
+      - uses: julia-actions/setup-julia@da908477b5db94c10ffce8cfea9f2b3b9d5db687 # v3.0.3
         with:
           version: "1.11"
-      - uses: julia-actions/cache@d10a6fd8f31b12404a54613ebad242900567f2b9 # v2
+      - uses: julia-actions/cache@9353db09a0f2bbbdec6f41791918c75d37391b36 # v3.5.0
       - name: Run Julia Pkg.test() (LogDensityProblems, PPL, Turing.jl, MCMCChains)
         env:
           NUMENOMICS_FFI_LIB: ${{ github.workspace }}/target/release/libnumenomics_ffi.so
