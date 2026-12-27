@@ -1604,6 +1604,14 @@ fn tool_num_predict(args: &Value) -> (Value, bool) {
     }
 }
 
+fn loo_next_guidance(loo: &numenomics_lower::LooResult) -> &'static str {
+    if loo.n_k_bad + loo.n_k_very_bad > 0 {
+        "High Pareto-k observations detected (> 0.7); run num_priorsense to inspect prior-data conflict or consider a heavier-tailed likelihood."
+    } else {
+        "All Pareto-k values are <= 0.7; compare candidate models with num_loo_compare or check sensitivity with num_priorsense via num_tool_call."
+    }
+}
+
 fn tool_num_loo(args: &Value) -> (Value, bool) {
     let fit = match load_fit_from_args(args) {
         Ok(f) => f,
@@ -1622,11 +1630,7 @@ fn tool_num_loo(args: &Value) -> (Value, bool) {
     };
     match compute_loo(&fit, &bound) {
         Ok(loo) => {
-            let next = if loo.n_k_bad > 0 {
-                "High Pareto-k observations detected (> 0.7); run num_priorsense to inspect prior-data conflict or consider a heavier-tailed likelihood."
-            } else {
-                "All Pareto-k values are <= 0.7; compare candidate models with num_loo_compare or check sensitivity with num_priorsense via num_tool_call."
-            };
+            let next = loo_next_guidance(&loo);
             (
                 json!({
                     "ok": true,
@@ -2229,6 +2233,34 @@ model tiny[Obs](y: real[Obs]) {
         for slot in [&first, &other] {
             wait_for_job(slot, MAX_WAIT_TIMEOUT_MS);
         }
+    }
+
+    #[test]
+    fn loo_next_guidance_warns_when_only_very_bad_pareto_k_present() {
+        let mut loo = numenomics_lower::LooResult {
+            model_name: "outlier".to_owned(),
+            n_draws: 100,
+            n_obs: 10,
+            elpd_loo: -20.0,
+            se_elpd_loo: 2.0,
+            p_loo: 1.5,
+            elpd_waic: -20.0,
+            p_waic: 1.5,
+            max_pareto_k: 1.35,
+            n_k_good: 9,
+            n_k_ok: 0,
+            n_k_bad: 0,
+            n_k_very_bad: 1,
+            pointwise_elpd: vec![-2.0; 10],
+            pointwise_pareto_k: vec![0.1; 10],
+        };
+        assert!(
+            loo_next_guidance(&loo).contains("High Pareto-k"),
+            "must warn when n_k_very_bad > 0 even if n_k_bad == 0"
+        );
+        loo.n_k_very_bad = 0;
+        loo.n_k_good = 10;
+        assert!(loo_next_guidance(&loo).contains("<= 0.7"));
     }
 
     #[test]

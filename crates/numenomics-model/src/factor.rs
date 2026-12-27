@@ -415,6 +415,53 @@ impl DistFamily {
     }
 }
 
+/// Semantic origin of a [`FactorKind::Potential`] factor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum PotentialRole {
+    /// Raw `potential(...) += ...` statement or pass-generated marginalized potential.
+    #[default]
+    Raw,
+    /// Improper flat prior (`x ~ flat()`), contributing `0.0`.
+    FlatPrior {
+        /// Parameter declared with `flat()`.
+        target: VarId,
+    },
+    /// Custom `dist` prior (`x ~ my_dist(args...)`) lowered to a potential.
+    Prior {
+        /// Parameter sampled from the custom distribution.
+        target: VarId,
+    },
+    /// Custom `dist` observation (`observe y ~ my_dist(args...)`) lowered to a potential.
+    Observed {
+        /// Optional missingness indicator expression from `| mi(is_missing)` or `real?`.
+        #[serde(default)]
+        is_missing: Option<ExprId>,
+    },
+}
+
+impl PotentialRole {
+    pub(crate) fn encode_canonical(self, enc: &mut CanonicalEncoder) {
+        match self {
+            Self::Raw => enc.write_tag(0),
+            Self::FlatPrior { target } => {
+                enc.write_tag(1);
+                enc.write_u32(target.0);
+            }
+            Self::Prior { target } => {
+                enc.write_tag(2);
+                enc.write_u32(target.0);
+            }
+            Self::Observed { is_missing } => {
+                enc.write_tag(3);
+                enc.write_bool(is_missing.is_some());
+                if let Some(id) = is_missing {
+                    enc.write_u32(id.0);
+                }
+            }
+        }
+    }
+}
+
 /// The 4 canonical factor kinds of `ModelGraph` v2 (RFC §4.2).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum FactorKind {
@@ -456,6 +503,10 @@ pub enum FactorKind {
         expr: ExprId,
         /// Explicit variable scope read by `expr`.
         scope: Vec<VarId>,
+        /// Semantic origin distinguishing custom `dist` priors/observations, `flat()`
+        /// priors, and raw `potential(...)` statements.
+        #[serde(default)]
+        role: PotentialRole,
     },
 }
 
@@ -494,10 +545,11 @@ impl FactorKind {
                 enc.write_slice(finite_vars, |e, v| e.write_u32(v.0));
                 enc.write_u32(logits.0);
             }
-            Self::Potential { expr, scope } => {
+            Self::Potential { expr, scope, role } => {
                 enc.write_tag(3);
                 enc.write_u32(expr.0);
                 enc.write_slice(scope, |e, v| e.write_u32(v.0));
+                role.encode_canonical(enc);
             }
         }
     }
@@ -566,17 +618,162 @@ pub enum DistModifier {
     ///
     /// Multiplies the factor's log-density contribution by nonnegative scalar `w`.
     Weight(ExprId),
+    /// Composition of multiple distinct modifiers (e.g. `| cens(...) | weight(...)`).
+    Chain(Vec<DistModifier>),
 }
 
 impl DistModifier {
+    /// Builds an optional canonical modifier from a list of modifiers, flattening nested chains.
+    #[must_use]
+    pub fn from_vec(modifiers: Vec<Self>) -> Option<Self> {
+        fn push_flat(out: &mut Vec<DistModifier>, m: DistModifier) {
+            match m {
+                DistModifier::Chain(items) => {
+                    for item in items {
+                        push_flat(out, item);
+                    }
+                }
+                other => out.push(other),
+            }
+        }
+        let mut flat = Vec::with_capacity(modifiers.len());
+        for m in modifiers {
+            push_flat(&mut flat, m);
+        }
+        // Canonicalize distinct modifier order (`Mi`, `Trunc`, `Cens`, `Weight`) so
+        // equivalent chains like `| cens | weight` and `| weight | cens` hash identically.
+        flat.sort_by_key(|m| match m {
+            Self::Mi { .. } => 0u8,
+            Self::Trunc(_) => 1,
+            Self::Cens(_) => 2,
+            Self::Weight(_) => 3,
+            Self::Chain(_) => 4,
+        });
+        match flat.len() {
+            0 => None,
+            1 => flat.pop(),
+            _ => Some(Self::Chain(flat)),
+        }
+    }
+
+    /// Visits every leaf modifier (recursing into [`Self::Chain`]) in order.
+    pub fn visit<'a>(&'a self, f: &mut impl FnMut(&'a Self)) {
+        match self {
+            Self::Chain(items) => {
+                for item in items {
+                    item.visit(f);
+                }
+            }
+            other => f(other),
+        }
+    }
+
+    /// Returns the truncation bounds if this modifier (or chain) includes `Trunc`.
+    #[must_use]
+    pub fn trunc_bounds(&self) -> Option<&Bounds> {
+        let mut found = None;
+        self.visit(&mut |m| {
+            if let Self::Trunc(b) = m {
+                found = Some(b);
+            }
+        });
+        found
+    }
+
+    /// Returns the censoring bounds if this modifier (or chain) includes `Cens`.
+    #[must_use]
+    pub fn cens_bounds(&self) -> Option<&Bounds> {
+        let mut found = None;
+        self.visit(&mut |m| {
+            if let Self::Cens(b) = m {
+                found = Some(b);
+            }
+        });
+        found
+    }
+
+    /// Returns the missingness indicator expression if this modifier (or chain) includes `Mi`.
+    #[must_use]
+    pub fn missing_indicator(&self) -> Option<ExprId> {
+        let mut found = None;
+        self.visit(&mut |m| {
+            if let Self::Mi { is_missing } = m {
+                found = Some(*is_missing);
+            }
+        });
+        found
+    }
+
+    /// Returns the weight expression if this modifier (or chain) includes `Weight`.
+    #[must_use]
+    pub fn weight_expr(&self) -> Option<ExprId> {
+        let mut found = None;
+        self.visit(&mut |m| {
+            if let Self::Weight(w) = m {
+                found = Some(*w);
+            }
+        });
+        found
+    }
+
+    /// Rewrites every referenced [`ExprId`] in place.
+    pub fn map_exprs_mut(&mut self, f: &mut dyn FnMut(ExprId) -> ExprId) {
+        match self {
+            Self::Trunc(Bounds { lo, hi }) | Self::Cens(Bounds { lo, hi }) => {
+                for bound in [lo, hi].into_iter().flatten() {
+                    *bound = f(*bound);
+                }
+            }
+            Self::Mi { is_missing: e } | Self::Weight(e) => *e = f(*e),
+            Self::Chain(items) => {
+                for item in items {
+                    item.map_exprs_mut(f);
+                }
+            }
+        }
+    }
+
+    /// Fallibly maps every referenced [`ExprId`] into a new [`DistModifier`].
+    ///
+    /// # Errors
+    /// Propagates the first error returned by `f`.
+    pub fn try_map_exprs<E>(
+        &self,
+        f: &mut dyn FnMut(ExprId) -> Result<ExprId, E>,
+    ) -> Result<Self, E> {
+        match self {
+            Self::Trunc(b) => Ok(Self::Trunc(Bounds {
+                lo: b.lo.map(&mut *f).transpose()?,
+                hi: b.hi.map(f).transpose()?,
+            })),
+            Self::Cens(b) => Ok(Self::Cens(Bounds {
+                lo: b.lo.map(&mut *f).transpose()?,
+                hi: b.hi.map(f).transpose()?,
+            })),
+            Self::Mi { is_missing } => Ok(Self::Mi {
+                is_missing: f(*is_missing)?,
+            }),
+            Self::Weight(w) => Ok(Self::Weight(f(*w)?)),
+            Self::Chain(items) => Ok(Self::Chain(
+                items
+                    .iter()
+                    .map(|item| item.try_map_exprs(f))
+                    .collect::<Result<Vec<_>, _>>()?,
+            )),
+        }
+    }
+
     /// Collects all expression IDs referenced by this modifier.
     #[must_use]
     pub fn exprs(&self) -> Vec<ExprId> {
-        match self {
-            Self::Trunc(b) | Self::Cens(b) => b.exprs(),
-            Self::Mi { is_missing } => vec![*is_missing],
-            Self::Weight(w) => vec![*w],
-        }
+        let mut out = Vec::new();
+        self.visit(&mut |m| match m {
+            Self::Trunc(b) | Self::Cens(b) => out.extend(b.exprs()),
+            Self::Mi { is_missing } => out.push(*is_missing),
+            Self::Weight(w) => out.push(*w),
+            Self::Chain(_) => unreachable!(),
+        });
+        out
     }
 
     pub(crate) fn encode_canonical(&self, enc: &mut CanonicalEncoder) {
@@ -596,6 +793,10 @@ impl DistModifier {
             Self::Weight(w) => {
                 enc.write_tag(3);
                 enc.write_u32(w.0);
+            }
+            Self::Chain(items) => {
+                enc.write_tag(4);
+                enc.write_slice(items, |e, m| m.encode_canonical(e));
             }
         }
     }

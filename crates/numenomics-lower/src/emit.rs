@@ -14,11 +14,11 @@
 
 use crate::cascade::{SampleConfig, SampleOutput, summarize_draws};
 use crate::effects::{
-    EffectEnv, any_reachable, draw_to_param_env, outcome_to_string, resolve_dim_sizes, rng_family,
+    EffectEnv, any_reachable, draw_to_param_env, outcome_to_string, rng_family,
     try_eval_deterministics,
 };
 use numenomics_core::rng::{PhaseDomain, Substream};
-use numenomics_model::{Draw, EmitDecl, ExprKind, Model, VarKind};
+use numenomics_model::{Draw, EmitDecl, ExprKind, Model};
 use numenomics_passes::BoundData;
 use numenomics_ref::{DataEnv, ParamEnv, RefInterpreter};
 use std::collections::{BTreeMap, BTreeSet};
@@ -29,9 +29,9 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Call it between [`crate::sample_posterior`] and [`crate::NumFit::from_sample_result`].
 ///
 /// # Errors
-/// Returns an error string if an `emit` shares its name with a variable, another `emit` or a
-/// sampler auxiliary (`<param>_z`), since draws are stored by name, or if a summary cannot be
-/// computed from `output`.
+/// Returns an error string if an `emit` shares its name with a variable, another `emit`, or a
+/// Pass 5 sampler auxiliary, since draws are stored by name, or if a summary cannot be computed
+/// from `output`.
 pub fn attach_emits(
     model: &Model,
     data: &BoundData,
@@ -41,7 +41,7 @@ pub fn attach_emits(
     let Some(first) = output.reconstructed_draws.first() else {
         return Ok(Vec::new());
     };
-    check_names(model, first)?;
+    check_names(model, &output.auxiliary_names)?;
     let data = DataEnv {
         dim_sizes: data.dim_sizes.clone(),
         reals: data.reals.clone(),
@@ -104,16 +104,13 @@ pub fn attach_emits(
     Ok(warnings)
 }
 
-fn check_names(model: &Model, draw: &Draw) -> Result<(), String> {
+fn check_names(model: &Model, auxiliary_names: &BTreeSet<String>) -> Result<(), String> {
     let mut seen = BTreeSet::new();
     for EmitDecl { name, .. } in &model.emits {
-        let is_auxiliary = draw.values.contains_key(name)
-            && name.strip_suffix("_z").is_some_and(|centered| {
-                model
-                    .var_by_name(centered)
-                    .is_some_and(|v| v.kind == VarKind::Param)
-            });
-        if is_auxiliary || model.var_by_name(name).is_some() || !seen.insert(name) {
+        if auxiliary_names.contains(name.as_str())
+            || model.var_by_name(name).is_some()
+            || !seen.insert(name)
+        {
             return Err(format!(
                 "emit `{name}` shares its name with another quantity of the fit; rename it"
             ));
@@ -163,8 +160,7 @@ fn eval_random_emits(
     params: &ParamEnv,
     seed: u64,
 ) -> Result<BTreeMap<String, Vec<f64>>, String> {
-    let dim_sizes = resolve_dim_sizes(model, data).map_err(outcome_to_string)?;
-    let mut env = EffectEnv::build(model, data, params, dim_sizes).map_err(outcome_to_string)?;
+    let mut env = EffectEnv::build(model, data, params).map_err(outcome_to_string)?;
     env.rng_seed = Some(seed);
     try_eval_deterministics(model, &mut env);
     model

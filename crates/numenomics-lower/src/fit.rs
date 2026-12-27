@@ -16,7 +16,7 @@ use numenomics_model::{
 };
 use numenomics_ref::ParamEnv;
 use numenomics_ref::math::sigmoid;
-use numenomics_ref::tensor::{Tensor, compute_strides, unflatten};
+use numenomics_ref::tensor::{Scalar, Tensor, compute_strides, unflatten};
 use numenomics_syntax::{ModuleRegistry, compile_source};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -905,13 +905,7 @@ pub fn predict_with_kind(
         );
         let draw_params = param_columns.unpack(draw_row);
 
-        let mut env = EffectEnv {
-            model: &model,
-            dim_sizes: dim_sizes.clone(),
-            vars: base_vars.clone(),
-            plate_indices: BTreeMap::new(),
-            rng_seed: None,
-        };
+        let mut env = EffectEnv::new(&model, dim_sizes.clone(), base_vars.clone());
 
         // Pre-populate posterior values for seen coordinates, reserving buffers for
         // any latent tensors that expanded to accommodate unseen Set-dim levels.
@@ -930,7 +924,7 @@ pub fn predict_with_kind(
                     .map(|&s| i64::try_from(s).unwrap_or(0))
                     .collect();
                 if states.len() == new_len {
-                    env.vars.insert(
+                    env.vars_mut().insert(
                         var.id,
                         Tensor::from_i64(var.ty.dims.clone(), new_shape, &states),
                     );
@@ -943,7 +937,7 @@ pub fn predict_with_kind(
                 continue;
             };
             if new_shape == old_shape && saved.len() == new_len {
-                env.vars.insert(
+                env.vars_mut().insert(
                     var.id,
                     Tensor::from_f64(var.ty.dims.clone(), new_shape, saved),
                 );
@@ -1006,9 +1000,9 @@ pub fn predict_with_kind(
 
             for flat in 0..total {
                 let coords = unflatten(flat, &plate_strides, &plate_shape);
-                env.plate_indices.clear();
+                env.plate_indices_mut().clear();
                 for (&dim, &coord) in factor.plates.iter().zip(&coords) {
-                    env.plate_indices.insert(dim, coord);
+                    env.plate_indices_mut().insert(dim, coord);
                 }
                 let target = Target::resolve(&model, *value, &mut env)?;
                 let indices = target.indices();
@@ -1071,7 +1065,7 @@ pub fn predict_with_kind(
                     mask[index] = true;
                 }
             }
-            env.plate_indices.clear();
+            env.plate_indices_mut().clear();
             if let Some(mut buf) = latent_bufs.remove(&vid) {
                 if let Support::Ordered(dim) = var.ty.support {
                     let sortable = is_exchangeable(&model, factor, dim);
@@ -1079,7 +1073,7 @@ pub fn predict_with_kind(
                         .map_err(|e| format!("cannot draw new levels of `{}`: {e}", var.name))?;
                 }
                 let shape = var_shape(&var.ty.dims, &dim_sizes);
-                env.vars
+                env.vars_mut()
                     .insert(vid, Tensor::from_f64(var.ty.dims.clone(), shape, &buf));
                 seen_masks.remove(&vid);
                 try_eval_deterministics(&model, &mut env);
@@ -1098,9 +1092,9 @@ pub fn predict_with_kind(
             let plate_strides = compute_strides(&plate_shape);
             for flat in 0..total {
                 let coords = unflatten(flat, &plate_strides, &plate_shape);
-                env.plate_indices.clear();
+                env.plate_indices_mut().clear();
                 for (&dim, &coord) in factor.plates.iter().zip(&coords) {
-                    env.plate_indices.insert(dim, coord);
+                    env.plate_indices_mut().insert(dim, coord);
                 }
                 let mut arg_tensors = Vec::with_capacity(args.len());
                 for &aid in args {
@@ -1110,7 +1104,7 @@ pub fn predict_with_kind(
                     eval_observed_dist(*family, &arg_tensors, kind, &mut rng, factor.span)?;
                 y_draw.extend_from_slice(&evaluated);
             }
-            env.plate_indices.clear();
+            env.plate_indices_mut().clear();
         }
         draws_out.push(y_draw);
     }
@@ -1243,7 +1237,12 @@ fn resolve_predict_dims(
         let dim_id = var.ty.dims[0];
         let len = match var.ty.dtype {
             Dtype::Index(_) | Dtype::Int => newdata.ints.get(&var.name).map(Vec::len),
-            Dtype::Real | Dtype::Bool => newdata.reals.get(&var.name).map(Vec::len),
+            Dtype::Bool => newdata
+                .ints
+                .get(&var.name)
+                .map(Vec::len)
+                .or_else(|| newdata.reals.get(&var.name).map(Vec::len)),
+            Dtype::Real => newdata.reals.get(&var.name).map(Vec::len),
         };
         if let Some(n) = len {
             inferred_by_dim.entry(dim_id).or_insert(n);
@@ -1673,7 +1672,35 @@ fn bind_predict_data_var(
             }
             Ok(Tensor::from_i64(var.ty.dims.clone(), shape, raw))
         }
-        Dtype::Real | Dtype::Bool => {
+        Dtype::Bool => {
+            let bools: Vec<bool> = if let Some(raw_i) = data.ints.get(&var.name) {
+                if raw_i.len() != expected {
+                    return Err(format!(
+                        "data `{}` expected {expected} elements, got {}",
+                        var.name,
+                        raw_i.len()
+                    ));
+                }
+                raw_i.iter().map(|&v| v != 0).collect()
+            } else if let Some(raw_f) = data.reals.get(&var.name) {
+                if raw_f.len() != expected {
+                    return Err(format!(
+                        "data `{}` expected {expected} elements, got {}",
+                        var.name,
+                        raw_f.len()
+                    ));
+                }
+                raw_f.iter().map(|&v| v != 0.0).collect()
+            } else {
+                return Err(format!("missing boolean data `{}`", var.name));
+            };
+            Ok(Tensor {
+                dims: var.ty.dims.clone(),
+                shape,
+                data: bools.into_iter().map(Scalar::Bool).collect(),
+            })
+        }
+        Dtype::Real => {
             let raw = data
                 .reals
                 .get(&var.name)
