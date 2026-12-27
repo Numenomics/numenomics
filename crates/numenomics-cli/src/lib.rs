@@ -460,6 +460,8 @@ pub fn load_json_value_data(val: &Value, model: &Model) -> Result<BoundData, Str
         }
     }
 
+    let mut effective_dims = bound.dim_sizes.clone();
+
     for (key, item) in obj {
         if key == "dims" {
             continue;
@@ -468,11 +470,11 @@ pub fn load_json_value_data(val: &Value, model: &Model) -> Result<BoundData, Str
             Value::Array(_) => {
                 if is_int_like_var(model, key) {
                     let (ints, shape) = parse_json_tensor_i64(item, key)?;
-                    validate_json_tensor_shape(model, key, &shape, &bound.dim_sizes)?;
+                    validate_json_tensor_shape(model, key, &shape, &mut effective_dims)?;
                     bound.ints.insert(key.clone(), ints);
                 } else {
                     let (reals, shape) = parse_json_tensor_f64(item, key)?;
-                    validate_json_tensor_shape(model, key, &shape, &bound.dim_sizes)?;
+                    validate_json_tensor_shape(model, key, &shape, &mut effective_dims)?;
                     bound.reals.insert(key.clone(), reals);
                 }
             }

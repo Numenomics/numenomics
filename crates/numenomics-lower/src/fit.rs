@@ -416,7 +416,7 @@ pub(crate) fn mean_and_sd(values: &[f64]) -> (f64, f64) {
 }
 
 /// Out-of-sample covariate/dimension input for [`predict_out_of_sample`].
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PredictData {
     /// Explicit dimension size overrides (e.g. `{"School": 10, "Obs": 4}`).
     #[serde(default)]
@@ -431,6 +431,19 @@ pub struct PredictData {
     /// random effects from the draw's posterior hyperparameter prior.
     #[serde(default)]
     pub allow_new_levels: bool,
+    /// Verified nested JSON array shapes (`rank > 1`) retained for re-validation once
+    /// [`predict_with_kind`] resolves inherited and inferred concrete dimensions.
+    #[serde(skip)]
+    nested_shapes: BTreeMap<String, Vec<usize>>,
+}
+
+impl PartialEq for PredictData {
+    fn eq(&self, other: &Self) -> bool {
+        self.dims == other.dims
+            && self.reals == other.reals
+            && self.ints == other.ints
+            && self.allow_new_levels == other.allow_new_levels
+    }
 }
 
 impl PredictData {
@@ -533,14 +546,21 @@ impl PredictData {
             }
         }
 
+        let mut effective_dims = out.dims.clone();
+
         if let Some(reals_val) = obj.get("reals") {
             let reals_obj = reals_val
                 .as_object()
                 .ok_or_else(|| "JSON field `reals` must be an object".to_owned())?;
             for (k, v) in reals_obj {
-                let (vals, shape) = parse_json_tensor_f64(v, &format!("reals.{k}"))?;
-                validate_json_tensor_shape(model, k, &shape, &out.dims)?;
-                out.reals.insert(k.clone(), vals);
+                out.insert_json_array(
+                    model,
+                    k,
+                    v,
+                    &format!("reals.{k}"),
+                    false,
+                    &mut effective_dims,
+                )?;
             }
         }
         if let Some(ints_val) = obj.get("ints") {
@@ -548,9 +568,14 @@ impl PredictData {
                 .as_object()
                 .ok_or_else(|| "JSON field `ints` must be an object".to_owned())?;
             for (k, v) in ints_obj {
-                let (vals, shape) = parse_json_tensor_i64(v, &format!("ints.{k}"))?;
-                validate_json_tensor_shape(model, k, &shape, &out.dims)?;
-                out.ints.insert(k.clone(), vals);
+                out.insert_json_array(
+                    model,
+                    k,
+                    v,
+                    &format!("ints.{k}"),
+                    true,
+                    &mut effective_dims,
+                )?;
             }
         }
 
@@ -562,15 +587,14 @@ impl PredictData {
             }
             match item {
                 Value::Array(_) => {
-                    if is_int_like_var(model, key) {
-                        let (vals, shape) = parse_json_tensor_i64(item, key)?;
-                        validate_json_tensor_shape(model, key, &shape, &out.dims)?;
-                        out.ints.insert(key.clone(), vals);
-                    } else {
-                        let (vals, shape) = parse_json_tensor_f64(item, key)?;
-                        validate_json_tensor_shape(model, key, &shape, &out.dims)?;
-                        out.reals.insert(key.clone(), vals);
-                    }
+                    out.insert_json_array(
+                        model,
+                        key,
+                        item,
+                        key,
+                        is_int_like_var(model, key),
+                        &mut effective_dims,
+                    )?;
                 }
                 Value::Number(_) => {
                     if is_dynamic_dim_name(model, key) && model.var_by_name(key).is_none() {
@@ -594,6 +618,32 @@ impl PredictData {
         }
 
         Ok(out)
+    }
+
+    fn insert_json_array(
+        &mut self,
+        model: &Model,
+        key: &str,
+        val: &Value,
+        ctx: &str,
+        is_int: bool,
+        effective_dims: &mut BTreeMap<String, usize>,
+    ) -> Result<(), String> {
+        let shape = if is_int {
+            let (vals, shape) = parse_json_tensor_i64(val, ctx)?;
+            validate_json_tensor_shape(model, key, &shape, effective_dims)?;
+            self.ints.insert(key.to_owned(), vals);
+            shape
+        } else {
+            let (vals, shape) = parse_json_tensor_f64(val, ctx)?;
+            validate_json_tensor_shape(model, key, &shape, effective_dims)?;
+            self.reals.insert(key.to_owned(), vals);
+            shape
+        };
+        if shape.len() > 1 {
+            self.nested_shapes.insert(key.to_owned(), shape);
+        }
+        Ok(())
     }
 }
 
@@ -802,6 +852,29 @@ pub fn predict_with_kind(
         n_seen_groups,
         n_unseen_groups_drawn,
     } = resolve_predict_dims(&model, fit, newdata)?;
+
+    // Re-validate any parsed nested JSON array shapes now that all dynamic dimensions
+    // (explicit, 1D-inferred, and fit-inherited) have concrete sizes.
+    if !newdata.nested_shapes.is_empty() {
+        let mut resolved_by_name = BTreeMap::new();
+        for dim in &model.dims {
+            if let Some(&sz) = dim_sizes.get(&dim.id) {
+                resolved_by_name.insert(dim.name.clone(), sz);
+                if let Size::Dynamic(dyn_name) = &dim.size {
+                    resolved_by_name.insert(dyn_name.clone(), sz);
+                }
+            }
+        }
+        for (var_name, actual_shape) in &newdata.nested_shapes {
+            let is_observed = model
+                .var_by_name(var_name)
+                .is_some_and(|v| observed_target_ids.contains(&v.id));
+            if is_observed {
+                continue;
+            }
+            validate_json_tensor_shape(&model, var_name, actual_shape, &mut resolved_by_name)?;
+        }
+    }
 
     let mut base_vars = BTreeMap::new();
     for var in &model.vars {
@@ -1405,7 +1478,9 @@ pub fn parse_json_tensor_i64(val: &Value, ctx: &str) -> Result<(Vec<i64>, Vec<us
 }
 
 /// Validates a parsed JSON tensor's verified rectangular `actual_shape` against `var_name`'s
-/// declared dimensions in `model` and bound `dim_sizes`.
+/// declared dimensions in `model` and bound/inferred `dim_sizes`, recording newly inferred
+/// dynamic dimension sizes into `dim_sizes` so subsequent variables are checked for
+/// cross-variable shape consistency.
 ///
 /// Accepts either:
 /// - a flat row-major 1D array (`actual_shape.len() == 1`) whose length matches the product of
@@ -1419,7 +1494,7 @@ pub fn validate_json_tensor_shape(
     model: &Model,
     var_name: &str,
     actual_shape: &[usize],
-    dim_sizes: &BTreeMap<String, usize>,
+    dim_sizes: &mut BTreeMap<String, usize>,
 ) -> Result<(), String> {
     let Some(var) = model.var_by_name(var_name) else {
         return Ok(());
@@ -1467,6 +1542,12 @@ pub fn validate_json_tensor_shape(
                     actual_shape[0]
                 ));
             }
+        } else if declared_rank == 1
+            && let Some(d) = model.dim(var.ty.dims[0])
+            && let Size::Dynamic(dyn_name) = &d.size
+        {
+            dim_sizes.insert(dyn_name.clone(), actual_shape[0]);
+            dim_sizes.insert(d.name.clone(), actual_shape[0]);
         }
         return Ok(());
     }
@@ -1503,6 +1584,17 @@ pub fn validate_json_tensor_shape(
             }
         } else {
             seen_dim_lengths.insert(dim_id, (axis, actual_len));
+        }
+    }
+
+    // Record newly inferred dynamic dimensions from this validated nested tensor so
+    // subsequent variables sharing those dimensions cannot silently disagree.
+    for (&dim_id, &actual_len) in var.ty.dims.iter().zip(actual_shape) {
+        if let Some(d) = model.dim(dim_id)
+            && let Size::Dynamic(dyn_name) = &d.size
+        {
+            dim_sizes.entry(dyn_name.clone()).or_insert(actual_len);
+            dim_sizes.entry(d.name.clone()).or_insert(actual_len);
         }
     }
 

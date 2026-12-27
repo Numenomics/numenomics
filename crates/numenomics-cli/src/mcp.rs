@@ -1220,7 +1220,7 @@ fn tool_num_explain(plans: &mut PlanCache, args: &Value) -> (Value, bool) {
                 doc.get("orig_dim").and_then(Value::as_u64),
                 doc.get("reduced_dim").and_then(Value::as_u64),
             ) {
-                (Some(orig), Some(reduced)) if reduced < orig => {
+                (Some(orig), Some(reduced)) if reduced < orig && has_structural_reduction => {
                     "Analytical reduction fired; run num_sample to fit the collapsed posterior or num_audit via num_tool_call."
                 }
                 (None, _) | (_, None) if has_structural_reduction => {

@@ -560,12 +560,42 @@ fn cli_and_mcp_accept_nested_2d_json_matrices_and_hint_on_ragged_input() {
             "--data",
             p.to_str().expect("utf8"),
         ]))
-        .unwrap_or_else(|e| e);
+        .expect_err(&format!("{label} must fail"));
         assert!(
             err.contains(expected_substr),
             "{label}: expected `{expected_substr}` in error, got: {err}"
         );
     }
+
+    // Cross-variable conflicting inferred dims when `dims` are omitted (`X: 3x2` vs `Z: 2x2` sharing `N`)
+    // must fail upfront even in `explain --data`.
+    let two_mat_model = r"model two_mats[N, K](X: real[N, K], Z: real[N, K], y: real[N]) {
+    beta: real[K] ~ normal(0, 5)
+    plate i in N {
+        observe y[i] ~ normal(dot(X[i] + Z[i], beta), 1)
+    }
+}
+";
+    let two_mat_path = dir.write("two_mats.num", two_mat_model);
+    let conflict_path = dir.write(
+        "conflict_inferred.json",
+        r#"{
+  "X": [[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]],
+  "Z": [[1.0, 2.0], [3.0, 4.0]],
+  "y": [1.0, 2.0, 3.0]
+}"#,
+    );
+    let conflict_err = run_cli(&s(&[
+        "explain",
+        two_mat_path.to_str().expect("utf8"),
+        "--data",
+        conflict_path.to_str().expect("utf8"),
+    ]))
+    .expect_err("conflicting inferred N across X (3x2) and Z (2x2) must fail in explain --data");
+    assert!(
+        conflict_err.contains("N=3") && conflict_err.contains("[2, 2]"),
+        "expected cross-variable shape conflict on N: {conflict_err}"
+    );
 }
 
 #[test]
@@ -720,7 +750,8 @@ fn explain_without_data_reports_symbolic_dims_and_bench_matches_chol_corr_reduce
         );
     }
 
-    // 2. MCP `num_explain` without `data` on `simplex[K]` must not claim `"Analytical reduction fired"`.
+    // 2. MCP `num_explain` on Pass 6 bijector-only `simplex[K]` must not claim `"Analytical reduction fired"`
+    //    either without `data` OR with concrete `data` (`3 → 2` comes from the simplex bijector, not Pass 3/4).
     let (mcp_exp, is_err) = call_mcp_tool(30, "num_explain", &json!({ "source": simplex_src }));
     assert!(!is_err, "num_explain unbound: {mcp_exp}");
     assert!(mcp_exp["orig_dim"].is_null() && mcp_exp["reduced_dim"].is_null());
@@ -728,6 +759,27 @@ fn explain_without_data_reports_symbolic_dims_and_bench_matches_chol_corr_reduce
     assert!(
         !next.contains("Analytical reduction fired"),
         "unbound simplex must not claim analytical reduction: {next}"
+    );
+
+    let (mcp_exp_bound, is_err) = call_mcp_tool(
+        31,
+        "num_explain",
+        &json!({
+            "source": simplex_src,
+            "data": {
+                "dims": { "K": 3, "Obs": 2 },
+                "X": [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+                "y": [0.2, 0.3]
+            }
+        }),
+    );
+    assert!(!is_err, "num_explain bound simplex: {mcp_exp_bound}");
+    assert_eq!(mcp_exp_bound["orig_dim"], 3);
+    assert_eq!(mcp_exp_bound["reduced_dim"], 2);
+    let next_bound = mcp_exp_bound["next"].as_str().expect("next");
+    assert!(
+        !next_bound.contains("Analytical reduction fired"),
+        "Pass 6 bijector-only simplex[3] must not claim analytical reduction: {next_bound}"
     );
 
     // 3. With concrete data (`K = 3`), `explain`, `sample` saved `.numfit` `explain_text`,

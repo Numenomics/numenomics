@@ -278,3 +278,146 @@ fn predict_data_accepts_nested_2d_json_matrices_and_hints_on_ragged_arrays() {
         "unexpected wrong-rank 3D err: {err}"
     );
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn predict_rejects_transposed_nested_arrays_when_dims_are_omitted_partial_or_inferred() {
+    // Counterexample 1: omitted `dims` 2D transpose (`fit` has N=3, K=2; newdata passes 2x3 X).
+    let src_2d = r"model pred_2d[N, K](X: real[N, K], y: real[N]) {
+    beta: real[K] ~ normal(0, 5)
+    plate i in N {
+        observe y[i] ~ normal(dot(X[i], beta), 1)
+    }
+}
+";
+    let data_2d = BoundData::new()
+        .with_dim("N", 3)
+        .with_dim("K", 2)
+        .with_reals("X", vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0])
+        .with_reals("y", vec![1.0, 2.0, 3.0]);
+    let fit_2d = fit_model(src_2d, &data_2d);
+    let model_2d = compile_source(src_2d, &ModuleRegistry::new(), None).expect("compile 2d");
+
+    let omitted_transposed = PredictData::from_json_value(
+        &json!({ "X": [[1.0, 3.0, 5.0], [2.0, 4.0, 6.0]] }),
+        &model_2d,
+    )
+    .expect("from_json_value defers inherited dim validation to predict");
+    let err = posterior_linpred(&fit_2d, &omitted_transposed, 7)
+        .expect_err("omitted-dims transposed 2D matrix must be rejected in predict");
+    assert!(
+        err.contains("[2, 3]") && err.contains("N=3") && err.contains("K=2"),
+        "expected shape mismatch for omitted-dims 2D transpose: {err}"
+    );
+    let omitted_valid = PredictData::from_json_value(
+        &json!({ "X": [[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]] }),
+        &model_2d,
+    )
+    .expect("parse valid 3x2");
+    assert_eq!(
+        posterior_linpred(&fit_2d, &omitted_valid, 7)
+            .expect("valid omitted-dims 3x2 predicts")
+            .n_obs,
+        3
+    );
+
+    // Counterexample 2: partial `dims` 3D transpose (`fit` has A=2, B=3, C=2; newdata passes A=2 and 2x2x3 T).
+    let src_3d = r"model pred_3d[A, seq B, seq C](T: real[A, B, C], y: real[A]) {
+    mu ~ normal(0, 5)
+    plate i in A {
+        observe y[i] ~ normal(mu + T[i, 0, 0], 1)
+    }
+}
+";
+    let data_3d = BoundData::new()
+        .with_dim("A", 2)
+        .with_dim("B", 3)
+        .with_dim("C", 2)
+        .with_reals("T", (1..=12).map(f64::from).collect())
+        .with_reals("y", vec![1.0, 7.0]);
+    let fit_3d = fit_model(src_3d, &data_3d);
+    let model_3d = compile_source(src_3d, &ModuleRegistry::new(), None).expect("compile 3d");
+
+    let partial_transposed = PredictData::from_json_value(
+        &json!({
+            "dims": { "A": 2 },
+            "T": [
+                [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]],
+                [[7.0, 8.0, 9.0], [10.0, 11.0, 12.0]]
+            ]
+        }),
+        &model_3d,
+    )
+    .expect("from_json_value defers inherited B,C validation to predict");
+    let err = posterior_linpred(&fit_3d, &partial_transposed, 7)
+        .expect_err("partial-dims transposed 3D tensor must be rejected in predict");
+    assert!(
+        err.contains("[2, 2, 3]") && err.contains("B=3") && err.contains("C=2"),
+        "expected shape mismatch for partial-dims 3D transpose: {err}"
+    );
+    let partial_valid = PredictData::from_json_value(
+        &json!({
+            "dims": { "A": 2 },
+            "T": [
+                [[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]],
+                [[7.0, 8.0], [9.0, 10.0], [11.0, 12.0]]
+            ]
+        }),
+        &model_3d,
+    )
+    .expect("parse valid 2x3x2");
+    assert_eq!(
+        posterior_linpred(&fit_3d, &partial_valid, 7)
+            .expect("valid partial-dims 2x3x2 predicts")
+            .n_obs,
+        2
+    );
+
+    // Counterexample 3: 1D-inferred N=3 (`x1: [0, 0, 0]`) + fit-inherited K=2 with transposed 2x3 X.
+    let src_inferred = r"model pred_inf[N, K](x1: real[N], X: real[N, K], y: real[N]) {
+    beta: real[K] ~ normal(0, 5)
+    plate i in N {
+        observe y[i] ~ normal(x1[i] + dot(X[i], beta), 1)
+    }
+}
+";
+    let data_inf = BoundData::new()
+        .with_dim("N", 4)
+        .with_dim("K", 2)
+        .with_reals("x1", vec![0.0, 0.0, 0.0, 0.0])
+        .with_reals("X", vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0])
+        .with_reals("y", vec![1.0, 2.0, 3.0, 4.0]);
+    let fit_inf = fit_model(src_inferred, &data_inf);
+    let model_inf =
+        compile_source(src_inferred, &ModuleRegistry::new(), None).expect("compile inferred");
+
+    let inferred_transposed = PredictData::from_json_value(
+        &json!({
+            "x1": [0.0, 0.0, 0.0],
+            "X": [[1.0, 3.0, 5.0], [2.0, 4.0, 6.0]]
+        }),
+        &model_inf,
+    )
+    .and_then(|newdata| posterior_linpred(&fit_inf, &newdata, 7));
+    let err = inferred_transposed
+        .expect_err("1D-inferred + fit-inherited transposed 2D matrix must be rejected");
+    assert!(
+        err.contains("N=3") || err.contains("N=2"),
+        "expected shape conflict on N in 1D-inferred transpose: {err}"
+    );
+
+    let inferred_valid = PredictData::from_json_value(
+        &json!({
+            "x1": [0.0, 0.0, 0.0],
+            "X": [[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]]
+        }),
+        &model_inf,
+    )
+    .expect("parse valid 1D-inferred 3x2");
+    assert_eq!(
+        posterior_linpred(&fit_inf, &inferred_valid, 7)
+            .expect("valid 1D-inferred 3x2 predicts")
+            .n_obs,
+        3
+    );
+}
