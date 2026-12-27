@@ -26,8 +26,10 @@ set of translation rules:
 
 * **Vectors.** The probabilities of a `Categorical` and the argument of a `softmax` need a
   named last dim, because `.num` normalizes over a dim. A constant array has none.
-* **Casts** are dropped only when they keep the value, such as an integer or a float to a
-  float. `cast(x, "int64")` of a float `x` raises.
+* **Number types.** `.num` computes in double precision. A cast is dropped only when it keeps
+  every value, such as `float32` to `float64`. Other casts raise, and so does arithmetic in
+  single precision, because it rounds. A constant is rounded as the cast does. The overflow of
+  integer data is not reproduced.
 
 Anything that cannot be translated exactly raises. Nothing is dropped or guessed.
 
@@ -379,21 +381,71 @@ _UNARY_FNS: dict[str, str] = {
     "softmax": "softmax",
 }
 
-# Every function of `_UNARY_FNS` on a constant. `softmax` never has a constant argument.
+
+def _or_inf(fn: Any) -> Any:
+    """`fn`, but infinity where `math` raises on overflow."""
+
+    def call(a: float) -> float:
+        try:
+            return fn(a)
+        except OverflowError:
+            return math.inf
+
+    return call
+
+
+def _constant_div(a: float, b: float) -> float:
+    if b != 0:
+        return a / b
+    return math.nan if a == 0 or math.isnan(a) else math.copysign(math.inf, a) * math.copysign(1, b)
+
+
+def _constant_pow(a: float, b: float) -> float:
+    if isinstance(a, int) and isinstance(b, int) and 0 <= b <= 1024:
+        return a**b
+    if a == 0 and b < 0:
+        return math.inf
+    try:
+        return math.pow(a, b)
+    except OverflowError:
+        return math.inf if a > 0 else math.nan
+
+
+def _constant_sigmoid(a: float) -> float:
+    return 1 / (1 + math.exp(-a)) if a >= 0 else math.exp(a) / (1 + math.exp(a))
+
+
+def _constant_logit(a: float) -> float:
+    return math.copysign(math.inf, a - 0.5) if a in (0, 1) else math.log(a / (1 - a))
+
+
+def _constant_softplus(a: float) -> float:
+    return a + math.log1p(math.exp(-a)) if a > 0 else math.log1p(math.exp(a))
+
+
+# Every op on a constant, with the IEEE results that PyTensor gives where `math` raises.
+# `softmax` never has a constant argument.
 _CONSTANT_FNS: dict[str, Any] = {
-    "exp": math.exp,
-    "log": math.log,
-    "log1p": math.log1p,
-    "expm1": math.expm1,
+    "exp": _or_inf(math.exp),
+    "log": lambda a: math.log(a) if a != 0 else -math.inf,
+    "log1p": lambda a: math.log1p(a) if a != -1 else -math.inf,
+    "expm1": _or_inf(math.expm1),
     "sqrt": math.sqrt,
     "abs": abs,
     "square": lambda a: a * a,
     "tanh": math.tanh,
     "sin": math.sin,
     "cos": math.cos,
-    "sigmoid": lambda a: 1 / (1 + math.exp(-a)),
-    "logit": lambda a: math.log(a / (1 - a)),
-    "softplus": lambda a: math.log1p(math.exp(a)),
+    "sigmoid": _constant_sigmoid,
+    "logit": _constant_logit,
+    "softplus": _constant_softplus,
+}
+_CONSTANT_OPS: dict[str, Any] = {
+    **_BINARY_OPS,
+    "neg": lambda a: -a,
+    "div": _constant_div,
+    "pow": _constant_pow,
+    **_CONSTANT_FNS,
 }
 
 _FULL_SLICE = slice(None)
@@ -566,29 +618,70 @@ def _correlation_factor(var: Any) -> Any | None:
     return factor if factor is not None and factor is columns and factor is rows else None
 
 
-def _check_cast(source: Any, target: Any) -> None:
-    """Raise if casting PyTensor variable `source` to the type of `target` changes its value.
+def _check_cast(source: Any, target: Any, *, is_constant: bool = False) -> None:
+    """Raise if casting PyTensor variable `source` to the type of `target` can change its value.
 
-    Rounding to single precision is allowed, because `.num` has one real type.
+    A constant may be rounded to a narrower float, because its value is then computed.
     """
     import numpy as np
 
     old, new = np.dtype(source.dtype), np.dtype(target.dtype)
-    if not (np.can_cast(old, new, "safe") or (new.kind == "f" and new.itemsize >= 4)):
+    if not (np.can_cast(old, new, "safe") or (is_constant and new.kind == "f")):
         raise NotImplementedError(
             f"cannot translate the cast of {source!r} from {old} to {new}, "
             "because it can change the value"
         )
 
 
+def _rounded(value: float, dtype: str) -> float:
+    """The constant `value` rounded to the float type `dtype`."""
+    import numpy as np
+
+    with np.errstate(all="ignore"):
+        return np.dtype(dtype).type(value).item()
+
+
+def _fits_dtype(value: float, dtype: str) -> bool:
+    """Whether an array of type `dtype` holds the constant `value` exactly."""
+    import numpy as np
+
+    if dtype.startswith("float"):
+        return math.isnan(value) or _rounded(value, dtype) == value
+    if "int" not in dtype or not math.isfinite(value):
+        return False
+    info = np.iinfo(dtype)
+    return value == int(value) and info.min <= value <= info.max
+
+
 def _axis_names(var: Any, dims: tuple[str, ...]) -> dict[int, str]:
-    """Which axis of PyTensor `var`, counted from the right, has which of its named `dims`."""
-    axes = [k - var.ndim for k, size in enumerate(var.type.shape) if size != 1]
-    if not dims or len(axes) < len(dims):  # a scalar, or a dim of size 1
-        axes = list(range(-len(dims), 0))
+    """Which axis of PyTensor `var`, counted from the right, has which of its named `dims`.
+
+    The other axes have size 1, except for a constant array, which has no named axis.
+    """
+    if not dims:
+        return {}
+    axes = list(range(-var.ndim, 0))
     if len(axes) != len(dims):
-        raise NotImplementedError("cannot translate broadcasting along an unnamed axis")
+        axes = [k - var.ndim for k, size in enumerate(var.type.shape) if size != 1]
+    if len(axes) != len(dims):
+        raise NotImplementedError("cannot tell the unnamed axes of an array from the named ones")
     return dict(zip(axes, dims))
+
+
+def _unnamed_axes(var: Any, dims: tuple[str, ...]) -> set[int]:
+    return set(range(-var.ndim, 0)) - _axis_names(var, dims).keys()
+
+
+def _squeezed(var: Any) -> tuple[Any, set[int]]:
+    """The array of which `var` is a squeeze, and the axes that the squeeze removes."""
+    axes = list(range(var.ndim))
+    while (inputs := _apply_of(var, "DimShuffle")) is not None:
+        order = list(var.owner.op.new_order)
+        if "x" in order or order != sorted(order):
+            break
+        axes = [order[axis] for axis in axes]
+        var = inputs[0]
+    return var, {axis - var.ndim for axis in range(var.ndim) if axis not in axes}
 
 
 @dataclass
@@ -1051,19 +1144,25 @@ class _PyMcTranslator:
             kept = [axis for axis in op.new_order if axis != "x"]
             if kept != sorted(kept):
                 raise NotImplementedError("cannot translate a transposed array")
+            array, removed = _squeezed(var)
+            if removed and _apply_of(array, "Dot") is not None:
+                return self._normalize_product(array, removed)
             node = self._normalize(inputs[0])
-            if len(kept) < inputs[0].ndim:
-                ndim = inputs[0].ndim
-                removed = {axis - ndim for axis in range(ndim) if axis not in kept}
-                if removed & _axis_names(inputs[0], self._dims_of(node)).keys():
-                    raise NotImplementedError("cannot translate the removal of a named axis")
+            removed = {axis - inputs[0].ndim for axis in range(inputs[0].ndim) if axis not in kept}
+            if removed - _unnamed_axes(inputs[0], self._dims_of(node)):
+                raise NotImplementedError("cannot translate the removal of a named axis")
             return node
         if cls == "elemwise":
             scalar = type(op.scalar_op).__name__.lower()
             if scalar == "cast":
-                _check_cast(inputs[0], var)
-            if scalar in ("cast", "identity"):
-                return self._round_constant(var, self._normalize(inputs[0]))
+                node = self._normalize(inputs[0])
+                value = self._constant(node)
+                _check_cast(inputs[0], var, is_constant=value is not None)
+                if value is None or _fits_dtype(value, str(var.dtype)):
+                    return node
+                return _rounded(value, str(var.dtype))
+            if scalar == "identity":
+                return self._normalize(inputs[0])
             if scalar == "second":  # broadcasts input 1 to the shape of input 0
                 return self._normalize(inputs[1])
             args = [self._normalize(i) for i in inputs]
@@ -1071,8 +1170,12 @@ class _PyMcTranslator:
             aligned = self._align([(i, self._dims_of(a)) for i, a in zip(inputs, args)])
             if aligned != self._dims_of(node):
                 raise NotImplementedError(f"cannot translate the broadcast to dims {aligned}")
-            _axis_names(var, aligned)  # a constant array can add an unnamed axis
-            return self._round_constant(var, node)
+            names = _axis_names(var, aligned)  # raises if a constant array adds an unnamed axis
+            for i, arg in zip(inputs, args):
+                for axis in _axis_names(i, self._dims_of(arg)):
+                    if i.type.shape[axis] == 1 and var.type.shape[axis] != 1:
+                        raise NotImplementedError(f"cannot broadcast dim {names[axis]!r} of size 1")
+            return self._in_dtype(var, node)
         if cls == "softmax":
             axis = op.axis
             axes = tuple(range(var.ndim)) if axis is None else axis
@@ -1083,7 +1186,7 @@ class _PyMcTranslator:
                 )
             arg = self._normalize(inputs[0])
             self._require_last_axis(inputs[0], arg)
-            return self._apply("softmax", [arg], var)
+            return self._in_dtype(var, self._apply("softmax", [arg], var))
         if cls == "allocdiag":
             arg = self._normalize(inputs[0])
             if (op.offset, op.axis1, op.axis2, inputs[0].ndim) != (0, 0, 1, 1):
@@ -1091,17 +1194,9 @@ class _PyMcTranslator:
             self._vector_dim(arg, "the argument of `diag`")
             return _call("diag", arg)
         if cls == "dot":
-            args = [self._normalize(i) for i in inputs]
-            for arg, i, axis in zip(args, inputs, (-1, -min(inputs[1].ndim, 2))):
-                dims = self._dims_of(arg)
-                if dims and _axis_names(i, dims).get(axis) != dims[-1 if len(dims) < 2 else axis]:
-                    raise NotImplementedError("cannot translate a product over an unnamed axis")
-            node = self._apply("matmul", args, var)
-            if len(self._dims_of(node)) != sum(size != 1 for size in var.type.shape):
-                raise NotImplementedError("cannot translate an outer product")
-            return node
+            return self._normalize_product(var, set())
         if cls == "sum":
-            return self._normalize_sum(op, inputs[0])
+            return self._in_dtype(var, self._normalize_sum(op, inputs[0]))
         if cls in ("subtensor", "advancedsubtensor"):
             idx_list = getattr(op, "idx_list", None)
             if idx_list is None:
@@ -1124,23 +1219,46 @@ class _PyMcTranslator:
             return self._index(base, elems)
         raise NotImplementedError(f"unsupported PyMC expression node: {op} in {var!r}")
 
-    def _round_constant(self, var: Any, node: Any) -> Any:
-        """`node`, or its value where the narrow type of `var` turns a constant into another one.
+    def _normalize_product(self, var: Any, removed: set[int]) -> Any:
+        """Normalize the matrix product `var`, of which a squeeze drops the axes `removed`.
 
-        `cast(1 - 1e-12, "float32")` is 1, which is on the boundary of a probability, and
-        integers wrap around. Other rounding to single precision is ignored.
+        PyTensor computes a product with a vector by adding an axis to it and dropping that
+        axis from the result. No other axis of the operands may be unnamed.
         """
-        if str(var.dtype) in ("float64", "int64"):
-            return node
-        value = self._constant(node)
-        if value is None or not math.isfinite(value):
-            return node
-        import numpy as np
+        args = [self._normalize(i) for i in var.owner.inputs]
+        added: set[int] = set()
+        for arg, i, axis in zip(args, var.owner.inputs, (-2, -1)):
+            unnamed = _unnamed_axes(i, self._dims_of(arg))
+            if unnamed - {axis}:
+                raise NotImplementedError("cannot translate a product over an unnamed axis")
+            added |= unnamed
+        if added != removed:
+            raise NotImplementedError("cannot translate a product with an unnamed axis")
+        node = self._apply("matmul", args, var)
+        if len(self._dims_of(node)) != var.ndim - len(removed):
+            raise NotImplementedError("cannot translate an outer product")
+        return self._in_dtype(var, node)
 
-        with np.errstate(all="ignore"):
-            rounded = np.asarray(value).astype(var.dtype).item()
-        is_changed = rounded != value and (rounded in (0, 1) or not isinstance(rounded, float))
-        return rounded if is_changed or not math.isfinite(rounded) else node
+    def _in_dtype(self, var: Any, node: Any) -> Any:
+        """`node`, the translation of the result `var` of an operation, if its type is exact.
+
+        `.num` computes in double precision. A result in a narrower type can be rounded or
+        wrap around, and its value then even depends on how PyTensor rewrites the graph.
+        """
+        dtype = str(var.dtype)
+        value = self._constant(node)
+        if dtype == "float64" or (value is not None and _fits_dtype(value, dtype)):
+            return node
+        if value is not None or "int" not in dtype:
+            raise NotImplementedError(
+                f"cannot translate {dtype} arithmetic that `.num` does in double precision; "
+                "use float64 data and constants, and `pytensor.config.floatX = 'float64'`"
+            )
+        if _is_op(node, "pow"):
+            exponent = self._constant(node.args[1])
+            if exponent is None or exponent < 0:  # PyTensor rounds `n ** -1` to 0
+                raise NotImplementedError("cannot translate a negative integer power")
+        return node
 
     @staticmethod
     def _align(operands: list[tuple[Any, tuple[str, ...]]]) -> tuple[str, ...]:
@@ -1529,7 +1647,7 @@ class _PyMcTranslator:
             return int(node.op == "ones")
         if node.op == "index":
             return self._constant(node.args[0])
-        fn = {"neg": lambda a: -a, **_BINARY_OPS, **_CONSTANT_FNS}.get(node.op)
+        fn = _CONSTANT_OPS.get(node.op)
         args = [self._constant(a) for a in node.args]
         if any(a is None for a in args):
             return None

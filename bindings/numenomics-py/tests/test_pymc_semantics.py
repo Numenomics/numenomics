@@ -44,6 +44,25 @@ def _has_checker() -> bool:
 HAS_CHECKER = _has_checker()
 
 
+class TestConstants(unittest.TestCase):
+    def test_ieee_results(self) -> None:
+        inf = float("inf")
+        cases = {
+            "softplus": [(1000, 1000.0), (800.0, 800.0), (-1000, 0.0), (0, 0.6931471805599453)],
+            "sigmoid": [(1000, 1.0), (-1000, 0.0), (0, 0.5), (-700, 9.859676543759770e-305)],
+            "logit": [(0.5, 0.0), (0, -inf), (1, inf)],
+            "exp": [(1000, inf), (-1000, 0.0)],
+            "expm1": [(1000, inf), (-1000, -1.0)],
+            "log": [(0, -inf), (1, 0.0)],
+            "log1p": [(-1, -inf), (0, 0.0)],
+        }
+        for name, points in cases.items():
+            for arg, want in points:
+                with self.subTest(name=name, arg=arg):
+                    got = _CONSTANT_FNS[name](arg)
+                    self.assertTrue(got == want or abs(got - want) <= 1e-12 * abs(want), got)
+
+
 class ModelTestCase(unittest.TestCase):
     def num(self, model: Any) -> str:
         """Translate `model`, and compile the result if the `.num` compiler is available."""
@@ -456,11 +475,91 @@ class TestLivePyMc(ModelTestCase):
 
         self.assert_not_translated(observed, NotImplementedError, "cast")
 
+    def test_single_precision_rounding(self) -> None:
+        def mean(build: Any) -> None:
+            pm.Normal("y", build(pm.Normal("x", 0, 1)), 1)
+
+        logp = 2 * -0.9189385
+        # The mean is 0 in single precision, not 0.5.
+        self.assert_not_translated(
+            lambda: mean(lambda x: pt.cast(x + 100000000.5, "float32") - 100000000.0),
+            NotImplementedError,
+            "float32",
+            logp,
+            x=0.0,
+            y=0.0,
+        )
+        for build in (
+            lambda x: pt.cast(x, "float32").astype("float64"),
+            lambda x: x + (pt.as_tensor(np.float32(16777216)) + np.float32(1)),
+        ):
+            with self.subTest(build=build):
+                self.assert_not_translated(lambda: mean(build), NotImplementedError, "float32")
+
+        # The cast of a constant is computed.
+        with pm.Model() as model:
+            mean(lambda x: x + (pt.cast(pt.as_tensor(100000000.5), "float32") - 100000000.0))
+        got = model.compile_logp()({"x": np.array(0.0), "y": np.array(0.0)})
+        self.assertAlmostEqual(float(got), logp, places=5)
+        self.assertRegex(self.num(model), r"y ~ normal\(x \+ \(100000000 - 100000000\), 1\)")
+
+    def test_integer_power(self) -> None:
+        def power(exponent: int) -> None:
+            n = pm.Data("n", np.array([2, 4, 8]), dims="Obs")
+            pm.Normal("y", n**exponent, 1, observed=np.zeros(3), dims="Obs")
+
+        # PyTensor rounds `n ** -1` to 0.
+        self.assert_not_translated(lambda: power(-1), NotImplementedError, "power", 3 * -0.9189385)
+        with pm.Model(coords={"Obs": range(3)}) as model:
+            power(2)
+        self.assertIn("normal(n[i] ^ 2, 1)", self.num(model))
+
+    def test_constants_do_not_overflow(self) -> None:
+        with pm.Model(coords={"Obs": range(3)}) as model:
+            pm.Poisson("y", mu=pt.softplus(1000.0), observed=np.ones(3, int), dims="Obs")
+        logp = float(model.compile_logp()({}))
+        self.assertAlmostEqual(logp, 3 * (float(np.log(1000.0)) - 1000.0), places=5)
+        self.assertIn("poisson(softplus(1000))", self.num(model))
+
+    def test_product_with_an_added_axis(self) -> None:
+        def product(build: Any) -> None:
+            x = pm.Normal("x", 0, 1, dims="K")
+            z = pm.Normal("z", 0, 1, dims=("K", "J"))
+            pm.Deterministic("d", build(x, z))
+
+        for case, build in enumerate(
+            [
+                lambda x, z: x[None, :] @ z,
+                lambda x, z: pt.dot(x[None, :], z),
+                lambda x, z: pt.dot(z.T, x[:, None]),
+                lambda x, z: x[None, :] @ x[:, None],
+                lambda x, z: x[:, None] @ x[None, :],
+            ]
+        ):
+            with self.subTest(case=case):
+                self.assert_not_translated(
+                    lambda: product(build), NotImplementedError, "unnamed axis|transposed"
+                )
+        with pm.Model(coords={"K": range(2), "J": range(2)}) as model:
+            product(lambda x, z: pt.dot(x, z) + x @ x)
+        self.assertIn("emit d = x @ z + x @ x", self.num(model))
+
+    def test_squeeze_of_a_named_axis(self) -> None:
+        def squeeze(build: Any) -> None:
+            x = pm.Normal("x", 0, 1, shape=(1,), dims="One")
+            pm.Normal("y", build(x), 1, dims="One")
+
+        for build in (lambda x: x[:, None].squeeze(axis=0), lambda x: x.squeeze(axis=0)):
+            with self.assertRaisesRegex(NotImplementedError, "named"):
+                with pm.Model(coords={"One": range(1)}) as model:
+                    squeeze(build)
+                from_pymc(model)
+
     def test_casts_that_keep_the_value(self) -> None:
         with pm.Model(coords={"Obs": range(3)}) as model:
             n = pm.Data("n", np.arange(3), dims="Obs")
             b = pm.Normal("b", 0, 1)
-            mean = pt.cast(b, "float32").astype("float64") * pt.cast(n, "float64")
+            mean = pt.cast(b, "float64") * pt.cast(n, "int64").astype("float64")
             pm.Normal("y", mean, 1, observed=np.zeros(3), dims="Obs")
         self.assertIn("observe y[i] ~ normal(b * n[i], 1)", self.num(model))
 
