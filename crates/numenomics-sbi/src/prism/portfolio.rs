@@ -1952,15 +1952,34 @@ impl PrismArtifact {
             });
         };
         let d_th = self.dim();
-        if eval_y.len() != n_eval * d_y {
+        let expected_y = n_eval
+            .checked_mul(d_y)
+            .ok_or_else(|| SbiError::InvalidConfig {
+                detail: format!("log_prob_dense_batch size overflow: n_eval={n_eval}, d_y={d_y}"),
+            })?;
+        if eval_y.len() != expected_y {
             return Err(SbiError::DimensionMismatch {
-                expected: n_eval * d_y,
+                expected: expected_y,
                 actual: eval_y.len(),
             });
         }
-        if eval_theta.len() != n_eval * n_points_per_eval * d_th {
+        let total_pts = n_eval
+            .checked_mul(n_points_per_eval)
+            .ok_or_else(|| SbiError::InvalidConfig {
+                detail: format!(
+                    "log_prob_dense_batch size overflow: n_eval={n_eval}, n_points_per_eval={n_points_per_eval}"
+                ),
+            })?;
+        let expected_th = total_pts
+            .checked_mul(d_th)
+            .ok_or_else(|| SbiError::InvalidConfig {
+                detail: format!(
+                    "log_prob_dense_batch size overflow: total_pts={total_pts}, d_th={d_th}"
+                ),
+            })?;
+        if eval_theta.len() != expected_th {
             return Err(SbiError::DimensionMismatch {
-                expected: n_eval * n_points_per_eval * d_th,
+                expected: expected_th,
                 actual: eval_theta.len(),
             });
         }
@@ -2007,18 +2026,37 @@ impl PrismArtifact {
                 detail: "log_prob_ragged_batch called on DenseVector PrismArtifact".to_owned(),
             });
         }
-        if set_offsets.len() != n_eval + 1 {
+        let expected_offsets = n_eval
+            .checked_add(1)
+            .ok_or_else(|| SbiError::InvalidConfig {
+                detail: format!("log_prob_ragged_batch size overflow: n_eval={n_eval}"),
+            })?;
+        if set_offsets.len() != expected_offsets {
             return Err(SbiError::DimensionMismatch {
-                expected: n_eval + 1,
+                expected: expected_offsets,
                 actual: set_offsets.len(),
             });
         }
         let elem_dim = self.schema().elem_dim();
         validate_csr_offsets(set_offsets, items_flat.len(), elem_dim)?;
         let d_th = self.dim();
-        if eval_theta.len() != n_eval * n_points_per_eval * d_th {
+        let total_pts = n_eval
+            .checked_mul(n_points_per_eval)
+            .ok_or_else(|| SbiError::InvalidConfig {
+                detail: format!(
+                    "log_prob_ragged_batch size overflow: n_eval={n_eval}, n_points_per_eval={n_points_per_eval}"
+                ),
+            })?;
+        let expected_th = total_pts
+            .checked_mul(d_th)
+            .ok_or_else(|| SbiError::InvalidConfig {
+                detail: format!(
+                    "log_prob_ragged_batch size overflow: total_pts={total_pts}, d_th={d_th}"
+                ),
+            })?;
+        if eval_theta.len() != expected_th {
             return Err(SbiError::DimensionMismatch {
-                expected: n_eval * n_points_per_eval * d_th,
+                expected: expected_th,
                 actual: eval_theta.len(),
             });
         }
@@ -2138,9 +2176,12 @@ impl ConditionedPrism<'_> {
     /// Returns [`SbiError::DimensionMismatch`] if `thetas.len() != n * dim`.
     pub fn log_prob_batch(&self, thetas: &[f64], n: usize) -> Result<Vec<f64>, SbiError> {
         let d = self.artifact.dim();
-        if thetas.len() != n * d {
+        let expected = n.checked_mul(d).ok_or_else(|| SbiError::InvalidConfig {
+            detail: format!("log_prob_batch size overflow: n={n}, dim={d}"),
+        })?;
+        if thetas.len() != expected {
             return Err(SbiError::DimensionMismatch {
-                expected: n * d,
+                expected,
                 actual: thetas.len(),
             });
         }

@@ -438,4 +438,377 @@ fn prism_batched_density_and_sampling_match_single_point_including_out_of_suppor
         assert!((haar_out[i] - haar.log_prob_u(u, &s_obs)).abs() < 1e-12);
         assert!((cm_out[i] - cm.log_prob_u(u, &s_obs)).abs() < 1e-12);
     }
+
+    // Overflow guard on public batch evaluators (checked_mul)
+    assert!(matches!(
+        cond.log_prob_batch(&[], usize::MAX),
+        Err(numenomics_sbi::SbiError::InvalidConfig { .. })
+    ));
+    assert!(matches!(
+        art.log_prob_dense_batch(&[], usize::MAX, &[], 1),
+        Err(numenomics_sbi::SbiError::InvalidConfig { .. })
+    ));
+}
+
+#[test]
+fn prism_chart_mixture_chunked_batch_matches_scalar_across_chunk_boundary() {
+    let mut rng = Substream::new(909, PhaseDomain::Pilot, 0, 0);
+    let s_dim = 4;
+    let dth = 2;
+    let n_charts = 4;
+    let cm = ChartMixtureRqs::new(
+        s_dim,
+        dth,
+        &ChartMixtureRqsConfig {
+            n_charts,
+            n_residual_blocks: 1,
+            n_bins: 4,
+            chart_hidden_dim: 8,
+            flow_hidden_dim: 8,
+            ..ChartMixtureRqsConfig::default()
+        },
+        &mut rng,
+    )
+    .unwrap();
+    let s_obs: Vec<f64> = (0..s_dim).map(|_| rng.normal_f64()).collect();
+    // n * n_charts = 700 * 4 = 2800 > 2048 so log_prob_u_batch exercises multiple chunks.
+    let n = 700;
+    let us_flat: Vec<f64> = (0..n * dth).map(|_| rng.normal_f64()).collect();
+    let mut batch_out = vec![0.0; n];
+    cm.log_prob_u_batch(&us_flat, &s_obs, n, &mut batch_out);
+    for i in [0_usize, 1, 511, 512, 513, n - 1] {
+        let single = cm.log_prob_u(&us_flat[i * dth..(i + 1) * dth], &s_obs);
+        assert!(
+            (batch_out[i] - single).abs() < 1e-12,
+            "chunked ChartMixtureRqs mismatch at i={i}: {} vs {single}",
+            batch_out[i]
+        );
+    }
+}
+
+#[test]
+fn pfn_learned_head_projectivity_adversarial_cancellation() {
+    use numenomics_sbi::pfn::FrozenPfn;
+
+    // 1-state trained binary PFN with hidden_dim=32 where l2 output products at indices
+    // 0, 1, 16 are (+2^54, +1.0, -2^54). Sequential summation yields 0.0, whereas SIMD
+    // lane-reordered GEMM can yield 1.0, shifting the binary probability from 0.5 to ~0.731.
+    let hidden = 32_usize;
+    let mut rng = Substream::new(42, PhaseDomain::Pilot, 0, 0);
+    let base = DeFinettiEpistemicPFN::new(
+        PfnConfig {
+            mode: PfnMode::Learned,
+            n_states: 1,
+            n_interior_bars: 4,
+            hidden_dim: hidden,
+            ..PfnConfig::default()
+        },
+        &mut rng,
+    )
+    .unwrap()
+    .freeze()
+    .unwrap();
+
+    let mut val = serde_json::to_value(&base).unwrap();
+    val["train_steps"] = serde_json::json!(1);
+    val["train_tasks"] = serde_json::json!(1);
+    val["continuous_steps"] = serde_json::json!(1);
+
+    let silu_one = 1.0_f64 / (1.0 + (-1.0_f64).exp());
+    let h1_val = silu_one;
+    let big = f64::from_bits(0x4350_0000_0000_0000); // 2^54
+    let mut l2_w = vec![0.0_f64; 2 * hidden];
+    // Output row 0: +2^54 at idx 0, +1.0 at idx 1, -2^54 at idx 16
+    l2_w[0] = big / h1_val;
+    l2_w[1] = 1.0 / h1_val;
+    l2_w[16] = -big / h1_val;
+    let l0_w_len = val["binary_head"]["l0"]["w"].as_array().unwrap().len();
+    val["binary_head"]["l0"]["w"] = serde_json::json!(vec![0.0; l0_w_len]);
+    val["binary_head"]["l0"]["b"] = serde_json::json!(vec![1.0; hidden]);
+    val["binary_head"]["l1"]["w"] = serde_json::json!(vec![0.0; hidden * hidden]);
+    val["binary_head"]["l1"]["b"] = serde_json::json!(vec![0.0; hidden]);
+    val["binary_head"]["l2"]["w"] = serde_json::json!(l2_w);
+    val["binary_head"]["l2"]["b"] = serde_json::json!(vec![0.0; 2]);
+
+    let frozen: FrozenPfn = serde_json::from_value(val).unwrap();
+    let spec = VisibleSpec {
+        feature_dim: 2,
+        response_kind: ResponseKind::Bernoulli,
+        ..VisibleSpec::default()
+    };
+    let context = Context {
+        features: vec![vec![0.0, 0.0], vec![1.0, -1.0]],
+        outcomes: vec![0.0, 1.0],
+        ..Context::default()
+    };
+    let cond = frozen.condition(&context, &spec).unwrap();
+    let queries: Vec<Query> = (0_u32..8)
+        .map(|i| Query {
+            event_id: Some(u64::from(i)),
+            ..Query::new(vec![f64::from(i) * 0.25, -f64::from(i) * 0.1])
+        })
+        .collect();
+    let solo = cond.predict(&queries[..1]).unwrap();
+    let batch2 = cond.predict(&queries[..2]).unwrap();
+    let batch8 = cond.predict(&queries).unwrap();
+
+    assert_eq!(
+        solo.marginal(0).unwrap().counts(),
+        batch2.marginal(0).unwrap().counts(),
+        "1-query vs 2-query projectivity violated"
+    );
+    assert_eq!(
+        solo.marginal(0).unwrap().counts(),
+        batch8.marginal(0).unwrap().counts(),
+        "1-query vs 8-query projectivity violated"
+    );
+}
+
+#[test]
+fn pfn_emissions_rejects_oversized_allocations_before_design_compute() {
+    // 8 states, 4096 cells, 513 queries => r*m = 4104 <= 2^24, r*m*k = 16_809_984 > 2^24.
+    let net = DeFinettiEpistemicPFN::new(
+        PfnConfig {
+            mode: PfnMode::Analytic,
+            n_states: 8,
+            n_interior_bars: 4094,
+            hidden_dim: 4,
+            ..PfnConfig::default()
+        },
+        &mut Substream::new(11, PhaseDomain::Pilot, 0, 0),
+    )
+    .unwrap()
+    .freeze()
+    .unwrap();
+    let spec = VisibleSpec {
+        feature_dim: 1,
+        response_kind: ResponseKind::Continuous,
+        prior_scale: Some(1.0),
+        ..VisibleSpec::default()
+    };
+    let cond = net.condition(&Context::default(), &spec).unwrap();
+    let queries: Vec<Query> = (0_u64..513)
+        .map(|i| Query {
+            event_id: Some(i),
+            ..Query::new(vec![0.0])
+        })
+        .collect();
+    assert!(matches!(
+        cond.predict(&queries),
+        Err(numenomics_sbi::SbiError::InvalidConfig { .. })
+    ));
+}
+
+#[test]
+fn pfn_subnormal_sd_zero_knot_and_subnormal_df_produce_finite_predictions() {
+    let net = DeFinettiEpistemicPFN::new(
+        PfnConfig {
+            mode: PfnMode::Analytic,
+            n_states: 2,
+            n_interior_bars: 8, // centered grid [-4, 4] has exact 0.0 knot
+            grid_lo: -4.0,
+            grid_hi: 4.0,
+            ..PfnConfig::default()
+        },
+        &mut Substream::new(13, PhaseDomain::Pilot, 0, 0),
+    )
+    .unwrap()
+    .freeze()
+    .unwrap();
+
+    // Case 1: Subnormal standardized innovation SD ~ 1e-310 with exact zero knot.
+    let spec_subnormal_sd = VisibleSpec {
+        feature_dim: 1,
+        response_kind: ResponseKind::Continuous,
+        known_noise_sd: Some(1e-160),
+        prior_scale: Some(1e150),
+        ..VisibleSpec::default()
+    };
+    let pred_sd = net
+        .condition(&Context::default(), &spec_subnormal_sd)
+        .unwrap()
+        .predict(&[Query::new(vec![0.0])])
+        .unwrap();
+    assert!(
+        pred_sd
+            .marginal(0)
+            .unwrap()
+            .log_prob(0.0)
+            .unwrap()
+            .is_finite()
+    );
+
+    // Case 2: Subnormal Student-t df = 2 * nig_a0 = 1e-309 with unit scatter.
+    let spec_subnormal_df = VisibleSpec {
+        feature_dim: 1,
+        response_kind: ResponseKind::Continuous,
+        nig_a0: 5e-310,
+        nig_b0: 5e-310,
+        prior_scale: Some(1.0),
+        ..VisibleSpec::default()
+    };
+    let pred_df = net
+        .condition(&Context::default(), &spec_subnormal_df)
+        .unwrap()
+        .predict(&[Query::new(vec![0.0])])
+        .unwrap();
+    assert!(
+        pred_df
+            .marginal(0)
+            .unwrap()
+            .log_prob(0.0)
+            .unwrap()
+            .is_finite()
+    );
+}
+
+#[test]
+fn tailflow_fit_multifidelity_rejects_trial_set_encoder() {
+    let cfg = TailFlowConfig {
+        data_dim: 2,
+        param_dim: 2,
+        summary_dim: 4,
+        hidden_dim: 64,
+        ..TailFlowConfig::default()
+    };
+    let mut model = TailFlowSbi::new_with_trial_set_encoder(cfg, 2, 1, 4).unwrap();
+    let ys = vec![vec![0.0, 1.0]; 4];
+    let th = vec![vec![0.5, -0.5]; 4];
+    let res = model.fit_multifidelity(
+        &ys,
+        &th,
+        &ys[..2],
+        &ys[..2],
+        &th[..2],
+        &MultiFidelityConfig {
+            epochs: 1,
+            low_batch_size: 2,
+            coupled_batch_size: 2,
+            ..MultiFidelityConfig::default()
+        },
+    );
+    assert!(matches!(
+        res,
+        Err(numenomics_sbi::SbiError::InvalidConfig { .. })
+    ));
+}
+
+#[test]
+fn tailflow_fit_multifidelity_cancelling_coupled_gradients_preserve_low_gradient() {
+    let cfg = TailFlowConfig {
+        data_dim: 2,
+        param_dim: 2,
+        summary_dim: 4,
+        hidden_dim: 12,
+        seed: 77,
+        ..TailFlowConfig::default()
+    };
+    let ys_low = vec![
+        vec![0.0, 0.0],
+        vec![1e-3, -1e-3],
+        vec![-1e-3, 1e-3],
+        vec![2e-3, 1e-3],
+    ];
+    let th_low = vec![
+        vec![0.0, 0.0],
+        vec![1e-3, -1e-3],
+        vec![-1e-3, 1e-3],
+        vec![2e-3, 1e-3],
+    ];
+    // Identical coupled high & low with huge scale (1e6) so g_H and g_L_coupled cancel exactly
+    // when subtracted first, preserving the tiny low-only gradient.
+    let ys_cpl = vec![vec![1e6, -1e6], vec![-1e6, 1e6]];
+    let th_cpl = vec![vec![1e6, -1e6], vec![-1e6, 1e6]];
+    let mut model = TailFlowSbi::new(cfg).unwrap();
+    let sum = model
+        .fit_multifidelity(
+            &ys_low,
+            &th_low,
+            &ys_cpl,
+            &ys_cpl,
+            &th_cpl,
+            &MultiFidelityConfig {
+                epochs: 2,
+                low_batch_size: 4,
+                coupled_batch_size: 2,
+                ..MultiFidelityConfig::default()
+            },
+        )
+        .unwrap();
+    assert!(sum.initial_flow_loss.is_finite());
+    assert!(sum.final_flow_loss.is_finite());
+    assert!(sum.final_ratio_loss.is_finite());
+}
+
+#[test]
+fn cap_block_csir_rejects_nonconforming_adapters() {
+    enum BadMode {
+        Empty,
+        WrongCount,
+        WrongDim,
+        DisplacedIncumbent,
+    }
+    struct BadAdapter(BadMode);
+    impl ExternalProposalAdapter for BadAdapter {
+        fn dim(&self) -> usize {
+            2
+        }
+        fn scope(&self) -> ProposalScope {
+            ProposalScope::Global
+        }
+        fn sample(
+            &self,
+            _n: usize,
+            _context: ProposalContext<'_>,
+            _rng: &mut Substream,
+        ) -> Result<Vec<Vec<f64>>, numenomics_sbi::SbiError> {
+            Ok(vec![])
+        }
+        fn log_prob(&self, _theta: &[f64], _context: ProposalContext<'_>) -> Option<f64> {
+            Some(0.0)
+        }
+        fn trained_prior_log_prob(&self, _theta: &[f64]) -> Option<f64> {
+            None
+        }
+        fn sample_and_log_prob_with_incumbent(
+            &self,
+            incumbent: &[f64],
+            _n_fresh: usize,
+            _context: ProposalContext<'_>,
+            _rng: &mut Substream,
+        ) -> Result<(Vec<Vec<f64>>, Option<Vec<f64>>), numenomics_sbi::SbiError> {
+            match self.0 {
+                BadMode::Empty => Ok((vec![], Some(vec![]))),
+                BadMode::WrongCount => Ok((vec![incumbent.to_vec()], Some(vec![0.0]))),
+                BadMode::WrongDim => {
+                    Ok((vec![incumbent.to_vec(), vec![0.0]], Some(vec![0.0, 0.0])))
+                }
+                BadMode::DisplacedIncumbent => Ok((
+                    vec![vec![99.0, 99.0], incumbent.to_vec()],
+                    Some(vec![0.0, 0.0]),
+                )),
+            }
+        }
+    }
+
+    let ctx = ProposalContext::block(0, &[0.0], &[0.0]);
+    let inc = [1.0, 2.0];
+    for mode in [
+        BadMode::Empty,
+        BadMode::WrongCount,
+        BadMode::WrongDim,
+        BadMode::DisplacedIncumbent,
+    ] {
+        let mut rng = Substream::new(1, PhaseDomain::Production, 0, 0);
+        let res = block_csir_step(
+            &inc,
+            Some(-1.0),
+            2,
+            &BadAdapter(mode),
+            ctx,
+            |_| Ok(EvalOutcome::Finite(-1.0)),
+            &mut rng,
+        );
+        assert!(res.is_err(), "nonconforming adapter must be rejected");
+    }
 }
