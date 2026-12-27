@@ -1,0 +1,16 @@
+//! Consolidated integration test suite (single binary to eliminate redundant
+//! LLVM codegen, linking, and target/ disk bloat across test targets).
+
+mod fp_stabilize;
+mod golden_corpus;
+mod hmm_marginal;
+mod issue_216;
+mod issue_241;
+mod pass4_noncentered;
+mod pass4_soundness;
+mod pass5_hygiene_and_nesting;
+mod pass_pipeline;
+mod plan_cache;
+mod runtime_soundness;
+mod varying_slopes;
+mod wave3_stability_and_opts;
