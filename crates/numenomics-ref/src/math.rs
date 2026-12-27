@@ -726,16 +726,82 @@ pub fn dirichlet_logp(x: &[f64], alpha: &[f64], site: SourceSpan) -> Outcome {
     }
 }
 
+const MATRIX_STRUCTURE_TOL: f64 = 1e-8;
+
+fn check_symmetric_covariance(
+    n: usize,
+    cov: &[f64],
+    label: &str,
+    site: SourceSpan,
+) -> Result<(), Outcome> {
+    if cov.iter().any(|v| !v.is_finite()) {
+        return Err(Outcome::Fault {
+            site,
+            kind: FaultKind::NaN,
+            message: format!("non-finite entry in {label} covariance matrix"),
+        });
+    }
+    for i in 0..n {
+        for j in (i + 1)..n {
+            let upper = cov[i * n + j];
+            let lower = cov[j * n + i];
+            let scale = 1.0 + upper.abs().max(lower.abs());
+            if (upper - lower).abs() > MATRIX_STRUCTURE_TOL * scale {
+                return Err(Outcome::OutsideSupport);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_lower_triangular_chol(
+    n: usize,
+    chol: &[f64],
+    label: &str,
+    site: SourceSpan,
+) -> Result<(), Outcome> {
+    if chol.iter().any(|v| !v.is_finite()) {
+        return Err(Outcome::Fault {
+            site,
+            kind: FaultKind::NaN,
+            message: format!("non-finite entry in {label} Cholesky factor"),
+        });
+    }
+    for i in 0..n {
+        if chol[i * n + i] <= 0.0 {
+            return Err(Outcome::OutsideSupport);
+        }
+        for j in (i + 1)..n {
+            let upper = chol[i * n + j];
+            let diag_scale = chol[i * n + i].abs().max(chol[j * n + j].abs());
+            if upper.abs() > MATRIX_STRUCTURE_TOL * (1.0 + diag_scale) {
+                return Err(Outcome::OutsideSupport);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Evaluates `mv_normal(mu, cov)` log-density directly via textbook Cholesky.
 #[must_use]
 pub fn mv_normal_logp(x: &[f64], mu: &[f64], cov: &[f64], site: SourceSpan) -> Outcome {
     let n = x.len();
-    if mu.len() != n || cov.len() != n * n {
+    if n == 0 || mu.len() != n || cov.len() != n * n {
         return Outcome::Fault {
             site,
             kind: FaultKind::DimensionMismatch,
             message: "mv_normal dimension mismatch".into(),
         };
+    }
+    if x.iter().any(|v| !v.is_finite()) || mu.iter().any(|v| !v.is_finite()) {
+        return Outcome::Fault {
+            site,
+            kind: FaultKind::NaN,
+            message: "non-finite input to mv_normal".into(),
+        };
+    }
+    if let Err(outcome) = check_symmetric_covariance(n, cov, "mv_normal", site) {
+        return outcome;
     }
     let Some(l) = cholesky_lower(n, cov) else {
         return Outcome::Fault {
@@ -771,21 +837,22 @@ pub fn mv_normal_logp(x: &[f64], mu: &[f64], cov: &[f64], site: SourceSpan) -> O
 #[must_use]
 pub fn mv_normal_chol_logp(x: &[f64], mu: &[f64], l: &[f64], site: SourceSpan) -> Outcome {
     let n = x.len();
-    if mu.len() != n || l.len() != n * n {
+    if n == 0 || mu.len() != n || l.len() != n * n {
         return Outcome::Fault {
             site,
             kind: FaultKind::DimensionMismatch,
             message: "mv_normal_chol dimension mismatch".into(),
         };
     }
-    for i in 0..n {
-        if l[i * n + i] <= 0.0 || !l[i * n + i].is_finite() {
-            return Outcome::Fault {
-                site,
-                kind: FaultKind::NonPositiveDefinite,
-                message: "mv_normal_chol diagonal must be strictly positive".into(),
-            };
-        }
+    if x.iter().any(|v| !v.is_finite()) || mu.iter().any(|v| !v.is_finite()) {
+        return Outcome::Fault {
+            site,
+            kind: FaultKind::NaN,
+            message: "non-finite input to mv_normal_chol".into(),
+        };
+    }
+    if let Err(outcome) = check_lower_triangular_chol(n, l, "mv_normal_chol", site) {
+        return outcome;
     }
     let diff: Vec<f64> = x.iter().zip(mu).map(|(&xi, &mi)| xi - mi).collect();
     let Some(y) = solve_lower(n, l, &diff) else {
@@ -854,16 +921,15 @@ pub fn mv_student_t_logp(x: &[f64], nu: f64, mu: &[f64], cov: &[f64], site: Sour
             message: "mv_student_t dimension mismatch".into(),
         };
     }
-    if !nu.is_finite()
-        || x.iter().any(|v| !v.is_finite())
-        || mu.iter().any(|v| !v.is_finite())
-        || cov.iter().any(|v| !v.is_finite())
-    {
+    if !nu.is_finite() || x.iter().any(|v| !v.is_finite()) || mu.iter().any(|v| !v.is_finite()) {
         return Outcome::Fault {
             site,
             kind: FaultKind::NaN,
             message: "non-finite input to mv_student_t".into(),
         };
+    }
+    if let Err(outcome) = check_symmetric_covariance(n, cov, "mv_student_t", site) {
+        return outcome;
     }
     if nu <= 0.0 {
         return Outcome::OutsideSupport;
@@ -921,13 +987,15 @@ pub fn mv_normal_mix_logp(
             .iter()
             .any(|v| v.is_nan() || (v.is_infinite() && v.is_sign_positive()))
         || mu.iter().any(|v| !v.is_finite())
-        || cov.iter().any(|v| !v.is_finite())
     {
         return Outcome::Fault {
             site,
             kind: FaultKind::NaN,
             message: "non-finite input to mv_normal_mix".into(),
         };
+    }
+    if let Err(outcome) = check_symmetric_covariance(dim, cov, "mv_normal_mix", site) {
+        return outcome;
     }
     let Some(chol) = cholesky_lower(dim, cov) else {
         return Outcome::Fault {
@@ -987,13 +1055,15 @@ pub fn mv_student_t_mix_logp(
             .iter()
             .any(|v| v.is_nan() || (v.is_infinite() && v.is_sign_positive()))
         || mu.iter().any(|v| !v.is_finite())
-        || cov.iter().any(|v| !v.is_finite())
     {
         return Outcome::Fault {
             site,
             kind: FaultKind::NaN,
             message: "non-finite input to mv_student_t_mix".into(),
         };
+    }
+    if let Err(outcome) = check_symmetric_covariance(dim, cov, "mv_student_t_mix", site) {
+        return outcome;
     }
     if nu <= 0.0 {
         return Outcome::OutsideSupport;

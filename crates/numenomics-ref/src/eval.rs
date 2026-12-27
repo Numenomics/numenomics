@@ -2491,6 +2491,13 @@ fn eval_density_kernel(
             let xs = args[0].to_f64_vec(site)?;
             let mus = args[1].to_f64_vec(site)?;
             let sds = args[2].to_f64_vec(site)?;
+            if xs.is_empty() || mus.is_empty() || sds.is_empty() {
+                return Err(Outcome::Fault {
+                    site,
+                    kind: FaultKind::DimensionMismatch,
+                    message: "normal_lpdf arguments must be non-empty".into(),
+                });
+            }
             let n = xs.len().max(mus.len()).max(sds.len());
             for (label, len) in [("x", xs.len()), ("mu", mus.len()), ("sigma", sds.len())] {
                 if len != 1 && len != n {

@@ -733,3 +733,579 @@ model bad_dims[D, E](mu: real[E], S: real[D, D]) {
         "expected DimMismatch, got: {errs:?}"
     );
 }
+
+#[test]
+fn normal_lpdf_rejects_transposed_dim_order_and_accepts_matching_order() {
+    let reg = ModuleRegistry::new();
+
+    // P1-1 reproducer: `x[A, B]` vs `mu[B, A]` MUST fail Pass 0 with `DimMismatch`.
+    let transposed_src = r"
+model normal_transposed[A, B](x: real[A, B], mu: real[B, A]) {
+    sigma: positive ~ half_normal(2.0)
+    potential(sigma) += normal_lpdf(x, mu, sigma)
+}
+";
+    let err = compile_source(transposed_src, &reg, Some("normal_transposed"))
+        .expect_err("Pass 0 must reject transposed dims [A, B] vs [B, A] in normal_lpdf");
+    assert!(
+        err.to_string().contains("DimMismatch"),
+        "expected DimMismatch for transposed dims, got: {err}"
+    );
+
+    // Matching ordered dims `[A, B]` and `[A, B]` MUST compile and achieve exact parity + FD.
+    let ordered_src = r"
+model normal_ordered[A, B](x: real[A, B], mu: real[A, B]) {
+    sigma: positive ~ half_normal(2.0)
+    potential(sigma) += normal_lpdf(x, mu, sigma)
+}
+";
+    let bound = BoundData::new()
+        .with_dim("A", 2)
+        .with_dim("B", 3)
+        .with_reals("x", vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0])
+        .with_reals("mu", vec![0.5, 2.5, 2.0, 4.5, 4.0, 5.5]);
+    let data = DataEnv::new()
+        .with_dim("A", 2)
+        .with_dim("B", 3)
+        .with_reals("x", vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0])
+        .with_reals("mu", vec![0.5, 2.5, 2.0, 4.5, 4.0, 5.5]);
+    assert_parity_and_fd(
+        ordered_src,
+        "normal_ordered",
+        &bound,
+        &data,
+        &[vec![0.0], vec![0.4]],
+        1e-10,
+        1e-6,
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn asymmetric_and_nan_upper_triangle_rejected_in_both_evaluators() {
+    let reg = ModuleRegistry::new();
+    let asym = vec![1.0, 100.0, 0.0, 1.0];
+    let nan_upper = vec![1.0, f64::NAN, 0.0, 1.0];
+    let log_w = vec![0.5_f64.ln(), 0.5_f64.ln()];
+    let mix_mu = vec![0.0, 0.0, 1.0, -1.0];
+
+    // 1. Constant/data matrices for all 5 matrix kernels:
+    //    `[[1, 100], [0, 1]]` -> `OutsideSupport` in BOTH `RefInterpreter` and `CompiledDensity`;
+    //    `[[1, NaN], [0, 1]]` -> rejected (never `Outcome::Finite`) in BOTH.
+    let cases: [(&str, &str); 5] = [
+        (
+            "mv_norm_const",
+            r"
+model mv_norm_const[D](mu: real[D], M: real[D, D]) {
+    x: real[D] ~ flat()
+    potential(x) += mv_normal_lpdf(x, mu, M)
+}
+",
+        ),
+        (
+            "mv_chol_const",
+            r"
+model mv_chol_const[D](mu: real[D], M: real[D, D]) {
+    x: real[D] ~ flat()
+    potential(x) += mv_normal_chol_lpdf(x, mu, M)
+}
+",
+        ),
+        (
+            "mv_t_const",
+            r"
+model mv_t_const[D](nu: positive, mu: real[D], M: real[D, D]) {
+    x: real[D] ~ flat()
+    potential(x) += mv_student_t_lpdf(x, nu, mu, M)
+}
+",
+        ),
+        (
+            "mv_mix_const",
+            r"
+model mv_mix_const[D, K](log_w: real[K], mu: real[K, D], M: real[D, D]) {
+    x: real[D] ~ flat()
+    potential(x) += mv_normal_mix_lpdf(x, log_w, mu, M)
+}
+",
+        ),
+        (
+            "mv_t_mix_const",
+            r"
+model mv_t_mix_const[D, K](log_w: real[K], nu: positive, mu: real[K, D], M: real[D, D]) {
+    x: real[D] ~ flat()
+    potential(x) += mv_student_t_mix_lpdf(x, log_w, nu, mu, M)
+}
+",
+        ),
+    ];
+
+    for (name, src) in cases {
+        let model = compile_source(src, &reg, Some(name)).expect("compile");
+        let plan = compile_plan(&model, CompileOptions::default()).expect("plan");
+
+        let mut bound_asym = BoundData::new()
+            .with_dim("D", 2)
+            .with_reals("M", asym.clone());
+        let mut data_asym = DataEnv::new()
+            .with_dim("D", 2)
+            .with_reals("M", asym.clone());
+        let mut bound_nan = BoundData::new()
+            .with_dim("D", 2)
+            .with_reals("M", nan_upper.clone());
+        let mut data_nan = DataEnv::new()
+            .with_dim("D", 2)
+            .with_reals("M", nan_upper.clone());
+
+        if name.contains("mix") {
+            bound_asym = bound_asym
+                .with_dim("K", 2)
+                .with_reals("log_w", log_w.clone())
+                .with_reals("mu", mix_mu.clone());
+            data_asym = data_asym
+                .with_dim("K", 2)
+                .with_reals("log_w", log_w.clone())
+                .with_reals("mu", mix_mu.clone());
+            bound_nan = bound_nan
+                .with_dim("K", 2)
+                .with_reals("log_w", log_w.clone())
+                .with_reals("mu", mix_mu.clone());
+            data_nan = data_nan
+                .with_dim("K", 2)
+                .with_reals("log_w", log_w.clone())
+                .with_reals("mu", mix_mu.clone());
+        } else {
+            bound_asym = bound_asym.with_reals("mu", vec![0.0, 0.0]);
+            data_asym = data_asym.with_reals("mu", vec![0.0, 0.0]);
+            bound_nan = bound_nan.with_reals("mu", vec![0.0, 0.0]);
+            data_nan = data_nan.with_reals("mu", vec![0.0, 0.0]);
+        }
+        if name.contains("_t_") {
+            bound_asym = bound_asym.with_reals("nu", vec![4.0]);
+            data_asym = data_asym.with_reals("nu", vec![4.0]);
+            bound_nan = bound_nan.with_reals("nu", vec![4.0]);
+            data_nan = data_nan.with_reals("nu", vec![4.0]);
+        }
+
+        // Asymmetric `[[1, 100], [0, 1]]`: MUST be `OutsideSupport` in BOTH evaluators.
+        let post = ReducedPosterior::bind(plan.clone(), &bound_asym).expect("bind asym");
+        let mut ev = post.evaluator();
+        let q = [0.0, 0.0];
+        let mut g = [0.0, 0.0];
+        let compiled_out = ev.value_grad(&q, &mut g);
+        assert!(
+            matches!(compiled_out, Outcome::OutsideSupport),
+            "{name} compiled asym must be OutsideSupport, got {compiled_out:?}"
+        );
+        let ref_out = ref_unconstrained_lp(&model, &post, &data_asym, &q);
+        assert!(
+            matches!(ref_out, Outcome::OutsideSupport),
+            "{name} ref asym must be OutsideSupport, got {ref_out:?}"
+        );
+
+        // `[[1, NaN], [0, 1]]`: `RefInterpreter` faults with `NaN`; `CompiledDensity` rejects at bind.
+        let params = ParamEnv::new().with_reals("x", vec![0.0, 0.0]);
+        let ref_nan = RefInterpreter::new(&model).eval_log_density(&data_nan, &params);
+        assert!(
+            !matches!(ref_nan, Outcome::Finite(_)),
+            "{name} ref NaN upper triangle must not be finite, got {ref_nan:?}"
+        );
+        assert!(
+            ReducedPosterior::bind(plan, &bound_nan).is_err(),
+            "{name} compiled bind must reject NaN data matrix"
+        );
+    }
+
+    // 2. Dynamic parameter matrices for all 5 kernels:
+    //    tests both runtime asymmetric `[[1, 100], [0, 1]]` AND runtime upper-triangle `NaN`
+    //    via `M = I + E_01 * upper_expr` (`upper_expr = log(a)` at `a = -1.0` -> `NaN`!).
+    let dyn_cases: [(&str, &str); 5] = [
+        (
+            "dyn_mv_norm",
+            r"
+model dyn_mv_norm[D](mu: real[D], base: real[D, D], e01: real[D, D]) {
+    x: real[D] ~ flat()
+    a ~ flat()
+    M = base + log(a) * e01
+    potential(x, a) += mv_normal_lpdf(x, mu, M)
+}
+",
+        ),
+        (
+            "dyn_mv_chol",
+            r"
+model dyn_mv_chol[D](mu: real[D], base: real[D, D], e01: real[D, D]) {
+    x: real[D] ~ flat()
+    a ~ flat()
+    M = base + log(a) * e01
+    potential(x, a) += mv_normal_chol_lpdf(x, mu, M)
+}
+",
+        ),
+        (
+            "dyn_mv_t",
+            r"
+model dyn_mv_t[D](nu: positive, mu: real[D], base: real[D, D], e01: real[D, D]) {
+    x: real[D] ~ flat()
+    a ~ flat()
+    M = base + log(a) * e01
+    potential(x, a) += mv_student_t_lpdf(x, nu, mu, M)
+}
+",
+        ),
+        (
+            "dyn_mv_mix",
+            r"
+model dyn_mv_mix[D, K](log_w: real[K], mu: real[K, D], base: real[D, D], e01: real[D, D]) {
+    x: real[D] ~ flat()
+    a ~ flat()
+    M = base + log(a) * e01
+    potential(x, a) += mv_normal_mix_lpdf(x, log_w, mu, M)
+}
+",
+        ),
+        (
+            "dyn_mv_t_mix",
+            r"
+model dyn_mv_t_mix[D, K](log_w: real[K], nu: positive, mu: real[K, D], base: real[D, D], e01: real[D, D]) {
+    x: real[D] ~ flat()
+    a ~ flat()
+    M = base + log(a) * e01
+    potential(x, a) += mv_student_t_mix_lpdf(x, log_w, nu, mu, M)
+}
+",
+        ),
+    ];
+
+    let eye = vec![1.0, 0.0, 0.0, 1.0];
+    let e01 = vec![0.0, 1.0, 0.0, 0.0];
+    for (name, src) in dyn_cases {
+        let model = compile_source(src, &reg, Some(name)).expect("compile");
+        let plan = compile_plan(&model, CompileOptions::default()).expect("plan");
+        let mut bound = BoundData::new()
+            .with_dim("D", 2)
+            .with_reals("base", eye.clone())
+            .with_reals("e01", e01.clone());
+        let mut data = DataEnv::new()
+            .with_dim("D", 2)
+            .with_reals("base", eye.clone())
+            .with_reals("e01", e01.clone());
+        if name.contains("mix") {
+            bound = bound
+                .with_dim("K", 2)
+                .with_reals("log_w", log_w.clone())
+                .with_reals("mu", mix_mu.clone());
+            data = data
+                .with_dim("K", 2)
+                .with_reals("log_w", log_w.clone())
+                .with_reals("mu", mix_mu.clone());
+        } else {
+            bound = bound.with_reals("mu", vec![0.0, 0.0]);
+            data = data.with_reals("mu", vec![0.0, 0.0]);
+        }
+        if name.contains("_t") {
+            bound = bound.with_reals("nu", vec![4.0]);
+            data = data.with_reals("nu", vec![4.0]);
+        }
+
+        let post = ReducedPosterior::bind(plan, &bound).expect("bind dyn");
+        let mut ev = post.evaluator();
+        let mut g = [0.0; 3];
+
+        // Valid point: `a = 1.0` -> `log(1.0) = 0.0` -> `M = I` -> exact finite parity!
+        let q_valid = [0.2, -0.3, 1.0];
+        let Outcome::Finite(c_lp) = ev.value_grad(&q_valid, &mut g) else {
+            panic!("{name}: expected finite compiled logp at valid M=I");
+        };
+        let Outcome::Finite(r_lp) = ref_unconstrained_lp(&model, &post, &data, &q_valid) else {
+            panic!("{name}: expected finite ref logp at valid M=I");
+        };
+        assert!(
+            (c_lp - r_lp).abs() < 1e-10,
+            "{name} valid parity mismatch: compiled={c_lp} ref={r_lp}"
+        );
+
+        // Runtime asymmetric: `a = exp(100.0)`? Use `a = 10.0` -> `log(10.0) = 2.302585` in upper triangle!
+        let q_asym = [0.0, 0.0, 10.0];
+        let c_asym = ev.value_grad(&q_asym, &mut g);
+        let r_asym = ref_unconstrained_lp(&model, &post, &data, &q_asym);
+        assert!(
+            matches!(c_asym, Outcome::OutsideSupport),
+            "{name} dynamic asym compiled must be OutsideSupport, got {c_asym:?}"
+        );
+        assert!(
+            matches!(r_asym, Outcome::OutsideSupport),
+            "{name} dynamic asym ref must be OutsideSupport, got {r_asym:?}"
+        );
+
+        // Runtime NaN in upper triangle: `a = -1.0` -> `log(-1.0) = NaN`!
+        let q_nan = [0.0, 0.0, -1.0];
+        let c_nan = ev.value_grad(&q_nan, &mut g);
+        let r_nan = ref_unconstrained_lp(&model, &post, &data, &q_nan);
+        assert!(
+            !matches!(c_nan, Outcome::Finite(_)),
+            "{name} dynamic NaN upper triangle compiled must not be finite, got {c_nan:?}"
+        );
+        assert!(
+            !matches!(r_nan, Outcome::Finite(_)),
+            "{name} dynamic NaN upper triangle ref must not be finite, got {r_nan:?}"
+        );
+    }
+
+    // 3. Valid dynamic symmetric covariance preserves exact analytic gradients against FD.
+    let dyn_sym_src = r"
+model dyn_sym_cov[D](mu: real[D], base: real[D, D], offdiag: real[D, D]) {
+    x: real[D] ~ flat()
+    rho: interval(-0.8, 0.8) ~ normal(0.0, 1.0)
+    Sigma = base + rho * offdiag
+    potential(x, rho) += mv_normal_lpdf(x, mu, Sigma)
+}
+";
+    let bound = BoundData::new()
+        .with_dim("D", 2)
+        .with_reals("mu", vec![0.1, -0.2])
+        .with_reals("base", vec![1.2, 0.0, 0.0, 0.9])
+        .with_reals("offdiag", vec![0.0, 1.0, 1.0, 0.0]);
+    let data = DataEnv::new()
+        .with_dim("D", 2)
+        .with_reals("mu", vec![0.1, -0.2])
+        .with_reals("base", vec![1.2, 0.0, 0.0, 0.9])
+        .with_reals("offdiag", vec![0.0, 1.0, 1.0, 0.0]);
+    assert_parity_and_fd(
+        dyn_sym_src,
+        "dyn_sym_cov",
+        &bound,
+        &data,
+        &[vec![0.4, -0.5, 0.3], vec![-0.2, 0.7, -0.5]],
+        1e-10,
+        1e-6,
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn nonpositive_sigma_nu_diag_and_empty_dims_rejected_consistently() {
+    let reg = ModuleRegistry::new();
+
+    // 1. `normal_lpdf` with `sigma <= 0` -> `OutsideSupport` in BOTH evaluators.
+    let bad_sd_src = r"
+model bad_sd() {
+    x ~ flat()
+    sd ~ flat()
+    potential(x, sd) += normal_lpdf(x, 0.0, sd)
+}
+";
+    let model = compile_source(bad_sd_src, &reg, Some("bad_sd")).expect("compile");
+    let plan = compile_plan(&model, CompileOptions::default()).expect("plan");
+    let post = ReducedPosterior::bind(plan, &BoundData::new()).expect("bind");
+    let mut ev = post.evaluator();
+    for bad_sd in [0.0, -1.5] {
+        let q = [0.2, bad_sd];
+        let mut g = [0.0, 0.0];
+        assert!(matches!(ev.value_grad(&q, &mut g), Outcome::OutsideSupport));
+        assert!(matches!(
+            ref_unconstrained_lp(&model, &post, &DataEnv::new(), &q),
+            Outcome::OutsideSupport
+        ));
+    }
+
+    // 2. `mv_student_t_lpdf` and `mv_student_t_mix_lpdf` with `nu <= 0` -> `OutsideSupport` in BOTH.
+    let bad_nu_t_src = r"
+model bad_nu_t[D](mu: real[D], Sigma: real[D, D]) {
+    x: real[D] ~ flat()
+    nu ~ flat()
+    potential(x, nu) += mv_student_t_lpdf(x, nu, mu, Sigma)
+}
+";
+    let eye = vec![1.0, 0.0, 0.0, 1.0];
+    let bound_t = BoundData::new()
+        .with_dim("D", 2)
+        .with_reals("mu", vec![0.0, 0.0])
+        .with_reals("Sigma", eye.clone());
+    let data_t = DataEnv::new()
+        .with_dim("D", 2)
+        .with_reals("mu", vec![0.0, 0.0])
+        .with_reals("Sigma", eye.clone());
+    let model_t = compile_source(bad_nu_t_src, &reg, Some("bad_nu_t")).expect("compile");
+    let post_t = ReducedPosterior::bind(
+        compile_plan(&model_t, CompileOptions::default()).expect("plan"),
+        &bound_t,
+    )
+    .expect("bind");
+    let mut ev_t = post_t.evaluator();
+    for bad_nu in [0.0, -3.0] {
+        let q = [0.1, -0.2, bad_nu];
+        let mut g = [0.0; 3];
+        assert!(matches!(
+            ev_t.value_grad(&q, &mut g),
+            Outcome::OutsideSupport
+        ));
+        assert!(matches!(
+            ref_unconstrained_lp(&model_t, &post_t, &data_t, &q),
+            Outcome::OutsideSupport
+        ));
+    }
+
+    let bad_nu_mix_src = r"
+model bad_nu_mix[D, K](log_w: real[K], mu: real[K, D], Sigma: real[D, D]) {
+    x: real[D] ~ flat()
+    nu ~ flat()
+    potential(x, nu) += mv_student_t_mix_lpdf(x, log_w, nu, mu, Sigma)
+}
+";
+    let bound_m = BoundData::new()
+        .with_dim("D", 2)
+        .with_dim("K", 2)
+        .with_reals("log_w", vec![0.5_f64.ln(), 0.5_f64.ln()])
+        .with_reals("mu", vec![0.0, 0.0, 1.0, -1.0])
+        .with_reals("Sigma", eye.clone());
+    let data_m = DataEnv::new()
+        .with_dim("D", 2)
+        .with_dim("K", 2)
+        .with_reals("log_w", vec![0.5_f64.ln(), 0.5_f64.ln()])
+        .with_reals("mu", vec![0.0, 0.0, 1.0, -1.0])
+        .with_reals("Sigma", eye);
+    let model_m = compile_source(bad_nu_mix_src, &reg, Some("bad_nu_mix")).expect("compile");
+    let post_m = ReducedPosterior::bind(
+        compile_plan(&model_m, CompileOptions::default()).expect("plan"),
+        &bound_m,
+    )
+    .expect("bind");
+    let mut ev_m = post_m.evaluator();
+    for bad_nu in [0.0, -2.5] {
+        let q = [0.1, -0.2, bad_nu];
+        let mut g = [0.0; 3];
+        assert!(matches!(
+            ev_m.value_grad(&q, &mut g),
+            Outcome::OutsideSupport
+        ));
+        assert!(matches!(
+            ref_unconstrained_lp(&model_m, &post_m, &data_m, &q),
+            Outcome::OutsideSupport
+        ));
+    }
+
+    // 3. `mv_normal_chol_lpdf` with non-positive diagonal -> `OutsideSupport` in BOTH.
+    let bad_diag_src = r"
+model bad_chol_diag[D](mu: real[D], L: real[D, D]) {
+    x: real[D] ~ flat()
+    potential(x) += mv_normal_chol_lpdf(x, mu, L)
+}
+";
+    let model_c = compile_source(bad_diag_src, &reg, Some("bad_chol_diag")).expect("compile");
+    let bound_c = BoundData::new()
+        .with_dim("D", 2)
+        .with_reals("mu", vec![0.0, 0.0])
+        .with_reals("L", vec![-1.0, 0.0, 0.0, 1.0]);
+    let data_c = DataEnv::new()
+        .with_dim("D", 2)
+        .with_reals("mu", vec![0.0, 0.0])
+        .with_reals("L", vec![-1.0, 0.0, 0.0, 1.0]);
+    let post_c = ReducedPosterior::bind(
+        compile_plan(&model_c, CompileOptions::default()).expect("plan"),
+        &bound_c,
+    )
+    .expect("bind");
+    let mut ev_c = post_c.evaluator();
+    let mut g = [0.0, 0.0];
+    assert!(matches!(
+        ev_c.value_grad(&[0.0, 0.0], &mut g),
+        Outcome::OutsideSupport
+    ));
+    assert!(matches!(
+        ref_unconstrained_lp(&model_c, &post_c, &data_c, &[0.0, 0.0]),
+        Outcome::OutsideSupport
+    ));
+
+    // 4. Empty dims (`D == 0` / `K == 0`) rejected in BOTH `RefInterpreter` and `CompiledDensity`.
+    {
+        let empty_norm_src = r"
+model empty_norm[D](y: real[D]) {
+    s: positive ~ half_normal(1.0)
+    potential(s) += normal_lpdf(y, 0.0, s)
+}
+";
+        let empty_model =
+            compile_source(empty_norm_src, &reg, Some("empty_norm")).expect("compile");
+        let empty_plan = compile_plan(&empty_model, CompileOptions::default()).expect("plan");
+        let empty_bound = BoundData::new().with_dim("D", 0).with_reals("y", vec![]);
+        let empty_data = DataEnv::new().with_dim("D", 0).with_reals("y", vec![]);
+        assert!(ReducedPosterior::bind(empty_plan, &empty_bound).is_err());
+        assert!(matches!(
+            RefInterpreter::new(&empty_model)
+                .eval_log_density(&empty_data, &ParamEnv::new().with_reals("s", vec![1.0])),
+            Outcome::Fault {
+                kind: numenomics_model::FaultKind::DimensionMismatch,
+                ..
+            }
+        ));
+    }
+
+    {
+        let empty_mv_src = r"
+model empty_mv[D](mu: real[D], Sigma: real[D, D]) {
+    x: real[D] ~ flat()
+    s: positive ~ half_normal(1.0)
+    potential(x, s) += mv_normal_lpdf(x, mu, Sigma)
+}
+";
+        let empty_model = compile_source(empty_mv_src, &reg, Some("empty_mv")).expect("compile");
+        let empty_plan = compile_plan(&empty_model, CompileOptions::default()).expect("plan");
+        let empty_bound = BoundData::new()
+            .with_dim("D", 0)
+            .with_reals("mu", vec![])
+            .with_reals("Sigma", vec![]);
+        let empty_data = DataEnv::new()
+            .with_dim("D", 0)
+            .with_reals("mu", vec![])
+            .with_reals("Sigma", vec![]);
+        assert!(ReducedPosterior::bind(empty_plan, &empty_bound).is_err());
+        assert!(matches!(
+            RefInterpreter::new(&empty_model).eval_log_density(
+                &empty_data,
+                &ParamEnv::new()
+                    .with_reals("x", vec![])
+                    .with_reals("s", vec![1.0])
+            ),
+            Outcome::Fault {
+                kind: numenomics_model::FaultKind::DimensionMismatch,
+                ..
+            }
+        ));
+    }
+
+    {
+        let empty_mix_k_src = r"
+model empty_mix_k[D, K](log_w: real[K], mu: real[K, D], Sigma: real[D, D]) {
+    x: real[D] ~ flat()
+    potential(x) += mv_normal_mix_lpdf(x, log_w, mu, Sigma)
+}
+";
+        let empty_model =
+            compile_source(empty_mix_k_src, &reg, Some("empty_mix_k")).expect("compile");
+        let empty_plan = compile_plan(&empty_model, CompileOptions::default()).expect("plan");
+        let empty_bound = BoundData::new()
+            .with_dim("D", 2)
+            .with_dim("K", 0)
+            .with_reals("log_w", vec![])
+            .with_reals("mu", vec![])
+            .with_reals("Sigma", vec![1.0, 0.0, 0.0, 1.0]);
+        let empty_data = DataEnv::new()
+            .with_dim("D", 2)
+            .with_dim("K", 0)
+            .with_reals("log_w", vec![])
+            .with_reals("mu", vec![])
+            .with_reals("Sigma", vec![1.0, 0.0, 0.0, 1.0]);
+        assert!(ReducedPosterior::bind(empty_plan, &empty_bound).is_err());
+        assert!(matches!(
+            RefInterpreter::new(&empty_model).eval_log_density(
+                &empty_data,
+                &ParamEnv::new().with_reals("x", vec![0.0, 0.0])
+            ),
+            Outcome::Fault {
+                kind: numenomics_model::FaultKind::DimensionMismatch,
+                ..
+            }
+        ));
+    }
+}

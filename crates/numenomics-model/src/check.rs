@@ -1554,7 +1554,7 @@ impl<'a> Checker<'a> {
                 for t in arg_tys {
                     if !t.dims.is_empty() {
                         if let Some(prev) = common_dims {
-                            if !dims_equal(prev, &t.dims) {
+                            if prev != t.dims.as_slice() {
                                 self.err(
                                     CheckErrorKind::DimMismatch,
                                     span,
