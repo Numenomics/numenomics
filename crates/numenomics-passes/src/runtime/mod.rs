@@ -40,6 +40,32 @@ use numenomics_model::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Prefix for structured `Facts::notes` entries identifying Pass 5 non-centering auxiliaries.
+pub const PASS5_AUX_FACT_PREFIX: &str = "pass5_aux:";
+
+/// Extracts the exact set of Pass 5 non-centering auxiliary variable names recorded in `facts`.
+#[must_use]
+pub fn pass5_auxiliary_names(facts: &Facts) -> BTreeSet<String> {
+    facts
+        .notes
+        .iter()
+        .filter_map(|note| note.strip_prefix(PASS5_AUX_FACT_PREFIX).map(str::to_owned))
+        .collect()
+}
+
+fn build_posterior_facts(plan: &CompiledPlan, data: &BoundData) -> Facts {
+    let mut notes = Vec::with_capacity(1 + plan.non_centerings.len());
+    notes.push(plan.explain(&data.dim_sizes));
+    for nc in &plan.non_centerings {
+        notes.push(format!("{PASS5_AUX_FACT_PREFIX}{}", nc.non_centered_name));
+    }
+    Facts {
+        plate_count: plan.model.dims.len(),
+        has_discrete_latents: false,
+        notes,
+    }
+}
+
 /// Bound concrete data for executing a [`CompiledPlan`].
 #[derive(Debug, Clone, Default)]
 pub struct BoundData {
@@ -168,6 +194,10 @@ impl ReducedPosterior {
             }
         }
 
+        for nc in &plan.non_centerings {
+            verify_nc_matches_post_det(&plan.post_constrained, nc)?;
+        }
+
         // Try the zero-overhead specialized fast path first when all deterministics are
         // Pass 5 non-centering bindings; fall back seamlessly to `CompiledDensity` lowering
         // for arbitrary surviving factors, vector/matrix latents, dependent bounds, GPs,
@@ -265,21 +295,9 @@ impl ReducedPosterior {
             unconstrained,
         };
 
-        // Pass 5 non-centering reconstruction descriptors (log-density & grad are inside `lowered`).
-        let mut nc_blocks = Vec::with_capacity(plan.non_centerings.len());
-        for nc in &plan.non_centerings {
-            let group_count = resolve_dim_len_checked(&plan.model, nc.plate_dim, &data.dim_sizes)?;
-            let z_offset = var_c_offset_map[&nc.non_centered_var];
-            let loc = resolve_scalar_expr(&plan, nc.loc, &var_c_offset_map, data)?;
-            let scale = resolve_scalar_expr(&plan, nc.scale, &var_c_offset_map, data)?;
-            nc_blocks.push(NonCenterBlock {
-                centered_name: nc.centered_name.clone(),
-                z_offset,
-                group_count,
-                loc,
-                scale,
-            });
-        }
+        // Pass 5 non-centering reconstruction & Jacobian are compiled directly inside
+        // `lowered.nc_recon` (handling both scalar and nested/plate-indexed `loc`/`scale`).
+        let nc_blocks = Vec::new();
 
         // Bind any Pass 3 HMM and Pass 4 1D/MV blocks for hybrid models.
         let hmm_blocks = bind_hmm_blocks(&plan, &var_c_offset_map, data)?;
@@ -329,11 +347,7 @@ impl ReducedPosterior {
         }
 
         let emits_eval = compile_emits_evaluator(&plan.model, data)?;
-        let facts = Facts {
-            plate_count: plan.model.dims.len(),
-            has_discrete_latents: false,
-            notes: vec![plan.explain(&data.dim_sizes)],
-        };
+        let facts = build_posterior_facts(&plan, data);
 
         Ok(Self {
             plan,
@@ -675,11 +689,7 @@ impl ReducedPosterior {
             mv_blocks.push(bind_mv_block(mv, &plan, &var_c_offset_map, data)?);
         }
 
-        let facts = Facts {
-            plate_count: plan.model.dims.len(),
-            has_discrete_latents: false,
-            notes: vec![plan.explain(&data.dim_sizes)],
-        };
+        let facts = build_posterior_facts(&plan, data);
 
         Ok(Self {
             plan,
@@ -770,6 +780,12 @@ impl ReducedPosterior {
     /// Returns an error string if `q` has wrong length or any scale is non-positive.
     pub fn non_center_jacobian(&self, q: &[f64]) -> Result<f64, String> {
         let (theta, _) = self.unconstrain_to_constrained(q)?;
+        if let Some(lowered) = &self.compiled_general {
+            return match &lowered.nc_recon {
+                Some(nc_recon) => nc_recon.eval_jacobian(&theta),
+                None => Ok(0.0),
+            };
+        }
         let mut jac = 0.0;
         for blk in &self.nc_blocks {
             let scale = blk.scale.eval(&theta);
@@ -1444,14 +1460,22 @@ impl Posterior for ReducedPosterior {
 
         // 1b. Exact deterministic reconstruction for Pass 5 non-centered blocks:
         //     theta[g] = loc + scale * z[g]
-        for blk in &self.nc_blocks {
-            let loc = blk.loc.eval(&theta);
-            let scale = blk.scale.eval(&theta);
-            let mut vals = Vec::with_capacity(blk.group_count);
-            for g in 0..blk.group_count {
-                vals.push(loc + scale * theta[blk.z_offset + g]);
+        if let Some(lowered) = &self.compiled_general {
+            if let Some(nc_recon) = &lowered.nc_recon {
+                for (name, vals) in nc_recon.eval_centered(&theta)? {
+                    draw.values.insert(name, vals);
+                }
             }
-            draw.values.insert(blk.centered_name.clone(), vals);
+        } else {
+            for blk in &self.nc_blocks {
+                let loc = blk.loc.eval(&theta);
+                let scale = blk.scale.eval(&theta);
+                let mut vals = Vec::with_capacity(blk.group_count);
+                for g in 0..blk.group_count {
+                    vals.push(loc + scale * theta[blk.z_offset + g]);
+                }
+                draw.values.insert(blk.centered_name.clone(), vals);
+            }
         }
 
         // 2. Exact conditional Gaussian reconstruction K(q, seed) for every eliminated block
@@ -1548,4 +1572,56 @@ const fn factor_kind_name(kind: &FactorKind) -> &'static str {
         FactorKind::Table { .. } => "Table",
         FactorKind::Potential { .. } => "Potential",
     }
+}
+
+fn verify_nc_matches_post_det(
+    density: &numenomics_model::Density<numenomics_model::Constrained>,
+    nc: &crate::non_center::NonCenterRewrite,
+) -> Result<(), String> {
+    let dv = density
+        .deterministic_vars
+        .iter()
+        .find(|v| v.id == nc.centered_var)
+        .ok_or_else(|| {
+            format!(
+                "missing certified deterministic binding for non-centered `{}`",
+                nc.centered_name
+            )
+        })?;
+    let init = dv.init.ok_or_else(|| {
+        format!(
+            "non-centered deterministic `{}` missing init expr",
+            nc.centered_name
+        )
+    })?;
+    let matches = matches!(
+        density.exprs.get(init).map(|n| &n.kind),
+        Some(ExprKind::Map {
+            op: numenomics_model::MapOp::Add,
+            args,
+        }) if args.len() == 2
+            && args[0] == nc.loc
+            && matches!(
+                density.exprs.get(args[1]).map(|n| &n.kind),
+                Some(ExprKind::Map {
+                    op: numenomics_model::MapOp::Mul,
+                    args: mul_args,
+                }) if mul_args.len() == 2
+                    && mul_args[0] == nc.scale
+                    && matches!(
+                        density.exprs.get(mul_args[1]).map(|n| &n.kind),
+                        Some(ExprKind::Atom {
+                            atom: Atom::Ref(vid),
+                            ..
+                        }) if *vid == nc.non_centered_var
+                    )
+            )
+    );
+    if !matches {
+        return Err(format!(
+            "non-centered metadata for `{}` diverges from certified deterministic init",
+            nc.centered_name
+        ));
+    }
+    Ok(())
 }

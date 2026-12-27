@@ -6,12 +6,12 @@ use crate::logquad::{
     BlockDiagElimination, derive_bijectors, eliminate_block_diag_logquad, skipped_logquad_decisions,
 };
 use crate::logquad_mv::{BlockDiagMvElimination, eliminate_block_diag_mv};
-use crate::non_center::{NonCenterRewrite, non_center_one};
+use crate::non_center::{NonCenterRewrite, non_center_one_with_reserved};
 use numenomics_cert::{CertError, ObsIndexSpec, RewriteCertificate, verify_certificate};
 use numenomics_model::{
-    BijectorKind, BijectorTerm, CheckError, Constrained, ContentHash, Decision, DecisionStatus,
-    Density, DimId, Evidence, Model, Rewrite, RuleId, Size, Support, Unconstrained, VarDecl,
-    check_model,
+    Atom, BijectorKind, BijectorTerm, CheckError, Constrained, ContentHash, Decision,
+    DecisionStatus, Density, DimId, Evidence, ExprKind, MapOp, Model, Rewrite, RuleId, Size,
+    Support, Unconstrained, VarDecl, check_model,
 };
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -191,6 +191,11 @@ impl CompiledPlan {
         }
         if cur.content_hash() != self.post_constrained.content_hash() {
             return Err(CertError::PostDensityHashMismatch);
+        }
+        // Verify that every Pass 5 `NonCenterRewrite` wrapper agrees verbatim with its
+        // certified `rewrite.post` deterministic binding and replacement state variable.
+        for nc in &self.non_centerings {
+            verify_non_center_wrapper_matches_post(nc)?;
         }
         Ok(steps)
     }
@@ -412,8 +417,14 @@ fn compile_with_passes(
                 predicted_cost: None,
             });
         }
+        let reserved_names: Vec<&str> = model
+            .vars
+            .iter()
+            .map(|v| v.name.as_str())
+            .chain(model.emits.iter().map(|e| e.name.as_str()))
+            .collect();
         let mut nc_done = Vec::new();
-        while let Some(nc) = non_center_one(&current, &nc_done)? {
+        while let Some(nc) = non_center_one_with_reserved(&current, &nc_done, &reserved_names)? {
             opts.admit(&nc.rewrite, &nc.certificate)?;
             nc_done.push(nc.non_centered_var);
             decisions.push(nc.rewrite.explain.clone());
@@ -452,6 +463,63 @@ fn compile_with_passes(
         optimize,
         coordinates,
     })
+}
+
+fn verify_non_center_wrapper_matches_post(nc: &NonCenterRewrite) -> Result<(), CertError> {
+    let post = &nc.rewrite.post;
+    let has_matching_z = post
+        .state_vars
+        .iter()
+        .any(|v| v.id == nc.non_centered_var && v.name == nc.non_centered_name);
+    if !has_matching_z {
+        return Err(CertError::InvalidNonCenter(format!(
+            "NonCenterRewrite `{}` does not match certified state var `{}`",
+            nc.centered_name, nc.non_centered_name
+        )));
+    }
+    let Some(binding) = post.deterministic_vars.last() else {
+        return Err(CertError::InvalidNonCenter(
+            "missing certified deterministic binding in NonCenterRewrite.rewrite.post".into(),
+        ));
+    };
+    if binding.id != nc.centered_var || binding.name != nc.centered_name {
+        return Err(CertError::InvalidNonCenter(format!(
+            "NonCenterRewrite `{}` does not match certified deterministic binding `{}`",
+            nc.centered_name, binding.name
+        )));
+    }
+    let matches_init = binding.init.is_some_and(|init| {
+        matches!(
+            post.exprs.get(init).map(|n| &n.kind),
+            Some(ExprKind::Map {
+                op: MapOp::Add,
+                args,
+            }) if args.len() == 2
+                && args[0] == nc.loc
+                && matches!(
+                    post.exprs.get(args[1]).map(|n| &n.kind),
+                    Some(ExprKind::Map {
+                        op: MapOp::Mul,
+                        args: mul_args,
+                    }) if mul_args.len() == 2
+                        && mul_args[0] == nc.scale
+                        && matches!(
+                            post.exprs.get(mul_args[1]).map(|n| &n.kind),
+                            Some(ExprKind::Atom {
+                                atom: Atom::Ref(vid),
+                                ..
+                            }) if *vid == nc.non_centered_var
+                        )
+                )
+        )
+    });
+    if !matches_init {
+        return Err(CertError::InvalidNonCenter(format!(
+            "NonCenterRewrite `{}` loc/scale does not match certified deterministic binding init",
+            nc.centered_name
+        )));
+    }
+    Ok(())
 }
 
 fn count_state_coords(

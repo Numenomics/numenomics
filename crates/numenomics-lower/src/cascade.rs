@@ -18,7 +18,8 @@ use numenomics_core::plan::{ExecutionDevice, InferencePlan};
 use numenomics_core::result::ResultPayload;
 use numenomics_diag::rhat::rank_split_rhat_and_bulk_ess;
 use numenomics_model::{Draw, Evaluator, Outcome, Posterior};
-use numenomics_passes::reconstruction_seed;
+use numenomics_passes::{pass5_auxiliary_names, reconstruction_seed};
+use std::collections::BTreeSet;
 use std::time::Instant;
 
 /// Version of the draws produced by [`sample_posterior`], keyed into persistent caches.
@@ -90,10 +91,12 @@ pub struct SampleOutput {
     pub sample_ms: u128,
     /// One summary per scalar in [`Self::reconstructed_draws`] (never truncated), computed
     /// on the constrained draws and named `name` or `name[k]`. Order: sampled scalars,
-    /// sampled vectors, reconstructed quantities, then `*_z` non-centering auxiliaries.
+    /// sampled vectors, reconstructed quantities, then Pass 5 non-centering auxiliaries.
     pub summaries: Vec<ParamSummary>,
     /// Reconstructed constrained draws in original model space (`len() == total_draws`).
     pub reconstructed_draws: Vec<Draw>,
+    /// Structural Pass 5 non-centering auxiliary variable names recorded by the posterior.
+    pub(crate) auxiliary_names: BTreeSet<String>,
 }
 
 /// Adapter exposing any [`Posterior`] as a thread-safe [`SyncOracle`].
@@ -318,8 +321,9 @@ pub fn sample_posterior(
     }
 
     let full_dim = infer_full_dim(posterior, &reconstructed_draws, reduced_dim);
+    let auxiliary_names = pass5_auxiliary_names(posterior.facts());
 
-    let names = summary_order(posterior, &reconstructed_draws[0]);
+    let names = summary_order(posterior, &reconstructed_draws[0], &auxiliary_names);
     let summaries = summarize_draws(&names, &reconstructed_draws, n_chains, n_draws)?;
 
     Ok(SampleOutput {
@@ -331,19 +335,21 @@ pub fn sample_posterior(
         sample_ms,
         summaries,
         reconstructed_draws,
+        auxiliary_names,
     })
 }
 
 /// Names of all reconstructed variables in the display order of [`SampleOutput::summaries`].
-fn summary_order(posterior: &dyn Posterior, first: &Draw) -> Vec<String> {
+fn summary_order(
+    posterior: &dyn Posterior,
+    first: &Draw,
+    auxiliary_names: &BTreeSet<String>,
+) -> Vec<String> {
     let sampled = &posterior.layout().vars;
     let mut names: Vec<String> = first.values.keys().cloned().collect();
     names.sort_by_key(|name| {
         let position = sampled.iter().position(|v| &v.name == name);
-        let is_auxiliary = position.is_some()
-            && name
-                .strip_suffix("_z")
-                .is_some_and(|centered| first.values.contains_key(centered));
+        let is_auxiliary = auxiliary_names.contains(name.as_str());
         let group = match position {
             _ if is_auxiliary => 3,
             Some(_) if first.values[name].len() == 1 => 0,
