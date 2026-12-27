@@ -464,3 +464,60 @@ fn gate8_compile_and_eval_speed_budget_1000_schools() {
         assert!(draw.values["sigma"][0].is_finite() && draw.values["sigma"][0] > 0.0);
     }
 }
+
+/// Issue #210 regression: when the upper component `mu[1]` of an `ordered[State]` vector is
+/// pinned tightly by data while `mu[0]` is free (as happens in HMM simulations where all or
+/// most steps occupy state 1), `OrderedExp` created an exponentially stiff curved ridge
+/// (`1 + exp(2 u_1)`) causing thousands of divergences and severe `mu[0]` miscalibration.
+/// Centered `OrderedSoftplus` + `LowRankFisher`/WALNUTS keeps divergences at zero and passes SBC.
+#[test]
+fn issue_210_ordered_upper_pinned_prior_sbc_calibrated() {
+    use numenomics_lower::{SbcConfig, run_sbc};
+
+    let src = r"
+model ordered_pin1[State, Obs](state_idx: index[State][Obs], y: real[Obs]) {
+    mu: ordered[State] ~ normal(0, 2)
+    sigma: positive ~ exponential(1)
+    plate i in Obs {
+        observe y[i] ~ normal(mu[state_idx[i]], sigma)
+    }
+}
+";
+    let model = compile_source(src, &ModuleRegistry::new(), Some("ordered_pin1"))
+        .expect("compile ordered_pin1");
+    let bound = BoundData::new()
+        .with_dim("State", 2)
+        .with_dim("Obs", 12)
+        .with_indices("state_idx", &[1; 12]);
+    let cfg = SbcConfig {
+        n_sims: 64,
+        sample: SampleConfig {
+            n_chains: 2,
+            n_warmup: 160,
+            n_draws: 80,
+            seed: 42,
+        },
+        optimize_level: 6,
+        primed_bounds: BTreeMap::new(),
+        include_joint_log_lik: true,
+        max_tracked_params: 8,
+        log_gamma_threshold: -6.0,
+    };
+    let report = run_sbc(&model, &bound, &cfg).expect("run ordered_pin1 Prior SBC");
+    assert_eq!(report.n_failed_sims, 0, "{}", report.to_text());
+    assert!(
+        report.passed,
+        "ordered_pin1 Prior SBC must pass:\n{}",
+        report.to_text()
+    );
+    let mu0 = report
+        .quantities
+        .iter()
+        .find(|q| q.name == "mu[0]")
+        .expect("mu[0] tracked");
+    assert!(
+        mu0.passed,
+        "mu[0] must be calibrated under centered OrderedSoftplus:\n{}",
+        report.to_text()
+    );
+}

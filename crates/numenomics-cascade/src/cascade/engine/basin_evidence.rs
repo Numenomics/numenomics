@@ -763,12 +763,17 @@ pub(crate) fn group_chains(
     let heights: Vec<f64> = centres.iter().map(|c| log_density(c)).collect();
     let mut order: Vec<usize> = (0..chains.len()).collect();
     order.sort_by(|&i, &j| heights[j].total_cmp(&heights[i]));
-    // Every group is named after its highest chain.
+    // Every group is named after its highest chain, while its level comparison uses its
+    // current median-height member so one transient neck excursion does not reject the rest of
+    // a funnel basin.
     let mut group: Vec<usize> = (0..chains.len()).collect();
+    let mut members: Vec<Vec<usize>> = (0..chains.len()).map(|i| vec![i]).collect();
     for (rank, &i) in order.iter().enumerate() {
         let mut best = f64::NEG_INFINITY;
         for &j in &order[..rank] {
-            if !same_level(chains[i].levels, chains[group[j]].levels) {
+            let g = group[j];
+            let rep = members[g][members[g].len() / 2];
+            if !same_level_two_sample(chains[i].levels, chains[rep].levels) {
                 continue;
             }
             let floor = heights[i] - CONNECTED_DROP_NATS;
@@ -776,8 +781,12 @@ pub(crate) fn group_chains(
                 && height > best
             {
                 best = height;
-                group[i] = group[j];
+                group[i] = g;
             }
+        }
+        if group[i] != i {
+            members[group[i]].push(i);
+            members[i].clear();
         }
     }
     let mut seen: Vec<usize> = Vec::new();
@@ -906,6 +915,47 @@ fn path_height(
         mean += height / INTERIOR_POINTS as f64;
     }
     Some(mean)
+}
+
+/// Whether two independent chains move at the same level of log-density, using the exact
+/// two-sample Mann-Whitney U statistic `p_hat = P(X > Y) + 0.5 P(X = Y)` and McDiarmid's
+/// bounded-differences inequality:
+/// `P(|p_hat - 1/2| >= eps) <= 2 exp(-2 * n_eff * eps^2)`, where `n_eff = n_a n_b / (n_a + n_b)`.
+///
+/// Unlike single-sample testing against an unweighted pooled median, `n_eff` is symmetric and
+/// bounded above by `min(ess(a), ess(b))`, so a short slow-mixing chain in a funnel neck cannot
+/// falsely split a connected basin while a converged straggler on a shoulder is still rejected.
+#[allow(clippy::cast_precision_loss)]
+fn same_level_two_sample(a: &[f64], b: &[f64]) -> bool {
+    if a.is_empty()
+        || b.is_empty()
+        || !a.iter().all(|v| v.is_finite())
+        || !b.iter().all(|v| v.is_finite())
+    {
+        return false;
+    }
+    let mut sa = a.to_vec();
+    let mut sb = b.to_vec();
+    sa.sort_by(f64::total_cmp);
+    sb.sort_by(f64::total_cmp);
+    let mut wins = 0.0_f64;
+    let mut lo = 0usize;
+    let mut hi = 0usize;
+    for &x in &sa {
+        while lo < sb.len() && sb[lo] < x {
+            lo += 1;
+        }
+        while hi < sb.len() && sb[hi] <= x {
+            hi += 1;
+        }
+        wins += lo as f64 + 0.5 * (hi - lo) as f64;
+    }
+    let p_hat = wins / (sa.len() as f64 * sb.len() as f64);
+    let eps = (p_hat - 0.5).abs();
+    let na = effective_draws(a);
+    let nb = effective_draws(b);
+    let n_eff = (na * nb) / (na + nb);
+    2.0 * n_eff * eps * eps <= (2.0 / FALSE_SPLIT_PROBABILITY).ln()
 }
 
 /// Whether two chains move at the same level of log-density, as chains of one law do. The
@@ -1578,5 +1628,41 @@ mod tests {
         println!(
             "BENCH BasinEvidence deep_trap last_before: upper_at_4.59e8={u:e}  lower_at_-4.59e8={l_deep:e}"
         );
+    }
+
+    #[test]
+    fn two_sample_level_is_symmetric_rejects_shifted_and_handles_low_ess_excursion() {
+        let mut r = rng(19);
+        let mut level =
+            |mean: f64| -> Vec<f64> { (0..55).map(|_| mean + r.normal_f64()).collect() };
+
+        // Same law: rarely splits, and symmetric in argument order.
+        let mut same = 0usize;
+        for _ in 0..200 {
+            let a = level(0.0);
+            let b = level(0.0);
+            let ab = same_level_two_sample(&a, &b);
+            assert_eq!(ab, same_level_two_sample(&b, &a));
+            same += usize::from(ab);
+        }
+        assert!(same >= 190, "{same} of 200");
+
+        // Shifted high-ESS chains (e.g. a converged straggler on a shoulder) are rejected.
+        let apart = (0..200)
+            .filter(|_| same_level_two_sample(&level(0.0), &level(2.5)))
+            .count();
+        assert!(apart <= 10, "{apart} of 200");
+        assert!(!same_level_two_sample(&level(0.0), &level(9.0)));
+        assert!(!same_level_two_sample(&[], &level(0.0)));
+
+        // Low-ESS correlated neck excursion (ess ~ 1-2) vs higher-ESS body chain:
+        // harmonic n_eff <= min(ess_a, ess_b) avoids falsely splitting a connected funnel basin.
+        let body: Vec<f64> = (0..55).map(|_| 20.0 + r.normal_f64()).collect();
+        let neck: Vec<f64> = (0..24).map(|k| 45.0 + 0.05 * k as f64).collect();
+        assert!(
+            same_level_two_sample(&body, &neck),
+            "low-ESS funnel neck excursion must not be falsely split from higher-ESS body"
+        );
+        assert!(same_level_two_sample(&neck, &body));
     }
 }

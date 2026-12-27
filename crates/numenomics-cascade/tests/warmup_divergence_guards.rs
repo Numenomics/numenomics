@@ -277,3 +277,40 @@ fn smooth_non_gaussian_still_takes_early_exit_and_disables_walnuts() {
     );
     assert!(max_rhat(&out.chains) < 1.05);
 }
+
+#[test]
+fn funnel_basin_search_does_not_over_split_across_heldout_seeds() {
+    // Issue #184: held-out seeds (32..48, not used for diagnosing seeds 0..31) on the
+    // 10-child hierarchical funnel with deep spurious trap must settle cleanly on one
+    // surviving basin instead of splitting in ~1/3 of runs.
+    let target = funnel_with_spurious_trap(10);
+    let mut splits = 0usize;
+    for seed in 32..48_u64 {
+        let rec = RecordingTrace::default();
+        let cfg = CascadeConfig {
+            n_chains: 4,
+            draws_per_chain: 20,
+            seed,
+            enable_symmetry: false,
+            trace: Some(Trace::new(rec.clone())),
+            ..CascadeConfig::default()
+        };
+        let _out = run_cascade(&target, &cfg);
+        let events = rec.events();
+        let (_, search) = events
+            .iter()
+            .find(|(n, _)| n == "explorers")
+            .expect("explorers event recorded");
+        let decided = search["decided"].as_bool().unwrap_or(false);
+        let basins = search["basins"].as_u64().unwrap_or(0);
+        let neg = search["negligible"].as_u64().unwrap_or(0);
+        let live = basins.saturating_sub(neg);
+        if !decided || live >= 2 {
+            splits += 1;
+        }
+    }
+    assert!(
+        splits <= 1,
+        "expected <= 1/16 funnel splits on held-out seeds 32..48, got {splits}/16"
+    );
+}

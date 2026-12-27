@@ -287,15 +287,22 @@ pub(super) fn resolve_var_bijector(
 // Pass 6 Multi-Dimensional Bijectors (forward, inverse, log|det J|, exact VJP)
 // ============================================================================
 
+#[allow(clippy::cast_precision_loss)]
 fn ordered_forward(dim: usize, u: &[f64], x_out: &mut [f64]) -> Result<f64, String> {
     if dim == 0 {
         return Ok(0.0);
     }
-    x_out[0] = u[0];
+    x_out[0] = 0.0;
+    let mut sum_c = 0.0;
     let mut log_jac = 0.0;
     for idx in 1..dim {
-        x_out[idx] = x_out[idx - 1] + u[idx].exp();
-        log_jac += u[idx];
+        x_out[idx] = x_out[idx - 1] + softplus(u[idx]);
+        sum_c += x_out[idx];
+        log_jac -= softplus(-u[idx]);
+    }
+    let shift = u[0] - sum_c / dim as f64;
+    for xi in x_out.iter_mut().take(dim) {
+        *xi += shift;
     }
     if x_out.iter().any(|v| !v.is_finite()) || !log_jac.is_finite() {
         return Err("OrderedExp forward overflowed".into());
@@ -303,14 +310,16 @@ fn ordered_forward(dim: usize, u: &[f64], x_out: &mut [f64]) -> Result<f64, Stri
     Ok(log_jac)
 }
 
+#[allow(clippy::cast_precision_loss)]
 fn ordered_inverse(dim: usize, x: &[f64], u_out: &mut [f64]) -> Result<(), String> {
     if dim == 0 {
         return Ok(());
     }
-    if !x[0].is_finite() {
+    if x.iter().take(dim).any(|v| !v.is_finite()) {
         return Err("OrderedExp inverse: non-finite element".into());
     }
-    u_out[0] = x[0];
+    let mean = x.iter().take(dim).sum::<f64>() / dim as f64;
+    u_out[0] = mean;
     for idx in 1..dim {
         let diff = x[idx] - x[idx - 1];
         if diff <= 0.0 || !diff.is_finite() {
@@ -318,7 +327,11 @@ fn ordered_inverse(dim: usize, x: &[f64], u_out: &mut [f64]) -> Result<(), Strin
                 "OrderedExp inverse: vector not strictly increasing at index {idx}"
             ));
         }
-        u_out[idx] = diff.ln();
+        u_out[idx] = if diff > 20.0 {
+            diff + (-(-diff).exp()).ln_1p()
+        } else {
+            diff.exp_m1().ln()
+        };
     }
     Ok(())
 }
@@ -346,17 +359,24 @@ impl CompensatedSum {
     }
 }
 
+#[allow(clippy::cast_precision_loss)]
 fn ordered_vjp(jac: f64, dim: usize, u: &[f64], grad_x: &[f64], grad_u_out: &mut [f64]) {
     if dim == 0 {
         return;
     }
+    let mut total = CompensatedSum::default();
+    for &gx in grad_x.iter().take(dim) {
+        total.add(gx);
+    }
+    let total_sum = total.value();
+    grad_u_out[0] = total_sum;
+    let dim_f = dim as f64;
     let mut suffix = CompensatedSum::default();
     for idx in (1..dim).rev() {
         suffix.add(grad_x[idx]);
-        grad_u_out[idx] = suffix.value() * u[idx].exp() + jac;
+        let d_gap = suffix.value() - ((dim - idx) as f64 / dim_f) * total_sum;
+        grad_u_out[idx] = d_gap * sigmoid(u[idx]) + jac * sigmoid(-u[idx]);
     }
-    suffix.add(grad_x[0]);
-    grad_u_out[0] = suffix.value();
 }
 
 /// Stick `idx` of a `dim`-simplex has logit `u[idx] - simplex_shift(dim, idx)`, which puts the
