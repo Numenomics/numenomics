@@ -20,8 +20,8 @@ pub(crate) struct StanProgram {
 pub(crate) struct StanConstraint {
     pub(crate) lower: Option<StanExpr>,
     pub(crate) upper: Option<StanExpr>,
-    /// `offset` or `multiplier` was given; neither changes the density.
-    pub(crate) affine: bool,
+    /// Neither `offset` nor `multiplier` changes the density.
+    pub(crate) offset: Option<StanExpr>,
     pub(crate) multiplier: Option<StanExpr>,
 }
 

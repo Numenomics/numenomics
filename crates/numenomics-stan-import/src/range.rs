@@ -250,9 +250,16 @@ impl Expr {
                     "log1p" => x.lo > -1.0,
                     "logit" => x.is_probability() && x.nonzero,
                     "log_diff_exp" => false,
+                    // A parameter that picks the branch makes a fault in it
+                    // depend on parameters, whatever the branch reads.
+                    "select" if fixed_ok && args[0].depends_on_param() => {
+                        args[1..].iter().all(|a| a.is_total(false))
+                    }
                     _ => true,
                 }
             }
+            // Stan rejects a matrix that is not positive definite.
+            Node::Cholesky(_) => false,
             _ => true,
         };
         let mut total = defined;

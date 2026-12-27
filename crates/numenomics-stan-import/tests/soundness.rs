@@ -739,7 +739,6 @@ fn arguments_that_stan_checks_must_be_valid_for_every_draw() {
 fn an_undefined_value_that_is_not_needed_does_not_reject_the_draw() {
     // Stan stores NaN in `z`; only draws that use it are affected.
     for (tp, term) in [
-        ("real z = log(x);", "0"),
         ("real z = log(x);", "x > 0 ? z : 0"),
         ("real z = 1 / x + sqrt(x);", "x > 0 ? z * 0 : 0"),
     ] {
@@ -749,6 +748,195 @@ fn an_undefined_value_that_is_not_needed_does_not_reject_the_draw() {
         ));
         let log_density = log_density(&imported, &DataEnv::new(), &real("x", -1.0));
         assert!((log_density - std_normal(-1.0)).abs() < 1e-12);
+    }
+}
+
+#[test]
+fn a_constraint_on_an_undefined_value_is_refused() {
+    // Stan rejects `x < 0`: NaN violates every constraint.
+    for declaration in [
+        "real<lower=0> s = sqrt(x);",
+        "real<lower=0> s; s = sqrt(x);",
+        "real<lower=0> s = exp(sqrt(x));",
+        "real<lower=0, upper=1> s = inv_logit(log(x));",
+        "real<lower=0> s = square(1 / x);",
+        "real<lower=0> s = sqrt(x) + 1;",
+        "real<lower=0> s = x > 0 ? 1 : exp(log(x));",
+        "real<lower=0> s = x > 0 ? exp(log(d)) : 1;",
+        "vector<lower=0>[2] s = rep_vector(sqrt(x), 2);",
+        "vector<lower=0>[2] s; for (i in 1:2) s[i] = sqrt(x * i);",
+        "simplex[2] s = softmax(rep_vector(log(x), 2));",
+        "real<lower=-1, upper=1> s = tanh(pow(x, 0.5));",
+    ] {
+        for term in ["", "target += -square(x);", "target += x > 0 ? 1 : 0;"] {
+            assert_refused(
+                &format!(
+                    "data {{ real d; }} parameters {{ real x; }} transformed parameters {{ {declaration} }}
+                     model {{ x ~ std_normal(); {term} }}"
+                ),
+                "constraint on transformed parameter s",
+            );
+        }
+    }
+    // With a positive `x` the same definitions are safe.
+    for declaration in [
+        "real<lower=0> s = sqrt(x);",
+        "real<lower=0> s = exp(log(x));",
+        "real<lower=0> s = square(1 / x);",
+    ] {
+        let imported = import(&format!(
+            "parameters {{ real<lower=0> x; }} transformed parameters {{ {declaration} }}
+             model {{ x ~ exponential(1); }}"
+        ));
+        assert_density_of_x(&imported, &[0.5, 1.0, 3.0], |x| -x);
+    }
+}
+
+#[test]
+fn an_unused_definition_that_can_fail_is_refused() {
+    let spd = "cholesky_decompose(diag_matrix(rep_vector(x, 2)))";
+    for definition in [
+        "real z = log(x);".to_owned(),
+        "real z = 1 / x;".to_owned(),
+        "vector[2] z; for (i in 1:2) z[i] = sqrt(x * i);".to_owned(),
+        format!("matrix[2, 2] z = {spd};"),
+    ] {
+        for (tp, model) in [(definition.as_str(), ""), ("", definition.as_str())] {
+            assert_refused(
+                &format!(
+                    "parameters {{ real x; }} transformed parameters {{ {tp} }}
+                     model {{ {model} x ~ std_normal(); }}"
+                ),
+                "unused variable z",
+            );
+        }
+    }
+    // Reading one `z` says nothing about another with the same name.
+    for (first, second) in [("z", "0"), ("0", "z")] {
+        assert_model_refused(
+            &format!(
+                "for (i in 1:2) {{ real z = log(x); target += x > 0 ? {first} : 0; }}
+                 for (i in 1:2) {{ real z = log(x); target += x > 0 ? {second} : 0; }}"
+            ),
+            "unused variable z",
+        );
+    }
+}
+
+#[test]
+fn a_size_does_not_hide_a_rejection_in_its_argument() {
+    // Stan rejects `x <= 0`; `2 * x` alone would not.
+    let spd = "cholesky_decompose(diag_matrix(rep_vector(x, 2)))";
+    for size in ["rows", "cols", "size", "num_elements"] {
+        for argument in [
+            spd,
+            "rep_vector(sqrt(x), 2)",
+            "to_vector(2 * CHOL)",
+            "add_diag(CHOL, 1)",
+        ] {
+            let argument = argument.replace("CHOL", spd);
+            if size == "cols" && argument.contains("vector(sqrt") {
+                continue;
+            }
+            assert_model_refused(
+                &format!("target += {size}({argument}) * x;"),
+                &format!("{size} of a value"),
+            );
+        }
+        for (tp, model) in [("tp", ""), ("", "model")] {
+            let named = |block: &str| match block {
+                "" => String::new(),
+                _ => format!("matrix[2, 2] L = {spd}; matrix[2, 2] M = 2 * L;"),
+            };
+            for name in ["L", "M"] {
+                assert_refused(
+                    &format!(
+                        "parameters {{ real x; }} transformed parameters {{ {} }}
+                         model {{ {} x ~ std_normal(); target += {size}({name}) * x; }}",
+                        named(tp),
+                        named(model)
+                    ),
+                    &format!("{size} of a value"),
+                );
+            }
+        }
+    }
+    let imported = import(
+        "parameters { real x; } model { x ~ std_normal(); target += rows(rep_vector(exp(x), 2)) * x; }",
+    );
+    assert_density_of_x(&imported, &[0.0, 1.0, -2.0], |x| std_normal(x) + 2.0 * x);
+}
+
+#[test]
+fn a_direct_cholesky_factor_must_be_proven() {
+    // `A` is an array of factors, so each statement also reads one of them.
+    let model = |statement: &str, factor: &str| {
+        format!(
+            "data {{ array[4] vector[2] ys; vector[2] y; matrix[2, 2] D; vector[2] d; }}
+             parameters {{ real x; vector[2] u; vector<lower=0>[2] s; cholesky_factor_corr[2] L; }}
+             model {{ x ~ std_normal(); u ~ std_normal(); s ~ std_normal(); L ~ lkj_corr_cholesky(1);
+               {} }}",
+            statement.replace("FACTOR", factor)
+        )
+    };
+    let statements = [
+        "y ~ multi_normal_cholesky(rep_vector(0, 2), FACTOR);",
+        "ys ~ multi_normal_cholesky(rep_vector(0, 2), FACTOR);",
+        "target += multi_normal_cholesky_lpdf(y | rep_vector(0, 2), FACTOR);",
+        "matrix[2, 2] A = FACTOR; ys ~ multi_normal_cholesky(rep_vector(0, 2), A);",
+    ];
+    for statement in statements {
+        for factor in [
+            // Nonzero above the diagonal for `x > 0`.
+            "L + rep_matrix(fmax(x, 0), 2, 2)",
+            "L + L",
+            "x * L",
+            "exp(x) * D",
+            "diag_pre_multiply(u, L)",
+            "diag_pre_multiply(d, L)",
+            "diag_matrix(u)",
+        ] {
+            assert_refused(&model(statement, factor), "factor of multi_normal_cholesky");
+        }
+        refused(&model(statement, "L'"));
+        for factor in [
+            "L",
+            "exp(x) * L",
+            "diag_pre_multiply(s, L)",
+            "diag_matrix(s)",
+        ] {
+            import(&model(statement, factor));
+        }
+    }
+    assert_refused(
+        &model(
+            "array[4] matrix[2, 2] A; for (n in 1:4) A[n] = FACTOR;
+             for (n in 1:4) ys[n] ~ multi_normal_cholesky(rep_vector(0, 2), A[n]);",
+            "L + rep_matrix(fmax(x, 0), 2, 2)",
+        ),
+        "factor of multi_normal_cholesky",
+    );
+}
+
+#[test]
+fn an_operand_that_stan_may_ignore_must_be_defined() {
+    // `fmax(NaN, 1)` is 1 and `NaN > 0` is false in Stan.
+    for (term, construct) in [
+        ("fmax(sqrt(x), 1)", "fmax"),
+        ("fmin(1, log(x))", "fmin"),
+        ("max(rep_vector(sqrt(x), 2))", "max"),
+        ("(sqrt(x) > 1 ? 2 : x)", "comparison"),
+        ("(1 >= log(x)) * x", "comparison"),
+    ] {
+        assert_model_refused(&format!("target += {term};"), construct);
+    }
+    for affine in ["offset=sqrt(x)", "multiplier=exp(sqrt(x))"] {
+        assert_refused(
+            &format!(
+                "parameters {{ real x; real<{affine}> z; }} model {{ x ~ std_normal(); z ~ std_normal(); }}"
+            ),
+            "offset or multiplier of z",
+        );
     }
 }
 

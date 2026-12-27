@@ -98,7 +98,11 @@ indexed *structurally*: `X * beta` → `X[i] @ beta`, `alpha[g]` → `alpha[g[i]
   and comparisons keep the integer type.
 - A comparison used as a number is `select(cond, 1, 0)`.
 - `rows` and `cols` follow the Stan shape: a vector has 1 column, a row vector
-  has 1 row, and `to_vector` of an R × C matrix has R · C rows.
+  has 1 row, and `to_vector` of an R × C matrix has R · C rows. The argument of
+  a size function must be defined for every draw, because Stan evaluates it.
+- Stan's `fmax(NaN, 1)` is 1, and `NaN > 0` is false, where `.num` rejects the
+  draw. The operands of `fmin`, `fmax`, `min`, `max` and comparisons must
+  therefore be defined for every draw.
 - `'` on a vector changes only its orientation. On a matrix, `A' * v` → `v @ A`,
   `v' * A'` → `A @ v`, `A' * B'` → `(B @ A)'`. A binding `u = (...)'` is stored
   untransposed and read back through its named dimensions. `A' * B` has no
@@ -114,6 +118,8 @@ indexed *structurally*: `X * beta` → `X[i] @ beta`, `alpha[g]` → `alpha[g[i]
   `cholesky_factor_*` parameter, a `cholesky_decompose`, a product of those, or
   one of them scaled by values that cannot be negative
   (`diag_pre_multiply(s, L)` needs `<lower=0>` on `s`).
+- The factor in `multi_normal_cholesky` needs the same proof, because Stan
+  rejects entries above the diagonal, which `mv_normal_chol` would not read.
 - `multiply_lower_tri_self_transpose(L)` needs a matrix that is known to be lower
   triangular, because Stan ignores the upper triangle.
 - A covariance or precision that depends on parameters must be symmetric by
@@ -164,11 +170,15 @@ an error only if the density uses it; if not, it is omitted with a warning.
 `.num` evaluates a binding even if nothing needs it, and faults where Stan stores
 NaN (`real z = log(x)` for `x < 0`). Bindings that nothing reads are therefore
 not emitted, and a definition that can fault for some draw is inlined where it is
-used. An unused `cholesky_decompose` of parameters is `Unsupported`.
+used. In `transformed parameters` and `model`, a definition that can fail for some
+draw and is never read is `Unsupported`: dropping it could drop a rejection. This
+is stricter than Stan for `real z = log(x)`, which only stores NaN.
 
 A constraint on a transformed parameter (`real<lower=0> s2 = ...`) rejects draws
 in Stan. It is accepted if the definition proves it (`exp(x)`, `square(x)`,
-`inv_logit(x)`, `softmax(x)`) and `Unsupported` if not.
+`inv_logit(x)`, `softmax(x)`) and `Unsupported` if not. The definition must also
+be defined for every draw: NaN violates every constraint, so
+`real<lower=0> s = sqrt(x)` needs a nonnegative `x`.
 
 ## 9. Generated quantities
 

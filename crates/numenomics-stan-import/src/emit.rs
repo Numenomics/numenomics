@@ -4,8 +4,8 @@
 
 use crate::StanImportError;
 use crate::ast::{
-    StanBaseType, StanBinOp, StanDecl, StanExpr, StanIndex, StanNum, StanProgram, StanStmt,
-    StanTrunc, StanUnOp,
+    StanBaseType, StanBinOp, StanConstraint, StanDecl, StanExpr, StanIndex, StanNum, StanProgram,
+    StanStmt, StanTrunc, StanUnOp,
 };
 use crate::dims::DimTable;
 use crate::dists::{self, Category};
@@ -289,8 +289,8 @@ struct Emitter {
     /// Integer data declared `<lower=1, upper=D>`.
     category_dims: BTreeMap<String, Dim>,
     accumulated: BTreeMap<String, Accumulator>,
-    /// Variables that hold a `cholesky_decompose` of parameters.
-    factorizations: Vec<(String, usize)>,
+    /// Variables in scope whose definition may be undefined for some draws.
+    partial: Vec<(String, usize)>,
     leaves: Vec<Leaf>,
     facts: Facts,
     /// Data and parameters, which Stan does not let other names shadow.
@@ -352,7 +352,7 @@ pub(crate) fn emit_num(
         declared: BTreeSet::new(),
         category_dims: BTreeMap::new(),
         accumulated: BTreeMap::new(),
-        factorizations: Vec::new(),
+        partial: Vec::new(),
         leaves: Vec::new(),
         facts: Facts::default(),
         globals,
@@ -445,13 +445,28 @@ impl Emitter {
         check_name(&decl.name).map_err(at)?;
         let ty = self.scope.declared_type(decl)?;
         let support = self.support(decl, &ty)?;
-        if decl.ty.constraint.affine {
+        let StanConstraint {
+            offset, multiplier, ..
+        } = &decl.ty.constraint;
+        if offset.is_some() || multiplier.is_some() {
             self.warnings.push(format!(
                 "Line {}: `offset`/`multiplier` on `{}` only rescales Stan's sampler; it does not change the density and is not emitted.",
                 decl.line, decl.name
             ));
         }
-        if let Some(multiplier) = &decl.ty.constraint.multiplier
+        for affine in [offset, multiplier].into_iter().flatten() {
+            if !self.scope.expr(affine, decl.line)?.is_total(true) {
+                return refuse(
+                    format!(
+                        "offset or multiplier of {} that may be undefined",
+                        decl.name
+                    ),
+                    "Stan rejects the draw then; bound the parameters in it",
+                )
+                .map_err(at);
+            }
+        }
+        if let Some(multiplier) = multiplier
             && !self.scope.expr(multiplier, decl.line)?.is_valid_scale()
         {
             return refuse(
@@ -701,8 +716,18 @@ impl Emitter {
         self.loops.push(frame);
         let result = self.statements(body);
         self.loops.pop();
+        let mut locals = BTreeSet::new();
         for_each_decl(body, &mut |d| {
+            locals.insert(d.name.clone());
             self.scope.names.remove(&d.name);
+        });
+        let (left, kept) = std::mem::take(&mut self.partial)
+            .into_iter()
+            .partition(|(name, _)| locals.contains(name));
+        self.partial = kept;
+        let result = result.and_then(|()| {
+            let left: Vec<(String, usize)> = left;
+            left.iter().try_for_each(|p| self.check_read(p))
         });
         match shadowed {
             Some(previous) => self.scope.names.insert(var.to_owned(), previous),
@@ -859,6 +884,8 @@ impl Emitter {
         if !value.depends_on_param() && !bounds.iter().flatten().any(Expr::depends_on_param) {
             return Ok(known.meet(self.declared_range(decl)));
         }
+        // NaN violates every constraint, so the range alone proves nothing.
+        let defined = value.is_total(true) && bounds.iter().flatten().all(|b| b.is_total(true));
         let upper = bounds.pop().flatten();
         let lower = bounds.pop().flatten();
         let holds = match decl.ty.base {
@@ -871,7 +898,7 @@ impl Emitter {
                     && upper.is_none_or(|hi| known.hi <= hi.range().lo)
             }
         };
-        if holds {
+        if defined && holds {
             return Ok(known);
         }
         refuse(
@@ -966,9 +993,11 @@ impl Emitter {
     fn bind(&mut self, name: &str, value: Expr, range: Range, line: usize) {
         if self.block != Block::GeneratedQuantities
             && value.depends_on_param()
-            && value.any(&|node| matches!(node, Node::Cholesky(_)))
+            && !value.is_total(true)
         {
-            self.factorizations.push((name.to_owned(), line));
+            // Another loop may have had a variable with this name.
+            self.scope.reads.remove(name);
+            self.partial.push((name.to_owned(), line));
         }
         let structural = value.is_covariance() || matches!(value.node, Node::Cholesky(_));
         // `.num` evaluates bindings for every draw, needed or not.
@@ -1116,22 +1145,25 @@ impl Emitter {
         Ok(accumulator.terms.clone())
     }
 
-    /// Every accumulated term must reach `target`, and every factorization that
-    /// can reject a draw must reach a density.
+    /// Every accumulated term must reach `target`, and every definition that
+    /// can fail must be read.
     fn check_everything_counted(&self) -> Res<()> {
         for (name, accumulator) in &self.accumulated {
             check_counted(name, accumulator)?;
         }
-        for (name, line) in &self.factorizations {
-            if !self.scope.reads.contains(name) {
-                return refuse(
-                    format!("unused cholesky_decompose in {name}"),
-                    "Stan rejects draws for which it fails; remove the variable if you do not need it",
-                )
-                .map_err(|r| r.at(*line));
-            }
+        self.partial.iter().try_for_each(|p| self.check_read(p))
+    }
+
+    /// Dropping an unread definition would drop its effect on invalid draws.
+    fn check_read(&self, (name, line): &(String, usize)) -> Res<()> {
+        if self.scope.reads.contains(name) {
+            return Ok(());
         }
-        Ok(())
+        refuse(
+            format!("unused variable {name} that may be undefined"),
+            "its definition fails for some draws, and nothing reads it; remove it, or move it to `generated quantities`",
+        )
+        .map_err(|r| r.at(*line))
     }
 
     fn weight(&mut self, factors: &[&StanExpr], line: usize) -> Res<Option<Expr>> {
@@ -1344,6 +1376,17 @@ impl Emitter {
             && !args[1].is_symmetric()
         {
             return refuse(format!("covariance of {raw_dist}"), NOT_SYMMETRIC).map_err(at);
+        }
+
+        if family == DistFamily::MvNormalChol
+            && args[1].depends_on_param()
+            && args[1].ty.tri != Tri::Cholesky
+        {
+            return refuse(
+                format!("factor of {raw_dist}"),
+                "Stan rejects a factor with entries above the diagonal or a diagonal that is not positive; use a Cholesky factor parameter, `cholesky_decompose`, or one of them scaled by `<lower=0>` values",
+            )
+            .map_err(at);
         }
 
         let target = self.scope.expr(target, line)?;

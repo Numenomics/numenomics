@@ -6,7 +6,7 @@ use crate::ast::{
 };
 use crate::dims::DimTable;
 use crate::expr::{BinOp, Dim, Expr, Node, Scalar, Shape, Tri, Ty};
-use crate::functions;
+use crate::functions::{self, SKIPS_NAN};
 use crate::refusal::{Refusal, refuse};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -193,7 +193,16 @@ impl Translator {
                 Ok(Expr::diag(Expr::int(1), dim))
             }
             ("rows" | "cols" | "size" | "num_elements", [x]) => {
-                let ty = self.expr(x, line)?.ty;
+                let value = self.expr(x, line)?;
+                // The size alone would lose a rejection inside the argument.
+                if !value.is_total(true) {
+                    return refuse(
+                        format!("{name} of a value that may be undefined"),
+                        "Stan evaluates the argument and can reject the draw; use the size variable instead",
+                    )
+                    .map_err(at);
+                }
+                let ty = value.ty;
                 let sizes = counted_dims(name, &ty).map_err(at)?;
                 let mut sizes = sizes.into_iter().map(Expr::dim_size);
                 let first = sizes.next().unwrap_or(Expr::int(1));
@@ -312,6 +321,9 @@ fn binary(op: StanBinOp, lhs: Expr, rhs: Expr) -> Result<Expr, Refusal> {
     };
     if op.is_comparison() && !(lhs.ty.is_scalar() && rhs.ty.is_scalar()) {
         return refuse("comparison of containers", "Stan compares scalars only");
+    }
+    if op.is_comparison() && !(lhs.is_total(true) && rhs.is_total(true)) {
+        return refuse("comparison with a value that may be undefined", SKIPS_NAN);
     }
     Expr::bin(op, lhs, rhs)
 }

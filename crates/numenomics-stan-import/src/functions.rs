@@ -67,6 +67,9 @@ pub(crate) fn call(name: &str, args: Vec<Expr>) -> Res<Expr> {
         }
         "fmin" | "fmax" => {
             let [a, b] = take(name, args)?;
+            if !(a.is_total(true) && b.is_total(true)) {
+                return refuse(name, SKIPS_NAN);
+            }
             let op = if name == "fmin" { BinOp::Lt } else { BinOp::Gt };
             let first = Expr::bin(op, a.clone(), b.clone())?;
             Expr::map("select", vec![first, a, b])
@@ -95,6 +98,9 @@ pub(crate) fn call(name: &str, args: Vec<Expr>) -> Res<Expr> {
             let [x] = take(name, args)?;
             if x.ty.is_scalar() {
                 return Ok(x);
+            }
+            if matches!(name, "max" | "min") && !x.is_total(true) {
+                return refuse(name, SKIPS_NAN);
             }
             let op = REDUCTIONS.iter().find(|op| **op == name);
             Ok(Expr::reduce(op.expect("listed reduction"), untransposed(x)))
@@ -198,6 +204,9 @@ pub(crate) fn call(name: &str, args: Vec<Expr>) -> Res<Expr> {
 
 /// Hint for a covariance matrix whose symmetry Stan would have to check.
 pub(crate) const NOT_SYMMETRIC: &str = "Stan rejects a covariance matrix that is not symmetric; build it from `gp_*_cov`, `diag_matrix` or a Cholesky factor";
+
+/// These functions and comparisons can turn NaN into a number.
+pub(crate) const SKIPS_NAN: &str = "Stan can ignore an undefined operand here, where `.num` rejects the draw; bound the parameters so that every operand is defined";
 
 const REDUCTIONS: [&str; 6] = ["sum", "prod", "mean", "max", "min", "log_sum_exp"];
 
