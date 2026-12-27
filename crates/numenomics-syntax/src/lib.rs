@@ -134,4 +134,157 @@ model two_groups[G1, G2, Obs](
         assert!(model.var_by_name("b.tau").is_some());
         assert!(model.var_by_name("b.alpha").is_some());
     }
+
+    #[test]
+    fn rejects_nested_plates_over_same_dim_issue_209() {
+        let src = r"
+model diag_bug[K](y: real[K, K]) {
+    plate i in K {
+        plate j in K {
+            observe y[i, j] ~ normal(0, 1)
+        }
+    }
+}
+";
+        let reg = ModuleRegistry::new();
+        let err = compile_source(src, &reg, Some("diag_bug"))
+            .expect_err("must reject nested plates over the same DimId");
+        match err {
+            CompileError::Lower(le) => {
+                assert!(
+                    le.message.contains("already-active dimension `K`"),
+                    "unexpected message: {}",
+                    le.message
+                );
+                assert!(
+                    le.message.contains("K2: set"),
+                    "expected actionable hint in message: {}",
+                    le.message
+                );
+                let inner_offset = src.find("plate j in K").expect("inner plate in source");
+                assert_eq!(
+                    le.span.start as usize, inner_offset,
+                    "span should point to inner nested plate"
+                );
+            }
+            other => panic!("expected CompileError::Lower, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejects_implicit_and_submodel_and_scan_same_dim_nesting() {
+        let reg = ModuleRegistry::new();
+
+        // Implicit plate lifting over repeated square dim `real[K, K] ~ normal(0, 1)`
+        let implicit_square = r"
+model square_prior[K]() {
+    w: real[K, K] ~ normal(0, 1)
+}
+";
+        let err = compile_source(implicit_square, &reg, Some("square_prior"))
+            .expect_err("must reject implicit plate lifting over duplicate dim K");
+        assert!(
+            matches!(err, CompileError::Lower(ref le) if le.message.contains("already-active dimension `K`")),
+            "unexpected error: {err:?}"
+        );
+
+        // Explicit plate + implicit plate lifting over same dim K
+        let mixed_plate = r"
+model mixed_prior[K]() {
+    plate i in K {
+        w[i]: real[K] ~ normal(0, 1)
+    }
+}
+";
+        let err = compile_source(mixed_plate, &reg, Some("mixed_prior"))
+            .expect_err("must reject explicit+implicit plate over duplicate dim K");
+        assert!(
+            matches!(err, CompileError::Lower(ref le) if le.message.contains("already-active dimension `K`")),
+            "unexpected error: {err:?}"
+        );
+
+        // Cross-submodel nested plate over same dim K
+        let cross_submodel = r"
+model inner[M](x: real[M]) {
+    plate j in M {
+        a[j] ~ normal(x[j], 1)
+    }
+    return a
+}
+
+model outer[K](x: real[K]) {
+    plate i in K {
+        r = inner[K](x)
+    }
+}
+";
+        let err = compile_source(cross_submodel, &reg, Some("outer"))
+            .expect_err("must reject nested same-dim plate across submodel call");
+        assert!(
+            matches!(err, CompileError::Lower(ref le) if le.message.contains("already-active dimension `M`")),
+            "unexpected error: {err:?}"
+        );
+
+        // Scan nested inside plate over same seq dim
+        let nested_scan = r"
+model scan_in_plate[seq Time](x: real[Time, Time]) {
+    plate t in Time {
+        s = scan u in Time init 0.0 with |acc| { acc + x[t, u] }
+        observe x[t, t] ~ normal(s, 1)
+    }
+}
+";
+        let err = compile_source(nested_scan, &reg, Some("scan_in_plate"))
+            .expect_err("must reject scan nested in plate over same seq dim");
+        assert!(
+            matches!(err, CompileError::Lower(ref le) if le.message.contains("already-active plate/scan dimension `Time`")),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[test]
+    fn accepts_distinct_nested_plates_and_sibling_same_dim_plates() {
+        let reg = ModuleRegistry::new();
+
+        // Distinct nested dims J and K
+        let distinct = r"
+model distinct_nested[J, K](y: real[J, K]) {
+    plate i in J {
+        plate j in K {
+            observe y[i, j] ~ normal(0, 1)
+        }
+    }
+}
+";
+        let m = compile_source(distinct, &reg, Some("distinct_nested"))
+            .expect("distinct nested dims J and K must compile");
+        assert_eq!(m.factors.len(), 1);
+        assert_eq!(m.factors[0].plates.len(), 2);
+        assert_ne!(m.factors[0].plates[0], m.factors[0].plates[1]);
+
+        // Sequential non-nested sibling plates over the same dim K
+        let sibling = r"
+model sibling_plates[K](y: real[K]) {
+    plate i in K {
+        a[i] ~ normal(0, 1)
+    }
+    plate j in K {
+        observe y[j] ~ normal(a[j], 1)
+    }
+}
+";
+        compile_source(sibling, &reg, Some("sibling_plates"))
+            .expect("non-nested sibling plates over the same dim K must compile");
+
+        // Vector-valued distribution inside plate over same event dim (e.g. HMM transition matrix)
+        let trans_matrix = r"
+model hmm_trans[State](alpha: real[State]) {
+    plate s in State {
+        trans[s]: simplex[State] ~ dirichlet(alpha)
+    }
+}
+";
+        compile_source(trans_matrix, &reg, Some("hmm_trans"))
+            .expect("simplex[State] ~ dirichlet inside plate State must compile");
+    }
 }

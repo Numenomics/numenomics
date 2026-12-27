@@ -405,12 +405,12 @@ fn priors_that_cannot_reach_the_support_are_refused() {
         ("v: simplex[K] ~ normal(0, 1)", "needs a `dirichlet` prior"),
         ("v: simplex[K] ~ beta(1, 1)", "needs a `dirichlet` prior"),
         (
-            "v: chol_corr[K] ~ normal(0, 1)",
+            "v: chol_corr[K] ~ mv_normal(zeros(K), diag(ones(K)))",
             "needs a `lkj_corr_chol` prior",
         ),
         ("v: zero_sum[K] ~ normal(0, 1)", "a `zero_sum` vector"),
         ("v: unit_vector[K] ~ normal(0, 1)", "a `unit_vector`"),
-        ("v: spd[K] ~ normal(0, 1)", "an `spd` matrix"),
+        ("v: spd[K] ~ lkj_corr_chol(2)", "an `spd` matrix"),
         (
             "v: real[K] ~ dirichlet(ones(K))",
             "need a `simplex` parameter",

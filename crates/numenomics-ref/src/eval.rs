@@ -733,6 +733,18 @@ impl<'a> EvalContext<'a> {
     }
 
     fn eval_factor(&mut self, factor: &numenomics_model::Factor) -> Outcome {
+        for (i, &dim) in factor.plates.iter().enumerate() {
+            if factor.plates[..i].contains(&dim) {
+                return Outcome::Fault {
+                    site: factor.span,
+                    kind: FaultKind::DimensionMismatch,
+                    message: format!(
+                        "factor {:?} has duplicate plate dimension {dim:?}: nested plates over the same DimId are forbidden (plate indices are keyed by DimId)",
+                        factor.id
+                    ),
+                };
+            }
+        }
         let plate_shape: Vec<usize> = factor.plates.iter().map(|d| self.dim_sizes[d]).collect();
         let total: usize = plate_shape
             .iter()
@@ -1311,9 +1323,17 @@ impl<'a> EvalContext<'a> {
                 body,
                 output,
             } => {
+                if self.plate_indices.contains_key(&seq_dim) {
+                    return Err(Outcome::Fault {
+                        site,
+                        kind: FaultKind::DimensionMismatch,
+                        message: format!(
+                            "scan over {seq_dim:?} cannot execute inside an active plate or scan over the same DimId"
+                        ),
+                    });
+                }
                 let len = self.dim_sizes[&seq_dim];
                 let mut carry = self.eval_expr(init)?;
-                let prev_plate = self.plate_indices.get(&seq_dim).copied();
                 let mut all_steps = if output == ScanOutput::All {
                     Vec::with_capacity(len * carry.data.len())
                 } else {
@@ -1328,11 +1348,7 @@ impl<'a> EvalContext<'a> {
                     }
                 }
                 self.vars.remove(&carry_var);
-                if let Some(old) = prev_plate {
-                    self.plate_indices.insert(seq_dim, old);
-                } else {
-                    self.plate_indices.remove(&seq_dim);
-                }
+                self.plate_indices.remove(&seq_dim);
                 if output == ScanOutput::All {
                     let mut out_dims = vec![seq_dim];
                     out_dims.extend_from_slice(&carry.dims);

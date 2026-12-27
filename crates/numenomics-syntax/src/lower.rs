@@ -376,6 +376,15 @@ impl<'a> Lowerer<'a> {
             span,
             message: format!("unknown dimension `{dim}` in plate"),
         })?;
+        if scope.active_plates.contains(&dim_id) {
+            return Err(LowerError {
+                span,
+                message: format!(
+                    "nested `plate {var} in {dim}` cannot reuse already-active dimension `{dim}` \
+                     (plate indices are keyed by DimId; declare a distinct dimension such as `{dim}2: set` in the model header, or vectorize)"
+                ),
+            });
+        }
         let prev_plate_var = scope.plate_vars.insert(var.to_owned(), dim_id);
         let prev_vars: BTreeMap<String, Binding> = scope.vars.clone();
         scope.active_plates.push(dim_id);
@@ -547,9 +556,18 @@ impl<'a> Lowerer<'a> {
         let extra_plate_count = value_expr.ty.dims.len().saturating_sub(event_rank);
         let implicit_plate_dims: Vec<DimId> = value_expr.ty.dims[..extra_plate_count].to_vec();
         for d in implicit_plate_dims {
-            if !plates.contains(&d) {
-                plates.push(d);
+            if plates.contains(&d) {
+                let dim_name = self.model.dim(d).map_or("?", |dim| dim.name.as_str());
+                return Err(LowerError {
+                    span,
+                    message: format!(
+                        "implicit plate lifting for `{}` cannot reuse already-active dimension `{dim_name}` \
+                         (plate indices are keyed by DimId; declare a distinct dimension such as `{dim_name}2: set`, or use a matrix-valued distribution)",
+                        target.name
+                    ),
+                });
             }
+            plates.push(d);
             let p_idx = self.push_expr(
                 ExprKind::Atom {
                     atom: Atom::PlateIndex(d),
@@ -1146,6 +1164,15 @@ impl<'a> Lowerer<'a> {
                 collect_all,
             } => {
                 let dim_id = lookup_dim(scope, seq_dim, expr.span)?;
+                if scope.active_plates.contains(&dim_id) {
+                    return Err(LowerError {
+                        span: expr.span,
+                        message: format!(
+                            "`scan {var} in {seq_dim}` cannot reuse already-active plate/scan dimension `{seq_dim}` \
+                             (plate indices are keyed by DimId; declare a distinct sequence dimension or hoist the scan outside the enclosing plate)"
+                        ),
+                    });
+                }
                 let init_expr = self.lower_expr(init, scope)?;
                 let carry_vid = self.model.add_var(
                     scope.qualify(carry),
