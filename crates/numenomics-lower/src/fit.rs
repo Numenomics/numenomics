@@ -11,8 +11,8 @@ use crate::target::{Target, check_prior_event, element_bounds, is_exchangeable};
 use numenomics_core::rng::{PhaseDomain, Substream};
 use numenomics_core::stats::quantile_sorted;
 use numenomics_model::{
-    DimId, DistFamily, Dtype, FactorKind, FactorRole, Model, Size, SourceSpan, Support, VarDecl,
-    VarId, VarKind,
+    DimId, DistFamily, Dtype, FactorKind, FactorRole, Model, Size, SourceSpan, Stage, Support,
+    VarDecl, VarId, VarKind,
 };
 use numenomics_ref::ParamEnv;
 use numenomics_ref::math::sigmoid;
@@ -134,6 +134,7 @@ impl NumFit {
         config: &SampleConfig,
         output: &SampleOutput,
     ) -> Result<Self, String> {
+        let model_name = model_name.into();
         let num_source = num_source.into();
         if num_source.trim().is_empty() {
             return Err("NumFit requires non-empty canonical `num_source`".to_owned());
@@ -141,10 +142,17 @@ impl NumFit {
         let Some(first) = output.reconstructed_draws.first() else {
             return Err("SampleOutput contains zero reconstructed draws".to_owned());
         };
+        let compiled_model =
+            compile_source(&num_source, &ModuleRegistry::new(), Some(&model_name)).ok();
 
         let mut layout: Vec<(&str, usize)> = Vec::with_capacity(first.values.len());
         let mut param_names = Vec::new();
         for (name, vals) in &first.values {
+            if let Some(model) = &compiled_model
+                && !is_public_fit_quantity(model, name)
+            {
+                continue;
+            }
             layout.push((name.as_str(), vals.len()));
             if vals.len() == 1 {
                 param_names.push(name.clone());
@@ -191,7 +199,7 @@ impl NumFit {
 
         let mut fit = Self {
             schema_version: NUMFIT_SCHEMA_VERSION.to_owned(),
-            model_name: model_name.into(),
+            model_name,
             model_hash: model_hash.into(),
             num_source,
             dim_sizes,
@@ -408,7 +416,7 @@ pub(crate) fn mean_and_sd(values: &[f64]) -> (f64, f64) {
 }
 
 /// Out-of-sample covariate/dimension input for [`predict_out_of_sample`].
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PredictData {
     /// Explicit dimension size overrides (e.g. `{"School": 10, "Obs": 4}`).
     #[serde(default)]
@@ -423,6 +431,19 @@ pub struct PredictData {
     /// random effects from the draw's posterior hyperparameter prior.
     #[serde(default)]
     pub allow_new_levels: bool,
+    /// Verified nested JSON array shapes (`rank > 1`) retained for re-validation once
+    /// [`predict_with_kind`] resolves inherited and inferred concrete dimensions.
+    #[serde(skip)]
+    nested_shapes: BTreeMap<String, Vec<usize>>,
+}
+
+impl PartialEq for PredictData {
+    fn eq(&self, other: &Self) -> bool {
+        self.dims == other.dims
+            && self.reals == other.reals
+            && self.ints == other.ints
+            && self.allow_new_levels == other.allow_new_levels
+    }
 }
 
 impl PredictData {
@@ -509,13 +530,37 @@ impl PredictData {
                     .insert(k.clone(), json_as_usize(v, &format!("dims.{k}"))?);
             }
         }
+        // Parse top-level dynamic dimension scalars before arrays so nested tensor
+        // shapes can be validated against every declared dimension regardless of JSON key order.
+        for (key, item) in obj {
+            if matches!(key.as_str(), "dims" | "reals" | "ints")
+                || ALLOW_NEW_LEVELS_KEYS.contains(&key.as_str())
+            {
+                continue;
+            }
+            if item.is_number()
+                && is_dynamic_dim_name(model, key)
+                && model.var_by_name(key).is_none()
+            {
+                out.dims.insert(key.clone(), json_as_usize(item, key)?);
+            }
+        }
+
+        let mut effective_dims = out.dims.clone();
+
         if let Some(reals_val) = obj.get("reals") {
             let reals_obj = reals_val
                 .as_object()
                 .ok_or_else(|| "JSON field `reals` must be an object".to_owned())?;
             for (k, v) in reals_obj {
-                out.reals
-                    .insert(k.clone(), json_as_f64_vec(v, &format!("reals.{k}"))?);
+                out.insert_json_array(
+                    model,
+                    k,
+                    v,
+                    &format!("reals.{k}"),
+                    false,
+                    &mut effective_dims,
+                )?;
             }
         }
         if let Some(ints_val) = obj.get("ints") {
@@ -523,8 +568,14 @@ impl PredictData {
                 .as_object()
                 .ok_or_else(|| "JSON field `ints` must be an object".to_owned())?;
             for (k, v) in ints_obj {
-                out.ints
-                    .insert(k.clone(), json_as_i64_vec(v, &format!("ints.{k}"))?);
+                out.insert_json_array(
+                    model,
+                    k,
+                    v,
+                    &format!("ints.{k}"),
+                    true,
+                    &mut effective_dims,
+                )?;
             }
         }
 
@@ -536,16 +587,20 @@ impl PredictData {
             }
             match item {
                 Value::Array(_) => {
-                    if is_int_like_var(model, key) {
-                        out.ints.insert(key.clone(), json_as_i64_vec(item, key)?);
-                    } else {
-                        out.reals.insert(key.clone(), json_as_f64_vec(item, key)?);
-                    }
+                    out.insert_json_array(
+                        model,
+                        key,
+                        item,
+                        key,
+                        is_int_like_var(model, key),
+                        &mut effective_dims,
+                    )?;
                 }
                 Value::Number(_) => {
                     if is_dynamic_dim_name(model, key) && model.var_by_name(key).is_none() {
-                        out.dims.insert(key.clone(), json_as_usize(item, key)?);
-                    } else if is_int_like_var(model, key) {
+                        continue;
+                    }
+                    if is_int_like_var(model, key) {
                         let v = item
                             .as_i64()
                             .ok_or_else(|| format!("expected integer for `{key}`, got {item}"))?;
@@ -563,6 +618,32 @@ impl PredictData {
         }
 
         Ok(out)
+    }
+
+    fn insert_json_array(
+        &mut self,
+        model: &Model,
+        key: &str,
+        val: &Value,
+        ctx: &str,
+        is_int: bool,
+        effective_dims: &mut BTreeMap<String, usize>,
+    ) -> Result<(), String> {
+        let shape = if is_int {
+            let (vals, shape) = parse_json_tensor_i64(val, ctx)?;
+            validate_json_tensor_shape(model, key, &shape, effective_dims)?;
+            self.ints.insert(key.to_owned(), vals);
+            shape
+        } else {
+            let (vals, shape) = parse_json_tensor_f64(val, ctx)?;
+            validate_json_tensor_shape(model, key, &shape, effective_dims)?;
+            self.reals.insert(key.to_owned(), vals);
+            shape
+        };
+        if shape.len() > 1 {
+            self.nested_shapes.insert(key.to_owned(), shape);
+        }
+        Ok(())
     }
 }
 
@@ -771,6 +852,29 @@ pub fn predict_with_kind(
         n_seen_groups,
         n_unseen_groups_drawn,
     } = resolve_predict_dims(&model, fit, newdata)?;
+
+    // Re-validate any parsed nested JSON array shapes now that all dynamic dimensions
+    // (explicit, 1D-inferred, and fit-inherited) have concrete sizes.
+    if !newdata.nested_shapes.is_empty() {
+        let mut resolved_by_name = BTreeMap::new();
+        for dim in &model.dims {
+            if let Some(&sz) = dim_sizes.get(&dim.id) {
+                resolved_by_name.insert(dim.name.clone(), sz);
+                if let Size::Dynamic(dyn_name) = &dim.size {
+                    resolved_by_name.insert(dyn_name.clone(), sz);
+                }
+            }
+        }
+        for (var_name, actual_shape) in &newdata.nested_shapes {
+            let is_observed = model
+                .var_by_name(var_name)
+                .is_some_and(|v| observed_target_ids.contains(&v.id));
+            if is_observed {
+                continue;
+            }
+            validate_json_tensor_shape(&model, var_name, actual_shape, &mut resolved_by_name)?;
+        }
+    }
 
     let mut base_vars = BTreeMap::new();
     for var in &model.vars {
@@ -1317,29 +1421,235 @@ fn json_as_f64(val: &Value, ctx: &str) -> Result<f64, String> {
     Ok(f)
 }
 
-fn json_as_f64_vec(val: &Value, ctx: &str) -> Result<Vec<f64>, String> {
-    let arr = val
-        .as_array()
-        .ok_or_else(|| format!("expected array for `{ctx}`, got {val}"))?;
-    let mut out = Vec::with_capacity(arr.len());
-    for (i, item) in arr.iter().enumerate() {
-        out.push(json_as_f64(item, &format!("{ctx}[{i}]"))?);
+/// Whether a reconstructed draw variable belongs in public [`NumFit`] draws and summaries.
+///
+/// Keeps constrained model parameters, parameter-dependent deterministics (`Stage >= Param`),
+/// and user `emit` quantities, while filtering out Pass 5 internal non-centering auxiliaries
+/// (not declared in `model`) and constant `Stage::Static`/`Stage::Data` deterministics.
+fn is_public_fit_quantity(model: &Model, name: &str) -> bool {
+    if model.emits.iter().any(|e| e.name == name) {
+        return true;
     }
-    Ok(out)
+    match model.var_by_name(name) {
+        Some(var) => match var.kind {
+            VarKind::Param => true,
+            VarKind::Deterministic => var.ty.stage >= Stage::Param,
+            VarKind::Data | VarKind::Local => false,
+        },
+        None => false,
+    }
 }
 
-fn json_as_i64_vec(val: &Value, ctx: &str) -> Result<Vec<i64>, String> {
+/// Recursively flattens a JSON array of finite numbers in row-major order, verifying that
+/// every subtree has identical nesting depth and rectangular shape.
+///
+/// Returns `(flat_values, verified_shape)`.
+///
+/// # Errors
+/// Returns an error string if `val` is not an array, contains non-numeric / non-finite leaves,
+/// mixes scalars and nested arrays, has inconsistent nesting depth across subtrees, or is ragged.
+pub fn parse_json_tensor_f64(val: &Value, ctx: &str) -> Result<(Vec<f64>, Vec<usize>), String> {
     let arr = val
         .as_array()
         .ok_or_else(|| format!("expected array for `{ctx}`, got {val}"))?;
     let mut out = Vec::with_capacity(arr.len());
-    for (i, item) in arr.iter().enumerate() {
-        let v = item
-            .as_i64()
-            .ok_or_else(|| format!("expected integer for `{ctx}[{i}]`, got {item}"))?;
-        out.push(v);
+    let shape = parse_json_tensor_recursive(arr, ctx, &mut out, &json_as_f64)?;
+    Ok((out, shape))
+}
+
+/// Recursively flattens a JSON array of integers in row-major order, verifying that
+/// every subtree has identical nesting depth and rectangular shape.
+///
+/// Returns `(flat_values, verified_shape)`.
+///
+/// # Errors
+/// Returns an error string if `val` is not an array, contains non-integer leaves,
+/// mixes scalars and nested arrays, has inconsistent nesting depth across subtrees, or is ragged.
+pub fn parse_json_tensor_i64(val: &Value, ctx: &str) -> Result<(Vec<i64>, Vec<usize>), String> {
+    let arr = val
+        .as_array()
+        .ok_or_else(|| format!("expected array for `{ctx}`, got {val}"))?;
+    let mut out = Vec::with_capacity(arr.len());
+    let shape = parse_json_tensor_recursive(arr, ctx, &mut out, &|item, path| {
+        item.as_i64()
+            .ok_or_else(|| format!("expected integer for `{path}`, got {item}"))
+    })?;
+    Ok((out, shape))
+}
+
+/// Validates a parsed JSON tensor's verified rectangular `actual_shape` against `var_name`'s
+/// declared dimensions in `model` and bound/inferred `dim_sizes`, recording newly inferred
+/// dynamic dimension sizes into `dim_sizes` so subsequent variables are checked for
+/// cross-variable shape consistency.
+///
+/// Accepts either:
+/// - a flat row-major 1D array (`actual_shape.len() == 1`) whose length matches the product of
+///   declared dimensions whenever all declared dimensions are bound, OR
+/// - a nested multi-dimensional array whose rank equals the declared rank and whose every axis
+///   matches its declared dimension size (including matching repeated `DimId` axes).
+///
+/// # Errors
+/// Returns an error naming expected vs actual shape when rank or axis sizes disagree.
+pub fn validate_json_tensor_shape(
+    model: &Model,
+    var_name: &str,
+    actual_shape: &[usize],
+    dim_sizes: &mut BTreeMap<String, usize>,
+) -> Result<(), String> {
+    let Some(var) = model.var_by_name(var_name) else {
+        return Ok(());
+    };
+    let declared_rank = var.ty.dims.len();
+
+    let expected_dims: Vec<(String, Option<usize>)> = var
+        .ty
+        .dims
+        .iter()
+        .map(|&did| match model.dim(did) {
+            Some(d) => match &d.size {
+                Size::Static(n) => (d.name.clone(), Some(*n)),
+                Size::Dynamic(dyn_name) => {
+                    let size = dim_sizes
+                        .get(dyn_name)
+                        .or_else(|| dim_sizes.get(&d.name))
+                        .copied();
+                    (d.name.clone(), size)
+                }
+            },
+            None => (format!("{did:?}"), None),
+        })
+        .collect();
+
+    let format_expected = || -> String {
+        let parts: Vec<String> = expected_dims
+            .iter()
+            .map(|(name, size)| size.map_or_else(|| name.clone(), |n| format!("{name}={n}")))
+            .collect();
+        format!("[{}]", parts.join(", "))
+    };
+
+    if actual_shape.len() == 1 {
+        if expected_dims.iter().all(|(_, sz)| sz.is_some()) {
+            let expected_total = expected_dims
+                .iter()
+                .filter_map(|(_, sz)| *sz)
+                .try_fold(1usize, usize::checked_mul)
+                .ok_or_else(|| format!("declared size overflow for `{var_name}`"))?;
+            if actual_shape[0] != expected_total {
+                return Err(format!(
+                    "data `{var_name}` expected {expected_total} elements for shape {}, got {}",
+                    format_expected(),
+                    actual_shape[0]
+                ));
+            }
+        } else if declared_rank == 1
+            && let Some(d) = model.dim(var.ty.dims[0])
+            && let Size::Dynamic(dyn_name) = &d.size
+        {
+            dim_sizes.insert(dyn_name.clone(), actual_shape[0]);
+            dim_sizes.insert(d.name.clone(), actual_shape[0]);
+        }
+        return Ok(());
     }
-    Ok(out)
+
+    if actual_shape.len() != declared_rank {
+        return Err(format!(
+            "nested array for `{var_name}` has rank {} (shape {actual_shape:?}), expected rank {declared_rank} (shape {}) or a flat row-major 1D array",
+            actual_shape.len(),
+            format_expected()
+        ));
+    }
+
+    let mut seen_dim_lengths: BTreeMap<DimId, (usize, usize)> = BTreeMap::new();
+    for (axis, (&dim_id, (&actual_len, (dim_name, expected_len)))) in var
+        .ty
+        .dims
+        .iter()
+        .zip(actual_shape.iter().zip(&expected_dims))
+        .enumerate()
+    {
+        if let Some(exp) = expected_len
+            && actual_len != *exp
+        {
+            return Err(format!(
+                "nested array for `{var_name}` has shape {actual_shape:?}, expected shape {} (axis {axis} `{dim_name}` has length {actual_len}, expected {exp}); pass a matching nested array or a flat row-major 1D array",
+                format_expected()
+            ));
+        }
+        if let Some(&(prev_axis, prev_len)) = seen_dim_lengths.get(&dim_id) {
+            if prev_len != actual_len {
+                return Err(format!(
+                    "nested array for `{var_name}` has shape {actual_shape:?}, but axes {prev_axis} and {axis} share dimension `{dim_name}` ({prev_len} != {actual_len}); pass a matching nested array or a flat row-major 1D array"
+                ));
+            }
+        } else {
+            seen_dim_lengths.insert(dim_id, (axis, actual_len));
+        }
+    }
+
+    // Record newly inferred dynamic dimensions from this validated nested tensor so
+    // subsequent variables sharing those dimensions cannot silently disagree.
+    for (&dim_id, &actual_len) in var.ty.dims.iter().zip(actual_shape) {
+        if let Some(d) = model.dim(dim_id)
+            && let Size::Dynamic(dyn_name) = &d.size
+        {
+            dim_sizes.entry(dyn_name.clone()).or_insert(actual_len);
+            dim_sizes.entry(d.name.clone()).or_insert(actual_len);
+        }
+    }
+
+    Ok(())
+}
+
+fn parse_json_tensor_recursive<T, F>(
+    arr: &[Value],
+    ctx: &str,
+    out: &mut Vec<T>,
+    parse_leaf: &F,
+) -> Result<Vec<usize>, String>
+where
+    F: Fn(&Value, &str) -> Result<T, String>,
+{
+    let Some(first) = arr.first() else {
+        return Ok(vec![0]);
+    };
+    if let Some(first_sub) = first.as_array() {
+        let first_shape =
+            parse_json_tensor_recursive(first_sub, &format!("{ctx}[0]"), out, parse_leaf)?;
+        for (i, item) in arr.iter().enumerate().skip(1) {
+            let sub = item.as_array().ok_or_else(|| {
+                format!(
+                    "mixed nested array and scalar at `{ctx}[{i}]`; pass a rectangular nested array or a flat row-major 1D array"
+                )
+            })?;
+            let sub_shape =
+                parse_json_tensor_recursive(sub, &format!("{ctx}[{i}]"), out, parse_leaf)?;
+            if sub_shape.len() != first_shape.len() {
+                return Err(format!(
+                    "mixed nesting depth in `{ctx}`: element 0 has shape {first_shape:?}, element {i} has shape {sub_shape:?}; pass a rectangular nested array or a flat row-major 1D array"
+                ));
+            }
+            if sub_shape != first_shape {
+                return Err(format!(
+                    "ragged nested array in `{ctx}`: element 0 has shape {first_shape:?}, element {i} has shape {sub_shape:?}; pass a rectangular nested array or a flat row-major 1D array"
+                ));
+            }
+        }
+        let mut shape = Vec::with_capacity(1 + first_shape.len());
+        shape.push(arr.len());
+        shape.extend(first_shape);
+        return Ok(shape);
+    }
+
+    for (i, item) in arr.iter().enumerate() {
+        if item.is_array() {
+            return Err(format!(
+                "mixed scalar and nested array at `{ctx}[{i}]`; pass a rectangular nested array or a flat row-major 1D array"
+            ));
+        }
+        out.push(parse_leaf(item, &format!("{ctx}[{i}]"))?);
+    }
+    Ok(vec![arr.len()])
 }
 
 fn bind_predict_data_var(

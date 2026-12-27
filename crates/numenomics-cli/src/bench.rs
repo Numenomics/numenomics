@@ -9,8 +9,8 @@
 
 use crate::audit::{AUDIT_TOL, interior_point, max_discrepancy, with_charts};
 use crate::{
-    compile_file, count_state_coords, fmt_json_string, load_json_data, replay_all_certificates,
-    short_hex,
+    compile_file, count_reduced_coords, count_state_coords, fmt_json_string, load_json_data,
+    replay_all_certificates, short_hex,
 };
 use numenomics_model::{Model, Outcome, Posterior, Support};
 use numenomics_passes::{
@@ -147,11 +147,7 @@ fn run_bench(args: &BenchArgs) -> Result<BenchReceipt, String> {
     let (replayed, _, _) = replay_all_certificates(&opt_plan)?;
     let certificates_verified = replayed.len();
 
-    let after_dim = count_state_coords(
-        &opt_plan.post_constrained.state_vars,
-        &opt_plan.model,
-        &bound.dim_sizes,
-    );
+    let after_dim = count_reduced_coords(&opt_plan, &bound.dim_sizes);
     let model_hash = opt_plan.model_hash.to_hex();
     let same_density = baseline == Baseline::NonCentered
         && opt_plan.eliminations.is_empty()
