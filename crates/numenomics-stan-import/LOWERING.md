@@ -1,0 +1,209 @@
+# Stan → `.num` lowering specification
+
+The importer has one rule above all others: **the emitted `.num` model has the
+same log density as the Stan program, up to a constant that does not depend on
+parameters, or the import fails with `StanImportError::Unsupported`.** It never
+drops a prior or likelihood term, it never emits `.num` that does not compile,
+and it never panics.
+
+Stan also rejects draws at run time: a violated constraint, a negative scale, a
+matrix that is not positive definite. `.num` checks distribution arguments, but
+nothing inside an expression. For each other check the importer does one of two
+things:
+
+- It proves that no draw can fail. `range.rs` bounds every expression from the
+  declared constraints and the functions applied to them.
+- It refuses the construct.
+
+A check that involves no parameters needs no proof. It gives the same answer for
+every draw, so if it fails, Stan has no posterior to preserve. This holds only
+where Stan evaluates the check for every draw. In a branch that a parameter picks
+(`x > 0 ? sqrt(d) : 1`), a failure in data rejects some draws only, so there data
+needs the same proof as parameters. A named value carries this with it:
+`z = sqrt(d)` counts as possibly undefined wherever such a branch reads `z`.
+
+"Defined" means a finite value. `log(x)`, `1 / x` and `x^-1` need `x` away from 0,
+`logit(p)` needs `0 < p < 1`, `log1m(p)` needs `p < 1`, and `log_diff_exp(a, b)`
+needs `a > b`. An end of a range that is reached only with probability zero counts
+as excluded. `.num` faults on an infinite intermediate value, also inside
+`target +=`, where Stan can turn it into a finite one: `exp(-1 / 0)` is 0 in Stan,
+and so is `log_sum_exp(log(0), 0)`. The import then rejects draws that Stan
+accepts. The proofs ignore overflow and rounding, and assume that sizes are at
+least one.
+
+Pipeline: `lexer → parser → translate (typed expressions) → emit (statements,
+ordering, printing)`.
+
+## 1. Statement order
+
+A Stan block may use a parameter before the statement that gives its prior.
+`.num` declares a parameter *with* its prior, so order matters.
+
+- Each sampling statement, `target +=` term and top-level binding is a *leaf*.
+  A leaf defines at most one name (a parameter or a binding) and uses the names
+  that occur free in it.
+- Leaves are emitted in topological order. Among leaves that are ready, the one
+  that comes first in the source goes first, so an already valid order is kept.
+- Statements in one `for` loop are separate leaves. Neighbours from the same
+  loop share one `plate`; the loop splits only when dependencies require it.
+- A cycle is `Unsupported`, and the message names the cycle. A parameter in its
+  own prior is a cycle (`x ~ normal(x, 1)`), unless each element reads only
+  earlier ones (`h[t] ~ normal(h[t - 1], s)`).
+
+## 2. Dimensions
+
+A size is reduced to a linear form over integer data (`c₀ + Σ cᵢ·nᵢ`); equal
+forms are the same dimension.
+
+| Stan size | `.num` dimension |
+|---|---|
+| `N` (integer data) | `N` |
+| `3` | `Dim3 = 3` |
+| `N_obs + N_mis` | `N_obs_plus_N_mis`, bound by the caller; reported as a warning |
+| `int N = N_obs + N_mis;` in `transformed data` | the same dimension, named `N` |
+| a size variable that is assigned twice, or declared twice | `Unsupported` |
+| anything else (`max(g)`, `num_elements(x) / 2`) | `Unsupported` |
+
+A dimension is declared `seq` when a literal or lagged index (`beta[1]`,
+`y[t - 1]`) or the value of its loop variable is used. A dimension used as a
+value (`1.0 / N`) becomes `sum(ones(N))`.
+
+## 3. Indices
+
+Stan is 1-based and `.num` is 0-based.
+
+- `x[1]` → `x[0]`; `x[t - 1]` with loop variable `t` → `x[t - 1]`.
+- A lag needs a guard against the first element, written with the loop variable
+  and a literal: `t == 1 ? start : x[t - 1]`. Without one it is `Unsupported`.
+- An integer data array used as an index has type `index[D]`, where `D` is the
+  dimension it indexes. The caller subtracts 1 when binding (warning).
+- The same array, or a loop variable, used as a *number* is emitted as `g + 1`.
+- An index that depends on parameters (`A[x > 0 ? 1 : 3]`) is `Unsupported`, also
+  inside `rows(...)`: Stan rejects the draws for which it is out of bounds.
+- `x[, j]` is supported if `.num` can select that axis. Ranges are `Unsupported`.
+
+## 4. Vectorized statements
+
+`y ~ dist(a, b)` becomes one plate per batch dimension of `y`. Arguments are
+indexed *structurally*: `X * beta` → `X[i] @ beta`, `alpha[g]` → `alpha[g[i]]`,
+`mean(x)` stays `mean(x)`.
+
+- `to_vector(Z) ~ dist(...)` with `matrix[K, J] Z` → plates over `K` and `J`.
+  A square `matrix[K, K]` parameter is `Unsupported`: a `.num` plate stack
+  cannot hold one dimension twice.
+- `std_normal()` → `normal(0, 1)`.
+- `normal_id_glm(X, a, b, s)` and the other `_glm` forms → the plain
+  distribution at `a + X * b`.
+- A simplex, an ordered vector and a Cholesky factor are declared as a whole. A
+  prior on their single elements is `Unsupported`.
+- `<lower=0>` parameters with `normal(0, s)`, `cauchy(0, s)` or
+  `student_t(nu, 0, s)` → the `half_*` family. This adds `log 2`, or `w log 2`
+  with a weight, so it needs a weight that is free of parameters. Data is never
+  half-folded.
+- `T[a, b]` → `| trunc(a, b)`, if `.num` has the CDF of the family: `normal`,
+  `cauchy`, `double_exponential`, `exponential`, `lognormal`, `weibull` and
+  `frechet`. Other families are `Unsupported`. All supported ones are
+  continuous, so the difference between `F(a)` and `F(a - 1)` does not arise.
+- Other bounds are kept: `lower(a)`, `upper(b)`, `interval(a, b)`.
+
+## 5. Matrix algebra
+
+- `*` is `@` or elementwise, decided by type. `/` between two integers truncates
+  in Stan and is `Unsupported`. `abs`, `sum`, `max`, `min`, `prod`, `size`, `?:`
+  and comparisons keep the integer type.
+- A comparison used as a number is `select(cond, 1, 0)`.
+- `rows` and `cols` follow the Stan shape: a vector has 1 column, a row vector
+  has 1 row, and `to_vector` of an R × C matrix has R · C rows. The argument of
+  a size function must be defined for every draw, because Stan evaluates it.
+- Stan's `fmax(NaN, 1)` is 1, and `NaN > 0` is false, where `.num` rejects the
+  draw. The operands of `fmin`, `fmax`, `min`, `max` and comparisons must
+  therefore be defined for every draw.
+- `'` on a vector changes only its orientation. On a matrix, `A' * v` → `v @ A`,
+  `v' * A'` → `A @ v`, `A' * B'` → `(B @ A)'`. A binding `u = (...)'` is stored
+  untransposed and read back through its named dimensions. `A' * B` has no
+  `.num` form.
+- `rep_vector(0, N)` → `zeros(N)`, `rep_vector(1, N)` → `ones(N)`,
+  `rep_vector(v, N)` → `expand(v, N)`, `rep_matrix(v, R, C)` → `v * ones(R, C)`.
+- `gp_*_cov(x, s, l)` → `rbf`, `matern32`, `matern52`, `ou`, `periodic`.
+  `add_diag(K, s)` → `K + diag(s, N)`. `K + c` → `K + c * dense(ones(N, N))`.
+- `multi_normal_cholesky(mu, cholesky_decompose(K))` → `mv_normal(mu, K)`, and
+  `multi_normal(mu, L * L')` → `mv_normal_chol(mu, L)`: the same densities.
+- `mv_normal_chol` reads only a lower triangle and rejects a diagonal that is not
+  positive. `L` therefore has to be a proven Cholesky factor: a
+  `cholesky_factor_*` parameter, a `cholesky_decompose`, a product of those, or
+  one of them scaled by values that cannot be negative
+  (`diag_pre_multiply(s, L)` needs `<lower=0>` on `s`).
+- The factor in `multi_normal_cholesky` needs the same proof, because Stan
+  rejects entries above the diagonal, which `mv_normal_chol` would not read.
+- `multiply_lower_tri_self_transpose(L)` needs a matrix that is known to be lower
+  triangular, because Stan ignores the upper triangle.
+- A covariance or precision that depends on parameters must be symmetric by
+  construction, because Stan rejects one that is not.
+- The hyperparameters of a kernel and the arguments of a CDF must be provably
+  valid.
+- `variance(y)` and `sd(y)` are 0 for a single element, as in Stan.
+
+## 6. `target +=`
+
+The right-hand side splits at `+` and `-` when a term is a density call.
+
+| Term | `.num` |
+|---|---|
+| `d_lpdf(y \| ...)`, `d_lpmf`, `d_lupdf`, `d_lupmf` | the same as `y ~ d(...)` |
+| `w * d_lpdf(y \| ...)`, `w` provably nonnegative | `... \| weight(w)` |
+| `w * d_lpdf(...)` with any other `w`, or `- d_lpdf(...)` | `Unsupported` |
+| `w * d_lupdf(...)` with a parameter in `w` | `Unsupported` |
+| `d_lccdf(y \| ...)` / `d_lcdf(y \| ...)` | `observe y ~ d(...) \| cens(y, _)` / `cens(_, y)` |
+| free of parameters | dropped as a constant, with a warning |
+| any other expression | `potential(vars) += expr`, plated if it is a vector |
+| a density call inside another expression | `Unsupported` |
+
+Weights in data need a declaration that says so: `vector<lower=0>[N] w`.
+
+`real lprior = 0; lprior += ...; target += lprior;` is expanded in place. Reading
+the accumulator does not empty it, so a second `target += lprior` counts its terms
+again. An accumulator is `Unsupported` if it contains a prior and is counted
+twice, or if one of its terms never reaches `target`.
+
+## 7. Parameters without a prior
+
+Stan's implicit prior is uniform over the constrained space. With two finite
+bounds that are free of parameters it is `uniform(a, b)`, and on a simplex it is
+`dirichlet(ones(K))`. Every other case is `Unsupported`.
+
+## 8. Loop-assigned containers and locals
+
+`for (n in 1:N) p[n] = f(n);` becomes the binding `p = f(...)` when `f` can be
+written over whole vectors. If not, `f(n)` is inlined where `p[n]` is used.
+Loop-local variables become bindings inside the plate.
+
+A variable whose definition has no `.num` form is an error in `transformed
+parameters` and `model`, even if nothing reads it: its definition may call a
+function that changes `target` or rejects the draw. In `transformed data` it is
+an error only if the density uses it; if not, it is omitted with a warning.
+
+`.num` evaluates a binding even if nothing needs it, and faults where Stan stores
+NaN (`real z = log(x)` for `x < 0`). Bindings that nothing reads are therefore
+not emitted, and a definition that can fault for some draw is inlined where it is
+used. In `transformed parameters` and `model`, a definition that can fail for some
+draw and is never read is `Unsupported`: dropping it could drop a rejection. This
+is stricter than Stan for `real z = log(x)`, which only stores NaN.
+
+A constraint on a transformed parameter (`real<lower=0> s2 = ...`) rejects draws
+in Stan. It is accepted if the definition proves it (`exp(x)`, `square(x)`,
+`inv_logit(x)`, `softmax(x)`) and `Unsupported` if not. The definition must also
+be defined for every draw: NaN violates every constraint, so
+`real<lower=0> s = sqrt(x)` needs a nonnegative `x`.
+
+## 9. Generated quantities
+
+They cannot change the posterior. Each one becomes `emit name = expr`. If it has
+no `.num` form (`*_rng`, `log_lik` density loops, user-defined functions), it is
+omitted with a warning that names it.
+
+## 10. Always `Unsupported`
+
+`if`, `while`, `print`, `reject`, calls to user-defined functions outside
+`generated quantities`, element-wise bounds, a second sampling statement for one parameter,
+a sampling statement on a transformed parameter, reassignment, `append_row` and
+other functions with no `.num` form, and names that are `.num` keywords.

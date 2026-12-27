@@ -1,0 +1,485 @@
+//! Checks typed expressions against what `.num` can state, and prints them.
+//!
+//! [`Facts::check`] runs on every expression before anything is printed,
+//! because two decisions are global: whether an integer data array is an
+//! `index[D]`, and whether a dimension must be `seq`.
+
+use crate::dims::DimTable;
+use crate::expr::{BinOp, Dim, Expr, Node, Plate, VarKind};
+use crate::range::Need;
+use crate::refusal::{Refusal, refuse};
+use std::collections::{BTreeMap, BTreeSet};
+
+type Res<T> = Result<T, Refusal>;
+
+/// What the expressions seen so far require from the model header.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Facts {
+    pub(crate) dims: BTreeSet<Dim>,
+    /// Dimensions whose order matters.
+    pub(crate) seq: BTreeSet<Dim>,
+    /// Integer data used as an index, and the dimension it indexes.
+    pub(crate) index_of: BTreeMap<String, Dim>,
+    /// Integer data used as a number.
+    pub(crate) numbers: BTreeSet<String>,
+    /// Smallest value of the loop over a dimension, where a surrounding
+    /// `t == 1 ? ... : ...` rules out earlier ones.
+    first: BTreeMap<Dim, i64>,
+}
+
+/// The integer data variable behind an index expression.
+fn int_data(expr: &Expr) -> Option<(&str, &[Option<Expr>])> {
+    match &expr.node {
+        Node::Var {
+            name,
+            kind: VarKind::IntData,
+            ..
+        } => Some((name, &[])),
+        Node::Index { base, subs } => match int_data(base) {
+            Some((name, [])) => Some((name, subs)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// `t + c` / `t - c` as a signed offset from a loop variable.
+pub(crate) fn lag(expr: &Expr) -> Option<(&Plate, i64)> {
+    let Node::Bin(op, lhs, rhs) = &expr.node else {
+        return None;
+    };
+    match (op, &lhs.node, &rhs.node) {
+        (BinOp::Add, Node::Plate(p), Node::Int(c)) | (BinOp::Add, Node::Int(c), Node::Plate(p)) => {
+            Some((p, *c))
+        }
+        (BinOp::Sub, Node::Plate(p), Node::Int(c)) => Some((p, -c)),
+        _ => None,
+    }
+}
+
+/// A loop condition that sets the first iteration of one branch of a
+/// conditional: `t == 1 ? _ : (t >= 2 here)`.
+struct Guard<'a> {
+    plate: &'a Plate,
+    /// Whether the bound holds in the branch where the condition is true.
+    when: bool,
+    first: i64,
+}
+
+impl<'a> Guard<'a> {
+    /// `first` is the first iteration that is possible around the conditional.
+    fn of(cond: &'a Expr, known: &BTreeMap<Dim, i64>) -> Option<Self> {
+        let Node::Bin(op, lhs, rhs) = &cond.node else {
+            return None;
+        };
+        let (op, plate, k) = match (&lhs.node, &rhs.node) {
+            (Node::Plate(p), Node::Int(k)) => (*op, p, *k),
+            (Node::Int(k), Node::Plate(p)) => {
+                let mirrored = match op {
+                    BinOp::Lt => BinOp::Gt,
+                    BinOp::Le => BinOp::Ge,
+                    BinOp::Gt => BinOp::Lt,
+                    BinOp::Ge => BinOp::Le,
+                    same => *same,
+                };
+                (mirrored, p, *k)
+            }
+            _ => return None,
+        };
+        let now = known.get(&plate.dim).copied().unwrap_or(1);
+        let (when, first) = match op {
+            // Excluding one iteration helps only if it is the first.
+            BinOp::Eq if k == now => (false, k + 1),
+            BinOp::Ne if k == now => (true, k + 1),
+            BinOp::Gt if k > 0 => (true, k + 1),
+            BinOp::Le if k > 0 => (false, k + 1),
+            BinOp::Ge if k > 1 => (true, k),
+            BinOp::Lt if k > 1 => (false, k),
+            _ => return None,
+        };
+        Some(Self {
+            plate,
+            when,
+            first: first.max(now),
+        })
+    }
+}
+
+impl Facts {
+    /// Checks `expr` as a value, recording what it needs.
+    pub(crate) fn check(&mut self, expr: &Expr) -> Res<()> {
+        self.dims.extend(expr.ty.dims());
+        if let Some((name, subs)) = int_data(expr) {
+            self.numbers.insert(name.to_owned());
+            if let Node::Index { base, .. } = &expr.node {
+                self.check_subscripts(base.ty.dims(), subs)?;
+            }
+            return Ok(());
+        }
+        match &expr.node {
+            Node::Plate(p) => {
+                self.seq.insert(p.dim.clone());
+                self.dims.insert(p.dim.clone());
+                Ok(())
+            }
+            Node::DimSize(d) => {
+                self.dims.insert(d.clone());
+                Ok(())
+            }
+            Node::Index { base, subs } => {
+                self.check(base)?;
+                self.check_subscripts(base.ty.dims(), subs)
+            }
+            Node::Map("select", args)
+                if !expr.ty.is_scalar() && !args.iter().all(|a| a.is_defined(Need::Num)) =>
+            {
+                refuse(
+                    "vector conditional with a branch that may be undefined",
+                    "`.num` evaluates both branches of a vector `select`; assign the elements in a loop",
+                )
+            }
+            Node::Map("select", args) if let Some(guard) = Guard::of(&args[0], &self.first) => {
+                self.check(&args[0])?;
+                for (branch, arg) in [(true, &args[1]), (false, &args[2])] {
+                    if branch == guard.when {
+                        let before = self.first.insert(guard.plate.dim.clone(), guard.first);
+                        let result = self.check(arg);
+                        match before {
+                            Some(first) => self.first.insert(guard.plate.dim.clone(), first),
+                            None => self.first.remove(&guard.plate.dim),
+                        };
+                        result?;
+                    } else {
+                        self.check(arg)?;
+                    }
+                }
+                Ok(())
+            }
+            // Bound in front of the statement, outside its conditionals.
+            Node::Local { def, .. } => {
+                let first = std::mem::take(&mut self.first);
+                let result = self.check(def);
+                self.first = first;
+                result
+            }
+            Node::Transpose(_) => refuse(
+                "transpose",
+                "`.num` has no transpose here; it is supported in `A' * v`, `v' * A'`, `A' * B'`, in an assignment, and where the result is indexed",
+            ),
+            Node::Flat(_) => refuse(
+                "to_vector(matrix)",
+                "it is supported as `to_vector(Z) ~ ...` and in the arguments of such a statement",
+            ),
+            Node::Cholesky(_) => refuse(
+                "cholesky_decompose",
+                "it is supported only as the factor of `multi_normal_cholesky`; for a latent Gaussian process write `f ~ multi_normal(mu, K)`",
+            ),
+            Node::Comp { .. } => refuse(
+                "whole use of a loop-assigned container",
+                "its elements have no vectorized `.num` form",
+            ),
+            _ => {
+                let mut result = Ok(());
+                expr.for_children(&mut |child| {
+                    if result.is_ok() {
+                        result = self.check(child);
+                    }
+                });
+                result
+            }
+        }
+    }
+
+    /// Checks `expr` as a 0-based category outcome over `dim`.
+    pub(crate) fn check_category(&mut self, expr: &Expr, dim: &Dim) -> Res<()> {
+        self.check_index(expr, dim).map(|_| ())
+    }
+
+    /// `.num` resolves `x[a, b]` one index at a time: a typed index picks the
+    /// first axis with its dimension, an integer picks the leading axis.
+    /// Refuses when that differs from Stan's positional rule.
+    fn check_subscripts(&mut self, mut dims: Vec<Dim>, subs: &[Option<Expr>]) -> Res<()> {
+        let mut axis = 0;
+        for sub in subs {
+            let Some(idx) = sub else {
+                axis += 1;
+                continue;
+            };
+            let dim = dims[axis].clone();
+            let typed = self.check_index(idx, &dim)?;
+            let picked = if typed {
+                dims.iter().position(|d| *d == dim)
+            } else {
+                Some(0)
+            };
+            if picked != Some(axis) {
+                return refuse(
+                    "column index",
+                    "`.num` would select a different axis here; use a loop over the rows",
+                );
+            }
+            if let Some(kept) = idx.ty.dims().pop() {
+                dims[axis] = kept;
+                axis += 1;
+            } else {
+                dims.remove(axis);
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns whether the index carries its dimension in its `.num` type.
+    fn check_index(&mut self, idx: &Expr, dim: &Dim) -> Res<bool> {
+        if let Node::Local { def, .. } = &idx.node {
+            return self.check_index(def, dim);
+        }
+        if let Some((name, subs)) = int_data(idx) {
+            if let Some(other) = self.index_of.insert(name.to_owned(), dim.clone())
+                && other != *dim
+            {
+                return refuse(
+                    format!("index variable {name}"),
+                    format!(
+                        "it indexes both `{other}` and `{dim}`; pass a separate array for each"
+                    ),
+                );
+            }
+            if let Node::Index { base, .. } = &idx.node {
+                self.check_subscripts(base.ty.dims(), subs)?;
+            }
+            return Ok(true);
+        }
+        match &idx.node {
+            Node::Plate(p) if p.dim == *dim => return Ok(true),
+            Node::Int(n) if *n >= 1 => {}
+            _ if let Some((plate, by)) = lag(idx) => {
+                let first = self.first.get(&plate.dim).copied().unwrap_or(1);
+                if first.saturating_add(by) < 1 {
+                    return refuse(
+                        "lag before the first element",
+                        "guard it with the loop variable, for example `t == 1 ? start : x[t - 1]`",
+                    );
+                }
+            }
+            _ => {
+                return refuse(
+                    "index expression",
+                    "an index must be a loop variable, a lag such as `t - 1`, a literal, or integer data",
+                );
+            }
+        }
+        self.seq.insert(dim.clone());
+        Ok(false)
+    }
+}
+
+/// Binding strengths of the `.num` grammar.
+mod prec {
+    pub(super) const OR: u8 = 1;
+    pub(super) const AND: u8 = 3;
+    pub(super) const COMPARE: u8 = 5;
+    pub(super) const ADD: u8 = 7;
+    pub(super) const MUL: u8 = 9;
+    pub(super) const MATMUL: u8 = 11;
+    pub(super) const NEG: u8 = 13;
+    pub(super) const POW: u8 = 15;
+    pub(super) const ATOM: u8 = 20;
+}
+
+/// A loop-local variable bound in an open plate.
+#[derive(Debug)]
+pub(crate) struct BoundLocal {
+    pub(crate) name: String,
+    pub(crate) def: Expr,
+    pub(crate) printed: String,
+}
+
+/// Prints checked expressions as `.num` text.
+#[derive(Debug)]
+pub(crate) struct Renderer<'a> {
+    pub(crate) dims: &'a DimTable,
+    /// Integer data declared as `index[D]`, hence stored 0-based.
+    pub(crate) index_types: &'a BTreeMap<String, Dim>,
+    pub(crate) locals: Vec<BoundLocal>,
+}
+
+impl Renderer<'_> {
+    pub(crate) fn value(&self, expr: &Expr) -> String {
+        self.print(expr).0
+    }
+
+    pub(crate) fn list(&self, exprs: &[Expr]) -> String {
+        let items: Vec<String> = exprs.iter().map(|e| self.value(e)).collect();
+        items.join(", ")
+    }
+
+    fn at_least(&self, expr: &Expr, min: u8) -> String {
+        let (text, prec) = self.print(expr);
+        if prec < min {
+            format!("({text})")
+        } else {
+            text
+        }
+    }
+
+    fn infix(&self, lhs: &Expr, op: &str, rhs: &Expr, prec: u8) -> (String, u8) {
+        let l = self.at_least(lhs, prec);
+        let r = self.at_least(rhs, prec + 1);
+        (format!("{l} {op} {r}"), prec)
+    }
+
+    fn print(&self, expr: &Expr) -> (String, u8) {
+        let call = |name: &str, args: String| (format!("{name}({args})"), prec::ATOM);
+        if let Some((name, _)) = int_data(expr) {
+            if self.dims.is_data_dim(name) {
+                return call("sum", format!("ones({name})"));
+            }
+            let raw = self.index(expr);
+            return if self.index_types.contains_key(name) {
+                (format!("{raw} + 1"), prec::ADD)
+            } else {
+                (raw, prec::ATOM)
+            };
+        }
+        match &expr.node {
+            Node::Int(n) => (n.to_string(), prec::ATOM),
+            Node::Real(v) => (real_literal(*v), prec::ATOM),
+            Node::Var { name, .. } => (name.clone(), prec::ATOM),
+            Node::Plate(p) => (format!("{} + 1", p.var), prec::ADD),
+            Node::DimSize(d) => match self.dims.static_size(d) {
+                Some(n) => (n.to_string(), prec::ATOM),
+                None => call("sum", format!("ones({d})")),
+            },
+            Node::Neg(a) => (format!("-{}", self.at_least(a, prec::NEG)), prec::NEG),
+            Node::Not(a) => (format!("!{}", self.at_least(a, prec::NEG)), prec::NEG),
+            Node::Bin(op, lhs, rhs) => self.print_bin(*op, lhs, rhs),
+            Node::MatMul { lhs, rhs, dot } => {
+                if *dot {
+                    call("dot", format!("{}, {}", self.value(lhs), self.value(rhs)))
+                } else {
+                    self.infix(lhs, "@", rhs, prec::MATMUL)
+                }
+            }
+            Node::Map(op, args) | Node::Kernel(op, args) => call(op, self.list(args)),
+            Node::Reduce(op, a) | Node::Whole(op, a) => call(op, self.value(a)),
+            Node::Fill(value, dims) => {
+                let dims_text = dims.join(", ");
+                if value.is_literal(0.0) {
+                    call("zeros", dims_text)
+                } else if value.is_literal(1.0) {
+                    call("ones", dims_text)
+                } else if dims.len() == 1 {
+                    call("expand", format!("{}, {dims_text}", self.value(value)))
+                } else {
+                    let v = self.at_least(value, prec::MUL);
+                    (format!("{v} * ones({dims_text})"), prec::MUL)
+                }
+            }
+            Node::Index { base, subs } => {
+                let base = self.at_least(base, prec::ATOM);
+                (self.subscripts(base, subs), prec::ATOM)
+            }
+            Node::Diag(v, dim) => {
+                let v_text = self.value(v);
+                if v.ty.is_scalar() {
+                    call("diag", format!("{v_text}, {dim}"))
+                } else {
+                    call("diag", v_text)
+                }
+            }
+            Node::Dense(a) => call("dense", self.value(a)),
+            Node::Local { name, def } => match self.local(name, def) {
+                Some(printed) => (printed.to_owned(), prec::ATOM),
+                // Outside the plate that binds it, write the definition out.
+                None => self.print(def),
+            },
+            Node::Transpose(_) | Node::Flat(_) | Node::Cholesky(_) | Node::Comp { .. } => {
+                unreachable!("`Facts::check` refuses this node: {expr:?}")
+            }
+        }
+    }
+
+    fn print_bin(&self, op: BinOp, lhs: &Expr, rhs: &Expr) -> (String, u8) {
+        let (text, prec) = match op {
+            BinOp::Add => ("+", prec::ADD),
+            BinOp::Sub => ("-", prec::ADD),
+            BinOp::Mul => ("*", prec::MUL),
+            BinOp::Div => ("/", prec::MUL),
+            BinOp::Pow => ("^", prec::POW),
+            BinOp::Eq => ("==", prec::COMPARE),
+            BinOp::Ne => ("!=", prec::COMPARE),
+            BinOp::Lt => ("<", prec::COMPARE),
+            BinOp::Le => ("<=", prec::COMPARE),
+            BinOp::Gt => (">", prec::COMPARE),
+            BinOp::Ge => (">=", prec::COMPARE),
+            BinOp::And => ("&&", prec::AND),
+            BinOp::Or => ("||", prec::OR),
+        };
+        // `t == 1` prints as `t == 0`, the form that guards `x[t - 1]`.
+        if op.is_comparison() {
+            match (&lhs.node, &rhs.node) {
+                (Node::Plate(p), Node::Int(k)) => {
+                    return (format!("{} {text} {}", p.var, k - 1), prec);
+                }
+                (Node::Int(k), Node::Plate(p)) => {
+                    return (format!("{} {text} {}", k - 1, p.var), prec);
+                }
+                _ => {}
+            }
+        }
+        if op == BinOp::Pow {
+            // Right-associative.
+            let l = self.at_least(lhs, prec::POW + 1);
+            let r = self.at_least(rhs, prec::POW);
+            return (format!("{l} ^ {r}"), prec);
+        }
+        self.infix(lhs, text, rhs, prec)
+    }
+
+    fn local(&self, name: &str, def: &Expr) -> Option<&str> {
+        self.locals
+            .iter()
+            .rev()
+            .find(|l| l.name == name && l.def == *def)
+            .map(|l| l.printed.as_str())
+    }
+
+    /// Prints `expr` as a 0-based index.
+    pub(crate) fn index(&self, expr: &Expr) -> String {
+        match &expr.node {
+            Node::Plate(p) => p.var.clone(),
+            Node::Int(n) => (n - 1).to_string(),
+            Node::Var { name, .. } => name.clone(),
+            Node::Local { def, .. } => self.index(def),
+            Node::Index { base, subs } => self.subscripts(self.index(base), subs),
+            _ => {
+                let (plate, offset) = lag(expr).expect("checked index expression");
+                let var = &plate.var;
+                match offset {
+                    0 => var.clone(),
+                    o if o < 0 => format!("{var} - {}", o.unsigned_abs()),
+                    o => format!("{var} + {o}"),
+                }
+            }
+        }
+    }
+
+    fn subscripts(&self, base: String, subs: &[Option<Expr>]) -> String {
+        let subs: Vec<String> = subs.iter().flatten().map(|s| self.index(s)).collect();
+        if subs.is_empty() {
+            base
+        } else {
+            format!("{base}[{}]", subs.join(", "))
+        }
+    }
+}
+
+/// `.num` needs a digit on both sides of the point, which `Debug` guarantees;
+/// integral values print as integers.
+fn real_literal(v: f64) -> String {
+    if v.fract() == 0.0 && v.abs() < 1e15 {
+        format!("{v}")
+    } else {
+        format!("{v:?}")
+    }
+}

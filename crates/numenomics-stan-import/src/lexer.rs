@@ -6,7 +6,7 @@ use crate::StanImportError;
 pub(crate) enum TokenKind {
     Ident(String),
     Int(i64),
-    Float(f64, String),
+    Float(f64),
     LBrace,
     RBrace,
     LParen,
@@ -36,6 +36,17 @@ pub(crate) enum TokenKind {
     Slash,
     DotSlash,
     Caret,
+    DotCaret,
+    /// Postfix transpose `'`.
+    Quote,
+    Question,
+    Percent,
+    /// Integer division `%/%`.
+    IntDiv,
+    /// `*=`, `/=`, `-=`, `.*=`, `./=`.
+    CompoundAssign(&'static str),
+    /// String literal, only valid in `print`, `reject` and `profile`.
+    Str,
     Eof,
 }
 
@@ -44,6 +55,25 @@ pub(crate) struct Token {
     pub(crate) kind: TokenKind,
     pub(crate) line: usize,
 }
+
+const OPERATORS: [(&str, TokenKind); 16] = [
+    (".*=", TokenKind::CompoundAssign(".*=")),
+    ("./=", TokenKind::CompoundAssign("./=")),
+    ("%/%", TokenKind::IntDiv),
+    (".*", TokenKind::DotStar),
+    ("./", TokenKind::DotSlash),
+    (".^", TokenKind::DotCaret),
+    ("+=", TokenKind::PlusEq),
+    ("-=", TokenKind::CompoundAssign("-=")),
+    ("*=", TokenKind::CompoundAssign("*=")),
+    ("/=", TokenKind::CompoundAssign("/=")),
+    ("==", TokenKind::EqEq),
+    ("!=", TokenKind::BangEq),
+    ("<=", TokenKind::LtEq),
+    (">=", TokenKind::GtEq),
+    ("&&", TokenKind::AndAnd),
+    ("||", TokenKind::OrOr),
+];
 
 #[allow(clippy::too_many_lines)]
 pub(crate) fn lex(source: &str) -> Result<Vec<Token>, StanImportError> {
@@ -70,6 +100,13 @@ pub(crate) fn lex(source: &str) -> Result<Vec<Token>, StanImportError> {
                 i += 1;
             }
             continue;
+        }
+        if source[i..].starts_with("#include") {
+            return Err(StanImportError::Unsupported {
+                line,
+                construct: "#include".into(),
+                hint: "inline the included file before importing".into(),
+            });
         }
         // Hash comment `#` (legacy Stan)
         if b == b'#' {
@@ -128,42 +165,32 @@ pub(crate) fn lex(source: &str) -> Result<Vec<Token>, StanImportError> {
             continue;
         }
 
-        // Elementwise operators `.*` and `./`
-        if b == b'.' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+        if b == b'"' {
+            let Some(len) = source[i + 1..].find(['"', '\n']) else {
+                return Err(StanImportError::Parse {
+                    line,
+                    message: "unterminated string literal".into(),
+                });
+            };
             tokens.push(Token {
-                kind: TokenKind::DotStar,
+                kind: TokenKind::Str,
                 line,
             });
-            i += 2;
-            continue;
-        }
-        if b == b'.' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
-            tokens.push(Token {
-                kind: TokenKind::DotSlash,
-                line,
-            });
-            i += 2;
+            i += len + 2;
             continue;
         }
 
-        // Two-character operators
-        if i + 1 < bytes.len() {
-            let two = (b, bytes[i + 1]);
-            let tok = match two {
-                (b'+', b'=') => Some(TokenKind::PlusEq),
-                (b'=', b'=') => Some(TokenKind::EqEq),
-                (b'!', b'=') => Some(TokenKind::BangEq),
-                (b'<', b'=') => Some(TokenKind::LtEq),
-                (b'>', b'=') => Some(TokenKind::GtEq),
-                (b'&', b'&') => Some(TokenKind::AndAnd),
-                (b'|', b'|') => Some(TokenKind::OrOr),
-                _ => None,
-            };
-            if let Some(kind) = tok {
-                tokens.push(Token { kind, line });
-                i += 2;
-                continue;
-            }
+        // Multi-character operators, longest first
+        if let Some((text, kind)) = OPERATORS
+            .iter()
+            .find(|(text, _)| source[i..].starts_with(text))
+        {
+            tokens.push(Token {
+                kind: kind.clone(),
+                line,
+            });
+            i += text.len();
+            continue;
         }
 
         let single = match b {
@@ -187,6 +214,9 @@ pub(crate) fn lex(source: &str) -> Result<Vec<Token>, StanImportError> {
             b'*' => TokenKind::Star,
             b'/' => TokenKind::Slash,
             b'^' => TokenKind::Caret,
+            b'\'' => TokenKind::Quote,
+            b'?' => TokenKind::Question,
+            b'%' => TokenKind::Percent,
             _ => {
                 let ch = source[i..].chars().next().unwrap_or('?');
                 return Err(StanImportError::Parse {
@@ -220,7 +250,7 @@ fn lex_number(
     }
     if i < bytes.len()
         && bytes[i] == b'.'
-        && (i + 1 >= bytes.len() || (bytes[i + 1] != b'*' && bytes[i + 1] != b'/'))
+        && (i + 1 >= bytes.len() || !matches!(bytes[i + 1], b'*' | b'/' | b'^'))
     {
         is_float = true;
         i += 1;
@@ -252,7 +282,7 @@ fn lex_number(
             line,
             message: format!("invalid float literal `{text}`"),
         })?;
-        Ok((TokenKind::Float(val, text.to_owned()), i))
+        Ok((TokenKind::Float(val), i))
     } else {
         let val = text.parse::<i64>().map_err(|_| StanImportError::Parse {
             line,

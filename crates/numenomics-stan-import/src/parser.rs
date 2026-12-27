@@ -2,8 +2,8 @@
 
 use crate::StanImportError;
 use crate::ast::{
-    StanBaseType, StanBinOp, StanConstraint, StanDecl, StanExpr, StanNum, StanProgram, StanStmt,
-    StanTrunc, StanType, StanUnOp,
+    StanBaseType, StanBinOp, StanConstraint, StanDecl, StanExpr, StanIndex, StanNum, StanProgram,
+    StanStmt, StanTrunc, StanType, StanUnOp,
 };
 use crate::lexer::{Token, TokenKind, lex};
 
@@ -102,13 +102,7 @@ impl Parser {
         while self.peek().kind != TokenKind::Eof {
             let (kw, line) = self.expect_ident("Stan block keyword")?;
             match kw.as_str() {
-                "functions" => {
-                    return Err(StanImportError::Unsupported {
-                        line,
-                        construct: "functions".into(),
-                        hint: "custom Stan/C++ user-defined functions are not supported by the direct importer; rewrite them as .num submodels or inline expressions".into(),
-                    });
-                }
+                "functions" => self.skip_functions(&mut program, line)?,
                 "data" => {
                     self.expect(&TokenKind::LBrace, "`{`")?;
                     while self.peek().kind != TokenKind::RBrace {
@@ -183,6 +177,35 @@ impl Parser {
         Ok(program)
     }
 
+    /// Skips the `functions` block, keeping only the names it defines. A call that
+    /// affects the density is refused where it occurs.
+    fn skip_functions(
+        &mut self,
+        program: &mut StanProgram,
+        line: usize,
+    ) -> Result<(), StanImportError> {
+        self.expect(&TokenKind::LBrace, "`{`")?;
+        let mut depth = 1usize;
+        while depth > 0 {
+            let tok = self.advance();
+            match tok.kind {
+                TokenKind::LBrace => depth += 1,
+                TokenKind::RBrace => depth -= 1,
+                TokenKind::Ident(name) if depth == 1 && self.peek().kind == TokenKind::LParen => {
+                    program.functions.insert(name);
+                }
+                TokenKind::Eof => {
+                    return Err(StanImportError::Parse {
+                        line,
+                        message: "unterminated `functions` block".into(),
+                    });
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
     fn parse_stmt_block(&mut self) -> Result<Vec<StanStmt>, StanImportError> {
         let open = self.expect(&TokenKind::LBrace, "`{`")?;
         let mut stmts = Vec::new();
@@ -193,7 +216,11 @@ impl Parser {
                     message: "unterminated `{` block".into(),
                 });
             }
-            stmts.push(self.parse_stmt()?);
+            if self.peek().kind == TokenKind::LBrace {
+                stmts.extend(self.parse_stmt_block()?);
+            } else if !self.match_kind(&TokenKind::Semi) {
+                stmts.push(self.parse_stmt()?);
+            }
         }
         self.expect(&TokenKind::RBrace, "`}`")?;
         Ok(stmts)
@@ -281,11 +308,14 @@ impl Parser {
             match bound.as_str() {
                 "lower" => constraint.lower = Some(expr),
                 "upper" => constraint.upper = Some(expr),
+                // These rescale the sampler's unconstrained space, not the density.
+                "offset" => constraint.offset = Some(expr),
+                "multiplier" => constraint.multiplier = Some(expr),
                 other => {
                     return Err(StanImportError::Unsupported {
                         line,
-                        construct: format!("constraint `{other}`"),
-                        hint: "only `<lower=..., upper=...>` bounds are supported by the direct Stan importer".into(),
+                        construct: format!("constraint {other}"),
+                        hint: "only `lower`, `upper`, `offset` and `multiplier` are supported by the direct Stan importer".into(),
                     });
                 }
             }
@@ -331,25 +361,58 @@ impl Parser {
             let line = self.peek().line;
             match kw.as_str() {
                 "while" => {
-                    return Err(StanImportError::Unsupported {
+                    self.advance();
+                    self.expect(&TokenKind::LParen, "`(`")?;
+                    self.parse_expr(0)?;
+                    self.expect(&TokenKind::RParen, "`)`")?;
+                    return Ok(StanStmt::Unsupported {
+                        construct: "while",
+                        hint: "replace `while` loops with bounded `for (i in 1:N)` loops or rewrite in `.num` using `scan`/`plate`",
+                        body: self.parse_body()?,
                         line,
-                        construct: "while".into(),
-                        hint: "replace `while` loops with bounded `for (i in 1:N)` loops or rewrite in `.num` using `scan`/`plate`".into(),
                     });
                 }
                 "if" => {
-                    return Err(StanImportError::Unsupported {
+                    self.advance();
+                    self.expect(&TokenKind::LParen, "`(`")?;
+                    self.parse_expr(0)?;
+                    self.expect(&TokenKind::RParen, "`)`")?;
+                    let mut body = self.parse_body()?;
+                    if matches!(&self.peek().kind, TokenKind::Ident(s) if s == "else") {
+                        self.advance();
+                        body.extend(self.parse_body()?);
+                    }
+                    return Ok(StanStmt::Unsupported {
+                        construct: "if",
+                        hint: "split the data by case (for censoring: `target += d_lccdf(y_cens | ...)` over the censored rows), use `cond ? a : b` for values, or use `select(cond, a, b)` and `| weight(...)` in `.num`",
+                        body,
                         line,
-                        construct: "if".into(),
-                        hint: "replace branching `if` statements with `select(cond, then_expr, else_expr)` in `.num`".into(),
                     });
                 }
-                "reject" | "fatal_error" | "print" => {
-                    let construct = kw.clone();
-                    return Err(StanImportError::Unsupported {
-                        line,
+                "reject" | "fatal_error" | "print" | "profile" => {
+                    let construct = match kw.as_str() {
+                        "reject" => "reject",
+                        "print" => "print",
+                        "profile" => "profile",
+                        _ => "fatal_error",
+                    };
+                    while !matches!(
+                        self.peek().kind,
+                        TokenKind::Semi | TokenKind::LBrace | TokenKind::Eof
+                    ) {
+                        self.advance();
+                    }
+                    let body = if self.peek().kind == TokenKind::LBrace {
+                        self.parse_stmt_block()?
+                    } else {
+                        self.expect(&TokenKind::Semi, "`;`")?;
+                        Vec::new()
+                    };
+                    return Ok(StanStmt::Unsupported {
                         construct,
-                        hint: "imperative runtime control/logging statements are not part of declarative `.num` models".into(),
+                        hint: "imperative runtime control/logging statements are not part of declarative `.num` models",
+                        body,
+                        line,
                     });
                 }
                 "for" => {
@@ -364,14 +427,18 @@ impl Parser {
                         });
                     }
                     let start = self.parse_expr(0)?;
+                    if self.peek().kind == TokenKind::RParen {
+                        return Err(StanImportError::Unsupported {
+                            line,
+                            construct: "foreach loop".into(),
+                            hint: "write the loop as `for (i in 1:N)` and index the container"
+                                .into(),
+                        });
+                    }
                     self.expect(&TokenKind::Colon, "`:`")?;
                     let end = self.parse_expr(0)?;
                     self.expect(&TokenKind::RParen, "`)`")?;
-                    let body = if self.peek().kind == TokenKind::LBrace {
-                        self.parse_stmt_block()?
-                    } else {
-                        vec![self.parse_stmt()?]
-                    };
+                    let body = self.parse_body()?;
                     return Ok(StanStmt::For {
                         var,
                         start,
@@ -456,14 +523,27 @@ impl Parser {
                     })
                 }
             }
+            TokenKind::CompoundAssign(op) => Err(StanImportError::Unsupported {
+                line,
+                construct: op.into(),
+                hint: "`.num` bindings are immutable; write the result as one new variable".into(),
+            }),
             _ => {
                 let tok = self.peek();
-                Err(StanImportError::Unsupported {
+                Err(StanImportError::Parse {
                     line: tok.line,
-                    construct: format!("{lhs:?}"),
-                    hint: "expected `~`, `=`, or `+=` statement; unsupported Stan statements must be rewritten in `.num`".into(),
+                    message: format!("expected `~`, `=`, or `+=`, found {:?}", tok.kind),
                 })
             }
+        }
+    }
+
+    /// A braced block or a single statement.
+    fn parse_body(&mut self) -> Result<Vec<StanStmt>, StanImportError> {
+        if self.peek().kind == TokenKind::LBrace {
+            self.parse_stmt_block()
+        } else {
+            Ok(vec![self.parse_stmt()?])
         }
     }
 
@@ -506,6 +586,38 @@ impl Parser {
         Ok(items)
     }
 
+    fn parse_index_list(&mut self) -> Result<Vec<StanIndex>, StanImportError> {
+        let mut items = Vec::new();
+        loop {
+            let at_end = |kind: &TokenKind| matches!(kind, TokenKind::Comma | TokenKind::RBracket);
+            if at_end(&self.peek().kind) {
+                items.push(StanIndex::All);
+            } else if self.match_kind(&TokenKind::Colon) {
+                if at_end(&self.peek().kind) {
+                    items.push(StanIndex::All);
+                } else {
+                    self.parse_expr(0)?;
+                    items.push(StanIndex::Range);
+                }
+            } else {
+                let expr = self.parse_expr(0)?;
+                if self.match_kind(&TokenKind::Colon) {
+                    if !at_end(&self.peek().kind) {
+                        self.parse_expr(0)?;
+                    }
+                    items.push(StanIndex::Range);
+                } else {
+                    items.push(StanIndex::At(expr));
+                }
+            }
+            if !self.match_kind(&TokenKind::Comma) {
+                break;
+            }
+        }
+        self.expect(&TokenKind::RBracket, "`]`")?;
+        Ok(items)
+    }
+
     fn parse_expr(&mut self, min_bp: u8) -> Result<StanExpr, StanImportError> {
         let mut lhs = self.parse_unary_or_primary()?;
 
@@ -522,6 +634,16 @@ impl Parser {
             };
         }
 
+        if min_bp == 0 && self.match_kind(&TokenKind::Question) {
+            let then = self.parse_expr(0)?;
+            self.expect(&TokenKind::Colon, "`:`")?;
+            let otherwise = self.parse_expr(0)?;
+            lhs = StanExpr::Ternary {
+                cond: Box::new(lhs),
+                then: Box::new(then),
+                otherwise: Box::new(otherwise),
+            };
+        }
         Ok(lhs)
     }
 
@@ -545,14 +667,14 @@ impl Parser {
                 self.advance();
                 StanExpr::Num(StanNum::Int(n))
             }
-            TokenKind::Float(v, raw) => {
+            TokenKind::Float(v) => {
                 self.advance();
-                StanExpr::Num(StanNum::Float(v, raw))
+                StanExpr::Num(StanNum::Float(v))
             }
             TokenKind::Ident(name) => {
-                self.advance();
+                let line = self.advance().line;
                 if self.match_kind(&TokenKind::LParen) {
-                    self.parse_call_args(name)?
+                    self.parse_call_args(name, line)?
                 } else {
                     StanExpr::Ident(name)
                 }
@@ -563,6 +685,14 @@ impl Parser {
                 self.expect(&TokenKind::RParen, "`)`")?;
                 StanExpr::Paren(Box::new(inner))
             }
+            TokenKind::LBrace | TokenKind::LBracket => {
+                return Err(StanImportError::Unsupported {
+                    line: self.peek().line,
+                    construct: "vector literal".into(),
+                    hint: "`.num` has no `[a, b]` or `{a, b}` literal; pass the values as data"
+                        .into(),
+                });
+            }
             _ => {
                 let tok = self.peek();
                 return Err(StanImportError::Parse {
@@ -572,19 +702,30 @@ impl Parser {
             }
         };
 
-        // Postfix indexing `a[i]` / `a[i, j]`
+        // Postfix indexing `a[i, j]` and transpose `a'`
         let mut cur = expr;
-        while self.match_kind(&TokenKind::LBracket) {
-            let indices = self.parse_expr_list(&TokenKind::RBracket)?;
-            cur = StanExpr::Index {
-                base: Box::new(cur),
-                indices,
-            };
+        loop {
+            if self.match_kind(&TokenKind::LBracket) {
+                cur = StanExpr::Index {
+                    base: Box::new(cur),
+                    indices: self.parse_index_list()?,
+                };
+            } else if self.match_kind(&TokenKind::Quote) {
+                cur = StanExpr::Transpose(Box::new(cur));
+            } else {
+                return Ok(cur);
+            }
         }
-        Ok(cur)
     }
 
-    fn parse_call_args(&mut self, name: String) -> Result<StanExpr, StanImportError> {
+    fn parse_call_args(&mut self, name: String, line: usize) -> Result<StanExpr, StanImportError> {
+        if name == "target" {
+            return Err(StanImportError::Unsupported {
+                line,
+                construct: "target()".into(),
+                hint: "the accumulated log density cannot be read in `.num`".into(),
+            });
+        }
         if self.match_kind(&TokenKind::RParen) {
             return Ok(StanExpr::Call {
                 name,
@@ -605,6 +746,14 @@ impl Parser {
             args.push(self.parse_expr(0)?);
         }
         self.expect(&TokenKind::RParen, "`)`")?;
+        // Pre-2.22 Stan wrote `normal_lpdf(y, mu, sigma)` with a comma.
+        if ["_lpdf", "_lpmf", "_lcdf", "_lccdf", "_cdf"]
+            .iter()
+            .any(|suffix| name.ends_with(suffix))
+        {
+            let value = Box::new(args.remove(0));
+            return Ok(StanExpr::DistCall { name, value, args });
+        }
         Ok(StanExpr::Call { name, args })
     }
 }
@@ -624,8 +773,11 @@ fn infix_bp(kind: &TokenKind) -> Option<(StanBinOp, u8, u8)> {
         TokenKind::Star => Some((StanBinOp::Mul, 11, 12)),
         TokenKind::DotStar => Some((StanBinOp::ElMul, 11, 12)),
         TokenKind::Slash => Some((StanBinOp::Div, 11, 12)),
+        TokenKind::Percent => Some((StanBinOp::Mod, 11, 12)),
+        TokenKind::IntDiv => Some((StanBinOp::IntDiv, 11, 12)),
         TokenKind::DotSlash => Some((StanBinOp::ElDiv, 11, 12)),
         TokenKind::Caret => Some((StanBinOp::Pow, 15, 14)),
+        TokenKind::DotCaret => Some((StanBinOp::ElPow, 15, 14)),
         _ => None,
     }
 }

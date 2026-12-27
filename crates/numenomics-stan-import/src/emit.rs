@@ -1,51 +1,307 @@
-//! Canonical `.num` emitter translating parsed Stan / `brms` programs.
+//! Statement lowering: Stan blocks to ordered `.num` statements.
+//!
+//! See `LOWERING.md` for the specification this module implements.
 
 use crate::StanImportError;
 use crate::ast::{
-    StanBaseType, StanBinOp, StanDecl, StanExpr, StanNum, StanProgram, StanStmt, StanTrunc,
-    StanType, StanUnOp,
+    StanBaseType, StanBinOp, StanConstraint, StanDecl, StanExpr, StanIndex, StanNum, StanProgram,
+    StanStmt, StanTrunc, StanUnOp,
 };
+use crate::dims::DimTable;
+use crate::dists::{self, Category};
+use crate::expr::{BinOp, Dim, Expr, Node, Plate, Scalar, Shape, Tri, Ty, VarKind};
+use crate::functions::NOT_SYMMETRIC;
+use crate::order::topological;
+use crate::range::{Need, Range};
+use crate::refusal::{Refusal, refuse};
+use crate::render::{BoundLocal, Facts, Renderer, lag};
+use crate::translate::{Name, Translator, assign};
+use numenomics_model::DistFamily;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
+type Res<T> = Result<T, StanImportError>;
+
+/// Words the `.num` lexer reserves.
+const KEYWORDS: [&str; 21] = [
+    "module",
+    "import",
+    "as",
+    "model",
+    "fn",
+    "dist",
+    "plate",
+    "in",
+    "observe",
+    "emit",
+    "return",
+    "scan",
+    "scan_all",
+    "init",
+    "with",
+    "potential",
+    "set",
+    "seq",
+    "nested",
+    "true",
+    "false",
+];
+
+const CDF_FAMILIES: &str = "`.num` evaluates the CDF of normal, cauchy, double_exponential, exponential, lognormal, weibull and frechet only";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Block {
+    TransformedData,
+    TransformedParameters,
+    Model,
+    GeneratedQuantities,
+}
+
+/// A plate opened by one Stan loop or one vectorized statement. Leaves share a
+/// `plate` block only when they come from the same loop.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Frame {
+    plate: Plate,
+    id: usize,
+}
+
+/// Constraint on a parameter.
 #[derive(Debug, Clone)]
-#[allow(clippy::struct_excessive_bools)]
-struct VarInfo {
-    ty: StanType,
-    is_param: bool,
-    is_data: bool,
-    dims: Vec<String>,
-    /// True when `<lower=0>` (and no upper bound) is declared on this variable.
-    is_positive: bool,
-    /// True when `<lower=0, upper=1>` is declared on this variable.
-    is_unit: bool,
-    /// For `int<lower=1, upper=D>` index arrays, holds `D`.
-    index_target: Option<String>,
+enum Support {
+    Real,
+    Positive,
+    Unit,
+    Lower(Expr),
+    Upper(Expr),
+    Interval(Expr, Expr),
+    Simplex(Dim),
+    Ordered(Dim),
+    CholeskyCorr(Dim),
 }
 
-#[derive(Clone, Copy)]
-struct FactorModifiers<'a> {
-    from_target_lpdf: bool,
-    trunc: Option<&'a StanTrunc>,
-    weight: Option<&'a StanExpr>,
+impl Support {
+    fn range(&self) -> Range {
+        match self {
+            Self::Real | Self::Ordered(_) => Range::ALL,
+            Self::Positive => Range::POSITIVE,
+            Self::Unit => Range::UNIT,
+            Self::Simplex(_) => Range::SIMPLEX,
+            Self::CholeskyCorr(_) => Range::closed(-1.0, 1.0),
+            Self::Lower(lo) => Range::open(lo.range().lo, f64::INFINITY),
+            Self::Upper(hi) => Range::open(f64::NEG_INFINITY, hi.range().hi),
+            Self::Interval(lo, hi) => Range::open(lo.range().lo, hi.range().hi),
+        }
+    }
 }
 
-struct PendingBinding {
-    deps: BTreeSet<String>,
-    stmt: StanStmt,
+/// `real lp = 0; lp += ...;`, a sum of density terms.
+#[derive(Debug, Clone, Default)]
+struct Accumulator {
+    terms: Vec<Leaf>,
+    /// How many of `terms` a `target += lp` has already counted.
+    counted: usize,
+    line: usize,
+}
+
+#[derive(Debug, Clone)]
+struct Param {
+    name: String,
+    ty: Ty,
+    support: Support,
+    line: usize,
+}
+
+#[derive(Debug, Clone, Default)]
+enum Modifier {
+    #[default]
+    None,
+    Weight(Expr),
+    Trunc(Option<Expr>, Option<Expr>),
+    /// `| cens(lower, upper)`.
+    Cens(Option<Expr>, Option<Expr>),
+}
+
+#[derive(Debug, Clone)]
+struct Density {
+    family: DistFamily,
+    args: Vec<Expr>,
+    modifier: Modifier,
+}
+
+#[derive(Debug, Clone)]
+enum LeafKind {
+    Bind {
+        name: String,
+        value: Expr,
+    },
+    /// Declares a parameter with its prior.
+    Latent {
+        name: String,
+        target: Expr,
+        support: Box<Support>,
+        density: Density,
+    },
+    Observe {
+        value: Expr,
+        /// Print `value` as a 0-based category instead of a number.
+        category: Option<Dim>,
+        density: Density,
+    },
+    Potential(Expr),
+}
+
+/// One `.num` statement and the plates around it.
+#[derive(Debug, Clone)]
+struct Leaf {
+    line: usize,
+    frames: Vec<Frame>,
+    kind: LeafKind,
+}
+
+impl Leaf {
+    fn defines(&self) -> Option<&str> {
+        match &self.kind {
+            LeafKind::Bind { name, .. } | LeafKind::Latent { name, .. } => Some(name),
+            LeafKind::Observe { .. } | LeafKind::Potential(_) => None,
+        }
+    }
+
+    fn exprs(&self) -> Vec<&Expr> {
+        let mut out: Vec<&Expr> = Vec::new();
+        match &self.kind {
+            LeafKind::Bind { value, .. } | LeafKind::Potential(value) => out.push(value),
+            LeafKind::Latent {
+                support, density, ..
+            } => {
+                match support.as_ref() {
+                    Support::Lower(a) | Support::Upper(a) => out.push(a),
+                    Support::Interval(a, b) => out.extend([a, b]),
+                    _ => {}
+                }
+                out.extend(density.exprs());
+            }
+            LeafKind::Observe { value, density, .. } => {
+                out.push(value);
+                out.extend(density.exprs());
+            }
+        }
+        out
+    }
+
+    /// Whether `name[t]` depends on itself only through earlier elements such as
+    /// `name[t - 1]`, along `axis` of its declaration.
+    fn reads_only_earlier(&self, name: &str, target: &[Option<Expr>], axis: usize) -> bool {
+        fn earlier(expr: &Expr, name: &str, axis: usize, plate: &str) -> bool {
+            let is_own = |e: &Expr| matches!(&e.node, Node::Var { name: n, .. } if n == name);
+            if is_own(expr) {
+                return false;
+            }
+            let mut ok = true;
+            if let Node::Index { base, subs } = &expr.node
+                && is_own(base)
+            {
+                let sub = subs.get(axis).and_then(Option::as_ref);
+                ok = sub
+                    .and_then(lag)
+                    .is_some_and(|(p, by)| p.var == plate && by < 0);
+                for sub in subs.iter().flatten() {
+                    ok = ok && earlier(sub, name, axis, plate);
+                }
+                return ok;
+            }
+            expr.for_children(&mut |child| ok = ok && earlier(child, name, axis, plate));
+            ok
+        }
+        let Some(Some(Node::Plate(plate))) = target.get(axis).map(|s| s.as_ref().map(|s| &s.node))
+        else {
+            return false;
+        };
+        self.exprs()
+            .into_iter()
+            .all(|expr| earlier(expr, name, axis, &plate.var))
+    }
+
+    /// Parameters and top-level bindings this statement reads.
+    fn uses(&self) -> BTreeSet<&str> {
+        let mut out = BTreeSet::new();
+        for expr in self.exprs() {
+            collect_names(expr, &mut out);
+        }
+        if let LeafKind::Latent { name, target, .. } = &self.kind
+            && let Node::Index { subs, .. } = &target.node
+            && (0..subs.len()).any(|axis| self.reads_only_earlier(name, subs, axis))
+        {
+            out.remove(name.as_str());
+        }
+        out
+    }
+}
+
+impl Density {
+    fn exprs(&self) -> impl Iterator<Item = &Expr> {
+        let (a, b) = match &self.modifier {
+            Modifier::None => (None, None),
+            Modifier::Weight(w) => (Some(w), None),
+            Modifier::Trunc(lo, hi) | Modifier::Cens(lo, hi) => (lo.as_ref(), hi.as_ref()),
+        };
+        self.args.iter().chain(a).chain(b)
+    }
+}
+
+fn collect_names<'a>(expr: &'a Expr, out: &mut BTreeSet<&'a str>) {
+    if let Node::Var {
+        name,
+        kind: VarKind::Param | VarKind::Binding { .. },
+        ..
+    } = &expr.node
+    {
+        out.insert(name);
+    }
+    expr.for_children(&mut |child| collect_names(child, out));
+}
+
+/// A density term before its plates are known.
+struct Factor<'a> {
+    target: &'a StanExpr,
+    dist: &'a str,
+    args: &'a [StanExpr],
+    line: usize,
+    role: Role<'a>,
+}
+
+enum Role<'a> {
+    Sample(Option<&'a StanTrunc>),
+    /// `target += weight * d_lpdf(...)`.
+    Target(Option<Expr>),
+    /// `d_lcdf`: the value is known to be at most `y`.
+    AtMost,
+    /// `d_lccdf`: the value is known to be at least `y`.
+    AtLeast,
 }
 
 struct Emitter {
-    vars: BTreeMap<String, VarInfo>,
-    dim_names: BTreeSet<String>,
-    param_names: BTreeSet<String>,
-    emitted_vars: BTreeSet<String>,
+    scope: Translator,
+    block: Block,
+    loops: Vec<Frame>,
+    next_frame: usize,
+    params: Vec<Param>,
+    /// Parameters that already have their prior.
+    declared: BTreeSet<String>,
+    /// Integer data declared `<lower=1, upper=D>`.
+    category_dims: BTreeMap<String, Dim>,
+    accumulated: BTreeMap<String, Accumulator>,
+    /// Variables in scope whose definition may be undefined for some draws.
+    partial: Vec<(String, usize)>,
+    leaves: Vec<Leaf>,
+    facts: Facts,
+    /// Data and parameters, which Stan does not let other names shadow.
+    globals: BTreeSet<String>,
+    /// Every declared Stan name; generated plate variables avoid them.
+    idents: BTreeSet<String>,
+    /// Variables without a `.num` form. Using one is an error, so those left
+    /// when the model is complete are unused.
+    omitted: Vec<(String, StanImportError)>,
     warnings: Vec<String>,
-    /// Deferred `lprior += ...` statements (common `brms` pattern).
-    accumulators: BTreeMap<String, Vec<(StanExpr, usize)>>,
-    /// Deferred `transformed parameters` bindings waiting on parameter declarations in `model`.
-    pending_bindings: Vec<PendingBinding>,
-    out: Vec<String>,
 }
 
 pub(crate) fn emit_num(
@@ -53,311 +309,358 @@ pub(crate) fn emit_num(
     model_name: &str,
     module: Option<&str>,
 ) -> Result<(String, Vec<String>), StanImportError> {
-    let mut emitter = Emitter {
-        vars: BTreeMap::new(),
-        dim_names: BTreeSet::new(),
-        param_names: BTreeSet::new(),
-        emitted_vars: BTreeSet::new(),
-        warnings: Vec::new(),
-        accumulators: BTreeMap::new(),
-        pending_bindings: Vec::new(),
-        out: Vec::new(),
-    };
-
-    // Pass 1: Identify all data dimension names (referenced as array/vector/matrix sizes,
-    // index upper bounds, or `for (i in 1:Dim)` loop bounds).
-    let referenced_dims = collect_referenced_dims(program);
-
-    for decl in &program.data {
-        if decl.ty.base == StanBaseType::Int
-            && decl.ty.is_scalar()
-            && referenced_dims.contains(&decl.name)
+    let (globals, idents) = declared_names(program)?;
+    let mut dims = DimTable::new(idents.clone());
+    let referenced = referenced_dims(program);
+    let is_int = |d: &&StanDecl| d.ty.base == StanBaseType::Int && d.ty.is_scalar();
+    for decl in program.data.iter().filter(is_int) {
+        if referenced.contains(&decl.name) {
+            check_name(&decl.name).map_err(|r| r.at(decl.line))?;
+            dims.add_data_dim(&decl.name);
+        } else {
+            dims.add_int_data(&decl.name);
+        }
+    }
+    let mut declarations = BTreeMap::new();
+    for block in statement_blocks(program) {
+        for_each_decl(block, &mut |d| {
+            *declarations.entry(d.name.as_str()).or_insert(0) += 1;
+        });
+    }
+    for (index, stmt) in program.transformed_data.iter().enumerate() {
+        if let StanStmt::Decl(decl) = stmt
+            && is_int(&decl)
+            && let Some(init) = &decl.init
+            // The alias holds everywhere, so the name must mean one value.
+            && declarations.get(decl.name.as_str()) == Some(&1)
+            && Writes::of(&decl.name, &program.transformed_data[index + 1..]).total() == 0
         {
-            emitter.dim_names.insert(decl.name.clone());
+            dims.add_alias(&decl.name, init);
         }
     }
 
-    let mut dim_decls = Vec::new();
-    let mut param_decls = Vec::new();
-
-    for decl in &program.data {
-        if emitter.dim_names.contains(&decl.name) {
-            dim_decls.push(decl.name.clone());
-            continue;
-        }
-        let info = emitter.register_var(decl, false, true)?;
-        let ty_str = emitter.format_data_type(&decl.name, &info);
-        param_decls.push(format!("{}: {ty_str}", decl.name));
-    }
-
-    // Register all model parameters
+    let mut emitter = Emitter {
+        scope: Translator {
+            names: BTreeMap::new(),
+            dims,
+            functions: program.functions.clone(),
+            reads: BTreeSet::new(),
+            need: Need::EveryDraw,
+        },
+        block: Block::TransformedData,
+        loops: Vec::new(),
+        next_frame: 0,
+        params: Vec::new(),
+        declared: BTreeSet::new(),
+        category_dims: BTreeMap::new(),
+        accumulated: BTreeMap::new(),
+        partial: Vec::new(),
+        leaves: Vec::new(),
+        facts: Facts::default(),
+        globals,
+        idents,
+        omitted: Vec::new(),
+        warnings: Vec::new(),
+    };
+    let data = emitter.data(&program.data);
+    emitter.statements(&program.transformed_data)?;
+    let first_param_leaf = emitter.leaves.len();
     for decl in &program.parameters {
-        emitter.register_var(decl, true, false)?;
-        emitter.param_names.insert(decl.name.clone());
+        emitter.parameter(decl)?;
     }
-
-    // Transformed data (simple deterministic bindings)
-    for stmt in &program.transformed_data {
-        emitter.emit_binding_stmt(stmt, None)?;
-    }
-
-    // Transformed parameters (defer bindings referencing un-emitted parameters)
-    for stmt in &program.transformed_parameters {
-        emitter.emit_or_defer_binding(stmt)?;
-    }
-
-    // Model block
-    for stmt in &program.model {
-        emitter.emit_model_stmt(stmt, None)?;
-        emitter.flush_ready_bindings()?;
-    }
-
-    // Emit any remaining deferred bindings (e.g. unused transformed parameters)
-    let remaining: Vec<PendingBinding> = std::mem::take(&mut emitter.pending_bindings);
-    for pending in remaining {
-        emitter.emit_binding_stmt(&pending.stmt, None)?;
-    }
-
-    // Generated quantities -> `emit name = value`
-    for stmt in &program.generated_quantities {
-        emitter.emit_gq_stmt(stmt)?;
-    }
-
-    let mut buf = String::new();
-    if let Some(mod_name) = module {
-        let _ = writeln!(buf, "module {mod_name}\n");
-    }
-
-    let _ = write!(buf, "model {model_name}");
-    if !dim_decls.is_empty() {
-        let _ = write!(buf, "[{}]", dim_decls.join(", "));
-    }
-    buf.push('(');
-    if param_decls.len() > 2 {
-        buf.push('\n');
-        for (idx, p) in param_decls.iter().enumerate() {
-            let comma = if idx + 1 < param_decls.len() { "," } else { "" };
-            let _ = writeln!(buf, "    {p}{comma}");
-        }
-    } else {
-        buf.push_str(&param_decls.join(", "));
-    }
-    buf.push_str(") {\n");
-    for line in &emitter.out {
-        let _ = writeln!(buf, "{line}");
-    }
-    buf.push_str("}\n");
-
-    Ok((buf, emitter.warnings))
+    emitter.block = Block::TransformedParameters;
+    emitter.statements(&program.transformed_parameters)?;
+    emitter.block = Block::Model;
+    emitter.statements(&program.model)?;
+    emitter.implicit_priors(first_param_leaf)?;
+    emitter.check_everything_counted()?;
+    let emits = emitter.generated_quantities(&program.generated_quantities);
+    emitter.print(&data, &emits, model_name, module)
 }
 
 impl Emitter {
-    fn register_var(
-        &mut self,
-        decl: &StanDecl,
-        is_param: bool,
-        is_data: bool,
-    ) -> Result<VarInfo, StanImportError> {
-        let dims = decl
-            .ty
-            .all_dims()
-            .into_iter()
-            .map(|e| match e {
-                StanExpr::Ident(s) => Ok(s.clone()),
-                _ => Err(StanImportError::Unsupported {
-                    line: decl.line,
-                    construct: format!("non-identifier dimension on `{}`", decl.name),
-                    hint: "declare dimension sizes as named integer variables in `data {}`".into(),
-                }),
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+    // ---- Declarations -----------------------------------------------------
 
-        let lower_is_zero = decl.ty.constraint.lower.as_ref().is_some_and(expr_is_zero);
-        let lower_is_one = decl.ty.constraint.lower.as_ref().is_some_and(expr_is_one);
-        let upper_is_one = decl.ty.constraint.upper.as_ref().is_some_and(expr_is_one);
-
-        let is_positive = lower_is_zero && decl.ty.constraint.upper.is_none();
-        let is_unit = lower_is_zero && upper_is_one;
-
-        let index_target = if is_data && decl.ty.base == StanBaseType::Int && lower_is_one {
-            if let Some(StanExpr::Ident(upper_dim)) = &decl.ty.constraint.upper {
-                if self.dim_names.contains(upper_dim) {
-                    self.warnings.push(format!(
-                        "Index variable `{}` has Stan 1-based bounds <lower=1, upper={upper_dim}>; emitted as 0-based `index[{upper_dim}]` (subtract 1 when binding data).",
-                        decl.name
-                    ));
-                    Some(upper_dim.clone())
-                } else {
-                    None
+    fn data(&mut self, decls: &[StanDecl]) -> Vec<(String, StanDecl, Ty)> {
+        let mut out = Vec::new();
+        for decl in decls {
+            let name = &decl.name;
+            let result = check_name(name)
+                .map_err(|r| r.at(decl.line))
+                .and_then(|()| self.scope.declared_type(decl));
+            let ty = match result {
+                Ok(ty) => ty,
+                Err(err) => {
+                    self.omitted.push((name.clone(), err.clone()));
+                    self.scope.names.insert(name.clone(), Name::Refused(err));
+                    continue;
                 }
+            };
+            self.facts.dims.extend(ty.dims());
+            let bounds = &decl.ty.constraint;
+            let value = if self.scope.dims.is_data_dim(name) {
+                Expr::dim_size(name.clone())
             } else {
-                None
+                let node = Node::Var {
+                    name: name.clone(),
+                    kind: if ty.scalar == Scalar::Int {
+                        VarKind::IntData
+                    } else {
+                        VarKind::Data
+                    },
+                    range: self.declared_range(decl),
+                };
+                out.push((name.clone(), decl.clone(), ty.clone()));
+                Expr::new(node, ty)
+            };
+            self.scope.names.insert(name.clone(), Name::Value(value));
+            if decl.ty.base == StanBaseType::Int
+                && bounds.lower.as_ref().is_some_and(is_one)
+                && let Some(StanExpr::Ident(upper)) = &bounds.upper
+                && self.scope.dims.is_data_dim(upper)
+            {
+                self.category_dims.insert(name.clone(), upper.clone());
             }
-        } else {
-            None
-        };
-
-        let info = VarInfo {
-            ty: decl.ty.clone(),
-            is_param,
-            is_data,
-            dims,
-            is_positive,
-            is_unit,
-            index_target,
-        };
-        self.vars.insert(decl.name.clone(), info.clone());
-        Ok(info)
+        }
+        out
     }
 
-    fn format_data_type(&self, _name: &str, info: &VarInfo) -> String {
-        let base = if let Some(target_dim) = &info.index_target {
-            format!("index[{target_dim}]")
-        } else {
-            self.format_support_base(info)
+    /// What the declared constraint says about the elements. Bounds that cannot
+    /// be read are ignored, which only makes the range wider.
+    fn declared_range(&mut self, decl: &StanDecl) -> Range {
+        let mut bound = |bound: &Option<StanExpr>| {
+            let expr = bound.as_ref()?;
+            self.scope.expr(expr, decl.line).ok().map(|e| e.range())
         };
-        if info.dims.is_empty()
-            || matches!(
-                info.ty.base,
-                StanBaseType::Simplex
-                    | StanBaseType::Ordered
-                    | StanBaseType::PositiveOrdered
-                    | StanBaseType::CholeskyFactorCorr
-            )
-        {
-            base
-        } else {
-            format!("{base}[{}]", info.dims.join(", "))
+        let lo = bound(&decl.ty.constraint.lower).map_or(f64::NEG_INFINITY, |r| r.lo);
+        let hi = bound(&decl.ty.constraint.upper).map_or(f64::INFINITY, |r| r.hi);
+        // Data can lie on a bound.
+        match decl.ty.base {
+            StanBaseType::Simplex => Range::closed(0.0, 1.0),
+            StanBaseType::PositiveOrdered => Range::NONNEGATIVE,
+            _ => Range::closed(lo, hi),
         }
     }
 
-    fn format_support_base(&self, info: &VarInfo) -> String {
-        match info.ty.base {
-            StanBaseType::Int => "int".into(),
-            StanBaseType::Simplex => info
-                .dims
-                .last()
-                .map_or_else(|| "real".into(), |d| format!("simplex[{d}]")),
-            StanBaseType::Ordered | StanBaseType::PositiveOrdered => info
-                .dims
-                .last()
-                .map_or_else(|| "real".into(), |d| format!("ordered[{d}]")),
-            StanBaseType::CholeskyFactorCorr => info
-                .dims
-                .last()
-                .map_or_else(|| "real".into(), |d| format!("chol_corr[{d}]")),
-            _ => {
-                if info.is_positive {
-                    "positive".into()
-                } else if info.is_unit {
-                    "unit".into()
-                } else if let (Some(lo), Some(hi)) =
-                    (&info.ty.constraint.lower, &info.ty.constraint.upper)
-                {
+    fn parameter(&mut self, decl: &StanDecl) -> Res<()> {
+        let at = |r: Refusal| r.at(decl.line);
+        check_name(&decl.name).map_err(at)?;
+        let ty = self.scope.declared_type(decl)?;
+        let support = self.support(decl, &ty)?;
+        let StanConstraint {
+            offset, multiplier, ..
+        } = &decl.ty.constraint;
+        if offset.is_some() || multiplier.is_some() {
+            self.warnings.push(format!(
+                "Line {}: `offset`/`multiplier` on `{}` only rescales Stan's sampler; it does not change the density and is not emitted.",
+                decl.line, decl.name
+            ));
+        }
+        for affine in [offset, multiplier].into_iter().flatten() {
+            if !self
+                .scope
+                .expr(affine, decl.line)?
+                .is_defined(Need::EveryDraw)
+            {
+                return refuse(
                     format!(
-                        "interval({}, {})",
-                        self.format_raw_expr(lo),
-                        self.format_raw_expr(hi)
+                        "offset or multiplier of {} that may be undefined",
+                        decl.name
+                    ),
+                    "Stan rejects the draw then; bound the parameters in it",
+                )
+                .map_err(at);
+            }
+        }
+        if let Some(multiplier) = multiplier
+            && !self
+                .scope
+                .expr(multiplier, decl.line)?
+                .is_valid_scale(Need::EveryDraw)
+        {
+            return refuse(
+                format!("multiplier of {} that may be negative", decl.name),
+                "Stan rejects a multiplier that is not positive; declare it with `<lower=0>`",
+            )
+            .map_err(at);
+        }
+        let node = Node::Var {
+            name: decl.name.clone(),
+            kind: VarKind::Param,
+            range: support.range(),
+        };
+        self.scope
+            .names
+            .insert(decl.name.clone(), Name::Value(Expr::new(node, ty.clone())));
+        self.params.push(Param {
+            name: decl.name.clone(),
+            ty,
+            support,
+            line: decl.line,
+        });
+        Ok(())
+    }
+
+    fn support(&mut self, decl: &StanDecl, ty: &Ty) -> Res<Support> {
+        let intrinsic = match &ty.shape {
+            Shape::Vector(d) | Shape::Matrix(d, _) => Some(d.clone()),
+            _ => None,
+        };
+        match (decl.ty.base, intrinsic) {
+            (StanBaseType::Simplex, Some(d)) => return Ok(Support::Simplex(d)),
+            (StanBaseType::Ordered, Some(d)) => return Ok(Support::Ordered(d)),
+            (StanBaseType::CholeskyFactorCorr, Some(d)) => return Ok(Support::CholeskyCorr(d)),
+            (StanBaseType::PositiveOrdered, _) => {
+                return refuse(
+                    "positive_ordered",
+                    "`.num` has `ordered[K]` without a lower bound; model the logarithm as `ordered`",
+                )
+                .map_err(|r| r.at(decl.line));
+            }
+            _ => {}
+        }
+        let mut bound = |bound: &Option<StanExpr>| -> Res<Option<Expr>> {
+            let Some(expr) = bound else {
+                return Ok(None);
+            };
+            let value = self.scope.expr(expr, decl.line)?;
+            if !value.ty.is_scalar() {
+                return refuse(
+                    format!("element-wise bounds on {}", decl.name),
+                    "`.num` bounds are scalar; use a unit-interval parameter and rescale it: `x = lower + (upper - lower) .* u`",
+                )
+                .map_err(|r| r.at(decl.line));
+            }
+            self.facts.check(&value).map_err(|r| r.at(decl.line))?;
+            Ok(Some(value))
+        };
+        let lower = bound(&decl.ty.constraint.lower)?;
+        let upper = bound(&decl.ty.constraint.upper)?;
+        Ok(match (lower, upper) {
+            (None, None) => Support::Real,
+            (Some(lo), None) if lo.is_literal(0.0) => Support::Positive,
+            (Some(lo), None) => Support::Lower(lo),
+            (None, Some(hi)) => Support::Upper(hi),
+            (Some(lo), Some(hi)) if lo.is_literal(0.0) && hi.is_literal(1.0) => Support::Unit,
+            (Some(lo), Some(hi)) => Support::Interval(lo, hi),
+        })
+    }
+
+    /// Stan's implicit prior is uniform on the constrained space.
+    fn implicit_priors(&mut self, position: usize) -> Res<()> {
+        let mut leaves = Vec::new();
+        for param in std::mem::take(&mut self.params) {
+            if self.declared.contains(&param.name) {
+                continue;
+            }
+            let (family, args) = match &param.support {
+                // `uniform(a, b)` contributes `-log(b - a)`; Stan adds nothing.
+                Support::Interval(lo, hi) if lo.depends_on_param() || hi.depends_on_param() => {
+                    return refuse(
+                        format!(
+                            "parameter {} without a prior and with bounds that depend on parameters",
+                            param.name
+                        ),
+                        "write its density explicitly, for example `x ~ uniform(lower, upper)`",
                     )
-                } else if let Some(lo) = &info.ty.constraint.lower {
-                    format!("lower({})", self.format_raw_expr(lo))
-                } else if let Some(hi) = &info.ty.constraint.upper {
-                    format!("upper({})", self.format_raw_expr(hi))
-                } else {
-                    "real".into()
+                    .map_err(|r| r.at(param.line));
                 }
-            }
+                Support::Unit => (DistFamily::Uniform, vec![Expr::int(0), Expr::int(1)]),
+                Support::Interval(lo, hi) => (DistFamily::Uniform, vec![lo.clone(), hi.clone()]),
+                Support::Simplex(d) => (
+                    DistFamily::Dirichlet,
+                    vec![Expr::fill(Expr::int(1), Ty::vector(d.clone()))],
+                ),
+                _ => {
+                    return refuse(
+                        format!("parameter {} without a prior", param.name),
+                        "Stan gives it an improper flat prior, which `.num` cannot state; add a `~` statement for it",
+                    )
+                    .map_err(|r| r.at(param.line));
+                }
+            };
+            self.warnings.push(format!(
+                "Line {}: `{}` has no prior statement; Stan's implicit uniform prior is emitted as `{}`.",
+                param.line,
+                param.name,
+                family.as_str()
+            ));
+            let node = Node::Var {
+                name: param.name.clone(),
+                kind: VarKind::Param,
+                range: param.support.range(),
+            };
+            let target = Expr::new(node, param.ty.clone());
+            let density = Density {
+                family,
+                args,
+                modifier: Modifier::None,
+            };
+            leaves.push(self.latent(&param, target, density, param.line)?);
         }
+        self.leaves.splice(position..position, leaves);
+        Ok(())
     }
 
-    fn emit_or_defer_binding(&mut self, stmt: &StanStmt) -> Result<(), StanImportError> {
-        let mut refs = BTreeSet::new();
-        match stmt {
-            StanStmt::Decl(decl) => {
-                let _ = self.register_var(decl, false, false)?;
-                if let Some(init) = &decl.init {
-                    collect_expr_idents(init, &mut refs);
-                } else {
-                    return Ok(());
-                }
-            }
-            StanStmt::Assign { value, .. } => {
-                collect_expr_idents(value, &mut refs);
-            }
-            StanStmt::For { body, .. } => {
-                collect_stmt_idents(body, &mut refs);
-            }
-            _ => return self.emit_binding_stmt(stmt, None),
-        }
-        let deps: BTreeSet<String> = refs
-            .into_iter()
-            .filter(|name| self.param_names.contains(name) && !self.emitted_vars.contains(name))
-            .collect();
-        if deps.is_empty() {
-            self.emit_binding_stmt(stmt, None)
-        } else {
-            self.pending_bindings.push(PendingBinding {
-                deps,
-                stmt: stmt.clone(),
-            });
-            Ok(())
-        }
-    }
+    // ---- Statements -------------------------------------------------------
 
-    fn flush_ready_bindings(&mut self) -> Result<(), StanImportError> {
-        loop {
-            let mut progressed = false;
-            let mut still_pending = Vec::new();
-            let pending = std::mem::take(&mut self.pending_bindings);
-            for item in pending {
-                if item.deps.iter().all(|dep| self.emitted_vars.contains(dep)) {
-                    self.emit_binding_stmt(&item.stmt, None)?;
-                    progressed = true;
-                } else {
-                    still_pending.push(item);
-                }
-            }
-            self.pending_bindings = still_pending;
-            if !progressed {
-                break;
-            }
+    fn statements(&mut self, stmts: &[StanStmt]) -> Res<()> {
+        for (index, stmt) in stmts.iter().enumerate() {
+            self.statement(stmt, &stmts[index + 1..])?;
         }
         Ok(())
     }
 
-    fn emit_binding_stmt(
-        &mut self,
-        stmt: &StanStmt,
-        active_plate: Option<(&str, &str)>,
-    ) -> Result<(), StanImportError> {
+    fn statement(&mut self, stmt: &StanStmt, rest: &[StanStmt]) -> Res<()> {
         match stmt {
-            StanStmt::Decl(decl) => {
-                let _ = self.register_var(decl, false, false)?;
-                if let Some(init) = &decl.init {
-                    let rhs = self.render_expr(init, active_plate, false);
-                    let indent = if active_plate.is_some() { "        " } else { "    " };
-                    self.out.push(format!("{indent}{} = {rhs}", decl.name));
-                    self.emitted_vars.insert(decl.name.clone());
-                }
-                Ok(())
-            }
+            StanStmt::Decl(decl) => self.declaration(decl, rest),
             StanStmt::Assign {
                 target,
                 indices,
                 value,
                 line,
-            } => {
-                if !indices.is_empty() && active_plate.is_none() {
-                    return Err(StanImportError::Unsupported {
-                        line: *line,
-                        construct: format!("indexed assignment `{target}[...]`"),
-                        hint: "indexed assignments outside loops are not supported in declarative `.num`".into(),
-                    });
+            } => self.assignment(target, indices, value, *line),
+            StanStmt::VarPlusEq { name, expr, line } => {
+                match self.scope.names.get(name) {
+                    Some(Name::Accumulator) => {}
+                    // The declaration already refused it as reassigned.
+                    Some(Name::Refused(_)) => return Ok(()),
+                    _ => {
+                        return refuse(
+                            format!("{name} +="),
+                            "only `target +=` and `lprior +=` density accumulators are supported",
+                        )
+                        .map_err(|r| r.at(*line));
+                    }
                 }
-                let rhs = self.render_expr(value, active_plate, false);
-                let indent = if active_plate.is_some() { "        " } else { "    " };
-                self.out.push(format!("{indent}{target} = {rhs}"));
-                self.emitted_vars.insert(target.clone());
+                let terms = self.target_terms(expr, *line)?;
+                let accumulator = self.accumulated.entry(name.clone()).or_default();
+                accumulator.terms.extend(terms);
+                accumulator.line = *line;
+                Ok(())
+            }
+            StanStmt::Sample {
+                target,
+                dist,
+                args,
+                trunc,
+                line,
+            } => {
+                self.require_model_block("sampling statement", *line)?;
+                let leaf = self.factor(Factor {
+                    target,
+                    dist,
+                    args,
+                    line: *line,
+                    role: Role::Sample(trunc.as_ref()),
+                })?;
+                self.leaves.push(leaf);
+                Ok(())
+            }
+            StanStmt::TargetPlusEq { expr, line } => {
+                self.require_model_block("target +=", *line)?;
+                let leaves = self.target_terms(expr, *line)?;
+                self.leaves.extend(leaves);
                 Ok(())
             }
             StanStmt::For {
@@ -366,765 +669,1711 @@ impl Emitter {
                 end,
                 body,
                 line,
-            } => {
-                if !expr_is_one(start) {
-                    return Err(StanImportError::Unsupported {
-                        line: *line,
-                        construct: "for loop starting != 1".into(),
-                        hint: "only `for (i in 1:Dim)` loops over declared dimensions map directly to `.num` plates".into(),
-                    });
-                }
-                let StanExpr::Ident(dim) = end else {
-                    return Err(StanImportError::Unsupported {
-                        line: *line,
-                        construct: "for loop with non-identifier upper bound".into(),
-                        hint: "use a named dimension variable from `data {}` as the loop bound".into(),
-                    });
-                };
-                self.out.push(format!("    plate {var} in {dim} {{"));
-                for inner in body {
-                    self.emit_model_stmt(inner, Some((var.as_str(), dim.as_str())))?;
-                }
-                self.out.push("    }".into());
-                Ok(())
-            }
-            other => Err(StanImportError::Unsupported {
-                line: stmt_line(other),
-                construct: "statement in transformed block".into(),
-                hint: "only declarations, bindings, and `for (i in 1:Dim)` loops are supported in transformed blocks".into(),
-            }),
-        }
-    }
-
-    fn emit_model_stmt(
-        &mut self,
-        stmt: &StanStmt,
-        active_plate: Option<(&str, &str)>,
-    ) -> Result<(), StanImportError> {
-        match stmt {
-            StanStmt::Decl(decl) => {
-                // Handle brms `real lprior = 0;` accumulator declarations cleanly.
-                if decl.ty.is_scalar()
-                    && decl.ty.base == StanBaseType::Real
-                    && decl.init.as_ref().is_some_and(expr_is_zero)
-                {
-                    self.accumulators.entry(decl.name.clone()).or_default();
-                    return Ok(());
-                }
-                self.emit_binding_stmt(stmt, active_plate)
-            }
-            StanStmt::Assign { .. } | StanStmt::For { .. } => {
-                self.emit_binding_stmt(stmt, active_plate)
-            }
-            StanStmt::VarPlusEq { name, expr, line } => {
-                if let Some(acc) = self.accumulators.get_mut(name) {
-                    acc.push((expr.clone(), *line));
-                    Ok(())
-                } else {
-                    Err(StanImportError::Unsupported {
-                        line: *line,
-                        construct: format!("{name} +="),
-                        hint: "only `target +=` and `lprior +=` density accumulators are supported"
-                            .into(),
-                    })
-                }
-            }
-            StanStmt::Sample {
-                target,
-                dist,
-                args,
-                trunc,
+            } => self.for_loop(var, start, end, body, *line),
+            StanStmt::Unsupported {
+                construct,
+                hint,
                 line,
-            } => {
-                self.emit_factor(
-                    target,
-                    dist,
-                    args,
-                    *line,
-                    active_plate,
-                    FactorModifiers {
-                        from_target_lpdf: false,
-                        trunc: trunc.as_ref(),
-                        weight: None,
-                    },
-                );
-                Ok(())
-            }
-            StanStmt::TargetPlusEq { expr, line } => {
-                self.emit_target_plus_eq(expr, *line, active_plate)
-            }
+                ..
+            } => refuse(*construct, *hint).map_err(|r| r.at(*line)),
         }
     }
 
-    fn emit_target_plus_eq(
+    fn require_model_block(&self, construct: &str, line: usize) -> Res<()> {
+        if self.block == Block::Model {
+            return Ok(());
+        }
+        refuse(construct, "it is only valid in the `model` block").map_err(|r| r.at(line))
+    }
+
+    fn for_loop(
         &mut self,
-        expr: &StanExpr,
+        var: &str,
+        start: &StanExpr,
+        end: &StanExpr,
+        body: &[StanStmt],
         line: usize,
-        active_plate: Option<(&str, &str)>,
-    ) -> Result<(), StanImportError> {
-        // Inline accumulated `lprior += ...` statements when `target += lprior;` appears.
-        if let StanExpr::Ident(name) = expr
-            && let Some(items) = self.accumulators.remove(name)
-        {
-            for (acc_expr, acc_line) in items {
-                self.emit_target_plus_eq(&acc_expr, acc_line, active_plate)?;
-            }
-            return Ok(());
+    ) -> Res<()> {
+        let at = |r: Refusal| r.at(line);
+        if !is_one(start) {
+            return refuse(
+                "for loop starting != 1",
+                "only `for (i in 1:Dim)` loops over declared dimensions map directly to `.num` plates",
+            )
+            .map_err(at);
         }
-
-        // Handle `target += dist_lpdf(y | args);` / `*_lpmf` (brms style)
-        if let StanExpr::DistCall { name, value, args } = strip_parens(expr)
-            && let Some((dist, unnormalized)) = strip_lpdf_suffix(name)
-        {
-            if unnormalized {
-                self.warnings.push(format!(
-                    "Line {line}: `{name}` drops normalizing constants; emitted as normalized `{dist}` factor."
-                ));
-            }
-            self.emit_factor(
-                value,
-                dist,
-                args,
-                line,
-                active_plate,
-                FactorModifiers {
-                    from_target_lpdf: true,
-                    trunc: None,
-                    weight: None,
-                },
-            );
-            return Ok(());
+        check_name(var).map_err(at)?;
+        if self.globals.contains(var) || self.is_loop_var(var) {
+            return Err(redeclared(var, line));
         }
-
-        // Handle `brms` weighted likelihood: `target += w[n] * normal_lpdf(y[n] | mu[n], sigma);`
-        if let Some((weight_expr, name, value, args)) = extract_weighted_dist_call(expr)
-            && let Some((dist, unnormalized)) = strip_lpdf_suffix(name)
-        {
-            if unnormalized {
-                self.warnings.push(format!(
-                    "Line {line}: `{name}` drops normalizing constants; emitted as normalized `{dist}` factor."
-                ));
-            }
-            self.emit_factor(
-                value,
-                dist,
-                args,
-                line,
-                active_plate,
-                FactorModifiers {
-                    from_target_lpdf: true,
-                    trunc: None,
-                    weight: Some(weight_expr),
-                },
-            );
-            return Ok(());
+        if self.scope.dims.is_alias(var) || self.leaves.iter().any(|l| l.defines() == Some(var)) {
+            return refuse(
+                format!("loop variable named like the variable {var}"),
+                "`.num` has one scope for both; rename one of them",
+            )
+            .map_err(at);
         }
-
-        Err(StanImportError::Unsupported {
-            line,
-            construct: "target +=".into(),
-            hint: "arbitrary `target +=` expressions are not directly translatable; use `potential(scope) += expr` in `.num`".into(),
-        })
-    }
-
-    fn emit_factor(
-        &mut self,
-        target: &StanExpr,
-        raw_dist: &str,
-        raw_args: &[StanExpr],
-        line: usize,
-        active_plate: Option<(&str, &str)>,
-        mods: FactorModifiers<'_>,
-    ) {
-        let base_name = base_ident(target);
-        let var_info = base_name.and_then(|n| self.vars.get(n)).cloned();
-        let is_observed = var_info.as_ref().is_some_and(|v| v.is_data);
-        let is_param = var_info.as_ref().is_some_and(|v| v.is_param);
-
-        // Determine if this statement is vectorized over a dimension (outside an explicit `for`).
-        let vectorized_dim = if active_plate.is_some() {
-            None
-        } else {
-            Self::infer_vectorized_dim(target, var_info.as_ref(), raw_dist)
+        let plate = Plate {
+            var: var.to_owned(),
+            dim: self.scope.dims.resolve(end).map_err(at)?,
         };
+        let shadowed = self
+            .scope
+            .names
+            .insert(var.to_owned(), Name::Value(Expr::plate(&plate)));
+        let frame = self.new_frame(plate);
+        self.loops.push(frame);
+        let result = self.statements(body);
+        self.loops.pop();
+        let mut locals = BTreeSet::new();
+        for_each_decl(body, &mut |d| {
+            locals.insert(d.name.clone());
+            self.scope.names.remove(&d.name);
+        });
+        let (left, kept) = std::mem::take(&mut self.partial)
+            .into_iter()
+            .partition(|(name, _)| locals.contains(name));
+        self.partial = kept;
+        let result = result.and_then(|()| {
+            let left: Vec<(String, usize)> = left;
+            left.iter().try_for_each(|p| self.check_read(p))
+        });
+        match shadowed {
+            Some(previous) => self.scope.names.insert(var.to_owned(), previous),
+            None => self.scope.names.remove(var),
+        };
+        result
+    }
 
-        let plate_var_owned = vectorized_dim.as_deref().map(choose_plate_var);
-        let effective_plate = match (
-            active_plate,
-            vectorized_dim.as_deref(),
-            plate_var_owned.as_deref(),
-        ) {
-            (Some(p), _, _) => Some(p),
-            (None, Some(dim), Some(var)) => Some((var, dim)),
+    fn is_loop_var(&self, name: &str) -> bool {
+        self.loops.iter().any(|f| f.plate.var == name)
+    }
+
+    fn new_frame(&mut self, plate: Plate) -> Frame {
+        self.next_frame += 1;
+        Frame {
+            plate,
+            id: self.next_frame,
+        }
+    }
+
+    fn declaration(&mut self, decl: &StanDecl, rest: &[StanStmt]) -> Res<()> {
+        let name = &decl.name;
+        if self.is_loop_var(name) {
+            return Err(redeclared(name, decl.line));
+        }
+        let writes = Writes::of(name, rest);
+        if let Some(init) = &decl.init
+            && self.block == Block::TransformedData
+            && self.scope.dims.is_alias(name)
+            && writes.total() == 0
+        {
+            check_name(name).map_err(|r| r.at(decl.line))?;
+            // The name may already belong to the dimension it sizes.
+            match self.scope.expr(init, decl.line) {
+                Ok(value) => {
+                    self.scope.names.insert(name.clone(), Name::Value(value));
+                }
+                Err(err) => self.refuse_name(name, err)?,
+            }
+            return Ok(());
+        }
+        if decl.ty.base == StanBaseType::Real
+            && decl.ty.is_scalar()
+            && !decl.ty.is_constrained()
+            && writes.assigned == 0
+            && writes.accumulated > 0
+        {
+            self.scope.names.insert(name.clone(), Name::Accumulator);
+            let terms = match &decl.init {
+                Some(init) => self.target_terms(init, decl.line)?,
+                None => Vec::new(),
+            };
+            let accumulator = Accumulator {
+                terms,
+                counted: 0,
+                line: decl.line,
+            };
+            if let Some(previous) = self.accumulated.insert(name.clone(), accumulator) {
+                check_counted(name, &previous)?;
+            }
+            return Ok(());
+        }
+        if writes.total() + usize::from(decl.init.is_some()) > 1 {
+            // The construct around the writes explains more than their number.
+            for stmt in rest {
+                if let StanStmt::Unsupported {
+                    construct,
+                    hint,
+                    body,
+                    line,
+                } = stmt
+                    && Writes::of(name, body).total() > 0
+                {
+                    return self.refuse_name(name, Refusal::new(*construct, *hint).at(*line));
+                }
+            }
+            let refusal = Refusal::new(
+                format!("reassignment of {name}"),
+                "`.num` bindings are immutable; write the final value as one expression",
+            );
+            return self.refuse_name(name, refusal.at(decl.line));
+        }
+        let ty = check_name(name)
+            .map_err(|r| r.at(decl.line))
+            .and_then(|()| self.scope.declared_type(decl));
+        match ty {
+            Ok(ty) => {
+                let depth = self.loops.len();
+                let declared = Name::Declared {
+                    ty,
+                    depth,
+                    decl: Box::new(decl.clone()),
+                };
+                self.scope.names.insert(name.clone(), declared);
+            }
+            Err(err) => return self.refuse_name(name, err),
+        }
+        match &decl.init {
+            Some(init) => self.assignment(name, &[], init, decl.line),
+            None => Ok(()),
+        }
+    }
+
+    fn assignment(
+        &mut self,
+        target: &str,
+        indices: &[StanIndex],
+        value: &StanExpr,
+        line: usize,
+    ) -> Res<()> {
+        let result = match self.scope.names.get(target).cloned() {
+            Some(Name::Declared { ty, depth, decl }) => self
+                .assigned_value(&ty, depth, indices, value, line)
+                .and_then(|value| {
+                    let range = self.enforced_range(&decl, &value)?;
+                    Ok((value, range))
+                }),
+            Some(Name::Refused(_)) => return Ok(()),
+            Some(_) => refuse(
+                format!("reassignment of {target}"),
+                "`.num` bindings are immutable; write the final value as one expression",
+            )
+            .map_err(|r| r.at(line)),
+            None => Err(StanImportError::Parse {
+                line,
+                message: format!("assignment to undeclared `{target}`"),
+            }),
+        };
+        match result {
+            Ok((value, range)) => {
+                self.bind(target, value, range, line);
+                Ok(())
+            }
+            Err(err) => self.refuse_name(target, err),
+        }
+    }
+
+    /// Stan rejects a draw whose transformed parameter violates its declared
+    /// constraint. `.num` has no such check, so the constraint must hold for
+    /// every draw. Returns the range that the value then has.
+    fn enforced_range(&mut self, decl: &StanDecl, value: &Expr) -> Res<Range> {
+        let known = value.range();
+        if self.block == Block::GeneratedQuantities || !decl.ty.is_constrained() {
+            return Ok(known);
+        }
+        let mut bounds = Vec::new();
+        for bound in [&decl.ty.constraint.lower, &decl.ty.constraint.upper] {
+            bounds.push(match bound {
+                Some(bound) => Some(self.scope.expr(bound, decl.line)?),
+                None => None,
+            });
+        }
+        // Without parameters the check has the same result for every draw.
+        if !value.depends_on_param() && !bounds.iter().flatten().any(Expr::depends_on_param) {
+            return Ok(known.within(self.declared_range(decl)));
+        }
+        // NaN violates every constraint, so the range alone proves nothing.
+        let defined = value.is_defined(Need::EveryDraw)
+            && bounds
+                .iter()
+                .flatten()
+                .all(|b| b.is_defined(Need::EveryDraw));
+        let upper = bounds.pop().flatten();
+        let lower = bounds.pop().flatten();
+        let holds = match decl.ty.base {
+            StanBaseType::Simplex => is_softmax(value),
+            StanBaseType::Ordered
+            | StanBaseType::PositiveOrdered
+            | StanBaseType::CholeskyFactorCorr => false,
+            _ => {
+                lower.is_none_or(|lo| known.lo >= lo.range().hi)
+                    && upper.is_none_or(|hi| known.hi <= hi.range().lo)
+            }
+        };
+        if defined && holds {
+            return Ok(known);
+        }
+        refuse(
+            format!("constraint on transformed parameter {}", decl.name),
+            "Stan rejects draws that violate it, and `.num` has no such check; remove the constraint if it always holds, or give the parameters bounds that imply it",
+        )
+        .map_err(|r| r.at(decl.line))
+    }
+
+    fn assigned_value(
+        &mut self,
+        ty: &Ty,
+        depth: usize,
+        indices: &[StanIndex],
+        value: &StanExpr,
+        line: usize,
+    ) -> Res<Expr> {
+        let at = |r: Refusal| r.at(line);
+        let mut vars = Vec::new();
+        for index in indices {
+            let plate = match index {
+                StanIndex::At(idx) => match self.scope.expr(idx, line)?.node {
+                    Node::Plate(p) => Some(p),
+                    _ => None,
+                },
+                StanIndex::All | StanIndex::Range => None,
+            };
+            vars.push(plate);
+        }
+        let vars: Option<Vec<Plate>> = vars.into_iter().collect();
+        let enclosing: BTreeSet<&Plate> = self.loops[depth..].iter().map(|f| &f.plate).collect();
+        let covers_loops = |vars: &Vec<Plate>| {
+            vars.len() == enclosing.len() && vars.iter().collect::<BTreeSet<_>>() == enclosing
+        };
+        let Some(vars) = vars.filter(covers_loops) else {
+            return refuse(
+                "partial or repeated assignment",
+                "assign the whole variable once, or every element once in a loop over its full size",
+            )
+            .map_err(at);
+        };
+        let dims = ty.dims();
+        if vars.len() > dims.len() || vars.iter().zip(&dims).any(|(v, d)| v.dim != *d) {
+            return refuse(
+                "loop over a different size",
+                "the loop must run over the size the variable is declared with",
+            )
+            .map_err(at);
+        }
+        let mut element = ty.clone();
+        for _ in &vars {
+            element = element.first_removed();
+        }
+        let body = self.scope.expr(value, line)?;
+        let body = assign(&element, body).map_err(at)?;
+        if vars.is_empty() {
+            return Ok(body);
+        }
+        // Unique names keep nested containers from capturing each other's index.
+        let mut unique = Vec::new();
+        let mut renames = Vec::new();
+        for plate in vars {
+            let mut fresh = self.new_frame(plate.clone());
+            let _ = write!(fresh.plate.var, "#{}", fresh.id);
+            renames.push((plate, Expr::plate(&fresh.plate)));
+            unique.push(fresh.plate);
+        }
+        let node = Node::Comp {
+            vars: unique,
+            body: Box::new(body.replace_plates(&renames).map_err(at)?),
+        };
+        Ok(Expr::new(node, ty.clone()))
+    }
+
+    /// Records that `name` has no `.num` form; using it is then an error.
+    ///
+    /// # Errors
+    /// Statements that run for every draw may reject it or, in `_lp` functions,
+    /// change `target`, so there an unused definition is an error too.
+    fn refuse_name(&mut self, name: &str, err: StanImportError) -> Res<()> {
+        match self.block {
+            Block::TransformedParameters | Block::Model => return Err(err),
+            Block::TransformedData => self.omitted.push((name.to_owned(), err.clone())),
+            Block::GeneratedQuantities => {}
+        }
+        self.scope.names.insert(name.to_owned(), Name::Refused(err));
+        Ok(())
+    }
+
+    /// Makes `name` stand for `value`: as a `.num` binding when it has one,
+    /// otherwise by substitution where it is used.
+    fn bind(&mut self, name: &str, value: Expr, range: Range, line: usize) {
+        if self.block != Block::GeneratedQuantities
+            && value.depends_on_param()
+            && !value.is_defined(Need::EveryDraw)
+        {
+            // Another loop may have had a variable with this name.
+            self.scope.reads.remove(name);
+            self.partial.push((name.to_owned(), line));
+        }
+        let structural = value.is_covariance() || matches!(value.node, Node::Cholesky(_));
+        // `.num` evaluates bindings for every draw, needed or not.
+        let bound = if structural
+            || self.block == Block::GeneratedQuantities
+            || !value.is_defined(Need::EveryDraw)
+        {
+            value
+        } else if !self.loops.is_empty() {
+            if matches!(value.node, Node::Comp { .. }) {
+                value
+            } else {
+                let ty = value.ty.clone();
+                let node = Node::Local {
+                    name: name.to_owned(),
+                    def: Box::new(value),
+                };
+                Expr::new(node, ty)
+            }
+        } else {
+            match self.top_level_binding(name, value.clone(), range, line) {
+                Ok(var) => var,
+                Err(refusal) => {
+                    self.warnings.push(format!(
+                        "Line {line}: `{name}` is written out where it is used, not bound: {} ({}).",
+                        refusal.construct, refusal.hint
+                    ));
+                    value
+                }
+            }
+        };
+        self.scope.names.insert(name.to_owned(), Name::Value(bound));
+    }
+
+    fn top_level_binding(
+        &mut self,
+        name: &str,
+        value: Expr,
+        range: Range,
+        line: usize,
+    ) -> Result<Expr, Refusal> {
+        if self.leaves.iter().any(|l| l.defines() == Some(name)) {
+            return refuse(
+                format!("two variables named {name}"),
+                "`.num` has one scope for all bindings; rename one of them",
+            );
+        }
+        let logical = value.ty.clone();
+        let mut value = value.lift_comps()?;
+        // Named dimensions make a stored transpose unnecessary.
+        let transposed = matches!(value.node, Node::Transpose(_));
+        if let Node::Transpose(inner) = value.node {
+            value = *inner;
+        }
+        let mut facts = self.facts.clone();
+        facts.check(&value)?;
+        self.facts = facts;
+        let node = Node::Var {
+            name: name.to_owned(),
+            kind: VarKind::Binding {
+                param: value.depends_on_param(),
+                defined: value.is_defined(Need::Always),
+            },
+            range,
+        };
+        let var = Expr::new(node, value.ty.clone());
+        self.leaves.push(Leaf {
+            line,
+            frames: Vec::new(),
+            kind: LeafKind::Bind {
+                name: name.to_owned(),
+                value,
+            },
+        });
+        if !transposed {
+            return Ok(var);
+        }
+        self.warnings.push(format!(
+            "Line {line}: `{name}` is stored transposed, with dimensions [{}].",
+            var.ty.dims().join(", ")
+        ));
+        Ok(Expr::new(Node::Transpose(Box::new(var)), logical))
+    }
+
+    // ---- Densities --------------------------------------------------------
+
+    /// Lowers the right-hand side of `target +=`.
+    fn target_terms(&mut self, expr: &StanExpr, line: usize) -> Res<Vec<Leaf>> {
+        let mut terms = Vec::new();
+        split_sum(expr, false, &mut terms);
+        let is_density = |e: &StanExpr| {
+            matches!(e, StanExpr::Ident(n) if matches!(self.scope.names.get(n), Some(Name::Accumulator)))
+                || split_weight(e).is_some()
+        };
+        if !terms.iter().any(|(_, term)| is_density(term)) {
+            // Splitting would change how a vector sum broadcasts its scalars.
+            let value = self.scope.expr(expr, line)?;
+            return Ok(self.potential(value, line)?.into_iter().collect());
+        }
+        let mut leaves = Vec::new();
+        for (negative, term) in terms {
+            if let StanExpr::Ident(name) = term
+                && matches!(self.scope.names.get(name), Some(Name::Accumulator))
+            {
+                leaves.extend(self.expand_accumulator(name, negative, line)?);
+            } else if let Some((weights, name, value, args)) = split_weight(term) {
+                let weight = self.weight(&weights, line)?;
+                leaves.extend(self.density_term(negative, weight, name, value, args, line)?);
+            } else {
+                let mut value = self.scope.expr(term, line)?;
+                if !value.ty.is_scalar() {
+                    return refuse(
+                        "vector added to a density call",
+                        "put the vector in its own `target +=` statement",
+                    )
+                    .map_err(|r| r.at(line));
+                }
+                if negative {
+                    value = Expr::neg(value);
+                }
+                leaves.extend(self.potential(value, line)?);
+            }
+        }
+        Ok(leaves)
+    }
+
+    fn expand_accumulator(&mut self, name: &str, negative: bool, line: usize) -> Res<Vec<Leaf>> {
+        if negative || !self.loops.is_empty() {
+            return refuse(
+                format!("scaled or repeated accumulator {name}"),
+                "add the accumulator to `target` once, outside loops",
+            )
+            .map_err(|r| r.at(line));
+        }
+        let accumulator = self.accumulated.entry(name.to_owned()).or_default();
+        let declares = |leaf: &Leaf| leaf.defines().is_some();
+        if accumulator.terms[..accumulator.counted]
+            .iter()
+            .any(declares)
+        {
+            return refuse(
+                format!("prior in {name} counted twice"),
+                "`.num` declares each parameter with one prior; add the accumulator to `target` once",
+            )
+            .map_err(|r| r.at(line));
+        }
+        accumulator.counted = accumulator.terms.len();
+        Ok(accumulator.terms.clone())
+    }
+
+    /// Every accumulated term must reach `target`, and every definition that
+    /// can fail must be read.
+    fn check_everything_counted(&self) -> Res<()> {
+        for (name, accumulator) in &self.accumulated {
+            check_counted(name, accumulator)?;
+        }
+        self.partial.iter().try_for_each(|p| self.check_read(p))
+    }
+
+    /// Dropping an unread definition would drop its effect on invalid draws.
+    fn check_read(&self, (name, line): &(String, usize)) -> Res<()> {
+        if self.scope.reads.contains(name) {
+            return Ok(());
+        }
+        refuse(
+            format!("unused variable {name} that may be undefined"),
+            "its definition fails for some draws, and nothing reads it; remove it, or move it to `generated quantities`",
+        )
+        .map_err(|r| r.at(*line))
+    }
+
+    fn weight(&mut self, factors: &[&StanExpr], line: usize) -> Res<Option<Expr>> {
+        let at = |r: Refusal| r.at(line);
+        let mut weight: Option<Expr> = None;
+        for factor in factors {
+            let value = self.scope.expr(factor, line)?;
+            if !value.ty.is_scalar() {
+                return refuse(
+                    "vector weight",
+                    "write `for (n in 1:N) target += w[n] * d_lpdf(y[n] | ...)`",
+                )
+                .map_err(at);
+            }
+            weight = Some(match weight {
+                Some(w) => Expr::bin(BinOp::Mul, w, value).map_err(at)?,
+                None => value,
+            });
+        }
+        Ok(weight.filter(|w| !w.is_literal(1.0)))
+    }
+
+    fn density_term(
+        &mut self,
+        negative: bool,
+        weight: Option<Expr>,
+        name: &str,
+        value: &StanExpr,
+        args: &[StanExpr],
+        line: usize,
+    ) -> Res<Option<Leaf>> {
+        self.scope.check_not_user_defined(name, line)?;
+        let (dist, suffix) = density_name(name).expect("`split_weight` found a density");
+        let cumulative = matches!(suffix, "lcdf" | "lccdf");
+        let unnormalized = matches!(suffix, "lupdf" | "lupmf");
+        let refusal = match &weight {
+            _ if negative => Some((
+                format!("subtracted {name}"),
+                "for truncation write `y ~ d(...) T[lower, upper]`",
+            )),
+            Some(_) if cumulative => Some((
+                format!("weighted {name}"),
+                "`.num` weights apply to densities, not to CDFs",
+            )),
+            Some(w) if !w.range().is_nonnegative() => Some((
+                format!("weight of {name} that may be negative"),
+                "`.num` weights must be nonnegative; declare the weight with `<lower=0>`",
+            )),
+            Some(w) if unnormalized && w.depends_on_param() => Some((
+                format!("{name} with a parameter as weight"),
+                "the weight multiplies the constants that Stan drops here; use the normalized density",
+            )),
             _ => None,
         };
-
-        // Map Stan distribution names and detect `<lower=0>` half-normal / half-cauchy / half-student-t.
-        let (dist_name, dist_args) = self.normalize_dist(
-            base_name,
-            var_info.as_ref(),
-            raw_dist,
-            raw_args,
-            line,
-            mods.from_target_lpdf,
-        );
-
-        let args_str = dist_args
-            .iter()
-            .map(|a| self.render_expr(a, effective_plate, false))
-            .collect::<Vec<_>>()
-            .join(", ");
-
-        let target_str = self.render_expr(target, effective_plate, active_plate.is_some());
-
-        let ty_suffix = if is_param {
-            var_info
-                .as_ref()
-                .and_then(|v| {
-                    if v.is_positive {
-                        Some(": positive")
-                    } else if v.is_unit {
-                        Some(": unit")
-                    } else {
-                        None
-                    }
-                })
-                .unwrap_or("")
-        } else {
-            ""
-        };
-
-        // Handle explicit simplex/ordered/chol_corr and plated multivariate vector annotations.
-        let owned_ty_ann = if is_param && ty_suffix.is_empty() {
-            var_info.as_ref().and_then(|v| match v.ty.base {
-                StanBaseType::Simplex => v.dims.last().map(|d| format!(": simplex[{d}]")),
-                StanBaseType::Ordered | StanBaseType::PositiveOrdered => {
-                    v.dims.last().map(|d| format!(": ordered[{d}]"))
-                }
-                StanBaseType::CholeskyFactorCorr => {
-                    v.dims.last().map(|d| format!(": chol_corr[{d}]"))
-                }
-                StanBaseType::Vector | StanBaseType::RowVector | StanBaseType::Matrix
-                    if matches!(dist_name.as_str(), "mv_normal" | "mv_normal_chol") =>
-                {
-                    v.dims.last().map(|d| format!(": real[{d}]"))
-                }
-                _ => None,
-            })
-        } else {
-            None
-        };
-        let ann = owned_ty_ann.as_deref().unwrap_or(ty_suffix);
-
-        let modifier_suffix = self.format_modifier(effective_plate, mods);
-
-        let stmt_line = if is_observed {
-            format!("observe {target_str} ~ {dist_name}({args_str}){modifier_suffix}")
-        } else {
-            format!("{target_str}{ann} ~ {dist_name}({args_str}){modifier_suffix}")
-        };
-
-        if let Some(name) = base_name {
-            self.emitted_vars.insert(name.to_owned());
-        }
-
-        if let (None, Some(dim), Some(var)) = (active_plate, vectorized_dim, plate_var_owned) {
-            self.out.push(format!("    plate {var} in {dim} {{"));
-            self.out.push(format!("        {stmt_line}"));
-            self.out.push("    }".into());
-        } else if active_plate.is_some() {
-            self.out.push(format!("        {stmt_line}"));
-        } else {
-            self.out.push(format!("    {stmt_line}"));
-        }
-    }
-
-    fn format_modifier(
-        &self,
-        effective_plate: Option<(&str, &str)>,
-        mods: FactorModifiers<'_>,
-    ) -> String {
-        match (mods.trunc, mods.weight) {
-            (Some(t), _) if t.lower.is_some() || t.upper.is_some() => {
-                let lo = t.lower.as_ref().map_or_else(
-                    || "_".to_owned(),
-                    |e| self.render_expr(e, effective_plate, false),
-                );
-                let hi = t.upper.as_ref().map_or_else(
-                    || "_".to_owned(),
-                    |e| self.render_expr(e, effective_plate, false),
-                );
-                format!(" | trunc({lo}, {hi})")
+        if refusal.is_some() || cumulative {
+            let mut inputs = vec![self.scope.expr(value, line)?];
+            inputs.extend(self.scope.exprs(args, line)?);
+            inputs.extend(weight.clone());
+            if !inputs.iter().any(Expr::depends_on_param) {
+                self.warnings.push(format!(
+                    "Line {line}: `{name}(...)` does not depend on parameters; the constant is dropped from `target`."
+                ));
+                return Ok(None);
             }
-            (_, Some(w)) => {
-                let w_str = self.render_expr(w, effective_plate, false);
-                format!(" | weight({w_str})")
-            }
-            _ => String::new(),
         }
-    }
-
-    fn normalize_dist(
-        &mut self,
-        target_name: Option<&str>,
-        var_info: Option<&VarInfo>,
-        raw_dist: &str,
-        raw_args: &[StanExpr],
-        line: usize,
-        from_target_lpdf: bool,
-    ) -> (String, Vec<StanExpr>) {
-        if from_target_lpdf {
+        if let Some((construct, hint)) = refusal {
+            return refuse(construct, hint).map_err(|r| r.at(line));
+        }
+        if unnormalized {
             self.warnings.push(format!(
-                "Line {line}: translated `target += {raw_dist}` density call to declarative `{raw_dist}` factor."
+                "Line {line}: `{name}` drops normalizing constants; emitted as normalized `{dist}` factor."
             ));
         }
-
-        let is_positive = var_info.is_some_and(|v| v.is_positive);
-        if is_positive {
-            let name = target_name.unwrap_or("parameter");
-            if raw_dist == "normal" && raw_args.len() == 2 && expr_is_zero(&raw_args[0]) {
-                self.warnings.push(format!(
-                    "Line {line}: `{name}` has `<lower=0>` with `normal(0, ...)`; emitted as `half_normal(...)`."
-                ));
-                return ("half_normal".into(), vec![raw_args[1].clone()]);
-            }
-            if raw_dist == "cauchy" && raw_args.len() == 2 && expr_is_zero(&raw_args[0]) {
-                self.warnings.push(format!(
-                    "Line {line}: `{name}` has `<lower=0>` with `cauchy(0, ...)`; emitted as `half_cauchy(...)`."
-                ));
-                return ("half_cauchy".into(), vec![raw_args[1].clone()]);
-            }
-            if raw_dist == "student_t" && raw_args.len() == 3 && expr_is_zero(&raw_args[1]) {
-                self.warnings.push(format!(
-                    "Line {line}: `{name}` has `<lower=0>` with `student_t(nu, 0, s)`; emitted as `half_student_t(nu, s)`."
-                ));
-                return (
-                    "half_student_t".into(),
-                    vec![raw_args[0].clone(), raw_args[2].clone()],
-                );
-            }
-        }
-
-        let mapped = match raw_dist {
-            "normal_id_glm" | "normal" => "normal",
-            "exponential" => "exponential",
-            "cauchy" => "cauchy",
-            "student_t" => "student_t",
-            "gamma" => "gamma",
-            "inv_gamma" => "inv_gamma",
-            "beta" => "beta",
-            "uniform" => "uniform",
-            "lognormal" | "log_normal" => "log_normal",
-            "bernoulli" => "bernoulli",
-            "bernoulli_logit" => "bernoulli_logit",
-            "binomial" => "binomial",
-            "binomial_logit" => "binomial_logit",
-            "poisson" => "poisson",
-            "poisson_log" => "poisson_log",
-            "neg_binomial_2" => "neg_binomial_2",
-            "neg_binomial_2_log" => "neg_binomial_2_log",
-            "categorical" => "categorical",
-            "categorical_logit" => "categorical_logit",
-            "dirichlet" => "dirichlet",
-            "multi_normal" | "mv_normal" => "mv_normal",
-            "multi_normal_cholesky" => "mv_normal_chol",
-            "lkj_corr_cholesky" => "lkj_corr_chol",
-            other => other,
+        self.warnings.push(format!(
+            "Line {line}: translated `target += {dist}` density call to declarative `{dist}` factor."
+        ));
+        let role = match suffix {
+            "lcdf" => Role::AtMost,
+            "lccdf" => Role::AtLeast,
+            _ => Role::Target(weight),
         };
-        (mapped.into(), raw_args.to_vec())
+        self.factor(Factor {
+            target: value,
+            dist,
+            args,
+            line,
+            role,
+        })
+        .map(Some)
     }
 
-    fn infer_vectorized_dim(
-        target: &StanExpr,
-        info: Option<&VarInfo>,
-        raw_dist: &str,
-    ) -> Option<String> {
-        if !matches!(target, StanExpr::Ident(_)) {
-            return None;
+    /// `target += value`, summed over its elements.
+    fn potential(&mut self, value: Expr, line: usize) -> Res<Option<Leaf>> {
+        let at = |r: Refusal| r.at(line);
+        if !value.depends_on_param() {
+            if !value.is_literal(0.0) {
+                self.warnings.push(format!(
+                    "Line {line}: a `target +=` term does not depend on parameters; the constant is dropped."
+                ));
+            }
+            return Ok(None);
         }
-        let v = info?;
-        // Vectorized multivariate normal over an outer array dim: `array[G] vector[K] beta; beta ~ multi_normal_cholesky(mu, L);`
-        if matches!(
-            raw_dist,
-            "multi_normal" | "mv_normal" | "multi_normal_cholesky" | "mv_normal_chol"
-        ) {
-            return (v.dims.len() == 2).then(|| v.dims[0].clone());
-        }
-        if matches!(
-            raw_dist,
-            "lkj_corr_cholesky" | "lkj_corr_chol" | "dirichlet"
-        ) {
-            return (v.dims.len() == 2 && v.ty.array_dims.len() == 1).then(|| v.dims[0].clone());
-        }
-        // Simplex/ordered/chol_corr vectors are intrinsic events, not plated scalar draws.
-        if matches!(
-            v.ty.base,
-            StanBaseType::Simplex
-                | StanBaseType::Ordered
-                | StanBaseType::PositiveOrdered
-                | StanBaseType::CholeskyFactorCorr
-        ) {
-            return None;
-        }
-        (v.dims.len() == 1).then(|| v.dims[0].clone())
+        let new = self.batch_frames(&value.ty.dims(), line)?;
+        let value = value.at_plates(&plates(&new)).map_err(at)?;
+        let value = value.lift_comps().map_err(at)?;
+        self.facts.check(&value).map_err(at)?;
+        Ok(Some(self.leaf(new, LeafKind::Potential(value), line)))
     }
 
-    fn emit_gq_stmt(&mut self, stmt: &StanStmt) -> Result<(), StanImportError> {
-        match stmt {
-            StanStmt::Decl(decl) => {
-                if let Some(init) = &decl.init {
-                    let rhs = self.render_expr(init, None, false);
-                    self.out.push(format!("    emit {} = {rhs}", decl.name));
-                }
-                Ok(())
-            }
-            StanStmt::Assign { target, value, .. } => {
-                let rhs = self.render_expr(value, None, false);
-                self.out.push(format!("    emit {target} = {rhs}"));
-                Ok(())
-            }
-            other => Err(StanImportError::Unsupported {
-                line: stmt_line(other),
-                construct: "generated quantities statement".into(),
-                hint: "only simple declarations/assignments (`emit name = expr`) are supported in `generated quantities`".into(),
-            }),
-        }
+    fn leaf(&self, new: Vec<Frame>, kind: LeafKind, line: usize) -> Leaf {
+        let frames = self.loops.iter().cloned().chain(new).collect();
+        Leaf { line, frames, kind }
     }
 
-    fn render_expr(
-        &self,
-        expr: &StanExpr,
-        active_plate: Option<(&str, &str)>,
-        already_indexed_target: bool,
-    ) -> String {
-        match expr {
-            StanExpr::Num(StanNum::Int(n)) => n.to_string(),
-            StanExpr::Num(StanNum::Float(v, raw)) => format_float_literal(*v, raw),
-            StanExpr::Ident(name) => {
-                if !already_indexed_target
-                    && let Some((idx_var, plate_dim)) = active_plate
-                    && self.vars.get(name).is_some_and(|v| {
-                        v.dims.first().map(String::as_str) == Some(plate_dim) && !v.is_scalar_like()
-                    })
-                {
-                    format!("{name}[{idx_var}]")
-                } else {
-                    name.clone()
-                }
+    /// Opens one plate per batch dimension of a vectorized statement.
+    fn batch_frames(&mut self, dims: &[Dim], line: usize) -> Res<Vec<Frame>> {
+        let mut seen: Vec<Dim> = self.loops.iter().map(|f| f.plate.dim.clone()).collect();
+        let mut taken: BTreeSet<String> = self.loops.iter().map(|f| f.plate.var.clone()).collect();
+        let mut frames = Vec::new();
+        for (position, dim) in dims.iter().enumerate() {
+            if seen.contains(dim) {
+                return Err(repeated_plate(dim).at(line));
             }
-            StanExpr::Unary { op, expr } => {
-                let sym = match op {
-                    StanUnOp::Neg => "-",
-                    StanUnOp::Not => "!",
+            seen.push(dim.clone());
+            let preferred = match dim.as_str() {
+                "School" | "Group" => "g",
+                "T" | "Time" => "t",
+                _ => ["i", "j", "k"][position.min(2)],
+            };
+            let var = std::iter::once(preferred.to_owned())
+                .chain(["i", "j", "k", "l", "m", "n"].map(str::to_owned))
+                .chain((0..=self.idents.len() + taken.len()).map(|n| format!("i{n}")))
+                .find(|v| !taken.contains(v) && !self.idents.contains(v))
+                .expect("more candidates than taken names");
+            taken.insert(var.clone());
+            let plate = Plate {
+                var,
+                dim: dim.clone(),
+            };
+            frames.push(self.new_frame(plate));
+        }
+        Ok(frames)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn factor(&mut self, factor: Factor<'_>) -> Res<Leaf> {
+        let Factor {
+            target,
+            dist: raw_dist,
+            args,
+            line,
+            role,
+        } = factor;
+        let at = |r: Refusal| r.at(line);
+        for suffix in ["lpdf", "lpmf"] {
+            self.scope
+                .check_not_user_defined(&format!("{raw_dist}_{suffix}"), line)?;
+        }
+        if let Some(dim) = repeated(self.loops.iter().map(|f| &f.plate.dim)) {
+            return Err(repeated_plate(dim).at(line));
+        }
+
+        let mut args = self.scope.exprs(args, line)?;
+        let dist = match dists::glm_base(raw_dist) {
+            Some(base) if args.len() >= 3 => {
+                let rest = args.split_off(3);
+                let mut head = args.into_iter();
+                let (x, alpha, beta) = (head.next(), head.next(), head.next());
+                let (Some(x), Some(alpha), Some(beta)) = (x, alpha, beta) else {
+                    unreachable!("three arguments")
                 };
-                format!(
-                    "{sym}{}",
-                    self.render_expr(expr, active_plate, already_indexed_target)
+                let slope = Expr::mul(x, beta).map_err(at)?;
+                args = vec![Expr::bin(BinOp::Add, alpha, slope).map_err(at)?];
+                args.extend(rest);
+                base
+            }
+            _ if raw_dist == "std_normal" => {
+                args = vec![Expr::int(0), Expr::int(1)];
+                "normal"
+            }
+            _ => raw_dist,
+        };
+        let Some(mut family) = dists::family(dist) else {
+            return refuse(
+                format!("distribution {raw_dist}"),
+                "`.num` has no built-in family with this parameterization; write its log density with `target +=`",
+            )
+            .map_err(at);
+        };
+        if args.len() != family.arity() {
+            return refuse(
+                format!("{raw_dist} with {} argument(s)", args.len()),
+                format!("expected {}", family.arity()),
+            )
+            .map_err(at);
+        }
+        if family == DistFamily::MvNormal
+            && let Some(factor) = cholesky_factor(&args[1])
+        {
+            family = DistFamily::MvNormalChol;
+            args[1] = factor;
+        } else if family == DistFamily::MvNormalChol
+            && let Node::Cholesky(cov) = &args[1].node
+        {
+            family = DistFamily::MvNormal;
+            args[1] = (**cov).clone();
+        }
+
+        if matches!(family, DistFamily::MvNormal | DistFamily::MvNormalPrec)
+            && !args[1].is_symmetric()
+        {
+            return refuse(format!("covariance of {raw_dist}"), NOT_SYMMETRIC).map_err(at);
+        }
+
+        if family == DistFamily::MvNormalChol
+            && args[1].depends_on_param()
+            && args[1].ty.tri != Tri::Cholesky
+        {
+            return refuse(
+                format!("factor of {raw_dist}"),
+                "Stan rejects a factor with entries above the diagonal or a diagonal that is not positive; use a Cholesky factor parameter, `cholesky_decompose`, or one of them scaled by `<lower=0>` values",
+            )
+            .map_err(at);
+        }
+
+        let target = self.scope.expr(target, line)?;
+        let param = self.target_param(&target);
+        // Intrinsic vectors are declared whole; `.num` broadcasts a scalar
+        // family over them.
+        let intrinsic = param.as_ref().is_some_and(|p| {
+            matches!(p.support, Support::Simplex(_) | Support::Ordered(_))
+                && target.ty.dims().last() == p.ty.dims().last()
+        });
+        let event = family.event_rank().max(usize::from(intrinsic));
+        let Some(batch) = target.ty.rank().checked_sub(event) else {
+            return refuse(
+                format!("scalar outcome of {raw_dist}"),
+                "this distribution needs a vector or matrix outcome",
+            )
+            .map_err(at);
+        };
+        let new = self.batch_frames(&target.ty.dims()[..batch], line)?;
+        let batch_plates = plates(&new);
+        let event_dims = target.ty.dims().split_off(batch);
+        let target = target.at_plates(&batch_plates).map_err(at)?;
+        let mut drawn = Vec::with_capacity(args.len());
+        for (index, arg) in args.into_iter().enumerate() {
+            let rank = dists::arg_rank(family, index);
+            let arg = if arg.ty.rank() == rank {
+                arg
+            } else if arg.ty.rank() == rank + batch {
+                arg.at_plates(&batch_plates).map_err(at)?
+            } else {
+                return refuse(
+                    format!("shape of argument {} of {raw_dist}", index + 1),
+                    "arguments must be scalar or match the outcome",
                 )
+                .map_err(at);
+            };
+            if family.event_rank() > 0 && arg.ty.dims().iter().any(|d| !event_dims.contains(d)) {
+                return refuse(
+                    format!("size of argument {} of {raw_dist}", index + 1),
+                    "it must have the size of the outcome; use one size variable for both",
+                )
+                .map_err(at);
             }
-            StanExpr::Binary { op, lhs, rhs } => {
-                let op_str = match op {
-                    StanBinOp::Add => "+",
-                    StanBinOp::Sub => "-",
-                    StanBinOp::Mul => {
-                        if self.is_matmul(lhs, rhs) {
-                            "@"
-                        } else {
-                            "*"
-                        }
+            drawn.push(arg.lift_comps().map_err(at)?);
+        }
+
+        let modifier = match role {
+            Role::Target(Some(weight)) => Modifier::Weight(weight),
+            Role::Target(None) | Role::Sample(None) => Modifier::None,
+            Role::Sample(Some(trunc)) => {
+                let mut bound = |bound: &Option<StanExpr>| -> Res<Option<Expr>> {
+                    let Some(expr) = bound else {
+                        return Ok(None);
+                    };
+                    let value = self.scope.expr(expr, line)?;
+                    let value = value.at_plates(&batch_plates).map_err(at)?;
+                    if value.ty.is_scalar() {
+                        return Ok(Some(value));
                     }
-                    StanBinOp::ElMul => "*",
-                    StanBinOp::Div | StanBinOp::ElDiv => "/",
-                    StanBinOp::Pow => "^",
-                    StanBinOp::Eq => "==",
-                    StanBinOp::Ne => "!=",
-                    StanBinOp::Lt => "<",
-                    StanBinOp::Le => "<=",
-                    StanBinOp::Gt => ">",
-                    StanBinOp::Ge => ">=",
-                    StanBinOp::And => "&&",
-                    StanBinOp::Or => "||",
+                    refuse("vector truncation bound", "each bound must be a scalar").map_err(at)
                 };
-                let l = self.render_expr(lhs, active_plate, false);
-                let r = self.render_expr(rhs, active_plate, false);
-                format!("{l} {op_str} {r}")
-            }
-            StanExpr::Index { base, indices } => {
-                let base_str = match base.as_ref() {
-                    StanExpr::Ident(n) => n.clone(),
-                    other => self.render_expr(other, active_plate, false),
-                };
-                let idx_strs: Vec<String> = indices
-                    .iter()
-                    .map(|idx| self.render_expr(idx, active_plate, false))
-                    .collect();
-                format!("{base_str}[{}]", idx_strs.join(", "))
-            }
-            StanExpr::Call { name, args } => {
-                if name == "diag_pre_multiply" && args.len() == 2 {
-                    let diag_arg = self.render_expr(&args[0], active_plate, false);
-                    let mat_arg = self.render_expr(&args[1], active_plate, false);
-                    return format!("diag({diag_arg}) @ {mat_arg}");
+                let (lower, upper) = (bound(&trunc.lower)?, bound(&trunc.upper)?);
+                if lower.is_none() && upper.is_none() {
+                    Modifier::None
+                } else {
+                    Modifier::Trunc(lower, upper)
                 }
-                let mapped = match name.as_str() {
-                    "inv_logit" => "sigmoid",
-                    "dot_product" => "dot",
-                    other => other,
-                };
-                let rendered: Vec<String> = args
-                    .iter()
-                    .map(|a| self.render_expr(a, active_plate, false))
-                    .collect();
-                format!("{mapped}({})", rendered.join(", "))
             }
-            StanExpr::DistCall { name, value, args } => {
-                let v = self.render_expr(value, active_plate, false);
-                let rendered: Vec<String> = args
-                    .iter()
-                    .map(|a| self.render_expr(a, active_plate, false))
-                    .collect();
-                format!("{name}({v}, {})", rendered.join(", "))
+            Role::AtMost | Role::AtLeast => {
+                if !dists::has_cdf(family) {
+                    return refuse(
+                        format!("{raw_dist} CDF that depends on parameters"),
+                        CDF_FAMILIES,
+                    )
+                    .map_err(at);
+                }
+                if matches!(role, Role::AtMost) {
+                    Modifier::Cens(None, Some(target.clone()))
+                } else {
+                    Modifier::Cens(Some(target.clone()), None)
+                }
             }
-            StanExpr::Paren(inner) => {
-                format!("({})", self.render_expr(inner, active_plate, false))
+        };
+        let density = Density {
+            family,
+            args: drawn,
+            modifier,
+        };
+
+        if let Some(param) = param
+            && !matches!(density.modifier, Modifier::Cens(..))
+        {
+            let mut leaf = self.latent(&param, target, density, line)?;
+            leaf.frames.extend(new);
+            return Ok(leaf);
+        }
+        if target.depends_on_param() {
+            return refuse(
+                "sampling statement on a transformed parameter",
+                "`.num` declares parameters with `~`; put the prior on the parameter itself, or add the log density with `target +=`",
+            )
+            .map_err(at);
+        }
+        self.observe(target, density, new, line)
+    }
+
+    /// The parameter a sampling statement declares, if its target is one.
+    fn target_param(&self, target: &Expr) -> Option<Param> {
+        let base = match &target.node {
+            Node::Flat(inner) => &inner.node,
+            node => node,
+        };
+        let base = match base {
+            Node::Index { base, .. } => &base.node,
+            Node::Transpose(inner) => &inner.node,
+            node => node,
+        };
+        let Node::Var {
+            name,
+            kind: VarKind::Param,
+            ..
+        } = base
+        else {
+            return None;
+        };
+        self.params.iter().find(|p| p.name == *name).cloned()
+    }
+
+    fn latent(
+        &mut self,
+        param: &Param,
+        target: Expr,
+        mut density: Density,
+        line: usize,
+    ) -> Res<Leaf> {
+        let at = |r: Refusal| r.at(line);
+        let name = &param.name;
+        // An implicit prior arrives as the whole variable.
+        let event = density.family.event_rank().max(usize::from(matches!(
+            param.support,
+            Support::Simplex(_) | Support::Ordered(_)
+        )));
+        let (target, implicit) = if matches!(target.node, Node::Var { .. }) {
+            let batch = target.ty.rank().saturating_sub(event);
+            let frames = self.batch_frames(&target.ty.dims()[..batch], line)?;
+            (target.at_plates(&plates(&frames)).map_err(at)?, frames)
+        } else {
+            (target, Vec::new())
+        };
+
+        if !self.declared.insert(name.clone()) {
+            return refuse(
+                format!("second sampling statement for {name}"),
+                "`.num` declares each parameter once; combine the priors, or write the log density of one as a formula in `target +=`",
+            )
+            .map_err(at);
+        }
+        // Only loop variables, each once, may index a declaration.
+        let subs: &[Option<Expr>] = match &target.node {
+            Node::Index { subs, .. } => subs,
+            _ => &[],
+        };
+        let mut indexed = BTreeSet::new();
+        let leading = subs.iter().take_while(|s| s.is_some()).count();
+        let plain = subs[..leading].iter().flatten().all(|s| match &s.node {
+            Node::Plate(p) => indexed.insert(p.var.clone()),
+            _ => false,
+        });
+        let loops_used = self.loops.iter().all(|f| indexed.contains(&f.plate.var));
+        if !plain || subs[leading..].iter().any(Option::is_some) {
+            return refuse(
+                format!("prior on selected elements of {name}"),
+                "give the whole parameter one vectorized prior, or declare the elements as separate parameters",
+            )
+            .map_err(at);
+        }
+        if !loops_used {
+            return refuse(
+                format!("prior on {name} repeated by a loop"),
+                "move the statement out of the loop",
+            )
+            .map_err(at);
+        }
+
+        let whole = match &param.support {
+            Support::Simplex(_) | Support::Ordered(_) => 1,
+            Support::CholeskyCorr(_) => 2,
+            _ => 0,
+        };
+        if leading + whole > param.ty.rank() {
+            return refuse(
+                format!("prior on single elements of {name}"),
+                "`.num` declares a simplex, an ordered vector or a Cholesky factor as a whole; give it one distribution",
+            )
+            .map_err(at);
+        }
+
+        self.fold_half(param, &mut density, line);
+        Self::check_truncation(&density).map_err(at)?;
+        self.facts.check(&target).map_err(at)?;
+        for expr in density.exprs() {
+            self.facts.check(expr).map_err(at)?;
+        }
+        self.facts.dims.extend(param.ty.dims());
+        let kind = LeafKind::Latent {
+            name: name.clone(),
+            target,
+            support: Box::new(param.support.clone()),
+            density,
+        };
+        Ok(self.leaf(implicit, kind, line))
+    }
+
+    /// Truncation divides by a CDF difference, which `.num` must be able to
+    /// evaluate exactly like Stan.
+    fn check_truncation(density: &Density) -> Result<(), Refusal> {
+        let Modifier::Trunc(lower, upper) = &density.modifier else {
+            return Ok(());
+        };
+        let family = density.family;
+        if !dists::has_cdf(family) {
+            return refuse(format!("truncated {}", family.as_str()), CDF_FAMILIES);
+        }
+        let mut bounds = lower.iter().chain(upper);
+        if dists::has_nonnegative_cdf(family)
+            && !bounds.all(|b| b.is_valid_nonnegative(Need::EveryDraw))
+        {
+            return refuse(
+                format!(
+                    "truncated {} with a bound that may be negative",
+                    family.as_str()
+                ),
+                "Stan rejects a negative bound here; declare the parameters in it with `<lower=0>`",
+            );
+        }
+        Ok(())
+    }
+
+    /// A zero-centered symmetric prior on a positive parameter is the
+    /// normalized half distribution, with or without an explicit `T[0, ]`.
+    fn fold_half(&mut self, param: &Param, density: &mut Density, line: usize) {
+        let foldable = match &density.modifier {
+            Modifier::None => true,
+            // The half density adds `w * log(2)`, a constant only for a fixed `w`.
+            Modifier::Weight(w) => !w.depends_on_param(),
+            Modifier::Trunc(Some(lo), None) => lo.is_literal(0.0),
+            _ => false,
+        };
+        let (location, family) = match density.family {
+            DistFamily::Normal => (0, DistFamily::HalfNormal),
+            DistFamily::Cauchy => (0, DistFamily::HalfCauchy),
+            DistFamily::StudentT => (1, DistFamily::HalfStudentT),
+            _ => return,
+        };
+        if !foldable
+            || !matches!(param.support, Support::Positive)
+            || !density.args[location].is_literal(0.0)
+        {
+            return;
+        }
+        let (before, after) = match family {
+            DistFamily::HalfNormal => ("normal(0, ...)", "half_normal(...)"),
+            DistFamily::HalfCauchy => ("cauchy(0, ...)", "half_cauchy(...)"),
+            _ => ("student_t(nu, 0, s)", "half_student_t(nu, s)"),
+        };
+        self.warnings.push(format!(
+            "Line {line}: `{}` has `<lower=0>` with `{before}`; emitted as `{after}`.",
+            param.name
+        ));
+        density.args.remove(location);
+        density.family = family;
+        if matches!(density.modifier, Modifier::Trunc(..)) {
+            density.modifier = Modifier::None;
+        }
+    }
+
+    fn observe(
+        &mut self,
+        mut value: Expr,
+        density: Density,
+        new: Vec<Frame>,
+        line: usize,
+    ) -> Res<Leaf> {
+        let at = |r: Refusal| r.at(line);
+        let mut frames = self.loops.iter().chain(&new);
+        if let Some(unused) = frames.find(|f| !value.mentions(&f.plate.var)) {
+            return refuse(
+                format!("likelihood repeated over {}", unused.plate.var),
+                "each `.num` plate must index the observed value; move the statement out of the loop, or give the value one entry per iteration",
+            )
+            .map_err(at);
+        }
+        Self::check_truncation(&density).map_err(at)?;
+        for expr in density.exprs() {
+            self.facts.check(expr).map_err(at)?;
+        }
+        let category = match dists::category(density.family) {
+            None => None,
+            Some(Category::Nominal) => density.args[0].ty.dims().pop(),
+            Some(Category::Ordinal) => {
+                let declared = data_name(&value).and_then(|n| self.category_dims.get(n).cloned());
+                if declared.is_none() {
+                    value = Expr::bin(BinOp::Sub, value, Expr::int(1)).map_err(at)?;
+                }
+                declared
+            }
+        };
+        match &category {
+            Some(dim) => self.facts.check_category(&value, dim).map_err(at)?,
+            None => self.facts.check(&value).map_err(at)?,
+        }
+        let kind = LeafKind::Observe {
+            value,
+            category,
+            density,
+        };
+        Ok(self.leaf(new, kind, line))
+    }
+
+    // ---- Generated quantities ---------------------------------------------
+
+    /// Generated quantities cannot change the posterior, so one without a
+    /// `.num` form is omitted with a warning.
+    fn generated_quantities(&mut self, stmts: &[StanStmt]) -> Vec<(String, Expr)> {
+        self.block = Block::GeneratedQuantities;
+        let mut last_error = None;
+        for (index, stmt) in stmts.iter().enumerate() {
+            if let Err(err) = self.statement(stmt, &stmts[index + 1..]) {
+                last_error = Some(err);
+            }
+        }
+        let mut emits = Vec::new();
+        for stmt in stmts {
+            let StanStmt::Decl(decl) = stmt else {
+                continue;
+            };
+            let result = match self.scope.names.get(&decl.name).cloned() {
+                Some(Name::Value(value)) => {
+                    let mut facts = self.facts.clone();
+                    value
+                        .lift_comps()
+                        .and_then(|value| facts.check(&value).map(|()| value))
+                        .inspect(|_| self.facts = facts)
+                        .map_err(|r| r.at(decl.line))
+                }
+                Some(Name::Refused(err)) => Err(err),
+                _ => Err(last_error.clone().unwrap_or_else(|| {
+                    Refusal::new("unassigned variable", "it never receives a value").at(decl.line)
+                })),
+            };
+            match result {
+                Ok(value) => emits.push((decl.name.clone(), value)),
+                Err(err) => self.warnings.push(format!(
+                    "Line {}: generated quantity `{}` is omitted; the posterior is unaffected ({err}).",
+                    decl.line, decl.name
+                )),
+            }
+        }
+        emits
+    }
+
+    // ---- Printing ---------------------------------------------------------
+
+    /// Topological order of the leaves, or the cycle that prevents one.
+    fn ordered_leaves(&self) -> Res<Vec<&Leaf>> {
+        let definers: BTreeMap<&str, usize> = self
+            .leaves
+            .iter()
+            .enumerate()
+            .filter_map(|(i, leaf)| leaf.defines().map(|name| (name, i)))
+            .collect();
+        let deps: Vec<BTreeSet<usize>> = self
+            .leaves
+            .iter()
+            .map(|leaf| {
+                let uses = leaf.uses();
+                uses.iter()
+                    .filter_map(|n| definers.get(n).copied())
+                    .collect()
+            })
+            .collect();
+        match topological(&deps) {
+            Ok(order) => Ok(order.into_iter().map(|i| &self.leaves[i]).collect()),
+            Err(cycle) => {
+                let mut names: Vec<&str> = cycle
+                    .iter()
+                    .filter_map(|&i| self.leaves[i].defines())
+                    .collect();
+                names.extend(names.first().copied());
+                let line = cycle.iter().map(|&i| self.leaves[i].line).min();
+                refuse(
+                    format!("cyclic dependency {}", names.join(" -> ")),
+                    "each parameter needs a prior that does not depend on itself; factor the joint density, or write the log density of one term as a formula in `target +=`",
+                )
+                .map_err(|r| r.at(line.unwrap_or(1)))
             }
         }
     }
 
-    fn format_raw_expr(&self, expr: &StanExpr) -> String {
-        self.render_expr(expr, None, true)
+    /// Removes bindings that neither the density nor an `emit` reads.
+    fn drop_unused_bindings(&mut self, emits: &[(String, Expr)]) {
+        let is_binding = |leaf: &Leaf| matches!(leaf.kind, LeafKind::Bind { .. });
+        let mut live: BTreeSet<String> = BTreeSet::new();
+        for (_, value) in emits {
+            let mut names = BTreeSet::new();
+            collect_names(value, &mut names);
+            live.extend(names.into_iter().map(str::to_owned));
+        }
+        // A binding only reads names that were bound before it.
+        for leaf in self.leaves.iter().rev().filter(|l| !is_binding(l)) {
+            live.extend(leaf.uses().into_iter().map(str::to_owned));
+        }
+        for leaf in self.leaves.iter().rev().filter(|l| is_binding(l)) {
+            if leaf.defines().is_some_and(|name| live.contains(name)) {
+                live.extend(leaf.uses().into_iter().map(str::to_owned));
+            }
+        }
+        self.leaves
+            .retain(|leaf| !is_binding(leaf) || leaf.defines().is_some_and(|n| live.contains(n)));
     }
 
-    fn is_matmul(&self, lhs: &StanExpr, rhs: &StanExpr) -> bool {
-        let lhs_info = unindexed_rank(lhs, &self.vars);
-        let rhs_info = unindexed_rank(rhs, &self.vars);
-        matches!(
-            (lhs_info, rhs_info),
-            (Some((lr, true)), Some((rr, _))) if lr >= 1 && rr >= 1
-        )
+    fn print(
+        mut self,
+        data: &[(String, StanDecl, Ty)],
+        emits: &[(String, Expr)],
+        model_name: &str,
+        module: Option<&str>,
+    ) -> Result<(String, Vec<String>), StanImportError> {
+        self.drop_unused_bindings(emits);
+        for (name, err) in std::mem::take(&mut self.omitted) {
+            self.warnings.push(format!(
+                "`{name}` is omitted; the density does not use it ({err})."
+            ));
+        }
+        // A statement need not mention the dimension it is repeated over.
+        for frame in self.leaves.iter().flat_map(|l| &l.frames) {
+            self.facts.dims.insert(frame.plate.dim.clone());
+        }
+        let mut index_types = self.facts.index_of.clone();
+        for (name, dim) in &self.category_dims {
+            if !self.facts.numbers.contains(name) {
+                index_types
+                    .entry(name.clone())
+                    .or_insert_with(|| dim.clone());
+            }
+        }
+        let mut fields = Vec::new();
+        for (name, decl, ty) in data {
+            if self.scope.dims.is_data_dim(name) {
+                continue;
+            }
+            if let Some(dim) = index_types.get(name) {
+                self.warnings.push(match self.category_dims.get(name) {
+                    Some(upper) => format!(
+                        "Index variable `{name}` has Stan 1-based bounds <lower=1, upper={upper}>; emitted as 0-based `index[{dim}]` (subtract 1 when binding data)."
+                    ),
+                    None => format!(
+                        "Integer data `{name}` indexes `{dim}`; emitted as 0-based `index[{dim}]` (subtract 1 when binding data)."
+                    ),
+                });
+            }
+            fields.push(format!(
+                "{name}: {}",
+                data_type(decl, ty, index_types.get(name))
+            ));
+        }
+        let (dims, notes) = self.scope.dims.header(&self.facts.dims, &self.facts.seq);
+        self.warnings.extend(notes);
+
+        let mut out = String::new();
+        if let Some(module) = module {
+            let _ = writeln!(out, "module {module}\n");
+        }
+        let _ = write!(out, "model {model_name}");
+        if !dims.is_empty() {
+            let _ = write!(out, "[{}]", dims.join(", "));
+        }
+        let _ = writeln!(out, "({}) {{", fields.join(", "));
+        let mut body = Body {
+            out,
+            open: Vec::new(),
+            renderer: Renderer {
+                dims: &self.scope.dims,
+                index_types: &index_types,
+                locals: Vec::new(),
+            },
+            reserved: data
+                .iter()
+                .map(|(name, ..)| name.as_str())
+                .chain(self.leaves.iter().filter_map(Leaf::defines))
+                .chain(self.leaves.iter().flat_map(|l| {
+                    let plates = l.frames.iter().map(|f| &f.plate);
+                    plates.flat_map(|p| [p.var.as_str(), p.dim.as_str()])
+                }))
+                .collect(),
+        };
+        for leaf in self.ordered_leaves()? {
+            body.leaf(leaf);
+        }
+        body.close_to(0);
+        for (name, value) in emits {
+            let text = body.renderer.value(value);
+            let _ = writeln!(body.out, "emit {name} = {text}");
+        }
+        body.out.push_str("}\n");
+        Ok((body.out, self.warnings))
     }
 }
 
-impl VarInfo {
-    fn is_scalar_like(&self) -> bool {
-        self.dims.is_empty()
+/// Prints leaves, sharing plates between neighbours from one loop.
+struct Body<'a> {
+    out: String,
+    /// Open plates, each with the number of locals bound before it.
+    open: Vec<(Frame, usize)>,
+    renderer: Renderer<'a>,
+    /// Names that a plate-local binding must not hide.
+    reserved: BTreeSet<&'a str>,
+}
+
+impl Body<'_> {
+    fn close_to(&mut self, depth: usize) {
+        while self.open.len() > depth {
+            let (_, locals) = self.open.pop().expect("open plate");
+            self.renderer.locals.truncate(locals);
+            self.out.push_str("}\n");
+        }
+    }
+
+    fn leaf(&mut self, leaf: &Leaf) {
+        let shared = self
+            .open
+            .iter()
+            .zip(&leaf.frames)
+            .take_while(|((open, _), frame)| open == *frame)
+            .count();
+        self.close_to(shared);
+        for frame in &leaf.frames[shared..] {
+            let Plate { var, dim } = &frame.plate;
+            let _ = writeln!(self.out, "plate {var} in {dim} {{");
+            self.open.push((frame.clone(), self.renderer.locals.len()));
+        }
+        for expr in leaf.exprs() {
+            self.bind_locals(expr);
+        }
+        let r = &self.renderer;
+        let line = match &leaf.kind {
+            LeafKind::Bind { name, value } => format!("{name} = {}", r.value(value)),
+            LeafKind::Latent {
+                target,
+                support,
+                density,
+                ..
+            } => format!(
+                "{}{} ~ {}",
+                r.index(target),
+                annotation(r, support, density.family, &target.ty),
+                density_text(r, density)
+            ),
+            LeafKind::Observe {
+                value,
+                category,
+                density,
+            } => {
+                let value = if category.is_some() {
+                    r.index(value)
+                } else {
+                    r.value(value)
+                };
+                format!("observe {value} ~ {}", density_text(r, density))
+            }
+            LeafKind::Potential(value) => {
+                let mut scope = BTreeSet::new();
+                collect_names(value, &mut scope);
+                let scope: Vec<&str> = scope.into_iter().collect();
+                format!("potential({}) += {}", scope.join(", "), r.value(value))
+            }
+        };
+        self.out.push_str(&line);
+        self.out.push('\n');
+    }
+
+    fn bind_locals(&mut self, expr: &Expr) {
+        match &expr.node {
+            Node::Local { name, def } => {
+                let bound = |l: &BoundLocal| l.name == *name && l.def == **def;
+                if self.renderer.locals.iter().any(bound) {
+                    return;
+                }
+                self.bind_locals(def);
+                let printed = std::iter::once(name.clone())
+                    .chain(
+                        (0..=self.renderer.locals.len() + self.reserved.len())
+                            .map(|n| format!("{name}_{}", n + 2)),
+                    )
+                    .find(|c| {
+                        !self.reserved.contains(c.as_str())
+                            && self.renderer.locals.iter().all(|l| l.printed != *c)
+                    })
+                    .expect("more candidates than names in scope");
+                let text = self.renderer.value(def);
+                let _ = writeln!(self.out, "{printed} = {text}");
+                self.renderer.locals.push(BoundLocal {
+                    name: name.clone(),
+                    def: (**def).clone(),
+                    printed,
+                });
+            }
+            Node::Index { base, subs } => {
+                self.bind_locals(base);
+                subs.iter()
+                    .flatten()
+                    .for_each(|s| self.bind_index_locals(s));
+            }
+            _ => expr.for_children(&mut |child| self.bind_locals(child)),
+        }
+    }
+
+    /// Indices print their definition, so a local index needs no binding.
+    fn bind_index_locals(&mut self, idx: &Expr) {
+        match &idx.node {
+            Node::Local { def, .. } => self.bind_index_locals(def),
+            _ => self.bind_locals(idx),
+        }
     }
 }
 
-fn format_float_literal(val: f64, raw: &str) -> String {
-    if val.is_finite() && (val - val.trunc()).abs() <= f64::EPSILON && val.abs() < 1e15 {
-        #[allow(clippy::cast_possible_truncation)]
-        let int_val = val as i64;
-        int_val.to_string()
+fn annotation(r: &Renderer<'_>, support: &Support, family: DistFamily, event: &Ty) -> String {
+    let dims = event.dims();
+    let base = match support {
+        Support::Simplex(d) => return format!(": simplex[{d}]"),
+        Support::Ordered(d) => return format!(": ordered[{d}]"),
+        Support::CholeskyCorr(d) => return format!(": chol_corr[{d}]"),
+        Support::Real if family.event_rank() == 0 => return String::new(),
+        Support::Real => "real".to_owned(),
+        Support::Positive => "positive".to_owned(),
+        Support::Unit => "unit".to_owned(),
+        Support::Lower(lo) => format!("lower({})", r.value(lo)),
+        Support::Upper(hi) => format!("upper({})", r.value(hi)),
+        Support::Interval(lo, hi) => format!("interval({}, {})", r.value(lo), r.value(hi)),
+    };
+    if dims.is_empty() {
+        format!(": {base}")
     } else {
-        raw.to_owned()
+        format!(": {base}[{}]", dims.join(", "))
     }
 }
 
-fn choose_plate_var(dim: &str) -> String {
-    match dim {
-        "School" | "Group" => "g".into(),
-        "T" | "Time" => "t".into(),
-        _ => "i".into(),
+fn density_text(r: &Renderer<'_>, density: &Density) -> String {
+    let bounds = |lo: &Option<Expr>, hi: &Option<Expr>| {
+        let text = |b: &Option<Expr>| b.as_ref().map_or_else(|| "_".to_owned(), |e| r.value(e));
+        format!("{}, {}", text(lo), text(hi))
+    };
+    let call = format!("{}({})", density.family.as_str(), r.list(&density.args));
+    match &density.modifier {
+        Modifier::None => call,
+        Modifier::Weight(w) => format!("{call} | weight({})", r.value(w)),
+        Modifier::Trunc(lo, hi) => format!("{call} | trunc({})", bounds(lo, hi)),
+        Modifier::Cens(lo, hi) => format!("{call} | cens({})", bounds(lo, hi)),
     }
 }
 
-fn strip_lpdf_suffix(name: &str) -> Option<(&str, bool)> {
-    if let Some(stem) = name
-        .strip_suffix("_lpdf")
-        .or_else(|| name.strip_suffix("_lpmf"))
-    {
-        Some((stem, false))
-    } else if let Some(stem) = name
-        .strip_suffix("_lupdf")
-        .or_else(|| name.strip_suffix("_lupmf"))
-    {
-        Some((stem, true))
+fn data_type(decl: &StanDecl, ty: &Ty, index: Option<&Dim>) -> String {
+    let literal = |bound: &Option<StanExpr>| match bound {
+        Some(StanExpr::Num(StanNum::Int(n))) => Some(n.to_string()),
+        Some(StanExpr::Num(StanNum::Float(v))) => Some(format!("{v:?}")),
+        _ => None,
+    };
+    let bounds = &decl.ty.constraint;
+    let (zero, one) = (
+        bounds.lower.as_ref().is_some_and(is_zero),
+        bounds.upper.as_ref().is_some_and(is_one),
+    );
+    let (base, dims) = match (&ty.shape, decl.ty.base) {
+        (Shape::Vector(d), StanBaseType::Simplex) => (format!("simplex[{d}]"), ty.array.clone()),
+        (Shape::Vector(d), StanBaseType::Ordered | StanBaseType::PositiveOrdered) => {
+            (format!("ordered[{d}]"), ty.array.clone())
+        }
+        (Shape::Matrix(d, _), StanBaseType::CholeskyFactorCorr) => {
+            (format!("chol_corr[{d}]"), ty.array.clone())
+        }
+        _ => {
+            let base = match (
+                index,
+                ty.scalar,
+                literal(&bounds.lower),
+                literal(&bounds.upper),
+            ) {
+                (Some(d), ..) => format!("index[{d}]"),
+                (None, Scalar::Int, ..) => "int".to_owned(),
+                _ if zero && bounds.upper.is_none() => "positive".to_owned(),
+                _ if zero && one => "unit".to_owned(),
+                (_, _, Some(lo), Some(hi)) => format!("interval({lo}, {hi})"),
+                (_, _, Some(lo), None) => format!("lower({lo})"),
+                (_, _, None, Some(hi)) => format!("upper({hi})"),
+                _ => "real".to_owned(),
+            };
+            (base, ty.dims())
+        }
+    };
+    if dims.is_empty() {
+        base
     } else {
-        None
+        format!("{base}[{}]", dims.join(", "))
     }
 }
 
-fn expr_is_zero(expr: &StanExpr) -> bool {
+fn plates(frames: &[Frame]) -> Vec<Plate> {
+    frames.iter().map(|f| f.plate.clone()).collect()
+}
+
+fn repeated<'a>(dims: impl Iterator<Item = &'a Dim>) -> Option<&'a Dim> {
+    let mut seen = BTreeSet::new();
+    dims.into_iter().find(|d| !seen.insert(*d))
+}
+
+fn repeated_plate(dim: &Dim) -> Refusal {
+    Refusal::new(
+        format!("two plates over {dim}"),
+        "`.num` cannot nest a dimension in itself; use two size variables, even if they are equal",
+    )
+}
+
+/// `L` when `cov` is `L * L'` for a known Cholesky factor.
+fn cholesky_factor(cov: &Expr) -> Option<Expr> {
+    if let Node::MatMul { lhs, rhs, .. } = &cov.node
+        && let Node::Transpose(inner) = &rhs.node
+        && inner == lhs
+        && lhs.ty.tri == Tri::Cholesky
+    {
+        return Some((**lhs).clone());
+    }
+    None
+}
+
+fn data_name(expr: &Expr) -> Option<&str> {
+    match &expr.node {
+        Node::Var {
+            name,
+            kind: VarKind::Data | VarKind::IntData,
+            ..
+        } => Some(name),
+        Node::Index { base, .. } => data_name(base),
+        _ => None,
+    }
+}
+
+fn check_name(name: &str) -> Result<(), Refusal> {
+    if KEYWORDS.contains(&name) {
+        return refuse(
+            format!("name {name}"),
+            "it is a `.num` keyword; rename the variable",
+        );
+    }
+    Ok(())
+}
+
+// ---- Syntax helpers --------------------------------------------------------
+
+fn is_zero(expr: &StanExpr) -> bool {
     matches!(expr, StanExpr::Num(n) if n.is_zero())
 }
 
-fn expr_is_one(expr: &StanExpr) -> bool {
+fn is_one(expr: &StanExpr) -> bool {
     matches!(expr, StanExpr::Num(n) if n.is_one())
-}
-
-fn base_ident(expr: &StanExpr) -> Option<&str> {
-    match expr {
-        StanExpr::Ident(s) => Some(s.as_str()),
-        StanExpr::Index { base, .. } => base_ident(base),
-        _ => None,
-    }
-}
-
-fn unindexed_rank(expr: &StanExpr, vars: &BTreeMap<String, VarInfo>) -> Option<(usize, bool)> {
-    match expr {
-        StanExpr::Ident(s) => {
-            let v = vars.get(s)?;
-            let mat_or_rv = v.ty.is_matrix() || v.ty.is_row_vector();
-            Some((v.dims.len(), mat_or_rv))
-        }
-        StanExpr::Index { base, indices } => {
-            let (base_rank, mat_or_rv) = unindexed_rank(base, vars)?;
-            let rem = base_rank.saturating_sub(indices.len());
-            Some((rem, mat_or_rv))
-        }
-        _ => None,
-    }
-}
-
-fn stmt_line(stmt: &StanStmt) -> usize {
-    match stmt {
-        StanStmt::Decl(d) => d.line,
-        StanStmt::Assign { line, .. }
-        | StanStmt::Sample { line, .. }
-        | StanStmt::TargetPlusEq { line, .. }
-        | StanStmt::VarPlusEq { line, .. }
-        | StanStmt::For { line, .. } => *line,
-    }
-}
-
-fn collect_referenced_dims(program: &StanProgram) -> BTreeSet<String> {
-    let mut dims = BTreeSet::new();
-    for decl in program.data.iter().chain(&program.parameters) {
-        for d in decl.ty.all_dims() {
-            if let StanExpr::Ident(name) = d {
-                dims.insert(name.clone());
-            }
-        }
-        if let Some(StanExpr::Ident(name)) = &decl.ty.constraint.upper
-            && decl.ty.base == StanBaseType::Int
-            && decl.ty.constraint.lower.as_ref().is_some_and(expr_is_one)
-        {
-            dims.insert(name.clone());
-        }
-    }
-    collect_dims_in_stmts(&program.transformed_data, &mut dims);
-    collect_dims_in_stmts(&program.transformed_parameters, &mut dims);
-    collect_dims_in_stmts(&program.model, &mut dims);
-    collect_dims_in_stmts(&program.generated_quantities, &mut dims);
-    dims
 }
 
 fn strip_parens(mut expr: &StanExpr) -> &StanExpr {
     while let StanExpr::Paren(inner) = expr {
-        expr = inner.as_ref();
+        expr = inner;
     }
     expr
 }
 
-fn extract_weighted_dist_call(
-    expr: &StanExpr,
-) -> Option<(&StanExpr, &str, &StanExpr, &[StanExpr])> {
-    let StanExpr::Binary {
-        op: StanBinOp::Mul | StanBinOp::ElMul,
-        lhs,
-        rhs,
-    } = strip_parens(expr)
-    else {
-        return None;
+/// Splits `a + b - c` into signed terms.
+fn split_sum<'a>(expr: &'a StanExpr, negative: bool, out: &mut Vec<(bool, &'a StanExpr)>) {
+    match strip_parens(expr) {
+        StanExpr::Binary {
+            op: op @ (StanBinOp::Add | StanBinOp::Sub),
+            lhs,
+            rhs,
+        } => {
+            split_sum(lhs, negative, out);
+            split_sum(rhs, negative ^ (*op == StanBinOp::Sub), out);
+        }
+        StanExpr::Unary {
+            op: StanUnOp::Neg,
+            expr,
+        } => split_sum(expr, !negative, out),
+        term => out.push((negative, term)),
+    }
+}
+
+/// Splits `normal_lpdf` into `normal` and `lpdf`.
+fn density_name(name: &str) -> Option<(&str, &str)> {
+    name.rsplit_once('_').filter(|(_, suffix)| {
+        matches!(
+            *suffix,
+            "lpdf" | "lpmf" | "lupdf" | "lupmf" | "lcdf" | "lccdf"
+        )
+    })
+}
+
+fn check_counted(name: &str, accumulator: &Accumulator) -> Res<()> {
+    if accumulator.counted == accumulator.terms.len() {
+        return Ok(());
+    }
+    refuse(
+        format!("accumulator {name} that never reaches target"),
+        "Stan ignores its terms; remove them, or add `target += ...` after the last one",
+    )
+    .map_err(|r| r.at(accumulator.line))
+}
+
+/// Whether every element is a `softmax`, which is always a simplex.
+fn is_softmax(value: &Expr) -> bool {
+    match &value.node {
+        Node::Whole("softmax", _) => true,
+        Node::Local { def: inner, .. } | Node::Comp { body: inner, .. } => is_softmax(inner),
+        _ => false,
+    }
+}
+
+type WeightedDensity<'a> = (Vec<&'a StanExpr>, &'a str, &'a StanExpr, &'a [StanExpr]);
+
+/// Reads `w₁ * w₂ * d_lpdf(y | ...)` as weights and one density call.
+fn split_weight(expr: &StanExpr) -> Option<WeightedDensity<'_>> {
+    match strip_parens(expr) {
+        StanExpr::DistCall { name, value, args } if density_name(name).is_some() => {
+            Some((Vec::new(), name, value, args))
+        }
+        StanExpr::Binary {
+            op: StanBinOp::Mul | StanBinOp::ElMul,
+            lhs,
+            rhs,
+        } => {
+            let (mut found, weight) = match (split_weight(lhs), split_weight(rhs)) {
+                (Some(found), None) => (found, rhs),
+                (None, Some(found)) => (found, lhs),
+                _ => return None,
+            };
+            found.0.push(weight);
+            Some(found)
+        }
+        _ => None,
+    }
+}
+
+/// How often later statements write a variable.
+#[derive(Default)]
+struct Writes {
+    assigned: usize,
+    accumulated: usize,
+}
+
+impl Writes {
+    fn of(name: &str, stmts: &[StanStmt]) -> Self {
+        let mut writes = Self::default();
+        writes.count(name, stmts);
+        writes
+    }
+
+    const fn total(&self) -> usize {
+        self.assigned + self.accumulated
+    }
+
+    fn count(&mut self, name: &str, stmts: &[StanStmt]) {
+        for stmt in stmts {
+            match stmt {
+                StanStmt::Assign { target, .. } if target == name => self.assigned += 1,
+                StanStmt::VarPlusEq { name: target, .. } if target == name => {
+                    self.accumulated += 1;
+                }
+                StanStmt::For { body, .. } | StanStmt::Unsupported { body, .. } => {
+                    self.count(name, body);
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn for_each_decl<'a>(stmts: &'a [StanStmt], f: &mut dyn FnMut(&'a StanDecl)) {
+    for stmt in stmts {
+        match stmt {
+            StanStmt::Decl(decl) => f(decl),
+            StanStmt::For { body, .. } | StanStmt::Unsupported { body, .. } => {
+                for_each_decl(body, f);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn statement_blocks(program: &StanProgram) -> [&[StanStmt]; 4] {
+    [
+        &program.transformed_data,
+        &program.transformed_parameters,
+        &program.model,
+        &program.generated_quantities,
+    ]
+}
+
+/// Data and parameter names, and all declared names.
+fn declared_names(program: &StanProgram) -> Res<(BTreeSet<String>, BTreeSet<String>)> {
+    let mut globals = BTreeSet::new();
+    for decl in program.data.iter().chain(&program.parameters) {
+        if !globals.insert(decl.name.clone()) {
+            return Err(redeclared(&decl.name, decl.line));
+        }
+    }
+    let mut names = globals.clone();
+    let mut clash = None;
+    for block in statement_blocks(program) {
+        for_each_decl(block, &mut |d| {
+            if globals.contains(&d.name) {
+                clash.get_or_insert(d);
+            }
+            names.insert(d.name.clone());
+        });
+    }
+    match clash {
+        Some(decl) => Err(redeclared(&decl.name, decl.line)),
+        None => Ok((globals, names)),
+    }
+}
+
+fn redeclared(name: &str, line: usize) -> StanImportError {
+    StanImportError::Parse {
+        line,
+        message: format!("`{name}` is already declared"),
+    }
+}
+
+/// Names used directly as a size, a loop bound, or an index upper bound.
+fn referenced_dims(program: &StanProgram) -> BTreeSet<String> {
+    let mut dims = BTreeSet::new();
+    let mut decl = |d: &StanDecl| {
+        let index_bound = (d.ty.base == StanBaseType::Int
+            && d.ty.constraint.lower.as_ref().is_some_and(is_one))
+        .then_some(d.ty.constraint.upper.as_ref())
+        .flatten();
+        for size in d.ty.all_dims().into_iter().chain(index_bound) {
+            if let StanExpr::Ident(name) = size {
+                dims.insert(name.clone());
+            }
+        }
     };
-    if let StanExpr::DistCall { name, value, args } = strip_parens(rhs.as_ref()) {
-        Some((lhs.as_ref(), name.as_str(), value.as_ref(), args.as_slice()))
-    } else if let StanExpr::DistCall { name, value, args } = strip_parens(lhs.as_ref()) {
-        Some((rhs.as_ref(), name.as_str(), value.as_ref(), args.as_slice()))
-    } else {
-        None
+    program
+        .data
+        .iter()
+        .chain(&program.parameters)
+        .for_each(&mut decl);
+    for block in statement_blocks(program) {
+        for_each_decl(block, &mut decl);
     }
+    for block in statement_blocks(program) {
+        loop_bounds(block, &mut dims);
+    }
+    dims
 }
 
-fn collect_expr_idents(expr: &StanExpr, idents: &mut BTreeSet<String>) {
-    match expr {
-        StanExpr::Num(_) => {}
-        StanExpr::Ident(name) => {
-            idents.insert(name.clone());
-        }
-        StanExpr::Unary { expr: inner, .. } | StanExpr::Paren(inner) => {
-            collect_expr_idents(inner, idents);
-        }
-        StanExpr::Binary { lhs, rhs, .. } => {
-            collect_expr_idents(lhs, idents);
-            collect_expr_idents(rhs, idents);
-        }
-        StanExpr::Call { args, .. } => {
-            for arg in args {
-                collect_expr_idents(arg, idents);
-            }
-        }
-        StanExpr::DistCall { value, args, .. } => {
-            collect_expr_idents(value, idents);
-            for arg in args {
-                collect_expr_idents(arg, idents);
-            }
-        }
-        StanExpr::Index { base, indices } => {
-            collect_expr_idents(base, idents);
-            for idx in indices {
-                collect_expr_idents(idx, idents);
-            }
-        }
-    }
-}
-
-fn collect_stmt_idents(stmts: &[StanStmt], idents: &mut BTreeSet<String>) {
+fn loop_bounds(stmts: &[StanStmt], dims: &mut BTreeSet<String>) {
     for stmt in stmts {
         match stmt {
-            StanStmt::Decl(decl) => {
-                if let Some(init) = &decl.init {
-                    collect_expr_idents(init, idents);
-                }
-            }
-            StanStmt::Assign { value, .. }
-            | StanStmt::TargetPlusEq { expr: value, .. }
-            | StanStmt::VarPlusEq { expr: value, .. } => {
-                collect_expr_idents(value, idents);
-            }
-            StanStmt::Sample {
-                target,
-                args,
-                trunc,
-                ..
-            } => {
-                collect_expr_idents(target, idents);
-                for arg in args {
-                    collect_expr_idents(arg, idents);
-                }
-                if let Some(t) = trunc {
-                    if let Some(lo) = &t.lower {
-                        collect_expr_idents(lo, idents);
-                    }
-                    if let Some(hi) = &t.upper {
-                        collect_expr_idents(hi, idents);
-                    }
-                }
-            }
-            StanStmt::For { body, .. } => {
-                collect_stmt_idents(body, idents);
-            }
-        }
-    }
-}
-
-fn collect_dims_in_stmts(stmts: &[StanStmt], dims: &mut BTreeSet<String>) {
-    for stmt in stmts {
-        match stmt {
-            StanStmt::Decl(decl) => {
-                for d in decl.ty.all_dims() {
-                    if let StanExpr::Ident(name) = d {
-                        dims.insert(name.clone());
-                    }
-                }
-            }
             StanStmt::For { end, body, .. } => {
                 if let StanExpr::Ident(name) = end {
                     dims.insert(name.clone());
                 }
-                collect_dims_in_stmts(body, dims);
+                loop_bounds(body, dims);
             }
+            StanStmt::Unsupported { body, .. } => loop_bounds(body, dims),
             _ => {}
         }
     }

@@ -405,7 +405,7 @@ model {
 const WEIGHTED_REG_NUM: &str = r"
 module demo.weighted
 
-model weighted_reg[Obs](w: real[Obs], x: real[Obs], y: real[Obs]) {
+model weighted_reg[Obs](w: positive[Obs], x: real[Obs], y: real[Obs]) {
     alpha ~ normal(0, 5)
     beta ~ normal(0, 2)
     sigma: positive ~ half_normal(2)
@@ -418,7 +418,7 @@ model weighted_reg[Obs](w: real[Obs], x: real[Obs], y: real[Obs]) {
 const WEIGHTED_REG_STAN: &str = r"
 data {
   int<lower=1> Obs;
-  vector[Obs] w;
+  vector<lower=0>[Obs] w;
   vector[Obs] x;
   vector[Obs] y;
 }
@@ -440,7 +440,7 @@ model {
 const WEIGHTED_NB_NUM: &str = r"
 module demo.weighted_nb
 
-model weighted_nb[Obs](w: real[Obs], x: real[Obs], y: int[Obs]) {
+model weighted_nb[Obs](w: positive[Obs], x: real[Obs], y: int[Obs]) {
     alpha ~ normal(0, 5)
     beta ~ normal(0, 2)
     phi: positive ~ exponential(1)
@@ -453,7 +453,7 @@ model weighted_nb[Obs](w: real[Obs], x: real[Obs], y: int[Obs]) {
 const WEIGHTED_NB_STAN: &str = r"
 data {
   int<lower=1> Obs;
-  vector[Obs] w;
+  vector<lower=0>[Obs] w;
   vector[Obs] x;
   array[Obs] int<lower=0> y;
 }
