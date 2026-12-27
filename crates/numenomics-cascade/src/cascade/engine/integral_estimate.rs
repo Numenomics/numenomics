@@ -57,9 +57,14 @@ pub struct IntegralEstimateSummary {
     pub is_absolute_evidence: bool,
     /// Absolute log-evidence estimate (`Some(log_z_hat)` iff `is_absolute_evidence == true`).
     pub absolute_log_z_hat: Option<f64>,
-    /// Unbiased-in-`Z` log-integral estimate `ln(mean_r Z_r)` of the raw target density.
+    /// Log-integral estimate of the raw target density (`ln(mean_r Z_r)` unbiased in `Z` for
+    /// standalone RQMC importance sampling, or cross-fitted log-scale Meng–Wong bridge estimate
+    /// `0.5 * (c_0 + c_1)` — geometric mean in `Z`, not finite-sample unbiased in `Z` — when
+    /// MCMC chains are supplied).
     pub log_z_hat: f64,
-    /// Delta-method Monte Carlo standard error of `log_z_hat` across replicates.
+    /// Monte Carlo standard error of `log_z_hat` (replicate delta-method SE for standalone RQMC
+    /// importance sampling, or autocorrelation-aware, correlation-safe cross-fit bridge SE when
+    /// MCMC chains are supplied).
     pub log_z_mcse: f64,
     /// Grand mean estimate across independent replicates (in original coordinates when mapped).
     pub mean_estimate: Vec<f64>,
@@ -1372,9 +1377,38 @@ fn fit_bridge_proposal_from_slices(
     Ok(best)
 }
 
+/// Validate a `(log p*(x), log q(x))` pair for bridge sampling.
+///
+/// Only genuine `lp == -inf` with finite `lq` represents zero target mass (`-inf` log-ratio).
+/// `NaN`, `+inf` target log-density, any non-finite proposal log-density, or overflowing
+/// `lp - lq` fails cleanly rather than silently biasing the integral estimate.
+#[inline]
+fn checked_bridge_log_ratio(lp: f64, lq: f64) -> Result<f64, VNextError> {
+    if !lq.is_finite() {
+        return Err(VNextError::Numerical(format!(
+            "non-finite bridge proposal log-density (lq={lq})"
+        )));
+    }
+    if lp == f64::NEG_INFINITY {
+        return Ok(f64::NEG_INFINITY);
+    }
+    if !lp.is_finite() {
+        return Err(VNextError::Numerical(format!(
+            "invalid non-finite target log-density in bridge sampling (lp={lp})"
+        )));
+    }
+    let lw = lp - lq;
+    if lw.is_nan() || lw == f64::INFINITY {
+        return Err(VNextError::Numerical(format!(
+            "overflowing bridge log-ratio (lp={lp}, lq={lq})"
+        )));
+    }
+    Ok(lw)
+}
+
 /// Evaluate one independent digital-shift RQMC + antithetic replicate from a [`BridgeProposal`],
 /// returning `(rep_lw, flat_rep_xs)` where `rep_lw[i] = log p*(y_i) - log q(y_i)` (or `-inf`
-/// outside target support).
+/// strictly for genuine `lp == -inf` outside target support).
 fn eval_bridge_rqmc_replicate<T: Target + Sync>(
     target: &T,
     proposal: &BridgeProposal,
@@ -1383,7 +1417,7 @@ fn eval_bridge_rqmc_replicate<T: Target + Sync>(
     fold: usize,
     r: usize,
     pairs_per_rep: usize,
-) -> (Vec<f64>, Vec<f64>) {
+) -> Result<(Vec<f64>, Vec<f64>), VNextError> {
     let dim = proposal.dim();
     let sobol_dims = dim + 2;
     let points_per_rep = 2 * pairs_per_rep;
@@ -1462,23 +1496,15 @@ fn eval_bridge_rqmc_replicate<T: Target + Sync>(
 
         let lp_p = target.log_density(&theta_p);
         let lp_m = target.log_density(&theta_m);
-        let lw_p = if lp_p.is_finite() && log_q_p.is_finite() {
-            lp_p - log_q_p
-        } else {
-            f64::NEG_INFINITY
-        };
-        let lw_m = if lp_m.is_finite() && log_q_m.is_finite() {
-            lp_m - log_q_m
-        } else {
-            f64::NEG_INFINITY
-        };
+        let lw_p = checked_bridge_log_ratio(lp_p, log_q_p)?;
+        let lw_m = checked_bridge_log_ratio(lp_m, log_q_m)?;
         rep_lw.push(lw_p);
         rep_lw.push(lw_m);
         rep_xs.extend_from_slice(&theta_p);
         rep_xs.extend_from_slice(&theta_m);
     }
 
-    (rep_lw, rep_xs)
+    Ok((rep_lw, rep_xs))
 }
 
 /// Solve the unique strictly-decreasing Meng–Wong optimal bridge estimating equation
@@ -1600,6 +1626,10 @@ struct FoldBridgeStats {
 }
 
 /// Compute exact first-order Frühwirth-Schnatter (2004) / RQMC bridge variance at root `c_f`.
+///
+/// Computes `log_mu` in log space and normalizes observables relative to `mu` BEFORE squaring
+/// (`rel_f = exp(log_f - log_mu) - 1`), preventing denominator underflow (`mu * mu -> 0.0`)
+/// even under extreme overlap (`mu = 1e-200` or smaller).
 fn fold_bridge_stats(
     chain_l1: &[Vec<f64>],
     rep_l2: &[Vec<f64>],
@@ -1617,50 +1647,93 @@ fn fold_bridge_stats(
     let log_s1 = s1.ln();
     let log_s2 = s2.ln();
 
-    // `a_i = 1 / (s_1 * exp(l_i - c_f) + s_2) in (0, 1/s_2]` (bounded by `bridgeF1_bounds`).
-    let mut a_by_chain: Vec<Vec<f64>> = Vec::with_capacity(chain_l1.len());
-    let mut all_a = Vec::with_capacity(n1);
+    // `log a_i = -log_add_exp(log_s1 + (l_i - c_f), log_s2)` (always finite, `a_i in (0, 1/s_2]`).
+    let mut log_a_by_chain: Vec<Vec<f64>> = Vec::with_capacity(chain_l1.len());
+    let mut all_log_a = Vec::with_capacity(n1);
     for ch in chain_l1 {
-        let mut a_ch = Vec::with_capacity(ch.len());
+        let mut log_a_ch = Vec::with_capacity(ch.len());
         for &l in ch {
-            let a = if l.is_finite() {
-                (-log_add_exp(log_s1 + (l - c_f), log_s2)).exp()
+            let log_a = if l.is_finite() {
+                -log_add_exp(log_s1 + (l - c_f), log_s2)
+            } else if l == f64::NEG_INFINITY {
+                -log_s2
             } else {
-                1.0 / s2
+                return Err(VNextError::Numerical(
+                    "invalid non-finite posterior log-ratio in bridge variance".into(),
+                ));
             };
-            a_ch.push(a);
-            all_a.push(a);
+            log_a_ch.push(log_a);
+            all_log_a.push(log_a);
         }
-        a_by_chain.push(a_ch);
+        log_a_by_chain.push(log_a_ch);
     }
 
-    // `b_j = exp(l_j - c_f) / (s_1 * exp(l_j - c_f) + s_2) in [0, 1/s_1)` (`bridgeF2_bounds`).
-    let mut b_rep_means = Vec::with_capacity(rep_l2.len());
+    // `log b_j = (l_j - c_f) - log_add_exp(log_s1 + (l_j - c_f), log_s2)` (`b_j in [0, 1/s_1)`).
+    let mut log_b_rep_means = Vec::with_capacity(rep_l2.len());
     for rep in rep_l2 {
-        let mut sum_b = 0.0_f64;
+        let mut rep_log_b = Vec::with_capacity(rep.len());
         for &l in rep {
             if l.is_finite() {
                 let d = l - c_f;
-                let b = (d - log_add_exp(log_s1 + d, log_s2)).exp();
-                sum_b += b;
+                rep_log_b.push(d - log_add_exp(log_s1 + d, log_s2));
+            } else if l == f64::NEG_INFINITY {
+                rep_log_b.push(f64::NEG_INFINITY);
+            } else {
+                return Err(VNextError::Numerical(
+                    "invalid non-finite proposal log-ratio in bridge variance".into(),
+                ));
             }
         }
-        b_rep_means.push(sum_b / (rep.len() as f64));
+        let log_rep_mean = log_sum_exp(&rep_log_b) - (rep.len() as f64).ln();
+        log_b_rep_means.push(log_rep_mean);
     }
 
-    let mu1 = all_a.iter().sum::<f64>() / (n1 as f64);
-    let mu2 = b_rep_means.iter().sum::<f64>() / (b_rep_means.len() as f64);
-    let mu = 0.5 * (mu1 + mu2);
-    if !mu.is_finite() || mu <= 1e-300 {
+    let log_mu1 = log_sum_exp(&all_log_a) - (n1 as f64).ln();
+    let log_mu2 = log_sum_exp(&log_b_rep_means) - (log_b_rep_means.len() as f64).ln();
+    let log_mu = log_add_exp(log_mu1, log_mu2) - core::f64::consts::LN_2;
+    if !log_mu.is_finite() {
         return Err(VNextError::Numerical(
-            "degenerate bridge overlap (mu <= 0)".into(),
+            "degenerate bridge overlap (non-finite log_mu)".into(),
         ));
     }
-    let mu_sq = mu * mu;
 
-    // 1. Autocorrelation-adjusted posterior variance via split bulk ESS.
-    let var_a = variance(&all_a);
-    let non_empty_chains: Vec<&[f64]> = a_by_chain
+    // Normalize observables relative to `mu` in log space BEFORE squaring so `mu * mu` never
+    // underflows (`rel_a_i = a_i / mu - 1`, `rel_b_r = b_bar_r / mu - 1`).
+    let mut rel_a_by_chain: Vec<Vec<f64>> = Vec::with_capacity(log_a_by_chain.len());
+    let mut all_rel_a = Vec::with_capacity(n1);
+    for log_a_ch in &log_a_by_chain {
+        let mut rel_ch = Vec::with_capacity(log_a_ch.len());
+        for &log_a in log_a_ch {
+            let r = (log_a - log_mu).exp_m1();
+            if !r.is_finite() {
+                return Err(VNextError::Numerical(
+                    "overflowing normalized posterior bridge observable".into(),
+                ));
+            }
+            rel_ch.push(r);
+            all_rel_a.push(r);
+        }
+        rel_a_by_chain.push(rel_ch);
+    }
+
+    let mut rel_b_rep_means = Vec::with_capacity(log_b_rep_means.len());
+    for &log_b_mean in &log_b_rep_means {
+        let r = if log_b_mean == f64::NEG_INFINITY {
+            -1.0
+        } else {
+            (log_b_mean - log_mu).exp_m1()
+        };
+        if !r.is_finite() {
+            return Err(VNextError::Numerical(
+                "overflowing normalized proposal bridge observable".into(),
+            ));
+        }
+        rel_b_rep_means.push(r);
+    }
+
+    // 1. Autocorrelation-adjusted posterior relative variance via split bulk ESS.
+    let var_rel_a = variance(&all_rel_a);
+    let non_empty_chains: Vec<&[f64]> = rel_a_by_chain
         .iter()
         .filter(|c| c.len() >= 4)
         .map(Vec::as_slice)
@@ -1673,22 +1746,27 @@ fn fold_bridge_stats(
             (non_empty_chains.len() as f64).max(1.0)
         }
     } else {
-        (a_by_chain.len() as f64).max(1.0)
+        (rel_a_by_chain.len() as f64).max(1.0)
     };
-    let v1_ess = var_a / (ess_1 * mu_sq);
+    let v1_ess = var_rel_a / ess_1;
 
-    // 2. Independent digital-shift RQMC replicate variance for proposal draws.
-    let r_f = b_rep_means.len() as f64;
-    let v2_rqmc = variance(&b_rep_means) / (r_f * mu_sq);
+    // 2. Independent digital-shift RQMC replicate relative variance for proposal draws.
+    let r_f = rel_b_rep_means.len() as f64;
+    let v2_rqmc = variance(&rel_b_rep_means) / r_f;
+    if !v1_ess.is_finite() || v1_ess < 0.0 || !v2_rqmc.is_finite() || v2_rqmc < 0.0 {
+        return Err(VNextError::Numerical(
+            "non-finite or negative bridge variance component".into(),
+        ));
+    }
 
     // 3. Per-chain relative means for cross-fold between-chain variance.
-    let chain_rel_scores: Vec<f64> = a_by_chain
+    let chain_rel_scores: Vec<f64> = rel_a_by_chain
         .iter()
-        .map(|a_ch| {
-            if a_ch.is_empty() {
+        .map(|rel_ch| {
+            if rel_ch.is_empty() {
                 0.0
             } else {
-                (a_ch.iter().sum::<f64>() / (a_ch.len() as f64)) / mu - 1.0
+                rel_ch.iter().sum::<f64>() / (rel_ch.len() as f64)
             }
         })
         .collect();
@@ -1830,33 +1908,43 @@ where
         }
 
         // 1. Evaluate held-out posterior draws `P_f = H_{1-f}` against frozen `q_f`.
-        let chain_l1: Vec<Vec<f64>> = par::par_map(eval_chains.len(), |c_idx| {
-            let ch = eval_chains[c_idx];
-            let mut lws = Vec::with_capacity(ch.len().div_ceil(p_stride));
-            for x in ch.iter().step_by(p_stride) {
-                let lp = target.log_density(x);
-                let lq = proposal.log_density(x);
-                if lp.is_finite() && lq.is_finite() {
-                    lws.push(lp - lq);
-                } else {
-                    lws.push(f64::NEG_INFINITY);
+        let chain_l1_res: Vec<Result<Vec<f64>, VNextError>> =
+            par::par_map(eval_chains.len(), |c_idx| {
+                let ch = eval_chains[c_idx];
+                let mut lws = Vec::with_capacity(ch.len().div_ceil(p_stride));
+                for x in ch.iter().step_by(p_stride) {
+                    let lp = target.log_density(x);
+                    let lq = proposal.log_density(x);
+                    lws.push(checked_bridge_log_ratio(lp, lq)?);
                 }
-            }
-            lws
-        });
-        for ch_lw in &chain_l1 {
+                Ok(lws)
+            });
+        let mut chain_l1 = Vec::with_capacity(chain_l1_res.len());
+        for ch_res in chain_l1_res {
+            let ch_lw = ch_res?;
             total_evals += ch_lw.len() as u64;
+            chain_l1.push(ch_lw);
         }
         let l1_flat: Vec<f64> = chain_l1.iter().flatten().copied().collect();
 
         // 2. Evaluate `n_reps_per_fold` independent digital-shift RQMC replicates from `q_f`.
-        let rep_evals: Vec<(Vec<f64>, Vec<f64>)> = par::par_map(n_reps_per_fold, |r| {
-            eval_bridge_rqmc_replicate(target, &proposal, sobol_dirs, seed, fold, r, pairs_per_rep)
-        });
+        let rep_evals_res: Vec<Result<(Vec<f64>, Vec<f64>), VNextError>> =
+            par::par_map(n_reps_per_fold, |r| {
+                eval_bridge_rqmc_replicate(
+                    target,
+                    &proposal,
+                    sobol_dirs,
+                    seed,
+                    fold,
+                    r,
+                    pairs_per_rep,
+                )
+            });
         total_evals += (n_reps_per_fold * points_per_rep) as u64;
 
         let mut rep_l2 = Vec::with_capacity(n_reps_per_fold);
-        for (rep_lw, rep_xs) in rep_evals {
+        for rep_res in rep_evals_res {
+            let (rep_lw, rep_xs) = rep_res?;
             all_lw.extend_from_slice(&rep_lw);
             // Accumulate RQMC importance-weighted moments when the replicate hits finite mass.
             let lz_r = log_sum_exp(&rep_lw) - (points_per_rep as f64).ln();
@@ -1908,6 +1996,7 @@ where
 
     let s0 = &fold_stats[0];
     let s1 = &fold_stats[1];
+    // Cross-fitted log-scale bridge estimate (geometric mean of fold Z estimates).
     let log_z_hat = 0.5 * (s0.log_z + s1.log_z);
 
     // Cross-fit variance combining:
@@ -1929,9 +2018,28 @@ where
     } else {
         0.0
     };
-    let v1_pooled = v1_ess_pooled.max(v1_chains_full);
     let v_fold_disc = 0.25 * (s0.log_z - s1.log_z).powi(2);
+    if !log_z_hat.is_finite()
+        || !v1_ess_pooled.is_finite()
+        || v1_ess_pooled < 0.0
+        || !v1_chains_full.is_finite()
+        || v1_chains_full < 0.0
+        || !v2_pooled.is_finite()
+        || v2_pooled < 0.0
+        || !v_fold_disc.is_finite()
+        || v_fold_disc < 0.0
+    {
+        return Err(VNextError::Numerical(
+            "non-finite cross-fit bridge evidence or variance component".into(),
+        ));
+    }
+    let v1_pooled = v1_ess_pooled.max(v1_chains_full);
     let log_z_mcse = (v1_pooled + v2_pooled).max(v_fold_disc).sqrt();
+    if !log_z_mcse.is_finite() || log_z_mcse < 0.0 {
+        return Err(VNextError::Numerical(
+            "non-finite cross-fit bridge MCSE".into(),
+        ));
+    }
 
     let n_valid_moment_reps = rep_means.first().map_or(0, Vec::len);
     let (mean_estimate, mean_mcse, second_moment_estimate) = if n_valid_moment_reps >= 2 {
@@ -2546,5 +2654,137 @@ mod tests {
         let mean_lz = lzs.iter().sum::<f64>() / (lzs.len() as f64);
         assert!(mean_lz.abs() < 0.01, "mean_lz={mean_lz:.5}");
         assert!(covered >= 10, "4D Gaussian 95% CI coverage={covered}/12");
+    }
+
+    #[test]
+    fn cross_fit_bridge_rejects_nan_and_pos_inf_target_and_proposal_densities() {
+        // Direct log-ratio validation: genuine `-inf` target is accepted, while `NaN`, `+inf`,
+        // and any non-finite proposal log-density are explicitly rejected.
+        assert_eq!(
+            checked_bridge_log_ratio(f64::NEG_INFINITY, -1.5).unwrap(),
+            f64::NEG_INFINITY
+        );
+        assert!(checked_bridge_log_ratio(f64::NAN, -1.5).is_err());
+        assert!(checked_bridge_log_ratio(f64::INFINITY, -1.5).is_err());
+        assert!(checked_bridge_log_ratio(-1.0, f64::NAN).is_err());
+        assert!(checked_bridge_log_ratio(-1.0, f64::NEG_INFINITY).is_err());
+        assert!(checked_bridge_log_ratio(-1.0, f64::INFINITY).is_err());
+
+        // End-to-end target returning NaN or +inf outside a box MUST return Err (never silently
+        // bias `log_z_hat` downward by treating NaN/+inf as zero mass).
+        struct FaultyTarget {
+            bad_val: f64,
+        }
+        impl Target for FaultyTarget {
+            fn dim(&self) -> usize {
+                1
+            }
+            fn log_density(&self, x: &[f64]) -> f64 {
+                if x[0].abs() <= 1.2 {
+                    -HALF_LN_2PI - 0.5 * x[0] * x[0]
+                } else {
+                    self.bad_val
+                }
+            }
+            fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
+                grad[0] = -x[0];
+                self.log_density(x)
+            }
+        }
+
+        let mut chains = Vec::new();
+        for c in 0..4_u32 {
+            let mut rng = Substream::new(71, PhaseDomain::Pilot, c, 0);
+            let mut ch = Vec::new();
+            for _ in 0..64 {
+                ch.push(vec![(0.4 * rng.normal_f64()).clamp(-1.0, 1.0)]);
+            }
+            chains.push(ch);
+        }
+
+        for bad_val in [f64::NAN, f64::INFINITY] {
+            let target = FaultyTarget { bad_val };
+            let res = run_cross_fit_bridge_integral_estimate(
+                &target,
+                &chains,
+                OutputContract::IntegralEstimate,
+                7,
+                2_048,
+            );
+            assert!(
+                res.is_err(),
+                "bridge must reject bad target value {bad_val}, got {res:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn fold_bridge_stats_survives_extreme_small_overlap_mu_1e_200() {
+        // Construct posterior and proposal log-ratios where `mu ~ 1e-200` (so `mu * mu`
+        // underflows to `0.0` in IEEE-754 f64!), verifying log-space relative normalization
+        // produces exact finite variances without `0/0` NaN.
+        // At `c_f = 0`, `l1_i ~ +460.5` gives `a_i ~ (1 / s1) * exp(-460.5) ~ 1e-200`,
+        // and `l2_j ~ -460.5` gives `b_j ~ (1 / s2) * exp(-460.5) ~ 1e-200`.
+        let shift = 460.5_f64;
+        let chain_l1: Vec<Vec<f64>> = (0..4)
+            .map(|c| {
+                (0..32)
+                    .map(|i| shift + 0.1 * ((i as f64) - 16.0) + 0.05 * (c as f64))
+                    .collect()
+            })
+            .collect();
+        let rep_l2: Vec<Vec<f64>> = (0..16)
+            .map(|r| {
+                (0..16)
+                    .map(|i| -shift + 0.1 * ((i as f64) - 8.0) + 0.03 * (r as f64))
+                    .collect()
+            })
+            .collect();
+
+        let stats = fold_bridge_stats(&chain_l1, &rep_l2, 0.0)
+            .expect("log-space normalized bridge variance must survive mu ~ 1e-200");
+        assert!(
+            stats.v1_ess.is_finite() && stats.v1_ess > 0.0,
+            "v1_ess={}",
+            stats.v1_ess
+        );
+        assert!(
+            stats.v2_rqmc.is_finite() && stats.v2_rqmc > 0.0,
+            "v2_rqmc={}",
+            stats.v2_rqmc
+        );
+        assert!(stats.chain_rel_scores.iter().all(|v| v.is_finite()));
+
+        // Verify parity against a moderate shift (30.0) where linear `mu * mu ~ 1e-26` does not
+        // underflow: in the asymptotic `|l - c_f| >> 1` regime, relative variances are invariant
+        // to the constant shift!
+        let mod_shift = 30.0_f64;
+        let chain_l1_mod: Vec<Vec<f64>> = (0..4)
+            .map(|c| {
+                (0..32)
+                    .map(|i| mod_shift + 0.1 * ((i as f64) - 16.0) + 0.05 * (c as f64))
+                    .collect()
+            })
+            .collect();
+        let rep_l2_mod: Vec<Vec<f64>> = (0..16)
+            .map(|r| {
+                (0..16)
+                    .map(|i| -mod_shift + 0.1 * ((i as f64) - 8.0) + 0.03 * (r as f64))
+                    .collect()
+            })
+            .collect();
+        let stats_mod = fold_bridge_stats(&chain_l1_mod, &rep_l2_mod, 0.0).expect("mod shift");
+        assert!(
+            ((stats.v1_ess - stats_mod.v1_ess) / stats_mod.v1_ess).abs() < 1e-10,
+            "v1_ess mismatch at mu=1e-200: {} vs {}",
+            stats.v1_ess,
+            stats_mod.v1_ess
+        );
+        assert!(
+            ((stats.v2_rqmc - stats_mod.v2_rqmc) / stats_mod.v2_rqmc).abs() < 1e-10,
+            "v2_rqmc mismatch at mu=1e-200: {} vs {}",
+            stats.v2_rqmc,
+            stats_mod.v2_rqmc
+        );
     }
 }
