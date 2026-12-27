@@ -410,7 +410,9 @@ fn assemble_linear_gaussian<T: Real, S: QuadSink<T>>(
         .map(|(j, c)| c.is_none().then(|| arg(j)))
         .collect();
     let noise0 = p + n_off;
-    if let (Some(h), true, NoiseKind::SharedSigma) = (&lg.hoisted, lg.hoistable(), lg.noise) {
+    if !T::is_enclosure()
+        && let (Some(h), true, NoiseKind::SharedSigma) = (&lg.hoisted, lg.hoistable(), lg.noise)
+    {
         let sigma = arg(noise0);
         let tau = sigma.sq().recip();
         let o = matches!(lg.offset, OffsetKind::Scalar).then(|| arg(p));
@@ -422,45 +424,62 @@ fn assemble_linear_gaussian<T: Real, S: QuadSink<T>>(
             })
             .collect();
         let mut rest = T::cst(h.yty);
+        let mut abs_rest = h.yty.abs();
         if let Some(o) = &o {
+            let ov = o.value().abs();
             rest = rest - o.scale(2.0 * h.sum_y) + o.sq().scale(nf);
+            abs_rest += (2.0 * h.sum_y.abs()) * ov + nf * ov * ov;
         }
         for j in 0..p {
             if let Some(xj) = &x[j] {
+                let xjv = xj.value().abs();
                 rest = rest - (xj.clone() * g[j].clone()).scale(2.0);
+                abs_rest += 2.0
+                    * xjv
+                    * (h.aty[j].abs()
+                        + o.as_ref()
+                            .map_or(0.0, |ov| ov.value().abs() * h.at1[j].abs()));
                 for k2 in 0..p {
                     if let Some(xk) = &x[k2] {
                         let gm = h.gram[j * p + k2];
                         if gm != 0.0 {
                             rest = rest + (xj.clone() * xk.clone()).scale(gm);
+                            abs_rest += gm.abs() * xjv * xk.value().abs();
                         }
                     }
                 }
             }
         }
-        for (j, cj) in cols.iter().enumerate() {
-            let Some(kw) = *cj else { continue };
-            let mut bj = g[j].clone();
-            for (n2, xn) in x.iter().enumerate() {
-                if let Some(xn) = xn {
-                    let gm = h.gram[j * p + n2];
-                    if gm != 0.0 {
-                        bj = bj - xn.scale(gm);
+        let tau_v = tau.value().abs();
+        let rest_v = rest.value();
+        let cancelled = !rest_v.is_finite()
+            || rest_v < 0.0
+            || (tau_v * f64::EPSILON * abs_rest > REST_CANCEL_TOL * (1.0 + (tau_v * rest_v).abs()));
+        if !cancelled {
+            for (j, cj) in cols.iter().enumerate() {
+                let Some(kw) = *cj else { continue };
+                let mut bj = g[j].clone();
+                for (n2, xn) in x.iter().enumerate() {
+                    if let Some(xn) = xn {
+                        let gm = h.gram[j * p + n2];
+                        if gm != 0.0 {
+                            bj = bj - xn.scale(gm);
+                        }
+                    }
+                }
+                q.add_b(kw, tau.clone() * bj);
+                for (l, cl) in cols.iter().enumerate() {
+                    if let Some(lw) = *cl {
+                        let gm = h.gram[j * p + l];
+                        if gm != 0.0 {
+                            q.add_p(kw, lw, tau.scale(gm));
+                        }
                     }
                 }
             }
-            q.add_b(kw, tau.clone() * bj);
-            for (l, cl) in cols.iter().enumerate() {
-                if let Some(lw) = *cl {
-                    let gm = h.gram[j * p + l];
-                    if gm != 0.0 {
-                        q.add_p(kw, lw, tau.scale(gm));
-                    }
-                }
-            }
+            q.add_c(-sigma.ln().scale(nf) - T::cst(nf * HALF_LN_2PI) - (tau * rest).scale(0.5));
+            return;
         }
-        q.add_c(-sigma.ln().scale(nf) - T::cst(nf * HALF_LN_2PI) - (tau * rest).scale(0.5));
-        return;
     }
     for r in 0..n {
         let row = &lg.design[r * p..(r + 1) * p];
@@ -517,6 +536,20 @@ const MAX_GROUP_OFFSETS: usize = 16;
 const MAX_ARROWHEAD_BLOCK: usize = 8;
 /// Maximum global hub size for Block-Arrowhead Schur fast path.
 const MAX_ARROWHEAD_HUB: usize = 16;
+/// Maximum memory (bytes) allowed for compiling one pre-hoisted fast path.
+/// Keeps high-dimensional multi-group specs bounded well within the planner's budget.
+const MAX_FAST_PATH_BYTES: usize = 32 << 20;
+/// Relative/absolute cancellation threshold on expanded residual quadratics `tau * u^T Q_g u`.
+/// When `tau * f64::EPSILON * sum |Q_{ij}| |u_i| |u_j|` exceeds this fraction of `1 + |tau * rest|`
+/// (or `rest < 0`), the fast path falls back to exact unexpanded residual evaluation.
+const REST_CANCEL_TOL: f64 = 1e-9;
+
+/// Outcome of a pre-hoisted fast-path evaluation: either an exact result or a request to
+/// fall back to the general path (e.g. due to residual cancellation or intermediate overflow).
+enum FastEval<R> {
+    Ok(R),
+    Fallback,
+}
 
 /// Scalar expression over kept constrained slots (constant, direct slot, or compiled tape).
 #[derive(Clone, Debug)]
@@ -750,21 +783,47 @@ impl GroupHeader {
         Ok(u)
     }
 
-    /// Compute `rest = u^T Q_g u` generically.
-    fn eval_rest<T: Real>(&self, u: &[T]) -> T {
+    /// Compute `rest = u^T Q_g u` generically, returning `None` if catastrophic cancellation
+    /// is detected (signaling fallback to exact unexpanded residual evaluation).
+    fn eval_rest_checked<T: Real>(&self, tau: &T, u: &[T]) -> Option<T> {
         let m = u.len();
+        if m == 1 {
+            return Some(T::cst(self.q_res[0]));
+        }
+        let tau_v = tau.value().abs();
         let mut rest = T::cst(0.0);
+        let mut abs_rest = 0.0_f64;
         for i in 0..m {
+            let ui_abs = u[i].value().abs();
             let mut row_dot = T::cst(0.0);
+            let mut abs_row = 0.0_f64;
             for j in 0..m {
                 let qij = self.q_res[i * m + j];
                 if qij != 0.0 {
                     row_dot = row_dot + u[j].scale(qij);
+                    abs_row += qij.abs() * u[j].value().abs();
                 }
             }
+            if i >= 1 {
+                let qu_v = row_dot.value();
+                if !qu_v.is_finite()
+                    || tau_v * f64::EPSILON * abs_row
+                        > REST_CANCEL_TOL * (1.0 + (tau_v * qu_v).abs())
+                {
+                    return None;
+                }
+            }
+            abs_rest += ui_abs * abs_row;
             rest = rest + u[i].clone() * row_dot;
         }
-        rest
+        let rest_v = rest.value();
+        if !rest_v.is_finite()
+            || rest_v < 0.0
+            || tau_v * f64::EPSILON * abs_rest > REST_CANCEL_TOL * (1.0 + (tau_v * rest_v).abs())
+        {
+            return None;
+        }
+        Some(rest)
     }
 
     /// Fill stack buffer `u[0..n_u]` in `f64` with zero heap allocation.
@@ -781,39 +840,178 @@ impl GroupHeader {
         Ok(1 + self.offsets.len())
     }
 
-    /// Compute `rest = u^T Q_g u` and `q_u = Q_g u` in `f64` into a stack buffer (zero heap alloc).
+    /// Compute `rest = u^T Q_g u` and `q_u = Q_g u` in `f64` into a stack buffer (zero heap alloc),
+    /// returning `None` if catastrophic cancellation is detected.
     #[inline]
-    fn eval_rest_and_qu_f64_buf(
+    fn eval_rest_and_qu_checked_f64_buf(
         &self,
+        tau: f64,
         u: &[f64],
         qu_out: &mut [f64; MAX_GROUP_OFFSETS + 1],
-    ) -> f64 {
+    ) -> Option<f64> {
         let m = u.len();
         if m == 1 {
             let q00 = self.q_res[0];
             qu_out[0] = q00;
-            return q00;
+            return Some(q00);
         }
+        let tau_v = tau.abs();
         let mut rest = 0.0;
+        let mut abs_rest = 0.0;
         for i in 0..m {
             let mut s = 0.0;
+            let mut abs_row = 0.0;
             for j in 0..m {
-                s += self.q_res[i * m + j] * u[j];
+                let qij = self.q_res[i * m + j];
+                if qij != 0.0 {
+                    s += qij * u[j];
+                    abs_row += qij.abs() * u[j].abs();
+                }
+            }
+            if i >= 1
+                && (!s.is_finite()
+                    || tau_v * f64::EPSILON * abs_row > REST_CANCEL_TOL * (1.0 + (tau_v * s).abs()))
+            {
+                return None;
             }
             qu_out[i] = s;
             rest += u[i] * s;
+            abs_rest += u[i].abs() * abs_row;
         }
-        rest
+        if !rest.is_finite()
+            || rest < 0.0
+            || tau_v * f64::EPSILON * abs_rest > REST_CANCEL_TOL * (1.0 + (tau_v * rest).abs())
+        {
+            return None;
+        }
+        Some(rest)
+    }
+}
+
+/// Memory budget tracker for fast-path compilation (returns `None` on cap overflow).
+struct MemBudget {
+    used: usize,
+    limit: usize,
+}
+
+impl MemBudget {
+    const fn new(limit: usize) -> Self {
+        Self { used: 0, limit }
+    }
+
+    fn charge(&mut self, bytes: usize) -> Option<()> {
+        let next = self.used.checked_add(bytes)?;
+        if next > self.limit {
+            return None;
+        }
+        self.used = next;
+        Some(())
+    }
+}
+
+/// Sparse-first symmetric Gram matrix accumulator: stays compact for diagonal/sparse groups
+/// (avoiding `O(K d^2)` allocation explosions) and promotes to dense only when `nnz > 2 * d`
+/// and within `MemBudget`.
+enum GramAccum {
+    Sparse(HashMap<(usize, usize), f64>),
+    Dense(Vec<f64>),
+}
+
+impl GramAccum {
+    fn new(dim: usize, budget: &mut MemBudget) -> Option<Self> {
+        if dim <= 32 {
+            let bytes = dim.checked_mul(dim)?.checked_mul(size_of::<f64>())?;
+            budget.charge(bytes)?;
+            Some(Self::Dense(vec![0.0; dim * dim]))
+        } else {
+            Some(Self::Sparse(HashMap::new()))
+        }
+    }
+
+    fn add(
+        &mut self,
+        dim: usize,
+        i: usize,
+        j: usize,
+        val: f64,
+        budget: &mut MemBudget,
+    ) -> Option<()> {
+        if val == 0.0 {
+            return Some(());
+        }
+        match self {
+            Self::Dense(v) => {
+                v[i * dim + j] += val;
+                Some(())
+            }
+            Self::Sparse(map) => {
+                if let Some(slot) = map.get_mut(&(i, j)) {
+                    *slot += val;
+                    return Some(());
+                }
+                // Approximate HashMap entry footprint (key + value + control/load factor).
+                budget.charge(32)?;
+                map.insert((i, j), val);
+                if map.len() > 4 * dim {
+                    let bytes = dim.checked_mul(dim)?.checked_mul(size_of::<f64>())?;
+                    budget.charge(bytes)?;
+                    let mut dense = vec![0.0; dim * dim];
+                    for (&(r, c), &v) in map.iter() {
+                        dense[r * dim + c] = v;
+                    }
+                    *self = Self::Dense(dense);
+                }
+                Some(())
+            }
+        }
+    }
+
+    fn into_group_mat(self, dim: usize) -> GroupMat {
+        match self {
+            Self::Dense(gram) => classify_group_mat(&gram, dim),
+            Self::Sparse(map) => {
+                let mut diag = Vec::new();
+                let mut lower = Vec::new();
+                for ((i, j), v) in map {
+                    if v == 0.0 {
+                        continue;
+                    }
+                    if i == j {
+                        diag.push((i, v));
+                    } else if i > j {
+                        lower.push((i, j, v));
+                    }
+                }
+                diag.sort_unstable_by_key(|&(i, _)| i);
+                lower.sort_unstable_by_key(|&(i, j, _)| (i, j));
+                if lower.is_empty() {
+                    GroupMat::Diagonal(diag)
+                } else {
+                    GroupMat::Sparse { diag, lower }
+                }
+            }
+        }
     }
 }
 
 /// Intermediate unified constant-design representation extracted once from `GaussianMarginalSpec`.
 struct HoistedGroup {
     header: GroupHeader,
-    /// Dense `d x d` symmetric PSD matrix `G_g`.
-    gram: Vec<f64>,
-    /// Linear basis vectors `B_g` of shape `(1 + m) x d` (row-major: `b_g = tau_g * sum_t u_t B_{g, t}`).
+    /// Compact symmetric PSD matrix `G_g` (`Diagonal`, `Sparse`, or `Dense`).
+    mat: GroupMat,
+    /// Linear basis vectors `B_g` of shape `(1 + m) x d` (empty if identically zero).
     lin_basis: Vec<f64>,
+}
+
+impl HoistedGroup {
+    #[inline]
+    fn lin_get(&self, d: usize, t: usize, k: usize) -> f64 {
+        if self.lin_basis.is_empty() {
+            0.0
+        } else {
+            self.lin_basis[t * d + k]
+        }
+    }
 }
 
 struct HoistedForm {
@@ -916,26 +1114,27 @@ struct GroupBuilder {
     const_alpha: f64,
     offset_map: HashMap<String, usize>,
     offsets: Vec<ScalarExpr>,
-    gram: Vec<f64>,
-    /// Per-u-index linear basis row of length `d` (index 0 = const, index `1 + t` = `offsets[t]`).
-    lin_rows: Vec<Vec<f64>>,
+    gram: GramAccum,
+    /// Per-u-index linear basis row of length `d` allocated lazily on first nonzero entry.
+    lin_rows: Vec<Option<Vec<f64>>>,
     /// Per-u-index symmetric residual matrix stored dynamically as `Vec<Vec<f64>>`.
     q_rows: Vec<Vec<f64>>,
     dim: usize,
 }
 
 impl GroupBuilder {
-    fn new(prec: GroupPrec, dim: usize) -> Self {
-        Self {
+    fn new(prec: GroupPrec, dim: usize, budget: &mut MemBudget) -> Option<Self> {
+        let gram = GramAccum::new(dim, budget)?;
+        Some(Self {
             prec,
             const_alpha: 0.0,
             offset_map: HashMap::new(),
             offsets: Vec::new(),
-            gram: vec![0.0; dim * dim],
-            lin_rows: vec![vec![0.0; dim]],
+            gram,
+            lin_rows: vec![None],
             q_rows: vec![vec![0.0]],
             dim,
-        }
+        })
     }
 
     fn intern_offset(&mut self, key: String, expr: ScalarExpr) -> Option<usize> {
@@ -948,13 +1147,32 @@ impl GroupBuilder {
         let u_idx = 1 + self.offsets.len();
         self.offsets.push(expr);
         self.offset_map.insert(key, u_idx);
-        self.lin_rows.push(vec![0.0; self.dim]);
+        self.lin_rows.push(None);
         let new_m = 1 + self.offsets.len();
         for row in &mut self.q_rows {
             row.resize(new_m, 0.0);
         }
         self.q_rows.push(vec![0.0; new_m]);
         Some(u_idx)
+    }
+
+    fn add_gram(&mut self, i: usize, j: usize, val: f64, budget: &mut MemBudget) -> Option<()> {
+        self.gram.add(self.dim, i, j, val, budget)
+    }
+
+    fn add_lin(&mut self, u_idx: usize, k: usize, val: f64, budget: &mut MemBudget) -> Option<()> {
+        if val == 0.0 {
+            return Some(());
+        }
+        if self.lin_rows[u_idx].is_none() {
+            let bytes = self.dim.checked_mul(size_of::<f64>())?;
+            budget.charge(bytes)?;
+            self.lin_rows[u_idx] = Some(vec![0.0; self.dim]);
+        }
+        if let Some(row) = &mut self.lin_rows[u_idx] {
+            row[k] += val;
+        }
+        Some(())
     }
 
     /// Add one scalar quadratic residual term `r = r0(u) + sum_k a_k w_k` with weight `w_scale`
@@ -964,18 +1182,18 @@ impl GroupBuilder {
         w_scale: f64,
         r0_terms: &[(usize, f64)],
         coefs: &[(usize, f64)],
-    ) {
+        budget: &mut MemBudget,
+    ) -> Option<()> {
         if w_scale == 0.0 {
-            return;
+            return Some(());
         }
-        let d = self.dim;
         for &(k, ak) in coefs {
             let wak = w_scale * ak;
             for &(l, al) in coefs {
-                self.gram[k * d + l] += wak * al;
+                self.add_gram(k, l, wak * al, budget)?;
             }
             for &(u_idx, c_u) in r0_terms {
-                self.lin_rows[u_idx][k] -= wak * c_u;
+                self.add_lin(u_idx, k, -wak * c_u, budget)?;
             }
         }
         for &(u1, c1) in r0_terms {
@@ -984,37 +1202,55 @@ impl GroupBuilder {
                 self.q_rows[u1][u2] += wc1 * c2;
             }
         }
+        Some(())
     }
 
-    fn finish(self) -> HoistedGroup {
+    fn finish(self, budget: &mut MemBudget) -> Option<HoistedGroup> {
         let m = 1 + self.offsets.len();
         let d = self.dim;
-        let mut lin_basis = vec![0.0; m * d];
-        for t in 0..m {
-            lin_basis[t * d..(t + 1) * d].copy_from_slice(&self.lin_rows[t]);
-        }
+        let any_lin = self
+            .lin_rows
+            .iter()
+            .any(|row| row.as_ref().is_some_and(|r| r.iter().any(|&x| x != 0.0)));
+        let lin_basis = if any_lin {
+            let alloc_rows = self.lin_rows.iter().filter(|r| r.is_some()).count();
+            let extra_rows = m.saturating_sub(alloc_rows);
+            if extra_rows > 0 {
+                let bytes = extra_rows.checked_mul(d)?.checked_mul(size_of::<f64>())?;
+                budget.charge(bytes)?;
+            }
+            let mut basis = vec![0.0; m * d];
+            for (t, row_opt) in self.lin_rows.iter().enumerate() {
+                if let Some(row) = row_opt {
+                    basis[t * d..(t + 1) * d].copy_from_slice(row);
+                }
+            }
+            basis
+        } else {
+            Vec::new()
+        };
         let mut q_res = vec![0.0; m * m];
         for i in 0..m {
             for j in 0..m {
                 q_res[i * m + j] = self.q_rows[i][j];
             }
         }
-        HoistedGroup {
+        Some(HoistedGroup {
             header: GroupHeader {
                 prec: self.prec,
                 const_alpha: self.const_alpha,
                 offsets: self.offsets,
                 q_res,
             },
-            gram: self.gram,
+            mat: self.gram.into_group_mat(d),
             lin_basis,
-        }
+        })
     }
 }
 
 /// Extract a unified constant-design `HoistedForm` from `spec`.
 /// Returns `None` if any member has a `keep`-dependent design matrix, Wiener factor,
-/// per-row noise/offset, or exceeds bounds (triggering exact fallback to the general path).
+/// per-row noise/offset, or exceeds memory/size bounds (triggering exact fallback to the general path).
 #[allow(clippy::too_many_lines)]
 fn extract_hoisted_form(spec: &GaussianMarginalSpec) -> Option<HoistedForm> {
     let d = spec.dim;
@@ -1022,21 +1258,23 @@ fn extract_hoisted_form(spec: &GaussianMarginalSpec) -> Option<HoistedForm> {
         return None;
     }
 
+    let mut budget = MemBudget::new(MAX_FAST_PATH_BYTES);
     let mut group_map: HashMap<String, usize> = HashMap::new();
     let mut builders: Vec<GroupBuilder> = Vec::new();
 
     let get_or_insert = |map: &mut HashMap<String, usize>,
                          builders: &mut Vec<GroupBuilder>,
+                         budget: &mut MemBudget,
                          key: String,
                          prec: GroupPrec|
-     -> usize {
+     -> Option<usize> {
         if let Some(&idx) = map.get(&key) {
-            idx
+            Some(idx)
         } else {
             let idx = builders.len();
-            builders.push(GroupBuilder::new(prec, d));
+            builders.push(GroupBuilder::new(prec, d, budget)?);
             map.insert(key, idx);
-            idx
+            Some(idx)
         }
     };
 
@@ -1056,9 +1294,10 @@ fn extract_hoisted_form(spec: &GaussianMarginalSpec) -> Option<HoistedForm> {
                         let gi = get_or_insert(
                             &mut group_map,
                             &mut builders,
+                            &mut budget,
                             "const:1".to_owned(),
                             GroupPrec::Const { tau: 1.0 },
-                        );
+                        )?;
                         builders[gi].const_alpha -= HALF_LN_2PI;
                         (gi, 1.0)
                     }
@@ -1072,9 +1311,10 @@ fn extract_hoisted_form(spec: &GaussianMarginalSpec) -> Option<HoistedForm> {
                             let gi = get_or_insert(
                                 &mut group_map,
                                 &mut builders,
+                                &mut budget,
                                 "const:1".to_owned(),
                                 GroupPrec::Const { tau: 1.0 },
-                            );
+                            )?;
                             builders[gi].const_alpha += -s_val.ln() - HALF_LN_2PI;
                             (gi, tau)
                         } else {
@@ -1082,12 +1322,13 @@ fn extract_hoisted_form(spec: &GaussianMarginalSpec) -> Option<HoistedForm> {
                             let gi = get_or_insert(
                                 &mut group_map,
                                 &mut builders,
+                                &mut budget,
                                 format!("inv_sq:{s_key}"),
                                 GroupPrec::InvSqSigma {
                                     expr: s_expr,
                                     rank: 0.0,
                                 },
-                            );
+                            )?;
                             if let GroupPrec::InvSqSigma { rank, .. } = &mut builders[gi].prec {
                                 *rank += 1.0;
                             }
@@ -1113,7 +1354,7 @@ fn extract_hoisted_form(spec: &GaussianMarginalSpec) -> Option<HoistedForm> {
                         r0_terms.push((u_idx, c));
                     }
                 }
-                gb.add_rank1_residual(weight, &r0_terms, &coefs);
+                gb.add_rank1_residual(weight, &r0_terms, &coefs, &mut budget)?;
             }
             MemberForm::LinearGaussian { cols } => {
                 let FactorKind::LinearGaussian(lg) = &m.kind else {
@@ -1135,9 +1376,10 @@ fn extract_hoisted_form(spec: &GaussianMarginalSpec) -> Option<HoistedForm> {
                     let gi = get_or_insert(
                         &mut group_map,
                         &mut builders,
+                        &mut budget,
                         "const:1".to_owned(),
                         GroupPrec::Const { tau: 1.0 },
-                    );
+                    )?;
                     builders[gi].const_alpha += -nf * s_val.ln() - nf * HALF_LN_2PI;
                     (gi, 1.0 / (s_val * s_val))
                 } else {
@@ -1145,12 +1387,13 @@ fn extract_hoisted_form(spec: &GaussianMarginalSpec) -> Option<HoistedForm> {
                     let gi = get_or_insert(
                         &mut group_map,
                         &mut builders,
+                        &mut budget,
                         format!("inv_sq:{s_key}"),
                         GroupPrec::InvSqSigma {
                             expr: s_expr,
                             rank: 0.0,
                         },
-                    );
+                    )?;
                     if let GroupPrec::InvSqSigma { rank, .. } = &mut builders[gi].prec {
                         *rank += nf;
                     }
@@ -1206,6 +1449,10 @@ fn extract_hoisted_form(spec: &GaussianMarginalSpec) -> Option<HoistedForm> {
                         h.sum_y,
                     )
                 } else {
+                    let gr_bytes = p.checked_mul(p)?.checked_mul(size_of::<f64>())?;
+                    if gr_bytes > MAX_FAST_PATH_BYTES {
+                        return None;
+                    }
                     let mut gr = vec![0.0; p * p];
                     let mut ay = vec![0.0; p];
                     let mut a1 = vec![0.0; p];
@@ -1254,7 +1501,7 @@ fn extract_hoisted_form(spec: &GaussianMarginalSpec) -> Option<HoistedForm> {
                         if let Some(lw) = *cl {
                             let gm = gram_a[j * p + l];
                             if gm != 0.0 {
-                                gb.gram[kw * d + lw] += weight * gm;
+                                gb.add_gram(kw, lw, weight * gm, &mut budget)?;
                             }
                         }
                     }
@@ -1265,17 +1512,17 @@ fn extract_hoisted_form(spec: &GaussianMarginalSpec) -> Option<HoistedForm> {
                             b0 -= gram_a[j * p + jm] * xc;
                         }
                     }
-                    gb.lin_rows[0][kw] += weight * b0;
+                    gb.add_lin(0, kw, weight * b0, &mut budget)?;
                     // Linear basis from `o` dynamic terms: -at1[j] * c
                     for &(u_idx, c) in &o_terms {
-                        gb.lin_rows[u_idx][kw] -= weight * at1[j] * c;
+                        gb.add_lin(u_idx, kw, -weight * at1[j] * c, &mut budget)?;
                     }
                     // Linear basis from kept columns dynamic terms: -gram_a[j, jm] * c
                     for (jm, _, xterms) in &kept_decomp {
                         let gm = gram_a[j * p + *jm];
                         if gm != 0.0 {
                             for &(u_idx, c) in xterms {
-                                gb.lin_rows[u_idx][kw] -= weight * gm * c;
+                                gb.add_lin(u_idx, kw, -weight * gm * c, &mut budget)?;
                             }
                         }
                     }
@@ -1378,9 +1625,10 @@ fn extract_hoisted_form(spec: &GaussianMarginalSpec) -> Option<HoistedForm> {
                                 let gi = get_or_insert(
                                     &mut group_map,
                                     &mut builders,
+                                    &mut budget,
                                     "const:1".to_owned(),
                                     GroupPrec::Const { tau: 1.0 },
-                                );
+                                )?;
                                 builders[gi].const_alpha += 0.5 * qv.ln() - HALF_LN_2PI;
                                 (gi, qv)
                             } else {
@@ -1388,12 +1636,13 @@ fn extract_hoisted_form(spec: &GaussianMarginalSpec) -> Option<HoistedForm> {
                                 let gi = get_or_insert(
                                     &mut group_map,
                                     &mut builders,
+                                    &mut budget,
                                     format!("prec:{q_key}"),
                                     GroupPrec::DirectPrec {
                                         expr: q_expr,
                                         rank: 0.0,
                                     },
-                                );
+                                )?;
                                 if let GroupPrec::DirectPrec { rank, .. } = &mut builders[gi].prec {
                                     *rank += 1.0;
                                 }
@@ -1420,7 +1669,7 @@ fn extract_hoisted_form(spec: &GaussianMarginalSpec) -> Option<HoistedForm> {
                                     r0_terms.push((u_idx, c));
                                 }
                             }
-                            gb.add_rank1_residual(weight, &r0_terms, &row_coefs[i]);
+                            gb.add_rank1_residual(weight, &r0_terms, &row_coefs[i], &mut budget)?;
                         }
                     }
                     PrecisionKind::DenseScaled { q0, log_det_q0 }
@@ -1443,9 +1692,10 @@ fn extract_hoisted_form(spec: &GaussianMarginalSpec) -> Option<HoistedForm> {
                             let gi = get_or_insert(
                                 &mut group_map,
                                 &mut builders,
+                                &mut budget,
                                 "const:1".to_owned(),
                                 GroupPrec::Const { tau: 1.0 },
-                            );
+                            )?;
                             builders[gi].const_alpha +=
                                 f64::midpoint(rf * sv.ln(), *log_det_q0) - rf * HALF_LN_2PI;
                             (gi, sv)
@@ -1454,12 +1704,13 @@ fn extract_hoisted_form(spec: &GaussianMarginalSpec) -> Option<HoistedForm> {
                             let gi = get_or_insert(
                                 &mut group_map,
                                 &mut builders,
+                                &mut budget,
                                 format!("prec:{s_key}"),
                                 GroupPrec::DirectPrec {
                                     expr: s_expr,
                                     rank: 0.0,
                                 },
-                            );
+                            )?;
                             if let GroupPrec::DirectPrec { rank, .. } = &mut builders[gi].prec {
                                 *rank += rf;
                             }
@@ -1493,10 +1744,10 @@ fn extract_hoisted_form(spec: &GaussianMarginalSpec) -> Option<HoistedForm> {
                                 let wq = weight * qij;
                                 for &(k, ck) in &row_coefs[i] {
                                     for &(l, cl) in &row_coefs[j] {
-                                        gb.gram[k * d + l] += wq * ck * cl;
+                                        gb.add_gram(k, l, wq * ck * cl, &mut budget)?;
                                     }
                                     for &(u_idx, cu) in &row_r0[j] {
-                                        gb.lin_rows[u_idx][k] -= wq * ck * cu;
+                                        gb.add_lin(u_idx, k, -wq * ck * cu, &mut budget)?;
                                     }
                                 }
                                 for &(u1, c1) in &row_r0[i] {
@@ -1515,7 +1766,10 @@ fn extract_hoisted_form(spec: &GaussianMarginalSpec) -> Option<HoistedForm> {
     if builders.is_empty() {
         return None;
     }
-    let groups: Vec<HoistedGroup> = builders.into_iter().map(GroupBuilder::finish).collect();
+    let mut groups = Vec::with_capacity(builders.len());
+    for gb in builders {
+        groups.push(gb.finish(&mut budget)?);
+    }
     Some(HoistedForm { dim: d, groups })
 }
 
@@ -1746,12 +2000,13 @@ fn is_diagonal_spd(mat: &[f64], d: usize) -> Option<(bool, Vec<f64>)> {
         if !(di > 0.0) || !di.is_finite() {
             return None;
         }
-        if (di - 1.0).abs() > 1e-14 {
+        #[allow(clippy::float_cmp)]
+        if di != 1.0 {
             is_identity = false;
         }
         diag.push(di);
         for j in 0..d {
-            if i != j && mat[i * d + j].abs() > 1e-14 {
+            if i != j && mat[i * d + j] != 0.0 {
                 return None;
             }
         }
@@ -1759,49 +2014,116 @@ fn is_diagonal_spd(mat: &[f64], d: usize) -> Option<(bool, Vec<f64>)> {
     Some((is_identity, diag))
 }
 
+/// Compute `||V^T M V - diag(target_diag)||_F`, returning `None` if any intermediate is nonfinite.
+fn congruent_diag_residual_frob(
+    m: &[f64],
+    v: &[f64],
+    d: usize,
+    target_diag: &[f64],
+) -> Option<f64> {
+    // T = M * V (row-major d x d), inner loop contiguous over k.
+    let mut mv = vec![0.0; d * d];
+    for i in 0..d {
+        let mv_row = &mut mv[i * d..(i + 1) * d];
+        for j in 0..d {
+            let mij = m[i * d + j];
+            if mij == 0.0 {
+                continue;
+            }
+            let v_row = &v[j * d..(j + 1) * d];
+            for k in 0..d {
+                mv_row[k] += mij * v_row[k];
+            }
+        }
+    }
+    // R = V^T * (M * V) (row-major d x d), inner loop contiguous over b.
+    let mut r = vec![0.0; d * d];
+    for i in 0..d {
+        let v_row = &v[i * d..(i + 1) * d];
+        let mv_row = &mv[i * d..(i + 1) * d];
+        for a in 0..d {
+            let via = v_row[a];
+            if via == 0.0 {
+                continue;
+            }
+            let r_row = &mut r[a * d..(a + 1) * d];
+            for b in 0..d {
+                r_row[b] += via * mv_row[b];
+            }
+        }
+    }
+    let mut err_sq = 0.0_f64;
+    for a in 0..d {
+        for b in 0..d {
+            let val = r[a * d + b];
+            if !val.is_finite() {
+                return None;
+            }
+            let expected = if a == b { target_diag[a] } else { 0.0 };
+            let diff = val - expected;
+            err_sq += diff * diff;
+        }
+    }
+    err_sq.is_finite().then(|| err_sq.sqrt())
+}
+
+#[allow(clippy::too_many_lines)]
 fn try_build_spectral(form: &HoistedForm) -> Option<SpectralTwoGroup> {
     if form.groups.len() != 2 {
         return None;
     }
     let d = form.dim;
-    // Choose which group is `M_0` (prefer identity, then diagonal SPD, then dense SPD).
-    let d0 = is_diagonal_spd(&form.groups[0].gram, d);
-    let d1 = is_diagonal_spd(&form.groups[1].gram, d);
-    let (data_idx, prior_idx) = match (&d0, &d1) {
-        (_, Some((true, _))) => (0, 1),
-        (Some((true, _)), _) => (1, 0),
-        (_, Some(_)) => (0, 1),
-        (Some(_), _) => (1, 0),
-        (None, None) => {
-            // Try Cholesky on group 1 first, else group 0.
-            let mut l1 = form.groups[1].gram.clone();
-            if linalg::cholesky_f64(&mut l1, d).is_ok() {
-                (0, 1)
-            } else {
-                let mut l0 = form.groups[0].gram.clone();
-                if linalg::cholesky_f64(&mut l0, d).is_ok() {
-                    (1, 0)
-                } else {
-                    return None;
-                }
-            }
-        }
+    let gram0 = form.groups[0].mat.to_dense(d);
+    let gram1 = form.groups[1].mat.to_dense(d);
+    // Choose candidate `(data_idx, prior_idx)` orderings: prefer identity `M_0`, then diagonal
+    // SPD `M_0`, then whichever dense group is well-conditioned SPD (trying both orders so a
+    // rank-deficient data Gram with tiny roundoff pivots never shadows a well-conditioned `M_0`).
+    let d0 = is_diagonal_spd(&gram0, d);
+    let d1 = is_diagonal_spd(&gram1, d);
+    let prior_is_zero = matches!(
+        (&d0, &d1),
+        (Some((true, _)), Some((false, _)) | None) | (Some(_), None)
+    );
+    let candidates: [(usize, usize); 2] = if prior_is_zero {
+        [(1, 0), (0, 1)]
+    } else {
+        [(0, 1), (1, 0)]
     };
+    for (data_idx, prior_idx) in candidates {
+        if let Some(sp) = try_build_spectral_ordered(form, &gram0, &gram1, data_idx, prior_idx) {
+            return Some(sp);
+        }
+    }
+    None
+}
 
+#[allow(clippy::too_many_lines)]
+fn try_build_spectral_ordered(
+    form: &HoistedForm,
+    gram0: &[f64],
+    gram1: &[f64],
+    data_idx: usize,
+    prior_idx: usize,
+) -> Option<SpectralTwoGroup> {
+    let d = form.dim;
     let g_data = &form.groups[data_idx];
     let g_prior = &form.groups[prior_idx];
+    let (gram_data, gram_prior) = if data_idx == 0 {
+        (gram0, gram1)
+    } else {
+        (gram1, gram0)
+    };
 
-    let (lam, v_mat, log_det_m0) = if let Some((is_id, diag_m0)) = is_diagonal_spd(&g_prior.gram, d)
-    {
+    let (lam, v_mat, log_det_m0) = if let Some((is_id, diag_m0)) = is_diagonal_spd(gram_prior, d) {
         if is_id {
-            let (lam, q) = symmetric_evd(&g_data.gram, d)?;
+            let (lam, q) = symmetric_evd(gram_data, d)?;
             (lam, q, 0.0)
         } else {
             let inv_sqrt: Vec<f64> = diag_m0.iter().map(|&m| 1.0 / m.sqrt()).collect();
             let mut g_tilde = vec![0.0; d * d];
             for i in 0..d {
                 for j in 0..d {
-                    g_tilde[i * d + j] = inv_sqrt[i] * g_data.gram[i * d + j] * inv_sqrt[j];
+                    g_tilde[i * d + j] = inv_sqrt[i] * gram_data[i * d + j] * inv_sqrt[j];
                 }
             }
             let (lam, u) = symmetric_evd(&g_tilde, d)?;
@@ -1815,7 +2137,7 @@ fn try_build_spectral(form: &HoistedForm) -> Option<SpectralTwoGroup> {
             (lam, v, ld)
         }
     } else {
-        let mut l0 = g_prior.gram.clone();
+        let mut l0 = gram_prior.to_vec();
         linalg::cholesky_f64(&mut l0, d).ok()?;
         let ld = linalg::chol_log_det(&l0, d);
         // Form G_tilde = L0^{-1} G L0^{-T} via two triangular solves.
@@ -1823,7 +2145,7 @@ fn try_build_spectral(form: &HoistedForm) -> Option<SpectralTwoGroup> {
         let mut col = vec![0.0; d];
         for j in 0..d {
             for i in 0..d {
-                col[i] = g_data.gram[i * d + j];
+                col[i] = gram_data[i * d + j];
             }
             linalg::solve_lower(&l0, d, &mut col);
             for i in 0..d {
@@ -1860,60 +2182,58 @@ fn try_build_spectral(form: &HoistedForm) -> Option<SpectralTwoGroup> {
         (lam, v, ld)
     };
 
-    // Validate PSD eigenvalues (clamp tiny negative roundoff only).
-    let lam_max = lam.iter().copied().fold(0.0_f64, f64::max).max(1.0);
+    if !log_det_m0.is_finite() || !v_mat.iter().all(|x| x.is_finite()) {
+        return None;
+    }
+
+    // Validate PSD eigenvalues (clamp tiny negative roundoff relative to `lam_max`, never `.max(1.0)`).
+    let lam_max = lam.iter().copied().fold(0.0_f64, f64::max);
+    if !lam_max.is_finite() {
+        return None;
+    }
     let mut lam_clean = Vec::with_capacity(d);
     for &lk in &lam {
-        if !lk.is_finite() || lk < -1e-10 * lam_max {
+        if !lk.is_finite() {
+            return None;
+        }
+        let neg_tol = if lam_max == 0.0 {
+            0.0
+        } else {
+            -1e-10 * lam_max
+        };
+        if lk < neg_tol {
             return None;
         }
         lam_clean.push(lk.max(0.0));
     }
 
-    // Spot-check decomposition accuracy on a deterministic probe vector z:
-    // check V^T (G + M_0) V z == diag(lam + 1) z to < 1e-8 relative.
-    let mut probe = vec![0.0; d];
-    for k in 0..d {
-        #[allow(clippy::cast_precision_loss)]
-        {
-            probe[k] = ((k as f64 + 1.0) * 1.17).sin();
-        }
+    // Independently validate BOTH generalized eigenvector identities:
+    //   1) `||V^T M_0 V - I||_F <= 1e-8 * sqrt(d)`
+    //   2) `||V^T G V - diag(lam)||_F <= 1e-8 * ||diag(lam)||_F` (exact zero if G == 0)
+    #[allow(clippy::cast_precision_loss)]
+    let eye_frob = (d as f64).sqrt();
+    let ones = vec![1.0; d];
+    let err_m0 = congruent_diag_residual_frob(gram_prior, &v_mat, d, &ones)?;
+    if err_m0 > 1e-8 * eye_frob {
+        return None;
     }
-    let mut vz = vec![0.0; d];
-    for i in 0..d {
-        let mut s = 0.0;
-        for k in 0..d {
-            s += v_mat[i * d + k] * probe[k];
-        }
-        vz[i] = s;
+
+    let g_is_zero = gram_data.iter().all(|&x| x == 0.0);
+    let lam_frob = lam_clean.iter().map(|&l| l * l).sum::<f64>().sqrt();
+    if !lam_frob.is_finite() || (!g_is_zero && lam_frob == 0.0) {
+        return None;
     }
-    let mut avz = vec![0.0; d];
-    for i in 0..d {
-        let mut s = 0.0;
-        for j in 0..d {
-            s += (g_data.gram[i * d + j] + g_prior.gram[i * d + j]) * vz[j];
-        }
-        avz[i] = s;
-    }
-    let mut err_sq = 0.0;
-    let mut ref_sq = 0.0;
-    for k in 0..d {
-        let mut lhs = 0.0;
-        for i in 0..d {
-            lhs += v_mat[i * d + k] * avz[i];
-        }
-        let rhs = (lam_clean[k] + 1.0) * probe[k];
-        let diff = lhs - rhs;
-        err_sq += diff * diff;
-        ref_sq += rhs * rhs;
-    }
-    if err_sq.sqrt() > 1e-8 * ref_sq.sqrt().max(1.0) {
+    let err_g = congruent_diag_residual_frob(gram_data, &v_mat, d, &lam_clean)?;
+    if err_g > 1e-8 * lam_frob {
         return None;
     }
 
     // Pre-rotate linear basis vectors: bt[t * d + k] = sum_i V[i, k] * B[t * d + i].
     let rotate_basis = |lin_basis: &[f64], n_u: usize| -> Vec<f64> {
         let mut out = vec![0.0; n_u * d];
+        if lin_basis.is_empty() {
+            return out;
+        }
         for t in 0..n_u {
             let src_row = &lin_basis[t * d..(t + 1) * d];
             let dst_row = &mut out[t * d..(t + 1) * d];
@@ -1950,21 +2270,25 @@ fn try_build_spectral(form: &HoistedForm) -> Option<SpectralTwoGroup> {
 }
 
 impl SpectralTwoGroup {
-    fn eval_generic<T: Real>(&self, src: &dyn SlotSource<T>) -> IrResult<T> {
+    fn eval_generic<T: Real>(&self, src: &dyn SlotSource<T>) -> IrResult<FastEval<T>> {
         let d = self.dim;
         let (tau_y, ln_y) = self.data_hdr.prec.eval(src)?;
         let (tau_w, ln_w) = self.prior_hdr.prec.eval(src)?;
         let u_y = self.data_hdr.eval_u(src)?;
         let u_w = self.prior_hdr.eval_u(src)?;
-        let rest_y = self.data_hdr.eval_rest(&u_y);
-        let rest_w = self.prior_hdr.eval_rest(&u_w);
+        let Some(rest_y) = self.data_hdr.eval_rest_checked(&tau_y, &u_y) else {
+            return Ok(FastEval::Fallback);
+        };
+        let Some(rest_w) = self.prior_hdr.eval_rest_checked(&tau_w, &u_w) else {
+            return Ok(FastEval::Fallback);
+        };
 
         let c = ln_y + T::cst(self.data_hdr.const_alpha) - (tau_y.clone() * rest_y).scale(0.5)
             + ln_w
             + T::cst(self.prior_hdr.const_alpha)
             - (tau_w.clone() * rest_w).scale(0.5);
         if !c.value().is_finite() {
-            return Ok(c);
+            return Ok(FastEval::Ok(c));
         }
 
         let mut quad = T::cst(0.0);
@@ -1973,14 +2297,18 @@ impl SpectralTwoGroup {
         if self.pure_scaled_data_rhs {
             for k in 0..d {
                 let dk = tau_y.scale(self.lam[k]) + tau_w.clone();
-                if !(dk.lower() > 0.0) || !dk.value().is_finite() {
+                if !(dk.lower() > 0.0) {
                     return Err(IrError::NotPositiveDefinite(format!(
                         "spectral eigenvalue {k} = {}",
                         dk.value()
                     )));
                 }
-                let bk = tau_y.scale(self.bt_data[k]);
-                quad = quad + bk.sq() / dk.clone();
+                if !dk.value().is_finite() {
+                    return Ok(FastEval::Fallback);
+                }
+                // Scale `bk / sqrt(dk)` before squaring so `bk ~ 1e156, dk ~ 1e300` never overflows.
+                let s = (tau_y.clone() / dk.sqrt()).scale(self.bt_data[k]);
+                quad = quad + s.sq();
                 log_det = log_det + dk.ln();
             }
         } else {
@@ -1988,11 +2316,14 @@ impl SpectralTwoGroup {
             let coef_w: Vec<T> = u_w.iter().map(|ut| tau_w.clone() * ut.clone()).collect();
             for k in 0..d {
                 let dk = tau_y.scale(self.lam[k]) + tau_w.clone();
-                if !(dk.lower() > 0.0) || !dk.value().is_finite() {
+                if !(dk.lower() > 0.0) {
                     return Err(IrError::NotPositiveDefinite(format!(
                         "spectral eigenvalue {k} = {}",
                         dk.value()
                     )));
+                }
+                if !dk.value().is_finite() {
+                    return Ok(FastEval::Fallback);
                 }
                 let mut bk = T::cst(0.0);
                 for (t, cy) in coef_y.iter().enumerate() {
@@ -2007,17 +2338,22 @@ impl SpectralTwoGroup {
                         bk = bk + cw.scale(v);
                     }
                 }
-                quad = quad + bk.sq() / dk.clone();
+                let s = bk / dk.sqrt();
+                quad = quad + s.sq();
                 log_det = log_det + dk.ln();
             }
         }
 
         #[allow(clippy::cast_precision_loss)]
         let df = d as f64;
-        Ok(c + quad.scale(0.5) + T::cst(df * HALF_LN_2PI) - log_det.scale(0.5))
+        let out = c + quad.scale(0.5) + T::cst(df * HALF_LN_2PI) - log_det.scale(0.5);
+        if !out.value().is_finite() {
+            return Ok(FastEval::Fallback);
+        }
+        Ok(FastEval::Ok(out))
     }
 
-    fn eval_val_grad(&self, src: &dyn SlotSource<f64>) -> IrResult<(f64, FastSlotGrads)> {
+    fn eval_val_grad(&self, src: &dyn SlotSource<f64>) -> IrResult<FastEval<(f64, FastSlotGrads)>> {
         let d = self.dim;
         let (tau_y, ln_y, raw_y) = self.data_hdr.prec.eval_f64(src)?;
         let (tau_w, ln_w, raw_w) = self.prior_hdr.prec.eval_f64(src)?;
@@ -2027,19 +2363,25 @@ impl SpectralTwoGroup {
         let nw = self.prior_hdr.eval_u_f64_buf(src, &mut u_w_buf)?;
         let mut qu_y = [0.0_f64; MAX_GROUP_OFFSETS + 1];
         let mut qu_w = [0.0_f64; MAX_GROUP_OFFSETS + 1];
-        let rest_y = self
-            .data_hdr
-            .eval_rest_and_qu_f64_buf(&u_y_buf[..ny], &mut qu_y);
-        let rest_w = self
-            .prior_hdr
-            .eval_rest_and_qu_f64_buf(&u_w_buf[..nw], &mut qu_w);
+        let Some(rest_y) =
+            self.data_hdr
+                .eval_rest_and_qu_checked_f64_buf(tau_y, &u_y_buf[..ny], &mut qu_y)
+        else {
+            return Ok(FastEval::Fallback);
+        };
+        let Some(rest_w) =
+            self.prior_hdr
+                .eval_rest_and_qu_checked_f64_buf(tau_w, &u_w_buf[..nw], &mut qu_w)
+        else {
+            return Ok(FastEval::Fallback);
+        };
 
         let c = ln_y + self.data_hdr.const_alpha - (tau_y * rest_y) * 0.5
             + ln_w
             + self.prior_hdr.const_alpha
             - (tau_w * rest_w) * 0.5;
         if !c.is_finite() {
-            return Ok((c, FastSlotGrads::new()));
+            return Ok(FastEval::Ok((c, FastSlotGrads::new())));
         }
 
         let mut quad = 0.0;
@@ -2062,20 +2404,23 @@ impl SpectralTwoGroup {
             for k in 0..d {
                 let lk = self.lam[k];
                 let dk = tau_y * lk + tau_w;
-                if !(dk > 0.0) || !dk.is_finite() {
+                if !(dk > 0.0) {
                     return Err(IrError::NotPositiveDefinite(format!(
                         "spectral eigenvalue {k} = {dk}"
                     )));
                 }
+                if !dk.is_finite() {
+                    return Ok(FastEval::Fallback);
+                }
                 let b0k = self.bt_data[k];
-                let bk = tau_y * b0k;
-                let bk_sq = bk * bk;
-                quad += bk_sq / dk;
+                let sqrt_d = dk.sqrt();
+                let s = (tau_y / sqrt_d) * b0k;
+                quad += s * s;
                 log_det += dk.ln();
                 let inv_d = 1.0 / dk;
-                let bk_inv_d = bk * inv_d;
-                let term = bk_inv_d * bk_inv_d + inv_d;
-                d_ty_quad += bk_inv_d * b0k;
+                let bk_div_d = (tau_y / dk) * b0k;
+                let term = bk_div_d * bk_div_d + inv_d;
+                d_ty_quad += bk_div_d * b0k;
                 d_ty_p += lk * term;
                 d_tw_p += term;
             }
@@ -2097,10 +2442,13 @@ impl SpectralTwoGroup {
             for k in 0..d {
                 let lk = self.lam[k];
                 let dk = tau_y * lk + tau_w;
-                if !(dk > 0.0) || !dk.is_finite() {
+                if !(dk > 0.0) {
                     return Err(IrError::NotPositiveDefinite(format!(
                         "spectral eigenvalue {k} = {dk}"
                     )));
+                }
+                if !dk.is_finite() {
+                    return Ok(FastEval::Fallback);
                 }
                 let mut bk = 0.0;
                 for t in 0..ny {
@@ -2115,23 +2463,25 @@ impl SpectralTwoGroup {
                         bk += coef_w[t] * v;
                     }
                 }
-                quad += (bk * bk) / dk;
+                let sqrt_d = dk.sqrt();
+                let s = bk / sqrt_d;
+                quad += s * s;
                 log_det += dk.ln();
                 let inv_d = 1.0 / dk;
-                let bk_inv_d = bk * inv_d;
-                let term = bk_inv_d * bk_inv_d + inv_d;
+                let bk_div_d = bk / dk;
+                let term = bk_div_d * bk_div_d + inv_d;
                 d_ty_p += lk * term;
                 d_tw_p += term;
                 for t in 0..ny {
                     let v = self.bt_data[t * d + k];
                     if v != 0.0 {
-                        d_cy[t] += bk_inv_d * v;
+                        d_cy[t] += bk_div_d * v;
                     }
                 }
                 for t in 0..nw {
                     let v = self.bt_prior[t * d + k];
                     if v != 0.0 {
-                        d_cw[t] += bk_inv_d * v;
+                        d_cw[t] += bk_div_d * v;
                     }
                 }
             }
@@ -2154,6 +2504,14 @@ impl SpectralTwoGroup {
         #[allow(clippy::cast_precision_loss)]
         let df = d as f64;
         let value = c + quad * 0.5 + df * HALF_LN_2PI - log_det * 0.5;
+        if !value.is_finite()
+            || !d_tau_y.is_finite()
+            || !d_tau_w.is_finite()
+            || !d_u_y[1..ny].iter().all(|v| v.is_finite())
+            || !d_u_w[1..nw].iter().all(|v| v.is_finite())
+        {
+            return Ok(FastEval::Fallback);
+        }
 
         let mut grads = FastSlotGrads::new();
         self.data_hdr
@@ -2168,7 +2526,7 @@ impl SpectralTwoGroup {
         for (idx, expr) in self.prior_hdr.offsets.iter().enumerate() {
             expr.reverse_accum(src, d_u_w[1 + idx], &mut grads)?;
         }
-        Ok((value, grads))
+        Ok(FastEval::Ok((value, grads)))
     }
 
     /// Exact `O(d^2)` spectral back-sampling with zero Cholesky:
@@ -2317,24 +2675,66 @@ fn find_components_excluding(adj: &[Vec<usize>], excluded: &[bool]) -> Vec<Vec<u
     comps
 }
 
+#[allow(clippy::too_many_lines)]
 fn try_build_block_arrowhead(form: &HoistedForm) -> Option<BlockArrowhead> {
     let d = form.dim;
     if d < 2 {
         return None;
     }
-    // Build undirected adjacency graph of combined sparsity pattern across all groups.
+    // Build undirected adjacency graph of combined sparsity pattern in O(nnz) across all groups.
     let mut adj: Vec<Vec<usize>> = vec![Vec::new(); d];
-    for i in 0..d {
-        for j in (i + 1)..d {
-            let nonzero = form
-                .groups
-                .iter()
-                .any(|g| g.gram[i * d + j] != 0.0 || g.gram[j * d + i] != 0.0);
-            if nonzero {
-                adj[i].push(j);
-                adj[j].push(i);
+    let mut coord_groups: Vec<Vec<usize>> = vec![Vec::new(); d];
+    for (gi, g) in form.groups.iter().enumerate() {
+        match &g.mat {
+            GroupMat::Diagonal(diag) => {
+                for &(i, _) in diag {
+                    coord_groups[i].push(gi);
+                }
+            }
+            GroupMat::Sparse { diag, lower } => {
+                for &(i, _) in diag {
+                    coord_groups[i].push(gi);
+                }
+                for &(i, j, _) in lower {
+                    adj[i].push(j);
+                    adj[j].push(i);
+                    coord_groups[i].push(gi);
+                    coord_groups[j].push(gi);
+                }
+            }
+            GroupMat::Dense(gram) => {
+                for i in 0..d {
+                    let mut touched = gram[i * d + i] != 0.0;
+                    for j in 0..i {
+                        if gram[i * d + j] != 0.0 || gram[j * d + i] != 0.0 {
+                            adj[i].push(j);
+                            adj[j].push(i);
+                            touched = true;
+                            coord_groups[j].push(gi);
+                        }
+                    }
+                    if touched {
+                        coord_groups[i].push(gi);
+                    }
+                }
             }
         }
+        if !g.lin_basis.is_empty() {
+            let n_u = g.header.n_u();
+            for k in 0..d {
+                if (0..n_u).any(|t| g.lin_basis[t * d + k] != 0.0) {
+                    coord_groups[k].push(gi);
+                }
+            }
+        }
+    }
+    for nbrs in &mut adj {
+        nbrs.sort_unstable();
+        nbrs.dedup();
+    }
+    for gs in &mut coord_groups {
+        gs.sort_unstable();
+        gs.dedup();
     }
 
     let mut is_hub = vec![false; d];
@@ -2395,19 +2795,27 @@ fn try_build_block_arrowhead(form: &HoistedForm) -> Option<BlockArrowhead> {
     let mut g_bb_flat = Vec::new();
     let mut c_bh_flat = Vec::new();
     let mut b_lin_flat = Vec::new();
+    let mut cand_groups: Vec<usize> = Vec::new();
 
     for comp in comps {
         let b_dim = comp.len();
         let coord_off = block_coords_flat.len();
         block_coords_flat.extend_from_slice(&comp);
         let bg_start = bg_entries.len();
-        for (gi, g) in form.groups.iter().enumerate() {
+        cand_groups.clear();
+        for &c in &comp {
+            cand_groups.extend_from_slice(&coord_groups[c]);
+        }
+        cand_groups.sort_unstable();
+        cand_groups.dedup();
+        for &gi in &cand_groups {
+            let g = &form.groups[gi];
             let n_u = g.header.n_u();
             let mut has_g = false;
             for r in 0..b_dim {
                 let cr = comp[r];
                 for c in 0..b_dim {
-                    if g.gram[cr * d + comp[c]] != 0.0 {
+                    if g.mat.get(d, cr, comp[c]) != 0.0 {
                         has_g = true;
                         break;
                     }
@@ -2421,7 +2829,7 @@ fn try_build_block_arrowhead(form: &HoistedForm) -> Option<BlockArrowhead> {
                 for r in 0..b_dim {
                     let cr = comp[r];
                     for h in 0..h_dim {
-                        if g.gram[cr * d + hub_coords[h]] != 0.0 {
+                        if g.mat.get(d, cr, hub_coords[h]) != 0.0 {
                             has_c = true;
                             break;
                         }
@@ -2432,15 +2840,17 @@ fn try_build_block_arrowhead(form: &HoistedForm) -> Option<BlockArrowhead> {
                 }
             }
             let mut has_b = false;
-            for t in 0..n_u {
-                for r in 0..b_dim {
-                    if g.lin_basis[t * d + comp[r]] != 0.0 {
-                        has_b = true;
+            if !g.lin_basis.is_empty() {
+                for t in 0..n_u {
+                    for r in 0..b_dim {
+                        if g.lin_get(d, t, comp[r]) != 0.0 {
+                            has_b = true;
+                            break;
+                        }
+                    }
+                    if has_b {
                         break;
                     }
-                }
-                if has_b {
-                    break;
                 }
             }
             if has_g || has_c || has_b {
@@ -2449,7 +2859,7 @@ fn try_build_block_arrowhead(form: &HoistedForm) -> Option<BlockArrowhead> {
                     for r in 0..b_dim {
                         let cr = comp[r];
                         for c in 0..b_dim {
-                            g_bb_flat.push(g.gram[cr * d + comp[c]]);
+                            g_bb_flat.push(g.mat.get(d, cr, comp[c]));
                         }
                     }
                 }
@@ -2458,7 +2868,7 @@ fn try_build_block_arrowhead(form: &HoistedForm) -> Option<BlockArrowhead> {
                     for r in 0..b_dim {
                         let cr = comp[r];
                         for h in 0..h_dim {
-                            c_bh_flat.push(g.gram[cr * d + hub_coords[h]]);
+                            c_bh_flat.push(g.mat.get(d, cr, hub_coords[h]));
                         }
                     }
                 }
@@ -2466,7 +2876,7 @@ fn try_build_block_arrowhead(form: &HoistedForm) -> Option<BlockArrowhead> {
                 if has_b {
                     for t in 0..n_u {
                         for r in 0..b_dim {
-                            b_lin_flat.push(g.lin_basis[t * d + comp[r]]);
+                            b_lin_flat.push(g.lin_get(d, t, comp[r]));
                         }
                     }
                 }
@@ -2492,33 +2902,43 @@ fn try_build_block_arrowhead(form: &HoistedForm) -> Option<BlockArrowhead> {
 
     let mut hub_groups = Vec::new();
     if h_dim > 0 {
-        for (gi, g) in form.groups.iter().enumerate() {
+        cand_groups.clear();
+        for &hc in &hub_coords {
+            cand_groups.extend_from_slice(&coord_groups[hc]);
+        }
+        cand_groups.sort_unstable();
+        cand_groups.dedup();
+        for &gi in &cand_groups {
+            let g = &form.groups[gi];
             let n_u = g.header.n_u();
             let mut g_hh = vec![0.0; h_dim * h_dim];
             let mut has_g = false;
             for r in 0..h_dim {
                 let cr = hub_coords[r];
                 for c in 0..h_dim {
-                    let v = g.gram[cr * d + hub_coords[c]];
+                    let v = g.mat.get(d, cr, hub_coords[c]);
                     if v != 0.0 {
                         g_hh[r * h_dim + c] = v;
                         has_g = true;
                     }
                 }
             }
-            let mut b_lin = vec![0.0; n_u * h_dim];
+            let mut b_lin = Vec::new();
             let mut has_b = false;
-            for t in 0..n_u {
-                for r in 0..h_dim {
-                    let v = g.lin_basis[t * d + hub_coords[r]];
-                    if v != 0.0 {
-                        b_lin[t * h_dim + r] = v;
-                        has_b = true;
+            if !g.lin_basis.is_empty() {
+                b_lin.resize(n_u * h_dim, 0.0);
+                for t in 0..n_u {
+                    for r in 0..h_dim {
+                        let v = g.lin_get(d, t, hub_coords[r]);
+                        if v != 0.0 {
+                            b_lin[t * h_dim + r] = v;
+                            has_b = true;
+                        }
                     }
                 }
-            }
-            if !has_b {
-                b_lin.clear();
+                if !has_b {
+                    b_lin.clear();
+                }
             }
             if has_g || has_b {
                 hub_groups.push(ArrowheadHubGroup {
@@ -2528,6 +2948,11 @@ fn try_build_block_arrowhead(form: &HoistedForm) -> Option<BlockArrowhead> {
                 });
             }
         }
+    }
+
+    let flat_bytes = (g_bb_flat.len() + c_bh_flat.len() + b_lin_flat.len()) * size_of::<f64>();
+    if flat_bytes > MAX_FAST_PATH_BYTES {
+        return None;
     }
 
     let all_b2_h2 = h_dim == 2 && blocks.iter().all(|b| b.b_dim == 2);
@@ -2685,7 +3110,7 @@ thread_local! {
 }
 
 impl BlockArrowhead {
-    fn eval_generic<T: Real>(&self, src: &dyn SlotSource<T>) -> IrResult<T> {
+    fn eval_generic<T: Real>(&self, src: &dyn SlotSource<T>) -> IrResult<FastEval<T>> {
         let k_groups = self.headers.len();
         let mut taus = Vec::with_capacity(k_groups);
         let mut coefs: Vec<Vec<T>> = Vec::with_capacity(k_groups);
@@ -2693,14 +3118,16 @@ impl BlockArrowhead {
         for hdr in &self.headers {
             let (tau, ln_norm) = hdr.prec.eval(src)?;
             let u = hdr.eval_u(src)?;
-            let rest = hdr.eval_rest(&u);
+            let Some(rest) = hdr.eval_rest_checked(&tau, &u) else {
+                return Ok(FastEval::Fallback);
+            };
             c = c + ln_norm + T::cst(hdr.const_alpha) - (tau.clone() * rest).scale(0.5);
             let cu: Vec<T> = u.iter().map(|ut| tau.clone() * ut.clone()).collect();
             taus.push(tau);
             coefs.push(cu);
         }
         if !c.value().is_finite() {
-            return Ok(c);
+            return Ok(FastEval::Ok(c));
         }
 
         let h_dim = self.hub_coords.len();
@@ -2820,11 +3247,13 @@ impl BlockArrowhead {
 
         #[allow(clippy::cast_precision_loss)]
         let df = self.dim as f64;
-        Ok(c + quad.scale(0.5) + T::cst(df * HALF_LN_2PI) - log_det.scale(0.5))
+        Ok(FastEval::Ok(
+            c + quad.scale(0.5) + T::cst(df * HALF_LN_2PI) - log_det.scale(0.5),
+        ))
     }
 
     #[allow(clippy::too_many_lines)]
-    fn eval_val_grad(&self, src: &dyn SlotSource<f64>) -> IrResult<(f64, FastSlotGrads)> {
+    fn eval_val_grad(&self, src: &dyn SlotSource<f64>) -> IrResult<FastEval<(f64, FastSlotGrads)>> {
         FAST_SCRATCH.with(|cell| {
             let mut scratch = cell.borrow_mut();
             self.eval_val_grad_with_scratch(src, &mut scratch)
@@ -2836,7 +3265,7 @@ impl BlockArrowhead {
         &self,
         src: &dyn SlotSource<f64>,
         scratch: &mut FastScratch,
-    ) -> IrResult<(f64, FastSlotGrads)> {
+    ) -> IrResult<FastEval<(f64, FastSlotGrads)>> {
         let k_groups = self.headers.len();
         scratch.taus.clear();
         scratch.raws.clear();
@@ -2852,7 +3281,10 @@ impl BlockArrowhead {
             let mut u_buf = [0.0_f64; MAX_GROUP_OFFSETS + 1];
             let nu = hdr.eval_u_f64_buf(src, &mut u_buf)?;
             let mut qu = [0.0_f64; MAX_GROUP_OFFSETS + 1];
-            let rest = hdr.eval_rest_and_qu_f64_buf(&u_buf[..nu], &mut qu);
+            let Some(rest) = hdr.eval_rest_and_qu_checked_f64_buf(tau, &u_buf[..nu], &mut qu)
+            else {
+                return Ok(FastEval::Fallback);
+            };
             c = c + ln_norm + hdr.const_alpha - (tau * rest) * 0.5;
             scratch.d_tau[gi] -= 0.5 * rest;
             let mut du = [0.0_f64; MAX_GROUP_OFFSETS + 1];
@@ -2870,7 +3302,7 @@ impl BlockArrowhead {
             scratch.d_u.push(du);
         }
         if !c.is_finite() {
-            return Ok((c, FastSlotGrads::new()));
+            return Ok(FastEval::Ok((c, FastSlotGrads::new())));
         }
 
         let taus = &scratch.taus;
@@ -3091,7 +3523,7 @@ impl BlockArrowhead {
                     expr.reverse_accum(src, d_u[gi][1 + idx], &mut grads)?;
                 }
             }
-            return Ok((value, grads));
+            return Ok(FastEval::Ok((value, grads)));
         }
 
         let h_dim = self.hub_coords.len();
@@ -3436,7 +3868,7 @@ impl BlockArrowhead {
                 expr.reverse_accum(src, d_u[gi][1 + idx], &mut grads)?;
             }
         }
-        Ok((value, grads))
+        Ok(FastEval::Ok((value, grads)))
     }
 
     /// Exact `O(J b^3 + H^3)` hierarchical block back-sampling:
@@ -3659,12 +4091,63 @@ impl BlockArrowhead {
 enum GroupMat {
     Diagonal(Vec<(usize, f64)>),
     Sparse {
-        /// Diagonal entries `(i, val)`.
+        /// Diagonal entries `(i, val)`, sorted by `i`.
         diag: Vec<(usize, f64)>,
-        /// Strictly lower-triangle entries `(i, j, val)` with `i > j`.
+        /// Strictly lower-triangle entries `(i, j, val)` with `i > j`, sorted by `(i, j)`.
         lower: Vec<(usize, usize, f64)>,
     },
     Dense(Vec<f64>),
+}
+
+impl GroupMat {
+    #[inline]
+    fn get(&self, d: usize, i: usize, j: usize) -> f64 {
+        match self {
+            Self::Diagonal(diag) => {
+                if i != j {
+                    return 0.0;
+                }
+                diag.binary_search_by_key(&i, |&(idx, _)| idx)
+                    .map_or(0.0, |pos| diag[pos].1)
+            }
+            Self::Sparse { diag, lower } => {
+                if i == j {
+                    diag.binary_search_by_key(&i, |&(idx, _)| idx)
+                        .map_or(0.0, |pos| diag[pos].1)
+                } else {
+                    let (r, c) = if i > j { (i, j) } else { (j, i) };
+                    lower
+                        .binary_search_by_key(&(r, c), |&(ri, ci, _)| (ri, ci))
+                        .map_or(0.0, |pos| lower[pos].2)
+                }
+            }
+            Self::Dense(gram) => gram[i * d + j],
+        }
+    }
+
+    fn to_dense(&self, d: usize) -> Vec<f64> {
+        match self {
+            Self::Dense(gram) => gram.clone(),
+            Self::Diagonal(diag) => {
+                let mut out = vec![0.0; d * d];
+                for &(i, v) in diag {
+                    out[i * d + i] = v;
+                }
+                out
+            }
+            Self::Sparse { diag, lower } => {
+                let mut out = vec![0.0; d * d];
+                for &(i, v) in diag {
+                    out[i * d + i] = v;
+                }
+                for &(i, j, v) in lower {
+                    out[i * d + j] = v;
+                    out[j * d + i] = v;
+                }
+                out
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -3709,27 +4192,26 @@ fn classify_group_mat(gram: &[f64], d: usize) -> GroupMat {
     }
 }
 
-fn build_multigroup(form: HoistedForm) -> HoistedMultiGroup {
+fn build_multigroup(form: HoistedForm) -> Option<HoistedMultiGroup> {
     let d = form.dim;
+    // Bound thread-local dense scratch (`mg_p` + `mg_li` = 2 * d^2 * 8 bytes).
+    let scratch_bytes = d.checked_mul(d)?.checked_mul(2 * size_of::<f64>())?;
+    if scratch_bytes > MAX_FAST_PATH_BYTES {
+        return None;
+    }
     let mut groups = Vec::with_capacity(form.groups.len());
     let mut dense_indices = Vec::new();
     let mut any_sparse = false;
     for (gi, g) in form.groups.into_iter().enumerate() {
-        let mat = classify_group_mat(&g.gram, d);
-        match &mat {
+        match &g.mat {
             GroupMat::Dense(_) => dense_indices.push(gi),
             GroupMat::Sparse { .. } => any_sparse = true,
             GroupMat::Diagonal(_) => {}
         }
-        let lin_basis = if g.lin_basis.iter().all(|&x| x == 0.0) {
-            Vec::new()
-        } else {
-            g.lin_basis
-        };
         groups.push(MultiGroupEntry {
             header: g.header,
-            mat,
-            lin_basis,
+            mat: g.mat,
+            lin_basis: g.lin_basis,
         });
     }
     let unique_dense_group = if dense_indices.len() == 1 {
@@ -3738,16 +4220,17 @@ fn build_multigroup(form: HoistedForm) -> HoistedMultiGroup {
         None
     };
     let only_diag_others = dense_indices.len() <= 1 && !any_sparse;
-    HoistedMultiGroup {
+    Some(HoistedMultiGroup {
         dim: d,
         groups,
         unique_dense_group,
         only_diag_others,
-    }
+    })
 }
 
-/// Auto-vectorizing lower-triangle `f64` Cholesky (`A = L L^T`, leaves upper triangle untouched
-/// for `d < 48`; dispatches to `linalg::cholesky_f64` / `faer::Par::Seq` for `d >= 48`).
+/// Lower-triangle `f64` Cholesky (`A = L L^T`), delegating directly to [`linalg::cholesky_f64`]
+/// (which dispatches to `faer::Par::Seq` for `n >= 32` when `faer` is enabled and zeroes the
+/// strict upper triangle).
 #[inline]
 fn fast_cholesky_f64(a: &mut [f64], n: usize) -> IrResult<()> {
     linalg::cholesky_f64(a, n)
@@ -3868,7 +4351,7 @@ impl HoistedMultiGroup {
         Ok(())
     }
 
-    fn eval_generic<T: Real>(&self, src: &dyn SlotSource<T>) -> IrResult<T> {
+    fn eval_generic<T: Real>(&self, src: &dyn SlotSource<T>) -> IrResult<FastEval<T>> {
         let d = self.dim;
         let mut p = vec![T::cst(0.0); d * d];
         let mut b = vec![T::cst(0.0); d];
@@ -3877,7 +4360,9 @@ impl HoistedMultiGroup {
         for g in &self.groups {
             let (tau, ln_norm) = g.header.prec.eval(src)?;
             let u = g.header.eval_u(src)?;
-            let rest = g.header.eval_rest(&u);
+            let Some(rest) = g.header.eval_rest_checked(&tau, &u) else {
+                return Ok(FastEval::Fallback);
+            };
             c = c + ln_norm + T::cst(g.header.const_alpha) - (tau.clone() * rest).scale(0.5);
             match &g.mat {
                 GroupMat::Diagonal(diag) => {
@@ -3923,15 +4408,15 @@ impl HoistedMultiGroup {
             }
         }
         if !c.value().is_finite() {
-            return Ok(c);
+            return Ok(FastEval::Ok(c));
         }
         T::cholesky(&mut p, d)?;
         linalg::solve_lower(&p, d, &mut b);
-        Ok(log_z_from_factor(c, &b, &p, d))
+        Ok(FastEval::Ok(log_z_from_factor(c, &b, &p, d)))
     }
 
     #[allow(clippy::too_many_lines)]
-    fn eval_val_grad(&self, src: &dyn SlotSource<f64>) -> IrResult<(f64, FastSlotGrads)> {
+    fn eval_val_grad(&self, src: &dyn SlotSource<f64>) -> IrResult<FastEval<(f64, FastSlotGrads)>> {
         FAST_SCRATCH.with(|cell| {
             let mut scratch = cell.borrow_mut();
             self.eval_val_grad_with_scratch(src, &mut scratch)
@@ -3943,7 +4428,7 @@ impl HoistedMultiGroup {
         &self,
         src: &dyn SlotSource<f64>,
         scratch: &mut FastScratch,
-    ) -> IrResult<(f64, FastSlotGrads)> {
+    ) -> IrResult<FastEval<(f64, FastSlotGrads)>> {
         let d = self.dim;
         let dd = d * d;
         let k_groups = self.groups.len();
@@ -3973,7 +4458,12 @@ impl HoistedMultiGroup {
             let mut u_buf = [0.0_f64; MAX_GROUP_OFFSETS + 1];
             let nu = g.header.eval_u_f64_buf(src, &mut u_buf)?;
             let mut qu = [0.0_f64; MAX_GROUP_OFFSETS + 1];
-            let rest = g.header.eval_rest_and_qu_f64_buf(&u_buf[..nu], &mut qu);
+            let Some(rest) = g
+                .header
+                .eval_rest_and_qu_checked_f64_buf(tau, &u_buf[..nu], &mut qu)
+            else {
+                return Ok(FastEval::Fallback);
+            };
             c = c + ln_norm + g.header.const_alpha - (tau * rest) * 0.5;
             scratch.d_tau[gi] -= 0.5 * rest;
             let mut du = [0.0_f64; MAX_GROUP_OFFSETS + 1];
@@ -4022,7 +4512,7 @@ impl HoistedMultiGroup {
         }
 
         if !c.is_finite() {
-            return Ok((c, FastSlotGrads::new()));
+            return Ok(FastEval::Ok((c, FastSlotGrads::new())));
         }
 
         fast_cholesky_f64(p, d)?;
@@ -4176,7 +4666,7 @@ impl HoistedMultiGroup {
                 expr.reverse_accum(src, d_u[gi][1 + idx], &mut grads)?;
             }
         }
-        Ok((value, grads))
+        Ok(FastEval::Ok((value, grads)))
     }
 
     fn conditional(&self, src: &dyn SlotSource<f64>) -> IrResult<(Vec<f64>, Vec<f64>)> {
@@ -4220,81 +4710,77 @@ impl HoistedMultiGroup {
 // ---------------------------------------------------------------------------------------
 
 #[derive(Clone, Debug)]
-enum CompiledFastPath {
+enum CompiledFastPathInner {
     SpectralTwoGroup(SpectralTwoGroup),
     BlockArrowhead(BlockArrowhead),
     MultiGroup(HoistedMultiGroup),
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct CompiledFastPath(CompiledFastPathInner);
+
 impl CompiledFastPath {
     const fn kind_name(&self) -> &'static str {
-        match self {
-            Self::SpectralTwoGroup(_) => "spectral_2group",
-            Self::BlockArrowhead(_) => "block_arrowhead",
-            Self::MultiGroup(_) => "multigroup_hoisted",
+        match &self.0 {
+            CompiledFastPathInner::SpectralTwoGroup(_) => "spectral_2group",
+            CompiledFastPathInner::BlockArrowhead(_) => "block_arrowhead",
+            CompiledFastPathInner::MultiGroup(_) => "multigroup_hoisted",
         }
     }
 
-    fn compile(spec: &GaussianMarginalSpec) -> Option<Self> {
+    pub(crate) fn compile(spec: &GaussianMarginalSpec) -> Option<Self> {
         let form = extract_hoisted_form(spec)?;
         // Priority:
-        // 1. Spectral 2-Group when K == 2 (and not a large block-arrowhead with >= 16 blocks).
+        // 1. Spectral 2-Group when K == 2 (and d <= 256).
         // 2. Block-Arrowhead Schur when leaf blocks b_j <= 8 and hub H <= 16.
         // 3. Pre-Hoisted Multi-Group with diagonal-inverse trace identity.
         if form.groups.len() == 2
             && form.dim <= 256
             && let Some(sp) = try_build_spectral(&form)
         {
-            return Some(Self::SpectralTwoGroup(sp));
+            return Some(Self(CompiledFastPathInner::SpectralTwoGroup(sp)));
         }
         if let Some(ba) = try_build_block_arrowhead(&form) {
-            return Some(Self::BlockArrowhead(ba));
+            return Some(Self(CompiledFastPathInner::BlockArrowhead(ba)));
         }
-        Some(Self::MultiGroup(build_multigroup(form)))
+        build_multigroup(form).map(|mg| Self(CompiledFastPathInner::MultiGroup(mg)))
     }
 
-    fn eval_generic<T: Real>(&self, src: &dyn SlotSource<T>) -> IrResult<T> {
-        match self {
-            Self::SpectralTwoGroup(sp) => sp.eval_generic(src),
-            Self::BlockArrowhead(ba) => ba.eval_generic(src),
-            Self::MultiGroup(mg) => mg.eval_generic(src),
-        }
-    }
-
-    fn eval_val_grad(&self, src: &dyn SlotSource<f64>) -> IrResult<(f64, FastSlotGrads)> {
-        match self {
-            Self::SpectralTwoGroup(sp) => sp.eval_val_grad(src),
-            Self::BlockArrowhead(ba) => ba.eval_val_grad(src),
-            Self::MultiGroup(mg) => mg.eval_val_grad(src),
+    fn eval_generic<T: Real>(&self, src: &dyn SlotSource<T>) -> IrResult<FastEval<T>> {
+        match &self.0 {
+            CompiledFastPathInner::SpectralTwoGroup(sp) => sp.eval_generic(src),
+            CompiledFastPathInner::BlockArrowhead(ba) => ba.eval_generic(src),
+            CompiledFastPathInner::MultiGroup(mg) => mg.eval_generic(src),
         }
     }
 
-    fn sample_conditional(
+    fn eval_val_grad(&self, src: &dyn SlotSource<f64>) -> IrResult<FastEval<(f64, FastSlotGrads)>> {
+        match &self.0 {
+            CompiledFastPathInner::SpectralTwoGroup(sp) => sp.eval_val_grad(src),
+            CompiledFastPathInner::BlockArrowhead(ba) => ba.eval_val_grad(src),
+            CompiledFastPathInner::MultiGroup(mg) => mg.eval_val_grad(src),
+        }
+    }
+
+    pub(crate) fn sample_conditional(
         &self,
         src: &dyn SlotSource<f64>,
         rng: &mut Substream,
     ) -> IrResult<Vec<f64>> {
-        match self {
-            Self::SpectralTwoGroup(sp) => sp.sample_conditional(src, rng),
-            Self::BlockArrowhead(ba) => ba.sample_conditional(src, rng),
-            Self::MultiGroup(mg) => mg.sample_conditional(src, rng),
+        match &self.0 {
+            CompiledFastPathInner::SpectralTwoGroup(sp) => sp.sample_conditional(src, rng),
+            CompiledFastPathInner::BlockArrowhead(ba) => ba.sample_conditional(src, rng),
+            CompiledFastPathInner::MultiGroup(mg) => mg.sample_conditional(src, rng),
         }
     }
 }
 
-/// Fast O(1) structural + content fingerprint for caching compiled fast paths per
-/// `GaussianMarginalSpec` without modifying its serialized fields.
+/// Complete 128-bit content hash (no pointer addresses, no sampling).
+/// Used as a fast pre-filter before exact bit-level full structural equality verification.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-struct SpecCacheKey {
-    spec_ptr: usize,
-    members_ptr: usize,
-    members_len: usize,
-    forms_ptr: usize,
-    names_ptr: usize,
-    dim: usize,
-    hoisted: bool,
-    hash1: u64,
-    hash2: u64,
+struct SpecHash128 {
+    h1: u64,
+    h2: u64,
 }
 
 #[inline]
@@ -4309,202 +4795,410 @@ fn mix64_alt(h: &mut u64, x: u64) {
     *h = h.rotate_right(31).wrapping_mul(0xBF58_476D_1CE4_E5B9);
 }
 
-fn hash_member_sample(m: &FactorNode, form: &MemberForm, h1: &mut u64, h2: &mut u64) {
-    mix64(h1, m.tape.nodes.as_ptr() as usize as u64);
-    mix64_alt(h2, m.tape.nodes.len() as u64);
-    mix64(h1, m.label.as_ptr() as usize as u64);
-    mix64_alt(h2, m.label.len() as u64);
+#[inline]
+fn mix_f64_slice(xs: &[f64], h1: &mut u64, h2: &mut u64) {
+    mix64(h1, xs.len() as u64);
+    mix64_alt(h2, xs.len() as u64);
+    for &x in xs {
+        let bits = x.to_bits();
+        mix64(h1, bits);
+        mix64_alt(h2, bits);
+    }
+}
+
+#[inline]
+fn f64_bits_eq(a: f64, b: f64) -> bool {
+    a.to_bits() == b.to_bits()
+}
+
+#[inline]
+fn f64_slice_bits_eq(a: &[f64], b: &[f64]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(&x, &y)| x.to_bits() == y.to_bits())
+}
+
+fn tnode_bits_eq(a: &TNode, b: &TNode) -> bool {
+    match (*a, *b) {
+        (TNode::Const(x), TNode::Const(y)) => f64_bits_eq(x, y),
+        (TNode::Slot(x), TNode::Slot(y)) => x == y,
+        (TNode::Hole, TNode::Hole) => true,
+        (TNode::Un(op1, a1), TNode::Un(op2, a2)) => op1 == op2 && a1 == a2,
+        (TNode::Bin(op1, a1, b1), TNode::Bin(op2, a2, b2)) => op1 == op2 && a1 == a2 && b1 == b2,
+        _ => false,
+    }
+}
+
+fn affine_eq(a: &crate::graph::AffineForm, b: &crate::graph::AffineForm) -> bool {
+    a.offset == b.offset && a.terms == b.terms
+}
+
+fn scalar_family_bits_eq(a: &ScalarFamily, b: &ScalarFamily) -> bool {
+    match (a, b) {
+        (ScalarFamily::Normal, ScalarFamily::Normal)
+        | (ScalarFamily::StdNormal, ScalarFamily::StdNormal) => true,
+        (
+            ScalarFamily::Wiener {
+                rt: rt1,
+                boundary: b1,
+            },
+            ScalarFamily::Wiener {
+                rt: rt2,
+                boundary: b2,
+            },
+        ) => f64_bits_eq(*rt1, *rt2) && b1 == b2,
+        _ => false,
+    }
+}
+
+fn member_form_bits_eq(a: &MemberForm, b: &MemberForm) -> bool {
+    match (a, b) {
+        (MemberForm::Scalar { r: r1, family: f1 }, MemberForm::Scalar { r: r2, family: f2 }) => {
+            affine_eq(r1, r2) && scalar_family_bits_eq(f1, f2)
+        }
+        (MemberForm::LinearGaussian { cols: c1 }, MemberForm::LinearGaussian { cols: c2 }) => {
+            c1 == c2
+        }
+        (MemberForm::Mvn { r: r1 }, MemberForm::Mvn { r: r2 }) => {
+            r1.len() == r2.len() && r1.iter().zip(r2).all(|(x, y)| affine_eq(x, y))
+        }
+        _ => false,
+    }
+}
+
+fn factor_kind_bits_eq(a: &FactorKind, b: &FactorKind) -> bool {
+    match (a, b) {
+        (FactorKind::Normal, FactorKind::Normal)
+        | (FactorKind::StdNormal, FactorKind::StdNormal) => true,
+        (
+            FactorKind::WienerFirstPassage {
+                rt: rt1,
+                boundary: b1,
+            },
+            FactorKind::WienerFirstPassage {
+                rt: rt2,
+                boundary: b2,
+            },
+        ) => f64_bits_eq(*rt1, *rt2) && b1 == b2,
+        (FactorKind::LinearGaussian(l1), FactorKind::LinearGaussian(l2)) => {
+            l1.n == l2.n
+                && l1.p == l2.p
+                && l1.offset == l2.offset
+                && l1.noise == l2.noise
+                && f64_slice_bits_eq(&l1.y, &l2.y)
+                && f64_slice_bits_eq(&l1.design, &l2.design)
+                && match (&l1.hoisted, &l2.hoisted) {
+                    (None, None) => true,
+                    (Some(h1), Some(h2)) => {
+                        f64_slice_bits_eq(&h1.gram, &h2.gram)
+                            && f64_slice_bits_eq(&h1.aty, &h2.aty)
+                            && f64_slice_bits_eq(&h1.at1, &h2.at1)
+                            && f64_bits_eq(h1.yty, h2.yty)
+                            && f64_bits_eq(h1.sum_y, h2.sum_y)
+                    }
+                    _ => false,
+                }
+        }
+        (FactorKind::MultiNormalPrec(m1), FactorKind::MultiNormalPrec(m2)) => {
+            m1.d == m2.d
+                && match (&m1.prec, &m2.prec) {
+                    (PrecisionKind::Diagonal, PrecisionKind::Diagonal) => true,
+                    (
+                        PrecisionKind::DenseScaled {
+                            q0: q1,
+                            log_det_q0: l1,
+                        },
+                        PrecisionKind::DenseScaled {
+                            q0: q2,
+                            log_det_q0: l2,
+                        },
+                    ) => f64_bits_eq(*l1, *l2) && f64_slice_bits_eq(q1, q2),
+                    (
+                        PrecisionKind::SemiDefiniteScaled {
+                            q0: q1,
+                            rank: r1,
+                            log_pdet_q0: l1,
+                        },
+                        PrecisionKind::SemiDefiniteScaled {
+                            q0: q2,
+                            rank: r2,
+                            log_pdet_q0: l2,
+                        },
+                    ) => r1 == r2 && f64_bits_eq(*l1, *l2) && f64_slice_bits_eq(q1, q2),
+                    _ => false,
+                }
+        }
+        // Conservative miss for any unexpected member factor kind.
+        _ => false,
+    }
+}
+
+/// Exact bit-level structural equality across every field that influences `CompiledFastPath`.
+fn spec_structurally_eq(a: &GaussianMarginalSpec, b: &GaussianMarginalSpec) -> bool {
+    if a.dim != b.dim
+        || a.hoisted != b.hoisted
+        || a.members.len() != b.members.len()
+        || a.forms.len() != b.forms.len()
+    {
+        return false;
+    }
+    for (fa, fb) in a.forms.iter().zip(&b.forms) {
+        if !member_form_bits_eq(fa, fb) {
+            return false;
+        }
+    }
+    for (ma, mb) in a.members.iter().zip(&b.members) {
+        if ma.args != mb.args
+            || ma.tape.nodes.len() != mb.tape.nodes.len()
+            || !ma
+                .tape
+                .nodes
+                .iter()
+                .zip(&mb.tape.nodes)
+                .all(|(x, y)| tnode_bits_eq(x, y))
+            || !factor_kind_bits_eq(&ma.kind, &mb.kind)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn hash_member_full(m: &FactorNode, form: &MemberForm, h1: &mut u64, h2: &mut u64) {
+    mix64(h1, m.args.len() as u64);
     for &a in &m.args {
         mix64(h1, u64::from(a));
     }
-    for &s in &m.slots {
-        mix64_alt(h2, s as u64);
-    }
-    let nlen = m.tape.nodes.len();
-    if nlen > 0 {
-        for idx in [0, nlen / 2, nlen - 1] {
-            match m.tape.nodes[idx] {
-                TNode::Const(v) => {
-                    mix64(h1, v.to_bits());
-                    mix64_alt(h2, v.to_bits());
-                }
-                TNode::Slot(s) => mix64(h1, (s as u64) ^ 0x1111_0000),
-                TNode::Hole => mix64(h1, 0x2222_0000),
-                TNode::Un(_, a) => mix64(h1, 0x3333_0000_u64 | u64::from(a)),
-                TNode::Bin(op, a, b) => {
-                    mix64(
-                        h1,
-                        ((op as u64) << 40) | (u64::from(a) << 20) | u64::from(b),
-                    );
-                }
+    mix64_alt(h2, m.tape.nodes.len() as u64);
+    for node in &m.tape.nodes {
+        match *node {
+            TNode::Const(v) => {
+                let bits = v.to_bits();
+                mix64(h1, bits ^ 0x0101_0000);
+                mix64_alt(h2, bits);
+            }
+            TNode::Slot(s) => {
+                mix64(h1, (s as u64) ^ 0x1111_0000);
+                mix64_alt(h2, s as u64);
+            }
+            TNode::Hole => {
+                mix64(h1, 0x2222_0000);
+                mix64_alt(h2, 0x2222_0000);
+            }
+            TNode::Un(op, a) => {
+                let (tag, extra): (u64, u64) = match op {
+                    UnOp::Neg => (1, 0),
+                    UnOp::Abs => (2, 0),
+                    UnOp::Exp => (3, 0),
+                    UnOp::Ln => (4, 0),
+                    UnOp::Sqrt => (5, 0),
+                    UnOp::Square => (6, 0),
+                    UnOp::Recip => (7, 0),
+                    UnOp::Sin => (8, 0),
+                    UnOp::Cos => (9, 0),
+                    UnOp::Atan => (10, 0),
+                    UnOp::Ln1p => (11, 0),
+                    UnOp::Expm1 => (12, 0),
+                    UnOp::Softplus => (13, 0),
+                    UnOp::Sigmoid => (14, 0),
+                    UnOp::LogSigmoid => (15, 0),
+                    UnOp::Erf => (16, 0),
+                    UnOp::NormalLcdf => (17, 0),
+                    UnOp::NormalLccdf => (18, 0),
+                    UnOp::Lgamma => (19, 0),
+                    UnOp::PowI(n) => (20, u64::from(n.cast_unsigned())),
+                };
+                let v = (tag << 32) | u64::from(a) | 0x3333_0000_0000_0000;
+                mix64(h1, v);
+                mix64_alt(h2, extra ^ v);
+            }
+            TNode::Bin(op, a, b) => {
+                let v = ((op as u64) << 40) | (u64::from(a) << 20) | u64::from(b);
+                mix64(h1, v);
+                mix64_alt(h2, v);
             }
         }
     }
     match &m.kind {
+        FactorKind::Normal => mix64(h1, 0xA001),
+        FactorKind::StdNormal => mix64(h1, 0xA002),
+        FactorKind::WienerFirstPassage { rt, boundary } => {
+            mix64(h1, 0xA003);
+            mix64(h1, rt.to_bits());
+            mix64_alt(h2, *boundary as u64);
+        }
         FactorKind::LinearGaussian(lg) => {
+            mix64(h1, 0xA004);
             mix64(h1, lg.n as u64);
             mix64_alt(h2, lg.p as u64);
-            mix64(h1, lg.y.as_ptr() as usize as u64);
-            mix64_alt(h2, lg.design.as_ptr() as usize as u64);
-            if !lg.y.is_empty() {
-                mix64(h1, lg.y[0].to_bits());
-                mix64_alt(h2, lg.y[lg.y.len() / 2].to_bits());
-                mix64(h1, lg.y[lg.y.len() - 1].to_bits());
-            }
-            if !lg.design.is_empty() {
-                mix64(h1, lg.design[0].to_bits());
-                mix64_alt(h2, lg.design[lg.design.len() / 2].to_bits());
-                mix64(h1, lg.design[lg.design.len() - 1].to_bits());
-            }
+            mix64(h1, lg.offset as u64);
+            mix64_alt(h2, lg.noise as u64);
+            mix_f64_slice(&lg.y, h1, h2);
+            mix_f64_slice(&lg.design, h1, h2);
             if let Some(h) = &lg.hoisted {
+                mix64(h1, 1);
+                mix_f64_slice(&h.gram, h1, h2);
+                mix_f64_slice(&h.aty, h1, h2);
+                mix_f64_slice(&h.at1, h1, h2);
                 mix64(h1, h.yty.to_bits());
                 mix64_alt(h2, h.sum_y.to_bits());
+            } else {
+                mix64(h1, 0);
             }
         }
         FactorKind::MultiNormalPrec(mv) => {
+            mix64(h1, 0xA005);
             mix64(h1, mv.d as u64);
-            if let PrecisionKind::DenseScaled { q0, log_det_q0 }
-            | PrecisionKind::SemiDefiniteScaled {
-                q0,
-                log_pdet_q0: log_det_q0,
-                ..
-            } = &mv.prec
-            {
-                mix64(h1, log_det_q0.to_bits());
-                mix64_alt(h2, q0.as_ptr() as usize as u64);
-                if !q0.is_empty() {
-                    mix64(h1, q0[0].to_bits());
-                    mix64_alt(h2, q0[q0.len() - 1].to_bits());
+            match &mv.prec {
+                PrecisionKind::Diagonal => mix64_alt(h2, 1),
+                PrecisionKind::DenseScaled { q0, log_det_q0 } => {
+                    mix64_alt(h2, 2);
+                    mix64(h1, log_det_q0.to_bits());
+                    mix_f64_slice(q0, h1, h2);
+                }
+                PrecisionKind::SemiDefiniteScaled {
+                    q0,
+                    rank,
+                    log_pdet_q0,
+                } => {
+                    mix64_alt(h2, 3);
+                    mix64(h1, *rank as u64);
+                    mix64_alt(h2, log_pdet_q0.to_bits());
+                    mix_f64_slice(q0, h1, h2);
                 }
             }
         }
-        _ => {}
+        _ => mix64(h1, 0xAFFF),
     }
     match form {
-        MemberForm::Scalar { r, .. } => {
+        MemberForm::Scalar { r, family } => {
+            mix64(h1, 0xB001);
             mix64(h1, u64::from(r.offset));
             mix64_alt(h2, r.terms.len() as u64);
-            if let Some(&(k, c)) = r.terms.first() {
+            for &(k, c) in &r.terms {
                 mix64(h1, (k as u64) ^ (u64::from(c) << 32));
+            }
+            match family {
+                ScalarFamily::Normal => mix64_alt(h2, 1),
+                ScalarFamily::StdNormal => mix64_alt(h2, 2),
+                ScalarFamily::Wiener { rt, boundary } => {
+                    mix64_alt(h2, 3);
+                    mix64(h1, rt.to_bits());
+                    mix64_alt(h2, *boundary as u64);
+                }
             }
         }
         MemberForm::LinearGaussian { cols } => {
-            mix64(h1, cols.len() as u64);
-            if let Some(c0) = cols.first() {
-                mix64_alt(h2, c0.map_or(u64::MAX, |k| k as u64));
+            mix64(h1, 0xB002);
+            mix64_alt(h2, cols.len() as u64);
+            for c in cols {
+                mix64(h1, c.map_or(u64::MAX, |k| k as u64));
             }
         }
         MemberForm::Mvn { r } => {
-            mix64(h1, r.len() as u64);
+            mix64(h1, 0xB003);
+            mix64_alt(h2, r.len() as u64);
+            for ri in r {
+                mix64(h1, u64::from(ri.offset));
+                mix64_alt(h2, ri.terms.len() as u64);
+                for &(k, c) in &ri.terms {
+                    mix64(h1, (k as u64) ^ (u64::from(c) << 32));
+                }
+            }
         }
     }
 }
 
-fn cache_key(spec: &GaussianMarginalSpec) -> SpecCacheKey {
+fn hash_spec_full(spec: &GaussianMarginalSpec) -> SpecHash128 {
     let mut h1 = 0x243F_6A88_85A3_08D3_u64;
     let mut h2 = 0x1319_8A2E_0370_7344_u64;
-    let n = spec.members.len();
-    if n <= 32 {
-        for i in 0..n {
-            hash_member_sample(&spec.members[i], &spec.forms[i], &mut h1, &mut h2);
-        }
-    } else {
-        // Sample 16 evenly spaced members including first & last.
-        for s in 0..16 {
-            let idx = if s == 15 { n - 1 } else { (s * n) / 15 };
-            hash_member_sample(&spec.members[idx], &spec.forms[idx], &mut h1, &mut h2);
-        }
+    mix64(&mut h1, spec.dim as u64);
+    mix64_alt(&mut h2, u64::from(spec.hoisted));
+    mix64(&mut h1, spec.members.len() as u64);
+    mix64_alt(&mut h2, spec.forms.len() as u64);
+    for (m, form) in spec.members.iter().zip(&spec.forms) {
+        hash_member_full(m, form, &mut h1, &mut h2);
     }
-    if let Some(first) = spec.names.first() {
-        mix64(&mut h1, first.len() as u64);
-        if let Some(&b0) = first.as_bytes().first() {
-            mix64_alt(&mut h2, u64::from(b0));
-        }
-    }
-    if let Some(last) = spec.names.last() {
-        mix64(&mut h1, last.len() as u64);
-        if let Some(&b0) = last.as_bytes().last() {
-            mix64_alt(&mut h2, u64::from(b0));
-        }
-    }
-    SpecCacheKey {
-        spec_ptr: core::ptr::from_ref(spec) as usize,
-        members_ptr: spec.members.as_ptr() as usize,
-        members_len: n,
-        forms_ptr: spec.forms.as_ptr() as usize,
-        names_ptr: spec.names.as_ptr() as usize,
-        dim: spec.dim,
-        hoisted: spec.hoisted,
-        hash1: h1,
-        hash2: h2,
-    }
+    SpecHash128 { h1, h2 }
 }
 
 type FastPathCacheSlot = Option<Arc<CompiledFastPath>>;
+
+#[derive(Clone)]
+struct CachedFastPathEntry {
+    hash: SpecHash128,
+    snapshot: Arc<GaussianMarginalSpec>,
+    compiled: FastPathCacheSlot,
+}
 
 const TLS_CACHE_CAP: usize = 8;
 const GLOBAL_CACHE_CAP: usize = 64;
 
 thread_local! {
-    static TLS_FAST_PATH: RefCell<Vec<(SpecCacheKey, FastPathCacheSlot)>> =
+    static TLS_FAST_PATH: RefCell<Vec<CachedFastPathEntry>> =
         const { RefCell::new(Vec::new()) };
 }
 
-fn global_cache() -> &'static RwLock<Vec<(SpecCacheKey, FastPathCacheSlot)>> {
-    static CACHE: OnceLock<RwLock<Vec<(SpecCacheKey, FastPathCacheSlot)>>> = OnceLock::new();
+fn global_cache() -> &'static RwLock<Vec<CachedFastPathEntry>> {
+    static CACHE: OnceLock<RwLock<Vec<CachedFastPathEntry>>> = OnceLock::new();
     CACHE.get_or_init(|| RwLock::new(Vec::new()))
 }
 
-/// Borrow the cached compiled fast path from thread-local storage with ZERO atomic
-/// refcount operations on the hot path (falls through to the shared global cache once per
-/// thread per spec).
+/// Borrow the cached compiled fast path verified by full content hash AND exact bit-level
+/// structural equality against an owned snapshot (zero false hits under in-place mutation or
+/// allocator address reuse).
 fn with_fast_path<R>(
     spec: &GaussianMarginalSpec,
     f: impl FnOnce(Option<&CompiledFastPath>) -> R,
 ) -> R {
-    let key = cache_key(spec);
+    let hash = hash_spec_full(spec);
     let mut f = Some(f);
-    // L1: thread-local lock-free borrow (ZERO atomic refcount traffic across Rayon cores).
+    // L1: thread-local borrow verified by full structural equality.
     let tls_result = TLS_FAST_PATH.with(|cell| {
         let guard = cell.borrow();
         guard
             .iter()
-            .find(|(k, _)| *k == key)
-            .map(|(_, v)| (f.take().unwrap())(v.as_deref()))
+            .find(|e| e.hash == hash && spec_structurally_eq(spec, &e.snapshot))
+            .map(|e| (f.take().unwrap())(e.compiled.as_deref()))
     });
     if let Some(res) = tls_result {
         return res;
     }
-    // L2: shared global cache (so Rayon worker threads share one EVD / pre-hoist).
+    // L2: shared global cache verified by full structural equality.
     let shared_hit = global_cache().read().ok().and_then(|guard| {
         guard
             .iter()
-            .find(|(k, _)| *k == key)
-            .map(|(_, v)| v.clone())
+            .find(|e| e.hash == hash && spec_structurally_eq(spec, &e.snapshot))
+            .cloned()
     });
-    let entry: FastPathCacheSlot = if let Some(hit) = shared_hit {
+    let entry = if let Some(hit) = shared_hit {
         hit
     } else {
         let compiled = CompiledFastPath::compile(spec).map(Arc::new);
+        let entry = CachedFastPathEntry {
+            hash,
+            snapshot: Arc::new(spec.clone()),
+            compiled,
+        };
         if let Ok(mut guard) = global_cache().write()
-            && !guard.iter().any(|(k, _)| *k == key)
+            && !guard
+                .iter()
+                .any(|e| e.hash == hash && spec_structurally_eq(spec, &e.snapshot))
         {
             if guard.len() >= GLOBAL_CACHE_CAP {
                 guard.remove(0);
             }
-            guard.push((key, compiled.clone()));
+            guard.push(entry.clone());
         }
-        compiled
+        entry
     };
     TLS_FAST_PATH.with(|cell| {
         if let Ok(mut v) = cell.try_borrow_mut() {
             if v.len() >= TLS_CACHE_CAP {
                 v.remove(0);
             }
-            v.push((key, entry.clone()));
+            v.push(entry.clone());
         }
     });
-    (f.take().unwrap())(entry.as_deref())
+    (f.take().unwrap())(entry.compiled.as_deref())
 }
 
 /// Name of the active pre-hoisted fast path for `spec`, or `None` if it uses the general path.
@@ -4513,30 +5207,54 @@ pub fn fast_path_kind(spec: &GaussianMarginalSpec) -> Option<&'static str> {
     with_fast_path(spec, |fp| fp.map(CompiledFastPath::kind_name))
 }
 
+/// Exact marginal log-density of the eliminated block using a pre-resolved immutable fast path
+/// (owned by [`crate::graph::FactorGraph`], avoiding per-call hashing/equality overhead).
+pub(crate) fn marginal_log_density_with_fast_path<T: Real>(
+    spec: &GaussianMarginalSpec,
+    fp: Option<&CompiledFastPath>,
+    src: &dyn SlotSource<T>,
+) -> IrResult<T> {
+    // Rigorous enclosures (Interval, Dual<Interval>, Jet2<Interval>) must always use the
+    // outward-rounded general path so no f64-precomputed Gram/eigenbasis drops rounding bounds.
+    if T::is_enclosure() {
+        return marginal_log_density_general(spec, src);
+    }
+    if let Some(fp) = fp {
+        match fp.eval_generic(src)? {
+            FastEval::Ok(val) => return Ok(val),
+            FastEval::Fallback => {}
+        }
+    }
+    marginal_log_density_general(spec, src)
+}
+
 /// Exact marginal log-density of the eliminated block.
 ///
 /// # Errors
 /// Returns [`IrError::NotPositiveDefinite`] if the conditional precision is not SPD.
-pub(crate) fn marginal_log_density<T: Real>(
+pub fn marginal_log_density<T: Real>(
     spec: &GaussianMarginalSpec,
     src: &dyn SlotSource<T>,
 ) -> IrResult<T> {
-    let is_interval = T::cst(0.0).widen_abs(1.0).lower() < 0.0;
-    let fast_res = with_fast_path(spec, |fp| {
-        let fp = fp?;
-        if is_interval && matches!(fp, CompiledFastPath::SpectralTwoGroup(_)) {
-            return None;
-        }
-        Some(fp.eval_generic(src))
-    });
+    // Rigorous enclosures (Interval, Dual<Interval>, Jet2<Interval>) bypass ALL fast paths.
+    if T::is_enclosure() {
+        return marginal_log_density_general(spec, src);
+    }
+    let fast_res = with_fast_path(spec, |fp| fp.map(|fp| fp.eval_generic(src)));
     if let Some(res) = fast_res {
-        return res;
+        match res? {
+            FastEval::Ok(val) => return Ok(val),
+            FastEval::Fallback => {}
+        }
     }
     marginal_log_density_general(spec, src)
 }
 
 /// General unspecialized marginal log-density (reference / fallback path).
-pub(crate) fn marginal_log_density_general<T: Real>(
+///
+/// # Errors
+/// Returns [`IrError::NotPositiveDefinite`] if the conditional precision is not SPD.
+pub fn marginal_log_density_general<T: Real>(
     spec: &GaussianMarginalSpec,
     src: &dyn SlotSource<T>,
 ) -> IrResult<T> {
@@ -4549,6 +5267,36 @@ pub(crate) fn marginal_log_density_general<T: Real>(
     let mut y = b;
     linalg::solve_lower(&p, d, &mut y);
     Ok(log_z_from_factor(c, &y, &p, d))
+}
+
+/// Exact marginal log-density and constrained-slot gradient via the active fast path (or
+/// general fallback), accumulating into `slot_grad`.
+///
+/// # Errors
+/// Propagates [`marginal_log_density`] and adjoint errors.
+pub fn marginal_log_density_grad(
+    spec: &GaussianMarginalSpec,
+    src: &dyn SlotSource<f64>,
+    slot_grad: &mut [f64],
+) -> IrResult<f64> {
+    let adj = MarginalAdjoint::new(spec, src)?;
+    let _ = adj.try_slot_grads(spec, src, slot_grad)?;
+    Ok(adj.value)
+}
+
+/// Exact marginal log-density and constrained-slot gradient via the general unspecialized path,
+/// accumulating into `slot_grad` (reference path for parity testing).
+///
+/// # Errors
+/// Propagates [`marginal_log_density_general`] and adjoint errors.
+pub fn marginal_log_density_grad_general(
+    spec: &GaussianMarginalSpec,
+    src: &dyn SlotSource<f64>,
+    slot_grad: &mut [f64],
+) -> IrResult<f64> {
+    let adj = MarginalAdjoint::new_general(spec, src)?;
+    let _ = adj.try_slot_grads(spec, src, slot_grad)?;
+    Ok(adj.value)
 }
 
 /// `f64` primal of one Gaussian marginal plus the reverse-mode adjoint of
@@ -4576,6 +5324,30 @@ pub(crate) struct MarginalAdjoint {
 }
 
 impl MarginalAdjoint {
+    /// Factor the assembled precision once at the `f64` slot values of `src`, using a
+    /// pre-resolved immutable fast path owned by [`crate::graph::FactorGraph`].
+    pub(crate) fn new_with_fast_path(
+        spec: &GaussianMarginalSpec,
+        fp: Option<&CompiledFastPath>,
+        src: &dyn SlotSource<f64>,
+    ) -> IrResult<Self> {
+        if let Some(fp) = fp {
+            match fp.eval_val_grad(src)? {
+                FastEval::Ok((value, grads)) => {
+                    return Ok(Self {
+                        value,
+                        fast_slot_grads: Some(grads),
+                        w: Vec::new(),
+                        sigma: Vec::new(),
+                        csc: Vec::new(),
+                    });
+                }
+                FastEval::Fallback => {}
+            }
+        }
+        Self::new_general(spec, src)
+    }
+
     /// Factor the assembled precision once at the `f64` slot values of `src`.
     ///
     /// # Errors
@@ -4583,14 +5355,18 @@ impl MarginalAdjoint {
     pub(crate) fn new(spec: &GaussianMarginalSpec, src: &dyn SlotSource<f64>) -> IrResult<Self> {
         let fast_res = with_fast_path(spec, |fp| fp.map(|fp| fp.eval_val_grad(src)));
         if let Some(res) = fast_res {
-            let (value, grads) = res?;
-            return Ok(Self {
-                value,
-                fast_slot_grads: Some(grads),
-                w: Vec::new(),
-                sigma: Vec::new(),
-                csc: Vec::new(),
-            });
+            match res? {
+                FastEval::Ok((value, grads)) => {
+                    return Ok(Self {
+                        value,
+                        fast_slot_grads: Some(grads),
+                        w: Vec::new(),
+                        sigma: Vec::new(),
+                        csc: Vec::new(),
+                    });
+                }
+                FastEval::Fallback => {}
+            }
         }
         Self::new_general(spec, src)
     }
@@ -4756,8 +5532,10 @@ impl MarginalAdjoint {
                         .filter_map(|(j, c)| c.is_none().then_some(j))
                         .collect();
 
-                    // Exact O(p^2) reverse-mode adjoint for hoisted LinearGaussian.
-                    if let (Some(h), true, NoiseKind::SharedSigma) =
+                    // Exact O(p^2) reverse-mode adjoint for hoisted LinearGaussian (with
+                    // cancellation guard so catastrophic residual cancellation falls back to
+                    // the exact row loop).
+                    let use_hoisted = if let (Some(h), true, NoiseKind::SharedSigma) =
                         (&lg.hoisted, lg.hoistable(), lg.noise)
                     {
                         let p = lg.p;
@@ -4787,37 +5565,55 @@ impl MarginalAdjoint {
                             }
                             gz[j] = acc;
                         }
-                        // Kept coordinate adjoints: `d E / d x_j = tau * (g_j - (G z)_j)`.
-                        for &j in &kept_cols {
+                        let mut quad_mean =
+                            h.yty + o.map_or(0.0, |ov| -2.0 * ov * h.sum_y + nf * ov * ov);
+                        let mut abs_quad_mean = h.yty.abs()
+                            + o.map_or(0.0, |ov| 2.0 * ov.abs() * h.sum_y.abs() + nf * ov * ov);
+                        for j in 0..p {
                             let gj = h.aty[j] - o.map_or(0.0, |ov| ov * h.at1[j]);
-                            adj[m.args[j] as usize] += tau * (gj - gz[j]);
+                            quad_mean += z[j] * (gz[j] - 2.0 * gj);
+                            let abs_gj =
+                                h.aty[j].abs() + o.map_or(0.0, |ov| ov.abs() * h.at1[j].abs());
+                            abs_quad_mean += z[j].abs() * (gz[j].abs() + 2.0 * abs_gj);
                         }
-                        // Scalar offset adjoint: `d E / d o = tau * (sum_y - n * o - (A^T 1)^T z)`.
-                        if let Some(ov) = o {
-                            let at1_dot_z: f64 = h.at1.iter().zip(&z).map(|(&a, &zv)| a * zv).sum();
-                            adj[m.args[p] as usize] += tau * (h.sum_y - nf * ov - at1_dot_z);
-                        }
-                        // Noise scale adjoint: `d E / d sigma = (tau * (Q(z, o) + tr(G_EE Sigma)) - n) / sigma`.
-                        if !m.tape.is_const(s_node) {
-                            let mut quad_mean =
-                                h.yty + o.map_or(0.0, |ov| -2.0 * ov * h.sum_y + nf * ov * ov);
-                            for j in 0..p {
+                        let cancelled = !quad_mean.is_finite()
+                            || quad_mean < 0.0
+                            || tau * f64::EPSILON * abs_quad_mean
+                                > REST_CANCEL_TOL * (1.0 + (tau * quad_mean).abs());
+                        if cancelled {
+                            false
+                        } else {
+                            // Kept coordinate adjoints: `d E / d x_j = tau * (g_j - (G z)_j)`.
+                            for &j in &kept_cols {
                                 let gj = h.aty[j] - o.map_or(0.0, |ov| ov * h.at1[j]);
-                                quad_mean += z[j] * (gz[j] - 2.0 * gj);
+                                adj[m.args[j] as usize] += tau * (gj - gz[j]);
                             }
-                            let mut tr_term = 0.0;
-                            for &(j1, k1) in &elim_cols {
-                                let grow = &h.gram[j1 * p..(j1 + 1) * p];
-                                let srow = &self.sigma[k1 * d..(k1 + 1) * d];
-                                let mut acc = 0.0;
-                                for &(j2, k2) in &elim_cols {
-                                    acc += grow[j2] * srow[k2];
+                            // Scalar offset adjoint: `d E / d o = tau * (sum_y - n * o - (A^T 1)^T z)`.
+                            if let Some(ov) = o {
+                                let at1_dot_z: f64 =
+                                    h.at1.iter().zip(&z).map(|(&a, &zv)| a * zv).sum();
+                                adj[m.args[p] as usize] += tau * (h.sum_y - nf * ov - at1_dot_z);
+                            }
+                            // Noise scale adjoint: `d E / d sigma = (tau * (Q(z, o) + tr(G_EE Sigma)) - n) / sigma`.
+                            if !m.tape.is_const(s_node) {
+                                let mut tr_term = 0.0;
+                                for &(j1, k1) in &elim_cols {
+                                    let grow = &h.gram[j1 * p..(j1 + 1) * p];
+                                    let srow = &self.sigma[k1 * d..(k1 + 1) * d];
+                                    let mut acc = 0.0;
+                                    for &(j2, k2) in &elim_cols {
+                                        acc += grow[j2] * srow[k2];
+                                    }
+                                    tr_term += acc;
                                 }
-                                tr_term += acc;
+                                adj[s_node as usize] += (tau * (quad_mean + tr_term) - nf) / sigma;
                             }
-                            adj[s_node as usize] += (tau * (quad_mean + tr_term) - nf) / sigma;
+                            true
                         }
                     } else {
+                        false
+                    };
+                    if !use_hoisted {
                         for r in 0..lg.n {
                             let row = &lg.design[r * lg.p..(r + 1) * lg.p];
                             let mut r0 = lg.y[r];
@@ -5151,8 +5947,8 @@ pub fn conditional(
     spec: &GaussianMarginalSpec,
     src: &dyn SlotSource<f64>,
 ) -> IrResult<(Vec<f64>, Vec<f64>)> {
-    let fast_res = with_fast_path(spec, |fp| match fp? {
-        CompiledFastPath::MultiGroup(mg) => Some(mg.conditional(src)),
+    let fast_res = with_fast_path(spec, |fp| match &fp?.0 {
+        CompiledFastPathInner::MultiGroup(mg) => Some(mg.conditional(src)),
         _ => None,
     });
     if let Some(res) = fast_res {
@@ -5165,6 +5961,30 @@ pub fn conditional(
     linalg::solve_lower(&p, d, &mut mean);
     linalg::solve_upper_t(&p, d, &mut mean);
     Ok((mean, p))
+}
+
+/// Draw one exact sample `w | rest ~ N(P^{-1} b, P^{-1})` using a pre-resolved immutable
+/// fast path owned by [`crate::graph::FactorGraph`].
+///
+/// # Errors
+/// Returns [`IrError::NotPositiveDefinite`] if the conditional precision is not SPD.
+pub(crate) fn sample_conditional_with_fast_path(
+    spec: &GaussianMarginalSpec,
+    fp: Option<&CompiledFastPath>,
+    src: &dyn SlotSource<f64>,
+    rng: &mut Substream,
+) -> IrResult<Vec<f64>> {
+    if let Some(fp) = fp {
+        return fp.sample_conditional(src, rng);
+    }
+    let (mean, l) = conditional(spec, src)?;
+    let d = spec.dim;
+    let mut z: Vec<f64> = (0..d).map(|_| rng.normal_f64()).collect();
+    linalg::solve_upper_t(&l, d, &mut z);
+    for (zi, mi) in z.iter_mut().zip(mean) {
+        *zi += mi;
+    }
+    Ok(z)
 }
 
 /// Draw one exact sample `w | rest ~ N(P^{-1} b, P^{-1})` using the pre-hoisted fast path

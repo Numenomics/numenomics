@@ -1039,3 +1039,331 @@ fn bench_win30_release_suite() {
         );
     }
 }
+
+// =========================================================================================
+// Astra #142 P0 / P1 Stage-0 regression tests (provenance, offset, budget, deadline, coord)
+// =========================================================================================
+
+struct ShiftedConstantTarget {
+    graph: FactorGraph,
+    offset: f64,
+}
+
+impl Target for ShiftedConstantTarget {
+    fn dim(&self) -> usize {
+        self.graph.dim()
+    }
+
+    fn log_density(&self, x: &[f64]) -> f64 {
+        let lp = self.graph.eval_log_density(x).unwrap_or(f64::NEG_INFINITY);
+        if lp.is_finite() { lp + self.offset } else { lp }
+    }
+
+    fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
+        if let Ok(lp) = self.graph.eval_log_density_grad(x, grad) {
+            if lp.is_finite() { lp + self.offset } else { lp }
+        } else {
+            grad.fill(0.0);
+            f64::NEG_INFINITY
+        }
+    }
+
+    fn normalization(&self) -> NormalizationProvenance {
+        NormalizationProvenance::Unknown
+    }
+
+    fn param_names(&self) -> Vec<String> {
+        self.graph.coord_names()
+    }
+}
+
+#[test]
+fn p0_3_stage0_declines_separate_source_density_with_inconsistent_graph() {
+    // `good_graph` is the true oracle & separately cached `source_density`.
+    // `bad_graph` has the exact same dimension and Gaussian-collapsible structure, but shifted
+    // observations `y + 50.0` (completely wrong posterior!).
+    // Stage-0 MUST decline instead of collapsing `bad_graph`, and fall back safely to `compiled`.
+    let good_graph = build_accel_gp(24, 6, 901);
+
+    let mut bad_graph = FactorGraph::new();
+    let pos = VarType::Constrained(SupportConstraint::LowerBound(0.0));
+    let sigma_y = bad_graph
+        .add_block("sigma_y", pos.clone(), &[], false)
+        .unwrap();
+    let sigma_w = bad_graph.add_block("sigma_w", pos, &[], false).unwrap();
+    let w = bad_graph
+        .add_block("w", VarType::Continuous, &[6], false)
+        .unwrap();
+    bad_graph
+        .add_factor(
+            "sy_p",
+            FactorKind::Normal,
+            &[bad_graph.var(sigma_y, 0), Expr::c(0.0), Expr::c(1.0)],
+        )
+        .unwrap();
+    bad_graph
+        .add_factor(
+            "sw_p",
+            FactorKind::Normal,
+            &[bad_graph.var(sigma_w, 0), Expr::c(0.0), Expr::c(1.0)],
+        )
+        .unwrap();
+    for k in 0..6 {
+        bad_graph
+            .add_factor(
+                format!("w_p[{k}]"),
+                FactorKind::Normal,
+                &[
+                    bad_graph.var(w, k),
+                    Expr::c(50.0),
+                    bad_graph.var(sigma_w, 0),
+                ],
+            )
+            .unwrap();
+    }
+    let mut args: Vec<Expr> = (0..6).map(|k| bad_graph.var(w, k)).collect();
+    args.push(bad_graph.var(sigma_y, 0));
+    let mut design = vec![0.0; 24 * 6];
+    for r in 0..24 {
+        design[r * 6 + (r % 6)] = 1.0;
+    }
+    bad_graph
+        .add_factor(
+            "y_lik",
+            FactorKind::LinearGaussian(Box::new(LinearGaussianSpec {
+                y: vec![50.0; 24],
+                design,
+                n: 24,
+                p: 6,
+                offset: OffsetKind::None,
+                noise: NoiseKind::SharedSigma,
+                hoisted: None,
+            })),
+            &args,
+        )
+        .unwrap();
+
+    let good_compiled = CompiledDensity::compile(&good_graph).unwrap();
+    let mg = ModelGraph::from_factor_graph("test", bad_graph).with_source_density(good_compiled);
+    assert!(
+        !mg.compiled_density_from_graph(false),
+        "ModelGraph with separate source_density must report compiled_density_from_graph == false"
+    );
+
+    let target = FactorGraphTarget {
+        graph: good_graph.clone(),
+    };
+    let cfg = V06RunConfig {
+        n_chains: 2,
+        draws_per_chain: 40,
+        seed: 42,
+        parallel_chains: false,
+        ..V06RunConfig::default()
+    };
+    let out = run_cascade_v06_with_model(&target, Some(&mg), &cfg);
+    assert!(
+        !out.abstained,
+        "fallback should succeed: {:?}",
+        out.abstain_reason
+    );
+    assert!(
+        !has_stage0_note(&out.diagnostics.notes),
+        "Stage-0 MUST decline when compiled density came from separate source_density: {:?}",
+        out.diagnostics.notes
+    );
+    assert!(
+        out.diagnostics
+            .notes
+            .iter()
+            .any(|n| n.contains("Stage-0 declined")),
+        "expected explicit Stage-0 decline note, got {:?}",
+        out.diagnostics.notes
+    );
+    // Posterior draws for `w[0..6]` must be near 0 (from `good_graph`), NOT near 50 (`bad_graph`).
+    let (mean, _) = posterior_mean_sd(&out.chains);
+    for k in 2..8 {
+        assert!(
+            mean[k].abs() < 5.0,
+            "coord {k} mean = {} looks like bad_graph (50.0) instead of good_graph!",
+            mean[k]
+        );
+    }
+}
+
+#[test]
+fn p0_3_stage0_huge_1e8_constant_offset_parity() {
+    let graph = build_accel_gp(24, 6, 902);
+    let mg = ModelGraph::from_factor_graph("test", graph.clone());
+    let target = ShiftedConstantTarget {
+        graph: graph.clone(),
+        offset: 1.0e8,
+    };
+    let cfg = V06RunConfig {
+        n_chains: 2,
+        draws_per_chain: 40,
+        seed: 55,
+        parallel_chains: false,
+        ..V06RunConfig::default()
+    };
+    let out = run_cascade_v06_with_model(&target, Some(&mg), &cfg);
+    assert!(
+        !out.abstained,
+        "exact 1e8 constant offset should still succeed: {:?}",
+        out.abstain_reason
+    );
+    assert!(
+        has_stage0_note(&out.diagnostics.notes),
+        "exact 1e8 constant offset with direct provenance should allow Stage-0: {:?}",
+        out.diagnostics.notes
+    );
+}
+
+#[test]
+fn p1_7_stage0_finite_eval_budget_strictly_respected() {
+    let graph = build_accel_gp(24, 6, 903);
+    let mg = ModelGraph::from_factor_graph("test", graph.clone());
+    let target = FactorGraphTarget {
+        graph: graph.clone(),
+    };
+
+    // Test tight finite `max_evals` caps (including caps too small for Stage-0 reduced core to
+    // finish, which trigger Stage-0 decline + fallback or clean abstention).
+    for cap in [120usize, 180, 260, 450, 900] {
+        let cfg = V06RunConfig {
+            n_chains: 2,
+            draws_per_chain: 40,
+            max_evals: cap,
+            seed: 42,
+            parallel_chains: false,
+            ..V06RunConfig::default()
+        };
+        let out = run_cascade_v06_with_model(&target, Some(&mg), &cfg);
+        assert!(
+            out.diagnostics.total_evals <= cap as u64,
+            "cap={cap}: total_evals={} exceeded finite budget!",
+            out.diagnostics.total_evals
+        );
+    }
+}
+
+#[test]
+fn p1_8_stage0_respects_wall_clock_deadline() {
+    let graph = build_accel_gp(24, 6, 904);
+    let mg = ModelGraph::from_factor_graph("test", graph.clone());
+    let target = FactorGraphTarget { graph };
+    let cfg = V06RunConfig {
+        n_chains: 2,
+        draws_per_chain: 60,
+        max_seconds: Some(1.0e-9),
+        seed: 42,
+        parallel_chains: false,
+        ..V06RunConfig::default()
+    };
+    let t0 = Instant::now();
+    let out = run_cascade_v06_with_model(&target, Some(&mg), &cfg);
+    let elapsed = t0.elapsed().as_secs_f64();
+    assert!(
+        elapsed < 2.0,
+        "expired deadline took too long ({elapsed:.3}s)"
+    );
+    assert!(
+        !has_stage0_note(&out.diagnostics.notes),
+        "Stage-0 must not activate when wall-clock deadline has already expired: {:?}",
+        out.diagnostics.notes
+    );
+    assert!(
+        out.abstained,
+        "expired deadline should abstain cleanly rather than running full sampling"
+    );
+}
+
+#[test]
+fn p1_9_backsample_preserves_large_bounded_unconstrained_coord_bit_exact() {
+    // Collapsible Gaussian model with a retained `Bounded(0, 1)` parameter `p`.
+    // At unconstrained `35.0` (and `50.0`, where `sigmoid(50.0) == 1.0` in f64!), round-tripping
+    // through `constrain -> unconstrain` either corrupted `35.0 -> 34.945` or failed completely!
+    let mut g = FactorGraph::new();
+    let pos = VarType::Constrained(SupportConstraint::LowerBound(0.0));
+    let unit = VarType::Constrained(SupportConstraint::Bounded { lo: 0.0, hi: 1.0 });
+
+    let sigma_y = g.add_block("sigma_y", pos.clone(), &[], false).unwrap();
+    let sigma_w = g.add_block("sigma_w", pos, &[], false).unwrap();
+    let p_unit = g.add_block("p_unit", unit, &[], false).unwrap();
+    let w = g.add_block("w", VarType::Continuous, &[6], false).unwrap();
+
+    g.add_factor(
+        "sy_p",
+        FactorKind::Normal,
+        &[g.var(sigma_y, 0), Expr::c(0.0), Expr::c(1.0)],
+    )
+    .unwrap();
+    g.add_factor(
+        "sw_p",
+        FactorKind::Normal,
+        &[g.var(sigma_w, 0), Expr::c(0.0), Expr::c(1.0)],
+    )
+    .unwrap();
+    g.add_factor(
+        "p_prior",
+        FactorKind::Beta,
+        &[g.var(p_unit, 0), Expr::c(2.0), Expr::c(2.0)],
+    )
+    .unwrap();
+    for k in 0..6 {
+        g.add_factor(
+            format!("w_p[{k}]"),
+            FactorKind::Normal,
+            &[g.var(w, k), g.var(p_unit, 0), g.var(sigma_w, 0)],
+        )
+        .unwrap();
+        g.add_factor(
+            format!("y[{k}]"),
+            FactorKind::Normal,
+            &[
+                Expr::c(0.5 + 0.1 * (k as f64)),
+                g.var(w, k),
+                g.var(sigma_y, 0),
+            ],
+        )
+        .unwrap();
+    }
+
+    let pcfg = PlannerConfig {
+        apply_wall_charts: false,
+        hoist_sufficient_statistics: false,
+        contract_discrete: false,
+        integrate_cutpoints: false,
+        eliminate_gaussian: true,
+        ..PlannerConfig::default()
+    };
+    let plan = compile(&g, &pcfg).unwrap();
+    assert_eq!(plan.reduced().dim(), 3);
+    assert_eq!(plan.original().dim(), 9);
+
+    let mut rng = Substream::new(909, PhaseDomain::Production, 0, 0);
+    for extreme_u in [35.0_f64, 50.0_f64, -35.0_f64, -50.0_f64] {
+        let red_theta = [-0.2_f64, 0.3_f64, extreme_u];
+        let (full, _) = plan
+            .back_sampler()
+            .sample(&red_theta, &[], &mut rng)
+            .expect("back-sampling must succeed even when sigmoid(u) saturates to 1.0 or 0.0");
+        assert_eq!(full.len(), 9);
+        assert_eq!(
+            full[0].to_bits(),
+            red_theta[0].to_bits(),
+            "sigma_y unconstrained coord must be preserved bit-exact"
+        );
+        assert_eq!(
+            full[1].to_bits(),
+            red_theta[1].to_bits(),
+            "sigma_w unconstrained coord must be preserved bit-exact"
+        );
+        assert_eq!(
+            full[2].to_bits(),
+            extreme_u.to_bits(),
+            "Bounded(0,1) unconstrained coord {extreme_u} was corrupted to {}",
+            full[2]
+        );
+        assert!(full.iter().all(|v| v.is_finite()));
+    }
+}

@@ -142,6 +142,18 @@ impl FactorGraph {
         Ok((slots, lj))
     }
 
+    fn eval_factor<T: Real>(&self, fi: usize, src: &dyn SlotSource<T>) -> IrResult<T> {
+        let f = &self.factors[fi];
+        if let FactorKind::GaussianMarginal(spec) = &f.kind {
+            return crate::planner::gaussian::marginal_log_density_with_fast_path(
+                spec,
+                self.gaussian_fast_path(fi),
+                src,
+            );
+        }
+        factor::log_density(f, src)
+    }
+
     fn sum_factors<T: Real>(&self, slots: &[T], disc: &[i64], start: T) -> IrResult<T> {
         let src = VecSource {
             slots,
@@ -149,8 +161,8 @@ impl FactorGraph {
             graph: self,
         };
         let mut total = start;
-        for f in &self.factors {
-            total = total + factor::log_density(f, &src)?;
+        for fi in 0..self.factors.len() {
+            total = total + self.eval_factor(fi, &src)?;
         }
         Ok(total)
     }
@@ -196,7 +208,7 @@ impl FactorGraph {
         };
         let mut total = 0.0;
         for &f in factors {
-            total += factor::log_density(&self.factors[f], &src)?;
+            total += self.eval_factor(f, &src)?;
         }
         Ok(total)
     }
@@ -335,7 +347,11 @@ impl FactorGraph {
                 continue;
             }
             if let FactorKind::GaussianMarginal(spec) = &f.kind {
-                let adj = MarginalAdjoint::new(spec, &f64_src)?;
+                let adj = MarginalAdjoint::new_with_fast_path(
+                    spec,
+                    self.gaussian_fast_path(fi),
+                    &f64_src,
+                )?;
                 vals[fi] = Some(adj.value);
                 // A declined reverse pass leaves `slot_adj` untouched.
                 if !adj.try_slot_grads(spec, &f64_src, &mut slot_adj)? {
@@ -430,10 +446,10 @@ impl FactorGraph {
         }
         // Same summation order as `sum_factors`: the value matches `eval_log_density`.
         let mut total = lj;
-        for (f, v) in self.factors.iter().zip(&vals) {
+        for (fi, v) in vals.iter().enumerate() {
             total += match v {
                 Some(v) => *v,
-                None => factor::log_density(f, &f64_src)?,
+                None => self.eval_factor(fi, &f64_src)?,
             };
         }
         Ok(total)
@@ -514,7 +530,7 @@ impl FactorGraph {
                         graph: self,
                     };
                     for &f in &self.coord_factors[j] {
-                        let r = factor::log_density(&self.factors[f], &src)?;
+                        let r = self.eval_factor(f, &src)?;
                         d += r.d;
                         dd += r.dd;
                     }
@@ -540,7 +556,7 @@ impl FactorGraph {
                         graph: self,
                     };
                     for &f in &self.coord_factors[j] {
-                        let r = factor::log_density(&self.factors[f], &src)?;
+                        let r = self.eval_factor(f, &src)?;
                         d += r.d;
                         dd += r.dd;
                     }

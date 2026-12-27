@@ -2587,9 +2587,10 @@ impl SlotSource<f64> for Stage0SlotSource<'_> {
     }
 }
 
-/// Exact conditional back-sampling through `plan` using the pre-hoisted `GaussianMarginal`
-/// fast samplers (`SpectralTwoGroup` `O(d^2)`, `BlockArrowhead` `O(J b^3 + H^3)`,
-/// `HoistedMultiGroup`), falling back to `BackSampler::sample` for any non-Gaussian pass.
+/// Exact conditional back-sampling through `plan` using the graph's immutable precompiled
+/// `GaussianMarginal` fast samplers (`SpectralTwoGroup` `O(d^2)`, `BlockArrowhead`
+/// `O(J b^3 + H^3)`, `HoistedMultiGroup`), preserving retained unconstrained coordinates
+/// bit-for-bit directly (no `constrain -> unconstrain` round-trip).
 fn back_sample_stage0_draw(
     plan: &CompiledModelPlan,
     theta: &[f64],
@@ -2612,10 +2613,7 @@ fn back_sample_stage0_draw(
         for r in &pass.restorers {
             match r {
                 Restorer::Gaussian { factor, in_slots } => {
-                    let FactorKind::GaussianMarginal(spec) = &g_out.factors()[*factor].kind else {
-                        return None;
-                    };
-                    let w = planner::gaussian::sample_conditional(spec, &src, rng).ok()?;
+                    let w = g_out.sample_gaussian_conditional(*factor, &src, rng).ok()?;
                     for (k2, &s) in in_slots.iter().enumerate() {
                         slots_in[s] = w[k2];
                     }
@@ -2629,18 +2627,99 @@ fn back_sample_stage0_draw(
                 }
             }
         }
-        th = g_in.unconstrain(&slots_in).ok()?;
+        th = planner::restore_pass_unconstrained(pass, g_out, g_in, &th, &slots_in).ok()?;
     }
     Some(th)
 }
 
+/// Verify the exact Bayes-rule Gaussian marginalization identity at reduced point `r`:
+/// `log p_full(r, w_mean(r)) == log p_red(r) + log p_cond(w_mean(r) | r)`.
+#[allow(clippy::cast_precision_loss)]
+fn verify_stage0_bayes_identity(
+    plan: &CompiledModelPlan,
+    mg_graph: &FactorGraph,
+    r: &[f64],
+    lp_red: f64,
+) -> bool {
+    let mut th = r.to_vec();
+    let mut cond_log_p = 0.0_f64;
+    for (k, pass) in plan.passes.iter().enumerate().rev() {
+        let g_out = &plan.graphs[k + 1];
+        let g_in = &plan.graphs[k];
+        let Ok((slots_out, _)) = g_out.constrain_generic::<f64>(&th, &[]) else {
+            return false;
+        };
+        let mut slots_in = vec![0.0; g_in.n_slots()];
+        for &(o, i) in &pass.slot_map {
+            slots_in[i] = slots_out[o];
+        }
+        let src = Stage0SlotSource { slots: &slots_out };
+        for restorer in &pass.restorers {
+            match restorer {
+                Restorer::Gaussian { factor, in_slots } => {
+                    let FactorKind::GaussianMarginal(spec) = &g_out.factors()[*factor].kind else {
+                        return false;
+                    };
+                    let Ok((mean, l)) = planner::gaussian::conditional(spec, &src) else {
+                        return false;
+                    };
+                    let d_b = spec.dim;
+                    let mut log_det_l = 0.0;
+                    for i in 0..d_b {
+                        let lii = l[i * d_b + i];
+                        if !(lii > 0.0) || !lii.is_finite() {
+                            return false;
+                        }
+                        log_det_l += lii.ln();
+                    }
+                    cond_log_p += log_det_l - (d_b as f64) * numenomics_core::special::HALF_LN_2PI;
+                    for (k2, &s) in in_slots.iter().enumerate() {
+                        slots_in[s] = mean[k2];
+                    }
+                }
+                Restorer::Substitution { in_slot, expr } => {
+                    slots_in[*in_slot] = expr.eval_f64(&|s| slots_out[s]);
+                }
+                Restorer::Discrete { .. } | Restorer::Ordinal { .. } => return false,
+            }
+        }
+        let Ok(next_th) = planner::restore_pass_unconstrained(pass, g_out, g_in, &th, &slots_in)
+        else {
+            return false;
+        };
+        th = next_th;
+    }
+    let Ok(lp_full) = mg_graph.eval_log_density(&th) else {
+        return false;
+    };
+    let expected_full = lp_red + cond_log_p;
+    lp_full.is_finite()
+        && expected_full.is_finite()
+        && (lp_full - expected_full).abs() <= 1e-5 * (1.0 + lp_full.abs().max(expected_full.abs()))
+}
+
+/// Outcome of a Stage-0 exact `GaussianMarginal` collapse attempt, accounting for every
+/// evaluation spent and any deadline expiration on all exit paths.
+enum Stage0Outcome {
+    /// Stage-0 succeeded and returned full-space draws (`out.diagnostics.total_evals` already
+    /// includes all Stage-0 setup probes and reduced-core evaluations).
+    Completed(Box<CascadeOutput>),
+    /// Stage-0 declined or aborted; caller MUST deduct `spent_evals` from the remaining budget
+    /// (and abstain immediately if `deadline_expired` is true or the finite budget is exhausted).
+    Declined {
+        spent_evals: u64,
+        notes: Vec<String>,
+        deadline_expired: bool,
+    },
+}
+
 /// Attempt Stage-0 exact `GaussianMarginal` collapse strictly after `CompiledTarget::certify`.
 ///
-/// Returns `Some(output)` when Stage-0 eliminates a meaningful conditionally Gaussian block
-/// (`elim_dim >= 4`) using pre-hoisted fast paths, verifies 2-point graph/compiled parity and
-/// reduced-graph soundness, samples the low-dimensional reduced target, and lifts every draw
-/// back to full coordinates via deterministic parallel back-sampling. Returns `None` on any
-/// ineligibility or soundness failure so the caller falls straight through to `run_on_target`.
+/// Enforces direct provenance (`mg.compiled_density_from_graph(peeled_compiled)`), multi-point
+/// value + gradient parity with an absolute offset-subtracted error budget, Bayes-rule
+/// reduced+conditional verification, strict `EvalBudget` accounting across setup probes and
+/// reduced core, deadline enforcement before planning/core and during back-sampling, and
+/// bit-exact preservation of retained unconstrained coordinates.
 #[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
 fn try_run_stage0_gaussian_collapse(
     compiled: &CompiledTarget<'_>,
@@ -2648,13 +2727,20 @@ fn try_run_stage0_gaussian_collapse(
     cfg: &CascadeConfig,
     clock: Stopwatch,
     peeled_compiled: bool,
-) -> Option<CascadeOutput> {
+) -> Stage0Outcome {
+    let decline =
+        |spent_evals: u64, note: Option<String>, deadline_expired: bool| Stage0Outcome::Declined {
+            spent_evals,
+            notes: note.into_iter().collect(),
+            deadline_expired,
+        };
+
     if !stage0_gaussian_collapse_enabled()
         || !cfg.enable_whitebox_schur
         || cfg.output_contract != OutputContract::IndependentBatch
         || cfg.force_kernel.is_some()
     {
-        return None;
+        return decline(0, None, false);
     }
     let full_dim = mg.dim;
     if full_dim < 5
@@ -2663,17 +2749,40 @@ fn try_run_stage0_gaussian_collapse(
         || mg.graph.factors().is_empty()
         || mg.graph.n_discrete() != 0
     {
-        return None;
+        return decline(0, None, false);
     }
     // Bind graph coordinates to the certified compiled target's coordinate frame.
     let peel_for_unmap = if mg.requires_affine_peel || mg.affine_peel.is_some() {
         if !peeled_compiled {
-            return None;
+            return decline(0, None, false);
         }
         mg.affine_peel.as_ref()
     } else {
         None
     };
+
+    // Provenance gate: Stage-0 collapses `mg.graph`, while the release audit verifies `compiled`
+    // against the oracle. Decline unless `compiled` was compiled directly from `mg.graph`
+    // (never collapse a structural graph that may diverge from a separately supplied source density).
+    if !mg.compiled_density_from_graph(peeled_compiled) {
+        return decline(
+            0,
+            Some(
+                "Stage-0 declined: compiled density was not built directly from ModelGraph::graph"
+                    .to_owned(),
+            ),
+            false,
+        );
+    }
+
+    let deadline = clock.deadline(cfg.max_seconds);
+    if deadline.is_some_and(|dl| dl.passed()) {
+        return decline(
+            0,
+            Some("Stage-0 skipped: wall-clock deadline expired before planning".to_owned()),
+            true,
+        );
+    }
 
     // Compile Stage-0 Gaussian pass only. Keep `hoist_sufficient_statistics: false` so
     // `hoist_pass` does not split repeated-cell Normal factors into hundreds of leftover `#ss`
@@ -2687,12 +2796,14 @@ fn try_run_stage0_gaussian_collapse(
         eliminate_gaussian: true,
         ..PlannerConfig::default()
     };
-    let plan = planner::compile(&mg.graph, &pcfg).ok()?;
+    let Ok(plan) = planner::compile(&mg.graph, &pcfg) else {
+        return decline(0, None, false);
+    };
     let red = plan.reduced();
     let red_dim = red.dim();
     let elim_dim = full_dim.saturating_sub(red_dim);
     if red_dim == 0 || elim_dim < 4 || red.n_discrete() != 0 {
-        return None;
+        return decline(0, None, false);
     }
 
     // Require at least one GaussianMarginal block and confirm every eliminated GaussianMarginal
@@ -2702,50 +2813,189 @@ fn try_run_stage0_gaussian_collapse(
     for f in red.factors() {
         if let FactorKind::GaussianMarginal(spec) = &f.kind {
             n_gauss_blocks += 1;
-            let kind = planner::gaussian::fast_path_kind(spec)?;
+            let Some(kind) = planner::gaussian::fast_path_kind(spec) else {
+                return decline(0, None, false);
+            };
             if !fast_path_tags.contains(&kind) {
                 fast_path_tags.push(kind);
             }
         }
     }
     if n_gauss_blocks == 0 {
-        return None;
+        return decline(0, None, false);
     }
 
-    // Soundness check 1 (0 oracle evals): verify `mg.graph` agrees with the already-certified
-    // `compiled` target at 2 deterministic probe points (guards against partial-lift mismatch).
-    // Value-only probes take < 0.1 ms even on high-dimensional models; full gradient accuracy is
-    // audited at 16 draws/chain by `compiled.audit(&full_chains, true)` before releasing draws.
+    if deadline.is_some_and(|dl| dl.passed()) {
+        return decline(
+            0,
+            Some("Stage-0 skipped: wall-clock deadline expired after planning".to_owned()),
+            true,
+        );
+    }
+
+    let cap = if cfg.max_evals == 0 {
+        u64::MAX
+    } else {
+        cfg.max_evals as u64
+    };
+    let budget = EvalBudget::new(cap);
+
+    // Soundness check 1 (metered against `budget`, 0 oracle evals): verify `mg.graph` agrees
+    // with the already-certified `compiled` target in BOTH log-density (absolute offset-subtracted
+    // error budget, never scaled by `|offset|`) AND gradient at 4 deterministic probe points.
     let mut probe_rng = sampling::stream(cfg.seed, PhaseDomain::Pilot, 0, StreamTag::Fit, 0x5330);
-    let x0 = vec![0.0; full_dim];
-    let x1: Vec<f64> = (0..full_dim)
-        .map(|_| 0.25 * probe_rng.normal_f64())
-        .collect();
-    let mut offsets = [0.0_f64; 2];
-    for (pi, x) in [&x0, &x1].into_iter().enumerate() {
-        let lp_g = mg.graph.eval_log_density(x).ok()?;
-        let lp_c = compiled.log_density(x);
-        if !lp_g.is_finite() || !lp_c.is_finite() {
-            return None;
+    let probe_scales = [0.0_f64, 0.25, 0.75, 1.25];
+    let mut lp_g0 = 0.0_f64;
+    let mut lp_c0 = 0.0_f64;
+    let mut grad_g = vec![0.0; full_dim];
+    let mut grad_c = vec![0.0; full_dim];
+    for (pi, &scale) in probe_scales.iter().enumerate() {
+        if deadline.is_some_and(|dl| dl.passed()) {
+            return decline(
+                budget.used(),
+                Some("Stage-0 declined: deadline expired during parity probes".to_owned()),
+                true,
+            );
         }
-        offsets[pi] = lp_g - lp_c;
-    }
-    if (offsets[1] - offsets[0]).abs() > 1e-4 * (1.0 + offsets[0].abs()) {
-        return None;
+        // Charge 2 evaluations (one on `mg.graph`, one on `compiled`).
+        if budget.remaining() < 2 {
+            return decline(
+                budget.used(),
+                Some(
+                    "Stage-0 declined: evaluation budget exhausted during parity probes".to_owned(),
+                ),
+                false,
+            );
+        }
+        budget.add(2);
+        let x: Vec<f64> = if scale == 0.0 {
+            vec![0.0; full_dim]
+        } else {
+            (0..full_dim)
+                .map(|_| scale * probe_rng.normal_f64())
+                .collect()
+        };
+        let Ok(lp_g) = mg.graph.eval_log_density_grad(&x, &mut grad_g) else {
+            return decline(
+                budget.used(),
+                Some("Stage-0 declined: ModelGraph::graph evaluation failed".to_owned()),
+                false,
+            );
+        };
+        let lp_c = compiled.log_density_grad(&x, &mut grad_c);
+        if !lp_g.is_finite()
+            || !lp_c.is_finite()
+            || !simd::all_finite(&grad_g)
+            || !simd::all_finite(&grad_c)
+        {
+            return decline(
+                budget.used(),
+                Some("Stage-0 declined: non-finite density or gradient at parity probe".to_owned()),
+                false,
+            );
+        }
+        let mut max_grad_diff = 0.0_f64;
+        let mut max_grad_norm = 0.0_f64;
+        for (&gg, &gc) in grad_g.iter().zip(&grad_c) {
+            max_grad_diff = max_grad_diff.max((gg - gc).abs());
+            max_grad_norm = max_grad_norm.max(gc.abs());
+        }
+        if max_grad_diff > 1e-6 * (1.0 + max_grad_norm) {
+            return decline(
+                budget.used(),
+                Some(format!(
+                    "Stage-0 declined: ModelGraph::graph gradient mismatch {max_grad_diff:.3e}"
+                )),
+                false,
+            );
+        }
+        if pi == 0 {
+            lp_g0 = lp_g;
+            lp_c0 = lp_c;
+        } else {
+            // Absolute offset-subtracted discrepancy (never scaled by `|lp_g0 - lp_c0|`).
+            let val_diff = ((lp_g - lp_g0) - (lp_c - lp_c0)).abs();
+            if val_diff > 1e-5 {
+                return decline(
+                    budget.used(),
+                    Some(format!(
+                        "Stage-0 declined: ModelGraph::graph offset-subtracted log-density mismatch {val_diff:.3e}"
+                    )),
+                    false,
+                );
+            }
+        }
     }
 
-    // Soundness check 2 (also warms the pre-hoisted fast-path cache once before parallel chains):
-    // verify `plan.reduced()` evaluates cleanly at 2 probe points.
+    // Soundness check 2 (also warms the immutable `FactorGraph` fast-path cache once before
+    // parallel chains): verify `plan.reduced()` evaluates cleanly AND satisfies the exact
+    // Bayes-rule marginal + conditional identity against `mg.graph` at 2 probe points.
     let r0 = vec![0.0; red_dim];
     let r1: Vec<f64> = (0..red_dim)
         .map(|_| 0.25 * probe_rng.normal_f64())
         .collect();
     let mut r_grad = vec![0.0; red_dim];
     for r in [&r0, &r1] {
-        let lp = red.eval_log_density_grad(r, &mut r_grad).ok()?;
-        if !lp.is_finite() || !simd::all_finite(&r_grad) {
-            return None;
+        if deadline.is_some_and(|dl| dl.passed()) {
+            return decline(
+                budget.used(),
+                Some("Stage-0 declined: deadline expired during reduced probes".to_owned()),
+                true,
+            );
         }
+        // Charge 2 evaluations (reduced graph grad + full graph Bayes check).
+        if budget.remaining() < 2 {
+            return decline(
+                budget.used(),
+                Some(
+                    "Stage-0 declined: evaluation budget exhausted during reduced probes"
+                        .to_owned(),
+                ),
+                false,
+            );
+        }
+        budget.add(2);
+        let Ok(lp) = red.eval_log_density_grad(r, &mut r_grad) else {
+            return decline(
+                budget.used(),
+                Some("Stage-0 declined: reduced graph evaluation failed".to_owned()),
+                false,
+            );
+        };
+        if !lp.is_finite() || !simd::all_finite(&r_grad) {
+            return decline(
+                budget.used(),
+                Some("Stage-0 declined: non-finite reduced density or gradient".to_owned()),
+                false,
+            );
+        }
+        if !verify_stage0_bayes_identity(&plan, &mg.graph, r, lp) {
+            return decline(
+                budget.used(),
+                Some(
+                    "Stage-0 declined: reduced marginal + conditional density failed Bayes check"
+                        .to_owned(),
+                ),
+                false,
+            );
+        }
+    }
+
+    if deadline.is_some_and(|dl| dl.passed()) {
+        return decline(
+            budget.used(),
+            Some("Stage-0 declined: deadline expired before reduced sampling".to_owned()),
+            true,
+        );
+    }
+    if cap != u64::MAX && budget.remaining() == 0 {
+        return decline(
+            budget.used(),
+            Some(
+                "Stage-0 declined: evaluation budget exhausted before reduced sampling".to_owned(),
+            ),
+            false,
+        );
     }
 
     let n_req = cfg.draws_per_chain.max(2);
@@ -2773,23 +3023,36 @@ fn try_run_stage0_gaussian_collapse(
         fast_path_tags.join(",")
     ));
 
-    let cap = if cfg.max_evals == 0 {
-        u64::MAX
-    } else {
-        cfg.max_evals as u64
-    };
-    let budget = EvalBudget::new(cap);
     let reduced_target = Stage0ReducedTarget { graph: red };
     let (red_chains, log_weights, abstain_reason, mut diag) =
         run_cascade_core(&reduced_target, cfg, &budget, None, clock, diag);
+    let spent_so_far = budget.used().max(diag.total_evals);
     if abstain_reason.is_some() || red_chains.is_empty() || red_chains.iter().any(|ch| ch.len() < 2)
     {
-        return None;
+        let expired = deadline.is_some_and(|dl| dl.passed());
+        return decline(
+            spent_so_far,
+            Some(format!(
+                "Stage-0 reduced sampling did not complete: {}",
+                abstain_reason.unwrap_or_else(|| "insufficient reduced draws".to_owned())
+            )),
+            expired,
+        );
+    }
+
+    if deadline.is_some_and(|dl| dl.passed()) {
+        return decline(
+            spent_so_far,
+            Some("Stage-0 abstained: wall-clock deadline expired before back-sampling".to_owned()),
+            true,
+        );
     }
 
     // Parallel deterministic exact conditional back-sampling (one Rayon task per chain,
-    // per-draw Philox substreams -> bit-identical serial vs parallel with minimal scheduling overhead).
+    // per-draw Philox substreams -> bit-identical serial vs parallel with minimal scheduling
+    // overhead), checking the wall-clock deadline on every draw so restoration cannot overrun.
     let n_chains = red_chains.len();
+    let deadline_hit = core::sync::atomic::AtomicBool::new(false);
     let lift_chain = |ci: usize| -> Option<Vec<Vec<f64>>> {
         let ch = &red_chains[ci];
         let mut out_ch = Vec::with_capacity(ch.len());
@@ -2799,6 +3062,12 @@ fn try_run_stage0_gaussian_collapse(
             Vec::new()
         };
         for (di, red_draw) in ch.iter().enumerate() {
+            if deadline_hit.load(core::sync::atomic::Ordering::Relaxed)
+                || deadline.is_some_and(|dl| dl.passed())
+            {
+                deadline_hit.store(true, core::sync::atomic::Ordering::Relaxed);
+                return None;
+            }
             let mut rng = sampling::stream(
                 cfg.seed,
                 PhaseDomain::Production,
@@ -2831,25 +3100,44 @@ fn try_run_stage0_gaussian_collapse(
         (0..n_chains).map(lift_chain).collect()
     };
 
+    if deadline_hit.load(core::sync::atomic::Ordering::Relaxed) {
+        return decline(
+            spent_so_far,
+            Some(
+                "Stage-0 abstained: wall-clock deadline expired during conditional back-sampling"
+                    .to_owned(),
+            ),
+            true,
+        );
+    }
+
     let mut full_chains: Vec<Vec<Vec<f64>>> = Vec::with_capacity(n_chains);
     for ch_opt in lifted_chains {
-        full_chains.push(ch_opt?);
+        let Some(ch) = ch_opt else {
+            return decline(
+                spent_so_far,
+                Some("Stage-0 declined: conditional back-sampling failed".to_owned()),
+                false,
+            );
+        };
+        full_chains.push(ch);
     }
 
     diag.dim = full_dim;
+    diag.total_evals = spent_so_far;
     diag.total_seconds = clock.elapsed();
     diag.sampling_seconds = (diag.total_seconds - diag.warmup_seconds).max(0.0);
     diag.n_chains = full_chains.len();
     diag.draws_per_chain = full_chains.first().map_or(0, Vec::len);
 
-    Some(CascadeOutput {
+    Stage0Outcome::Completed(Box::new(CascadeOutput {
         chains: full_chains,
         log_weights,
         integral_estimate: None,
         abstained: false,
         abstain_reason: None,
         diagnostics: diag,
-    })
+    }))
 }
 
 /// Run Cascade Layer-1 Black-Box inference on `target` (equivalent to
@@ -3010,16 +3298,74 @@ pub fn run_cascade_with_model<T: Target + Sync>(
     let rejected = match remaining_cfg(prior_check_evals.saturating_add(reserve)) {
         Some(mut checked_cfg) => {
             checked_cfg.parallel_chains = cfg.effective_parallel_chains(true);
-            let mut out = try_run_stage0_gaussian_collapse(
+            let mut out = match try_run_stage0_gaussian_collapse(
                 &compiled,
                 mg,
                 &checked_cfg,
                 clock,
                 peeled_compiled,
-            )
-            .unwrap_or_else(|| {
-                run_on_target(&compiled, model_graph, &checked_cfg, clock, peeled_compiled)
-            });
+            ) {
+                Stage0Outcome::Completed(stage0_out) => *stage0_out,
+                Stage0Outcome::Declined {
+                    spent_evals,
+                    notes,
+                    deadline_expired,
+                } => {
+                    prior_notes.extend(notes);
+                    if deadline_expired {
+                        let diag = CascadeDiagnostics {
+                            cascade_version: "0.8.0".to_owned(),
+                            output_contract: cfg.output_contract,
+                            dim: target.dim(),
+                            max_evals: cfg.max_evals as u64,
+                            total_evals: spent_evals,
+                            requested_draws_per_chain: cfg.draws_per_chain.max(2),
+                            ..CascadeDiagnostics::default()
+                        };
+                        CascadeOutput {
+                            chains: Vec::new(),
+                            log_weights: None,
+                            integral_estimate: None,
+                            abstained: true,
+                            abstain_reason: Some(
+                                "wall-clock deadline expired during Stage-0 collapse".to_owned(),
+                            ),
+                            diagnostics: diag,
+                        }
+                    } else if let Some(mut fb_cfg) = remaining_cfg(
+                        prior_check_evals
+                            .saturating_add(reserve)
+                            .saturating_add(spent_evals),
+                    ) {
+                        fb_cfg.parallel_chains = cfg.effective_parallel_chains(true);
+                        let mut fb_out =
+                            run_on_target(&compiled, model_graph, &fb_cfg, clock, peeled_compiled);
+                        fb_out.diagnostics.total_evals =
+                            fb_out.diagnostics.total_evals.saturating_add(spent_evals);
+                        fb_out
+                    } else {
+                        let diag = CascadeDiagnostics {
+                            cascade_version: "0.8.0".to_owned(),
+                            output_contract: cfg.output_contract,
+                            dim: target.dim(),
+                            max_evals: cfg.max_evals as u64,
+                            total_evals: spent_evals,
+                            requested_draws_per_chain: cfg.draws_per_chain.max(2),
+                            ..CascadeDiagnostics::default()
+                        };
+                        CascadeOutput {
+                            chains: Vec::new(),
+                            log_weights: None,
+                            integral_estimate: None,
+                            abstained: true,
+                            abstain_reason: Some(
+                                "evaluation budget exhausted during Stage-0 collapse".to_owned(),
+                            ),
+                            diagnostics: diag,
+                        }
+                    }
+                }
+            };
             // Without draws there is nothing to audit or release.
             let audit = if out.chains.iter().all(Vec::is_empty) {
                 Ok(())
@@ -6394,5 +6740,182 @@ mod tests {
             "sibling chain was starved of its per_chain_evals allocation"
         );
         assert!(budget.used() <= 1_000);
+    }
+
+    #[test]
+    fn p0_3_stage0_parity_probe_rejects_perturbation_under_1e8_offset() {
+        use numenomics_ir::CompiledDensity;
+        use numenomics_ir::graph::{
+            Expr, FactorGraph, FactorKind, LinearGaussianSpec, NoiseKind, OffsetKind,
+        };
+        use numenomics_ir::schema::{SupportConstraint, VarType};
+
+        let build = |y_shift: f64| {
+            let mut g = FactorGraph::new();
+            let pos = VarType::Constrained(SupportConstraint::LowerBound(0.0));
+            let sy = g.add_block("sy", pos.clone(), &[], false).unwrap();
+            let sw = g.add_block("sw", pos, &[], false).unwrap();
+            let w = g.add_block("w", VarType::Continuous, &[5], false).unwrap();
+            g.add_factor(
+                "sy_p",
+                FactorKind::Normal,
+                &[g.var(sy, 0), Expr::c(0.0), Expr::c(1.0)],
+            )
+            .unwrap();
+            g.add_factor(
+                "sw_p",
+                FactorKind::Normal,
+                &[g.var(sw, 0), Expr::c(0.0), Expr::c(1.0)],
+            )
+            .unwrap();
+            for k in 0..5 {
+                g.add_factor(
+                    format!("w_p[{k}]"),
+                    FactorKind::Normal,
+                    &[g.var(w, k), Expr::c(0.0), g.var(sw, 0)],
+                )
+                .unwrap();
+            }
+            let mut args: Vec<Expr> = (0..5).map(|k| g.var(w, k)).collect();
+            args.push(g.var(sy, 0));
+            let mut design = vec![0.0; 15 * 5];
+            for r in 0..15 {
+                design[r * 5 + (r % 5)] = 1.0;
+            }
+            g.add_factor(
+                "y",
+                FactorKind::LinearGaussian(Box::new(LinearGaussianSpec {
+                    y: vec![0.5 + y_shift; 15],
+                    design,
+                    n: 15,
+                    p: 5,
+                    offset: OffsetKind::None,
+                    noise: NoiseKind::SharedSigma,
+                    hoisted: None,
+                })),
+                &args,
+            )
+            .unwrap();
+            g
+        };
+
+        struct OffsetGraphTarget {
+            g: FactorGraph,
+            offset: f64,
+        }
+        impl Target for OffsetGraphTarget {
+            fn dim(&self) -> usize {
+                self.g.dim()
+            }
+            fn log_density(&self, x: &[f64]) -> f64 {
+                self.g.eval_log_density(x).unwrap() + self.offset
+            }
+            fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
+                self.g.eval_log_density_grad(x, grad).unwrap() + self.offset
+            }
+        }
+
+        // Oracle and `compiled` correspond to `g_good + 1e8`, while `mg.graph` is `g_bad`
+        // (differing by ~5 log-density units on top of the 1e8 offset — which the old
+        // `1e-4 * (1 + 1e8) = 10_000` tolerance would have silently accepted!).
+        let g_good = build(0.0);
+        let g_bad = build(1.0);
+        let oracle = OffsetGraphTarget {
+            g: g_good.clone(),
+            offset: 1.0e8,
+        };
+        let mut compiled = CompiledTarget::new(&oracle, CompiledDensity::compile(&g_good).unwrap());
+        compiled.certify(7).unwrap();
+        let mg = ModelGraph::from_factor_graph("test", g_bad);
+        let cfg = CascadeConfig {
+            n_chains: 2,
+            draws_per_chain: 20,
+            seed: 7,
+            parallel_chains: false,
+            ..CascadeConfig::default()
+        };
+        let outcome =
+            try_run_stage0_gaussian_collapse(&compiled, &mg, &cfg, Stopwatch::start(), false);
+        match outcome {
+            Stage0Outcome::Declined {
+                spent_evals, notes, ..
+            } => {
+                assert!(
+                    spent_evals > 0,
+                    "parity probes must be accounted in spent_evals"
+                );
+                assert!(
+                    notes.iter().any(|n| n.contains("mismatch")),
+                    "expected mismatch decline note, got {notes:?}"
+                );
+            }
+            Stage0Outcome::Completed(_) => {
+                panic!("Stage-0 MUST reject perturbed graph even under 1e8 constant offset!");
+            }
+        }
+    }
+
+    #[test]
+    fn p1_9_stage0_backsample_helper_preserves_bounded_coord_bit_exact() {
+        use numenomics_ir::graph::{Expr, FactorGraph, FactorKind};
+        use numenomics_ir::planner::{PlannerConfig, compile};
+        use numenomics_ir::schema::{SupportConstraint, VarType};
+
+        let mut g = FactorGraph::new();
+        let pos = VarType::Constrained(SupportConstraint::LowerBound(0.0));
+        let unit = VarType::Constrained(SupportConstraint::Bounded { lo: 0.0, hi: 1.0 });
+        let sy = g.add_block("sy", pos.clone(), &[], false).unwrap();
+        let sw = g.add_block("sw", pos, &[], false).unwrap();
+        let p = g.add_block("p", unit, &[], false).unwrap();
+        let w = g.add_block("w", VarType::Continuous, &[5], false).unwrap();
+        g.add_factor(
+            "sy_p",
+            FactorKind::Normal,
+            &[g.var(sy, 0), Expr::c(0.0), Expr::c(1.0)],
+        )
+        .unwrap();
+        g.add_factor(
+            "sw_p",
+            FactorKind::Normal,
+            &[g.var(sw, 0), Expr::c(0.0), Expr::c(1.0)],
+        )
+        .unwrap();
+        g.add_factor(
+            "p_p",
+            FactorKind::Beta,
+            &[g.var(p, 0), Expr::c(2.0), Expr::c(2.0)],
+        )
+        .unwrap();
+        for k in 0..5 {
+            g.add_factor(
+                format!("wp[{k}]"),
+                FactorKind::Normal,
+                &[g.var(w, k), g.var(p, 0), g.var(sw, 0)],
+            )
+            .unwrap();
+            g.add_factor(
+                format!("y[{k}]"),
+                FactorKind::Normal,
+                &[Expr::c(0.3), g.var(w, k), g.var(sy, 0)],
+            )
+            .unwrap();
+        }
+        let plan = compile(
+            &g,
+            &PlannerConfig {
+                apply_wall_charts: false,
+                hoist_sufficient_statistics: false,
+                contract_discrete: false,
+                integrate_cutpoints: false,
+                eliminate_gaussian: true,
+                ..PlannerConfig::default()
+            },
+        )
+        .unwrap();
+        let mut rng = sampling::stream(11, PhaseDomain::Production, 0, StreamTag::BackSample, 0);
+        let red_theta = [-0.1_f64, 0.2_f64, 35.0_f64];
+        let full = back_sample_stage0_draw(&plan, &red_theta, &mut rng)
+            .expect("Stage-0 back-sampling must succeed at Bounded unconstrained 35.0");
+        assert_eq!(full[2].to_bits(), 35.0_f64.to_bits());
     }
 }
