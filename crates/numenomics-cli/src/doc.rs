@@ -5,6 +5,7 @@
 //! reference directly in the binary so humans and coding agents can learn the
 //! language with zero network access.
 
+use numenomics_model::DistFamily;
 use serde_json::{Value, json};
 
 /// A single built-in offline documentation topic.
@@ -31,6 +32,8 @@ Available topics:
   diagnostics     Static error codes N00-N30, N30 proofs, and fix hints
   workflow        CLI commands: check, sample, predict, loo, sbc, audit, bench
   importers       Stan / brms (`import-stan`, `brms_to_num`) and PyMC importers
+
+Every command has `--help`; `numenomics --version` prints the version.
 
 Quickstart (`schools.num`):
   module demo.schools
@@ -61,6 +64,7 @@ Key CLI verbs:
   numenomics sbc schools.num --data data.json --mode prior|posterior
   numenomics fmt schools.num --check|--write
   numenomics bisect schools.num --data data.json
+  numenomics import-stan model.stan --model schools
   numenomics mcp",
     },
     DocTopic {
@@ -87,11 +91,15 @@ Statements inside `model { ... }`:
   plate g in School { ... }           Indexed plate block (body must consume `g`)
   observe y[i] ~ normal(mu, sigma)    Likelihood conditioning on Data/Static value
   emit summary = alpha                Generated quantity (`Draw` stage; excluded from density)
-  potential expr                      Arbitrary unnormalized log-density increment
+  emit y_rep = normal_rng(mu, sigma)  Random draw; `<dist>_rng` is legal only inside `emit`
+  potential(v, w) += expr             Unnormalized log-density increment; lists the
+                                      parameters that `expr` reads
 
 Likelihood modifiers (`| ...`):
   observe y[i] ~ normal(mu, sigma) | trunc(lo, hi)
-  observe y[i] ~ normal(mu, sigma) | cens(flag)
+  observe y[i] ~ normal(mu, sigma) | cens(lo, hi)
+                                      Only `lo < y[i] < hi` is known; `_` leaves a side
+                                      open: `cens(y[i], _)` is right-censored at `y[i]`
   y: real[Obs] | mi(is_missing)       Missing-value imputation indicator mask
   observe y[i] ~ normal(mu, sigma) | weight(w[i])
 
@@ -216,8 +224,9 @@ Inspect pass decisions and certificates with:
         name: "diagnostics",
         title: "Static Diagnostic Codes (N00-N30)",
         content: "\
-Pass 0 and the frontend emit structured codes with exact source spans.
-Use `--json` on `numenomics check` (or MCP `num_check`) for machine-readable output.
+Pass 0 and the frontend emit structured codes with 1-based `line:col` positions.
+`numenomics check --json` (or MCP `num_check`) reports `code`, `kind`, `message`,
+`line`, `col`, `end_line`, `end_col` and `span` for each diagnostic.
 
   Code  Kind                Cause & fix_hint
   ----  ------------------  ---------------------------------------------------------
@@ -258,7 +267,7 @@ Use `--json` on `numenomics check` (or MCP `num_check`) for machine-readable out
   N30   UnguardedIndex      Sequence lag (e.g. `z[t - 1]`) lacks a dominating guard.
                             Emits JSON counterexample:
                             {\"status\":\"refused\",\"code\":\"N30\",
-                             \"counterexample\":{\"t\":0},\"missing_fact\":\"1 <= t\"}
+                             \"counterexample\":{\"Time\":0},\"missing_fact\":\"1 <= Time\"}
                             Guard with `select(t == 0, init, trans[z[t - 1]])`.",
     },
     DocTopic {
@@ -291,11 +300,13 @@ End-to-end Bayesian verification workflow (every command supports `--json`):
 
   7. Calibration (Simulation-Based Calibration):
        numenomics sbc model.num --data data.json [--mode prior|posterior] [--sims N]
-                      [--chains N] [--warmup N] [--draws N] [--seed S]
-                      [--cache-dir DIR] [--no-cache] [--json]
+                      [--primed bounds.json] [--chains N] [--warmup N] [--draws N]
+                      [--seed S] [--cache-dir DIR] [--no-cache] [--json]
        An identical earlier run is answered from disk (`$XDG_CACHE_HOME/numenomics/sbc`, else
        `~/.cache/numenomics/sbc`) and marked `(cached)` / `\"cached\": true`; `--no-cache` recomputes.
-       Note: Primed-Prior SBC (2408.06504) is available via MCP `num_sbc` (`primedBounds`).
+       Primed-Prior SBC (2408.06504): `--primed` (MCP `primedBounds`) takes
+       {\"tau\": [0.1, 5]} and truncates the prior of `tau` to these bounds, in the simulated
+       parameters and in the fitted model alike.
 
   8. Model criticism & leave-one-out CV:
        numenomics loo fit.numfit --data data.json [--json]
@@ -314,6 +325,7 @@ tagged with `Evidence::Assumed` so downstream audits track translation provenanc
 
 Stan / brms:
   - Rust / native API:  `numenomics_stan_import::import_stan(src, model, module)`
+  - CLI:                `numenomics import-stan model.stan [--model M] [--module P] [--json]`
   - MCP tool:           `num_import_stan` (deferred; discover via `num_tool_search`)
   - R helper (`brms`):  `brms_to_num(fit_or_stan_code, module_name, model_name)`
   - WASM helper:        `import_stan_to_num(stan_source, ...)`
@@ -329,12 +341,26 @@ PyMC:
     Pass 5 non-centering.
 
 After importing:
-  1. Run `numenomics check imported.num` to verify Pass 0 invariants & N30 guards.
+  1. Run `numenomics check imported.num` (`import-stan ... > imported.num`) to verify Pass 0 invariants & N30 guards.
   2. Run `numenomics explain imported.num --data data.json` to inspect eliminations.
   3. Run `numenomics audit imported.num --data data.json --receipt --ledger ledger.json`
      to record `Evidence::Assumed` provenance and verify Bayes factorization.",
     },
 ];
+
+/// Names of all built-in distributions, read from the `distributions` topic so that the
+/// reference and `num_capabilities` cannot disagree.
+#[must_use]
+pub(crate) fn distribution_names() -> Vec<&'static str> {
+    TOPICS
+        .iter()
+        .filter(|topic| topic.name == "distributions")
+        .flat_map(|topic| topic.content.split(|c: char| c.is_whitespace()))
+        .filter_map(|word| word.split_once('('))
+        .map(|(name, _)| name)
+        .filter(|name| DistFamily::from_name(name).is_some())
+        .collect()
+}
 
 /// Returns the ordered list of valid documentation topic names.
 #[must_use]
@@ -387,4 +413,34 @@ pub(crate) fn render_doc(topic: Option<&str>, as_json: bool) -> Result<String, S
     }
     let entry = lookup_topic(topic)?;
     Ok(format!("# {}\n\n{}\n", entry.title, entry.content))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn distribution_topic_lists_every_family_once() {
+        let factor_rs = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../numenomics-model/src/factor.rs"
+        );
+        let source = std::fs::read_to_string(factor_rs).expect("factor.rs");
+        let known: BTreeSet<&str> = source
+            .lines()
+            .filter_map(|line| {
+                line.trim()
+                    .strip_prefix('"')?
+                    .split_once("\" => Some(Self::")
+            })
+            .map(|(name, _)| name)
+            .filter(|name| DistFamily::from_name(name).is_some())
+            .collect();
+        let listed = distribution_names();
+        assert_eq!(listed.len(), 52);
+        assert_eq!(listed.iter().copied().collect::<BTreeSet<_>>(), known);
+        let topic = doc_json(Some("distributions")).expect("topic")["content"].to_string();
+        assert!(topic.contains(&format!("All {} built-in", listed.len())));
+    }
 }

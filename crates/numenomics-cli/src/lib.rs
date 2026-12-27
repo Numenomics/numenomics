@@ -2,21 +2,24 @@
 //!
 //! Exposes [`run_cli`] so both the thin `numenomics` binary and in-process
 //! integration tests can exercise all subcommands: `doc`, `check`, `fmt`,
-//! `explain`, `sample`, `bench`, `sbc`, `bisect`, `audit`, and `mcp`.
+//! `explain`, `sample`, `predict`, `loo`, `priorsense`, `bench`, `sbc`, `bisect`, `audit`,
+//! `import-stan`, and `mcp`.
 
 #![forbid(unsafe_code)]
 
 mod atomic_write;
+mod audit;
 mod bench;
+mod diagnostic;
 mod doc;
+mod help;
 pub mod mcp;
 mod sbc_cache;
 
 pub use bench::BenchArgs;
 
 use atomic_write::write_atomic;
-use sbc_cache::{SbcCache, SbcRun};
-
+use audit::{AUDIT_TOL, max_discrepancy, with_charts};
 use numenomics_cert::{
     AssumedEntry, AssumptionLedger, LedgerStatus, ProvenRewriteEntry, RECEIPT_SCHEMA_VERSION,
     RULE_HMM_MARGINAL, RULE_LOGQUAD_BLOCK_DIAG, RULE_LOGQUAD_BLOCK_DIAG_MV, RULE_NON_CENTER,
@@ -24,20 +27,18 @@ use numenomics_cert::{
 };
 use numenomics_lower::{
     DEFAULT_POWER_SCALE_ALPHA, NumFit, PredictData, PredictKind, SampleConfig, SbcConfig, SbcMode,
-    compute_loo, power_scale_sensitivity, predict_with_kind, sample_posterior,
+    attach_emits, compute_loo, power_scale_sensitivity, predict_with_kind, sample_posterior,
 };
-use numenomics_model::{
-    Atom, BijectorKind, DecisionStatus, DimId, Dtype, Evidence, ExprId, ExprKind, Literal, Model,
-    Outcome, Posterior, Size, Support, VarDecl, VarKind,
-};
+use numenomics_model::{DecisionStatus, DimId, Dtype, Evidence, Model, Size, VarDecl, VarKind};
 use numenomics_passes::{
     BoundData, CompileOptions, CompiledPlan, PlanCache, ReducedPosterior, compile_plan,
 };
-use numenomics_ref::{DataEnv, ParamEnv, RefInterpreter};
-use numenomics_syntax::{CompileError, ModuleRegistry, compile_source, format_source};
+use numenomics_ref::DataEnv;
+use numenomics_stan_import::import_stan;
+use numenomics_syntax::{ModuleRegistry, compile_source, format_source};
+use sbc_cache::{SbcCache, SbcRun};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
-use std::f64::consts::PI;
 use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, Read as _};
@@ -45,31 +46,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-/// Maximum allowable Bayes-factorization discrepancy against the Reference Interpreter.
-pub(crate) const AUDIT_TOL: f64 = 1e-10;
+/// Most rows of a parameter table on a terminal. JSON and `.numfit` output is never cut.
+const MAX_TABLE_ROWS: usize = 40;
 
-/// Usage summary displayed on `--help` or missing command.
-const USAGE: &str = "\
-numenomics — unified CLI for the Numenomics PPL
-
-USAGE:
-    numenomics <COMMAND> [OPTIONS]
-
-COMMANDS:
-    doc     [topic] [--json]
-    check   <file.num> [--model <name>] [--json]
-    fmt     <file.num|dir|->... [--stdin] [--check] [--write] [--json]
-    explain <file.num> [--model <name>] [--data <data.json>] [--optimize <0..7>] [--mermaid] [--json]
-    bench   <file.num> --data <data.json> [--model <name>] [--iters N] [--card] [--svg <path>] [--json]
-    sample     <file.num> --data <data.json> [--model <name>] [--chains N] [--warmup N] [--draws N] [--seed S] [--save-fit <path.numfit>] [--json]
-    predict    <fit.numfit> --newdata <data.json> [--kind linpred|epred|predict] [--allow-new-levels|--no-allow-new-levels] [--seed S] [--json]
-    loo        <fit.numfit> --data <data.json> [--json]
-    priorsense <fit.numfit> --data <data.json> [--alpha 1.05] [--json]
-    sbc        <file.num> --data <data.json> [--model <name>] [--mode prior|posterior] [--sims N] [--chains N] [--warmup N] [--draws N] [--seed S] [--cache-dir <dir>] [--no-cache] [--json]
-    audit   <file.num> --data <data.json> [--model <name>] [--receipt] [--ndjson] [--ledger <path.json>] [--json]
-    bisect  <file.num> --data <data.json> [--model <name>] [--json]
-    mcp     Serve JSON-RPC 2.0 MCP tools over stdio
-";
+/// Model name of an import that does not choose one.
+pub(crate) const DEFAULT_IMPORT_MODEL: &str = "imported_model";
 
 /// Parsed CLI command.
 #[derive(Debug, Clone, PartialEq)]
@@ -98,10 +79,16 @@ pub enum Command {
     Audit(AuditArgs),
     /// Sweep optimization levels `0..=6` to isolate any discrepancy.
     Bisect(BisectArgs),
+    /// Translate Stan or `brms` source to `.num`.
+    ImportStan(ImportStanArgs),
     /// Run the JSON-RPC 2.0 MCP server on stdin/stdout.
     Mcp,
-    /// Display CLI help text.
+    /// Display help for all commands.
     Help,
+    /// Display help for the named command.
+    HelpFor(String),
+    /// Display the version.
+    Version,
 }
 
 /// Arguments for `numenomics doc`.
@@ -234,6 +221,8 @@ pub struct SbcArgs {
     pub sims: usize,
     /// Calibration mode (`prior` or data-conditioned `posterior`).
     pub mode: SbcMode,
+    /// JSON file `{ "param": [lo, hi] }` of Primed-Prior SBC bounds (prior mode only).
+    pub primed: Option<PathBuf>,
     /// Number of Markov chains per simulation (default `2`).
     pub chains: usize,
     /// Warmup iterations per chain (default `80`).
@@ -284,6 +273,19 @@ pub struct BisectArgs {
     pub json: bool,
 }
 
+/// Arguments for `numenomics import-stan`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportStanArgs {
+    /// Path to Stan or `brms` `.stan` source file.
+    pub file: PathBuf,
+    /// Name of the translated model.
+    pub model: String,
+    /// Optional `.num` module path.
+    pub module: Option<String>,
+    /// Emit structured JSON output.
+    pub json: bool,
+}
+
 /// Executes the `numenomics` CLI for `args` (excluding `argv[0]`).
 ///
 /// # Errors
@@ -299,7 +301,15 @@ pub fn run_cli(args: &[String]) -> Result<String, String> {
 /// Returns a human-readable (or JSON, for `check --json` / `fmt --json`) error string on
 /// argument, I/O, parse, check, certificate, audit, or sampling failures.
 pub fn run_cli_with_stdin(args: &[String], stdin_text: Option<&str>) -> Result<String, String> {
-    match parse_command(args)? {
+    let mut out = execute(parse_command(args)?, stdin_text)?;
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    Ok(out)
+}
+
+fn execute(command: Command, stdin_text: Option<&str>) -> Result<String, String> {
+    match command {
         Command::Doc(a) => doc::render_doc(a.topic.as_deref(), a.json),
         Command::Check(a) => cmd_check(&a),
         Command::Fmt(a) => cmd_fmt(&a, stdin_text),
@@ -313,7 +323,10 @@ pub fn run_cli_with_stdin(args: &[String], stdin_text: Option<&str>) -> Result<S
         Command::Audit(a) => cmd_audit(&a),
         Command::Bisect(a) => cmd_bisect(&a),
         Command::Mcp => mcp::serve_mcp_stdio().map(|()| String::new()),
-        Command::Help => Ok(USAGE.to_owned()),
+        Command::ImportStan(a) => cmd_import_stan(&a),
+        Command::Help => Ok(help::overview()),
+        Command::HelpFor(name) => help::command(&name).ok_or_else(|| unknown_subcommand(&name)),
+        Command::Version => Ok(format!("numenomics {}", env!("CARGO_PKG_VERSION"))),
     }
 }
 
@@ -326,6 +339,9 @@ pub fn parse_command(args: &[String]) -> Result<Command, String> {
     let Some((first, rest)) = args.split_first() else {
         return Ok(Command::Help);
     };
+    if rest.iter().any(|arg| arg == "--help" || arg == "-h") && help::command(first).is_some() {
+        return Ok(Command::HelpFor(first.clone()));
+    }
     match first.as_str() {
         "doc" => Ok(Command::Doc(parse_doc(rest)?)),
         "check" => Ok(Command::Check(parse_check(rest)?)),
@@ -339,6 +355,7 @@ pub fn parse_command(args: &[String]) -> Result<Command, String> {
         "sbc" => Ok(Command::Sbc(parse_sbc(rest)?)),
         "audit" => Ok(Command::Audit(parse_audit(rest)?)),
         "bisect" => Ok(Command::Bisect(parse_bisect(rest)?)),
+        "import-stan" => Ok(Command::ImportStan(parse_import_stan(rest)?)),
         "mcp" => {
             if let Some(extra) = rest.first() {
                 Err(format!("unexpected argument `{extra}` for `mcp`"))
@@ -346,9 +363,17 @@ pub fn parse_command(args: &[String]) -> Result<Command, String> {
                 Ok(Command::Mcp)
             }
         }
-        "help" | "--help" | "-h" => Ok(Command::Help),
-        other => Err(format!("unknown subcommand `{other}`\n\n{USAGE}")),
+        "help" => Ok(rest
+            .first()
+            .map_or(Command::Help, |name| Command::HelpFor(name.clone()))),
+        "--help" | "-h" => Ok(Command::Help),
+        "version" | "--version" | "-V" => Ok(Command::Version),
+        other => Err(unknown_subcommand(other)),
     }
+}
+
+fn unknown_subcommand(name: &str) -> String {
+    format!("unknown subcommand `{name}`\n\n{}", help::overview())
 }
 
 /// Loads bound data from a JSON file matching the declarations in `model`.
@@ -489,7 +514,17 @@ fn read_source(path: &Path) -> Result<String, String> {
 
 pub(crate) fn compile_file(path: &Path, entry_model: Option<&str>) -> Result<Model, String> {
     let src = read_source(path)?;
-    compile_source(&src, &ModuleRegistry::new(), entry_model).map_err(|e| e.to_string())
+    compile_text(&src, entry_model, &path.display().to_string())
+}
+
+/// Compiles in-memory source; errors name `label` and point at `line:col`.
+pub(crate) fn compile_text(
+    source: &str,
+    entry_model: Option<&str>,
+    label: &str,
+) -> Result<Model, String> {
+    compile_source(source, &ModuleRegistry::new(), entry_model)
+        .map_err(|e| diagnostic::render(label, source, &e))
 }
 
 // ============================================================================
@@ -539,7 +574,13 @@ pub(crate) fn check_source_json(
             }
             (true, doc)
         }
-        Err(err) => (false, compile_error_to_json(file_label, &err)),
+        Err(err) => {
+            let mut doc = diagnostic::to_json(src, &err);
+            if let Some(label) = file_label {
+                doc["file"] = Value::String(label.to_owned());
+            }
+            (false, doc)
+        }
     }
 }
 
@@ -597,56 +638,12 @@ fn cmd_check(args: &CheckArgs) -> Result<String, String> {
             );
             Ok(out)
         }
-        Err(err) => Err(err.to_string()),
+        Err(err) => Err(diagnostic::render(
+            &args.file.display().to_string(),
+            &src,
+            &err,
+        )),
     }
-}
-
-pub(crate) fn compile_error_to_json(file_label: Option<&str>, err: &CompileError) -> Value {
-    let (stage, diagnostics) = match err {
-        CompileError::Parse(e) => (
-            "parse",
-            vec![json!({ "kind": "ParseError", "message": e.to_string() })],
-        ),
-        CompileError::Lower(e) => (
-            "lower",
-            vec![json!({ "kind": "LowerError", "message": e.to_string() })],
-        ),
-        CompileError::Check(errs) => {
-            let diags = errs
-                .iter()
-                .map(|e| {
-                    let mut entry = json!({
-                        "kind": e.kind.to_string(),
-                        "span": e.span.to_string(),
-                        "message": e.message,
-                    });
-                    if let (Some(cx_raw), Some(obj)) =
-                        (&e.counterexample_json, entry.as_object_mut())
-                        && let Ok(cx_val) = serde_json::from_str::<Value>(cx_raw)
-                        && let Some(cx_obj) = cx_val.as_object()
-                    {
-                        for (k, v) in cx_obj {
-                            if k != "status" {
-                                obj.insert(k.clone(), v.clone());
-                            }
-                        }
-                    }
-                    entry
-                })
-                .collect();
-            ("check", diags)
-        }
-    };
-
-    let mut doc = json!({
-        "ok": false,
-        "stage": stage,
-        "diagnostics": diagnostics,
-    });
-    if let (Some(label), Some(obj)) = (file_label, doc.as_object_mut()) {
-        obj.insert("file".to_owned(), Value::String(label.to_owned()));
-    }
-    doc
 }
 
 fn cmd_fmt(args: &FmtArgs, stdin_text: Option<&str>) -> Result<String, String> {
@@ -1139,6 +1136,7 @@ pub(crate) fn explain_model_json(
 
     let compile_us_u64 = u64::try_from(compile_us).unwrap_or(u64::MAX);
     let doc = json!({
+        "ok": true,
         "model": model.name,
         "optimize": optimize,
         "model_hash": hash,
@@ -1266,7 +1264,8 @@ pub(crate) fn sample_model_json_with_fit(
     let posterior = ReducedPosterior::bind(plan, bound)?;
     let local_compile_us = t0.elapsed().as_micros();
 
-    let output = sample_posterior(&posterior, config, &model.name)?;
+    let mut output = sample_posterior(&posterior, config, &model.name)?;
+    let emit_warnings = attach_emits(model, bound, config, &mut output)?;
     let compile_us = if output.compile_us > 0 {
         output.compile_us
     } else {
@@ -1274,30 +1273,6 @@ pub(crate) fn sample_model_json_with_fit(
     };
     let compile_us_u64 = u64::try_from(compile_us).unwrap_or(u64::MAX);
     let sample_ms_u64 = u64::try_from(output.sample_ms).unwrap_or(u64::MAX);
-    let summaries: Vec<Value> = output
-        .summaries
-        .iter()
-        .map(|s| {
-            json!({
-                "name": s.name,
-                "mean": s.mean,
-                "sd": s.sd,
-                "rhat": s.rhat,
-                "ess_bulk": s.ess_bulk,
-            })
-        })
-        .collect();
-    let doc = json!({
-        "model": model.name,
-        "model_hash": model_hash_hex,
-        "reduced_dim": output.reduced_dim,
-        "full_dim": output.full_dim,
-        "total_draws": output.total_draws,
-        "divergences": output.divergences,
-        "compile_us": compile_us_u64,
-        "sample_ms": sample_ms_u64,
-        "summaries": summaries,
-    });
     let num_fit = NumFit::from_sample_result(
         &model.name,
         &model_hash_hex,
@@ -1308,6 +1283,22 @@ pub(crate) fn sample_model_json_with_fit(
         config,
         &output,
     )?;
+    let mut doc = json!({
+        "ok": true,
+        "model": model.name,
+        "model_hash": model_hash_hex,
+        "reduced_dim": output.reduced_dim,
+        "full_dim": output.full_dim,
+        "n_chains": config.n_chains,
+        "total_draws": output.total_draws,
+        "divergences": output.divergences,
+        "compile_us": compile_us_u64,
+        "sample_ms": sample_ms_u64,
+        "summaries": num_fit.summaries,
+    });
+    if !emit_warnings.is_empty() {
+        doc["emit_warnings"] = json!(emit_warnings);
+    }
     Ok((model_hash_hex, output, compile_us, doc, num_fit))
 }
 
@@ -1319,8 +1310,11 @@ fn count_verified_certificates(plan: &CompiledPlan) -> Result<usize, String> {
 
 fn cmd_sample(args: &SampleArgs) -> Result<String, String> {
     let raw_src = read_source(&args.file)?;
-    let model = compile_source(&raw_src, &ModuleRegistry::new(), args.model.as_deref())
-        .map_err(|e| e.to_string())?;
+    let model = compile_text(
+        &raw_src,
+        args.model.as_deref(),
+        &args.file.display().to_string(),
+    )?;
     let bound = load_json_data(&args.data, &model)?;
 
     let defaults = SampleConfig::default();
@@ -1363,9 +1357,21 @@ fn cmd_sample(args: &SampleArgs) -> Result<String, String> {
         let _ = writeln!(out, "Saved fit: {}", fit_path.display());
     }
     out.push('\n');
-    let _ = writeln!(
-        out,
-        "{:<24} | {:>10} | {:>10} | {:>8} | {:>8}",
+    out.push_str(&summary_table(&num_fit));
+    if let Some(warnings) = doc["emit_warnings"].as_array() {
+        for warning in warnings.iter().filter_map(Value::as_str) {
+            let _ = writeln!(out, "warning: {warning}");
+        }
+    }
+    Ok(out)
+}
+
+/// The first [`MAX_TABLE_ROWS`] summaries, and how many more there are.
+fn summary_table(fit: &NumFit) -> String {
+    let diagnostic =
+        |v: Option<f64>, digits| v.map_or("n/a".to_owned(), |v| format!("{v:.digits$}"));
+    let mut out = format!(
+        "{:<24} | {:>10} | {:>10} | {:>8} | {:>8}\n",
         "param", "mean", "sd", "rhat", "ess_bulk"
     );
     let _ = writeln!(
@@ -1373,24 +1379,35 @@ fn cmd_sample(args: &SampleArgs) -> Result<String, String> {
         "{:-<24}-+-{:-<10}-+-{:-<10}-+-{:-<8}-+-{:-<8}",
         "", "", "", "", ""
     );
-    for s in &output.summaries {
+    for s in fit.summaries.iter().take(MAX_TABLE_ROWS) {
         let _ = writeln!(
             out,
-            "{:<24} | {:>10.4} | {:>10.4} | {:>8.4} | {:>8.1}",
-            s.name, s.mean, s.sd, s.rhat, s.ess_bulk
+            "{:<24} | {:>10.4} | {:>10.4} | {:>8} | {:>8}",
+            s.name,
+            s.mean,
+            s.sd,
+            diagnostic(s.rhat, 4),
+            diagnostic(s.ess_bulk, 1)
         );
     }
-    Ok(out)
+    let hidden = fit.summaries.len().saturating_sub(MAX_TABLE_ROWS);
+    if hidden > 0 {
+        let _ = writeln!(
+            out,
+            "... ({hidden} more of {} parameters; `--json` and `--save-fit` have all)",
+            fit.summaries.len()
+        );
+    }
+    out
 }
 
 fn cmd_predict(args: &PredictArgs) -> Result<String, String> {
     let fit = NumFit::load(&args.fit)?;
-    let model = compile_source(
+    let model = compile_text(
         &fit.num_source,
-        &ModuleRegistry::new(),
         Some(&fit.model_name),
-    )
-    .map_err(|e| e.to_string())?;
+        &args.fit.display().to_string(),
+    )?;
     let raw = fs::read_to_string(&args.newdata).map_err(|e| {
         format!(
             "failed to read newdata file `{}`: {e}",
@@ -1445,12 +1462,11 @@ fn cmd_predict(args: &PredictArgs) -> Result<String, String> {
 
 fn cmd_loo(args: &LooArgs) -> Result<String, String> {
     let fit = NumFit::load(&args.fit)?;
-    let model = compile_source(
+    let model = compile_text(
         &fit.num_source,
-        &ModuleRegistry::new(),
         Some(&fit.model_name),
-    )
-    .map_err(|e| e.to_string())?;
+        &args.fit.display().to_string(),
+    )?;
     let bound = load_json_data(&args.data, &model)?;
     let loo = compute_loo(&fit, &bound)?;
     if args.json {
@@ -1462,12 +1478,11 @@ fn cmd_loo(args: &LooArgs) -> Result<String, String> {
 
 fn cmd_priorsense(args: &PriorsenseArgs) -> Result<String, String> {
     let fit = NumFit::load(&args.fit)?;
-    let model = compile_source(
+    let model = compile_text(
         &fit.num_source,
-        &ModuleRegistry::new(),
         Some(&fit.model_name),
-    )
-    .map_err(|e| e.to_string())?;
+        &args.fit.display().to_string(),
+    )?;
     let bound = load_json_data(&args.data, &model)?;
     let result = power_scale_sensitivity(&fit, &bound, args.alpha)?;
     if args.json {
@@ -1480,8 +1495,19 @@ fn cmd_priorsense(args: &PriorsenseArgs) -> Result<String, String> {
 fn cmd_sbc(args: &SbcArgs) -> Result<String, String> {
     let model = compile_file(&args.file, args.model.as_deref())?;
     let bound = load_json_data(&args.data, &model)?;
+    let primed_bounds = match &args.primed {
+        Some(path) => {
+            let raw = fs::read_to_string(path)
+                .map_err(|e| format!("failed to read bounds `{}`: {e}", path.display()))?;
+            let doc: Value = serde_json::from_str(&raw)
+                .map_err(|e| format!("failed to parse bounds `{}`: {e}", path.display()))?;
+            parse_primed_bounds(&doc, "--primed")?
+        }
+        None => BTreeMap::new(),
+    };
     let cfg = SbcConfig {
         n_sims: args.sims,
+        primed_bounds,
         sample: SampleConfig {
             n_chains: args.chains,
             n_warmup: args.warmup,
@@ -1518,6 +1544,73 @@ fn cmd_sbc(args: &SbcArgs) -> Result<String, String> {
         text
     };
     if report.passed { Ok(text) } else { Err(text) }
+}
+
+/// Reads Primed-Prior SBC bounds `{ "param": [lo, hi] }`; errors name `field`.
+pub(crate) fn parse_primed_bounds(
+    doc: &Value,
+    field: &str,
+) -> Result<BTreeMap<String, (f64, f64)>, String> {
+    let entries = doc
+        .as_object()
+        .ok_or_else(|| format!("`{field}` must be a JSON object mapping param -> [lo, hi]"))?;
+    entries
+        .iter()
+        .map(|(param, entry)| {
+            let pair = entry.as_array().map(Vec::as_slice);
+            match pair {
+                Some([lo, hi]) => match (lo.as_f64(), hi.as_f64()) {
+                    (Some(lo), Some(hi)) if lo.is_finite() && hi.is_finite() && lo < hi => {
+                        Ok((param.clone(), (lo, hi)))
+                    }
+                    _ => Err(format!(
+                        "`{field}` bounds of `{param}` must be finite with lo < hi, got {entry}"
+                    )),
+                },
+                _ => Err(format!(
+                    "`{field}` bounds of `{param}` must be a 2-element array [lo, hi], got {entry}"
+                )),
+            }
+        })
+        .collect()
+}
+
+fn cmd_import_stan(args: &ImportStanArgs) -> Result<String, String> {
+    let source = read_source(&args.file)?;
+    let doc = import_stan_json(&source, &args.model, args.module.as_deref())
+        .map_err(|e| format!("{}: {e}", args.file.display()))?;
+    if args.json {
+        return fmt_json_string(&doc);
+    }
+    // `#` starts a `.num` comment, so the text output stays a valid source file.
+    let mut out = String::new();
+    for warning in doc["warnings"].as_array().into_iter().flatten() {
+        for line in warning.as_str().unwrap_or_default().lines() {
+            let _ = writeln!(out, "# import-stan: {line}");
+        }
+    }
+    out.push_str(doc["num_source"].as_str().unwrap_or_default());
+    Ok(out)
+}
+
+/// Translates Stan source; shared by `import-stan` and the MCP tool `num_import_stan`.
+pub(crate) fn import_stan_json(
+    source: &str,
+    model: &str,
+    module: Option<&str>,
+) -> Result<Value, String> {
+    let imported = import_stan(source, model, module).map_err(|e| e.to_string())?;
+    let hash = imported.model.content_hash().to_hex();
+    Ok(json!({
+        "ok": true,
+        "model": imported.model.name,
+        "module": imported.model.module,
+        "hash": hash,
+        "model_hash": hash,
+        "num_source": imported.num_source,
+        "evidence": imported.evidence,
+        "warnings": imported.warnings,
+    }))
 }
 
 pub(crate) struct ReplayedCert {
@@ -1723,7 +1816,7 @@ fn reconcile_ledger_file(
 }
 
 pub(crate) struct AuditOutcome {
-    pub(crate) plan: Arc<CompiledPlan>,
+    pub(crate) model_hash: String,
     pub(crate) cert_report: String,
     pub(crate) verified_certs: usize,
     pub(crate) max_disc: f64,
@@ -1783,7 +1876,8 @@ pub(crate) fn audit_model_json(
     }
 
     // 2. Differential Bayes-factorization audit against zero-shared-kernel RefInterpreter.
-    let max_disc = differential_bayes_audit(&plan, bound)?;
+    let posterior = ReducedPosterior::bind(Arc::unwrap_or_clone(plan), bound)?;
+    let max_disc = max_discrepancy(&posterior, bound)?;
     let passed = max_disc < AUDIT_TOL;
 
     // 3. Build tamper-evident Anneal-style verification receipt (`numenomics-receipt/v1`).
@@ -1799,6 +1893,7 @@ pub(crate) fn audit_model_json(
         .map_err(|e| format!("failed to serialize verification receipt: {e}"))?;
 
     let doc = json!({
+        "ok": passed,
         "model": model.name,
         "model_hash": model_hash_hex,
         "passed": passed,
@@ -1809,7 +1904,7 @@ pub(crate) fn audit_model_json(
         "receipt": receipt_json,
     });
     Ok(AuditOutcome {
-        plan,
+        model_hash: model_hash_hex,
         cert_report,
         verified_certs,
         max_disc,
@@ -1823,7 +1918,7 @@ fn cmd_audit(args: &AuditArgs) -> Result<String, String> {
     let model = compile_file(&args.file, args.model.as_deref())?;
     let bound = load_json_data(&args.data, &model)?;
     let AuditOutcome {
-        plan,
+        model_hash,
         cert_report,
         verified_certs,
         max_disc,
@@ -1865,16 +1960,11 @@ fn cmd_audit(args: &AuditArgs) -> Result<String, String> {
     }
 
     let mut out = String::new();
-    let _ = writeln!(
-        out,
-        "Model: {} ({})",
-        model.name,
-        &plan.model_hash.to_hex()[..12]
-    );
+    let _ = writeln!(out, "Model: {} ({})", model.name, &model_hash[..12]);
     out.push_str(&cert_report);
     let _ = writeln!(
         out,
-        "  [diff] max |log p_ref_joint - (log p_marg + log p_cond)| = {max_disc:.3e} (tol={AUDIT_TOL:.1e})"
+        "  [diff] max |log p_ref - (log p_eval - log|J| + log p_cond)| = {max_disc:.3e} (tol={AUDIT_TOL:.1e})"
     );
     let _ = writeln!(
         out,
@@ -1898,12 +1988,8 @@ fn cmd_audit(args: &AuditArgs) -> Result<String, String> {
     }
 }
 
-fn bisect_single_pass(
-    model: &Model,
-    bound: &BoundData,
-    opt: u8,
-    out: &mut String,
-) -> Result<(Value, Option<String>), String> {
+/// Audits the plan of one optimization level: `(status, JSON fields)`.
+fn bisect_level(model: &Model, bound: &BoundData, opt: u8) -> Result<(LevelStatus, Value), String> {
     let plan = compile_plan(
         model,
         CompileOptions {
@@ -1913,72 +1999,81 @@ fn bisect_single_pass(
     )
     .map_err(|e| format!("compile_plan failed at optimize={opt}: {e}"))?;
 
-    if plan.eliminations.is_empty() && opt < 6 {
-        // Identity prefix: verify state & factors match unmodified Model density.
+    let rewrites = plan.hmm_marginals.len()
+        + plan.eliminations.len()
+        + plan.mv_eliminations.len()
+        + plan.non_centerings.len();
+    if rewrites == 0 && opt < 6 {
+        // No rewrite and no chart: the density must be the model density itself.
         let unchanged = plan.pre_density.state_vars == plan.post_constrained.state_vars
             && plan.pre_density.factors == plan.post_constrained.factors;
-        return if unchanged {
-            let _ = writeln!(
-                out,
-                "  [pass {opt}] OK    (identity vs Reference Interpreter)"
-            );
-            Ok((
-                json!({
-                    "pass": opt,
-                    "status": "ok",
-                    "mode": "identity",
-                    "max_diff": 0.0,
-                }),
-                None,
-            ))
+        return Ok(if unchanged {
+            (
+                LevelStatus::Ok,
+                json!({ "mode": "identity", "max_diff": 0.0 }),
+            )
         } else {
-            let msg = "unexpected IR mutation with zero eliminations".to_owned();
-            let _ = writeln!(out, "  [pass {opt}] FAIL  ({msg})");
-            Ok((
-                json!({ "pass": opt, "status": "fail", "message": msg }),
-                Some(msg),
-            ))
-        };
+            let msg = "density changed without a certified rewrite";
+            (LevelStatus::Fail, json!({ "message": msg }))
+        });
     }
 
-    match ReducedPosterior::bind(plan.clone(), bound) {
-        Ok(posterior) => match audit_posterior(&plan, &posterior, bound) {
-            Ok(max_disc) if max_disc < AUDIT_TOL => {
-                let _ = writeln!(
-                    out,
-                    "  [pass {opt}] OK    (max discrepancy = {max_disc:.3e})"
-                );
-                Ok((
-                    json!({ "pass": opt, "status": "ok", "max_diff": max_disc }),
-                    None,
-                ))
-            }
-            Ok(max_disc) => {
-                let msg = format!("max discrepancy = {max_disc:.3e} >= {AUDIT_TOL:.1e}");
-                let _ = writeln!(out, "  [pass {opt}] FAIL  ({msg})");
-                Ok((
-                    json!({
-                        "pass": opt,
-                        "status": "fail",
-                        "max_diff": max_disc,
-                        "message": msg,
-                    }),
-                    Some(msg),
-                ))
-            }
-            Err(e) => {
-                let _ = writeln!(out, "  [pass {opt}] FAIL  ({e})");
-                Ok((
-                    json!({ "pass": opt, "status": "fail", "message": e }),
-                    Some(e),
-                ))
-            }
-        },
-        Err(e) => {
-            let _ = writeln!(out, "  [pass {opt}] SKIP  ({e})");
-            Ok((json!({ "pass": opt, "status": "skip", "message": e }), None))
+    // Below Pass 6 the runtime binds only scalar parameters; charts make vectors bindable.
+    let needs_charts = opt < 6
+        && plan
+            .post_constrained
+            .state_vars
+            .iter()
+            .any(|v| !v.ty.dims.is_empty());
+    let (plan, mode) = if needs_charts {
+        (with_charts(&plan), "charted")
+    } else {
+        (plan, "direct")
+    };
+    let posterior = match ReducedPosterior::bind(plan, bound) {
+        Ok(posterior) => posterior,
+        Err(msg) => {
+            return Ok((LevelStatus::Skip, json!({ "mode": mode, "message": msg })));
         }
-    }
+    };
+    Ok(match max_discrepancy(&posterior, bound) {
+        Ok(max_disc) if max_disc < AUDIT_TOL => (
+            LevelStatus::Ok,
+            json!({ "mode": mode, "max_diff": max_disc }),
+        ),
+        Ok(max_disc) => (
+            LevelStatus::Fail,
+            json!({
+                "mode": mode,
+                "max_diff": max_disc,
+                "message": format!("max discrepancy = {max_disc:.3e} >= {AUDIT_TOL:.1e}"),
+            }),
+        ),
+        Err(msg) => (LevelStatus::Fail, json!({ "mode": mode, "message": msg })),
+    })
+}
+
+/// Whether the model without any rewrite has a finite density on `bound`. If it has, a final plan
+/// that faults is a regression of some pass; otherwise the data are at fault.
+fn baseline_evaluates(model: &Model, bound: &BoundData) -> bool {
+    let options = CompileOptions {
+        optimize: 0,
+        certified: true,
+    };
+    compile_plan(model, options)
+        .map_err(|e| e.to_string())
+        .and_then(|plan| ReducedPosterior::bind(with_charts(&plan), bound))
+        .and_then(|posterior| max_discrepancy(&posterior, bound))
+        .is_ok()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LevelStatus {
+    Ok,
+    Fail,
+    /// The runtime cannot evaluate this level, though it evaluates the final plan on the same
+    /// data, so nothing was compared.
+    Skip,
 }
 
 fn cmd_bisect(args: &BisectArgs) -> Result<String, String> {
@@ -1988,30 +2083,73 @@ fn cmd_bisect(args: &BisectArgs) -> Result<String, String> {
     let mut out = String::new();
     let _ = writeln!(out, "Bisecting {} across optimize = 0..=6:", model.name);
     let mut first_bad: Option<(u8, String)> = None;
+    let mut skipped: Vec<u8> = Vec::new();
     let mut passes_json = Vec::with_capacity(7);
 
-    for opt in 0..=6u8 {
-        let (entry, err) = bisect_single_pass(&model, &bound, opt, &mut out)?;
-        passes_json.push(entry);
-        if first_bad.is_none()
-            && let Some(msg) = err
-        {
-            first_bad = Some((opt, msg));
+    // The final plan decides whether the data can be evaluated at all. Only then does a level
+    // that does not bind say something about the level instead of the data.
+    let mut last = Some(bisect_level(&model, &bound, 6)?);
+    if let Some((status, entry)) = &last {
+        let unevaluated = match status {
+            LevelStatus::Skip => true,
+            LevelStatus::Fail => {
+                entry.get("max_diff").is_none() && !baseline_evaluates(&model, &bound)
+            }
+            LevelStatus::Ok => false,
+        };
+        if unevaluated {
+            let reason = entry["message"].as_str().unwrap_or_default();
+            return Err(format!(
+                "cannot evaluate `{}` on this data: {reason}",
+                model.name
+            ));
         }
     }
 
+    for opt in 0..=6u8 {
+        let (status, mut entry) = match last.take_if(|_| opt == 6) {
+            Some(result) => result,
+            None => bisect_level(&model, &bound, opt)?,
+        };
+        let message = entry["message"].as_str().unwrap_or_default().to_owned();
+        let label = match status {
+            LevelStatus::Ok => {
+                let mode = entry["mode"].as_str().unwrap_or_default();
+                let max_disc = entry["max_diff"].as_f64().unwrap_or(f64::NAN);
+                let _ = writeln!(
+                    out,
+                    "  [pass {opt}] OK    ({mode}, max discrepancy = {max_disc:.3e})"
+                );
+                "ok"
+            }
+            LevelStatus::Fail => {
+                let _ = writeln!(out, "  [pass {opt}] FAIL  ({message})");
+                first_bad.get_or_insert((opt, message));
+                "fail"
+            }
+            LevelStatus::Skip => {
+                let _ = writeln!(out, "  [pass {opt}] SKIP  ({message})");
+                skipped.push(opt);
+                "skip"
+            }
+        };
+        entry["pass"] = json!(opt);
+        entry["status"] = json!(label);
+        passes_json.push(entry);
+    }
+
     if args.json {
-        let doc = json!({
+        let text = fmt_json_string(&json!({
+            "ok": first_bad.is_none(),
             "model": model.name,
             "clean": first_bad.is_none(),
             "first_regression": first_bad.as_ref().map(|(pass, reason)| json!({
                 "pass": pass,
                 "reason": reason,
             })),
+            "skipped": skipped,
             "passes": passes_json,
-        });
-        let text = serde_json::to_string_pretty(&doc)
-            .map_err(|e| format!("JSON serialization failed: {e}"))?;
+        }))?;
         return if first_bad.is_none() {
             Ok(text)
         } else {
@@ -2020,253 +2158,22 @@ fn cmd_bisect(args: &BisectArgs) -> Result<String, String> {
     }
 
     if let Some((pass, reason)) = first_bad {
-        Err(format!(
+        return Err(format!(
             "{out}BISECT FOUND REGRESSION at pass {pass}: {reason}"
-        ))
-    } else {
+        ));
+    }
+    if skipped.is_empty() {
         let _ = writeln!(
             out,
             "BISECT CLEAN: all passes 0..=6 agree with Reference Interpreter"
         );
-        Ok(out)
+    } else {
+        let _ = writeln!(
+            out,
+            "BISECT CLEAN: every evaluated pass agrees with Reference Interpreter; not evaluated: {skipped:?}"
+        );
     }
-}
-
-// ============================================================================
-// Differential Bayes-Factorization Audit
-// ============================================================================
-
-/// Evaluates `|log p_ref_joint(θ, α) - (log p_marg(θ) + log p_cond(α | θ))|`
-/// across multiple probe points for both surviving parameters `θ` and any
-/// eliminated plate blocks `α`.
-pub(crate) fn differential_bayes_audit(
-    plan: &CompiledPlan,
-    bound: &BoundData,
-) -> Result<f64, String> {
-    let posterior = ReducedPosterior::bind(plan.clone(), bound)?;
-    audit_posterior(plan, &posterior, bound)
-}
-
-fn audit_posterior(
-    plan: &CompiledPlan,
-    posterior: &ReducedPosterior,
-    bound: &BoundData,
-) -> Result<f64, String> {
-    let ref_data = bound_to_ref_data(bound);
-    let interp = RefInterpreter::new(&plan.model);
-
-    let theta_probes = build_theta_probes(plan, 3)?;
-    let unconstrained = posterior.layout().unconstrained;
-    let d = posterior.layout().total_dim;
-    let mut grad = vec![0.0_f64; d];
-    let mut evaluator = posterior.evaluator();
-    let mut max_disc = 0.0_f64;
-
-    for probe_theta in &theta_probes {
-        let (q, total_log_jac) = if unconstrained {
-            constrain_to_unconstrained(plan, probe_theta)?
-        } else {
-            (probe_theta.clone(), 0.0)
-        };
-
-        let logp_marg_eval = match evaluator.value_grad(&q, &mut grad) {
-            Outcome::Finite(v) => v,
-            Outcome::OutsideSupport => {
-                return Err("audit probe landed outside support".to_owned());
-            }
-            Outcome::Fault { kind, message, .. } => {
-                return Err(format!("reduced evaluator fault ({kind}): {message}"));
-            }
-        };
-        let logp_marg_constrained = logp_marg_eval - total_log_jac;
-
-        // Gather conditional moments for every eliminated block
-        let mut block_moments = Vec::with_capacity(plan.eliminations.len());
-        for b_idx in 0..plan.eliminations.len() {
-            block_moments.push(posterior.conditional_moments(&q, b_idx)?);
-        }
-
-        // Test 3 distinct latent assignments α across all eliminated blocks
-        for z_shift in [0.0_f64, 0.75_f64, -1.3_f64] {
-            let mut ref_params = ParamEnv::new();
-            for (var, &val) in plan.post_constrained.state_vars.iter().zip(probe_theta) {
-                ref_params.reals.insert(var.name.clone(), vec![val]);
-            }
-
-            let mut logp_cond = 0.0_f64;
-            for (b_idx, elim) in plan.eliminations.iter().enumerate() {
-                let moments = &block_moments[b_idx];
-                let mut alpha = Vec::with_capacity(moments.len());
-                for (g, &(m, s)) in moments.iter().enumerate() {
-                    let sign = if g % 2 == 0 { 1.0 } else { -1.0 };
-                    #[allow(clippy::cast_precision_loss)]
-                    let wave = 0.35 * ((g % 5) as f64 - 2.0);
-                    let a = m + s * (z_shift * sign + wave);
-                    logp_cond += normal_logpdf(a, m, s);
-                    alpha.push(a);
-                }
-                ref_params.reals.insert(elim.eliminated_name.clone(), alpha);
-            }
-
-            let logp_joint_ref = match interp.eval_log_density(&ref_data, &ref_params) {
-                Outcome::Finite(v) => v,
-                Outcome::OutsideSupport => {
-                    return Err("Reference Interpreter reported OutsideSupport at probe".to_owned());
-                }
-                Outcome::Fault { kind, message, .. } => {
-                    return Err(format!("Reference Interpreter fault ({kind}): {message}"));
-                }
-            };
-
-            let disc = (logp_joint_ref - (logp_marg_constrained + logp_cond)).abs();
-            if !disc.is_finite() {
-                return Err("non-finite audit discrepancy".to_owned());
-            }
-            if disc > max_disc {
-                max_disc = disc;
-            }
-        }
-    }
-
-    Ok(max_disc)
-}
-
-pub(crate) fn build_theta_probes(
-    plan: &CompiledPlan,
-    n_probes: usize,
-) -> Result<Vec<Vec<f64>>, String> {
-    let vars = &plan.post_constrained.state_vars;
-    let mut probes = vec![Vec::with_capacity(vars.len()); n_probes];
-
-    for (v_idx, var) in vars.iter().enumerate() {
-        for (p_idx, probe) in probes.iter_mut().enumerate() {
-            let val = probe_value_for_var(plan, var, v_idx, p_idx)?;
-            probe.push(val);
-        }
-    }
-    Ok(probes)
-}
-
-pub(crate) fn probe_value_for_var(
-    plan: &CompiledPlan,
-    var: &VarDecl,
-    v_idx: usize,
-    p_idx: usize,
-) -> Result<f64, String> {
-    #[allow(clippy::cast_precision_loss)]
-    let offset = 0.35 * (p_idx as f64) + 0.17 * ((v_idx % 4) as f64);
-    match var.ty.support {
-        Support::Real => {
-            let base = match p_idx {
-                0 => 0.25,
-                1 => -0.65,
-                _ => 1.15,
-            };
-            Ok(base + 0.1 * offset)
-        }
-        Support::Lower(lo_expr) => {
-            let lo = eval_const_bound(plan, lo_expr)?;
-            Ok(lo + 0.65 + offset)
-        }
-        Support::Upper(hi_expr) => {
-            let hi = eval_const_bound(plan, hi_expr)?;
-            Ok(hi - 0.65 - offset)
-        }
-        Support::Interval(lo_expr, hi_expr) => {
-            let lo = eval_const_bound(plan, lo_expr)?;
-            let hi = eval_const_bound(plan, hi_expr)?;
-            let frac = match p_idx {
-                0 => 0.25,
-                1 => 0.5,
-                _ => 0.75,
-            };
-            Ok(lo + frac * (hi - lo))
-        }
-        ref other => Err(format!(
-            "unsupported support {other:?} for scalar audit probe on `{}`",
-            var.name
-        )),
-    }
-}
-
-pub(crate) fn constrain_to_unconstrained(
-    plan: &CompiledPlan,
-    theta: &[f64],
-) -> Result<(Vec<f64>, f64), String> {
-    let mut u = theta.to_vec();
-    let mut total_log_jac = 0.0_f64;
-
-    for bt in &plan.bijectors {
-        let Some((idx, _)) = plan
-            .post_constrained
-            .state_vars
-            .iter()
-            .enumerate()
-            .find(|(_, v)| v.id == bt.var)
-        else {
-            continue;
-        };
-        let x = theta[idx];
-        match bt.bijector {
-            BijectorKind::Identity => {}
-            BijectorKind::LowerExp { lower } => {
-                let lo = eval_const_bound(plan, lower)?;
-                let diff = x - lo;
-                if diff <= 0.0 {
-                    return Err(format!("probe value {x} not above lower bound {lo}"));
-                }
-                let q_i = diff.ln();
-                u[idx] = q_i;
-                total_log_jac += q_i;
-            }
-            BijectorKind::UpperNegExp { upper } => {
-                let hi = eval_const_bound(plan, upper)?;
-                let diff = hi - x;
-                if diff <= 0.0 {
-                    return Err(format!("probe value {x} not below upper bound {hi}"));
-                }
-                let q_i = diff.ln();
-                u[idx] = q_i;
-                total_log_jac += q_i;
-            }
-            BijectorKind::IntervalLogit { lower, upper } => {
-                let lo = eval_const_bound(plan, lower)?;
-                let hi = eval_const_bound(plan, upper)?;
-                let width = hi - lo;
-                let s = (x - lo) / width;
-                if s <= 0.0 || s >= 1.0 {
-                    return Err(format!("probe value {x} not strictly inside ({lo}, {hi})"));
-                }
-                u[idx] = (s / (1.0 - s)).ln();
-                total_log_jac += width.ln() + s.ln() + (1.0 - s).ln();
-            }
-            ref other => {
-                return Err(format!("unsupported bijector {other:?} in audit"));
-            }
-        }
-    }
-
-    Ok((u, total_log_jac))
-}
-
-fn eval_const_bound(plan: &CompiledPlan, expr: ExprId) -> Result<f64, String> {
-    match plan.post_constrained.exprs.get(expr).map(|n| &n.kind) {
-        Some(ExprKind::Atom {
-            atom: Atom::Const(Literal::Real(v)),
-            ..
-        }) => Ok(*v),
-        #[allow(clippy::cast_precision_loss)]
-        Some(ExprKind::Atom {
-            atom: Atom::Const(Literal::Int(v)),
-            ..
-        }) => Ok(*v as f64),
-        _ => Err(format!("expected constant bound expression at {expr:?}")),
-    }
-}
-
-fn normal_logpdf(x: f64, mu: f64, sd: f64) -> f64 {
-    let z = (x - mu) / sd;
-    -0.5 * (2.0 * PI).ln() - sd.ln() - 0.5 * z * z
+    Ok(out)
 }
 
 // ============================================================================
@@ -2673,6 +2580,7 @@ fn parse_sbc(args: &[String]) -> Result<SbcArgs, String> {
     let mut model: Option<String> = None;
     let mut sims = 24usize;
     let mut mode = SbcMode::Prior;
+    let mut primed: Option<PathBuf> = None;
     let mut chains = 2usize;
     let mut warmup = 80usize;
     let mut draws = 80usize;
@@ -2704,6 +2612,8 @@ fn parse_sbc(args: &[String]) -> Result<SbcArgs, String> {
             data = Some(PathBuf::from(val));
         } else if let Some(val) = consume_flag_value(args, &mut i, "--mode")? {
             mode = parse_sbc_mode(val)?;
+        } else if let Some(val) = consume_flag_value(args, &mut i, "--primed")? {
+            primed = Some(PathBuf::from(val));
         } else if let Some(val) = consume_flag_value(args, &mut i, "--sims")? {
             sims = parse_usize_flag("--sims", val)?;
         } else if let Some(val) = consume_flag_value(args, &mut i, "--chains")? {
@@ -2732,6 +2642,7 @@ fn parse_sbc(args: &[String]) -> Result<SbcArgs, String> {
         model,
         sims,
         mode,
+        primed,
         chains,
         warmup,
         draws,
@@ -2801,6 +2712,42 @@ fn parse_bisect(args: &[String]) -> Result<BisectArgs, String> {
         file,
         data,
         model,
+        json,
+    })
+}
+
+fn parse_import_stan(args: &[String]) -> Result<ImportStanArgs, String> {
+    let mut file: Option<PathBuf> = None;
+    let mut model = DEFAULT_IMPORT_MODEL.to_owned();
+    let mut module: Option<String> = None;
+    let mut json = false;
+    let mut i = 0;
+
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--json" {
+            json = true;
+            i += 1;
+        } else if let Some(val) = consume_flag_value(args, &mut i, "--model")? {
+            val.clone_into(&mut model);
+        } else if let Some(val) = consume_flag_value(args, &mut i, "--module")? {
+            module = Some(val.to_owned());
+        } else if arg.starts_with('-') {
+            return Err(format!("unknown flag `{arg}` for `import-stan`"));
+        } else if file.is_none() {
+            file = Some(PathBuf::from(arg));
+            i += 1;
+        } else {
+            return Err(format!(
+                "unexpected positional argument `{arg}` for `import-stan`"
+            ));
+        }
+    }
+
+    Ok(ImportStanArgs {
+        file: file.ok_or_else(|| "missing <file.stan> for `import-stan`".to_owned())?,
+        model,
+        module,
         json,
     })
 }

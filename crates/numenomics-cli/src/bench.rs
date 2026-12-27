@@ -1,26 +1,29 @@
 //! Verifiable speedup receipts (`numenomics bench --card --svg`).
 //!
 //! Inspired by `cargo bloodrust card --before --after --svg`, this command compiles
-//! a model at `optimize = 0` (baseline) and `optimize = 6` (certified passes), replays
+//! a model without marginalization (baseline, see [`Baseline`]) and at `optimize = 6`
+//! (certified passes), replays
 //! every emitted certificate, executes a live differential Bayes-factorization
 //! parity check against the zero-shared-kernel Reference Interpreter, and renders
 //! a compact terminal card, self-contained dark-slate SVG, and/or JSON report.
 
+use crate::audit::{AUDIT_TOL, interior_point, max_discrepancy, with_charts};
 use crate::{
-    AUDIT_TOL, build_theta_probes, compile_file, constrain_to_unconstrained, count_state_coords,
-    differential_bayes_audit, fmt_json_string, load_json_data, probe_value_for_var,
-    replay_all_certificates, short_hex,
+    compile_file, count_state_coords, fmt_json_string, load_json_data, replay_all_certificates,
+    short_hex,
 };
 use numenomics_model::{Model, Outcome, Posterior, Support};
-use numenomics_passes::{BoundData, CompileOptions, CompiledPlan, ReducedPosterior, compile_plan};
+use numenomics_passes::{
+    BoundData, CompileOptions, CompiledPlan, ReducedPosterior, compile_plan, non_center_one,
+};
 use serde_json::{Value, json};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-/// Number of unmeasured warmup `value_grad` calls before timing.
-const WARMUP_EVALS: usize = 5;
+/// Least duration of one timed batch of `value_grad` calls, in microseconds.
+const MIN_BATCH_US: f64 = 10.0;
 
 /// Default timed `value_grad` iterations per phase.
 pub(crate) const DEFAULT_BENCH_ITERS: usize = 200;
@@ -44,6 +47,38 @@ pub struct BenchArgs {
     pub json: bool,
 }
 
+/// What `before_us` times. All modes evaluate the full posterior, with nothing marginalized.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Baseline {
+    /// The model as written, on constrained coordinates.
+    Direct,
+    /// The runtime binds vector parameters only through Pass 6 charts.
+    Charted,
+    /// The runtime binds hierarchical effects only as Pass 5 non-centered state. This is the
+    /// parameterization a Stan user would write by hand.
+    NonCentered,
+    /// No full-dimension form can be evaluated, for this reason.
+    Unavailable(String),
+}
+
+impl Baseline {
+    const fn label(&self) -> &'static str {
+        match self {
+            Self::Direct => "optimize=0",
+            Self::Charted => "optimize=0 + charts",
+            Self::NonCentered => "optimize=0 + non-centered charts",
+            Self::Unavailable(_) => "optimize=0 unavailable",
+        }
+    }
+
+    fn note(&self) -> Option<&str> {
+        match self {
+            Self::Unavailable(reason) => Some(reason),
+            _ => None,
+        }
+    }
+}
+
 /// Complete benchmark receipt combining timing, dimension collapse, certificates, and parity.
 #[derive(Debug, Clone)]
 struct BenchReceipt {
@@ -53,9 +88,11 @@ struct BenchReceipt {
     after_dim: usize,
     dim_reduction_pct: f64,
     before_us: Option<f64>,
-    baseline_note: Option<String>,
+    baseline: Baseline,
     after_us: f64,
     speedup: Option<f64>,
+    /// Both sides evaluate the same non-centered density, so `speedup` is timing noise.
+    same_density: bool,
     iters: usize,
     parity_passed: bool,
     max_diff: f64,
@@ -96,7 +133,7 @@ fn run_bench(args: &BenchArgs) -> Result<BenchReceipt, String> {
     let model = compile_file(&args.file, args.model.as_deref())?;
     let bound = load_json_data(&args.data, &model)?;
 
-    let (before_dim, before_us, baseline_note) = measure_baseline(&model, &bound, args.iters)?;
+    let (before_dim, before_us, baseline) = measure_baseline(&model, &bound, args.iters)?;
 
     let opt_plan = compile_plan(
         &model,
@@ -115,11 +152,15 @@ fn run_bench(args: &BenchArgs) -> Result<BenchReceipt, String> {
         &opt_plan.model,
         &bound.dim_sizes,
     );
-    let opt_posterior = ReducedPosterior::bind(opt_plan.clone(), &bound)?;
-    let opt_probe = build_probe_q(&opt_plan, &opt_posterior);
+    let model_hash = opt_plan.model_hash.to_hex();
+    let same_density = baseline == Baseline::NonCentered
+        && opt_plan.eliminations.is_empty()
+        && opt_plan.mv_eliminations.is_empty();
+    let opt_posterior = ReducedPosterior::bind(opt_plan, &bound)?;
+    let opt_probe = interior_point(&opt_posterior, &bound)?;
     let after_us = time_value_grad(&opt_posterior, &opt_probe, args.iters)?;
 
-    let max_diff = differential_bayes_audit(&opt_plan, &bound)?;
+    let max_diff = max_discrepancy(&opt_posterior, &bound)?;
     let parity_passed = max_diff < AUDIT_TOL;
 
     let dim_reduction_pct = compute_dim_reduction_pct(before_dim, after_dim);
@@ -129,14 +170,15 @@ fn run_bench(args: &BenchArgs) -> Result<BenchReceipt, String> {
 
     Ok(BenchReceipt {
         model_name: model.name,
-        model_hash: opt_plan.model_hash.to_hex(),
+        model_hash,
         before_dim,
         after_dim,
         dim_reduction_pct,
         before_us,
-        baseline_note,
+        baseline,
         after_us,
         speedup,
+        same_density,
         iters: args.iters,
         parity_passed,
         max_diff,
@@ -150,8 +192,8 @@ fn measure_baseline(
     model: &Model,
     bound: &BoundData,
     iters: usize,
-) -> Result<(usize, Option<f64>, Option<String>), String> {
-    let base_plan = compile_plan(
+) -> Result<(usize, Option<f64>, Baseline), String> {
+    let plan = compile_plan(
         model,
         CompileOptions {
             optimize: 0,
@@ -159,61 +201,52 @@ fn measure_baseline(
         },
     )
     .map_err(|err| format!("baseline compile_plan (optimize=0) failed: {err}"))?;
+    let before_dim =
+        count_state_coords(&plan.pre_density.state_vars, &plan.model, &bound.dim_sizes);
 
-    let before_dim = count_state_coords(
-        &base_plan.pre_density.state_vars,
-        &base_plan.model,
-        &bound.dim_sizes,
-    );
-
-    match ReducedPosterior::bind(base_plan.clone(), bound) {
-        Ok(posterior) => {
-            let probe = build_probe_q(&base_plan, &posterior);
-            let median_us = time_value_grad(&posterior, &probe, iters)?;
-            Ok((before_dim, Some(median_us), None))
-        }
-        Err(bind_err) => {
-            let note = if model_has_discrete_latent(model) {
-                "requires Pass 3 discrete marginalization".to_owned()
-            } else {
-                bind_err
-            };
-            Ok((before_dim, None, Some(note)))
-        }
-    }
-}
-
-fn model_has_discrete_latent(model: &Model) -> bool {
-    model
+    if model
         .vars
         .iter()
         .any(|var| matches!(var.ty.support, Support::Finite(_)))
-}
-
-fn build_probe_q(plan: &CompiledPlan, posterior: &ReducedPosterior) -> Vec<f64> {
-    let dim = posterior.layout().total_dim;
-    if let Ok(probes) = build_theta_probes(plan, 1)
-        && let Some(theta) = probes.first()
     {
-        if !posterior.layout().unconstrained {
-            return theta.clone();
-        }
-        if let Ok((unconstrained_q, _)) = constrain_to_unconstrained(plan, theta) {
-            return unconstrained_q;
+        let reason = "requires Pass 3 discrete marginalization".to_owned();
+        return Ok((before_dim, None, Baseline::Unavailable(reason)));
+    }
+
+    let candidates = [
+        (Baseline::Direct, plan.clone()),
+        (Baseline::Charted, with_charts(&plan)),
+        (Baseline::NonCentered, with_charts(&non_centered(&plan)?)),
+    ];
+    let mut reason = String::new();
+    for (mode, candidate) in candidates {
+        match ReducedPosterior::bind(candidate, bound) {
+            Ok(posterior) => {
+                let probe = interior_point(&posterior, bound)?;
+                let median_us = time_value_grad(&posterior, &probe, iters)?;
+                return Ok((before_dim, Some(median_us), mode));
+            }
+            Err(err) => reason = err,
         }
     }
-    if !posterior.layout().unconstrained {
-        let mut fallback = Vec::with_capacity(dim);
-        for (idx, var) in plan.post_constrained.state_vars.iter().enumerate() {
-            fallback.push(probe_value_for_var(plan, var, idx, 0).unwrap_or(0.25));
-        }
-        if fallback.len() == dim {
-            return fallback;
-        }
-    }
-    vec![0.0_f64; dim]
+    Ok((before_dim, None, Baseline::Unavailable(reason)))
 }
 
+/// `plan` with every Pass 5 rewrite that applies and no Pass 3 or 4 rewrite.
+fn non_centered(plan: &CompiledPlan) -> Result<CompiledPlan, String> {
+    let mut out = plan.clone();
+    let mut done = Vec::new();
+    while let Some(nc) = non_center_one(&out.post_constrained, &done)
+        .map_err(|err| format!("baseline non-centering failed: {err}"))?
+    {
+        done.push(nc.non_centered_var);
+        out.post_constrained = nc.rewrite.post.clone();
+        out.non_centerings.push(nc);
+    }
+    Ok(out)
+}
+
+/// Median wall time of one `value_grad` in microseconds, over `iters` timed batches.
 fn time_value_grad(
     posterior: &ReducedPosterior,
     probe: &[f64],
@@ -221,35 +254,30 @@ fn time_value_grad(
 ) -> Result<f64, String> {
     let mut grad = vec![0.0_f64; probe.len()];
     let mut evaluator = posterior.evaluator();
-
-    for _ in 0..WARMUP_EVALS {
-        match evaluator.value_grad(probe, &mut grad) {
-            Outcome::Finite(_) => {}
-            Outcome::OutsideSupport => {
-                return Err("benchmark probe landed outside model support".to_owned());
-            }
-            Outcome::Fault { kind, message, .. } => {
-                return Err(format!("benchmark evaluator fault ({kind}): {message}"));
-            }
-        }
-    }
-
-    let mut timings = Vec::with_capacity(iters);
-    for _ in 0..iters {
+    let mut time_batch = |calls: u32| -> Result<f64, String> {
         let start = Instant::now();
-        let outcome = evaluator.value_grad(probe, &mut grad);
-        let elapsed_us = start.elapsed().as_secs_f64() * 1e6;
-        match outcome {
-            Outcome::Finite(_) => timings.push(elapsed_us),
-            Outcome::OutsideSupport => {
-                return Err("benchmark probe landed outside model support".to_owned());
-            }
-            Outcome::Fault { kind, message, .. } => {
-                return Err(format!("benchmark evaluator fault ({kind}): {message}"));
+        for _ in 0..calls {
+            match std::hint::black_box(evaluator.value_grad(probe, &mut grad)) {
+                Outcome::Finite(_) => {}
+                Outcome::OutsideSupport => {
+                    return Err("benchmark probe landed outside model support".to_owned());
+                }
+                Outcome::Fault { kind, message, .. } => {
+                    return Err(format!("benchmark evaluator fault ({kind}): {message}"));
+                }
             }
         }
-    }
+        Ok(start.elapsed().as_secs_f64() * 1e6)
+    };
 
+    // A small model takes less time than the clock call around it, so time whole batches.
+    let mut calls = 1;
+    while time_batch(calls)? < MIN_BATCH_US {
+        calls *= 2;
+    }
+    let mut timings = (0..iters)
+        .map(|_| Ok(time_batch(calls)? / f64::from(calls)))
+        .collect::<Result<Vec<_>, String>>()?;
     Ok(numenomics_core::stats::median(&mut timings).unwrap_or(0.0))
 }
 
@@ -274,6 +302,15 @@ fn format_reproduce_cmd(args: &BenchArgs) -> String {
     cmd
 }
 
+/// Fewer dimensions do not always make one gradient cheaper, so name the direction.
+fn speedup_label(speedup: f64) -> String {
+    if speedup < 1.0 {
+        format!("{:.2}x slower", 1.0 / speedup)
+    } else {
+        format!("{speedup:.2}x faster")
+    }
+}
+
 fn format_card(receipt: &BenchReceipt) -> String {
     let short_hash = short_hex_len(&receipt.model_hash, 12);
     let parity_label = if receipt.parity_passed {
@@ -294,13 +331,14 @@ fn format_card(receipt: &BenchReceipt) -> String {
     if let Some(before_us) = receipt.before_us {
         let _ = writeln!(
             out,
-            "before      {before_us:>7.3} us/grad  (optimize=0, {}d)",
+            "before      {before_us:>7.3} us/grad  ({}, {}d)",
+            receipt.baseline.label(),
             receipt.before_dim
         );
     } else {
         let note = receipt
-            .baseline_note
-            .as_deref()
+            .baseline
+            .note()
             .unwrap_or("baseline bind unavailable");
         let _ = writeln!(
             out,
@@ -315,10 +353,16 @@ fn format_card(receipt: &BenchReceipt) -> String {
         receipt.after_us, receipt.after_dim
     );
 
-    if let Some(speedup) = receipt.speedup {
+    if receipt.same_density {
         let _ = writeln!(
             out,
-            "  {speedup:.2}x faster (wall median, {} iters)",
+            "  no speedup: nothing was marginalized, both sides evaluate the same density"
+        );
+    } else if let Some(speedup) = receipt.speedup {
+        let _ = writeln!(
+            out,
+            "  {} (wall median, {} iters)",
+            speedup_label(speedup),
             receipt.iters
         );
     } else {
@@ -407,7 +451,11 @@ fn compute_svg_metrics(
             after_w,
             format!("{before_us:.3} us/grad"),
             format!("{:.3} us/grad", receipt.after_us),
-            format!("{speedup:.2}x faster"),
+            if receipt.same_density {
+                "same density".to_owned()
+            } else {
+                speedup_label(speedup)
+            },
         )
     } else {
         let peak = receipt.before_dim.max(receipt.after_dim).max(1) as f64;
@@ -447,9 +495,11 @@ fn receipt_to_json(receipt: &BenchReceipt, card_text: &str, svg_path: Option<&Pa
         "after_dim": receipt.after_dim,
         "dim_reduction_pct": receipt.dim_reduction_pct,
         "before_us": receipt.before_us,
-        "baseline_note": receipt.baseline_note,
+        "baseline": receipt.baseline.label(),
+        "baseline_note": receipt.baseline.note(),
         "after_us": receipt.after_us,
         "speedup": receipt.speedup,
+        "same_density": receipt.same_density,
         "iters": receipt.iters,
         "parity_passed": receipt.parity_passed,
         "max_diff": receipt.max_diff,

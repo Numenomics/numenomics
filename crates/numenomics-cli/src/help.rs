@@ -1,0 +1,265 @@
+//! `--help` text: one table drives the overview and every `numenomics <command> --help`.
+
+use std::fmt::Write as _;
+
+struct CommandHelp {
+    name: &'static str,
+    about: &'static str,
+    /// Everything after the command name.
+    synopsis: &'static str,
+    options: &'static [(&'static str, &'static str)],
+}
+
+const JSON: (&str, &str) = ("--json", "Print one JSON document");
+const MODEL: (&str, &str) = ("--model <name>", "Entry model when the file has several");
+const DATA: (&str, &str) = ("--data <data.json>", "Dimension sizes and data values");
+const CHAINS: (&str, &str) = ("--chains <N>", "Number of Markov chains");
+const WARMUP: (&str, &str) = ("--warmup <N>", "Warmup iterations per chain");
+const DRAWS: (&str, &str) = ("--draws <N>", "Draws per chain after warmup");
+const SEED: (&str, &str) = ("--seed <S>", "Random seed");
+
+const COMMANDS: &[CommandHelp] = &[
+    CommandHelp {
+        name: "doc",
+        about: "Print the built-in language and toolchain reference",
+        synopsis: "[topic] [--json]",
+        options: &[JSON],
+    },
+    CommandHelp {
+        name: "check",
+        about: "Parse a model and run the static checks",
+        synopsis: "<file.num> [--model <name>] [--json]",
+        options: &[MODEL, JSON],
+    },
+    CommandHelp {
+        name: "fmt",
+        about: "Format `.num` source",
+        synopsis: "<file.num|dir|->... [--stdin] [--check] [--write] [--json]",
+        options: &[
+            ("--stdin", "Read source from standard input (same as `-`)"),
+            (
+                "--check",
+                "Fail if any file is not formatted; write nothing",
+            ),
+            ("--write", "Rewrite files in place"),
+            JSON,
+        ],
+    },
+    CommandHelp {
+        name: "explain",
+        about: "Show which rewrite passes fire, and why",
+        synopsis: "<file.num> [--model <name>] [--data <data.json>] [--optimize <0..7>] [--mermaid] [--json]",
+        options: &[
+            MODEL,
+            DATA,
+            ("--optimize <0..7>", "Last pass to run (default 6)"),
+            ("--mermaid", "Print a Mermaid flowchart of the rewrites"),
+            JSON,
+        ],
+    },
+    CommandHelp {
+        name: "bench",
+        about: "Time gradients before and after the certified rewrites",
+        synopsis: "<file.num> --data <data.json> [--model <name>] [--iters N] [--card] [--svg <path>] [--json]",
+        options: &[
+            DATA,
+            MODEL,
+            ("--iters <N>", "Timed gradient evaluations (default 200)"),
+            ("--card", "Print the receipt card (default)"),
+            ("--svg <path>", "Also write the card as SVG"),
+            JSON,
+        ],
+    },
+    CommandHelp {
+        name: "sample",
+        about: "Draw from the posterior",
+        synopsis: "<file.num> --data <data.json> [--model <name>] [--chains N] [--warmup N] [--draws N] [--seed S] [--save-fit <path.numfit>] [--json]",
+        options: &[
+            DATA,
+            MODEL,
+            CHAINS,
+            WARMUP,
+            DRAWS,
+            SEED,
+            (
+                "--save-fit <path.numfit>",
+                "Save all draws for loo, priorsense and predict",
+            ),
+            JSON,
+        ],
+    },
+    CommandHelp {
+        name: "predict",
+        about: "Predict new data from a saved fit",
+        synopsis: "<fit.numfit> --newdata <data.json> [--kind linpred|epred|predict] [--allow-new-levels|--no-allow-new-levels] [--seed S] [--json]",
+        options: &[
+            (
+                "--newdata <data.json>",
+                "Dimension sizes and covariates to predict at",
+            ),
+            ("--kind <kind>", "linpred, epred, or predict (default)"),
+            (
+                "--allow-new-levels",
+                "Draw effects of unseen groups from their prior (default)",
+            ),
+            ("--no-allow-new-levels", "Fail on unseen groups"),
+            SEED,
+            JSON,
+        ],
+    },
+    CommandHelp {
+        name: "loo",
+        about: "Estimate out-of-sample fit with PSIS-LOO and WAIC",
+        synopsis: "<fit.numfit> --data <data.json> [--json]",
+        options: &[DATA, JSON],
+    },
+    CommandHelp {
+        name: "priorsense",
+        about: "Test how sensitive the posterior is to prior and likelihood",
+        synopsis: "<fit.numfit> --data <data.json> [--alpha 1.05] [--json]",
+        options: &[
+            DATA,
+            (
+                "--alpha <a>",
+                "Power-scaling exponent, above 1 (default 1.05)",
+            ),
+            JSON,
+        ],
+    },
+    CommandHelp {
+        name: "sbc",
+        about: "Check calibration of the sampler by simulation",
+        synopsis: "<file.num> --data <data.json> [--model <name>] [--mode prior|posterior] [--primed <bounds.json>] [--sims N] [--chains N] [--warmup N] [--draws N] [--seed S] [--cache-dir <dir>] [--no-cache] [--json]",
+        options: &[
+            DATA,
+            MODEL,
+            (
+                "--mode <mode>",
+                "prior (default), or posterior around the observed data",
+            ),
+            ("--posterior", "Same as `--mode posterior`"),
+            (
+                "--primed <bounds.json>",
+                "Truncate the priors to {\"param\": [lo, hi]} (prior mode)",
+            ),
+            ("--sims <N>", "Number of simulations (default 24)"),
+            CHAINS,
+            WARMUP,
+            DRAWS,
+            SEED,
+            (
+                "--cache-dir <dir>",
+                "Report cache (default $XDG_CACHE_HOME/numenomics/sbc, else ~/.cache/numenomics/sbc)",
+            ),
+            (
+                "--no-cache",
+                "Recompute, and neither read nor write the cache",
+            ),
+            JSON,
+        ],
+    },
+    CommandHelp {
+        name: "audit",
+        about: "Replay certificates and compare densities with the reference interpreter",
+        synopsis: "<file.num> --data <data.json> [--model <name>] [--receipt] [--ndjson] [--ledger <path.json>] [--json]",
+        options: &[
+            DATA,
+            MODEL,
+            ("--receipt", "Print the verification receipt"),
+            ("--ndjson", "Print the receipt as newline-delimited JSON"),
+            (
+                "--ledger <path.json>",
+                "Reconcile assumptions with a ledger file",
+            ),
+            JSON,
+        ],
+    },
+    CommandHelp {
+        name: "bisect",
+        about: "Audit every optimization level and name the first bad pass",
+        synopsis: "<file.num> --data <data.json> [--model <name>] [--json]",
+        options: &[DATA, MODEL, JSON],
+    },
+    CommandHelp {
+        name: "import-stan",
+        about: "Translate Stan or brms source to `.num`",
+        synopsis: "<file.stan> [--model <name>] [--module <name>] [--json]",
+        options: &[
+            (
+                "--model <name>",
+                "Name of the new model (default imported_model)",
+            ),
+            ("--module <name>", "Module header of the new file"),
+            JSON,
+        ],
+    },
+    CommandHelp {
+        name: "mcp",
+        about: "Serve JSON-RPC 2.0 MCP tools over stdio",
+        synopsis: "",
+        options: &[],
+    },
+];
+
+/// Help for all commands.
+pub(crate) fn overview() -> String {
+    let mut out = String::from(
+        "numenomics — unified CLI for the Numenomics PPL\n\n\
+         USAGE:\n    numenomics <COMMAND> [OPTIONS]\n\nCOMMANDS:\n",
+    );
+    for command in COMMANDS {
+        let _ = writeln!(out, "    {:<12}{}", command.name, command.about);
+    }
+    out.push_str(
+        "\nOPTIONS:\n    -h, --help      Print help; `numenomics <COMMAND> --help` lists its options\n    \
+         -V, --version   Print the version\n\nSYNOPSIS:\n",
+    );
+    for command in COMMANDS {
+        let _ = writeln!(
+            out,
+            "{}",
+            format!("    numenomics {} {}", command.name, command.synopsis).trim_end()
+        );
+    }
+    out
+}
+
+/// Help for one command, or `None` if there is no command `name`.
+pub(crate) fn command(name: &str) -> Option<String> {
+    let entry = COMMANDS.iter().find(|c| c.name == name)?;
+    let mut out = format!("{}\n\nUSAGE:\n", entry.about);
+    let _ = writeln!(
+        out,
+        "{}",
+        format!("    numenomics {name} {}", entry.synopsis).trim_end()
+    );
+    out.push_str("\nOPTIONS:\n");
+    for (flag, about) in entry
+        .options
+        .iter()
+        .chain(&[("-h, --help", "Print this help")])
+    {
+        let _ = writeln!(out, "    {flag:<26}{about}");
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_synopsis_flag_is_described() {
+        for entry in COMMANDS {
+            let help = command(entry.name).expect("listed command");
+            let options = help.split("OPTIONS:").nth(1).expect("options section");
+            for flag in entry
+                .synopsis
+                .split(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
+                .filter(|word| word.starts_with("--"))
+            {
+                assert!(options.contains(flag), "{} {flag}", entry.name);
+            }
+        }
+    }
+}
