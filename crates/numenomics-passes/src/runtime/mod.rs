@@ -1578,6 +1578,42 @@ fn verify_nc_matches_post_det(
     density: &numenomics_model::Density<numenomics_model::Constrained>,
     nc: &crate::non_center::NonCenterRewrite,
 ) -> Result<(), String> {
+    let CertWitness::NonCenter(w) = &nc.certificate.witness else {
+        return Err(format!(
+            "non-centered `{}` does not carry a NonCenterWitness",
+            nc.centered_name
+        ));
+    };
+    if nc.centered_var != w.centered_var
+        || nc.non_centered_var != w.non_centered_var
+        || nc.plate_dim != w.plate_dim
+        || nc.prior_factor_id != w.prior_factor_id
+        || nc.std_prior_factor_id != w.std_prior_factor_id
+    {
+        return Err(format!(
+            "non-centered metadata for `{}` diverges from certified NonCenterWitness",
+            nc.centered_name
+        ));
+    }
+    let has_matching_z = density.state_vars.iter().any(|v| {
+        v.id == nc.non_centered_var && v.name == nc.non_centered_name && v.ty.dims == [nc.plate_dim]
+    });
+    if !has_matching_z {
+        return Err(format!(
+            "non-centered `{}` does not match surviving state var `{}` over {:?}",
+            nc.centered_name, nc.non_centered_name, nc.plate_dim
+        ));
+    }
+    let has_std_prior = density
+        .factors
+        .iter()
+        .any(|f| f.id == nc.std_prior_factor_id && f.plates == [nc.plate_dim]);
+    if !has_std_prior {
+        return Err(format!(
+            "non-centered `{}` missing certified standard-normal prior {:?}",
+            nc.centered_name, nc.std_prior_factor_id
+        ));
+    }
     let dv = density
         .deterministic_vars
         .iter()
@@ -1588,6 +1624,12 @@ fn verify_nc_matches_post_det(
                 nc.centered_name
             )
         })?;
+    if dv.name != nc.centered_name || dv.ty.dims != [nc.plate_dim] {
+        return Err(format!(
+            "non-centered deterministic `{}` name/dims diverge from metadata",
+            nc.centered_name
+        ));
+    }
     let init = dv.init.ok_or_else(|| {
         format!(
             "non-centered deterministic `{}` missing init expr",

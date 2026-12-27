@@ -680,11 +680,13 @@ fn verify_non_center(
         CertError::InvalidNonCenter("missing affine deterministic binding".into())
     })?;
     if binding.id != w.centered_var
+        || binding.name != centered.name
         || binding.kind != VarKind::Deterministic
-        || binding.ty.dims != [w.plate_dim]
+        || binding.ty != centered.ty
     {
         return Err(CertError::InvalidNonCenter(
-            "affine binding must define centered_var as Deterministic over [plate_dim]".into(),
+            "affine binding must preserve centered_var name and type as Deterministic over [plate_dim]"
+                .into(),
         ));
     }
     let Some(init_expr) = binding.init else {

@@ -1153,4 +1153,54 @@ model collide_tcb[J](y: real[J], sigma: positive[J]) {
         err.contains("cyclic deterministic variable dependency"),
         "expected cycle error, got: {err}"
     );
+
+    // Tamper F: mutate `nc.plate_dim` or `nc.std_prior_factor_id` -> both `replay_certificates()`
+    // and `ReducedPosterior::bind()` must reject it.
+    let mut bad_dim_plan = plan.clone();
+    bad_dim_plan.non_centerings[1].plate_dim = plan.non_centerings[0].plate_dim;
+    assert!(
+        matches!(
+            bad_dim_plan.replay_certificates(),
+            Err(CertError::InvalidNonCenter(_))
+        ),
+        "tampered NonCenterRewrite.plate_dim must fail replay_certificates()"
+    );
+    assert!(
+        ReducedPosterior::bind(bad_dim_plan, &bound).is_err(),
+        "tampered NonCenterRewrite.plate_dim must fail ReducedPosterior::bind()"
+    );
+
+    let mut bad_fid_plan = plan.clone();
+    bad_fid_plan.non_centerings[1].std_prior_factor_id = plan.non_centerings[0].std_prior_factor_id;
+    assert!(
+        matches!(
+            bad_fid_plan.replay_certificates(),
+            Err(CertError::InvalidNonCenter(_))
+        ),
+        "tampered NonCenterRewrite.std_prior_factor_id must fail replay_certificates()"
+    );
+    assert!(
+        ReducedPosterior::bind(bad_fid_plan, &bound).is_err(),
+        "tampered NonCenterRewrite.std_prior_factor_id must fail ReducedPosterior::bind()"
+    );
+
+    // Tamper G: rename deterministic `binding.name` to existing parameter `"mu"` (and reseal) ->
+    // `verify_certificate` must reject it.
+    let mut renamed_det_post = nc_u.rewrite.post.clone();
+    renamed_det_post.deterministic_vars.last_mut().unwrap().name = "mu".to_owned();
+    let renamed_det_cert = RewriteCertificate::seal(
+        RULE_NON_CENTER,
+        THEOREM_NON_CENTER,
+        pre_u.model_hash,
+        pre_u.content_hash(),
+        renamed_det_post.content_hash(),
+        CertWitness::NonCenter(w_u.clone()),
+    );
+    assert!(
+        matches!(
+            verify_certificate(pre_u, &renamed_det_post, &renamed_det_cert),
+            Err(CertError::InvalidNonCenter(_))
+        ),
+        "renaming deterministic binding to `mu` must fail TCB verify_certificate()"
+    );
 }

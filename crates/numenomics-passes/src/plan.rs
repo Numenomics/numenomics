@@ -7,7 +7,9 @@ use crate::logquad::{
 };
 use crate::logquad_mv::{BlockDiagMvElimination, eliminate_block_diag_mv};
 use crate::non_center::{NonCenterRewrite, non_center_one_with_reserved};
-use numenomics_cert::{CertError, ObsIndexSpec, RewriteCertificate, verify_certificate};
+use numenomics_cert::{
+    CertError, CertWitness, ObsIndexSpec, RewriteCertificate, verify_certificate,
+};
 use numenomics_model::{
     Atom, BijectorKind, BijectorTerm, CheckError, Constrained, ContentHash, Decision,
     DecisionStatus, Density, DimId, Evidence, ExprKind, MapOp, Model, Rewrite, RuleId, Size,
@@ -466,11 +468,27 @@ fn compile_with_passes(
 }
 
 fn verify_non_center_wrapper_matches_post(nc: &NonCenterRewrite) -> Result<(), CertError> {
+    let CertWitness::NonCenter(w) = &nc.certificate.witness else {
+        return Err(CertError::InvalidNonCenter(format!(
+            "NonCenterRewrite `{}` does not carry a NonCenterWitness",
+            nc.centered_name
+        )));
+    };
+    if nc.centered_var != w.centered_var
+        || nc.non_centered_var != w.non_centered_var
+        || nc.plate_dim != w.plate_dim
+        || nc.prior_factor_id != w.prior_factor_id
+        || nc.std_prior_factor_id != w.std_prior_factor_id
+    {
+        return Err(CertError::InvalidNonCenter(format!(
+            "NonCenterRewrite `{}` metadata diverges from certified NonCenterWitness",
+            nc.centered_name
+        )));
+    }
     let post = &nc.rewrite.post;
-    let has_matching_z = post
-        .state_vars
-        .iter()
-        .any(|v| v.id == nc.non_centered_var && v.name == nc.non_centered_name);
+    let has_matching_z = post.state_vars.iter().any(|v| {
+        v.id == nc.non_centered_var && v.name == nc.non_centered_name && v.ty.dims == [nc.plate_dim]
+    });
     if !has_matching_z {
         return Err(CertError::InvalidNonCenter(format!(
             "NonCenterRewrite `{}` does not match certified state var `{}`",
@@ -482,7 +500,10 @@ fn verify_non_center_wrapper_matches_post(nc: &NonCenterRewrite) -> Result<(), C
             "missing certified deterministic binding in NonCenterRewrite.rewrite.post".into(),
         ));
     };
-    if binding.id != nc.centered_var || binding.name != nc.centered_name {
+    if binding.id != nc.centered_var
+        || binding.name != nc.centered_name
+        || binding.ty.dims != [nc.plate_dim]
+    {
         return Err(CertError::InvalidNonCenter(format!(
             "NonCenterRewrite `{}` does not match certified deterministic binding `{}`",
             nc.centered_name, binding.name
