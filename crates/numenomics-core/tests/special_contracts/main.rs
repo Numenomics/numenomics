@@ -137,6 +137,39 @@ fn log_sum_exp_values_and_edges() {
     }
 }
 
+/// Terms far below a maximum of zero are the whole result, so the error is relative to it.
+#[test]
+fn log_space_sums_keep_small_terms() {
+    let small = [
+        (-40.0, 4.248_354_255_291_589e-18),
+        (-708.1, 2.992_797_719_829_191_7e-308),
+    ];
+    for (x, want) in small {
+        let bound = 4.0 * EPS * want;
+        check("log_add_exp", &[0.0, x], log_add_exp(0.0, x), want, bound);
+        check("log_add_exp", &[x, 0.0], log_add_exp(x, 0.0), want, bound);
+        check(
+            "log_sum_exp",
+            &[0.0, x],
+            log_sum_exp(&[0.0, x]),
+            want,
+            bound,
+        );
+        check(
+            "log_sum_exp",
+            &[x, 0.0],
+            log_sum_exp(&[x, 0.0]),
+            want,
+            bound,
+        );
+    }
+    // The tail reaches the subnormal range instead of being cut off.
+    assert!(log_add_exp(0.0, -740.0) > 0.0 && log_sum_exp(&[0.0, -740.0]) > 0.0);
+    let xs = [-40.0, 0.0, -41.0];
+    let want = 5.811_236_444_626_578e-18;
+    check("log_sum_exp", &xs, log_sum_exp(&xs), want, 6.0 * EPS * want);
+}
+
 #[test]
 fn log_diff_exp_values_and_edges() {
     for [a, b, want] in reference::LOG_DIFF_EXP {
@@ -168,9 +201,26 @@ fn error_function() {
 #[test]
 fn normal_distribution_function() {
     check_relative("normal_cdf", normal_cdf, &reference::NORMAL_CDF, 16.0 * EPS);
-    for [x, want] in reference::NORMAL_LCDF {
-        let bound = (16.0 + x.max(0.0).powi(2)) * EPS * want.abs();
-        check("normal_lcdf", &[x], normal_lcdf(x), want, bound);
+    check_relative(
+        "normal_lcdf",
+        normal_lcdf,
+        &reference::NORMAL_LCDF,
+        16.0 * EPS,
+    );
+    // The upper tail, where the result is about `-Phi(-x)`.
+    for (x, want) in [
+        (5.0, -2.866_516_129_637_636e-7),
+        (10.0, -7.619_853_024_160_525e-24),
+        (30.0, -4.906_713_927_148_187e-198),
+        (37.0, -5.725_571_222_524_577e-300),
+    ] {
+        check(
+            "normal_lcdf",
+            &[x],
+            normal_lcdf(x),
+            want,
+            16.0 * EPS * -want,
+        );
     }
     assert_eq!(
         (normal_cdf(-INF), normal_cdf(0.0), normal_cdf(INF)),

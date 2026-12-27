@@ -1885,7 +1885,7 @@ fn certified_marginal_kernels(
             CertWitness::HmmMarginal(w) => {
                 Some((w.marginal_factor, numenomics_cert::RULE_HMM_MARGINAL))
             }
-            CertWitness::NonCenter(_) => None,
+            CertWitness::NonCenter(_) | CertWitness::FpStabilize(_) => None,
         };
         if let Some((fid, kernel)) = entry
             && out.insert(fid, kernel).is_some()

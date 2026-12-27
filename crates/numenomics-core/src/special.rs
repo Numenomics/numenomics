@@ -89,7 +89,8 @@ pub fn log_sigmoid(x: f64) -> f64 {
 /// `ln(e^a + e^b)`.
 ///
 /// Uses `max(a, b) + ln(1 + e^-|a - b|)` (pudding `logAddExp_eq_log`). The absolute error is
-/// below `4 eps max(1, |a|, |b|)`.
+/// below `4 eps max(1, |a|, |b|)`. Where one argument is zero and the other negative, the result is
+/// as accurate as [`softplus`], relative to its size.
 ///
 /// Symmetric in its arguments. `-inf` is neutral, `+inf` absorbs everything but NaN, and the
 /// result is NaN if either argument is, even if the other one is infinite.
@@ -101,29 +102,34 @@ pub fn log_add_exp(a: f64, b: f64) -> f64 {
     if hi.is_infinite() && !lo.is_nan() {
         return hi;
     }
-    hi + ln_1p_unit::<false>(exp_one::<false>(lo - hi))
+    hi + softplus(lo - hi)
 }
 
 /// `ln(sum_i e^x_i)`.
 ///
-/// Subtracts the maximum first, which changes nothing in exact arithmetic (pudding
-/// `logSumExp_shift`) and keeps every exponential in `[0, 1]`. For `n` entries with maximum `m`
-/// the absolute error is below `(n + 4) eps + eps |m|`.
+/// Takes out one maximal term, `m + ln(1 + sum_{i != argmax} e^(x_i - m))` (pudding
+/// `logSumExp_shift`), which keeps every exponential in `[0, 1]`. For `n` entries with maximum `m`
+/// the absolute error is below `(n + 4) eps + eps |m|`. The other terms are not added to 1, so a
+/// sum that they only just move away from `m = 0` keeps its relative accuracy.
 ///
 /// The empty sum is `-inf`, entries of `-inf` add nothing, and `+inf` absorbs everything but
 /// NaN. The result is NaN if any entry is.
 #[must_use]
 pub fn log_sum_exp(xs: &[f64]) -> f64 {
-    let max = xs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    if !max.is_finite() {
-        // `f64::max` skips NaN, so look for it before the maximum is trusted.
-        return if xs.iter().any(|x| x.is_nan()) {
-            f64::NAN
-        } else {
-            max
-        };
+    let (mut at, mut max) = (0, f64::NEG_INFINITY);
+    for (i, &x) in xs.iter().enumerate() {
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        if x > max {
+            (at, max) = (i, x);
+        }
     }
-    max + xs.iter().map(|&x| (x - max).exp()).sum::<f64>().ln()
+    if !max.is_finite() {
+        return max;
+    }
+    let others = xs[..at].iter().chain(&xs[at + 1..]);
+    max + others.map(|&x| (x - max).exp()).sum::<f64>().ln_1p()
 }
 
 /// `ln(e^a - e^b)` for `b <= a`.
@@ -204,11 +210,16 @@ fn normal_cdf_nonpos(x: f64) -> f64 {
 
 /// `ln Phi(x)`, finite for every finite `x` with `x^2` in range, where `Phi` itself underflows.
 ///
-/// Error below `16 eps` for `x <= 0` and below `(16 + x^2) eps` for `x > 0`, where the rounding of
-/// `x / sqrt(2)` shows in the small result. `-inf` at `-inf` and `0` at `+inf`.
+/// Error below `16 eps` down to the smallest normal result, near `x = 37.5`. `-inf` at `-inf` and
+/// `0` at `+inf`.
 #[inline]
 #[must_use]
 pub fn normal_lcdf(x: f64) -> f64 {
+    if x > 1.0 {
+        // `ln(1 - Phi(-x))`. The result is about `-Phi(-x)`, and the vector kernel, which rounds
+        // `x / sqrt(2)`, would lose `x^2 eps` of it.
+        return (-normal_cdf_nonpos(-x)).ln_1p();
+    }
     normal_lcdf_one::<false>(x)
 }
 

@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 pub mod cache;
+pub mod fp_stabilize;
 pub mod hmm_marginal;
 pub mod logquad;
 pub mod logquad_mv;
@@ -14,14 +15,16 @@ pub mod plan;
 pub mod runtime;
 
 pub use cache::{COMPILER_ABI_VERSION, DEFAULT_PLAN_CACHE_CAP, PlanCache};
+pub use fp_stabilize::{FpStabilizeRewrite, stabilize_fp_expressions};
 pub use hmm_marginal::{HmmMarginalElimination, eliminate_hmm_marginal};
 pub use logquad::{BlockDiagElimination, derive_bijectors, eliminate_block_diag_logquad};
 pub use logquad_mv::{BlockDiagMvElimination, eliminate_block_diag_mv};
 pub use non_center::{NonCenterRewrite, non_center_one};
 pub use numenomics_cert::{
-    CertError, CertWitness, HmmMarginalWitness, LogQuadBlockDiagMvWitness, LogQuadBlockDiagWitness,
-    NonCenterWitness, ObsIndexSpec, RULE_HMM_MARGINAL, RULE_LOGQUAD_BLOCK_DIAG,
-    RULE_LOGQUAD_BLOCK_DIAG_MV, RULE_NON_CENTER, RewriteCertificate, THEOREM_HMM_MARGINAL,
+    CertError, CertWitness, FpRewriteRule, FpRewriteSite, FpStabilizeWitness, HmmMarginalWitness,
+    LogQuadBlockDiagMvWitness, LogQuadBlockDiagWitness, NonCenterWitness, ObsIndexSpec,
+    RULE_FP_STABILIZE, RULE_HMM_MARGINAL, RULE_LOGQUAD_BLOCK_DIAG, RULE_LOGQUAD_BLOCK_DIAG_MV,
+    RULE_NON_CENTER, RewriteCertificate, THEOREM_FP_STABILIZE, THEOREM_HMM_MARGINAL,
     THEOREM_LOGQUAD_BLOCK_DIAG, THEOREM_LOGQUAD_BLOCK_DIAG_MV, THEOREM_NON_CENTER,
     verify_certificate,
 };
