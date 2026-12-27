@@ -2249,7 +2249,7 @@ fn run_frozen_student_imh<T: Target + Sync>(
         target_burnin.min(avail_for_burnin as usize).max(min_burnin)
     };
     let run_one_chain = |c_idx: usize| -> ImhChainRun {
-        let guard = BudgetedTarget::new(target, budget, cap, u64::MAX, deadline);
+        let guard = BudgetedTarget::new(target, budget, cap, per_chain_evals, deadline);
         let mut rng = sampling::stream(
             cfg.seed,
             PhaseDomain::Production,
@@ -6270,5 +6270,129 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// P1 #3 regression: in `run_frozen_student_imh`, delaying one chain before its
+    /// `BudgetedTarget` guard drops MUST NOT starve a sibling chain out of its
+    /// `per_chain_evals` allocation (which would truncate both chains).
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn frozen_student_imh_delayed_guard_drop_cannot_starve_sibling_chain() {
+        use std::sync::{Condvar, Mutex};
+        use std::time::Duration;
+
+        // 2 chains, cap = 1000 -> `per_chain_evals = 500`, `draws_per_chain = 480`,
+        // `burnin_steps = 16`, `thin = 1` -> each chain needs 1 + 16 + 480 = 497 evals <= 500.
+        const TARGET_EVALS_PER_CHAIN: usize = 497;
+
+        struct StaggeredGaussian {
+            state: Mutex<(Option<std::thread::ThreadId>, usize, usize)>,
+            cv: Condvar,
+        }
+
+        impl Target for StaggeredGaussian {
+            fn dim(&self) -> usize {
+                2
+            }
+
+            fn log_density(&self, x: &[f64]) -> f64 {
+                let tid = std::thread::current().id();
+                let mut guard = self.state.lock().unwrap();
+                let is_first = match guard.0 {
+                    Some(first) => first == tid,
+                    None => {
+                        guard.0 = Some(tid);
+                        true
+                    }
+                };
+                if is_first {
+                    guard.1 += 1;
+                    let c0 = guard.1;
+                    if c0 == TARGET_EVALS_PER_CHAIN {
+                        // Wake Chain B while Chain A's `BudgetedTarget` guard is still live,
+                        // and hold Chain A here until Chain B finishes its allocation.
+                        self.cv.notify_all();
+                        let _ =
+                            self.cv
+                                .wait_timeout_while(guard, Duration::from_millis(500), |st| {
+                                    st.2 < TARGET_EVALS_PER_CHAIN
+                                });
+                    }
+                } else {
+                    // Wait until Chain A has consumed all 497 evals and is holding its guard live.
+                    let (mut g, _) = self
+                        .cv
+                        .wait_timeout_while(guard, Duration::from_millis(500), |st| {
+                            st.1 < TARGET_EVALS_PER_CHAIN
+                        })
+                        .unwrap();
+                    g.2 += 1;
+                    if g.2 >= TARGET_EVALS_PER_CHAIN {
+                        self.cv.notify_all();
+                    }
+                }
+                -0.5 * (x[0] * x[0] + x[1] * x[1])
+            }
+
+            fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
+                grad[0] = -x[0];
+                grad[1] = -x[1];
+                -0.5 * (x[0] * x[0] + x[1] * x[1])
+            }
+        }
+
+        let target = StaggeredGaussian {
+            state: Mutex::new((None, 0, 0)),
+            cv: Condvar::new(),
+        };
+        let d = 2;
+        let chol = vec![1.0, 0.0, 0.0, 1.0];
+        let comp = StudentTComponent::from_scale(
+            vec![0.0; d],
+            chol.clone(),
+            30.0,
+            ChartScale::StudentScale,
+        )
+        .expect("student-t component");
+        let proposal = StudentTMixture::new(vec![comp], &[1.0]).expect("student-t mixture");
+        let plan = FrozenImhPlan {
+            proposal,
+            rescue_chols: vec![chol],
+            rescue_weights: vec![1.0],
+            fallback_center: vec![0.0; d],
+            nu_hat: 30.0,
+            nu_cons: 30.0,
+            pilot_rel_ess: 0.99,
+            pilot_imh_accept: 0.99,
+            pilot_max_lw_excess: 1.0,
+            pilot_k_hat: 0.0,
+        };
+        let cfg = CascadeConfig {
+            n_chains: 2,
+            draws_per_chain: 480,
+            parallel_chains: true,
+            seed: 42,
+            ..CascadeConfig::default()
+        };
+        let budget = EvalBudget::new(1_000);
+        let mut diag = CascadeDiagnostics::default();
+        let (chains, _lw, abstain) = run_frozen_student_imh(
+            &target,
+            &plan,
+            &cfg,
+            &budget,
+            None,
+            Stopwatch::start(),
+            None,
+            &mut diag,
+        )
+        .expect("FrozenStudentImh should succeed");
+        assert!(abstain.is_none(), "unexpected abstain: {abstain:?}");
+        assert_eq!(chains.len(), 2);
+        assert_eq!(
+            diag.draws_per_chain, 480,
+            "sibling chain was starved of its per_chain_evals allocation"
+        );
+        assert!(budget.used() <= 1_000);
     }
 }

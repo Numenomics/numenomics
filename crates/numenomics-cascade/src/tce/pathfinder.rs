@@ -675,6 +675,7 @@ struct PathState<'a, 'b> {
     exclude: &'b [GaussianProposal],
     alpha: f64,
     best: Option<(f64, Candidate)>,
+    best_dense: Option<(f64, GaussianProposal)>,
     best_novel: Option<(f64, GaussianProposal)>,
 }
 
@@ -727,8 +728,8 @@ impl PathState<'_, '_> {
             + d as f64 * HALF_LN_2PI
     }
 
-    /// ELBO of a dense candidate (caller checked the budget), recorded as the best overall
-    /// and/or the best novel candidate.
+    /// ELBO of a dense candidate (caller checked the budget), recorded as the best overall,
+    /// best materializable dense, and/or best novel candidate.
     fn offer(&mut self, q: GaussianProposal) -> f64 {
         let e = self.elbo(&q);
         if !self.exclude.is_empty() {
@@ -740,6 +741,9 @@ impl PathState<'_, '_> {
                 self.best_novel = Some((e, q.clone()));
             }
         }
+        if self.best_dense.as_ref().is_none_or(|(b, _)| e > *b) {
+            self.best_dense = Some((e, q.clone()));
+        }
         if self.best.as_ref().is_none_or(|(b, _)| e > *b) {
             self.best = Some((e, Candidate::Dense(q)));
         }
@@ -747,7 +751,8 @@ impl PathState<'_, '_> {
     }
 
     /// ELBO of a compact L-BFGS candidate: avoids dense `d x d` materialization unless
-    /// `exclude` requires a Jeffreys novelty check.
+    /// `exclude` requires a Jeffreys novelty check. When `exclude` is non-empty and dense
+    /// materialization fails, the unmaterializable candidate is NOT retained in `best`.
     fn offer_compact(&mut self, q: CompactGaussian) -> f64 {
         let e = self.elbo_compact(&q);
         if !self.exclude.is_empty() {
@@ -759,16 +764,45 @@ impl PathState<'_, '_> {
                 if novel && self.best_novel.as_ref().is_none_or(|(b, _)| e > *b) {
                     self.best_novel = Some((e, dense.clone()));
                 }
+                if self.best_dense.as_ref().is_none_or(|(b, _)| e > *b) {
+                    self.best_dense = Some((e, dense.clone()));
+                }
                 if self.best.as_ref().is_none_or(|(b, _)| e > *b) {
                     self.best = Some((e, Candidate::Dense(dense)));
                 }
-                return e;
             }
+            return e;
         }
         if self.best.as_ref().is_none_or(|(b, _)| e > *b) {
             self.best = Some((e, Candidate::Compact(q)));
         }
         e
+    }
+
+    /// Resolve the winning `(elbo, GaussianProposal)` without ever transferring an ELBO across
+    /// distinct proposals: if compact materialization fails, fall back to `best_dense` (with
+    /// its own ELBO) or explicitly rescore the fallback proposal.
+    fn finish(&mut self, x: &[f64], g: &[f64], last_bfgs: &BfgsEngine) -> (f64, GaussianProposal) {
+        if let Some(b) = self.best_novel.take() {
+            return b;
+        }
+        if let Some((e, cand)) = self.best.take() {
+            if let Ok(q) = cand.into_dense() {
+                return (e, q);
+            }
+            if let Some(b) = self.best_dense.take() {
+                return b;
+            }
+        }
+        let q = last_bfgs
+            .fallback_proposal(x, g)
+            .unwrap_or_else(|| GaussianProposal::isotropic(x.to_vec(), 1.0));
+        let e = if self.can_afford(self.zs.len()) {
+            self.elbo(&q)
+        } else {
+            f64::NEG_INFINITY
+        };
+        (e, q)
     }
 }
 
@@ -1086,53 +1120,62 @@ enum Certificate {
     None,
 }
 
-/// Curvature certificate at a segment endpoint `x` with gradient `g` (`2 d` gradients).
+/// Row-sum infinity norm `||A||_inf = max_i sum_j |A_ij|` of a row-major `d x d` matrix.
+fn matrix_norm_inf(a: &[f64], d: usize) -> f64 {
+    let mut max_row = 0.0_f64;
+    for i in 0..d {
+        let row_sum: f64 = a[i * d..(i + 1) * d].iter().map(|v| v.abs()).sum();
+        if !row_sum.is_finite() {
+            return f64::INFINITY;
+        }
+        max_row = max_row.max(row_sum);
+    }
+    max_row
+}
+
+/// Curvature certificate for a given symmetric `-H` at `(x, g)`.
 ///
-/// * Fast path: direct Cholesky on `-H`. If `-H = L_prec L_prec^T` succeeds, `-H` is positive
-///   definite without an eigendecomposition; the Newton step `(-H)^{-1} g` is solved via
-///   triangular solves and the covariance via `chol_inverse`.
-/// * Fallback (`sym_eig` ONLY when Cholesky fails): checks whether `x` is a critical saddle
-///   (`g^T |H|^{-1} g <= 1`) and returns the most negative eigen-direction as a saddle escape
-///   route.
-fn certify(st: &mut PathState<'_, '_>, x: &[f64], g: &[f64]) -> Certificate {
-    let d = st.d;
-    if d == 0 || !st.can_afford(2 * d) {
+/// * Fast path: direct Cholesky on `-H`, accepted ONLY when the conservative infinity-norm
+///   condition bound `2 * fd_floor * ||-H||_inf * ||(-H)^{-1}||_inf < 1.0` strictly guarantees
+///   `lambda_min(-H) > fd_floor * lambda_max(-H)` (since `lambda_max <= ||-H||_inf` and
+///   `1 / lambda_min <= ||(-H)^{-1}||_inf` for symmetric positive definite `-H`).
+/// * Fallback (`sym_eig`): handles indefinite, near-singular, and borderline-conditioned
+///   matrices identically to the exact spectral criterion.
+fn certify_neg_hessian(neg_h: &[f64], x: &[f64], g: &[f64]) -> Certificate {
+    let d = x.len();
+    if d == 0 {
         return Certificate::None;
     }
-    let Some(neg_h) = fd_neg_hessian(&mut st.ev, x) else {
-        return Certificate::None;
-    };
-    // Fast path: direct Cholesky avoids `sym_eig` + `eig_rebuild` whenever `-H` is strictly
-    // positive definite above the central-difference noise floor `eps^(2/3) * max_diag`.
     let fd_floor = f64::EPSILON.cbrt().powi(2);
-    let max_diag = (0..d)
-        .map(|i| neg_h[i * d + i].abs())
-        .fold(0.0_f64, f64::max);
-    let mut l_prec = neg_h.clone();
-    if max_diag > 0.0
-        && cholesky_f64(&mut l_prec, d).is_ok()
-        && (0..d).all(|i| {
-            let di = l_prec[i * d + i];
-            di * di > fd_floor * max_diag
-        })
-    {
-        let step = linalg::chol_solve(&l_prec, d, g);
-        let decrement2 = dot(&step, g);
-        if decrement2.is_finite() && decrement2 >= 0.0 {
-            let cov = linalg::chol_inverse(&l_prec, d);
-            let mean: Vec<f64> = x.iter().zip(&step).map(|(a, b)| a + b).collect();
-            if let Ok(laplace) = GaussianProposal::from_cov(mean, &cov) {
-                return Certificate::Maximum {
-                    laplace,
-                    l_prec: Some(l_prec),
-                    step,
-                    decrement2,
-                };
+    let norm_inf_a = matrix_norm_inf(neg_h, d);
+    let mut l_prec = neg_h.to_vec();
+    if norm_inf_a > 0.0 && norm_inf_a.is_finite() && cholesky_f64(&mut l_prec, d).is_ok() {
+        let cov = linalg::chol_inverse(&l_prec, d);
+        let norm_inf_inv = matrix_norm_inf(&cov, d);
+        // Conservative spectral-floor guarantee: `lambda_max / lambda_min <= ||A||_inf ||A^{-1}||_inf`.
+        // Factor `2.0` leaves margin for IEEE-754 rounding in `chol_inverse`, deferring borderline
+        // matrices near `cond ~ 1 / fd_floor` to exact `sym_eig`.
+        if norm_inf_inv > 0.0
+            && norm_inf_inv.is_finite()
+            && 2.0 * fd_floor * norm_inf_a * norm_inf_inv < 1.0
+        {
+            let step = linalg::chol_solve(&l_prec, d, g);
+            let decrement2 = dot(&step, g);
+            if decrement2.is_finite() && decrement2 >= 0.0 {
+                let mean: Vec<f64> = x.iter().zip(&step).map(|(a, b)| a + b).collect();
+                if let Ok(laplace) = GaussianProposal::from_cov(mean, &cov) {
+                    return Certificate::Maximum {
+                        laplace,
+                        l_prec: Some(l_prec),
+                        step,
+                        decrement2,
+                    };
+                }
             }
         }
     }
-    // Fallback: `-H` is not well-conditioned SPD (indefinite, saddle, or flat/singular).
-    let (vals, vecs) = linalg::sym_eig(&neg_h, d);
+    // Fallback: `-H` is not provably well-conditioned SPD (indefinite, saddle, flat, or borderline).
+    let (vals, vecs) = linalg::sym_eig(neg_h, d);
     if vals.iter().any(|v| !v.is_finite()) {
         return Certificate::None;
     }
@@ -1183,6 +1226,18 @@ fn certify(st: &mut PathState<'_, '_>, x: &[f64], g: &[f64]) -> Certificate {
         direction: column(k_min),
         scale,
     }
+}
+
+/// Curvature certificate at a segment endpoint `x` with gradient `g` (`2 d` gradients).
+fn certify(st: &mut PathState<'_, '_>, x: &[f64], g: &[f64]) -> Certificate {
+    let d = st.d;
+    if d == 0 || !st.can_afford(2 * d) {
+        return Certificate::None;
+    }
+    let Some(neg_h) = fd_neg_hessian(&mut st.ev, x) else {
+        return Certificate::None;
+    };
+    certify_neg_hessian(&neg_h, x, g)
 }
 
 /// Saddle escape: from `x` step along `+/- direction` (ascent side first), halving from
@@ -1294,6 +1349,7 @@ pub fn pathfinder_excluding(
         exclude,
         alpha: cfg.alpha,
         best: None,
+        best_dense: None,
         best_novel: None,
     };
     let mut iterations = 0;
@@ -1369,13 +1425,17 @@ pub fn pathfinder_excluding(
                                     dec2 = dot(&s_cur, &g);
                                 }
                                 q.mean.clone_from(&x);
-                                critical = dec2 <= 1.0;
-                            } else if cert_shots < max_cert_shots {
-                                continue;
-                            } else {
-                                critical = decrement2 <= 1.0;
                             }
+                            // Never certify `laplace` at a moved point using curvature from an
+                            // earlier iterate: re-certify the FD Hessian at the new `x` when
+                            // shots and budget allow; otherwise keep `q` only as an ordinary
+                            // candidate (`critical = false`, `laplace = None`).
+                            if cert_shots < max_cert_shots && st.can_afford(2 * d) {
+                                continue;
+                            }
+                            critical = false;
                         } else {
+                            // `x` did not move; curvature was certified at `x`.
                             critical = decrement2 <= 1.0;
                         }
                     }
@@ -1399,25 +1459,7 @@ pub fn pathfinder_excluding(
             }
         }
     }
-    let (elbo, q) = if let Some(b) = st.best_novel.take() {
-        b
-    } else if let Some((e, cand)) = st.best.take() {
-        let q = cand
-            .into_dense()
-            .unwrap_or_else(|_| GaussianProposal::isotropic(x.clone(), 1.0));
-        (e, q)
-    } else {
-        // Fall back to the local Gaussian at the last iterate.
-        let q = last_bfgs
-            .fallback_proposal(&x, &g)
-            .unwrap_or_else(|| GaussianProposal::isotropic(x.clone(), 1.0));
-        let e = if st.can_afford(st.zs.len()) {
-            st.elbo(&q)
-        } else {
-            f64::NEG_INFINITY
-        };
-        (e, q)
-    };
+    let (elbo, q) = st.finish(&x, &g, &last_bfgs);
     Ok(PathfinderResult {
         q,
         elbo,
@@ -2569,12 +2611,373 @@ mod tests {
             exclude: &[],
             alpha: 0.05,
             best: None,
+            best_dense: None,
             best_novel: None,
         };
         let zero_solve_elbo = st.elbo(&dense);
         assert!(
             (zero_solve_elbo - explicit_elbo).abs() < 1e-13,
             "zero-solve ELBO parity failed: {zero_solve_elbo} vs {explicit_elbo}"
+        );
+    }
+
+    /// Direct numerical verification for `d > 16` (`d = 24`): compact factor `F` satisfies
+    /// `F F^T = H_k` (matching two-loop L-BFGS `H_k e_j`), and `PathState::elbo_compact` matches
+    /// explicit `lp - dense.log_prob(&y)` on `y = mean + F z` to `< 1e-11`.
+    #[test]
+    fn compact_lbfgs_factor_and_elbo_compact_match_reference_above_16d() {
+        use super::{Eval, LbfgsHistory, PathState};
+        use crate::target::{FnTarget, Target};
+        use numenomics_core::simd::dot;
+
+        let d = 24;
+        let mut r = sampling::stream(2718, PhaseDomain::Pilot, 0, StreamTag::Fit, 0);
+        let mut lbfgs = LbfgsHistory::new(d, 0.6);
+        for step in 0..8 {
+            let s = sampling::std_normal_vec(&mut r, d);
+            let y: Vec<f64> = s
+                .iter()
+                .enumerate()
+                .map(|(i, &v)| (0.5 + 0.25 * ((i + step) % 7) as f64) * v)
+                .collect();
+            assert!(lbfgs.push(s, y));
+        }
+        let x: Vec<f64> = (0..d).map(|i| -0.05 * i as f64).collect();
+        let g: Vec<f64> = (0..d).map(|i| 0.1 * ((i % 5) as f64 - 2.0)).collect();
+        let compact = lbfgs.compact_gaussian(&x, &g).expect("compact factor");
+        let dense = compact.to_dense_proposal().expect("dense materialization");
+
+        // Form `F` column-by-column via `apply_factor_into(e_j)` and verify `F F^T == H_k`.
+        let mut f_cols = vec![vec![0.0; d]; d];
+        let mut ej = vec![0.0; d];
+        for j in 0..d {
+            ej[j] = 1.0;
+            compact.apply_factor_into(&ej, &mut f_cols[j]);
+            ej[j] = 0.0;
+        }
+        for j in 0..d {
+            ej[j] = 1.0;
+            let h_col = lbfgs.apply(&ej);
+            ej[j] = 0.0;
+            for i in 0..d {
+                let fft_ij: f64 = (0..d).map(|k| f_cols[k][i] * f_cols[k][j]).sum();
+                let diff = (fft_ij - h_col[i]).abs();
+                assert!(
+                    diff < 1e-11,
+                    "F F^T mismatch at ({i},{j}): {fft_ij} vs {} (diff={diff})",
+                    h_col[i]
+                );
+            }
+        }
+        assert!(
+            (compact.log_det_half - dense.log_det_half()).abs() < 1e-11,
+            "d=24 log_det_half mismatch: {} vs {}",
+            compact.log_det_half,
+            dense.log_det_half()
+        );
+
+        // Verify `elbo_compact` matches explicit `mean(lp(y_k) - dense.log_prob(y_k))` where
+        // `y_k = mean + F z_k` (since `F F^T = L L^T`, `y_k ~ N(mean, H_k)` has identical
+        // log-density under `dense` and under the zero-solve compact formula).
+        let target = FnTarget::new(
+            d,
+            |v: &[f64]| {
+                -0.5 * v
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &vi)| (1.0 + 0.1 * i as f64) * vi * vi)
+                    .sum::<f64>()
+            },
+            |v: &[f64], gr: &mut [f64]| {
+                for (i, (o, &vi)) in gr.iter_mut().zip(v).enumerate() {
+                    *o = -(1.0 + 0.1 * i as f64) * vi;
+                }
+                -0.5 * v
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &vi)| (1.0 + 0.1 * i as f64) * vi * vi)
+                    .sum::<f64>()
+            },
+        );
+        let zs: Vec<Vec<f64>> = (0..16)
+            .map(|_| sampling::std_normal_vec(&mut r, d))
+            .collect();
+        let mean_z_norm2 = zs.iter().map(|z| dot(z, z)).sum::<f64>() / zs.len() as f64;
+        let mut explicit_acc = 0.0;
+        let mut fz = vec![0.0; d];
+        let mut y = vec![0.0; d];
+        for z in &zs {
+            compact.apply_factor_into(z, &mut fz);
+            for ((yi, &m), &l) in y.iter_mut().zip(&compact.mean).zip(&fz) {
+                *yi = m + l;
+            }
+            explicit_acc += target.log_density(&y) - dense.log_prob(&y);
+        }
+        let explicit_elbo = explicit_acc / zs.len() as f64;
+        let mut st = PathState {
+            ev: Eval {
+                target: &target,
+                n: 0,
+            },
+            d,
+            max_evals: 1000,
+            zs,
+            mean_z_norm2,
+            y: vec![0.0; d],
+            lz: vec![0.0; d],
+            exclude: &[],
+            alpha: 0.05,
+            best: None,
+            best_dense: None,
+            best_novel: None,
+        };
+        let compact_elbo = st.elbo_compact(&compact);
+        assert!(
+            (compact_elbo - explicit_elbo).abs() < 1e-11,
+            "d=24 elbo_compact mismatch: {compact_elbo} vs {explicit_elbo}"
+        );
+    }
+
+    /// P1 #4 regression: Cholesky pivots alone accept `A = [[0.50000000001, 0.49999999999],
+    /// [0.49999999999, 0.50000000001]]` (`l_ii^2 = 4e-11 > fd_floor * max_diag = 1.83e-11`),
+    /// even though `lambda_min = 2e-11 < fd_floor * lambda_max = 3.67e-11`. The conservative
+    /// infinity-norm condition bound MUST defer to `sym_eig` and reject `Maximum`.
+    #[test]
+    fn certify_cholesky_defers_to_sym_eig_on_ill_conditioned_2x2() {
+        use super::{Certificate, certify_neg_hessian};
+
+        let a = [
+            0.50000000001_f64,
+            0.49999999999,
+            0.49999999999,
+            0.50000000001,
+        ];
+        let x = [0.0, 0.0];
+        let g = [0.0, 0.0];
+        let cert = certify_neg_hessian(&a, &x, &g);
+        assert!(
+            !matches!(cert, Certificate::Maximum { .. }),
+            "ill-conditioned 2x2 matrix below fd_floor * lambda_max must NOT be certified Maximum"
+        );
+        assert!(
+            matches!(cert, Certificate::Saddle { .. }),
+            "at critical point g=0, matrix below spectral floor should defer to Saddle/flat"
+        );
+
+        // Well-conditioned SPD matrix still takes the direct Cholesky fast path (`l_prec.is_some()`).
+        let well_cond = [2.0_f64, 0.5, 0.5, 1.5];
+        let cert_good = certify_neg_hessian(&well_cond, &x, &g);
+        assert!(
+            matches!(
+                cert_good,
+                Certificate::Maximum {
+                    l_prec: Some(_),
+                    ..
+                }
+            ),
+            "well-conditioned SPD matrix should take the direct Cholesky fast path"
+        );
+    }
+
+    /// P1 #5 regression: Astra's 17D saddle counterexample where chord-Newton jumps from a
+    /// negative-definite iterate (`u = 0`) to a stationary saddle (`u = 1`, `f'(1) = 0`,
+    /// `f''(1) = +1 > 0`). Pathfinder must NEVER certify `laplace = Some(...)` at the saddle.
+    #[test]
+    fn chord_newton_does_not_certify_17d_saddle() {
+        use super::{PathfinderConfig, pathfinder};
+        use crate::target::FnTarget;
+
+        let d = 17;
+        let f_and_df = |u: f64| -> (f64, f64) {
+            let f =
+                u - 0.5 * u * u - u.powi(3) + (7.0 / 8.0) * u.powi(4) - (1.0 / 12.0) * u.powi(6);
+            let df = 1.0 - u - 3.0 * u * u + 3.5 * u.powi(3) - 0.5 * u.powi(5);
+            (f, df)
+        };
+        let f_d2 = |u: f64| -> f64 { -1.0 - 6.0 * u + 10.5 * u * u - 2.5 * u.powi(4) };
+        let target = FnTarget::new(
+            d,
+            move |x: &[f64]| {
+                let u = (x[0] - 1.0) / 1e6;
+                let (f, _) = f_and_df(u);
+                let rest: f64 = x[1..].iter().map(|v| v * v).sum();
+                1e-10 * f - 0.5e-22 * rest
+            },
+            move |x: &[f64], g: &mut [f64]| {
+                let u = (x[0] - 1.0) / 1e6;
+                let (f, df) = f_and_df(u);
+                g[0] = 1e-16 * df;
+                let mut rest = 0.0;
+                for i in 1..d {
+                    g[i] = -1e-22 * x[i];
+                    rest += x[i] * x[i];
+                }
+                1e-10 * f - 0.5e-22 * rest
+            },
+        );
+        let mut init = vec![0.0; d];
+        init[0] = 1.0;
+
+        // 1. Tight budget: allows 1 FD Hessian (34 evals) + Armijo step to the saddle at u = 1,
+        //    but NOT a second FD Hessian -> MUST leave `laplace = None` rather than certifying
+        //    the saddle with curvature from u = 0.
+        let pf_tight = pathfinder(&target, Some(&init), &PathfinderConfig::new(55, 11, 0.05))
+            .expect("tight pathfinder");
+        assert!(
+            ((pf_tight.mode[0] - 1.0) / 1e6 - 1.0).abs() < 1e-3,
+            "tight pathfinder should have stepped to the u=1 saddle: mode[0]={}",
+            pf_tight.mode[0]
+        );
+        assert!(
+            pf_tight.laplace.is_none(),
+            "tight budget falsely certified saddle at u=1 without re-certifying curvature: {:?}",
+            pf_tight.laplace
+        );
+
+        // 2. Generous budget: re-certifying at u = 1 detects the saddle and escapes; any
+        //    certified Laplace proposal MUST sit at a genuine local maximum (`f''(u) < 0`).
+        let pf_full = pathfinder(
+            &target,
+            Some(&init),
+            &PathfinderConfig::new(4_000, 11, 0.05),
+        )
+        .expect("full pathfinder");
+        assert!(
+            pf_full.saddle_escapes >= 1,
+            "generous budget should detect and escape the u=1 saddle: {pf_full:?}"
+        );
+        if let Some(ref lap) = pf_full.laplace {
+            let u = (lap.mean[0] - 1.0) / 1e6;
+            assert!(
+                f_d2(u) < 0.0 && (u - 1.0).abs() > 0.05,
+                "full budget falsely certified saddle at u={u} (f''={}): {:?}",
+                f_d2(u),
+                lap.mean
+            );
+        }
+    }
+
+    /// P1 #6 regression: failed compact materialization must NEVER return a fallback Gaussian
+    /// stamped with the unmaterializable compact candidate's ELBO, and `offer_compact` with
+    /// non-empty `exclude` must not retain an unmaterializable compact candidate in `best`.
+    #[test]
+    fn failed_compact_materialization_never_transfers_elbo() {
+        use super::{BfgsEngine, CompactGaussian, Eval, PathState};
+        use crate::target::FnTarget;
+        use numenomics_core::simd::dot;
+
+        let d = 2;
+        let target = FnTarget::new(
+            d,
+            |v: &[f64]| -50.0 * (v[0] * v[0] + v[1] * v[1]),
+            |v: &[f64], gr: &mut [f64]| {
+                gr[0] = -100.0 * v[0];
+                gr[1] = -100.0 * v[1];
+                -50.0 * (v[0] * v[0] + v[1] * v[1])
+            },
+        );
+        let zs = vec![vec![0.5, -0.5], vec![-0.5, 0.5]];
+        let mean_z_norm2 = zs.iter().map(|z| dot(z, z)).sum::<f64>() / zs.len() as f64;
+        // Craft a `CompactGaussian` whose `elbo_compact` succeeds (small `s_b`) while
+        // `to_dense_proposal` fails (non-SPD `b_minus_alpha = [[-10.0]]` makes `H` indefinite).
+        let unmaterializable = CompactGaussian {
+            mean: vec![0.0, 0.0],
+            alpha: 1.0,
+            sqrt_alpha: 1.0,
+            q_cols: vec![vec![1.0, 0.0]],
+            s_b: vec![0.01],
+            b_minus_alpha: vec![-10.0],
+            log_det_half: 0.0,
+        };
+        assert!(unmaterializable.to_dense_proposal().is_err());
+
+        let x = vec![0.0, 0.0];
+        let g = vec![0.0, 0.0];
+        let bfgs = BfgsEngine::new(d, 1.0);
+        let iso = GaussianProposal::isotropic(x.clone(), 1.0);
+
+        // 1. Main path (`exclude` empty) with no prior dense candidate: fallback isotropic
+        //    proposal must be rescored with its OWN ELBO, not the compact candidate's ELBO.
+        let mut st1 = PathState {
+            ev: Eval {
+                target: &target,
+                n: 0,
+            },
+            d,
+            max_evals: 100,
+            zs: zs.clone(),
+            mean_z_norm2,
+            y: vec![0.0; d],
+            lz: vec![0.0; d],
+            exclude: &[],
+            alpha: 0.05,
+            best: None,
+            best_dense: None,
+            best_novel: None,
+        };
+        let compact_elbo = st1.offer_compact(unmaterializable.clone());
+        let expected_iso_elbo = st1.elbo(&iso);
+        assert!(
+            (compact_elbo - expected_iso_elbo).abs() > 1.0,
+            "test setup requires distinct compact vs isotropic ELBOs: {compact_elbo} vs {expected_iso_elbo}"
+        );
+        let (final_elbo, final_q) = st1.finish(&x, &g, &bfgs);
+        assert!(
+            (final_elbo - expected_iso_elbo).abs() < 1e-12,
+            "transferred compact ELBO {compact_elbo} instead of rescored {expected_iso_elbo}, got {final_elbo}"
+        );
+        assert_eq!(final_q.mean, iso.mean);
+
+        // 2. Main path with a prior valid dense candidate: falls back to `best_dense` with its
+        //    own ELBO instead of the failed compact candidate's ELBO.
+        let prior_dense = GaussianProposal::isotropic(vec![0.0, 0.0], 0.2);
+        let mut st2 = PathState {
+            ev: Eval {
+                target: &target,
+                n: 0,
+            },
+            d,
+            max_evals: 100,
+            zs: zs.clone(),
+            mean_z_norm2,
+            y: vec![0.0; d],
+            lz: vec![0.0; d],
+            exclude: &[],
+            alpha: 0.05,
+            best: None,
+            best_dense: None,
+            best_novel: None,
+        };
+        let dense_elbo = st2.offer(prior_dense.clone());
+        let _ = st2.offer_compact(unmaterializable.clone());
+        let (elbo2, q2) = st2.finish(&x, &g, &bfgs);
+        assert!((elbo2 - dense_elbo).abs() < 1e-12);
+        assert_eq!(q2.chol, prior_dense.chol);
+
+        // 3. Exclusion path (`exclude` non-empty): failed `to_dense_proposal` must NOT store
+        //    the unmaterializable compact candidate in `st.best`.
+        let excluded = [GaussianProposal::isotropic(vec![10.0, 10.0], 1.0)];
+        let mut st3 = PathState {
+            ev: Eval {
+                target: &target,
+                n: 0,
+            },
+            d,
+            max_evals: 100,
+            zs,
+            mean_z_norm2,
+            y: vec![0.0; d],
+            lz: vec![0.0; d],
+            exclude: &excluded,
+            alpha: 0.05,
+            best: None,
+            best_dense: None,
+            best_novel: None,
+        };
+        let _ = st3.offer_compact(unmaterializable);
+        assert!(
+            st3.best.is_none() && st3.best_novel.is_none(),
+            "exclusion path must not retain an unmaterializable compact candidate"
         );
     }
 }

@@ -49,6 +49,7 @@ use numenomics_diag::ess::bulk_ess;
 use numenomics_kernels::basin_evidence::basin_evidence_excludes;
 
 use super::coordinate_symmetry::{CoordinateSymmetry, SignedPermutation};
+use super::integral_estimate::checked_bridge_log_ratio;
 use crate::linalg;
 use crate::sampling;
 
@@ -324,23 +325,25 @@ const PAR_WORK_THRESHOLD: usize = 16_384;
 
 /// Compute `ln r = lp - reference.log_density(x)` for each chain in `half`, using zero-alloc
 /// scratch buffers and deterministic chunked parallelism when work is large enough.
-fn own_log_ratios(reference: &Reference, half: &Half<'_>) -> Vec<Vec<f64>> {
+/// Returns `None` if any draw has a non-finite/invalid log-ratio.
+fn own_log_ratios(reference: &Reference, half: &Half<'_>) -> Option<Vec<Vec<f64>>> {
     let d = reference.mean.len();
     let total = half.len();
     if total * d < PAR_WORK_THRESHOLD {
         let mut z_buf = vec![0.0_f64; d];
-        return half
-            .draws
-            .iter()
-            .zip(&half.log_density)
-            .filter(|(xs, _)| !xs.is_empty())
-            .map(|(xs, lps)| {
-                xs.iter()
-                    .zip(*lps)
-                    .map(|(x, lp)| lp - reference.log_density_with_buf(x, &mut z_buf))
-                    .collect()
-            })
-            .collect();
+        let mut out = Vec::with_capacity(half.draws.len());
+        for (xs, lps) in half.draws.iter().zip(&half.log_density) {
+            if xs.is_empty() {
+                continue;
+            }
+            let mut chain_vals = Vec::with_capacity(xs.len());
+            for (x, &lp) in xs.iter().zip(*lps) {
+                let log_q = reference.log_density_with_buf(x, &mut z_buf);
+                chain_vals.push(checked_bridge_log_ratio(lp, log_q).ok()?);
+            }
+            out.push(chain_vals);
+        }
+        return Some(out);
     }
     let mut flat_refs: Vec<(&[f64], f64)> = Vec::with_capacity(total);
     let mut chain_lens: Vec<usize> = Vec::with_capacity(half.draws.len());
@@ -354,24 +357,28 @@ fn own_log_ratios(reference: &Reference, half: &Half<'_>) -> Vec<Vec<f64>> {
         }
     }
     let n_chunks = flat_refs.len().div_ceil(PAR_DRAW_CHUNK);
-    let chunks = crate::par::par_map(n_chunks, |c| {
+    let chunks: Vec<Option<Vec<f64>>> = crate::par::par_map(n_chunks, |c| {
         let lo = c * PAR_DRAW_CHUNK;
         let hi = (lo + PAR_DRAW_CHUNK).min(flat_refs.len());
         let mut z_buf = vec![0.0_f64; d];
         let mut vals = Vec::with_capacity(hi - lo);
         for &(x, lp) in &flat_refs[lo..hi] {
-            vals.push(lp - reference.log_density_with_buf(x, &mut z_buf));
+            let log_q = reference.log_density_with_buf(x, &mut z_buf);
+            vals.push(checked_bridge_log_ratio(lp, log_q).ok()?);
         }
-        vals
+        Some(vals)
     });
-    let flat_ratios: Vec<f64> = chunks.into_iter().flatten().collect();
+    let mut flat_ratios = Vec::with_capacity(flat_refs.len());
+    for chunk in chunks {
+        flat_ratios.extend(chunk?);
+    }
     let mut out = Vec::with_capacity(chain_lens.len());
     let mut off = 0;
     for len in chain_lens {
         out.push(flat_ratios[off..off + len].to_vec());
         off += len;
     }
-    out
+    Some(out)
 }
 
 /// Bridge estimate of the log mass behind the draws of `half`, against the reference fitted to
@@ -387,7 +394,7 @@ fn bridge(
     rng: &mut Substream,
 ) -> Option<LogMass> {
     let reference = Reference::fit(fitted, d)?;
-    let own = own_log_ratios(&reference, half);
+    let own = own_log_ratios(&reference, half)?;
     let n = half.len();
     let n_ref = REFERENCE_DRAWS * n;
     let draw_seed = rng.next_u64();
@@ -400,11 +407,7 @@ fn bridge(
         let mut sub = Substream::from_phase_key(phase_key, 0, k as u64);
         let log_q = reference.draw_with_log_density_into(&mut sub, &mut z_buf, &mut y_buf);
         let lp = log_density(&y_buf);
-        of_reference.push(if lp.is_finite() {
-            lp - log_q
-        } else {
-            f64::NEG_INFINITY
-        });
+        of_reference.push(checked_bridge_log_ratio(lp, log_q).ok()?);
     }
     finish_bridge(own, of_reference, n_basins, cuts)
 }
@@ -423,7 +426,7 @@ fn bridge_par(
     rng: &mut Substream,
 ) -> Option<LogMass> {
     let reference = Reference::fit(fitted, d)?;
-    let own = own_log_ratios(&reference, half);
+    let own = own_log_ratios(&reference, half)?;
     let n = half.len();
     let n_ref = REFERENCE_DRAWS * n;
     let draw_seed = rng.next_u64();
@@ -436,16 +439,12 @@ fn bridge_par(
             let mut sub = Substream::from_phase_key(phase_key, 0, k as u64);
             let log_q = reference.draw_with_log_density_into(&mut sub, &mut z_buf, &mut y_buf);
             let lp = log_density(&y_buf);
-            out.push(if lp.is_finite() {
-                lp - log_q
-            } else {
-                f64::NEG_INFINITY
-            });
+            out.push(checked_bridge_log_ratio(lp, log_q).ok()?);
         }
         out
     } else {
         let n_chunks = n_ref.div_ceil(PAR_DRAW_CHUNK);
-        let chunks = crate::par::par_map(n_chunks, |c| {
+        let chunks: Vec<Option<Vec<f64>>> = crate::par::par_map(n_chunks, |c| {
             let lo = c * PAR_DRAW_CHUNK;
             let hi = (lo + PAR_DRAW_CHUNK).min(n_ref);
             let mut z_buf = vec![0.0_f64; d];
@@ -455,15 +454,15 @@ fn bridge_par(
                 let mut sub = Substream::from_phase_key(phase_key, 0, k as u64);
                 let log_q = reference.draw_with_log_density_into(&mut sub, &mut z_buf, &mut y_buf);
                 let lp = log_density(&y_buf);
-                vals.push(if lp.is_finite() {
-                    lp - log_q
-                } else {
-                    f64::NEG_INFINITY
-                });
+                vals.push(checked_bridge_log_ratio(lp, log_q).ok()?);
             }
-            vals
+            Some(vals)
         });
-        chunks.into_iter().flatten().collect()
+        let mut out = Vec::with_capacity(n_ref);
+        for chunk in chunks {
+            out.extend(chunk?);
+        }
+        out
     };
     finish_bridge(own, of_reference, n_basins, cuts)
 }
@@ -1479,11 +1478,13 @@ mod tests {
         );
 
         // End-to-end basin exclusion: a genuine basin at log-mass ~ 0 vs a deep dead trap
-        // shifted by -1e8 nats MUST be weighed with finite upper bound and excluded!
+        // shifted by -1e8 nats MUST be weighed with finite upper bound and excluded.
+        // Separate by 20_000.0 > sqrt(2 * 1e8) ≈ 14_142.14 so the trap component genuinely
+        // dominates its entire sampled neighborhood (rather than being swamped by the main tail).
         let d = 4;
         let l = identity(d, 1.0);
         let main_mean = vec![0.0; d];
-        let trap_mean = vec![50.0, 0.0, 0.0, 0.0];
+        let trap_mean = vec![20_000.0, 0.0, 0.0, 0.0];
         let lp = |x: &[f64]| {
             let main_lp = gaussian_log_kernel(x, &main_mean, &l);
             let trap_lp = -1e8 + gaussian_log_kernel(x, &trap_mean, &l);
@@ -1491,8 +1492,20 @@ mod tests {
         };
         let main_draws = gaussian(&mut rng(11), 160, &main_mean, &l);
         let trap_draws = gaussian(&mut rng(12), 160, &trap_mean, &l);
+        for x in &trap_draws {
+            let main_lp = gaussian_log_kernel(x, &main_mean, &l);
+            let trap_lp = -1e8 + gaussian_log_kernel(x, &trap_mean, &l);
+            assert!(
+                trap_lp > main_lp + 1e7,
+                "trap component must dominate its sampled neighborhood: trap={trap_lp}, main={main_lp}"
+            );
+        }
         let main_m = weigh(&main_draws, lp, 21);
         let trap_m = weigh(&trap_draws, lp, 22);
+        assert!(
+            trap_m.value < -5e7,
+            "deep dead trap value should reflect -1e8 trap scale, got {trap_m:?}"
+        );
         assert!(
             trap_m.upper.is_finite(),
             "deep dead trap reported infinite upper bound: {trap_m:?}"
@@ -1502,6 +1515,109 @@ mod tests {
             [false, true],
             "deep dead trap was not excluded: main={main_m:?}, trap={trap_m:?}"
         );
+    }
+
+    #[test]
+    fn invalid_reference_evaluations_return_none_instead_of_zero_mass() {
+        let d = 4;
+        let l = identity(d, 1.0);
+        let mean = vec![0.0; d];
+        let draws = gaussian(&mut rng(71), 80, &mean, &l);
+        let levels: Vec<f64> = draws
+            .iter()
+            .map(|x| gaussian_log_kernel(x, &mean, &l))
+            .collect();
+        let chains = [Chain {
+            draws: &draws,
+            levels: &levels,
+            cuts: 0,
+        }];
+
+        // Invalid `NaN` and `+inf` target evaluations on reference draws must yield `None`
+        // (unweighable basin -> never dropped) in both serial and parallel paths (below and
+        // above `PAR_WORK_THRESHOLD`).
+        for bad_val in [f64::NAN, f64::INFINITY] {
+            let bad_lp = |x: &[f64]| {
+                if x[0] > 0.0 {
+                    bad_val
+                } else {
+                    gaussian_log_kernel(x, &mean, &l)
+                }
+            };
+            assert!(
+                log_mass(&chains, 2, bad_lp, &mut rng(72)).is_none(),
+                "serial log_mass accepted bad reference eval {bad_val}"
+            );
+            assert!(
+                log_mass_par(&chains, 2, bad_lp, &mut rng(72)).is_none(),
+                "parallel log_mass_par accepted bad reference eval {bad_val}"
+            );
+        }
+
+        // Above `PAR_WORK_THRESHOLD` (16_384): `d = 32`, `n = 300` -> `n_ref = 600`, `n_ref * d = 19_200`.
+        let d_big = 32;
+        let l_big = identity(d_big, 1.0);
+        let mean_big = vec![0.0; d_big];
+        let draws_big = gaussian(&mut rng(81), 300, &mean_big, &l_big);
+        let levels_big: Vec<f64> = draws_big
+            .iter()
+            .map(|x| gaussian_log_kernel(x, &mean_big, &l_big))
+            .collect();
+        let chains_big = [Chain {
+            draws: &draws_big,
+            levels: &levels_big,
+            cuts: 0,
+        }];
+        for bad_val in [f64::NAN, f64::INFINITY] {
+            let bad_lp = |x: &[f64]| {
+                if x[0] > 0.0 {
+                    bad_val
+                } else {
+                    gaussian_log_kernel(x, &mean_big, &l_big)
+                }
+            };
+            assert!(
+                log_mass_par(&chains_big, 2, bad_lp, &mut rng(82)).is_none(),
+                "above-threshold log_mass_par accepted bad reference eval {bad_val}"
+            );
+        }
+
+        // Genuine `-inf` (outside support) remains valid zero target density.
+        let half_space_lp = |x: &[f64]| {
+            if x[0] > 2.5 {
+                f64::NEG_INFINITY
+            } else {
+                gaussian_log_kernel(x, &mean, &l)
+            }
+        };
+        assert!(log_mass(&chains, 2, half_space_lp, &mut rng(73)).is_some());
+        assert!(log_mass_par(&chains, 2, half_space_lp, &mut rng(73)).is_some());
+    }
+
+    #[test]
+    fn log_mass_and_log_mass_par_are_bit_identical_above_rayon_threshold() {
+        // `d = 64`, `n = 520` -> `half = 260`, `half * d = 16_640 > PAR_WORK_THRESHOLD (16_384)`
+        // and `n_ref * d = 66_560 > PAR_WORK_THRESHOLD`, exercising BOTH `own_log_ratios` and
+        // `bridge_par` Rayon paths.
+        let d = 64;
+        let l = ridge(d, 25.0);
+        let mean = vec![0.25; d];
+        let draws = gaussian(&mut rng(404), 520, &mean, &l);
+        let levels: Vec<f64> = draws
+            .iter()
+            .map(|x| gaussian_log_kernel(x, &mean, &l))
+            .collect();
+        let chains = [Chain {
+            draws: &draws,
+            levels: &levels,
+            cuts: 0,
+        }];
+        let lp = |x: &[f64]| gaussian_log_kernel(x, &mean, &l);
+        let serial = log_mass(&chains, 2, lp, &mut rng(56)).expect("serial");
+        let parallel = log_mass_par(&chains, 2, lp, &mut rng(56)).expect("parallel");
+        assert_eq!(serial.value.to_bits(), parallel.value.to_bits());
+        assert_eq!(serial.lower.to_bits(), parallel.lower.to_bits());
+        assert_eq!(serial.upper.to_bits(), parallel.upper.to_bits());
     }
 
     #[test]

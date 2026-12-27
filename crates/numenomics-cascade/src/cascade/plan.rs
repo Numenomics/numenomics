@@ -29,6 +29,7 @@
 //! per chain completed. All draws are pushed forward to the original `theta` coordinates.
 
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Mutex;
 
 use numenomics_algo::nuts::{
     LowRankDiagMetric, NutsConfig, NutsSegment, metric_scale_ratio, run_nuts_segment_until,
@@ -472,8 +473,8 @@ const DEADLINE_TARGET_WINDOW_NS: u64 = 500_000;
 /// Remaining-time threshold (2 ms) below which deadline polling drops to stride `1`.
 const DEADLINE_NEAR_EXPIRY_NS: u64 = 2_000_000;
 
-/// Minimum deadline polling stride for fast (`<= 8 µs/eval`) targets.
-const DEADLINE_MIN_FAST_STRIDE: u64 = 64;
+/// Maximum evaluations between deadline polls when a [`Deadline`] is set.
+const DEADLINE_MAX_STRIDE: u64 = 16;
 
 /// Adaptive lease chunk `min(256, max(1, remaining / 16))` bounded by `[need, remaining]`.
 #[inline]
@@ -501,12 +502,13 @@ fn deadline_remaining_ns(d: Deadline) -> u64 {
     }
 }
 
-/// Adaptive deadline-check stride: `1` for slow targets (`> 20 µs/eval`) or within `2 ms` of
-/// expiry, otherwise `64..=256` (targeting `<= 0.5 ms` between polls so overshoot stays `< 1 ms`).
+/// Adaptive deadline-check stride: `1` for slow targets (`> 20 µs/eval`), on the first poll,
+/// or within `2 ms` of expiry, otherwise `1..=16` (targeting `<= 0.5 ms` between polls so
+/// overshoot stays strictly bounded even on sudden slowdowns or repeated unsupported HVPs).
 #[inline]
 fn next_deadline_stride(rem_ns: u64, prev_rem_ns: u64, evals_since: u64) -> u64 {
     if rem_ns == u64::MAX {
-        return MAX_LEASE_CHUNK;
+        return DEADLINE_MAX_STRIDE;
     }
     if rem_ns <= DEADLINE_NEAR_EXPIRY_NS || prev_rem_ns == u64::MAX || evals_since == 0 {
         return 1;
@@ -516,14 +518,23 @@ fn next_deadline_stride(rem_ns: u64, prev_rem_ns: u64, evals_since: u64) -> u64 
     if ns_per_eval > DEADLINE_SLOW_EVAL_NS {
         1
     } else if let Some(target) = DEADLINE_TARGET_WINDOW_NS.checked_div(ns_per_eval) {
-        if ns_per_eval <= DEADLINE_TARGET_WINDOW_NS / DEADLINE_MIN_FAST_STRIDE {
-            target.clamp(DEADLINE_MIN_FAST_STRIDE, MAX_LEASE_CHUNK)
-        } else {
-            target.clamp(1, DEADLINE_MIN_FAST_STRIDE)
-        }
+        target.clamp(1, DEADLINE_MAX_STRIDE)
     } else {
-        MAX_LEASE_CHUNK
+        DEADLINE_MAX_STRIDE
     }
+}
+
+/// Slow-path state for [`BudgetedTarget`], serialized only on chunk refill, refund, flush, and
+/// deadline polling (the fast path remains lock-free).
+struct BudgetSlowState {
+    /// Capped mode: evaluations currently reserved from `budget` (`spent + pending`).
+    local_reserved: u64,
+    /// Remaining nanoseconds at the previous deadline check (`u64::MAX` = uninitialized).
+    last_rem_ns: u64,
+    /// Evaluations covered by the previous deadline polling window.
+    deadline_window: u64,
+    /// Most recent adaptive deadline polling stride (`1..=DEADLINE_MAX_STRIDE`).
+    last_stride: u64,
 }
 
 /// Budget-guarded view of a target (`Sync`): each call takes one evaluation from the shared
@@ -532,10 +543,14 @@ fn next_deadline_stride(rem_ns: u64, prev_rem_ns: u64, evals_since: u64) -> u64 
 ///
 /// In capped mode (`stop_at < u64::MAX`) evaluations are drawn from a safe atomic chunked
 /// lease (`take = min(chunk, stop_at - cur)` with `chunk = min(256, max(1, remaining / 16))`),
-/// so the fast path executes a single local atomic without touching the shared `EvalBudget`
-/// cache line and without calling `Instant::now()`. Unspent leased evaluations are refunded on
-/// [`Self::flush`] and [`Drop`], preserving the hard-cap invariant `∑(spent_i + lease_i) =
-/// reserved <= stop_at <= cap` at every instant.
+/// so the fast path executes lock-free atomics without touching the shared `EvalBudget`
+/// cache line and without calling `Instant::now()`. Refills, refunds, flushes, and deadline
+/// polls serialize on a leaf mutex so concurrent threads sharing one `Arc<BudgetedTarget>`
+/// never prematurely latch exhaustion while a sibling is publishing its chunk lease, and
+/// deadline polling uses a separate non-refundable countdown that unsupported HVP refunds
+/// can never reset. Unspent leased evaluations are refunded on [`Self::flush`] and [`Drop`],
+/// preserving the hard-cap invariant `∑(spent_i + lease_i) = reserved <= stop_at <= cap` at
+/// every instant.
 ///
 /// A refused call returns `-inf` and latches [`Self::exhausted`]; callers discard the
 /// transition in flight.
@@ -543,19 +558,16 @@ pub struct BudgetedTarget<'a> {
     inner: &'a dyn Target,
     budget: &'a EvalBudget,
     stop_at: u64,
-    /// Uncapped mode: evaluations consumed. Capped mode: evaluations reserved (`spent + lease`).
-    local_used: AtomicU64,
+    /// Exact committed evaluations consumed through this guard (never includes unspent leases).
+    spent: AtomicU64,
     local_cap: u64,
     /// Uncapped mode: unflushed batch count. Capped mode: unspent pre-reserved lease.
     pending: AtomicU64,
     deadline: Option<Deadline>,
-    /// Remaining nanoseconds at the previous deadline check (`u64::MAX` = uninitialized).
-    last_rem_ns: AtomicU64,
-    /// Evaluations between the previous deadline check and the current refill (capped mode)
-    /// or remaining evaluations before the next deadline poll (uncapped+deadline mode).
-    deadline_window: AtomicU64,
-    /// Uncapped+deadline countdown before the next deadline poll.
+    /// Separate non-refundable countdown before the next deadline poll (never refunded on HVP).
     deadline_countdown: AtomicU64,
+    /// Serializes slow-path refill, refund, flush, and deadline polling across shared callers.
+    slow: Mutex<BudgetSlowState>,
     exhausted: AtomicBool,
 }
 
@@ -590,66 +602,115 @@ impl<'a> BudgetedTarget<'a> {
             inner,
             budget,
             stop_at: stop_at.min(budget.cap),
-            local_used: AtomicU64::new(0),
+            spent: AtomicU64::new(0),
             local_cap,
             pending: AtomicU64::new(0),
             deadline,
-            last_rem_ns: AtomicU64::new(u64::MAX),
-            deadline_window: AtomicU64::new(0),
             deadline_countdown: AtomicU64::new(0),
+            slow: Mutex::new(BudgetSlowState {
+                local_reserved: 0,
+                last_rem_ns: u64::MAX,
+                deadline_window: 0,
+                last_stride: 1,
+            }),
             exhausted: AtomicBool::new(false),
+        }
+    }
+
+    fn flush_locked(&self, st: &mut BudgetSlowState) {
+        if self.stop_at == u64::MAX {
+            let flushed = self.pending.swap(0, Ordering::AcqRel);
+            if flushed > 0 {
+                self.budget.used.fetch_add(flushed, Ordering::Relaxed);
+            }
+        } else {
+            let unspent = self.pending.swap(0, Ordering::AcqRel);
+            if unspent > 0 {
+                st.local_reserved = st.local_reserved.saturating_sub(unspent);
+                self.budget.used.fetch_sub(unspent, Ordering::Relaxed);
+            }
         }
     }
 
     /// Flush batched uncapped evaluations into, or refund unspent capped leases back to, the
     /// shared [`EvalBudget`].
     pub fn flush(&self) {
-        if self.stop_at == u64::MAX {
-            let flushed = self.pending.swap(0, Ordering::Relaxed);
-            if flushed > 0 {
-                self.budget.used.fetch_add(flushed, Ordering::Relaxed);
-            }
-        } else {
-            let unspent = self.pending.swap(0, Ordering::Acquire);
-            if unspent > 0 {
-                self.local_used.fetch_sub(unspent, Ordering::Relaxed);
-                self.budget.used.fetch_sub(unspent, Ordering::Relaxed);
-            }
-        }
+        let mut st = self
+            .slow
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.flush_locked(&mut st);
     }
 
     /// A refused call happened.
     pub fn exhausted(&self) -> bool {
-        self.exhausted.load(Ordering::Relaxed)
+        self.exhausted.load(Ordering::Acquire)
     }
 
-    /// Evaluations taken through this guard.
+    /// Exact evaluations taken through this guard (excludes unspent pre-reserved leases).
     pub fn used(&self) -> u64 {
-        if self.stop_at == u64::MAX {
-            self.local_used.load(Ordering::Relaxed)
-        } else {
-            let lease = self.pending.load(Ordering::Acquire);
-            self.local_used
-                .load(Ordering::Relaxed)
-                .saturating_sub(lease)
-        }
+        self.spent.load(Ordering::Acquire)
     }
 
-    /// Poll `deadline` (if present), latching `exhausted` on expiry, and return the next
-    /// adaptive check stride (`1..=MAX_LEASE_CHUNK`).
+    /// Decrement the non-refundable deadline countdown on every attempted oracle call when a
+    /// deadline is set, polling [`Deadline`] on exhaustion of the countdown.
     #[inline]
-    fn poll_deadline_stride(&self) -> Option<u64> {
+    fn check_deadline(&self, n: u64) -> bool {
+        if self.deadline.is_none() {
+            return true;
+        }
+        let mut cd = self.deadline_countdown.load(Ordering::Acquire);
+        while cd >= n {
+            match self.deadline_countdown.compare_exchange_weak(
+                cd,
+                cd - n,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => cd = actual,
+            }
+        }
+        self.poll_deadline_slow(n)
+    }
+
+    #[cold]
+    fn poll_deadline_slow(&self, n: u64) -> bool {
         let Some(dl) = self.deadline else {
-            return Some(MAX_LEASE_CHUNK);
+            return true;
         };
+        let mut st = self
+            .slow
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.exhausted.load(Ordering::Acquire) {
+            return false;
+        }
+        let mut cd = self.deadline_countdown.load(Ordering::Acquire);
+        while cd >= n {
+            match self.deadline_countdown.compare_exchange_weak(
+                cd,
+                cd - n,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => cd = actual,
+            }
+        }
         if dl.passed() {
-            self.exhausted.store(true, Ordering::Relaxed);
-            return None;
+            self.exhausted.store(true, Ordering::Release);
+            self.flush_locked(&mut st);
+            return false;
         }
         let rem_ns = deadline_remaining_ns(dl);
-        let prev_ns = self.last_rem_ns.swap(rem_ns, Ordering::Relaxed);
-        let window = self.deadline_window.load(Ordering::Relaxed);
-        Some(next_deadline_stride(rem_ns, prev_ns, window))
+        let prev_ns = core::mem::replace(&mut st.last_rem_ns, rem_ns);
+        let stride = next_deadline_stride(rem_ns, prev_ns, st.deadline_window);
+        st.last_stride = stride;
+        st.deadline_window = stride.max(n);
+        self.deadline_countdown
+            .store(stride.saturating_sub(n), Ordering::Release);
+        true
     }
 
     /// Atomically reserve `n` evaluations from both local and shared budgets.
@@ -662,19 +723,25 @@ impl<'a> BudgetedTarget<'a> {
         if self.exhausted() {
             return false;
         }
+        if !self.check_deadline(n) {
+            return false;
+        }
         if self.stop_at == u64::MAX {
             return self.take_n_uncapped(n);
         }
         // Fast path (capped): consume `n` from this guard's pre-reserved atomic lease.
-        let mut cur_lease = self.pending.load(Ordering::Relaxed);
+        let mut cur_lease = self.pending.load(Ordering::Acquire);
         while cur_lease >= n {
             match self.pending.compare_exchange_weak(
                 cur_lease,
                 cur_lease - n,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
+                Ordering::AcqRel,
+                Ordering::Acquire,
             ) {
-                Ok(_) => return true,
+                Ok(_) => {
+                    self.spent.fetch_add(n, Ordering::Relaxed);
+                    return true;
+                }
                 Err(actual) => cur_lease = actual,
             }
         }
@@ -684,68 +751,50 @@ impl<'a> BudgetedTarget<'a> {
     #[cold]
     #[allow(deprecated)] // `fetch_update` renamed to `try_update` in newer toolchains; MSRV keeps the old name.
     fn take_n_capped_slow(&self, n: u64) -> bool {
-        let Some(stride) = self.poll_deadline_stride() else {
+        let mut st = self
+            .slow
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.exhausted.load(Ordering::Acquire) {
             return false;
-        };
-        // Return any stranded sub-`n` lease (only possible when `n > 1`, e.g. HVP) so the
-        // shared counter exposes every unspent unit before checking `avail >= n`.
-        if n > 1 && self.pending.load(Ordering::Relaxed) > 0 {
-            self.flush();
         }
-        let max_chunk = if self.deadline.is_some() {
-            stride.max(n)
+        // Recheck `pending` under `slow` in case a sibling thread just refilled or refunded.
+        let mut cur_lease = self.pending.load(Ordering::Acquire);
+        while cur_lease >= n {
+            match self.pending.compare_exchange_weak(
+                cur_lease,
+                cur_lease - n,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    self.spent.fetch_add(n, Ordering::Relaxed);
+                    return true;
+                }
+                Err(actual) => cur_lease = actual,
+            }
+        }
+        // Reclaim any stranded sub-`n` lease (only possible when `n > 1`, e.g. HVP) so both
+        // `local_reserved` and `budget.used` expose every unspent unit before checking availability.
+        if cur_lease > 0 {
+            let reclaimed = self.pending.swap(0, Ordering::AcqRel);
+            if reclaimed > 0 {
+                st.local_reserved = st.local_reserved.saturating_sub(reclaimed);
+                self.budget.used.fetch_sub(reclaimed, Ordering::Relaxed);
+            }
+        }
+        let local_avail = self.local_cap.saturating_sub(st.local_reserved);
+        if local_avail < n {
+            self.exhausted.store(true, Ordering::Release);
+            return false;
+        }
+        let max_chunk = if self.deadline.is_some() && st.last_stride <= 1 {
+            n
         } else {
             MAX_LEASE_CHUNK.max(n)
-        };
-        if self.local_cap == u64::MAX {
-            let mut actual = 0_u64;
-            let budget_ok = self
-                .budget
-                .used
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |u| {
-                    let avail = self.stop_at.saturating_sub(u);
-                    if avail < n {
-                        return None;
-                    }
-                    let take = adaptive_lease_chunk(avail, n)
-                        .min(max_chunk)
-                        .max(n)
-                        .min(avail);
-                    actual = take;
-                    Some(u + take)
-                })
-                .is_ok();
-            if !budget_ok {
-                self.exhausted.store(true, Ordering::Relaxed);
-                return false;
-            }
-            self.local_used.fetch_add(actual, Ordering::Relaxed);
-            if actual > n {
-                self.pending.fetch_add(actual - n, Ordering::Release);
-            }
-            if self.deadline.is_some() {
-                self.deadline_window.store(actual, Ordering::Relaxed);
-            }
-            return true;
         }
+        .min(local_avail);
 
-        let mut reserved_local = 0_u64;
-        let local_ok = self
-            .local_used
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |u| {
-                let avail = self.local_cap.saturating_sub(u);
-                if avail < n {
-                    return None;
-                }
-                let take = max_chunk.min(avail);
-                reserved_local = take;
-                Some(u + take)
-            })
-            .is_ok();
-        if !local_ok {
-            self.exhausted.store(true, Ordering::Relaxed);
-            return false;
-        }
         let mut actual = 0_u64;
         let budget_ok = self
             .budget
@@ -756,7 +805,7 @@ impl<'a> BudgetedTarget<'a> {
                     return None;
                 }
                 let take = adaptive_lease_chunk(avail, n)
-                    .min(reserved_local)
+                    .min(max_chunk)
                     .max(n)
                     .min(avail);
                 actual = take;
@@ -764,63 +813,30 @@ impl<'a> BudgetedTarget<'a> {
             })
             .is_ok();
         if !budget_ok {
-            self.local_used.fetch_sub(reserved_local, Ordering::Relaxed);
-            self.exhausted.store(true, Ordering::Relaxed);
+            self.exhausted.store(true, Ordering::Release);
             return false;
         }
-        if actual < reserved_local {
-            self.local_used
-                .fetch_sub(reserved_local - actual, Ordering::Relaxed);
-        }
+        st.local_reserved += actual;
         if actual > n {
             self.pending.fetch_add(actual - n, Ordering::Release);
         }
-        if self.deadline.is_some() {
-            self.deadline_window.store(actual, Ordering::Relaxed);
-        }
+        self.spent.fetch_add(n, Ordering::Relaxed);
         true
     }
 
     #[allow(deprecated)] // `fetch_update` renamed to `try_update` in newer toolchains; MSRV keeps the old name.
     fn take_n_uncapped(&self, n: u64) -> bool {
-        if self.deadline.is_some() {
-            let mut cd = self.deadline_countdown.load(Ordering::Relaxed);
-            let mut polled = false;
-            loop {
-                if cd >= n {
-                    match self.deadline_countdown.compare_exchange_weak(
-                        cd,
-                        cd - n,
-                        Ordering::Relaxed,
-                        Ordering::Relaxed,
-                    ) {
-                        Ok(_) => break,
-                        Err(actual) => cd = actual,
-                    }
-                } else {
-                    let Some(stride) = self.poll_deadline_stride() else {
-                        return false;
-                    };
-                    let next = stride.saturating_sub(n);
-                    self.deadline_countdown.store(next, Ordering::Relaxed);
-                    self.deadline_window.store(stride.max(n), Ordering::Relaxed);
-                    polled = true;
-                    break;
-                }
-            }
-            let _ = polled;
-        }
         if self.local_cap == u64::MAX {
-            self.local_used.fetch_add(n, Ordering::Relaxed);
+            self.spent.fetch_add(n, Ordering::Relaxed);
         } else {
             let local_ok = self
-                .local_used
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |u| {
+                .spent
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |u| {
                     u.checked_add(n).filter(|&next| next <= self.local_cap)
                 })
                 .is_ok();
             if !local_ok {
-                self.exhausted.store(true, Ordering::Relaxed);
+                self.exhausted.store(true, Ordering::Release);
                 return false;
             }
         }
@@ -837,15 +853,19 @@ impl<'a> BudgetedTarget<'a> {
     }
 
     /// Refund `n` previously reserved evaluations without transiently underflowing
-    /// `EvalBudget::used` when uncapped batches are pending or concurrently flushed.
+    /// `EvalBudget::used` and without resetting the non-refundable deadline countdown.
     #[allow(deprecated)] // `fetch_update` renamed to `try_update` in newer toolchains; MSRV keeps the old name.
     fn refund_n(&self, n: u64) {
+        let mut st = self
+            .slow
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.spent.fetch_sub(n, Ordering::Relaxed);
         if self.stop_at == u64::MAX {
-            self.local_used.fetch_sub(n, Ordering::Relaxed);
             let mut taken = 0_u64;
             let _ = self
                 .pending
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |p| {
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |p| {
                     taken = p.min(n);
                     Some(p - taken)
                 });
@@ -858,9 +878,12 @@ impl<'a> BudgetedTarget<'a> {
                         Some(u.saturating_sub(rem))
                     });
             }
+        } else if self.exhausted.load(Ordering::Acquire) {
+            st.local_reserved = st.local_reserved.saturating_sub(n);
+            self.budget.used.fetch_sub(n, Ordering::Relaxed);
         } else {
             // Return `n` back to this guard's pre-reserved lease (`flush`/`Drop` returns it
-            // to `local_used` and `budget.used`).
+            // to `local_reserved` and `budget.used`).
             self.pending.fetch_add(n, Ordering::Release);
         }
     }
@@ -897,8 +920,8 @@ impl Target for BudgetedTarget<'_> {
         match self.inner.log_density_hvp(x, v, hvp_out) {
             Some(lp) => Some(lp),
             None => {
-                // Target does not support HVP; refund the reservation without underflowing
-                // `EvalBudget::used` under concurrent uncapped batches.
+                // Target does not support HVP; refund the evaluation reservation without
+                // refunding the deadline polling countdown.
                 self.refund_n(2);
                 None
             }
@@ -911,9 +934,10 @@ impl Target for BudgetedTarget<'_> {
 ///
 /// Holds a plain `u64` lease/countdown (`Cell<u64>`, zero `unsafe`), refilling from the shared
 /// [`EvalBudget`] via a single adaptive-chunk CAS (`min(256, max(1, remaining / 16))`) and
-/// polling [`Deadline`] adaptively (`1` eval for targets `> 20 µs/eval`, `64..=256` for fast
-/// targets). Unspent leased evaluations are refunded accurately on [`Self::flush`] and [`Drop`],
-/// guaranteeing `total_evals <= stop_at <= budget.cap()` across all concurrent chains.
+/// polling [`Deadline`] via a separate non-refundable countdown (`1` eval for targets
+/// `> 20 µs/eval` or near expiry, up to `16` for fast targets). Unspent leased evaluations are
+/// refunded accurately on [`Self::flush`] and [`Drop`], guaranteeing
+/// `total_evals <= stop_at <= budget.cap()` across all concurrent chains.
 pub struct ChainBudgetGuard<'a> {
     inner: &'a dyn Target,
     budget: &'a EvalBudget,
@@ -926,10 +950,14 @@ pub struct ChainBudgetGuard<'a> {
     local_reserved: Cell<u64>,
     /// Uncapped mode only: size of the current unflushed batch (`unflushed == batch - fast_rem`).
     current_batch: Cell<u64>,
+    /// Separate non-refundable countdown before the next deadline poll (never refunded on HVP).
+    deadline_countdown: Cell<u64>,
     /// Remaining nanoseconds observed at the last deadline poll (`u64::MAX` = uninitialized).
     last_rem_ns: Cell<u64>,
     /// Evaluations covered since the previous deadline poll.
     last_window: Cell<u64>,
+    /// Most recent adaptive deadline stride (`1..=DEADLINE_MAX_STRIDE`).
+    last_stride: Cell<u64>,
     exhausted: Cell<bool>,
 }
 
@@ -969,8 +997,10 @@ impl<'a> ChainBudgetGuard<'a> {
             fast_rem: Cell::new(0),
             local_reserved: Cell::new(0),
             current_batch: Cell::new(0),
+            deadline_countdown: Cell::new(0),
             last_rem_ns: Cell::new(u64::MAX),
             last_window: Cell::new(0),
+            last_stride: Cell::new(1),
             exhausted: Cell::new(false),
         }
     }
@@ -1014,9 +1044,47 @@ impl<'a> ChainBudgetGuard<'a> {
     }
 
     #[inline]
+    fn check_deadline(&self, n: u64) -> bool {
+        if self.deadline.is_none() {
+            return true;
+        }
+        let cd = self.deadline_countdown.get();
+        if cd >= n {
+            self.deadline_countdown.set(cd - n);
+            return true;
+        }
+        self.poll_deadline_slow(n)
+    }
+
+    #[cold]
+    fn poll_deadline_slow(&self, n: u64) -> bool {
+        let Some(dl) = self.deadline else {
+            return true;
+        };
+        if dl.passed() {
+            self.exhausted.set(true);
+            self.flush();
+            return false;
+        }
+        let rem_ns = deadline_remaining_ns(dl);
+        let prev_ns = self.last_rem_ns.replace(rem_ns);
+        let stride = next_deadline_stride(rem_ns, prev_ns, self.last_window.get());
+        self.last_stride.set(stride);
+        self.last_window.set(stride.max(n));
+        self.deadline_countdown.set(stride.saturating_sub(n));
+        true
+    }
+
+    #[inline]
     fn take_n(&self, n: u64) -> bool {
         if n == 0 {
             return !self.exhausted.get();
+        }
+        if self.exhausted.get() {
+            return false;
+        }
+        if !self.check_deadline(n) {
+            return false;
         }
         let rem = self.fast_rem.get();
         if rem >= n {
@@ -1029,21 +1097,6 @@ impl<'a> ChainBudgetGuard<'a> {
     #[cold]
     #[allow(deprecated)] // `fetch_update` renamed to `try_update` in newer toolchains; MSRV keeps the old name.
     fn take_n_slow(&self, n: u64) -> bool {
-        if self.exhausted.get() {
-            return false;
-        }
-        let stride = if let Some(dl) = self.deadline {
-            if dl.passed() {
-                self.exhausted.set(true);
-                return false;
-            }
-            let rem_ns = deadline_remaining_ns(dl);
-            let prev_ns = self.last_rem_ns.replace(rem_ns);
-            next_deadline_stride(rem_ns, prev_ns, self.last_window.get())
-        } else {
-            MAX_LEASE_CHUNK
-        };
-
         // Flush any previous batch / stranded sub-`n` lease cleanly first.
         self.flush();
 
@@ -1053,8 +1106,8 @@ impl<'a> ChainBudgetGuard<'a> {
             self.exhausted.set(true);
             return false;
         }
-        let max_chunk = if self.deadline.is_some() {
-            stride.max(n)
+        let max_chunk = if self.deadline.is_some() && self.last_stride.get() <= 1 {
+            n
         } else {
             MAX_LEASE_CHUNK.max(n)
         }
@@ -1065,9 +1118,6 @@ impl<'a> ChainBudgetGuard<'a> {
             self.local_reserved.set(spent + batch);
             self.current_batch.set(batch);
             self.fast_rem.set(batch - n);
-            if self.deadline.is_some() {
-                self.last_window.set(batch);
-            }
             return true;
         }
 
@@ -1094,14 +1144,12 @@ impl<'a> ChainBudgetGuard<'a> {
         }
         self.local_reserved.set(spent + actual);
         self.fast_rem.set(actual - n);
-        if self.deadline.is_some() {
-            self.last_window.set(actual);
-        }
         true
     }
 
     #[inline]
     fn refund_n(&self, n: u64) {
+        // Refund only the evaluation lease/batch — never touch `deadline_countdown`.
         self.fast_rem.set(self.fast_rem.get() + n);
     }
 
