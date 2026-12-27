@@ -58,12 +58,11 @@ impl PriorPredictive {
         data: &DataEnv,
         seed: u64,
     ) -> Result<PriorPredictiveSample, String> {
-        self.sample_counted(model, data, seed).map(|(draw, _)| draw)
+        Self::sample_counted(model, data, seed).map(|(draw, _)| draw)
     }
 
     /// [`Self::sample`] and the number of attempts it took.
     pub(crate) fn sample_counted(
-        self,
         model: &Model,
         data: &DataEnv,
         seed: u64,

@@ -248,7 +248,7 @@ fn summaries_of_older_files_are_rebuilt_from_their_draws() {
             (got.q50, want.q50),
             (got.q95, want.q95),
         ] {
-            assert!((got - want).abs() < 1e-12, "{}: {got} {want}", summary);
+            assert!((got - want).abs() < 1e-12, "{summary}: {got} {want}");
         }
         assert_eq!((got.rhat, got.ess_bulk), (want.rhat, want.ess_bulk));
     }

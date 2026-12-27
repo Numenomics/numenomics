@@ -26,10 +26,6 @@ use std::f64::consts::LN_2;
 use std::fmt::{self, Write as _};
 use std::time::Instant;
 
-/// Maximum rejection-sampling attempts per simulation when `primed_bounds` is non-empty.
-
-/// Golden-ratio mixer used to derive independent deterministic per-simulation seeds.
-
 /// Name of the Modrák et al. (2023) derived joint log-likelihood test quantity.
 pub const JOINT_LOG_LIK_NAME: &str = "joint_log_lik";
 
@@ -396,7 +392,7 @@ pub fn run_sbc(
 
     for sim_idx in 0..cfg.n_sims {
         let seeds = SimSeeds::new(cfg.sample.seed, sim_idx);
-        let (pp, attempts) = match PriorPredictive.sample_counted(model, &template_ref, seeds.data)
+        let (pp, attempts) = match PriorPredictive::sample_counted(model, &template_ref, seeds.data)
         {
             Ok(drawn) => drawn,
             Err(msg) => {

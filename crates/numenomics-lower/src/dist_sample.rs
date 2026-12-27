@@ -51,7 +51,7 @@ pub(crate) fn sample_dist(
     let probability = |i| checked(i, "a probability in [0, 1]", |v| (0.0..=1.0).contains(&v));
     let trials = |i| {
         checked(i, "a whole number of trials >= 0", |v| {
-            v >= 0.0 && v <= MAX_COUNT && v.fract() == 0.0
+            (0.0..=MAX_COUNT).contains(&v) && v.fract() == 0.0
         })
     };
 
@@ -203,7 +203,11 @@ pub(crate) fn sample_dist(
             let mu = vector_arg(family, args, 0, site)?;
             let chol = vector_arg(family, args, 1, site)?;
             let stride = chol.len().isqrt() + 1;
-            if let Some(bad) = chol.iter().step_by(stride).find(|&&d| !(d > 0.0)) {
+            if let Some(bad) = chol
+                .iter()
+                .step_by(stride)
+                .find(|&&d| d.is_nan() || d <= 0.0)
+            {
                 return Err(format!(
                     "`mv_normal_chol` needs a factor with diagonal > 0, got {bad}"
                 ));
@@ -476,6 +480,11 @@ mod tests {
     }
 
     /// Pearson statistic of `n` draws against the exact pmf, over cells expecting >= 5 draws.
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss
+    )]
     fn chi_square_z(rate: f64, n: u32) -> f64 {
         let mut rng = Substream::new(20_241, PhaseDomain::Production, 0, 0);
         let half = (6.0 * rate.sqrt()).ceil() + 6.0;
