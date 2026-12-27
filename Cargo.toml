@@ -84,10 +84,16 @@ thiserror = "2"
 # Browser WebAssembly binding
 wasm-bindgen = "0.2"
 
-# Match CI test optimization locally so numerical MCMC/faer test suites run ~10x
-# faster while keeping debug_assertions and overflow_checks intact.
+# Keep dev/test debug artifacts compact (cuts worktree disk bloat & linker RAM
+# while preserving file:line backtraces) and optimize dependencies once so
+# numerical MCMC/faer test suites run ~10x faster with debug_assertions and
+# overflow_checks intact.
+[profile.dev]
+debug = "line-tables-only"
+
 [profile.dev.package."*"]
 opt-level = 2
+debug = false
 
 [profile.test]
 opt-level = 2
