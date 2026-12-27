@@ -34,7 +34,9 @@ use crate::effects::{PointwiseLogLik, any_reachable, is_ref_to};
 use crate::fit::{DrawColumns, NumFit, mean_and_sd};
 use numenomics_core::result::TailIndexOutcome;
 use numenomics_diag::psis::{TiedWeightsPolicy, compute_hz_psis};
-use numenomics_model::{DistModifier, Factor, FactorKind, FactorRole, Model, Outcome, VarKind};
+use numenomics_model::{
+    DistModifier, Factor, FactorKind, FactorRole, Model, Outcome, PotentialRole, VarKind,
+};
 use numenomics_passes::BoundData;
 use numenomics_ref::math::log_sum_exp;
 use numenomics_ref::{DataEnv, RefInterpreter};
@@ -80,7 +82,7 @@ pub struct LooResult {
     pub n_k_good: usize,
     /// Count of observations with `0.5 < k <= 0.7` (moderate / infinite variance).
     pub n_k_ok: usize,
-    /// Count of observations with `k > 0.7` (or non-finite; unreliable IS).
+    /// Count of observations with `0.7 < k <= 1.0` (unreliable IS).
     pub n_k_bad: usize,
     /// Count of observations with `k > 1.0` (or non-finite; severely unreliable IS).
     pub n_k_very_bad: usize,
@@ -110,7 +112,7 @@ impl LooResult {
         let _ = writeln!(out, "  p_waic:    {:>10.3}", self.p_waic);
         let _ = writeln!(
             out,
-            "  Pareto k:  max={:.3} | good(<=0.5)={} ok(<=0.7)={} bad(>0.7)={} very_bad(>1.0)={}",
+            "  Pareto k:  max={:.3} | good(<=0.5)={} ok(<=0.7)={} bad(<=1.0)={} very_bad(>1.0)={}",
             self.max_pareto_k, self.n_k_good, self.n_k_ok, self.n_k_bad, self.n_k_very_bad
         );
         out
@@ -284,14 +286,12 @@ pub fn compute_loo(fit: &NumFit, data: &BoundData) -> Result<LooResult, String> 
                 n_k_good += 1;
             } else if pareto_k <= 0.7 {
                 n_k_ok += 1;
-            } else {
+            } else if pareto_k <= 1.0 {
                 n_k_bad += 1;
-                if pareto_k > 1.0 {
-                    n_k_very_bad += 1;
-                }
+            } else {
+                n_k_very_bad += 1;
             }
         } else {
-            n_k_bad += 1;
             n_k_very_bad += 1;
             max_pareto_k = Some(f64::INFINITY);
         }
@@ -555,6 +555,13 @@ pub fn power_scale_sensitivity(
     }
     let (model, ref_data, ll_matrix) = evaluate_log_lik_matrix(fit, data)?;
     let n_draws = ll_matrix.len();
+    let n_obs = ll_matrix.first().map_or(0, Vec::len);
+    if n_obs == 0 {
+        return Err(format!(
+            "model `{}` has zero observed likelihood terms for power-scale sensitivity",
+            model.name
+        ));
+    }
     let log_lik: Vec<f64> = ll_matrix.iter().map(|row| row.iter().sum()).collect();
 
     let mut prior_model = model.clone();
@@ -693,11 +700,23 @@ fn evaluate_log_lik_matrix(
     let columns = DrawColumns::new(&model, &fit.param_names);
     let mut ll_matrix = Vec::with_capacity(fit.draws.len());
 
+    let mut expected_obs: Option<usize> = None;
     for (draw_idx, row) in fit.draws.iter().enumerate() {
         let params = columns.unpack(row);
         let res = PointwiseLogLik
             .eval(&model, &ref_data, &params)
             .map_err(|err| format!("PointwiseLogLik failed on draw {draw_idx}: {err}"))?;
+        match expected_obs {
+            Some(n) if res.log_lik.len() != n => {
+                return Err(format!(
+                    "PointwiseLogLik returned {} observations on draw {draw_idx}, expected {n} \
+                     (draw-dependent missingness is unsupported)",
+                    res.log_lik.len()
+                ));
+            }
+            None => expected_obs = Some(res.log_lik.len()),
+            _ => {}
+        }
         ll_matrix.push(res.log_lik);
     }
 
@@ -725,8 +744,9 @@ fn exp_normalized_weights(log_weights: &[f64]) -> Vec<f64> {
     weights
 }
 
-/// Whether `factor` belongs to the top level of the prior: a latent density whose
-/// arguments involve no other parameter, or a potential that touches no data.
+/// Whether `factor` belongs to the top level of the prior: a latent density (built-in or
+/// custom `dist`) whose hyperparameters involve no other parameter, a `flat()` prior, or a
+/// raw `potential` that touches no data.
 fn is_top_level_prior(model: &Model, factor: &Factor) -> bool {
     let depends_on = |roots: &[_], kind: VarKind| {
         any_reachable(model, roots, |k| {
@@ -743,8 +763,31 @@ fn is_top_level_prior(model: &Model, factor: &Factor) -> bool {
             roots.extend(factor.modifier.iter().flat_map(DistModifier::exprs));
             !depends_on(&roots, VarKind::Param)
         }
-        FactorKind::Potential { expr, .. } => !depends_on(&[*expr], VarKind::Data),
-        FactorKind::Dist { .. } | FactorKind::LogQuad { .. } | FactorKind::Table { .. } => false,
+        FactorKind::Potential {
+            role: PotentialRole::FlatPrior { .. },
+            ..
+        } => true,
+        FactorKind::Potential {
+            expr,
+            role: PotentialRole::Prior { target },
+            ..
+        } => !any_reachable(model, &[*expr], |k| {
+            is_ref_to(k, |vid| {
+                vid != *target && model.var(vid).is_some_and(|v| v.kind == VarKind::Param)
+            })
+        }),
+        FactorKind::Potential {
+            expr,
+            role: PotentialRole::Raw,
+            ..
+        } => !depends_on(&[*expr], VarKind::Data),
+        FactorKind::Potential {
+            role: PotentialRole::Observed { .. },
+            ..
+        }
+        | FactorKind::Dist { .. }
+        | FactorKind::LogQuad { .. }
+        | FactorKind::Table { .. } => false,
     }
 }
 

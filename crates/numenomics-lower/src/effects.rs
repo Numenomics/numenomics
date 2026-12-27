@@ -14,18 +14,11 @@ use crate::target::{
 use numenomics_core::rng::{PhaseDomain, Substream};
 use numenomics_model::{
     Atom, DimId, DistFamily, DistModifier, Draw, Dtype, ExprId, ExprKind, Factor, FactorId,
-    FactorKind, FactorRole, FaultKind, LinOp, Literal, MapOp, Model, Outcome, Size, SourceSpan,
-    Support, VarDecl, VarId, VarKind, is_ode_kernel,
+    FactorKind, FactorRole, FaultKind, Model, Outcome, PotentialRole, Size, SourceSpan, Support,
+    VarDecl, VarId, VarKind,
 };
-use numenomics_ref::math::{
-    cauchit_inv, cloglog_inv, dirichlet_logp, erfcx_fn, lgamma, log_bessel_i0, log_diff_exp,
-    log_mix, log_sum_exp, mv_normal_chol_logp, mv_normal_logp, mv_normal_prec_logp, phi_approx,
-    scalar_dist_cens_logp, scalar_dist_logp, scalar_dist_trunc_logp, sigmoid, softplus,
-    std_normal_lcdf, tan_half_inv,
-};
-use numenomics_ref::ode::eval_ode_kernel;
-use numenomics_ref::tensor::{Scalar, Tensor, compute_strides, eval_contract, unflatten};
-use numenomics_ref::{DataEnv, ParamEnv, RefInterpreter};
+use numenomics_ref::tensor::{Scalar, Tensor, compute_strides, unflatten};
+use numenomics_ref::{DataEnv, EvalContext, ParamEnv, RefInterpreter};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Result of running the [`PriorPredictive`] effect handler.
@@ -72,6 +65,32 @@ impl PriorPredictive {
         data: &DataEnv,
         seed: u64,
     ) -> Result<(PriorPredictiveSample, usize), String> {
+        for factor in &model.factors {
+            match &factor.kind {
+                FactorKind::Dist { .. } => {}
+                FactorKind::Potential {
+                    role: PotentialRole::FlatPrior { target },
+                    ..
+                } => {
+                    let name = model.var(*target).map_or("?", |v| v.name.as_str());
+                    return Err(format!(
+                        "parameter `{name}` has an improper `flat()` prior and cannot be simulated"
+                    ));
+                }
+                FactorKind::Potential { .. } => {
+                    return Err(
+                        "PriorPredictive cannot forward-simulate a `potential` or custom `dist` factor without a generative sampler"
+                            .to_owned(),
+                    );
+                }
+                FactorKind::LogQuad { .. } | FactorKind::Table { .. } => {
+                    return Err(
+                        "PriorPredictive requires an unlowered Level-1 model without LogQuad/Table factors"
+                            .to_owned(),
+                    );
+                }
+            }
+        }
         for attempt in 0..MAX_PRIOR_ATTEMPTS {
             let mut rng = Substream::new(seed, PhaseDomain::Production, 0, attempt as u64);
             if let Some(draw) = Self::attempt(model, data, &mut rng)? {
@@ -139,10 +158,14 @@ impl PriorPredictive {
                 role,
             } = &factor.kind
             else {
-                continue;
+                return Err(
+                    "PriorPredictive cannot forward-simulate a `potential` or custom `dist` factor without a generative sampler"
+                        .to_owned(),
+                );
             };
 
-            let plate_shape: Vec<usize> = factor.plates.iter().map(|d| env.dim_sizes[d]).collect();
+            let plate_shape: Vec<usize> =
+                factor.plates.iter().map(|d| env.dim_sizes()[d]).collect();
             let total = shape_len(&plate_shape);
             let strides = compute_strides(&plate_shape);
 
@@ -167,9 +190,9 @@ impl PriorPredictive {
 
             for flat in 0..total {
                 let coords = unflatten(flat, &strides, &plate_shape);
-                env.plate_indices.clear();
+                env.plate_indices_mut().clear();
                 for (&dim, &coord) in factor.plates.iter().zip(&coords) {
-                    env.plate_indices.insert(dim, coord);
+                    env.plate_indices_mut().insert(dim, coord);
                 }
 
                 // Refresh deterministics that may depend on previously sampled latents.
@@ -225,7 +248,7 @@ impl PriorPredictive {
                     env.bind(var, buf, &dependents);
                 }
             }
-            env.plate_indices.clear();
+            env.plate_indices_mut().clear();
 
             if !latent {
                 continue;
@@ -236,7 +259,7 @@ impl PriorPredictive {
                     && complete
                     && is_exchangeable(model, factor, dim)
                 {
-                    for event in buf.chunks_mut(env.dim_sizes[&dim].max(1)) {
+                    for event in buf.chunks_mut(env.dim_sizes()[&dim].max(1)) {
                         event.sort_by(f64::total_cmp);
                     }
                 }
@@ -341,100 +364,51 @@ pub struct PointwiseLogLikResult {
     pub by_factor: Vec<(FactorId, Vec<f64>)>,
 }
 
-/// Effect handler evaluating per-observation `log_lik[i]` across all [`FactorRole::Observed`]
-/// factors using the exact same `numenomics_ref::math` kernels as [`RefInterpreter`].
+/// Effect handler evaluating per-observation `log_lik[i]` across all observed likelihood
+/// factors (including modified `| cens`, `| weight`, `| trunc`, `| mi`, and custom `dist`
+/// observations) via [`EvalContext`], guaranteeing bit-for-bit parity with [`RefInterpreter`].
+///
+/// Missing entries skipped by `| mi(is_missing)` (or synthesized `real?` missingness) are
+/// excluded from `log_lik` and `by_factor` so `n_obs`, SE, Pareto-k, and stacking reflect
+/// only observed data points.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PointwiseLogLik;
 
 impl PointwiseLogLik {
-    /// Evaluates pointwise log-likelihoods for all [`FactorRole::Observed`] factors of `model`
+    /// Evaluates pointwise log-likelihoods for all observed likelihood factors of `model`
     /// at `(data, params)`.
     ///
     /// # Errors
     /// Returns an error string if data/parameter bindings are missing, support checks fail,
-    /// or any factor evaluates to `OutsideSupport` or a fault.
+    /// the model contains an ambiguous data-dependent raw `potential` or lowered
+    /// `LogQuad`/`Table` factor, or any observed factor evaluates to `OutsideSupport` or a fault.
     pub fn eval(
         &self,
         model: &Model,
         data: &DataEnv,
         params: &ParamEnv,
     ) -> Result<PointwiseLogLikResult, String> {
-        let dim_sizes = resolve_dim_sizes(model, data).map_err(outcome_to_string)?;
-        let mut env =
-            EffectEnv::build(model, data, params, dim_sizes).map_err(outcome_to_string)?;
-        env.eval_deterministics().map_err(outcome_to_string)?;
+        let mut ctx = EvalContext::build(model, data, params).map_err(outcome_to_string)?;
+        ctx.check_supports().map_err(outcome_to_string)?;
+        ctx.eval_deterministics().map_err(outcome_to_string)?;
 
         let mut all_log_lik = Vec::new();
         let mut by_factor = Vec::new();
         let mut total = 0.0_f64;
 
         for factor in &model.factors {
-            let FactorKind::Dist {
-                family,
-                value,
-                args,
-                role: FactorRole::Observed,
-            } = &factor.kind
-            else {
+            if !classify_observed_factor(model, factor)? {
                 continue;
-            };
-
-            let plate_shape: Vec<usize> = factor.plates.iter().map(|d| env.dim_sizes[d]).collect();
-            let count = shape_len(&plate_shape);
-            let strides = compute_strides(&plate_shape);
-            let mut factor_ll = Vec::with_capacity(count);
-
-            for flat in 0..count {
-                let coords = unflatten(flat, &strides, &plate_shape);
-                env.plate_indices.clear();
-                for (&dim, &coord) in factor.plates.iter().zip(&coords) {
-                    env.plate_indices.insert(dim, coord);
-                }
-
-                if let Some(is_missing) = factor
-                    .modifier
-                    .as_ref()
-                    .and_then(DistModifier::missing_indicator)
-                {
-                    let miss = env
-                        .eval_expr(is_missing)
-                        .and_then(|t| t.to_scalar(factor.span))
-                        .and_then(|s| s.as_bool(factor.span))
-                        .map_err(|o| {
-                            format!(
-                                "PointwiseLogLik failed on factor {:?} obs {flat}: {}",
-                                factor.id,
-                                outcome_to_string(o)
-                            )
-                        })?;
-                    if miss {
-                        continue;
-                    }
-                }
-
-                let outcome = env.eval_dist_instance(
-                    *family,
-                    *value,
-                    args,
-                    factor.modifier.as_ref(),
-                    factor.span,
-                );
-                match outcome {
-                    Outcome::Finite(v) => {
-                        total += v;
-                        factor_ll.push(v);
-                    }
-                    other => {
-                        return Err(format!(
-                            "PointwiseLogLik failed on factor {:?} obs {flat}: {}",
-                            factor.id,
-                            outcome_to_string(other)
-                        ));
-                    }
-                }
             }
-            env.plate_indices.clear();
-
+            let raw_ll = ctx.eval_factor_pointwise(factor).map_err(|other| {
+                format!(
+                    "PointwiseLogLik failed on factor {:?}: {}",
+                    factor.id,
+                    outcome_to_string(other)
+                )
+            })?;
+            let factor_ll: Vec<f64> = raw_ll.into_iter().flatten().collect();
+            total += factor_ll.iter().sum::<f64>();
             all_log_lik.extend_from_slice(&factor_ll);
             by_factor.push((factor.id, factor_ll));
         }
@@ -448,6 +422,54 @@ impl PointwiseLogLik {
             total,
             by_factor,
         })
+    }
+}
+
+/// Classifies `factor` as an observed likelihood (`Ok(true)`), a prior (`Ok(false)`),
+/// or an ambiguous/unsupported factor (`Err`).
+///
+/// Uses explicit IR roles (`FactorRole` on `Dist` and `PotentialRole` on `Potential`)
+/// so custom `dist` priors with data hyperparameters (`theta ~ my_dist(m0, s0)`) are never
+/// misclassified as observations, while raw data-dependent `potential(...)` statements and
+/// lowered `LogQuad`/`Table` factors fail closed instead of being silently misclassified.
+fn classify_observed_factor(model: &Model, factor: &Factor) -> Result<bool, String> {
+    let depends_on_data = |roots: &[ExprId]| {
+        any_reachable(model, roots, |k| {
+            is_ref_to(k, |vid| {
+                model.var(vid).is_some_and(|v| v.kind == VarKind::Data)
+            })
+        })
+    };
+    match &factor.kind {
+        FactorKind::Dist { role, .. } => Ok(*role == FactorRole::Observed),
+        FactorKind::Potential {
+            role: PotentialRole::Observed { .. },
+            ..
+        } => Ok(true),
+        FactorKind::Potential {
+            role: PotentialRole::Prior { .. } | PotentialRole::FlatPrior { .. },
+            ..
+        } => Ok(false),
+        FactorKind::Potential {
+            expr,
+            role: PotentialRole::Raw,
+            ..
+        } => {
+            if depends_on_data(&[*expr]) {
+                Err(format!(
+                    "PointwiseLogLik cannot classify raw `potential` factor {:?} that depends on data \
+                     (ambiguous prior penalty vs. observed likelihood); use `observe y ~ custom_dist(...)` \
+                     or `param ~ custom_dist(...)` instead",
+                    factor.id
+                ))
+            } else {
+                Ok(false)
+            }
+        }
+        FactorKind::LogQuad { .. } | FactorKind::Table { .. } => Err(format!(
+            "PointwiseLogLik does not support lowered factor {:?} (LogQuad/Table); evaluate on the unlowered Level-1 Model",
+            factor.id
+        )),
     }
 }
 
@@ -517,6 +539,10 @@ impl Condition {
                 role: FactorRole::Latent,
                 ..
             } => root_var_id(model, *value).is_none_or(|vid| !intervened_ids.contains(&vid)),
+            FactorKind::Potential {
+                role: PotentialRole::Prior { target } | PotentialRole::FlatPrior { target },
+                ..
+            } => !intervened_ids.contains(target),
             _ => true,
         });
         Ok(cond)
@@ -669,36 +695,64 @@ pub(crate) fn is_ref_to(kind: &ExprKind, pred: impl Fn(VarId) -> bool) -> bool {
 pub(crate) fn try_eval_deterministics(model: &Model, env: &mut EffectEnv<'_>) {
     for var in &model.vars {
         if var.kind == VarKind::Deterministic
-            && !env.vars.contains_key(&var.id)
+            && !env.vars().contains_key(&var.id)
             && let Some(init) = var.init
             && let Ok(t) = env.eval_expr(init)
         {
-            env.vars.insert(var.id, t);
+            env.vars_mut().insert(var.id, t);
         }
     }
 }
 
 pub(crate) struct EffectEnv<'a> {
-    pub(crate) model: &'a Model,
-    pub(crate) dim_sizes: BTreeMap<DimId, usize>,
-    pub(crate) vars: BTreeMap<VarId, Tensor>,
-    pub(crate) plate_indices: BTreeMap<DimId, usize>,
+    ctx: EvalContext<'a>,
     /// Seed for `*_rng` generated-quantity calls; `None` where a model must stay
     /// deterministic (densities, predictions).
     pub(crate) rng_seed: Option<u64>,
 }
 
 impl<'a> EffectEnv<'a> {
+    pub(crate) const fn new(
+        model: &'a Model,
+        dim_sizes: BTreeMap<DimId, usize>,
+        vars: BTreeMap<VarId, Tensor>,
+    ) -> Self {
+        Self {
+            ctx: EvalContext::new(model, dim_sizes, vars),
+            rng_seed: None,
+        }
+    }
+
+    pub(crate) const fn model(&self) -> &'a Model {
+        self.ctx.model()
+    }
+
+    pub(crate) const fn dim_sizes(&self) -> &BTreeMap<DimId, usize> {
+        self.ctx.dim_sizes()
+    }
+
+    pub(crate) const fn vars(&self) -> &BTreeMap<VarId, Tensor> {
+        self.ctx.vars()
+    }
+
+    pub(crate) const fn vars_mut(&mut self) -> &mut BTreeMap<VarId, Tensor> {
+        self.ctx.vars_mut()
+    }
+
+    pub(crate) const fn plate_indices_mut(&mut self) -> &mut BTreeMap<DimId, usize> {
+        self.ctx.plate_indices_mut()
+    }
+
     /// Binds simulated values of `var`; an undrawn state becomes the invalid index -1.
     ///
     /// `dependents` are the definitions that read `var`. Their cached values came from its old
     /// value, so they are dropped and evaluated again.
     fn bind(&mut self, var: &VarDecl, values: &[f64], dependents: &[VarId]) {
         for dependent in dependents {
-            self.vars.remove(dependent);
+            self.ctx.vars_mut().remove(dependent);
         }
         let dims = var.ty.dims.clone();
-        let shape = var_shape(&dims, &self.dim_sizes);
+        let shape = var_shape(&dims, self.ctx.dim_sizes());
         let tensor = if matches!(var.ty.support, Support::Finite(_)) {
             #[allow(clippy::cast_possible_truncation)]
             let states: Vec<i64> = (values.iter())
@@ -708,7 +762,7 @@ impl<'a> EffectEnv<'a> {
         } else {
             Tensor::from_f64(dims, shape, values)
         };
-        self.vars.insert(var.id, tensor);
+        self.ctx.vars_mut().insert(var.id, tensor);
     }
 
     fn from_data_only(
@@ -727,702 +781,136 @@ impl<'a> EffectEnv<'a> {
             let tensor = bind_data_var(var, data, shape, expected)?;
             vars.insert(var.id, tensor);
         }
-        Ok(Self {
-            model,
-            dim_sizes,
-            vars,
-            plate_indices: BTreeMap::new(),
-            rng_seed: None,
-        })
+        Ok(Self::new(model, dim_sizes, vars))
     }
 
     pub(crate) fn build(
         model: &'a Model,
         data: &DataEnv,
         params: &ParamEnv,
-        dim_sizes: BTreeMap<DimId, usize>,
     ) -> Result<Self, Outcome> {
-        let mut vars = BTreeMap::new();
-        for var in &model.vars {
-            let shape = var_shape(&var.ty.dims, &dim_sizes);
-            let expected = shape_len(&shape);
-            match var.kind {
-                VarKind::Data => {
-                    let t = bind_data_var(var, data, shape, expected).map_err(|msg| {
-                        Outcome::Fault {
-                            site: var.span,
-                            kind: FaultKind::MissingBinding,
-                            message: msg,
-                        }
-                    })?;
-                    vars.insert(var.id, t);
-                }
-                VarKind::Param => {
-                    if matches!(var.ty.support, Support::Finite(_)) {
-                        let raw = params
-                            .discrete
-                            .get(&var.name)
-                            .ok_or_else(|| Outcome::Fault {
-                                site: var.span,
-                                kind: FaultKind::MissingBinding,
-                                message: format!("missing discrete parameter `{}`", var.name),
-                            })?;
-                        if raw.len() != expected {
-                            return Err(Outcome::Fault {
-                                site: var.span,
-                                kind: FaultKind::DimensionMismatch,
-                                message: format!(
-                                    "param `{}` expected {expected} elements, got {}",
-                                    var.name,
-                                    raw.len()
-                                ),
-                            });
-                        }
-                        let i64_vals: Vec<i64> =
-                            raw.iter().map(|&u| i64::try_from(u).unwrap_or(0)).collect();
-                        vars.insert(
-                            var.id,
-                            Tensor::from_i64(var.ty.dims.clone(), shape, &i64_vals),
-                        );
-                    } else {
-                        let raw = params.reals.get(&var.name).ok_or_else(|| Outcome::Fault {
-                            site: var.span,
-                            kind: FaultKind::MissingBinding,
-                            message: format!("missing parameter `{}`", var.name),
-                        })?;
-                        if raw.len() != expected {
-                            return Err(Outcome::Fault {
-                                site: var.span,
-                                kind: FaultKind::DimensionMismatch,
-                                message: format!(
-                                    "param `{}` expected {expected} elements, got {}",
-                                    var.name,
-                                    raw.len()
-                                ),
-                            });
-                        }
-                        vars.insert(var.id, Tensor::from_f64(var.ty.dims.clone(), shape, raw));
-                    }
-                }
-                VarKind::Deterministic | VarKind::Local => {}
-            }
-        }
         Ok(Self {
-            model,
-            dim_sizes,
-            vars,
-            plate_indices: BTreeMap::new(),
+            ctx: EvalContext::build(model, data, params)?,
             rng_seed: None,
         })
     }
 
-    fn eval_deterministics(&mut self) -> Result<(), Outcome> {
-        for var in &self.model.vars {
-            if var.kind == VarKind::Deterministic {
-                let init = var.init.ok_or_else(|| Outcome::Fault {
-                    site: var.span,
-                    kind: FaultKind::MissingBinding,
-                    message: format!("deterministic var `{}` missing init expression", var.name),
-                })?;
-                let val = self.eval_expr(init)?;
-                self.vars.insert(var.id, val);
-            }
-        }
-        Ok(())
-    }
-
-    #[allow(clippy::too_many_lines)]
-    fn eval_dist_instance(
-        &mut self,
-        family: DistFamily,
-        value_id: ExprId,
-        arg_ids: &[ExprId],
-        modifier: Option<&DistModifier>,
-        site: SourceSpan,
-    ) -> Outcome {
-        if let Some(is_missing) = modifier.and_then(DistModifier::missing_indicator) {
-            let miss = match self
-                .eval_expr(is_missing)
-                .and_then(|t| t.to_scalar(site))
-                .and_then(|s| s.as_bool(site))
-            {
-                Ok(b) => b,
-                Err(o) => return o,
-            };
-            if miss {
-                return Outcome::Finite(0.0);
-            }
-        }
-
-        let weight = if let Some(w_id) = modifier.and_then(DistModifier::weight_expr) {
-            let w = match self
-                .eval_expr(w_id)
-                .and_then(|t| t.to_scalar(site))
-                .and_then(|s| s.as_f64(site))
-            {
-                Ok(v) => v,
-                Err(o) => return o,
-            };
-            if !w.is_finite() {
-                return Outcome::Fault {
-                    site,
-                    kind: FaultKind::NaN,
-                    message: "non-finite weight in distribution modifier".into(),
-                };
-            }
-            if w < 0.0 {
-                return Outcome::OutsideSupport;
-            }
-            Some(w)
-        } else {
-            None
-        };
-
-        let base = self.eval_dist_core(
-            family,
-            value_id,
-            arg_ids,
-            modifier.and_then(DistModifier::cens_bounds),
-            modifier.and_then(DistModifier::trunc_bounds),
-            site,
-        );
-
-        let Some(w) = weight else {
-            return base;
-        };
-        let w_is_zero = w.to_bits() == 0.0_f64.to_bits() || w.to_bits() == (-0.0_f64).to_bits();
-        match base {
-            Outcome::Finite(_)
-            | Outcome::Fault {
-                kind: FaultKind::Infinity,
-                ..
-            } if w_is_zero => Outcome::Finite(0.0),
-            Outcome::Finite(lp) => {
-                let weighted = w * lp;
-                if weighted.is_finite() {
-                    Outcome::Finite(weighted)
-                } else {
-                    Outcome::Fault {
-                        site,
-                        kind: if weighted.is_nan() {
-                            FaultKind::NaN
-                        } else {
-                            FaultKind::Infinity
-                        },
-                        message: "non-finite weighted log-density".into(),
-                    }
-                }
-            }
-            other => other,
-        }
-    }
-
-    #[allow(clippy::too_many_lines)]
-    fn eval_dist_core(
-        &mut self,
-        family: DistFamily,
-        value_id: ExprId,
-        arg_ids: &[ExprId],
-        cens: Option<&numenomics_model::Bounds>,
-        trunc: Option<&numenomics_model::Bounds>,
-        site: SourceSpan,
-    ) -> Outcome {
-        if let Some(bounds) = cens {
-            let mut f_args = Vec::with_capacity(arg_ids.len());
-            for &aid in arg_ids {
-                match self
-                    .eval_expr(aid)
-                    .and_then(|t| t.to_scalar(site))
-                    .and_then(|s| s.as_f64(site))
-                {
-                    Ok(v) => f_args.push(v),
-                    Err(o) => return o,
-                }
-            }
-            let lo = match bounds.lo {
-                Some(eid) => match self
-                    .eval_expr(eid)
-                    .and_then(|t| t.to_scalar(site))
-                    .and_then(|s| s.as_f64(site))
-                {
-                    Ok(v) => Some(v),
-                    Err(o) => return o,
-                },
-                None => None,
-            };
-            let hi = match bounds.hi {
-                Some(eid) => match self
-                    .eval_expr(eid)
-                    .and_then(|t| t.to_scalar(site))
-                    .and_then(|s| s.as_f64(site))
-                {
-                    Ok(v) => Some(v),
-                    Err(o) => return o,
-                },
-                None => None,
-            };
-            return scalar_dist_cens_logp(family, &f_args, lo, hi, site);
-        }
-
-        let val_t = match self.eval_expr(value_id) {
-            Ok(t) => t,
-            Err(o) => return o,
-        };
-        let mut arg_ts = Vec::with_capacity(arg_ids.len());
-        for &aid in arg_ids {
-            match self.eval_expr(aid) {
-                Ok(t) => arg_ts.push(t),
-                Err(o) => return o,
-            }
-        }
-
-        match family {
-            DistFamily::Categorical => {
-                let k = match val_t.to_scalar(site).and_then(|s| s.as_i64(site)) {
-                    Ok(v) => v,
-                    Err(o) => return o,
-                };
-                let probs = match arg_ts[0].to_f64_vec(site) {
-                    Ok(v) => v,
-                    Err(o) => return o,
-                };
-                let sum: f64 = probs.iter().sum();
-                if probs.iter().any(|&p| p <= 0.0 || !p.is_finite()) || (sum - 1.0).abs() > 1e-6 {
-                    return Outcome::OutsideSupport;
-                }
-                #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
-                if k < 0 || (k as usize) >= probs.len() {
-                    return Outcome::OutsideSupport;
-                }
-                #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
-                Outcome::Finite(probs[k as usize].ln())
-            }
-            DistFamily::CategoricalLogit => {
-                let k = match val_t.to_scalar(site).and_then(|s| s.as_i64(site)) {
-                    Ok(v) => v,
-                    Err(o) => return o,
-                };
-                let logits = match arg_ts[0].to_f64_vec(site) {
-                    Ok(v) => v,
-                    Err(o) => return o,
-                };
-                #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
-                if k < 0 || (k as usize) >= logits.len() {
-                    return Outcome::OutsideSupport;
-                }
-                let lse = log_sum_exp(&logits);
-                #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
-                let logp = logits[k as usize] - lse;
-                if logp.is_finite() {
-                    Outcome::Finite(logp)
-                } else {
-                    Outcome::Fault {
-                        site,
-                        kind: FaultKind::NaN,
-                        message: "non-finite categorical_logit logp".into(),
-                    }
-                }
-            }
-            DistFamily::Dirichlet => {
-                let (Ok(x), Ok(a)) = (val_t.to_f64_vec(site), arg_ts[0].to_f64_vec(site)) else {
-                    return Outcome::Fault {
-                        site,
-                        kind: FaultKind::DomainError,
-                        message: "non-real dirichlet arguments".into(),
-                    };
-                };
-                dirichlet_logp(&x, &a, site)
-            }
-            DistFamily::MvNormal | DistFamily::MvNormalChol | DistFamily::MvNormalPrec => {
-                let x = match val_t.to_f64_vec(site) {
-                    Ok(v) => v,
-                    Err(o) => return o,
-                };
-                let mu = if arg_ts[0].is_scalar() {
-                    let m0 = match arg_ts[0].to_scalar(site).and_then(|s| s.as_f64(site)) {
-                        Ok(v) => v,
-                        Err(o) => return o,
-                    };
-                    vec![m0; x.len()]
-                } else {
-                    match arg_ts[0].to_f64_vec(site) {
-                        Ok(v) => v,
-                        Err(o) => return o,
-                    }
-                };
-                let mat = match arg_ts[1].to_f64_vec(site) {
-                    Ok(v) => v,
-                    Err(o) => return o,
-                };
-                match family {
-                    DistFamily::MvNormal => mv_normal_logp(&x, &mu, &mat, site),
-                    DistFamily::MvNormalChol => mv_normal_chol_logp(&x, &mu, &mat, site),
-                    DistFamily::MvNormalPrec => mv_normal_prec_logp(&x, &mu, &mat, site),
-                    _ => unreachable!(),
-                }
-            }
-            _ => {
-                let x = match val_t.to_scalar(site).and_then(|s| s.as_f64(site)) {
-                    Ok(v) => v,
-                    Err(o) => return o,
-                };
-                let mut f_args = Vec::with_capacity(arg_ts.len());
-                for at in &arg_ts {
-                    match at.to_scalar(site).and_then(|s| s.as_f64(site)) {
-                        Ok(v) => f_args.push(v),
-                        Err(o) => return o,
-                    }
-                }
-                if let Some(bounds) = trunc {
-                    let lo = match bounds.lo {
-                        Some(eid) => match self
-                            .eval_expr(eid)
-                            .and_then(|t| t.to_scalar(site))
-                            .and_then(|s| s.as_f64(site))
-                        {
-                            Ok(v) => Some(v),
-                            Err(o) => return o,
-                        },
-                        None => None,
-                    };
-                    let hi = match bounds.hi {
-                        Some(eid) => match self
-                            .eval_expr(eid)
-                            .and_then(|t| t.to_scalar(site))
-                            .and_then(|s| s.as_f64(site))
-                        {
-                            Ok(v) => Some(v),
-                            Err(o) => return o,
-                        },
-                        None => None,
-                    };
-                    scalar_dist_trunc_logp(family, x, &f_args, lo, hi, site)
-                } else {
-                    scalar_dist_logp(family, x, &f_args, site)
-                }
-            }
-        }
-    }
-
-    #[allow(clippy::too_many_lines)]
     pub(crate) fn eval_expr(&mut self, expr_id: ExprId) -> Result<Tensor, Outcome> {
-        let node = self
-            .model
-            .exprs
-            .get(expr_id)
-            .ok_or_else(|| Outcome::Fault {
-                site: self.model.span,
-                kind: FaultKind::IndexOutOfBounds,
-                message: format!("invalid ExprId {expr_id:?}"),
-            })?;
-        let site = node.span;
-
-        match &node.kind {
-            ExprKind::Atom { atom, dims } => match *atom {
-                Atom::Const(Literal::Real(v)) => Ok(Tensor::scalar(Scalar::Real(v))),
-                Atom::Const(Literal::Int(v)) => Ok(Tensor::scalar(Scalar::Int(v))),
-                Atom::Const(Literal::Bool(v)) => Ok(Tensor::scalar(Scalar::Bool(v))),
-                Atom::Ref(vid) => self.vars.get(&vid).cloned().ok_or_else(|| Outcome::Fault {
+        let seed = self.rng_seed;
+        self.ctx
+            .eval_expr_with_kernel(expr_id, |call_id, kernel, args, plate_indices, site| {
+                rng_family(kernel)?;
+                Some(eval_rng_call(
+                    call_id,
+                    kernel,
+                    args,
+                    plate_indices,
+                    seed,
                     site,
-                    kind: FaultKind::MissingBinding,
-                    message: format!("unbound variable {vid:?}"),
-                }),
-                Atom::PlateIndex(dim) => {
-                    let idx = self.plate_indices.get(&dim).ok_or_else(|| Outcome::Fault {
-                        site,
-                        kind: FaultKind::MissingBinding,
-                        message: format!("unbound plate index {dim:?}"),
-                    })?;
-                    Ok(Tensor::scalar(Scalar::Int(
-                        i64::try_from(*idx).unwrap_or(0),
-                    )))
-                }
-                Atom::Fill { value } => {
-                    let shape = var_shape(dims, &self.dim_sizes);
-                    let len = shape_len(&shape);
-                    let s = match value {
-                        Literal::Real(v) => Scalar::Real(v),
-                        Literal::Int(v) => Scalar::Int(v),
-                        Literal::Bool(v) => Scalar::Bool(v),
-                    };
-                    Ok(Tensor {
-                        dims: dims.clone(),
-                        shape,
-                        data: vec![s; len],
-                    })
-                }
-            },
-            ExprKind::Map { op, args } => self.eval_map(*op, args, site),
-            ExprKind::Reduce { op, arg, dims } => {
-                let t = self.eval_expr(*arg)?;
-                t.reduce(*op, dims, site)
-            }
-            ExprKind::Gather {
-                source,
-                dim,
-                axis,
-                index,
-            } => {
-                let src = self.eval_expr(*source)?;
-                let idx_t = self.eval_expr(*index)?;
-                src.gather(*dim, *axis, &idx_t, site)
-            }
-            ExprKind::Contract { inputs, output } => {
-                let mut resolved = Vec::with_capacity(inputs.len());
-                for (id, labels) in inputs {
-                    resolved.push((self.eval_expr(*id)?, labels.as_slice()));
-                }
-                let refs: Vec<(&Tensor, &[u8])> = resolved.iter().map(|(t, l)| (t, *l)).collect();
-                eval_contract(&refs, output, site)
-            }
-            ExprKind::LinOp(op) => self.materialize_linop(op, site),
-            ExprKind::Call { kernel, args } if is_ode_kernel(&kernel.0) => {
-                let args = args
-                    .iter()
-                    .map(|&a| self.eval_expr(a))
-                    .collect::<Result<Vec<_>, _>>()?;
-                eval_ode_kernel(&kernel.0, &args, site)
-            }
-            ExprKind::Call { kernel, args } if rng_family(&kernel.0).is_some() => {
-                self.eval_rng_call(expr_id, &kernel.0, args, site)
-            }
-            other => Err(Outcome::Fault {
-                site,
-                kind: FaultKind::UnsupportedOperation,
-                message: format!("effect handler does not support expr {other:?}"),
-            }),
-        }
-    }
-
-    /// Draws `family_rng(args...)`, vectorized over the shared dimension of its arguments.
-    ///
-    /// The Philox substream is keyed by the call's [`ExprId`], so a random quantity that
-    /// several emits refer to has one value per posterior draw.
-    fn eval_rng_call(
-        &mut self,
-        expr_id: ExprId,
-        kernel: &str,
-        args: &[ExprId],
-        site: SourceSpan,
-    ) -> Result<Tensor, Outcome> {
-        let fault = |message: String| Outcome::Fault {
-            site,
-            kind: FaultKind::UnsupportedOperation,
-            message,
-        };
-        let family = rng_family(kernel).ok_or_else(|| fault(format!("unknown `{kernel}`")))?;
-        let seed = self.rng_seed.ok_or_else(|| {
-            fault(format!(
-                "`{kernel}` is only available in `emit` generated quantities"
-            ))
-        })?;
-        if args.len() != family.arity() {
-            return Err(fault(format!(
-                "`{kernel}` expects {} argument(s), got {}",
-                family.arity(),
-                args.len()
-            )));
-        }
-        let args = args
-            .iter()
-            .map(|&a| self.eval_expr(a))
-            .collect::<Result<Vec<_>, _>>()?;
-        let mut rng = Substream::new(seed, PhaseDomain::StanGeneratedQuantities, expr_id.0, 0);
-
-        // Families with a vector or matrix argument draw one event from the whole argument.
-        if family.event_rank() > 0
-            || matches!(
-                family,
-                DistFamily::Categorical
-                    | DistFamily::CategoricalLogit
-                    | DistFamily::OrderedLogistic
-            )
-        {
-            let draw = sample_dist(family, &args, None, &mut rng, site).map_err(fault)?;
-            return Ok(if family.event_rank() == 0 {
-                Tensor::from_f64(Vec::new(), Vec::new(), &draw)
-            } else {
-                let dims = args.iter().rev().find_map(|a| a.dims.first().copied());
-                Tensor::from_f64(dims.into_iter().collect(), vec![draw.len()], &draw)
-            });
-        }
-
-        let shape_of = args.iter().find(|a| !a.is_scalar()).cloned();
-        let len = shape_of.as_ref().map_or(1, |t| t.data.len());
-        if let Some(bad) = args
-            .iter()
-            .find(|a| !a.is_scalar() && Some(&a.dims) != shape_of.as_ref().map(|t| &t.dims))
-        {
-            return Err(fault(format!(
-                "`{kernel}` arguments must be scalars or share one shape, got {:?}",
-                bad.shape
-            )));
-        }
-        let mut out = Vec::with_capacity(len);
-        for idx in 0..len {
-            let elem: Vec<Tensor> = args
-                .iter()
-                .map(|a| Tensor::scalar(a.data[if a.is_scalar() { 0 } else { idx }]))
-                .collect();
-            out.extend(sample_dist(family, &elem, None, &mut rng, site).map_err(fault)?);
-        }
-        let (dims, shape) = shape_of.map_or_else(Default::default, |t| (t.dims, t.shape));
-        Ok(Tensor::from_f64(dims, shape, &out))
-    }
-
-    fn materialize_linop(&mut self, op: &LinOp, site: SourceSpan) -> Result<Tensor, Outcome> {
-        match op {
-            LinOp::Diag { dim, diag } => {
-                let dim_len = self.dim_sizes[dim];
-                let diag_t = self.eval_expr(*diag)?;
-                let mut mat = vec![0.0_f64; dim_len * dim_len];
-                if diag_t.is_scalar() {
-                    let val = diag_t.to_scalar(site)?.as_f64(site)?;
-                    for idx in 0..dim_len {
-                        mat[idx * dim_len + idx] = val;
-                    }
-                } else {
-                    let vals = diag_t.to_f64_vec(site)?;
-                    if vals.len() != dim_len {
-                        return Err(Outcome::Fault {
-                            site,
-                            kind: FaultKind::DimensionMismatch,
-                            message: format!("Diag length {} != {dim_len}", vals.len()),
-                        });
-                    }
-                    for (idx, &val) in vals.iter().enumerate() {
-                        mat[idx * dim_len + idx] = val;
-                    }
-                }
-                Ok(Tensor::from_f64(
-                    vec![*dim, *dim],
-                    vec![dim_len, dim_len],
-                    &mat,
                 ))
-            }
-            LinOp::Dense { dim, matrix } => {
-                let dim_len = self.dim_sizes[dim];
-                let mat_t = self.eval_expr(*matrix)?;
-                if mat_t.shape != [dim_len, dim_len] {
-                    return Err(Outcome::Fault {
-                        site,
-                        kind: FaultKind::DimensionMismatch,
-                        message: format!("Dense shape {:?} != [{dim_len}, {dim_len}]", mat_t.shape),
-                    });
-                }
-                Ok(mat_t)
-            }
-            other => Err(Outcome::Fault {
-                site,
-                kind: FaultKind::UnsupportedOperation,
-                message: format!("effect handler does not support LinOp {other:?}"),
-            }),
-        }
+            })
+    }
+}
+
+/// Deterministic 64-bit substream step key from the active plate/scan coordinates.
+///
+/// Returns `0` outside plates/scans (preserving single-stream call-site semantics for
+/// top-level `emit` quantities) and distinct mixed keys for every `(dim, coord)` tuple
+/// inside `scan`/`scan_all` or plates so repeated steps draw independent variates.
+fn plate_step_key(plate_indices: &BTreeMap<DimId, usize>) -> u64 {
+    if plate_indices.is_empty() {
+        return 0;
+    }
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for (&dim, &coord) in plate_indices {
+        h ^= u64::from(dim.0);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+        h ^= coord as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h ^= h >> 27;
+    h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^ (h >> 31)
+}
+
+/// Draws `family_rng(args...)`, vectorized over the shared dimension of its arguments.
+///
+/// The Philox substream is keyed by `(expr_id, plate_indices)`, so a random quantity that
+/// several emits refer to shares one value per posterior draw while each step of a `scan`
+/// or `scan_all` draws an independent variate.
+fn eval_rng_call(
+    expr_id: ExprId,
+    kernel: &str,
+    args: &[Tensor],
+    plate_indices: &BTreeMap<DimId, usize>,
+    rng_seed: Option<u64>,
+    site: SourceSpan,
+) -> Result<Tensor, Outcome> {
+    let fault = |message: String| Outcome::Fault {
+        site,
+        kind: FaultKind::UnsupportedOperation,
+        message,
+    };
+    let family = rng_family(kernel).ok_or_else(|| fault(format!("unknown `{kernel}`")))?;
+    let seed = rng_seed.ok_or_else(|| {
+        fault(format!(
+            "`{kernel}` is only available in `emit` generated quantities"
+        ))
+    })?;
+    if args.len() != family.arity() {
+        return Err(fault(format!(
+            "`{kernel}` expects {} argument(s), got {}",
+            family.arity(),
+            args.len()
+        )));
+    }
+    let step_key = plate_step_key(plate_indices);
+    let mut rng = Substream::new(
+        seed,
+        PhaseDomain::StanGeneratedQuantities,
+        expr_id.0,
+        step_key,
+    );
+
+    // Families with a vector or matrix argument draw one event from the whole argument.
+    if family.event_rank() > 0
+        || matches!(
+            family,
+            DistFamily::Categorical | DistFamily::CategoricalLogit | DistFamily::OrderedLogistic
+        )
+    {
+        let draw = sample_dist(family, args, None, &mut rng, site).map_err(fault)?;
+        return Ok(if family.event_rank() == 0 {
+            Tensor::from_f64(Vec::new(), Vec::new(), &draw)
+        } else {
+            let dims = args.iter().rev().find_map(|a| a.dims.first().copied());
+            Tensor::from_f64(dims.into_iter().collect(), vec![draw.len()], &draw)
+        });
     }
 
-    fn eval_map(
-        &mut self,
-        op: MapOp,
-        args: &[ExprId],
-        site: SourceSpan,
-    ) -> Result<Tensor, Outcome> {
-        match op {
-            MapOp::Select => {
-                let cond = self.eval_expr(args[0])?;
-                if cond.is_scalar() {
-                    return if cond.to_scalar(site)?.as_bool(site)? {
-                        self.eval_expr(args[1])
-                    } else {
-                        self.eval_expr(args[2])
-                    };
-                }
-                let then_t = self.eval_expr(args[1])?;
-                let else_t = self.eval_expr(args[2])?;
-                let mut out = Vec::with_capacity(cond.data.len());
-                for (idx, &cond_val) in cond.data.iter().enumerate() {
-                    if cond_val.as_bool(site)? {
-                        out.push(then_t.data[if then_t.is_scalar() { 0 } else { idx }]);
-                    } else {
-                        out.push(else_t.data[if else_t.is_scalar() { 0 } else { idx }]);
-                    }
-                }
-                Ok(Tensor {
-                    dims: then_t.dims,
-                    shape: then_t.shape,
-                    data: out,
-                })
-            }
-            MapOp::Expand(dim) => {
-                let t = self.eval_expr(args[0])?;
-                let len = self.dim_sizes[&dim];
-                Ok(t.expand(dim, len))
-            }
-            MapOp::LogMix => {
-                let p_t = self.eval_expr(args[0])?;
-                let lp1_t = self.eval_expr(args[1])?;
-                let lp2_t = self.eval_expr(args[2])?;
-                let (out_dims, out_shape) = if !lp1_t.is_scalar() {
-                    (lp1_t.dims.clone(), lp1_t.shape.clone())
-                } else if !lp2_t.is_scalar() {
-                    (lp2_t.dims.clone(), lp2_t.shape.clone())
-                } else {
-                    (p_t.dims.clone(), p_t.shape.clone())
-                };
-                let n = out_shape.iter().product::<usize>().max(1);
-                let mut data = Vec::with_capacity(n);
-                for idx in 0..n {
-                    let p = p_t.data[if p_t.is_scalar() { 0 } else { idx }].as_f64(site)?;
-                    let a = lp1_t.data[if lp1_t.is_scalar() { 0 } else { idx }].as_f64(site)?;
-                    let b = lp2_t.data[if lp2_t.is_scalar() { 0 } else { idx }].as_f64(site)?;
-                    data.push(Scalar::Real(log_mix(p, a, b, site)?));
-                }
-                Ok(Tensor {
-                    dims: out_dims,
-                    shape: out_shape,
-                    data,
-                })
-            }
-            MapOp::Neg
-            | MapOp::Exp
-            | MapOp::Log
-            | MapOp::Log1p
-            | MapOp::Sqrt
-            | MapOp::Abs
-            | MapOp::Tanh
-            | MapOp::Sigmoid
-            | MapOp::Softplus
-            | MapOp::Log1pExp
-            | MapOp::Logit
-            | MapOp::Sin
-            | MapOp::Cos
-            | MapOp::Atan
-            | MapOp::Expm1
-            | MapOp::Lgamma
-            | MapOp::NormalCdf
-            | MapOp::PhiApprox
-            | MapOp::Erfcx
-            | MapOp::LogBesselI0
-            | MapOp::CauchitInv
-            | MapOp::CloglogInv
-            | MapOp::TanHalfInv
-            | MapOp::Square
-            | MapOp::Inv
-            | MapOp::Relu
-            | MapOp::Not => {
-                let a = self.eval_expr(args[0])?;
-                let mut out = a;
-                for s in &mut out.data {
-                    *s = eval_unary(op, *s, site)?;
-                }
-                Ok(out)
-            }
-            _ => {
-                let a = self.eval_expr(args[0])?;
-                let b = self.eval_expr(args[1])?;
-                Tensor::zip_map(&a, &b, site, |x, y| eval_binary(op, x, y, site))
-            }
-        }
+    let shape_of = args.iter().find(|a| !a.is_scalar()).cloned();
+    let len = shape_of.as_ref().map_or(1, |t| t.data.len());
+    if let Some(bad) = args
+        .iter()
+        .find(|a| !a.is_scalar() && Some(&a.dims) != shape_of.as_ref().map(|t| &t.dims))
+    {
+        return Err(fault(format!(
+            "`{kernel}` arguments must be scalars or share one shape, got {:?}",
+            bad.shape
+        )));
     }
+    let mut out = Vec::with_capacity(len);
+    for idx in 0..len {
+        let elem: Vec<Tensor> = args
+            .iter()
+            .map(|a| Tensor::scalar(a.data[if a.is_scalar() { 0 } else { idx }]))
+            .collect();
+        out.extend(sample_dist(family, &elem, None, &mut rng, site).map_err(fault)?);
+    }
+    let (dims, shape) = shape_of.map_or_else(Default::default, |t| (t.dims, t.shape));
+    Ok(Tensor::from_f64(dims, shape, &out))
 }
 
 fn bind_data_var(
@@ -1480,85 +968,6 @@ fn bind_data_var(
                 ));
             }
             Ok(Tensor::from_f64(var.ty.dims.clone(), shape, raw))
-        }
-    }
-}
-
-fn eval_unary(op: MapOp, s: Scalar, site: SourceSpan) -> Result<Scalar, Outcome> {
-    if op == MapOp::Not {
-        return Ok(Scalar::Bool(!s.as_bool(site)?));
-    }
-    let x = s.as_f64(site)?;
-    let y = match op {
-        MapOp::Neg => -x,
-        MapOp::Exp => x.exp(),
-        MapOp::Log => x.ln(),
-        MapOp::Log1p => x.ln_1p(),
-        MapOp::Sqrt => x.sqrt(),
-        MapOp::Abs => x.abs(),
-        MapOp::Tanh => x.tanh(),
-        MapOp::Sigmoid => sigmoid(x),
-        MapOp::Softplus | MapOp::Log1pExp => softplus(x),
-        MapOp::Logit => (x / (1.0 - x)).ln(),
-        MapOp::Sin => x.sin(),
-        MapOp::Cos => x.cos(),
-        MapOp::Atan => x.atan(),
-        MapOp::Expm1 => x.exp_m1(),
-        MapOp::Lgamma => lgamma(x),
-        MapOp::NormalCdf => std_normal_lcdf(x).exp(),
-        MapOp::PhiApprox => phi_approx(x),
-        MapOp::Erfcx => erfcx_fn(x),
-        MapOp::LogBesselI0 => log_bessel_i0(x),
-        MapOp::CauchitInv => cauchit_inv(x),
-        MapOp::CloglogInv => cloglog_inv(x),
-        MapOp::TanHalfInv => tan_half_inv(x),
-        MapOp::Square => x * x,
-        MapOp::Inv => 1.0 / x,
-        MapOp::Relu => x.max(0.0),
-        _ => unreachable!(),
-    };
-    Ok(Scalar::Real(y))
-}
-
-fn eval_binary(op: MapOp, lhs: Scalar, rhs: Scalar, site: SourceSpan) -> Result<Scalar, Outcome> {
-    // Preserve integer arithmetic for Seq index math like `t - 1`, `t == 0`, `t > 0`.
-    if let (Scalar::Int(ia), Scalar::Int(ib)) = (lhs, rhs) {
-        match op {
-            MapOp::Add => return Ok(Scalar::Int(ia + ib)),
-            MapOp::Sub => return Ok(Scalar::Int(ia - ib)),
-            MapOp::Mul => return Ok(Scalar::Int(ia * ib)),
-            MapOp::Eq => return Ok(Scalar::Bool(ia == ib)),
-            MapOp::Ne => return Ok(Scalar::Bool(ia != ib)),
-            MapOp::Lt => return Ok(Scalar::Bool(ia < ib)),
-            MapOp::Le => return Ok(Scalar::Bool(ia <= ib)),
-            MapOp::Gt => return Ok(Scalar::Bool(ia > ib)),
-            MapOp::Ge => return Ok(Scalar::Bool(ia >= ib)),
-            _ => {}
-        }
-    }
-    match op {
-        MapOp::And => Ok(Scalar::Bool(lhs.as_bool(site)? && rhs.as_bool(site)?)),
-        MapOp::Or => Ok(Scalar::Bool(lhs.as_bool(site)? || rhs.as_bool(site)?)),
-        _ => {
-            let a = lhs.as_f64(site)?;
-            let b = rhs.as_f64(site)?;
-            Ok(match op {
-                MapOp::Add => Scalar::Real(a + b),
-                MapOp::Sub => Scalar::Real(a - b),
-                MapOp::Mul => Scalar::Real(a * b),
-                MapOp::Div => Scalar::Real(a / b),
-                MapOp::Pow => Scalar::Real(a.powf(b)),
-                MapOp::LogDiffExp => Scalar::Real(log_diff_exp(a, b)),
-                MapOp::Lt => Scalar::Bool(a < b),
-                MapOp::Le => Scalar::Bool(a <= b),
-                MapOp::Gt => Scalar::Bool(a > b),
-                MapOp::Ge => Scalar::Bool(a >= b),
-                #[allow(clippy::float_cmp)]
-                MapOp::Eq => Scalar::Bool(a == b),
-                #[allow(clippy::float_cmp)]
-                MapOp::Ne => Scalar::Bool(a != b),
-                _ => unreachable!(),
-            })
         }
     }
 }

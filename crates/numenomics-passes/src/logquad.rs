@@ -135,6 +135,7 @@ pub fn eliminate_block_diag_logquad(
             kind: FactorKind::Potential {
                 expr: marg_expr,
                 scope,
+                role: numenomics_model::PotentialRole::Raw,
             },
             modifier: None,
             span,
@@ -618,8 +619,21 @@ fn factor_uses_var(d: &Density<Constrained>, factor: &Factor, target: VarId) -> 
             finite_vars,
             logits,
         } => finite_vars.contains(&target) || expr_uses_var(d, *logits, target),
-        FactorKind::Potential { expr, scope } => {
-            scope.contains(&target) || expr_uses_var(d, *expr, target)
+        FactorKind::Potential { expr, scope, role } => {
+            scope.contains(&target)
+                || expr_uses_var(d, *expr, target)
+                || matches!(
+                    role,
+                    numenomics_model::PotentialRole::FlatPrior { target: v }
+                        | numenomics_model::PotentialRole::Prior { target: v }
+                        if *v == target
+                )
+                || matches!(
+                    role,
+                    numenomics_model::PotentialRole::Observed {
+                        is_missing: Some(miss)
+                    } if expr_uses_var(d, *miss, target)
+                )
         }
     }
 }

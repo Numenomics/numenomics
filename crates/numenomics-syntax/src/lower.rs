@@ -7,8 +7,8 @@ use crate::ast::{
 use numenomics_model::{
     Atom, Bounds, DimId, DimKind, DistFamily, DistModifier, Dtype, ExprId, ExprKind, FactorKind,
     FactorRole, GpKernel, IndexMap, KernelId, LinOp, Literal, MapOp, Model, ODE_BDF_USER_PREFIX,
-    ODE_RK45_USER_PREFIX, ReduceOp, ScanOutput, Size, SourceSpan, Stage, Support, Ty,
-    VEC_LIKE_KERNEL, VarId, VarKind, is_ode_kernel, parse_user_ode_kernel,
+    ODE_RK45_USER_PREFIX, PotentialRole, ReduceOp, ScanOutput, Size, SourceSpan, Stage, Support,
+    Ty, VEC_LIKE_KERNEL, VarId, VarKind, is_ode_kernel, parse_user_ode_kernel,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use thiserror::Error;
@@ -356,6 +356,7 @@ impl<'a> Lowerer<'a> {
                         FactorKind::Potential {
                             expr: lowered.id,
                             scope: scope_ids,
+                            role: PotentialRole::Raw,
                         },
                         *span,
                     );
@@ -599,6 +600,7 @@ impl<'a> Lowerer<'a> {
                 FactorKind::Potential {
                     expr: zero_expr.id,
                     scope: vec![var_id],
+                    role: PotentialRole::FlatPrior { target: var_id },
                 },
                 span,
             );
@@ -694,6 +696,7 @@ impl<'a> Lowerer<'a> {
                 &dist.args,
                 modifiers,
                 plates,
+                PotentialRole::Prior { target: var_id },
                 span,
                 scope,
             )?;
@@ -770,6 +773,7 @@ impl<'a> Lowerer<'a> {
                 &dist.args,
                 modifiers,
                 scope.active_plates.clone(),
+                PotentialRole::Observed { is_missing: None },
                 span,
                 scope,
             )?;
@@ -2209,6 +2213,7 @@ impl<'a> Lowerer<'a> {
         args: &[Expr],
         modifiers: &[DistModifierAst],
         plates: Vec<DimId>,
+        mut role: PotentialRole,
         span: SourceSpan,
         caller_scope: &Scope,
     ) -> Result<(), LowerError> {
@@ -2253,8 +2258,11 @@ impl<'a> Lowerer<'a> {
         let lp_res = self.lower_fn_body(&dist_def.body, &mut dist_scope, span, &dist_def.name);
         self.current_file = prev_file;
         self.active_fns.pop();
-        let lp =
+        let (lp, mi_expr) =
             self.apply_potential_modifiers(lp_res?, value_expr, modifiers, span, caller_scope)?;
+        if let PotentialRole::Observed { is_missing } = &mut role {
+            *is_missing = mi_expr;
+        }
 
         let mut scope_set = BTreeSet::new();
         self.collect_expr_var_ids(lp.id, &mut scope_set);
@@ -2264,6 +2272,7 @@ impl<'a> Lowerer<'a> {
             FactorKind::Potential {
                 expr: lp.id,
                 scope: scope_ids,
+                role,
             },
             span,
         );
@@ -2277,7 +2286,7 @@ impl<'a> Lowerer<'a> {
         modifiers: &[DistModifierAst],
         span: SourceSpan,
         caller_scope: &Scope,
-    ) -> Result<LoweredExpr, LowerError> {
+    ) -> Result<(LoweredExpr, Option<ExprId>), LowerError> {
         let mut weight_mod: Option<&Expr> = None;
         let mut mi_mod: Option<ExprId> = None;
         for m in modifiers {
@@ -2359,7 +2368,7 @@ impl<'a> Lowerer<'a> {
                 span,
             );
         }
-        Ok(lp)
+        Ok((lp, mi_mod))
     }
 
     fn lower_fn_body(

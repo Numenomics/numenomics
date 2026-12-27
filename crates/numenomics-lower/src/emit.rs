@@ -14,7 +14,7 @@
 
 use crate::cascade::{SampleConfig, SampleOutput, summarize_draws};
 use crate::effects::{
-    EffectEnv, any_reachable, draw_to_param_env, outcome_to_string, resolve_dim_sizes, rng_family,
+    EffectEnv, any_reachable, draw_to_param_env, outcome_to_string, rng_family,
     try_eval_deterministics,
 };
 use numenomics_core::rng::{PhaseDomain, Substream};
@@ -163,8 +163,7 @@ fn eval_random_emits(
     params: &ParamEnv,
     seed: u64,
 ) -> Result<BTreeMap<String, Vec<f64>>, String> {
-    let dim_sizes = resolve_dim_sizes(model, data).map_err(outcome_to_string)?;
-    let mut env = EffectEnv::build(model, data, params, dim_sizes).map_err(outcome_to_string)?;
+    let mut env = EffectEnv::build(model, data, params).map_err(outcome_to_string)?;
     env.rng_seed = Some(seed);
     try_eval_deterministics(model, &mut env);
     model

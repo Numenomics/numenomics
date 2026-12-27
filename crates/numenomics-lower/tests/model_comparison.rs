@@ -122,7 +122,7 @@ fn gate7_psis_loo_waic_compare_and_stacking() {
     assert!(loo_schools.p_waic.is_finite());
     assert!(loo_schools.max_pareto_k.is_finite());
     assert_eq!(
-        loo_schools.n_k_good + loo_schools.n_k_ok + loo_schools.n_k_bad,
+        loo_schools.n_k_good + loo_schools.n_k_ok + loo_schools.n_k_bad + loo_schools.n_k_very_bad,
         loo_schools.n_obs
     );
     assert!(

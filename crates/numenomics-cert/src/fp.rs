@@ -914,7 +914,19 @@ pub fn map_factor_exprs(factor: &Factor, f: &mut dyn FnMut(ExprId) -> ExprId) ->
             finite_vars: _,
             logits,
         } => *logits = f(*logits),
-        FactorKind::Potential { expr, scope: _ } => *expr = f(*expr),
+        FactorKind::Potential {
+            expr,
+            scope: _,
+            role,
+        } => {
+            *expr = f(*expr);
+            if let numenomics_model::PotentialRole::Observed {
+                is_missing: Some(miss),
+            } = role
+            {
+                *miss = f(*miss);
+            }
+        }
     }
     if let Some(m) = &mut out.modifier {
         m.map_exprs_mut(f);

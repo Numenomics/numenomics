@@ -11,7 +11,7 @@ use crate::expr::{
     Atom, ExprKind, LinOp, Literal, MapOp, ScanOutput, VEC_LIKE_KERNEL, is_ode_kernel,
     parse_user_ode_kernel,
 };
-use crate::factor::{DistFamily, DistModifier, Factor, FactorKind, FactorRole};
+use crate::factor::{DistFamily, DistModifier, Factor, FactorKind, FactorRole, PotentialRole};
 use crate::model::{Model, VarKind};
 use crate::span::SourceSpan;
 use crate::types::{DimId, DimKind, Dtype, ExprId, Stage, Support, Ty, VarId};
@@ -558,7 +558,7 @@ impl<'a> Checker<'a> {
                 finite_vars,
                 logits,
             } => self.check_table_factor(factor, finite_vars, *logits),
-            FactorKind::Potential { expr, scope } => {
+            FactorKind::Potential { expr, scope, role } => {
                 for &vid in scope {
                     if self.model.var(vid).is_none() {
                         self.err(
@@ -586,6 +586,21 @@ impl<'a> Checker<'a> {
                         ),
                     );
                 }
+                if let PotentialRole::Prior { target } | PotentialRole::FlatPrior { target } = role
+                    && self.model.var(*target).is_none()
+                {
+                    self.err(
+                        CheckErrorKind::UnknownRef,
+                        factor.span,
+                        format!("Potential prior target references unknown variable {target:?}"),
+                    );
+                }
+                if let PotentialRole::Observed {
+                    is_missing: Some(miss),
+                } = role
+                {
+                    self.check_mi_indicator(factor, *miss);
+                }
             }
         }
         if !matches!(factor.kind, FactorKind::Dist { .. })
@@ -595,6 +610,37 @@ impl<'a> Checker<'a> {
                 CheckErrorKind::InvalidDist,
                 factor.span,
                 format!("distribution modifier {modifier:?} is only valid on Dist factors"),
+            );
+        }
+    }
+
+    fn check_mi_indicator(&mut self, factor: &Factor, is_missing: ExprId) {
+        let m_ty = self.infer_expr(is_missing, &factor.plates, false);
+        if m_ty.dtype != Dtype::Bool {
+            self.err(
+                CheckErrorKind::TypeMismatch,
+                factor.span,
+                format!("`mi` indicator must have dtype Bool, got {:?}", m_ty.dtype),
+            );
+        }
+        if m_ty.stage > Stage::Data {
+            self.err(
+                CheckErrorKind::StageViolation,
+                factor.span,
+                format!(
+                    "`mi` indicator must be Static or Data stage, got {:?}",
+                    m_ty.stage
+                ),
+            );
+        }
+        if !m_ty.dims.is_empty() {
+            self.err(
+                CheckErrorKind::DimMismatch,
+                factor.span,
+                format!(
+                    "`mi` indicator has unconsumed dims {:?} outside plates {:?}",
+                    m_ty.dims, factor.plates
+                ),
             );
         }
     }
@@ -787,36 +833,7 @@ impl<'a> Checker<'a> {
                     }
                 }
             }
-            DistModifier::Mi { is_missing } => {
-                let m_ty = self.infer_expr(*is_missing, &factor.plates, false);
-                if m_ty.dtype != Dtype::Bool {
-                    self.err(
-                        CheckErrorKind::TypeMismatch,
-                        factor.span,
-                        format!("`mi` indicator must have dtype Bool, got {:?}", m_ty.dtype),
-                    );
-                }
-                if m_ty.stage > Stage::Data {
-                    self.err(
-                        CheckErrorKind::StageViolation,
-                        factor.span,
-                        format!(
-                            "`mi` indicator must be Static or Data stage, got {:?}",
-                            m_ty.stage
-                        ),
-                    );
-                }
-                if !m_ty.dims.is_empty() {
-                    self.err(
-                        CheckErrorKind::DimMismatch,
-                        factor.span,
-                        format!(
-                            "`mi` indicator has unconsumed dims {:?} outside plates {:?}",
-                            m_ty.dims, factor.plates
-                        ),
-                    );
-                }
-            }
+            DistModifier::Mi { is_missing } => self.check_mi_indicator(factor, *is_missing),
             DistModifier::Weight(w) => {
                 let w_ty = self.infer_expr(*w, &factor.plates, false);
                 if w_ty.dtype != Dtype::Real && w_ty.dtype != Dtype::Int {
@@ -3226,6 +3243,7 @@ mod tests {
             FactorKind::Potential {
                 expr: pot_expr,
                 scope: vec![var_b],
+                role: PotentialRole::Raw,
             },
             span,
         );
