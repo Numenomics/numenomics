@@ -1048,3 +1048,169 @@ model mi_param[Obs](y: real[Obs] | mi(miss), miss: bool[Obs]) {
     assert_close(actual_stmt, expected, 1e-12, "mi stmt logp");
     assert_close(actual_param, expected, 1e-12, "mi param logp");
 }
+
+#[test]
+fn rejects_nested_same_dim_plates_in_syntax_pass0_and_ref_interpreter() {
+    use numenomics_model::{
+        Atom, DimKind, DistFamily, Dtype, ExprKind, FactorKind, FactorRole, Literal, Model, Size,
+        SourceSpan, Stage, Support, Ty, VarKind, check_model,
+    };
+
+    // 1. Exact `.num` reproducer from issue #209 must fail loudly at compile time.
+    let bad_src = r"
+model same_dim_repro[K](y: real[K, K]) {
+    plate i in K {
+        plate j in K {
+            observe y[i, j] ~ normal(0, 1)
+        }
+    }
+}
+";
+    let reg = ModuleRegistry::new();
+    let err = compile_source(bad_src, &reg, Some("same_dim_repro"))
+        .expect_err("must reject nested plates over the same DimId");
+    assert!(
+        matches!(err, CompileError::Lower(ref le) if le.message.contains("already-active dimension `K`")),
+        "expected actionable LowerError for nested same-dim plate, got {err:?}"
+    );
+
+    // 2. Programmatically built Model IR bypassing syntax must fail Pass 0 AND fault in RefInterpreter.
+    let s = SourceSpan::SYNTHETIC;
+    let mut bad_ir = Model::new("programmatic_same_dim", None, s);
+    let k = bad_ir.add_dim("K", Size::Static(2), DimKind::Set, s);
+    let y_var = bad_ir.add_var(
+        "y",
+        VarKind::Data,
+        Ty {
+            dtype: Dtype::Real,
+            dims: vec![k, k],
+            support: Support::Real,
+            stage: Stage::Data,
+        },
+        None,
+        s,
+    );
+    let mut push_atom = |atom: Atom| {
+        bad_ir.exprs.push(
+            ExprKind::Atom {
+                atom,
+                dims: Vec::new(),
+            },
+            s,
+        )
+    };
+    let y_ref = push_atom(Atom::Ref(y_var));
+    let k_idx = push_atom(Atom::PlateIndex(k));
+    let zero = push_atom(Atom::Const(Literal::Real(0.0)));
+    let one = push_atom(Atom::Const(Literal::Real(1.0)));
+    let y_row = bad_ir.exprs.push(
+        ExprKind::Gather {
+            source: y_ref,
+            dim: k,
+            axis: 0,
+            index: k_idx,
+        },
+        s,
+    );
+    let y_kk = bad_ir.exprs.push(
+        ExprKind::Gather {
+            source: y_row,
+            dim: k,
+            axis: 0,
+            index: k_idx,
+        },
+        s,
+    );
+    bad_ir.add_factor(
+        vec![k, k],
+        FactorKind::Dist {
+            family: DistFamily::Normal,
+            value: y_kk,
+            args: vec![zero, one],
+            role: FactorRole::Observed,
+        },
+        s,
+    );
+
+    let pass0_errs =
+        check_model(&bad_ir).expect_err("Pass 0 must reject duplicate DimId in factor.plates");
+    assert!(
+        pass0_errs
+            .iter()
+            .any(|e| e.kind == CheckErrorKind::PlateMismatch),
+        "expected PlateMismatch in Pass 0, got {pass0_errs:?}"
+    );
+
+    let ref_outcome = RefInterpreter::new(&bad_ir).eval_log_density(
+        &DataEnv::new()
+            .with_dim("K", 2)
+            .with_reals("y", vec![0.1, 0.2, 0.3, 0.4]),
+        &ParamEnv::new(),
+    );
+    assert!(
+        matches!(
+            ref_outcome,
+            Outcome::Fault {
+                kind: FaultKind::DimensionMismatch,
+                ..
+            }
+        ),
+        "RefInterpreter must return Outcome::Fault for duplicate factor.plates, got {ref_outcome:?}"
+    );
+}
+
+#[test]
+fn distinct_nested_plates_preserve_off_diagonal_density() {
+    let good_src = r"
+model distinct_nested[J, K](y: real[J, K]) {
+    plate i in J {
+        plate j in K {
+            observe y[i, j] ~ normal(0, 1)
+        }
+    }
+}
+";
+    let good_model = check_roundtrip_and_compile(good_src, "distinct_nested");
+    let interp = RefInterpreter::new(&good_model);
+
+    let y_small = vec![0.1, 0.2, 0.3, 0.4];
+    let y_large_offdiag = vec![0.1, 9.0, 9.0, 0.4];
+
+    let lp_small = interp
+        .eval_log_density(
+            &DataEnv::new()
+                .with_dim("J", 2)
+                .with_dim("K", 2)
+                .with_reals("y", y_small.clone()),
+            &ParamEnv::new(),
+        )
+        .as_finite()
+        .expect("finite logp for y_small");
+    let lp_large = interp
+        .eval_log_density(
+            &DataEnv::new()
+                .with_dim("J", 2)
+                .with_dim("K", 2)
+                .with_reals("y", y_large_offdiag.clone()),
+            &ParamEnv::new(),
+        )
+        .as_finite()
+        .expect("finite logp for y_large_offdiag");
+
+    let expected_small: f64 = y_small.iter().map(|&v| normal_logpdf(v, 0.0, 1.0)).sum();
+    let expected_large: f64 = y_large_offdiag
+        .iter()
+        .map(|&v| normal_logpdf(v, 0.0, 1.0))
+        .sum();
+    assert_close(lp_small, expected_small, 1e-12, "distinct nested small y");
+    assert_close(
+        lp_large,
+        expected_large,
+        1e-12,
+        "distinct nested large off-diagonal y",
+    );
+    assert!(
+        (lp_small - lp_large).abs() > 80.0,
+        "off-diagonal entries must materially affect log-density"
+    );
+}

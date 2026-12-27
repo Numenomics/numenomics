@@ -501,12 +501,23 @@ impl<'a> Checker<'a> {
 
     fn check_factors(&mut self) {
         for factor in &self.model.factors {
+            let mut seen_plates = BTreeSet::new();
             for &p in &factor.plates {
                 if self.model.dim(p).is_none() {
                     self.err(
                         CheckErrorKind::UnknownRef,
                         factor.span,
                         format!("factor {:?} references unknown plate dim {p:?}", factor.id),
+                    );
+                } else if !seen_plates.insert(p) {
+                    let dim_name = self.model.dim(p).map_or("?", |d| d.name.as_str());
+                    self.err(
+                        CheckErrorKind::PlateMismatch,
+                        factor.span,
+                        format!(
+                            "factor {:?} has duplicate plate dimension `{dim_name}` ({p:?}); nested plates over the same DimId are forbidden because plate indices are keyed by DimId (declare a distinct dimension or vectorize)",
+                            factor.id
+                        ),
                     );
                 }
             }
@@ -2156,6 +2167,16 @@ impl<'a> Checker<'a> {
                 }
             }
             LinOp::BlockDiag { dim, block } => {
+                if active_plates.contains(dim) {
+                    let dim_name = self.model.dim(*dim).map_or("?", |d| d.name.as_str());
+                    self.err(
+                        CheckErrorKind::PlateMismatch,
+                        span,
+                        format!(
+                            "BlockDiag dimension `{dim_name}` ({dim:?}) duplicates an already-active plate dimension"
+                        ),
+                    );
+                }
                 let mut inner_plates = active_plates.to_vec();
                 inner_plates.push(*dim);
                 let tb = self.check_linop(block, &inner_plates, span);
@@ -2870,6 +2891,115 @@ mod tests {
         assert_eq!(
             n30.to_json(),
             "{\"status\":\"refused\",\"code\":\"N30\",\"counterexample\":{\"t\":1},\"missing_fact\":\"2 <= t\"}"
+        );
+    }
+
+    fn build_nested_plate_observe_model(same_dim: bool) -> Model {
+        let mut m = Model::new("nested_plate_obs", None, SourceSpan::SYNTHETIC);
+        let d0 = m.add_dim("J", Size::Static(2), DimKind::Set, SourceSpan::SYNTHETIC);
+        let d1 = if same_dim {
+            d0
+        } else {
+            m.add_dim("K", Size::Static(2), DimKind::Set, SourceSpan::SYNTHETIC)
+        };
+        let y = m.add_var(
+            "y",
+            VarKind::Data,
+            Ty {
+                dtype: Dtype::Real,
+                dims: vec![d0, d1],
+                support: Support::Real,
+                stage: Stage::Data,
+            },
+            None,
+            SourceSpan::SYNTHETIC,
+        );
+        let y_ref = m.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Ref(y),
+                dims: Vec::new(),
+            },
+            SourceSpan::SYNTHETIC,
+        );
+        let idx0 = m.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::PlateIndex(d0),
+                dims: Vec::new(),
+            },
+            SourceSpan::SYNTHETIC,
+        );
+        let idx1 = m.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::PlateIndex(d1),
+                dims: Vec::new(),
+            },
+            SourceSpan::SYNTHETIC,
+        );
+        let y_row = m.exprs.push(
+            ExprKind::Gather {
+                source: y_ref,
+                dim: d0,
+                axis: 0,
+                index: idx0,
+            },
+            SourceSpan::SYNTHETIC,
+        );
+        let y_ij = m.exprs.push(
+            ExprKind::Gather {
+                source: y_row,
+                dim: d1,
+                axis: 0,
+                index: idx1,
+            },
+            SourceSpan::SYNTHETIC,
+        );
+        let zero = m.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Const(Literal::Real(0.0)),
+                dims: Vec::new(),
+            },
+            SourceSpan::SYNTHETIC,
+        );
+        let one = m.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Const(Literal::Real(1.0)),
+                dims: Vec::new(),
+            },
+            SourceSpan::SYNTHETIC,
+        );
+        m.add_factor(
+            vec![d0, d1],
+            FactorKind::Dist {
+                family: DistFamily::Normal,
+                value: y_ij,
+                args: vec![zero, one],
+                role: FactorRole::Observed,
+            },
+            SourceSpan::SYNTHETIC,
+        );
+        m
+    }
+
+    #[test]
+    fn rejects_programmatic_duplicate_plate_dim_issue_209() {
+        let bad = build_nested_plate_observe_model(true);
+        let errs =
+            check_model(&bad).expect_err("Pass 0 must reject duplicate DimId in factor.plates");
+        assert!(
+            errs.iter().any(|e| {
+                e.kind == CheckErrorKind::PlateMismatch
+                    && e.message.contains("duplicate plate dimension")
+            }),
+            "expected PlateMismatch for duplicate plate dimension, got: {errs:?}"
+        );
+    }
+
+    #[test]
+    fn accepts_programmatic_distinct_nested_plate_dims() {
+        let good = build_nested_plate_observe_model(false);
+        assert!(
+            check_model(&good).is_ok(),
+            "Pass 0 must accept distinct nested plate dims [J, K]"
         );
     }
 }

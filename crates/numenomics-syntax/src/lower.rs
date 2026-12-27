@@ -8,7 +8,7 @@ use numenomics_model::{
     Atom, Bounds, DimId, DimKind, DistFamily, DistModifier, Dtype, ExprId, ExprKind, FactorKind,
     FactorRole, GpKernel, IndexMap, KernelId, LinOp, Literal, MapOp, Model, ODE_BDF_USER_PREFIX,
     ODE_RK45_USER_PREFIX, ReduceOp, ScanOutput, Size, SourceSpan, Stage, Support, Ty,
-    VEC_LIKE_KERNEL, VarId, VarKind, is_ode_kernel,
+    VEC_LIKE_KERNEL, VarId, VarKind, is_ode_kernel, parse_user_ode_kernel,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use thiserror::Error;
@@ -376,6 +376,15 @@ impl<'a> Lowerer<'a> {
             span,
             message: format!("unknown dimension `{dim}` in plate"),
         })?;
+        if scope.active_plates.contains(&dim_id) {
+            return Err(LowerError {
+                span,
+                message: format!(
+                    "nested `plate {var} in {dim}` cannot reuse already-active dimension `{dim}` \
+                     (plate indices are keyed by DimId; declare a distinct dimension such as `{dim}2: set` in the model header, or vectorize)"
+                ),
+            });
+        }
         let prev_plate_var = scope.plate_vars.insert(var.to_owned(), dim_id);
         let prev_vars: BTreeMap<String, Binding> = scope.vars.clone();
         scope.active_plates.push(dim_id);
@@ -397,7 +406,95 @@ impl<'a> Lowerer<'a> {
         } else {
             scope.plate_vars.remove(var);
         }
+        if let Some(ref ret) = sub_ret
+            && self.expr_has_free_plate_index(ret.id, dim_id)
+        {
+            let ret_span = self.model.exprs.get(ret.id).map_or(span, |n| n.span);
+            return Err(LowerError {
+                span: ret_span,
+                message: format!(
+                    "`return` inside `plate {var} in {dim}` cannot escape plate index `{var}` \
+                     (dimension `{dim}`) beyond its enclosing plate"
+                ),
+            });
+        }
         Ok(sub_ret)
+    }
+
+    fn expr_has_free_plate_index(&self, expr_id: ExprId, target: DimId) -> bool {
+        let Some(node) = self.model.exprs.get(expr_id) else {
+            return false;
+        };
+        match &node.kind {
+            ExprKind::Atom {
+                atom: Atom::PlateIndex(d),
+                ..
+            } => *d == target,
+            ExprKind::Atom { .. } => false,
+            ExprKind::Map { args, .. } => args
+                .iter()
+                .any(|&a| self.expr_has_free_plate_index(a, target)),
+            ExprKind::Call { kernel, args } => {
+                args.iter()
+                    .any(|&a| self.expr_has_free_plate_index(a, target))
+                    || parse_user_ode_kernel(&kernel.0).is_some_and(|(_, ode_id)| {
+                        self.model
+                            .user_odes
+                            .get(ode_id as usize)
+                            .is_some_and(|ode| self.expr_has_free_plate_index(ode.rhs, target))
+                    })
+            }
+            ExprKind::Reduce { arg, .. } => self.expr_has_free_plate_index(*arg, target),
+            ExprKind::Gather { source, index, .. } => {
+                self.expr_has_free_plate_index(*source, target)
+                    || self.expr_has_free_plate_index(*index, target)
+            }
+            ExprKind::Contract { inputs, .. } => inputs
+                .iter()
+                .any(|(e, _)| self.expr_has_free_plate_index(*e, target)),
+            ExprKind::LinOp(op) => self.linop_has_free_plate_index(op, target),
+            ExprKind::Scan {
+                seq_dim,
+                init,
+                body,
+                ..
+            } => {
+                self.expr_has_free_plate_index(*init, target)
+                    || (*seq_dim != target && self.expr_has_free_plate_index(*body, target))
+            }
+        }
+    }
+
+    fn linop_has_free_plate_index(&self, op: &LinOp, target: DimId) -> bool {
+        match op {
+            LinOp::BlockDiag { dim, block } => {
+                *dim != target && self.linop_has_free_plate_index(block, target)
+            }
+            LinOp::Kron(a, b) => {
+                self.linop_has_free_plate_index(a, target)
+                    || self.linop_has_free_plate_index(b, target)
+            }
+            LinOp::Sum(ops) => ops
+                .iter()
+                .any(|o| self.linop_has_free_plate_index(o, target)),
+            LinOp::Scale { scalar, op } => {
+                self.expr_has_free_plate_index(*scalar, target)
+                    || self.linop_has_free_plate_index(op, target)
+            }
+            LinOp::Congruence { design, inner } => {
+                self.expr_has_free_plate_index(*design, target)
+                    || inner
+                        .as_deref()
+                        .is_some_and(|m| self.linop_has_free_plate_index(m, target))
+            }
+            _ => {
+                let mut child_exprs = Vec::new();
+                op.collect_exprs(&mut child_exprs);
+                child_exprs
+                    .into_iter()
+                    .any(|e| self.expr_has_free_plate_index(e, target))
+            }
+        }
     }
 
     #[allow(clippy::too_many_lines)]
@@ -547,9 +644,31 @@ impl<'a> Lowerer<'a> {
         let extra_plate_count = value_expr.ty.dims.len().saturating_sub(event_rank);
         let implicit_plate_dims: Vec<DimId> = value_expr.ty.dims[..extra_plate_count].to_vec();
         for d in implicit_plate_dims {
-            if !plates.contains(&d) {
-                plates.push(d);
+            if plates.contains(&d) {
+                let dim_name = self.model.dim(d).map_or("?", |dim| dim.name.as_str());
+                let hint = match self.model.var(var_id).map(|v| &v.ty.support) {
+                    Some(Support::CholCorr(_)) => {
+                        "use a matrix-valued Cholesky correlation prior such as `lkj_corr_chol(eta)`"
+                            .to_owned()
+                    }
+                    Some(Support::Spd(_)) => {
+                        "use a matrix-valued SPD distribution instead of scalar implicit plate lifting"
+                            .to_owned()
+                    }
+                    _ => format!(
+                        "declare a distinct dimension such as `{dim_name}2: set`, or use a matrix-valued distribution"
+                    ),
+                };
+                return Err(LowerError {
+                    span,
+                    message: format!(
+                        "implicit plate lifting for `{}` cannot reuse already-active dimension `{dim_name}` \
+                         (plate indices are keyed by DimId; {hint})",
+                        target.name
+                    ),
+                });
             }
+            plates.push(d);
             let p_idx = self.push_expr(
                 ExprKind::Atom {
                     atom: Atom::PlateIndex(d),
@@ -1146,6 +1265,15 @@ impl<'a> Lowerer<'a> {
                 collect_all,
             } => {
                 let dim_id = lookup_dim(scope, seq_dim, expr.span)?;
+                if scope.active_plates.contains(&dim_id) {
+                    return Err(LowerError {
+                        span: expr.span,
+                        message: format!(
+                            "`scan {var} in {seq_dim}` cannot reuse already-active plate/scan dimension `{seq_dim}` \
+                             (plate indices are keyed by DimId; declare a distinct sequence dimension or hoist the scan outside the enclosing plate)"
+                        ),
+                    });
+                }
                 let init_expr = self.lower_expr(init, scope)?;
                 let carry_vid = self.model.add_var(
                     scope.qualify(carry),

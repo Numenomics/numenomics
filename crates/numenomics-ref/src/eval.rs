@@ -733,6 +733,18 @@ impl<'a> EvalContext<'a> {
     }
 
     fn eval_factor(&mut self, factor: &numenomics_model::Factor) -> Outcome {
+        for (i, &dim) in factor.plates.iter().enumerate() {
+            if factor.plates[..i].contains(&dim) {
+                return Outcome::Fault {
+                    site: factor.span,
+                    kind: FaultKind::DimensionMismatch,
+                    message: format!(
+                        "factor {:?} has duplicate plate dimension {dim:?}: nested plates over the same DimId are forbidden (plate indices are keyed by DimId)",
+                        factor.id
+                    ),
+                };
+            }
+        }
         let plate_shape: Vec<usize> = factor.plates.iter().map(|d| self.dim_sizes[d]).collect();
         let total: usize = plate_shape
             .iter()
