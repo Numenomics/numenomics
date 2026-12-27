@@ -451,10 +451,11 @@ fn verify_logquad_block_diag(
         }
     }
 
-    // 5. Exhaustiveness: eliminated_var may not appear in any other factor or in scale/mean args.
+    // 5. Exhaustiveness: eliminated_var may not appear in any other factor, support bound, or scale/mean args.
     if expr_refs_var(pre, w.prior_mean, w.eliminated_var)
         || expr_refs_var(pre, w.prior_sd, w.eliminated_var)
         || expr_refs_var(pre, w.obs_sd, w.eliminated_var)
+        || support_bounds_ref_var(pre, w.eliminated_var)
     {
         return Err(CertError::LeakedVariableReference(w.eliminated_var));
     }
@@ -604,8 +605,11 @@ fn verify_non_center(
         }
     }
 
-    // 4. Acyclicity: `loc` and `scale` may not depend on `centered_var`.
-    if expr_refs_var(pre, w.loc, w.centered_var) || expr_refs_var(pre, w.scale, w.centered_var) {
+    // 4. Acyclicity: `loc`, `scale`, and other variables' support bounds may not depend on `centered_var`.
+    if expr_refs_var(pre, w.loc, w.centered_var)
+        || expr_refs_var(pre, w.scale, w.centered_var)
+        || support_bounds_ref_var(pre, w.centered_var)
+    {
         return Err(CertError::LeakedVariableReference(w.centered_var));
     }
 
@@ -875,7 +879,10 @@ fn verify_hmm_marginal(
         }
     }
 
-    // 7. Exhaustiveness: discrete_var must not leak into any other pre factor or any post factor.
+    // 7. Exhaustiveness: discrete_var must not leak into any other pre factor, support bound, or post factor.
+    if support_bounds_ref_var(pre, w.discrete_var) {
+        return Err(CertError::LeakedVariableReference(w.discrete_var));
+    }
     for factor in &pre.factors {
         if factor.id != w.transition_factor
             && factor.id != w.emission_factor
@@ -1022,7 +1029,10 @@ fn verify_logquad_block_diag_mv(
         }
     }
 
-    // 6. Exhaustiveness: eliminated_var must not leak into any other pre/post factor.
+    // 6. Exhaustiveness: eliminated_var must not leak into any other pre/post factor or support bound.
+    if support_bounds_ref_var(pre, w.eliminated_var) {
+        return Err(CertError::LeakedVariableReference(w.eliminated_var));
+    }
     for factor in &pre.factors {
         if factor.id != w.prior_factor
             && factor.id != w.obs_factor
@@ -1294,6 +1304,19 @@ fn is_var_ref(d: &Density<Constrained>, expr: ExprId, target: VarId) -> bool {
             ..
         }) if *vid == target
     )
+}
+
+fn support_bounds_ref_var(d: &Density<Constrained>, target: VarId) -> bool {
+    d.state_vars
+        .iter()
+        .chain(&d.deterministic_vars)
+        .filter(|v| v.id != target)
+        .any(|v| {
+            v.ty.support
+                .bound_exprs()
+                .into_iter()
+                .any(|e| expr_refs_var(d, e, target))
+        })
 }
 
 fn is_observed_plate_gather(d: &Density<Constrained>, expr: ExprId, dim: DimId) -> bool {

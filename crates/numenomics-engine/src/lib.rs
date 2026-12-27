@@ -9,8 +9,15 @@
 //!
 //! Depends strictly downward on Layers 0–2 (`core`, `diag`, `algo`, `gpu`, `stan`).
 
+pub mod native_cascade;
 pub mod stan_lift;
 pub mod vnext_accel;
+
+pub use native_cascade::{
+    BenchOutput, CascadeRegime, NativeCascadeSession, NativeRunConfig, NativeRunResult,
+    ParityProbeResult, ReducedPosteriorTarget, audit_normalization_provenance,
+    load_bound_data_from_file, load_bound_data_from_value,
+};
 
 pub use numenomics_algo as algo;
 pub use numenomics_cert_pdmp as cert_pdmp;

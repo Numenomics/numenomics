@@ -42,6 +42,7 @@ use numenomics_engine::cascade::v05::{
 use numenomics_engine::cascade::{CascadeConfig, Trace, TraceSink, run_cascade_with_model};
 use numenomics_engine::core::oracle::{ExecutionAffinity, LocalOracle};
 use numenomics_engine::ir::ModelGraph;
+use numenomics_engine::native_cascade::{CascadeRegime, NativeCascadeSession, NativeRunConfig};
 use numenomics_engine::stan::{BridgeStanConfig, BridgeStanOracle, NonThreadedPolicy};
 use numenomics_engine::stan_lift::{StanSource, lift_stan_model};
 use numenomics_engine::vnext::target::{SyncHvpOracleTarget, Target};
@@ -939,7 +940,8 @@ fn usage() -> String {
     "usage: numenomics-worker shell-audit <affine|shell|cloud> <seed> <dim>\n\
      | numenomics-worker --broker-fd <fd> --dim <dim> [--arm <arm>] [--config <path.json>] [--scalar-gradients] [--threads <k>]\n\
      | numenomics-worker <fd> <dim> [--scalar-gradients] [--arm <arm>] [--config <path.json>] [--threads <k>]\n\
-     | numenomics-worker --bridgestan-so <path.so> [--data <data.json>] --max-draws <N> --max-evals <B> [--max-seconds <S>] [--seed <u64>] [--n-chains <C>] [--threads <k>] [--config <path.json>] [--trace <dir>] --out <out_v2.bin>"
+     | numenomics-worker --bridgestan-so <path.so> [--data <data.json>] --max-draws <N> --max-evals <B> [--max-seconds <S>] [--seed <u64>] [--n-chains <C>] [--threads <k>] [--config <path.json>] [--trace <dir>] --out <out_v2.bin>\n\
+     | numenomics-worker (--num-model <path.num> | --stan-import <path.stan>) [--regime native|ported|blackbox] [--data <data.json>] [--rebase-1based a,b] [--with-evidence] --max-draws <N> --max-evals <B> [--max-seconds <S>] [--seed <u64>] [--n-chains <C>] [--threads <k>] [--config <path.json>] --out <out_v2.bin>"
         .to_string()
 }
 
@@ -972,6 +974,11 @@ struct Args {
     threads: Option<usize>,
 
     bridgestan_so: Option<PathBuf>,
+    num_model: Option<PathBuf>,
+    stan_import: Option<PathBuf>,
+    regime: Option<String>,
+    rebase_1based: Vec<String>,
+    with_evidence: bool,
     data: Option<String>,
     stan_file: Option<PathBuf>,
     mir_file: Option<PathBuf>,
@@ -1047,6 +1054,33 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
                 out.bridgestan_so = Some(PathBuf::from(
                     argv.get(i).ok_or("--bridgestan-so needs value")?,
                 ));
+            }
+            "--num-model" => {
+                i += 1;
+                out.num_model = Some(PathBuf::from(argv.get(i).ok_or("--num-model needs value")?));
+            }
+            "--stan-import" => {
+                i += 1;
+                out.stan_import = Some(PathBuf::from(
+                    argv.get(i).ok_or("--stan-import needs value")?,
+                ));
+            }
+            "--regime" => {
+                i += 1;
+                out.regime = Some(argv.get(i).ok_or("--regime needs value")?.clone());
+            }
+            "--rebase-1based" => {
+                i += 1;
+                let raw = argv.get(i).ok_or("--rebase-1based needs value")?;
+                out.rebase_1based.extend(
+                    raw.split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned),
+                );
+            }
+            "--with-evidence" => {
+                out.with_evidence = true;
             }
             "--data" => {
                 i += 1;
@@ -2003,6 +2037,95 @@ fn run_bridgestan_mode(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     fs::write(sidecar, pretty)?;
     Ok(())
 }
+fn run_native_mode(args: Args) -> Result<(), Box<dyn std::error::Error>> {
+    let max_draws = args.max_draws.ok_or("missing --max-draws")? as usize;
+    let max_evals = args.max_evals.unwrap_or(0);
+    let out_path = args.out.clone().ok_or("missing --out")?;
+    let cfg_file = load_config(&args.config)?;
+    let seed = args.seed.unwrap_or(0);
+    let n_chains = args.n_chains.or(cfg_file.n_chains).unwrap_or(4).max(1);
+    let data_path = args.data.as_deref().map(PathBuf::from);
+
+    let session = if let Some(num_path) = &args.num_model {
+        let regime = match args.regime.as_deref() {
+            Some(r) => CascadeRegime::parse(r).map_err(io::Error::other)?,
+            None => {
+                if args.no_whitebox {
+                    CascadeRegime::BlackBox
+                } else {
+                    CascadeRegime::FullNative
+                }
+            }
+        };
+        NativeCascadeSession::open_num_file_with_rebase(
+            num_path,
+            data_path.as_deref(),
+            regime,
+            None,
+            &args.rebase_1based,
+        )
+        .map_err(io::Error::other)?
+    } else if let Some(stan_path) = &args.stan_import {
+        NativeCascadeSession::open_stan_import_file(
+            stan_path,
+            data_path.as_deref(),
+            None,
+            &args.rebase_1based,
+        )
+        .map_err(io::Error::other)?
+    } else {
+        return Err("missing --num-model or --stan-import".into());
+    };
+
+    let run_cfg = NativeRunConfig {
+        seed,
+        max_evals: effective_cascade_max_evals(max_evals),
+        max_seconds: args.max_seconds,
+        n_chains,
+        draws_per_chain: max_draws.max(2),
+        warmup_frac: cfg_file.warmup_frac.unwrap_or(0.30),
+        threads: args.threads,
+        parallel_chains: cfg_file.parallel_chains,
+        with_evidence: args.with_evidence,
+        force_kernel: None,
+    };
+
+    let res = session.run(&run_cfg).map_err(io::Error::other)?;
+    let payload = if res.abstained
+        || res.chains_constrained.is_empty()
+        || res.chains_constrained[0].len() < 2
+    {
+        let reason = res
+            .abstain_reason
+            .clone()
+            .unwrap_or_else(|| "cascade abstained".to_string());
+        encode_v2_abstain(&reason, &res.worker_diagnostics).map_err(io::Error::other)?
+    } else {
+        let dim = session.constrained_dim();
+        let flat: Vec<f64> = res
+            .chains_constrained
+            .iter()
+            .flatten()
+            .flatten()
+            .copied()
+            .collect();
+        encode_v2_parts(
+            res.chains_constrained.len(),
+            res.chains_constrained[0].len(),
+            dim,
+            &flat,
+            res.log_weights.as_deref(),
+            &res.worker_diagnostics,
+        )
+        .map_err(io::Error::other)?
+    };
+    fs::write(&out_path, &payload)?;
+    let sidecar = PathBuf::from(format!("{}.json", out_path.display()));
+    let pretty = serde_json::to_string_pretty(&res.worker_diagnostics)?;
+    fs::write(sidecar, pretty)?;
+    Ok(())
+}
+
 fn main() {
     let argv: Vec<String> = env::args().skip(1).collect();
     let args = match parse_args(&argv) {
@@ -2018,6 +2141,8 @@ fn main() {
         let seed = args.shell_seed.unwrap_or(0);
         let dim = args.shell_dim.unwrap_or(0);
         run_shell_audit(arm, seed, dim)
+    } else if args.num_model.is_some() || args.stan_import.is_some() {
+        run_native_mode(args)
     } else if args.bridgestan_so.is_some() {
         run_bridgestan_mode(args)
     } else if args.broker_fd.is_some() {

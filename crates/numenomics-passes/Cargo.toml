@@ -10,9 +10,14 @@ authors.workspace = true
 keywords.workspace = true
 categories.workspace = true
 
+[features]
+default = ["faer"]
+faer = ["numenomics-ir/faer"]
+
 [dependencies]
 numenomics-cert = { path = "../numenomics-cert" }
 numenomics-core = { path = "../numenomics-core" }
+numenomics-ir = { path = "../numenomics-ir", default-features = false }
 numenomics-model = { path = "../numenomics-model" }
 thiserror.workspace = true
 

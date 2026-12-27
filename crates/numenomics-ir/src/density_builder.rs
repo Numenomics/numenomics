@@ -1,0 +1,423 @@
+//! Public builder facade over [`CompiledDensity`] and [`ArrayMap`] for lowering
+//! native `ModelGraph` v2 (`numenomics-model`) programs into SIMD-batched
+//! reverse-mode autodiff programs without duplicating the autodiff engine.
+
+use crate::array_map::{ArrayMap, CmpOp, CondBranch, ConstMatrix, packed};
+use crate::compiled_density::{CompiledDensity, DensityBuilder};
+use crate::graph::{Expr, FactorKind};
+use crate::ode::{JacobianEntry, Rk45};
+use crate::program::{Program, ProgramBuilder, ProgramScratch};
+
+/// Comparison operator for conditional branches in [`NativeDensityBuilder`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BranchCmp {
+    /// `<`
+    Lt,
+    /// `<=`
+    Le,
+    /// `>`
+    Gt,
+    /// `>=`
+    Ge,
+    /// `==`
+    Eq,
+    /// `!=`
+    Ne,
+}
+
+impl From<BranchCmp> for CmpOp {
+    fn from(value: BranchCmp) -> Self {
+        match value {
+            BranchCmp::Lt => Self::Lt,
+            BranchCmp::Le => Self::Le,
+            BranchCmp::Gt => Self::Gt,
+            BranchCmp::Ge => Self::Ge,
+            BranchCmp::Eq => Self::Eq,
+            BranchCmp::Ne => Self::Ne,
+        }
+    }
+}
+
+/// Position of entry `(i, j)` (`j <= i`) in a row-packed lower-triangular matrix.
+#[must_use]
+pub const fn packed_lower_idx(i: usize, j: usize) -> usize {
+    packed(i, j)
+}
+
+/// Compiled pure-Rust vector-valued map `R^{dim} -> R^{out_dim}` (used for fast
+/// deterministic / `emit` evaluation during draw reconstruction).
+#[derive(Clone, Debug)]
+pub struct CompiledVectorMap {
+    program: Program,
+    outputs: Vec<u32>,
+    dim: usize,
+}
+
+impl CompiledVectorMap {
+    /// Input dimension.
+    #[must_use]
+    pub const fn dim(&self) -> usize {
+        self.dim
+    }
+
+    /// Output dimension.
+    #[must_use]
+    pub fn out_dim(&self) -> usize {
+        self.outputs.len()
+    }
+
+    /// Evaluate the vector map at `inputs`, writing results into `out`.
+    ///
+    /// # Panics
+    /// Panics if `inputs.len() != self.dim()` or `out.len() != self.out_dim()`.
+    pub fn eval(&self, inputs: &[f64], out: &mut [f64]) {
+        assert_eq!(inputs.len(), self.dim);
+        assert_eq!(out.len(), self.outputs.len());
+        let mut scratch = ProgramScratch::default();
+        self.program
+            .forward_mode::<false>(&mut scratch, |slots| slots.copy_from_slice(inputs));
+        for (dst, &pos) in out.iter_mut().zip(&self.outputs) {
+            *dst = scratch.vals[pos as usize];
+        }
+    }
+}
+
+/// High-level builder lowering unconstrained expressions, matrix ops, ODEs, and
+/// factors into a batched SIMD [`CompiledDensity`].
+#[derive(Clone, Debug)]
+pub struct NativeDensityBuilder {
+    inner: DensityBuilder,
+    dim: usize,
+}
+
+impl NativeDensityBuilder {
+    /// Start a builder over `dim` unconstrained input coordinates (`Expr::slot(0..dim)`).
+    #[must_use]
+    pub fn over_reals(dim: usize) -> Self {
+        Self {
+            inner: DensityBuilder::over_reals(dim),
+            dim,
+        }
+    }
+
+    /// Memoize `expr` as a program node and return an [`Expr`] handle referencing it.
+    ///
+    /// # Errors
+    /// Returns an error string if `expr` cannot be lowered into the program.
+    pub fn bind(&mut self, expr: &Expr) -> Result<Expr, String> {
+        self.inner.bind(expr)
+    }
+
+    /// Add one log-density expression term directly (`FactorKind::Expression`).
+    ///
+    /// # Errors
+    /// Returns an error string if `expr` fails lowering.
+    pub fn add_log_density(&mut self, expr: &Expr) -> Result<(), String> {
+        self.inner
+            .add_factor(&FactorKind::Expression, std::slice::from_ref(expr))
+    }
+
+    /// Add a structured [`FactorKind`] (such as `Normal`, `StdNormal`, `BernoulliLogit`,
+    /// `BinomialLogit`, enabling exact QR Gaussian reduction and `ConstMatMul` GLM fusion).
+    ///
+    /// # Errors
+    /// Returns an error string if the factor or its arguments fail lowering.
+    pub fn add_factor(&mut self, kind: &FactorKind, args: &[Expr]) -> Result<(), String> {
+        self.inner.add_factor(kind, args)
+    }
+
+    /// Lower-triangular Cholesky decomposition `A = L L^T` on a row-packed lower triangle.
+    ///
+    /// # Errors
+    /// Returns an error string if argument counts mismatch or lowering fails.
+    pub fn cholesky_op(&mut self, n: usize, packed_lower: &[Expr]) -> Result<Vec<Expr>, String> {
+        if packed_lower.len() != packed(n, 0) {
+            return Err(format!(
+                "cholesky_op({n}) expects {} packed entries, got {}",
+                packed(n, 0),
+                packed_lower.len()
+            ));
+        }
+        self.inner.call(ArrayMap::Cholesky { n }, packed_lower)
+    }
+
+    /// Solve `L x = b` for `n x n` row-packed lower-triangular `L` and length-`n` vector `b`.
+    ///
+    /// # Errors
+    /// Returns an error string if argument counts mismatch or lowering fails.
+    pub fn solve_lower(
+        &mut self,
+        n: usize,
+        packed_l: &[Expr],
+        rhs: &[Expr],
+    ) -> Result<Vec<Expr>, String> {
+        if packed_l.len() != packed(n, 0) || rhs.len() != n {
+            return Err(format!(
+                "solve_lower({n}) expects ({}, {n}), got ({}, {})",
+                packed(n, 0),
+                packed_l.len(),
+                rhs.len()
+            ));
+        }
+        let mut args = Vec::with_capacity(packed_l.len() + rhs.len());
+        args.extend_from_slice(packed_l);
+        args.extend_from_slice(rhs);
+        self.inner.call(ArrayMap::SolveLower { n }, &args)
+    }
+
+    /// Solve `L X = B` for `n x n` row-packed lower-triangular `L` and `n x rhs_cols` column-major `B`.
+    ///
+    /// # Errors
+    /// Returns an error string if argument counts mismatch or lowering fails.
+    pub fn solve_lower_multi(
+        &mut self,
+        n: usize,
+        rhs_cols: usize,
+        packed_l: &[Expr],
+        rhs_col_major: &[Expr],
+    ) -> Result<Vec<Expr>, String> {
+        if packed_l.len() != packed(n, 0) || rhs_col_major.len() != n * rhs_cols {
+            return Err(format!(
+                "solve_lower_multi({n}, {rhs_cols}) argument length mismatch"
+            ));
+        }
+        let mut args = Vec::with_capacity(packed_l.len() + rhs_col_major.len());
+        args.extend_from_slice(packed_l);
+        args.extend_from_slice(rhs_col_major);
+        self.inner
+            .call(ArrayMap::SolveLowerMulti { n, rhs: rhs_cols }, &args)
+    }
+
+    /// Constant-matrix product `X B` where `X` is `rows x cols` column-major and `B` is
+    /// `cols x rhs_cols` column-major. Returns `rows x rhs_cols` column-major outputs.
+    ///
+    /// # Errors
+    /// Returns an error string if dimensions mismatch or lowering fails.
+    pub fn const_mat_mul(
+        &mut self,
+        rows: usize,
+        cols: usize,
+        x_col_major: Vec<f64>,
+        rhs_cols: usize,
+        b_col_major: &[Expr],
+    ) -> Result<Vec<Expr>, String> {
+        if x_col_major.len() != rows * cols || b_col_major.len() != cols * rhs_cols {
+            return Err(format!(
+                "const_mat_mul({rows}x{cols} * {cols}x{rhs_cols}) length mismatch"
+            ));
+        }
+        let m = ConstMatrix::new(rows, cols, x_col_major);
+        self.inner
+            .call(ArrayMap::ConstMatMul { m, c: rhs_cols }, b_col_major)
+    }
+
+    /// General matrix product `A B` (`r x k` by `k x c`, both column-major).
+    ///
+    /// # Errors
+    /// Returns an error string if dimensions mismatch or lowering fails.
+    pub fn mat_mul(
+        &mut self,
+        r: usize,
+        k: usize,
+        c: usize,
+        active: [bool; 2],
+        a_col_major: &[Expr],
+        b_col_major: &[Expr],
+    ) -> Result<Vec<Expr>, String> {
+        if a_col_major.len() != r * k || b_col_major.len() != k * c {
+            return Err(format!("mat_mul({r}x{k} * {k}x{c}) length mismatch"));
+        }
+        let mut args = Vec::with_capacity(a_col_major.len() + b_col_major.len());
+        args.extend_from_slice(a_col_major);
+        args.extend_from_slice(b_col_major);
+        self.inner.call(ArrayMap::MatMul { r, k, c, active }, &args)
+    }
+
+    /// Row-wise `log_sum_exp` over a `rows x cols` matrix.
+    ///
+    /// # Errors
+    /// Returns an error string if length mismatches or lowering fails.
+    pub fn log_sum_exp_rows(
+        &mut self,
+        rows: usize,
+        cols: usize,
+        col_major: bool,
+        values: &[Expr],
+    ) -> Result<Vec<Expr>, String> {
+        if values.len() != rows * cols {
+            return Err(format!(
+                "log_sum_exp_rows({rows}x{cols}) expected {}, got {}",
+                rows * cols,
+                values.len()
+            ));
+        }
+        self.inner.call(
+            ArrayMap::LogSumExpRows {
+                rows,
+                cols,
+                col_major,
+            },
+            values,
+        )
+    }
+
+    /// Overflow-safe Euclidean hypotenuse `hypot(a, b)`.
+    ///
+    /// # Errors
+    /// Returns an error string if lowering fails.
+    pub fn hypot(&mut self, a: Expr, b: Expr) -> Result<Expr, String> {
+        let out = self.inner.call(ArrayMap::Hypot, &[a, b])?;
+        Ok(out[0].clone())
+    }
+
+    /// Conditional branch executing only the active sub-program in forward and reverse mode.
+    ///
+    /// `then_outputs` and `else_outputs` are expressions over `Expr::slot(0..captured.len())`.
+    ///
+    /// # Errors
+    /// Returns an error string if branch output lengths mismatch or compilation fails.
+    pub fn cond_branch(
+        &mut self,
+        cmp: BranchCmp,
+        lhs: Expr,
+        rhs: Expr,
+        captured: &[Expr],
+        then_outputs: &[Expr],
+        else_outputs: &[Expr],
+    ) -> Result<Vec<Expr>, String> {
+        if then_outputs.len() != else_outputs.len() {
+            return Err(format!(
+                "cond_branch output len mismatch: then={} vs else={}",
+                then_outputs.len(),
+                else_outputs.len()
+            ));
+        }
+        let n_cap = captured.len();
+        let (then_prog, then_out) = compile_subprogram(n_cap, then_outputs)?;
+        let (else_prog, else_out) = compile_subprogram(n_cap, else_outputs)?;
+        let br = CondBranch {
+            cmp: cmp.into(),
+            n_captured: n_cap,
+            n_out: then_outputs.len(),
+            then_prog,
+            then_out,
+            else_prog,
+            else_out,
+        };
+        let mut args = Vec::with_capacity(2 + n_cap);
+        args.push(lhs);
+        args.push(rhs);
+        args.extend_from_slice(captured);
+        self.inner.call(ArrayMap::CondBranch(Box::new(br)), &args)
+    }
+
+    /// Non-stiff Dormand-Prince RK45 initial-value ODE solver with forward sensitivities,
+    /// matching Stan's `integrate_ode_rk45` / Boost.Odeint step-for-step.
+    ///
+    /// `rhs_exprs` has length `n_states` over slots `[t, z_0..z_{n-1}, theta_0..theta_{p-1}]`.
+    /// `jacobian_exprs` contains `(state_idx, arg_idx, d(rhs[state_idx])/d(arg_idx))` where
+    /// `arg_idx` indexes `[z_0..z_{n-1}, theta_0..theta_{p-1}]` (0-based, excluding `t`).
+    ///
+    /// Returns `ts.len() * n_states` outputs ordered by time major (`out[t * n_states + s]`).
+    ///
+    /// # Errors
+    /// Returns an error string if dimensions are invalid or compilation fails.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rk45(
+        &mut self,
+        t0: f64,
+        ts: Vec<f64>,
+        rel_tol: f64,
+        abs_tol: f64,
+        max_steps: usize,
+        z0: &[Expr],
+        theta: &[Expr],
+        rhs_exprs: &[Expr],
+        jacobian_exprs: &[(usize, usize, Expr)],
+    ) -> Result<Vec<Expr>, String> {
+        let n_states = z0.len();
+        let n_params = theta.len();
+        if rhs_exprs.len() != n_states {
+            return Err(format!(
+                "rk45 rhs len {} != n_states {n_states}",
+                rhs_exprs.len()
+            ));
+        }
+        let n_slots = 1 + n_states + n_params;
+        let mut all_exprs = Vec::with_capacity(rhs_exprs.len() + jacobian_exprs.len());
+        all_exprs.extend_from_slice(rhs_exprs);
+        for (_, _, je) in jacobian_exprs {
+            all_exprs.push(je.clone());
+        }
+        let (rhs, out_pos) = compile_subprogram(n_slots, &all_exprs)?;
+        let derivatives = out_pos[..n_states].to_vec();
+        let jacobian: Vec<JacobianEntry> = jacobian_exprs
+            .iter()
+            .enumerate()
+            .map(|(idx, &(state, arg, _))| JacobianEntry {
+                state,
+                arg,
+                at: out_pos[n_states + idx],
+            })
+            .collect();
+        let active = [
+            z0.iter().any(|e| e.as_const().is_none()),
+            theta.iter().any(|e| e.as_const().is_none()),
+        ];
+        let ode = Rk45 {
+            n_states,
+            n_params,
+            active,
+            t0,
+            ts,
+            rel_tol,
+            abs_tol,
+            max_steps,
+            rhs,
+            derivatives,
+            jacobian,
+        };
+        let mut args = Vec::with_capacity(n_states + n_params);
+        args.extend_from_slice(z0);
+        args.extend_from_slice(theta);
+        self.inner.call(ArrayMap::Rk45(Box::new(ode)), &args)
+    }
+
+    /// Finalize into an executable [`CompiledDensity`].
+    ///
+    /// # Errors
+    /// Returns an error string if finalization fails.
+    pub fn finish(self) -> Result<CompiledDensity, String> {
+        self.inner.finish()
+    }
+
+    /// Finalize a factor-free builder into a [`CompiledVectorMap`] evaluating `outputs`.
+    ///
+    /// # Errors
+    /// Returns an error string if any factor was added or an expression fails lowering.
+    pub fn finish_vector_map(self, outputs: &[Expr]) -> Result<CompiledVectorMap, String> {
+        let mut pb = self.inner.into_program()?;
+        let mut roots = Vec::with_capacity(outputs.len());
+        for e in outputs {
+            roots.push(pb.expr(e)?);
+        }
+        let (program, pos) = pb.finish(&roots);
+        let out_pos: Vec<u32> = roots.iter().map(|&r| pos[r as usize]).collect();
+        Ok(CompiledVectorMap {
+            program,
+            outputs: out_pos,
+            dim: self.dim,
+        })
+    }
+}
+
+fn compile_subprogram(n_slots: usize, outputs: &[Expr]) -> Result<(Program, Vec<u32>), String> {
+    let mut pb = ProgramBuilder::new(n_slots, Vec::new());
+    let mut roots = Vec::with_capacity(outputs.len());
+    for e in outputs {
+        roots.push(pb.expr(e)?);
+    }
+    let (prog, pos) = pb.finish(&roots);
+    let out_pos: Vec<u32> = roots.iter().map(|&r| pos[r as usize]).collect();
+    Ok((prog, out_pos))
+}

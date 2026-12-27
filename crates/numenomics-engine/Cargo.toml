@@ -11,8 +11,13 @@ default = []
 vulkan = ["numenomics-gpu/vulkan"]
 
 [dependencies]
+numenomics-cert = { path = "../numenomics-cert" }
 numenomics-core = { path = "../numenomics-core" }
 numenomics-ir = { path = "../numenomics-ir" }
+numenomics-model = { path = "../numenomics-model" }
+numenomics-passes = { path = "../numenomics-passes" }
+numenomics-stan-import = { path = "../numenomics-stan-import" }
+numenomics-syntax = { path = "../numenomics-syntax" }
 numenomics-diag = { path = "../numenomics-diag" }
 numenomics-algo = { path = "../numenomics-algo" }
 numenomics-cert-pdmp = { path = "../numenomics-cert-pdmp" }
@@ -28,6 +33,10 @@ serde_json.workspace = true
 [[bin]]
 name = "numenomics-worker"
 path = "src/bin/numenomics-worker.rs"
+
+[[bin]]
+name = "num_bench"
+path = "src/bin/num_bench.rs"
 
 [dev-dependencies]
 rayon.workspace = true

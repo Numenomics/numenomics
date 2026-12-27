@@ -145,6 +145,7 @@ pub(crate) fn with_charts(plan: &CompiledPlan) -> CompiledPlan {
             .into_unconstrained(bijectors.clone()),
         bijectors,
         optimize: 6,
+        coordinates: numenomics_passes::PlanCoordinates::Unconstrained,
         ..plan.clone()
     }
 }

@@ -410,17 +410,36 @@ impl<'a> Lowerer<'a> {
         span: SourceSpan,
         scope: &mut Scope,
     ) -> Result<(), LowerError> {
-        let builtin_family = DistFamily::from_name(&dist.name);
-        let custom_dist = if builtin_family.is_none() {
+        let is_flat = dist.name == "flat";
+        let builtin_family = if is_flat {
+            None
+        } else {
+            DistFamily::from_name(&dist.name)
+        };
+        let custom_dist = if !is_flat && builtin_family.is_none() {
             self.resolve_dist(&dist.name)
         } else {
             None
         };
-        if builtin_family.is_none() && custom_dist.is_none() {
+        if !is_flat && builtin_family.is_none() && custom_dist.is_none() {
             return Err(LowerError {
                 span: dist.span,
                 message: format!("unknown distribution `{}`", dist.name),
             });
+        }
+        if is_flat {
+            if !dist.args.is_empty() {
+                return Err(LowerError {
+                    span: dist.span,
+                    message: "`flat()` takes 0 arguments".into(),
+                });
+            }
+            if modifier.is_some() {
+                return Err(LowerError {
+                    span,
+                    message: "`flat()` does not support distribution modifiers".into(),
+                });
+            }
         }
 
         // Determine index dims from target[i, j]
@@ -468,6 +487,27 @@ impl<'a> Lowerer<'a> {
             target.span,
         );
         scope.vars.insert(target.name.clone(), Binding::Var(var_id));
+
+        if is_flat {
+            let zero_expr = self.push_expr(
+                ExprKind::Atom {
+                    atom: Atom::Const(Literal::Real(0.0)),
+                    dims: Vec::new(),
+                },
+                Ty::scalar_real(Stage::Static),
+                None,
+                dist.span,
+            );
+            self.model.add_factor(
+                scope.active_plates.clone(),
+                FactorKind::Potential {
+                    expr: zero_expr.id,
+                    scope: vec![var_id],
+                },
+                span,
+            );
+            return Ok(());
+        }
 
         // Build value expression and factor plates.
         // If `target` is unindexed over extra non-event dims (e.g. `w1: real[In, H] ~ normal(0, 1)`),
