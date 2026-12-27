@@ -4,7 +4,7 @@
 //! core plus `num_tool_search` / `num_tool_call` for deferred tools), async
 //! sampling jobs with `clientRequestId` idempotency and cancellation, optional
 //! `fitPath` artifact offloading, and actionable `next` guidance. Direct
-//! `tools/call` remains enabled for all 15 tools.
+//! `tools/call` remains enabled for all 16 tools.
 
 use crate::{
     audit_model_json, bound_to_ref_data, check_source_json, explain_model_json,
@@ -12,8 +12,8 @@ use crate::{
 };
 use numenomics_lower::effects::PriorPredictive;
 use numenomics_lower::{
-    DEFAULT_POWER_SCALE_ALPHA, NumFit, SampleConfig, SbcConfig, compute_loo,
-    power_scale_sensitivity,
+    DEFAULT_POWER_SCALE_ALPHA, NumFit, PredictData, PredictKind, SampleConfig, SbcConfig, SbcMode,
+    compute_loo, power_scale_sensitivity, predict_with_kind,
 };
 use numenomics_model::Model;
 use numenomics_passes::BoundData;
@@ -490,7 +490,7 @@ const TOOL_CATALOG: &[ToolMeta] = &[
         name: "num_tool_search",
         tier: ToolTier::Eager,
         keywords: &["search", "discover", "lazy", "deferred", "tools", "schema"],
-        description: "Search deferred Numenomics tools (`fmt`, `prior_predictive`, `loo`, `priorsense`, `sbc`, `audit`, `import_stan`, `job_cancel`, `capabilities`). Returns compact matching tool schemas.",
+        description: "Search deferred Numenomics tools (`fmt`, `prior_predictive`, `predict`, `loo`, `priorsense`, `sbc`, `audit`, `import_stan`, `job_cancel`, `capabilities`). Returns compact matching tool schemas.",
         schema: schema_num_tool_search,
     },
     ToolMeta {
@@ -513,6 +513,21 @@ const TOOL_CATALOG: &[ToolMeta] = &[
         keywords: &["prior", "predictive", "simulate", "forward", "philox"],
         description: "Run the deterministic `PriorPredictive` effect handler over a `.num` model. Returns simulated parameters and `y_sim`.",
         schema: schema_num_prior_predictive,
+    },
+    ToolMeta {
+        name: "num_predict",
+        tier: ToolTier::Lazy,
+        keywords: &[
+            "predict",
+            "posterior",
+            "linpred",
+            "epred",
+            "ppd",
+            "newdata",
+            "forecast",
+        ],
+        description: "Evaluate out-of-sample posterior predictions (`linpred`, `epred`, or `predict`) from a persisted `numfit/v1` artifact (`fitPath`) and inline `newdata`.",
+        schema: schema_num_predict,
     },
     ToolMeta {
         name: "num_loo",
@@ -728,6 +743,19 @@ fn schema_num_prior_predictive() -> Value {
     )
 }
 
+fn schema_num_predict() -> Value {
+    schema_with_summary(
+        &["fitPath", "newdata"],
+        map_from(json!({
+            "fitPath": { "type": "string", "description": "Path to a persisted numfit/v1 JSON artifact." },
+            "newdata": { "type": "object", "description": "Out-of-sample JSON data binding dims and covariates." },
+            "kind": { "type": "string", "enum": ["linpred", "epred", "predict"], "description": "Prediction quantity (default `predict`)." },
+            "allowNewLevels": { "type": "boolean", "description": "Draw fresh random effects for unseen Set-dim levels (default true)." },
+            "seed": { "type": "integer", "minimum": 0, "description": "Deterministic Philox PRNG seed (default 42)." }
+        })),
+    )
+}
+
 fn schema_num_loo() -> Value {
     schema_with_summary(
         &["data"],
@@ -763,6 +791,7 @@ fn schema_num_sbc() -> Value {
             "warmup": { "type": "integer", "minimum": 1, "description": "Warmup iterations per chain (default 80)." },
             "draws": { "type": "integer", "minimum": 1, "description": "Post-warmup draws per chain (default 80)." },
             "seed": { "type": "integer", "minimum": 0, "description": "Base Philox PRNG seed (default 42)." },
+            "mode": { "type": "string", "enum": ["prior", "posterior"], "description": "Prior SBC (default) or data-conditioned Posterior SBC (Sailynoja et al. 2025)." },
             "primedBounds": { "type": "object", "description": "Optional Primed-Prior SBC (2408.06504) bounds map `{ \"param\": [lo, hi] }`." }
         })),
     )
@@ -836,6 +865,7 @@ fn dispatch_tool(name: &str, args: &Value) -> Option<(Value, bool)> {
         "num_tool_call" => tool_num_tool_call(args),
         "num_fmt" => tool_num_fmt(args),
         "num_prior_predictive" => tool_num_prior_predictive(args),
+        "num_predict" => tool_num_predict(args),
         "num_loo" => tool_num_loo(args),
         "num_priorsense" => tool_num_priorsense(args),
         "num_sbc" => tool_num_sbc(args),
@@ -1202,6 +1232,87 @@ fn tool_num_tool_call(args: &Value) -> (Value, bool) {
     })
 }
 
+fn tool_num_predict(args: &Value) -> (Value, bool) {
+    let fit_path = match required_str(args, "fitPath") {
+        Ok(p) => p,
+        Err(msg) => return (error_doc(&msg), true),
+    };
+    let Some(newdata_val) = args.get("newdata") else {
+        return (error_doc("missing required argument `newdata`"), true);
+    };
+    let kind = match optional_str(args, "kind") {
+        None => PredictKind::Predict,
+        Some(raw) => match PredictKind::parse(raw) {
+            Ok(k) => k,
+            Err(msg) => return (error_doc(&msg), true),
+        },
+    };
+    let allow_new_levels = match args.get("allowNewLevels") {
+        None | Some(Value::Null) => true,
+        Some(Value::Bool(flag)) => *flag,
+        Some(other) => {
+            return (
+                error_doc(&format!(
+                    "expected boolean for `allowNewLevels`, got {other}"
+                )),
+                true,
+            );
+        }
+    };
+    let seed = match optional_u64(args, "seed") {
+        Ok(s) => s.unwrap_or(42),
+        Err(msg) => return (error_doc(&msg), true),
+    };
+    let fit = match NumFit::load(fit_path) {
+        Ok(f) => f,
+        Err(msg) => return (error_doc(&msg), true),
+    };
+    let model = match compile_source(
+        &fit.num_source,
+        &ModuleRegistry::new(),
+        Some(&fit.model_name),
+    ) {
+        Ok(m) => m,
+        Err(err) => return (error_doc(&err.to_string()), true),
+    };
+    let mut newdata = match PredictData::from_json_value(newdata_val, &model) {
+        Ok(d) => d,
+        Err(msg) => return (error_doc(&msg), true),
+    };
+    newdata.allow_new_levels = allow_new_levels;
+    match predict_with_kind(&fit, &newdata, kind, seed) {
+        Ok(pred) => {
+            let next = match pred.kind {
+                PredictKind::Linpred => {
+                    "Use kind `epred` for response-scale expectations or `predict` for posterior predictive draws."
+                }
+                PredictKind::Epred => {
+                    "Use kind `predict` to include observation noise, or run num_loo via num_tool_call."
+                }
+                PredictKind::Predict => {
+                    "Compare summaries against held-out observations, or run num_loo via num_tool_call."
+                }
+            };
+            (
+                json!({
+                    "ok": true,
+                    "kind": pred.kind,
+                    "model": pred.model_name,
+                    "observed_var": pred.observed_var,
+                    "n_draws": pred.n_draws,
+                    "n_obs": pred.n_obs,
+                    "n_seen_groups": pred.n_seen_groups,
+                    "n_unseen_groups_drawn": pred.n_unseen_groups_drawn,
+                    "summaries": pred.summaries,
+                    "next": next,
+                }),
+                false,
+            )
+        }
+        Err(msg) => (error_doc(&msg), true),
+    }
+}
+
 fn tool_num_loo(args: &Value) -> (Value, bool) {
     let fit = match load_fit_from_args(args) {
         Ok(f) => f,
@@ -1360,12 +1471,12 @@ fn tool_num_sbc(args: &Value) -> (Value, bool) {
         Ok(b) => b,
         Err(msg) => return (error_doc(&msg), true),
     };
-    let cfg = match parse_sbc_config(args) {
-        Ok(c) => c,
+    let (cfg, mode) = match parse_sbc_config(args) {
+        Ok(pair) => pair,
         Err(msg) => return (error_doc(&msg), true),
     };
 
-    match sbc_model_json(&model, &bound, &cfg) {
+    match sbc_model_json(&model, &bound, &cfg, mode) {
         Ok((report, _)) => {
             let quantities: Vec<Value> = report
                 .quantities
@@ -1389,6 +1500,7 @@ fn tool_num_sbc(args: &Value) -> (Value, bool) {
             (
                 json!({
                     "ok": report.passed,
+                    "mode": report.mode,
                     "model": report.model_name,
                     "model_hash": report.model_hash,
                     "orig_dim": report.orig_dim,
@@ -1411,7 +1523,7 @@ fn tool_num_sbc(args: &Value) -> (Value, bool) {
     }
 }
 
-fn parse_sbc_config(args: &Value) -> Result<SbcConfig, String> {
+fn parse_sbc_config(args: &Value) -> Result<(SbcConfig, SbcMode), String> {
     let n_sims = match optional_usize(args, "sims")? {
         Some(v) if v >= 1 => v,
         Some(_) => return Err("`sims` must be >= 1".to_owned()),
@@ -1433,19 +1545,32 @@ fn parse_sbc_config(args: &Value) -> Result<SbcConfig, String> {
         None => 80,
     };
     let seed = optional_u64(args, "seed")?.unwrap_or(42);
+    let mode = match optional_str(args, "mode") {
+        None => SbcMode::Prior,
+        Some(raw) if raw.eq_ignore_ascii_case("prior") => SbcMode::Prior,
+        Some(raw) if raw.eq_ignore_ascii_case("posterior") => SbcMode::Posterior,
+        Some(other) => {
+            return Err(format!(
+                "`mode` must be `prior` or `posterior`, got `{other}`"
+            ));
+        }
+    };
     let primed_bounds = parse_primed_bounds(args)?;
 
-    Ok(SbcConfig {
-        n_sims,
-        sample: SampleConfig {
-            n_chains,
-            n_warmup,
-            n_draws,
-            seed,
+    Ok((
+        SbcConfig {
+            n_sims,
+            sample: SampleConfig {
+                n_chains,
+                n_warmup,
+                n_draws,
+                seed,
+            },
+            primed_bounds,
+            ..SbcConfig::default()
         },
-        primed_bounds,
-        ..SbcConfig::default()
-    })
+        mode,
+    ))
 }
 
 fn parse_primed_bounds(args: &Value) -> Result<BTreeMap<String, (f64, f64)>, String> {

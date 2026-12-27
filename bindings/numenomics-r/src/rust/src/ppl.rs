@@ -9,8 +9,9 @@ use std::time::Instant;
 use extendr_api::prelude::*;
 use numenomics_cert::verify_certificate;
 use numenomics_lower::{
-    LooResult, NumFit, PredictData, SampleConfig, SbcConfig, compute_loo, loo_compare,
-    power_scale_sensitivity, predict_out_of_sample, run_sbc, sample_posterior, stacking_weights,
+    LooResult, NumFit, PosteriorSbcConfig, PredictData, PredictKind, SampleConfig, SbcConfig,
+    SbcMode, compute_loo, loo_compare, power_scale_sensitivity, predict_with_kind,
+    run_posterior_sbc, run_sbc, sample_posterior, stacking_weights,
 };
 use numenomics_model::{
     Atom, BijectorKind, DecisionStatus, DimId, Dtype, ExprId, ExprKind, Literal, Model, Outcome,
@@ -640,7 +641,7 @@ fn ppl_parse_primed_bounds(
     Ok(bounds)
 }
 
-/// Run Simulation-Based Calibration (Talts / Säilynoja / Modrák + Primed-Prior SBC).
+/// Run Simulation-Based Calibration (Talts / Säilynoja / Modrák + Primed-Prior & Posterior SBC).
 ///
 /// # Errors
 /// Returns an `extendr_api::Error` on invalid arguments, compilation, data binding,
@@ -657,12 +658,22 @@ pub fn numenomics_ppl_sbc(
     draws: f64,
     seed: f64,
     primed_bounds_json: Nullable<&str>,
+    mode: &str,
 ) -> extendr_api::Result<String> {
     let n_sims = validate_usize_arg(sims, "sims", 1)?;
     let n_chains = validate_usize_arg(chains, "chains", 1)?;
     let n_warmup = validate_usize_arg(warmup, "warmup", 0)?;
     let n_draws = validate_usize_arg(draws, "draws", 1)?;
     let seed_u = validate_seed(seed)?;
+    let sbc_mode = if mode.eq_ignore_ascii_case("prior") {
+        SbcMode::Prior
+    } else if mode.eq_ignore_ascii_case("posterior") {
+        SbcMode::Posterior
+    } else {
+        return Err(Error::Other(format!(
+            "invalid SBC mode `{mode}`; expected \"prior\" or \"posterior\""
+        )));
+    };
 
     let m = compile_source(source, &ModuleRegistry::new(), nullable_str(model))
         .map_err(|e| Error::Other(e.to_string()))?;
@@ -671,18 +682,38 @@ pub fn numenomics_ppl_sbc(
         Some(raw) => ppl_parse_primed_bounds(raw).map_err(Error::Other)?,
         None => BTreeMap::new(),
     };
-    let cfg = SbcConfig {
-        n_sims,
-        sample: SampleConfig {
-            n_chains,
-            n_warmup,
-            n_draws,
-            seed: seed_u,
-        },
-        primed_bounds,
-        ..SbcConfig::default()
+    let sample = SampleConfig {
+        n_chains,
+        n_warmup,
+        n_draws,
+        seed: seed_u,
     };
-    let report = run_sbc(&m, &bound, &cfg).map_err(Error::Other)?;
+    let report = match sbc_mode {
+        SbcMode::Prior => {
+            let cfg = SbcConfig {
+                n_sims,
+                sample,
+                primed_bounds,
+                ..SbcConfig::default()
+            };
+            run_sbc(&m, &bound, &cfg).map_err(Error::Other)?
+        }
+        SbcMode::Posterior => {
+            if !primed_bounds.is_empty() {
+                return Err(Error::Other(
+                    "primed_bounds is only supported in prior SBC mode (mode = \"prior\")"
+                        .to_owned(),
+                ));
+            }
+            let post_cfg = PosteriorSbcConfig {
+                n_sims,
+                baseline_sample: sample.clone(),
+                refit_sample: sample,
+                ..PosteriorSbcConfig::default()
+            };
+            run_posterior_sbc(&m, &bound, &post_cfg).map_err(Error::Other)?
+        }
+    };
     serde_json::to_string(&report).map_err(|e| Error::Other(e.to_string()))
 }
 
@@ -743,17 +774,19 @@ pub fn numenomics_ppl_import_stan(
     serde_json::to_string(&doc).map_err(|e| Error::Other(e.to_string()))
 }
 
-/// Run out-of-sample posterior predictive simulation from a serialized `numfit/v1` artifact.
+/// Run out-of-sample posterior prediction (`linpred`, `epred`, or `predict`) from a `numfit/v1` artifact.
 ///
 /// # Errors
-/// Returns an `extendr_api::Error` if fit/newdata JSON is invalid or prediction fails.
+/// Returns an `extendr_api::Error` if fit/newdata JSON is invalid, `kind` is unknown, or prediction fails.
 #[extendr]
 pub fn numenomics_ppl_predict(
     fit_json: &str,
     newdata_json: &str,
     seed: f64,
+    kind: &str,
 ) -> extendr_api::Result<String> {
     let seed_u = validate_seed(seed)?;
+    let pred_kind = PredictKind::parse(kind).map_err(Error::Other)?;
     let fit = NumFit::from_json_str(fit_json).map_err(Error::Other)?;
     let m = compile_source(
         &fit.num_source,
@@ -762,7 +795,7 @@ pub fn numenomics_ppl_predict(
     )
     .map_err(|e| Error::Other(e.to_string()))?;
     let newdata = PredictData::from_json_str(newdata_json, &m).map_err(Error::Other)?;
-    let pred = predict_out_of_sample(&fit, &newdata, seed_u).map_err(Error::Other)?;
+    let pred = predict_with_kind(&fit, &newdata, pred_kind, seed_u).map_err(Error::Other)?;
     serde_json::to_string(&pred).map_err(|e| Error::Other(e.to_string()))
 }
 

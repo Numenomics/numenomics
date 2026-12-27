@@ -12,8 +12,9 @@ use numenomics_cert::{
     UnverifiedEntry, VerificationReceipt, verify_certificate,
 };
 use numenomics_lower::{
-    DEFAULT_POWER_SCALE_ALPHA, NumFit, SampleConfig, SbcConfig, SbcReport, compute_loo,
-    power_scale_sensitivity, run_sbc, sample_posterior,
+    DEFAULT_POWER_SCALE_ALPHA, NumFit, PosteriorSbcConfig, PredictData, PredictKind, SampleConfig,
+    SbcConfig, SbcMode, SbcReport, compute_loo, power_scale_sensitivity, predict_with_kind,
+    run_posterior_sbc, run_sbc, sample_posterior,
 };
 use numenomics_model::{
     Atom, BijectorKind, DecisionStatus, DimId, Dtype, Evidence, ExprId, ExprKind, Literal, Model,
@@ -46,9 +47,10 @@ COMMANDS:
     fmt     <file.num|dir|->... [--stdin] [--check] [--write] [--json]
     explain <file.num> [--model <name>] [--data <data.json>] [--optimize <0..7>] [--mermaid] [--json]
     sample     <file.num> --data <data.json> [--model <name>] [--chains N] [--warmup N] [--draws N] [--seed S] [--save-fit <path.numfit>] [--json]
+    predict    <fit.numfit> --newdata <data.json> [--kind linpred|epred|predict] [--allow-new-levels|--no-allow-new-levels] [--seed S] [--json]
     loo        <fit.numfit> --data <data.json> [--json]
     priorsense <fit.numfit> --data <data.json> [--alpha 1.05] [--json]
-    sbc        <file.num> --data <data.json> [--model <name>] [--sims N] [--chains N] [--warmup N] [--draws N] [--seed S] [--json]
+    sbc        <file.num> --data <data.json> [--model <name>] [--mode prior|posterior] [--sims N] [--chains N] [--warmup N] [--draws N] [--seed S] [--json]
     audit   <file.num> --data <data.json> [--model <name>] [--receipt] [--ndjson] [--ledger <path.json>] [--json]
     bisect  <file.num> --data <data.json> [--model <name>] [--json]
     mcp     Serve JSON-RPC 2.0 MCP tools over stdio
@@ -65,6 +67,8 @@ pub enum Command {
     Explain(ExplainArgs),
     /// Compile, bind, and sample posterior draws.
     Sample(SampleArgs),
+    /// Compute posterior predictions (`linpred`, `epred`, or `predict`) from a `.numfit` artifact.
+    Predict(PredictArgs),
     /// Compute PSIS-LOO and WAIC from a persisted `.numfit` artifact.
     Loo(LooArgs),
     /// Run Kallioinen et al. (2024) `priorsense` power-scaling sensitivity.
@@ -148,6 +152,23 @@ pub struct SampleArgs {
     pub json: bool,
 }
 
+/// Arguments for `numenomics predict`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PredictArgs {
+    /// Path to persisted `.numfit` artifact.
+    pub fit: PathBuf,
+    /// Path to out-of-sample JSON newdata file.
+    pub newdata: PathBuf,
+    /// Prediction quantity (`linpred`, `epred`, or `predict`).
+    pub kind: PredictKind,
+    /// Allow fresh random-effect draws for unseen `Set`-dim groups.
+    pub allow_new_levels: bool,
+    /// Base PRNG seed (default `42`).
+    pub seed: u64,
+    /// Emit structured JSON output.
+    pub json: bool,
+}
+
 /// Arguments for `numenomics loo`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LooArgs {
@@ -183,6 +204,8 @@ pub struct SbcArgs {
     pub model: Option<String>,
     /// Number of SBC simulation replications (default `24`).
     pub sims: usize,
+    /// Calibration mode (`prior` or data-conditioned `posterior`).
+    pub mode: SbcMode,
     /// Number of Markov chains per simulation (default `2`).
     pub chains: usize,
     /// Warmup iterations per chain (default `80`).
@@ -248,6 +271,7 @@ pub fn run_cli_with_stdin(args: &[String], stdin_text: Option<&str>) -> Result<S
         Command::Fmt(a) => cmd_fmt(&a, stdin_text),
         Command::Explain(a) => cmd_explain(&a),
         Command::Sample(a) => cmd_sample(&a),
+        Command::Predict(a) => cmd_predict(&a),
         Command::Loo(a) => cmd_loo(&a),
         Command::Priorsense(a) => cmd_priorsense(&a),
         Command::Sbc(a) => cmd_sbc(&a),
@@ -272,6 +296,7 @@ pub fn parse_command(args: &[String]) -> Result<Command, String> {
         "fmt" => Ok(Command::Fmt(parse_fmt(rest)?)),
         "explain" => Ok(Command::Explain(parse_explain(rest)?)),
         "sample" => Ok(Command::Sample(parse_sample(rest)?)),
+        "predict" => Ok(Command::Predict(parse_predict(rest)?)),
         "loo" => Ok(Command::Loo(parse_loo(rest)?)),
         "priorsense" => Ok(Command::Priorsense(parse_priorsense(rest)?)),
         "sbc" => Ok(Command::Sbc(parse_sbc(rest)?)),
@@ -1316,6 +1341,66 @@ fn cmd_sample(args: &SampleArgs) -> Result<String, String> {
     Ok(out)
 }
 
+fn cmd_predict(args: &PredictArgs) -> Result<String, String> {
+    let fit = NumFit::load(&args.fit)?;
+    let model = compile_source(
+        &fit.num_source,
+        &ModuleRegistry::new(),
+        Some(&fit.model_name),
+    )
+    .map_err(|e| e.to_string())?;
+    let raw = fs::read_to_string(&args.newdata).map_err(|e| {
+        format!(
+            "failed to read newdata file `{}`: {e}",
+            args.newdata.display()
+        )
+    })?;
+    let val: Value = serde_json::from_str(&raw).map_err(|e| {
+        format!(
+            "failed to parse JSON newdata `{}`: {e}",
+            args.newdata.display()
+        )
+    })?;
+    let mut newdata = PredictData::from_json_value(&val, &model)?;
+    newdata.allow_new_levels = args.allow_new_levels;
+    let pred = predict_with_kind(&fit, &newdata, args.kind, args.seed)?;
+    if args.json {
+        return serde_json::to_string_pretty(&pred)
+            .map_err(|e| format!("JSON serialization failed: {e}"));
+    }
+
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "Prediction ({}): {} ({})",
+        pred.kind, pred.model_name, pred.observed_var
+    );
+    let _ = writeln!(
+        out,
+        "  Draws: {}  |  Obs: {}  |  Seen groups: {}  |  Unseen groups drawn: {}",
+        pred.n_draws, pred.n_obs, pred.n_seen_groups, pred.n_unseen_groups_drawn
+    );
+    out.push('\n');
+    let _ = writeln!(
+        out,
+        "{:>5} | {:>10} | {:>10} | {:>10} | {:>10} | {:>10}",
+        "obs", "mean", "sd", "q05", "q50", "q95"
+    );
+    let _ = writeln!(
+        out,
+        "{:-<5}-+-{:-<10}-+-{:-<10}-+-{:-<10}-+-{:-<10}-+-{:-<10}",
+        "", "", "", "", "", ""
+    );
+    for row in &pred.summaries {
+        let _ = writeln!(
+            out,
+            "{:>5} | {:>10.4} | {:>10.4} | {:>10.4} | {:>10.4} | {:>10.4}",
+            row.obs_index, row.mean, row.sd, row.q05, row.q50, row.q95
+        );
+    }
+    Ok(out)
+}
+
 fn cmd_loo(args: &LooArgs) -> Result<String, String> {
     let fit = NumFit::load(&args.fit)?;
     let model = compile_source(
@@ -1354,8 +1439,28 @@ pub(crate) fn sbc_model_json(
     model: &Model,
     bound: &BoundData,
     cfg: &SbcConfig,
+    mode: SbcMode,
 ) -> Result<(SbcReport, Value), String> {
-    let report = run_sbc(model, bound, cfg)?;
+    let report = match mode {
+        SbcMode::Prior => run_sbc(model, bound, cfg)?,
+        SbcMode::Posterior => {
+            if !cfg.primed_bounds.is_empty() {
+                return Err(
+                    "primed_bounds is only supported in prior SBC mode (`--mode prior`)".to_owned(),
+                );
+            }
+            let post_cfg = PosteriorSbcConfig {
+                n_sims: cfg.n_sims,
+                baseline_sample: cfg.sample.clone(),
+                refit_sample: cfg.sample.clone(),
+                optimize_level: cfg.optimize_level,
+                include_joint_log_lik: cfg.include_joint_log_lik,
+                max_tracked_params: cfg.max_tracked_params,
+                log_gamma_threshold: cfg.log_gamma_threshold,
+            };
+            run_posterior_sbc(model, bound, &post_cfg)?
+        }
+    };
     let doc = serde_json::to_value(&report)
         .map_err(|e| format!("failed to serialize SBC report JSON: {e}"))?;
     Ok((report, doc))
@@ -1375,7 +1480,7 @@ fn cmd_sbc(args: &SbcArgs) -> Result<String, String> {
         ..SbcConfig::default()
     };
 
-    let (report, doc) = sbc_model_json(&model, &bound, &cfg)?;
+    let (report, doc) = sbc_model_json(&model, &bound, &cfg, args.mode)?;
     let text = if args.json {
         serde_json::to_string_pretty(&doc).map_err(|e| format!("JSON serialization failed: {e}"))?
     } else {
@@ -2321,6 +2426,57 @@ fn parse_sample(args: &[String]) -> Result<SampleArgs, String> {
     })
 }
 
+fn parse_predict(args: &[String]) -> Result<PredictArgs, String> {
+    let mut fit: Option<PathBuf> = None;
+    let mut newdata: Option<PathBuf> = None;
+    let mut kind = PredictKind::Predict;
+    let mut allow_new_levels = true;
+    let mut seed = 42u64;
+    let mut json = false;
+    let mut i = 0;
+
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--json" {
+            json = true;
+            i += 1;
+        } else if arg == "--allow-new-levels" {
+            allow_new_levels = true;
+            i += 1;
+        } else if arg == "--no-allow-new-levels" {
+            allow_new_levels = false;
+            i += 1;
+        } else if let Some(val) = consume_flag_value(args, &mut i, "--newdata")? {
+            newdata = Some(PathBuf::from(val));
+        } else if let Some(val) = consume_flag_value(args, &mut i, "--kind")? {
+            kind = PredictKind::parse(val)?;
+        } else if let Some(val) = consume_flag_value(args, &mut i, "--seed")? {
+            seed = val
+                .parse()
+                .map_err(|_| format!("invalid `--seed` value `{val}`"))?;
+        } else if arg.starts_with('-') {
+            return Err(format!("unknown flag `{arg}` for `predict`"));
+        } else if fit.is_none() {
+            fit = Some(PathBuf::from(arg));
+            i += 1;
+        } else {
+            return Err(format!(
+                "unexpected positional argument `{arg}` for `predict`"
+            ));
+        }
+    }
+
+    Ok(PredictArgs {
+        fit: fit.ok_or_else(|| "missing <fit.numfit> for `predict`".to_owned())?,
+        newdata: newdata
+            .ok_or_else(|| "missing required `--newdata <data.json>` for `predict`".to_owned())?,
+        kind,
+        allow_new_levels,
+        seed,
+        json,
+    })
+}
+
 fn parse_loo(args: &[String]) -> Result<LooArgs, String> {
     let mut fit: Option<PathBuf> = None;
     let mut data: Option<PathBuf> = None;
@@ -2394,11 +2550,24 @@ fn parse_priorsense(args: &[String]) -> Result<PriorsenseArgs, String> {
     })
 }
 
+fn parse_sbc_mode(val: &str) -> Result<SbcMode, String> {
+    if val.eq_ignore_ascii_case("prior") {
+        Ok(SbcMode::Prior)
+    } else if val.eq_ignore_ascii_case("posterior") {
+        Ok(SbcMode::Posterior)
+    } else {
+        Err(format!(
+            "invalid `--mode` value `{val}` (expected `prior` or `posterior`)"
+        ))
+    }
+}
+
 fn parse_sbc(args: &[String]) -> Result<SbcArgs, String> {
     let mut file: Option<PathBuf> = None;
     let mut data: Option<PathBuf> = None;
     let mut model: Option<String> = None;
     let mut sims = 24usize;
+    let mut mode = SbcMode::Prior;
     let mut chains = 2usize;
     let mut warmup = 80usize;
     let mut draws = 80usize;
@@ -2411,10 +2580,15 @@ fn parse_sbc(args: &[String]) -> Result<SbcArgs, String> {
         if arg == "--json" {
             json = true;
             i += 1;
+        } else if arg == "--posterior" {
+            mode = SbcMode::Posterior;
+            i += 1;
         } else if let Some(val) = consume_flag_value(args, &mut i, "--model")? {
             model = Some(val.to_owned());
         } else if let Some(val) = consume_flag_value(args, &mut i, "--data")? {
             data = Some(PathBuf::from(val));
+        } else if let Some(val) = consume_flag_value(args, &mut i, "--mode")? {
+            mode = parse_sbc_mode(val)?;
         } else if let Some(val) = consume_flag_value(args, &mut i, "--sims")? {
             sims = parse_usize_flag("--sims", val)?;
         } else if let Some(val) = consume_flag_value(args, &mut i, "--chains")? {
@@ -2442,6 +2616,7 @@ fn parse_sbc(args: &[String]) -> Result<SbcArgs, String> {
         data: data.ok_or_else(|| "missing required `--data <data.json>` for `sbc`".to_owned())?,
         model,
         sims,
+        mode,
         chains,
         warmup,
         draws,

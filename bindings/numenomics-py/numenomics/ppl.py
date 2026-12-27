@@ -484,8 +484,13 @@ class ModelBuilder:
         draws: int = 80,
         seed: int = 42,
         primed_bounds: dict[str, tuple[float, float] | list[float]] | None = None,
+        mode: str = "prior",
     ) -> dict[str, Any]:
-        """Run Simulation-Based Calibration (Talts / Säilynoja / Modrák + Primed-Prior SBC)."""
+        """Run Simulation-Based Calibration (Talts / Säilynoja / Modrák + Primed-Prior & Posterior SBC)."""
+        if mode not in ("prior", "posterior"):
+            raise ValueError(
+                f"invalid SBC mode {mode!r} (expected 'prior' or 'posterior')"
+            )
         source = self.export_num()
         data_json = json.dumps(data)
         primed_json = json.dumps(primed_bounds) if primed_bounds is not None else None
@@ -502,13 +507,36 @@ class ModelBuilder:
                     draws,
                     seed,
                     primed_json,
+                    mode,
                 )
             )
         if primed_bounds:
             raise RuntimeError(
                 "primed_bounds requires the compiled `numenomics._numenomics` native extension"
             )
-        return _cli_sbc(source, data, self.name, sims, chains, warmup, draws, seed)
+        return _cli_sbc(
+            source, data, self.name, sims, chains, warmup, draws, seed, mode=mode
+        )
+
+    def posterior_sbc(
+        self,
+        data: dict[str, Any],
+        sims: int = 24,
+        chains: int = 2,
+        warmup: int = 80,
+        draws: int = 80,
+        seed: int = 42,
+    ) -> dict[str, Any]:
+        """Run data-conditioned Posterior SBC (Säilynoja et al. 2025)."""
+        return self.sbc(
+            data,
+            sims=sims,
+            chains=chains,
+            warmup=warmup,
+            draws=draws,
+            seed=seed,
+            mode="posterior",
+        )
 
     def audit(self, data: dict[str, Any]) -> dict[str, Any]:
         """Replay rewrite certificates and run differential Bayes-factorization audit."""
@@ -627,18 +655,64 @@ class NumFit:
         self,
         newdata: dict[str, Any],
         *,
+        allow_new_levels: bool = True,
         seed: int = 42,
-        allow_new_levels: bool | None = None,
+        kind: str = "predict",
     ) -> dict[str, Any]:
-        """Evaluate out-of-sample posterior predictive draws (supporting unseen `Set` levels)."""
-        payload = dict(newdata)
-        if allow_new_levels is not None:
-            payload["allow_new_levels"] = bool(allow_new_levels)
+        """Evaluate out-of-sample predictions (`linpred`, `epred`, or `predict`)."""
+        if kind not in ("linpred", "epred", "predict"):
+            raise ValueError(
+                f"invalid predict kind {kind!r} (expected 'linpred', 'epred', or 'predict')"
+            )
         native = _native_module()
         if native is not None and hasattr(native, "ppl_predict"):
-            return json.loads(native.ppl_predict(self.to_json(), json.dumps(payload), seed))
-        raise RuntimeError(
-            "out-of-sample predict() requires the compiled `numenomics._numenomics` native extension"
+            return json.loads(
+                native.ppl_predict(
+                    self.to_json(),
+                    json.dumps(newdata),
+                    bool(allow_new_levels),
+                    int(seed),
+                    kind,
+                )
+            )
+        return _cli_predict(
+            self, newdata, allow_new_levels=allow_new_levels, seed=seed, kind=kind
+        )
+
+    def posterior_linpred(
+        self,
+        newdata: dict[str, Any],
+        *,
+        allow_new_levels: bool = True,
+        seed: int = 42,
+    ) -> dict[str, Any]:
+        """Return linear-predictor draws on the link scale (`kind='linpred'`)."""
+        return self.predict(
+            newdata, allow_new_levels=allow_new_levels, seed=seed, kind="linpred"
+        )
+
+    def posterior_epred(
+        self,
+        newdata: dict[str, Any],
+        *,
+        allow_new_levels: bool = True,
+        seed: int = 42,
+    ) -> dict[str, Any]:
+        """Return expected posterior predictive draws on the response scale (`kind='epred'`)."""
+        return self.predict(
+            newdata, allow_new_levels=allow_new_levels, seed=seed, kind="epred"
+        )
+
+    def posterior_predict(
+        self,
+        newdata: dict[str, Any],
+        *,
+        allow_new_levels: bool = True,
+        seed: int = 42,
+    ) -> dict[str, Any]:
+        """Return posterior predictive draws including observation noise (`kind='predict'`)."""
+        return self.predict(
+            newdata, allow_new_levels=allow_new_levels, seed=seed, kind="predict"
         )
 
     def loo(self, data: dict[str, Any]) -> dict[str, Any]:
@@ -828,6 +902,8 @@ def _cli_sbc(
     warmup: int,
     draws: int,
     seed: int,
+    *,
+    mode: str = "prior",
 ) -> dict[str, Any]:
     with tempfile.TemporaryDirectory() as tmp:
         src_path = Path(tmp) / "model.num"
@@ -839,6 +915,8 @@ def _cli_sbc(
             str(src_path),
             "--data",
             str(data_path),
+            "--mode",
+            mode,
             "--sims",
             str(sims),
             "--chains",
@@ -854,6 +932,34 @@ def _cli_sbc(
         if model_name:
             args.extend(["--model", model_name])
         return json.loads(_run_cli(args, allow_nonzero_json=True))
+
+
+def _cli_predict(
+    fit: NumFit,
+    newdata: dict[str, Any],
+    *,
+    allow_new_levels: bool = True,
+    seed: int = 42,
+    kind: str = "predict",
+) -> dict[str, Any]:
+    with tempfile.TemporaryDirectory() as tmp:
+        fit_path = Path(tmp) / "fit.numfit"
+        newdata_path = Path(tmp) / "newdata.json"
+        fit.save(fit_path)
+        newdata_path.write_text(json.dumps(newdata), encoding="utf-8")
+        args = [
+            "predict",
+            str(fit_path),
+            "--newdata",
+            str(newdata_path),
+            "--kind",
+            kind,
+            "--allow-new-levels" if allow_new_levels else "--no-allow-new-levels",
+            "--seed",
+            str(seed),
+            "--json",
+        ]
+        return json.loads(_run_cli(args))
 
 
 def _cli_loo(fit: NumFit, data: dict[str, Any]) -> dict[str, Any]:

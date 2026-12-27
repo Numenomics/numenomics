@@ -627,7 +627,7 @@ sample_num <- function(
   .num_wrap_numfit(as.character(.num_to_json(artifact)))
 }
 
-#' Run Simulation-Based Calibration (Talts / Säilynoja / Modrák + Primed-Prior SBC)
+#' Run Simulation-Based Calibration (Talts / Säilynoja / Modrák + Primed-Prior & Posterior SBC)
 #'
 #' @param model A `numenomics_model` or a `.num` character string.
 #' @param data Named list of bound data and dimension sizes.
@@ -638,6 +638,7 @@ sample_num <- function(
 #' @param seed Deterministic root PRNG seed (default `42`).
 #' @param primed_bounds Optional named list mapping parameter name (or `name[k]`)
 #'   to a length-2 numeric vector `c(lo, hi)` for Primed-Prior SBC (`2408.06504`).
+#' @param mode Calibration mode: `"prior"` (default) or data-conditioned `"posterior"`.
 #' @return Parsed JSON SBC report list.
 #' @export
 sbc_num <- function(
@@ -648,7 +649,9 @@ sbc_num <- function(
     warmup = 80L,
     draws = 80L,
     seed = 42,
-    primed_bounds = NULL) {
+    primed_bounds = NULL,
+    mode = c("prior", "posterior")) {
+  mode <- match.arg(mode)
   src <- .num_as_source(model)
   mname <- .num_infer_model_name(model, NULL)
   data_json <- as.character(.num_to_json(data))
@@ -664,7 +667,8 @@ sbc_num <- function(
       as.numeric(warmup),
       as.numeric(draws),
       as.numeric(seed),
-      pb_json
+      pb_json,
+      mode
     )))
   }
   if (!is.null(primed_bounds) && length(primed_bounds) > 0L) {
@@ -681,6 +685,7 @@ sbc_num <- function(
   args <- c(
     "sbc", tf,
     "--data", df,
+    "--mode", mode,
     "--sims", as.character(as.integer(sims)),
     "--chains", as.character(as.integer(chains)),
     "--warmup", as.character(as.integer(warmup)),
@@ -690,6 +695,37 @@ sbc_num <- function(
   )
   if (!is.null(mname)) args <- c(args, "--model", mname)
   .num_from_json(.num_run_cli(args, allow_nonzero_json = TRUE))
+}
+
+#' Run data-conditioned Posterior SBC (Säilynoja et al. 2025)
+#'
+#' @param model A `numenomics_model` or a `.num` character string.
+#' @param data Named list of observed data and dimension sizes.
+#' @param sims Number of Posterior SBC simulation replications (default `24L`).
+#' @param chains Number of Markov chains per simulation (default `2L`).
+#' @param warmup Warmup iterations per chain (default `80L`).
+#' @param draws Post-warmup draws per chain (default `80L`).
+#' @param seed Deterministic root PRNG seed (default `42`).
+#' @return Parsed JSON SBC report list with `mode = "posterior"`.
+#' @export
+posterior_sbc <- function(
+    model,
+    data,
+    sims = 24L,
+    chains = 2L,
+    warmup = 80L,
+    draws = 80L,
+    seed = 42) {
+  sbc_num(
+    model = model,
+    data = data,
+    sims = sims,
+    chains = chains,
+    warmup = warmup,
+    draws = draws,
+    seed = seed,
+    mode = "posterior"
+  )
 }
 
 .num_fit_to_json <- function(fit) {
@@ -853,39 +889,144 @@ load_numfit <- function(path) {
   .num_wrap_numfit(raw_json)
 }
 
-#' Out-of-sample posterior predictive simulation from a `numfit` artifact
+#' Out-of-sample posterior prediction from a `numfit` artifact
 #'
 #' @param fit A `numfit` object.
 #' @param newdata Named list of new covariate/index/dimension bindings.
 #' @param seed Deterministic Philox PRNG seed (default `42`).
 #' @param allow_new_levels Optional logical override enabling fresh random-effect
 #'   draws for unseen `Set`-dim group indices.
-#' @return Parsed posterior predictive result list (`summaries`, `draws`,
+#' @param kind Prediction quantity: `"predict"` (default), `"epred"`, or `"linpred"`.
+#' @return Parsed posterior predictive result list (`kind`, `summaries`, `draws`,
 #'   `n_seen_groups`, `n_unseen_groups_drawn`, ...).
 #' @export
-predict_numfit <- function(fit, newdata, seed = 42, allow_new_levels = NULL) {
+predict_numfit <- function(
+    fit,
+    newdata,
+    seed = 42,
+    allow_new_levels = NULL,
+    kind = c("predict", "epred", "linpred")) {
   if (!inherits(fit, "numfit")) {
     stop("predict_numfit() expects a `numfit` object", call. = FALSE)
   }
+  kind <- match.arg(kind)
   nd <- newdata
   if (!is.null(allow_new_levels)) {
     nd$allow_new_levels <- isTRUE(allow_new_levels)
   }
-  fit_json <- if (!is.null(fit$raw_json) && nzchar(fit$raw_json)) {
-    fit$raw_json
-  } else {
-    stripped <- unclass(fit)
-    stripped$raw_json <- NULL
-    as.character(.num_to_json(stripped))
-  }
   fn <- .num_native_fn("numenomics_ppl_predict")
-  if (is.null(fn)) {
-    stop(
-      "predict_numfit() requires the compiled `numenomics` native extendr library",
-      call. = FALSE
-    )
+  if (!is.null(fn)) {
+    return(.num_from_json(fn(
+      .num_fit_to_json(fit),
+      as.character(.num_to_json(nd)),
+      as.numeric(seed),
+      kind
+    )))
   }
-  .num_from_json(fn(fit_json, as.character(.num_to_json(nd)), as.numeric(seed)))
+  ff <- tempfile(fileext = ".numfit")
+  df <- tempfile(fileext = ".json")
+  on.exit(unlink(c(ff, df)), add = TRUE)
+  save_numfit(fit, ff)
+  writeLines(as.character(.num_to_json(nd)), df, useBytes = TRUE)
+  allow_flag <- if (identical(allow_new_levels, FALSE)) {
+    "--no-allow-new-levels"
+  } else {
+    "--allow-new-levels"
+  }
+  args <- c(
+    "predict", ff,
+    "--newdata", df,
+    "--kind", kind,
+    allow_flag,
+    "--seed", as.character(as.numeric(seed)),
+    "--json"
+  )
+  .num_from_json(.num_run_cli(args))
+}
+
+#' S3 `predict()` method for `numfit` objects
+#'
+#' @param object A `numfit` object.
+#' @param newdata Named list of new covariate/index/dimension bindings.
+#' @param allow_new_levels Logical enabling fresh random-effect draws for unseen
+#'   `Set`-dim levels (default `TRUE`).
+#' @param seed Deterministic Philox PRNG seed (default `42L`).
+#' @param kind Prediction quantity: `"predict"` (default), `"epred"`, or `"linpred"`.
+#' @param ... Unused; present for S3 generic compatibility.
+#' @return Parsed prediction result list from [predict_numfit()].
+#' @export
+predict.numfit <- function(
+    object,
+    newdata,
+    allow_new_levels = TRUE,
+    seed = 42L,
+    kind = c("predict", "epred", "linpred"),
+    ...) {
+  kind <- match.arg(kind)
+  predict_numfit(
+    fit = object,
+    newdata = newdata,
+    seed = seed,
+    allow_new_levels = allow_new_levels,
+    kind = kind
+  )
+}
+
+#' Posterior draws of the linear predictor (`kind = "linpred"`)
+#'
+#' @param fit A `numfit` object.
+#' @param newdata Named list of new covariate/index/dimension bindings.
+#' @param allow_new_levels Logical enabling fresh random-effect draws for unseen
+#'   `Set`-dim levels (default `TRUE`).
+#' @param seed Deterministic Philox PRNG seed (default `42L`).
+#' @return Parsed prediction result list with `kind = "linpred"`.
+#' @export
+posterior_linpred <- function(fit, newdata, allow_new_levels = TRUE, seed = 42L) {
+  predict_numfit(
+    fit = fit,
+    newdata = newdata,
+    seed = seed,
+    allow_new_levels = allow_new_levels,
+    kind = "linpred"
+  )
+}
+
+#' Posterior draws of the expected response (`kind = "epred"`)
+#'
+#' @param fit A `numfit` object.
+#' @param newdata Named list of new covariate/index/dimension bindings.
+#' @param allow_new_levels Logical enabling fresh random-effect draws for unseen
+#'   `Set`-dim levels (default `TRUE`).
+#' @param seed Deterministic Philox PRNG seed (default `42L`).
+#' @return Parsed prediction result list with `kind = "epred"`.
+#' @export
+posterior_epred <- function(fit, newdata, allow_new_levels = TRUE, seed = 42L) {
+  predict_numfit(
+    fit = fit,
+    newdata = newdata,
+    seed = seed,
+    allow_new_levels = allow_new_levels,
+    kind = "epred"
+  )
+}
+
+#' Posterior predictive draws including observation noise (`kind = "predict"`)
+#'
+#' @param fit A `numfit` object.
+#' @param newdata Named list of new covariate/index/dimension bindings.
+#' @param allow_new_levels Logical enabling fresh random-effect draws for unseen
+#'   `Set`-dim levels (default `TRUE`).
+#' @param seed Deterministic Philox PRNG seed (default `42L`).
+#' @return Parsed prediction result list with `kind = "predict"`.
+#' @export
+posterior_predict <- function(fit, newdata, allow_new_levels = TRUE, seed = 42L) {
+  predict_numfit(
+    fit = fit,
+    newdata = newdata,
+    seed = seed,
+    allow_new_levels = allow_new_levels,
+    kind = "predict"
+  )
 }
 
 #' Translate a Stan or `brms` `.stan` program into canonical `.num` source

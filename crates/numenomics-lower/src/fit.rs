@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::PI;
+use std::fmt;
 use std::fs;
 use std::path::Path;
 
@@ -492,9 +493,54 @@ pub struct PredictObsSummary {
     pub q95: f64,
 }
 
-/// Output of [`predict_out_of_sample`].
+/// Prediction target scale for posterior predictive evaluation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PredictKind {
+    /// Linear predictor `eta` on the link scale (no inverse link, no observation noise).
+    Linpred,
+    /// Expected value `E[y | theta]` on the response scale (inverse link applied, no noise).
+    Epred,
+    /// Full posterior predictive draw `y_new ~ p(y | theta)` (inverse link plus observation noise).
+    #[default]
+    Predict,
+}
+
+impl PredictKind {
+    /// Parses a prediction kind string (`"linpred"`, `"epred"`, or `"predict"`,
+    /// case-insensitive).
+    ///
+    /// # Errors
+    /// Returns an error string if `raw` does not name one of the three supported modes.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "linpred" => Ok(Self::Linpred),
+            "epred" => Ok(Self::Epred),
+            "predict" => Ok(Self::Predict),
+            other => Err(format!(
+                "unknown predict kind `{other}` (expected `linpred`, `epred`, or `predict`)"
+            )),
+        }
+    }
+}
+
+impl fmt::Display for PredictKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Linpred => "linpred",
+            Self::Epred => "epred",
+            Self::Predict => "predict",
+        })
+    }
+}
+
+/// Output of [`predict_with_kind`], [`posterior_linpred`], [`posterior_epred`],
+/// [`posterior_predict`], and [`predict_out_of_sample`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PredictResult {
+    /// Scale of predictions (`linpred`, `epred`, or `predict`).
+    #[serde(default)]
+    pub kind: PredictKind,
     /// Model name.
     pub model_name: String,
     /// Primary observed variable predicted.
@@ -513,7 +559,60 @@ pub struct PredictResult {
     pub draws: Vec<Vec<f64>>,
 }
 
+/// Evaluates out-of-sample posterior linear-predictor draws (`eta` on the link scale).
+///
+/// # Errors
+/// Returns an error string if validation, compilation, binding, or evaluation fails.
+pub fn posterior_linpred(
+    fit: &NumFit,
+    newdata: &PredictData,
+    seed: u64,
+) -> Result<PredictResult, String> {
+    predict_with_kind(fit, newdata, PredictKind::Linpred, seed)
+}
+
+/// Evaluates out-of-sample expected response draws (`E[y | theta]`, noise-free).
+///
+/// # Errors
+/// Returns an error string if validation, compilation, binding, or evaluation fails.
+pub fn posterior_epred(
+    fit: &NumFit,
+    newdata: &PredictData,
+    seed: u64,
+) -> Result<PredictResult, String> {
+    predict_with_kind(fit, newdata, PredictKind::Epred, seed)
+}
+
+/// Evaluates full out-of-sample posterior predictive draws (`y_new ~ p(y | theta)`).
+///
+/// # Errors
+/// Returns an error string if validation, compilation, binding, or sampling fails.
+pub fn posterior_predict(
+    fit: &NumFit,
+    newdata: &PredictData,
+    seed: u64,
+) -> Result<PredictResult, String> {
+    predict_with_kind(fit, newdata, PredictKind::Predict, seed)
+}
+
 /// Evaluates out-of-sample posterior predictive draws from a persisted [`NumFit`].
+///
+/// Delegates to [`posterior_predict`].
+///
+/// # Errors
+/// Returns an error string if the fit has no draws, `num_source` fails to compile,
+/// unseen levels are encountered with `allow_new_levels == false`, required data
+/// bindings are missing, or distribution sampling fails.
+pub fn predict_out_of_sample(
+    fit: &NumFit,
+    newdata: &PredictData,
+    seed: u64,
+) -> Result<PredictResult, String> {
+    posterior_predict(fit, newdata, seed)
+}
+
+/// Evaluates out-of-sample predictions at the requested [`PredictKind`] scale
+/// (`Linpred`, `Epred`, or `Predict`).
 ///
 /// For any `Set`-dim group index `g < fit.dim_sizes[Dim]`, this reuses the posterior
 /// draw `alpha[g]`. When `newdata.allow_new_levels` is `true` and `newdata` contains
@@ -524,11 +623,12 @@ pub struct PredictResult {
 /// # Errors
 /// Returns an error string if the fit has no draws, `num_source` fails to compile,
 /// unseen levels are encountered with `allow_new_levels == false`, required data
-/// bindings are missing, or distribution sampling fails.
+/// bindings are missing, or distribution evaluation/sampling fails.
 #[allow(clippy::too_many_lines)]
-pub fn predict_out_of_sample(
+pub fn predict_with_kind(
     fit: &NumFit,
     newdata: &PredictData,
+    kind: PredictKind,
     seed: u64,
 ) -> Result<PredictResult, String> {
     fit.validate()?;
@@ -763,8 +863,9 @@ pub fn predict_out_of_sample(
                 for &aid in args {
                     arg_tensors.push(env.eval_expr(aid).map_err(outcome_to_string)?);
                 }
-                let sampled = sample_dist(*family, &arg_tensors, &mut rng, factor.span)?;
-                y_draw.extend_from_slice(&sampled);
+                let evaluated =
+                    eval_observed_dist(*family, &arg_tensors, kind, &mut rng, factor.span)?;
+                y_draw.extend_from_slice(&evaluated);
             }
             env.plate_indices.clear();
         }
@@ -775,6 +876,7 @@ pub fn predict_out_of_sample(
     let summaries = summarize_predictions(&draws_out, n_obs);
 
     Ok(PredictResult {
+        kind,
         model_name: fit.model_name.clone(),
         observed_var,
         n_draws: draws_out.len(),
@@ -1401,6 +1503,122 @@ fn eval_binary(op: MapOp, lhs: Scalar, rhs: Scalar, site: SourceSpan) -> Result<
     }
 }
 
+fn safe_logit(prob: f64) -> f64 {
+    let clamped = prob.clamp(1e-12, 1.0 - 1e-12);
+    (clamped / (1.0 - clamped)).ln()
+}
+
+fn scalar_tensor_arg(
+    family: DistFamily,
+    args: &[Tensor],
+    index: usize,
+    site: SourceSpan,
+) -> Result<f64, String> {
+    args.get(index)
+        .ok_or_else(|| format!("missing arg {index} for {}", family.as_str()))?
+        .to_scalar(site)
+        .and_then(|s| s.as_f64(site))
+        .map_err(outcome_to_string)
+}
+
+fn eval_observed_dist(
+    family: DistFamily,
+    args: &[Tensor],
+    kind: PredictKind,
+    rng: &mut Substream,
+    site: SourceSpan,
+) -> Result<Vec<f64>, String> {
+    match kind {
+        PredictKind::Linpred => eval_dist_linpred(family, args, site),
+        PredictKind::Epred => eval_dist_epred(family, args, site),
+        PredictKind::Predict => sample_dist(family, args, rng, site),
+    }
+}
+
+fn eval_dist_linpred(
+    family: DistFamily,
+    args: &[Tensor],
+    site: SourceSpan,
+) -> Result<Vec<f64>, String> {
+    let sarg = |idx: usize| scalar_tensor_arg(family, args, idx, site);
+    match family {
+        DistFamily::BernoulliLogit
+        | DistFamily::PoissonLog
+        | DistFamily::NegBinomial2Log
+        | DistFamily::Normal
+        | DistFamily::LogNormal
+        | DistFamily::Cauchy
+        | DistFamily::Laplace
+        | DistFamily::SkewNormal
+        | DistFamily::OrderedLogistic
+        | DistFamily::OrderedProbit
+        | DistFamily::OrderedSratio
+        | DistFamily::OrderedCratio
+        | DistFamily::OrderedAcat => Ok(vec![sarg(0)?]),
+        DistFamily::BinomialLogit | DistFamily::StudentT => Ok(vec![sarg(1)?]),
+        DistFamily::Bernoulli => Ok(vec![safe_logit(sarg(0)?)]),
+        DistFamily::Binomial => Ok(vec![safe_logit(sarg(1)?)]),
+        DistFamily::Poisson | DistFamily::NegBinomial2 => Ok(vec![sarg(0)?.max(1e-300).ln()]),
+        DistFamily::Exponential => Ok(vec![-sarg(0)?.max(1e-300).ln()]),
+        DistFamily::Gamma => Ok(vec![sarg(0)?.max(1e-300).ln() - sarg(1)?.max(1e-300).ln()]),
+        DistFamily::Beta => {
+            let alpha = sarg(0)?;
+            let beta = sarg(1)?;
+            Ok(vec![safe_logit(alpha / (alpha + beta))])
+        }
+        other => Err(format!(
+            "linpred does not yet support distribution {}",
+            other.as_str()
+        )),
+    }
+}
+
+fn eval_dist_epred(
+    family: DistFamily,
+    args: &[Tensor],
+    site: SourceSpan,
+) -> Result<Vec<f64>, String> {
+    let sarg = |idx: usize| scalar_tensor_arg(family, args, idx, site);
+    match family {
+        DistFamily::BernoulliLogit => Ok(vec![sigmoid(sarg(0)?)]),
+        DistFamily::Bernoulli
+        | DistFamily::Poisson
+        | DistFamily::NegBinomial2
+        | DistFamily::Normal
+        | DistFamily::Laplace => Ok(vec![sarg(0)?]),
+        DistFamily::BinomialLogit => Ok(vec![sarg(0)? * sigmoid(sarg(1)?)]),
+        DistFamily::Binomial => Ok(vec![sarg(0)? * sarg(1)?]),
+        DistFamily::PoissonLog | DistFamily::NegBinomial2Log => Ok(vec![sarg(0)?.exp()]),
+        DistFamily::StudentT => Ok(vec![sarg(1)?]),
+        DistFamily::LogNormal => {
+            let mu = sarg(0)?;
+            let sigma = sarg(1)?;
+            Ok(vec![(mu + 0.5 * sigma * sigma).exp()])
+        }
+        DistFamily::Beta => {
+            let alpha = sarg(0)?;
+            let beta = sarg(1)?;
+            Ok(vec![alpha / (alpha + beta)])
+        }
+        DistFamily::Gamma => Ok(vec![sarg(0)? / sarg(1)?]),
+        DistFamily::Exponential => Ok(vec![1.0 / sarg(0)?]),
+        DistFamily::OrderedLogistic => {
+            let eta = sarg(0)?;
+            let cuts = args
+                .get(1)
+                .ok_or_else(|| "missing cutpoints arg for ordered_logistic".to_owned())?
+                .to_f64_vec(site)
+                .map_err(outcome_to_string)?;
+            let expected: f64 = cuts.iter().map(|&cut| sigmoid(eta - cut)).sum();
+            Ok(vec![expected])
+        }
+        other => Err(format!(
+            "epred does not yet support distribution {}",
+            other.as_str()
+        )),
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 fn sample_dist(
     family: DistFamily,
@@ -1408,13 +1626,7 @@ fn sample_dist(
     rng: &mut Substream,
     site: SourceSpan,
 ) -> Result<Vec<f64>, String> {
-    let sarg = |i: usize| -> Result<f64, String> {
-        args.get(i)
-            .ok_or_else(|| format!("missing arg {i} for {}", family.as_str()))?
-            .to_scalar(site)
-            .and_then(|s| s.as_f64(site))
-            .map_err(outcome_to_string)
-    };
+    let sarg = |idx: usize| scalar_tensor_arg(family, args, idx, site);
 
     match family {
         DistFamily::Normal => Ok(vec![sarg(0)? + sarg(1)? * rng.normal_f64()]),
@@ -1509,6 +1721,41 @@ fn sample_dist(
         {
             #[allow(clippy::cast_precision_loss)]
             Ok(vec![sample_poisson(sarg(0)?.exp(), rng) as f64])
+        }
+        DistFamily::NegBinomial2 => {
+            let mu = sarg(0)?;
+            let phi = sarg(1)?;
+            Ok(vec![sample_neg_binomial_2(mu, phi, rng)])
+        }
+        DistFamily::NegBinomial2Log => {
+            let mu = sarg(0)?.exp();
+            let phi = sarg(1)?;
+            Ok(vec![sample_neg_binomial_2(mu, phi, rng)])
+        }
+        DistFamily::Laplace => {
+            let loc = sarg(0)?;
+            let scale = sarg(1)?;
+            let centered = rng.uniform_f64_half_open() - 0.5;
+            let draw =
+                loc - scale * centered.signum() * (1.0 - 2.0 * centered.abs()).max(1e-15).ln();
+            Ok(vec![draw])
+        }
+        DistFamily::OrderedLogistic => {
+            let eta = sarg(0)?;
+            let cuts = args
+                .get(1)
+                .ok_or_else(|| "missing cutpoints arg for ordered_logistic".to_owned())?
+                .to_f64_vec(site)
+                .map_err(outcome_to_string)?;
+            let draw = rng.uniform_f64_half_open();
+            for (cat, &cut) in cuts.iter().enumerate() {
+                if draw < sigmoid(cut - eta) {
+                    #[allow(clippy::cast_precision_loss)]
+                    return Ok(vec![cat as f64]);
+                }
+            }
+            #[allow(clippy::cast_precision_loss)]
+            Ok(vec![cuts.len() as f64])
         }
         DistFamily::Categorical => {
             let probs = args[0].to_f64_vec(site).map_err(outcome_to_string)?;
@@ -1639,5 +1886,16 @@ fn sample_poisson(lambda: f64, rng: &mut Substream) -> u64 {
     #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
     {
         draw.max(0.0).round() as u64
+    }
+}
+
+fn sample_neg_binomial_2(mu: f64, phi: f64, rng: &mut Substream) -> f64 {
+    if !mu.is_finite() || mu <= 0.0 || !phi.is_finite() || phi <= 0.0 {
+        return 0.0;
+    }
+    let lambda = sample_gamma(phi, phi / mu, rng);
+    #[allow(clippy::cast_precision_loss)]
+    {
+        sample_poisson(lambda, rng) as f64
     }
 }

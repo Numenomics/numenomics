@@ -24,13 +24,15 @@ pub use effects::{
     Condition, PointwiseLogLik, PointwiseLogLikResult, PriorPredictive, PriorPredictiveSample,
 };
 pub use fit::{
-    FitParamSummary, NUMFIT_SCHEMA_VERSION, NumFit, PredictData, PredictObsSummary, PredictResult,
-    predict_out_of_sample,
+    FitParamSummary, NUMFIT_SCHEMA_VERSION, NumFit, PredictData, PredictKind, PredictObsSummary,
+    PredictResult, posterior_epred, posterior_linpred, posterior_predict, predict_out_of_sample,
+    predict_with_kind,
 };
 pub use loo::{
     DEFAULT_POWER_SCALE_ALPHA, LooCompareRow, LooResult, PowerScaleParam, PowerScaleResult,
     compute_loo, loo_compare, power_scale_sensitivity, stacking_weights,
 };
 pub use sbc::{
-    JOINT_LOG_LIK_NAME, SbcConfig, SbcQuantityResult, SbcReport, evaluate_sbc_ranks, run_sbc,
+    JOINT_LOG_LIK_NAME, PosteriorSbcConfig, SbcConfig, SbcMode, SbcQuantityResult, SbcReport,
+    evaluate_sbc_ranks, run_posterior_sbc, run_sbc,
 };

@@ -32,9 +32,9 @@ use numenomics_engine::{
     run_jet_sheaf_local, run_nuts_local_with_config, run_nuts_parallel,
 };
 use numenomics_lower::{
-    DEFAULT_POWER_SCALE_ALPHA, LooResult, NumFit, PredictData, SampleConfig, SbcConfig,
-    compute_loo, loo_compare, power_scale_sensitivity, predict_out_of_sample, run_sbc,
-    sample_posterior, stacking_weights,
+    DEFAULT_POWER_SCALE_ALPHA, LooResult, NumFit, PosteriorSbcConfig, PredictData, PredictKind,
+    SampleConfig, SbcConfig, SbcMode, compute_loo, loo_compare, power_scale_sensitivity,
+    predict_with_kind, run_posterior_sbc, run_sbc, sample_posterior, stacking_weights,
 };
 use numenomics_model::{
     Atom, BijectorKind, DecisionStatus, DimId, Dtype, ExprId, ExprKind, Literal, Model, Outcome,
@@ -1157,9 +1157,9 @@ fn ppl_parse_primed_bounds(json: &str) -> Result<BTreeMap<String, (f64, f64)>, S
     Ok(bounds)
 }
 
-/// Run Simulation-Based Calibration (Talts / Säilynoja / Modrák + Primed-Prior SBC).
+/// Run Simulation-Based Calibration (Talts / Säilynoja / Modrák + Primed-Prior & Posterior SBC).
 #[pyfunction]
-#[pyo3(signature = (source, data_json, model=None, sims=24, chains=2, warmup=80, draws=80, seed=42, primed_bounds_json=None))]
+#[pyo3(signature = (source, data_json, model=None, sims=24, chains=2, warmup=80, draws=80, seed=42, primed_bounds_json=None, mode="prior"))]
 #[allow(clippy::too_many_arguments)]
 fn ppl_sbc(
     py: Python<'_>,
@@ -1172,7 +1172,17 @@ fn ppl_sbc(
     draws: usize,
     seed: u64,
     primed_bounds_json: Option<&str>,
+    mode: &str,
 ) -> PyResult<String> {
+    let sbc_mode = if mode.eq_ignore_ascii_case("prior") {
+        SbcMode::Prior
+    } else if mode.eq_ignore_ascii_case("posterior") {
+        SbcMode::Posterior
+    } else {
+        return Err(PyValueError::new_err(format!(
+            "invalid SBC mode `{mode}`; expected \"prior\" or \"posterior\""
+        )));
+    };
     py.detach(|| {
         let m = compile_source(source, &ModuleRegistry::new(), model)
             .map_err(|e| PyValueError::new_err(e.to_string()))?;
@@ -1181,18 +1191,37 @@ fn ppl_sbc(
             Some(raw) => ppl_parse_primed_bounds(raw).map_err(PyValueError::new_err)?,
             None => BTreeMap::new(),
         };
-        let cfg = SbcConfig {
-            n_sims: sims,
-            sample: SampleConfig {
-                n_chains: chains,
-                n_warmup: warmup,
-                n_draws: draws,
-                seed,
-            },
-            primed_bounds,
-            ..SbcConfig::default()
+        let sample = SampleConfig {
+            n_chains: chains,
+            n_warmup: warmup,
+            n_draws: draws,
+            seed,
         };
-        let report = run_sbc(&m, &bound, &cfg).map_err(PyRuntimeError::new_err)?;
+        let report = match sbc_mode {
+            SbcMode::Prior => {
+                let cfg = SbcConfig {
+                    n_sims: sims,
+                    sample,
+                    primed_bounds,
+                    ..SbcConfig::default()
+                };
+                run_sbc(&m, &bound, &cfg).map_err(PyRuntimeError::new_err)?
+            }
+            SbcMode::Posterior => {
+                if !primed_bounds.is_empty() {
+                    return Err(PyValueError::new_err(
+                        "primed_bounds is only supported in prior SBC mode (mode=\"prior\")",
+                    ));
+                }
+                let post_cfg = PosteriorSbcConfig {
+                    n_sims: sims,
+                    baseline_sample: sample.clone(),
+                    refit_sample: sample,
+                    ..PosteriorSbcConfig::default()
+                };
+                run_posterior_sbc(&m, &bound, &post_cfg).map_err(PyRuntimeError::new_err)?
+            }
+        };
         serde_json::to_string(&report).map_err(|e| PyRuntimeError::new_err(e.to_string()))
     })
 }
@@ -1249,10 +1278,18 @@ fn ppl_import_stan(
     serde_json::to_string(&doc).map_err(|e| PyRuntimeError::new_err(e.to_string()))
 }
 
-/// Run out-of-sample posterior predictive simulation from a serialized `numfit/v1` artifact.
+/// Run out-of-sample posterior prediction (`linpred`, `epred`, or `predict`) from a `numfit/v1` artifact.
 #[pyfunction]
-#[pyo3(signature = (fit_json, newdata_json, seed=42))]
-fn ppl_predict(py: Python<'_>, fit_json: &str, newdata_json: &str, seed: u64) -> PyResult<String> {
+#[pyo3(signature = (fit_json, newdata_json, allow_new_levels=true, seed=42, kind="predict"))]
+fn ppl_predict(
+    py: Python<'_>,
+    fit_json: &str,
+    newdata_json: &str,
+    allow_new_levels: bool,
+    seed: u64,
+    kind: &str,
+) -> PyResult<String> {
+    let pred_kind = PredictKind::parse(kind).map_err(PyValueError::new_err)?;
     py.detach(|| {
         let fit = NumFit::from_json_str(fit_json).map_err(PyValueError::new_err)?;
         let m = compile_source(
@@ -1261,9 +1298,11 @@ fn ppl_predict(py: Python<'_>, fit_json: &str, newdata_json: &str, seed: u64) ->
             Some(&fit.model_name),
         )
         .map_err(|e| PyValueError::new_err(e.to_string()))?;
-        let newdata =
+        let mut newdata =
             PredictData::from_json_str(newdata_json, &m).map_err(PyValueError::new_err)?;
-        let pred = predict_out_of_sample(&fit, &newdata, seed).map_err(PyRuntimeError::new_err)?;
+        newdata.allow_new_levels = allow_new_levels;
+        let pred =
+            predict_with_kind(&fit, &newdata, pred_kind, seed).map_err(PyRuntimeError::new_err)?;
         serde_json::to_string(&pred).map_err(|e| PyRuntimeError::new_err(e.to_string()))
     })
 }
