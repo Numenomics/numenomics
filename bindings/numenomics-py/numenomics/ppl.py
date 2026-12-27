@@ -819,6 +819,29 @@ class NumFit:
             )
         return _cli_priorsense(self, data, alpha)
 
+    def to_arviz(
+        self,
+        *,
+        data: dict[str, Any] | None = None,
+        coords: dict[str, Any] | None = None,
+        dims: dict[str, Any] | None = None,
+        log_likelihood: dict[str, Any] | None = None,
+        observed_data: dict[str, Any] | None = None,
+        sample_stats: dict[str, Any] | None = None,
+    ) -> Any:
+        """Convert this `NumFit` artifact into an `arviz.InferenceData` object."""
+        from .arviz import to_arviz
+
+        return to_arviz(
+            self,
+            data=data,
+            coords=coords,
+            dims=dims,
+            log_likelihood=log_likelihood,
+            observed_data=observed_data,
+            sample_stats=sample_stats,
+        )
+
     def __repr__(self) -> str:
         return (
             f"NumFit(model={self.model_name!r}, hash={self.model_hash[:12]!r}, "

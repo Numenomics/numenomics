@@ -1,0 +1,146 @@
+name: Bindings Integration
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "bindings/**"
+      - ".github/workflows/bindings-integration.yml"
+  pull_request:
+    paths:
+      - "bindings/**"
+      - ".github/workflows/bindings-integration.yml"
+  schedule:
+    - cron: "17 4 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: bindings-integration-${{ github.event_name == 'push' && 'main' || github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: "-D warnings"
+
+jobs:
+  python-integration:
+    name: Python Ecosystem Integration (PyMC / Bambi / NumPyro / JAX / ArviZ)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            bindings/numenomics-py -> bindings/numenomics-py/target
+          shared-key: "bindings-py-integration"
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Cache uv downloads
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/uv
+          key: uv-py312-${{ runner.os }}-${{ hashFiles('bindings/numenomics-py/pyproject.toml') }}
+          restore-keys: |
+            uv-py312-${{ runner.os }}-
+      - name: Install uv and Python ecosystem test environment
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip uv
+          uv venv .venv-integration --python 3.12
+          uv pip install --python .venv-integration/bin/python \
+            "numpy>=1.26" \
+            "jax" \
+            "jaxlib" \
+            "numpyro" \
+            "arviz>=0.18,<1.0" \
+            "matplotlib<3.11" \
+            "pymc" \
+            "bambi" \
+            "maturin>=1.14,<2.0" \
+            "pytest>=8.0"
+      - name: Clippy & rustfmt (numenomics-py)
+        run: |
+          set -euo pipefail
+          cargo fmt --manifest-path bindings/numenomics-py/Cargo.toml -- --check
+          cargo clippy --manifest-path bindings/numenomics-py/Cargo.toml -- -D warnings
+      - name: Build native extension with maturin
+        run: |
+          set -euo pipefail
+          cd bindings/numenomics-py
+          VIRTUAL_ENV="$GITHUB_WORKSPACE/.venv-integration" \
+            PATH="$GITHUB_WORKSPACE/.venv-integration/bin:$PATH" \
+            maturin develop --release
+      - name: Run full Python unittest suite (live PyMC, Bambi, NumPyro, JAX, ArviZ)
+        run: |
+          set -euo pipefail
+          cd bindings/numenomics-py
+          "$GITHUB_WORKSPACE/.venv-integration/bin/python" -m unittest discover -s tests -v
+
+  r-integration:
+    name: R Ecosystem Integration (testthat / posterior)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: clippy, rustfmt
+      - uses: r-lib/actions/setup-r@1e03434f9fdf4224c0fdecbfa86c12cc9505979a # v2
+        with:
+          use-public-rspm: true
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            bindings/numenomics-r/src/rust -> bindings/numenomics-r/src/rust/target
+          shared-key: "bindings-r-integration"
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Cache R integration library
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/R/numenomics-ci-lib
+          key: r-integration-${{ runner.os }}-${{ hashFiles('bindings/numenomics-r/DESCRIPTION') }}
+          restore-keys: |
+            r-integration-${{ runner.os }}-
+      - name: Install R dependencies (posterior, jsonlite, testthat)
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/R/numenomics-ci-lib"
+          Rscript -e '
+            lib <- path.expand("~/R/numenomics-ci-lib")
+            .libPaths(c(lib, .libPaths()))
+            needed <- setdiff(c("posterior", "jsonlite", "testthat"), rownames(installed.packages(lib.loc = .libPaths())))
+            if (length(needed) > 0L) {
+              install.packages(needed, lib = lib)
+            }
+          '
+      - name: Clippy & rustfmt (numenomics-r)
+        run: |
+          set -euo pipefail
+          cargo fmt --manifest-path bindings/numenomics-r/src/rust/Cargo.toml -- --check
+          cargo clippy --manifest-path bindings/numenomics-r/src/rust/Cargo.toml -- -D warnings
+      - name: Install numenomics R package and run testthat suite
+        run: |
+          set -euo pipefail
+          R CMD INSTALL --no-multiarch --with-keep.source --library="$HOME/R/numenomics-ci-lib" bindings/numenomics-r
+          Rscript -e '
+            .libPaths(c(path.expand("~/R/numenomics-ci-lib"), .libPaths()))
+            library(numenomics)
+            testthat::test_dir("bindings/numenomics-r/tests/testthat", stop_on_failure = TRUE)
+          '

@@ -26,6 +26,7 @@ numenomics-syntax = { path = "../../crates/numenomics-syntax" }
 numenomics-cert = { path = "../../crates/numenomics-cert" }
 numenomics-passes = { path = "../../crates/numenomics-passes" }
 numenomics-lower = { path = "../../crates/numenomics-lower" }
+numenomics-ref = { path = "../../crates/numenomics-ref" }
 numenomics-stan-import = { path = "../../crates/numenomics-stan-import" }
 pyo3 = { version = "0.30.1", features = ["extension-module", "abi3-py310"] }
 numpy = "0.30.0"

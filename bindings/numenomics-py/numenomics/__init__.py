@@ -1,5 +1,11 @@
 """Python bindings and declarative PPL builder for Numenomics."""
 
+from .arviz import to_arviz
+from .import_numpyro import (
+    UnsupportedNumPyroModelError,
+    from_numpyro,
+    lower_numpyro,
+)
 from .import_pymc import (
     PyMcData,
     PyMcDeterministic,
@@ -8,6 +14,7 @@ from .import_pymc import (
     PyMcRV,
     from_pymc,
 )
+from .jax_backend import sample_jax
 from .ppl import (
     BernoulliLogit,
     Beta,
@@ -100,21 +107,26 @@ __all__ = [
     "TypeSpec",
     "Uniform",
     "Unit",
+    "UnsupportedNumPyroModelError",
     "Upper",
     "diag",
     "dot",
     "exp",
     "export_num",
+    "from_numpyro",
     "from_pymc",
     "import_stan",
     "log",
     "loo_compare",
+    "lower_numpyro",
     "model",
     "ones",
     "rbf",
+    "sample_jax",
     "select",
     "sigmoid",
     "tanh",
+    "to_arviz",
     "zeros",
 ]
 
@@ -125,12 +137,15 @@ try:
         ppl_explain,
         ppl_format,
         ppl_import_stan,
+        ppl_log_density,
+        ppl_log_likelihood,
         ppl_loo,
         ppl_loo_compare,
         ppl_predict,
         ppl_priorsense,
         ppl_sample,
         ppl_sbc,
+        run_callback_nuts,
         run_coalescence_golden,
         run_importance_golden,
         run_jet_sheaf_golden,
@@ -144,12 +159,15 @@ try:
         "ppl_explain",
         "ppl_format",
         "ppl_import_stan",
+        "ppl_log_density",
+        "ppl_log_likelihood",
         "ppl_loo",
         "ppl_loo_compare",
         "ppl_predict",
         "ppl_priorsense",
         "ppl_sample",
         "ppl_sbc",
+        "run_callback_nuts",
         "run_coalescence_golden",
         "run_importance_golden",
         "run_jet_sheaf_golden",
