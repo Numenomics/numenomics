@@ -339,6 +339,8 @@ impl Target for ReducedPosteriorTarget {
 /// - every `Parameter` has **exactly one** proper normalized `Dist` prior factor whose
 ///   natural support matches the parameter's declared [`Support`] (e.g. `Normal` requires
 ///   `Support::Real`, `HalfNormal` requires `Lower(0)`, `Beta` requires `Interval(0, 1)`),
+///   whose gather indices are distinct `PlateIndex` atoms matching `factor.plates` one-to-one,
+///   and whose plate dimensions plus distribution event dimensions cover `var.ty.dims` exactly once,
 /// - the parameter prior and support-bound dependency graph is strictly acyclic (no
 ///   self-referential `x ~ normal(x, 1)` or mutual cycles `x ~ normal(y, 1); y ~ normal(x, 1)`).
 ///
@@ -424,7 +426,8 @@ pub fn audit_normalization_provenance(
             return NormalizationProvenance::Unknown;
         }
         if *role == numenomics_model::FactorRole::Latent {
-            let Some(vid) = extract_factor_target_var(model, *value) else {
+            let Some(vid) = extract_full_coverage_prior_target(model, &f.plates, *family, *value)
+            else {
                 return NormalizationProvenance::Unknown;
             };
             let Some(var) = model.var(vid) else {
@@ -815,16 +818,91 @@ fn prior_matches_declared_support(model: &Model, family: DistFamily, support: &S
     }
 }
 
-fn extract_factor_target_var(model: &Model, expr_id: numenomics_model::ExprId) -> Option<VarId> {
-    let node = model.exprs.get(expr_id)?;
-    match &node.kind {
-        ExprKind::Atom {
-            atom: Atom::Ref(vid),
-            ..
-        } => Some(*vid),
-        ExprKind::Gather { source, .. } => extract_factor_target_var(model, *source),
-        _ => None,
+fn extract_full_coverage_prior_target(
+    model: &Model,
+    plates: &[numenomics_model::DimId],
+    family: DistFamily,
+    expr_id: numenomics_model::ExprId,
+) -> Option<VarId> {
+    // 1. Unwind nested `Gather` nodes to the base `Atom::Ref(vid)`, requiring every gather
+    //    index to be `Atom::PlateIndex(dim)` matching the gathered dimension.
+    let mut gathers_outer_to_inner: Vec<(numenomics_model::DimId, usize)> = Vec::new();
+    let mut cur = expr_id;
+    let vid = loop {
+        let node = model.exprs.get(cur)?;
+        match &node.kind {
+            ExprKind::Atom {
+                atom: Atom::Ref(vid),
+                ..
+            } => break *vid,
+            ExprKind::Gather {
+                source,
+                dim,
+                axis,
+                index,
+            } => {
+                let idx_node = model.exprs.get(*index)?;
+                let ExprKind::Atom {
+                    atom: Atom::PlateIndex(idx_dim),
+                    ..
+                } = idx_node.kind
+                else {
+                    return None;
+                };
+                if idx_dim != *dim {
+                    return None;
+                }
+                gathers_outer_to_inner.push((*dim, *axis));
+                cur = *source;
+            }
+            _ => return None,
+        }
+    };
+
+    // 2. Require `factor.plates` and the gather `PlateIndex` dimensions to each be distinct
+    //    and match one-to-one (rejecting unindexed plated repeats like `plate n in N { t ~ ... }`,
+    //    repeated-index gathers like `plate k in K { t[k, k] ~ ... }`, and extra enclosing plates
+    //    like `plate n in N { t: real[K] ~ ... }`).
+    let mut plate_set = BTreeSet::new();
+    for &p in plates {
+        if !plate_set.insert(p) {
+            return None;
+        }
     }
+    let mut gather_set = BTreeSet::new();
+    for &(dim, _) in &gathers_outer_to_inner {
+        if !gather_set.insert(dim) {
+            return None;
+        }
+    }
+    if gather_set != plate_set {
+        return None;
+    }
+
+    // 3. Removing the gathered axes from `var.ty.dims` in inner-to-outer order must leave
+    //    exactly the distribution's event dimensions.
+    let var = model.var(vid)?;
+    let mut remaining_dims = var.ty.dims.clone();
+    for &(dim, axis) in gathers_outer_to_inner.iter().rev() {
+        let pos = remaining_dims
+            .iter()
+            .enumerate()
+            .filter(|&(_, &d)| d == dim)
+            .nth(axis)
+            .map(|(i, _)| i)?;
+        remaining_dims.remove(pos);
+    }
+    if remaining_dims.len() != family.event_rank() {
+        return None;
+    }
+    match (&var.ty.support, family) {
+        (Support::Simplex(d), DistFamily::Dirichlet) if remaining_dims != [*d] => return None,
+        (Support::CholCorr(d), DistFamily::LkjCorrChol) if remaining_dims != [*d, *d] => {
+            return None;
+        }
+        _ => {}
+    }
+    Some(vid)
 }
 
 /// Loads [`BoundData`] for `model` from a JSON file, supporting nested N-D row-major arrays

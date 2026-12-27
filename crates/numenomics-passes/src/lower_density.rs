@@ -2339,6 +2339,12 @@ impl<'a> LowerCtx<'a> {
             DistFamily::LkjCorrChol => {
                 let eta = args_t[0].as_scalar()?.clone();
                 let n = val_t.data.len().isqrt();
+                if n == 0 || n * n != val_t.data.len() {
+                    return Err(format!(
+                        "lkj_corr_chol expects square k*k matrix, got len {}",
+                        val_t.data.len()
+                    ));
+                }
                 let mut terms = Vec::new();
                 #[allow(clippy::cast_precision_loss)]
                 let half_km1_plus_eta = Expr::c(0.5 * ((n - 1) as f64)) + eta.clone();
@@ -2357,9 +2363,31 @@ impl<'a> LowerCtx<'a> {
                 }
                 let mut lp = sum_exprs(terms);
                 lp = self.guard_outside_neg_inf(BranchCmp::Le, eta, Expr::c(0.0), lp)?;
-                for row in 1..n {
+                // Match `numenomics-ref::math::lkj_corr_chol_logp` support checks on every row
+                // (including row 0): positive diagonal, zero upper triangle, and unit row norms.
+                for row in 0..n {
                     let diag = val_t.data[row * n + row].clone();
                     lp = self.guard_outside_neg_inf(BranchCmp::Le, diag, Expr::c(0.0), lp)?;
+                    for col in (row + 1)..n {
+                        let upper = val_t.data[row * n + col].clone();
+                        lp = self.guard_outside_neg_inf(
+                            BranchCmp::Gt,
+                            upper.abs(),
+                            Expr::c(1e-6),
+                            lp,
+                        )?;
+                    }
+                    let row_norm_sq = sum_exprs(
+                        (0..=row)
+                            .map(|col| val_t.data[row * n + col].clone().square())
+                            .collect(),
+                    );
+                    lp = self.guard_outside_neg_inf(
+                        BranchCmp::Gt,
+                        (row_norm_sq - Expr::c(1.0)).abs(),
+                        Expr::c(1e-6),
+                        lp,
+                    )?;
                 }
                 return self.emit_modified_scalar_lp(lp, modifier);
             }

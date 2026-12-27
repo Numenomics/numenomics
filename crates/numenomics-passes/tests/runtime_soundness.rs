@@ -1211,3 +1211,108 @@ model dir_alpha[K](y: real[K]) {
     };
     assert!((lp_ok - ref_ok).abs() < 1e-11);
 }
+
+#[test]
+fn p1_lkj_corr_chol_support_guards_match_ref() {
+    let reg = ModuleRegistry::new();
+    let src_obs = r"
+model lkj_obs[K](l_mat: real[K, K]) {
+    eta ~ normal(2.0, 1.0)
+    observe l_mat ~ lkj_corr_chol(eta)
+}
+";
+    let model_obs = compile_source(src_obs, &reg, Some("lkj_obs")).expect("compile lkj_obs");
+
+    // All 4 invalid observed 2x2 matrices must return OutsideSupport, matching RefInterpreter:
+    // - non-unit row 1 norm: [1, 0; 3, 0.8]
+    // - non-unit row 0 norm: [7, 0; 0.6, 0.8]
+    // - negative row 0 diag: [-1, 0; 0.6, 0.8]
+    // - non-zero upper triangle: [1, 0.5; 0.6, 0.8]
+    let invalid_cases: [(&str, [f64; 4]); 4] = [
+        ("non-unit row 1", [1.0, 0.0, 3.0, 0.8]),
+        ("non-unit row 0", [7.0, 0.0, 0.6, 0.8]),
+        ("negative L[0,0]", [-1.0, 0.0, 0.6, 0.8]),
+        ("nonzero upper triangle", [1.0, 0.5, 0.6, 0.8]),
+    ];
+    for (label, mat) in invalid_cases {
+        let plan = compile_black_box(&model_obs).expect("plan lkj_obs");
+        let data = BoundData::new()
+            .with_dim("K", 2)
+            .with_reals("l_mat", mat.to_vec());
+        let post = ReducedPosterior::bind(plan, &data).expect("bind lkj_obs");
+        let mut g = vec![0.0];
+        let got = post.evaluator().value_grad(&[2.0], &mut g);
+
+        let mut rdata = DataEnv::new();
+        rdata.dim_sizes.insert("K".into(), 2);
+        rdata.reals.insert("l_mat".into(), mat.to_vec());
+        let mut rparams = ParamEnv::new();
+        rparams.reals.insert("eta".into(), vec![2.0]);
+        let ref_out = RefInterpreter::new(&model_obs).eval_log_density(&rdata, &rparams);
+        assert_eq!(ref_out, Outcome::OutsideSupport, "ref {label}");
+        assert_eq!(
+            got,
+            Outcome::OutsideSupport,
+            "compiled lkj_corr_chol must reject {label}"
+        );
+    }
+
+    // Valid observed matrix: eta <= 0 -> OutsideSupport; eta = 2.0 -> matches RefInterpreter + FD.
+    let valid_mat = vec![1.0, 0.0, 0.6, 0.8];
+    let plan = compile_black_box(&model_obs).expect("plan valid lkj_obs");
+    let data = BoundData::new()
+        .with_dim("K", 2)
+        .with_reals("l_mat", valid_mat.clone());
+    let post = ReducedPosterior::bind(plan, &data).expect("bind valid lkj_obs");
+    let mut g = vec![0.0];
+    assert_eq!(
+        post.evaluator().value_grad(&[0.0], &mut g),
+        Outcome::OutsideSupport,
+        "eta=0 must return OutsideSupport"
+    );
+    assert_eq!(
+        post.evaluator().value_grad(&[-0.5], &mut g),
+        Outcome::OutsideSupport,
+        "eta<0 must return OutsideSupport"
+    );
+    let Outcome::Finite(lp_ok) = post.evaluator().value_grad(&[2.5], &mut g) else {
+        panic!("valid LKJ observed matrix at eta=2.5 must be finite");
+    };
+    let mut rdata = DataEnv::new();
+    rdata.dim_sizes.insert("K".into(), 2);
+    rdata.reals.insert("l_mat".into(), valid_mat);
+    let mut rparams = ParamEnv::new();
+    rparams.reals.insert("eta".into(), vec![2.5]);
+    let Outcome::Finite(ref_ok) =
+        RefInterpreter::new(&model_obs).eval_log_density(&rdata, &rparams)
+    else {
+        panic!("ref valid lkj_obs failed");
+    };
+    assert!((lp_ok - ref_ok).abs() < 1e-11);
+    let fd = fd_grad(&post, &[2.5], 1e-6);
+    assert!((g[0] - fd[0]).abs() < 1e-6 * (1.0 + g[0].abs()));
+
+    // Latent chol_corr[3] parameter must remain finite and match FD with the new guards active.
+    let src_lat = r"
+model lkj_lat[K] {
+    l_omega: chol_corr[K] ~ lkj_corr_chol(2.0)
+}
+";
+    let model_lat = compile_source(src_lat, &reg, Some("lkj_lat")).expect("compile lkj_lat");
+    let plan_lat = compile_black_box(&model_lat).expect("plan lkj_lat");
+    let data_lat = BoundData::new().with_dim("K", 3);
+    let post_lat = ReducedPosterior::bind(plan_lat, &data_lat).expect("bind lkj_lat");
+    let q = vec![0.3, -0.4, 0.7];
+    let mut gl = vec![0.0; 3];
+    let Outcome::Finite(lp_lat) = post_lat.evaluator().value_grad(&q, &mut gl) else {
+        panic!("latent chol_corr[3] must be finite");
+    };
+    assert!(lp_lat.is_finite());
+    let fdl = fd_grad(&post_lat, &q, 1e-6);
+    for (i, (&ad, &fdv)) in gl.iter().zip(fdl.iter()).enumerate() {
+        assert!(
+            (ad - fdv).abs() < 1e-5 * (1.0 + ad.abs()),
+            "lkj_lat grad[{i}]: ad={ad} vs fd={fdv}"
+        );
+    }
+}

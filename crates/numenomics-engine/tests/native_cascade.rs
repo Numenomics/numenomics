@@ -383,3 +383,95 @@ model valid_cond {
         "conditional prior with provably positive scale `x: positive` should remain Exact"
     );
 }
+
+#[test]
+fn audit_provenance_enforces_plate_and_index_coverage() {
+    // 1. Repeated scalar prior inside a plate: `plate n in N { t ~ normal(0, 1) }`
+    //    multiplies N copies of N(t; 0, 1), whose integral is NOT 1 for N != 1 -> Unknown.
+    let repeated_scalar = r"
+model repeated_scalar[N] {
+    plate n in N {
+        t ~ normal(0.0, 1.0)
+    }
+}
+";
+    let sess_rep = NativeCascadeSession::open_num_source(
+        repeated_scalar,
+        None,
+        &json!({ "N": 3 }),
+        CascadeRegime::FullNative,
+    )
+    .expect("open repeated_scalar");
+    assert_eq!(
+        sess_rep.provenance(),
+        NormalizationProvenance::Unknown,
+        "plate n in N {{ t ~ normal(0, 1) }} must NOT claim Exact evidence"
+    );
+
+    // 2. Diagonal-only matrix prior: `plate k in K { t[k, k] ~ normal(0, 1) }`
+    //    leaves off-diagonal entries improper (Z = inf) -> Unknown.
+    let diag_only = r"
+model diag_only[K] {
+    plate k in K {
+        t[k, k] ~ normal(0.0, 1.0)
+    }
+}
+";
+    let diag_model = numenomics_syntax::compile_source(
+        diag_only,
+        &numenomics_syntax::ModuleRegistry::new(),
+        Some("diag_only"),
+    )
+    .expect("compile diag_only");
+    assert_eq!(
+        numenomics_engine::native_cascade::audit_normalization_provenance(&diag_model, false),
+        NormalizationProvenance::Unknown,
+        "plate k in K {{ t[k, k] ~ normal(0, 1) }} must NOT claim Exact evidence"
+    );
+
+    // 3. Vector parameter repeated over an unrelated enclosing plate:
+    //    `plate n in N { t: real[K] ~ normal(0, 1) }` -> Unknown.
+    let repeated_vec = r"
+model repeated_vec[N, K] {
+    plate n in N {
+        t: real[K] ~ normal(0.0, 1.0)
+    }
+}
+";
+    let sess_rep_vec = NativeCascadeSession::open_num_source(
+        repeated_vec,
+        None,
+        &json!({ "N": 3, "K": 2 }),
+        CascadeRegime::FullNative,
+    )
+    .expect("open repeated_vec");
+    assert_eq!(
+        sess_rep_vec.provenance(),
+        NormalizationProvenance::Unknown,
+        "plate n in N {{ t: real[K] ~ normal(0, 1) }} must NOT claim Exact evidence"
+    );
+
+    // 4. Positive controls: exact 1-to-1 plate + event coverage MUST remain Exact.
+    let valid_plated = r"
+model valid_plated[N, K] {
+    v: real[K] ~ normal(0.0, 1.0)
+    l: chol_corr[K] ~ lkj_corr_chol(2.0)
+    plate n in N {
+        w[n] ~ normal(0.0, 1.0)
+        m[n]: real[K] ~ normal(0.0, 1.0)
+    }
+}
+";
+    let sess_ok = NativeCascadeSession::open_num_source(
+        valid_plated,
+        None,
+        &json!({ "N": 3, "K": 2 }),
+        CascadeRegime::FullNative,
+    )
+    .expect("open valid_plated");
+    assert_eq!(
+        sess_ok.provenance(),
+        NormalizationProvenance::Exact,
+        "exact 1-to-1 plate + event coverage should remain Exact"
+    );
+}
