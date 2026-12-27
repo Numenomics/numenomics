@@ -391,6 +391,27 @@ impl PointwiseLogLik {
                     env.plate_indices.insert(dim, coord);
                 }
 
+                if let Some(is_missing) = factor
+                    .modifier
+                    .as_ref()
+                    .and_then(DistModifier::missing_indicator)
+                {
+                    let miss = env
+                        .eval_expr(is_missing)
+                        .and_then(|t| t.to_scalar(factor.span))
+                        .and_then(|s| s.as_bool(factor.span))
+                        .map_err(|o| {
+                            format!(
+                                "PointwiseLogLik failed on factor {:?} obs {flat}: {}",
+                                factor.id,
+                                outcome_to_string(o)
+                            )
+                        })?;
+                    if miss {
+                        continue;
+                    }
+                }
+
                 let outcome = env.eval_dist_instance(
                     *family,
                     *value,

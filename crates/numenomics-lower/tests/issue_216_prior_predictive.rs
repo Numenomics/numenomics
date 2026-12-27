@@ -219,11 +219,14 @@ model mi_trunc_w[N](y: real[N], miss: bool[N], w: real[N]) {
     else {
         panic!("expected finite ref total for mi+trunc+weight");
     };
-    assert_eq!(pw_mi.log_lik.len(), 3);
-    assert_eq!(pw_mi.log_lik[1], 0.0, "missing entry must contribute 0.0");
     assert_eq!(
-        pw_mi.log_lik[2], 0.0,
-        "zero-weight entry must contribute 0.0"
+        pw_mi.log_lik.len(),
+        2,
+        "missing observation must be excluded from pointwise log_lik"
+    );
+    assert_eq!(
+        pw_mi.log_lik[1], 0.0,
+        "zero-weight observed entry y[2] must contribute 0.0"
     );
     assert!(
         (pw_mi.total - ref_mi_total).abs() < 1e-12,
