@@ -25,7 +25,7 @@ members = [
     "crates/numenomics-cert",
     "crates/numenomics-passes",
 
-    # Layer 3 (PPL) — Fused Tier 2 megakernel lowering, migration importers, LSP, and CLI/MCP
+    # Layer 3 (PPL) — Sampling and analysis layer, migration importers, LSP, and CLI/MCP
     "crates/numenomics-lower",
     "crates/numenomics-stan-import",
     "crates/numenomics-lsp",

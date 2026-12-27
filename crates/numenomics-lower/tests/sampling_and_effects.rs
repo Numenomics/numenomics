@@ -1,15 +1,12 @@
-//! Sampling, fused GLMM, and effect-handler integration tests:
+//! Sampling and effect-handler integration tests:
 //! 1. Canonical hierarchical schools `.num` model (`10,003 -> 3 -> 10,003`) sampled end-to-end
 //!    with real Rayon-parallel Cascade NUTS (`sample_posterior`).
-//! 2. `FusedGlmmPosterior` + `BytecodeProgram` exact numerical parity (`< 1e-10`) against
-//!    independent reference + finite differences, plus real NUTS sampling on a small GLMM.
-//! 3. `PointwiseLogLik` exact sum parity (`< 1e-12`) against `RefInterpreter` observed log-lik,
+//! 2. `PointwiseLogLik` exact sum parity (`< 1e-12`) against `RefInterpreter` observed log-lik,
 //!    plus `PriorPredictive` and `Condition` (`do` intervention) smoke verification.
 
 use numenomics_lower::{
-    BytecodeScratch, Condition, DEFAULT_TILE, FusedGlmmPosterior, GlmmData, GlmmFusedPlan,
-    GlmmLikelihood, NUMFIT_SCHEMA_VERSION, NumFit, PointwiseLogLik, PredictData, PriorPredictive,
-    SampleConfig, bernoulli_logit_val_sig, predict_out_of_sample, sample_posterior,
+    Condition, NUMFIT_SCHEMA_VERSION, NumFit, PointwiseLogLik, PredictData, PriorPredictive,
+    SampleConfig, predict_out_of_sample, sample_posterior,
 };
 use numenomics_model::{FactorKind, FactorRole};
 use numenomics_passes::{BoundData, CompileOptions, ReducedPosterior, compile_plan};
@@ -135,92 +132,6 @@ fn gate3_schools_10003_to_3_cascade_nuts_end_to_end() {
         assert_eq!(alpha.len(), N_SCHOOLS);
         assert!(alpha.iter().all(|v| v.is_finite()));
     }
-}
-
-#[test]
-fn gate3_fused_glmm_and_bytecode_exact_parity_and_nuts() {
-    const N_OBS: usize = 300;
-    const N_GROUPS: usize = 12;
-    const N_FEATURES: usize = 3;
-
-    let mut rng = SplitMix64::new(0xCAFE_BABE_1234);
-    let mut x = vec![0.0_f64; N_OBS * N_FEATURES];
-    let mut y = vec![0.0_f64; N_OBS];
-    let mut group = vec![0_u32; N_OBS];
-
-    let true_alpha0 = 0.2;
-    let true_beta = [0.5, -0.4, 0.3];
-    let true_u: Vec<f64> = (0..N_GROUPS).map(|_| 0.4 * rng.next_normal()).collect();
-
-    for i in 0..N_OBS {
-        let g = i % N_GROUPS;
-        group[i] = u32::try_from(g).expect("group fits u32");
-        let row = &mut x[i * N_FEATURES..(i + 1) * N_FEATURES];
-        let mut dot = 0.0_f64;
-        for (j, xij) in row.iter_mut().enumerate() {
-            let v = rng.next_normal();
-            *xij = v;
-            dot += v * true_beta[j];
-        }
-        let eta = true_alpha0 + dot + true_u[g];
-        let (_, prob) = bernoulli_logit_val_sig(1.0, eta);
-        y[i] = if rng.next_open01() < prob { 1.0 } else { 0.0 };
-    }
-
-    let data = GlmmData::new_bernoulli(x, y, group, N_GROUPS, N_FEATURES, 1.0).expect("glmm data");
-    let plan = GlmmFusedPlan::from_data(data, GlmmLikelihood::BernoulliLogit, DEFAULT_TILE)
-        .expect("fused plan");
-
-    let dim = plan.data().dim();
-    let theta: Vec<f64> = (0..dim).map(|_| 0.25 * rng.next_normal()).collect();
-
-    let mut arena = plan.new_arena();
-    let mut g_fused = vec![0.0_f64; dim];
-    let lp_fused = plan.eval_fused_value_grad(&theta, &mut g_fused, &mut arena);
-
-    let bc = plan.bytecode();
-    assert_eq!(bc.as_u32_words().len(), bc.len() * 4);
-    assert_eq!(bc.byte_len(), bc.len() * 16);
-
-    let mut sc = BytecodeScratch::for_plan(&plan);
-    let mut g_bc = vec![0.0_f64; dim];
-    let lp_bc = bc
-        .eval_value_grad(plan.data(), &theta, &mut g_bc, &mut sc)
-        .expect("bytecode eval");
-
-    assert_close(lp_bc, lp_fused, 1e-10, "GLMM bytecode vs fused logp");
-    for (k, (&gb, &gf)) in g_bc.iter().zip(&g_fused).enumerate() {
-        assert_close(gb, gf, 1e-10, &format!("GLMM bytecode vs fused grad[{k}]"));
-    }
-
-    // Reference check via central finite difference on one coordinate of each block.
-    let eps = 1e-6;
-    for &idx in &[0usize, 1, 1 + N_FEATURES] {
-        let mut tp = theta.clone();
-        let mut tm = theta.clone();
-        tp[idx] += eps;
-        tm[idx] -= eps;
-        let mut tmp_g = vec![0.0_f64; dim];
-        let lp_p = plan.eval_fused_value_grad(&tp, &mut tmp_g, &mut arena);
-        let lp_m = plan.eval_fused_value_grad(&tm, &mut tmp_g, &mut arena);
-        let fd = (lp_p - lp_m) / (2.0 * eps);
-        assert_close(g_fused[idx], fd, 1e-6, &format!("GLMM fd grad[{idx}]"));
-    }
-
-    // Sample the fused GLMM posterior with real Cascade NUTS.
-    let posterior = FusedGlmmPosterior::new(plan);
-    let cfg = SampleConfig {
-        n_chains: 2,
-        n_warmup: 80,
-        n_draws: 80,
-        seed: 99,
-    };
-    let out = sample_posterior(&posterior, &cfg, "glmm_bernoulli").expect("glmm nuts sample");
-    assert_eq!(out.reduced_dim, dim);
-    assert_eq!(out.full_dim, dim);
-    assert_eq!(out.total_draws, 160);
-    assert_eq!(out.divergences, 0);
-    assert!(out.summaries.iter().all(|s| s.mean.is_finite()));
 }
 
 #[test]

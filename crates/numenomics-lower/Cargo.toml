@@ -1,6 +1,6 @@
 [package]
 name = "numenomics-lower"
-description = "Lowering from ModelGraph v2 to Tier 2 fused L1-tiled CPU megakernels, compact vec4<u32> GPU-ready bytecode, evidence-passing PPL effect handlers, and Cascade/NUTS sampling bridge"
+description = "Sampling and analysis layer of the Numenomics PPL: Cascade/NUTS sampling bridge, evidence-passing effect handlers, persisted fits and prediction, PSIS-LOO, and simulation-based calibration"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
