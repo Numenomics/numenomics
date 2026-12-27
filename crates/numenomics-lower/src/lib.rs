@@ -4,6 +4,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod audit;
 pub mod cascade;
 mod dist_sample;
 pub mod effects;
@@ -13,6 +14,11 @@ pub mod loo;
 mod replicate;
 pub mod sbc;
 mod target;
+
+pub use audit::{
+    AUDIT_REL_TOL, AUDIT_TOL, AuditReport, VerifiedCertificate, audit_plan, max_discrepancy,
+    replay_plan_certificates,
+};
 
 pub use cascade::{
     ParamSummary, PosteriorEvalAdapter, PosteriorOracle, RNG_ABI_VERSION, SAMPLER_ABI_VERSION,

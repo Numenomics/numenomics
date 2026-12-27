@@ -192,3 +192,105 @@ test_that("every export has a help page", {
   topics <- readRDS(system.file("help", "aliases.rds", package = "numenomics"))
   expect_setequal(setdiff(getNamespaceExports("numenomics"), names(topics)), character())
 })
+
+test_that("audit_num handles surviving vector params, Pass 5, Simplex, and CholCorr natively", {
+  without_cli({
+    vec_src <- "model vec_audit[K](y: real[K]) {
+      a: real[K] ~ normal(0, 2)
+      plate k in K { observe y[k] ~ normal(a[k], 1.0) }
+    }"
+    vec_data <- list(dims = list(K = 3L), y = c(0.1, 0.2, 0.3))
+    vec_audit <- audit_num(vec_src, vec_data)
+    expect_true(vec_audit$passed)
+    expect_lt(vec_audit$max_diff, vec_audit$tolerance)
+
+    glmm_src <- "model glmm_nc[G, N](g: index[G][N], y: int[N]) {
+      mu ~ normal(0, 2)
+      tau: positive ~ half_normal(1)
+      plate j in G { u[j] ~ normal(mu, tau) }
+      plate i in N { observe y[i] ~ bernoulli_logit(u[g[i]]) }
+    }"
+    glmm_data <- list(
+      dims = list(G = 3L, N = 6L),
+      g = c(0L, 0L, 1L, 1L, 2L, 2L),
+      y = c(1L, 0L, 1L, 1L, 0L, 0L)
+    )
+    glmm_audit <- audit_num(glmm_src, glmm_data)
+    expect_true(glmm_audit$passed)
+    expect_lt(glmm_audit$max_diff, glmm_audit$tolerance)
+    expect_equal(glmm_audit$certificates_verified, 1L)
+
+    glmm_fit <- sample_num(glmm_src, glmm_data, chains = 2L, warmup = 30L, draws = 30L, seed = 42)
+    expect_equal(glmm_fit$certificates_verified, 1L)
+
+    structured_src <- "model structured[K](y: real[K]) {
+      theta: simplex[K] ~ dirichlet(ones(K))
+      L: chol_corr[K] ~ lkj_corr_chol(2.0)
+      plate k in K { observe y[k] ~ normal(theta[k], 1.0) }
+    }"
+    structured_data <- list(dims = list(K = 3L), y = c(0.2, 0.4, 0.3))
+    structured_audit <- audit_num(structured_src, structured_data)
+    expect_true(structured_audit$passed)
+    expect_lt(structured_audit$max_diff, structured_audit$tolerance)
+  })
+})
+
+test_that("print.numfit and summary.numfit format fits compactly without dumping raw fields", {
+  without_cli({
+    fit <- sample_num(schools, schools_data, chains = 2L, warmup = 30L, draws = 30L, seed = 42)
+
+    s <- summary(fit)
+    expect_s3_class(s, "data.frame")
+    expect_equal(
+      names(s),
+      c("name", "mean", "sd", "q05", "q50", "q95", "rhat", "ess_bulk")
+    )
+    expect_equal(nrow(s), length(fit$param_names))
+
+    s_a <- summary(fit, pars = "a")
+    expect_true(nrow(s_a) == 2L)
+    expect_true(all(startsWith(s_a$name, "a[")))
+
+    ret <- NULL
+    out <- capture.output(ret <- print(fit, max_rows = 2L))
+    expect_identical(ret, fit)
+    joined <- paste(out, collapse = "\n")
+    expect_match(joined, "Numenomics fit: m", fixed = TRUE)
+    expect_match(joined, "Certificates verified: 1", fixed = TRUE)
+    expect_match(joined, "more of", fixed = TRUE)
+    expect_false(grepl("raw_json", joined, fixed = TRUE))
+    expect_false(grepl("schema_version", joined, fixed = TRUE))
+
+    out_inf <- capture.output(print(fit, max_rows = Inf))
+    joined_inf <- paste(out_inf, collapse = "\n")
+    expect_false(grepl("more of", joined_inf, fixed = TRUE))
+    expect_match(joined_inf, "a[1]", fixed = TRUE)
+
+    fit_na <- fit
+    fit_na$summaries$rhat <- NA_real_
+    out_na <- capture.output(print(fit_na, max_rows = 2L))
+    joined_na <- paste(out_na, collapse = "\n")
+    expect_match(joined_na, "n/a", fixed = TRUE)
+    expect_false(grepl("\\bNA\\b", joined_na))
+  })
+})
+
+test_that("PPL entry points accept brms_to_num() results directly and preserve Stan-import evidence", {
+  without_cli({
+    imported <- brms_to_num(stan_code)
+    expect_equal(check_num(imported)$evidence, "assumed:stan-import")
+    expect_true(check_num(imported)$ok)
+    expect_equal(explain_num(imported, list())$evidence, "assumed:stan-import")
+
+    aud <- audit_num(imported, list())
+    expect_true(aud$passed)
+    expect_equal(aud$evidence, "assumed:stan-import")
+    expect_true("assumed:stan-import" %in% aud$receipt$assumed$by)
+
+    fit <- sample_num(imported, list(), chains = 1L, warmup = 15L, draws = 15L, seed = 42)
+    expect_equal(fit$evidence, "assumed:stan-import")
+
+    sbc <- sbc_num(imported, list(), sims = 2L, chains = 1L, warmup = 15L, draws = 15L, seed = 42)
+    expect_equal(sbc$evidence, "assumed:stan-import")
+  })
+})
