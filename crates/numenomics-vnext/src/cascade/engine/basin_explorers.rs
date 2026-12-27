@@ -35,6 +35,7 @@ use super::basin_evidence::{
     log_mass, needs_draws, negligible, settled_from,
 };
 use super::coordinate_symmetry::CoordinateSymmetry;
+use super::pair_search::pair_search;
 use super::scout::DiscoveredBasin;
 use super::warmup_split::WarmupWindow;
 use crate::cascade::plan::{BudgetedTarget, EvalBudget};
@@ -47,13 +48,14 @@ pub(super) const MAX_EXPLORED_DIM: usize = 80;
 
 /// Explorers that start tempered, to leave the traps closest to the origin.
 const N_TEMPERED: usize = 6;
-/// Explorers that start from tempered or from dispersed positions.
+/// Explorers that start from tempered or from dispersed positions. The untempered ones start from a
+/// [`pair_search`] each if there is a sign that plain starts miss a mode: no scout start converged, or
+/// the screen found several basins.
 const N_DISPERSED: usize = 12;
 /// Dispersed explorer indices run in the Stage-A progressive screen (including both broad probes
-/// `0` and `N_TEMPERED`, plus one tempered and one untempered local-scale probe) and the
-/// remaining indices launched on escalation.
+/// `0` and `N_TEMPERED`, plus one tempered and one untempered local-scale probe). The remaining
+/// indices are launched on escalation.
 const STAGE_A_DISPERSED: [usize; 4] = [0, 3, 6, 7];
-const STAGE_B_DISPERSED: [usize; 8] = [1, 2, 4, 5, 8, 9, 10, 11];
 /// Explorers that start at a scouted basin.
 const MAX_SCOUTED: usize = 8;
 /// Transitions of the first round that find the typical set, settle under the local diagonal
@@ -139,7 +141,8 @@ impl BasinReport {
         self.n_basins = starts_by_basin.len();
         // For exchangeable starts, start `n + 1` reaches a new basin exactly if it ends up as the
         // only one there. The chance of that is the expected number of such starts among `n + 1`,
-        // divided by `n + 1`, and one more start adds at most one to their number (Good-Turing).
+        // divided by `n + 1`, and one more start adds at most one to their number (Good-Turing,
+        // `Cascade.Certificates.UndiscoveredBasins`).
         let singletons = starts_by_basin.iter().filter(|n| **n == 1).count();
         let n_starts: usize = starts_by_basin.iter().sum();
         self.undiscovered = (singletons + 1) as f64 / (n_starts + 1) as f64;
@@ -642,9 +645,10 @@ impl Basin {
 ///
 /// When Phase-0 scout found fewer than two converged surviving modes (`n_converged_unpruned < 2`),
 /// runs a Stage-A progressive screen first (`STAGE_A_DISPERSED` plus all scouted starts,
-/// including converged pruned traps). If Stage A confirms at most one surviving basin with at
-/// least two moving dispersed starts, stops early and reports the exact Good-Turing bound for
-/// the explorers that actually ran. Otherwise escalates unconditionally to the full
+/// including converged pruned traps). If no scouted start converged, the screen also runs every
+/// [`pair_search`] lane: one lane alone misses the heaviest mode too often. If Stage A confirms at
+/// most one surviving basin with at least two moving dispersed starts, stops early and reports the
+/// exact Good-Turing bound for the explorers that actually ran. Otherwise escalates unconditionally to the full
 /// `N_DISPERSED + scouted.len()` explorer fleet.
 ///
 /// Returns no starts if no explorer moved or no basin could be weighed.
@@ -695,6 +699,7 @@ pub(super) fn explore_basins<T: Target + Sync>(
     );
     let full_follow = FIRST_ROUND_STEPS - APPROACH_STEPS;
     let launch_one = |idx: usize,
+                      by_pairs: bool,
                       approach_steps: usize,
                       settle_steps: usize,
                       follow_steps: usize|
@@ -716,15 +721,18 @@ pub(super) fn explore_basins<T: Target + Sync>(
                 (false, 0) => 0.65,
                 (false, _) => 1.40,
             };
-            let position = if broad_probe {
-                (0..d).map(|_| spread * rng.normal_f64()).collect()
-            } else if let (Some(b0), Some(scales)) = (scouted.first(), base_scales.as_deref()) {
-                (0..d)
-                    .map(|j| b0.mode[j] + spread * scales[j] * rng.normal_f64())
-                    .collect()
-            } else {
-                (0..d).map(|_| spread * rng.normal_f64()).collect()
-            };
+            let position =
+                if let (true, Some(b0)) = (by_pairs && idx >= N_TEMPERED, scouted.first()) {
+                    pair_search(&run.guard(), b0, &mut rng)
+                } else if broad_probe {
+                    (0..d).map(|_| spread * rng.normal_f64()).collect()
+                } else if let (Some(b0), Some(scales)) = (scouted.first(), base_scales.as_deref()) {
+                    (0..d)
+                        .map(|j| b0.mode[j] + spread * scales[j] * rng.normal_f64())
+                        .collect()
+                } else {
+                    (0..d).map(|_| spread * rng.normal_f64()).collect()
+                };
             run.start(
                 idx,
                 position,
@@ -760,12 +768,13 @@ pub(super) fn explore_basins<T: Target + Sync>(
     let limited = window.stop != u64::MAX || window.deadline.is_some();
 
     let before = budget.used();
+    let unconverged = !scouted.iter().any(|b| b.converged);
     let use_screen = n_converged_unpruned < 2;
     let mut report = BasinReport::default();
     let (mut explorers, mut basins) = if use_screen {
-        let stage_a_indices: Vec<usize> = STAGE_A_DISPERSED
-            .iter()
-            .copied()
+        let (stage_a, stage_b): (Vec<usize>, Vec<usize>) = (0..N_DISPERSED)
+            .partition(|i| STAGE_A_DISPERSED.contains(i) || (unconverged && *i >= N_TEMPERED));
+        let stage_a_indices: Vec<usize> = (stage_a.into_iter())
             .chain(N_DISPERSED..N_DISPERSED + scouted.len())
             .collect();
         report.n_explorers = stage_a_indices.len();
@@ -776,7 +785,13 @@ pub(super) fn explore_basins<T: Target + Sync>(
             } else {
                 SCREEN_APPROACH_STEPS
             };
-            launch_one(idx, approach, SCREEN_SETTLE_STEPS, SCREEN_FOLLOW_STEPS)
+            launch_one(
+                idx,
+                unconverged,
+                approach,
+                SCREEN_SETTLE_STEPS,
+                SCREEN_FOLLOW_STEPS,
+            )
         });
         let mut explorers: Vec<Explorer> = started.into_iter().flatten().collect();
         if explorers.is_empty() {
@@ -839,8 +854,8 @@ pub(super) fn explore_basins<T: Target + Sync>(
                     run.continue_first_round(e, extra_steps);
                 }
             }
-            let stage_b = run.map(STAGE_B_DISPERSED.len(), |i| {
-                launch_one(STAGE_B_DISPERSED[i], APPROACH_STEPS, 0, full_follow)
+            let stage_b = run.map(stage_b.len(), |i| {
+                launch_one(stage_b[i], true, APPROACH_STEPS, 0, full_follow)
             });
             explorers.extend(stage_b.into_iter().flatten());
             report.n_explorers = N_DISPERSED + scouted.len();
@@ -862,7 +877,7 @@ pub(super) fn explore_basins<T: Target + Sync>(
         let n_explorers = N_DISPERSED + scouted.len();
         report.n_explorers = n_explorers;
         let started = run.map(n_explorers, |idx| {
-            launch_one(idx, APPROACH_STEPS, 0, full_follow)
+            launch_one(idx, false, APPROACH_STEPS, 0, full_follow)
         });
         let mut explorers: Vec<Explorer> = started.into_iter().flatten().collect();
         if explorers.is_empty() {
@@ -1297,6 +1312,45 @@ mod tests {
             true,
             None,
         )
+    }
+
+    /// Without a converged start the untempered explorers search by pairs, and the threads that run
+    /// them do not matter.
+    #[test]
+    fn lanes_do_not_depend_on_threads() {
+        let target = RidgeTrap {
+            d: 10,
+            c: 30.0,
+            gap: 0.0,
+            distance: 14.0,
+        };
+        let search = |converged: bool, parallel: bool| {
+            let [mut ridge, _] = target.scouted();
+            ridge.converged = converged;
+            let budget = EvalBudget::new(u64::MAX);
+            let window = WarmupWindow {
+                stop: u64::MAX,
+                deadline: None,
+            };
+            let (starts, report) = explore_basins(
+                &target,
+                2,
+                &[&ridge],
+                usize::from(converged),
+                4,
+                &budget,
+                window,
+                parallel,
+                None,
+            );
+            (starts.expect("starts").positions, report, budget.used())
+        };
+        let serial = search(false, false);
+        // The screen does not stop before all lanes ran.
+        let lanes = N_DISPERSED - N_TEMPERED;
+        assert!(serial.1.n_explorers > lanes, "{}", serial.1);
+        assert_eq!(serial, search(false, true));
+        assert_ne!(serial.0, search(true, true).0);
     }
 
     /// Two basins of equal mass: whenever the budget ends the search, both keep chains, or the
