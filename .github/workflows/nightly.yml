@@ -151,8 +151,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: matrix.os != 'ubuntu-24.04' && matrix.os != 'ubuntu-24.04-arm'
         with:
-          workspaces: |
-            bindings/numenomics-py -> bindings/numenomics-py/target
+          workspaces: bindings/numenomics-py
           shared-key: "nightly-python"
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build Python cp310-abi3 wheel
@@ -244,16 +243,13 @@ jobs:
         with:
           use-public-rspm: true
       - name: Install R dependencies
-        shell: bash
+        shell: Rscript {0}
         run: |
-          Rscript -e '
-            repo <- Sys.getenv("RSPM")
-            if (!nzchar(repo)) repo <- getOption("repos")
-            if (length(repo) == 0L || is.na(repo[[1L]]) || !nzchar(repo[[1L]]) || identical(unname(repo[[1L]]), "@CRAN@")) {
-              repo <- "https://cloud.r-project.org"
-            }
-            install.packages(c("posterior", "jsonlite"), repos = repo)
-          '
+          repo <- Sys.getenv("RSPM")
+          if (!nzchar(repo)) repo <- getOption("repos")
+          repo <- repo[!is.na(repo) & nzchar(repo) & repo != "@CRAN@"]
+          if (!length(repo)) repo <- "https://cloud.r-project.org"
+          install.packages(c("posterior", "jsonlite"), repos = repo)
       - name: Build R source and binary packages
         shell: bash
         env:

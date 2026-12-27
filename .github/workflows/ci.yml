@@ -109,9 +109,6 @@ jobs:
   # Splitting numenomics-cascade into --lib + 2 integration shards prevents a single
   # 4-vCPU runner from compiling the crate twice (lib + unit-test harness)
   # plus all integration test binaries serially.
-  # Each Linux test job links with `lld` via job-level `RUSTFLAGS` (overriding
-  # workflow-level `RUSTFLAGS`, since Cargo gives `RUSTFLAGS` higher precedence
-  # than `CARGO_TARGET_<TRIPLE>_RUSTFLAGS`).
   test-workspace-core:
     name: Test (workspace core & IR)
     needs: [changes]
@@ -122,7 +119,6 @@ jobs:
       CARGO_PROFILE_TEST_OPT_LEVEL: "2"
       CARGO_PROFILE_TEST_CODEGEN_UNITS: "256"
       CARGO_PROFILE_TEST_DEBUG: "line-tables-only"
-      RUSTFLAGS: "-D warnings -C link-arg=-fuse-ld=lld"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -130,15 +126,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: "test-opt2-lld-workspace"
+          shared-key: "test-opt2-workspace"
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Install lld linker
-        run: >-
-          sudo apt-get update
-          -o Acquire::Languages=none
-          -o Acquire::IndexTargets::deb::DEP-11::DefaultEnabled=false
-          -o Acquire::IndexTargets::deb::CNF::DefaultEnabled=false &&
-          sudo apt-get install -y --no-install-recommends lld
       - name: Test kernels, core, diag, and IR
         run: >-
           cargo test --locked
@@ -155,7 +144,6 @@ jobs:
       CARGO_PROFILE_TEST_OPT_LEVEL: "2"
       CARGO_PROFILE_TEST_CODEGEN_UNITS: "256"
       CARGO_PROFILE_TEST_DEBUG: "line-tables-only"
-      RUSTFLAGS: "-D warnings -C link-arg=-fuse-ld=lld"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -163,15 +151,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: "test-opt2-lld-workspace"
+          shared-key: "test-opt2-workspace"
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Install lld linker
-        run: >-
-          sudo apt-get update
-          -o Acquire::Languages=none
-          -o Acquire::IndexTargets::deb::DEP-11::DefaultEnabled=false
-          -o Acquire::IndexTargets::deb::CNF::DefaultEnabled=false &&
-          sudo apt-get install -y --no-install-recommends lld
       - name: Test sbi, gpu, stan, engine, ffi, and wasm
         run: >-
           cargo test --locked
@@ -194,7 +175,6 @@ jobs:
       CARGO_PROFILE_TEST_OPT_LEVEL: "2"
       CARGO_PROFILE_TEST_CODEGEN_UNITS: "256"
       CARGO_PROFILE_TEST_DEBUG: "line-tables-only"
-      RUSTFLAGS: "-D warnings -C link-arg=-fuse-ld=lld"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -202,15 +182,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: "test-opt2-lld-ppl"
+          shared-key: "test-opt2-ppl"
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Install lld linker and R for 3-surface parity test
-        run: >-
-          sudo apt-get update
-          -o Acquire::Languages=none
-          -o Acquire::IndexTargets::deb::DEP-11::DefaultEnabled=false
-          -o Acquire::IndexTargets::deb::CNF::DefaultEnabled=false &&
-          sudo apt-get install -y --no-install-recommends lld r-base-core
+      - name: Install R for 3-surface parity test
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends r-base-core
       - name: Test PPL crates (corpus, SBC, zero-unsafe gate)
         run: >-
           cargo test --locked
@@ -234,7 +209,6 @@ jobs:
       CARGO_PROFILE_TEST_OPT_LEVEL: "2"
       CARGO_PROFILE_TEST_CODEGEN_UNITS: "256"
       CARGO_PROFILE_TEST_DEBUG: "line-tables-only"
-      RUSTFLAGS: "-D warnings -C link-arg=-fuse-ld=lld"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -242,15 +216,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: "test-opt2-lld-cascade"
+          shared-key: "test-opt2-cascade"
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Install lld linker
-        run: >-
-          sudo apt-get update
-          -o Acquire::Languages=none
-          -o Acquire::IndexTargets::deb::DEP-11::DefaultEnabled=false
-          -o Acquire::IndexTargets::deb::CNF::DefaultEnabled=false &&
-          sudo apt-get install -y --no-install-recommends lld
       - name: Test numenomics-cascade unit tests
         run: cargo test --locked -p numenomics-cascade --lib
 
@@ -264,7 +231,6 @@ jobs:
       CARGO_PROFILE_TEST_OPT_LEVEL: "2"
       CARGO_PROFILE_TEST_CODEGEN_UNITS: "256"
       CARGO_PROFILE_TEST_DEBUG: "line-tables-only"
-      RUSTFLAGS: "-D warnings -C link-arg=-fuse-ld=lld"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -272,15 +238,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: "test-opt2-lld-cascade"
+          shared-key: "test-opt2-cascade"
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Install lld linker
-        run: >-
-          sudo apt-get update
-          -o Acquire::Languages=none
-          -o Acquire::IndexTargets::deb::DEP-11::DefaultEnabled=false
-          -o Acquire::IndexTargets::deb::CNF::DefaultEnabled=false &&
-          sudo apt-get install -y --no-install-recommends lld
       - name: Test numenomics-cascade integration tests (shard 1/2)
         run: |
           set -euo pipefail
@@ -305,7 +264,6 @@ jobs:
       CARGO_PROFILE_TEST_OPT_LEVEL: "2"
       CARGO_PROFILE_TEST_CODEGEN_UNITS: "256"
       CARGO_PROFILE_TEST_DEBUG: "line-tables-only"
-      RUSTFLAGS: "-D warnings -C link-arg=-fuse-ld=lld"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -313,15 +271,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: "test-opt2-lld-cascade"
+          shared-key: "test-opt2-cascade"
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Install lld linker
-        run: >-
-          sudo apt-get update
-          -o Acquire::Languages=none
-          -o Acquire::IndexTargets::deb::DEP-11::DefaultEnabled=false
-          -o Acquire::IndexTargets::deb::CNF::DefaultEnabled=false &&
-          sudo apt-get install -y --no-install-recommends lld
       - name: Test numenomics-cascade integration tests (shard 2/2)
         run: |
           set -euo pipefail
@@ -344,7 +295,6 @@ jobs:
       CARGO_PROFILE_TEST_OPT_LEVEL: "2"
       CARGO_PROFILE_TEST_CODEGEN_UNITS: "256"
       CARGO_PROFILE_TEST_DEBUG: "line-tables-only"
-      RUSTFLAGS: "-D warnings -C link-arg=-fuse-ld=lld"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -352,15 +302,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: "test-opt2-lld-algo"
+          shared-key: "test-opt2-algo"
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Install lld linker
-        run: >-
-          sudo apt-get update
-          -o Acquire::Languages=none
-          -o Acquire::IndexTargets::deb::DEP-11::DefaultEnabled=false
-          -o Acquire::IndexTargets::deb::CNF::DefaultEnabled=false &&
-          sudo apt-get install -y --no-install-recommends lld
       - name: Test numenomics-algo
         run: cargo test --locked -p numenomics-algo
 
@@ -374,7 +317,6 @@ jobs:
       CARGO_PROFILE_TEST_OPT_LEVEL: "2"
       CARGO_PROFILE_TEST_CODEGEN_UNITS: "256"
       CARGO_PROFILE_TEST_DEBUG: "line-tables-only"
-      RUSTFLAGS: "-D warnings -C link-arg=-fuse-ld=lld"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -382,15 +324,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: "test-opt2-lld-algo"
+          shared-key: "test-opt2-algo"
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Install lld linker
-        run: >-
-          sudo apt-get update
-          -o Acquire::Languages=none
-          -o Acquire::IndexTargets::deb::DEP-11::DefaultEnabled=false
-          -o Acquire::IndexTargets::deb::CNF::DefaultEnabled=false &&
-          sudo apt-get install -y --no-install-recommends lld
       - name: Test numenomics-algo (no default features)
         run: cargo test --locked -p numenomics-algo --no-default-features
 
