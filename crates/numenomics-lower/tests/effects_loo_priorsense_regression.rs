@@ -21,7 +21,7 @@ use numenomics_model::{CheckErrorKind, Draw, FactorKind, FactorRole, Model};
 use numenomics_passes::{BoundData, CompileOptions, ReducedPosterior, compile_plan};
 use numenomics_ref::{DataEnv, ParamEnv, RefInterpreter};
 use numenomics_syntax::{CompileError, ModuleRegistry, compile_source, format_source};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 fn assert_close(actual: f64, expected: f64, tol: f64, label: &str) {
     assert!(
@@ -938,6 +938,7 @@ fn emit_rng_inside_scan_all_draws_independent_steps() {
             })
             .collect(),
         summaries: Vec::new(),
+        auxiliary_names: BTreeSet::new(),
     };
     let warnings = attach_emits(&model, &bound, &cfg, &mut output).expect("attach_emits");
     assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");

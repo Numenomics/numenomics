@@ -96,7 +96,7 @@ pub struct SampleOutput {
     /// Reconstructed constrained draws in original model space (`len() == total_draws`).
     pub reconstructed_draws: Vec<Draw>,
     /// Structural Pass 5 non-centering auxiliary variable names recorded by the posterior.
-    pub(crate) auxiliary_names: BTreeSet<String>,
+    pub auxiliary_names: BTreeSet<String>,
 }
 
 /// Adapter exposing any [`Posterior`] as a thread-safe [`SyncOracle`].
