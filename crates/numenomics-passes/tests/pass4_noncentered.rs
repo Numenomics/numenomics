@@ -847,3 +847,341 @@ model hybrid_nc_mv[N, J](g: index[J][N], x: real[N], y: real[N]) {
         .sum();
     assert!((lp_ref - log_cond + log_jac - lp).abs() < 1e-10);
 }
+
+#[test]
+fn replay_and_bind_reject_tampered_pass4_wrappers_scalar_and_mv() {
+    use numenomics_cert::{
+        KERNEL_LOGQUAD_NC_COND_LINEAR, KERNEL_LOGQUAD_NC_COND_PREC,
+        KERNEL_LOGQUAD_NC_MV_COND_LINEAR, KERNEL_LOGQUAD_NC_MV_COND_PREC,
+    };
+    use numenomics_model::{ExprKind, KernelKind, LinOp};
+
+    let reg = ModuleRegistry::new();
+
+    // 1. Centered 1D wrapper tampering (`prior_sd` mutated from `tau` to `obs_sd`, or `is_non_centered` flipped).
+    let centered_1d = r"
+model centered_1d[J](y: real[J], sigma: positive[J]) {
+    mu ~ normal(0, 5)
+    tau: positive ~ half_normal(2)
+    plate g in J {
+        alpha[g] ~ normal(mu, tau)
+        observe y[g] ~ normal(alpha[g], sigma[g])
+    }
+}
+";
+    let m_c1 = compile_source(centered_1d, &reg, None).expect("compile centered 1d");
+    let p_c1 = compile_plan(&m_c1, CompileOptions::default()).expect("plan centered 1d");
+    assert_eq!(p_c1.eliminations.len(), 1);
+    assert!(!p_c1.eliminations[0].is_non_centered);
+    let data_1d = BoundData::new()
+        .with_dim("J", 2)
+        .with_reals("y", vec![3.0, -1.0])
+        .with_reals("sigma", vec![1.0, 1.0]);
+
+    let mut bad_c1_sd = p_c1.clone();
+    bad_c1_sd.eliminations[0].prior_sd = bad_c1_sd.eliminations[0].prior_mean;
+    assert!(
+        bad_c1_sd.replay_certificates().is_err(),
+        "replay_certificates must reject tampered centered 1D prior_sd"
+    );
+    assert!(
+        ReducedPosterior::bind(bad_c1_sd, &data_1d).is_err(),
+        "ReducedPosterior::bind must reject tampered centered 1D prior_sd"
+    );
+
+    let mut bad_c1_flag = p_c1.clone();
+    bad_c1_flag.eliminations[0].is_non_centered = true;
+    assert!(bad_c1_flag.replay_certificates().is_err());
+    assert!(ReducedPosterior::bind(bad_c1_flag, &data_1d).is_err());
+
+    // 2. Non-centered 1D wrapper tampering (`prior_sd` mutated, e.g. from `2` to `1`, or reconstruct kernel altered).
+    let nc_1d = r"
+model nc_const_1d[J](y: real[J]) {
+    mu ~ normal(0, 5)
+    plate g in J {
+        z[g] ~ normal(0, 1)
+        observe y[g] ~ normal(mu + 2.0 * z[g], 1.0)
+    }
+}
+";
+    let m_nc1 = compile_source(nc_1d, &reg, None).expect("compile nc 1d");
+    let p_nc1 = compile_plan(&m_nc1, CompileOptions::default()).expect("plan nc 1d");
+    assert_eq!(p_nc1.eliminations.len(), 1);
+    assert!(p_nc1.eliminations[0].is_non_centered);
+    let data_nc1 = BoundData::new().with_dim("J", 1).with_reals("y", vec![3.0]);
+
+    // Verify truthful reconstruction metadata (`P_g = 1 + tau^2 / sigma^2`, `b_g = tau*(y-mu)/sigma^2`).
+    let elim = &p_nc1.eliminations[0];
+    let CertWitness::LogQuadNonCenteredBlockDiag(w1) = &elim.certificate.witness else {
+        panic!("expected 1D nc witness");
+    };
+    let KernelKind::GaussianConditional {
+        eliminated,
+        precision: LinOp::BlockDiag { dim, block },
+        linear,
+    } = &elim.rewrite.reconstruct.kind
+    else {
+        panic!("expected GaussianConditional reconstruction kernel");
+    };
+    assert_eq!(eliminated.as_slice(), &[w1.eliminated_var]);
+    assert_eq!(*dim, w1.plate_dim);
+    assert_eq!(*linear, w1.reconstruct_linear);
+    let LinOp::Diag { diag, .. } = block.as_ref() else {
+        panic!("expected Diag inner block");
+    };
+    assert_eq!(*diag, w1.reconstruct_precision);
+    assert!(matches!(
+        &elim.rewrite.post.exprs.get(*diag).unwrap().kind,
+        ExprKind::Call { kernel, args } if kernel.0 == KERNEL_LOGQUAD_NC_COND_PREC && args.len() == 2
+    ));
+    assert!(matches!(
+        &elim.rewrite.post.exprs.get(*linear).unwrap().kind,
+        ExprKind::Call { kernel, args } if kernel.0 == KERNEL_LOGQUAD_NC_COND_LINEAR && args.len() == 4
+    ));
+
+    // Also verify exact numerical conditional moments at mu=0, tau=2, sigma=1, y=3 -> P=5, b=6 (mean=6/5, var=1/5).
+    let post_nc1 = ReducedPosterior::bind(p_nc1.clone(), &data_nc1).expect("bind nc 1d");
+    let mom_nc1 = post_nc1.conditional_moments(&[0.0], 0).expect("moments");
+    let prec_num = 1.0 / (mom_nc1[0].1 * mom_nc1[0].1);
+    let lin_num = mom_nc1[0].0 * prec_num;
+    assert!((prec_num - 5.0).abs() < 1e-12, "prec={prec_num} != 5.0");
+    assert!((lin_num - 6.0).abs() < 1e-12, "lin={lin_num} != 6.0");
+
+    // Tamper `prior_sd` from `2.0` to `obs_sd` (`1.0`): BOTH replay and bind MUST reject!
+    let mut bad_nc1_sd = p_nc1.clone();
+    bad_nc1_sd.eliminations[0].prior_sd = bad_nc1_sd.eliminations[0].obs_sd;
+    assert!(
+        bad_nc1_sd.replay_certificates().is_err(),
+        "replay_certificates must reject tampered NC 1D prior_sd"
+    );
+    assert!(
+        ReducedPosterior::bind(bad_nc1_sd, &data_nc1).is_err(),
+        "ReducedPosterior::bind must reject tampered NC 1D prior_sd"
+    );
+
+    // Tamper reconstruction kernel linear term to placeholder `prior_mean`: MUST reject!
+    let mut bad_nc1_recon = p_nc1.clone();
+    let bogus_lin = bad_nc1_recon.eliminations[0].prior_mean;
+    if let KernelKind::GaussianConditional { linear, .. } =
+        &mut bad_nc1_recon.eliminations[0].rewrite.reconstruct.kind
+    {
+        *linear = bogus_lin;
+    }
+    assert!(bad_nc1_recon.replay_certificates().is_err());
+    assert!(ReducedPosterior::bind(bad_nc1_recon, &data_nc1).is_err());
+
+    // 3. Centered MV wrapper tampering (`obs_sigma_var` or `design_name` mutated).
+    let centered_mv = r"
+model centered_mv[Group, K, Obs](
+    X: real[Obs, K],
+    group: index[Group][Obs],
+    y: real[Obs]
+) {
+    mu: real[K] ~ normal(0, 5)
+    tau: positive[K] ~ half_normal(2)
+    l_omega: chol_corr[K] ~ lkj_corr_chol(2.0)
+    sigma: positive ~ half_normal(1)
+    plate g in Group {
+        beta[g]: real[K] ~ mv_normal_chol(mu, diag(tau) @ l_omega)
+    }
+    plate i in Obs {
+        observe y[i] ~ normal(dot(X[i], beta[group[i]]), sigma)
+    }
+}
+";
+    let m_cmv = compile_source(centered_mv, &reg, None).expect("compile centered mv");
+    let p_cmv = compile_plan(&m_cmv, CompileOptions::default()).expect("plan centered mv");
+    assert_eq!(p_cmv.mv_eliminations.len(), 1);
+    let data_cmv = BoundData::new()
+        .with_dim("Group", 2)
+        .with_dim("K", 2)
+        .with_dim("Obs", 4)
+        .with_indices("group", &[0, 0, 1, 1])
+        .with_reals("X", vec![1.0, 0.0, 1.0, 1.0, 1.0, -1.0, 1.0, 0.5])
+        .with_reals("y", vec![1.0, 2.0, 0.0, 1.5]);
+
+    let mut bad_cmv_tau = p_cmv.clone();
+    bad_cmv_tau.mv_eliminations[0].prior_tau_var = None;
+    assert!(bad_cmv_tau.replay_certificates().is_err());
+    assert!(ReducedPosterior::bind(bad_cmv_tau, &data_cmv).is_err());
+
+    let mut bad_cmv_design = p_cmv.clone();
+    bad_cmv_design.mv_eliminations[0].design_name = "y".to_owned();
+    assert!(bad_cmv_design.replay_certificates().is_err());
+    assert!(ReducedPosterior::bind(bad_cmv_design, &data_cmv).is_err());
+
+    // 4. Non-centered MV wrapper tampering (`terms[0].prior_sd` mutated, or reconstruct metadata altered).
+    let m_ncmv = compile_source(RADON_VIS_NC, &reg, None).expect("compile nc mv");
+    let p_ncmv = compile_plan(&m_ncmv, CompileOptions::default()).expect("plan nc mv");
+    assert_eq!(p_ncmv.nc_mv_eliminations.len(), 1);
+    let nc_mv = &p_ncmv.nc_mv_eliminations[0];
+    let CertWitness::LogQuadNonCenteredBlockDiagMv(w_mv) = &nc_mv.certificate.witness else {
+        panic!("expected mv nc witness");
+    };
+    let KernelKind::GaussianConditional {
+        eliminated,
+        precision: LinOp::BlockDiag { dim, block },
+        linear,
+    } = &nc_mv.rewrite.reconstruct.kind
+    else {
+        panic!("expected GaussianConditional mv reconstruction kernel");
+    };
+    assert_eq!(eliminated.len(), 2);
+    assert_eq!(*dim, w_mv.group_dim);
+    assert_eq!(*linear, w_mv.reconstruct_linear);
+    let LinOp::Dense { matrix, .. } = block.as_ref() else {
+        panic!("expected Dense inner block for MV reconstruction");
+    };
+    assert_eq!(*matrix, w_mv.reconstruct_precision);
+    assert!(matches!(
+        &nc_mv.rewrite.post.exprs.get(*matrix).unwrap().kind,
+        ExprKind::Call { kernel, .. } if kernel.0 == KERNEL_LOGQUAD_NC_MV_COND_PREC
+    ));
+    assert!(matches!(
+        &nc_mv.rewrite.post.exprs.get(*linear).unwrap().kind,
+        ExprKind::Call { kernel, .. } if kernel.0 == KERNEL_LOGQUAD_NC_MV_COND_LINEAR
+    ));
+
+    let data_ncmv = BoundData::new()
+        .with_dim("J", 2)
+        .with_dim("N", 4)
+        .with_indices("county_idx", &[0, 0, 1, 1])
+        .with_reals("floor_measure", vec![0.0, 1.0, 0.5, 1.5])
+        .with_reals("log_radon", vec![1.0, 0.4, 1.2, 0.8]);
+
+    let mut bad_ncmv_sd = p_ncmv.clone();
+    bad_ncmv_sd.nc_mv_eliminations[0].terms[0].prior_sd = None;
+    assert!(bad_ncmv_sd.replay_certificates().is_err());
+    assert!(ReducedPosterior::bind(bad_ncmv_sd, &data_ncmv).is_err());
+
+    let mut bad_ncmv_recon = p_ncmv.clone();
+    let bogus_mv_lin = bad_ncmv_recon.nc_mv_eliminations[0].obs_sd;
+    if let KernelKind::GaussianConditional { linear, .. } = &mut bad_ncmv_recon.nc_mv_eliminations
+        [0]
+    .rewrite
+    .reconstruct
+    .kind
+    {
+        *linear = bogus_mv_lin;
+    }
+    assert!(bad_ncmv_recon.replay_certificates().is_err());
+    assert!(ReducedPosterior::bind(bad_ncmv_recon, &data_ncmv).is_err());
+}
+
+#[test]
+fn pass4_nc_cleanly_declines_nonlinear_modifiers_latent_scale_and_extra_z_uses() {
+    let reg = ModuleRegistry::new();
+
+    // 1. Nonlinear use of deterministic `alpha` (`exp(alpha[g])`).
+    let nonlinear_src = r"
+model nc_nonlinear[J](y: real[J]) {
+    mu ~ normal(0, 5)
+    tau: positive ~ half_normal(2)
+    plate g in J {
+        z[g] ~ normal(0, 1)
+    }
+    alpha = mu + tau * z
+    plate g in J {
+        observe y[g] ~ normal(exp(alpha[g]), 1.0)
+    }
+}
+";
+    let m_nl = compile_source(nonlinear_src, &reg, None).expect("compile nonlinear");
+    let p_nl = compile_plan(&m_nl, CompileOptions::default()).expect("plan nonlinear");
+    assert!(
+        p_nl.eliminations.is_empty() && p_nl.nc_mv_eliminations.is_empty(),
+        "nonlinear alpha usage must not trigger Pass 4 NC"
+    );
+
+    // 2. Modified prior or observation (`trunc`, `weight`, `cens`).
+    let mod_cases = [
+        r"
+model nc_trunc_obs[J](y: real[J]) {
+    mu ~ normal(0, 5)
+    tau: positive ~ half_normal(2)
+    plate g in J {
+        z[g] ~ normal(0, 1)
+        observe y[g] ~ normal(mu + tau * z[g], 1.0) | trunc(-5.0, 5.0)
+    }
+}
+",
+        r"
+model nc_weight_obs[J](y: real[J]) {
+    mu ~ normal(0, 5)
+    tau: positive ~ half_normal(2)
+    plate g in J {
+        z[g] ~ normal(0, 1)
+        observe y[g] ~ normal(mu + tau * z[g], 1.0) | weight(0.5)
+    }
+}
+",
+        r"
+model nc_cens_obs[J](y: real[J]) {
+    mu ~ normal(0, 5)
+    tau: positive ~ half_normal(2)
+    plate g in J {
+        z[g] ~ normal(0, 1)
+        observe y[g] ~ normal(mu + tau * z[g], 1.0) | cens(0.0, 5.0)
+    }
+}
+",
+        r"
+model nc_weight_prior[J](y: real[J]) {
+    mu ~ normal(0, 5)
+    tau: positive ~ half_normal(2)
+    plate g in J {
+        z[g] ~ normal(0, 1) | weight(0.5)
+        observe y[g] ~ normal(mu + tau * z[g], 1.0)
+    }
+}
+",
+    ];
+    for (idx, src) in mod_cases.iter().enumerate() {
+        let m = compile_source(src, &reg, None).expect("compile modifier case");
+        let p = compile_plan(&m, CompileOptions::default()).expect("plan modifier case");
+        assert!(
+            p.eliminations.is_empty() && p.nc_mv_eliminations.is_empty(),
+            "modifier case {idx} must not trigger Pass 4 NC"
+        );
+    }
+
+    // 3. Latent-dependent observation scale (`exp(z[g])` or `exp(alpha[g])`).
+    let latent_scale_src = r"
+model nc_latent_scale[J](y: real[J]) {
+    mu ~ normal(0, 5)
+    tau: positive ~ half_normal(2)
+    plate g in J {
+        z[g] ~ normal(0, 1)
+        observe y[g] ~ normal(mu + tau * z[g], exp(z[g]))
+    }
+}
+";
+    let m_ls = compile_source(latent_scale_src, &reg, None).expect("compile latent scale");
+    let p_ls = compile_plan(&m_ls, CompileOptions::default()).expect("plan latent scale");
+    assert!(
+        p_ls.eliminations.is_empty() && p_ls.nc_mv_eliminations.is_empty(),
+        "latent-dependent obs scale must not trigger Pass 4 NC"
+    );
+
+    // 4. Extra direct use of `z` outside the affine deterministic (extra potential on `z`).
+    let extra_z_src = r"
+model nc_extra_z[J](y: real[J]) {
+    mu ~ normal(0, 5)
+    tau: positive ~ half_normal(2)
+    plate g in J {
+        z[g] ~ normal(0, 1)
+        potential(z) += -0.1 * z[g] * z[g]
+    }
+    alpha = mu + tau * z
+    plate g in J {
+        observe y[g] ~ normal(alpha[g], 1.0)
+    }
+}
+";
+    let m_ez = compile_source(extra_z_src, &reg, None).expect("compile extra z");
+    let p_ez = compile_plan(&m_ez, CompileOptions::default()).expect("plan extra z");
+    assert!(
+        p_ez.eliminations.is_empty() && p_ez.nc_mv_eliminations.is_empty(),
+        "extra direct use of z outside affine deterministic must not trigger Pass 4 NC"
+    );
+}

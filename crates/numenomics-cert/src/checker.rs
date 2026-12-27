@@ -2,8 +2,9 @@
 //! auditable, zero `unsafe`, zero floating-point heuristics).
 
 use crate::cert::{
-    CertWitness, FpStabilizeWitness, HmmMarginalWitness, LogQuadBlockDiagMvWitness,
-    LogQuadBlockDiagWitness, LogQuadNonCenteredBlockDiagMvWitness,
+    CertWitness, FpStabilizeWitness, HmmMarginalWitness, KERNEL_LOGQUAD_NC_COND_LINEAR,
+    KERNEL_LOGQUAD_NC_COND_PREC, KERNEL_LOGQUAD_NC_MV_COND_LINEAR, KERNEL_LOGQUAD_NC_MV_COND_PREC,
+    LogQuadBlockDiagMvWitness, LogQuadBlockDiagWitness, LogQuadNonCenteredBlockDiagMvWitness,
     LogQuadNonCenteredBlockDiagWitness, NonCenterWitness, ObsIndexSpec, RULE_FP_STABILIZE,
     RULE_HMM_MARGINAL, RULE_LOGQUAD_BLOCK_DIAG, RULE_LOGQUAD_BLOCK_DIAG_MV,
     RULE_LOGQUAD_NC_BLOCK_DIAG, RULE_LOGQUAD_NC_BLOCK_DIAG_MV, RULE_NON_CENTER, RewriteCertificate,
@@ -797,6 +798,193 @@ fn verify_logquad_nc_block_diag(
         }
     }
 
+    // 9. Verify certified non-centered conditional reconstruction expressions in `post.exprs`.
+    verify_nc_1d_reconstruct_exprs(post, w)?;
+
+    Ok(())
+}
+
+/// Checks that `expr` in `post` matches `Some(expected)` by `ExprId`, or `None` by constant `default`.
+fn matches_opt_expr_or_const(
+    post: &Density<Constrained>,
+    expr: ExprId,
+    expected: Option<ExprId>,
+    default_val: f64,
+) -> bool {
+    match expected {
+        Some(exp) => expr == exp,
+        None => is_const_num(post, expr, default_val),
+    }
+}
+
+/// Checks that `expr` in `post` is a direct scalar/vector variable reference `Atom::Ref(var_id)`.
+fn is_direct_var_ref(post: &Density<Constrained>, expr: ExprId, var_id: VarId) -> bool {
+    post.exprs.get(expr).is_some_and(|node| {
+        matches!(
+            &node.kind,
+            ExprKind::Atom {
+                atom: Atom::Ref(id),
+                dims,
+            } if *id == var_id && dims.is_empty()
+        )
+    })
+}
+
+/// Verifies that `w.reconstruct_precision` and `w.reconstruct_linear` encode the exact
+/// non-centered 1D conditional posterior `P_g = 1 + tau^2 * W_g` and
+/// `b_g = tau * sum_{i: idx[i]=g} (y_i - mu) / obs_sd_i^2`.
+fn verify_nc_1d_reconstruct_exprs(
+    post: &Density<Constrained>,
+    w: &LogQuadNonCenteredBlockDiagWitness,
+) -> Result<(), CertError> {
+    let index_map_var = match w.obs_index {
+        ObsIndexSpec::DirectPlate => None,
+        ObsIndexSpec::IndexedMap { index_map_var, .. } => Some(index_map_var),
+    };
+
+    let expected_prec_len = 2 + usize::from(index_map_var.is_some());
+    let valid_prec = post.exprs.get(w.reconstruct_precision).is_some_and(|node| {
+        matches!(
+            &node.kind,
+            ExprKind::Call { kernel, args }
+                if kernel.0 == KERNEL_LOGQUAD_NC_COND_PREC
+                    && args.len() == expected_prec_len
+                    && matches_opt_expr_or_const(post, args[0], w.prior_sd, 1.0)
+                    && args[1] == w.obs_sd
+                    && index_map_var.is_none_or(|idx| is_direct_var_ref(post, args[2], idx))
+        )
+    });
+    if !valid_prec {
+        return Err(CertError::InvalidPostFactors(format!(
+            "reconstruct_precision must call `{KERNEL_LOGQUAD_NC_COND_PREC}` with certified [prior_sd, obs_sd, index_map?] args"
+        )));
+    }
+
+    let expected_lin_len = 4 + usize::from(index_map_var.is_some());
+    let valid_lin = post.exprs.get(w.reconstruct_linear).is_some_and(|node| {
+        matches!(
+            &node.kind,
+            ExprKind::Call { kernel, args }
+                if kernel.0 == KERNEL_LOGQUAD_NC_COND_LINEAR
+                    && args.len() == expected_lin_len
+                    && is_direct_var_ref(post, args[0], w.obs_var)
+                    && matches_opt_expr_or_const(post, args[1], w.prior_mean, 0.0)
+                    && matches_opt_expr_or_const(post, args[2], w.prior_sd, 1.0)
+                    && args[3] == w.obs_sd
+                    && index_map_var.is_none_or(|idx| is_direct_var_ref(post, args[4], idx))
+        )
+    });
+    if !valid_lin {
+        return Err(CertError::InvalidPostFactors(format!(
+            "reconstruct_linear must call `{KERNEL_LOGQUAD_NC_COND_LINEAR}` with certified [obs_var, prior_mean, prior_sd, obs_sd, index_map?] args"
+        )));
+    }
+
+    for &expr in &[w.reconstruct_precision, w.reconstruct_linear] {
+        if expr_refs_var(post, expr, w.eliminated_var) {
+            return Err(CertError::LeakedVariableReference(w.eliminated_var));
+        }
+        for &det_id in &w.pruned_det_vars {
+            if expr_refs_var(post, expr, det_id) {
+                return Err(CertError::LeakedVariableReference(det_id));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Verifies that `w.reconstruct_precision` and `w.reconstruct_linear` encode the exact
+/// non-centered MV conditional posterior `P_g = I_K + L_0^T (X_g^T W_g X_g) L_0` and
+/// `b_g = L_0^T X_g^T W_g (y_g - X_g mu)`.
+fn verify_nc_mv_reconstruct_exprs(
+    post: &Density<Constrained>,
+    w: &LogQuadNonCenteredBlockDiagMvWitness,
+    eliminated_vars: &[VarId],
+) -> Result<(), CertError> {
+    let index_map_var = match w.obs_index {
+        ObsIndexSpec::DirectPlate => None,
+        ObsIndexSpec::IndexedMap { index_map_var, .. } => Some(index_map_var),
+    };
+    let k = w.terms.len();
+    let expected_prec_len = 1 + 2 * k + usize::from(index_map_var.is_some());
+    let valid_prec = post.exprs.get(w.reconstruct_precision).is_some_and(|node| {
+        let ExprKind::Call { kernel, args } = &node.kind else {
+            return false;
+        };
+        if kernel.0 != KERNEL_LOGQUAD_NC_MV_COND_PREC
+            || args.len() != expected_prec_len
+            || args[0] != w.obs_sd
+        {
+            return false;
+        }
+        for (idx, term) in w.terms.iter().enumerate() {
+            let base = 1 + 2 * idx;
+            if !matches_opt_expr_or_const(post, args[base], term.prior_sd, 1.0) {
+                return false;
+            }
+            let cov_ok = match term.covariate_var {
+                Some(cv) => is_direct_var_ref(post, args[base + 1], cv),
+                None => is_const_num(post, args[base + 1], 1.0),
+            };
+            if !cov_ok {
+                return false;
+            }
+        }
+        index_map_var.is_none_or(|idx_var| is_direct_var_ref(post, args[1 + 2 * k], idx_var))
+    });
+    if !valid_prec {
+        return Err(CertError::InvalidPostFactors(format!(
+            "reconstruct_precision must call `{KERNEL_LOGQUAD_NC_MV_COND_PREC}` with certified [obs_sd, (prior_sd, cov)*, index_map?] args"
+        )));
+    }
+
+    let expected_lin_len = 2 + 3 * k + usize::from(index_map_var.is_some());
+    let valid_lin = post.exprs.get(w.reconstruct_linear).is_some_and(|node| {
+        let ExprKind::Call { kernel, args } = &node.kind else {
+            return false;
+        };
+        if kernel.0 != KERNEL_LOGQUAD_NC_MV_COND_LINEAR
+            || args.len() != expected_lin_len
+            || !is_direct_var_ref(post, args[0], w.obs_var)
+            || args[1] != w.obs_sd
+        {
+            return false;
+        }
+        for (idx, term) in w.terms.iter().enumerate() {
+            let base = 2 + 3 * idx;
+            if !matches_opt_expr_or_const(post, args[base], term.prior_mean, 0.0)
+                || !matches_opt_expr_or_const(post, args[base + 1], term.prior_sd, 1.0)
+            {
+                return false;
+            }
+            let cov_ok = match term.covariate_var {
+                Some(cv) => is_direct_var_ref(post, args[base + 2], cv),
+                None => is_const_num(post, args[base + 2], 1.0),
+            };
+            if !cov_ok {
+                return false;
+            }
+        }
+        index_map_var.is_none_or(|idx_var| is_direct_var_ref(post, args[2 + 3 * k], idx_var))
+    });
+    if !valid_lin {
+        return Err(CertError::InvalidPostFactors(format!(
+            "reconstruct_linear must call `{KERNEL_LOGQUAD_NC_MV_COND_LINEAR}` with certified [obs_var, obs_sd, (prior_mean, prior_sd, cov)*, index_map?] args"
+        )));
+    }
+
+    for &expr in &[w.reconstruct_precision, w.reconstruct_linear] {
+        for &elim_id in eliminated_vars {
+            if expr_refs_var(post, expr, elim_id) {
+                return Err(CertError::LeakedVariableReference(elim_id));
+            }
+        }
+        for &det_id in &w.pruned_det_vars {
+            if expr_refs_var(post, expr, det_id) {
+                return Err(CertError::LeakedVariableReference(det_id));
+            }
+        }
+    }
     Ok(())
 }
 
@@ -1099,6 +1287,9 @@ fn verify_logquad_nc_block_diag_mv(
             return Err(CertError::LeakedVariableReference(det_id));
         }
     }
+
+    // 7. Verify certified non-centered MV conditional reconstruction expressions in `post.exprs`.
+    verify_nc_mv_reconstruct_exprs(post, w, &eliminated_vars)?;
 
     Ok(())
 }

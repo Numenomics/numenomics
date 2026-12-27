@@ -6,11 +6,12 @@ use crate::logquad::{
     is_scalar_prior_param, support_bounds_use_var,
 };
 use numenomics_cert::{
-    CertError, CertWitness, LogQuadNonCenteredBlockDiagMvWitness,
-    LogQuadNonCenteredBlockDiagWitness, NonCenteredMvTermWitness, ObsIndexSpec,
-    RULE_LOGQUAD_NC_BLOCK_DIAG, RULE_LOGQUAD_NC_BLOCK_DIAG_MV, RewriteCertificate,
-    THEOREM_LOGQUAD_NC_BLOCK_DIAG, THEOREM_LOGQUAD_NC_BLOCK_DIAG_MV, classify_obs_scale,
-    verify_certificate,
+    CertError, CertWitness, KERNEL_LOGQUAD_NC_COND_LINEAR, KERNEL_LOGQUAD_NC_COND_PREC,
+    KERNEL_LOGQUAD_NC_MV_COND_LINEAR, KERNEL_LOGQUAD_NC_MV_COND_PREC,
+    LogQuadNonCenteredBlockDiagMvWitness, LogQuadNonCenteredBlockDiagWitness,
+    NonCenteredMvTermWitness, ObsIndexSpec, RULE_LOGQUAD_NC_BLOCK_DIAG,
+    RULE_LOGQUAD_NC_BLOCK_DIAG_MV, RewriteCertificate, THEOREM_LOGQUAD_NC_BLOCK_DIAG,
+    THEOREM_LOGQUAD_NC_BLOCK_DIAG_MV, classify_obs_scale, verify_certificate,
 };
 use numenomics_model::{
     Atom, Constrained, Decision, DecisionStatus, Density, DimId, DistFamily, Dtype, Evidence,
@@ -193,6 +194,49 @@ pub fn eliminate_non_centered_block_diag_logquad(
             )
         });
 
+        let obs_var_ref = post.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Ref(obs.obs_var),
+                dims: Vec::new(),
+            },
+            span,
+        );
+        let index_map_ref = match obs.obs_index {
+            ObsIndexSpec::DirectPlate => None,
+            ObsIndexSpec::IndexedMap { index_map_var, .. } => Some(post.exprs.push(
+                ExprKind::Atom {
+                    atom: Atom::Ref(index_map_var),
+                    dims: Vec::new(),
+                },
+                span,
+            )),
+        };
+        let mut prec_args = vec![resolved_prior_sd, obs.obs_sd];
+        let mut lin_args = vec![
+            obs_var_ref,
+            resolved_prior_mean,
+            resolved_prior_sd,
+            obs.obs_sd,
+        ];
+        if let Some(idx_ref) = index_map_ref {
+            prec_args.push(idx_ref);
+            lin_args.push(idx_ref);
+        }
+        let reconstruct_precision = post.exprs.push(
+            ExprKind::Call {
+                kernel: KernelId::new(KERNEL_LOGQUAD_NC_COND_PREC),
+                args: prec_args,
+            },
+            span,
+        );
+        let reconstruct_linear = post.exprs.push(
+            ExprKind::Call {
+                kernel: KernelId::new(KERNEL_LOGQUAD_NC_COND_LINEAR),
+                args: lin_args,
+            },
+            span,
+        );
+
         let witness = LogQuadNonCenteredBlockDiagWitness {
             eliminated_var: var.id,
             plate_dim,
@@ -205,6 +249,8 @@ pub fn eliminate_non_centered_block_diag_logquad(
             obs_sd: obs.obs_sd,
             pruned_det_vars,
             marginal_factor_id: next_factor_id,
+            reconstruct_precision,
+            reconstruct_linear,
         };
 
         let cert = RewriteCertificate::seal(
@@ -233,13 +279,13 @@ pub fn eliminate_non_centered_block_diag_logquad(
             dim: plate_dim,
             block: Box::new(LinOp::Diag {
                 dim: plate_dim,
-                diag: resolved_prior_sd,
+                diag: reconstruct_precision,
             }),
         };
         let reconstruct = Kernel::new(KernelKind::GaussianConditional {
             eliminated: vec![var.id],
             precision: cond_prec,
-            linear: resolved_prior_mean,
+            linear: reconstruct_linear,
         });
 
         let short_hash = &cert.digest.to_hex()[..6];
@@ -464,6 +510,77 @@ pub fn eliminate_non_centered_block_diag_mv(
             span,
         });
 
+        let obs_var_ref = post.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Ref(obs_var),
+                dims: Vec::new(),
+            },
+            span,
+        );
+        let const_zero = post.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Const(Literal::Real(0.0)),
+                dims: Vec::new(),
+            },
+            span,
+        );
+        let const_one = post.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Const(Literal::Real(1.0)),
+                dims: Vec::new(),
+            },
+            span,
+        );
+        let mut mv_prec_args = Vec::with_capacity(1 + 2 * term_witnesses.len() + 1);
+        mv_prec_args.push(obs_sd);
+        let mut mv_lin_args = Vec::with_capacity(2 + 3 * term_witnesses.len() + 1);
+        mv_lin_args.push(obs_var_ref);
+        mv_lin_args.push(obs_sd);
+        for tw in &term_witnesses {
+            let mu_expr = tw.prior_mean.unwrap_or(const_zero);
+            let tau_expr = tw.prior_sd.unwrap_or(const_one);
+            let cov_expr = match tw.covariate_var {
+                Some(cv) => post.exprs.push(
+                    ExprKind::Atom {
+                        atom: Atom::Ref(cv),
+                        dims: Vec::new(),
+                    },
+                    span,
+                ),
+                None => const_one,
+            };
+            mv_prec_args.push(tau_expr);
+            mv_prec_args.push(cov_expr);
+            mv_lin_args.push(mu_expr);
+            mv_lin_args.push(tau_expr);
+            mv_lin_args.push(cov_expr);
+        }
+        if let ObsIndexSpec::IndexedMap { index_map_var, .. } = obs_index {
+            let idx_ref = post.exprs.push(
+                ExprKind::Atom {
+                    atom: Atom::Ref(index_map_var),
+                    dims: Vec::new(),
+                },
+                span,
+            );
+            mv_prec_args.push(idx_ref);
+            mv_lin_args.push(idx_ref);
+        }
+        let reconstruct_precision = post.exprs.push(
+            ExprKind::Call {
+                kernel: KernelId::new(KERNEL_LOGQUAD_NC_MV_COND_PREC),
+                args: mv_prec_args,
+            },
+            span,
+        );
+        let reconstruct_linear = post.exprs.push(
+            ExprKind::Call {
+                kernel: KernelId::new(KERNEL_LOGQUAD_NC_MV_COND_LINEAR),
+                args: mv_lin_args,
+            },
+            span,
+        );
+
         let witness = LogQuadNonCenteredBlockDiagMvWitness {
             terms: term_witnesses,
             group_dim,
@@ -473,6 +590,8 @@ pub fn eliminate_non_centered_block_diag_mv(
             obs_sd,
             pruned_det_vars,
             marginal_factor_id: next_factor_id,
+            reconstruct_precision,
+            reconstruct_linear,
         };
 
         let cert = RewriteCertificate::seal(
@@ -505,15 +624,15 @@ pub fn eliminate_non_centered_block_diag_mv(
 
         let cond_prec = LinOp::BlockDiag {
             dim: group_dim,
-            block: Box::new(LinOp::Diag {
+            block: Box::new(LinOp::Dense {
                 dim: group_dim,
-                diag: obs_sd,
+                matrix: reconstruct_precision,
             }),
         };
         let reconstruct = Kernel::new(KernelKind::GaussianConditional {
             eliminated: eliminated_vars,
             precision: cond_prec,
-            linear: obs_sd,
+            linear: reconstruct_linear,
         });
 
         let short_hash = &cert.digest.to_hex()[..6];

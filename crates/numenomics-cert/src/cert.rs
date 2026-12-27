@@ -41,6 +41,23 @@ pub const RULE_LOGQUAD_NC_BLOCK_DIAG_MV: &str = "logquad.non_centered_block_diag
 pub const THEOREM_LOGQUAD_NC_BLOCK_DIAG_MV: &str =
     "NumenomicsPPL.logQuad_nonCentered_blockDiag_mv_sound";
 
+/// Canonical reconstruction kernel for 1D non-centered conditional precision
+/// `P_g = 1 + tau^2 * sum_{i: idx[i]=g} obs_sd_i^{-2}` (strictly `>= 1` for all real `tau`).
+pub const KERNEL_LOGQUAD_NC_COND_PREC: &str = "logquad.non_centered_block_diag_cond_precision";
+
+/// Canonical reconstruction kernel for 1D non-centered conditional linear term
+/// `b_g = tau * sum_{i: idx[i]=g} (y_i - mu) / obs_sd_i^2`.
+pub const KERNEL_LOGQUAD_NC_COND_LINEAR: &str = "logquad.non_centered_block_diag_cond_linear";
+
+/// Canonical reconstruction kernel for MV non-centered conditional precision
+/// `P_g = I_K + L_0^T (X_g^T W_g X_g) L_0` (strictly SPD `>= I_K`).
+pub const KERNEL_LOGQUAD_NC_MV_COND_PREC: &str =
+    "logquad.non_centered_block_diag_mv_cond_precision";
+
+/// Canonical reconstruction kernel for MV non-centered conditional linear term
+/// `b_g = L_0^T X_g^T W_g (y_g - X_g mu)`.
+pub const KERNEL_LOGQUAD_NC_MV_COND_LINEAR: &str = "logquad.non_centered_block_diag_mv_cond_linear";
+
 /// Canonical rule identifier for Pass 1 floating-point stabilization.
 pub const RULE_FP_STABILIZE: &str = "fp_stabilize";
 
@@ -321,6 +338,10 @@ pub struct LogQuadNonCenteredBlockDiagWitness {
     pub pruned_det_vars: Vec<VarId>,
     /// Replacement marginal factor ID in the post-rewrite density.
     pub marginal_factor_id: FactorId,
+    /// Certified expression in `post.exprs` calling [`KERNEL_LOGQUAD_NC_COND_PREC`].
+    pub reconstruct_precision: ExprId,
+    /// Certified expression in `post.exprs` calling [`KERNEL_LOGQUAD_NC_COND_LINEAR`].
+    pub reconstruct_linear: ExprId,
 }
 
 impl LogQuadNonCenteredBlockDiagWitness {
@@ -336,6 +357,8 @@ impl LogQuadNonCenteredBlockDiagWitness {
         enc.write_u32(self.obs_sd.0);
         enc.write_slice(&self.pruned_det_vars, |e, v| e.write_u32(v.0));
         enc.write_u32(self.marginal_factor_id.0);
+        enc.write_u32(self.reconstruct_precision.0);
+        enc.write_u32(self.reconstruct_linear.0);
     }
 }
 
@@ -383,6 +406,10 @@ pub struct LogQuadNonCenteredBlockDiagMvWitness {
     pub pruned_det_vars: Vec<VarId>,
     /// Replacement marginal factor ID in the post-rewrite density.
     pub marginal_factor_id: FactorId,
+    /// Certified expression in `post.exprs` calling [`KERNEL_LOGQUAD_NC_MV_COND_PREC`].
+    pub reconstruct_precision: ExprId,
+    /// Certified expression in `post.exprs` calling [`KERNEL_LOGQUAD_NC_MV_COND_LINEAR`].
+    pub reconstruct_linear: ExprId,
 }
 
 impl LogQuadNonCenteredBlockDiagMvWitness {
@@ -395,6 +422,8 @@ impl LogQuadNonCenteredBlockDiagMvWitness {
         enc.write_u32(self.obs_sd.0);
         enc.write_slice(&self.pruned_det_vars, |e, v| e.write_u32(v.0));
         enc.write_u32(self.marginal_factor_id.0);
+        enc.write_u32(self.reconstruct_precision.0);
+        enc.write_u32(self.reconstruct_linear.0);
     }
 }
 

@@ -16,8 +16,8 @@ use numenomics_cert::{
 };
 use numenomics_model::{
     Atom, BijectorKind, BijectorTerm, CheckError, Constrained, ContentHash, Decision,
-    DecisionStatus, Density, DimId, Evidence, ExprKind, MapOp, Model, Rewrite, RuleId, Size,
-    Support, Unconstrained, VarDecl, check_model,
+    DecisionStatus, Density, DimId, Evidence, ExprId, ExprKind, KernelKind, LinOp, Literal, MapOp,
+    Model, Rewrite, RuleId, Size, Support, Unconstrained, VarDecl, VarId, check_model,
 };
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -217,12 +217,45 @@ impl CompiledPlan {
         if cur.content_hash() != self.post_constrained.content_hash() {
             return Err(CertError::PostDensityHashMismatch);
         }
+        self.verify_pass4_wrappers()?;
         // Verify that every Pass 5 `NonCenterRewrite` wrapper agrees verbatim with its
         // certified `rewrite.post` deterministic binding and replacement state variable.
         for nc in &self.non_centerings {
             verify_non_center_wrapper_matches_post(nc)?;
         }
         Ok(steps)
+    }
+
+    /// Validates every executable Pass 4 wrapper field (1D centered, 1D non-centered, MV centered,
+    /// and MV non-centered — including non-centered conditional reconstruction kernel metadata)
+    /// against its certified witness and step pre-density.
+    ///
+    /// Called by both [`Self::replay_certificates`] and [`crate::runtime::ReducedPosterior::bind`]
+    /// so untrusted wrapper tampering can never bypass certified witnesses.
+    ///
+    /// # Errors
+    /// Returns [`CertError`] if any Pass 4 wrapper diverges from its certified witness.
+    pub fn verify_pass4_wrappers(&self) -> Result<(), CertError> {
+        let mut step_pre = &self.pre_density;
+        for fp in &self.fp_stabilizations {
+            step_pre = &fp.rewrite.post;
+        }
+        for hmm in &self.hmm_marginals {
+            step_pre = &hmm.rewrite.post;
+        }
+        for elim in &self.eliminations {
+            verify_block_diag_wrapper_matches_cert(step_pre, elim)?;
+            step_pre = &elim.rewrite.post;
+        }
+        for mv in &self.mv_eliminations {
+            verify_block_diag_mv_wrapper_matches_cert(step_pre, mv)?;
+            step_pre = &mv.rewrite.post;
+        }
+        for nc_mv in &self.nc_mv_eliminations {
+            verify_block_diag_nc_mv_wrapper_matches_cert(step_pre, nc_mv)?;
+            step_pre = &nc_mv.rewrite.post;
+        }
+        Ok(())
     }
 
     /// Formats a human-readable `numenomics explain` report (RFC §5.2).
@@ -544,6 +577,384 @@ fn compile_with_passes(
         optimize,
         coordinates,
     })
+}
+
+fn lookup_dim_name(density: &Density<Constrained>, dim: DimId) -> Option<&str> {
+    density
+        .dims
+        .iter()
+        .find(|d| d.id == dim)
+        .map(|d| d.name.as_str())
+}
+
+fn lookup_var_name(density: &Density<Constrained>, var: VarId) -> Option<&str> {
+    density
+        .state_vars
+        .iter()
+        .chain(density.data_vars.iter())
+        .chain(density.deterministic_vars.iter())
+        .find(|v| v.id == var)
+        .map(|v| v.name.as_str())
+}
+
+fn expr_is_const_real(density: &Density<Constrained>, expr: ExprId, expected: f64) -> bool {
+    density.exprs.get(expr).is_some_and(|node| {
+        matches!(
+            &node.kind,
+            ExprKind::Atom {
+                atom: Atom::Const(Literal::Real(v)),
+                dims,
+            } if dims.is_empty() && v.to_bits() == expected.to_bits()
+        )
+    })
+}
+
+fn expected_obs_dim_and_map<'a>(
+    step_pre: &'a Density<Constrained>,
+    group_dim: DimId,
+    obs_index: &ObsIndexSpec,
+) -> Option<(&'a str, Option<&'a str>)> {
+    match *obs_index {
+        ObsIndexSpec::DirectPlate => Some((lookup_dim_name(step_pre, group_dim)?, None)),
+        ObsIndexSpec::IndexedMap {
+            obs_dim,
+            index_map_var,
+        } => Some((
+            lookup_dim_name(step_pre, obs_dim)?,
+            Some(lookup_var_name(step_pre, index_map_var)?),
+        )),
+    }
+}
+
+fn verify_block_diag_wrapper_matches_cert(
+    step_pre: &Density<Constrained>,
+    elim: &BlockDiagElimination,
+) -> Result<(), CertError> {
+    match &elim.certificate.witness {
+        CertWitness::LogQuadBlockDiag(w) => verify_centered_block_diag_wrapper(step_pre, elim, w),
+        CertWitness::LogQuadNonCenteredBlockDiag(w) => {
+            verify_nc_block_diag_wrapper(step_pre, elim, w)
+        }
+        _ => Err(CertError::InvalidObsFactor(format!(
+            "BlockDiagElimination `{}` does not carry a 1D LogQuad witness",
+            elim.eliminated_name
+        ))),
+    }
+}
+
+fn verify_centered_block_diag_wrapper(
+    step_pre: &Density<Constrained>,
+    elim: &BlockDiagElimination,
+    w: &numenomics_cert::LogQuadBlockDiagWitness,
+) -> Result<(), CertError> {
+    if elim.is_non_centered {
+        return Err(CertError::InvalidObsFactor(format!(
+            "BlockDiagElimination `{}` marks is_non_centered=true on a centered LogQuadBlockDiagWitness",
+            elim.eliminated_name
+        )));
+    }
+    let Some(elim_name) = lookup_var_name(step_pre, w.eliminated_var) else {
+        return Err(CertError::InvalidEliminatedVar(
+            w.eliminated_var,
+            "missing from step pre-density".into(),
+        ));
+    };
+    let Some(plate_name) = lookup_dim_name(step_pre, w.plate_dim) else {
+        return Err(CertError::InvalidObsFactor(
+            "plate_dim missing from step pre-density".into(),
+        ));
+    };
+    let Some((obs_dim_name, index_map_name)) =
+        expected_obs_dim_and_map(step_pre, w.plate_dim, &w.obs_index)
+    else {
+        return Err(CertError::InvalidObsFactor(
+            "obs_index dims/vars missing from step pre-density".into(),
+        ));
+    };
+    let Some(obs_var_name) = lookup_var_name(step_pre, w.obs_var) else {
+        return Err(CertError::InvalidObsFactor(
+            "obs_var missing from step pre-density".into(),
+        ));
+    };
+    if elim.eliminated_var != w.eliminated_var
+        || elim.eliminated_name != elim_name
+        || elim.plate_dim != w.plate_dim
+        || elim.plate_dim_name != plate_name
+        || elim.obs_index != w.obs_index
+        || elim.obs_dim_name != obs_dim_name
+        || elim.index_map_name.as_deref() != index_map_name
+        || elim.obs_var_name != obs_var_name
+        || elim.prior_mean != w.prior_mean
+        || elim.prior_sd != w.prior_sd
+        || elim.obs_sd != w.obs_sd
+    {
+        return Err(CertError::InvalidObsFactor(format!(
+            "BlockDiagElimination `{}` wrapper fields diverge from certified LogQuadBlockDiagWitness",
+            elim.eliminated_name
+        )));
+    }
+    Ok(())
+}
+
+fn verify_nc_block_diag_wrapper(
+    step_pre: &Density<Constrained>,
+    elim: &BlockDiagElimination,
+    w: &numenomics_cert::LogQuadNonCenteredBlockDiagWitness,
+) -> Result<(), CertError> {
+    if !elim.is_non_centered {
+        return Err(CertError::InvalidObsFactor(format!(
+            "BlockDiagElimination `{}` marks is_non_centered=false on a LogQuadNonCenteredBlockDiagWitness",
+            elim.eliminated_name
+        )));
+    }
+    let Some(elim_name) = lookup_var_name(step_pre, w.eliminated_var) else {
+        return Err(CertError::InvalidEliminatedVar(
+            w.eliminated_var,
+            "missing from step pre-density".into(),
+        ));
+    };
+    let Some(plate_name) = lookup_dim_name(step_pre, w.plate_dim) else {
+        return Err(CertError::InvalidObsFactor(
+            "plate_dim missing from step pre-density".into(),
+        ));
+    };
+    let Some((obs_dim_name, index_map_name)) =
+        expected_obs_dim_and_map(step_pre, w.plate_dim, &w.obs_index)
+    else {
+        return Err(CertError::InvalidObsFactor(
+            "obs_index dims/vars missing from step pre-density".into(),
+        ));
+    };
+    let Some(obs_var_name) = lookup_var_name(step_pre, w.obs_var) else {
+        return Err(CertError::InvalidObsFactor(
+            "obs_var missing from step pre-density".into(),
+        ));
+    };
+    let prior_mean_ok = match w.prior_mean {
+        Some(m) => elim.prior_mean == m,
+        None => expr_is_const_real(&elim.rewrite.post, elim.prior_mean, 0.0),
+    };
+    let prior_sd_ok = match w.prior_sd {
+        Some(s) => elim.prior_sd == s,
+        None => expr_is_const_real(&elim.rewrite.post, elim.prior_sd, 1.0),
+    };
+    if elim.eliminated_var != w.eliminated_var
+        || elim.eliminated_name != elim_name
+        || elim.plate_dim != w.plate_dim
+        || elim.plate_dim_name != plate_name
+        || elim.obs_index != w.obs_index
+        || elim.obs_dim_name != obs_dim_name
+        || elim.index_map_name.as_deref() != index_map_name
+        || elim.obs_var_name != obs_var_name
+        || !prior_mean_ok
+        || !prior_sd_ok
+        || elim.obs_sd != w.obs_sd
+    {
+        return Err(CertError::InvalidObsFactor(format!(
+            "BlockDiagElimination `{}` wrapper fields diverge from certified LogQuadNonCenteredBlockDiagWitness",
+            elim.eliminated_name
+        )));
+    }
+    let expected_prec = LinOp::BlockDiag {
+        dim: w.plate_dim,
+        block: Box::new(LinOp::Diag {
+            dim: w.plate_dim,
+            diag: w.reconstruct_precision,
+        }),
+    };
+    let recon_ok = matches!(
+        &elim.rewrite.reconstruct.kind,
+        KernelKind::GaussianConditional {
+            eliminated,
+            precision,
+            linear,
+        } if eliminated.as_slice() == [w.eliminated_var]
+            && *precision == expected_prec
+            && *linear == w.reconstruct_linear
+    );
+    if !recon_ok {
+        return Err(CertError::InvalidPostFactors(format!(
+            "BlockDiagElimination `{}` reconstruction kernel diverges from certified non-centered witness",
+            elim.eliminated_name
+        )));
+    }
+    Ok(())
+}
+
+fn verify_block_diag_mv_wrapper_matches_cert(
+    step_pre: &Density<Constrained>,
+    mv: &BlockDiagMvElimination,
+) -> Result<(), CertError> {
+    let CertWitness::LogQuadBlockDiagMv(w) = &mv.certificate.witness else {
+        return Err(CertError::InvalidBlockDiagMv(format!(
+            "BlockDiagMvElimination `{}` does not carry a LogQuadBlockDiagMvWitness",
+            mv.eliminated_name
+        )));
+    };
+    let Some(elim_name) = lookup_var_name(step_pre, w.eliminated_var) else {
+        return Err(CertError::InvalidBlockDiagMv(
+            "eliminated_var missing from step pre-density".into(),
+        ));
+    };
+    let Some(group_dim_name) = lookup_dim_name(step_pre, w.group_dim) else {
+        return Err(CertError::InvalidBlockDiagMv(
+            "group_dim missing from step pre-density".into(),
+        ));
+    };
+    let Some(feature_dim_name) = lookup_dim_name(step_pre, w.feature_dim) else {
+        return Err(CertError::InvalidBlockDiagMv(
+            "feature_dim missing from step pre-density".into(),
+        ));
+    };
+    let Some(obs_y_decl) = step_pre.data_vars.iter().find(|v| v.id == w.obs_y_var) else {
+        return Err(CertError::InvalidBlockDiagMv(
+            "obs_y_var missing from step pre-density".into(),
+        ));
+    };
+    let Some(&obs_dim) = obs_y_decl.ty.dims.first() else {
+        return Err(CertError::InvalidBlockDiagMv(
+            "obs_y_var has no observation plate dimension".into(),
+        ));
+    };
+    let Some(obs_dim_name) = lookup_dim_name(step_pre, obs_dim) else {
+        return Err(CertError::InvalidBlockDiagMv(
+            "obs_dim missing from step pre-density".into(),
+        ));
+    };
+    let Some(prior_mu_name) = lookup_var_name(step_pre, w.prior_mu_var) else {
+        return Err(CertError::InvalidBlockDiagMv(
+            "prior_mu_var missing from step pre-density".into(),
+        ));
+    };
+    let Some(design_name) = lookup_var_name(step_pre, w.design_var) else {
+        return Err(CertError::InvalidBlockDiagMv(
+            "design_var missing from step pre-density".into(),
+        ));
+    };
+    let Some(group_map_name) = lookup_var_name(step_pre, w.group_map_var) else {
+        return Err(CertError::InvalidBlockDiagMv(
+            "group_map_var missing from step pre-density".into(),
+        ));
+    };
+    if mv.eliminated_var != w.eliminated_var
+        || mv.eliminated_name != elim_name
+        || mv.group_dim != w.group_dim
+        || mv.group_dim_name != group_dim_name
+        || mv.feature_dim != w.feature_dim
+        || mv.feature_dim_name != feature_dim_name
+        || mv.obs_dim != obs_dim
+        || mv.obs_dim_name != obs_dim_name
+        || mv.prior_mu_var != w.prior_mu_var
+        || mv.prior_mu_name != prior_mu_name
+        || mv.prior_tau_var != w.prior_tau_var
+        || mv.prior_chol_corr_var != w.prior_chol_corr_var
+        || mv.obs_sigma_var != w.obs_sigma_var
+        || mv.design_name != design_name
+        || mv.group_map_name != group_map_name
+        || mv.obs_y_name != obs_y_decl.name
+    {
+        return Err(CertError::InvalidBlockDiagMv(format!(
+            "BlockDiagMvElimination `{}` wrapper fields diverge from certified LogQuadBlockDiagMvWitness",
+            mv.eliminated_name
+        )));
+    }
+    Ok(())
+}
+
+fn verify_block_diag_nc_mv_wrapper_matches_cert(
+    step_pre: &Density<Constrained>,
+    nc_mv: &BlockDiagNcMvElimination,
+) -> Result<(), CertError> {
+    let CertWitness::LogQuadNonCenteredBlockDiagMv(w) = &nc_mv.certificate.witness else {
+        return Err(CertError::InvalidBlockDiagMv(
+            "BlockDiagNcMvElimination does not carry a LogQuadNonCenteredBlockDiagMvWitness".into(),
+        ));
+    };
+    if nc_mv.terms.len() != w.terms.len() {
+        return Err(CertError::InvalidBlockDiagMv(
+            "BlockDiagNcMvElimination term count diverges from certified witness".into(),
+        ));
+    }
+    let Some(group_dim_name) = lookup_dim_name(step_pre, w.group_dim) else {
+        return Err(CertError::InvalidBlockDiagMv(
+            "group_dim missing from step pre-density".into(),
+        ));
+    };
+    let Some((obs_dim_name, index_map_name)) =
+        expected_obs_dim_and_map(step_pre, w.group_dim, &w.obs_index)
+    else {
+        return Err(CertError::InvalidBlockDiagMv(
+            "obs_index dims/vars missing from step pre-density".into(),
+        ));
+    };
+    let Some(obs_var_name) = lookup_var_name(step_pre, w.obs_var) else {
+        return Err(CertError::InvalidBlockDiagMv(
+            "obs_var missing from step pre-density".into(),
+        ));
+    };
+    if nc_mv.group_dim != w.group_dim
+        || nc_mv.group_dim_name != group_dim_name
+        || nc_mv.obs_index != w.obs_index
+        || nc_mv.obs_dim_name != obs_dim_name
+        || nc_mv.index_map_name.as_deref() != index_map_name
+        || nc_mv.obs_var_name != obs_var_name
+        || nc_mv.obs_sd != w.obs_sd
+    {
+        return Err(CertError::InvalidBlockDiagMv(
+            "BlockDiagNcMvElimination wrapper metadata diverges from certified witness".into(),
+        ));
+    }
+    let mut expected_eliminated = Vec::with_capacity(w.terms.len());
+    for (term, wt) in nc_mv.terms.iter().zip(&w.terms) {
+        let Some(elim_name) = lookup_var_name(step_pre, wt.eliminated_var) else {
+            return Err(CertError::InvalidBlockDiagMv(
+                "term eliminated_var missing from step pre-density".into(),
+            ));
+        };
+        let expected_cov_name = match wt.covariate_var {
+            Some(cv) => Some(lookup_var_name(step_pre, cv).ok_or_else(|| {
+                CertError::InvalidBlockDiagMv(
+                    "term covariate_var missing from step pre-density".into(),
+                )
+            })?),
+            None => None,
+        };
+        if term.eliminated_var != wt.eliminated_var
+            || term.eliminated_name != elim_name
+            || term.prior_mean != wt.prior_mean
+            || term.prior_sd != wt.prior_sd
+            || term.covariate_name.as_deref() != expected_cov_name
+        {
+            return Err(CertError::InvalidBlockDiagMv(format!(
+                "BlockDiagNcMvElimination term `{}` diverges from certified witness",
+                term.eliminated_name
+            )));
+        }
+        expected_eliminated.push(wt.eliminated_var);
+    }
+    let expected_prec = LinOp::BlockDiag {
+        dim: w.group_dim,
+        block: Box::new(LinOp::Dense {
+            dim: w.group_dim,
+            matrix: w.reconstruct_precision,
+        }),
+    };
+    let recon_ok = matches!(
+        &nc_mv.rewrite.reconstruct.kind,
+        KernelKind::GaussianConditional {
+            eliminated,
+            precision,
+            linear,
+        } if *eliminated == expected_eliminated
+            && *precision == expected_prec
+            && *linear == w.reconstruct_linear
+    );
+    if !recon_ok {
+        return Err(CertError::InvalidPostFactors(
+            "BlockDiagNcMvElimination reconstruction kernel diverges from certified witness".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn verify_non_center_wrapper_matches_post(nc: &NonCenterRewrite) -> Result<(), CertError> {

@@ -177,6 +177,9 @@ impl ReducedPosterior {
     /// surviving factor (or modifier on one) has no evaluator. No factor is ever skipped.
     #[allow(clippy::too_many_lines)]
     pub fn bind(plan: CompiledPlan, data: &BoundData) -> Result<Self, String> {
+        plan.verify_pass4_wrappers()
+            .map_err(|e| format!("Pass 4 wrapper verification failed at bind time: {e}"))?;
+
         let mut certified_pass34_factors: BTreeSet<FactorId> = BTreeSet::new();
         for hmm in &plan.hmm_marginals {
             if let CertWitness::HmmMarginal(w) = &hmm.certificate.witness {

@@ -13,14 +13,15 @@ pub mod receipt;
 pub mod tono;
 
 pub use cert::{
-    CertWitness, FpRewriteSite, FpStabilizeWitness, HmmMarginalWitness, LogQuadBlockDiagMvWitness,
-    LogQuadBlockDiagWitness, LogQuadNonCenteredBlockDiagMvWitness,
-    LogQuadNonCenteredBlockDiagWitness, NonCenterWitness, NonCenteredMvTermWitness, ObsIndexSpec,
-    RULE_FP_STABILIZE, RULE_HMM_MARGINAL, RULE_LOGQUAD_BLOCK_DIAG, RULE_LOGQUAD_BLOCK_DIAG_MV,
-    RULE_LOGQUAD_NC_BLOCK_DIAG, RULE_LOGQUAD_NC_BLOCK_DIAG_MV, RULE_NON_CENTER, RewriteCertificate,
-    THEOREM_FP_STABILIZE, THEOREM_HMM_MARGINAL, THEOREM_LOGQUAD_BLOCK_DIAG,
-    THEOREM_LOGQUAD_BLOCK_DIAG_MV, THEOREM_LOGQUAD_NC_BLOCK_DIAG, THEOREM_LOGQUAD_NC_BLOCK_DIAG_MV,
-    THEOREM_NON_CENTER,
+    CertWitness, FpRewriteSite, FpStabilizeWitness, HmmMarginalWitness,
+    KERNEL_LOGQUAD_NC_COND_LINEAR, KERNEL_LOGQUAD_NC_COND_PREC, KERNEL_LOGQUAD_NC_MV_COND_LINEAR,
+    KERNEL_LOGQUAD_NC_MV_COND_PREC, LogQuadBlockDiagMvWitness, LogQuadBlockDiagWitness,
+    LogQuadNonCenteredBlockDiagMvWitness, LogQuadNonCenteredBlockDiagWitness, NonCenterWitness,
+    NonCenteredMvTermWitness, ObsIndexSpec, RULE_FP_STABILIZE, RULE_HMM_MARGINAL,
+    RULE_LOGQUAD_BLOCK_DIAG, RULE_LOGQUAD_BLOCK_DIAG_MV, RULE_LOGQUAD_NC_BLOCK_DIAG,
+    RULE_LOGQUAD_NC_BLOCK_DIAG_MV, RULE_NON_CENTER, RewriteCertificate, THEOREM_FP_STABILIZE,
+    THEOREM_HMM_MARGINAL, THEOREM_LOGQUAD_BLOCK_DIAG, THEOREM_LOGQUAD_BLOCK_DIAG_MV,
+    THEOREM_LOGQUAD_NC_BLOCK_DIAG, THEOREM_LOGQUAD_NC_BLOCK_DIAG_MV, THEOREM_NON_CENTER,
 };
 pub use checker::{CertError, ObsScaleSpec, classify_obs_scale, verify_certificate};
 pub use fp::FpRewriteRule;
