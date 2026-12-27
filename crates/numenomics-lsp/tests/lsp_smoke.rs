@@ -1,6 +1,9 @@
 //! Integration smoke tests for `numenomics-lsp`.
 
-use numenomics_lsp::{LspServer, byte_offset_to_lsp_pos, read_lsp_frame, write_lsp_frame};
+use numenomics_lsp::{
+    LspServer, MAX_LSP_MESSAGE_BYTES, byte_offset_to_lsp_pos, read_lsp_frame, serve_io,
+    write_lsp_frame,
+};
 use numenomics_syntax::format_source;
 use serde_json::{Value, json};
 use std::io::Cursor;
@@ -377,4 +380,86 @@ fn repeated_hovers_reuse_the_compiled_plan() {
     let edited = VALID_SCHOOLS.replace("normal(0, 5)", "normal(0, 10)");
     let (_, hits, misses) = hover(&edited, "alpha[g]");
     assert_eq!((hits, misses), (2, 2));
+}
+
+#[test]
+fn lsp_recovers_from_malformed_json_and_rejects_oversized_content_length_issue_252() {
+    // 1. Invalid JSON body -> replies with JSON-RPC -32700 and stays alive for subsequent requests.
+    let bad_body = b"{not valid json!!!";
+    let init = serde_json::to_vec(&json!({
+        "jsonrpc": "2.0",
+        "id": 7,
+        "method": "initialize",
+        "params": { "capabilities": {} },
+    }))
+    .unwrap();
+    let exit_msg = serde_json::to_vec(&json!({
+        "jsonrpc": "2.0",
+        "method": "exit",
+    }))
+    .unwrap();
+    let mut input = Vec::new();
+    input.extend_from_slice(format!("Content-Length: {}\r\n\r\n", bad_body.len()).as_bytes());
+    input.extend_from_slice(bad_body);
+    input.extend_from_slice(format!("Content-Length: {}\r\n\r\n", init.len()).as_bytes());
+    input.extend_from_slice(&init);
+    input.extend_from_slice(format!("Content-Length: {}\r\n\r\n", exit_msg.len()).as_bytes());
+    input.extend_from_slice(&exit_msg);
+
+    let mut out = Vec::new();
+    serve_io(&mut Cursor::new(input), &mut out).expect("serve_io must recover from invalid JSON");
+
+    let mut out_reader = Cursor::new(out);
+    let first = read_lsp_frame(&mut out_reader)
+        .expect("read parse error frame")
+        .expect("parse error reply present");
+    assert_eq!(first["error"]["code"], -32700);
+    assert_eq!(first["id"], Value::Null);
+
+    let second = read_lsp_frame(&mut out_reader)
+        .expect("read initialize reply after recovery")
+        .expect("initialize reply present");
+    assert_eq!(second["id"], 7);
+    assert!(second["result"]["capabilities"].is_object());
+
+    // 2. Huge Content-Length -> rejected cleanly with -32600 without allocating 2 GB.
+    let huge = format!("Content-Length: {}\r\n\r\n{{}}", MAX_LSP_MESSAGE_BYTES + 1);
+    let mut out_huge = Vec::new();
+    serve_io(&mut Cursor::new(huge.as_bytes()), &mut out_huge)
+        .expect("oversized Content-Length must fail cleanly without OOM");
+    let mut huge_reader = Cursor::new(out_huge);
+    let err_reply = read_lsp_frame(&mut huge_reader)
+        .expect("read protocol error frame")
+        .expect("protocol error reply present");
+    assert_eq!(err_reply["error"]["code"], -32600);
+
+    // 3. Direct read_lsp_frame rejects huge Content-Length as InvalidData without allocating.
+    let mut raw_huge = Cursor::new(b"Content-Length: 2000000000\r\n\r\n{}".as_slice());
+    let err = read_lsp_frame(&mut raw_huge).expect_err("must reject 2GB Content-Length");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+    // 4. Deeply nested .num source in didOpen returns N01 diagnostic without crashing.
+    let deep = format!(
+        "model m[A](y: real[A]) {{ mu ~ normal({}0{}, 1)\n plate i in A {{ observe y[i] ~ normal(mu, 1) }} }}",
+        "(".repeat(5_000),
+        ")".repeat(5_000)
+    );
+    let mut server = LspServer::new();
+    let replies = server.handle_message(&json!({
+        "jsonrpc": "2.0",
+        "method": "textDocument/didOpen",
+        "params": {
+            "textDocument": {
+                "uri": "file:///models/deep.num",
+                "languageId": "num",
+                "version": 1,
+                "text": deep,
+            }
+        }
+    }));
+    let diags = find_diagnostics(&replies);
+    assert!(
+        diags.iter().any(|d| d["code"] == "N01"),
+        "expected N01 diagnostic on 5000 nested parens, got: {diags:?}"
+    );
 }

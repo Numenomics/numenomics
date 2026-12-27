@@ -881,7 +881,10 @@ impl<'a> Lowerer<'a> {
                 &dist.args,
                 modifiers,
                 scope.active_plates.clone(),
-                PotentialRole::Observed { is_missing: None },
+                PotentialRole::Observed {
+                    is_missing: None,
+                    value: Some(val.id),
+                },
                 span,
                 scope,
             )?;
@@ -2540,7 +2543,7 @@ impl<'a> Lowerer<'a> {
         self.active_fns.pop();
         let (lp, mi_expr) =
             self.apply_potential_modifiers(lp_res?, value_expr, modifiers, span, caller_scope)?;
-        if let PotentialRole::Observed { is_missing } = &mut role {
+        if let PotentialRole::Observed { is_missing, .. } = &mut role {
             *is_missing = mi_expr;
         }
 

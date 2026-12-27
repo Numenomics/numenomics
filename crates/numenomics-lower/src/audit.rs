@@ -1028,6 +1028,40 @@ fn place_gaussian_latents(
         }
         params.reals.insert(mv.eliminated_name.clone(), beta);
     }
+
+    for (block, nc_mv) in plan.nc_mv_eliminations.iter().enumerate() {
+        let moments = posterior.conditional_nc_mv_moments(q, block)?;
+        let n_terms = nc_mv.terms.len();
+        let mut per_var: Vec<Vec<f64>> = (0..n_terms)
+            .map(|_| Vec::with_capacity(moments.len()))
+            .collect();
+        for (g, (mean, precision)) in moments.into_iter().enumerate() {
+            let k = mean.len();
+            let factor = cholesky_lower(k, &precision).ok_or_else(|| {
+                let names = nc_mv
+                    .terms
+                    .iter()
+                    .map(|t| t.eliminated_name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("conditional precision of `[{names}][{g}]` is not positive definite")
+            })?;
+            let delta: Vec<f64> = (0..k)
+                .map(|j| standardized(g + j) / precision[j * k + j].sqrt())
+                .collect();
+            for col in 0..k {
+                let projected: f64 = (col..k).map(|row| factor[row * k + col] * delta[row]).sum();
+                log_cond +=
+                    factor[col * k + col].ln() - half_ln_two_pi - 0.5 * projected * projected;
+            }
+            for r in 0..k {
+                per_var[r].push(mean[r] + delta[r]);
+            }
+        }
+        for (term, values) in nc_mv.terms.iter().zip(per_var) {
+            params.reals.insert(term.eliminated_name.clone(), values);
+        }
+    }
     Ok(log_cond)
 }
 

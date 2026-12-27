@@ -7,18 +7,41 @@ use crate::ast::{
 };
 use crate::lexer::{Token, TokenKind, lex};
 
+/// Maximum allowed nesting depth for recursive Stan expressions, types, and blocks.
+const MAX_PARSE_DEPTH: usize = 256;
+
 pub(crate) fn parse_stan(source: &str) -> Result<StanProgram, StanImportError> {
     let tokens = lex(source)?;
-    let mut parser = Parser { tokens, pos: 0 };
+    let mut parser = Parser {
+        tokens,
+        pos: 0,
+        depth: 0,
+    };
     parser.parse_program()
 }
 
 struct Parser {
     tokens: Vec<Token>,
     pos: usize,
+    depth: usize,
 }
 
 impl Parser {
+    fn with_depth<T>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> Result<T, StanImportError>,
+    ) -> Result<T, StanImportError> {
+        if self.depth >= MAX_PARSE_DEPTH {
+            return Err(StanImportError::Parse {
+                line: self.peek().line,
+                message: format!("maximum parse nesting depth ({MAX_PARSE_DEPTH}) exceeded"),
+            });
+        }
+        self.depth += 1;
+        let res = f(self);
+        self.depth -= 1;
+        res
+    }
     fn peek(&self) -> &Token {
         self.tokens
             .get(self.pos)
@@ -210,6 +233,10 @@ impl Parser {
     }
 
     fn parse_stmt_block(&mut self) -> Result<Vec<StanStmt>, StanImportError> {
+        self.with_depth(Self::parse_stmt_block_inner)
+    }
+
+    fn parse_stmt_block_inner(&mut self) -> Result<Vec<StanStmt>, StanImportError> {
         let open = self.expect(&TokenKind::LBrace, "`{`")?;
         let mut stmts = Vec::new();
         while self.peek().kind != TokenKind::RBrace {
@@ -255,6 +282,10 @@ impl Parser {
     }
 
     fn parse_type(&mut self) -> Result<StanType, StanImportError> {
+        self.with_depth(Self::parse_type_inner)
+    }
+
+    fn parse_type_inner(&mut self) -> Result<StanType, StanImportError> {
         let mut array_dims = Vec::new();
         let (mut kw, mut line) = self.expect_ident("Stan type")?;
         if kw == "array" {
@@ -357,8 +388,12 @@ impl Parser {
         Ok(expr)
     }
 
-    #[allow(clippy::too_many_lines)]
     fn parse_stmt(&mut self) -> Result<StanStmt, StanImportError> {
+        self.with_depth(Self::parse_stmt_inner)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn parse_stmt_inner(&mut self) -> Result<StanStmt, StanImportError> {
         if self.is_type_start() {
             return Ok(StanStmt::Decl(self.parse_decl()?));
         }
@@ -625,6 +660,10 @@ impl Parser {
     }
 
     fn parse_expr(&mut self, min_bp: u8) -> Result<StanExpr, StanImportError> {
+        self.with_depth(|this| this.parse_expr_inner(min_bp))
+    }
+
+    fn parse_expr_inner(&mut self, min_bp: u8) -> Result<StanExpr, StanImportError> {
         let mut lhs = self.parse_unary_or_primary()?;
 
         while let Some((op, l_bp, r_bp)) = infix_bp(&self.peek().kind) {
@@ -654,6 +693,10 @@ impl Parser {
     }
 
     fn parse_unary_or_primary(&mut self) -> Result<StanExpr, StanImportError> {
+        self.with_depth(Self::parse_unary_or_primary_inner)
+    }
+
+    fn parse_unary_or_primary_inner(&mut self) -> Result<StanExpr, StanImportError> {
         let expr = match self.peek().kind.clone() {
             TokenKind::Minus => {
                 self.advance();

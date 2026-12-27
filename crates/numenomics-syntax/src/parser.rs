@@ -25,22 +25,45 @@ pub enum ParseError {
     },
 }
 
+/// Maximum allowed nesting depth for recursive expressions, types, and statements.
+const MAX_PARSE_DEPTH: usize = 256;
+
 /// Parses a complete `.num` source file into a span-preserving [`SourceFile`] AST.
 ///
 /// # Errors
 /// Returns [`ParseError`] on any lexical or syntactic violation.
 pub fn parse_file(source: &str, file_id: FileId) -> Result<SourceFile, ParseError> {
     let tokens = lex(source, file_id)?;
-    let mut parser = Parser { tokens, pos: 0 };
+    let mut parser = Parser {
+        tokens,
+        pos: 0,
+        depth: 0,
+    };
     parser.parse_source_file()
 }
 
 struct Parser {
     tokens: Vec<Token>,
     pos: usize,
+    depth: usize,
 }
 
 impl Parser {
+    fn with_depth<T>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> Result<T, ParseError>,
+    ) -> Result<T, ParseError> {
+        if self.depth >= MAX_PARSE_DEPTH {
+            return Err(ParseError::Syntax {
+                span: self.peek().span,
+                message: format!("maximum parse nesting depth ({MAX_PARSE_DEPTH}) exceeded"),
+            });
+        }
+        self.depth += 1;
+        let res = f(self);
+        self.depth -= 1;
+        res
+    }
     fn peek(&self) -> &Token {
         self.tokens
             .get(self.pos)
@@ -440,6 +463,10 @@ impl Parser {
     }
 
     fn parse_type_expr(&mut self) -> Result<TypeExpr, ParseError> {
+        self.with_depth(Self::parse_type_expr_inner)
+    }
+
+    fn parse_type_expr_inner(&mut self) -> Result<TypeExpr, ParseError> {
         let (head, mut span) = self.expect_ident("type or support name")?;
         let support = match head.as_str() {
             "real" => SupportSpec::Real,
@@ -516,21 +543,21 @@ impl Parser {
     }
 
     fn parse_stmt(&mut self) -> Result<Stmt, ParseError> {
-        match self.peek().kind {
-            TokenKind::Plate => self.parse_plate_stmt(),
-            TokenKind::Observe => self.parse_observe_stmt(),
-            TokenKind::Emit => self.parse_emit_stmt(),
-            TokenKind::Return => self.parse_return_stmt(),
-            TokenKind::Potential => self.parse_potential_stmt(),
-            TokenKind::Ident(_) => self.parse_sample_or_bind_stmt(),
+        self.with_depth(|this| match this.peek().kind {
+            TokenKind::Plate => this.parse_plate_stmt(),
+            TokenKind::Observe => this.parse_observe_stmt(),
+            TokenKind::Emit => this.parse_emit_stmt(),
+            TokenKind::Return => this.parse_return_stmt(),
+            TokenKind::Potential => this.parse_potential_stmt(),
+            TokenKind::Ident(_) => this.parse_sample_or_bind_stmt(),
             _ => {
-                let tok = self.peek();
+                let tok = this.peek();
                 Err(ParseError::Syntax {
                     span: tok.span,
                     message: format!("unexpected token {:?} at start of statement", tok.kind),
                 })
             }
-        }
+        })
     }
 
     fn parse_plate_stmt(&mut self) -> Result<Stmt, ParseError> {
@@ -750,6 +777,10 @@ impl Parser {
     }
 
     fn parse_bp(&mut self, min_bp: u8) -> Result<Expr, ParseError> {
+        self.with_depth(|this| this.parse_bp_inner(min_bp))
+    }
+
+    fn parse_bp_inner(&mut self, min_bp: u8) -> Result<Expr, ParseError> {
         let mut lhs = self.parse_prefix()?;
 
         loop {

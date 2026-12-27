@@ -920,11 +920,13 @@ pub fn map_factor_exprs(factor: &Factor, f: &mut dyn FnMut(ExprId) -> ExprId) ->
             role,
         } => {
             *expr = f(*expr);
-            if let numenomics_model::PotentialRole::Observed {
-                is_missing: Some(miss),
-            } = role
-            {
-                *miss = f(*miss);
+            if let numenomics_model::PotentialRole::Observed { is_missing, value } = role {
+                if let Some(miss) = is_missing {
+                    *miss = f(*miss);
+                }
+                if let Some(val) = value {
+                    *val = f(*val);
+                }
             }
         }
     }

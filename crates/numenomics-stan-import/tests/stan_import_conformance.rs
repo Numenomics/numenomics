@@ -670,3 +670,19 @@ fn stan_truncation_and_brms_weights_match_native_hash() {
         .expect("import open hi");
     assert!(open_hi.num_source.contains("| trunc(_, 10)"));
 }
+
+#[test]
+fn deeply_nested_parens_stan_returns_parse_error_issue_252() {
+    let open = "(".repeat(20_000);
+    let close = ")".repeat(20_000);
+    let stan = format!(
+        "data {{ int N; }}\nparameters {{ real mu; }}\nmodel {{ mu ~ normal({open}0{close}, 1); }}\n"
+    );
+    let err = import_stan(&stan, "deep_parens", None)
+        .expect_err("20000 nested parens must return a clean StanImportError instead of aborting");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("maximum parse nesting depth"),
+        "expected nesting depth parse error, got: {msg}"
+    );
+}

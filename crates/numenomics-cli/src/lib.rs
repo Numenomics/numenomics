@@ -20,7 +20,8 @@ pub use bench::BenchArgs;
 use atomic_write::write_atomic;
 use numenomics_cert::{
     AssumedEntry, AssumptionLedger, LedgerStatus, RECEIPT_SCHEMA_VERSION, RULE_FP_STABILIZE,
-    RULE_HMM_MARGINAL, RULE_LOGQUAD_BLOCK_DIAG, RULE_LOGQUAD_BLOCK_DIAG_MV, RULE_NON_CENTER,
+    RULE_HMM_MARGINAL, RULE_LOGQUAD_BLOCK_DIAG, RULE_LOGQUAD_BLOCK_DIAG_MV,
+    RULE_LOGQUAD_NC_BLOCK_DIAG, RULE_LOGQUAD_NC_BLOCK_DIAG_MV, RULE_NON_CENTER,
     VerificationReceipt,
 };
 use numenomics_lower::{
@@ -907,6 +908,7 @@ fn should_skip_dir(name: &str) -> bool {
 
 /// Renders a `lang.foundation`-style Mermaid `flowchart LR` graph for `plan`.
 #[must_use]
+#[allow(clippy::too_many_lines)]
 pub fn plan_to_mermaid(plan: &CompiledPlan, dim_sizes: &BTreeMap<String, usize>) -> String {
     let orig_dim = try_count_state_coords(&plan.pre_density.state_vars, &plan.model, dim_sizes);
     let reduced_dim = try_count_reduced_coords(plan, dim_sizes);
@@ -975,6 +977,28 @@ pub fn plan_to_mermaid(plan: &CompiledPlan, dim_sizes: &BTreeMap<String, usize>)
         let _ = writeln!(
             out,
             "  {id}[\"Pass 4: BlockDiag({feature_dim}) {target}<br/>{theorem} ({short_digest})\"]"
+        );
+        let _ = writeln!(out, "  {prev} --> {id}");
+        prev = id;
+    }
+
+    for nc_mv in &plan.nc_mv_eliminations {
+        step += 1;
+        let id = format!("P4NCMV_{step}");
+        let names = nc_mv
+            .terms
+            .iter()
+            .map(|t| t.eliminated_name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let target = escape_mermaid_label(&names);
+        let k = nc_mv.terms.len();
+        let theorem = escape_mermaid_label(&nc_mv.certificate.theorem);
+        let digest_hex = nc_mv.certificate.digest.to_hex();
+        let short_digest = short_hex(&digest_hex);
+        let _ = writeln!(
+            out,
+            "  {id}[\"Pass 4: NonCentered BlockDiag({k}) [{target}]<br/>{theorem} ({short_digest})\"]"
         );
         let _ = writeln!(out, "  {prev} --> {id}");
         prev = id;
@@ -1079,7 +1103,7 @@ pub(crate) fn explain_model_json(
         })
         .collect();
 
-    let mv_eliminations: Vec<Value> = plan
+    let mut mv_eliminations: Vec<Value> = plan
         .mv_eliminations
         .iter()
         .map(|mv| {
@@ -1094,6 +1118,22 @@ pub(crate) fn explain_model_json(
             })
         })
         .collect();
+    mv_eliminations.extend(plan.nc_mv_eliminations.iter().map(|nc_mv| {
+        let names: Vec<&str> = nc_mv
+            .terms
+            .iter()
+            .map(|t| t.eliminated_name.as_str())
+            .collect();
+        json!({
+            "eliminated": names,
+            "group_dim": nc_mv.group_dim_name,
+            "feature_dim": nc_mv.terms.len(),
+            "obs_dim": nc_mv.obs_dim_name,
+            "rule_id": nc_mv.certificate.rule_id,
+            "theorem": nc_mv.certificate.theorem,
+            "certificate_digest": nc_mv.certificate.digest.to_hex(),
+        })
+    }));
 
     let compile_us_u64 = u64::try_from(compile_us).unwrap_or(u64::MAX);
     let doc = json!({
@@ -1119,6 +1159,7 @@ fn collect_explain_decisions(plan: &CompiledPlan) -> Vec<Value> {
     let mut hmm_iter = plan.hmm_marginals.iter();
     let mut elim_iter = plan.eliminations.iter();
     let mut mv_iter = plan.mv_eliminations.iter();
+    let mut nc_mv_iter = plan.nc_mv_eliminations.iter();
     let mut nc_iter = plan.non_centerings.iter();
     plan.decisions
         .iter()
@@ -1137,12 +1178,15 @@ fn collect_explain_decisions(plan: &CompiledPlan) -> Vec<Value> {
                     (3, RULE_HMM_MARGINAL) => {
                         hmm_iter.next().map(|item| item.certificate.digest.to_hex())
                     }
-                    (4, RULE_LOGQUAD_BLOCK_DIAG) => elim_iter
+                    (4, RULE_LOGQUAD_BLOCK_DIAG | RULE_LOGQUAD_NC_BLOCK_DIAG) => elim_iter
                         .next()
                         .map(|item| item.certificate.digest.to_hex()),
                     (4, RULE_LOGQUAD_BLOCK_DIAG_MV) => {
                         mv_iter.next().map(|item| item.certificate.digest.to_hex())
                     }
+                    (4, RULE_LOGQUAD_NC_BLOCK_DIAG_MV) => nc_mv_iter
+                        .next()
+                        .map(|item| item.certificate.digest.to_hex()),
                     (5, RULE_NON_CENTER) => {
                         nc_iter.next().map(|item| item.certificate.digest.to_hex())
                     }

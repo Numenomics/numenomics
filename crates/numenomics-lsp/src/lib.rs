@@ -24,9 +24,14 @@ use std::io::{self, BufRead, BufWriter, Write};
 
 const LSP_SOURCE: &str = "numenomics-lsp";
 const SEVERITY_ERROR: u32 = 1;
+const JSONRPC_PARSE_ERROR: i32 = -32700;
+const JSONRPC_INVALID_REQUEST: i32 = -32600;
 const JSONRPC_INVALID_PARAMS: i32 = -32602;
 const JSONRPC_METHOD_NOT_FOUND: i32 = -32601;
 const JSONRPC_INTERNAL_ERROR: i32 = -32603;
+
+/// Maximum accepted LSP `Content-Length` frame size (16 MiB) to prevent OOM aborts.
+pub const MAX_LSP_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 
 /// Stateful, transport-independent LSP server for `.num` documents.
 ///
@@ -288,28 +293,56 @@ pub fn serve_stdio() -> io::Result<()> {
     let stdout = io::stdout();
     let mut reader = stdin.lock();
     let mut writer = BufWriter::new(stdout.lock());
+    serve_io(&mut reader, &mut writer)
+}
+
+/// Runs the LSP framing loop over arbitrary buffered reader/writer streams.
+///
+/// Recovers from malformed JSON-RPC payloads by replying with JSON-RPC `-32700`
+/// Parse Error and continuing to process subsequent messages, and rejects oversized
+/// `Content-Length` headers (`> MAX_LSP_MESSAGE_BYTES`) cleanly with JSON-RPC `-32600`
+/// without allocating unbounded memory.
+///
+/// # Errors
+/// Returns [`io::Error`] on underlying transport read/write failures.
+pub fn serve_io<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> io::Result<()> {
     let mut server = LspServer::new();
 
-    while let Some(msg) = read_lsp_frame(&mut reader)? {
-        let outgoing = server.handle_message(&msg);
-        for reply in &outgoing {
-            write_lsp_frame(&mut writer, reply)?;
-        }
-        if server.should_exit() {
-            break;
+    loop {
+        match read_lsp_frame_outcome(reader)? {
+            LspFrameOutcome::Eof => break,
+            LspFrameOutcome::Message(msg) => {
+                let outgoing = server.handle_message(&msg);
+                for reply in &outgoing {
+                    write_lsp_frame(writer, reply)?;
+                }
+                if server.should_exit() {
+                    break;
+                }
+            }
+            LspFrameOutcome::ParseError(err_msg) => {
+                let reply = jsonrpc_error(Value::Null, JSONRPC_PARSE_ERROR, &err_msg);
+                write_lsp_frame(writer, &reply)?;
+            }
+            LspFrameOutcome::ProtocolError(err_msg) => {
+                let reply = jsonrpc_error(Value::Null, JSONRPC_INVALID_REQUEST, &err_msg);
+                write_lsp_frame(writer, &reply)?;
+                break;
+            }
         }
     }
 
     Ok(())
 }
 
-/// Reads a single `Content-Length`-framed JSON-RPC message from `reader`.
-///
-/// Returns `Ok(None)` on clean EOF before the next header block.
-///
-/// # Errors
-/// Returns [`io::Error`] on I/O failures, malformed headers, or invalid JSON.
-pub fn read_lsp_frame<R: BufRead>(reader: &mut R) -> io::Result<Option<Value>> {
+enum LspFrameOutcome {
+    Eof,
+    Message(Value),
+    ParseError(String),
+    ProtocolError(String),
+}
+
+fn read_lsp_frame_outcome<R: BufRead>(reader: &mut R) -> io::Result<LspFrameOutcome> {
     let mut content_length: Option<usize> = None;
     let mut header_line = String::new();
     let mut saw_any_header = false;
@@ -319,11 +352,10 @@ pub fn read_lsp_frame<R: BufRead>(reader: &mut R) -> io::Result<Option<Value>> {
         let bytes_read = reader.read_line(&mut header_line)?;
         if bytes_read == 0 {
             if !saw_any_header {
-                return Ok(None);
+                return Ok(LspFrameOutcome::Eof);
             }
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "EOF while reading LSP headers",
+            return Ok(LspFrameOutcome::ProtocolError(
+                "EOF while reading LSP headers".into(),
             ));
         }
         let trimmed = header_line.trim_end_matches(['\r', '\n']);
@@ -334,24 +366,59 @@ pub fn read_lsp_frame<R: BufRead>(reader: &mut R) -> io::Result<Option<Value>> {
         if let Some((name, val)) = trimmed.split_once(':')
             && name.trim().eq_ignore_ascii_case("content-length")
         {
-            let parsed = val.trim().parse::<usize>().map_err(|err| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("invalid Content-Length header: {err}"),
-                )
-            })?;
-            content_length = Some(parsed);
+            match val.trim().parse::<usize>() {
+                Ok(parsed) => content_length = Some(parsed),
+                Err(err) => {
+                    return Ok(LspFrameOutcome::ProtocolError(format!(
+                        "invalid Content-Length header: {err}"
+                    )));
+                }
+            }
         }
     }
 
-    let len = content_length.ok_or_else(|| {
-        io::Error::new(io::ErrorKind::InvalidData, "missing Content-Length header")
-    })?;
+    let Some(len) = content_length else {
+        return Ok(LspFrameOutcome::ProtocolError(
+            "missing Content-Length header".into(),
+        ));
+    };
+    if len > MAX_LSP_MESSAGE_BYTES {
+        return Ok(LspFrameOutcome::ProtocolError(format!(
+            "Content-Length {len} exceeds maximum allowed size of {MAX_LSP_MESSAGE_BYTES} bytes"
+        )));
+    }
     let mut body = vec![0u8; len];
-    reader.read_exact(&mut body)?;
-    let value = serde_json::from_slice::<Value>(&body)
-        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
-    Ok(Some(value))
+    if let Err(err) = reader.read_exact(&mut body) {
+        if err.kind() == io::ErrorKind::UnexpectedEof {
+            return Ok(LspFrameOutcome::ProtocolError(
+                "unexpected EOF while reading LSP message body".into(),
+            ));
+        }
+        return Err(err);
+    }
+    match serde_json::from_slice::<Value>(&body) {
+        Ok(value) => Ok(LspFrameOutcome::Message(value)),
+        Err(err) => Ok(LspFrameOutcome::ParseError(format!(
+            "invalid JSON-RPC payload: {err}"
+        ))),
+    }
+}
+
+/// Reads a single `Content-Length`-framed JSON-RPC message from `reader`.
+///
+/// Returns `Ok(None)` on clean EOF before the next header block.
+///
+/// # Errors
+/// Returns [`io::Error`] on I/O failures, malformed headers, oversized `Content-Length`,
+/// or invalid JSON.
+pub fn read_lsp_frame<R: BufRead>(reader: &mut R) -> io::Result<Option<Value>> {
+    match read_lsp_frame_outcome(reader)? {
+        LspFrameOutcome::Eof => Ok(None),
+        LspFrameOutcome::Message(value) => Ok(Some(value)),
+        LspFrameOutcome::ParseError(msg) | LspFrameOutcome::ProtocolError(msg) => {
+            Err(io::Error::new(io::ErrorKind::InvalidData, msg))
+        }
+    }
 }
 
 /// Writes a single JSON-RPC message using `Content-Length: N\r\n\r\n` framing.

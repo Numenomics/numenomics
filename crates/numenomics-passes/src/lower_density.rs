@@ -22,7 +22,7 @@ use numenomics_model::{
     VEC_LIKE_KERNEL, VarDecl, VarId, VarKind,
 };
 use std::collections::{BTreeMap, BTreeSet};
-use std::f64::consts::{LN_2, PI};
+use std::f64::consts::{FRAC_1_SQRT_2, LN_2, PI};
 
 /// Tolerance for symmetry of covariance matrices and zero upper triangle of Cholesky factors.
 const MATRIX_STRUCTURE_TOL: f64 = 1e-8;
@@ -3104,6 +3104,38 @@ impl<'a> LowerCtx<'a> {
                 };
                 return self.emit_modified_scalar_lp(lp, modifier);
             }
+            DistFamily::Categorical => {
+                let probs = &args_t[0].data;
+                let k_val = val_t
+                    .as_scalar()?
+                    .as_const()
+                    .ok_or_else(|| "categorical outcome must be constant integer".to_owned())?;
+                if k_val < 0.0 || (k_val - k_val.round()).abs() > 1e-9 {
+                    return Err(format!(
+                        "categorical outcome {k_val} must be non-negative integer"
+                    ));
+                }
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let k = k_val.round() as usize;
+                if k >= probs.len() {
+                    return Err(format!(
+                        "categorical outcome {k} out of range {}",
+                        probs.len()
+                    ));
+                }
+                let mut lp = probs[k].clone().ln();
+                let sum_p = sum_exprs(probs.clone());
+                lp = self.guard_outside_neg_inf(
+                    BranchCmp::Gt,
+                    (sum_p - Expr::c(1.0)).abs(),
+                    Expr::c(1e-6),
+                    lp,
+                )?;
+                for p in probs {
+                    lp = self.guard_outside_neg_inf(BranchCmp::Le, p.clone(), Expr::c(0.0), lp)?;
+                }
+                return self.emit_modified_scalar_lp(lp, modifier);
+            }
             DistFamily::CategoricalLogit => {
                 let logits = &args_t[0].data;
                 let k_val = val_t.as_scalar()?.as_const().ok_or_else(|| {
@@ -3128,6 +3160,222 @@ impl<'a> LowerCtx<'a> {
                     .reduce(Expr::log_add_exp)
                     .ok_or_else(|| "empty logits".to_owned())?;
                 let lp = logits[k].clone() - lse;
+                return self.emit_modified_scalar_lp(lp, modifier);
+            }
+            DistFamily::Multinomial => {
+                let probs = &args_t[0].data;
+                let counts = &val_t.data;
+                if counts.len() != probs.len() || counts.is_empty() {
+                    return Err(format!(
+                        "multinomial count len {} != probs len {}",
+                        counts.len(),
+                        probs.len()
+                    ));
+                }
+                let mut total_n = 0.0_f64;
+                let mut terms = Vec::with_capacity(counts.len() + 1);
+                let mut outside = false;
+                for (c_expr, p_expr) in counts.iter().zip(probs) {
+                    let yv = c_expr
+                        .as_const()
+                        .ok_or_else(|| "multinomial counts must be constant integers".to_owned())?;
+                    if !yv.is_finite() || (yv - yv.round()).abs() > 1e-9 {
+                        return Err(format!("multinomial count {yv} must be an integer"));
+                    }
+                    if yv < 0.0 {
+                        outside = true;
+                        break;
+                    }
+                    total_n += yv;
+                    let c_lg = Expr::c(-lgamma(yv + 1.0));
+                    if yv > 0.0 {
+                        terms.push(Expr::c(yv) * p_expr.clone().ln() + c_lg);
+                    } else {
+                        terms.push(c_lg);
+                    }
+                }
+                let lp = if outside {
+                    Expr::c(f64::NEG_INFINITY)
+                } else {
+                    terms.push(Expr::c(lgamma(total_n + 1.0)));
+                    let mut acc = sum_exprs(terms);
+                    let sum_p = sum_exprs(probs.clone());
+                    acc = self.guard_outside_neg_inf(
+                        BranchCmp::Gt,
+                        (sum_p - Expr::c(1.0)).abs(),
+                        Expr::c(1e-6),
+                        acc,
+                    )?;
+                    for p in probs {
+                        acc = self.guard_outside_neg_inf(
+                            BranchCmp::Le,
+                            p.clone(),
+                            Expr::c(0.0),
+                            acc,
+                        )?;
+                    }
+                    acc
+                };
+                return self.emit_modified_scalar_lp(lp, modifier);
+            }
+            DistFamily::MultinomialLogit => {
+                let logits = &args_t[0].data;
+                let counts = &val_t.data;
+                if counts.len() != logits.len() || counts.is_empty() {
+                    return Err(format!(
+                        "multinomial_logit count len {} != logits len {}",
+                        counts.len(),
+                        logits.len()
+                    ));
+                }
+                let lse = logits
+                    .iter()
+                    .cloned()
+                    .reduce(Expr::log_add_exp)
+                    .ok_or_else(|| "empty logits".to_owned())?;
+                let mut total_n = 0.0_f64;
+                let mut terms = Vec::with_capacity(counts.len() + 1);
+                let mut outside = false;
+                for (c_expr, l_expr) in counts.iter().zip(logits) {
+                    let yv = c_expr.as_const().ok_or_else(|| {
+                        "multinomial_logit counts must be constant integers".to_owned()
+                    })?;
+                    if !yv.is_finite() || (yv - yv.round()).abs() > 1e-9 {
+                        return Err(format!("multinomial_logit count {yv} must be an integer"));
+                    }
+                    if yv < 0.0 {
+                        outside = true;
+                        break;
+                    }
+                    total_n += yv;
+                    let c_lg = Expr::c(-lgamma(yv + 1.0));
+                    if yv > 0.0 {
+                        terms.push(Expr::c(yv) * (l_expr.clone() - lse.clone()) + c_lg);
+                    } else {
+                        terms.push(c_lg);
+                    }
+                }
+                let lp = if outside {
+                    Expr::c(f64::NEG_INFINITY)
+                } else {
+                    terms.push(Expr::c(lgamma(total_n + 1.0)));
+                    sum_exprs(terms)
+                };
+                return self.emit_modified_scalar_lp(lp, modifier);
+            }
+            DistFamily::DirichletMultinomial => {
+                let alpha = &args_t[0].data;
+                let counts = &val_t.data;
+                if counts.len() != alpha.len() || counts.is_empty() {
+                    return Err(format!(
+                        "dirichlet_multinomial count len {} != alpha len {}",
+                        counts.len(),
+                        alpha.len()
+                    ));
+                }
+                let mut total_n = 0.0_f64;
+                let mut terms = Vec::with_capacity(counts.len() + 2);
+                let mut outside = false;
+                for (c_expr, a_expr) in counts.iter().zip(alpha) {
+                    let yv = c_expr.as_const().ok_or_else(|| {
+                        "dirichlet_multinomial counts must be constant integers".to_owned()
+                    })?;
+                    if !yv.is_finite() || (yv - yv.round()).abs() > 1e-9 {
+                        return Err(format!(
+                            "dirichlet_multinomial count {yv} must be an integer"
+                        ));
+                    }
+                    if yv < 0.0 {
+                        outside = true;
+                        break;
+                    }
+                    total_n += yv;
+                    terms.push(
+                        (Expr::c(yv) + a_expr.clone()).apply(UnOp::Lgamma)
+                            - Expr::c(lgamma(yv + 1.0))
+                            - a_expr.clone().apply(UnOp::Lgamma),
+                    );
+                }
+                let lp = if outside {
+                    Expr::c(f64::NEG_INFINITY)
+                } else {
+                    let sum_a = sum_exprs(alpha.clone());
+                    terms.push(
+                        Expr::c(lgamma(total_n + 1.0)) + sum_a.clone().apply(UnOp::Lgamma)
+                            - (Expr::c(total_n) + sum_a).apply(UnOp::Lgamma),
+                    );
+                    let mut acc = sum_exprs(terms);
+                    for a in alpha {
+                        acc = self.guard_outside_neg_inf(
+                            BranchCmp::Le,
+                            a.clone(),
+                            Expr::c(0.0),
+                            acc,
+                        )?;
+                    }
+                    acc
+                };
+                return self.emit_modified_scalar_lp(lp, modifier);
+            }
+            DistFamily::OrderedSratio | DistFamily::OrderedCratio => {
+                let eta = args_t[0].as_scalar()?.clone();
+                let cuts = &args_t[1].data;
+                let k_val = val_t.as_scalar()?.as_const().ok_or_else(|| {
+                    format!("{} outcome must be constant integer", family.as_str())
+                })?;
+                if k_val < 0.0 || (k_val - k_val.round()).abs() > 1e-9 {
+                    return Err(format!(
+                        "{} outcome {k_val} must be non-negative integer",
+                        family.as_str()
+                    ));
+                }
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let k = k_val.round() as usize;
+                let n_cuts = cuts.len();
+                if k > n_cuts {
+                    return Err(format!("{} outcome {k} > n_cuts {n_cuts}", family.as_str()));
+                }
+                let mut terms = Vec::with_capacity(k + 1);
+                for cj in cuts.iter().take(k) {
+                    terms.push(-(cj.clone() - eta.clone()).softplus());
+                }
+                if k < n_cuts {
+                    terms.push(-(eta - cuts[k].clone()).softplus());
+                }
+                let lp = sum_exprs(terms);
+                return self.emit_modified_scalar_lp(lp, modifier);
+            }
+            DistFamily::OrderedAcat => {
+                let eta = args_t[0].as_scalar()?.clone();
+                let cuts = &args_t[1].data;
+                let k_val = val_t
+                    .as_scalar()?
+                    .as_const()
+                    .ok_or_else(|| "ordered_acat outcome must be constant integer".to_owned())?;
+                if k_val < 0.0 || (k_val - k_val.round()).abs() > 1e-9 {
+                    return Err(format!(
+                        "ordered_acat outcome {k_val} must be non-negative integer"
+                    ));
+                }
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let k = k_val.round() as usize;
+                let n_cuts = cuts.len();
+                if k > n_cuts {
+                    return Err(format!("ordered_acat outcome {k} > n_cuts {n_cuts}"));
+                }
+                let mut unnorm = Vec::with_capacity(n_cuts + 1);
+                unnorm.push(Expr::c(0.0));
+                let mut acc = Expr::c(0.0);
+                for cj in cuts {
+                    acc = acc + (eta.clone() - cj.clone());
+                    unnorm.push(acc.clone());
+                }
+                let lse = unnorm
+                    .iter()
+                    .cloned()
+                    .reduce(Expr::log_add_exp)
+                    .ok_or_else(|| "empty ordered_acat categories".to_owned())?;
+                let lp = unnorm[k].clone() - lse;
                 return self.emit_modified_scalar_lp(lp, modifier);
             }
             _ => {}
@@ -3165,7 +3413,7 @@ impl<'a> LowerCtx<'a> {
             let base_lp = if let Some(bounds) = modifier.and_then(DistModifier::cens_bounds) {
                 self.scalar_cens_logp(family, &a, bounds)?
             } else if let Some(bounds) = modifier.and_then(DistModifier::trunc_bounds) {
-                let raw = scalar_dist_expr(family, x.clone(), &a, unit_u.clone())?;
+                let raw = self.lower_scalar_dist_expr(family, x.clone(), &a, unit_u.clone())?;
                 let norm = self.scalar_trunc_log_norm(family, &a, bounds)?;
                 let mut guarded =
                     self.apply_family_support_guards(family, &x, &a, unit_u.is_some(), raw - norm)?;
@@ -3179,7 +3427,7 @@ impl<'a> LowerCtx<'a> {
                 }
                 guarded
             } else {
-                let raw = scalar_dist_expr(family, x.clone(), &a, unit_u.clone())?;
+                let raw = self.lower_scalar_dist_expr(family, x.clone(), &a, unit_u.clone())?;
                 self.apply_family_support_guards(family, &x, &a, unit_u.is_some(), raw)?
             };
             self.emit_modified_scalar_lp(base_lp, modifier)?;
@@ -3249,6 +3497,7 @@ impl<'a> LowerCtx<'a> {
         self.cond_or(cmp, lhs, rhs, Expr::c(f64::NEG_INFINITY), valid)
     }
 
+    #[allow(clippy::too_many_lines)]
     fn apply_family_param_guards(
         &mut self,
         family: DistFamily,
@@ -3261,9 +3510,45 @@ impl<'a> LowerCtx<'a> {
             | DistFamily::Laplace
             | DistFamily::LogNormal
             | DistFamily::NegBinomial2Log
-            | DistFamily::SkewNormal => {
+            | DistFamily::SkewNormal
+            | DistFamily::ShiftedLogNormal
+            | DistFamily::GenExtremeValue => {
                 lp =
                     self.guard_outside_neg_inf(BranchCmp::Le, args[1].clone(), Expr::c(0.0), lp)?;
+            }
+            DistFamily::ExGaussian => {
+                lp =
+                    self.guard_outside_neg_inf(BranchCmp::Le, args[1].clone(), Expr::c(0.0), lp)?;
+                lp =
+                    self.guard_outside_neg_inf(BranchCmp::Le, args[2].clone(), Expr::c(0.0), lp)?;
+            }
+            DistFamily::AsymLaplace => {
+                lp =
+                    self.guard_outside_neg_inf(BranchCmp::Le, args[1].clone(), Expr::c(0.0), lp)?;
+                lp =
+                    self.guard_outside_neg_inf(BranchCmp::Le, args[2].clone(), Expr::c(0.0), lp)?;
+                lp =
+                    self.guard_outside_neg_inf(BranchCmp::Ge, args[2].clone(), Expr::c(1.0), lp)?;
+            }
+            DistFamily::VonMises => {
+                lp =
+                    self.guard_outside_neg_inf(BranchCmp::Lt, args[1].clone(), Expr::c(0.0), lp)?;
+            }
+            DistFamily::BetaBinomialLogit => {
+                lp =
+                    self.guard_outside_neg_inf(BranchCmp::Lt, args[0].clone(), Expr::c(0.0), lp)?;
+                lp =
+                    self.guard_outside_neg_inf(BranchCmp::Le, args[2].clone(), Expr::c(0.0), lp)?;
+            }
+            DistFamily::Wiener => {
+                lp =
+                    self.guard_outside_neg_inf(BranchCmp::Le, args[0].clone(), Expr::c(0.0), lp)?;
+                lp =
+                    self.guard_outside_neg_inf(BranchCmp::Le, args[1].clone(), Expr::c(0.0), lp)?;
+                lp =
+                    self.guard_outside_neg_inf(BranchCmp::Le, args[2].clone(), Expr::c(0.0), lp)?;
+                lp =
+                    self.guard_outside_neg_inf(BranchCmp::Ge, args[2].clone(), Expr::c(1.0), lp)?;
             }
             DistFamily::HalfNormal
             | DistFamily::HalfCauchy
@@ -3373,11 +3658,17 @@ impl<'a> LowerCtx<'a> {
             DistFamily::ShiftedLogNormal => {
                 lp = self.guard_outside_neg_inf(BranchCmp::Le, x.clone(), args[2].clone(), lp)?;
             }
+            DistFamily::Wiener => {
+                lp = self.guard_outside_neg_inf(BranchCmp::Le, x.clone(), args[1].clone(), lp)?;
+            }
             DistFamily::Bernoulli | DistFamily::BernoulliLogit => {
                 lp = self.guard_outside_neg_inf(BranchCmp::Lt, x.clone(), Expr::c(0.0), lp)?;
                 lp = self.guard_outside_neg_inf(BranchCmp::Gt, x.clone(), Expr::c(1.0), lp)?;
             }
-            DistFamily::Binomial | DistFamily::BinomialLogit | DistFamily::BetaBinomial => {
+            DistFamily::Binomial
+            | DistFamily::BinomialLogit
+            | DistFamily::BetaBinomial
+            | DistFamily::BetaBinomialLogit => {
                 lp = self.guard_outside_neg_inf(BranchCmp::Lt, x.clone(), Expr::c(0.0), lp)?;
                 lp = self.guard_outside_neg_inf(BranchCmp::Gt, x.clone(), args[0].clone(), lp)?;
             }
@@ -3390,6 +3681,319 @@ impl<'a> LowerCtx<'a> {
             _ => {}
         }
         Ok(lp)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn lower_scalar_dist_expr(
+        &mut self,
+        family: DistFamily,
+        x: Expr,
+        args: &[Expr],
+        unit_u: Option<Expr>,
+    ) -> Result<Expr, String> {
+        match family {
+            DistFamily::ExGaussian => {
+                let (mu, sigma, beta) = (args[0].clone(), args[1].clone(), args[2].clone());
+                let safe_sigma = self.cond_or(
+                    BranchCmp::Le,
+                    sigma.clone(),
+                    Expr::c(0.0),
+                    Expr::c(1.0),
+                    sigma,
+                )?;
+                let safe_beta = self.cond_or(
+                    BranchCmp::Le,
+                    beta.clone(),
+                    Expr::c(0.0),
+                    Expr::c(1.0),
+                    beta,
+                )?;
+                let z = (x - mu) / safe_sigma.clone();
+                let k = safe_sigma / safe_beta.clone();
+                let u = (k.clone() - z.clone()) * Expr::c(FRAC_1_SQRT_2);
+                let u_nonneg = self.cond_or(
+                    BranchCmp::Lt,
+                    u.clone(),
+                    Expr::c(0.0),
+                    Expr::c(0.0),
+                    u.clone(),
+                )?;
+                let ln_erfcx = self.log_erfcx_nonneg_expr(u_nonneg)?;
+                let pos_lp = -(Expr::c(2.0) * safe_beta.clone()).ln()
+                    - Expr::c(0.5) * z.clone().square()
+                    + ln_erfcx;
+                let neg_lp = -safe_beta.ln() + Expr::c(0.5) * k.clone().square()
+                    - k.clone() * z.clone()
+                    + (z - k).normal_lcdf();
+                self.cond_or(BranchCmp::Ge, u, Expr::c(0.0), pos_lp, neg_lp)
+            }
+            DistFamily::GenExtremeValue => {
+                let (mu, sigma, xi) = (args[0].clone(), args[1].clone(), args[2].clone());
+                let safe_sigma = self.cond_or(
+                    BranchCmp::Le,
+                    sigma.clone(),
+                    Expr::c(0.0),
+                    Expr::c(1.0),
+                    sigma,
+                )?;
+                let z = (x - mu) / safe_sigma.clone();
+                let ez = (-z.clone()).exp();
+                let z2 = z.clone().square();
+                let gumbel_lp = -safe_sigma.clone().ln() - z.clone() - ez.clone()
+                    + xi.clone() * (Expr::c(0.5) * z2.clone() - z.clone() - Expr::c(0.5) * z2 * ez);
+                let xi_abs = xi.clone().abs();
+                let xi_nz = self.cond_or(
+                    BranchCmp::Lt,
+                    xi_abs.clone(),
+                    Expr::c(1e-8),
+                    Expr::c(1.0),
+                    xi,
+                )?;
+                let scaled_z = xi_nz.clone() * z;
+                let t = Expr::c(1.0) + scaled_z.clone();
+                let lt = scaled_z.apply(UnOp::Ln1p);
+                let gen_body = -safe_sigma.ln()
+                    - (Expr::c(1.0) + Expr::c(1.0) / xi_nz.clone()) * lt.clone()
+                    - (-lt / xi_nz).exp();
+                let gen_lp =
+                    self.guard_outside_neg_inf(BranchCmp::Le, t, Expr::c(0.0), gen_body)?;
+                self.cond_or(BranchCmp::Lt, xi_abs, Expr::c(1e-8), gumbel_lp, gen_lp)
+            }
+            DistFamily::VonMises => {
+                let (mu, kappa) = (args[0].clone(), args[1].clone());
+                let kappa_nonneg = self.cond_or(
+                    BranchCmp::Lt,
+                    kappa.clone(),
+                    Expr::c(0.0),
+                    Expr::c(0.0),
+                    kappa.clone(),
+                )?;
+                let log_i0 = self.log_bessel_i0_expr(kappa_nonneg)?;
+                Ok(Expr::c(-2.0 * HALF_LN_2PI) - log_i0 + kappa * (x - mu).apply(UnOp::Cos))
+            }
+            DistFamily::Wiener => {
+                let (alpha, tau, beta, delta) = (
+                    args[0].clone(),
+                    args[1].clone(),
+                    args[2].clone(),
+                    args[3].clone(),
+                );
+                let safe_alpha = self.cond_or(
+                    BranchCmp::Le,
+                    alpha.clone(),
+                    Expr::c(0.0),
+                    Expr::c(1.0),
+                    alpha,
+                )?;
+                let raw_elapsed = x - tau;
+                let safe_elapsed = self.cond_or(
+                    BranchCmp::Le,
+                    raw_elapsed.clone(),
+                    Expr::c(0.0),
+                    Expr::c(1.0),
+                    raw_elapsed,
+                )?;
+                let beta_pos = self.cond_or(
+                    BranchCmp::Le,
+                    beta.clone(),
+                    Expr::c(0.0),
+                    Expr::c(0.5),
+                    beta,
+                )?;
+                let safe_beta = self.cond_or(
+                    BranchCmp::Ge,
+                    beta_pos.clone(),
+                    Expr::c(1.0),
+                    Expr::c(0.5),
+                    beta_pos,
+                )?;
+                let t_star = safe_elapsed.clone() / safe_alpha.clone().square();
+                let w = Expr::c(1.0) - safe_beta;
+                let log_f0 = self.wiener_f0_log_expr(t_star, w.clone())?;
+                Ok(log_f0 + delta.clone() * safe_alpha.clone() * w
+                    - Expr::c(0.5) * delta.square() * safe_elapsed
+                    - Expr::c(2.0) * safe_alpha.ln())
+            }
+            _ => scalar_dist_expr(family, x, args, unit_u),
+        }
+    }
+
+    /// Navarro-Fuss (2009) small-time / large-time series for `ln f_0(t_star | w)`
+    /// (`t_star > 0`, `w in (0, 1)`), exact to `< 1e-15` with full reverse-mode AD.
+    fn wiener_f0_log_expr(&mut self, t_star: Expr, w: Expr) -> Result<Expr, String> {
+        let t_small = self.cond_or(
+            BranchCmp::Ge,
+            t_star.clone(),
+            Expr::c(0.2),
+            Expr::c(0.1),
+            t_star.clone(),
+        )?;
+        let t_large = self.cond_or(
+            BranchCmp::Lt,
+            t_star.clone(),
+            Expr::c(0.2),
+            Expr::c(0.5),
+            t_star.clone(),
+        )?;
+
+        let two_t = Expr::c(2.0) * t_small.clone();
+        let w2 = w.clone().square();
+        let one_minus_w = Expr::c(1.0) - w.clone();
+
+        // Small-time branch (`t_star < 0.2`): 5 paired terms reach `< 1e-30` uniformly.
+        let mut small_lo_acc = w.clone();
+        for k in 1_u32..=5 {
+            let offset = 2.0 * f64::from(k);
+            let shifted_neg = Expr::c(offset) - w.clone();
+            let log_ratio = (w2.clone() - shifted_neg.square()) / two_t.clone();
+            let eps = Expr::c(2.0 * offset) * w.clone() / t_small.clone();
+            let pair = (Expr::c(offset) + w.clone()) * (-eps).apply(UnOp::Expm1)
+                + Expr::c(2.0) * w.clone();
+            small_lo_acc = small_lo_acc + log_ratio.exp() * pair;
+        }
+        let delta0 = Expr::c(2.0) * one_minus_w.clone() / t_small.clone();
+        let mut small_hi_acc = w.clone() * (-(-delta0.clone()).apply(UnOp::Expm1))
+            - Expr::c(2.0) * one_minus_w.clone() * (-delta0).exp();
+        for k in 1_u32..=5 {
+            let kf = f64::from(k);
+            let upper = w.clone() + Expr::c(2.0 * kf);
+            let log_ratio = (w2.clone() - upper.clone().square()) / two_t.clone();
+            let dk = Expr::c(2.0 * (2.0 * kf + 1.0)) * one_minus_w.clone() / t_small.clone();
+            let pair = upper * (-(-dk.clone()).apply(UnOp::Expm1))
+                - Expr::c(2.0) * one_minus_w.clone() * (-dk).exp();
+            small_hi_acc = small_hi_acc + log_ratio.exp() * pair;
+        }
+        let small_acc = self.cond_or(
+            BranchCmp::Le,
+            w.clone(),
+            Expr::c(0.5),
+            small_lo_acc,
+            small_hi_acc,
+        )?;
+        let small_lp =
+            Expr::c(-HALF_LN_2PI) - Expr::c(1.5) * t_small.ln() - w2 / two_t + small_acc.ln();
+
+        // Large-time branch (`t_star >= 0.2`): 9 Fourier terms reach `< 1e-26` uniformly.
+        let half_pi2 = 0.5 * PI * PI;
+        let base_large = Expr::c(half_pi2) * t_large.clone();
+        let mut large_lo_terms = Vec::with_capacity(9);
+        let mut large_hi_terms = Vec::with_capacity(9);
+        for k in 1_u32..=9 {
+            let kf = f64::from(k);
+            let decay = (Expr::c(-half_pi2 * (kf * kf - 1.0)) * t_large.clone()).exp();
+            large_lo_terms.push(
+                Expr::c(kf) * (Expr::c(kf * PI) * w.clone()).apply(UnOp::Sin) * decay.clone(),
+            );
+            let sign = if k % 2 == 1 { 1.0 } else { -1.0 };
+            large_hi_terms.push(
+                Expr::c(sign * kf)
+                    * (Expr::c(kf * PI) * one_minus_w.clone()).apply(UnOp::Sin)
+                    * decay,
+            );
+        }
+        let large_acc = self.cond_or(
+            BranchCmp::Le,
+            w,
+            Expr::c(0.5),
+            sum_exprs(large_lo_terms),
+            sum_exprs(large_hi_terms),
+        )?;
+        let large_lp = Expr::c(LN_PI) - base_large + large_acc.ln();
+
+        self.cond_or(BranchCmp::Lt, t_star, Expr::c(0.2), small_lp, large_lp)
+    }
+
+    /// Minimax rational approximation for `ln(erfcx(u))` on `u >= 0` (max error `< 1e-15`).
+    fn log_erfcx_nonneg_expr(&mut self, u: Expr) -> Result<Expr, String> {
+        const ERFCX_A_P: [f64; 9] = [
+            1.0,
+            1.644_894_167_916_815_6,
+            1.357_243_524_582_673_5,
+            6.905_315_841_111_569e-1,
+            2.305_832_607_952_547e-1,
+            5.022_352_302_755_958_6e-2,
+            6.613_662_711_074_36e-3,
+            4.091_407_375_353_481e-4,
+            2.220_413_458_147_403e-11,
+        ];
+        const ERFCX_A_Q: [f64; 9] = [
+            1.0,
+            2.773_273_335_012_319_8,
+            3.486_547_380_473_169_7,
+            2.603_658_456_353_852,
+            1.268_152_411_559_876_8,
+            4.145_512_235_991_845e-1,
+            8.938_219_950_729_796e-2,
+            1.172_236_469_297_103_9e-2,
+            7.251_850_400_003_839e-4,
+        ];
+        const ERFCX_B_P: [f64; 6] = [
+            5.641_895_835_477_563e-1,
+            1.233_570_565_336_460_2e1,
+            8.597_049_790_628_853e1,
+            2.210_575_617_120_144_3e2,
+            1.780_687_045_242_591_2e2,
+            2.023_146_812_434_916_7e1,
+        ];
+        const ERFCX_B_Q: [f64; 6] = [
+            1.0,
+            2.236_446_898_894_303e1,
+            1.628_109_745_727_461_5e2,
+            4.583_214_620_679_570_4e2,
+            4.580_419_416_299_085e2,
+            1.091_740_840_856_488_7e2,
+        ];
+
+        let horner = |coeffs: &[f64], x: &Expr| -> Expr {
+            let mut acc = Expr::c(*coeffs.last().unwrap_or(&0.0));
+            for &c in coeffs[..coeffs.len() - 1].iter().rev() {
+                acc = acc * x.clone() + Expr::c(c);
+            }
+            acc
+        };
+
+        let small_lp = (horner(&ERFCX_A_P, &u) / horner(&ERFCX_A_Q, &u)).ln();
+        let s = Expr::c(1.0) / u.clone().square();
+        let large_lp = (horner(&ERFCX_B_P, &s) / horner(&ERFCX_B_Q, &s)).ln() - u.clone().ln();
+        self.cond_or(BranchCmp::Lt, u, Expr::c(4.0), small_lp, large_lp)
+    }
+
+    /// Evaluates `ln I_0(kappa)` for `kappa >= 0` with full AD accuracy (`< 1e-14`).
+    fn log_bessel_i0_expr(&mut self, kappa: Expr) -> Result<Expr, String> {
+        let horner = |coeffs: &[f64], x: &Expr| -> Expr {
+            let mut acc = Expr::c(*coeffs.last().unwrap_or(&0.0));
+            for &c in coeffs[..coeffs.len() - 1].iter().rev() {
+                acc = acc * x.clone() + Expr::c(c);
+            }
+            acc
+        };
+
+        // Small-argument power series on [0, 20]: I_0(x) = sum_{k=0}^{44} (x^2 / 4)^k / (k!)^2.
+        let mut small_coeffs = [0.0_f64; 45];
+        small_coeffs[0] = 1.0;
+        for k in 1_usize..small_coeffs.len() {
+            #[allow(clippy::cast_precision_loss)]
+            let kf = k as f64;
+            small_coeffs[k] = small_coeffs[k - 1] / (kf * kf);
+        }
+        let half_sq = Expr::c(0.25) * kappa.clone().square();
+        let small_lp = horner(&small_coeffs, &half_sq).ln();
+
+        // Large-argument asymptotic expansion on (20, +inf):
+        // ln I_0(x) = x - 0.5 ln(2*pi*x) + ln(sum_{k=0}^{16} a_k / x^k).
+        let mut large_coeffs = [0.0_f64; 17];
+        large_coeffs[0] = 1.0;
+        for k in 1_usize..large_coeffs.len() {
+            #[allow(clippy::cast_precision_loss)]
+            let kf = k as f64;
+            let odd = 2.0 * kf - 1.0;
+            large_coeffs[k] = large_coeffs[k - 1] * (odd * odd) / (8.0 * kf);
+        }
+        let inv = Expr::c(1.0) / kappa.clone();
+        let large_lp = kappa.clone() - Expr::c(HALF_LN_2PI) - Expr::c(0.5) * kappa.clone().ln()
+            + horner(&large_coeffs, &inv).ln();
+
+        self.cond_or(BranchCmp::Le, kappa, Expr::c(20.0), small_lp, large_lp)
     }
 
     fn emit_modified_scalar_lp(
@@ -3784,6 +4388,53 @@ fn scalar_dist_expr(
                 - a.apply(UnOp::Lgamma)
                 - b.apply(UnOp::Lgamma))
         }
+        DistFamily::BetaBinomialLogit => {
+            let (n, eta, phi) = (args[0].clone(), args[1].clone(), args[2].clone());
+            let alpha = (-(-eta.clone()).softplus()).exp() * phi.clone();
+            let beta = (-eta.softplus()).exp() * phi;
+            scalar_dist_expr(DistFamily::BetaBinomial, x, &[n, alpha, beta], None)
+        }
+        DistFamily::BetaPrime => {
+            let (alpha, beta) = (args[0].clone(), args[1].clone());
+            Ok((alpha.clone() - Expr::c(1.0)) * x.clone().ln()
+                - (alpha.clone() + beta.clone()) * x.apply(UnOp::Ln1p)
+                + (alpha.clone() + beta.clone()).apply(UnOp::Lgamma)
+                - alpha.apply(UnOp::Lgamma)
+                - beta.apply(UnOp::Lgamma))
+        }
+        DistFamily::Frechet => {
+            let (alpha, sigma) = (args[0].clone(), args[1].clone());
+            let lr = (x / sigma.clone()).ln();
+            Ok(alpha.clone().ln()
+                - sigma.ln()
+                - (alpha.clone() + Expr::c(1.0)) * lr.clone()
+                - (-alpha * lr).exp())
+        }
+        DistFamily::Gompertz => {
+            let (eta, b) = (args[0].clone(), args[1].clone());
+            let bx = b.clone() * x;
+            Ok(b.ln() + eta.clone().ln() + bx.clone() - eta * bx.apply(UnOp::Expm1))
+        }
+        DistFamily::InvGaussian => {
+            let (mu, lambda) = (args[0].clone(), args[1].clone());
+            let diff = x.clone() - mu.clone();
+            Ok(Expr::c(-HALF_LN_2PI) + Expr::c(0.5) * lambda.clone().ln()
+                - Expr::c(1.5) * x.clone().ln()
+                - lambda * diff.square() / (Expr::c(2.0) * mu.square() * x))
+        }
+        DistFamily::ShiftedLogNormal => {
+            let (mu, sigma, ndt) = (args[0].clone(), args[1].clone(), args[2].clone());
+            let ld = (x - ndt).ln();
+            let z = (ld.clone() - mu) / sigma.clone();
+            Ok(-ld - Expr::c(HALF_LN_2PI) - sigma.ln() - Expr::c(0.5) * z.square())
+        }
+        DistFamily::AsymLaplace => {
+            let (mu, sigma, p) = (args[0].clone(), args[1].clone(), args[2].clone());
+            let u = x - mu;
+            // rho_p(u) = u * (p - 1) for u < 0, u * p for u >= 0 == u * (p - 0.5) + 0.5 * |u|.
+            let rho = u.clone() * (p.clone() - Expr::c(0.5)) + Expr::c(0.5) * u.abs();
+            Ok(p.clone().ln() + (-p).apply(UnOp::Ln1p) - sigma.clone().ln() - rho / sigma)
+        }
         other => Err(format!(
             "DistFamily `{}` is not yet supported in CompiledDensity lowering",
             other.as_str()
@@ -3795,6 +4446,9 @@ fn scalar_dist_lcdf(family: DistFamily, x: Expr, args: &[Expr]) -> Result<Expr, 
     match family {
         DistFamily::Normal => Ok(((x - args[0].clone()) / args[1].clone()).normal_lcdf()),
         DistFamily::LogNormal => Ok(((x.ln() - args[0].clone()) / args[1].clone()).normal_lcdf()),
+        DistFamily::ShiftedLogNormal => {
+            Ok((((x - args[2].clone()).ln() - args[0].clone()) / args[1].clone()).normal_lcdf())
+        }
         DistFamily::Exponential => {
             let neg_rx = -(args[0].clone() * x);
             Ok(Expr::c(0.0).log_diff_exp(neg_rx))
@@ -3803,6 +4457,15 @@ fn scalar_dist_lcdf(family: DistFamily, x: Expr, args: &[Expr]) -> Result<Expr, 
             let (alpha, sigma) = (args[0].clone(), args[1].clone());
             let neg_h = -((alpha * (x / sigma).ln()).exp());
             Ok(Expr::c(0.0).log_diff_exp(neg_h))
+        }
+        DistFamily::Frechet => {
+            let (alpha, sigma) = (args[0].clone(), args[1].clone());
+            Ok(-((-alpha * (x / sigma).ln()).exp()))
+        }
+        DistFamily::Gompertz => {
+            let (eta, b) = (args[0].clone(), args[1].clone());
+            let neg_u = -(eta * (b * x).apply(UnOp::Expm1));
+            Ok(Expr::c(0.0).log_diff_exp(neg_u))
         }
         other => Err(format!(
             "lcdf for `{}` is not yet supported in CompiledDensity lowering",
@@ -3815,10 +4478,22 @@ fn scalar_dist_lccdf(family: DistFamily, x: Expr, args: &[Expr]) -> Result<Expr,
     match family {
         DistFamily::Normal => Ok(((x - args[0].clone()) / args[1].clone()).normal_lccdf()),
         DistFamily::LogNormal => Ok(((x.ln() - args[0].clone()) / args[1].clone()).normal_lccdf()),
+        DistFamily::ShiftedLogNormal => {
+            Ok((((x - args[2].clone()).ln() - args[0].clone()) / args[1].clone()).normal_lccdf())
+        }
         DistFamily::Exponential => Ok(-(args[0].clone() * x)),
         DistFamily::Weibull => {
             let (alpha, sigma) = (args[0].clone(), args[1].clone());
             Ok(-((alpha * (x / sigma).ln()).exp()))
+        }
+        DistFamily::Frechet => {
+            let (alpha, sigma) = (args[0].clone(), args[1].clone());
+            let neg_u = -((-alpha * (x / sigma).ln()).exp());
+            Ok(Expr::c(0.0).log_diff_exp(neg_u))
+        }
+        DistFamily::Gompertz => {
+            let (eta, b) = (args[0].clone(), args[1].clone());
+            Ok(-(eta * (b * x).apply(UnOp::Expm1)))
         }
         other => Err(format!(
             "lccdf for `{}` is not yet supported in CompiledDensity lowering",

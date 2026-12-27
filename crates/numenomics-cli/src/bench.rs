@@ -152,7 +152,8 @@ fn run_bench(args: &BenchArgs) -> Result<BenchReceipt, String> {
     let model_hash = opt_plan.model_hash.to_hex();
     let same_density = baseline == Baseline::NonCentered
         && opt_plan.eliminations.is_empty()
-        && opt_plan.mv_eliminations.is_empty();
+        && opt_plan.mv_eliminations.is_empty()
+        && opt_plan.nc_mv_eliminations.is_empty();
     let opt_posterior = ReducedPosterior::bind(opt_plan, &bound)?;
     let opt_probe = interior_point(&opt_posterior, &bound)?;
     let after_us = time_value_grad(&opt_posterior, &opt_probe, args.iters)?;
