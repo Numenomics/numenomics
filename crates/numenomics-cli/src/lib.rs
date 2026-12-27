@@ -8,7 +8,6 @@
 #![forbid(unsafe_code)]
 
 mod atomic_write;
-mod audit;
 mod bench;
 mod diagnostic;
 mod doc;
@@ -19,32 +18,27 @@ mod sbc_cache;
 pub use bench::BenchArgs;
 
 use atomic_write::write_atomic;
-use audit::{AUDIT_TOL, max_discrepancy, with_charts};
 use numenomics_cert::{
-    AssumedEntry, AssumptionLedger, LedgerStatus, ProvenRewriteEntry, RECEIPT_SCHEMA_VERSION,
-    RULE_FP_STABILIZE, RULE_HMM_MARGINAL, RULE_LOGQUAD_BLOCK_DIAG, RULE_LOGQUAD_BLOCK_DIAG_MV,
-    RULE_NON_CENTER, UnverifiedEntry, VerificationReceipt,
-};
-use numenomics_lower::fit::{
-    parse_json_tensor_f64, parse_json_tensor_i64, validate_json_tensor_shape,
+    AssumedEntry, AssumptionLedger, LedgerStatus, RECEIPT_SCHEMA_VERSION, RULE_FP_STABILIZE,
+    RULE_HMM_MARGINAL, RULE_LOGQUAD_BLOCK_DIAG, RULE_LOGQUAD_BLOCK_DIAG_MV, RULE_NON_CENTER,
+    VerificationReceipt,
 };
 use numenomics_lower::{
-    DEFAULT_POWER_SCALE_ALPHA, LooResult, NumFit, PredictData, PredictKind, SampleConfig,
-    SbcConfig, SbcMode, attach_emits, compute_loo, loo_compare, power_scale_sensitivity,
-    predict_with_kind, sample_posterior, stacking_weights,
+    AUDIT_TOL, DEFAULT_POWER_SCALE_ALPHA, LooResult, NumFit, PredictData, PredictKind,
+    SampleConfig, SbcConfig, SbcMode, attach_emits, audit_plan, compute_loo, loo_compare,
+    max_discrepancy, normalize_explain_dim_header, parse_bound_data_value, parse_loo_result_value,
+    parse_named_loos_value, power_scale_sensitivity, predict_with_kind, replay_plan_certificates,
+    sample_posterior, stacking_weights, try_count_reduced_coords, try_count_state_coords,
+    with_charts,
 };
-use numenomics_model::{
-    BijectorKind, DecisionStatus, DimId, Dtype, Evidence, Model, Size, VarDecl, VarKind,
-};
+use numenomics_model::{DecisionStatus, Model, VarKind};
 use numenomics_passes::{
-    BoundData, CompileOptions, CompiledPlan, CoordinateSpace, PlanCache, ReducedPosterior,
-    compile_plan,
+    BoundData, CompileOptions, CompiledPlan, PlanCache, ReducedPosterior, compile_plan,
 };
 use numenomics_ref::DataEnv;
 use numenomics_stan_import::import_stan;
 use numenomics_syntax::{ModuleRegistry, compile_source, format_source};
 use sbc_cache::{SbcCache, SbcRun};
-use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -432,108 +426,7 @@ pub fn load_json_data(path: &Path, model: &Model) -> Result<BoundData, String> {
 /// Returns an error string if `val` is not a JSON object or any field does not match
 /// the expected type.
 pub fn load_json_value_data(val: &Value, model: &Model) -> Result<BoundData, String> {
-    let obj = val
-        .as_object()
-        .ok_or_else(|| "JSON data root must be an object".to_owned())?;
-
-    let mut bound = BoundData::new();
-
-    if let Some(dims_val) = obj.get("dims") {
-        let dims_obj = dims_val
-            .as_object()
-            .ok_or_else(|| "JSON field `dims` must be an object".to_owned())?;
-        for (name, size_val) in dims_obj {
-            let size = value_as_usize(size_val, &format!("dims.{name}"))?;
-            bound.dim_sizes.insert(name.clone(), size);
-        }
-    }
-
-    // Bind top-level dynamic dimension scalars first so nested array shapes can be
-    // validated against all declared dimensions regardless of JSON key order.
-    for (key, item) in obj {
-        if key == "dims" {
-            continue;
-        }
-        if item.is_number() && is_dynamic_dim_name(model, key) && model.var_by_name(key).is_none() {
-            let size = value_as_usize(item, key)?;
-            bound.dim_sizes.insert(key.clone(), size);
-        }
-    }
-
-    let mut effective_dims = bound.dim_sizes.clone();
-
-    for (key, item) in obj {
-        if key == "dims" {
-            continue;
-        }
-        match item {
-            Value::Array(_) => {
-                if is_int_like_var(model, key) {
-                    let (ints, shape) = parse_json_tensor_i64(item, key)?;
-                    validate_json_tensor_shape(model, key, &shape, &mut effective_dims)?;
-                    bound.ints.insert(key.clone(), ints);
-                } else {
-                    let (reals, shape) = parse_json_tensor_f64(item, key)?;
-                    validate_json_tensor_shape(model, key, &shape, &mut effective_dims)?;
-                    bound.reals.insert(key.clone(), reals);
-                }
-            }
-            Value::Number(_) => {
-                if is_dynamic_dim_name(model, key) && model.var_by_name(key).is_none() {
-                    continue;
-                }
-                if is_int_like_var(model, key) {
-                    let v = value_as_i64(item, key)?;
-                    bound.ints.insert(key.clone(), vec![v]);
-                } else {
-                    let v = value_as_f64(item, key)?;
-                    bound.reals.insert(key.clone(), vec![v]);
-                }
-            }
-            other => {
-                return Err(format!(
-                    "unsupported JSON value for key `{key}`: expected number or array, got {other}"
-                ));
-            }
-        }
-    }
-
-    Ok(bound)
-}
-
-fn is_int_like_var(model: &Model, name: &str) -> bool {
-    model
-        .var_by_name(name)
-        .is_some_and(|v| matches!(v.ty.dtype, Dtype::Int | Dtype::Index(_)))
-}
-
-fn is_dynamic_dim_name(model: &Model, name: &str) -> bool {
-    model.dims.iter().any(|d| match &d.size {
-        Size::Dynamic(dyn_name) => dyn_name == name || d.name == name,
-        Size::Static(_) => false,
-    })
-}
-
-fn value_as_usize(val: &Value, ctx: &str) -> Result<usize, String> {
-    let raw = val
-        .as_u64()
-        .ok_or_else(|| format!("expected non-negative integer for `{ctx}`, got {val}"))?;
-    usize::try_from(raw).map_err(|_| format!("integer overflow for `{ctx}`: {raw}"))
-}
-
-fn value_as_i64(val: &Value, ctx: &str) -> Result<i64, String> {
-    val.as_i64()
-        .ok_or_else(|| format!("expected integer for `{ctx}`, got {val}"))
-}
-
-fn value_as_f64(val: &Value, ctx: &str) -> Result<f64, String> {
-    let f = val
-        .as_f64()
-        .ok_or_else(|| format!("expected number for `{ctx}`, got {val}"))?;
-    if !f.is_finite() {
-        return Err(format!("non-finite number for `{ctx}`"));
-    }
-    Ok(f)
+    parse_bound_data_value(val, model)
 }
 
 pub(crate) fn bound_to_ref_data(bound: &BoundData) -> DataEnv {
@@ -1270,138 +1163,6 @@ fn collect_explain_decisions(plan: &CompiledPlan) -> Vec<Value> {
         .collect()
 }
 
-pub(crate) fn count_state_coords(
-    vars: &[VarDecl],
-    model: &Model,
-    dim_sizes: &BTreeMap<String, usize>,
-) -> usize {
-    let mut total = 0usize;
-    for v in vars {
-        let mut prod = 1usize;
-        for &did in &v.ty.dims {
-            prod *= resolve_dim_len(model, did, dim_sizes);
-        }
-        total += prod;
-    }
-    total
-}
-
-fn try_count_state_coords(
-    vars: &[VarDecl],
-    model: &Model,
-    dim_sizes: &BTreeMap<String, usize>,
-) -> Option<usize> {
-    let mut total = 0usize;
-    for v in vars {
-        let mut prod = 1usize;
-        for &did in &v.ty.dims {
-            prod = prod.checked_mul(try_resolve_dim_len(model, did, dim_sizes)?)?;
-        }
-        total = total.checked_add(prod)?;
-    }
-    Some(total)
-}
-
-pub(crate) fn count_reduced_coords(
-    plan: &CompiledPlan,
-    dim_sizes: &BTreeMap<String, usize>,
-) -> usize {
-    try_count_reduced_coords(plan, dim_sizes).unwrap_or_else(|| {
-        count_state_coords(&plan.post_constrained.state_vars, &plan.model, dim_sizes)
-    })
-}
-
-fn try_count_reduced_coords(
-    plan: &CompiledPlan,
-    dim_sizes: &BTreeMap<String, usize>,
-) -> Option<usize> {
-    if plan.coordinates != CoordinateSpace::Unconstrained {
-        return try_count_state_coords(&plan.post_constrained.state_vars, &plan.model, dim_sizes);
-    }
-    let mut total = 0usize;
-    for v in &plan.post_constrained.state_vars {
-        let mut c_len = 1usize;
-        for &did in &v.ty.dims {
-            c_len = c_len.checked_mul(try_resolve_dim_len(&plan.model, did, dim_sizes)?)?;
-        }
-        let bij = plan
-            .bijectors
-            .iter()
-            .find(|b| b.var == v.id)
-            .map(|b| &b.bijector);
-        let u_len = match bij {
-            Some(BijectorKind::Simplex { dim } | BijectorKind::ZeroSum { dim }) => {
-                let k = try_resolve_dim_len(&plan.model, *dim, dim_sizes)?;
-                if k > 0 && c_len.is_multiple_of(k) {
-                    (c_len / k) * k.saturating_sub(1)
-                } else {
-                    c_len
-                }
-            }
-            Some(BijectorKind::CholCorr { dim }) => {
-                let k = try_resolve_dim_len(&plan.model, *dim, dim_sizes)?;
-                if k > 0 && c_len.is_multiple_of(k * k) {
-                    (c_len / (k * k)) * (k * k.saturating_sub(1) / 2)
-                } else {
-                    c_len
-                }
-            }
-            Some(BijectorKind::SpdChol { dim }) => {
-                let k = try_resolve_dim_len(&plan.model, *dim, dim_sizes)?;
-                if k > 0 && c_len.is_multiple_of(k * k) {
-                    (c_len / (k * k)) * (k * (k + 1) / 2)
-                } else {
-                    c_len
-                }
-            }
-            _ => c_len,
-        };
-        total = total.checked_add(u_len)?;
-    }
-    Some(total)
-}
-
-fn normalize_explain_dim_header(
-    explain: &str,
-    orig_dim: Option<usize>,
-    reduced_dim: Option<usize>,
-) -> String {
-    let header = match (orig_dim, reduced_dim) {
-        (Some(orig), Some(reduced)) if orig > 0 => {
-            #[allow(clippy::cast_precision_loss)]
-            let pct = 100.0 * ((orig.saturating_sub(reduced)) as f64) / (orig as f64);
-            format!("  {orig} → {reduced} sampling dimensions  ({pct:.2}% reduced)")
-        }
-        (Some(0), Some(0)) => "  0 → 0 sampling dimensions".to_owned(),
-        _ => "  symbolic sampling dimensions (pass --data to compute concrete counts)".to_owned(),
-    };
-    match explain.split_once('\n') {
-        Some((first, rest)) if first.contains("sampling dimensions") => {
-            format!("{header}\n{rest}")
-        }
-        _ => explain.to_owned(),
-    }
-}
-
-fn try_resolve_dim_len(
-    model: &Model,
-    dim_id: DimId,
-    dim_sizes: &BTreeMap<String, usize>,
-) -> Option<usize> {
-    let d = model.dim(dim_id)?;
-    match &d.size {
-        Size::Static(n) => Some(*n),
-        Size::Dynamic(name) => dim_sizes
-            .get(name)
-            .or_else(|| dim_sizes.get(&d.name))
-            .copied(),
-    }
-}
-
-fn resolve_dim_len(model: &Model, dim_id: DimId, dim_sizes: &BTreeMap<String, usize>) -> usize {
-    try_resolve_dim_len(model, dim_id, dim_sizes).unwrap_or(1)
-}
-
 fn cmd_explain(args: &ExplainArgs) -> Result<String, String> {
     let model = compile_file(&args.file, args.model.as_deref())?;
     let dim_sizes = if let Some(data_path) = &args.data {
@@ -1488,7 +1249,7 @@ pub(crate) fn sample_model_json_with_fit(
 /// Replays every certificate of `plan` and returns their number. A failed replay is an error:
 /// a count of `0` would read as "no rewrites" and let the unsound plan be sampled.
 fn count_verified_certificates(plan: &CompiledPlan) -> Result<usize, String> {
-    replay_all_certificates(plan).map(|(replayed, _, _)| replayed.len())
+    replay_plan_certificates(plan).map(|(replayed, _)| replayed.len())
 }
 
 fn cmd_sample(args: &SampleArgs) -> Result<String, String> {
@@ -1762,112 +1523,6 @@ fn resolve_compare_labels(
     Ok(out)
 }
 
-pub(crate) fn parse_named_loos_value(val: &Value) -> Result<Vec<(String, LooResult)>, String> {
-    match val {
-        Value::Object(map) => {
-            if map.is_empty() {
-                return Err("LOO comparison requires at least one model".to_owned());
-            }
-            let mut seen = BTreeSet::new();
-            let mut out = Vec::with_capacity(map.len());
-            for (name, entry) in map {
-                let trimmed = name.trim();
-                if trimmed.is_empty() {
-                    return Err("LOO comparison model names must be non-empty".to_owned());
-                }
-                if !seen.insert(trimmed.to_owned()) {
-                    return Err(format!(
-                        "duplicate model name `{trimmed}` in LOO comparison"
-                    ));
-                }
-                out.push((trimmed.to_owned(), parse_loo_result_value(entry, trimmed)?));
-            }
-            Ok(out)
-        }
-        Value::Array(items) => {
-            if items.is_empty() {
-                return Err("LOO comparison requires at least one model".to_owned());
-            }
-            let mut seen = BTreeSet::new();
-            let mut out = Vec::with_capacity(items.len());
-            for (idx, item) in items.iter().enumerate() {
-                let obj = item.as_object().ok_or_else(|| {
-                    format!("loos[{idx}] must be an object with `name` and `loo`")
-                })?;
-                let name = obj
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| format!("loos[{idx}] missing non-empty string field `name`"))?;
-                if !seen.insert(name.to_owned()) {
-                    return Err(format!("duplicate model name `{name}` in LOO comparison"));
-                }
-                let loo_val = obj
-                    .get("loo")
-                    .ok_or_else(|| format!("loos[{idx}] missing object field `loo`"))?;
-                out.push((name.to_owned(), parse_loo_result_value(loo_val, name)?));
-            }
-            Ok(out)
-        }
-        other => Err(format!(
-            "named LOO results must be a JSON object or array of {{name, loo}}, got {other}"
-        )),
-    }
-}
-
-/// Wire deserialization helper for [`LooResult`] so JSON `null` Pareto-k values decode to
-/// `f64::INFINITY` (printing as `inf` and re-serializing as JSON `null`).
-#[derive(Deserialize)]
-struct LooResultWire {
-    model_name: Option<String>,
-    model: Option<String>,
-    n_draws: usize,
-    n_obs: usize,
-    elpd_loo: f64,
-    se_elpd_loo: f64,
-    p_loo: f64,
-    elpd_waic: f64,
-    p_waic: f64,
-    max_pareto_k: Option<f64>,
-    n_k_good: usize,
-    n_k_ok: usize,
-    n_k_bad: usize,
-    n_k_very_bad: usize,
-    pointwise_elpd: Vec<f64>,
-    pointwise_pareto_k: Vec<Option<f64>>,
-}
-
-pub(crate) fn parse_loo_result_value(val: &Value, label: &str) -> Result<LooResult, String> {
-    let wire: LooResultWire = serde_json::from_value(val.clone())
-        .map_err(|e| format!("invalid LOO result for model `{label}`: {e}"))?;
-    let model_name = wire
-        .model_name
-        .or(wire.model)
-        .unwrap_or_else(|| label.to_owned());
-    Ok(LooResult {
-        model_name,
-        n_draws: wire.n_draws,
-        n_obs: wire.n_obs,
-        elpd_loo: wire.elpd_loo,
-        se_elpd_loo: wire.se_elpd_loo,
-        p_loo: wire.p_loo,
-        elpd_waic: wire.elpd_waic,
-        p_waic: wire.p_waic,
-        max_pareto_k: wire.max_pareto_k.unwrap_or(f64::INFINITY),
-        n_k_good: wire.n_k_good,
-        n_k_ok: wire.n_k_ok,
-        n_k_bad: wire.n_k_bad,
-        n_k_very_bad: wire.n_k_very_bad,
-        pointwise_elpd: wire.pointwise_elpd,
-        pointwise_pareto_k: wire
-            .pointwise_pareto_k
-            .into_iter()
-            .map(|k| k.unwrap_or(f64::INFINITY))
-            .collect(),
-    })
-}
-
 pub(crate) fn format_loo_compare(
     named_loos: &[(String, LooResult)],
 ) -> Result<(Value, String), String> {
@@ -2070,62 +1725,6 @@ pub(crate) fn import_stan_json(
     }))
 }
 
-pub(crate) struct ReplayedCert {
-    pub(crate) pass: u8,
-    pub(crate) rule_id: String,
-    pub(crate) theorem: String,
-    pub(crate) digest_hex: String,
-    pub(crate) pre_hash: String,
-    pub(crate) post_hash: String,
-    pub(crate) target: String,
-}
-
-pub(crate) fn replay_all_certificates(
-    plan: &CompiledPlan,
-) -> Result<(Vec<ReplayedCert>, Vec<AssumedEntry>, String), String> {
-    let steps = plan
-        .replay_certificates()
-        .map_err(|e| format!("certificate verification failed: {e}"))?;
-    let mut replayed = Vec::with_capacity(steps.len());
-    let mut assumed = Vec::new();
-    let mut report = String::new();
-
-    for step in steps {
-        let cert = step.certificate;
-        let pre_hash = cert.pre_density_hash.to_hex();
-        let post_hash = cert.post_density_hash.to_hex();
-        let digest_hex = cert.digest.to_hex();
-        let target = step.target.into_owned();
-        let _ = writeln!(
-            report,
-            "  [cert] {}@{} ({target}) VERIFIED",
-            cert.rule_id,
-            short_hex(&digest_hex)
-        );
-        if let Evidence::Assumed { by } = step.evidence {
-            assumed.push(AssumedEntry {
-                key: format!("{}:{target}", cert.rule_id),
-                by: by.clone(),
-                reason: format!(
-                    "pass {} rewrite `{}` marked Assumed",
-                    step.pass, cert.rule_id
-                ),
-            });
-        }
-        replayed.push(ReplayedCert {
-            pass: step.pass,
-            rule_id: cert.rule_id.clone(),
-            theorem: cert.theorem.clone(),
-            digest_hex,
-            pre_hash,
-            post_hash,
-            target,
-        });
-    }
-
-    Ok((replayed, assumed, report))
-}
-
 fn ledger_status_label(status: LedgerStatus) -> &'static str {
     match status {
         LedgerStatus::Accepted => "ACCEPTED",
@@ -2201,121 +1800,18 @@ fn reconcile_ledger_file(
     Ok((overall_status.to_owned(), summary))
 }
 
-pub(crate) struct AuditOutcome {
-    pub(crate) model_hash: String,
-    pub(crate) cert_report: String,
-    pub(crate) verified_certs: usize,
-    pub(crate) max_disc: f64,
-    pub(crate) passed: bool,
-    pub(crate) receipt: VerificationReceipt,
-    pub(crate) doc: Value,
-}
-
-pub(crate) fn audit_model_json(
-    plans: &mut PlanCache,
-    model: &Model,
-    bound: &BoundData,
-) -> Result<AuditOutcome, String> {
-    let plan = plans
-        .get_or_compile(model, CompileOptions::default())
-        .map_err(|e| e.to_string())?;
-    let model_hash_hex = plan.model_hash.to_hex();
-
-    // 1. Replay every emitted RewriteCertificate across all 5 certificate families.
-    let (replayed, assumed, cert_report) = replay_all_certificates(&plan)?;
-    let verified_certs = replayed.len();
-    let certs_json: Vec<Value> = replayed
-        .iter()
-        .map(|item| {
-            json!({
-                "pass": item.pass,
-                "rule_id": item.rule_id,
-                "theorem": item.theorem,
-                "digest": item.digest_hex,
-                "pre_hash": item.pre_hash,
-                "post_hash": item.post_hash,
-                "eliminated": item.target,
-                "verified": true,
-            })
-        })
-        .collect();
-    let proven: Vec<ProvenRewriteEntry> = replayed
-        .into_iter()
-        .map(|item| ProvenRewriteEntry {
-            rule: item.rule_id,
-            theorem: item.theorem,
-            cert_digest: item.digest_hex,
-            pre_hash: item.pre_hash,
-            post_hash: item.post_hash,
-        })
-        .collect();
-    let mut unverified = Vec::new();
-    if !plan.bijectors.is_empty() {
-        unverified.push(UnverifiedEntry {
-            pass: 6,
-            rule: "bijectors.apply".to_owned(),
-            reason: format!(
-                "{} unconstrained bijector transform(s) verified differentially against RefInterpreter",
-                plan.bijectors.len()
-            ),
-        });
-    }
-
-    // 2. Differential Bayes-factorization audit against zero-shared-kernel RefInterpreter.
-    let posterior = ReducedPosterior::bind(Arc::unwrap_or_clone(plan), bound)?;
-    let max_disc = max_discrepancy(&posterior, bound)?;
-    let passed = max_disc < AUDIT_TOL;
-
-    // 3. Build tamper-evident Anneal-style verification receipt (`numenomics-receipt/v1`).
-    let receipt = VerificationReceipt::new(
-        &model.name,
-        &model_hash_hex,
-        proven,
-        assumed,
-        unverified,
-        true,
-    );
-    let receipt_json = serde_json::to_value(&receipt)
-        .map_err(|e| format!("failed to serialize verification receipt: {e}"))?;
-
-    let doc = json!({
-        "ok": passed,
-        "model": model.name,
-        "model_hash": model_hash_hex,
-        "passed": passed,
-        "max_diff": max_disc,
-        "tolerance": AUDIT_TOL,
-        "certificates_verified": verified_certs,
-        "certificates": certs_json,
-        "receipt": receipt_json,
-    });
-    Ok(AuditOutcome {
-        model_hash: model_hash_hex,
-        cert_report,
-        verified_certs,
-        max_disc,
-        passed,
-        receipt,
-        doc,
-    })
-}
-
 fn cmd_audit(args: &AuditArgs) -> Result<String, String> {
     let model = compile_file(&args.file, args.model.as_deref())?;
     let bound = load_json_data(&args.data, &model)?;
-    let AuditOutcome {
-        model_hash,
-        cert_report,
-        verified_certs,
-        max_disc,
-        passed,
-        receipt,
-        mut doc,
-    } = audit_model_json(&mut PlanCache::new(), &model, &bound)?;
+    let plan = compile_plan(&model, CompileOptions::default()).map_err(|e| e.to_string())?;
+    let report = audit_plan(&plan, &bound)?;
+    let passed = report.passed;
+    let mut doc = serde_json::to_value(&report)
+        .map_err(|e| format!("failed to serialize audit report: {e}"))?;
 
     let mut ledger_status_out: Option<String> = None;
     if let Some(ledger_path) = &args.ledger {
-        let (status, entries) = reconcile_ledger_file(ledger_path, &receipt)?;
+        let (status, entries) = reconcile_ledger_file(ledger_path, &report.receipt)?;
         if let Some(obj) = doc.as_object_mut() {
             obj.insert("ledger_status".to_owned(), Value::String(status.clone()));
             obj.insert(
@@ -2331,13 +1827,16 @@ fn cmd_audit(args: &AuditArgs) -> Result<String, String> {
         if args.ndjson
             && let Some(obj) = doc.as_object_mut()
         {
-            obj.insert("ndjson".to_owned(), Value::String(receipt.to_ndjson()));
+            obj.insert(
+                "ndjson".to_owned(),
+                Value::String(report.receipt.to_ndjson()),
+            );
         }
         let text = fmt_json_string(&doc)?;
         return if passed { Ok(text) } else { Err(text) };
     }
     if args.ndjson {
-        let text = receipt.to_ndjson();
+        let text = report.receipt.to_ndjson();
         return if passed { Ok(text) } else { Err(text) };
     }
     if args.receipt {
@@ -2346,17 +1845,31 @@ fn cmd_audit(args: &AuditArgs) -> Result<String, String> {
     }
 
     let mut out = String::new();
-    let _ = writeln!(out, "Model: {} ({})", model.name, &model_hash[..12]);
-    out.push_str(&cert_report);
+    let _ = writeln!(out, "Model: {} ({})", model.name, &report.model_hash[..12]);
+    for cert in &report.certificates {
+        let _ = writeln!(
+            out,
+            "  [cert] {}@{} ({}) VERIFIED",
+            cert.rule_id,
+            short_hex(&cert.digest),
+            cert.eliminated
+        );
+    }
     let _ = writeln!(
         out,
-        "  [diff] max |log p_ref - (log p_eval - log|J| + log p_cond)| = {max_disc:.3e} (tol={AUDIT_TOL:.1e})"
+        "  [diff] max |log p_ref - (log p_eval - log|J| + log p_cond)| = {:.3e} (tol={:.1e})",
+        report.max_diff, report.tolerance
+    );
+    let _ = writeln!(
+        out,
+        "  [grad] max |grad_eval - grad_fd| = {:.3e} (tol={:.1e}, {} coord(s))",
+        report.grad_max_diff, report.grad_tolerance, report.grad_coords_checked
     );
     let _ = writeln!(
         out,
         "  [receipt] {} ({})",
         RECEIPT_SCHEMA_VERSION,
-        short_hex(&receipt.receipt_digest)
+        short_hex(&report.receipt.receipt_digest)
     );
     if let (Some(status), Some(ledger_path)) = (ledger_status_out, &args.ledger) {
         let _ = writeln!(out, "  [ledger] {status} ({})", ledger_path.display());
@@ -2364,12 +1877,14 @@ fn cmd_audit(args: &AuditArgs) -> Result<String, String> {
     if passed {
         let _ = writeln!(
             out,
-            "AUDIT PASSED ({verified_certs} cert(s) verified, max discrepancy {max_disc:.3e})"
+            "AUDIT PASSED ({} cert(s) verified, max discrepancy {:.3e}, grad discrepancy {:.3e})",
+            report.certificates_verified, report.max_diff, report.grad_max_diff
         );
         Ok(out)
     } else {
         Err(format!(
-            "{out}AUDIT FAILED: max discrepancy {max_disc:.3e} >= {AUDIT_TOL:.1e}"
+            "{out}AUDIT FAILED: max discrepancy {:.3e} (tol {:.1e}), grad discrepancy {:.3e} (tol {:.1e})",
+            report.max_diff, report.tolerance, report.grad_max_diff, report.grad_tolerance
         ))
     }
 }

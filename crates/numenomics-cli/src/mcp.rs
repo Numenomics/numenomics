@@ -10,17 +10,17 @@ use crate::atomic_write::write_atomic;
 use crate::doc::{distribution_names, doc_json};
 use crate::sbc_cache::SbcRun;
 use crate::{
-    DEFAULT_IMPORT_MODEL, audit_model_json, bound_to_ref_data, check_source_json, compile_text,
-    explain_model_json, format_loo_compare, import_stan_json, load_json_value_data,
-    parse_named_loos_value, parse_primed_bounds, sample_model_json_with_fit,
+    DEFAULT_IMPORT_MODEL, bound_to_ref_data, check_source_json, compile_text, explain_model_json,
+    format_loo_compare, import_stan_json, load_json_value_data, parse_primed_bounds,
+    sample_model_json_with_fit,
 };
 use numenomics_lower::effects::PriorPredictive;
 use numenomics_lower::{
     DEFAULT_POWER_SCALE_ALPHA, NumFit, PredictData, PredictKind, SampleConfig, SbcConfig, SbcMode,
-    compute_loo, power_scale_sensitivity, predict_with_kind,
+    audit_plan, compute_loo, parse_named_loos_value, power_scale_sensitivity, predict_with_kind,
 };
 use numenomics_model::{CanonicalEncoder, ContentHash, Model};
-use numenomics_passes::{BoundData, PlanCache};
+use numenomics_passes::{BoundData, CompileOptions, PlanCache};
 use numenomics_syntax::format_source;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -1998,19 +1998,33 @@ fn tool_num_audit(plans: &mut PlanCache, args: &Value) -> (Value, bool) {
         }
     };
 
-    match audit_model_json(plans, &model, &bound) {
-        Ok(outcome) => {
-            let passed = outcome.passed;
-            let receipt = outcome.receipt;
-            let mut doc = outcome.doc;
+    let plan = match plans.get_or_compile(&model, CompileOptions::default()) {
+        Ok(plan) => plan,
+        Err(err) => return (error_doc(&err.to_string()), true),
+    };
+    match audit_plan(&plan, &bound) {
+        Ok(report) => {
+            let passed = report.passed;
+            let mut doc = match serde_json::to_value(&report) {
+                Ok(doc) => doc,
+                Err(e) => {
+                    return (
+                        error_doc(&format!("failed to serialize audit report: {e}")),
+                        true,
+                    );
+                }
+            };
             let next = if passed {
-                "Certificates verified and Bayes factorization holds; proceed to num_sample."
+                "Certificates verified and Bayes factorization + FD gradients hold; proceed to num_sample."
             } else {
                 "Audit discrepancy exceeded tolerance; inspect pass decisions with num_explain."
             };
             if let Some(obj) = doc.as_object_mut() {
                 if emit_ndjson {
-                    obj.insert("ndjson".to_owned(), Value::String(receipt.to_ndjson()));
+                    obj.insert(
+                        "ndjson".to_owned(),
+                        Value::String(report.receipt.to_ndjson()),
+                    );
                 }
                 obj.insert("next".to_owned(), Value::String(next.to_owned()));
             }

@@ -7,10 +7,10 @@
 //! parity check against the zero-shared-kernel Reference Interpreter, and renders
 //! a compact terminal card, self-contained dark-slate SVG, and/or JSON report.
 
-use crate::audit::{AUDIT_TOL, interior_point, max_discrepancy, with_charts};
-use crate::{
-    compile_file, count_reduced_coords, count_state_coords, fmt_json_string, load_json_data,
-    replay_all_certificates, short_hex,
+use crate::{compile_file, fmt_json_string, load_json_data, short_hex};
+use numenomics_lower::{
+    AUDIT_TOL, count_reduced_coords, count_state_coords, interior_point, max_discrepancy,
+    replay_plan_certificates, with_charts,
 };
 use numenomics_model::{Model, Outcome, Posterior, Support};
 use numenomics_passes::{
@@ -145,7 +145,7 @@ fn run_bench(args: &BenchArgs) -> Result<BenchReceipt, String> {
     )
     .map_err(|err| format!("optimized compile_plan (optimize=6) failed: {err}"))?;
 
-    let (replayed, _, _) = replay_all_certificates(&opt_plan)?;
+    let (replayed, _) = replay_plan_certificates(&opt_plan)?;
     let certificates_verified = replayed.len();
 
     let after_dim = count_reduced_coords(&opt_plan, &bound.dim_sizes);

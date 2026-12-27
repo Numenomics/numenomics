@@ -723,6 +723,136 @@ fn evaluate_log_lik_matrix(
     Ok((model, ref_data, ll_matrix))
 }
 
+/// Wire deserialization helper for [`LooResult`] so JSON `null` Pareto-k values decode to
+/// `f64::INFINITY` (printing as `inf` and re-serializing as JSON `null`).
+#[derive(Deserialize)]
+struct LooResultWire {
+    model_name: Option<String>,
+    model: Option<String>,
+    n_draws: usize,
+    n_obs: usize,
+    elpd_loo: f64,
+    se_elpd_loo: f64,
+    p_loo: f64,
+    elpd_waic: f64,
+    p_waic: f64,
+    max_pareto_k: Option<f64>,
+    n_k_good: usize,
+    n_k_ok: usize,
+    n_k_bad: usize,
+    n_k_very_bad: usize,
+    pointwise_elpd: Vec<f64>,
+    pointwise_pareto_k: Vec<Option<f64>>,
+}
+
+/// Parses a single [`LooResult`] from a JSON value, decoding JSON `null` Pareto-k entries
+/// to `f64::INFINITY` and falling back to `label` when `model_name`/`model` is omitted.
+///
+/// # Errors
+/// Returns an error string if the JSON value does not match the [`LooResult`] schema.
+pub fn parse_loo_result_value(val: &serde_json::Value, label: &str) -> Result<LooResult, String> {
+    let wire: LooResultWire = serde_json::from_value(val.clone())
+        .map_err(|e| format!("invalid LOO result for model `{label}`: {e}"))?;
+    let model_name = wire
+        .model_name
+        .or(wire.model)
+        .unwrap_or_else(|| label.to_owned());
+    Ok(LooResult {
+        model_name,
+        n_draws: wire.n_draws,
+        n_obs: wire.n_obs,
+        elpd_loo: wire.elpd_loo,
+        se_elpd_loo: wire.se_elpd_loo,
+        p_loo: wire.p_loo,
+        elpd_waic: wire.elpd_waic,
+        p_waic: wire.p_waic,
+        max_pareto_k: wire.max_pareto_k.unwrap_or(f64::INFINITY),
+        n_k_good: wire.n_k_good,
+        n_k_ok: wire.n_k_ok,
+        n_k_bad: wire.n_k_bad,
+        n_k_very_bad: wire.n_k_very_bad,
+        pointwise_elpd: wire.pointwise_elpd,
+        pointwise_pareto_k: wire
+            .pointwise_pareto_k
+            .into_iter()
+            .map(|k| k.unwrap_or(f64::INFINITY))
+            .collect(),
+    })
+}
+
+/// Parses named [`LooResult`] entries from a JSON object (`{ "m1": {...}, ... }`) or array
+/// (`[{ "name": "m1", "loo": {...} }, ...]`), rejecting empty collections, blank names,
+/// and duplicate model names while decoding JSON `null` Pareto-k values to `f64::INFINITY`.
+///
+/// # Errors
+/// Returns an error string if the input structure or any [`LooResult`] entry is invalid.
+pub fn parse_named_loos_value(val: &serde_json::Value) -> Result<Vec<(String, LooResult)>, String> {
+    use serde_json::Value;
+    use std::collections::BTreeSet;
+
+    match val {
+        Value::Object(map) => {
+            if map.is_empty() {
+                return Err("LOO comparison requires at least one model".to_owned());
+            }
+            let mut seen = BTreeSet::new();
+            let mut out = Vec::with_capacity(map.len());
+            for (name, entry) in map {
+                let trimmed = name.trim();
+                if trimmed.is_empty() {
+                    return Err("LOO comparison model names must be non-empty".to_owned());
+                }
+                if !seen.insert(trimmed.to_owned()) {
+                    return Err(format!(
+                        "duplicate model name `{trimmed}` in LOO comparison"
+                    ));
+                }
+                out.push((trimmed.to_owned(), parse_loo_result_value(entry, trimmed)?));
+            }
+            Ok(out)
+        }
+        Value::Array(items) => {
+            if items.is_empty() {
+                return Err("LOO comparison requires at least one model".to_owned());
+            }
+            let mut seen = BTreeSet::new();
+            let mut out = Vec::with_capacity(items.len());
+            for (idx, item) in items.iter().enumerate() {
+                let obj = item.as_object().ok_or_else(|| {
+                    format!("loos[{idx}] must be an object with `name` and `loo`")
+                })?;
+                let name = obj
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| format!("loos[{idx}] missing non-empty string field `name`"))?;
+                if !seen.insert(name.to_owned()) {
+                    return Err(format!("duplicate model name `{name}` in LOO comparison"));
+                }
+                let loo_val = obj
+                    .get("loo")
+                    .ok_or_else(|| format!("loos[{idx}] missing object field `loo`"))?;
+                out.push((name.to_owned(), parse_loo_result_value(loo_val, name)?));
+            }
+            Ok(out)
+        }
+        other => Err(format!(
+            "named LOO results must be a JSON object or array of {{name, loo}}, got {other}"
+        )),
+    }
+}
+
+/// Parses named [`LooResult`] entries from a JSON string using [`parse_named_loos_value`].
+///
+/// # Errors
+/// Returns an error string if JSON parsing or validation fails.
+pub fn parse_named_loos_str(named_loos_json: &str) -> Result<Vec<(String, LooResult)>, String> {
+    let val: serde_json::Value = serde_json::from_str(named_loos_json)
+        .map_err(|e| format!("invalid named_loos JSON: {e}"))?;
+    parse_named_loos_value(&val)
+}
+
 fn extract_pareto_k(outcome: TailIndexOutcome) -> f64 {
     match outcome {
         TailIndexOutcome::Finite(val) | TailIndexOutcome::TiedWeightsSentinel(val) => val,

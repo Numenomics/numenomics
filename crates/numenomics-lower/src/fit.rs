@@ -14,6 +14,7 @@ use numenomics_model::{
     DimId, DistFamily, Dtype, FactorKind, FactorRole, Model, Size, SourceSpan, Stage, Support,
     VarDecl, VarId, VarKind,
 };
+use numenomics_passes::BoundData;
 use numenomics_ref::ParamEnv;
 use numenomics_ref::math::sigmoid;
 use numenomics_ref::tensor::{Scalar, Tensor, compute_strides, unflatten};
@@ -1598,6 +1599,130 @@ pub fn validate_json_tensor_shape(
     }
 
     Ok(())
+}
+
+/// Parses a JSON string into [`BoundData`] matching the declarations in `model`, enforcing
+/// rectangular nested array shapes and cross-variable dimension consistency.
+///
+/// # Errors
+/// Returns an error if the JSON is malformed, not an object, or any field has an invalid type,
+/// non-finite number, ragged array, or shape mismatch against `model`.
+pub fn parse_bound_data_str(data_json: &str, model: &Model) -> Result<BoundData, String> {
+    let val: Value =
+        serde_json::from_str(data_json).map_err(|e| format!("invalid data JSON: {e}"))?;
+    parse_bound_data_value(&val, model)
+}
+
+/// Parses an in-memory JSON value into [`BoundData`] matching the declarations in `model`.
+///
+/// Shared across CLI, MCP, and Python/R bindings so all frontends enforce identical nested
+/// array validation, dynamic dimension inference, and boolean/integer/real typing.
+///
+/// # Errors
+/// Returns an error if `val` is not a JSON object or any field has an invalid type,
+/// non-finite value, ragged shape, or dimension mismatch against `model`.
+pub fn parse_bound_data_value(val: &Value, model: &Model) -> Result<BoundData, String> {
+    let obj = val
+        .as_object()
+        .ok_or_else(|| "JSON data root must be an object".to_owned())?;
+
+    let mut bound = BoundData::new();
+
+    if let Some(dims_val) = obj.get("dims") {
+        let dims_obj = dims_val
+            .as_object()
+            .ok_or_else(|| "JSON field `dims` must be an object".to_owned())?;
+        for (name, size_val) in dims_obj {
+            let size = json_as_usize(size_val, &format!("dims.{name}"))?;
+            bound.dim_sizes.insert(name.clone(), size);
+        }
+    }
+
+    // Bind top-level dynamic dimension scalars first so nested array shapes can be
+    // validated against all declared dimensions regardless of JSON key order.
+    for (key, item) in obj {
+        if key == "dims" {
+            continue;
+        }
+        if item.is_number() && is_dynamic_dim_name(model, key) && model.var_by_name(key).is_none() {
+            let size = json_as_usize(item, key)?;
+            bound.dim_sizes.insert(key.clone(), size);
+        }
+    }
+
+    let mut effective_dims = bound.dim_sizes.clone();
+
+    for (key, item) in obj {
+        if key == "dims" {
+            continue;
+        }
+        let is_bool = model
+            .var_by_name(key)
+            .is_some_and(|v| matches!(v.ty.dtype, Dtype::Bool));
+        let is_int_like = model
+            .var_by_name(key)
+            .is_some_and(|v| matches!(v.ty.dtype, Dtype::Int | Dtype::Index(_) | Dtype::Bool));
+        match item {
+            Value::Array(_) => {
+                if is_bool {
+                    let (ints, shape) = parse_json_tensor_bool_or_i64(item, key)?;
+                    validate_json_tensor_shape(model, key, &shape, &mut effective_dims)?;
+                    bound.ints.insert(key.clone(), ints);
+                } else if is_int_like {
+                    let (ints, shape) = parse_json_tensor_i64(item, key)?;
+                    validate_json_tensor_shape(model, key, &shape, &mut effective_dims)?;
+                    bound.ints.insert(key.clone(), ints);
+                } else {
+                    let (reals, shape) = parse_json_tensor_f64(item, key)?;
+                    validate_json_tensor_shape(model, key, &shape, &mut effective_dims)?;
+                    bound.reals.insert(key.clone(), reals);
+                }
+            }
+            Value::Number(_) => {
+                if is_dynamic_dim_name(model, key) && model.var_by_name(key).is_none() {
+                    continue;
+                }
+                if is_int_like {
+                    let v = item
+                        .as_i64()
+                        .ok_or_else(|| format!("expected integer for `{key}`, got {item}"))?;
+                    bound.ints.insert(key.clone(), vec![v]);
+                } else {
+                    let v = json_as_f64(item, key)?;
+                    bound.reals.insert(key.clone(), vec![v]);
+                }
+            }
+            Value::Bool(b) if is_int_like => {
+                bound.ints.insert(key.clone(), vec![i64::from(*b)]);
+            }
+            other => {
+                return Err(format!(
+                    "unsupported JSON value for key `{key}`: expected number or array, got {other}"
+                ));
+            }
+        }
+    }
+
+    Ok(bound)
+}
+
+fn parse_json_tensor_bool_or_i64(val: &Value, ctx: &str) -> Result<(Vec<i64>, Vec<usize>), String> {
+    let arr = val
+        .as_array()
+        .ok_or_else(|| format!("expected array for `{ctx}`, got {val}"))?;
+    let mut out = Vec::with_capacity(arr.len());
+    let shape = parse_json_tensor_recursive(arr, ctx, &mut out, &|item, path| {
+        if let Some(b) = item.as_bool() {
+            Ok(i64::from(b))
+        } else if let Some(n) = item.as_i64() {
+            Ok(n)
+        } else {
+            Err(format!(
+                "expected boolean or integer for `{path}`, got {item}"
+            ))
+        }
+    })?;
+    Ok((out, shape))
 }
 
 fn parse_json_tensor_recursive<T, F>(
