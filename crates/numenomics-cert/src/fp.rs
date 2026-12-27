@@ -5,8 +5,8 @@
 //! with the first; the checker verifies them with both.
 
 use numenomics_model::{
-    Atom, Bounds, CanonicalEncoder, Constrained, Density, DistModifier, ExprId, ExprKind, Factor,
-    FactorKind, LinOp, Literal, MapOp, Support,
+    Atom, Bounds, CanonicalEncoder, Constrained, Density, DimId, DistModifier, Dtype, ExprId,
+    ExprKind, Factor, FactorKind, LinOp, Literal, MapOp, ReduceOp, Support,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -126,7 +126,8 @@ impl FpRewriteRule {
             }
             Self::LogSigmoid => {
                 let [p] = map_args(d, expr, MapOp::Log)?;
-                map_args::<1>(d, p, MapOp::Sigmoid).map(Vec::from)
+                let [x] = map_args(d, p, MapOp::Sigmoid)?;
+                is_real_expr(d, x).then(|| vec![x])
             }
             Self::LogOneSubSigmoid => {
                 let p = if let Some([neg]) = map_args(d, expr, MapOp::Log1p) {
@@ -138,14 +139,24 @@ impl FpRewriteRule {
                 };
                 map_args::<1>(d, p, MapOp::Sigmoid).map(Vec::from)
             }
-            Self::LogAddExpSelect | Self::LogDiffExp => {
-                let inner = if self == Self::LogDiffExp {
-                    MapOp::Sub
-                } else {
-                    MapOp::Add
-                };
+            Self::LogAddExpSelect => {
                 let [arg] = map_args(d, expr, MapOp::Log)?;
-                let [lhs, rhs] = map_args(d, arg, inner)?;
+                let [lhs, rhs] = map_args(d, arg, MapOp::Add)?;
+                let (a, b) = (exp_arg(d, lhs)?, exp_arg(d, rhs)?);
+                // Require real operands (so inserted `Sub` cannot overflow `i64`) and
+                // identical axis order (or scalar) so both `Select` branches share layout.
+                if !is_real_expr(d, a) || !is_real_expr(d, b) {
+                    return None;
+                }
+                let (da, db) = (expr_dims(d, a)?, expr_dims(d, b)?);
+                if !(da == db || da.is_empty() || db.is_empty()) {
+                    return None;
+                }
+                Some(vec![a, b])
+            }
+            Self::LogDiffExp => {
+                let [arg] = map_args(d, expr, MapOp::Log)?;
+                let [lhs, rhs] = map_args(d, arg, MapOp::Sub)?;
                 Some(vec![exp_arg(d, lhs)?, exp_arg(d, rhs)?])
             }
             Self::LogDivOneSub => {
@@ -214,6 +225,7 @@ fn match_mixture(d: &Density<Constrained>, first: ExprId, second: ExprId) -> Opt
                 (exp_arg(d, exp_a), exp_arg(d, exp_b), one_minus(d, rest))
                 && same_expr(d, p, q)
                 && is_probability(d, p)
+                && dims_safe_for_log_mix(d, p, a, b)
             {
                 return Some(vec![p, a, b]);
             }
@@ -282,8 +294,9 @@ fn is_const_neg_one(d: &Density<Constrained>, expr: ExprId) -> bool {
         || map_args(d, expr, MapOp::Neg).is_some_and(|[one]| is_const_one(d, one))
 }
 
-/// Whether the form of `expr` proves `0 < expr < 1`: a constant, a sigmoid, a parameter or data
-/// variable declared on that interval, an entry of one of these, or a deterministic name for one.
+/// Whether the form of `expr` proves `0 < expr < 1`: a constant, a sigmoid, a **state**
+/// parameter declared on that interval (never an unchecked data variable), an entry of one of
+/// these, or a deterministic name for one.
 #[allow(clippy::float_cmp)]
 fn is_probability(d: &Density<Constrained>, mut expr: ExprId) -> bool {
     // Each step goes to an operand or to a definition, so an acyclic density needs fewer steps.
@@ -300,12 +313,9 @@ fn is_probability(d: &Density<Constrained>, mut expr: ExprId) -> bool {
                 atom: Atom::Ref(vid),
                 ..
             }) => {
-                if let Some(var) = d
-                    .state_vars
-                    .iter()
-                    .chain(&d.data_vars)
-                    .find(|v| v.id == *vid)
-                {
+                // Only `state_vars` have support enforced by Pass 6 bijectors and the
+                // reference interpreter; `data_vars` are unchecked runtime inputs.
+                if let Some(var) = d.state_vars.iter().find(|v| v.id == *vid) {
                     return matches!(
                         var.ty.support,
                         Support::Interval(lo, hi)
@@ -326,6 +336,194 @@ fn is_probability(d: &Density<Constrained>, mut expr: ExprId) -> bool {
         }
     }
     false
+}
+
+/// Conservatively checks that `expr` evaluates to `Dtype::Real` (never `Int` / `Bool` / `Index`),
+/// so inserting `MapOp::Neg` or `MapOp::Sub` cannot introduce overflowing integer arithmetic.
+fn is_real_expr(d: &Density<Constrained>, expr: ExprId) -> bool {
+    is_real_expr_depth(d, expr, d.exprs.len() + 1)
+}
+
+fn is_real_expr_depth(d: &Density<Constrained>, expr: ExprId, budget: usize) -> bool {
+    if budget == 0 {
+        return false;
+    }
+    let Some(node) = d.exprs.get(expr) else {
+        return false;
+    };
+    match &node.kind {
+        ExprKind::Atom { atom, .. } => match atom {
+            Atom::Const(Literal::Real(_))
+            | Atom::Fill {
+                value: Literal::Real(_),
+                ..
+            } => true,
+            Atom::Const(Literal::Int(_) | Literal::Bool(_))
+            | Atom::Fill {
+                value: Literal::Int(_) | Literal::Bool(_),
+                ..
+            }
+            | Atom::PlateIndex(_) => false,
+            Atom::Ref(vid) => d
+                .state_vars
+                .iter()
+                .chain(&d.data_vars)
+                .chain(&d.deterministic_vars)
+                .find(|v| v.id == *vid)
+                .is_some_and(|v| v.ty.dtype == Dtype::Real),
+        },
+        ExprKind::Map { op, args } => match op {
+            MapOp::Exp
+            | MapOp::Log
+            | MapOp::Log1p
+            | MapOp::Sqrt
+            | MapOp::Tanh
+            | MapOp::Sigmoid
+            | MapOp::Softplus
+            | MapOp::Logit
+            | MapOp::Sin
+            | MapOp::Cos
+            | MapOp::Inv
+            | MapOp::Div
+            | MapOp::Pow
+            | MapOp::Atan
+            | MapOp::Expm1
+            | MapOp::Lgamma
+            | MapOp::Log1pExp
+            | MapOp::NormalCdf
+            | MapOp::PhiApprox
+            | MapOp::Erfcx
+            | MapOp::LogBesselI0
+            | MapOp::CauchitInv
+            | MapOp::CloglogInv
+            | MapOp::TanHalfInv
+            | MapOp::LogDiffExp
+            | MapOp::LogMix => true,
+            MapOp::Neg | MapOp::Abs | MapOp::Square | MapOp::Relu | MapOp::Expand(_) => args
+                .first()
+                .is_some_and(|&a| is_real_expr_depth(d, a, budget - 1)),
+            MapOp::Add | MapOp::Sub | MapOp::Mul => {
+                args.iter().any(|&a| is_real_expr_depth(d, a, budget - 1))
+            }
+            MapOp::Select => {
+                args.len() == 3
+                    && is_real_expr_depth(d, args[1], budget - 1)
+                    && is_real_expr_depth(d, args[2], budget - 1)
+            }
+            MapOp::Not
+            | MapOp::Lt
+            | MapOp::Le
+            | MapOp::Gt
+            | MapOp::Ge
+            | MapOp::Eq
+            | MapOp::Ne
+            | MapOp::And
+            | MapOp::Or => false,
+        },
+        ExprKind::Gather { source, .. } => is_real_expr_depth(d, *source, budget - 1),
+        ExprKind::Reduce { op, arg, .. } => match op {
+            ReduceOp::LogSumExp | ReduceOp::Mean => true,
+            ReduceOp::Sum | ReduceOp::Prod | ReduceOp::Max | ReduceOp::Min => {
+                is_real_expr_depth(d, *arg, budget - 1)
+            }
+        },
+        ExprKind::Contract { inputs, .. } => inputs
+            .iter()
+            .all(|&(e, _)| is_real_expr_depth(d, e, budget - 1)),
+        ExprKind::Call { .. } | ExprKind::LinOp(_) | ExprKind::Scan { .. } => false,
+    }
+}
+
+/// Conservatively infers the ordered dimension list of `expr`, returning `None` if unknown.
+fn expr_dims(d: &Density<Constrained>, expr: ExprId) -> Option<Vec<DimId>> {
+    expr_dims_depth(d, expr, d.exprs.len() + 1)
+}
+
+fn expr_dims_depth(d: &Density<Constrained>, expr: ExprId, budget: usize) -> Option<Vec<DimId>> {
+    if budget == 0 {
+        return None;
+    }
+    let node = d.exprs.get(expr)?;
+    match &node.kind {
+        ExprKind::Atom { atom, dims } => match atom {
+            Atom::Const(_) | Atom::Fill { .. } => Some(dims.clone()),
+            Atom::PlateIndex(_) => Some(Vec::new()),
+            Atom::Ref(vid) => d
+                .state_vars
+                .iter()
+                .chain(&d.data_vars)
+                .chain(&d.deterministic_vars)
+                .find(|v| v.id == *vid)
+                .map(|v| v.ty.dims.clone()),
+        },
+        ExprKind::Map {
+            op: MapOp::Expand(dim),
+            args,
+        } => {
+            let mut out = expr_dims_depth(d, *args.first()?, budget - 1)?;
+            if !out.contains(dim) {
+                out.push(*dim);
+            }
+            Some(out)
+        }
+        ExprKind::Map { args, .. } => {
+            let mut out = Vec::new();
+            for &arg in args {
+                for dim in expr_dims_depth(d, arg, budget - 1)? {
+                    if !out.contains(&dim) {
+                        out.push(dim);
+                    }
+                }
+            }
+            Some(out)
+        }
+        ExprKind::Reduce { arg, dims, .. } => {
+            let mut out = expr_dims_depth(d, *arg, budget - 1)?;
+            out.retain(|dim| !dims.contains(dim));
+            Some(out)
+        }
+        ExprKind::Gather {
+            source,
+            axis,
+            index,
+            ..
+        } => {
+            let src = expr_dims_depth(d, *source, budget - 1)?;
+            let idx = expr_dims_depth(d, *index, budget - 1)?;
+            let ax = *axis;
+            if ax >= src.len() {
+                return None;
+            }
+            let mut out = Vec::with_capacity(src.len() - 1 + idx.len());
+            out.extend_from_slice(&src[..ax]);
+            out.extend_from_slice(&idx);
+            out.extend_from_slice(&src[ax + 1..]);
+            Some(out)
+        }
+        ExprKind::Contract { .. }
+        | ExprKind::Call { .. }
+        | ExprKind::LinOp(_)
+        | ExprKind::Scan { .. } => None,
+    }
+}
+
+fn has_distinct_dims(dims: &[DimId]) -> bool {
+    let mut seen = BTreeSet::new();
+    dims.iter().all(|&dim| seen.insert(dim))
+}
+
+/// Guards `LogMix` against repeated axes (`[N, N]`) and misaligned broadcasting layouts.
+fn dims_safe_for_log_mix(d: &Density<Constrained>, p: ExprId, a: ExprId, b: ExprId) -> bool {
+    let (Some(dp), Some(da), Some(db)) = (expr_dims(d, p), expr_dims(d, a), expr_dims(d, b)) else {
+        return false;
+    };
+    if !has_distinct_dims(&dp) || !has_distinct_dims(&da) || !has_distinct_dims(&db) {
+        return false;
+    }
+    let ab_ok = da == db || da.is_empty() || db.is_empty();
+    let target = if da.is_empty() { &db } else { &da };
+    let p_ok = dp.is_empty() || dp == *target;
+    ab_ok && p_ok
 }
 
 /// Whether two expressions are the same term, node by node. The arena does not share equal nodes:

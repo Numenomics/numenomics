@@ -776,3 +776,173 @@ fn rejects_a_certificate_for_something_else() {
         Err(CertError::UnknownTheorem { .. })
     ));
 }
+
+// ---------------------------------------------------------------------------
+// Astra Wave 2B review regressions (Findings 2–6)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn refuses_misaligned_tensor_log_add_exp_and_repeated_axis_log_mix() {
+    // Finding 2a: a[I, J] and b[J, I] have opposite axis orders, so `Select` branches
+    // would have mismatched flat layouts. Must NOT fire `LogAddExpSelect`.
+    let misaligned = compile(
+        r"
+model misaligned[I, J](a: real[I, J], b: real[J, I]) {
+    x ~ normal(0, 1)
+    potential(x) += sum(log(exp(a) + exp(b)))
+}
+",
+    );
+    assert!(
+        stabilize_fp_expressions(&misaligned.to_constrained_density())
+            .expect("ok")
+            .is_none(),
+        "LogAddExpSelect must refuse misaligned tensor axes [I, J] vs [J, I]"
+    );
+
+    // Same axis order [I, J] vs [I, J] IS safe and fires cleanly.
+    let aligned = compile(
+        r"
+model aligned[I, J](a: real[I, J], b: real[I, J]) {
+    x ~ normal(0, 1)
+    potential(x) += sum(log(exp(a) + exp(b)))
+}
+",
+    );
+    assert!(
+        stabilize_fp_expressions(&aligned.to_constrained_density())
+            .expect("certified")
+            .is_some(),
+        "LogAddExpSelect should still fire on identically aligned tensors [I, J]"
+    );
+
+    // Finding 2b: repeated axes [N, N] with scalar p mishandles axis mapping in RefInterpreter.
+    let repeated = compile(
+        r"
+model repeated[N](a: real[N, N], b: real[N, N]) {
+    p: interval(0, 1) ~ beta(2, 2)
+    potential(p) += sum(log(p * exp(a) + (1 - p) * exp(b)))
+}
+",
+    );
+    assert!(
+        stabilize_fp_expressions(&repeated.to_constrained_density())
+            .expect("ok")
+            .is_none(),
+        "LogMix must refuse repeated tensor axes [N, N]"
+    );
+}
+
+#[test]
+fn log_mix_refuses_unchecked_data_interval_variable() {
+    // Finding 3: `data_vars` support is not enforced at runtime, so `p = 2` is finite on LHS
+    // and OutsideSupport on RHS. Must NOT fire on data-declared `interval(0, 1)`.
+    let data_p = compile(
+        r"
+model data_mix(p: interval(0, 1)) {
+    a ~ normal(0, 1)
+    b ~ normal(0, 1)
+    potential(a, b) += log(p * exp(a) + (1 - p) * exp(b))
+}
+",
+    );
+    assert!(
+        stabilize_fp_expressions(&data_p.to_constrained_density())
+            .expect("ok")
+            .is_none(),
+        "LogMix must not trust unchecked data variable interval support"
+    );
+}
+
+#[test]
+fn rejects_signed_zero_literal_tampering() {
+    // Finding 4: flipping +0.0 to -0.0 in an unrelated pre-existing literal must be rejected.
+    let model = expression("select(x == 0.0, 1.0, 2.0) + log(1 + x)");
+    let r = rewritten(&model);
+    let zero_idx = r
+        .pre
+        .exprs
+        .nodes()
+        .iter()
+        .position(|n| {
+            matches!(
+                n.kind,
+                ExprKind::Atom {
+                    atom: Atom::Const(Literal::Real(v)),
+                    ..
+                } if v.to_bits() == 0.0_f64.to_bits()
+            )
+        })
+        .expect("must find +0.0 literal");
+    let zero_id = ExprId(u32::try_from(zero_idx).expect("id"));
+    let result = r.replay(|post, _| {
+        replace_node(
+            post,
+            zero_id,
+            &ExprKind::Atom {
+                atom: Atom::Const(Literal::Real(-0.0)),
+                dims: Vec::new(),
+            },
+        );
+    });
+    assert!(
+        matches!(result, Err(CertError::InvalidPostFactors(_))),
+        "flipping +0.0 to -0.0 must be rejected, got {result:?}"
+    );
+}
+
+#[test]
+fn refuses_integer_operands_that_could_overflow_sub_or_neg() {
+    // Finding 5: `LogAddExpSelect` inserts `Sub` and `LogSigmoid` inserts `Neg`, which overflow
+    // on integer `i64::MIN` / `a = 1`. Must refuse integer operands.
+    let int_lse = compile(
+        r"
+model int_lse(ia: int, ib: int) {
+    x ~ normal(0, 1)
+    potential(x) += log(exp(ia) + exp(ib))
+}
+",
+    );
+    assert!(
+        stabilize_fp_expressions(&int_lse.to_constrained_density())
+            .expect("ok")
+            .is_none(),
+        "LogAddExpSelect must refuse integer operands"
+    );
+
+    let int_sig = compile(
+        r"
+model int_sig(ix: int) {
+    x ~ normal(0, 1)
+    potential(x) += log(sigmoid(ix))
+}
+",
+    );
+    assert!(
+        stabilize_fp_expressions(&int_sig.to_constrained_density())
+            .expect("ok")
+            .is_none(),
+        "LogSigmoid must refuse integer operands"
+    );
+}
+
+#[test]
+fn rejects_cyclic_or_forward_referencing_post_arena_suffix() {
+    // Finding 6: unreachable cyclic/forward-referencing suffix node must be rejected.
+    let r = rewritten(&expression("log(1 + x)"));
+    let result = r.replay(|post, _| {
+        let bad_id = ExprId(u32::try_from(post.exprs.len()).expect("id"));
+        // Self-referencing unreachable suffix node (`bad_id` references `bad_id`).
+        post.exprs.push(
+            ExprKind::Map {
+                op: MapOp::Neg,
+                args: vec![bad_id],
+            },
+            SourceSpan::default(),
+        );
+    });
+    assert!(
+        matches!(result, Err(CertError::InvalidPostFactors(_))),
+        "self-referencing suffix node must be rejected, got {result:?}"
+    );
+}

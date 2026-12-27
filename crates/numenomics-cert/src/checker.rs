@@ -315,7 +315,9 @@ fn relate(
     Ok(())
 }
 
-/// Checks that `post.exprs` extends `pre.exprs`.
+/// Checks that `post.exprs` extends `pre.exprs` with bit-identical `Literal::Real` values
+/// (rejecting signed-zero `+0.0` vs `-0.0` or NaN-payload tampering) and that every appended
+/// suffix node references only strictly preceding operands (no forward refs or unreachable cycles).
 fn ensure_exprs_preserved(
     pre: &Density<Constrained>,
     post: &Density<Constrained>,
@@ -326,13 +328,50 @@ fn ensure_exprs_preserved(
         ));
     }
     for (idx, (old, new)) in pre.exprs.nodes().iter().zip(post.exprs.nodes()).enumerate() {
-        if old.kind != new.kind {
+        if !expr_kind_bits_eq(&old.kind, &new.kind) {
             return Err(CertError::InvalidPostFactors(format!(
                 "post.exprs altered pre-existing expression ExprId({idx})"
             )));
         }
     }
+    for idx in pre.exprs.len()..post.exprs.len() {
+        #[allow(clippy::cast_possible_truncation)]
+        let node_id = ExprId(idx as u32);
+        let Some(node) = post.exprs.get(node_id) else {
+            return Err(CertError::InvalidPostFactors(format!(
+                "missing post expression {node_id:?}"
+            )));
+        };
+        let mut bad_child = None;
+        let _ = map_expr_children(&node.kind, &mut |child| {
+            if child >= node_id && bad_child.is_none() {
+                bad_child = Some(child);
+            }
+            child
+        });
+        if let Some(child) = bad_child {
+            return Err(CertError::InvalidPostFactors(format!(
+                "post expression {node_id:?} references non-preceding operand {child:?}"
+            )));
+        }
+    }
     Ok(())
+}
+
+fn expr_kind_bits_eq(a: &ExprKind, b: &ExprKind) -> bool {
+    match (a, b) {
+        (
+            ExprKind::Atom {
+                atom: Atom::Const(Literal::Real(va)),
+                dims: da,
+            },
+            ExprKind::Atom {
+                atom: Atom::Const(Literal::Real(vb)),
+                dims: db,
+            },
+        ) => va.to_bits() == vb.to_bits() && da == db,
+        _ => a == b,
+    }
 }
 
 #[allow(clippy::too_many_lines)]
