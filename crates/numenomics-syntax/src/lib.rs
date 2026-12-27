@@ -681,6 +681,50 @@ model caller[K](q_c: bool[K], q_s: bool[K], x: real[K] | mi(q_c)) {
             ),
             "expected MapOp::Or combining caller and submodel masks"
         );
+
+        // 6. Out-of-order 2D `| mi` indexing: `x[k, j]` on `x: real[J, K] | mi(q)` gathers both
+        // `K` (occurrence 0, at position 1) and `J` (occurrence 0, at position 0) on `q`.
+        let src_2d_ooo = r"
+model ooo_2d[J, K](q: bool[J, K], x: real[J, K] | mi(q)) {
+    mu ~ normal(0, 5)
+    plate j in J {
+        plate k in K {
+            observe x[k, j] ~ normal(mu, 1)
+        }
+    }
+}
+";
+        let m_ooo = compile_source(src_2d_ooo, &reg, Some("ooo_2d")).expect("compile 2d ooo mi");
+        let obs_ooo = m_ooo
+            .factors
+            .iter()
+            .find(|f| {
+                matches!(
+                    f.kind,
+                    FactorKind::Dist {
+                        role: FactorRole::Observed,
+                        ..
+                    }
+                )
+            })
+            .expect("observed factor");
+        let Some(DistModifier::Mi {
+            is_missing: mask_expr,
+        }) = obs_ooo.modifier
+        else {
+            panic!("expected Mi modifier on 2D out-of-order observe");
+        };
+        assert!(
+            matches!(
+                m_ooo.exprs.get(mask_expr).map(|n| &n.kind),
+                Some(numenomics_model::ExprKind::Gather { source, .. })
+                    if matches!(
+                        m_ooo.exprs.get(*source).map(|n| &n.kind),
+                        Some(numenomics_model::ExprKind::Gather { .. })
+                    )
+            ),
+            "out-of-order `x[k, j]` must produce nested Gather on both K and J of `q`"
+        );
     }
 
     #[test]

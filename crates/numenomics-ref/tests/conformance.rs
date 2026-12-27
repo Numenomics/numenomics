@@ -1482,6 +1482,7 @@ model good_pot_nested[J, K](a: real[J, K]) {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn submodel_mi_nan_safe_eval_and_non_aliasing_issue_224() {
     // 1. Caller `| mi(q_c)` + submodel `| mi(q_s)` + deterministic alias `w = v` outside plate:
     // Both masks combine via Or, so NaN entries masked by either `q_c` or `q_s` are skipped.
@@ -1590,5 +1591,46 @@ model caller[K](q: bool[K], x: real[K]) {
         expected_pair,
         1e-12,
         "unannotated sibling b must not inherit a's mi mask",
+    );
+
+    // 4. Out-of-order 2D `| mi` indexing: `x[k, j]` on `x: real[J, K] | mi(q)` (both directly
+    // and through a submodel) must gather both `K` and `J` on `q` and skip the NaN cell.
+    let ooo_2d_src = r"
+model obs_2d[A, B](v: real[A, B]) {
+    mu ~ normal(0, 5)
+    plate a in A {
+        plate b in B {
+            observe v[b, a] ~ normal(mu, 1)
+        }
+    }
+    return mu
+}
+model caller[J, K](q: bool[J, K], x: real[J, K] | mi(q)) {
+    m = obs_2d[J, K](x)
+    emit mu_out = m
+}
+";
+    let m_ooo = check_roundtrip_and_compile(ooo_2d_src, "caller");
+    // Shape [J=2, K=2], row-major: (0,0)=1.0, (0,1)=NaN (masked), (1,0)=2.0, (1,1)=3.0.
+    let lp_ooo = RefInterpreter::new(&m_ooo)
+        .eval_log_density(
+            &DataEnv::new()
+                .with_dim("J", 2)
+                .with_dim("K", 2)
+                .with_ints("q", vec![0, 1, 0, 0])
+                .with_reals("x", vec![1.0, f64::NAN, 2.0, 3.0]),
+            &ParamEnv::new().with_real("m.mu", 0.5),
+        )
+        .as_finite()
+        .expect("out-of-order 2D `v[b, a]` must mask (0, 1) NaN cell");
+    let expected_ooo = normal_logpdf(0.5, 0.0, 5.0)
+        + normal_logpdf(1.0, 0.5, 1.0)
+        + normal_logpdf(2.0, 0.5, 1.0)
+        + normal_logpdf(3.0, 0.5, 1.0);
+    assert_close(
+        lp_ooo,
+        expected_ooo,
+        1e-12,
+        "out-of-order 2D mi indexing in submodel",
     );
 }

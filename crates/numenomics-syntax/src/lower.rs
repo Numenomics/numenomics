@@ -1008,7 +1008,7 @@ impl<'a> Lowerer<'a> {
                     );
                 }
                 let src = self.materialize_missing_mask(base, span)?;
-                if src.ty.dims.get(*axis) == Some(dim) {
+                if src.ty.dims.iter().filter(|&&d| d == *dim).count() > *axis {
                     let idx_info = self.expr_info[index.0 as usize].clone();
                     Some(self.gather_expr(&src, *dim, *axis, &idx_info, span))
                 } else {
