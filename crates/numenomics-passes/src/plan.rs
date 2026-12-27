@@ -693,6 +693,29 @@ fn verify_centered_block_diag_wrapper(
             elim.eliminated_name
         )));
     }
+    let expected_prec = LinOp::BlockDiag {
+        dim: w.plate_dim,
+        block: Box::new(LinOp::Diag {
+            dim: w.plate_dim,
+            diag: w.reconstruct_precision,
+        }),
+    };
+    let recon_ok = matches!(
+        &elim.rewrite.reconstruct.kind,
+        KernelKind::GaussianConditional {
+            eliminated,
+            precision,
+            linear,
+        } if eliminated.as_slice() == [w.eliminated_var]
+            && *precision == expected_prec
+            && *linear == w.reconstruct_linear
+    );
+    if !recon_ok {
+        return Err(CertError::InvalidPostFactors(format!(
+            "BlockDiagElimination `{}` reconstruction kernel diverges from certified centered witness",
+            elim.eliminated_name
+        )));
+    }
     Ok(())
 }
 
@@ -855,6 +878,29 @@ fn verify_block_diag_mv_wrapper_matches_cert(
     {
         return Err(CertError::InvalidBlockDiagMv(format!(
             "BlockDiagMvElimination `{}` wrapper fields diverge from certified LogQuadBlockDiagMvWitness",
+            mv.eliminated_name
+        )));
+    }
+    let expected_prec = LinOp::BlockDiag {
+        dim: w.group_dim,
+        block: Box::new(LinOp::Dense {
+            dim: w.feature_dim,
+            matrix: w.reconstruct_precision,
+        }),
+    };
+    let recon_ok = matches!(
+        &mv.rewrite.reconstruct.kind,
+        KernelKind::GaussianConditional {
+            eliminated,
+            precision,
+            linear,
+        } if eliminated.as_slice() == [w.eliminated_var]
+            && *precision == expected_prec
+            && *linear == w.reconstruct_linear
+    );
+    if !recon_ok {
+        return Err(CertError::InvalidPostFactors(format!(
+            "BlockDiagMvElimination `{}` reconstruction kernel diverges from certified centered MV witness",
             mv.eliminated_name
         )));
     }

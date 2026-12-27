@@ -41,6 +41,22 @@ pub const RULE_LOGQUAD_NC_BLOCK_DIAG_MV: &str = "logquad.non_centered_block_diag
 pub const THEOREM_LOGQUAD_NC_BLOCK_DIAG_MV: &str =
     "NumenomicsPPL.logQuad_nonCentered_blockDiag_mv_sound";
 
+/// Canonical reconstruction kernel for 1D centered conditional precision
+/// `P_g = 1/tau^2 + sum_{i: idx[i]=g} obs_sd_i^{-2}` (strictly `> 0`).
+pub const KERNEL_LOGQUAD_COND_PREC: &str = "logquad.block_diag_cond_precision";
+
+/// Canonical reconstruction kernel for 1D centered conditional linear term
+/// `b_g = mu/tau^2 + sum_{i: idx[i]=g} y_i / obs_sd_i^2`.
+pub const KERNEL_LOGQUAD_COND_LINEAR: &str = "logquad.block_diag_cond_linear";
+
+/// Canonical reconstruction kernel for MV centered conditional precision
+/// `P_g = Sigma_0^{-1} + (X_g^T X_g) / sigma^2` (strictly SPD).
+pub const KERNEL_LOGQUAD_MV_COND_PREC: &str = "logquad.block_diag_mv_cond_precision";
+
+/// Canonical reconstruction kernel for MV centered conditional linear term
+/// `b_g = Sigma_0^{-1} mu + (X_g^T y_g) / sigma^2`.
+pub const KERNEL_LOGQUAD_MV_COND_LINEAR: &str = "logquad.block_diag_mv_cond_linear";
+
 /// Canonical reconstruction kernel for 1D non-centered conditional precision
 /// `P_g = 1 + tau^2 * sum_{i: idx[i]=g} obs_sd_i^{-2}` (strictly `>= 1` for all real `tau`).
 pub const KERNEL_LOGQUAD_NC_COND_PREC: &str = "logquad.non_centered_block_diag_cond_precision";
@@ -124,6 +140,10 @@ pub struct LogQuadBlockDiagWitness {
     /// Flat word-array Tono certificate proving strict posterior precision
     /// (`1/tau^2 + n_g/sigma^2 > 0`).
     pub precision_tono_cert: Vec<i64>,
+    /// Certified expression in `post.exprs` calling [`KERNEL_LOGQUAD_COND_PREC`].
+    pub reconstruct_precision: ExprId,
+    /// Certified expression in `post.exprs` calling [`KERNEL_LOGQUAD_COND_LINEAR`].
+    pub reconstruct_linear: ExprId,
 }
 
 impl LogQuadBlockDiagWitness {
@@ -139,6 +159,8 @@ impl LogQuadBlockDiagWitness {
         enc.write_u32(self.obs_sd.0);
         enc.write_u32(self.marginal_factor_id.0);
         enc.write_slice(&self.precision_tono_cert, |e, &word| e.write_i64(word));
+        enc.write_u32(self.reconstruct_precision.0);
+        enc.write_u32(self.reconstruct_linear.0);
     }
 }
 
@@ -262,6 +284,10 @@ pub struct LogQuadBlockDiagMvWitness {
     pub group_map_var: VarId,
     /// Observed response data variable `y: real[obs_dim]`.
     pub obs_y_var: VarId,
+    /// Certified expression in `post.exprs` calling [`KERNEL_LOGQUAD_MV_COND_PREC`].
+    pub reconstruct_precision: ExprId,
+    /// Certified expression in `post.exprs` calling [`KERNEL_LOGQUAD_MV_COND_LINEAR`].
+    pub reconstruct_linear: ExprId,
 }
 
 impl LogQuadBlockDiagMvWitness {
@@ -279,6 +305,8 @@ impl LogQuadBlockDiagMvWitness {
         enc.write_u32(self.design_var.0);
         enc.write_u32(self.group_map_var.0);
         enc.write_u32(self.obs_y_var.0);
+        enc.write_u32(self.reconstruct_precision.0);
+        enc.write_u32(self.reconstruct_linear.0);
     }
 }
 

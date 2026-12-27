@@ -851,8 +851,10 @@ model hybrid_nc_mv[N, J](g: index[J][N], x: real[N], y: real[N]) {
 #[test]
 fn replay_and_bind_reject_tampered_pass4_wrappers_scalar_and_mv() {
     use numenomics_cert::{
-        KERNEL_LOGQUAD_NC_COND_LINEAR, KERNEL_LOGQUAD_NC_COND_PREC,
-        KERNEL_LOGQUAD_NC_MV_COND_LINEAR, KERNEL_LOGQUAD_NC_MV_COND_PREC,
+        KERNEL_LOGQUAD_COND_LINEAR, KERNEL_LOGQUAD_COND_PREC, KERNEL_LOGQUAD_MV_COND_LINEAR,
+        KERNEL_LOGQUAD_MV_COND_PREC, KERNEL_LOGQUAD_NC_COND_LINEAR, KERNEL_LOGQUAD_NC_COND_PREC,
+        KERNEL_LOGQUAD_NC_MV_COND_LINEAR, KERNEL_LOGQUAD_NC_MV_COND_PREC, RULE_LOGQUAD_BLOCK_DIAG,
+        RULE_LOGQUAD_BLOCK_DIAG_MV, THEOREM_LOGQUAD_BLOCK_DIAG, THEOREM_LOGQUAD_BLOCK_DIAG_MV,
     };
     use numenomics_model::{ExprKind, KernelKind, LinOp};
 
@@ -893,6 +895,62 @@ model centered_1d[J](y: real[J], sigma: positive[J]) {
     bad_c1_flag.eliminations[0].is_non_centered = true;
     assert!(bad_c1_flag.replay_certificates().is_err());
     assert!(ReducedPosterior::bind(bad_c1_flag, &data_1d).is_err());
+
+    // Verify centered 1D reconstruction metadata uses certified precision/linear kernels.
+    let c1_elim = &p_c1.eliminations[0];
+    let CertWitness::LogQuadBlockDiag(w_c1) = &c1_elim.certificate.witness else {
+        panic!("expected centered 1D witness");
+    };
+    let KernelKind::GaussianConditional {
+        eliminated,
+        precision: LinOp::BlockDiag { dim, block },
+        linear,
+    } = &c1_elim.rewrite.reconstruct.kind
+    else {
+        panic!("expected GaussianConditional centered 1D reconstruction kernel");
+    };
+    assert_eq!(eliminated.as_slice(), &[w_c1.eliminated_var]);
+    assert_eq!(*dim, w_c1.plate_dim);
+    assert_eq!(*linear, w_c1.reconstruct_linear);
+    let LinOp::Diag { diag, .. } = block.as_ref() else {
+        panic!("expected Diag inner block");
+    };
+    assert_eq!(*diag, w_c1.reconstruct_precision);
+    assert!(matches!(
+        &c1_elim.rewrite.post.exprs.get(*diag).unwrap().kind,
+        ExprKind::Call { kernel, args } if kernel.0 == KERNEL_LOGQUAD_COND_PREC && args.len() == 2
+    ));
+    assert!(matches!(
+        &c1_elim.rewrite.post.exprs.get(*linear).unwrap().kind,
+        ExprKind::Call { kernel, args } if kernel.0 == KERNEL_LOGQUAD_COND_LINEAR && args.len() == 4
+    ));
+
+    // Tamper centered 1D reconstruction kernel (`linear` pointing at raw `prior_mean`): MUST reject!
+    let mut bad_c1_recon = p_c1.clone();
+    let bogus_c1_lin = bad_c1_recon.eliminations[0].prior_mean;
+    if let KernelKind::GaussianConditional { linear, .. } =
+        &mut bad_c1_recon.eliminations[0].rewrite.reconstruct.kind
+    {
+        *linear = bogus_c1_lin;
+    }
+    assert!(bad_c1_recon.replay_certificates().is_err());
+    assert!(ReducedPosterior::bind(bad_c1_recon, &data_1d).is_err());
+
+    // Forged centered 1D certificate whose witness points `reconstruct_linear` at raw `prior_mean`: MUST fail TCB!
+    let mut forged_c1_w = w_c1.clone();
+    forged_c1_w.reconstruct_linear = w_c1.prior_mean;
+    let forged_c1_cert = RewriteCertificate::seal(
+        RULE_LOGQUAD_BLOCK_DIAG,
+        THEOREM_LOGQUAD_BLOCK_DIAG,
+        p_c1.pre_density.model_hash,
+        p_c1.pre_density.content_hash(),
+        c1_elim.rewrite.post.content_hash(),
+        CertWitness::LogQuadBlockDiag(forged_c1_w),
+    );
+    assert!(
+        verify_certificate(&p_c1.pre_density, &c1_elim.rewrite.post, &forged_c1_cert).is_err(),
+        "TCB must reject centered 1D certificate with uncertified reconstruct_linear"
+    );
 
     // 2. Non-centered 1D wrapper tampering (`prior_sd` mutated, e.g. from `2` to `1`, or reconstruct kernel altered).
     let nc_1d = r"
@@ -1024,6 +1082,61 @@ model centered_mv[Group, K, Obs](
     bad_cmv_design.mv_eliminations[0].design_name = "y".to_owned();
     assert!(bad_cmv_design.replay_certificates().is_err());
     assert!(ReducedPosterior::bind(bad_cmv_design, &data_cmv).is_err());
+
+    // Verify centered MV reconstruction metadata uses certified precision/linear kernels.
+    let cmv_elim = &p_cmv.mv_eliminations[0];
+    let CertWitness::LogQuadBlockDiagMv(w_cmv) = &cmv_elim.certificate.witness else {
+        panic!("expected centered MV witness");
+    };
+    let KernelKind::GaussianConditional {
+        eliminated,
+        precision: LinOp::BlockDiag { dim, block },
+        linear,
+    } = &cmv_elim.rewrite.reconstruct.kind
+    else {
+        panic!("expected GaussianConditional centered MV reconstruction kernel");
+    };
+    assert_eq!(eliminated.as_slice(), &[w_cmv.eliminated_var]);
+    assert_eq!(*dim, w_cmv.group_dim);
+    assert_eq!(*linear, w_cmv.reconstruct_linear);
+    let LinOp::Dense { matrix, .. } = block.as_ref() else {
+        panic!("expected Dense inner block for centered MV reconstruction");
+    };
+    assert_eq!(*matrix, w_cmv.reconstruct_precision);
+    assert!(matches!(
+        &cmv_elim.rewrite.post.exprs.get(*matrix).unwrap().kind,
+        ExprKind::Call { kernel, args } if kernel.0 == KERNEL_LOGQUAD_MV_COND_PREC && args.len() == 5
+    ));
+    assert!(matches!(
+        &cmv_elim.rewrite.post.exprs.get(*linear).unwrap().kind,
+        ExprKind::Call { kernel, args } if kernel.0 == KERNEL_LOGQUAD_MV_COND_LINEAR && args.len() == 7
+    ));
+
+    // Tamper centered MV reconstruction kernel (`linear` swapped with `reconstruct_precision`): MUST reject!
+    let mut bad_cmv_recon = p_cmv.clone();
+    if let KernelKind::GaussianConditional { linear, .. } =
+        &mut bad_cmv_recon.mv_eliminations[0].rewrite.reconstruct.kind
+    {
+        *linear = w_cmv.reconstruct_precision;
+    }
+    assert!(bad_cmv_recon.replay_certificates().is_err());
+    assert!(ReducedPosterior::bind(bad_cmv_recon, &data_cmv).is_err());
+
+    // Forged centered MV certificate swapping reconstruct_precision/reconstruct_linear: MUST fail TCB!
+    let mut forged_cmv_w = w_cmv.clone();
+    forged_cmv_w.reconstruct_precision = w_cmv.reconstruct_linear;
+    let forged_cmv_cert = RewriteCertificate::seal(
+        RULE_LOGQUAD_BLOCK_DIAG_MV,
+        THEOREM_LOGQUAD_BLOCK_DIAG_MV,
+        p_cmv.pre_density.model_hash,
+        p_cmv.pre_density.content_hash(),
+        cmv_elim.rewrite.post.content_hash(),
+        CertWitness::LogQuadBlockDiagMv(forged_cmv_w),
+    );
+    assert!(
+        verify_certificate(&p_cmv.pre_density, &cmv_elim.rewrite.post, &forged_cmv_cert).is_err(),
+        "TCB must reject centered MV certificate with swapped reconstruct_precision"
+    );
 
     // 4. Non-centered MV wrapper tampering (`terms[0].prior_sd` mutated, or reconstruct metadata altered).
     let m_ncmv = compile_source(RADON_VIS_NC, &reg, None).expect("compile nc mv");

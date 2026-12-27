@@ -6,7 +6,9 @@ use numenomics_cert::{
     verify_certificate,
 };
 use numenomics_model::{FactorKind, Posterior};
-use numenomics_passes::{BoundData, CompileOptions, ReducedPosterior, compile_plan};
+use numenomics_passes::{
+    BoundData, CompileOptions, ReducedPosterior, compile_plan, hmm_pointwise_deletion_log_lik,
+};
 use numenomics_ref::{DataEnv, ParamEnv, RefInterpreter};
 use numenomics_syntax::{ModuleRegistry, compile_source};
 use std::collections::BTreeMap;
@@ -340,7 +342,89 @@ fn gate7_pass3_hmm_shared_sigma_select_gt_zero_and_ffbs_exact_recovery() {
     let draw = post2.reconstruct(&q2, 12345).expect("full reconstruct");
     #[allow(clippy::cast_precision_loss)]
     let expected_f64: Vec<f64> = true_z.iter().map(|&s| s as f64).collect();
+    assert_eq!(draw.discrete["z"], true_z);
     assert_eq!(draw.values["z"], expected_f64);
+}
+
+#[test]
+fn hmm_pointwise_deletion_log_lik_matches_exact_bruteforce_enumeration() {
+    use numenomics_core::special::{HALF_LN_2PI, log_sum_exp};
+
+    let brute_force_deletion =
+        |pi: &[f64], trans: &[f64], mu: &[f64], sigma: &[f64], per_state: bool, y: &[f64]| {
+            let s = pi.len();
+            let t_len = y.len();
+            let n_paths = s.pow(u32::try_from(t_len).expect("small T"));
+            let mut full_lps = Vec::with_capacity(n_paths);
+            let mut del_lps = vec![Vec::with_capacity(n_paths); t_len];
+
+            for mut code in 0..n_paths {
+                let mut z = vec![0usize; t_len];
+                for zt in &mut z {
+                    *zt = code % s;
+                    code /= s;
+                }
+                let mut lp_prior = pi[z[0]].ln();
+                for t in 1..t_len {
+                    lp_prior += trans[z[t - 1] * s + z[t]].ln();
+                }
+                let emit: Vec<f64> = (0..t_len)
+                    .map(|t| {
+                        let st = z[t];
+                        let sd = if per_state { sigma[st] } else { sigma[0] };
+                        let r = (y[t] - mu[st]) / sd;
+                        -HALF_LN_2PI - sd.ln() - 0.5 * r * r
+                    })
+                    .collect();
+                let sum_emit: f64 = emit.iter().sum();
+                full_lps.push(lp_prior + sum_emit);
+                for t in 0..t_len {
+                    del_lps[t].push(lp_prior + sum_emit - emit[t]);
+                }
+            }
+
+            let log_z = log_sum_exp(&full_lps);
+            (0..t_len)
+                .map(|t| log_z - log_sum_exp(&del_lps[t]))
+                .collect::<Vec<f64>>()
+        };
+
+    // Case 1: 3-state shared-sigma HMM (3^5 = 243 paths)
+    let pi3 = [0.25, 0.55, 0.20];
+    let trans3 = [
+        0.60, 0.25, 0.15, //
+        0.10, 0.70, 0.20, //
+        0.30, 0.20, 0.50,
+    ];
+    let mu3 = [-2.5, 0.4, 3.1];
+    let sigma3 = [0.85];
+    let y3 = [-1.9, 0.2, 2.8, 1.1, -2.2];
+    let got3 = hmm_pointwise_deletion_log_lik(&pi3, &trans3, &mu3, &sigma3, false, &y3)
+        .expect("3-state deletion LOO");
+    let exp3 = brute_force_deletion(&pi3, &trans3, &mu3, &sigma3, false, &y3);
+    for (t, (&g, &e)) in got3.iter().zip(&exp3).enumerate() {
+        assert_close(g, e, 1e-12, &format!("3-state shared-sigma deletion t={t}"));
+    }
+
+    // Case 2: 2-state per-state-sigma HMM (2^6 = 64 paths)
+    let pi2 = [0.35, 0.65];
+    let trans2 = [0.82, 0.18, 0.27, 0.73];
+    let mu2 = [-1.2, 1.8];
+    let sigma2 = [0.6, 1.4];
+    let y2 = [-0.9, -1.4, 1.5, 2.3, 0.2, -1.1];
+    let got2 = hmm_pointwise_deletion_log_lik(&pi2, &trans2, &mu2, &sigma2, true, &y2)
+        .expect("2-state deletion LOO");
+    let exp2 = brute_force_deletion(&pi2, &trans2, &mu2, &sigma2, true, &y2);
+    for (t, (&g, &e)) in got2.iter().zip(&exp2).enumerate() {
+        assert_close(g, e, 1e-12, &format!("2-state per-state deletion t={t}"));
+    }
+
+    // Case 3: Single time step T = 1 (reduces to mixture log p(y_0 | theta))
+    let y1 = [0.4];
+    let got1 = hmm_pointwise_deletion_log_lik(&pi2, &trans2, &mu2, &sigma2, true, &y1)
+        .expect("T=1 deletion LOO");
+    let exp1 = brute_force_deletion(&pi2, &trans2, &mu2, &sigma2, true, &y1);
+    assert_close(got1[0], exp1[0], 1e-12, "T=1 deletion LOO");
 }
 
 #[test]

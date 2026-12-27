@@ -35,13 +35,18 @@ use crate::fit::{DrawColumns, NumFit, mean_and_sd};
 use numenomics_core::result::TailIndexOutcome;
 use numenomics_diag::psis::{TiedWeightsPolicy, compute_hz_psis};
 use numenomics_model::{
-    DistModifier, Factor, FactorKind, FactorRole, Model, Outcome, PotentialRole, VarKind,
+    DistModifier, Factor, FactorId, FactorKind, FactorRole, Model, Outcome, PotentialRole, Support,
+    VarKind,
 };
-use numenomics_passes::BoundData;
+use numenomics_passes::{
+    BoundData, CertWitness, CompileOptions, HmmMarginalElimination, compile_plan,
+    hmm_pointwise_deletion_log_lik,
+};
 use numenomics_ref::math::log_sum_exp;
-use numenomics_ref::{DataEnv, RefInterpreter};
+use numenomics_ref::{DataEnv, ParamEnv, RefInterpreter};
 use numenomics_syntax::{ModuleRegistry, compile_source};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::f64::consts::LN_2;
 use std::fmt::Write as _;
 
@@ -231,14 +236,16 @@ impl PowerScaleResult {
 /// Computes PSIS-LOO (via `compute_hz_psis`) and WAIC from a persisted [`NumFit`] and data.
 ///
 /// Recompiles `fit.num_source`, evaluates pointwise observed log-likelihoods across every
-/// draw using [`PointwiseLogLik`], and runs Hurwitz-Zeta debiased PSIS on `-log_lik[..][i]`
+/// draw (using exact marginalized forward-backward deletion log-likelihoods
+/// `log p(y_t | y_{-t}, theta)` for Pass 3 HMM blocks and [`PointwiseLogLik`] for all
+/// other observed factors), and runs Hurwitz-Zeta debiased PSIS on `-log_lik[..][i]`
 /// for each observation `i`.
 ///
 /// # Errors
 /// Returns an error string if the fit is invalid/empty, `num_source` fails to compile,
 /// no observed likelihood terms exist, or pointwise log-likelihood evaluation fails.
 pub fn compute_loo(fit: &NumFit, data: &BoundData) -> Result<LooResult, String> {
-    let (model, ref_data, ll_matrix) = evaluate_log_lik_matrix(fit, data)?;
+    let (model, ref_data, ll_matrix) = evaluate_loo_log_lik_matrix(fit, data)?;
     let n_draws = ll_matrix.len();
     let n_obs = ll_matrix.first().map_or(0, Vec::len);
     if n_obs == 0 {
@@ -661,10 +668,150 @@ pub fn power_scale_sensitivity(
 // Internal helpers
 // ---------------------------------------------------------------------------
 
-fn evaluate_log_lik_matrix(
+fn evaluate_hmm_deletion_for_draw(
+    hmm: &HmmMarginalElimination,
+    ref_data: &DataEnv,
+    params: &ParamEnv,
+) -> Result<Vec<f64>, String> {
+    let lookup_real = |name: &str| -> Result<&[f64], String> {
+        params
+            .reals
+            .get(name)
+            .or_else(|| ref_data.reals.get(name))
+            .map(Vec::as_slice)
+            .ok_or_else(|| format!("missing HMM parameter or data `{name}` for deletion LOO"))
+    };
+    let pi = lookup_real(&hmm.init_probs_name)?;
+    let trans = lookup_real(&hmm.trans_name)?;
+    let mu = lookup_real(&hmm.emission_mu_name)?;
+    let sigma = lookup_real(&hmm.emission_sigma_name)?;
+    let y = ref_data
+        .reals
+        .get(&hmm.obs_var_name)
+        .map(Vec::as_slice)
+        .ok_or_else(|| {
+            format!(
+                "missing HMM observed data `{}` for deletion LOO",
+                hmm.obs_var_name
+            )
+        })?;
+    hmm_pointwise_deletion_log_lik(pi, trans, mu, sigma, hmm.emission_sigma_per_state, y)
+}
+
+fn evaluate_loo_log_lik_matrix(
     fit: &NumFit,
     data: &BoundData,
 ) -> Result<(Model, DataEnv, Vec<Vec<f64>>), String> {
+    validate_fit_for_eval(fit)?;
+    let model = compile_source(
+        &fit.num_source,
+        &ModuleRegistry::new(),
+        Some(&fit.model_name),
+    )
+    .map_err(|err| format!("failed to compile embedded `.num` source: {err}"))?;
+
+    let ref_data = build_ref_data(fit, data);
+    let has_finite_latent = model
+        .vars
+        .iter()
+        .any(|v| v.kind == VarKind::Param && matches!(v.ty.support, Support::Finite(_)));
+
+    let hmm_by_factor: BTreeMap<FactorId, HmmMarginalElimination> = if has_finite_latent {
+        match compile_plan(
+            &model,
+            CompileOptions {
+                optimize: 6,
+                certified: true,
+            },
+        ) {
+            Ok(plan) => plan
+                .hmm_marginals
+                .into_iter()
+                .filter_map(|hmm| {
+                    let CertWitness::HmmMarginal(w) = &hmm.certificate.witness else {
+                        return None;
+                    };
+                    Some((w.emission_factor, hmm))
+                })
+                .collect(),
+            Err(_) => BTreeMap::new(),
+        }
+    } else {
+        BTreeMap::new()
+    };
+
+    if hmm_by_factor.is_empty() {
+        return evaluate_pointwise_matrix(fit, model, ref_data);
+    }
+
+    let has_non_hmm_obs = model.factors.iter().any(|factor| {
+        !hmm_by_factor.contains_key(&factor.id)
+            && matches!(
+                factor.kind,
+                FactorKind::Dist {
+                    role: FactorRole::Observed,
+                    ..
+                } | FactorKind::Potential {
+                    role: PotentialRole::Observed { .. } | PotentialRole::Raw,
+                    ..
+                }
+            )
+    });
+
+    let columns = DrawColumns::new(&model, &fit.param_names);
+    let mut ll_matrix = Vec::with_capacity(fit.draws.len());
+    let mut expected_obs: Option<usize> = None;
+
+    for (draw_idx, row) in fit.draws.iter().enumerate() {
+        let params = columns.unpack(row);
+        let draw_ll = if has_non_hmm_obs {
+            let res = PointwiseLogLik
+                .eval(&model, &ref_data, &params)
+                .map_err(|err| format!("PointwiseLogLik failed on draw {draw_idx}: {err}"))?;
+            let mut combined = Vec::with_capacity(res.log_lik.len());
+            for (fid, factor_ll) in res.by_factor {
+                if let Some(hmm) = hmm_by_factor.get(&fid) {
+                    let del_ll =
+                        evaluate_hmm_deletion_for_draw(hmm, &ref_data, &params).map_err(|err| {
+                            format!("HMM deletion LOO failed on draw {draw_idx}: {err}")
+                        })?;
+                    combined.extend_from_slice(&del_ll);
+                } else {
+                    combined.extend_from_slice(&factor_ll);
+                }
+            }
+            combined
+        } else {
+            let mut combined = Vec::new();
+            for factor in &model.factors {
+                if let Some(hmm) = hmm_by_factor.get(&factor.id) {
+                    let del_ll =
+                        evaluate_hmm_deletion_for_draw(hmm, &ref_data, &params).map_err(|err| {
+                            format!("HMM deletion LOO failed on draw {draw_idx}: {err}")
+                        })?;
+                    combined.extend_from_slice(&del_ll);
+                }
+            }
+            combined
+        };
+        match expected_obs {
+            Some(n) if draw_ll.len() != n => {
+                return Err(format!(
+                    "LOO log-likelihood returned {} observations on draw {draw_idx}, expected {n} \
+                     (draw-dependent missingness is unsupported)",
+                    draw_ll.len()
+                ));
+            }
+            None => expected_obs = Some(draw_ll.len()),
+            _ => {}
+        }
+        ll_matrix.push(draw_ll);
+    }
+
+    Ok((model, ref_data, ll_matrix))
+}
+
+fn validate_fit_for_eval(fit: &NumFit) -> Result<(), String> {
     if fit.num_source.trim().is_empty() {
         return Err("NumFit is missing embedded `num_source`".to_owned());
     }
@@ -680,23 +827,26 @@ fn evaluate_log_lik_matrix(
             ));
         }
     }
+    Ok(())
+}
 
-    let model = compile_source(
-        &fit.num_source,
-        &ModuleRegistry::new(),
-        Some(&fit.model_name),
-    )
-    .map_err(|err| format!("failed to compile embedded `.num` source: {err}"))?;
-
+fn build_ref_data(fit: &NumFit, data: &BoundData) -> DataEnv {
     let mut dim_sizes = fit.dim_sizes.clone();
     for (dim_name, &size) in &data.dim_sizes {
         dim_sizes.insert(dim_name.clone(), size);
     }
-    let ref_data = DataEnv {
+    DataEnv {
         dim_sizes,
         reals: data.reals.clone(),
         ints: data.ints.clone(),
-    };
+    }
+}
+
+fn evaluate_pointwise_matrix(
+    fit: &NumFit,
+    model: Model,
+    ref_data: DataEnv,
+) -> Result<(Model, DataEnv, Vec<Vec<f64>>), String> {
     let columns = DrawColumns::new(&model, &fit.param_names);
     let mut ll_matrix = Vec::with_capacity(fit.draws.len());
 
@@ -721,6 +871,21 @@ fn evaluate_log_lik_matrix(
     }
 
     Ok((model, ref_data, ll_matrix))
+}
+
+fn evaluate_log_lik_matrix(
+    fit: &NumFit,
+    data: &BoundData,
+) -> Result<(Model, DataEnv, Vec<Vec<f64>>), String> {
+    validate_fit_for_eval(fit)?;
+    let model = compile_source(
+        &fit.num_source,
+        &ModuleRegistry::new(),
+        Some(&fit.model_name),
+    )
+    .map_err(|err| format!("failed to compile embedded `.num` source: {err}"))?;
+    let ref_data = build_ref_data(fit, data);
+    evaluate_pointwise_matrix(fit, model, ref_data)
 }
 
 /// Wire deserialization helper for [`LooResult`] so JSON `null` Pareto-k values decode to
