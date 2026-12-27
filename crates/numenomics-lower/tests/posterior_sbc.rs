@@ -106,7 +106,7 @@ fn posterior_sbc_cfg(base_seed: u64, refit_seed: u64) -> PosteriorSbcConfig {
         optimize_level: 6,
         include_joint_log_lik: true,
         max_tracked_params: 12,
-        // Bonferroni-adjusted threshold across 8-12 tracked quantities (~1% family-wise FPR).
+        // About 1.5% of calibrated quantities score below this (simulated null, 200 ranks).
         log_gamma_threshold: -7.5,
     }
 }
