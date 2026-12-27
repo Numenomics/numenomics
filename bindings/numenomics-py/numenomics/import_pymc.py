@@ -379,7 +379,7 @@ _UNARY_FNS: dict[str, str] = {
     "softmax": "softmax",
 }
 
-# The functions that a constant parameter may use
+# Every function of `_UNARY_FNS` on a constant. `softmax` never has a constant argument.
 _CONSTANT_FNS: dict[str, Any] = {
     "exp": math.exp,
     "log": math.log,
@@ -389,7 +389,11 @@ _CONSTANT_FNS: dict[str, Any] = {
     "abs": abs,
     "square": lambda a: a * a,
     "tanh": math.tanh,
+    "sin": math.sin,
+    "cos": math.cos,
     "sigmoid": lambda a: 1 / (1 + math.exp(-a)),
+    "logit": lambda a: math.log(a / (1 - a)),
+    "softplus": lambda a: math.log1p(math.exp(a)),
 }
 
 _FULL_SLICE = slice(None)
@@ -510,8 +514,8 @@ def _is_zero_matrix(var: Any, n: int) -> bool:
 def _packed_lower_triangle(var: Any) -> Any | None:
     """`packed` when `var` is the graph of `pm.expand_packed_triangular(n, packed)`.
 
-    That graph fills the lower triangle of a zero matrix row by row. Any other fill, such as
-    the upper triangle, is not a match.
+    That graph fills the lower triangle of a floating-point zero matrix row by row. Any other
+    fill, such as the upper triangle, is not a match.
     """
     inputs = _apply_of(var, "AdvancedIncSubtensor")
     if inputs is None or len(inputs) != 4 or not var.owner.op.set_instead_of_inc:
@@ -519,6 +523,8 @@ def _packed_lower_triangle(var: Any) -> Any | None:
     base, packed, rows, cols = inputs
     n = var.type.shape[0]
     if tuple(var.owner.op.idx_list) != (0, 1) or n is None or not _is_zero_matrix(base, n):
+        return None
+    if str(base.dtype) not in ("float32", "float64"):  # an integer base truncates `packed`
         return None
     fill = [(i, j) for i in range(n) for j in range(i + 1)]
     for index, want in ((rows, [i for i, _ in fill]), (cols, [j for _, j in fill])):
@@ -790,14 +796,23 @@ class _PyMcTranslator:
         return name if name in self.packed_chol and self.registry[name] is packed else None
 
     def _check_transform(self, rv: Any) -> None:
-        """Raise on a user-given transform, which can restrict the support (`ordered`)."""
+        """Raise on a user-given transform, which can restrict the support.
+
+        `ordered` does, and so does an `Interval` with other bounds. A transform counts as
+        PyMC's default only if both compute the same graph.
+        """
         transforms = dict(getattr(self.model, "rvs_to_transforms", None) or {})
         transform = None if isinstance(rv, PyMcExpr) else transforms.get(rv)
         if transform is None:
             return
         from pymc.distributions.transforms import _default_transform
+        from pytensor.graph.basic import equal_computations
 
-        if type(transform) is not type(_default_transform(rv.owner.op, rv)):
+        inputs = rv.owner.inputs
+        default = _default_transform(rv.owner.op, rv)
+        if type(transform) is not type(default) or not equal_computations(
+            [transform.forward(rv, *inputs)], [default.forward(rv, *inputs)]
+        ):
             raise NotImplementedError(
                 f"the transform {type(transform).__name__} of {rv.name!r} is not supported"
             )
@@ -1036,13 +1051,19 @@ class _PyMcTranslator:
             kept = [axis for axis in op.new_order if axis != "x"]
             if kept != sorted(kept):
                 raise NotImplementedError("cannot translate a transposed array")
-            return self._normalize(inputs[0])
+            node = self._normalize(inputs[0])
+            if len(kept) < inputs[0].ndim:
+                ndim = inputs[0].ndim
+                removed = {axis - ndim for axis in range(ndim) if axis not in kept}
+                if removed & _axis_names(inputs[0], self._dims_of(node)).keys():
+                    raise NotImplementedError("cannot translate the removal of a named axis")
+            return node
         if cls == "elemwise":
             scalar = type(op.scalar_op).__name__.lower()
             if scalar == "cast":
                 _check_cast(inputs[0], var)
             if scalar in ("cast", "identity"):
-                return self._normalize(inputs[0])
+                return self._round_constant(var, self._normalize(inputs[0]))
             if scalar == "second":  # broadcasts input 1 to the shape of input 0
                 return self._normalize(inputs[1])
             args = [self._normalize(i) for i in inputs]
@@ -1051,7 +1072,7 @@ class _PyMcTranslator:
             if aligned != self._dims_of(node):
                 raise NotImplementedError(f"cannot translate the broadcast to dims {aligned}")
             _axis_names(var, aligned)  # a constant array can add an unnamed axis
-            return node
+            return self._round_constant(var, node)
         if cls == "softmax":
             axis = op.axis
             axes = tuple(range(var.ndim)) if axis is None else axis
@@ -1070,7 +1091,12 @@ class _PyMcTranslator:
             self._vector_dim(arg, "the argument of `diag`")
             return _call("diag", arg)
         if cls == "dot":
-            node = self._apply("matmul", [self._normalize(i) for i in inputs], var)
+            args = [self._normalize(i) for i in inputs]
+            for arg, i, axis in zip(args, inputs, (-1, -min(inputs[1].ndim, 2))):
+                dims = self._dims_of(arg)
+                if dims and _axis_names(i, dims).get(axis) != dims[-1 if len(dims) < 2 else axis]:
+                    raise NotImplementedError("cannot translate a product over an unnamed axis")
+            node = self._apply("matmul", args, var)
             if len(self._dims_of(node)) != sum(size != 1 for size in var.type.shape):
                 raise NotImplementedError("cannot translate an outer product")
             return node
@@ -1085,16 +1111,36 @@ class _PyMcTranslator:
             for pos, entry in enumerate(idx_list):
                 is_position = isinstance(entry, int)
                 elem = self._index_elem(inputs[1 + entry] if is_position else entry)
-                if is_position and cls == "advancedsubtensor":
-                    arrays.append(pos)
-                    if inputs[1 + entry].ndim != len(self._dims_of(elem)):
-                        raise NotImplementedError("cannot index with an array with an unnamed axis")
+                if is_position:
+                    self._require_named_axes(inputs[1 + entry], elem)
+                    if cls == "advancedsubtensor":
+                        arrays.append(pos)
                 elems.append(elem)
             # NumPy moves the axis of array indices that a slice separates to the front.
             if arrays and arrays != list(range(arrays[0], arrays[-1] + 1)):
                 raise NotImplementedError("cannot translate array indices separated by a slice")
-            return self._index(self._normalize(inputs[0]), elems)
+            base = self._normalize(inputs[0])
+            self._require_named_axes(inputs[0], base)
+            return self._index(base, elems)
         raise NotImplementedError(f"unsupported PyMC expression node: {op} in {var!r}")
+
+    def _round_constant(self, var: Any, node: Any) -> Any:
+        """`node`, or its value where the narrow type of `var` turns a constant into another one.
+
+        `cast(1 - 1e-12, "float32")` is 1, which is on the boundary of a probability, and
+        integers wrap around. Other rounding to single precision is ignored.
+        """
+        if str(var.dtype) in ("float64", "int64"):
+            return node
+        value = self._constant(node)
+        if value is None or not math.isfinite(value):
+            return node
+        import numpy as np
+
+        with np.errstate(all="ignore"):
+            rounded = np.asarray(value).astype(var.dtype).item()
+        is_changed = rounded != value and (rounded in (0, 1) or not isinstance(rounded, float))
+        return rounded if is_changed or not math.isfinite(rounded) else node
 
     @staticmethod
     def _align(operands: list[tuple[Any, tuple[str, ...]]]) -> tuple[str, ...]:
@@ -1173,6 +1219,14 @@ class _PyMcTranslator:
                 f"{what} is a constant or a value without a named dim; "
                 "register the array with `pm.Data(..., dims=...)`"
             )
+
+    def _require_named_axes(self, var: Any, node: Any) -> None:
+        """Require that the axes of PyTensor `var` are exactly the named dims of its `node`.
+
+        An index selects by position, so an axis that `x[None, :]` adds would shift it.
+        """
+        if var.ndim != len(self._dims_of(node)):
+            raise NotImplementedError("cannot translate an index that involves an unnamed axis")
 
     def _require_last_axis(self, var: Any, node: Any) -> None:
         """Require that the last axis of PyTensor `var` is the last named dim of its `node`."""
@@ -1464,7 +1518,7 @@ class _PyMcTranslator:
         return _Site(name, key, family, params, self.dims.get(name, ()), support, trunc, weight)
 
     def _constant(self, node: Any) -> float | None:
-        """Value of an expression that reads no variables, or NaN if it has none."""
+        """Value of an expression that reads no variables, or NaN if it cannot be computed."""
         if _is_scalar(node):
             return node
         if not isinstance(node, PyMcExpr):
@@ -1473,10 +1527,14 @@ class _PyMcTranslator:
             return self._constant(self.det_exprs.get(str(node.name)))
         if node.op in ("zeros", "ones"):
             return int(node.op == "ones")
+        if node.op == "index":
+            return self._constant(node.args[0])
         fn = {"neg": lambda a: -a, **_BINARY_OPS, **_CONSTANT_FNS}.get(node.op)
         args = [self._constant(a) for a in node.args]
-        if fn is None or any(a is None for a in args):
+        if any(a is None for a in args):
             return None
+        if fn is None:
+            return math.nan
         try:
             value = fn(*args)
         except (ArithmeticError, ValueError):

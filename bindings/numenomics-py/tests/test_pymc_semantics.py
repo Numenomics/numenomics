@@ -8,6 +8,8 @@ import warnings
 from typing import Any
 
 from numenomics.import_pymc import (
+    _CONSTANT_FNS,
+    _UNARY_FNS,
     PyMcData,
     PyMcDeterministic,
     PyMcExpr,
@@ -21,7 +23,7 @@ try:
     import numpy as np
     import pymc as pm
     import pytensor.tensor as pt
-    from pymc.distributions.transforms import ordered
+    from pymc.distributions.transforms import Interval, ordered
 except ImportError:
     pm = None
 
@@ -282,6 +284,9 @@ model slopes[Group, seq Coef, Obs](
 
 
 class TestNothingIsDropped(ModelTestCase):
+    def test_every_function_of_a_constant_can_be_evaluated(self) -> None:
+        self.assertEqual({*_CONSTANT_FNS}, {*_UNARY_FNS.values()} - {"softmax"})
+
     def test_only_models_are_accepted(self) -> None:
         for value in ("model m() {}", b"", None, {}, 3):
             with self.subTest(value=value), self.assertRaisesRegex(TypeError, "from_pymc"):
@@ -507,8 +512,12 @@ class TestLivePyMc(ModelTestCase):
         def nonzero_base() -> None:
             use(pt.set_subtensor(pt.ones((2, 2))[np.tril_indices(2)], packed()))
 
+        def integer_base() -> None:  # truncates the factor
+            base = pt.zeros((2, 2), dtype="int32")
+            use(pt.set_subtensor(base[np.tril_indices(2)], packed()))
+
         self.assert_not_translated(unrelated_stds, ValueError, "'L_stds'.*rename")
-        for build in (upper, swapped, nonzero_base):
+        for build in (upper, swapped, nonzero_base, integer_base):
             with self.subTest(build=build.__name__):
                 self.assert_not_translated(build, NotImplementedError, "Subtensor")
 
@@ -527,6 +536,30 @@ class TestLivePyMc(ModelTestCase):
         source = self.num(model)
         self.assertLess(source.index("L_stds[i]: positive"), source.index("v = 2 * L_stds"))
 
+    def test_index_of_an_added_axis(self) -> None:
+        def build(index: Any) -> None:
+            x = pm.Normal("x", 0, 1, dims="K")
+            pm.Normal("y", index(x), 1, dims="K")
+
+        # The mean of `y` is `x`, not `x[0]`.
+        logp = 4 * -0.9189385 - 0.5 * (1.0 + 4.0)
+        cases = [
+            lambda x: x[None, :][0],
+            lambda x: x[:, None][:, 0],
+            lambda x: pm.Deterministic("d", x[None, :])[0],
+            lambda x: x[None, :][np.zeros(2, int), pm.Data("k", np.arange(2), dims="K")],
+        ]
+        for case, index in enumerate(cases):
+            with self.subTest(case=case):
+                self.assert_not_translated(
+                    lambda: build(index),
+                    NotImplementedError,
+                    "unnamed axis|constant index array",
+                    logp,
+                    x=[1.0, 2.0],
+                    y=[1.0, 2.0],
+                )
+
     def test_boundary_constants(self) -> None:
         zeros, ones, message = np.zeros(3, int), np.ones(3, int), "strict interior"
         cases = [
@@ -536,6 +569,12 @@ class TestLivePyMc(ModelTestCase):
             lambda: pm.Bernoulli("y", p=0.0, observed=zeros, dims="Obs"),
             lambda: pm.Bernoulli("y", p=pt.as_tensor(1.0) - 0.0, observed=ones, dims="Obs"),
             lambda: pm.Binomial("y", n=1, p=1.0, observed=ones, dims="Obs"),
+            lambda: pm.Bernoulli("y", p=pt.sin(0.0), observed=zeros, dims="Obs"),
+            lambda: pm.Bernoulli("y", p=pt.cos(0.0), observed=ones, dims="Obs"),
+            lambda: pm.Bernoulli("y", p=pm.math.logit(0.5), observed=zeros, dims="Obs"),
+            lambda: pm.Bernoulli(
+                "y", p=pt.cast(pt.as_tensor(1.0) - 1e-12, "float32"), observed=ones, dims="Obs"
+            ),
         ]
         for case, build in enumerate(cases):
             with self.subTest(case=case):
@@ -557,6 +596,34 @@ class TestLivePyMc(ModelTestCase):
             NotImplementedError,
             "transform Ordered",
         )
+
+        def upper_from_model() -> None:
+            upper = pm.Exponential("upper", 1.0)
+            half = Interval(bounds_fn=lambda *args: (args[-2], args[-1] * 0.5))
+            pm.Uniform("x", 0, upper, default_transform=half)
+
+        middle = Interval(lower=0.25, upper=0.75)
+        # The log Jacobian of (0.25, 0.75) at its midpoint, not the one of (0, 1).
+        self.assert_not_translated(
+            lambda: pm.Uniform("x", 0, 1, default_transform=middle),
+            NotImplementedError,
+            "transform Interval",
+            float(np.log(0.125)),
+            x_interval__=0.0,
+        )
+        self.assert_not_translated(upper_from_model, NotImplementedError, "transform Interval")
+
+    def test_default_transforms_are_accepted(self) -> None:
+        with pm.Model(coords={"K": range(2)}) as model:
+            upper = pm.Exponential("upper", 1.0)
+            pm.Uniform("a", 0, upper)
+            pm.Uniform("b", 0, 1, default_transform=Interval(lower=0, upper=1))
+            pm.Truncated("c", pm.Normal.dist(0, 1), lower=-1.0, upper=upper)
+            pm.Dirichlet("d", np.ones(2), dims="K")
+            pm.Beta("e", 2, 2)
+        source = self.num(model)
+        self.assertIn("a ~ uniform(0, upper)", source)
+        self.assertIn("b ~ uniform(0, 1)", source)
 
 
 if __name__ == "__main__":
