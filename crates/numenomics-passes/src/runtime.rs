@@ -673,11 +673,19 @@ impl ReducedPosterior {
         // Pass 5 non-centering bindings; fall back seamlessly to `CompiledDensity` lowering
         // for arbitrary surviving factors, vector/matrix latents, dependent bounds, GPs,
         // scans, ODEs, and `compile_black_box` (Regime 3).
+        // Never swallow hard data-validation errors (e.g. non-positive observed scales or
+        // invalid count data) into the general fallback.
         let can_try_specialized =
             plan.post_constrained.deterministic_vars.len() == plan.non_centerings.len();
-        if can_try_specialized && let Ok(mut spec) = Self::bind_specialized(plan.clone(), data) {
-            spec.emits_eval = compile_emits_evaluator(&spec.plan.model, data)?;
-            return Ok(spec);
+        if can_try_specialized {
+            match Self::bind_specialized(plan.clone(), data) {
+                Ok(mut spec) => {
+                    spec.emits_eval = compile_emits_evaluator(&spec.plan.model, data)?;
+                    return Ok(spec);
+                }
+                Err(err) if is_fatal_data_bind_error(&err) => return Err(err),
+                Err(_) => {}
+            }
         }
 
         Self::bind_general(plan, data, &certified_pass34_factors)
@@ -1978,7 +1986,9 @@ impl Posterior for ReducedPosterior {
         if let Some(emits_eval) = &self.emits_eval {
             let emitted = emits_eval.eval(&draw.values)?;
             for (name, vals) in emitted {
-                draw.values.insert(name, vals);
+                if vals.iter().all(|v| v.is_finite()) {
+                    draw.values.insert(name, vals);
+                }
             }
         } else {
             for emit in &self.plan.model.emits {
@@ -2320,6 +2330,16 @@ fn bind_obs_scale(
             "unsupported indexing in observation scale expression {obs_sd:?}"
         )),
     }
+}
+
+fn is_fatal_data_bind_error(err: &str) -> bool {
+    err.contains("must be strictly positive and finite")
+        || err.contains("must be a non-negative integer")
+        || err.contains("must be 0 or 1")
+        || err.contains("must be positive with a finite, nonzero precision")
+        || err.contains("missing dynamic dim")
+        || err.contains("missing data `")
+        || err.contains("out of range")
 }
 
 fn resolve_var_bijector(

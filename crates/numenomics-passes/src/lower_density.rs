@@ -326,6 +326,12 @@ pub(crate) fn compile_emits_evaluator(
     let mut out_exprs = Vec::new();
     let mut emitted_names: BTreeSet<String> = BTreeSet::new();
     for emit in &model.emits {
+        // Stochastic `*_rng` generated quantities (`Stage::Draw`) are evaluated per draw by
+        // `numenomics_lower::emit::attach_emits` using Philox substreams, not in the
+        // deterministic `CompiledVectorMap`.
+        if expr_uses_rng(model, emit.expr) {
+            continue;
+        }
         let t = ctx.lower_expr(emit.expr)?;
         let off = out_exprs.len();
         let len = t.data.len();
@@ -351,6 +357,55 @@ pub(crate) fn compile_emits_evaluator(
         emit_slices,
         map,
     }))
+}
+
+fn expr_uses_rng(model: &Model, root: ExprId) -> bool {
+    let mut stack = vec![root];
+    let mut seen_exprs = BTreeSet::new();
+    let mut seen_vars = BTreeSet::new();
+    while let Some(eid) = stack.pop() {
+        if !seen_exprs.insert(eid) {
+            continue;
+        }
+        let Some(node) = model.exprs.get(eid) else {
+            continue;
+        };
+        match &node.kind {
+            ExprKind::Call { kernel, args } => {
+                if kernel.0.ends_with("_rng") {
+                    return true;
+                }
+                stack.extend(args.iter().copied());
+            }
+            ExprKind::Atom {
+                atom: Atom::Ref(vid),
+                ..
+            } => {
+                if seen_vars.insert(*vid)
+                    && let Some(v) = model.var(*vid)
+                    && let Some(init) = v.init
+                {
+                    stack.push(init);
+                }
+            }
+            ExprKind::Atom { .. } => {}
+            ExprKind::Map { args, .. } => stack.extend(args.iter().copied()),
+            ExprKind::Reduce { arg, .. } => stack.push(*arg),
+            ExprKind::Gather { source, index, .. } => {
+                stack.push(*source);
+                stack.push(*index);
+            }
+            ExprKind::Contract { inputs, .. } => {
+                stack.extend(inputs.iter().map(|(e, _)| *e));
+            }
+            ExprKind::Scan { init, body, .. } => {
+                stack.push(*init);
+                stack.push(*body);
+            }
+            ExprKind::LinOp(linop) => linop.collect_exprs(&mut stack),
+        }
+    }
+    false
 }
 
 fn resolve_all_dims(model: &Model, data: &BoundData) -> Result<BTreeMap<DimId, usize>, String> {

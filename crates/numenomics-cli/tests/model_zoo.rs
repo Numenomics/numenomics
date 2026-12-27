@@ -205,16 +205,20 @@ fn bench_reports_a_ratio_for_hierarchical_models() {
         (&json!(10), &json!(2))
     );
     assert!(card["speedup"].as_f64().is_some_and(|x| x > 0.0), "{card}");
-    assert_eq!(card["baseline"], "optimize=0 + non-centered charts");
+    // General CompiledDensity lowering lets `optimize=0` bind centered hierarchical models directly.
+    assert_eq!(card["baseline"], "optimize=0");
     assert_eq!(card["same_density"], false);
 
-    let same = Case::new("bench_same", SCHOOLS, &schools_data());
-    let text = same
-        .run("bench @model.num --data @data.json --iters 5")
-        .expect("bench");
+    let non_marg = Case::new("bench_non_marg", SCHOOLS, &schools_data());
+    let non_marg_card = non_marg.json("bench @model.num --data @data.json --iters 5 --json");
+    assert_eq!(
+        (&non_marg_card["before_dim"], &non_marg_card["after_dim"]),
+        (&json!(10), &json!(10))
+    );
+    assert_eq!(non_marg_card["baseline"], "optimize=0");
     assert!(
-        text.contains("no speedup: nothing was marginalized"),
-        "{text}"
+        non_marg_card["speedup"].as_f64().is_some_and(|x| x > 0.0),
+        "{non_marg_card}"
     );
 }
 
