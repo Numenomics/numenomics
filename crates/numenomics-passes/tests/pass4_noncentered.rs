@@ -959,6 +959,21 @@ model nc_const_1d[J](y: real[J]) {
         "ReducedPosterior::bind must reject tampered NC 1D prior_sd"
     );
 
+    // Coordinated tampering of BOTH `elim.prior_sd` AND `w.prior_sd` inside the unsealed
+    // witness MUST also be rejected by `ReducedPosterior::bind` (certificate digest/replay)!
+    let mut coord_nc1 = p_nc1.clone();
+    let bogus_sd = coord_nc1.eliminations[0].obs_sd;
+    coord_nc1.eliminations[0].prior_sd = bogus_sd;
+    if let CertWitness::LogQuadNonCenteredBlockDiag(w) =
+        &mut coord_nc1.eliminations[0].certificate.witness
+    {
+        w.prior_sd = Some(bogus_sd);
+    }
+    assert!(
+        ReducedPosterior::bind(coord_nc1, &data_nc1).is_err(),
+        "ReducedPosterior::bind must reject coordinated wrapper + witness tampering"
+    );
+
     // Tamper reconstruction kernel linear term to placeholder `prior_mean`: MUST reject!
     let mut bad_nc1_recon = p_nc1.clone();
     let bogus_lin = bad_nc1_recon.eliminations[0].prior_mean;

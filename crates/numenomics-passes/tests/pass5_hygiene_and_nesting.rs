@@ -1148,6 +1148,7 @@ model collide_tcb[J](y: real[J], sigma: positive[J]) {
         SourceSpan::SYNTHETIC,
     );
     cycle_plan.post_constrained.deterministic_vars[0].init = Some(self_ref);
+    cycle_plan.pre_density = cycle_plan.post_constrained.clone();
     let err = ReducedPosterior::bind(cycle_plan, &bound).expect_err("self-loop must error");
     assert!(
         err.contains("cyclic deterministic variable dependency"),
