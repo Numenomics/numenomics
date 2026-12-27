@@ -843,6 +843,197 @@ pub fn mv_normal_prec_logp(x: &[f64], mu: &[f64], prec: &[f64], site: SourceSpan
     check_finite_logp(logp, "mv_normal_prec", site)
 }
 
+/// Evaluates `mv_student_t(nu, mu, cov)` log-density directly via textbook Cholesky.
+#[must_use]
+pub fn mv_student_t_logp(x: &[f64], nu: f64, mu: &[f64], cov: &[f64], site: SourceSpan) -> Outcome {
+    let n = x.len();
+    if n == 0 || mu.len() != n || cov.len() != n * n {
+        return Outcome::Fault {
+            site,
+            kind: FaultKind::DimensionMismatch,
+            message: "mv_student_t dimension mismatch".into(),
+        };
+    }
+    if !nu.is_finite()
+        || x.iter().any(|v| !v.is_finite())
+        || mu.iter().any(|v| !v.is_finite())
+        || cov.iter().any(|v| !v.is_finite())
+    {
+        return Outcome::Fault {
+            site,
+            kind: FaultKind::NaN,
+            message: "non-finite input to mv_student_t".into(),
+        };
+    }
+    if nu <= 0.0 {
+        return Outcome::OutsideSupport;
+    }
+    let Some(l) = cholesky_lower(n, cov) else {
+        return Outcome::Fault {
+            site,
+            kind: FaultKind::NonPositiveDefinite,
+            message: "mv_student_t covariance matrix is not positive definite".into(),
+        };
+    };
+    let diff: Vec<f64> = x.iter().zip(mu).map(|(&xi, &mi)| xi - mi).collect();
+    let Some(z) = solve_lower(n, &l, &diff) else {
+        return Outcome::Fault {
+            site,
+            kind: FaultKind::NonPositiveDefinite,
+            message: "mv_student_t Cholesky solve failed".into(),
+        };
+    };
+    let quad: f64 = z.iter().map(|v| v * v).sum();
+    let log_det_half: f64 = (0..n).map(|i| l[i * n + i].ln()).sum();
+    #[allow(clippy::cast_precision_loss)]
+    let d_f = n as f64;
+    let half_nu = 0.5 * nu;
+    let half_nu_p_d = f64::midpoint(nu, d_f);
+    let logp = lgamma(half_nu_p_d)
+        - lgamma(half_nu)
+        - 0.5 * d_f * (nu * PI).ln()
+        - log_det_half
+        - half_nu_p_d * (quad / nu).ln_1p();
+    check_finite_logp(logp, "mv_student_t", site)
+}
+
+/// Evaluates K-component multivariate Normal mixture log-density
+/// `log sum_c exp(log_w[c] + mv_normal_lpdf(x | mu[c], cov))` directly via textbook Cholesky.
+#[must_use]
+pub fn mv_normal_mix_logp(
+    x: &[f64],
+    log_w: &[f64],
+    mu: &[f64],
+    cov: &[f64],
+    site: SourceSpan,
+) -> Outcome {
+    let dim = x.len();
+    let n_comp = log_w.len();
+    if dim == 0 || n_comp == 0 || mu.len() != n_comp * dim || cov.len() != dim * dim {
+        return Outcome::Fault {
+            site,
+            kind: FaultKind::DimensionMismatch,
+            message: "mv_normal_mix dimension mismatch".into(),
+        };
+    }
+    if x.iter().any(|v| !v.is_finite())
+        || log_w
+            .iter()
+            .any(|v| v.is_nan() || (v.is_infinite() && v.is_sign_positive()))
+        || mu.iter().any(|v| !v.is_finite())
+        || cov.iter().any(|v| !v.is_finite())
+    {
+        return Outcome::Fault {
+            site,
+            kind: FaultKind::NaN,
+            message: "non-finite input to mv_normal_mix".into(),
+        };
+    }
+    let Some(chol) = cholesky_lower(dim, cov) else {
+        return Outcome::Fault {
+            site,
+            kind: FaultKind::NonPositiveDefinite,
+            message: "mv_normal_mix covariance matrix is not positive definite".into(),
+        };
+    };
+    let log_det_half: f64 = (0..dim).map(|i| chol[i * dim + i].ln()).sum();
+    #[allow(clippy::cast_precision_loss)]
+    let const_part = -0.5 * (dim as f64) * (2.0 * PI).ln() - log_det_half;
+    let mut lps = Vec::with_capacity(n_comp);
+    for (comp, &lw) in log_w.iter().enumerate() {
+        let mu_c = &mu[comp * dim..(comp + 1) * dim];
+        let diff: Vec<f64> = x.iter().zip(mu_c).map(|(&xi, &mi)| xi - mi).collect();
+        let Some(whitened) = solve_lower(dim, &chol, &diff) else {
+            return Outcome::Fault {
+                site,
+                kind: FaultKind::NonPositiveDefinite,
+                message: "mv_normal_mix Cholesky solve failed".into(),
+            };
+        };
+        let quad: f64 = whitened.iter().map(|v| v * v).sum();
+        lps.push(lw + const_part - 0.5 * quad);
+    }
+    let res = log_sum_exp(&lps);
+    if res.is_infinite() && res.is_sign_negative() {
+        Outcome::OutsideSupport
+    } else {
+        check_finite_logp(res, "mv_normal_mix", site)
+    }
+}
+
+/// Evaluates K-component multivariate Student-t mixture log-density
+/// `log sum_c exp(log_w[c] + mv_student_t_lpdf(x | nu, mu[c], cov))` directly via textbook Cholesky.
+#[must_use]
+pub fn mv_student_t_mix_logp(
+    x: &[f64],
+    log_w: &[f64],
+    nu: f64,
+    mu: &[f64],
+    cov: &[f64],
+    site: SourceSpan,
+) -> Outcome {
+    let dim = x.len();
+    let n_comp = log_w.len();
+    if dim == 0 || n_comp == 0 || mu.len() != n_comp * dim || cov.len() != dim * dim {
+        return Outcome::Fault {
+            site,
+            kind: FaultKind::DimensionMismatch,
+            message: "mv_student_t_mix dimension mismatch".into(),
+        };
+    }
+    if !nu.is_finite()
+        || x.iter().any(|v| !v.is_finite())
+        || log_w
+            .iter()
+            .any(|v| v.is_nan() || (v.is_infinite() && v.is_sign_positive()))
+        || mu.iter().any(|v| !v.is_finite())
+        || cov.iter().any(|v| !v.is_finite())
+    {
+        return Outcome::Fault {
+            site,
+            kind: FaultKind::NaN,
+            message: "non-finite input to mv_student_t_mix".into(),
+        };
+    }
+    if nu <= 0.0 {
+        return Outcome::OutsideSupport;
+    }
+    let Some(chol) = cholesky_lower(dim, cov) else {
+        return Outcome::Fault {
+            site,
+            kind: FaultKind::NonPositiveDefinite,
+            message: "mv_student_t_mix covariance matrix is not positive definite".into(),
+        };
+    };
+    let log_det_half: f64 = (0..dim).map(|i| chol[i * dim + i].ln()).sum();
+    #[allow(clippy::cast_precision_loss)]
+    let d_f = dim as f64;
+    let half_nu = 0.5 * nu;
+    let half_nu_p_d = f64::midpoint(nu, d_f);
+    let const_part =
+        lgamma(half_nu_p_d) - lgamma(half_nu) - 0.5 * d_f * (nu * PI).ln() - log_det_half;
+    let mut lps = Vec::with_capacity(n_comp);
+    for (comp, &lw) in log_w.iter().enumerate() {
+        let mu_c = &mu[comp * dim..(comp + 1) * dim];
+        let diff: Vec<f64> = x.iter().zip(mu_c).map(|(&xi, &mi)| xi - mi).collect();
+        let Some(whitened) = solve_lower(dim, &chol, &diff) else {
+            return Outcome::Fault {
+                site,
+                kind: FaultKind::NonPositiveDefinite,
+                message: "mv_student_t_mix Cholesky solve failed".into(),
+            };
+        };
+        let quad: f64 = whitened.iter().map(|v| v * v).sum();
+        lps.push(lw + const_part - half_nu_p_d * (quad / nu).ln_1p());
+    }
+    let res = log_sum_exp(&lps);
+    if res.is_infinite() && res.is_sign_negative() {
+        Outcome::OutsideSupport
+    } else {
+        check_finite_logp(res, "mv_student_t_mix", site)
+    }
+}
+
 /// Evaluates normalized `lkj_corr_chol(eta)` log-density on a `k × k` lower-triangular
 /// Cholesky factor `l` of a correlation matrix (`l_{ii} > 0`, unit row norms).
 #[must_use]

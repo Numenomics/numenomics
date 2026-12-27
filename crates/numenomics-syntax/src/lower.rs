@@ -5,10 +5,11 @@ use crate::ast::{
     FnStmt, ModelDef, SourceFile, Stmt, SupportSpec, TypeExpr, UnOp,
 };
 use numenomics_model::{
-    Atom, Bounds, DimId, DimKind, DistFamily, DistModifier, Dtype, ExprId, ExprKind, FactorKind,
-    FactorRole, GpKernel, IndexMap, KernelId, LinOp, Literal, MapOp, Model, ODE_BDF_USER_PREFIX,
-    ODE_RK45_USER_PREFIX, PotentialRole, ReduceOp, ScanOutput, Size, SourceSpan, Stage, Support,
-    Ty, VEC_LIKE_KERNEL, VarId, VarKind, is_ode_kernel, parse_user_ode_kernel,
+    Atom, Bounds, DensityKernel, DimId, DimKind, DistFamily, DistModifier, Dtype, ExprId, ExprKind,
+    FactorKind, FactorRole, GpKernel, IndexMap, KernelId, LinOp, Literal, MapOp, Model,
+    ODE_BDF_USER_PREFIX, ODE_RK45_USER_PREFIX, PotentialRole, ReduceOp, ScanOutput, Size,
+    SourceSpan, Stage, Support, Ty, VEC_LIKE_KERNEL, VarId, VarKind, is_ode_kernel,
+    parse_user_ode_kernel,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use thiserror::Error;
@@ -2040,6 +2041,37 @@ impl<'a> Lowerer<'a> {
         // User-defined pure function (`fn`) call inlining with lexical hygiene
         if let Some((fn_key, fn_def, fn_file)) = self.resolve_fn(callee) {
             return self.inline_fn(fn_key, fn_def, fn_file, args, span, scope);
+        }
+
+        // Registered built-in log-density kernels (canonical source of truth: `DensityKernel`)
+        if let Some(density) = DensityKernel::from_name(name) {
+            if args.len() != density.arity() {
+                return Err(LowerError {
+                    span,
+                    message: format!(
+                        "`{name}` expects {} argument(s) {}, got {}",
+                        density.arity(),
+                        density.signature(),
+                        args.len()
+                    ),
+                });
+            }
+            let mut arg_ids = Vec::with_capacity(args.len());
+            let mut stage = Stage::Static;
+            for a in args {
+                let lowered = self.lower_expr(a, scope)?;
+                stage = stage.join(lowered.ty.stage);
+                arg_ids.push(lowered.id);
+            }
+            return Ok(self.push_expr(
+                ExprKind::Call {
+                    kernel: KernelId::new(density.as_str()),
+                    args: arg_ids,
+                },
+                Ty::scalar_real(stage),
+                None,
+                span,
+            ));
         }
 
         // Generated-quantity random draws: `<dist>_rng(args...)` (legal inside `emit`)

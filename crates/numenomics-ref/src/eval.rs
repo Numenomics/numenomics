@@ -5,16 +5,17 @@ use crate::math::{
     cauchit_inv, cholesky_lower, cloglog_inv, dirichlet_logp, dirichlet_multinomial_logp, erfcx_fn,
     lgamma, lkj_corr_chol_logp, log_bessel_i0, log_diff_exp, log_mix, log_sum_exp,
     multinomial_logit_logp, multinomial_logp, mv_normal_chol_logp, mv_normal_logp,
-    mv_normal_prec_logp, ordered_acat_logp, ordered_cratio_logp, ordered_logistic_logp,
-    ordered_probit_logp, ordered_sratio_logp, phi_approx, scalar_dist_cens_logp, scalar_dist_logp,
+    mv_normal_mix_logp, mv_normal_prec_logp, mv_student_t_logp, mv_student_t_mix_logp,
+    ordered_acat_logp, ordered_cratio_logp, ordered_logistic_logp, ordered_probit_logp,
+    ordered_sratio_logp, phi_approx, scalar_dist_cens_logp, scalar_dist_logp,
     scalar_dist_trunc_logp, sigmoid, softplus, std_normal_lcdf, tan_half_inv,
 };
 use crate::tensor::{Scalar, Tensor, compute_strides, eval_contract, unflatten};
 use numenomics_model::{
-    Atom, DimId, DistFamily, DistModifier, Dtype, Evaluator, ExprId, ExprKind, FactorKind,
-    FaultKind, GpKernel, Layout, LinOp, Literal, MapOp, Model, Outcome, PotentialRole, ScanOutput,
-    Size, SourceSpan, Support, VEC_LIKE_KERNEL, VarId, VarKind, VarLayout, is_ode_kernel,
-    parse_user_ode_kernel,
+    Atom, DensityKernel, DimId, DistFamily, DistModifier, Dtype, Evaluator, ExprId, ExprKind,
+    FactorKind, FaultKind, GpKernel, Layout, LinOp, Literal, MapOp, Model, Outcome, PotentialRole,
+    ScanOutput, Size, SourceSpan, Support, VEC_LIKE_KERNEL, VarId, VarKind, VarLayout,
+    is_ode_kernel, parse_user_ode_kernel,
 };
 use std::collections::BTreeMap;
 
@@ -1648,6 +1649,12 @@ impl<'a> EvalContext<'a> {
                         shape: tmpl.shape,
                         data,
                     })
+                } else if let Some(density) = DensityKernel::from_name(&kernel.0) {
+                    let mut evaluated = Vec::with_capacity(args.len());
+                    for a in args {
+                        evaluated.push(self.eval_expr_inner(a, custom_kernel.as_deref_mut())?);
+                    }
+                    eval_density_kernel(density, &evaluated, site)
                 } else if custom_kernel.is_some() {
                     let mut evaluated = Vec::with_capacity(args.len());
                     for a in args {
@@ -2457,5 +2464,106 @@ fn eval_binary_scalar(
             },
             message: format!("non-finite result in {op:?}({fa}, {fb})"),
         })
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn eval_density_kernel(
+    density: DensityKernel,
+    args: &[Tensor],
+    site: SourceSpan,
+) -> Result<Tensor, Outcome> {
+    if args.len() != density.arity() {
+        return Err(Outcome::Fault {
+            site,
+            kind: FaultKind::DimensionMismatch,
+            message: format!(
+                "`{}` expects {} argument(s) {}, got {}",
+                density.as_str(),
+                density.arity(),
+                density.signature(),
+                args.len()
+            ),
+        });
+    }
+    let outcome = match density {
+        DensityKernel::NormalLpdf => {
+            let xs = args[0].to_f64_vec(site)?;
+            let mus = args[1].to_f64_vec(site)?;
+            let sds = args[2].to_f64_vec(site)?;
+            let n = xs.len().max(mus.len()).max(sds.len());
+            for (label, len) in [("x", xs.len()), ("mu", mus.len()), ("sigma", sds.len())] {
+                if len != 1 && len != n {
+                    return Err(Outcome::Fault {
+                        site,
+                        kind: FaultKind::DimensionMismatch,
+                        message: format!(
+                            "normal_lpdf broadcast mismatch: `{label}` has len {len}, expected 1 or {n}"
+                        ),
+                    });
+                }
+            }
+            let mut acc = 0.0_f64;
+            for i in 0..n {
+                let x = if xs.len() == 1 { xs[0] } else { xs[i] };
+                let mu = if mus.len() == 1 { mus[0] } else { mus[i] };
+                let sd = if sds.len() == 1 { sds[0] } else { sds[i] };
+                match scalar_dist_logp(DistFamily::Normal, x, &[mu, sd], site) {
+                    Outcome::Finite(v) => acc += v,
+                    other => return Err(other),
+                }
+            }
+            if acc.is_finite() {
+                Outcome::Finite(acc)
+            } else {
+                Outcome::Fault {
+                    site,
+                    kind: if acc.is_nan() {
+                        FaultKind::NaN
+                    } else {
+                        FaultKind::Infinity
+                    },
+                    message: "non-finite normal_lpdf result".into(),
+                }
+            }
+        }
+        DensityKernel::MvNormalLpdf => {
+            let x = args[0].to_f64_vec(site)?;
+            let mu = args[1].to_f64_vec(site)?;
+            let cov = args[2].to_f64_vec(site)?;
+            mv_normal_logp(&x, &mu, &cov, site)
+        }
+        DensityKernel::MvNormalCholLpdf => {
+            let x = args[0].to_f64_vec(site)?;
+            let mu = args[1].to_f64_vec(site)?;
+            let l = args[2].to_f64_vec(site)?;
+            mv_normal_chol_logp(&x, &mu, &l, site)
+        }
+        DensityKernel::MvStudentTLpdf => {
+            let x = args[0].to_f64_vec(site)?;
+            let nu = args[1].to_scalar(site)?.as_f64(site)?;
+            let mu = args[2].to_f64_vec(site)?;
+            let cov = args[3].to_f64_vec(site)?;
+            mv_student_t_logp(&x, nu, &mu, &cov, site)
+        }
+        DensityKernel::MvNormalMixLpdf => {
+            let x = args[0].to_f64_vec(site)?;
+            let log_w = args[1].to_f64_vec(site)?;
+            let mu = args[2].to_f64_vec(site)?;
+            let cov = args[3].to_f64_vec(site)?;
+            mv_normal_mix_logp(&x, &log_w, &mu, &cov, site)
+        }
+        DensityKernel::MvStudentTMixLpdf => {
+            let x = args[0].to_f64_vec(site)?;
+            let log_w = args[1].to_f64_vec(site)?;
+            let nu = args[2].to_scalar(site)?.as_f64(site)?;
+            let mu = args[3].to_f64_vec(site)?;
+            let cov = args[4].to_f64_vec(site)?;
+            mv_student_t_mix_logp(&x, &log_w, nu, &mu, &cov, site)
+        }
+    };
+    match outcome {
+        Outcome::Finite(v) => Ok(Tensor::scalar(Scalar::Real(v))),
+        other => Err(other),
     }
 }
