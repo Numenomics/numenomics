@@ -441,7 +441,7 @@ impl<F: Frame> Density<F> {
         enc.write_slice(&self.deterministic_vars, |e, v| v.encode_canonical(e));
         self.exprs.encode_canonical(&mut enc);
         enc.write_slice(&self.factors, |e, f| f.encode_canonical(e));
-        enc.write_usize(self.jacobians.len());
+        enc.write_slice(&self.jacobians, |e, j| j.encode_canonical(e));
         enc.finish_hash()
     }
 }

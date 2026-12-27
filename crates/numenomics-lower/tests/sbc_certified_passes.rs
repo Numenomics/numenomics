@@ -1,4 +1,4 @@
-//! Gate 9 Track 2 conformance suite:
+//! SBC conformance suite across certified compiler passes:
 //! 1. Zero-boilerplate [`run_sbc`] directly on Pass 3 exact HMM marginalization
 //!    (`hmm_ordered` with `mu: ordered[State] ~ normal(0, 2)` and `select(t > 0, ...)`).
 //! 2. Zero-boilerplate [`run_sbc`] directly on Pass 4 multivariate `BlockDiag(k)`

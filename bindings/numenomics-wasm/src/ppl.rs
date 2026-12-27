@@ -7,6 +7,8 @@
 //! Zero `unsafe`, zero Rayon/OS threads, and zero `std::time::Instant` calls so the
 //! entire module compiles cleanly for `wasm32-unknown-unknown`.
 
+#![forbid(unsafe_code)]
+
 use core::fmt::{self, Write as _};
 use numenomics_algo::nuts::run_nuts_local;
 use numenomics_cert::{
@@ -25,7 +27,9 @@ use numenomics_model::{
     Constrained, DecisionStatus, Density, DimId, Draw, Dtype, Evaluator, Evidence, Model, Outcome,
     Posterior, Size, VarDecl, VarKind,
 };
-use numenomics_passes::{BoundData, CompileOptions, CompiledPlan, ReducedPosterior, compile_plan};
+use numenomics_passes::{
+    BoundData, CompileOptions, CompiledPlan, ReducedPosterior, compile_plan, reconstruction_seed,
+};
 use numenomics_stan_import::import_stan;
 use numenomics_syntax::{CompileError, ModuleRegistry, compile_source, format_source};
 use serde::Serialize;
@@ -471,9 +475,8 @@ pub fn sample_num_json(
                     .get(d, c, p)
                     .ok_or_else(|| format!("missing draw ({d}, {c}, {p}) in ChainDrawsArchive"))?;
             }
-            let draw_seed = seed
-                .wrapping_add((u64::try_from(c).unwrap_or(0) << 32) ^ u64::try_from(d).unwrap_or(0))
-                .wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let draw_seed =
+                reconstruction_seed(seed, u32::try_from(c).map_err(|e| e.to_string())?, d as u64);
             reconstructed.push(posterior.reconstruct(&q, draw_seed)?);
         }
     }

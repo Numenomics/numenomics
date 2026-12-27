@@ -3,8 +3,8 @@
 
 use numenomics_cert::{
     CertError, CertWitness, LogQuadBlockDiagWitness, ObsIndexSpec, RULE_LOGQUAD_BLOCK_DIAG,
-    RewriteCertificate, THEOREM_LOGQUAD_BLOCK_DIAG, emit_block_diag_precision_cert,
-    verify_certificate,
+    RewriteCertificate, THEOREM_LOGQUAD_BLOCK_DIAG, classify_obs_scale,
+    emit_block_diag_precision_cert, verify_certificate,
 };
 use numenomics_model::{
     Atom, Constrained, Decision, DecisionStatus, Density, DimId, DistFamily, Dtype, Evidence,
@@ -35,7 +35,7 @@ pub struct BlockDiagElimination {
     pub prior_mean: ExprId,
     /// Prior sd expression.
     pub prior_sd: ExprId,
-    /// Observation sd expression (`sigma` or `se[g]`).
+    /// Observation sd expression (`sigma`, `se[i]`, or `se[g[i]]`).
     pub obs_sd: ExprId,
     /// Verified rewrite certificate.
     pub certificate: RewriteCertificate,
@@ -89,6 +89,11 @@ pub fn eliminate_block_diag_logquad(
 
         // Check algebraic positivity of prior_sd and obs_sd before proposing elimination
         if !is_positive_expr(pre, prior_sd) || !is_positive_expr(pre, obs_sd) {
+            continue;
+        }
+
+        // The scale must be a scalar, `se[i]`, or `se[g[i]]` through the same index map as the mean
+        if classify_obs_scale(pre, obs_sd, plate_dim, &obs_index).is_none() {
             continue;
         }
 
@@ -471,7 +476,7 @@ pub(crate) fn skipped_logquad_decisions(d: &Density<Constrained>) -> Vec<Decisio
             continue;
         }
 
-        if let Some((obs_factor, _, obs_sd, _)) = find_obs_normal(d, var.id, plate_dim) {
+        if let Some((obs_factor, _, obs_sd, obs_index)) = find_obs_normal(d, var.id, plate_dim) {
             let reason = if expr_uses_var(d, obs_sd, var.id) {
                 format!(
                     "{}: skipped: latent variable feeds into non-location/scale expression (GDSEM/heteroscedastic coupling)",
@@ -491,6 +496,11 @@ pub(crate) fn skipped_logquad_decisions(d: &Density<Constrained>) -> Vec<Decisio
             } else if !is_positive_expr(d, prior_sd) || !is_positive_expr(d, obs_sd) {
                 format!(
                     "{}: skipped: could not prove strict positivity of scale parameter",
+                    var.name
+                )
+            } else if classify_obs_scale(d, obs_sd, plate_dim, &obs_index).is_none() {
+                format!(
+                    "{}: skipped: observation scale is not a scalar, `se[i]`, or `se[g[i]]` through the index map of the mean",
                     var.name
                 )
             } else {

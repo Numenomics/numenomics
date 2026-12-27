@@ -1,4 +1,4 @@
-//! Gate 5b Track 1 Conformance Suite:
+//! Solvers and time-series conformance suite:
 //! Final ~5% of `posteriordb` and cognitive `brms` models:
 //! 1. `wiener` first-passage time (Navarro & Fuss 2009)
 //! 2. `hudson_lynx_hare` (`ode_rk45_lotka_volterra`) and `sir` (`ode_rk45_sir`)

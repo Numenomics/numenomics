@@ -1,5 +1,7 @@
 //! Thin stdio binary wrapper invoking [`numenomics_lsp::serve_stdio`].
 
+#![forbid(unsafe_code)]
+
 use std::process::ExitCode;
 
 fn main() -> ExitCode {

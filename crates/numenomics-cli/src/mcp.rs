@@ -16,7 +16,7 @@ use numenomics_lower::{
     DEFAULT_POWER_SCALE_ALPHA, NumFit, PredictData, PredictKind, SampleConfig, SbcConfig, SbcMode,
     compute_loo, power_scale_sensitivity, predict_with_kind,
 };
-use numenomics_model::Model;
+use numenomics_model::{CanonicalEncoder, ContentHash, Model};
 use numenomics_passes::BoundData;
 use numenomics_stan_import::import_stan;
 use numenomics_syntax::{ModuleRegistry, compile_source, format_source};
@@ -36,6 +36,9 @@ pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 
 /// Maximum wait timeout accepted by `num_sample` in `"wait"` mode (milliseconds).
 const MAX_WAIT_TIMEOUT_MS: u64 = 45_000;
+
+/// Finished `num_sample` jobs kept for `num_job_status`. Running jobs do not count.
+const MAX_FINISHED_MCP_JOBS: usize = 128;
 
 /// Maximum scalar parameter summaries included by `numenomics_lower::sample_posterior`.
 const MAX_SUMMARIES: usize = 16;
@@ -98,14 +101,20 @@ struct JobSlot {
     cancel_flag: AtomicBool,
 }
 
+/// Job that a `clientRequestId` stands for, with the request that started it.
+struct IdempotencyEntry {
+    fingerprint: ContentHash,
+    job_id: String,
+}
+
 struct RegistryInner {
     next_seq: u64,
     jobs: BTreeMap<String, Arc<JobSlot>>,
-    by_request_id: BTreeMap<String, String>,
+    by_request_id: BTreeMap<String, IdempotencyEntry>,
 }
 
 struct JobRegistry {
-    inner: Mutex<RegistryInner>,
+    inner: Arc<Mutex<RegistryInner>>,
 }
 
 struct SampleJobRequest {
@@ -121,14 +130,87 @@ struct SampleWaitSpec {
     timeout_ms: u64,
 }
 
+impl SampleJobRequest {
+    /// SHA-256 over the tool name and everything that determines the job's outcome: source,
+    /// entry model, bound data, resolved sampler configuration, and artifact path.
+    ///
+    /// Computed after defaults and JSON key order are resolved, so equal requests agree however
+    /// they were spelled. `mode`, `timeoutMs`, and `toolSummary` only shape the reply and are
+    /// left out: a caller may retry a timed-out `wait` as `async` under the same key.
+    fn fingerprint(&self) -> ContentHash {
+        let mut enc = CanonicalEncoder::new("numenomics.mcp.request.v1");
+        enc.write_str("num_sample");
+        enc.write_str(&self.num_source);
+        enc.write_slice(&self.model.content_hash().0, |e, &b| e.write_tag(b));
+        enc.write_usize(self.bound.dim_sizes.len());
+        for (name, &size) in &self.bound.dim_sizes {
+            enc.write_str(name);
+            enc.write_usize(size);
+        }
+        enc.write_usize(self.bound.reals.len());
+        for (name, vals) in &self.bound.reals {
+            enc.write_str(name);
+            enc.write_slice(vals, |e, &v| e.write_f64(v));
+        }
+        enc.write_usize(self.bound.ints.len());
+        for (name, vals) in &self.bound.ints {
+            enc.write_str(name);
+            enc.write_slice(vals, |e, &v| e.write_i64(v));
+        }
+        let SampleConfig {
+            n_chains,
+            n_warmup,
+            n_draws,
+            seed,
+        } = self.config;
+        enc.write_usize(n_chains);
+        enc.write_usize(n_warmup);
+        enc.write_usize(n_draws);
+        enc.write_u64(seed);
+        enc.write_bool(self.fit_path.is_some());
+        if let Some(path) = &self.fit_path {
+            enc.write_str(path);
+        }
+        enc.finish_hash()
+    }
+}
+
+impl RegistryInner {
+    /// Drops the finished jobs beyond the newest [`MAX_FINISHED_MCP_JOBS`], oldest finish first,
+    /// along with their idempotency keys. Running jobs are never dropped.
+    fn evict_finished(&mut self) {
+        let mut finished: Vec<(Instant, String)> = self
+            .jobs
+            .iter()
+            .filter_map(|(id, slot)| {
+                let rec = slot.record.lock().unwrap_or_else(PoisonError::into_inner);
+                rec.state
+                    .is_terminal()
+                    .then(|| (rec.finished_at.unwrap_or(rec.started_at), id.clone()))
+            })
+            .collect();
+        let excess = finished.len().saturating_sub(MAX_FINISHED_MCP_JOBS);
+        if excess == 0 {
+            return;
+        }
+        finished.sort_unstable();
+        for (_, id) in &finished[..excess] {
+            self.jobs.remove(id);
+        }
+        let jobs = &self.jobs;
+        self.by_request_id
+            .retain(|_, entry| jobs.contains_key(&entry.job_id));
+    }
+}
+
 impl JobRegistry {
-    const fn new() -> Self {
+    fn new() -> Self {
         Self {
-            inner: Mutex::new(RegistryInner {
+            inner: Arc::new(Mutex::new(RegistryInner {
                 next_seq: 1,
                 jobs: BTreeMap::new(),
                 by_request_id: BTreeMap::new(),
-            }),
+            })),
         }
     }
 
@@ -137,17 +219,28 @@ impl JobRegistry {
         guard.jobs.get(job_id).cloned()
     }
 
+    /// Starts a job, or returns the one that `client_request_id` already stands for (`true`).
+    ///
+    /// # Errors
+    /// Returns an error if `client_request_id` was used for a different request.
     fn submit_or_get(
         &self,
         client_request_id: Option<String>,
         req: SampleJobRequest,
-    ) -> (Arc<JobSlot>, bool) {
+    ) -> Result<(Arc<JobSlot>, bool), String> {
+        let keyed = client_request_id.map(|id| (id, req.fingerprint()));
         let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(ref req_id) = client_request_id
-            && let Some(existing_id) = guard.by_request_id.get(req_id)
-            && let Some(slot) = guard.jobs.get(existing_id)
+        if let Some((req_id, fingerprint)) = &keyed
+            && let Some(entry) = guard.by_request_id.get(req_id)
+            && let Some(slot) = guard.jobs.get(&entry.job_id)
         {
-            return (Arc::clone(slot), true);
+            if entry.fingerprint != *fingerprint {
+                return Err(format!(
+                    "clientRequestId `{req_id}` was already used by {} for a different num_sample request; use a fresh clientRequestId",
+                    entry.job_id
+                ));
+            }
+            return Ok((Arc::clone(slot), true));
         }
 
         let id = format!("job-{}", guard.next_seq);
@@ -168,19 +261,33 @@ impl JobRegistry {
             cancel_flag: AtomicBool::new(false),
         });
         guard.jobs.insert(id.clone(), Arc::clone(&slot));
-        if let Some(req_id) = client_request_id {
-            guard.by_request_id.insert(req_id, id.clone());
+        if let Some((req_id, fingerprint)) = keyed {
+            guard.by_request_id.insert(
+                req_id,
+                IdempotencyEntry {
+                    fingerprint,
+                    job_id: id.clone(),
+                },
+            );
         }
+        guard.evict_finished();
         drop(guard);
 
         let worker_slot = Arc::clone(&slot);
+        let registry = Arc::clone(&self.inner);
         let spawn_res = thread::Builder::new()
             .name(format!("num-sample-{id}"))
-            .spawn(move || run_sample_worker(&worker_slot, &req));
+            .spawn(move || {
+                run_sample_worker(&worker_slot, &req);
+                registry
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .evict_finished();
+            });
         if let Err(err) = spawn_res {
             finish_job_failed(&slot, format!("failed to spawn sampling thread: {err}"));
         }
-        (slot, false)
+        Ok((slot, false))
     }
 }
 
@@ -706,7 +813,7 @@ fn schema_num_sample() -> Value {
             "seed": { "type": "integer", "minimum": 0, "description": "Root Philox PRNG seed." },
             "mode": { "type": "string", "enum": ["wait", "async"], "description": "Execution mode (default `wait`)." },
             "timeoutMs": { "type": "integer", "minimum": 0, "maximum": MAX_WAIT_TIMEOUT_MS, "description": "Wait timeout in ms; returns running jobId if exceeded." },
-            "clientRequestId": { "type": "string", "description": "Optional idempotency key deduplicating repeated calls." },
+            "clientRequestId": { "type": "string", "description": "Optional idempotency key deduplicating repeated identical calls; reuse with a different request is an error." },
             "fitPath": { "type": "string", "description": "Optional file path to write compact fit summary and draws JSON." }
         })),
     )
@@ -1074,7 +1181,10 @@ fn tool_num_sample(args: &Value) -> (Value, bool) {
         config,
         fit_path: optional_str(args, "fitPath").map(str::to_owned),
     };
-    let (slot, deduplicated) = job_registry().submit_or_get(client_request_id, req);
+    let (slot, deduplicated) = match job_registry().submit_or_get(client_request_id, req) {
+        Ok(submitted) => submitted,
+        Err(msg) => return (error_doc(&msg), true),
+    };
     if wait_spec.is_async {
         let rec = slot.record.lock().unwrap_or_else(PoisonError::into_inner);
         return snapshot_record(&rec, Some(deduplicated));
@@ -1784,6 +1894,7 @@ fn tool_num_capabilities() -> (Value, bool) {
             "limits": {
                 "maxWaitTimeoutMs": MAX_WAIT_TIMEOUT_MS,
                 "maxSummaries": MAX_SUMMARIES,
+                "maxFinishedJobs": MAX_FINISHED_MCP_JOBS,
                 "asyncJobsSupported": true,
                 "idempotencyKey": "clientRequestId",
                 "fitArtifactParam": "fitPath",
@@ -1834,4 +1945,148 @@ fn error_doc(message: &str) -> Value {
         "ok": false,
         "error": message,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SOURCE: &str = r"
+model tiny[Obs](y: real[Obs]) {
+    mu ~ normal(0, 5)
+    plate i in Obs {
+        observe y[i] ~ normal(mu, 1)
+    }
+}
+";
+
+    fn request(edit: impl FnOnce(&mut SampleJobRequest)) -> SampleJobRequest {
+        let mut req = SampleJobRequest {
+            model: compile_source(SOURCE, &ModuleRegistry::new(), None).expect("compile"),
+            num_source: SOURCE.to_owned(),
+            bound: BoundData::new()
+                .with_dim("Obs", 2)
+                .with_reals("y", vec![0.5, -0.5]),
+            config: SampleConfig {
+                n_chains: 1,
+                n_warmup: 10,
+                n_draws: 10,
+                seed: 1,
+            },
+            fit_path: None,
+        };
+        edit(&mut req);
+        req
+    }
+
+    fn finished_slot(id: &str, state: JobState, at: Instant) -> Arc<JobSlot> {
+        Arc::new(JobSlot {
+            record: Mutex::new(JobRecord {
+                id: id.to_owned(),
+                model: "tiny".to_owned(),
+                state,
+                result: None,
+                error: None,
+                fit_path: None,
+                fit_bytes: None,
+                started_at: at,
+                finished_at: state.is_terminal().then_some(at),
+            }),
+            done: Condvar::new(),
+            cancel_flag: AtomicBool::new(false),
+        })
+    }
+
+    #[test]
+    fn fingerprint_covers_every_outcome_parameter() {
+        let base = request(|_| {}).fingerprint();
+        assert_eq!(base, request(|_| {}).fingerprint());
+        let variants = [
+            request(|r| r.num_source.push(' ')),
+            request(|r| r.model.name.push('x')),
+            request(|r| r.bound.reals.get_mut("y").expect("y")[1] = -0.25),
+            request(|r| {
+                r.bound.dim_sizes.insert("Extra".to_owned(), 2);
+            }),
+            request(|r| {
+                r.bound.ints.insert("g".to_owned(), vec![0, 1]);
+            }),
+            request(|r| r.config.n_chains = 2),
+            request(|r| r.config.n_warmup = 11),
+            request(|r| r.config.n_draws = 11),
+            request(|r| r.config.seed = 2),
+            request(|r| r.fit_path = Some("fit.json".to_owned())),
+        ];
+        for (i, variant) in variants.iter().enumerate() {
+            assert_ne!(base, variant.fingerprint(), "variant {i} not covered");
+        }
+    }
+
+    #[test]
+    fn reused_request_id_with_another_request_is_an_error() {
+        let registry = JobRegistry::new();
+        let key = || Some("key".to_owned());
+        let (first, dedup) = registry
+            .submit_or_get(key(), request(|_| {}))
+            .expect("first");
+        assert!(!dedup);
+        let (again, dedup) = registry
+            .submit_or_get(key(), request(|_| {}))
+            .expect("same request");
+        assert!(dedup && Arc::ptr_eq(&first, &again));
+
+        let err = registry
+            .submit_or_get(key(), request(|r| r.config.seed = 2))
+            .err()
+            .expect("a different seed must not return the stale job");
+        assert!(err.contains("clientRequestId `key`"), "{err}");
+        let (other, dedup) = registry
+            .submit_or_get(Some("key-2".to_owned()), request(|r| r.config.seed = 2))
+            .expect("fresh key");
+        assert!(!dedup && !Arc::ptr_eq(&first, &other));
+        for slot in [&first, &other] {
+            wait_for_job(slot, MAX_WAIT_TIMEOUT_MS);
+        }
+    }
+
+    #[test]
+    fn eviction_drops_oldest_finished_jobs_and_keeps_running_ones() {
+        let registry = JobRegistry::new();
+        let mut inner = registry.inner.lock().expect("lock");
+        let start = Instant::now();
+        let total = MAX_FINISHED_MCP_JOBS + 5;
+        for i in 0..total {
+            // Even the very first job is still running; the rest finished in order.
+            let state = match i {
+                0 => JobState::Running,
+                i if i % 3 == 0 => JobState::Failed,
+                i if i % 3 == 1 => JobState::Cancelled,
+                _ => JobState::Completed,
+            };
+            let id = format!("job-{i}");
+            let at = start + Duration::from_millis(i as u64);
+            inner.jobs.insert(id.clone(), finished_slot(&id, state, at));
+            inner.by_request_id.insert(
+                format!("req-{i}"),
+                IdempotencyEntry {
+                    fingerprint: ContentHash::default(),
+                    job_id: id,
+                },
+            );
+        }
+        inner.evict_finished();
+
+        assert_eq!(inner.jobs.len(), MAX_FINISHED_MCP_JOBS + 1);
+        assert_eq!(inner.by_request_id.len(), inner.jobs.len());
+        assert!(inner.jobs.contains_key("job-0"), "running job evicted");
+        for i in 1..total {
+            let kept = i >= total - MAX_FINISHED_MCP_JOBS;
+            assert_eq!(inner.jobs.contains_key(&format!("job-{i}")), kept, "{i}");
+            assert_eq!(
+                inner.by_request_id.contains_key(&format!("req-{i}")),
+                kept,
+                "{i}"
+            );
+        }
+    }
 }

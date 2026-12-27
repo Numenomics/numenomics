@@ -526,8 +526,11 @@ impl LinOp {
                 | GpKernel::Matern32
                 | GpKernel::Matern52
                 | GpKernel::Linear
-                | GpKernel::OrnsteinUhlenbeck
-                | GpKernel::Periodic => PsdStatus::GuaranteedPsd,
+                | GpKernel::OrnsteinUhlenbeck => PsdStatus::GuaranteedPsd,
+                // `exp(-2 sin²(π‖x-y‖/p)/ℓ²)` is PSD for scalar inputs only: it lifts `x` to a
+                // circle. With a Euclidean distance in two or more dimensions it is indefinite,
+                // and `inputs` carries no static feature dimension to tell the cases apart.
+                GpKernel::Periodic => PsdStatus::RequiresCheck,
             },
             Self::Sum(ops) => {
                 let mut any_pd = false;

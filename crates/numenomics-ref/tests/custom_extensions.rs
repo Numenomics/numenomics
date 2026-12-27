@@ -1,4 +1,4 @@
-//! Gate 6 Track 1 conformance suite:
+//! Custom extensibility conformance suite:
 //! 1. Pure user-defined `fn` (same-file, cross-module import, inside `plate`, recursion & purity rejection).
 //! 2. User-defined custom `dist` (`bayesfam`-style `logit_normal` with `~`, `observe`, `| weight`, `| mi`).
 //! 3. User-defined symbolic ODE RHS (`ode_rk45` Lotka-Volterra & stiff `ode_bdf` 2-pool).

@@ -1,6 +1,8 @@
 //! Standalone `.num` surface language: lexer, parser, canonical formatter,
 //! and hygienic module/submodel resolver lowering into `numenomics_model::Model`.
 
+#![forbid(unsafe_code)]
+
 pub mod ast;
 pub mod format;
 pub mod lexer;

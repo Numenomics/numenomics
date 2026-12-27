@@ -3,6 +3,8 @@
 //! Untrusted optimization passes emit minimal structural certificates replayed
 //! by `numenomics-cert::verify_certificate` before any rewrite is marked `Proved`.
 
+#![forbid(unsafe_code)]
+
 pub mod hmm_marginal;
 pub mod logquad;
 pub mod logquad_mv;
@@ -22,4 +24,4 @@ pub use numenomics_cert::{
     verify_certificate,
 };
 pub use plan::{CompileOptions, CompiledPlan, PassError, compile_plan};
-pub use runtime::{BoundData, ReducedEvaluator, ReducedPosterior};
+pub use runtime::{BoundData, ReducedEvaluator, ReducedPosterior, reconstruction_seed};

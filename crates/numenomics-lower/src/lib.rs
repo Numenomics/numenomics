@@ -2,6 +2,8 @@
 //! bytecode, Blood-style evidence-passing PPL effect handlers, and the Cascade /
 //! NUTS sampling bridge for `ModelGraph` v2.
 
+#![forbid(unsafe_code)]
+
 pub mod arena;
 pub mod bytecode;
 pub mod cascade;

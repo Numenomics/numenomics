@@ -77,16 +77,6 @@ pub use numenomics_vnext::{
     infer_fast_approx as infer_vnext_fast_approx, infer_sbi as infer_vnext_sbi,
 };
 
-pub use numenomics_algo::aegis_abi::{
-    AegisConfig, AegisDiagnostics, AegisRunOutput, AmortizedPosterior, AmortizedProposal,
-    HodgeConfig, HodgeEdge, HodgeResult, PriorDensity, SelfHealingAction, run_aegis_sbi,
-    run_aegis_sbi_parallel, run_aegis_tractable_local, run_aegis_tractable_parallel,
-    solve_hodge_model_comparison,
-};
-pub use numenomics_algo::bayes_afl::{
-    BayesAflConfig, BayesAflReport, DiffeoLayer, PushforwardProgram, run_bayes_afl,
-    shrink_failing_program,
-};
 pub use numenomics_algo::cascade::{
     CascadeConfig, CascadeOutcome, CascadeRoute, DefensiveMixture, HighDPolicy, RoutingGate,
     SmcParticle, SmcPlan, assemble_cascade_nuts_outcome, assemble_weighted_outcome,
@@ -109,20 +99,7 @@ pub use numenomics_algo::coalescence::{
     assemble_coalescence_result, run_coalescence_local, run_coalescence_parallel,
     run_coalescence_replicate, run_coalescence_traced_replicate,
 };
-pub use numenomics_algo::compiler_reparam::{
-    CompilerReparamConfig, FlattenedOracle, FlatteningBijection, ModelDag, ReparamPlan,
-    analyze_dag, fit_flattening_bijection, run_compiler_reparam_nuts_local,
-    run_compiler_reparam_nuts_parallel,
-};
 pub use numenomics_algo::crown_os::{CrownOsConfig, CrownOsRunOutput, run_crown_os};
-pub use numenomics_algo::fep_graph::{
-    FepEdgeSpec, FepGraphConfig, FepGraphRunOutput, FepVertexSpec, reconcile_fep_graph,
-    run_fep_graph,
-};
-pub use numenomics_algo::genbayes::{
-    CalibrationCriterion, GenBayesConfig, GenBayesReferenceData, GenBayesRunOutput, GenBayesStatus,
-    PointwiseEval, PointwiseLogLikOracle, SandwichMeatMode, run_genbayes,
-};
 pub use numenomics_algo::importance::{
     ImportanceConfig, ProposalDist, run_importance_defensive, run_importance_defensive_parallel,
     run_importance_local, run_importance_parallel,
@@ -130,11 +107,6 @@ pub use numenomics_algo::importance::{
 pub use numenomics_algo::jet_sheaf::{
     AffineChartSpec, JetSheafConfig, run_jet_sheaf_fd_fallback, run_jet_sheaf_fd_fallback_parallel,
     run_jet_sheaf_local, run_jet_sheaf_parallel,
-};
-pub use numenomics_algo::levy_curl::{
-    FittedTransportPlan, LevyCurlConfig, LevyCurlEvidenceSummary, fit_levy_curl_plan,
-    fit_levy_curl_plan_parallel, run_levy_curl_local, run_levy_curl_parallel,
-    run_levy_curl_with_plan, run_levy_curl_with_plan_parallel, summarize_levy_curl_evidence,
 };
 pub use numenomics_algo::mams::{
     MamsChainOutput, MamsConfig, MamsWarmupState, MamsWorkspace, assemble_mams_result,

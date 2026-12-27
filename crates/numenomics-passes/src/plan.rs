@@ -6,10 +6,11 @@ use crate::logquad::{
 };
 use crate::logquad_mv::{BlockDiagMvElimination, eliminate_block_diag_mv};
 use crate::non_center::{NonCenterRewrite, non_center_one};
-use numenomics_cert::{CertError, ObsIndexSpec};
+use numenomics_cert::{CertError, ObsIndexSpec, RewriteCertificate};
 use numenomics_model::{
     BijectorKind, BijectorTerm, CheckError, Constrained, ContentHash, Decision, DecisionStatus,
-    Density, DimId, Model, RuleId, Size, Support, Unconstrained, VarDecl, check_model,
+    Density, DimId, Evidence, Model, Rewrite, RuleId, Size, Support, Unconstrained, VarDecl,
+    check_model,
 };
 use std::collections::BTreeMap;
 use std::fmt::Write;
@@ -31,7 +32,7 @@ pub enum PassError {
 pub struct CompileOptions {
     /// Maximum pass number to run (`0..=7`). Default is `6`.
     pub optimize: u8,
-    /// If `true`, refuse any unproved (`Tested`/`Assumed`) rewrite.
+    /// If `true`, [`compile_plan`] fails on any unproved (`Tested`/`Assumed`) rewrite.
     pub certified: bool,
 }
 
@@ -127,11 +128,42 @@ impl CompiledPlan {
     }
 }
 
+impl CompileOptions {
+    /// Refuses `rewrite` in a certified compile unless its evidence is [`Evidence::Proved`]
+    /// with the digest of the certificate that was replayed for it.
+    fn admit(
+        self,
+        rewrite: &Rewrite<Constrained, Constrained>,
+        certificate: &RewriteCertificate,
+    ) -> Result<(), PassError> {
+        if !self.certified {
+            return Ok(());
+        }
+        let evidence = match &rewrite.evidence {
+            Evidence::Proved {
+                theorem,
+                witness_hash,
+            } if *theorem == certificate.theorem && *witness_hash == certificate.digest => {
+                return Ok(());
+            }
+            Evidence::Proved { theorem, .. } => {
+                format!("Proved by `{theorem}`, but not by the replayed certificate")
+            }
+            Evidence::Tested { suite } => format!("Tested by `{suite}`"),
+            Evidence::Assumed { by } => format!("Assumed by `{by}`"),
+        };
+        Err(PassError::Cert(CertError::UnprovedRewrite {
+            rule: rewrite.rule.to_string(),
+            evidence,
+        }))
+    }
+}
+
 /// Runs the fixed pass stack (`0..=opts.optimize`) on `model`.
 ///
 /// # Errors
-/// Returns [`PassError::Check`] on static model errors or [`PassError::Cert`] if
-/// any emitted certificate fails trusted replay verification.
+/// Returns [`PassError::Check`] on static model errors, or [`PassError::Cert`] if any emitted
+/// certificate fails trusted replay or, under `opts.certified`, if a rewrite is not `Proved`.
 #[allow(clippy::too_many_lines)]
 pub fn compile_plan(model: &Model, opts: CompileOptions) -> Result<CompiledPlan, PassError> {
     check_model(model).map_err(PassError::Check)?;
@@ -148,6 +180,7 @@ pub fn compile_plan(model: &Model, opts: CompileOptions) -> Result<CompiledPlan,
     // Pass 3: Exact discrete marginalization (HMM forward algorithm + FFBS reconstruction)
     if opts.optimize >= 3 {
         while let Some(hmm) = eliminate_hmm_marginal(&current)? {
+            opts.admit(&hmm.rewrite, &hmm.certificate)?;
             decisions.push(hmm.rewrite.explain.clone());
             current = hmm.rewrite.post.clone();
             hmm_marginals.push(hmm);
@@ -157,6 +190,7 @@ pub fn compile_plan(model: &Model, opts: CompileOptions) -> Result<CompiledPlan,
     // Pass 2 + Pass 4: sufficient statistics + BlockDiag LogQuad Gaussian elimination (1D & mv)
     if opts.optimize >= 4 {
         while let Some(elim) = eliminate_block_diag_logquad(&current)? {
+            opts.admit(&elim.rewrite, &elim.certificate)?;
             if let ObsIndexSpec::IndexedMap { .. } = elim.obs_index {
                 decisions.push(Decision {
                     pass: 2,
@@ -175,6 +209,7 @@ pub fn compile_plan(model: &Model, opts: CompileOptions) -> Result<CompiledPlan,
             eliminations.push(elim);
         }
         while let Some(mv) = eliminate_block_diag_mv(&current)? {
+            opts.admit(&mv.rewrite, &mv.certificate)?;
             decisions.push(Decision {
                 pass: 2,
                 rule: RuleId::new("sufficient_stats"),
@@ -218,6 +253,7 @@ pub fn compile_plan(model: &Model, opts: CompileOptions) -> Result<CompiledPlan,
         }
         let mut nc_done = Vec::new();
         while let Some(nc) = non_center_one(&current, &nc_done)? {
+            opts.admit(&nc.rewrite, &nc.certificate)?;
             nc_done.push(nc.non_centered_var);
             decisions.push(nc.rewrite.explain.clone());
             current = nc.rewrite.post.clone();
@@ -333,4 +369,65 @@ fn apply_pass6_bijectors(
         }
     }
     bs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use numenomics_syntax::{ModuleRegistry, compile_source};
+
+    #[test]
+    fn certified_compile_refuses_unproved_rewrites() {
+        let model = compile_source(
+            r"
+model schools[School](y: real[School]) {
+    mu ~ normal(0, 5)
+    tau: positive ~ half_normal(5)
+    plate g in School {
+        alpha[g] ~ normal(mu, tau)
+        observe y[g] ~ normal(alpha[g], 1)
+    }
+}
+",
+            &ModuleRegistry::new(),
+            None,
+        )
+        .expect("compile");
+        let certified = CompileOptions::default();
+        assert!(certified.certified);
+        let relaxed = CompileOptions {
+            certified: false,
+            ..certified
+        };
+        let plan = compile_plan(&model, certified).expect("proved rewrites compile");
+        let elim = &plan.eliminations[0];
+        certified
+            .admit(&elim.rewrite, &elim.certificate)
+            .expect("proved");
+
+        let unproved = [
+            Evidence::Tested {
+                suite: "diff".to_owned(),
+            },
+            Evidence::Assumed {
+                by: "import".to_owned(),
+            },
+            // `Proved`, but by a certificate other than the replayed one.
+            Evidence::Proved {
+                theorem: elim.certificate.theorem.clone(),
+                witness_hash: ContentHash::default(),
+            },
+        ];
+        for evidence in unproved {
+            let mut rewrite = elim.rewrite.clone();
+            rewrite.evidence = evidence;
+            assert!(matches!(
+                certified.admit(&rewrite, &elim.certificate),
+                Err(PassError::Cert(CertError::UnprovedRewrite { .. }))
+            ));
+            relaxed
+                .admit(&rewrite, &elim.certificate)
+                .expect("allowed without --certified");
+        }
+    }
 }

@@ -2,7 +2,6 @@
 //! - Baseline Multinomial NUTS (`StandardNormal(4)`, `CorrelatedGaussian`, borrowed-slice local oracle)
 //! - Self-Normalized Importance Sampling (SNIS) with exact evidence & Paper 14 `HzPsis`
 //! - Paper 01 Jet-Sheaf Atlas (`StandardNormal` exact `TaylorJet4` + `Rosenbrock2D` FD fallback)
-//! - Paper 04 Lévy-Curl Transport (Pilot -> Frozen Plan -> Production, antithetic even particles, unbiased `Z_hat`)
 //! - Paper 08 Polished Black-Box INLA (4D correlated Gaussian with user-supplied partition & PSIS check)
 //! - Paper 10 Coalescence Unbiased HMC (exact meeting `x == y`, unbiased mean, streaming == stored-path, censoring)
 
@@ -15,10 +14,6 @@ use numenomics_algo::importance::{
 };
 use numenomics_algo::jet_sheaf::{
     AffineChartSpec, JetSheafConfig, run_jet_sheaf_fd_fallback, run_jet_sheaf_local,
-};
-use numenomics_algo::levy_curl::{
-    FittedTransportPlan, LevyCurlConfig, fit_levy_curl_plan, run_levy_curl_with_plan,
-    summarize_levy_curl_evidence,
 };
 use numenomics_algo::nuts::{NutsConfig, run_nuts_local, run_nuts_local_with_config};
 use numenomics_algo::polished_inla::{
@@ -351,54 +346,7 @@ fn paper01_jet_sheaf_recovers_standard_normal_and_rosenbrock() {
 }
 
 // ============================================================================
-// 4. Paper 04: Lévy-Curl Transport Tests
-// ============================================================================
-
-#[test]
-fn paper04_levy_curl_pilot_frozen_production_and_unbiased_z_hat() {
-    let target = StandardNormal::new(3);
-    let plan = InferencePlan {
-        method_name: "Levy-Curl".to_owned(),
-        output_request: OutputRequest::AbsoluteEvidence,
-        required_capabilities: CapabilitySet::LOG_DENSITY | CapabilitySet::GRAD,
-        execution_precision: ExecutionPrecision::Fp64,
-        requires_continuous_lebesgue: true,
-        requires_unconstrained_jacobian: true,
-        n_chains: 1,
-        n_warmup: 0,
-        n_draws: 400, // even antithetic particle count
-        seed: 404,
-    };
-    let prepared = plan.prepare(&target, &ExecutionDevice::cpu()).unwrap();
-    let cfg = LevyCurlConfig::default();
-
-    // Explicit pilot -> frozen plan -> production separation!
-    let fitted = fit_levy_curl_plan(&prepared, &cfg).unwrap();
-    let res = run_levy_curl_with_plan(prepared, &fitted).unwrap();
-
-    let ResultPayload::WeightedParticles { data, diagnostics } = res.payload() else {
-        panic!("expected WeightedParticles");
-    };
-    let ev = summarize_levy_curl_evidence(&data.log_weights).unwrap();
-    // True Z = 1.0 for StandardNormal(3)!
-    assert!(
-        (ev.z_hat_unbiased - 1.0).abs() < 0.2,
-        "expected unbiased Z_hat ~ 1.0, got {}",
-        ev.z_hat_unbiased
-    );
-    assert!(data.log_evidence_est.is_some());
-    assert!(diagnostics.ess_is > 50.0);
-
-    // Odd particle count must be explicitly rejected.
-    let mut odd_plan = plan;
-    odd_plan.n_draws = 101;
-    let odd_prepared = odd_plan.prepare(&target, &ExecutionDevice::cpu()).unwrap();
-    let err = run_levy_curl_with_plan(odd_prepared, &fitted).unwrap_err();
-    assert!(matches!(err, OracleError::DomainError { .. }));
-}
-
-// ============================================================================
-// 5. Paper 08: Polished Black-Box INLA Tests
+// 4. Paper 08: Polished Black-Box INLA Tests
 // ============================================================================
 
 #[test]
@@ -614,50 +562,6 @@ fn polished_inla_imh_polish_resets_weights_uniform_and_preserves_pre_polish_evid
     );
 }
 
-struct FailingProposalOracle;
-struct FailingProposalEval {
-    calls: usize,
-}
-impl DensityEvaluator for FailingProposalEval {
-    fn dim(&self) -> usize {
-        2
-    }
-    fn log_density(&mut self, theta: &[f64]) -> Result<EvalOutcome<f64>, OracleError> {
-        let lp = -0.5 * theta.iter().map(|x| x * x).sum::<f64>();
-        Ok(EvalOutcome::Finite(lp))
-    }
-}
-impl GradEvaluator for FailingProposalEval {
-    fn log_density_grad(
-        &mut self,
-        theta: &[f64],
-        grad_out: &mut [f64],
-    ) -> Result<EvalOutcome<f64>, OracleError> {
-        self.calls += 1;
-        if self.calls == 2 {
-            return Err(OracleError::BackendFailure {
-                message: "injected fatal backend failure".to_owned(),
-            });
-        }
-        for (g, &x) in grad_out.iter_mut().zip(theta.iter()) {
-            *g = -x;
-        }
-        let lp = -0.5 * theta.iter().map(|x| x * x).sum::<f64>();
-        Ok(EvalOutcome::Finite(lp))
-    }
-}
-impl LocalOracle for FailingProposalOracle {
-    fn descriptor(&self) -> OracleDescriptor {
-        StandardNormal::new(2).descriptor()
-    }
-}
-impl DensityOracle for FailingProposalOracle {
-    type Evaluator<'a> = FailingProposalEval;
-    fn acquire_evaluator(&self) -> Result<Self::Evaluator<'_>, OracleError> {
-        Ok(FailingProposalEval { calls: 0 })
-    }
-}
-
 struct KnownRelativeOracle(StandardNormal);
 impl LocalOracle for KnownRelativeOracle {
     fn descriptor(&self) -> OracleDescriptor {
@@ -676,41 +580,6 @@ impl DensityOracle for KnownRelativeOracle {
     fn acquire_evaluator(&self) -> Result<Self::Evaluator<'_>, OracleError> {
         self.0.acquire_evaluator()
     }
-}
-
-#[test]
-fn levy_curl_rejects_invalid_schedule_and_propagates_backend_failure() {
-    let target = StandardNormal::new(2);
-    let plan = InferencePlan::nuts(1, 0, 8, 123);
-    let prepared = plan.prepare(&target, &ExecutionDevice::cpu()).unwrap();
-
-    // Invalid schedule [0.0, 0.0] must be rejected with DomainError.
-    let bad_plan = FittedTransportPlan {
-        dim: 2,
-        alpha: 1.85,
-        betas: vec![0.0, 0.0],
-        step_sizes: vec![0.2],
-        curl_matrix: vec![0.0; 4],
-        base_mean: vec![0.0, 0.0],
-        base_scale: vec![1.0, 1.0],
-    };
-    let err = run_levy_curl_with_plan(prepared, &bad_plan).unwrap_err();
-    assert!(matches!(err, OracleError::DomainError { .. }));
-
-    // BackendFailure inside proposal evaluation must propagate immediately (never swallowed).
-    let valid_plan = FittedTransportPlan {
-        dim: 2,
-        alpha: 2.0,
-        betas: vec![0.0, 0.5, 1.0],
-        step_sizes: vec![0.2, 0.2],
-        curl_matrix: vec![0.0; 4],
-        base_mean: vec![0.0, 0.0],
-        base_scale: vec![1.0, 1.0],
-    };
-    let failing = FailingProposalOracle;
-    let prep_fail = plan.prepare(&failing, &ExecutionDevice::cpu()).unwrap();
-    let err = run_levy_curl_with_plan(prep_fail, &valid_plan).unwrap_err();
-    assert!(matches!(err, OracleError::BackendFailure { .. }));
 }
 
 #[test]

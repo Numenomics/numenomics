@@ -1,4 +1,4 @@
-//! Gate 11 Track 1 integration tests:
+//! Posterior SBC and posterior prediction integration tests:
 //! 1. Data-conditioned Posterior SBC (Säilynoja, Bürkner, Vehtari 2025) on
 //!    Pass 4 `schools` and Pass 5 `schools_logit`, verifying mode, zero failed
 //!    simulations, verified rewrite certificates, and calibration pass.
@@ -90,7 +90,7 @@ fn fit_model_artifact(
 
 fn posterior_sbc_cfg(base_seed: u64, refit_seed: u64) -> PosteriorSbcConfig {
     PosteriorSbcConfig {
-        n_sims: 16,
+        n_sims: 24,
         baseline_sample: SampleConfig {
             n_chains: 4,
             n_warmup: 200,
@@ -106,13 +106,14 @@ fn posterior_sbc_cfg(base_seed: u64, refit_seed: u64) -> PosteriorSbcConfig {
         optimize_level: 6,
         include_joint_log_lik: true,
         max_tracked_params: 12,
-        log_gamma_threshold: -6.0,
+        // Bonferroni-adjusted threshold across 8-12 tracked quantities (~1% family-wise FPR).
+        log_gamma_threshold: -7.5,
     }
 }
 
 fn save_and_reload(fit: &NumFit, tag: &str) -> NumFit {
     let path = std::env::temp_dir().join(format!(
-        "numenomics_gate11_{tag}_{}.numfit",
+        "numenomics_posterior_sbc_{tag}_{}.numfit",
         std::process::id()
     ));
     fit.save(&path).expect("save fit");
@@ -122,7 +123,7 @@ fn save_and_reload(fit: &NumFit, tag: &str) -> NumFit {
 }
 
 #[test]
-fn gate11_posterior_sbc_schools_pass4_and_logit_pass5() {
+fn posterior_sbc_schools_pass4_and_logit_pass5() {
     let schools_model = compile_source(SCHOOLS_NUM, &ModuleRegistry::new(), Some("schools"))
         .expect("compile schools");
     let schools_obs = BoundData::new()
@@ -148,7 +149,7 @@ fn gate11_posterior_sbc_schools_pass4_and_logit_pass5() {
         .iter()
         .find(|q| q.name == JOINT_LOG_LIK_NAME)
         .expect("joint_log_lik must be tracked");
-    assert_eq!(schools_ll.n_sims, 16);
+    assert_eq!(schools_ll.n_sims, 24);
     assert_eq!(schools_ll.max_rank, 80);
 
     let logit_model = compile_source(

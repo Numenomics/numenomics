@@ -1,4 +1,4 @@
-//! Gate 5a Track 3 SBC regression tests:
+//! Prior SBC regression tests:
 //! 1. Pass 4 `LogQuad`/`BlockDiag` collapse (`demo.schools`: `7 -> 3 -> 7`) is SBC-calibrated
 //!    including the derived `joint_log_lik` test quantity.
 //! 2. Pass 5 automatic non-centering (`schools_logit`) is SBC-calibrated with verified

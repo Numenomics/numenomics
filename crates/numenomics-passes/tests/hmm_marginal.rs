@@ -1,4 +1,4 @@
-//! Gate 7 Track 1 Conformance Suite: Certified Pass 3 Exact HMM Discrete Marginalization
+//! Certified Pass 3 Exact HMM Discrete Marginalization Conformance Suite
 //! (Forward Algorithm + Reverse-Mode Analytic Gradient + FFBS Reconstruction + Cert Replay).
 
 use numenomics_cert::{
@@ -11,7 +11,7 @@ use numenomics_ref::{DataEnv, ParamEnv, RefInterpreter};
 use numenomics_syntax::{ModuleRegistry, compile_source};
 use std::collections::BTreeMap;
 
-/// Canonical Gate 1 HMM `.num` model with per-state emission scale `sigma[s]`.
+/// Canonical HMM `.num` model with per-state emission scale `sigma[s]`.
 const HMM_PER_STATE_SIGMA_NUM: &str = r"
 module canonical.hmm
 

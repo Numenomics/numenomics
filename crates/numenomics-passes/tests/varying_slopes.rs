@@ -1,4 +1,4 @@
-//! Gate 8 Track 1 Conformance Suite: Certified Pass 4 Multivariate `BlockDiag(k)`
+//! Certified Pass 4 Multivariate `BlockDiag(k)` Conformance Suite:
 //! Varying-Slopes Elimination (`(1 + x | group)` / `radon` / Statistical Rethinking ch. 14).
 
 use numenomics_cert::{

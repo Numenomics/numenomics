@@ -1,4 +1,4 @@
-//! Gate 3 Task 2 integration tests:
+//! Sampling, fused GLMM, and effect-handler integration tests:
 //! 1. Canonical hierarchical schools `.num` model (`10,003 -> 3 -> 10,003`) sampled end-to-end
 //!    with real Rayon-parallel Cascade NUTS (`sample_posterior`).
 //! 2. `FusedGlmmPosterior` + `BytecodeProgram` exact numerical parity (`< 1e-10`) against
@@ -355,7 +355,7 @@ fn gate4_numfit_roundtrip_and_predict_seen_and_unseen_schools() {
 
     // Persist to a `.numfit` file and reload cleanly.
     let tmp_path = std::env::temp_dir().join(format!(
-        "numenomics_gate4_test_{}.numfit",
+        "numenomics_numfit_test_{}.numfit",
         std::process::id()
     ));
     fit.save(&tmp_path).expect("save .numfit");

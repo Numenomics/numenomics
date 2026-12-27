@@ -17,9 +17,9 @@ struct DocTopic {
 const TOPICS: &[DocTopic] = &[
     DocTopic {
         name: "overview",
-        title: "Numenomics PPL v2 Overview",
+        title: "Numenomics PPL Overview",
         content: "\
-Numenomics PPL v2 compiles blockless `.num` models into certified, collapsed
+Numenomics PPL compiles blockless `.num` models into certified, collapsed
 posteriors using fixed-order rewrite passes (Passes 0-6) and Lean 4 soundness
 theorems replayed on every compile.
 
@@ -184,7 +184,7 @@ Untrusted rewrite passes emit compact structural certificates replayed by
   Pass 0  check
           Static DimId, stage, support-acyclicity, plate, and N30 guard checks.
   Pass 1  lower
-          Normalize `.num` AST into canonical immutable `ModelGraph` v2 IR.
+          Normalize `.num` AST into canonical immutable `ModelGraph` IR.
   Pass 2  sufficient_stats
           Collapse `Obs -> Group` observations into exact sufficient statistics
           at data-load time (scalar sums/SS and k x k cross-products).
@@ -306,7 +306,7 @@ End-to-end Bayesian verification workflow (every command supports `--json`):
         title: "Stan, brms & PyMC Importers",
         content: "\
 Numenomics translates existing Stan, `brms`, and PyMC models into canonical `.num`
-and `ModelGraph` v2 IR with zero C++ or `stanc` dependency. Imported models are
+and `ModelGraph` IR with zero C++ or `stanc` dependency. Imported models are
 tagged with `Evidence::Assumed` so downstream audits track translation provenance.
 
 Stan / brms:

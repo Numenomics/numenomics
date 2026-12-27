@@ -4,6 +4,8 @@
 //! integration tests can exercise all subcommands: `doc`, `check`, `fmt`,
 //! `explain`, `sample`, `bench`, `sbc`, `bisect`, `audit`, and `mcp`.
 
+#![forbid(unsafe_code)]
+
 mod bench;
 mod doc;
 pub mod mcp;
@@ -1245,7 +1247,7 @@ pub(crate) fn sample_model_json_with_fit(
     let plan = compile_plan(model, CompileOptions::default()).map_err(|e| e.to_string())?;
     let model_hash_hex = plan.model_hash.to_hex();
     let explain_text = plan.explain(&bound.dim_sizes);
-    let certs_verified = count_verified_certificates(&plan);
+    let certs_verified = count_verified_certificates(&plan)?;
     let posterior = ReducedPosterior::bind(plan, bound)?;
     let local_compile_us = t0.elapsed().as_micros();
 
@@ -1294,8 +1296,10 @@ pub(crate) fn sample_model_json_with_fit(
     Ok((model_hash_hex, output, compile_us, doc, num_fit))
 }
 
-fn count_verified_certificates(plan: &CompiledPlan) -> usize {
-    replay_all_certificates(plan).map_or(0, |(replayed, _, _)| replayed.len())
+/// Replays every certificate of `plan` and returns their number. A failed replay is an error:
+/// a count of `0` would read as "no rewrites" and let the unsound plan be sampled.
+fn count_verified_certificates(plan: &CompiledPlan) -> Result<usize, String> {
+    replay_all_certificates(plan).map(|(replayed, _, _)| replayed.len())
 }
 
 fn cmd_sample(args: &SampleArgs) -> Result<String, String> {
@@ -2876,6 +2880,16 @@ model schools[School, Obs](school: index[School][Obs], y: real[Obs]) {
   "y": [1.1, 0.9, 1.4, -0.5, -0.8, -0.2, 2.0, 2.3, 1.8, 0.1, 0.4, -0.2]
 }
 "#;
+
+    #[test]
+    fn failed_certificate_replay_is_an_error_not_a_zero_count() {
+        let model = compile_source(SCHOOLS_NUM, &ModuleRegistry::new(), None).expect("compile");
+        let mut plan = compile_plan(&model, CompileOptions::default()).expect("plan");
+        assert_eq!(count_verified_certificates(&plan), Ok(1));
+        plan.eliminations[0].certificate.digest.0[0] ^= 1;
+        let err = count_verified_certificates(&plan).expect_err("tampered certificate");
+        assert!(err.contains("digest mismatch"), "{err}");
+    }
 
     #[test]
     fn audit_ndjson_emits_valid_lines_and_verifies_receipt_digest() {

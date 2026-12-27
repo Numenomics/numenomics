@@ -4,7 +4,7 @@
 
 Numenomics is a Rust library for Bayesian posterior inference, with bindings for Python, R, Julia, C, BridgeStan, Vulkan GPUs, and WebAssembly.
 
-- **Flagship sampler:** **Cascade** (`numenomics_engine::cascade`, currently v0.7) adapts to computational budgets and model geometry, with versioned submodules (`cascade::v02`–`cascade::v06`) kept for reproducibility. See [docs/CASCADE.md](docs/CASCADE.md) for version details and extended examples.
+- **Flagship sampler:** **Cascade** (`numenomics_engine::cascade`, currently v0.8) adapts to computational budgets and model geometry, with versioned submodules (`cascade::v02`–`cascade::v06`) kept for reproducibility. See [docs/CASCADE.md](docs/CASCADE.md) for version details and extended examples.
 - **Ecosystem:** [numenomics.com](https://numenomics.com) · [APIN benchmarks](https://apin.numenomics.com) · [Inference Atlas](https://atlas.numenomics.com) · [Research papers](https://papers.numenomics.com) · [Mechanized proofs (`pudding`)](https://github.com/Numenomics/pudding)
 
 The logo was painted by my [lovely mom](https://www.artandfun.net/).
@@ -98,7 +98,7 @@ let result = run_nuts_plan_parallel(prepared, &NutsConfig::default())?;
 | Crate | Role |
 | :--- | :--- |
 | [`numenomics-engine`](crates/numenomics-engine/src/lib.rs) | Top-level Rust facade, versioned `cascade` module, `numenomics-worker` binary, and runnable examples |
-| [`numenomics-vnext`](crates/numenomics-vnext/src/lib.rs) | Cascade v0.7 (`cascade::v06`, default), Cascade v0.5 (`cascade`), and Cascade v0.3 (`tce`, structural dispatcher, `StateGraph` MBAR) |
+| [`numenomics-vnext`](crates/numenomics-vnext/src/lib.rs) | Cascade v0.8 (`cascade::v06`, default), Cascade v0.5 (`cascade`), and Cascade v0.3 (`tce`, structural dispatcher, `StateGraph` MBAR) |
 | [`numenomics-algo`](crates/numenomics-algo/src/lib.rs) | NUTS, MAMS, Jet-Sheaf Atlas, Polished INLA, Coalescence HMC, Compiler-Reparam HMC, CROWN-OS\*, Stein-SOS, Aegis-ABI, GenBayes, Bayes-AFL, Lévy-Curl, and Cascade v0.2 |
 | [`cascade-next`](crates/cascade-next/src/lib.rs) | Cascade v0.4 frozen-transport and conditional-shell kernels |
 | [`numenomics-sbi`](crates/numenomics-sbi/src/lib.rs) | `Prism` simulation-based posterior estimation and `DeFinettiEpistemicPFN` joint predictive networks |

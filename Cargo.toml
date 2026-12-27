@@ -18,14 +18,14 @@ members = [
     "crates/numenomics-core",
     "crates/numenomics-ir",
 
-    # Layer 0 (PPL v2) — Clean-slate ModelGraph v2 IR, .num syntax/formatter/resolver, zero-shared-kernel Reference Interpreter, tiny cert checker, and fixed pass stack (all portable to wasm32)
+    # Layer 0 (Numenomics PPL) — ModelGraph IR, .num syntax/formatter/resolver, zero-shared-kernel Reference Interpreter, tiny cert checker, and fixed pass stack (all portable to wasm32)
     "crates/numenomics-model",
     "crates/numenomics-syntax",
     "crates/numenomics-ref",
     "crates/numenomics-cert",
     "crates/numenomics-passes",
 
-    # Layer 3 (PPL v2) — Fused Tier 2 megakernel lowering, migration importers, LSP, and CLI/MCP
+    # Layer 3 (PPL) — Fused Tier 2 megakernel lowering, migration importers, LSP, and CLI/MCP
     "crates/numenomics-lower",
     "crates/numenomics-stan-import",
     "crates/numenomics-lsp",
@@ -34,7 +34,7 @@ members = [
     # Layer 1 — Empirical statistical diagnostics (Paper 14 HzPsis, rank_split_rhat, bulk_tail_ess, straggler telemetry; re-exports core::cert)
     "crates/numenomics-diag",
 
-    # Layer 2 — Inference algorithms, GPU kernels, BridgeStan adapter, CertifiedCore/SPDMP, native SBI, and Cascade vNext
+    # Layer 2 — Inference algorithms, GPU kernels, BridgeStan adapter, CertifiedCore/SPDMP, native SBI, and Cascade
     "crates/numenomics-algo",
     "crates/numenomics-cert-pdmp",
     "crates/numenomics-sbi",

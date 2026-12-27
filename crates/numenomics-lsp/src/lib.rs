@@ -7,6 +7,8 @@
 //!   eliminations, and Pass 6 support bijectors.
 //! - Clean `Content-Length: N\r\n\r\n` stdio framing loop ([`serve_stdio`]).
 
+#![forbid(unsafe_code)]
+
 use numenomics_model::{
     BijectorKind, CheckError, CheckErrorKind, DimKind, Dtype, FileId, Model, Size, SourceSpan,
     Stage, Support, VarKind, check_model,

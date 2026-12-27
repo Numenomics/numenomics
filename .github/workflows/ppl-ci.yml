@@ -1,4 +1,4 @@
-name: PPL v2 CI
+name: PPL CI
 
 on:
   push:
@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: ppl-v2-ci-${{ github.event_name == 'push' && 'main' || github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
+  group: ppl-ci-${{ github.event_name == 'push' && 'main' || github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
@@ -37,8 +37,8 @@ env:
 #   # 4. RUSTFLAGS="-Cprofile-use=/tmp/pgo.profdata -C link-arg=-fuse-ld=bald" cargo build --release -p numenomics-cli
 
 jobs:
-  ppl-v2-test:
-    name: PPL v2 Lint & Test
+  ppl-test:
+    name: PPL Lint & Test
     runs-on: ubuntu-latest
     timeout-minutes: 25
     env:
@@ -56,13 +56,13 @@ jobs:
         run: cargo fmt --all -- --check
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: "ppl-v2-test"
+          shared-key: "ppl-test"
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Clippy (workspace)
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Install R for 3-surface parity test
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends r-base-core
-      - name: Test PPL v2 crates (corpus, SBC, zero-unsafe gate)
+      - name: Test PPL crates (corpus, SBC, zero-unsafe gate)
         run: >-
           cargo test --locked
           -p numenomics-model
@@ -75,8 +75,8 @@ jobs:
           -p numenomics-lsp
           -p numenomics-cli
 
-  ppl-v2-wasm:
-    name: PPL v2 WASM
+  ppl-wasm:
+    name: PPL WASM
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
@@ -92,15 +92,15 @@ jobs:
         run: rustup target add wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: "ppl-v2-wasm"
+          shared-key: "ppl-wasm"
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Check numenomics-wasm (wasm32)
         run: cargo check --locked -p numenomics-wasm --target wasm32-unknown-unknown
       - name: Test numenomics-wasm (native ppl tests)
         run: cargo test --locked -p numenomics-wasm -- ppl
 
-  ppl-v2-bindings:
-    name: PPL v2 Bindings
+  ppl-bindings:
+    name: PPL Bindings
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:

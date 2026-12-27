@@ -522,6 +522,7 @@ fn philox_substreams_are_deterministic_and_independent_across_phases() {
         PhaseDomain::CoupledPair,
         PhaseDomain::StanModelConstruction,
         PhaseDomain::StanGeneratedQuantities,
+        PhaseDomain::Reconstruction,
     ];
     let mut first_words = Vec::new();
     for &phase in &phases {
@@ -532,7 +533,7 @@ fn philox_substreams_are_deterministic_and_independent_across_phases() {
         assert_eq!(w1, w2, "same address must be bit-identical");
         first_words.push(w1);
     }
-    // All 6 phase domains produce distinct outputs.
+    // All phase domains produce distinct outputs.
     for i in 0..first_words.len() {
         for j in (i + 1)..first_words.len() {
             assert_ne!(first_words[i], first_words[j]);

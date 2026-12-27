@@ -67,6 +67,17 @@ pub enum CertError {
     /// Post-rewrite factor list does not match replacing `{prior, obs}` with `marginal`.
     #[error("post-rewrite factor structure invalid: {0}")]
     InvalidPostFactors(String),
+    /// A `certified` compile met a rewrite whose evidence is not [`Evidence::Proved`]
+    /// by its own replayed certificate.
+    ///
+    /// [`Evidence::Proved`]: numenomics_model::Evidence::Proved
+    #[error("certified compile refuses unproved rewrite `{rule}`: {evidence}")]
+    UnprovedRewrite {
+        /// Rewrite rule ID.
+        rule: String,
+        /// Description of the evidence that was offered instead.
+        evidence: String,
+    },
     /// Pass 5 non-centering witness or affine pushforward specification failed verification.
     #[error("invalid non-centering rewrite: {0}")]
     InvalidNonCenter(String),
@@ -266,11 +277,37 @@ fn verify_logquad_block_diag(
         return Err(CertError::UnprovedPositiveDefiniteness(w.obs_sd));
     }
 
+    // 6a. `obs_sd` is constant within an observation: a scalar, `se[i]`, or `se[g[i]]` through the
+    //     same index map as the mean. Any other indexing would pair `y[i]` with a foreign scale.
+    if classify_obs_scale(pre, w.obs_sd, w.plate_dim, &w.obs_index).is_none() {
+        return Err(CertError::InvalidObsFactor(
+            "obs_sd must be a scalar, data `se[i]` over the observation plate, or data `se[g[i]]` through the certified index map"
+                .into(),
+        ));
+    }
+
     // 6b. Replay flat word-array Tono precision certificate (`1/tau^2 + n_g/sigma^2 > 0`).
     replay_tono_cert(&w.precision_tono_cert, &block_diag_precision_obligation())
         .map_err(|e| CertError::TonoReplayFailed(e.to_string()))?;
 
-    // 7. Post factors equal surviving pre factors plus the certified fresh marginal factor.
+    // 7. Post expressions preserve every pre-existing expression node, and post factors equal
+    //    surviving pre factors plus the certified fresh marginal factor.
+    if post.exprs.len() < pre.exprs.len() {
+        return Err(CertError::InvalidPostFactors(
+            "post.exprs truncated pre.exprs".into(),
+        ));
+    }
+    for idx in 0..pre.exprs.len() {
+        #[allow(clippy::cast_possible_truncation)]
+        let eid = ExprId(idx as u32);
+        let pre_kind = pre.exprs.get(eid).map(|n| &n.kind);
+        let post_kind = post.exprs.get(eid).map(|n| &n.kind);
+        if pre_kind != post_kind {
+            return Err(CertError::InvalidPostFactors(format!(
+                "post.exprs altered pre-existing expression {eid:?}"
+            )));
+        }
+    }
     ensure_fresh_factor_id(pre, w.marginal_factor_id, "marginal_factor_id")?;
     let surviving_pre: Vec<_> = pre
         .factors
@@ -293,6 +330,33 @@ fn verify_logquad_block_diag(
     let marginal = find_factor(&post.factors, w.marginal_factor_id).ok_or_else(|| {
         CertError::InvalidPostFactors("marginal_factor_id not found in post.factors".into())
     })?;
+    if !marginal.plates.is_empty() || marginal.modifier.is_some() {
+        return Err(CertError::InvalidPostFactors(
+            "marginal factor must be unmodified with empty plates".into(),
+        ));
+    }
+    let FactorKind::Potential {
+        expr: marg_expr, ..
+    } = &marginal.kind
+    else {
+        return Err(CertError::InvalidPostFactors(
+            "marginal factor must be a Potential".into(),
+        ));
+    };
+    let valid_marginal_call = post.exprs.get(*marg_expr).is_some_and(|node| {
+        matches!(
+            &node.kind,
+            ExprKind::Call { kernel, args }
+                if kernel.0 == "logquad.block_diag_marginal"
+                    && args.as_slice() == [w.prior_mean, w.prior_sd, w.obs_sd]
+        )
+    });
+    if !valid_marginal_call {
+        return Err(CertError::InvalidPostFactors(
+            "marginal potential must call `logquad.block_diag_marginal(prior_mean, prior_sd, obs_sd)`"
+                .into(),
+        ));
+    }
     if factor_refs_var(post, marginal, w.eliminated_var) {
         return Err(CertError::LeakedVariableReference(w.eliminated_var));
     }
@@ -1351,6 +1415,85 @@ fn matches_obs_mean(
                 )
                 && is_plate_gather(d, index, index_map_var, obs_dim)
         }
+    }
+}
+
+/// How a certified observation scale `obs_sd` maps an observation to its value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ObsScaleSpec {
+    /// One scalar constant, latent parameter, or data value shared by all observations.
+    Scalar,
+    /// Data vector over the observation plate: `se[i]`.
+    PerObservation(VarId),
+    /// Data vector over the eliminated plate, gathered like the mean: `se[g[i]]`
+    /// (or `se[g]` when the two plates coincide, reported as [`Self::PerObservation`]).
+    PerGroup(VarId),
+}
+
+/// Classifies the indexing of `obs_sd` in an observation whose mean is `alpha[...]` under
+/// `obs_index`. Returns `None` for every form the elimination theorem does not cover.
+///
+/// The checker and the data binder share this function, so the scale that a certificate
+/// approves is the scale that the evaluator reads.
+#[must_use]
+pub fn classify_obs_scale(
+    d: &Density<Constrained>,
+    obs_sd: ExprId,
+    plate_dim: DimId,
+    obs_index: &ObsIndexSpec,
+) -> Option<ObsScaleSpec> {
+    let (source, dim, index) = match &d.exprs.get(obs_sd)?.kind {
+        ExprKind::Atom {
+            atom: Atom::Const(_),
+            ..
+        } => return Some(ObsScaleSpec::Scalar),
+        ExprKind::Atom {
+            atom: Atom::Ref(vid),
+            ..
+        } => {
+            return d
+                .state_vars
+                .iter()
+                .chain(&d.data_vars)
+                .any(|v| v.id == *vid && v.ty.dims.is_empty())
+                .then_some(ObsScaleSpec::Scalar);
+        }
+        ExprKind::Gather {
+            source,
+            dim,
+            axis: 0,
+            index,
+        } => (*source, *dim, *index),
+        _ => return None,
+    };
+    let ExprKind::Atom {
+        atom: Atom::Ref(scale_var),
+        ..
+    } = d.exprs.get(source)?.kind
+    else {
+        return None;
+    };
+    if !d
+        .data_vars
+        .iter()
+        .any(|v| v.id == scale_var && v.ty.dims == [dim])
+    {
+        return None;
+    }
+    let obs_dim = match *obs_index {
+        ObsIndexSpec::DirectPlate => plate_dim,
+        ObsIndexSpec::IndexedMap { obs_dim, .. } => obs_dim,
+    };
+    if dim == obs_dim && is_plate_index(d, index, obs_dim) {
+        return Some(ObsScaleSpec::PerObservation(scale_var));
+    }
+    match *obs_index {
+        ObsIndexSpec::IndexedMap { index_map_var, .. }
+            if dim == plate_dim && is_plate_gather(d, index, index_map_var, obs_dim) =>
+        {
+            Some(ObsScaleSpec::PerGroup(scale_var))
+        }
+        _ => None,
     }
 }
 
