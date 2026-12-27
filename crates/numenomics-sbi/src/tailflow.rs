@@ -3080,9 +3080,12 @@ impl TailFlowSbi {
         let mut enc_grads = ResMlpGrads::zeros_like(&self.encoder);
         let mut vel_grads = ResMlpGrads::zeros_like(&self.velocity_net);
         let mut rat_grads = ResMlpGrads::zeros_like(&self.ratio_net);
-        let mut cpl_enc_grads = ResMlpGrads::zeros_like(&self.encoder);
-        let mut cpl_vel_grads = ResMlpGrads::zeros_like(&self.velocity_net);
-        let mut cpl_rat_grads = ResMlpGrads::zeros_like(&self.ratio_net);
+        let mut cpl_hi_enc_grads = ResMlpGrads::zeros_like(&self.encoder);
+        let mut cpl_hi_vel_grads = ResMlpGrads::zeros_like(&self.velocity_net);
+        let mut cpl_hi_rat_grads = ResMlpGrads::zeros_like(&self.ratio_net);
+        let mut cpl_lo_enc_grads = ResMlpGrads::zeros_like(&self.encoder);
+        let mut cpl_lo_vel_grads = ResMlpGrads::zeros_like(&self.velocity_net);
+        let mut cpl_lo_rat_grads = ResMlpGrads::zeros_like(&self.ratio_net);
         let mut mf_ws = MfBatchScratch::new(max_bs, dy, d, sd);
 
         let mut y_batch = vec![0.0; max_bs * dy];
@@ -3134,12 +3137,16 @@ impl TailFlowSbi {
                     &mut rat_grads,
                 );
 
-                // 2. Coupled high/low control-variate gradient: +mean(g_H) - mean(g_L_coupled)
-                //    accumulated separately before adding to mean(g_L) so large cancelling
-                //    coupled terms cannot erase a small low-only gradient.
-                cpl_enc_grads.zero();
-                cpl_vel_grads.zero();
-                cpl_rat_grads.zero();
+                // 2. Coupled high/low control-variate gradient: +mean(g_H) - mean(g_L_coupled).
+                //    Reduce high and low coupled batches into separate buffers with identical
+                //    positive scaling before subtracting so identical coupled batches cancel
+                //    bit-for-bit across all weight and bias entries without erasing mean(g_L).
+                cpl_hi_enc_grads.zero();
+                cpl_hi_vel_grads.zero();
+                cpl_hi_rat_grads.zero();
+                cpl_lo_enc_grads.zero();
+                cpl_lo_vel_grads.zero();
+                cpl_lo_rat_grads.zero();
                 let c_start = (step * bs_c) % n_c;
                 for k in 0..bs_c {
                     let idx = cpl_order[(c_start + k) % n_c];
@@ -3164,9 +3171,9 @@ impl TailFlowSbi {
                     bs_c,
                     inv_c,
                     &mut mf_ws,
-                    &mut cpl_enc_grads,
-                    &mut cpl_vel_grads,
-                    &mut cpl_rat_grads,
+                    &mut cpl_hi_enc_grads,
+                    &mut cpl_hi_vel_grads,
+                    &mut cpl_hi_rat_grads,
                 );
                 self.accumulate_mf_batch_grad(
                     &y_cl_batch[..bs_c * dy],
@@ -3175,15 +3182,15 @@ impl TailFlowSbi {
                     &x0_batch[..bs_c * d],
                     &t_batch[..bs_c],
                     bs_c,
-                    -inv_c,
+                    inv_c,
                     &mut mf_ws,
-                    &mut cpl_enc_grads,
-                    &mut cpl_vel_grads,
-                    &mut cpl_rat_grads,
+                    &mut cpl_lo_enc_grads,
+                    &mut cpl_lo_vel_grads,
+                    &mut cpl_lo_rat_grads,
                 );
-                enc_grads.add_assign(&cpl_enc_grads);
-                vel_grads.add_assign(&cpl_vel_grads);
-                rat_grads.add_assign(&cpl_rat_grads);
+                enc_grads.add_diff_assign(&cpl_hi_enc_grads, &cpl_lo_enc_grads);
+                vel_grads.add_diff_assign(&cpl_hi_vel_grads, &cpl_lo_vel_grads);
+                rat_grads.add_diff_assign(&cpl_hi_rat_grads, &cpl_lo_rat_grads);
 
                 // 3. Zero-allocation in-place AdamW update.
                 let grad_sq =
@@ -4717,6 +4724,151 @@ mod fast_runtime_tests {
                 }
             }
             assert_slice_close(&batched_flat, &ref_mean, 1e-12, "mf_batched_grad");
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn multifidelity_identical_coupled_batches_cancel_bit_exact_to_low_only() {
+        // Identical high & low coupled batches with extreme contrasting row magnitudes
+        // (1e8 vs 1e-3, exercising bias/weight accumulation order) must cancel bit-for-bit
+        // so `fit_multifidelity` produces identical parameters to a low-only reference update.
+        let dy = 2;
+        let d = 2;
+        let sd = 4;
+        let cfg = TailFlowConfig {
+            data_dim: dy,
+            param_dim: d,
+            summary_dim: sd,
+            hidden_dim: 8,
+            seed: 91,
+            ratio_loss_weight: 0.5,
+            ..TailFlowConfig::default()
+        };
+        let ys_low = vec![
+            vec![0.0, 0.0],
+            vec![1e-3, -1e-3],
+            vec![-1e-3, 1e-3],
+            vec![2e-3, 1e-3],
+        ];
+        let th_low = vec![
+            vec![0.0, 0.0],
+            vec![1e-3, -1e-3],
+            vec![-1e-3, 1e-3],
+            vec![2e-3, 1e-3],
+        ];
+        // Include an extreme outlier pair in the coupled batch so rows span widely separated scales
+        // even after standardization.
+        let ys_cpl = vec![
+            vec![1e8, -1e8],
+            vec![0.0, 0.0],
+            vec![-1e8, 1e8],
+            vec![1e-4, -1e-4],
+        ];
+        let th_cpl = vec![
+            vec![1e8, -1e8],
+            vec![0.0, 0.0],
+            vec![-1e8, 1e8],
+            vec![1e-4, -1e-4],
+        ];
+        let mf_cfg = MultiFidelityConfig {
+            epochs: 2,
+            low_batch_size: 4,
+            coupled_batch_size: 4,
+            learning_rate: 1e-3,
+            weight_decay: 1e-4,
+        };
+
+        let mut mf_model = TailFlowSbi::new(cfg.clone()).unwrap();
+        mf_model
+            .fit_multifidelity(&ys_low, &th_low, &ys_cpl, &ys_cpl, &th_cpl, &mf_cfg)
+            .unwrap();
+
+        // Reproduce the exact low-only update using the same standardizers and RNG consumption.
+        let mut ref_model = TailFlowSbi::new(cfg).unwrap();
+        ref_model.fit_standardizers(&ys_cpl, &th_cpl);
+        let pack_y = |m: &TailFlowSbi, ys: &[Vec<f64>]| -> Vec<f64> {
+            ys.iter()
+                .flat_map(|r| (0..dy).map(|j| (r[j] - m.mu_y[j]) / m.sd_y[j]))
+                .collect()
+        };
+        let pack_th = |m: &TailFlowSbi, ths: &[Vec<f64>]| -> Vec<f64> {
+            ths.iter()
+                .flat_map(|r| (0..d).map(|j| (r[j] - m.mu_th[j]) / m.sd_th[j]))
+                .collect()
+        };
+        let y_l_stds = pack_y(&ref_model, &ys_low);
+        let th_l_stds = pack_th(&ref_model, &th_low);
+        let y_ch_stds = pack_y(&ref_model, &ys_cpl);
+        let th_c_stds = pack_th(&ref_model, &th_cpl);
+        let mut rng = Substream::new(ref_model.config.seed, PhaseDomain::Pilot, 3, 0);
+        let _ = ref_model.eval_losses_std(&y_ch_stds, &th_c_stds, ys_cpl.len(), &mut rng);
+
+        let mut adam = AdamState::new(ref_model.total_params());
+        let mut low_order: Vec<usize> = (0..ys_low.len()).collect();
+        let mut cpl_order: Vec<usize> = (0..ys_cpl.len()).collect();
+        let mut enc_g = ResMlpGrads::zeros_like(&ref_model.encoder);
+        let mut vel_g = ResMlpGrads::zeros_like(&ref_model.velocity_net);
+        let mut rat_g = ResMlpGrads::zeros_like(&ref_model.ratio_net);
+        let mut ws = MfBatchScratch::new(4, dy, d, sd);
+        let mut y_b = vec![0.0; 4 * dy];
+        let mut th_b = vec![0.0; 4 * d];
+        let mut th_neg_b = vec![0.0; 4 * d];
+        let mut x0_b = vec![0.0; 4 * d];
+        let mut t_b = vec![0.0; 4];
+
+        for ep in 0..mf_cfg.epochs {
+            shuffle_indices(&mut low_order, &mut rng);
+            shuffle_indices(&mut cpl_order, &mut rng);
+            let prog = (ep as f64) / (mf_cfg.epochs as f64);
+            let lr = mf_cfg.learning_rate * (0.1 + 0.9 * 0.5 * (1.0 + (PI * prog).cos()));
+            enc_g.zero();
+            vel_g.zero();
+            rat_g.zero();
+            for k in 0..4 {
+                let idx = low_order[k];
+                let neg_idx = low_order[(k + 1) % 4];
+                y_b[k * dy..(k + 1) * dy].copy_from_slice(&y_l_stds[idx * dy..(idx + 1) * dy]);
+                th_b[k * d..(k + 1) * d].copy_from_slice(&th_l_stds[idx * d..(idx + 1) * d]);
+                th_neg_b[k * d..(k + 1) * d]
+                    .copy_from_slice(&th_l_stds[neg_idx * d..(neg_idx + 1) * d]);
+                ref_model.sample_base(&mut rng, &mut x0_b[k * d..(k + 1) * d]);
+                t_b[k] = rng.uniform_f64();
+            }
+            ref_model.accumulate_mf_batch_grad(
+                &y_b, &th_b, &th_neg_b, &x0_b, &t_b, 4, 0.25, &mut ws, &mut enc_g, &mut vel_g,
+                &mut rat_g,
+            );
+            // Advance RNG by the exact coupled draws without adding any coupled gradient.
+            for _ in 0..4 {
+                let mut tmp = [0.0; 2];
+                ref_model.sample_base(&mut rng, &mut tmp);
+                let _ = rng.uniform_f64();
+            }
+            let grad_sq = enc_g.grad_sq_norm() + vel_g.grad_sq_norm() + rat_g.grad_sq_norm();
+            if let Some(step_cfg) = adam.begin_step(grad_sq, lr, mf_cfg.weight_decay, 5.0) {
+                let mut off = 0;
+                ref_model
+                    .encoder
+                    .adam_step(&enc_g, &mut adam, &mut off, step_cfg);
+                ref_model
+                    .velocity_net
+                    .adam_step(&vel_g, &mut adam, &mut off, step_cfg);
+                ref_model
+                    .ratio_net
+                    .adam_step(&rat_g, &mut adam, &mut off, step_cfg);
+            }
+        }
+
+        let mf_params = mf_model.flatten_params();
+        let ref_params = ref_model.flatten_params();
+        assert_eq!(mf_params.len(), ref_params.len());
+        for (i, (a, b)) in mf_params.iter().zip(&ref_params).enumerate() {
+            assert_eq!(
+                a.to_bits(),
+                b.to_bits(),
+                "param {i} diverged from pure low-only update: mf={a:e}, ref={b:e}"
+            );
         }
     }
 }

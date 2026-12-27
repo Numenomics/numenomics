@@ -856,3 +856,223 @@ fn symbolic_sparse_prec_takes_precedence_over_sparse_plan_without_regression() {
         assert!((g_sym[j] - g_sparse[j]).abs() < 1e-7 * (1.0 + g_sym[j].abs()));
     }
 }
+
+#[test]
+fn sparse_and_dense_reject_perturbed_secant_conditioning_collapse() {
+    // Astra P1 counterexample: 8 independent 2x2 blocks (b = 16, triggers sparse plan;
+    // also tested with b = 4 for dense path), each with diagonal `0.999999 + 1e-6 * exp(u)`,
+    // off-diagonal `0.999999`, and linear gradient `1e11 * u` per eliminated coordinate.
+    // At u = 0, base conditioning passes (~3.55e-9 <= 1e-7), while at u = +/-1e-5 the perturbed
+    // secant rounding destroys the 1e-6 diagonal perturbation (perturbed product > 3.5e-3 >> 1e-7).
+    struct PerturbedCollapseTarget {
+        n_blocks: usize,
+    }
+
+    impl Target for PerturbedCollapseTarget {
+        fn dim(&self) -> usize {
+            1 + 2 * self.n_blocks
+        }
+
+        fn log_density(&self, x: &[f64]) -> f64 {
+            let u = x[0];
+            let diag = 0.999_999 + 1e-6 * u.exp();
+            let off = 0.999_999;
+            let lin = 1e11 * u;
+            let mut lp = -0.5 * u * u;
+            for blk in 0..self.n_blocks {
+                let w0 = x[1 + 2 * blk];
+                let w1 = x[1 + 2 * blk + 1];
+                lp += lin * (w0 + w1) - 0.5 * diag * (w0 * w0 + w1 * w1) - off * w0 * w1;
+            }
+            lp
+        }
+
+        fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
+            let u = x[0];
+            let exp_u = u.exp();
+            let diag = 0.999_999 + 1e-6 * exp_u;
+            let off = 0.999_999;
+            let lin = 1e11 * u;
+            let mut lp = -0.5 * u * u;
+            let mut gu = -u;
+            for blk in 0..self.n_blocks {
+                let i0 = 1 + 2 * blk;
+                let i1 = i0 + 1;
+                let w0 = x[i0];
+                let w1 = x[i1];
+                lp += lin * (w0 + w1) - 0.5 * diag * (w0 * w0 + w1 * w1) - off * w0 * w1;
+                gu += 1e11 * (w0 + w1) - 0.5 * 1e-6 * exp_u * (w0 * w0 + w1 * w1);
+                grad[i0] = lin - (diag * w0 + off * w1);
+                grad[i1] = lin - (off * w0 + diag * w1);
+            }
+            grad[0] = gu;
+            lp
+        }
+    }
+
+    for &(n_blocks, expect_sparse) in &[(8_usize, true), (2_usize, false)] {
+        let b = 2 * n_blocks;
+        let target = PerturbedCollapseTarget { n_blocks };
+        let mut pairs = Vec::new();
+        for blk in 0..n_blocks {
+            let a = 2 * blk;
+            let c = a + 1;
+            pairs.push((a, a));
+            pairs.push((c, c));
+            pairs.push((a, c));
+            pairs.push((c, a));
+        }
+        let colors: Vec<usize> = (0..b).map(|i| i % 2).collect();
+        let spec = SchurCollapseSpec::new(
+            1 + b,
+            (1..=b).collect(),
+            vec![0],
+            pairs,
+            colors,
+            2,
+            vec![0],
+            1,
+            0,
+        )
+        .unwrap();
+        assert_eq!(spec.uses_sparse_plan(), expect_sparse);
+
+        let schur = SchurCollapsedTarget::new_exact_secant(&target, spec);
+        let mut grad = [0.0; 1];
+        let lp = schur.log_density_grad(&[0.0], &mut grad);
+        assert!(
+            lp == f64::NEG_INFINITY && schur.recovery_failures() > 0,
+            "perturbed secant conditioning collapse must be rejected (sparse={expect_sparse}): lp={lp}, grad={grad:?}"
+        );
+    }
+}
+
+#[test]
+fn sparse_and_dense_reject_asymmetric_secant_and_hvp_and_nonfinite_core_grad() {
+    struct AdversarialSparseTarget {
+        b: usize,
+        asymmetric_secant: bool,
+        asymmetric_hvp: bool,
+        nan_core_grad: bool,
+    }
+
+    impl Target for AdversarialSparseTarget {
+        fn dim(&self) -> usize {
+            1 + self.b
+        }
+
+        fn log_density(&self, x: &[f64]) -> f64 {
+            let u = x[0];
+            let mut lp = -0.5 * u * u;
+            for i in 0..self.b {
+                let wi = x[1 + i];
+                lp -= 1.5 * wi * wi;
+                if i + 1 < self.b {
+                    lp -= 0.25 * wi * x[2 + i];
+                }
+            }
+            lp
+        }
+
+        fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
+            let u = x[0];
+            grad[0] = if self.nan_core_grad { f64::NAN } else { -u };
+            for i in 0..self.b {
+                let mut g = -3.0 * x[1 + i];
+                if i > 0 {
+                    g -= 0.25 * x[i];
+                }
+                if i + 1 < self.b {
+                    let c = if self.asymmetric_secant && i == 0 {
+                        0.75 // inconsistent with (1, 0) = 0.25 -> 0.5 discrepancy
+                    } else {
+                        0.25
+                    };
+                    g -= c * x[2 + i];
+                }
+                grad[1 + i] = g;
+            }
+            self.log_density(x)
+        }
+
+        fn log_density_hvp(&self, x: &[f64], v: &[f64], hvp_out: &mut [f64]) -> Option<f64> {
+            hvp_out[0] = -v[0];
+            for i in 0..self.b {
+                let mut hv = -3.0 * v[1 + i];
+                if i > 0 {
+                    hv -= 0.25 * v[i];
+                }
+                if i + 1 < self.b {
+                    let c = if self.asymmetric_hvp && i == 0 {
+                        0.75
+                    } else {
+                        0.25
+                    };
+                    hv -= c * v[2 + i];
+                }
+                hvp_out[1 + i] = hv;
+            }
+            Some(self.log_density(x))
+        }
+    }
+
+    let make_tridiag_spec = |b: usize| {
+        let mut pairs = Vec::new();
+        for i in 0..b {
+            pairs.push((i, i));
+            if i + 1 < b {
+                pairs.push((i, i + 1));
+                pairs.push((i + 1, i));
+            }
+        }
+        let colors: Vec<usize> = (0..b).map(|i| i % 3).collect();
+        SchurCollapseSpec::new(
+            1 + b,
+            (1..=b).collect(),
+            vec![0],
+            pairs,
+            colors,
+            3,
+            vec![],
+            1,
+            0,
+        )
+        .unwrap()
+    };
+
+    // Asymmetric secant rejected on both sparse (b=16) and dense (b=4) paths.
+    for &(b, expect_sparse) in &[(16_usize, true), (4_usize, false)] {
+        let spec = make_tridiag_spec(b);
+        assert_eq!(spec.uses_sparse_plan(), expect_sparse);
+        let t_sec = AdversarialSparseTarget {
+            b,
+            asymmetric_secant: true,
+            asymmetric_hvp: false,
+            nan_core_grad: false,
+        };
+        let s_sec = SchurCollapsedTarget::new_exact_secant(&t_sec, spec.clone());
+        assert_eq!(s_sec.log_density(&[0.2]), f64::NEG_INFINITY);
+
+        let t_hvp = AdversarialSparseTarget {
+            b,
+            asymmetric_secant: false,
+            asymmetric_hvp: true,
+            nan_core_grad: false,
+        };
+        let s_hvp = SchurCollapsedTarget::new(&t_hvp, spec.clone());
+        assert_eq!(s_hvp.log_density(&[0.2]), f64::NEG_INFINITY);
+
+        let t_nan = AdversarialSparseTarget {
+            b,
+            asymmetric_secant: false,
+            asymmetric_hvp: false,
+            nan_core_grad: true,
+        };
+        let s_nan = SchurCollapsedTarget::new_exact_secant(&t_nan, spec);
+        assert_eq!(
+            s_nan.log_density(&[0.2]),
+            f64::NEG_INFINITY,
+            "non-finite core grad must reject log_density even when grad_out is None (sparse={expect_sparse})"
+        );
+    }
+}

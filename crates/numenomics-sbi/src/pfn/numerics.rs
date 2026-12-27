@@ -8,7 +8,7 @@ use faer::linalg::cholesky::llt::factor::{
 use faer::linalg::evd::{ComputeEigenvectors, self_adjoint_evd, self_adjoint_evd_scratch};
 use faer::{Mat, Par, Spec};
 use numenomics_core::simd::dot;
-use numenomics_core::special::{beta_inc, normal_cdf};
+use numenomics_core::special::{beta_inc, lgamma, normal_cdf};
 use std::sync::OnceLock;
 
 const INV_SQRT_3: f64 = 0.577_350_269_189_625_7;
@@ -31,15 +31,15 @@ fn tail_student_t3(x: f64) -> f64 {
     let t = ax * INV_SQRT_3;
     if t <= 1.0 {
         (0.5 - (t.atan() + t / (1.0 + t * t)) * std::f64::consts::FRAC_1_PI).max(0.0)
-    } else if t < 2.0 {
+    } else if t < 1.5 {
         let s = 1.0 / t;
         ((s.atan() - s / (1.0 + s * s)) * std::f64::consts::FRAC_1_PI).max(0.0)
     } else {
         // Convergent alternating series for (atan(s) - s / (1 + s^2)) / pi
         // = (2 * s^3 / pi) * sum_{k=0}^inf (-1)^k * (k + 1) / (2k + 3) * s^{2k}.
-        // Switching at t >= 2.0 (s <= 0.5) avoids cancellation in `atan(s) - s/(1+s^2)`;
-        // 26 Horner terms cover s^2 <= 0.25 to full IEEE-754 f64 accuracy (< 2^-52).
-        const COEFFS: [f64; 26] = [
+        // Switching at t >= 1.5 (s <= 2/3, s^2 <= 4/9) avoids cancellation in
+        // `atan(s) - s/(1+s^2)`; 44 Horner terms give (4/9)^44 < 3.2e-16 accuracy.
+        const COEFFS: [f64; 44] = [
             1.0 / 3.0,
             2.0 / 5.0,
             3.0 / 7.0,
@@ -66,6 +66,24 @@ fn tail_student_t3(x: f64) -> f64 {
             24.0 / 49.0,
             25.0 / 51.0,
             26.0 / 53.0,
+            27.0 / 55.0,
+            28.0 / 57.0,
+            29.0 / 59.0,
+            30.0 / 61.0,
+            31.0 / 63.0,
+            32.0 / 65.0,
+            33.0 / 67.0,
+            34.0 / 69.0,
+            35.0 / 71.0,
+            36.0 / 73.0,
+            37.0 / 75.0,
+            38.0 / 77.0,
+            39.0 / 79.0,
+            40.0 / 81.0,
+            41.0 / 83.0,
+            42.0 / 85.0,
+            43.0 / 87.0,
+            44.0 / 89.0,
         ];
         let s = 1.0 / t;
         let s2 = s * s;
@@ -73,7 +91,7 @@ fn tail_student_t3(x: f64) -> f64 {
         for &c in COEFFS[..COEFFS.len() - 1].iter().rev() {
             poly = c - s2 * poly;
         }
-        (2.0 * std::f64::consts::FRAC_1_PI * s * s2 * poly).max(0.0)
+        ((2.0 * std::f64::consts::FRAC_1_PI) * (s * s2) * poly).max(0.0)
     }
 }
 
@@ -135,19 +153,43 @@ impl TailEvaluator {
                 if x.is_nan() {
                     return f64::NAN;
                 }
-                if x == 0.0 {
+                let ax = x.abs();
+                if ax == 0.0 {
                     return 0.5;
                 }
-                let u = if inv_nu.is_finite() {
-                    x * x * inv_nu
-                } else {
-                    (x * x) / nu
-                };
-                if u.is_infinite() {
+                if ax.is_infinite() {
                     return 0.0;
                 }
-                let z = 1.0 / (1.0 + u);
-                0.5 * beta_inc(a, 0.5, z, u * z)
+                // Fast path when `inv_nu` is finite and `u = x^2 / nu` does not overflow.
+                let u = if inv_nu.is_finite() {
+                    ax * ax * inv_nu
+                } else {
+                    f64::INFINITY
+                };
+                if u.is_finite() && u < 1e18 {
+                    let z = 1.0 / (1.0 + u);
+                    return 0.5 * beta_inc(a, 0.5, z, u * z);
+                }
+                // Overflow-free path for tiny/subnormal `nu` or huge `|x|`:
+                // compute `z = nu / (nu + x^2)` and `1 - z = x^2 / (nu + x^2)` without forming `x^2 / nu`.
+                let (z, one_minus_z) = if ax <= 1.0 {
+                    let x2 = ax * ax;
+                    let denom = nu + x2;
+                    (nu / denom, x2 / denom)
+                } else {
+                    let r = (nu / ax) / ax;
+                    let denom = 1.0 + r;
+                    (r / denom, 1.0 / denom)
+                };
+                if z > 1e-18 {
+                    return 0.5 * beta_inc(a, 0.5, z, one_minus_z);
+                }
+                // For z <= 1e-18 (including when z underflows to 0.0 for subnormal nu),
+                // `2F1(a, 1/2; a + 1; z) = 1 + O(z)` to better than 1e-18 relative error for all a > 0,
+                // and `Gamma(a) * a = Gamma(a + 1)` avoids subnormal `exp(-lgamma(a))` underflow.
+                let ln_z = nu.ln() - 2.0 * ax.ln();
+                let ln_val = a * ln_z + lgamma(a + 0.5) - lgamma(a + 1.0) - lgamma(0.5);
+                (0.5 * ln_val.exp()).min(0.5)
             }
         }
     }
@@ -261,15 +303,30 @@ pub(super) fn tail_beta_reference(x: f64, nu: f64) -> f64 {
     if x.is_nan() {
         return f64::NAN;
     }
-    if x == 0. {
+    let ax = x.abs();
+    if ax == 0. {
         return 0.5;
     }
-    let u = x * x / nu;
-    if u.is_infinite() {
-        return 0.;
+    if ax.is_infinite() {
+        return 0.0;
     }
-    let z = 1. / (1. + u);
-    0.5 * beta_inc(0.5 * nu, 0.5, z, u * z)
+    let (z, one_minus_z) = if ax <= 1.0 {
+        let x2 = ax * ax;
+        let denom = nu + x2;
+        (nu / denom, x2 / denom)
+    } else {
+        let r = (nu / ax) / ax;
+        let denom = 1.0 + r;
+        (r / denom, 1.0 / denom)
+    };
+    let a = 0.5 * nu;
+    if z > 1e-18 {
+        0.5 * beta_inc(a, 0.5, z, one_minus_z)
+    } else {
+        let ln_z = nu.ln() - 2.0 * ax.ln();
+        let ln_val = a * ln_z + lgamma(a + 0.5) - lgamma(a + 1.0) - lgamma(0.5);
+        (0.5 * ln_val.exp()).min(0.5)
+    }
 }
 
 /// Thin QR of a fixed dense normal matrix. Columns are orthonormal, including
@@ -589,34 +646,43 @@ mod fast_runtime_tests {
 
     #[test]
     fn student_t_general_subnormal_df_matches_reference() {
+        // For subnormal positive `nu <= 1e-308` and any `|x| <= 1e10`, `a * |ln(nu / x^2)| < 1e-305`,
+        // so the true mathematical Student-t tail `0.5 * I_z(nu/2, 1/2)` rounds to `0.5` in f64.
         for &df in &[1e-309, 1e-315, f64::MIN_POSITIVE * 0.5] {
             let eval = TailEvaluator::new(Some(df));
-            for &x in &[1e-5, 0.1, 1.0, 10.0] {
+            for &x in &[1e-5, 0.1, 1.0, 10.0, 1e10] {
                 let fast = eval.eval(x);
                 let ref_v = tail_beta_reference(x, df);
                 assert!(
-                    fast.is_finite() && (fast - ref_v).abs() <= 1e-14,
-                    "subnormal df={df:e} mismatch at x={x}: fast={fast:e}, ref={ref_v:e}"
+                    fast.is_finite() && (fast - 0.5).abs() < 1e-14,
+                    "subnormal df={df:e} at x={x:e} collapsed: fast={fast:e} (expected ~0.5)"
+                );
+                assert!(
+                    (fast - ref_v).abs() <= 1e-14,
+                    "subnormal df={df:e} mismatch at x={x:e}: fast={fast:e}, ref={ref_v:e}"
                 );
             }
-            assert!(
-                eval.eval(1e-5) > 0.4,
-                "subnormal df={df:e} at x=1e-5 must not collapse to 0"
-            );
         }
+        // Normal df with huge x must match exact asymptotic decay without overflowing x^2.
+        let eval_25 = TailEvaluator::new(Some(2.5));
+        let tail_1e10 = eval_25.eval(1e10);
         assert!(
-            TailEvaluator::new(Some(1e-309)).eval(0.1) > 0.4,
-            "subnormal df=1e-309 at x=0.1 must not collapse to 0"
+            (tail_1e10 - 7.193_397_190_831_77e-26).abs() < 1e-37,
+            "t(2.5) at x=1e10 unexpected value: {tail_1e10:e}"
         );
     }
 
     #[test]
     fn student_t3_monotonic_across_branch_boundaries() {
-        // Adjacent inputs around the old t=10 boundary and current t=1, t=2 boundaries.
+        // Adjacent inputs around old/current branch boundaries (t=1, t=1.5, t=2, t=10) and Horner probe.
         let pairs = [
             (17.320_508_075_688_74_f64, 17.320_508_075_688_743_f64),
+            (3.464_101_615_137_751_3_f64, 3.464_101_615_137_751_7_f64),
+            (4.000_000_000_000_23_f64, 4.000_000_000_000_23_f64.next_up()),
             ((1.0 / INV_SQRT_3).next_down(), 1.0 / INV_SQRT_3),
             (1.0 / INV_SQRT_3, (1.0 / INV_SQRT_3).next_up()),
+            ((1.5 / INV_SQRT_3).next_down(), 1.5 / INV_SQRT_3),
+            (1.5 / INV_SQRT_3, (1.5 / INV_SQRT_3).next_up()),
             ((2.0 / INV_SQRT_3).next_down(), 2.0 / INV_SQRT_3),
             (2.0 / INV_SQRT_3, (2.0 / INV_SQRT_3).next_up()),
         ];
