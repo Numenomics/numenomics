@@ -403,12 +403,13 @@ def _constant_div(a: float, b: float) -> float:
 def _constant_pow(a: float, b: float) -> float:
     if isinstance(a, int) and isinstance(b, int) and 0 <= b <= 1024:
         return a**b
+    infinity = math.copysign(math.inf, a) if b % 2 == 1 else math.inf
     if a == 0 and b < 0:
-        return math.inf
+        return infinity
     try:
         return math.pow(a, b)
     except OverflowError:
-        return math.inf if a > 0 else math.nan
+        return infinity
 
 
 def _constant_sigmoid(a: float) -> float:
@@ -1246,6 +1247,10 @@ class _PyMcTranslator:
         wrap around, and its value then even depends on how PyTensor rewrites the graph.
         """
         dtype = str(var.dtype)
+        if "int" in dtype and _is_op(node, "pow"):
+            exponent = self._constant(node.args[1])
+            if exponent is None or exponent < 0:  # PyTensor rounds `n ** -1` to 0
+                raise NotImplementedError("cannot translate a negative integer power")
         value = self._constant(node)
         if dtype == "float64" or (value is not None and _fits_dtype(value, dtype)):
             return node
@@ -1254,10 +1259,6 @@ class _PyMcTranslator:
                 f"cannot translate {dtype} arithmetic that `.num` does in double precision; "
                 "use float64 data and constants, and `pytensor.config.floatX = 'float64'`"
             )
-        if _is_op(node, "pow"):
-            exponent = self._constant(node.args[1])
-            if exponent is None or exponent < 0:  # PyTensor rounds `n ** -1` to 0
-                raise NotImplementedError("cannot translate a negative integer power")
         return node
 
     @staticmethod

@@ -9,6 +9,7 @@ from typing import Any
 
 from numenomics.import_pymc import (
     _CONSTANT_FNS,
+    _CONSTANT_OPS,
     _UNARY_FNS,
     PyMcData,
     PyMcDeterministic,
@@ -61,6 +62,24 @@ class TestConstants(unittest.TestCase):
                 with self.subTest(name=name, arg=arg):
                     got = _CONSTANT_FNS[name](arg)
                     self.assertTrue(got == want or abs(got - want) <= 1e-12 * abs(want), got)
+
+
+    def test_overflowing_power_keeps_its_sign(self) -> None:
+        inf = float("inf")
+        cases = [
+            (-1e200, 2, inf),
+            (-1e200, 3, -inf),
+            (-1e200, 3.0, -inf),
+            (1e200, 3, inf),
+            (0.0, -1, inf),
+            (-0.0, -3, -inf),
+            (-0.0, -2, inf),
+            (-1e200, -3, 0.0),
+            (-2, 3, -8),
+        ]
+        for base, exponent, want in cases:
+            with self.subTest(base=base, exponent=exponent):
+                self.assertEqual(_CONSTANT_OPS["pow"](base, exponent), want)
 
 
 class ModelTestCase(unittest.TestCase):
@@ -510,6 +529,13 @@ class TestLivePyMc(ModelTestCase):
 
         # PyTensor rounds `n ** -1` to 0.
         self.assert_not_translated(lambda: power(-1), NotImplementedError, "power", 3 * -0.9189385)
+        for base in (1, 2):
+            with self.subTest(base=base):
+                self.assert_not_translated(
+                    lambda: pm.Normal("y", pt.as_tensor(np.int32(base)) ** -1, 1),
+                    NotImplementedError,
+                    "negative integer power",
+                )
         with pm.Model(coords={"Obs": range(3)}) as model:
             power(2)
         self.assertIn("normal(n[i] ^ 2, 1)", self.num(model))
@@ -671,6 +697,12 @@ class TestLivePyMc(ModelTestCase):
             lambda: pm.Bernoulli("y", p=pt.sin(0.0), observed=zeros, dims="Obs"),
             lambda: pm.Bernoulli("y", p=pt.cos(0.0), observed=ones, dims="Obs"),
             lambda: pm.Bernoulli("y", p=pm.math.logit(0.5), observed=zeros, dims="Obs"),
+            lambda: pm.Bernoulli(
+                "y", p=1 + 1 / (pt.as_tensor(-1e200) ** 2), observed=ones, dims="Obs"
+            ),
+            lambda: pm.Bernoulli(
+                "y", p=1 + 1 / (pt.as_tensor(-1e200) ** 3), observed=ones, dims="Obs"
+            ),
             lambda: pm.Bernoulli(
                 "y", p=pt.cast(pt.as_tensor(1.0) - 1e-12, "float32"), observed=ones, dims="Obs"
             ),
