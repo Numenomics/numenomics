@@ -3417,3 +3417,462 @@ fn weighted_particles_strided_zero_copy_view_and_refcount_safety() {
     let free_rc = unsafe { numenomics_oracle_free(oracle, &raw mut err) };
     assert_eq!(free_rc, NUMENOMICS_OK);
 }
+
+#[test]
+#[allow(clippy::too_many_lines, clippy::cast_precision_loss)]
+fn ffi_run_cascade_v08_3d_standard_normal() {
+    use numenomics_ffi::numenomics_run_cascade;
+
+    unsafe extern "C" fn std_normal_3d_lp(
+        _ctx: *mut c_void,
+        theta: *const f64,
+        dim: usize,
+        out_lp: *mut f64,
+        _err_buf: *mut u8,
+        _err_buf_len: usize,
+        _err_written: *mut usize,
+    ) -> c_int {
+        // SAFETY: `theta` points to `dim` readable doubles and `out_lp` is writable.
+        let xs = unsafe { std::slice::from_raw_parts(theta, dim) };
+        let sq: f64 = xs.iter().map(|&x| x * x).sum();
+        // SAFETY: `out_lp` is valid.
+        unsafe {
+            *out_lp = -0.5 * sq;
+        }
+        NUMENOMICS_EVAL_OK
+    }
+
+    unsafe extern "C" fn std_normal_3d_lpg(
+        _ctx: *mut c_void,
+        theta: *const f64,
+        dim: usize,
+        out_lp: *mut f64,
+        out_grad: *mut f64,
+        _err_buf: *mut u8,
+        _err_buf_len: usize,
+        _err_written: *mut usize,
+    ) -> c_int {
+        // SAFETY: `theta` spans `dim` readable elements.
+        let xs = unsafe { std::slice::from_raw_parts(theta, dim) };
+        // SAFETY: `out_grad` spans `dim` writable elements.
+        let gs = unsafe { std::slice::from_raw_parts_mut(out_grad, dim) };
+        let mut sq = 0.0;
+        for (i, &x) in xs.iter().enumerate() {
+            sq += x * x;
+            gs[i] = -x;
+        }
+        // SAFETY: `out_lp` is valid.
+        unsafe {
+            *out_lp = -0.5 * sq;
+        }
+        NUMENOMICS_EVAL_OK
+    }
+
+    unsafe extern "C" fn count_retain(ctx: *mut c_void) -> c_int {
+        // SAFETY: `ctx` points to a live `(AtomicUsize, AtomicUsize)` for the test duration.
+        let (retains, _) = unsafe { &*(ctx.cast::<(AtomicUsize, AtomicUsize)>()) };
+        retains.fetch_add(1, Ordering::SeqCst);
+        0
+    }
+    unsafe extern "C" fn count_release(ctx: *mut c_void) {
+        // SAFETY: `ctx` points to a live `(AtomicUsize, AtomicUsize)` for the test duration.
+        let (_, releases) = unsafe { &*(ctx.cast::<(AtomicUsize, AtomicUsize)>()) };
+        releases.fetch_add(1, Ordering::SeqCst);
+    }
+
+    let mut ctx_counts = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let vtable = NumenomicsOracleVTable {
+        struct_size: size_of::<NumenomicsOracleVTable>(),
+        abi_version: NUMENOMICS_ABI_VERSION,
+        affinity: NUMENOMICS_AFFINITY_CONCURRENT_WORKERS,
+        capabilities: (CapabilitySet::LOG_DENSITY | CapabilitySet::GRAD).bits(),
+        dim: 3,
+        normalization: NUMENOMICS_NORM_EXACT,
+        reference_measure: NUMENOMICS_MEASURE_LEBESGUE,
+        context: (&raw mut ctx_counts).cast::<c_void>(),
+        retain_context: Some(count_retain),
+        release_context: Some(count_release),
+        log_density: Some(std_normal_3d_lp),
+        log_density_grad: Some(std_normal_3d_lpg),
+        log_density_hvp: None,
+        log_density_hessian: None,
+    };
+
+    let mut oracle: *mut NumenomicsOracle = ptr::null_mut();
+    let mut err: *mut NumenomicsError = ptr::null_mut();
+    // SAFETY: Stack pointers are valid.
+    let rc_reg =
+        unsafe { numenomics_oracle_register(&raw const vtable, &raw mut oracle, &raw mut err) };
+    assert_eq!(rc_reg, NUMENOMICS_OK);
+    assert!(!oracle.is_null());
+
+    let n_chains = 4_usize;
+    let n_draws = 200_usize;
+    let mut res: *mut NumenomicsResult = ptr::null_mut();
+    let mut summary_ptr: *mut c_char = ptr::null_mut();
+    // SAFETY: `oracle` is valid and all out pointers are writable.
+    let rc = unsafe {
+        numenomics_run_cascade(
+            oracle,
+            n_chains,
+            100,
+            n_draws,
+            0,
+            2026_0189,
+            0,
+            &raw mut res,
+            &raw mut summary_ptr,
+            &raw mut err,
+        )
+    };
+    assert_eq!(rc, NUMENOMICS_OK);
+    assert!(!res.is_null());
+    assert!(!summary_ptr.is_null());
+
+    // SAFETY: `summary_ptr` is a NUL-terminated UTF-8 string allocated by `numenomics_run_cascade`.
+    let json_text = unsafe { CStr::from_ptr(summary_ptr).to_string_lossy().into_owned() };
+    let summary: serde_json::Value = serde_json::from_str(&json_text).expect("valid summary json");
+    assert_eq!(
+        summary["engine"],
+        serde_json::json!("cascade-0.8"),
+        "summary={json_text}"
+    );
+    assert_eq!(
+        summary["route"],
+        serde_json::json!("Cascade"),
+        "summary={json_text}"
+    );
+    assert_eq!(summary["n_chains"], serde_json::json!(n_chains));
+    assert_eq!(summary["n_draws"], serde_json::json!(n_draws));
+    assert!(summary["eval_count"].as_u64().unwrap_or(0) > 0);
+
+    let mut view = NumenomicsBufferView {
+        ptr: ptr::null(),
+        shape: [0; 3],
+        strides: [0; 3],
+        owner: ptr::null_mut(),
+        release: None,
+    };
+    // SAFETY: `res` and `view` are valid pointers.
+    let rc_view = unsafe { numenomics_result_draws_view(res, &raw mut view, &raw mut err) };
+    assert_eq!(rc_view, NUMENOMICS_OK);
+    assert_eq!(view.shape, [n_draws, n_chains, 3]);
+
+    let total_per_param = (n_draws * n_chains) as f64;
+    for p in 0..3 {
+        let mut sum = 0.0;
+        let mut sum_sq = 0.0;
+        for c in 0..n_chains {
+            for d in 0..n_draws {
+                let off = d * view.strides[0] + c * view.strides[1] + p * view.strides[2];
+                // SAFETY: `off` is in-bounds of the exported `[n_draws, n_chains, 3]` view.
+                let val = unsafe { *view.ptr.add(off) };
+                assert!(val.is_finite());
+                sum += val;
+                sum_sq += val * val;
+            }
+        }
+        let mean = sum / total_per_param;
+        let sd = (sum_sq / total_per_param - mean * mean).max(0.0).sqrt();
+        assert!(mean.abs() < 0.25, "param {p} mean {mean} too far from 0.0");
+        assert!(
+            (sd - 1.0).abs() < 0.25,
+            "param {p} sd {sd} too far from 1.0"
+        );
+    }
+
+    // SAFETY: Free all handles allocated by numenomics-ffi.
+    unsafe {
+        numenomics_buffer_view_release(&raw mut view);
+        numenomics_string_free(summary_ptr);
+        numenomics_result_free(res);
+        assert_eq!(
+            ctx_counts.1.load(Ordering::SeqCst),
+            0,
+            "context must stay retained until numenomics_oracle_free"
+        );
+        assert_eq!(numenomics_oracle_free(oracle, &raw mut err), NUMENOMICS_OK);
+    }
+    assert_eq!(ctx_counts.0.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        ctx_counts.1.load(Ordering::SeqCst),
+        1,
+        "ConcurrentWorkers Cascade must not leak FfiContextGuard into worker TLS"
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn ffi_run_cascade_v08_caller_thread_only_with_evidence() {
+    use numenomics_ffi::{
+        NUMENOMICS_ABI_VERSION, NUMENOMICS_AFFINITY_CALLER_THREAD_ONLY,
+        NUMENOMICS_CASCADE_REQUEST_EVIDENCE, NUMENOMICS_EVAL_OK, NUMENOMICS_MEASURE_LEBESGUE,
+        NUMENOMICS_NORM_EXACT, NUMENOMICS_OK, NumenomicsError, NumenomicsOracle,
+        NumenomicsOracleVTable, NumenomicsResult, numenomics_oracle_free,
+        numenomics_oracle_register, numenomics_result_free, numenomics_run_cascade,
+        numenomics_string_free,
+    };
+
+    unsafe extern "C" fn std_normal_2d_lp(
+        _ctx: *mut c_void,
+        x: *const f64,
+        dim: usize,
+        out_lp: *mut f64,
+        _err_buf: *mut u8,
+        _err_buf_len: usize,
+        _err_written: *mut usize,
+    ) -> c_int {
+        // SAFETY: Caller passes valid `x[..dim]`.
+        let xs = unsafe { std::slice::from_raw_parts(x, dim) };
+        let sq: f64 = xs.iter().map(|v| v * v).sum();
+        // SAFETY: Caller passes writable `out_lp`.
+        unsafe {
+            *out_lp = -0.5 * sq;
+        }
+        NUMENOMICS_EVAL_OK
+    }
+
+    unsafe extern "C" fn std_normal_2d_lpg(
+        _ctx: *mut c_void,
+        x: *const f64,
+        dim: usize,
+        out_lp: *mut f64,
+        out_grad: *mut f64,
+        _err_buf: *mut u8,
+        _err_buf_len: usize,
+        _err_written: *mut usize,
+    ) -> c_int {
+        // SAFETY: Caller passes valid `x[..dim]`.
+        let xs = unsafe { std::slice::from_raw_parts(x, dim) };
+        // SAFETY: Caller passes writable `out_grad[..dim]`.
+        let g = unsafe { std::slice::from_raw_parts_mut(out_grad, dim) };
+        let mut sq = 0.0;
+        for (xi, gi) in xs.iter().zip(g.iter_mut()) {
+            sq += xi * xi;
+            *gi = -*xi;
+        }
+        // SAFETY: Caller passes writable `out_lp`.
+        unsafe {
+            *out_lp = -0.5 * sq;
+        }
+        NUMENOMICS_EVAL_OK
+    }
+
+    unsafe extern "C" fn noop_retain(_ctx: *mut c_void) -> c_int {
+        0
+    }
+    unsafe extern "C" fn noop_release(_ctx: *mut c_void) {}
+
+    let mut dummy_ctx = 0_u8;
+    let vtable = NumenomicsOracleVTable {
+        struct_size: size_of::<NumenomicsOracleVTable>(),
+        abi_version: NUMENOMICS_ABI_VERSION,
+        affinity: NUMENOMICS_AFFINITY_CALLER_THREAD_ONLY,
+        capabilities: (CapabilitySet::LOG_DENSITY | CapabilitySet::GRAD).bits(),
+        dim: 2,
+        normalization: NUMENOMICS_NORM_EXACT,
+        reference_measure: NUMENOMICS_MEASURE_LEBESGUE,
+        context: (&raw mut dummy_ctx).cast::<c_void>(),
+        retain_context: Some(noop_retain),
+        release_context: Some(noop_release),
+        log_density: Some(std_normal_2d_lp),
+        log_density_grad: Some(std_normal_2d_lpg),
+        log_density_hvp: None,
+        log_density_hessian: None,
+    };
+
+    let mut oracle: *mut NumenomicsOracle = ptr::null_mut();
+    let mut err: *mut NumenomicsError = ptr::null_mut();
+    // SAFETY: Stack pointers are valid.
+    let rc_reg =
+        unsafe { numenomics_oracle_register(&raw const vtable, &raw mut oracle, &raw mut err) };
+    assert_eq!(rc_reg, NUMENOMICS_OK);
+    assert!(!oracle.is_null());
+
+    let mut res: *mut NumenomicsResult = ptr::null_mut();
+    let mut summary_ptr: *mut c_char = ptr::null_mut();
+    // SAFETY: `oracle` is valid and all out pointers are writable.
+    let rc = unsafe {
+        numenomics_run_cascade(
+            oracle,
+            2,
+            60,
+            80,
+            0,
+            2026_0190,
+            NUMENOMICS_CASCADE_REQUEST_EVIDENCE,
+            &raw mut res,
+            &raw mut summary_ptr,
+            &raw mut err,
+        )
+    };
+    assert_eq!(
+        rc, NUMENOMICS_OK,
+        "CallerThreadOnly + evidence must execute strictly on caller thread without WrongThread"
+    );
+    assert!(!res.is_null());
+    assert!(!summary_ptr.is_null());
+
+    // SAFETY: `summary_ptr` is a NUL-terminated UTF-8 string allocated by `numenomics_run_cascade`.
+    let json_text = unsafe { CStr::from_ptr(summary_ptr).to_string_lossy().into_owned() };
+    let summary: serde_json::Value = serde_json::from_str(&json_text).expect("valid summary json");
+    assert_eq!(summary["engine"], serde_json::json!("cascade-0.8"));
+    assert!(
+        summary["log_evidence"].as_f64().is_some_and(f64::is_finite),
+        "expected finite log_evidence in {json_text}"
+    );
+
+    // SAFETY: Free all handles allocated by numenomics-ffi.
+    unsafe {
+        numenomics_string_free(summary_ptr);
+        numenomics_result_free(res);
+        assert_eq!(numenomics_oracle_free(oracle, &raw mut err), NUMENOMICS_OK);
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn ffi_run_cascade_v08_concurrent_propagates_fatal_errors() {
+    use numenomics_ffi::{
+        NUMENOMICS_ABI_VERSION, NUMENOMICS_AFFINITY_CONCURRENT_WORKERS, NUMENOMICS_ERR_ORACLE_EVAL,
+        NUMENOMICS_EVAL_HOST_EXCEPTION, NUMENOMICS_EVAL_INTERRUPTED, NUMENOMICS_MEASURE_LEBESGUE,
+        NUMENOMICS_NORM_EXACT, NUMENOMICS_OK, NumenomicsError, NumenomicsOracle,
+        NumenomicsOracleVTable, NumenomicsResult, numenomics_oracle_free,
+        numenomics_oracle_register, numenomics_run_cascade,
+    };
+
+    struct FatalCtx {
+        status: c_int,
+        msg: &'static [u8],
+        releases: AtomicUsize,
+    }
+
+    unsafe extern "C" fn fatal_lp(
+        ctx: *mut c_void,
+        _x: *const f64,
+        _dim: usize,
+        _out_lp: *mut f64,
+        err_buf: *mut u8,
+        err_buf_len: usize,
+        err_written: *mut usize,
+    ) -> c_int {
+        // SAFETY: `ctx` points to a live `FatalCtx`; `err_buf` and `err_written` are valid.
+        let c = unsafe { &*(ctx.cast::<FatalCtx>()) };
+        let n = c.msg.len().min(err_buf_len);
+        // SAFETY: `err_buf` has capacity `err_buf_len >= n`.
+        unsafe {
+            ptr::copy_nonoverlapping(c.msg.as_ptr(), err_buf, n);
+            *err_written = n;
+        }
+        c.status
+    }
+
+    unsafe extern "C" fn fatal_lpg(
+        ctx: *mut c_void,
+        x: *const f64,
+        dim: usize,
+        out_lp: *mut f64,
+        _out_grad: *mut f64,
+        err_buf: *mut u8,
+        err_buf_len: usize,
+        err_written: *mut usize,
+    ) -> c_int {
+        // SAFETY: Forward to `fatal_lp` with identical valid pointers.
+        unsafe { fatal_lp(ctx, x, dim, out_lp, err_buf, err_buf_len, err_written) }
+    }
+
+    unsafe extern "C" fn fatal_retain(_ctx: *mut c_void) -> c_int {
+        0
+    }
+
+    unsafe extern "C" fn fatal_release(ctx: *mut c_void) {
+        // SAFETY: `ctx` points to a live `FatalCtx`.
+        let c = unsafe { &*(ctx.cast::<FatalCtx>()) };
+        c.releases.fetch_add(1, Ordering::SeqCst);
+    }
+
+    for (eval_status, expected_rc, msg, expected_substr) in [
+        (
+            NUMENOMICS_EVAL_HOST_EXCEPTION,
+            NUMENOMICS_ERR_ORACLE_EVAL,
+            b"boom from concurrent host".as_slice(),
+            "boom from concurrent host",
+        ),
+        (
+            NUMENOMICS_EVAL_INTERRUPTED,
+            NUMENOMICS_ERR_ORACLE_EVAL,
+            b"user interrupted".as_slice(),
+            "cancel",
+        ),
+    ] {
+        let mut ctx = FatalCtx {
+            status: eval_status,
+            msg,
+            releases: AtomicUsize::new(0),
+        };
+        let vtable = NumenomicsOracleVTable {
+            struct_size: size_of::<NumenomicsOracleVTable>(),
+            abi_version: NUMENOMICS_ABI_VERSION,
+            affinity: NUMENOMICS_AFFINITY_CONCURRENT_WORKERS,
+            capabilities: (CapabilitySet::LOG_DENSITY | CapabilitySet::GRAD).bits(),
+            dim: 2,
+            normalization: NUMENOMICS_NORM_EXACT,
+            reference_measure: NUMENOMICS_MEASURE_LEBESGUE,
+            context: (&raw mut ctx).cast::<c_void>(),
+            retain_context: Some(fatal_retain),
+            release_context: Some(fatal_release),
+            log_density: Some(fatal_lp),
+            log_density_grad: Some(fatal_lpg),
+            log_density_hvp: None,
+            log_density_hessian: None,
+        };
+
+        let mut oracle: *mut NumenomicsOracle = ptr::null_mut();
+        let mut err: *mut NumenomicsError = ptr::null_mut();
+        // SAFETY: Stack pointers are valid.
+        let rc_reg =
+            unsafe { numenomics_oracle_register(&raw const vtable, &raw mut oracle, &raw mut err) };
+        assert_eq!(rc_reg, NUMENOMICS_OK);
+        assert!(!oracle.is_null());
+
+        let mut res: *mut NumenomicsResult = ptr::null_mut();
+        let mut summary_ptr: *mut c_char = ptr::null_mut();
+        // SAFETY: `oracle` is valid and all out pointers are writable.
+        let rc = unsafe {
+            numenomics_run_cascade(
+                oracle,
+                4,
+                20,
+                20,
+                0,
+                2026_0191,
+                0,
+                &raw mut res,
+                &raw mut summary_ptr,
+                &raw mut err,
+            )
+        };
+        assert_eq!(
+            rc, expected_rc,
+            "fatal ConcurrentWorkers callback status={eval_status} must propagate rc={expected_rc}"
+        );
+        assert!(res.is_null());
+        assert!(summary_ptr.is_null());
+        let (err_code, err_msg) = read_and_free_error(err);
+        assert_eq!(err_code, expected_rc);
+        assert!(
+            err_msg.to_ascii_lowercase().contains(expected_substr),
+            "expected `{expected_substr}` in error message `{err_msg}`"
+        );
+
+        // SAFETY: `oracle` is valid and has no leaked worker TLS references.
+        unsafe {
+            assert_eq!(numenomics_oracle_free(oracle, &raw mut err), NUMENOMICS_OK);
+        }
+        assert_eq!(
+            ctx.releases.load(Ordering::SeqCst),
+            1,
+            "context must be released immediately after fatal ConcurrentWorkers error"
+        );
+    }
+}

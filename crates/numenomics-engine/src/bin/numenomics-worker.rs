@@ -36,6 +36,7 @@ use std::process;
 #[cfg(unix)]
 use std::sync::{Arc, Mutex};
 
+use numenomics_engine::cascade::target::{SyncHvpOracleTarget, Target};
 use numenomics_engine::cascade::v05::{
     CascadeKernel, CascadeRunConfig, CascadeRunOutput, run_cascade as run_cascade_v05,
 };
@@ -45,9 +46,6 @@ use numenomics_engine::ir::ModelGraph;
 use numenomics_engine::native_cascade::{CascadeRegime, NativeCascadeSession, NativeRunConfig};
 use numenomics_engine::stan::{BridgeStanConfig, BridgeStanOracle, NonThreadedPolicy};
 use numenomics_engine::stan_lift::{StanSource, lift_stan_model};
-use numenomics_engine::vnext::target::{SyncHvpOracleTarget, Target};
-#[cfg(unix)]
-use numenomics_vnext::{HardwareProfile, ModelInput, UserContract, infer as infer_vnext};
 use serde::Deserialize;
 
 #[cfg(unix)]
@@ -446,6 +444,7 @@ impl BrokerConn {
 
 #[cfg(unix)]
 struct BrokerOracle {
+    #[allow(dead_code)]
     scalar_gradients: bool,
     dim: usize,
     conn: Mutex<BrokerConn>,
@@ -489,6 +488,7 @@ impl BrokerOracle {
 
     /// Evaluate a flat row-major `[n_rows, dim]` batch of gradients in a single `TAG_OP_GRAD_BATCH`
     /// roundtrip (falling back to scalar `query` only when `scalar_gradients` is enabled).
+    #[allow(dead_code)]
     fn eval_grad_batch(
         &self,
         xs_flat: &[f64],
@@ -531,6 +531,7 @@ impl BrokerOracle {
 
     /// Evaluate a flat row-major `[n_rows, dim]` batch of log-densities in a single
     /// `TAG_OP_DENSITY_BATCH` roundtrip.
+    #[allow(dead_code)]
     fn eval_density_batch(&self, xs_flat: &[f64], n_rows: usize, out_lps: &mut [f64]) {
         debug_assert_eq!(xs_flat.len(), n_rows * self.dim);
         debug_assert_eq!(out_lps.len(), n_rows);
@@ -577,60 +578,6 @@ impl Target for BrokerOracle {
     }
     fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
         self.query(x, grad)
-    }
-}
-
-#[cfg(unix)]
-impl cascade_next::Density for BrokerOracle {
-    fn evaluate(&self, x: &[f64], gradient: Option<&mut [f64]>) -> f64 {
-        match gradient {
-            Some(g) => self.query(x, g),
-            None => self.query(x, &mut []),
-        }
-    }
-
-    fn gradients(&self, rows: &[Vec<f64>]) -> Vec<(f64, Vec<f64>)> {
-        if rows.is_empty() {
-            return Vec::new();
-        }
-        if self.scalar_gradients {
-            return rows
-                .iter()
-                .map(|x| {
-                    let mut grad = vec![0.0; self.dim];
-                    let lp = self.query(x, &mut grad);
-                    (lp, grad)
-                })
-                .collect();
-        }
-        let n = rows.len();
-        let mut flat = Vec::with_capacity(n * self.dim);
-        for r in rows {
-            flat.extend_from_slice(r);
-        }
-        let mut lps = vec![0.0; n];
-        let mut grads = vec![0.0; n * self.dim];
-        self.eval_grad_batch(&flat, n, &mut lps, &mut grads);
-        lps.into_iter()
-            .zip(grads.chunks_exact(self.dim).map(<[f64]>::to_vec))
-            .collect()
-    }
-
-    fn log_densities(&self, rows: &[Vec<f64>]) -> Vec<f64> {
-        if rows.is_empty() {
-            return Vec::new();
-        }
-        if self.scalar_gradients || env::var_os("CASCADE_SCALAR").is_some() {
-            return rows.iter().map(|x| self.query(x, &mut [])).collect();
-        }
-        let n = rows.len();
-        let mut flat = Vec::with_capacity(n * self.dim);
-        for r in rows {
-            flat.extend_from_slice(r);
-        }
-        let mut lps = vec![0.0; n];
-        self.eval_density_batch(&flat, n, &mut lps);
-        lps
     }
 }
 
@@ -797,33 +744,6 @@ mod broker_framing_tests {
     }
 }
 #[cfg(unix)]
-fn encode_approx_v1(draws: &[Vec<f64>], dim: usize, limit: usize) -> Result<Vec<u8>, String> {
-    let n = draws.len().min(limit);
-    if n < 2 {
-        return Err("need at least 2 draws".to_string());
-    }
-    if draws
-        .iter()
-        .any(|r| r.len() != dim || !r.iter().all(|x| x.is_finite()))
-    {
-        return Err("invalid draws".to_string());
-    }
-    let mut payload = Vec::with_capacity(12 + n * dim * 8);
-    payload.extend_from_slice(&(n as u32).to_le_bytes());
-    payload.extend_from_slice(&(dim as u32).to_le_bytes());
-    payload.extend_from_slice(&0u32.to_le_bytes()); // has_lw = 0
-    for i in 0..n {
-        let row = if n == 1 {
-            0
-        } else {
-            i * (draws.len() - 1) / (n - 1)
-        };
-        payload.extend_from_slice(&bytes_from_f64_slice(&draws[row]));
-    }
-    Ok(payload)
-}
-
-#[cfg(unix)]
 fn encode_approx_v1_flat(
     flat: &[f64],
     n_total: usize,
@@ -937,8 +857,7 @@ fn encode_v2_abstain(reason: &str, diagnostics: &impl serde::Serialize) -> Resul
     Ok(payload)
 }
 fn usage() -> String {
-    "usage: numenomics-worker shell-audit <affine|shell|cloud> <seed> <dim>\n\
-     | numenomics-worker --broker-fd <fd> --dim <dim> [--arm <arm>] [--config <path.json>] [--scalar-gradients] [--threads <k>]\n\
+    "usage: numenomics-worker --broker-fd <fd> --dim <dim> [--arm <arm>] [--config <path.json>] [--scalar-gradients] [--threads <k>]\n\
      | numenomics-worker <fd> <dim> [--scalar-gradients] [--arm <arm>] [--config <path.json>] [--threads <k>]\n\
      | numenomics-worker --bridgestan-so <path.so> [--data <data.json>] --max-draws <N> --max-evals <B> [--max-seconds <S>] [--seed <u64>] [--n-chains <C>] [--threads <k>] [--config <path.json>] [--trace <dir>] --out <out_v2.bin>\n\
      | numenomics-worker (--num-model <path.num> | --stan-import <path.stan>) [--regime native|ported|blackbox] [--data <data.json>] [--rebase-1based a,b] [--with-evidence] --max-draws <N> --max-evals <B> [--max-seconds <S>] [--seed <u64>] [--n-chains <C>] [--threads <k>] [--config <path.json>] --out <out_v2.bin>"
@@ -961,11 +880,6 @@ fn parse_f64(s: &str, name: &str) -> Result<f64, String> {
 
 #[derive(Default)]
 struct Args {
-    shell_audit: bool,
-    shell_arm: Option<String>,
-    shell_seed: Option<u64>,
-    shell_dim: Option<usize>,
-
     broker_fd: Option<i32>,
     dim: Option<usize>,
     arm: Option<String>,
@@ -997,22 +911,6 @@ struct Args {
 fn parse_args(argv: &[String]) -> Result<Args, String> {
     if argv.is_empty() {
         return Err(usage());
-    }
-    if argv[0] == "shell-audit" {
-        // Mode C: shell-audit <affine|shell|cloud> <seed> <dim>
-        if argv.len() != 4 {
-            return Err(
-                "usage: numenomics-worker shell-audit <affine|shell|cloud> <seed> <dim>"
-                    .to_string(),
-            );
-        }
-        return Ok(Args {
-            shell_audit: true,
-            shell_arm: Some(argv[1].clone()),
-            shell_seed: Some(parse_u64(&argv[2], "seed")?),
-            shell_dim: Some(parse_usize(&argv[3], "dim")?),
-            ..Args::default()
-        });
     }
 
     let mut out = Args::default();
@@ -1180,46 +1078,7 @@ fn load_config(path: &Option<PathBuf>) -> Result<WorkerConfig, String> {
     let bytes = fs::read(path).map_err(|e| format!("read config {}: {e}", path.display()))?;
     serde_json::from_slice(&bytes).map_err(|e| format!("parse config {}: {e}", path.display()))
 }
-fn run_shell_audit(arm: &str, seed: u64, dim: usize) -> Result<(), Box<dyn std::error::Error>> {
-    let arm = match arm {
-        "affine" => cascade_next::ShellFit::Affine,
-        "shell" => cascade_next::ShellFit::Conditional,
-        "cloud" => cascade_next::ShellFit::Cloud,
-        _ => return Err("unknown fit".into()),
-    };
-    if !(1..=128).contains(&dim) {
-        return Err("invalid dimension".into());
-    }
-    let mut input = Vec::new();
-    io::stdin().read_to_end(&mut input)?;
-    if !input.len().is_multiple_of(8 * dim) {
-        return Err("partial row".into());
-    }
-    let pilot: Vec<Vec<f64>> = input
-        .chunks_exact(8 * dim)
-        .map(|row| {
-            row.chunks_exact(8)
-                .map(|v| f64::from_le_bytes(v.try_into().expect("chunk")))
-                .collect()
-        })
-        .collect();
-    let plan = cascade_next::shell_plan(&pilot, seed, arm).map_err(|_| "invalid pilot")?;
-    let mut out = io::BufWriter::new(io::stdout().lock());
-    for x in [plan.slope, plan.curvature]
-        .iter()
-        .chain(&plan.mean)
-        .chain(&plan.covariance)
-    {
-        out.write_all(&x.to_le_bytes())?;
-    }
-    for (i, row) in plan.proposals.iter().enumerate() {
-        for x in row.iter().chain([&plan.scores[i], &plan.log_uniforms[i]]) {
-            out.write_all(&x.to_le_bytes())?;
-        }
-    }
-    out.flush()?;
-    Ok(())
-}
+
 #[cfg(unix)]
 fn selected_arm(args: &Args, cfg: &WorkerConfig) -> String {
     args.arm
@@ -1228,9 +1087,8 @@ fn selected_arm(args: &Args, cfg: &WorkerConfig) -> String {
         .unwrap_or_else(|| "cascade".to_string())
 }
 
-#[cfg(unix)]
-fn is_legacy_cascade_arm(arm: &str) -> bool {
-    matches!(
+fn removed_legacy_arm_error(arm: &str) -> Option<String> {
+    if matches!(
         arm,
         "v03"
             | "refresh"
@@ -1259,247 +1117,15 @@ fn is_legacy_cascade_arm(arm: &str) -> bool {
             | "quadratic"
             | "oblique"
             | "warp"
-    )
-}
-
-#[cfg(unix)]
-fn run_legacy_arm(
-    oracle: &Arc<BrokerOracle>,
-    dim: usize,
-    limit: usize,
-    max_evals: usize,
-    seed: u64,
-    arm: &str,
-) -> Result<Vec<u8>, String> {
-    let encode = |draws: &[Vec<f64>]| encode_approx_v1(draws, dim, limit);
-
-    match arm {
-        "shell" => cascade_next::sample_shell(
-            oracle.as_ref(),
-            dim,
-            limit,
-            max_evals,
-            seed,
-            cascade_next::ShellFit::Conditional,
-        )
-        .map_err(|_| "shell trajectory failed".to_string())
-        .and_then(|draws| encode(&draws)),
-        "affine" => cascade_next::sample_shell(
-            oracle.as_ref(),
-            dim,
-            limit,
-            max_evals,
-            seed,
-            cascade_next::ShellFit::Affine,
-        )
-        .map_err(|_| "shell trajectory failed".to_string())
-        .and_then(|draws| encode(&draws)),
-        "cloud" => cascade_next::sample_shell(
-            oracle.as_ref(),
-            dim,
-            limit,
-            max_evals,
-            seed,
-            cascade_next::ShellFit::Cloud,
-        )
-        .map_err(|_| "shell trajectory failed".to_string())
-        .and_then(|draws| encode(&draws)),
-
-        "coordinate" => cascade_next::sample_slices(
-            oracle.as_ref(),
-            dim,
-            limit,
-            max_evals,
-            seed,
-            cascade_next::SliceSearch::Coordinate,
-        )
-        .map_err(|_| "slice trajectory failed".to_string())
-        .and_then(|chain| encode(&chain.draws)),
-        "oblique" => cascade_next::sample_slices(
-            oracle.as_ref(),
-            dim,
-            limit,
-            max_evals,
-            seed,
-            cascade_next::SliceSearch::Oblique,
-        )
-        .map_err(|_| "slice trajectory failed".to_string())
-        .and_then(|chain| encode(&chain.draws)),
-
-        "four" => cascade_next::sample_hmc(
-            oracle.as_ref(),
-            dim,
-            limit,
-            max_evals,
-            seed,
-            cascade_next::Adaptation::Four,
-        )
-        .map_err(|_| "HMC trajectory failed".to_string())
-        .and_then(|chain| encode(&chain.draws)),
-        "linear" => cascade_next::sample_hmc(
-            oracle.as_ref(),
-            dim,
-            limit,
-            max_evals,
-            seed,
-            cascade_next::Adaptation::Linear,
-        )
-        .map_err(|_| "HMC trajectory failed".to_string())
-        .and_then(|chain| encode(&chain.draws)),
-        "pooled" => cascade_next::sample_hmc(
-            oracle.as_ref(),
-            dim,
-            limit,
-            max_evals,
-            seed,
-            cascade_next::Adaptation::Pooled,
-        )
-        .map_err(|_| "HMC trajectory failed".to_string())
-        .and_then(|chain| encode(&chain.draws)),
-        "separate" => cascade_next::sample_hmc(
-            oracle.as_ref(),
-            dim,
-            limit,
-            max_evals,
-            seed,
-            cascade_next::Adaptation::Separate,
-        )
-        .map_err(|_| "HMC trajectory failed".to_string())
-        .and_then(|chain| encode(&chain.draws)),
-        "warp" => cascade_next::sample_hmc(
-            oracle.as_ref(),
-            dim,
-            limit,
-            max_evals,
-            seed,
-            cascade_next::Adaptation::Warp,
-        )
-        .map_err(|_| "HMC trajectory failed".to_string())
-        .and_then(|chain| encode(&chain.draws)),
-
-        "balanced" => cascade_next::sample_scatter(
-            oracle.as_ref(),
-            dim,
-            limit,
-            max_evals,
-            seed,
-            cascade_next::Scatter::Balanced,
-        )
-        .map_err(|_| "transport trajectory failed".to_string())
-        .and_then(|chain| encode(&chain.draws)),
-        "radii" => cascade_next::sample_scatter(
-            oracle.as_ref(),
-            dim,
-            limit,
-            max_evals,
-            seed,
-            cascade_next::Scatter::Radii,
-        )
-        .map_err(|_| "transport trajectory failed".to_string())
-        .and_then(|chain| encode(&chain.draws)),
-        "robust" => cascade_next::sample_scatter(
-            oracle.as_ref(),
-            dim,
-            limit,
-            max_evals,
-            seed,
-            cascade_next::Scatter::Robust,
-        )
-        .map_err(|_| "transport trajectory failed".to_string())
-        .and_then(|chain| encode(&chain.draws)),
-
-        "guided" => cascade_next::sample_search(
-            oracle.as_ref(),
-            dim,
-            limit,
-            max_evals,
-            seed,
-            cascade_next::Search::Guided,
-        )
-        .map_err(|_| "transport trajectory failed".to_string())
-        .and_then(|chain| encode(&chain.draws)),
-        "random_ray" => cascade_next::sample_search(
-            oracle.as_ref(),
-            dim,
-            limit,
-            max_evals,
-            seed,
-            cascade_next::Search::Random,
-        )
-        .map_err(|_| "transport trajectory failed".to_string())
-        .and_then(|chain| encode(&chain.draws)),
-
-        "local_tails" => {
-            cascade_next::sample_local_tails(oracle.as_ref(), dim, limit, max_evals, seed)
-                .map_err(|_| "transport trajectory failed".to_string())
-                .and_then(|chain| encode(&chain.draws))
-        }
-        "ranked" => cascade_next::sample_ranked(oracle.as_ref(), dim, limit, max_evals, seed)
-            .map_err(|_| "transport trajectory failed".to_string())
-            .and_then(|chain| encode(&chain.draws)),
-        "uncoupled" => cascade_next::sample_uncoupled(oracle.as_ref(), dim, limit, max_evals, seed)
-            .map_err(|_| "transport trajectory failed".to_string())
-            .and_then(|chain| encode(&chain.draws)),
-        "ensemble" => cascade_next::sample_ensemble(oracle.as_ref(), dim, limit, max_evals, seed)
-            .map_err(|_| "transport trajectory failed".to_string())
-            .and_then(|chain| encode(&chain.draws)),
-        "guarded" => cascade_next::sample_guarded(oracle.as_ref(), dim, limit, max_evals, seed)
-            .map_err(|_| "transport trajectory failed".to_string())
-            .and_then(|chain| encode(&chain.draws)),
-        "mixture" => cascade_next::sample_mixture(oracle.as_ref(), dim, limit, max_evals, seed)
-            .map_err(|_| "transport trajectory failed".to_string())
-            .and_then(|chain| encode(&chain.draws)),
-        "grid" => cascade_next::sample_grid(oracle.as_ref(), dim, limit, max_evals, seed)
-            .map_err(|_| "transport trajectory failed".to_string())
-            .and_then(|chain| encode(&chain.draws)),
-        "transport" => cascade_next::sample_transport(oracle.as_ref(), dim, limit, max_evals, seed)
-            .map_err(|_| "transport trajectory failed".to_string())
-            .and_then(|chain| encode(&chain.draws)),
-
-        "refresh" => cascade_next::sample_refresh(oracle.as_ref(), dim, limit, max_evals, seed)
-            .map_err(|_| "refresh trajectory failed".to_string())
-            .and_then(|chain| encode(&chain.draws)),
-
-        "identity" => cascade_next::sample(
-            oracle.as_ref(),
-            dim,
-            limit,
-            max_evals,
-            seed,
-            cascade_next::Coordinates::Identity,
-        )
-        .map_err(|_| "vNext trajectory failed".to_string())
-        .and_then(|chain| encode(&chain.draws)),
-        "quadratic" => cascade_next::sample(
-            oracle.as_ref(),
-            dim,
-            limit,
-            max_evals,
-            seed,
-            cascade_next::Coordinates::LocalQuadratic,
-        )
-        .map_err(|_| "vNext trajectory failed".to_string())
-        .and_then(|chain| encode(&chain.draws)),
-
-        "v03" => {
-            let target: Arc<dyn Target> = oracle.clone();
-            let model = ModelInput::Opaque(target);
-            let hw = HardwareProfile::multicore(1e-5, 1, 16, 1 << 16);
-            let contract = UserContract {
-                budget_evals: max_evals,
-                seed,
-                ..UserContract::default()
-            };
-            let outcome = infer_vnext(&model, &hw, &contract);
-            match outcome {
-                Ok(out) if out.is_completed() => encode(&out.result().draws),
-                Ok(_) => Err("incomplete Cascade inference".to_string()),
-                Err(_) => Err("Cascade inference error".to_string()),
-            }
-        }
-        _ => Err(format!("unknown legacy arm: {arm}")),
+    ) {
+        Some(format!(
+            "legacy arm '{arm}' was removed in v0.8.0; use 'cascade' (default) or 'v05'"
+        ))
+    } else {
+        None
     }
 }
+
 fn effective_cascade_max_evals(raw: u64) -> usize {
     if raw == 0 {
         0
@@ -1556,7 +1182,10 @@ fn run_broker_mode(args: Args) -> Result<(), Box<dyn std::error::Error>> {
             let max_seconds = f64::from_le_bytes(cmd[16..24].try_into().unwrap());
             let seed = u64::from_le_bytes(cmd[24..32].try_into().unwrap());
 
-            if matches!(arm.as_str(), "cascade" | "cascade_v05" | "sota") {
+            if matches!(
+                arm.as_str(),
+                "cascade" | "v05" | "cascade_v05" | "v06" | "cascade_v06" | "v08" | "sota"
+            ) {
                 let n_chains = cfg.n_chains.unwrap_or(4).max(1);
                 let draws_per_chain = (max_draws as usize).div_ceil(n_chains).max(2);
                 let cascade_cfg = CascadeRunConfig {
@@ -1589,25 +1218,9 @@ fn run_broker_mode(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                 return Ok(());
             }
 
-            if !is_legacy_cascade_arm(&arm) {
-                oracle.send_result_frame(TAG_RESP_ERR, format!("unknown arm: {arm}").as_bytes())?;
-                return Ok(());
-            }
-
-            let limit = usize::try_from(max_draws).unwrap_or(usize::MAX);
-            let budget = if max_evaluations == 0 {
-                usize::MAX
-            } else {
-                usize::try_from(max_evaluations).unwrap_or(usize::MAX)
-            };
-            match run_legacy_arm(&oracle, dim, limit, budget, seed, &arm) {
-                Ok(payload) => {
-                    oracle.send_result_frame(TAG_RESP_APPROX_BIN, &payload)?;
-                }
-                Err(msg) => {
-                    oracle.send_result_frame(TAG_RESP_ERR, msg.as_bytes())?;
-                }
-            }
+            let err_msg =
+                removed_legacy_arm_error(&arm).unwrap_or_else(|| format!("unknown arm: {arm}"));
+            oracle.send_result_frame(TAG_RESP_ERR, err_msg.as_bytes())?;
             Ok(())
         }
         TAG_CMD_APPROXIMATE_V2 => {
@@ -1893,6 +1506,11 @@ fn run_bridgestan_mode(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         .clone()
         .or_else(|| cfg_file.arm.clone())
         .or_else(|| env::var("NUMENOMICS_CASCADE_ARM").ok());
+    if let Some(arm) = arm_name.as_deref()
+        && let Some(msg) = removed_legacy_arm_error(arm)
+    {
+        return Err(msg.into());
+    }
     let use_v05 = matches!(arm_name.as_deref(), Some("v05" | "cascade_v05" | "v0.5"));
     let use_default_cascade = !use_v05
         && matches!(
@@ -2136,20 +1754,16 @@ fn main() {
         }
     };
 
-    let res: Result<(), Box<dyn std::error::Error>> = if args.shell_audit {
-        let arm = args.shell_arm.as_deref().unwrap_or("");
-        let seed = args.shell_seed.unwrap_or(0);
-        let dim = args.shell_dim.unwrap_or(0);
-        run_shell_audit(arm, seed, dim)
-    } else if args.num_model.is_some() || args.stan_import.is_some() {
-        run_native_mode(args)
-    } else if args.bridgestan_so.is_some() {
-        run_bridgestan_mode(args)
-    } else if args.broker_fd.is_some() {
-        run_broker_mode(args)
-    } else {
-        Err(usage().into())
-    };
+    let res: Result<(), Box<dyn std::error::Error>> =
+        if args.num_model.is_some() || args.stan_import.is_some() {
+            run_native_mode(args)
+        } else if args.bridgestan_so.is_some() {
+            run_bridgestan_mode(args)
+        } else if args.broker_fd.is_some() {
+            run_broker_mode(args)
+        } else {
+            Err(usage().into())
+        };
 
     if let Err(e) = res {
         eprintln!("numenomics-worker: {e}");

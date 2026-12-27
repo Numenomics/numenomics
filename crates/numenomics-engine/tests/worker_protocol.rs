@@ -238,16 +238,6 @@ fn spawn_worker_with_fd(args: &[&str], broker_fd: i32) -> Child {
     cmd.spawn().expect("spawn worker")
 }
 
-fn spawn_worker_plain(args: &[&str]) -> Child {
-    let exe = env!("CARGO_BIN_EXE_numenomics-worker");
-    Command::new(exe)
-        .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn worker")
-}
 #[test]
 fn broker_v1_sota_default_arm_3d_gaussian() {
     let (broker_sock, worker_sock) = UnixStream::pair().unwrap();
@@ -486,31 +476,63 @@ fn broker_requires_a_bound_for_the_returned_chains() {
 }
 
 #[test]
-fn positional_legacy_pooled_arm_and_shell_audit_round_trip() {
-    // Part A: positional legacy syntax with --arm pooled
+fn positional_syntax_runs_cascade_and_rejects_removed_legacy_arms() {
+    // Part A: removed legacy arms (`pooled`, `v03`) fail cleanly with a descriptive error
+    for removed_arm in ["pooled", "v03"] {
+        let (broker_sock, worker_sock) = UnixStream::pair().unwrap();
+        clear_cloexec(worker_sock.as_raw_fd());
+        let fd = worker_sock.as_raw_fd();
+        let mut child = spawn_worker_with_fd(&[&fd.to_string(), "3", "--arm", removed_arm], fd);
+        drop(worker_sock);
+
+        let mut broker = MockBroker::new(broker_sock);
+        let (_tag, ready) = broker.read_handshake();
+        let ready_s = String::from_utf8_lossy(&ready);
+        assert!(ready_s.contains("\"grad\""));
+
+        let mut cmd = [0u8; 32];
+        cmd[0..8].copy_from_slice(&(64u64).to_le_bytes());
+        cmd[8..16].copy_from_slice(&(2000u64).to_le_bytes());
+        cmd[16..24].copy_from_slice(&(10.0f64).to_le_bytes());
+        cmd[24..32].copy_from_slice(&(123u64).to_le_bytes());
+        send_frame(&mut broker.stream, TAG_CMD_APPROXIMATE, &cmd);
+
+        let (tag, payload) = broker.serve_oracle_until_response();
+        assert_eq!(
+            tag, TAG_RESP_ERR,
+            "removed legacy arm '{removed_arm}' should return TAG_RESP_ERR, got {tag}"
+        );
+        let msg = String::from_utf8_lossy(&payload);
+        assert!(
+            msg.contains("removed in v0.8.0"),
+            "expected removal message for '{removed_arm}', got: {msg}"
+        );
+        drop(broker);
+        let status = child.wait().unwrap();
+        assert!(status.success(), "worker exited abnormally: {status}");
+    }
+
+    // Part B: positional syntax with production `--arm cascade` succeeds
     let (broker_sock, worker_sock) = UnixStream::pair().unwrap();
     clear_cloexec(worker_sock.as_raw_fd());
     let fd = worker_sock.as_raw_fd();
-    // Positional legacy: <fd> <dim> --arm pooled
-    let mut child = spawn_worker_with_fd(&[&fd.to_string(), "3", "--arm", "pooled"], fd);
+    let mut child = spawn_worker_with_fd(&[&fd.to_string(), "3", "--arm", "cascade"], fd);
     drop(worker_sock);
 
     let mut broker = MockBroker::new(broker_sock);
-    let (_tag, ready) = broker.read_handshake();
-    let ready_s = String::from_utf8_lossy(&ready);
-    assert!(ready_s.contains("\"grad\""));
+    let (_tag, _ready) = broker.read_handshake();
 
     let mut cmd = [0u8; 32];
-    cmd[0..8].copy_from_slice(&(96u64).to_le_bytes()); // max_draws (multiple of 8 for pooled HMC)
-    cmd[8..16].copy_from_slice(&(20000u64).to_le_bytes()); // max_evaluations
-    cmd[16..24].copy_from_slice(&(20.0f64).to_le_bytes()); // max_seconds
-    cmd[24..32].copy_from_slice(&(123u64).to_le_bytes()); // seed
+    cmd[0..8].copy_from_slice(&(64u64).to_le_bytes());
+    cmd[8..16].copy_from_slice(&(6000u64).to_le_bytes());
+    cmd[16..24].copy_from_slice(&(20.0f64).to_le_bytes());
+    cmd[24..32].copy_from_slice(&(123u64).to_le_bytes());
     send_frame(&mut broker.stream, TAG_CMD_APPROXIMATE, &cmd);
 
     let (tag, payload) = broker.serve_oracle_until_response();
     assert_eq!(
         tag, TAG_RESP_APPROX_BIN,
-        "pooled arm should return approx bin, got {tag}"
+        "cascade arm should return approx bin, got {tag}"
     );
     assert!(payload.len() >= 12);
     let n = u32::from_le_bytes(payload[0..4].try_into().unwrap()) as usize;
@@ -525,56 +547,6 @@ fn positional_legacy_pooled_arm_and_shell_audit_round_trip() {
     drop(broker);
     let status = child.wait().unwrap();
     assert!(status.success(), "worker failed: {status}");
-
-    // Part B: shell-audit affine 7 2
-    let mut pilot_bytes: Vec<u8> = Vec::new();
-    // 64 rows of dim=2 around a simple Gaussian-like cloud
-    for i in 0..64 {
-        let a = (i as f64) * 0.1 - 3.2;
-        let b = (i as f64) * -0.05 + 1.6;
-        pilot_bytes.extend_from_slice(&a.to_le_bytes());
-        pilot_bytes.extend_from_slice(&b.to_le_bytes());
-    }
-    let mut child2 = spawn_worker_plain(&["shell-audit", "affine", "7", "2"]);
-    {
-        let stdin = child2.stdin.as_mut().unwrap();
-        stdin.write_all(&pilot_bytes).unwrap();
-    }
-    // close stdin by dropping
-    drop(child2.stdin.take());
-    let output = child2.wait_with_output().unwrap();
-    assert!(
-        output.status.success(),
-        "shell-audit failed: {:?}\nstdout={} stderr={}",
-        output.status,
-        output.stdout.len(),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let out = output.stdout;
-    // header: slope, curvature, mean(2), covariance(4) = 8 f64s = 64 bytes
-    assert!(out.len() >= 8 * 8, "output too small: {}", out.len());
-    let vals = bytes_to_f64s(&out);
-    // first two are slope, curvature
-    assert!(vals[0].is_finite());
-    assert!(vals[1].is_finite());
-    // mean
-    assert!(vals[2].is_finite());
-    assert!(vals[3].is_finite());
-    // covariance 4 entries
-    for k in 4..8 {
-        assert!(vals[k].is_finite());
-    }
-    // remaining are proposal rows of (dim + 2) = 4 f64s each
-    let rest = &vals[8..];
-    assert_eq!(rest.len() % 4, 0, "trailing payload not multiple of dim+2");
-    let n_props = rest.len() / 4;
-    assert!(n_props > 0, "no proposals emitted");
-    for i in 0..n_props {
-        let row = &rest[i * 4..(i + 1) * 4];
-        for v in row {
-            assert!(v.is_finite(), "non-finite in proposal {i}: {row:?}");
-        }
-    }
 }
 
 #[test]

@@ -92,15 +92,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "34fb07aac3b9f547c7af8dc897dfe73c10847b6c71130c364bdd7891d979c816"
 
 [[package]]
-name = "cascade-next"
-version = "0.0.0"
-dependencies = [
- "faer",
- "numenomics-core",
- "numenomics-ir",
-]
-
-[[package]]
 name = "cfg-if"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -799,24 +790,28 @@ dependencies = [
 ]
 
 [[package]]
-name = "numenomics-cert"
-version = "0.8.0"
-dependencies = [
- "numenomics-model",
- "serde",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "numenomics-cert-pdmp"
+name = "numenomics-cascade"
 version = "0.8.0"
 dependencies = [
  "faer",
  "numenomics-algo",
  "numenomics-core",
+ "numenomics-diag",
+ "numenomics-ir",
+ "numenomics-kernels",
+ "numenomics-sbi",
  "rayon",
  "serde",
  "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "numenomics-cert"
+version = "0.8.0"
+dependencies = [
+ "numenomics-model",
+ "serde",
  "thiserror 2.0.21",
 ]
 
@@ -860,10 +855,9 @@ dependencies = [
 name = "numenomics-engine"
 version = "0.8.0"
 dependencies = [
- "cascade-next",
  "numenomics-algo",
+ "numenomics-cascade",
  "numenomics-cert",
- "numenomics-cert-pdmp",
  "numenomics-core",
  "numenomics-diag",
  "numenomics-gpu",
@@ -874,7 +868,6 @@ dependencies = [
  "numenomics-stan",
  "numenomics-stan-import",
  "numenomics-syntax",
- "numenomics-vnext",
  "rayon",
  "serde",
  "serde_json",
@@ -1022,24 +1015,6 @@ name = "numenomics-syntax"
 version = "0.8.0"
 dependencies = [
  "numenomics-model",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "numenomics-vnext"
-version = "0.8.0"
-dependencies = [
- "faer",
- "numenomics-algo",
- "numenomics-cert-pdmp",
- "numenomics-core",
- "numenomics-diag",
- "numenomics-ir",
- "numenomics-kernels",
- "numenomics-sbi",
- "rayon",
- "serde",
- "serde_json",
  "thiserror 2.0.21",
 ]
 

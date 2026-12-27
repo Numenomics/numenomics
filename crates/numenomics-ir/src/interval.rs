@@ -6,7 +6,7 @@
 //!   guarantee) are additionally widened by explicit ULP safety slack.
 //! * [`TaylorJet2`] — value, gradient, and Hessian diagonal of a log-density at a point.
 //! * [`RayTaylor1`] — first-order Taylor model with a rigorous remainder interval along a 1D
-//!   ray segment `x + s v`, `s in [0, h]`, consumed by `numenomics-cert-pdmp` thinning bounds.
+//!   ray segment `x + s v`, `s in [0, h]`, for rigorous directional enclosure bounds.
 
 use core::f64::consts::{FRAC_PI_2, PI, TAU};
 use core::ops::{Add, Div, Mul, Neg, Sub};

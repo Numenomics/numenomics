@@ -1,10 +1,10 @@
-//! Universal `BridgeStan` + optional `stanc3` MIR benchmark CLI for Cascade vNext vs. v0.2.
+//! Universal `BridgeStan` + optional `stanc3` MIR benchmark CLI for Cascade v0.8 vs. v0.2.
 //!
 //! Usage:
 //! ```text
-//! stan_bench --engine vnext|v02 --stan-lib model.so [--stan-data data.json] \
+//! stan_bench --engine cascade|v02 --stan-lib model.so [--stan-data data.json] \
 //!   [--stan-mir model.mir --stan-info model.info.json] \
-//!   [--seed 0] [--epsilon 0.1] [--budget 5000000] [--n-chains 4] [--n-warmup 500] \
+//!   [--seed 0] [--budget 5000000] [--n-chains 4] [--n-warmup 500] \
 //!   [--n-draws 1000] [--json-out out.json]
 //! ```
 
@@ -14,10 +14,15 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Instant;
 
-use numenomics_engine::vnext::ClaimKind;
+use numenomics_engine::cascade::target::SyncOracleTarget;
+use numenomics_engine::cascade::{
+    CascadeConfig as ProdCascadeConfig, OutputContract, run_cascade_with_model,
+};
+use numenomics_engine::stan_lift::{StanSource, lift_stan_model};
 use numenomics_engine::{
-    CascadeConfig, ExecutionDevice, HardwareProfile, InferencePlan, ResultPayload,
-    StanVNextSession, UserContract, infer_vnext, run_cascade_parallel,
+    BridgeStanConfig, BridgeStanOracle, CascadeConfig as V02CascadeConfig, DensityEvaluator,
+    ExecutionAffinity, ExecutionDevice, InferencePlan, LocalOracle, NonThreadedPolicy,
+    ResultPayload, StanDomainAdapter, SyncOracle, run_cascade_local, run_cascade_parallel,
 };
 use serde::Serialize;
 
@@ -46,7 +51,6 @@ struct CliArgs {
     stan_mir: Option<PathBuf>,
     stan_info: Option<PathBuf>,
     seed: u64,
-    epsilon: f64,
     budget: u64,
     n_chains: usize,
     n_warmup: usize,
@@ -55,13 +59,12 @@ struct CliArgs {
 }
 
 fn parse_args() -> Result<CliArgs, String> {
-    let mut engine = "vnext".to_owned();
+    let mut engine = "cascade".to_owned();
     let mut stan_lib: Option<PathBuf> = None;
     let mut stan_data: Option<PathBuf> = None;
     let mut stan_mir: Option<PathBuf> = None;
     let mut stan_info: Option<PathBuf> = None;
     let mut seed = 0_u64;
-    let mut epsilon = 0.1_f64;
     let mut budget = 5_000_000_u64;
     let mut n_chains = 4_usize;
     let mut n_warmup = 500_usize;
@@ -86,9 +89,7 @@ fn parse_args() -> Result<CliArgs, String> {
                     .map_err(|e| format!("invalid --seed: {e}"))?;
             }
             "--epsilon" => {
-                epsilon = next_val("--epsilon", &mut args)?
-                    .parse()
-                    .map_err(|e| format!("invalid --epsilon: {e}"))?;
+                let _ = next_val("--epsilon", &mut args)?;
             }
             "--budget" => {
                 budget = next_val("--budget", &mut args)?
@@ -123,7 +124,6 @@ fn parse_args() -> Result<CliArgs, String> {
         stan_mir,
         stan_info,
         seed,
-        epsilon,
         budget,
         n_chains,
         n_warmup,
@@ -132,91 +132,125 @@ fn parse_args() -> Result<CliArgs, String> {
     })
 }
 
+fn open_bridgestan(cli: &CliArgs, data_json: Option<&str>) -> Result<BridgeStanOracle, String> {
+    #[allow(clippy::cast_possible_truncation)]
+    let seed_u32 = cli.seed as u32;
+    let mut cfg = BridgeStanConfig::new(&cli.stan_lib)
+        .with_model_construction_seed(seed_u32)
+        .with_gq_seed(seed_u32.wrapping_add(1))
+        .with_non_threaded_policy(NonThreadedPolicy::ProcessGlobalLock);
+    if let Some(data) = data_json {
+        cfg = cfg.with_data_json(data);
+    }
+    BridgeStanOracle::open(cfg).map_err(|e| format!("open BridgeStan oracle: {e}"))
+}
+
+fn constrain_draws(
+    raw_oracle: &BridgeStanOracle,
+    draws_unc: &[Vec<f64>],
+) -> Result<Vec<Vec<f64>>, String> {
+    let constrained_dim = raw_oracle.constrained_dim();
+    let mut ev = raw_oracle
+        .spawn_worker_evaluator()
+        .map_err(|e| format!("spawn BridgeStan evaluator: {e}"))?;
+    let mut out = Vec::with_capacity(draws_unc.len());
+    for draw in draws_unc {
+        let mut constrained = vec![0.0_f64; constrained_dim];
+        ev.constrain(draw, false, false, None, &mut constrained)
+            .map_err(|e| format!("constrain draw: {e}"))?;
+        out.push(constrained);
+    }
+    Ok(out)
+}
+
 #[allow(clippy::too_many_lines)]
 fn run(cli: &CliArgs) -> Result<BenchOutput, String> {
     let data_json = match &cli.stan_data {
         Some(p) => Some(fs::read_to_string(p).map_err(|e| format!("read --stan-data: {e}"))?),
         None => None,
     };
-    let mir_text = match &cli.stan_mir {
-        Some(p) => Some(fs::read_to_string(p).map_err(|e| format!("read --stan-mir: {e}"))?),
-        None => None,
-    };
-    let info_json = match &cli.stan_info {
-        Some(p) => Some(fs::read_to_string(p).map_err(|e| format!("read --stan-info: {e}"))?),
-        None => None,
-    };
 
-    #[allow(clippy::cast_possible_truncation)]
-    let seed_u32 = cli.seed as u32;
-    let memory_bytes = 2_usize << 30;
-    let session = StanVNextSession::open(
-        &cli.stan_lib,
-        data_json.as_deref(),
-        mir_text.as_deref(),
-        info_json.as_deref(),
-        seed_u32,
-        memory_bytes,
-    )
-    .map_err(|e| format!("open BridgeStan session: {e}"))?;
+    let raw_oracle = open_bridgestan(cli, data_json.as_deref())?;
+    let desc = raw_oracle.descriptor();
+    let unc_dim = desc.dim;
+    let constrained_dim = raw_oracle.constrained_dim();
+    let param_names = desc.param_names;
+    let thread_safe = desc.affinity == ExecutionAffinity::ConcurrentWorkers;
 
-    let mir_level = session.mir_level().map(|lvl| format!("{lvl:?}"));
-    let unc_dim = session.unc_dim();
-    let constrained_dim = session.constrained_dim();
-    let param_names = session.param_names().to_vec();
+    let lifted = cli.stan_mir.as_ref().and_then(|mir_path| {
+        lift_stan_model(
+            StanSource::Mir {
+                file: mir_path,
+                info: cli.stan_info.as_deref(),
+            },
+            data_json.as_deref(),
+        )
+        .ok()
+    });
+    let mir_level = lifted
+        .as_ref()
+        .map(|l| if l.compiles { "L2" } else { "L1" }.to_owned());
+    let model_graph = lifted.map(|l| l.model);
 
     match cli.engine.as_str() {
-        "vnext" => {
-            let n_cores = std::thread::available_parallelism().map_or(2, std::num::NonZero::get);
-            let hw = HardwareProfile::multicore(1.0, n_cores, n_cores.max(4), 1024);
-            #[allow(clippy::cast_possible_truncation)]
-            let contract = UserContract {
-                epsilon: cli.epsilon,
-                budget_evals: cli.budget as usize,
+        "cascade" | "v08" | "v06" => {
+            let sampling_oracle = open_bridgestan(cli, data_json.as_deref())?;
+            let target = SyncOracleTarget::new(StanDomainAdapter::new(sampling_oracle));
+            let cfg = ProdCascadeConfig {
+                max_evals: usize::try_from(cli.budget).unwrap_or(usize::MAX),
+                n_chains: cli.n_chains.max(1),
+                draws_per_chain: cli.n_draws.max(1),
                 seed: cli.seed,
-                ..UserContract::default()
+                parallel_chains: thread_safe,
+                output_contract: OutputContract::IndependentBatch,
+                ..ProdCascadeConfig::default()
             };
             let t0 = Instant::now();
-            let outcome = infer_vnext(session.model_input(), &hw, &contract)
-                .map_err(|e| format!("vnext infer failed: {e}"))?;
+            let out = run_cascade_with_model(&target, model_graph.as_ref(), &cfg);
             let wall_time_s = t0.elapsed().as_secs_f64();
-            let completed = outcome.is_completed();
-            let res = outcome.result();
-            let draws_unconstrained = if res.full_draws.is_empty() {
-                res.draws.clone()
-            } else {
-                res.full_draws.clone()
-            };
-            let draws_constrained = session
-                .constrain_draws(&draws_unconstrained)
-                .map_err(|e| format!("constrain draws: {e}"))?;
+            let completed = !out.abstained;
+            let draws_unconstrained: Vec<Vec<f64>> = out.chains.into_iter().flatten().collect();
+            let draws_constrained = constrain_draws(&raw_oracle, &draws_unconstrained)?;
+            let route = out
+                .diagnostics
+                .kernel
+                .map_or_else(|| "Abstained".to_owned(), |k| format!("{k:?}"));
             Ok(BenchOutput {
-                engine: "Cascade_vNext".to_owned(),
+                engine: "Cascade_0.8".to_owned(),
                 seed: cli.seed,
                 unc_dim,
                 constrained_dim,
                 param_names,
                 mir_level,
-                route: format!("{:?}", res.route),
+                route,
                 completed,
                 wall_time_s,
-                n_evals: res.diagnostics.n_evals,
-                n_divergences: res.diagnostics.divergences,
-                log_z: res.claim(ClaimKind::Evidence).map(|c| c.value),
+                n_evals: out.diagnostics.total_evals,
+                n_divergences: out.diagnostics.n_divergent,
+                log_z: out.integral_estimate.and_then(|est| est.absolute_log_z_hat),
                 draws_constrained,
                 draws_unconstrained,
             })
         }
         "v02" => {
+            let sampling_oracle =
+                StanDomainAdapter::new(open_bridgestan(cli, data_json.as_deref())?);
             let device = ExecutionDevice::cpu();
             let plan = InferencePlan::nuts(cli.n_chains, cli.n_warmup, cli.n_draws, cli.seed);
-            let cfg = CascadeConfig::default();
-            let prep = plan
-                .prepare_parallel(session.stan_oracle(), &device)
-                .map_err(|e| format!("v0.2 prepare_parallel: {e}"))?;
+            let cfg = V02CascadeConfig::default();
             let t0 = Instant::now();
-            let out = run_cascade_parallel(prep, &cfg)
-                .map_err(|e| format!("v0.2 run_cascade_parallel: {e}"))?;
+            let out = if thread_safe {
+                let prep = plan
+                    .prepare_parallel(&sampling_oracle, &device)
+                    .map_err(|e| format!("v0.2 prepare_parallel: {e}"))?;
+                run_cascade_parallel(prep, &cfg)
+                    .map_err(|e| format!("v0.2 run_cascade_parallel: {e}"))?
+            } else {
+                let prep = plan
+                    .prepare(&sampling_oracle, &device)
+                    .map_err(|e| format!("v0.2 prepare: {e}"))?;
+                run_cascade_local(prep, &cfg).map_err(|e| format!("v0.2 run_cascade_local: {e}"))?
+            };
             let wall_time_s = t0.elapsed().as_secs_f64();
             let mut draws_unconstrained = Vec::with_capacity(cli.n_chains * cli.n_draws);
             let mut n_divergences = 0_u64;
@@ -284,9 +318,7 @@ fn run(cli: &CliArgs) -> Result<BenchOutput, String> {
                 }
                 _ => {}
             }
-            let draws_constrained = session
-                .constrain_draws(&draws_unconstrained)
-                .map_err(|e| format!("constrain draws: {e}"))?;
+            let draws_constrained = constrain_draws(&raw_oracle, &draws_unconstrained)?;
             Ok(BenchOutput {
                 engine: "Cascade_v02".to_owned(),
                 seed: cli.seed,
@@ -305,7 +337,7 @@ fn run(cli: &CliArgs) -> Result<BenchOutput, String> {
             })
         }
         other => Err(format!(
-            "unknown --engine '{other}' (expected vnext or v02)"
+            "unknown --engine '{other}' (expected cascade or v02)"
         )),
     }
 }

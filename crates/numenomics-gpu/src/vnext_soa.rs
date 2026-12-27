@@ -1609,7 +1609,7 @@ fn try_create_any_vulkan_device() -> Result<(String, wgpu::Device, wgpu::Queue),
         })?;
     let name = adapter.get_info().name;
     let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-        label: Some("numenomics-vnext-soa-compute"),
+        label: Some("numenomics-cascade-soa-compute"),
         required_features: wgpu::Features::empty(),
         required_limits: wgpu::Limits::default(),
         ..wgpu::DeviceDescriptor::default()
@@ -5107,7 +5107,7 @@ fn wait_until_eq(atom: &AtomicUsize, target: usize) {
 /// (`1 + n_steps * (L - 1)` in total, the `1` being the initial position/gradient
 /// evaluation; the selected state's cached gradient is reused by the next window).
 ///
-/// Selection matches the scalar `ROW-MHMC` in `numenomics-vnext`: Boltzmann weights
+/// Selection matches the scalar `ROW-MHMC` in `numenomics-cascade`: Boltzmann weights
 /// `w_j ∝ exp(-H_j)` over the window (`H_j = -log p(q_j) + 1/2 p_j^T M^-1 p_j`, zero
 /// weight for non-finite states, and a direction whose leapfrog step leaves the support
 /// is dead — later states on that ray are never stored), Boltzmann-centered features

@@ -385,7 +385,7 @@ numenomics/
     numenomics-stan-import/ Frozen stanc --debug-mir importer (single pinned stanc, Assumed evidence)
     numenomics-lsp/         Language server (hover dims/supports, inline explain diagnostics)
     numenomics-cli/         numenomics check | fmt | explain | sample | bisect | audit
-    ... (existing numenomics-core, numenomics-kernels, numenomics-ir, numenomics-vnext, etc.)
+    ... (existing numenomics-core, numenomics-kernels, numenomics-ir, numenomics-cascade, etc.)
   bindings/
     numenomics-r/           extendr binary package (R-universe), model({ ... }), export_num(), posterior/stanfit
     numenomics-py/          PyO3 wheels, with model(...), export_num(), ArviZ InferenceData

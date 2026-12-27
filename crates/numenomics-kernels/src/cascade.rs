@@ -1,4 +1,4 @@
-// Extracted from numenomics-vnext/src/sota/plan.rs. Only visibility changes for DEO.
+// Extracted from numenomics-cascade/src/cascade/plan.rs. Only visibility changes for DEO.
 pub fn deo_edge_tries(completed_rounds: usize, start_parity: usize, edge: usize) -> usize {
     if (edge & 1) == (start_parity & 1) {
         completed_rounds.div_ceil(2)
