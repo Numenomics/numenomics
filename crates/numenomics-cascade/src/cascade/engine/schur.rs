@@ -216,10 +216,10 @@ fn secant_diag_well_conditioned(g0: f64, g1: f64, diff: f64) -> bool {
 }
 
 /// Verify that mirrored off-diagonal Hessian entries `(row, col)` and `(col, row)` decoded from
-/// CPR secants or HVPs agree within a scale-aware tolerance before symmetrizing.
+/// CPR secants or HVPs agree within a matrix-scale-aware tolerance before symmetrizing.
 #[inline]
-fn recovered_pair_consistent(v1: f64, v2: f64, round_scale: f64) -> bool {
-    let scale = v1.abs().max(v2.abs()).max(1.0);
+fn recovered_pair_consistent(v1: f64, v2: f64, diag_scale: f64, round_scale: f64) -> bool {
+    let scale = v1.abs().max(v2.abs()).max(diag_scale);
     let tol = 1e-6 * scale + 1e4 * f64::EPSILON * round_scale;
     (v1 - v2).abs() <= tol
 }
@@ -521,6 +521,9 @@ impl SparseSchurPlan {
                 let a_slot = find_a_slot(ur, uc)?;
                 entries.push(SparseColorEntry { row, col, a_slot });
             }
+            // Populate diagonal slots before off-diagonal slots within each color so both
+            // `diag[row]` and `diag[col]` are ready when the second mirror of `(row, col)` arrives.
+            entries.sort_by_key(|e| e.row != e.col);
             color_entries.push(entries);
         }
 
@@ -2332,11 +2335,12 @@ impl<'a, T: Target + ?Sized> SchurCollapsedTarget<'a, T> {
         for &(row, col) in &self.spec.upper_support_pairs {
             let v1 = h_out[row * b + col];
             let v2 = h_out[col * b + row];
+            let diag_scale = h_out[row * b + row].abs().max(h_out[col * b + col].abs());
             let round_scale = row_max_g_scale[row].max(row_max_g_scale[col]);
-            if !recovered_pair_consistent(v1, v2, round_scale) {
+            if !recovered_pair_consistent(v1, v2, diag_scale, round_scale) {
                 return None;
             }
-            let avg = 0.5 * (v1 + v2);
+            let avg = f64::midpoint(v1, v2);
             h_out[row * b + col] = avg;
             h_out[col * b + row] = avg;
         }
@@ -2400,10 +2404,11 @@ impl<'a, T: Target + ?Sized> SchurCollapsedTarget<'a, T> {
         for &(row, col) in &self.spec.upper_support_pairs {
             let v1 = h_out[row * b + col];
             let v2 = h_out[col * b + row];
-            if !recovered_pair_consistent(v1, v2, 0.0) {
+            let diag_scale = h_out[row * b + row].abs().max(h_out[col * b + col].abs());
+            if !recovered_pair_consistent(v1, v2, diag_scale, 0.0) {
                 return false;
             }
-            let avg = 0.5 * (v1 + v2);
+            let avg = f64::midpoint(v1, v2);
             h_out[row * b + col] = avg;
             h_out[col * b + row] = avg;
         }
@@ -2462,11 +2467,16 @@ impl<'a, T: Target + ?Sized> SchurCollapsedTarget<'a, T> {
                     if prev.is_nan() {
                         a_perm_vals[entry.a_slot] = val;
                     } else {
+                        let diag_scale = a_perm_vals[plan.diag_a_slot[row]]
+                            .abs()
+                            .max(a_perm_vals[plan.diag_a_slot[col]].abs());
                         let round_scale = row_max_g_scale[row].max(row_max_g_scale[col]);
-                        if !recovered_pair_consistent(prev, val, round_scale) {
+                        if !diag_scale.is_finite()
+                            || !recovered_pair_consistent(prev, val, diag_scale, round_scale)
+                        {
                             return false;
                         }
-                        a_perm_vals[entry.a_slot] = 0.5 * (prev + val);
+                        a_perm_vals[entry.a_slot] = f64::midpoint(prev, val);
                     }
                 }
             }
@@ -2526,10 +2536,15 @@ impl<'a, T: Target + ?Sized> SchurCollapsedTarget<'a, T> {
                     if prev.is_nan() {
                         a_perm_vals[entry.a_slot] = val;
                     } else {
-                        if !recovered_pair_consistent(prev, val, 0.0) {
+                        let diag_scale = a_perm_vals[plan.diag_a_slot[entry.row]]
+                            .abs()
+                            .max(a_perm_vals[plan.diag_a_slot[entry.col]].abs());
+                        if !diag_scale.is_finite()
+                            || !recovered_pair_consistent(prev, val, diag_scale, 0.0)
+                        {
                             return false;
                         }
-                        a_perm_vals[entry.a_slot] = 0.5 * (prev + val);
+                        a_perm_vals[entry.a_slot] = f64::midpoint(prev, val);
                     }
                 }
             }

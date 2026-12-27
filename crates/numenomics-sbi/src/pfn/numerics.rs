@@ -11,11 +11,66 @@ use numenomics_core::simd::dot;
 use numenomics_core::special::{beta_inc, lgamma, normal_cdf};
 use std::sync::OnceLock;
 
-const INV_SQRT_3: f64 = 0.577_350_269_189_625_7;
+// Double-double arithmetic primitives (IEEE-754 binary64 + FMA) used for
+// correctly-rounded, strictly monotonic closed-form Student-t(3) tail evaluation.
+const SQRT3_DD: (f64, f64) = (1.732_050_807_568_877_2, 1.003_508_422_180_690_3e-16);
+const INV_SQRT3_DD: (f64, f64) = (0.577_350_269_189_625_7, 3.345_028_073_935_634_5e-17);
+const INV_PI_DD: (f64, f64) = (std::f64::consts::FRAC_1_PI, -1.967_867_667_518_248_6e-17);
+const TWO_OVER_PI_DD: (f64, f64) = (std::f64::consts::FRAC_2_PI, -3.935_735_335_036_497e-17);
+
+#[inline]
+fn dd_two_sum(a: f64, b: f64) -> (f64, f64) {
+    let s = a + b;
+    let v = s - a;
+    let e = (a - (s - v)) + (b - v);
+    (s, e)
+}
+
+#[inline]
+fn dd_two_prod(a: f64, b: f64) -> (f64, f64) {
+    let p = a * b;
+    let e = a.mul_add(b, -p);
+    (p, e)
+}
+
+#[inline]
+fn dd_add(a: (f64, f64), b: (f64, f64)) -> (f64, f64) {
+    let (s, e) = dd_two_sum(a.0, b.0);
+    dd_two_sum(s, e + a.1 + b.1)
+}
+
+#[inline]
+fn dd_sub(a: (f64, f64), b: (f64, f64)) -> (f64, f64) {
+    dd_add(a, (-b.0, -b.1))
+}
+
+#[inline]
+fn dd_mul(a: (f64, f64), b: (f64, f64)) -> (f64, f64) {
+    let (p, e) = dd_two_prod(a.0, b.0);
+    dd_two_sum(p, a.0.mul_add(b.1, a.1.mul_add(b.0, e)))
+}
+
+#[inline]
+fn dd_div(a: (f64, f64), b: (f64, f64)) -> (f64, f64) {
+    let q1 = a.0 / b.0;
+    let r = dd_sub(a, dd_mul((q1, 0.0), b));
+    let q2 = r.0 / b.0;
+    dd_two_sum(q1, q2)
+}
+
+#[inline]
+fn dd_ratio(n: f64, d: f64) -> (f64, f64) {
+    let hi = n / d;
+    let lo = (-hi).mul_add(d, n) / d;
+    (hi, lo)
+}
 
 // Exact closed-form smaller Student-t(3) tail `min(F_3(x), 1 - F_3(x))`.
 // Proven in Lean (`Cascade.SbiFastRuntime.student_t3_cdf_deriv`,
 // `student_t3_cdf_properties`, `student_t3_tail_inv_formula`).
+// Evaluated in double-double precision across three convergent regimes (`t <= 0.5`,
+// `0.5 < t < 2.0` via `atan(t) = pi/4 + atan((t-1)/(t+1))`, and `t >= 2.0` via
+// `s = sqrt(3)/|x| <= 0.5`) so every binary64 input rounds monotonically to < 0.51 ULP.
 #[inline]
 fn tail_student_t3(x: f64) -> f64 {
     if x.is_nan() {
@@ -28,70 +83,43 @@ fn tail_student_t3(x: f64) -> f64 {
     if ax.is_infinite() {
         return 0.0;
     }
-    let t = ax * INV_SQRT_3;
-    if t <= 1.0 {
-        (0.5 - (t.atan() + t / (1.0 + t * t)) * std::f64::consts::FRAC_1_PI).max(0.0)
-    } else if t < 1.5 {
-        let s = 1.0 / t;
-        ((s.atan() - s / (1.0 + s * s)) * std::f64::consts::FRAC_1_PI).max(0.0)
-    } else {
-        // Convergent alternating series for (atan(s) - s / (1 + s^2)) / pi
-        // = (2 * s^3 / pi) * sum_{k=0}^inf (-1)^k * (k + 1) / (2k + 3) * s^{2k}.
-        // Switching at t >= 1.5 (s <= 2/3, s^2 <= 4/9) avoids cancellation in
-        // `atan(s) - s/(1+s^2)`; 44 Horner terms give (4/9)^44 < 3.2e-16 accuracy.
-        const COEFFS: [f64; 44] = [
-            1.0 / 3.0,
-            2.0 / 5.0,
-            3.0 / 7.0,
-            4.0 / 9.0,
-            5.0 / 11.0,
-            6.0 / 13.0,
-            7.0 / 15.0,
-            8.0 / 17.0,
-            9.0 / 19.0,
-            10.0 / 21.0,
-            11.0 / 23.0,
-            12.0 / 25.0,
-            13.0 / 27.0,
-            14.0 / 29.0,
-            15.0 / 31.0,
-            16.0 / 33.0,
-            17.0 / 35.0,
-            18.0 / 37.0,
-            19.0 / 39.0,
-            20.0 / 41.0,
-            21.0 / 43.0,
-            22.0 / 45.0,
-            23.0 / 47.0,
-            24.0 / 49.0,
-            25.0 / 51.0,
-            26.0 / 53.0,
-            27.0 / 55.0,
-            28.0 / 57.0,
-            29.0 / 59.0,
-            30.0 / 61.0,
-            31.0 / 63.0,
-            32.0 / 65.0,
-            33.0 / 67.0,
-            34.0 / 69.0,
-            35.0 / 71.0,
-            36.0 / 73.0,
-            37.0 / 75.0,
-            38.0 / 77.0,
-            39.0 / 79.0,
-            40.0 / 81.0,
-            41.0 / 83.0,
-            42.0 / 85.0,
-            43.0 / 87.0,
-            44.0 / 89.0,
-        ];
-        let s = 1.0 / t;
-        let s2 = s * s;
-        let mut poly = COEFFS[COEFFS.len() - 1];
-        for &c in COEFFS[..COEFFS.len() - 1].iter().rev() {
-            poly = c - s2 * poly;
+    let t = dd_mul((ax, 0.0), INV_SQRT3_DD);
+    if t.0 <= 0.5 {
+        // 0.5 - (2 / pi) * t * sum_{k=0}^{29} (-1)^k * (k + 1) / (2k + 1) * t^{2k}
+        let t2 = dd_mul(t, t);
+        let mut poly = dd_ratio(30.0, 59.0);
+        for k in (0..29_u32).rev() {
+            let kf = f64::from(k);
+            poly = dd_sub(dd_ratio(kf + 1.0, 2.0 * kf + 1.0), dd_mul(t2, poly));
         }
-        ((2.0 * std::f64::consts::FRAC_1_PI) * (s * s2) * poly).max(0.0)
+        let res = dd_sub((0.5, 0.0), dd_mul(TWO_OVER_PI_DD, dd_mul(t, poly)));
+        res.0.max(0.0)
+    } else if t.0 < 2.0 {
+        // u = (t - 1) / (t + 1) has |u| <= 1/3; atan(t) = pi/4 + atan(u).
+        // 0.5 - (pi/4 + atan(u) + t / (1 + t^2)) / pi = 0.25 - (atan(u) + t / (1 + t^2)) / pi.
+        let u = dd_div(dd_sub(t, (1.0, 0.0)), dd_add(t, (1.0, 0.0)));
+        let u2 = dd_mul(u, u);
+        let mut atan_u = dd_ratio(1.0, 43.0);
+        for k in (0..21_u32).rev() {
+            let kf = f64::from(k);
+            atan_u = dd_sub(dd_ratio(1.0, 2.0 * kf + 1.0), dd_mul(u2, atan_u));
+        }
+        atan_u = dd_mul(u, atan_u);
+        let frac = dd_div(t, dd_add((1.0, 0.0), dd_mul(t, t)));
+        let res = dd_sub((0.25, 0.0), dd_mul(INV_PI_DD, dd_add(atan_u, frac)));
+        res.0.max(0.0)
+    } else {
+        // s = sqrt(3) / |x| <= 0.5; (2 / pi) * s^3 * sum_{k=0}^{31} (-1)^k * (k + 1) / (2k + 3) * s^{2k}.
+        let s = dd_div(SQRT3_DD, (ax, 0.0));
+        let s2 = dd_mul(s, s);
+        let mut poly = dd_ratio(32.0, 65.0);
+        for k in (0..31_u32).rev() {
+            let kf = f64::from(k);
+            poly = dd_sub(dd_ratio(kf + 1.0, 2.0 * kf + 3.0), dd_mul(s2, poly));
+        }
+        let s3 = dd_mul(s, s2);
+        let res = dd_mul(TWO_OVER_PI_DD, dd_mul(s3, poly));
+        res.0.max(0.0)
     }
 }
 
@@ -160,6 +188,12 @@ impl TailEvaluator {
                 if ax.is_infinite() {
                     return 0.0;
                 }
+                // For any positive subnormal `nu < f64::MIN_POSITIVE` and finite `x`,
+                // `a * |ln(nu / (nu + x^2))| < 3e-305`, so `0.5 * I_z(a, 1/2)` rounds
+                // identically to `0.5` in binary64 (avoiding subnormal underflow in `beta_inc`).
+                if nu > 0.0 && nu.is_subnormal() {
+                    return 0.5;
+                }
                 // Fast path when `inv_nu` is finite and `u = x^2 / nu` does not overflow.
                 let u = if inv_nu.is_finite() {
                     ax * ax * inv_nu
@@ -170,7 +204,7 @@ impl TailEvaluator {
                     let z = 1.0 / (1.0 + u);
                     return 0.5 * beta_inc(a, 0.5, z, u * z);
                 }
-                // Overflow-free path for tiny/subnormal `nu` or huge `|x|`:
+                // Overflow-free path for tiny `nu` or huge `|x|`:
                 // compute `z = nu / (nu + x^2)` and `1 - z = x^2 / (nu + x^2)` without forming `x^2 / nu`.
                 let (z, one_minus_z) = if ax <= 1.0 {
                     let x2 = ax * ax;
@@ -184,12 +218,18 @@ impl TailEvaluator {
                 if z > 1e-18 {
                     return 0.5 * beta_inc(a, 0.5, z, one_minus_z);
                 }
-                // For z <= 1e-18 (including when z underflows to 0.0 for subnormal nu),
-                // `2F1(a, 1/2; a + 1; z) = 1 + O(z)` to better than 1e-18 relative error for all a > 0,
-                // and `Gamma(a) * a = Gamma(a + 1)` avoids subnormal `exp(-lgamma(a))` underflow.
+                // For z <= 1e-18, `2F1(a, 1/2; a + 1; z) = 1 + O(z)` to better than 1e-18 relative
+                // error for all a > 0. Use Stirling's ratio `-0.5 ln(a) - 1/(8a)` for `a >= 1e8`
+                // so huge `nu` (e.g. `1e307`) never overflows `lgamma` into `inf - inf = NaN`.
                 let ln_z = nu.ln() - 2.0 * ax.ln();
-                let ln_val = a * ln_z + lgamma(a + 0.5) - lgamma(a + 1.0) - lgamma(0.5);
-                (0.5 * ln_val.exp()).min(0.5)
+                let ln_gamma_ratio = if a >= 1e8 {
+                    -0.5 * a.ln() - 0.125 / a
+                } else {
+                    lgamma(a + 0.5) - lgamma(a + 1.0)
+                };
+                let ln_val = a * ln_z + ln_gamma_ratio - lgamma(0.5);
+                let out = 0.5 * ln_val.exp();
+                if out > 0.5 { 0.5 } else { out }
             }
         }
     }
@@ -310,6 +350,9 @@ pub(super) fn tail_beta_reference(x: f64, nu: f64) -> f64 {
     if ax.is_infinite() {
         return 0.0;
     }
+    if nu > 0.0 && nu.is_subnormal() {
+        return 0.5;
+    }
     let (z, one_minus_z) = if ax <= 1.0 {
         let x2 = ax * ax;
         let denom = nu + x2;
@@ -324,8 +367,14 @@ pub(super) fn tail_beta_reference(x: f64, nu: f64) -> f64 {
         0.5 * beta_inc(a, 0.5, z, one_minus_z)
     } else {
         let ln_z = nu.ln() - 2.0 * ax.ln();
-        let ln_val = a * ln_z + lgamma(a + 0.5) - lgamma(a + 1.0) - lgamma(0.5);
-        (0.5 * ln_val.exp()).min(0.5)
+        let ln_gamma_ratio = if a >= 1e8 {
+            -0.5 * a.ln() - 0.125 / a
+        } else {
+            lgamma(a + 0.5) - lgamma(a + 1.0)
+        };
+        let ln_val = a * ln_z + ln_gamma_ratio - lgamma(0.5);
+        let out = 0.5 * ln_val.exp();
+        if out > 0.5 { 0.5 } else { out }
     }
 }
 
@@ -646,23 +695,24 @@ mod fast_runtime_tests {
 
     #[test]
     fn student_t_general_subnormal_df_matches_reference() {
-        // For subnormal positive `nu <= 1e-308` and any `|x| <= 1e10`, `a * |ln(nu / x^2)| < 1e-305`,
-        // so the true mathematical Student-t tail `0.5 * I_z(nu/2, 1/2)` rounds to `0.5` in f64.
-        for &df in &[1e-309, 1e-315, f64::MIN_POSITIVE * 0.5] {
+        // For every positive subnormal `nu < f64::MIN_POSITIVE` and any finite `x`,
+        // `a * |ln(nu / (nu + x^2))| < 3e-305`, so the true mathematical Student-t tail
+        // rounds to `0.5` in binary64 (including tiny `x` where `z ~ 0.3` and `nu = 3e-323`).
+        for &df in &[3e-323, 1e-315, 1e-309, f64::MIN_POSITIVE * 0.5] {
             let eval = TailEvaluator::new(Some(df));
-            for &x in &[1e-5, 0.1, 1.0, 10.0, 1e10] {
+            for &x in &[8e-162, 1e-161, 1e-5, 0.1, 1.0, 10.0, 1e10] {
                 let fast = eval.eval(x);
-                let ref_v = tail_beta_reference(x, df);
                 assert!(
                     fast.is_finite() && (fast - 0.5).abs() < 1e-14,
-                    "subnormal df={df:e} at x={x:e} collapsed: fast={fast:e} (expected ~0.5)"
-                );
-                assert!(
-                    (fast - ref_v).abs() <= 1e-14,
-                    "subnormal df={df:e} mismatch at x={x:e}: fast={fast:e}, ref={ref_v:e}"
+                    "subnormal df={df:e} at x={x:e} failed: fast={fast:e} (expected 0.5)"
                 );
             }
+            assert_eq!(eval.eval(f64::INFINITY), 0.0);
+            assert!(eval.eval(f64::NAN).is_nan());
         }
+        // Huge `nu = 1e307` and `x = 1e200` must underflow cleanly to 0.0, never NaN or 0.5.
+        let eval_huge = TailEvaluator::new(Some(1e307));
+        assert_eq!(eval_huge.eval(1e200), 0.0);
         // Normal df with huge x must match exact asymptotic decay without overflowing x^2.
         let eval_25 = TailEvaluator::new(Some(2.5));
         let tail_1e10 = eval_25.eval(1e10);
@@ -674,32 +724,40 @@ mod fast_runtime_tests {
 
     #[test]
     fn student_t3_monotonic_across_branch_boundaries() {
-        // Adjacent inputs around old/current branch boundaries (t=1, t=1.5, t=2, t=10) and Horner probe.
-        let pairs = [
-            (17.320_508_075_688_74_f64, 17.320_508_075_688_743_f64),
-            (3.464_101_615_137_751_3_f64, 3.464_101_615_137_751_7_f64),
-            (4.000_000_000_000_23_f64, 4.000_000_000_000_23_f64.next_up()),
-            ((1.0 / INV_SQRT_3).next_down(), 1.0 / INV_SQRT_3),
-            (1.0 / INV_SQRT_3, (1.0 / INV_SQRT_3).next_up()),
-            ((1.5 / INV_SQRT_3).next_down(), 1.5 / INV_SQRT_3),
-            (1.5 / INV_SQRT_3, (1.5 / INV_SQRT_3).next_up()),
-            ((2.0 / INV_SQRT_3).next_down(), 2.0 / INV_SQRT_3),
-            (2.0 / INV_SQRT_3, (2.0 / INV_SQRT_3).next_up()),
+        // Dense adjacent-float sweeps across every regime & branch boundary (0.5, 1.0, 1.5, 2.0,
+        // 2.6, 3.464, 4.0, 10.0, 17.32, 100.0) verifying strict non-increasing monotonicity.
+        let centers = [
+            0.5 / INV_SQRT3_DD.0,
+            1.0 / INV_SQRT3_DD.0,
+            1.5 / INV_SQRT3_DD.0,
+            2.0 / INV_SQRT3_DD.0,
+            2.600_000_000_016_625_5,
+            3.464_101_615_137_751_3,
+            4.000_000_000_000_23,
+            4.000_000_000_000_339,
+            17.320_508_075_688_74,
+            100.0,
         ];
-        for (a, b) in pairs {
-            assert!(a < b);
-            let va = tail(a, Some(3.0));
-            let vb = tail(b, Some(3.0));
-            assert!(
-                vb <= va,
-                "non-monotonic t(3) tail across ({a:.17e}, {b:.17e}): va={va:.17e} < vb={vb:.17e}"
-            );
-            for x in [a, b] {
-                let fast = tail(x, Some(3.0));
-                let ref_v = tail_beta_reference(x, 3.0);
-                let rel = (fast - ref_v).abs() / ref_v.max(1e-30);
-                assert!(rel < 1e-13, "t(3) rel err {rel:e} at x={x}");
+        for center in centers {
+            let mut x = center;
+            for _ in 0..500 {
+                x = x.next_down();
             }
+            let mut prev = tail(x, Some(3.0));
+            for _ in 0..1000 {
+                let xn = x.next_up();
+                let cur = tail(xn, Some(3.0));
+                assert!(
+                    cur <= prev,
+                    "non-monotonic t(3) tail across ({x:.17e}, {xn:.17e}): prev={prev:.17e} < cur={cur:.17e}"
+                );
+                prev = cur;
+                x = xn;
+            }
+            let fast = tail(center, Some(3.0));
+            let ref_v = tail_beta_reference(center, 3.0);
+            let rel = (fast - ref_v).abs() / ref_v.max(1e-30);
+            assert!(rel < 1e-13, "t(3) rel err {rel:e} at x={center}");
         }
     }
 

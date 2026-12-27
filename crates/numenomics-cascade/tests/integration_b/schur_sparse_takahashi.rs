@@ -951,6 +951,7 @@ fn sparse_and_dense_reject_perturbed_secant_conditioning_collapse() {
 fn sparse_and_dense_reject_asymmetric_secant_and_hvp_and_nonfinite_core_grad() {
     struct AdversarialSparseTarget {
         b: usize,
+        scale: f64,
         asymmetric_secant: bool,
         asymmetric_hvp: bool,
         nan_core_grad: bool,
@@ -963,12 +964,13 @@ fn sparse_and_dense_reject_asymmetric_secant_and_hvp_and_nonfinite_core_grad() {
 
         fn log_density(&self, x: &[f64]) -> f64 {
             let u = x[0];
+            let s = self.scale;
             let mut lp = -0.5 * u * u;
             for i in 0..self.b {
                 let wi = x[1 + i];
-                lp -= 1.5 * wi * wi;
+                lp -= (1.5 * s) * wi * wi;
                 if i + 1 < self.b {
-                    lp -= 0.25 * wi * x[2 + i];
+                    lp -= (0.25 * s) * wi * x[2 + i];
                 }
             }
             lp
@@ -976,17 +978,18 @@ fn sparse_and_dense_reject_asymmetric_secant_and_hvp_and_nonfinite_core_grad() {
 
         fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
             let u = x[0];
+            let s = self.scale;
             grad[0] = if self.nan_core_grad { f64::NAN } else { -u };
             for i in 0..self.b {
-                let mut g = -3.0 * x[1 + i];
+                let mut g = -(3.0 * s) * x[1 + i];
                 if i > 0 {
-                    g -= 0.25 * x[i];
+                    g -= (0.25 * s) * x[i];
                 }
                 if i + 1 < self.b {
                     let c = if self.asymmetric_secant && i == 0 {
-                        0.75 // inconsistent with (1, 0) = 0.25 -> 0.5 discrepancy
+                        0.75 * s // inconsistent with (1, 0) = 0.25*s -> 3x discrepancy
                     } else {
-                        0.25
+                        0.25 * s
                     };
                     g -= c * x[2 + i];
                 }
@@ -996,17 +999,18 @@ fn sparse_and_dense_reject_asymmetric_secant_and_hvp_and_nonfinite_core_grad() {
         }
 
         fn log_density_hvp(&self, x: &[f64], v: &[f64], hvp_out: &mut [f64]) -> Option<f64> {
+            let s = self.scale;
             hvp_out[0] = -v[0];
             for i in 0..self.b {
-                let mut hv = -3.0 * v[1 + i];
+                let mut hv = -(3.0 * s) * v[1 + i];
                 if i > 0 {
-                    hv -= 0.25 * v[i];
+                    hv -= (0.25 * s) * v[i];
                 }
                 if i + 1 < self.b {
                     let c = if self.asymmetric_hvp && i == 0 {
-                        0.75
+                        0.75 * s
                     } else {
-                        0.25
+                        0.25 * s
                     };
                     hv -= c * v[2 + i];
                 }
@@ -1040,30 +1044,44 @@ fn sparse_and_dense_reject_asymmetric_secant_and_hvp_and_nonfinite_core_grad() {
         .unwrap()
     };
 
-    // Asymmetric secant rejected on both sparse (b=16) and dense (b=4) paths.
+    // Asymmetric secant & HVP rejected at both unit scale (1.0) and small scale (1e-8)
+    // across sparse (b=16) and dense (b=4) paths.
     for &(b, expect_sparse) in &[(16_usize, true), (4_usize, false)] {
         let spec = make_tridiag_spec(b);
         assert_eq!(spec.uses_sparse_plan(), expect_sparse);
-        let t_sec = AdversarialSparseTarget {
-            b,
-            asymmetric_secant: true,
-            asymmetric_hvp: false,
-            nan_core_grad: false,
-        };
-        let s_sec = SchurCollapsedTarget::new_exact_secant(&t_sec, spec.clone());
-        assert_eq!(s_sec.log_density(&[0.2]), f64::NEG_INFINITY);
+        for &scale in &[1.0_f64, 1e-8_f64] {
+            let t_sec = AdversarialSparseTarget {
+                b,
+                scale,
+                asymmetric_secant: true,
+                asymmetric_hvp: false,
+                nan_core_grad: false,
+            };
+            let s_sec = SchurCollapsedTarget::new_exact_secant(&t_sec, spec.clone());
+            assert_eq!(
+                s_sec.log_density(&[0.2]),
+                f64::NEG_INFINITY,
+                "asymmetric secant must be rejected (b={b}, scale={scale:e})"
+            );
 
-        let t_hvp = AdversarialSparseTarget {
-            b,
-            asymmetric_secant: false,
-            asymmetric_hvp: true,
-            nan_core_grad: false,
-        };
-        let s_hvp = SchurCollapsedTarget::new(&t_hvp, spec.clone());
-        assert_eq!(s_hvp.log_density(&[0.2]), f64::NEG_INFINITY);
+            let t_hvp = AdversarialSparseTarget {
+                b,
+                scale,
+                asymmetric_secant: false,
+                asymmetric_hvp: true,
+                nan_core_grad: false,
+            };
+            let s_hvp = SchurCollapsedTarget::new(&t_hvp, spec.clone());
+            assert_eq!(
+                s_hvp.log_density(&[0.2]),
+                f64::NEG_INFINITY,
+                "asymmetric HVP must be rejected (b={b}, scale={scale:e})"
+            );
+        }
 
         let t_nan = AdversarialSparseTarget {
             b,
+            scale: 1.0,
             asymmetric_secant: false,
             asymmetric_hvp: false,
             nan_core_grad: true,
@@ -1075,4 +1093,91 @@ fn sparse_and_dense_reject_asymmetric_secant_and_hvp_and_nonfinite_core_grad() {
             "non-finite core grad must reject log_density even when grad_out is None (sparse={expect_sparse})"
         );
     }
+}
+
+#[test]
+fn sparse_midpoint_handles_1e308_spd_blocks_without_overflow() {
+    // Large-scale symmetric SPD block (diag = 1.5e308, off = 1e308) must not overflow
+    // intermediate averaging when symmetrizing mirrored entries (`f64::midpoint`).
+    struct HugeSpdBlocks {
+        n_blocks: usize,
+    }
+    impl Target for HugeSpdBlocks {
+        fn dim(&self) -> usize {
+            1 + 2 * self.n_blocks
+        }
+        fn log_density(&self, x: &[f64]) -> f64 {
+            let mut lp = -0.5 * x[0] * x[0];
+            for blk in 0..self.n_blocks {
+                let w0 = x[1 + 2 * blk];
+                let w1 = x[2 + 2 * blk];
+                if w0 != 0.0 || w1 != 0.0 {
+                    lp -= 0.75e308 * (w0 * w0 + w1 * w1) + 1.0e308 * w0 * w1;
+                }
+            }
+            lp
+        }
+        fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
+            grad[0] = -x[0];
+            for blk in 0..self.n_blocks {
+                let i0 = 1 + 2 * blk;
+                let i1 = i0 + 1;
+                let w0 = x[i0];
+                let w1 = x[i1];
+                grad[i0] = if w0 == 0.0 && w1 == 0.0 {
+                    0.0
+                } else {
+                    -(1.5e308 * w0 + 1.0e308 * w1)
+                };
+                grad[i1] = if w0 == 0.0 && w1 == 0.0 {
+                    0.0
+                } else {
+                    -(1.0e308 * w0 + 1.5e308 * w1)
+                };
+            }
+            self.log_density(x)
+        }
+        fn log_density_hvp(&self, x: &[f64], v: &[f64], hvp_out: &mut [f64]) -> Option<f64> {
+            hvp_out[0] = -v[0];
+            for blk in 0..self.n_blocks {
+                let i0 = 1 + 2 * blk;
+                let i1 = i0 + 1;
+                hvp_out[i0] = -(1.5e308 * v[i0] + 1.0e308 * v[i1]);
+                hvp_out[i1] = -(1.0e308 * v[i0] + 1.5e308 * v[i1]);
+            }
+            Some(self.log_density(x))
+        }
+    }
+    let n_blocks = 8_usize;
+    let b = 2 * n_blocks;
+    let mut pairs = Vec::new();
+    for blk in 0..n_blocks {
+        let a = 2 * blk;
+        let c = a + 1;
+        pairs.push((a, a));
+        pairs.push((c, c));
+        pairs.push((a, c));
+        pairs.push((c, a));
+    }
+    let colors: Vec<usize> = (0..b).map(|i| i % 2).collect();
+    let huge_spec = SchurCollapseSpec::new(
+        1 + b,
+        (1..=b).collect(),
+        vec![0],
+        pairs,
+        colors,
+        2,
+        vec![],
+        1,
+        0,
+    )
+    .unwrap();
+    assert!(huge_spec.uses_sparse_plan());
+    let huge_target = HugeSpdBlocks { n_blocks };
+    let huge_schur = SchurCollapsedTarget::new(&huge_target, huge_spec);
+    let lp_huge = huge_schur.log_density(&[0.2]);
+    assert!(
+        lp_huge.is_finite(),
+        "symmetric 1e308 SPD block must not overflow midpoint averaging: lp={lp_huge}"
+    );
 }

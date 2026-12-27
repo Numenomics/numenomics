@@ -630,14 +630,29 @@ fn pfn_train_batch_rejects_oversized_aggregate_logits_before_retaining() {
             ..Query::new(vec![0.0])
         })
         .collect();
-    let task = TrainingTask {
+    let task1 = TrainingTask {
         context: Context::default(),
-        spec,
+        spec: spec.clone(),
         queries,
         outcomes: vec![0.0; 300],
     };
+    // Give the second task an invalid query feature dimension (2 != feature_dim 1).
+    // If aggregate allocation checking ran after `cache.emissions`, `check_queries` would return
+    // `DimensionMismatch` first; getting `InvalidConfig` proves early pre-emission rejection.
+    let bad_dim_queries: Vec<Query> = (0_u64..300)
+        .map(|i| Query {
+            event_id: Some(i),
+            ..Query::new(vec![0.0, 0.0])
+        })
+        .collect();
+    let task2 = TrainingTask {
+        context: Context::default(),
+        spec,
+        queries: bad_dim_queries,
+        outcomes: vec![0.0; 300],
+    };
     assert!(matches!(
-        learner.train_batch(&[task.clone(), task], &mut state),
+        learner.train_batch(&[task1, task2], &mut state),
         Err(numenomics_sbi::SbiError::InvalidConfig { .. })
     ));
 }
