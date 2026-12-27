@@ -1398,7 +1398,7 @@ fn checked_bridge_log_ratio(lp: f64, lq: f64) -> Result<f64, VNextError> {
         )));
     }
     let lw = lp - lq;
-    if lw.is_nan() || lw == f64::INFINITY {
+    if !lw.is_finite() {
         return Err(VNextError::Numerical(format!(
             "overflowing bridge log-ratio (lp={lp}, lq={lq})"
         )));
@@ -2669,6 +2669,8 @@ mod tests {
         assert!(checked_bridge_log_ratio(-1.0, f64::NAN).is_err());
         assert!(checked_bridge_log_ratio(-1.0, f64::NEG_INFINITY).is_err());
         assert!(checked_bridge_log_ratio(-1.0, f64::INFINITY).is_err());
+        assert!(checked_bridge_log_ratio(f64::MAX, -f64::MAX).is_err());
+        assert!(checked_bridge_log_ratio(-f64::MAX, f64::MAX).is_err());
 
         // End-to-end target returning NaN or +inf outside a box MUST return Err (never silently
         // bias `log_z_hat` downward by treating NaN/+inf as zero mass).
