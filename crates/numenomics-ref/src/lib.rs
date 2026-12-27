@@ -13,5 +13,5 @@ pub mod ode;
 pub mod tensor;
 
 pub use env::{DataEnv, ParamEnv};
-pub use eval::{BoundRefEvaluator, RefInterpreter};
+pub use eval::{BoundRefEvaluator, EvalContext, RefInterpreter};
 pub use tensor::{Scalar, Tensor};

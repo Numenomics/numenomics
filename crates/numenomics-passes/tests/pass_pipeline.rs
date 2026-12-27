@@ -512,6 +512,7 @@ fn gate2_deterministically_rejects_corrupted_and_unsound_certificates() {
         kind: FactorKind::Potential {
             expr: alpha_ref,
             scope: vec![elim.eliminated_var],
+            role: numenomics_model::PotentialRole::Raw,
         },
         modifier: None,
         span: SourceSpan::SYNTHETIC,

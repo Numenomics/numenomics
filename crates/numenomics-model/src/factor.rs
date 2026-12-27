@@ -415,6 +415,53 @@ impl DistFamily {
     }
 }
 
+/// Semantic origin of a [`FactorKind::Potential`] factor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum PotentialRole {
+    /// Raw `potential(...) += ...` statement or pass-generated marginalized potential.
+    #[default]
+    Raw,
+    /// Improper flat prior (`x ~ flat()`), contributing `0.0`.
+    FlatPrior {
+        /// Parameter declared with `flat()`.
+        target: VarId,
+    },
+    /// Custom `dist` prior (`x ~ my_dist(args...)`) lowered to a potential.
+    Prior {
+        /// Parameter sampled from the custom distribution.
+        target: VarId,
+    },
+    /// Custom `dist` observation (`observe y ~ my_dist(args...)`) lowered to a potential.
+    Observed {
+        /// Optional missingness indicator expression from `| mi(is_missing)` or `real?`.
+        #[serde(default)]
+        is_missing: Option<ExprId>,
+    },
+}
+
+impl PotentialRole {
+    pub(crate) fn encode_canonical(self, enc: &mut CanonicalEncoder) {
+        match self {
+            Self::Raw => enc.write_tag(0),
+            Self::FlatPrior { target } => {
+                enc.write_tag(1);
+                enc.write_u32(target.0);
+            }
+            Self::Prior { target } => {
+                enc.write_tag(2);
+                enc.write_u32(target.0);
+            }
+            Self::Observed { is_missing } => {
+                enc.write_tag(3);
+                enc.write_bool(is_missing.is_some());
+                if let Some(id) = is_missing {
+                    enc.write_u32(id.0);
+                }
+            }
+        }
+    }
+}
+
 /// The 4 canonical factor kinds of `ModelGraph` v2 (RFC §4.2).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum FactorKind {
@@ -456,6 +503,10 @@ pub enum FactorKind {
         expr: ExprId,
         /// Explicit variable scope read by `expr`.
         scope: Vec<VarId>,
+        /// Semantic origin distinguishing custom `dist` priors/observations, `flat()`
+        /// priors, and raw `potential(...)` statements.
+        #[serde(default)]
+        role: PotentialRole,
     },
 }
 
@@ -494,10 +545,11 @@ impl FactorKind {
                 enc.write_slice(finite_vars, |e, v| e.write_u32(v.0));
                 enc.write_u32(logits.0);
             }
-            Self::Potential { expr, scope } => {
+            Self::Potential { expr, scope, role } => {
                 enc.write_tag(3);
                 enc.write_u32(expr.0);
                 enc.write_slice(scope, |e, v| e.write_u32(v.0));
+                role.encode_canonical(enc);
             }
         }
     }

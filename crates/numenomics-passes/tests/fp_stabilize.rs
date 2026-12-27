@@ -1094,6 +1094,7 @@ model gather_occ[I, J](a: real[I, J], b: real[J], idx_j: index[J]) {
     gather_model.factors[pot_idx].kind = FactorKind::Potential {
         expr: log_sum,
         scope: Vec::new(),
+        role: numenomics_model::PotentialRole::Raw,
     };
     assert!(
         stabilize_fp_expressions(&gather_model.to_constrained_density())
@@ -1182,6 +1183,7 @@ model reduce_occ[N, M](a: real[N, N], b: real[M]) {
     reduce_model.factors[pot_idx].kind = FactorKind::Potential {
         expr: log_combined,
         scope: Vec::new(),
+        role: numenomics_model::PotentialRole::Raw,
     };
     assert!(
         stabilize_fp_expressions(&reduce_model.to_constrained_density())
@@ -1481,6 +1483,7 @@ model scan_shadow[T]() {
     scan_shadow.factors[pot_idx].kind = FactorKind::Potential {
         expr: scan_node,
         scope: Vec::new(),
+        role: numenomics_model::PotentialRole::Raw,
     };
     assert!(
         stabilize_fp_expressions(&scan_shadow.to_constrained_density())

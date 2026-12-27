@@ -1781,8 +1781,21 @@ fn factor_refs_var(d: &Density<Constrained>, factor: &Factor, target: VarId) -> 
             finite_vars,
             logits,
         } => finite_vars.contains(&target) || expr_refs_var(d, *logits, target),
-        FactorKind::Potential { expr, scope } => {
-            scope.contains(&target) || expr_refs_var(d, *expr, target)
+        FactorKind::Potential { expr, scope, role } => {
+            scope.contains(&target)
+                || expr_refs_var(d, *expr, target)
+                || matches!(
+                    role,
+                    numenomics_model::PotentialRole::FlatPrior { target: v }
+                        | numenomics_model::PotentialRole::Prior { target: v }
+                        if *v == target
+                )
+                || matches!(
+                    role,
+                    numenomics_model::PotentialRole::Observed {
+                        is_missing: Some(miss)
+                    } if expr_refs_var(d, *miss, target)
+                )
         }
     }
 }

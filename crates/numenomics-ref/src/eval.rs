@@ -12,8 +12,8 @@ use crate::math::{
 use crate::tensor::{Scalar, Tensor, compute_strides, eval_contract, unflatten};
 use numenomics_model::{
     Atom, DimId, DistFamily, DistModifier, Dtype, Evaluator, ExprId, ExprKind, FactorKind,
-    FaultKind, GpKernel, Layout, LinOp, Literal, MapOp, Model, Outcome, ScanOutput, Size,
-    SourceSpan, Support, VEC_LIKE_KERNEL, VarId, VarKind, VarLayout, is_ode_kernel,
+    FaultKind, GpKernel, Layout, LinOp, Literal, MapOp, Model, Outcome, PotentialRole, ScanOutput,
+    Size, SourceSpan, Support, VEC_LIKE_KERNEL, VarId, VarKind, VarLayout, is_ode_kernel,
     parse_user_ode_kernel,
 };
 use std::collections::BTreeMap;
@@ -385,7 +385,21 @@ fn resolve_dim_sizes(model: &Model, data: &DataEnv) -> Result<BTreeMap<DimId, us
     Ok(map)
 }
 
-struct EvalContext<'a> {
+type KernelHook<'k> = dyn FnMut(
+        ExprId,
+        &str,
+        &[Tensor],
+        &BTreeMap<DimId, usize>,
+        SourceSpan,
+    ) -> Option<Result<Tensor, Outcome>>
+    + 'k;
+
+/// Mutable evaluation context for direct interpretation of a [`Model`].
+///
+/// Shared by [`RefInterpreter`] and downstream effect handlers so expression,
+/// `LinOp`, `Scan`, distribution, and modifier semantics stay bit-for-bit identical.
+#[derive(Debug)]
+pub struct EvalContext<'a> {
     model: &'a Model,
     dim_sizes: BTreeMap<DimId, usize>,
     vars: BTreeMap<VarId, Tensor>,
@@ -393,8 +407,63 @@ struct EvalContext<'a> {
 }
 
 impl<'a> EvalContext<'a> {
+    /// Creates an evaluation context from explicit pre-bound variables (for partial
+    /// forward simulation or out-of-sample prediction).
+    #[must_use]
+    pub const fn new(
+        model: &'a Model,
+        dim_sizes: BTreeMap<DimId, usize>,
+        vars: BTreeMap<VarId, Tensor>,
+    ) -> Self {
+        Self {
+            model,
+            dim_sizes,
+            vars,
+            plate_indices: BTreeMap::new(),
+        }
+    }
+
+    /// Reference to the immutable [`Model`] being evaluated.
+    #[must_use]
+    pub const fn model(&self) -> &'a Model {
+        self.model
+    }
+
+    /// Resolved concrete sizes of every model dimension.
+    #[must_use]
+    pub const fn dim_sizes(&self) -> &BTreeMap<DimId, usize> {
+        &self.dim_sizes
+    }
+
+    /// Currently bound variable values.
+    #[must_use]
+    pub const fn vars(&self) -> &BTreeMap<VarId, Tensor> {
+        &self.vars
+    }
+
+    /// Mutable access to bound variable values.
+    pub const fn vars_mut(&mut self) -> &mut BTreeMap<VarId, Tensor> {
+        &mut self.vars
+    }
+
+    /// Active enclosing plate coordinates keyed by [`DimId`].
+    #[must_use]
+    pub const fn plate_indices(&self) -> &BTreeMap<DimId, usize> {
+        &self.plate_indices
+    }
+
+    /// Mutable access to active enclosing plate coordinates.
+    pub const fn plate_indices_mut(&mut self) -> &mut BTreeMap<DimId, usize> {
+        &mut self.plate_indices
+    }
+
+    /// Builds a fully bound evaluation context from `(data, params)`.
+    ///
+    /// # Errors
+    /// Returns [`Outcome::Fault`] if required dimensions, data, or parameters are missing,
+    /// mismatched, out of index bounds, or non-finite.
     #[allow(clippy::too_many_lines)]
-    fn build(model: &'a Model, data: &DataEnv, params: &ParamEnv) -> Result<Self, Outcome> {
+    pub fn build(model: &'a Model, data: &DataEnv, params: &ParamEnv) -> Result<Self, Outcome> {
         let dim_sizes = resolve_dim_sizes(model, data)?;
         let mut vars = BTreeMap::new();
 
@@ -594,8 +663,13 @@ impl<'a> EvalContext<'a> {
         })
     }
 
+    /// Validates all declared parameter support constraints.
+    ///
+    /// # Errors
+    /// Returns [`Outcome::OutsideSupport`] if any parameter violates its declared support,
+    /// or [`Outcome::Fault`] if evaluating a support bound fails.
     #[allow(clippy::too_many_lines)]
-    fn check_supports(&mut self) -> Result<(), Outcome> {
+    pub fn check_supports(&mut self) -> Result<(), Outcome> {
         for var in &self.model.vars {
             if var.kind != VarKind::Param {
                 continue;
@@ -720,7 +794,11 @@ impl<'a> EvalContext<'a> {
         Ok(())
     }
 
-    fn eval_deterministics(&mut self) -> Result<(), Outcome> {
+    /// Evaluates all [`VarKind::Deterministic`] variables in declaration order.
+    ///
+    /// # Errors
+    /// Returns [`Outcome`] if evaluating any deterministic initializer fails.
+    pub fn eval_deterministics(&mut self) -> Result<(), Outcome> {
         for var in &self.model.vars {
             if var.kind == VarKind::Deterministic
                 && let Some(init_id) = var.init
@@ -732,17 +810,30 @@ impl<'a> EvalContext<'a> {
         Ok(())
     }
 
-    fn eval_factor(&mut self, factor: &numenomics_model::Factor) -> Outcome {
+    /// Evaluates every plate instance of `factor`, returning one `Option<f64>` per plate
+    /// coordinate in row-major order.
+    ///
+    /// Entries skipped by `| mi(is_missing)` (or synthesized `real?` missingness, on both
+    /// built-in `Dist` and custom-`dist` `Potential` factors) return `None` without
+    /// evaluating the underlying observation density so downstream diagnostics (PSIS-LOO,
+    /// WAIC, SE, Pareto-k) exclude missing observations rather than padding zeros.
+    ///
+    /// # Errors
+    /// Returns the first non-finite [`Outcome`] (`OutsideSupport` or `Fault`) encountered.
+    pub fn eval_factor_pointwise(
+        &mut self,
+        factor: &numenomics_model::Factor,
+    ) -> Result<Vec<Option<f64>>, Outcome> {
         for (i, &dim) in factor.plates.iter().enumerate() {
             if factor.plates[..i].contains(&dim) {
-                return Outcome::Fault {
+                return Err(Outcome::Fault {
                     site: factor.span,
                     kind: FaultKind::DimensionMismatch,
                     message: format!(
                         "factor {:?} has duplicate plate dimension {dim:?}: nested plates over the same DimId are forbidden (plate indices are keyed by DimId)",
                         factor.id
                     ),
-                };
+                });
             }
         }
         let plate_shape: Vec<usize> = factor.plates.iter().map(|d| self.dim_sizes[d]).collect();
@@ -752,36 +843,79 @@ impl<'a> EvalContext<'a> {
             .max(usize::from(plate_shape.is_empty()));
         let strides = compute_strides(&plate_shape);
 
-        let mut acc = 0.0_f64;
+        let mi_expr = match (&factor.kind, &factor.modifier) {
+            (FactorKind::Dist { .. }, Some(modifier)) => modifier.missing_indicator(),
+            (
+                FactorKind::Potential {
+                    role: PotentialRole::Observed { is_missing },
+                    ..
+                },
+                _,
+            ) => *is_missing,
+            _ => None,
+        };
+
+        let mut values = Vec::with_capacity(total);
         for flat in 0..total {
             let coords = unflatten(flat, &strides, &plate_shape);
             self.plate_indices.clear();
             for (&dim, &coord) in factor.plates.iter().zip(&coords) {
                 self.plate_indices.insert(dim, coord);
             }
-            let step = self.eval_factor_instance(factor);
-            match step {
-                Outcome::Finite(v) => acc += v,
-                other => return other,
+            if let Some(miss_id) = mi_expr {
+                let is_missing = match self
+                    .eval_expr(miss_id)
+                    .and_then(|t| t.to_scalar(factor.span))
+                    .and_then(|s| s.as_bool(factor.span))
+                {
+                    Ok(b) => b,
+                    Err(other) => {
+                        self.plate_indices.clear();
+                        return Err(other);
+                    }
+                };
+                if is_missing {
+                    values.push(None);
+                    continue;
+                }
+            }
+            match self.eval_factor_instance(factor) {
+                Outcome::Finite(v) => values.push(Some(v)),
+                other => {
+                    self.plate_indices.clear();
+                    return Err(other);
+                }
             }
         }
         self.plate_indices.clear();
-        if acc.is_finite() {
-            Outcome::Finite(acc)
-        } else {
-            Outcome::Fault {
-                site: factor.span,
-                kind: if acc.is_nan() {
-                    FaultKind::NaN
+        Ok(values)
+    }
+
+    /// Evaluates the summed log-density contribution of `factor` across all of its plates.
+    pub fn eval_factor(&mut self, factor: &numenomics_model::Factor) -> Outcome {
+        match self.eval_factor_pointwise(factor) {
+            Ok(values) => {
+                let acc: f64 = values.into_iter().flatten().sum();
+                if acc.is_finite() {
+                    Outcome::Finite(acc)
                 } else {
-                    FaultKind::Infinity
-                },
-                message: "non-finite factor contribution".into(),
+                    Outcome::Fault {
+                        site: factor.span,
+                        kind: if acc.is_nan() {
+                            FaultKind::NaN
+                        } else {
+                            FaultKind::Infinity
+                        },
+                        message: "non-finite factor contribution".into(),
+                    }
+                }
             }
+            Err(other) => other,
         }
     }
 
-    fn eval_factor_instance(&mut self, factor: &numenomics_model::Factor) -> Outcome {
+    /// Evaluates one plate instance of `factor` under the current `plate_indices`.
+    pub fn eval_factor_instance(&mut self, factor: &numenomics_model::Factor) -> Outcome {
         match &factor.kind {
             FactorKind::Dist {
                 family,
@@ -958,6 +1092,33 @@ impl<'a> EvalContext<'a> {
                 None => None,
             };
             return scalar_dist_cens_logp(family, &f_args, lo, hi, site);
+        }
+
+        if trunc.is_some()
+            && matches!(
+                family,
+                DistFamily::Categorical
+                    | DistFamily::CategoricalLogit
+                    | DistFamily::Dirichlet
+                    | DistFamily::LkjCorrChol
+                    | DistFamily::Multinomial
+                    | DistFamily::MultinomialLogit
+                    | DistFamily::DirichletMultinomial
+                    | DistFamily::OrderedLogistic
+                    | DistFamily::OrderedProbit
+                    | DistFamily::OrderedSratio
+                    | DistFamily::OrderedCratio
+                    | DistFamily::OrderedAcat
+                    | DistFamily::MvNormal
+                    | DistFamily::MvNormalChol
+                    | DistFamily::MvNormalPrec
+            )
+        {
+            return Outcome::Fault {
+                site,
+                kind: FaultKind::UnsupportedOperation,
+                message: format!("trunc modifier is not supported for {}", family.as_str()),
+            };
         }
 
         let val_t = match self.eval_expr(value_id) {
@@ -1183,7 +1344,7 @@ impl<'a> EvalContext<'a> {
                 Err(o) => return o,
             }
         }
-        let p_tensor = match self.materialize_linop(precision, site) {
+        let p_tensor = match self.materialize_linop(precision, site, None) {
             Ok(t) => t,
             Err(o) => return o,
         };
@@ -1274,8 +1435,43 @@ impl<'a> EvalContext<'a> {
         }
     }
 
+    /// Evaluates an expression node in the current context.
+    ///
+    /// # Errors
+    /// Returns [`Outcome`] on unbound variables, domain/dimension faults, or unsupported ops.
+    pub fn eval_expr(&mut self, id: ExprId) -> Result<Tensor, Outcome> {
+        self.eval_expr_inner(id, None)
+    }
+
+    /// Evaluates an expression node, delegating unregistered [`ExprKind::Call`] kernels
+    /// (such as `<family>_rng` generated-quantity calls) to `custom_kernel`, which also
+    /// receives the active enclosing plate/scan coordinates.
+    ///
+    /// # Errors
+    /// Returns [`Outcome`] on unbound variables, domain/dimension faults, or unsupported ops.
+    pub fn eval_expr_with_kernel<F>(
+        &mut self,
+        id: ExprId,
+        mut custom_kernel: F,
+    ) -> Result<Tensor, Outcome>
+    where
+        F: FnMut(
+            ExprId,
+            &str,
+            &[Tensor],
+            &BTreeMap<DimId, usize>,
+            SourceSpan,
+        ) -> Option<Result<Tensor, Outcome>>,
+    {
+        self.eval_expr_inner(id, Some(&mut custom_kernel))
+    }
+
     #[allow(clippy::too_many_lines)]
-    fn eval_expr(&mut self, id: ExprId) -> Result<Tensor, Outcome> {
+    fn eval_expr_inner(
+        &mut self,
+        id: ExprId,
+        mut custom_kernel: Option<&mut KernelHook<'_>>,
+    ) -> Result<Tensor, Outcome> {
         let node = self
             .model
             .exprs
@@ -1318,9 +1514,9 @@ impl<'a> EvalContext<'a> {
                     Ok(Tensor::scalar(Scalar::Int(idx as i64)))
                 }
             },
-            ExprKind::Map { op, args } => self.eval_map(op, &args, site),
+            ExprKind::Map { op, args } => self.eval_map(op, &args, site, custom_kernel),
             ExprKind::Reduce { op, arg, dims } => {
-                let t = self.eval_expr(arg)?;
+                let t = self.eval_expr_inner(arg, custom_kernel)?;
                 t.reduce(op, &dims, site)
             }
             ExprKind::Gather {
@@ -1329,19 +1525,22 @@ impl<'a> EvalContext<'a> {
                 axis,
                 index,
             } => {
-                let src = self.eval_expr(source)?;
-                let idx = self.eval_expr(index)?;
+                let src = self.eval_expr_inner(source, custom_kernel.as_deref_mut())?;
+                let idx = self.eval_expr_inner(index, custom_kernel)?;
                 src.gather(dim, axis, &idx, site)
             }
             ExprKind::Contract { inputs, output } => {
                 let mut evaluated = Vec::with_capacity(inputs.len());
                 for (eid, labels) in &inputs {
-                    evaluated.push((self.eval_expr(*eid)?, labels.as_slice()));
+                    evaluated.push((
+                        self.eval_expr_inner(*eid, custom_kernel.as_deref_mut())?,
+                        labels.as_slice(),
+                    ));
                 }
                 let refs: Vec<(&Tensor, &[u8])> = evaluated.iter().map(|(t, l)| (t, *l)).collect();
                 eval_contract(&refs, &output, site)
             }
-            ExprKind::LinOp(op) => self.materialize_linop(&op, site),
+            ExprKind::LinOp(op) => self.materialize_linop(&op, site, custom_kernel),
             ExprKind::Scan {
                 seq_dim,
                 init,
@@ -1350,27 +1549,38 @@ impl<'a> EvalContext<'a> {
                 output,
             } => {
                 let len = self.dim_sizes[&seq_dim];
-                let mut carry = self.eval_expr(init)?;
+                let mut carry = self.eval_expr_inner(init, custom_kernel.as_deref_mut())?;
                 let prev_plate = self.plate_indices.get(&seq_dim).copied();
+                let prev_carry = self.vars.get(&carry_var).cloned();
                 let mut all_steps = if output == ScanOutput::All {
                     Vec::with_capacity(len * carry.data.len())
                 } else {
                     Vec::new()
                 };
-                for t in 0..len {
-                    self.plate_indices.insert(seq_dim, t);
-                    self.vars.insert(carry_var, carry);
-                    carry = self.eval_expr(body)?;
-                    if output == ScanOutput::All {
-                        all_steps.extend_from_slice(&carry.data);
+                // Execute the scan loop in a fallible closure so `carry_var` and
+                // `plate_indices[seq_dim]` are restored on every exit path, including faults.
+                let loop_res: Result<Tensor, Outcome> = (|| {
+                    for t in 0..len {
+                        self.plate_indices.insert(seq_dim, t);
+                        self.vars.insert(carry_var, carry);
+                        carry = self.eval_expr_inner(body, custom_kernel.as_deref_mut())?;
+                        if output == ScanOutput::All {
+                            all_steps.extend_from_slice(&carry.data);
+                        }
                     }
+                    Ok(carry)
+                })();
+                if let Some(old_carry) = prev_carry {
+                    self.vars.insert(carry_var, old_carry);
+                } else {
+                    self.vars.remove(&carry_var);
                 }
-                self.vars.remove(&carry_var);
                 if let Some(old) = prev_plate {
                     self.plate_indices.insert(seq_dim, old);
                 } else {
                     self.plate_indices.remove(&seq_dim);
                 }
+                let carry = loop_res?;
                 if output == ScanOutput::All {
                     let mut out_dims = vec![seq_dim];
                     out_dims.extend_from_slice(&carry.dims);
@@ -1389,7 +1599,7 @@ impl<'a> EvalContext<'a> {
                 if is_ode_kernel(&kernel.0) {
                     let mut evaluated = Vec::with_capacity(args.len());
                     for a in args {
-                        evaluated.push(self.eval_expr(a)?);
+                        evaluated.push(self.eval_expr_inner(a, custom_kernel.as_deref_mut())?);
                     }
                     crate::ode::eval_ode_kernel(&kernel.0, &evaluated, site)
                 } else if let Some((stiff, ode_id)) = parse_user_ode_kernel(&kernel.0) {
@@ -1404,7 +1614,7 @@ impl<'a> EvalContext<'a> {
                             ),
                         });
                     }
-                    let tmpl = self.eval_expr(args[0])?;
+                    let tmpl = self.eval_expr_inner(args[0], custom_kernel.as_deref_mut())?;
                     if tmpl.dims.len() != 1 {
                         return Err(Outcome::Fault {
                             site,
@@ -1428,7 +1638,9 @@ impl<'a> EvalContext<'a> {
                     }
                     let mut data = Vec::with_capacity(expected_len);
                     for &a in &args[1..] {
-                        let s = self.eval_expr(a)?.to_scalar(site)?;
+                        let s = self
+                            .eval_expr_inner(a, custom_kernel.as_deref_mut())?
+                            .to_scalar(site)?;
                         data.push(Scalar::Real(s.as_f64(site)?));
                     }
                     Ok(Tensor {
@@ -1436,6 +1648,24 @@ impl<'a> EvalContext<'a> {
                         shape: tmpl.shape,
                         data,
                     })
+                } else if custom_kernel.is_some() {
+                    let mut evaluated = Vec::with_capacity(args.len());
+                    for a in args {
+                        evaluated.push(self.eval_expr_inner(a, custom_kernel.as_deref_mut())?);
+                    }
+                    if let Some(res) = custom_kernel
+                        .and_then(|hook| hook(id, &kernel.0, &evaluated, &self.plate_indices, site))
+                    {
+                        res
+                    } else {
+                        Err(Outcome::Fault {
+                            site,
+                            kind: FaultKind::UnsupportedOperation,
+                            message: format!(
+                                "unregistered kernel call `{kernel}` in reference interpreter"
+                            ),
+                        })
+                    }
                 } else {
                     Err(Outcome::Fault {
                         site,
@@ -1575,19 +1805,31 @@ impl<'a> EvalContext<'a> {
         op: MapOp,
         args: &[ExprId],
         site: SourceSpan,
+        mut custom_kernel: Option<&mut KernelHook<'_>>,
     ) -> Result<Tensor, Outcome> {
+        if args.len() != op.arity() {
+            return Err(Outcome::Fault {
+                site,
+                kind: FaultKind::DimensionMismatch,
+                message: format!(
+                    "MapOp {op:?} expects {} arg(s), got {}",
+                    op.arity(),
+                    args.len()
+                ),
+            });
+        }
         // Guarded Select: ONLY evaluate the taken branch when condition is scalar! (RFC §8 Rule 2)
         if op == MapOp::Select {
-            let cond = self.eval_expr(args[0])?;
+            let cond = self.eval_expr_inner(args[0], custom_kernel.as_deref_mut())?;
             if cond.is_scalar() {
                 return if cond.to_scalar(site)?.as_bool(site)? {
-                    self.eval_expr(args[1])
+                    self.eval_expr_inner(args[1], custom_kernel)
                 } else {
-                    self.eval_expr(args[2])
+                    self.eval_expr_inner(args[2], custom_kernel)
                 };
             }
-            let then_t = self.eval_expr(args[1])?;
-            let else_t = self.eval_expr(args[2])?;
+            let then_t = self.eval_expr_inner(args[1], custom_kernel.as_deref_mut())?;
+            let else_t = self.eval_expr_inner(args[2], custom_kernel)?;
             let mut out = Vec::with_capacity(cond.data.len());
             for (i, &c) in cond.data.iter().enumerate() {
                 if c.as_bool(site)? {
@@ -1604,9 +1846,9 @@ impl<'a> EvalContext<'a> {
         }
 
         if op == MapOp::LogMix {
-            let p_t = self.eval_expr(args[0])?;
-            let lp1_t = self.eval_expr(args[1])?;
-            let lp2_t = self.eval_expr(args[2])?;
+            let p_t = self.eval_expr_inner(args[0], custom_kernel.as_deref_mut())?;
+            let lp1_t = self.eval_expr_inner(args[1], custom_kernel.as_deref_mut())?;
+            let lp2_t = self.eval_expr_inner(args[2], custom_kernel)?;
             return eval_ternary_map(&p_t, &lp1_t, &lp2_t, site, |p, lp1, lp2| {
                 log_mix(p.as_f64(site)?, lp1.as_f64(site)?, lp2.as_f64(site)?, site)
                     .map(Scalar::Real)
@@ -1614,13 +1856,13 @@ impl<'a> EvalContext<'a> {
         }
 
         if let MapOp::Expand(dim) = op {
-            let inner = self.eval_expr(args[0])?;
+            let inner = self.eval_expr_inner(args[0], custom_kernel)?;
             let len = self.dim_sizes[&dim];
             return Ok(inner.expand(dim, len));
         }
 
         if op.arity() == 1 {
-            let a = self.eval_expr(args[0])?;
+            let a = self.eval_expr_inner(args[0], custom_kernel)?;
             let mut out = Vec::with_capacity(a.data.len());
             for &s in &a.data {
                 let res = match op {
@@ -1652,17 +1894,22 @@ impl<'a> EvalContext<'a> {
         }
 
         // Binary ops
-        let lhs = self.eval_expr(args[0])?;
-        let rhs = self.eval_expr(args[1])?;
+        let lhs = self.eval_expr_inner(args[0], custom_kernel.as_deref_mut())?;
+        let rhs = self.eval_expr_inner(args[1], custom_kernel)?;
         Tensor::zip_map(&lhs, &rhs, site, |a, b| eval_binary_scalar(op, a, b, site))
     }
 
     #[allow(clippy::too_many_lines)]
-    fn materialize_linop(&mut self, op: &LinOp, site: SourceSpan) -> Result<Tensor, Outcome> {
+    fn materialize_linop(
+        &mut self,
+        op: &LinOp,
+        site: SourceSpan,
+        mut custom_kernel: Option<&mut KernelHook<'_>>,
+    ) -> Result<Tensor, Outcome> {
         match op {
             LinOp::Diag { dim, diag } => {
                 let n = self.dim_sizes[dim];
-                let d_t = self.eval_expr(*diag)?;
+                let d_t = self.eval_expr_inner(*diag, custom_kernel)?;
                 let mut mat = vec![0.0_f64; n * n];
                 if d_t.is_scalar() {
                     let v = d_t.to_scalar(site)?.as_f64(site)?;
@@ -1686,7 +1933,7 @@ impl<'a> EvalContext<'a> {
             }
             LinOp::Dense { dim, matrix } => {
                 let n = self.dim_sizes[dim];
-                let m = self.eval_expr(*matrix)?;
+                let m = self.eval_expr_inner(*matrix, custom_kernel)?;
                 if m.shape != [n, n] {
                     return Err(Outcome::Fault {
                         site,
@@ -1703,7 +1950,9 @@ impl<'a> EvalContext<'a> {
                 values,
             } => {
                 let n = self.dim_sizes[dim];
-                let vals = self.eval_expr(*values)?.to_f64_vec(site)?;
+                let vals = self
+                    .eval_expr_inner(*values, custom_kernel)?
+                    .to_f64_vec(site)?;
                 let mut mat = vec![0.0_f64; n * n];
                 for ((&r, &c), &v) in rows.iter().zip(cols).zip(&vals) {
                     if r >= n || c >= n {
@@ -1719,10 +1968,10 @@ impl<'a> EvalContext<'a> {
             }
             LinOp::LowRank { dim, factor, diag } => {
                 let n = self.dim_sizes[dim];
-                let u_t = self.eval_expr(*factor)?;
+                let u_t = self.eval_expr_inner(*factor, custom_kernel.as_deref_mut())?;
                 let u = u_t.to_f64_vec(site)?;
                 let r = u_t.shape.get(1).copied().unwrap_or(0);
-                let d_t = self.eval_expr(*diag)?;
+                let d_t = self.eval_expr_inner(*diag, custom_kernel)?;
                 let mut mat = vec![0.0_f64; n * n];
                 for i in 0..n {
                     for j in 0..n {
@@ -1748,7 +1997,7 @@ impl<'a> EvalContext<'a> {
                 params,
             } => {
                 let n = self.dim_sizes[dim];
-                let x_t = self.eval_expr(*inputs)?;
+                let x_t = self.eval_expr_inner(*inputs, custom_kernel.as_deref_mut())?;
                 let x = x_t.to_f64_vec(site)?;
                 let feat_dim = if x_t.shape.len() == 2 {
                     x_t.shape[1]
@@ -1757,7 +2006,11 @@ impl<'a> EvalContext<'a> {
                 };
                 let mut ps = Vec::with_capacity(params.len());
                 for &pid in params {
-                    ps.push(self.eval_expr(pid)?.to_scalar(site)?.as_f64(site)?);
+                    ps.push(
+                        self.eval_expr_inner(pid, custom_kernel.as_deref_mut())?
+                            .to_scalar(site)?
+                            .as_f64(site)?,
+                    );
                 }
                 let mut mat = vec![0.0_f64; n * n];
                 for i in 0..n {
@@ -1825,10 +2078,11 @@ impl<'a> EvalContext<'a> {
                 Ok(Tensor::from_f64(vec![*dim, *dim], vec![n, n], &mat))
             }
             LinOp::Sum(ops) => {
-                let mut acc = self.materialize_linop(&ops[0], site)?;
+                let mut acc =
+                    self.materialize_linop(&ops[0], site, custom_kernel.as_deref_mut())?;
                 let mut acc_f = acc.to_f64_vec(site)?;
                 for other in ops.iter().skip(1) {
-                    let t = self.materialize_linop(other, site)?;
+                    let t = self.materialize_linop(other, site, custom_kernel.as_deref_mut())?;
                     if t.shape != acc.shape {
                         return Err(Outcome::Fault {
                             site,
@@ -1845,19 +2099,25 @@ impl<'a> EvalContext<'a> {
                 Ok(acc)
             }
             LinOp::Scale { scalar, op } => {
-                let c = self.eval_expr(*scalar)?.to_scalar(site)?.as_f64(site)?;
-                let mut t = self.materialize_linop(op, site)?;
+                let c = self
+                    .eval_expr_inner(*scalar, custom_kernel.as_deref_mut())?
+                    .to_scalar(site)?
+                    .as_f64(site)?;
+                let mut t = self.materialize_linop(op, site, custom_kernel)?;
                 let tf = t.to_f64_vec(site)?;
                 t.data = tf.into_iter().map(|v| Scalar::Real(c * v)).collect();
                 Ok(t)
             }
             LinOp::Congruence { design, inner } => {
-                let a_t = self.eval_expr(*design)?;
+                let a_t = self.eval_expr_inner(*design, custom_kernel.as_deref_mut())?;
                 let a = a_t.to_f64_vec(site)?;
                 let (m, n) = (a_t.shape[0], a_t.shape[1]);
                 let col_dim = a_t.dims[1];
                 let inner_mat = match inner {
-                    Some(op_m) => Some(self.materialize_linop(op_m, site)?.to_f64_vec(site)?),
+                    Some(op_m) => Some(
+                        self.materialize_linop(op_m, site, custom_kernel)?
+                            .to_f64_vec(site)?,
+                    ),
                     None => None,
                 };
                 let mut out = vec![0.0_f64; n * n];
