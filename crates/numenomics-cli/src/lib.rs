@@ -7,7 +7,10 @@
 pub mod mcp;
 
 use numenomics_cert::verify_certificate;
-use numenomics_lower::{SampleConfig, SbcConfig, SbcReport, run_sbc, sample_posterior};
+use numenomics_lower::{
+    DEFAULT_POWER_SCALE_ALPHA, NumFit, SampleConfig, SbcConfig, SbcReport, compute_loo,
+    power_scale_sensitivity, run_sbc, sample_posterior,
+};
 use numenomics_model::{
     Atom, BijectorKind, DecisionStatus, DimId, Dtype, ExprId, ExprKind, Literal, Model, Outcome,
     Posterior, Size, Support, VarDecl, VarKind,
@@ -38,15 +41,17 @@ COMMANDS:
     check   <file.num> [--model <name>] [--json]
     fmt     <file.num|dir|->... [--stdin] [--check] [--write] [--json]
     explain <file.num> [--model <name>] [--data <data.json>] [--optimize <0..7>] [--json]
-    sample  <file.num> --data <data.json> [--model <name>] [--chains N] [--warmup N] [--draws N] [--seed S] [--json]
-    sbc     <file.num> --data <data.json> [--model <name>] [--sims N] [--chains N] [--warmup N] [--draws N] [--seed S] [--json]
+    sample     <file.num> --data <data.json> [--model <name>] [--chains N] [--warmup N] [--draws N] [--seed S] [--save-fit <path.numfit>] [--json]
+    loo        <fit.numfit> --data <data.json> [--json]
+    priorsense <fit.numfit> --data <data.json> [--alpha 1.05] [--json]
+    sbc        <file.num> --data <data.json> [--model <name>] [--sims N] [--chains N] [--warmup N] [--draws N] [--seed S] [--json]
     audit   <file.num> --data <data.json> [--model <name>] [--json]
     bisect  <file.num> --data <data.json> [--model <name>] [--json]
     mcp     Serve JSON-RPC 2.0 MCP tools over stdio
 ";
 
 /// Parsed CLI command.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Command {
     /// Parse, lower, Pass-0 check, and print canonical SHA-256 IR hash.
     Check(CheckArgs),
@@ -56,6 +61,10 @@ pub enum Command {
     Explain(ExplainArgs),
     /// Compile, bind, and sample posterior draws.
     Sample(SampleArgs),
+    /// Compute PSIS-LOO and WAIC from a persisted `.numfit` artifact.
+    Loo(LooArgs),
+    /// Run Kallioinen et al. (2024) `priorsense` power-scaling sensitivity.
+    Priorsense(PriorsenseArgs),
     /// Run Simulation-Based Calibration (Talts / Säilynoja / Modrák + Primed-Prior SBC).
     Sbc(SbcArgs),
     /// Replay certificates and run differential Bayes-factorization audit.
@@ -127,6 +136,32 @@ pub struct SampleArgs {
     pub draws: Option<usize>,
     /// Base PRNG seed.
     pub seed: Option<u64>,
+    /// Optional path to write a self-contained `.numfit` JSON artifact.
+    pub save_fit: Option<PathBuf>,
+    /// Emit structured JSON output.
+    pub json: bool,
+}
+
+/// Arguments for `numenomics loo`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LooArgs {
+    /// Path to persisted `.numfit` artifact.
+    pub fit: PathBuf,
+    /// Path to JSON data file.
+    pub data: PathBuf,
+    /// Emit structured JSON output.
+    pub json: bool,
+}
+
+/// Arguments for `numenomics priorsense`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PriorsenseArgs {
+    /// Path to persisted `.numfit` artifact.
+    pub fit: PathBuf,
+    /// Path to JSON data file.
+    pub data: PathBuf,
+    /// Power-scaling exponent `alpha > 1.0` (default `1.05`).
+    pub alpha: f64,
     /// Emit structured JSON output.
     pub json: bool,
 }
@@ -200,6 +235,8 @@ pub fn run_cli_with_stdin(args: &[String], stdin_text: Option<&str>) -> Result<S
         Command::Fmt(a) => cmd_fmt(&a, stdin_text),
         Command::Explain(a) => cmd_explain(&a),
         Command::Sample(a) => cmd_sample(&a),
+        Command::Loo(a) => cmd_loo(&a),
+        Command::Priorsense(a) => cmd_priorsense(&a),
         Command::Sbc(a) => cmd_sbc(&a),
         Command::Audit(a) => cmd_audit(&a),
         Command::Bisect(a) => cmd_bisect(&a),
@@ -222,6 +259,8 @@ pub fn parse_command(args: &[String]) -> Result<Command, String> {
         "fmt" => Ok(Command::Fmt(parse_fmt(rest)?)),
         "explain" => Ok(Command::Explain(parse_explain(rest)?)),
         "sample" => Ok(Command::Sample(parse_sample(rest)?)),
+        "loo" => Ok(Command::Loo(parse_loo(rest)?)),
+        "priorsense" => Ok(Command::Priorsense(parse_priorsense(rest)?)),
         "sbc" => Ok(Command::Sbc(parse_sbc(rest)?)),
         "audit" => Ok(Command::Audit(parse_audit(rest)?)),
         "bisect" => Ok(Command::Bisect(parse_bisect(rest)?)),
@@ -973,14 +1012,17 @@ fn cmd_explain(args: &ExplainArgs) -> Result<String, String> {
     Ok(out)
 }
 
-pub(crate) fn sample_model_json(
+pub(crate) fn sample_model_json_with_fit(
     model: &Model,
+    num_source: &str,
     bound: &BoundData,
     config: &SampleConfig,
-) -> Result<(String, numenomics_lower::SampleOutput, u128, Value), String> {
+) -> Result<(String, numenomics_lower::SampleOutput, u128, Value, NumFit), String> {
     let t0 = Instant::now();
     let plan = compile_plan(model, CompileOptions::default()).map_err(|e| e.to_string())?;
     let model_hash_hex = plan.model_hash.to_hex();
+    let explain_text = plan.explain(&bound.dim_sizes);
+    let certs_verified = count_verified_certificates(&plan);
     let posterior = ReducedPosterior::bind(plan, bound)?;
     let local_compile_us = t0.elapsed().as_micros();
 
@@ -1016,11 +1058,38 @@ pub(crate) fn sample_model_json(
         "sample_ms": sample_ms_u64,
         "summaries": summaries,
     });
-    Ok((model_hash_hex, output, compile_us, doc))
+    let num_fit = NumFit::from_sample_result(
+        &model.name,
+        &model_hash_hex,
+        num_source,
+        bound.dim_sizes.clone(),
+        explain_text,
+        certs_verified,
+        config,
+        &output,
+    )?;
+    Ok((model_hash_hex, output, compile_us, doc, num_fit))
+}
+
+fn count_verified_certificates(plan: &CompiledPlan) -> usize {
+    let mut verified = 0usize;
+    let mut current = plan.pre_density.clone();
+    for elim in &plan.eliminations {
+        let post = &elim.rewrite.post;
+        if verify_certificate(&current, post, &elim.certificate).is_ok() {
+            verified += 1;
+            current = post.clone();
+        } else {
+            break;
+        }
+    }
+    verified
 }
 
 fn cmd_sample(args: &SampleArgs) -> Result<String, String> {
-    let model = compile_file(&args.file, args.model.as_deref())?;
+    let raw_src = read_source(&args.file)?;
+    let model = compile_source(&raw_src, &ModuleRegistry::new(), args.model.as_deref())
+        .map_err(|e| e.to_string())?;
     let bound = load_json_data(&args.data, &model)?;
 
     let defaults = SampleConfig::default();
@@ -1031,7 +1100,17 @@ fn cmd_sample(args: &SampleArgs) -> Result<String, String> {
         seed: args.seed.unwrap_or(defaults.seed),
     };
 
-    let (model_hash_hex, output, compile_us, doc) = sample_model_json(&model, &bound, &config)?;
+    let (model_hash_hex, output, compile_us, mut doc, num_fit) =
+        sample_model_json_with_fit(&model, &raw_src, &bound, &config)?;
+    if let Some(fit_path) = &args.save_fit {
+        num_fit.save(fit_path)?;
+        if let Some(obj) = doc.as_object_mut() {
+            obj.insert(
+                "fit_path".to_owned(),
+                Value::String(fit_path.display().to_string()),
+            );
+        }
+    }
     if args.json {
         return serde_json::to_string_pretty(&doc)
             .map_err(|e| format!("JSON serialization failed: {e}"));
@@ -1049,6 +1128,9 @@ fn cmd_sample(args: &SampleArgs) -> Result<String, String> {
         "Compile: {compile_us} µs  |  Sample: {} ms",
         output.sample_ms
     );
+    if let Some(fit_path) = &args.save_fit {
+        let _ = writeln!(out, "Saved fit: {}", fit_path.display());
+    }
     out.push('\n');
     let _ = writeln!(
         out,
@@ -1068,6 +1150,40 @@ fn cmd_sample(args: &SampleArgs) -> Result<String, String> {
         );
     }
     Ok(out)
+}
+
+fn cmd_loo(args: &LooArgs) -> Result<String, String> {
+    let fit = NumFit::load(&args.fit)?;
+    let model = compile_source(
+        &fit.num_source,
+        &ModuleRegistry::new(),
+        Some(&fit.model_name),
+    )
+    .map_err(|e| e.to_string())?;
+    let bound = load_json_data(&args.data, &model)?;
+    let loo = compute_loo(&fit, &bound)?;
+    if args.json {
+        return serde_json::to_string_pretty(&loo)
+            .map_err(|e| format!("JSON serialization failed: {e}"));
+    }
+    Ok(loo.to_text())
+}
+
+fn cmd_priorsense(args: &PriorsenseArgs) -> Result<String, String> {
+    let fit = NumFit::load(&args.fit)?;
+    let model = compile_source(
+        &fit.num_source,
+        &ModuleRegistry::new(),
+        Some(&fit.model_name),
+    )
+    .map_err(|e| e.to_string())?;
+    let bound = load_json_data(&args.data, &model)?;
+    let result = power_scale_sensitivity(&fit, &bound, args.alpha)?;
+    if args.json {
+        return serde_json::to_string_pretty(&result)
+            .map_err(|e| format!("JSON serialization failed: {e}"));
+    }
+    Ok(result.to_text())
 }
 
 pub(crate) fn sbc_model_json(
@@ -1700,6 +1816,7 @@ fn parse_sample(args: &[String]) -> Result<SampleArgs, String> {
     let mut warmup: Option<usize> = None;
     let mut draws: Option<usize> = None;
     let mut seed: Option<u64> = None;
+    let mut save_fit: Option<PathBuf> = None;
     let mut json = false;
     let mut i = 0;
 
@@ -1723,6 +1840,8 @@ fn parse_sample(args: &[String]) -> Result<SampleArgs, String> {
                 val.parse()
                     .map_err(|_| format!("invalid `--seed` value `{val}`"))?,
             );
+        } else if let Some(val) = consume_flag_value(args, &mut i, "--save-fit")? {
+            save_fit = Some(PathBuf::from(val));
         } else if arg.starts_with('-') {
             return Err(format!("unknown flag `{arg}` for `sample`"));
         } else if file.is_none() {
@@ -1744,6 +1863,80 @@ fn parse_sample(args: &[String]) -> Result<SampleArgs, String> {
         warmup,
         draws,
         seed,
+        save_fit,
+        json,
+    })
+}
+
+fn parse_loo(args: &[String]) -> Result<LooArgs, String> {
+    let mut fit: Option<PathBuf> = None;
+    let mut data: Option<PathBuf> = None;
+    let mut json = false;
+    let mut i = 0;
+
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--json" {
+            json = true;
+            i += 1;
+        } else if let Some(val) = consume_flag_value(args, &mut i, "--data")? {
+            data = Some(PathBuf::from(val));
+        } else if arg.starts_with('-') {
+            return Err(format!("unknown flag `{arg}` for `loo`"));
+        } else if fit.is_none() {
+            fit = Some(PathBuf::from(arg));
+            i += 1;
+        } else {
+            return Err(format!("unexpected positional argument `{arg}` for `loo`"));
+        }
+    }
+
+    Ok(LooArgs {
+        fit: fit.ok_or_else(|| "missing <fit.numfit> for `loo`".to_owned())?,
+        data: data.ok_or_else(|| "missing required `--data <data.json>` for `loo`".to_owned())?,
+        json,
+    })
+}
+
+fn parse_priorsense(args: &[String]) -> Result<PriorsenseArgs, String> {
+    let mut fit: Option<PathBuf> = None;
+    let mut data: Option<PathBuf> = None;
+    let mut alpha = DEFAULT_POWER_SCALE_ALPHA;
+    let mut json = false;
+    let mut i = 0;
+
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--json" {
+            json = true;
+            i += 1;
+        } else if let Some(val) = consume_flag_value(args, &mut i, "--data")? {
+            data = Some(PathBuf::from(val));
+        } else if let Some(val) = consume_flag_value(args, &mut i, "--alpha")? {
+            let parsed: f64 = val
+                .parse()
+                .map_err(|_| format!("invalid `--alpha` value `{val}` (expected number > 1.0)"))?;
+            if !parsed.is_finite() || parsed <= 1.0 {
+                return Err(format!("`--alpha` must be finite and > 1.0, got {parsed}"));
+            }
+            alpha = parsed;
+        } else if arg.starts_with('-') {
+            return Err(format!("unknown flag `{arg}` for `priorsense`"));
+        } else if fit.is_none() {
+            fit = Some(PathBuf::from(arg));
+            i += 1;
+        } else {
+            return Err(format!(
+                "unexpected positional argument `{arg}` for `priorsense`"
+            ));
+        }
+    }
+
+    Ok(PriorsenseArgs {
+        fit: fit.ok_or_else(|| "missing <fit.numfit> for `priorsense`".to_owned())?,
+        data: data
+            .ok_or_else(|| "missing required `--data <data.json>` for `priorsense`".to_owned())?,
+        alpha,
         json,
     })
 }

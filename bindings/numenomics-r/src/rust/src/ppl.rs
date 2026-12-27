@@ -9,7 +9,7 @@ use std::time::Instant;
 use extendr_api::prelude::*;
 use numenomics_cert::verify_certificate;
 use numenomics_lower::{
-    NumFit, PredictData, SampleConfig, predict_out_of_sample, sample_posterior,
+    NumFit, PredictData, SampleConfig, SbcConfig, predict_out_of_sample, run_sbc, sample_posterior,
 };
 use numenomics_model::{
     Atom, BijectorKind, DecisionStatus, DimId, Dtype, ExprId, ExprKind, Literal, Model, Outcome,
@@ -583,6 +583,108 @@ pub fn numenomics_ppl_sample(
     fit.to_json_string().map_err(Error::Other)
 }
 
+fn validate_usize_arg(value: f64, name: &str, min: usize) -> extendr_api::Result<usize> {
+    if !value.is_finite() || value < 0.0 || value.fract() != 0.0 {
+        return Err(Error::Other(format!(
+            "{name} must be a finite integer >= {min}"
+        )));
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let n = value as usize;
+    if n < min {
+        return Err(Error::Other(format!("{name} must be >= {min}")));
+    }
+    Ok(n)
+}
+
+fn ppl_parse_primed_bounds(
+    json: &str,
+) -> std::result::Result<BTreeMap<String, (f64, f64)>, String> {
+    let mut bounds = BTreeMap::new();
+    let trimmed = json.trim();
+    if trimmed.is_empty() || trimmed == "null" {
+        return Ok(bounds);
+    }
+    let val: Value =
+        serde_json::from_str(trimmed).map_err(|e| format!("invalid primed_bounds JSON: {e}"))?;
+    if val.is_null() {
+        return Ok(bounds);
+    }
+    let obj = val.as_object().ok_or_else(|| {
+        "primed_bounds JSON must be an object mapping param -> [lo, hi]".to_owned()
+    })?;
+    for (param, entry) in obj {
+        let arr = entry
+            .as_array()
+            .ok_or_else(|| format!("primed_bounds.{param} must be a 2-element array [lo, hi]"))?;
+        if arr.len() != 2 {
+            return Err(format!(
+                "primed_bounds.{param} must have exactly 2 elements [lo, hi], got {}",
+                arr.len()
+            ));
+        }
+        let lo = arr[0]
+            .as_f64()
+            .ok_or_else(|| format!("primed_bounds.{param}[0] must be a finite number"))?;
+        let hi = arr[1]
+            .as_f64()
+            .ok_or_else(|| format!("primed_bounds.{param}[1] must be a finite number"))?;
+        if !(lo.is_finite() && hi.is_finite() && lo <= hi) {
+            return Err(format!(
+                "primed_bounds.{param} must be finite with lo <= hi, got [{lo}, {hi}]"
+            ));
+        }
+        bounds.insert(param.clone(), (lo, hi));
+    }
+    Ok(bounds)
+}
+
+/// Run Simulation-Based Calibration (Talts / Säilynoja / Modrák + Primed-Prior SBC).
+///
+/// # Errors
+/// Returns an `extendr_api::Error` on invalid arguments, compilation, data binding,
+/// primed rejection exhaustion, or SBC execution failures.
+#[extendr]
+#[allow(clippy::too_many_arguments)]
+pub fn numenomics_ppl_sbc(
+    source: &str,
+    data_json: &str,
+    model: Nullable<&str>,
+    sims: f64,
+    chains: f64,
+    warmup: f64,
+    draws: f64,
+    seed: f64,
+    primed_bounds_json: Nullable<&str>,
+) -> extendr_api::Result<String> {
+    let n_sims = validate_usize_arg(sims, "sims", 1)?;
+    let n_chains = validate_usize_arg(chains, "chains", 1)?;
+    let n_warmup = validate_usize_arg(warmup, "warmup", 0)?;
+    let n_draws = validate_usize_arg(draws, "draws", 1)?;
+    let seed_u = validate_seed(seed)?;
+
+    let m = compile_source(source, &ModuleRegistry::new(), nullable_str(model))
+        .map_err(|e| Error::Other(e.to_string()))?;
+    let bound = ppl_parse_bound_data(data_json, &m).map_err(Error::Other)?;
+    let primed_bounds = match nullable_str(primed_bounds_json) {
+        Some(raw) => ppl_parse_primed_bounds(raw).map_err(Error::Other)?,
+        None => BTreeMap::new(),
+    };
+    let cfg = SbcConfig {
+        n_sims,
+        sample: SampleConfig {
+            n_chains,
+            n_warmup,
+            n_draws,
+            seed: seed_u,
+        },
+        primed_bounds,
+        ..SbcConfig::default()
+    };
+    let report = run_sbc(&m, &bound, &cfg).map_err(Error::Other)?;
+    serde_json::to_string(&report).map_err(|e| Error::Other(e.to_string()))
+}
+
 /// Replay rewrite certificates and run the differential Bayes-factorization audit.
 ///
 /// # Errors
@@ -669,6 +771,7 @@ extendr_module! {
     fn numenomics_ppl_format;
     fn numenomics_ppl_explain;
     fn numenomics_ppl_sample;
+    fn numenomics_ppl_sbc;
     fn numenomics_ppl_audit;
     fn numenomics_ppl_import_stan;
     fn numenomics_ppl_predict;

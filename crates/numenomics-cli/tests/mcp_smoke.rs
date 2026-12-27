@@ -140,7 +140,7 @@ fn mcp_lifecycle_and_eager_tools_list() {
 fn mcp_tool_search_and_deferred_dispatch() {
     let (search, is_err) = call_tool(20, "num_tool_search", &json!({ "query": "" }));
     assert!(!is_err, "num_tool_search: {search}");
-    assert_eq!(search["totalLazy"], 7);
+    assert_eq!(search["totalLazy"], 9);
     let matches = search["matches"].as_array().expect("matches array");
     let found: Vec<&str> = matches
         .iter()
@@ -149,6 +149,8 @@ fn mcp_tool_search_and_deferred_dispatch() {
     for expected in [
         "num_fmt",
         "num_prior_predictive",
+        "num_loo",
+        "num_priorsense",
         "num_sbc",
         "num_audit",
         "num_import_stan",
@@ -160,6 +162,21 @@ fn mcp_tool_search_and_deferred_dispatch() {
             "missing deferred tool `{expected}` in {found:?}"
         );
     }
+
+    // Search narrowed to loo and priorsense.
+    let (loo_search, is_err) = call_tool(202, "num_tool_search", &json!({ "query": "loo" }));
+    assert!(!is_err, "loo search: {loo_search}");
+    assert_eq!(
+        loo_search["matches"][0]["name"], "num_loo",
+        "expected num_loo: {loo_search}"
+    );
+
+    let (ps_search, is_err) = call_tool(203, "num_tool_search", &json!({ "query": "priorsense" }));
+    assert!(!is_err, "priorsense search: {ps_search}");
+    assert_eq!(
+        ps_search["matches"][0]["name"], "num_priorsense",
+        "expected num_priorsense: {ps_search}"
+    );
 
     // Search narrowed to sbc.
     let (sbc_search, is_err) = call_tool(201, "num_tool_search", &json!({ "query": "sbc" }));
@@ -225,6 +242,7 @@ fn mcp_tool_search_and_deferred_dispatch() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn mcp_async_sample_idempotency_and_fit_path() {
     let fit_path =
         std::env::temp_dir().join(format!("numenomics-mcp-fit-{}.json", std::process::id()));
@@ -282,7 +300,76 @@ fn mcp_async_sample_idempotency_and_fit_path() {
     assert!(fit_path.exists(), "expected fit artifact at {fit_path:?}");
     let fit_raw = fs::read_to_string(&fit_path).expect("read fit artifact");
     let fit_doc: Value = serde_json::from_str(&fit_raw).expect("parse fit artifact");
+    assert_eq!(fit_doc["schema_version"], "numfit/v1");
     assert_eq!(fit_doc["draws"].as_array().expect("draws").len(), 80);
+
+    // Invoke num_loo and num_priorsense via num_tool_call on the saved fitPath.
+    let (loo, is_err) = call_tool(
+        33,
+        "num_tool_call",
+        &json!({
+            "name": "num_loo",
+            "arguments": {
+                "fitPath": fit_path.display().to_string(),
+                "data": schools_data(),
+                "toolSummary": "Compute PSIS-LOO for schools"
+            }
+        }),
+    );
+    assert!(!is_err, "num_loo: {loo}");
+    assert_eq!(loo["model"], "schools");
+    assert_eq!(loo["n_obs"], 12);
+    assert!(loo["elpd_loo"].as_f64().expect("elpd_loo").is_finite());
+    assert!(
+        loo["se_elpd_loo"]
+            .as_f64()
+            .expect("se_elpd_loo")
+            .is_finite()
+    );
+    assert!(loo["p_loo"].as_f64().expect("p_loo").is_finite());
+    assert!(loo["elpd_waic"].as_f64().expect("elpd_waic").is_finite());
+    assert!(
+        loo["max_pareto_k"]
+            .as_f64()
+            .expect("max_pareto_k")
+            .is_finite()
+    );
+    assert!(loo["n_k_bad"].is_u64());
+    assert!(loo["next"].is_string(), "num_loo missing next hint: {loo}");
+
+    let (ps, is_err) = call_tool(
+        34,
+        "num_tool_call",
+        &json!({
+            "name": "num_priorsense",
+            "arguments": {
+                "fitPath": fit_path.display().to_string(),
+                "data": schools_data(),
+                "alpha": 1.05,
+                "toolSummary": "Run priorsense on schools"
+            }
+        }),
+    );
+    assert!(!is_err, "num_priorsense: {ps}");
+    assert_eq!(ps["model"], "schools");
+    assert!(
+        ps["prior_pareto_k_hi"]
+            .as_f64()
+            .expect("prior_pareto_k_hi")
+            .is_finite()
+    );
+    let ps_params = ps["params"].as_array().expect("params array");
+    assert!(
+        ps_params
+            .iter()
+            .any(|p| p["name"] == "mu" && p["diagnosis"].is_string()),
+        "expected mu in priorsense params: {ps}"
+    );
+    assert!(
+        ps["next"].is_string(),
+        "num_priorsense missing next hint: {ps}"
+    );
+
     let _ = fs::remove_file(&fit_path);
 }
 

@@ -440,6 +440,41 @@ class ModelBuilder:
             return NumFit.from_json(fit_json)
         return _cli_sample(source, data, self.name, chains, warmup, draws, seed)
 
+    def sbc(
+        self,
+        data: dict[str, Any],
+        sims: int = 24,
+        chains: int = 2,
+        warmup: int = 80,
+        draws: int = 80,
+        seed: int = 42,
+        primed_bounds: dict[str, tuple[float, float] | list[float]] | None = None,
+    ) -> dict[str, Any]:
+        """Run Simulation-Based Calibration (Talts / Säilynoja / Modrák + Primed-Prior SBC)."""
+        source = self.export_num()
+        data_json = json.dumps(data)
+        primed_json = json.dumps(primed_bounds) if primed_bounds is not None else None
+        native = _native_module()
+        if native is not None and hasattr(native, "ppl_sbc"):
+            return json.loads(
+                native.ppl_sbc(
+                    source,
+                    data_json,
+                    self.name,
+                    sims,
+                    chains,
+                    warmup,
+                    draws,
+                    seed,
+                    primed_json,
+                )
+            )
+        if primed_bounds:
+            raise RuntimeError(
+                "primed_bounds requires the compiled `numenomics._numenomics` native extension"
+            )
+        return _cli_sbc(source, data, self.name, sims, chains, warmup, draws, seed)
+
     def audit(self, data: dict[str, Any]) -> dict[str, Any]:
         """Replay rewrite certificates and run differential Bayes-factorization audit."""
         source = self.export_num()
@@ -570,6 +605,14 @@ class NumFit:
         raise RuntimeError(
             "out-of-sample predict() requires the compiled `numenomics._numenomics` native extension"
         )
+
+    def loo(self, data: dict[str, Any]) -> dict[str, Any]:
+        """Compute PSIS-LOO-CV diagnostics via the `numenomics loo --json` CLI."""
+        return _cli_loo(self, data)
+
+    def priorsense(self, data: dict[str, Any], alpha: float = 1.05) -> dict[str, Any]:
+        """Compute power-scaling prior sensitivity diagnostics via `numenomics priorsense --json`."""
+        return _cli_priorsense(self, data, alpha)
 
     def __repr__(self) -> str:
         return (
@@ -721,6 +764,71 @@ def _cli_sample(
                 "draws_per_chain": draws,
             }
         )
+
+
+def _cli_sbc(
+    source: str,
+    data: dict[str, Any],
+    model_name: str | None,
+    sims: int,
+    chains: int,
+    warmup: int,
+    draws: int,
+    seed: int,
+) -> dict[str, Any]:
+    with tempfile.TemporaryDirectory() as tmp:
+        src_path = Path(tmp) / "model.num"
+        data_path = Path(tmp) / "data.json"
+        src_path.write_text(source, encoding="utf-8")
+        data_path.write_text(json.dumps(data), encoding="utf-8")
+        args = [
+            "sbc",
+            str(src_path),
+            "--data",
+            str(data_path),
+            "--sims",
+            str(sims),
+            "--chains",
+            str(chains),
+            "--warmup",
+            str(warmup),
+            "--draws",
+            str(draws),
+            "--seed",
+            str(seed),
+            "--json",
+        ]
+        if model_name:
+            args.extend(["--model", model_name])
+        return json.loads(_run_cli(args, allow_nonzero_json=True))
+
+
+def _cli_loo(fit: NumFit, data: dict[str, Any]) -> dict[str, Any]:
+    with tempfile.TemporaryDirectory() as tmp:
+        fit_path = Path(tmp) / "fit.numfit"
+        data_path = Path(tmp) / "data.json"
+        fit.save(fit_path)
+        data_path.write_text(json.dumps(data), encoding="utf-8")
+        args = ["loo", str(fit_path), "--data", str(data_path), "--json"]
+        return json.loads(_run_cli(args, allow_nonzero_json=True))
+
+
+def _cli_priorsense(fit: NumFit, data: dict[str, Any], alpha: float) -> dict[str, Any]:
+    with tempfile.TemporaryDirectory() as tmp:
+        fit_path = Path(tmp) / "fit.numfit"
+        data_path = Path(tmp) / "data.json"
+        fit.save(fit_path)
+        data_path.write_text(json.dumps(data), encoding="utf-8")
+        args = [
+            "priorsense",
+            str(fit_path),
+            "--data",
+            str(data_path),
+            "--alpha",
+            str(alpha),
+            "--json",
+        ]
+        return json.loads(_run_cli(args, allow_nonzero_json=True))
 
 
 def _cli_audit(

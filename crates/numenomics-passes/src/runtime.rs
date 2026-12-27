@@ -133,7 +133,7 @@ enum VarBijector {
     UpperNegExp(f64),
     IntervalLogit(f64, f64),
     OrderedExp { dim: usize },
-    Simplex { dim: usize },
+    Simplex { rows: usize, dim: usize },
     ZeroSum { dim: usize },
     CholCorr { dim: usize },
 }
@@ -141,9 +141,13 @@ enum VarBijector {
 impl VarBijector {
     const fn unconstrained_len(self, constrained_len: usize) -> usize {
         match self {
-            Self::Identity | Self::OrderedExp { .. } => constrained_len,
-            Self::LowerExp(_) | Self::UpperNegExp(_) | Self::IntervalLogit(_, _) => 1,
-            Self::Simplex { dim } | Self::ZeroSum { dim } => dim.saturating_sub(1),
+            Self::Identity
+            | Self::OrderedExp { .. }
+            | Self::LowerExp(_)
+            | Self::UpperNegExp(_)
+            | Self::IntervalLogit(_, _) => constrained_len,
+            Self::Simplex { rows, dim } => rows * dim.saturating_sub(1),
+            Self::ZeroSum { dim } => dim.saturating_sub(1),
             Self::CholCorr { dim } => dim * dim.saturating_sub(1) / 2,
         }
     }
@@ -155,24 +159,47 @@ impl VarBijector {
                 Ok(0.0)
             }
             Self::LowerExp(lo) => {
-                x_out[0] = lo + u[0].exp();
-                Ok(u[0])
+                let mut log_jac = 0.0;
+                for (&ui, xi) in u.iter().zip(x_out.iter_mut()) {
+                    *xi = lo + ui.exp();
+                    log_jac += ui;
+                }
+                Ok(log_jac)
             }
             Self::UpperNegExp(hi) => {
-                x_out[0] = hi - u[0].exp();
-                Ok(u[0])
+                let mut log_jac = 0.0;
+                for (&ui, xi) in u.iter().zip(x_out.iter_mut()) {
+                    *xi = hi - ui.exp();
+                    log_jac += ui;
+                }
+                Ok(log_jac)
             }
             Self::IntervalLogit(lo, hi) => {
                 let width = hi - lo;
                 if width <= 0.0 || !width.is_finite() {
                     return Err("interval bijector requires hi > lo".into());
                 }
-                let val = u[0];
-                x_out[0] = lo + width * sigmoid(val);
-                Ok(width.ln() - softplus(-val) - softplus(val))
+                let ln_width = width.ln();
+                let mut log_jac = 0.0;
+                for (&val, xi) in u.iter().zip(x_out.iter_mut()) {
+                    *xi = lo + width * sigmoid(val);
+                    log_jac += ln_width - softplus(-val) - softplus(val);
+                }
+                Ok(log_jac)
             }
             Self::OrderedExp { dim } => ordered_forward(dim, u, x_out),
-            Self::Simplex { dim } => simplex_forward(dim, u, x_out),
+            Self::Simplex { rows, dim } => {
+                let u_row = dim.saturating_sub(1);
+                let mut log_jac = 0.0;
+                for row in 0..rows {
+                    log_jac += simplex_forward(
+                        dim,
+                        &u[row * u_row..(row + 1) * u_row],
+                        &mut x_out[row * dim..(row + 1) * dim],
+                    )?;
+                }
+                Ok(log_jac)
+            }
             Self::ZeroSum { dim } => {
                 zero_sum_forward(dim, u, x_out);
                 Ok(0.0)
@@ -188,35 +215,53 @@ impl VarBijector {
                 Ok(())
             }
             Self::LowerExp(lo) => {
-                let diff = x[0] - lo;
-                if diff <= 0.0 || !diff.is_finite() {
-                    return Err(format!("LowerExp inverse: value {} <= {lo}", x[0]));
+                for (&xi, ui) in x.iter().zip(u_out.iter_mut()) {
+                    let diff = xi - lo;
+                    if diff <= 0.0 || !diff.is_finite() {
+                        return Err(format!("LowerExp inverse: value {xi} <= {lo}"));
+                    }
+                    *ui = diff.ln();
                 }
-                u_out[0] = diff.ln();
                 Ok(())
             }
             Self::UpperNegExp(hi) => {
-                let diff = hi - x[0];
-                if diff <= 0.0 || !diff.is_finite() {
-                    return Err(format!("UpperNegExp inverse: value {} >= {hi}", x[0]));
+                for (&xi, ui) in x.iter().zip(u_out.iter_mut()) {
+                    let diff = hi - xi;
+                    if diff <= 0.0 || !diff.is_finite() {
+                        return Err(format!("UpperNegExp inverse: value {xi} >= {hi}"));
+                    }
+                    *ui = diff.ln();
                 }
-                u_out[0] = diff.ln();
                 Ok(())
             }
             Self::IntervalLogit(lo, hi) => {
                 let width = hi - lo;
-                if width <= 0.0 || x[0] <= lo || x[0] >= hi || !x[0].is_finite() {
-                    return Err(format!(
-                        "IntervalLogit inverse: value {} outside ({lo}, {hi})",
-                        x[0]
-                    ));
+                if width <= 0.0 {
+                    return Err("interval bijector requires hi > lo".into());
                 }
-                let prob = (x[0] - lo) / width;
-                u_out[0] = (prob / (1.0 - prob)).ln();
+                for (&xi, ui) in x.iter().zip(u_out.iter_mut()) {
+                    if xi <= lo || xi >= hi || !xi.is_finite() {
+                        return Err(format!(
+                            "IntervalLogit inverse: value {xi} outside ({lo}, {hi})"
+                        ));
+                    }
+                    let prob = (xi - lo) / width;
+                    *ui = (prob / (1.0 - prob)).ln();
+                }
                 Ok(())
             }
             Self::OrderedExp { dim } => ordered_inverse(dim, x, u_out),
-            Self::Simplex { dim } => simplex_inverse(dim, x, u_out),
+            Self::Simplex { rows, dim } => {
+                let u_row = dim.saturating_sub(1);
+                for row in 0..rows {
+                    simplex_inverse(
+                        dim,
+                        &x[row * dim..(row + 1) * dim],
+                        &mut u_out[row * u_row..(row + 1) * u_row],
+                    )?;
+                }
+                Ok(())
+            }
             Self::ZeroSum { dim } => zero_sum_inverse(dim, x, u_out),
             Self::CholCorr { dim } => chol_corr_inverse(dim, x, u_out),
         }
@@ -228,18 +273,34 @@ impl VarBijector {
                 grad_u_out.copy_from_slice(grad_x);
             }
             Self::LowerExp(_) => {
-                grad_u_out[0] = grad_x[0] * u[0].exp() + 1.0;
+                for ((&ui, &gx), gu) in u.iter().zip(grad_x).zip(grad_u_out.iter_mut()) {
+                    *gu = gx * ui.exp() + 1.0;
+                }
             }
             Self::UpperNegExp(_) => {
-                grad_u_out[0] = -grad_x[0] * u[0].exp() + 1.0;
+                for ((&ui, &gx), gu) in u.iter().zip(grad_x).zip(grad_u_out.iter_mut()) {
+                    *gu = -gx * ui.exp() + 1.0;
+                }
             }
             Self::IntervalLogit(lo, hi) => {
-                let sig = sigmoid(u[0]);
                 let width = hi - lo;
-                grad_u_out[0] = grad_x[0] * width * sig * (1.0 - sig) + (1.0 - 2.0 * sig);
+                for ((&ui, &gx), gu) in u.iter().zip(grad_x).zip(grad_u_out.iter_mut()) {
+                    let sig = sigmoid(ui);
+                    *gu = gx * width * sig * (1.0 - sig) + (1.0 - 2.0 * sig);
+                }
             }
             Self::OrderedExp { dim } => ordered_vjp(dim, u, grad_x, grad_u_out),
-            Self::Simplex { dim } => simplex_vjp(dim, u, grad_x, grad_u_out),
+            Self::Simplex { rows, dim } => {
+                let u_row = dim.saturating_sub(1);
+                for row in 0..rows {
+                    simplex_vjp(
+                        dim,
+                        &u[row * u_row..(row + 1) * u_row],
+                        &grad_x[row * dim..(row + 1) * dim],
+                        &mut grad_u_out[row * u_row..(row + 1) * u_row],
+                    );
+                }
+            }
             Self::ZeroSum { dim } => zero_sum_transpose(dim, grad_x, grad_u_out),
             Self::CholCorr { dim } => chol_corr_vjp(dim, u, x, grad_x, grad_u_out),
         }
@@ -283,8 +344,73 @@ struct NonCenterObsFactor {
     span: SourceSpan,
 }
 
-/// Data-bound reduced posterior produced by Gate 2 (`10,003 → 3 → 10,003`)
-/// and Gate 4 Pass 5 automatic non-centering.
+/// Emission scale source for a Pass 3 marginalized HMM block.
+#[derive(Debug, Clone)]
+enum HmmSigmaRef {
+    /// Latent parameter in constrained state vector `theta`.
+    State { offset: usize, per_state: bool },
+    /// Observed/fixed data values.
+    Data { values: Vec<f64>, per_state: bool },
+}
+
+impl HmmSigmaRef {
+    fn eval(&self, theta: &[f64], state_idx: usize) -> f64 {
+        match self {
+            Self::State { offset, per_state } => {
+                if *per_state {
+                    theta[*offset + state_idx]
+                } else {
+                    theta[*offset]
+                }
+            }
+            Self::Data { values, per_state } => {
+                if *per_state {
+                    values[state_idx]
+                } else {
+                    values[0]
+                }
+            }
+        }
+    }
+
+    fn add_grad(&self, state_idx: usize, grad: f64, g_theta: &mut [f64]) {
+        if let Self::State { offset, per_state } = self {
+            let idx = if *per_state {
+                *offset + state_idx
+            } else {
+                *offset
+            };
+            g_theta[idx] += grad;
+        }
+    }
+}
+
+/// Data-bound Pass 3 marginalized HMM block (`forward algorithm` + `FFBS`).
+#[derive(Debug, Clone)]
+struct HmmBlock {
+    discrete_name: String,
+    time_len: usize,
+    state_count: usize,
+    pi_offset: usize,
+    trans_offset: usize,
+    mu_offset: usize,
+    sigma: HmmSigmaRef,
+    y: Vec<f64>,
+}
+
+/// Data-bound iid scalar Normal observation block (`observe y[i] ~ normal(mu, sigma)`)
+/// compressed to O(1) sufficient statistics `(n, sum_y, sum_sq_y)`.
+#[derive(Debug, Clone)]
+struct IidNormalObs {
+    n: usize,
+    sum_y: f64,
+    sum_sq_y: f64,
+    mu: ScalarParamRef,
+    sigma: ScalarParamRef,
+}
+
+/// Data-bound reduced posterior produced by Gate 2 (`10,003 → 3 → 10,003`),
+/// Gate 4 Pass 5 automatic non-centering, and Gate 7 Pass 3 HMM marginalization.
 ///
 /// Implements [`Posterior`], evaluating the exact reduced marginal log-density
 /// (or non-centered joint log-density) and exact analytic gradient, and
@@ -297,6 +423,8 @@ pub struct ReducedPosterior {
     facts: Facts,
     storage: Vec<VarStorage>,
     priors: Vec<PriorFactor>,
+    iid_normal_obs: Vec<IidNormalObs>,
+    hmm_blocks: Vec<HmmBlock>,
     blocks: Vec<BlockSuffStats>,
     nc_blocks: Vec<NonCenterBlock>,
     nc_obs: Vec<NonCenterObsFactor>,
@@ -358,9 +486,9 @@ impl ReducedPosterior {
             } else if let Some(&bij_kind) = bijector_map.get(&v.id) {
                 resolve_var_bijector(&plan, data, &v.name, c_len, bij_kind)?
             } else if matches!(v.ty.support, Support::Real | Support::Finite(_)) {
-                if c_len != 1 {
+                if c_len != 1 && v.ty.support != Support::Real {
                     return Err(format!(
-                        "ReducedPosterior currently supports scalar surviving params, Pass 5 non-centered vectors, or Pass 6 vector bijectors; `{}` has len {c_len}",
+                        "ReducedPosterior currently supports scalar surviving params, unconstrained Real vectors, Pass 5 non-centered vectors, or Pass 6 vector bijectors; `{}` has len {c_len}",
                         v.name
                     ));
                 }
@@ -422,6 +550,7 @@ impl ReducedPosterior {
         // Resolve surviving priors and non-centered observation likelihoods
         let mut priors = Vec::new();
         let mut nc_obs = Vec::new();
+        let mut iid_normal_obs = Vec::new();
         for f in &plan.post_constrained.factors {
             if nc_std_prior_ids.contains(&f.id) {
                 continue;
@@ -445,6 +574,18 @@ impl ReducedPosterior {
                         data,
                     )? {
                         nc_obs.push(obs_factor);
+                        continue;
+                    }
+                    if let Some(iid_obs) = bind_iid_normal_obs_factor(
+                        &plan,
+                        f,
+                        *family,
+                        *value,
+                        args,
+                        &var_c_offset_map,
+                        data,
+                    )? {
+                        iid_normal_obs.push(iid_obs);
                         continue;
                     }
                     return Err(format!(
@@ -478,7 +619,11 @@ impl ReducedPosterior {
                                 args.len()
                             ));
                         }
-                        let alpha = resolve_dirichlet_alpha(&plan, args[0], st.c_len)?;
+                        let alpha_len = match st.bijector {
+                            VarBijector::Simplex { dim, .. } => dim,
+                            _ => st.c_len,
+                        };
+                        let alpha = resolve_dirichlet_alpha(&plan, args[0], alpha_len)?;
                         PriorKind::Dirichlet(alpha)
                     }
                     DistFamily::LkjCorrChol => {
@@ -519,6 +664,79 @@ impl ReducedPosterior {
                     span: f.span,
                 });
             }
+        }
+
+        // Bind Pass 3 exact HMM marginalized blocks (forward algorithm + FFBS)
+        let mut hmm_blocks = Vec::with_capacity(plan.hmm_marginals.len());
+        for hmm in &plan.hmm_marginals {
+            let time_len = resolve_dim_len(&plan.model, hmm.time_dim, &data.dim_sizes);
+            let state_count = resolve_dim_len(&plan.model, hmm.state_dim, &data.dim_sizes);
+            let y = data
+                .reals
+                .get(&hmm.obs_var_name)
+                .ok_or_else(|| format!("missing HMM observed data `{}`", hmm.obs_var_name))?;
+            if y.len() != time_len {
+                return Err(format!(
+                    "HMM observed `{}` len {} != seq dim `{}` len {time_len}",
+                    hmm.obs_var_name,
+                    y.len(),
+                    hmm.time_dim_name
+                ));
+            }
+            let pi_offset = *var_c_offset_map
+                .get(&hmm.init_probs_var)
+                .ok_or_else(|| format!("missing HMM init probs var `{}`", hmm.init_probs_name))?;
+            let trans_offset = *var_c_offset_map
+                .get(&hmm.trans_var)
+                .ok_or_else(|| format!("missing HMM transition var `{}`", hmm.trans_name))?;
+            let mu_offset = *var_c_offset_map
+                .get(&hmm.emission_mu_var)
+                .ok_or_else(|| format!("missing HMM emission mu var `{}`", hmm.emission_mu_name))?;
+            let sigma = if let Some(&offset) = var_c_offset_map.get(&hmm.emission_sigma_var) {
+                HmmSigmaRef::State {
+                    offset,
+                    per_state: hmm.emission_sigma_per_state,
+                }
+            } else {
+                let sigma_vals = data.reals.get(&hmm.emission_sigma_name).ok_or_else(|| {
+                    format!(
+                        "missing HMM emission sigma binding `{}`",
+                        hmm.emission_sigma_name
+                    )
+                })?;
+                let expected = if hmm.emission_sigma_per_state {
+                    state_count
+                } else {
+                    1
+                };
+                if sigma_vals.len() != expected {
+                    return Err(format!(
+                        "HMM sigma data `{}` len {} != expected {expected}",
+                        hmm.emission_sigma_name,
+                        sigma_vals.len()
+                    ));
+                }
+                if sigma_vals.iter().any(|&v| v <= 0.0 || !v.is_finite()) {
+                    return Err(format!(
+                        "HMM sigma data `{}` must be strictly positive",
+                        hmm.emission_sigma_name
+                    ));
+                }
+                HmmSigmaRef::Data {
+                    values: sigma_vals.clone(),
+                    per_state: hmm.emission_sigma_per_state,
+                }
+            };
+            hmm_blocks.push(HmmBlock {
+                discrete_name: hmm.discrete_name.clone(),
+                time_len,
+                state_count,
+                pi_offset,
+                trans_offset,
+                mu_offset,
+                sigma,
+                y: y.clone(),
+            });
         }
 
         // Compute Pass 2 sufficient statistics ONCE for each eliminated BlockDiag block
@@ -637,10 +855,32 @@ impl ReducedPosterior {
             facts,
             storage,
             priors,
+            iid_normal_obs,
+            hmm_blocks,
             blocks,
             nc_blocks,
             nc_obs,
         })
+    }
+
+    /// Samples exact posterior discrete state sequences `z[0..T]` for all Pass 3
+    /// marginalized HMM blocks via Forward-Filtering Backward-Sampling (FFBS).
+    ///
+    /// # Errors
+    /// Returns an error string if `q` has the wrong length or lies outside support.
+    pub fn reconstruct_discrete(
+        &self,
+        q: &[f64],
+        seed: u64,
+    ) -> Result<BTreeMap<String, Vec<usize>>, String> {
+        let (theta, _) = self.unconstrain_to_constrained(q)?;
+        let mut rng = SplitMix64::new(seed);
+        let mut out = BTreeMap::new();
+        for hmm in &self.hmm_blocks {
+            let z_path = ffbs_sample(hmm, &theta, &mut rng)?;
+            out.insert(hmm.discrete_name.clone(), z_path);
+        }
+        Ok(out)
     }
 
     /// Returns the total dimension in constrained parameter space.
@@ -835,22 +1075,41 @@ impl ReducedPosterior {
                     }
                 }
                 PriorKind::Dirichlet(alpha) => {
-                    let x_slice = &theta[pr.c_offset..pr.c_offset + pr.c_len];
+                    let dim = alpha.len();
+                    if dim == 0 || !pr.c_len.is_multiple_of(dim) {
+                        return Outcome::Fault {
+                            site: pr.span,
+                            kind: FaultKind::DimensionMismatch,
+                            message: format!(
+                                "Dirichlet storage len {} not divisible by alpha len {dim}",
+                                pr.c_len
+                            ),
+                        };
+                    }
+                    let rows = pr.c_len / dim;
                     let sum_alpha: f64 = alpha.iter().sum();
-                    let mut sum_x = 0.0;
-                    for (&xi, &ai) in x_slice.iter().zip(alpha) {
-                        if xi <= 0.0 || ai <= 0.0 {
+                    let lgamma_sum_alpha = lgamma_simple(sum_alpha);
+                    let lgamma_alphas: Vec<f64> = alpha.iter().map(|&a| lgamma_simple(a)).collect();
+                    for row in 0..rows {
+                        let row_off = pr.c_offset + row * dim;
+                        let x_slice = &theta[row_off..row_off + dim];
+                        let mut sum_x = 0.0;
+                        for (&xi, &ai) in x_slice.iter().zip(alpha) {
+                            if xi <= 0.0 || ai <= 0.0 {
+                                return Outcome::OutsideSupport;
+                            }
+                            sum_x += xi;
+                        }
+                        if (sum_x - 1.0).abs() > 1e-6 {
                             return Outcome::OutsideSupport;
                         }
-                        sum_x += xi;
-                    }
-                    if (sum_x - 1.0).abs() > 1e-6 {
-                        return Outcome::OutsideSupport;
-                    }
-                    logp += lgamma_simple(sum_alpha);
-                    for (k, (&xi, &ai)) in x_slice.iter().zip(alpha).enumerate() {
-                        logp += (ai - 1.0) * xi.ln() - lgamma_simple(ai);
-                        g_theta[pr.c_offset + k] += (ai - 1.0) / xi;
+                        logp += lgamma_sum_alpha;
+                        for (k, ((&xi, &ai), &lg_a)) in
+                            x_slice.iter().zip(alpha).zip(&lgamma_alphas).enumerate()
+                        {
+                            logp += (ai - 1.0) * xi.ln() - lg_a;
+                            g_theta[row_off + k] += (ai - 1.0) / xi;
+                        }
                     }
                 }
                 PriorKind::LkjCorrChol { dim, eta } => {
@@ -962,6 +1221,32 @@ impl ReducedPosterior {
             }
             blk.loc.add_grad(d_loc, &mut g_theta);
             blk.scale.add_grad(d_scale, &mut g_theta);
+        }
+
+        // 2b2. Surviving iid scalar Normal observations (O(1) sufficient stats)
+        for obs in &self.iid_normal_obs {
+            let mu = obs.mu.eval(&theta);
+            let sigma = obs.sigma.eval(&theta);
+            if sigma <= 0.0 {
+                return Outcome::OutsideSupport;
+            }
+            #[allow(clippy::cast_precision_loss)]
+            let n_f = obs.n as f64;
+            let inv_sig2 = 1.0 / (sigma * sigma);
+            let quad = obs.sum_sq_y - 2.0 * mu * obs.sum_y + n_f * mu * mu;
+            logp += -n_f * (half_ln_2pi + sigma.ln()) - 0.5 * quad * inv_sig2;
+            let d_mu = (obs.sum_y - n_f * mu) * inv_sig2;
+            let d_sigma = quad * inv_sig2 / sigma - n_f / sigma;
+            obs.mu.add_grad(d_mu, &mut g_theta);
+            obs.sigma.add_grad(d_sigma, &mut g_theta);
+        }
+
+        // 2c. Pass 3 exact HMM forward algorithm marginal likelihood + reverse-mode analytic grad
+        for hmm in &self.hmm_blocks {
+            match hmm_forward_val_grad(hmm, &theta, &mut g_theta) {
+                Ok(hmm_lp) => logp += hmm_lp,
+                Err(outcome) => return outcome,
+            }
         }
 
         // 3. Eliminated BlockDiag LogQuad marginal log-density + exact analytic gradient
@@ -1146,6 +1431,15 @@ impl Posterior for ReducedPosterior {
                 samples.push(mean + sd * z);
             }
             draw.values.insert(blk.eliminated_name.clone(), samples);
+        }
+
+        // 2b. Exact FFBS discrete state reconstruction for every Pass 3 HMM block
+        let mut ffbs_rng = SplitMix64::new(seed);
+        for hmm in &self.hmm_blocks {
+            let z_path = ffbs_sample(hmm, &theta, &mut ffbs_rng)?;
+            #[allow(clippy::cast_precision_loss)]
+            let z_f64: Vec<f64> = z_path.into_iter().map(|s| s as f64).collect();
+            draw.values.insert(hmm.discrete_name.clone(), z_f64);
         }
 
         // 3. Populate `emit` quantities that directly alias a reconstructed variable
@@ -1347,27 +1641,14 @@ fn resolve_var_bijector(
 ) -> Result<VarBijector, String> {
     match bij_kind {
         BijectorKind::Identity => Ok(VarBijector::Identity),
-        BijectorKind::LowerExp { lower } => {
-            if c_len != 1 {
-                return Err(format!("LowerExp requires scalar var `{var_name}`"));
-            }
-            Ok(VarBijector::LowerExp(const_f64(plan, *lower)?))
-        }
+        BijectorKind::LowerExp { lower } => Ok(VarBijector::LowerExp(const_f64(plan, *lower)?)),
         BijectorKind::UpperNegExp { upper } => {
-            if c_len != 1 {
-                return Err(format!("UpperNegExp requires scalar var `{var_name}`"));
-            }
             Ok(VarBijector::UpperNegExp(const_f64(plan, *upper)?))
         }
-        BijectorKind::IntervalLogit { lower, upper } => {
-            if c_len != 1 {
-                return Err(format!("IntervalLogit requires scalar var `{var_name}`"));
-            }
-            Ok(VarBijector::IntervalLogit(
-                const_f64(plan, *lower)?,
-                const_f64(plan, *upper)?,
-            ))
-        }
+        BijectorKind::IntervalLogit { lower, upper } => Ok(VarBijector::IntervalLogit(
+            const_f64(plan, *lower)?,
+            const_f64(plan, *upper)?,
+        )),
         BijectorKind::OrderedExp { dim } => {
             let dim_len = resolve_dim_len(&plan.model, *dim, &data.dim_sizes);
             if c_len != dim_len {
@@ -1379,12 +1660,15 @@ fn resolve_var_bijector(
         }
         BijectorKind::Simplex { dim } => {
             let dim_len = resolve_dim_len(&plan.model, *dim, &data.dim_sizes);
-            if dim_len == 0 || c_len != dim_len {
+            if dim_len == 0 || c_len == 0 || !c_len.is_multiple_of(dim_len) {
                 return Err(format!(
-                    "Simplex `{var_name}` constrained len {c_len} != dim len {dim_len} (must be >= 1)"
+                    "Simplex `{var_name}` constrained len {c_len} is not a positive multiple of dim len {dim_len}"
                 ));
             }
-            Ok(VarBijector::Simplex { dim: dim_len })
+            Ok(VarBijector::Simplex {
+                rows: c_len / dim_len,
+                dim: dim_len,
+            })
         }
         BijectorKind::ZeroSum { dim } => {
             let dim_len = resolve_dim_len(&plan.model, *dim, &data.dim_sizes);
@@ -1741,6 +2025,74 @@ fn softplus(x: f64) -> f64 {
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn bind_iid_normal_obs_factor(
+    plan: &CompiledPlan,
+    f: &numenomics_model::Factor,
+    family: DistFamily,
+    value: ExprId,
+    args: &[ExprId],
+    var_idx_map: &BTreeMap<VarId, usize>,
+    data: &BoundData,
+) -> Result<Option<IidNormalObs>, String> {
+    if family != DistFamily::Normal || f.modifier.is_some() || args.len() != 2 || f.plates.len() > 1
+    {
+        return Ok(None);
+    }
+    let Ok(mu) = resolve_scalar_expr(plan, args[0], var_idx_map) else {
+        return Ok(None);
+    };
+    let Ok(sigma) = resolve_scalar_expr(plan, args[1], var_idx_map) else {
+        return Ok(None);
+    };
+    let (obs_vid, expected_len) = if f.plates.is_empty() {
+        let Some(vid) = extract_var_ref(plan, value) else {
+            return Ok(None);
+        };
+        (vid, 1usize)
+    } else {
+        let plate_dim = f.plates[0];
+        let Some(vid) = extract_plate_gather_var(plan, value, plate_dim) else {
+            return Ok(None);
+        };
+        (
+            vid,
+            resolve_dim_len(&plan.model, plate_dim, &data.dim_sizes),
+        )
+    };
+    let obs_name = plan
+        .model
+        .var(obs_vid)
+        .map_or("?", |v| v.name.as_str())
+        .to_owned();
+    let y = data
+        .reals
+        .get(&obs_name)
+        .ok_or_else(|| format!("missing observed data `{obs_name}`"))?;
+    if y.len() != expected_len {
+        return Err(format!(
+            "observed data `{obs_name}` length {} != expected {expected_len}",
+            y.len()
+        ));
+    }
+    let mut sum_y = 0.0;
+    let mut sum_sq_y = 0.0;
+    for &yi in y {
+        if !yi.is_finite() {
+            return Err(format!("non-finite entry in observed data `{obs_name}`"));
+        }
+        sum_y += yi;
+        sum_sq_y += yi * yi;
+    }
+    Ok(Some(IidNormalObs {
+        n: y.len(),
+        sum_y,
+        sum_sq_y,
+        mu,
+        sigma,
+    }))
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn bind_nc_obs_factor(
     plan: &CompiledPlan,
     f: &numenomics_model::Factor,
@@ -2041,6 +2393,222 @@ fn extract_gathered_data_name(plan: &CompiledPlan, expr: ExprId) -> Option<Strin
         .iter()
         .find(|v| v.id == vid)
         .map(|v| v.name.clone())
+}
+
+// ============================================================================
+// Pass 3 Exact HMM Forward Algorithm, Reverse-Mode AD, and FFBS Sampling
+// ============================================================================
+
+fn logsumexp_slice(vals: &[f64]) -> f64 {
+    let max_val = vals.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    if !max_val.is_finite() {
+        return max_val;
+    }
+    let sum_exp: f64 = vals.iter().map(|&v| (v - max_val).exp()).sum();
+    max_val + sum_exp.ln()
+}
+
+fn validate_hmm_params(hmm: &HmmBlock, theta: &[f64]) -> Option<(Vec<f64>, Vec<f64>)> {
+    let states = hmm.state_count;
+    let mut log_pi = Vec::with_capacity(states);
+    for state_idx in 0..states {
+        let prob = theta[hmm.pi_offset + state_idx];
+        if prob <= 0.0 || !prob.is_finite() {
+            return None;
+        }
+        log_pi.push(prob.ln());
+    }
+    let mut log_trans = Vec::with_capacity(states * states);
+    for entry in 0..(states * states) {
+        let prob = theta[hmm.trans_offset + entry];
+        if prob <= 0.0 || !prob.is_finite() {
+            return None;
+        }
+        log_trans.push(prob.ln());
+    }
+    for state_idx in 0..states {
+        let sd = hmm.sigma.eval(theta, state_idx);
+        if sd <= 0.0 || !sd.is_finite() {
+            return None;
+        }
+    }
+    Some((log_pi, log_trans))
+}
+
+#[allow(clippy::too_many_lines)]
+fn hmm_forward_val_grad(
+    hmm: &HmmBlock,
+    theta: &[f64],
+    g_theta: &mut [f64],
+) -> Result<f64, Outcome> {
+    let time_len = hmm.time_len;
+    let states = hmm.state_count;
+    if time_len == 0 {
+        return Ok(0.0);
+    }
+    let Some((log_pi, log_trans)) = validate_hmm_params(hmm, theta) else {
+        return Err(Outcome::OutsideSupport);
+    };
+
+    let half_ln_2pi = 0.5 * (2.0 * PI).ln();
+    let mut emit_lp = vec![0.0_f64; time_len * states];
+    let mut alpha_buf = vec![f64::NEG_INFINITY; time_len * states];
+    let mut scratch = vec![0.0_f64; states];
+
+    // Step 0: alpha[0, s] = log pi[s] + log N(y[0] | mu[s], sigma[s])
+    for state_idx in 0..states {
+        let mu = theta[hmm.mu_offset + state_idx];
+        let sd = hmm.sigma.eval(theta, state_idx);
+        let diff = hmm.y[0] - mu;
+        let lp = -half_ln_2pi - sd.ln() - 0.5 * diff * diff / (sd * sd);
+        emit_lp[state_idx] = lp;
+        alpha_buf[state_idx] = log_pi[state_idx] + lp;
+    }
+
+    // Steps 1..T-1: forward DP recursion
+    for step in 1..time_len {
+        let prev_off = (step - 1) * states;
+        let curr_off = step * states;
+        let obs_val = hmm.y[step];
+        for next_s in 0..states {
+            for prev_s in 0..states {
+                scratch[prev_s] =
+                    alpha_buf[prev_off + prev_s] + log_trans[prev_s * states + next_s];
+            }
+            let lse = logsumexp_slice(&scratch);
+            let mu = theta[hmm.mu_offset + next_s];
+            let sd = hmm.sigma.eval(theta, next_s);
+            let diff = obs_val - mu;
+            let lp = -half_ln_2pi - sd.ln() - 0.5 * diff * diff / (sd * sd);
+            emit_lp[curr_off + next_s] = lp;
+            alpha_buf[curr_off + next_s] = lse + lp;
+        }
+    }
+
+    let last_off = (time_len - 1) * states;
+    let log_z = logsumexp_slice(&alpha_buf[last_off..last_off + states]);
+
+    // Reverse-mode backpropagation through forward DP recursion
+    let mut grad_alpha = vec![0.0_f64; time_len * states];
+    let mut grad_log_trans = vec![0.0_f64; states * states];
+
+    for state_idx in 0..states {
+        grad_alpha[last_off + state_idx] = (alpha_buf[last_off + state_idx] - log_z).exp();
+    }
+
+    for step in (0..time_len).rev() {
+        let curr_off = step * states;
+        let obs_val = hmm.y[step];
+        for state_idx in 0..states {
+            let g_curr = grad_alpha[curr_off + state_idx];
+            let mu = theta[hmm.mu_offset + state_idx];
+            let sd = hmm.sigma.eval(theta, state_idx);
+            let diff = obs_val - mu;
+            let inv_sd2 = 1.0 / (sd * sd);
+            g_theta[hmm.mu_offset + state_idx] += g_curr * diff * inv_sd2;
+            hmm.sigma.add_grad(
+                state_idx,
+                g_curr * (diff * diff * inv_sd2 - 1.0) / sd,
+                g_theta,
+            );
+        }
+        if step > 0 {
+            let prev_off = (step - 1) * states;
+            for next_s in 0..states {
+                let g_next = grad_alpha[curr_off + next_s];
+                let lse = alpha_buf[curr_off + next_s] - emit_lp[curr_off + next_s];
+                for prev_s in 0..states {
+                    let tr_idx = prev_s * states + next_s;
+                    let weight = (alpha_buf[prev_off + prev_s] + log_trans[tr_idx] - lse).exp();
+                    let contrib = g_next * weight;
+                    grad_alpha[prev_off + prev_s] += contrib;
+                    grad_log_trans[tr_idx] += contrib;
+                }
+            }
+        }
+    }
+
+    for state_idx in 0..states {
+        let prob = theta[hmm.pi_offset + state_idx];
+        g_theta[hmm.pi_offset + state_idx] += grad_alpha[state_idx] / prob;
+    }
+    for entry in 0..(states * states) {
+        let prob = theta[hmm.trans_offset + entry];
+        g_theta[hmm.trans_offset + entry] += grad_log_trans[entry] / prob;
+    }
+
+    Ok(log_z)
+}
+
+fn sample_categorical_log_probs(log_probs: &[f64], rng: &mut SplitMix64) -> usize {
+    let max_lp = log_probs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let weights: Vec<f64> = log_probs.iter().map(|&lp| (lp - max_lp).exp()).collect();
+    let total: f64 = weights.iter().sum();
+    let target = rng.next_open01() * total;
+    let mut cdf = 0.0;
+    for (idx, &wt) in weights.iter().enumerate() {
+        cdf += wt;
+        if target <= cdf {
+            return idx;
+        }
+    }
+    weights.len().saturating_sub(1)
+}
+
+fn ffbs_sample(hmm: &HmmBlock, theta: &[f64], rng: &mut SplitMix64) -> Result<Vec<usize>, String> {
+    let time_len = hmm.time_len;
+    let states = hmm.state_count;
+    if time_len == 0 {
+        return Ok(Vec::new());
+    }
+    let (log_pi, log_trans) = validate_hmm_params(hmm, theta)
+        .ok_or_else(|| "HMM parameters lie outside support during FFBS".to_owned())?;
+
+    let half_ln_2pi = 0.5 * (2.0 * PI).ln();
+    let mut alpha_buf = vec![f64::NEG_INFINITY; time_len * states];
+    let mut scratch = vec![0.0_f64; states];
+
+    for state_idx in 0..states {
+        let mu = theta[hmm.mu_offset + state_idx];
+        let sd = hmm.sigma.eval(theta, state_idx);
+        let diff = hmm.y[0] - mu;
+        alpha_buf[state_idx] =
+            log_pi[state_idx] - half_ln_2pi - sd.ln() - 0.5 * diff * diff / (sd * sd);
+    }
+
+    for step in 1..time_len {
+        let prev_off = (step - 1) * states;
+        let curr_off = step * states;
+        let obs_val = hmm.y[step];
+        for next_s in 0..states {
+            for prev_s in 0..states {
+                scratch[prev_s] =
+                    alpha_buf[prev_off + prev_s] + log_trans[prev_s * states + next_s];
+            }
+            let lse = logsumexp_slice(&scratch);
+            let mu = theta[hmm.mu_offset + next_s];
+            let sd = hmm.sigma.eval(theta, next_s);
+            let diff = obs_val - mu;
+            alpha_buf[curr_off + next_s] =
+                lse - half_ln_2pi - sd.ln() - 0.5 * diff * diff / (sd * sd);
+        }
+    }
+
+    let mut path = vec![0usize; time_len];
+    let last_off = (time_len - 1) * states;
+    path[time_len - 1] = sample_categorical_log_probs(&alpha_buf[last_off..last_off + states], rng);
+
+    for step in (0..time_len.saturating_sub(1)).rev() {
+        let curr_off = step * states;
+        let next_state = path[step + 1];
+        for prev_s in 0..states {
+            scratch[prev_s] =
+                alpha_buf[curr_off + prev_s] + log_trans[prev_s * states + next_state];
+        }
+        path[step] = sample_categorical_log_probs(&scratch, rng);
+    }
+
+    Ok(path)
 }
 
 /// Deterministic, zero-dependency PRNG + Box-Muller for exact conditional reconstruction.

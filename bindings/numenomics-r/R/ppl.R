@@ -627,6 +627,109 @@ sample_num <- function(
   .num_wrap_numfit(as.character(.num_to_json(artifact)))
 }
 
+#' Run Simulation-Based Calibration (Talts / Säilynoja / Modrák + Primed-Prior SBC)
+#'
+#' @param model A `numenomics_model` or a `.num` character string.
+#' @param data Named list of bound data and dimension sizes.
+#' @param sims Number of SBC simulation replications (default `24L`).
+#' @param chains Number of Markov chains per simulation (default `2L`).
+#' @param warmup Warmup iterations per chain (default `80L`).
+#' @param draws Post-warmup draws per chain (default `80L`).
+#' @param seed Deterministic root PRNG seed (default `42`).
+#' @param primed_bounds Optional named list mapping parameter name (or `name[k]`)
+#'   to a length-2 numeric vector `c(lo, hi)` for Primed-Prior SBC (`2408.06504`).
+#' @return Parsed JSON SBC report list.
+#' @export
+sbc_num <- function(
+    model,
+    data,
+    sims = 24L,
+    chains = 2L,
+    warmup = 80L,
+    draws = 80L,
+    seed = 42,
+    primed_bounds = NULL) {
+  src <- .num_as_source(model)
+  mname <- .num_infer_model_name(model, NULL)
+  data_json <- as.character(.num_to_json(data))
+  pb_json <- if (is.null(primed_bounds)) NULL else as.character(.num_to_json(primed_bounds))
+  fn <- .num_native_fn("numenomics_ppl_sbc")
+  if (!is.null(fn)) {
+    return(.num_from_json(fn(
+      src,
+      data_json,
+      mname,
+      as.numeric(sims),
+      as.numeric(chains),
+      as.numeric(warmup),
+      as.numeric(draws),
+      as.numeric(seed),
+      pb_json
+    )))
+  }
+  if (!is.null(primed_bounds) && length(primed_bounds) > 0L) {
+    stop(
+      "`primed_bounds` requires the compiled `numenomics` native extendr library",
+      call. = FALSE
+    )
+  }
+  tf <- tempfile(fileext = ".num")
+  df <- tempfile(fileext = ".json")
+  on.exit(unlink(c(tf, df)), add = TRUE)
+  writeLines(src, tf, useBytes = TRUE)
+  writeLines(data_json, df, useBytes = TRUE)
+  args <- c(
+    "sbc", tf,
+    "--data", df,
+    "--sims", as.character(as.integer(sims)),
+    "--chains", as.character(as.integer(chains)),
+    "--warmup", as.character(as.integer(warmup)),
+    "--draws", as.character(as.integer(draws)),
+    "--seed", as.character(as.numeric(seed)),
+    "--json"
+  )
+  if (!is.null(mname)) args <- c(args, "--model", mname)
+  .num_from_json(.num_run_cli(args, allow_nonzero_json = TRUE))
+}
+
+#' Compute PSIS-LOO-CV diagnostics for a `numfit` artifact
+#'
+#' @param fit A `numfit` object created by [sample_num()] or [load_numfit()].
+#' @param data Named list of bound data and dimension sizes.
+#' @return Parsed JSON PSIS-LOO-CV report list from `numenomics loo --json`.
+#' @export
+loo_num <- function(fit, data) {
+  if (!inherits(fit, "numfit")) {
+    stop("loo_num() expects a `numfit` object", call. = FALSE)
+  }
+  ff <- tempfile(fileext = ".numfit")
+  df <- tempfile(fileext = ".json")
+  on.exit(unlink(c(ff, df)), add = TRUE)
+  save_numfit(fit, ff)
+  writeLines(as.character(.num_to_json(data)), df, useBytes = TRUE)
+  .num_from_json(.num_run_cli(c("loo", ff, "--data", df, "--json"), allow_nonzero_json = TRUE))
+}
+
+#' Compute power-scaling prior sensitivity diagnostics for a `numfit` artifact
+#'
+#' @param fit A `numfit` object created by [sample_num()] or [load_numfit()].
+#' @param data Named list of bound data and dimension sizes.
+#' @param alpha Power-scaling exponent (default `1.05`).
+#' @return Parsed JSON prior sensitivity report list from `numenomics priorsense --json`.
+#' @export
+priorsense_num <- function(fit, data, alpha = 1.05) {
+  if (!inherits(fit, "numfit")) {
+    stop("priorsense_num() expects a `numfit` object", call. = FALSE)
+  }
+  ff <- tempfile(fileext = ".numfit")
+  df <- tempfile(fileext = ".json")
+  on.exit(unlink(c(ff, df)), add = TRUE)
+  save_numfit(fit, ff)
+  writeLines(as.character(.num_to_json(data)), df, useBytes = TRUE)
+  args <- c("priorsense", ff, "--data", df, "--alpha", as.character(as.numeric(alpha)), "--json")
+  .num_from_json(.num_run_cli(args, allow_nonzero_json = TRUE))
+}
+
 #' Replay rewrite certificates and run the differential Bayes-factorization audit
 #'
 #' @param x A `numenomics_model` or a `.num` character string.

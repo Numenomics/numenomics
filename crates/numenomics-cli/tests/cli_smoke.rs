@@ -68,6 +68,7 @@ fn s(items: &[&str]) -> Vec<String> {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn cli_smoke_all_six_commands() {
     let dir = TempDir::new("all");
     let model_path = dir.write("schools.num", SCHOOLS_NUM);
@@ -138,15 +139,72 @@ fn cli_smoke_all_six_commands() {
         "bisect out:\n{bisect_out}"
     );
 
-    // 6. sample (lightweight smoke config)
+    // 6. sample (lightweight smoke config, saving .numfit artifact)
+    let fit_path = dir.path.join("schools.numfit");
+    let fit_str = fit_path.to_str().expect("utf8 fit path");
     let sample_out = run_cli(&s(&[
-        "sample", model_str, "--model", "schools", "--data", data_str, "--chains", "2", "--warmup",
-        "50", "--draws", "50", "--seed", "7",
+        "sample",
+        model_str,
+        "--model",
+        "schools",
+        "--data",
+        data_str,
+        "--chains",
+        "2",
+        "--warmup",
+        "50",
+        "--draws",
+        "50",
+        "--seed",
+        "7",
+        "--save-fit",
+        fit_str,
     ]))
     .expect("sample");
     assert!(sample_out.contains("param"), "sample out:\n{sample_out}");
     assert!(sample_out.contains("3 → 7"), "sample dims:\n{sample_out}");
     assert!(sample_out.contains("mu"), "sample mu:\n{sample_out}");
+    assert!(fit_path.exists(), "expected saved fit at {fit_str}");
+
+    // 7. loo --json
+    let loo_json = run_cli(&s(&["loo", fit_str, "--data", data_str, "--json"])).expect("loo");
+    let loo_doc: serde_json::Value = serde_json::from_str(&loo_json).expect("valid loo JSON");
+    assert_eq!(loo_doc["model_name"], "schools", "loo doc:\n{loo_json}");
+    assert_eq!(loo_doc["n_draws"], 100, "loo doc:\n{loo_json}");
+    assert_eq!(loo_doc["n_obs"], 12, "loo doc:\n{loo_json}");
+    assert!(
+        loo_doc["elpd_loo"].as_f64().expect("elpd_loo").is_finite(),
+        "loo doc:\n{loo_json}"
+    );
+    assert!(
+        loo_doc["elpd_waic"]
+            .as_f64()
+            .expect("elpd_waic")
+            .is_finite(),
+        "loo doc:\n{loo_json}"
+    );
+
+    // 8. priorsense --json
+    let ps_json = run_cli(&s(&[
+        "priorsense",
+        fit_str,
+        "--data",
+        data_str,
+        "--alpha",
+        "1.05",
+        "--json",
+    ]))
+    .expect("priorsense");
+    let ps_doc: serde_json::Value = serde_json::from_str(&ps_json).expect("valid priorsense JSON");
+    assert_eq!(ps_doc["model_name"], "schools", "ps doc:\n{ps_json}");
+    assert_eq!(ps_doc["n_draws"], 100, "ps doc:\n{ps_json}");
+    let params = ps_doc["params"].as_array().expect("params array");
+    assert!(
+        params
+            .iter()
+            .any(|p| p["name"] == "mu" && p["diagnosis"].is_string()),
+        "expected mu in priorsense params:\n{ps_json}"
+    );
 }
 
 #[test]

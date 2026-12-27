@@ -15,6 +15,12 @@ pub const RULE_NON_CENTER: &str = "non_center_chart";
 /// Canonical Lean 4 theorem proved in `pudding/lean/src/NumenomicsPPL/NonCenter.lean`.
 pub const THEOREM_NON_CENTER: &str = "NumenomicsPPL.nonCenter_sound";
 
+/// Canonical rule identifier for Pass 3 exact HMM forward discrete marginalization.
+pub const RULE_HMM_MARGINAL: &str = "hmm.forward_marginal";
+
+/// Canonical Lean 4 theorem proved in `pudding/lean/src/NumenomicsPPL/HmmMarginal.lean`.
+pub const THEOREM_HMM_MARGINAL: &str = "NumenomicsPPL.hmm_marginal_sound";
+
 /// How observed data indexes into an eliminated Gaussian plate variable `alpha[plate_dim]`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ObsIndexSpec {
@@ -121,6 +127,46 @@ impl NonCenterWitness {
     }
 }
 
+/// Witness payload for [`THEOREM_HMM_MARGINAL`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HmmMarginalWitness {
+    /// Eliminated 1D `Finite(state_dim)` latent state sequence (`z[time_dim]`).
+    pub discrete_var: VarId,
+    /// Ordered sequence dimension (`DimKind::Seq`).
+    pub time_dim: DimId,
+    /// Discrete state dimension.
+    pub state_dim: DimId,
+    /// Factor ID of the Markov transition factor `z[t] ~ categorical(select(...))`.
+    pub transition_factor: FactorId,
+    /// Factor ID of the Normal emission factor `observe y[t] ~ normal(mu[z[t]], sigma[...])`.
+    pub emission_factor: FactorId,
+    /// Initial state distribution variable `pi: simplex[state_dim]`.
+    pub init_probs_var: VarId,
+    /// Transition matrix variable `trans: simplex[state_dim][state_dim]`.
+    pub trans_var: VarId,
+    /// State emission mean vector `mu: real[state_dim]`.
+    pub emission_mu_var: VarId,
+    /// Emission standard deviation variable (`sigma: positive` or `sigma: positive[state_dim]`).
+    pub emission_sigma_var: VarId,
+    /// Replacement marginalized HMM likelihood factor ID in `post`.
+    pub marginal_factor: FactorId,
+}
+
+impl HmmMarginalWitness {
+    pub(crate) fn encode_canonical(&self, enc: &mut CanonicalEncoder) {
+        enc.write_u32(self.discrete_var.0);
+        enc.write_u32(self.time_dim.0);
+        enc.write_u32(self.state_dim.0);
+        enc.write_u32(self.transition_factor.0);
+        enc.write_u32(self.emission_factor.0);
+        enc.write_u32(self.init_probs_var.0);
+        enc.write_u32(self.trans_var.0);
+        enc.write_u32(self.emission_mu_var.0);
+        enc.write_u32(self.emission_sigma_var.0);
+        enc.write_u32(self.marginal_factor.0);
+    }
+}
+
 /// Rule-specific structural witness carried inside a [`RewriteCertificate`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CertWitness {
@@ -128,6 +174,8 @@ pub enum CertWitness {
     LogQuadBlockDiag(LogQuadBlockDiagWitness),
     /// Automatic Gaussian non-centering (`NumenomicsPPL.nonCenter_sound`).
     NonCenter(NonCenterWitness),
+    /// Exact HMM forward discrete marginalization (`NumenomicsPPL.hmm_marginal_sound`).
+    HmmMarginal(HmmMarginalWitness),
 }
 
 impl CertWitness {
@@ -139,6 +187,10 @@ impl CertWitness {
             }
             Self::NonCenter(w) => {
                 enc.write_tag(1);
+                w.encode_canonical(enc);
+            }
+            Self::HmmMarginal(w) => {
+                enc.write_tag(2);
                 w.encode_canonical(enc);
             }
         }

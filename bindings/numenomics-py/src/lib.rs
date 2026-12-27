@@ -32,7 +32,7 @@ use numenomics_engine::{
     run_jet_sheaf_local, run_nuts_local_with_config, run_nuts_parallel,
 };
 use numenomics_lower::{
-    NumFit, PredictData, SampleConfig, predict_out_of_sample, sample_posterior,
+    NumFit, PredictData, SampleConfig, SbcConfig, predict_out_of_sample, run_sbc, sample_posterior,
 };
 use numenomics_model::{
     Atom, BijectorKind, DecisionStatus, DimId, Dtype, ExprId, ExprKind, Literal, Model, Outcome,
@@ -1115,6 +1115,86 @@ fn ppl_sample(
     })
 }
 
+fn ppl_parse_primed_bounds(json: &str) -> Result<BTreeMap<String, (f64, f64)>, String> {
+    let mut bounds = BTreeMap::new();
+    let trimmed = json.trim();
+    if trimmed.is_empty() || trimmed == "null" {
+        return Ok(bounds);
+    }
+    let val: Value =
+        serde_json::from_str(trimmed).map_err(|e| format!("invalid primed_bounds JSON: {e}"))?;
+    if val.is_null() {
+        return Ok(bounds);
+    }
+    let obj = val.as_object().ok_or_else(|| {
+        "primed_bounds JSON must be an object mapping param -> [lo, hi]".to_owned()
+    })?;
+    for (param, entry) in obj {
+        let arr = entry
+            .as_array()
+            .ok_or_else(|| format!("primed_bounds.{param} must be a 2-element array [lo, hi]"))?;
+        if arr.len() != 2 {
+            return Err(format!(
+                "primed_bounds.{param} must have exactly 2 elements [lo, hi], got {}",
+                arr.len()
+            ));
+        }
+        let lo = arr[0]
+            .as_f64()
+            .ok_or_else(|| format!("primed_bounds.{param}[0] must be a finite number"))?;
+        let hi = arr[1]
+            .as_f64()
+            .ok_or_else(|| format!("primed_bounds.{param}[1] must be a finite number"))?;
+        if !(lo.is_finite() && hi.is_finite() && lo <= hi) {
+            return Err(format!(
+                "primed_bounds.{param} must be finite with lo <= hi, got [{lo}, {hi}]"
+            ));
+        }
+        bounds.insert(param.clone(), (lo, hi));
+    }
+    Ok(bounds)
+}
+
+/// Run Simulation-Based Calibration (Talts / Säilynoja / Modrák + Primed-Prior SBC).
+#[pyfunction]
+#[pyo3(signature = (source, data_json, model=None, sims=24, chains=2, warmup=80, draws=80, seed=42, primed_bounds_json=None))]
+#[allow(clippy::too_many_arguments)]
+fn ppl_sbc(
+    py: Python<'_>,
+    source: &str,
+    data_json: &str,
+    model: Option<&str>,
+    sims: usize,
+    chains: usize,
+    warmup: usize,
+    draws: usize,
+    seed: u64,
+    primed_bounds_json: Option<&str>,
+) -> PyResult<String> {
+    py.detach(|| {
+        let m = compile_source(source, &ModuleRegistry::new(), model)
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let bound = ppl_parse_bound_data(data_json, &m).map_err(PyValueError::new_err)?;
+        let primed_bounds = match primed_bounds_json {
+            Some(raw) => ppl_parse_primed_bounds(raw).map_err(PyValueError::new_err)?,
+            None => BTreeMap::new(),
+        };
+        let cfg = SbcConfig {
+            n_sims: sims,
+            sample: SampleConfig {
+                n_chains: chains,
+                n_warmup: warmup,
+                n_draws: draws,
+                seed,
+            },
+            primed_bounds,
+            ..SbcConfig::default()
+        };
+        let report = run_sbc(&m, &bound, &cfg).map_err(PyRuntimeError::new_err)?;
+        serde_json::to_string(&report).map_err(|e| PyRuntimeError::new_err(e.to_string()))
+    })
+}
+
 /// Replay rewrite certificates and run the differential Bayes-factorization audit.
 #[pyfunction]
 #[pyo3(signature = (source, data_json, model=None))]
@@ -1197,6 +1277,7 @@ fn _numenomics(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(ppl_format, m)?)?;
     m.add_function(wrap_pyfunction!(ppl_explain, m)?)?;
     m.add_function(wrap_pyfunction!(ppl_sample, m)?)?;
+    m.add_function(wrap_pyfunction!(ppl_sbc, m)?)?;
     m.add_function(wrap_pyfunction!(ppl_audit, m)?)?;
     m.add_function(wrap_pyfunction!(ppl_import_stan, m)?)?;
     m.add_function(wrap_pyfunction!(ppl_predict, m)?)?;

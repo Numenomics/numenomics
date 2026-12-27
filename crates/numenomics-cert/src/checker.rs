@@ -2,13 +2,14 @@
 //! auditable, zero `unsafe`, zero floating-point heuristics).
 
 use crate::cert::{
-    CertWitness, LogQuadBlockDiagWitness, NonCenterWitness, ObsIndexSpec, RULE_LOGQUAD_BLOCK_DIAG,
-    RULE_NON_CENTER, RewriteCertificate, THEOREM_LOGQUAD_BLOCK_DIAG, THEOREM_NON_CENTER,
+    CertWitness, HmmMarginalWitness, LogQuadBlockDiagWitness, NonCenterWitness, ObsIndexSpec,
+    RULE_HMM_MARGINAL, RULE_LOGQUAD_BLOCK_DIAG, RULE_NON_CENTER, RewriteCertificate,
+    THEOREM_HMM_MARGINAL, THEOREM_LOGQUAD_BLOCK_DIAG, THEOREM_NON_CENTER,
 };
 use crate::tono::{block_diag_precision_obligation, replay_tono_cert};
 use numenomics_model::{
-    Atom, Constrained, Density, DimId, DistFamily, Dtype, ExprId, ExprKind, Factor, FactorKind,
-    FactorRole, Literal, MapOp, Support, VarId, VarKind,
+    Atom, Constrained, Density, DimId, DimKind, DistFamily, Dtype, ExprId, ExprKind, Factor,
+    FactorKind, FactorRole, Literal, MapOp, Support, VarId, VarKind,
 };
 use thiserror::Error;
 
@@ -65,6 +66,9 @@ pub enum CertError {
     /// Pass 5 non-centering witness or affine pushforward specification failed verification.
     #[error("invalid non-centering rewrite: {0}")]
     InvalidNonCenter(String),
+    /// Pass 3 HMM forward marginalization witness failed verification.
+    #[error("invalid HMM marginalization rewrite: {0}")]
+    InvalidHmmMarginal(String),
 }
 
 /// Verifies `cert` against `(pre, post)` directly, rejecting any tampered or unsound rewrite.
@@ -112,6 +116,15 @@ pub fn verify_certificate(
                 });
             }
             verify_non_center(pre, post, w)
+        }
+        CertWitness::HmmMarginal(w) => {
+            if cert.rule_id != RULE_HMM_MARGINAL || cert.theorem != THEOREM_HMM_MARGINAL {
+                return Err(CertError::UnknownTheorem {
+                    rule: cert.rule_id.clone(),
+                    theorem: cert.theorem.clone(),
+                });
+            }
+            verify_hmm_marginal(pre, post, w)
         }
     }
 }
@@ -426,6 +439,393 @@ fn verify_non_center(
     }
 
     Ok(())
+}
+
+#[allow(clippy::too_many_lines)]
+fn verify_hmm_marginal(
+    pre: &Density<Constrained>,
+    post: &Density<Constrained>,
+    w: &HmmMarginalWitness,
+) -> Result<(), CertError> {
+    // 1. `time_dim` must be an ordered Seq dimension and `state_dim` must exist.
+    let time_dim_decl = pre
+        .dims
+        .iter()
+        .find(|d| d.id == w.time_dim)
+        .ok_or_else(|| CertError::InvalidHmmMarginal("time_dim not found".into()))?;
+    if time_dim_decl.kind != DimKind::Seq {
+        return Err(CertError::InvalidHmmMarginal(
+            "time_dim must have DimKind::Seq".into(),
+        ));
+    }
+    if !pre.dims.iter().any(|d| d.id == w.state_dim) {
+        return Err(CertError::InvalidHmmMarginal("state_dim not found".into()));
+    }
+
+    // 2. `discrete_var` must be a 1D Finite(state_dim) latent variable over [time_dim].
+    let z_decl = pre
+        .state_vars
+        .iter()
+        .find(|v| v.id == w.discrete_var)
+        .ok_or_else(|| {
+            CertError::InvalidEliminatedVar(w.discrete_var, "not in pre.state_vars".into())
+        })?;
+    if z_decl.ty.dtype != Dtype::Int
+        || z_decl.ty.support != Support::Finite(w.state_dim)
+        || z_decl.ty.dims != [w.time_dim]
+    {
+        return Err(CertError::InvalidEliminatedVar(
+            w.discrete_var,
+            "must be Int[time_dim] with Support::Finite(state_dim)".into(),
+        ));
+    }
+
+    // 3. `post.state_vars` must equal `pre.state_vars \ {discrete_var}`.
+    let expected_post_vars: Vec<_> = pre
+        .state_vars
+        .iter()
+        .filter(|v| v.id != w.discrete_var)
+        .cloned()
+        .collect();
+    if post.state_vars != expected_post_vars {
+        return Err(CertError::SurvivingStateMismatch);
+    }
+
+    // 4. Verify `init_probs_var`, `trans_var`, `emission_mu_var`, and `emission_sigma_var`.
+    let init_v = pre
+        .state_vars
+        .iter()
+        .find(|v| v.id == w.init_probs_var)
+        .ok_or_else(|| CertError::InvalidHmmMarginal("init_probs_var not in state_vars".into()))?;
+    if init_v.ty.dtype != Dtype::Real
+        || init_v.ty.support != Support::Simplex(w.state_dim)
+        || init_v.ty.dims != [w.state_dim]
+    {
+        return Err(CertError::InvalidHmmMarginal(
+            "init_probs_var must be Real[state_dim] with Support::Simplex(state_dim)".into(),
+        ));
+    }
+    let trans_v = pre
+        .state_vars
+        .iter()
+        .find(|v| v.id == w.trans_var)
+        .ok_or_else(|| CertError::InvalidHmmMarginal("trans_var not in state_vars".into()))?;
+    if trans_v.ty.dtype != Dtype::Real
+        || trans_v.ty.support != Support::Simplex(w.state_dim)
+        || trans_v.ty.dims != [w.state_dim, w.state_dim]
+    {
+        return Err(CertError::InvalidHmmMarginal(
+            "trans_var must be Real[state_dim, state_dim] with Support::Simplex(state_dim)".into(),
+        ));
+    }
+    let mu_v = pre
+        .state_vars
+        .iter()
+        .find(|v| v.id == w.emission_mu_var)
+        .ok_or_else(|| CertError::InvalidHmmMarginal("emission_mu_var not in state_vars".into()))?;
+    if mu_v.ty.dtype != Dtype::Real || mu_v.ty.dims != [w.state_dim] {
+        return Err(CertError::InvalidHmmMarginal(
+            "emission_mu_var must be Real[state_dim]".into(),
+        ));
+    }
+    let sigma_v = pre
+        .state_vars
+        .iter()
+        .chain(&pre.data_vars)
+        .find(|v| v.id == w.emission_sigma_var)
+        .ok_or_else(|| {
+            CertError::InvalidHmmMarginal("emission_sigma_var not found in state/data vars".into())
+        })?;
+    let sigma_per_state = if sigma_v.ty.dims.is_empty() {
+        false
+    } else if sigma_v.ty.dims == [w.state_dim] {
+        true
+    } else {
+        return Err(CertError::InvalidHmmMarginal(
+            "emission_sigma_var must be scalar or [state_dim]".into(),
+        ));
+    };
+
+    // 5. Verify transition factor: unmodified Latent Categorical over [time_dim].
+    let trans_factor = find_factor(&pre.factors, w.transition_factor)
+        .ok_or_else(|| CertError::InvalidHmmMarginal("transition_factor not found".into()))?;
+    match &trans_factor.kind {
+        FactorKind::Dist {
+            family: DistFamily::Categorical,
+            value,
+            args,
+            role: FactorRole::Latent,
+        } if trans_factor.modifier.is_none()
+            && trans_factor.plates == [w.time_dim]
+            && args.len() == 1
+            && is_plate_gather(pre, *value, w.discrete_var, w.time_dim)
+            && matches_hmm_select(pre, args[0], w) => {}
+        _ => {
+            return Err(CertError::InvalidHmmMarginal(
+                "transition_factor must be unmodified Latent Categorical over select(t == 0, pi, trans[z[t - 1]])"
+                    .into(),
+            ));
+        }
+    }
+
+    // 6. Verify emission factor: unmodified Observed Normal over [time_dim].
+    let emit_factor = find_factor(&pre.factors, w.emission_factor)
+        .ok_or_else(|| CertError::InvalidHmmMarginal("emission_factor not found".into()))?;
+    match &emit_factor.kind {
+        FactorKind::Dist {
+            family: DistFamily::Normal,
+            value,
+            args,
+            role: FactorRole::Observed,
+        } if emit_factor.modifier.is_none()
+            && emit_factor.plates == [w.time_dim]
+            && args.len() == 2
+            && is_observed_plate_gather(pre, *value, w.time_dim)
+            && is_state_indexed_by_z(pre, args[0], w.emission_mu_var, w)
+            && matches_emission_sigma(pre, args[1], w, sigma_per_state) =>
+        {
+            if !is_algebraically_positive(pre, args[1]) {
+                return Err(CertError::UnprovedPositiveDefiniteness(args[1]));
+            }
+        }
+        _ => {
+            return Err(CertError::InvalidHmmMarginal(
+                "emission_factor must be unmodified Observed Normal over [time_dim] with mu[z[t]] and positive sigma"
+                    .into(),
+            ));
+        }
+    }
+
+    // 7. Exhaustiveness: discrete_var must not leak into any other pre factor or any post factor.
+    for factor in &pre.factors {
+        if factor.id != w.transition_factor
+            && factor.id != w.emission_factor
+            && factor_refs_var(pre, factor, w.discrete_var)
+        {
+            return Err(CertError::LeakedVariableReference(w.discrete_var));
+        }
+    }
+    for factor in &post.factors {
+        if factor_refs_var(post, factor, w.discrete_var) {
+            return Err(CertError::LeakedVariableReference(w.discrete_var));
+        }
+    }
+
+    // 8. Post factors must equal surviving pre factors plus the certified marginal factor.
+    let surviving_pre: Vec<_> = pre
+        .factors
+        .iter()
+        .filter(|f| f.id != w.transition_factor && f.id != w.emission_factor)
+        .collect();
+    if post.factors.len() != surviving_pre.len() + 1 {
+        return Err(CertError::InvalidPostFactors(
+            "post.factors count mismatch for HMM marginalization".into(),
+        ));
+    }
+    for f in surviving_pre {
+        if !post.factors.iter().any(|pf| pf == f) {
+            return Err(CertError::InvalidPostFactors(format!(
+                "surviving factor {:?} missing or altered in post",
+                f.id
+            )));
+        }
+    }
+    let marginal = find_factor(&post.factors, w.marginal_factor).ok_or_else(|| {
+        CertError::InvalidPostFactors("marginal_factor not found in post.factors".into())
+    })?;
+    if !matches!(
+        marginal.kind,
+        FactorKind::Potential { .. } | FactorKind::Table { .. }
+    ) {
+        return Err(CertError::InvalidPostFactors(
+            "HMM marginal_factor must be Potential or Table".into(),
+        ));
+    }
+
+    Ok(())
+}
+
+fn is_var_ref(d: &Density<Constrained>, expr: ExprId, target: VarId) -> bool {
+    matches!(
+        d.exprs.get(expr).map(|n| &n.kind),
+        Some(ExprKind::Atom {
+            atom: Atom::Ref(vid),
+            ..
+        }) if *vid == target
+    )
+}
+
+fn is_observed_plate_gather(d: &Density<Constrained>, expr: ExprId, dim: DimId) -> bool {
+    let Some(ExprKind::Gather {
+        source,
+        dim: gdim,
+        axis: 0,
+        index,
+    }) = d.exprs.get(expr).map(|n| &n.kind)
+    else {
+        return false;
+    };
+    if *gdim != dim {
+        return false;
+    }
+    let Some(ExprKind::Atom {
+        atom: Atom::Ref(vid),
+        ..
+    }) = d.exprs.get(*source).map(|n| &n.kind)
+    else {
+        return false;
+    };
+    d.data_vars.iter().any(|v| v.id == *vid)
+        && matches!(
+            d.exprs.get(*index).map(|n| &n.kind),
+            Some(ExprKind::Atom {
+                atom: Atom::PlateIndex(p),
+                ..
+            }) if *p == dim
+        )
+}
+
+fn is_time_eq_zero(d: &Density<Constrained>, expr: ExprId, time_dim: DimId) -> bool {
+    let Some(ExprKind::Map {
+        op: MapOp::Eq,
+        args,
+    }) = d.exprs.get(expr).map(|n| &n.kind)
+    else {
+        return false;
+    };
+    args.len() == 2
+        && ((is_plate_index(d, args[0], time_dim) && is_int_const(d, args[1], 0))
+            || (is_int_const(d, args[0], 0) && is_plate_index(d, args[1], time_dim)))
+}
+
+fn is_time_gt_zero(d: &Density<Constrained>, expr: ExprId, time_dim: DimId) -> bool {
+    let Some(ExprKind::Map { op, args }) = d.exprs.get(expr).map(|n| &n.kind) else {
+        return false;
+    };
+    if args.len() != 2 {
+        return false;
+    }
+    match op {
+        MapOp::Gt => is_plate_index(d, args[0], time_dim) && is_int_const(d, args[1], 0),
+        MapOp::Lt => is_int_const(d, args[0], 0) && is_plate_index(d, args[1], time_dim),
+        MapOp::Ne => {
+            (is_plate_index(d, args[0], time_dim) && is_int_const(d, args[1], 0))
+                || (is_int_const(d, args[0], 0) && is_plate_index(d, args[1], time_dim))
+        }
+        _ => false,
+    }
+}
+
+fn is_plate_index(d: &Density<Constrained>, expr: ExprId, dim: DimId) -> bool {
+    matches!(
+        d.exprs.get(expr).map(|n| &n.kind),
+        Some(ExprKind::Atom {
+            atom: Atom::PlateIndex(p),
+            ..
+        }) if *p == dim
+    )
+}
+
+fn is_int_const(d: &Density<Constrained>, expr: ExprId, target: i64) -> bool {
+    matches!(
+        d.exprs.get(expr).map(|n| &n.kind),
+        Some(ExprKind::Atom {
+            atom: Atom::Const(Literal::Int(v)),
+            ..
+        }) if *v == target
+    )
+}
+
+fn is_time_minus_one(d: &Density<Constrained>, expr: ExprId, time_dim: DimId) -> bool {
+    let Some(ExprKind::Map {
+        op: MapOp::Sub,
+        args,
+    }) = d.exprs.get(expr).map(|n| &n.kind)
+    else {
+        return false;
+    };
+    args.len() == 2 && is_plate_index(d, args[0], time_dim) && is_int_const(d, args[1], 1)
+}
+
+fn is_trans_prev_gather(d: &Density<Constrained>, expr: ExprId, w: &HmmMarginalWitness) -> bool {
+    let Some(ExprKind::Gather {
+        source,
+        dim,
+        axis: 0,
+        index,
+    }) = d.exprs.get(expr).map(|n| &n.kind)
+    else {
+        return false;
+    };
+    if *dim != w.state_dim || !is_var_ref(d, *source, w.trans_var) {
+        return false;
+    }
+    let Some(ExprKind::Gather {
+        source: z_src,
+        dim: z_dim,
+        axis: 0,
+        index: z_idx,
+    }) = d.exprs.get(*index).map(|n| &n.kind)
+    else {
+        return false;
+    };
+    *z_dim == w.time_dim
+        && is_var_ref(d, *z_src, w.discrete_var)
+        && is_time_minus_one(d, *z_idx, w.time_dim)
+}
+
+fn matches_hmm_select(d: &Density<Constrained>, expr: ExprId, w: &HmmMarginalWitness) -> bool {
+    let Some(ExprKind::Map {
+        op: MapOp::Select,
+        args,
+    }) = d.exprs.get(expr).map(|n| &n.kind)
+    else {
+        return false;
+    };
+    if args.len() != 3 {
+        return false;
+    }
+    let (cond, then_e, else_e) = (args[0], args[1], args[2]);
+    if is_time_eq_zero(d, cond, w.time_dim) {
+        is_var_ref(d, then_e, w.init_probs_var) && is_trans_prev_gather(d, else_e, w)
+    } else if is_time_gt_zero(d, cond, w.time_dim) {
+        is_trans_prev_gather(d, then_e, w) && is_var_ref(d, else_e, w.init_probs_var)
+    } else {
+        false
+    }
+}
+
+fn is_state_indexed_by_z(
+    d: &Density<Constrained>,
+    expr: ExprId,
+    var: VarId,
+    w: &HmmMarginalWitness,
+) -> bool {
+    let Some(ExprKind::Gather {
+        source,
+        dim,
+        axis: 0,
+        index,
+    }) = d.exprs.get(expr).map(|n| &n.kind)
+    else {
+        return false;
+    };
+    *dim == w.state_dim
+        && is_var_ref(d, *source, var)
+        && is_plate_gather(d, *index, w.discrete_var, w.time_dim)
+}
+
+fn matches_emission_sigma(
+    d: &Density<Constrained>,
+    expr: ExprId,
+    w: &HmmMarginalWitness,
+    per_state: bool,
+) -> bool {
+    if per_state {
+        is_state_indexed_by_z(d, expr, w.emission_sigma_var, w)
+    } else {
+        is_var_ref(d, expr, w.emission_sigma_var)
+    }
 }
 
 fn is_affine_non_center(

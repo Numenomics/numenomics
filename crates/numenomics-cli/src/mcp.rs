@@ -4,15 +4,18 @@
 //! core plus `num_tool_search` / `num_tool_call` for deferred tools), async
 //! sampling jobs with `clientRequestId` idempotency and cancellation, optional
 //! `fitPath` artifact offloading, and actionable `next` guidance. Direct
-//! `tools/call` remains enabled for all 13 tools.
+//! `tools/call` remains enabled for all 15 tools.
 
 use crate::{
     audit_model_json, bound_to_ref_data, check_source_json, explain_model_json,
-    load_json_value_data, sample_model_json, sbc_model_json,
+    load_json_value_data, sample_model_json_with_fit, sbc_model_json,
 };
 use numenomics_lower::effects::PriorPredictive;
-use numenomics_lower::{SampleConfig, SbcConfig};
-use numenomics_model::{Draw, Model};
+use numenomics_lower::{
+    DEFAULT_POWER_SCALE_ALPHA, NumFit, SampleConfig, SbcConfig, compute_loo,
+    power_scale_sensitivity,
+};
+use numenomics_model::Model;
 use numenomics_passes::BoundData;
 use numenomics_stan_import::import_stan;
 use numenomics_syntax::{ModuleRegistry, compile_source, format_source};
@@ -106,6 +109,7 @@ struct JobRegistry {
 
 struct SampleJobRequest {
     model: Model,
+    num_source: String,
     bound: BoundData,
     config: SampleConfig,
     fit_path: Option<String>,
@@ -189,14 +193,15 @@ fn run_sample_worker(slot: &Arc<JobSlot>, req: &SampleJobRequest) {
         return;
     }
     let outcome = catch_unwind(AssertUnwindSafe(|| {
-        let (_, output, _, doc) = sample_model_json(&req.model, &req.bound, &req.config)?;
+        let (_, _, _, doc, num_fit) =
+            sample_model_json_with_fit(&req.model, &req.num_source, &req.bound, &req.config)?;
         if slot.cancel_flag.load(Ordering::Acquire) {
             return Ok(None);
         }
         let fit_bytes = req
             .fit_path
             .as_deref()
-            .map(|path| write_fit_artifact(path, &doc, &output.reconstructed_draws))
+            .map(|path| write_fit_artifact(path, &num_fit))
             .transpose()?;
         Ok::<Option<(Value, Option<usize>)>, String>(Some((doc, fit_bytes)))
     }));
@@ -326,7 +331,7 @@ fn snapshot_record(rec: &JobRecord, deduplicated: Option<bool>) -> (Value, bool)
     (doc, is_error)
 }
 
-fn write_fit_artifact(fit_path: &str, summary: &Value, draws: &[Draw]) -> Result<usize, String> {
+fn write_fit_artifact(fit_path: &str, num_fit: &NumFit) -> Result<usize, String> {
     let path = Path::new(fit_path);
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -334,22 +339,9 @@ fn write_fit_artifact(fit_path: &str, summary: &Value, draws: &[Draw]) -> Result
         fs::create_dir_all(parent)
             .map_err(|e| format!("failed creating parent directory for `{fit_path}`: {e}"))?;
     }
-    let artifact = json!({
-        "model": summary.get("model"),
-        "model_hash": summary.get("model_hash"),
-        "reduced_dim": summary.get("reduced_dim"),
-        "full_dim": summary.get("full_dim"),
-        "total_draws": summary.get("total_draws"),
-        "divergences": summary.get("divergences"),
-        "compile_us": summary.get("compile_us"),
-        "sample_ms": summary.get("sample_ms"),
-        "summaries": summary.get("summaries"),
-        "draws": draws,
-    });
-    let bytes = serde_json::to_vec(&artifact)
-        .map_err(|e| format!("failed serializing fit artifact `{fit_path}`: {e}"))?;
-    fs::write(path, &bytes)
-        .map_err(|e| format!("failed writing fit artifact `{fit_path}`: {e}"))?;
+    let json = num_fit.to_json_string()?;
+    let bytes = json.as_bytes();
+    fs::write(path, bytes).map_err(|e| format!("failed writing fit artifact `{fit_path}`: {e}"))?;
     Ok(bytes.len())
 }
 
@@ -496,7 +488,7 @@ const TOOL_CATALOG: &[ToolMeta] = &[
         name: "num_tool_search",
         tier: ToolTier::Eager,
         keywords: &["search", "discover", "lazy", "deferred", "tools", "schema"],
-        description: "Search deferred Numenomics tools (`fmt`, `prior_predictive`, `sbc`, `audit`, `import_stan`, `job_cancel`, `capabilities`). Returns compact matching tool schemas.",
+        description: "Search deferred Numenomics tools (`fmt`, `prior_predictive`, `loo`, `priorsense`, `sbc`, `audit`, `import_stan`, `job_cancel`, `capabilities`). Returns compact matching tool schemas.",
         schema: schema_num_tool_search,
     },
     ToolMeta {
@@ -519,6 +511,30 @@ const TOOL_CATALOG: &[ToolMeta] = &[
         keywords: &["prior", "predictive", "simulate", "forward", "philox"],
         description: "Run the deterministic `PriorPredictive` effect handler over a `.num` model. Returns simulated parameters and `y_sim`.",
         schema: schema_num_prior_predictive,
+    },
+    ToolMeta {
+        name: "num_loo",
+        tier: ToolTier::Lazy,
+        keywords: &[
+            "loo", "psis", "waic", "elpd", "pareto", "cv", "compare", "stacking",
+        ],
+        description: "Compute Hurwitz-Zeta PSIS-LOO and WAIC diagnostics from a `numfit/v1` artifact (`fitPath` or inline `fitJson`) and inline `data`.",
+        schema: schema_num_loo,
+    },
+    ToolMeta {
+        name: "num_priorsense",
+        tier: ToolTier::Lazy,
+        keywords: &[
+            "priorsense",
+            "sensitivity",
+            "power",
+            "scale",
+            "conflict",
+            "prior",
+            "likelihood",
+        ],
+        description: "Run Kallioinen et al. (2024) `priorsense` power-scaling sensitivity over a `numfit/v1` artifact (`fitPath` or inline `fitJson`) and inline `data`.",
+        schema: schema_num_priorsense,
     },
     ToolMeta {
         name: "num_sbc",
@@ -708,6 +724,29 @@ fn schema_num_prior_predictive() -> Value {
     )
 }
 
+fn schema_num_loo() -> Value {
+    schema_with_summary(
+        &["data"],
+        map_from(json!({
+            "fitPath": { "type": "string", "description": "Path to a persisted numfit/v1 JSON artifact." },
+            "fitJson": { "type": ["string", "object"], "description": "Inline numfit/v1 artifact JSON string or object (alternative to fitPath)." },
+            "data": { "type": "object", "description": "Inline JSON data binding dims and observations." }
+        })),
+    )
+}
+
+fn schema_num_priorsense() -> Value {
+    schema_with_summary(
+        &["data"],
+        map_from(json!({
+            "fitPath": { "type": "string", "description": "Path to a persisted numfit/v1 JSON artifact." },
+            "fitJson": { "type": ["string", "object"], "description": "Inline numfit/v1 artifact JSON string or object (alternative to fitPath)." },
+            "data": { "type": "object", "description": "Inline JSON data binding dims and observations." },
+            "alpha": { "type": "number", "exclusiveMinimum": 1.0, "description": "Power-scaling exponent > 1.0 (default 1.05)." }
+        })),
+    )
+}
+
 fn schema_num_sbc() -> Value {
     schema_with_summary(
         &["source", "data"],
@@ -792,6 +831,8 @@ fn dispatch_tool(name: &str, args: &Value) -> Option<(Value, bool)> {
         "num_tool_call" => tool_num_tool_call(args),
         "num_fmt" => tool_num_fmt(args),
         "num_prior_predictive" => tool_num_prior_predictive(args),
+        "num_loo" => tool_num_loo(args),
+        "num_priorsense" => tool_num_priorsense(args),
         "num_sbc" => tool_num_sbc(args),
         "num_audit" => tool_num_audit(args),
         "num_import_stan" => tool_num_import_stan(args),
@@ -917,6 +958,10 @@ fn tool_num_prior_predictive(args: &Value) -> (Value, bool) {
 }
 
 fn tool_num_sample(args: &Value) -> (Value, bool) {
+    let source = match required_str(args, "source") {
+        Ok(s) => s.to_owned(),
+        Err(msg) => return (error_doc(&msg), true),
+    };
     let model = match compile_inline_model(args) {
         Ok(m) => m,
         Err(msg) => return (error_doc(&msg), true),
@@ -940,6 +985,7 @@ fn tool_num_sample(args: &Value) -> (Value, bool) {
     let client_request_id = optional_str(args, "clientRequestId").map(str::to_owned);
     let req = SampleJobRequest {
         model,
+        num_source: source,
         bound,
         config,
         fit_path: optional_str(args, "fitPath").map(str::to_owned),
@@ -1149,6 +1195,152 @@ fn tool_num_tool_call(args: &Value) -> (Value, bool) {
             true,
         )
     })
+}
+
+fn tool_num_loo(args: &Value) -> (Value, bool) {
+    let fit = match load_fit_from_args(args) {
+        Ok(f) => f,
+        Err(msg) => return (error_doc(&msg), true),
+    };
+    let Some(data_val) = args.get("data") else {
+        return (error_doc("missing required argument `data`"), true);
+    };
+    let model = match compile_source(
+        &fit.num_source,
+        &ModuleRegistry::new(),
+        Some(&fit.model_name),
+    ) {
+        Ok(m) => m,
+        Err(err) => return (error_doc(&err.to_string()), true),
+    };
+    let bound = match load_json_value_data(data_val, &model) {
+        Ok(b) => b,
+        Err(msg) => return (error_doc(&msg), true),
+    };
+    match compute_loo(&fit, &bound) {
+        Ok(loo) => {
+            let next = if loo.n_k_bad > 0 {
+                "High Pareto-k observations detected (> 0.7); run num_priorsense to inspect prior-data conflict or consider a heavier-tailed likelihood."
+            } else {
+                "All Pareto-k values are <= 0.7; run num_priorsense via num_tool_call to check prior sensitivity."
+            };
+            (
+                json!({
+                    "ok": true,
+                    "model": loo.model_name,
+                    "n_draws": loo.n_draws,
+                    "n_obs": loo.n_obs,
+                    "elpd_loo": loo.elpd_loo,
+                    "se_elpd_loo": loo.se_elpd_loo,
+                    "p_loo": loo.p_loo,
+                    "elpd_waic": loo.elpd_waic,
+                    "p_waic": loo.p_waic,
+                    "max_pareto_k": loo.max_pareto_k,
+                    "n_k_good": loo.n_k_good,
+                    "n_k_ok": loo.n_k_ok,
+                    "n_k_bad": loo.n_k_bad,
+                    "n_k_very_bad": loo.n_k_very_bad,
+                    "next": next,
+                }),
+                false,
+            )
+        }
+        Err(msg) => (error_doc(&msg), true),
+    }
+}
+
+fn tool_num_priorsense(args: &Value) -> (Value, bool) {
+    let fit = match load_fit_from_args(args) {
+        Ok(f) => f,
+        Err(msg) => return (error_doc(&msg), true),
+    };
+    let Some(data_val) = args.get("data") else {
+        return (error_doc("missing required argument `data`"), true);
+    };
+    let alpha = match parse_alpha_arg(args) {
+        Ok(a) => a,
+        Err(msg) => return (error_doc(&msg), true),
+    };
+    let model = match compile_source(
+        &fit.num_source,
+        &ModuleRegistry::new(),
+        Some(&fit.model_name),
+    ) {
+        Ok(m) => m,
+        Err(err) => return (error_doc(&err.to_string()), true),
+    };
+    let bound = match load_json_value_data(data_val, &model) {
+        Ok(b) => b,
+        Err(msg) => return (error_doc(&msg), true),
+    };
+    match power_scale_sensitivity(&fit, &bound, alpha) {
+        Ok(ps) => {
+            let has_conflict = ps
+                .params
+                .iter()
+                .any(|p| p.diagnosis == "prior-data conflict");
+            let has_weak = ps
+                .params
+                .iter()
+                .any(|p| p.diagnosis == "weak likelihood / prior-dominated");
+            let next = if has_conflict {
+                "Prior-data conflict detected; inspect conflicting parameters and relax/revise priors before trusting conclusions."
+            } else if has_weak {
+                "One or more parameters are prior-dominated; collect more informative data or verify prior specification."
+            } else {
+                "No prior-data conflict detected; run num_loo via num_tool_call to inspect predictive accuracy."
+            };
+            (
+                json!({
+                    "ok": true,
+                    "model": ps.model_name,
+                    "n_draws": ps.n_draws,
+                    "alpha": ps.alpha,
+                    "prior_pareto_k_lo": ps.prior_pareto_k_lo,
+                    "prior_pareto_k_hi": ps.prior_pareto_k_hi,
+                    "lik_pareto_k_lo": ps.lik_pareto_k_lo,
+                    "lik_pareto_k_hi": ps.lik_pareto_k_hi,
+                    "params": ps.params,
+                    "next": next,
+                }),
+                false,
+            )
+        }
+        Err(msg) => (error_doc(&msg), true),
+    }
+}
+
+fn load_fit_from_args(args: &Value) -> Result<NumFit, String> {
+    if let Some(fit_path) = optional_str(args, "fitPath") {
+        return NumFit::load(fit_path);
+    }
+    match args.get("fitJson") {
+        Some(Value::String(raw)) => NumFit::from_json_str(raw),
+        Some(obj @ Value::Object(_)) => {
+            let raw = serde_json::to_string(obj)
+                .map_err(|e| format!("failed to serialize inline `fitJson`: {e}"))?;
+            NumFit::from_json_str(&raw)
+        }
+        Some(other) => Err(format!(
+            "`fitJson` must be a JSON string or object, got {other}"
+        )),
+        None => Err("missing required argument `fitPath` or `fitJson`".to_owned()),
+    }
+}
+
+fn parse_alpha_arg(args: &Value) -> Result<f64, String> {
+    match args.get("alpha") {
+        None | Some(Value::Null) => Ok(DEFAULT_POWER_SCALE_ALPHA),
+        Some(val) => {
+            let alpha = val
+                .as_f64()
+                .ok_or_else(|| format!("expected number for `alpha`, got {val}"))?;
+            if !alpha.is_finite() || alpha <= 1.0 {
+                return Err(format!("`alpha` must be finite and > 1.0, got {alpha}"));
+            }
+            Ok(alpha)
+        }
+    }
 }
 
 fn tool_num_sbc(args: &Value) -> (Value, bool) {

@@ -9,8 +9,9 @@ pub mod checker;
 pub mod tono;
 
 pub use cert::{
-    CertWitness, LogQuadBlockDiagWitness, NonCenterWitness, ObsIndexSpec, RULE_LOGQUAD_BLOCK_DIAG,
-    RULE_NON_CENTER, RewriteCertificate, THEOREM_LOGQUAD_BLOCK_DIAG, THEOREM_NON_CENTER,
+    CertWitness, HmmMarginalWitness, LogQuadBlockDiagWitness, NonCenterWitness, ObsIndexSpec,
+    RULE_HMM_MARGINAL, RULE_LOGQUAD_BLOCK_DIAG, RULE_NON_CENTER, RewriteCertificate,
+    THEOREM_HMM_MARGINAL, THEOREM_LOGQUAD_BLOCK_DIAG, THEOREM_NON_CENTER,
 };
 pub use checker::{CertError, verify_certificate};
 pub use tono::{

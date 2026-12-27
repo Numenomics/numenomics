@@ -1,5 +1,6 @@
 //! Fixed pass stack (Passes 0..6) and user-facing `explain()` reporting (RFC §4.3, §5.2).
 
+use crate::hmm_marginal::{HmmMarginalElimination, eliminate_hmm_marginal};
 use crate::logquad::{
     BlockDiagElimination, derive_bijectors, eliminate_block_diag_logquad, skipped_logquad_decisions,
 };
@@ -55,6 +56,8 @@ pub struct CompiledPlan {
     pub post_constrained: Density<Constrained>,
     /// Final unconstrained density after Pass 6 bijectors.
     pub unconstrained: Density<Unconstrained>,
+    /// Certified Pass 3 exact HMM forward discrete marginalizations applied in order.
+    pub hmm_marginals: Vec<HmmMarginalElimination>,
     /// Certified Pass 4 `LogQuad`/`BlockDiag` eliminations applied in order.
     pub eliminations: Vec<BlockDiagElimination>,
     /// Certified Pass 5 automatic Gaussian non-centerings applied in order.
@@ -100,7 +103,11 @@ impl CompiledPlan {
             );
         }
 
-        let recon_note = if !self.eliminations.is_empty() {
+        let recon_note = if !self.hmm_marginals.is_empty() && !self.eliminations.is_empty() {
+            "FFBS + exact conditional reconstruction enabled"
+        } else if !self.hmm_marginals.is_empty() {
+            "FFBS discrete reconstruction enabled"
+        } else if !self.eliminations.is_empty() {
             "exact conditional reconstruction enabled"
         } else if !self.non_centerings.is_empty() {
             "non-centered reconstruction enabled"
@@ -128,8 +135,18 @@ pub fn compile_plan(model: &Model, opts: CompileOptions) -> Result<CompiledPlan,
     let pre_density = model.to_constrained_density();
     let mut current = pre_density.clone();
     let mut decisions = Vec::new();
+    let mut hmm_marginals = Vec::new();
     let mut eliminations = Vec::new();
     let mut non_centerings = Vec::new();
+
+    // Pass 3: Exact discrete marginalization (HMM forward algorithm + FFBS reconstruction)
+    if opts.optimize >= 3 {
+        while let Some(hmm) = eliminate_hmm_marginal(&current)? {
+            decisions.push(hmm.rewrite.explain.clone());
+            current = hmm.rewrite.post.clone();
+            hmm_marginals.push(hmm);
+        }
+    }
 
     // Pass 2 + Pass 4: sufficient statistics + BlockDiag LogQuad Gaussian elimination
     if opts.optimize >= 4 {
@@ -191,6 +208,7 @@ pub fn compile_plan(model: &Model, opts: CompileOptions) -> Result<CompiledPlan,
         pre_density,
         post_constrained: current,
         unconstrained,
+        hmm_marginals,
         eliminations,
         non_centerings,
         bijectors,
