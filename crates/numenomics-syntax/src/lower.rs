@@ -88,20 +88,31 @@ pub fn lower_file(
 }
 
 #[derive(Debug, Clone)]
-enum Binding {
+enum MissingMask {
     Var(VarId),
     Expr(ExprId),
+    Gather {
+        base: Box<Self>,
+        dim: DimId,
+        axis: usize,
+        index: ExprId,
+    },
+    Or(Box<Self>, Box<Self>),
+}
+
+#[derive(Debug, Clone)]
+enum Binding {
+    Var(VarId),
+    Expr {
+        id: ExprId,
+        missing_mask: Option<MissingMask>,
+    },
     PlateIndex(DimId),
     Submodel {
         ret: ExprId,
         members: BTreeMap<String, VarId>,
+        missing_mask: Option<MissingMask>,
     },
-}
-
-#[derive(Debug, Clone, Copy)]
-enum MissingMaskSource {
-    Var(VarId),
-    Expr(ExprId),
 }
 
 #[derive(Debug, Clone)]
@@ -112,10 +123,9 @@ struct Scope {
     /// active plate/scan indices) so inner bindings always shadow outer ones and fresh
     /// callee scopes never inherit caller plate variable names or sibling submodel paths.
     vars: BTreeMap<String, Binding>,
-    /// Data variables annotated with `| mi(mask_var)` mapped to their boolean mask source.
-    missing_masks: BTreeMap<VarId, MissingMaskSource>,
-    /// Expression-level `| mi(mask)` bindings (e.g., submodel parameter annotations).
-    expr_missing_masks: BTreeMap<ExprId, MissingMaskSource>,
+    /// Data/deterministic variables annotated with (or aliased from) `| mi(mask)` mapped
+    /// to their boolean mask expression tree.
+    missing_masks: BTreeMap<VarId, MissingMask>,
     /// Ordered stack of enclosing plate `DimId`s
     active_plates: Vec<DimId>,
 }
@@ -127,7 +137,6 @@ impl Scope {
             dims: BTreeMap::new(),
             vars: BTreeMap::new(),
             missing_masks: BTreeMap::new(),
-            expr_missing_masks: BTreeMap::new(),
             active_plates: Vec::new(),
         }
     }
@@ -146,6 +155,7 @@ struct LoweredExpr {
     id: ExprId,
     ty: Ty,
     linop: Option<LinOp>,
+    missing_mask: Option<MissingMask>,
 }
 
 struct Lowerer<'a> {
@@ -201,7 +211,12 @@ impl<'a> Lowerer<'a> {
         span: SourceSpan,
     ) -> LoweredExpr {
         let id = self.model.exprs.push(kind, span);
-        let info = LoweredExpr { id, ty, linop };
+        let info = LoweredExpr {
+            id,
+            ty,
+            linop,
+            missing_mask: None,
+        };
         self.expr_info.push(info.clone());
         info
     }
@@ -218,6 +233,15 @@ impl<'a> Lowerer<'a> {
         }
         let mut seen_params = BTreeSet::new();
         for p in &def.params {
+            if seen_dims.contains(p.name.as_str()) {
+                return Err(LowerError {
+                    span: p.span,
+                    message: format!(
+                        "parameter `{}` conflicts with dimension `{}` in {kind} `{}`",
+                        p.name, p.name, def.name
+                    ),
+                });
+            }
             if !seen_params.insert(p.name.as_str()) {
                 return Err(LowerError {
                     span: p.span,
@@ -326,7 +350,7 @@ impl<'a> Lowerer<'a> {
             };
             scope
                 .missing_masks
-                .insert(data_var, MissingMaskSource::Var(mask_var));
+                .insert(data_var, MissingMask::Var(mask_var));
         }
 
         // Resolve deferred Nested dim kinds now that both parent dims and map vars exist
@@ -829,7 +853,7 @@ impl<'a> Lowerer<'a> {
             {
                 None
             } else {
-                self.synthesize_missing_modifier(val.id, scope, span)
+                self.synthesize_missing_modifier(&val, span)
             };
             let lowered_mod = self.lower_dist_modifiers(modifiers, auto_mi, scope)?;
             self.model.add_factor_with_modifier(
@@ -942,101 +966,94 @@ impl<'a> Lowerer<'a> {
 
     fn materialize_missing_mask(
         &mut self,
-        source: MissingMaskSource,
+        mask: &MissingMask,
         span: SourceSpan,
-    ) -> Option<ExprId> {
-        match source {
-            MissingMaskSource::Expr(eid) => Some(eid),
-            MissingMaskSource::Var(mask_vid) => {
-                let mask_ty = self.model.var(mask_vid)?.ty.clone();
-                let mask_ref = self.push_expr(
+    ) -> Option<LoweredExpr> {
+        match mask {
+            MissingMask::Expr(eid) => Some(self.expr_info[eid.0 as usize].clone()),
+            MissingMask::Var(mask_vid) => {
+                let mask_ty = self.model.var(*mask_vid)?.ty.clone();
+                Some(self.push_expr(
                     ExprKind::Atom {
-                        atom: Atom::Ref(mask_vid),
+                        atom: Atom::Ref(*mask_vid),
                         dims: Vec::new(),
                     },
                     mask_ty,
                     None,
                     span,
-                );
-                Some(mask_ref.id)
+                ))
             }
-        }
-    }
-
-    fn resolve_missing_mask(
-        &mut self,
-        expr_id: ExprId,
-        scope: &Scope,
-        span: SourceSpan,
-    ) -> Option<ExprId> {
-        if let Some(&mask_src) = scope.expr_missing_masks.get(&expr_id) {
-            return self.materialize_missing_mask(mask_src, span);
-        }
-        let node = self.model.exprs.get(expr_id)?.kind.clone();
-        match node {
-            ExprKind::Atom {
-                atom: Atom::Ref(vid),
-                ..
-            } => {
-                let mask_src = *scope.missing_masks.get(&vid)?;
-                self.materialize_missing_mask(mask_src, span)
-            }
-            ExprKind::Gather {
-                source,
+            MissingMask::Gather {
+                base,
                 dim,
                 axis,
                 index,
             } => {
-                let src_mask_id = self.resolve_missing_mask(source, scope, span)?;
-                let src_mask = self.expr_info[src_mask_id.0 as usize].clone();
-                let idx_info = self.expr_info[index.0 as usize].clone();
-                Some(self.gather_expr(&src_mask, dim, axis, &idx_info, span).id)
-            }
-            _ => None,
-        }
-    }
-
-    fn propagate_missing_mask(
-        &self,
-        mut expr_id: ExprId,
-        caller_scope: &Scope,
-        sub_scope: &mut Scope,
-    ) {
-        loop {
-            if let Some(&mask_src) = caller_scope.expr_missing_masks.get(&expr_id) {
-                sub_scope.expr_missing_masks.insert(expr_id, mask_src);
-            }
-            let Some(node) = self.model.exprs.get(expr_id) else {
-                break;
-            };
-            match node.kind {
-                ExprKind::Atom {
-                    atom: Atom::Ref(vid),
-                    ..
-                } => {
-                    if let Some(&mask_src) = caller_scope.missing_masks.get(&vid) {
-                        sub_scope.missing_masks.insert(vid, mask_src);
-                    }
-                    break;
+                if let MissingMask::Or(lhs, rhs) = base.as_ref() {
+                    let lg = MissingMask::Gather {
+                        base: lhs.clone(),
+                        dim: *dim,
+                        axis: *axis,
+                        index: *index,
+                    };
+                    let rg = MissingMask::Gather {
+                        base: rhs.clone(),
+                        dim: *dim,
+                        axis: *axis,
+                        index: *index,
+                    };
+                    return self.materialize_missing_mask(
+                        &MissingMask::Or(Box::new(lg), Box::new(rg)),
+                        span,
+                    );
                 }
-                ExprKind::Gather { source, .. } => {
-                    expr_id = source;
+                let src = self.materialize_missing_mask(base, span)?;
+                if src.ty.dims.get(*axis) == Some(dim) {
+                    let idx_info = self.expr_info[index.0 as usize].clone();
+                    Some(self.gather_expr(&src, *dim, *axis, &idx_info, span))
+                } else {
+                    Some(src)
                 }
-                _ => break,
+            }
+            MissingMask::Or(lhs, rhs) => {
+                let l = self.materialize_missing_mask(lhs, span)?;
+                let r = self.materialize_missing_mask(rhs, span)?;
+                let dims = if l.ty.dims.is_empty() {
+                    r.ty.dims.clone()
+                } else {
+                    l.ty.dims.clone()
+                };
+                let ty = Ty {
+                    dtype: Dtype::Bool,
+                    dims,
+                    support: Support::Real,
+                    stage: l.ty.stage.join(r.ty.stage),
+                };
+                Some(self.push_expr(
+                    ExprKind::Map {
+                        op: MapOp::Or,
+                        args: vec![l.id, r.id],
+                    },
+                    ty,
+                    None,
+                    span,
+                ))
             }
         }
     }
 
     /// Automatically attaches `DistModifier::Mi` to an `observe` statement when the observed
-    /// data variable was declared with `| mi(mask_var)` in the model or submodel parameter list.
+    /// expression carries a `| mi(mask)` binding from the model or submodel parameter list.
     fn synthesize_missing_modifier(
         &mut self,
-        val_expr: ExprId,
-        scope: &Scope,
+        val: &LoweredExpr,
         span: SourceSpan,
     ) -> Option<DistModifier> {
-        let is_missing = self.resolve_missing_mask(val_expr, scope, span)?;
-        Some(DistModifier::Mi { is_missing })
+        let mask = val.missing_mask.as_ref()?;
+        let materialized = self.materialize_missing_mask(mask, span)?;
+        Some(DistModifier::Mi {
+            is_missing: materialized.id,
+        })
     }
 
     fn lower_bind(
@@ -1062,6 +1079,7 @@ impl<'a> Lowerer<'a> {
                 Binding::Submodel {
                     ret: ret.id,
                     members,
+                    missing_mask: ret.missing_mask,
                 },
             );
             return Ok(());
@@ -1069,9 +1087,13 @@ impl<'a> Lowerer<'a> {
 
         let lowered = self.lower_expr(value, scope)?;
         if !scope.active_plates.is_empty() {
-            scope
-                .vars
-                .insert(name.to_owned(), Binding::Expr(lowered.id));
+            scope.vars.insert(
+                name.to_owned(),
+                Binding::Expr {
+                    id: lowered.id,
+                    missing_mask: lowered.missing_mask,
+                },
+            );
             return Ok(());
         }
         let var_ty = if let Some(t) = ty_ann {
@@ -1088,6 +1110,9 @@ impl<'a> Lowerer<'a> {
             Some(lowered.id),
             span,
         );
+        if let Some(mask) = lowered.missing_mask {
+            scope.missing_masks.insert(var_id, mask);
+        }
         scope.vars.insert(name.to_owned(), Binding::Var(var_id));
         Ok(())
     }
@@ -1108,6 +1133,7 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn instantiate_submodel(
         &mut self,
         binding_name: &str,
@@ -1160,22 +1186,29 @@ impl<'a> Lowerer<'a> {
             sub_scope.dims.insert(dim_param.name.clone(), dim_id);
         }
 
-        let mut deferred_sub_missing: Vec<(ExprId, String, SourceSpan)> = Vec::new();
+        let mut deferred_sub_missing: Vec<(String, String, SourceSpan)> = Vec::new();
         for (param_decl, arg_expr) in sub_def.params.iter().zip(val_args) {
             let lowered_arg = self.lower_expr(arg_expr, caller_scope)?;
-            sub_scope
-                .vars
-                .insert(param_decl.name.clone(), Binding::Expr(lowered_arg.id));
-            self.propagate_missing_mask(lowered_arg.id, caller_scope, &mut sub_scope);
+            sub_scope.vars.insert(
+                param_decl.name.clone(),
+                Binding::Expr {
+                    id: lowered_arg.id,
+                    missing_mask: lowered_arg.missing_mask,
+                },
+            );
             if let Some(mask_name) = &param_decl.missing_mask {
-                deferred_sub_missing.push((lowered_arg.id, mask_name.clone(), param_decl.span));
+                deferred_sub_missing.push((
+                    param_decl.name.clone(),
+                    mask_name.clone(),
+                    param_decl.span,
+                ));
             }
         }
-        for (arg_eid, mask_name, param_span) in deferred_sub_missing {
-            let mask_src = match sub_scope.vars.get(&mask_name) {
-                Some(&Binding::Var(vid)) => MissingMaskSource::Var(vid),
-                Some(&Binding::Expr(eid) | &Binding::Submodel { ret: eid, .. }) => {
-                    MissingMaskSource::Expr(eid)
+        for (param_name, mask_name, param_span) in deferred_sub_missing {
+            let sub_mask = match sub_scope.vars.get(&mask_name) {
+                Some(&Binding::Var(vid)) => MissingMask::Var(vid),
+                Some(&Binding::Expr { id: eid, .. } | &Binding::Submodel { ret: eid, .. }) => {
+                    MissingMask::Expr(eid)
                 }
                 _ => {
                     return Err(LowerError {
@@ -1186,7 +1219,12 @@ impl<'a> Lowerer<'a> {
                     });
                 }
             };
-            sub_scope.expr_missing_masks.insert(arg_eid, mask_src);
+            if let Some(Binding::Expr { missing_mask, .. }) = sub_scope.vars.get_mut(&param_name) {
+                *missing_mask = Some(match missing_mask.take() {
+                    Some(caller_mask) => MissingMask::Or(Box::new(caller_mask), Box::new(sub_mask)),
+                    None => sub_mask,
+                });
+            }
         }
 
         let returned = self.lower_stmts(&sub_def.body, &mut sub_scope)?;
@@ -1211,7 +1249,7 @@ impl<'a> Lowerer<'a> {
                         members.insert(format!("{member_name}.{sub_path}"), *vid);
                     }
                 }
-                Binding::Expr(_) | Binding::PlateIndex(_) => {}
+                Binding::Expr { .. } | Binding::PlateIndex(_) => {}
             }
         }
         Ok((ret, members))
@@ -1372,7 +1410,7 @@ impl<'a> Lowerer<'a> {
                         .model
                         .var(*vid)
                         .map_or_else(|| Ty::scalar_real(Stage::Static), |v| v.ty.clone());
-                    Ok(self.push_expr(
+                    let mut out = self.push_expr(
                         ExprKind::Atom {
                             atom: Atom::Ref(*vid),
                             dims: Vec::new(),
@@ -1380,10 +1418,24 @@ impl<'a> Lowerer<'a> {
                         ty,
                         None,
                         expr.span,
-                    ))
+                    );
+                    out.missing_mask = scope.missing_masks.get(vid).cloned();
+                    Ok(out)
                 }
-                Some(Binding::Expr(eid) | Binding::Submodel { ret: eid, .. }) => {
-                    Ok(self.expr_info[eid.0 as usize].clone())
+                Some(
+                    Binding::Expr {
+                        id: eid,
+                        missing_mask,
+                    }
+                    | Binding::Submodel {
+                        ret: eid,
+                        missing_mask,
+                        ..
+                    },
+                ) => {
+                    let mut out = self.expr_info[eid.0 as usize].clone();
+                    out.missing_mask.clone_from(missing_mask);
+                    Ok(out)
                 }
                 None => Err(LowerError {
                     span: expr.span,
@@ -1451,7 +1503,14 @@ impl<'a> Lowerer<'a> {
                 for idx_ast in indices {
                     let idx = self.lower_expr(idx_ast, scope)?;
                     let (target_dim, axis) = select_gather_dim(&cur.ty.dims, &idx.ty, expr.span)?;
+                    let base_mask = cur.missing_mask.take();
                     cur = self.gather_expr(&cur, target_dim, axis, &idx, expr.span);
+                    cur.missing_mask = base_mask.map(|base| MissingMask::Gather {
+                        base: Box::new(base),
+                        dim: target_dim,
+                        axis,
+                        index: idx.id,
+                    });
                 }
                 Ok(cur)
             }
@@ -2365,9 +2424,13 @@ impl<'a> Lowerer<'a> {
 
         for (param, arg_expr) in fn_def.params.iter().zip(args) {
             let lowered_arg = self.lower_expr(arg_expr, caller_scope)?;
-            fn_scope
-                .vars
-                .insert(param.name.clone(), Binding::Expr(lowered_arg.id));
+            fn_scope.vars.insert(
+                param.name.clone(),
+                Binding::Expr {
+                    id: lowered_arg.id,
+                    missing_mask: lowered_arg.missing_mask,
+                },
+            );
         }
 
         self.active_fns.push(fn_key);
@@ -2419,14 +2482,22 @@ impl<'a> Lowerer<'a> {
         // Preserve active plate DimIds for duplicate-DimId detection while keeping
         // lexical `vars` empty so caller plate index names never capture `dist` params.
         dist_scope.active_plates.clone_from(&plates);
-        dist_scope
-            .vars
-            .insert(dist_def.value_var.clone(), Binding::Expr(value_expr.id));
+        dist_scope.vars.insert(
+            dist_def.value_var.clone(),
+            Binding::Expr {
+                id: value_expr.id,
+                missing_mask: value_expr.missing_mask.clone(),
+            },
+        );
         for (param, arg_expr) in dist_def.params.iter().zip(args) {
             let lowered_arg = self.lower_expr(arg_expr, caller_scope)?;
-            dist_scope
-                .vars
-                .insert(param.name.clone(), Binding::Expr(lowered_arg.id));
+            dist_scope.vars.insert(
+                param.name.clone(),
+                Binding::Expr {
+                    id: lowered_arg.id,
+                    missing_mask: lowered_arg.missing_mask,
+                },
+            );
         }
 
         self.active_fns.push(dist_key);
@@ -2498,7 +2569,7 @@ impl<'a> Lowerer<'a> {
         }
         if mi_mod.is_none()
             && let Some(DistModifier::Mi { is_missing }) =
-                self.synthesize_missing_modifier(value_expr.id, caller_scope, span)
+                self.synthesize_missing_modifier(value_expr, span)
         {
             mi_mod = Some(is_missing);
         }
@@ -2560,7 +2631,13 @@ impl<'a> Lowerer<'a> {
             match stmt {
                 FnStmt::Bind { name, value, .. } => {
                     let val = self.lower_expr(value, scope)?;
-                    scope.vars.insert(name.clone(), Binding::Expr(val.id));
+                    scope.vars.insert(
+                        name.clone(),
+                        Binding::Expr {
+                            id: val.id,
+                            missing_mask: val.missing_mask,
+                        },
+                    );
                 }
                 FnStmt::Return { value, .. } => {
                     return self.lower_expr(value, scope);

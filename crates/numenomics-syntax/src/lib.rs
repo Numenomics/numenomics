@@ -596,6 +596,91 @@ model caller[K](q: bool[K], x: real[K] | mi(q)) {
             "expected synthesized Mi modifier through nested submodels, got: {:?}",
             obs_n.modifier
         );
+
+        // 4. Shared ExprId non-aliasing & non-clobbering: `sub(q, v, v)` attaches `mi(q)` ONLY
+        // to annotated `a`, never to unannotated `b`; `sub(q1, v, q2, v)` keeps distinct masks.
+        let src_non_alias = r"
+model sub_pair[S](q: bool[S], a: real[S] | mi(q), b: real[S]) {
+    mu ~ normal(0, 5)
+    plate j in S {
+        observe a[j] ~ normal(mu, 1)
+        observe b[j] ~ normal(mu, 1)
+    }
+    return mu
+}
+model caller[K](q: bool[K], x: real[K]) {
+    v = x
+    _r = sub_pair[K](q, v, v)
+}
+";
+        let m_na =
+            compile_source(src_non_alias, &reg, Some("caller")).expect("compile non-alias sub");
+        let obs_factors: Vec<_> = m_na
+            .factors
+            .iter()
+            .filter(|f| {
+                matches!(
+                    f.kind,
+                    FactorKind::Dist {
+                        role: FactorRole::Observed,
+                        ..
+                    }
+                )
+            })
+            .collect();
+        assert_eq!(obs_factors.len(), 2);
+        assert!(
+            matches!(obs_factors[0].modifier, Some(DistModifier::Mi { .. })),
+            "annotated formal `a` must receive Mi modifier"
+        );
+        assert!(
+            obs_factors[1].modifier.is_none(),
+            "unannotated sibling `b` sharing ExprId must NOT inherit `a`'s Mi modifier, got: {:?}",
+            obs_factors[1].modifier
+        );
+
+        // 5. Combined caller + submodel `| mi` merges both masks via `MapOp::Or` (never drops caller mask),
+        // and deterministic alias `w = v` outside a plate preserves the combined mask.
+        let src_combined = r"
+model sub_or[S](q_s: bool[S], v: real[S] | mi(q_s)) {
+    w = v
+    mu ~ normal(0, 5)
+    plate j in S {
+        observe w[j] ~ normal(mu, 1)
+    }
+    return mu
+}
+model caller[K](q_c: bool[K], q_s: bool[K], x: real[K] | mi(q_c)) {
+    _r = sub_or[K](q_s, x)
+}
+";
+        let m_or = compile_source(src_combined, &reg, Some("caller")).expect("compile combined or");
+        let obs_or = m_or
+            .factors
+            .iter()
+            .find(|f| {
+                matches!(
+                    f.kind,
+                    FactorKind::Dist {
+                        role: FactorRole::Observed,
+                        ..
+                    }
+                )
+            })
+            .expect("observed factor");
+        let Some(DistModifier::Mi { is_missing }) = obs_or.modifier else {
+            panic!("expected combined Mi modifier, got {:?}", obs_or.modifier);
+        };
+        assert!(
+            matches!(
+                m_or.exprs.get(is_missing).map(|n| &n.kind),
+                Some(numenomics_model::ExprKind::Map {
+                    op: numenomics_model::MapOp::Or,
+                    ..
+                })
+            ),
+            "expected MapOp::Or combining caller and submodel masks"
+        );
     }
 
     #[test]
@@ -680,6 +765,50 @@ model caller(y: real) {
             "expected unknown path `v.z`, got: {err:?}"
         );
 
+        // Legitimate nested lexical access: `outer` reads `a.b.z` through nested submodels,
+        // while a sibling submodel cannot read `a.b.z`.
+        let valid_nested = r"
+model inner() {
+    z ~ normal(0, 1)
+    return z
+}
+model mid() {
+    b = inner()
+    return b
+}
+model caller(y: real) {
+    a = mid()
+    observe y ~ normal(a.b.z, 1)
+}
+";
+        compile_source(valid_nested, &reg, Some("caller"))
+            .expect("lexical nested `a.b.z` in caller must succeed");
+
+        let nested_leak = r"
+model inner() {
+    z ~ normal(0, 1)
+    return z
+}
+model mid() {
+    b = inner()
+    return b
+}
+model other() {
+    return a.b.z
+}
+model caller(y: real) {
+    a = mid()
+    w = other()
+    observe y ~ normal(w, 1)
+}
+";
+        let err = compile_source(nested_leak, &reg, Some("caller"))
+            .expect_err("sibling submodel must not read caller's nested `a.b.z`");
+        assert!(
+            matches!(err, CompileError::Lower(ref le) if le.message.contains("unknown path `a.b.z`")),
+            "expected unknown path `a.b.z`, got: {err:?}"
+        );
+
         // Shadowing `v` with a plain scalar must invalidate `v.z`.
         let shadowed = r"
 model sub1() {
@@ -701,6 +830,7 @@ model caller(y: real) {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn duplicate_header_binders_rejected_issue_224() {
         let reg = ModuleRegistry::new();
 
@@ -776,6 +906,31 @@ model m[K, K](y: real[K]) {
 }
 ",
                 "duplicate dimension `K` in model `m`",
+            ),
+            (
+                "model param conflicts with dim",
+                r"
+model m[K](K: real[K]) {
+    mu ~ normal(0, 1)
+    plate i in K {
+        observe K[i] ~ normal(mu, 1)
+    }
+}
+",
+                "parameter `K` conflicts with dimension `K` in model `m`",
+            ),
+            (
+                "submodel param conflicts with dim",
+                r"
+model sub[S](S: real) {
+    return S
+}
+model caller[K](y: real) {
+    v = sub[K](y)
+    observe y ~ normal(v, 1)
+}
+",
+                "parameter `S` conflicts with dimension `S` in submodel `sub`",
             ),
         ] {
             let err = compile_source(src, &reg, None)
