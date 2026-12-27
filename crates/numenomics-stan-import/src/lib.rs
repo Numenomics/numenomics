@@ -68,12 +68,12 @@ pub enum StanImportError {
     Compile(String),
 }
 
-/// Sanitizes a model name (such as a `.stan` file stem like `model` or
-/// `8-schools`) into a valid, non-keyword `.num` identifier.
+/// Sanitizes a model name (such as a `.stan` file stem like `model`, `exp`, or
+/// `8-schools`) into a valid, non-keyword, non-builtin `.num` identifier.
 ///
-/// Replaces any character outside `[A-Za-z0-9_]` with `_`, prefixes leading
-/// ASCII digits with `m_`, maps empty names to `imported_stan`, and prefixes
-/// reserved `.num` keywords with `imported_`.
+/// Replaces any character outside `[A-Za-z0-9_]` with `_`, maps empty names to
+/// `imported_stan`, and prefixes leading ASCII digits or reserved `.num`
+/// keywords / built-in callables with `m_`.
 #[must_use]
 pub fn sanitize_model_name(raw: &str) -> String {
     let mut sanitized: String = raw
@@ -93,9 +93,26 @@ pub fn sanitize_model_name(raw: &str) -> String {
         sanitized.insert_str(0, "m_");
     }
     if emit::is_reserved_model_name(&sanitized) {
-        format!("imported_{sanitized}")
+        format!("m_{sanitized}")
     } else {
         sanitized
+    }
+}
+
+/// Sanitizes a dotted `.num` module path (such as `demo.schools` or
+/// `8-schools.model`) by sanitizing each `.`-separated segment with
+/// [`sanitize_model_name`].
+#[must_use]
+pub fn sanitize_module_path(raw: &str) -> String {
+    let segments: Vec<String> = raw
+        .split('.')
+        .filter(|seg| !seg.is_empty())
+        .map(sanitize_model_name)
+        .collect();
+    if segments.is_empty() {
+        "imported_stan".to_owned()
+    } else {
+        segments.join(".")
     }
 }
 

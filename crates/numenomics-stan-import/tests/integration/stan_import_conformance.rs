@@ -2,7 +2,9 @@
 
 use numenomics_model::Evidence;
 use numenomics_passes::{CompileOptions, compile_plan, verify_certificate};
-use numenomics_stan_import::{StanImportError, import_stan, sanitize_model_name};
+use numenomics_stan_import::{
+    StanImportError, import_stan, sanitize_model_name, sanitize_module_path,
+};
 use numenomics_syntax::{ModuleRegistry, compile_source, format_source};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -709,38 +711,52 @@ model {
 ";
 
     assert_eq!(sanitize_model_name(""), "imported_stan");
-    assert_eq!(sanitize_model_name("model"), "imported_model");
+    assert_eq!(sanitize_model_name("model"), "m_model");
+    assert_eq!(sanitize_model_name("exp"), "m_exp");
     assert_eq!(sanitize_model_name("8-schools"), "m_8_schools");
     assert_eq!(sanitize_model_name("my-cool.model!"), "my_cool_model_");
     assert_eq!(sanitize_model_name("eight_schools"), "eight_schools");
+    assert_eq!(sanitize_module_path("demo.schools"), "demo.schools");
+    assert_eq!(
+        sanitize_module_path("8-schools.model.exp"),
+        "m_8_schools.m_model.m_exp"
+    );
+    assert_eq!(sanitize_module_path(""), "imported_stan");
 
     let reserved_and_tricky = [
-        ("model", "imported_model"),
+        ("model", "m_model"),
         ("8-schools", "m_8_schools"),
         ("", "imported_stan"),
-        ("module", "imported_module"),
-        ("import", "imported_import"),
-        ("as", "imported_as"),
-        ("fn", "imported_fn"),
-        ("dist", "imported_dist"),
-        ("plate", "imported_plate"),
-        ("in", "imported_in"),
-        ("observe", "imported_observe"),
-        ("emit", "imported_emit"),
-        ("return", "imported_return"),
-        ("scan", "imported_scan"),
-        ("scan_all", "imported_scan_all"),
-        ("init", "imported_init"),
-        ("with", "imported_with"),
-        ("potential", "imported_potential"),
-        ("set", "imported_set"),
-        ("seq", "imported_seq"),
-        ("nested", "imported_nested"),
-        ("true", "imported_true"),
-        ("false", "imported_false"),
-        ("real", "imported_real"),
-        ("int", "imported_int"),
-        ("index", "imported_index"),
+        ("module", "m_module"),
+        ("import", "m_import"),
+        ("as", "m_as"),
+        ("fn", "m_fn"),
+        ("dist", "m_dist"),
+        ("plate", "m_plate"),
+        ("in", "m_in"),
+        ("observe", "m_observe"),
+        ("emit", "m_emit"),
+        ("return", "m_return"),
+        ("scan", "m_scan"),
+        ("scan_all", "m_scan_all"),
+        ("init", "m_init"),
+        ("with", "m_with"),
+        ("potential", "m_potential"),
+        ("set", "m_set"),
+        ("seq", "m_seq"),
+        ("nested", "m_nested"),
+        ("true", "m_true"),
+        ("false", "m_false"),
+        ("real", "m_real"),
+        ("int", "m_int"),
+        ("index", "m_index"),
+        ("exp", "m_exp"),
+        ("log", "m_log"),
+        ("sqrt", "m_sqrt"),
+        ("sum", "m_sum"),
+        ("mean", "m_mean"),
+        ("normal", "m_normal"),
+        ("normal_lpdf", "m_normal_lpdf"),
     ];
 
     for (raw, expected) in reserved_and_tricky {
@@ -763,4 +779,53 @@ model {
         compile_plan(&imported.model, CompileOptions::default())
             .unwrap_or_else(|e| panic!("compile_plan failed for model_name={raw:?}: {e}"));
     }
+}
+
+#[test]
+fn stan_import_exp_stan_and_module_path_sanitization() {
+    // `exp.stan` with `s = exp(a)` (0 dims and 1 dim) and reserved module segments must compile cleanly.
+    let exp_0d_stan = r"
+data {
+  real y;
+}
+parameters {
+  real a;
+}
+transformed parameters {
+  real s = exp(a);
+}
+model {
+  a ~ normal(0, 1);
+  y ~ normal(0, s);
+}
+";
+    let exp_0d = import_stan(exp_0d_stan, "exp", Some("8-schools.model.exp"))
+        .expect("0-dim exp.stan with tricky module must import cleanly");
+    assert_eq!(exp_0d.model.name, "m_exp");
+    assert!(
+        exp_0d
+            .num_source
+            .starts_with("module m_8_schools.m_model.m_exp")
+    );
+    compile_plan(&exp_0d.model, CompileOptions::default()).expect("compile 0-dim exp.stan");
+
+    let exp_1d_stan = r"
+data {
+  int<lower=1> N;
+  vector[N] y;
+}
+parameters {
+  real a;
+}
+transformed parameters {
+  real s = exp(a);
+}
+model {
+  a ~ normal(0, 1);
+  y ~ normal(0, s);
+}
+";
+    let exp_1d = import_stan(exp_1d_stan, "exp", None).expect("1-dim exp.stan must import cleanly");
+    assert_eq!(exp_1d.model.name, "m_exp");
+    compile_plan(&exp_1d.model, CompileOptions::default()).expect("compile 1-dim exp.stan");
 }

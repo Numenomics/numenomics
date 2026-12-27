@@ -58,6 +58,74 @@ impl ModuleRegistry {
     }
 }
 
+/// Returns `true` if `name` is a built-in `.num` callable function, reduction,
+/// kernel constructor, ODE kernel, density kernel, distribution, or `<dist>_rng` draw.
+#[must_use]
+pub fn is_builtin_callable_name(name: &str) -> bool {
+    matches!(
+        name,
+        "zeros"
+            | "ones"
+            | "expand"
+            | "sum"
+            | "prod"
+            | "log_sum_exp"
+            | "mean"
+            | "max"
+            | "min"
+            | "dot"
+            | "rbf"
+            | "matern32"
+            | "matern52"
+            | "ou"
+            | "ornstein_uhlenbeck"
+            | "periodic"
+            | "linear_kernel"
+            | "diag"
+            | "dense"
+            | "select"
+            | "softmax"
+            | "pow"
+            | "log_diff_exp"
+            | "log_mix"
+            | "exp"
+            | "log"
+            | "log1p"
+            | "sqrt"
+            | "abs"
+            | "tanh"
+            | "sigmoid"
+            | "inv_logit"
+            | "softplus"
+            | "log1p_exp"
+            | "logit"
+            | "sin"
+            | "cos"
+            | "atan"
+            | "expm1"
+            | "lgamma"
+            | "normal_cdf"
+            | "Phi"
+            | "phi_approx"
+            | "Phi_approx"
+            | "erfcx"
+            | "log_bessel_i0"
+            | "cauchit_inv"
+            | "cloglog_inv"
+            | "tan_half_inv"
+            | "square"
+            | "inv"
+            | "relu"
+    ) || name == VEC_LIKE_KERNEL
+        || is_ode_kernel(name)
+        || DensityKernel::from_name(name).is_some()
+        || DistFamily::from_name(name).is_some()
+        || name
+            .strip_suffix("_rng")
+            .and_then(DistFamily::from_name)
+            .is_some()
+}
+
 /// Lowers the named model (or the last `model` in `file` when `entry_model` is `None`)
 /// into an immutable [`Model`], resolving any same-file or imported submodels hygienically.
 ///
@@ -167,6 +235,8 @@ struct Lowerer<'a> {
     imported_modules: BTreeMap<String, &'a SourceFile>,
     /// Active `fn` / `dist` inline stack for cycle detection.
     active_fns: Vec<String>,
+    /// Active root/submodel stack for recursive submodel cycle detection.
+    active_models: Vec<String>,
     model: Model,
     expr_info: Vec<LoweredExpr>,
 }
@@ -199,6 +269,7 @@ impl<'a> Lowerer<'a> {
             registry,
             imported_modules,
             active_fns: Vec::new(),
+            active_models: Vec::new(),
             model: Model::new("", module_name, root_file.span),
             expr_info: Vec::new(),
         })
@@ -383,7 +454,11 @@ impl<'a> Lowerer<'a> {
             }
         }
 
-        let _ = self.lower_stmts(&def.body, &mut scope)?;
+        let root_key = Self::model_key(self.root_file, &def.name);
+        self.active_models.push(root_key);
+        let result = self.lower_stmts(&def.body, &mut scope);
+        self.active_models.pop();
+        let _ = result?;
         Ok(self.model.clone())
     }
 
@@ -1068,16 +1143,20 @@ impl<'a> Lowerer<'a> {
         span: SourceSpan,
         scope: &mut Scope,
     ) -> Result<(), LowerError> {
-        // Check if RHS is a submodel call (same-file or imported)
+        // Check if RHS is a submodel call (same-file or imported).
+        // Unqualified calls without dimension arguments to built-in functions/kernels
+        // must never be shadowed by an enclosing or same-file model of the same name.
         if let AstExprKind::Call {
             callee,
             dim_args,
             args,
         } = &value.kind
-            && let Some(sub_def) = self.resolve_submodel(callee)
+            && !(callee.len() == 1 && dim_args.is_empty() && is_builtin_callable_name(&callee[0]))
+            && let Some((sub_key, sub_def, sub_file)) = self.resolve_submodel(callee)
         {
-            let (ret, members) =
-                self.instantiate_submodel(name, sub_def, dim_args, args, span, scope)?;
+            let (ret, members) = self.instantiate_submodel(
+                name, sub_key, sub_def, sub_file, dim_args, args, span, scope,
+            )?;
             scope.vars.insert(
                 name.to_owned(),
                 Binding::Submodel {
@@ -1121,9 +1200,32 @@ impl<'a> Lowerer<'a> {
         Ok(())
     }
 
-    fn resolve_submodel(&self, callee: &[String]) -> Option<&'a ModelDef> {
+    fn model_key(file: &SourceFile, name: &str) -> String {
+        let mod_key = file.module.as_ref().map_or_else(
+            || format!("<file:{}>", file.span.file_id.0),
+            crate::ast::ModulePath::joined,
+        );
+        format!("model:{mod_key}::{name}")
+    }
+
+    fn resolve_submodel(
+        &self,
+        callee: &[String],
+    ) -> Option<(String, &'a ModelDef, &'a SourceFile)> {
         match callee {
-            [name] => self.root_file.models.iter().find(|m| m.name == *name),
+            [name] => {
+                if let Some(m) = self.current_file.models.iter().find(|m| m.name == *name) {
+                    return Some((
+                        Self::model_key(self.current_file, &m.name),
+                        m,
+                        self.current_file,
+                    ));
+                }
+                if let Some(m) = self.root_file.models.iter().find(|m| m.name == *name) {
+                    return Some((Self::model_key(self.root_file, &m.name), m, self.root_file));
+                }
+                None
+            }
             [prefix @ .., name] => {
                 let mod_key = prefix.join(".");
                 let file = self
@@ -1131,23 +1233,35 @@ impl<'a> Lowerer<'a> {
                     .get(&mod_key)
                     .copied()
                     .or_else(|| self.registry.get(&mod_key))?;
-                file.models.iter().find(|m| m.name == *name)
+                let m = file.models.iter().find(|m| m.name == *name)?;
+                Some((Self::model_key(file, &m.name), m, file))
             }
             [] => None,
         }
     }
 
-    #[allow(clippy::too_many_lines)]
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
     fn instantiate_submodel(
         &mut self,
         binding_name: &str,
-        sub_def: &ModelDef,
+        sub_key: String,
+        sub_def: &'a ModelDef,
+        sub_file: &'a SourceFile,
         dim_args: &[String],
         val_args: &[Expr],
         span: SourceSpan,
         caller_scope: &Scope,
     ) -> Result<(LoweredExpr, BTreeMap<String, VarId>), LowerError> {
         Self::validate_unique_model_header(sub_def, "submodel")?;
+        if self.active_models.contains(&sub_key) {
+            return Err(LowerError {
+                span,
+                message: format!(
+                    "recursive submodel call cycle detected involving `{}`",
+                    sub_def.name
+                ),
+            });
+        }
         if dim_args.len() != sub_def.dims.len() {
             return Err(LowerError {
                 span,
@@ -1231,7 +1345,13 @@ impl<'a> Lowerer<'a> {
             }
         }
 
-        let returned = self.lower_stmts(&sub_def.body, &mut sub_scope)?;
+        self.active_models.push(sub_key);
+        let prev_file = self.current_file;
+        self.current_file = sub_file;
+        let lowered_body = self.lower_stmts(&sub_def.body, &mut sub_scope);
+        self.current_file = prev_file;
+        self.active_models.pop();
+        let returned = lowered_body?;
         let ret = returned.ok_or_else(|| LowerError {
             span,
             message: format!(

@@ -53,7 +53,9 @@ const EXTRA_RESERVED_MODEL_NAMES: [&str; 10] = [
 ];
 
 pub(crate) fn is_reserved_model_name(name: &str) -> bool {
-    KEYWORDS.contains(&name) || EXTRA_RESERVED_MODEL_NAMES.contains(&name)
+    KEYWORDS.contains(&name)
+        || EXTRA_RESERVED_MODEL_NAMES.contains(&name)
+        || numenomics_syntax::is_builtin_callable_name(name)
 }
 
 const CDF_FAMILIES: &str = "`.num` evaluates the CDF of normal, cauchy, double_exponential, exponential, lognormal, weibull and frechet only";
@@ -2271,7 +2273,8 @@ impl Emitter {
 
         let mut out = String::new();
         if let Some(module) = module {
-            let _ = writeln!(out, "module {module}\n");
+            let safe_module = crate::sanitize_module_path(module);
+            let _ = writeln!(out, "module {safe_module}\n");
         }
         let _ = write!(out, "model {model_name}");
         if !dims.is_empty() {
