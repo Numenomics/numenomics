@@ -213,6 +213,17 @@ pub(super) fn hmm_forward_val_grad(
         return Err(Outcome::OutsideSupport);
     };
 
+    // Check whether `sd^2` underflows to zero for any state (`sd < ~1e-154`).
+    // `Bundle` multiplies by `-0.5 / sd^2`, which would produce `(-inf) * 0.0 = NaN` when
+    // `y[t] == mu[s]`; fall back to a log-space sweep computing `z = (y[t] - mu[s]) / sd`.
+    let can_use_bundle = (0..states).all(|s| {
+        let sd = hmm.sigma.eval(theta, s);
+        (-0.5 / (sd * sd)).is_finite()
+    });
+    if !can_use_bundle {
+        return hmm_forward_val_grad_unscaled_sd(hmm, theta, &log_pi, &log_trans, g_theta);
+    }
+
     // `[initial, transitions, linear, weight, shift]`, as `Bundle` takes them.
     let mut args = log_pi;
     args.extend_from_slice(&log_trans);
@@ -229,8 +240,9 @@ pub(super) fn hmm_forward_val_grad(
     let emission = states * (1 + states);
     let (linear, weight, shift) = (emission, emission + states, emission + 2 * states);
     for s in 0..states {
-        let diff = y0 + args[shift + s];
-        args[s] += args[linear + s] + args[weight + s] * diff * diff;
+        let sd = hmm.sigma.eval(theta, s);
+        let z = (y0 + args[shift + s]) / sd;
+        args[s] += args[linear + s] - 0.5 * z * z;
     }
 
     let mut adjoint = vec![0.0_f64; args.len()];
@@ -253,16 +265,107 @@ pub(super) fn hmm_forward_val_grad(
         g_theta[hmm.pi_offset + s] += initial / theta[hmm.pi_offset + s];
         let mu = theta[hmm.mu_offset + s];
         let sd = hmm.sigma.eval(theta, s);
+        let z = (y0 - mu) / sd;
         let inv_sd2 = 1.0 / (sd * sd);
-        let diff = y0 - mu;
-        g_theta[hmm.mu_offset + s] += initial * diff * inv_sd2 - adjoint[shift + s];
+        let d_mu_0 = if z == 0.0 { 0.0 } else { initial * (z / sd) };
+        g_theta[hmm.mu_offset + s] += d_mu_0 - adjoint[shift + s];
         let occupancy = initial + adjoint[linear + s];
-        let squares = initial * diff * diff + adjoint[weight + s];
-        hmm.sigma
-            .add_grad(s, (squares * inv_sd2 - occupancy) / sd, g_theta);
+        let z2_0 = initial * z * z;
+        let d_sd = (z2_0 + adjoint[weight + s] * inv_sd2 - occupancy) / sd;
+        hmm.sigma.add_grad(s, d_sd, g_theta);
     }
     for (entry, &count) in adjoint[states..emission].iter().enumerate() {
         g_theta[hmm.trans_offset + entry] += count / theta[hmm.trans_offset + entry];
+    }
+    Ok(log_z)
+}
+
+/// Exact log-space forward-backward sweep using `z = (y[t] - mu[s]) / sd` directly without
+/// squaring `sd`, avoiding `(-inf) * 0.0 = NaN` when `sd < ~1e-154` and `y[t] == mu[s]`.
+#[allow(clippy::too_many_lines)]
+fn hmm_forward_val_grad_unscaled_sd(
+    hmm: &HmmBlock,
+    theta: &[f64],
+    log_pi: &[f64],
+    log_trans: &[f64],
+    g_theta: &mut [f64],
+) -> Result<f64, Outcome> {
+    let time_len = hmm.time_len;
+    let states = hmm.state_count;
+    let mut log_emit = vec![0.0_f64; time_len * states];
+    for t in 0..time_len {
+        let yt = hmm.y[t];
+        for s in 0..states {
+            let mu = theta[hmm.mu_offset + s];
+            let sd = hmm.sigma.eval(theta, s);
+            let z = (yt - mu) / sd;
+            log_emit[t * states + s] = -HALF_LN_2PI - sd.ln() - 0.5 * z * z;
+        }
+    }
+
+    let mut alpha = vec![f64::NEG_INFINITY; time_len * states];
+    for s in 0..states {
+        alpha[s] = log_pi[s] + log_emit[s];
+    }
+    let mut scratch = vec![0.0_f64; states];
+    for t in 1..time_len {
+        for next in 0..states {
+            for prev in 0..states {
+                scratch[prev] = alpha[(t - 1) * states + prev] + log_trans[prev * states + next];
+            }
+            alpha[t * states + next] = log_sum_exp(&scratch) + log_emit[t * states + next];
+        }
+    }
+    let log_z = log_sum_exp(&alpha[(time_len - 1) * states..time_len * states]);
+    if !log_z.is_finite() {
+        return Err(Outcome::OutsideSupport);
+    }
+
+    let mut beta = vec![0.0_f64; time_len * states];
+    for t in (0..time_len.saturating_sub(1)).rev() {
+        for prev in 0..states {
+            for next in 0..states {
+                scratch[next] = log_trans[prev * states + next]
+                    + log_emit[(t + 1) * states + next]
+                    + beta[(t + 1) * states + next];
+            }
+            beta[t * states + prev] = log_sum_exp(&scratch);
+        }
+    }
+
+    for s in 0..states {
+        let gamma0 = (alpha[s] + beta[s] - log_z).exp();
+        g_theta[hmm.pi_offset + s] += gamma0 / theta[hmm.pi_offset + s];
+    }
+    for t in 0..time_len.saturating_sub(1) {
+        for prev in 0..states {
+            for next in 0..states {
+                let xi = (alpha[t * states + prev]
+                    + log_trans[prev * states + next]
+                    + log_emit[(t + 1) * states + next]
+                    + beta[(t + 1) * states + next]
+                    - log_z)
+                    .exp();
+                g_theta[hmm.trans_offset + prev * states + next] +=
+                    xi / theta[hmm.trans_offset + prev * states + next];
+            }
+        }
+    }
+    for t in 0..time_len {
+        let yt = hmm.y[t];
+        for s in 0..states {
+            let gamma = (alpha[t * states + s] + beta[t * states + s] - log_z).exp();
+            if gamma == 0.0 {
+                continue;
+            }
+            let mu = theta[hmm.mu_offset + s];
+            let sd = hmm.sigma.eval(theta, s);
+            let z = (yt - mu) / sd;
+            if z != 0.0 {
+                g_theta[hmm.mu_offset + s] += gamma * (z / sd);
+            }
+            hmm.sigma.add_grad(s, gamma * (z * z - 1.0) / sd, g_theta);
+        }
     }
     Ok(log_z)
 }
@@ -306,9 +409,8 @@ pub(super) fn ffbs_sample(
     for state_idx in 0..states {
         let mu = theta[hmm.mu_offset + state_idx];
         let sd = hmm.sigma.eval(theta, state_idx);
-        let diff = hmm.y[0] - mu;
-        alpha_buf[state_idx] =
-            log_pi[state_idx] - HALF_LN_2PI - sd.ln() - 0.5 * diff * diff / (sd * sd);
+        let z = (hmm.y[0] - mu) / sd;
+        alpha_buf[state_idx] = log_pi[state_idx] - HALF_LN_2PI - sd.ln() - 0.5 * z * z;
     }
 
     for step in 1..time_len {
@@ -323,9 +425,8 @@ pub(super) fn ffbs_sample(
             let lse = log_sum_exp(&scratch);
             let mu = theta[hmm.mu_offset + next_s];
             let sd = hmm.sigma.eval(theta, next_s);
-            let diff = obs_val - mu;
-            alpha_buf[curr_off + next_s] =
-                lse - HALF_LN_2PI - sd.ln() - 0.5 * diff * diff / (sd * sd);
+            let z = (obs_val - mu) / sd;
+            alpha_buf[curr_off + next_s] = lse - HALF_LN_2PI - sd.ln() - 0.5 * z * z;
         }
     }
 

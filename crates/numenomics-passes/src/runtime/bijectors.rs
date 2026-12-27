@@ -44,7 +44,13 @@ impl VarBijector {
                 let mut log_jac = 0.0;
                 for (&ui, xi) in u.iter().zip(x_out.iter_mut()) {
                     *xi = lo + ui.exp();
+                    if !xi.is_finite() {
+                        return Err("LowerExp forward overflowed".into());
+                    }
                     log_jac += ui;
+                }
+                if !log_jac.is_finite() {
+                    return Err("LowerExp forward produced non-finite log-Jacobian".into());
                 }
                 Ok(log_jac)
             }
@@ -52,7 +58,13 @@ impl VarBijector {
                 let mut log_jac = 0.0;
                 for (&ui, xi) in u.iter().zip(x_out.iter_mut()) {
                     *xi = hi - ui.exp();
+                    if !xi.is_finite() {
+                        return Err("UpperNegExp forward overflowed".into());
+                    }
                     log_jac += ui;
+                }
+                if !log_jac.is_finite() {
+                    return Err("UpperNegExp forward produced non-finite log-Jacobian".into());
                 }
                 Ok(log_jac)
             }
@@ -176,12 +188,12 @@ impl VarBijector {
             }
             Self::LowerExp(_) => {
                 for ((&ui, &gx), gu) in u.iter().zip(grad_x).zip(grad_u_out.iter_mut()) {
-                    *gu = gx * ui.exp() + jac;
+                    *gu = if gx == 0.0 { jac } else { gx * ui.exp() + jac };
                 }
             }
             Self::UpperNegExp(_) => {
                 for ((&ui, &gx), gu) in u.iter().zip(grad_x).zip(grad_u_out.iter_mut()) {
-                    *gu = -gx * ui.exp() + jac;
+                    *gu = if gx == 0.0 { jac } else { -gx * ui.exp() + jac };
                 }
             }
             Self::IntervalLogit(lo, hi) => {
@@ -568,7 +580,14 @@ fn chol_corr_inverse(dim: usize, mat: &[f64], u_out: &mut [f64]) -> Result<(), S
         let mut tail_norm = diag;
         for col in (0..row).rev() {
             let entry = mat[row * dim + col];
-            let u_val = (entry / tail_norm).asinh();
+            let ratio = entry / tail_norm;
+            let u_val = if ratio.is_finite() {
+                ratio.asinh()
+            } else {
+                // For `|entry / tail_norm| > f64::MAX` (subnormal `tail_norm` at `|u| in [710.5, 745.1]`),
+                // `asinh(x) = sign(x) * (ln 2 + ln |x|) + O(x^-2)` is exact in f64.
+                entry.signum() * (LN_2 + entry.abs().ln() - tail_norm.ln())
+            };
             if !u_val.is_finite() {
                 return Err(format!(
                     "CholCorr inverse: invalid partial correlation at ({row}, {col})"

@@ -3,7 +3,7 @@
 //! Expected values come from closed forms, from `numenomics-ref`, or from an 80-digit evaluation
 //! of the marginal; gradients are also checked against central differences.
 
-use numenomics_model::Posterior;
+use numenomics_model::{FaultKind, Outcome, Posterior};
 use numenomics_passes::{
     BoundData, CompileOptions, ReducedPosterior, compile_black_box, compile_plan,
 };
@@ -784,5 +784,170 @@ model hmm[seq Time, State](y: real[Time]) {
             let path = &post.reconstruct_discrete(&q, 8).expect("ffbs")["z"];
             assert_eq!(path.len(), y.len());
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// PR #225 adversarial math review regressions (P1-1, P1-2, P1-3, P2-1)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn mv_block_sigma_grad_is_cancellation_free_via_q22_rho() {
+    // P1-1a: K=1, X=[1e8], y=[0], mu=[1e9], tau=[1], sigma=1 -> exact likelihood+Jac d/d(log sigma)
+    // = 101.0; VARYING_SLOPES has sigma ~ half_normal(2) with d/d(log sigma) = -1/4 = -0.25 -> 100.75.
+    let post1 = slopes("0.0, 5.0", 1, 1, &[1e8], &[0], &[0.0]);
+    let q1 = [1e9, 0.0, 0.0];
+    let (_, g1) = value_grad(&post1, &q1);
+    let prior_d_log_sigma = -0.25;
+    assert_rel(
+        g1[2],
+        101.0 + prior_d_log_sigma,
+        1e-10,
+        "K=1 d/d(log sigma)",
+    );
+
+    // P1-1b: K=2, X=[1e8, 1e8], y=[0], mu=[1e8, 1e8], tau=[1, 1], L=I, sigma=1.
+    // Marginal variance V = 1 + 2e16, mean = 2e16 -> likelihood d/d(log sigma) = 1.0;
+    // plus LowerExp Jacobian (+1.0) + half_normal(2) prior (-0.25) = 1.75.
+    let post2 = slopes("0.0, 5.0", 2, 1, &[1e8, 1e8], &[0], &[0.0]);
+    let q2 = [1e8, 1e8, 0.0, 0.0, 0.0, 0.0];
+    let (_, g2) = value_grad(&post2, &q2);
+    assert_rel(g2[5], 2.0 + prior_d_log_sigma, 1e-10, "K=2 d/d(log sigma)");
+
+    // P1-1c: Opus's extreme-small-sigma counterexample: K=2, n=2, X=[[1,0.4],[0.3,-1]], y=[1,0.5], ln(sigma)=-37.
+    let post3 = slopes(
+        "0.0, 5.0",
+        2,
+        1,
+        &[1.0, 0.4, 0.3, -1.0],
+        &[0, 0],
+        &[1.0, 0.5],
+    );
+    let q3 = [0.3, -0.4, 0.2, 0.1, 0.0, -37.0];
+    let (_, g3) = value_grad(&post3, &q3);
+    assert_rel(g3[5], 1.0, 1e-10, "K=2 ln(sigma)=-37 d/d(log sigma)");
+}
+
+#[test]
+fn mv_block_subnormal_sigma_returns_outside_support_not_fault() {
+    // P1-2: u_sigma = -714 gives subnormal sigma (~8.21e-311) with 1/sigma = +inf.
+    // Must return OutsideSupport (never Fault/NaN) on both Obs=0 and Obs=1.
+    for obs in [0usize, 1] {
+        let g_idx = vec![0usize; obs];
+        let x = vec![1.0; obs * 2];
+        let y = vec![0.0; obs];
+        let post = slopes("0.0, 5.0", 2, 1, &x, &g_idx, &y);
+        let q = [0.0, 0.0, 0.0, 0.0, 0.0, -714.0];
+        let mut grad = vec![0.0; q.len()];
+        let out = post.evaluator().value_grad(&q, &mut grad);
+        assert!(
+            matches!(out, Outcome::OutsideSupport),
+            "Obs={obs}, u_sigma=-714 expected OutsideSupport, got {out:?}"
+        );
+    }
+
+    // Empty block (Obs=0) with finite sigma must not corrupt sigma gradient.
+    let post_empty = slopes("0.0, 5.0", 2, 1, &[], &[], &[]);
+    let q = [0.3, -0.4, 0.2, 0.1, 0.0, 0.0];
+    let (_, grad) = value_grad(&post_empty, &q);
+    // Only half_normal(2) prior (-0.25) + LowerExp Jacobian (+1.0) contributes to sigma: 0.75.
+    assert_rel(grad[5], 0.75, 1e-12, "Obs=0 sigma grad");
+}
+
+#[test]
+fn chol_corr_subnormal_diagonal_round_trips_and_exp_bijectors_guard_overflow() {
+    const BOUNDS: &str = r"
+model bounds() {
+    a: lower(0) ~ half_normal(2)
+    b: upper(0) ~ normal(-1, 2)
+}
+";
+    // P1-3a: CholCorr at |u| = 711.0 produces a positive subnormal diagonal where
+    // entry / tail_norm overflows f64::MAX, yet asymptotic log formula recovers u exactly.
+    let post = bind(LKJ, &BoundData::new().with_dim("K", 2));
+    for u in [711.0, -711.0] {
+        let (theta, log_jac) = post.forward_transform(&[u]).expect("forward at 711");
+        assert!(theta[3] > 0.0 && theta[3].is_finite(), "diag={}", theta[3]);
+        assert!(log_jac.is_finite());
+        let recovered = post.inverse_transform(&theta).expect("inverse at 711");
+        assert!(
+            (recovered[0] - u).abs() <= 1e-12 * u.abs(),
+            "u={u}: got {}",
+            recovered[0]
+        );
+    }
+
+    // P1-3b: LowerExp / UpperNegExp reject overflow in forward_transform and never yield NaN
+    // in pullback when gx == 0.0 at large u.
+    let bounds_post = bind(BOUNDS, &BoundData::new());
+    assert!(
+        bounds_post.forward_transform(&[800.0, 0.0]).is_err(),
+        "LowerExp must reject overflow at u=800"
+    );
+    assert!(
+        bounds_post.forward_transform(&[0.0, 800.0]).is_err(),
+        "UpperNegExp must reject overflow at u=800"
+    );
+    // Evaluating at u=710 overflows exp(710) -> must report a DomainError fault (never finite NaN/inf).
+    let mut g = vec![0.0; 2];
+    let out = bounds_post.evaluator().value_grad(&[710.0, 0.0], &mut g);
+    assert!(
+        matches!(
+            out,
+            Outcome::Fault {
+                kind: FaultKind::DomainError,
+                ..
+            }
+        ),
+        "overflowing LowerExp must report DomainError fault, got {out:?}"
+    );
+    let out_upper = bounds_post.evaluator().value_grad(&[0.0, 710.0], &mut g);
+    assert!(
+        matches!(
+            out_upper,
+            Outcome::Fault {
+                kind: FaultKind::DomainError,
+                ..
+            }
+        ),
+        "overflowing UpperNegExp must report DomainError fault, got {out_upper:?}"
+    );
+}
+
+#[test]
+fn hmm_tiny_sigma_with_zero_residual_does_not_produce_nan() {
+    // P2-1: u_sigma = -460 -> sd ~ 1.6e-200 where sd^2 underflows to 0.0.
+    // With y[t] == mu[s], diff / sd == 0.0 must stay finite (not (-inf) * 0.0 = NaN).
+    const HMM_TINY: &str = r"
+model hmm_tiny[seq Time, State](y: real[Time]) {
+    pi: simplex[State] ~ dirichlet(ones(State))
+    plate s in State {
+        trans[s]: simplex[State] ~ dirichlet(ones(State))
+        mu[s] ~ normal(0, 5)
+        sigma[s]: positive ~ half_normal(2)
+    }
+    plate t in Time {
+        z[t]: finite[State] ~ categorical(select(t == 0, pi, trans[z[t - 1]]))
+        observe y[t] ~ normal(mu[z[t]], sigma[z[t]])
+    }
+}
+";
+    for y in [vec![0.0], vec![0.0, 0.0]] {
+        let data = BoundData::new()
+            .with_dim("Time", y.len())
+            .with_dim("State", 2)
+            .with_reals("y", y.clone());
+        let post = bind(HMM_TINY, &data);
+        // Unconstrained layout for State=2: pi(1), trans(2), mu(2), sigma(2) -> 7 coords.
+        let q = vec![0.0, 0.0, 0.0, 0.0, 0.0, -460.0, -460.0];
+        let (val, grad) = value_grad(&post, &q);
+        assert!(val.is_finite(), "T={}: val={val}", y.len());
+        assert!(
+            grad.iter().all(|g| g.is_finite()),
+            "T={}: non-finite grad={grad:?}",
+            y.len()
+        );
+        let path = &post.reconstruct_discrete(&q, 42).expect("ffbs")["z"];
+        assert_eq!(path.len(), y.len());
     }
 }

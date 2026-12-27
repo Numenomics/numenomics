@@ -349,7 +349,8 @@ impl<'a> Workspace<'a> {
     #[allow(clippy::inline_always, clippy::many_single_char_names)]
     fn new(k: usize, blk: &BlockDiagMvStats, theta: &[f64], buffer: &'a mut [f64]) -> Option<Self> {
         let sigma = theta[blk.sigma_offset];
-        if sigma <= 0.0 || !sigma.is_finite() {
+        let inv_sigma = 1.0 / sigma;
+        if sigma <= 0.0 || !sigma.is_finite() || !inv_sigma.is_finite() {
             return None;
         }
         let (l0, rest) = buffer.split_at_mut(k * k);
@@ -363,7 +364,7 @@ impl<'a> Workspace<'a> {
         prior_factor(k, blk, theta, l0)?;
         Some(Self {
             k,
-            inv_sigma: 1.0 / sigma,
+            inv_sigma,
             l0,
             b,
             r,
@@ -376,6 +377,11 @@ impl<'a> Workspace<'a> {
     }
 
     /// Solves group `g`: sets `U`, `z`, `d_mu` and `cross`.
+    ///
+    /// Carries `I_K` in columns `k+1..2k+1` so the rotated bottom block holds `[ -V | rho | Q22^T ]`.
+    /// By orthogonality `Q^T [-z*; r - B z*] = [0; rho]`, this yields both `z* = -Q12 rho = sum rho_i v_i`
+    /// and the cancellation-free residual `e = r - B z* = Q22 rho = sum rho_i (Q22^T)_{i,:}`,
+    /// avoiding unrotated `r - B z*` subtraction altogether.
     #[inline(always)]
     #[allow(clippy::inline_always, clippy::many_single_char_names)]
     fn solve(&mut self, data: &CompressedGroups, g: usize, mu: &[f64]) -> Fit {
@@ -384,6 +390,9 @@ impl<'a> Workspace<'a> {
         let triangle = &data.triangle(g)[..k * (k + 1)];
         let anchor = &data.anchor(g)[..k];
         self.top.fill(0.0);
+        // `self.r` accumulates `e = Q22 rho`; `self.b` accumulates `M = Q22 V = sum d_i v_i^T`.
+        self.r.fill(0.0);
+        self.b.fill(0.0);
         self.z.fill(0.0);
         self.d_mu.fill(0.0);
         self.cross.fill(0.0);
@@ -396,24 +405,20 @@ impl<'a> Workspace<'a> {
             explained: 0.0,
         };
         for i in 0..k {
-            // `[B_i | r_i | A_i]`.
+            // `[B_i | r_i | e_i]` where `B_i = A_i L0` and `e_i` is the `i`-th standard basis vector.
             let data_row = &triangle[i * (k + 1)..][..=k];
             let mut centered = data_row[k];
             for m in i..k {
                 centered -= data_row[m] * (mu[m] - anchor[m]);
             }
-            self.r[i] = centered * self.inv_sigma;
-            self.row[k] = self.r[i];
-            for m in 0..k {
-                self.row[k + 1 + m] = data_row[m] * self.inv_sigma;
-            }
+            self.row[k] = centered * self.inv_sigma;
             for col in 0..k {
                 let mut sum = 0.0;
                 for m in i.max(col)..k {
-                    sum += self.row[k + 1 + m] * self.l0[m * k + col];
+                    sum += data_row[m] * self.l0[m * k + col];
                 }
-                self.b[i * k + col] = sum;
-                self.row[col] = sum;
+                self.row[col] = sum * self.inv_sigma;
+                self.row[k + 1 + col] = if col == i { 1.0 } else { 0.0 };
             }
             // Column `p` of `B` vanishes in rotation `p`, and its place takes column `p` of what
             // the rotations make of `[I | 0]`, the coordinates of the prior rows. That is `E`
@@ -430,22 +435,36 @@ impl<'a> Workspace<'a> {
             }
             let rho = self.row[k];
             fit.quad += rho * rho;
-            for m in 0..k {
-                let (v, w) = (-self.row[m], self.row[k + 1 + m]);
+            for s in 0..k {
+                let v = -self.row[s];
                 fit.explained += v * v;
-                self.z[m] += rho * v;
-                self.d_mu[m] += rho * w;
-                for col in 0..=m {
-                    self.cross[m * k + col] -= w * self.row[col];
+                self.z[s] += rho * v;
+                let d = self.row[k + 1 + s];
+                self.r[s] += rho * d;
+                for col in 0..k {
+                    self.b[s * k + col] -= d * self.row[col];
                 }
             }
         }
-        for i in 0..k {
-            let mut e = self.r[i];
-            for col in 0..k {
-                e -= self.b[i * k + col] * self.z[col];
-            }
+        // `e = Q22 rho` is in `self.r`; `d_mu = A^T e` and `cross = A^T (Q22 V)`.
+        for &e in self.r.iter() {
             fit.fitted += e * e;
+        }
+        for m in 0..k {
+            let mut dm = 0.0;
+            for s in 0..=m {
+                let a_sm = triangle[s * (k + 1) + m] * self.inv_sigma;
+                dm += a_sm * self.r[s];
+            }
+            self.d_mu[m] = dm;
+            for col in 0..=m {
+                let mut cr = 0.0;
+                for s in 0..=m {
+                    let a_sm = triangle[s * (k + 1) + m] * self.inv_sigma;
+                    cr += a_sm * self.b[s * k + col];
+                }
+                self.cross[m * k + col] = cr;
+            }
         }
         fit
     }
@@ -550,7 +569,9 @@ fn val_grad(
     for (i, &g) in g_mu.iter().enumerate() {
         g_theta[blk.mu_offset + i] += g;
     }
-    g_theta[blk.sigma_offset] += (residuals - count) * w.inv_sigma;
+    if count > 0.0 {
+        g_theta[blk.sigma_offset] += (residuals - count) * w.inv_sigma;
+    }
     for row in 0..k {
         for col in 0..=row {
             let g = g_l0[row * k + col];
