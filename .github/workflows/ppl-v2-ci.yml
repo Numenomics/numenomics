@@ -60,6 +60,8 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Clippy (workspace)
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Install R for 3-surface parity test
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends r-base-core
       - name: Test PPL v2 crates (corpus, SBC, zero-unsafe gate)
         run: >-
           cargo test --locked
