@@ -127,6 +127,17 @@ def _to_numpy(val: Any) -> np.ndarray:
 def _to_json_data(arr: np.ndarray, *, is_int: bool = False) -> Any:
     import numpy as np
 
+    if is_int:
+        if arr.dtype.kind == "f":
+            if not np.all(np.isfinite(arr)) or not np.all(arr == np.floor(arr)):
+                raise UnsupportedNumPyroModelError(
+                    "integer/discrete data contains non-integer or non-finite float values "
+                    "(silent truncation is not allowed)"
+                )
+        elif arr.dtype.kind not in ("i", "u", "b"):
+            raise UnsupportedNumPyroModelError(
+                f"integer/discrete data has unsupported dtype {arr.dtype}"
+            )
     if arr.ndim == 0:
         return int(arr.item()) if is_int else float(arr.item())
     if is_int:
@@ -170,8 +181,9 @@ class _Node:
     dims: tuple[str | None, ...]
     dtype: np.dtype[Any]
     const_val: np.ndarray | None = None  # concrete numpy array/scalar if constant
-    is_jax_index_norm_of: _Node | None = None  # remembers pre-wraparound index node
+    is_jax_index_norm_of: _Node | None = None  # passive metadata for gather index wraparound
     index_norm_size: int | None = None
+    gather_only_cast_error: str | None = None  # set if int64->int32 cast is valid ONLY for gather
     concat_parts: tuple[_Node, ...] | None = None  # remembers gather index concatenation
     slice_info: tuple[_Node, int, int] | None = None  # (base, axis, index) before squeeze
 
@@ -1069,12 +1081,28 @@ class _NumPyroTranslator:
                             obs_val = msg["value"]
                             out_idx["__obs__"] = record_expr(obs_val)
                             obs_aval = jnp.asarray(obs_val)
+                            obs_shape = tuple(int(s) for s in obs_aval.shape)
+                            fn_shape = tuple(int(s) for s in fn.shape())
+                            try:
+                                bcast_shape = tuple(np.broadcast_shapes(obs_shape, fn_shape))
+                            except ValueError as exc:
+                                raise UnsupportedNumPyroModelError(
+                                    f"observed site {mname!r}: obs shape {obs_shape} is "
+                                    f"incompatible with distribution shape {fn_shape}"
+                                ) from exc
+                            if obs_shape != bcast_shape:
+                                raise UnsupportedNumPyroModelError(
+                                    f"observed site {mname!r}: obs shape {obs_shape} is "
+                                    f"broadcast across distribution shape {fn_shape} "
+                                    "(broadcasted observations alter likelihood multiplicity; "
+                                    f"pass an explicit array of shape {bcast_shape})"
+                                )
                             captured_sites.append(
                                 _CapturedSite(
                                     kind="observed",
                                     raw_name=mname,
                                     plates=stack,
-                                    shape=tuple(int(s) for s in obs_aval.shape),
+                                    shape=obs_shape,
                                     dtype=np.dtype(obs_aval.dtype),
                                     dist_info=cd,
                                     out_indices=out_idx,
@@ -1091,12 +1119,19 @@ class _NumPyroTranslator:
                                     f"dynamic sample site {mname!r} appeared during tracing"
                                 )
                             tval = traced_latents[mname]
+                            tval_shape = tuple(int(s) for s in tval.shape)
+                            fn_shape = tuple(int(s) for s in fn.shape())
+                            if tval_shape != fn_shape:
+                                raise UnsupportedNumPyroModelError(
+                                    f"latent site {mname!r}: sampled shape {tval_shape} does "
+                                    f"not match distribution shape {fn_shape}"
+                                )
                             captured_sites.append(
                                 _CapturedSite(
                                     kind="latent",
                                     raw_name=mname,
                                     plates=stack,
-                                    shape=tuple(int(s) for s in tval.shape),
+                                    shape=tval_shape,
                                     dtype=np.dtype(tval.dtype),
                                     dist_info=cd,
                                     out_indices=out_idx,
@@ -1275,9 +1310,41 @@ class _NumPyroTranslator:
         latent_in_dims = [latent_dim_map[num_name] for _, num_name, _, _ in self.latent_specs]
         return data_in_dims, latent_in_dims
 
+    def _validate_observed_concrete(self, site: _CapturedSite, spec: _DistSpec) -> None:
+        arr = site.obs_concrete
+        if arr is None:
+            return
+        np = self.np
+        if not _all_finite(arr):
+            raise UnsupportedNumPyroModelError(
+                f"observed site {site.raw_name!r} contains non-finite values"
+            )
+        if spec.discrete:
+            if arr.dtype.kind == "b":
+                if site.dist_info and site.dist_info.num_family not in (
+                    "bernoulli",
+                    "bernoulli_logit",
+                ):
+                    raise UnsupportedNumPyroModelError(
+                        f"observed site {site.raw_name!r}: boolean observations are not "
+                        f"supported for {site.dist_info.num_family!r}"
+                    )
+            elif arr.dtype.kind == "f":
+                if not np.all(arr == np.floor(arr)):
+                    raise UnsupportedNumPyroModelError(
+                        f"observed site {site.raw_name!r}: discrete distribution "
+                        f"{site.dist_info.num_family if site.dist_info else ''!r} requires "
+                        "integer observations, got non-integer float value(s)"
+                    )
+            elif arr.dtype.kind not in ("i", "u"):
+                raise UnsupportedNumPyroModelError(
+                    f"observed site {site.raw_name!r}: unsupported discrete obs dtype {arr.dtype}"
+                )
+
     def _register_observed_data(self, site: _CapturedSite, dims: tuple[str, ...]) -> str:
         assert site.dist_info is not None
         spec = _NUM_DISTS[site.dist_info.num_family]
+        self._validate_observed_concrete(site, spec)
         if site.obs_arg_name is not None:
             data_num_name = self.name_map[site.obs_arg_name]
             if data_num_name in self.var_dims and self.var_dims[data_num_name] != dims:
@@ -1298,10 +1365,6 @@ class _NumPyroTranslator:
         self.var_dims[data_num_name] = dims
         self.data_types[data_num_name] = Int if spec.discrete else Real
         if site.obs_concrete is not None:
-            if not _all_finite(site.obs_concrete):
-                raise UnsupportedNumPyroModelError(
-                    f"observed site {site.raw_name!r} contains non-finite values"
-                )
             self.raw_data_arrays[data_num_name] = site.obs_concrete
         return data_num_name
 
@@ -1466,6 +1529,12 @@ class _NumPyroTranslator:
         out_shape = tuple(int(s) for s in out_aval.shape) if out_aval is not None else ()
         out_dtype = np.dtype(out_aval.dtype) if out_aval is not None else np.dtype(np.float64)
 
+        # Reject any gather-only narrowing cast that escapes into a non-gather primitive!
+        if prim not in ("broadcast_in_dim", "concatenate", "gather"):
+            for node in ins:
+                if node.gather_only_cast_error is not None:
+                    raise UnsupportedNumPyroModelError(node.gather_only_cast_error)
+
         # ---- Control flow & unsupported ops (explicit rejections)
         if prim in ("cond", "scan", "while", "switch", "pcall", "pure_callback", "io_callback"):
             raise UnsupportedNumPyroModelError(
@@ -1476,48 +1545,65 @@ class _NumPyroTranslator:
         if prim in ("jit", "pjit", "xla_call", "custom_jvp_call", "custom_vjp_call"):
             return self._eval_composite(prim, ins, params, outvars)
 
-        # ---- Type conversion
+        # ---- Type conversion (strict `from_pymc()` cast soundness contract)
         if prim == "convert_element_type":
             x = ins[0]
             new_dt = np.dtype(params["new_dtype"])
             old_dt = x.dtype
-            # Allow JAX's internal int64->int32 cast ONLY when it wraps a gather index norm
-            if x.is_jax_index_norm_of is not None and new_dt.kind == "i":
+            if x.const_val is not None:
+                with np.errstate(all="ignore"):
+                    casted = x.const_val.astype(new_dt)
+                return [self._const_node(casted)]
+            # Allow JAX's internal int64->int32 cast ONLY when it wraps a gather index norm;
+            # any use outside `gather` raises `gather_only_cast_error`!
+            if x.is_jax_index_norm_of is not None and old_dt.kind == "i" and new_dt == np.dtype(np.int32):
                 return [
                     _Node(
                         expr=x.expr,
                         shape=x.shape,
                         dims=x.dims,
                         dtype=new_dt,
-                        const_val=x.const_val.astype(new_dt) if x.const_val is not None else None,
+                        const_val=None,
                         is_jax_index_norm_of=x.is_jax_index_norm_of,
                         index_norm_size=x.index_norm_size,
+                        gather_only_cast_error=(
+                            f"narrowing or value-changing cast from {old_dt} to {new_dt} is not supported"
+                        ),
                     )
                 ]
-            if x.const_val is not None:
-                casted = x.const_val.astype(new_dt)
-                return [self._const_node(casted)]
-            # Safe widening casts (int -> float, int32 -> int64, float32 -> float64)
             if old_dt == new_dt:
                 return [x]
             if old_dt.kind == "b":
                 raise UnsupportedNumPyroModelError(
                     f"cast from boolean to {new_dt} is not supported"
                 )
-            if new_dt.kind == "f" and old_dt.kind in ("i", "u"):
-                return [_Node(x.expr, x.shape, x.dims, new_dt)]
-            if new_dt.kind == "f" and old_dt.kind == "f" and new_dt.itemsize >= old_dt.itemsize:
-                return [_Node(x.expr, x.shape, x.dims, new_dt)]
-            if new_dt.kind == "i" and old_dt.kind == "i" and new_dt.itemsize >= old_dt.itemsize:
-                return [_Node(x.expr, x.shape, x.dims, new_dt)]
-            raise UnsupportedNumPyroModelError(
-                f"narrowing or value-changing cast from {old_dt} to {new_dt} is not supported"
-            )
+            if not np.can_cast(old_dt, new_dt, "safe"):
+                raise UnsupportedNumPyroModelError(
+                    f"narrowing or value-changing cast from {old_dt} to {new_dt} is not supported"
+                )
+            # `np.can_cast(int64, float64, 'safe')` is True in NumPy, but float64 only represents
+            # integers up to 2^53 exactly. Verify concrete int64 data arguments stay within 2^53.
+            if old_dt == np.dtype(np.int64) and new_dt == np.dtype(np.float64) and _is_op(x.expr, "ref"):
+                raw_arr = self.raw_data_arrays.get(str(x.expr.name))
+                if raw_arr is not None and np.any(np.abs(raw_arr) > (1 << 53)):
+                    raise UnsupportedNumPyroModelError(
+                        f"cast of int64 data {x.expr.name!r} with magnitude > 2^53 to float64 "
+                        "loses precision"
+                    )
+            return [_Node(x.expr, x.shape, x.dims, new_dt)]
 
         # ---- Broadcasting
         if prim == "broadcast_in_dim":
             x = ins[0]
             bdims = tuple(int(d) for d in params["broadcast_dimensions"])
+            keep_gather_meta = (
+                x.is_jax_index_norm_of is not None
+                and len(out_shape) == len(x.shape) + 1
+                and out_shape[-1] == 1
+                and bdims == tuple(range(len(x.shape)))
+            )
+            if x.gather_only_cast_error is not None and not keep_gather_meta:
+                raise UnsupportedNumPyroModelError(x.gather_only_cast_error)
             new_dims: list[str | None] = [None] * len(out_shape)
             for src_ax, dst_ax in enumerate(bdims):
                 src_dim = x.dims[src_ax]
@@ -1542,8 +1628,9 @@ class _NumPyroTranslator:
                     dims=tuple(new_dims),
                     dtype=out_dtype,
                     const_val=cval,
-                    is_jax_index_norm_of=x.is_jax_index_norm_of if len(out_shape) == len(x.shape) + 1 and out_shape[-1] == 1 else None,
-                    index_norm_size=x.index_norm_size if len(out_shape) == len(x.shape) + 1 and out_shape[-1] == 1 else None,
+                    is_jax_index_norm_of=x.is_jax_index_norm_of if keep_gather_meta else None,
+                    index_norm_size=x.index_norm_size if keep_gather_meta else None,
+                    gather_only_cast_error=x.gather_only_cast_error if keep_gather_meta else None,
                 )
             ]
 
@@ -1700,26 +1787,19 @@ class _NumPyroTranslator:
                     f"select_n with {len(ins)} operands is not supported"
                 )
             pred, on_false, on_true = ins
-            # Detect JAX's canonical negative-index wraparound normalization:
-            # select_n(lt(idx, 0), idx, add(idx, size))
+            # ALWAYS preserve the genuine `select(...)` expression! Attach index-normalization
+            # provenance ONLY as passive metadata consumed strictly by `_eval_gather`.
             norm_match = self._match_index_norm(pred, on_false, on_true)
-            if norm_match is not None:
-                orig_idx, dim_size = norm_match
-                return [
-                    _Node(
-                        expr=orig_idx.expr,
-                        shape=orig_idx.shape,
-                        dims=orig_idx.dims,
-                        dtype=orig_idx.dtype,
-                        const_val=orig_idx.const_val,
-                        is_jax_index_norm_of=orig_idx,
-                        index_norm_size=dim_size,
-                    )
-                ]
             merged_dims = self._align_elementwise([pred, on_true, on_false], out_shape)
-            p_n = self._lift_const_array(pred, _named_dims(merged_dims) if _is_op(pred.expr, "const_array") else None)
-            t_n = self._lift_const_array(on_true, _named_dims(merged_dims) if _is_op(on_true.expr, "const_array") else None)
-            f_n = self._lift_const_array(on_false, _named_dims(merged_dims) if _is_op(on_false.expr, "const_array") else None)
+            p_n = self._lift_const_array(
+                pred, _named_dims(merged_dims) if _is_op(pred.expr, "const_array") else None
+            )
+            t_n = self._lift_const_array(
+                on_true, _named_dims(merged_dims) if _is_op(on_true.expr, "const_array") else None
+            )
+            f_n = self._lift_const_array(
+                on_false, _named_dims(merged_dims) if _is_op(on_false.expr, "const_array") else None
+            )
             cval = (
                 np.where(pred.const_val, on_true.const_val, on_false.const_val)
                 if pred.const_val is not None
@@ -1734,6 +1814,8 @@ class _NumPyroTranslator:
                     dims=merged_dims,
                     dtype=out_dtype,
                     const_val=cval,
+                    is_jax_index_norm_of=norm_match[0] if norm_match is not None else None,
+                    index_norm_size=norm_match[1] if norm_match is not None else None,
                 )
             ]
 
@@ -1767,6 +1849,11 @@ class _NumPyroTranslator:
                 cnode = self._const_node(cval)
                 cnode.dims = merged_dims
                 return [cnode]
+            if self.jax.config.jax_enable_x64 and out_dtype == np.dtype(np.float32):
+                raise UnsupportedNumPyroModelError(
+                    f"float32 arithmetic ({prim!r}) is not supported when jax_enable_x64=True; "
+                    "use float64 inputs and constants"
+                )
             if _is_op(lhs.expr, "const_array"):
                 lhs = self._lift_const_array(
                     lhs, tuple(d for d in merged_dims if d is not None) if len(lhs.shape) == len(_named_dims(merged_dims)) else None
@@ -1831,6 +1918,11 @@ class _NumPyroTranslator:
                 cnode = self._const_node(cval)
                 cnode.dims = x.dims
                 return [cnode]
+            if self.jax.config.jax_enable_x64 and out_dtype == np.dtype(np.float32):
+                raise UnsupportedNumPyroModelError(
+                    f"float32 arithmetic ({prim!r}) is not supported when jax_enable_x64=True; "
+                    "use float64 inputs and constants"
+                )
             x = self._lift_const_array(x)
             return [_Node(_SymExpr(sym_op, (x.expr,)), out_shape, x.dims, out_dtype)]
 
@@ -1872,6 +1964,382 @@ class _NumPyroTranslator:
             f"unsupported JAX primitive {prim!r} (params={list(params.keys())})"
         )
 
+    @staticmethod
+    def _is_lit(atom: Any, value: float) -> bool:
+        return hasattr(atom, "val") and float(atom.val) == value
+
+    def _match_diag_jaxpr(self, jaxpr: Any, in_node: _Node, out_shape: tuple[int, ...]) -> bool:
+        """Prove wire-by-wire that `jaxpr` computes `jnp.diag(v, k=0)` on a 1D vector `v`."""
+        if len(jaxpr.invars) != 1 or len(jaxpr.outvars) != 1:
+            return False
+        if len(in_node.shape) != 1 or len(out_shape) != 2 or out_shape[0] != out_shape[1]:
+            return False
+        v_var = jaxpr.invars[0]
+        n = in_node.shape[0]
+        eqns = self._live_eqns(jaxpr)
+        # Expected JAX _diag structure on 1D vector:
+        # 1. Optional pad(v, ((0,0,0),), 0)
+        # 2. i0 = iota[dim=0, shape=(n,n)], i1 = iota[dim=1, shape=(n,n)]
+        # 3. i0k = add(i0, k)  (if k != 0, explicitly reject as non-zero offset!)
+        # 4. mask = eq(i0k, i1)
+        # 5. vb = broadcast_in_dim[bdims=(0,)](padded_v)
+        # 6. out = _where(mask, vb, 0.0) or select_n(mask, 0.0, vb)
+        v_cur = v_var
+        iota0 = None
+        iota1 = None
+        i0_shifted = None
+        mask_var = None
+        vb_var = None
+        out_var = None
+        for eqn in eqns:
+            p = eqn.primitive.name
+            if p == "pad" and eqn.invars[0] is v_cur and self._is_lit(eqn.invars[1], 0.0):
+                cfg = eqn.params.get("padding_config")
+                if cfg == ((0, 0, 0),):
+                    v_cur = eqn.outvars[0]
+                    continue
+                return False
+            if p == "iota" and tuple(eqn.params.get("shape", ())) == (n, n):
+                dim = int(eqn.params.get("dimension", -1))
+                if dim == 0 and iota0 is None:
+                    iota0 = eqn.outvars[0]
+                    continue
+                if dim == 1 and iota1 is None:
+                    iota1 = eqn.outvars[0]
+                    continue
+                return False
+            if p == "add" and iota0 is not None and eqn.invars[0] is iota0 and hasattr(eqn.invars[1], "val"):
+                k = int(eqn.invars[1].val)
+                if k != 0:
+                    raise UnsupportedNumPyroModelError(
+                        f"jnp.diag with non-zero offset k={k} is not supported"
+                    )
+                i0_shifted = eqn.outvars[0]
+                continue
+            if p == "eq" and eqn.invars[0] in (iota0, i0_shifted) and eqn.invars[1] is iota1:
+                mask_var = eqn.outvars[0]
+                continue
+            if (
+                p == "broadcast_in_dim"
+                and eqn.invars[0] is v_cur
+                and tuple(eqn.params.get("broadcast_dimensions", ())) == (0,)
+            ):
+                vb_var = eqn.outvars[0]
+                continue
+            if p in ("jit", "pjit") and mask_var is not None and vb_var is not None:
+                if (
+                    len(eqn.invars) == 3
+                    and eqn.invars[0] is mask_var
+                    and eqn.invars[1] is vb_var
+                    and self._is_lit(eqn.invars[2], 0.0)
+                ):
+                    sub = eqn.params.get("jaxpr")
+                    sub_jx = getattr(sub, "jaxpr", sub)
+                    if sub_jx is not None and self._match_where_jaxpr(sub_jx):
+                        out_var = eqn.outvars[0]
+                        continue
+                return False
+            if (
+                p == "select_n"
+                and mask_var is not None
+                and vb_var is not None
+                and len(eqn.invars) == 3
+                and eqn.invars[0] is mask_var
+                and self._is_lit(eqn.invars[1], 0.0)
+                and eqn.invars[2] is vb_var
+            ):
+                out_var = eqn.outvars[0]
+                continue
+            return False
+        return out_var is jaxpr.outvars[0] and mask_var is not None and vb_var is not None
+
+    def _match_where_jaxpr(self, jaxpr: Any) -> bool:
+        """Prove wire-by-wire that `jaxpr(cond, x, y)` computes `select_n(cond, y, x)`."""
+        if len(jaxpr.invars) != 3 or len(jaxpr.outvars) != 1:
+            return False
+        c_var, x_var, y_var = jaxpr.invars
+        eqns = self._live_eqns(jaxpr)
+        c_cur, x_cur, y_cur = c_var, x_var, y_var
+        out_var = None
+        for eqn in eqns:
+            p = eqn.primitive.name
+            if p == "broadcast_in_dim":
+                if eqn.invars[0] is c_cur:
+                    c_cur = eqn.outvars[0]
+                    continue
+                if eqn.invars[0] is x_cur:
+                    x_cur = eqn.outvars[0]
+                    continue
+                if eqn.invars[0] is y_cur:
+                    y_cur = eqn.outvars[0]
+                    continue
+                return False
+            if (
+                p == "select_n"
+                and len(eqn.invars) == 3
+                and eqn.invars[0] is c_cur
+                and eqn.invars[1] is y_cur
+                and eqn.invars[2] is x_cur
+            ):
+                out_var = eqn.outvars[0]
+                continue
+            return False
+        return out_var is jaxpr.outvars[0]
+
+    def _match_softmax_jaxpr(self, jaxpr: Any) -> tuple[int, ...] | None:
+        """Prove wire-by-wire that `jaxpr(x)` computes `exp(x - max(x)) / sum(exp(x - max(x)))`."""
+        if len(jaxpr.invars) != 1 or len(jaxpr.outvars) != 1:
+            return None
+        x_var = jaxpr.invars[0]
+        eqns = self._live_eqns(jaxpr)
+        rm_var = None
+        axes: tuple[int, ...] | None = None
+        bm_var = None
+        sub_var = None
+        exp_var = None
+        rs_var = None
+        bs_var = None
+        out_var = None
+        for eqn in eqns:
+            p = eqn.primitive.name
+            if p == "reduce_max" and eqn.invars[0] is x_var and rm_var is None:
+                axes = tuple(int(a) for a in eqn.params["axes"])
+                rm_var = eqn.outvars[0]
+                continue
+            if (
+                p == "max"
+                and rm_var is not None
+                and bm_var is None
+                and (
+                    (eqn.invars[0] is rm_var and hasattr(eqn.invars[1], "val") and float(eqn.invars[1].val) == float("-inf"))
+                    or (eqn.invars[1] is rm_var and hasattr(eqn.invars[0], "val") and float(eqn.invars[0].val) == float("-inf"))
+                )
+            ):
+                rm_var = eqn.outvars[0]
+                continue
+            if p == "broadcast_in_dim" and rm_var is not None and eqn.invars[0] is rm_var and bm_var is None:
+                bm_var = eqn.outvars[0]
+                continue
+            if p == "sub" and bm_var is not None and eqn.invars[0] is x_var and eqn.invars[1] is bm_var and sub_var is None:
+                sub_var = eqn.outvars[0]
+                continue
+            if p == "exp" and sub_var is not None and eqn.invars[0] is sub_var and exp_var is None:
+                exp_var = eqn.outvars[0]
+                continue
+            if p == "reduce_sum" and exp_var is not None and eqn.invars[0] is exp_var and rs_var is None:
+                if tuple(int(a) for a in eqn.params["axes"]) != axes:
+                    return None
+                rs_var = eqn.outvars[0]
+                continue
+            if p == "broadcast_in_dim" and rs_var is not None and eqn.invars[0] is rs_var and bs_var is None:
+                bs_var = eqn.outvars[0]
+                continue
+            if p == "div" and exp_var is not None and bs_var is not None and eqn.invars[0] is exp_var and eqn.invars[1] is bs_var:
+                out_var = eqn.outvars[0]
+                continue
+            return None
+        if out_var is jaxpr.outvars[0] and axes is not None:
+            return axes
+        return None
+
+    def _match_logaddexp_jaxpr(self, jaxpr: Any) -> bool:
+        """Prove wire-by-wire that `jaxpr(a, b)` computes exact `logaddexp(a, b)`."""
+        if len(jaxpr.invars) != 2 or len(jaxpr.outvars) != 1:
+            return False
+        a_var, b_var = jaxpr.invars
+        eqns = self._live_eqns(jaxpr)
+        m_var = d_var = nan_var = s_var = abs_var = neg_var = exp_var = log1p_var = add_var = out_var = None
+        for eqn in eqns:
+            p = eqn.primitive.name
+            if p == "max" and eqn.invars == [a_var, b_var] and m_var is None:
+                m_var = eqn.outvars[0]
+            elif p == "sub" and eqn.invars == [a_var, b_var] and d_var is None:
+                d_var = eqn.outvars[0]
+            elif p == "ne" and d_var is not None and eqn.invars == [d_var, d_var] and nan_var is None:
+                nan_var = eqn.outvars[0]
+            elif p == "add" and eqn.invars == [a_var, b_var] and s_var is None:
+                s_var = eqn.outvars[0]
+            elif p == "abs" and d_var is not None and eqn.invars == [d_var] and abs_var is None:
+                abs_var = eqn.outvars[0]
+            elif p == "neg" and abs_var is not None and eqn.invars == [abs_var] and neg_var is None:
+                neg_var = eqn.outvars[0]
+            elif p == "exp" and neg_var is not None and eqn.invars == [neg_var] and exp_var is None:
+                exp_var = eqn.outvars[0]
+            elif p == "log1p" and exp_var is not None and eqn.invars == [exp_var] and log1p_var is None:
+                log1p_var = eqn.outvars[0]
+            elif p == "add" and m_var is not None and log1p_var is not None and eqn.invars == [m_var, log1p_var] and add_var is None:
+                add_var = eqn.outvars[0]
+            elif p == "select_n" and nan_var is not None and add_var is not None and s_var is not None and eqn.invars == [nan_var, add_var, s_var]:
+                out_var = eqn.outvars[0]
+            else:
+                return False
+        return out_var is jaxpr.outvars[0]
+
+    def _match_relu_jaxpr(self, jaxpr: Any) -> bool:
+        """Prove wire-by-wire that `jaxpr(x)` computes `max(x, 0.0)`."""
+        if len(jaxpr.invars) != 1 or len(jaxpr.outvars) != 1:
+            return False
+        eqns = self._live_eqns(jaxpr)
+        if len(eqns) == 1 and eqns[0].primitive.name in ("jit", "pjit"):
+            if eqns[0].invars == [jaxpr.invars[0]] and eqns[0].outvars == [jaxpr.outvars[0]]:
+                sub = eqns[0].params.get("jaxpr")
+                sub_jx = getattr(sub, "jaxpr", sub)
+                return sub_jx is not None and self._match_relu_jaxpr(sub_jx)
+            return False
+        if len(eqns) == 1 and eqns[0].primitive.name == "max":
+            x_var = jaxpr.invars[0]
+            iv = eqns[0].invars
+            return (
+                eqns[0].outvars == [jaxpr.outvars[0]]
+                and (
+                    (iv[0] is x_var and self._is_lit(iv[1], 0.0))
+                    or (iv[1] is x_var and self._is_lit(iv[0], 0.0))
+                )
+            )
+        return False
+
+    def _match_logsumexp_jaxpr(self, jaxpr: Any) -> tuple[int, ...] | None:
+        """Prove wire-by-wire that `jaxpr(x)` computes exact `logsumexp(x, axis=A)`."""
+        if len(jaxpr.invars) != 1 or len(jaxpr.outvars) != 1:
+            return None
+        x_var = jaxpr.invars[0]
+        eqns = self._live_eqns(jaxpr)
+        axes: tuple[int, ...] | None = None
+        rm_var = max_var = fin_var = sel_var = sg_var = bcast_var = sub_var = exp_var = rs_var = abs_var = log_var = out_var = None
+        for eqn in eqns:
+            p = eqn.primitive.name
+            if p == "reduce_max" and eqn.invars == [x_var] and rm_var is None:
+                axes = tuple(int(a) for a in eqn.params["axes"])
+                rm_var = eqn.outvars[0]
+            elif (
+                p == "max"
+                and rm_var is not None
+                and max_var is None
+                and (
+                    (eqn.invars[0] is rm_var and hasattr(eqn.invars[1], "val") and float(eqn.invars[1].val) == float("-inf"))
+                    or (eqn.invars[1] is rm_var and hasattr(eqn.invars[0], "val") and float(eqn.invars[0].val) == float("-inf"))
+                )
+            ):
+                max_var = eqn.outvars[0]
+            elif p == "is_finite" and max_var is not None and eqn.invars == [max_var] and fin_var is None:
+                fin_var = eqn.outvars[0]
+            elif p == "select_n" and fin_var is not None and max_var is not None and len(eqn.invars) == 3 and eqn.invars[0] is fin_var and self._is_lit(eqn.invars[1], 0.0) and eqn.invars[2] is max_var:
+                sel_var = eqn.outvars[0]
+            elif p == "stop_gradient" and sel_var is not None and eqn.invars == [sel_var]:
+                sg_var = eqn.outvars[0]
+            elif p == "broadcast_in_dim" and eqn.invars == [sg_var if sg_var is not None else sel_var] and bcast_var is None:
+                bcast_var = eqn.outvars[0]
+            elif p == "sub" and bcast_var is not None and eqn.invars == [x_var, bcast_var] and sub_var is None:
+                sub_var = eqn.outvars[0]
+            elif p == "exp" and sub_var is not None and eqn.invars == [sub_var] and exp_var is None:
+                exp_var = eqn.outvars[0]
+            elif p == "reduce_sum" and exp_var is not None and eqn.invars == [exp_var] and rs_var is None:
+                if tuple(int(a) for a in eqn.params["axes"]) != axes:
+                    return None
+                rs_var = eqn.outvars[0]
+            elif p == "abs" and rs_var is not None and eqn.invars == [rs_var] and abs_var is None:
+                abs_var = eqn.outvars[0]
+            elif p == "log" and eqn.invars == [abs_var if abs_var is not None else rs_var] and log_var is None:
+                log_var = eqn.outvars[0]
+            elif p == "add" and log_var is not None and eqn.invars in ([log_var, sg_var], [sg_var, log_var], [log_var, sel_var], [sel_var, log_var]):
+                out_var = eqn.outvars[0]
+            else:
+                return None
+        if out_var is jaxpr.outvars[0] and axes is not None:
+            return axes
+        return None
+
+    def _match_logit_jaxpr(self, jaxpr: Any) -> bool:
+        """Prove wire-by-wire that `jaxpr(p)` computes JAX's exact piecewise `logit(p)`."""
+        if len(jaxpr.invars) != 1 or len(jaxpr.outvars) != 1:
+            return False
+        o_var = jaxpr.invars[0]
+        eqns = self._live_eqns(jaxpr)
+        # Verify every single eqn in JAX's `_logit` implementation!
+        if len(eqns) != 18:
+            return False
+
+        def is_where(e: Any, cond: Any, tv: Any, fv: Any) -> bool:
+            if e.primitive.name in ("jit", "pjit") and e.invars == [cond, tv, fv]:
+                sub = e.params.get("jaxpr")
+                sub_jx = getattr(sub, "jaxpr", sub)
+                return sub_jx is not None and self._match_where_jaxpr(sub_jx)
+            return e.primitive.name == "select_n" and e.invars == [cond, fv, tv]
+
+        e = eqns
+        # 0: p = lt(o, 0.5)
+        if not (e[0].primitive.name == "lt" and e[0].invars[0] is o_var and self._is_lit(e[0].invars[1], 0.5)):
+            return False
+        p_var = e[0].outvars[0]
+        # 1: q = sub(1.0, o)
+        if not (e[1].primitive.name == "sub" and self._is_lit(e[1].invars[0], 1.0) and e[1].invars[1] is o_var):
+            return False
+        q_var = e[1].outvars[0]
+        # 2: r = where(p, o, q)
+        if not is_where(e[2], p_var, o_var, q_var):
+            return False
+        r_var = e[2].outvars[0]
+        # 3: s = sub(0.5, o)
+        if not (e[3].primitive.name == "sub" and self._is_lit(e[3].invars[0], 0.5) and e[3].invars[1] is o_var):
+            return False
+        s_var = e[3].outvars[0]
+        # 4: t = sub(o, 0.5)
+        if not (e[4].primitive.name == "sub" and e[4].invars[0] is o_var and self._is_lit(e[4].invars[1], 0.5)):
+            return False
+        t_var = e[4].outvars[0]
+        # 5: u = where(p, s, t)
+        if not is_where(e[5], p_var, s_var, t_var):
+            return False
+        u_var = e[5].outvars[0]
+        # 6: v = le(u, 0.25)
+        if not (e[6].primitive.name == "le" and e[6].invars[0] is u_var and self._is_lit(e[6].invars[1], 0.25)):
+            return False
+        v_var = e[6].outvars[0]
+        # 7: w = mul(2.0, u)
+        if not (e[7].primitive.name == "mul" and self._is_lit(e[7].invars[0], 2.0) and e[7].invars[1] is u_var):
+            return False
+        w_var = e[7].outvars[0]
+        # 8: x = div(w, r)
+        if not (e[8].primitive.name == "div" and e[8].invars == [w_var, r_var]):
+            return False
+        x_var = e[8].outvars[0]
+        # 9: y = neg(r)
+        if not (e[9].primitive.name == "neg" and e[9].invars == [r_var]):
+            return False
+        y_var = e[9].outvars[0]
+        # 10: z = where(v, x, y)
+        if not is_where(e[10], v_var, x_var, y_var):
+            return False
+        z_var = e[10].outvars[0]
+        # 11: ba = log1p(z)
+        if not (e[11].primitive.name == "log1p" and e[11].invars == [z_var]):
+            return False
+        ba_var = e[11].outvars[0]
+        # 12: bb = neg(ba)
+        if not (e[12].primitive.name == "neg" and e[12].invars == [ba_var]):
+            return False
+        bb_var = e[12].outvars[0]
+        # 13: bc = log(r)
+        if not (e[13].primitive.name == "log" and e[13].invars == [r_var]):
+            return False
+        bc_var = e[13].outvars[0]
+        # 14: bd = sub(bc, ba)
+        if not (e[14].primitive.name == "sub" and e[14].invars == [bc_var, ba_var]):
+            return False
+        bd_var = e[14].outvars[0]
+        # 15: be = where(v, bb, bd)
+        if not is_where(e[15], v_var, bb_var, bd_var):
+            return False
+        be_var = e[15].outvars[0]
+        # 16: bf = neg(be)
+        if not (e[16].primitive.name == "neg" and e[16].invars == [be_var]):
+            return False
+        bf_var = e[16].outvars[0]
+        # 17: bg = where(p, be, bf)
+        if not is_where(e[17], p_var, be_var, bf_var):
+            return False
+        return e[17].outvars[0] is jaxpr.outvars[0]
+
     def _eval_composite(
         self,
         prim: str,
@@ -1880,34 +2348,32 @@ class _NumPyroTranslator:
         outvars: list[Any],
     ) -> list[_Node]:
         np = self.np
-        name = str(params.get("name", ""))
         sub_closed = params.get("jaxpr") or params.get("call_jaxpr")
+        if sub_closed is None:
+            raise UnsupportedNumPyroModelError(
+                f"unsupported composite JAX call {prim!r}"
+            )
+        inner_jaxpr = getattr(sub_closed, "jaxpr", sub_closed)
+        inner_consts = getattr(sub_closed, "consts", ())
         out_aval = outvars[0].aval if outvars else None
         out_shape = tuple(int(s) for s in out_aval.shape) if out_aval is not None else ()
         out_dtype = np.dtype(out_aval.dtype) if out_aval is not None else np.dtype(np.float64)
 
-        # ---- Recognized high-level JAX library composites
-        # Structural softmax detection inside `custom_jvp_call` (JAX 0.12 omits `name` from params).
-        if prim == "custom_jvp_call" and len(ins) == 1 and sub_closed is not None:
-            inner_jaxpr = getattr(sub_closed, "jaxpr", sub_closed)
-            inner_eqns = list(getattr(inner_jaxpr, "eqns", ()))
-            prim_seq = [e.primitive.name for e in inner_eqns]
-            if (
-                "reduce_max" in prim_seq
-                and "exp" in prim_seq
-                and "reduce_sum" in prim_seq
-                and "div" in prim_seq
-                and prim_seq[-1] == "div"
-            ):
-                rmax = next(e for e in inner_eqns if e.primitive.name == "reduce_max")
-                rsum = next(e for e in inner_eqns if e.primitive.name == "reduce_sum")
-                max_axes = tuple(int(a) for a in rmax.params["axes"])
-                sum_axes = tuple(int(a) for a in rsum.params["axes"])
-                if max_axes == sum_axes:
+        if prim == "custom_vjp_call":
+            raise UnsupportedNumPyroModelError(
+                "custom_vjp_call is not supported (cannot guarantee exact derivative equivalence)"
+            )
+
+        # ---- Exact structural dataflow verification for `custom_jvp_call` (NEVER by name!)
+        if prim == "custom_jvp_call":
+            if len(ins) == 1:
+                # 1. Exact softmax
+                sm_axes = self._match_softmax_jaxpr(inner_jaxpr)
+                if sm_axes is not None:
                     x = ins[0]
-                    if max_axes != (len(x.shape) - 1,):
+                    if sm_axes != (len(x.shape) - 1,):
                         raise UnsupportedNumPyroModelError(
-                            f"jax.nn.softmax over axis {max_axes} is not supported; "
+                            f"jax.nn.softmax over axis {sm_axes} is not supported; "
                             "only the last axis (-1) is supported"
                         )
                     if not x.dims or x.dims[-1] is None:
@@ -1917,72 +2383,71 @@ class _NumPyroTranslator:
                     x = self._lift_const_array(x)
                     return [_Node(_SymExpr("softmax", (x.expr,)), out_shape, x.dims, out_dtype)]
 
-        if name == "softplus" and len(ins) == 1:
-            x = ins[0]
-            if x.const_val is not None:
-                cval = np.logaddexp(x.const_val.astype(np.float64), 0.0)
-                cnode = self._const_node(np.asarray(cval, dtype=out_dtype))
-                cnode.dims = x.dims
-                return [cnode]
-            x = self._lift_const_array(x)
-            return [_Node(_SymExpr("softplus", (x.expr,)), out_shape, x.dims, out_dtype)]
+                # 2. Exact relu
+                if self._match_relu_jaxpr(inner_jaxpr):
+                    x = ins[0]
+                    if x.const_val is not None:
+                        cval = np.maximum(x.const_val, 0.0)
+                        cnode = self._const_node(np.asarray(cval, dtype=out_dtype))
+                        cnode.dims = x.dims
+                        return [cnode]
+                    x = self._lift_const_array(x)
+                    return [_Node(_SymExpr("relu", (x.expr,)), out_shape, x.dims, out_dtype)]
 
-        if name in ("logit", "_logit") and len(ins) == 1:
-            x = ins[0]
-            if x.const_val is not None:
-                with np.errstate(all="ignore"):
-                    p = x.const_val.astype(np.float64)
-                    cval = np.log(p / (1.0 - p))
-                cnode = self._const_node(np.asarray(cval, dtype=out_dtype))
-                cnode.dims = x.dims
-                return [cnode]
-            x = self._lift_const_array(x)
-            return [_Node(_SymExpr("logit", (x.expr,)), out_shape, x.dims, out_dtype)]
-
-        if name in ("softmax", "_softmax") and len(ins) == 1:
-            # Verify the softmax axis is strictly the last axis (inspect nested jaxprs too)!
-            def find_reduce_max_axes(jx: Any) -> tuple[int, ...] | None:
-                for eqn in getattr(jx, "eqns", ()):
-                    if eqn.primitive.name == "reduce_max":
-                        return tuple(int(a) for a in eqn.params["axes"])
-                    sub = eqn.params.get("jaxpr") or eqn.params.get("call_jaxpr")
-                    if sub is not None:
-                        found = find_reduce_max_axes(getattr(sub, "jaxpr", sub))
-                        if found is not None:
-                            return found
-                return None
-
-            inner_jaxpr = getattr(sub_closed, "jaxpr", sub_closed)
-            red_axes = find_reduce_max_axes(inner_jaxpr)
-            x = ins[0]
-            if red_axes != (len(x.shape) - 1,):
-                raise UnsupportedNumPyroModelError(
-                    f"jax.nn.softmax over axis {red_axes} is not supported; only the last axis (-1) is supported"
-                )
-            if not x.dims or x.dims[-1] is None:
-                raise UnsupportedNumPyroModelError(
-                    "jax.nn.softmax requires a named last dimension"
-                )
-            x = self._lift_const_array(x)
-            return [_Node(_SymExpr("softmax", (x.expr,)), out_shape, x.dims, out_dtype)]
-
-        if name == "_diag" and len(ins) == 1:
-            x = ins[0]
-            # Only 1D vector -> 2D diagonal matrix with k=0 is supported!
-            if len(x.shape) != 1 or len(out_shape) != 2 or out_shape[0] != out_shape[1]:
-                raise UnsupportedNumPyroModelError(
-                    f"jnp.diag on shape {x.shape} -> {out_shape} is not supported "
-                    "(only 1D vector -> main diagonal 2D matrix is supported)"
-                )
-            # Check k == 0 in inner jaxpr (iota + k == iota)
-            inner_jaxpr = getattr(sub_closed, "jaxpr", sub_closed)
-            for eqn in getattr(inner_jaxpr, "eqns", ()):
-                if eqn.primitive.name == "add" and len(eqn.invars) == 2:
-                    rhs_atom = eqn.invars[1]
-                    if hasattr(rhs_atom, "val") and int(rhs_atom.val) != 0:
+                # 3. Exact logsumexp
+                lse_axes = self._match_logsumexp_jaxpr(inner_jaxpr)
+                if lse_axes is not None:
+                    x = ins[0]
+                    if lse_axes != (len(x.shape) - 1,):
                         raise UnsupportedNumPyroModelError(
-                            f"jnp.diag with non-zero offset k={int(rhs_atom.val)} is not supported"
+                            f"logsumexp over non-trailing axis {lse_axes} is not supported"
                         )
+                    if not x.dims or x.dims[-1] is None:
+                        raise UnsupportedNumPyroModelError(
+                            "logsumexp requires a named last dimension"
+                        )
+                    x = self._lift_const_array(x)
+                    return [_Node(_SymExpr("log_sum_exp", (x.expr,)), out_shape, x.dims[:-1], out_dtype)]
+
+                # 4. Exact logit
+                if self._match_logit_jaxpr(inner_jaxpr):
+                    x = ins[0]
+                    if x.const_val is not None:
+                        with np.errstate(all="ignore"):
+                            p = x.const_val.astype(np.float64)
+                            cval = np.log(p / (1.0 - p))
+                        cnode = self._const_node(np.asarray(cval, dtype=out_dtype))
+                        cnode.dims = x.dims
+                        return [cnode]
+                    x = self._lift_const_array(x)
+                    return [_Node(_SymExpr("logit", (x.expr,)), out_shape, x.dims, out_dtype)]
+
+            elif len(ins) == 2 and self._match_logaddexp_jaxpr(inner_jaxpr):
+                # Exact logaddexp(a, b): when one operand is constant 0.0, this is exact softplus!
+                a, b = ins[0], ins[1]
+                ac = _constant_scalar(a.const_val)
+                bc = _constant_scalar(b.const_val)
+                if a.const_val is not None and b.const_val is not None:
+                    cval = np.logaddexp(a.const_val.astype(np.float64), b.const_val.astype(np.float64))
+                    cnode = self._const_node(np.asarray(cval, dtype=out_dtype))
+                    cnode.dims = self._align_elementwise([a, b], out_shape)
+                    return [cnode]
+                if bc == 0.0 and b.shape == ():
+                    a = self._lift_const_array(a)
+                    return [_Node(_SymExpr("softplus", (a.expr,)), out_shape, a.dims, out_dtype)]
+                if ac == 0.0 and a.shape == ():
+                    b = self._lift_const_array(b)
+                    return [_Node(_SymExpr("softplus", (b.expr,)), out_shape, b.dims, out_dtype)]
+
+            raise UnsupportedNumPyroModelError(
+                "unsupported custom_jvp_call (only verified standard JAX math identities "
+                "softmax/softplus/logit/relu/logsumexp are supported)"
+            )
+
+        # ---- Pure `jit` / `pjit` / `xla_call`: NEVER match by name!
+        # Only recognize exact structural 1D main-diagonal `jnp.diag`, otherwise inline `inner_jaxpr`.
+        if len(ins) == 1 and self._match_diag_jaxpr(inner_jaxpr, ins[0], out_shape):
+            x = ins[0]
             if x.dims[0] is None:
                 raise UnsupportedNumPyroModelError("jnp.diag requires a vector with a named dim")
             x = self._lift_const_array(x)
@@ -1995,23 +2460,6 @@ class _NumPyroTranslator:
                 )
             ]
 
-        if name == "relu" and len(ins) == 1:
-            x = self._lift_const_array(ins[0])
-            return [_Node(_SymExpr("relu", (x.expr,)), out_shape, x.dims, out_dtype)]
-
-        if name in ("_logsumexp", "logsumexp") and len(ins) == 1:
-            x = ins[0]
-            if len(out_shape) == len(x.shape) - 1 and x.dims and x.dims[-1] is not None:
-                x = self._lift_const_array(x)
-                return [_Node(_SymExpr("log_sum_exp", (x.expr,)), out_shape, x.dims[:-1], out_dtype)]
-
-        # Otherwise, safely inline pure sub-jaxpr (rejecting any unsupported inner primitive!)
-        if sub_closed is None:
-            raise UnsupportedNumPyroModelError(
-                f"unsupported composite JAX call {prim!r} ({name!r})"
-            )
-        inner_jaxpr = getattr(sub_closed, "jaxpr", sub_closed)
-        inner_consts = getattr(sub_closed, "consts", ())
         sub_env: dict[Any, _Node] = {}
         for cvar, cval in zip(inner_jaxpr.constvars, inner_consts):
             sub_env[cvar] = self._const_node(_to_numpy(cval))
@@ -2078,9 +2526,14 @@ class _NumPyroTranslator:
             target_dim = operand.dims[ax]
             assert target_dim is not None
             dim_size = operand.shape[ax]
-            # Unwrap broadcast-to-(..., 1) wrapper if present
+            # Unwrap broadcast-to-(..., 1) wrapper if present; verify exact axis-size wraparound!
             orig = part.is_jax_index_norm_of
             if orig is not None:
+                if part.index_norm_size != dim_size:
+                    raise UnsupportedNumPyroModelError(
+                        f"gather index normalization size {part.index_norm_size} does not match "
+                        f"axis size {dim_size}"
+                    )
                 # Validate concrete index data is in [0, dim_size - 1] (no negative wraparound!)
                 if _is_op(orig.expr, "ref"):
                     idx_name = str(orig.expr.name)
@@ -2494,6 +2947,11 @@ class _NumPyroTranslator:
         data_in_dims, latent_in_dims = self._assign_site_and_data_dims()
         out_nodes = self._interpret_jaxpr(closed_jaxpr, data_in_dims, latent_in_dims)
 
+        # Ensure no gather-only narrowing cast escaped directly to any site output!
+        for out_n in out_nodes:
+            if out_n.gather_only_cast_error is not None:
+                raise UnsupportedNumPyroModelError(out_n.gather_only_cast_error)
+
         # Register deterministic sites & validate/build distribution sites
         det_order: list[str] = []
         det_read_by: set[str] = set()
@@ -2786,12 +3244,14 @@ class _NumPyroTranslator:
                 )
         elif cd.nb_mode == "probs":
             r_node, p_node = param_nodes
-            # Check strict interior on constant p
-            pc = _constant_scalar(p_node.const_val)
-            if pc is not None and not (0.0 < float(pc) < 1.0):
-                raise UnsupportedNumPyroModelError(
-                    f"site {site.raw_name!r}: NegativeBinomialProbs requires 0 < probs < 1, got {pc}"
-                )
+            # Check strict interior on ALL elements of constant p (scalar or array!)
+            if p_node.const_val is not None:
+                p_arr = np.asarray(p_node.const_val, dtype=np.float64)
+                if not np.all(np.isfinite(p_arr) & (p_arr > 0.0) & (p_arr < 1.0)):
+                    raise UnsupportedNumPyroModelError(
+                        f"site {site.raw_name!r}: NegativeBinomialProbs requires 0 < probs < 1 "
+                        f"for every element, got {p_arr.tolist()}"
+                    )
             # mean = r * p / (1 - p)
             mean_expr = _SymExpr("div", (_SymExpr("mul", (r_node.expr, p_node.expr)), _SymExpr("sub", (1, p_node.expr))))
             mean_cval = (
@@ -2999,38 +3459,86 @@ class _NumPyroTranslator:
                     dtype=param_nodes[pos].dtype,
                 )
 
-        # Strict interior support boundary checks on constant parameters
+        # Strict interior support boundary checks on ALL elements of constant parameters
+        # (both scalar constants AND uniform/nonuniform constant arrays!).
         if num_family in _OPEN_RANGE_PARAM:
             pos, upper = _OPEN_RANGE_PARAM[num_family]
-            c = _constant_scalar(param_nodes[pos].const_val)
-            if c is not None and not (0.0 < float(c) < upper):
-                raise UnsupportedNumPyroModelError(
-                    f"site {site.raw_name!r}: `{num_family}` requires strict interior parameter "
-                    f"in (0, {upper}), got constant {c}"
-                )
+            cval = param_nodes[pos].const_val
+            if cval is not None:
+                arr_c = np.asarray(cval, dtype=np.float64)
+                if not np.all(np.isfinite(arr_c) & (arr_c > 0.0) & (arr_c < upper)):
+                    raise UnsupportedNumPyroModelError(
+                        f"site {site.raw_name!r}: `{num_family}` requires strict interior "
+                        f"parameter in (0, {upper}) for every element, got {arr_c.tolist()}"
+                    )
+        if num_family in ("binomial", "binomial_logit"):
+            n_cval = param_nodes[0].const_val
+            if n_cval is not None:
+                n_arr = np.asarray(n_cval, dtype=np.float64)
+                if not np.all(np.isfinite(n_arr) & (n_arr >= 0.0) & (n_arr == np.floor(n_arr))):
+                    raise UnsupportedNumPyroModelError(
+                        f"site {site.raw_name!r}: `{num_family}` requires non-negative integer "
+                        f"total_count, got {n_arr.tolist()}"
+                    )
+        if num_family == "categorical":
+            p_cval = param_nodes[0].const_val
+            if p_cval is not None:
+                p_arr = np.asarray(p_cval, dtype=np.float64)
+                if not np.all(np.isfinite(p_arr) & (p_arr > 0.0)):
+                    raise UnsupportedNumPyroModelError(
+                        f"site {site.raw_name!r}: `categorical` requires strictly positive "
+                        f"probabilities (0 < p) for every category, got {p_arr.tolist()}"
+                    )
+                sums = np.sum(p_arr, axis=-1)
+                if not np.all(np.abs(sums - 1.0) <= 1e-6):
+                    raise UnsupportedNumPyroModelError(
+                        f"site {site.raw_name!r}: `categorical` probabilities must sum to 1"
+                    )
         if num_family == "uniform":
-            lo_c = _constant_scalar(param_nodes[0].const_val)
-            hi_c = _constant_scalar(param_nodes[1].const_val)
-            if lo_c is not None and hi_c is not None and float(lo_c) >= float(hi_c):
-                raise UnsupportedNumPyroModelError(
-                    f"site {site.raw_name!r}: Uniform requires low < high, got [{lo_c}, {hi_c}]"
-                )
+            lo_cv, hi_cv = param_nodes[0].const_val, param_nodes[1].const_val
+            if lo_cv is not None and hi_cv is not None:
+                lo_a = np.asarray(lo_cv, dtype=np.float64)
+                hi_a = np.asarray(hi_cv, dtype=np.float64)
+                if not np.all(np.isfinite(lo_a) & np.isfinite(hi_a) & (lo_a < hi_a)):
+                    raise UnsupportedNumPyroModelError(
+                        f"site {site.raw_name!r}: Uniform requires low < high for every element, "
+                        f"got low={lo_a.tolist()}, high={hi_a.tolist()}"
+                    )
         if num_family in ("normal", "half_normal", "cauchy", "half_cauchy", "laplace", "log_normal"):
             sc_idx = 0 if num_family in ("half_normal", "half_cauchy") else 1
-            sc_c = _constant_scalar(param_nodes[sc_idx].const_val)
-            if sc_c is not None and float(sc_c) <= 0.0:
-                raise UnsupportedNumPyroModelError(
-                    f"site {site.raw_name!r}: `{num_family}` requires positive scale, got {sc_c}"
-                )
-        if num_family in ("exponential", "gamma", "inv_gamma", "beta", "weibull", "student_t"):
+            sc_cv = param_nodes[sc_idx].const_val
+            if sc_cv is not None:
+                sc_a = np.asarray(sc_cv, dtype=np.float64)
+                if not np.all(np.isfinite(sc_a) & (sc_a > 0.0)):
+                    raise UnsupportedNumPyroModelError(
+                        f"site {site.raw_name!r}: `{num_family}` requires positive scale for every "
+                        f"element, got {sc_a.tolist()}"
+                    )
+        if num_family in (
+            "exponential",
+            "gamma",
+            "inv_gamma",
+            "beta",
+            "weibull",
+            "student_t",
+            "dirichlet",
+            "lkj_corr_chol",
+            "neg_binomial_2",
+            "neg_binomial_2_log",
+        ):
             for p_i, pn in enumerate(param_nodes):
                 if num_family == "student_t" and p_i == 1:
                     continue  # loc can be any real
-                pc = _constant_scalar(pn.const_val)
-                if pc is not None and float(pc) <= 0.0:
-                    raise UnsupportedNumPyroModelError(
-                        f"site {site.raw_name!r}: `{num_family}` requires positive parameter, got {pc}"
-                    )
+                if num_family == "neg_binomial_2_log" and p_i == 0:
+                    continue  # log-mean eta can be any real
+                pcv = pn.const_val
+                if pcv is not None:
+                    pa = np.asarray(pcv, dtype=np.float64)
+                    if not np.all(np.isfinite(pa) & (pa > 0.0)):
+                        raise UnsupportedNumPyroModelError(
+                            f"site {site.raw_name!r}: `{num_family}` requires strictly positive "
+                            f"parameter for every element, got {pa.tolist()}"
+                        )
 
         # Truncation bounds
         trunc_nodes: tuple[_Node | None, _Node | None] | None = None
@@ -3045,10 +3553,14 @@ class _NumPyroTranslator:
             if hi_c is not None and math.isinf(float(hi_c)) and float(hi_c) > 0:
                 hi_n = None
                 hi_c = None
-            if lo_c is not None and hi_c is not None and float(lo_c) >= float(hi_c):
-                raise UnsupportedNumPyroModelError(
-                    f"site {site.raw_name!r}: truncation requires low < high, got [{lo_c}, {hi_c}]"
-                )
+            if lo_n is not None and hi_n is not None and lo_n.const_val is not None and hi_n.const_val is not None:
+                lo_a = np.asarray(lo_n.const_val, dtype=np.float64)
+                hi_a = np.asarray(hi_n.const_val, dtype=np.float64)
+                if not np.all(lo_a < hi_a):
+                    raise UnsupportedNumPyroModelError(
+                        f"site {site.raw_name!r}: truncation requires low < high for every element, "
+                        f"got low={lo_a.tolist()}, high={hi_a.tolist()}"
+                    )
             if lo_n is not None or hi_n is not None:
                 trunc_nodes = (lo_n, hi_n)
 

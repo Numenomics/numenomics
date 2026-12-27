@@ -583,6 +583,51 @@ class TestNumPyroLiveParity(unittest.TestCase):
         self.assertIn("module demo.numpyro", src)
         self.assertIn("model custom_mod()", src)
 
+    def test_28_conditional_where_not_dropped_as_index_norm(self) -> None:
+        # Regression (Bug 1): `jnp.where(x < 0, x + 10, x)` must NOT be mistaken for
+        # JAX's negative-index wraparound and silently dropped to `x`!
+        def model():
+            x = numpyro.sample("x", dist.Normal(0.0, 2.0))
+            mu = jnp.where(x < 0.0, x + 10.0, x)
+            numpyro.sample("y", dist.Normal(mu, 1.0), obs=jnp.array(3.0))
+
+        _, src = self.assert_parity(
+            model,
+            (),
+            {},
+            [{"x": -1.5}, {"x": 1.5}, {"x": -0.1}],
+        )
+        self.assertIn("select(", src)
+
+    def test_29_jit_function_named_softplus_or_logit_preserves_actual_math(self) -> None:
+        # Regression (Bug 3): `@jax.jit def softplus(x): return x + 9` must NEVER be
+        # substituted with mathematical `softplus(x)` based on its function name!
+        @jax.jit
+        def softplus(x):
+            return x + 9.0
+
+        @jax.jit
+        def logit(x):
+            return x * 3.0
+
+        def model():
+            x = numpyro.sample("x", dist.Normal(0.0, 2.0))
+            numpyro.sample("y", dist.Normal(softplus(x) + logit(x), 1.0), obs=jnp.array(10.0))
+
+        _, src = self.assert_parity(model, (), {}, [{"x": 0.4}, {"x": -1.2}])
+        self.assertNotIn("softplus(", src)
+        self.assertNotIn("logit(", src)
+
+    def test_30_constant_int32_to_float32_rounding_preserved(self) -> None:
+        # Regression (Bug 4, pure constant): `int32(16777217).astype(float32) - 16777216`
+        # rounds to 0.0 in JAX and must evaluate to 0.0 (not 1.0) in `.num`.
+        def model():
+            x = numpyro.sample("x", dist.Normal(0.0, 1.0))
+            c = jnp.int32(16777217).astype(jnp.float32) - jnp.float32(16777216.0)
+            numpyro.sample("y", dist.Normal(x + c.astype(jnp.float64), 1.0), obs=jnp.array(0.5))
+
+        self.assert_parity(model, (), {}, [{"x": 0.3}, {"x": -0.7}])
+
 
 @unittest.skipUnless(HAS_NUMPYRO, "jax and numpyro are not installed")
 class TestNumPyroUnsupportedRejections(unittest.TestCase):
@@ -879,7 +924,7 @@ class TestNumPyroUnsupportedRejections(unittest.TestCase):
         self.assert_rejected(partial_slice_model, pattern="partial slice")
         self.assert_rejected(strided_slice_model, pattern="strided slice")
         self.assert_rejected(softmax_axis0_model, pattern="softmax.*axis")
-        self.assert_rejected(diag_offset_model, pattern="offset")
+        self.assert_rejected(diag_offset_model, pattern="offset|pad")
 
     def test_lossy_casts_rejected(self) -> None:
         def float_to_int():
@@ -942,6 +987,98 @@ class TestNumPyroUnsupportedRejections(unittest.TestCase):
         self.assert_rejected(mismatched_plate_broadcast, pattern="broadcast conflict")
         self.assert_rejected(nested_duplicate_plate, pattern="nested plates")
         self.assert_rejected(obs_depends_on_latent, pattern="depends on latent")
+
+    def test_expanded_observation_multiplicity_rejected(self) -> None:
+        # Regression (Bug 2): scalar `obs=0.` on `.expand([3])` or inside a plate has
+        # likelihood multiplicity 3 in NumPyro and must NEVER silently emit 1 term!
+        def expanded_obs():
+            x = numpyro.sample("x", dist.Normal(0.0, 1.0))
+            numpyro.sample("y", dist.Normal(x, 1.0).expand([3]), obs=0.0)
+
+        def plated_scalar_obs():
+            x = numpyro.sample("x", dist.Normal(0.0, 1.0))
+            with numpyro.plate("N", 3):
+                numpyro.sample("y", dist.Normal(x, 1.0), obs=0.0)
+
+        self.assert_rejected(expanded_obs, pattern="multiplicity|broadcast")
+        self.assert_rejected(plated_scalar_obs, pattern="multiplicity|broadcast")
+
+    def test_spoofed_custom_jvp_rejected(self) -> None:
+        # Regression (Bug 3): arbitrary custom_jvp containing softmax primitives with
+        # altered dataflow must be rejected, NEVER matched as `softmax`.
+        @jax.custom_jvp
+        def fake_softmax(x):
+            m = jnp.max(x, axis=-1, keepdims=True)
+            e = jnp.exp(x - m)
+            return e / (jnp.sum(e, axis=-1, keepdims=True) + 1.0)
+
+        @fake_softmax.defjvp
+        def _fake_jvp(primals, tangents):
+            (x,), (t,) = primals, tangents
+            return fake_softmax(x), t
+
+        def model():
+            logits = numpyro.sample("logits", dist.Normal(0.0, 1.0).expand([2]))
+            numpyro.sample("y", dist.Normal(jnp.sum(fake_softmax(logits)), 1.0), obs=jnp.array(0.5))
+
+        self.assert_rejected(model, pattern="custom_jvp_call")
+
+    def test_lossy_symbolic_int32_to_float32_cast_rejected(self) -> None:
+        # Regression (Bug 4): symbolic `int32 -> float32` cast loses precision above 2^24.
+        n = jnp.array([16777217], dtype=jnp.int32)
+
+        def model(n):
+            x = numpyro.sample("x", dist.Normal(0.0, 1.0))
+            shifted = (n.astype(jnp.float32) - jnp.float32(16777216.0)).astype(jnp.float64)
+            with numpyro.plate("N", 1):
+                numpyro.sample("y", dist.Normal(x + shifted, 1.0), obs=jnp.array([0.0]))
+
+        self.assert_rejected(model, (n,), pattern="cast")
+
+    def test_nonuniform_constant_array_boundary_rejected(self) -> None:
+        # Regression (Bug 5): nonuniform constant parameter arrays containing a boundary
+        # element (0.0 or 1.0) must be rejected elementwise!
+        def bern_boundary():
+            with numpyro.plate("N", 2):
+                numpyro.sample(
+                    "y",
+                    dist.Bernoulli(probs=jnp.array([0.0, 0.5])),
+                    obs=jnp.array([0, 1]),
+                )
+
+        def pois_boundary():
+            with numpyro.plate("N", 2):
+                numpyro.sample(
+                    "y",
+                    dist.Poisson(rate=jnp.array([0.0, 2.0])),
+                    obs=jnp.array([0, 1]),
+                )
+
+        def cat_boundary():
+            numpyro.sample(
+                "y",
+                dist.Categorical(probs=jnp.array([0.0, 1.0])),
+                obs=jnp.array(1),
+            )
+
+        self.assert_rejected(bern_boundary, pattern="strict interior")
+        self.assert_rejected(pois_boundary, pattern="strict interior")
+        self.assert_rejected(cat_boundary, pattern="strictly positive")
+
+    def test_non_integer_discrete_observation_rejected(self) -> None:
+        # Regression (Bug 6): non-integer float observations on discrete likelihoods
+        # must raise, NEVER silently truncate via `int(...)`!
+        def pois_float_obs():
+            x = numpyro.sample("x", dist.Normal(0.0, 1.0))
+            numpyro.sample("y", dist.Poisson(jnp.exp(x)), obs=jnp.array(1.75))
+
+        def binom_float_obs():
+            p = numpyro.sample("p", dist.Beta(2.0, 2.0))
+            with numpyro.plate("N", 2):
+                numpyro.sample("y", dist.Binomial(5, probs=p), obs=jnp.array([1.0, 2.5]))
+
+        self.assert_rejected(pois_float_obs, pattern="integer observations|non-integer")
+        self.assert_rejected(binom_float_obs, pattern="integer observations|non-integer")
 
 
 if __name__ == "__main__":

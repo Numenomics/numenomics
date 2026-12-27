@@ -1417,16 +1417,22 @@ fn ppl_log_likelihood(py: Python<'_>, fit_json: &str, data_json: &str) -> PyResu
 
 /// Caller-thread `DensityOracle` wrapping a Python `value_and_grad(theta_1d) -> (lp, grad_1d)`
 /// callback (e.g. `jax.jit(jax.value_and_grad(log_prob_fn))`) for black-box NUTS sampling.
+///
+/// When `offset` is `Some(q0)`, NUTS operates in the translated coordinates `u = theta - q0`
+/// (exact unit-Jacobian isometry, `log |det J| = 0`, unchanged gradients) so chains initialize
+/// jittered around `q0` instead of the origin, and returned draws are shifted back by `+ q0`.
 struct PyCallbackOracle<'py> {
     py: Python<'py>,
     callback: Bound<'py, PyAny>,
     descriptor: OracleDescriptor,
+    offset: Option<Vec<f64>>,
 }
 
 struct PyCallbackEvaluator<'a, 'py> {
     py: Python<'py>,
     callback: &'a Bound<'py, PyAny>,
     dim: usize,
+    offset: Option<&'a [f64]>,
 }
 
 impl LocalOracle for PyCallbackOracle<'_> {
@@ -1446,6 +1452,7 @@ impl DensityOracle for PyCallbackOracle<'_> {
             py: self.py,
             callback: &self.callback,
             dim: self.descriptor.dim,
+            offset: self.offset.as_deref(),
         })
     }
 }
@@ -1458,7 +1465,12 @@ impl PyCallbackEvaluator<'_, '_> {
                 actual: theta.len(),
             });
         }
-        let arr = PyArray1::from_slice(self.py, theta);
+        let arr = if let Some(off) = self.offset {
+            let shifted: Vec<f64> = theta.iter().zip(off.iter()).map(|(t, o)| t + o).collect();
+            PyArray1::from_slice(self.py, &shifted)
+        } else {
+            PyArray1::from_slice(self.py, theta)
+        };
         let result = self
             .callback
             .call1((arr,))
@@ -1534,7 +1546,7 @@ impl GradEvaluator for PyCallbackEvaluator<'_, '_> {
 /// Run Multinomial NUTS on an arbitrary Python `value_and_grad(theta_1d) -> (lp, grad_1d)`
 /// callback (such as `jax.jit(jax.value_and_grad(log_prob_fn))`).
 #[pyfunction]
-#[pyo3(signature = (value_and_grad_fn, dim, n_chains=4, n_warmup=200, n_draws=200, seed=42, param_names=None, target_accept=0.8, max_tree_depth=10))]
+#[pyo3(signature = (value_and_grad_fn, dim, n_chains=4, n_warmup=200, n_draws=200, seed=42, param_names=None, target_accept=0.8, max_tree_depth=10, init_position=None))]
 #[allow(clippy::too_many_arguments)]
 fn run_callback_nuts<'py>(
     py: Python<'py>,
@@ -1547,6 +1559,7 @@ fn run_callback_nuts<'py>(
     param_names: Option<Vec<String>>,
     target_accept: f64,
     max_tree_depth: usize,
+    init_position: Option<Vec<f64>>,
 ) -> PyResult<Bound<'py, PyDict>> {
     if dim == 0 {
         return Err(PyValueError::new_err("dim must be >= 1"));
@@ -1560,6 +1573,19 @@ fn run_callback_nuts<'py>(
         return Err(PyValueError::new_err(format!(
             "target_accept must be in (0, 1), got {target_accept}"
         )));
+    }
+    if let Some(ref pos) = init_position {
+        if pos.len() != dim {
+            return Err(PyValueError::new_err(format!(
+                "init_position length {} does not match dim {dim}",
+                pos.len()
+            )));
+        }
+        if pos.iter().any(|v| !v.is_finite()) {
+            return Err(PyValueError::new_err(
+                "init_position must contain only finite numbers",
+            ));
+        }
     }
     let names = match param_names {
         Some(v) => {
@@ -1587,6 +1613,7 @@ fn run_callback_nuts<'py>(
         py,
         callback: value_and_grad_fn,
         descriptor,
+        offset: init_position.clone(),
     };
     let device = ExecutionDevice::cpu();
     let plan = InferencePlan::nuts(n_chains, n_warmup, n_draws, seed);
@@ -1600,6 +1627,42 @@ fn run_callback_nuts<'py>(
     };
     let result = run_nuts_local_with_config(prepared, &cfg)
         .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+    if let Some(ref off) = init_position {
+        let ResultPayload::ChainDraws { data, diagnostics } = result.payload() else {
+            return Err(PyRuntimeError::new_err("expected ChainDraws payload"));
+        };
+        let nd = data.n_draws();
+        let nc = data.n_chains();
+        let np = data.n_params();
+        let stride_p = nd * nc;
+        let raw_buf = data.draws_unconstrained();
+        let mut shifted = vec![0.0_f64; raw_buf.len()];
+        for (p, &off_p) in off.iter().enumerate() {
+            let base = p * stride_p;
+            for idx in 0..stride_p {
+                shifted[base + idx] = raw_buf[base + idx] + off_p;
+            }
+        }
+        let shifted_arc: Arc<[f64]> = Arc::from(shifted);
+        let out = PyDict::new(py);
+        out.set_item(
+            "draws",
+            arc_draws_to_readonly_numpy(py, shifted_arc, [nd, nc, np])?,
+        )?;
+        out.set_item("param_names", data.param_names())?;
+        out.set_item(
+            "diagnostics_json",
+            serde_json::to_string(diagnostics)
+                .map_err(|e| PyRuntimeError::new_err(e.to_string()))?,
+        )?;
+        out.set_item("n_divergent", diagnostics.n_divergent)?;
+        out.set_item("split_rank_rhat", &diagnostics.split_rank_rhat)?;
+        out.set_item("ess_bulk", &diagnostics.ess_bulk)?;
+        out.set_item("ess_tail", &diagnostics.ess_tail)?;
+        out.set_item("mcse", &diagnostics.mcse)?;
+        out.set_item("e_bfmi", &diagnostics.e_bfmi)?;
+        return Ok(out);
+    }
     chain_draws_result_to_py(py, &result)
 }
 

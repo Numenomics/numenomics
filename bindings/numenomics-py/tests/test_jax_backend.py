@@ -89,6 +89,52 @@ class TestSampleJax(unittest.TestCase):
         # Exact mean of HalfNormal(1) is sqrt(2/pi) ~= 0.7979
         self.assertAlmostEqual(float(vals.mean()), float(np.sqrt(2.0 / np.pi)), delta=0.15)
 
+    def test_init_params_far_from_origin_with_narrow_support(self) -> None:
+        # Regression (Bug 7): `init_dim_or_params` must actually initialize chains near
+        # the supplied position so densities supported only near 100.0 initialize & sample!
+        def log_prob_vec(theta):
+            x = theta[0]
+            return jnp.where(
+                jnp.abs(x - 100.0) < 2.0,
+                -0.5 * ((x - 100.0) / 0.1) ** 2,
+                -jnp.inf,
+            )
+
+        fit_vec = sample_jax(
+            log_prob_vec,
+            np.array([100.0]),
+            chains=4,
+            warmup=250,
+            draws=300,
+            seed=42,
+        )
+        vals = np.asarray(fit_vec.draws)[:, 0]
+        self.assertTrue(np.all(np.abs(vals - 100.0) < 2.0))
+        self.assertAlmostEqual(float(vals.mean()), 100.0, delta=0.04)
+        self.assertAlmostEqual(float(vals.std(ddof=1)), 0.1, delta=0.04)
+        self.assertEqual(fit_vec.divergences, 0)
+        self.assertLess(fit_vec.summaries[0]["rhat"], 1.05)
+
+        def log_prob_dict(params):
+            x = params["x"]
+            return jnp.where(
+                jnp.abs(x - 100.0) < 2.0,
+                -0.5 * ((x - 100.0) / 0.1) ** 2,
+                -jnp.inf,
+            )
+
+        fit_dict = sample_jax(
+            log_prob_dict,
+            {"x": 100.0},
+            chains=2,
+            warmup=200,
+            draws=250,
+            seed=7,
+        )
+        vals_d = np.asarray(fit_dict.draws)[:, 0]
+        self.assertAlmostEqual(float(vals_d.mean()), 100.0, delta=0.05)
+        self.assertAlmostEqual(float(vals_d.std(ddof=1)), 0.1, delta=0.04)
+
     def test_validation_errors(self) -> None:
         with self.assertRaises(TypeError):
             sample_jax("not_callable", 2)  # type: ignore[arg-type]

@@ -136,7 +136,8 @@ def sample_jax(
     jax, jnp, flatten_util = _require_jax()
     import numpy as np
 
-    # Determine dimensionality, PyTree flattening, and canonical parameter names.
+    # Determine dimensionality, PyTree flattening, initial position, and canonical parameter names.
+    user_init_position: list[float] | None = None
     if isinstance(init_dim_or_params, bool):
         raise TypeError("init_dim_or_params must be an int dimension, 1D array, or mapping")
     if isinstance(init_dim_or_params, int):
@@ -160,6 +161,10 @@ def sample_jax(
         dim = int(probe_vec.size)
         if dim <= 0:
             raise ValueError("init_dim_or_params mapping contains zero scalar parameters")
+        probe_np = np.asarray(probe_vec, dtype=np.float64)
+        if not np.all(np.isfinite(probe_np)):
+            raise ValueError("init_dim_or_params mapping contains non-finite values")
+        user_init_position = probe_np.tolist()
         inferred_names = _pytree_param_names(canonical_map)
 
         def flat_log_prob(theta: Any) -> Any:
@@ -171,9 +176,12 @@ def sample_jax(
             raise ValueError(
                 f"init_dim_or_params array must be non-empty 1D, got shape {arr.shape}"
             )
+        if not np.all(np.isfinite(arr)):
+            raise ValueError("init_dim_or_params array contains non-finite values")
         dim = int(arr.size)
         float_dtype = jnp.float64 if jax.config.jax_enable_x64 else jnp.float32
         probe_vec = jnp.asarray(arr, dtype=float_dtype)
+        user_init_position = arr.tolist()
         inferred_names = ["theta"] if dim == 1 else [f"theta[{i}]" for i in range(dim)]
 
         def flat_log_prob(theta: Any) -> Any:
@@ -225,6 +233,7 @@ def sample_jax(
         param_names=names,
         target_accept=float(target_accept),
         max_tree_depth=int(max_tree_depth),
+        init_position=user_init_position,
     )
 
     # `raw["draws"]` is read-only `[n_draws, n_chains, n_params]`; convert to chain-major

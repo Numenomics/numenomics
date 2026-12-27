@@ -713,6 +713,20 @@ class TestLivePyMc(ModelTestCase):
                 expected_logp = None if case == 1 else 0.0
                 self.assert_not_translated(build, ValueError, message, expected_logp)
 
+    def test_nonuniform_constant_array_boundary_constants(self) -> None:
+        # Regression (Bug 5): lifted nonuniform constant parameter arrays must also
+        # enforce `.num`'s strict interior support on every element.
+        self.assert_not_translated(
+            lambda: pm.Bernoulli("y", p=np.array([0.0, 0.5]), observed=np.array([0, 1]), dims="K"),
+            ValueError,
+            "strict interior",
+        )
+        self.assert_not_translated(
+            lambda: pm.Poisson("y", mu=np.array([0.0, 2.0]), observed=np.array([0, 1]), dims="K"),
+            ValueError,
+            "strict interior",
+        )
+
     def test_constant_probability_vector(self) -> None:
         def constant() -> None:
             pm.Categorical("y", p=[0.5, 0.5], observed=[0, 1, 0], dims="Obs")

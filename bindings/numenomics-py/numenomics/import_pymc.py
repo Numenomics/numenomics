@@ -779,6 +779,7 @@ class _PyMcTranslator:
         self.extracted_data: dict[str, Any] = {}
         self._lifted_const_counter = 0
         self._lifted_const_cache: dict[tuple[Any, ...], str] = {}
+        self._lifted_const_arrays: dict[str, Any] = {}
         self._current_target_dims: tuple[str, ...] = ()
 
     def _num_ident(self, raw_name: str) -> str:
@@ -816,6 +817,7 @@ class _PyMcTranslator:
             raw = f"{hint}_{self._lifted_const_counter}"
         name = self._num_ident(raw)
         self._lifted_const_cache[key] = name
+        self._lifted_const_arrays[name] = arr
         self.dims[name] = dims
         self.data_types[name] = Int if is_int else Real
         self.extracted_data[name] = (
@@ -1909,13 +1911,59 @@ class _PyMcTranslator:
         if family.num in _OPEN_RANGES:
             pos, upper = _OPEN_RANGES[family.num]
             param = family.params[pos]
-            value = self._constant(params[param])
             is_link = _is_op(params[param], _LINKS[family.num][0])
-            if value is not None and not is_link and not 0 < value < upper:
-                raise ValueError(
-                    f"{name!r}: `{family.num}` has strict interior support and needs "
-                    f"0 < {param} < {upper}, got the constant {value}"
+            if not is_link:
+                value = self._constant(params[param])
+                if value is not None and not 0 < value < upper:
+                    raise ValueError(
+                        f"{name!r}: `{family.num}` has strict interior support and needs "
+                        f"0 < {param} < {upper}, got the constant {value}"
+                    )
+                lifted_arr = (
+                    self._lifted_const_arrays.get(str(params[param].name))
+                    if _is_op(params[param], "ref")
+                    else None
                 )
+                if lifted_arr is not None:
+                    flat = lifted_arr.reshape(-1).tolist()
+                    bad = [v for v in flat if not (0 < float(v) < upper)]
+                    if bad:
+                        raise ValueError(
+                            f"{name!r}: `{family.num}` has strict interior support and needs "
+                            f"0 < {param} < {upper} for every element, got {bad[0]}"
+                        )
+        # Check positivity for lifted constant parameter arrays on positive-parameter families too.
+        for p_name, p_node in params.items():
+            if not _is_op(p_node, "ref") or str(p_node.name) not in self._lifted_const_arrays:
+                continue
+            if p_name in ("sigma", "beta", "alpha", "lam", "nu", "b", "a") and family.num in (
+                "normal",
+                "half_normal",
+                "exponential",
+                "half_cauchy",
+                "cauchy",
+                "student_t",
+                "half_student_t",
+                "gamma",
+                "inv_gamma",
+                "log_normal",
+                "weibull",
+                "laplace",
+                "beta",
+                "dirichlet",
+                "neg_binomial_2",
+                "neg_binomial_2_log",
+            ):
+                if family.num == "cauchy" and p_name == "alpha":
+                    continue  # Cauchy location can be any real
+                arr = self._lifted_const_arrays[str(p_node.name)]
+                flat = arr.reshape(-1).tolist()
+                bad = [v for v in flat if not (math.isfinite(float(v)) and float(v) > 0.0)]
+                if bad:
+                    raise ValueError(
+                        f"{name!r}: `{family.num}` requires strictly positive `{p_name}` "
+                        f"for every element, got {bad[0]}"
+                    )
         return _Site(name, key, family, params, self.dims.get(name, ()), support, trunc, weight)
 
     def _constant(self, node: Any) -> float | None:
