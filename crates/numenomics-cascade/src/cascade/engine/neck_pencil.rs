@@ -92,6 +92,12 @@ pub struct NeckPencilConfig {
     /// Minimum median prior-to-total precision fraction at typical draws for a block to be
     /// admitted (rejects data-dominated blocks where non-centering would hurt).
     pub min_prior_frac: f64,
+    /// Maximum allowed median neck-mass scaling rate `kappa / n := 1 + (v · grad log p) / n`
+    /// evaluated along the neck `C_k x = d_k` across warmup anchors. A true scale prior carries
+    /// log-normalizer `-n t` (`kappa / n ≈ 0`); a likelihood block carries no `-n t` normalizer
+    /// (`kappa / n ≈ 1`). Exact midpoint `0.5` is formalized in
+    /// `Cascade.Transforms.NeckPencil.neckMassRate_midpoint_separation`.
+    pub max_neck_mass_rate: f64,
     /// Deterministic Philox root seed for probe vectors.
     pub seed: u64,
 }
@@ -113,6 +119,7 @@ impl Default for NeckPencilConfig {
             max_roundtrip_rel_err: 1e-7,
             max_vjp_rel_err: 1e-5,
             min_prior_frac: 0.01,
+            max_neck_mass_rate: 0.5,
             seed: 0x4E45_434B_5045_4E43,
         }
     }
@@ -147,6 +154,8 @@ pub struct NeckPencilDiagnostics {
     pub driver_score_sd_after: Vec<f64>,
     /// Minimum observed median prior-to-total precision fraction across admitted child blocks.
     pub min_prior_frac_observed: f64,
+    /// Maximum observed median neck-mass scaling rate `kappa / n` across admitted child blocks.
+    pub max_neck_mass_rate_observed: f64,
 }
 
 /// Affine-invariant multi-driver funnel transport `x = T(u)`.
@@ -557,7 +566,7 @@ impl NeckPencilTransport {
         };
         let g_z0_norm = l2_norm(&g_z0).max(1.0);
 
-        let mut recovered_blocks: Vec<ChildBlock> = Vec::with_capacity(k_drivers);
+        let mut recovered_blocks: Vec<(usize, ChildBlock)> = Vec::with_capacity(k_drivers);
         for (i, drv) in drivers.iter().enumerate() {
             if let Ok(block) = recover_isolated_block(
                 z0,
@@ -571,7 +580,7 @@ impl NeckPencilTransport {
                 cfg,
                 &metered,
             ) {
-                recovered_blocks.push(block);
+                recovered_blocks.push((i, block));
             }
         }
 
@@ -584,13 +593,17 @@ impl NeckPencilTransport {
             return (None, diag);
         }
 
-        // Verify each recovered block at an unseen neck depth (`s_neck - 0.5`) AND check prior
-        // curvature fraction at typical anchors `(z0, z1)`.
+        // Verify each recovered block at an unseen neck depth (`s_neck - 0.5`), check prior
+        // curvature fraction at typical anchors `(z0, z1)`, and verify the neck-mass scaling rate
+        // `|kappa / n| < cfg.max_neck_mass_rate` (rejecting likelihood blocks with no `-n t`
+        // normalizer and corrupted non-prior directions).
+        let neck_anchors: Vec<&[f64]> = anchor_indices.iter().map(|&idx| draws[idx]).collect();
         let mut admitted_blocks: Vec<ChildBlock> = Vec::new();
         let mut min_prior_frac = f64::INFINITY;
+        let mut max_neck_mass_rate = 0.0_f64;
         let mut rng_chk = Substream::new(cfg.seed, PhaseDomain::Pilot, 0xC4EC_5001, 0);
 
-        for block in recovered_blocks {
+        for (block_idx, block) in recovered_blocks {
             if let Ok(prior_frac) = verify_block_unseen_and_prior_frac(
                 z0,
                 has_z1.then_some(z1),
@@ -602,8 +615,23 @@ impl NeckPencilTransport {
                 &metered,
             ) && prior_frac >= cfg.min_prior_frac
             {
-                min_prior_frac = min_prior_frac.min(prior_frac);
-                admitted_blocks.push(block);
+                let Ok(kappa_rate) = compute_neck_mass_rate(
+                    &neck_anchors,
+                    &a_rows,
+                    &mb_inv,
+                    &block,
+                    block_idx,
+                    k_drivers,
+                    d,
+                    &metered,
+                ) else {
+                    continue;
+                };
+                if kappa_rate.abs() < cfg.max_neck_mass_rate {
+                    min_prior_frac = min_prior_frac.min(prior_frac);
+                    max_neck_mass_rate = max_neck_mass_rate.max(kappa_rate.abs());
+                    admitted_blocks.push(block);
+                }
             }
         }
 
@@ -611,13 +639,14 @@ impl NeckPencilTransport {
             reject(
                 &mut diag,
                 &probes,
-                "no recovered child block passed unseen precision & prior-dominance check"
+                "no recovered child block passed unseen precision, prior-dominance & neck-mass check"
                     .to_owned(),
             );
             return (None, diag);
         }
 
         diag.min_prior_frac_observed = min_prior_frac;
+        diag.max_neck_mass_rate_observed = max_neck_mass_rate;
 
         // Sort blocks by descending child rank for canonical ordering.
         admitted_blocks.sort_by_key(|a| std::cmp::Reverse(a.rank));
@@ -2224,6 +2253,102 @@ fn verify_block_unseen_and_prior_frac(
     Ok(mean_prior_frac)
 }
 
+/// Evaluate the affine-invariant neck-mass scaling rate
+/// `kappa / n := 1 + (v_neck · grad log p(x_proj)) / n_k` across warmup anchors projected onto
+/// the neck `{C_k x = d_k, A_s x = A_s z}` in the `M_b` metric.
+///
+/// `v_neck` is the minimum-`M_b`-norm neck-tangent dual direction satisfying `C_k v_neck = 0`,
+/// `a_k^T v_neck = 1`, and `a_j^T v_neck = 0` (`j != k`). Formalized in
+/// `Cascade.Transforms.NeckPencil` (`neckMassRate_midpoint_separation`,
+/// `neckMassRate_prior_abs_lt_half`, `neckMassRate_affine_invariant`).
+#[allow(clippy::cast_precision_loss, clippy::too_many_arguments)]
+fn compute_neck_mass_rate(
+    anchors: &[&[f64]],
+    a_rows: &[f64],
+    mb_inv: &[f64],
+    block: &ChildBlock,
+    block_idx: usize,
+    k_drivers: usize,
+    d: usize,
+    eval: &(dyn Fn(&[f64]) -> Option<(f64, Vec<f64>)> + Sync),
+) -> Result<f64, String> {
+    let nk = block.rank;
+    if nk == 0 || anchors.is_empty() {
+        return Err("empty block or anchors".to_owned());
+    }
+
+    let build_projector = |use_all_drivers: bool| -> Option<(Vec<f64>, Vec<f64>, usize, usize)> {
+        let n_drv = if use_all_drivers { k_drivers } else { 1 };
+        let m = nk + n_drv;
+        if m > d {
+            return None;
+        }
+        let mut m_mat = vec![0.0_f64; m * d];
+        m_mat[..nk * d].copy_from_slice(&block.c_mat);
+        if use_all_drivers {
+            m_mat[nk * d..].copy_from_slice(a_rows);
+        } else {
+            m_mat[nk * d..].copy_from_slice(&block.a);
+        }
+        let b_mat = matmul_t(mb_inv, &m_mat, d, d, m);
+        let g_mat = matmul(&m_mat, &b_mat, m, d, m);
+        let (g_inv, _) = lu_inverse_and_logdet(&g_mat, m)?;
+        let drv_row = nk + if use_all_drivers { block_idx } else { 0 };
+        Some((b_mat, g_inv, m, drv_row))
+    };
+
+    let Some((b_mat, g_inv, m, drv_row)) = build_projector(true).or_else(|| build_projector(false))
+    else {
+        return Err("degenerate [C_k; A_s] neck projector".to_owned());
+    };
+
+    // Minimum-M_b-norm neck-tangent dual direction: v_neck = B G^{-1} e_{drv_row}.
+    let mut e_drv = vec![0.0_f64; m];
+    e_drv[drv_row] = 1.0;
+    let mu_vec = linalg::matvec(&g_inv, m, m, &e_drv);
+    let v_neck = linalg::matvec(&b_mat, d, m, &mu_vec);
+    if !v_neck.iter().all(|x| x.is_finite()) {
+        return Err("non-finite v_neck".to_owned());
+    }
+
+    let inv_n = 1.0 / (nk as f64);
+    let mut rates: Vec<f64> = Vec::with_capacity(anchors.len());
+    let mut rhs = vec![0.0_f64; m];
+
+    for &z in anchors {
+        // Residual r = [C_k z - d_k; 0] -> x_proj = z - B G^{-1} r satisfies C_k x_proj = d_k
+        // and A_s x_proj = A_s z identically.
+        let cz = linalg::matvec(&block.c_mat, nk, d, z);
+        for i in 0..nk {
+            rhs[i] = cz[i] - block.d_vec[i];
+        }
+        for item in &mut rhs[nk..m] {
+            *item = 0.0;
+        }
+        let lam = linalg::matvec(&g_inv, m, m, &rhs);
+        let delta = linalg::matvec(&b_mat, d, m, &lam);
+        let mut x_proj = vec![0.0_f64; d];
+        for j in 0..d {
+            x_proj[j] = z[j] - delta[j];
+        }
+        if !x_proj.iter().all(|x| x.is_finite()) {
+            continue;
+        }
+        let Some((_, g_proj)) = eval(&x_proj) else {
+            continue;
+        };
+        let kappa_over_n = 1.0 + simd::dot(&v_neck, &g_proj) * inv_n;
+        if kappa_over_n.is_finite() {
+            rates.push(kappa_over_n);
+        }
+    }
+
+    if rates.is_empty() {
+        return Err("no finite neck-mass anchor evaluations".to_owned());
+    }
+    stats::median(&mut rates).ok_or_else(|| "median failed for neck-mass rate".to_owned())
+}
+
 /// Check that `Q_raw` (`n_q x d`) has full row rank via SVD singular-value ratio.
 fn check_full_row_rank(q_raw: &[f64], n_q: usize, d: usize) -> bool {
     let mat = faer::Mat::from_fn(n_q, d, |i, j| q_raw[i * d + j]);
@@ -3612,5 +3737,192 @@ mod tests {
         let mut rhats: Vec<f64> = (0..5).map(worse_rhat).collect();
         rhats.sort_by(f64::total_cmp);
         assert!(rhats[2] < 1.05, "median R-hat too high: {rhats:?}");
+    }
+
+    #[test]
+    fn neck_mass_gate_admits_centered_scale_prior_and_rejects_noncentered_likelihood_block() {
+        // Helper: random well-conditioned invertible affine salt `A` (d x d) and `A^{-1}`.
+        let make_salt = |d: usize, seed: u64| -> (Vec<f64>, Vec<f64>) {
+            let mut rng = Substream::new(seed, PhaseDomain::Pilot, 0x5A17_0001, 0);
+            let mut a = vec![0.0_f64; d * d];
+            for i in 0..d {
+                for j in 0..d {
+                    a[i * d + j] = (if i == j { 1.0 } else { 0.0 })
+                        + 0.15 * rng.normal_f64() / (d as f64).sqrt();
+                }
+            }
+            let (a_inv, _) = lu_inverse_and_logdet(&a, d).expect("salt invertible");
+            (a, a_inv)
+        };
+
+        // ---- Case 1: Centered scale-prior funnel (carries `-n * t` normalizer, kappa/n ≈ 0).
+        // u = [x_0..x_{n-1}, b_0..b_{nb-1}, t], dim = n + nb + 1.
+        // log p(u) = -n t - 0.5 exp(-2 t) ||x - mu||^2 - 0.05 ||x||^2 - 0.5 ||b||^2 - 0.5 (t/1.5)^2.
+        let n_prior = 20_usize;
+        let nb = 2_usize;
+        let d_prior = n_prior + nb + 1;
+        let (a_p, a_p_inv) = make_salt(d_prior, 0xC3A7_0001);
+        let a_p_t = transpose_flat(&a_p, d_prior, d_prior);
+        let eval_prior_u = |u: &[f64]| -> (f64, Vec<f64>) {
+            let t = u[n_prior + nb];
+            let w = (-2.0 * t).exp();
+            let mut lp = -(n_prior as f64) * t - 0.5 * (t / 1.5).powi(2);
+            let mut g = vec![0.0_f64; d_prior];
+            let mut quad = 0.0_f64;
+            for i in 0..n_prior {
+                let mu_i = 0.25 * ((i % 3) as f64 - 1.0);
+                let r = u[i] - mu_i;
+                quad += r * r;
+                lp -= 0.05 * u[i] * u[i];
+                g[i] = -w * r - 0.10 * u[i];
+            }
+            lp -= 0.5 * w * quad;
+            for j in 0..nb {
+                let b = u[n_prior + j];
+                lp -= 0.5 * b * b;
+                g[n_prior + j] = -b;
+            }
+            g[n_prior + nb] = -(n_prior as f64) + w * quad - t / (1.5 * 1.5);
+            (lp, g)
+        };
+        let eval_prior_z = |z: &[f64]| -> Option<(f64, Vec<f64>)> {
+            let u = linalg::matvec(&a_p, d_prior, d_prior, z);
+            let (lp, gu) = eval_prior_u(&u);
+            if !lp.is_finite() || !gu.iter().all(|v| v.is_finite()) {
+                return None;
+            }
+            let gz = linalg::matvec(&a_p_t, d_prior, d_prior, &gu);
+            Some((lp, gz))
+        };
+
+        let mut rng_p = Substream::new(0xC3A7_0002, PhaseDomain::Pilot, 0x7E57_0010, 0);
+        let mut zs_p = Vec::with_capacity(64);
+        let mut gs_p = Vec::with_capacity(64);
+        for _ in 0..64 {
+            let mut u = vec![0.0_f64; d_prior];
+            let t = 1.2 * rng_p.normal_f64();
+            let s = t.exp();
+            u[n_prior + nb] = t;
+            for i in 0..n_prior {
+                let mu_i = 0.25 * ((i % 3) as f64 - 1.0);
+                u[i] = mu_i + s * rng_p.normal_f64();
+            }
+            for j in 0..nb {
+                u[n_prior + j] = rng_p.normal_f64();
+            }
+            let z = linalg::matvec(&a_p_inv, d_prior, d_prior, &u);
+            let (_, g) = eval_prior_z(&z).unwrap();
+            zs_p.push(z);
+            gs_p.push(g);
+        }
+        let (opt_p, diag_p) = NeckPencilTransport::discover_and_fit(&zs_p, &gs_p, &eval_prior_z);
+        assert!(
+            opt_p.is_some() && diag_p.active,
+            "centered scale-prior funnel must be admitted: {diag_p:?}"
+        );
+        assert_eq!(diag_p.child_ranks, vec![n_prior]);
+        assert!(
+            diag_p.max_neck_mass_rate_observed < 0.25,
+            "expected |kappa/n| near 0 for true prior, got {:.4}",
+            diag_p.max_neck_mass_rate_observed
+        );
+
+        // ---- Case 2: Non-centered Radon-like likelihood block (NO `-n t` normalizer, kappa/n ≈ 1).
+        // u = [b_raw_0..b_raw_{n-1}, comp_0..comp_{nb-1}, log_sigma_y, log_sigma_b], dim = n + nb + 2.
+        // Quadratic likelihood term has precision `exp(-2 (log_sigma_y - log_sigma_b))` without any
+        // `-n (log_sigma_y - log_sigma_b)` normalizer; `log_sigma_y` is tightly data-pinned while
+        // `log_sigma_b` varies in the posterior, mirroring `radon_variable_intercept_slope_noncentered`.
+        let n_lik = 20_usize;
+        let d_lik = n_lik + nb + 2;
+        let (a_l, a_l_inv) = make_salt(d_lik, 0xBAD0_0001);
+        let a_l_t = transpose_flat(&a_l, d_lik, d_lik);
+        let eval_lik_u = |u: &[f64]| -> (f64, Vec<f64>) {
+            let log_sy = u[n_lik + nb];
+            let log_sb = u[n_lik + nb + 1];
+            let t = log_sy - log_sb;
+            let w = (-2.0 * t).exp(); // (sigma_b / sigma_y)^2
+            let mut lp = -0.5 * 500.0 * log_sy * log_sy - 0.5 * log_sb * log_sb;
+            let mut g = vec![0.0_f64; d_lik];
+            let mut quad = 0.0_f64;
+            for i in 0..n_lik {
+                let r = u[i];
+                quad += r * r;
+                // Non-centered unit Gaussian prior on `b_raw` (no `t` dependence!)
+                lp -= 0.5 * r * r;
+                g[i] = -(w + 1.0) * r;
+            }
+            lp -= 0.5 * w * quad;
+            for j in 0..nb {
+                let c = u[n_lik + j];
+                lp -= 0.5 * c * c;
+                g[n_lik + j] = -c;
+            }
+            g[n_lik + nb] = w * quad - 500.0 * log_sy;
+            g[n_lik + nb + 1] = -w * quad - log_sb;
+            (lp, g)
+        };
+        let eval_lik_z = |z: &[f64]| -> Option<(f64, Vec<f64>)> {
+            let u = linalg::matvec(&a_l, d_lik, d_lik, z);
+            let (lp, gu) = eval_lik_u(&u);
+            if !lp.is_finite() || !gu.iter().all(|v| v.is_finite()) {
+                return None;
+            }
+            let gz = linalg::matvec(&a_l_t, d_lik, d_lik, &gu);
+            Some((lp, gz))
+        };
+
+        let mut rng_l = Substream::new(0xBAD0_0002, PhaseDomain::Pilot, 0x7E57_0011, 0);
+        let mut zs_l = Vec::with_capacity(64);
+        let mut gs_l = Vec::with_capacity(64);
+        for _ in 0..64 {
+            let mut u = vec![0.0_f64; d_lik];
+            let log_sy = 0.04 * rng_l.normal_f64();
+            let log_sb = 0.8 * rng_l.normal_f64();
+            let w = (-2.0 * (log_sy - log_sb)).exp();
+            let sd_b = (1.0 / (w + 1.0)).sqrt();
+            u[n_lik + nb] = log_sy;
+            u[n_lik + nb + 1] = log_sb;
+            for i in 0..n_lik {
+                u[i] = sd_b * rng_l.normal_f64();
+            }
+            for j in 0..nb {
+                u[n_lik + j] = rng_l.normal_f64();
+            }
+            let z = linalg::matvec(&a_l_inv, d_lik, d_lik, &u);
+            let (_, g) = eval_lik_z(&z).unwrap();
+            zs_l.push(z);
+            gs_l.push(g);
+        }
+
+        // Without the neck-mass gate, the likelihood block passes unseen-precision & prior_frac
+        // checks and would falsely install with |kappa/n| ≈ 1.0.
+        let cfg_no_kappa = NeckPencilConfig {
+            max_neck_mass_rate: f64::INFINITY,
+            ..NeckPencilConfig::default()
+        };
+        let (opt_no_gate, diag_no_gate) = NeckPencilTransport::discover_and_fit_with_config(
+            &zs_l,
+            &gs_l,
+            &cfg_no_kappa,
+            &eval_lik_z,
+        );
+        assert!(
+            opt_no_gate.is_some() && diag_no_gate.active,
+            "control check: likelihood block should be recovered when kappa gate is disabled: {diag_no_gate:?}"
+        );
+        assert_eq!(diag_no_gate.child_ranks, vec![n_lik]);
+        assert!(
+            diag_no_gate.max_neck_mass_rate_observed > 0.85,
+            "expected |kappa/n| ≈ 1.0 for likelihood block, got {:.4}",
+            diag_no_gate.max_neck_mass_rate_observed
+        );
+
+        // With the default `max_neck_mass_rate = 0.5` gate, the likelihood block MUST be rejected.
+        let (opt_gated, diag_gated) =
+            NeckPencilTransport::discover_and_fit(&zs_l, &gs_l, &eval_lik_z);
+        assert!(
+            opt_gated.is_none() && !diag_gated.active,
+            "non-centered likelihood block must be rejected by kappa/n gate: {diag_gated:?}"
+        );
     }
 }

@@ -2693,6 +2693,7 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
                         "complement_dim": np_diag.complement_dim,
                         "reject_reason": np_diag.reject_reason,
                         "min_prior_frac": np_diag.min_prior_frac_observed,
+                        "max_neck_mass_rate": np_diag.max_neck_mass_rate_observed,
                         "max_roundtrip_err": np_diag.max_roundtrip_err,
                         "max_vjp_err": np_diag.max_vjp_err,
                     })
@@ -3241,6 +3242,7 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
                                 "complement_dim": np_diag.complement_dim,
                                 "reject_reason": np_diag.reject_reason,
                                 "min_prior_frac": np_diag.min_prior_frac_observed,
+                                "max_neck_mass_rate": np_diag.max_neck_mass_rate_observed,
                                 "max_roundtrip_err": np_diag.max_roundtrip_err,
                                 "max_vjp_err": np_diag.max_vjp_err,
                             })
