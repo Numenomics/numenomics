@@ -321,3 +321,242 @@ fn cli_fmt_recursive_dir_check_write_json_and_stdin() {
     run_cli_with_stdin(&s(&["fmt", "-", "--check"]), Some(&formatted_stdin))
         .expect("canonical stdin passes --check");
 }
+
+#[test]
+fn cli_explain_mermaid_and_json_fields() {
+    let dir = TempDir::new("explain_mermaid");
+    let model_path = dir.write("schools.num", SCHOOLS_NUM);
+    let data_path = dir.write("data.json", SCHOOLS_DATA_JSON);
+    let model_str = model_path.to_str().expect("utf8 path");
+    let data_str = data_path.to_str().expect("utf8 path");
+
+    let mermaid = run_cli(&s(&[
+        "explain",
+        model_str,
+        "--model",
+        "schools",
+        "--data",
+        data_str,
+        "--mermaid",
+    ]))
+    .expect("explain --mermaid");
+    assert!(mermaid.starts_with("flowchart LR\n"), "mermaid:\n{mermaid}");
+    assert!(
+        mermaid.contains("Model[\"schools (7 coords)\"]"),
+        "mermaid:\n{mermaid}"
+    );
+    assert!(
+        mermaid.contains("Pass 4: LogQuad 1D alpha"),
+        "mermaid:\n{mermaid}"
+    );
+    assert!(
+        mermaid.contains("NumenomicsPPL.logQuad_blockDiag_sound"),
+        "mermaid:\n{mermaid}"
+    );
+    assert!(
+        mermaid.contains("Reduced[\"ReducedPosterior (3 coords)\"]"),
+        "mermaid:\n{mermaid}"
+    );
+    assert!(
+        mermaid.contains("Recon[\"Reconstruction Kernel K(q, seed)\"]"),
+        "mermaid:\n{mermaid}"
+    );
+
+    let json_out = run_cli(&s(&[
+        "explain", model_str, "--model", "schools", "--data", data_str, "--json",
+    ]))
+    .expect("explain --json");
+    let doc: serde_json::Value = serde_json::from_str(&json_out).expect("valid explain JSON");
+    assert_eq!(doc["mermaid"].as_str().expect("mermaid string"), mermaid);
+    assert!(doc["hmm_marginals"].is_array(), "explain doc:\n{json_out}");
+    assert!(
+        doc["mv_eliminations"].is_array(),
+        "explain doc:\n{json_out}"
+    );
+}
+
+#[test]
+fn cli_audit_receipt_json() {
+    let dir = TempDir::new("audit_receipt");
+    let model_path = dir.write("schools.num", SCHOOLS_NUM);
+    let data_path = dir.write("data.json", SCHOOLS_DATA_JSON);
+    let model_str = model_path.to_str().expect("utf8 path");
+    let data_str = data_path.to_str().expect("utf8 path");
+
+    let receipt_out = run_cli(&s(&[
+        "audit",
+        model_str,
+        "--model",
+        "schools",
+        "--data",
+        data_str,
+        "--receipt",
+        "--json",
+    ]))
+    .expect("audit --receipt --json");
+    let audit_doc: serde_json::Value =
+        serde_json::from_str(&receipt_out).expect("valid audit JSON");
+    let receipt = &audit_doc["receipt"];
+    assert_eq!(receipt["schema_version"], "numenomics-receipt/v1");
+    assert_eq!(receipt["model_name"], "schools");
+    assert_eq!(receipt["all_certificates_verified"], true);
+    assert_eq!(
+        receipt["receipt_digest"]
+            .as_str()
+            .expect("receipt_digest")
+            .len(),
+        64
+    );
+    let proven = receipt["proven"].as_array().expect("proven array");
+    assert!(
+        !proven.is_empty(),
+        "expected proven entries:\n{receipt_out}"
+    );
+    assert_eq!(proven[0]["pass"], 4);
+    assert_eq!(proven[0]["rule"], "logquad.block_diag_eliminate");
+    assert_eq!(
+        proven[0]["theorem"],
+        "NumenomicsPPL.logQuad_blockDiag_sound"
+    );
+    assert_eq!(
+        proven[0]["cert_digest"]
+            .as_str()
+            .expect("cert_digest")
+            .len(),
+        64
+    );
+    assert!(receipt["assumed"].is_array());
+
+    // Standalone --receipt without --json outputs valid receipt JSON.
+    let standalone_receipt = run_cli(&s(&[
+        "audit",
+        model_str,
+        "--model",
+        "schools",
+        "--data",
+        data_str,
+        "--receipt",
+    ]))
+    .expect("audit --receipt");
+    let standalone_doc: serde_json::Value =
+        serde_json::from_str(&standalone_receipt).expect("valid standalone receipt JSON");
+    assert_eq!(standalone_doc["schema_version"], "numenomics-receipt/v1");
+    assert_eq!(standalone_doc["receipt_digest"], receipt["receipt_digest"]);
+}
+
+#[test]
+fn cli_audit_ledger_drift() {
+    let dir = TempDir::new("audit_ledger");
+    let model_path = dir.write("schools.num", SCHOOLS_NUM);
+    let data_path = dir.write("data.json", SCHOOLS_DATA_JSON);
+    let ledger_path = dir.path.join("numenomics.ledger.json");
+    let model_str = model_path.to_str().expect("utf8 path");
+    let data_str = data_path.to_str().expect("utf8 path");
+    let ledger_str = ledger_path.to_str().expect("utf8 ledger path");
+
+    // Couplet ledger lifecycle: NEW -> ACCEPTED -> REVISED
+    let first_ledger = run_cli(&s(&[
+        "audit", model_str, "--model", "schools", "--data", data_str, "--ledger", ledger_str,
+        "--json",
+    ]))
+    .expect("audit ledger NEW");
+    let first_doc: serde_json::Value = serde_json::from_str(&first_ledger).expect("first JSON");
+    assert_eq!(first_doc["ledger_status"], "NEW", "first:\n{first_ledger}");
+    assert!(ledger_path.exists(), "expected ledger file created");
+
+    let second_ledger = run_cli(&s(&[
+        "audit", model_str, "--model", "schools", "--data", data_str, "--ledger", ledger_str,
+        "--json",
+    ]))
+    .expect("audit ledger ACCEPTED");
+    let second_doc: serde_json::Value = serde_json::from_str(&second_ledger).expect("second JSON");
+    assert_eq!(
+        second_doc["ledger_status"], "ACCEPTED",
+        "second:\n{second_ledger}"
+    );
+
+    let edited_src = SCHOOLS_NUM.replace("normal(0, 5)", "normal(0, 10)");
+    assert_ne!(edited_src, SCHOOLS_NUM);
+    fs::write(&model_path, edited_src).expect("write edited model");
+
+    let third_ledger = run_cli(&s(&[
+        "audit", model_str, "--model", "schools", "--data", data_str, "--ledger", ledger_str,
+        "--json",
+    ]))
+    .expect("audit ledger REVISED");
+    let third_doc: serde_json::Value = serde_json::from_str(&third_ledger).expect("third JSON");
+    assert_eq!(
+        third_doc["ledger_status"], "REVISED",
+        "third:\n{third_ledger}"
+    );
+}
+
+#[test]
+fn gate9_zero_unsafe_across_all_ppl_v2_crates() {
+    let workspace_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let crates = [
+        "numenomics-model",
+        "numenomics-syntax",
+        "numenomics-ref",
+        "numenomics-cert",
+        "numenomics-passes",
+        "numenomics-lower",
+        "numenomics-stan-import",
+        "numenomics-lsp",
+        "numenomics-cli",
+    ];
+    let patterns = ["unsafe {", "unsafe fn", "unsafe impl", "unsafe trait"];
+
+    let mut files = Vec::new();
+    for crate_name in crates {
+        let src_dir = workspace_root.join("crates").join(crate_name).join("src");
+        collect_rs_files(&src_dir, &mut files);
+    }
+    let wasm_ppl = workspace_root.join("bindings/numenomics-wasm/src/ppl.rs");
+    assert!(
+        wasm_ppl.exists(),
+        "expected wasm PPL binding at {}",
+        wasm_ppl.display()
+    );
+    files.push(wasm_ppl);
+
+    assert!(!files.is_empty(), "expected .rs source files to scan");
+    let mut violations = Vec::new();
+    for path in files {
+        let contents = fs::read_to_string(&path)
+            .unwrap_or_else(|err| panic!("failed to read {}: {err}", path.display()));
+        for (line_idx, line) in contents.lines().enumerate() {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with("//") {
+                continue;
+            }
+            for pat in patterns {
+                if trimmed.contains(pat) {
+                    violations.push(format!(
+                        "{}:{}: contains `{pat}`",
+                        path.display(),
+                        line_idx + 1
+                    ));
+                }
+            }
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "found forbidden `unsafe` in PPL v2 crates:\n{}",
+        violations.join("\n")
+    );
+}
+
+fn collect_rs_files(dir: &std::path::Path, out: &mut Vec<PathBuf>) {
+    let entries = fs::read_dir(dir)
+        .unwrap_or_else(|err| panic!("failed to read dir {}: {err}", dir.display()));
+    for entry in entries {
+        let path = entry.expect("dir entry").path();
+        if path.is_dir() {
+            collect_rs_files(&path, out);
+        } else if path.extension().and_then(|ext| ext.to_str()) == Some("rs") {
+            out.push(path);
+        }
+    }
+}

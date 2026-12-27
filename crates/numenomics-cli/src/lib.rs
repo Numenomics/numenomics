@@ -6,14 +6,17 @@
 
 pub mod mcp;
 
-use numenomics_cert::verify_certificate;
+use numenomics_cert::{
+    RULE_HMM_MARGINAL, RULE_LOGQUAD_BLOCK_DIAG, RULE_LOGQUAD_BLOCK_DIAG_MV, RULE_NON_CENTER,
+    verify_certificate,
+};
 use numenomics_lower::{
     DEFAULT_POWER_SCALE_ALPHA, NumFit, SampleConfig, SbcConfig, SbcReport, compute_loo,
     power_scale_sensitivity, run_sbc, sample_posterior,
 };
 use numenomics_model::{
-    Atom, BijectorKind, DecisionStatus, DimId, Dtype, ExprId, ExprKind, Literal, Model, Outcome,
-    Posterior, Size, Support, VarDecl, VarKind,
+    Atom, BijectorKind, CanonicalEncoder, DecisionStatus, DimId, Dtype, Evidence, ExprId, ExprKind,
+    Literal, Model, Outcome, Posterior, Size, Support, VarDecl, VarKind,
 };
 use numenomics_passes::{BoundData, CompileOptions, CompiledPlan, ReducedPosterior, compile_plan};
 use numenomics_ref::{DataEnv, ParamEnv, RefInterpreter};
@@ -30,6 +33,12 @@ use std::time::Instant;
 /// Maximum allowable Bayes-factorization discrepancy against the Reference Interpreter.
 const AUDIT_TOL: f64 = 1e-10;
 
+/// Schema version tag for Anneal-style verification receipts.
+const RECEIPT_SCHEMA_VERSION: &str = "numenomics-receipt/v1";
+
+/// Schema version tag for Couplet-style assumption ledgers.
+const LEDGER_SCHEMA_VERSION: &str = "numenomics-ledger/v1";
+
 /// Usage summary displayed on `--help` or missing command.
 const USAGE: &str = "\
 numenomics — unified CLI for the Numenomics PPL
@@ -40,12 +49,12 @@ USAGE:
 COMMANDS:
     check   <file.num> [--model <name>] [--json]
     fmt     <file.num|dir|->... [--stdin] [--check] [--write] [--json]
-    explain <file.num> [--model <name>] [--data <data.json>] [--optimize <0..7>] [--json]
+    explain <file.num> [--model <name>] [--data <data.json>] [--optimize <0..7>] [--mermaid] [--json]
     sample     <file.num> --data <data.json> [--model <name>] [--chains N] [--warmup N] [--draws N] [--seed S] [--save-fit <path.numfit>] [--json]
     loo        <fit.numfit> --data <data.json> [--json]
     priorsense <fit.numfit> --data <data.json> [--alpha 1.05] [--json]
     sbc        <file.num> --data <data.json> [--model <name>] [--sims N] [--chains N] [--warmup N] [--draws N] [--seed S] [--json]
-    audit   <file.num> --data <data.json> [--model <name>] [--json]
+    audit   <file.num> --data <data.json> [--model <name>] [--receipt] [--ledger <path.json>] [--json]
     bisect  <file.num> --data <data.json> [--model <name>] [--json]
     mcp     Serve JSON-RPC 2.0 MCP tools over stdio
 ";
@@ -115,6 +124,8 @@ pub struct ExplainArgs {
     pub data: Option<PathBuf>,
     /// Pass stack optimization level (`0..=7`).
     pub optimize: u8,
+    /// Emit a `lang.foundation`-style Mermaid `flowchart LR` rewrite graph.
+    pub mermaid: bool,
     /// Emit structured JSON output.
     pub json: bool,
 }
@@ -198,6 +209,10 @@ pub struct AuditArgs {
     pub data: PathBuf,
     /// Optional entry model name.
     pub model: Option<String>,
+    /// Emit an Anneal-style `numenomics-receipt/v1` verification receipt.
+    pub receipt: bool,
+    /// Optional path to a Couplet-style `numenomics-ledger/v1` JSON assumption ledger.
+    pub ledger: Option<PathBuf>,
     /// Emit structured JSON output.
     pub json: bool,
 }
@@ -903,6 +918,110 @@ fn should_skip_dir(name: &str) -> bool {
     name.starts_with('.') || matches!(name, "target" | "node_modules")
 }
 
+/// Renders a `lang.foundation`-style Mermaid `flowchart LR` graph for `plan`.
+#[must_use]
+pub fn plan_to_mermaid(plan: &CompiledPlan, dim_sizes: &BTreeMap<String, usize>) -> String {
+    let orig_dim = count_state_coords(&plan.pre_density.state_vars, &plan.model, dim_sizes);
+    let reduced_dim = count_state_coords(&plan.post_constrained.state_vars, &plan.model, dim_sizes);
+
+    let mut out = String::from("flowchart LR\n");
+    let model_label = escape_mermaid_label(&plan.model.name);
+    let _ = writeln!(out, "  Model[\"{model_label} ({orig_dim} coords)\"]");
+
+    let mut prev = String::from("Model");
+    let mut step = 0usize;
+
+    for hmm in &plan.hmm_marginals {
+        step += 1;
+        let id = format!("P3_{step}");
+        let target = escape_mermaid_label(&hmm.discrete_name);
+        let theorem = escape_mermaid_label(&hmm.certificate.theorem);
+        let digest_hex = hmm.certificate.digest.to_hex();
+        let short_digest = short_hex(&digest_hex);
+        let _ = writeln!(
+            out,
+            "  {id}[\"Pass 3: HMM Forward {target}<br/>{theorem} ({short_digest})\"]"
+        );
+        let _ = writeln!(out, "  {prev} --> {id}");
+        prev = id;
+    }
+
+    for elim in &plan.eliminations {
+        step += 1;
+        let id = format!("P4_{step}");
+        let target = escape_mermaid_label(&elim.eliminated_name);
+        let theorem = escape_mermaid_label(&elim.certificate.theorem);
+        let digest_hex = elim.certificate.digest.to_hex();
+        let short_digest = short_hex(&digest_hex);
+        let _ = writeln!(
+            out,
+            "  {id}[\"Pass 4: LogQuad 1D {target}<br/>{theorem} ({short_digest})\"]"
+        );
+        let _ = writeln!(out, "  {prev} --> {id}");
+        prev = id;
+    }
+
+    for mv in &plan.mv_eliminations {
+        step += 1;
+        let id = format!("P4MV_{step}");
+        let target = escape_mermaid_label(&mv.eliminated_name);
+        let feature_dim = escape_mermaid_label(&mv.feature_dim_name);
+        let theorem = escape_mermaid_label(&mv.certificate.theorem);
+        let digest_hex = mv.certificate.digest.to_hex();
+        let short_digest = short_hex(&digest_hex);
+        let _ = writeln!(
+            out,
+            "  {id}[\"Pass 4: BlockDiag({feature_dim}) {target}<br/>{theorem} ({short_digest})\"]"
+        );
+        let _ = writeln!(out, "  {prev} --> {id}");
+        prev = id;
+    }
+
+    for nc in &plan.non_centerings {
+        step += 1;
+        let id = format!("P5_{step}");
+        let target = escape_mermaid_label(&nc.centered_name);
+        let theorem = escape_mermaid_label(&nc.certificate.theorem);
+        let digest_hex = nc.certificate.digest.to_hex();
+        let short_digest = short_hex(&digest_hex);
+        let _ = writeln!(
+            out,
+            "  {id}[\"Pass 5: NonCenter {target}<br/>{theorem} ({short_digest})\"]"
+        );
+        let _ = writeln!(out, "  {prev} --> {id}");
+        prev = id;
+    }
+
+    if !plan.bijectors.is_empty() {
+        step += 1;
+        let id = format!("P6_{step}");
+        let _ = writeln!(
+            out,
+            "  {id}[\"Pass 6: Bijectors ({} transforms)\"]",
+            plan.bijectors.len()
+        );
+        let _ = writeln!(out, "  {prev} --> {id}");
+        prev = id;
+    }
+
+    let _ = writeln!(
+        out,
+        "  Reduced[\"ReducedPosterior ({reduced_dim} coords)\"]"
+    );
+    let _ = writeln!(out, "  Recon[\"Reconstruction Kernel K(q, seed)\"]");
+    let _ = writeln!(out, "  {prev} --> Reduced");
+    let _ = writeln!(out, "  Reduced --> Recon");
+    out
+}
+
+fn escape_mermaid_label(raw: &str) -> String {
+    raw.replace('"', "'").replace(['\n', '\r'], " ")
+}
+
+fn short_hex(hex: &str) -> &str {
+    if hex.len() > 8 { &hex[..8] } else { hex }
+}
+
 pub(crate) fn explain_model_json(
     model: &Model,
     dim_sizes: &BTreeMap<String, usize>,
@@ -919,32 +1038,39 @@ pub(crate) fn explain_model_json(
     .map_err(|e| e.to_string())?;
     let compile_us = t0.elapsed().as_micros();
     let explain_text = plan.explain(dim_sizes);
+    let mermaid = plan_to_mermaid(&plan, dim_sizes);
     let orig_dim = count_state_coords(&plan.pre_density.state_vars, &plan.model, dim_sizes);
     let reduced_dim = count_state_coords(&plan.post_constrained.state_vars, &plan.model, dim_sizes);
     let hash = plan.model_hash.to_hex();
+    let decisions = collect_explain_decisions(&plan);
 
-    let mut elim_iter = plan.eliminations.iter();
-    let decisions: Vec<Value> = plan
-        .decisions
+    let hmm_marginals: Vec<Value> = plan
+        .hmm_marginals
         .iter()
-        .map(|d| {
-            let status = match d.status {
-                DecisionStatus::Fired => "fired",
-                DecisionStatus::Refused => "refused",
-                DecisionStatus::Skipped => "skipped",
-            };
-            let cert_digest = if d.pass == 4 && d.status == DecisionStatus::Fired {
-                elim_iter.next().map(|e| e.certificate.digest.to_hex())
-            } else {
-                None
-            };
+        .map(|hmm| {
             json!({
-                "pass": d.pass,
-                "rule": d.rule.to_string(),
-                "status": status,
-                "reason": d.reason,
-                "predicted_cost": d.predicted_cost,
-                "certificate_digest": cert_digest,
+                "discrete": hmm.discrete_name,
+                "time_dim": hmm.time_dim_name,
+                "state_dim": hmm.state_dim_name,
+                "rule_id": hmm.certificate.rule_id,
+                "theorem": hmm.certificate.theorem,
+                "certificate_digest": hmm.certificate.digest.to_hex(),
+            })
+        })
+        .collect();
+
+    let mv_eliminations: Vec<Value> = plan
+        .mv_eliminations
+        .iter()
+        .map(|mv| {
+            json!({
+                "eliminated": mv.eliminated_name,
+                "group_dim": mv.group_dim_name,
+                "feature_dim": mv.feature_dim_name,
+                "obs_dim": mv.obs_dim_name,
+                "rule_id": mv.certificate.rule_id,
+                "theorem": mv.certificate.theorem,
+                "certificate_digest": mv.certificate.digest.to_hex(),
             })
         })
         .collect();
@@ -958,9 +1084,57 @@ pub(crate) fn explain_model_json(
         "reduced_dim": reduced_dim,
         "compile_us": compile_us_u64,
         "explain": explain_text,
+        "mermaid": mermaid,
+        "hmm_marginals": hmm_marginals,
+        "mv_eliminations": mv_eliminations,
         "decisions": decisions,
     });
     Ok((plan, explain_text, doc))
+}
+
+fn collect_explain_decisions(plan: &CompiledPlan) -> Vec<Value> {
+    let mut hmm_iter = plan.hmm_marginals.iter();
+    let mut elim_iter = plan.eliminations.iter();
+    let mut mv_iter = plan.mv_eliminations.iter();
+    let mut nc_iter = plan.non_centerings.iter();
+    plan.decisions
+        .iter()
+        .map(|d| {
+            let status = match d.status {
+                DecisionStatus::Fired => "fired",
+                DecisionStatus::Refused => "refused",
+                DecisionStatus::Skipped => "skipped",
+            };
+            let rule_str = d.rule.to_string();
+            let cert_digest = if d.status == DecisionStatus::Fired {
+                match (d.pass, rule_str.as_str()) {
+                    (3, RULE_HMM_MARGINAL) => {
+                        hmm_iter.next().map(|item| item.certificate.digest.to_hex())
+                    }
+                    (4, RULE_LOGQUAD_BLOCK_DIAG) => elim_iter
+                        .next()
+                        .map(|item| item.certificate.digest.to_hex()),
+                    (4, RULE_LOGQUAD_BLOCK_DIAG_MV) => {
+                        mv_iter.next().map(|item| item.certificate.digest.to_hex())
+                    }
+                    (5, RULE_NON_CENTER) => {
+                        nc_iter.next().map(|item| item.certificate.digest.to_hex())
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            json!({
+                "pass": d.pass,
+                "rule": rule_str,
+                "status": status,
+                "reason": d.reason,
+                "predicted_cost": d.predicted_cost,
+                "certificate_digest": cert_digest,
+            })
+        })
+        .collect()
 }
 
 fn count_state_coords(
@@ -1001,6 +1175,9 @@ fn cmd_explain(args: &ExplainArgs) -> Result<String, String> {
     if args.json {
         return serde_json::to_string_pretty(&doc)
             .map_err(|e| format!("JSON serialization failed: {e}"));
+    }
+    if args.mermaid {
+        return Ok(plan_to_mermaid(&plan, &dim_sizes));
     }
 
     let compile_us = doc["compile_us"].as_u64().unwrap_or(0);
@@ -1072,18 +1249,7 @@ pub(crate) fn sample_model_json_with_fit(
 }
 
 fn count_verified_certificates(plan: &CompiledPlan) -> usize {
-    let mut verified = 0usize;
-    let mut current = plan.pre_density.clone();
-    for elim in &plan.eliminations {
-        let post = &elim.rewrite.post;
-        if verify_certificate(&current, post, &elim.certificate).is_ok() {
-            verified += 1;
-            current = post.clone();
-        } else {
-            break;
-        }
-    }
-    verified
+    replay_all_certificates(plan).map_or(0, |(replayed, _, _)| replayed.len())
 }
 
 fn cmd_sample(args: &SampleArgs) -> Result<String, String> {
@@ -1220,63 +1386,358 @@ fn cmd_sbc(args: &SbcArgs) -> Result<String, String> {
     if report.passed { Ok(text) } else { Err(text) }
 }
 
+struct ReplayedCert {
+    pass: u8,
+    rule_id: String,
+    theorem: String,
+    digest_hex: String,
+    target: String,
+}
+
+struct AssumedEntry {
+    key: String,
+    by: String,
+    reason: String,
+}
+
+struct CertReplayState {
+    current: numenomics_model::Density<numenomics_model::Constrained>,
+    replayed: Vec<ReplayedCert>,
+    assumed: Vec<AssumedEntry>,
+    report: String,
+}
+
+impl CertReplayState {
+    fn step(
+        &mut self,
+        pass: u8,
+        cert: &numenomics_cert::RewriteCertificate,
+        evidence: &Evidence,
+        post: &numenomics_model::Density<numenomics_model::Constrained>,
+        target: &str,
+        label: &str,
+    ) -> Result<(), String> {
+        verify_certificate(&self.current, post, cert)
+            .map_err(|e| format!("{label} certificate verification failed for `{target}`: {e}"))?;
+        let digest_hex = cert.digest.to_hex();
+        let _ = writeln!(
+            self.report,
+            "  [cert] {}@{} ({target}) VERIFIED",
+            cert.rule_id,
+            short_hex(&digest_hex)
+        );
+        if let Evidence::Assumed { by } = evidence {
+            self.assumed.push(AssumedEntry {
+                key: format!("{}:{target}", cert.rule_id),
+                by: by.clone(),
+                reason: format!("pass {pass} rewrite `{}` marked Assumed", cert.rule_id),
+            });
+        }
+        self.replayed.push(ReplayedCert {
+            pass,
+            rule_id: cert.rule_id.clone(),
+            theorem: cert.theorem.clone(),
+            digest_hex,
+            target: target.to_owned(),
+        });
+        self.current = post.clone();
+        Ok(())
+    }
+}
+
+fn replay_all_certificates(
+    plan: &CompiledPlan,
+) -> Result<(Vec<ReplayedCert>, Vec<AssumedEntry>, String), String> {
+    let mut state = CertReplayState {
+        current: plan.pre_density.clone(),
+        replayed: Vec::new(),
+        assumed: Vec::new(),
+        report: String::new(),
+    };
+
+    for hmm in &plan.hmm_marginals {
+        state.step(
+            3,
+            &hmm.certificate,
+            &hmm.rewrite.evidence,
+            &hmm.rewrite.post,
+            &hmm.discrete_name,
+            "HMM marginalization",
+        )?;
+    }
+    for elim in &plan.eliminations {
+        state.step(
+            4,
+            &elim.certificate,
+            &elim.rewrite.evidence,
+            &elim.rewrite.post,
+            &elim.eliminated_name,
+            "LogQuad 1D",
+        )?;
+    }
+    for mv in &plan.mv_eliminations {
+        state.step(
+            4,
+            &mv.certificate,
+            &mv.rewrite.evidence,
+            &mv.rewrite.post,
+            &mv.eliminated_name,
+            "multivariate BlockDiag",
+        )?;
+    }
+    for nc in &plan.non_centerings {
+        state.step(
+            5,
+            &nc.certificate,
+            &nc.rewrite.evidence,
+            &nc.rewrite.post,
+            &nc.centered_name,
+            "non-centering",
+        )?;
+    }
+
+    if state.replayed.len() == 1 {
+        let single_cert = plan
+            .hmm_marginals
+            .first()
+            .map(|item| &item.certificate)
+            .or_else(|| plan.eliminations.first().map(|item| &item.certificate))
+            .or_else(|| plan.mv_eliminations.first().map(|item| &item.certificate))
+            .or_else(|| plan.non_centerings.first().map(|item| &item.certificate));
+        if let Some(cert) = single_cert {
+            verify_certificate(&plan.pre_density, &plan.post_constrained, cert)
+                .map_err(|e| format!("end-to-end certificate replay failed: {e}"))?;
+        }
+    }
+
+    Ok((state.replayed, state.assumed, state.report))
+}
+
+fn build_verification_receipt(
+    model_name: &str,
+    model_hash: &str,
+    proven: &[ReplayedCert],
+    assumed: &[AssumedEntry],
+    all_certificates_verified: bool,
+    max_diff: f64,
+) -> Value {
+    let mut enc = CanonicalEncoder::new(RECEIPT_SCHEMA_VERSION);
+    enc.write_str(RECEIPT_SCHEMA_VERSION);
+    enc.write_str(model_name);
+    enc.write_str(model_hash);
+    enc.write_slice(proven, |encoder, item| {
+        encoder.write_u32(u32::from(item.pass));
+        encoder.write_str(&item.rule_id);
+        encoder.write_str(&item.theorem);
+        encoder.write_str(&item.digest_hex);
+    });
+    enc.write_slice(assumed, |encoder, item| {
+        encoder.write_str(&item.key);
+        encoder.write_str(&item.by);
+        encoder.write_str(&item.reason);
+    });
+    enc.write_bool(all_certificates_verified);
+    enc.write_f64(max_diff);
+    let receipt_digest = enc.finish_hash().to_hex();
+
+    let proven_json: Vec<Value> = proven
+        .iter()
+        .map(|item| {
+            json!({
+                "pass": item.pass,
+                "rule": item.rule_id,
+                "theorem": item.theorem,
+                "cert_digest": item.digest_hex,
+            })
+        })
+        .collect();
+    let assumed_json: Vec<Value> = assumed
+        .iter()
+        .map(|item| {
+            json!({
+                "key": item.key,
+                "by": item.by,
+                "reason": item.reason,
+            })
+        })
+        .collect();
+
+    json!({
+        "schema_version": RECEIPT_SCHEMA_VERSION,
+        "model_name": model_name,
+        "model_hash": model_hash,
+        "proven": proven_json,
+        "assumed": assumed_json,
+        "all_certificates_verified": all_certificates_verified,
+        "max_diff": max_diff,
+        "receipt_digest": receipt_digest,
+    })
+}
+
+fn load_ledger_entries(ledger_path: &Path) -> Result<serde_json::Map<String, Value>, String> {
+    if !ledger_path.exists() {
+        return Ok(serde_json::Map::new());
+    }
+    let raw = fs::read_to_string(ledger_path)
+        .map_err(|e| format!("failed to read ledger `{}`: {e}", ledger_path.display()))?;
+    let parsed: Value = serde_json::from_str(&raw)
+        .map_err(|e| format!("failed to parse ledger `{}`: {e}", ledger_path.display()))?;
+    parsed
+        .get("entries")
+        .and_then(Value::as_object)
+        .cloned()
+        .ok_or_else(|| {
+            format!(
+                "ledger `{}` is missing object field `entries`",
+                ledger_path.display()
+            )
+        })
+}
+
+fn write_ledger_entries(
+    ledger_path: &Path,
+    entries: serde_json::Map<String, Value>,
+) -> Result<(), String> {
+    if let Some(parent) = ledger_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|e| {
+            format!(
+                "failed to create ledger parent directory `{}`: {e}",
+                parent.display()
+            )
+        })?;
+    }
+    let ledger_doc = json!({
+        "schema_version": LEDGER_SCHEMA_VERSION,
+        "entries": Value::Object(entries),
+    });
+    let encoded = fmt_json_string(&ledger_doc)?;
+    fs::write(ledger_path, encoded)
+        .map_err(|e| format!("failed to write ledger `{}`: {e}", ledger_path.display()))
+}
+
+fn reconcile_ledger(ledger_path: &Path, receipt: &Value) -> Result<(String, Vec<Value>), String> {
+    let mut entries = load_ledger_entries(ledger_path)?;
+    let model_name = receipt["model_name"].as_str().unwrap_or("");
+    let model_hash = receipt["model_hash"].as_str().unwrap_or("");
+    let receipt_digest = receipt["receipt_digest"].as_str().unwrap_or("");
+
+    let targets: Vec<(String, String, String)> = match receipt["assumed"].as_array() {
+        Some(items) if !items.is_empty() => items
+            .iter()
+            .map(|item| {
+                let raw_key = item["key"].as_str().unwrap_or("assumption");
+                let by = item["by"].as_str().unwrap_or("unknown").to_owned();
+                let reason = item["reason"].as_str().unwrap_or("").to_owned();
+                (format!("{model_name}:{raw_key}"), by, reason)
+            })
+            .collect(),
+        _ => vec![(
+            format!("{model_name}:model_hash"),
+            "numenomics-cert".to_owned(),
+            "model IR hash".to_owned(),
+        )],
+    };
+
+    let mut saw_revised = false;
+    let mut saw_new = false;
+    let mut summary = Vec::with_capacity(targets.len());
+
+    for (entry_key, by, reason) in targets {
+        let status = match entries.get(&entry_key) {
+            None => {
+                saw_new = true;
+                "NEW"
+            }
+            Some(existing)
+                if existing.get("model_hash").and_then(Value::as_str) == Some(model_hash) =>
+            {
+                "ACCEPTED"
+            }
+            Some(_) => {
+                saw_revised = true;
+                "REVISED"
+            }
+        };
+        entries.insert(
+            entry_key.clone(),
+            json!({
+                "model_name": model_name,
+                "model_hash": model_hash,
+                "receipt_digest": receipt_digest,
+                "by": by,
+                "reason": reason,
+                "status": status,
+            }),
+        );
+        summary.push(json!({
+            "key": entry_key,
+            "by": by,
+            "reason": reason,
+            "model_hash": model_hash,
+            "status": status,
+        }));
+    }
+
+    let overall_status = if saw_revised {
+        "REVISED"
+    } else if saw_new {
+        "NEW"
+    } else {
+        "ACCEPTED"
+    };
+    write_ledger_entries(ledger_path, entries)?;
+    Ok((overall_status.to_owned(), summary))
+}
+
 pub(crate) fn audit_model_json(
     model: &Model,
     bound: &BoundData,
 ) -> Result<(CompiledPlan, String, usize, f64, bool, Value), String> {
     let plan = compile_plan(model, CompileOptions::default()).map_err(|e| e.to_string())?;
+    let model_hash_hex = plan.model_hash.to_hex();
 
-    // 1. Replay every emitted RewriteCertificate through trusted `numenomics-cert`
-    let mut verified_certs = 0usize;
-    let mut current = plan.pre_density.clone();
-    let mut cert_report = String::new();
-    let mut certs_json = Vec::with_capacity(plan.eliminations.len());
-    for elim in &plan.eliminations {
-        let post = &elim.rewrite.post;
-        verify_certificate(&current, post, &elim.certificate).map_err(|e| {
-            format!(
-                "certificate verification failed for `{}`: {e}",
-                elim.eliminated_name
-            )
-        })?;
-        let digest_hex = elim.certificate.digest.to_hex();
-        let _ = writeln!(
-            cert_report,
-            "  [cert] {}@{} ({}) VERIFIED",
-            elim.certificate.rule_id,
-            &digest_hex[..8],
-            elim.eliminated_name
-        );
-        certs_json.push(json!({
-            "rule_id": elim.certificate.rule_id,
-            "digest": digest_hex,
-            "eliminated": elim.eliminated_name,
-            "verified": true,
-        }));
-        current = post.clone();
-        verified_certs += 1;
-    }
-    if plan.eliminations.len() == 1 {
-        // Also confirm end-to-end pre_density -> post_constrained directly.
-        verify_certificate(
-            &plan.pre_density,
-            &plan.post_constrained,
-            &plan.eliminations[0].certificate,
-        )
-        .map_err(|e| format!("end-to-end certificate replay failed: {e}"))?;
-    }
+    // 1. Replay every emitted RewriteCertificate across all 4 certificate families.
+    let (replayed, assumed, cert_report) = replay_all_certificates(&plan)?;
+    let verified_certs = replayed.len();
+    let certs_json: Vec<Value> = replayed
+        .iter()
+        .map(|item| {
+            json!({
+                "pass": item.pass,
+                "rule_id": item.rule_id,
+                "theorem": item.theorem,
+                "digest": item.digest_hex,
+                "eliminated": item.target,
+                "verified": true,
+            })
+        })
+        .collect();
 
-    // 2. Differential Bayes-factorization audit against zero-shared-kernel RefInterpreter
+    // 2. Differential Bayes-factorization audit against zero-shared-kernel RefInterpreter.
     let max_disc = differential_bayes_audit(&plan, bound)?;
     let passed = max_disc < AUDIT_TOL;
+
+    // 3. Build tamper-evident Anneal-style verification receipt (`numenomics-receipt/v1`).
+    let receipt = build_verification_receipt(
+        &model.name,
+        &model_hash_hex,
+        &replayed,
+        &assumed,
+        true,
+        max_disc,
+    );
+
     let doc = json!({
         "model": model.name,
-        "model_hash": plan.model_hash.to_hex(),
+        "model_hash": model_hash_hex,
         "passed": passed,
         "max_diff": max_disc,
         "tolerance": AUDIT_TOL,
         "certificates_verified": verified_certs,
         "certificates": certs_json,
+        "receipt": receipt,
     });
     Ok((plan, cert_report, verified_certs, max_disc, passed, doc))
 }
@@ -1284,12 +1745,29 @@ pub(crate) fn audit_model_json(
 fn cmd_audit(args: &AuditArgs) -> Result<String, String> {
     let model = compile_file(&args.file, args.model.as_deref())?;
     let bound = load_json_data(&args.data, &model)?;
-    let (plan, cert_report, verified_certs, max_disc, passed, doc) =
+    let (plan, cert_report, verified_certs, max_disc, passed, mut doc) =
         audit_model_json(&model, &bound)?;
 
+    let mut ledger_status_out: Option<String> = None;
+    if let Some(ledger_path) = &args.ledger {
+        let (status, entries) = reconcile_ledger(ledger_path, &doc["receipt"])?;
+        if let Some(obj) = doc.as_object_mut() {
+            obj.insert("ledger_status".to_owned(), Value::String(status.clone()));
+            obj.insert(
+                "ledger_path".to_owned(),
+                Value::String(ledger_path.display().to_string()),
+            );
+            obj.insert("ledger_entries".to_owned(), Value::Array(entries));
+        }
+        ledger_status_out = Some(status);
+    }
+
     if args.json {
-        let text = serde_json::to_string_pretty(&doc)
-            .map_err(|e| format!("JSON serialization failed: {e}"))?;
+        let text = fmt_json_string(&doc)?;
+        return if passed { Ok(text) } else { Err(text) };
+    }
+    if args.receipt {
+        let text = fmt_json_string(&doc["receipt"])?;
         return if passed { Ok(text) } else { Err(text) };
     }
 
@@ -1305,6 +1783,17 @@ fn cmd_audit(args: &AuditArgs) -> Result<String, String> {
         out,
         "  [diff] max |log p_ref_joint - (log p_marg + log p_cond)| = {max_disc:.3e} (tol={AUDIT_TOL:.1e})"
     );
+    if let Some(digest) = doc["receipt"]["receipt_digest"].as_str() {
+        let _ = writeln!(
+            out,
+            "  [receipt] {} ({})",
+            RECEIPT_SCHEMA_VERSION,
+            short_hex(digest)
+        );
+    }
+    if let (Some(status), Some(ledger_path)) = (ledger_status_out, &args.ledger) {
+        let _ = writeln!(out, "  [ledger] {status} ({})", ledger_path.display());
+    }
     if passed {
         let _ = writeln!(
             out,
@@ -1767,6 +2256,7 @@ fn parse_explain(args: &[String]) -> Result<ExplainArgs, String> {
     let mut model: Option<String> = None;
     let mut data: Option<PathBuf> = None;
     let mut optimize = 6u8;
+    let mut mermaid = false;
     let mut json = false;
     let mut i = 0;
 
@@ -1774,6 +2264,9 @@ fn parse_explain(args: &[String]) -> Result<ExplainArgs, String> {
         let arg = args[i].as_str();
         if arg == "--json" {
             json = true;
+            i += 1;
+        } else if arg == "--mermaid" {
+            mermaid = true;
             i += 1;
         } else if let Some(val) = consume_flag_value(args, &mut i, "--model")? {
             model = Some(val.to_owned());
@@ -1804,6 +2297,7 @@ fn parse_explain(args: &[String]) -> Result<ExplainArgs, String> {
         model,
         data,
         optimize,
+        mermaid,
         json,
     })
 }
@@ -1998,11 +2492,49 @@ fn parse_sbc(args: &[String]) -> Result<SbcArgs, String> {
 }
 
 fn parse_audit(args: &[String]) -> Result<AuditArgs, String> {
-    let (file, data, model, json) = parse_file_data_model(args, "audit")?;
+    let mut file: Option<PathBuf> = None;
+    let mut data: Option<PathBuf> = None;
+    let mut model: Option<String> = None;
+    let mut receipt = false;
+    let mut ledger: Option<PathBuf> = None;
+    let mut json = false;
+    let mut i = 0;
+
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--json" {
+            json = true;
+            i += 1;
+        } else if arg == "--receipt" {
+            receipt = true;
+            i += 1;
+        } else if let Some(val) = consume_flag_value(args, &mut i, "--model")? {
+            model = Some(val.to_owned());
+        } else if let Some(val) = consume_flag_value(args, &mut i, "--data")? {
+            data = Some(PathBuf::from(val));
+        } else if let Some(val) = consume_flag_value(args, &mut i, "--ledger")? {
+            ledger = Some(PathBuf::from(val));
+        } else if arg.starts_with('-') {
+            return Err(format!("unknown flag `{arg}` for `audit`"));
+        } else if file.is_none() {
+            file = Some(PathBuf::from(arg));
+            i += 1;
+        } else {
+            return Err(format!(
+                "unexpected positional argument `{arg}` for `audit`"
+            ));
+        }
+    }
+
+    let file = file.ok_or_else(|| "missing <file.num> for `audit`".to_owned())?;
+    let data =
+        data.ok_or_else(|| "missing required `--data <data.json>` for `audit`".to_owned())?;
     Ok(AuditArgs {
         file,
         data,
         model,
+        receipt,
+        ledger,
         json,
     })
 }

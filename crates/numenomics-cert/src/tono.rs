@@ -11,6 +11,11 @@ pub const TONO_MAGIC: i64 = 0x544F_4E4F_4345_5254;
 /// Format version of the Tono certificate encoding.
 pub const TONO_VERSION: i64 = 1;
 
+/// Maximum permitted flat word-array length for a Tono certificate (`slean`-style bound).
+pub const MAX_TONO_WORDS: usize = 4096;
+/// Maximum permitted operation count (`num_nodes`) in a Tono certificate header.
+pub const MAX_TONO_OPS: usize = 512;
+
 /// Opcode: load a trusted assumption fact by index (`OP_ASSUME, assumption_idx`).
 pub const OP_ASSUME: i64 = 1;
 /// Opcode: nonnegative Farkas linear combination (`OP_FARKAS_COMBINE, k, (fact_idx, weight)*k`).
@@ -104,6 +109,22 @@ pub struct TonoObligationSpec {
 /// Deterministic rejection reason returned by [`replay_tono_cert`].
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum TonoError {
+    /// Certificate word slice exceeded [`MAX_TONO_WORDS`].
+    #[error("Tono certificate length {len} exceeds MAX_TONO_WORDS ({max_words})")]
+    OversizedPayload {
+        /// Observed slice length in `i64` words.
+        len: usize,
+        /// Configured upper bound ([`MAX_TONO_WORDS`]).
+        max_words: usize,
+    },
+    /// Header operation count exceeded [`MAX_TONO_OPS`].
+    #[error("Tono certificate op count {num_nodes} exceeds MAX_TONO_OPS ({max_ops})")]
+    TooManyOps {
+        /// Observed `num_nodes` header word.
+        num_nodes: usize,
+        /// Configured upper bound ([`MAX_TONO_OPS`]).
+        max_ops: usize,
+    },
     /// Certificate magic or version does not match this verifier.
     #[error("bad Tono header: magic={magic:#x}, version={version}")]
     BadHeader {
@@ -277,9 +298,16 @@ pub fn emit_block_diag_precision_cert() -> Vec<i64> {
 /// Replays a flat Tono word-array certificate against `spec` in `O(nodes)` time with zero search.
 ///
 /// # Errors
-/// Returns a deterministic [`TonoError`] on any header mismatch, truncation,
-/// trailing words, negative Farkas weight, overflow, unsound premise, or failed goal entailment.
+/// Returns a deterministic [`TonoError`] on any oversized payload, excessive op count,
+/// header mismatch, truncation, trailing words, negative Farkas weight, overflow,
+/// unsound premise, or failed goal entailment.
 pub fn replay_tono_cert(cert: &[i64], spec: &TonoObligationSpec) -> Result<(), TonoError> {
+    if cert.len() > MAX_TONO_WORDS {
+        return Err(TonoError::OversizedPayload {
+            len: cert.len(),
+            max_words: MAX_TONO_WORDS,
+        });
+    }
     let mut cursor = 0_usize;
     let magic = read_word(cert, &mut cursor, "magic")?;
     let version = read_word(cert, &mut cursor, "version")?;
@@ -288,6 +316,12 @@ pub fn replay_tono_cert(cert: &[i64], spec: &TonoObligationSpec) -> Result<(), T
     }
     let num_vars = read_usize(cert, &mut cursor, "num_vars")?;
     let num_nodes = read_usize(cert, &mut cursor, "num_nodes")?;
+    if num_nodes > MAX_TONO_OPS {
+        return Err(TonoError::TooManyOps {
+            num_nodes,
+            max_ops: MAX_TONO_OPS,
+        });
+    }
     if num_vars != spec.atom_kinds.len() || spec.goal.coeffs.len() != num_vars {
         return Err(TonoError::VarCountMismatch {
             cert_vars: num_vars,
@@ -586,6 +620,33 @@ mod tests {
             Err(TonoError::TrailingWords {
                 cursor: 25,
                 total: 26,
+            })
+        );
+    }
+
+    #[test]
+    fn rejects_oversized_payload_and_too_many_ops() {
+        let spec = block_diag_precision_obligation();
+        let oversized = vec![0_i64; MAX_TONO_WORDS + 1];
+        assert_eq!(
+            replay_tono_cert(&oversized, &spec),
+            Err(TonoError::OversizedPayload {
+                len: MAX_TONO_WORDS + 1,
+                max_words: MAX_TONO_WORDS,
+            })
+        );
+
+        let too_many_ops = [
+            TONO_MAGIC,
+            TONO_VERSION,
+            5,
+            i64::try_from(MAX_TONO_OPS + 1).expect("MAX_TONO_OPS fits in i64"),
+        ];
+        assert_eq!(
+            replay_tono_cert(&too_many_ops, &spec),
+            Err(TonoError::TooManyOps {
+                num_nodes: MAX_TONO_OPS + 1,
+                max_ops: MAX_TONO_OPS,
             })
         );
     }

@@ -12,7 +12,7 @@ use crate::cascade::{SampleConfig, sample_posterior};
 use crate::effects::{PointwiseLogLik, PriorPredictive, PriorPredictiveSample};
 use numenomics_cert::verify_certificate;
 use numenomics_core::rng::{PhaseDomain, Substream};
-use numenomics_model::{DimId, Draw, Dtype, Model, Size, VarDecl, VarKind};
+use numenomics_model::{DimId, Draw, Dtype, Model, Size, Support, VarDecl, VarKind};
 use numenomics_passes::{BoundData, CompileOptions, CompiledPlan, ReducedPosterior, compile_plan};
 use numenomics_ref::{DataEnv, ParamEnv};
 use serde::{Deserialize, Serialize};
@@ -386,7 +386,7 @@ pub fn run_sbc(
             let mut lls = Vec::with_capacity(out.reconstructed_draws.len());
             let mut failed_ll = false;
             for draw in &out.reconstructed_draws {
-                let d_params = draw_to_param_env(draw, &pp.params);
+                let d_params = draw_to_param_env(model, draw, &pp.params);
                 match PointwiseLogLik.eval(model, &sim_ref, &d_params) {
                     Ok(res) => lls.push(res.total),
                     Err(msg) => {
@@ -597,6 +597,16 @@ fn validate_config(cfg: &SbcConfig) -> Result<(), String> {
 fn verify_plan_certificates(plan: &CompiledPlan) -> Result<usize, String> {
     let mut verified = 0usize;
     let mut current = plan.pre_density.clone();
+    for hmm in &plan.hmm_marginals {
+        verify_certificate(&current, &hmm.rewrite.post, &hmm.certificate).map_err(|e| {
+            format!(
+                "Pass 3 HMM certificate verification failed for `{}`: {e}",
+                hmm.discrete_name
+            )
+        })?;
+        current = hmm.rewrite.post.clone();
+        verified += 1;
+    }
     for elim in &plan.eliminations {
         verify_certificate(&current, &elim.rewrite.post, &elim.certificate).map_err(|e| {
             format!(
@@ -605,6 +615,16 @@ fn verify_plan_certificates(plan: &CompiledPlan) -> Result<usize, String> {
             )
         })?;
         current = elim.rewrite.post.clone();
+        verified += 1;
+    }
+    for mv in &plan.mv_eliminations {
+        verify_certificate(&current, &mv.rewrite.post, &mv.certificate).map_err(|e| {
+            format!(
+                "Pass 4 mv certificate verification failed for `{}`: {e}",
+                mv.eliminated_name
+            )
+        })?;
+        current = mv.rewrite.post.clone();
         verified += 1;
     }
     for nc in &plan.non_centerings {
@@ -759,11 +779,20 @@ fn build_sim_data(
     (sim_bound, sim_ref)
 }
 
-fn draw_to_param_env(draw: &Draw, fallback: &ParamEnv) -> ParamEnv {
-    ParamEnv {
-        reals: draw.values.clone(),
-        discrete: fallback.discrete.clone(),
+fn draw_to_param_env(model: &Model, draw: &Draw, fallback: &ParamEnv) -> ParamEnv {
+    let mut reals = draw.values.clone();
+    let mut discrete = fallback.discrete.clone();
+    for var in &model.vars {
+        if var.kind == VarKind::Param
+            && matches!(var.ty.support, Support::Finite(_))
+            && let Some(vals) = reals.remove(&var.name)
+        {
+            #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+            let indices: Vec<usize> = vals.into_iter().map(|v| v.round() as usize).collect();
+            discrete.insert(var.name.clone(), indices);
+        }
     }
+    ParamEnv { reals, discrete }
 }
 
 fn lookup_param_value(params: &ParamEnv, var_name: &str, elem_index: usize) -> Option<f64> {

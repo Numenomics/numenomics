@@ -1,0 +1,118 @@
+# `numenomics-cert` Formal Specification
+
+`numenomics-cert` is the minimal Trusted Computing Base (TCB) replay verifier for Numenomics PPL v2 `ModelGraph` rewrites. It is intentionally smaller and simpler than the untrusted optimizer passes in `numenomics-passes`: pure safe Rust (zero `unsafe`), zero floating-point search heuristics, zero external crypto or JSON dependencies, and portable to `wasm32-unknown-unknown`.
+
+## 1. Global Verification Contract & Non-Vacuity
+
+Before dispatching to any rule-specific witness verifier, `verify_certificate(pre, post, cert)` in [`src/checker.rs`](../src/checker.rs) enforces:
+
+1. **Digest Integrity (`CertError::DigestMismatch`)**: `cert.compute_digest() == cert.digest` using domain-separated canonical encoding (`"numenomics.cert.v2"`) and pure-Rust FIPS 180-4 SHA-256 (`numenomics_model::ContentHash::sha256`).
+2. **Non-Empty Rule & Theorem (`CertError::VacuousRewrite`)**: Neither `cert.rule_id` nor `cert.theorem` may be empty or whitespace-only.
+3. **Model Hash Binding (`CertError::ModelHashMismatch`)**: `pre.model_hash == cert.model_hash` and `post.model_hash == cert.model_hash`.
+4. **Density Hash Binding (`CertError::PreDensityHashMismatch`, `CertError::PostDensityHashMismatch`)**: `pre.content_hash() == cert.pre_density_hash` and `post.content_hash() == cert.post_density_hash`.
+5. **Non-Vacuous Rewrite (`CertError::VacuousRewrite`)**: `pre.content_hash() != post.content_hash()`. A certificate claiming a rewrite that leaves the constrained density unchanged is rejected.
+6. **Constrained Frame Invariant (`CertError::UnexpectedJacobians`)**: `pre.jacobians.is_empty() && post.jacobians.is_empty()`. Support bijector Jacobians belong strictly to `Density<Unconstrained>` (Pass 6) and must never appear in constrained-frame rewrite proofs.
+7. **Rule/Theorem Pairing (`CertError::UnknownTheorem`)**: `(cert.rule_id, cert.theorem)` must exactly match the registered pair for the `CertWitness` variant.
+
+Across **all four** witness kinds, the verifier also enforces:
+
+- **Fresh Replacement Factor ID (`CertError::InvalidPostFactors`)**: The certified marginal or replacement factor ID (`marginal_factor_id`, `std_prior_factor_id`, or `marginal_factor`) must not already exist in `pre.factors`.
+- **Surviving Factor Preservation**: Every factor in `pre.factors` outside the eliminated/replaced factor IDs must appear unchanged in `post.factors`.
+
+## 2. Certified Rule → Witness → Lean 4 Theorem Mapping
+
+| Rule ID (`RULE_*`) | Witness Struct | Checker Preconditions & Non-Vacuity | Lean 4 Theorem (`pudding/lean/src/NumenomicsPPL/`) |
+| --- | --- | --- | --- |
+| `logquad.block_diag_eliminate` (`RULE_LOGQUAD_BLOCK_DIAG`) | `LogQuadBlockDiagWitness` | `eliminated_var: Real[plate_dim]` with `Support::Real`; `post.state_vars = pre.state_vars \ {eliminated_var}`; unmodified latent `Normal` prior on `alpha[g]` with args `[prior_mean, prior_sd]`; unmodified observed `Normal` likelihood on `y[...]` via `DirectPlate` or `IndexedMap` with `obs_sd`; exhaustiveness (no leak into `prior_mean`, `prior_sd`, `obs_sd`, surviving pre factors, or `marginal_factor_id`); algebraic strict positivity of `prior_sd` and `obs_sd`; Tono Farkas certificate replay of `1/tau^2 + n_g/sigma^2 > 0`; fresh `marginal_factor_id` replacing `{prior, obs}` in `post.factors`. | `NumenomicsPPL.logQuad_blockDiag_sound` in `LogQuad.lean` |
+| `logquad.block_diag_mv_eliminate` (`RULE_LOGQUAD_BLOCK_DIAG_MV`) | `LogQuadBlockDiagMvWitness` | Distinct existing `group_dim` and `feature_dim`; `eliminated_var: Real[group_dim, feature_dim]` with `Support::Real`; `post.state_vars = pre.state_vars \ {eliminated_var}`; at least one of `prior_tau_var` or `prior_chol_corr_var` present; typed `prior_mu_var: Real[feature_dim]`, optional `prior_tau_var: Real[feature_dim]` (nonnegative lower support), optional `prior_chol_corr_var: CholCorr/Spd[feature_dim, feature_dim]`, scalar `obs_sigma_var` (nonnegative lower support), data `design_var: Real[obs_dim, feature_dim]`, data `group_map_var: Index(group_dim)[obs_dim]`, data `obs_y_var: Real[obs_dim]`; unmodified latent `MvNormalChol` prior over `[group_dim]`; unmodified observed `Normal` over `[obs_dim]` with `dot(X[i], beta[group[i]])` and algebraically positive `obs_sigma_var`; exhaustiveness (no leak into any other pre factor or any post factor); fresh `marginal_factor` (`Potential` or `Table`) replacing `{prior, obs}`. | `NumenomicsPPL.logQuad_blockDiag_mv_sound` in `LogQuadMv.lean` |
+| `non_center_chart` (`RULE_NON_CENTER`) | `NonCenterWitness` | `centered_var: Real[plate_dim]` with `Support::Real`; `non_centered_var` fresh across `pre.{state_vars, data_vars, deterministic_vars}`; unmodified latent `Normal(loc, scale)` prior on `centered_var`; acyclicity (`loc`, `scale` do not reference `centered_var`); algebraic strict positivity of `scale`; `post.state_vars` equals `pre.state_vars` with `centered_var` replaced in-place by `non_centered_var: Real[plate_dim]`; `post.deterministic_vars` preserves `pre.deterministic_vars` and appends `centered_var = loc + scale * non_centered_var`; fresh `std_prior_factor_id` replacing `prior_factor_id` with unmodified latent `Normal(0, 1)` on `non_centered_var`. | `NumenomicsPPL.nonCenter_sound` in `NonCenter.lean` |
+| `hmm.forward_marginal` (`RULE_HMM_MARGINAL`) | `HmmMarginalWitness` | `time_dim` has `DimKind::Seq`; `state_dim` exists; `discrete_var: Int[time_dim]` with `Support::Finite(state_dim)`; `post.state_vars = pre.state_vars \ {discrete_var}`; `init_probs_var: Real[state_dim]` (`Simplex`), `trans_var: Real[state_dim, state_dim]` (`Simplex`), `emission_mu_var: Real[state_dim]`, `emission_sigma_var` scalar or `[state_dim]`; unmodified latent `Categorical` transition factor over `[time_dim]` with `select(t == 0, pi, trans[z[t - 1]])` (or equivalent `t > 0` / `t != 0` guard); unmodified observed `Normal` emission factor over `[time_dim]` on observed data with `mu[z[t]]` and algebraically positive `sigma`; exhaustiveness (no leak into other pre factors or any post factor); fresh `marginal_factor` (`Potential` or `Table`) replacing `{transition, emission}`. | `NumenomicsPPL.hmm_marginal_sound` in `HmmMarginal.lean` |
+
+### Note on Algebraic Positivity
+
+`is_algebraically_positive(density, expr)` in `src/checker.rs` accepts only:
+- Finite strictly positive numeric literals (`Real(v)` with `v > 0.0 && v.is_finite()`, or `Int(v)` with `v > 0`).
+- References to variables whose declared `Support` is `Lower(lo)` or `Interval(lo, _)` with finite literal `lo >= 0` (matching constrained positive/nonnegative declarations).
+- `Gather` indexing into an expression that is itself algebraically positive.
+
+All other expressions are conservatively rejected with `CertError::UnprovedPositiveDefiniteness`.
+
+## 3. Tono Farkas Positivity Certificate Wire Specification
+
+Tono certificates are flat `i64` word arrays replayed in `O(num_nodes)` time with zero search by `replay_tono_cert(cert, spec)` in [`src/tono.rs`](../src/tono.rs).
+
+### Header & Structural Bounds
+
+| Constant | Value | Meaning |
+| --- | --- | --- |
+| `TONO_MAGIC` | `0x544F_4E4F_4345_5254` | ASCII `"TONOCERT"` magic word at offset `0`. |
+| `TONO_VERSION` | `1` | Encoding version word at offset `1`. |
+| `MAX_TONO_WORDS` | `4096` | Upfront maximum slice length checked before header decoding (`TonoError::OversizedPayload`). |
+| `MAX_TONO_OPS` | `512` | Upfront maximum `num_nodes` header word checked before allocating the fact table (`TonoError::TooManyOps`). |
+
+Header layout (4 words):
+
+```text
+[magic: i64, version: i64, num_vars: i64, num_nodes: i64]
+```
+
+### Opcodes & Arithmetic Rules
+
+| Opcode Constant | Value | Operands | Semantics |
+| --- | --- | --- | --- |
+| `OP_ASSUME` | `1` | `assumption_idx` | Appends `spec.assumptions[assumption_idx]` to the derived fact table. |
+| `OP_FARKAS_COMBINE` | `2` | `k, (fact_idx, weight) * k` | Requires `weight >= 0` for every term (`TonoError::NegativeFarkasWeight`). Accumulates `sum_i weight_i * fact_i` using overflow-checked `i64::checked_mul` and `i64::checked_add` (`TonoError::ArithmeticOverflow`). Result is strict (`>`) iff at least one term has `weight > 0 && fact.strict`. |
+| `OP_POS_INV_SQ` | `3` | `src_fact_idx, dst_var` | Requires `spec.atom_kinds[dst_var] == InvSq(src_var)` and `facts[src_fact_idx]` entails unit bound `x_{src_var} > 0`. Produces `x_{dst_var} > 0`. |
+| `OP_NONNEG_DIV_SQ` | `4` | `num_fact_idx, den_fact_idx, dst_var` | Requires `spec.atom_kinds[dst_var] == NonNegDivSq { num, den }`, `facts[num_fact_idx]` entails `x_{num} >= 0`, and `facts[den_fact_idx]` entails `x_{den} > 0`. Produces `x_{dst_var} >= 0`. |
+| `OP_ASSERT_GOAL` | `5` | `fact_idx` | Verifies `facts[fact_idx]` has exact coefficient equality with `spec.goal` and either `derived.rhs > goal.rhs` or `derived.rhs == goal.rhs && (derived.strict || !goal.strict)`. |
+
+After executing exactly `num_nodes` operations, the verifier requires:
+- `cursor == cert.len()` (no trailing unconsumed words, `TonoError::TrailingWords`).
+- At least one `OP_ASSERT_GOAL` executed successfully (`TonoError::GoalNeverAsserted`).
+
+### Canonical 25-Word Block-Diagonal Precision Certificate
+
+`emit_block_diag_precision_cert()` emits the canonical 25-word proof of:
+
+```text
+tau > 0, sigma > 0, n_g >= 0  |-  1/tau^2 + n_g/sigma^2 > 0
+```
+
+with atom coordinates `[tau, sigma, n_g, inv_tau_sq, n_g_div_sigma_sq]`:
+
+| Word Offsets | Words | Meaning |
+| --- | --- | --- |
+| `0..4` | `[TONO_MAGIC, TONO_VERSION, 5, 7]` | Header: 5 atoms, 7 proof nodes. |
+| `4..6` | `[OP_ASSUME, 0]` | Fact 0: `tau > 0`. |
+| `6..8` | `[OP_ASSUME, 1]` | Fact 1: `sigma > 0`. |
+| `8..10` | `[OP_ASSUME, 2]` | Fact 2: `n_g >= 0`. |
+| `10..13` | `[OP_POS_INV_SQ, 0, 3]` | Fact 3: `1/tau^2 > 0`. |
+| `13..17` | `[OP_NONNEG_DIV_SQ, 2, 1, 4]` | Fact 4: `n_g/sigma^2 >= 0`. |
+| `17..23` | `[OP_FARKAS_COMBINE, 2, 3, 1, 4, 1]` | Fact 5: `1 * fact_3 + 1 * fact_4 > 0`. |
+| `23..25` | `[OP_ASSERT_GOAL, 5]` | Asserts fact 5 entails `1/tau^2 + n_g/sigma^2 > 0`. |
+
+## 4. Verification Receipts & Assumption Ledger
+
+[`src/receipt.rs`](../src/receipt.rs) provides tamper-evident audit artifacts inspired by Anneal, Tenet, and Couplet:
+
+- **`VerificationReceipt` (`numenomics-receipt/v1`)**: Binds `schema_version`, `model_name`, `model_hash`, `proven` (`ProvenRewriteEntry`), `assumed` (`AssumedEntry`), `unverified` (`UnverifiedEntry`), and `all_certificates_verified` under a deterministic pure-Rust SHA-256 `receipt_digest` (`CanonicalEncoder::new("numenomics.receipt.v1")`).
+- **`VerificationReceipt::to_ndjson()`**: Emits a streaming newline-delimited JSON audit log consisting of one `{"kind":"header",...}` line followed by one line per `proven`, `assumed`, and `unverified` entry, escaped per RFC 8259 without external JSON dependencies.
+- **`AssumptionLedger` (`numenomics-ledger/v1`)**: Stores tracked assumptions in a deterministic `BTreeMap<String, LedgerEntry>`. Calling `reconcile_ledger(&mut self, receipt)` assigns:
+  - `LedgerStatus::New` when an assumption key is first observed.
+  - `LedgerStatus::Accepted` when `model_hash`, `by`, and `reason` match the stored record.
+  - `LedgerStatus::Revised` when `model_hash`, `by`, or `reason` changed since the prior record, updating the stored hash/metadata to surface silent drift.
+
+## 5. Proved vs. Assumed Trust Boundary
+
+### Proved (Formal `SoundRewrite` + Replay-Verified Certificate)
+
+- Measure-theoretic soundness of the four rewrite rules listed in Section 2 (`ν.bind K = μ`), proved in Lean 4 over Mathlib under `pudding/lean/src/NumenomicsPPL/`.
+- Structural integrity, hash binding, non-vacuity, exhaustiveness, fresh factor IDs, and algebraic positivity side-conditions checked on every compile by `verify_certificate`.
+- Strict posterior precision side-condition (`1/tau^2 + n_g/sigma^2 > 0`) for scalar block-diagonal Gaussian elimination via overflow-checked Tono Farkas replay.
+
+### Assumed (Outside the Formal Proof Chain)
+
+- **`Evidence::Assumed` Subsystems**: External front-end lowerings such as `stan-import` are not proved equivalent to the source program in Lean 4; they must be recorded as `AssumedEntry` values in `VerificationReceipt` and tracked across compiles via `AssumptionLedger`.
+- **`Evidence::Tested` Passes**: Rewrites or lowering stages (e.g., Pass 6 bijector Jacobian attachment, Tier 2 fused kernel lowering) validated empirically against the Reference Interpreter rather than by a `RewriteCertificate` are recorded as `UnverifiedEntry` (or refused under `--certified`).
+- **Floating-Point Leaf Semantics**: Lean 4 theorems are proved over exact real numbers (`ℝ`) and extended nonnegative reals (`ℝ≥0∞`). IEEE-754 rounding, subnormals, overflow, and cross-platform numerical differences outside x86-64 Linux are outside the formal `SoundRewrite` proofs.
+- **Foundational Toolchain**: Soundness relies on the Lean 4 kernel and Mathlib axioms, the Rust compiler (`rustc`), and SHA-256 collision resistance in `numenomics_model::ContentHash::sha256`.

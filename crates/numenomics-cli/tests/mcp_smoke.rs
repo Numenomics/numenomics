@@ -440,6 +440,14 @@ fn mcp_check_fmt_explain_smoke() {
             .any(|d| d["status"] == "fired" && d["certificate_digest"].is_string()),
         "expected fired pass with certificate_digest in {decisions:?}"
     );
+    let mermaid = exp["mermaid"].as_str().expect("mermaid string");
+    assert!(mermaid.starts_with("flowchart LR\n"), "mermaid:\n{mermaid}");
+    assert!(
+        mermaid.contains("Pass 4: LogQuad 1D alpha"),
+        "mermaid:\n{mermaid}"
+    );
+    assert!(exp["hmm_marginals"].is_array(), "num_explain: {exp}");
+    assert!(exp["mv_eliminations"].is_array(), "num_explain: {exp}");
 }
 
 #[test]
@@ -484,6 +492,7 @@ fn mcp_prior_audit_sample_smoke() {
             .expect("certificates_verified")
             >= 1
     );
+    assert_audit_receipt(&audit);
 
     // 6. num_sample (default wait mode, lightweight smoke config)
     let (samp, is_err) = call_tool(
@@ -540,4 +549,26 @@ fn mcp_prior_audit_sample_smoke() {
         "expected joint_log_lik in {sbc_qs:?}"
     );
     assert!(sbc["next"].is_string(), "num_sbc missing next hint: {sbc}");
+}
+
+fn assert_audit_receipt(audit: &Value) {
+    let receipt = &audit["receipt"];
+    assert_eq!(
+        receipt["schema_version"], "numenomics-receipt/v1",
+        "audit: {audit}"
+    );
+    assert_eq!(receipt["all_certificates_verified"], true, "audit: {audit}");
+    assert!(
+        !receipt["proven"].as_array().expect("proven").is_empty(),
+        "expected proven receipt entries: {audit}"
+    );
+    assert!(receipt["assumed"].is_array(), "audit: {audit}");
+    assert_eq!(
+        receipt["receipt_digest"]
+            .as_str()
+            .expect("receipt_digest")
+            .len(),
+        64,
+        "audit: {audit}"
+    );
 }

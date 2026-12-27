@@ -29,6 +29,9 @@ pub enum CertError {
     /// Post-rewrite density hash does not match `cert.post_density_hash`.
     #[error("post-rewrite density content hash mismatch")]
     PostDensityHashMismatch,
+    /// Certificate represents a vacuous rewrite (identical pre/post density or blank rule/theorem).
+    #[error("vacuous rewrite certificate: {0}")]
+    VacuousRewrite(String),
     /// Unknown or unregistered rule/theorem pair.
     #[error("unknown rule/theorem pair: rule=`{rule}`, theorem=`{theorem}`")]
     UnknownTheorem {
@@ -88,14 +91,26 @@ pub fn verify_certificate(
     if cert.compute_digest() != cert.digest {
         return Err(CertError::DigestMismatch);
     }
+    if cert.rule_id.trim().is_empty() || cert.theorem.trim().is_empty() {
+        return Err(CertError::VacuousRewrite(
+            "rule_id and theorem must be non-empty".into(),
+        ));
+    }
     if pre.model_hash != cert.model_hash || post.model_hash != cert.model_hash {
         return Err(CertError::ModelHashMismatch);
     }
-    if pre.content_hash() != cert.pre_density_hash {
+    let pre_hash = pre.content_hash();
+    if pre_hash != cert.pre_density_hash {
         return Err(CertError::PreDensityHashMismatch);
     }
-    if post.content_hash() != cert.post_density_hash {
+    let post_hash = post.content_hash();
+    if post_hash != cert.post_density_hash {
         return Err(CertError::PostDensityHashMismatch);
+    }
+    if pre_hash == post_hash {
+        return Err(CertError::VacuousRewrite(
+            "pre and post density content hashes are identical".into(),
+        ));
     }
     if !pre.jacobians.is_empty() || !post.jacobians.is_empty() {
         return Err(CertError::UnexpectedJacobians);
@@ -255,7 +270,8 @@ fn verify_logquad_block_diag(
     replay_tono_cert(&w.precision_tono_cert, &block_diag_precision_obligation())
         .map_err(|e| CertError::TonoReplayFailed(e.to_string()))?;
 
-    // 7. Post factors equal surviving pre factors plus the certified marginal factor.
+    // 7. Post factors equal surviving pre factors plus the certified fresh marginal factor.
+    ensure_fresh_factor_id(pre, w.marginal_factor_id, "marginal_factor_id")?;
     let surviving_pre: Vec<_> = pre
         .factors
         .iter()
@@ -412,7 +428,8 @@ fn verify_non_center(
         ));
     }
 
-    // 8. `post.factors` replaces `prior_factor_id` with `z[g] ~ normal(0, 1)` and preserves all others.
+    // 8. `post.factors` replaces `prior_factor_id` with fresh `z[g] ~ normal(0, 1)` and preserves all others.
+    ensure_fresh_factor_id(pre, w.std_prior_factor_id, "std_prior_factor_id")?;
     if post.factors.len() != pre.factors.len() {
         return Err(CertError::InvalidPostFactors(
             "post.factors count mismatch for non-centering".into(),
@@ -626,7 +643,8 @@ fn verify_hmm_marginal(
         }
     }
 
-    // 8. Post factors must equal surviving pre factors plus the certified marginal factor.
+    // 8. Post factors must equal surviving pre factors plus the certified fresh marginal factor.
+    ensure_fresh_factor_id(pre, w.marginal_factor, "marginal_factor")?;
     let surviving_pre: Vec<_> = pre
         .factors
         .iter()
@@ -772,7 +790,8 @@ fn verify_logquad_block_diag_mv(
         }
     }
 
-    // 7. Post factors must equal surviving pre factors plus certified Potential/Table marginal.
+    // 7. Post factors must equal surviving pre factors plus certified fresh Potential/Table marginal.
+    ensure_fresh_factor_id(pre, w.marginal_factor, "marginal_factor")?;
     let surviving_pre: Vec<_> = pre
         .factors
         .iter()
@@ -1257,6 +1276,19 @@ fn find_factor(factors: &[Factor], id: numenomics_model::FactorId) -> Option<&Fa
     factors.iter().find(|f| f.id == id)
 }
 
+fn ensure_fresh_factor_id(
+    pre: &Density<Constrained>,
+    new_factor_id: numenomics_model::FactorId,
+    label: &str,
+) -> Result<(), CertError> {
+    if pre.factors.iter().any(|f| f.id == new_factor_id) {
+        return Err(CertError::InvalidPostFactors(format!(
+            "{label} {new_factor_id:?} collides with an existing pre factor"
+        )));
+    }
+    Ok(())
+}
+
 fn is_plate_gather(d: &Density<Constrained>, expr: ExprId, var: VarId, dim: DimId) -> bool {
     let Some(node) = d.exprs.get(expr) else {
         return false;
@@ -1462,5 +1494,73 @@ fn expr_refs_var_inner(
             expr_refs_var_inner(d, *init, target, visited)
                 || expr_refs_var_inner(d, *body, target, visited)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tono::emit_block_diag_precision_cert;
+    use numenomics_model::{Model, SourceSpan};
+
+    fn dummy_cert(
+        density: &Density<Constrained>,
+        rule_id: &str,
+        theorem: &str,
+    ) -> RewriteCertificate {
+        let hash = density.content_hash();
+        RewriteCertificate::seal(
+            rule_id,
+            theorem,
+            density.model_hash,
+            hash,
+            hash,
+            CertWitness::LogQuadBlockDiag(LogQuadBlockDiagWitness {
+                eliminated_var: VarId(0),
+                plate_dim: DimId(0),
+                prior_factor_id: numenomics_model::FactorId(0),
+                obs_factor_id: numenomics_model::FactorId(1),
+                obs_index: ObsIndexSpec::DirectPlate,
+                prior_mean: ExprId(0),
+                prior_sd: ExprId(1),
+                obs_var: VarId(1),
+                obs_sd: ExprId(2),
+                marginal_factor_id: numenomics_model::FactorId(2),
+                precision_tono_cert: emit_block_diag_precision_cert(),
+            }),
+        )
+    }
+
+    #[test]
+    fn rejects_vacuous_rewrite_when_pre_equals_post() {
+        let model = Model::new("vacuous", None, SourceSpan::default());
+        let density = model.to_constrained_density();
+        let cert = dummy_cert(
+            &density,
+            RULE_LOGQUAD_BLOCK_DIAG,
+            THEOREM_LOGQUAD_BLOCK_DIAG,
+        );
+        assert!(matches!(
+            verify_certificate(&density, &density, &cert),
+            Err(CertError::VacuousRewrite(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_blank_rule_or_theorem_as_vacuous() {
+        let model = Model::new("blank_rule", None, SourceSpan::default());
+        let density = model.to_constrained_density();
+
+        let blank_rule = dummy_cert(&density, "   ", THEOREM_LOGQUAD_BLOCK_DIAG);
+        assert!(matches!(
+            verify_certificate(&density, &density, &blank_rule),
+            Err(CertError::VacuousRewrite(_))
+        ));
+
+        let blank_theorem = dummy_cert(&density, RULE_LOGQUAD_BLOCK_DIAG, "");
+        assert!(matches!(
+            verify_certificate(&density, &density, &blank_theorem),
+            Err(CertError::VacuousRewrite(_))
+        ));
     }
 }

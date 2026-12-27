@@ -20,6 +20,12 @@ use std::path::Path;
 /// Canonical schema version identifier stored in every `.numfit` JSON artifact.
 pub const NUMFIT_SCHEMA_VERSION: &str = "numfit/v1";
 
+/// Upper bound on total posterior draws accepted during `.numfit` validation.
+pub const MAX_NUMFIT_DRAWS: usize = 1_000_000;
+
+/// Upper bound on parameter/dimension sizes accepted during `.numfit` validation.
+pub const MAX_NUMFIT_DIM: usize = 1_000_000;
+
 /// Posterior summary and convergence diagnostics for one scalar parameter in a [`NumFit`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FitParamSummary {
@@ -245,12 +251,66 @@ impl NumFit {
                 self.schema_version
             ));
         }
+        if self.draws.len() > MAX_NUMFIT_DRAWS {
+            return Err(format!(
+                "NumFit draws count {} exceeds MAX_NUMFIT_DRAWS ({MAX_NUMFIT_DRAWS})",
+                self.draws.len()
+            ));
+        }
         let expected_cols = self.param_names.len();
+        if expected_cols > MAX_NUMFIT_DIM {
+            return Err(format!(
+                "NumFit param_names count {expected_cols} exceeds MAX_NUMFIT_DIM ({MAX_NUMFIT_DIM})"
+            ));
+        }
+        if self.orig_dim > MAX_NUMFIT_DIM {
+            return Err(format!(
+                "NumFit orig_dim {} exceeds MAX_NUMFIT_DIM ({MAX_NUMFIT_DIM})",
+                self.orig_dim
+            ));
+        }
+        if self.reduced_dim > MAX_NUMFIT_DIM {
+            return Err(format!(
+                "NumFit reduced_dim {} exceeds MAX_NUMFIT_DIM ({MAX_NUMFIT_DIM})",
+                self.reduced_dim
+            ));
+        }
+        if self.orig_dim > 0 && self.reduced_dim > self.orig_dim {
+            return Err(format!(
+                "NumFit reduced_dim ({}) exceeds orig_dim ({})",
+                self.reduced_dim, self.orig_dim
+            ));
+        }
+        for (dim_name, &dim_size) in &self.dim_sizes {
+            if dim_size > MAX_NUMFIT_DIM {
+                return Err(format!(
+                    "NumFit dim_sizes[`{dim_name}`] = {dim_size} exceeds MAX_NUMFIT_DIM ({MAX_NUMFIT_DIM})"
+                ));
+            }
+        }
+        if self.chains > 0 && self.draws_per_chain > 0 {
+            let expected_draws = self
+                .chains
+                .checked_mul(self.draws_per_chain)
+                .ok_or_else(|| "NumFit chains * draws_per_chain overflows usize".to_owned())?;
+            if self.draws.len() != expected_draws {
+                return Err(format!(
+                    "NumFit draws count {} does not match chains * draws_per_chain ({expected_draws})",
+                    self.draws.len()
+                ));
+            }
+        }
         for (idx, row) in self.draws.iter().enumerate() {
             if row.len() != expected_cols {
                 return Err(format!(
                     "NumFit draw row {idx} has length {}, expected {expected_cols}",
                     row.len()
+                ));
+            }
+            if let Some(col) = row.iter().position(|val| !val.is_finite()) {
+                return Err(format!(
+                    "NumFit draw row {idx} column {col} contains non-finite value {}",
+                    row[col]
                 ));
             }
         }

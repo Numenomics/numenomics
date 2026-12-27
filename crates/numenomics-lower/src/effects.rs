@@ -10,7 +10,7 @@
 use numenomics_core::rng::{PhaseDomain, Substream};
 use numenomics_model::{
     Atom, DimId, DistFamily, Dtype, ExprId, ExprKind, FactorId, FactorKind, FactorRole, FaultKind,
-    Literal, MapOp, Model, Outcome, Size, SourceSpan, Support, VarId, VarKind,
+    LinOp, Literal, MapOp, Model, Outcome, Size, SourceSpan, Support, VarId, VarKind,
 };
 use numenomics_ref::math::{
     cholesky_lower, dirichlet_logp, log_sum_exp, mv_normal_chol_logp, mv_normal_logp,
@@ -123,13 +123,22 @@ impl PriorPredictive {
                     arg_tensors.push(env.eval_expr(aid).map_err(outcome_to_string)?);
                 }
 
-                let sampled =
-                    sample_dist(*family, &arg_tensors, &mut rng, factor.span).map_err(|e| {
-                        format!(
-                            "PriorPredictive sampling failed for {}: {e}",
-                            family.as_str()
-                        )
-                    })?;
+                let target_shape = target_var_id
+                    .and_then(|vid| model.var(vid))
+                    .map(|var| var_shape(&var.ty.dims, &env.dim_sizes));
+                let sampled = sample_dist(
+                    *family,
+                    &arg_tensors,
+                    target_shape.as_deref(),
+                    &mut rng,
+                    factor.span,
+                )
+                .map_err(|e| {
+                    format!(
+                        "PriorPredictive sampling failed for {}: {e}",
+                        family.as_str()
+                    )
+                })?;
 
                 if let Some(vid) = target_var_id {
                     let var = model
@@ -205,7 +214,10 @@ impl PriorPredictive {
                         env.vars
                             .insert(vid, Tensor::from_i64(var.ty.dims.clone(), shape, &i64_vals));
                     }
-                } else if let Some(buf) = latent_bufs.get(&vid) {
+                } else if let Some(buf) = latent_bufs.get_mut(&vid) {
+                    if matches!(var.ty.support, Support::Ordered(_)) && shape.len() == 1 {
+                        buf.sort_by(f64::total_cmp);
+                    }
                     env.vars
                         .insert(vid, Tensor::from_f64(var.ty.dims.clone(), shape, buf));
                 }
@@ -912,10 +924,61 @@ impl<'a> EffectEnv<'a> {
                 let refs: Vec<(&Tensor, &[u8])> = resolved.iter().map(|(t, l)| (t, *l)).collect();
                 eval_contract(&refs, output, site)
             }
+            ExprKind::LinOp(op) => self.materialize_linop(op, site),
             other => Err(Outcome::Fault {
                 site,
                 kind: FaultKind::UnsupportedOperation,
                 message: format!("effect handler does not support expr {other:?}"),
+            }),
+        }
+    }
+
+    fn materialize_linop(&mut self, op: &LinOp, site: SourceSpan) -> Result<Tensor, Outcome> {
+        match op {
+            LinOp::Diag { dim, diag } => {
+                let dim_len = self.dim_sizes[dim];
+                let diag_t = self.eval_expr(*diag)?;
+                let mut mat = vec![0.0_f64; dim_len * dim_len];
+                if diag_t.is_scalar() {
+                    let val = diag_t.to_scalar(site)?.as_f64(site)?;
+                    for idx in 0..dim_len {
+                        mat[idx * dim_len + idx] = val;
+                    }
+                } else {
+                    let vals = diag_t.to_f64_vec(site)?;
+                    if vals.len() != dim_len {
+                        return Err(Outcome::Fault {
+                            site,
+                            kind: FaultKind::DimensionMismatch,
+                            message: format!("Diag length {} != {dim_len}", vals.len()),
+                        });
+                    }
+                    for (idx, &val) in vals.iter().enumerate() {
+                        mat[idx * dim_len + idx] = val;
+                    }
+                }
+                Ok(Tensor::from_f64(
+                    vec![*dim, *dim],
+                    vec![dim_len, dim_len],
+                    &mat,
+                ))
+            }
+            LinOp::Dense { dim, matrix } => {
+                let dim_len = self.dim_sizes[dim];
+                let mat_t = self.eval_expr(*matrix)?;
+                if mat_t.shape != [dim_len, dim_len] {
+                    return Err(Outcome::Fault {
+                        site,
+                        kind: FaultKind::DimensionMismatch,
+                        message: format!("Dense shape {:?} != [{dim_len}, {dim_len}]", mat_t.shape),
+                    });
+                }
+                Ok(mat_t)
+            }
+            other => Err(Outcome::Fault {
+                site,
+                kind: FaultKind::UnsupportedOperation,
+                message: format!("effect handler does not support LinOp {other:?}"),
             }),
         }
     }
@@ -929,13 +992,28 @@ impl<'a> EffectEnv<'a> {
         match op {
             MapOp::Select => {
                 let cond = self.eval_expr(args[0])?;
-                let then_v = self.eval_expr(args[1])?;
-                let else_v = self.eval_expr(args[2])?;
-                if cond.to_scalar(site)?.as_bool(site)? {
-                    Ok(then_v)
-                } else {
-                    Ok(else_v)
+                if cond.is_scalar() {
+                    return if cond.to_scalar(site)?.as_bool(site)? {
+                        self.eval_expr(args[1])
+                    } else {
+                        self.eval_expr(args[2])
+                    };
                 }
+                let then_t = self.eval_expr(args[1])?;
+                let else_t = self.eval_expr(args[2])?;
+                let mut out = Vec::with_capacity(cond.data.len());
+                for (idx, &cond_val) in cond.data.iter().enumerate() {
+                    if cond_val.as_bool(site)? {
+                        out.push(then_t.data[if then_t.is_scalar() { 0 } else { idx }]);
+                    } else {
+                        out.push(else_t.data[if else_t.is_scalar() { 0 } else { idx }]);
+                    }
+                }
+                Ok(Tensor {
+                    dims: then_t.dims,
+                    shape: then_t.shape,
+                    data: out,
+                })
             }
             MapOp::Expand(dim) => {
                 let t = self.eval_expr(args[0])?;
@@ -1039,6 +1117,21 @@ fn eval_unary(op: MapOp, s: Scalar, site: SourceSpan) -> Result<Scalar, Outcome>
 }
 
 fn eval_binary(op: MapOp, lhs: Scalar, rhs: Scalar, site: SourceSpan) -> Result<Scalar, Outcome> {
+    // Preserve integer arithmetic for Seq index math like `t - 1`, `t == 0`, `t > 0`.
+    if let (Scalar::Int(ia), Scalar::Int(ib)) = (lhs, rhs) {
+        match op {
+            MapOp::Add => return Ok(Scalar::Int(ia + ib)),
+            MapOp::Sub => return Ok(Scalar::Int(ia - ib)),
+            MapOp::Mul => return Ok(Scalar::Int(ia * ib)),
+            MapOp::Eq => return Ok(Scalar::Bool(ia == ib)),
+            MapOp::Ne => return Ok(Scalar::Bool(ia != ib)),
+            MapOp::Lt => return Ok(Scalar::Bool(ia < ib)),
+            MapOp::Le => return Ok(Scalar::Bool(ia <= ib)),
+            MapOp::Gt => return Ok(Scalar::Bool(ia > ib)),
+            MapOp::Ge => return Ok(Scalar::Bool(ia >= ib)),
+            _ => {}
+        }
+    }
     match op {
         MapOp::And => Ok(Scalar::Bool(lhs.as_bool(site)? && rhs.as_bool(site)?)),
         MapOp::Or => Ok(Scalar::Bool(lhs.as_bool(site)? || rhs.as_bool(site)?)),
@@ -1073,6 +1166,7 @@ fn eval_binary(op: MapOp, lhs: Scalar, rhs: Scalar, site: SourceSpan) -> Result<
 fn sample_dist(
     family: DistFamily,
     args: &[Tensor],
+    target_shape: Option<&[usize]>,
     rng: &mut Substream,
     site: SourceSpan,
 ) -> Result<Vec<f64>, String> {
@@ -1229,11 +1323,68 @@ fn sample_dist(
             let chol = args[1].to_f64_vec(site).map_err(outcome_to_string)?;
             sample_mv_normal_chol(&mu, &chol, rng)
         }
+        DistFamily::LkjCorrChol => {
+            let eta = sarg(0)?;
+            let dim = target_shape
+                .and_then(|s| (s.len() == 2 && s[0] == s[1]).then_some(s[0]))
+                .ok_or_else(|| {
+                    "lkj_corr_chol requires a square [K, K] target variable".to_owned()
+                })?;
+            sample_lkj_corr_chol(dim, eta, rng)
+        }
         other => Err(format!(
             "PriorPredictive does not yet support sampling from {}",
             other.as_str()
         )),
     }
+}
+
+/// Samples a `dim x dim` lower-triangular Cholesky correlation factor from
+/// `LKJ_corr_chol(eta)` via the exact onion-method polar/Beta decomposition
+/// (Lewandowski, Kurowicka, and Joe 2009, Section 3.2).
+fn sample_lkj_corr_chol(dim: usize, eta: f64, rng: &mut Substream) -> Result<Vec<f64>, String> {
+    if dim == 0 {
+        return Err("lkj_corr_chol requires dimension k >= 1".to_owned());
+    }
+    if !eta.is_finite() || eta <= 0.0 {
+        return Err(format!("lkj_corr_chol requires finite eta > 0, got {eta}"));
+    }
+    let mut chol = vec![0.0_f64; dim * dim];
+    chol[0] = 1.0;
+    for row in 1..dim {
+        #[allow(clippy::cast_precision_loss)]
+        let shape_a = 0.5 * (row as f64);
+        #[allow(clippy::cast_precision_loss)]
+        let shape_b = 0.5 * ((dim - 1 - row) as f64) + eta;
+        let gamma_a = sample_gamma(shape_a, 1.0, rng);
+        let gamma_b = sample_gamma(shape_b, 1.0, rng);
+        let gamma_sum = gamma_a + gamma_b;
+        let sq_radius = if gamma_sum > 0.0 {
+            (gamma_a / gamma_sum).clamp(0.0, 1.0 - 1e-15)
+        } else {
+            0.0
+        };
+        let radius = sq_radius.sqrt();
+
+        // Sample a unit direction uniformly on S^{row - 1}.
+        let mut dir = vec![0.0_f64; row];
+        let mut norm_sq = 0.0_f64;
+        for entry in &mut dir {
+            let draw = rng.normal_f64();
+            *entry = draw;
+            norm_sq += draw * draw;
+        }
+        let norm = norm_sq.sqrt();
+        if norm > 0.0 {
+            for (col, &entry) in dir.iter().enumerate() {
+                chol[row * dim + col] = radius * (entry / norm);
+            }
+        } else {
+            chol[row * dim] = radius;
+        }
+        chol[row * dim + row] = (1.0 - sq_radius).max(1e-15).sqrt();
+    }
+    Ok(chol)
 }
 
 fn sample_mv_normal_chol(

@@ -6,6 +6,7 @@
 
 pub mod cert;
 pub mod checker;
+pub mod receipt;
 pub mod tono;
 
 pub use cert::{
@@ -15,8 +16,13 @@ pub use cert::{
     THEOREM_LOGQUAD_BLOCK_DIAG, THEOREM_LOGQUAD_BLOCK_DIAG_MV, THEOREM_NON_CENTER,
 };
 pub use checker::{CertError, verify_certificate};
+pub use receipt::{
+    AssumedEntry, AssumptionLedger, LEDGER_SCHEMA_VERSION, LedgerEntry, LedgerStatus,
+    ProvenRewriteEntry, RECEIPT_SCHEMA_VERSION, UnverifiedEntry, VerificationReceipt,
+};
 pub use tono::{
-    OP_ASSERT_GOAL, OP_ASSUME, OP_FARKAS_COMBINE, OP_NONNEG_DIV_SQ, OP_POS_INV_SQ, TONO_MAGIC,
-    TONO_VERSION, TonoAtomKind, TonoError, TonoLinearFact, TonoObligationSpec,
-    block_diag_precision_obligation, emit_block_diag_precision_cert, replay_tono_cert,
+    MAX_TONO_OPS, MAX_TONO_WORDS, OP_ASSERT_GOAL, OP_ASSUME, OP_FARKAS_COMBINE, OP_NONNEG_DIV_SQ,
+    OP_POS_INV_SQ, TONO_MAGIC, TONO_VERSION, TonoAtomKind, TonoError, TonoLinearFact,
+    TonoObligationSpec, block_diag_precision_obligation, emit_block_diag_precision_cert,
+    replay_tono_cert,
 };
