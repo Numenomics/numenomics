@@ -343,6 +343,62 @@ fn per_element_interval_bounds_pass_the_static_check() {
         x[m]: interval(lo[m], hi[m]) ~ uniform(lo[m], hi[m])\n        observe y[m] ~ normal(mu + x[m], 1)\n    }\n}\n";
     let case = Case::new("interval", source, &json!({}));
     assert_eq!(case.json("check @model.num --json")["ok"], true);
+
+    // `lo[m]` keeps the axis `K`, so it is no number.
+    case.write(
+        "wide.num",
+        &source.replace("iv[M](lo: real[M]", "iv[M, K](lo: real[M, K]"),
+    );
+    let err = case.run("check @wide.num --json").expect_err("extra axis");
+    let doc: Value = serde_json::from_str(&err).expect("JSON");
+    let message = doc["diagnostics"].to_string();
+    assert!(
+        message.contains("must be a scalar") && message.contains("[K]"),
+        "{message}"
+    );
+}
+
+#[test]
+fn emit_names_must_be_new() {
+    for name in ["mu", "y", "twice"] {
+        let source = format!(
+            "model m[N](y: real[N]) {{\n    mu ~ normal(0, 1)\n    other ~ normal(10, 0.1)\n    \
+             plate i in N {{\n        observe y[i] ~ normal(mu, 1)\n    }}\n    \
+             emit twice = 2 * mu\n    emit {name} = other\n}}\n"
+        );
+        let case = Case::new("emit_name", &source, &json!({}));
+        let err = case.run("check @model.num").expect_err(name);
+        assert!(err.contains(&format!("emit `{name}`")), "{err}");
+    }
+}
+
+#[test]
+fn bisect_fails_on_data_the_model_cannot_evaluate() {
+    let mut data = schools_data();
+    data["sigma"][2] = json!(-16.0);
+    for source in [
+        SCHOOLS.to_owned(),
+        SCHOOLS.replace("sigma: real[School]", "sigma: positive[School]"),
+    ] {
+        let case = Case::new("bisect_bad", &source, &data);
+        for flags in ["", "--json"] {
+            let err = case
+                .run(&format!("bisect @model.num --data @data.json {flags}"))
+                .expect_err("negative scale");
+            assert!(
+                err.contains("cannot evaluate `schools`") && err.contains("sigma"),
+                "{err}"
+            );
+        }
+    }
+
+    let (_, source, mut data) = zoo().swap_remove(2);
+    data["y"][0] = json!(-1);
+    let case = Case::new("bisect_count", source, &data);
+    let err = case
+        .run("bisect @model.num --data @data.json")
+        .expect_err("negative count");
+    assert!(err.contains("cannot evaluate"), "{err}");
 }
 
 #[test]

@@ -213,22 +213,51 @@ fn undefined_diagnostics_survive_a_round_trip_into_loo_and_priorsense() {
 }
 
 #[test]
-fn files_written_with_null_moments_are_repaired_from_their_draws() {
+fn summaries_of_older_files_are_rebuilt_from_their_draws() {
     let (_, fit, _) = fit(HMM, &hmm_data());
-    let mut doc: Value =
+    let current: Value =
         serde_json::from_str(&fit.to_json_string().expect("write")).expect("parse");
-    for summary in doc["summaries"].as_array_mut().expect("summaries") {
+    let mut legacy = current.clone();
+    legacy
+        .as_object_mut()
+        .expect("object")
+        .remove("summaries_from_draws");
+    // An older writer stored `null`, or finite but unconstrained moments, and cut the table.
+    let summaries = legacy["summaries"].as_array_mut().expect("summaries");
+    summaries.truncate(4);
+    for (row, summary) in summaries.iter_mut().enumerate() {
         for field in ["mean", "sd", "q05", "q50", "q95", "rhat", "ess_bulk"] {
-            summary[field] = Value::Null;
+            summary[field] = if row % 2 == 0 {
+                Value::Null
+            } else {
+                Value::from(-3.5)
+            };
         }
     }
-    let repaired = NumFit::from_json_str(&doc.to_string()).expect("old file");
-    for (got, want) in repaired.summaries.iter().zip(&fit.summaries) {
-        assert_eq!(got.name, want.name);
-        assert!((got.mean - want.mean).abs() < 1e-12, "{}", got.name);
-        assert!((got.q95 - want.q95).abs() < 1e-12, "{}", got.name);
-        assert_eq!(got.rhat, None);
+    let rebuilt = NumFit::from_json_str(&legacy.to_string()).expect("old file");
+    assert_eq!(rebuilt.summaries.len(), fit.summaries.len());
+    for want in &fit.summaries {
+        let summary = &want.name;
+        let got = rebuilt.summaries.iter().find(|s| &s.name == summary);
+        let got = got.unwrap_or_else(|| panic!("no summary of `{}`", want.name));
+        // Parsing a draw may change its last bit.
+        for (got, want) in [
+            (got.mean, want.mean),
+            (got.sd, want.sd),
+            (got.q05, want.q05),
+            (got.q50, want.q50),
+            (got.q95, want.q95),
+        ] {
+            assert!((got - want).abs() < 1e-12, "{}: {got} {want}", summary);
+        }
+        assert_eq!((got.rhat, got.ess_bulk), (want.rhat, want.ess_bulk));
     }
+
+    // A current file is taken as written.
+    let mut edited = current;
+    edited["summaries"][0]["mean"] = Value::from(-3.5);
+    let reread = NumFit::from_json_str(&edited.to_string()).expect("current file");
+    assert!((reread.summaries[0].mean + 3.5).abs() < 1e-12);
 }
 
 #[test]
@@ -263,6 +292,55 @@ fn emits_are_drawn_summarized_and_reproducible() {
     // A quantity that cannot be stored is named, and does not take the others with it.
     assert_eq!(warnings.len(), 1, "{warnings:?}");
     assert!(warnings[0].contains("`broken`"), "{warnings:?}");
+}
+
+#[test]
+fn an_emit_never_replaces_another_quantity() {
+    let source = "model m[N](y: real[N]) {\n    mu ~ normal(0, 1)\n    other ~ normal(10, 0.1)\n    \
+                  plate i in N {\n        observe y[i] ~ normal(mu, 1)\n    }\n    emit twice = 2 * mu\n}\n";
+    let data = BoundData::new()
+        .with_dim("N", 3)
+        .with_reals("y", vec![0.1, -0.2, 0.0]);
+    let clash = source.replace("emit twice = 2 * mu", "emit mu = other");
+    let err = compile_source(&clash, &ModuleRegistry::new(), None).expect_err("must reject");
+    assert!(err.to_string().contains("emit `mu`"), "{err}");
+
+    // `attach_emits` also refuses a model that was built without the static check.
+    let mut model = compile_source(source, &ModuleRegistry::new(), None).expect("compile");
+    let plan = compile_plan(&model, CompileOptions::default()).expect("plan");
+    let posterior = ReducedPosterior::bind(plan, &data).expect("bind");
+    let mut out = sample_posterior(&posterior, &config(), "m").expect("sample");
+    let before = out.reconstructed_draws.clone();
+    let original = model.emits[0].clone();
+    for name in ["mu", "y", "twice"] {
+        let mut emit = original.clone();
+        name.clone_into(&mut emit.name);
+        model.emits = vec![original.clone(), emit];
+        let err = attach_emits(&model, &data, &config(), &mut out).expect_err("collision");
+        assert!(err.contains(&format!("emit `{name}`")), "{err}");
+        assert_eq!(out.reconstructed_draws, before);
+    }
+}
+
+#[test]
+fn invalid_rng_arguments_are_reported_instead_of_clamped() {
+    let source = "model m[N](y: real[N]) {\n    mu ~ normal(0, 1)\n    plate i in N {\n        \
+                  observe y[i] ~ normal(mu, 1)\n    }\n    emit a = bernoulli_rng(2)\n    \
+                  emit b = normal_rng(mu, 0 - 1)\n    emit c = poisson_rng(0 - 3)\n    \
+                  emit d = poisson_rng(1000)\n}\n";
+    let data = BoundData::new()
+        .with_dim("N", 2)
+        .with_reals("y", vec![0.1, -0.2]);
+    let (_, fit, warnings) = fit(source, &data);
+    assert_eq!(warnings.len(), 3, "{warnings:?}");
+    assert!(warnings[0].contains("probability in [0, 1], got 2"));
+    assert!(warnings[1].contains("scale > 0, got -1"));
+    assert!(warnings[2].contains("got -3"));
+    let d = column(&fit, "d");
+    assert!(
+        d.iter()
+            .all(|v| v.fract() == 0.0 && (*v - 1000.0).abs() < 200.0)
+    );
 }
 
 #[test]

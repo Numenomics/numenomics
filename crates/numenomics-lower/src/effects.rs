@@ -10,9 +10,9 @@
 use crate::dist_sample::sample_dist;
 use numenomics_core::rng::{PhaseDomain, Substream};
 use numenomics_model::{
-    Atom, DimId, DistFamily, Draw, Dtype, ExprId, ExprKind, FactorId, FactorKind, FactorRole,
-    FaultKind, LinOp, Literal, MapOp, Model, Outcome, Size, SourceSpan, Support, VarId, VarKind,
-    is_ode_kernel,
+    Atom, DimId, DistFamily, DistModifier, Draw, Dtype, ExprId, ExprKind, Factor, FactorId,
+    FactorKind, FactorRole, FaultKind, LinOp, Literal, MapOp, Model, Outcome, Size, SourceSpan,
+    Support, VarId, VarKind, is_ode_kernel,
 };
 use numenomics_ref::math::{
     dirichlet_logp, log_sum_exp, mv_normal_chol_logp, mv_normal_logp, mv_normal_prec_logp,
@@ -32,6 +32,9 @@ pub struct PriorPredictiveSample {
     pub y_sim: BTreeMap<String, Vec<f64>>,
 }
 
+/// Attempts of a rejection step before the target region counts as unreachable.
+const MAX_PRIOR_ATTEMPTS: usize = 4_096;
+
 /// Forward-simulation effect handler generating `(params, y_sim)` from a [`Model`].
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PriorPredictive;
@@ -40,17 +43,49 @@ impl PriorPredictive {
     /// Forward-simulates all latent priors and observed likelihoods in declaration order
     /// using a deterministic Philox-4x32-10 [`Substream`].
     ///
+    /// The draw follows the joint density of the model, `p(theta) 1[theta in support] p(y | theta)`:
+    /// a latent that its prior puts outside its declared support, such as
+    /// `tau: positive ~ normal(0, 1)`, discards the whole attempt.
+    ///
     /// # Errors
     /// Returns an error string if required dimension/data bindings are missing, an
-    /// expression or distribution parameter is unsupported/invalid, or sampling fails.
-    #[allow(clippy::too_many_lines)]
+    /// expression or distribution parameter is unsupported/invalid, sampling fails, a
+    /// parameter has no prior, two factors target the same element (their product is not a
+    /// distribution one can simulate factor by factor), or no attempt falls into the support.
     pub fn sample(
         &self,
         model: &Model,
         data: &DataEnv,
         seed: u64,
     ) -> Result<PriorPredictiveSample, String> {
-        let mut rng = Substream::new(seed, PhaseDomain::Production, 0, 0);
+        self.sample_counted(model, data, seed).map(|(draw, _)| draw)
+    }
+
+    /// [`Self::sample`] and the number of attempts it took.
+    pub(crate) fn sample_counted(
+        self,
+        model: &Model,
+        data: &DataEnv,
+        seed: u64,
+    ) -> Result<(PriorPredictiveSample, usize), String> {
+        for attempt in 0..MAX_PRIOR_ATTEMPTS {
+            let mut rng = Substream::new(seed, PhaseDomain::Production, 0, attempt as u64);
+            if let Some(draw) = Self::attempt(model, data, &mut rng)? {
+                return Ok((draw, attempt + 1));
+            }
+        }
+        Err(format!(
+            "none of {MAX_PRIOR_ATTEMPTS} prior draws lies inside the parameter bounds"
+        ))
+    }
+
+    /// One pass over the factors, or `None` if a latent left its support.
+    #[allow(clippy::too_many_lines)]
+    fn attempt(
+        model: &Model,
+        data: &DataEnv,
+        rng: &mut Substream,
+    ) -> Result<Option<PriorPredictiveSample>, String> {
         let dim_sizes = resolve_dim_sizes(model, data).map_err(outcome_to_string)?;
 
         let observed_target_ids: Vec<VarId> = model
@@ -74,11 +109,14 @@ impl PriorPredictive {
         let mut latent_bufs: BTreeMap<VarId, Vec<f64>> = BTreeMap::new();
         let mut obs_bufs: BTreeMap<VarId, Vec<f64>> = BTreeMap::new();
         let mut discrete_bufs: BTreeMap<VarId, Vec<usize>> = BTreeMap::new();
+        let mut drawn: BTreeMap<VarId, Vec<bool>> = BTreeMap::new();
+        let mut unchecked: Vec<VarId> = Vec::new();
 
         for var in &model.vars {
             let shape = var_shape(var.ty.dims.as_slice(), &env.dim_sizes);
             let len = shape_len(&shape);
             if var.kind == VarKind::Param {
+                drawn.insert(var.id, vec![false; len]);
                 if matches!(var.ty.support, Support::Finite(_)) {
                     discrete_bufs.insert(var.id, vec![0usize; len]);
                 } else {
@@ -128,12 +166,13 @@ impl PriorPredictive {
                 let target_shape = target_var_id
                     .and_then(|vid| model.var(vid))
                     .map(|var| var_shape(&var.ty.dims, &env.dim_sizes));
-                let sampled = sample_dist(
+                let sampled = sample_modified(
                     *family,
                     &arg_tensors,
                     target_shape.as_deref(),
-                    &mut rng,
-                    factor.span,
+                    factor,
+                    &mut env,
+                    rng,
                 )
                 .map_err(|e| {
                     format!(
@@ -150,6 +189,14 @@ impl PriorPredictive {
                     let var_strides = compute_strides(&shape);
                     let write_offset =
                         resolve_target_offset(model, *value, &mut env, &var_strides)?;
+                    mark_drawn(
+                        drawn
+                            .entry(vid)
+                            .or_insert_with(|| vec![false; shape_len(&shape)]),
+                        write_offset,
+                        sampled.len(),
+                        &var.name,
+                    )?;
 
                     match role {
                         FactorRole::Latent => {
@@ -224,6 +271,41 @@ impl PriorPredictive {
                         .insert(vid, Tensor::from_f64(var.ty.dims.clone(), shape, buf));
                 }
             }
+
+            // Reject before a later factor reads the value, unless its bounds are not drawn yet.
+            if matches!(role, FactorRole::Latent)
+                && let Some(var) = target_var_id.and_then(|vid| model.var(vid))
+                && let Some(buf) = latent_bufs.get(&var.id)
+                && drawn[&var.id].iter().all(|&d| d)
+            {
+                match check_support_for_values(&mut env, &var.ty.support, buf, var.span) {
+                    Ok(()) => {}
+                    Err(Outcome::OutsideSupport) => return Ok(None),
+                    Err(_) => unchecked.push(var.id),
+                }
+            }
+        }
+
+        for var in &model.vars {
+            if var.kind == VarKind::Param && drawn[&var.id].iter().any(|&d| !d) {
+                return Err(format!(
+                    "parameter `{}` has no prior to simulate from",
+                    var.name
+                ));
+            }
+        }
+        try_eval_deterministics(model, &mut env);
+        for var in unchecked.into_iter().filter_map(|vid| model.var(vid)) {
+            match check_support_for_values(
+                &mut env,
+                &var.ty.support,
+                &latent_bufs[&var.id],
+                var.span,
+            ) {
+                Ok(()) => {}
+                Err(Outcome::OutsideSupport) => return Ok(None),
+                Err(fault) => return Err(outcome_to_string(fault)),
+            }
         }
 
         for var in &model.vars {
@@ -238,8 +320,61 @@ impl PriorPredictive {
             }
         }
 
-        Ok(PriorPredictiveSample { params, y_sim })
+        Ok(Some(PriorPredictiveSample { params, y_sim }))
     }
+}
+
+/// Marks `len` elements of `name` from `offset` as drawn, each at most once.
+fn mark_drawn(drawn: &mut [bool], offset: usize, len: usize, name: &str) -> Result<(), String> {
+    let size = drawn.len();
+    let elements = drawn
+        .get_mut(offset..offset + len)
+        .ok_or_else(|| format!("draw for `{name}` ends at {}, past {size}", offset + len))?;
+    if elements.iter().any(|&d| d) {
+        return Err(format!(
+            "`{name}[{offset}]` is the target of more than one `~` or `observe`; the product of \
+             their densities cannot be simulated"
+        ));
+    }
+    elements.fill(true);
+    Ok(())
+}
+
+/// Draws one event of `factor`, honouring `| trunc(lo, hi)` by rejection.
+///
+/// `mi` and `weight` do not change what is drawn, and `cens` yields the uncensored value.
+fn sample_modified(
+    family: DistFamily,
+    args: &[Tensor],
+    target_shape: Option<&[usize]>,
+    factor: &Factor,
+    env: &mut EffectEnv<'_>,
+    rng: &mut Substream,
+) -> Result<Vec<f64>, String> {
+    let Some(DistModifier::Trunc(bounds)) = &factor.modifier else {
+        return sample_dist(family, args, target_shape, rng, factor.span);
+    };
+    let mut bound = |expr: Option<ExprId>, open: f64| {
+        expr.map_or(Ok(open), |e| {
+            env.eval_expr(e)
+                .and_then(|t| t.to_scalar(factor.span))
+                .and_then(|s| s.as_f64(factor.span))
+                .map_err(outcome_to_string)
+        })
+    };
+    let (lo, hi) = (
+        bound(bounds.lo, f64::NEG_INFINITY)?,
+        bound(bounds.hi, f64::INFINITY)?,
+    );
+    for _ in 0..MAX_PRIOR_ATTEMPTS {
+        let draw = sample_dist(family, args, target_shape, rng, factor.span)?;
+        if draw.iter().all(|v| (lo..=hi).contains(v)) {
+            return Ok(draw);
+        }
+    }
+    Err(format!(
+        "none of {MAX_PRIOR_ATTEMPTS} draws lies inside `trunc({lo}, {hi})`"
+    ))
 }
 
 /// Output of the [`PointwiseLogLik`] effect handler for PSIS-LOO / WAIC.
@@ -564,6 +699,16 @@ fn check_support_for_values(
             let lo = env.eval_expr(lower)?.to_scalar(site)?.as_f64(site)?;
             let hi = env.eval_expr(upper)?.to_scalar(site)?.as_f64(site)?;
             if values.iter().any(|&v| v <= lo || v >= hi) {
+                return Err(Outcome::OutsideSupport);
+            }
+        }
+        Support::Ordered(dim) | Support::ZeroSum(dim) | Support::UnitVector(dim) => {
+            let inside = |event: &[f64]| match support {
+                Support::Ordered(_) => event.windows(2).all(|w| w[0] < w[1]),
+                Support::ZeroSum(_) => event.iter().sum::<f64>().abs() <= 1e-6,
+                _ => (event.iter().map(|v| v * v).sum::<f64>() - 1.0).abs() <= 1e-6,
+            };
+            if !values.chunks(env.dim_sizes[&dim].max(1)).all(inside) {
                 return Err(Outcome::OutsideSupport);
             }
         }

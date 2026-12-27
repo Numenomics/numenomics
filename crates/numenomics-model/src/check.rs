@@ -330,52 +330,12 @@ impl<'a> Checker<'a> {
     ) {
         match *support {
             Support::Real => {}
-            // Bounds are evaluated once per element of the variable, so a bound may index data by
-            // the plates the variable is declared under: `x[m]: interval(lo[m], hi[m])`.
             Support::Lower(e) | Support::Upper(e) => {
-                let ty = self.infer_expr(e, var_dims, false);
-                if ty.dtype != Dtype::Real && ty.dtype != Dtype::Int {
-                    self.err(
-                        CheckErrorKind::TypeMismatch,
-                        span,
-                        format!("support bound for `{var_name}` must be numeric"),
-                    );
-                }
-                if ty.stage > var_stage {
-                    self.err(
-                        CheckErrorKind::StageViolation,
-                        span,
-                        format!("support bound for `{var_name}` exceeds variable stage"),
-                    );
-                }
-                if !ty.dims.is_empty() && !dims_subset(&ty.dims, var_dims) {
-                    self.err(
-                        CheckErrorKind::DimMismatch,
-                        span,
-                        format!(
-                            "support bound dims {:?} not contained in `{var_name}` dims {:?}",
-                            ty.dims, var_dims
-                        ),
-                    );
-                }
+                self.check_support_bound(e, var_dims, var_stage, span, var_name);
             }
             Support::Interval(lo, hi) => {
                 for bound in [lo, hi] {
-                    let ty = self.infer_expr(bound, var_dims, false);
-                    if ty.dtype != Dtype::Real && ty.dtype != Dtype::Int {
-                        self.err(
-                            CheckErrorKind::TypeMismatch,
-                            span,
-                            format!("interval bound for `{var_name}` must be numeric"),
-                        );
-                    }
-                    if ty.stage > var_stage {
-                        self.err(
-                            CheckErrorKind::StageViolation,
-                            span,
-                            format!("interval bound for `{var_name}` exceeds variable stage"),
-                        );
-                    }
+                    self.check_support_bound(bound, var_dims, var_stage, span, var_name);
                 }
             }
             Support::Ordered(d)
@@ -422,6 +382,49 @@ impl<'a> Checker<'a> {
                     );
                 }
             }
+        }
+    }
+
+    /// Checks one support bound of `var_name`.
+    ///
+    /// A bound is one number per element of the variable, so it may index data by the plates the
+    /// variable is declared under, as in `x[m]: interval(lo[m], hi[m])`, and must be a scalar
+    /// once indexed: `lo[m]` with `lo: real[M, K]` still has an axis `K` and is rejected.
+    fn check_support_bound(
+        &mut self,
+        bound: ExprId,
+        var_dims: &[DimId],
+        var_stage: Stage,
+        span: SourceSpan,
+        var_name: &str,
+    ) {
+        let ty = self.infer_expr(bound, var_dims, false);
+        if ty.dtype != Dtype::Real && ty.dtype != Dtype::Int {
+            self.err(
+                CheckErrorKind::TypeMismatch,
+                span,
+                format!("support bound for `{var_name}` must be numeric"),
+            );
+        }
+        if ty.stage > var_stage {
+            self.err(
+                CheckErrorKind::StageViolation,
+                span,
+                format!("support bound for `{var_name}` exceeds variable stage"),
+            );
+        }
+        if !ty.dims.is_empty() {
+            let names: Vec<&str> = ty
+                .dims
+                .iter()
+                .map(|&d| self.model.dim(d).map_or("?", |dim| dim.name.as_str()))
+                .collect();
+            let message = format!(
+                "support bound for `{var_name}` must be a scalar, but it still has dims [{}]; \
+                 index every one of them",
+                names.join(", ")
+            );
+            self.err(CheckErrorKind::DimMismatch, span, message);
         }
     }
 
@@ -1034,7 +1037,31 @@ impl<'a> Checker<'a> {
     }
 
     fn check_emits(&mut self) {
+        let mut names = BTreeSet::new();
         for emit in &self.model.emits {
+            // Draws are stored by name, so a shared name would mix two quantities.
+            if let Some(var) = self.model.var_by_name(&emit.name) {
+                self.err(
+                    CheckErrorKind::DuplicateName,
+                    emit.span,
+                    format!(
+                        "emit `{}` has the name of a {} variable; choose another name",
+                        emit.name,
+                        match var.kind {
+                            VarKind::Data => "data",
+                            VarKind::Param => "parameter",
+                            VarKind::Deterministic | VarKind::Local => "deterministic",
+                        }
+                    ),
+                );
+            }
+            if !names.insert(emit.name.as_str()) {
+                self.err(
+                    CheckErrorKind::DuplicateName,
+                    emit.span,
+                    format!("emit `{}` is defined more than once", emit.name),
+                );
+            }
             let ty = self.infer_expr(emit.expr, &[], false);
             if !dims_equal(&ty.dims, &emit.ty.dims) {
                 self.err(

@@ -4,10 +4,14 @@
 //! 2. Pass 5 automatic non-centering (`schools_logit`) is SBC-calibrated with verified
 //!    rewrite certificates.
 //! 3. `evaluate_sbc_ranks` reliably rejects miscalibrated ranks and `primed_bounds`
-//!    (Primed-Prior SBC, arXiv:2408.06504) filters prior draws and reports acceptance rate.
+//!    (Primed-Prior SBC, arXiv:2408.06504) truncates the prior of generator and sampler alike.
 
-use numenomics_lower::{JOINT_LOG_LIK_NAME, SampleConfig, SbcConfig, evaluate_sbc_ranks, run_sbc};
+use numenomics_lower::{
+    JOINT_LOG_LIK_NAME, PriorPredictive, SampleConfig, SbcConfig, evaluate_sbc_ranks, run_sbc,
+};
+use numenomics_model::Model;
 use numenomics_passes::BoundData;
+use numenomics_ref::DataEnv;
 use numenomics_syntax::{ModuleRegistry, compile_source};
 use std::collections::BTreeMap;
 
@@ -197,4 +201,177 @@ fn gate5_sbc_detects_miscalibration_and_supports_primed_bounds() {
         "expected priming to reject some out-of-bounds prior draws, got {}",
         report.primed_acceptance_rate
     );
+}
+
+fn compile(source: &str) -> Model {
+    compile_source(source, &ModuleRegistry::new(), None).expect("compile")
+}
+
+fn primed_cfg(n_sims: usize, bounds: &[(&str, (f64, f64))]) -> SbcConfig {
+    SbcConfig {
+        n_sims,
+        sample: SampleConfig {
+            n_chains: 2,
+            n_warmup: 200,
+            n_draws: 100,
+            seed: 11,
+        },
+        primed_bounds: bounds.iter().map(|&(k, v)| (k.to_owned(), v)).collect(),
+        // Many simulations and a strict threshold: chance rarely reaches it, a wrong prior does.
+        log_gamma_threshold: -10.0,
+        ..SbcConfig::default()
+    }
+}
+
+const WEAK: &str = "model weak[N](y: real[N]) {
+    mu ~ normal(0, 1)
+    plate i in N {
+        observe y[i] ~ normal(mu, 1000)
+    }
+}
+";
+
+/// The data say nothing here, so the posterior is the prior. Fitting the unrestricted prior to
+/// parameters drawn inside `[-0.1, 0.1]` put every rank within `[68, 125]` of 200.
+#[test]
+fn primed_sbc_infers_under_the_prior_it_simulates_from() {
+    let template = BoundData::new().with_dim("N", 2);
+    let cfg = primed_cfg(1000, &[("mu", (-0.1, 0.1))]);
+    let model = compile(WEAK);
+    let report = run_sbc(&model, &template, &cfg).expect("primed sbc");
+    assert!(report.passed, "{}", report.to_text());
+    assert_eq!(report.model_hash, model.content_hash().to_hex());
+    assert!((report.primed_acceptance_rate - 0.0797).abs() < 0.02);
+    let mu = &report.quantities[0];
+    assert_eq!((mu.name.as_str(), mu.max_rank), ("mu", 200));
+    assert!((mu.coverage_50 - 0.5).abs() < 0.07, "{}", mu.coverage_50);
+    let (lo, hi) = (mu.ranks.iter().min(), mu.ranks.iter().max());
+    assert!(lo < Some(&10) && hi > Some(&190), "{lo:?} {hi:?}");
+}
+
+#[test]
+fn primed_sbc_is_calibrated_through_an_elimination() {
+    let source = "model m[School](y: real[School], sigma: positive[School]) {
+    mu ~ normal(0, 5)
+    tau: positive ~ half_normal(5)
+    plate j in School {
+        theta[j] ~ normal(mu, tau)
+        observe y[j] ~ normal(theta[j], sigma[j])
+    }
+}
+";
+    let template = BoundData::new()
+        .with_dim("School", 3)
+        .with_reals("sigma", vec![4.0, 6.0, 9.0]);
+    let cfg = primed_cfg(300, &[("mu", (-3.0, 2.0)), ("tau", (0.5, 4.0))]);
+    let report = run_sbc(&compile(source), &template, &cfg).expect("primed sbc");
+    assert!(report.passed, "{}", report.to_text());
+    assert!(report.primed_acceptance_rate < 1.0);
+    assert_eq!(report.certificates_verified, 1);
+}
+
+#[test]
+fn primed_bounds_that_cannot_be_applied_are_refused() {
+    let source = "model m[N, K](y: real[N], s: positive) {
+    mu ~ normal(0, 1)
+    tau: positive ~ exponential(1)
+    x: interval(-1, 2) ~ uniform(-1, 2)
+    v: real[K] ~ normal(0, 1)
+    p: simplex[K] ~ dirichlet(ones(K))
+    d = 2 * mu
+    plate i in N {
+        observe y[i] ~ normal(mu, s)
+    }
+}
+";
+    let source = source.replace("[N, K]", "[N, seq K]");
+    let model = compile(&source);
+    let template = BoundData::new()
+        .with_dim("N", 2)
+        .with_dim("K", 2)
+        .with_reals("s", vec![1.0]);
+    let run = |name, bounds| run_sbc(&model, &template, &primed_cfg(2, &[(name, bounds)]));
+    for (name, bounds, why) in [
+        ("nope", (0.0, 1.0), "no parameter of this name"),
+        ("v[0]", (0.0, 1.0), "name the whole parameter"),
+        ("y", (0.0, 1.0), "only a parameter"),
+        ("d", (0.0, 1.0), "only a parameter"),
+        ("p", (0.0, 1.0), "cannot be combined"),
+        ("tau", (-2.0, -1.0), "do not overlap"),
+        ("x", (2.0, 3.0), "do not overlap"),
+        ("mu", (1.0, 1.0), "lo < hi"),
+    ] {
+        let err = run(name, bounds).expect_err(name);
+        assert!(err.contains(name) && err.contains(why), "{name}: {err}");
+    }
+    // Bounds that overlap the declared support are intersected with it.
+    for (name, bounds) in [("x", (0.0, 5.0)), ("tau", (-1.0, 1.0)), ("v", (-1.0, 1.0))] {
+        let report = run(name, bounds).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(report.n_failed_sims, 0, "{name}");
+    }
+}
+
+/// `positive ~ normal` is a half-normal and `trunc` a truncated one, in the generator as in the
+/// density.
+#[test]
+fn prior_draws_respect_declared_supports_and_truncation() {
+    let model = compile(
+        "model m[N](y: real[N]) {
+    tau: positive ~ normal(0, 1)
+    c: ordered[N] ~ normal(0, 1)
+    plate i in N {
+        observe y[i] ~ normal(0.1 * c[i], 1 + tau) | trunc(0, 1)
+    }
+}
+",
+    );
+    let data = DataEnv::new().with_dim("N", 2);
+    for seed in 0..200 {
+        let draw = PriorPredictive.sample(&model, &data, seed).expect("draw");
+        assert!(draw.params.reals["tau"][0] > 0.0);
+        let c = &draw.params.reals["c"];
+        assert!(c[0] < c[1]);
+        assert!(draw.y_sim["y"].iter().all(|y| (0.0..=1.0).contains(y)));
+    }
+
+    let half_normal = compile(&WEAK.replace("mu ~", "mu: positive ~"));
+    let template = BoundData::new().with_dim("N", 2);
+    let report = run_sbc(&half_normal, &template, &primed_cfg(200, &[])).expect("sbc");
+    assert!(report.passed, "{}", report.to_text());
+}
+
+#[test]
+fn models_that_cannot_be_simulated_are_refused() {
+    let template = BoundData::new()
+        .with_dim("N", 2)
+        .with_reals("w", vec![1.0, 2.0]);
+    let base = "model m[N](y: real[N], w: real[N]) {
+    mu ~ normal(0, 1)
+    plate i in N {
+        observe y[i] ~ normal(mu, 1)
+    }
+}
+";
+    let observe = "observe y[i] ~ normal(mu, 1)";
+    for (from, to, why) in [
+        (
+            observe,
+            "observe y[i] ~ normal(mu, 1)\n        observe y[i] ~ normal(mu, 2)",
+            "more than one",
+        ),
+        (
+            observe,
+            "observe y[i] ~ normal(mu, 1) | weight(w[i])",
+            "weight",
+        ),
+        (
+            "mu ~ normal(0, 1)",
+            "mu ~ normal(0, 1)\n    potential(mu) += mu * mu",
+            "potential",
+        ),
+    ] {
+        let source = base.replace(from, to);
+        let err = run_sbc(&compile(&source), &template, &primed_cfg(2, &[])).expect_err(why);
+        assert!(err.contains(why), "{source}: {err}");
+    }
 }

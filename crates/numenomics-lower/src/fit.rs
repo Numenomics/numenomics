@@ -1,7 +1,7 @@
 //! Self-contained versioned `.numfit` artifact (`numfit/v1`) and out-of-sample
 //! posterior predictive evaluation (including fresh draws for unseen `Set`-dim groups).
 
-use crate::cascade::{SampleConfig, SampleOutput};
+use crate::cascade::{SampleConfig, SampleOutput, rhat_and_ess};
 use crate::dist_sample::sample_dist;
 use crate::effects::{
     EffectEnv, outcome_to_string, resolve_target_offset, root_var_id, shape_len,
@@ -101,6 +101,11 @@ pub struct NumFit {
     pub draws: Vec<Vec<f64>>,
     /// Per-parameter summary and convergence statistics.
     pub summaries: Vec<FitParamSummary>,
+    /// Whether [`Self::summaries`] covers every column of [`Self::draws`] and was computed from
+    /// it. Older writers stored summaries of unconstrained coordinates, cut after 16 rows, so
+    /// [`Self::from_json_str`] rebuilds them where this field is absent.
+    #[serde(default)]
+    pub summaries_from_draws: bool,
     /// Total divergent NUTS transitions across all chains.
     pub divergences: usize,
     /// Number of Markov chains.
@@ -196,6 +201,7 @@ impl NumFit {
             param_names,
             draws,
             summaries,
+            summaries_from_draws: true,
             divergences: output.divergences,
             chains: config.n_chains,
             warmup: config.n_warmup,
@@ -203,6 +209,34 @@ impl NumFit {
         };
         fit.refresh_summary_moments();
         Ok(fit)
+    }
+
+    /// Replaces [`Self::summaries`] by one summary per column of [`Self::draws`].
+    fn rebuild_summaries(&mut self) {
+        let known_chains =
+            self.chains > 0 && self.chains * self.draws_per_chain == self.draws.len();
+        self.summaries = (0..self.param_names.len())
+            .map(|col| {
+                let values: Vec<f64> = self.draws.iter().map(|row| row[col]).collect();
+                let (rhat, ess_bulk) = if known_chains {
+                    rhat_and_ess(&values, self.chains, self.draws_per_chain)
+                } else {
+                    (None, None)
+                };
+                FitParamSummary {
+                    name: self.param_names[col].clone(),
+                    mean: f64::NAN,
+                    sd: f64::NAN,
+                    q05: f64::NAN,
+                    q50: f64::NAN,
+                    q95: f64::NAN,
+                    rhat,
+                    ess_bulk,
+                }
+            })
+            .collect();
+        self.summaries_from_draws = true;
+        self.refresh_summary_moments();
     }
 
     /// Recomputes `mean`, `sd` and quantiles of every summary from its column of
@@ -243,8 +277,8 @@ impl NumFit {
 
     /// Parses and validates a [`NumFit`] artifact from a JSON string.
     ///
-    /// Summaries that an older writer stored as `null` (its non-finite sentinel) are
-    /// recomputed from the draws.
+    /// The summaries of a file without [`Self::summaries_from_draws`] are discarded and
+    /// rebuilt from its draws, however plausible they look.
     ///
     /// # Errors
     /// Returns an error string if JSON parsing fails, `schema_version` does not match
@@ -253,12 +287,8 @@ impl NumFit {
         let mut fit: Self =
             serde_json::from_str(json).map_err(|e| format!("failed to parse NumFit JSON: {e}"))?;
         fit.validate()?;
-        if fit.summaries.iter().any(|s| {
-            [s.mean, s.sd, s.q05, s.q50, s.q95]
-                .iter()
-                .any(|v| !v.is_finite())
-        }) {
-            fit.refresh_summary_moments();
+        if !fit.summaries_from_draws {
+            fit.rebuild_summaries();
         }
         Ok(fit)
     }

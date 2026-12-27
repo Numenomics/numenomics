@@ -3,6 +3,7 @@
 
 use crate::effects::outcome_to_string;
 use numenomics_core::rng::Substream;
+use numenomics_core::special::{HALF_LN_2PI, lgamma};
 use numenomics_model::{DistFamily, SourceSpan};
 use numenomics_ref::math::{cholesky_lower, log_sum_exp, sigmoid};
 use numenomics_ref::tensor::Tensor;
@@ -14,8 +15,9 @@ use std::f64::consts::PI;
 /// whose arguments do not determine its dimension, reads it.
 ///
 /// # Errors
-/// Returns an error string on missing/non-scalar arguments, an invalid scale matrix, or a
-/// family without a generative sampler.
+/// Returns an error string on missing or non-scalar arguments, arguments outside the parameter
+/// space of `family` (they are never clamped), a draw that overflows, or a family without a
+/// generative sampler.
 #[allow(clippy::too_many_lines)]
 pub(crate) fn sample_dist(
     family: DistFamily,
@@ -31,185 +33,182 @@ pub(crate) fn sample_dist(
             .and_then(|s| s.as_f64(site))
             .map_err(outcome_to_string)
     };
+    // Scalar argument `i`, which must satisfy `valid`.
+    let checked = |i: usize, needs: &str, valid: fn(f64) -> bool| -> Result<f64, String> {
+        let v = sarg(i)?;
+        if valid(v) {
+            Ok(v)
+        } else {
+            Err(format!("`{}` needs {needs}, got {v}", family.as_str()))
+        }
+    };
+    let finite = |i, name: &str| checked(i, &format!("a finite {name}"), f64::is_finite);
+    let positive = |i, name: &str| {
+        checked(i, &format!("a finite {name} > 0"), |v| {
+            v.is_finite() && v > 0.0
+        })
+    };
+    let probability = |i| checked(i, "a probability in [0, 1]", |v| (0.0..=1.0).contains(&v));
+    let trials = |i| {
+        checked(i, "a whole number of trials >= 0", |v| {
+            v >= 0.0 && v <= MAX_COUNT && v.fract() == 0.0
+        })
+    };
 
-    match family {
-        DistFamily::Normal => Ok(vec![sarg(0)? + sarg(1)? * rng.normal_f64()]),
-        DistFamily::HalfNormal => Ok(vec![(sarg(0)? * rng.normal_f64()).abs()]),
+    let draw = match family {
+        DistFamily::Normal => {
+            vec![finite(0, "mean")? + positive(1, "scale")? * rng.normal_f64()]
+        }
+        DistFamily::HalfNormal => vec![(positive(0, "scale")? * rng.normal_f64()).abs()],
         DistFamily::StudentT => {
-            let (nu, mu, sigma) = (sarg(0)?, sarg(1)?, sarg(2)?);
-            let z = rng.normal_f64();
-            let g = sample_gamma(0.5 * nu, 0.5, rng);
-            Ok(vec![mu + sigma * z / (g / nu).sqrt()])
+            let (nu, mu, sigma) = (
+                positive(0, "degrees of freedom")?,
+                finite(1, "location")?,
+                positive(2, "scale")?,
+            );
+            vec![mu + sigma * sample_student_t(nu, rng)]
         }
         DistFamily::HalfStudentT => {
-            let (nu, sigma) = (sarg(0)?, sarg(1)?);
-            let z = rng.normal_f64();
-            let g = sample_gamma(0.5 * nu, 0.5, rng);
-            Ok(vec![(sigma * z / (g / nu).sqrt()).abs()])
+            let (nu, sigma) = (positive(0, "degrees of freedom")?, positive(1, "scale")?);
+            vec![(sigma * sample_student_t(nu, rng)).abs()]
         }
         DistFamily::Cauchy => {
-            let u = rng.uniform_f64_half_open().clamp(1e-12, 1.0 - 1e-12);
-            Ok(vec![sarg(0)? + sarg(1)? * (PI * (u - 0.5)).tan()])
+            vec![finite(0, "location")? + positive(1, "scale")? * sample_cauchy(rng)]
         }
-        DistFamily::HalfCauchy => {
-            let u = rng.uniform_f64_half_open().clamp(1e-12, 1.0 - 1e-12);
-            Ok(vec![(sarg(0)? * (PI * (u - 0.5)).tan()).abs()])
-        }
+        DistFamily::HalfCauchy => vec![(positive(0, "scale")? * sample_cauchy(rng)).abs()],
         DistFamily::Exponential => {
-            let rate = sarg(0)?;
+            let rate = positive(0, "rate")?;
             let u = (1.0 - rng.uniform_f64_half_open()).max(1e-15);
-            Ok(vec![-u.ln() / rate])
+            vec![-u.ln() / rate]
         }
-        DistFamily::Gamma => Ok(vec![sample_gamma(sarg(0)?, sarg(1)?, rng)]),
-        DistFamily::InvGamma => Ok(vec![
-            1.0 / sample_gamma(sarg(0)?, sarg(1)?, rng).max(1e-300),
-        ]),
+        DistFamily::Gamma => {
+            vec![sample_gamma(
+                positive(0, "shape")?,
+                positive(1, "rate")?,
+                rng,
+            )]
+        }
+        DistFamily::InvGamma => {
+            let gamma = sample_gamma(positive(0, "shape")?, positive(1, "scale")?, rng);
+            vec![1.0 / gamma.max(1e-300)]
+        }
         DistFamily::Beta => {
-            let x = sample_gamma(sarg(0)?, 1.0, rng);
-            let y = sample_gamma(sarg(1)?, 1.0, rng);
-            Ok(vec![x / (x + y)])
+            let x = sample_gamma(positive(0, "first shape")?, 1.0, rng);
+            let y = sample_gamma(positive(1, "second shape")?, 1.0, rng);
+            vec![x / (x + y)]
         }
         DistFamily::Uniform => {
-            let (lo, hi) = (sarg(0)?, sarg(1)?);
-            Ok(vec![lo + (hi - lo) * rng.uniform_f64_half_open()])
+            let (lo, hi) = (finite(0, "lower bound")?, finite(1, "upper bound")?);
+            if lo >= hi {
+                return Err(format!("`uniform` needs lo < hi, got ({lo}, {hi})"));
+            }
+            vec![lo + (hi - lo) * rng.uniform_f64_half_open()]
         }
-        DistFamily::LogNormal => Ok(vec![(sarg(0)? + sarg(1)? * rng.normal_f64()).exp()]),
-        DistFamily::Bernoulli => {
-            let p = sarg(0)?;
-            Ok(vec![if rng.uniform_f64_half_open() < p {
-                1.0
-            } else {
-                0.0
-            }])
+        DistFamily::LogNormal => {
+            vec![(finite(0, "location")? + positive(1, "scale")? * rng.normal_f64()).exp()]
         }
+        DistFamily::Bernoulli => vec![sample_binomial(1.0, probability(0)?, rng)],
         DistFamily::BernoulliLogit => {
-            let p = sigmoid(sarg(0)?);
-            Ok(vec![if rng.uniform_f64_half_open() < p {
-                1.0
-            } else {
-                0.0
-            }])
+            vec![sample_binomial(1.0, sigmoid(finite(0, "logit")?), rng)]
         }
-        DistFamily::Binomial => {
-            let (n, p) = (sarg(0)?, sarg(1)?);
-            #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
-            let trials = n.round() as usize;
-            let mut k = 0usize;
-            for _ in 0..trials {
-                if rng.uniform_f64_half_open() < p {
-                    k += 1;
-                }
-            }
-            #[allow(clippy::cast_precision_loss)]
-            Ok(vec![k as f64])
-        }
+        DistFamily::Binomial => vec![sample_binomial(trials(0)?, probability(1)?, rng)],
         DistFamily::BinomialLogit => {
-            let (n, p) = (sarg(0)?, sigmoid(sarg(1)?));
-            #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
-            let trials = n.round() as usize;
-            let mut k = 0usize;
-            for _ in 0..trials {
-                if rng.uniform_f64_half_open() < p {
-                    k += 1;
-                }
-            }
-            #[allow(clippy::cast_precision_loss)]
-            Ok(vec![k as f64])
+            vec![sample_binomial(
+                trials(0)?,
+                sigmoid(finite(1, "logit")?),
+                rng,
+            )]
         }
-        DistFamily::Poisson =>
-        {
-            #[allow(clippy::cast_precision_loss)]
-            Ok(vec![sample_poisson(sarg(0)?, rng) as f64])
-        }
-        DistFamily::PoissonLog =>
-        {
-            #[allow(clippy::cast_precision_loss)]
-            Ok(vec![sample_poisson(sarg(0)?.exp(), rng) as f64])
-        }
+        DistFamily::Poisson => vec![sample_poisson(sarg(0)?, rng)?],
+        DistFamily::PoissonLog => vec![sample_poisson(finite(0, "log rate")?.exp(), rng)?],
         DistFamily::NegBinomial2 => {
-            let mu = sarg(0)?;
-            let phi = sarg(1)?;
-            Ok(vec![sample_neg_binomial_2(mu, phi, rng)])
+            let mean = checked(0, "a finite mean >= 0", |v| v.is_finite() && v >= 0.0)?;
+            vec![sample_neg_binomial_2(
+                mean,
+                positive(1, "dispersion")?,
+                rng,
+            )?]
         }
         DistFamily::NegBinomial2Log => {
-            let mu = sarg(0)?.exp();
-            let phi = sarg(1)?;
-            Ok(vec![sample_neg_binomial_2(mu, phi, rng)])
+            let mean = finite(0, "log mean")?.exp();
+            vec![sample_neg_binomial_2(
+                mean,
+                positive(1, "dispersion")?,
+                rng,
+            )?]
         }
         DistFamily::Laplace => {
-            let loc = sarg(0)?;
-            let scale = sarg(1)?;
+            let (loc, scale) = (finite(0, "location")?, positive(1, "scale")?);
             let centered = rng.uniform_f64_half_open() - 0.5;
-            let draw =
-                loc - scale * centered.signum() * (1.0 - 2.0 * centered.abs()).max(1e-15).ln();
-            Ok(vec![draw])
+            vec![loc - scale * centered.signum() * (1.0 - 2.0 * centered.abs()).max(1e-15).ln()]
         }
         DistFamily::OrderedLogistic => {
-            let eta = sarg(0)?;
-            let cuts = args
-                .get(1)
-                .ok_or_else(|| "missing cutpoints arg for ordered_logistic".to_owned())?
-                .to_f64_vec(site)
-                .map_err(outcome_to_string)?;
-            let draw = rng.uniform_f64_half_open();
-            for (cat, &cut) in cuts.iter().enumerate() {
-                if draw < sigmoid(cut - eta) {
-                    #[allow(clippy::cast_precision_loss)]
-                    return Ok(vec![cat as f64]);
-                }
+            let eta = finite(0, "predictor")?;
+            let cuts = vector_arg(family, args, 1, site)?;
+            if cuts.iter().any(|c| !c.is_finite()) || cuts.windows(2).any(|w| w[0] >= w[1]) {
+                return Err(format!(
+                    "`ordered_logistic` needs finite, increasing cutpoints, got {cuts:?}"
+                ));
             }
+            let u = rng.uniform_f64_half_open();
+            let category = cuts.iter().take_while(|&&cut| u >= sigmoid(cut - eta));
             #[allow(clippy::cast_precision_loss)]
-            Ok(vec![cuts.len() as f64])
+            {
+                vec![category.count() as f64]
+            }
         }
         DistFamily::Categorical => {
-            let probs = args[0].to_f64_vec(site).map_err(outcome_to_string)?;
-            let u = rng.uniform_f64_half_open();
-            let mut acc = 0.0_f64;
-            for (k, &p) in probs.iter().enumerate() {
-                acc += p;
-                if u < acc {
-                    #[allow(clippy::cast_precision_loss)]
-                    return Ok(vec![k as f64]);
-                }
+            let probs = vector_arg(family, args, 0, site)?;
+            let total: f64 = probs.iter().sum();
+            if !probs.iter().all(|&p| p >= 0.0) || (total - 1.0).abs() > 1e-6 {
+                return Err(format!(
+                    "`categorical` needs probabilities that sum to 1, got {probs:?}"
+                ));
             }
-            #[allow(clippy::cast_precision_loss)]
-            Ok(vec![(probs.len().saturating_sub(1)) as f64])
+            vec![sample_category(&probs, rng)]
         }
         DistFamily::CategoricalLogit => {
-            let logits = args[0].to_f64_vec(site).map_err(outcome_to_string)?;
-            let lse = log_sum_exp(&logits);
-            let u = rng.uniform_f64_half_open();
-            let mut acc = 0.0_f64;
-            for (k, &l) in logits.iter().enumerate() {
-                acc += (l - lse).exp();
-                if u < acc {
-                    #[allow(clippy::cast_precision_loss)]
-                    return Ok(vec![k as f64]);
-                }
+            let logits = vector_arg(family, args, 0, site)?;
+            let total = log_sum_exp(&logits);
+            if !total.is_finite() {
+                return Err(format!(
+                    "`categorical_logit` needs finite logits, got {logits:?}"
+                ));
             }
-            #[allow(clippy::cast_precision_loss)]
-            Ok(vec![(logits.len().saturating_sub(1)) as f64])
+            let probs: Vec<f64> = logits.iter().map(|l| (l - total).exp()).collect();
+            vec![sample_category(&probs, rng)]
         }
         DistFamily::Dirichlet => {
-            let alphas = args[0].to_f64_vec(site).map_err(outcome_to_string)?;
+            let alphas = vector_arg(family, args, 0, site)?;
+            if !alphas.iter().all(|&a| a.is_finite() && a > 0.0) {
+                return Err(format!(
+                    "`dirichlet` needs finite concentrations > 0, got {alphas:?}"
+                ));
+            }
             let mut gs: Vec<f64> = alphas.iter().map(|&a| sample_gamma(a, 1.0, rng)).collect();
             let sum: f64 = gs.iter().sum();
             for v in &mut gs {
                 *v /= sum;
             }
-            Ok(gs)
+            gs
         }
         DistFamily::MvNormal => {
-            let mu = args[0].to_f64_vec(site).map_err(outcome_to_string)?;
-            let cov = args[1].to_f64_vec(site).map_err(outcome_to_string)?;
+            let mu = vector_arg(family, args, 0, site)?;
+            let cov = vector_arg(family, args, 1, site)?;
             let chol = cholesky_lower(cov.len().isqrt(), &cov)
                 .ok_or_else(|| "MvNormal covariance is not positive definite".to_owned())?;
-            sample_mv_normal_chol(&mu, &chol, rng)
+            sample_mv_normal_chol(&mu, &chol, rng)?
         }
         DistFamily::MvNormalChol => {
-            let mu = args[0].to_f64_vec(site).map_err(outcome_to_string)?;
-            let chol = args[1].to_f64_vec(site).map_err(outcome_to_string)?;
-            sample_mv_normal_chol(&mu, &chol, rng)
+            let mu = vector_arg(family, args, 0, site)?;
+            let chol = vector_arg(family, args, 1, site)?;
+            let stride = chol.len().isqrt() + 1;
+            if let Some(bad) = chol.iter().step_by(stride).find(|&&d| !(d > 0.0)) {
+                return Err(format!(
+                    "`mv_normal_chol` needs a factor with diagonal > 0, got {bad}"
+                ));
+            }
+            sample_mv_normal_chol(&mu, &chol, rng)?
         }
         DistFamily::LkjCorrChol => {
             let eta = sarg(0)?;
@@ -218,12 +217,71 @@ pub(crate) fn sample_dist(
                 .ok_or_else(|| {
                     "lkj_corr_chol requires a square [K, K] target variable".to_owned()
                 })?;
-            sample_lkj_corr_chol(dim, eta, rng)
+            sample_lkj_corr_chol(dim, eta, rng)?
         }
-        other => Err(format!(
-            "sampling from `{}` is not supported",
-            other.as_str()
-        )),
+        other => {
+            return Err(format!(
+                "sampling from `{}` is not supported",
+                other.as_str()
+            ));
+        }
+    };
+    // Extreme but valid parameters can overflow, as in `exp(normal(0, 1000))`.
+    if let Some(bad) = draw.iter().find(|v| !v.is_finite()) {
+        return Err(format!("`{}` drew the value {bad}", family.as_str()));
+    }
+    Ok(draw)
+}
+
+fn vector_arg(
+    family: DistFamily,
+    args: &[Tensor],
+    i: usize,
+    site: SourceSpan,
+) -> Result<Vec<f64>, String> {
+    args.get(i)
+        .ok_or_else(|| format!("missing arg {i} for {}", family.as_str()))?
+        .to_f64_vec(site)
+        .map_err(outcome_to_string)
+}
+
+fn sample_student_t(nu: f64, rng: &mut Substream) -> f64 {
+    let z = rng.normal_f64();
+    let g = sample_gamma(0.5 * nu, 0.5, rng);
+    z / (g / nu).sqrt()
+}
+
+fn sample_cauchy(rng: &mut Substream) -> f64 {
+    let u = rng.uniform_f64_half_open().clamp(1e-12, 1.0 - 1e-12);
+    (PI * (u - 0.5)).tan()
+}
+
+fn sample_binomial(trials: f64, p: f64, rng: &mut Substream) -> f64 {
+    let mut done = 0.0;
+    let mut successes = 0.0;
+    while done < trials {
+        done += 1.0;
+        if rng.uniform_f64_half_open() < p {
+            successes += 1.0;
+        }
+    }
+    successes
+}
+
+/// Index drawn with the given probabilities, which sum to 1 up to rounding.
+fn sample_category(probs: &[f64], rng: &mut Substream) -> f64 {
+    let u = rng.uniform_f64_half_open();
+    let mut acc = 0.0_f64;
+    let index = probs
+        .iter()
+        .position(|p| {
+            acc += p;
+            u < acc
+        })
+        .unwrap_or(probs.len().saturating_sub(1));
+    #[allow(clippy::cast_precision_loss)]
+    {
+        index as f64
     }
 }
 
@@ -336,39 +394,207 @@ fn sample_gamma(shape: f64, rate: f64, rng: &mut Substream) -> f64 {
     }
 }
 
-/// Knuth / transformed rejection sampler for `Poisson(lambda)`.
-fn sample_poisson(lambda: f64, rng: &mut Substream) -> u64 {
-    if lambda <= 0.0 {
-        return 0;
+/// Largest count whose neighbours are all exact in `f64`.
+const MAX_COUNT: f64 = 9_007_199_254_740_992.0;
+
+/// Exact sampler for `Poisson(rate)`: multiplication of uniforms below rate 10, otherwise
+/// the transformed rejection algorithm PTRS (Hörmann 1993, "The transformed rejection
+/// method for generating Poisson random variables").
+fn sample_poisson(rate: f64, rng: &mut Substream) -> Result<f64, String> {
+    if !(0.0..=MAX_COUNT).contains(&rate) {
+        return Err(format!(
+            "a Poisson draw needs a rate in [0, 2^53], got {rate}"
+        ));
     }
-    if lambda < 30.0 {
-        let l = (-lambda).exp();
-        let mut k = 0_u64;
-        let mut p = 1.0_f64;
-        loop {
-            k += 1;
-            p *= rng.uniform_f64_half_open();
-            if p <= l {
-                return k - 1;
-            }
+    if rate < 10.0 {
+        let limit = (-rate).exp();
+        let mut count = 0.0;
+        let mut product = rng.uniform_f64_half_open();
+        while product > limit {
+            count += 1.0;
+            product *= rng.uniform_f64_half_open();
         }
+        return Ok(count);
     }
-    // Normal approximation fallback for very large lambda in prior predictive checks.
-    let draw = lambda + lambda.sqrt() * rng.normal_f64();
-    #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
-    {
-        draw.max(0.0).round() as u64
+    let b = 0.931 + 2.53 * rate.sqrt();
+    let a = -0.059 + 0.024_83 * b;
+    let inv_alpha = 1.1239 + 1.1328 / (b - 3.4);
+    let v_r = 0.9277 - 3.6224 / (b - 2.0);
+    loop {
+        let u = rng.uniform_f64_half_open() - 0.5;
+        let v = rng.uniform_f64_half_open();
+        let us = 0.5 - u.abs();
+        let count = ((2.0 * a / us + b) * u + rate + 0.43).floor();
+        if us >= 0.07 && v <= v_r {
+            return Ok(count);
+        }
+        if count < 0.0 || (us < 0.013 && v > us) {
+            continue;
+        }
+        if (v * inv_alpha / (a / (us * us) + b)).ln() <= poisson_ln_pmf(count, rate) {
+            return Ok(count);
+        }
     }
 }
 
-/// Gamma-Poisson mixture sampler for `NegBinomial2(mu, phi)`.
-fn sample_neg_binomial_2(mu: f64, phi: f64, rng: &mut Substream) -> f64 {
-    if !mu.is_finite() || mu <= 0.0 || !phi.is_finite() || phi <= 0.0 {
-        return 0.0;
+/// `ln Poisson(count | rate)`.
+///
+/// For large counts `count ln(rate) - rate - ln(count!)` loses all digits to cancellation, so
+/// it is taken as `-rate h(d) - ln(2 pi count) / 2 - 1/(12 count) + ...` with
+/// `d = (count - rate) / rate` and `h(d) = (1 + d) ln(1 + d) - d` (Loader 2000).
+fn poisson_ln_pmf(count: f64, rate: f64) -> f64 {
+    if count < 1e4 {
+        return count * rate.ln() - rate - lgamma(count + 1.0);
     }
-    let lambda = sample_gamma(phi, phi / mu, rng);
-    #[allow(clippy::cast_precision_loss)]
-    {
-        sample_poisson(lambda, rng) as f64
+    let d = (count - rate) / rate;
+    -rate * ((1.0 + d) * d.ln_1p() - d) - HALF_LN_2PI - 0.5 * count.ln() - 1.0 / (12.0 * count)
+        + 1.0 / (360.0 * count.powi(3))
+}
+
+/// Gamma-Poisson mixture sampler for `NegBinomial2(mu, phi)`.
+fn sample_neg_binomial_2(mu: f64, phi: f64, rng: &mut Substream) -> Result<f64, String> {
+    if mu == 0.0 {
+        return Ok(0.0);
+    }
+    sample_poisson(sample_gamma(phi, phi / mu, rng), rng)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use numenomics_core::rng::PhaseDomain;
+    use numenomics_model::DimId;
+    use numenomics_ref::tensor::Scalar;
+
+    fn draw(family: DistFamily, args: &[f64]) -> Result<Vec<f64>, String> {
+        let args: Vec<Tensor> = args
+            .iter()
+            .map(|&v| Tensor::scalar(Scalar::Real(v)))
+            .collect();
+        let mut rng = Substream::new(1, PhaseDomain::Production, 0, 0);
+        sample_dist(family, &args, None, &mut rng, SourceSpan::SYNTHETIC)
+    }
+
+    /// Pearson statistic of `n` draws against the exact pmf, over cells expecting >= 5 draws.
+    fn chi_square_z(rate: f64, n: u32) -> f64 {
+        let mut rng = Substream::new(20_241, PhaseDomain::Production, 0, 0);
+        let half = (6.0 * rate.sqrt()).ceil() + 6.0;
+        let lo = (rate - half).max(0.0).floor();
+        let mut cells = vec![0.0_f64; 2 * half as usize + 2];
+        for _ in 0..n {
+            let k = sample_poisson(rate, &mut rng).expect("valid rate");
+            cells[((k - lo).max(0.0) as usize).min(2 * half as usize + 1)] += 1.0;
+        }
+        let (mut stat, mut dof) = (0.0, -1.0);
+        let (mut rest_seen, mut rest_expected) = (0.0, f64::from(n));
+        for (i, &seen) in cells.iter().enumerate() {
+            let expected = f64::from(n) * poisson_ln_pmf(lo + i as f64, rate).exp();
+            if expected >= 5.0 {
+                stat += (seen - expected).powi(2) / expected;
+                dof += 1.0;
+                rest_expected -= expected;
+            } else {
+                rest_seen += seen;
+            }
+        }
+        stat += (rest_seen - rest_expected).powi(2) / rest_expected.max(1.0);
+        (stat - (dof + 1.0)) / (2.0 * (dof + 1.0)).sqrt()
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "too many draws")]
+    fn poisson_draws_follow_the_exact_pmf_on_both_branches() {
+        for rate in [0.3, 4.0, 9.99, 10.0, 30.0, 47.5, 1000.0, 20_000.0] {
+            let z = chi_square_z(rate, 200_000);
+            assert!(z.abs() < 4.0, "rate {rate}: chi-square z = {z}");
+        }
+    }
+
+    #[test]
+    fn poisson_pmf_is_continuous_across_its_two_forms() {
+        let rate = 1e4_f64;
+        for k in [9_990.0, 9_999.0, 10_000.0, 10_100.0_f64] {
+            let direct = k * rate.ln() - rate - lgamma(k + 1.0);
+            assert!((poisson_ln_pmf(k, rate) - direct).abs() < 1e-9, "{k}");
+        }
+        // Here the direct form is off by more than 1.
+        let mode = poisson_ln_pmf(1e15, 1e15);
+        assert!((mode + HALF_LN_2PI + 0.5 * 1e15_f64.ln()).abs() < 1e-9);
+    }
+
+    #[test]
+    fn poisson_moments_hold_at_huge_rates() {
+        let mut rng = Substream::new(3, PhaseDomain::Production, 0, 0);
+        let rate = 1e12_f64;
+        let n = 400_u32;
+        let z: Vec<f64> = (0..n)
+            .map(|_| (sample_poisson(rate, &mut rng).expect("rate") - rate) / rate.sqrt())
+            .collect();
+        let mean = z.iter().sum::<f64>() / f64::from(n);
+        let var = z.iter().map(|x| x * x).sum::<f64>() / f64::from(n);
+        assert!(mean.abs() < 0.2 && (var - 1.0).abs() < 0.3, "{mean} {var}");
+    }
+
+    #[test]
+    fn invalid_parameters_are_errors_and_boundary_ones_are_not() {
+        use DistFamily as F;
+        for (family, args) in [
+            (F::Normal, vec![0.0, 0.0]),
+            (F::Normal, vec![0.0, -1.0]),
+            (F::Normal, vec![f64::NAN, 1.0]),
+            (F::HalfNormal, vec![-1.0]),
+            (F::StudentT, vec![0.0, 0.0, 1.0]),
+            (F::HalfStudentT, vec![3.0, -1.0]),
+            (F::Cauchy, vec![0.0, 0.0]),
+            (F::HalfCauchy, vec![-2.0]),
+            (F::Exponential, vec![0.0]),
+            (F::Gamma, vec![-1.0, 1.0]),
+            (F::InvGamma, vec![1.0, 0.0]),
+            (F::Beta, vec![1.0, 0.0]),
+            (F::Uniform, vec![1.0, 1.0]),
+            (F::LogNormal, vec![0.0, -1.0]),
+            (F::Bernoulli, vec![2.0]),
+            (F::Bernoulli, vec![-0.1]),
+            (F::BernoulliLogit, vec![f64::INFINITY]),
+            (F::Binomial, vec![-1.0, 0.5]),
+            (F::Binomial, vec![2.5, 0.5]),
+            (F::Binomial, vec![3.0, 1.5]),
+            (F::BinomialLogit, vec![-3.0, 0.0]),
+            (F::Poisson, vec![-1.0]),
+            (F::Poisson, vec![f64::INFINITY]),
+            (F::PoissonLog, vec![800.0]),
+            (F::NegBinomial2, vec![-1.0, 1.0]),
+            (F::NegBinomial2, vec![1.0, 0.0]),
+            (F::NegBinomial2Log, vec![0.0, -1.0]),
+            (F::Laplace, vec![0.0, 0.0]),
+            (F::LkjCorrChol, vec![1.0]),
+        ] {
+            assert!(draw(family, &args).is_err(), "{family:?} {args:?}");
+        }
+        assert_eq!(draw(F::Bernoulli, &[1.0]), Ok(vec![1.0]));
+        assert_eq!(draw(F::Bernoulli, &[0.0]), Ok(vec![0.0]));
+        assert_eq!(draw(F::Binomial, &[0.0, 0.5]), Ok(vec![0.0]));
+        assert_eq!(draw(F::Poisson, &[0.0]), Ok(vec![0.0]));
+        assert_eq!(draw(F::PoissonLog, &[-800.0]), Ok(vec![0.0]));
+        let err = draw(F::Normal, &[0.0, -1.0]).expect_err("scale");
+        assert_eq!(err, "`normal` needs a finite scale > 0, got -1");
+    }
+
+    #[test]
+    fn invalid_vector_parameters_are_errors() {
+        use DistFamily as F;
+        let vector = |v: &[f64]| Tensor::from_f64(vec![DimId(0)], vec![v.len()], v);
+        let mut rng = Substream::new(1, PhaseDomain::Production, 0, 0);
+        let mut sample = |family, args: &[Tensor]| {
+            sample_dist(family, args, None, &mut rng, SourceSpan::SYNTHETIC)
+        };
+        let zero = Tensor::scalar(Scalar::Real(0.0));
+        assert!(sample(F::Categorical, &[vector(&[0.5, 0.6])]).is_err());
+        assert!(sample(F::Categorical, &[vector(&[1.5, -0.5])]).is_err());
+        assert!(sample(F::Categorical, &[vector(&[0.4, 0.6])]).is_ok());
+        assert!(sample(F::CategoricalLogit, &[vector(&[f64::NAN, 0.0])]).is_err());
+        assert!(sample(F::Dirichlet, &[vector(&[1.0, 0.0])]).is_err());
+        assert!(sample(F::OrderedLogistic, &[zero.clone(), vector(&[1.0, 0.0])]).is_err());
+        assert!(sample(F::MvNormalChol, &[vector(&[0.0]), vector(&[-1.0])]).is_err());
     }
 }

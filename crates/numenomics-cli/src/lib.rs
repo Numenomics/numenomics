@@ -1560,11 +1560,11 @@ pub(crate) fn parse_primed_bounds(
             let pair = entry.as_array().map(Vec::as_slice);
             match pair {
                 Some([lo, hi]) => match (lo.as_f64(), hi.as_f64()) {
-                    (Some(lo), Some(hi)) if lo.is_finite() && hi.is_finite() && lo <= hi => {
+                    (Some(lo), Some(hi)) if lo.is_finite() && hi.is_finite() && lo < hi => {
                         Ok((param.clone(), (lo, hi)))
                     }
                     _ => Err(format!(
-                        "`{field}` bounds of `{param}` must be finite with lo <= hi, got {entry}"
+                        "`{field}` bounds of `{param}` must be finite with lo < hi, got {entry}"
                     )),
                 },
                 _ => Err(format!(
@@ -2053,11 +2053,26 @@ fn bisect_level(model: &Model, bound: &BoundData, opt: u8) -> Result<(LevelStatu
     })
 }
 
+/// Whether the model without any rewrite has a finite density on `bound`. If it has, a final plan
+/// that faults is a regression of some pass; otherwise the data are at fault.
+fn baseline_evaluates(model: &Model, bound: &BoundData) -> bool {
+    let options = CompileOptions {
+        optimize: 0,
+        certified: true,
+    };
+    compile_plan(model, options)
+        .map_err(|e| e.to_string())
+        .and_then(|plan| ReducedPosterior::bind(with_charts(&plan), bound))
+        .and_then(|posterior| max_discrepancy(&posterior, bound))
+        .is_ok()
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LevelStatus {
     Ok,
     Fail,
-    /// The runtime cannot evaluate this level, so nothing was compared.
+    /// The runtime cannot evaluate this level, though it evaluates the final plan on the same
+    /// data, so nothing was compared.
     Skip,
 }
 
@@ -2071,8 +2086,31 @@ fn cmd_bisect(args: &BisectArgs) -> Result<String, String> {
     let mut skipped: Vec<u8> = Vec::new();
     let mut passes_json = Vec::with_capacity(7);
 
+    // The final plan decides whether the data can be evaluated at all. Only then does a level
+    // that does not bind say something about the level instead of the data.
+    let mut last = Some(bisect_level(&model, &bound, 6)?);
+    if let Some((status, entry)) = &last {
+        let unevaluated = match status {
+            LevelStatus::Skip => true,
+            LevelStatus::Fail => {
+                entry.get("max_diff").is_none() && !baseline_evaluates(&model, &bound)
+            }
+            LevelStatus::Ok => false,
+        };
+        if unevaluated {
+            let reason = entry["message"].as_str().unwrap_or_default();
+            return Err(format!(
+                "cannot evaluate `{}` on this data: {reason}",
+                model.name
+            ));
+        }
+    }
+
     for opt in 0..=6u8 {
-        let (status, mut entry) = bisect_level(&model, &bound, opt)?;
+        let (status, mut entry) = match last.take_if(|_| opt == 6) {
+            Some(result) => result,
+            None => bisect_level(&model, &bound, opt)?,
+        };
         let message = entry["message"].as_str().unwrap_or_default().to_owned();
         let label = match status {
             LevelStatus::Ok => {

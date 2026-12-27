@@ -305,7 +305,8 @@ End-to-end Bayesian verification workflow (every command supports `--json`):
        An identical earlier run is answered from disk (`$XDG_CACHE_HOME/numenomics/sbc`, else
        `~/.cache/numenomics/sbc`) and marked `(cached)` / `\"cached\": true`; `--no-cache` recomputes.
        Primed-Prior SBC (2408.06504): `--primed` (MCP `primedBounds`) takes
-       {\"tau\": [0.1, 5]} and keeps only prior draws inside these bounds.
+       {\"tau\": [0.1, 5]} and truncates the prior of `tau` to these bounds, in the simulated
+       parameters and in the fitted model alike.
 
   8. Model criticism & leave-one-out CV:
        numenomics loo fit.numfit --data data.json [--json]

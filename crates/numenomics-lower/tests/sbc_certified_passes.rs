@@ -69,7 +69,8 @@ fn gate9_run_sbc_directly_on_pass3_hmm() {
         primed_bounds: BTreeMap::new(),
         include_joint_log_lik: true,
         max_tracked_params: 12,
-        log_gamma_threshold: -6.0,
+        // Each of the 13 quantities of a calibrated model scores below -6 with probability 5%.
+        log_gamma_threshold: -7.5,
     };
 
     let report = run_sbc(&model, &template, &cfg).expect("run_sbc directly on hmm_ordered");

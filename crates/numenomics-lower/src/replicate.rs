@@ -194,7 +194,13 @@ fn observed_targets(model: &Model) -> Result<BTreeSet<VarId>, String> {
                     let var = root_var_id(model, *value).ok_or_else(|| {
                         "Posterior SBC needs a data variable as the outcome of `observe`".to_owned()
                     })?;
-                    targets.insert(var);
+                    if !targets.insert(var) {
+                        let name = model.var(var).map_or("?", |v| v.name.as_str());
+                        return Err(format!(
+                            "Posterior SBC cannot simulate `{name}`: more than one `observe` targets \
+                             it, and the product of their densities is not a distribution of `{name}`"
+                        ));
+                    }
                 } else {
                     other_roots.push(*value);
                 }
@@ -839,5 +845,14 @@ mod tests {
              observe y[i] ~ normal(mu, 1)\n        observe z[i] ~ normal(mu * y[i], 1)\n    }\n}\n",
         );
         assert!(reread.contains("cannot replicate `y`"), "{reread}");
+        // Simulating both factors in turn would keep only the draw of the second.
+        let overlapping = build(
+            "model m[Obs](y: real[Obs]) {\n    mu ~ normal(0, 1)\n    plate i in Obs {\n        \
+             observe y[i] ~ normal(mu, 1)\n        observe y[i] ~ normal(mu, 2)\n    }\n}\n",
+        );
+        assert!(
+            overlapping.contains("more than one `observe` targets"),
+            "{overlapping}"
+        );
     }
 }

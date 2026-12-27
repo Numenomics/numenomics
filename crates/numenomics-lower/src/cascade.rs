@@ -31,7 +31,7 @@ pub const SAMPLER_ABI_VERSION: u32 = 1;
 ///
 /// Bump it whenever a seed maps to other `Philox-4x32-10` numbers, or a stream is assigned
 /// or consumed differently.
-pub const RNG_ABI_VERSION: u32 = 1;
+pub const RNG_ABI_VERSION: u32 = 2;
 
 /// Configuration for [`sample_posterior`].
 #[derive(Debug, Clone)]
@@ -388,18 +388,30 @@ pub(crate) fn summarize_draws(
 
 fn summarize_chains(name: String, flat: &[f64], n_chains: usize, n_draws: usize) -> ParamSummary {
     let (mean, sd) = mean_and_sd(flat);
-    let chains: Vec<&[f64]> = flat.chunks_exact(n_draws).take(n_chains).collect();
-    // Neither diagnostic is defined for a constant, such as `L[0, 0] = 1` of a `chol_corr`.
-    let constant = flat.iter().all(|v| Some(v) == flat.first());
-    let (rhat, ess_bulk) = rank_split_rhat_and_bulk_ess(&chains);
-    let defined = |v: f64| (!constant && v.is_finite()).then_some(v);
+    let (rhat, ess_bulk) = rhat_and_ess(flat, n_chains, n_draws);
     ParamSummary {
         name,
         mean,
         sd,
-        rhat: defined(rhat.value),
-        ess_bulk: defined(ess_bulk),
+        rhat,
+        ess_bulk,
     }
+}
+
+/// Split-`Rhat` and bulk ESS of chain-major `flat` (`n_draws > 0`), or `None` where undefined.
+pub(crate) fn rhat_and_ess(
+    flat: &[f64],
+    n_chains: usize,
+    n_draws: usize,
+) -> (Option<f64>, Option<f64>) {
+    // Neither diagnostic is defined for a constant, such as `L[0, 0] = 1` of a `chol_corr`.
+    if flat.iter().all(|v| Some(v) == flat.first()) {
+        return (None, None);
+    }
+    let chains: Vec<&[f64]> = flat.chunks_exact(n_draws).take(n_chains).collect();
+    let (rhat, ess_bulk) = rank_split_rhat_and_bulk_ess(&chains);
+    let defined = |v: f64| v.is_finite().then_some(v);
+    (defined(rhat.value), defined(ess_bulk))
 }
 
 fn infer_full_dim(posterior: &dyn Posterior, draws: &[Draw], reduced_dim: usize) -> usize {

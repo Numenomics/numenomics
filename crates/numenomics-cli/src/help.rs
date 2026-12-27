@@ -140,7 +140,7 @@ const COMMANDS: &[CommandHelp] = &[
             ("--posterior", "Same as `--mode posterior`"),
             (
                 "--primed <bounds.json>",
-                "Keep only prior draws inside {\"param\": [lo, hi]} (prior mode)",
+                "Truncate the priors to {\"param\": [lo, hi]} (prior mode)",
             ),
             ("--sims <N>", "Number of simulations (default 24)"),
             CHAINS,
