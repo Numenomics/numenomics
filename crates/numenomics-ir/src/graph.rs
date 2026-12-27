@@ -16,7 +16,7 @@ pub mod expr;
 mod factor;
 mod structure;
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use serde::{Deserialize, Serialize};
 
@@ -27,7 +27,7 @@ pub use structure::{Coloring, CrossedPlateStructure, HessianSparsity, PlateFamil
 use crate::error::{IrError, IrResult};
 use crate::interval::Interval;
 use crate::planner::discrete::DiscreteMarginalSpec;
-use crate::planner::gaussian::GaussianMarginalSpec;
+use crate::planner::gaussian::{CompiledFastPath, GaussianMarginalSpec};
 use crate::planner::ordinal::OrderedPrefixSpec;
 use crate::schema::{SupportConstraint, VarType};
 use crate::wiener::Boundary;
@@ -688,6 +688,10 @@ pub struct FactorGraph {
     slot_block: Vec<usize>,
     coord_factors: Vec<Vec<usize>>,
     plates: Vec<Plate>,
+    /// Per-factor compiled Gaussian marginal fast paths (immutable once populated; cleared
+    /// on any `&mut self` mutation of `factors`).
+    #[serde(skip)]
+    gaussian_cache: OnceLock<Vec<Option<Arc<CompiledFastPath>>>>,
 }
 
 impl FactorGraph {
@@ -784,6 +788,7 @@ impl FactorGraph {
             self.coord_factors[c].push(id);
         }
         self.factors.push(node);
+        self.gaussian_cache = OnceLock::new();
         Ok(FactorId(id))
     }
 
@@ -822,7 +827,56 @@ impl FactorGraph {
 
     /// Mutable factors (planner passes that keep coordinates fixed).
     pub(crate) fn factors_mut(&mut self) -> &mut [FactorNode] {
+        self.gaussian_cache = OnceLock::new();
         &mut self.factors
+    }
+
+    /// Borrow the precompiled fast path for `GaussianMarginal` factor `factor_idx`, compiling
+    /// each Gaussian marginal factor of this immutable graph at most once (zero per-eval
+    /// hashing or structural comparison).
+    pub(crate) fn gaussian_fast_path(&self, factor_idx: usize) -> Option<&CompiledFastPath> {
+        let cache = self.gaussian_cache.get_or_init(|| {
+            self.factors
+                .iter()
+                .map(|f| match &f.kind {
+                    FactorKind::GaussianMarginal(spec) => {
+                        CompiledFastPath::compile(spec).map(Arc::new)
+                    }
+                    _ => None,
+                })
+                .collect()
+        });
+        cache.get(factor_idx).and_then(|opt| opt.as_deref())
+    }
+
+    /// Sample the conditional Gaussian block of factor `factor_idx` using this graph's
+    /// precompiled immutable fast path (zero per-draw hashing/equality overhead).
+    ///
+    /// # Errors
+    /// Returns [`IrError::InvalidGraph`] if `factor_idx` is not a [`FactorKind::GaussianMarginal`],
+    /// or [`IrError::NotPositiveDefinite`] if the conditional precision is not SPD.
+    pub fn sample_gaussian_conditional(
+        &self,
+        factor_idx: usize,
+        src: &dyn SlotSource<f64>,
+        rng: &mut numenomics_core::rng::Substream,
+    ) -> IrResult<Vec<f64>> {
+        let FactorKind::GaussianMarginal(spec) = &self
+            .factors
+            .get(factor_idx)
+            .ok_or_else(|| IrError::InvalidGraph(format!("unknown factor index {factor_idx}")))?
+            .kind
+        else {
+            return Err(IrError::InvalidGraph(format!(
+                "factor {factor_idx} is not a GaussianMarginal"
+            )));
+        };
+        crate::planner::gaussian::sample_conditional_with_fast_path(
+            spec,
+            self.gaussian_fast_path(factor_idx),
+            src,
+            rng,
+        )
     }
 
     /// Factor by id.

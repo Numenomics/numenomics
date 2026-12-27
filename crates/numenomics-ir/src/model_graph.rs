@@ -395,6 +395,15 @@ impl LazySourceDensity {
         }))
     }
 
+    fn precompiled(density: CompiledDensity) -> Self {
+        let compiled = OnceLock::new();
+        let _ = compiled.set(Ok(density));
+        Self(Arc::new(LazySourceDensityInner {
+            compiled,
+            pending: Mutex::new(None),
+        }))
+    }
+
     fn get_or_compile(&self) -> Result<CompiledDensity, String> {
         self.0
             .compiled
@@ -498,6 +507,10 @@ pub struct ModelGraph {
     /// [`Self::affine_peel`] is `Some`.
     #[serde(skip)]
     peeled_source_density: Option<Result<CompiledDensity, String>>,
+    /// `true` iff `peeled_source_density` was compiled directly from [`Self::graph`]
+    /// rather than from a separate source-level lift.
+    #[serde(skip)]
+    peeled_density_from_graph: bool,
 }
 
 impl ModelGraph {
@@ -538,9 +551,12 @@ impl ModelGraph {
             } else {
                 Err("graph does not compile directly".into())
             };
-            mg.peeled_source_density = Some(match graph_peeled {
-                Ok(density) => Ok(density),
-                Err(_) => prepared.lift_density_peeled(peel),
+            mg.peeled_source_density = Some(if let Ok(density) = graph_peeled {
+                mg.peeled_density_from_graph = true;
+                Ok(density)
+            } else {
+                mg.peeled_density_from_graph = false;
+                prepared.lift_density_peeled(peel)
             });
         }
         if has_peel || !compiles_well(&mg.graph) {
@@ -581,6 +597,29 @@ impl ModelGraph {
             graph,
             source_density: None,
             peeled_source_density: None,
+            peeled_density_from_graph: false,
+        }
+    }
+
+    /// Attach a separately compiled source density override (distinct from [`Self::graph`]).
+    #[must_use]
+    pub fn with_source_density(mut self, density: CompiledDensity) -> Self {
+        self.source_density = Some(LazySourceDensity::precompiled(density));
+        self
+    }
+
+    /// `true` iff [`Self::compile_density`] (for `peeled == false`) or
+    /// [`Self::compile_peeled_density`] (for `peeled == true`) compiles directly from
+    /// [`Self::graph`] rather than from a separately supplied or source-level density.
+    #[must_use]
+    pub fn compiled_density_from_graph(&self, peeled: bool) -> bool {
+        if peeled {
+            match &self.peeled_source_density {
+                Some(_) => self.peeled_density_from_graph,
+                None => self.affine_peel.is_some() && !self.graph.factors().is_empty(),
+            }
+        } else {
+            self.source_density.is_none() && !self.graph.factors().is_empty()
         }
     }
 

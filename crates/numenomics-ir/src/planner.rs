@@ -383,9 +383,92 @@ impl SlotSource<f64> for F64Source<'_> {
     }
 }
 
+/// `true` when `ty` maps unconstrained coordinates to constrained slots 1-to-1 elementwise.
+const fn is_elementwise_var_type(ty: &VarType) -> bool {
+    matches!(
+        ty,
+        VarType::Continuous
+            | VarType::DiracAtom { .. }
+            | VarType::Constrained(
+                SupportConstraint::LowerBound(_)
+                    | SupportConstraint::UpperBound(_)
+                    | SupportConstraint::Bounded { .. }
+            )
+    )
+}
+
+/// Reconstruct unconstrained coordinates for `g_in` during back-sampling from `g_out`,
+/// copying retained unconstrained coordinates directly from `th_out` (bit-exact, no
+/// `constrain -> unconstrain` round-trip!) and unconstraining ONLY newly restored slots.
+///
+/// # Errors
+/// Returns support/dimension errors if any restored slot violates its block's support.
+pub fn restore_pass_unconstrained(
+    pass: &PassRecord,
+    g_out: &FactorGraph,
+    g_in: &FactorGraph,
+    th_out: &[f64],
+    slots_in: &[f64],
+) -> IrResult<Vec<f64>> {
+    let mut slot_to_out: Vec<Option<usize>> = vec![None; g_in.n_slots()];
+    for &(o, i) in &pass.slot_map {
+        slot_to_out[i] = Some(o);
+    }
+    let mut th_in = vec![0.0; g_in.dim()];
+    for b_in in g_in.blocks() {
+        if b_in.unc_dim == 0 {
+            continue;
+        }
+        // Check whether the entire block was retained intact as one block in `g_out`.
+        let full_retained_out = slot_to_out[b_in.con_offset].and_then(|s_out0| {
+            let ob_idx = g_out.block_of_slot(s_out0).0;
+            let b_out = &g_out.blocks()[ob_idx];
+            if s_out0 != b_out.con_offset {
+                return None;
+            }
+            if b_out.con_dim != b_in.con_dim || b_out.unc_dim != b_in.unc_dim || b_out.ty != b_in.ty
+            {
+                return None;
+            }
+            let intact = (0..b_in.con_dim)
+                .all(|j| slot_to_out[b_in.con_offset + j] == Some(b_out.con_offset + j));
+            intact.then_some(b_out)
+        });
+        if let Some(b_out) = full_retained_out {
+            th_in[b_in.coords()].copy_from_slice(&th_out[b_out.coords()]);
+            continue;
+        }
+        // Partial elementwise block: copy retained unconstrained coordinates bit-exact,
+        // unconstrain only the newly restored slots.
+        if b_in.unc_dim == b_in.con_dim && is_elementwise_var_type(&b_in.ty) {
+            for j in 0..b_in.con_dim {
+                let s_in = b_in.con_offset + j;
+                let c_in = b_in.unc_offset + j;
+                if let Some(s_out) = slot_to_out[s_in] {
+                    let ob_idx = g_out.block_of_slot(s_out).0;
+                    let b_out = &g_out.blocks()[ob_idx];
+                    let o_local = s_out - b_out.con_offset;
+                    if b_out.unc_dim == b_out.con_dim && b_out.ty == b_in.ty {
+                        th_in[c_in] = th_out[b_out.unc_offset + o_local];
+                        continue;
+                    }
+                }
+                b_in.ty
+                    .unconstrain(&slots_in[s_in..=s_in], &mut th_in[c_in..=c_in])?;
+            }
+            continue;
+        }
+        // Fully restored (or non-elementwise partially restored) block.
+        b_in.ty
+            .unconstrain(&slots_in[b_in.slots()], &mut th_in[b_in.coords()])?;
+    }
+    Ok(th_in)
+}
+
 impl BackSampler<'_> {
     /// Map a reduced draw `(theta, disc)` to an exact joint draw of the original model's
-    /// `(theta, disc)`, sampling eliminated blocks from their exact conditionals.
+    /// `(theta, disc)`, sampling eliminated blocks from their exact conditionals while
+    /// preserving retained unconstrained coordinates bit-exact.
     ///
     /// # Errors
     /// Returns dimension / support errors.
@@ -464,7 +547,7 @@ impl BackSampler<'_> {
                     }
                 }
             }
-            th = g_in.unconstrain(&slots_in)?;
+            th = restore_pass_unconstrained(pass, g_out, g_in, &th, &slots_in)?;
             ds = disc_in;
         }
         Ok((th, ds))
