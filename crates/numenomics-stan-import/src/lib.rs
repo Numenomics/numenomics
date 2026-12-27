@@ -1,15 +1,27 @@
 //! Direct Stan / `brms` subset importer translating supported `.stan` programs
 //! into canonical `ModelGraph` v2 IR and `.num` source without C++ or `stanc`.
 //!
+//! An import either keeps the Stan log density, up to a constant that does not
+//! depend on parameters, or fails with a structured [`StanImportError`]. The
+//! exact rules are in `LOWERING.md` next to this crate's manifest.
+//!
 //! Imported models are tagged with [`Evidence::Assumed`] attributing the
 //! translation to `"stan-import"`.
 
 #![forbid(unsafe_code)]
 
 mod ast;
+mod dims;
+mod dists;
 mod emit;
+mod expr;
+mod functions;
 mod lexer;
+mod order;
 mod parser;
+mod refusal;
+mod render;
+mod translate;
 
 use numenomics_model::{Evidence, Model};
 use numenomics_syntax::{ModuleRegistry, compile_source, format_source};

@@ -1,8 +1,12 @@
 //! Minimal AST for the directly supported Stan / `brms` subset.
 
+use std::collections::BTreeSet;
+
 /// Parsed Stan program organized into standard blocks.
 #[derive(Debug, Default)]
 pub(crate) struct StanProgram {
+    /// Names defined in the skipped `functions` block.
+    pub(crate) functions: BTreeSet<String>,
     pub(crate) data: Vec<StanDecl>,
     pub(crate) transformed_data: Vec<StanStmt>,
     pub(crate) parameters: Vec<StanDecl>,
@@ -16,6 +20,8 @@ pub(crate) struct StanProgram {
 pub(crate) struct StanConstraint {
     pub(crate) lower: Option<StanExpr>,
     pub(crate) upper: Option<StanExpr>,
+    /// `offset` or `multiplier` was given; neither changes the density.
+    pub(crate) affine: bool,
 }
 
 /// Stan variable type specification (covers both `array[N] T x;` and legacy `T x[N];`).
@@ -38,16 +44,21 @@ impl StanType {
             .collect()
     }
 
+    /// Whether Stan checks values of this type against a constraint.
+    pub(crate) fn is_constrained(&self) -> bool {
+        self.constraint.lower.is_some()
+            || self.constraint.upper.is_some()
+            || matches!(
+                self.base,
+                StanBaseType::Simplex
+                    | StanBaseType::Ordered
+                    | StanBaseType::PositiveOrdered
+                    | StanBaseType::CholeskyFactorCorr
+            )
+    }
+
     pub(crate) fn is_scalar(&self) -> bool {
         self.array_dims.is_empty() && self.type_dims.is_empty()
-    }
-
-    pub(crate) fn is_matrix(&self) -> bool {
-        matches!(self.base, StanBaseType::Matrix) && self.array_dims.is_empty()
-    }
-
-    pub(crate) fn is_row_vector(&self) -> bool {
-        matches!(self.base, StanBaseType::RowVector) && self.array_dims.is_empty()
     }
 }
 
@@ -87,7 +98,7 @@ pub(crate) enum StanStmt {
     Decl(StanDecl),
     Assign {
         target: String,
-        indices: Vec<StanExpr>,
+        indices: Vec<StanIndex>,
         value: StanExpr,
         line: usize,
     },
@@ -114,27 +125,34 @@ pub(crate) enum StanStmt {
         body: Vec<StanStmt>,
         line: usize,
     },
+    /// Control flow outside the subset. `body` is kept to see what it assigns.
+    Unsupported {
+        construct: &'static str,
+        hint: &'static str,
+        body: Vec<StanStmt>,
+        line: usize,
+    },
 }
 
 /// Numeric literal preserving whether it was written as an integer or float.
 #[derive(Debug, Clone)]
 pub(crate) enum StanNum {
     Int(i64),
-    Float(f64, String),
+    Float(f64),
 }
 
 impl StanNum {
     pub(crate) fn is_zero(&self) -> bool {
         match self {
             Self::Int(n) => *n == 0,
-            Self::Float(v, _) => v.abs() <= f64::EPSILON,
+            Self::Float(v) => *v == 0.0,
         }
     }
 
     pub(crate) fn is_one(&self) -> bool {
         match self {
             Self::Int(n) => *n == 1,
-            Self::Float(v, _) => (v - 1.0).abs() <= f64::EPSILON,
+            Self::Float(v) => *v - 1.0 == 0.0,
         }
     }
 }
@@ -149,6 +167,11 @@ pub(crate) enum StanBinOp {
     Div,
     ElDiv,
     Pow,
+    ElPow,
+    /// `%`
+    Mod,
+    /// `%/%`
+    IntDiv,
     Eq,
     Ne,
     Lt,
@@ -192,7 +215,23 @@ pub(crate) enum StanExpr {
     },
     Index {
         base: Box<StanExpr>,
-        indices: Vec<StanExpr>,
+        indices: Vec<StanIndex>,
     },
     Paren(Box<StanExpr>),
+    Transpose(Box<StanExpr>),
+    Ternary {
+        cond: Box<StanExpr>,
+        then: Box<StanExpr>,
+        otherwise: Box<StanExpr>,
+    },
+}
+
+/// One position inside `x[...]`.
+#[derive(Debug, Clone)]
+pub(crate) enum StanIndex {
+    At(StanExpr),
+    /// Empty position or bare `:`, keeping the whole axis.
+    All,
+    /// `a:b`, `a:` or `:b`.
+    Range,
 }
