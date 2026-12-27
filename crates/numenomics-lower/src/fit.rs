@@ -166,9 +166,9 @@ impl NumFit {
             } else {
                 col_buf.sort_by(f64::total_cmp);
                 (
-                    sorted_quantile(&col_buf, 0.05),
-                    sorted_quantile(&col_buf, 0.50),
-                    sorted_quantile(&col_buf, 0.95),
+                    numenomics_core::stats::quantile_sorted(&col_buf, 0.05),
+                    numenomics_core::stats::quantile_sorted(&col_buf, 0.50),
+                    numenomics_core::stats::quantile_sorted(&col_buf, 0.95),
                 )
             };
             summaries.push(FitParamSummary {
@@ -1062,29 +1062,12 @@ fn summarize_predictions(draws: &[Vec<f64>], n_obs: usize) -> Vec<PredictObsSumm
             obs_index,
             mean,
             sd,
-            q05: sorted_quantile(&col, 0.05),
-            q50: sorted_quantile(&col, 0.50),
-            q95: sorted_quantile(&col, 0.95),
+            q05: numenomics_core::stats::quantile_sorted(&col, 0.05),
+            q50: numenomics_core::stats::quantile_sorted(&col, 0.50),
+            q95: numenomics_core::stats::quantile_sorted(&col, 0.95),
         });
     }
     out
-}
-
-fn sorted_quantile(sorted: &[f64], p: f64) -> f64 {
-    if sorted.is_empty() {
-        return f64::NAN;
-    }
-    if sorted.len() == 1 {
-        return sorted[0];
-    }
-    #[allow(clippy::cast_precision_loss)]
-    let h = p.clamp(0.0, 1.0) * ((sorted.len() - 1) as f64);
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let lo = h.floor() as usize;
-    let hi = (lo + 1).min(sorted.len() - 1);
-    #[allow(clippy::cast_precision_loss)]
-    let frac = h - (lo as f64);
-    sorted[lo].mul_add(1.0 - frac, sorted[hi] * frac)
 }
 
 #[derive(Debug, Clone)]

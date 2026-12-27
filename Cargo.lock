@@ -825,6 +825,7 @@ name = "numenomics-cli"
 version = "0.5.3"
 dependencies = [
  "numenomics-cert",
+ "numenomics-core",
  "numenomics-lower",
  "numenomics-model",
  "numenomics-passes",
@@ -956,6 +957,7 @@ name = "numenomics-passes"
 version = "0.5.3"
 dependencies = [
  "numenomics-cert",
+ "numenomics-core",
  "numenomics-model",
  "numenomics-ref",
  "numenomics-syntax",

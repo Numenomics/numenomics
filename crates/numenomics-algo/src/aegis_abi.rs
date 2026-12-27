@@ -2557,7 +2557,7 @@ pub fn energy_distance_point(
 
     let n_u128 = n_ref as u128;
     let total_terms = n_u128 + n_u128 * (n_u128 - 1) / 2;
-    let term_count_bits = (u128::BITS - total_terms.leading_zeros()) as i32;
+    let term_count_bits = total_terms.bit_width() as i32;
     let floor_target_e = denom_sf.e - term_count_bits - 1085;
 
     let mut norm = SfSqrtState::new(data_dim);

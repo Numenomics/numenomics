@@ -250,21 +250,7 @@ fn time_value_grad(
         }
     }
 
-    Ok(median_f64(&mut timings))
-}
-
-fn median_f64(values: &mut [f64]) -> f64 {
-    values.sort_by(f64::total_cmp);
-    let len = values.len();
-    if len == 0 {
-        return 0.0;
-    }
-    let mid = len / 2;
-    if len % 2 == 1 {
-        values[mid]
-    } else {
-        f64::midpoint(values[mid - 1], values[mid])
-    }
+    Ok(numenomics_core::stats::median(&mut timings).unwrap_or(0.0))
 }
 
 #[allow(clippy::cast_precision_loss)]

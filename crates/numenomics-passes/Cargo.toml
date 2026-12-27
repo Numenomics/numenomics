@@ -12,6 +12,7 @@ categories.workspace = true
 
 [dependencies]
 numenomics-cert = { path = "../numenomics-cert" }
+numenomics-core = { path = "../numenomics-core" }
 numenomics-model = { path = "../numenomics-model" }
 thiserror.workspace = true
 

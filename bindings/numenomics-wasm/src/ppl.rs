@@ -989,9 +989,9 @@ fn summarize_chains(name: &str, flat: &[f64], n_chains: usize, n_draws: usize) -
 
     let mut sorted: Vec<f64> = flat.iter().copied().filter(|x| x.is_finite()).collect();
     sorted.sort_by(f64::total_cmp);
-    let q05 = quantile_sorted(&sorted, 0.05);
-    let q50 = quantile_sorted(&sorted, 0.50);
-    let q95 = quantile_sorted(&sorted, 0.95);
+    let q05 = numenomics_core::stats::quantile_sorted(&sorted, 0.05);
+    let q50 = numenomics_core::stats::quantile_sorted(&sorted, 0.50);
+    let q95 = numenomics_core::stats::quantile_sorted(&sorted, 0.95);
 
     let chain_slices: Vec<&[f64]> = (0..n_chains)
         .map(|c| &flat[c * n_draws..(c + 1) * n_draws])
@@ -1008,23 +1008,6 @@ fn summarize_chains(name: &str, flat: &[f64], n_chains: usize, n_draws: usize) -
         rhat: finite_opt(rhat_res.value),
         ess_bulk: if ess_bulk.is_finite() { ess_bulk } else { 0.0 },
     }
-}
-
-fn quantile_sorted(sorted: &[f64], p: f64) -> f64 {
-    if sorted.is_empty() {
-        return f64::NAN;
-    }
-    if sorted.len() == 1 {
-        return sorted[0];
-    }
-    #[allow(clippy::cast_precision_loss)]
-    let pos = p * ((sorted.len() - 1) as f64);
-    #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
-    let lo = pos.floor() as usize;
-    let hi = (lo + 1).min(sorted.len() - 1);
-    #[allow(clippy::cast_precision_loss)]
-    let frac = pos - (lo as f64);
-    sorted[lo] * (1.0 - frac) + sorted[hi] * frac
 }
 
 fn finite_opt(v: f64) -> Option<f64> {

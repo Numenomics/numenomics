@@ -16,6 +16,7 @@ path = "src/main.rs"
 
 [dependencies]
 numenomics-cert = { path = "../numenomics-cert" }
+numenomics-core = { path = "../numenomics-core" }
 numenomics-lower = { path = "../numenomics-lower" }
 numenomics-model = { path = "../numenomics-model" }
 numenomics-passes = { path = "../numenomics-passes" }

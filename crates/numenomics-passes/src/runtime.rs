@@ -3,6 +3,8 @@
 
 use crate::plan::{CompiledPlan, resolve_dim_len};
 use numenomics_cert::ObsIndexSpec;
+use numenomics_core::simd::cholesky_in_place;
+use numenomics_core::special::{sigmoid, softplus};
 use numenomics_model::{
     Atom, BijectorKind, DistFamily, Draw, Evaluator, ExprId, ExprKind, FactorKind, Facts,
     FaultKind, Layout, Literal, Outcome, Posterior, SourceSpan, Support, VarId, VarLayout,
@@ -1078,7 +1080,7 @@ impl ReducedPosterior {
             {
                 *dst = b0_v + inv_sig2 * c_v;
             }
-            let rg = cholesky_lower(dim, &pg)
+            let rg = lower_tri_factor(dim, &pg)
                 .ok_or_else(|| "posterior precision matrix not positive definite".to_owned())?;
             let tmp = solve_lower(dim, &rg, &bg);
             let mean = solve_upper_from_lower_t(dim, &rg, &tmp);
@@ -2136,14 +2138,6 @@ fn chol_corr_vjp(dim: usize, u: &[f64], mat: &[f64], grad_mat: &[f64], grad_u_ou
     }
 }
 
-fn softplus(x: f64) -> f64 {
-    if x > 0.0 {
-        x + (-x).exp().ln_1p()
-    } else {
-        x.exp().ln_1p()
-    }
-}
-
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn bind_iid_normal_obs_factor(
     plan: &CompiledPlan,
@@ -2396,15 +2390,6 @@ fn extract_plate_gather_var(
         return None;
     };
     (p == dim).then_some(vid)
-}
-
-fn sigmoid(x: f64) -> f64 {
-    if x >= 0.0 {
-        1.0 / (1.0 + (-x).exp())
-    } else {
-        let e = x.exp();
-        e / (1.0 + e)
-    }
 }
 
 #[allow(clippy::excessive_precision)]
@@ -2943,22 +2928,12 @@ fn build_prior_chol(blk: &BlockDiagMvStats, theta: &[f64]) -> Option<Vec<f64>> {
     Some(l0)
 }
 
-fn cholesky_lower(dim: usize, mat: &[f64]) -> Option<Vec<f64>> {
-    let mut chol = vec![0.0_f64; dim * dim];
+fn lower_tri_factor(dim: usize, mat: &[f64]) -> Option<Vec<f64>> {
+    let mut chol = mat.to_vec();
+    cholesky_in_place(&mut chol, dim).ok()?;
     for row in 0..dim {
-        for col in 0..=row {
-            let mut sum = mat[row * dim + col];
-            for idx in 0..col {
-                sum -= chol[row * dim + idx] * chol[col * dim + idx];
-            }
-            if row == col {
-                if sum <= 0.0 || !sum.is_finite() {
-                    return None;
-                }
-                chol[row * dim + row] = sum.sqrt();
-            } else {
-                chol[row * dim + col] = sum / chol[col * dim + col];
-            }
+        for col in (row + 1)..dim {
+            chol[row * dim + col] = 0.0;
         }
     }
     Some(chol)
@@ -3123,7 +3098,7 @@ fn mv_block_val_grad(
         {
             *dst = b0_v + inv_sig2 * c_v;
         }
-        let Some(rg) = cholesky_lower(dim, &pg) else {
+        let Some(rg) = lower_tri_factor(dim, &pg) else {
             return Err(Outcome::Fault {
                 site,
                 kind: FaultKind::NonPositiveDefinite,
@@ -3256,7 +3231,7 @@ fn reconstruct_mv_block(
         {
             *dst = b0_v + inv_sig2 * c_v;
         }
-        let rg = cholesky_lower(dim, &pg)
+        let rg = lower_tri_factor(dim, &pg)
             .ok_or_else(|| format!("posterior precision not SPD for group {grp}"))?;
         let tmp = solve_lower(dim, &rg, &bg);
         let mean = solve_upper_from_lower_t(dim, &rg, &tmp);

@@ -964,7 +964,7 @@ fn run_chees(
     let mut pmr_pairs: [Vec<(Vec<f64>, Vec<f64>)>; 2] = [Vec::new(), Vec::new()];
     let mut pmr_acc: [(f64, usize); 2] = [(0.0, 0), (0.0, 0)];
     let max_steps = 1usize << 10;
-    let basins = global.map(|g| g.q0.basin_charts()).unwrap_or_default();
+    let basins = global.map_or_default(|g| g.q0.basin_charts());
     let step =
         |chains: &mut [ChainState], folds: &[Fold], it: u64, phase: PhaseDomain, record: bool| {
             let ls: Vec<(f64, usize, f64)> = (0..2)
@@ -1613,7 +1613,7 @@ fn run_nuts(
     let mut prod_offset = 0u64;
     let mut monitor = TrapMonitor::default();
     let mut trapped = false;
-    let basins = global.map(|g| g.q0.basin_charts()).unwrap_or_default();
+    let basins = global.map_or_default(|g| g.q0.basin_charts());
     while let Some(nb) = next_batch(batch, counter.total(), cfg.max_evals, per_step, b == 0) {
         let before = counter.total();
         let seed_b = cfg.seed ^ (b.wrapping_add(1)).wrapping_mul(0x9E37_79B9_7F4A_7C15);

@@ -1539,20 +1539,9 @@ fn log_binom_cdf(k: usize, n: usize, prob: f64, log_fact: &[f64]) -> f64 {
         #[allow(clippy::cast_precision_loss)]
         let nj_f = (n - j) as f64;
         let term = log_n_fact - log_fact[j] - log_fact[n - j] + j_f * ln_p + nj_f * ln_q;
-        acc = log_add_exp(acc, term);
+        acc = numenomics_core::special::log_add_exp(acc, term);
     }
     acc.min(0.0)
-}
-
-fn log_add_exp(lhs: f64, rhs: f64) -> f64 {
-    if lhs == f64::NEG_INFINITY {
-        return rhs;
-    }
-    if rhs == f64::NEG_INFINITY {
-        return lhs;
-    }
-    let (hi, lo) = if lhs >= rhs { (lhs, rhs) } else { (rhs, lhs) };
-    hi + (lo - hi).exp().ln_1p()
 }
 
 fn count_state_coords(

@@ -1180,13 +1180,12 @@ fn matches_hmm_select(d: &Density<Constrained>, expr: ExprId, w: &HmmMarginalWit
         return false;
     }
     let (cond, then_e, else_e) = (args[0], args[1], args[2]);
-    if is_time_eq_zero(d, cond, w.time_dim) {
-        is_var_ref(d, then_e, w.init_probs_var) && is_trans_prev_gather(d, else_e, w)
-    } else if is_time_gt_zero(d, cond, w.time_dim) {
-        is_trans_prev_gather(d, then_e, w) && is_var_ref(d, else_e, w.init_probs_var)
-    } else {
-        false
-    }
+    (is_time_eq_zero(d, cond, w.time_dim)
+        && is_var_ref(d, then_e, w.init_probs_var)
+        && is_trans_prev_gather(d, else_e, w))
+        || (is_time_gt_zero(d, cond, w.time_dim)
+            && is_trans_prev_gather(d, then_e, w)
+            && is_var_ref(d, else_e, w.init_probs_var))
 }
 
 fn is_state_indexed_by_z(

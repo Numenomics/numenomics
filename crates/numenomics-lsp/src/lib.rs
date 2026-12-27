@@ -18,7 +18,7 @@ use numenomics_syntax::{
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::io::{self, BufRead, BufReader, BufWriter, Write};
+use std::io::{self, BufRead, BufWriter, Write};
 
 const LSP_SOURCE: &str = "numenomics-lsp";
 const SEVERITY_ERROR: u32 = 1;
@@ -72,14 +72,11 @@ impl LspServer {
         let params = msg.get("params");
 
         match method {
-            "initialize" => id
-                .map(|req_id| vec![handle_initialize(req_id)])
-                .unwrap_or_default(),
+            "initialize" => id.map_or_default(|req_id| vec![handle_initialize(req_id)]),
             "initialized" => Vec::new(),
             "shutdown" => {
                 self.shutdown_requested = true;
-                id.map(|req_id| vec![jsonrpc_result(req_id, Value::Null)])
-                    .unwrap_or_default()
+                id.map_or_default(|req_id| vec![jsonrpc_result(req_id, Value::Null)])
             }
             "exit" => {
                 self.exit_requested = true;
@@ -88,21 +85,19 @@ impl LspServer {
             "textDocument/didOpen" => self.handle_did_open(params),
             "textDocument/didChange" => self.handle_did_change(params),
             "textDocument/didClose" => self.handle_did_close(params),
-            "textDocument/formatting" => id
-                .map(|req_id| vec![self.handle_formatting(req_id, params)])
-                .unwrap_or_default(),
-            "textDocument/hover" => id
-                .map(|req_id| vec![self.handle_hover(req_id, params)])
-                .unwrap_or_default(),
-            _ => id
-                .map(|req_id| {
-                    vec![jsonrpc_error(
-                        req_id,
-                        JSONRPC_METHOD_NOT_FOUND,
-                        &format!("method not found: {method}"),
-                    )]
-                })
-                .unwrap_or_default(),
+            "textDocument/formatting" => {
+                id.map_or_default(|req_id| vec![self.handle_formatting(req_id, params)])
+            }
+            "textDocument/hover" => {
+                id.map_or_default(|req_id| vec![self.handle_hover(req_id, params)])
+            }
+            _ => id.map_or_default(|req_id| {
+                vec![jsonrpc_error(
+                    req_id,
+                    JSONRPC_METHOD_NOT_FOUND,
+                    &format!("method not found: {method}"),
+                )]
+            }),
         }
     }
 
@@ -280,7 +275,7 @@ pub fn byte_offset_to_lsp_pos(text: &str, offset: u32) -> (u32, u32) {
 pub fn serve_stdio() -> io::Result<()> {
     let stdin = io::stdin();
     let stdout = io::stdout();
-    let mut reader = BufReader::new(stdin.lock());
+    let mut reader = stdin.lock();
     let mut writer = BufWriter::new(stdout.lock());
     let mut server = LspServer::new();
 

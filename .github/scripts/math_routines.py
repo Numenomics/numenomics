@@ -62,6 +62,11 @@ ALLOWED = {
         "Cholesky over any `Real`, and the choice between core and faer by size",
         "cholesky_in_place cholesky_f64",
     ),
+    "crates/numenomics-ref/src/math.rs": (
+        "zero-shared-kernel independent reference oracle (RFC-000); intentionally avoids numenomics-core",
+        "log_sum_exp softplus sigmoid lgamma cholesky_lower log_diff_exp erfc_approx erf_approx "
+        "normal_lcdf normal_lccdf",
+    ),
 }
 
 DEFINITION = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:(?:const|unsafe|async)\s+)*fn\s+(\w+)")
