@@ -7,7 +7,7 @@ use crate::effects::{
     EffectEnv, MAX_PRIOR_ATTEMPTS, outcome_to_string, root_var_id, sample_modified, shape_len,
     try_eval_deterministics, var_shape,
 };
-use crate::target::{Target, check_prior_event, element_bounds};
+use crate::target::{Target, check_prior_event, element_bounds, is_exchangeable};
 use numenomics_core::rng::{PhaseDomain, Substream};
 use numenomics_core::stats::quantile_sorted;
 use numenomics_model::{
@@ -898,6 +898,7 @@ pub fn predict_with_kind(
             let plate_shape: Vec<usize> = factor.plates.iter().map(|d| dim_sizes[d]).collect();
             let total = shape_len(&plate_shape);
             let plate_strides = compute_strides(&plate_shape);
+            let fitted = seen_masks[&vid].clone();
 
             for flat in 0..total {
                 let coords = unflatten(flat, &plate_strides, &plate_shape);
@@ -945,17 +946,18 @@ pub fn predict_with_kind(
                             var.name
                         ));
                     }
-                    if draw
-                        .iter()
-                        .zip(&bounds)
-                        .all(|(v, (lo, hi))| lo < v && v < hi)
-                    {
+                    let in_bounds =
+                        (draw.iter().zip(&bounds)).all(|(v, (lo, hi))| lo < v && v < hi);
+                    // One draw of a whole `ordered` vector, as from `mv_normal`.
+                    let in_order = !matches!(var.ty.support, Support::Ordered(_))
+                        || draw.windows(2).all(|w| w[0] < w[1]);
+                    if in_bounds && in_order {
                         break draw;
                     }
                     attempts += 1;
                     if attempts == MAX_PRIOR_ATTEMPTS {
                         return Err(format!(
-                            "none of {attempts} draws of `{}` lies inside its bounds",
+                            "none of {attempts} draws of `{}` lies inside its support",
                             var.name
                         ));
                     }
@@ -966,7 +968,12 @@ pub fn predict_with_kind(
                 }
             }
             env.plate_indices.clear();
-            if let Some(buf) = latent_bufs.remove(&vid) {
+            if let Some(mut buf) = latent_bufs.remove(&vid) {
+                if let Support::Ordered(dim) = var.ty.support {
+                    let sortable = is_exchangeable(&model, factor, dim);
+                    order_new_rows(&mut buf, &fitted, dim_sizes[&dim], sortable)
+                        .map_err(|e| format!("cannot draw new levels of `{}`: {e}", var.name))?;
+                }
                 let shape = var_shape(&var.ty.dims, &dim_sizes);
                 env.vars
                     .insert(vid, Tensor::from_f64(var.ty.dims.clone(), shape, &buf));
@@ -1018,6 +1025,38 @@ pub fn predict_with_kind(
         summaries,
         draws: draws_out,
     })
+}
+
+/// Puts the rows of an `ordered` parameter that were drawn for new groups in order.
+///
+/// # Errors
+/// A row is part of a fitted draw, whose order the new elements would break, or its prior does
+/// not allow it to be sorted (see [`is_exchangeable`]).
+fn order_new_rows(
+    values: &mut [f64],
+    fitted: &[bool],
+    row_len: usize,
+    sortable: bool,
+) -> Result<(), String> {
+    let row_len = row_len.max(1);
+    for (row, fitted) in values.chunks_mut(row_len).zip(fitted.chunks(row_len)) {
+        if fitted.iter().all(|&f| f) {
+            continue;
+        }
+        if fitted.iter().any(|&f| f) {
+            return Err("an `ordered` vector cannot get longer after the fit".to_owned());
+        }
+        if sortable {
+            row.sort_by(f64::total_cmp);
+        } else if row.windows(2).any(|w| w[0] >= w[1]) {
+            return Err(
+                "its `ordered` prior is not the same for every element, so its draws cannot be \
+                 sorted"
+                    .to_owned(),
+            );
+        }
+    }
+    Ok(())
 }
 
 struct ResolvedPredictDims {

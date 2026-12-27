@@ -611,3 +611,81 @@ fn reading_an_element_before_it_is_drawn_is_an_error() {
     let v = draw.expect("random walk").params.reals["v"].clone();
     assert!(v.iter().all(|x| (x - 5.0).abs() < 0.1), "{v:?}");
 }
+
+/// Mean of `f(c)` over `n` prior draws.
+fn prior_mean(model: &Model, data: &DataEnv, n: u32, f: impl Fn(&[f64]) -> f64) -> f64 {
+    let value = |seed| {
+        let draw = PriorPredictive.sample(model, data, u64::from(seed));
+        f(&draw.expect("draw").params.reals["c"])
+    };
+    (0..n).map(value).sum::<f64>() / f64::from(n)
+}
+
+/// Row 1 reads row 0 while it is drawn, so row 0 must not be sorted afterwards: the mean of row
+/// 1 is centered at `c[0, 0]`, and used to end up 0.55 above it.
+#[test]
+fn ordered_rows_that_read_earlier_rows_are_not_sorted_afterwards() {
+    let source = "model m[seq T, seq K](y: real[T]) {
+    plate t in T {
+        c[t]: ordered[K] ~ normal(select(t > 0, c[t - 1, 0], 0), 1)
+        observe y[t] ~ normal(c[t, 0], 1)
+    }
+}
+";
+    let data = DataEnv::new().with_dim("T", 2).with_dim("K", 2);
+    let gap = |c: &[f64]| {
+        assert!(c[0] < c[1] && c[2] < c[3], "{c:?}");
+        f64::midpoint(c[2], c[3]) - c[0]
+    };
+    let mean = prior_mean(&compile(source), &data, 6000, gap);
+    assert!(mean.abs() < 0.05, "{mean}");
+
+    // The same read, in a truncation bound: every element of row 1 is above `c[0, 0]`.
+    let truncated = source.replace(
+        "normal(select(t > 0, c[t - 1, 0], 0), 1)",
+        "normal(0, 1) | trunc(select(t > 0, c[t - 1, 0], -9), 9)",
+    );
+    assert_ne!(source, truncated);
+    let above = |c: &[f64]| {
+        assert!(c[0] < c[1] && c[2] < c[3], "{c:?}");
+        f64::from(u8::from(c[2] >= c[0]))
+    };
+    let share = prior_mean(&compile(&truncated), &data, 500, above);
+    assert!((share - 1.0).abs() < 1e-12, "{share}");
+}
+
+/// `s` was computed when only `v[0]` was drawn and never again, so `relu(v)` was 0 from the
+/// second element on and `v` itself NaN.
+#[test]
+fn definitions_of_a_random_walk_are_evaluated_from_all_of_it() {
+    for (definition, inverse) in [
+        ("relu(v)", (|s| s) as fn(f64) -> f64),
+        ("v", |s| s),
+        ("exp(v)", f64::ln),
+    ] {
+        let model = compile(&format!(
+            "model m[seq T](y: real[T]) {{
+    plate t in T {{
+        v[t] ~ normal(select(t > 0, v[t - 1], 5), 0.01)
+    }}
+    s = {definition}
+    r = 2 * s
+    plate t in T {{
+        observe y[t] ~ normal(r[t], 0.001)
+    }}
+}}
+"
+        ));
+        let data = DataEnv::new().with_dim("T", 5);
+        for seed in 0..20 {
+            let draw = PriorPredictive
+                .sample(&model, &data, seed)
+                .unwrap_or_else(|e| panic!("{definition}: {e}"));
+            let v = &draw.params.reals["v"];
+            for (v, y) in v.iter().zip(&draw.y_sim["y"]) {
+                let got = inverse(y / 2.0);
+                assert!((got - v).abs() < 0.005, "{definition}: {got} {v}");
+            }
+        }
+    }
+}

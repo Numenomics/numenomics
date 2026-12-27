@@ -415,6 +415,56 @@ fn unseen_groups_are_drawn_inside_the_support_at_their_own_index() {
     }
 }
 
+/// A fitted draw is kept as it is; a new group gets its own increasing vector.
+#[test]
+fn ordered_vectors_of_unseen_groups_are_in_order() {
+    let source = "model m[G, seq K, N](g: index[G][N], k: index[K][N], y: real[N]) {
+    plate a in G {
+        c[a]: ordered[K] ~ normal(0, 1)
+    }
+    plate i in N {
+        observe y[i] ~ normal(c[g[i], k[i]], 1)
+    }
+}
+";
+    let (_, mut fit, _) = fit(SLOPES, &slopes_data());
+    fit.num_source = source.to_owned();
+    fit.model_name = "m".to_owned();
+    fit.dim_sizes = [("G", 1), ("K", 3), ("N", 3)]
+        .map(|(name, size)| (name.to_owned(), size))
+        .into();
+    fit.param_names = (0..3).map(|i| format!("c[{i}]")).collect();
+    fit.draws = vec![vec![10.0, 11.0, 12.0]; 100 * fit.chains];
+    let newdata = |source_k: usize| {
+        PredictData::new()
+            .with_dim("G", 2)
+            .with_dim("K", source_k)
+            .with_dim("N", 6)
+            .with_indices("g", &[0, 0, 0, 1, 1, 1])
+            .with_indices("k", &[0, 1, 2, 0, 1, 2])
+            .with_allow_new_levels(true)
+    };
+    let predicted = posterior_linpred(&fit, &newdata(3), 3).expect("linpred");
+    for draw in &predicted.draws {
+        assert_eq!(draw[..3], [10.0, 11.0, 12.0]);
+        assert!(draw[3] < draw[4] && draw[4] < draw[5], "{draw:?}");
+    }
+    let err = posterior_linpred(&fit, &newdata(4), 3).expect_err("longer vector");
+    assert!(err.contains("cannot get longer"), "{err}");
+
+    // `mv_normal` has its own mean per element: drawn until in order, not sorted.
+    fit.num_source = source
+        .replace("y: real[N])", "y: real[N], m: real[K], s: real[K, K])")
+        .replace("normal(0, 1)", "mv_normal(m, s)");
+    let newdata = newdata(3)
+        .with_reals("m", vec![0.0, 0.5, 0.2])
+        .with_reals("s", vec![1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
+    let predicted = posterior_linpred(&fit, &newdata, 3).expect("linpred");
+    for draw in &predicted.draws {
+        assert!(draw[3] < draw[4] && draw[4] < draw[5], "{draw:?}");
+    }
+}
+
 #[test]
 fn priorsense_scales_only_top_level_priors() {
     // The prior of `mu` contradicts the data; `a[g] ~ normal(mu, tau)` is part of the model.

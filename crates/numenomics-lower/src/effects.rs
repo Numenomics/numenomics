@@ -8,7 +8,9 @@
 //!   latent priors cleanly and evaluate via [`RefInterpreter`].
 
 use crate::dist_sample::sample_dist;
-use crate::target::{Target, check_prior_event, check_support, is_exchangeable, var_len};
+use crate::target::{
+    Target, check_prior_event, check_support, distribution_inputs, is_exchangeable, var_len,
+};
 use numenomics_core::rng::{PhaseDomain, Substream};
 use numenomics_model::{
     Atom, DimId, DistFamily, DistModifier, Draw, Dtype, ExprId, ExprKind, Factor, FactorId,
@@ -152,8 +154,14 @@ impl PriorPredictive {
                     )
                 })?;
             let latent = *role == FactorRole::Latent;
-            let self_referencing =
-                latent && any_reachable(model, args, |k| is_ref_to(k, |v| v == var.id));
+            let reads_target =
+                |roots: &[ExprId]| any_reachable(model, roots, |k| is_ref_to(k, |v| v == var.id));
+            let self_referencing = latent && reads_target(&distribution_inputs(factor, args));
+            let dependents: Vec<VarId> = (model.vars.iter())
+                .filter(|v| v.kind == VarKind::Deterministic)
+                .filter(|v| v.init.is_some_and(|init| reads_target(&[init])))
+                .map(|v| v.id)
+                .collect();
 
             for flat in 0..total {
                 let coords = unflatten(flat, &strides, &plate_shape);
@@ -212,7 +220,7 @@ impl PriorPredictive {
                     buf[index] = v;
                 }
                 if self_referencing {
-                    env.bind(var, buf);
+                    env.bind(var, buf, &dependents);
                 }
             }
             env.plate_indices.clear();
@@ -230,7 +238,7 @@ impl PriorPredictive {
                         event.sort_by(f64::total_cmp);
                     }
                 }
-                env.bind(var, buf);
+                env.bind(var, buf, &dependents);
                 // Reject before a later factor reads the value, unless its bounds are not drawn.
                 if complete {
                     match check_support(&mut env, var, buf) {
@@ -649,7 +657,13 @@ pub(crate) struct EffectEnv<'a> {
 
 impl<'a> EffectEnv<'a> {
     /// Binds simulated values of `var`; an undrawn state becomes the invalid index -1.
-    fn bind(&mut self, var: &VarDecl, values: &[f64]) {
+    ///
+    /// `dependents` are the definitions that read `var`. Their cached values came from its old
+    /// value, so they are dropped and evaluated again.
+    fn bind(&mut self, var: &VarDecl, values: &[f64], dependents: &[VarId]) {
+        for dependent in dependents {
+            self.vars.remove(dependent);
+        }
         let dims = var.ty.dims.clone();
         let shape = var_shape(&dims, &self.dim_sizes);
         let tensor = if matches!(var.ty.support, Support::Finite(_)) {

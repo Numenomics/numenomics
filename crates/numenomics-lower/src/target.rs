@@ -1,6 +1,8 @@
 //! Where a draw from a factor lands in its variable, and whether it may land there.
 
-use crate::effects::{EffectEnv, any_reachable, outcome_to_string, shape_len, var_shape};
+use crate::effects::{
+    EffectEnv, any_reachable, is_ref_to, outcome_to_string, root_var_id, shape_len, var_shape,
+};
 use numenomics_model::{
     Atom, DimId, DistFamily, DistModifier, Dtype, ExprId, ExprKind, Factor, FactorKind, FaultKind,
     Model, Outcome, Support, VarDecl,
@@ -194,7 +196,9 @@ pub(crate) fn check_prior_event(
 /// Whether sorting the draws of `factor` along `dim` gives a draw conditional on their order.
 ///
 /// That holds for draws that are independent and identically distributed along `dim`, so
-/// `c ~ normal(0, 1)` qualifies and `c[k] ~ normal(m[k], 1)` does not.
+/// `c ~ normal(0, 1)` qualifies and `c[k] ~ normal(m[k], 1)` does not. Neither does a prior that
+/// reads the variable itself, as `c[t] ~ normal(c[t - 1, 0], 1)`: the values it has read are
+/// those from before the sort.
 pub(crate) fn is_exchangeable(model: &Model, factor: &Factor, dim: DimId) -> bool {
     let FactorKind::Dist {
         value,
@@ -219,14 +223,22 @@ pub(crate) fn is_exchangeable(model: &Model, factor: &Factor, dim: DimId) -> boo
         }
         value = *source;
     }
-    let mut roots = args.clone();
-    roots.extend(factor.modifier.iter().flat_map(DistModifier::exprs));
+    let own = root_var_id(model, value);
     family.event_rank() == 0
-        && !any_reachable(
-            model,
-            &roots,
-            |k| matches!(k, ExprKind::Atom { atom: Atom::PlateIndex(d), .. } if *d == dim),
-        )
+        && !any_reachable(model, &distribution_inputs(factor, args), |k| match k {
+            ExprKind::Atom {
+                atom: Atom::PlateIndex(d),
+                ..
+            } => *d == dim,
+            _ => is_ref_to(k, |v| Some(v) == own),
+        })
+}
+
+/// Expressions that determine the distribution of a draw: arguments and modifier.
+pub(crate) fn distribution_inputs(factor: &Factor, args: &[ExprId]) -> Vec<ExprId> {
+    let mut inputs = args.to_vec();
+    inputs.extend(factor.modifier.iter().flat_map(DistModifier::exprs));
+    inputs
 }
 
 /// Bounds of element `flat` of `var`: `x[m]: interval(lo[m], hi[m])` has its own for every `m`.
