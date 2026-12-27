@@ -26,7 +26,6 @@ numenomics-stan = { path = "../../../../crates/numenomics-stan" }
 numenomics-engine = { path = "../../../../crates/numenomics-engine" }
 numenomics-model = { path = "../../../../crates/numenomics-model" }
 numenomics-syntax = { path = "../../../../crates/numenomics-syntax" }
-numenomics-ref = { path = "../../../../crates/numenomics-ref" }
 numenomics-cert = { path = "../../../../crates/numenomics-cert" }
 numenomics-passes = { path = "../../../../crates/numenomics-passes" }
 numenomics-lower = { path = "../../../../crates/numenomics-lower" }

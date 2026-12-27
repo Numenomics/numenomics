@@ -260,14 +260,37 @@ test_that("print.numfit and summary.numfit format fits compactly without dumping
     expect_match(joined, "more of", fixed = TRUE)
     expect_false(grepl("raw_json", joined, fixed = TRUE))
     expect_false(grepl("schema_version", joined, fixed = TRUE))
+
+    out_inf <- capture.output(print(fit, max_rows = Inf))
+    joined_inf <- paste(out_inf, collapse = "\n")
+    expect_false(grepl("more of", joined_inf, fixed = TRUE))
+    expect_match(joined_inf, "a[1]", fixed = TRUE)
+
+    fit_na <- fit
+    fit_na$summaries$rhat <- NA_real_
+    out_na <- capture.output(print(fit_na, max_rows = 2L))
+    joined_na <- paste(out_na, collapse = "\n")
+    expect_match(joined_na, "n/a", fixed = TRUE)
+    expect_false(grepl("\\bNA\\b", joined_na))
   })
 })
 
-test_that("check_num accepts brms_to_num() and import_stan() results directly", {
+test_that("PPL entry points accept brms_to_num() results directly and preserve Stan-import evidence", {
   without_cli({
     imported <- brms_to_num(stan_code)
-    checked <- check_num(imported)
-    expect_true(checked$ok)
-    expect_equal(checked$evidence, "assumed:stan-import")
+    expect_equal(check_num(imported)$evidence, "assumed:stan-import")
+    expect_true(check_num(imported)$ok)
+    expect_equal(explain_num(imported, list())$evidence, "assumed:stan-import")
+
+    aud <- audit_num(imported, list())
+    expect_true(aud$passed)
+    expect_equal(aud$evidence, "assumed:stan-import")
+    expect_true("assumed:stan-import" %in% aud$receipt$assumed$by)
+
+    fit <- sample_num(imported, list(), chains = 1L, warmup = 15L, draws = 15L, seed = 42)
+    expect_equal(fit$evidence, "assumed:stan-import")
+
+    sbc <- sbc_num(imported, list(), sims = 2L, chains = 1L, warmup = 15L, draws = 15L, seed = 42)
+    expect_equal(sbc$evidence, "assumed:stan-import")
   })
 })

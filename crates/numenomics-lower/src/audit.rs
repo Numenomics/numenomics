@@ -34,6 +34,13 @@
 //! | `Simplex(K)` | `Σ_k ln x_k` over all `K` entries (stick-breaking) |
 //! | `ZeroSum(K)` | `0` (orthonormal basis) |
 //! | `CholCorr(K)` | `Σ_{i≥1} [2 ln L_ii + ½ Σ_{j<i} ln(1 − Σ_{l<j} L_il²)]` |
+//!
+//! `Simplex`: with sticks `s_k = x_k / r_k` and remainders `r_k = 1 − Σ_{j<k} x_j`,
+//! `∂x_k/∂u_k = r_k s_k (1 − s_k) = x_k r_{k+1}/r_k`. The remainders telescope to `x_K`.
+//!
+//! `CholCorr`: with `L_ij = tanh(u_ij) √ρ_ij`, `ρ_ij = 1 − Σ_{l<j} L_il²`, each entry contributes
+//! `(1 − tanh²) √ρ_ij = ρ_{i,j+1} ρ_ij^{−1/2}`. The product over `j < i` telescopes to
+//! `L_ii² ∏_{j<i} √ρ_ij` because `ρ_i0 = 1` and `ρ_ii = L_ii²`.
 
 use crate::any_reachable;
 use numenomics_cert::{AssumedEntry, ProvenRewriteEntry, UnverifiedEntry, VerificationReceipt};
@@ -49,13 +56,29 @@ use numenomics_ref::{DataEnv, ParamEnv, RefInterpreter};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-/// Maximum allowable Bayes-factorization discrepancy against the Reference Interpreter.
+/// Base absolute Bayes-factorization discrepancy tolerance against the Reference Interpreter.
 pub const AUDIT_TOL: f64 = 1e-10;
+
+/// Relative tolerance scale applied to `|log p|` so large datasets (e.g. `N = 5000`) do not
+/// trigger false failures from f64 summation rounding while genuine density bugs still fail.
+pub const AUDIT_REL_TOL: f64 = 1e-11;
 
 const N_THETA_PROBES: usize = 3;
 
 /// Offsets, in conditional standard deviations, at which removed latents are probed.
 const LATENT_SHIFTS: [f64; 3] = [0.0, 0.75, -1.3];
+
+#[derive(Debug, Clone, Copy)]
+struct DifferentialOutcome {
+    max_diff: f64,
+    tolerance: f64,
+    n_points: usize,
+    passed: bool,
+}
+
+fn point_tolerance(ref_lp: f64, cand_lp: f64) -> f64 {
+    AUDIT_TOL + AUDIT_REL_TOL * ref_lp.abs().max(cand_lp.abs())
+}
 
 /// Metadata for a single rewrite certificate replayed against `numenomics-cert`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -91,7 +114,7 @@ pub struct AuditReport {
     pub passed: bool,
     /// Largest observed Bayes-factorization discrepancy across all probes and latent shifts.
     pub max_diff: f64,
-    /// Acceptance threshold (`AUDIT_TOL = 1e-10`).
+    /// Effective acceptance threshold (`AUDIT_TOL + AUDIT_REL_TOL * max |log p|`).
     pub tolerance: f64,
     /// Number of verified rewrite certificates across Passes 1, 3, 4 (1D & MV), and 5.
     pub certificates_verified: usize,
@@ -165,21 +188,49 @@ pub fn audit_plan(plan: &CompiledPlan, bound: &BoundData) -> Result<AuditReport,
             post_hash: item.post_hash.clone(),
         })
         .collect();
+
+    let posterior = ReducedPosterior::bind(plan.clone(), bound)?;
+    let diff = differential_audit(&posterior, bound)?;
+    let passed = diff.passed;
+
     let mut unverified = Vec::new();
     if !plan.bijectors.is_empty() {
+        let bijector_reason = if passed {
+            format!(
+                "{} unconstrained bijector transform(s) differentially checked against RefInterpreter \
+                 (passed: max_diff={:.3e} < tol={:.3e} across {} probes)",
+                plan.bijectors.len(),
+                diff.max_diff,
+                diff.tolerance,
+                diff.n_points,
+            )
+        } else {
+            format!(
+                "{} unconstrained bijector transform(s) FAILED differential check against RefInterpreter \
+                 (max_diff={:.3e} >= tol={:.3e} across {} probes)",
+                plan.bijectors.len(),
+                diff.max_diff,
+                diff.tolerance,
+                diff.n_points,
+            )
+        };
         unverified.push(UnverifiedEntry {
             pass: 6,
             rule: "bijectors.apply".to_owned(),
+            reason: bijector_reason,
+        });
+    }
+    if !passed {
+        unverified.push(UnverifiedEntry {
+            pass: 0,
+            rule: "audit.differential".to_owned(),
             reason: format!(
-                "{} unconstrained bijector transform(s) verified differentially against RefInterpreter",
-                plan.bijectors.len()
+                "differential Bayes-factorization audit FAILED against RefInterpreter \
+                 (max_diff={:.3e} >= tol={:.3e} across {} probes)",
+                diff.max_diff, diff.tolerance, diff.n_points,
             ),
         });
     }
-
-    let posterior = ReducedPosterior::bind(plan.clone(), bound)?;
-    let max_diff = max_discrepancy(&posterior, bound)?;
-    let passed = max_diff < AUDIT_TOL;
 
     let receipt = VerificationReceipt::new(
         &plan.model.name,
@@ -187,7 +238,7 @@ pub fn audit_plan(plan: &CompiledPlan, bound: &BoundData) -> Result<AuditReport,
         proven,
         assumed,
         unverified,
-        true,
+        passed,
     );
 
     Ok(AuditReport {
@@ -195,8 +246,8 @@ pub fn audit_plan(plan: &CompiledPlan, bound: &BoundData) -> Result<AuditReport,
         model: plan.model.name.clone(),
         model_hash,
         passed,
-        max_diff,
-        tolerance: AUDIT_TOL,
+        max_diff: diff.max_diff,
+        tolerance: diff.tolerance,
         certificates_verified,
         certificates,
         receipt,
@@ -209,12 +260,22 @@ pub fn audit_plan(plan: &CompiledPlan, bound: &BoundData) -> Result<AuditReport,
 /// Returns an error if a probe cannot be built for some support, or if either evaluator
 /// faults or leaves the support at a probe.
 pub fn max_discrepancy(posterior: &ReducedPosterior, bound: &BoundData) -> Result<f64, String> {
+    Ok(differential_audit(posterior, bound)?.max_diff)
+}
+
+fn differential_audit(
+    posterior: &ReducedPosterior,
+    bound: &BoundData,
+) -> Result<DifferentialOutcome, String> {
     let plan = posterior.plan();
     let data = bound_to_ref_data(bound);
     let interp = RefInterpreter::new(&plan.model);
     let mut evaluator = posterior.evaluator();
     let mut grad = vec![0.0_f64; posterior.layout().total_dim];
     let mut max_disc = 0.0_f64;
+    let mut max_tol = AUDIT_TOL;
+    let mut n_points = 0usize;
+    let mut all_passed = true;
 
     for probe_idx in 0..N_THETA_PROBES {
         let probe = ThetaProbe::build(plan, bound, probe_idx)?;
@@ -250,14 +311,27 @@ pub fn max_discrepancy(posterior: &ReducedPosterior, bound: &BoundData) -> Resul
                 interp.eval_log_density(&data, &params),
                 "Reference Interpreter",
             )?;
-            let disc = (joint + non_center_log_jacobian - (marginal + conditional)).abs();
+            let ref_lp = joint + non_center_log_jacobian;
+            let cand_lp = marginal + conditional;
+            let disc = (ref_lp - cand_lp).abs();
             if !disc.is_finite() {
                 return Err("non-finite audit discrepancy".to_owned());
             }
+            let tol = point_tolerance(ref_lp, cand_lp);
+            n_points += 1;
+            if disc >= tol {
+                all_passed = false;
+            }
             max_disc = max_disc.max(disc);
+            max_tol = max_tol.max(tol);
         }
     }
-    Ok(max_disc)
+    Ok(DifferentialOutcome {
+        max_diff: max_disc,
+        tolerance: max_tol,
+        n_points,
+        passed: all_passed,
+    })
 }
 
 fn bound_to_ref_data(bound: &BoundData) -> DataEnv {
@@ -900,5 +974,207 @@ model fp_stab[N](y: real[N]) {
             report.certificates
         );
         assert_eq!(report.certificates_verified, report.certificates.len());
+    }
+
+    #[test]
+    fn audit_large_n_linear_regression_passes_with_relative_tolerance() {
+        let src = r"
+model linreg[N](x: real[N], y: real[N]) {
+    alpha ~ normal(0, 5)
+    beta ~ normal(0, 5)
+    sigma: positive ~ half_normal(2)
+    plate i in N {
+        observe y[i] ~ normal(alpha + beta * x[i], sigma)
+    }
+}
+";
+        let n = 5000usize;
+        #[allow(clippy::cast_precision_loss)]
+        let x: Vec<f64> = (0..n).map(|i| ((i as f64) - 2500.0) / 1000.0).collect();
+        let y: Vec<f64> = x
+            .iter()
+            .enumerate()
+            .map(|(i, &xi)| 1.2 + 0.7 * xi + if i % 2 == 0 { 0.3 } else { -0.3 })
+            .collect();
+        let mut bound = BoundData::new();
+        bound.dim_sizes.insert("N".to_owned(), n);
+        bound.reals.insert("x".to_owned(), x);
+        bound.reals.insert("y".to_owned(), y);
+
+        let report = compile_and_audit(src, &bound);
+        assert!(
+            report.passed,
+            "max_diff = {}, tol = {}",
+            report.max_diff, report.tolerance
+        );
+        assert!(report.max_diff < report.tolerance);
+        assert!(report.tolerance > AUDIT_TOL);
+        assert!(report.receipt.all_certificates_verified);
+        assert!(
+            report
+                .receipt
+                .unverified
+                .iter()
+                .any(|u| u.rule == "bijectors.apply" && u.reason.contains("passed:"))
+        );
+    }
+
+    #[test]
+    fn audit_failure_marks_receipt_unverified_and_records_discrepancy() {
+        let src = r"
+model pos_model(y: real) {
+    sigma: positive ~ half_normal(2)
+    observe y ~ normal(0.0, sigma)
+}
+";
+        let model = compile_source(src, &ModuleRegistry::new(), None).expect("compile_source");
+        let mut plan = compile_plan(&model, CompileOptions::default()).expect("compile_plan");
+        // Drop the observation factor from the reference model while leaving the compiled density
+        // unchanged so certificates still replay cleanly and the differential audit fails loudly.
+        plan.model.factors.pop();
+
+        let mut bound = BoundData::new();
+        bound.reals.insert("y".to_owned(), vec![1.5]);
+
+        let report = audit_plan(&plan, &bound).expect("audit_plan should return failing report");
+        assert!(!report.passed);
+        assert!(!report.ok);
+        assert!(report.max_diff >= report.tolerance);
+        assert!(!report.receipt.all_certificates_verified);
+        assert!(report.receipt.verify_digest());
+        assert!(
+            report
+                .receipt
+                .unverified
+                .iter()
+                .any(|u| u.rule == "audit.differential" && u.reason.contains("FAILED")),
+            "expected explicit differential failure entry, got {:?}",
+            report.receipt.unverified
+        );
+        assert!(
+            report
+                .receipt
+                .unverified
+                .iter()
+                .all(|u| !u.reason.contains("verified differentially")),
+            "failing audit must never claim differential verification succeeded: {:?}",
+            report.receipt.unverified
+        );
+    }
+
+    #[test]
+    fn audit_pass3_hmm_and_ordered_simplex_passes() {
+        let src = r"
+model hmm[seq Time, State](y: real[Time]) {
+    pi: simplex[State] ~ dirichlet(ones(State))
+    plate s in State {
+        trans[s]: simplex[State] ~ dirichlet(ones(State))
+    }
+    mu: ordered[State] ~ normal(0, 5)
+    sigma: positive ~ exponential(1)
+    plate t in Time {
+        z[t]: finite[State] ~ categorical(select(t == 0, pi, trans[z[t - 1]]))
+        observe y[t] ~ normal(mu[z[t]], sigma)
+    }
+}
+";
+        let mut bound = BoundData::new();
+        bound.dim_sizes.insert("Time".to_owned(), 5);
+        bound.dim_sizes.insert("State".to_owned(), 2);
+        bound
+            .reals
+            .insert("y".to_owned(), vec![-1.0, -0.8, 0.9, 1.1, 0.7]);
+
+        let report = compile_and_audit(src, &bound);
+        assert!(
+            report.passed,
+            "max_diff = {}, tol = {}",
+            report.max_diff, report.tolerance
+        );
+        assert!(report.max_diff < report.tolerance);
+        assert!(
+            report
+                .certificates
+                .iter()
+                .any(|c| c.pass == 3 && c.verified),
+            "expected Pass 3 HMM certificate, got {:?}",
+            report.certificates
+        );
+    }
+
+    #[test]
+    fn audit_pass4_scalar_and_mv_block_diag_passes() {
+        let scalar_src = r"
+model schools[G, N](g: index[G][N], y: real[N]) {
+    mu ~ normal(0, 5)
+    tau: positive ~ half_normal(2)
+    sigma: positive ~ half_normal(2)
+    plate j in G { a[j] ~ normal(mu, tau) }
+    plate i in N { observe y[i] ~ normal(a[g[i]], sigma) }
+}
+";
+        let mut scalar_bound = BoundData::new();
+        scalar_bound.dim_sizes.insert("G".to_owned(), 3);
+        scalar_bound.dim_sizes.insert("N".to_owned(), 6);
+        scalar_bound
+            .ints
+            .insert("g".to_owned(), vec![0, 0, 1, 1, 2, 2]);
+        scalar_bound
+            .reals
+            .insert("y".to_owned(), vec![1.0, 1.2, 2.0, 2.2, 0.4, 0.6]);
+
+        let scalar_report = compile_and_audit(scalar_src, &scalar_bound);
+        assert!(
+            scalar_report.passed,
+            "max_diff = {}",
+            scalar_report.max_diff
+        );
+        assert!(
+            scalar_report
+                .certificates
+                .iter()
+                .any(|c| c.pass == 4 && c.rule_id == numenomics_cert::RULE_LOGQUAD_BLOCK_DIAG),
+            "expected Pass 4 1D certificate, got {:?}",
+            scalar_report.certificates
+        );
+
+        let mv_src = r"
+model slopes[G, K, N](x: real[N, K], g: index[G][N], y: real[N]) {
+    mu: real[K] ~ normal(0, 5)
+    tau: positive[K] ~ half_normal(2)
+    l_omega: chol_corr[K] ~ lkj_corr_chol(2)
+    sigma: positive ~ half_normal(2)
+    l_cov = diag(tau) @ l_omega
+    plate h in G {
+        beta[h]: real[K] ~ mv_normal_chol(mu, l_cov)
+    }
+    plate i in N {
+        observe y[i] ~ normal(dot(x[i], beta[g[i]]), sigma)
+    }
+}
+";
+        let mut mv_bound = BoundData::new();
+        mv_bound.dim_sizes.insert("G".to_owned(), 2);
+        mv_bound.dim_sizes.insert("K".to_owned(), 2);
+        mv_bound.dim_sizes.insert("N".to_owned(), 4);
+        mv_bound.reals.insert(
+            "x".to_owned(),
+            vec![1.0, -0.5, 1.0, 0.5, 1.0, -0.2, 1.0, 0.8],
+        );
+        mv_bound.ints.insert("g".to_owned(), vec![0, 0, 1, 1]);
+        mv_bound
+            .reals
+            .insert("y".to_owned(), vec![0.5, 1.1, -0.3, 0.9]);
+
+        let mv_report = compile_and_audit(mv_src, &mv_bound);
+        assert!(mv_report.passed, "max_diff = {}", mv_report.max_diff);
+        assert!(
+            mv_report
+                .certificates
+                .iter()
+                .any(|c| c.pass == 4 && c.rule_id == numenomics_cert::RULE_LOGQUAD_BLOCK_DIAG_MV),
+            "expected Pass 4 MV certificate, got {:?}",
+            mv_report.certificates
+        );
     }
 }

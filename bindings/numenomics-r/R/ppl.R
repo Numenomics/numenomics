@@ -515,6 +515,43 @@ export_num <- function(m) {
   structure(parsed, class = "numfit")
 }
 
+.num_import_evidence <- function(x) {
+  if (is.list(x) && !inherits(x, "numenomics_model") &&
+      is.character(x$evidence) && length(x$evidence) == 1L && nzchar(x$evidence)) {
+    x$evidence
+  } else {
+    NULL
+  }
+}
+
+.num_attach_import_evidence <- function(x, res) {
+  ev <- .num_import_evidence(x)
+  if (is.null(ev) || !is.list(res)) {
+    return(res)
+  }
+  if (is.null(res$evidence)) {
+    res$evidence <- ev
+  }
+  if (is.list(res$receipt)) {
+    entry <- data.frame(
+      key = paste0(if (!is.null(res$model)) res$model else "model", ":stan-import"),
+      by = ev,
+      reason = "translated from Stan source via import_stan()/brms_to_num()",
+      stringsAsFactors = FALSE
+    )
+    if (is.null(res$receipt$assumed) || length(res$receipt$assumed) == 0L) {
+      res$receipt$assumed <- entry
+    } else if (is.data.frame(res$receipt$assumed)) {
+      if (!(ev %in% res$receipt$assumed$by)) {
+        res$receipt$assumed <- rbind(res$receipt$assumed, entry)
+      }
+    } else if (is.list(res$receipt$assumed)) {
+      res$receipt$assumed[[length(res$receipt$assumed) + 1L]] <- as.list(entry)
+    }
+  }
+  res
+}
+
 #' Check and validate a Numenomics model
 #'
 #' @param x A `numenomics_model`, a result from [import_stan()] / [brms_to_num()],
@@ -536,12 +573,7 @@ check_num <- function(x, model = NULL) {
     if (!is.null(mname)) args <- c(args, "--model", mname)
     .num_from_json(.num_run_cli(args, allow_nonzero_json = TRUE))
   }
-  if (is.list(x) && !inherits(x, "numenomics_model") &&
-      is.character(x$evidence) && length(x$evidence) == 1L && nzchar(x$evidence) &&
-      is.null(res$evidence)) {
-    res$evidence <- x$evidence
-  }
-  res
+  .num_attach_import_evidence(x, res)
 }
 
 #' Canonically format a Numenomics model
@@ -574,21 +606,23 @@ explain_num <- function(x, data = NULL, model = NULL, optimize = 6L) {
   mname <- .num_infer_model_name(x, model)
   data_json <- .num_data_to_json(data)
   fn <- .num_native_fn("numenomics_ppl_explain")
-  if (!is.null(fn)) {
-    return(.num_from_json(fn(src, data_json, mname, as.integer(optimize))))
+  res <- if (!is.null(fn)) {
+    .num_from_json(fn(src, data_json, mname, as.integer(optimize)))
+  } else {
+    tf <- tempfile(fileext = ".num")
+    on.exit(unlink(tf), add = TRUE)
+    writeLines(src, tf, useBytes = TRUE)
+    args <- c("explain", tf, "--optimize", as.character(as.integer(optimize)), "--json")
+    if (!is.null(mname)) args <- c(args, "--model", mname)
+    if (!is.null(data)) {
+      df <- tempfile(fileext = ".json")
+      on.exit(unlink(df), add = TRUE)
+      writeLines(data_json, df, useBytes = TRUE)
+      args <- c(args, "--data", df)
+    }
+    .num_from_json(.num_run_cli(args))
   }
-  tf <- tempfile(fileext = ".num")
-  on.exit(unlink(tf), add = TRUE)
-  writeLines(src, tf, useBytes = TRUE)
-  args <- c("explain", tf, "--optimize", as.character(as.integer(optimize)), "--json")
-  if (!is.null(mname)) args <- c(args, "--model", mname)
-  if (!is.null(data)) {
-    df <- tempfile(fileext = ".json")
-    on.exit(unlink(df), add = TRUE)
-    writeLines(data_json, df, useBytes = TRUE)
-    args <- c(args, "--data", df)
-  }
-  .num_from_json(.num_run_cli(args))
+  .num_attach_import_evidence(x, res)
 }
 
 #' Sample a `.num` model via Cascade NUTS and return a persisted `numfit` object
@@ -614,7 +648,7 @@ sample_num <- function(
   mname <- .num_infer_model_name(x, model)
   data_json <- .num_data_to_json(data)
   fn <- .num_native_fn("numenomics_ppl_sample")
-  if (!is.null(fn)) {
+  fit <- if (!is.null(fn)) {
     raw_json <- fn(
       src,
       data_json,
@@ -624,26 +658,28 @@ sample_num <- function(
       as.integer(draws),
       as.numeric(seed)
     )
-    return(.num_wrap_numfit(raw_json))
+    .num_wrap_numfit(raw_json)
+  } else {
+    tf <- tempfile(fileext = ".num")
+    df <- tempfile(fileext = ".json")
+    ff <- tempfile(fileext = ".numfit")
+    on.exit(unlink(c(tf, df, ff)), add = TRUE)
+    writeLines(src, tf, useBytes = TRUE)
+    writeLines(data_json, df, useBytes = TRUE)
+    args <- c(
+      "sample", tf,
+      "--data", df,
+      "--chains", as.character(as.integer(chains)),
+      "--warmup", as.character(as.integer(warmup)),
+      "--draws", as.character(as.integer(draws)),
+      "--seed", .num_fmt_seed(seed),
+      "--save-fit", ff
+    )
+    if (!is.null(mname)) args <- c(args, "--model", mname)
+    .num_run_cli(args)
+    load_numfit(ff)
   }
-  tf <- tempfile(fileext = ".num")
-  df <- tempfile(fileext = ".json")
-  ff <- tempfile(fileext = ".numfit")
-  on.exit(unlink(c(tf, df, ff)), add = TRUE)
-  writeLines(src, tf, useBytes = TRUE)
-  writeLines(data_json, df, useBytes = TRUE)
-  args <- c(
-    "sample", tf,
-    "--data", df,
-    "--chains", as.character(as.integer(chains)),
-    "--warmup", as.character(as.integer(warmup)),
-    "--draws", as.character(as.integer(draws)),
-    "--seed", .num_fmt_seed(seed),
-    "--save-fit", ff
-  )
-  if (!is.null(mname)) args <- c(args, "--model", mname)
-  .num_run_cli(args)
-  load_numfit(ff)
+  .num_attach_import_evidence(x, fit)
 }
 
 #' Run Simulation-Based Calibration (Talts / Säilynoja / Modrák + Primed-Prior & Posterior SBC)
@@ -676,8 +712,8 @@ sbc_num <- function(
   data_json <- .num_data_to_json(data)
   pb_json <- if (is.null(primed_bounds)) NULL else .num_data_to_json(primed_bounds)
   fn <- .num_native_fn("numenomics_ppl_sbc")
-  if (!is.null(fn)) {
-    return(.num_from_json(fn(
+  res <- if (!is.null(fn)) {
+    .num_from_json(fn(
       src,
       data_json,
       mname,
@@ -688,32 +724,34 @@ sbc_num <- function(
       as.numeric(seed),
       pb_json,
       mode
-    )))
-  }
-  if (!is.null(primed_bounds) && length(primed_bounds) > 0L) {
-    stop(
-      "`primed_bounds` requires the compiled `numenomics` native extendr library",
-      call. = FALSE
+    ))
+  } else {
+    if (!is.null(primed_bounds) && length(primed_bounds) > 0L) {
+      stop(
+        "`primed_bounds` requires the compiled `numenomics` native extendr library",
+        call. = FALSE
+      )
+    }
+    tf <- tempfile(fileext = ".num")
+    df <- tempfile(fileext = ".json")
+    on.exit(unlink(c(tf, df)), add = TRUE)
+    writeLines(src, tf, useBytes = TRUE)
+    writeLines(data_json, df, useBytes = TRUE)
+    args <- c(
+      "sbc", tf,
+      "--data", df,
+      "--mode", mode,
+      "--sims", as.character(as.integer(sims)),
+      "--chains", as.character(as.integer(chains)),
+      "--warmup", as.character(as.integer(warmup)),
+      "--draws", as.character(as.integer(draws)),
+      "--seed", .num_fmt_seed(seed),
+      "--json"
     )
+    if (!is.null(mname)) args <- c(args, "--model", mname)
+    .num_from_json(.num_run_cli(args, allow_nonzero_json = TRUE))
   }
-  tf <- tempfile(fileext = ".num")
-  df <- tempfile(fileext = ".json")
-  on.exit(unlink(c(tf, df)), add = TRUE)
-  writeLines(src, tf, useBytes = TRUE)
-  writeLines(data_json, df, useBytes = TRUE)
-  args <- c(
-    "sbc", tf,
-    "--data", df,
-    "--mode", mode,
-    "--sims", as.character(as.integer(sims)),
-    "--chains", as.character(as.integer(chains)),
-    "--warmup", as.character(as.integer(warmup)),
-    "--draws", as.character(as.integer(draws)),
-    "--seed", .num_fmt_seed(seed),
-    "--json"
-  )
-  if (!is.null(mname)) args <- c(args, "--model", mname)
-  .num_from_json(.num_run_cli(args, allow_nonzero_json = TRUE))
+  .num_attach_import_evidence(model, res)
 }
 
 #' Run data-conditioned Posterior SBC (Säilynoja et al. 2025)
@@ -864,17 +902,19 @@ audit_num <- function(x, data, model = NULL) {
   mname <- .num_infer_model_name(x, model)
   data_json <- .num_data_to_json(data)
   fn <- .num_native_fn("numenomics_ppl_audit")
-  if (!is.null(fn)) {
-    return(.num_from_json(fn(src, data_json, mname)))
+  res <- if (!is.null(fn)) {
+    .num_from_json(fn(src, data_json, mname))
+  } else {
+    tf <- tempfile(fileext = ".num")
+    df <- tempfile(fileext = ".json")
+    on.exit(unlink(c(tf, df)), add = TRUE)
+    writeLines(src, tf, useBytes = TRUE)
+    writeLines(data_json, df, useBytes = TRUE)
+    args <- c("audit", tf, "--data", df, "--json")
+    if (!is.null(mname)) args <- c(args, "--model", mname)
+    .num_from_json(.num_run_cli(args, allow_nonzero_json = TRUE))
   }
-  tf <- tempfile(fileext = ".num")
-  df <- tempfile(fileext = ".json")
-  on.exit(unlink(c(tf, df)), add = TRUE)
-  writeLines(src, tf, useBytes = TRUE)
-  writeLines(data_json, df, useBytes = TRUE)
-  args <- c("audit", tf, "--data", df, "--json")
-  if (!is.null(mname)) args <- c(args, "--model", mname)
-  .num_from_json(.num_run_cli(args, allow_nonzero_json = TRUE))
+  .num_attach_import_evidence(x, res)
 }
 
 #' Save a `numfit` object to a `.numfit` JSON file
@@ -1134,16 +1174,32 @@ print.numfit <- function(x, max_rows = 20L, digits = 3L, ...) {
   }
 
   digits_i <- max(0L, as.integer(digits)[[1L]])
-  n_show <- min(n_total, max(0L, as.integer(max_rows)[[1L]]))
+  n_show <- if (is.null(max_rows) || length(max_rows) == 0L) {
+    n_total
+  } else {
+    mr <- as.numeric(max_rows)[[1L]]
+    if (is.na(mr) || mr < 0) {
+      0L
+    } else if (is.infinite(mr) || mr >= n_total) {
+      n_total
+    } else {
+      as.integer(floor(mr))
+    }
+  }
   if (n_show > 0L) {
+    fmt_num <- function(vals, d) {
+      out <- formatC(vals, format = "f", digits = d)
+      out[is.na(vals)] <- "n/a"
+      out
+    }
     shown <- df[seq_len(n_show), , drop = FALSE]
     for (col in c("mean", "sd", "q05", "q50", "q95")) {
-      shown[[col]] <- round(shown[[col]], digits_i)
+      shown[[col]] <- fmt_num(shown[[col]], digits_i)
     }
-    shown$rhat <- round(shown$rhat, max(3L, digits_i))
-    shown$ess_bulk <- round(shown$ess_bulk, 1L)
+    shown$rhat <- fmt_num(shown$rhat, max(3L, digits_i))
+    shown$ess_bulk <- fmt_num(shown$ess_bulk, 1L)
     cat("\n")
-    print.data.frame(shown, row.names = FALSE, right = TRUE, na.print = "n/a")
+    print.data.frame(shown, row.names = FALSE, right = TRUE)
   }
   hidden <- n_total - n_show
   if (hidden > 0L) {

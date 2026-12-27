@@ -16,7 +16,7 @@ pub mod sbc;
 mod target;
 
 pub use audit::{
-    AUDIT_TOL, AuditReport, VerifiedCertificate, audit_plan, max_discrepancy,
+    AUDIT_REL_TOL, AUDIT_TOL, AuditReport, VerifiedCertificate, audit_plan, max_discrepancy,
     replay_plan_certificates,
 };
 
