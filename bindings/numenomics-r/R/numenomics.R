@@ -141,14 +141,14 @@ numenomics_sample_golden <- function(
     n_warmup = 200L,
     n_draws = 500L,
     seed = 0) {
-  raw <- r_sample_golden(
+  raw <- .num_unwrap_native(r_sample_golden(
     as.character(target)[1L],
     as.integer(dim)[1L],
     as.integer(n_chains)[1L],
     as.integer(n_warmup)[1L],
     as.integer(n_draws)[1L],
     as.numeric(seed)[1L]
-  )
+  ))
   .numenomics_to_draws_result(raw)
 }
 
@@ -185,7 +185,7 @@ numenomics_sample_golden_cascade <- function(
     cores = 0L,
     include_lp = TRUE,
     allow_abstain = FALSE) {
-  raw <- r_sample_golden_cascade(
+  raw <- .num_unwrap_native(r_sample_golden_cascade(
     as.character(target)[1L],
     as.integer(dim)[1L],
     as.integer(n_chains)[1L],
@@ -197,7 +197,7 @@ numenomics_sample_golden_cascade <- function(
     isTRUE(parallel_chains),
     as.integer(cores)[1L],
     isTRUE(include_lp)
-  )
+  ))
   .numenomics_to_cascade_result(raw, seed = seed, allow_abstain = allow_abstain)
 }
 
@@ -223,14 +223,14 @@ numenomics_sample_stan <- function(
     n_warmup = 200L,
     n_draws = 500L,
     seed = 0) {
-  raw <- r_sample_stan(
+  raw <- .num_unwrap_native(r_sample_stan(
     as.character(lib_path)[1L],
     if (is.null(data_json)) NULL else as.character(data_json)[1L],
     as.integer(n_chains)[1L],
     as.integer(n_warmup)[1L],
     as.integer(n_draws)[1L],
     as.numeric(seed)[1L]
-  )
+  ))
   .numenomics_to_draws_result(raw)
 }
 
@@ -313,7 +313,7 @@ numenomics_sample_stan_cascade <- function(
     }
   }
 
-  raw <- r_sample_stan_cascade(
+  raw <- .num_unwrap_native(r_sample_stan_cascade(
     as.character(lib_path)[1L],
     data_arg,
     as.integer(n_chains)[1L],
@@ -330,7 +330,7 @@ numenomics_sample_stan_cascade <- function(
     non_threaded_policy,
     stan_file_arg,
     file.path(.stan_cache_dir(), "mir")
-  )
+  ))
 
   .numenomics_to_cascade_result(
     raw,

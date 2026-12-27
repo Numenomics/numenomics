@@ -24,11 +24,11 @@ use numenomics_core::oracle::{
 use numenomics_core::plan::{ExecutionDevice, InferencePlan};
 use numenomics_core::result::{InferenceResult, ResultPayload};
 use numenomics_core::rng::{PhaseDomain, Substream};
+use numenomics_engine::cascade::target::{SyncHvpOracleTarget, SyncOracleTarget, Target};
 use numenomics_engine::cascade::{CascadeConfig, CascadeOutput, run_cascade_with_model};
 use numenomics_engine::ir::ModelGraph;
 use numenomics_engine::stan::{gq_seed_from_root, model_construction_seed_from_root};
 use numenomics_engine::stan_lift::{StanSource, lift_stan_model};
-use numenomics_engine::cascade::target::{SyncHvpOracleTarget, SyncOracleTarget, Target};
 use numenomics_engine::{
     BridgeStanConfig, BridgeStanOracle, NonThreadedPolicy, NutsConfig, run_nuts_local_with_config,
     run_nuts_parallel,

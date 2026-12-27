@@ -1,7 +1,8 @@
-"""ArviZ `InferenceData` conversion for Numenomics `NumFit` artifacts."""
+"""ArviZ conversion (`InferenceData` / `xarray.DataTree`) for Numenomics `NumFit` artifacts."""
 
 from __future__ import annotations
 
+import inspect
 import json
 import re
 from typing import TYPE_CHECKING, Any, Mapping
@@ -23,6 +24,24 @@ def _require_arviz() -> Any:
             "pip install 'numenomics[arviz]' (or pip install arviz)"
         ) from exc
     return az
+
+
+def _uses_arviz_v1_from_dict(from_dict_fn: Any, az_mod: Any) -> bool:
+    """Return True when `az.from_dict` uses the ArviZ >= 1.0 `(data, ...)` signature."""
+    try:
+        params = inspect.signature(from_dict_fn).parameters
+    except (TypeError, ValueError):
+        params = {}
+    if "posterior" in params:
+        return False
+    if "data" in params:
+        return True
+    version = str(getattr(az_mod, "__version__", ""))
+    if version:
+        major = version.split(".", 1)[0]
+        if major.isdigit():
+            return int(major) >= 1
+    return False
 
 
 def _group_posterior_draws(
@@ -126,7 +145,7 @@ def to_arviz(
     observed_data: Mapping[str, Any] | None = None,
     sample_stats: Mapping[str, Any] | None = None,
 ) -> Any:
-    """Convert a [`NumFit`] artifact into an `arviz.InferenceData` object.
+    """Convert a [`NumFit`] artifact into an ArviZ `InferenceData` (0.x) or `xarray.DataTree` (1.x).
 
     Populates:
     - `posterior`: chain-structured `(chain, draw, ...)` arrays grouped by parameter name.
@@ -138,6 +157,8 @@ def to_arviz(
     - `observed_data`: supplied explicitly via `observed_data`, or extracted automatically
       from `data` for observed model variables.
 
+    Supports both ArviZ `< 1.0` (`az.from_dict(posterior=..., ...)`) and ArviZ `>= 1.0`
+    (`az.from_dict({"posterior": ..., ...}, ...)`).
     Raises `ImportError` with an install hint when `arviz` is not installed.
     """
     if not isinstance(fit, NumFit):
@@ -233,19 +254,21 @@ def to_arviz(
         if found:
             obs_out = found
 
-    idata_kwargs: dict[str, Any] = {
-        "posterior": posterior,
-        "coords": dict(coords) if coords is not None else None,
-        "dims": dict(dims) if dims is not None else None,
-    }
+    groups: dict[str, dict[str, np.ndarray]] = {"posterior": posterior}
     if stats_out:
-        idata_kwargs["sample_stats"] = stats_out
+        groups["sample_stats"] = stats_out
     if ll_out:
-        idata_kwargs["log_likelihood"] = ll_out
+        groups["log_likelihood"] = ll_out
     if obs_out:
-        idata_kwargs["observed_data"] = obs_out
+        groups["observed_data"] = obs_out
 
-    idata = az.from_dict(**idata_kwargs)
+    coords_arg = dict(coords) if coords is not None else None
+    dims_arg = dict(dims) if dims is not None else None
+
+    if _uses_arviz_v1_from_dict(az.from_dict, az):
+        idata = az.from_dict(groups, coords=coords_arg, dims=dims_arg)
+    else:
+        idata = az.from_dict(**groups, coords=coords_arg, dims=dims_arg)
     idata.attrs["model_name"] = fit.model_name
     idata.attrs["model_hash"] = fit.model_hash
     idata.attrs["certificates_verified"] = fit.certificates_verified

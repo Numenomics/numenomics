@@ -26,8 +26,17 @@ model <- function(expr, name = "m", module = NULL) {
 
   state <- new.env(parent = emptyenv())
   state$dims <- list()
+  state$dim_names <- character()
   state$params <- list()
   state$body <- list()
+
+  for (st in stmts) {
+    if (is.call(st) && (as.character(st[[1L]]) %in% c("<-", "=")) &&
+        is.name(st[[2L]]) && is.call(st[[3L]]) &&
+        (as.character(st[[3L]][[1L]]) %in% c("dim_set", "dim_seq", "dim_nested"))) {
+      state$dim_names <- unique(c(state$dim_names, as.character(st[[2L]])))
+    }
+  }
 
   for (st in stmts) {
     .num_capture_top_stmt(st, state)
@@ -160,11 +169,15 @@ export_num <- function(m) {
     }
   }
 
-  state$body[[length(state$body) + 1L]] <- .num_capture_stmt(st)
+  state$body[[length(state$body) + 1L]] <- .num_capture_stmt(
+    st,
+    dim_names = state$dim_names,
+    active_plates = character()
+  )
   invisible(NULL)
 }
 
-.num_capture_stmt <- function(st) {
+.num_capture_stmt <- function(st, dim_names = character(), active_plates = character()) {
   if (!is.call(st)) {
     stop("unexpected expression in model body: ", deparse(st), call. = FALSE)
   }
@@ -180,7 +193,12 @@ export_num <- function(m) {
     } else {
       list(body_expr)
     }
-    return(list(kind = "plate", var = var, dim = dim, body = lapply(inner, .num_capture_stmt)))
+    return(list(
+      kind = "plate",
+      var = var,
+      dim = dim,
+      body = lapply(inner, .num_capture_stmt, dim_names = dim_names, active_plates = c(active_plates, var))
+    ))
   }
 
   # `plate(g, School, { ... })` or `plate(g %in% School, { ... })`
@@ -201,7 +219,12 @@ export_num <- function(m) {
     } else {
       list(body_expr)
     }
-    return(list(kind = "plate", var = var, dim = dim, body = lapply(inner, .num_capture_stmt)))
+    return(list(
+      kind = "plate",
+      var = var,
+      dim = dim,
+      body = lapply(inner, .num_capture_stmt, dim_names = dim_names, active_plates = c(active_plates, var))
+    ))
   }
 
   # `observe(y[i] ~ normal(...))`
@@ -232,7 +255,8 @@ export_num <- function(m) {
     return(list(kind = "return", value = .num_fmt_expr(st[[2L]])))
   }
 
-  # Latent sample `x ~ dist(...)`, `x ~ dist(...) | positive()`, `x:positive() ~ dist(...)`
+  # Latent sample `x ~ dist(...)`, `x ~ dist(...) | positive()`, `x:positive() ~ dist(...)`,
+  # and unplated array declarations `w1[In, H] ~ normal(0, 1)` -> `w1: real[In, H] ~ normal(0, 1)`.
   if (op == "~") {
     lhs <- st[[2L]]
     rhs <- st[[3L]]
@@ -246,9 +270,50 @@ export_num <- function(m) {
       support_ty <- .num_parse_type(lhs[[3L]])
       lhs <- lhs[[2L]]
     }
+
+    target_str <- NULL
+    if (is.call(lhs) && identical(as.character(lhs[[1L]]), "[")) {
+      base_expr <- lhs[[2L]]
+      idx_exprs <- as.list(lhs)[-(1:2)]
+      is_plate <- vapply(
+        idx_exprs,
+        function(e) is.name(e) && (as.character(e) %in% active_plates),
+        logical(1L)
+      )
+      is_dim <- vapply(
+        idx_exprs,
+        function(e) is.name(e) && (as.character(e) %in% dim_names) && !(as.character(e) %in% active_plates),
+        logical(1L)
+      )
+      if (any(is_dim) && all(is_plate | is_dim)) {
+        if (any(is_plate) && max(which(is_plate)) > min(which(is_dim))) {
+          stop(
+            "active plate indices must precede unplated dimension names in `",
+            deparse(lhs),
+            "`",
+            call. = FALSE
+          )
+        }
+        plate_idxs <- idx_exprs[is_plate]
+        unplated_dims <- vapply(idx_exprs[is_dim], as.character, character(1L))
+        base_str <- .num_fmt_expr(base_expr)
+        target_str <- if (length(plate_idxs) == 0L) {
+          base_str
+        } else {
+          paste0(base_str, "[", paste(vapply(plate_idxs, .num_fmt_expr, character(1L)), collapse = ", "), "]")
+        }
+        base_ty <- if (is.null(support_ty)) "real" else support_ty
+        support_ty <- paste0(base_ty, "[", paste(unplated_dims, collapse = ", "), "]")
+      }
+    }
+
+    if (is.null(target_str)) {
+      target_str <- .num_fmt_expr(lhs)
+    }
+
     return(list(
       kind = "sample",
-      target = .num_fmt_expr(lhs),
+      target = target_str,
       ty = support_ty,
       dist = .num_fmt_expr(rhs)
     ))
@@ -269,6 +334,13 @@ export_num <- function(m) {
   stop("unsupported R statement in model(): ", deparse(st), call. = FALSE)
 }
 
+.num_parse_dim_name <- function(arg) {
+  if (is.name(arg)) {
+    return(as.character(arg))
+  }
+  stop("expected dimension name in type specifier, got: ", deparse(arg), call. = FALSE)
+}
+
 .num_parse_type <- function(expr) {
   if (is.name(expr)) {
     return(as.character(expr))
@@ -278,23 +350,41 @@ export_num <- function(m) {
   }
   fn <- as.character(expr[[1L]])
   args <- as.list(expr)[-1L]
+  if (fn == "[") {
+    if (length(args) < 2L) {
+      stop("invalid indexed type specifier: ", deparse(expr), call. = FALSE)
+    }
+    base <- .num_parse_type(args[[1L]])
+    dims <- vapply(args[-1L], .num_parse_dim_name, character(1L))
+    return(paste0(base, "[", paste(dims, collapse = ", "), "]"))
+  }
+  if (fn %in% c("real", "positive", "unit", "int", "bool")) {
+    if (length(args) == 0L) {
+      return(fn)
+    }
+    dims <- vapply(args, .num_parse_dim_name, character(1L))
+    return(paste0(fn, "[", paste(dims, collapse = ", "), "]"))
+  }
+  if (fn %in% c("ordered", "simplex", "zero_sum", "chol_corr", "spd", "unit_vector", "finite", "index")) {
+    if (length(args) != 1L) {
+      stop("type `", fn, "` expects exactly 1 dimension argument", call. = FALSE)
+    }
+    return(paste0(fn, "[", .num_parse_dim_name(args[[1L]]), "]"))
+  }
   switch(
     fn,
-    real = "real",
-    positive = "positive",
-    unit = "unit",
-    int = "int",
-    bool = "bool",
-    lower = paste0("lower(", .num_fmt_expr(args[[1L]]), ")"),
-    upper = paste0("upper(", .num_fmt_expr(args[[1L]]), ")"),
-    interval = paste0("interval(", .num_fmt_expr(args[[1L]]), ", ", .num_fmt_expr(args[[2L]]), ")"),
-    ordered = paste0("ordered[", as.character(args[[1L]]), "]"),
-    simplex = paste0("simplex[", as.character(args[[1L]]), "]"),
-    zero_sum = paste0("zero_sum[", as.character(args[[1L]]), "]"),
-    chol_corr = paste0("chol_corr[", as.character(args[[1L]]), "]"),
-    spd = paste0("spd[", as.character(args[[1L]]), "]"),
-    finite = paste0("finite[", as.character(args[[1L]]), "]"),
-    index = paste0("index[", as.character(args[[1L]]), "]"),
+    lower = {
+      if (length(args) != 1L) stop("type `lower` expects 1 argument", call. = FALSE)
+      paste0("lower(", .num_fmt_expr(args[[1L]]), ")")
+    },
+    upper = {
+      if (length(args) != 1L) stop("type `upper` expects 1 argument", call. = FALSE)
+      paste0("upper(", .num_fmt_expr(args[[1L]]), ")")
+    },
+    interval = {
+      if (length(args) != 2L) stop("type `interval` expects 2 arguments", call. = FALSE)
+      paste0("interval(", .num_fmt_expr(args[[1L]]), ", ", .num_fmt_expr(args[[2L]]), ")")
+    },
     stop("unknown type/support constructor: ", fn, call. = FALSE)
   )
 }
@@ -418,15 +508,30 @@ export_num <- function(m) {
   NULL
 }
 
+.num_unwrap_native <- function(res) {
+  if (inherits(res, "extendr_error")) {
+    msg <- res$value
+    if (!is.character(msg) || length(msg) == 0L || !nzchar(msg[[1L]])) {
+      msg <- conditionMessage(res)
+    }
+    stop(paste(msg, collapse = "\n"), call. = FALSE)
+  }
+  res
+}
+
 .num_native_fn <- function(name) {
   ns <- tryCatch(asNamespace("numenomics"), error = function(e) NULL)
-  if (!is.null(ns) && exists(name, envir = ns, inherits = FALSE, mode = "function")) {
-    return(get(name, envir = ns, inherits = FALSE))
+  fn <- if (!is.null(ns) && exists(name, envir = ns, inherits = FALSE, mode = "function")) {
+    get(name, envir = ns, inherits = FALSE)
+  } else if (exists(name, envir = globalenv(), inherits = FALSE, mode = "function")) {
+    get(name, envir = globalenv(), inherits = FALSE)
+  } else {
+    NULL
   }
-  if (exists(name, envir = globalenv(), inherits = FALSE, mode = "function")) {
-    return(get(name, envir = globalenv(), inherits = FALSE))
+  if (is.null(fn)) {
+    return(NULL)
   }
-  NULL
+  function(...) .num_unwrap_native(fn(...))
 }
 
 .num_find_cli <- function() {
