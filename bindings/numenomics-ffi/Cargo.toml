@@ -19,6 +19,13 @@ numenomics-diag = { path = "../../crates/numenomics-diag" }
 numenomics-algo = { path = "../../crates/numenomics-algo" }
 numenomics-engine = { path = "../../crates/numenomics-engine" }
 numenomics-gpu = { path = "../../crates/numenomics-gpu" }
+numenomics-cert = { path = "../../crates/numenomics-cert" }
+numenomics-lower = { path = "../../crates/numenomics-lower" }
+numenomics-model = { path = "../../crates/numenomics-model" }
+numenomics-passes = { path = "../../crates/numenomics-passes" }
+numenomics-ref = { path = "../../crates/numenomics-ref" }
+numenomics-stan-import = { path = "../../crates/numenomics-stan-import" }
+numenomics-syntax = { path = "../../crates/numenomics-syntax" }
 libc.workspace = true
 serde.workspace = true
 serde_json.workspace = true

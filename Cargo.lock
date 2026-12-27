@@ -886,10 +886,17 @@ version = "0.8.0"
 dependencies = [
  "libc",
  "numenomics-algo",
+ "numenomics-cert",
  "numenomics-core",
  "numenomics-diag",
  "numenomics-engine",
  "numenomics-gpu",
+ "numenomics-lower",
+ "numenomics-model",
+ "numenomics-passes",
+ "numenomics-ref",
+ "numenomics-stan-import",
+ "numenomics-syntax",
  "serde",
  "serde_json",
 ]

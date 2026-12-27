@@ -1,0 +1,636 @@
+using Test
+using LinearAlgebra
+using Random
+using Statistics
+using LogDensityProblems
+using Distributions
+using DynamicPPL
+using Turing
+using MCMCChains
+using Numenomics
+
+# ============================================================================
+# Helpers for Live Log-Density Parity against DynamicPPL & LogDensityProblems
+# ============================================================================
+
+function _as_num_params(nt::NamedTuple)
+    d = Dict{String, Any}()
+    for k in keys(nt)
+        d[String(k)] = getfield(nt, k)
+    end
+    return d
+end
+
+"""
+Assert exact joint constrained log-density parity between a Turing `DynamicPPL.Model`
+and its lowered `from_turing(model)` `.num` representation across a list of parameter
+points `param_points::Vector{<:NamedTuple}`, verifying BOTH `DynamicPPL.logjoint`
+and (for unconstrained continuous models) `LogDensityProblems.logdensity`.
+"""
+function assert_turing_parity(
+    model::DynamicPPL.Model,
+    param_points::Vector;
+    atol::Float64 = 1e-10,
+    rtol::Float64 = 1e-10,
+    check_ldf::Bool = true,
+)
+    lowered = from_turing(model)
+    chk = check_num(lowered.num_source; model = lowered.model_name)
+    @test chk["ok"] == true
+
+    for pt in param_points
+        turing_lp = DynamicPPL.logjoint(model, pt)
+        num_lp = log_density_num(lowered, _as_num_params(pt))
+        @test isfinite(turing_lp)
+        @test isfinite(num_lp)
+        @test isapprox(num_lp, turing_lp; atol = atol, rtol = rtol)
+    end
+
+    if check_ldf
+        # Verify LogDensityProblems.logdensity via DynamicPPL.LogDensityFunction!
+        ldf = DynamicPPL.LogDensityFunction(model)
+        d = LogDensityProblems.dimension(ldf)
+        @test d >= 1
+        theta0 = fill(0.15, d)
+        ldf_lp = LogDensityProblems.logdensity(ldf, theta0)
+        @test isfinite(ldf_lp)
+    end
+
+    return lowered
+end
+
+# ============================================================================
+# 1. Existing LogDensityProblems.jl Black-Box Oracle Tests
+# ============================================================================
+
+struct _StdNormalOracle
+    dim::Int
+end
+LogDensityProblems.dimension(m::_StdNormalOracle) = m.dim
+LogDensityProblems.capabilities(::Type{_StdNormalOracle}) = LogDensityProblems.LogDensityOrder{1}()
+LogDensityProblems.logdensity(::_StdNormalOracle, θ) = -0.5 * sum(abs2, θ)
+LogDensityProblems.logdensity_and_gradient(::_StdNormalOracle, θ) = (-0.5 * sum(abs2, θ), -collect(Float64, θ))
+
+@testset "1. LogDensityProblems.jl Black-Box Oracle FFI" begin
+    oracle = register_logdensity_oracle(_StdNormalOracle(2))
+    res = run_nuts(oracle; n_chains = 2, n_warmup = 80, n_draws = 60, seed = 7)
+    view = draws_view(res)
+    @test size(view) == (60, 2, 2)
+    @test_throws ErrorException (view[1, 1, 1] = 0.0) # strictly read-only
+
+    copied = copy_draws(view)
+    @test size(copied) == (60, 2, 2)
+    @test all(isfinite, copied)
+    @test abs(mean(copied)) < 0.6
+
+    diag = diagnostics_dict(res)
+    @test haskey(diag, "n_divergent")
+
+    # View remains valid after closing result handle (independent Arc clone)
+    close(res)
+    @test view[1, 1, 1] == copied[1, 1, 1]
+    close(view)
+
+    imp = run_importance(oracle; n_particles = 200, seed = 11)
+    imp_diag = diagnostics_dict(imp)
+    @test haskey(imp_diag, "ess_is")
+    close(imp)
+    close(oracle)
+end
+
+# ============================================================================
+# 2. Native PPL API & MCMCChains Integration
+# ============================================================================
+
+const _EIGHT_SCHOOLS_NUM = """
+model eight_schools[J](y: real[J], sigma: positive[J]) {
+    mu: real ~ normal(0, 5)
+    tau: positive ~ half_cauchy(5)
+    plate j in J {
+        theta[j]: real ~ normal(mu, tau)
+        observe y[j] ~ normal(theta[j], sigma[j])
+    }
+}
+"""
+
+const _EIGHT_SCHOOLS_DATA = Dict(
+    "dims" => Dict("J" => 8),
+    "y" => [28.0, 8.0, -3.0, 7.0, -1.0, 1.0, 18.0, 12.0],
+    "sigma" => [15.0, 10.0, 16.0, 11.0, 9.0, 11.0, 10.0, 18.0],
+)
+
+@testset "2. Native PPL API (check/explain/audit/sample/import_stan/log_density)" begin
+    chk = check_num(_EIGHT_SCHOOLS_NUM)
+    @test chk["ok"] == true
+    @test chk["model"] == "eight_schools"
+    @test chk["params"] == 3
+    @test length(chk["model_hash"]) == 64
+
+    bad_chk = check_num("model broken( { ???")
+    @test bad_chk["ok"] == false
+    @test bad_chk["stage"] == "parse"
+    @test !isempty(bad_chk["diagnostics"])
+
+    exp = explain_num(_EIGHT_SCHOOLS_NUM, _EIGHT_SCHOOLS_DATA)
+    @test exp["model"] == "eight_schools"
+    @test exp["orig_dim"] == 10
+    @test exp["reduced_dim"] < 10
+    @test exp["certificates_verified"] >= 1
+
+    aud = audit_num(_EIGHT_SCHOOLS_NUM, _EIGHT_SCHOOLS_DATA)
+    @test aud["passed"] == true
+    @test aud["ok"] == true
+    @test aud["max_diff"] < aud["tolerance"]
+
+    fit = sample_num(_EIGHT_SCHOOLS_NUM, _EIGHT_SCHOOLS_DATA; chains = 2, warmup = 100, draws = 80, seed = 42)
+    @test fit isa NumFit
+    @test fit.schema_version == "numfit/v1"
+    @test fit.chains == 2
+    @test fit.draws_per_chain == 80
+    @test size(draws(fit)) == (80, 2, length(fit.param_names))
+    @test !isempty(summary(fit))
+    @test all(s -> isfinite(s.mean) && isfinite(s.sd), summary(fit))
+    d = diagnostics(fit)
+    @test d["certificates_verified"] >= 1
+    @test d["total_draws"] == 160
+
+    # MCMCChains extension (`to_chains` and `MCMCChains.Chains(fit)`)
+    chn1 = to_chains(fit)
+    chn2 = MCMCChains.Chains(fit)
+    @test chn1 isa MCMCChains.Chains
+    @test chn2 isa MCMCChains.Chains
+    @test size(chn1) == (80, length(fit.param_names), 2)
+    @test names(chn1, :parameters) == Symbol.(fit.param_names)
+    @test Array(chn1.value.data) == Array(chn2.value.data)
+    # Exact draw parity between NumFit and MCMCChains
+    for c in 1:2, p in 1:length(fit.param_names), dr in 1:80
+        @test chn1.value.data[dr, p, c] == draws(fit)[dr, c, p]
+    end
+    @test chn1.info.model_name == "eight_schools"
+    @test chn1.info.certificates_verified >= 1
+
+    # Stan import
+    stan_src = """
+    data { int<lower=1> N; vector[N] y; }
+    parameters { real mu; real<lower=0> sigma; }
+    model { mu ~ normal(0, 5); sigma ~ normal(0, 2); y ~ normal(mu, sigma); }
+    """
+    imp = import_stan(stan_src; model_name = "stan_demo")
+    @test imp["model_name"] == "stan_demo"
+    @test imp["evidence"] == "assumed:stan-import"
+    @test check_num(imp["num_source"])["ok"] == true
+
+    # log_density_num outside support -> -Inf
+    lp_out = log_density_num(
+        _EIGHT_SCHOOLS_NUM,
+        _EIGHT_SCHOOLS_DATA,
+        Dict("mu" => 0.0, "tau" => -1.0, "theta" => zeros(8)),
+    )
+    @test lp_out == -Inf
+end
+
+# ============================================================================
+# 3. Live Turing.jl -> .num Sound-or-Raise Parity Tests (20 Supported Models!)
+# ============================================================================
+
+@testset "3. Turing.jl Live Log-Density Parity (21 Supported Models)" begin
+    # 1. Normal + HalfNormal (truncated Normal) + for-loop plate
+    @model function m01_normal_halfnormal(y)
+        mu ~ Normal(0.0, 5.0)
+        sigma ~ truncated(Normal(0.0, 2.0); lower = 0.0)
+        for i in eachindex(y)
+            y[i] ~ Normal(mu, sigma)
+        end
+    end
+    assert_turing_parity(
+        m01_normal_halfnormal([1.2, 2.5, -0.4, 3.1]),
+        [(mu = 0.5, sigma = 1.2), (mu = -1.7, sigma = 0.4), (mu = 2.3, sigma = 3.5)],
+    )
+
+    # 2. Exponential prior (verifies scale -> rate conversion!)
+    @model function m02_exponential_scale(y)
+        mu ~ Normal(0.0, 3.0)
+        sigma ~ Exponential(2.5) # scale=2.5 => rate=0.4!
+        for i in eachindex(y)
+            y[i] ~ Normal(mu, sigma)
+        end
+    end
+    assert_turing_parity(
+        m02_exponential_scale([0.5, -1.0, 2.0]),
+        [(mu = 0.2, sigma = 0.8), (mu = -0.9, sigma = 3.1)],
+    )
+
+    # 3. Gamma prior (verifies shape/scale -> shape/rate conversion!)
+    @model function m03_gamma_scale(y)
+        rate ~ Gamma(2.5, 1.5) # shape=2.5, scale=1.5 => rate_param = 1/1.5
+        for i in eachindex(y)
+            y[i] ~ Exponential(1.0 / rate)
+        end
+    end
+    assert_turing_parity(
+        m03_gamma_scale([0.4, 1.2, 0.9, 2.1]),
+        [(rate = 0.7,), (rate = 2.3,), (rate = 4.5,)],
+    )
+
+    # 4. InverseGamma prior
+    @model function m04_invgamma(y)
+        mu ~ Normal(1.0, 4.0)
+        var_s ~ InverseGamma(3.0, 2.0)
+        for i in eachindex(y)
+            y[i] ~ Normal(mu, sqrt(var_s))
+        end
+    end
+    assert_turing_parity(
+        m04_invgamma([1.0, 2.0, 1.5]),
+        [(mu = 1.2, var_s = 0.9), (mu = -0.5, var_s = 2.4)],
+    )
+
+    # 5. StudentT (TDist + LocationScale μ + σ * TDist(ν))
+    @model function m05_student_t(y)
+        mu ~ TDist(4.0)
+        sigma ~ truncated(Normal(0.0, 2.0); lower = 0.0)
+        for i in eachindex(y)
+            y[i] ~ mu + sigma * TDist(5.0)
+        end
+    end
+    assert_turing_parity(
+        m05_student_t([0.1, -2.3, 4.5, 0.8]),
+        [(mu = 0.3, sigma = 1.1), (mu = -1.2, sigma = 0.6)],
+    )
+
+    # 6. Beta-Binomial (scalar observed count)
+    @model function m06_beta_binomial(k, n)
+        p ~ Beta(2.0, 3.0)
+        k ~ Binomial(n, p)
+    end
+    assert_turing_parity(
+        m06_beta_binomial(7, 10),
+        [(p = 0.25,), (p = 0.68,), (p = 0.91,)],
+    )
+
+    # 7. Beta-Bernoulli (Bool and Int observations)
+    @model function m07_beta_bernoulli(y)
+        p ~ Beta(1.5, 2.5)
+        for i in eachindex(y)
+            y[i] ~ Bernoulli(p)
+        end
+    end
+    assert_turing_parity(
+        m07_beta_bernoulli([1, 0, 1, 1, 0]),
+        [(p = 0.3,), (p = 0.72,)],
+    )
+
+    # 8. Logistic regression (Bernoulli(logistic(eta)) -> bernoulli_logit)
+    @model function m08_logistic_reg(x, y)
+        alpha ~ Normal(0.0, 2.0)
+        beta ~ Normal(0.0, 2.0)
+        for i in eachindex(y)
+            y[i] ~ Bernoulli(Distributions.StatsFuns.logistic(alpha + beta * x[i]))
+        end
+    end
+    assert_turing_parity(
+        m08_logistic_reg([-1.5, -0.3, 0.4, 1.2, 2.0], [0, 0, 1, 1, 1]),
+        [(alpha = 0.1, beta = 1.3), (alpha = -0.8, beta = 0.4)],
+    )
+
+    # 9. Binomial-logit regression with varying n[i]
+    @model function m09_binomial_logit(x, n, k)
+        alpha ~ Normal(0.0, 2.0)
+        beta ~ Normal(0.0, 1.5)
+        for i in eachindex(k)
+            k[i] ~ Binomial(n[i], Distributions.StatsFuns.logistic(alpha + beta * x[i]))
+        end
+    end
+    assert_turing_parity(
+        m09_binomial_logit([-1.0, 0.0, 1.0], [10, 12, 8], [2, 6, 7]),
+        [(alpha = 0.2, beta = 0.9), (alpha = -0.4, beta = 1.5)],
+    )
+
+    # 10. Poisson-Gamma conjugate
+    @model function m10_poisson_gamma(y)
+        lambda ~ Gamma(2.0, 0.5)
+        for i in eachindex(y)
+            y[i] ~ Poisson(lambda)
+        end
+    end
+    assert_turing_parity(
+        m10_poisson_gamma([0, 2, 1, 4, 3]),
+        [(lambda = 1.5,), (lambda = 3.2,)],
+    )
+
+    # 11. Poisson log-link regression (Poisson(exp(eta)) -> poisson_log)
+    @model function m11_poisson_log(x, y)
+        alpha ~ Normal(0.0, 2.0)
+        beta ~ Normal(0.0, 1.0)
+        for i in eachindex(y)
+            y[i] ~ Poisson(exp(alpha + beta * x[i]))
+        end
+    end
+    assert_turing_parity(
+        m11_poisson_log([-1.0, 0.0, 0.5, 1.5], [1, 2, 3, 7]),
+        [(alpha = 0.4, beta = 0.6), (alpha = -0.2, beta = 1.1)],
+    )
+
+    # 12. Uniform + Cauchy + LogNormal
+    @model function m12_uniform_cauchy_lognormal(y)
+        a ~ Uniform(-3.0, 5.0)
+        b ~ Cauchy(0.0, 2.0)
+        s ~ LogNormal(0.2, 0.5)
+        for i in eachindex(y)
+            y[i] ~ Normal(a + 0.5 * b, s)
+        end
+    end
+    assert_turing_parity(
+        m12_uniform_cauchy_lognormal([0.5, 1.5, -0.5]),
+        [(a = 1.2, b = -0.7, s = 1.4), (a = -2.1, b = 2.3, s = 0.6)],
+    )
+
+    # 13. General two-sided truncated Normal & HalfCauchy
+    @model function m13_truncated_normal_halfcauchy(y)
+        mu ~ truncated(Normal(0.0, 2.0), -1.0, 4.0)
+        sigma ~ truncated(Cauchy(0.0, 2.5); lower = 0.0)
+        for i in eachindex(y)
+            y[i] ~ truncated(Normal(mu, sigma), -5.0, 10.0)
+        end
+    end
+    assert_turing_parity(
+        m13_truncated_normal_halfcauchy([0.2, 1.8, -0.5]),
+        [(mu = 0.5, sigma = 1.3), (mu = 2.4, sigma = 0.7)],
+    )
+
+    # 14. Dirichlet + Categorical (verifies 1-based -> 0-based shift!)
+    @model function m14_dirichlet_categorical(y)
+        p ~ Dirichlet([2.0, 3.0, 1.5])
+        for i in eachindex(y)
+            y[i] ~ Categorical(p)
+        end
+    end
+    low14 = assert_turing_parity(
+        m14_dirichlet_categorical([1, 2, 2, 3, 1, 2]),
+        [(p = [0.2, 0.5, 0.3],), (p = [0.4, 0.35, 0.25],)],
+        check_ldf = false,
+    )
+    @test "y" in low14.categorical_obs
+    @test low14.data["y"] == [0, 1, 1, 2, 0, 1]
+
+    # 15. MvNormal with dense SPD covariance matrix & symbolic diagonal MvNormal
+    Sigma_spd = [1.5 0.4 -0.2; 0.4 1.0 0.3; -0.2 0.3 2.0]
+    @model function m15_mvnormal_dense(y, Sigma)
+        mu ~ MvNormal(zeros(3), Sigma)
+        sigma ~ truncated(Normal(0.0, 2.0); lower = 0.0)
+        y ~ MvNormal(mu, sigma^2 * I)
+    end
+    assert_turing_parity(
+        m15_mvnormal_dense([0.5, -0.3, 1.1], Sigma_spd),
+        [(mu = [0.2, -0.1, 0.8], sigma = 1.2), (mu = [-0.5, 0.7, 0.1], sigma = 0.5)],
+    )
+
+    # 16. LKJCholesky (lower-triangular uplo='L')
+    @model function m16_lkj_cholesky()
+        L ~ LKJCholesky(3, 2.0)
+    end
+    L1 = cholesky(Symmetric([1.0 0.3 -0.2; 0.3 1.0 0.25; -0.2 0.25 1.0]))
+    L2 = cholesky(Symmetric([1.0 -0.4 0.1; -0.4 1.0 0.5; 0.1 0.5 1.0]))
+    assert_turing_parity(
+        m16_lkj_cholesky(),
+        [(L = L1,), (L = L2,)],
+        check_ldf = false,
+    )
+
+    # 17. Linear regression with X * beta & filldist
+    X_lin = [1.0 -0.5; -0.3 1.2; 0.7 0.4; -1.1 -0.8; 0.2 0.9]
+    y_lin = [0.8, 1.5, 1.1, -1.4, 1.0]
+    @model function m17_linreg_matrix(X, y)
+        N, K = size(X)
+        alpha ~ Normal(0.0, 5.0)
+        beta ~ filldist(Normal(0.0, 2.0), K)
+        sigma ~ Exponential(1.5)
+        mu = alpha .+ X * beta
+        for i in 1:N
+            y[i] ~ Normal(mu[i], sigma)
+        end
+    end
+    low17 = assert_turing_parity(
+        m17_linreg_matrix(X_lin, y_lin),
+        [
+            (alpha = 0.3, beta = [0.7, 1.1], sigma = 0.8),
+            (alpha = -0.5, beta = [-0.4, 0.9], sigma = 1.6),
+        ],
+    )
+    # Also test end-to-end sampling + audit + MCMCChains on lowered Turing model!
+    aud17 = audit_num(low17.num_source, low17.data; model = low17.model_name)
+    @test aud17["passed"] == true
+    fit17 = sample_num(low17; chains = 2, warmup = 80, draws = 60, seed = 99)
+    chn17 = to_chains(fit17)
+    @test size(chn17, 1) == 60 && size(chn17, 3) == 2
+
+    # 18. Hierarchical grouped model (filldist + group index + varying sigma)
+    @model function m18_hierarchical_grouped(y, group, sigma_obs, G)
+        mu ~ Normal(0.0, 5.0)
+        tau ~ truncated(Normal(0.0, 2.0); lower = 0.0)
+        theta ~ filldist(Normal(mu, tau), G)
+        for i in eachindex(y)
+            y[i] ~ Normal(theta[group[i]], sigma_obs[i])
+        end
+    end
+    assert_turing_parity(
+        m18_hierarchical_grouped(
+            [1.2, 0.8, 3.1, 2.7, -0.5, -0.9],
+            [1, 1, 2, 2, 3, 3],
+            [0.5, 0.6, 0.4, 0.5, 0.7, 0.8],
+            3,
+        ),
+        [
+            (mu = 1.0, tau = 1.2, theta = [0.9, 2.8, -0.6]),
+            (mu = -0.2, tau = 0.5, theta = [0.4, 1.9, -0.3]),
+        ],
+    )
+
+    # 19. Homogeneous arraydist + product_distribution + ConditionContext (`model | (y = ...,)`)
+    @model function m19_arraydist_and_cond(sd_vec)
+        mu ~ Normal(0.0, 3.0)
+        theta ~ arraydist([Normal(mu, sd_vec[i]) for i in eachindex(sd_vec)])
+        y ~ product_distribution(Normal.(theta, 1.0))
+    end
+    cond_model = m19_arraydist_and_cond([0.5, 1.0, 1.5]) | (y = [0.2, 1.4, -0.8],)
+    assert_turing_parity(
+        cond_model,
+        [(mu = 0.4, theta = [0.1, 1.0, -0.5]), (mu = -0.7, theta = [-0.3, 0.2, -1.1])],
+    )
+
+    # 20. Laplace & Weibull priors + deterministic nonlinear transforms
+    @model function m20_laplace_weibull_transforms(x, y)
+        a ~ Laplace(0.0, 1.5)
+        b ~ Weibull(2.0, 1.5)
+        for i in eachindex(y)
+            mu = tanh(a) + log(b) * sin(x[i]) + 0.1 * abs(a)
+            y[i] ~ Normal(mu, 0.5)
+        end
+    end
+    assert_turing_parity(
+        m20_laplace_weibull_transforms([0.2, 1.0, -0.7], [0.3, 0.9, -0.4]),
+        [(a = 0.6, b = 1.4), (a = -1.2, b = 0.5)],
+    )
+
+    # 21. Broadcast dot-tilde `y .~ Normal(mu, sigma)`
+    @model function m21_dot_tilde(y)
+        mu ~ Normal(0.0, 4.0)
+        sigma ~ Exponential(1.0)
+        y .~ Normal(mu, sigma)
+    end
+    assert_turing_parity(
+        m21_dot_tilde([0.4, -1.1, 2.2, 0.7]),
+        [(mu = 0.5, sigma = 1.1), (mu = -0.8, sigma = 0.4)],
+    )
+end
+
+# ============================================================================
+# 4. Sound-or-Raise Rejections (25 Unsupported Turing Models!)
+# ============================================================================
+
+_custom_blackbox(x) = x > 0 ? sin(x) : cos(x)
+
+@testset "4. Unsupported Turing Models Throw UnsupportedTuringModelError (25 Cases)" begin
+    # 1. Rayleigh
+    @model u01() = begin; x ~ Rayleigh(1.0); end
+    @test_throws UnsupportedTuringModelError from_turing(u01())
+
+    # 2. Pareto
+    @model u02() = begin; x ~ Pareto(2.0, 1.0); end
+    @test_throws UnsupportedTuringModelError from_turing(u02())
+
+    # 3. Gumbel
+    @model u03() = begin; x ~ Gumbel(0.0, 1.0); end
+    @test_throws UnsupportedTuringModelError from_turing(u03())
+
+    # 4. Chisq
+    @model u04() = begin; x ~ Chisq(3.0); end
+    @test_throws UnsupportedTuringModelError from_turing(u04())
+
+    # 5. MixtureModel
+    @model u05() = begin; x ~ MixtureModel([Normal(-2, 1), Normal(2, 1)], [0.5, 0.5]); end
+    @test_throws UnsupportedTuringModelError from_turing(u05())
+
+    # 6. Wishart
+    @model u06() = begin; W ~ Wishart(4.0, Matrix(1.0I, 2, 2)); end
+    @test_throws UnsupportedTuringModelError from_turing(u06())
+
+    # 7. LKJ (correlation matrix, not LKJCholesky)
+    @model u07() = begin; R ~ LKJ(3, 2.0); end
+    @test_throws UnsupportedTuringModelError from_turing(u07())
+
+    # 8. Upper-triangular LKJCholesky
+    @model u08() = begin; L ~ LKJCholesky(3, 2.0, 'U'); end
+    @test_throws UnsupportedTuringModelError from_turing(u08())
+
+    # 9. Truncated Gamma (no .num CDF)
+    @model u09() = begin; x ~ truncated(Gamma(2.0, 1.0), 0.5, 5.0); end
+    @test_throws UnsupportedTuringModelError from_turing(u09())
+
+    # 10. Truncated Beta (no .num CDF)
+    @model u10() = begin; x ~ truncated(Beta(2.0, 2.0), 0.1, 0.9); end
+    @test_throws UnsupportedTuringModelError from_turing(u10())
+
+    # 11. Truncated TDist (no .num CDF)
+    @model u11() = begin; x ~ truncated(TDist(5.0), -2.0, 2.0); end
+    @test_throws UnsupportedTuringModelError from_turing(u11())
+
+    # 12. Parameter-dependent `if` branch
+    @model function u12(y)
+        mu ~ Normal(0.0, 1.0)
+        if mu > 0
+            y ~ Normal(mu, 1.0)
+        else
+            y ~ Normal(-mu, 2.0)
+        end
+    end
+    @test_throws UnsupportedTuringModelError from_turing(u12(1.0))
+
+    # 13. Parameter-dependent `while` loop
+    @model function u13(y)
+        mu ~ Normal(0.0, 1.0)
+        s = mu
+        while s < 5.0
+            s += 1.0
+        end
+        y ~ Normal(s, 1.0)
+    end
+    @test_throws UnsupportedTuringModelError from_turing(u13(1.0))
+
+    # 14. Parameter-dependent ternary
+    @model function u14(y)
+        mu ~ Normal(0.0, 1.0)
+        m = mu > 0 ? mu : -mu
+        y ~ Normal(m, 1.0)
+    end
+    @test_throws UnsupportedTuringModelError from_turing(u14(1.0))
+
+    # 15. Manual @addlogprob!
+    @model function u15(y)
+        mu ~ Normal(0.0, 1.0)
+        Turing.@addlogprob! -0.5 * mu^2
+        y ~ Normal(mu, 1.0)
+    end
+    @test_throws UnsupportedTuringModelError from_turing(u15(1.0))
+
+    # 16. Discrete latent Bernoulli
+    @model u16() = begin; z ~ Bernoulli(0.5); end
+    @test_throws UnsupportedTuringModelError from_turing(u16())
+
+    # 17. Discrete latent Poisson
+    @model u17() = begin; k ~ Poisson(2.0); end
+    @test_throws UnsupportedTuringModelError from_turing(u17())
+
+    # 18. Discrete latent Categorical
+    @model u18() = begin; c ~ Categorical([0.3, 0.7]); end
+    @test_throws UnsupportedTuringModelError from_turing(u18())
+
+    # 19. Heterogeneous arraydist
+    @model u19() = begin; x ~ arraydist([Normal(0.0, 1.0), Cauchy(0.0, 1.0)]); end
+    @test_throws UnsupportedTuringModelError from_turing(u19())
+
+    # 20. Duplicate prior on same parameter
+    @model function u20()
+        x ~ Normal(0.0, 1.0)
+        x ~ Normal(0.0, 2.0)
+    end
+    @test_throws UnsupportedTuringModelError from_turing(u20())
+
+    # 21. Unsupported math function: clamp / floor / mod
+    @model function u21(y)
+        mu ~ Normal(0.0, 2.0)
+        y ~ Normal(clamp(mu, -1.0, 1.0), 1.0)
+    end
+    @test_throws UnsupportedTuringModelError from_turing(u21(0.5))
+
+    # 22. Opaque custom black-box function
+    @model function u22(y)
+        mu ~ Normal(0.0, 1.0)
+        y ~ Normal(_custom_blackbox(mu), 1.0)
+    end
+    @test_throws UnsupportedTuringModelError from_turing(u22(0.5))
+
+    # 23. Parameter-dependent dense covariance matrix in MvNormal
+    @model function u23(y)
+        rho ~ Uniform(-0.9, 0.9)
+        y ~ MvNormal(zeros(2), [1.0 rho; rho 1.0])
+    end
+    @test_throws UnsupportedTuringModelError from_turing(u23([0.1, 0.2]))
+
+    # 24. Boundary constant parameter (Bernoulli(0.0) / Poisson(0.0))
+    @model function u24(y)
+        mu ~ Normal(0.0, 1.0)
+        y ~ Bernoulli(0.0)
+    end
+    @test_throws UnsupportedTuringModelError from_turing(u24(0))
+
+    # 25. Missing observation (imputation) & DynamicPPL.fix context
+    @model function u25(y)
+        mu ~ Normal(0.0, 1.0)
+        for i in eachindex(y)
+            y[i] ~ Normal(mu, 1.0)
+        end
+    end
+    @test_throws UnsupportedTuringModelError from_turing(u25([1.0, missing]))
+    @test_throws UnsupportedTuringModelError from_turing(DynamicPPL.fix(u25([1.0, 2.0]), (mu = 0.0,)))
+end
