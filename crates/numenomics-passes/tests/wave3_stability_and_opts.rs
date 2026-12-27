@@ -932,22 +932,71 @@ model hmm_tiny[seq Time, State](y: real[Time]) {
     }
 }
 ";
-    for y in [vec![0.0], vec![0.0, 0.0]] {
-        let data = BoundData::new()
-            .with_dim("Time", y.len())
-            .with_dim("State", 2)
-            .with_reals("y", y.clone());
-        let post = bind(HMM_TINY, &data);
-        // Unconstrained layout for State=2: pi(1), trans(2), mu(2), sigma(2) -> 7 coords.
-        let q = vec![0.0, 0.0, 0.0, 0.0, 0.0, -460.0, -460.0];
-        let (val, grad) = value_grad(&post, &q);
-        assert!(val.is_finite(), "T={}: val={val}", y.len());
-        assert!(
-            grad.iter().all(|g| g.is_finite()),
-            "T={}: non-finite grad={grad:?}",
-            y.len()
-        );
-        let path = &post.reconstruct_discrete(&q, 42).expect("ffbs")["z"];
-        assert_eq!(path.len(), y.len());
+    const HMM_SHARED_TINY: &str = r"
+model hmm_shared_tiny[seq Time, State](y: real[Time]) {
+    pi: simplex[State] ~ dirichlet(ones(State))
+    sigma: positive ~ half_normal(2)
+    plate s in State {
+        trans[s]: simplex[State] ~ dirichlet(ones(State))
+        mu[s] ~ normal(0, 5)
     }
+    plate t in Time {
+        z[t]: finite[State] ~ categorical(select(t == 0, pi, trans[z[t - 1]]))
+        observe y[t] ~ normal(mu[z[t]], sigma)
+    }
+}
+";
+    for u_sigma in [-460.0_f64, (6e-155_f64).ln()] {
+        for y in [vec![0.0], vec![0.0, 0.0]] {
+            let data = BoundData::new()
+                .with_dim("Time", y.len())
+                .with_dim("State", 2)
+                .with_reals("y", y.clone());
+            let post = bind(HMM_TINY, &data);
+            // Unconstrained layout for State=2: pi(1), trans(2), mu(2), sigma(2) -> 7 coords.
+            let q = vec![0.0, 0.0, 0.0, 0.0, 0.0, u_sigma, u_sigma];
+            let (val, grad) = value_grad(&post, &q);
+            assert!(val.is_finite(), "T={}, u={u_sigma}: val={val}", y.len());
+            assert!(
+                grad.iter().all(|g| g.is_finite()),
+                "T={}, u={u_sigma}: non-finite grad={grad:?}",
+                y.len()
+            );
+            // At y == mu == 0 with symmetric states and tiny sigma (prior grad ~ 0),
+            // likelihood d/d(log sigma[s]) = -T/2 and LowerExp Jacobian = +1 -> 1 - T/2.
+            #[allow(clippy::cast_precision_loss)]
+            let expected_d_log_sigma = 1.0 - 0.5 * (y.len() as f64);
+            assert_rel(
+                grad[5],
+                expected_d_log_sigma,
+                1e-12,
+                "per-state d/d(log sigma[0])",
+            );
+            assert_rel(
+                grad[6],
+                expected_d_log_sigma,
+                1e-12,
+                "per-state d/d(log sigma[1])",
+            );
+            let path = &post.reconstruct_discrete(&q, 42).expect("ffbs")["z"];
+            assert_eq!(path.len(), y.len());
+        }
+    }
+
+    // Shared-sigma T=1, y=mu=0, sd=6e-155: `-0.5 / sd^2` is finite while `1 / sd^2` overflows.
+    // Likelihood d/d(log sigma) = -1.0, plus LowerExp Jacobian (+1.0) -> 0.0 (never NaN).
+    let shared_data = BoundData::new()
+        .with_dim("Time", 1)
+        .with_dim("State", 2)
+        .with_reals("y", vec![0.0]);
+    let shared_post = bind(HMM_SHARED_TINY, &shared_data);
+    // Unconstrained layout: pi(1), sigma(1), trans(2), mu(2) -> 6 coords.
+    let q_shared = [0.0, (6e-155_f64).ln(), 0.0, 0.0, 0.0, 0.0];
+    let (val_shared, grad_shared) = value_grad(&shared_post, &q_shared);
+    assert!(val_shared.is_finite(), "shared val={val_shared}");
+    assert!(
+        grad_shared.iter().all(|g| g.is_finite()),
+        "shared non-finite grad={grad_shared:?}"
+    );
+    assert_rel(grad_shared[1], 0.0, 1e-12, "shared T=1 d/d(log sigma)");
 }

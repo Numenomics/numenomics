@@ -188,7 +188,7 @@ fn validate_hmm_params(hmm: &HmmBlock, theta: &[f64]) -> Option<(Vec<f64>, Vec<f
     }
     for state_idx in 0..states {
         let sd = hmm.sigma.eval(theta, state_idx);
-        if sd <= 0.0 || !sd.is_finite() {
+        if sd <= 0.0 || !sd.is_finite() || !(1.0 / sd).is_finite() {
             return None;
         }
     }
@@ -213,12 +213,13 @@ pub(super) fn hmm_forward_val_grad(
         return Err(Outcome::OutsideSupport);
     };
 
-    // Check whether `sd^2` underflows to zero for any state (`sd < ~1e-154`).
-    // `Bundle` multiplies by `-0.5 / sd^2`, which would produce `(-inf) * 0.0 = NaN` when
-    // `y[t] == mu[s]`; fall back to a log-space sweep computing `z = (y[t] - mu[s]) / sd`.
+    // Check whether `1 / sd^2` overflows for any state (`sd < ~7.5e-155`, including `sd = 6e-155`
+    // where `-0.5 / sd^2` is still finite while `1 / sd^2` overflows to `+inf`).
+    // `Bundle` multiplies by `-0.5 / sd^2` and the VJP scales by `1 / sd^2`, which would produce
+    // `inf * 0.0 = NaN` when `y[t] == mu[s]`; fall back to a log-space sweep using `z = (y - mu) / sd`.
     let can_use_bundle = (0..states).all(|s| {
         let sd = hmm.sigma.eval(theta, s);
-        (-0.5 / (sd * sd)).is_finite()
+        (1.0 / (sd * sd)).is_finite()
     });
     if !can_use_bundle {
         return hmm_forward_val_grad_unscaled_sd(hmm, theta, &log_pi, &log_trans, g_theta);
