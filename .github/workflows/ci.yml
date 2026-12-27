@@ -73,6 +73,8 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Unified ecosystem version check
         run: python3 scripts/bump_version.py --check
+      - name: crates.io metadata & publish graph audit
+        run: python3 scripts/publish_crates.py --list
       - name: One implementation per maths routine
         run: python3 .github/scripts/math_routines.py
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3

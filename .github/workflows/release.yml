@@ -1,14 +1,16 @@
 name: Release
 
-# Tagged release pipeline (`v*`) and manual dry-run / TestPyPI / PyPI dispatch:
+# Tagged release pipeline (`v*`) and manual dry-run / TestPyPI / PyPI / crates.io dispatch:
 #   1. Verifies unified ecosystem version via `scripts/bump_version.py --check`
-#   2. Builds native dist archives (`numenomics`, `numenomics-lsp`, `numenomics-worker`,
+#   2. Verifies workspace crates.io packaging via `scripts/publish_crates.py --dry-run`
+#   3. Builds native dist archives (`numenomics`, `numenomics-lsp`, `numenomics-worker`,
 #      `numenomics-stan-worker`, `libnumenomics_ffi`, `include/numenomics.h`) matching
 #      `[package.metadata.binstall]` for Linux x86_64/aarch64, macOS arm64, Windows x86_64
-#   3. Builds Python cp310-abi3 wheels + standalone sdist (verified with `twine check --strict`)
-#   4. Builds self-contained R source & binary packages via `scripts/stage_r_package.py`
-#   5. Publishes Python packages via OIDC Trusted Publishing (`pypa/gh-action-pypi-publish`)
-#   6. Publishes the GitHub Release with `SHA256SUMS.txt` and syncs the `r-universe` branch
+#   4. Builds Python cp310-abi3 wheels + standalone sdist (verified with `twine check --strict`)
+#   5. Builds self-contained R source & binary packages via `scripts/stage_r_package.py`
+#   6. Publishes Python packages via OIDC Trusted Publishing (`pypa/gh-action-pypi-publish`)
+#   7. Publishes Rust crates in topological order via crates.io OIDC (`rust-lang/crates-io-auth-action`)
+#   8. Publishes the GitHub Release with `SHA256SUMS.txt` and syncs the `r-universe` branch
 on:
   push:
     tags:
@@ -23,6 +25,7 @@ on:
           - dry-run
           - testpypi
           - pypi
+          - crates-io
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -72,6 +75,25 @@ jobs:
       - name: One implementation per maths routine
         shell: bash
         run: python3 .github/scripts/math_routines.py
+
+  crates-dry-run:
+    name: Verify crates.io packaging (dry-run)
+    needs: [verify]
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - name: Audit crates.io metadata & run workspace publish dry-run
+        shell: bash
+        run: python3 scripts/publish_crates.py --dry-run
 
   native:
     name: Native (${{ matrix.target }})
@@ -383,6 +405,37 @@ jobs:
         with:
           packages-dir: dist/
 
+  publish-crates:
+    name: Publish to crates.io (OIDC)
+    needs: [verify, crates-dry-run]
+    if: >-
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v'))
+      || (github.event_name == 'workflow_dispatch' && inputs.target == 'crates-io')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    environment:
+      name: crates-io
+      url: https://crates.io/crates/numenomics-engine
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - name: Authenticate with crates.io (OIDC Trusted Publishing)
+        id: crates-auth
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+      - name: Publish workspace crates in topological order
+        shell: bash
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.crates-auth.outputs.token }}
+        run: python3 scripts/publish_crates.py --publish
+
   publish-github-release:
     name: Publish GitHub Release
     needs: [verify, native, python, python-sdist, r-package, publish-pypi]
@@ -420,9 +473,10 @@ jobs:
           ## Numenomics ${VERSION_TAG}
 
           ### Quick Install
+          - **Rust (crates.io):** \`cargo add numenomics-engine@${VERSION}\`
+          - **CLI & LSP:** \`cargo binstall numenomics-cli numenomics-lsp\` or download \`numenomics-${VERSION_TAG}-<target>.{tar.gz,zip}\` below
           - **Python (PyPI):** \`pip install numenomics==${VERSION}\` (universal \`cp310-abi3\` wheels for Python 3.10+)
           - **R (R-universe):** \`install.packages("numenomics", repos = c("https://numenomics.r-universe.dev", "https://cloud.r-project.org"))\`
-          - **CLI & LSP (pre-built archive):** download \`numenomics-${VERSION_TAG}-<target>.{tar.gz,zip}\` below (or \`cargo binstall numenomics-cli\` once published to crates.io)
 
           ### Included assets
           - **Native CLI, LSP, workers & C/Julia FFI** (\`numenomics-${VERSION_TAG}-<target>.{tar.gz,zip}\`): \`numenomics\`, \`numenomics-lsp\`, \`numenomics-worker\`, \`numenomics-stan-worker\`, \`libnumenomics_ffi\`, \`include/numenomics.h\`

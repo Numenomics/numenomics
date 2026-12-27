@@ -9,6 +9,9 @@ repository.workspace = true
 authors.workspace = true
 keywords.workspace = true
 categories.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+readme.workspace = true
 
 [features]
 # `faer` accelerates large f64 dense Cholesky factorizations (hoisted Gaussian blocks).
@@ -18,8 +21,8 @@ default = ["faer"]
 faer = ["dep:faer"]
 
 [dependencies]
-numenomics-core = { path = "../numenomics-core" }
-numenomics-kernels = { path = "../numenomics-kernels" }
+numenomics-core = { version = "0.8.0", path = "../numenomics-core" }
+numenomics-kernels = { version = "0.8.0", path = "../numenomics-kernels" }
 faer = { workspace = true, optional = true }
 serde = { workspace = true, features = ["rc"] }
 # Exact (round-trip) float parsing of Stan JSON data.

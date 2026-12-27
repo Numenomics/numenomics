@@ -149,7 +149,7 @@ numenomics mcp            # JSON-RPC 2.0 stdio MCP server for coding agents
 numenomics-lsp            # Stdio LSP server for .num models
 ```
 
-`crates/numenomics-cli/Cargo.toml` also ships `[package.metadata.binstall]` metadata matching the GitHub Release archive layout for `cargo binstall numenomics-cli` once crates.io publishing is enabled.
+`crates/numenomics-cli/Cargo.toml` and `crates/numenomics-lsp/Cargo.toml` also ship `[package.metadata.binstall]` metadata matching the GitHub Release archive layout (`cargo binstall numenomics-cli numenomics-lsp`).
 
 ### Rust
 
@@ -217,9 +217,9 @@ let result = run_nuts_plan_parallel(prepared, &NutsConfig::default())?;
 
 ## Releases, nightlies & versioning
 
-- **Unified versioning:** All Cargo, Python, R, and WASM manifests stay locked to one version via [`scripts/bump_version.py`](scripts/bump_version.py) (`python3 scripts/bump_version.py --check` runs in CI and release verification; `python3 scripts/bump_version.py bump X.Y.Z` updates all manifests in lockstep).
+- **Unified versioning:** All Cargo (plus internal path dependencies), Julia, Python, R, and WASM manifests stay locked to one version via [`scripts/bump_version.py`](scripts/bump_version.py) (`python3 scripts/bump_version.py --check` runs in CI and release verification; `python3 scripts/bump_version.py bump X.Y.Z` updates all manifests in lockstep).
 - **Rolling nightlies:** [`.github/workflows/nightly.yml`](.github/workflows/nightly.yml) builds cross-platform CLI/LSP/FFI archives, universal Python `cp310-abi3` wheels + sdist, and self-contained R source/binary packages daily, publishing to the rolling `nightly` GitHub pre-release (`SHA256SUMS.txt` included) and syncing the `r-universe` branch.
-- **Tagged releases (`v*`):** [`.github/workflows/release.yml`](.github/workflows/release.yml) verifies version/tag parity, builds `--profile dist` native archives, publishes Python wheels & sdist to PyPI via OIDC Trusted Publishing (`pypa/gh-action-pypi-publish`, zero static tokens), publishes the GitHub Release with `SHA256SUMS.txt`, and syncs the `r-universe` branch for [Numenomics/numenomics.r-universe.dev](https://github.com/Numenomics/numenomics.r-universe.dev).
+- **Tagged releases (`v*`):** [`.github/workflows/release.yml`](.github/workflows/release.yml) verifies version/tag parity and workspace crates.io packaging (`scripts/publish_crates.py --dry-run`), builds `--profile dist` native archives, publishes Python wheels & sdist to PyPI via OIDC Trusted Publishing (`pypa/gh-action-pypi-publish`), publishes all 19 workspace crates in topological order to crates.io via OIDC Trusted Publishing (`rust-lang/crates-io-auth-action`), publishes the GitHub Release with `SHA256SUMS.txt`, and syncs the `r-universe` branch for [Numenomics/numenomics.r-universe.dev](https://github.com/Numenomics/numenomics.r-universe.dev).
 - **Standalone R packaging:** [`scripts/stage_r_package.py`](scripts/stage_r_package.py) stages a self-contained R package tree (bundling only transitive workspace library crates and a generated `src/rust/Cargo.lock`) suitable for standalone `R CMD build`, `R CMD check`, and R-universe.
 
 ## Build and test
