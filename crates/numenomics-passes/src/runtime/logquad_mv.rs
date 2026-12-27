@@ -1,11 +1,32 @@
-//! Pass 4 multivariate `BlockDiag(k)` varying-slopes elimination (`O(G * K^3)`)
-//! and dense Cholesky helpers.
+//! Pass 4 multivariate `BlockDiag(k)` varying-slopes elimination in `O(G * K^3)`.
+//!
+//! Group `g` observes `y_g ~ N(X_g a, sigma^2 I)` with `a ~ N(mu, L0 L0^T)`. Nothing here forms a
+//! second moment. Data load reduces `[X_g | y_g - X_g anchor_g]` by orthogonal rotations to an
+//! upper triangle `[R | q]` and a residual norm, so that for every `a`
+//!
+//! `|y_g - X_g a|^2 = rss + |q - R (a - anchor_g)|^2`.
+//!
+//! An evaluation whitens the coefficients, `a = mu + L0 z` with `z ~ N(0, I)`, which leaves the
+//! least-squares problem `min_z |r - B z|^2 + |z|^2` with `A = R / sigma`, `B = A L0` and
+//! `r = (q - R (mu - anchor_g)) / sigma`. The same rotations take the rows of `[B | r]` into
+//! `[I | 0]`. The triangle `U` they leave satisfies `U^T U = I + B^T B`, the whitened posterior
+//! precision, without squaring the condition number, and its pivots are at least 1.
+//!
+//! What the rotations leave of row `i` is an innovation `rho_i` and the matching parts `w_i` of
+//! `A` and `v_i = L0^T w_i` of `B`. They hold the marginal and all of its gradients:
+//!
+//! - `sum rho_i^2 = |r - B z|^2 + |z|^2`, the residual form of `logQuadMv_residual_marginal`,
+//! - `ln |U| = ln |L0| + ln |P| / 2` for the precision `P = L0^-T L0^-1 + A^T A`,
+//! - `z = sum rho_i v_i` and `d/d mu = sum rho_i w_i`,
+//! - `d/d L0 = (d/d mu) z^T - sum w_i v_i^T`.
+//!
+//! `L0` is never inverted: `d/d mu = L0^-T z` would lose all digits of a coefficient whose prior
+//! scale is tiny and which is correlated with another.
 
 use super::BoundData;
 use crate::logquad_mv::BlockDiagMvElimination;
 use crate::plan::{CompiledPlan, resolve_dim_len_checked};
 use numenomics_core::rng::Substream;
-use numenomics_core::simd::cholesky_in_place;
 use numenomics_core::special::HALF_LN_2PI;
 use numenomics_model::{FaultKind, Outcome, SourceSpan, VarId};
 use std::collections::BTreeMap;
@@ -15,25 +36,140 @@ use std::collections::BTreeMap;
 #[derive(Debug, Clone)]
 pub(super) struct BlockDiagMvStats {
     pub(super) eliminated_name: String,
-    pub(super) group_count: usize,
-    pub(super) feature_dim: usize,
-    /// Per-group observation counts `n_g` (length `group_count`).
-    pub(super) n_g: Vec<usize>,
-    /// Per-group symmetric `K × K` design Gram matrices `X_g^T X_g` (row-major,
-    /// length `group_count * K * K`).
-    pub(super) gram_xx: Vec<f64>,
-    /// Per-group `K`-vectors `X_g^T y_g` (length `group_count * K`).
-    pub(super) cross_xy: Vec<f64>,
-    /// Per-group scalar sums of squares `y_g^T y_g` (length `group_count`).
-    pub(super) sum_sq_y: Vec<f64>,
+    group_count: usize,
+    feature_dim: usize,
+    data: CompressedGroups,
     /// Offset of `mu: real[K]` in constrained state vector `theta`.
-    pub(super) mu_offset: usize,
+    mu_offset: usize,
     /// Optional offset of `tau: positive[K]` in constrained state vector `theta`.
-    pub(super) tau_offset: Option<usize>,
+    tau_offset: Option<usize>,
     /// Optional offset of `l_omega: chol_corr[K]` in constrained state vector `theta`.
-    pub(super) chol_corr_offset: Option<usize>,
+    chol_corr_offset: Option<usize>,
     /// Offset of scalar `sigma: positive` in constrained state vector `theta`.
-    pub(super) sigma_offset: usize,
+    sigma_offset: usize,
+}
+
+/// `[X_g | y_g]` of every group, compressed to `O(K^2)` numbers by orthogonal rotations.
+#[derive(Debug, Clone)]
+struct CompressedGroups {
+    k: usize,
+    /// Observation counts `n_g`.
+    n: Vec<usize>,
+    /// Coefficients about which the responses are centered, `K` per group. Near a least-squares
+    /// fit, so that a common level of the data cancels before anything is rounded.
+    anchor: Vec<f64>,
+    /// `[R | q]`, row-major `K x (K + 1)` per group: the upper triangle with
+    /// `R^T R = X_g^T X_g`, and `R^T q = X_g^T (y_g - X_g anchor)`.
+    triangle: Vec<f64>,
+    /// Norm of the part of the responses that no coefficients can fit.
+    rss_norm: Vec<f64>,
+}
+
+impl CompressedGroups {
+    /// Compresses the rows `x[i]`, `y[i]` of group `group[i]`.
+    fn new(k: usize, groups: usize, x: &[f64], y: &[f64], group: &[usize]) -> Self {
+        let mut data = Self {
+            k,
+            n: vec![0; groups],
+            anchor: vec![0.0; groups * k],
+            triangle: vec![0.0; groups * k * (k + 1)],
+            rss_norm: vec![0.0; groups],
+        };
+        // The first pass only finds the anchors. Any anchor is exact; a good one makes the
+        // responses of the second pass small.
+        data.absorb(x, y, group);
+        for g in 0..groups {
+            let anchor = fit_anchor(k, data.triangle(g));
+            data.anchor[g * k..][..k].copy_from_slice(&anchor);
+        }
+        data.triangle.fill(0.0);
+        data.rss_norm.fill(0.0);
+        data.absorb(x, y, group);
+        for &g in group {
+            data.n[g] += 1;
+        }
+        data
+    }
+
+    #[allow(clippy::many_single_char_names)]
+    fn absorb(&mut self, x: &[f64], y: &[f64], group: &[usize]) {
+        let k = self.k;
+        let mut row = vec![0.0; k + 1];
+        for (i, (&yi, &g)) in y.iter().zip(group).enumerate() {
+            row[..k].copy_from_slice(&x[i * k..][..k]);
+            row[k] = residual(yi, &row[..k], &self.anchor[g * k..][..k]);
+            let triangle = &mut self.triangle[g * k * (k + 1)..][..k * (k + 1)];
+            for (p, top) in triangle.chunks_exact_mut(k + 1).enumerate() {
+                if row[p] != 0.0 {
+                    let (c, s, norm) = rotation(top[p], row[p]);
+                    rotate(c, s, &mut top[p + 1..], &mut row[p + 1..]);
+                    top[p] = norm;
+                }
+            }
+            self.rss_norm[g] = self.rss_norm[g].hypot(row[k]);
+        }
+    }
+
+    fn triangle(&self, g: usize) -> &[f64] {
+        let len = self.k * (self.k + 1);
+        &self.triangle[g * len..][..len]
+    }
+
+    fn anchor(&self, g: usize) -> &[f64] {
+        &self.anchor[g * self.k..][..self.k]
+    }
+}
+
+/// `(c, s, norm)` of the Givens rotation that takes `(a, b)` to `(norm, 0)`.
+///
+/// Rows are combined pairwise, so a tiny row keeps its digits next to a huge one.
+#[inline(always)]
+#[allow(clippy::inline_always)]
+fn rotation(a: f64, b: f64) -> (f64, f64, f64) {
+    let square = a * a + b * b;
+    let norm = if square > 1e-280 && square < 1e280 {
+        square.sqrt()
+    } else {
+        a.hypot(b)
+    };
+    (a / norm, b / norm, norm)
+}
+
+#[inline(always)]
+#[allow(clippy::inline_always)]
+fn rotate(c: f64, s: f64, top: &mut [f64], row: &mut [f64]) {
+    for (up, low) in top.iter_mut().zip(row) {
+        (*up, *low) = (c * *up + s * *low, c * *low - s * *up);
+    }
+}
+
+/// Solves `R anchor = q`, with zero for each coefficient that the data leave undetermined.
+fn fit_anchor(k: usize, triangle: &[f64]) -> Vec<f64> {
+    let at = |row: usize, col: usize| triangle[row * (k + 1) + col];
+    let mut anchor = vec![0.0; k];
+    for i in (0..k).rev() {
+        let column = (0..=i).fold(0.0_f64, |norm, m| norm.hypot(at(m, i)));
+        let rest: f64 = (i + 1..k).map(|j| at(i, j) * anchor[j]).sum();
+        let value = (at(i, k) - rest) / at(i, i);
+        if at(i, i) > 1e-7 * column && value.is_finite() {
+            anchor[i] = value;
+        }
+    }
+    anchor
+}
+
+/// `y - x . a` as if computed in twice the working precision.
+fn residual(y: f64, x: &[f64], a: &[f64]) -> f64 {
+    let (mut sum, mut lost) = (y, 0.0);
+    for (&xi, &ai) in x.iter().zip(a) {
+        let product = -xi * ai;
+        let product_lost = (-xi).mul_add(ai, -product);
+        let next = sum + product;
+        let shift = next - sum;
+        lost += (sum - (next - shift)) + (product - shift) + product_lost;
+        sum = next;
+    }
+    sum + lost
 }
 
 #[allow(clippy::too_many_lines)]
@@ -104,12 +240,7 @@ pub(super) fn bind_mv_block(
         .get(&mv.obs_sigma_var)
         .ok_or_else(|| format!("missing obs sigma var {:?}", mv.obs_sigma_var))?;
 
-    let mat_len = feature_dim * feature_dim;
-    let mut n_g = vec![0usize; group_count];
-    let mut gram_xx = vec![0.0_f64; group_count * mat_len];
-    let mut cross_xy = vec![0.0_f64; group_count * feature_dim];
-    let mut sum_sq_y = vec![0.0_f64; group_count];
-
+    let mut group = Vec::with_capacity(obs_count);
     for (obs_idx, (&yi, &raw_g)) in y_vec.iter().zip(group_map).enumerate() {
         if !yi.is_finite() {
             return Err(format!(
@@ -117,42 +248,30 @@ pub(super) fn bind_mv_block(
                 mv.obs_y_name
             ));
         }
-        #[allow(clippy::cast_possible_wrap)]
-        if raw_g < 0 || raw_g >= group_count as i64 {
+        let grp = usize::try_from(raw_g)
+            .ok()
+            .filter(|&g| g < group_count)
+            .ok_or_else(|| {
+                format!(
+                    "IndexMap `{}` entry {raw_g} out of bounds for `{}` (size {group_count})",
+                    mv.group_map_name, mv.group_dim_name
+                )
+            })?;
+        let x_row = &x_mat[obs_idx * feature_dim..(obs_idx + 1) * feature_dim];
+        if let Some(col) = x_row.iter().position(|v| !v.is_finite()) {
             return Err(format!(
-                "IndexMap `{}` entry {raw_g} out of bounds for `{}` (size {group_count})",
-                mv.group_map_name, mv.group_dim_name
+                "non-finite entry in `{}` at ({obs_idx}, {col})",
+                mv.design_name
             ));
         }
-        #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
-        let grp = raw_g as usize;
-        let x_row = &x_mat[obs_idx * feature_dim..(obs_idx + 1) * feature_dim];
-        n_g[grp] += 1;
-        sum_sq_y[grp] += yi * yi;
-        let v_off = grp * feature_dim;
-        let m_off = grp * mat_len;
-        for (row, &xr) in x_row.iter().enumerate() {
-            if !xr.is_finite() {
-                return Err(format!(
-                    "non-finite entry in `{}` at ({obs_idx}, {row})",
-                    mv.design_name
-                ));
-            }
-            cross_xy[v_off + row] += xr * yi;
-            for (col, &xc) in x_row.iter().enumerate() {
-                gram_xx[m_off + row * feature_dim + col] += xr * xc;
-            }
-        }
+        group.push(grp);
     }
 
     Ok(BlockDiagMvStats {
         eliminated_name: mv.eliminated_name.clone(),
         group_count,
         feature_dim,
-        n_g,
-        gram_xx,
-        cross_xy,
-        sum_sq_y,
+        data: CompressedGroups::new(feature_dim, group_count, x_mat, y_vec, &group),
         mu_offset,
         tau_offset,
         chol_corr_offset,
@@ -160,378 +279,402 @@ pub(super) fn bind_mv_block(
     })
 }
 
-pub(super) fn build_prior_chol(blk: &BlockDiagMvStats, theta: &[f64]) -> Option<Vec<f64>> {
-    let dim = blk.feature_dim;
-    let mut l0 = vec![0.0_f64; dim * dim];
-    match (blk.tau_offset, blk.chol_corr_offset) {
-        (Some(tau_off), Some(chol_off)) => {
-            for row in 0..dim {
-                let scale = theta[tau_off + row];
-                if scale <= 0.0 || !scale.is_finite() {
-                    return None;
-                }
-                for col in 0..=row {
-                    l0[row * dim + col] = scale * theta[chol_off + row * dim + col];
-                }
-            }
-        }
-        (None, Some(chol_off)) => {
-            for row in 0..dim {
-                for col in 0..=row {
-                    l0[row * dim + col] = theta[chol_off + row * dim + col];
-                }
-            }
-        }
-        (Some(tau_off), None) => {
-            for row in 0..dim {
-                let scale = theta[tau_off + row];
-                if scale <= 0.0 || !scale.is_finite() {
-                    return None;
-                }
-                l0[row * dim + row] = scale;
-            }
-        }
-        (None, None) => return None,
+/// Writes the prior covariance factor `L0`, or returns `None` outside of the support.
+#[inline(always)]
+#[allow(clippy::inline_always)]
+fn prior_factor(k: usize, blk: &BlockDiagMvStats, theta: &[f64], l0: &mut [f64]) -> Option<()> {
+    if blk.tau_offset.is_none() && blk.chol_corr_offset.is_none() {
+        return None;
     }
-    for diag in 0..dim {
-        let val = l0[diag * dim + diag];
-        if val <= 0.0 || !val.is_finite() {
+    for row in 0..k {
+        let scale = blk.tau_offset.map_or(1.0, |off| theta[off + row]);
+        for col in 0..k {
+            l0[row * k + col] = match blk.chol_corr_offset {
+                _ if col > row => 0.0,
+                Some(off) => scale * theta[off + row * k + col],
+                None if col == row => scale,
+                None => 0.0,
+            };
+        }
+        let diag = l0[row * k + row];
+        if !(scale > 0.0 && scale.is_finite() && diag > 0.0 && diag.is_finite()) {
             return None;
         }
     }
-    Some(l0)
+    Some(())
 }
 
-pub(super) fn lower_tri_factor(dim: usize, mat: &[f64]) -> Option<Vec<f64>> {
-    let mut chol = mat.to_vec();
-    cholesky_in_place(&mut chol, dim).ok()?;
-    for row in 0..dim {
-        for col in (row + 1)..dim {
-            chol[row * dim + col] = 0.0;
-        }
-    }
-    Some(chol)
+/// Largest `K` whose evaluation is compiled for that size and works on the stack.
+const STACK_DIM: usize = 4;
+
+/// Length of the buffer behind [`Workspace`].
+const fn workspace_len(k: usize) -> usize {
+    5 * k * k + 6 * k + 1
 }
 
-pub(super) fn solve_lower(dim: usize, lower: &[f64], rhs: &[f64]) -> Vec<f64> {
-    let mut sol = vec![0.0_f64; dim];
-    for row in 0..dim {
-        let mut sum = rhs[row];
-        for col in 0..row {
-            sum -= lower[row * dim + col] * sol[col];
-        }
-        sol[row] = sum / lower[row * dim + row];
-    }
-    sol
+/// The prior at one `theta`, shared by all groups, and the solution of one group. Matrices are
+/// row-major; the names are those of the module documentation.
+struct Workspace<'a> {
+    k: usize,
+    inv_sigma: f64,
+    /// Prior covariance factor `L0`, lower triangular `K x K`.
+    l0: &'a mut [f64],
+    /// `K x K`.
+    b: &'a mut [f64],
+    r: &'a mut [f64],
+    /// `[U \ E | c | V]`, `K x (2 K + 1)`: `U` in the upper triangle, and `E = U^-T` strictly below
+    /// it, whose diagonal is `1 / U_ii`.
+    top: &'a mut [f64],
+    row: &'a mut [f64],
+    /// Whitened displacement of the posterior mean, `m = mu + L0 z`.
+    z: &'a mut [f64],
+    d_mu: &'a mut [f64],
+    /// `sum w_i v_i^T`, `K x K`.
+    cross: &'a mut [f64],
 }
 
-pub(super) fn solve_upper_from_lower_t(dim: usize, lower: &[f64], rhs: &[f64]) -> Vec<f64> {
-    let mut sol = vec![0.0_f64; dim];
-    for row in (0..dim).rev() {
-        let mut sum = rhs[row];
-        for col in (row + 1)..dim {
-            sum -= lower[col * dim + row] * sol[col];
-        }
-        sol[row] = sum / lower[row * dim + row];
-    }
-    sol
+/// Scalars of the solution of one group.
+struct Fit {
+    /// `|r - B z|^2 + |z|^2`.
+    quad: f64,
+    /// `|r - B z|^2`.
+    fitted: f64,
+    /// `tr(B (U^T U)^-1 B^T)`, the posterior variance of the fitted values.
+    explained: f64,
 }
 
-pub(super) fn invert_lower(dim: usize, lower: &[f64]) -> Option<Vec<f64>> {
-    let mut inv = vec![0.0_f64; dim * dim];
-    for row in 0..dim {
-        let diag = lower[row * dim + row];
-        if diag <= 0.0 || !diag.is_finite() {
+impl<'a> Workspace<'a> {
+    /// Hoists everything that does not depend on the group; `None` outside of the support.
+    #[inline(always)]
+    #[allow(clippy::inline_always, clippy::many_single_char_names)]
+    fn new(k: usize, blk: &BlockDiagMvStats, theta: &[f64], buffer: &'a mut [f64]) -> Option<Self> {
+        let sigma = theta[blk.sigma_offset];
+        let inv_sigma = 1.0 / sigma;
+        if sigma <= 0.0 || !sigma.is_finite() || !inv_sigma.is_finite() {
             return None;
         }
-        inv[row * dim + row] = 1.0 / diag;
-        for col in (0..row).rev() {
-            let mut sum = 0.0_f64;
-            for mid in col..row {
-                sum += lower[row * dim + mid] * inv[mid * dim + col];
+        let (l0, rest) = buffer.split_at_mut(k * k);
+        let (b, rest) = rest.split_at_mut(k * k);
+        let (cross, rest) = rest.split_at_mut(k * k);
+        let (top, rest) = rest.split_at_mut(k * (2 * k + 1));
+        let (row, rest) = rest.split_at_mut(2 * k + 1);
+        let (r, rest) = rest.split_at_mut(k);
+        let (z, rest) = rest.split_at_mut(k);
+        let d_mu = &mut rest[..k];
+        prior_factor(k, blk, theta, l0)?;
+        Some(Self {
+            k,
+            inv_sigma,
+            l0,
+            b,
+            r,
+            top,
+            row,
+            z,
+            d_mu,
+            cross,
+        })
+    }
+
+    /// Solves group `g`: sets `U`, `z`, `d_mu` and `cross`.
+    ///
+    /// Carries `I_K` in columns `k+1..2k+1` so the rotated bottom block holds `[ -V | rho | Q22^T ]`.
+    /// By orthogonality `Q^T [-z*; r - B z*] = [0; rho]`, this yields both `z* = -Q12 rho = sum rho_i v_i`
+    /// and the cancellation-free residual `e = r - B z* = Q22 rho = sum rho_i (Q22^T)_{i,:}`,
+    /// avoiding unrotated `r - B z*` subtraction altogether.
+    #[inline(always)]
+    #[allow(clippy::inline_always, clippy::many_single_char_names)]
+    fn solve(&mut self, data: &CompressedGroups, g: usize, mu: &[f64]) -> Fit {
+        let k = self.k;
+        let stride = 2 * k + 1;
+        let triangle = &data.triangle(g)[..k * (k + 1)];
+        let anchor = &data.anchor(g)[..k];
+        self.top.fill(0.0);
+        // `self.r` accumulates `e = Q22 rho`; `self.b` accumulates `M = Q22 V = sum d_i v_i^T`.
+        self.r.fill(0.0);
+        self.b.fill(0.0);
+        self.z.fill(0.0);
+        self.d_mu.fill(0.0);
+        self.cross.fill(0.0);
+        for i in 0..k {
+            self.top[i * stride + i] = 1.0;
+        }
+        let mut fit = Fit {
+            quad: 0.0,
+            fitted: 0.0,
+            explained: 0.0,
+        };
+        for i in 0..k {
+            // `[B_i | r_i | e_i]` where `B_i = A_i L0` and `e_i` is the `i`-th standard basis vector.
+            let data_row = &triangle[i * (k + 1)..][..=k];
+            let mut centered = data_row[k];
+            for m in i..k {
+                centered -= data_row[m] * (mu[m] - anchor[m]);
             }
-            inv[row * dim + col] = -sum / diag;
-        }
-    }
-    Some(inv)
-}
-
-/// Computes `M^T * M` where `M` is lower-triangular (used for `P = R^{-T} R^{-1}`).
-pub(super) fn gram_lower_transpose(dim: usize, lower: &[f64]) -> Vec<f64> {
-    let mut out = vec![0.0_f64; dim * dim];
-    for row in 0..dim {
-        for col in 0..dim {
-            let start = row.max(col);
-            let mut sum = 0.0_f64;
-            for mid in start..dim {
-                sum += lower[mid * dim + row] * lower[mid * dim + col];
+            self.row[k] = centered * self.inv_sigma;
+            for col in 0..k {
+                let mut sum = 0.0;
+                for m in i.max(col)..k {
+                    sum += data_row[m] * self.l0[m * k + col];
+                }
+                self.row[col] = sum * self.inv_sigma;
+                self.row[k + 1 + col] = if col == i { 1.0 } else { 0.0 };
             }
-            out[row * dim + col] = sum;
+            // Column `p` of `B` vanishes in rotation `p`, and its place takes column `p` of what
+            // the rotations make of `[I | 0]`, the coordinates of the prior rows. That is `E`
+            // above and `-v_i` in the row.
+            for p in 0..k {
+                let pivot = self.top[p * stride + p];
+                if self.row[p] == 0.0 {
+                    continue;
+                }
+                let (c, s, norm) = rotation(pivot, self.row[p]);
+                rotate(c, s, &mut self.top[p * stride..][..stride], self.row);
+                self.top[p * stride + p] = norm;
+                self.row[p] = -s / pivot;
+            }
+            let rho = self.row[k];
+            fit.quad += rho * rho;
+            for s in 0..k {
+                let v = -self.row[s];
+                fit.explained += v * v;
+                self.z[s] += rho * v;
+                let d = self.row[k + 1 + s];
+                self.r[s] += rho * d;
+                for col in 0..k {
+                    self.b[s * k + col] -= d * self.row[col];
+                }
+            }
+        }
+        // `e = Q22 rho` is in `self.r`; `d_mu = A^T e` and `cross = A^T (Q22 V)`.
+        for &e in self.r.iter() {
+            fit.fitted += e * e;
+        }
+        for m in 0..k {
+            let mut dm = 0.0;
+            for s in 0..=m {
+                let a_sm = triangle[s * (k + 1) + m] * self.inv_sigma;
+                dm += a_sm * self.r[s];
+            }
+            self.d_mu[m] = dm;
+            for col in 0..=m {
+                let mut cr = 0.0;
+                for s in 0..=m {
+                    let a_sm = triangle[s * (k + 1) + m] * self.inv_sigma;
+                    cr += a_sm * self.b[s * k + col];
+                }
+                self.cross[m * k + col] = cr;
+            }
+        }
+        fit
+    }
+
+    /// Diagonal entry of `U`.
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    fn pivot(&self, i: usize) -> f64 {
+        self.top[i * (2 * self.k + 1) + i]
+    }
+
+    /// Solves `U x = b` in place.
+    fn solve_upper(&self, x: &mut [f64]) {
+        for i in (0..self.k).rev() {
+            let u = &self.top[i * (2 * self.k + 1)..][..self.k];
+            let rest: f64 = (i + 1..self.k).map(|j| u[j] * x[j]).sum();
+            x[i] = (x[i] - rest) / u[i];
         }
     }
-    out
-}
 
-pub(super) fn mat_vec(dim: usize, mat: &[f64], vec: &[f64]) -> Vec<f64> {
-    let mut out = vec![0.0_f64; dim];
-    for row in 0..dim {
-        let mut sum = 0.0_f64;
-        for col in 0..dim {
-            sum += mat[row * dim + col] * vec[col];
-        }
-        out[row] = sum;
+    /// `mu + L0 z`.
+    fn coefficients(&self, mu: &[f64], z: &[f64]) -> impl Iterator<Item = f64> {
+        (0..self.k).map(move |row| {
+            let l0 = &self.l0[row * self.k..][..=row];
+            mu[row] + l0.iter().zip(z).map(|(&l, &z)| l * z).sum::<f64>()
+        })
     }
-    out
 }
 
-#[allow(clippy::too_many_lines)]
+/// Marginal log-density of the block. Adds its exact gradient to `g_theta`.
 pub(super) fn mv_block_val_grad(
     blk: &BlockDiagMvStats,
     theta: &[f64],
     g_theta: &mut [f64],
     site: SourceSpan,
 ) -> Result<f64, Outcome> {
-    // Cancellation-free centered whitening parameterization (`beta_g = mu + L_0 * z_g`,
-    // `z_g ~ N(0, I_k)`): avoids forming `P_0 = L_0^{-T} L_0^{-1}` and remains smooth and
-    // accurate to machine precision even at funnel necks (`tau_j ~ 1e-9` or smaller).
-    let dim = blk.feature_dim;
-    let mat_len = dim * dim;
-    let Some(l0) = build_prior_chol(blk, theta) else {
-        return Err(Outcome::OutsideSupport);
-    };
-    let sigma = theta[blk.sigma_offset];
-    if sigma <= 0.0 || !sigma.is_finite() {
-        return Err(Outcome::OutsideSupport);
-    }
-
-    let mu = &theta[blk.mu_offset..blk.mu_offset + dim];
-    let sig2 = sigma * sigma;
-    let inv_sig2 = 1.0 / sig2;
-    let inv_sig3 = inv_sig2 / sigma;
-    let ln_sigma = sigma.ln();
-
-    let mut logp = 0.0_f64;
-    let mut g_mu = vec![0.0_f64; dim];
-    let mut g_l0 = vec![0.0_f64; mat_len];
-    let mut g_sigma = 0.0_f64;
-
-    let mut g_l0_prod = vec![0.0_f64; mat_len];
-    let mut l0t_g_l0 = vec![0.0_f64; mat_len];
-    let mut mg_mat = vec![0.0_f64; mat_len];
-    let mut sz_mat = vec![0.0_f64; mat_len];
-    let mut cg = vec![0.0_f64; dim];
-    let mut hg = vec![0.0_f64; dim];
-    let mut delta = vec![0.0_f64; dim];
-
-    for grp in 0..blk.group_count {
-        let mat_off = grp * mat_len;
-        let vec_off = grp * dim;
-        let gram = &blk.gram_xx[mat_off..mat_off + mat_len];
-        let xty = &blk.cross_xy[vec_off..vec_off + dim];
-        #[allow(clippy::cast_precision_loss)]
-        let ng_f = blk.n_g[grp] as f64;
-        if blk.n_g[grp] == 0 {
-            continue;
-        }
-
-        // c_g = X_g^T (y_g - X_g mu) = X_g^T y_g - G_g mu
-        let g_mu_vec = mat_vec(dim, gram, mu);
-        for d in 0..dim {
-            cg[d] = xty[d] - g_mu_vec[d];
-        }
-        let mu_xty: f64 = mu.iter().zip(xty).map(|(&a, &b)| a * b).sum();
-        let mu_g_mu: f64 = mu.iter().zip(&g_mu_vec).map(|(&a, &b)| a * b).sum();
-        let norm_r2 = (blk.sum_sq_y[grp] - 2.0 * mu_xty + mu_g_mu).max(0.0);
-
-        // A_g = G_g * L_0 (exploiting L_0 lower-triangular)
-        for row in 0..dim {
-            for col in 0..dim {
-                let mut acc = 0.0_f64;
-                for mid in col..dim {
-                    acc += gram[row * dim + mid] * l0[mid * dim + col];
-                }
-                g_l0_prod[row * dim + col] = acc;
-            }
-        }
-        // L0^T * A_g and M_g = I_k + sigma^{-2} L_0^T G_g L_0
-        for row in 0..dim {
-            for col in 0..dim {
-                let mut acc = 0.0_f64;
-                for mid in row..dim {
-                    acc += l0[mid * dim + row] * g_l0_prod[mid * dim + col];
-                }
-                l0t_g_l0[row * dim + col] = acc;
-                let eye = if row == col { 1.0 } else { 0.0 };
-                mg_mat[row * dim + col] = eye + inv_sig2 * acc;
-            }
-        }
-        let Some(rg) = lower_tri_factor(dim, &mg_mat) else {
-            return Err(Outcome::Fault {
-                site,
-                kind: FaultKind::NonPositiveDefinite,
-                message: format!("whitened precision matrix not positive definite for group {grp}"),
-            });
-        };
-        let Some(inv_chol_m) = invert_lower(dim, &rg) else {
-            return Err(Outcome::OutsideSupport);
-        };
-        let inv_mg = gram_lower_transpose(dim, &inv_chol_m);
-
-        // h_g = sigma^{-2} L_0^T c_g, v_g = R_g^{-1} h_g, z_g* = R_g^{-T} v_g, delta* = L_0 z_g*
-        for col in 0..dim {
-            let mut acc = 0.0_f64;
-            for row in col..dim {
-                acc += l0[row * dim + col] * cg[row];
-            }
-            hg[col] = inv_sig2 * acc;
-        }
-        let vg = solve_lower(dim, &rg, &hg);
-        let z_star = solve_upper_from_lower_t(dim, &rg, &vg);
-        for row in 0..dim {
-            let mut acc = 0.0_f64;
-            for col in 0..=row {
-                acc += l0[row * dim + col] * z_star[col];
-            }
-            delta[row] = acc;
-        }
-
-        let log_det_rg: f64 = (0..dim).map(|d| rg[d * dim + d].ln()).sum();
-        let whitened_quad: f64 = vg.iter().map(|&v| v * v).sum();
-        logp += -ng_f * (HALF_LN_2PI + ln_sigma) - log_det_rg - 0.5 * inv_sig2 * norm_r2
-            + 0.5 * whitened_quad;
-
-        // grad_mu = sigma^{-2} (c_g - G_g delta*)
-        let g_delta = mat_vec(dim, gram, &delta);
-        for d in 0..dim {
-            g_mu[d] += inv_sig2 * (cg[d] - g_delta[d]);
-        }
-
-        // grad_L0 = sigma^{-2} (c_g z_g*^T - A_g (M_g^{-1} + z_g* z_g*^T))
-        for r in 0..dim {
-            for c in 0..dim {
-                sz_mat[r * dim + c] = inv_mg[r * dim + c] + z_star[r] * z_star[c];
-            }
-        }
-        for row in 0..dim {
-            for col in 0..=row {
-                let mut a_sz = 0.0_f64;
-                for mid in 0..dim {
-                    a_sz += g_l0_prod[row * dim + mid] * sz_mat[mid * dim + col];
-                }
-                g_l0[row * dim + col] += inv_sig2 * (cg[row] * z_star[col] - a_sz);
-            }
-        }
-
-        // grad_sigma = -n_g/sigma + sigma^{-3} (||y_g - X_g beta_hat||^2 + tr(L_0^T G_g L_0 M_g^{-1}))
-        let cg_delta: f64 = cg.iter().zip(&delta).map(|(&a, &b)| a * b).sum();
-        let delta_g_delta: f64 = delta.iter().zip(&g_delta).map(|(&a, &b)| a * b).sum();
-        let rss_hat = (norm_r2 - 2.0 * cg_delta + delta_g_delta).max(0.0);
-        let tr_term: f64 = l0t_g_l0.iter().zip(&inv_mg).map(|(&a, &b)| a * b).sum();
-        g_sigma += (rss_hat + tr_term) * inv_sig3 - ng_f / sigma;
-    }
-
-    for (row, &gm) in g_mu.iter().enumerate() {
-        g_theta[blk.mu_offset + row] += gm;
-    }
-    g_theta[blk.sigma_offset] += g_sigma;
-
-    for row in 0..dim {
-        for col in 0..=row {
-            let gl0_rc = g_l0[row * dim + col];
-            match (blk.tau_offset, blk.chol_corr_offset) {
-                (Some(tau_off), Some(chol_off)) => {
-                    g_theta[tau_off + row] += gl0_rc * theta[chol_off + row * dim + col];
-                    g_theta[chol_off + row * dim + col] += theta[tau_off + row] * gl0_rc;
-                }
-                (None, Some(chol_off)) => {
-                    g_theta[chol_off + row * dim + col] += gl0_rc;
-                }
-                (Some(tau_off), None) => {
-                    if row == col {
-                        g_theta[tau_off + row] += gl0_rc;
-                    }
-                }
-                (None, None) => unreachable!(),
-            }
+    const STACK: usize = workspace_len(STACK_DIM) + STACK_DIM * (STACK_DIM + 1);
+    let k = blk.feature_dim;
+    let mut stack = [0.0; STACK];
+    // Each literal compiles the kernel, with its loops unrolled, for that size.
+    match k {
+        1 => val_grad(1, blk, theta, g_theta, site, &mut stack),
+        2 => val_grad(2, blk, theta, g_theta, site, &mut stack),
+        3 => val_grad(3, blk, theta, g_theta, site, &mut stack),
+        STACK_DIM => val_grad(STACK_DIM, blk, theta, g_theta, site, &mut stack),
+        _ => {
+            let mut heap = vec![0.0; workspace_len(k) + k * (k + 1)];
+            val_grad(k, blk, theta, g_theta, site, &mut heap)
         }
     }
-
-    Ok(logp)
 }
 
+#[inline(always)]
+#[allow(clippy::inline_always, clippy::cast_precision_loss)]
+fn val_grad(
+    k: usize,
+    blk: &BlockDiagMvStats,
+    theta: &[f64],
+    g_theta: &mut [f64],
+    site: SourceSpan,
+    buffer: &mut [f64],
+) -> Result<f64, Outcome> {
+    let (buffer, sums) = buffer.split_at_mut(workspace_len(k));
+    let (g_mu, g_l0) = sums[..k * (k + 1)].split_at_mut(k);
+    let Some(mut w) = Workspace::new(k, blk, theta, buffer) else {
+        return Err(Outcome::OutsideSupport);
+    };
+    let mu = &theta[blk.mu_offset..][..k];
+
+    let mut count = 0.0;
+    let mut ln_det = 0.0;
+    let mut quad = 0.0;
+    // `sigma d/d sigma + n`: the expected squared residual over `sigma^2`.
+    let mut residuals = 0.0;
+    for (g, &n) in blk.data.n.iter().enumerate() {
+        if n == 0 {
+            continue;
+        }
+        let fit = w.solve(&blk.data, g, mu);
+        for i in 0..k {
+            let pivot = w.pivot(i);
+            if !pivot.is_finite() {
+                return Err(Outcome::Fault {
+                    site,
+                    kind: FaultKind::NonPositiveDefinite,
+                    message: format!("posterior precision is not finite for group {g}"),
+                });
+            }
+            ln_det += pivot.ln();
+            g_mu[i] += w.d_mu[i];
+            for j in 0..=i {
+                g_l0[i * k + j] += w.d_mu[i] * w.z[j] - w.cross[i * k + j];
+            }
+        }
+        let rss_root = blk.data.rss_norm[g] * w.inv_sigma;
+        let rss = rss_root * rss_root;
+        quad += rss + fit.quad;
+        residuals += rss + fit.fitted + fit.explained;
+        count += n as f64;
+    }
+
+    for (i, &g) in g_mu.iter().enumerate() {
+        g_theta[blk.mu_offset + i] += g;
+    }
+    if count > 0.0 {
+        g_theta[blk.sigma_offset] += (residuals - count) * w.inv_sigma;
+    }
+    for row in 0..k {
+        for col in 0..=row {
+            let g = g_l0[row * k + col];
+            let (tau, corr) = (
+                blk.tau_offset.map(|off| off + row),
+                blk.chol_corr_offset.map(|off| off + row * k + col),
+            );
+            if let Some(tau) = tau {
+                let entry = match corr {
+                    Some(corr) => theta[corr],
+                    None if row == col => 1.0,
+                    None => 0.0,
+                };
+                g_theta[tau] += g * entry;
+            }
+            if let Some(corr) = corr {
+                g_theta[corr] += g * tau.map_or(1.0, |tau| theta[tau]);
+            }
+        }
+    }
+    let ln_sigma = theta[blk.sigma_offset].ln();
+    Ok(-count * (HALF_LN_2PI + ln_sigma) - ln_det - 0.5 * quad)
+}
+
+/// Draws the coefficients of every group from `N(m_g, P_g^-1)`, as
+/// `mu + L0 (z + U^-1 noise)`.
 pub(super) fn reconstruct_mv_block(
     blk: &BlockDiagMvStats,
     theta: &[f64],
     rng: &mut Substream,
 ) -> Result<Vec<f64>, String> {
-    let dim = blk.feature_dim;
-    let mat_len = dim * dim;
-    let l0 = build_prior_chol(blk, theta)
-        .ok_or_else(|| "prior Cholesky factor outside positive support".to_owned())?;
-    let mu = &theta[blk.mu_offset..blk.mu_offset + dim];
-    let sigma = theta[blk.sigma_offset];
-    if sigma <= 0.0 || !sigma.is_finite() {
-        return Err("sigma must be strictly positive".into());
+    let k = blk.feature_dim;
+    let mut buffer = vec![0.0; workspace_len(k)];
+    let mut w = Workspace::new(k, blk, theta, &mut buffer).ok_or(OUTSIDE_SUPPORT)?;
+    let mu = &theta[blk.mu_offset..][..k];
+    let mut samples = Vec::with_capacity(blk.group_count * k);
+    let mut z = vec![0.0; k];
+    for g in 0..blk.group_count {
+        w.solve(&blk.data, g, mu);
+        for noise in &mut z {
+            *noise = rng.normal_f64();
+        }
+        w.solve_upper(&mut z);
+        for (z, &mean) in z.iter_mut().zip(w.z.iter()) {
+            *z += mean;
+        }
+        samples.extend(w.coefficients(mu, &z));
     }
-    let inv_sig2 = 1.0 / (sigma * sigma);
-
-    let mut samples = Vec::with_capacity(blk.group_count * dim);
-    let mut g_l0_prod = vec![0.0_f64; mat_len];
-    let mut mg_mat = vec![0.0_f64; mat_len];
-    let mut cg = vec![0.0_f64; dim];
-    let mut hg = vec![0.0_f64; dim];
-    let mut z_draw = vec![0.0_f64; dim];
-
-    for grp in 0..blk.group_count {
-        let mat_off = grp * mat_len;
-        let vec_off = grp * dim;
-        let gram = &blk.gram_xx[mat_off..mat_off + mat_len];
-        let xty = &blk.cross_xy[vec_off..vec_off + dim];
-        let g_mu_vec = mat_vec(dim, gram, mu);
-        for d in 0..dim {
-            cg[d] = xty[d] - g_mu_vec[d];
-        }
-        for row in 0..dim {
-            for col in 0..dim {
-                let mut acc = 0.0_f64;
-                for mid in col..dim {
-                    acc += gram[row * dim + mid] * l0[mid * dim + col];
-                }
-                g_l0_prod[row * dim + col] = acc;
-            }
-        }
-        for row in 0..dim {
-            for col in 0..dim {
-                let mut acc = 0.0_f64;
-                for mid in row..dim {
-                    acc += l0[mid * dim + row] * g_l0_prod[mid * dim + col];
-                }
-                let eye = if row == col { 1.0 } else { 0.0 };
-                mg_mat[row * dim + col] = eye + inv_sig2 * acc;
-            }
-        }
-        let rg = lower_tri_factor(dim, &mg_mat)
-            .ok_or_else(|| format!("whitened precision not SPD for group {grp}"))?;
-        for col in 0..dim {
-            let mut acc = 0.0_f64;
-            for row in col..dim {
-                acc += l0[row * dim + col] * cg[row];
-            }
-            hg[col] = inv_sig2 * acc;
-        }
-        let vg = solve_lower(dim, &rg, &hg);
-        let z_star = solve_upper_from_lower_t(dim, &rg, &vg);
-        for z_val in &mut z_draw {
-            *z_val = rng.normal_f64();
-        }
-        let z_noise = solve_upper_from_lower_t(dim, &rg, &z_draw);
-        for row in 0..dim {
-            let mut delta_r = 0.0_f64;
-            for col in 0..=row {
-                delta_r += l0[row * dim + col] * (z_star[col] + z_noise[col]);
-            }
-            samples.push(mu[row] + delta_r);
-        }
+    if samples.iter().any(|v| !v.is_finite()) {
+        return Err("posterior precision is not finite".into());
     }
     Ok(samples)
+}
+
+const OUTSIDE_SUPPORT: &str = "prior scales and sigma must be strictly positive and finite";
+
+fn invert_lower(k: usize, lower: &[f64]) -> Vec<f64> {
+    let mut inv = vec![0.0; k * k];
+    for row in 0..k {
+        let diag = lower[row * k + row];
+        inv[row * k + row] = 1.0 / diag;
+        for col in 0..row {
+            let sum: f64 = (col..row)
+                .map(|m| lower[row * k + m] * inv[m * k + col])
+                .sum();
+            inv[row * k + col] = -sum / diag;
+        }
+    }
+    inv
+}
+
+/// Conditional mean and row-major precision of one group.
+pub(super) type GroupMoments = (Vec<f64>, Vec<f64>);
+
+/// Conditional mean and precision `P_g = L0^-T L0^-1 + X_g^T X_g / sigma^2` of every group.
+pub(super) fn mv_conditional_moments(
+    blk: &BlockDiagMvStats,
+    theta: &[f64],
+) -> Result<Vec<GroupMoments>, String> {
+    let k = blk.feature_dim;
+    let mut buffer = vec![0.0; workspace_len(k)];
+    let mut w = Workspace::new(k, blk, theta, &mut buffer).ok_or(OUTSIDE_SUPPORT)?;
+    let mu = &theta[blk.mu_offset..][..k];
+    let inv_l0 = invert_lower(k, w.l0);
+    let mut out = Vec::with_capacity(blk.group_count);
+    for g in 0..blk.group_count {
+        w.solve(&blk.data, g, mu);
+        let mean: Vec<f64> = w.coefficients(mu, w.z).collect();
+        let r = blk.data.triangle(g);
+        let mut precision = vec![0.0; k * k];
+        for i in 0..k {
+            for j in 0..k {
+                let prior: f64 = (0..k).map(|m| inv_l0[m * k + i] * inv_l0[m * k + j]).sum();
+                let data: f64 = (0..k)
+                    .map(|m| r[m * (k + 1) + i] * w.inv_sigma * (r[m * (k + 1) + j] * w.inv_sigma))
+                    .sum();
+                precision[i * k + j] = prior + data;
+            }
+        }
+        if mean.iter().chain(&precision).any(|v| !v.is_finite()) {
+            return Err(format!("posterior precision is not finite for group {g}"));
+        }
+        out.push((mean, precision));
+    }
+    Ok(out)
 }

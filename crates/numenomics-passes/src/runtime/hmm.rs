@@ -2,6 +2,7 @@
 
 use super::BoundData;
 use crate::plan::{CompiledPlan, resolve_dim_len_checked};
+use numenomics_core::hmm::{Bundle, Emissions, Form};
 use numenomics_core::rng::Substream;
 use numenomics_core::special::{HALF_LN_2PI, log_sum_exp};
 use numenomics_model::{Outcome, VarId};
@@ -59,6 +60,28 @@ pub(super) struct HmmBlock {
     mu_offset: usize,
     sigma: HmmSigmaRef,
     y: Vec<f64>,
+    /// Sweeps over the transitions; `None` for a chain without any.
+    sweeps: Option<Bundle>,
+}
+
+/// One chain whose first forward variable holds the initial state and the first observation. The
+/// emission after transition `t` is `linear[s] + weight[s] * (y[t + 1] + shift[s])^2`.
+fn transition_sweeps(states: usize, y: &[f64]) -> Option<Bundle> {
+    let steps = y.len().checked_sub(1).filter(|&steps| steps > 0)?;
+    let offset = y[1..]
+        .iter()
+        .flat_map(|&yt| std::iter::repeat_n(yt, states));
+    let square = Form {
+        offset: Some(offset.collect()),
+        columns: Vec::new(),
+    };
+    let emissions = Emissions::new(steps, states, Form::default(), vec![square]);
+    Some(Bundle::new(
+        states,
+        vec![0; steps],
+        vec![0],
+        Some(emissions),
+    ))
 }
 
 #[allow(clippy::too_many_lines)]
@@ -82,6 +105,9 @@ pub(super) fn bind_hmm_blocks(
                 y.len(),
                 hmm.time_dim_name
             ));
+        }
+        if state_count == 0 {
+            return Err(format!("HMM `{}` has no states", hmm.discrete_name));
         }
         let pi_offset = *var_c_offset_map
             .get(&hmm.init_probs_var)
@@ -136,6 +162,7 @@ pub(super) fn bind_hmm_blocks(
             mu_offset,
             sigma,
             y: y.clone(),
+            sweeps: transition_sweeps(state_count, y),
         });
     }
     Ok(hmm_blocks)
@@ -161,114 +188,186 @@ fn validate_hmm_params(hmm: &HmmBlock, theta: &[f64]) -> Option<(Vec<f64>, Vec<f
     }
     for state_idx in 0..states {
         let sd = hmm.sigma.eval(theta, state_idx);
-        if sd <= 0.0 || !sd.is_finite() {
+        if sd <= 0.0 || !sd.is_finite() || !(1.0 / sd).is_finite() {
             return None;
         }
     }
     Some((log_pi, log_trans))
 }
 
-#[allow(clippy::too_many_lines)]
+/// Marginal log-likelihood of the observations. Adds its exact gradient to `g_theta`.
+///
+/// The sweeps over the transitions are [`Bundle`]'s. Their adjoints are expected counts: of the
+/// initial state, of each transition, and of each state after the first step, the last also
+/// weighted by the residual and its square.
 pub(super) fn hmm_forward_val_grad(
     hmm: &HmmBlock,
     theta: &[f64],
     g_theta: &mut [f64],
 ) -> Result<f64, Outcome> {
-    let time_len = hmm.time_len;
     let states = hmm.state_count;
-    if time_len == 0 {
+    let Some(&y0) = hmm.y.first() else {
         return Ok(0.0);
-    }
+    };
     let Some((log_pi, log_trans)) = validate_hmm_params(hmm, theta) else {
         return Err(Outcome::OutsideSupport);
     };
 
-    let mut emit_lp = vec![0.0_f64; time_len * states];
-    let mut alpha_buf = vec![f64::NEG_INFINITY; time_len * states];
+    // Check whether `1 / sd^2` overflows for any state (`sd < ~7.5e-155`, including `sd = 6e-155`
+    // where `-0.5 / sd^2` is still finite while `1 / sd^2` overflows to `+inf`).
+    // `Bundle` multiplies by `-0.5 / sd^2` and the VJP scales by `1 / sd^2`, which would produce
+    // `inf * 0.0 = NaN` when `y[t] == mu[s]`; fall back to a log-space sweep using `z = (y - mu) / sd`.
+    let can_use_bundle = (0..states).all(|s| {
+        let sd = hmm.sigma.eval(theta, s);
+        (1.0 / (sd * sd)).is_finite()
+    });
+    if !can_use_bundle {
+        return hmm_forward_val_grad_unscaled_sd(hmm, theta, &log_pi, &log_trans, g_theta);
+    }
+
+    // `[initial, transitions, linear, weight, shift]`, as `Bundle` takes them.
+    let mut args = log_pi;
+    args.extend_from_slice(&log_trans);
+    for s in 0..states {
+        args.push(-HALF_LN_2PI - hmm.sigma.eval(theta, s).ln());
+    }
+    for s in 0..states {
+        let sd = hmm.sigma.eval(theta, s);
+        args.push(-0.5 / (sd * sd));
+    }
+    for s in 0..states {
+        args.push(-theta[hmm.mu_offset + s]);
+    }
+    let emission = states * (1 + states);
+    let (linear, weight, shift) = (emission, emission + states, emission + 2 * states);
+    for s in 0..states {
+        let sd = hmm.sigma.eval(theta, s);
+        let z = (y0 + args[shift + s]) / sd;
+        args[s] += args[linear + s] - 0.5 * z * z;
+    }
+
+    let mut adjoint = vec![0.0_f64; args.len()];
+    let log_z = if let Some(sweeps) = &hmm.sweeps {
+        let mut out = [0.0];
+        let mut work = vec![0.0; sweeps.n_work()];
+        sweeps.forward(&args, &mut out, &mut work);
+        sweeps.vjp(&args, &mut work, &[1.0], &mut adjoint);
+        out[0]
+    } else {
+        let log_z = log_sum_exp(&args[..states]);
+        for (g, &alpha) in adjoint.iter_mut().zip(&args[..states]) {
+            *g = (alpha - log_z).exp();
+        }
+        log_z
+    };
+
+    for s in 0..states {
+        let initial = adjoint[s];
+        g_theta[hmm.pi_offset + s] += initial / theta[hmm.pi_offset + s];
+        let mu = theta[hmm.mu_offset + s];
+        let sd = hmm.sigma.eval(theta, s);
+        let z = (y0 - mu) / sd;
+        let inv_sd2 = 1.0 / (sd * sd);
+        let d_mu_0 = if z == 0.0 { 0.0 } else { initial * (z / sd) };
+        g_theta[hmm.mu_offset + s] += d_mu_0 - adjoint[shift + s];
+        let occupancy = initial + adjoint[linear + s];
+        let z2_0 = initial * z * z;
+        let d_sd = (z2_0 + adjoint[weight + s] * inv_sd2 - occupancy) / sd;
+        hmm.sigma.add_grad(s, d_sd, g_theta);
+    }
+    for (entry, &count) in adjoint[states..emission].iter().enumerate() {
+        g_theta[hmm.trans_offset + entry] += count / theta[hmm.trans_offset + entry];
+    }
+    Ok(log_z)
+}
+
+/// Exact log-space forward-backward sweep using `z = (y[t] - mu[s]) / sd` directly without
+/// squaring `sd`, avoiding `(-inf) * 0.0 = NaN` when `sd < ~1e-154` and `y[t] == mu[s]`.
+#[allow(clippy::too_many_lines)]
+fn hmm_forward_val_grad_unscaled_sd(
+    hmm: &HmmBlock,
+    theta: &[f64],
+    log_pi: &[f64],
+    log_trans: &[f64],
+    g_theta: &mut [f64],
+) -> Result<f64, Outcome> {
+    let time_len = hmm.time_len;
+    let states = hmm.state_count;
+    let mut log_emit = vec![0.0_f64; time_len * states];
+    for t in 0..time_len {
+        let yt = hmm.y[t];
+        for s in 0..states {
+            let mu = theta[hmm.mu_offset + s];
+            let sd = hmm.sigma.eval(theta, s);
+            let z = (yt - mu) / sd;
+            log_emit[t * states + s] = -HALF_LN_2PI - sd.ln() - 0.5 * z * z;
+        }
+    }
+
+    let mut alpha = vec![f64::NEG_INFINITY; time_len * states];
+    for s in 0..states {
+        alpha[s] = log_pi[s] + log_emit[s];
+    }
     let mut scratch = vec![0.0_f64; states];
-
-    // Step 0: alpha[0, s] = log pi[s] + log N(y[0] | mu[s], sigma[s])
-    for state_idx in 0..states {
-        let mu = theta[hmm.mu_offset + state_idx];
-        let sd = hmm.sigma.eval(theta, state_idx);
-        let diff = hmm.y[0] - mu;
-        let lp = -HALF_LN_2PI - sd.ln() - 0.5 * diff * diff / (sd * sd);
-        emit_lp[state_idx] = lp;
-        alpha_buf[state_idx] = log_pi[state_idx] + lp;
-    }
-
-    // Steps 1..T-1: forward DP recursion
-    for step in 1..time_len {
-        let prev_off = (step - 1) * states;
-        let curr_off = step * states;
-        let obs_val = hmm.y[step];
-        for next_s in 0..states {
-            for prev_s in 0..states {
-                scratch[prev_s] =
-                    alpha_buf[prev_off + prev_s] + log_trans[prev_s * states + next_s];
+    for t in 1..time_len {
+        for next in 0..states {
+            for prev in 0..states {
+                scratch[prev] = alpha[(t - 1) * states + prev] + log_trans[prev * states + next];
             }
-            let lse = log_sum_exp(&scratch);
-            let mu = theta[hmm.mu_offset + next_s];
-            let sd = hmm.sigma.eval(theta, next_s);
-            let diff = obs_val - mu;
-            let lp = -HALF_LN_2PI - sd.ln() - 0.5 * diff * diff / (sd * sd);
-            emit_lp[curr_off + next_s] = lp;
-            alpha_buf[curr_off + next_s] = lse + lp;
+            alpha[t * states + next] = log_sum_exp(&scratch) + log_emit[t * states + next];
+        }
+    }
+    let log_z = log_sum_exp(&alpha[(time_len - 1) * states..time_len * states]);
+    if !log_z.is_finite() {
+        return Err(Outcome::OutsideSupport);
+    }
+
+    let mut beta = vec![0.0_f64; time_len * states];
+    for t in (0..time_len.saturating_sub(1)).rev() {
+        for prev in 0..states {
+            for next in 0..states {
+                scratch[next] = log_trans[prev * states + next]
+                    + log_emit[(t + 1) * states + next]
+                    + beta[(t + 1) * states + next];
+            }
+            beta[t * states + prev] = log_sum_exp(&scratch);
         }
     }
 
-    let last_off = (time_len - 1) * states;
-    let log_z = log_sum_exp(&alpha_buf[last_off..last_off + states]);
-
-    // Reverse-mode backpropagation through forward DP recursion
-    let mut grad_alpha = vec![0.0_f64; time_len * states];
-    let mut grad_log_trans = vec![0.0_f64; states * states];
-
-    for state_idx in 0..states {
-        grad_alpha[last_off + state_idx] = (alpha_buf[last_off + state_idx] - log_z).exp();
+    for s in 0..states {
+        let gamma0 = (alpha[s] + beta[s] - log_z).exp();
+        g_theta[hmm.pi_offset + s] += gamma0 / theta[hmm.pi_offset + s];
     }
-
-    for step in (0..time_len).rev() {
-        let curr_off = step * states;
-        let obs_val = hmm.y[step];
-        for state_idx in 0..states {
-            let g_curr = grad_alpha[curr_off + state_idx];
-            let mu = theta[hmm.mu_offset + state_idx];
-            let sd = hmm.sigma.eval(theta, state_idx);
-            let diff = obs_val - mu;
-            let inv_sd2 = 1.0 / (sd * sd);
-            g_theta[hmm.mu_offset + state_idx] += g_curr * diff * inv_sd2;
-            hmm.sigma.add_grad(
-                state_idx,
-                g_curr * (diff * diff * inv_sd2 - 1.0) / sd,
-                g_theta,
-            );
-        }
-        if step > 0 {
-            let prev_off = (step - 1) * states;
-            for next_s in 0..states {
-                let g_next = grad_alpha[curr_off + next_s];
-                let lse = alpha_buf[curr_off + next_s] - emit_lp[curr_off + next_s];
-                for prev_s in 0..states {
-                    let tr_idx = prev_s * states + next_s;
-                    let weight = (alpha_buf[prev_off + prev_s] + log_trans[tr_idx] - lse).exp();
-                    let contrib = g_next * weight;
-                    grad_alpha[prev_off + prev_s] += contrib;
-                    grad_log_trans[tr_idx] += contrib;
-                }
+    for t in 0..time_len.saturating_sub(1) {
+        for prev in 0..states {
+            for next in 0..states {
+                let xi = (alpha[t * states + prev]
+                    + log_trans[prev * states + next]
+                    + log_emit[(t + 1) * states + next]
+                    + beta[(t + 1) * states + next]
+                    - log_z)
+                    .exp();
+                g_theta[hmm.trans_offset + prev * states + next] +=
+                    xi / theta[hmm.trans_offset + prev * states + next];
             }
         }
     }
-
-    for state_idx in 0..states {
-        let prob = theta[hmm.pi_offset + state_idx];
-        g_theta[hmm.pi_offset + state_idx] += grad_alpha[state_idx] / prob;
+    for t in 0..time_len {
+        let yt = hmm.y[t];
+        for s in 0..states {
+            let gamma = (alpha[t * states + s] + beta[t * states + s] - log_z).exp();
+            if gamma == 0.0 {
+                continue;
+            }
+            let mu = theta[hmm.mu_offset + s];
+            let sd = hmm.sigma.eval(theta, s);
+            let z = (yt - mu) / sd;
+            if z != 0.0 {
+                g_theta[hmm.mu_offset + s] += gamma * (z / sd);
+            }
+            hmm.sigma.add_grad(s, gamma * (z * z - 1.0) / sd, g_theta);
+        }
     }
-    for entry in 0..(states * states) {
-        let prob = theta[hmm.trans_offset + entry];
-        g_theta[hmm.trans_offset + entry] += grad_log_trans[entry] / prob;
-    }
-
     Ok(log_z)
 }
 
@@ -287,6 +386,11 @@ fn sample_categorical_log_probs(log_probs: &[f64], rng: &mut Substream) -> usize
     weights.len().saturating_sub(1)
 }
 
+/// Forward filtering, backward sampling.
+///
+/// [`Bundle`] keeps its filtered probabilities to itself, and which recursion it uses depends on
+/// the weights and the CPU. A path must depend on `theta` and the seed alone, so this filters on
+/// logarithms, one uniform per step from the last to the first.
 pub(super) fn ffbs_sample(
     hmm: &HmmBlock,
     theta: &[f64],
@@ -306,9 +410,8 @@ pub(super) fn ffbs_sample(
     for state_idx in 0..states {
         let mu = theta[hmm.mu_offset + state_idx];
         let sd = hmm.sigma.eval(theta, state_idx);
-        let diff = hmm.y[0] - mu;
-        alpha_buf[state_idx] =
-            log_pi[state_idx] - HALF_LN_2PI - sd.ln() - 0.5 * diff * diff / (sd * sd);
+        let z = (hmm.y[0] - mu) / sd;
+        alpha_buf[state_idx] = log_pi[state_idx] - HALF_LN_2PI - sd.ln() - 0.5 * z * z;
     }
 
     for step in 1..time_len {
@@ -323,9 +426,8 @@ pub(super) fn ffbs_sample(
             let lse = log_sum_exp(&scratch);
             let mu = theta[hmm.mu_offset + next_s];
             let sd = hmm.sigma.eval(theta, next_s);
-            let diff = obs_val - mu;
-            alpha_buf[curr_off + next_s] =
-                lse - HALF_LN_2PI - sd.ln() - 0.5 * diff * diff / (sd * sd);
+            let z = (obs_val - mu) / sd;
+            alpha_buf[curr_off + next_s] = lse - HALF_LN_2PI - sd.ln() - 0.5 * z * z;
         }
     }
 

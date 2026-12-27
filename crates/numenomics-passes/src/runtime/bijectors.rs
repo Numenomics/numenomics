@@ -44,7 +44,13 @@ impl VarBijector {
                 let mut log_jac = 0.0;
                 for (&ui, xi) in u.iter().zip(x_out.iter_mut()) {
                     *xi = lo + ui.exp();
+                    if !xi.is_finite() {
+                        return Err("LowerExp forward overflowed".into());
+                    }
                     log_jac += ui;
+                }
+                if !log_jac.is_finite() {
+                    return Err("LowerExp forward produced non-finite log-Jacobian".into());
                 }
                 Ok(log_jac)
             }
@@ -52,7 +58,13 @@ impl VarBijector {
                 let mut log_jac = 0.0;
                 for (&ui, xi) in u.iter().zip(x_out.iter_mut()) {
                     *xi = hi - ui.exp();
+                    if !xi.is_finite() {
+                        return Err("UpperNegExp forward overflowed".into());
+                    }
                     log_jac += ui;
+                }
+                if !log_jac.is_finite() {
+                    return Err("UpperNegExp forward produced non-finite log-Jacobian".into());
                 }
                 Ok(log_jac)
             }
@@ -64,7 +76,12 @@ impl VarBijector {
                 let ln_width = width.ln();
                 let mut log_jac = 0.0;
                 for (&val, xi) in u.iter().zip(x_out.iter_mut()) {
-                    *xi = lo + width * sigmoid(val);
+                    // Measure from the nearer bound, so the distance to it is never absorbed.
+                    *xi = if val <= 0.0 {
+                        lo + width * sigmoid(val)
+                    } else {
+                        hi - width * sigmoid(-val)
+                    };
                     log_jac += ln_width - softplus(-val) - softplus(val);
                 }
                 Ok(log_jac)
@@ -118,7 +135,7 @@ impl VarBijector {
             }
             Self::IntervalLogit(lo, hi) => {
                 let width = hi - lo;
-                if width <= 0.0 {
+                if width <= 0.0 || !width.is_finite() {
                     return Err("interval bijector requires hi > lo".into());
                 }
                 for (&xi, ui) in x.iter().zip(u_out.iter_mut()) {
@@ -127,8 +144,7 @@ impl VarBijector {
                             "IntervalLogit inverse: value {xi} outside ({lo}, {hi})"
                         ));
                     }
-                    let prob = (xi - lo) / width;
-                    *ui = (prob / (1.0 - prob)).ln();
+                    *ui = (xi - lo).ln() - (hi - xi).ln();
                 }
                 Ok(())
             }
@@ -149,33 +165,49 @@ impl VarBijector {
         }
     }
 
-    pub(super) fn vjp(self, u: &[f64], x: &[f64], grad_x: &[f64], grad_u_out: &mut [f64]) {
+    /// Pullback `DT(u)^T grad_x + d(log|det DT(u)|)/du`.
+    pub(super) fn vjp(self, u: &[f64], grad_x: &[f64], grad_u_out: &mut [f64]) {
+        self.pullback(1.0, u, grad_x, grad_u_out);
+    }
+
+    /// Pure Jacobian pullback `DT(u)^T grad_x` WITHOUT adding `d(log|det DT(u)|)/du`
+    /// (used in hybrid mode where `CompiledDensity` already includes Pass 6 bijector Jacobians).
+    pub(super) fn vjp_no_jac(self, u: &[f64], grad_x: &[f64], grad_u_out: &mut [f64]) {
+        if grad_x.iter().all(|&g| g == 0.0) {
+            grad_u_out.fill(0.0);
+            return;
+        }
+        self.pullback(0.0, u, grad_x, grad_u_out);
+    }
+
+    /// `DT(u)^T grad_x + jac * d(log|det DT(u)|)/du`.
+    fn pullback(self, jac: f64, u: &[f64], grad_x: &[f64], grad_u_out: &mut [f64]) {
         match self {
             Self::Identity => {
                 grad_u_out.copy_from_slice(grad_x);
             }
             Self::LowerExp(_) => {
                 for ((&ui, &gx), gu) in u.iter().zip(grad_x).zip(grad_u_out.iter_mut()) {
-                    *gu = gx * ui.exp() + 1.0;
+                    *gu = if gx == 0.0 { jac } else { gx * ui.exp() + jac };
                 }
             }
             Self::UpperNegExp(_) => {
                 for ((&ui, &gx), gu) in u.iter().zip(grad_x).zip(grad_u_out.iter_mut()) {
-                    *gu = -gx * ui.exp() + 1.0;
+                    *gu = if gx == 0.0 { jac } else { -gx * ui.exp() + jac };
                 }
             }
             Self::IntervalLogit(lo, hi) => {
                 let width = hi - lo;
                 for ((&ui, &gx), gu) in u.iter().zip(grad_x).zip(grad_u_out.iter_mut()) {
-                    let sig = sigmoid(ui);
-                    *gu = gx * width * sig * (1.0 - sig) + (1.0 - 2.0 * sig);
+                    *gu = gx * width * sigmoid(ui) * sigmoid(-ui) + jac * (-0.5 * ui).tanh();
                 }
             }
-            Self::OrderedExp { dim } => ordered_vjp(dim, u, grad_x, grad_u_out),
+            Self::OrderedExp { dim } => ordered_vjp(jac, dim, u, grad_x, grad_u_out),
             Self::Simplex { rows, dim } => {
                 let u_row = dim.saturating_sub(1);
                 for row in 0..rows {
                     simplex_vjp(
+                        jac,
                         dim,
                         &u[row * u_row..(row + 1) * u_row],
                         &grad_x[row * dim..(row + 1) * dim],
@@ -184,23 +216,7 @@ impl VarBijector {
                 }
             }
             Self::ZeroSum { dim } => zero_sum_transpose(dim, grad_x, grad_u_out),
-            Self::CholCorr { dim } => chol_corr_vjp(dim, u, x, grad_x, grad_u_out),
-        }
-    }
-
-    /// Pure Jacobian pullback `DT(u)^T grad_x` WITHOUT adding `d(log|det DT(u)|)/du`
-    /// (used in hybrid mode where `CompiledDensity` already includes Pass 6 bijector Jacobians).
-    pub(super) fn vjp_no_jac(self, u: &[f64], x: &[f64], grad_x: &[f64], grad_u_out: &mut [f64]) {
-        if grad_x.iter().all(|&g| g == 0.0) {
-            grad_u_out.fill(0.0);
-            return;
-        }
-        self.vjp(u, x, grad_x, grad_u_out);
-        let zeros = vec![0.0_f64; grad_x.len()];
-        let mut jac_grad = vec![0.0_f64; grad_u_out.len()];
-        self.vjp(u, x, &zeros, &mut jac_grad);
-        for (gu, jg) in grad_u_out.iter_mut().zip(&jac_grad) {
-            *gu -= *jg;
+            Self::CholCorr { dim } => chol_corr_vjp(jac, dim, u, grad_x, grad_u_out),
         }
     }
 }
@@ -307,17 +323,47 @@ fn ordered_inverse(dim: usize, x: &[f64], u_out: &mut [f64]) -> Result<(), Strin
     Ok(())
 }
 
-fn ordered_vjp(dim: usize, u: &[f64], grad_x: &[f64], grad_u_out: &mut [f64]) {
+/// Neumaier's compensated sum: large terms that cancel leave the small ones intact.
+#[derive(Clone, Copy, Default)]
+struct CompensatedSum {
+    sum: f64,
+    lost: f64,
+}
+
+impl CompensatedSum {
+    fn add(&mut self, x: f64) {
+        let sum = self.sum + x;
+        self.lost += if self.sum.abs() >= x.abs() {
+            (self.sum - sum) + x
+        } else {
+            (x - sum) + self.sum
+        };
+        self.sum = sum;
+    }
+
+    fn value(self) -> f64 {
+        self.sum + self.lost
+    }
+}
+
+fn ordered_vjp(jac: f64, dim: usize, u: &[f64], grad_x: &[f64], grad_u_out: &mut [f64]) {
     if dim == 0 {
         return;
     }
-    let mut suffix = 0.0;
+    let mut suffix = CompensatedSum::default();
     for idx in (1..dim).rev() {
-        suffix += grad_x[idx];
-        grad_u_out[idx] = suffix * u[idx].exp() + 1.0;
+        suffix.add(grad_x[idx]);
+        grad_u_out[idx] = suffix.value() * u[idx].exp() + jac;
     }
-    suffix += grad_x[0];
-    grad_u_out[0] = suffix;
+    suffix.add(grad_x[0]);
+    grad_u_out[0] = suffix.value();
+}
+
+/// Stick `idx` of a `dim`-simplex has logit `u[idx] - simplex_shift(dim, idx)`, which puts the
+/// uniform simplex at `u = 0`.
+#[allow(clippy::cast_precision_loss)]
+fn simplex_shift(dim: usize, idx: usize) -> f64 {
+    ((dim - 1 - idx) as f64).ln()
 }
 
 fn simplex_forward(dim: usize, u: &[f64], x_out: &mut [f64]) -> Result<f64, String> {
@@ -328,21 +374,19 @@ fn simplex_forward(dim: usize, u: &[f64], x_out: &mut [f64]) -> Result<f64, Stri
         x_out[0] = 1.0;
         return Ok(0.0);
     }
-    let k_minus_1 = dim - 1;
-    let mut rem = 1.0;
+    // Break sticks in log space: `1 - stick` is never formed by subtraction, so an entry
+    // vanishes only when it underflows.
     let mut log_rem = 0.0;
     let mut log_jac = 0.0;
-    for idx in 0..k_minus_1 {
-        #[allow(clippy::cast_precision_loss)]
-        let shift = ((k_minus_1 - idx) as f64).ln();
-        let shifted = u[idx] - shift;
-        let stick = sigmoid(shifted);
-        x_out[idx] = rem * stick;
-        log_jac += log_rem - softplus(-shifted) - softplus(shifted);
-        log_rem -= softplus(shifted);
-        rem *= 1.0 - stick;
+    for (idx, (&ui, xi)) in u.iter().zip(x_out.iter_mut()).enumerate() {
+        let shifted = ui - simplex_shift(dim, idx);
+        let log_stick = -softplus(-shifted);
+        let log_one_sub = -softplus(shifted);
+        *xi = (log_rem + log_stick).exp();
+        log_jac += log_rem + log_stick + log_one_sub;
+        log_rem += log_one_sub;
     }
-    x_out[k_minus_1] = rem;
+    x_out[dim - 1] = log_rem.exp();
     if x_out.iter().any(|v| !v.is_finite()) || !log_jac.is_finite() {
         return Err("Simplex forward produced non-finite value".into());
     }
@@ -363,50 +407,37 @@ fn simplex_inverse(dim: usize, x: &[f64], u_out: &mut [f64]) -> Result<(), Strin
     if (sum - 1.0).abs() > 1e-6 {
         return Err(format!("Simplex inverse: sum={sum} != 1.0"));
     }
-    let k_minus_1 = dim - 1;
-    let mut rem = 1.0;
-    for idx in 0..k_minus_1 {
-        let stick = x[idx] / rem;
-        if stick <= 0.0 || stick >= 1.0 || !stick.is_finite() {
-            return Err(format!(
-                "Simplex inverse: invalid stick proportion {stick} at index {idx}"
-            ));
-        }
-        #[allow(clippy::cast_precision_loss)]
-        let shift = ((k_minus_1 - idx) as f64).ln();
-        u_out[idx] = (stick / (1.0 - stick)).ln() + shift;
-        rem *= 1.0 - stick;
+    // The mass left after stick `idx` is a sum of positive entries, not `1 - x[0] - ..`.
+    let mut rem_next = x[dim - 1];
+    for idx in (0..dim - 1).rev() {
+        u_out[idx] = x[idx].ln() - rem_next.ln() + simplex_shift(dim, idx);
+        rem_next += x[idx];
     }
     Ok(())
 }
 
-fn simplex_vjp(dim: usize, u: &[f64], grad_x: &[f64], grad_u_out: &mut [f64]) {
+fn simplex_vjp(jac: f64, dim: usize, u: &[f64], grad_x: &[f64], grad_u_out: &mut [f64]) {
     if dim <= 1 {
         return;
     }
-    let k_minus_1 = dim - 1;
-    let mut rems = Vec::with_capacity(k_minus_1);
-    let mut sticks = Vec::with_capacity(k_minus_1);
-    let mut rem = 1.0;
-    for (idx, &u_val) in u.iter().enumerate().take(k_minus_1) {
-        #[allow(clippy::cast_precision_loss)]
-        let shift = ((k_minus_1 - idx) as f64).ln();
-        let stick = sigmoid(u_val - shift);
-        rems.push(rem);
-        sticks.push(stick);
-        rem *= 1.0 - stick;
+    let mut log_rems = Vec::with_capacity(dim - 1);
+    let mut log_rem = 0.0;
+    for (idx, &ui) in u.iter().enumerate() {
+        log_rems.push(log_rem);
+        log_rem -= softplus(ui - simplex_shift(dim, idx));
     }
-    let mut grad_rem = grad_x[k_minus_1];
-    let mut grad_log_rem = 0.0;
-    for idx in (0..k_minus_1).rev() {
-        let stick = sticks[idx];
-        let rem_k = rems[idx];
+    let mut grad_rem = grad_x[dim - 1];
+    // Number of later sticks, whose log-Jacobian terms each contain this `log(1 - stick)`.
+    let mut later = 0.0;
+    for (idx, &log_rem) in log_rems.iter().enumerate().rev() {
+        let shifted = u[idx] - simplex_shift(dim, idx);
+        let stick = sigmoid(shifted);
+        let one_sub_stick = sigmoid(-shifted);
         let gx = grad_x[idx];
-        let grad_stick = rem_k * (gx - grad_rem);
-        grad_u_out[idx] =
-            grad_stick * stick * (1.0 - stick) + (1.0 - 2.0 * stick) - grad_log_rem * stick;
-        grad_rem = grad_rem * (1.0 - stick) + gx * stick;
-        grad_log_rem += 1.0;
+        grad_u_out[idx] = log_rem.exp() * (gx - grad_rem) * stick * one_sub_stick
+            + jac * ((-0.5 * shifted).tanh() - later * stick);
+        grad_rem = grad_rem * one_sub_stick + gx * stick;
+        later += 1.0;
     }
 }
 
@@ -434,7 +465,10 @@ fn zero_sum_transpose(dim: usize, vec_x: &[f64], out_u: &mut [f64]) {
         prefix += vec_x[idx];
         #[allow(clippy::cast_precision_loss)]
         let mult = (idx + 1) as f64;
-        out_u[idx] = (prefix - mult * vec_x[idx + 1]) / (mult * (mult + 1.0)).sqrt();
+        // Scale before subtracting: `mult * vec_x[idx + 1]` can overflow although the result
+        // does not.
+        let scale = (mult * (mult + 1.0)).sqrt();
+        out_u[idx] = prefix / scale - (mult / scale) * vec_x[idx + 1];
     }
 }
 
@@ -445,19 +479,47 @@ fn zero_sum_inverse(dim: usize, x: &[f64], u_out: &mut [f64]) -> Result<(), Stri
     if x.iter().any(|v| !v.is_finite()) {
         return Err("ZeroSum inverse: non-finite entry".into());
     }
-    let sum: f64 = x.iter().sum();
-    if sum.abs() > 1e-6 {
+    let mut total = CompensatedSum::default();
+    let mut max = 0.0_f64;
+    for &xi in x {
+        total.add(xi);
+        max = max.max(xi.abs());
+    }
+    let sum = total.value();
+    // Entries that are zero-sum up to their own rounding must be accepted at any magnitude.
+    #[allow(clippy::cast_precision_loss)]
+    let rounding = 4.0 * (dim as f64) * f64::EPSILON * max;
+    if sum.is_nan() || sum.abs() > rounding.max(1e-6) {
         return Err(format!("ZeroSum inverse: sum={sum} != 0.0"));
     }
     zero_sum_transpose(dim, x, u_out);
     Ok(())
 }
 
-fn log1m_tanh_sq(u: f64) -> f64 {
+/// `sech(u) = sqrt(1 - tanh(u)^2)`, positive until it underflows near `|u| = 745`.
+fn sech(u: f64) -> f64 {
     let abs_u = u.abs();
-    2.0 * (LN_2 - abs_u - (-2.0 * abs_u).exp().ln_1p())
+    2.0 * (-abs_u).exp() / (1.0 + (-2.0 * abs_u).exp())
 }
 
+/// `ln sech(u)`, finite wherever `u` is.
+fn log_sech(u: f64) -> f64 {
+    let abs_u = u.abs();
+    if abs_u < 0.5 {
+        // The terms below cancel towards `u = 0`.
+        let z = u.tanh();
+        return 0.5 * (-z * z).ln_1p();
+    }
+    LN_2 - abs_u - (-2.0 * abs_u).exp().ln_1p()
+}
+
+/// Weight of `ln sech(u)` in the log-Jacobian for the entry at `(row, col)`.
+#[allow(clippy::cast_precision_loss)]
+const fn chol_corr_weight(row: usize, col: usize) -> f64 {
+    2.0 + (row - 1 - col) as f64
+}
+
+/// Row `row` is `[tanh(u_0), tanh(u_1) s_1, .., s_row]` with `s_c = prod_{m < c} sech(u_m)`.
 fn chol_corr_forward(dim: usize, u: &[f64], mat_out: &mut [f64]) -> Result<f64, String> {
     if dim == 0 {
         return Err("CholCorr requires dim >= 1".into());
@@ -467,18 +529,15 @@ fn chol_corr_forward(dim: usize, u: &[f64], mat_out: &mut [f64]) -> Result<f64, 
     let mut u_idx = 0usize;
     let mut log_jac = 0.0;
     for row in 1..dim {
-        let mut rem_sq = 1.0_f64;
+        let mut sqrt_rem = 1.0_f64;
         for col in 0..row {
             let u_val = u[u_idx];
-            let z_val = u_val.tanh();
-            mat_out[row * dim + col] = z_val * rem_sq.sqrt();
-            #[allow(clippy::cast_precision_loss)]
-            let coeff = 1.0 + 0.5 * ((row - 1 - col) as f64);
-            log_jac += coeff * log1m_tanh_sq(u_val);
-            rem_sq *= 1.0 - z_val * z_val;
+            mat_out[row * dim + col] = u_val.tanh() * sqrt_rem;
+            log_jac += chol_corr_weight(row, col) * log_sech(u_val);
+            sqrt_rem *= sech(u_val);
             u_idx += 1;
         }
-        mat_out[row * dim + row] = rem_sq.sqrt();
+        mat_out[row * dim + row] = sqrt_rem;
     }
     if mat_out.iter().any(|v| !v.is_finite()) || !log_jac.is_finite() {
         return Err("CholCorr forward produced non-finite value".into());
@@ -500,9 +559,10 @@ fn chol_corr_inverse(dim: usize, mat: &[f64], u_out: &mut [f64]) -> Result<(), S
             ));
         }
     }
-    let mut u_idx = 0usize;
+    let mut u_offset = 0usize;
     for row in 1..dim {
-        if mat[row * dim + row] <= 0.0 || !mat[row * dim + row].is_finite() {
+        let diag = mat[row * dim + row];
+        if diag <= 0.0 || !diag.is_finite() {
             return Err(format!(
                 "CholCorr inverse: non-positive diagonal at row {row}"
             ));
@@ -514,48 +574,62 @@ fn chol_corr_inverse(dim: usize, mat: &[f64], u_out: &mut [f64]) -> Result<(), S
                 ));
             }
         }
-        let mut rem_sq = 1.0_f64;
-        for col in 0..row {
-            let z_val = mat[row * dim + col] / rem_sq.sqrt();
-            if z_val.abs() >= 1.0 || !z_val.is_finite() {
+        // `tanh(20)` rounds to 1, so `atanh(entry / s_col)` cannot recover `u = 20`. On a row of
+        // unit norm `s_(col+1)` is also the norm of all later entries, and
+        // `entry / s_(col+1) = tanh(u) / sech(u) = sinh(u)`.
+        let mut tail_norm = diag;
+        for col in (0..row).rev() {
+            let entry = mat[row * dim + col];
+            let ratio = entry / tail_norm;
+            let u_val = if ratio.is_finite() {
+                ratio.asinh()
+            } else {
+                // For `|entry / tail_norm| > f64::MAX` (subnormal `tail_norm` at `|u| in [710.5, 745.1]`),
+                // `asinh(x) = sign(x) * (ln 2 + ln |x|) + O(x^-2)` is exact in f64.
+                entry.signum() * (LN_2 + entry.abs().ln() - tail_norm.ln())
+            };
+            if !u_val.is_finite() {
                 return Err(format!(
-                    "CholCorr inverse: invalid partial correlation {z_val} at ({row}, {col})"
+                    "CholCorr inverse: invalid partial correlation at ({row}, {col})"
                 ));
             }
-            u_out[u_idx] = z_val.atanh();
-            rem_sq *= 1.0 - z_val * z_val;
-            u_idx += 1;
+            u_out[u_offset + col] = u_val;
+            tail_norm = tail_norm.hypot(entry);
         }
+        if (tail_norm - 1.0).abs() > 1e-6 {
+            return Err(format!(
+                "CholCorr inverse: row {row} has norm {tail_norm} != 1.0"
+            ));
+        }
+        u_offset += row;
     }
     Ok(())
 }
 
-fn chol_corr_vjp(dim: usize, u: &[f64], mat: &[f64], grad_mat: &[f64], grad_u_out: &mut [f64]) {
-    let mut row_u_offset = 0usize;
+/// Reverse sweep through the running product `s_c`. Nothing is divided by the diagonal or by a
+/// prefix, so rows with a vanishing diagonal keep finite gradients.
+fn chol_corr_vjp(jac: f64, dim: usize, u: &[f64], grad_mat: &[f64], grad_u_out: &mut [f64]) {
+    let mut prefixes = Vec::with_capacity(dim);
+    let mut u_offset = 0usize;
     for row in 1..dim {
-        let mut rem_sqs = Vec::with_capacity(row);
-        let mut zs = Vec::with_capacity(row);
-        let mut rem_sq = 1.0_f64;
-        for col in 0..row {
-            let z_val = u[row_u_offset + col].tanh();
-            rem_sqs.push(rem_sq);
-            zs.push(z_val);
-            rem_sq *= 1.0 - z_val * z_val;
+        let u_row = &u[u_offset..u_offset + row];
+        prefixes.clear();
+        let mut sqrt_rem = 1.0_f64;
+        for &u_val in u_row {
+            let sech_u = sech(u_val);
+            prefixes.push((sqrt_rem, sech_u));
+            sqrt_rem *= sech_u;
         }
-        let diag = mat[row * dim + row];
-        let mut grad_rem_sq = 0.5 * grad_mat[row * dim + row] / diag;
-        for col in (0..row).rev() {
-            let z_val = zs[col];
-            let rem_k = rem_sqs[col];
-            let sqrt_rem = rem_k.sqrt();
-            let one_minus_z2 = 1.0 - z_val * z_val;
+        // Adjoint of `s_(col + 1)`.
+        let mut grad_s = grad_mat[row * dim + row];
+        for (col, &(s_c, sech_u)) in prefixes.iter().enumerate().rev() {
+            let z_val = u_row[col].tanh();
             let grad_entry = grad_mat[row * dim + col];
-            let grad_z = grad_entry * sqrt_rem - 2.0 * z_val * rem_k * grad_rem_sq;
-            #[allow(clippy::cast_precision_loss)]
-            let coeff = 1.0 + 0.5 * ((row - 1 - col) as f64);
-            grad_u_out[row_u_offset + col] = grad_z * one_minus_z2 - 2.0 * coeff * z_val;
-            grad_rem_sq = grad_rem_sq * one_minus_z2 + 0.5 * grad_entry * z_val / sqrt_rem;
+            grad_u_out[u_offset + col] = grad_entry * s_c * sech_u * sech_u
+                - grad_s * z_val * s_c * sech_u
+                - jac * chol_corr_weight(row, col) * z_val;
+            grad_s = grad_s * sech_u + grad_entry * z_val;
         }
-        row_u_offset += row;
+        u_offset += row;
     }
 }
