@@ -87,15 +87,31 @@ fn tail_student_t3(x: f64) -> f64 {
     if ax >= 1e50 {
         // For |x| >= 1e50, s^2 = 3 / x^2 <= 3e-100 so the series reduces to (2*sqrt(3)/pi) / |x|^3
         // to >100 decimal digits. Scale |x| by an exact power of 2 (2^-300) so `1 / x_s^3` stays
-        // normal in double-double arithmetic, then apply a single exact exponent shift (2^-900)
-        // to avoid subnormal double-rounding across [1e100, 1e108].
+        // normal in double-double arithmetic, then apply an exact exponent shift (2^-900) and
+        // resolve subnormal midpoint ties with `res.1` to eliminate double rounding across
+        // [1e100, 1e108].
         const SCALE_UP: f64 = f64::from_bits(0x2d30_0000_0000_0000); // 2^-300
         const SCALE_DOWN: f64 = f64::from_bits(0x07b0_0000_0000_0000); // 2^-900
+        const INV_SCALE_DOWN: f64 = f64::from_bits(0x7830_0000_0000_0000); // 2^+900
+        const SUBNORMAL_HALF_STEP: f64 = f64::from_bits(0x3500_0000_0000_0000); // 2^-175 = 0.5 * 2^-1074 * 2^900
+        if ax >= 1e108 {
+            return 0.0;
+        }
         let inv = dd_div((1.0, 0.0), (ax * SCALE_UP, 0.0));
         let inv2 = dd_mul(inv, inv);
         let inv3 = dd_mul(inv, inv2);
         let res = dd_mul(TWO_SQRT3_OVER_PI_DD, inv3);
-        return (res.0 * SCALE_DOWN).max(0.0);
+        let y = (res.0 * SCALE_DOWN).max(0.0);
+        if y <= f64::MIN_POSITIVE {
+            let diff = res.0 - y * INV_SCALE_DOWN;
+            if diff == SUBNORMAL_HALF_STEP && res.1 > 0.0 {
+                return y.next_up();
+            }
+            if diff == -SUBNORMAL_HALF_STEP && res.1 < 0.0 {
+                return y.next_down();
+            }
+        }
+        return y;
     }
     let t = dd_mul((ax, 0.0), INV_SQRT3_DD);
     if t.0 <= 0.5 {
@@ -768,9 +784,14 @@ mod fast_runtime_tests {
             (TailEvaluator::new(Some(1e23)).eval(1.0) - normal_cdf(-1.0)).abs() < 1e-15,
             "t(1e23) at x=1.0 must match normal tail to machine precision"
         );
-        // Subnormal t(3) far tail must round cleanly to <= 0.5 ULP across [1e100, 1e108].
+        // Subnormal t(3) far tail must round cleanly to <= 0.5 ULP across [1e100, 1e108],
+        // including exact subnormal midpoint ties broken by `res.1`.
         assert_eq!(tail(8.8e107, Some(3.0)), 0.0);
         assert_eq!(tail(4.45e102, Some(3.0)).to_bits(), 0x0008_ff6f_bad9_d806);
+        assert_eq!(
+            tail(4.450_000_000_000_003e102, Some(3.0)).to_bits(),
+            0x0008_ff6f_bad9_d801
+        );
         // Normal df with huge x must match exact asymptotic decay without overflowing x^2.
         let eval_25 = TailEvaluator::new(Some(2.5));
         let tail_1e10 = eval_25.eval(1e10);
