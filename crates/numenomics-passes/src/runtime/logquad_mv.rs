@@ -24,12 +24,30 @@
 //! scale is tiny and which is correlated with another.
 
 use super::BoundData;
+use super::logquad_scalar::{ObsScale, bind_index_map, bind_obs_scale};
+use super::priors::{ScalarParamRef, resolve_scalar_expr};
 use crate::logquad_mv::BlockDiagMvElimination;
+use crate::logquad_nc::BlockDiagNcMvElimination;
 use crate::plan::{CompiledPlan, resolve_dim_len_checked};
+use numenomics_cert::ObsIndexSpec;
 use numenomics_core::rng::Substream;
 use numenomics_core::special::HALF_LN_2PI;
 use numenomics_model::{FaultKind, Outcome, SourceSpan, VarId};
 use std::collections::BTreeMap;
+
+/// Precomputed data-load sufficient statistics for one eliminated multivariate
+/// non-centered multi-block `BlockDiag(k)` block (`K >= 2` coupled `z_r[g] ~ normal(0, 1)`).
+#[derive(Debug, Clone)]
+pub(super) struct BlockDiagNcMvStats {
+    pub(super) eliminated_names: Vec<String>,
+    group_count: usize,
+    feature_dim: usize,
+    data: CompressedGroups,
+    prior_means: Vec<ScalarParamRef>,
+    prior_sds: Vec<ScalarParamRef>,
+    obs_sd: ScalarParamRef,
+    known_log_scale: f64,
+}
 
 /// Precomputed data-load sufficient statistics for one eliminated multivariate
 /// `BlockDiag(k)` varying-slopes Gaussian block.
@@ -376,6 +394,44 @@ impl<'a> Workspace<'a> {
         })
     }
 
+    /// Hoists a strictly diagonal `L0 = diag(taus)` for non-centered multi-block elimination.
+    /// Allows any finite real `tau_r` (including zero and negative), requiring only `sigma > 0`.
+    #[inline(always)]
+    #[allow(clippy::inline_always, clippy::many_single_char_names)]
+    fn new_diagonal(k: usize, taus: &[f64], sigma: f64, buffer: &'a mut [f64]) -> Option<Self> {
+        let inv_sigma = 1.0 / sigma;
+        if sigma <= 0.0 || !sigma.is_finite() || !inv_sigma.is_finite() {
+            return None;
+        }
+        if taus.iter().any(|t| !t.is_finite()) {
+            return None;
+        }
+        let (l0, rest) = buffer.split_at_mut(k * k);
+        let (b, rest) = rest.split_at_mut(k * k);
+        let (cross, rest) = rest.split_at_mut(k * k);
+        let (top, rest) = rest.split_at_mut(k * (2 * k + 1));
+        let (row, rest) = rest.split_at_mut(2 * k + 1);
+        let (r, rest) = rest.split_at_mut(k);
+        let (z, rest) = rest.split_at_mut(k);
+        let d_mu = &mut rest[..k];
+        l0.fill(0.0);
+        for (idx, &tau) in taus.iter().enumerate() {
+            l0[idx * k + idx] = tau;
+        }
+        Some(Self {
+            k,
+            inv_sigma,
+            l0,
+            b,
+            r,
+            top,
+            row,
+            z,
+            d_mu,
+            cross,
+        })
+    }
+
     /// Solves group `g`: sets `U`, `z`, `d_mu` and `cross`.
     ///
     /// Carries `I_K` in columns `k+1..2k+1` so the rotated bottom block holds `[ -V | rho | Q22^T ]`.
@@ -669,6 +725,287 @@ pub(super) fn mv_conditional_moments(
                     .map(|m| r[m * (k + 1) + i] * w.inv_sigma * (r[m * (k + 1) + j] * w.inv_sigma))
                     .sum();
                 precision[i * k + j] = prior + data;
+            }
+        }
+        if mean.iter().chain(&precision).any(|v| !v.is_finite()) {
+            return Err(format!("posterior precision is not finite for group {g}"));
+        }
+        out.push((mean, precision));
+    }
+    Ok(out)
+}
+
+#[allow(clippy::too_many_lines)]
+pub(super) fn bind_nc_mv_block(
+    nc_mv: &BlockDiagNcMvElimination,
+    plan: &CompiledPlan,
+    var_c_offset_map: &BTreeMap<VarId, usize>,
+    data: &BoundData,
+) -> Result<BlockDiagNcMvStats, String> {
+    let group_count = resolve_dim_len_checked(&plan.model, nc_mv.group_dim, &data.dim_sizes)?;
+    let feature_dim = nc_mv.terms.len();
+    let group_idx = match &nc_mv.obs_index {
+        ObsIndexSpec::DirectPlate => (0..group_count).collect(),
+        ObsIndexSpec::IndexedMap { obs_dim, .. } => {
+            let obs_count = resolve_dim_len_checked(&plan.model, *obs_dim, &data.dim_sizes)?;
+            let im_name = nc_mv
+                .index_map_name
+                .as_deref()
+                .ok_or_else(|| "missing index map name".to_owned())?;
+            bind_index_map(data, im_name, obs_count, &nc_mv.group_dim_name, group_count)?
+        }
+    };
+    let obs_count = group_idx.len();
+
+    let y_raw = data
+        .reals
+        .get(&nc_mv.obs_var_name)
+        .ok_or_else(|| format!("missing observed data `{}`", nc_mv.obs_var_name))?;
+    if y_raw.len() != obs_count {
+        return Err(format!(
+            "observed `{}` len {} != plate dim `{}` len {obs_count}",
+            nc_mv.obs_var_name,
+            y_raw.len(),
+            nc_mv.obs_dim_name
+        ));
+    }
+
+    let scale = bind_obs_scale(
+        plan,
+        nc_mv.obs_sd,
+        nc_mv.group_dim,
+        &nc_mv.obs_index,
+        &group_idx,
+        group_count,
+        var_c_offset_map,
+        data,
+    )?;
+
+    let mut cov_cols: Vec<Option<&[f64]>> = Vec::with_capacity(feature_dim);
+    let mut eliminated_names = Vec::with_capacity(feature_dim);
+    let mut prior_means = Vec::with_capacity(feature_dim);
+    let mut prior_sds = Vec::with_capacity(feature_dim);
+
+    for term in &nc_mv.terms {
+        eliminated_names.push(term.eliminated_name.clone());
+        let mu_ref = match term.prior_mean {
+            Some(e) => resolve_scalar_expr(plan, e, var_c_offset_map, data)?,
+            None => ScalarParamRef::Const(0.0),
+        };
+        let sd_ref = match term.prior_sd {
+            Some(e) => resolve_scalar_expr(plan, e, var_c_offset_map, data)?,
+            None => ScalarParamRef::Const(1.0),
+        };
+        prior_means.push(mu_ref);
+        prior_sds.push(sd_ref);
+
+        let col = match &term.covariate_name {
+            Some(name) => {
+                let vals = data
+                    .reals
+                    .get(name)
+                    .ok_or_else(|| format!("missing covariate data `{name}`"))?;
+                if vals.len() != obs_count {
+                    return Err(format!(
+                        "covariate `{name}` len {} != {obs_count}",
+                        vals.len()
+                    ));
+                }
+                if let Some((i, &v)) = vals.iter().enumerate().find(|(_, v)| !v.is_finite()) {
+                    return Err(format!("non-finite entry {v} in covariate `{name}` at {i}"));
+                }
+                Some(vals.as_slice())
+            }
+            None => None,
+        };
+        cov_cols.push(col);
+    }
+
+    let mut x_mat = Vec::with_capacity(obs_count * feature_dim);
+    let mut y_vec = Vec::with_capacity(obs_count);
+    let mut known_log_scale = 0.0_f64;
+    for (obs_i, &yi) in y_raw.iter().enumerate() {
+        if !yi.is_finite() {
+            return Err(format!(
+                "non-finite entry in `{}` at {obs_i}",
+                nc_mv.obs_var_name
+            ));
+        }
+        let inv_se = match &scale {
+            ObsScale::Shared(_) => 1.0,
+            ObsScale::Known(sds) => {
+                known_log_scale += sds[obs_i].ln();
+                1.0 / sds[obs_i]
+            }
+        };
+        y_vec.push(yi * inv_se);
+        for col in &cov_cols {
+            let x_val = col.map_or(1.0, |c| c[obs_i]);
+            x_mat.push(x_val * inv_se);
+        }
+    }
+
+    Ok(BlockDiagNcMvStats {
+        eliminated_names,
+        group_count,
+        feature_dim,
+        data: CompressedGroups::new(feature_dim, group_count, &x_mat, &y_vec, &group_idx),
+        prior_means,
+        prior_sds,
+        obs_sd: match scale {
+            ObsScale::Shared(sd) => sd,
+            ObsScale::Known(_) => ScalarParamRef::Const(1.0),
+        },
+        known_log_scale,
+    })
+}
+
+/// Marginal log-density and exact gradient for a non-centered multi-block `BlockDiag(k)` block.
+pub(super) fn nc_mv_block_val_grad(
+    blk: &BlockDiagNcMvStats,
+    theta: &[f64],
+    g_theta: &mut [f64],
+    site: SourceSpan,
+) -> Result<f64, Outcome> {
+    const STACK: usize = workspace_len(STACK_DIM) + 4 * STACK_DIM;
+    let k = blk.feature_dim;
+    let mut stack = [0.0; STACK];
+    match k {
+        2 => nc_val_grad(2, blk, theta, g_theta, site, &mut stack),
+        3 => nc_val_grad(3, blk, theta, g_theta, site, &mut stack),
+        STACK_DIM => nc_val_grad(STACK_DIM, blk, theta, g_theta, site, &mut stack),
+        _ => {
+            let mut heap = vec![0.0; workspace_len(k) + 4 * k];
+            nc_val_grad(k, blk, theta, g_theta, site, &mut heap)
+        }
+    }
+}
+
+#[inline(always)]
+#[allow(clippy::inline_always, clippy::cast_precision_loss)]
+fn nc_val_grad(
+    k: usize,
+    blk: &BlockDiagNcMvStats,
+    theta: &[f64],
+    g_theta: &mut [f64],
+    site: SourceSpan,
+    buffer: &mut [f64],
+) -> Result<f64, Outcome> {
+    let (buffer, rest) = buffer.split_at_mut(workspace_len(k));
+    let (mu, rest) = rest.split_at_mut(k);
+    let (taus, rest) = rest.split_at_mut(k);
+    let (g_mu, g_tau) = rest[..2 * k].split_at_mut(k);
+    for r in 0..k {
+        mu[r] = blk.prior_means[r].eval(theta);
+        taus[r] = blk.prior_sds[r].eval(theta);
+        if !mu[r].is_finite() || !taus[r].is_finite() {
+            return Err(Outcome::OutsideSupport);
+        }
+        g_mu[r] = 0.0;
+        g_tau[r] = 0.0;
+    }
+    let sigma = blk.obs_sd.eval(theta);
+    let Some(mut w) = Workspace::new_diagonal(k, taus, sigma, buffer) else {
+        return Err(Outcome::OutsideSupport);
+    };
+
+    let mut count = 0.0;
+    let mut ln_det = 0.0;
+    let mut quad = 0.0;
+    let mut residuals = 0.0;
+    for (g, &n) in blk.data.n.iter().enumerate() {
+        if n == 0 {
+            continue;
+        }
+        let fit = w.solve(&blk.data, g, mu);
+        for i in 0..k {
+            let pivot = w.pivot(i);
+            if !pivot.is_finite() {
+                return Err(Outcome::Fault {
+                    site,
+                    kind: FaultKind::NonPositiveDefinite,
+                    message: format!("posterior precision is not finite for group {g}"),
+                });
+            }
+            ln_det += pivot.ln();
+            g_mu[i] += w.d_mu[i];
+            g_tau[i] += w.d_mu[i] * w.z[i] - w.cross[i * k + i];
+        }
+        let rss_root = blk.data.rss_norm[g] * w.inv_sigma;
+        let rss = rss_root * rss_root;
+        quad += rss + fit.quad;
+        residuals += rss + fit.fitted + fit.explained;
+        count += n as f64;
+    }
+
+    for r in 0..k {
+        blk.prior_means[r].add_grad(g_mu[r], g_theta);
+        blk.prior_sds[r].add_grad(g_tau[r], g_theta);
+    }
+    if count > 0.0 {
+        blk.obs_sd
+            .add_grad((residuals - count) * w.inv_sigma, g_theta);
+    }
+    let ln_sigma = sigma.ln();
+    Ok(-count * (HALF_LN_2PI + ln_sigma) - blk.known_log_scale - ln_det - 0.5 * quad)
+}
+
+/// Draws standardized `z_g = w.z + U^-1 eps` for every group `g` and scatters into
+/// one `Vec<f64>` of length `group_count` per eliminated variable `r in 0..K`.
+pub(super) fn reconstruct_nc_mv_block(
+    blk: &BlockDiagNcMvStats,
+    theta: &[f64],
+    rng: &mut Substream,
+) -> Result<Vec<Vec<f64>>, String> {
+    let k = blk.feature_dim;
+    let mu: Vec<f64> = blk.prior_means.iter().map(|p| p.eval(theta)).collect();
+    let taus: Vec<f64> = blk.prior_sds.iter().map(|p| p.eval(theta)).collect();
+    let sigma = blk.obs_sd.eval(theta);
+    let mut buffer = vec![0.0; workspace_len(k)];
+    let mut w = Workspace::new_diagonal(k, &taus, sigma, &mut buffer).ok_or(OUTSIDE_SUPPORT)?;
+    let mut per_var = vec![Vec::with_capacity(blk.group_count); k];
+    let mut z = vec![0.0; k];
+    for g in 0..blk.group_count {
+        w.solve(&blk.data, g, &mu);
+        for noise in &mut z {
+            *noise = rng.normal_f64();
+        }
+        w.solve_upper(&mut z);
+        for r in 0..k {
+            let val = w.z[r] + z[r];
+            if !val.is_finite() {
+                return Err("non-centered posterior precision is not finite".into());
+            }
+            per_var[r].push(val);
+        }
+    }
+    Ok(per_var)
+}
+
+/// Conditional mean `m_z(g)` and standardized precision `P_z(g) = U_g^T U_g` of every group `g`.
+pub(super) fn nc_mv_conditional_moments(
+    blk: &BlockDiagNcMvStats,
+    theta: &[f64],
+) -> Result<Vec<GroupMoments>, String> {
+    let k = blk.feature_dim;
+    let stride = 2 * k + 1;
+    let mu: Vec<f64> = blk.prior_means.iter().map(|p| p.eval(theta)).collect();
+    let taus: Vec<f64> = blk.prior_sds.iter().map(|p| p.eval(theta)).collect();
+    let sigma = blk.obs_sd.eval(theta);
+    let mut buffer = vec![0.0; workspace_len(k)];
+    let mut w = Workspace::new_diagonal(k, &taus, sigma, &mut buffer).ok_or(OUTSIDE_SUPPORT)?;
+    let mut out = Vec::with_capacity(blk.group_count);
+    for g in 0..blk.group_count {
+        w.solve(&blk.data, g, &mu);
+        let mean = w.z.to_vec();
+        let mut precision = vec![0.0; k * k];
+        for i in 0..k {
+            for j in 0..k {
+                let mut sum = 0.0;
+                for m in 0..=i.min(j) {
+                    sum += w.top[m * stride + i] * w.top[m * stride + j];
+                }
+                precision[i * k + j] = sum;
             }
         }
         if mean.iter().chain(&precision).any(|v| !v.is_finite()) {

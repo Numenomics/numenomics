@@ -440,28 +440,33 @@ fn unhandled_factors_and_modifiers_are_refused() {
         span: SourceSpan::SYNTHETIC,
     };
     let expr = ExprId(0);
-    // Unhandled factor kinds (`Table`, `LogQuad`) must still be refused loudly.
-    let mut with_table = clean.clone();
-    with_table
-        .post_constrained
-        .factors
-        .push(extra(FactorKind::Table {
-            finite_vars: Vec::new(),
-            logits: expr,
-        }));
+    // Unhandled factor kinds (`Table`, `LogQuad`) must still be refused loudly even on a plan
+    // whose certificate chain is valid (`optimize = 0`, `pre_density == post_constrained`).
+    let mut with_table = compile_plan(
+        &model,
+        CompileOptions {
+            optimize: 0,
+            certified: true,
+        },
+    )
+    .expect("optimize=0 plan");
+    let table_factor = extra(FactorKind::Table {
+        finite_vars: Vec::new(),
+        logits: expr,
+    });
+    with_table.pre_density.factors.push(table_factor.clone());
+    with_table.post_constrained.factors.push(table_factor);
     refused(with_table, "Table");
 
-    // Surviving `Potential` factors are now lowered through `CompiledDensity` (not skipped!).
-    // Adding `Potential(mu)` (`ExprId(0)` is `mu`) must shift log-density by exact `+mu`.
-    let mut with_potential = clean;
-    with_potential
-        .post_constrained
-        .factors
-        .push(extra(FactorKind::Potential {
-            expr,
-            scope: Vec::new(),
-            role: numenomics_model::PotentialRole::Raw,
-        }));
+    // Surviving `Potential` factors are lowered through `CompiledDensity` (not skipped!).
+    // Adding `potential(mu) += mu` must preserve Pass 4 certification and shift log-density by `+mu`.
+    let with_potential_src = HOMOSCEDASTIC.replace(
+        "mu ~ normal(0, 5)",
+        "mu ~ normal(0, 5)\n    potential(mu) += mu",
+    );
+    let with_potential_model = compile(&with_potential_src);
+    let with_potential = plan(&with_potential_model);
+    assert_eq!(with_potential.eliminations.len(), 1);
     let pot_post = ReducedPosterior::bind(with_potential, &data).expect("potential binds");
     let q = [1.25_f64, 0.2, -0.3];
     assert_close(
