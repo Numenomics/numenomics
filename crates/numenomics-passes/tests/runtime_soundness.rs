@@ -1316,3 +1316,180 @@ model lkj_lat[K] {
         );
     }
 }
+
+fn assert_scan_plate_parity(
+    src: &str,
+    entry: &str,
+    data: &BoundData,
+    ref_data: &DataEnv,
+    q: &[f64],
+    ref_params: &ParamEnv,
+    label: &str,
+) {
+    let reg = ModuleRegistry::new();
+    let model =
+        compile_source(src, &reg, Some(entry)).unwrap_or_else(|e| panic!("{label}: compile: {e}"));
+    let plan = compile_plan(&model, CompileOptions::default())
+        .unwrap_or_else(|e| panic!("{label}: plan: {e}"));
+    let post = ReducedPosterior::bind(plan, data).unwrap_or_else(|e| panic!("{label}: bind: {e}"));
+
+    let mut g = vec![0.0; q.len()];
+    let Outcome::Finite(compiled_lp) = post.evaluator().value_grad(q, &mut g) else {
+        panic!("{label}: CompiledDensity eval failed");
+    };
+    let Outcome::Finite(ref_lp) =
+        RefInterpreter::new(&model).eval_log_density(ref_data, ref_params)
+    else {
+        panic!("{label}: RefInterpreter eval failed");
+    };
+    assert!(
+        (compiled_lp - ref_lp).abs() < 1e-11,
+        "{label}: CompiledDensity={compiled_lp:.12} vs RefInterpreter={ref_lp:.12}"
+    );
+    let fd = fd_grad(&post, q, 1e-6);
+    for (i, (&ad, &fdv)) in g.iter().zip(&fd).enumerate() {
+        assert!(
+            (ad - fdv).abs() < 1e-6 * (1.0 + ad.abs()),
+            "{label}: grad[{i}] analytic={ad:.10} vs fd={fdv:.10}"
+        );
+    }
+}
+
+#[test]
+fn valid_submodel_scan_all_inside_same_dim_plate_matches_ref_and_compiled_density() {
+    let x = vec![1.0, 2.0, 3.0];
+    let y = vec![0.4, 1.8, 2.9];
+    let scale = 0.65_f64;
+
+    let data_xy = BoundData::new()
+        .with_dim("T", 3)
+        .with_reals("x", x.clone())
+        .with_reals("y", y.clone());
+    let ref_xy = DataEnv::new()
+        .with_dim("T", 3)
+        .with_reals("x", x)
+        .with_reals("y", y);
+    let params_scale = ParamEnv::new().with_real("scale", scale);
+
+    // 1. Submodel returning `scan_all u in S ...` directly, indexed as `r[t]` inside `plate t in T`.
+    let case1 = r"
+model cumsum[seq S](x: real[S], scale: real) {
+    return scan_all u in S init 0.0 with |acc| { acc + scale * x[u] }
+}
+
+model m1[seq T](x: real[T], y: real[T]) {
+    scale ~ normal(0.0, 2.0)
+    r = cumsum[T](x, scale)
+    plate t in T {
+        observe y[t] ~ normal(r[t], 1.0)
+    }
+}
+";
+    assert_scan_plate_parity(
+        case1,
+        "m1",
+        &data_xy,
+        &ref_xy,
+        &[scale],
+        &params_scale,
+        "submodel scan_all in plate",
+    );
+
+    // 2. Same plus an unrelated deterministic `z = r` (exercises Pass 0 expression caching).
+    let case2 = r"
+model cumsum[seq S](x: real[S], scale: real) {
+    return scan_all u in S init 0.0 with |acc| { acc + scale * x[u] }
+}
+
+model m2[seq T](x: real[T], y: real[T]) {
+    scale ~ normal(0.0, 2.0)
+    r = cumsum[T](x, scale)
+    z = r
+    plate t in T {
+        observe y[t] ~ normal(r[t], 1.0)
+    }
+    emit copy = z
+}
+";
+    assert_scan_plate_parity(
+        case2,
+        "m2",
+        &data_xy,
+        &ref_xy,
+        &[scale],
+        &params_scale,
+        "submodel scan_all in plate with z = r",
+    );
+}
+
+#[test]
+fn valid_implicit_plate_and_arg_scan_matches_ref_and_compiled_density() {
+    let x = vec![1.0, 2.0, 3.0];
+    let y = vec![0.4, 1.8, 2.9];
+    let scale = 0.65_f64;
+
+    // 3. Implicit plate lifting `x: real[T] ~ normal(scan u in T ..., 1)` over the same seq dim.
+    let case3 = r"
+model m3[seq T](w: real[T]) {
+    scale ~ normal(0.0, 2.0)
+    x: real[T] ~ normal(scan u in T init 0.0 with |acc| { acc + scale * w[u] }, 1.0)
+}
+";
+    let data_w = BoundData::new().with_dim("T", 3).with_reals("w", x.clone());
+    let ref_w = DataEnv::new().with_dim("T", 3).with_reals("w", x.clone());
+    let x_vals = vec![0.2, -0.5, 1.1];
+    let q3 = vec![scale, x_vals[0], x_vals[1], x_vals[2]];
+    let params3 = ParamEnv::new()
+        .with_real("scale", scale)
+        .with_reals("x", x_vals);
+    assert_scan_plate_parity(
+        case3,
+        "m3",
+        &data_w,
+        &ref_w,
+        &q3,
+        &params3,
+        "implicit lifted plate with scan arg",
+    );
+
+    // 4. `scan_all` passed directly as a submodel argument and used inside a `plate`.
+    let case4 = r"
+model observe_series[seq S](mu_series: real[S], y: real[S], bias: real) {
+    plate t in S {
+        observe y[t] ~ normal(bias + mu_series[t], 1.0)
+    }
+    return bias
+}
+
+model m4[seq T](x: real[T], y: real[T]) {
+    bias ~ normal(0.0, 2.0)
+    scale ~ normal(0.0, 2.0)
+    done = observe_series[T](
+        scan_all u in T init 0.0 with |acc| { acc + scale * x[u] },
+        y,
+        bias
+    )
+}
+";
+    let data_xy = BoundData::new()
+        .with_dim("T", 3)
+        .with_reals("x", x.clone())
+        .with_reals("y", y.clone());
+    let ref_xy = DataEnv::new()
+        .with_dim("T", 3)
+        .with_reals("x", x)
+        .with_reals("y", y);
+    let bias = -0.35_f64;
+    let params4 = ParamEnv::new()
+        .with_real("bias", bias)
+        .with_real("scale", scale);
+    assert_scan_plate_parity(
+        case4,
+        "m4",
+        &data_xy,
+        &ref_xy,
+        &[bias, scale],
+        &params4,
+        "scan_all passed as submodel argument",
+    );
+}

@@ -287,4 +287,73 @@ model hmm_trans[State](alpha: real[State]) {
         compile_source(trans_matrix, &reg, Some("hmm_trans"))
             .expect("simplex[State] ~ dirichlet inside plate State must compile");
     }
+
+    #[test]
+    fn rejects_return_escaping_plate_index_to_outer_plate() {
+        let reg = ModuleRegistry::new();
+        let escaping = r"
+model pick[S](x: real[S]) {
+    plate i in S {
+        a = x[i]
+        return a
+    }
+}
+
+model caller[K](x: real[K], y: real[K]) {
+    r = pick[K](x)
+    plate j in K {
+        observe y[j] ~ normal(r, 1)
+    }
+}
+";
+        let err = compile_source(escaping, &reg, Some("caller"))
+            .expect_err("must reject return escaping PlateIndex out of plate");
+        assert!(
+            matches!(
+                err,
+                CompileError::Lower(ref le)
+                    if le.message.contains("cannot escape plate index `i`")
+            ),
+            "unexpected error for escaping return inside plate: {err:?}"
+        );
+    }
+
+    #[test]
+    fn rejects_scalar_implicit_lifting_on_chol_corr_and_spd_with_tailored_hints() {
+        let reg = ModuleRegistry::new();
+
+        let bad_chol = r"
+model bad_chol[K]() {
+    v: chol_corr[K] ~ normal(0, 1)
+}
+";
+        let err = compile_source(bad_chol, &reg, Some("bad_chol"))
+            .expect_err("must reject chol_corr[K] ~ normal(0, 1) at compile time");
+        assert!(
+            matches!(
+                err,
+                CompileError::Lower(ref le)
+                    if le.message.contains("lkj_corr_chol")
+                        && !le.message.contains("K2: set")
+            ),
+            "expected tailored lkj_corr_chol hint for chol_corr, got: {err:?}"
+        );
+
+        let bad_spd = r"
+model bad_spd[K]() {
+    v: spd[K] ~ normal(0, 1)
+}
+";
+        let err = compile_source(bad_spd, &reg, Some("bad_spd"))
+            .expect_err("must reject spd[K] ~ normal(0, 1) at compile time");
+        assert!(
+            matches!(
+                err,
+                CompileError::Lower(ref le)
+                    if le.message.contains("SPD")
+                        && !le.message.contains("K2: set")
+            ),
+            "expected tailored SPD hint for spd, got: {err:?}"
+        );
+    }
 }

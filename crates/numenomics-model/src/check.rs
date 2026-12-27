@@ -2381,17 +2381,6 @@ impl<'a> Checker<'a> {
             );
         }
 
-        if active_plates.contains(&seq_dim) {
-            let dim_name = self.model.dim(seq_dim).map_or("?", |d| d.name.as_str());
-            self.err(
-                CheckErrorKind::PlateMismatch,
-                span,
-                format!(
-                    "Scan over `{dim_name}` ({seq_dim:?}) cannot be nested inside an active plate or scan over the same DimId"
-                ),
-            );
-        }
-
         let mut scan_plates = active_plates.to_vec();
         scan_plates.push(seq_dim);
         let body_ty = self.infer_expr(body, &scan_plates, false);
@@ -3011,87 +3000,6 @@ mod tests {
         assert!(
             check_model(&good).is_ok(),
             "Pass 0 must accept distinct nested plate dims [J, K]"
-        );
-    }
-
-    #[test]
-    fn rejects_programmatic_scan_over_active_plate_dim() {
-        let s = SourceSpan::SYNTHETIC;
-        let mut m = Model::new("nested_scan_same_dim", None, s);
-        let time = m.add_dim("Time", Size::Static(3), DimKind::Seq, s);
-        let x = m.add_var(
-            "x",
-            VarKind::Data,
-            Ty {
-                dtype: Dtype::Real,
-                dims: vec![time],
-                support: Support::Real,
-                stage: Stage::Data,
-            },
-            None,
-            s,
-        );
-        let carry = m.add_var("acc", VarKind::Local, Ty::scalar_real(Stage::Data), None, s);
-        let mut push_atom = |atom: Atom| {
-            m.exprs.push(
-                ExprKind::Atom {
-                    atom,
-                    dims: Vec::new(),
-                },
-                s,
-            )
-        };
-        let zero = push_atom(Atom::Const(Literal::Real(0.0)));
-        let one = push_atom(Atom::Const(Literal::Real(1.0)));
-        let t_idx = push_atom(Atom::PlateIndex(time));
-        let x_ref = push_atom(Atom::Ref(x));
-        let acc_ref = push_atom(Atom::Ref(carry));
-        let x_t = m.exprs.push(
-            ExprKind::Gather {
-                source: x_ref,
-                dim: time,
-                axis: 0,
-                index: t_idx,
-            },
-            s,
-        );
-        let body = m.exprs.push(
-            ExprKind::Map {
-                op: MapOp::Add,
-                args: vec![acc_ref, x_t],
-            },
-            s,
-        );
-        let scan_expr = m.exprs.push(
-            ExprKind::Scan {
-                seq_dim: time,
-                init: zero,
-                carry_var: carry,
-                body,
-                output: ScanOutput::Final,
-            },
-            s,
-        );
-        m.add_factor(
-            vec![time],
-            FactorKind::Dist {
-                family: DistFamily::Normal,
-                value: x_t,
-                args: vec![scan_expr, one],
-                role: FactorRole::Observed,
-            },
-            s,
-        );
-
-        let errs =
-            check_model(&m).expect_err("Pass 0 must reject Scan over already-active plate DimId");
-        assert!(
-            errs.iter().any(|e| {
-                e.kind == CheckErrorKind::PlateMismatch
-                    && e.message
-                        .contains("cannot be nested inside an active plate or scan")
-            }),
-            "expected PlateMismatch for nested scan on active plate dim, got: {errs:?}"
         );
     }
 }
