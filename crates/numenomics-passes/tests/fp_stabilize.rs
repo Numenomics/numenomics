@@ -1384,3 +1384,106 @@ fn refuses_rewrites_inside_bitwise_equality_operands() {
     let out = stabilize(&sibling);
     assert_eq!(out.sites_rewritten, 1);
 }
+
+#[test]
+fn refuses_rewrites_tainted_by_unreferenced_arena_eq() {
+    // Re-check 2 Finding 1: an ODE RHS stored in `exprs` (not reachable from `factors` /
+    // `Call.args`) containing `z == 0.0` must still taint `z = log(1 + x)`.
+    let mut ode_like = potential(
+        r"
+    z = log(1 + x)
+    potential(x) += z
+",
+    );
+    let z_var = ode_like.var_by_name("z").expect("z").id;
+    let z_ref = ode_like.exprs.push(
+        ExprKind::Atom {
+            atom: Atom::Ref(z_var),
+            dims: Vec::new(),
+        },
+        SourceSpan::default(),
+    );
+    let zero_lit = ode_like.exprs.push(
+        ExprKind::Atom {
+            atom: Atom::Const(Literal::Real(0.0)),
+            dims: Vec::new(),
+        },
+        SourceSpan::default(),
+    );
+    let _ode_eq = ode_like.exprs.push(
+        ExprKind::Map {
+            op: MapOp::Eq,
+            args: vec![z_ref, zero_lit],
+        },
+        SourceSpan::default(),
+    );
+    assert!(
+        stabilize_fp_expressions(&ode_like.to_constrained_density())
+            .expect("ok")
+            .is_none(),
+        "Eq node anywhere in exprs (e.g. user ODE RHS) must taint referenced deterministic var"
+    );
+}
+
+#[test]
+fn refuses_scan_carry_shadowing_of_declared_var() {
+    // Re-check 2 Finding 2: a `Scan` whose `carry_var` shadows unit-support parameter `p`
+    // invalidates `p`'s `(0, 1)` proof (carry can be `2.0`), so `LogMix` must refuse it.
+    let mut scan_shadow = compile(
+        r"
+model scan_shadow[T]() {
+    p: unit ~ beta(1, 1)
+    potential(p) += p
+}
+",
+    );
+    let p_var = scan_shadow.var_by_name("p").expect("p").id;
+    let dim_t = scan_shadow
+        .dims
+        .iter()
+        .find(|d| d.name == "T")
+        .expect("T")
+        .id;
+    let mut push = |kind: ExprKind| scan_shadow.exprs.push(kind, SourceSpan::default());
+    let real = |v: f64| ExprKind::Atom {
+        atom: Atom::Const(Literal::Real(v)),
+        dims: Vec::new(),
+    };
+    let map = |op: MapOp, args: Vec<ExprId>| ExprKind::Map { op, args };
+
+    let init_two = push(real(2.0));
+    let zero_a = push(real(0.0));
+    let one_lit = push(real(1.0));
+    let p_ref = push(ExprKind::Atom {
+        atom: Atom::Ref(p_var),
+        dims: Vec::new(),
+    });
+    let one_minus_p = push(map(MapOp::Sub, vec![one_lit, p_ref]));
+    let exp_zero = push(map(MapOp::Exp, vec![zero_a]));
+    let term1 = push(map(MapOp::Mul, vec![p_ref, exp_zero]));
+    let term2 = push(map(MapOp::Mul, vec![one_minus_p, exp_zero]));
+    let sum_terms = push(map(MapOp::Add, vec![term1, term2]));
+    let body_log = push(map(MapOp::Log, vec![sum_terms]));
+    let scan_node = push(ExprKind::Scan {
+        seq_dim: dim_t,
+        init: init_two,
+        carry_var: p_var,
+        body: body_log,
+        output: numenomics_model::ScanOutput::Final,
+    });
+    let pot_idx = scan_shadow
+        .factors
+        .iter()
+        .position(|f| matches!(f.kind, FactorKind::Potential { .. }))
+        .expect("potential");
+    scan_shadow.factors[pot_idx].kind = FactorKind::Potential {
+        expr: scan_node,
+        scope: Vec::new(),
+    };
+    assert!(
+        stabilize_fp_expressions(&scan_shadow.to_constrained_density())
+            .expect("ok")
+            .is_none(),
+        "LogMix must refuse probability proof on VarId shadowed by Scan.carry_var"
+    );
+}

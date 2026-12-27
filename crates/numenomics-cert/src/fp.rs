@@ -6,7 +6,7 @@
 
 use numenomics_model::{
     Atom, Bounds, CanonicalEncoder, Constrained, Density, DimId, DistModifier, Dtype, ExprId,
-    ExprKind, Factor, FactorKind, LinOp, Literal, MapOp, ReduceOp, Support,
+    ExprKind, Factor, FactorKind, LinOp, Literal, MapOp, ReduceOp, Support, VarId,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -294,11 +294,28 @@ fn is_const_neg_one(d: &Density<Constrained>, expr: ExprId) -> bool {
         || map_args(d, expr, MapOp::Neg).is_some_and(|[one]| is_const_one(d, one))
 }
 
+/// Collects every `VarId` bound by any `ExprKind::Scan { carry_var, .. }` in `d.exprs`.
+///
+/// During `Scan` evaluation (`eval.rs`), `carry_var` overwrites `self.vars[carry_var]` with the
+/// dynamic carry value (and removes it afterwards), so declared support, dtype, and dimension
+/// metadata on a shadowed variable ID cannot be trusted.
+fn scan_carry_vars(d: &Density<Constrained>) -> BTreeSet<VarId> {
+    d.exprs
+        .nodes()
+        .iter()
+        .filter_map(|node| match node.kind {
+            ExprKind::Scan { carry_var, .. } => Some(carry_var),
+            _ => None,
+        })
+        .collect()
+}
+
 /// Whether the form of `expr` proves `0 < expr < 1`: a constant, a sigmoid, a **state**
-/// parameter declared on that interval (never an unchecked data variable), an entry of one of
-/// these, or a deterministic name for one.
+/// parameter declared on that interval (never an unchecked data variable or a `Scan` carry-shadowed
+/// variable), an entry of one of these, or a deterministic name for one.
 #[allow(clippy::float_cmp)]
 fn is_probability(d: &Density<Constrained>, mut expr: ExprId) -> bool {
+    let shadowed = scan_carry_vars(d);
     // Each step goes to an operand or to a definition, so an acyclic density needs fewer steps.
     for _ in 0..=d.exprs.len() {
         if let Some(v) = const_value(d, expr) {
@@ -313,6 +330,9 @@ fn is_probability(d: &Density<Constrained>, mut expr: ExprId) -> bool {
                 atom: Atom::Ref(vid),
                 ..
             }) => {
+                if shadowed.contains(vid) {
+                    return false;
+                }
                 // Only `state_vars` have support enforced by Pass 6 bijectors and the
                 // reference interpreter; `data_vars` are unchecked runtime inputs.
                 if let Some(var) = d.state_vars.iter().find(|v| v.id == *vid) {
@@ -341,10 +361,16 @@ fn is_probability(d: &Density<Constrained>, mut expr: ExprId) -> bool {
 /// Conservatively checks that `expr` evaluates to `Dtype::Real` (never `Int` / `Bool` / `Index`),
 /// so inserting `MapOp::Neg` or `MapOp::Sub` cannot introduce overflowing integer arithmetic.
 fn is_real_expr(d: &Density<Constrained>, expr: ExprId) -> bool {
-    is_real_expr_depth(d, expr, d.exprs.len() + 1)
+    let shadowed = scan_carry_vars(d);
+    is_real_expr_depth(d, expr, &shadowed, d.exprs.len() + 1)
 }
 
-fn is_real_expr_depth(d: &Density<Constrained>, expr: ExprId, budget: usize) -> bool {
+fn is_real_expr_depth(
+    d: &Density<Constrained>,
+    expr: ExprId,
+    shadowed: &BTreeSet<VarId>,
+    budget: usize,
+) -> bool {
     if budget == 0 {
         return false;
     }
@@ -365,6 +391,9 @@ fn is_real_expr_depth(d: &Density<Constrained>, expr: ExprId, budget: usize) -> 
             }
             | Atom::PlateIndex(_) => false,
             Atom::Ref(vid) => {
+                if shadowed.contains(vid) {
+                    return false;
+                }
                 if let Some(v) = d.state_vars.iter().find(|v| v.id == *vid) {
                     return v.ty.dtype == Dtype::Real
                         && !matches!(v.ty.support, Support::Finite(_));
@@ -377,7 +406,7 @@ fn is_real_expr_depth(d: &Density<Constrained>, expr: ExprId, budget: usize) -> 
                 if let Some(v) = d.deterministic_vars.iter().find(|v| v.id == *vid) {
                     return v
                         .init
-                        .is_some_and(|init| is_real_expr_depth(d, init, budget - 1));
+                        .is_some_and(|init| is_real_expr_depth(d, init, shadowed, budget - 1));
                 }
                 false
             }
@@ -410,17 +439,17 @@ fn is_real_expr_depth(d: &Density<Constrained>, expr: ExprId, budget: usize) -> 
             | MapOp::LogDiffExp
             | MapOp::LogMix => true,
             MapOp::Neg | MapOp::Abs | MapOp::Square | MapOp::Relu | MapOp::Expand(_) => {
-                args.len() == 1 && is_real_expr_depth(d, args[0], budget - 1)
+                args.len() == 1 && is_real_expr_depth(d, args[0], shadowed, budget - 1)
             }
             MapOp::Add | MapOp::Sub | MapOp::Mul => {
                 args.len() == 2
-                    && (is_real_expr_depth(d, args[0], budget - 1)
-                        || is_real_expr_depth(d, args[1], budget - 1))
+                    && (is_real_expr_depth(d, args[0], shadowed, budget - 1)
+                        || is_real_expr_depth(d, args[1], shadowed, budget - 1))
             }
             MapOp::Select => {
                 args.len() == 3
-                    && is_real_expr_depth(d, args[1], budget - 1)
-                    && is_real_expr_depth(d, args[2], budget - 1)
+                    && is_real_expr_depth(d, args[1], shadowed, budget - 1)
+                    && is_real_expr_depth(d, args[2], shadowed, budget - 1)
             }
             MapOp::Not
             | MapOp::Lt
@@ -432,16 +461,16 @@ fn is_real_expr_depth(d: &Density<Constrained>, expr: ExprId, budget: usize) -> 
             | MapOp::And
             | MapOp::Or => false,
         },
-        ExprKind::Gather { source, .. } => is_real_expr_depth(d, *source, budget - 1),
+        ExprKind::Gather { source, .. } => is_real_expr_depth(d, *source, shadowed, budget - 1),
         ExprKind::Reduce { op, arg, .. } => match op {
             ReduceOp::LogSumExp | ReduceOp::Mean => true,
             ReduceOp::Sum | ReduceOp::Prod | ReduceOp::Max | ReduceOp::Min => {
-                is_real_expr_depth(d, *arg, budget - 1)
+                is_real_expr_depth(d, *arg, shadowed, budget - 1)
             }
         },
         ExprKind::Contract { inputs, .. } => inputs
             .iter()
-            .all(|&(e, _)| is_real_expr_depth(d, e, budget - 1)),
+            .all(|&(e, _)| is_real_expr_depth(d, e, shadowed, budget - 1)),
         ExprKind::Call { .. } | ExprKind::LinOp(_) | ExprKind::Scan { .. } => false,
     }
 }
@@ -450,10 +479,16 @@ fn is_real_expr_depth(d: &Density<Constrained>, expr: ExprId, budget: usize) -> 
 /// interpreter (`numenomics-ref`), and returning `None` whenever the runtime layout is unknown
 /// or depends on dynamic control flow.
 fn expr_dims(d: &Density<Constrained>, expr: ExprId) -> Option<Vec<DimId>> {
-    expr_dims_depth(d, expr, d.exprs.len() + 1)
+    let shadowed = scan_carry_vars(d);
+    expr_dims_depth(d, expr, &shadowed, d.exprs.len() + 1)
 }
 
-fn expr_dims_depth(d: &Density<Constrained>, expr: ExprId, budget: usize) -> Option<Vec<DimId>> {
+fn expr_dims_depth(
+    d: &Density<Constrained>,
+    expr: ExprId,
+    shadowed: &BTreeSet<VarId>,
+    budget: usize,
+) -> Option<Vec<DimId>> {
     if budget == 0 {
         return None;
     }
@@ -464,6 +499,9 @@ fn expr_dims_depth(d: &Density<Constrained>, expr: ExprId, budget: usize) -> Opt
             Atom::Const(_) | Atom::PlateIndex(_) => Some(Vec::new()),
             Atom::Fill { .. } => Some(dims.clone()),
             Atom::Ref(vid) => {
+                if shadowed.contains(vid) {
+                    return None;
+                }
                 if let Some(v) = d
                     .state_vars
                     .iter()
@@ -474,15 +512,15 @@ fn expr_dims_depth(d: &Density<Constrained>, expr: ExprId, budget: usize) -> Opt
                 }
                 // `eval_deterministics` binds `eval_expr(init)` verbatim without checking `v.ty.dims`.
                 if let Some(v) = d.deterministic_vars.iter().find(|v| v.id == *vid) {
-                    return expr_dims_depth(d, v.init?, budget - 1);
+                    return expr_dims_depth(d, v.init?, shadowed, budget - 1);
                 }
                 None
             }
         },
-        ExprKind::Map { op, args } => map_expr_dims(d, *op, args, budget - 1),
+        ExprKind::Map { op, args } => map_expr_dims(d, *op, args, shadowed, budget - 1),
         ExprKind::Reduce { arg, dims, .. } => {
             // Exact mirror of `Tensor::reduce`: remove one occurrence per entry in `dims`.
-            let src = expr_dims_depth(d, *arg, budget - 1)?;
+            let src = expr_dims_depth(d, *arg, shadowed, budget - 1)?;
             let mut red_remaining = dims.clone();
             let mut out = Vec::with_capacity(src.len());
             for dim in src {
@@ -501,8 +539,8 @@ fn expr_dims_depth(d: &Density<Constrained>, expr: ExprId, budget: usize) -> Opt
             index,
         } => {
             // Exact mirror of `Tensor::gather`: `axis` indexes occurrences of `dim` in `source`.
-            let src = expr_dims_depth(d, *source, budget - 1)?;
-            let idx = expr_dims_depth(d, *index, budget - 1)?;
+            let src = expr_dims_depth(d, *source, shadowed, budget - 1)?;
+            let idx = expr_dims_depth(d, *index, shadowed, budget - 1)?;
             let remove_pos = src
                 .iter()
                 .enumerate()
@@ -525,6 +563,7 @@ fn map_expr_dims(
     d: &Density<Constrained>,
     op: MapOp,
     args: &[ExprId],
+    shadowed: &BTreeSet<VarId>,
     budget: usize,
 ) -> Option<Vec<DimId>> {
     match op {
@@ -532,7 +571,7 @@ fn map_expr_dims(
             if args.len() != 1 {
                 return None;
             }
-            let mut out = expr_dims_depth(d, args[0], budget)?;
+            let mut out = expr_dims_depth(d, args[0], shadowed, budget)?;
             if !out.contains(&dim) {
                 out.push(dim);
             }
@@ -542,9 +581,9 @@ fn map_expr_dims(
             if args.len() != 3 {
                 return None;
             }
-            let cd = expr_dims_depth(d, args[0], budget)?;
-            let td = expr_dims_depth(d, args[1], budget)?;
-            let ed = expr_dims_depth(d, args[2], budget)?;
+            let cd = expr_dims_depth(d, args[0], shadowed, budget)?;
+            let td = expr_dims_depth(d, args[1], shadowed, budget)?;
+            let ed = expr_dims_depth(d, args[2], shadowed, budget)?;
             if cd.is_empty() {
                 // Scalar condition selects dynamically between `then` and `else`.
                 (td == ed).then_some(td)
@@ -558,9 +597,9 @@ fn map_expr_dims(
             if args.len() != 3 {
                 return None;
             }
-            let ad = expr_dims_depth(d, args[0], budget)?;
-            let bd = expr_dims_depth(d, args[1], budget)?;
-            let cd = expr_dims_depth(d, args[2], budget)?;
+            let ad = expr_dims_depth(d, args[0], shadowed, budget)?;
+            let bd = expr_dims_depth(d, args[1], shadowed, budget)?;
+            let cd = expr_dims_depth(d, args[2], shadowed, budget)?;
             if ad == bd && bd == cd {
                 return Some(ad);
             }
@@ -585,14 +624,14 @@ fn map_expr_dims(
                 return None;
             }
             // Preserves exact axis list including repeated axes (e.g. `[N, N]`).
-            expr_dims_depth(d, args[0], budget)
+            expr_dims_depth(d, args[0], shadowed, budget)
         }
         other if other.arity() == 2 => {
             if args.len() != 2 {
                 return None;
             }
-            let lhs = expr_dims_depth(d, args[0], budget)?;
-            let rhs = expr_dims_depth(d, args[1], budget)?;
+            let lhs = expr_dims_depth(d, args[0], shadowed, budget)?;
+            let rhs = expr_dims_depth(d, args[1], shadowed, budget)?;
             // Exact mirror of `Tensor::zip_map` axis resolution; refuse non-trivial
             // broadcasts involving repeated axes.
             if lhs == rhs || rhs.is_empty() {
@@ -632,9 +671,10 @@ fn dims_safe_for_log_mix(d: &Density<Constrained>, p: ExprId, a: ExprId, b: Expr
     ab_ok && p_ok
 }
 
-/// Returns every expression reachable from an operand of a bitwise equality/inequality
-/// (`MapOp::Eq` / `MapOp::Ne`) in `d`'s factors or deterministic definitions, following
-/// deterministic variable aliases and `Scan` carry bindings.
+/// Returns every expression reachable from an operand of any bitwise equality/inequality
+/// (`MapOp::Eq` / `MapOp::Ne`) anywhere in `d.exprs` (including expressions stored for user ODE
+/// right-hand sides that are not directly reachable from `Call.args`), following deterministic
+/// variable aliases and `Scan` carry bindings.
 ///
 /// The reference interpreter compares real operands of `Eq`/`Ne` by IEEE-754 bit pattern
 /// (`f64::to_bits`), so even exact real-number identities that change signed zero (such as
@@ -642,44 +682,22 @@ fn dims_safe_for_log_mix(d: &Density<Constrained>, p: ExprId, a: ExprId, b: Expr
 /// can flip a branch when applied inside an equality operand.
 #[must_use]
 pub fn bitwise_eq_tainted_exprs(d: &Density<Constrained>) -> BTreeSet<ExprId> {
-    let mut reachable = BTreeSet::new();
-    let mut walk: Vec<ExprId> = d.deterministic_vars.iter().filter_map(|v| v.init).collect();
-    for factor in &d.factors {
-        let _ = map_factor_exprs(factor, &mut |e| {
-            walk.push(e);
-            e
-        });
-    }
-
-    let mut scan_carries: Vec<(numenomics_model::VarId, ExprId, ExprId)> = Vec::new();
+    let mut scan_carries: Vec<(VarId, ExprId, ExprId)> = Vec::new();
     let mut taint_worklist = Vec::new();
-    while let Some(e) = walk.pop() {
-        if !reachable.insert(e) {
-            continue;
+    for node in d.exprs.nodes() {
+        match &node.kind {
+            ExprKind::Map {
+                op: MapOp::Eq | MapOp::Ne,
+                args,
+            } => taint_worklist.extend(args.iter().copied()),
+            ExprKind::Scan {
+                init,
+                carry_var,
+                body,
+                ..
+            } => scan_carries.push((*carry_var, *init, *body)),
+            _ => {}
         }
-        let Some(node) = d.exprs.get(e) else {
-            continue;
-        };
-        if let ExprKind::Map {
-            op: MapOp::Eq | MapOp::Ne,
-            args,
-        } = &node.kind
-        {
-            taint_worklist.extend(args.iter().copied());
-        }
-        if let ExprKind::Scan {
-            init,
-            carry_var,
-            body,
-            ..
-        } = &node.kind
-        {
-            scan_carries.push((*carry_var, *init, *body));
-        }
-        let _ = map_expr_children(&node.kind, &mut |child| {
-            walk.push(child);
-            child
-        });
     }
 
     let mut tainted = BTreeSet::new();
