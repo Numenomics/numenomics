@@ -364,13 +364,23 @@ fn is_real_expr_depth(d: &Density<Constrained>, expr: ExprId, budget: usize) -> 
                 ..
             }
             | Atom::PlateIndex(_) => false,
-            Atom::Ref(vid) => d
-                .state_vars
-                .iter()
-                .chain(&d.data_vars)
-                .chain(&d.deterministic_vars)
-                .find(|v| v.id == *vid)
-                .is_some_and(|v| v.ty.dtype == Dtype::Real),
+            Atom::Ref(vid) => {
+                if let Some(v) = d.state_vars.iter().find(|v| v.id == *vid) {
+                    return v.ty.dtype == Dtype::Real
+                        && !matches!(v.ty.support, Support::Finite(_));
+                }
+                if let Some(v) = d.data_vars.iter().find(|v| v.id == *vid) {
+                    return v.ty.dtype == Dtype::Real;
+                }
+                // `eval_deterministics` binds `eval_expr(init)` verbatim without coercing to
+                // the declared dtype, so we must verify the initializer recursively.
+                if let Some(v) = d.deterministic_vars.iter().find(|v| v.id == *vid) {
+                    return v
+                        .init
+                        .is_some_and(|init| is_real_expr_depth(d, init, budget - 1));
+                }
+                false
+            }
         },
         ExprKind::Map { op, args } => match op {
             MapOp::Exp
@@ -399,11 +409,13 @@ fn is_real_expr_depth(d: &Density<Constrained>, expr: ExprId, budget: usize) -> 
             | MapOp::TanHalfInv
             | MapOp::LogDiffExp
             | MapOp::LogMix => true,
-            MapOp::Neg | MapOp::Abs | MapOp::Square | MapOp::Relu | MapOp::Expand(_) => args
-                .first()
-                .is_some_and(|&a| is_real_expr_depth(d, a, budget - 1)),
+            MapOp::Neg | MapOp::Abs | MapOp::Square | MapOp::Relu | MapOp::Expand(_) => {
+                args.len() == 1 && is_real_expr_depth(d, args[0], budget - 1)
+            }
             MapOp::Add | MapOp::Sub | MapOp::Mul => {
-                args.iter().any(|&a| is_real_expr_depth(d, a, budget - 1))
+                args.len() == 2
+                    && (is_real_expr_depth(d, args[0], budget - 1)
+                        || is_real_expr_depth(d, args[1], budget - 1))
             }
             MapOp::Select => {
                 args.len() == 3
@@ -434,7 +446,9 @@ fn is_real_expr_depth(d: &Density<Constrained>, expr: ExprId, budget: usize) -> 
     }
 }
 
-/// Conservatively infers the ordered dimension list of `expr`, returning `None` if unknown.
+/// Conservatively infers the exact ordered dimension list of `expr`, mirroring the reference
+/// interpreter (`numenomics-ref`), and returning `None` whenever the runtime layout is unknown
+/// or depends on dynamic control flow.
 fn expr_dims(d: &Density<Constrained>, expr: ExprId) -> Option<Vec<DimId>> {
     expr_dims_depth(d, expr, d.exprs.len() + 1)
 }
@@ -446,64 +460,156 @@ fn expr_dims_depth(d: &Density<Constrained>, expr: ExprId, budget: usize) -> Opt
     let node = d.exprs.get(expr)?;
     match &node.kind {
         ExprKind::Atom { atom, dims } => match atom {
-            Atom::Const(_) | Atom::Fill { .. } => Some(dims.clone()),
-            Atom::PlateIndex(_) => Some(Vec::new()),
-            Atom::Ref(vid) => d
-                .state_vars
-                .iter()
-                .chain(&d.data_vars)
-                .chain(&d.deterministic_vars)
-                .find(|v| v.id == *vid)
-                .map(|v| v.ty.dims.clone()),
-        },
-        ExprKind::Map {
-            op: MapOp::Expand(dim),
-            args,
-        } => {
-            let mut out = expr_dims_depth(d, *args.first()?, budget - 1)?;
-            if !out.contains(dim) {
-                out.push(*dim);
+            // `eval_expr` always produces a 0D scalar for `Atom::Const`, and uses `dims` for `Fill`.
+            Atom::Const(_) | Atom::PlateIndex(_) => Some(Vec::new()),
+            Atom::Fill { .. } => Some(dims.clone()),
+            Atom::Ref(vid) => {
+                if let Some(v) = d
+                    .state_vars
+                    .iter()
+                    .chain(&d.data_vars)
+                    .find(|v| v.id == *vid)
+                {
+                    return Some(v.ty.dims.clone());
+                }
+                // `eval_deterministics` binds `eval_expr(init)` verbatim without checking `v.ty.dims`.
+                if let Some(v) = d.deterministic_vars.iter().find(|v| v.id == *vid) {
+                    return expr_dims_depth(d, v.init?, budget - 1);
+                }
+                None
             }
-            Some(out)
-        }
-        ExprKind::Map { args, .. } => {
-            let mut out = Vec::new();
-            for &arg in args {
-                for dim in expr_dims_depth(d, arg, budget - 1)? {
-                    if !out.contains(&dim) {
-                        out.push(dim);
-                    }
+        },
+        ExprKind::Map { op, args } => map_expr_dims(d, *op, args, budget - 1),
+        ExprKind::Reduce { arg, dims, .. } => {
+            // Exact mirror of `Tensor::reduce`: remove one occurrence per entry in `dims`.
+            let src = expr_dims_depth(d, *arg, budget - 1)?;
+            let mut red_remaining = dims.clone();
+            let mut out = Vec::with_capacity(src.len());
+            for dim in src {
+                if let Some(pos) = red_remaining.iter().position(|&rd| rd == dim) {
+                    red_remaining.remove(pos);
+                } else {
+                    out.push(dim);
                 }
             }
-            Some(out)
-        }
-        ExprKind::Reduce { arg, dims, .. } => {
-            let mut out = expr_dims_depth(d, *arg, budget - 1)?;
-            out.retain(|dim| !dims.contains(dim));
-            Some(out)
+            red_remaining.is_empty().then_some(out)
         }
         ExprKind::Gather {
             source,
+            dim,
             axis,
             index,
-            ..
         } => {
+            // Exact mirror of `Tensor::gather`: `axis` indexes occurrences of `dim` in `source`.
             let src = expr_dims_depth(d, *source, budget - 1)?;
             let idx = expr_dims_depth(d, *index, budget - 1)?;
-            let ax = *axis;
-            if ax >= src.len() {
-                return None;
-            }
+            let remove_pos = src
+                .iter()
+                .enumerate()
+                .filter_map(|(pos, &d_id)| (d_id == *dim).then_some(pos))
+                .nth(*axis)?;
             let mut out = Vec::with_capacity(src.len() - 1 + idx.len());
-            out.extend_from_slice(&src[..ax]);
+            out.extend_from_slice(&src[..remove_pos]);
             out.extend_from_slice(&idx);
-            out.extend_from_slice(&src[ax + 1..]);
+            out.extend_from_slice(&src[remove_pos + 1..]);
             Some(out)
         }
         ExprKind::Contract { .. }
         | ExprKind::Call { .. }
         | ExprKind::LinOp(_)
         | ExprKind::Scan { .. } => None,
+    }
+}
+
+fn map_expr_dims(
+    d: &Density<Constrained>,
+    op: MapOp,
+    args: &[ExprId],
+    budget: usize,
+) -> Option<Vec<DimId>> {
+    match op {
+        MapOp::Expand(dim) => {
+            if args.len() != 1 {
+                return None;
+            }
+            let mut out = expr_dims_depth(d, args[0], budget)?;
+            if !out.contains(&dim) {
+                out.push(dim);
+            }
+            Some(out)
+        }
+        MapOp::Select => {
+            if args.len() != 3 {
+                return None;
+            }
+            let cd = expr_dims_depth(d, args[0], budget)?;
+            let td = expr_dims_depth(d, args[1], budget)?;
+            let ed = expr_dims_depth(d, args[2], budget)?;
+            if cd.is_empty() {
+                // Scalar condition selects dynamically between `then` and `else`.
+                (td == ed).then_some(td)
+            } else {
+                // Tensor condition indexes `then`/`else` by flat element index and
+                // preserves `then`'s dims.
+                (td == cd && (ed == cd || ed.is_empty())).then_some(cd)
+            }
+        }
+        MapOp::LogMix => {
+            if args.len() != 3 {
+                return None;
+            }
+            let ad = expr_dims_depth(d, args[0], budget)?;
+            let bd = expr_dims_depth(d, args[1], budget)?;
+            let cd = expr_dims_depth(d, args[2], budget)?;
+            if ad == bd && bd == cd {
+                return Some(ad);
+            }
+            if !has_distinct_dims(&ad) || !has_distinct_dims(&bd) || !has_distinct_dims(&cd) {
+                return None;
+            }
+            let mut out = ad;
+            for other in [bd, cd] {
+                if other.is_empty() {
+                    continue;
+                }
+                if out.is_empty() || out.iter().all(|dim| other.contains(dim)) {
+                    out = other;
+                } else if !other.iter().all(|dim| out.contains(dim)) {
+                    return None;
+                }
+            }
+            Some(out)
+        }
+        other if other.arity() == 1 => {
+            if args.len() != 1 {
+                return None;
+            }
+            // Preserves exact axis list including repeated axes (e.g. `[N, N]`).
+            expr_dims_depth(d, args[0], budget)
+        }
+        other if other.arity() == 2 => {
+            if args.len() != 2 {
+                return None;
+            }
+            let lhs = expr_dims_depth(d, args[0], budget)?;
+            let rhs = expr_dims_depth(d, args[1], budget)?;
+            // Exact mirror of `Tensor::zip_map` axis resolution; refuse non-trivial
+            // broadcasts involving repeated axes.
+            if lhs == rhs || rhs.is_empty() {
+                Some(lhs)
+            } else if lhs.is_empty() {
+                Some(rhs)
+            } else if !has_distinct_dims(&lhs) || !has_distinct_dims(&rhs) {
+                None
+            } else if rhs.iter().all(|dim| lhs.contains(dim)) {
+                Some(lhs)
+            } else if lhs.iter().all(|dim| rhs.contains(dim)) {
+                Some(rhs)
+            } else {
+                None
+            }
+        }
+        _ => None,
     }
 }
 
@@ -526,8 +632,127 @@ fn dims_safe_for_log_mix(d: &Density<Constrained>, p: ExprId, a: ExprId, b: Expr
     ab_ok && p_ok
 }
 
-/// Whether two expressions are the same term, node by node. The arena does not share equal nodes:
-/// each mention of a variable in the source has its own.
+/// Returns every expression reachable from an operand of a bitwise equality/inequality
+/// (`MapOp::Eq` / `MapOp::Ne`) in `d`'s factors or deterministic definitions, following
+/// deterministic variable aliases and `Scan` carry bindings.
+///
+/// The reference interpreter compares real operands of `Eq`/`Ne` by IEEE-754 bit pattern
+/// (`f64::to_bits`), so even exact real-number identities that change signed zero (such as
+/// `log(1 + -0.0) = +0.0` vs `log1p(-0.0) = -0.0` or `exp(-0.0) - 1 = +0.0` vs `expm1(-0.0) = -0.0`)
+/// can flip a branch when applied inside an equality operand.
+#[must_use]
+pub fn bitwise_eq_tainted_exprs(d: &Density<Constrained>) -> BTreeSet<ExprId> {
+    let mut reachable = BTreeSet::new();
+    let mut walk: Vec<ExprId> = d.deterministic_vars.iter().filter_map(|v| v.init).collect();
+    for factor in &d.factors {
+        let _ = map_factor_exprs(factor, &mut |e| {
+            walk.push(e);
+            e
+        });
+    }
+
+    let mut scan_carries: Vec<(numenomics_model::VarId, ExprId, ExprId)> = Vec::new();
+    let mut taint_worklist = Vec::new();
+    while let Some(e) = walk.pop() {
+        if !reachable.insert(e) {
+            continue;
+        }
+        let Some(node) = d.exprs.get(e) else {
+            continue;
+        };
+        if let ExprKind::Map {
+            op: MapOp::Eq | MapOp::Ne,
+            args,
+        } = &node.kind
+        {
+            taint_worklist.extend(args.iter().copied());
+        }
+        if let ExprKind::Scan {
+            init,
+            carry_var,
+            body,
+            ..
+        } = &node.kind
+        {
+            scan_carries.push((*carry_var, *init, *body));
+        }
+        let _ = map_expr_children(&node.kind, &mut |child| {
+            walk.push(child);
+            child
+        });
+    }
+
+    let mut tainted = BTreeSet::new();
+    while let Some(e) = taint_worklist.pop() {
+        if !tainted.insert(e) {
+            continue;
+        }
+        let Some(node) = d.exprs.get(e) else {
+            continue;
+        };
+        if let ExprKind::Atom {
+            atom: Atom::Ref(vid),
+            ..
+        } = &node.kind
+        {
+            if let Some(init) = d
+                .deterministic_vars
+                .iter()
+                .find(|v| v.id == *vid)
+                .and_then(|v| v.init)
+            {
+                taint_worklist.push(init);
+            }
+            for &(carry_var, init, body) in &scan_carries {
+                if carry_var == *vid {
+                    taint_worklist.push(init);
+                    taint_worklist.push(body);
+                }
+            }
+        }
+        let _ = map_expr_children(&node.kind, &mut |child| {
+            taint_worklist.push(child);
+            child
+        });
+    }
+    tainted
+}
+
+/// Bit-exact equality on [`ExprKind`], distinguishing `-0.0` from `+0.0` and distinct NaN
+/// payloads on both scalar constants and constant-filled tensors.
+#[must_use]
+pub fn expr_kind_bits_eq(a: &ExprKind, b: &ExprKind) -> bool {
+    match (a, b) {
+        (
+            ExprKind::Atom {
+                atom: Atom::Const(Literal::Real(va)),
+                dims: da,
+            },
+            ExprKind::Atom {
+                atom: Atom::Const(Literal::Real(vb)),
+                dims: db,
+            },
+        )
+        | (
+            ExprKind::Atom {
+                atom: Atom::Fill {
+                    value: Literal::Real(va),
+                },
+                dims: da,
+            },
+            ExprKind::Atom {
+                atom: Atom::Fill {
+                    value: Literal::Real(vb),
+                },
+                dims: db,
+            },
+        ) => va.to_bits() == vb.to_bits() && da == db,
+        _ => a == b,
+    }
+}
+
+/// Whether two expressions are the same term, node by node (with bit-exact real literals).
+/// The arena does not share equal nodes: each mention of a variable in the source has its own.
 fn same_expr(d: &Density<Constrained>, a: ExprId, b: ExprId) -> bool {
     let mut seen = BTreeSet::new();
     let mut pending = vec![(a, b)];
@@ -538,12 +763,18 @@ fn same_expr(d: &Density<Constrained>, a: ExprId, b: ExprId) -> bool {
         let (Some(a), Some(b)) = (d.exprs.get(a), d.exprs.get(b)) else {
             return false;
         };
-        match zip_children(&a.kind, &b.kind, map_expr_children) {
+        match zip_expr_children(&a.kind, &b.kind) {
             Some(pairs) => pending.extend(pairs),
             None => return false,
         }
     }
     true
+}
+
+/// Pairs the expression children of `a` and `b` if the two [`ExprKind`] nodes are bit-identically
+/// equal after child substitution.
+pub(crate) fn zip_expr_children(a: &ExprKind, b: &ExprKind) -> Option<Vec<(ExprId, ExprId)>> {
+    zip_children_with(a, b, map_expr_children, expr_kind_bits_eq)
 }
 
 /// Pairs the expressions that `a` and `b` refer to, if the two are otherwise equal.
@@ -553,6 +784,15 @@ pub(crate) fn zip_children<T: PartialEq>(
     a: &T,
     b: &T,
     map: fn(&T, &mut dyn FnMut(ExprId) -> ExprId) -> T,
+) -> Option<Vec<(ExprId, ExprId)>> {
+    zip_children_with(a, b, map, PartialEq::eq)
+}
+
+fn zip_children_with<T>(
+    a: &T,
+    b: &T,
+    map: fn(&T, &mut dyn FnMut(ExprId) -> ExprId) -> T,
+    eq: fn(&T, &T) -> bool,
 ) -> Option<Vec<(ExprId, ExprId)>> {
     let children = |t: &T| {
         let mut out = Vec::new();
@@ -568,7 +808,7 @@ pub(crate) fn zip_children<T: PartialEq>(
     }
     let mut next = of_b.iter().copied();
     let substituted = map(a, &mut |e| next.next().unwrap_or(e));
-    (substituted == *b).then(|| of_a.into_iter().zip(of_b).collect())
+    eq(&substituted, b).then(|| of_a.into_iter().zip(of_b).collect())
 }
 
 /// Rebuilds `kind` with each operand `e` replaced by `f(e)`.

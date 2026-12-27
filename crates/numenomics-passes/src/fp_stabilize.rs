@@ -5,7 +5,7 @@
 //! the certificates of a plan has to know of it first.
 
 use crate::plan::PassError;
-use numenomics_cert::fp::{map_expr_children, map_factor_exprs};
+use numenomics_cert::fp::{bitwise_eq_tainted_exprs, map_expr_children, map_factor_exprs};
 use numenomics_cert::{
     CertWitness, FpRewriteRule, FpRewriteSite, FpStabilizeWitness, RULE_FP_STABILIZE,
     RewriteCertificate, THEOREM_FP_STABILIZE, verify_certificate,
@@ -119,12 +119,17 @@ fn find_matches(pre: &Density<Constrained>) -> Option<BTreeMap<ExprId, Option<Ma
         });
     }
 
+    let eq_tainted = bitwise_eq_tainted_exprs(pre);
     let mut plan = BTreeMap::new();
     while let Some(expr) = pending.pop_last() {
         let node = pre.exprs.get(expr)?;
-        let matched = FpRewriteRule::ALL
-            .into_iter()
-            .find_map(|rule| Some((rule, rule.match_lhs(pre, expr)?)));
+        let matched = if eq_tainted.contains(&expr) {
+            None
+        } else {
+            FpRewriteRule::ALL
+                .into_iter()
+                .find_map(|rule| Some((rule, rule.match_lhs(pre, expr)?)))
+        };
         let mut operands = Vec::new();
         if let Some((_, matched_operands)) = &matched {
             operands.clone_from(matched_operands);

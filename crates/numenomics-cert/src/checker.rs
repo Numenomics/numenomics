@@ -8,7 +8,10 @@ use crate::cert::{
     THEOREM_FP_STABILIZE, THEOREM_HMM_MARGINAL, THEOREM_LOGQUAD_BLOCK_DIAG,
     THEOREM_LOGQUAD_BLOCK_DIAG_MV, THEOREM_NON_CENTER,
 };
-use crate::fp::{map_expr_children, map_factor_exprs, zip_children};
+use crate::fp::{
+    bitwise_eq_tainted_exprs, expr_kind_bits_eq, map_expr_children, map_factor_exprs, zip_children,
+    zip_expr_children,
+};
 use crate::tono::{block_diag_precision_obligation, replay_tono_cert};
 use numenomics_model::{
     Atom, Constrained, Density, DimId, DimKind, DistFamily, Dtype, ExprId, ExprKind, Factor,
@@ -203,10 +206,17 @@ fn verify_fp_stabilize(
             "fp_stabilize witness lists no site".into(),
         ));
     }
+    let eq_tainted = bitwise_eq_tainted_exprs(pre);
     let mut sites = BTreeMap::new();
     for site in &w.sites {
         if (site.new_expr.0 as usize) < pre.exprs.len() {
             return Err(invalid(format!("{:?} is not fresh", site.new_expr)));
+        }
+        if eq_tainted.contains(&site.old_expr) {
+            return Err(invalid(format!(
+                "{:?} feeds a bitwise equality/inequality comparison and cannot be rewritten",
+                site.old_expr
+            )));
         }
         if sites.insert(site.old_expr, site).is_some() {
             return Err(invalid(format!("duplicate site {:?}", site.old_expr)));
@@ -278,7 +288,7 @@ fn verify_fp_stabilize(
             })?;
             lhs.into_iter().zip(rhs).collect()
         } else {
-            zip_children(&old_node.kind, &new_node.kind, map_expr_children)
+            zip_expr_children(&old_node.kind, &new_node.kind)
                 .ok_or_else(|| invalid(format!("{new:?} is not a copy of {old:?}")))?
         };
         for (old_child, new_child) in pairs {
@@ -356,22 +366,6 @@ fn ensure_exprs_preserved(
         }
     }
     Ok(())
-}
-
-fn expr_kind_bits_eq(a: &ExprKind, b: &ExprKind) -> bool {
-    match (a, b) {
-        (
-            ExprKind::Atom {
-                atom: Atom::Const(Literal::Real(va)),
-                dims: da,
-            },
-            ExprKind::Atom {
-                atom: Atom::Const(Literal::Real(vb)),
-                dims: db,
-            },
-        ) => va.to_bits() == vb.to_bits() && da == db,
-        _ => a == b,
-    }
 }
 
 #[allow(clippy::too_many_lines)]
