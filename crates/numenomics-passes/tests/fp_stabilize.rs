@@ -1487,3 +1487,51 @@ model scan_shadow[T]() {
         "LogMix must refuse probability proof on VarId shadowed by Scan.carry_var"
     );
 }
+
+#[test]
+fn refuses_rewrites_when_call_and_bitwise_equality_coexist() {
+    // Re-check 3 Finding: implicit dependencies cross opaque `Call` (user ODE) boundaries
+    // in both directions (input -> RHS Eq, and captured RHS var -> output Eq).
+    // When both `Call` and `Eq`/`Ne` exist in `exprs`, stabilization must not fire.
+    let mut model = potential(
+        r"
+    y0 = log(1 + x)
+    potential(x) += y0
+",
+    );
+    let y0_var = model.var_by_name("y0").expect("y0").id;
+    let y0_ref = model.exprs.push(
+        ExprKind::Atom {
+            atom: Atom::Ref(y0_var),
+            dims: Vec::new(),
+        },
+        SourceSpan::default(),
+    );
+    let zero = model.exprs.push(
+        ExprKind::Atom {
+            atom: Atom::Const(Literal::Real(0.0)),
+            dims: Vec::new(),
+        },
+        SourceSpan::default(),
+    );
+    // Opaque Call (e.g. ODE solve) + an Eq elsewhere in the arena (either in ODE RHS or on Call output).
+    let call_node = model.exprs.push(
+        ExprKind::Call {
+            kernel: numenomics_model::KernelId("user_ode".to_owned()),
+            args: vec![y0_ref],
+        },
+        SourceSpan::default(),
+    );
+    let _eq_node = model.exprs.push(
+        ExprKind::Map {
+            op: MapOp::Eq,
+            args: vec![call_node, zero],
+        },
+        SourceSpan::default(),
+    );
+    let pre = model.to_constrained_density();
+    assert!(
+        stabilize_fp_expressions(&pre).expect("ok").is_none(),
+        "must refuse stabilization when opaque Call and bitwise Eq coexist in arena"
+    );
+}

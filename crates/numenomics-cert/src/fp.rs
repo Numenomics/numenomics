@@ -676,6 +676,11 @@ fn dims_safe_for_log_mix(d: &Density<Constrained>, p: ExprId, a: ExprId, b: Expr
 /// right-hand sides that are not directly reachable from `Call.args`), following deterministic
 /// variable aliases and `Scan` carry bindings.
 ///
+/// When both an opaque `ExprKind::Call` (such as a user-defined ODE) and a bitwise `Eq`/`Ne`
+/// appear in `d.exprs`, implicit dependencies can cross the `Call` boundary in either direction
+/// (inputs into an RHS equality, or captured deterministic variables into a post-call equality),
+/// so every expression in `d.exprs` is conservatively tainted.
+///
 /// The reference interpreter compares real operands of `Eq`/`Ne` by IEEE-754 bit pattern
 /// (`f64::to_bits`), so even exact real-number identities that change signed zero (such as
 /// `log(1 + -0.0) = +0.0` vs `log1p(-0.0) = -0.0` or `exp(-0.0) - 1 = +0.0` vs `expm1(-0.0) = -0.0`)
@@ -684,20 +689,30 @@ fn dims_safe_for_log_mix(d: &Density<Constrained>, p: ExprId, a: ExprId, b: Expr
 pub fn bitwise_eq_tainted_exprs(d: &Density<Constrained>) -> BTreeSet<ExprId> {
     let mut scan_carries: Vec<(VarId, ExprId, ExprId)> = Vec::new();
     let mut taint_worklist = Vec::new();
+    let mut has_call = false;
+    let mut has_eq = false;
     for node in d.exprs.nodes() {
         match &node.kind {
             ExprKind::Map {
                 op: MapOp::Eq | MapOp::Ne,
                 args,
-            } => taint_worklist.extend(args.iter().copied()),
+            } => {
+                has_eq = true;
+                taint_worklist.extend(args.iter().copied());
+            }
             ExprKind::Scan {
                 init,
                 carry_var,
                 body,
                 ..
             } => scan_carries.push((*carry_var, *init, *body)),
+            ExprKind::Call { .. } => has_call = true,
             _ => {}
         }
+    }
+    if has_call && has_eq {
+        #[allow(clippy::cast_possible_truncation)]
+        return (0..d.exprs.len()).map(|i| ExprId(i as u32)).collect();
     }
 
     let mut tainted = BTreeSet::new();
