@@ -15,12 +15,29 @@ set of translation rules:
 * **`LKJCholeskyCov(eta, n, sd_dist)`** is the Cholesky factor `L` of
   `diag(s) R diag(s)` with `s[k] ~ sd_dist` and `R ~ LKJ(eta)`. It becomes the scales
   `<name>_stds`, the correlation factor `<name>_corr_chol` and
-  `<name> = diag(<name>_stds) @ <name>_corr_chol`. An `MvNormal` that uses `L` is an
-  `mv_normal_chol`.
+  `<name> = diag(<name>_stds) @ <name>_corr_chol`. It is recognized by the graph that PyMC
+  builds, never by the name of a variable.
+* **`MvNormal(chol=C)`** is the density of the covariance `C @ C.T`. It becomes
+  `mv_normal_chol` only when `C` is proven to be lower triangular with a positive diagonal:
+  an LKJ Cholesky factor, or `diag(s) @ C` of one with positive scales `s`. Pass any other
+  covariance as `cov=`.
 * **Axes** are matched by dim name. A dim indexed by an integer literal (`u[g, 1]`) is
   declared `seq`, because `.num` `set` dims have no order.
 
+* **Vectors.** The probabilities of a `Categorical` and the argument of a `softmax` need a
+  named last dim, because `.num` normalizes over a dim. A constant array has none.
+* **Casts** are dropped only when they keep the value, such as an integer or a float to a
+  float. `cast(x, "int64")` of a float `x` raises.
+
 Anything that cannot be translated exactly raises. Nothing is dropped or guessed.
+
+**Support contract.** `.num` densities have strict interior support, while PyMC accepts some
+boundary values. `poisson` and `neg_binomial_2` need a mean `> 0`, and `bernoulli` and
+`binomial` need `0 < p < 1`. PyMC gives `Poisson(mu=0)` at 0 and `Bernoulli(p=1)` at 1 the
+log density 0, and `.num` gives them `-inf`. A constant parameter on or outside the boundary
+raises here. A parameter that depends on data or on other variables is not checked: where it
+reaches the boundary, the `.num` density is `-inf`. The same holds for an observed value on the
+boundary of a continuous family, such as an `Exponential` observation of 0.
 """
 
 from __future__ import annotations
@@ -287,6 +304,14 @@ _LINKS: dict[str, tuple[str, int, str]] = {
     "categorical": ("softmax", 0, "categorical_logit"),
 }
 
+# `.num` families with an open parameter range `(0, upper)`: parameter position and `upper`
+_OPEN_RANGES: dict[str, tuple[int, float]] = {
+    "poisson": (0, math.inf),
+    "neg_binomial_2": (0, math.inf),
+    "bernoulli": (0, 1),
+    "binomial": (1, 1),
+}
+
 # Parameters of PyTensor `RandomVariable` ops where they differ from the PyMC signature.
 # `loc` must be zero, and `scale` is the reciprocal of the PyMC rate.
 _RV_OP_PARAMS: dict[str, tuple[str, ...]] = {
@@ -354,6 +379,19 @@ _UNARY_FNS: dict[str, str] = {
     "softmax": "softmax",
 }
 
+# The functions that a constant parameter may use
+_CONSTANT_FNS: dict[str, Any] = {
+    "exp": math.exp,
+    "log": math.log,
+    "log1p": math.log1p,
+    "expm1": math.expm1,
+    "sqrt": math.sqrt,
+    "abs": abs,
+    "square": lambda a: a * a,
+    "tanh": math.tanh,
+    "sigmoid": lambda a: 1 / (1 + math.exp(-a)),
+}
+
 _FULL_SLICE = slice(None)
 
 # (plate variable, dim) for each enclosing plate, outermost first
@@ -401,8 +439,9 @@ def _constant_data(node: Any) -> Any | None:
 def _constant_value(node: Any) -> Any | None:
     """Python scalar for a constant whose elements are all equal, else `None`.
 
-    A constant array counts as its common element, because every use broadcasts it. An
-    array with different elements has no `.num` literal and raises.
+    A constant array counts as its common element, because elementwise uses broadcast it.
+    Uses that depend on the length of a vector require a named dim (`_vector_dim`). An array
+    with different elements has no `.num` literal and raises.
     """
     data = _constant_data(node)
     if data is None or _is_scalar(data):
@@ -414,6 +453,136 @@ def _constant_value(node: Any) -> Any | None:
             "register it with `pm.Data(..., dims=...)`"
         )
     return flat[0]
+
+
+# ============================================================================
+# PyTensor graph patterns
+# ============================================================================
+
+
+def _apply_of(var: Any, op_name: str) -> list[Any] | None:
+    """Inputs of `var` if the op class (or scalar op class) that computes it is `op_name`."""
+    owner = getattr(var, "owner", None)
+    if owner is None:
+        return None
+    op = getattr(owner.op, "core_op", owner.op)
+    op = getattr(op, "scalar_op", op)
+    return list(owner.inputs) if type(op).__name__ == op_name else None
+
+
+def _strip_views(var: Any) -> Any:
+    """Drop the wrapper that `pm.Deterministic` adds."""
+    while (inputs := _apply_of(var, "ViewOp")) is not None:
+        var = inputs[0]
+    return var
+
+
+def _strip_new_axes(var: Any) -> Any:
+    """Drop dimshuffles that only add axes."""
+    while (inputs := _apply_of(var, "DimShuffle")) is not None:
+        order = var.owner.op.new_order
+        if [axis for axis in order if axis != "x"] != list(range(inputs[0].ndim)):
+            break
+        var = inputs[0]
+    return var
+
+
+def _gram_factor(cov: Any) -> Any | None:
+    """`C` when `cov` is the graph `C @ C.T`, which `pm.MvNormal(chol=C)` builds."""
+    inputs = _apply_of(_strip_new_axes(cov), "Dot")
+    if inputs is None:
+        return None
+    lhs, rhs = (_strip_new_axes(i) for i in inputs)
+    transposed = _apply_of(rhs, "DimShuffle")
+    if transposed is None or tuple(rhs.owner.op.new_order) != (1, 0):
+        return None
+    return lhs if _strip_new_axes(transposed[0]) is lhs else None
+
+
+def _is_zero_matrix(var: Any, n: int) -> bool:
+    inputs = _apply_of(var, "Alloc")
+    if inputs is not None:
+        return [_constant_data(i) for i in inputs] == [0, n, n]
+    data = _constant_data(var)
+    return getattr(data, "shape", None) == (n, n) and not data.any()
+
+
+def _packed_lower_triangle(var: Any) -> Any | None:
+    """`packed` when `var` is the graph of `pm.expand_packed_triangular(n, packed)`.
+
+    That graph fills the lower triangle of a zero matrix row by row. Any other fill, such as
+    the upper triangle, is not a match.
+    """
+    inputs = _apply_of(var, "AdvancedIncSubtensor")
+    if inputs is None or len(inputs) != 4 or not var.owner.op.set_instead_of_inc:
+        return None
+    base, packed, rows, cols = inputs
+    n = var.type.shape[0]
+    if tuple(var.owner.op.idx_list) != (0, 1) or n is None or not _is_zero_matrix(base, n):
+        return None
+    fill = [(i, j) for i in range(n) for j in range(i + 1)]
+    for index, want in ((rows, [i for i, _ in fill]), (cols, [j for _, j in fill])):
+        data = _constant_data(index)
+        if getattr(data, "ndim", None) != 1 or data.tolist() != want:
+            return None
+    return packed
+
+
+def _row_norm_factor(var: Any) -> Any | None:
+    """`C` when `var` is `sqrt(diag(C @ C.T))`, the scales that `LKJCholeskyCov` returns."""
+    root = _apply_of(_strip_views(var), "Sqrt")
+    diagonal = None if root is None else _apply_of(root[0], "ExtractDiag")
+    if diagonal is None:
+        return None
+    op = root[0].owner.op
+    return _gram_factor(diagonal[0]) if (op.offset, op.axis1, op.axis2) == (0, 0, 1) else None
+
+
+def _correlation_factor(var: Any) -> Any | None:
+    """`C` when `var` is the correlation matrix that `LKJCholeskyCov` returns."""
+
+    def inverse_scale_factor(node: Any, order: tuple[Any, ...]) -> Any | None:
+        shuffled = _apply_of(node, "DimShuffle")
+        if shuffled is None or tuple(node.owner.op.new_order) != order:
+            return None
+        quotient = _apply_of(shuffled[0], "TrueDiv")
+        if quotient is None or _constant_data(_strip_new_axes(quotient[0])) != 1:
+            return None
+        return _row_norm_factor(quotient[1])
+
+    outer = _apply_of(_strip_views(var), "Mul")
+    inner = None if outer is None or len(outer) != 2 else _apply_of(outer[0], "Mul")
+    if inner is None or len(inner) != 2:
+        return None
+    factor = _gram_factor(inner[1])
+    columns = inverse_scale_factor(inner[0], ("x", 0))
+    rows = inverse_scale_factor(outer[1], (0, "x"))
+    return factor if factor is not None and factor is columns and factor is rows else None
+
+
+def _check_cast(source: Any, target: Any) -> None:
+    """Raise if casting PyTensor variable `source` to the type of `target` changes its value.
+
+    Rounding to single precision is allowed, because `.num` has one real type.
+    """
+    import numpy as np
+
+    old, new = np.dtype(source.dtype), np.dtype(target.dtype)
+    if not (np.can_cast(old, new, "safe") or (new.kind == "f" and new.itemsize >= 4)):
+        raise NotImplementedError(
+            f"cannot translate the cast of {source!r} from {old} to {new}, "
+            "because it can change the value"
+        )
+
+
+def _axis_names(var: Any, dims: tuple[str, ...]) -> dict[int, str]:
+    """Which axis of PyTensor `var`, counted from the right, has which of its named `dims`."""
+    axes = [k - var.ndim for k, size in enumerate(var.type.shape) if size != 1]
+    if not dims or len(axes) < len(dims):  # a scalar, or a dim of size 1
+        axes = list(range(-len(dims), 0))
+    if len(axes) != len(dims):
+        raise NotImplementedError("cannot translate broadcasting along an unnamed axis")
+    return dict(zip(axes, dims))
 
 
 @dataclass
@@ -457,6 +626,8 @@ class _PyMcTranslator:
         self.seq_dims: set[str] = set()
         # Packed PyTensor `LKJCholeskyCov` vectors, which only make sense once expanded.
         self.packed_chol: set[str] = set()
+        # The deterministics that `pm.LKJCholeskyCov` registered itself.
+        self.lkj_dets: set[str] = set()
         self.untranslatable: dict[str, str] = {}
         self.det_exprs: dict[str, Any] = {}
         self.sites: dict[str, _Site] = {}
@@ -467,8 +638,8 @@ class _PyMcTranslator:
         for var in (*self.data, *self.free, *self.observed, *self.dets):
             self.registry[str(var.name)] = var
         self._register_data()
-        lkj_dets = self._register_rvs()
-        dets = [det for det in self.dets if str(det.name) not in lkj_dets]
+        self._register_rvs()
+        dets = [det for det in self.dets if str(det.name) not in self.lkj_dets]
 
         # Deterministics come in declaration order, so the dims of the ones that a
         # deterministic reads are known when it is normalized.
@@ -509,6 +680,7 @@ class _PyMcTranslator:
 
         # Bind each deterministic as soon as the free variables it reads are defined.
         undefined = {str(rv.name) for rv in self.free} | set(binds)
+        undefined |= {f"{name}_stds" for name in self.packed_chol}
 
         def flush_binds() -> None:
             progressed = True
@@ -525,7 +697,7 @@ class _PyMcTranslator:
         for rv in self.free:
             name = str(rv.name)
             self._emit_free(self.sites[name])
-            undefined.discard(name)
+            undefined -= {name, f"{name}_stds"} if name in self.packed_chol else {name}
             flush_binds()
         if binds:
             raise ValueError(f"deterministics {binds} depend on each other")
@@ -573,35 +745,62 @@ class _PyMcTranslator:
         else:
             self.data_types[name] = _SUPPORT_CONSTRUCTORS.get(dtype, Real)
 
-    def _register_rvs(self) -> set[str]:
-        """Record the dims of all RVs. Returns the deterministics that `LKJCholeskyCov` made."""
-        lkj_dets: set[str] = set()
+    def _register_rvs(self) -> None:
+        """Record the dims of all random variables."""
         for rv in self.free:
             name = str(rv.name)
             dims = self._declared_dims(rv)
+            self._check_transform(rv)
             if self._rv_key(rv) in ("lkjcholeskycov", "lkjcorrchol"):
                 dim = self._lkj_dim(rv, dims)
                 self.dims[name] = (dim, dim)
                 if not isinstance(rv, PyMcExpr):
                     self.packed_chol.add(name)
-                    if f"{name}_stds" in self.registry:
-                        lkj_dets.add(f"{name}_stds")
-                        self.dims[f"{name}_stds"] = (dim,)
-                    if f"{name}_corr" in self.registry:
-                        lkj_dets.add(f"{name}_corr")
-                        self.untranslatable[f"{name}_corr"] = "the LKJ correlation matrix"
-                        warnings.warn(
-                            f"from_pymc() does not translate the derived matrix {name}_corr; "
-                            f"compute it from {name}_corr_chol",
-                            stacklevel=4,
-                        )
+                    self._register_lkj_dets(name, dim)
                 continue
             if self._ndim(rv) > len(dims):
                 raise ValueError(f"random variable {name!r} is an array; give it `dims=`")
             self.dims[name] = dims
         for rv in self.observed:
             self._register_observed(rv)
-        return lkj_dets
+
+    def _register_lkj_dets(self, name: str, dim: str) -> None:
+        """Find the scales and correlations that `pm.LKJCholeskyCov(name, ...)` registered."""
+        stds, corr = f"{name}_stds", f"{name}_corr"
+        for det in self.dets:
+            if det.name == stds and self._lkj_name(_row_norm_factor(det)) == name:
+                self.lkj_dets.add(stds)
+            if det.name == corr and self._lkj_name(_correlation_factor(det)) == name:
+                self.lkj_dets.add(corr)
+                self.untranslatable[corr] = "the LKJ correlation matrix"
+                warnings.warn(
+                    f"from_pymc() does not translate the derived matrix {corr}; "
+                    f"compute it from {name}_corr_chol",
+                    stacklevel=5,
+                )
+        for part in (stds, f"{name}_corr_chol"):
+            if part in self.registry and part not in self.lkj_dets:
+                raise ValueError(f"{part!r} is needed for the parts of {name!r}; rename it")
+        self.dims[stds] = (dim,)
+
+    def _lkj_name(self, factor: Any) -> str | None:
+        """Name of the `LKJCholeskyCov` whose expanded Cholesky factor is `factor`."""
+        packed = _packed_lower_triangle(factor)
+        name = getattr(packed, "name", None)
+        return name if name in self.packed_chol and self.registry[name] is packed else None
+
+    def _check_transform(self, rv: Any) -> None:
+        """Raise on a user-given transform, which can restrict the support (`ordered`)."""
+        transforms = dict(getattr(self.model, "rvs_to_transforms", None) or {})
+        transform = None if isinstance(rv, PyMcExpr) else transforms.get(rv)
+        if transform is None:
+            return
+        from pymc.distributions.transforms import _default_transform
+
+        if type(transform) is not type(_default_transform(rv.owner.op, rv)):
+            raise NotImplementedError(
+                f"the transform {type(transform).__name__} of {rv.name!r} is not supported"
+            )
 
     def _register_observed(self, rv: Any) -> None:
         name = str(rv.name)
@@ -611,7 +810,7 @@ class _PyMcTranslator:
         else:
             target = dict(getattr(self.model, "rvs_to_values", None) or {}).get(rv)
             while getattr(target, "owner", None) is not None:
-                target = self._identity_input(target)
+                target = self._observed_input(target)
         data_name = target if isinstance(target, str) else getattr(target, "name", None)
         data_name = data_name if isinstance(data_name, str) else name
         self.alias[name] = data_name
@@ -629,10 +828,11 @@ class _PyMcTranslator:
             self.dims[data_name] = dims
             self.dims[name] = dims
 
-    def _identity_input(self, var: Any) -> Any:
-        cls = type(var.owner.op).__name__.lower()
-        scalar = type(getattr(var.owner.op, "scalar_op", None)).__name__.lower()
-        if "cast" in (cls, scalar) or cls in _IDENTITY_OPS:
+    def _observed_input(self, var: Any) -> Any:
+        if _apply_of(var, "Cast") is not None:
+            _check_cast(var.owner.inputs[0], var)
+            return var.owner.inputs[0]
+        if type(var.owner.op).__name__.lower() in _IDENTITY_OPS:
             return var.owner.inputs[0]
         raise NotImplementedError(f"observed data of {var.name!r} is computed, not `pm.Data`")
 
@@ -763,6 +963,8 @@ class _PyMcTranslator:
             return _call("neg", *args)
         if op in ("reciprocal", "inv") and len(args) == 1:
             return _call("div", 1, *args)
+        if op == "softmax" and len(args) == 1:
+            self._vector_dim(args[0], "the argument of `softmax`")
         if op in _UNARY_FNS and len(args) == 1:
             return _call(_UNARY_FNS[op], *args)
         raise NotImplementedError(f"unsupported PyMC expression node: {op!r} in {source!r}")
@@ -824,6 +1026,12 @@ class _PyMcTranslator:
             cls = type(op).__name__.lower()
         if cls in _IDENTITY_OPS:
             return self._normalize(inputs[0])
+        lkj_name = self._lkj_name(var)
+        if lkj_name is not None:
+            return self._ref(lkj_name)
+        lkj_name = self._lkj_name(_row_norm_factor(var))
+        if lkj_name is not None:
+            return self._ref(f"{lkj_name}_stds")
         if cls == "dimshuffle":
             kept = [axis for axis in op.new_order if axis != "x"]
             if kept != sorted(kept):
@@ -831,6 +1039,8 @@ class _PyMcTranslator:
             return self._normalize(inputs[0])
         if cls == "elemwise":
             scalar = type(op.scalar_op).__name__.lower()
+            if scalar == "cast":
+                _check_cast(inputs[0], var)
             if scalar in ("cast", "identity"):
                 return self._normalize(inputs[0])
             if scalar == "second":  # broadcasts input 1 to the shape of input 0
@@ -840,9 +1050,25 @@ class _PyMcTranslator:
             aligned = self._align([(i, self._dims_of(a)) for i, a in zip(inputs, args)])
             if aligned != self._dims_of(node):
                 raise NotImplementedError(f"cannot translate the broadcast to dims {aligned}")
+            _axis_names(var, aligned)  # a constant array can add an unnamed axis
             return node
         if cls == "softmax":
-            return self._apply("softmax", [self._normalize(inputs[0])], var)
+            axis = op.axis
+            axes = tuple(range(var.ndim)) if axis is None else axis
+            axes = (axes,) if isinstance(axes, int) else tuple(axes)
+            if [a % var.ndim for a in axes] != [var.ndim - 1]:
+                raise NotImplementedError(
+                    f"cannot translate a softmax over axis {axis}; only the last axis is supported"
+                )
+            arg = self._normalize(inputs[0])
+            self._require_last_axis(inputs[0], arg)
+            return self._apply("softmax", [arg], var)
+        if cls == "allocdiag":
+            arg = self._normalize(inputs[0])
+            if (op.offset, op.axis1, op.axis2, inputs[0].ndim) != (0, 0, 1, 1):
+                raise NotImplementedError("only `diag` of a vector on the main diagonal is supported")
+            self._vector_dim(arg, "the argument of `diag`")
+            return _call("diag", arg)
         if cls == "dot":
             node = self._apply("matmul", [self._normalize(i) for i in inputs], var)
             if len(self._dims_of(node)) != sum(size != 1 for size in var.type.shape):
@@ -855,15 +1081,19 @@ class _PyMcTranslator:
             if idx_list is None:
                 idx_list = tuple(range(len(inputs) - 1))
             elems = []
-            for entry in idx_list:
+            arrays: list[int] = []
+            for pos, entry in enumerate(idx_list):
                 is_position = isinstance(entry, int)
-                elems.append(self._index_elem(inputs[1 + entry] if is_position else entry))
+                elem = self._index_elem(inputs[1 + entry] if is_position else entry)
+                if is_position and cls == "advancedsubtensor":
+                    arrays.append(pos)
+                    if inputs[1 + entry].ndim != len(self._dims_of(elem)):
+                        raise NotImplementedError("cannot index with an array with an unnamed axis")
+                elems.append(elem)
+            # NumPy moves the axis of array indices that a slice separates to the front.
+            if arrays and arrays != list(range(arrays[0], arrays[-1] + 1)):
+                raise NotImplementedError("cannot translate array indices separated by a slice")
             return self._index(self._normalize(inputs[0]), elems)
-        if "incsubtensor" in cls and getattr(op, "set_instead_of_inc", False):
-            # `pm.expand_packed_triangular`, the only way PyMC reads an `LKJCholeskyCov`
-            name = getattr(inputs[1], "name", None)
-            if name in self.packed_chol and self.registry[name] is inputs[1]:
-                return self._ref(name)
         raise NotImplementedError(f"unsupported PyMC expression node: {op} in {var!r}")
 
     @staticmethod
@@ -875,12 +1105,7 @@ class _PyMcTranslator:
         """
         names: dict[int, str] = {}
         for var, dims in operands:
-            axes = [k - var.ndim for k, size in enumerate(var.type.shape) if size != 1]
-            if not dims or len(axes) < len(dims):  # a scalar, or a dim of size 1
-                axes = list(range(-len(dims), 0))
-            if len(axes) != len(dims):
-                raise NotImplementedError("cannot translate broadcasting along an unnamed axis")
-            for axis, dim in zip(axes, dims):
+            for axis, dim in _axis_names(var, dims).items():
                 if names.setdefault(axis, dim) != dim:
                     raise NotImplementedError(
                         f"PyMC broadcasts dim {dim!r} against dim {names[axis]!r}; "
@@ -895,6 +1120,7 @@ class _PyMcTranslator:
             lhs, rhs = node.args
             ld, rd = self._dims_of(lhs), self._dims_of(rhs)
             if ld and rd and ld[-1] == rd[-1]:
+                self._require_last_axis(arg, node)
                 return self._product("dot", lhs, rhs)
         raise NotImplementedError("only sums of the form `(a * b).sum(axis=-1)` are supported")
 
@@ -931,13 +1157,28 @@ class _PyMcTranslator:
         extra = [d for ds in dims for d in ds if d not in longest]
         return (*longest, *dict.fromkeys(extra))
 
-    def _check_dims(self, name: str, expr: Any, dims: tuple[str, ...]) -> None:
-        """Require that `expr` broadcasts to `dims`."""
+    def _check_dims(
+        self, name: str, expr: Any, dims: tuple[str, ...], *, event_rank: int = 0
+    ) -> None:
+        """Require that `expr`, without its last `event_rank` dims, broadcasts to `dims`."""
         rest = iter(dims)
-        if not all(dim in rest for dim in self._dims_of(expr)):
+        read = self._dims_of(expr)
+        if not all(dim in rest for dim in read[: len(read) - event_rank]):
+            raise ValueError(f"{name!r} has dims {dims}, but reads a value with dims {read}")
+
+    def _vector_dim(self, node: Any, what: str) -> None:
+        """Require that `node` is a vector over a named dim."""
+        if not self._dims_of(node) and not isinstance(node, Expr):
             raise ValueError(
-                f"{name!r} has dims {dims}, but reads a value with dims {self._dims_of(expr)}"
+                f"{what} is a constant or a value without a named dim; "
+                "register the array with `pm.Data(..., dims=...)`"
             )
+
+    def _require_last_axis(self, var: Any, node: Any) -> None:
+        """Require that the last axis of PyTensor `var` is the last named dim of its `node`."""
+        dims = self._dims_of(node)
+        if dims and _axis_names(var, dims).get(-1) != dims[-1]:
+            raise NotImplementedError("cannot translate a reduction over an unnamed axis")
 
     def _infer_index_types(self) -> None:
         """Find which data indexes which dim, and which dims are indexed by position."""
@@ -1129,12 +1370,14 @@ class _PyMcTranslator:
         if len(values) != len(names):
             raise NotImplementedError(f"unexpected parameters of {key!r} on RV {name!r}")
         if key == "mvnormal":
-            chol = self._cholesky_of_gram(values[1])
+            chol = _gram_factor(values[1])
             if chol is not None:
                 params = {"mu": self._normalize(values[0]), "chol": self._normalize(chol)}
                 return self._make_site(name, key, family, params, None, None, None)
         params = {n: self._normalize(v) for n, v in zip(names, values)}
-        if name and key != "categorical":
+        if name and key == "categorical":
+            self._align_batch(rv, name, values[0], params["p"])
+        elif name:
             operands = [(v, self._dims_of(params[n])) for n, v in zip(names, values)]
             self._align([(rv, self.dims[name]), *(operands[:1] if family.event_rank else operands)])
         if params.pop("loc", 0) != 0:
@@ -1146,31 +1389,17 @@ class _PyMcTranslator:
         trunc = (params.pop("lower"), params.pop("upper")) if is_truncated_normal else None
         return self._make_site(name, key, family, params, None, trunc, None)
 
-    @staticmethod
-    def _cholesky_of_gram(cov: Any) -> Any | None:
-        """`C` when `cov` is the graph `C @ C.T` that `pm.MvNormal(chol=C)` builds."""
-
-        def strip(var: Any) -> Any:
-            while var.owner is not None and type(var.owner.op).__name__ == "DimShuffle":
-                order = var.owner.op.new_order
-                if [a for a in order if a != "x"] != list(range(var.owner.inputs[0].ndim)):
-                    break
-                var = var.owner.inputs[0]
-            return var
-
-        cov = strip(cov)
-        if cov.owner is None:
-            return None
-        op = getattr(cov.owner.op, "core_op", cov.owner.op)
-        if type(op).__name__ != "Dot":
-            return None
-        lhs, rhs = (strip(i) for i in cov.owner.inputs)
-        is_transpose = (
-            rhs.owner is not None
-            and type(rhs.owner.op).__name__ == "DimShuffle"
-            and tuple(rhs.owner.op.new_order) == (1, 0)
-        )
-        return lhs if is_transpose and strip(rhs.owner.inputs[0]) is lhs else None
+    def _align_batch(self, rv: Any, name: str, probs: Any, node: Any) -> None:
+        """Require that the leading axes of `probs` have the dims of the variable `name`."""
+        self._vector_dim(node, f"{name!r}: the probability vector of a `Categorical`")
+        self._require_last_axis(probs, node)
+        own = _axis_names(rv, self.dims[name])
+        for axis, dim in _axis_names(probs, self._dims_of(node)).items():
+            if axis != -1 and own.get(axis + 1) != dim:
+                raise NotImplementedError(
+                    f"{name!r} has dims {self.dims[name]}, "
+                    f"but its probabilities have dims {self._dims_of(node)}"
+                )
 
     @staticmethod
     def _neg_binomial_mean(n: Any, p: Any) -> Any:
@@ -1209,6 +1438,8 @@ class _PyMcTranslator:
                     family = _FAMILIES["mvnormalchol" if alternative == "chol" else "mvnormalprec"]
         if key == "mvnormal" and self._is_chol(params.get("cov")):
             raise ValueError(f"{name!r}: `cov=` is a Cholesky factor; pass it as `chol=`")
+        if "chol" in params:
+            self._check_chol(name, params["chol"])
         params = {**family.defaults, **params}
         optional = {"n", "sd_dist"} if key == "lkjcholeskycov" else set()
         if set(params) - optional != set(family.params) - optional:
@@ -1220,10 +1451,89 @@ class _PyMcTranslator:
             bounds = [None if isinstance(b, float) and math.isinf(b) else b for b in bounds]
             trunc = tuple(bounds) if any(b is not None for b in bounds) else None
         weight = None if weight is None else self._normalize(weight)
+        if family.num in _OPEN_RANGES:
+            pos, upper = _OPEN_RANGES[family.num]
+            param = family.params[pos]
+            value = self._constant(params[param])
+            is_link = _is_op(params[param], _LINKS[family.num][0])
+            if value is not None and not is_link and not 0 < value < upper:
+                raise ValueError(
+                    f"{name!r}: `{family.num}` has strict interior support and needs "
+                    f"0 < {param} < {upper}, got the constant {value}"
+                )
         return _Site(name, key, family, params, self.dims.get(name, ()), support, trunc, weight)
 
+    def _constant(self, node: Any) -> float | None:
+        """Value of an expression that reads no variables, or NaN if it has none."""
+        if _is_scalar(node):
+            return node
+        if not isinstance(node, PyMcExpr):
+            return None
+        if node.op == "ref":
+            return self._constant(self.det_exprs.get(str(node.name)))
+        if node.op in ("zeros", "ones"):
+            return int(node.op == "ones")
+        fn = {"neg": lambda a: -a, **_BINARY_OPS, **_CONSTANT_FNS}.get(node.op)
+        args = [self._constant(a) for a in node.args]
+        if fn is None or any(a is None for a in args):
+            return None
+        try:
+            value = fn(*args)
+        except (ArithmeticError, ValueError):
+            return math.nan
+        return value if _is_scalar(value) else math.nan
+
+    def _is_positive(self, node: Any) -> bool:
+        """Whether every element of `node` is proven to be positive."""
+        value = self._constant(node)
+        if value is not None:
+            return value > 0
+        if not isinstance(node, PyMcExpr):
+            return False
+        if node.op == "ref":
+            name = str(node.name)
+            if name in self.det_exprs:
+                return self._is_positive(self.det_exprs[name])
+            if name in {f"{chol}_stds" for chol in self.packed_chol}:
+                return True
+            rv = next((rv for rv in self.free if str(rv.name) == name), None)
+            if rv is None:
+                return False
+            if getattr(rv, "support", None) is not None:
+                return str(rv.support).lower() in ("positive", "unit")
+            family = _FAMILIES.get(self._rv_key(rv))
+            return family is not None and family.support in (Positive, Unit)
+        if node.op in ("exp", "sigmoid", "softplus"):
+            return True
+        if node.op in ("sqrt", "square", "abs", "add", "mul", "div"):
+            return all(self._is_positive(a) for a in node.args)
+        return node.op in ("index", "pow") and self._is_positive(node.args[0])
+
+    def _check_chol(self, name: str, chol: Any) -> None:
+        """Require a proven Cholesky factor. Raw `.num` text is taken as it is."""
+        if isinstance(chol, Expr):
+            return
+        problem = None
+        if not self._is_chol(chol):
+            problem = "is not known to be lower triangular"
+        elif not self._has_positive_diagonal(chol):
+            problem = "is not known to have a positive diagonal"
+        if problem:
+            raise NotImplementedError(
+                f"{name!r}: the Cholesky factor of its covariance {problem}. Use the factor of an "
+                "`LKJCholeskyCov`, or register the covariance matrix with `pm.Data` and pass it as `cov=`"
+            )
+
+    def _has_positive_diagonal(self, chol: Any) -> bool:
+        if _is_op(chol, "ref") and chol.name in self.det_exprs:
+            return self._has_positive_diagonal(self.det_exprs[chol.name])
+        if _is_op(chol, "matmul"):
+            scales, factor = chol.args
+            return self._is_positive(scales.args[0]) and self._has_positive_diagonal(factor)
+        return True  # an LKJ factor
+
     def _is_chol(self, node: Any) -> bool:
-        """Whether `node` is known to be a Cholesky factor."""
+        """Whether `node` is an LKJ Cholesky factor, or a diagonal matrix times one."""
         if _is_op(node, "ref"):
             if node.name in self.det_exprs:
                 return self._is_chol(self.det_exprs[node.name])
@@ -1292,7 +1602,7 @@ class _PyMcTranslator:
             scales = self._sd_site(site)
             for name in (scales.name, corr_name):
                 var = self.registry.get(name)
-                if var is not None and site.name not in self.packed_chol:
+                if var is not None and name not in self.lkj_dets:
                     raise ValueError(f"{name!r} is needed for the parts of {site.name!r}")
             self._emit_free(scales)
         dist = Dist("lkj_corr_chol", (self._render(site.params["eta"], ()),))
@@ -1351,10 +1661,17 @@ class _PyMcTranslator:
         if event:
             rendered = [self._vector(args[0], event[0], plates)]
             for matrix in args[1:]:
-                if len(self._dims_of(matrix)) < 2 and not isinstance(matrix, Expr):
+                dims = self._dims_of(matrix)
+                if len(dims) < 2 and not isinstance(matrix, Expr):
                     raise ValueError(f"{site.name!r}: the matrix of `{num}` has no named dims")
+                if dims and dims[-2:] != event * 2:
+                    raise ValueError(
+                        f"{site.name!r}: the matrix of `{num}` has dims {dims}, not {event * 2}"
+                    )
                 rendered.append(self._render(matrix, plates))
         elif num in ("categorical", "categorical_logit"):
+            self._vector_dim(args[0], f"{site.name!r}: the probability vector of a `Categorical`")
+            self._check_dims(site.name, args[0], site.dims, event_rank=1)
             rendered = [self._render_along(args[0], -1, plates)]
         else:
             rendered = [self._render(a, plates) for a in args]
@@ -1395,6 +1712,11 @@ def from_pymc(
 
     Call `.export_num()` on the returned builder to get canonical `.num` source text.
     The module docstring lists the translation rules.
+
+    `.num` densities have strict interior support: a mean of 0 or a probability of 0 or 1 is
+    outside the support, although PyMC accepts it. A constant like that raises `ValueError`.
+    One that comes from data or from other variables is not checked, and gives the density
+    `-inf` in `.num`. See the support contract in the module docstring.
 
     Raises `TypeError` if `pm_model` is not a model, and `NotImplementedError` or
     `ValueError` if a part of the model has no exact translation.

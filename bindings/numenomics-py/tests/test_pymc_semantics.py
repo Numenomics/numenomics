@@ -20,6 +20,8 @@ from numenomics.ppl import Expr, Normal, _find_cli_binary, _native_module, exp
 try:
     import numpy as np
     import pymc as pm
+    import pytensor.tensor as pt
+    from pymc.distributions.transforms import ordered
 except ImportError:
     pm = None
 
@@ -255,6 +257,23 @@ model slopes[Group, seq Coef, Obs](
         self.assertEqual(self.num(self.slopes(E("zeros", (2,)), chol="chol")), want)
         self.assertEqual(self.num(self.slopes(mu=0, chol="chol")), want)
 
+    def test_only_a_proven_cholesky_factor_is_used_as_one(self) -> None:
+        def scaled(prior: str) -> PyMcModel:
+            model = self.slopes(mu=0, chol=E("diag", ("t",)) @ E("ref", name="chol"))
+            model.free_RVs.insert(0, PyMcRV("t", prior, 1.0, dims="Coef"))
+            if prior == "Normal":
+                model.free_RVs[0].params = (0.0, 1.0)
+            return model
+
+        self.assertIn("mv_normal_chol(zeros(Coef), diag(t) @ chol)", self.num(scaled("HalfNormal")))
+        with self.assertRaisesRegex(NotImplementedError, "positive diagonal"):
+            from_pymc(scaled("Normal"))
+        matrix = PyMcData("A", "real", dims=("Coef", "Coef"))
+        model = self.slopes(mu=0, chol="A")
+        model.data_vars.append(matrix)
+        with self.assertRaisesRegex(NotImplementedError, "lower triangular"):
+            from_pymc(model)
+
     def test_errors(self) -> None:
         with self.assertRaisesRegex(ValueError, "pass it as `chol=`"):
             from_pymc(self.slopes(mu=0, cov="chol"))
@@ -314,6 +333,11 @@ class TestNothingIsDropped(ModelTestCase):
             (model(PyMcRV("a", "Normal", E("erf", ("x",)), 1)), NotImplementedError, "erf"),
             (model(PyMcRV("a", "Normal", "x", 1, dims="K")), ValueError, "dims"),
             (with_potential, NotImplementedError, "Potential"),
+            (model(PyMcRV("a", "Poisson", 0)), ValueError, "strict interior"),
+            (model(PyMcRV("a", "NegativeBinomial", 0, 1)), ValueError, "strict interior"),
+            (model(PyMcRV("a", "Bernoulli", 1)), ValueError, "strict interior"),
+            (model(PyMcRV("a", "Binomial", 3, 0.0)), ValueError, "strict interior"),
+            (model(PyMcRV("a", "Categorical", 0.5)), ValueError, "named dim"),
         ]
         for bad, error, message in cases:
             with self.subTest(message=message), self.assertRaisesRegex(error, message):
@@ -368,6 +392,171 @@ class TestLivePyMc(ModelTestCase):
             pm.Normal("b", a, 1, dims="B")
         with self.assertRaisesRegex(NotImplementedError, "by name"):
             from_pymc(model)
+
+    def assert_not_translated(
+        self, build: Any, error: type[Exception], message: str, logp: float | None = None, **point: Any
+    ) -> None:
+        """`from_pymc()` must reject the model of `build()`, whose PyMC log density is `logp`."""
+        with pm.Model(coords={"K": range(2), "J": range(2), "Obs": range(3)}) as model:
+            build()
+        if logp is not None:
+            point = {k: np.asarray(v, dtype=float) for k, v in point.items()}
+            self.assertAlmostEqual(float(model.compile_logp()(point)), logp, places=5)
+        with self.assertRaisesRegex(error, message):
+            from_pymc(model)
+
+    def test_general_matrix_is_not_a_cholesky_factor(self) -> None:
+        def gram(**kwargs: Any) -> None:
+            matrix = pm.Data("A", np.array([[1.0, 1.0], [0.0, 1.0]]), dims=("K", "K"))
+            cov = {"cov": matrix @ matrix.T} if kwargs["cov"] else {"chol": matrix}
+            pm.MvNormal("u", mu=np.zeros(2), dims="K", **cov)
+
+        u = [0.0, 1.0]
+        message = "lower triangular"
+        # `mv_normal_chol(0, A)` would give -2.337877.
+        self.assert_not_translated(
+            lambda: gram(cov=True), NotImplementedError, message, -2.837877, u=u
+        )
+        self.assert_not_translated(lambda: gram(cov=False), NotImplementedError, message)
+
+        def signed_scales() -> None:
+            chol, _, _ = pm.LKJCholeskyCov("L", n=2, eta=2.0, sd_dist=pm.HalfNormal.dist(1.0))
+            scales = pm.Normal("t", 0, 1, dims="K")
+            pm.MvNormal("u", mu=np.zeros(2), chol=pt.diag(scales) @ chol, dims="K")
+
+        self.assert_not_translated(signed_scales, NotImplementedError, "positive diagonal")
+
+    def test_casts_that_change_the_value(self) -> None:
+        def cast(dtype: str) -> None:
+            x = pm.Normal("x", 0, 1)
+            pm.Normal("y", pt.cast(x, dtype), 1)
+
+        std = -0.9189385
+        # The mean is 1, not 1.5.
+        logp = 2 * std - 0.5 * 1.5**2 - 0.5 * (1.5 - 1) ** 2
+        self.assert_not_translated(
+            lambda: cast("int64"), NotImplementedError, "cast", logp, x=1.5, y=1.5
+        )
+        self.assert_not_translated(lambda: cast("bool"), NotImplementedError, "cast")
+
+        def narrow() -> None:
+            group = pm.Data("group", np.array([0, 1, 300]), dims="Obs")
+            pm.Normal("y", pt.cast(group, "int8"), 1, dims="Obs")
+
+        self.assert_not_translated(narrow, NotImplementedError, "cast")
+
+        def observed() -> None:
+            x = pm.Data("x", np.array([0.5, 1.5, 2.5]), dims="Obs")
+            pm.Poisson("y", 2.0, observed=x, dims="Obs")
+
+        self.assert_not_translated(observed, NotImplementedError, "cast")
+
+    def test_casts_that_keep_the_value(self) -> None:
+        with pm.Model(coords={"Obs": range(3)}) as model:
+            n = pm.Data("n", np.arange(3), dims="Obs")
+            b = pm.Normal("b", 0, 1)
+            mean = pt.cast(b, "float32").astype("float64") * pt.cast(n, "float64")
+            pm.Normal("y", mean, 1, observed=np.zeros(3), dims="Obs")
+        self.assertIn("observe y[i] ~ normal(b * n[i], 1)", self.num(model))
+
+    def test_softmax_axis(self) -> None:
+        def choice(axis: int | None) -> None:
+            x = pm.Data("X", np.log([[24.0, 2.0], [6.0, 8.0]]), dims=("J", "K"))
+            pm.Categorical("y", p=pm.math.softmax(x, axis=axis), observed=[0, 1], dims="J")
+
+        # Over the last axis the log density is -0.639658.
+        self.assert_not_translated(lambda: choice(0), NotImplementedError, "axis", -0.446287)
+        self.assert_not_translated(lambda: choice(None), NotImplementedError, "axis")
+
+        def unnamed_axis() -> None:
+            x = pm.Normal("x", 0, 1, dims="Obs")
+            pm.Deterministic("d", pm.math.softmax(x[:, None], axis=-1)[:, 0], dims="Obs")
+
+        self.assert_not_translated(unnamed_axis, NotImplementedError, "unnamed axis")
+        with pm.Model(coords={"J": range(2), "K": range(2)}) as model:
+            choice(-1)
+        self.assertIn("observe y[i] ~ categorical_logit(X[i])", self.num(model))
+
+    def test_sum_over_an_unnamed_axis(self) -> None:
+        def product() -> None:
+            x = pm.Normal("x", 0, 1, dims="Obs")
+            pm.Normal("y", (x[:, None] * x[:, None]).sum(axis=-1), 1, dims="Obs")
+
+        self.assert_not_translated(product, NotImplementedError, "unnamed axis")
+
+    def test_lkj_parts_are_found_by_graph_not_by_name(self) -> None:
+        def packed() -> Any:
+            sd_dist = pm.Exponential.dist(1.0)
+            return pm.LKJCholeskyCov("L", n=2, eta=2.0, sd_dist=sd_dist, compute_corr=False)
+
+        def use(chol: Any) -> None:
+            pm.MvNormal("u", mu=np.zeros(2), chol=chol, dims="K")
+
+        def unrelated_stds() -> None:
+            use(pm.math.expand_packed_triangular(2, packed()))
+            m = pm.Normal("m", 0, 1, dims="K")
+            pm.Normal("z", pm.Deterministic("L_stds", 3 * m, dims="K"), 1, dims="K")
+
+        def upper() -> None:
+            use(pm.math.expand_packed_triangular(2, packed(), lower=False))
+
+        def swapped() -> None:
+            rows, cols = np.array([0, 1, 1]), np.array([0, 1, 0])
+            use(pt.set_subtensor(pt.zeros((2, 2))[rows, cols], packed()))
+
+        def nonzero_base() -> None:
+            use(pt.set_subtensor(pt.ones((2, 2))[np.tril_indices(2)], packed()))
+
+        self.assert_not_translated(unrelated_stds, ValueError, "'L_stds'.*rename")
+        for build in (upper, swapped, nonzero_base):
+            with self.subTest(build=build.__name__):
+                self.assert_not_translated(build, NotImplementedError, "Subtensor")
+
+        with pm.Model(coords={"K": range(2)}) as model:
+            use(pm.math.expand_packed_triangular(2, packed()))
+            m = pm.Normal("m", 0, 1, dims="K")
+            pm.Normal("z", pm.Deterministic("L_corr", 3 * m, dims="K"), 1, dims="K")
+        self.assertIn("z[i] ~ normal(L_corr[i], 1)", self.num(model))
+
+    def test_lkj_scales_without_a_name(self) -> None:
+        with pm.Model(coords={"K": range(2)}) as model:
+            chol, _, stds = pm.LKJCholeskyCov(
+                "L", n=2, eta=2.0, sd_dist=pm.Exponential.dist(1.0), store_in_trace=False
+            )
+            pm.MvNormal("u", mu=pm.Deterministic("v", 2 * stds, dims="K"), chol=chol, dims="K")
+        source = self.num(model)
+        self.assertLess(source.index("L_stds[i]: positive"), source.index("v = 2 * L_stds"))
+
+    def test_boundary_constants(self) -> None:
+        zeros, ones, message = np.zeros(3, int), np.ones(3, int), "strict interior"
+        cases = [
+            lambda: pm.Poisson("y", mu=0, observed=zeros, dims="Obs"),
+            lambda: pm.NegativeBinomial("y", mu=0.0, alpha=1.0, observed=zeros, dims="Obs"),
+            lambda: pm.Bernoulli("y", p=1, observed=ones, dims="Obs"),
+            lambda: pm.Bernoulli("y", p=0.0, observed=zeros, dims="Obs"),
+            lambda: pm.Bernoulli("y", p=pt.as_tensor(1.0) - 0.0, observed=ones, dims="Obs"),
+            lambda: pm.Binomial("y", n=1, p=1.0, observed=ones, dims="Obs"),
+        ]
+        for case, build in enumerate(cases):
+            with self.subTest(case=case):
+                self.assert_not_translated(build, ValueError, message, 0.0)
+
+    def test_constant_probability_vector(self) -> None:
+        def constant() -> None:
+            pm.Categorical("y", p=[0.5, 0.5], observed=[0, 1, 0], dims="Obs")
+
+        self.assert_not_translated(constant, ValueError, "named dim", 3 * float(np.log(0.5)))
+        with pm.Model(coords={"K": range(2), "Obs": range(3)}) as model:
+            p = pm.Data("p", np.array([0.5, 0.5]), dims="K")
+            pm.Categorical("y", p=p, observed=[0, 1, 0], dims="Obs")
+        self.assertIn("observe y[i] ~ categorical(p)", self.num(model))
+
+    def test_transform_that_restricts_the_support(self) -> None:
+        self.assert_not_translated(
+            lambda: pm.Normal("x", 0, 1, dims="K", transform=ordered, initval=[0.0, 1.0]),
+            NotImplementedError,
+            "transform Ordered",
+        )
 
 
 if __name__ == "__main__":

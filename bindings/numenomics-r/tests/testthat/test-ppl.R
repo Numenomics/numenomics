@@ -159,6 +159,35 @@ test_that("a CLI fallback fit works in every downstream helper", {
   expect_equal(fit$draws, native$draws)
 })
 
+test_that("empty data is a JSON object", {
+  expect_equal(ns$.num_data_to_json(list()), "{}")
+  expect_equal(ns$.num_data_to_json(NULL), "{}")
+  expect_equal(ns$.num_data_to_json(list(dims = list())), '{"dims":{}}')
+  expect_equal(ns$.num_data_to_json(list(dims = list(N = 0L), y = list())), '{"dims":{"N":0},"y":[]}')
+})
+
+expect_empty_data_works <- function() {
+  src <- "model m() { x ~ normal(0, 1) }"
+  fit <- sample_num(src, list(), chains = 1L, warmup = 20L, draws = 20L)
+  expect_equal(nrow(fit$draws), 20L)
+  expect_equal(explain_num(src, list())$model, "m")
+  expect_true(audit_num(src, list())$passed)
+  sbc <- sbc_num(
+    src, list(),
+    sims = 2L, chains = 1L, warmup = 20L, draws = 20L, primed_bounds = list()
+  )
+  expect_type(sbc, "list")
+}
+
+test_that("empty data works through the native backend", {
+  without_cli(expect_empty_data_works())
+})
+
+test_that("empty data works through the CLI", {
+  skip_without_cli()
+  without_native(expect_empty_data_works())
+})
+
 test_that("every export has a help page", {
   topics <- readRDS(system.file("help", "aliases.rds", package = "numenomics"))
   expect_setequal(setdiff(getNamespaceExports("numenomics"), names(topics)), character())

@@ -476,6 +476,18 @@ export_num <- function(m) {
   jsonlite::toJSON(x, auto_unbox = TRUE, digits = NA, null = "null")
 }
 
+# Data, `dims` and bounds are JSON objects for both backends, also when they are empty.
+# `.num_to_json(list())` alone gives `[]`, which is right for an empty array such as `y = list()`.
+.num_data_to_json <- function(data) {
+  empty_object <- structure(list(), names = character())
+  if (length(data) == 0L) {
+    data <- empty_object
+  } else if (is.list(data) && is.list(data$dims) && length(data$dims) == 0L) {
+    data$dims <- empty_object
+  }
+  as.character(.num_to_json(data))
+}
+
 .num_from_json <- function(text) {
   jsonlite::fromJSON(text, simplifyVector = TRUE)
 }
@@ -543,7 +555,7 @@ format_num <- function(x) {
 explain_num <- function(x, data = NULL, model = NULL, optimize = 6L) {
   src <- .num_as_source(x)
   mname <- .num_infer_model_name(x, model)
-  data_json <- if (is.null(data)) "{}" else as.character(.num_to_json(data))
+  data_json <- .num_data_to_json(data)
   fn <- .num_native_fn("numenomics_ppl_explain")
   if (!is.null(fn)) {
     return(.num_from_json(fn(src, data_json, mname, as.integer(optimize))))
@@ -583,7 +595,7 @@ sample_num <- function(
     seed = 42) {
   src <- .num_as_source(x)
   mname <- .num_infer_model_name(x, model)
-  data_json <- as.character(.num_to_json(data))
+  data_json <- .num_data_to_json(data)
   fn <- .num_native_fn("numenomics_ppl_sample")
   if (!is.null(fn)) {
     raw_json <- fn(
@@ -644,8 +656,8 @@ sbc_num <- function(
   mode <- match.arg(mode)
   src <- .num_as_source(model)
   mname <- .num_infer_model_name(model, NULL)
-  data_json <- as.character(.num_to_json(data))
-  pb_json <- if (is.null(primed_bounds)) NULL else as.character(.num_to_json(primed_bounds))
+  data_json <- .num_data_to_json(data)
+  pb_json <- if (is.null(primed_bounds)) NULL else .num_data_to_json(primed_bounds)
   fn <- .num_native_fn("numenomics_ppl_sbc")
   if (!is.null(fn)) {
     return(.num_from_json(fn(
@@ -751,7 +763,7 @@ loo_num <- function(fit, data) {
   if (!inherits(fit, "numfit")) {
     stop("loo_num() expects a `numfit` object", call. = FALSE)
   }
-  data_json <- as.character(.num_to_json(data))
+  data_json <- .num_data_to_json(data)
   fn <- .num_native_fn("numenomics_ppl_loo")
   if (!is.null(fn)) {
     return(.num_from_json(fn(.num_fit_to_json(fit), data_json)))
@@ -808,7 +820,7 @@ priorsense_num <- function(fit, data, alpha = 1.05) {
   if (!inherits(fit, "numfit")) {
     stop("priorsense_num() expects a `numfit` object", call. = FALSE)
   }
-  data_json <- as.character(.num_to_json(data))
+  data_json <- .num_data_to_json(data)
   alpha_num <- as.numeric(alpha)[[1L]]
   fn <- .num_native_fn("numenomics_ppl_priorsense")
   if (!is.null(fn)) {
@@ -833,7 +845,7 @@ priorsense_num <- function(fit, data, alpha = 1.05) {
 audit_num <- function(x, data, model = NULL) {
   src <- .num_as_source(x)
   mname <- .num_infer_model_name(x, model)
-  data_json <- as.character(.num_to_json(data))
+  data_json <- .num_data_to_json(data)
   fn <- .num_native_fn("numenomics_ppl_audit")
   if (!is.null(fn)) {
     return(.num_from_json(fn(src, data_json, mname)))
@@ -901,7 +913,7 @@ predict_numfit <- function(
   if (!is.null(fn)) {
     return(.num_from_json(fn(
       .num_fit_to_json(fit),
-      as.character(.num_to_json(nd)),
+      .num_data_to_json(nd),
       as.numeric(seed),
       kind
     )))
@@ -910,7 +922,7 @@ predict_numfit <- function(
   df <- tempfile(fileext = ".json")
   on.exit(unlink(c(ff, df)), add = TRUE)
   save_numfit(fit, ff)
-  writeLines(as.character(.num_to_json(nd)), df, useBytes = TRUE)
+  writeLines(.num_data_to_json(nd), df, useBytes = TRUE)
   allow_flag <- if (identical(allow_new_levels, FALSE)) {
     "--no-allow-new-levels"
   } else {
