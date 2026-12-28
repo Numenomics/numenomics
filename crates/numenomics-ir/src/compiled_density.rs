@@ -28,7 +28,9 @@ use crate::fused_mlp::{DenseHead, FusedDenseMlp};
 use crate::graph::{
     BinOp, Expr, FactorGraph, FactorKind, LinearGaussianSpec, NoiseKind, OffsetKind, TNode, UnOp,
 };
-use crate::program::{Index, Program, ProgramBuilder, ProgramScratch, Row, arrange, node_id};
+use crate::program::{
+    HvpScratch, Index, Program, ProgramBuilder, ProgramScratch, Row, arrange, node_id,
+};
 use crate::schema::{SupportConstraint, VarType};
 use numenomics_core::special::{self, HALF_LN_2PI};
 
@@ -55,6 +57,29 @@ impl Transform {
             Self::Lower(lo) => (lo, f64::INFINITY),
             Self::Upper(hi) => (f64::NEG_INFINITY, hi),
             Self::Bounded { lo, width } => (lo, lo + width),
+        }
+    }
+
+    /// `(x, dx/dy, d^2x/dy^2, ln|dx/dy|, d ln|dx/dy| / dy, d^2 ln|dx/dy| / dy^2)`.
+    #[inline]
+    fn apply_hvp(self, y: f64) -> (f64, f64, f64, f64, f64, f64) {
+        match self {
+            Self::Lower(lo) => {
+                let e = y.exp();
+                (e + lo, e, e, y, 1.0, 0.0)
+            }
+            Self::Upper(hi) => {
+                let e = y.exp();
+                (hi - e, -e, -e, y, 1.0, 0.0)
+            }
+            Self::Bounded { lo, width } => {
+                let (s, sm) = (special::sigmoid(y), special::sigmoid(-y));
+                let s_sm = s * sm;
+                let lj = width.ln() - special::softplus(-y) - special::softplus(y);
+                let dx = width * s_sm;
+                let d2x = dx * (sm - s);
+                (s * width + lo, dx, d2x, lj, sm - s, -2.0 * s_sm)
+            }
         }
     }
 
@@ -171,6 +196,18 @@ pub struct DensityScratch {
     program: ProgramScratch,
     /// Cached `(dx/dy, d ln|dx/dy| / dy)` for each entry of `CompiledDensity::transforms`.
     transform_derivs: Vec<(f64, f64)>,
+    /// Lazily allocated forward-over-reverse HVP buffers.
+    hvp: HvpScratch,
+    /// Cached `(dx/dy, d^2x/dy^2, d^2 ln|dx/dy| / dy^2)` for HVP transform chain rule.
+    hvp_transform_derivs: Vec<(f64, f64, f64)>,
+}
+
+/// Failure mode of [`CompiledDensity::objective_hvp`].
+enum HvpObjectiveErr {
+    /// Point lies genuinely outside support (`sigma <= 0` or non-finite).
+    OutsideSupport,
+    /// Primal log-density may be finite via scaled evaluation, but exact HVP overflowed/underflowed.
+    Unavailable,
 }
 
 /// Compiled log-density over unconstrained coordinates. See the [module docs](self).
@@ -257,6 +294,176 @@ impl CompiledDensity {
             grad.fill(0.0);
             f64::NEG_INFINITY
         }
+    }
+
+    /// Returns `true` iff [`Self::log_density_hvp`] is supported for this compiled density.
+    #[must_use]
+    pub fn supports_hvp(&self) -> bool {
+        self.program.supports_hvp()
+    }
+
+    /// Exact forward-over-reverse log-density and Hessian-vector product `(log p(theta), H(theta) v)`.
+    ///
+    /// Returns `None` when the program contains an array kernel without second-order AD support
+    /// (such as `Cholesky`, `Eigen`, or `Rk45`). Where the value or HVP is not finite, fills `hvp`
+    /// with zeros and returns `Some(f64::NEG_INFINITY)`.
+    ///
+    /// # Panics
+    /// Panics if `theta`, `v`, or `hvp` do not have length `dim()`.
+    pub fn log_density_hvp(
+        &self,
+        theta: &[f64],
+        v: &[f64],
+        hvp: &mut [f64],
+        scratch: &mut DensityScratch,
+    ) -> Option<f64> {
+        assert_eq!(theta.len(), self.dim);
+        assert_eq!(v.len(), self.dim);
+        assert_eq!(hvp.len(), self.dim);
+        if !self.program.supports_hvp() {
+            return None;
+        }
+        if !simd::all_finite(theta) || !simd::all_finite(v) {
+            hvp.fill(0.0);
+            return Some(f64::NEG_INFINITY);
+        }
+        let lj = self.forward_hvp(theta, v, scratch);
+        self.program.clear_hvp_adjoints(&mut scratch.hvp);
+        let value = match self.objective_hvp(lj, scratch) {
+            Ok(lp) => finite_or_rejected(lp),
+            Err(HvpObjectiveErr::OutsideSupport) => {
+                hvp.fill(0.0);
+                return Some(f64::NEG_INFINITY);
+            }
+            Err(HvpObjectiveErr::Unavailable) => {
+                hvp.fill(0.0);
+                return None;
+            }
+        };
+        if value == f64::NEG_INFINITY {
+            hvp.fill(0.0);
+            return Some(f64::NEG_INFINITY);
+        }
+        self.program.reverse_hvp(&mut scratch.hvp);
+        hvp.copy_from_slice(&scratch.hvp.d_adj[..self.dim]);
+        for (&(c, _), &(dx, d2x, d2lj)) in self.transforms.iter().zip(&scratch.hvp_transform_derivs)
+        {
+            let c = c as usize;
+            hvp[c] = scratch.hvp.d_adj[c] * dx + scratch.hvp.adj[c] * d2x * v[c] + d2lj * v[c];
+        }
+        if simd::all_finite(hvp) {
+            Some(value)
+        } else {
+            // Primal log-density is finite, so never falsely report `OutsideSupport`;
+            // return `None` so callers fall back cleanly to finite-difference HVPs.
+            hvp.fill(0.0);
+            None
+        }
+    }
+
+    fn forward_hvp(&self, theta: &[f64], v: &[f64], scratch: &mut DensityScratch) -> f64 {
+        let mut lj = 0.0;
+        let derivs = &mut scratch.hvp_transform_derivs;
+        derivs.clear();
+        derivs.reserve(self.transforms.len());
+        self.program
+            .forward_hvp(&mut scratch.hvp, |slots, d_slots| {
+                slots.copy_from_slice(theta);
+                d_slots.copy_from_slice(v);
+                for &(c, t) in &self.transforms {
+                    let ci = c as usize;
+                    let (x, dx, d2x, l, _, d2lj) = t.apply_hvp(theta[ci]);
+                    slots[ci] = x;
+                    d_slots[ci] = dx * v[ci];
+                    lj += l;
+                    derivs.push((dx, d2x, d2lj));
+                }
+            });
+        lj
+    }
+
+    fn objective_hvp(&self, lj: f64, scratch: &mut DensityScratch) -> Result<f64, HvpObjectiveErr> {
+        let HvpScratch {
+            vals,
+            d_vals,
+            adj,
+            d_adj,
+            ..
+        } = &mut scratch.hvp;
+        let mut lp = self.offset + lj;
+        let mut ta = Vec::new();
+        let mut tb = Vec::new();
+        let mut tc = Vec::new();
+        let mut td = Vec::new();
+        for t in &self.linear {
+            let k = t.coefs.operand();
+            lp += vmath::sum_product(t.atoms.slice(vals, t.n, &mut ta), k);
+            ta.clear();
+            ta.resize(t.n, 1.0);
+            t.atoms.scatter_add(adj, &ta, k);
+        }
+        for g in &self.gaussians {
+            let (sigma, d_sigma) = g
+                .sigma
+                .map_or((1.0, 0.0), |s| (vals[s as usize], d_vals[s as usize]));
+            if !(sigma > 0.0 && sigma.is_finite()) {
+                return Err(HvpObjectiveErr::OutsideSupport);
+            }
+            let prec = 1.0 / (sigma * sigma);
+            let rss_0_ok = g.res_0 == 0.0 || (g.rss_0 > 0.0 && g.rss_0.is_finite());
+            if !(prec.is_finite() && prec > 0.0 && rss_0_ok) {
+                return Err(HvpObjectiveErr::Unavailable);
+            }
+            let d_prec = -2.0 * prec * d_sigma / sigma;
+            if !d_prec.is_finite() {
+                return Err(HvpObjectiveErr::Unavailable);
+            }
+            let mut rss = g.rss_0;
+            let mut d_rss = 0.0;
+            for rows in &g.narrow {
+                let (r, dr) = rows.accumulate_hvp(
+                    prec, d_prec, vals, d_vals, adj, d_adj, &mut ta, &mut tb, &mut tc, &mut td,
+                );
+                rss += r;
+                d_rss += dr;
+            }
+            for row in &g.wide {
+                let z = row.atoms.slice(vals, row.coefs.len(), &mut ta);
+                let dz = row.atoms.slice(d_vals, row.coefs.len(), &mut tb);
+                let res = row.c + simd::dot(&row.coefs, z);
+                let d_res = simd::dot(&row.coefs, dz);
+                rss += res * res;
+                d_rss += 2.0 * res * d_res;
+                row.atoms
+                    .scatter_add(adj, &row.coefs, Operand::Same(-prec * res));
+                row.atoms.scatter_add(
+                    d_adj,
+                    &row.coefs,
+                    Operand::Same(-(d_prec * res + prec * d_res)),
+                );
+            }
+            for d in &g.dense {
+                let (r, dr) = d.accumulate_hvp(
+                    prec, d_prec, vals, d_vals, adj, d_adj, &mut ta, &mut tb, &mut tc, &mut td,
+                );
+                rss += r;
+                d_rss += dr;
+            }
+            lp -= 0.5 * prec * rss;
+            if let Some(s) = g.sigma {
+                lp -= g.n * sigma.ln();
+                let num = prec * rss - g.n;
+                let d_num = d_prec * rss + prec * d_rss;
+                let g_sig = num / sigma;
+                let dg_sig = (d_num * sigma - num * d_sigma) / (sigma * sigma);
+                if !g_sig.is_finite() || !dg_sig.is_finite() {
+                    return Err(HvpObjectiveErr::Unavailable);
+                }
+                adj[s as usize] += g_sig;
+                d_adj[s as usize] += dg_sig;
+            }
+        }
+        Ok(lp)
     }
 
     /// Run the program at `theta`; returns the log-Jacobian.
@@ -404,7 +611,6 @@ impl ColumnRows {
         }
         rss
     }
-
     /// Scaled fallback when `sigma^2` underflows/overflows: accumulates `sum (r_i / sigma)^2`.
     fn accumulate_scaled<const GRAD: bool>(
         &self,
@@ -434,9 +640,84 @@ impl ColumnRows {
         }
         z_sq
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn accumulate_hvp(
+        &self,
+        prec: f64,
+        d_prec: f64,
+        vals: &[f64],
+        d_vals: &[f64],
+        adj: &mut [f64],
+        d_adj: &mut [f64],
+        buf: &mut Vec<f64>,
+        res: &mut Vec<f64>,
+        d_buf: &mut Vec<f64>,
+        d_res: &mut Vec<f64>,
+    ) -> (f64, f64) {
+        let n = self.c.len();
+        res.clear();
+        res.extend_from_slice(&self.c);
+        d_res.clear();
+        d_res.resize(n, 0.0);
+        for (atoms, k) in &self.columns {
+            vmath::add_product(res, atoms.slice(vals, n, buf), k.operand());
+            vmath::add_product(d_res, atoms.slice(d_vals, n, d_buf), k.operand());
+        }
+        let rss = simd::norm_sq(res);
+        let d_rss = 2.0 * simd::dot(res, d_res);
+        for (r, dr) in res.iter_mut().zip(d_res.iter_mut()) {
+            let rv = *r;
+            let drv = *dr;
+            *r = -prec * rv;
+            *dr = -(d_prec * rv + prec * drv);
+        }
+        for (atoms, k) in &self.columns {
+            atoms.scatter_add(adj, res, k.operand());
+            atoms.scatter_add(d_adj, d_res, k.operand());
+        }
+        (rss, d_rss)
+    }
 }
 
 impl DenseRows {
+    #[allow(clippy::too_many_arguments)]
+    fn accumulate_hvp(
+        &self,
+        prec: f64,
+        d_prec: f64,
+        vals: &[f64],
+        d_vals: &[f64],
+        adj: &mut [f64],
+        d_adj: &mut [f64],
+        z: &mut Vec<f64>,
+        back: &mut Vec<f64>,
+        dz: &mut Vec<f64>,
+        d_back: &mut Vec<f64>,
+    ) -> (f64, f64) {
+        let p = self.q.len();
+        let z = self.atoms.slice(vals, p, z);
+        let dz = self.atoms.slice(d_vals, p, dz);
+        back.clear();
+        back.resize(p, 0.0);
+        d_back.clear();
+        d_back.resize(p, 0.0);
+        let mut rss = 0.0;
+        let mut d_rss = 0.0;
+        for (i, &q) in self.q.iter().enumerate() {
+            let row = &self.r[i * p + i..(i + 1) * p];
+            let res = q + simd::dot(row, &z[i..]);
+            let d_res = simd::dot(row, &dz[i..]);
+            rss += res * res;
+            d_rss += 2.0 * res * d_res;
+            simd::axpy(&mut back[i..], -prec * res, row);
+            simd::axpy(&mut d_back[i..], -(d_prec * res + prec * d_res), row);
+        }
+        self.atoms.scatter_add(adj, back, Operand::Same(1.0));
+        self.atoms.scatter_add(d_adj, d_back, Operand::Same(1.0));
+        (rss, d_rss)
+    }
+
     /// Returns `|q + R z|^2`; with `GRAD`, adds `-prec R' (q + R z)` to the atom adjoints.
     fn accumulate<const GRAD: bool>(
         &self,
@@ -2380,5 +2661,174 @@ mod tests {
                 "grad[{k}] mismatch: {a} vs {b}"
             );
         }
+    }
+
+    fn assert_compiled_hvp_matches_fd(
+        density: &CompiledDensity,
+        theta: &[f64],
+        v: &[f64],
+        eps: f64,
+        tol: f64,
+        label: &str,
+    ) {
+        let d = density.dim();
+        let mut sc = DensityScratch::default();
+        let mut hvp = vec![0.0; d];
+        let lp_hvp = density
+            .log_density_hvp(theta, v, &mut hvp, &mut sc)
+            .unwrap_or_else(|| panic!("{label}: expected Some from log_density_hvp"));
+        let mut g = vec![0.0; d];
+        let lp_g = density.log_density_grad(theta, &mut g, &mut sc);
+        assert!(
+            (lp_hvp - lp_g).abs() <= 1e-10 * (1.0 + lp_g.abs()),
+            "{label}: lp mismatch {lp_hvp} vs {lp_g}"
+        );
+        let tp: Vec<f64> = theta.iter().zip(v).map(|(&x, &vi)| x + eps * vi).collect();
+        let tm: Vec<f64> = theta.iter().zip(v).map(|(&x, &vi)| x - eps * vi).collect();
+        let (mut gp, mut gm) = (vec![0.0; d], vec![0.0; d]);
+        let _ = density.log_density_grad(&tp, &mut gp, &mut sc);
+        let _ = density.log_density_grad(&tm, &mut gm, &mut sc);
+        for i in 0..d {
+            let fd = (gp[i] - gm[i]) / (2.0 * eps);
+            let scale = 1.0 + fd.abs().max(hvp[i].abs());
+            let err = (hvp[i] - fd).abs() / scale;
+            assert!(
+                err < tol,
+                "{label} coord {i}: ad={} fd={} rel_err={err:e}",
+                hvp[i],
+                fd
+            );
+        }
+    }
+
+    #[test]
+    fn hvp_matches_central_fd_across_every_unop_and_tail_asymptotics() {
+        // Test every smooth UnOp (including NormalLcdf, NormalLccdf, and AssertPosFinite).
+        let unops: [(&str, fn(Expr) -> Expr, f64); 21] = [
+            ("Neg", |x| -x, 0.7),
+            ("Abs_pos", Expr::abs, 0.7),
+            ("Abs_neg", Expr::abs, -0.7),
+            ("Exp", Expr::exp, 0.4),
+            ("Ln", Expr::ln, 1.3),
+            ("Sqrt", Expr::sqrt, 1.7),
+            ("Square", Expr::square, -0.8),
+            ("Recip", Expr::recip, 1.4),
+            ("Sin", |x| x.apply(UnOp::Sin), 0.6),
+            ("Cos", |x| x.apply(UnOp::Cos), 0.6),
+            ("Atan", |x| x.apply(UnOp::Atan), 0.9),
+            ("Ln1p", |x| x.apply(UnOp::Ln1p), 0.8),
+            ("Expm1", |x| x.apply(UnOp::Expm1), 0.5),
+            ("Softplus", Expr::softplus, -0.6),
+            ("Sigmoid", Expr::sigmoid, 0.5),
+            ("LogSigmoid", Expr::log_sigmoid, -0.4),
+            ("Erf", |x| x.apply(UnOp::Erf), 0.7),
+            ("NormalLcdf", Expr::normal_lcdf, 0.0),
+            ("NormalLccdf", Expr::normal_lccdf, 0.0),
+            ("Lgamma", |x| x.apply(UnOp::Lgamma), 2.3),
+            ("PowI3", |x| x.powi(3), -0.9),
+        ];
+        for (name, build, x0) in unops {
+            let mut b = DensityBuilder::over_reals(2);
+            // Nonlinear composition so both f'(x) and f''(x) are exercised across 2 coords.
+            let arg = Expr::slot(0) + Expr::c(0.3) * Expr::slot(1).square();
+            let lp = build(arg) + Expr::slot(0).square() * Expr::c(-0.1);
+            b.add_factor(&FactorKind::Expression, &[lp]).unwrap();
+            let density = b.finish().unwrap();
+            assert_compiled_hvp_matches_fd(&density, &[x0, 0.4], &[0.8, -0.5], 1e-6, 1e-6, name);
+        }
+
+        // AssertPosFinite: 0.0 derivative for x > 0, OutsideSupport (-inf) for x <= 0.
+        let mut b = DensityBuilder::over_reals(1);
+        let lp = Expr::slot(0).apply(UnOp::AssertPosFinite) - Expr::c(0.5) * Expr::slot(0).square();
+        b.add_factor(&FactorKind::Expression, &[lp]).unwrap();
+        let d_apf = b.finish().unwrap();
+        assert_compiled_hvp_matches_fd(&d_apf, &[1.5], &[0.7], 1e-6, 1e-6, "AssertPosFinite");
+        let mut sc = DensityScratch::default();
+        let mut hvp = [1.0];
+        assert_eq!(
+            d_apf.log_density_hvp(&[-0.5], &[1.0], &mut hvp, &mut sc),
+            Some(f64::NEG_INFINITY)
+        );
+        assert_eq!(hvp[0], 0.0);
+
+        // NormalLcdf and NormalLccdf across origin, moderate tails, and extreme tails (+/-9000)
+        // where naive `-r * (x + r)` suffers catastrophic cancellation.
+        for (name, op, pts) in [
+            (
+                "NormalLcdf",
+                UnOp::NormalLcdf,
+                [-9000.0_f64, -50.0, -30.5, -29.5, -2.0, 0.0, 2.0],
+            ),
+            (
+                "NormalLccdf",
+                UnOp::NormalLccdf,
+                [-2.0_f64, 0.0, 2.0, 29.5, 30.5, 50.0, 9000.0],
+            ),
+        ] {
+            let mut b = DensityBuilder::over_reals(1);
+            b.add_factor(&FactorKind::Expression, &[Expr::slot(0).apply(op)])
+                .unwrap();
+            let density = b.finish().unwrap();
+            for x in pts {
+                let mut hvp = [0.0];
+                let lp = density
+                    .log_density_hvp(&[x], &[1.0], &mut hvp, &mut sc)
+                    .expect("expected Some");
+                assert!(lp.is_finite(), "{name}({x}) lp not finite: {lp}");
+                if x.abs() >= 100.0 {
+                    // Exact asymptotic d^2/dx^2 = -1 + 1/x^2 - 6/x^4 + ...
+                    let expected = -1.0 + 1.0 / (x * x);
+                    assert!(
+                        (hvp[0] - expected).abs() < 1e-7,
+                        "{name}({x}) extreme tail hvp={} expected={expected}",
+                        hvp[0]
+                    );
+                } else {
+                    assert_compiled_hvp_matches_fd(
+                        &density,
+                        &[x],
+                        &[1.0],
+                        1e-5,
+                        1e-5,
+                        &format!("{name}({x})"),
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hvp_small_scale_sigma_underflow_returns_none_not_outside_support() {
+        // Regression for P1-3: at sigma = exp(-400), sigma^2 underflows to 0.0 while
+        // `log_density_grad` stays finite via the scaled path from #275. `log_density_hvp`
+        // must return `None` (fallback to FD HVP), never `Some(NEG_INFINITY)`.
+        let mut g = FactorGraph::new();
+        g.add_block("mu", VarType::Continuous, &[], false).unwrap();
+        g.add_block("log_sigma", VarType::Continuous, &[], false)
+            .unwrap();
+        g.add_factor(
+            "obs",
+            FactorKind::Normal,
+            &[Expr::c(0.0), Expr::slot(0), Expr::slot(1).exp()],
+        )
+        .unwrap();
+        let density = CompiledDensity::compile(&g).unwrap();
+        let theta = [0.0, -400.0];
+        let v = [1.0, 0.5];
+        let mut sc = DensityScratch::default();
+        let mut grad = [0.0; 2];
+        let lp_grad = density.log_density_grad(&theta, &mut grad, &mut sc);
+        assert!(
+            lp_grad.is_finite(),
+            "expected finite log_density_grad at sigma = exp(-400), got {lp_grad}"
+        );
+
+        let mut hvp = [123.0; 2];
+        let res = density.log_density_hvp(&theta, &v, &mut hvp, &mut sc);
+        assert!(
+            res.is_none(),
+            "expected None (not Some(-inf)) when sigma^2 underflows while logp is finite, got {res:?}"
+        );
+        assert_eq!(hvp, [0.0, 0.0]);
     }
 }

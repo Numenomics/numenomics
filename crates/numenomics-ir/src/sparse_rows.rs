@@ -115,8 +115,18 @@ impl SparseRows {
     }
 
     pub(crate) fn forward(&self, x: &[f64], out: &mut [f64]) {
-        let x = &x[..self.n_in];
         out.copy_from_slice(&self.c);
+        self.add_linear(x, out);
+    }
+
+    /// Linear part of [`Self::forward`] (omitting constant offset `self.c`), used for tangent HVP.
+    pub(crate) fn forward_linear(&self, dx: &[f64], d_out: &mut [f64]) {
+        d_out.fill(0.0);
+        self.add_linear(dx, d_out);
+    }
+
+    fn add_linear(&self, x: &[f64], out: &mut [f64]) {
+        let x = &x[..self.n_in];
         for column in &self.columns {
             match (&column.atoms, &column.coefs) {
                 (Atoms::One(a), Some(k)) => {

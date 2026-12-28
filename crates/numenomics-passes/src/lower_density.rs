@@ -469,6 +469,56 @@ pub(crate) fn lower_post_constrained(
     })
 }
 
+/// Lowers `plan.post_constrained` directly in post-affine-peel coordinates `u = A @ z + b`,
+/// binding `peeled_var` directly to `Expr::slot(0..dim)` instead of evaluating `A @ z + b`.
+///
+/// Caller must have verified that `plan.post_constrained.state_vars` has a single unconstrained
+/// real vector `z` of length `dim`, that `peeled_var` is a deterministic vector of length `dim`
+/// equal to `A @ z + b`, and that no other deterministic variable or factor reads `z` directly.
+///
+/// # Errors
+/// Returns an error string if dimensions/data are missing or lowering fails.
+pub(crate) fn lower_post_constrained_peeled(
+    plan: &CompiledPlan,
+    data: &BoundData,
+    claimed_factors: &BTreeSet<FactorId>,
+    peeled_var: VarId,
+    dim: usize,
+) -> Result<CompiledDensity, String> {
+    let density = &plan.post_constrained;
+    let dim_sizes = resolve_all_dims(&plan.model, data)?;
+    let mut ctx = LowerCtx::new(density, &plan.model, &dim_sizes, data, dim, true)?;
+
+    let nc_by_centered: BTreeMap<VarId, &NonCenterRewrite> = plan
+        .non_centerings
+        .iter()
+        .map(|nc| (nc.centered_var, nc))
+        .collect();
+    let det_topo_order = topo_sort_deterministic_vars(density, &nc_by_centered)?;
+    for &idx in &det_topo_order {
+        let dv = &density.deterministic_vars[idx];
+        if dv.id == peeled_var {
+            let shape: Vec<usize> = dv.ty.dims.iter().map(|d| dim_sizes[d]).collect();
+            let slots: Vec<Expr> = (0..dim).map(Expr::slot).collect();
+            ctx.vars
+                .insert(dv.id, SymTensor::from_vec(dv.ty.dims.clone(), shape, slots));
+            continue;
+        }
+        let _ = ctx.lower_det_var(dv, &nc_by_centered)?;
+    }
+
+    for f in &density.factors {
+        if claimed_factors.contains(&f.id) {
+            continue;
+        }
+        ctx.lower_factor(f)?;
+    }
+    if ctx.always_outside_support {
+        return Err("peeled density is always outside support".into());
+    }
+    ctx.builder.finish()
+}
+
 /// Compiles a pure-Rust [`EmitsEvaluator`] for all `model.emits` given full original
 /// constrained continuous parameters. Returns `Ok(None)` if `model.emits` is empty.
 ///
