@@ -313,6 +313,18 @@ impl Program {
                     UnOp::Square => vmath::zip_with_inlined(|v, _| v * v, x, none, out),
                     UnOp::Sqrt => vmath::zip_with_inlined(|v, _| v.sqrt(), x, none, out),
                     UnOp::Recip => vmath::zip_with_inlined(|v, _| 1.0 / v, x, none, out),
+                    UnOp::AssertPosFinite => vmath::zip_with_inlined(
+                        |v, _| {
+                            if v > 0.0 && v.is_finite() {
+                                0.0
+                            } else {
+                                f64::NAN
+                            }
+                        },
+                        x,
+                        none,
+                        out,
+                    ),
                     _ => {
                         for (o, xi) in out.iter_mut().zip(a) {
                             *o = apply_un(uop, xi);
@@ -688,6 +700,19 @@ impl Program {
                     UnOp::NormalLcdf => vmath::add_normal_lcdf_grad(dst, g, xa, out),
                     UnOp::NormalLccdf => vmath::add_normal_lccdf_grad(dst, g, xa, out),
                     UnOp::Erf => vmath::add_erf_grad(dst, g, xa),
+                    UnOp::AssertPosFinite => {
+                        if out.iter().any(|v| !v.is_finite()) {
+                            tb.clear();
+                            tb.extend(xa.iter().zip(out).zip(g).map(|((&x, &v), &gi)| {
+                                if gi == 0.0 {
+                                    0.0
+                                } else {
+                                    un_derivative(UnOp::AssertPosFinite, x, v)
+                                }
+                            }));
+                            vmath::add_product_inlined::<FMA>(dst, g, Operand::Slice(tb));
+                        }
+                    }
                     UnOp::Softplus | UnOp::Sigmoid if aux_in.is_some() => {
                         vmath::add_product_inlined::<FMA>(
                             dst,

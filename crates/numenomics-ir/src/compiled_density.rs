@@ -135,12 +135,18 @@ struct DenseRows {
     q: Vec<f64>,
 }
 
-/// `-n ln sigma - (rss_0 + |residuals|^2) / (2 sigma^2)`; `sigma = 1` without a scale node.
+/// `-n ln sigma - (res_0^2 + |residuals|^2) / (2 sigma^2)`; `sigma = 1` without a scale node.
 #[derive(Clone, Debug)]
 struct Gaussian {
     sigma: Option<u32>,
+    /// `ln(sigma)` lowered through `ProgramBuilder` (folding `ln(exp(z)) -> z` so scale
+    /// adjoints accumulate directly as `z_sq - n` without dividing by subnormal `sigma`).
+    log_sigma: Option<u32>,
     n: f64,
+    /// Pre-squared constant residual norm (`res_0^2`) for the normal-scale hot path.
     rss_0: f64,
+    /// Un-squared constant residual Euclidean norm `||r_0||_2` preserved without underflow.
+    res_0: f64,
     narrow: Vec<ColumnRows>,
     wide: Vec<WideRow>,
     dense: Vec<DenseRows>,
@@ -297,31 +303,72 @@ impl CompiledDensity {
         }
         for g in &self.gaussians {
             let sigma = g.sigma.map_or(1.0, |s| vals[s as usize]);
-            if !(sigma > 0.0) {
+            if !(sigma > 0.0 && sigma.is_finite()) {
                 return f64::NEG_INFINITY;
             }
             let prec = 1.0 / (sigma * sigma);
-            let mut rss = g.rss_0;
-            for rows in &g.narrow {
-                rss += rows.accumulate::<GRAD>(prec, vals, adj, ta, tb);
-            }
-            for row in &g.wide {
-                let z = row.atoms.slice(vals, row.coefs.len(), ta);
-                let res = row.c + simd::dot(&row.coefs, z);
-                rss += res * res;
-                if GRAD {
-                    row.atoms
-                        .scatter_add(adj, &row.coefs, Operand::Same(-prec * res));
+            let rss_0_ok = g.res_0 == 0.0 || (g.rss_0 > 0.0 && g.rss_0.is_finite());
+            if prec.is_finite() && prec > 0.0 && rss_0_ok {
+                let mut rss = g.rss_0;
+                for rows in &g.narrow {
+                    rss += rows.accumulate::<GRAD>(prec, vals, adj, ta, tb);
                 }
-            }
-            for d in &g.dense {
-                rss += d.accumulate::<GRAD>(prec, vals, adj, ta, tb);
-            }
-            lp -= 0.5 * prec * rss;
-            if let Some(s) = g.sigma {
-                lp -= g.n * sigma.ln();
-                if GRAD {
-                    adj[s as usize] += (prec * rss - g.n) / sigma;
+                for row in &g.wide {
+                    let z = row.atoms.slice(vals, row.coefs.len(), ta);
+                    let res = row.c + simd::dot(&row.coefs, z);
+                    rss += res * res;
+                    if GRAD {
+                        row.atoms
+                            .scatter_add(adj, &row.coefs, Operand::Same(-prec * res));
+                    }
+                }
+                for d in &g.dense {
+                    rss += d.accumulate::<GRAD>(prec, vals, adj, ta, tb);
+                }
+                lp -= 0.5 * prec * rss;
+                if let Some(s) = g.sigma {
+                    lp -= g.n * sigma.ln();
+                    if GRAD {
+                        let d_sigma = (prec * rss - g.n) / sigma;
+                        if d_sigma.is_finite() {
+                            adj[s as usize] += d_sigma;
+                        } else if let Some(ls) = g.log_sigma {
+                            adj[ls as usize] += prec * rss - g.n;
+                        }
+                    }
+                }
+            } else {
+                // `sigma^2` or `res_0^2` underflowed/overflowed while `sigma` itself is finite
+                // and positive: divide un-squared residuals directly by `sigma`, and accumulate
+                // `z_sq - n` directly onto `log_sigma` (`ln(exp(z)) -> z`) so subnormal `1/sigma`
+                // never overflows the adjoint.
+                let mut z_sq = if g.res_0 == 0.0 {
+                    0.0
+                } else {
+                    let z0 = g.res_0 / sigma;
+                    z0 * z0
+                };
+                for rows in &g.narrow {
+                    z_sq += rows.accumulate_scaled::<GRAD>(sigma, vals, adj, ta, tb);
+                }
+                for row in &g.wide {
+                    let z = row.atoms.slice(vals, row.coefs.len(), ta);
+                    let res = (row.c + simd::dot(&row.coefs, z)) / sigma;
+                    z_sq += res * res;
+                    if GRAD {
+                        let g_res = if res == 0.0 { 0.0 } else { -res / sigma };
+                        row.atoms.scatter_add(adj, &row.coefs, Operand::Same(g_res));
+                    }
+                }
+                for d in &g.dense {
+                    z_sq += d.accumulate_scaled::<GRAD>(sigma, vals, adj, ta, tb);
+                }
+                lp -= 0.5 * z_sq;
+                if let Some(ls) = g.log_sigma {
+                    lp -= g.n * vals[ls as usize];
+                    if GRAD {
+                        adj[ls as usize] += z_sq - g.n;
+                    }
                 }
             }
         }
@@ -357,6 +404,36 @@ impl ColumnRows {
         }
         rss
     }
+
+    /// Scaled fallback when `sigma^2` underflows/overflows: accumulates `sum (r_i / sigma)^2`.
+    fn accumulate_scaled<const GRAD: bool>(
+        &self,
+        sigma: f64,
+        vals: &[f64],
+        adj: &mut [f64],
+        buf: &mut Vec<f64>,
+        res: &mut Vec<f64>,
+    ) -> f64 {
+        let n = self.c.len();
+        res.clear();
+        res.extend_from_slice(&self.c);
+        for (atoms, k) in &self.columns {
+            vmath::add_product(res, atoms.slice(vals, n, buf), k.operand());
+        }
+        for r in res.iter_mut() {
+            *r /= sigma;
+        }
+        let z_sq = simd::norm_sq(res);
+        if GRAD {
+            for r in res.iter_mut() {
+                *r = if *r == 0.0 { 0.0 } else { -*r / sigma };
+            }
+            for (atoms, k) in &self.columns {
+                atoms.scatter_add(adj, res, k.operand());
+            }
+        }
+        z_sq
+    }
 }
 
 impl DenseRows {
@@ -386,6 +463,35 @@ impl DenseRows {
             self.atoms.scatter_add(adj, back, Operand::Same(1.0));
         }
         rss
+    }
+
+    /// Scaled fallback when `sigma^2` underflows/overflows: accumulates `|(q + R z) / sigma|^2`.
+    fn accumulate_scaled<const GRAD: bool>(
+        &self,
+        sigma: f64,
+        vals: &[f64],
+        adj: &mut [f64],
+        z: &mut Vec<f64>,
+        back: &mut Vec<f64>,
+    ) -> f64 {
+        let p = self.q.len();
+        let z = self.atoms.slice(vals, p, z);
+        back.clear();
+        back.resize(p, 0.0);
+        let mut z_sq = 0.0;
+        for (i, &q) in self.q.iter().enumerate() {
+            let row = &self.r[i * p + i..(i + 1) * p];
+            let res = (q + simd::dot(row, &z[i..])) / sigma;
+            z_sq += res * res;
+            if GRAD {
+                let g_res = if res == 0.0 { 0.0 } else { -res / sigma };
+                simd::axpy(&mut back[i..], g_res, row);
+            }
+        }
+        if GRAD {
+            self.atoms.scatter_add(adj, back, Operand::Same(1.0));
+        }
+        z_sq
     }
 }
 
@@ -517,6 +623,14 @@ impl DensityBuilder {
     pub(crate) fn add_factor(&mut self, kind: &FactorKind, args: &[Expr]) -> Result<(), String> {
         let args = self.nodes(args)?;
         self.factor(kind, &args)
+    }
+
+    /// Returns `true` iff `expr`'s statically propagated IR interval lies in `[0, +inf]`,
+    /// matching `FactorKind::Normal`'s structural scale check.
+    pub(crate) fn is_known_nonneg(&mut self, expr: &Expr) -> Result<bool, String> {
+        let id = self.program.expr(expr)?;
+        let (lo, hi) = self.program.range(id);
+        Ok(lo >= 0.0 && hi <= f64::INFINITY)
     }
 
     fn nodes(&mut self, exprs: &[Expr]) -> Result<Vec<u32>, String> {
@@ -1369,7 +1483,7 @@ impl DensityBuilder {
         self.fuse_dense_mlp_layers();
         self.lower_logit_rows();
         let mut gaussian_rows = self.unit_rows.len();
-        let mut reduced: Vec<(Option<u32>, f64, ReducedRows)> = Vec::new();
+        let mut reduced: Vec<(Option<u32>, Option<u32>, f64, ReducedRows)> = Vec::new();
         for (sigma, g) in core::mem::take(&mut self.groups) {
             gaussian_rows += g.rows.len();
             if g.rows.len() == 1 {
@@ -1386,14 +1500,19 @@ impl DensityBuilder {
                 *self.linear.entry(z2).or_default() -= 0.5;
                 let ls = self.un(UnOp::Ln, sigma);
                 self.term(ls, -1.0);
+                // Guard against underflow/overflow (`sigma == 0.0` or `+inf`) even when
+                // `ln(exp(u)) -> u` folds away the `ln(sigma)` pole.
+                let chk = self.un(UnOp::AssertPosFinite, sigma);
+                self.term(chk, 1.0);
             } else {
                 let rows = self.expand_products(g.rows);
-                reduced.push((Some(sigma), g.n, reduce_rows(rows)));
+                let log_sigma = self.un(UnOp::Ln, sigma);
+                reduced.push((Some(sigma), Some(log_sigma), g.n, reduce_rows(rows)));
             }
         }
         let unit = core::mem::take(&mut self.unit_rows);
         if !unit.is_empty() {
-            reduced.push((None, 0.0, reduce_rows(self.expand_products(unit))));
+            reduced.push((None, None, 0.0, reduce_rows(self.expand_products(unit))));
         }
         self.linear.retain(|_, k| *k != 0.0);
         if !self.offset.is_finite() {
@@ -1401,8 +1520,9 @@ impl DensityBuilder {
         }
 
         let mut roots: Vec<u32> = self.linear.keys().copied().collect();
-        for (sigma, _, r) in &reduced {
+        for (sigma, log_sigma, _, r) in &reduced {
             roots.extend(sigma);
+            roots.extend(log_sigma);
             roots.extend(r.sparse.iter().flat_map(|r| r.terms.iter().map(|t| t.0)));
             roots.extend(r.dense.iter().flat_map(|d| &d.atoms));
         }
@@ -1413,12 +1533,14 @@ impl DensityBuilder {
             gaussian_rows,
             reduced_rows: reduced
                 .iter()
-                .map(|(_, _, r)| r.sparse.len() + r.dense.iter().map(|d| d.q.len()).sum::<usize>())
+                .map(|(_, _, _, r)| {
+                    r.sparse.len() + r.dense.iter().map(|d| d.q.len()).sum::<usize>()
+                })
                 .sum(),
         };
         let gaussians = reduced
             .into_iter()
-            .map(|(sigma, n, r)| Gaussian::new(sigma, n, r, &position))
+            .map(|(sigma, log_sigma, n, r)| Gaussian::new(sigma, log_sigma, n, r, &position))
             .collect();
         let mut terms: Vec<(u32, f64)> = self
             .linear
@@ -1475,7 +1597,13 @@ impl DensityBuilder {
 }
 
 impl Gaussian {
-    fn new(sigma: Option<u32>, n: f64, rows: ReducedRows, position: &[u32]) -> Self {
+    fn new(
+        sigma: Option<u32>,
+        log_sigma: Option<u32>,
+        n: f64,
+        rows: ReducedRows,
+        position: &[u32],
+    ) -> Self {
         let at = |id: u32| position[id as usize];
         let mut wide = Vec::new();
         let mut by_width: BTreeMap<usize, Vec<Row>> = BTreeMap::new();
@@ -1527,8 +1655,10 @@ impl Gaussian {
             .collect();
         Self {
             sigma: sigma.map(at),
+            log_sigma: log_sigma.map(at),
             n,
             rss_0: rows.rss_0,
+            res_0: rows.res_0,
             narrow,
             wide,
             dense,
@@ -1544,15 +1674,17 @@ struct Triangle {
 }
 
 /// Rows equivalent to the input: `sum_in r^2 = rss_0 + sum_sparse r^2 + sum_dense |q + R z|^2`
-/// for every value of the atoms.
+/// for every value of the atoms. `res_0` preserves the un-squared Euclidean norm `||r_0||_2`
+/// when tiny `y` underflows `rss_0 = ||r_0||_2^2` to `0.0`.
 struct ReducedRows {
     rss_0: f64,
+    res_0: f64,
     sparse: Vec<Row>,
     dense: Vec<Triangle>,
 }
 
 fn reduce_rows(rows: Vec<Row>) -> ReducedRows {
-    let (mut rss_0, cells) = merge_equal_slopes(rows);
+    let (mut rss_0, mut res_0, cells) = merge_equal_slopes(rows);
     let mut by_support: BTreeMap<Vec<u32>, Vec<Row>> = BTreeMap::new();
     for row in cells {
         let support = row.terms.iter().map(|t| t.0).collect();
@@ -1563,7 +1695,8 @@ fn reduce_rows(rows: Vec<Row>) -> ReducedRows {
         if atoms.len() <= MAX_QR_ATOMS && rows.len() > atoms.len() + 1 {
             let (d, rest) = triangularize(atoms, &rows);
             dense.push(d);
-            rss_0 += rest;
+            rss_0 += rest * rest;
+            res_0 = res_0.hypot(rest);
         } else {
             sparse.extend(rows);
         }
@@ -1591,12 +1724,14 @@ fn reduce_rows(rows: Vec<Row>) -> ReducedRows {
             }));
         }
         let (d, rest) = triangularize(union, &sparse);
-        rss_0 += rest;
+        rss_0 += rest * rest;
+        res_0 = res_0.hypot(rest);
         sparse.clear();
         dense.push(d);
     }
     ReducedRows {
         rss_0,
+        res_0,
         sparse,
         dense,
     }
@@ -1604,39 +1739,64 @@ fn reduce_rows(rows: Vec<Row>) -> ReducedRows {
 
 /// `n` rows `c_i + m` with a common `m` satisfy
 /// `sum (c_i + m)^2 = n (mean(c) + m)^2 + sum (c_i - mean(c))^2`.
-/// Returns the summed within-cell squares and one row per cell, in order of first appearance.
-fn merge_equal_slopes(rows: Vec<Row>) -> (f64, Vec<Row>) {
+/// Returns `(rss_0, res_0, cells)` where `rss_0` is the Welford sum of squares (bit-exact on
+/// normal scales) and `res_0` is the scale-invariant un-squared Euclidean norm `||r_0||_2`
+/// (preserving tiny residuals when `rss_0` underflows to `0.0`).
+fn merge_equal_slopes(rows: Vec<Row>) -> (f64, f64, Vec<Row>) {
     struct Cell {
         row: Row,
         n: f64,
         within: f64,
+        cs: Vec<f64>,
     }
     let mut index: HashMap<Vec<(u32, u64)>, usize> = HashMap::with_capacity(rows.len());
     let mut cells: Vec<Cell> = Vec::new();
     for row in rows {
         let key = row.terms.iter().map(|&(a, k)| (a, k.to_bits())).collect();
         if let Some(&i) = index.get(&key) {
-            // Welford update of the cell mean (held in `row.c`) and squared deviations.
             let cell = &mut cells[i];
+            cell.cs.push(row.c);
             cell.n += 1.0;
             let delta = row.c - cell.row.c;
             cell.row.c += delta / cell.n;
             cell.within += delta * (row.c - cell.row.c);
         } else {
+            let c0 = row.c;
             index.insert(key, cells.len());
             cells.push(Cell {
                 row,
                 n: 1.0,
                 within: 0.0,
+                cs: vec![c0],
             });
         }
     }
-    let mut rss_0 = 0.0;
+    let mut rss_0 = 0.0_f64;
+    let mut res_0 = 0.0_f64;
     let mut out = Vec::with_capacity(cells.len());
-    for Cell { mut row, n, within } in cells {
+    for Cell {
+        mut row,
+        n,
+        within,
+        cs,
+    } in cells
+    {
         rss_0 += within;
+        let mean = row.c;
+        let scale = cs.iter().fold(0.0_f64, |s, &c| s.max((c - mean).abs()));
+        let within_norm = if scale == 0.0 {
+            0.0
+        } else {
+            scale
+                * cs.iter()
+                    .map(|&c| ((c - mean) / scale).powi(2))
+                    .sum::<f64>()
+                    .sqrt()
+        };
+        res_0 = res_0.hypot(within_norm);
         if row.terms.is_empty() {
-            rss_0 += n * row.c * row.c;
+            rss_0 += n * mean * mean;
+            res_0 = res_0.hypot(n.sqrt() * mean.abs());
             continue;
         }
         let w = n.sqrt();
@@ -1646,11 +1806,11 @@ fn merge_equal_slopes(rows: Vec<Row>) -> (f64, Vec<Row>) {
         }
         out.push(row);
     }
-    (rss_0, out)
+    (rss_0, res_0, out)
 }
 
-/// Householder QR of the rows `[A | c]`. Returns `(R, q)` with
-/// `sum_i (c_i + a_i' z)^2 = |q + R z|^2 + rest`.
+/// Householder QR of the rows `[A | c]`. Returns `(R, q)` and the un-squared residual norm
+/// `|rest|` with `sum_i (c_i + a_i' z)^2 = |q + R z|^2 + rest^2`.
 fn triangularize(atoms: Vec<u32>, rows: &[Row]) -> (Triangle, f64) {
     let p = atoms.len();
     let w = p + 1;
@@ -1676,12 +1836,13 @@ fn triangularize(atoms: Vec<u32>, rows: &[Row]) -> (Triangle, f64) {
         r[i * p + i..(i + 1) * p].copy_from_slice(&m[i * w + i..i * w + p]);
         q[i] = m[i * w + p];
     }
-    let rest = if n > p { m[p * w + p] } else { 0.0 };
-    (Triangle { atoms, r, q }, rest * rest)
+    let rest = if n > p { m[p * w + p].abs() } else { 0.0 };
+    (Triangle { atoms, r, q }, rest)
 }
 
 /// Replace the row-major matrix `m` with `w` columns by its upper triangular QR factor
-/// (at most `w` rows are kept).
+/// (at most `w` rows are kept). Reflector vectors are normalized by column `scale` so
+/// tiny (`1e-200`) or huge (`1e200`) columns never underflow/overflow `half_sq`.
 fn householder_in_place(m: &mut Vec<f64>, w: usize) {
     let n = m.len() / w;
     let mut dots = vec![0.0; w];
@@ -1690,16 +1851,18 @@ fn householder_in_place(m: &mut Vec<f64>, w: usize) {
         if scale == 0.0 {
             continue;
         }
-        let norm = scale
-            * (k..n)
-                .map(|i| (m[i * w + k] / scale).powi(2))
-                .sum::<f64>()
-                .sqrt();
-        let head = m[k * w + k];
-        let alpha = if head > 0.0 { -norm } else { norm };
-        // Reflector v = x - alpha e_1, stored in column k; |v|^2 / 2 = alpha (alpha - head).
-        let half_sq = alpha * (alpha - head);
-        m[k * w + k] = head - alpha;
+        let norm_s = (k..n)
+            .map(|i| (m[i * w + k] / scale).powi(2))
+            .sum::<f64>()
+            .sqrt();
+        let head_s = m[k * w + k] / scale;
+        let alpha_s = if head_s > 0.0 { -norm_s } else { norm_s };
+        // Scaled reflector `v_s = x / scale - alpha_s e_1`; `|v_s|^2 / 2 = alpha_s (alpha_s - head_s)`.
+        let half_sq_s = alpha_s * (alpha_s - head_s);
+        for i in (k + 1)..n {
+            m[i * w + k] /= scale;
+        }
+        m[k * w + k] = head_s - alpha_s;
         dots[k + 1..].fill(0.0);
         for i in k..n {
             let row = &m[i * w..(i + 1) * w];
@@ -1710,13 +1873,13 @@ fn householder_in_place(m: &mut Vec<f64>, w: usize) {
         }
         for i in k..n {
             let row = &mut m[i * w..(i + 1) * w];
-            let f = row[k] / half_sq;
+            let f = row[k] / half_sq_s;
             for (x, &d) in row[k + 1..].iter_mut().zip(&dots[k + 1..]) {
                 *x -= f * d;
             }
             row[k] = 0.0;
         }
-        m[k * w + k] = alpha;
+        m[k * w + k] = scale * alpha_s;
     }
     m.truncate(w.min(n) * w);
 }
@@ -1737,20 +1900,22 @@ mod tests {
         fn finish_unfused(mut self) -> CompiledDensity {
             self.lower_logit_rows();
             let mut gaussian_rows = self.unit_rows.len();
-            let mut reduced: Vec<(Option<u32>, f64, ReducedRows)> = Vec::new();
+            let mut reduced: Vec<(Option<u32>, Option<u32>, f64, ReducedRows)> = Vec::new();
             for (sigma, g) in core::mem::take(&mut self.groups) {
                 gaussian_rows += g.rows.len();
                 let rows = self.expand_products(g.rows);
-                reduced.push((Some(sigma), g.n, reduce_rows(rows)));
+                let log_sigma = self.un(UnOp::Ln, sigma);
+                reduced.push((Some(sigma), Some(log_sigma), g.n, reduce_rows(rows)));
             }
             let unit = core::mem::take(&mut self.unit_rows);
             if !unit.is_empty() {
-                reduced.push((None, 0.0, reduce_rows(self.expand_products(unit))));
+                reduced.push((None, None, 0.0, reduce_rows(self.expand_products(unit))));
             }
             self.linear.retain(|_, k| *k != 0.0);
             let mut roots: Vec<u32> = self.linear.keys().copied().collect();
-            for (sigma, _, r) in &reduced {
+            for (sigma, log_sigma, _, r) in &reduced {
                 roots.extend(sigma);
+                roots.extend(log_sigma);
                 roots.extend(r.sparse.iter().flat_map(|r| r.terms.iter().map(|t| t.0)));
                 roots.extend(r.dense.iter().flat_map(|d| &d.atoms));
             }
@@ -1761,14 +1926,14 @@ mod tests {
                 gaussian_rows,
                 reduced_rows: reduced
                     .iter()
-                    .map(|(_, _, r)| {
+                    .map(|(_, _, _, r)| {
                         r.sparse.len() + r.dense.iter().map(|d| d.q.len()).sum::<usize>()
                     })
                     .sum(),
             };
             let gaussians = reduced
                 .into_iter()
-                .map(|(sigma, n, r)| Gaussian::new(sigma, n, r, &position))
+                .map(|(sigma, log_sigma, n, r)| Gaussian::new(sigma, log_sigma, n, r, &position))
                 .collect();
             let mut terms: Vec<(u32, f64)> = self
                 .linear

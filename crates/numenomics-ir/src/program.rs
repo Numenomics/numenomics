@@ -444,6 +444,18 @@ impl Program {
                         UnOp::NormalLcdf => vmath::normal_lcdf(a, out),
                         UnOp::NormalLccdf => vmath::normal_lccdf(a, out),
                         UnOp::Erf => vmath::erf(a, out),
+                        UnOp::AssertPosFinite => vmath::zip_with_inlined(
+                            |x, _| {
+                                if x > 0.0 && x.is_finite() {
+                                    0.0
+                                } else {
+                                    f64::NAN
+                                }
+                            },
+                            x,
+                            none,
+                            out,
+                        ),
                         _ => {
                             for (o, a) in out.iter_mut().zip(a) {
                                 *o = apply_un(*op, a);
@@ -775,6 +787,21 @@ impl Program {
                         }
                     }
                 },
+                Op::Un(UnOp::AssertPosFinite, a) => {
+                    // Derivative is identically 0 whenever forward succeeded (`x > 0 && finite`).
+                    if out.iter().any(|v| !v.is_finite()) {
+                        let x = a.slice(vals, n, ta);
+                        tb.clear();
+                        tb.extend(x.iter().zip(out).zip(&*g).map(|((&x, &v), &g)| {
+                            if g == 0.0 {
+                                0.0
+                            } else {
+                                un_derivative(UnOp::AssertPosFinite, x, v)
+                            }
+                        }));
+                        a.scatter_add_inlined::<FMA>(done, tb, one);
+                    }
+                }
                 Op::Un(op, a) => {
                     let x = a.slice(vals, n, ta);
                     tb.clear();
@@ -1411,6 +1438,7 @@ impl ProgramBuilder {
                     UnOp::PowI(_) | UnOp::Recip | UnOp::Ln1p if lo >= 0.0 => NONNEGATIVE,
                     UnOp::Sin | UnOp::Cos => (-1.0, 1.0),
                     UnOp::Atan => (lo.atan(), hi.atan()),
+                    UnOp::AssertPosFinite => (0.0, 0.0),
                     _ => ANY,
                 }
             }
@@ -1492,6 +1520,7 @@ impl ProgramBuilder {
                             let q = self.bin(BinOp::Sub, one, id);
                             self.bin(BinOp::Mul, id, q)
                         }
+                        UnOp::AssertPosFinite => self.constant(0.0),
                         op => return Err(format!("no symbolic derivative of {op:?}")),
                     };
                     parts.push((x, self.bin(BinOp::Mul, g, d)));
@@ -1522,6 +1551,48 @@ impl ProgramBuilder {
         Ok(out)
     }
 
+    /// Harvests every `UnOp::AssertPosFinite` reachable from `root` without descending into
+    /// conditional branch arms (which only execute when taken). Used when `linearize` drops
+    /// a zero-multiplied or cancelled subtree (`0.0 * L`, `L - L`) so domain witnesses survive.
+    fn collect_assert_pos_finite(
+        &self,
+        root: u32,
+        seen: &mut std::collections::BTreeSet<u32>,
+        out: &mut std::collections::BTreeSet<u32>,
+    ) {
+        let mut stack = vec![root];
+        while let Some(id) = stack.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            match self.node(id) {
+                TNode::Un(UnOp::AssertPosFinite, _) => {
+                    out.insert(id);
+                }
+                TNode::Un(_, a) => stack.push(a),
+                TNode::Bin(_, a, b) => {
+                    stack.push(a);
+                    stack.push(b);
+                }
+                TNode::Slot(_) => {
+                    if let Some((ci, _)) = self.call_index_of(id) {
+                        let (map, args, _) = self.call_info(ci);
+                        match map {
+                            // Only the condition operands (lhs, rhs) execute unconditionally;
+                            // captured branch inputs belong to conditional arms.
+                            ArrayMap::CondBranch(_) => {
+                                stack.extend_from_slice(&args[..args.len().min(2)]);
+                            }
+                            ArrayMap::CondBranchBatch { .. } => {}
+                            _ => stack.extend_from_slice(args),
+                        }
+                    }
+                }
+                TNode::Const(_) | TNode::Hole => {}
+            }
+        }
+    }
+
     /// Rewrite `sum_k coef_k node_k` as a constant plus coefficients of nodes that are not
     /// themselves linear combinations.
     pub(crate) fn linearize(&self, seeds: &[(u32, f64)]) -> Row {
@@ -1530,12 +1601,24 @@ impl ProgramBuilder {
             c: 0.0,
             terms: Vec::new(),
         };
+        let mut harvested_seen = std::collections::BTreeSet::new();
+        let mut harvested_witnesses = std::collections::BTreeSet::new();
         for &(id, k) in seeds {
             *work.entry(id).or_default() += k;
         }
         // Operands precede their node, so the largest pending id has its final coefficient.
         while let Some((id, k)) = work.pop_last() {
+            // Preserve `AssertPosFinite` with fixed `+1.0` weight so subtracting two terms
+            // that share a scale (`normal_lpdf(y, 0, s) - normal_lpdf(y, 1, s)`) or scaling
+            // by `-1.0` never cancels or drops the domain witness.
+            if matches!(self.node(id), TNode::Un(UnOp::AssertPosFinite, _)) {
+                harvested_witnesses.insert(id);
+                continue;
+            }
             if k == 0.0 {
+                // Subtree was zero-multiplied (`0.0 * L`) or cancelled (`L - L`): harvest any
+                // nested `AssertPosFinite` witnesses before dropping it.
+                self.collect_assert_pos_finite(id, &mut harvested_seen, &mut harvested_witnesses);
                 continue;
             }
             let mut add = |id: u32, k: f64| *work.entry(id).or_default() += k;
@@ -1563,6 +1646,12 @@ impl ProgramBuilder {
             }
         }
         row.terms.reverse();
+        if !harvested_witnesses.is_empty() {
+            for id in harvested_witnesses {
+                row.terms.push((id, 1.0));
+            }
+            row.terms.sort_unstable_by_key(|t| t.0);
+        }
         row
     }
 

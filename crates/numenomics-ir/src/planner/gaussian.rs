@@ -5005,6 +5005,7 @@ fn hash_member_full(m: &FactorNode, form: &MemberForm, h1: &mut u64, h2: &mut u6
                     UnOp::NormalLccdf => (18, 0),
                     UnOp::Lgamma => (19, 0),
                     UnOp::PowI(n) => (20, u64::from(n.cast_unsigned())),
+                    UnOp::AssertPosFinite => (21, 0),
                 };
                 let v = (tag << 32) | u64::from(a) | 0x3333_0000_0000_0000;
                 mix64(h1, v);

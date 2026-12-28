@@ -539,6 +539,13 @@ impl Real for Interval {
     fn polygamma(&self, n: u32) -> Self {
         self.polygamma_enclosure(n)
     }
+    fn assert_pos_finite(&self) -> Self {
+        if self.lo > 0.0 && self.hi.is_finite() {
+            Self::point(0.0)
+        } else {
+            Self::ENTIRE
+        }
+    }
     fn fmax(a: &Self, b: &Self) -> Self {
         if a.lo.is_nan() || a.hi.is_nan() || b.lo.is_nan() || b.hi.is_nan() {
             return Self::ENTIRE;

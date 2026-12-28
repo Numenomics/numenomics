@@ -11,6 +11,7 @@ mod pass4_soundness;
 mod pass5_hygiene_and_nesting;
 mod pass_pipeline;
 mod plan_cache;
+mod positive_scale_normal_guards;
 mod runtime_soundness;
 mod varying_slopes;
 mod wave3_stability_and_opts;

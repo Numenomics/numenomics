@@ -251,6 +251,7 @@ pub(crate) fn lower_post_constrained(
         &dim_sizes,
         data,
         total_unconstrained_dim,
+        unconstrained,
     )?;
     let mut fwd_ctx = LowerCtx::new(
         density,
@@ -258,6 +259,7 @@ pub(crate) fn lower_post_constrained(
         &dim_sizes,
         data,
         total_unconstrained_dim,
+        unconstrained,
     )?;
 
     // 3. Lower state variables in topological support-bound dependency order.
@@ -312,6 +314,7 @@ pub(crate) fn lower_post_constrained(
             &dim_sizes,
             data,
             total_constrained_dim,
+            false,
         )?;
         for lv in &lowered_vars {
             let slots: Vec<Expr> = (lv.c_offset..lv.c_offset + lv.c_len)
@@ -407,7 +410,7 @@ pub(crate) fn compile_emits_evaluator(
         total_dim += len;
     }
 
-    let mut ctx = LowerCtx::new(&density, model, &dim_sizes, data, total_dim)?;
+    let mut ctx = LowerCtx::new(&density, model, &dim_sizes, data, total_dim, false)?;
     for (vid, dims, shape, off, len) in param_slices {
         let data_exprs: Vec<Expr> = (off..off + len).map(Expr::slot).collect();
         ctx.vars
@@ -832,6 +835,10 @@ struct LowerCtx<'a> {
     /// carrying the exact `(dims, shape)` of `vars[var_id]`, so `Beta`, `LogMix`, and `1 - a`
     /// dependent bounds stay finite at extreme `u` and match `val_t` stride-for-stride.
     unit_u_tensors: BTreeMap<VarId, SymTensor>,
+    /// Data variables whose actual bound values were verified strictly positive and finite.
+    positive_data_vars: BTreeSet<VarId>,
+    /// `true` when lowering in unconstrained space (Pass 6 bijectors enforce param supports).
+    unconstrained: bool,
     always_outside_support: bool,
 }
 
@@ -842,8 +849,10 @@ impl<'a> LowerCtx<'a> {
         dim_sizes: &'a BTreeMap<DimId, usize>,
         data: &BoundData,
         total_u_dim: usize,
+        unconstrained: bool,
     ) -> Result<Self, String> {
         let mut vars = BTreeMap::new();
+        let mut positive_data_vars = BTreeSet::new();
 
         for dv in &density.data_vars {
             let shape: Vec<usize> = dv.ty.dims.iter().map(|d| dim_sizes[d]).collect();
@@ -890,6 +899,9 @@ impl<'a> LowerCtx<'a> {
                             raw.len()
                         ));
                     }
+                    if dv.ty.dtype == Dtype::Int && !raw.is_empty() && raw.iter().all(|&v| v > 0) {
+                        positive_data_vars.insert(dv.id);
+                    }
                     #[allow(clippy::cast_precision_loss)]
                     let exprs: Vec<Expr> = raw.iter().map(|&v| Expr::c(v as f64)).collect();
                     vars.insert(dv.id, SymTensor::from_vec(dv.ty.dims.clone(), shape, exprs));
@@ -913,6 +925,9 @@ impl<'a> LowerCtx<'a> {
                     if raw.iter().any(|v| !v.is_finite()) {
                         return Err(format!("non-finite entry in real data `{}`", dv.name));
                     }
+                    if !raw.is_empty() && raw.iter().all(|v| v.is_finite() && *v > 0.0) {
+                        positive_data_vars.insert(dv.id);
+                    }
                     let exprs: Vec<Expr> = raw.into_iter().map(Expr::c).collect();
                     vars.insert(dv.id, SymTensor::from_vec(dv.ty.dims.clone(), shape, exprs));
                 }
@@ -927,6 +942,8 @@ impl<'a> LowerCtx<'a> {
             vars,
             plate_indices: BTreeMap::new(),
             unit_u_tensors: BTreeMap::new(),
+            positive_data_vars,
+            unconstrained,
             always_outside_support: false,
         })
     }
@@ -2196,6 +2213,20 @@ impl<'a> LowerCtx<'a> {
                 ));
             }
         }
+        // Lower `normal_lpdf` branchlessly using the first-class `UnOp::AssertPosFinite`
+        // domain witness for ALL scales (whether provably positive or unconstrained).
+        //
+        // Edge-case parity with `RefInterpreter`:
+        // - `AssertPosFinite(sd)` evaluates to `0.0` with exact zero derivative for every
+        //   finite `sd > 0` (including subnormals down to `5e-324` up to `f64::MAX`), folds
+        //   away for constant `sd > 0`, CSEs for shared dynamic `sd`, is preserved with fixed
+        //   `+1.0` weight by `ProgramBuilder::linearize` (including under negation, `L - L`,
+        //   and `0.0 * L`), and evaluates to `NaN` for `sd <= 0.0`, `sd == +inf`, or `NaN`.
+        // - Unlike `cond_or(sd > 0, raw, -inf)` (whose `-inf` fallback is absorbed by
+        //   `log_mix(p, -inf, finite)` into a finite value), `NaN` propagates out of `+`,
+        //   `-`, `log_mix`, and `log_sum_exp`, causing `CompiledDensity` (`finite_or_rejected`)
+        //   to return `Outcome::OutsideSupport` with zeroed gradient in both `eval_value` and
+        //   `eval_value_grad`, matching `RefInterpreter` for every non-positive/non-finite scale.
         let mut terms = Vec::with_capacity(n);
         for i in 0..n {
             let x = if x_t.data.len() == 1 {
@@ -2215,23 +2246,17 @@ impl<'a> LowerCtx<'a> {
             };
             let z = (x.clone() - mu.clone()) / sd.clone();
             let raw = Expr::c(-HALF_LN_2PI) - sd.clone().ln() - Expr::c(0.5) * z.square();
-            let pos = self.cond_or(
-                BranchCmp::Gt,
-                sd.clone(),
-                Expr::c(0.0),
-                raw,
-                Expr::c(f64::NEG_INFINITY),
-            )?;
-            let guarded = self.cond_or(
-                BranchCmp::Lt,
-                sd.clone(),
-                Expr::c(f64::INFINITY),
-                pos,
-                Expr::c(f64::NEG_INFINITY),
-            )?;
-            terms.push(guarded);
+            if sd_t.data.len() == 1 {
+                terms.push(raw);
+            } else {
+                terms.push(raw + sd.clone().apply(UnOp::AssertPosFinite));
+            }
         }
-        Ok(SymTensor::scalar(self.builder.bind(&sum_exprs(terms))?))
+        let mut total = sum_exprs(terms);
+        if sd_t.data.len() == 1 {
+            total = total + sd_t.data[0].clone().apply(UnOp::AssertPosFinite);
+        }
+        Ok(SymTensor::scalar(self.builder.bind(&total)?))
     }
 
     fn guard_symmetric_covariance(
@@ -2836,14 +2861,33 @@ impl<'a> LowerCtx<'a> {
                         .iter()
                         .product::<usize>()
                         .max(usize::from(shape.is_empty()));
-                    let fast_normal = crate::logquad::is_positive_expr(self.density, arg_exprs[1]);
+                    let fast_normal = crate::logquad::is_provably_positive_expr(
+                        self.density,
+                        arg_exprs[1],
+                        &self.positive_data_vars,
+                        self.unconstrained,
+                    );
                     for flat in 0..total {
                         let x = index_broadcast(&all[0], &dims, &shape, flat)?;
                         let mu = index_broadcast(&all[1], &dims, &shape, flat)?;
                         let sig = index_broadcast(&all[2], &dims, &shape, flat)?;
                         if fast_normal {
-                            self.builder
-                                .add_factor(&IrFactorKind::Normal, &[x, mu, sig])?;
+                            if self.builder.is_known_nonneg(&sig)? {
+                                self.builder
+                                    .add_factor(&IrFactorKind::Normal, &[x, mu, sig])?;
+                            } else {
+                                // `sig` is provably positive (e.g. dynamic `select(z > 0, 1, 2)`
+                                // or dependent `interval(0, 1 - a)`) but outside `numenomics-ir`'s
+                                // static interval analysis: emit branchless Normal + `AssertPosFinite`.
+                                let raw = scalar_dist_expr(
+                                    DistFamily::Normal,
+                                    x,
+                                    &[mu, sig.clone()],
+                                    None,
+                                )?;
+                                let lp = raw + sig.apply(UnOp::AssertPosFinite);
+                                self.builder.add_log_density(&lp)?;
+                            }
                         } else {
                             let raw = scalar_dist_expr(
                                 DistFamily::Normal,
