@@ -9,7 +9,7 @@ use numenomics_model::{
     CheckErrorKind, DimId, DistFamily, FaultKind, Outcome, SourceSpan, check_model,
 };
 use numenomics_ref::math::{scalar_dist_logp, wiener_logp};
-use numenomics_ref::ode::eval_ode_kernel;
+use numenomics_ref::ode::{eval_ode_kernel, eval_ode_kernel_with_active};
 use numenomics_ref::{DataEnv, ParamEnv, RefInterpreter, Tensor};
 use numenomics_syntax::{CompileError, ModuleRegistry, compile_source, format_source};
 use std::collections::BTreeMap;
@@ -293,7 +293,7 @@ model hudson_lynx_hare[seq Time, seq State = 2, seq Param = 4](
     // H(u, v) = delta*u - gamma*ln(u) + beta*v - alpha*ln(v)
     let [alpha, beta, gamma, delta] = theta;
     let h0 = delta * y0[0] - gamma * y0[0].ln() + beta * y0[1] - alpha * y0[1].ln();
-    let sol = eval_ode_kernel(
+    let sol = eval_ode_kernel_with_active(
         "ode_rk45_lotka_volterra",
         &[
             Tensor::from_f64(vec![DimId(1)], vec![2], &y0),
@@ -301,6 +301,7 @@ model hudson_lynx_hare[seq Time, seq State = 2, seq Param = 4](
             Tensor::from_f64(vec![DimId(0)], vec![ts.len()], &ts),
             Tensor::from_f64(vec![DimId(2)], vec![4], &theta),
         ],
+        [false, true],
         SourceSpan::SYNTHETIC,
     )
     .expect("rk45 lv solve");

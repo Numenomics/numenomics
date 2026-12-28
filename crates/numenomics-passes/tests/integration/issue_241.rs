@@ -1789,3 +1789,149 @@ model lv_data_tol[N, seq S = 2, seq P = 4](
         Outcome::Finite(_)
     ));
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn ode_rk45_lotka_volterra_n20_lynx_hare_exact_ref_compiled_parity_and_step_budget() {
+    let reg = ModuleRegistry::new();
+    let lv_n20 = |tol_args: &str| {
+        format!(
+            r"
+model lotka_volterra[N, seq S = 2, seq P = 4](
+    ts: real[N],
+    y_init: positive[S],
+    y: positive[N, S]
+) {{
+    theta: positive[P] ~ flat()
+    z_init: positive[S] ~ log_normal(log(10), 1)
+    sigma: positive[S] ~ log_normal(-1, 1)
+    potential(theta) += normal_lpdf(theta[0], 1, 0.5)
+        + normal_lpdf(theta[2], 1, 0.5)
+        + normal_lpdf(theta[1], 0.05, 0.05)
+        + normal_lpdf(theta[3], 0.05, 0.05)
+    z = ode_rk45_lotka_volterra(z_init, 0.0, ts, theta{tol_args})
+    plate k in S {{
+        observe y_init[k] ~ log_normal(log(z_init[k]), sigma[k])
+        plate n in N {{
+            observe y[n, k] ~ log_normal(log(z[n, k]), sigma[k])
+        }}
+    }}
+}}
+"
+        )
+    };
+
+    // Exact N = 20 Hudson's Bay lynx/hare dataset
+    let ts: Vec<f64> = (1..=20).map(f64::from).collect();
+    let y_init = vec![30.0, 4.0];
+    let y = vec![
+        47.2, 6.1, 70.2, 9.8, 77.4, 35.2, 36.3, 59.4, 20.6, 41.7, 18.1, 19.0, 21.4, 13.0, 22.0,
+        8.3, 25.4, 9.1, 27.1, 7.4, 40.3, 8.0, 57.0, 12.3, 76.6, 19.5, 52.3, 45.7, 19.5, 51.1, 11.2,
+        29.7, 7.6, 15.8, 14.6, 9.7, 16.2, 10.1, 24.7, 8.6,
+    ];
+    let bound = BoundData::new()
+        .with_dim("N", 20)
+        .with_reals("ts", ts.clone())
+        .with_reals("y_init", y_init.clone())
+        .with_reals("y", y.clone());
+    let data = DataEnv::new()
+        .with_dim("N", 20)
+        .with_reals("ts", ts)
+        .with_reals("y_init", y_init)
+        .with_reals("y", y);
+
+    // 1. Real N = 20 lynx/hare RefInterpreter vs CompiledDensity parity at (1e-5, 1e-3, 500)
+    //    must agree to < 1e-12 across diverse draws!
+    let src_stan = lv_n20(", 1e-5, 1e-3, 500");
+    let m_stan = compile_source(&src_stan, &reg, Some("lotka_volterra")).expect("compile n20");
+    let p_stan = ReducedPosterior::bind(
+        compile_plan(&m_stan, CompileOptions::default()).expect("plan n20"),
+        &bound,
+    )
+    .expect("bind n20");
+
+    let draws = [
+        vec![-0.60, -3.60, -0.20, -3.65, 3.50, 1.75, -1.40, -1.40],
+        vec![-0.45, -3.35, -0.35, -3.85, 3.65, 1.80, -1.20, -1.25],
+        vec![-0.75, -3.85, -0.05, -3.50, 3.40, 1.60, -1.55, -1.35],
+        vec![-0.50, -3.50, -0.25, -3.70, 3.45, 1.70, -1.30, -1.50],
+        vec![-0.20, -3.10, -0.50, -4.00, 3.70, 1.90, -1.10, -1.10],
+        vec![-0.90, -4.00, 0.10, -3.30, 3.20, 1.50, -1.60, -1.60],
+    ];
+    let mut ev = p_stan.evaluator();
+    let mut max_abs_diff = 0.0_f64;
+    for q in &draws {
+        let mut grad = vec![0.0; q.len()];
+        let Outcome::Finite(compiled_lp) = ev.value_grad(q, &mut grad) else {
+            panic!("expected finite compiled_lp at q={q:?}");
+        };
+        let Outcome::Finite(ref_lp) = ref_unconstrained_lp(&m_stan, &p_stan, &data, q) else {
+            panic!("expected finite ref_lp at q={q:?}");
+        };
+        let diff = (compiled_lp - ref_lp).abs();
+        max_abs_diff = max_abs_diff.max(diff);
+        assert!(
+            diff < 1e-12,
+            "N=20 LV (1e-5,1e-3,500) parity mismatch at q={q:?}: compiled={compiled_lp:.15}, ref={ref_lp:.15}, diff={diff:.3e}"
+        );
+    }
+    assert!(max_abs_diff < 1e-12, "max_abs_diff={max_abs_diff:.3e}");
+
+    // 2. Small max_steps (50 and 20): RefInterpreter and CompiledDensity agree on BOTH
+    //    finite acceptance (with < 1e-12 log-density parity) AND BudgetExceeded rejection.
+    let probe_draws = [
+        // Smooth posterior-like draws (succeed even at max_steps = 50 and 20)
+        vec![-0.60, -3.60, -0.20, -3.65, 3.50, 1.75, -1.40, -1.40],
+        vec![-0.75, -3.85, -0.05, -3.50, 3.40, 1.60, -1.55, -1.35],
+        vec![-0.50, -3.50, -0.25, -3.70, 3.45, 1.70, -1.30, -1.50],
+        // High-rate oscillatory draws (hit per-interval max_steps budget in both solvers)
+        vec![2.20, -2.00, 2.20, -2.00, 3.80, 2.50, -1.20, -1.20],
+        vec![3.50, -1.00, 3.50, -1.00, 3.50, 2.00, -1.20, -1.20],
+        vec![4.00, -0.50, 4.00, -0.50, 3.50, 2.00, -1.20, -1.20],
+    ];
+
+    for max_steps in [50_usize, 20_usize] {
+        let src = lv_n20(&format!(", 1e-5, 1e-3, {max_steps}"));
+        let model = compile_source(&src, &reg, Some("lotka_volterra")).expect("compile small ms");
+        let post = ReducedPosterior::bind(
+            compile_plan(&model, CompileOptions::default()).expect("plan small ms"),
+            &bound,
+        )
+        .expect("bind small ms");
+        let mut ev_ms = post.evaluator();
+        let mut accepted = 0usize;
+        let mut rejected = 0usize;
+        for q in &probe_draws {
+            let mut grad = vec![0.0; q.len()];
+            let c_out = ev_ms.value_grad(q, &mut grad);
+            let r_out = ref_unconstrained_lp(&model, &post, &data, q);
+            match (c_out, r_out) {
+                (Outcome::Finite(clp), Outcome::Finite(rlp)) => {
+                    accepted += 1;
+                    assert!(
+                        (clp - rlp).abs() < 1e-12,
+                        "max_steps={max_steps} q={q:?}: compiled={clp:.15} ref={rlp:.15}"
+                    );
+                }
+                (
+                    Outcome::OutsideSupport | Outcome::Fault { .. },
+                    Outcome::Fault {
+                        kind: numenomics_model::FaultKind::BudgetExceeded,
+                        ..
+                    },
+                ) => {
+                    rejected += 1;
+                }
+                (other_c, other_r) => {
+                    panic!(
+                        "max_steps={max_steps} q={q:?}: lockstep mismatch compiled={other_c:?} vs ref={other_r:?}"
+                    );
+                }
+            }
+        }
+        assert!(
+            accepted >= 1 && rejected >= 1,
+            "max_steps={max_steps}: expected both accepted ({accepted}) and BudgetExceeded rejected ({rejected}) draws"
+        );
+    }
+}

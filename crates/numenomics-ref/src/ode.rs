@@ -29,6 +29,8 @@ use numenomics_model::{
 const RK45_RTOL: f64 = 1e-10;
 const RK45_ATOL: f64 = 1e-12;
 const RK45_MAX_STEPS: usize = 100_000;
+const RK45_FIRST_STEP: f64 = 0.1;
+const RK45_MAX_REJECTIONS: usize = 500;
 
 const TRBDF2_RTOL: f64 = 1e-10;
 const TRBDF2_ATOL: f64 = 1e-12;
@@ -40,8 +42,23 @@ const TRBDF2_MAX_STEPS: usize = 200_000;
 /// # Errors
 /// Returns [`Outcome::Fault`] on invalid argument shapes, invalid tolerances, non-increasing `ts`,
 /// non-finite values, domain singularities, or step-limit exhaustion.
-#[allow(clippy::too_many_lines)]
 pub fn eval_ode_kernel(kernel: &str, args: &[Tensor], site: SourceSpan) -> Result<Tensor, Outcome> {
+    eval_ode_kernel_with_active(kernel, args, [false, false], site)
+}
+
+/// Evaluates one of the registered ODE solver kernels with explicit sensitivity activity flags
+/// `[y0_active, theta_active]` matching Boost.Odeint / Stan coupled error control.
+///
+/// # Errors
+/// Returns [`Outcome::Fault`] on invalid argument shapes, invalid tolerances, non-increasing `ts`,
+/// non-finite values, domain singularities, or step-limit exhaustion.
+#[allow(clippy::too_many_lines)]
+pub fn eval_ode_kernel_with_active(
+    kernel: &str,
+    args: &[Tensor],
+    active: [bool; 2],
+    site: SourceSpan,
+) -> Result<Tensor, Outcome> {
     let accepts_tol = kernel == ODE_RK45_LOTKA_VOLTERRA;
     if args.len() != 4 && !(accepts_tol && args.len() == 7) {
         return Err(Outcome::Fault {
@@ -137,11 +154,39 @@ pub fn eval_ode_kernel(kernel: &str, args: &[Tensor], site: SourceSpan) -> Resul
                 });
             }
             let (alpha, beta, gamma, delta) = (theta[0], theta[1], theta[2], theta[3]);
-            solve_dopri5_with_tol(&y0, t0, &ts, rtol, atol, max_steps, site, |_t, y, dy| {
-                let u = y[0];
-                let v = y[1];
-                dy[0] = alpha * u - beta * u * v;
-                dy[1] = delta * u * v - gamma * v;
+            let ns = if active[0] { 2 } else { 0 } + if active[1] { 4 } else { 0 };
+            let m = 2 * (1 + ns);
+            let mut x0 = vec![0.0_f64; m];
+            x0[0] = y0[0];
+            x0[1] = y0[1];
+            if active[0] {
+                x0[2] = 1.0;
+                x0[2 + ns + 1] = 1.0;
+            }
+            solve_dopri5_boost(&x0, 2, t0, &ts, rtol, atol, max_steps, site, |_t, x, dx| {
+                let u = x[0];
+                let v = x[1];
+                dx[0] = (alpha - beta * v) * u;
+                dx[1] = (-gamma + delta * u) * v;
+                if ns > 0 {
+                    let j00 = alpha - beta * v;
+                    let j01 = -beta * u;
+                    let j10 = delta * v;
+                    let j11 = -gamma + delta * u;
+                    let (sens_u, sens_v) = x[2..].split_at(ns);
+                    let (dsens_u, dsens_v) = dx[2..].split_at_mut(ns);
+                    for c in 0..ns {
+                        dsens_u[c] = j00 * sens_u[c] + j01 * sens_v[c];
+                        dsens_v[c] = j10 * sens_u[c] + j11 * sens_v[c];
+                    }
+                    if active[1] {
+                        let p_off = ns - 4;
+                        dsens_u[p_off] += u;
+                        dsens_u[p_off + 1] += -(u * v);
+                        dsens_v[p_off + 2] += -v;
+                        dsens_v[p_off + 3] += u * v;
+                    }
+                }
                 Ok(())
             })?
         }
@@ -311,7 +356,8 @@ pub(crate) fn validate_time_grid(t0: f64, ts: &[f64], site: SourceSpan) -> Resul
     Ok(())
 }
 
-/// Adaptive Dormand-Prince RK4(5) (DOPRI5) integrator with FSAL property using default tolerances.
+/// Adaptive Dormand-Prince RK4(5) (DOPRI5) integrator with Boost.Odeint controlled dense-output
+/// stepping using default tolerances.
 pub(crate) fn solve_dopri5<F>(
     y0: &[f64],
     t0: f64,
@@ -322,13 +368,74 @@ pub(crate) fn solve_dopri5<F>(
 where
     F: FnMut(f64, &[f64], &mut [f64]) -> Result<(), Outcome>,
 {
-    solve_dopri5_with_tol(y0, t0, ts, RK45_RTOL, RK45_ATOL, RK45_MAX_STEPS, site, rhs)
+    solve_dopri5_boost(
+        y0,
+        y0.len(),
+        t0,
+        ts,
+        RK45_RTOL,
+        RK45_ATOL,
+        RK45_MAX_STEPS,
+        site,
+        rhs,
+    )
 }
 
-/// Adaptive Dormand-Prince RK4(5) (DOPRI5) integrator with FSAL property and explicit tolerances.
+/// Fifth-order Dormand-Prince stage weights (stages 1, 3, 4, 5, 6).
+const DOPRI5_FIFTH_ORDER: [f64; 5] = [
+    35.0 / 384.0,
+    500.0 / 1_113.0,
+    125.0 / 192.0,
+    -2_187.0 / 6_784.0,
+    11.0 / 84.0,
+];
+
+/// Fifth minus fourth order Dormand-Prince error weights (stages 1, 3, 4, 5, 6, 7).
+const DOPRI5_ERROR_WEIGHTS: [f64; 6] = [
+    35.0 / 384.0 - 5_179.0 / 57_600.0,
+    500.0 / 1_113.0 - 7_571.0 / 16_695.0,
+    125.0 / 192.0 - 393.0 / 640.0,
+    -2_187.0 / 6_784.0 + 92_097.0 / 339_200.0,
+    11.0 / 84.0 - 187.0 / 2_100.0,
+    -1.0 / 40.0,
+];
+
+/// Shampine/Boost 5th-order dense-output interpolation weights for fraction `theta` of a step.
+fn dopri5_interp(theta: f64) -> [f64; 6] {
+    let [b1, b3, b4, b5, b6] = DOPRI5_FIFTH_ORDER;
+    let x1 = 5.0 * (2_558_722_523.0 - 31_403_016.0 * theta) / 11_282_082_432.0;
+    let x3 = 100.0 * (882_725_551.0 - 15_701_508.0 * theta) / 32_700_410_799.0;
+    let x4 = 25.0 * (443_332_067.0 - 31_403_016.0 * theta) / 1_880_347_072.0;
+    let x5 = 32_805.0 * (23_143_187.0 - 3_489_224.0 * theta) / 199_316_789_632.0;
+    let x6 = 55.0 * (29_972_135.0 - 7_076_736.0 * theta) / 822_651_844.0;
+    let x7 = 10.0 * (7_414_447.0 - 829_305.0 * theta) / 29_380_423.0;
+    let (tm1, sq) = (theta - 1.0, theta * theta);
+    let (p0, p1, p2, p3) = (
+        sq * (3.0 - 2.0 * theta),
+        sq * tm1,
+        sq * tm1 * tm1,
+        theta * tm1 * tm1,
+    );
+    [
+        p0 * b1 - p2 * x1 + p3,
+        p0 * b3 + p2 * x3,
+        p0 * b4 - p2 * x4,
+        p0 * b5 + p2 * x5,
+        p0 * b6 - p2 * x6,
+        p1 + p2 * x7,
+    ]
+}
+
+/// Independent Boost.Odeint controlled dense-output Dormand-Prince RK4(5) (DOPRI5) integrator:
+/// - `h0 = 0.1` initial step size
+/// - Boost max error norm `max_i |err_i| / (atol + rtol * (|x_i| + |h| * |k1_i|))` over all `m`
+///   coupled state + sensitivity entries
+/// - 5th-order dense output interpolation at each output time `ts[done]`
+/// - Step counter reset to `0` after each output time (per-interval `max_steps`).
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-pub(crate) fn solve_dopri5_with_tol<F>(
-    y0: &[f64],
+pub(crate) fn solve_dopri5_boost<F>(
+    x0: &[f64],
+    n_states: usize,
     t0: f64,
     ts: &[f64],
     rtol: f64,
@@ -340,55 +447,82 @@ pub(crate) fn solve_dopri5_with_tol<F>(
 where
     F: FnMut(f64, &[f64], &mut [f64]) -> Result<(), Outcome>,
 {
-    let n = y0.len();
-    let mut out = Vec::with_capacity(ts.len() * n);
+    let dim = x0.len();
+    let mut out = Vec::with_capacity(ts.len() * n_states);
     if ts.is_empty() {
         return Ok(out);
     }
 
-    let mut t = t0;
-    let mut y = y0.to_vec();
-    let mut k1 = vec![0.0_f64; n];
-    let mut k2 = vec![0.0_f64; n];
-    let mut k3 = vec![0.0_f64; n];
-    let mut k4 = vec![0.0_f64; n];
-    let mut k5 = vec![0.0_f64; n];
-    let mut k6 = vec![0.0_f64; n];
-    let mut k7 = vec![0.0_f64; n];
-    let mut y_stage = vec![0.0_f64; n];
-    let mut y_next = vec![0.0_f64; n];
+    let mut cur = x0.to_vec();
+    let mut next_state = vec![0.0_f64; dim];
+    let mut tmp = vec![0.0_f64; dim];
+    let mut k1 = vec![0.0_f64; dim];
+    let mut k2 = vec![0.0_f64; dim];
+    let mut k3 = vec![0.0_f64; dim];
+    let mut k4 = vec![0.0_f64; dim];
+    let mut k5 = vec![0.0_f64; dim];
+    let mut k6 = vec![0.0_f64; dim];
+    let mut k7 = vec![0.0_f64; dim];
 
-    rhs(t, &y, &mut k1)?;
-    let mut step_size = initial_step_size(&y, &k1, ts[ts.len() - 1] - t0, rtol, atol);
+    let last = ts[ts.len() - 1];
+    let reached = |a: f64, b: f64| a - b <= f64::EPSILON;
+    let mut t_old = t0;
+    let mut t_cur = t0;
+    let mut dt = RK45_FIRST_STEP;
+    let mut fresh = true;
+    let mut done = 0usize;
     let mut steps = 0usize;
 
-    for &t_target in ts {
-        if t_target <= t {
-            out.extend_from_slice(&y);
-            continue;
+    loop {
+        while done < ts.len() && reached(ts[done], t_cur) {
+            let step_len = t_cur - t_old;
+            if step_len <= 0.0 {
+                out.extend_from_slice(&cur[..n_states]);
+            } else {
+                let weights = dopri5_interp((ts[done] - t_old) / step_len).map(|w| step_len * w);
+                for idx in 0..n_states {
+                    let interp_val = next_state[idx]
+                        + weights[0] * k1[idx]
+                        + weights[1] * k3[idx]
+                        + weights[2] * k4[idx]
+                        + weights[3] * k5[idx]
+                        + weights[4] * k6[idx]
+                        + weights[5] * k7[idx];
+                    out.push(interp_val);
+                }
+            }
+            done += 1;
+            steps = 0;
         }
-        while t < t_target {
-            if steps >= max_steps {
-                return Err(Outcome::Fault {
-                    site,
-                    kind: FaultKind::BudgetExceeded,
-                    message: format!("RK45 ODE solver exceeded max steps ({max_steps})"),
-                });
-            }
-            let remaining = t_target - t;
-            let step = step_size.min(remaining);
-            if step <= 0.0 {
-                return Err(Outcome::Fault {
-                    site,
-                    kind: FaultKind::DomainError,
-                    message: "RK45 step size underflowed to zero".into(),
-                });
-            }
-
+        if done == ts.len() {
+            return Ok(out);
+        }
+        if !reached(t_cur + dt, last) {
+            dt = last - t_cur;
+            fresh = true;
+        }
+        if steps == max_steps {
+            return Err(Outcome::Fault {
+                site,
+                kind: FaultKind::BudgetExceeded,
+                message: format!("RK45 ODE solver exceeded max steps ({max_steps})"),
+            });
+        }
+        steps += 1;
+        if fresh {
+            rhs(t_cur, &cur, &mut k1)?;
+            fresh = false;
+        } else {
+            std::mem::swap(&mut k1, &mut k7);
+        }
+        t_old = t_cur;
+        let mut rejected = 0usize;
+        loop {
+            let step = dt;
             dopri5_stages(
-                t,
+                t_cur,
                 step,
-                &y,
+                &cur,
                 &k1,
                 &mut k2,
                 &mut k3,
@@ -396,50 +530,58 @@ where
                 &mut k5,
                 &mut k6,
                 &mut k7,
-                &mut y_stage,
-                &mut y_next,
+                &mut tmp,
+                &mut next_state,
                 &mut rhs,
             )?;
-            steps += 1;
 
-            let err_norm =
-                dopri5_error_norm(&y, &y_next, &k1, &k3, &k4, &k5, &k6, &k7, step, rtol, atol);
-            let hit_target = (remaining - step).abs() <= f64::EPSILON * t_target.abs().max(1.0);
-
-            if err_norm <= 1.0 && y_next.iter().all(|v| v.is_finite()) {
-                t = if hit_target { t_target } else { t + step };
-                y.copy_from_slice(&y_next);
-                k1.copy_from_slice(&k7);
-                let factor = if err_norm <= 0.0 {
-                    5.0
-                } else {
-                    (0.9 * err_norm.powf(-0.2)).clamp(0.2, 5.0)
-                };
-                if !hit_target {
-                    step_size = step * factor;
-                } else if factor > 1.0 {
-                    step_size = step_size.max(step * factor.min(2.0));
-                }
-            } else {
-                let factor = if err_norm.is_finite() && err_norm > 0.0 {
-                    (0.9 * err_norm.powf(-0.25)).clamp(0.1, 0.5)
-                } else {
-                    0.25
-                };
-                step_size = step * factor;
-                if (t + step_size - t).abs() <= 0.0 {
+            let err_w = DOPRI5_ERROR_WEIGHTS.map(|w| step * w);
+            let h_abs = step.abs();
+            let mut error = 0.0_f64;
+            for idx in 0..dim {
+                let diff = err_w[0] * k1[idx]
+                    + err_w[1] * k3[idx]
+                    + err_w[2] * k4[idx]
+                    + err_w[3] * k5[idx]
+                    + err_w[4] * k6[idx]
+                    + err_w[5] * k7[idx];
+                let scale_mag = cur[idx].abs() + h_abs * k1[idx].abs();
+                error = error.max(diff.abs() / (atol + rtol * scale_mag));
+            }
+            if error > 1.0 {
+                dt *= (0.9 * error.powf(-1.0 / 3.0)).max(0.2);
+                rejected += 1;
+                if rejected == RK45_MAX_REJECTIONS {
                     return Err(Outcome::Fault {
                         site,
                         kind: FaultKind::BudgetExceeded,
-                        message: "RK45 step size collapsed below machine precision".into(),
+                        message: format!(
+                            "RK45 ODE solver exceeded max rejected steps ({RK45_MAX_REJECTIONS})"
+                        ),
                     });
                 }
+                continue;
             }
+            t_cur += step;
+            if error < 0.5 {
+                dt *= 0.9 * error.max(5.0_f64.powi(-5)).powf(-1.0 / 5.0);
+            }
+            break;
         }
-        out.extend_from_slice(&y);
+        if !next_state.iter().all(|v| v.is_finite()) {
+            let has_nan = next_state.iter().any(|v| v.is_nan());
+            return Err(Outcome::Fault {
+                site,
+                kind: if has_nan {
+                    FaultKind::NaN
+                } else {
+                    FaultKind::Infinity
+                },
+                message: "RK45 ODE solver produced non-finite state".into(),
+            });
+        }
+        std::mem::swap(&mut cur, &mut next_state);
     }
-
-    Ok(out)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -462,98 +604,55 @@ where
     F: FnMut(f64, &[f64], &mut [f64]) -> Result<(), Outcome>,
 {
     let n = y.len();
+    let c21 = h / 5.0;
     for i in 0..n {
-        y_stage[i] = y[i] + h * (0.2 * k1[i]);
+        y_stage[i] = y[i] + c21 * k1[i];
     }
-    rhs(t + 0.2 * h, y_stage, k2)?;
+    rhs(t + h * (1.0 / 5.0), y_stage, k2)?;
 
+    let (c31, c32) = (h * (3.0 / 40.0), h * (9.0 / 40.0));
     for i in 0..n {
-        y_stage[i] = y[i] + h * ((3.0 / 40.0) * k1[i] + (9.0 / 40.0) * k2[i]);
+        y_stage[i] = y[i] + c31 * k1[i] + c32 * k2[i];
     }
-    rhs(t + 0.3 * h, y_stage, k3)?;
+    rhs(t + h * (3.0 / 10.0), y_stage, k3)?;
 
+    let [c41, c42, c43] = [44.0 / 45.0, -56.0 / 15.0, 32.0 / 9.0].map(|b| h * b);
     for i in 0..n {
-        y_stage[i] =
-            y[i] + h * ((44.0 / 45.0) * k1[i] - (56.0 / 15.0) * k2[i] + (32.0 / 9.0) * k3[i]);
+        y_stage[i] = y[i] + c41 * k1[i] + c42 * k2[i] + c43 * k3[i];
     }
-    rhs(t + 0.8 * h, y_stage, k4)?;
+    rhs(t + h * (4.0 / 5.0), y_stage, k4)?;
 
+    let [c51, c52, c53, c54] = [
+        19_372.0 / 6_561.0,
+        -25_360.0 / 2_187.0,
+        64_448.0 / 6_561.0,
+        -212.0 / 729.0,
+    ]
+    .map(|b| h * b);
     for i in 0..n {
-        y_stage[i] = y[i]
-            + h * ((19_372.0 / 6_561.0) * k1[i] - (25_360.0 / 2_187.0) * k2[i]
-                + (64_448.0 / 6_561.0) * k3[i]
-                - (212.0 / 729.0) * k4[i]);
+        y_stage[i] = y[i] + c51 * k1[i] + c52 * k2[i] + c53 * k3[i] + c54 * k4[i];
     }
-    rhs(t + (8.0 / 9.0) * h, y_stage, k5)?;
+    rhs(t + h * (8.0 / 9.0), y_stage, k5)?;
 
+    let [c61, c62, c63, c64, c65] = [
+        9_017.0 / 3_168.0,
+        -355.0 / 33.0,
+        46_732.0 / 5_247.0,
+        49.0 / 176.0,
+        -5_103.0 / 18_656.0,
+    ]
+    .map(|b| h * b);
     for i in 0..n {
-        y_stage[i] = y[i]
-            + h * ((9_017.0 / 3_168.0) * k1[i] - (355.0 / 33.0) * k2[i]
-                + (46_732.0 / 5_247.0) * k3[i]
-                + (49.0 / 176.0) * k4[i]
-                - (5_103.0 / 18_656.0) * k5[i]);
+        y_stage[i] = y[i] + c61 * k1[i] + c62 * k2[i] + c63 * k3[i] + c64 * k4[i] + c65 * k5[i];
     }
     rhs(t + h, y_stage, k6)?;
 
+    let [b1, b3, b4, b5, b6] = DOPRI5_FIFTH_ORDER.map(|b| h * b);
     for i in 0..n {
-        y_next[i] = y[i]
-            + h * ((35.0 / 384.0) * k1[i] + (500.0 / 1_113.0) * k3[i] + (125.0 / 192.0) * k4[i]
-                - (2_187.0 / 6_784.0) * k5[i]
-                + (11.0 / 84.0) * k6[i]);
+        y_next[i] = y[i] + b1 * k1[i] + b3 * k3[i] + b4 * k4[i] + b5 * k5[i] + b6 * k6[i];
     }
     rhs(t + h, y_next, k7)?;
     Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn dopri5_error_norm(
-    y: &[f64],
-    y_next: &[f64],
-    k1: &[f64],
-    k3: &[f64],
-    k4: &[f64],
-    k5: &[f64],
-    k6: &[f64],
-    k7: &[f64],
-    h: f64,
-    rtol: f64,
-    atol: f64,
-) -> f64 {
-    let n = y.len();
-    let mut sum_sq = 0.0_f64;
-    for i in 0..n {
-        let err_i = h
-            * ((71.0 / 57_600.0) * k1[i] - (71.0 / 16_695.0) * k3[i] + (71.0 / 1_920.0) * k4[i]
-                - (17_253.0 / 339_200.0) * k5[i]
-                + (22.0 / 525.0) * k6[i]
-                - 0.025 * k7[i]);
-        let scale = atol + rtol * y[i].abs().max(y_next[i].abs());
-        let ratio = err_i / scale;
-        sum_sq += ratio * ratio;
-    }
-    #[allow(clippy::cast_precision_loss)]
-    (sum_sq / (n as f64)).sqrt()
-}
-
-fn initial_step_size(y0: &[f64], f0: &[f64], span: f64, rtol: f64, atol: f64) -> f64 {
-    let n = y0.len();
-    let mut norm_y = 0.0_f64;
-    let mut norm_f = 0.0_f64;
-    for i in 0..n {
-        let sc = atol + rtol * y0[i].abs();
-        norm_y += (y0[i] / sc).powi(2);
-        norm_f += (f0[i] / sc).powi(2);
-    }
-    #[allow(clippy::cast_precision_loss)]
-    let d0 = (norm_y / n as f64).sqrt();
-    #[allow(clippy::cast_precision_loss)]
-    let d1 = (norm_f / n as f64).sqrt();
-    let h0 = if d0 < 1e-5 || d1 < 1e-5 {
-        1e-6 * span.max(1.0)
-    } else {
-        0.01 * (d0 / d1)
-    };
-    h0.clamp(1e-12, span.max(1e-12))
 }
 
 /// Adaptive L-stable implicit TR-BDF2 integrator for stiff 2×2 linear ODEs `dy/dt = A y`.

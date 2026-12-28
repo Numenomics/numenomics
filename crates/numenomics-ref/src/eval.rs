@@ -1467,6 +1467,47 @@ impl<'a> EvalContext<'a> {
         self.eval_expr_inner(id, Some(&mut custom_kernel))
     }
 
+    fn expr_depends_on_param(&self, id: ExprId, depth: usize) -> bool {
+        if depth > 64 {
+            return true;
+        }
+        let Some(node) = self.model.exprs.get(id) else {
+            return false;
+        };
+        match &node.kind {
+            ExprKind::Atom { atom, .. } => match *atom {
+                Atom::Ref(vid) => self.model.var(vid).is_some_and(|var| match var.kind {
+                    VarKind::Param => true,
+                    VarKind::Data => false,
+                    VarKind::Deterministic => {
+                        var.ty.stage >= numenomics_model::Stage::Param
+                            || var
+                                .init
+                                .is_some_and(|e| self.expr_depends_on_param(e, depth + 1))
+                    }
+                    VarKind::Local => var.ty.stage >= numenomics_model::Stage::Param,
+                }),
+                Atom::Const(_) | Atom::Fill { .. } | Atom::PlateIndex(_) => false,
+            },
+            ExprKind::Map { args, .. } | ExprKind::Call { args, .. } => args
+                .iter()
+                .any(|&a| self.expr_depends_on_param(a, depth + 1)),
+            ExprKind::Reduce { arg, .. } => self.expr_depends_on_param(*arg, depth + 1),
+            ExprKind::Gather { source, index, .. } => {
+                self.expr_depends_on_param(*source, depth + 1)
+                    || self.expr_depends_on_param(*index, depth + 1)
+            }
+            ExprKind::Contract { inputs, .. } => inputs
+                .iter()
+                .any(|&(e, _)| self.expr_depends_on_param(e, depth + 1)),
+            ExprKind::Scan { init, body, .. } => {
+                self.expr_depends_on_param(*init, depth + 1)
+                    || self.expr_depends_on_param(*body, depth + 1)
+            }
+            ExprKind::LinOp(_) => true,
+        }
+    }
+
     #[allow(clippy::too_many_lines)]
     fn eval_expr_inner(
         &mut self,
@@ -1598,11 +1639,17 @@ impl<'a> EvalContext<'a> {
             }
             ExprKind::Call { kernel, args } => {
                 if is_ode_kernel(&kernel.0) {
+                    let active = [
+                        args.first()
+                            .is_some_and(|&a| self.expr_depends_on_param(a, 0)),
+                        args.get(3)
+                            .is_some_and(|&a| self.expr_depends_on_param(a, 0)),
+                    ];
                     let mut evaluated = Vec::with_capacity(args.len());
                     for a in args {
                         evaluated.push(self.eval_expr_inner(a, custom_kernel.as_deref_mut())?);
                     }
-                    crate::ode::eval_ode_kernel(&kernel.0, &evaluated, site)
+                    crate::ode::eval_ode_kernel_with_active(&kernel.0, &evaluated, active, site)
                 } else if let Some((stiff, ode_id)) = parse_user_ode_kernel(&kernel.0) {
                     self.eval_user_ode(&kernel.0, stiff, ode_id, &args, site)
                 } else if kernel.0 == VEC_LIKE_KERNEL {

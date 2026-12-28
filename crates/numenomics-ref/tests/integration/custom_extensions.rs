@@ -361,7 +361,10 @@ model lv_builtin[seq Time, seq State = 2, seq Param = 4](
         RefInterpreter::new(&builtin_lv).eval_log_density(&lv_data, &lv_params),
         "lv_builtin",
     );
-    assert_close(lp_user, lp_builtin, 1e-10, "LV user vs built-in logp");
+    // Built-in `ode_rk45_lotka_volterra` includes parameter sensitivities in Boost's error norm
+    // (matching Stan/CompiledDensity step-for-step), while user symbolic `ode_rk45` controls state
+    // error only; at default `rtol = 1e-10` over `t = 0..12` both agree to ~1e-8.
+    assert_close(lp_user, lp_builtin, 1e-7, "LV user vs built-in logp");
 
     let traj_user = &RefInterpreter::new(&user_lv)
         .eval_emits(&lv_data, &lv_params)
@@ -370,7 +373,7 @@ model lv_builtin[seq Time, seq State = 2, seq Param = 4](
         .eval_emits(&lv_data, &lv_params)
         .expect("builtin lv emits")["traj"];
     for (i, (&u, &b)) in traj_user.iter().zip(traj_builtin).enumerate() {
-        assert_close(u, b, 1e-10, &format!("LV user vs built-in traj[{i}]"));
+        assert_close(u, b, 1e-7, &format!("LV user vs built-in traj[{i}]"));
     }
 
     // Stiff 2-pool ODE (`k1 / k2 = 1000`): user symbolic `ode_bdf` vs exact matrix exponential

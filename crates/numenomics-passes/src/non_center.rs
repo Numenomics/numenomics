@@ -670,6 +670,7 @@ const fn is_vectorizable_map_op(op: MapOp) -> bool {
             | MapOp::Mul
             | MapOp::Div
             | MapOp::Pow
+            | MapOp::LogAddExp
             | MapOp::LogDiffExp
     )
 }
