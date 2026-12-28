@@ -198,6 +198,11 @@ impl ReducedPosterior {
                 _ => {}
             }
         }
+        for elim in &plan.multi_obs_eliminations {
+            if let CertWitness::LogQuadMultiObsBlockDiag(w) = &elim.certificate.witness {
+                certified_pass34_factors.insert(w.marginal_factor_id);
+            }
+        }
         for mv in &plan.mv_eliminations {
             if let CertWitness::LogQuadBlockDiagMv(w) = &mv.certificate.witness {
                 certified_pass34_factors.insert(w.marginal_factor);
@@ -219,8 +224,9 @@ impl ReducedPosterior {
         // scans, ODEs, and `compile_black_box` (Regime 3).
         // Never swallow hard data-validation errors (e.g. non-positive observed scales or
         // invalid count data) into the general fallback.
-        let can_try_specialized =
-            plan.post_constrained.deterministic_vars.len() == plan.non_centerings.len();
+        let can_try_specialized = plan.post_constrained.deterministic_vars.len()
+            == plan.non_centerings.len()
+            && plan.multi_obs_eliminations.is_empty();
         if can_try_specialized {
             match Self::bind_specialized(plan.clone(), data) {
                 Ok(mut spec) => {
@@ -866,6 +872,26 @@ impl ReducedPosterior {
             .collect())
     }
 
+    /// Computes exact analytical conditional Gaussian posterior `(mean_g, sd_g)`
+    /// for each group in multi-observation eliminated block `block_idx` given `q`.
+    ///
+    /// # Errors
+    /// Returns an error string if `q` has wrong length, lies outside support,
+    /// or `block_idx` is out of range.
+    pub fn conditional_multi_obs_moments(
+        &self,
+        q: &[f64],
+        block_idx: usize,
+    ) -> Result<Vec<(f64, f64)>, String> {
+        let (theta, _) = self.unconstrain_to_constrained(q)?;
+        let recon = self
+            .compiled_general
+            .as_ref()
+            .and_then(|l| l.multi_obs_recon.as_ref())
+            .ok_or_else(|| format!("multi-obs block {block_idx} out of range"))?;
+        recon.eval_moments(&theta, block_idx)
+    }
+
     /// Computes exact analytical conditional multivariate Gaussian posterior `(mean_g, precision_g)`
     /// for each group `g` in eliminated non-centered multi-block `block_idx` given `q`.
     ///
@@ -1438,6 +1464,18 @@ impl Posterior for ReducedPosterior {
             draw.values.insert(blk.eliminated_name.clone(), samples);
         }
 
+        // 2m. Exact conditional Gaussian reconstruction for every multi-obs masked block
+        for (b_idx, elim) in self.plan.multi_obs_eliminations.iter().enumerate() {
+            let mut rng = ReconstructedBlock::GaussianMultiObs.stream(seed, b_idx);
+            let moments = self.conditional_multi_obs_moments(q, b_idx)?;
+            let mut samples = Vec::with_capacity(moments.len());
+            for (mean, sd) in moments {
+                let z = rng.normal_f64();
+                samples.push(mean + sd * z);
+            }
+            draw.values.insert(elim.eliminated_name.clone(), samples);
+        }
+
         // 2a. Exact Cholesky conditional reconstruction for every multivariate BlockDiag(k) block
         for (b_idx, blk) in self.mv_blocks.iter().enumerate() {
             let mut rng = ReconstructedBlock::GaussianMv.stream(seed, b_idx);
@@ -1501,6 +1539,7 @@ enum ReconstructedBlock {
     GaussianMv = 2,
     HmmPath = 3,
     GaussianNcMv = 4,
+    GaussianMultiObs = 5,
 }
 
 impl ReconstructedBlock {

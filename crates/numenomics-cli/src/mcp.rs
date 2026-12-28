@@ -1215,6 +1215,7 @@ fn tool_num_explain(plans: &mut PlanCache, args: &Value) -> (Value, bool) {
         Ok((plan, _, mut doc)) => {
             let has_structural_reduction = !plan.hmm_marginals.is_empty()
                 || !plan.eliminations.is_empty()
+                || !plan.multi_obs_eliminations.is_empty()
                 || !plan.mv_eliminations.is_empty()
                 || !plan.nc_mv_eliminations.is_empty();
             let next = match (

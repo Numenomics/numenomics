@@ -5,6 +5,9 @@ use crate::hmm_marginal::{HmmMarginalElimination, eliminate_hmm_marginal};
 use crate::logquad::{
     BlockDiagElimination, derive_bijectors, eliminate_block_diag_logquad, skipped_logquad_decisions,
 };
+use crate::logquad_multi_obs::{
+    MultiObsBlockDiagElimination, eliminate_multi_obs_block_diag_logquad,
+};
 use crate::logquad_mv::{BlockDiagMvElimination, eliminate_block_diag_mv};
 use crate::logquad_nc::{
     BlockDiagNcMvElimination, eliminate_non_centered_block_diag_logquad,
@@ -101,6 +104,9 @@ pub struct CompiledPlan {
     pub hmm_marginals: Vec<HmmMarginalElimination>,
     /// Certified Pass 4 `LogQuad`/`BlockDiag` eliminations applied in order.
     pub eliminations: Vec<BlockDiagElimination>,
+    /// Certified Pass 4 multi-observation affine-Gaussian + `Stage::Data` `| mi(mask)`
+    /// `BlockDiag` eliminations applied in order.
+    pub multi_obs_eliminations: Vec<MultiObsBlockDiagElimination>,
     /// Certified Pass 4 multivariate `BlockDiag(k)` varying-slopes eliminations applied in order.
     pub mv_eliminations: Vec<BlockDiagMvElimination>,
     /// Certified Pass 4 multivariate `BlockDiag(k)` non-centered multi-block eliminations applied in order.
@@ -127,6 +133,7 @@ impl CompiledPlan {
             self.fp_stabilizations.len()
                 + self.hmm_marginals.len()
                 + self.eliminations.len()
+                + self.multi_obs_eliminations.len()
                 + self.mv_eliminations.len()
                 + self.nc_mv_eliminations.len()
                 + self.non_centerings.len(),
@@ -156,6 +163,16 @@ impl CompiledPlan {
                 pass: 4,
                 target: Cow::Borrowed(&elim.eliminated_name),
                 family: "LogQuad 1D",
+                evidence: &elim.rewrite.evidence,
+                post: &elim.rewrite.post,
+                certificate: &elim.certificate,
+            });
+        }
+        for elim in &self.multi_obs_eliminations {
+            steps.push(PlanCertificateStep {
+                pass: 4,
+                target: Cow::Borrowed(&elim.eliminated_name),
+                family: "LogQuad MultiObs",
                 evidence: &elim.rewrite.evidence,
                 post: &elim.rewrite.post,
                 certificate: &elim.certificate,
@@ -247,6 +264,10 @@ impl CompiledPlan {
             verify_block_diag_wrapper_matches_cert(step_pre, elim)?;
             step_pre = &elim.rewrite.post;
         }
+        for elim in &self.multi_obs_eliminations {
+            verify_multi_obs_wrapper_matches_cert(step_pre, elim)?;
+            step_pre = &elim.rewrite.post;
+        }
         for mv in &self.mv_eliminations {
             verify_block_diag_mv_wrapper_matches_cert(step_pre, mv)?;
             step_pre = &mv.rewrite.post;
@@ -291,6 +312,7 @@ impl CompiledPlan {
         }
 
         let has_gauss_elim = !self.eliminations.is_empty()
+            || !self.multi_obs_eliminations.is_empty()
             || !self.mv_eliminations.is_empty()
             || !self.nc_mv_eliminations.is_empty();
         let recon_note = if !self.hmm_marginals.is_empty() && has_gauss_elim {
@@ -387,6 +409,7 @@ fn compile_with_passes(
     let mut fp_stabilizations = Vec::new();
     let mut hmm_marginals = Vec::new();
     let mut eliminations = Vec::new();
+    let mut multi_obs_eliminations = Vec::new();
     let mut mv_eliminations = Vec::new();
     let mut nc_mv_eliminations = Vec::new();
     let mut non_centerings = Vec::new();
@@ -454,6 +477,12 @@ fn compile_with_passes(
             current = elim.rewrite.post.clone();
             eliminations.push(elim);
         }
+        while let Some(elim) = eliminate_multi_obs_block_diag_logquad(&current)? {
+            opts.admit(&elim.rewrite, &elim.certificate)?;
+            decisions.push(elim.rewrite.explain.clone());
+            current = elim.rewrite.post.clone();
+            multi_obs_eliminations.push(elim);
+        }
         while let Some(mv) = eliminate_block_diag_mv(&current)? {
             opts.admit(&mv.rewrite, &mv.certificate)?;
             decisions.push(Decision {
@@ -495,6 +524,16 @@ fn compile_with_passes(
     // fired automatically on surviving hierarchical Gaussian funnels (RFC §4.3).
     if optimize >= 5 {
         for elim in &eliminations {
+            decisions.push(Decision {
+                pass: 5,
+                rule: RuleId::new("non_center_chart"),
+                status: DecisionStatus::Skipped,
+                reason: format!("{} already eliminated by Pass 4", elim.eliminated_name),
+                spans: elim.rewrite.explain.spans.clone(),
+                predicted_cost: None,
+            });
+        }
+        for elim in &multi_obs_eliminations {
             decisions.push(Decision {
                 pass: 5,
                 rule: RuleId::new("non_center_chart"),
@@ -569,6 +608,7 @@ fn compile_with_passes(
         fp_stabilizations,
         hmm_marginals,
         eliminations,
+        multi_obs_eliminations,
         mv_eliminations,
         nc_mv_eliminations,
         non_centerings,
@@ -798,6 +838,99 @@ fn verify_nc_block_diag_wrapper(
     if !recon_ok {
         return Err(CertError::InvalidPostFactors(format!(
             "BlockDiagElimination `{}` reconstruction kernel diverges from certified non-centered witness",
+            elim.eliminated_name
+        )));
+    }
+    Ok(())
+}
+
+fn verify_multi_obs_wrapper_matches_cert(
+    step_pre: &Density<Constrained>,
+    elim: &MultiObsBlockDiagElimination,
+) -> Result<(), CertError> {
+    let CertWitness::LogQuadMultiObsBlockDiag(w) = &elim.certificate.witness else {
+        return Err(CertError::InvalidObsFactor(format!(
+            "MultiObsBlockDiagElimination `{}` does not carry a LogQuadMultiObsBlockDiagWitness",
+            elim.eliminated_name
+        )));
+    };
+    let Some(elim_name) = lookup_var_name(step_pre, w.eliminated_var) else {
+        return Err(CertError::InvalidEliminatedVar(
+            w.eliminated_var,
+            "missing from step pre-density".into(),
+        ));
+    };
+    let Some(plate_name) = lookup_dim_name(step_pre, w.plate_dim) else {
+        return Err(CertError::InvalidObsFactor(
+            "plate_dim missing from step pre-density".into(),
+        ));
+    };
+    if elim.eliminated_var != w.eliminated_var
+        || elim.eliminated_name != elim_name
+        || elim.plate_dim != w.plate_dim
+        || elim.plate_dim_name != plate_name
+        || elim.prior_factor_id != w.prior_factor_id
+        || elim.prior_mean != w.prior_mean
+        || elim.prior_sd != w.prior_sd
+        || elim.marginal_factor_id != w.marginal_factor_id
+        || elim.obs_factors.len() != w.obs_factors.len()
+    {
+        return Err(CertError::InvalidObsFactor(format!(
+            "MultiObsBlockDiagElimination `{}` wrapper metadata diverges from certified witness",
+            elim.eliminated_name
+        )));
+    }
+    for (obs, obs_w) in elim.obs_factors.iter().zip(&w.obs_factors) {
+        let Some((obs_dim_name, index_map_name)) =
+            expected_obs_dim_and_map(step_pre, w.plate_dim, &obs_w.obs_index)
+        else {
+            return Err(CertError::InvalidObsFactor(
+                "obs_index dims/vars missing from step pre-density".into(),
+            ));
+        };
+        let Some(obs_var_name) = lookup_var_name(step_pre, obs_w.obs_var) else {
+            return Err(CertError::InvalidObsFactor(
+                "obs_var missing from step pre-density".into(),
+            ));
+        };
+        if obs.factor_id != obs_w.factor_id
+            || obs.obs_index != obs_w.obs_index
+            || obs.obs_dim_name != obs_dim_name
+            || obs.index_map_name.as_deref() != index_map_name
+            || obs.obs_var != obs_w.obs_var
+            || obs.obs_var_name != obs_var_name
+            || obs.offset != obs_w.offset
+            || obs.slope != obs_w.slope
+            || obs.negate_slope != obs_w.negate_slope
+            || obs.obs_sd != obs_w.obs_sd
+            || obs.missing_mask != obs_w.missing_mask
+        {
+            return Err(CertError::InvalidObsFactor(format!(
+                "MultiObsBlockDiagElimination `{}` obs factor {:?} diverges from certified witness",
+                elim.eliminated_name, obs_w.factor_id
+            )));
+        }
+    }
+    let expected_prec = LinOp::BlockDiag {
+        dim: w.plate_dim,
+        block: Box::new(LinOp::Diag {
+            dim: w.plate_dim,
+            diag: w.reconstruct_precision,
+        }),
+    };
+    let recon_ok = matches!(
+        &elim.rewrite.reconstruct.kind,
+        KernelKind::GaussianConditional {
+            eliminated,
+            precision,
+            linear,
+        } if eliminated.as_slice() == [w.eliminated_var]
+            && *precision == expected_prec
+            && *linear == w.reconstruct_linear
+    );
+    if !recon_ok {
+        return Err(CertError::InvalidPostFactors(format!(
+            "MultiObsBlockDiagElimination `{}` reconstruction kernel diverges from certified witness",
             elim.eliminated_name
         )));
     }

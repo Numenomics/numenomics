@@ -6,6 +6,7 @@ mod golden_corpus;
 mod hmm_marginal;
 mod issue_216;
 mod issue_241;
+mod pass4_multi_obs_masked;
 mod pass4_noncentered;
 mod pass4_soundness;
 mod pass5_hygiene_and_nesting;

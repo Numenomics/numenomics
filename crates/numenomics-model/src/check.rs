@@ -510,7 +510,15 @@ impl<'a> Checker<'a> {
     }
 
     fn check_factors(&mut self) {
+        let mut seen_factor_ids = BTreeSet::new();
         for factor in &self.model.factors {
+            if !seen_factor_ids.insert(factor.id) {
+                self.err(
+                    CheckErrorKind::DuplicateName,
+                    factor.span,
+                    format!("duplicate factor id {:?}", factor.id),
+                );
+            }
             let mut seen_plates = BTreeSet::new();
             for &p in &factor.plates {
                 if self.model.dim(p).is_none() {

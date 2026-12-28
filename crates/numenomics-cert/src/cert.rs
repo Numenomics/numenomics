@@ -41,6 +41,26 @@ pub const RULE_LOGQUAD_NC_BLOCK_DIAG_MV: &str = "logquad.non_centered_block_diag
 pub const THEOREM_LOGQUAD_NC_BLOCK_DIAG_MV: &str =
     "NumenomicsPPL.logQuad_nonCentered_blockDiag_mv_sound";
 
+/// Canonical rule identifier for Pass 4 1D multi-observation affine-Gaussian + `Stage::Data`
+/// `| mi(mask)` block-diagonal elimination.
+pub const RULE_LOGQUAD_MULTI_OBS_BLOCK_DIAG: &str = "logquad.multi_obs_block_diag_eliminate";
+
+/// Canonical Lean 4 theorem proved in `pudding/lean/src/NumenomicsPPL/LogQuadMultiObsMasked.lean`.
+pub const THEOREM_LOGQUAD_MULTI_OBS_BLOCK_DIAG: &str =
+    "NumenomicsPPL.logQuad_multiObsMasked_blockDiag_sound";
+
+/// Canonical marginal potential kernel for Pass 4 multi-observation masked affine-Gaussian
+/// elimination.
+pub const KERNEL_LOGQUAD_MULTI_OBS_MARGINAL: &str = "logquad.multi_obs_block_diag_marginal";
+
+/// Canonical reconstruction kernel for 1D multi-observation masked conditional precision
+/// `Lambda_g = 1/tau_g^2 + sum_{m, i: idx_m(i)=g} w_{m,i} * s_{m,i}^2 / sigma_{m,i}^2`.
+pub const KERNEL_LOGQUAD_MULTI_OBS_COND_PREC: &str = "logquad.multi_obs_block_diag_cond_precision";
+
+/// Canonical reconstruction kernel for 1D multi-observation masked conditional linear term
+/// `eta_g = mu_g/tau_g^2 + sum_{m, i: idx_m(i)=g} w_{m,i} * s_{m,i} * (y_{m,i} - c_{m,i}) / sigma_{m,i}^2`.
+pub const KERNEL_LOGQUAD_MULTI_OBS_COND_LINEAR: &str = "logquad.multi_obs_block_diag_cond_linear";
+
 /// Canonical reconstruction kernel for 1D centered conditional precision
 /// `P_g = 1/tau^2 + sum_{i: idx[i]=g} obs_sd_i^{-2}` (strictly `> 0`).
 pub const KERNEL_LOGQUAD_COND_PREC: &str = "logquad.block_diag_cond_precision";
@@ -455,6 +475,77 @@ impl LogQuadNonCenteredBlockDiagMvWitness {
     }
 }
 
+/// One certified affine-Gaussian observation factor inside [`LogQuadMultiObsBlockDiagWitness`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MultiObsFactorWitness {
+    /// Factor ID of the observed Normal likelihood.
+    pub factor_id: FactorId,
+    /// Direct plate vs. hierarchical `IndexMap` indexing into `eliminated_var`.
+    pub obs_index: ObsIndexSpec,
+    /// Observed response data variable `y_m` (`Real[obs_plate]` in `data_vars`).
+    pub obs_var: VarId,
+    /// Optional affine offset expression `c_{m,i}` (`None` denotes `0.0`).
+    pub offset: Option<ExprId>,
+    /// Optional affine slope magnitude expression `s_{m,i}` (`None` denotes `1.0`).
+    pub slope: Option<ExprId>,
+    /// When `true`, the effective affine slope is `-s_{m,i}` (for forms like `a - b * alpha[i]`).
+    pub negate_slope: bool,
+    /// Observation standard deviation expression `sigma_{m,i}` (algebraically strictly positive).
+    pub obs_sd: ExprId,
+    /// Optional `Stage::Data` missingness indicator expression from `DistModifier::Mi`.
+    pub missing_mask: Option<ExprId>,
+}
+
+impl MultiObsFactorWitness {
+    pub(crate) fn encode_canonical(&self, enc: &mut CanonicalEncoder) {
+        enc.write_u32(self.factor_id.0);
+        self.obs_index.encode_canonical(enc);
+        enc.write_u32(self.obs_var.0);
+        encode_opt_expr(enc, self.offset);
+        encode_opt_expr(enc, self.slope);
+        enc.write_tag(u8::from(self.negate_slope));
+        enc.write_u32(self.obs_sd.0);
+        encode_opt_expr(enc, self.missing_mask);
+    }
+}
+
+/// Witness payload for [`THEOREM_LOGQUAD_MULTI_OBS_BLOCK_DIAG`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogQuadMultiObsBlockDiagWitness {
+    /// Eliminated latent Gaussian vector variable (`alpha[plate_dim]`).
+    pub eliminated_var: VarId,
+    /// Plate dimension over which `eliminated_var` is conditionally independent.
+    pub plate_dim: DimId,
+    /// Factor ID of the Gaussian prior `alpha[g] ~ normal(prior_mean, prior_sd)`.
+    pub prior_factor_id: FactorId,
+    /// Prior mean expression `mu_g` (scalar or indexed over `plate_dim`, free of `eliminated_var`).
+    pub prior_mean: ExprId,
+    /// Prior standard deviation expression `tau_g` (algebraically strictly positive).
+    pub prior_sd: ExprId,
+    /// Certified affine-Gaussian observation factors (`>= 1` distinct factors).
+    pub obs_factors: Vec<MultiObsFactorWitness>,
+    /// Replacement marginal factor ID in the post-rewrite density.
+    pub marginal_factor_id: FactorId,
+    /// Certified expression in `post.exprs` calling [`KERNEL_LOGQUAD_MULTI_OBS_COND_PREC`].
+    pub reconstruct_precision: ExprId,
+    /// Certified expression in `post.exprs` calling [`KERNEL_LOGQUAD_MULTI_OBS_COND_LINEAR`].
+    pub reconstruct_linear: ExprId,
+}
+
+impl LogQuadMultiObsBlockDiagWitness {
+    pub(crate) fn encode_canonical(&self, enc: &mut CanonicalEncoder) {
+        enc.write_u32(self.eliminated_var.0);
+        enc.write_u32(self.plate_dim.0);
+        enc.write_u32(self.prior_factor_id.0);
+        enc.write_u32(self.prior_mean.0);
+        enc.write_u32(self.prior_sd.0);
+        enc.write_slice(&self.obs_factors, |e, f| f.encode_canonical(e));
+        enc.write_u32(self.marginal_factor_id.0);
+        enc.write_u32(self.reconstruct_precision.0);
+        enc.write_u32(self.reconstruct_linear.0);
+    }
+}
+
 /// Rule-specific structural witness carried inside a [`RewriteCertificate`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CertWitness {
@@ -475,6 +566,9 @@ pub enum CertWitness {
     /// Multivariate `BlockDiag(k)` non-centered multi-block Gaussian elimination
     /// (`NumenomicsPPL.logQuad_nonCentered_blockDiag_mv_sound`).
     LogQuadNonCenteredBlockDiagMv(LogQuadNonCenteredBlockDiagMvWitness),
+    /// 1D multi-observation affine-Gaussian + `Stage::Data` `| mi(mask)` elimination
+    /// (`NumenomicsPPL.logQuad_multiObsMasked_blockDiag_sound`).
+    LogQuadMultiObsBlockDiag(LogQuadMultiObsBlockDiagWitness),
 }
 
 impl CertWitness {
@@ -506,6 +600,10 @@ impl CertWitness {
             }
             Self::LogQuadNonCenteredBlockDiagMv(w) => {
                 enc.write_tag(6);
+                w.encode_canonical(enc);
+            }
+            Self::LogQuadMultiObsBlockDiag(w) => {
+                enc.write_tag(7);
                 w.encode_canonical(enc);
             }
         }
