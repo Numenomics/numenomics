@@ -1054,3 +1054,70 @@ model zero_div_hvp {
         );
     }
 }
+
+#[test]
+fn regression_p2_hvp_preserves_nan_intermediate_tangent() {
+    // Indeterminate intermediate tangent (`-inf - (-inf) = NaN`) fed into `AssertPosFinite`
+    // (`0.0 * tanh(inv(x) - inv(2*x))`) or runtime zero multiplication (`select(x > 0, 0, 1) *
+    // (inv(x) - inv(2*x))`) at `x = 1e-308`, direction `1` MUST NOT be masked by `0.0`:
+    // HVP must return `None`!
+    let reg = ModuleRegistry::new();
+    let bound = BoundData::new();
+    let mut sc = numenomics_ir::DensityScratch::default();
+    let mut rsc = ReducedScratch::default();
+    let nan_cases = [
+        (
+            "zero_tanh_nan_tangent_hvp",
+            r"
+model zero_tanh_nan_tangent_hvp {
+    x: real ~ normal(0, 2)
+    potential(x) += 0.0 * tanh(inv(x) - inv(2.0 * x))
+}
+",
+            true,
+        ),
+        (
+            "dyn_zero_mul_nan_tangent_hvp",
+            r"
+model dyn_zero_mul_nan_tangent_hvp {
+    x: real ~ normal(0, 2)
+    w = select(x > 0.0, 0.0, 1.0)
+    potential(x) += w * (inv(x) - inv(2.0 * x))
+}
+",
+            false,
+        ),
+    ];
+    for (name, nan_src, check_mg) in nan_cases {
+        let nan_model = compile_source(nan_src, &reg, Some(name)).expect("compile");
+        let nan_raw = ReducedPosterior::bind(compile_black_box(&nan_model).expect("raw"), &bound)
+            .expect("bind raw");
+        let nan_opt = ReducedPosterior::bind(
+            compile_plan(&nan_model, CompileOptions::default()).expect("opt"),
+            &bound,
+        )
+        .expect("bind opt");
+        for (tag, post) in [("raw", &nan_raw), ("opt", &nan_opt)] {
+            let mut hvp = [0.0];
+            assert!(
+                post.eval_hvp(&[1e-308], &[1.0], &mut hvp, &mut rsc)
+                    .is_none(),
+                "{name} ({tag}): expected None for NaN intermediate tangent"
+            );
+        }
+        if check_mg {
+            let nan_mg = nan_opt
+                .build_model_graph(&bound, name)
+                .expect("model_graph");
+            let nan_cd_mg =
+                numenomics_ir::CompiledDensity::compile(&nan_mg.graph).expect("compile mg");
+            let mut h_mg = [0.0];
+            assert!(
+                nan_cd_mg
+                    .log_density_hvp(&[1e-308], &[1.0], &mut h_mg, &mut sc)
+                    .is_none(),
+                "{name} (ModelGraph): expected None for NaN intermediate tangent"
+            );
+        }
+    }
+}
