@@ -943,6 +943,9 @@ impl FgLowerCtx<'_> {
         }
         if let MapOp::Expand(dim) = op {
             let src = self.lower_expr(args[0])?;
+            if src.dims.contains(&dim) {
+                return Ok(src);
+            }
             let sz = self.dim_sizes[&dim];
             let mut dims = src.dims.clone();
             dims.push(dim);
@@ -976,8 +979,21 @@ impl FgLowerCtx<'_> {
             let val = match op {
                 MapOp::Neg => fg_un(elems[0].clone(), |x| -x),
                 MapOp::Exp => fg_un(elems[0].clone(), Expr::exp),
-                MapOp::Log => fg_un(elems[0].clone(), Expr::ln),
-                MapOp::Log1p => fg_un(elems[0].clone(), |x| x.apply(UnOp::Ln1p)),
+                MapOp::Log => fg_un(elems[0].clone(), |x| {
+                    if x.as_const().is_some_and(|c| c > 0.0 && c.is_finite()) {
+                        x.ln()
+                    } else {
+                        x.clone().apply(UnOp::AssertPosFinite) + x.ln()
+                    }
+                }),
+                MapOp::Log1p => fg_un(elems[0].clone(), |x| {
+                    if x.as_const().is_some_and(|c| c > -1.0 && c.is_finite()) {
+                        x.apply(UnOp::Ln1p)
+                    } else {
+                        (Expr::c(1.0) + x.clone()).apply(UnOp::AssertPosFinite)
+                            + x.apply(UnOp::Ln1p)
+                    }
+                }),
                 MapOp::Sqrt => fg_un(elems[0].clone(), Expr::sqrt),
                 MapOp::Abs => fg_un(elems[0].clone(), Expr::abs),
                 MapOp::Tanh => fg_un(elems[0].clone(), |x| {
@@ -986,7 +1002,16 @@ impl FgLowerCtx<'_> {
                 MapOp::Sigmoid => fg_un(elems[0].clone(), Expr::sigmoid),
                 MapOp::Softplus | MapOp::Log1pExp => fg_un(elems[0].clone(), Expr::softplus),
                 MapOp::Logit => fg_un(elems[0].clone(), |x| {
-                    x.clone().ln() - (-x).apply(UnOp::Ln1p)
+                    if x.as_const()
+                        .is_some_and(|c| c > 0.0 && c < 1.0 && c.is_finite())
+                    {
+                        x.clone().ln() - (-x).apply(UnOp::Ln1p)
+                    } else {
+                        x.clone().apply(UnOp::AssertPosFinite)
+                            + (Expr::c(1.0) - x.clone()).apply(UnOp::AssertPosFinite)
+                            + x.clone().ln()
+                            - (-x).apply(UnOp::Ln1p)
+                    }
                 }),
                 MapOp::Sin => fg_un(elems[0].clone(), |x| x.apply(UnOp::Sin)),
                 MapOp::Cos => fg_un(elems[0].clone(), |x| x.apply(UnOp::Cos)),
@@ -995,7 +1020,13 @@ impl FgLowerCtx<'_> {
                     fg_un(elems[0].clone(), |x| Expr::c(2.0) * x.apply(UnOp::Atan))
                 }
                 MapOp::Square => fg_un(elems[0].clone(), Expr::square),
-                MapOp::Inv => fg_un(elems[0].clone(), Expr::recip),
+                MapOp::Inv => fg_un(elems[0].clone(), |x| {
+                    if x.as_const().is_some_and(|c| c != 0.0 && c.is_finite()) {
+                        x.recip()
+                    } else {
+                        x.clone().abs().apply(UnOp::AssertPosFinite) + x.recip()
+                    }
+                }),
                 MapOp::Relu => fg_un(elems[0].clone(), |x| x.fmax(Expr::c(0.0))),
                 MapOp::Expm1 => fg_un(elems[0].clone(), |x| x.apply(UnOp::Expm1)),
                 MapOp::Lgamma => fg_un(elems[0].clone(), |x| {
@@ -1015,7 +1046,13 @@ impl FgLowerCtx<'_> {
                         a * b
                     }
                 }),
-                MapOp::Div => fg_bin(elems[0].clone(), elems[1].clone(), |a, b| a / b),
+                MapOp::Div => fg_bin(elems[0].clone(), elems[1].clone(), |a, b| {
+                    if b.as_const().is_some_and(|c| c != 0.0 && c.is_finite()) {
+                        a / b
+                    } else {
+                        b.clone().abs().apply(UnOp::AssertPosFinite) + a / b
+                    }
+                }),
                 MapOp::Pow => fg_bin(elems[0].clone(), elems[1].clone(), |a, b| {
                     if let (Some(av), Some(bv)) = (a.as_const(), b.as_const()) {
                         Expr::c(av.powf(bv))

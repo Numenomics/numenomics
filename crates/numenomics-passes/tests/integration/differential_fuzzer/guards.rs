@@ -661,3 +661,195 @@ model nonfinite_cmp_cond {
     };
     assert!((lp - ref_lp).abs() < 1e-10 * (1.0 + ref_lp.abs()));
 }
+
+#[test]
+fn regression_p1_1_overflowing_sum_cmp_and_tanh_log_zero_parity() {
+    // Regression for P1-1a: `sum(x + 1e308) > 0` overflows to `+inf` at `x = [0, -1]` (lane 0
+    // takes RHS of `||`) and must reject in compiled evaluation just like `RefInterpreter`.
+    let src_sum = r"
+model sum_overflow_cmp[N] {
+    x: real[N] ~ normal(0, 2)
+    out = select((x < 0.0) || (sum(x + 1e308) > 0.0), x, -x)
+    potential(x) += -0.1 * sum(out)
+}
+";
+    let reg = ModuleRegistry::new();
+    let m_sum = compile_source(src_sum, &reg, Some("sum_overflow_cmp")).expect("compile");
+    let p_sum = compile_plan(&m_sum, CompileOptions::default()).expect("plan");
+    let bound = BoundData::new().with_dim("N", 2);
+    let data_env = DataEnv::new().with_dim("N", 2);
+    let post_sum = ReducedPosterior::bind(p_sum, &bound).expect("bind");
+    let cd_sum = post_sum.direct_compiled_density().expect("cd");
+    let mut sc = numenomics_ir::DensityScratch::default();
+    let mut ev_sum = post_sum.evaluator();
+    let mut grad2 = [0.0; 2];
+
+    assert!(!matches!(
+        ev_sum.value_grad(&[0.0, -1.0], &mut grad2),
+        Outcome::Finite(_)
+    ));
+    assert_eq!(cd_sum.log_density(&[0.0, -1.0], &mut sc), f64::NEG_INFINITY);
+    let mut reals = BTreeMap::new();
+    reals.insert("x".to_string(), vec![0.0, -1.0]);
+    let ref_sum = RefInterpreter::new(&m_sum).eval_log_density(
+        &data_env,
+        &ParamEnv {
+            reals,
+            discrete: BTreeMap::new(),
+        },
+    );
+    assert!(!matches!(ref_sum, Outcome::Finite(_)));
+
+    // Regression for P1-1b: `tanh(log(x))` at `x = 0.0` previously masked `log(0) = -inf` into
+    // finite `-1.0` while `RefInterpreter` faulted with `DomainError`.
+    let src_tanh = r"
+model tanh_log_zero {
+    x: real ~ normal(0, 2)
+    potential(x) += -0.1 * tanh(log(x))
+}
+";
+    let m_tanh = compile_source(src_tanh, &reg, Some("tanh_log_zero")).expect("compile");
+    let p_tanh = compile_plan(&m_tanh, CompileOptions::default()).expect("plan");
+    let post_tanh = ReducedPosterior::bind(p_tanh, &BoundData::new()).expect("bind");
+    let cd_tanh = post_tanh.direct_compiled_density().expect("cd");
+    let mut ev_tanh = post_tanh.evaluator();
+    let mut grad1 = [0.0];
+    assert!(!matches!(
+        ev_tanh.value_grad(&[0.0], &mut grad1),
+        Outcome::Finite(_)
+    ));
+    assert_eq!(cd_tanh.log_density(&[0.0], &mut sc), f64::NEG_INFINITY);
+    let mut rsc = ReducedScratch::default();
+    let mut hvp1 = [0.0];
+    assert!(!matches!(
+        post_tanh.eval_hvp(&[0.0], &[1.0], &mut hvp1, &mut rsc),
+        Some(Outcome::Finite(_))
+    ));
+    let mut reals_z = BTreeMap::new();
+    reals_z.insert("x".to_string(), vec![0.0]);
+    assert!(!matches!(
+        RefInterpreter::new(&m_tanh).eval_log_density(
+            &DataEnv::new(),
+            &ParamEnv {
+                reals: reals_z,
+                discrete: BTreeMap::new(),
+            },
+        ),
+        Outcome::Finite(_)
+    ));
+
+    // At x = 0.5 > 0, `tanh(log(0.5))` must be finite and match RefInterpreter + HVP.
+    let Outcome::Finite(lp) = ev_tanh.value_grad(&[0.5], &mut grad1) else {
+        panic!("expected finite lp at x=0.5");
+    };
+    let mut reals_pos = BTreeMap::new();
+    reals_pos.insert("x".to_string(), vec![0.5]);
+    let Outcome::Finite(ref_lp) = RefInterpreter::new(&m_tanh).eval_log_density(
+        &DataEnv::new(),
+        &ParamEnv {
+            reals: reals_pos,
+            discrete: BTreeMap::new(),
+        },
+    ) else {
+        panic!("expected finite ref_lp at x=0.5");
+    };
+    assert!((lp - ref_lp).abs() < 1e-10 * (1.0 + ref_lp.abs()));
+}
+
+#[test]
+fn regression_p1_2_repeated_axis_nn_short_circuit_parity() {
+    // Regression for P1-2: `eval_short_circuit_bool` (and `eval_select`) previously fell back to
+    // eager evaluation on repeated-axis `[N, N]` conditions, faulting on `log(-1)` in
+    // `((x + M) > 0) && (log(x + M) > -10)` for `M = [[0.5, -1], [1, -0.8]], x = 0`.
+    let src = r"
+model repeated_axis_sc[N](M: real[N, N]) {
+    x: real ~ normal(0, 2)
+    z = select(((x + M) > 0.0) && (log(x + M) > -10.0), log(x + M), -(x + M))
+    potential(x) += -0.1 * sum(z)
+}
+";
+    let m_vals = vec![0.5, -1.0, 1.0, -0.8];
+    let reg = ModuleRegistry::new();
+    let model = compile_source(src, &reg, Some("repeated_axis_sc")).expect("compile");
+    let plan = compile_plan(&model, CompileOptions::default()).expect("plan");
+    let bound = BoundData::new()
+        .with_dim("N", 2)
+        .with_reals("M", m_vals.clone());
+    let data_env = DataEnv::new().with_dim("N", 2).with_reals("M", m_vals);
+    let post = ReducedPosterior::bind(plan, &bound).expect("bind");
+
+    let mut ev = post.evaluator();
+    let mut rsc = ReducedScratch::default();
+    for x in [0.0_f64, 0.25, -0.25] {
+        let mut grad = [0.0];
+        let Outcome::Finite(lp) = ev.value_grad(&[x], &mut grad) else {
+            panic!("expected finite compiled lp at x={x}");
+        };
+        let mut reals = BTreeMap::new();
+        reals.insert("x".to_string(), vec![x]);
+        let Outcome::Finite(ref_lp) = RefInterpreter::new(&model).eval_log_density(
+            &data_env,
+            &ParamEnv {
+                reals,
+                discrete: BTreeMap::new(),
+            },
+        ) else {
+            panic!("expected finite ref_lp at x={x}");
+        };
+        assert!(
+            (lp - ref_lp).abs() < 1e-10 * (1.0 + ref_lp.abs()),
+            "x={x}: compiled={lp} vs ref={ref_lp}"
+        );
+        let mut hvp = [0.0];
+        let Some(Outcome::Finite(hlp)) = post.eval_hvp(&[x], &[1.0], &mut hvp, &mut rsc) else {
+            panic!("expected exact HVP at x={x}");
+        };
+        assert!((hlp - lp).abs() < 1e-10 * (1.0 + lp.abs()));
+    }
+}
+
+#[test]
+fn regression_p1_3_idempotent_expand_when_dim_already_present() {
+    // Regression for P1-3: `expand(x, N)` when `N` is already in `x`'s dims is a no-op in
+    // `check.rs` and `RefInterpreter`, whereas `lower_density.rs` (and `model_graph.rs`)
+    // previously appended a duplicate `N` (`[N, N]`), breaking `select((expand(x, N) > 0) && (x > -10), 1.0, 2.0)`.
+    let src = r"
+model idempotent_expand[N] {
+    x: real[N] ~ normal(0, 2)
+    z = select((expand(x, N) > 0.0) && (x > -10.0), 1.0, 2.0)
+    potential(x) += -0.1 * sum(z)
+}
+";
+    let reg = ModuleRegistry::new();
+    let model = compile_source(src, &reg, Some("idempotent_expand")).expect("compile");
+    let plan = compile_plan(&model, CompileOptions::default()).expect("plan");
+    let bound = BoundData::new().with_dim("N", 3);
+    let data_env = DataEnv::new().with_dim("N", 3);
+    let post = ReducedPosterior::bind(plan, &bound).expect("bind");
+
+    let q = [0.5, -1.0, 2.0];
+    let mut ev = post.evaluator();
+    let mut grad = [0.0; 3];
+    let Outcome::Finite(lp) = ev.value_grad(&q, &mut grad) else {
+        panic!("expected finite compiled lp");
+    };
+    let mut reals = BTreeMap::new();
+    reals.insert("x".to_string(), q.to_vec());
+    let Outcome::Finite(ref_lp) = RefInterpreter::new(&model).eval_log_density(
+        &data_env,
+        &ParamEnv {
+            reals,
+            discrete: BTreeMap::new(),
+        },
+    ) else {
+        panic!("expected finite ref_lp");
+    };
+    assert!(
+        (lp - ref_lp).abs() < 1e-10 * (1.0 + ref_lp.abs()),
+        "compiled={lp} vs ref={ref_lp}"
+    );
+    // Also verify ModelGraph lifting handles idempotent `expand(x, N)` cleanly.
+    if let Some(mg) = post.build_model_graph(&bound, "test") {
+        assert_eq!(mg.dim, 3);
+    }
+}
