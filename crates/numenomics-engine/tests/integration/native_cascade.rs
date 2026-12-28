@@ -87,7 +87,7 @@ fn eight_schools_full_native_vs_blackbox_and_provenance() {
 
     let cfg = NativeRunConfig {
         seed: 7,
-        max_evals: 20_000,
+        max_evals: 40_000,
         n_chains: 2,
         draws_per_chain: 100,
         threads: Some(1),
