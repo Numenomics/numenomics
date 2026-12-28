@@ -243,7 +243,7 @@ impl<T: Target + ?Sized> Target for Counted<'_, T> {
     fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
         self.counter.grad();
         let v = self.inner.log_density_grad(x, grad);
-        if v.is_nan() || (v.is_finite() && grad.iter().any(|g| !g.is_finite())) {
+        if v.is_nan() || (v.is_finite() && !numenomics_core::simd::all_finite(grad)) {
             self.counter.fault();
             return f64::NEG_INFINITY;
         }
@@ -625,13 +625,19 @@ where
         }
     }
 
+    #[inline]
     fn with_eval<R>(&self, f: impl FnOnce(&mut O::WorkerEvaluator) -> R) -> Option<R> {
         let oracle_id = self.oracle_id;
         // Take any cached evaluator out of TLS so the RefCell is never held across user/oracle code.
+        // Fast-path the LIFO top slot (`cache.last()`) for O(1) zero-scan reuse in the common
+        // single-oracle case.
         let cached = TLS_ORACLE_EVALUATORS.with(|cell| {
             let Ok(mut cache) = cell.try_borrow_mut() else {
                 return None;
             };
+            if cache.last().is_some_and(|(id, _)| *id == oracle_id) {
+                return cache.pop().map(|(_, ev)| ev);
+            }
             let pos = cache.iter().position(|(id, _)| *id == oracle_id)?;
             Some(cache.swap_remove(pos).1)
         });
@@ -643,13 +649,17 @@ where
         let r = f(ev);
         let _ = TLS_ORACLE_EVALUATORS.try_with(|cell| {
             if let Ok(mut cache) = cell.try_borrow_mut() {
-                if let Some(pos) = cache.iter().position(|(id, _)| *id == oracle_id) {
-                    cache[pos].1 = boxed;
-                } else {
-                    if cache.len() >= MAX_TLS_ORACLE_CACHE {
-                        cache.remove(0);
+                if cache.is_empty() || cache.last().is_none_or(|(id, _)| *id != oracle_id) {
+                    if let Some(pos) = cache.iter().position(|(id, _)| *id == oracle_id) {
+                        cache[pos].1 = boxed;
+                    } else {
+                        if cache.len() >= MAX_TLS_ORACLE_CACHE {
+                            cache.remove(0);
+                        }
+                        cache.push((oracle_id, boxed));
                     }
-                    cache.push((oracle_id, boxed));
+                } else if let Some(last) = cache.last_mut() {
+                    last.1 = boxed;
                 }
             }
         });

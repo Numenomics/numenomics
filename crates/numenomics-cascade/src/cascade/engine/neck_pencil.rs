@@ -437,7 +437,8 @@ impl NeckPencilTransport {
         let mut rays_evaluated = 0_usize;
 
         while rays_evaluated < cfg.max_rays && drivers.len() < cfg.max_drivers {
-            let mut candidate_rays: Vec<NeckRay> = Vec::new();
+            let mut ray_jobs: Vec<(&[f64], &[f64], Vec<f64>, f64)> =
+                Vec::with_capacity(base_pairs.len() * 2);
             for (za, g_anchor, v_raw) in &base_pairs {
                 let v = if drivers.is_empty() {
                     v_raw.clone()
@@ -448,12 +449,16 @@ impl NeckPencilTransport {
                 if !vn.is_finite() || vn < 1e-10 * l2_norm(v_raw).max(1e-12) {
                     continue;
                 }
-                for sign in [1.0_f64, -1.0_f64] {
-                    if let Some(ray) = find_neck_ray(za, g_anchor, &v, sign, cfg, &metered) {
-                        candidate_rays.push(ray);
-                    }
-                }
+                ray_jobs.push((za, g_anchor.as_slice(), v.clone(), 1.0_f64));
+                ray_jobs.push((za, g_anchor.as_slice(), v, -1.0_f64));
             }
+            let mut candidate_rays: Vec<NeckRay> = par_map(ray_jobs.len(), |idx| {
+                let (za, g_anchor, ref v, sign) = ray_jobs[idx];
+                find_neck_ray(za, g_anchor, v, sign, cfg, &metered)
+            })
+            .into_iter()
+            .flatten()
+            .collect();
 
             if candidate_rays.is_empty() {
                 break;
@@ -1622,10 +1627,133 @@ fn finite_diff_hessian(
     Some(h_mat)
 }
 
+/// Fast symmetric Cholesky-congruence path for [`pencil_clusters`] when `-H_1` is well-conditioned
+/// SPD: factoring `-H_1 = L L^T` reduces `H_1^{-1} H_2 v = r v` to the exact symmetric eigenproblem
+/// `(L^{-1} (-H_2) L^{-T}) u = r u` (`v = L^{-T} u`), ~5–10× faster than general nonsymmetric EVD.
+#[allow(clippy::cast_precision_loss)]
+fn pencil_clusters_symmetric_spd(
+    h1: &[f64],
+    h2: &[f64],
+    d: usize,
+    cfg: &NeckPencilConfig,
+) -> Option<Vec<PencilCluster>> {
+    let neg_h1 = faer::Mat::from_fn(d, d, |i, j| {
+        if i >= j {
+            -0.5 * (h1[i * d + j] + h1[j * d + i])
+        } else {
+            0.0
+        }
+    });
+    let llt = neg_h1.llt(faer::Side::Lower).ok()?;
+    let l = llt.L();
+    let mut min_d = f64::INFINITY;
+    let mut max_d = 0.0_f64;
+    for i in 0..d {
+        let v = l[(i, i)];
+        if !v.is_finite() || v <= 0.0 {
+            return None;
+        }
+        min_d = min_d.min(v);
+        max_d = max_d.max(v);
+    }
+    if !(max_d > 0.0 && min_d > 1e-6 * max_d) {
+        return None;
+    }
+
+    // Solve `L X = -H_2`, then `L Y = X^T` so `S = 0.5 * (Y + Y^T) = L^{-1} (-H_2) L^{-T}`.
+    let mut work = faer::Mat::from_fn(d, d, |i, j| -0.5 * (h2[i * d + j] + h2[j * d + i]));
+    faer::linalg::triangular_solve::solve_lower_triangular_in_place(
+        l,
+        work.as_mut(),
+        faer::Par::Seq,
+    );
+    let mut sym_t = work.transpose().to_owned();
+    faer::linalg::triangular_solve::solve_lower_triangular_in_place(
+        l,
+        sym_t.as_mut(),
+        faer::Par::Seq,
+    );
+    let mut s_row = vec![0.0_f64; d * d];
+    for i in 0..d {
+        for j in 0..=i {
+            let v = 0.5 * (sym_t[(i, j)] + sym_t[(j, i)]);
+            if !v.is_finite() {
+                return None;
+            }
+            s_row[i * d + j] = v;
+            s_row[j * d + i] = v;
+        }
+    }
+
+    let (vals, vecs) = linalg::sym_eig(&s_row, d);
+    let mut real_pos: Vec<(f64, usize)> = Vec::new();
+    for (k, &re) in vals.iter().enumerate() {
+        if re > 0.0 && re.is_finite() {
+            let log_r = re.ln();
+            if log_r.is_finite() && log_r.abs() >= cfg.min_abs_log_eig {
+                real_pos.push((log_r, k));
+            }
+        }
+    }
+    real_pos.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    let mut clusters: Vec<PencilCluster> = Vec::new();
+    let mut k = 0_usize;
+    while k < real_pos.len() {
+        let mut q = k;
+        while q + 1 < real_pos.len() {
+            let tol = cfg.cluster_tol.max(1e-2 * real_pos[k].0.abs());
+            if real_pos[q + 1].0 - real_pos[q].0 < tol {
+                q += 1;
+            } else {
+                break;
+            }
+        }
+        let size = q - k + 1;
+        if size >= cfg.min_cluster_size {
+            let mean_log: f64 =
+                real_pos[k..=q].iter().map(|&(lr, _)| lr).sum::<f64>() / (size as f64);
+            // Back-transform `V = L^{-T} U_cluster` only for qualifying repeated clusters.
+            let mut v_mat = faer::Mat::<f64>::zeros(d, size);
+            for (c_idx, &(_, col_idx)) in real_pos[k..=q].iter().enumerate() {
+                for i in 0..d {
+                    v_mat[(i, c_idx)] = vecs[i * d + col_idx];
+                }
+            }
+            faer::linalg::triangular_solve::solve_upper_triangular_in_place(
+                l.transpose(),
+                v_mat.as_mut(),
+                faer::Par::Seq,
+            );
+            let mut basis: Vec<Vec<f64>> = Vec::with_capacity(size);
+            for c_idx in 0..size {
+                let col: Vec<f64> = (0..d).map(|i| v_mat[(i, c_idx)]).collect();
+                if !col.iter().all(|v| v.is_finite()) {
+                    return None;
+                }
+                basis.push(col);
+            }
+            clusters.push(PencilCluster {
+                log_eig: mean_log,
+                basis,
+            });
+        }
+        k = q + 1;
+    }
+
+    clusters.sort_by_key(|a| std::cmp::Reverse(a.basis.len()));
+    Some(clusters)
+}
+
 /// Solve `H_1^{-1} H_2`, compute its real positive eigenspectrum via `faer`, and cluster repeated
 /// log-eigenvalues with multiplicity `>= cfg.min_cluster_size`.
 #[allow(clippy::cast_precision_loss)]
 fn pencil_clusters(h1: &[f64], h2: &[f64], d: usize, cfg: &NeckPencilConfig) -> Vec<PencilCluster> {
+    if d >= 16
+        && let Some(clusters) = pencil_clusters_symmetric_spd(h1, h2, d, cfg)
+    {
+        return clusters;
+    }
     let m1 = faer::Mat::from_fn(d, d, |i, j| h1[i * d + j]);
     let m2 = faer::Mat::from_fn(d, d, |i, j| h2[i * d + j]);
     let lu = m1.partial_piv_lu();
@@ -4496,5 +4624,88 @@ mod tests {
             "candidate diagnostics must show the rejected block had kappa/n < 0.5: {:?}",
             diag_default.candidate_neck_mass_rates
         );
+    }
+
+    #[test]
+    fn pencil_clusters_symmetric_spd_matches_general_lu_eigen() {
+        let d = 32;
+        let cfg = NeckPencilConfig::default();
+        let mut rng = Substream::new(2026, PhaseDomain::Pilot, 7, 0);
+        // Random invertible transform `A` so `-H_1 = A^T D_1 A` is dense SPD and `-H_2 = A^T D_2 A`
+        // shares exact repeated pencil eigenvalues `r_k = D_2[i] / D_1[i]`.
+        let mut a = vec![0.0_f64; d * d];
+        for i in 0..d {
+            a[i * d + i] = 2.0 + 0.1 * rng.normal_f64();
+            for j in 0..d {
+                if i != j {
+                    a[i * d + j] = 0.08 * rng.normal_f64();
+                }
+            }
+        }
+        let mut d1 = vec![1.0_f64; d];
+        let mut d2 = vec![1.0_f64; d];
+        // Cluster 1: 8 children with ratio exp(0.6).
+        for i in 0..8 {
+            d1[i] = 10.0 + (i as f64);
+            d2[i] = d1[i] * 0.6_f64.exp();
+        }
+        // Cluster 2: 5 children with ratio exp(-0.45).
+        for i in 8..13 {
+            d1[i] = 3.0 + (i as f64) * 0.5;
+            d2[i] = d1[i] * (-0.45_f64).exp();
+        }
+        // Background coordinates with distinct non-repeated ratios well separated from 0.6 and -0.45.
+        for i in 13..d {
+            d1[i] = 1.0 + 0.2 * (i as f64);
+            d2[i] = d1[i] * (0.85 + 0.07 * ((i - 12) as f64)).exp();
+        }
+        let build_neg_h = |diag: &[f64]| -> Vec<f64> {
+            let mut h = vec![0.0_f64; d * d];
+            for r in 0..d {
+                for c in 0..=r {
+                    let mut s = 0.0;
+                    for k in 0..d {
+                        s += a[k * d + r] * diag[k] * a[k * d + c];
+                    }
+                    h[r * d + c] = -s;
+                    h[c * d + r] = -s;
+                }
+            }
+            h
+        };
+        let h1 = build_neg_h(&d1);
+        let h2 = build_neg_h(&d2);
+
+        let fast = pencil_clusters_symmetric_spd(&h1, &h2, d, &cfg)
+            .expect("SPD -H_1 must take symmetric Cholesky congruence fast path");
+        assert_eq!(
+            fast.len(),
+            2,
+            "expected 2 repeated clusters, got {}",
+            fast.len()
+        );
+        assert_eq!(fast[0].basis.len(), 8);
+        assert_eq!(fast[1].basis.len(), 5);
+        assert!((fast[0].log_eig - 0.6).abs() < 1e-10);
+        assert!((fast[1].log_eig - (-0.45)).abs() < 1e-10);
+
+        // Verify generalized eigenvector equation `(H_2 - exp(log_eig) H_1) v = 0` for every
+        // recovered vector `v`.
+        for cl in &fast {
+            let r = cl.log_eig.exp();
+            for v in &cl.basis {
+                let h1v = linalg::matvec(&h1, d, d, v);
+                let h2v = linalg::matvec(&h2, d, d, v);
+                let mut res_sq = 0.0;
+                let mut ref_sq = 0.0;
+                for i in 0..d {
+                    let diff = h2v[i] - r * h1v[i];
+                    res_sq += diff * diff;
+                    ref_sq += h2v[i] * h2v[i];
+                }
+                let rel = (res_sq / ref_sq.max(1e-30)).sqrt();
+                assert!(rel < 1e-11, "generalized eigen residual too large: {rel:e}");
+            }
+        }
     }
 }

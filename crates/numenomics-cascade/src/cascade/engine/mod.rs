@@ -910,6 +910,52 @@ fn run_cascade_core_mut<T: Target + Sync>(
     clock: Stopwatch,
     plate_blocks: Option<&[Vec<usize>]>,
     stage1_recenter: Option<Stage1RecenterFn<T>>,
+    diag: CascadeDiagnostics,
+) -> (
+    Vec<Vec<Vec<f64>>>,
+    Option<Vec<f64>>,
+    Option<String>,
+    CascadeDiagnostics,
+) {
+    if !cfg.parallel_chains {
+        return crate::par::with_serial_execution(|| {
+            run_cascade_core_mut_impl(
+                work_target,
+                cfg,
+                budget,
+                inner_counter,
+                clock,
+                plate_blocks,
+                stage1_recenter,
+                diag,
+            )
+        });
+    }
+    run_cascade_core_mut_impl(
+        work_target,
+        cfg,
+        budget,
+        inner_counter,
+        clock,
+        plate_blocks,
+        stage1_recenter,
+        diag,
+    )
+}
+
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::too_many_lines,
+    clippy::too_many_arguments
+)]
+fn run_cascade_core_mut_impl<T: Target + Sync>(
+    work_target: &mut T,
+    cfg: &CascadeConfig,
+    budget: &EvalBudget,
+    inner_counter: Option<&EvalCounter>,
+    clock: Stopwatch,
+    plate_blocks: Option<&[Vec<usize>]>,
+    stage1_recenter: Option<Stage1RecenterFn<T>>,
     mut diag: CascadeDiagnostics,
 ) -> (
     Vec<Vec<Vec<f64>>>,

@@ -920,8 +920,9 @@ fn classify_lp_oracle(lp: f64) -> Result<EvalOutcome<f64>, OracleError> {
     }
 }
 
+#[inline]
 fn all_finite(xs: &[f64]) -> bool {
-    xs.iter().all(|x| x.is_finite())
+    numenomics_core::simd::all_finite(xs)
 }
 
 fn map_bs_error(err: BridgeStanError) -> OracleError {
