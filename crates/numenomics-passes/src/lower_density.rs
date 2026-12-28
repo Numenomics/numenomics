@@ -2213,26 +2213,20 @@ impl<'a> LowerCtx<'a> {
                 ));
             }
         }
-        // When `sigma` is provably strictly positive on all finite unconstrained inputs,
-        // elide the two per-element `CondBranch`es (`sd > 0` and `sd < inf`) and attach a
-        // first-class branchless `UnOp::AssertPosFinite` domain witness once per distinct `sd`.
+        // Lower `normal_lpdf` branchlessly using the first-class `UnOp::AssertPosFinite`
+        // domain witness for ALL scales (whether provably positive or unconstrained).
         //
         // Edge-case parity with `RefInterpreter`:
         // - `AssertPosFinite(sd)` evaluates to `0.0` with exact zero derivative for every
         //   finite `sd > 0` (including subnormals down to `5e-324` up to `f64::MAX`), folds
-        //   away for constant `sd`, CSEs for shared dynamic `sd`, is preserved with fixed
-        //   `+1.0` weight by `ProgramBuilder::linearize` (so negative coefficients or
-        //   `normal_lpdf(..., s) - normal_lpdf(..., s)` cannot cancel or extract it as a
-        //   Gaussian square), and evaluates to `NaN` for `sd <= 0.0`, `sd == +inf`, or `NaN`.
-        // - In all non-positive / non-finite cases `NaN` propagates out of `+`, `-`, `log_mix`,
-        //   and `log_sum_exp`, causing `CompiledDensity` (`finite_or_rejected`) to return
-        //   `Outcome::OutsideSupport` with zeroed gradient in both `eval_value` and `eval_value_grad`.
-        let sd_provably_positive = crate::logquad::is_provably_positive_expr(
-            self.density,
-            args[2],
-            &self.positive_data_vars,
-            self.unconstrained,
-        );
+        //   away for constant `sd > 0`, CSEs for shared dynamic `sd`, is preserved with fixed
+        //   `+1.0` weight by `ProgramBuilder::linearize` (including under negation, `L - L`,
+        //   and `0.0 * L`), and evaluates to `NaN` for `sd <= 0.0`, `sd == +inf`, or `NaN`.
+        // - Unlike `cond_or(sd > 0, raw, -inf)` (whose `-inf` fallback is absorbed by
+        //   `log_mix(p, -inf, finite)` into a finite value), `NaN` propagates out of `+`,
+        //   `-`, `log_mix`, and `log_sum_exp`, causing `CompiledDensity` (`finite_or_rejected`)
+        //   to return `Outcome::OutsideSupport` with zeroed gradient in both `eval_value` and
+        //   `eval_value_grad`, matching `RefInterpreter` for every non-positive/non-finite scale.
         let mut terms = Vec::with_capacity(n);
         for i in 0..n {
             let x = if x_t.data.len() == 1 {
@@ -2252,32 +2246,14 @@ impl<'a> LowerCtx<'a> {
             };
             let z = (x.clone() - mu.clone()) / sd.clone();
             let raw = Expr::c(-HALF_LN_2PI) - sd.clone().ln() - Expr::c(0.5) * z.square();
-            if sd_provably_positive {
-                if sd_t.data.len() == 1 {
-                    terms.push(raw);
-                } else {
-                    terms.push(raw + sd.clone().apply(UnOp::AssertPosFinite));
-                }
+            if sd_t.data.len() == 1 {
+                terms.push(raw);
             } else {
-                let pos = self.cond_or(
-                    BranchCmp::Gt,
-                    sd.clone(),
-                    Expr::c(0.0),
-                    raw,
-                    Expr::c(f64::NEG_INFINITY),
-                )?;
-                let guarded = self.cond_or(
-                    BranchCmp::Lt,
-                    sd.clone(),
-                    Expr::c(f64::INFINITY),
-                    pos,
-                    Expr::c(f64::NEG_INFINITY),
-                )?;
-                terms.push(guarded);
+                terms.push(raw + sd.clone().apply(UnOp::AssertPosFinite));
             }
         }
         let mut total = sum_exprs(terms);
-        if sd_provably_positive && sd_t.data.len() == 1 {
+        if sd_t.data.len() == 1 {
             total = total + sd_t.data[0].clone().apply(UnOp::AssertPosFinite);
         }
         Ok(SymTensor::scalar(self.builder.bind(&total)?))

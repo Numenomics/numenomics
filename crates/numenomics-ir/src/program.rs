@@ -1551,6 +1551,48 @@ impl ProgramBuilder {
         Ok(out)
     }
 
+    /// Harvests every `UnOp::AssertPosFinite` reachable from `root` without descending into
+    /// conditional branch arms (which only execute when taken). Used when `linearize` drops
+    /// a zero-multiplied or cancelled subtree (`0.0 * L`, `L - L`) so domain witnesses survive.
+    fn collect_assert_pos_finite(
+        &self,
+        root: u32,
+        seen: &mut std::collections::BTreeSet<u32>,
+        out: &mut std::collections::BTreeSet<u32>,
+    ) {
+        let mut stack = vec![root];
+        while let Some(id) = stack.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            match self.node(id) {
+                TNode::Un(UnOp::AssertPosFinite, _) => {
+                    out.insert(id);
+                }
+                TNode::Un(_, a) => stack.push(a),
+                TNode::Bin(_, a, b) => {
+                    stack.push(a);
+                    stack.push(b);
+                }
+                TNode::Slot(_) => {
+                    if let Some((ci, _)) = self.call_index_of(id) {
+                        let (map, args, _) = self.call_info(ci);
+                        match map {
+                            // Only the condition operands (lhs, rhs) execute unconditionally;
+                            // captured branch inputs belong to conditional arms.
+                            ArrayMap::CondBranch(_) => {
+                                stack.extend_from_slice(&args[..args.len().min(2)]);
+                            }
+                            ArrayMap::CondBranchBatch { .. } => {}
+                            _ => stack.extend_from_slice(args),
+                        }
+                    }
+                }
+                TNode::Const(_) | TNode::Hole => {}
+            }
+        }
+    }
+
     /// Rewrite `sum_k coef_k node_k` as a constant plus coefficients of nodes that are not
     /// themselves linear combinations.
     pub(crate) fn linearize(&self, seeds: &[(u32, f64)]) -> Row {
@@ -1559,6 +1601,8 @@ impl ProgramBuilder {
             c: 0.0,
             terms: Vec::new(),
         };
+        let mut harvested_seen = std::collections::BTreeSet::new();
+        let mut harvested_witnesses = std::collections::BTreeSet::new();
         for &(id, k) in seeds {
             *work.entry(id).or_default() += k;
         }
@@ -1568,10 +1612,13 @@ impl ProgramBuilder {
             // that share a scale (`normal_lpdf(y, 0, s) - normal_lpdf(y, 1, s)`) or scaling
             // by `-1.0` never cancels or drops the domain witness.
             if matches!(self.node(id), TNode::Un(UnOp::AssertPosFinite, _)) {
-                row.terms.push((id, 1.0));
+                harvested_witnesses.insert(id);
                 continue;
             }
             if k == 0.0 {
+                // Subtree was zero-multiplied (`0.0 * L`) or cancelled (`L - L`): harvest any
+                // nested `AssertPosFinite` witnesses before dropping it.
+                self.collect_assert_pos_finite(id, &mut harvested_seen, &mut harvested_witnesses);
                 continue;
             }
             let mut add = |id: u32, k: f64| *work.entry(id).or_default() += k;
@@ -1599,6 +1646,12 @@ impl ProgramBuilder {
             }
         }
         row.terms.reverse();
+        if !harvested_witnesses.is_empty() {
+            for id in harvested_witnesses {
+                row.terms.push((id, 1.0));
+            }
+            row.terms.sort_unstable_by_key(|t| t.0);
+        }
         row
     }
 
