@@ -593,9 +593,7 @@ model {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[test]
-fn bool_mask_json_binding_accepts_bools_and_zero_one_ints() {
-    let src = r"
+const MASKED_OBS_SRC: &str = r"
 model masked_obs[G, N](
     g: index[G][N],
     is_missing: bool[N],
@@ -612,8 +610,11 @@ model masked_obs[G, N](
     }
 }
 ";
+
+#[test]
+fn bool_mask_json_binding_accepts_bools_and_zero_one_ints() {
     let model = numenomics_syntax::compile_source(
-        src,
+        MASKED_OBS_SRC,
         &numenomics_syntax::ModuleRegistry::new(),
         Some("masked_obs"),
     )
@@ -633,13 +634,6 @@ model masked_obs[G, N](
         "is_missing": [0, 1, 0, 0],
         "y": [1.0, 999.0, 2.0, 2.5]
     });
-    let data_invalid = json!({
-        "G": 2,
-        "N": 4,
-        "g": [0, 0, 1, 1],
-        "is_missing": [0, 2, 0, 0],
-        "y": [1.0, 999.0, 2.0, 2.5]
-    });
 
     let bound_bools = numenomics_engine::load_bound_data_from_value(&data_bools, &model, &[])
         .expect("load JSON bool array for Dtype::Bool");
@@ -649,52 +643,20 @@ model masked_obs[G, N](
     assert!(!bound_bools.reals.contains_key("is_missing"));
     assert_eq!(bound_ints.ints.get("is_missing"), Some(&vec![0, 1, 0, 0]));
 
-    let err = numenomics_engine::load_bound_data_from_value(&data_invalid, &model, &[])
-        .expect_err("non-0/1 integer must be rejected for Dtype::Bool");
-    assert!(
-        err.contains("boolean or 0/1"),
-        "unexpected error for invalid bool int: {err}"
-    );
-
-    let data_float = json!({
-        "G": 2,
-        "N": 4,
-        "g": [0, 0, 1, 1],
-        "is_missing": [0.0, 1, 0, 0],
-        "y": [1.0, 999.0, 2.0, 2.5]
-    });
-    let err_float = numenomics_engine::load_bound_data_from_value(&data_float, &model, &[])
-        .expect_err("float 0.0 must be rejected for Dtype::Bool");
-    assert!(
-        err_float.contains("boolean or 0/1"),
-        "unexpected error for float in Dtype::Bool: {err_float}"
-    );
-
-    for (label, bad_mask) in [
-        ("null", json!([0, null, 0, 0])),
-        ("string", json!([0, "true", 0, 0])),
-    ] {
-        let data_bad = json!({
-            "G": 2,
-            "N": 4,
-            "g": [0, 0, 1, 1],
-            "is_missing": bad_mask,
-            "y": [1.0, 999.0, 2.0, 2.5]
-        });
-        let err_bad = numenomics_engine::load_bound_data_from_value(&data_bad, &model, &[])
-            .expect_err("null/string entry must be rejected for Dtype::Bool");
-        assert!(
-            err_bad.contains("is_missing"),
-            "error for {label} should mention variable name: {err_bad}"
-        );
-    }
-
-    let sess_bools =
-        NativeCascadeSession::open_num_source(src, None, &data_bools, CascadeRegime::FullNative)
-            .expect("open masked_obs with JSON bool array");
-    let sess_ints =
-        NativeCascadeSession::open_num_source(src, None, &data_ints, CascadeRegime::FullNative)
-            .expect("open masked_obs with JSON 0/1 array");
+    let sess_bools = NativeCascadeSession::open_num_source(
+        MASKED_OBS_SRC,
+        None,
+        &data_bools,
+        CascadeRegime::FullNative,
+    )
+    .expect("open masked_obs with JSON bool array");
+    let sess_ints = NativeCascadeSession::open_num_source(
+        MASKED_OBS_SRC,
+        None,
+        &data_ints,
+        CascadeRegime::FullNative,
+    )
+    .expect("open masked_obs with JSON 0/1 array");
     let q = vec![0.2, -0.3, 0.1];
     let pb = sess_bools
         .probe_unconstrained(std::slice::from_ref(&q))
@@ -705,4 +667,35 @@ model masked_obs[G, N](
     assert_eq!(pb[0].status, "finite");
     assert_eq!(pb[0].logp, pi[0].logp);
     assert_eq!(pb[0].grad, pi[0].grad);
+}
+
+#[test]
+fn bool_mask_json_binding_rejects_invalid_values() {
+    let model = numenomics_syntax::compile_source(
+        MASKED_OBS_SRC,
+        &numenomics_syntax::ModuleRegistry::new(),
+        Some("masked_obs"),
+    )
+    .expect("compile masked_obs");
+
+    for (label, bad_mask, expected_substr) in [
+        ("int 2", json!([0, 2, 0, 0]), "boolean or 0/1"),
+        ("float 0.0", json!([0.0, 1, 0, 0]), "boolean or 0/1"),
+        ("null", json!([0, null, 0, 0]), "is_missing"),
+        ("string", json!([0, "true", 0, 0]), "is_missing"),
+    ] {
+        let data_bad = json!({
+            "G": 2,
+            "N": 4,
+            "g": [0, 0, 1, 1],
+            "is_missing": bad_mask,
+            "y": [1.0, 999.0, 2.0, 2.5]
+        });
+        let err = numenomics_engine::load_bound_data_from_value(&data_bad, &model, &[])
+            .expect_err("invalid Dtype::Bool entry must be rejected");
+        assert!(
+            err.contains(expected_substr),
+            "unexpected error for {label}: {err}"
+        );
+    }
 }
