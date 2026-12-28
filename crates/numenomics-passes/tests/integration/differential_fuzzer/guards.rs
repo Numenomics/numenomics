@@ -1120,4 +1120,80 @@ model dyn_zero_mul_nan_tangent_hvp {
             );
         }
     }
+
+    // `0.0 * (inv(x) - inv(2*x))` is eliminated by `ProgramBuilder::linearize` (harvesting only
+    // the two individual `AssertPosFinite` witnesses whose tangents are `-inf`, not `NaN`),
+    // matching `origin/main` (`-0.25`).
+    let folded_src = r"
+model zero_folded_sub_hvp {
+    x: real ~ normal(0, 2)
+    potential(x) += 0.0 * (inv(x) - inv(2.0 * x))
+}
+";
+    let folded_model = compile_source(folded_src, &reg, Some("zero_folded_sub_hvp")).expect("cmp");
+    let folded_opt = ReducedPosterior::bind(
+        compile_plan(&folded_model, CompileOptions::default()).expect("opt"),
+        &bound,
+    )
+    .expect("bind opt");
+    let mut hvp_f = [0.0];
+    let Some(Outcome::Finite(_)) = folded_opt.eval_hvp(&[1e-308], &[1.0], &mut hvp_f, &mut rsc)
+    else {
+        panic!("zero_folded_sub_hvp: expected exact HVP matching origin/main");
+    };
+    assert!((hvp_f[0] - (-0.25)).abs() < 1e-12);
+}
+
+#[test]
+fn regression_hvp_large_scale_exp_multiplication_order() {
+    // Regression: preserving `(g * d2) * da` association in `reverse_hvp` avoids premature
+    // underflow of `d2 * da = exp(-500) * 1e-150 = 0.0` when `g = 1e217`.
+    let src = r"
+model large_scale_exp_hvp {
+    x: real ~ normal(0, 2)
+    potential(x) += 1e217 * exp(x)
+}
+";
+    let reg = ModuleRegistry::new();
+    let bound = BoundData::new();
+    let model = compile_source(src, &reg, Some("large_scale_exp_hvp")).expect("compile");
+    let post_raw =
+        ReducedPosterior::bind(compile_black_box(&model).expect("raw"), &bound).expect("bind raw");
+    let post_opt = ReducedPosterior::bind(
+        compile_plan(&model, CompileOptions::default()).expect("opt"),
+        &bound,
+    )
+    .expect("bind opt");
+    let mg = post_opt
+        .build_model_graph(&bound, "large_scale_exp_hvp")
+        .expect("model_graph");
+    let cd_mg = numenomics_ir::CompiledDensity::compile(&mg.graph).expect("compile mg");
+
+    // Exact 2nd derivative: `-0.25 + 1e217 * exp(-500)` times direction `1e-150`.
+    let expected = (-0.25 + 1e217 * (-500.0_f64).exp()) * 1e-150;
+    let mut rsc = ReducedScratch::default();
+    for (tag, post) in [("raw", &post_raw), ("opt", &post_opt)] {
+        let mut hvp = [0.0];
+        let Some(Outcome::Finite(hlp)) = post.eval_hvp(&[-500.0], &[1e-150], &mut hvp, &mut rsc)
+        else {
+            panic!("large_scale_exp_hvp ({tag}): expected exact HVP");
+        };
+        assert!(hlp.is_finite());
+        assert!(
+            (hvp[0] - expected).abs() <= 1e-12 * expected.abs(),
+            "large_scale_exp_hvp ({tag}): got {:e}, expected {expected:e}",
+            hvp[0]
+        );
+    }
+    let mut sc = numenomics_ir::DensityScratch::default();
+    let mut h_mg = [0.0];
+    let Some(mg_lp) = cd_mg.log_density_hvp(&[-500.0], &[1e-150], &mut h_mg, &mut sc) else {
+        panic!("large_scale_exp_hvp (ModelGraph): expected exact HVP");
+    };
+    assert!(mg_lp.is_finite());
+    assert!(
+        (h_mg[0] - expected).abs() <= 1e-12 * expected.abs(),
+        "large_scale_exp_hvp (ModelGraph): got {:e}, expected {expected:e}",
+        h_mg[0]
+    );
 }

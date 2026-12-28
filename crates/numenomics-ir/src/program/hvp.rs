@@ -96,10 +96,16 @@ impl Program {
                         let ia = index_pos(a, k);
                         let va = sc.vals[ia];
                         let da = sc.d_vals[ia];
-                        let vi = apply_un(*op, &va);
-                        let (d1, _) = un_derivs_1_2(*op, va, vi);
-                        sc.vals[out_s + k] = vi;
-                        sc.d_vals[out_s + k] = zero_safe_mul(d1, da);
+                        if *op == UnOp::AssertPosFinite {
+                            let ok = va > 0.0 && va.is_finite();
+                            sc.vals[out_s + k] = if ok { 0.0 } else { f64::NAN };
+                            sc.d_vals[out_s + k] = if ok && !da.is_nan() { 0.0 } else { f64::NAN };
+                        } else {
+                            let vi = apply_un(*op, &va);
+                            let (d1, _) = un_derivs_1_2(*op, va, vi);
+                            sc.vals[out_s + k] = vi;
+                            sc.d_vals[out_s + k] = if da == 0.0 { 0.0 } else { d1 * da };
+                        }
                     }
                 }
                 Op::Tanh(a) => {
@@ -109,7 +115,11 @@ impl Program {
                         let da = sc.d_vals[ia];
                         let t = va.tanh();
                         sc.vals[out_s + k] = t;
-                        sc.d_vals[out_s + k] = zero_safe_mul(t.mul_add(-t, 1.0), da);
+                        sc.d_vals[out_s + k] = if da == 0.0 {
+                            0.0
+                        } else {
+                            t.mul_add(-t, 1.0) * da
+                        };
                     }
                 }
                 Op::Bin(op, a, b) => {
@@ -121,7 +131,14 @@ impl Program {
                         let vi = apply_bin(*op, va, vb);
                         let (p_a, p_b) = bin_derivatives(*op, va, vb);
                         sc.vals[out_s + k] = vi;
-                        sc.d_vals[out_s + k] = zero_safe_mul(p_a, da) + zero_safe_mul(p_b, db);
+                        let mut dv = 0.0;
+                        if da != 0.0 {
+                            dv += p_a * da;
+                        }
+                        if db != 0.0 {
+                            dv += p_b * db;
+                        }
+                        sc.d_vals[out_s + k] = dv;
                     }
                 }
                 Op::Steps(steps) => {
@@ -130,15 +147,25 @@ impl Program {
                         let (va, da) = (sc.vals[ia], sc.d_vals[ia]);
                         match s.op {
                             OpKind::Un(op) => {
-                                let vi = apply_un(op, &va);
-                                let (d1, _) = un_derivs_1_2(op, va, vi);
-                                sc.vals[at] = vi;
-                                sc.d_vals[at] = zero_safe_mul(d1, da);
+                                if op == UnOp::AssertPosFinite {
+                                    let ok = va > 0.0 && va.is_finite();
+                                    sc.vals[at] = if ok { 0.0 } else { f64::NAN };
+                                    sc.d_vals[at] = if ok && !da.is_nan() { 0.0 } else { f64::NAN };
+                                } else {
+                                    let vi = apply_un(op, &va);
+                                    let (d1, _) = un_derivs_1_2(op, va, vi);
+                                    sc.vals[at] = vi;
+                                    sc.d_vals[at] = if da == 0.0 { 0.0 } else { d1 * da };
+                                }
                             }
                             OpKind::Tanh => {
                                 let t = va.tanh();
                                 sc.vals[at] = t;
-                                sc.d_vals[at] = zero_safe_mul(t.mul_add(-t, 1.0), da);
+                                sc.d_vals[at] = if da == 0.0 {
+                                    0.0
+                                } else {
+                                    t.mul_add(-t, 1.0) * da
+                                };
                             }
                             OpKind::Bin(op) => {
                                 let ib = s.b as usize;
@@ -146,7 +173,14 @@ impl Program {
                                 let vi = apply_bin(op, va, vb);
                                 let (p_a, p_b) = bin_derivatives(op, va, vb);
                                 sc.vals[at] = vi;
-                                sc.d_vals[at] = zero_safe_mul(p_a, da) + zero_safe_mul(p_b, db);
+                                let mut dv = 0.0;
+                                if da != 0.0 {
+                                    dv += p_a * da;
+                                }
+                                if db != 0.0 {
+                                    dv += p_b * db;
+                                }
+                                sc.d_vals[at] = dv;
                             }
                         }
                     }
@@ -243,14 +277,20 @@ impl Program {
                         }
                         let ia = index_pos(a, k);
                         let (va, da) = (sc.vals[ia], sc.d_vals[ia]);
+                        if *op == UnOp::AssertPosFinite {
+                            if !(va > 0.0 && va.is_finite()) || da.is_nan() {
+                                sc.d_adj[ia] = f64::NAN;
+                            }
+                            continue;
+                        }
                         let vi = sc.vals[out_s + k];
                         let (d1, d2) = un_derivs_1_2(*op, va, vi);
                         if g == 0.0 {
-                            sc.d_adj[ia] += zero_safe_mul(dg, d1);
+                            sc.d_adj[ia] += dg * d1;
                         } else {
-                            sc.adj[ia] += zero_safe_mul(g, d1);
-                            sc.d_adj[ia] +=
-                                zero_safe_mul(dg, d1) + zero_safe_mul(g, zero_safe_mul(d2, da));
+                            sc.adj[ia] += g * d1;
+                            let second = if da == 0.0 { 0.0 } else { g * d2 * da };
+                            sc.d_adj[ia] += dg * d1 + second;
                         }
                     }
                 }
@@ -266,12 +306,15 @@ impl Program {
                         let t = sc.vals[out_s + k];
                         let d1 = t.mul_add(-t, 1.0);
                         if g == 0.0 {
-                            sc.d_adj[ia] += zero_safe_mul(dg, d1);
+                            sc.d_adj[ia] += dg * d1;
                         } else {
-                            sc.adj[ia] += zero_safe_mul(g, d1);
-                            let d2 = -2.0 * t * d1;
-                            sc.d_adj[ia] +=
-                                zero_safe_mul(dg, d1) + zero_safe_mul(g, zero_safe_mul(d2, da));
+                            sc.adj[ia] += g * d1;
+                            let second = if da == 0.0 {
+                                0.0
+                            } else {
+                                g * (-2.0 * t * d1) * da
+                            };
+                            sc.d_adj[ia] += dg * d1 + second;
                         }
                     }
                 }
@@ -288,15 +331,17 @@ impl Program {
                         let (vb, db) = (sc.vals[ib], sc.d_vals[ib]);
                         let (fa, fb, faa, fab, fbb) = bin_derivs_1_2(*op, va, vb);
                         if g == 0.0 {
-                            sc.d_adj[ia] += zero_safe_mul(dg, fa);
-                            sc.d_adj[ib] += zero_safe_mul(dg, fb);
+                            sc.d_adj[ia] += dg * fa;
+                            sc.d_adj[ib] += dg * fb;
                         } else {
-                            sc.adj[ia] += zero_safe_mul(g, fa);
-                            sc.adj[ib] += zero_safe_mul(g, fb);
-                            let d_fa = zero_safe_mul(faa, da) + zero_safe_mul(fab, db);
-                            let d_fb = zero_safe_mul(fab, da) + zero_safe_mul(fbb, db);
-                            sc.d_adj[ia] += zero_safe_mul(dg, fa) + zero_safe_mul(g, d_fa);
-                            sc.d_adj[ib] += zero_safe_mul(dg, fb) + zero_safe_mul(g, d_fb);
+                            sc.adj[ia] += g * fa;
+                            sc.adj[ib] += g * fb;
+                            let d_fa = (if da == 0.0 { 0.0 } else { faa * da })
+                                + (if db == 0.0 { 0.0 } else { fab * db });
+                            let d_fb = (if da == 0.0 { 0.0 } else { fab * da })
+                                + (if db == 0.0 { 0.0 } else { fbb * db });
+                            sc.d_adj[ia] += dg * fa + g * d_fa;
+                            sc.d_adj[ib] += dg * fb + g * d_fb;
                         }
                     }
                 }
@@ -311,25 +356,34 @@ impl Program {
                         let (va, da) = (sc.vals[ia], sc.d_vals[ia]);
                         match s.op {
                             OpKind::Un(op) => {
+                                if op == UnOp::AssertPosFinite {
+                                    if !(va > 0.0 && va.is_finite()) || da.is_nan() {
+                                        sc.d_adj[ia] = f64::NAN;
+                                    }
+                                    continue;
+                                }
                                 let (d1, d2) = un_derivs_1_2(op, va, sc.vals[at]);
                                 if g == 0.0 {
-                                    sc.d_adj[ia] += zero_safe_mul(dg, d1);
+                                    sc.d_adj[ia] += dg * d1;
                                 } else {
-                                    sc.adj[ia] += zero_safe_mul(g, d1);
-                                    sc.d_adj[ia] += zero_safe_mul(dg, d1)
-                                        + zero_safe_mul(g, zero_safe_mul(d2, da));
+                                    sc.adj[ia] += g * d1;
+                                    let second = if da == 0.0 { 0.0 } else { g * d2 * da };
+                                    sc.d_adj[ia] += dg * d1 + second;
                                 }
                             }
                             OpKind::Tanh => {
                                 let t = sc.vals[at];
                                 let d1 = t.mul_add(-t, 1.0);
                                 if g == 0.0 {
-                                    sc.d_adj[ia] += zero_safe_mul(dg, d1);
+                                    sc.d_adj[ia] += dg * d1;
                                 } else {
-                                    sc.adj[ia] += zero_safe_mul(g, d1);
-                                    let d2 = -2.0 * t * d1;
-                                    sc.d_adj[ia] += zero_safe_mul(dg, d1)
-                                        + zero_safe_mul(g, zero_safe_mul(d2, da));
+                                    sc.adj[ia] += g * d1;
+                                    let second = if da == 0.0 {
+                                        0.0
+                                    } else {
+                                        g * (-2.0 * t * d1) * da
+                                    };
+                                    sc.d_adj[ia] += dg * d1 + second;
                                 }
                             }
                             OpKind::Bin(op) => {
@@ -337,15 +391,17 @@ impl Program {
                                 let (vb, db) = (sc.vals[ib], sc.d_vals[ib]);
                                 let (fa, fb, faa, fab, fbb) = bin_derivs_1_2(op, va, vb);
                                 if g == 0.0 {
-                                    sc.d_adj[ia] += zero_safe_mul(dg, fa);
-                                    sc.d_adj[ib] += zero_safe_mul(dg, fb);
+                                    sc.d_adj[ia] += dg * fa;
+                                    sc.d_adj[ib] += dg * fb;
                                 } else {
-                                    sc.adj[ia] += zero_safe_mul(g, fa);
-                                    sc.adj[ib] += zero_safe_mul(g, fb);
-                                    let d_fa = zero_safe_mul(faa, da) + zero_safe_mul(fab, db);
-                                    let d_fb = zero_safe_mul(fab, da) + zero_safe_mul(fbb, db);
-                                    sc.d_adj[ia] += zero_safe_mul(dg, fa) + zero_safe_mul(g, d_fa);
-                                    sc.d_adj[ib] += zero_safe_mul(dg, fb) + zero_safe_mul(g, d_fb);
+                                    sc.adj[ia] += g * fa;
+                                    sc.adj[ib] += g * fb;
+                                    let d_fa = (if da == 0.0 { 0.0 } else { faa * da })
+                                        + (if db == 0.0 { 0.0 } else { fab * db });
+                                    let d_fb = (if da == 0.0 { 0.0 } else { fab * da })
+                                        + (if db == 0.0 { 0.0 } else { fbb * db });
+                                    sc.d_adj[ia] += dg * fa + g * d_fa;
+                                    sc.d_adj[ib] += dg * fb + g * d_fb;
                                 }
                             }
                         }
@@ -519,18 +575,6 @@ fn scatter_add_slice(idx: &Index, dst: &mut [f64], src: &[f64]) {
                 dst[i as usize] += v;
             }
         }
-    }
-}
-
-/// Multiplies `a * b` treating `(0.0, ±inf)` as `0.0` while preserving `NaN` propagation
-/// (`(0.0, NaN) -> NaN`) so intermediate indeterminate tangents like `-inf - (-inf) = NaN`
-/// are never silently masked by a zero derivative or zero weight.
-#[inline]
-fn zero_safe_mul(a: f64, b: f64) -> f64 {
-    if (a == 0.0 && !b.is_nan()) || (b == 0.0 && !a.is_nan()) {
-        0.0
-    } else {
-        a * b
     }
 }
 
