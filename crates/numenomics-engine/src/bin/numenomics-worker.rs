@@ -1601,6 +1601,10 @@ fn run_bridgestan_mode(args: Args) -> Result<(), Box<dyn std::error::Error>> {
             let k = args.threads.unwrap();
             let pool = rayon::ThreadPoolBuilder::new().num_threads(k).build()?;
             pool.install(|| run_cascade_with_model(&target, model_graph.as_ref(), &run_cfg))
+        } else if !needs_pool {
+            numenomics_engine::cascade_core::par::with_serial_execution(|| {
+                run_cascade_with_model(&target, model_graph.as_ref(), &run_cfg)
+            })
         } else {
             run_cascade_with_model(&target, model_graph.as_ref(), &run_cfg)
         };
@@ -1634,6 +1638,10 @@ fn run_bridgestan_mode(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         let k = args.threads.unwrap();
         let pool = rayon::ThreadPoolBuilder::new().num_threads(k).build()?;
         pool.install(|| run_cascade_v05(&target, &v05_cfg))
+    } else if !parallel_chains {
+        numenomics_engine::cascade_core::par::with_serial_execution(|| {
+            run_cascade_v05(&target, &v05_cfg)
+        })
     } else {
         run_cascade_v05(&target, &v05_cfg)
     };

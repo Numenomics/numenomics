@@ -42,6 +42,7 @@ use faer::linalg::householder::{
     apply_block_householder_sequence_on_the_left_in_place_with_conj,
 };
 use faer::linalg::matmul::matmul;
+use faer::linalg::matmul::triangular::{self as tri_matmul, BlockStructure};
 use faer::linalg::qr::no_pivoting::factor::{
     qr_in_place, qr_in_place_scratch, recommended_block_size,
 };
@@ -1049,8 +1050,9 @@ fn mat_mul_seq(
     matmul(dst, accum, lhs, rhs, alpha, Par::Seq);
 }
 
-/// Compute symmetric Gram matrix `A^T A` (`p x p`). Uses `faer` `Par::Seq` GEMM for
-/// `p >= FAER_MIN_DIM` and contiguous SIMD column dots for small `p`.
+/// Compute symmetric Gram matrix `A^T A` (`p x p`). Uses `faer` `Par::Seq` lower-triangular
+/// SYRK (`tri_matmul`) for `p >= FAER_MIN_DIM` (half the flops of full GEMM) and contiguous
+/// SIMD column dots for small `p`.
 fn gram_ata_seq(a: MatRef<'_, f64>) -> Mat<f64> {
     let p = a.ncols();
     let mut g = Mat::<f64>::zeros(p, p);
@@ -1066,7 +1068,22 @@ fn gram_ata_seq(a: MatRef<'_, f64>) -> Mat<f64> {
         }
         return g;
     }
-    matmul(g.as_mut(), Accum::Replace, a.transpose(), a, 1.0, Par::Seq);
+    tri_matmul::matmul(
+        g.as_mut(),
+        BlockStructure::TriangularLower,
+        Accum::Replace,
+        a.transpose(),
+        BlockStructure::Rectangular,
+        a,
+        BlockStructure::Rectangular,
+        1.0,
+        Par::Seq,
+    );
+    for j in 0..p {
+        for i in (j + 1)..p {
+            g[(j, i)] = g[(i, j)];
+        }
+    }
     g
 }
 
@@ -1469,12 +1486,28 @@ impl PairsContext {
 
         // Fast path: Cholesky-Gram (`A^T A = L_a L_a^T`, `B^T B = L_b L_b^T`) +
         // `C = L_a^{-1} M L_b^{-T}` without forming `n x p` `Q_left` or `n x q` `Q_right`.
-        let g_a = gram_ata_seq(a.as_ref());
-        let g_b = gram_ata_seq(b.as_ref());
-        if let (Some(l_a), Some(l_b)) = (
-            chol_lower_faer(g_a.as_ref(), min_cond_ratio),
-            chol_lower_faer(g_b.as_ref(), min_cond_ratio),
-        ) {
+        let (l_a_opt, l_b_opt) = if p >= FAER_MIN_DIM {
+            let mut res = par_map(2, |side| {
+                if side == 0 {
+                    let g_a = gram_ata_seq(a.as_ref());
+                    chol_lower_faer(g_a.as_ref(), min_cond_ratio)
+                } else {
+                    let g_b = gram_ata_seq(b.as_ref());
+                    chol_lower_faer(g_b.as_ref(), min_cond_ratio)
+                }
+            });
+            let l_b = res.pop().flatten();
+            let l_a = res.pop().flatten();
+            (l_a, l_b)
+        } else {
+            let g_a = gram_ata_seq(a.as_ref());
+            let g_b = gram_ata_seq(b.as_ref());
+            (
+                chol_lower_faer(g_a.as_ref(), min_cond_ratio),
+                chol_lower_faer(g_b.as_ref(), min_cond_ratio),
+            )
+        };
+        if let (Some(l_a), Some(l_b)) = (l_a_opt, l_b_opt) {
             let mut c_mat = self.m_cross.clone();
             solve_lower_mat_seq(l_a.as_ref(), c_mat.as_mut());
             let mut c_t = c_mat.transpose().to_owned();
@@ -1501,7 +1534,13 @@ impl PairsContext {
     }
 
     /// Evaluate ONLY the top canonical pair and residual norm at `phi` (for GN line search).
-    fn eval_top(&self, phi: &[f64]) -> Option<TopPairState> {
+    ///
+    /// When `max_residual` is `Some(cutoff)` and `q >= 32`, first screens via eigenvalues-only
+    /// `linalg::sym_eigvals` (~4–5× faster than computing all `q` eigenvectors): since
+    /// `||l + m|| = sqrt(2 (1 - sigma_1))` where `sigma_1 = sqrt(lambda_max(C^T C))`, any
+    /// line-search trial clearly above `cutoff` returns `None` immediately without full EVD
+    /// or `R^n` back-solves.
+    fn eval_top(&self, phi: &[f64], max_residual: Option<f64>) -> Option<TopPairState> {
         let (n, p, q) = (self.n, self.p, self.q);
         let (sides, c_mat) = self.factor_sides_and_cross(phi, CHOL_GRAM_MIN_COND_RATIO)?;
         let gram_mat = gram_ata_seq(c_mat.as_ref());
@@ -1509,6 +1548,17 @@ impl PairsContext {
         for i in 0..q {
             for j in 0..q {
                 gram_row[i * q + j] = gram_mat[(i, j)];
+            }
+        }
+        if let Some(cutoff) = max_residual
+            && q >= 32
+        {
+            let eigs = linalg::sym_eigvals(&gram_row, q);
+            let max_ev = eigs.into_iter().fold(0.0_f64, f64::max);
+            let sigma_1 = max_ev.clamp(0.0, 1.0).sqrt();
+            let est_res = (2.0 * (1.0 - sigma_1)).max(0.0).sqrt();
+            if est_res.is_finite() && est_res > cutoff * (1.0 + 1e-3) {
+                return None;
             }
         }
         let (values, vectors) = linalg::sym_eig(&gram_row, q);
@@ -1969,7 +2019,7 @@ fn shared_log_scale(
         .collect();
     let (mut slopes, _) = Regression::on(&draws.x)?.fit_huber(&start);
 
-    let eval_slopes = |slopes: &[f64]| -> Option<TopPairState> {
+    let eval_slopes = |slopes: &[f64], cutoff: Option<f64>| -> Option<TopPairState> {
         let raw_phi = combination(slopes, &draws.x, n);
         if raw_phi.iter().any(|p| !p.is_finite()) {
             return None;
@@ -1978,9 +2028,9 @@ fn shared_log_scale(
             .into_iter()
             .map(|p| bounded_with(p, 1.0, SUBSPACE_MAX_LOG_SCALE).0)
             .collect();
-        ctx.eval_top(&phi)
+        ctx.eval_top(&phi, cutoff)
     };
-    let mut state = eval_slopes(&slopes)?;
+    let mut state = eval_slopes(&slopes, None)?;
     for _ in 0..MAX_ROUNDS {
         if deadline.is_some_and(|dl| dl.passed()) {
             return None;
@@ -1996,7 +2046,7 @@ fn shared_log_scale(
         let better = (0..MAX_HALVINGS).find_map(|_| {
             let next: Vec<f64> = slopes.iter().zip(&step).map(|(a, b)| a + b).collect();
             step.iter_mut().for_each(|s| *s /= 2.0);
-            let next_state = eval_slopes(&next)?;
+            let next_state = eval_slopes(&next, Some(target))?;
             (next_state.residual_norm < target).then_some((next, next_state))
         });
         let Some((next_slopes, next_state)) = better else {
@@ -2400,16 +2450,25 @@ fn whitening(draws: &Draws) -> Option<(Vec<f64>, Vec<f64>)> {
     let (_, units) = draws.location_and_units()?;
     let x: Vec<f64> = (0..n * d).map(|k| draws.x[k] / units[k % d]).collect();
     let s: Vec<f64> = (0..n * d).map(|k| draws.s[k] * units[k % d]).collect();
-    let (m, cov_x) = cauchy_scatter(&x, d, true)?;
-    let (_, cov_s) = cauchy_scatter(&s, d, false)?;
-    // A # B^-1 = B^-1/2 (B^1/2 A B^1/2)^1/2 B^-1/2.
-    let power = |a: &[f64], p: f64| {
-        let (vals, vecs) = linalg::sym_eig(a, d);
-        linalg::eig_rebuild(&vals, &vecs, d, |v| v.max(1e-300).powf(p))
+    let mut scatters = if d >= FAER_MIN_DIM {
+        par_map(2, |side| {
+            if side == 0 {
+                cauchy_scatter(&x, d, true)
+            } else {
+                cauchy_scatter(&s, d, false)
+            }
+        })
+    } else {
+        vec![cauchy_scatter(&x, d, true), cauchy_scatter(&s, d, false)]
     };
-    let root = power(&cov_s, 0.5);
-    let inv_root = power(&cov_s, -0.5);
-    let inner = power(&sandwich(&root, &cov_x, d), 0.5);
+    let (_, cov_s) = scatters.pop()??;
+    let (m, cov_x) = scatters.pop()??;
+    // A # B^-1 = B^-1/2 (B^1/2 A B^1/2)^1/2 B^-1/2.
+    let (s_vals, s_vecs) = linalg::sym_eig(&cov_s, d);
+    let root = linalg::eig_rebuild(&s_vals, &s_vecs, d, |v| v.max(1e-300).sqrt());
+    let inv_root = linalg::eig_rebuild(&s_vals, &s_vecs, d, |v| v.max(1e-300).sqrt().recip());
+    let (in_vals, in_vecs) = linalg::sym_eig(&sandwich(&root, &cov_x, d), d);
+    let inner = linalg::eig_rebuild(&in_vals, &in_vecs, d, |v| v.max(1e-300).sqrt());
     let mut factor = sandwich(&inv_root, &inner, d);
     numenomics_ir::linalg::cholesky_f64(&mut factor, d).ok()?;
     for i in 0..d {
@@ -2477,6 +2536,14 @@ fn cauchy_scatter(x: &[f64], d: usize, centered: bool) -> Option<(Vec<f64>, Vec<
         let mut sq: Vec<f64> = col.iter().map(|v| (v - m[j]).powi(2)).collect();
         cov[j * d + j] = stats::lower_median(&mut sq)?.max(1e-300);
     }
+    // Pre-transpose `x` into contiguous column-major layout (`d` columns of length `n`) once
+    // before the EM loop so every weighted scatter update reads contiguous SIMD slices.
+    let mut x_cols = vec![0.0_f64; d * n];
+    for (i, row) in x.chunks_exact(d).enumerate() {
+        for j in 0..d {
+            x_cols[j * n + i] = row[j];
+        }
+    }
     let mut w = vec![0.0_f64; n];
     let mut diff_t = Mat::<f64>::zeros(d, n);
     let mut l_mat = Mat::<f64>::zeros(d, d);
@@ -2492,10 +2559,16 @@ fn cauchy_scatter(x: &[f64], d: usize, centered: bool) -> Option<(Vec<f64>, Vec<
                 l_col[i] = cov[i * d + j];
             }
         }
-        for (i, row) in x.chunks_exact(d).enumerate() {
-            let col = col_slice_mut(diff_t.as_mut(), i);
-            for j in 0..d {
-                col[j] = row[j] - m[j];
+        if centered {
+            for (i, row) in x.chunks_exact(d).enumerate() {
+                let col = col_slice_mut(diff_t.as_mut(), i);
+                for j in 0..d {
+                    col[j] = row[j] - m[j];
+                }
+            }
+        } else {
+            for (i, row) in x.chunks_exact(d).enumerate() {
+                col_slice_mut(diff_t.as_mut(), i).copy_from_slice(row);
             }
         }
         // Batch-solve `L R = (X - m)^T` via `faer` `Par::Seq` TRSM (or SIMD `solve_lower` for small d).
@@ -2516,10 +2589,17 @@ fn cauchy_scatter(x: &[f64], d: usize, centered: bool) -> Option<(Vec<f64>, Vec<
             sw_vec[i] = (w[i] * inv_n).max(0.0).sqrt();
         }
         for j in 0..d {
+            let src = &x_cols[j * n..(j + 1) * n];
             let dst = col_slice_mut(xw.as_mut(), j);
             let mj = m[j];
-            for i in 0..n {
-                dst[i] = sw_vec[i] * (x[i * d + j] - mj);
+            if centered {
+                for i in 0..n {
+                    dst[i] = sw_vec[i] * (src[i] - mj);
+                }
+            } else {
+                for i in 0..n {
+                    dst[i] = sw_vec[i] * src[i];
+                }
             }
         }
         let cov_mat = gram_ata_seq(xw.as_ref());
@@ -3366,7 +3446,7 @@ mod tests {
         let cols = train.columns(&origin, &units);
         let ctx = PairsContext::new(&cols).unwrap();
         let phi: Vec<f64> = (0..cols.n).map(|i| 0.3 * cols.x[0][i]).collect();
-        let state = ctx.eval_top(&phi).unwrap();
+        let state = ctx.eval_top(&phi, None).unwrap();
         let fast_step = ctx.step_from_state(&state).unwrap();
 
         // Reference step via explicit Gram-Schmidt on `[Q_left_perp, Q_right_perp, m - l]`.

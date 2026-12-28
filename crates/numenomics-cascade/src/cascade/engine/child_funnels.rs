@@ -1161,7 +1161,11 @@ fn precision_varies(hess: &[Vec<f64>], d: usize) -> bool {
     }
     hess.iter().any(|h| {
         let wh = matmul(&whiten, h, d, d, d);
-        eigenvectors(&matmul_t(&wh, &whiten, d, d, d), d).0[0] > 2.0
+        let w_h_wt = matmul_t_sym(&wh, &whiten, d, d);
+        linalg::sym_eigvals(&w_h_wt, d)
+            .into_iter()
+            .fold(f64::NEG_INFINITY, f64::max)
+            > 2.0
     })
 }
 
@@ -1251,21 +1255,39 @@ fn drop_mixtures(mut coupling: Vec<f64>, p: usize, most: f64) -> Vec<bool> {
 /// arithmetic mean.
 fn find_children(hess: &[Vec<f64>], mean: &[f64], d: usize) -> Option<Children> {
     let logs = par_map(hess.len(), |i| log_abs(&hess[i], d));
-    let log_vals = eigenvectors(&mean_of(&logs), d).0;
+    let mut log_vals = linalg::sym_eigvals(&mean_of(&logs), d);
+    log_vals.sort_by(|a, b| b.total_cmp(a));
     let fall = |k: usize| log_vals[k - 1] - log_vals[k];
     let mut ends: Vec<usize> = (1..d.min(MAX_CHILDREN + 1)).collect();
     ends.sort_by(|&a, &b| fall(b).total_cmp(&fall(a)));
     ends.truncate(SPECTRAL_FALLS);
-    let spectrum = eigenvectors(mean, d);
-    let mut best = (0, None);
-    for found in par_map(ends.len(), |k| {
-        let children = common_eigenvectors(hess, &spectrum, ends[k], d)?;
+    let (raw_vals, raw_vecs) = linalg::sym_eig(mean, d);
+    let mut order: Vec<usize> = (0..d).collect();
+    order.sort_by(|&i, &j| raw_vals[j].total_cmp(&raw_vals[i]));
+    let vals: Vec<f64> = order.iter().map(|&k| raw_vals[k]).collect();
+    let mut vecs = Vec::with_capacity(d * d);
+    for &k in &order {
+        vecs.extend((0..d).map(|i| raw_vecs[i * d + k]));
+    }
+    let inv_mean = linalg::eig_rebuild(&raw_vals, &raw_vecs, d, |v| {
+        v.abs().max(1e-10 * vals[0]).recip()
+    });
+    let spectrum = (vals, vecs);
+    let eval_end = |p: usize| -> Option<(usize, Children)> {
+        let children = common_eigenvectors(hess, &spectrum, &inv_mean, p, d)?;
         let clean = is_clean(hess, &children, d);
         Some((clean.iter().filter(|&&c| c).count(), children))
-    })
-    .into_iter()
-    .flatten()
-    {
+    };
+    let mut best = (0, None);
+    // Avoid nested Rayon contention and simultaneous multi-MB L3 cache thrashing when any
+    // candidate dimension is large: let `common_eigenvectors` / `joint_diagonalize` / `is_clean`
+    // parallelize cleanly across the 24 Hessians one candidate at a time.
+    let results: Vec<Option<(usize, Children)>> = if ends.iter().any(|&p| p >= 64) {
+        ends.iter().map(|&p| eval_end(p)).collect()
+    } else {
+        par_map(ends.len(), |k| eval_end(ends[k]))
+    };
+    for found in results.into_iter().flatten() {
         if found.0 > best.0 {
             best = (found.0, Some(found.1));
         }
@@ -1278,7 +1300,7 @@ fn is_clean(hess: &[Vec<f64>], children: &Children, d: usize) -> Vec<bool> {
     let p = children.n;
     let seen: Vec<(Vec<f64>, Vec<f64>)> = par_map(hess.len(), |i| {
         let hd = matmul(&children.directions, &hess[i], p, d, d);
-        let between = matmul_t(&hd, &children.directions, p, d, p);
+        let between = matmul_t_sym(&hd, &children.directions, p, d);
         // Where a child is no maximum, its coupling comes out infinite.
         let precision: Vec<f64> = (0..p).map(|j| between[j * p + j].max(0.0)).collect();
         (coupling(between, &precision), precision)
@@ -1297,7 +1319,8 @@ fn is_clean(hess: &[Vec<f64>], children: &Children, d: usize) -> Vec<bool> {
 #[allow(clippy::cast_precision_loss)]
 fn common_eigenvectors(
     hess: &[Vec<f64>],
-    (vals, vecs): &(Vec<f64>, Vec<f64>),
+    (_vals, vecs): &(Vec<f64>, Vec<f64>),
+    inv_mean: &[f64],
     p: usize,
     d: usize,
 ) -> Option<Children> {
@@ -1305,7 +1328,7 @@ fn common_eigenvectors(
     let stiff = &vecs[..p * d];
     let mut reduced: Vec<Vec<f64>> = par_map(hess.len(), |i| {
         let uh = matmul(stiff, &hess[i], p, d, d);
-        let mut k = matmul_t(&uh, stiff, p, d, p);
+        let mut k = matmul_t_sym(&uh, stiff, p, d);
         let trace: f64 = (0..p).map(|j| k[j * p + j]).sum();
         k.iter_mut().for_each(|v| *v /= trace);
         k
@@ -1326,7 +1349,7 @@ fn common_eigenvectors(
     }
     reduced = par_map(reduced.len(), |i| {
         let wk = matmul(&whiten, &reduced[i], p, p, p);
-        let mut k = matmul_t(&wk, &whiten, p, p, p);
+        let mut k = matmul_t_sym(&wk, &whiten, p, p);
         let trace: f64 = (0..p).map(|j| k[j * p + j]).sum();
         k.iter_mut().for_each(|v| *v /= trace);
         k
@@ -1338,10 +1361,7 @@ fn common_eigenvectors(
         row.iter_mut().for_each(|v| *v /= norm);
     }
     // On average the children do not move with the drivers: M⁻¹ Cᵀ (C M⁻¹ Cᵀ)⁻¹.
-    let inv_mean = linalg::eig_rebuild(vals, &transpose(vecs, d, d), d, |v| {
-        v.abs().max(1e-10 * vals[0]).recip()
-    });
-    let raw = matmul(&covectors, &inv_mean, p, d, d);
+    let raw = matmul(&covectors, inv_mean, p, d, d);
     let mut children = Children {
         n: p,
         covectors,
@@ -1353,38 +1373,20 @@ fn common_eigenvectors(
 
 /// `ln |a|` of a symmetric matrix.
 fn log_abs(a: &[f64], n: usize) -> Vec<f64> {
-    let (vals, vecs) = eigenvectors(a, n);
+    let (vals, vecs) = linalg::sym_eig(a, n);
     let largest = vals.iter().fold(1e-300, |m: f64, v| m.max(v.abs()));
-    linalg::eig_rebuild(&vals, &transpose(&vecs, n, n), n, |v| {
-        v.abs().max(1e-12 * largest).ln()
-    })
-}
-
-/// Cache-blocked transpose of a `p x p` row-major square matrix `src` into `dst`.
-fn transpose_square_into(src: &[f64], dst: &mut [f64], p: usize) {
-    const TILE: usize = 16;
-    for ii in (0..p).step_by(TILE) {
-        let i_end = (ii + TILE).min(p);
-        for jj in (0..p).step_by(TILE) {
-            let j_end = (jj + TILE).min(p);
-            for i in ii..i_end {
-                let row_i = &src[i * p..];
-                for j in jj..j_end {
-                    dst[j * p + i] = row_i[j];
-                }
-            }
-        }
-    }
+    linalg::eig_rebuild(&vals, &vecs, n, |v| v.abs().max(1e-12 * largest).ln())
 }
 
 /// Jacobi rotations that make all `mats` (symmetric, `p x p`) as diagonal as possible at once.
 /// Returns the common eigenvectors as rows.
 ///
-/// Uses a round-robin (Brent–Luk) cyclic schedule so each round applies up to `p / 2` mutually
-/// disjoint Givens rotations per matrix. For `p >= 32`, exploits symmetry via
-/// `R m R^T = R (R m)^T` using contiguous SIMD-vectorizable row rotations and tiled transposes,
-/// and parallelizes across the independent matrices for `p >= 64` (preserving bit-exact
-/// determinism because rotation angles and `basis` are updated deterministically in order).
+/// For `p >= 32`, uses an exact **block-cyclic BLAS-3** Cardoso–Souloumiac schedule: each block
+/// pair `(I, J)` (`|I| + |J| <= 64`) extracts the L2-resident principal submatrices across all
+/// `mats`, accumulates the exact orthogonal block rotation `Q_IJ` in L1/L2 cache, and updates the
+/// off-block panels via a single `faer` BLAS-3 GEMM (`Y = Q_IJ M_{A,C}`, mirroring `Y^T` by
+/// symmetry, with `M_{A,A}` already updated in place). For `p < 32`, runs the L1-resident
+/// Brent–Luk cyclic schedule directly. Both paths are bit-deterministic across thread counts.
 fn joint_diagonalize(mats: &mut [Vec<f64>], p: usize) -> Vec<f64> {
     /// Below this angle a rotation changes less than the refinement that follows.
     const MIN_ANGLE: f64 = 1e-3;
@@ -1393,18 +1395,17 @@ fn joint_diagonalize(mats: &mut [Vec<f64>], p: usize) -> Vec<f64> {
     for j in 0..p {
         basis[j * p + j] = 1.0;
     }
-    if p < 2 {
+    if p < 2 || mats.is_empty() {
+        return basis;
+    }
+    if p >= 32 {
+        joint_diagonalize_blocked(mats, &mut basis, p, SWEEPS, MIN_ANGLE);
         return basis;
     }
     let n_slots = p + (p & 1);
     let half = n_slots / 2;
     let mut order: Vec<usize> = (0..n_slots).collect();
     let mut active: Vec<(usize, usize, f64, f64)> = Vec::with_capacity(half);
-    let mut scratches: Vec<Vec<f64>> = if p >= 32 {
-        (0..mats.len()).map(|_| vec![0.0; p * p]).collect()
-    } else {
-        Vec::new()
-    };
 
     for _ in 0..SWEEPS {
         let mut rotated = false;
@@ -1437,42 +1438,15 @@ fn joint_diagonalize(mats: &mut [Vec<f64>], p: usize) -> Vec<f64> {
                 for &(i, j, c, s) in &active {
                     rotate_rows(&mut basis, p, i, j, c, s);
                 }
-                if p >= 64 {
-                    let active_ref = &active;
-                    let mut pairs: Vec<(&mut Vec<f64>, &mut Vec<f64>)> =
-                        mats.iter_mut().zip(scratches.iter_mut()).collect();
-                    par_for_each_mut(&mut pairs, |_, (m, scratch)| {
-                        for &(i, j, c, s) in active_ref {
-                            rotate_rows(m, p, i, j, c, s);
-                        }
-                        transpose_square_into(m, scratch, p);
-                        for &(i, j, c, s) in active_ref {
-                            rotate_rows(scratch, p, i, j, c, s);
-                        }
-                        core::mem::swap(*m, *scratch);
-                    });
-                } else if p >= 32 {
-                    for (m, scratch) in mats.iter_mut().zip(scratches.iter_mut()) {
-                        for &(i, j, c, s) in &active {
-                            rotate_rows(m, p, i, j, c, s);
-                        }
-                        transpose_square_into(m, scratch, p);
-                        for &(i, j, c, s) in &active {
-                            rotate_rows(scratch, p, i, j, c, s);
-                        }
-                        core::mem::swap(m, scratch);
+                for m in mats.iter_mut() {
+                    for &(i, j, c, s) in &active {
+                        rotate_rows(m, p, i, j, c, s);
                     }
-                } else {
-                    for m in mats.iter_mut() {
+                    for row in m.chunks_exact_mut(p) {
                         for &(i, j, c, s) in &active {
-                            rotate_rows(m, p, i, j, c, s);
-                        }
-                        for row in m.chunks_exact_mut(p) {
-                            for &(i, j, c, s) in &active {
-                                let (a, b) = (row[i], row[j]);
-                                row[i] = c * a + s * b;
-                                row[j] = c * b - s * a;
-                            }
+                            let (a, b) = (row[i], row[j]);
+                            row[i] = c * a + s * b;
+                            row[j] = c * b - s * a;
                         }
                     }
                 }
@@ -1484,6 +1458,471 @@ fn joint_diagonalize(mats: &mut [Vec<f64>], p: usize) -> Vec<f64> {
         }
     }
     basis
+}
+
+/// Apply an exact symmetric Givens similarity `M_k <- G(u,v) M_k G(u,v)^T` across all `n_mats`
+/// matrices simultaneously in Structure-of-Arrays layout `sub[(r * m + c) * n_mats + k]`
+/// (`u < v < m`). Every row update is a single contiguous SIMD pass over `m * n_mats` elements,
+/// avoiding strided column traversals across `n_mats` separate matrices.
+#[inline]
+fn apply_givens_sym_soa(
+    sub: &mut [f64],
+    m: usize,
+    n_mats: usize,
+    u: usize,
+    v: usize,
+    c: f64,
+    s: f64,
+) {
+    let row_len = m * n_mats;
+    // Split `sub` into 5 non-overlapping row bands: [0..u], [u], [u+1..v], [v], [v+1..m].
+    let (top, rest) = sub.split_at_mut(u * row_len);
+    let (row_u, rest) = rest.split_at_mut(row_len);
+    let (mid, rest) = rest.split_at_mut((v - u - 1) * row_len);
+    let (row_v, bot) = rest.split_at_mut(row_len);
+
+    // 1. Single contiguous SIMD pass updating rows `u` and `v` across all `m` columns x `n_mats`.
+    for (a, b) in row_u.iter_mut().zip(row_v.iter_mut()) {
+        let (av, bv) = (*a, *b);
+        *a = c * av + s * bv;
+        *b = c * bv - s * av;
+    }
+
+    // 2. Finish the 2x2 symmetric diagonal block `{u, v} x {u, v}` in place.
+    let (u_before_v, u_from_v) = row_u.split_at_mut(v * n_mats);
+    let u_uu = &mut u_before_v[u * n_mats..(u + 1) * n_mats];
+    let u_uv = &mut u_from_v[..n_mats];
+    let (v_before_v, v_from_v) = row_v.split_at_mut(v * n_mats);
+    let v_vu = &mut v_before_v[u * n_mats..(u + 1) * n_mats];
+    let v_vv = &mut v_from_v[..n_mats];
+    for k in 0..n_mats {
+        let (r_uu, r_uv, r_vu, r_vv) = (u_uu[k], u_uv[k], v_vu[k], v_vv[k]);
+        let new_uv = c * r_uv - s * r_uu;
+        u_uu[k] = c * r_uu + s * r_uv;
+        u_uv[k] = new_uv;
+        v_vu[k] = new_uv;
+        v_vv[k] = c * r_vv - s * r_vu;
+    }
+
+    // 3. Mirror updated rows `u` and `v` into columns `u` and `v` across the other row bands.
+    let u_col_off = u * n_mats;
+    let v_col_off = v * n_mats;
+    for (col, band_row) in top.chunks_exact_mut(row_len).enumerate() {
+        let src_off = col * n_mats;
+        band_row[u_col_off..u_col_off + n_mats].copy_from_slice(&row_u[src_off..src_off + n_mats]);
+        band_row[v_col_off..v_col_off + n_mats].copy_from_slice(&row_v[src_off..src_off + n_mats]);
+    }
+    for (idx, band_row) in mid.chunks_exact_mut(row_len).enumerate() {
+        let src_off = (u + 1 + idx) * n_mats;
+        band_row[u_col_off..u_col_off + n_mats].copy_from_slice(&row_u[src_off..src_off + n_mats]);
+        band_row[v_col_off..v_col_off + n_mats].copy_from_slice(&row_v[src_off..src_off + n_mats]);
+    }
+    for (idx, band_row) in bot.chunks_exact_mut(row_len).enumerate() {
+        let src_off = (v + 1 + idx) * n_mats;
+        band_row[u_col_off..u_col_off + n_mats].copy_from_slice(&row_u[src_off..src_off + n_mats]);
+        band_row[v_col_off..v_col_off + n_mats].copy_from_slice(&row_v[src_off..src_off + n_mats]);
+    }
+}
+
+/// Exact in-place parallel block-tournament BLAS-3 Cardoso–Souloumiac joint diagonalization for
+/// `p >= 32`.
+///
+/// Each sweep runs `n_slots - 1` Brent–Luk block-tournament rounds over blocks of size `<= 16`
+/// (`m <= 32`, L2-resident SoA submatrices). Within each round:
+/// 1. All disjoint block pairs `A_q = I_q ∪ J_q` extract their `m_q x m_q` submatrices and
+///    compute their exact orthogonal block rotations `Q_q` AND updated diagonal blocks
+///    `M'_{A_q, A_q} = Q_q M_{A_q, A_q} Q_q^T` **in parallel** using contiguous SIMD SoA Givens
+///    updates (`apply_givens_sym_soa`).
+/// 2. Each matrix `M_k` is updated **in place and in parallel across all `mats`** using exact
+///    upper-block symmetry (`4 p^3` total flops per sweep, zero `p x p` scratch buffers):
+///    - Diagonal blocks `M_{A_q, A_q}` scatter directly from Step 1 (0 GEMM flops).
+///    - For each active pair `q`, one BLAS-3 GEMM computes `T_q = Q_q M_{A_q, C_q}` over strictly
+///      higher active blocks `r > q` and untouched blocks `U`.
+///    - Each upper off-diagonal block `r > q` finishes `M'_{A_q, A_r} = T_{q, r} Q_r^T` via
+///      BLAS-3 GEMM and mirrors `(M'_{A_q, A_r})^T` into `M_{A_r, A_q}`.
+#[allow(clippy::too_many_lines)]
+fn joint_diagonalize_blocked(
+    mats: &mut [Vec<f64>],
+    basis: &mut [f64],
+    p: usize,
+    sweeps: usize,
+    min_angle: f64,
+) {
+    const BLOCK_SIZE: usize = 16;
+    let mut blocks: Vec<(usize, usize)> = Vec::new();
+    let mut start = 0;
+    while start < p {
+        let end = (start + BLOCK_SIZE).min(p);
+        blocks.push((start, end));
+        start = end;
+    }
+    let n_blocks = blocks.len();
+    let n_slots = n_blocks + (n_blocks & 1);
+    let half_slots = n_slots / 2;
+    let max_m = 2 * BLOCK_SIZE;
+    let n_mats = mats.len();
+
+    let mut order: Vec<usize> = (0..n_slots).collect();
+    let mut block_diag_done = vec![false; n_blocks];
+    let mut basis_in = vec![0.0_f64; max_m * p];
+    let mut basis_out = vec![0.0_f64; max_m * p];
+    // Per-matrix scratch is only `O(max_m * p)` (no `p x p` copy, halving L3 working set).
+    let mut panels: Vec<(Vec<f64>, Vec<f64>, Vec<f64>)> = (0..n_mats)
+        .map(|_| {
+            (
+                vec![0.0; max_m * p],
+                vec![0.0; max_m * p],
+                vec![0.0; max_m * max_m],
+            )
+        })
+        .collect();
+
+    for _ in 0..sweeps {
+        let mut rotated_sweep = false;
+        block_diag_done.fill(false);
+
+        for _ in 0..(n_slots - 1) {
+            let mut round_pairs: Vec<(usize, usize, bool, bool)> = Vec::with_capacity(half_slots);
+            let mut unmatched_block: Option<usize> = None;
+            for s in 0..half_slots {
+                let a = order[s];
+                let b = order[n_slots - 1 - s];
+                if a < n_blocks && b < n_blocks {
+                    let (bi, bj) = if a < b { (a, b) } else { (b, a) };
+                    let do_i = !block_diag_done[bi];
+                    let do_j = !block_diag_done[bj];
+                    block_diag_done[bi] = true;
+                    block_diag_done[bj] = true;
+                    round_pairs.push((bi, bj, do_i, do_j));
+                } else if a < n_blocks {
+                    unmatched_block = Some(a);
+                } else if b < n_blocks {
+                    unmatched_block = Some(b);
+                }
+            }
+            order[1..].rotate_right(1);
+
+            // Step A: Compute orthogonal block rotations `Q_q` and updated diagonal blocks `sub`
+            // for all disjoint pairs in parallel.
+            let mats_ref: &[Vec<f64>] = mats;
+            let blocks_ref: &[(usize, usize)] = &blocks;
+            let solve_pair = |q_idx: usize| -> Option<(usize, usize, usize, Vec<f64>, Vec<f64>)> {
+                let (bi, bj, do_i, do_j) = round_pairs[q_idx];
+                let (s0, e0) = blocks_ref[bi];
+                let (s1, e1) = blocks_ref[bj];
+                let n0 = e0 - s0;
+                let n1 = e1 - s1;
+                let m = n0 + n1;
+                let mm = m * m;
+                let mut sub = vec![0.0_f64; mm * n_mats];
+
+                for (k, mat) in mats_ref.iter().enumerate() {
+                    for r in 0..n0 {
+                        let src = &mat[(s0 + r) * p..];
+                        let row_base = r * m * n_mats + k;
+                        for c in 0..n0 {
+                            sub[row_base + c * n_mats] = src[s0 + c];
+                        }
+                        for c in 0..n1 {
+                            sub[row_base + (n0 + c) * n_mats] = src[s1 + c];
+                        }
+                    }
+                    for r in 0..n1 {
+                        let src = &mat[(s1 + r) * p..];
+                        let row_base = (n0 + r) * m * n_mats + k;
+                        for c in 0..n0 {
+                            sub[row_base + c * n_mats] = src[s0 + c];
+                        }
+                        for c in 0..n1 {
+                            sub[row_base + (n0 + c) * n_mats] = src[s1 + c];
+                        }
+                    }
+                }
+
+                let mut q = vec![0.0_f64; mm];
+                for i in 0..m {
+                    q[i * m + i] = 1.0;
+                }
+                let mut block_rotated = false;
+                let mut try_pair = |u: usize, v: usize, q: &mut [f64], sub: &mut [f64]| {
+                    let uu = (u * m + u) * n_mats;
+                    let vv = (v * m + v) * n_mats;
+                    let uv = (u * m + v) * n_mats;
+                    let suu = &sub[uu..uu + n_mats];
+                    let svv = &sub[vv..vv + n_mats];
+                    let suv = &sub[uv..uv + n_mats];
+                    let (mut ab, mut aa, mut bb) = (0.0, 0.0, 0.0);
+                    for k in 0..n_mats {
+                        let a = suu[k] - svv[k];
+                        let b = 2.0 * suv[k];
+                        ab += a * b;
+                        aa += a * a;
+                        bb += b * b;
+                    }
+                    let angle = 0.25 * (2.0 * ab).atan2(aa - bb);
+                    if angle.abs() < min_angle {
+                        return;
+                    }
+                    block_rotated = true;
+                    let (s, c) = angle.sin_cos();
+                    rotate_rows(q, m, u, v, c, s);
+                    apply_givens_sym_soa(sub, m, n_mats, u, v, c, s);
+                };
+
+                if do_i {
+                    for u in 0..n0 {
+                        for v in (u + 1)..n0 {
+                            try_pair(u, v, &mut q, &mut sub);
+                        }
+                    }
+                }
+                if do_j {
+                    for u in n0..m {
+                        for v in (u + 1)..m {
+                            try_pair(u, v, &mut q, &mut sub);
+                        }
+                    }
+                }
+                for u in 0..n0 {
+                    for v in n0..m {
+                        try_pair(u, v, &mut q, &mut sub);
+                    }
+                }
+                block_rotated.then_some((bi, bj, m, q, sub))
+            };
+
+            let pair_results: Vec<Option<(usize, usize, usize, Vec<f64>, Vec<f64>)>> =
+                if round_pairs.len() >= 2 && p >= 64 {
+                    par_map(round_pairs.len(), solve_pair)
+                } else {
+                    (0..round_pairs.len()).map(solve_pair).collect()
+                };
+
+            let active_rotations: Vec<(usize, usize, usize, Vec<f64>, Vec<f64>)> =
+                pair_results.into_iter().flatten().collect();
+            if active_rotations.is_empty() {
+                continue;
+            }
+            rotated_sweep = true;
+
+            let mut touched = vec![false; n_blocks];
+            for &(bi, bj, _, _, _) in &active_rotations {
+                touched[bi] = true;
+                touched[bj] = true;
+            }
+            let untouched_blocks: Vec<(usize, usize)> = (0..n_blocks)
+                .filter(|&b| !touched[b] || unmatched_block == Some(b))
+                .map(|b| blocks[b])
+                .collect();
+
+            // Step B1: Update `basis <- Q_round * basis` via BLAS-3 GEMM.
+            for &(bi, bj, m, ref q, _) in &active_rotations {
+                let (s0, e0) = blocks[bi];
+                let (s1, e1) = blocks[bj];
+                let n0 = e0 - s0;
+                let b_in = &mut basis_in[..m * p];
+                let b_out = &mut basis_out[..m * p];
+                b_in[..n0 * p].copy_from_slice(&basis[s0 * p..e0 * p]);
+                b_in[n0 * p..m * p].copy_from_slice(&basis[s1 * p..e1 * p]);
+                faer::linalg::matmul::matmul(
+                    faer::MatMut::from_row_major_slice_mut(b_out, m, p),
+                    faer::Accum::Replace,
+                    faer::MatRef::from_row_major_slice(q, m, m),
+                    faer::MatRef::from_row_major_slice(b_in, m, p),
+                    1.0,
+                    faer::Par::Seq,
+                );
+                basis[s0 * p..e0 * p].copy_from_slice(&b_out[..n0 * p]);
+                basis[s1 * p..e1 * p].copy_from_slice(&b_out[n0 * p..m * p]);
+            }
+
+            // Step B2: In-place exact upper-block symmetric congruence across all `mats` in
+            // parallel (`4 p^3` flops/sweep, zero `p x p` scratch copy).
+            let active_ref = &active_rotations;
+            let untouched_ref = &untouched_blocks;
+            let k_act = active_ref.len();
+            let mut work: Vec<(&mut Vec<f64>, &mut (Vec<f64>, Vec<f64>, Vec<f64>))> =
+                mats.iter_mut().zip(panels.iter_mut()).collect();
+            let update_one = |k: usize,
+                              (mat, (pin, pout, blk_out)): &mut (
+                &mut Vec<f64>,
+                &mut (Vec<f64>, Vec<f64>, Vec<f64>),
+            )| {
+                for q_idx in 0..k_act {
+                    let (bi, bj, mq, ref qq, ref sub) = active_ref[q_idx];
+                    let (s0, e0) = blocks_ref[bi];
+                    let (s1, e1) = blocks_ref[bj];
+                    let n0 = e0 - s0;
+                    let n1 = e1 - s1;
+
+                    // Compute column width `rem = sum_{r > q} m_r + sum_{u in untouched} |u|`.
+                    let mut rem = 0_usize;
+                    for &(_, _, mr, _, _) in &active_ref[(q_idx + 1)..k_act] {
+                        rem += mr;
+                    }
+                    for &(su, eu) in untouched_ref {
+                        rem += eu - su;
+                    }
+
+                    if rem > 0 {
+                        // Pack `M[A_q, C_q]` into `pin` (`mq x rem`).
+                        let pin_s = &mut pin[..mq * rem];
+                        let pout_s = &mut pout[..mq * rem];
+                        for r_loc in 0..mq {
+                            let row_g = if r_loc < n0 {
+                                s0 + r_loc
+                            } else {
+                                s1 + (r_loc - n0)
+                            };
+                            let src = &mat[row_g * p..];
+                            let dst = &mut pin_s[r_loc * rem..];
+                            let mut off = 0_usize;
+                            for &(ri, rj, _, _, _) in &active_ref[(q_idx + 1)..k_act] {
+                                let (rs0, re0) = blocks_ref[ri];
+                                let (rs1, re1) = blocks_ref[rj];
+                                let rn0 = re0 - rs0;
+                                let rn1 = re1 - rs1;
+                                dst[off..off + rn0].copy_from_slice(&src[rs0..re0]);
+                                off += rn0;
+                                dst[off..off + rn1].copy_from_slice(&src[rs1..re1]);
+                                off += rn1;
+                            }
+                            for &(su, eu) in untouched_ref {
+                                let len = eu - su;
+                                dst[off..off + len].copy_from_slice(&src[su..eu]);
+                                off += len;
+                            }
+                        }
+
+                        // Single BLAS-3 GEMM: `pout_s = Q_q * M[A_q, C_q]` (`mq x rem`).
+                        faer::linalg::matmul::matmul(
+                            faer::MatMut::from_row_major_slice_mut(pout_s, mq, rem),
+                            faer::Accum::Replace,
+                            faer::MatRef::from_row_major_slice(qq, mq, mq),
+                            faer::MatRef::from_row_major_slice(pin_s, mq, rem),
+                            1.0,
+                            faer::Par::Seq,
+                        );
+
+                        // Finish each upper off-diagonal active block `M'_{A_q, A_r} = T_{q,r} Q_r^T`
+                        // and mirror `(M'_{A_q, A_r})^T` into `M_{A_r, A_q}`.
+                        let mut off = 0_usize;
+                        for &(ri, rj, mr, ref qr, _) in &active_ref[(q_idx + 1)..k_act] {
+                            let (rs0, re0) = blocks_ref[ri];
+                            let (rs1, re1) = blocks_ref[rj];
+                            let rn0 = re0 - rs0;
+                            let rn1 = re1 - rs1;
+                            let blk = &mut blk_out[..mq * mr];
+                            let t_sub = faer::MatRef::from_row_major_slice(pout_s, mq, rem)
+                                .subcols(off, mr);
+                            let qr_ref = faer::MatRef::from_row_major_slice(qr, mr, mr);
+                            faer::linalg::matmul::matmul(
+                                faer::MatMut::from_row_major_slice_mut(blk, mq, mr),
+                                faer::Accum::Replace,
+                                t_sub,
+                                qr_ref.transpose(),
+                                1.0,
+                                faer::Par::Seq,
+                            );
+                            // Write `M[A_q, A_r] = blk` (contiguous row slices).
+                            for r_loc in 0..n0 {
+                                let src = &blk[r_loc * mr..];
+                                let dst = &mut mat[(s0 + r_loc) * p..];
+                                dst[rs0..re0].copy_from_slice(&src[..rn0]);
+                                dst[rs1..re1].copy_from_slice(&src[rn0..mr]);
+                            }
+                            for r_loc in 0..n1 {
+                                let src = &blk[(n0 + r_loc) * mr..];
+                                let dst = &mut mat[(s1 + r_loc) * p..];
+                                dst[rs0..re0].copy_from_slice(&src[..rn0]);
+                                dst[rs1..re1].copy_from_slice(&src[rn0..mr]);
+                            }
+                            // Mirror `M[A_r, A_q] = blk^T`.
+                            for c_loc in 0..rn0 {
+                                let dst = &mut mat[(rs0 + c_loc) * p..];
+                                for r_loc in 0..n0 {
+                                    dst[s0 + r_loc] = blk[r_loc * mr + c_loc];
+                                }
+                                for r_loc in 0..n1 {
+                                    dst[s1 + r_loc] = blk[(n0 + r_loc) * mr + c_loc];
+                                }
+                            }
+                            for c_loc in 0..rn1 {
+                                let dst = &mut mat[(rs1 + c_loc) * p..];
+                                let col = rn0 + c_loc;
+                                for r_loc in 0..n0 {
+                                    dst[s0 + r_loc] = blk[r_loc * mr + col];
+                                }
+                                for r_loc in 0..n1 {
+                                    dst[s1 + r_loc] = blk[(n0 + r_loc) * mr + col];
+                                }
+                            }
+                            off += mr;
+                        }
+
+                        // Untouched blocks have `Q_U = I`: `T_{q, U}` is already `M'[A_q, U]`.
+                        for &(su, eu) in untouched_ref {
+                            let len = eu - su;
+                            for r_loc in 0..n0 {
+                                let src = &pout_s[r_loc * rem + off..r_loc * rem + off + len];
+                                mat[(s0 + r_loc) * p + su..(s0 + r_loc) * p + eu]
+                                    .copy_from_slice(src);
+                            }
+                            for r_loc in 0..n1 {
+                                let src = &pout_s
+                                    [(n0 + r_loc) * rem + off..(n0 + r_loc) * rem + off + len];
+                                mat[(s1 + r_loc) * p + su..(s1 + r_loc) * p + eu]
+                                    .copy_from_slice(src);
+                            }
+                            for c_loc in 0..len {
+                                let dst = &mut mat[(su + c_loc) * p..];
+                                let col = off + c_loc;
+                                for r_loc in 0..n0 {
+                                    dst[s0 + r_loc] = pout_s[r_loc * rem + col];
+                                }
+                                for r_loc in 0..n1 {
+                                    dst[s1 + r_loc] = pout_s[(n0 + r_loc) * rem + col];
+                                }
+                            }
+                            off += len;
+                        }
+                    }
+
+                    // Scatter updated diagonal block `M'_{A_q, A_q}` directly from Step A's `sub`.
+                    for r in 0..n0 {
+                        let dst = &mut mat[(s0 + r) * p..];
+                        let row_base = r * mq * n_mats + k;
+                        for c in 0..n0 {
+                            dst[s0 + c] = sub[row_base + c * n_mats];
+                        }
+                        for c in 0..n1 {
+                            dst[s1 + c] = sub[row_base + (n0 + c) * n_mats];
+                        }
+                    }
+                    for r in 0..n1 {
+                        let dst = &mut mat[(s1 + r) * p..];
+                        let row_base = (n0 + r) * mq * n_mats + k;
+                        for c in 0..n0 {
+                            dst[s0 + c] = sub[row_base + c * n_mats];
+                        }
+                        for c in 0..n1 {
+                            dst[s1 + c] = sub[row_base + (n0 + c) * n_mats];
+                        }
+                    }
+                }
+            };
+            if p >= 64 {
+                par_for_each_mut(&mut work, update_one);
+            } else {
+                for (idx, item) in work.iter_mut().enumerate() {
+                    update_one(idx, item);
+                }
+            }
+        }
+        if !rotated_sweep {
+            break;
+        }
+    }
 }
 
 fn rotate_rows(m: &mut [f64], p: usize, i: usize, j: usize, c: f64, s: f64) {
@@ -1696,6 +2135,36 @@ fn matmul_t(a: &[f64], b: &[f64], rows: usize, inner: usize, cols: usize) -> Vec
     out
 }
 
+/// Symmetric `a bᵀ` (`p x p` output known to be symmetric, e.g. `U H Uᵀ`), computing only the
+/// lower triangle via `faer` triangular matmul for `p >= 24` and mirroring to the upper triangle.
+fn matmul_t_sym(a: &[f64], b: &[f64], p: usize, inner: usize) -> Vec<f64> {
+    if p < 24 || p.saturating_mul(inner).saturating_mul(p) < 4096 {
+        return matmul_t(a, b, p, inner, p);
+    }
+    let mut out = vec![0.0_f64; p * p];
+    let a_ref = faer::MatRef::from_row_major_slice(a, p, inner);
+    let b_ref = faer::MatRef::from_row_major_slice(b, p, inner);
+    let out_mut = faer::MatMut::from_row_major_slice_mut(&mut out, p, p);
+    faer::linalg::matmul::triangular::matmul(
+        out_mut,
+        faer::linalg::matmul::triangular::BlockStructure::TriangularLower,
+        faer::Accum::Replace,
+        a_ref,
+        faer::linalg::matmul::triangular::BlockStructure::Rectangular,
+        b_ref.transpose(),
+        faer::linalg::matmul::triangular::BlockStructure::Rectangular,
+        1.0,
+        faer::Par::Seq,
+    );
+    for i in 0..p {
+        for j in 0..i {
+            out[j * p + i] = out[i * p + j];
+        }
+    }
+    out
+}
+
+#[cfg(test)]
 fn transpose(a: &[f64], rows: usize, cols: usize) -> Vec<f64> {
     let mut out = vec![0.0; rows * cols];
     for i in 0..rows {
@@ -2293,6 +2762,125 @@ mod tests {
                 (sd_of(&seen) / sd - 1.0).abs() < 0.1,
                 "{j}: {} {sd}",
                 sd_of(&seen)
+            );
+        }
+    }
+
+    #[test]
+    fn joint_diagonalize_blocked_preserves_orthogonality_congruence_and_determinism() {
+        for &p in &[32_usize, 47, 64, 99] {
+            let n_mats = 8;
+            let mut rng = stream(10_000 + p as u64);
+            // Random orthogonal ground-truth basis `Q` via QR of a Gaussian matrix.
+            let g_mat = faer::Mat::from_fn(p, p, |_, _| rng.normal_f64());
+            let q_faer = g_mat.qr().compute_Q();
+            let mut q_true = vec![0.0_f64; p * p];
+            for i in 0..p {
+                for j in 0..p {
+                    q_true[i * p + j] = q_faer[(i, j)];
+                }
+            }
+            // Build `n_mats` commuting symmetric matrices `M_k = Q^T D_k Q` plus tiny noise.
+            let mut orig_mats: Vec<Vec<f64>> = Vec::with_capacity(n_mats);
+            for _ in 0..n_mats {
+                let diag: Vec<f64> = (0..p).map(|_| rng.normal_f64().abs() + 0.5).collect();
+                let mut dq = q_true.clone();
+                for (i, row) in dq.chunks_exact_mut(p).enumerate() {
+                    for v in row.iter_mut() {
+                        *v *= diag[i];
+                    }
+                }
+                // `Q^T (D Q)` = `matmul_t(Q^T, ...)` -> build directly via `q_true^T * dq`.
+                let mut qt = vec![0.0_f64; p * p];
+                for i in 0..p {
+                    for j in 0..p {
+                        qt[j * p + i] = q_true[i * p + j];
+                    }
+                }
+                let mut m = matmul(&qt, &dq, p, p, p);
+                // Symmetrize exactly.
+                for i in 0..p {
+                    for j in (i + 1)..p {
+                        let v = 0.5 * (m[i * p + j] + m[j * p + i]);
+                        m[i * p + j] = v;
+                        m[j * p + i] = v;
+                    }
+                }
+                orig_mats.push(m);
+            }
+
+            let off_diag_norm = |ms: &[Vec<f64>]| -> f64 {
+                ms.iter()
+                    .map(|m| {
+                        let mut s = 0.0;
+                        for i in 0..p {
+                            for j in 0..p {
+                                if i != j {
+                                    s += m[i * p + j] * m[i * p + j];
+                                }
+                            }
+                        }
+                        s
+                    })
+                    .sum::<f64>()
+                    .sqrt()
+            };
+            let before_off = off_diag_norm(&orig_mats);
+
+            let mut par_mats = orig_mats.clone();
+            let par_basis = joint_diagonalize(&mut par_mats, p);
+
+            let mut ser_mats = orig_mats.clone();
+            let ser_basis =
+                crate::par::with_serial_execution(|| joint_diagonalize(&mut ser_mats, p));
+
+            // 1. Bit-for-bit determinism across serial and parallel execution.
+            assert_eq!(par_basis, ser_basis, "basis must be bit-identical at p={p}");
+            assert_eq!(par_mats, ser_mats, "mats must be bit-identical at p={p}");
+
+            // 2. Strict orthogonality `||B B^T - I||_max < 1e-12`.
+            let bbt = matmul_t(&par_basis, &par_basis, p, p, p);
+            let mut max_orth_err = 0.0_f64;
+            for i in 0..p {
+                for j in 0..p {
+                    let want = if i == j { 1.0 } else { 0.0 };
+                    max_orth_err = max_orth_err.max((bbt[i * p + j] - want).abs());
+                }
+            }
+            assert!(
+                max_orth_err < 1e-12,
+                "orthogonality error {max_orth_err:e} at p={p}"
+            );
+
+            // 3. Exact congruence `||B M_orig B^T - M_final||_max < 1e-11` and symmetry.
+            for (orig, final_m) in orig_mats.iter().zip(&par_mats) {
+                let bm = matmul(&par_basis, orig, p, p, p);
+                let bmbt = matmul_t(&bm, &par_basis, p, p, p);
+                let mut max_cong_err = 0.0_f64;
+                let mut max_sym_err = 0.0_f64;
+                for i in 0..p {
+                    for j in 0..p {
+                        max_cong_err =
+                            max_cong_err.max((bmbt[i * p + j] - final_m[i * p + j]).abs());
+                        max_sym_err =
+                            max_sym_err.max((final_m[i * p + j] - final_m[j * p + i]).abs());
+                    }
+                }
+                assert!(
+                    max_cong_err < 1e-11,
+                    "congruence error {max_cong_err:e} at p={p}"
+                );
+                assert!(
+                    max_sym_err < 1e-14,
+                    "symmetry error {max_sym_err:e} at p={p}"
+                );
+            }
+
+            // 4. Strong off-diagonal reduction on jointly diagonalizable matrices.
+            let after_off = off_diag_norm(&par_mats);
+            assert!(
+                after_off < 1e-2 * before_off,
+                "expected off-diagonal reduction at p={p}: before={before_off:e}, after={after_off:e}"
             );
         }
     }
