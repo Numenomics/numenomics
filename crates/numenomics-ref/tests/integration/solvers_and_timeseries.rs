@@ -455,6 +455,28 @@ fn ode_one_comp_mm_1d_matches_2d_autonomous() {
             &format!("1D vs 2D central conc at t={}", ts[i]),
         );
     }
+
+    // Regression: stiff-initial-transient 2D `one_comp_mm` (`y0 = [1, 1]`, `theta = [1, 0.1, 20]`)
+    // requires scale-aware initial step sizing (fixed `h0 = 0.1` overshoots `K_m + C <= 0` on stage 2).
+    let stiff_ts = vec![0.5, 1.0, 2.0, 5.0];
+    let stiff_sol = eval_ode_kernel(
+        "ode_rk45_one_comp_mm",
+        &[
+            Tensor::from_f64(vec![DimId(1)], vec![2], &[1.0, 1.0]),
+            Tensor::scalar(numenomics_ref::Scalar::Real(0.0)),
+            Tensor::from_f64(vec![DimId(0)], vec![stiff_ts.len()], &stiff_ts),
+            Tensor::from_f64(vec![DimId(2)], vec![3], &[1.0, 0.1, 20.0]),
+        ],
+        SourceSpan::SYNTHETIC,
+    )
+    .expect("2d mm stiff initial transient must succeed")
+    .to_f64_vec(SourceSpan::SYNTHETIC)
+    .expect("2d stiff vals");
+    assert_eq!(stiff_sol.len(), stiff_ts.len() * 2);
+    assert!(
+        stiff_sol.iter().all(|v| v.is_finite() && *v > 0.0),
+        "expected strictly positive finite trajectory, got {stiff_sol:?}"
+    );
 }
 
 #[test]

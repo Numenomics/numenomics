@@ -356,29 +356,167 @@ pub(crate) fn validate_time_grid(t0: f64, ts: &[f64], site: SourceSpan) -> Resul
     Ok(())
 }
 
-/// Adaptive Dormand-Prince RK4(5) (DOPRI5) integrator with Boost.Odeint controlled dense-output
-/// stepping using default tolerances.
+/// Scale-aware adaptive Dormand-Prince RK4(5) (DOPRI5) integrator with FSAL property
+/// used for `ode_rk45_sir`, `ode_rk45_one_comp_mm`, and user-defined symbolic `ode_rk45`.
+#[allow(clippy::too_many_lines)]
 pub(crate) fn solve_dopri5<F>(
     y0: &[f64],
     t0: f64,
     ts: &[f64],
     site: SourceSpan,
-    rhs: F,
+    mut rhs: F,
 ) -> Result<Vec<f64>, Outcome>
 where
     F: FnMut(f64, &[f64], &mut [f64]) -> Result<(), Outcome>,
 {
-    solve_dopri5_boost(
-        y0,
-        y0.len(),
-        t0,
-        ts,
-        RK45_RTOL,
-        RK45_ATOL,
-        RK45_MAX_STEPS,
-        site,
-        rhs,
-    )
+    let n = y0.len();
+    let mut out = Vec::with_capacity(ts.len() * n);
+    if ts.is_empty() {
+        return Ok(out);
+    }
+
+    let mut t = t0;
+    let mut y = y0.to_vec();
+    let mut k1 = vec![0.0_f64; n];
+    let mut k2 = vec![0.0_f64; n];
+    let mut k3 = vec![0.0_f64; n];
+    let mut k4 = vec![0.0_f64; n];
+    let mut k5 = vec![0.0_f64; n];
+    let mut k6 = vec![0.0_f64; n];
+    let mut k7 = vec![0.0_f64; n];
+    let mut y_stage = vec![0.0_f64; n];
+    let mut y_next = vec![0.0_f64; n];
+
+    rhs(t, &y, &mut k1)?;
+    let mut step_size = initial_step_size(&y, &k1, ts[ts.len() - 1] - t0);
+    let mut steps = 0usize;
+
+    for &t_target in ts {
+        if t_target <= t {
+            out.extend_from_slice(&y);
+            continue;
+        }
+        while t < t_target {
+            if steps >= RK45_MAX_STEPS {
+                return Err(Outcome::Fault {
+                    site,
+                    kind: FaultKind::BudgetExceeded,
+                    message: format!("RK45 ODE solver exceeded max steps ({RK45_MAX_STEPS})"),
+                });
+            }
+            let remaining = t_target - t;
+            let step = step_size.min(remaining);
+            if step <= 0.0 {
+                return Err(Outcome::Fault {
+                    site,
+                    kind: FaultKind::DomainError,
+                    message: "RK45 step size underflowed to zero".into(),
+                });
+            }
+
+            dopri5_stages(
+                t,
+                step,
+                &y,
+                &k1,
+                &mut k2,
+                &mut k3,
+                &mut k4,
+                &mut k5,
+                &mut k6,
+                &mut k7,
+                &mut y_stage,
+                &mut y_next,
+                &mut rhs,
+            )?;
+            steps += 1;
+
+            let err_norm = dopri5_error_norm(&y, &y_next, &k1, &k3, &k4, &k5, &k6, &k7, step);
+            let hit_target = (remaining - step).abs() <= f64::EPSILON * t_target.abs().max(1.0);
+
+            if err_norm <= 1.0 && y_next.iter().all(|v| v.is_finite()) {
+                t = if hit_target { t_target } else { t + step };
+                y.copy_from_slice(&y_next);
+                k1.copy_from_slice(&k7);
+                let factor = if err_norm <= 0.0 {
+                    5.0
+                } else {
+                    (0.9 * err_norm.powf(-0.2)).clamp(0.2, 5.0)
+                };
+                if !hit_target {
+                    step_size = step * factor;
+                } else if factor > 1.0 {
+                    step_size = step_size.max(step * factor.min(2.0));
+                }
+            } else {
+                let factor = if err_norm.is_finite() && err_norm > 0.0 {
+                    (0.9 * err_norm.powf(-0.25)).clamp(0.1, 0.5)
+                } else {
+                    0.25
+                };
+                step_size = step * factor;
+                if (t + step_size - t).abs() <= 0.0 {
+                    return Err(Outcome::Fault {
+                        site,
+                        kind: FaultKind::BudgetExceeded,
+                        message: "RK45 step size collapsed below machine precision".into(),
+                    });
+                }
+            }
+        }
+        out.extend_from_slice(&y);
+    }
+
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dopri5_error_norm(
+    y: &[f64],
+    y_next: &[f64],
+    k1: &[f64],
+    k3: &[f64],
+    k4: &[f64],
+    k5: &[f64],
+    k6: &[f64],
+    k7: &[f64],
+    h: f64,
+) -> f64 {
+    let n = y.len();
+    let mut sum_sq = 0.0_f64;
+    for i in 0..n {
+        let err_i = h
+            * ((71.0 / 57_600.0) * k1[i] - (71.0 / 16_695.0) * k3[i] + (71.0 / 1_920.0) * k4[i]
+                - (17_253.0 / 339_200.0) * k5[i]
+                + (22.0 / 525.0) * k6[i]
+                - 0.025 * k7[i]);
+        let scale = RK45_ATOL + RK45_RTOL * y[i].abs().max(y_next[i].abs());
+        let ratio = err_i / scale;
+        sum_sq += ratio * ratio;
+    }
+    #[allow(clippy::cast_precision_loss)]
+    (sum_sq / (n as f64)).sqrt()
+}
+
+fn initial_step_size(y0: &[f64], f0: &[f64], span: f64) -> f64 {
+    let n = y0.len();
+    let mut norm_y = 0.0_f64;
+    let mut norm_f = 0.0_f64;
+    for i in 0..n {
+        let sc = RK45_ATOL + RK45_RTOL * y0[i].abs();
+        norm_y += (y0[i] / sc).powi(2);
+        norm_f += (f0[i] / sc).powi(2);
+    }
+    #[allow(clippy::cast_precision_loss)]
+    let d0 = (norm_y / n as f64).sqrt();
+    #[allow(clippy::cast_precision_loss)]
+    let d1 = (norm_f / n as f64).sqrt();
+    let h0 = if d0 < 1e-5 || d1 < 1e-5 {
+        1e-6 * span.max(1.0)
+    } else {
+        0.01 * (d0 / d1)
+    };
+    h0.clamp(1e-12, span.max(1e-12))
 }
 
 /// Fifth-order Dormand-Prince stage weights (stages 1, 3, 4, 5, 6).
