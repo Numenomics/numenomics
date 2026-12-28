@@ -6,9 +6,11 @@
 //! module and never shares evaluation kernels with the independent `numenomics-ref`
 //! Reference Interpreter.
 
+use crate::logquad_multi_obs::MultiObsBlockDiagElimination;
 use crate::non_center::NonCenterRewrite;
 use crate::plan::{CompiledPlan, CoordinateSpace, resolve_dim_len_checked};
 use crate::runtime::BoundData;
+use numenomics_cert::ObsIndexSpec;
 use numenomics_core::special::{HALF_LN_2PI, LN_PI, lgamma};
 use numenomics_ir::CompiledDensity;
 use numenomics_ir::density_builder::{
@@ -114,6 +116,52 @@ impl NcReconEvaluator {
     }
 }
 
+/// Compiled pure-Rust evaluator for Pass 4 multi-observation affine-Gaussian conditional
+/// moments (`theta -> [(mean_g, sd_g) for each group g of each eliminated block]`).
+#[derive(Debug, Clone)]
+pub(crate) struct MultiObsReconEvaluator {
+    /// `(eliminated_name, offset, group_count)` slices inside `map`'s output vector
+    /// (each group occupies 2 consecutive slots: `[mean_g, sd_g]`).
+    pub(crate) blocks: Vec<(String, usize, usize)>,
+    /// Compiled map from constrained surviving `theta` (`total_c_dim`) to
+    /// flattened `[mean_0, sd_0, mean_1, sd_1, ...]`.
+    pub(crate) map: CompiledVectorMap,
+}
+
+impl MultiObsReconEvaluator {
+    pub(crate) fn eval_moments(
+        &self,
+        theta: &[f64],
+        block_idx: usize,
+    ) -> Result<Vec<(f64, f64)>, String> {
+        if theta.len() != self.map.dim() {
+            return Err(format!(
+                "multi_obs_recon input len {} != expected {}",
+                theta.len(),
+                self.map.dim()
+            ));
+        }
+        let &(ref name, off, group_count) = self
+            .blocks
+            .get(block_idx)
+            .ok_or_else(|| format!("multi-obs block {block_idx} out of range"))?;
+        let mut flat_out = vec![0.0_f64; self.map.out_dim()];
+        self.map.eval(theta, &mut flat_out);
+        let mut moments = Vec::with_capacity(group_count);
+        for g in 0..group_count {
+            let mean = flat_out[off + 2 * g];
+            let sd = flat_out[off + 2 * g + 1];
+            if !mean.is_finite() || !sd.is_finite() || sd <= 0.0 {
+                return Err(format!(
+                    "invalid conditional moments for `{name}[{g}]`: mean={mean}, sd={sd}"
+                ));
+            }
+            moments.push((mean, sd));
+        }
+        Ok(moments)
+    }
+}
+
 /// Result of lowering `plan.post_constrained` (minus certified Pass 3/4/5 factors)
 /// into a batched SIMD [`CompiledDensity`].
 #[derive(Debug, Clone)]
@@ -130,6 +178,9 @@ pub(crate) struct LoweredDensity {
     /// Optional compiled evaluator for Pass 5 non-centered reconstruction and log-Jacobian
     /// (supports nested/plate-indexed `loc` and `scale` expressions).
     pub(crate) nc_recon: Option<NcReconEvaluator>,
+    /// Optional compiled evaluator for Pass 4 multi-observation affine-Gaussian conditional
+    /// moments `(mean_g, sd_g)` (supports arbitrary offsets, slopes, per-group priors, and masks).
+    pub(crate) multi_obs_recon: Option<MultiObsReconEvaluator>,
     pub(crate) total_u_dim: usize,
     pub(crate) total_c_dim: usize,
 }
@@ -351,12 +402,57 @@ pub(crate) fn lower_post_constrained(
         Some(NcReconEvaluator { slices, map })
     };
 
+    // 5c. When Pass 4 multi-observation affine-Gaussian eliminations are present, compile a
+    //     direct constrained-space conditional moments map `theta -> [(mean_g, sd_g)...]`.
+    let multi_obs_recon = if plan.multi_obs_eliminations.is_empty() {
+        None
+    } else {
+        let mut mo_ctx = LowerCtx::new(
+            density,
+            &plan.model,
+            &dim_sizes,
+            data,
+            total_constrained_dim,
+            false,
+        )?;
+        for lv in &lowered_vars {
+            let slots: Vec<Expr> = (lv.c_offset..lv.c_offset + lv.c_len)
+                .map(Expr::slot)
+                .collect();
+            mo_ctx.vars.insert(
+                lv.id,
+                SymTensor::from_vec(lv.dims.clone(), lv.shape.clone(), slots),
+            );
+        }
+        for &idx in &det_topo_order {
+            let dv = &density.deterministic_vars[idx];
+            let _ = mo_ctx.lower_det_var(dv, &nc_by_centered)?;
+        }
+        let mut blocks = Vec::with_capacity(plan.multi_obs_eliminations.len());
+        let mut out_exprs = Vec::new();
+        for elim in &plan.multi_obs_eliminations {
+            let group_count = dim_sizes[&elim.plate_dim];
+            let off = out_exprs.len();
+            let moment_exprs = mo_ctx.lower_multi_obs_moments(elim, data)?;
+            out_exprs.extend(moment_exprs);
+            blocks.push((elim.eliminated_name.clone(), off, group_count));
+        }
+        let map = mo_ctx.builder.finish_vector_map(&out_exprs)?;
+        Some(MultiObsReconEvaluator { blocks, map })
+    };
+
     // 6. Lower EVERY surviving factor not in `claimed_factors` (strict claim-every-factor invariant).
     for f in &density.factors {
         if claimed_factors.contains(&f.id) {
             continue;
         }
         ctx.lower_factor(f)?;
+    }
+
+    // 6b. Lower exact marginalized log-densities for every Pass 4 multi-observation affine-Gaussian
+    //     elimination (filtering missing entries statically at bind time before touching `y`).
+    for elim in &plan.multi_obs_eliminations {
+        ctx.lower_multi_obs_marginal(elim, data)?;
     }
 
     let always_outside_support = ctx.always_outside_support;
@@ -367,6 +463,7 @@ pub(crate) fn lower_post_constrained(
         vars: lowered_vars,
         forward_map,
         nc_recon,
+        multi_obs_recon,
         total_u_dim: total_unconstrained_dim,
         total_c_dim: total_constrained_dim,
     })
@@ -853,6 +950,7 @@ impl<'a> LowerCtx<'a> {
     ) -> Result<Self, String> {
         let mut vars = BTreeMap::new();
         let mut positive_data_vars = BTreeSet::new();
+        let mi_guarded = collect_mi_guarded_data_vars(model);
 
         for dv in &density.data_vars {
             let shape: Vec<usize> = dv.ty.dims.iter().map(|d| dim_sizes[d]).collect();
@@ -922,7 +1020,7 @@ impl<'a> LowerCtx<'a> {
                             raw.len()
                         ));
                     }
-                    if raw.iter().any(|v| !v.is_finite()) {
+                    if !mi_guarded.contains(&dv.id) && raw.iter().any(|v| !v.is_finite()) {
                         return Err(format!("non-finite entry in real data `{}`", dv.name));
                     }
                     if !raw.is_empty() && raw.iter().all(|v| v.is_finite() && *v > 0.0) {
@@ -2845,9 +2943,23 @@ impl<'a> LowerCtx<'a> {
         }
 
         let val_t = self.lower_expr(value_expr)?;
+        if val_t
+            .data
+            .iter()
+            .any(|e| e.as_const().is_some_and(|c| !c.is_finite()))
+        {
+            return Err("non-finite observed value in distribution factor".to_owned());
+        }
         let mut args_t = Vec::with_capacity(arg_exprs.len());
         for &a in arg_exprs {
-            args_t.push(self.lower_expr(a)?);
+            let t = self.lower_expr(a)?;
+            if t.data
+                .iter()
+                .any(|e| e.as_const().is_some_and(|c| !c.is_finite()))
+            {
+                return Err("non-finite constant argument in distribution factor".to_owned());
+            }
+            args_t.push(t);
         }
 
         // Fast direct `FactorKind` emission for unmodified scalar Normal / BernoulliLogit
@@ -4821,4 +4933,303 @@ fn capture_expr_slots(groups: &[&[Expr]]) -> (Vec<Expr>, Vec<Vec<Expr>>) {
         .map(|grp| grp.iter().map(|e| remap_expr_slots(e, &seen)).collect())
         .collect();
     (captured, remapped)
+}
+
+fn collect_mi_guarded_data_vars(model: &Model) -> BTreeSet<VarId> {
+    fn collect_val_var(model: &Model, expr: ExprId, out: &mut BTreeSet<VarId>) {
+        let Some(node) = model.exprs.get(expr) else {
+            return;
+        };
+        match &node.kind {
+            ExprKind::Atom {
+                atom: Atom::Ref(vid),
+                ..
+            } => {
+                if model
+                    .vars
+                    .iter()
+                    .any(|v| v.id == *vid && v.kind == VarKind::Data)
+                {
+                    out.insert(*vid);
+                }
+            }
+            ExprKind::Gather { source, .. } => collect_val_var(model, *source, out),
+            _ => {}
+        }
+    }
+    let mut out = BTreeSet::new();
+    for f in &model.factors {
+        if f.modifier
+            .as_ref()
+            .and_then(DistModifier::missing_indicator)
+            .is_some()
+            && let FactorKind::Dist { value, .. } = &f.kind
+        {
+            collect_val_var(model, *value, &mut out);
+        }
+    }
+    out
+}
+
+struct MultiObsTermExprs {
+    y: Expr,
+    offset: Expr,
+    slope: Expr,
+    scale: Expr,
+}
+
+impl LowerCtx<'_> {
+    /// Collects per-group observed `(y, offset, slope, scale)` tuples for `elim`, filtering out
+    /// missing entries statically at bind time BEFORE ever reading `y[i]` (100% NaN-safe).
+    #[allow(clippy::too_many_lines)]
+    fn collect_multi_obs_by_group(
+        &mut self,
+        elim: &MultiObsBlockDiagElimination,
+        data: &BoundData,
+    ) -> Result<Vec<Vec<MultiObsTermExprs>>, String> {
+        let group_count = self.dim_sizes[&elim.plate_dim];
+        let mut per_group: Vec<Vec<MultiObsTermExprs>> =
+            (0..group_count).map(|_| Vec::new()).collect();
+
+        for obs in &elim.obs_factors {
+            let (obs_plate, group_idx): (DimId, Vec<usize>) = match &obs.obs_index {
+                ObsIndexSpec::DirectPlate => (elim.plate_dim, (0..group_count).collect()),
+                ObsIndexSpec::IndexedMap { obs_dim, .. } => {
+                    let obs_count = self.dim_sizes[obs_dim];
+                    let im_name = obs
+                        .index_map_name
+                        .as_deref()
+                        .ok_or_else(|| "missing index map name".to_owned())?;
+                    let raw_idx = data
+                        .ints
+                        .get(im_name)
+                        .ok_or_else(|| format!("missing index map data `{im_name}`"))?;
+                    if raw_idx.len() != obs_count {
+                        return Err(format!(
+                            "index map `{im_name}` len {} != {obs_count}",
+                            raw_idx.len()
+                        ));
+                    }
+                    let mut mapped = Vec::with_capacity(obs_count);
+                    for &g in raw_idx {
+                        let gu = usize::try_from(g)
+                            .ok()
+                            .filter(|&v| v < group_count)
+                            .ok_or_else(|| {
+                                format!(
+                                    "IndexMap `{im_name}` entry {g} out of bounds for `{}` (size {group_count})",
+                                    elim.plate_dim_name
+                                )
+                            })?;
+                        mapped.push(gu);
+                    }
+                    (*obs_dim, mapped)
+                }
+            };
+            let obs_count = group_idx.len();
+            let y_raw = data
+                .reals
+                .get(&obs.obs_var_name)
+                .ok_or_else(|| format!("missing observed data `{}`", obs.obs_var_name))?;
+            if y_raw.len() != obs_count {
+                return Err(format!(
+                    "observed `{}` len {} != plate dim `{}` len {obs_count}",
+                    obs.obs_var_name,
+                    y_raw.len(),
+                    obs.obs_dim_name
+                ));
+            }
+
+            let prev_idx = self.plate_indices.get(&obs_plate).copied();
+            for (i, &g) in group_idx.iter().enumerate() {
+                self.plate_indices.insert(obs_plate, i);
+                // CRITICAL SOUNDNESS: evaluate `| mi(mask)` FIRST and skip missing entries
+                // before ever touching `y_raw[i]` (which may be `NaN`!).
+                if let Some(mask_expr) = obs.missing_mask {
+                    let m = self.lower_expr(mask_expr)?;
+                    let mv = m
+                        .as_scalar()?
+                        .as_const()
+                        .ok_or_else(|| "dynamic `mi(...)` indicator is unsupported".to_owned())?;
+                    if mv != 0.0 {
+                        continue;
+                    }
+                }
+
+                let yi = y_raw[i];
+                if !yi.is_finite() {
+                    return Err(format!(
+                        "non-finite observed `{}` at index {i}: {yi}",
+                        obs.obs_var_name
+                    ));
+                }
+                let offset_expr = match obs.offset {
+                    Some(off) => self.lower_expr(off)?.as_scalar()?.clone(),
+                    None => Expr::c(0.0),
+                };
+                let slope_raw = match obs.slope {
+                    Some(sl) => self.lower_expr(sl)?.as_scalar()?.clone(),
+                    None => Expr::c(1.0),
+                };
+                let slope_expr = if obs.negate_slope {
+                    -slope_raw
+                } else {
+                    slope_raw
+                };
+                let scale_expr = self.lower_expr(obs.obs_sd)?.as_scalar()?.clone();
+                if let Some(c) = scale_expr.as_const()
+                    && (c <= 0.0 || !c.is_finite())
+                {
+                    return Err(format!(
+                        "observation sd must be strictly positive and finite, got {c}"
+                    ));
+                }
+                per_group[g].push(MultiObsTermExprs {
+                    y: Expr::c(yi),
+                    offset: offset_expr,
+                    slope: slope_expr,
+                    scale: scale_expr,
+                });
+            }
+            if let Some(old) = prev_idx {
+                self.plate_indices.insert(obs_plate, old);
+            } else {
+                self.plate_indices.remove(&obs_plate);
+            }
+        }
+        Ok(per_group)
+    }
+
+    /// Lowers the exact marginalized log-density for a Pass 4 multi-observation affine-Gaussian
+    /// elimination into `self.builder`.
+    ///
+    /// Matches `NumenomicsPPL.logQuad_multiObsMasked_blockDiag_sound`:
+    /// - All-missing group (`per_group[g].is_empty()`): exact marginal contribution `0.0`.
+    /// - Observed group: centered around `mu_g`:
+    ///   `logp_g = 0.5 * (tau^2 * r^2 / (1 + tau^2 * W) - ln(1 + tau^2 * W) - Q) - D`.
+    #[allow(clippy::too_many_lines)]
+    fn lower_multi_obs_marginal(
+        &mut self,
+        elim: &MultiObsBlockDiagElimination,
+        data: &BoundData,
+    ) -> Result<(), String> {
+        let per_group = self.collect_multi_obs_by_group(elim, data)?;
+        let prev_idx = self.plate_indices.get(&elim.plate_dim).copied();
+
+        for (g, obs_list) in per_group.into_iter().enumerate() {
+            self.plate_indices.insert(elim.plate_dim, g);
+            let tau_g = self.lower_expr(elim.prior_sd)?.as_scalar()?.clone();
+            if let Some(c) = tau_g.as_const()
+                && (c <= 0.0 || !c.is_finite())
+            {
+                return Err(format!(
+                    "prior sd must be strictly positive and finite, got {c}"
+                ));
+            }
+            if obs_list.is_empty() {
+                // All observations for group `g` are missing: prior integrates identically to 1
+                // (marginal log-density contribution = 0.0).
+                continue;
+            }
+            let mu_g = self.lower_expr(elim.prior_mean)?.as_scalar()?.clone();
+            let mu_b = self.builder.bind(&mu_g)?;
+            let tau_b = self.builder.bind(&tau_g)?;
+            let tau2 = self.builder.bind(&(tau_b.clone() * tau_b))?;
+
+            let mut w_terms = Vec::with_capacity(obs_list.len());
+            let mut r_terms = Vec::with_capacity(obs_list.len());
+            let mut q_terms = Vec::with_capacity(obs_list.len());
+            let mut d_terms = Vec::with_capacity(obs_list.len());
+
+            for term in obs_list {
+                let scale_b = self.builder.bind(&term.scale)?;
+                let inv_var = self
+                    .builder
+                    .bind(&(Expr::c(1.0) / (scale_b.clone() * scale_b.clone())))?;
+                let slope_b = self.builder.bind(&term.slope)?;
+                let resid = self
+                    .builder
+                    .bind(&(term.y - term.offset - slope_b.clone() * mu_b.clone()))?;
+                let slope_inv_var = self.builder.bind(&(slope_b.clone() * inv_var.clone()))?;
+
+                w_terms.push(slope_b * slope_inv_var.clone());
+                r_terms.push(slope_inv_var * resid.clone());
+                q_terms.push(resid.clone() * resid * inv_var);
+                d_terms.push(scale_b.ln() + Expr::c(HALF_LN_2PI));
+            }
+
+            let w_g = self.builder.bind(&sum_exprs(w_terms))?;
+            let r_g = self.builder.bind(&sum_exprs(r_terms))?;
+            let q_g = sum_exprs(q_terms);
+            let d_g = sum_exprs(d_terms);
+
+            let spread = self.builder.bind(&(tau2.clone() * w_g))?;
+            let one_plus_spread = self.builder.bind(&(Expr::c(1.0) + spread.clone()))?;
+            let logp_g = Expr::c(0.5)
+                * (tau2 * r_g.clone() * r_g / one_plus_spread - spread.apply(UnOp::Ln1p) - q_g)
+                - d_g;
+            self.builder.add_log_density(&logp_g)?;
+        }
+
+        if let Some(old) = prev_idx {
+            self.plate_indices.insert(elim.plate_dim, old);
+        } else {
+            self.plate_indices.remove(&elim.plate_dim);
+        }
+        Ok(())
+    }
+
+    /// Lowers exact conditional Gaussian posterior moments `(mean_g, sd_g)` for each group
+    /// `g in 0..G` into `self.builder` for [`MultiObsReconEvaluator`].
+    fn lower_multi_obs_moments(
+        &mut self,
+        elim: &MultiObsBlockDiagElimination,
+        data: &BoundData,
+    ) -> Result<Vec<Expr>, String> {
+        let per_group = self.collect_multi_obs_by_group(elim, data)?;
+        let prev_idx = self.plate_indices.get(&elim.plate_dim).copied();
+        let mut out = Vec::with_capacity(per_group.len() * 2);
+
+        for (g, obs_list) in per_group.into_iter().enumerate() {
+            self.plate_indices.insert(elim.plate_dim, g);
+            let mu_g = self.lower_expr(elim.prior_mean)?.as_scalar()?.clone();
+            let tau_g = self.lower_expr(elim.prior_sd)?.as_scalar()?.clone();
+            if obs_list.is_empty() {
+                // Exact prior conditional N(mu_g, tau_g^2) when all observations are missing.
+                out.push(mu_g);
+                out.push(tau_g);
+                continue;
+            }
+            let tau_b = self.builder.bind(&tau_g)?;
+            let tau2 = self.builder.bind(&(tau_b.clone() * tau_b.clone()))?;
+
+            let mut w_terms = Vec::with_capacity(obs_list.len());
+            let mut eta_obs_terms = Vec::with_capacity(obs_list.len());
+            for term in obs_list {
+                let scale_b = self.builder.bind(&term.scale)?;
+                let inv_var = self
+                    .builder
+                    .bind(&(Expr::c(1.0) / (scale_b.clone() * scale_b)))?;
+                let slope_b = self.builder.bind(&term.slope)?;
+                let slope_inv_var = self.builder.bind(&(slope_b.clone() * inv_var))?;
+                w_terms.push(slope_b * slope_inv_var.clone());
+                eta_obs_terms.push(slope_inv_var * (term.y - term.offset));
+            }
+
+            let w_g = sum_exprs(w_terms);
+            let eta_obs_g = sum_exprs(eta_obs_terms);
+            let one_plus_spread = self.builder.bind(&(Expr::c(1.0) + tau2.clone() * w_g))?;
+            let mean_g = (mu_g + tau2 * eta_obs_g) / one_plus_spread.clone();
+            let sd_g = tau_b / one_plus_spread.sqrt();
+            out.push(mean_g);
+            out.push(sd_g);
+        }
+
+        if let Some(old) = prev_idx {
+            self.plate_indices.insert(elim.plate_dim, old);
+        } else {
+            self.plate_indices.remove(&elim.plate_dim);
+        }
+        Ok(out)
+    }
 }

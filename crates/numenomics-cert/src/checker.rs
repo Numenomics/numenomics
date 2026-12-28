@@ -3,15 +3,18 @@
 
 use crate::cert::{
     CertWitness, FpStabilizeWitness, HmmMarginalWitness, KERNEL_LOGQUAD_COND_LINEAR,
-    KERNEL_LOGQUAD_COND_PREC, KERNEL_LOGQUAD_MV_COND_LINEAR, KERNEL_LOGQUAD_MV_COND_PREC,
-    KERNEL_LOGQUAD_NC_COND_LINEAR, KERNEL_LOGQUAD_NC_COND_PREC, KERNEL_LOGQUAD_NC_MV_COND_LINEAR,
-    KERNEL_LOGQUAD_NC_MV_COND_PREC, LogQuadBlockDiagMvWitness, LogQuadBlockDiagWitness,
-    LogQuadNonCenteredBlockDiagMvWitness, LogQuadNonCenteredBlockDiagWitness, NonCenterWitness,
-    ObsIndexSpec, RULE_FP_STABILIZE, RULE_HMM_MARGINAL, RULE_LOGQUAD_BLOCK_DIAG,
-    RULE_LOGQUAD_BLOCK_DIAG_MV, RULE_LOGQUAD_NC_BLOCK_DIAG, RULE_LOGQUAD_NC_BLOCK_DIAG_MV,
-    RULE_NON_CENTER, RewriteCertificate, THEOREM_FP_STABILIZE, THEOREM_HMM_MARGINAL,
-    THEOREM_LOGQUAD_BLOCK_DIAG, THEOREM_LOGQUAD_BLOCK_DIAG_MV, THEOREM_LOGQUAD_NC_BLOCK_DIAG,
-    THEOREM_LOGQUAD_NC_BLOCK_DIAG_MV, THEOREM_NON_CENTER,
+    KERNEL_LOGQUAD_COND_PREC, KERNEL_LOGQUAD_MULTI_OBS_COND_LINEAR,
+    KERNEL_LOGQUAD_MULTI_OBS_COND_PREC, KERNEL_LOGQUAD_MULTI_OBS_MARGINAL,
+    KERNEL_LOGQUAD_MV_COND_LINEAR, KERNEL_LOGQUAD_MV_COND_PREC, KERNEL_LOGQUAD_NC_COND_LINEAR,
+    KERNEL_LOGQUAD_NC_COND_PREC, KERNEL_LOGQUAD_NC_MV_COND_LINEAR, KERNEL_LOGQUAD_NC_MV_COND_PREC,
+    LogQuadBlockDiagMvWitness, LogQuadBlockDiagWitness, LogQuadMultiObsBlockDiagWitness,
+    LogQuadNonCenteredBlockDiagMvWitness, LogQuadNonCenteredBlockDiagWitness,
+    MultiObsFactorWitness, NonCenterWitness, ObsIndexSpec, RULE_FP_STABILIZE, RULE_HMM_MARGINAL,
+    RULE_LOGQUAD_BLOCK_DIAG, RULE_LOGQUAD_BLOCK_DIAG_MV, RULE_LOGQUAD_MULTI_OBS_BLOCK_DIAG,
+    RULE_LOGQUAD_NC_BLOCK_DIAG, RULE_LOGQUAD_NC_BLOCK_DIAG_MV, RULE_NON_CENTER, RewriteCertificate,
+    THEOREM_FP_STABILIZE, THEOREM_HMM_MARGINAL, THEOREM_LOGQUAD_BLOCK_DIAG,
+    THEOREM_LOGQUAD_BLOCK_DIAG_MV, THEOREM_LOGQUAD_MULTI_OBS_BLOCK_DIAG,
+    THEOREM_LOGQUAD_NC_BLOCK_DIAG, THEOREM_LOGQUAD_NC_BLOCK_DIAG_MV, THEOREM_NON_CENTER,
 };
 use crate::fp::{
     bitwise_eq_tainted_exprs, expr_kind_bits_eq, map_expr_children, map_factor_exprs, zip_children,
@@ -19,10 +22,10 @@ use crate::fp::{
 };
 use crate::tono::{block_diag_precision_obligation, replay_tono_cert};
 use numenomics_model::{
-    Atom, Constrained, Density, DimId, DimKind, DistFamily, Dtype, ExprId, ExprKind, Factor,
-    FactorKind, FactorRole, LinOp, Literal, MapOp, Support, VarId, VarKind,
+    Atom, Constrained, Density, DimId, DimKind, DistFamily, DistModifier, Dtype, ExprId, ExprKind,
+    Factor, FactorKind, FactorRole, LinOp, Literal, MapOp, Support, VarId, VarKind,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use thiserror::Error;
 
 /// Deterministic certificate rejection reason.
@@ -108,6 +111,7 @@ pub enum CertError {
 /// # Errors
 /// Returns a deterministic [`CertError`] if any hash, digest, side-condition,
 /// exhaustiveness invariant, or positivity proof fails.
+#[allow(clippy::too_many_lines)]
 pub fn verify_certificate(
     pre: &Density<Constrained>,
     post: &Density<Constrained>,
@@ -211,6 +215,17 @@ pub fn verify_certificate(
                 });
             }
             verify_logquad_nc_block_diag_mv(pre, post, w)
+        }
+        CertWitness::LogQuadMultiObsBlockDiag(w) => {
+            if cert.rule_id != RULE_LOGQUAD_MULTI_OBS_BLOCK_DIAG
+                || cert.theorem != THEOREM_LOGQUAD_MULTI_OBS_BLOCK_DIAG
+            {
+                return Err(CertError::UnknownTheorem {
+                    rule: cert.rule_id.clone(),
+                    theorem: cert.theorem.clone(),
+                });
+            }
+            verify_logquad_multi_obs_block_diag(pre, post, w)
         }
     }
 }
@@ -599,6 +614,782 @@ fn verify_logquad_block_diag(
     verify_centered_1d_reconstruct_exprs(post, w)?;
 
     Ok(())
+}
+
+/// Verifies Pass 4 1D multi-observation affine-Gaussian + `Stage::Data` `| mi(mask)`
+/// block-diagonal elimination (`NumenomicsPPL.logQuad_multiObsMasked_blockDiag_sound`).
+#[allow(clippy::too_many_lines)]
+fn verify_logquad_multi_obs_block_diag(
+    pre: &Density<Constrained>,
+    post: &Density<Constrained>,
+    w: &LogQuadMultiObsBlockDiagWitness,
+) -> Result<(), CertError> {
+    // 1. Eliminated variable is an unconstrained real vector over `[plate_dim]`.
+    let elim = pre
+        .state_vars
+        .iter()
+        .find(|v| v.id == w.eliminated_var)
+        .ok_or_else(|| {
+            CertError::InvalidEliminatedVar(w.eliminated_var, "not in pre.state_vars".into())
+        })?;
+    if elim.ty.dtype != Dtype::Real
+        || elim.ty.support != Support::Real
+        || elim.ty.dims != [w.plate_dim]
+    {
+        return Err(CertError::InvalidEliminatedVar(
+            w.eliminated_var,
+            "must be Real[plate_dim] with unconstrained Support::Real".into(),
+        ));
+    }
+
+    // 2. Post state variables equal `pre.state_vars \ {eliminated_var}`, and dims/data/det vars are unchanged.
+    let expected_post_vars: Vec<_> = pre
+        .state_vars
+        .iter()
+        .filter(|v| v.id != w.eliminated_var)
+        .cloned()
+        .collect();
+    if post.state_vars != expected_post_vars {
+        return Err(CertError::SurvivingStateMismatch);
+    }
+    if post.dims != pre.dims
+        || post.data_vars != pre.data_vars
+        || post.deterministic_vars != pre.deterministic_vars
+    {
+        return Err(CertError::InvalidPostFactors(
+            "multi-obs elimination must preserve dims, data_vars, and deterministic_vars".into(),
+        ));
+    }
+
+    // 3. Prior factor matches unmodified `plate g in plate_dim { alpha[g] ~ normal(prior_mean, prior_sd) }`.
+    let prior = find_factor(&pre.factors, w.prior_factor_id)
+        .ok_or_else(|| CertError::InvalidPriorFactor("prior factor not found".into()))?;
+    match &prior.kind {
+        FactorKind::Dist {
+            family: DistFamily::Normal,
+            value,
+            args,
+            role: FactorRole::Latent,
+        } if prior.modifier.is_none()
+            && prior.plates == [w.plate_dim]
+            && args.as_slice() == [w.prior_mean, w.prior_sd]
+            && is_plate_gather(pre, *value, w.eliminated_var, w.plate_dim) => {}
+        _ => {
+            return Err(CertError::InvalidPriorFactor(
+                "must be unmodified Latent Normal over Gather(eliminated_var, plate_dim, PlateIndex)"
+                    .into(),
+            ));
+        }
+    }
+
+    if expr_refs_var(pre, w.prior_mean, w.eliminated_var)
+        || expr_refs_var(pre, w.prior_sd, w.eliminated_var)
+    {
+        return Err(CertError::LeakedVariableReference(w.eliminated_var));
+    }
+    if !expr_plate_indices_subset(pre, w.prior_mean, w.plate_dim)
+        || !expr_plate_indices_subset(pre, w.prior_sd, w.plate_dim)
+    {
+        return Err(CertError::InvalidPriorFactor(
+            "prior mean/sd references a plate index outside plate_dim".into(),
+        ));
+    }
+    if !is_algebraically_positive(pre, w.prior_sd) {
+        return Err(CertError::UnprovedPositiveDefiniteness(w.prior_sd));
+    }
+
+    // 4. Preserve pre.exprs first so any fresh composite offset exprs in post.exprs can be verified.
+    ensure_exprs_preserved(pre, post)?;
+
+    // 5. Verify M >= 1 distinct affine-Gaussian observation factors with optional Stage::Data `| mi(mask)`.
+    if w.obs_factors.is_empty() {
+        return Err(CertError::InvalidObsFactor(
+            "multi-obs elimination requires at least one observation factor".into(),
+        ));
+    }
+    let mut claimed_factor_ids = BTreeSet::new();
+    claimed_factor_ids.insert(w.prior_factor_id);
+    for obs_w in &w.obs_factors {
+        if !claimed_factor_ids.insert(obs_w.factor_id) {
+            return Err(CertError::InvalidObsFactor(format!(
+                "duplicate or colliding factor id {:?} in obs_factors",
+                obs_w.factor_id
+            )));
+        }
+        let obs = find_factor(&pre.factors, obs_w.factor_id)
+            .ok_or_else(|| CertError::InvalidObsFactor("obs factor not found".into()))?;
+        let obs_plate = match obs_w.obs_index {
+            ObsIndexSpec::DirectPlate => w.plate_dim,
+            ObsIndexSpec::IndexedMap { obs_dim, .. } => obs_dim,
+        };
+        if !pre
+            .data_vars
+            .iter()
+            .any(|v| v.id == obs_w.obs_var && v.ty.dtype == Dtype::Real && v.ty.dims == [obs_plate])
+        {
+            return Err(CertError::InvalidObsFactor(
+                "obs_var must be Real[obs_plate] in data_vars (not a parameter)".into(),
+            ));
+        }
+        if let ObsIndexSpec::IndexedMap {
+            obs_dim,
+            index_map_var,
+        } = obs_w.obs_index
+            && !pre.data_vars.iter().any(|v| {
+                v.id == index_map_var
+                    && v.ty.dtype == Dtype::Index(w.plate_dim)
+                    && v.ty.dims == [obs_dim]
+            })
+        {
+            return Err(CertError::InvalidObsFactor(
+                "index_map_var must be Index(plate_dim)[obs_dim] in data_vars".into(),
+            ));
+        }
+
+        // Modifier check: strictly None or single `DistModifier::Mi { is_missing }` with Stage::Data mask.
+        match (obs_w.missing_mask, &obs.modifier) {
+            (None, None) => {}
+            (Some(mask_expr), Some(DistModifier::Mi { is_missing }))
+                if *is_missing == mask_expr =>
+            {
+                if expr_refs_var(pre, mask_expr, w.eliminated_var) {
+                    return Err(CertError::LeakedVariableReference(w.eliminated_var));
+                }
+                if !is_strictly_data_mask(pre, mask_expr, obs_plate) {
+                    return Err(CertError::InvalidObsFactor(
+                        "missing_mask must be strictly Stage::Data (Bool/Int, no state_vars, no foreign plate indices)"
+                            .into(),
+                    ));
+                }
+            }
+            _ => {
+                return Err(CertError::InvalidObsFactor(
+                    "observation factor may carry at most a single Stage::Data `| mi(mask)` modifier (no trunc/cens/weight/chain)"
+                        .into(),
+                ));
+            }
+        }
+
+        if obs.plates != [obs_plate] {
+            return Err(CertError::InvalidObsFactor(
+                "observation factor plates must match [obs_plate]".into(),
+            ));
+        }
+        let FactorKind::Dist {
+            family: DistFamily::Normal,
+            value,
+            args,
+            role: FactorRole::Observed,
+        } = &obs.kind
+        else {
+            return Err(CertError::InvalidObsFactor(
+                "observation factor must be Observed Normal".into(),
+            ));
+        };
+        if args.len() != 2
+            || args[1] != obs_w.obs_sd
+            || !is_plate_gather(pre, *value, obs_w.obs_var, obs_plate)
+        {
+            return Err(CertError::InvalidObsFactor(
+                "observation factor must target Gather(obs_var, obs_plate, PlateIndex) with certified obs_sd"
+                    .into(),
+            ));
+        }
+        if !matches_multi_obs_affine_mean(pre, post, args[0], w, obs_w) {
+            return Err(CertError::InvalidObsFactor(
+                "observation mean does not match certified affine form `offset ± slope * var[idx]`"
+                    .into(),
+            ));
+        }
+        if obs_w
+            .offset
+            .is_some_and(|e| expr_refs_var(post, e, w.eliminated_var))
+            || obs_w
+                .slope
+                .is_some_and(|e| expr_refs_var(pre, e, w.eliminated_var))
+            || expr_refs_var(pre, obs_w.obs_sd, w.eliminated_var)
+        {
+            return Err(CertError::LeakedVariableReference(w.eliminated_var));
+        }
+        if obs_w
+            .offset
+            .is_some_and(|e| !expr_plate_indices_subset(post, e, obs_plate))
+            || obs_w
+                .slope
+                .is_some_and(|e| !expr_plate_indices_subset(pre, e, obs_plate))
+            || !expr_plate_indices_subset(pre, obs_w.obs_sd, obs_plate)
+        {
+            return Err(CertError::InvalidObsFactor(
+                "offset/slope/obs_sd references a plate index outside obs_plate".into(),
+            ));
+        }
+        if !is_algebraically_positive(pre, obs_w.obs_sd) {
+            return Err(CertError::UnprovedPositiveDefiniteness(obs_w.obs_sd));
+        }
+    }
+
+    // 6. Exhaustiveness: eliminated_var may not appear in support bounds, deterministics, or any other factor.
+    if support_bounds_ref_var(pre, w.eliminated_var) {
+        return Err(CertError::LeakedVariableReference(w.eliminated_var));
+    }
+    for dv in &pre.deterministic_vars {
+        if dv
+            .init
+            .is_some_and(|e| expr_refs_var(pre, e, w.eliminated_var))
+        {
+            return Err(CertError::LeakedVariableReference(w.eliminated_var));
+        }
+    }
+    for factor in &pre.factors {
+        if !claimed_factor_ids.contains(&factor.id)
+            && factor_refs_var(pre, factor, w.eliminated_var)
+        {
+            return Err(CertError::LeakedVariableReference(w.eliminated_var));
+        }
+    }
+
+    // 7. Post factors equal surviving pre factors plus the certified fresh marginal factor.
+    ensure_fresh_factor_id(pre, w.marginal_factor_id, "marginal_factor_id")?;
+    let surviving_pre: Vec<_> = pre
+        .factors
+        .iter()
+        .filter(|f| !claimed_factor_ids.contains(&f.id))
+        .collect();
+    if post.factors.len() != surviving_pre.len() + 1 {
+        return Err(CertError::InvalidPostFactors(
+            "post.factors count mismatch".into(),
+        ));
+    }
+    for f in surviving_pre {
+        if !post.factors.iter().any(|pf| pf == f) {
+            return Err(CertError::InvalidPostFactors(format!(
+                "surviving factor {:?} missing or altered in post",
+                f.id
+            )));
+        }
+    }
+    let marginal = find_factor(&post.factors, w.marginal_factor_id).ok_or_else(|| {
+        CertError::InvalidPostFactors("marginal_factor_id not found in post.factors".into())
+    })?;
+    if !marginal.plates.is_empty() || marginal.modifier.is_some() {
+        return Err(CertError::InvalidPostFactors(
+            "marginal factor must be unmodified with empty plates".into(),
+        ));
+    }
+    let FactorKind::Potential {
+        expr: marg_expr, ..
+    } = &marginal.kind
+    else {
+        return Err(CertError::InvalidPostFactors(
+            "marginal factor must be a Potential".into(),
+        ));
+    };
+
+    verify_multi_obs_marginal_and_reconstruct_exprs(post, *marg_expr, w)?;
+    if factor_refs_var(post, marginal, w.eliminated_var) {
+        return Err(CertError::LeakedVariableReference(w.eliminated_var));
+    }
+
+    Ok(())
+}
+
+fn is_const_bool(d: &Density<Constrained>, expr: ExprId, expected: bool) -> bool {
+    d.exprs.get(expr).is_some_and(|node| {
+        matches!(
+            &node.kind,
+            ExprKind::Atom {
+                atom: Atom::Const(Literal::Bool(b)),
+                dims,
+            } if *b == expected && dims.is_empty()
+        )
+    })
+}
+
+#[allow(clippy::too_many_lines)]
+fn verify_multi_obs_marginal_and_reconstruct_exprs(
+    post: &Density<Constrained>,
+    marg_expr: ExprId,
+    w: &LogQuadMultiObsBlockDiagWitness,
+) -> Result<(), CertError> {
+    let check_obs_tuple = |args: &[ExprId], cursor: &mut usize, obs_w: &MultiObsFactorWitness| {
+        let idx_var = match obs_w.obs_index {
+            ObsIndexSpec::DirectPlate => None,
+            ObsIndexSpec::IndexedMap { index_map_var, .. } => Some(index_map_var),
+        };
+        let need = 6 + usize::from(idx_var.is_some());
+        if *cursor + need > args.len() {
+            return false;
+        }
+        let ok = is_direct_var_ref(post, args[*cursor], obs_w.obs_var)
+            && matches_opt_expr_or_const(post, args[*cursor + 1], obs_w.offset, 0.0)
+            && matches_opt_expr_or_const(post, args[*cursor + 2], obs_w.slope, 1.0)
+            && is_const_bool(post, args[*cursor + 3], obs_w.negate_slope)
+            && args[*cursor + 4] == obs_w.obs_sd
+            && match obs_w.missing_mask {
+                Some(mask) => args[*cursor + 5] == mask,
+                None => is_const_bool(post, args[*cursor + 5], false),
+            }
+            && idx_var.is_none_or(|iv| is_direct_var_ref(post, args[*cursor + 6], iv));
+        *cursor += need;
+        ok
+    };
+
+    let valid_marg = post.exprs.get(marg_expr).is_some_and(|node| {
+        let ExprKind::Call { kernel, args } = &node.kind else {
+            return false;
+        };
+        if kernel.0 != KERNEL_LOGQUAD_MULTI_OBS_MARGINAL
+            || args.len() < 2
+            || args[0] != w.prior_mean
+            || args[1] != w.prior_sd
+        {
+            return false;
+        }
+        let mut cur = 2;
+        for obs_w in &w.obs_factors {
+            if !check_obs_tuple(args, &mut cur, obs_w) {
+                return false;
+            }
+        }
+        cur == args.len()
+    });
+    if !valid_marg {
+        return Err(CertError::InvalidPostFactors(format!(
+            "marginal potential must call `{KERNEL_LOGQUAD_MULTI_OBS_MARGINAL}` with canonical witness args"
+        )));
+    }
+
+    let valid_prec = post.exprs.get(w.reconstruct_precision).is_some_and(|node| {
+        let ExprKind::Call { kernel, args } = &node.kind else {
+            return false;
+        };
+        if kernel.0 != KERNEL_LOGQUAD_MULTI_OBS_COND_PREC
+            || args.is_empty()
+            || args[0] != w.prior_sd
+        {
+            return false;
+        }
+        let mut cur = 1;
+        for obs_w in &w.obs_factors {
+            let idx_var = match obs_w.obs_index {
+                ObsIndexSpec::DirectPlate => None,
+                ObsIndexSpec::IndexedMap { index_map_var, .. } => Some(index_map_var),
+            };
+            let need = 3 + usize::from(idx_var.is_some());
+            if cur + need > args.len() {
+                return false;
+            }
+            let ok = matches_opt_expr_or_const(post, args[cur], obs_w.slope, 1.0)
+                && args[cur + 1] == obs_w.obs_sd
+                && match obs_w.missing_mask {
+                    Some(mask) => args[cur + 2] == mask,
+                    None => is_const_bool(post, args[cur + 2], false),
+                }
+                && idx_var.is_none_or(|iv| is_direct_var_ref(post, args[cur + 3], iv));
+            if !ok {
+                return false;
+            }
+            cur += need;
+        }
+        cur == args.len()
+    });
+    if !valid_prec {
+        return Err(CertError::InvalidPostFactors(format!(
+            "reconstruct_precision must call `{KERNEL_LOGQUAD_MULTI_OBS_COND_PREC}` with canonical witness args"
+        )));
+    }
+
+    let valid_lin = post.exprs.get(w.reconstruct_linear).is_some_and(|node| {
+        let ExprKind::Call { kernel, args } = &node.kind else {
+            return false;
+        };
+        if kernel.0 != KERNEL_LOGQUAD_MULTI_OBS_COND_LINEAR
+            || args.len() < 2
+            || args[0] != w.prior_mean
+            || args[1] != w.prior_sd
+        {
+            return false;
+        }
+        let mut cur = 2;
+        for obs_w in &w.obs_factors {
+            if !check_obs_tuple(args, &mut cur, obs_w) {
+                return false;
+            }
+        }
+        cur == args.len()
+    });
+    if !valid_lin {
+        return Err(CertError::InvalidPostFactors(format!(
+            "reconstruct_linear must call `{KERNEL_LOGQUAD_MULTI_OBS_COND_LINEAR}` with canonical witness args"
+        )));
+    }
+
+    for &expr in &[w.reconstruct_precision, w.reconstruct_linear] {
+        if expr_refs_var(post, expr, w.eliminated_var) {
+            return Err(CertError::LeakedVariableReference(w.eliminated_var));
+        }
+    }
+    Ok(())
+}
+
+/// Checks that every `Atom::PlateIndex` reachable in `expr` (including through deterministic
+/// bindings) is either `allowed_plate` or bound by an enclosing `Reduce`.
+fn expr_plate_indices_subset(d: &Density<Constrained>, expr: ExprId, allowed_plate: DimId) -> bool {
+    fn walk(
+        d: &Density<Constrained>,
+        expr: ExprId,
+        allowed_plate: DimId,
+        bound: &mut Vec<DimId>,
+        visited_vars: &mut Vec<VarId>,
+    ) -> bool {
+        let Some(node) = d.exprs.get(expr) else {
+            return false;
+        };
+        match &node.kind {
+            ExprKind::Atom {
+                atom: Atom::PlateIndex(p),
+                ..
+            } => *p == allowed_plate || bound.contains(p),
+            ExprKind::Atom {
+                atom: Atom::Ref(vid),
+                ..
+            } => {
+                if visited_vars.contains(vid) {
+                    return true;
+                }
+                visited_vars.push(*vid);
+                let ok = d
+                    .deterministic_vars
+                    .iter()
+                    .find(|v| v.id == *vid)
+                    .and_then(|v| v.init)
+                    .is_none_or(|init| walk(d, init, allowed_plate, bound, visited_vars));
+                visited_vars.pop();
+                ok
+            }
+            ExprKind::Atom { .. } => true,
+            ExprKind::Map { args, .. } | ExprKind::Call { args, .. } => args
+                .iter()
+                .all(|&a| walk(d, a, allowed_plate, bound, visited_vars)),
+            ExprKind::Reduce { dims, arg, .. } => {
+                let prev_len = bound.len();
+                bound.extend_from_slice(dims);
+                let ok = walk(d, *arg, allowed_plate, bound, visited_vars);
+                bound.truncate(prev_len);
+                ok
+            }
+            ExprKind::Gather { source, index, .. } => {
+                walk(d, *source, allowed_plate, bound, visited_vars)
+                    && walk(d, *index, allowed_plate, bound, visited_vars)
+            }
+            ExprKind::Contract { inputs, .. } => inputs
+                .iter()
+                .all(|&(e, _)| walk(d, e, allowed_plate, bound, visited_vars)),
+            ExprKind::LinOp(linop) => {
+                let mut linop_exprs = Vec::new();
+                linop.collect_exprs(&mut linop_exprs);
+                linop_exprs
+                    .into_iter()
+                    .all(|e| walk(d, e, allowed_plate, bound, visited_vars))
+            }
+            ExprKind::Scan {
+                seq_dim,
+                init,
+                body,
+                ..
+            } => {
+                let init_ok = walk(d, *init, allowed_plate, bound, visited_vars);
+                bound.push(*seq_dim);
+                let body_ok = walk(d, *body, allowed_plate, bound, visited_vars);
+                bound.pop();
+                init_ok && body_ok
+            }
+        }
+    }
+    let mut bound = Vec::new();
+    let mut visited = Vec::new();
+    walk(d, expr, allowed_plate, &mut bound, &mut visited)
+}
+
+/// Checks that `expr` is strictly `Stage::Data` (`Bool`/`Int` typed, referencing no `state_vars`,
+/// no opaque calls, and no plate index outside `obs_plate`).
+fn is_strictly_data_mask(d: &Density<Constrained>, expr: ExprId, obs_plate: DimId) -> bool {
+    fn is_data_only(
+        d: &Density<Constrained>,
+        expr: ExprId,
+        obs_plate: DimId,
+        visited_vars: &mut Vec<VarId>,
+    ) -> bool {
+        let Some(node) = d.exprs.get(expr) else {
+            return false;
+        };
+        match &node.kind {
+            ExprKind::Atom {
+                atom: Atom::Const(_),
+                ..
+            } => true,
+            ExprKind::Atom {
+                atom: Atom::PlateIndex(p),
+                ..
+            } => *p == obs_plate,
+            ExprKind::Atom {
+                atom: Atom::Ref(vid),
+                ..
+            } => {
+                if d.state_vars.iter().any(|v| v.id == *vid) {
+                    return false;
+                }
+                if d.data_vars.iter().any(|v| v.id == *vid) {
+                    return true;
+                }
+                if visited_vars.contains(vid) {
+                    return false;
+                }
+                visited_vars.push(*vid);
+                let ok = d
+                    .deterministic_vars
+                    .iter()
+                    .find(|v| v.id == *vid)
+                    .and_then(|v| v.init)
+                    .is_some_and(|init| is_data_only(d, init, obs_plate, visited_vars));
+                visited_vars.pop();
+                ok
+            }
+            ExprKind::Gather { source, index, .. } => {
+                *source < expr
+                    && *index < expr
+                    && is_data_only(d, *source, obs_plate, visited_vars)
+                    && is_data_only(d, *index, obs_plate, visited_vars)
+            }
+            ExprKind::Map { args, .. } => args
+                .iter()
+                .all(|&a| a < expr && is_data_only(d, a, obs_plate, visited_vars)),
+            _ => false,
+        }
+    }
+
+    fn is_bool_or_int_dtype(d: &Density<Constrained>, expr: ExprId) -> bool {
+        let Some(node) = d.exprs.get(expr) else {
+            return false;
+        };
+        match &node.kind {
+            ExprKind::Atom {
+                atom: Atom::Const(Literal::Bool(_) | Literal::Int(_)),
+                ..
+            } => true,
+            ExprKind::Atom {
+                atom: Atom::Ref(vid),
+                ..
+            } => d
+                .data_vars
+                .iter()
+                .chain(&d.deterministic_vars)
+                .find(|v| v.id == *vid)
+                .is_some_and(|v| matches!(v.ty.dtype, Dtype::Bool | Dtype::Int)),
+            ExprKind::Gather { source, .. } => *source < expr && is_bool_or_int_dtype(d, *source),
+            ExprKind::Map {
+                op: MapOp::Select,
+                args,
+            } if args.len() == 3 => {
+                args[1] < expr
+                    && args[2] < expr
+                    && is_bool_or_int_dtype(d, args[1])
+                    && is_bool_or_int_dtype(d, args[2])
+            }
+            ExprKind::Map { op, .. } => matches!(
+                op,
+                MapOp::Not
+                    | MapOp::And
+                    | MapOp::Or
+                    | MapOp::Eq
+                    | MapOp::Ne
+                    | MapOp::Lt
+                    | MapOp::Le
+                    | MapOp::Gt
+                    | MapOp::Ge
+            ),
+            _ => false,
+        }
+    }
+
+    let mut visited = Vec::new();
+    is_data_only(d, expr, obs_plate, &mut visited) && is_bool_or_int_dtype(d, expr)
+}
+
+/// Verifies that `mean_expr` in `pre` is algebraically equal to `offset ± slope * var[idx]`
+/// as certified by `obs_w`.
+#[allow(clippy::too_many_lines)]
+fn matches_multi_obs_affine_mean(
+    pre: &Density<Constrained>,
+    post: &Density<Constrained>,
+    mean_expr: ExprId,
+    w: &LogQuadMultiObsBlockDiagWitness,
+    obs_w: &MultiObsFactorWitness,
+) -> bool {
+    fn decompose_pre(
+        pre: &Density<Constrained>,
+        expr: ExprId,
+        target: VarId,
+        neg: bool,
+        offsets: &mut Vec<(bool, ExprId)>,
+        var_terms: &mut Vec<(bool, ExprId)>,
+    ) {
+        if !expr_refs_var(pre, expr, target) {
+            offsets.push((neg, expr));
+            return;
+        }
+        let Some(node) = pre.exprs.get(expr) else {
+            var_terms.push((neg, expr));
+            return;
+        };
+        match &node.kind {
+            ExprKind::Map {
+                op: MapOp::Add,
+                args,
+            } if args.len() == 2 => {
+                decompose_pre(pre, args[0], target, neg, offsets, var_terms);
+                decompose_pre(pre, args[1], target, neg, offsets, var_terms);
+            }
+            ExprKind::Map {
+                op: MapOp::Sub,
+                args,
+            } if args.len() == 2 => {
+                decompose_pre(pre, args[0], target, neg, offsets, var_terms);
+                decompose_pre(pre, args[1], target, !neg, offsets, var_terms);
+            }
+            ExprKind::Map {
+                op: MapOp::Neg,
+                args,
+            } if args.len() == 1 => {
+                decompose_pre(pre, args[0], target, !neg, offsets, var_terms);
+            }
+            _ => var_terms.push((neg, expr)),
+        }
+    }
+
+    fn decompose_post_offset(
+        post: &Density<Constrained>,
+        pre_len: usize,
+        expr: ExprId,
+        neg: bool,
+        out: &mut Vec<(bool, ExprId)>,
+    ) -> bool {
+        if (expr.0 as usize) < pre_len {
+            out.push((neg, expr));
+            return true;
+        }
+        let Some(node) = post.exprs.get(expr) else {
+            return false;
+        };
+        match &node.kind {
+            ExprKind::Map {
+                op: MapOp::Add,
+                args,
+            } if args.len() == 2 => {
+                decompose_post_offset(post, pre_len, args[0], neg, out)
+                    && decompose_post_offset(post, pre_len, args[1], neg, out)
+            }
+            ExprKind::Map {
+                op: MapOp::Sub,
+                args,
+            } if args.len() == 2 => {
+                decompose_post_offset(post, pre_len, args[0], neg, out)
+                    && decompose_post_offset(post, pre_len, args[1], !neg, out)
+            }
+            ExprKind::Map {
+                op: MapOp::Neg,
+                args,
+            } if args.len() == 1 => decompose_post_offset(post, pre_len, args[0], !neg, out),
+            _ => false,
+        }
+    }
+
+    let mut offsets = Vec::new();
+    let mut var_terms = Vec::new();
+    decompose_pre(
+        pre,
+        mean_expr,
+        w.eliminated_var,
+        false,
+        &mut offsets,
+        &mut var_terms,
+    );
+    if var_terms.len() != 1 {
+        return false;
+    }
+    let (var_neg, var_expr) = var_terms[0];
+
+    let slope_ok = match obs_w.slope {
+        None => {
+            var_neg == obs_w.negate_slope
+                && matches_indexed_ref(
+                    pre,
+                    var_expr,
+                    w.eliminated_var,
+                    w.plate_dim,
+                    &obs_w.obs_index,
+                )
+        }
+        Some(s) => {
+            if (s.0 as usize) >= pre.exprs.len() {
+                return false;
+            }
+            let Some(ExprKind::Map {
+                op: MapOp::Mul,
+                args,
+            }) = pre.exprs.get(var_expr).map(|n| &n.kind)
+            else {
+                return false;
+            };
+            if args.len() != 2 {
+                return false;
+            }
+            let other = if matches_indexed_ref(
+                pre,
+                args[0],
+                w.eliminated_var,
+                w.plate_dim,
+                &obs_w.obs_index,
+            ) {
+                args[1]
+            } else if matches_indexed_ref(
+                pre,
+                args[1],
+                w.eliminated_var,
+                w.plate_dim,
+                &obs_w.obs_index,
+            ) {
+                args[0]
+            } else {
+                return false;
+            };
+            if var_neg == obs_w.negate_slope {
+                other == s
+            } else {
+                matches!(
+                    pre.exprs.get(other).map(|n| &n.kind),
+                    Some(ExprKind::Map {
+                        op: MapOp::Neg,
+                        args: neg_args,
+                    }) if neg_args.as_slice() == [s]
+                )
+            }
+        }
+    };
+    if !slope_ok {
+        return false;
+    }
+
+    match (offsets.as_slice(), obs_w.offset) {
+        ([], None) => true,
+        ([(false, single)], Some(off)) if *single == off => true,
+        (_, Some(off)) if !offsets.is_empty() => {
+            let mut post_offsets = Vec::new();
+            decompose_post_offset(post, pre.exprs.len(), off, false, &mut post_offsets)
+                && post_offsets == offsets
+        }
+        _ => false,
+    }
 }
 
 /// Verifies that `w.reconstruct_precision` and `w.reconstruct_linear` encode the exact

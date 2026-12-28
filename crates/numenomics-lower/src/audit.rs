@@ -1006,6 +1006,20 @@ fn place_gaussian_latents(
         params.reals.insert(elim.eliminated_name.clone(), alpha);
     }
 
+    for (block, elim) in plan.multi_obs_eliminations.iter().enumerate() {
+        let mut alpha = Vec::new();
+        for (g, (mean, sd)) in posterior
+            .conditional_multi_obs_moments(q, block)?
+            .into_iter()
+            .enumerate()
+        {
+            let r = standardized(g);
+            alpha.push(mean + sd * r);
+            log_cond += -half_ln_two_pi - sd.ln() - 0.5 * r * r;
+        }
+        params.reals.insert(elim.eliminated_name.clone(), alpha);
+    }
+
     for (block, mv) in plan.mv_eliminations.iter().enumerate() {
         let mut beta = Vec::new();
         for (g, (mean, precision)) in posterior

@@ -21,8 +21,8 @@ use atomic_write::write_atomic;
 use numenomics_cert::{
     AssumedEntry, AssumptionLedger, LedgerStatus, RECEIPT_SCHEMA_VERSION, RULE_FP_STABILIZE,
     RULE_HMM_MARGINAL, RULE_LOGQUAD_BLOCK_DIAG, RULE_LOGQUAD_BLOCK_DIAG_MV,
-    RULE_LOGQUAD_NC_BLOCK_DIAG, RULE_LOGQUAD_NC_BLOCK_DIAG_MV, RULE_NON_CENTER,
-    VerificationReceipt,
+    RULE_LOGQUAD_MULTI_OBS_BLOCK_DIAG, RULE_LOGQUAD_NC_BLOCK_DIAG, RULE_LOGQUAD_NC_BLOCK_DIAG_MV,
+    RULE_NON_CENTER, VerificationReceipt,
 };
 use numenomics_lower::{
     AUDIT_TOL, DEFAULT_POWER_SCALE_ALPHA, LooResult, NumFit, PredictData, PredictKind,
@@ -966,6 +966,22 @@ pub fn plan_to_mermaid(plan: &CompiledPlan, dim_sizes: &BTreeMap<String, usize>)
         prev = id;
     }
 
+    for elim in &plan.multi_obs_eliminations {
+        step += 1;
+        let id = format!("P4MO_{step}");
+        let target = escape_mermaid_label(&elim.eliminated_name);
+        let n_obs = elim.obs_factors.len();
+        let theorem = escape_mermaid_label(&elim.certificate.theorem);
+        let digest_hex = elim.certificate.digest.to_hex();
+        let short_digest = short_hex(&digest_hex);
+        let _ = writeln!(
+            out,
+            "  {id}[\"Pass 4: LogQuad MultiObs({n_obs}) {target}<br/>{theorem} ({short_digest})\"]"
+        );
+        let _ = writeln!(out, "  {prev} --> {id}");
+        prev = id;
+    }
+
     for mv in &plan.mv_eliminations {
         step += 1;
         let id = format!("P4MV_{step}");
@@ -1158,6 +1174,7 @@ fn collect_explain_decisions(plan: &CompiledPlan) -> Vec<Value> {
     let mut fp_iter = plan.fp_stabilizations.iter();
     let mut hmm_iter = plan.hmm_marginals.iter();
     let mut elim_iter = plan.eliminations.iter();
+    let mut multi_obs_iter = plan.multi_obs_eliminations.iter();
     let mut mv_iter = plan.mv_eliminations.iter();
     let mut nc_mv_iter = plan.nc_mv_eliminations.iter();
     let mut nc_iter = plan.non_centerings.iter();
@@ -1179,6 +1196,9 @@ fn collect_explain_decisions(plan: &CompiledPlan) -> Vec<Value> {
                         hmm_iter.next().map(|item| item.certificate.digest.to_hex())
                     }
                     (4, RULE_LOGQUAD_BLOCK_DIAG | RULE_LOGQUAD_NC_BLOCK_DIAG) => elim_iter
+                        .next()
+                        .map(|item| item.certificate.digest.to_hex()),
+                    (4, RULE_LOGQUAD_MULTI_OBS_BLOCK_DIAG) => multi_obs_iter
                         .next()
                         .map(|item| item.certificate.digest.to_hex()),
                     (4, RULE_LOGQUAD_BLOCK_DIAG_MV) => {
