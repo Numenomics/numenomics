@@ -2445,3 +2445,239 @@ model plate_select_1024[N]() {
         "1024-element plate select value_grad too slow ({avg_us} us/eval; expected << 500 us)"
     );
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn astra_283_shared_gather_in_same_dim_scan_and_untaken_oob_gather_select() {
+    use numenomics_model::{Dtype, MapOp, PotentialRole, ScanOutput};
+
+    // 1. Direct `Model`-API DAG sharing the exact same `ExprId` for `x[i]` across an outer plate
+    //    (dim `D`) and an inner `Scan` that rebinds the same `seq_dim = D` inside a dynamic `select`.
+    //    Outer gather overrides must NEVER leak into the scan body.
+    let mut m = Model::new("shared_gather_scan", None, SourceSpan::SYNTHETIC);
+    let dim_d = m.add_dim("D", Size::Static(3), DimKind::Seq, SourceSpan::SYNTHETIC);
+    let x_var = m.add_var(
+        "x",
+        VarKind::Param,
+        Ty {
+            dtype: Dtype::Real,
+            dims: vec![dim_d],
+            support: Support::Real,
+            stage: Stage::Param,
+        },
+        None,
+        SourceSpan::SYNTHETIC,
+    );
+    let prev_var = m.add_var(
+        "prev",
+        VarKind::Local,
+        Ty::scalar_real(Stage::Param),
+        None,
+        SourceSpan::SYNTHETIC,
+    );
+    let x_ref = m.exprs.push(
+        ExprKind::Atom {
+            atom: Atom::Ref(x_var),
+            dims: Vec::new(),
+        },
+        SourceSpan::SYNTHETIC,
+    );
+    let d_idx = m.exprs.push(
+        ExprKind::Atom {
+            atom: Atom::PlateIndex(dim_d),
+            dims: Vec::new(),
+        },
+        SourceSpan::SYNTHETIC,
+    );
+    // Single shared `ExprId` for `x[i]` used both outside and inside the same-dim `Scan`!
+    let x_i = m.exprs.push(
+        ExprKind::Gather {
+            source: x_ref,
+            dim: dim_d,
+            axis: 0,
+            index: d_idx,
+        },
+        SourceSpan::SYNTHETIC,
+    );
+    let zero = m.exprs.push(
+        ExprKind::Atom {
+            atom: Atom::Const(Literal::Real(0.0)),
+            dims: Vec::new(),
+        },
+        SourceSpan::SYNTHETIC,
+    );
+    let one = m.exprs.push(
+        ExprKind::Atom {
+            atom: Atom::Const(Literal::Real(1.0)),
+            dims: Vec::new(),
+        },
+        SourceSpan::SYNTHETIC,
+    );
+    // Standard normal prior on x[i] under plate D.
+    m.add_factor(
+        vec![dim_d],
+        FactorKind::Dist {
+            family: DistFamily::Normal,
+            value: x_i,
+            args: vec![zero, one],
+            role: FactorRole::Latent,
+        },
+        SourceSpan::SYNTHETIC,
+    );
+    let prev_ref = m.exprs.push(
+        ExprKind::Atom {
+            atom: Atom::Ref(prev_var),
+            dims: Vec::new(),
+        },
+        SourceSpan::SYNTHETIC,
+    );
+    let scan_body = m.exprs.push(
+        ExprKind::Map {
+            op: MapOp::Add,
+            args: vec![prev_ref, x_i],
+        },
+        SourceSpan::SYNTHETIC,
+    );
+    let scan_sum = m.exprs.push(
+        ExprKind::Scan {
+            seq_dim: dim_d,
+            init: zero,
+            carry_var: prev_var,
+            body: scan_body,
+            output: ScanOutput::Final,
+        },
+        SourceSpan::SYNTHETIC,
+    );
+    // Uses `x_i` both outside `scan_sum` (entering `expr_overrides`) AND inside `scan_sum`!
+    let then_expr = m.exprs.push(
+        ExprKind::Map {
+            op: MapOp::Add,
+            args: vec![x_i, scan_sum],
+        },
+        SourceSpan::SYNTHETIC,
+    );
+    let else_expr = m.exprs.push(
+        ExprKind::Map {
+            op: MapOp::Neg,
+            args: vec![x_i],
+        },
+        SourceSpan::SYNTHETIC,
+    );
+    let cond = m.exprs.push(
+        ExprKind::Map {
+            op: MapOp::Gt,
+            args: vec![x_i, zero],
+        },
+        SourceSpan::SYNTHETIC,
+    );
+    let sel = m.exprs.push(
+        ExprKind::Map {
+            op: MapOp::Select,
+            args: vec![cond, then_expr, else_expr],
+        },
+        SourceSpan::SYNTHETIC,
+    );
+    m.add_factor(
+        vec![dim_d],
+        FactorKind::Potential {
+            expr: sel,
+            scope: vec![x_var],
+            role: PotentialRole::Raw,
+        },
+        SourceSpan::SYNTHETIC,
+    );
+    check_model(&m).expect("shared gather + same-dim scan model must pass Pass 0");
+
+    let plan = compile_plan(&m, CompileOptions::default()).expect("plan shared gather scan");
+    let post = ReducedPosterior::bind(plan, &BoundData::new()).expect("bind shared gather scan");
+    let mut ev = post.evaluator();
+    let q = [0.5_f64, -0.3, 0.8];
+    let mut g = [0.0; 3];
+    let Outcome::Finite(lp_c) = ev.value_grad(&q, &mut g) else {
+        panic!("expected finite compiled lp for shared_gather_scan");
+    };
+    let ref_params = ParamEnv::new().with_reals("x", q.to_vec());
+    let Outcome::Finite(lp_r) =
+        RefInterpreter::new(&m).eval_log_density(&DataEnv::new(), &ref_params)
+    else {
+        panic!("expected finite ref lp for shared_gather_scan");
+    };
+    assert!(
+        (lp_c - lp_r).abs() < 1e-12,
+        "shared_gather_scan lp mismatch: compiled={lp_c} ref={lp_r}"
+    );
+    let fd = fd_grad(&post, &q, 1e-6);
+    for i in 0..3 {
+        assert!(
+            (g[i] - fd[i]).abs() < 1e-6,
+            "shared_gather_scan grad[{i}] mismatch: ad={} fd={}",
+            g[i],
+            fd[i]
+        );
+    }
+
+    // 2. Untaken out-of-bounds gather inside dynamic `select`: `select(x[0] > 0, x[0], x[3])`
+    //    with `N = 3`:
+    //    - at `x[0] = 0.5 > 0`: finite, exact parity with RefInterpreter & FD!
+    //    - at `x[0] = -0.5 <= 0`: `OutsideSupport` in CompiledDensity and Fault in RefInterpreter!
+    let reg = ModuleRegistry::new();
+    let oob_src = r"
+model oob_dynamic_select[seq N]() {
+    x: real[N] ~ normal(0, 1)
+    potential(x) += select(x[0] > 0, x[0], x[3])
+}
+";
+    let oob_model = compile_source(oob_src, &reg, Some("oob_dynamic_select")).expect("compile oob");
+    let oob_plan = compile_plan(&oob_model, CompileOptions::default()).expect("plan oob");
+    let oob_bound = BoundData::new().with_dim("N", 3);
+    let oob_data = DataEnv::new().with_dim("N", 3);
+    let oob_post = ReducedPosterior::bind(oob_plan, &oob_bound)
+        .expect("untaken OOB gather inside dynamic select must not fail bind");
+    let mut oob_ev = oob_post.evaluator();
+
+    // Case A: x[0] = 0.5 > 0 (OOB branch NOT taken) -> finite with exact RefInterpreter & FD parity.
+    let q_pos = [0.5_f64, 0.1, -0.2];
+    let mut g_pos = [0.0; 3];
+    let Outcome::Finite(lp_pos_c) = oob_ev.value_grad(&q_pos, &mut g_pos) else {
+        panic!("expected finite lp when OOB branch is untaken (x[0] = 0.5)");
+    };
+    let Outcome::Finite(lp_pos_r) = RefInterpreter::new(&oob_model)
+        .eval_log_density(&oob_data, &ParamEnv::new().with_reals("x", q_pos.to_vec()))
+    else {
+        panic!("expected finite ref lp when OOB branch is untaken");
+    };
+    assert!(
+        (lp_pos_c - lp_pos_r).abs() < 1e-12,
+        "oob_select x[0]=0.5 mismatch: compiled={lp_pos_c} ref={lp_pos_r}"
+    );
+    let fd_pos = fd_grad(&oob_post, &q_pos, 1e-6);
+    for i in 0..3 {
+        assert!(
+            (g_pos[i] - fd_pos[i]).abs() < 1e-6,
+            "oob_select grad[{i}] mismatch: ad={} fd={}",
+            g_pos[i],
+            fd_pos[i]
+        );
+    }
+
+    // Case B: x[0] = -0.5 <= 0 (OOB branch IS taken) -> OutsideSupport / non-finite in both!
+    let q_neg = [-0.5_f64, 0.1, -0.2];
+    let mut g_neg = [0.0; 3];
+    let out_neg_c = oob_ev.value_grad(&q_neg, &mut g_neg);
+    let out_neg_r = RefInterpreter::new(&oob_model)
+        .eval_log_density(&oob_data, &ParamEnv::new().with_reals("x", q_neg.to_vec()));
+    assert!(
+        matches!(out_neg_c, Outcome::OutsideSupport),
+        "expected OutsideSupport when OOB branch is taken, got {out_neg_c:?}"
+    );
+    assert!(
+        matches!(
+            out_neg_r,
+            Outcome::Fault {
+                kind: numenomics_model::FaultKind::IndexOutOfBounds,
+                ..
+            }
+        ),
+        "expected RefInterpreter IndexOutOfBounds when OOB branch is taken, got {out_neg_r:?}"
+    );
+}

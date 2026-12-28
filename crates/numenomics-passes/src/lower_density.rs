@@ -1858,10 +1858,13 @@ impl<'a> LowerCtx<'a> {
         scope_vars: &mut BTreeSet<VarId>,
         raw_overrides: &mut BTreeMap<ExprId, SymTensor>,
     ) {
-        if shadowed_dims.is_empty() && shadowed_vars.is_empty() && !visited_exprs.insert(expr) {
+        if !visited_exprs.insert(expr) {
             return;
         }
-        if let Some(pre) = self.expr_overrides.get(&expr) {
+        if shadowed_dims.is_empty()
+            && shadowed_vars.is_empty()
+            && let Some(pre) = self.expr_overrides.get(&expr)
+        {
             raw_overrides.entry(expr).or_insert_with(|| pre.clone());
             return;
         }
@@ -1964,11 +1967,14 @@ impl<'a> LowerCtx<'a> {
                 );
                 let inserted_dim = shadowed_dims.insert(*seq_dim);
                 let inserted_var = shadowed_vars.insert(*carry_var);
+                // Use a fresh visited set for the shadowed scan body so shared ExprIds
+                // captured as outer overrides still have their base arrays added to `scope_vars`.
+                let mut body_visited = BTreeSet::new();
                 self.collect_branch_captures(
                     *body,
                     shadowed_dims,
                     shadowed_vars,
-                    visited_exprs,
+                    &mut body_visited,
                     scope_vars,
                     raw_overrides,
                 );
@@ -2108,6 +2114,47 @@ impl<'a> LowerCtx<'a> {
         (captured, then_ctx, else_ctx)
     }
 
+    fn lower_branch_or_oob_nan(
+        &self,
+        branch_ctx: &mut Self,
+        branch_id: ExprId,
+        n_cap: usize,
+    ) -> Result<SymTensor, String> {
+        match branch_ctx.lower_expr(branch_id) {
+            Ok(t) => Ok(t),
+            Err(err) if is_gather_oob_error(&err) => {
+                // Static out-of-bounds gather inside a dynamic `select` branch: emit a `NaN`
+                // sub-program of the branch's static shape so an untaken OOB branch never fails
+                // bind, while taking it at runtime yields `NaN` -> `OutsideSupport` (matching
+                // `RefInterpreter`).
+                let dims =
+                    numenomics_model::infer_expr_dims(&self.density.exprs, branch_id, &|vid| {
+                        self.var_static_dims(vid)
+                    })?;
+                let shape = dims
+                    .iter()
+                    .map(|d| {
+                        self.dim_sizes
+                            .get(d)
+                            .copied()
+                            .ok_or_else(|| format!("unbound dim {d:?} in select branch"))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                let total: usize = shape
+                    .iter()
+                    .product::<usize>()
+                    .max(usize::from(shape.is_empty()));
+                branch_ctx.builder = NativeDensityBuilder::over_reals(n_cap);
+                Ok(SymTensor::from_vec(
+                    dims,
+                    shape,
+                    vec![Expr::c(f64::NAN); total],
+                ))
+            }
+            Err(err) => Err(err),
+        }
+    }
+
     #[allow(clippy::too_many_lines)]
     fn lower_select(&mut self, args: &[ExprId]) -> Result<SymTensor, String> {
         if args.len() != 3 {
@@ -2195,8 +2242,9 @@ impl<'a> LowerCtx<'a> {
             // branch (e.g. `log(-x * u)` or `u / (x - 0.25)`) bind into the parent program.
             let (captured, mut then_ctx, mut else_ctx) =
                 self.isolated_branch_ctxs(args[1], args[2]);
-            let then_t = then_ctx.lower_expr(args[1])?;
-            let else_t = else_ctx.lower_expr(args[2])?;
+            let n_cap = captured.len();
+            let then_t = self.lower_branch_or_oob_nan(&mut then_ctx, args[1], n_cap)?;
+            let else_t = self.lower_branch_or_oob_nan(&mut else_ctx, args[2], n_cap)?;
             let (out_dims, out_shape) = broadcast_dims_nary(&[
                 (&then_t.dims, &then_t.shape),
                 (&else_t.dims, &else_t.shape),
@@ -2803,22 +2851,46 @@ impl<'a> LowerCtx<'a> {
         let mut carry = self.lower_expr(init)?;
         let prev_plate = self.plate_indices.get(&seq_dim).copied();
         let prev_carry = self.vars.get(&carry_var).cloned();
+        // Temporarily clear outer gather overrides while `seq_dim` / `carry_var` are rebound so
+        // a shared `ExprId` (e.g. `x[i]`) cannot leak the outer plate's scalar override into the
+        // scan body.
+        let saved_overrides = std::mem::take(&mut self.expr_overrides);
         let mut all_steps = if output == ScanOutput::All {
             Vec::with_capacity(len * carry.data.len())
         } else {
             Vec::new()
         };
+        let mut loop_res: Result<(), String> = Ok(());
         for t in 0..len {
             self.plate_indices.insert(seq_dim, t);
             self.vars.insert(carry_var, carry);
-            carry = self.lower_expr(body)?;
-            for e in &mut carry.data {
-                *e = self.builder.bind(e)?;
-            }
-            if output == ScanOutput::All {
-                all_steps.extend_from_slice(&carry.data);
+            match self.lower_expr(body) {
+                Ok(mut next_carry) => {
+                    for e in &mut next_carry.data {
+                        match self.builder.bind(e) {
+                            Ok(bound) => *e = bound,
+                            Err(err) => {
+                                loop_res = Err(err);
+                                break;
+                            }
+                        }
+                    }
+                    carry = next_carry;
+                    if loop_res.is_err() {
+                        break;
+                    }
+                    if output == ScanOutput::All {
+                        all_steps.extend_from_slice(&carry.data);
+                    }
+                }
+                Err(err) => {
+                    carry = SymTensor::scalar(Expr::c(0.0));
+                    loop_res = Err(err);
+                    break;
+                }
             }
         }
+        self.expr_overrides = saved_overrides;
         if let Some(old) = prev_carry {
             self.vars.insert(carry_var, old);
         } else {
@@ -2829,6 +2901,7 @@ impl<'a> LowerCtx<'a> {
         } else {
             self.plate_indices.remove(&seq_dim);
         }
+        loop_res?;
         if output == ScanOutput::All {
             let mut dims = vec![seq_dim];
             dims.extend_from_slice(&carry.dims);
@@ -5377,6 +5450,10 @@ fn scalar_dist_lccdf(family: DistFamily, x: Expr, args: &[Expr]) -> Result<Expr,
             other.as_str()
         )),
     }
+}
+
+fn is_gather_oob_error(err: &str) -> bool {
+    err.starts_with("gather index ") && err.contains(" out of bounds for axis len ")
 }
 
 fn gather_tensor(
