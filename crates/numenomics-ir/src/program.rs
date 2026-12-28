@@ -26,6 +26,34 @@ use crate::model_graph::CompiledScalarExpr;
 
 /// Shortest stretch of contiguous or repeated operands that is run as its own batch.
 const MIN_STRETCH: usize = 16;
+
+/// Batched `softplus` + `sigmoid` derivative that preserves subnormal outputs below
+/// `vmath::EXP_MIN` (`-708`), matching `special::softplus_and_sigmoid` and `RefInterpreter`.
+#[inline]
+pub(super) fn softplus_with_subnormal_tail(a: &[f64], out: &mut [f64], sig: &mut [f64]) {
+    vmath::softplus(a, out, sig);
+    for ((&xi, oi), si) in a.iter().zip(out.iter_mut()).zip(sig.iter_mut()) {
+        if xi < -700.0 {
+            let (v, d) = numenomics_core::special::softplus_and_sigmoid(xi);
+            *oi = v;
+            *si = d;
+        }
+    }
+}
+
+/// Batched `sigmoid` + derivative that preserves subnormal outputs below `vmath::EXP_MIN`
+/// (`-708`), matching `special::sigmoid` and `RefInterpreter`.
+#[inline]
+pub(super) fn sigmoid_with_subnormal_tail(a: &[f64], out: &mut [f64], deriv: &mut [f64]) {
+    vmath::sigmoid(a, out, deriv);
+    for ((&xi, oi), di) in a.iter().zip(out.iter_mut()).zip(deriv.iter_mut()) {
+        if xi < -700.0 {
+            let e = xi.exp();
+            *oi = e;
+            *di = e;
+        }
+    }
+}
 /// Groups of fewer equal operations are not worth a batch.
 const MIN_BATCH: usize = 4;
 
@@ -431,10 +459,14 @@ impl Program {
                         UnOp::Exp => vmath::exp(a, out),
                         UnOp::Ln => vmath::ln(a, out),
                         UnOp::Softplus => {
-                            vmath::softplus(a, out, &mut aux[batch.aux..batch.aux + n]);
+                            softplus_with_subnormal_tail(
+                                a,
+                                out,
+                                &mut aux[batch.aux..batch.aux + n],
+                            );
                         }
                         UnOp::Sigmoid => {
-                            vmath::sigmoid(a, out, &mut aux[batch.aux..batch.aux + n]);
+                            sigmoid_with_subnormal_tail(a, out, &mut aux[batch.aux..batch.aux + n]);
                         }
                         UnOp::Neg => vmath::zip_with_inlined(|x, _| -x, x, none, out),
                         UnOp::Abs => vmath::zip_with_inlined(|x, _| x.abs(), x, none, out),
@@ -966,6 +998,13 @@ impl Program {
                                 let t = vals[at];
                                 adj[s.a as usize] += g * t.mul_add(-t, 1.0);
                             }
+                            OpKind::Bin(BinOp::Div) => {
+                                // Scale `g` by `1 / b` before multiplying by `vals[at] = a / b`
+                                // so tiny denominators (e.g. `1e-155`) never overflow `(a / b) / b`.
+                                let t = g / vals[s.b as usize];
+                                adj[s.a as usize] += t;
+                                adj[s.b as usize] -= t * vals[at];
+                            }
                             OpKind::Bin(op) => {
                                 let (da, db) = bin_derivatives(op, a, vals[s.b as usize]);
                                 adj[s.a as usize] += g * da;
@@ -1291,10 +1330,13 @@ impl ProgramBuilder {
             (UnOp::PowI(1), _) => a,
             (UnOp::PowI(2), _) => self.un(UnOp::Square, a),
             (UnOp::PowI(-1), _) => self.un(UnOp::Recip, a),
-            // `ln sigmoid(x) = x - softplus(x)` shares its kernel with softplus.
+            // `ln sigmoid(x) = -softplus(-x)` (pudding `log_sigmoid_eq_sub_softplus`) avoids
+            // catastrophic cancellation in `x - softplus(x)` for `x > 0` while sharing the
+            // batched `UnOp::Softplus` kernel.
             (UnOp::LogSigmoid, _) => {
-                let s = self.tape.push_un(UnOp::Softplus, a);
-                self.tape.push_bin(BinOp::Sub, a, s)
+                let neg_a = self.un(UnOp::Neg, a);
+                let s = self.tape.push_un(UnOp::Softplus, neg_a);
+                self.un(UnOp::Neg, s)
             }
             _ => self.tape.push_un(op, a),
         }
@@ -2991,6 +3033,46 @@ mod tests {
                 (g - f).abs() <= 1e-8 * f.abs().max(1.0),
                 "specialized unary reverse vs finite diff[{i}]: {g} vs {f}"
             );
+        }
+    }
+
+    #[test]
+    fn log_sigmoid_and_softplus_preserve_extreme_tails_and_gradients() {
+        // Test batched `UnOp::Softplus`, `UnOp::Sigmoid`, and `UnOp::LogSigmoid` across
+        // extreme positive cancellation (`+40`, `+730`) and negative subnormal (`-730`) tails.
+        let xs = [-730.0_f64, -715.0, -40.0, 0.0, 40.0, 730.0];
+        let n = xs.len();
+
+        let mut b_sp = ProgramBuilder::new(n, Vec::new());
+        let roots_sp: Vec<u32> = (0..n)
+            .map(|i| b_sp.expr(&Expr::Slot(i).softplus()).unwrap())
+            .collect();
+        let (_, vals_sp, grads_sp) = run(&b_sp, &roots_sp, &xs);
+        for (i, &x) in xs.iter().enumerate() {
+            let (want_v, want_g) = numenomics_core::special::softplus_and_sigmoid(x);
+            assert_eq!(vals_sp[i], want_v, "softplus value at x={x}");
+            assert_eq!(grads_sp[i], want_g, "softplus grad at x={x}");
+            if x < -700.0 {
+                assert!(vals_sp[i] > 0.0 && grads_sp[i] > 0.0);
+            }
+        }
+
+        let mut b_ls = ProgramBuilder::new(n, Vec::new());
+        let roots_ls: Vec<u32> = (0..n)
+            .map(|i| b_ls.expr(&Expr::Slot(i).log_sigmoid()).unwrap())
+            .collect();
+        let (_, vals_ls, grads_ls) = run(&b_ls, &roots_ls, &xs);
+        for (i, &x) in xs.iter().enumerate() {
+            let want_v = numenomics_core::special::log_sigmoid(x);
+            let want_g = numenomics_core::special::sigmoid(-x);
+            assert_eq!(vals_ls[i], want_v, "log_sigmoid value at x={x}");
+            assert_eq!(grads_ls[i], want_g, "log_sigmoid grad at x={x}");
+            if x >= 40.0 {
+                assert!(
+                    vals_ls[i] < 0.0 && grads_ls[i] > 0.0,
+                    "x={x}: cancelled to 0"
+                );
+            }
         }
     }
 }

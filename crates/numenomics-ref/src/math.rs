@@ -142,6 +142,32 @@ pub fn solve_lower(n: usize, l: &[f64], b: &[f64]) -> Option<Vec<f64>> {
     Some(y)
 }
 
+/// Overflow-free `ln(1 + z^2)` for Cauchy log-densities (pudding `cauchy_log1p_large_z_recip`).
+#[inline]
+fn log1p_sq(z: f64) -> f64 {
+    let az = z.abs();
+    if az > 1e50 {
+        let inv = 1.0 / az;
+        2.0 * az.ln() + (inv * inv).ln_1p()
+    } else {
+        (az * az).ln_1p()
+    }
+}
+
+/// Overflow-free `ln(1 + z^2 / nu)` for `nu > 0` (pudding `studentT_log1p_large_z_sqrt`).
+#[inline]
+fn log1p_sq_div(z: f64, nu: f64) -> f64 {
+    let az = z.abs();
+    let s = nu.sqrt();
+    if az > 1e50 * s {
+        let t = s / az;
+        2.0 * az.ln() - nu.ln() + (t * t).ln_1p()
+    } else {
+        let r = az / s;
+        (r * r).ln_1p()
+    }
+}
+
 /// Evaluates the exact normalized textbook log-density of a scalar distribution.
 #[must_use]
 #[allow(clippy::too_many_lines)]
@@ -182,7 +208,7 @@ pub fn scalar_dist_logp(family: DistFamily, x: f64, args: &[f64], site: SourceSp
                 - lgamma(0.5 * nu)
                 - 0.5 * (nu * PI).ln()
                 - sigma.ln()
-                - half_nu_p1 * (z * z / nu).ln_1p()
+                - half_nu_p1 * log1p_sq_div(z, nu)
         }
         DistFamily::HalfStudentT => {
             let (nu, sigma) = (args[0], args[1]);
@@ -195,7 +221,7 @@ pub fn scalar_dist_logp(family: DistFamily, x: f64, args: &[f64], site: SourceSp
                 - lgamma(0.5 * nu)
                 - 0.5 * (nu * PI).ln()
                 - sigma.ln()
-                - half_nu_p1 * (z * z / nu).ln_1p()
+                - half_nu_p1 * log1p_sq_div(z, nu)
         }
         DistFamily::Cauchy => {
             let (loc, scale) = (args[0], args[1]);
@@ -203,7 +229,7 @@ pub fn scalar_dist_logp(family: DistFamily, x: f64, args: &[f64], site: SourceSp
                 return Outcome::OutsideSupport;
             }
             let z = (x - loc) / scale;
-            -PI.ln() - scale.ln() - (z * z).ln_1p()
+            -PI.ln() - scale.ln() - log1p_sq(z)
         }
         DistFamily::HalfCauchy => {
             let scale = args[0];
@@ -211,7 +237,7 @@ pub fn scalar_dist_logp(family: DistFamily, x: f64, args: &[f64], site: SourceSp
                 return Outcome::OutsideSupport;
             }
             let z = x / scale;
-            LN_2 - PI.ln() - scale.ln() - (z * z).ln_1p()
+            LN_2 - PI.ln() - scale.ln() - log1p_sq(z)
         }
         DistFamily::Exponential => {
             let rate = args[0];

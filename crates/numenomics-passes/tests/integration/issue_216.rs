@@ -620,3 +620,272 @@ model cauchit_tail(y: real) {
         &[vec![-5.0], vec![-1.001], vec![-0.999], vec![0.5]],
     );
 }
+
+#[test]
+fn cauchy_and_student_t_extreme_z_overflow_free_parity() {
+    let cauchy_src = r"
+model cauchy_extreme(y: real) {
+    mu ~ normal(0.0, 1.0)
+    observe y ~ cauchy(mu, 1.0)
+}
+";
+    let reg = ModuleRegistry::new();
+    let model = compile_source(cauchy_src, &reg, Some("cauchy_extreme")).expect("compile");
+    for y_obs in [1e155_f64, -1e200, 1e200] {
+        let bound = BoundData::new().with_reals("y", vec![y_obs]);
+        let data = DataEnv::new().with_reals("y", vec![y_obs]);
+        let plan = compile_plan(&model, CompileOptions::default()).expect("plan");
+        let post = ReducedPosterior::bind(plan, &bound).expect("bind");
+        let mut ev = post.evaluator();
+        let q = [0.25];
+        let mut grad = [0.0];
+        let Outcome::Finite(compiled_lp) = ev.value_grad(&q, &mut grad) else {
+            panic!("cauchy(y={y_obs:e}) overflowed or returned non-finite");
+        };
+        let Outcome::Finite(ref_lp) = ref_unconstrained_lp(&model, &post, &data, &q) else {
+            panic!("ref cauchy(y={y_obs:e}) returned non-finite");
+        };
+        assert!(
+            (compiled_lp - ref_lp).abs() < 1e-11 * (1.0 + ref_lp.abs()),
+            "cauchy y={y_obs:e}: compiled={compiled_lp:.12} ref={ref_lp:.12}"
+        );
+        // True grad w.r.t. mu is -mu + 2*(y - mu)/(1 + (y - mu)^2) ≈ -0.25.
+        assert!(
+            grad[0].is_finite() && (grad[0] + 0.25).abs() < 1e-12,
+            "cauchy y={y_obs:e}: unexpected grad {}",
+            grad[0]
+        );
+    }
+
+    let t_src = r"
+model student_t_extreme(y: real, nu: real) {
+    mu ~ normal(0.0, 1.0)
+    observe y ~ student_t(nu, mu, 1.0)
+}
+";
+    let t_model = compile_source(t_src, &reg, Some("student_t_extreme")).expect("compile");
+    for (y_obs, nu) in [(1e200_f64, 3.0_f64), (-1e200, 1.0), (1e200, 1e250)] {
+        let bound = BoundData::new()
+            .with_reals("y", vec![y_obs])
+            .with_reals("nu", vec![nu]);
+        let data = DataEnv::new()
+            .with_reals("y", vec![y_obs])
+            .with_reals("nu", vec![nu]);
+        let plan = compile_plan(&t_model, CompileOptions::default()).expect("plan");
+        let post = ReducedPosterior::bind(plan, &bound).expect("bind");
+        let mut ev = post.evaluator();
+        let q = [0.5];
+        let mut grad = [0.0];
+        let Outcome::Finite(compiled_lp) = ev.value_grad(&q, &mut grad) else {
+            panic!("student_t(y={y_obs:e}, nu={nu:e}) overflowed or returned non-finite");
+        };
+        let Outcome::Finite(ref_lp) = ref_unconstrained_lp(&t_model, &post, &data, &q) else {
+            panic!("ref student_t(y={y_obs:e}, nu={nu:e}) returned non-finite");
+        };
+        assert!(
+            (compiled_lp - ref_lp).abs() < 1e-11 * (1.0 + ref_lp.abs()),
+            "student_t y={y_obs:e}, nu={nu:e}: compiled={compiled_lp:.12} ref={ref_lp:.12}"
+        );
+        let z = y_obs - q[0];
+        let want_grad = -q[0] + (nu + 1.0) / z;
+        assert!(
+            grad[0].is_finite() && (grad[0] - want_grad).abs() < 1e-10 * (1.0 + want_grad.abs()),
+            "student_t y={y_obs:e}, nu={nu:e}: got grad {}, want {want_grad:e}",
+            grad[0]
+        );
+    }
+}
+
+#[test]
+fn softplus_subnormal_tail_parity_and_finite_grad() {
+    let src = r"
+model softplus_tail() {
+    eta ~ normal(0.0, 1000.0)
+    potential(eta) += -softplus(eta)
+}
+";
+    let reg = ModuleRegistry::new();
+    let model = compile_source(src, &reg, Some("softplus_tail")).expect("compile");
+    let bound = BoundData::new();
+    let data = DataEnv::new();
+    let plan = compile_plan(&model, CompileOptions::default()).expect("plan");
+    let post = ReducedPosterior::bind(plan, &bound).expect("bind");
+    let mut ev = post.evaluator();
+    for eta in [-730.0_f64, -715.0, -708.5, -50.0, 50.0, 730.0] {
+        let q = [eta];
+        let mut grad = [0.0];
+        let Outcome::Finite(compiled_lp) = ev.value_grad(&q, &mut grad) else {
+            panic!("softplus({eta}) returned non-finite");
+        };
+        let Outcome::Finite(ref_lp) = ref_unconstrained_lp(&model, &post, &data, &q) else {
+            panic!("ref softplus({eta}) returned non-finite");
+        };
+        assert!(
+            (compiled_lp - ref_lp).abs() < 1e-11 * (1.0 + ref_lp.abs()),
+            "eta={eta}: compiled={compiled_lp:.15} ref={ref_lp:.15}"
+        );
+        assert!(
+            grad[0].is_finite(),
+            "eta={eta}: non-finite grad {}",
+            grad[0]
+        );
+    }
+}
+
+#[test]
+fn latent_cauchy_and_student_t_priors_overflow_free_parity() {
+    let reg = ModuleRegistry::new();
+    let bound = BoundData::new();
+    let data = DataEnv::new();
+
+    // Latent Cauchy prior at t = 1e160 (previously overflowed `z * z` in `runtime/priors.rs`).
+    let cauchy_src = r"
+model latent_cauchy() {
+    t ~ cauchy(0.0, 1.0)
+}
+";
+    let c_model = compile_source(cauchy_src, &reg, Some("latent_cauchy")).expect("compile");
+    let c_plan = compile_plan(&c_model, CompileOptions::default()).expect("plan");
+    let c_post = ReducedPosterior::bind(c_plan, &bound).expect("bind");
+    let mut c_ev = c_post.evaluator();
+    for t_val in [-1e160_f64, 1e160] {
+        let q = [t_val];
+        let mut grad = [0.0];
+        let Outcome::Finite(compiled_lp) = c_ev.value_grad(&q, &mut grad) else {
+            panic!("latent cauchy(t={t_val:e}) returned non-finite");
+        };
+        let Outcome::Finite(ref_lp) = ref_unconstrained_lp(&c_model, &c_post, &data, &q) else {
+            panic!("ref latent cauchy(t={t_val:e}) returned non-finite");
+        };
+        assert!(
+            (compiled_lp - ref_lp).abs() < 1e-11 * (1.0 + ref_lp.abs()),
+            "latent cauchy t={t_val:e}: compiled={compiled_lp:.12} ref={ref_lp:.12}"
+        );
+        let want_grad = -2.0 / t_val;
+        assert!(
+            grad[0].is_finite() && (grad[0] - want_grad).abs() <= 1e-12 * want_grad.abs(),
+            "latent cauchy t={t_val:e}: grad={:e} want={want_grad:e}",
+            grad[0]
+        );
+    }
+
+    // Latent Student-t(3, 0, 1) prior at t = 1e160 (also checks exact derivative parity).
+    let t_src = r"
+model latent_student_t() {
+    t ~ student_t(3.0, 0.0, 1.0)
+}
+";
+    let t_model = compile_source(t_src, &reg, Some("latent_student_t")).expect("compile");
+    let t_plan = compile_plan(&t_model, CompileOptions::default()).expect("plan");
+    let t_post = ReducedPosterior::bind(t_plan, &bound).expect("bind");
+    let mut t_ev = t_post.evaluator();
+    for t_val in [-1e160_f64, 1e160] {
+        let q = [t_val];
+        let mut grad = [0.0];
+        let Outcome::Finite(compiled_lp) = t_ev.value_grad(&q, &mut grad) else {
+            panic!("latent student_t(t={t_val:e}) returned non-finite");
+        };
+        let Outcome::Finite(ref_lp) = ref_unconstrained_lp(&t_model, &t_post, &data, &q) else {
+            panic!("ref latent student_t(t={t_val:e}) returned non-finite");
+        };
+        assert!(
+            (compiled_lp - ref_lp).abs() < 1e-11 * (1.0 + ref_lp.abs()),
+            "latent student_t t={t_val:e}: compiled={compiled_lp:.12} ref={ref_lp:.12}"
+        );
+        let want_grad = -4.0 / t_val;
+        assert!(
+            grad[0].is_finite() && (grad[0] - want_grad).abs() <= 1e-12 * want_grad.abs(),
+            "latent student_t t={t_val:e}: grad={:e} want={want_grad:e}",
+            grad[0]
+        );
+    }
+}
+
+#[test]
+fn cauchy_tiny_sigma_div_reverse_ad_overflow_free() {
+    // Regression for `BinOp::Div` reverse-mode AD overflow when `y = 1, sigma = 1e-155`
+    // (`-(a / b) / b` overflowed to `-inf`; scaling `t = g / b` first keeps grad finite & exact).
+    let src = r"
+model cauchy_tiny_sigma(y: real) {
+    sigma: positive ~ log_normal(0.0, 1000.0)
+    observe y ~ cauchy(0.0, sigma)
+}
+";
+    let reg = ModuleRegistry::new();
+    let model = compile_source(src, &reg, Some("cauchy_tiny_sigma")).expect("compile");
+    let bound = BoundData::new().with_reals("y", vec![1.0]);
+    let data = DataEnv::new().with_reals("y", vec![1.0]);
+    let plan = compile_plan(&model, CompileOptions::default()).expect("plan");
+    let post = ReducedPosterior::bind(plan, &bound).expect("bind");
+    let mut ev = post.evaluator();
+
+    let u = (1e-155_f64).ln();
+    let q = [u];
+    let mut grad = [0.0];
+    let Outcome::Finite(compiled_lp) = ev.value_grad(&q, &mut grad) else {
+        panic!("cauchy(0, 1e-155) returned non-finite");
+    };
+    let Outcome::Finite(ref_lp) = ref_unconstrained_lp(&model, &post, &data, &q) else {
+        panic!("ref cauchy(0, 1e-155) returned non-finite");
+    };
+    assert!(
+        (compiled_lp - ref_lp).abs() < 1e-11 * (1.0 + ref_lp.abs()),
+        "cauchy tiny sigma: compiled={compiled_lp:.12} ref={ref_lp:.12}"
+    );
+    // In log-scale `u = ln(sigma)`:
+    // logp_obs = -ln(pi) - u - ln(1 + exp(-2u)) ≈ -ln(pi) + u  => d(logp_obs)/du ≈ +1.0
+    // logp_prior(u) + log|J| = const - 0.5 * (u / 1000)^2       => d/du = -u / 1e6.
+    let want_grad = 1.0 - u / 1e6;
+    assert!(
+        grad[0].is_finite() && (grad[0] - want_grad).abs() < 1e-10,
+        "cauchy tiny sigma: grad={:.12} want={want_grad:.12}",
+        grad[0]
+    );
+}
+
+#[test]
+fn branch_lane_softplus_and_sigmoid_preserve_subnormal_tail() {
+    // Exercises `plate_batch.rs` (`CondBranchBatch` lane evaluation, N >= 16) at `eta = -730.0`.
+    let src = r"
+model branch_softplus[N]() {
+    plate i in N {
+        eta[i] ~ normal(0.0, 1000.0)
+        potential(eta) += select(eta[i] < 0.0, -softplus(eta[i]) - sigmoid(eta[i]), -eta[i])
+    }
+}
+";
+    let reg = ModuleRegistry::new();
+    let model = compile_source(src, &reg, Some("branch_softplus")).expect("compile");
+    let n = 20usize;
+    let bound = BoundData::new().with_dim("N", n);
+    let data = DataEnv::new().with_dim("N", n);
+    let plan = compile_plan(&model, CompileOptions::default()).expect("plan");
+    let post = ReducedPosterior::bind(plan, &bound).expect("bind");
+    let mut ev = post.evaluator();
+
+    let mut q = vec![-730.0_f64; n];
+    q[1] = -715.0;
+    q[2] = -50.0;
+    q[3] = 5.0;
+    let mut grad = vec![0.0_f64; n];
+    let Outcome::Finite(compiled_lp) = ev.value_grad(&q, &mut grad) else {
+        panic!("branch_softplus returned non-finite");
+    };
+    let Outcome::Finite(ref_lp) = ref_unconstrained_lp(&model, &post, &data, &q) else {
+        panic!("ref branch_softplus returned non-finite");
+    };
+    assert!(
+        (compiled_lp - ref_lp).abs() < 1e-11 * (1.0 + ref_lp.abs()),
+        "branch_softplus: compiled={compiled_lp:.12} ref={ref_lp:.12}"
+    );
+    for (i, &g) in grad.iter().enumerate() {
+        assert!(g.is_finite(), "branch_softplus grad[{i}] non-finite: {g}");
+    }
+    // At eta[0] = -730.0, normal prior grad is -eta / 1e6 and softplus+sigmoid grad is ~ -2*exp(-730).
+    let want_g0 = -q[0] / 1e6 - 2.0 * q[0].exp();
+    assert!(
+        (grad[0] - want_g0).abs() <= 1e-12 * want_g0.abs(),
+        "branch_softplus grad[0] = {}, want {want_g0}",
+        grad[0]
+    );
+}

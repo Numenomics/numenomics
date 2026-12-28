@@ -3,13 +3,13 @@
 use super::BoundData;
 use crate::plan::CompiledPlan;
 use numenomics_cert::CertWitness;
-use numenomics_core::special::{HALF_LN_2PI, LN_PI, digamma, lgamma};
+use numenomics_core::special::{HALF_LN_2PI, LN_PI, digamma, lgamma, log1p_sq, log1p_sq_div};
 use numenomics_model::{
     Atom, DimId, DistFamily, ExprId, ExprKind, FactorId, FaultKind, Literal, Outcome, SourceSpan,
     VarId,
 };
 use std::collections::BTreeMap;
-use std::f64::consts::{LN_2, PI};
+use std::f64::consts::LN_2;
 
 #[derive(Debug, Clone, Copy)]
 pub(super) enum ScalarParamRef {
@@ -143,22 +143,33 @@ pub(super) fn scalar_prior_val_grad(
             let (loc, s) = (arg(0), arg(1));
             supported(s > 0.0)?;
             let z = (x - loc) / s;
-            let d_loc = 2.0 * z / (s * (1.0 + z * z));
-            (
-                -LN_PI - s.ln() - (z * z).ln_1p(),
-                -d_loc,
-                [d_loc, (z * z - 1.0) / (s * (1.0 + z * z)), 0.0],
-            )
+            let (d_loc, d_s) = if z.abs() > 1e50 {
+                let inv = 1.0 / z;
+                let inv2 = inv * inv;
+                let denom = 1.0 + inv2;
+                (2.0 * inv / denom / s, (1.0 - inv2) / denom / s)
+            } else {
+                let z2 = z * z;
+                let denom = 1.0 + z2;
+                (2.0 * z / denom / s, (z2 - 1.0) / denom / s)
+            };
+            (-LN_PI - s.ln() - log1p_sq(z), -d_loc, [d_loc, d_s, 0.0])
         }
         DistFamily::HalfCauchy => {
             let s = arg(0);
             supported(x > 0.0 && s > 0.0)?;
             let z = x / s;
-            (
-                LN_2 - LN_PI - s.ln() - (z * z).ln_1p(),
-                -2.0 * z / (s * (1.0 + z * z)),
-                [(z * z - 1.0) / (s * (1.0 + z * z)), 0.0, 0.0],
-            )
+            let (d_x, d_s) = if z.abs() > 1e50 {
+                let inv = 1.0 / z;
+                let inv2 = inv * inv;
+                let denom = 1.0 + inv2;
+                (-2.0 * inv / denom / s, (1.0 - inv2) / denom / s)
+            } else {
+                let z2 = z * z;
+                let denom = 1.0 + z2;
+                (-2.0 * z / denom / s, (z2 - 1.0) / denom / s)
+            };
+            (LN_2 - LN_PI - s.ln() - log1p_sq(z), d_x, [d_s, 0.0, 0.0])
         }
         DistFamily::StudentT | DistFamily::HalfStudentT => {
             let half = family == DistFamily::HalfStudentT;
@@ -170,19 +181,35 @@ pub(super) fn scalar_prior_val_grad(
             };
             supported(nu > 0.0 && s > 0.0 && (!half || x > 0.0))?;
             let z = (x - mu) / s;
-            let z2 = z * z;
             let half_p1 = f64::midpoint(nu, 1.0);
-            let log_kernel = (z2 / nu).ln_1p();
+            let log_kernel = log1p_sq_div(z, nu);
             let logp = lgamma(half_p1)
                 - lgamma(0.5 * nu)
-                - 0.5 * (nu * PI).ln()
+                - f64::midpoint(nu.ln(), LN_PI)
                 - s.ln()
                 - half_p1 * log_kernel;
-            let d_mu = (nu + 1.0) * z / (s * (nu + z2));
-            let d_s = nu * (z2 - 1.0) / (s * (nu + z2));
+            let s_nu = nu.sqrt();
+            let (d_mu, d_s, d_kernel_ratio) = if z.abs() > 1e50 * s_nu {
+                let t = s_nu / z.abs();
+                let denom = 1.0 + t * t;
+                let inv_z = 1.0 / z.abs();
+                let ratio = (1.0 - inv_z * inv_z) / denom;
+                (((nu + 1.0) / denom) / z / s, (nu * ratio) / s, ratio)
+            } else {
+                let r = z / s_nu;
+                let r2 = r * r;
+                let denom = 1.0 + r2;
+                let inv_denom = 1.0 / denom;
+                let r2_over_denom = r2 * inv_denom;
+                (
+                    (((nu + 1.0) / s_nu) * (r * inv_denom)) / s,
+                    (nu * r2_over_denom - inv_denom) / s,
+                    r2_over_denom - inv_denom / nu,
+                )
+            };
             let d_dof = args[0].partial(|| {
                 let d_norm = digamma(half_p1) - digamma(0.5 * nu);
-                let d_kernel = (z2 - 1.0) / (nu + z2) - log_kernel;
+                let d_kernel = d_kernel_ratio - log_kernel;
                 f64::midpoint(d_norm, d_kernel)
             });
             if half {

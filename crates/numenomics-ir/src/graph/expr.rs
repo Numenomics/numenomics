@@ -952,6 +952,13 @@ impl LocalTape {
                     let d = un_derivative(op, va, vi);
                     adj[a as usize] += g * d;
                 }
+                TNode::Bin(BinOp::Div, a, b) => {
+                    // Scale `g` by `1 / vb` before multiplying by `vals[i] = va / vb` so tiny
+                    // denominators (e.g. `sigma = 1e-155`) never overflow `(va / vb) / vb`.
+                    let t = g / vals[b as usize];
+                    adj[a as usize] += t;
+                    adj[b as usize] -= t * vals[i];
+                }
                 TNode::Bin(op, a, b) => {
                     let va = vals[a as usize];
                     let vb = vals[b as usize];

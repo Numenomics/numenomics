@@ -82,6 +82,90 @@ pub fn log_sigmoid(x: f64) -> f64 {
     -softplus(-x)
 }
 
+/// `ln(ln(1 + e^x))` (`ln softplus(x)`), finite across the full real line.
+///
+/// Uses the asymptotic split `ln(softplus(x)) = x + ln(ln(1 + e^x) / e^x)` (pudding
+/// `log_softplus_asymp_split`): for `x < -37` the correction is `< 5e-17` (`< 0.01 eps`
+/// relative to `|x|`), so `x` itself is exact down to `-inf` without subnormal underflow;
+/// for `x > 37`, `ln(x)` is exact up to `+inf`. Error is below `4 eps max(1, |ln softplus(x)|)`.
+#[inline]
+#[must_use]
+pub fn log_softplus(x: f64) -> f64 {
+    if x.is_nan() {
+        return f64::NAN;
+    }
+    if x < -37.0 {
+        x
+    } else if x > 37.0 {
+        x.ln()
+    } else {
+        softplus(x).ln()
+    }
+}
+
+/// Tail-stable inverse Cauchy link `1/2 + atan(x) / pi`.
+///
+/// For `x < -1` uses the exact identity `1/2 + atan(x) / pi = atan(-1 / x) / pi` (pudding
+/// `cauchitInv_neg_tail`), avoiding catastrophic cancellation in the lower tail. Error is below
+/// `4 eps` across the whole line. Limits: `0` at `-inf` and `1` at `+inf`.
+#[inline]
+#[must_use]
+pub fn cauchit_inv(x: f64) -> f64 {
+    if x.is_nan() {
+        return f64::NAN;
+    }
+    if x < -1.0 {
+        (-1.0 / x).atan() / PI
+    } else {
+        0.5 + x.atan() / PI
+    }
+}
+
+/// Overflow-free `ln(1 + z^2)` for Cauchy log-densities.
+///
+/// For `|z| > 1e50` uses `2 ln|z| + ln(1 + (1/|z|)^2)` (pudding `cauchy_log1p_large_z_recip`),
+/// avoiding `z^2` overflow for `|z| > 1.34e154`. Error is below `4 eps` for every finite `z`.
+#[inline]
+#[must_use]
+pub fn log1p_sq(z: f64) -> f64 {
+    if z.is_nan() {
+        return f64::NAN;
+    }
+    let az = z.abs();
+    if az > 1e50 {
+        let inv = 1.0 / az;
+        2.0 * az.ln() + (inv * inv).ln_1p()
+    } else {
+        (az * az).ln_1p()
+    }
+}
+
+/// Overflow-free `ln(1 + z^2 / nu)` for `nu > 0` (Student-t log-densities).
+///
+/// Scales by `s = sqrt(nu)` (pudding `studentT_log1p_sqrt_ratio`) and switches to
+/// `2 ln|z| - ln nu + ln(1 + (s / |z|)^2)` for `|z| > 1e50 * s` (pudding
+/// `studentT_log1p_large_z_sqrt`), preventing intermediate overflow for all finite `z` and
+/// finite `nu > 0`. NaN for `nu <= 0` or NaN inputs.
+#[inline]
+#[must_use]
+pub fn log1p_sq_div(z: f64, nu: f64) -> f64 {
+    if z.is_nan() || nu.is_nan() || nu <= 0.0 {
+        return f64::NAN;
+    }
+    if nu == f64::INFINITY {
+        return if z.is_infinite() { f64::NAN } else { 0.0 };
+    }
+    let az = z.abs();
+    let s = nu.sqrt();
+    if az > 1e50 * s {
+        let t = s / az;
+        2.0 * az.ln() - nu.ln() + (t * t).ln_1p()
+    } else {
+        let r = az / s;
+        (r * r).ln_1p()
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Sums and differences in log space
 // ---------------------------------------------------------------------------
