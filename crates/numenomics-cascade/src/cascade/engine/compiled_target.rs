@@ -599,9 +599,12 @@ impl<'a> CompiledTarget<'a> {
             }
         };
 
+        let mut saw_unresolved = false;
+
         // If no distinct extremizing draws were checked, spend the remaining 2 calls on an outer
         // symmetric value check at `min(1, 2h)` so certification / singleton audits also test
-        // paired value agreement beyond the Richardson stencil.
+        // paired value agreement beyond the Richardson stencil. Check BOTH sides before ever
+        // returning `Unresolved`, giving `Contradiction` strict precedence.
         if distinct_extrema.is_empty() {
             let outer = (2.0 * h).min(1.0);
             for sign in [1.0, -1.0] {
@@ -614,16 +617,22 @@ impl<'a> CompiledTarget<'a> {
                     return Err(ArbitrationErr::Contradiction);
                 }
                 if y == x {
-                    return Err(ArbitrationErr::Unresolved);
+                    saw_unresolved = true;
+                    continue;
                 }
                 let (olp, clp) = self.evaluate_values(&y);
                 if !within((olp - clp).abs(), LP_TOL) {
-                    return Err(stencil_value_err(olp, clp));
+                    match stencil_value_err(olp, clp) {
+                        ArbitrationErr::Contradiction => return Err(ArbitrationErr::Contradiction),
+                        ArbitrationErr::Unresolved => saw_unresolved = true,
+                    }
                 }
             }
         }
 
-        // Three nested symmetric pairs: `h`, `h/2`, `h/4` (6 calls).
+        // Three nested symmetric pairs: `h`, `h/2`, `h/4` (6 calls). Always check both `+r` and
+        // `-r` sides (and all radii) before yielding `Unresolved`, so a rounding-sized mismatch on
+        // one side can never shadow a concrete LP contradiction or `NaN`/`±inf` on the other side.
         let radii = [h, 0.5 * h, 0.25 * h];
         let mut d_c = [0.0; 3];
         let mut d_delta = [0.0; 3];
@@ -636,17 +645,29 @@ impl<'a> CompiledTarget<'a> {
                 return Err(ArbitrationErr::Contradiction);
             }
             if y_plus == x || y_minus == x {
-                return Err(ArbitrationErr::Unresolved);
+                saw_unresolved = true;
+                continue;
             }
             let (olp_p, clp_p) = self.evaluate_values(&y_plus);
             let (olp_m, clp_m) = self.evaluate_values(&y_minus);
             let dp = olp_p - clp_p;
             let dm = olp_m - clp_m;
+            let mut pair_unresolved = false;
             if !within(dp.abs(), LP_TOL) {
-                return Err(stencil_value_err(olp_p, clp_p));
+                match stencil_value_err(olp_p, clp_p) {
+                    ArbitrationErr::Contradiction => return Err(ArbitrationErr::Contradiction),
+                    ArbitrationErr::Unresolved => pair_unresolved = true,
+                }
             }
             if !within(dm.abs(), LP_TOL) {
-                return Err(stencil_value_err(olp_m, clp_m));
+                match stencil_value_err(olp_m, clp_m) {
+                    ArbitrationErr::Contradiction => return Err(ArbitrationErr::Contradiction),
+                    ArbitrationErr::Unresolved => pair_unresolved = true,
+                }
+            }
+            if pair_unresolved {
+                saw_unresolved = true;
+                continue;
             }
             d_c[k] = (clp_p - clp_m) / (2.0 * r);
             d_delta[k] = (dp - dm) / (2.0 * r);
@@ -660,6 +681,10 @@ impl<'a> CompiledTarget<'a> {
             }
             node_err_c[k] = err_c / (2.0 * r);
             node_err_d[k] = err_d / (2.0 * r);
+        }
+
+        if saw_unresolved {
+            return Err(ArbitrationErr::Unresolved);
         }
 
         let r_c_coarse = (4.0 * d_c[1] - d_c[0]) / 3.0;
@@ -2244,5 +2269,93 @@ mod tests {
             Err(ConfirmErr::Contradiction(_))
         ));
         assert!(!contra_target.rounding_explains(&x_pt, &pair));
+    }
+
+    #[test]
+    fn stencil_asymmetry_contradiction_and_non_finite_take_precedence_over_unresolved() {
+        // When `+h` shows a rounding-sized `Unresolved` mismatch while `-h` shows a concrete LP
+        // contradiction (`~0.0111`) or `NaN`/`±inf`, `arbitrate_gradient` must evaluate both sides
+        // and return `Contradiction` so certification rejects cleanly.
+        let mut g = FactorGraph::new();
+        let x = g.add_block("x", VarType::Continuous, &[2], false).unwrap();
+        g.add_factor(
+            "x0",
+            FactorKind::Normal,
+            &[g.var(x, 0), Expr::c(0.0), Expr::c(1.0)],
+        )
+        .unwrap();
+        g.add_factor(
+            "x1",
+            FactorKind::Normal,
+            &[g.var(x, 1), Expr::c(1.0), Expr::c(1.0)],
+        )
+        .unwrap();
+        let residual = g.var(x, 0) - g.var(x, 1) + Expr::c(0.5);
+        g.add_factor(
+            "steep",
+            FactorKind::Normal,
+            &[residual, Expr::c(0.0), Expr::c(1e-6)],
+        )
+        .unwrap();
+        let density = CompiledDensity::compile(&g).unwrap();
+        const BAD: [f64; 2] = [-1.713_533_493_007_446_2, 0.001_849_959_110_632_891_5];
+
+        struct AsymmetricStencilOracle(CompiledDensity, u8, f64);
+        impl AsymmetricStencilOracle {
+            fn correction(&self, x: &[f64]) -> (f64, [f64; 2]) {
+                let t = (-2.0 * x[0] - 1.0).clamp(0.0, 1.0);
+                let gate = t * t * (3.0 - 2.0 * t);
+                let dgate = -12.0 * t * (1.0 - t);
+                let s = x[0] + x[1] - (BAD[0] + BAD[1]);
+                let z = s * self.2;
+                let poly = 0.01 * s + z * z * (0.25 - 0.26 * z);
+                let dpoly = 0.01 + self.2 * (0.5 * z - 0.78 * z * z);
+                let a = 1.0 - z * z;
+                let b = 1.0 + z.powi(8);
+                let f = a * a * poly / b;
+                let df = (a * a * dpoly - self.2 * (4.0 * a * z * poly + f * 8.0 * z.powi(7))) / b;
+                let correction = match self.1 {
+                    1 if z < -0.8 && z > -0.95 => f64::NAN,
+                    2 if z < -0.8 && z > -0.95 => f64::INFINITY,
+                    3 if z < -0.8 && z > -0.95 => f64::NEG_INFINITY,
+                    5 if z > 0.8 && z < 0.95 => 0.0,
+                    _ => f,
+                };
+                (gate * correction, [gate * df + dgate * f, gate * df])
+            }
+        }
+        impl Target for AsymmetricStencilOracle {
+            fn dim(&self) -> usize {
+                2
+            }
+            fn log_density(&self, x: &[f64]) -> f64 {
+                let lp = self.0.log_density(x, &mut DensityScratch::default());
+                lp + self.correction(x).0
+            }
+            fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
+                let lp = self
+                    .0
+                    .log_density_grad(x, grad, &mut DensityScratch::default());
+                let (shift, err) = self.correction(x);
+                for i in 0..2 {
+                    grad[i] += err[i];
+                }
+                lp + shift
+            }
+        }
+
+        let mut gc = [0.0; 2];
+        density.log_density_grad(&BAD, &mut gc, &mut DensityScratch::default());
+        let k = (gc[0] + gc[1]).abs() / 2.0;
+        for mode in [0_u8, 1, 2, 3, 5] {
+            let oracle = AsymmetricStencilOracle(density.clone(), mode, k);
+            let mut compiled = CompiledTarget::new(&oracle, density.clone());
+            let result = compiled.certify(1293);
+            assert!(
+                result.is_err(),
+                "must reject observed contradiction or non-finite value in mode {mode}: {result:?}"
+            );
+            assert!(compiled.audit(&[vec![BAD.to_vec()]], false).is_err());
+        }
     }
 }
