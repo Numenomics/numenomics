@@ -42,11 +42,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use wasm_bindgen::prelude::*;
 
 /// Safe interactive upper bound on parallel-free sequential browser chains.
-const MAX_CHAINS: usize = 4;
+const MAX_CHAINS: usize = 8;
 /// Safe interactive upper bound on warmup iterations per chain.
-const MAX_WARMUP: usize = 500;
+const MAX_WARMUP: usize = 2_000;
 /// Safe interactive upper bound on post-warmup draws per chain.
-const MAX_DRAWS: usize = 500;
+const MAX_DRAWS: usize = 5_000;
 /// Maximum number of coordinates summarized per plate/vector when `total_params > LARGE_MODEL_THRESHOLD`.
 const MAX_PLATE_COORDS: usize = 10;
 /// Dimension threshold above which vector summaries are capped to leading hyperparameters + first 10 coords.
@@ -756,7 +756,7 @@ pub fn list_samplers() -> String {
 }
 
 /// Compiles [`ReducedPosterior`], verifies all certificates, runs `sampler` (omitted = NUTS;
-/// see [`list_samplers`]) in-browser (clamped to `chains <= 4`, `warmup <= 500`, `draws <= 500`), reconstructs full-space
+/// see [`list_samplers`]) in-browser (clamped to `chains <= 8`, `warmup <= 2000`, `draws <= 5000`), reconstructs full-space
 /// draws, and returns compact JSON posterior summaries with `R-hat` and bulk ESS.
 ///
 /// # Errors
