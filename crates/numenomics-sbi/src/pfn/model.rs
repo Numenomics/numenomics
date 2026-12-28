@@ -851,21 +851,20 @@ impl Batch {
     fn push(&mut self, model: &Artifact, task: &TrainingTask) -> Result<()> {
         dimension(task.queries.len(), task.outcomes.len())?;
         let cache = Conditioned::build(model, &task.context, &task.spec, false)?;
+        let next_gate = self
+            .gate_inputs
+            .len()
+            .checked_add(cache.gate_tokens.len())
+            .ok_or_else(|| invalid("PFN dense array exceeds 2^24 elements"))?;
+        size(1, next_gate)?;
+        let task_rows = size(cache.offsets.len(), task.queries.len())?;
+        let next_rows = (self.head_inputs.len() / HEAD_WIDTH)
+            .checked_add(task_rows)
+            .ok_or_else(|| invalid("PFN dense array exceeds 2^24 elements"))?;
+        size(next_rows, HEAD_WIDTH)?;
+        size(next_rows, cache.grid.cells())?;
+        size(next_rows, model.config.hidden_dim)?;
         let data = cache.emissions(&task.queries)?;
-        size(
-            1,
-            self.gate_inputs
-                .len()
-                .checked_add(cache.gate_tokens.len())
-                .ok_or_else(|| invalid("PFN dense array exceeds 2^24 elements"))?,
-        )?;
-        size(
-            1,
-            self.head_inputs
-                .len()
-                .checked_add(data.tokens.len())
-                .ok_or_else(|| invalid("PFN dense array exceeds 2^24 elements"))?,
-        )?;
         self.gate_inputs.extend(cache.gate_tokens);
         self.head_inputs.extend(data.tokens);
         let mut shape = 0.;

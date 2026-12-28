@@ -215,6 +215,15 @@ fn secant_diag_well_conditioned(g0: f64, g1: f64, diff: f64) -> bool {
     !(scale > 0.0 && f64::EPSILON * scale > MAX_SECANT_REL_ROUND_ERR * diff)
 }
 
+/// Verify that mirrored off-diagonal Hessian entries `(row, col)` and `(col, row)` decoded from
+/// CPR secants or HVPs agree within a matrix-scale-aware tolerance before symmetrizing.
+#[inline]
+fn recovered_pair_consistent(v1: f64, v2: f64, diag_scale: f64, round_scale: f64) -> bool {
+    let scale = v1.abs().max(v2.abs()).max(diag_scale);
+    let tol = 1e-6 * scale + 1e4 * f64::EPSILON * round_scale;
+    (v1 - v2).abs() <= tol
+}
+
 /// Compute `||ΔH||_inf` for symmetric perturbation bounds `row_delta` over `support_pairs`,
 /// reusing `dh_row_sums[..b]` without heap allocation.
 #[inline]
@@ -512,6 +521,9 @@ impl SparseSchurPlan {
                 let a_slot = find_a_slot(ur, uc)?;
                 entries.push(SparseColorEntry { row, col, a_slot });
             }
+            // Populate diagonal slots before off-diagonal slots within each color so both
+            // `diag[row]` and `diag[col]` are ready when the second mirror of `(row, col)` arrives.
+            entries.sort_by_key(|e| e.row != e.col);
             color_entries.push(entries);
         }
 
@@ -2321,7 +2333,14 @@ impl<'a, T: Target + ?Sized> SchurCollapsedTarget<'a, T> {
             row_delta[r] = f64::EPSILON * row_max_g_scale[r].max(h_diag.abs());
         }
         for &(row, col) in &self.spec.upper_support_pairs {
-            let avg = 0.5 * (h_out[row * b + col] + h_out[col * b + row]);
+            let v1 = h_out[row * b + col];
+            let v2 = h_out[col * b + row];
+            let diag_scale = h_out[row * b + row].abs().max(h_out[col * b + col].abs());
+            let round_scale = row_max_g_scale[row].max(row_max_g_scale[col]);
+            if !recovered_pair_consistent(v1, v2, diag_scale, round_scale) {
+                return None;
+            }
+            let avg = f64::midpoint(v1, v2);
             h_out[row * b + col] = avg;
             h_out[col * b + row] = avg;
         }
@@ -2381,9 +2400,15 @@ impl<'a, T: Target + ?Sized> SchurCollapsedTarget<'a, T> {
                 h_out[row * b + col] = val;
             }
         }
-        // Symmetrize decoded support entries to eliminate floating-point asymmetry.
+        // Validate symmetry and symmetrize decoded support entries.
         for &(row, col) in &self.spec.upper_support_pairs {
-            let avg = 0.5 * (h_out[row * b + col] + h_out[col * b + row]);
+            let v1 = h_out[row * b + col];
+            let v2 = h_out[col * b + row];
+            let diag_scale = h_out[row * b + row].abs().max(h_out[col * b + col].abs());
+            if !recovered_pair_consistent(v1, v2, diag_scale, 0.0) {
+                return false;
+            }
+            let avg = f64::midpoint(v1, v2);
             h_out[row * b + col] = avg;
             h_out[col * b + row] = avg;
         }
@@ -2409,7 +2434,7 @@ impl<'a, T: Target + ?Sized> SchurCollapsedTarget<'a, T> {
         let a_nnz = plan.a_nnz();
         let x1 = &mut x1[..d];
         let g1 = &mut g1[..d];
-        a_perm_vals[..a_nnz].fill(0.0);
+        a_perm_vals[..a_nnz].fill(f64::NAN);
         for r in 0..b {
             row_max_g_scale[r] = g_w0[r].abs();
         }
@@ -2431,17 +2456,33 @@ impl<'a, T: Target + ?Sized> SchurCollapsedTarget<'a, T> {
                 if !g0_r.is_finite() || !g1_r.is_finite() || !val.is_finite() {
                     return false;
                 }
+                row_max_g_scale[row] = row_max_g_scale[row].max(g1_r.abs());
                 if row == col {
                     if !secant_diag_well_conditioned(g0_r, g1_r, val) {
                         return false;
                     }
                     a_perm_vals[entry.a_slot] = val;
                 } else {
-                    // Both `(row, col)` and `(col, row)` accumulate `0.5 * val` -> exact average.
-                    a_perm_vals[entry.a_slot] += 0.5 * val;
+                    let prev = a_perm_vals[entry.a_slot];
+                    if prev.is_nan() {
+                        a_perm_vals[entry.a_slot] = val;
+                    } else {
+                        let diag_scale = a_perm_vals[plan.diag_a_slot[row]]
+                            .abs()
+                            .max(a_perm_vals[plan.diag_a_slot[col]].abs());
+                        let round_scale = row_max_g_scale[row].max(row_max_g_scale[col]);
+                        if !diag_scale.is_finite()
+                            || !recovered_pair_consistent(prev, val, diag_scale, round_scale)
+                        {
+                            return false;
+                        }
+                        a_perm_vals[entry.a_slot] = f64::midpoint(prev, val);
+                    }
                 }
-                row_max_g_scale[row] = row_max_g_scale[row].max(g1_r.abs());
             }
+        }
+        if !simd::all_finite(&a_perm_vals[..a_nnz]) {
+            return false;
         }
         for r in 0..b {
             let h_diag = a_perm_vals[plan.diag_a_slot[r]];
@@ -2471,7 +2512,7 @@ impl<'a, T: Target + ?Sized> SchurCollapsedTarget<'a, T> {
         let a_nnz = plan.a_nnz();
         let color_vec = &mut color_vec[..d];
         let hvp_out = &mut hvp_out[..d];
-        a_perm_vals[..a_nnz].fill(0.0);
+        a_perm_vals[..a_nnz].fill(f64::NAN);
         for (color, cols) in self.spec.color_groups.iter().enumerate() {
             color_vec.fill(0.0);
             for &local_col in cols {
@@ -2491,11 +2532,24 @@ impl<'a, T: Target + ?Sized> SchurCollapsedTarget<'a, T> {
                 if entry.row == entry.col {
                     a_perm_vals[entry.a_slot] = val;
                 } else {
-                    a_perm_vals[entry.a_slot] += 0.5 * val;
+                    let prev = a_perm_vals[entry.a_slot];
+                    if prev.is_nan() {
+                        a_perm_vals[entry.a_slot] = val;
+                    } else {
+                        let diag_scale = a_perm_vals[plan.diag_a_slot[entry.row]]
+                            .abs()
+                            .max(a_perm_vals[plan.diag_a_slot[entry.col]].abs());
+                        if !diag_scale.is_finite()
+                            || !recovered_pair_consistent(prev, val, diag_scale, 0.0)
+                        {
+                            return false;
+                        }
+                        a_perm_vals[entry.a_slot] = f64::midpoint(prev, val);
+                    }
                 }
             }
         }
-        true
+        simd::all_finite(&a_perm_vals[..a_nnz])
     }
 
     /// Factorize sparse permuted `A_perm` via cached simplicial LLT (`Par::Seq`), compute exact
@@ -3233,6 +3287,18 @@ impl<'a, T: Target + ?Sized> SchurCollapsedTarget<'a, T> {
                 return f64::NEG_INFINITY;
             }
 
+            for (j, &idx) in self.spec.core_coords.iter().enumerate() {
+                let gv = sc.g_star[idx];
+                if !gv.is_finite() {
+                    self.record_recovery_failure();
+                    if let Some(g) = grad_out {
+                        g.fill(0.0);
+                    }
+                    return f64::NEG_INFINITY;
+                }
+                sc.g_u[j] = gv;
+            }
+
             let lp_u = lp_star + (b as f64) * HALF_LN_2PI - 0.5 * log_det_h;
             if !lp_u.is_finite() {
                 self.record_recovery_failure();
@@ -3243,18 +3309,9 @@ impl<'a, T: Target + ?Sized> SchurCollapsedTarget<'a, T> {
             }
 
             if let Some(grad) = grad_out {
-                for (j, &idx) in self.spec.core_coords.iter().enumerate() {
-                    let gv = sc.g_star[idx];
-                    if !gv.is_finite() {
-                        self.record_recovery_failure();
-                        grad.fill(0.0);
-                        return f64::NEG_INFINITY;
-                    }
-                    sc.g_u[j] = gv;
-                }
-
                 if !self.spec.prec_parent_core_indices.is_empty() {
                     let a_nnz = plan.a_nnz();
+                    let l_nnz = plan.l_nnz();
                     self.assemble(u, None, &mut sc.x_pert[..d]);
 
                     for &j in &self.spec.prec_parent_core_indices {
@@ -3283,6 +3340,12 @@ impl<'a, T: Target + ?Sized> SchurCollapsedTarget<'a, T> {
                                         &mut sc.x1,
                                         &mut sc.g1,
                                         &mut sc.row_max_g_scale,
+                                    ) && sparse_cond_well_conditioned(
+                                        plan,
+                                        &sc.sparse_z[..l_nnz],
+                                        &self.spec.support_pairs,
+                                        &sc.row_delta[..b],
+                                        &mut sc.dh_row_sums[..b],
                                     )
                                 }
                             }
@@ -3321,6 +3384,12 @@ impl<'a, T: Target + ?Sized> SchurCollapsedTarget<'a, T> {
                                         &mut sc.x1,
                                         &mut sc.g1,
                                         &mut sc.row_max_g_scale,
+                                    ) && sparse_cond_well_conditioned(
+                                        plan,
+                                        &sc.sparse_z[..l_nnz],
+                                        &self.spec.support_pairs,
+                                        &sc.row_delta[..b],
+                                        &mut sc.dh_row_sums[..b],
                                     )
                                 }
                             }
@@ -3726,7 +3795,14 @@ impl<T: Target + ?Sized> Target for SchurCollapsedTarget<'_, T> {
                                         gw_tmp[i] = g_tmp[idx];
                                     }
                                     self.recover_h_ww_dense_secant(&x_pert, &gw_tmp, &mut h_plus)
-                                        .is_some()
+                                        .is_some_and(|row_delta| {
+                                            dense_cond_well_conditioned(
+                                                &h_inv,
+                                                b,
+                                                &self.spec.support_pairs,
+                                                &row_delta,
+                                            )
+                                        })
                                 }
                             }
                             SchurHessianMode::MeteredHvp => {
@@ -3749,7 +3825,14 @@ impl<T: Target + ?Sized> Target for SchurCollapsedTarget<'_, T> {
                                         gw_tmp[i] = g_tmp[idx];
                                     }
                                     self.recover_h_ww_dense_secant(&x_pert, &gw_tmp, &mut h_minus)
-                                        .is_some()
+                                        .is_some_and(|row_delta| {
+                                            dense_cond_well_conditioned(
+                                                &h_inv,
+                                                b,
+                                                &self.spec.support_pairs,
+                                                &row_delta,
+                                            )
+                                        })
                                 }
                             }
                             SchurHessianMode::MeteredHvp => {

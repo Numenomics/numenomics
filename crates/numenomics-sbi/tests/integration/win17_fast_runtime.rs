@@ -600,6 +600,64 @@ fn pfn_emissions_rejects_oversized_allocations_before_design_compute() {
 }
 
 #[test]
+fn pfn_train_batch_rejects_oversized_aggregate_logits_before_retaining() {
+    use numenomics_sbi::pfn::TrainingTask;
+
+    // Each individual task fits under 2^24 logits (8 states * 300 queries * 4096 cells = 9_830_400),
+    // but 2 tasks together require 19_660_800 > 2^24 = 16_777_216 logits.
+    // `Batch::push` must reject on the second task before computing/retaining its emissions.
+    let mut learner = DeFinettiEpistemicPFN::new(
+        PfnConfig {
+            mode: PfnMode::Learned,
+            n_states: 8,
+            n_interior_bars: 4094,
+            hidden_dim: 4,
+            ..PfnConfig::default()
+        },
+        &mut Substream::new(12, PhaseDomain::Pilot, 0, 0),
+    )
+    .unwrap();
+    let mut state = learner.training_state();
+    let spec = VisibleSpec {
+        feature_dim: 1,
+        response_kind: ResponseKind::Continuous,
+        prior_scale: Some(1.0),
+        ..VisibleSpec::default()
+    };
+    let queries: Vec<Query> = (0_u64..300)
+        .map(|i| Query {
+            event_id: Some(i),
+            ..Query::new(vec![0.0])
+        })
+        .collect();
+    let task1 = TrainingTask {
+        context: Context::default(),
+        spec: spec.clone(),
+        queries,
+        outcomes: vec![0.0; 300],
+    };
+    // Give the second task an invalid query feature dimension (2 != feature_dim 1).
+    // If aggregate allocation checking ran after `cache.emissions`, `check_queries` would return
+    // `DimensionMismatch` first; getting `InvalidConfig` proves early pre-emission rejection.
+    let bad_dim_queries: Vec<Query> = (0_u64..300)
+        .map(|i| Query {
+            event_id: Some(i),
+            ..Query::new(vec![0.0, 0.0])
+        })
+        .collect();
+    let task2 = TrainingTask {
+        context: Context::default(),
+        spec,
+        queries: bad_dim_queries,
+        outcomes: vec![0.0; 300],
+    };
+    assert!(matches!(
+        learner.train_batch(&[task1, task2], &mut state),
+        Err(numenomics_sbi::SbiError::InvalidConfig { .. })
+    ));
+}
+
+#[test]
 fn pfn_subnormal_sd_zero_knot_and_subnormal_df_produce_finite_predictions() {
     let net = DeFinettiEpistemicPFN::new(
         PfnConfig {

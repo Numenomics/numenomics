@@ -495,17 +495,17 @@ impl ResMlpGrads {
         self.gb2.fill(0.0);
     }
 
-    pub(crate) fn add_assign(&mut self, other: &Self) {
-        for (dst, src) in [
-            (&mut self.gw0, &other.gw0),
-            (&mut self.gb0, &other.gb0),
-            (&mut self.gw1, &other.gw1),
-            (&mut self.gb1, &other.gb1),
-            (&mut self.gw2, &other.gw2),
-            (&mut self.gb2, &other.gb2),
+    pub(crate) fn add_diff_assign(&mut self, pos: &Self, neg: &Self) {
+        for (dst, (p_slice, n_slice)) in [
+            (&mut self.gw0, (&pos.gw0, &neg.gw0)),
+            (&mut self.gb0, (&pos.gb0, &neg.gb0)),
+            (&mut self.gw1, (&pos.gw1, &neg.gw1)),
+            (&mut self.gb1, (&pos.gb1, &neg.gb1)),
+            (&mut self.gw2, (&pos.gw2, &neg.gw2)),
+            (&mut self.gb2, (&pos.gb2, &neg.gb2)),
         ] {
-            for (d, &s) in dst.iter_mut().zip(src.iter()) {
-                *d += s;
+            for (d, (&p, &n)) in dst.iter_mut().zip(p_slice.iter().zip(n_slice.iter())) {
+                *d += p - n;
             }
         }
     }
