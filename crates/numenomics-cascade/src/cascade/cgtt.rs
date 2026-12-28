@@ -1,5 +1,5 @@
 //! **M1a** — multi-driver, rotation-equivariant, two-branch Conditional Gaussian Triangular
-//! Transport (CGTT), matching `pudding/lean/Cascade/MultiDriverCgtt.lean`.
+//! Transport (CGTT), matching `pudding/lean/src/Cascade/Transforms/MultiDriverCgtt.lean`.
 //!
 //! The map acts on a latent `(a, eps) in R^r x R^m` (`m = d - r`) and an orthogonal ambient
 //! frame `W = [W_a, W_b] in O(d)` with a transverse rotation `Q in O(m)`:

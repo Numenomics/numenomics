@@ -1,5 +1,5 @@
 //! **M3** — `C^2` radial tail map [`RadialF2`] and the multi-chart latent residual bridge
-//! [`MultiChartResidualBridge`], matching `pudding/lean/Cascade/MultiChartTailBridge.lean`
+//! [`MultiChartResidualBridge`], matching `pudding/lean/src/Cascade/Bridges/MultiChartTailBridge.lean`
 //! (`SF-SOTA-1`).
 //!
 //! * [`RadialF2`] is the Johnson–Geyer radial map `y -> (f(|y|) / |y|) y` with

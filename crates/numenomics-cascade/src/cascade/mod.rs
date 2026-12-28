@@ -1,12 +1,12 @@
-//! Machine-checked composable sampling mechanisms (`pudding/lean/Cascade`):
+//! Machine-checked composable sampling mechanisms (`pudding/lean/src/Cascade`):
 //!
 //! * [`discover`] — **M1b** rotation-equivariant staged discovery of the driver subspace of a
 //!   conditionally independent hierarchy, returning a fitted [`cgtt::MultiDriverCgtt`].
-//! * [`cgtt`] — **M1a** multi-driver two-branch CGTT bijection (`MultiDriverCgtt.lean`).
+//! * [`cgtt`] — **M1a** multi-driver two-branch CGTT bijection (`Transforms/MultiDriverCgtt.lean`).
 //! * [`harmonic_window`] — **M2** frozen DPLR split-harmonic flow and the antithetic
-//!   random-origin windowed sampler `ROW-MHMC` (`SplitHarmonicWindow.lean`).
+//!   random-origin windowed sampler `ROW-MHMC` (`Kernels/SplitHarmonicWindow.lean`).
 //! * [`multichart_tail`] — **M3** `C^2` radial tail map and the multi-chart latent residual
-//!   bridge with DEO tempering (`MultiChartTailBridge.lean`).
+//!   bridge with DEO tempering (`Bridges/MultiChartTailBridge.lean`).
 //!
 //! The pieces compose: a discovered CGTT pulls the target back to a near-isotropic latent
 //! ([`cgtt::CgttTarget`]), on which `ROW-MHMC` or the residual bridge runs.

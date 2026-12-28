@@ -5,6 +5,7 @@ Native Rust probabilistic programming language (**Numenomics PPL**, `.num`) and 
 - **Website:** [numenomics.com](https://numenomics.com)
 - **Documentation:** [numenomics.com/docs](https://numenomics.com/docs/)
 - **Source & Issues:** [github.com/Numenomics/numenomics](https://github.com/Numenomics/numenomics)
+- **Language & Importer Guides:** [NumPyro Lowering Guide](https://github.com/Numenomics/numenomics/blob/main/bindings/numenomics-py/LOWERING_NUMPYRO.md) · [`.num` LLM Reference (`docs/llms.txt`)](https://github.com/Numenomics/numenomics/blob/main/docs/llms.txt)
 
 ## Installation
 

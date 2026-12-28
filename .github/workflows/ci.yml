@@ -442,6 +442,10 @@ jobs:
         run: cargo miri test --locked -p numenomics-core --test core_tests -- philox
       - name: Miri (special functions, order statistics, Cholesky)
         run: cargo miri test --locked -p numenomics-core --test special_contracts --test order_and_cholesky
+      - name: Miri (SIMD & Philox pointer helpers)
+        run: cargo miri test --locked -p numenomics-core --lib -- miri_smoke
+      - name: Miri (fused MLP AVX2 pointer helpers)
+        run: cargo miri test --locked -p numenomics-ir --lib -- fused_mlp_avx2_pointer_helpers_miri_smoke
       - name: Miri (SoA & lock-free ScratchSlotPool, Stacked Borrows)
         run: cargo miri test --locked -p numenomics-gpu --test miri_vnext_soa
       - name: Miri (lock-free ScratchSlotPool, Tree Borrows)

@@ -1034,9 +1034,14 @@ pub fn load_bound_data_from_value(
             ));
         }
 
+        let is_bool = matches!(var.ty.dtype, Dtype::Bool);
         let is_int = matches!(var.ty.dtype, Dtype::Int | Dtype::Index(_))
             || matches!(var.ty.support, Support::Finite(_));
-        if is_int {
+        if is_bool {
+            let mut flat = Vec::new();
+            flatten_json_bools(val, &var.name, &mut flat)?;
+            data.ints.insert(var.name.clone(), flat);
+        } else if is_int {
             let mut flat = Vec::new();
             flatten_json_ints(val, &var.name, &mut flat)?;
             if rebase_set.contains(var.name.as_str()) {
@@ -1160,6 +1165,51 @@ fn flatten_json_ints(val: &Value, name: &str, out: &mut Vec<i64>) -> Result<(), 
             Ok(())
         }
         other => Err(format!("expected integer/array for `{name}`, got {other}")),
+    }
+}
+
+fn flatten_json_bools(val: &Value, name: &str, out: &mut Vec<i64>) -> Result<(), String> {
+    match val {
+        Value::Bool(b) => {
+            out.push(i64::from(*b));
+            Ok(())
+        }
+        Value::Number(n) => {
+            let parsed = if let Some(i) = n.as_i64() {
+                Some(i)
+            } else if let Some(u) = n.as_u64() {
+                i64::try_from(u).ok()
+            } else if let Some(f) = n.as_f64() {
+                #[allow(clippy::cast_possible_truncation)]
+                let rounded = f.round() as i64;
+                #[allow(clippy::cast_precision_loss)]
+                (f.is_finite() && (f - rounded as f64).abs() == 0.0).then_some(rounded)
+            } else {
+                None
+            };
+            match parsed {
+                Some(0) => {
+                    out.push(0);
+                    Ok(())
+                }
+                Some(1) => {
+                    out.push(1);
+                    Ok(())
+                }
+                _ => Err(format!(
+                    "expected boolean or 0/1 integer in `{name}`, got {n}"
+                )),
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                flatten_json_bools(item, name, out)?;
+            }
+            Ok(())
+        }
+        other => Err(format!(
+            "expected boolean, 0/1 integer, or array for `{name}`, got {other}"
+        )),
     }
 }
 

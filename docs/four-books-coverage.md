@@ -1,5 +1,8 @@
 # Four-Books Expressiveness Coverage & Minimal Primitive Closure (`v0.1` Milestone)
 
+> [!NOTE]
+> **Historical v0.1 Audit:** This document records the original v0.1 gap audit and has been superseded by **v0.8.0**, which ships **52 distributions**, **11 supports**, chainable `| trunc` / `| cens` / `| weight` / `| mi` modifiers, `cauchit_inv`, `log_add_exp`, `*_lpdf` kernels, `ode_rk45` / `ode_bdf`, and `loo-compare`. Run `numenomics doc` (or see [docs/llms.txt](llms.txt)) for the current language and toolchain reference.
+
 > **Goal:** `.num` must be able to express, type-check, reference-evaluate, compile, and diagnose every model family in:
 > 1. **SR2** — McElreath, *Statistical Rethinking* (2nd ed.)
 > 2. **BDA3** — Gelman et al., *Bayesian Data Analysis* (3rd ed.)

@@ -180,11 +180,18 @@ Support types & data index types:
 Structured GP kernel `LinOp` constructors:
   rbf, matern32, matern52, ou (ornstein_uhlenbeck), periodic, linear_kernel, diag, dense
 
+Built-in math & density (`*_lpdf`) kernels:
+  log_add_exp(a, b)             cauchit_inv(x)
+  normal_lpdf(x, mu, sigma)     mv_normal_lpdf(x, mu, Sigma)
+  mv_normal_chol_lpdf(x, mu, L) mv_student_t_lpdf(x, nu, mu, Sigma)
+  mv_normal_mix_lpdf(x, log_w, mu, Sigma)
+  mv_student_t_mix_lpdf(x, log_w, nu, mu, Sigma)
+
 ODE solvers:
   Symbolic user RHS: ode_rk45(y0, t0, ts) with |t, y| { ... }   (DOPRI5)
                      ode_bdf(y0, t0, ts) with |t, y| { ... }    (stiff TR-BDF2)
-  Built-in kernels:  ode_rk45_lotka_volterra, ode_rk45_sir,
-                     ode_rk45_one_comp_mm, ode_bdf_two_pool",
+  Built-in kernels:  ode_rk45_lotka_volterra(y0, t0, ts, theta[, rtol, atol, max_steps]),
+                     ode_rk45_sir, ode_rk45_one_comp_mm, ode_bdf_two_pool",
     },
     DocTopic {
         name: "passes",
@@ -196,24 +203,36 @@ Untrusted rewrite passes emit compact structural certificates replayed by
 
   Pass 0  check
           Static DimId, stage, support-acyclicity, plate, and N30 guard checks.
-  Pass 1  lower
-          Normalize `.num` AST into canonical immutable `ModelGraph` IR.
+  Pass 1  lower & fp_stabilize (`RULE_FP_STABILIZE`)
+          Normalize `.num` AST into canonical immutable `ModelGraph` IR and
+          apply certified floating-point stabilization rewrites.
+          Theorem: NumenomicsPPL.soundRewrite_expr_congr
   Pass 2  sufficient_stats
           Collapse `Obs -> Group` observations into exact sufficient statistics
           at data-load time (scalar sums/SS and k x k cross-products).
-  Pass 3  hmm.forward_marginal
+  Pass 3  hmm.forward_marginal (`RULE_HMM_MARGINAL`)
           Exact HMM forward marginalization over discrete `finite[State]` chains
           with FFBS reconstruction kernel.
           Theorem: NumenomicsPPL.hmm_marginal_sound
-  Pass 4  logquad.block_diag_eliminate  (1D)
-          Analytical LogQuad Gaussian block-diagonal marginalization for
+  Pass 4  logquad.block_diag_eliminate (`RULE_LOGQUAD_BLOCK_DIAG`)
+          Analytical 1D LogQuad Gaussian block-diagonal marginalization for
           hierarchical plate intercepts.
           Theorem: NumenomicsPPL.logQuad_blockDiag_sound
-  Pass 4  logquad.block_diag_mv_eliminate  (BlockDiag(k))
+  Pass 4  logquad.block_diag_mv_eliminate (`RULE_LOGQUAD_BLOCK_DIAG_MV`)
           Multivariate LogQuad Gaussian marginalization for correlated varying
-          slopes.
+          slopes (`BlockDiag(k)`).
           Theorem: NumenomicsPPL.logQuad_blockDiag_mv_sound
-  Pass 5  non_center_chart
+  Pass 4  logquad.non_centered_block_diag_eliminate (`RULE_LOGQUAD_NC_BLOCK_DIAG`)
+          1D non-centered LogQuad Gaussian block-diagonal marginalization.
+          Theorem: NumenomicsPPL.logQuad_nonCentered_blockDiag_sound
+  Pass 4  logquad.non_centered_block_diag_mv_eliminate (`RULE_LOGQUAD_NC_BLOCK_DIAG_MV`)
+          Multivariate `BlockDiag(k)` non-centered LogQuad Gaussian marginalization.
+          Theorem: NumenomicsPPL.logQuad_nonCentered_blockDiag_mv_sound
+  Pass 4  logquad.multi_obs_block_diag_eliminate (`RULE_LOGQUAD_MULTI_OBS_BLOCK_DIAG`)
+          1D multi-observation affine-Gaussian + `Stage::Data` `| mi(mask)`
+          block-diagonal marginalization.
+          Theorem: NumenomicsPPL.logQuad_multiObsMasked_blockDiag_sound
+  Pass 5  non_center_chart (`RULE_NON_CENTER`)
           Automatic Gaussian non-centering chart transform on surviving
           hierarchical funnels (skipped for blocks eliminated in Pass 4).
           Theorem: NumenomicsPPL.nonCenter_sound

@@ -74,6 +74,7 @@ MIRI_CRATES = frozenset(
     {
         "numenomics-kernels",
         "numenomics-core",
+        "numenomics-ir",
         "numenomics-gpu",
         "numenomics-sbi",
     }
