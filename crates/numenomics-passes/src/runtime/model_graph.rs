@@ -621,6 +621,24 @@ impl FgLowerCtx<'_> {
         format!("{prefix}_{id}")
     }
 
+    /// Lower `expr` and collect every coordinate it depends on into `out`.
+    ///
+    /// If lowering fails (e.g. indexing into an opaque ODE solution tensor), conservatively
+    /// records **all** unconstrained slots (`0..self.fg.n_slots()`) so downstream Schur or
+    /// Woodbury extraction can never falsely eliminate a coordinate touched by the factor.
+    fn collect_expr_deps_or_all(&mut self, expr: ExprId, out: &mut BTreeSet<usize>) {
+        match self.lower_expr(expr) {
+            Ok(t) => {
+                for v in &t.data {
+                    v.collect_slots(out);
+                }
+            }
+            Err(_) => {
+                out.extend(0..self.fg.n_slots());
+            }
+        }
+    }
+
     fn emit_opaque_deps(&mut self, name: &str, deps: &BTreeSet<usize>) -> Result<(), String> {
         if deps.is_empty() {
             return Ok(());
@@ -904,11 +922,7 @@ impl FgLowerCtx<'_> {
                 lo.collect_exprs(&mut exprs);
                 let mut deps = BTreeSet::new();
                 for e in exprs {
-                    if let Ok(t) = self.lower_expr(e) {
-                        for v in &t.data {
-                            v.collect_slots(&mut deps);
-                        }
-                    }
+                    self.collect_expr_deps_or_all(e, &mut deps);
                 }
                 Ok(FgTensor::scalar(FgVal::Opaque(deps)))
             }
@@ -923,6 +937,9 @@ impl FgLowerCtx<'_> {
         if op == MapOp::LogMix {
             self.has_log_sum_exp = true;
             return self.lower_log_mix(args);
+        }
+        if op == MapOp::LogAddExp {
+            self.has_log_sum_exp = true;
         }
         if let MapOp::Expand(dim) = op {
             let src = self.lower_expr(args[0])?;
@@ -1014,6 +1031,7 @@ impl FgLowerCtx<'_> {
                         (b * a.ln()).exp()
                     }
                 }),
+                MapOp::LogAddExp => fg_bin(elems[0].clone(), elems[1].clone(), Expr::log_add_exp),
                 MapOp::LogDiffExp => fg_bin(elems[0].clone(), elems[1].clone(), Expr::log_diff_exp),
                 MapOp::Not => {
                     if let Some(c) = elems[0].as_const() {
@@ -1096,11 +1114,7 @@ impl FgLowerCtx<'_> {
 
         // 3. Conservative opaque fallback preserving exact slot dependencies.
         let mut deps = BTreeSet::new();
-        if let Ok(cond_t) = self.lower_expr(args[0]) {
-            for v in &cond_t.data {
-                v.collect_slots(&mut deps);
-            }
-        }
+        self.collect_expr_deps_or_all(args[0], &mut deps);
         for v in then_t.data.iter().chain(&else_t.data) {
             v.collect_slots(&mut deps);
         }
@@ -1446,11 +1460,7 @@ impl FgLowerCtx<'_> {
         // Any other kernel call (e.g. mv_normal_lpdf, ode_rk45_*): collect exact slot deps.
         let mut deps = BTreeSet::new();
         for &a in args {
-            if let Ok(t) = self.lower_expr(a) {
-                for v in &t.data {
-                    v.collect_slots(&mut deps);
-                }
-            }
+            self.collect_expr_deps_or_all(a, &mut deps);
         }
         Ok(FgTensor::scalar(FgVal::Opaque(deps)))
     }
@@ -1624,11 +1634,7 @@ impl FgLowerCtx<'_> {
             }
             if let Some(m) = modifier {
                 for e in modifier_exprs(m) {
-                    if let Ok(mt) = self.lower_expr(e) {
-                        for v in &mt.data {
-                            v.collect_slots(&mut deps);
-                        }
-                    }
+                    self.collect_expr_deps_or_all(e, &mut deps);
                 }
             }
             return self.emit_opaque_deps(family.as_str(), &deps);

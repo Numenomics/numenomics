@@ -1559,6 +1559,10 @@ impl NativeCascadeSession {
                 OutputContract::IndependentBatch
             };
 
+        let model_graph = self
+            .model_graph
+            .as_ref()
+            .filter(|mg| mg.dim == target.dim());
         let cascade_cfg = CascadeConfig {
             max_evals: cfg.max_evals,
             max_seconds: cfg
@@ -1571,14 +1575,11 @@ impl NativeCascadeSession {
             parallel_chains,
             output_contract,
             force_kernel: cfg.force_kernel,
+            require_certified_lift: model_graph.is_some(),
             ..CascadeConfig::default()
         };
 
         let t_infer = Instant::now();
-        let model_graph = self
-            .model_graph
-            .as_ref()
-            .filter(|mg| mg.dim == target.dim());
         let out = if parallel_chains
             && let Some(k) = cfg.threads
             && k > 1
@@ -2600,5 +2601,150 @@ model mini_hmm[seq D = 5, seq T = 60, seq K = 2](
         let x = vec![0.1, -0.2, -0.3, 0.4, -0.1];
         let v = vec![0.3, -0.4, 0.2, -0.5, 0.6];
         assert_hvp_matches_central_fd(&target, &x, &v);
+    }
+
+    #[test]
+    fn native_hvp_matches_central_fd_on_truncated_normal_lccdf() {
+        // Regression for P0: `trunc(0.0, _)` lowers through `NormalLccdf` (`ln(1 - Phi(-mu/sigma))`),
+        // where `mu = 0.0` evaluates `NormalLccdf''(0.0) = -2/pi` (previously flipped to `+2/pi`).
+        let src = r"
+model trunc_normal_test[seq N = 4](y: real[N]) {
+    mu ~ normal(0.0, 2.0)
+    sigma: positive ~ half_normal(1.5)
+    plate i in N {
+        observe y[i] ~ normal(mu, sigma) | trunc(0.0, _)
+    }
+}
+";
+        let data = json!({ "y": [0.4, 1.1, 0.8, 1.6] });
+        let session = NativeCascadeSession::open_num_source(
+            src,
+            Some("trunc_normal_test"),
+            &data,
+            CascadeRegime::FullNative,
+        )
+        .expect("open trunc_normal_test");
+        let target =
+            ReducedPosteriorTarget::new(Arc::clone(session.posterior()), session.provenance());
+        for (x, v) in [
+            (vec![0.0, 0.0], vec![1.0, 0.0]),
+            (vec![0.0, 0.2], vec![0.6, -0.5]),
+            (vec![0.8, -0.3], vec![-0.4, 0.7]),
+            (vec![-1.2, 0.1], vec![0.9, 0.3]),
+        ] {
+            assert_hvp_matches_central_fd(&target, &x, &v);
+        }
+    }
+
+    #[test]
+    fn native_model_graph_never_applies_whitebox_uncertified_on_unconstrained_normal_scale() {
+        // Regression for P1-4: unconstrained scale `s: real` inside `normal_lpdf(1.0, mu, s)`
+        // fails `CompiledDensity::compile(&mg.graph)`. `from_lifted_factor_graph` must preserve
+        // `source_density` as fallback so oracle certification actually runs, AND `require_certified_lift`
+        // must prevent any white-box transform from activating when certification cannot run/pass.
+        let src = r"
+model unc_scale_guard[seq J = 6](y: real[J]) {
+    mu ~ normal(0.0, 2.0)
+    log_tau ~ normal(0.0, 1.0)
+    s ~ normal(1.0, 0.5)
+    tau = exp(log_tau)
+    potential(mu) += normal_lpdf(1.0, mu, s)
+    plate j in J {
+        theta[j] ~ normal(mu, tau)
+        observe y[j] ~ normal(theta[j], 1.0)
+    }
+}
+";
+        let data = json!({ "y": [0.2, -0.3, 0.5, 0.1, -0.4, 0.6] });
+        let session = NativeCascadeSession::open_num_source(
+            src,
+            Some("unc_scale_guard"),
+            &data,
+            CascadeRegime::FullNative,
+        )
+        .expect("open unc_scale_guard");
+        let mg = session.model_graph().expect("expected ModelGraph");
+        assert!(
+            mg.compile_density().is_ok(),
+            "preserved source_density fallback must keep compile_density() operational"
+        );
+
+        // With a budget too small to afford certification checks, `require_certified_lift = true`
+        // must refuse to activate any white-box transforms uncertified.
+        let tiny_cfg = NativeRunConfig {
+            seed: 1,
+            max_evals: 20,
+            n_chains: 2,
+            draws_per_chain: 10,
+            threads: Some(1),
+            ..NativeRunConfig::default()
+        };
+        let tiny_res = session.run(&tiny_cfg).expect("tiny budget run");
+        assert_eq!(
+            tiny_res.worker_diagnostics.get("compiled_density_active"),
+            Some(&Value::Bool(false)),
+            "tiny budget cannot certify compiled density: {}",
+            tiny_res.worker_diagnostics
+        );
+        assert_eq!(
+            tiny_res.worker_diagnostics.get("whitebox_active"),
+            Some(&Value::Bool(false)),
+            "whitebox must NEVER activate without passing oracle certification: {}",
+            tiny_res.worker_diagnostics
+        );
+        assert_eq!(
+            tiny_res.worker_diagnostics.get("whitebox_funnel_edges"),
+            Some(&Value::from(0)),
+            "uncertified funnel edges must not activate: {}",
+            tiny_res.worker_diagnostics
+        );
+    }
+
+    #[test]
+    fn native_model_graph_never_drops_opaque_ode_deps_for_false_schur() {
+        // Regression for P1-5: an ODE solution indexed inside `mv_normal_lpdf` previously failed
+        // `gather_tensor` and had its `Err` swallowed by `if let Ok(...)`, dropping the entire
+        // likelihood from `FactorGraph` and falsely certifying a Schur block over `off`.
+        let src = r"
+model ode_mv_guard[seq N = 4, seq S = 2, seq P = 4](
+    ts: real[N],
+    y: real[N],
+    C: spd[N]
+) {
+    theta: positive[P] ~ half_normal(1.0)
+    z_init: positive[S] ~ half_normal(2.0)
+    off: real[N] ~ normal(0.0, 1.0)
+    sol = ode_rk45_lotka_volterra(z_init, 0.0, ts, theta)
+    potential(off) += mv_normal_lpdf(y, scan_all t in N init 0.0 with |_| { sol[t, 0] + off[t] }, C)
+}
+";
+        let data = json!({
+            "ts": [0.25, 0.5, 0.75, 1.0],
+            "y": [1.0, 1.1, 0.9, 1.2],
+            "C": [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+        });
+        let session = NativeCascadeSession::open_num_source(
+            src,
+            Some("ode_mv_guard"),
+            &data,
+            CascadeRegime::FullNative,
+        )
+        .expect("open ode_mv_guard");
+        if let Some(mg) = session.model_graph() {
+            assert!(
+                mg.schur_blocks.is_empty(),
+                "must NEVER certify a false Schur block when an opaque ODE likelihood touches `off`: {:?}",
+                mg.schur_blocks
+            );
+            assert!(
+                mg.woodbury_blocks.is_empty(),
+                "must NEVER certify a false Woodbury block when an opaque ODE likelihood touches `off`"
+            );
+        }
     }
 }

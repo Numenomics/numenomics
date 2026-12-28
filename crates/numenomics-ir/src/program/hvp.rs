@@ -631,9 +631,9 @@ fn un_derivs_1_2(op: UnOp, va: f64, vi: f64) -> (f64, f64) {
             let r = un_derivative(UnOp::NormalLcdf, va, vi);
             let d2 = if va < -30.0 {
                 let inv_x2 = (va * va).recip();
-                // Asymptotic expansion of d^2/dx^2 ln Phi(x) = -1 + 1/x^2 - 6/x^4 + ...
+                // Asymptotic expansion of d^2/dx^2 ln Phi(x) = -1 + 1/x^2 - 6/x^4 + 50/x^6 - ...
                 // (avoids catastrophic cancellation in `va + r` for large negative `va`).
-                -1.0 + inv_x2 * (1.0 - 6.0 * inv_x2)
+                -1.0 + inv_x2 * (1.0 - inv_x2 * (6.0 - 50.0 * inv_x2))
             } else {
                 -r * (va + r)
             };
@@ -644,7 +644,7 @@ fn un_derivs_1_2(op: UnOp, va: f64, vi: f64) -> (f64, f64) {
             let d2 = if va > 30.0 {
                 let inv_x2 = (va * va).recip();
                 // By symmetry ln(1 - Phi(x)) = ln Phi(-x), so f''(x) = (ln Phi)''(-x).
-                -1.0 + inv_x2 * (1.0 - 6.0 * inv_x2)
+                -1.0 + inv_x2 * (1.0 - inv_x2 * (6.0 - 50.0 * inv_x2))
             } else {
                 // `r = -phi / (1 - Phi)` is negative; d/dx[-phi/(1-Phi)] = -r * (va + r).
                 -r * (va + r)

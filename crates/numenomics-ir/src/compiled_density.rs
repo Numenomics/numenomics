@@ -202,6 +202,14 @@ pub struct DensityScratch {
     hvp_transform_derivs: Vec<(f64, f64, f64)>,
 }
 
+/// Failure mode of [`CompiledDensity::objective_hvp`].
+enum HvpObjectiveErr {
+    /// Point lies genuinely outside support (`sigma <= 0` or non-finite).
+    OutsideSupport,
+    /// Primal log-density may be finite via scaled evaluation, but exact HVP overflowed/underflowed.
+    Unavailable,
+}
+
 /// Compiled log-density over unconstrained coordinates. See the [module docs](self).
 #[derive(Clone, Debug)]
 pub struct CompiledDensity {
@@ -321,7 +329,17 @@ impl CompiledDensity {
         }
         let lj = self.forward_hvp(theta, v, scratch);
         self.program.clear_hvp_adjoints(&mut scratch.hvp);
-        let value = finite_or_rejected(self.objective_hvp(lj, scratch));
+        let value = match self.objective_hvp(lj, scratch) {
+            Ok(lp) => finite_or_rejected(lp),
+            Err(HvpObjectiveErr::OutsideSupport) => {
+                hvp.fill(0.0);
+                return Some(f64::NEG_INFINITY);
+            }
+            Err(HvpObjectiveErr::Unavailable) => {
+                hvp.fill(0.0);
+                return None;
+            }
+        };
         if value == f64::NEG_INFINITY {
             hvp.fill(0.0);
             return Some(f64::NEG_INFINITY);
@@ -336,8 +354,10 @@ impl CompiledDensity {
         if simd::all_finite(hvp) {
             Some(value)
         } else {
+            // Primal log-density is finite, so never falsely report `OutsideSupport`;
+            // return `None` so callers fall back cleanly to finite-difference HVPs.
             hvp.fill(0.0);
-            Some(f64::NEG_INFINITY)
+            None
         }
     }
 
@@ -362,7 +382,7 @@ impl CompiledDensity {
         lj
     }
 
-    fn objective_hvp(&self, lj: f64, scratch: &mut DensityScratch) -> f64 {
+    fn objective_hvp(&self, lj: f64, scratch: &mut DensityScratch) -> Result<f64, HvpObjectiveErr> {
         let HvpScratch {
             vals,
             d_vals,
@@ -386,11 +406,18 @@ impl CompiledDensity {
             let (sigma, d_sigma) = g
                 .sigma
                 .map_or((1.0, 0.0), |s| (vals[s as usize], d_vals[s as usize]));
-            if !(sigma > 0.0) {
-                return f64::NEG_INFINITY;
+            if !(sigma > 0.0 && sigma.is_finite()) {
+                return Err(HvpObjectiveErr::OutsideSupport);
             }
             let prec = 1.0 / (sigma * sigma);
+            let rss_0_ok = g.res_0 == 0.0 || (g.rss_0 > 0.0 && g.rss_0.is_finite());
+            if !(prec.is_finite() && prec > 0.0 && rss_0_ok) {
+                return Err(HvpObjectiveErr::Unavailable);
+            }
             let d_prec = -2.0 * prec * d_sigma / sigma;
+            if !d_prec.is_finite() {
+                return Err(HvpObjectiveErr::Unavailable);
+            }
             let mut rss = g.rss_0;
             let mut d_rss = 0.0;
             for rows in &g.narrow {
@@ -427,11 +454,16 @@ impl CompiledDensity {
                 lp -= g.n * sigma.ln();
                 let num = prec * rss - g.n;
                 let d_num = d_prec * rss + prec * d_rss;
-                adj[s as usize] += num / sigma;
-                d_adj[s as usize] += (d_num * sigma - num * d_sigma) / (sigma * sigma);
+                let g_sig = num / sigma;
+                let dg_sig = (d_num * sigma - num * d_sigma) / (sigma * sigma);
+                if !g_sig.is_finite() || !dg_sig.is_finite() {
+                    return Err(HvpObjectiveErr::Unavailable);
+                }
+                adj[s as usize] += g_sig;
+                d_adj[s as usize] += dg_sig;
             }
         }
-        lp
+        Ok(lp)
     }
 
     /// Run the program at `theta`; returns the log-Jacobian.
@@ -2629,5 +2661,174 @@ mod tests {
                 "grad[{k}] mismatch: {a} vs {b}"
             );
         }
+    }
+
+    fn assert_compiled_hvp_matches_fd(
+        density: &CompiledDensity,
+        theta: &[f64],
+        v: &[f64],
+        eps: f64,
+        tol: f64,
+        label: &str,
+    ) {
+        let d = density.dim();
+        let mut sc = DensityScratch::default();
+        let mut hvp = vec![0.0; d];
+        let lp_hvp = density
+            .log_density_hvp(theta, v, &mut hvp, &mut sc)
+            .unwrap_or_else(|| panic!("{label}: expected Some from log_density_hvp"));
+        let mut g = vec![0.0; d];
+        let lp_g = density.log_density_grad(theta, &mut g, &mut sc);
+        assert!(
+            (lp_hvp - lp_g).abs() <= 1e-10 * (1.0 + lp_g.abs()),
+            "{label}: lp mismatch {lp_hvp} vs {lp_g}"
+        );
+        let tp: Vec<f64> = theta.iter().zip(v).map(|(&x, &vi)| x + eps * vi).collect();
+        let tm: Vec<f64> = theta.iter().zip(v).map(|(&x, &vi)| x - eps * vi).collect();
+        let (mut gp, mut gm) = (vec![0.0; d], vec![0.0; d]);
+        let _ = density.log_density_grad(&tp, &mut gp, &mut sc);
+        let _ = density.log_density_grad(&tm, &mut gm, &mut sc);
+        for i in 0..d {
+            let fd = (gp[i] - gm[i]) / (2.0 * eps);
+            let scale = 1.0 + fd.abs().max(hvp[i].abs());
+            let err = (hvp[i] - fd).abs() / scale;
+            assert!(
+                err < tol,
+                "{label} coord {i}: ad={} fd={} rel_err={err:e}",
+                hvp[i],
+                fd
+            );
+        }
+    }
+
+    #[test]
+    fn hvp_matches_central_fd_across_every_unop_and_tail_asymptotics() {
+        // Test every smooth UnOp (including NormalLcdf, NormalLccdf, and AssertPosFinite).
+        let unops: [(&str, fn(Expr) -> Expr, f64); 21] = [
+            ("Neg", |x| -x, 0.7),
+            ("Abs_pos", Expr::abs, 0.7),
+            ("Abs_neg", Expr::abs, -0.7),
+            ("Exp", Expr::exp, 0.4),
+            ("Ln", Expr::ln, 1.3),
+            ("Sqrt", Expr::sqrt, 1.7),
+            ("Square", Expr::square, -0.8),
+            ("Recip", Expr::recip, 1.4),
+            ("Sin", |x| x.apply(UnOp::Sin), 0.6),
+            ("Cos", |x| x.apply(UnOp::Cos), 0.6),
+            ("Atan", |x| x.apply(UnOp::Atan), 0.9),
+            ("Ln1p", |x| x.apply(UnOp::Ln1p), 0.8),
+            ("Expm1", |x| x.apply(UnOp::Expm1), 0.5),
+            ("Softplus", Expr::softplus, -0.6),
+            ("Sigmoid", Expr::sigmoid, 0.5),
+            ("LogSigmoid", Expr::log_sigmoid, -0.4),
+            ("Erf", |x| x.apply(UnOp::Erf), 0.7),
+            ("NormalLcdf", Expr::normal_lcdf, 0.0),
+            ("NormalLccdf", Expr::normal_lccdf, 0.0),
+            ("Lgamma", |x| x.apply(UnOp::Lgamma), 2.3),
+            ("PowI3", |x| x.powi(3), -0.9),
+        ];
+        for (name, build, x0) in unops {
+            let mut b = DensityBuilder::over_reals(2);
+            // Nonlinear composition so both f'(x) and f''(x) are exercised across 2 coords.
+            let arg = Expr::slot(0) + Expr::c(0.3) * Expr::slot(1).square();
+            let lp = build(arg) + Expr::slot(0).square() * Expr::c(-0.1);
+            b.add_factor(&FactorKind::Expression, &[lp]).unwrap();
+            let density = b.finish().unwrap();
+            assert_compiled_hvp_matches_fd(&density, &[x0, 0.4], &[0.8, -0.5], 1e-6, 1e-6, name);
+        }
+
+        // AssertPosFinite: 0.0 derivative for x > 0, OutsideSupport (-inf) for x <= 0.
+        let mut b = DensityBuilder::over_reals(1);
+        let lp = Expr::slot(0).apply(UnOp::AssertPosFinite) - Expr::c(0.5) * Expr::slot(0).square();
+        b.add_factor(&FactorKind::Expression, &[lp]).unwrap();
+        let d_apf = b.finish().unwrap();
+        assert_compiled_hvp_matches_fd(&d_apf, &[1.5], &[0.7], 1e-6, 1e-6, "AssertPosFinite");
+        let mut sc = DensityScratch::default();
+        let mut hvp = [1.0];
+        assert_eq!(
+            d_apf.log_density_hvp(&[-0.5], &[1.0], &mut hvp, &mut sc),
+            Some(f64::NEG_INFINITY)
+        );
+        assert_eq!(hvp[0], 0.0);
+
+        // NormalLcdf and NormalLccdf across origin, moderate tails, and extreme tails (+/-9000)
+        // where naive `-r * (x + r)` suffers catastrophic cancellation.
+        for (name, op, pts) in [
+            (
+                "NormalLcdf",
+                UnOp::NormalLcdf,
+                [-9000.0_f64, -50.0, -30.5, -29.5, -2.0, 0.0, 2.0],
+            ),
+            (
+                "NormalLccdf",
+                UnOp::NormalLccdf,
+                [-2.0_f64, 0.0, 2.0, 29.5, 30.5, 50.0, 9000.0],
+            ),
+        ] {
+            let mut b = DensityBuilder::over_reals(1);
+            b.add_factor(&FactorKind::Expression, &[Expr::slot(0).apply(op)])
+                .unwrap();
+            let density = b.finish().unwrap();
+            for x in pts {
+                let mut hvp = [0.0];
+                let lp = density
+                    .log_density_hvp(&[x], &[1.0], &mut hvp, &mut sc)
+                    .expect("expected Some");
+                assert!(lp.is_finite(), "{name}({x}) lp not finite: {lp}");
+                if x.abs() >= 100.0 {
+                    // Exact asymptotic d^2/dx^2 = -1 + 1/x^2 - 6/x^4 + ...
+                    let expected = -1.0 + 1.0 / (x * x);
+                    assert!(
+                        (hvp[0] - expected).abs() < 1e-7,
+                        "{name}({x}) extreme tail hvp={} expected={expected}",
+                        hvp[0]
+                    );
+                } else {
+                    assert_compiled_hvp_matches_fd(
+                        &density,
+                        &[x],
+                        &[1.0],
+                        1e-5,
+                        1e-5,
+                        &format!("{name}({x})"),
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hvp_small_scale_sigma_underflow_returns_none_not_outside_support() {
+        // Regression for P1-3: at sigma = exp(-400), sigma^2 underflows to 0.0 while
+        // `log_density_grad` stays finite via the scaled path from #275. `log_density_hvp`
+        // must return `None` (fallback to FD HVP), never `Some(NEG_INFINITY)`.
+        let mut g = FactorGraph::new();
+        g.add_block("mu", VarType::Continuous, &[], false).unwrap();
+        g.add_block("log_sigma", VarType::Continuous, &[], false)
+            .unwrap();
+        g.add_factor(
+            "obs",
+            FactorKind::Normal,
+            &[Expr::c(0.0), Expr::slot(0), Expr::slot(1).exp()],
+        )
+        .unwrap();
+        let density = CompiledDensity::compile(&g).unwrap();
+        let theta = [0.0, -400.0];
+        let v = [1.0, 0.5];
+        let mut sc = DensityScratch::default();
+        let mut grad = [0.0; 2];
+        let lp_grad = density.log_density_grad(&theta, &mut grad, &mut sc);
+        assert!(
+            lp_grad.is_finite(),
+            "expected finite log_density_grad at sigma = exp(-400), got {lp_grad}"
+        );
+
+        let mut hvp = [123.0; 2];
+        let res = density.log_density_hvp(&theta, &v, &mut hvp, &mut sc);
+        assert!(
+            res.is_none(),
+            "expected None (not Some(-inf)) when sigma^2 underflows while logp is finite, got {res:?}"
+        );
+        assert_eq!(hvp, [0.0, 0.0]);
     }
 }

@@ -615,10 +615,14 @@ impl ModelGraph {
                 Err("no peeled compiled density available".into())
             });
         }
-        if let Some(density) = source_density
-            && (has_peel || !compiles_well(&mg.graph) || mg.graph.factors().is_empty())
-        {
-            mg.source_density = Some(LazySourceDensity::precompiled(density));
+        if let Some(density) = source_density {
+            let graph_compiles = !has_peel
+                && compiles_well(&mg.graph)
+                && !mg.graph.factors().is_empty()
+                && CompiledDensity::compile(&mg.graph).is_ok();
+            if !graph_compiles {
+                mg.source_density = Some(LazySourceDensity::precompiled(density));
+            }
         }
         mg
     }
