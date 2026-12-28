@@ -105,6 +105,13 @@ pub use subspace_funnel::{FunnelBlock, SubspaceFunnel};
 pub use trace::{Trace, TraceSink};
 pub use whitebox::{StructuralPulledTarget, StructuralPulledTarget as V06StructuralPulledTarget};
 
+/// Upper dimension envelope for black-box dense `O(d^3)` funnel/transport discovery and
+/// dense `O(d^2)`-per-step coordinate maps (`NeckPencil`, `ChildFunnels`, `SubspaceFunnel`).
+///
+/// Above this dimension, dense `d x d` Hessians, eigendecompositions, and per-leapfrog GEMVs
+/// become orders of magnitude slower than sampling directly with a diagonal / low-rank metric.
+pub const MAX_DENSE_TRANSPORT_DIM: usize = 512;
+
 /// Caller-facing statistical output contract (Astra soundness guardrail).
 ///
 /// - [`OutputContract::IndependentBatch`] (default): exact MCMC / independent batch draws.

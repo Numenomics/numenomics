@@ -57,6 +57,8 @@ const SCAN_CALLS: usize = 8;
 const SCAN_STEP: f64 = 0.01;
 /// A certification value mismatch below this multiple of its erratic part may be rounding.
 const NOISE_FACTOR: f64 = 10.0;
+/// Gradient rounding in units of `u (1 + ln M) M` that a certification probe may show.
+const GRAD_ROUNDING_FACTOR: f64 = 8.0;
 /// Machine unit roundoff `u = 2^-53` for IEEE-754 `f64`.
 const UNIT_ROUNDOFF: f64 = 0.5 * f64::EPSILON;
 
@@ -649,8 +651,10 @@ impl<'a> CompiledTarget<'a> {
     }
 
     /// Whether the unconfirmed certification probe `x` says nothing about the lift. A wrong lift
-    /// differs from the oracle by a smooth function, rounding by erratic amounts. A failed
-    /// compiled-force check is never excused as oracle noise.
+    /// differs from the oracle by a smooth function, rounding by erratic amounts. When log-density
+    /// values agree within `LP_TOL`, a gradient difference below the `f64` rounding resolution of
+    /// densities/gradients of magnitude `M` is likewise inconclusive (never counted as confirmed,
+    /// and never excused during [`Self::audit`]).
     fn rounding_explains(&mut self, x: &[f64], pair: &Pair) -> bool {
         if !pair.oracle_lp.is_finite() && !pair.compiled_lp.is_finite() {
             return true;
@@ -662,7 +666,7 @@ impl<'a> CompiledTarget<'a> {
             let erratic = self.value_noise_scan(x, pair);
             return within(pair.lp_diff().abs(), NOISE_FACTOR * erratic);
         }
-        false
+        pair.gradient_below_resolution()
     }
 
     /// Whether the oracle, which rejects `x`, does so for lack of precision: walking from the
@@ -728,6 +732,20 @@ impl Pair {
 
     fn same_value(&self) -> bool {
         within(self.lp_diff().abs(), LP_TOL)
+    }
+
+    /// Whether the gradients differ by no more than `f64` rounding of densities this large.
+    fn gradient_below_resolution(&self) -> bool {
+        let m = [
+            max_abs(self.oracle_grad.iter().copied()),
+            max_abs(self.compiled_grad.iter().copied()),
+            self.oracle_lp.abs(),
+            self.compiled_lp.abs(),
+        ]
+        .into_iter()
+        .fold(1.0, f64::max);
+        let unit = UNIT_ROUNDOFF * (1.0 + m.ln()) * m;
+        within(max_abs(self.grad_diffs()), GRAD_ROUNDING_FACTOR * unit)
     }
 
     fn grad_diffs(&self) -> impl Iterator<Item = f64> {
@@ -1855,5 +1873,136 @@ mod tests {
 
         let (mg_b612, o_b612) = salted_bnn_mir_and_oracle(48, 17, 34);
         bench_pair("salted_bnn_612D", &mg_b612, &o_b612, 500);
+    }
+
+    #[test]
+    fn extreme_lp_ulp_gradient_rounding_excused_while_real_bug_rejected() {
+        // Steep exponential density whose `scale = 2.0` probe reaches `|lp| ~ 1e11` while smaller
+        // probes (`scale <= 1.0`) stay moderate so `>= MIN_PROBES` (4) strictly confirm.
+        let mut g = FactorGraph::new();
+        let x = g.add_block("x", VarType::Continuous, &[2], false).unwrap();
+        g.add_factor(
+            "x0",
+            FactorKind::Normal,
+            &[g.var(x, 0), Expr::c(0.0), Expr::c(1.0)],
+        )
+        .unwrap();
+        g.add_factor(
+            "x1",
+            FactorKind::Normal,
+            &[g.var(x, 1), Expr::c(0.0), Expr::c(1.0)],
+        )
+        .unwrap();
+        // `exp(10 * x_0)` at `|x_0| ~ 2.6` gives `|lp| ~ 2e11`, `|g_0| ~ 2e12`; at `|x_0| <= 1`
+        // gives `|lp| <= 2.2e4`.
+        let scale = (g.var(x, 0) * Expr::c(-5.0)).exp();
+        g.add_factor(
+            "steep",
+            FactorKind::Normal,
+            &[g.var(x, 1), Expr::c(1.0), scale],
+        )
+        .unwrap();
+        let density = CompiledDensity::compile(&g).unwrap();
+
+        // Build an oracle that injects a perturbation ONLY at extreme magnitude (`|lp| >= 1e10`).
+        struct ExtremePerturbOracle {
+            g: FactorGraph,
+            grad_err_fn: fn(f64, f64) -> f64,
+        }
+        impl Target for ExtremePerturbOracle {
+            fn dim(&self) -> usize {
+                2
+            }
+            fn log_density(&self, x: &[f64]) -> f64 {
+                let mut tmp = [0.0; 2];
+                self.g.eval_log_density_grad(x, &mut tmp).unwrap()
+            }
+            fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
+                let lp = self.g.eval_log_density_grad(x, grad).unwrap();
+                if lp.abs() >= 1e10 {
+                    grad[0] += (self.grad_err_fn)(lp, grad[0]);
+                }
+                lp
+            }
+        }
+
+        // Direct unit check at the exact BYM2 failure point (`lp = -1.14e11`, `g = -1.36e12`):
+        // 1-ULP (`2^-12 = 2.44140625e-4`) is excused as inconclusive; `1e-10` relative error and
+        // a genuine `1e-2` bug at `|lp| = |g| = 1.14e11` are cleanly rejected.
+        let exact_oracle = ExtremePerturbOracle {
+            g: g.clone(),
+            grad_err_fn: |_, _| 0.0,
+        };
+        let mut compiled_direct = CompiledTarget::new(&exact_oracle, density.clone());
+        let x_hi = [2.6, 0.0];
+        let mut pair_ulp = Pair {
+            oracle_lp: -114_063_987_410.014_8,
+            compiled_lp: -114_063_987_410.014_8,
+            oracle_grad: vec![-1.357_25e12, 0.0],
+            compiled_grad: vec![-1.357_25e12 + 2.441_406_25e-4, 0.0],
+        };
+        assert!(compiled_direct.rounding_explains(&x_hi, &pair_ulp));
+
+        // 1e-10 relative gradient error at |g| = 1.357e12 (~135.7) MUST be rejected.
+        pair_ulp.compiled_grad[0] = pair_ulp.oracle_grad[0] * (1.0 + 1e-10);
+        assert!(!compiled_direct.rounding_explains(&x_hi, &pair_ulp));
+
+        // Genuine 1e-2 gradient bug at |lp| = |g| = 1.14e11 MUST be rejected.
+        let pair_bug = Pair {
+            oracle_lp: -114_063_987_410.014_8,
+            compiled_lp: -114_063_987_410.014_8,
+            oracle_grad: vec![-114_063_987_410.0, 0.0],
+            compiled_grad: vec![-114_063_987_410.0 + 1e-2, 0.0],
+        };
+        assert!(!compiled_direct.rounding_explains(&x_hi, &pair_bug));
+
+        // End-to-end `certify()` with a seed that hits `|lp| >= 1e10` on a `scale = 2.0` probe:
+        // find a deterministic seed where the extreme probe is hit so we actually exercise it.
+        let seed = (1_u64..1000)
+            .find(|&s| {
+                let mut rng = sampling::stream(s, PhaseDomain::Pilot, u64::MAX, StreamTag::Fit, 0);
+                let mut hit = false;
+                let mut normal = 0_usize;
+                for scale in PROBE_SCALES {
+                    let pt = [scale * rng.normal_f64(), scale * rng.normal_f64()];
+                    let lp = exact_oracle.log_density(&pt);
+                    if lp.is_finite() && lp.abs() >= 1e10 && lp.abs() <= 1e14 {
+                        hit = true;
+                    } else if lp.is_finite() && lp.abs() < 1e6 {
+                        normal += 1;
+                    }
+                }
+                hit && normal >= MIN_PROBES
+            })
+            .expect("deterministic seed hitting |lp| in [1e10, 1e14]");
+
+        // 4-ULP perturbation on the extreme probe (`> LP_TOL` so `confirm()` cannot pass it)
+        // certifies cleanly because `rounding_explains()` marks that probe inconclusive while the
+        // `>= MIN_PROBES` moderate probes strictly confirm.
+        let ulp_oracle = ExtremePerturbOracle {
+            g: g.clone(),
+            grad_err_fn: |_lp, g0| 4.0 * f64::EPSILON * g0.abs().max(1.0),
+        };
+        let mut compiled_ulp = CompiledTarget::new(&ulp_oracle, density.clone());
+        assert_eq!(compiled_ulp.certify(seed), Ok(()));
+
+        // 1e-10 relative gradient error on the extreme probe MUST still reject certification.
+        let rel_bug_oracle = ExtremePerturbOracle {
+            g: g.clone(),
+            grad_err_fn: |_lp, g0| 1e-10 * g0.abs().max(1.0),
+        };
+        let mut compiled_rel_bug = CompiledTarget::new(&rel_bug_oracle, density.clone());
+        let err = compiled_rel_bug
+            .certify(seed)
+            .expect_err("1e-10 relative gradient bug at extreme |lp| must fail certification");
+        assert!(err.contains("gradient differs"), "{err}");
+
+        // And `audit()` NEVER excuses a gradient discrepancy even when below `gradient_below_resolution`.
+        let mut compiled_audit = CompiledTarget::new(&ulp_oracle, density);
+        let extreme_draw = vec![vec![vec![2.65, 0.0]]];
+        assert!(
+            compiled_audit.audit(&extreme_draw, false).is_err(),
+            "audit() must stay strict and never excuse gradient mismatches"
+        );
     }
 }
