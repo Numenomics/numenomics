@@ -5,7 +5,7 @@
 Numenomics is a Rust probabilistic programming language (**Numenomics PPL**, `.num`) and Bayesian posterior inference engine (**Cascade**), with prebuilt packages for **Python** (PyPI), **R** (R-universe), and **CLI / LSP / C ABI** (GitHub Releases), plus bindings for Julia, BridgeStan, Vulkan GPUs, and WebAssembly.
 
 - **Numenomics PPL (`.num`):** Structure-preserving declarative modeling with certificate-checked graph rewrites (Pass 4 `LogQuad`/`BlockDiag` elimination), an independent Reference Interpreter (`audit` / `bisect`), Stan/PyMC/`brms` importers, `numenomics` CLI/MCP server, and `numenomics-lsp`. See [docs/rosetta-stone.md](docs/rosetta-stone.md) and [docs/llms.txt](docs/llms.txt).
-- **Flagship sampler:** **Cascade** (`numenomics_engine::cascade`, v0.8) adapts to computational budgets and model geometry, with versioned submodules (`cascade::v02`–`cascade::v06`) kept for reproducibility. See [docs/CASCADE.md](docs/CASCADE.md) for version details and extended examples.
+- **Flagship sampler:** **Cascade** (`numenomics_engine::cascade`, v0.8) adapts to computational budgets and model geometry, with versioned submodules (`cascade::v05` and `cascade::v02`) kept for reproducibility. See [docs/CASCADE.md](docs/CASCADE.md) for version details and extended examples.
 - **Ecosystem:** [numenomics.com](https://numenomics.com) · [Docs](https://numenomics.com/docs/) · [PyPI](https://pypi.org/project/numenomics/) · [R-universe](https://numenomics.r-universe.dev) · [APIN benchmarks](https://apin.numenomics.com) · [Inference Atlas](https://atlas.numenomics.com) · [Research papers](https://papers.numenomics.com) · [Mechanized proofs (`pudding`)](https://github.com/Numenomics/pudding)
 
 The logo was painted by my [lovely mom](https://www.artandfun.net/).
@@ -149,9 +149,21 @@ numenomics mcp            # JSON-RPC 2.0 stdio MCP server for coding agents
 numenomics-lsp            # Stdio LSP server for .num models
 ```
 
-`crates/numenomics-cli/Cargo.toml` and `crates/numenomics-lsp/Cargo.toml` also ship `[package.metadata.binstall]` metadata matching the GitHub Release archive layout (`cargo binstall numenomics-cli numenomics-lsp`).
+`crates/numenomics-cli/Cargo.toml` and `crates/numenomics-lsp/Cargo.toml` are published to crates.io and ship `[package.metadata.binstall]` metadata matching the GitHub Release archive layout:
+
+```bash
+# Prebuilt binaries via cargo-binstall or source install from crates.io
+cargo binstall numenomics-cli numenomics-lsp
+cargo install numenomics-cli numenomics-lsp
+```
 
 ### Rust
+
+Add `numenomics-engine` from [crates.io](https://crates.io/crates/numenomics-engine):
+
+```bash
+cargo add numenomics-engine
+```
 
 ```rust
 use numenomics_engine::core::golden::StandardNormal;
@@ -165,15 +177,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-For custom log-density oracles, Cascade (`run_cascade_v06` / `run_cascade_v06_with_model`), simulation-based inference (`Prism`, `DeFinettiEpistemicPFN`), and specialized samplers, see [docs/CASCADE.md](docs/CASCADE.md) and [`crates/numenomics-engine/examples/`](crates/numenomics-engine/examples/).
+For custom log-density oracles, Cascade (`run_cascade` / `run_cascade_with_model`), simulation-based inference (`Prism`, `DeFinettiEpistemicPFN`), and specialized samplers, see [docs/CASCADE.md](docs/CASCADE.md) and [`crates/numenomics-engine/examples/`](crates/numenomics-engine/examples/).
 
 ### Julia & C ABI
 
-Download `libnumenomics_ffi` + `include/numenomics.h` from [GitHub Releases](https://github.com/Numenomics/numenomics/releases) or build from source (`cargo build --release -p numenomics-ffi`; header at [`bindings/numenomics-ffi/include/numenomics.h`](bindings/numenomics-ffi/include/numenomics.h)):
+Install the Julia package directly from GitHub (`subdir="bindings/julia"`), or download `libnumenomics_ffi` + `include/numenomics.h` from [GitHub Releases](https://github.com/Numenomics/numenomics/releases) / build from source (`cargo build --release -p numenomics-ffi`; header at [`bindings/numenomics-ffi/include/numenomics.h`](bindings/numenomics-ffi/include/numenomics.h)):
 
 ```julia
-include("bindings/julia/src/Numenomics.jl")
-using .Numenomics
+using Pkg
+Pkg.add(url="https://github.com/Numenomics/numenomics", subdir="bindings/julia")
+
+using Numenomics
 
 oracle = register_logdensity_oracle(model) # any LogDensityProblems.jl model
 res = run_nuts(oracle; n_chains=4, n_warmup=250, n_draws=500, seed=42)
@@ -194,7 +208,7 @@ let result = run_nuts_plan_parallel(prepared, &NutsConfig::default())?;
 
 | Crate | Role |
 | :--- | :--- |
-| [`numenomics-cli`](crates/numenomics-cli/src/lib.rs) | Unified CLI & MCP server (`doc`, `check`, `fmt`, `explain`, `bench`, `sample`, `predict`, `loo`, `priorsense`, `sbc`, `audit`, `bisect`, `import-stan`, `mcp`) |
+| [`numenomics-cli`](crates/numenomics-cli/src/lib.rs) | Unified CLI & MCP server (`doc`, `check`, `fmt`, `explain`, `bench`, `sample`, `predict`, `loo`, `loo-compare`, `priorsense`, `sbc`, `audit`, `bisect`, `import-stan`, `mcp`) |
 | [`numenomics-lsp`](crates/numenomics-lsp/src/main.rs) | Zero-dependency stdio LSP server for `.num` models (diagnostics with `N30` counterexamples, canonical formatting, elimination/bijector hover) |
 | [`numenomics-lower`](crates/numenomics-lower/src/lib.rs) | PPL posterior sampling, `NumFit` persistence, predictions, PSIS-LOO/WAIC, `priorsense`, and SBC |
 | [`numenomics-passes`](crates/numenomics-passes/src/lib.rs) | Fixed Pass 0–6 compiler stack: sufficient statistics, certificate-emitting `LogQuad`/`BlockDiag` elimination, bijectors, and `explain()` |

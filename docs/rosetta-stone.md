@@ -2,7 +2,7 @@
 
 Side-by-side translation guide mapping **Stan**, **PyMC**, **R (`model({})`)**, and **Python (`with model(...)`)** idioms directly to canonical **`.num`** models.
 
-Every `.num` snippet in Sections 1–12 matches the current `numenomics-syntax` lexer, parser, lowerer, and Pass-0 static checker verbatim. Section 13 lists upcoming v0.2 syntax extensions clearly marked as planned.
+Every `.num` snippet in Sections 1–13 matches the current v0.8.0 `numenomics-syntax` lexer, parser, lowerer, and Pass-0 static checker verbatim. Install the CLI via `cargo binstall numenomics-cli numenomics-lsp` or `cargo install numenomics-cli numenomics-lsp` (crates.io) and compare fits with `numenomics loo-compare`.
 
 ---
 
@@ -654,18 +654,29 @@ with pm.Model() as m:
 
 ---
 
-## 13. Upcoming v0.2 Syntax (Planned — Not Yet in Parser)
+## 13. Likelihood Modifiers, `*_lpdf` Kernels & ODEs (v0.8.0)
 
-> **Status:** The following modifiers are planned syntax extensions for truncation, censoring, and missing-data imputation. They are **not** accepted by the v0.1 `numenomics-syntax` parser yet; do not emit them when targeting current `numenomics check`.
+v0.8.0 supports chainable likelihood modifiers (`| trunc(lo, hi)`, `| cens(lo, hi)`, `| weight(w)`, `| mi(mask)`), `log_add_exp` / `cauchit_inv`, the six built-in `*_lpdf` density kernels (`normal_lpdf`, `mv_normal_lpdf`, `mv_normal_chol_lpdf`, `mv_student_t_lpdf`, `mv_normal_mix_lpdf`, `mv_student_t_mix_lpdf`), and 7-arg `ode_rk45_lotka_volterra(y0, t0, ts, theta, rtol, atol, max_steps)`:
 
 ```num
-// Truncation (planned)
+// Truncation, open-sided censoring (`_` leaves a bound open), and observation weights
 observe y[i] ~ normal(mu, sigma) | trunc(0, 10)
+observe t[i] ~ exponential(rate) | cens(censor_time[i], _)
+observe y[i] ~ normal(mu, sigma) | weight(w[i])
 
-// Right / left / interval censoring (planned)
-observe t[i] ~ exponential(rate) | cens(right = censor_time[i])
+// Missing-value indicator (`is_missing: bool[Obs]` on parameter or `observe`)
+model masked[Obs](is_missing: bool[Obs], y: real[Obs] | mi(is_missing)) {
+    mu ~ normal(0, 5)
+    sigma: positive ~ exponential(1)
+    plate i in Obs {
+        observe y[i] ~ normal(mu, sigma)
+    }
+}
 
-// Missing-value imputation (planned)
-y_obs = mi(y, is_missing)
-observe y_obs[i] ~ normal(mu, sigma)
+// Built-in log-density kernels, math helpers, and 7-arg RK45 ODE tolerances
+// log_add_exp(a, b), cauchit_inv(eta)
+// normal_lpdf(x, mu, sigma), mv_normal_lpdf(x, mu, Sigma), mv_normal_chol_lpdf(x, mu, L),
+// mv_student_t_lpdf(x, nu, mu, Sigma), mv_normal_mix_lpdf(x, log_w, mu, Sigma),
+// mv_student_t_mix_lpdf(x, log_w, nu, mu, Sigma)
+// sol = ode_rk45_lotka_volterra(y0, t0, ts, theta, 1e-6, 1e-6, 1000000)
 ```

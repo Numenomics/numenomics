@@ -103,10 +103,11 @@ pub struct NeckPencilConfig {
     /// Maximum allowed median separability discrepancy
     /// `|kappa_proj(x_proj) - kappa_analytic(z)| / n`, where
     /// `kappa_analytic(z) / n := 1 + (v · grad log p(z) - exp(-2 a^T z) ||C_k z - d_k||^2) / n`.
-    /// For any separable scale-coupled block (regardless of how negative `g'(t) / n` is), both
-    /// estimators agree identically (`discrepancy = 0`); a large discrepancy refutes separability
-    /// (e.g. non-centered intercept likelihood blocks whose projection onto `C_k x = d_k` blows up
-    /// non-block data residuals).
+    /// The default threshold (`4.0`) is an empirical separability guard (not Lean-derived).
+    /// `discrepancy = 0` holds whenever the non-block residual `g` has `v · grad g` unchanged by
+    /// projecting `z` onto `C_k x = d_k` (regardless of how negative `g'(t) / n` is); a large
+    /// discrepancy refutes separability (e.g. non-centered intercept likelihood blocks whose
+    /// projection onto `C_k x = d_k` blows up non-block data residuals).
     pub max_neck_mass_sep: f64,
     /// Deterministic Philox root seed for probe vectors.
     pub seed: u64,
@@ -4380,6 +4381,120 @@ mod tests {
         assert!(
             res_bad.is_err(),
             "expected failure on near-singular [C_k; a^T] projector, got {res_bad:?}"
+        );
+    }
+
+    #[test]
+    fn neck_mass_separability_guard_rejects_low_kappa_high_sep_candidate() {
+        // Non-separable quadratic likelihood `-0.5 * alpha * ||x - m * t * 1||^2` is negligible
+        // compared to `exp(-2 t)` in the deep neck (`t << 0`, so two-Hessian pencil recovery and
+        // unseen-point checks pass cleanly), has `prior_frac ≈ 0.35 >> 0.01` at typical draws
+        // around `t ≈ 1`, and yields `kappa_proj / n ≈ -alpha * m^2 * t < 0 < 0.5` along the
+        // projected neck `x_proj = 0`. However, projecting `x` from `mean(x) ≈ alpha * m * t /
+        // (w + alpha)` to `0` shifts `v · grad g` by `alpha * m * mean(x) ≈ 8.0 > 4.0`, so the
+        // empirical `max_neck_mass_sep = 4.0` guard must reject it.
+        let n = 16_usize;
+        let nb = 2_usize;
+        let d = n + nb + 1; // [x(16), b(2), t]
+        let t_idx = d - 1;
+        let alpha = 0.25_f64;
+        let m_shift = 7.0_f64;
+        let t_mean = 1.0_f64;
+
+        let eval_nonsep = |u: &[f64]| -> Option<(f64, Vec<f64>)> {
+            let t = u[t_idx];
+            let w = (-2.0 * t).exp();
+            if !w.is_finite() {
+                return None;
+            }
+            let mut q = 0.0_f64;
+            let mut q_shift = 0.0_f64;
+            let mut sum_shift = 0.0_f64;
+            let mut g = vec![0.0_f64; d];
+            for i in 0..n {
+                let xi = u[i];
+                let diff = xi - m_shift * t;
+                q += xi * xi;
+                q_shift += diff * diff;
+                sum_shift += diff;
+                g[i] = -w * xi - alpha * diff;
+            }
+            let mut lp =
+                -(n as f64) * t - 0.5 * w * q - 0.5 * alpha * q_shift - 0.5 * (t - t_mean).powi(2);
+            for j in 0..nb {
+                let bj = u[n + j];
+                lp -= 0.5 * bj * bj;
+                g[n + j] = -bj;
+            }
+            g[t_idx] = -(n as f64) + w * q + alpha * m_shift * sum_shift - (t - t_mean);
+            if lp.is_finite() && g.iter().all(|v| v.is_finite()) {
+                Some((lp, g))
+            } else {
+                None
+            }
+        };
+
+        let mut rng = Substream::new(0x5E9A_0001, PhaseDomain::Pilot, 0x7E57_0099, 0);
+        let mut zs = Vec::with_capacity(64);
+        let mut gs = Vec::with_capacity(64);
+        for _ in 0..64 {
+            let mut u = vec![0.0_f64; d];
+            let t = t_mean + 0.5 * rng.normal_f64();
+            let w = (-2.0 * t).exp();
+            let prec = w + alpha;
+            let cond_mean = alpha * m_shift * t / prec;
+            let sd_x = (1.0 / prec).sqrt();
+            u[t_idx] = t;
+            for i in 0..n {
+                u[i] = cond_mean + sd_x * rng.normal_f64();
+            }
+            for j in 0..nb {
+                u[n + j] = rng.normal_f64();
+            }
+            let (_, g) = eval_nonsep(&u).unwrap();
+            zs.push(u);
+            gs.push(g);
+        }
+
+        // Control: disabling only `max_neck_mass_sep` (keeping `max_neck_mass_rate = 0.5`) must
+        // admit the block with `kappa / n < 0.5`.
+        let cfg_nosep = NeckPencilConfig {
+            max_neck_mass_sep: f64::INFINITY,
+            ..NeckPencilConfig::default()
+        };
+        let (opt_nosep, diag_nosep) =
+            NeckPencilTransport::discover_and_fit_with_config(&zs, &gs, &cfg_nosep, &eval_nonsep);
+        assert!(
+            opt_nosep.is_some() && diag_nosep.active,
+            "control with max_neck_mass_sep=inf should admit block: {diag_nosep:?}"
+        );
+        let rate_ctrl = diag_nosep
+            .max_neck_mass_rate_observed
+            .expect("control run must record kappa/n");
+        assert!(
+            rate_ctrl < 0.5,
+            "candidate must satisfy kappa/n < 0.5, got {rate_ctrl:.4}"
+        );
+
+        // With the default empirical separability guard (`max_neck_mass_sep = 4.0`), the same
+        // candidate (`kappa/n < 0.5`, `sep > 4.0`) must be rejected.
+        let (opt_default, diag_default) =
+            NeckPencilTransport::discover_and_fit(&zs, &gs, &eval_nonsep);
+        assert!(
+            opt_default.is_none() && !diag_default.active,
+            "default max_neck_mass_sep=4.0 must reject non-separable candidate with kappa/n < 0.5: {diag_default:?}"
+        );
+        assert!(
+            diag_default.max_neck_mass_rate_observed.is_none(),
+            "rejected run must not report an admitted max_neck_mass_rate_observed: {diag_default:?}"
+        );
+        assert!(
+            diag_default
+                .candidate_neck_mass_rates
+                .iter()
+                .any(|&r| r < 0.5),
+            "candidate diagnostics must show the rejected block had kappa/n < 0.5: {:?}",
+            diag_default.candidate_neck_mass_rates
         );
     }
 }

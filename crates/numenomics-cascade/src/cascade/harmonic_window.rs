@@ -1,5 +1,5 @@
 //! **M2** — mode-centered `O(dk)` split-harmonic flow and the antithetic random-origin
-//! windowed orbit sampler (`ROW-MHMC`), matching `pudding/lean/Cascade/SplitHarmonicWindow.lean`.
+//! windowed orbit sampler (`ROW-MHMC`), matching `pudding/lean/src/Cascade/Kernels/SplitHarmonicWindow.lean`.
 //!
 //! * [`FrozenDplrHarmonic`] freezes a diagonal-plus-low-rank quadratic model
 //!   `U_0(z) = 1/2 (z - c)^T A (z - c)`, `A = a I + V diag(lambda) V^T`, and integrates its

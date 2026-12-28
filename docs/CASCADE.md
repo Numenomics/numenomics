@@ -6,7 +6,7 @@ Numenomics organizes **Cascade** under the versioned `numenomics_engine::cascade
 
 | Module | Release | Entry points | Reference |
 | :--- | :--- | :--- | :--- |
-| `numenomics_engine::cascade` | **Cascade v0.8** (default) | `run_cascade`, `run_cascade_with_model`, `CascadeConfig`, `OutputContract`, `ModelGraph` | Layer-1 Adaptive-WALNUTS + `FrozenStudentImh` heavy-tail fast path (black-box `CondGaussianTransport` + `SubspaceFunnel` + `ChildFunnels`, smooth early exit & WALNUTS disable) + Layer-2 Always-On White-Box IR (`stanc3 --debug-mir` → `ModelGraph`, Schur + Woodbury collapse, plate-shared metrics) |
+| `numenomics_engine::cascade` | **Cascade v0.8** (default) | `run_cascade`, `run_cascade_with_model`, `CascadeConfig`, `OutputContract`, `ModelGraph` | Layer-1 Adaptive-WALNUTS + `FrozenStudentImh` heavy-tail fast path (black-box `CondGaussianTransport` + `SubspaceFunnel` + `ChildFunnels` + `NeckPencilTransport`, smooth early exit & WALNUTS disable) + Layer-2 Always-On White-Box IR (native `.num` `ReducedPosterior` or `stanc3 --debug-mir` → `ModelGraph`, exact AD HVP, Schur + Woodbury collapse, plate-shared metrics) |
 | `numenomics_engine::cascade::v05` | **Cascade v0.5** | `run_cascade`, `run_cascade_with_plan`, `fit_cascade_plan`, `CascadePlan`, `CascadeRunConfig` | [Paper 16](https://papers.numenomics.com/html/16-sota-posterior-engine.html) |
 | `numenomics_engine::cascade::v02` | **Cascade v0.2** | `run_cascade_parallel`, `run_cascade_local`, `CascadeConfig` | Discrete five-route baseline (`numenomics-algo::cascade`) |
 
@@ -32,22 +32,22 @@ let target = FnTarget::new(
     },
 );
 
-let cfg = V06RunConfig {
+let cfg = CascadeConfig {
     max_evals: 25_000,
     n_chains: 4,
     draws_per_chain: 500,
     seed: 42,
     output_contract: OutputContract::IndependentBatch,
-    ..V06RunConfig::default()
+    ..CascadeConfig::default()
 };
 
 // Layer-1 black-box entry point:
-let out = run_cascade_v06(&target, &cfg);
+let out = run_cascade(&target, &cfg);
 assert!(!out.abstained);
 
 // Layer-2 white-box entry point (passes optional PPL-agnostic `ModelGraph`):
 let model: Option<ModelGraph> = None;
-let out_wb = run_cascade_v06_with_model(&target, model.as_ref(), &cfg);
+let out_wb = run_cascade_with_model(&target, model.as_ref(), &cfg);
 assert!(!out_wb.abstained);
 ```
 
@@ -60,7 +60,7 @@ Cascade v0.8 enforces an explicit contract boundary between sample generation an
 
 ### Layer-2 always-on white-box `ModelGraph` passes
 
-When a Stan program (`.stan`) or pre-dumped `stanc3 --debug-mir` + data JSON is available, `ModelGraph::from_stan_mir` automatically runs strictly sound structural passes before falling back seamlessly to Layer-1 black-box inference:
+When a native `.num` model (via `NativeCascadeSession` bridging compiled `ReducedPosterior` directly to Layer-2 `ModelGraph` with exact forward-over-reverse AD Hessian-vector products via `Target::log_density_hvp`, zero `stanc3` required) or a Stan program (`.stan`) / pre-dumped `stanc3 --debug-mir` + data JSON (`ModelGraph::from_stan_mir`) is available, Cascade automatically runs strictly sound structural passes before falling back seamlessly to Layer-1 black-box inference:
 
 - **Pass 0 (Affine peeling):** peels leading `u = A * z + b` transforms, and compositions of them, to restore axis-aligned sparsity.
 - **Pass 1 (Structural hierarchical non-centering):** extracts exact lower-triangular scale-location DAG bijections (including Regularized Horseshoe and chained bivariate Cholesky blocks) with exact analytical VJP pullbacks and optional Stage-1 empirical partial non-centering (`alpha_c`). All edges run as one batched program of `v` (`numenomics_ir::FunnelMap`), which computes shared subexpressions once and equal operations as vector loops; that the batches change neither values, gradient nor log-Jacobian is proven in [`StraightLine.lean`](https://github.com/Numenomics/pudding/blob/main/lean/src/Cascade/Transforms/StraightLine.lean).
@@ -84,15 +84,17 @@ The target still decides what is sampled:
 
 The rule that releases draws, the choice of the audited draws and the budget arithmetic are proven (`numenomics_kernels::v06_density_gate`). The floating-point comparison behind each verdict is only tested, and an audit cannot see an error in a region that the sampler never visits.
 
-`V06Diagnostics::compiled_density_active` says which density was sampled. `total_evals` counts every evaluation, compiled and discarded ones included; `oracle_evals` counts the calls to the target. An external call meter sees only the latter, so evaluation budgets and ESS per evaluation must use `total_evals`.
+`CascadeDiagnostics::compiled_density_active` says which density was sampled. `total_evals` counts every evaluation, compiled and discarded ones included; `oracle_evals` counts the calls to the target. An external call meter sees only the latter, so evaluation budgets and ESS per evaluation must use `total_evals`.
 
-Set `V06RunConfig::enable_compiled_density = false` or `NUMENOMICS_V06_COMPILED=0` to always sample the target.
+Set `CascadeConfig::enable_compiled_density = false` or `NUMENOMICS_CASCADE_COMPILED=0` to always sample the target.
 
 ### Layer-1 black-box funnels & smooth fast paths
 
-Without a model (and when `whitebox_funnel_edges == 0`, `d <= 64`), `v06::cond_gaussian` first probes for exponential-precision conditional-Gaussian drivers (`35 + 4d` metered gradient probes) using rank-3 second-difference score-subspace intersection and constructs a bounded exact conditional-Gaussian transport `(t, z)`. When declined, `v06::subspace_funnel` looks for funnels in the warmup draws and their gradients across three disjoint folds (fit, select, and deployed bounded gate), undoing a funnel only if it narrows the range of scales at least twofold on held-out draws. `enable_funnel = false` switches all of them off.
+Without a model (and when `whitebox_funnel_edges == 0`, `d <= 64`), `cascade::engine::cond_gaussian` first probes for exponential-precision conditional-Gaussian drivers (`35 + 4d` metered gradient probes) using rank-3 second-difference score-subspace intersection and constructs a bounded exact conditional-Gaussian transport `(t, z)`. When declined, `cascade::engine::subspace_funnel` looks for funnels in the warmup draws and their gradients across three disjoint folds (fit, select, and deployed bounded gate), undoing a funnel only if it narrows the range of scales at least twofold on held-out draws. `enable_funnel = false` switches all of them off.
 
-When neither finds a scale shared by several coefficients, `v06::child_funnels` looks for posteriors in which every coefficient has a scale of its own, such as a regularized horseshoe. It works in any dimension and any rotation, from gradients alone:
+In higher dimensions (`d > 64`), `cascade::engine::neck_pencil::NeckPencilTransport` recovers multi-driver hierarchical funnels from a two-Hessian generalized-eigenvalue pencil in the prior-dominated neck. Each candidate block is gated by a one-sided neck-mass scaling check `kappa / n < 0.5` (midpoint separation formalized in `Cascade.Transforms.NeckPencil.neckMassRate_midpoint_separation`), which admits genuine scale priors even when strong shrinkage pushes `g'(t) / n < -0.5` while rejecting non-centered likelihood blocks (`kappa / n ≈ 1`), paired with an empirical separability discrepancy guard (`max_neck_mass_sep = 4.0`).
+
+When neither finds a scale shared by several coefficients, `cascade::engine::child_funnels` looks for posteriors in which every coefficient has a scale of its own, such as a regularized horseshoe. It works in any dimension and any rotation, from gradients alone:
 
 1. Four Hessians show whether any precision varies between draws. If not, the search ends there. Twenty more, jointly diagonalized, give the coefficients ("children").
 2. Gradients on both sides of 40 draws along each child give its precision and how that depends on every other coordinate, and separate the children from each other. This repeats until the error at the points of the Hessians, which the fit does not see, stops falling.
@@ -102,13 +104,13 @@ The transport then divides each child by its scale. It is installed only if it a
 
 On multimodal targets, Phase-0 `scout.basins` (including saved local Cholesky factors) are handed directly to `MultiChartBridge` via `run_cascade_with_seeded_basins_and_plan` without re-running `find_basins()`. On verified smooth targets, Anneal-verified `v06_early_warmup_exit` exits warmup early (~step 256) and `v06_walnuts_smooth_disable` disables WALNUTS micro-stepping in production.
 
-In Cascade v0.8, verified elliptical Student-t and multimodal Student-t posteriors (`d <= 96`) route to `V06Kernel::FrozenStudentImh`: a scale-free two-radius affine radial score probe, multi-shell far-field gradient residual checks, and a held-out 96-draw pilot (`rel_ess >= 0.35`, cold IMH acceptance `>= 0.70`, `max_w / mean_w <= 5.0`, Pareto `k_hat <= 0.50`) admit a frozen `StudentTMixture` proposal before production, which then runs 1-eval cached IMH transitions interleaved with fixed-stride RWMH rescue steps.
+In Cascade v0.8, verified elliptical Student-t and multimodal Student-t posteriors (`d <= 96`) route to `CascadeKernel::FrozenStudentImh`: a scale-free two-radius affine radial score probe, multi-shell far-field gradient residual checks, and a held-out 96-draw pilot (`rel_ess >= 0.35`, cold IMH acceptance `>= 0.70`, `max_w / mean_w <= 5.0`, Pareto `k_hat <= 0.50`) admit a frozen `StudentTMixture` proposal before production, which then runs 1-eval cached IMH transitions interleaved with fixed-stride RWMH rescue steps.
 
 ### Copies of one basin
 
 Many posteriors come in copies. Exchanging the labels of two mixture components, flipping the sign of a latent factor together with its loadings, or relabelling the hidden units of a network leaves the density as it is. The copies hold equal mass, but no chain crosses between them, and a scout takes them for basins of their own.
 
-After the scout, and before a kernel is chosen, `v06::coordinate_symmetry` looks for signed permutations of the coordinates that preserve the density. It takes 2 to 4 gradients to see that there are none, unless some coordinates look interchangeable at first, and up to about `40 d` plus two per basin and coordinate to find them. If there are any:
+After the scout, and before a kernel is chosen, `cascade::engine::coordinate_symmetry` looks for signed permutations of the coordinates that preserve the density. It takes 2 to 4 gradients to see that there are none, unless some coordinates look interchangeable at first, and up to about `40 d` plus two per basin and coordinate to find them. If there are any:
 
 - they are completed to the group that they generate;
 - scouted basins that are copies of each other are folded into one, so that a posterior whose only modes are copies is sampled as a unimodal one;
@@ -123,7 +125,7 @@ The search finds a symmetry only if that is a signed permutation of the *unconst
 
 ### Choosing between basins
 
-Chains that sit in different basins each look converged, so basins have to be weighed against each other. When the scout sees more than one basin and `d <= 80`, `v06::basin_explorers` runs a tournament before warmup: short chains start from tempered, dispersed and scouted positions, and those that explore the same basin are weighed together: no barrier separates them, and their draws reach the same log-density. The second condition matters, because a chain that is still climbing, or stuck on a shoulder, often has a clear path to the peak. `v06::basin_evidence` estimates the log mass of each by bridge sampling. The production chains then start in the remaining basins in proportion to mass. Chains are tested the same way between the warmup stages.
+Chains that sit in different basins each look converged, so basins have to be weighed against each other. When the scout sees more than one basin and `d <= 80`, `cascade::engine::basin_explorers` runs a tournament before warmup: short chains start from tempered, dispersed and scouted positions, and those that explore the same basin are weighed together: no barrier separates them, and their draws reach the same log-density. The second condition matters, because a chain that is still climbing, or stuck on a shoulder, often has a clear path to the peak. `cascade::engine::basin_evidence` estimates the log mass of each by bridge sampling. The production chains then start in the remaining basins in proportion to mass. Chains are tested the same way between the warmup stages.
 
 A basin is dropped only if it is provably negligible: the upper bound on its log mass has to lie more than 15 nats below a lower bound on that of the whole posterior, so that it holds at most `3.1e-7` of it. For every candidate mass, a product over the draws has an expectation of at most one if the candidate is right, and by Markov's inequality it is rarely large. Candidates for which it is large are ruled out. This holds at every sample size and for basins of any shape, and needs no variance estimate and no tuned margin. Each decision drops a given basin that is not negligible with probability at most `1e-3` ([`BasinEvidence.lean`](https://github.com/Numenomics/pudding/blob/main/lean/src/Cascade/Transforms/BasinEvidence.lean), `wrong_drop_measure_le`).
 
@@ -133,11 +135,11 @@ A chain that starts far out climbs for a while before it settles. Those draws be
 
 If the bounds do not settle the matter within the search, the basin stays, and chains are assigned by the estimates. A basin, or a part of one, that no chain entered cannot be weighed. The notes of a run give an estimated bound on the probability that one more start would have found a new one.
 
-Under a time limit, the search may use up the warmup window but no more. The kernel then gets at least two fifths of the time that is left, taken from sampling, to find its step size and metric (`v06::warmup_split`, verified with Anneal as `numenomics_kernels::warmup_split`). A search that is cut short drops no basin without the evidence above. Its last complete round stands. If that round left a basin without a mass, the chains take turns in all that remain, and if no round was completed, they start in the basins of the scout. The notes of the run say which of these happened and how many basins were left undecided. Runs with an evaluation cap skip the search. If a chain has no step size of its own when the budget ends, the run abstains.
+Under a time limit, the search may use up the warmup window but no more. The kernel then gets at least two fifths of the time that is left, taken from sampling, to find its step size and metric (`cascade::engine::warmup_split`, verified with Anneal as `numenomics_kernels::warmup_split`). A search that is cut short drops no basin without the evidence above. Its last complete round stands. If that round left a basin without a mass, the chains take turns in all that remain, and if no round was completed, they start in the basins of the scout. The notes of the run say which of these happened and how many basins were left undecided. Runs with an evaluation cap skip the search. If a chain has no step size of its own when the budget ends, the run abstains.
 
 ### Tracing a run
 
-`numenomics-worker --trace DIR` (or `NUMENOMICS_V06_TRACE=DIR`) writes the warmup draws, gradients and routing decisions of a run to `DIR`. It does not change the run.
+`numenomics-worker --trace DIR` (or `NUMENOMICS_CASCADE_TRACE=DIR`) writes the warmup draws, gradients and routing decisions of a run to `DIR`. It does not change the run.
 
 ### Running Cascade v0.5 (addressable legacy release)
 
@@ -195,7 +197,7 @@ cargo build --release -p numenomics-engine --bin numenomics-worker
   --seed 42 \
   --out draws_v2.bin
 
-# APIN broker mode (defaults to --arm cascade; pass --arm v03 for Cascade v0.3)
+# APIN broker mode (defaults to --arm cascade; pass --arm v05 for Cascade v0.5)
 ./target/release/numenomics-worker --broker-fd 3 --dim 10
 ```
 

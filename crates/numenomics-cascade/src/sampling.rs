@@ -119,7 +119,7 @@ pub fn systematic_resample(rng: &mut Substream, w: &[f64], m: usize) -> Vec<usiz
 /// normalized residuals `m w_i - floor(m w_i)`. Offspring counts stay unbiased
 /// (`E[N_i] = m w_i`, pudding `Phase3SMCAndResampling.resampling_unbiased_expectation`)
 /// while their variance never exceeds multinomial resampling's (pudding
-/// `Phase3CascadeVNext.residual_resampling_variance_le_multinomial`); when every `m w_i` is
+/// `Cascade.residual_resampling_variance_le_multinomial`); when every `m w_i` is
 /// an integer the result is deterministic and `rng` is not advanced. Indices are returned
 /// in ascending order, like [`systematic_resample`].
 pub fn residual_resample(rng: &mut Substream, w: &[f64], m: usize) -> Vec<usize> {

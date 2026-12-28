@@ -12,7 +12,7 @@
 //!   `w = pi_tilde / q0`. The common `Y` is evaluated once and shared by both chains
 //!   (one evaluation versus the reflection branch's two), each marginal is exactly the
 //!   IMH kernel, and under a domination certificate `w <= Mbar` the meeting probability
-//!   per attempt is at least `1 / Mbar` (Lean `CascadeVNext.Phase3MciBarker`), and
+//!   per attempt is at least `1 / Mbar` (Lean `Cascade.Phase3MciBarker`), and
 //! * **common-random-number HMC** (same momentum, same uniform), which contracts the pair.
 //!
 //! The MCI-versus-reflection share is an efficiency-only choice frozen before any

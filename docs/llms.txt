@@ -14,7 +14,8 @@ This index follows the `llms.txt` format so coding agents can write valid `.num`
 
 - **Python (PyPI, `cp310-abi3` wheels for Python 3.10+):** `pip install numenomics`
 - **R (R-universe, prebuilt binaries):** `install.packages("numenomics", repos = c("https://numenomics.r-universe.dev", "https://cloud.r-project.org"))`
-- **CLI & LSP (`numenomics`, `numenomics-lsp`):** Prebuilt archives on [GitHub Releases](https://github.com/Numenomics/numenomics/releases) (Linux `x86_64`/`aarch64`, macOS `arm64`, Windows `x86_64`), or `cargo build --profile dist -p numenomics-cli -p numenomics-lsp`
+- **Rust (crates.io):** `cargo add numenomics-engine`
+- **CLI & LSP (`numenomics`, `numenomics-lsp`):** Prebuilt archives on [GitHub Releases](https://github.com/Numenomics/numenomics/releases) (Linux `x86_64`/`aarch64`, macOS `arm64`, Windows `x86_64`), `cargo binstall numenomics-cli numenomics-lsp`, `cargo install numenomics-cli numenomics-lsp` (crates.io), or `cargo build --profile dist -p numenomics-cli -p numenomics-lsp`
 
 ## Quick Grammar Reference (`.num`)
 
@@ -22,14 +23,16 @@ This index follows the `llms.txt` format so coding agents can write valid `.num`
 File     := (module Path)? (import Path (as Ident)?)* ModelDef*
 ModelDef := model Ident [DimList]? (ParamList)? { Stmt* }
 DimParam := (set | seq)? Ident (: (set | seq | nested(Parent, map_var)))? (= Int)?
-Param    := Ident : TypeExpr
+Param    := Ident : TypeExpr (| mi(Ident))?
 TypeExpr := Support ([Dim, ...])?
 Support  := real | positive | unit | int | bool
           | lower(Expr) | upper(Expr) | interval(Expr, Expr)
           | ordered[Dim] | simplex[Dim] | zero_sum[Dim]
-          | chol_corr[Dim] | spd[Dim] | finite[Dim] | index[Dim]
-Stmt     := LValue (: TypeExpr)? ~ Dist(Args)          // latent prior
-          | observe Expr ~ Dist(Args)                   // observed likelihood
+          | chol_corr[Dim] | spd[Dim] | unit_vector[Dim] | finite[Dim] | index[Dim]
+Modifier := trunc(Expr | _, Expr | _) | cens(Expr | _, Expr | _)
+          | weight(Expr) | mi(Expr)
+Stmt     := LValue (: TypeExpr)? ~ Dist(Args) (| Modifier)*  // latent prior
+          | observe Expr ~ Dist(Args) (| Modifier)*          // observed likelihood
           | Ident (: TypeExpr)? = Expr                  // deterministic bind or submodel call
           | plate var in Dim { Stmt* }                  // parallel plate over Set/Seq/Nested dim
           | emit Ident = Expr                           // generated quantity (Stage::Draw)
@@ -47,13 +50,15 @@ Comments: `// line` and `/* block */`. Binary ops: `||`, `&&`, `==`, `!=`, `<`, 
 
 `normal(mu, sigma)`, `half_normal(sigma)`, `student_t(nu, mu, sigma)`, `half_student_t(nu, sigma)`, `cauchy(loc, scale)`, `half_cauchy(scale)`, `exponential(rate)`, `gamma(alpha, beta)`, `inv_gamma(alpha, beta)`, `beta(alpha, beta)`, `uniform(lo, hi)`, `log_normal(mu, sigma)`, `bernoulli(p)`, `bernoulli_logit(eta)`, `binomial(n, p)`, `binomial_logit(n, eta)`, `poisson(lambda)`, `poisson_log(eta)`, `categorical(probs)`, `categorical_logit(logits)`, `dirichlet(alpha)`, `mv_normal(mu, cov)`, `mv_normal_chol(mu, L)`, `mv_normal_prec(mu, P)`, `lkj_corr_chol(eta)`.
 
-### Built-in Primitives & `LinOp` Constructors
+### Built-in Primitives, `*_lpdf` Kernels, ODEs & `LinOp` Constructors
 
-- Pointwise: `exp`, `log`, `log1p`, `sqrt`, `abs`, `tanh`, `sigmoid` (`inv_logit`), `softplus`, `logit`, `sin`, `cos`, `square`, `inv`, `relu`
+- Pointwise: `exp`, `log`, `log1p`, `sqrt`, `abs`, `tanh`, `sigmoid` (`inv_logit`), `softplus`, `logit`, `cauchit_inv`, `log_add_exp`, `sin`, `cos`, `square`, `inv`, `relu`
 - Control: `select(cond, then_expr, else_expr)` (provides flow-sensitive guard refinement for `seq` lags)
 - Reductions: `sum`, `prod`, `log_sum_exp`, `mean`, `max`, `min` (optional trailing `Dim...` args)
 - Linear algebra / fills: `dot(a, b)`, `zeros(D...)`, `ones(D...)`, `expand(expr, Dim)`
-- Structured SPD `LinOp`s (composable with `+` and scalar `*`): `rbf(x, alpha, ell)`, `matern32(x, alpha, ell)`, `matern52(x, alpha, ell)`, `linear_kernel(x, alpha)`, `diag(vec)` / `diag(scalar, Dim)`, `dense(mat)`
+- Density (`*_lpdf`) kernels: `normal_lpdf(x, mu, sigma)`, `mv_normal_lpdf(x, mu, Sigma)`, `mv_normal_chol_lpdf(x, mu, L)`, `mv_student_t_lpdf(x, nu, mu, Sigma)`, `mv_normal_mix_lpdf(x, log_w, mu, Sigma)`, `mv_student_t_mix_lpdf(x, log_w, nu, mu, Sigma)`
+- ODE solvers: `ode_rk45(y0, t0, ts) with |t, y| { ... }`, `ode_bdf(y0, t0, ts) with |t, y| { ... }`, and built-ins including 7-arg `ode_rk45_lotka_volterra(y0, t0, ts, theta, rtol, atol, max_steps)` (or 4-arg default tolerances)
+- Structured SPD `LinOp`s (composable with `+` and scalar `*`): `rbf(x, alpha, ell)`, `matern32(x, alpha, ell)`, `matern52(x, alpha, ell)`, `ou(x, alpha, ell)`, `periodic(x, alpha, ell, period)`, `linear_kernel(x, alpha)`, `diag(vec)` / `diag(scalar, Dim)`, `dense(mat)`
 
 ## CLI & MCP Tooling
 
@@ -64,7 +69,7 @@ Comments: `// line` and `/* block */`. Binary ops: `||`, `&&`, `==`, `!=`, `<`, 
 - `numenomics bench <file.num> --data <data.json>` — Benchmark `optimize=0` vs `optimize=6` and emit a verifiable speedup receipt.
 - `numenomics sample <file.num> --data <data.json> [--chains N] [--warmup N] [--draws N] [--seed S] [--save-fit fit.numfit]` — Compile and draw posterior samples.
 - `numenomics predict <fit.numfit> --newdata <data.json> [--kind linpred|epred|predict]` — Posterior predictions from a persisted `.numfit` artifact.
-- `numenomics loo <fit.numfit> --data <data.json>` / `numenomics priorsense <fit.numfit> --data <data.json>` — PSIS-LOO/WAIC and power-scaling prior sensitivity.
+- `numenomics loo <fit.numfit> --data <data.json>` / `numenomics loo-compare <m1.numfit> <m2.numfit> --data <data.json> [--names a,b]` / `numenomics priorsense <fit.numfit> --data <data.json>` — PSIS-LOO/WAIC, pairwise ELPD model comparison, and power-scaling prior sensitivity.
 - `numenomics sbc <file.num> --data <data.json>` — Simulation-Based Calibration (prior & posterior SBC).
 - `numenomics audit <file.num> --data <data.json>` — Replay certificates and verify Bayes factorization against the Reference Interpreter.
 - `numenomics bisect <file.num> --data <data.json>` — Binary-search `optimize=0..6` to isolate any discrepancy.
@@ -80,5 +85,5 @@ Comments: `// line` and `/* block */`. Binary ops: `||`, `&&`, `==`, `!=`, `<`, 
 - **`N16` (`PlateMismatch`)**: Every `observe` inside a `plate` must consume the enclosing plate index (e.g., `observe y[i] ~ normal(...)`, not `observe y ~ ...`).
 - **`N30` (`UnguardedIndex`)**: Sequence lags like `z[t - 1]` require a dominating guard (`select(t == 0, pi, trans[z[t - 1]])`). Emits JSON `{"status":"refused","code":"N30","counterexample":{"Time":0},"missing_fact":"1 <= Time"}`.
 - **No indexed deterministic assignment**: `h[i] = expr` is a syntax error (`N01`). Inline expressions inside `observe` or bind whole-tensor expressions outside `plate`.
-- **No `| trunc`, `| cens`, or `mi()` yet**: Planned for v0.2; do not emit in v0.1 `.num` files.
-- **Keep centered parameterizations**: Write `alpha[g] ~ normal(mu, tau)` naturally; Pass 4 automatically eliminates `BlockDiag` Gaussian random effects with certified proof replay.
+- **Likelihood modifiers (v0.8.0):** `| trunc(lo, hi)`, `| cens(lo, hi)` (use `_` for an open bound, e.g., `| cens(y[i], _)` for right-censoring), `| weight(w[i])`, and `| mi(mask)` (either on data params `y: real[Obs] | mi(is_missing)` with `is_missing: bool[Obs]` or inline on `observe`) are supported end-to-end and chainable.
+- **Keep centered parameterizations**: Write `alpha[g] ~ normal(mu, tau)` naturally; Pass 4 automatically eliminates `BlockDiag` Gaussian random effects (1D, MV, non-centered, and multi-obs masked) with certified proof replay.

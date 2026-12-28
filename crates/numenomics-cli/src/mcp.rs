@@ -793,7 +793,7 @@ const TOOL_CATALOG: &[ToolMeta] = &[
             "reference",
             "oracle",
         ],
-        description: "Replay rewrite certificates across all 4 theorem families via `numenomics-cert`, run differential Bayes-factorization checks against the Reference Interpreter, and return an Anneal-style `numenomics-receipt/v1` receipt.",
+        description: "Replay rewrite certificates across all 8 certified rules via `numenomics-cert`, run differential Bayes-factorization checks against the Reference Interpreter, and return an Anneal-style `numenomics-receipt/v1` receipt.",
         schema: schema_num_audit,
     },
     ToolMeta {
@@ -2080,7 +2080,7 @@ fn tool_num_capabilities() -> (Value, bool) {
                     { "pass": 1, "name": "normalize", "description": "Canonical ModelGraph normalization." },
                     { "pass": 2, "name": "sufficient_stats", "description": "Indexed observation sufficient-statistics reduction." },
                     { "pass": 3, "name": "hmm_forward_marginal", "description": "Certified exact HMM forward discrete marginalization." },
-                    { "pass": 4, "name": "logquad_block_diag", "description": "Certified Gaussian 1D and multivariate BlockDiag(k) marginalization." },
+                    { "pass": 4, "name": "logquad_block_diag", "description": "Certified Gaussian 1D, MV, non-centered, and multi-obs masked BlockDiag marginalization." },
                     { "pass": 5, "name": "non_center_chart", "description": "Certified automatic Gaussian non-centering chart selection." },
                     { "pass": 6, "name": "bijectors", "description": "Constrained-to-unconstrained support bijectors." }
                 ],
