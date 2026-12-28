@@ -1175,18 +1175,9 @@ fn flatten_json_bools(val: &Value, name: &str, out: &mut Vec<i64>) -> Result<(),
             Ok(())
         }
         Value::Number(n) => {
-            let parsed = if let Some(i) = n.as_i64() {
-                Some(i)
-            } else if let Some(u) = n.as_u64() {
-                i64::try_from(u).ok()
-            } else if let Some(f) = n.as_f64() {
-                #[allow(clippy::cast_possible_truncation)]
-                let rounded = f.round() as i64;
-                #[allow(clippy::cast_precision_loss)]
-                (f.is_finite() && (f - rounded as f64).abs() == 0.0).then_some(rounded)
-            } else {
-                None
-            };
+            let parsed = n
+                .as_i64()
+                .or_else(|| n.as_u64().and_then(|u| i64::try_from(u).ok()));
             match parsed {
                 Some(0) => {
                     out.push(0);

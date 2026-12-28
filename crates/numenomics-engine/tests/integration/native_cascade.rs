@@ -656,6 +656,39 @@ model masked_obs[G, N](
         "unexpected error for invalid bool int: {err}"
     );
 
+    let data_float = json!({
+        "G": 2,
+        "N": 4,
+        "g": [0, 0, 1, 1],
+        "is_missing": [0.0, 1, 0, 0],
+        "y": [1.0, 999.0, 2.0, 2.5]
+    });
+    let err_float = numenomics_engine::load_bound_data_from_value(&data_float, &model, &[])
+        .expect_err("float 0.0 must be rejected for Dtype::Bool");
+    assert!(
+        err_float.contains("boolean or 0/1"),
+        "unexpected error for float in Dtype::Bool: {err_float}"
+    );
+
+    for (label, bad_mask) in [
+        ("null", json!([0, null, 0, 0])),
+        ("string", json!([0, "true", 0, 0])),
+    ] {
+        let data_bad = json!({
+            "G": 2,
+            "N": 4,
+            "g": [0, 0, 1, 1],
+            "is_missing": bad_mask,
+            "y": [1.0, 999.0, 2.0, 2.5]
+        });
+        let err_bad = numenomics_engine::load_bound_data_from_value(&data_bad, &model, &[])
+            .expect_err("null/string entry must be rejected for Dtype::Bool");
+        assert!(
+            err_bad.contains("is_missing"),
+            "error for {label} should mention variable name: {err_bad}"
+        );
+    }
+
     let sess_bools =
         NativeCascadeSession::open_num_source(src, None, &data_bools, CascadeRegime::FullNative)
             .expect("open masked_obs with JSON bool array");
