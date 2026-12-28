@@ -565,6 +565,64 @@ impl ModelGraph {
         Ok(mg)
     }
 
+    /// Build a [`ModelGraph`] directly from any [`FactorGraph`] with optional Pass 0 leading
+    /// affine peel, `has_log_sum_exp` metadata, and precompiled unpeeled / peeled densities
+    /// (PPL-agnostic entrypoint used by native `.num` and imported `.stan` frontends).
+    ///
+    /// When `affine_peel` is `Some`, `graph` MUST already be expressed in post-peel
+    /// coordinates `u = A * z + b`; all extracted `funnel_edges`, `schur_blocks`, and
+    /// `woodbury_blocks` are marked `requires_affine_peel = true`, and `peeled_source_density`
+    /// is populated from `graph` (when `compiles_well(&graph)`) or the supplied fallback.
+    #[must_use]
+    pub fn from_lifted_factor_graph(
+        source_ppl: impl Into<String>,
+        graph: FactorGraph,
+        affine_peel: Option<AffinePeel>,
+        has_log_sum_exp: bool,
+        source_density: Option<CompiledDensity>,
+        peeled_source_density: Option<CompiledDensity>,
+    ) -> Self {
+        let mut mg = Self::from_factor_graph(source_ppl, graph);
+        let has_peel = affine_peel.is_some();
+        mg.affine_peel = affine_peel;
+        mg.requires_affine_peel = has_peel;
+        if has_peel {
+            for e in &mut mg.funnel_edges {
+                e.requires_affine_peel = true;
+            }
+            for b in &mut mg.schur_blocks {
+                b.requires_affine_peel = true;
+            }
+            for wb in &mut mg.woodbury_blocks {
+                wb.requires_affine_peel = true;
+            }
+        }
+        mg.has_log_sum_exp = has_log_sum_exp;
+        if has_peel {
+            let graph_peeled = if compiles_well(&mg.graph) && !mg.graph.factors().is_empty() {
+                CompiledDensity::compile(&mg.graph)
+            } else {
+                Err("graph does not compile directly".into())
+            };
+            mg.peeled_source_density = Some(if let Ok(density) = graph_peeled {
+                mg.peeled_density_from_graph = true;
+                Ok(density)
+            } else if let Some(density) = peeled_source_density {
+                mg.peeled_density_from_graph = false;
+                Ok(density)
+            } else {
+                mg.peeled_density_from_graph = false;
+                Err("no peeled compiled density available".into())
+            });
+        }
+        if let Some(density) = source_density
+            && (has_peel || !compiles_well(&mg.graph) || mg.graph.factors().is_empty())
+        {
+            mg.source_density = Some(LazySourceDensity::precompiled(density));
+        }
+        mg
+    }
+
     /// Build a [`ModelGraph`] directly from any [`FactorGraph`] (PPL-agnostic entrypoint).
     #[must_use]
     pub fn from_factor_graph(source_ppl: impl Into<String>, graph: FactorGraph) -> Self {
@@ -3324,6 +3382,8 @@ enum WoodburyLikSource {
     /// Consumed `(factor_idx -> set of collect_additive term indices)` already accounted
     /// for by the Woodbury likelihood rows.
     ExpressionRows(BTreeMap<usize, BTreeSet<usize>>),
+    /// Consumed `FactorKind::Normal` factor indices already accounted for by the Woodbury rows.
+    NormalFactors(BTreeSet<usize>),
 }
 
 struct WoodburyCandidate {
@@ -3439,6 +3499,10 @@ fn try_verify_woodbury_candidate(
                 has_prior[k] = true;
             }
             FactorKind::Normal if other.args.len() == 3 => {
+                if matches!(&cand.source, WoodburyLikSource::NormalFactors(set) if set.contains(&fj))
+                {
+                    continue;
+                }
                 if other.tape.depends_on(other.args[2], &is_w_slot) {
                     bad_coords.extend(touching);
                     continue;
@@ -3509,7 +3573,9 @@ fn try_verify_woodbury_candidate(
                 }
                 let consumed_here = match &cand.source {
                     WoodburyLikSource::ExpressionRows(map) => map.get(&fj),
-                    WoodburyLikSource::LinearGaussian(_) => None,
+                    WoodburyLikSource::LinearGaussian(_) | WoodburyLikSource::NormalFactors(_) => {
+                        None
+                    }
                 };
                 for (ti, t) in terms.into_iter().enumerate() {
                     if consumed_here.is_some_and(|set| set.contains(&ti)) {
@@ -3888,6 +3954,76 @@ fn extract_woodbury_blocks(graph: &FactorGraph) -> Vec<WoodburyLinearBlock> {
         if rows.len() < cand_coords.len() && cand_coords.len() <= MAX_WOODBURY_P_DIM {
             let cand = WoodburyCandidate {
                 source: WoodburyLikSource::ExpressionRows(consumed),
+                cand_coords,
+                rows,
+            };
+            finalize_woodbury_candidate(graph, &cand, &mut used_coords, &mut out);
+        }
+    }
+
+    // Pass 3: row-by-row `FactorKind::Normal(y_i, alpha + X_i beta, sigma)` likelihoods
+    // (common in native `.num` plated linear regressions like `friends_horseshoe_sparse`).
+    let mut normal_rows: Vec<ExtractedExprRow> = Vec::new();
+    for (fi, f) in graph.factors().iter().enumerate() {
+        if !matches!(f.kind, FactorKind::Normal) || f.args.len() != 3 || f.scope.len() < 2 {
+            continue;
+        }
+        let (Some(x_u), Some(mu_u), Some(sig_u)) = (
+            tape_root_to_unc_expr(graph, &f.tape, f.args[0]),
+            tape_root_to_unc_expr(graph, &f.tape, f.args[1]),
+            tape_root_to_unc_expr(graph, &f.tape, f.args[2]).map(|e| simplify_expr(&e)),
+        ) else {
+            continue;
+        };
+        if !prove_strictly_positive(&sig_u) {
+            continue;
+        }
+        let obs_var_unc = simplify_expr(&sig_u.square());
+        let mut forbidden: BTreeSet<usize> = expr_slots(&obs_var_unc).into_iter().collect();
+        let payload = x_u - mu_u;
+        let mut coeffs = BTreeMap::new();
+        extract_const_linear_terms(&payload, 1.0, &mut coeffs, &mut forbidden);
+        coeffs.retain(|&c, v| {
+            !forbidden.contains(&c)
+                && !used_coords.contains(&c)
+                && matches!(
+                    graph.blocks()[graph.block_of_coord(c).0].ty,
+                    VarType::Continuous
+                )
+                && v.is_finite()
+                && *v != 0.0
+        });
+        if coeffs.len() >= 2 {
+            normal_rows.push(ExtractedExprRow {
+                factor_idx: fi,
+                term_idx: 0,
+                obs_var_unc,
+                coeffs,
+                forbidden,
+            });
+        }
+    }
+    if !normal_rows.is_empty() {
+        let mut all_forbidden = BTreeSet::new();
+        let mut cand_set = BTreeSet::new();
+        let mut consumed = BTreeSet::new();
+        let mut rows = Vec::with_capacity(normal_rows.len());
+        for r in normal_rows {
+            all_forbidden.extend(r.forbidden);
+            cand_set.extend(r.coeffs.keys().copied());
+            consumed.insert(r.factor_idx);
+            rows.push(WoodburyLikRow {
+                coeffs: r.coeffs,
+                obs_var_unc: r.obs_var_unc,
+            });
+        }
+        let cand_coords: Vec<usize> = cand_set
+            .into_iter()
+            .filter(|c| !all_forbidden.contains(c) && !used_coords.contains(c))
+            .collect();
+        if rows.len() < cand_coords.len() && cand_coords.len() <= MAX_WOODBURY_P_DIM {
+            let cand = WoodburyCandidate {
+                source: WoodburyLikSource::NormalFactors(consumed),
                 cand_coords,
                 rows,
             };

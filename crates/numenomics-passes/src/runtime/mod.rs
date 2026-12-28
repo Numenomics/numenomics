@@ -5,6 +5,7 @@ mod bijectors;
 mod hmm;
 mod logquad_mv;
 mod logquad_scalar;
+mod model_graph;
 mod non_center;
 mod priors;
 
@@ -826,6 +827,116 @@ impl ReducedPosterior {
             jac += g_f * scale.ln();
         }
         Ok(jac)
+    }
+
+    /// Returns `true` iff any Pass 3 HMM or Pass 4 Gaussian elimination runtime block is active.
+    #[must_use]
+    pub fn has_pass34_eliminations(&self) -> bool {
+        !self.hmm_blocks.is_empty()
+            || !self.blocks.is_empty()
+            || !self.mv_blocks.is_empty()
+            || !self.nc_mv_blocks.is_empty()
+    }
+
+    /// Returns the direct [`numenomics_ir::CompiledDensity`] when this posterior evaluates
+    /// solely through `CompiledDensity` (no Pass 3/4 runtime elimination wrappers).
+    #[must_use]
+    pub fn direct_compiled_density(&self) -> Option<&numenomics_ir::CompiledDensity> {
+        if self.has_pass34_eliminations() {
+            return None;
+        }
+        self.compiled_general
+            .as_ref()
+            .filter(|l| !l.always_outside_support)
+            .map(|l| &l.compiled)
+    }
+
+    /// Builds a PPL-agnostic [`numenomics_ir::ModelGraph`] describing this reduced posterior's
+    /// exact coordinate space (`mg.dim == self.layout().total_dim`), including Pass 0 leading
+    /// affine peeling, Pass 1 funnel edges, Pass 2 Schur / Woodbury blocks, and `has_log_sum_exp`.
+    ///
+    /// Returns `None` when Pass 3/4 runtime eliminations are present or lifting is inapplicable.
+    #[must_use]
+    pub fn build_model_graph(
+        &self,
+        data: &BoundData,
+        source_ppl: &str,
+    ) -> Option<numenomics_ir::ModelGraph> {
+        if self.has_pass34_eliminations() {
+            return None;
+        }
+        model_graph::build_native_model_graph(
+            &self.plan,
+            data,
+            source_ppl,
+            self.direct_compiled_density().cloned(),
+            self.layout.total_dim,
+        )
+    }
+
+    /// Evaluates exact log-density and Hessian-vector product `(log p(q), H(q) v)` using
+    /// forward-over-reverse AD when this posterior evaluates directly through `CompiledDensity`
+    /// (no Pass 3/4 runtime elimination wrappers). Returns `None` when exact HVP is unavailable
+    /// so Cascade falls back cleanly to finite-difference HVPs.
+    pub fn eval_hvp(
+        &self,
+        q: &[f64],
+        v: &[f64],
+        hvp_out: &mut [f64],
+        scratch: &mut ReducedScratch,
+    ) -> Option<Outcome> {
+        let lowered = self.compiled_general.as_ref()?;
+        if self.has_pass34_eliminations() {
+            return None;
+        }
+        let u_dim = self.layout.total_dim;
+        if q.len() != u_dim || v.len() != u_dim || hvp_out.len() != u_dim {
+            hvp_out.fill(0.0);
+            return Some(Outcome::Fault {
+                site: self.plan.model.span,
+                kind: FaultKind::DimensionMismatch,
+                message: format!(
+                    "expected len {u_dim}, got ({}, {}, {})",
+                    q.len(),
+                    v.len(),
+                    hvp_out.len()
+                ),
+            });
+        }
+        for &xi in q.iter().chain(v.iter()) {
+            if !xi.is_finite() {
+                hvp_out.fill(0.0);
+                return Some(Outcome::Fault {
+                    site: self.plan.model.span,
+                    kind: if xi.is_nan() {
+                        FaultKind::NaN
+                    } else {
+                        FaultKind::Infinity
+                    },
+                    message: "non-finite input coordinate or direction".into(),
+                });
+            }
+        }
+        if lowered.always_outside_support {
+            hvp_out.fill(0.0);
+            return Some(Outcome::OutsideSupport);
+        }
+        let lp = lowered
+            .compiled
+            .log_density_hvp(q, v, hvp_out, &mut scratch.cd)?;
+        if lp == f64::NEG_INFINITY {
+            hvp_out.fill(0.0);
+            return Some(Outcome::OutsideSupport);
+        }
+        if !lp.is_finite() || hvp_out.iter().any(|h| !h.is_finite()) {
+            hvp_out.fill(0.0);
+            return Some(Outcome::Fault {
+                site: self.plan.model.span,
+                kind: FaultKind::NaN,
+                message: "non-finite compiled density or HVP".into(),
+            });
+        }
+        Some(Outcome::Finite(lp))
     }
 
     /// Returns the underlying [`CompiledPlan`].

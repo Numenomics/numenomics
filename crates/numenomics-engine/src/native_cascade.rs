@@ -21,10 +21,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use numenomics_cascade::cascade::engine::{
-    CascadeConfig, CascadeDiagnostics, OutputContract, run_cascade,
+    CascadeConfig, CascadeDiagnostics, OutputContract, run_cascade_with_model,
 };
 use numenomics_cascade::target::Target;
 use numenomics_core::oracle::NormalizationProvenance;
+use numenomics_ir::ModelGraph;
 use numenomics_model::{
     Atom, DecisionStatus, DistFamily, Dtype, ExprKind, FactorKind, Model, Outcome, Posterior, Size,
     Support, VarId, VarKind,
@@ -316,6 +317,25 @@ impl Target for ReducedPosteriorTarget {
                 grad.fill(0.0);
                 self.faults.fetch_add(1, Ordering::Relaxed);
                 f64::NEG_INFINITY
+            }
+        }
+    }
+
+    fn log_density_hvp(&self, x: &[f64], v: &[f64], hvp_out: &mut [f64]) -> Option<f64> {
+        let outcome =
+            Self::with_scratch(|scratch| self.posterior.eval_hvp(x, v, hvp_out, scratch))?;
+        match outcome {
+            Outcome::Finite(lp) if lp.is_finite() && hvp_out.iter().all(|h| h.is_finite()) => {
+                Some(lp)
+            }
+            Outcome::OutsideSupport => {
+                hvp_out.fill(0.0);
+                Some(f64::NEG_INFINITY)
+            }
+            Outcome::Finite(_) | Outcome::Fault { .. } => {
+                hvp_out.fill(0.0);
+                self.faults.fetch_add(1, Ordering::Relaxed);
+                Some(f64::NEG_INFINITY)
             }
         }
     }
@@ -1171,6 +1191,7 @@ struct UnconstrainedSlot {
 pub struct NativeCascadeSession {
     regime: CascadeRegime,
     posterior: Arc<ReducedPosterior>,
+    model_graph: Option<ModelGraph>,
     provenance: NormalizationProvenance,
     compile_s: f64,
     certificates_verified: usize,
@@ -1379,6 +1400,11 @@ impl NativeCascadeSession {
 
         let posterior = ReducedPosterior::bind(plan, data)
             .map_err(|e| format!("ReducedPosterior::bind: {e}"))?;
+        let model_graph = match regime {
+            CascadeRegime::BlackBox => None,
+            CascadeRegime::FullNative => posterior.build_model_graph(data, "num"),
+            CascadeRegime::Ported => posterior.build_model_graph(data, "stan_import"),
+        };
         let posterior = Arc::new(posterior);
         let (output_slots, param_names) =
             build_output_slots(posterior.plan(), data, is_stan_import)?;
@@ -1388,6 +1414,7 @@ impl NativeCascadeSession {
         Ok(Self {
             regime,
             posterior,
+            model_graph,
             provenance,
             compile_s,
             certificates_verified,
@@ -1440,6 +1467,13 @@ impl NativeCascadeSession {
     #[must_use]
     pub fn posterior(&self) -> &Arc<ReducedPosterior> {
         &self.posterior
+    }
+
+    /// Optional Layer-2 [`ModelGraph`] bridged from the reduced posterior (`None` for
+    /// [`CascadeRegime::BlackBox`] and Pass-3/4 eliminated models).
+    #[must_use]
+    pub const fn model_graph(&self) -> Option<&ModelGraph> {
+        self.model_graph.as_ref()
     }
 
     /// Evaluates `(logp, grad, theta, log_jac)` at one or more unconstrained probes `q`
@@ -1541,6 +1575,10 @@ impl NativeCascadeSession {
         };
 
         let t_infer = Instant::now();
+        let model_graph = self
+            .model_graph
+            .as_ref()
+            .filter(|mg| mg.dim == target.dim());
         let out = if parallel_chains
             && let Some(k) = cfg.threads
             && k > 1
@@ -1549,9 +1587,9 @@ impl NativeCascadeSession {
                 .num_threads(k)
                 .build()
                 .map_err(|e| format!("build rayon thread pool ({k}): {e}"))?;
-            pool.install(|| run_cascade(&target, &cascade_cfg))
+            pool.install(|| run_cascade_with_model(&target, model_graph, &cascade_cfg))
         } else {
-            run_cascade(&target, &cascade_cfg)
+            run_cascade_with_model(&target, model_graph, &cascade_cfg)
         };
 
         let n_faults = target.faults();
@@ -1839,14 +1877,17 @@ impl NativeCascadeSession {
                 Value::String(reason.to_owned()),
             );
         }
-        // Mark whitebox_active true when any Pass 2..5 compiler pass fired.
+        // Mark whitebox_active true when either Layer-2 ModelGraph or Pass 2..5 compiler pass fired.
         let compiler_wb = bench.passes_fired.iter().any(|p| {
             p.starts_with("pass2:")
                 || p.starts_with("pass3:")
                 || p.starts_with("pass4:")
                 || p.starts_with("pass5:")
         });
-        obj.insert("whitebox_active".to_owned(), Value::Bool(compiler_wb));
+        obj.insert(
+            "whitebox_active".to_owned(),
+            Value::Bool(diag.whitebox_active || compiler_wb),
+        );
         Ok(val)
     }
 
@@ -2107,4 +2148,457 @@ fn draw_reconstruct_seed(root_seed: u64, chain_idx: usize, draw_idx: usize) -> u
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     z ^ (z >> 31)
+}
+
+#[cfg(test)]
+#[allow(clippy::cast_precision_loss, clippy::many_single_char_names)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// Check `Target::log_density_hvp` against central finite differences of `log_density_grad`.
+    fn assert_hvp_matches_central_fd(target: &ReducedPosteriorTarget, x: &[f64], v: &[f64]) {
+        let d = target.dim();
+        let mut hvp = vec![0.0; d];
+        let lp_hvp = target
+            .log_density_hvp(x, v, &mut hvp)
+            .expect("expected exact AD HVP to be available");
+        let mut grad = vec![0.0; d];
+        let lp_grad = target.log_density_grad(x, &mut grad);
+        assert!(
+            (lp_hvp - lp_grad).abs() < 1e-10,
+            "HVP logp {lp_hvp} != grad logp {lp_grad}"
+        );
+
+        let eps = 1e-6;
+        let x_plus: Vec<f64> = x.iter().zip(v).map(|(&xi, &vi)| xi + eps * vi).collect();
+        let x_minus: Vec<f64> = x.iter().zip(v).map(|(&xi, &vi)| xi - eps * vi).collect();
+        let mut g_plus = vec![0.0; d];
+        let mut g_minus = vec![0.0; d];
+        let _ = target.log_density_grad(&x_plus, &mut g_plus);
+        let _ = target.log_density_grad(&x_minus, &mut g_minus);
+        let mut max_err = 0.0_f64;
+        for i in 0..d {
+            let fd = (g_plus[i] - g_minus[i]) / (2.0 * eps);
+            let scale = 1.0 + fd.abs().max(hvp[i].abs());
+            let err = (hvp[i] - fd).abs() / scale;
+            max_err = max_err.max(err);
+            assert!(
+                err < 1e-6,
+                "HVP mismatch at coord {i}: ad={} fd={} rel_err={err:e}",
+                hvp[i],
+                fd
+            );
+        }
+        assert!(max_err < 1e-6);
+    }
+
+    fn salted_matrix_json(d: usize) -> (Value, Value, f64) {
+        // Well-conditioned lower-triangular + small superdiagonal invertible matrix A.
+        let mut a = vec![vec![0.0_f64; d]; d];
+        for i in 0..d {
+            a[i][i] = 1.2 + 0.05 * (i % 5) as f64;
+            if i + 1 < d {
+                a[i + 1][i] = 0.15 * if i % 2 == 0 { 1.0 } else { -1.0 };
+                a[i][i + 1] = 0.07;
+            }
+        }
+        let b: Vec<f64> = (0..d).map(|i| -0.25 + 0.1 * (i % 4) as f64).collect();
+        let flat_a: Vec<f64> = a.iter().flatten().copied().collect();
+        let peel = numenomics_ir::AffinePeel::new(flat_a, b.clone(), d, "u")
+            .expect("salted test matrix must be invertible");
+        (json!(a), json!(b), peel.log_abs_det_a)
+    }
+
+    #[test]
+    fn native_hvp_matches_central_fd_on_salted_nonlinear_model() {
+        let d = 6;
+        let (a, b, log_det) = salted_matrix_json(d);
+        let src = r"
+model salted_funnel_test[seq D = 6, seq J = 4](
+    A: real[D, D],
+    b: real[D],
+    log_abs_det_A: real,
+    y: real[J]
+) {
+    z: real[D] ~ flat()
+    u = A @ z + b
+    mu = u[0]
+    log_tau = u[1]
+    tau = exp(log_tau)
+    rho = tanh(mu)
+    potential(z) += normal_lpdf(mu, 0.0, 2.0)
+        + normal_lpdf(tau, 0.0, 1.0) + log(2.0) + log_tau
+        + log1p_exp(-abs(rho))
+        + log_abs_det_A
+    plate j in J {
+        theta_j = u[2 + j]
+        potential(z) += normal_lpdf(theta_j, mu, tau)
+            + normal_lpdf(y[j], theta_j, 0.8)
+    }
+}
+";
+        let data = json!({
+            "A": a,
+            "b": b,
+            "log_abs_det_A": log_det,
+            "y": [0.5, -0.4, 1.1, -0.2],
+        });
+        let session = NativeCascadeSession::open_num_source(
+            src,
+            Some("salted_funnel_test"),
+            &data,
+            CascadeRegime::FullNative,
+        )
+        .expect("open salted_funnel_test");
+        let target =
+            ReducedPosteriorTarget::new(Arc::clone(session.posterior()), session.provenance());
+        let x = vec![0.15, -0.25, 0.4, -0.1, 0.3, -0.2];
+        let v = vec![0.7, -0.3, 0.5, 0.2, -0.6, 0.4];
+        assert_hvp_matches_central_fd(&target, &x, &v);
+
+        // Non-finite input maps cleanly to -inf with zeroed HVP and increments fault counter.
+        let mut hvp_bad = vec![1.0; d];
+        let bad_x = vec![f64::NAN; d];
+        assert_eq!(
+            target.log_density_hvp(&bad_x, &v, &mut hvp_bad),
+            Some(f64::NEG_INFINITY)
+        );
+        assert!(hvp_bad.iter().all(|&h| h == 0.0));
+        assert_eq!(target.faults(), 1);
+    }
+
+    #[test]
+    fn native_hvp_matches_central_fd_on_constrained_log_sum_exp_model() {
+        let src = r"
+model mix_test[seq N = 4](y: real[N]) {
+    mu1: real ~ normal(-1.0, 2.0)
+    mu2: real ~ normal(1.0, 2.0)
+    sigma: positive ~ half_normal(1.5)
+    w: unit ~ beta(2.0, 2.0)
+    plate i in N {
+        potential(mu1) += log_mix(w, normal_lpdf(y[i], mu1, sigma), normal_lpdf(y[i], mu2, sigma))
+    }
+}
+";
+        let data = json!({ "y": [-1.2, -0.7, 0.9, 1.4] });
+        let session = NativeCascadeSession::open_num_source(
+            src,
+            Some("mix_test"),
+            &data,
+            CascadeRegime::FullNative,
+        )
+        .expect("open mix_test");
+        let mg = session.model_graph().expect("expected ModelGraph");
+        assert!(mg.has_log_sum_exp, "log_mix must set has_log_sum_exp");
+        assert!(mg.affine_peel.is_none());
+
+        let target =
+            ReducedPosteriorTarget::new(Arc::clone(session.posterior()), session.provenance());
+        let x = vec![-0.8, 0.9, -0.2, 0.3];
+        let v = vec![0.5, -0.4, 0.6, -0.7];
+        assert_hvp_matches_central_fd(&target, &x, &v);
+    }
+
+    #[test]
+    fn native_model_graph_extracts_peel_funnels_schur_and_certifies_with_cascade() {
+        let d = 10;
+        let (a, b, log_det) = salted_matrix_json(d);
+        let src = r"
+model salted_hier_test[seq D = 10, seq J = 8](
+    A: real[D, D],
+    b: real[D],
+    log_abs_det_A: real,
+    y: real[J]
+) {
+    z: real[D] ~ flat()
+    u = A @ z + b
+    mu = u[0]
+    log_tau = u[1]
+    tau = exp(log_tau)
+    potential(z) += normal_lpdf(mu, 0.0, 2.0)
+        + normal_lpdf(tau, 0.0, 1.0) + log(2.0) + log_tau
+        + log_abs_det_A
+    plate j in J {
+        potential(z) += normal_lpdf(u[2 + j], mu, tau)
+            + select(y[j] > 0.0, -log1p_exp(-u[2 + j]), -log1p_exp(u[2 + j]))
+    }
+}
+";
+        let data = json!({
+            "A": a,
+            "b": b,
+            "log_abs_det_A": log_det,
+            "y": [1.0, 0.0, 1.0, 1.0, 0.0, 1.0, 0.0, 0.0],
+        });
+        let session = NativeCascadeSession::open_num_source(
+            src,
+            Some("salted_hier_test"),
+            &data,
+            CascadeRegime::FullNative,
+        )
+        .expect("open salted_hier_test");
+
+        let mg = session
+            .model_graph()
+            .expect("FullNative must build ModelGraph");
+        assert_eq!(mg.dim, d);
+        assert!(mg.affine_peel.is_some(), "expected Pass 0 affine peel");
+        assert!(mg.requires_affine_peel);
+        assert_eq!(mg.funnel_edges.len(), 8, "expected 8 funnel edges");
+        assert!(mg.funnel_edges.iter().all(|e| e.requires_affine_peel));
+        assert!(
+            mg.compile_peeled_density().is_some_and(|r| r.is_ok()),
+            "peeled density must compile cleanly"
+        );
+
+        // Run Cascade end-to-end and verify 72-point oracle certification PASSES.
+        let cfg = NativeRunConfig {
+            seed: 42,
+            n_chains: 2,
+            draws_per_chain: 50,
+            threads: Some(1),
+            ..NativeRunConfig::default()
+        };
+        let res = session.run(&cfg).expect("cascade run");
+        assert!(res.bench.completed);
+        assert_eq!(
+            res.worker_diagnostics.get("whitebox_affine_peeled"),
+            Some(&Value::Bool(true)),
+            "diagnostics: {}",
+            res.worker_diagnostics
+        );
+        assert_eq!(
+            res.worker_diagnostics.get("whitebox_funnel_edges"),
+            Some(&Value::from(8)),
+            "diagnostics: {}",
+            res.worker_diagnostics
+        );
+        assert_eq!(
+            res.worker_diagnostics.get("compiled_density_active"),
+            Some(&Value::Bool(true)),
+            "diagnostics: {}",
+            res.worker_diagnostics
+        );
+        assert_eq!(
+            res.worker_diagnostics.get("whitebox_active"),
+            Some(&Value::Bool(true))
+        );
+
+        // BlackBox regime must NEVER attach a ModelGraph.
+        let bb = NativeCascadeSession::open_num_source(
+            src,
+            Some("salted_hier_test"),
+            &data,
+            CascadeRegime::BlackBox,
+        )
+        .expect("open BlackBox");
+        assert!(bb.model_graph().is_none());
+    }
+
+    #[test]
+    fn native_model_graph_extracts_woodbury_and_funnels_on_salted_horseshoe_mini() {
+        // Mini p > n regularized horseshoe: N = 4 < P = 6, D = 4 + 2*6 = 16.
+        let d = 16;
+        let (a, b, log_det) = salted_matrix_json(d);
+        let src = r"
+model mini_hs[seq D = 16, seq N = 4, seq P = 6](
+    A: real[D, D],
+    b: real[D],
+    log_abs_det_A: real,
+    X: real[N, P],
+    y: real[N]
+) {
+    z: real[D] ~ flat()
+    u = A @ z + b
+    alpha = u[0]
+    log_sigma = u[1]
+    log_tau = u[2]
+    log_c2 = u[3]
+    sigma = exp(log_sigma)
+    potential(z) += normal_lpdf(alpha, 0.0, 2.0)
+        + normal_lpdf(sigma, 0.0, 1.0) + log(2.0) + log_sigma
+        + normal_lpdf(log_tau, 0.0, 1.0)
+        + normal_lpdf(log_c2, 0.0, 1.0)
+        + log_abs_det_A
+    beta = scan_all j in P init 0.0 with |_| { u[10 + j] }
+    plate j in P {
+        log_lam_j = u[4 + j]
+        a_j = 2.0 * (log_tau + log_lam_j)
+        lo_j = select(log_c2 < a_j, log_c2, a_j)
+        log_s_j = 0.5 * (lo_j - log1p_exp(-abs(log_c2 - a_j)))
+        s_j = exp(log_s_j)
+        potential(z) += normal_lpdf(log_lam_j, 0.0, 1.0)
+            + normal_lpdf(beta[j], 0.0, s_j)
+    }
+    mu = alpha + X @ beta
+    plate i in N {
+        potential(z) += normal_lpdf(y[i], mu[i], sigma)
+    }
+}
+";
+        let data = json!({
+            "A": a,
+            "b": b,
+            "log_abs_det_A": log_det,
+            "X": [
+                [1.0, -0.5, 0.2, 0.3, -0.1, 0.4],
+                [-0.3, 1.1, -0.4, 0.2, 0.5, -0.2],
+                [0.2, 0.3, 0.9, -0.6, 0.1, 0.3],
+                [-0.4, -0.2, 0.3, 1.0, -0.5, 0.2],
+            ],
+            "y": [0.8, -0.3, 0.5, -0.6],
+        });
+        let session = NativeCascadeSession::open_num_source(
+            src,
+            Some("mini_hs"),
+            &data,
+            CascadeRegime::FullNative,
+        )
+        .expect("open mini_hs");
+        let mg = session.model_graph().expect("expected ModelGraph");
+        assert!(mg.affine_peel.is_some());
+        assert_eq!(
+            mg.funnel_edges.len(),
+            6,
+            "expected 6 horseshoe funnel edges"
+        );
+        assert!(
+            !mg.woodbury_blocks.is_empty(),
+            "expected Woodbury block for N=4 < P=6"
+        );
+        assert!(mg.woodbury_blocks.iter().all(|wb| wb.requires_affine_peel));
+    }
+
+    #[test]
+    fn pass4_eliminated_model_skips_model_graph_and_falls_back_hvp_to_none() {
+        let src = r"
+model eight_schools_test[J](y: real[J], sigma: positive[J]) {
+    mu ~ normal(0.0, 5.0)
+    tau: positive ~ half_cauchy(5.0)
+    plate j in J {
+        theta[j] ~ normal(mu, tau)
+        observe y[j] ~ normal(theta[j], sigma[j])
+    }
+}
+";
+        let data = json!({
+            "y": [28.0, 8.0, -3.0, 7.0, -1.0, 1.0, 18.0, 12.0],
+            "sigma": [15.0, 10.0, 16.0, 11.0, 9.0, 11.0, 10.0, 18.0],
+        });
+        let session = NativeCascadeSession::open_num_source(
+            src,
+            Some("eight_schools_test"),
+            &data,
+            CascadeRegime::FullNative,
+        )
+        .expect("open eight_schools_test");
+        assert!(
+            session.posterior().has_pass34_eliminations(),
+            "Pass 4 should eliminate theta"
+        );
+        assert!(
+            session.model_graph().is_none(),
+            "Pass 4 eliminated model must not attach Layer-2 ModelGraph"
+        );
+        let target =
+            ReducedPosteriorTarget::new(Arc::clone(session.posterior()), session.provenance());
+        let x = vec![0.0; target.dim()];
+        let v = vec![1.0; target.dim()];
+        let mut hvp = vec![0.0; target.dim()];
+        assert!(target.log_density_hvp(&x, &v, &mut hvp).is_none());
+    }
+
+    #[test]
+    fn native_model_graph_handles_long_stateful_hmm_scan_without_dag_blowup() {
+        let d = 5;
+        let (a, b, log_det) = salted_matrix_json(d);
+        let src = r"
+fn lse2(a: real, b: real) -> real {
+    m = select(a > b, a, b)
+    m + log(exp(a - m) + exp(b - m))
+}
+
+model mini_hmm[seq D = 5, seq T = 60, seq K = 2](
+    A: real[D, D],
+    b: real[D],
+    log_abs_det_A: real,
+    y: real[T]
+) {
+    z: real[D] ~ flat()
+    u = A @ z + b
+    mu0 = u[0]
+    mu1 = u[1]
+    log_tau = u[2]
+    tau = exp(log_tau)
+    tr0 = u[3]
+    tr1 = u[4]
+    potential(z) += normal_lpdf(mu0, 0.0, 2.0)
+        + normal_lpdf(mu1, 0.0, 2.0)
+        + normal_lpdf(tau, 0.0, 1.0) + log(2.0) + log_tau
+        + normal_lpdf(tr0, 0.0, tau)
+        + normal_lpdf(tr1, 0.0, tau)
+        + log_abs_det_A
+    lse_tr = lse2(0.0, tr0)
+    la00 = 0.0 - lse_tr
+    la01 = tr0 - lse_tr
+    lse_tr1 = lse2(tr1, 0.0)
+    la10 = tr1 - lse_tr1
+    la11 = 0.0 - lse_tr1
+    init_a = scan_all k in K init 0.0 with |_| {
+        select(k == 0, normal_lpdf(y[0], mu0, 1.0), normal_lpdf(y[0], mu1, 1.0))
+    }
+    final_a = scan t in T init init_a with |prev| {
+        select(
+            t == 0,
+            prev,
+            scan_all j in K init 0.0 with |_| {
+                select(
+                    j == 0,
+                    normal_lpdf(y[t], mu0, 1.0) + lse2(prev[0] + la00, prev[1] + la10),
+                    normal_lpdf(y[t], mu1, 1.0) + lse2(prev[0] + la01, prev[1] + la11)
+                )
+            }
+        )
+    }
+    potential(z) += log_sum_exp(final_a)
+}
+";
+        let y: Vec<f64> = (0..60)
+            .map(|i| if i % 2 == 0 { -0.5 } else { 0.5 })
+            .collect();
+        let data = json!({
+            "A": a,
+            "b": b,
+            "log_abs_det_A": log_det,
+            "y": y,
+        });
+        let t0 = Instant::now();
+        let session = NativeCascadeSession::open_num_source(
+            src,
+            Some("mini_hmm"),
+            &data,
+            CascadeRegime::FullNative,
+        )
+        .expect("open mini_hmm");
+        assert!(
+            t0.elapsed().as_secs_f64() < 5.0,
+            "long stateful scan must lift quickly"
+        );
+        let mg = session.model_graph().expect("expected ModelGraph");
+        assert!(mg.affine_peel.is_some());
+        assert!(mg.has_log_sum_exp);
+        assert_eq!(
+            mg.funnel_edges.len(),
+            2,
+            "expected 2 transition funnel edges"
+        );
+        assert!(mg.compile_peeled_density().is_some_and(|r| r.is_ok()));
+
+        let target =
+            ReducedPosteriorTarget::new(Arc::clone(session.posterior()), session.provenance());
+        let x = vec![0.1, -0.2, -0.3, 0.4, -0.1];
+        let v = vec![0.3, -0.4, 0.2, -0.5, 0.6];
+        assert_hvp_matches_central_fd(&target, &x, &v);
+    }
 }

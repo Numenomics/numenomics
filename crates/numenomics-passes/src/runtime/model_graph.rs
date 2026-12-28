@@ -1,0 +1,2393 @@
+//! Native Level-2 [`Density<Constrained>`] -> PPL-agnostic [`numenomics_ir::ModelGraph`]
+//! bridge with Pass 0 leading affine peeling (`u = A @ z + b`), Pass 1 structural funnel
+//! extraction, Pass 2 certified Schur / Woodbury block extraction, and `has_log_sum_exp`
+//! detection.
+//!
+//! Operates strictly on `plan.post_constrained` when no Pass 3/4 runtime marginalization
+//! blocks are active, so `ModelGraph::dim` always matches `ReducedPosterior::layout().total_dim`
+//! and every non-representable construct degrades soundly to an [`OpaqueLeafSpec`] over its
+//! exact slot dependencies.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::f64::consts::LN_2;
+
+use numenomics_ir::graph::{Expr, FactorGraph, FactorKind as IrFactorKind, OpaqueLeafSpec, UnOp};
+use numenomics_ir::schema::VarType;
+use numenomics_ir::{AffinePeel, CompiledDensity, ModelGraph};
+use numenomics_model::{
+    Atom, BijectorKind, Density, DensityKernel, DimId, DistFamily, DistModifier, Dtype, ExprId,
+    ExprKind, Factor, FactorKind, Literal, MapOp, Model, ReduceOp, ScanOutput, Support,
+    VEC_LIKE_KERNEL, VarDecl, VarId,
+};
+
+use crate::lower_density::lower_post_constrained_peeled;
+use crate::plan::{CompiledPlan, CoordinateSpace, resolve_dim_len_checked};
+use crate::runtime::BoundData;
+
+/// Element of a symbolic tensor lowered for `FactorGraph` construction.
+#[derive(Clone, Debug)]
+enum FgVal {
+    /// Exact white-box `numenomics-ir` expression over unconstrained/peeled coordinates.
+    Pure(Expr),
+    /// Non-representable construct (e.g. dynamic non-minmax `select`, ODE, Cholesky),
+    /// carrying the exact conservative set of unconstrained coordinates it depends on.
+    Opaque(BTreeSet<usize>),
+}
+
+impl FgVal {
+    fn as_const(&self) -> Option<f64> {
+        match self {
+            Self::Pure(e) => e.as_const(),
+            Self::Opaque(_) => None,
+        }
+    }
+
+    fn collect_slots(&self, out: &mut BTreeSet<usize>) {
+        match self {
+            Self::Pure(e) => collect_expr_slots(e, out),
+            Self::Opaque(deps) => out.extend(deps.iter().copied()),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct FgTensor {
+    dims: Vec<DimId>,
+    shape: Vec<usize>,
+    data: Vec<FgVal>,
+}
+
+impl FgTensor {
+    fn scalar(val: FgVal) -> Self {
+        Self {
+            dims: Vec::new(),
+            shape: Vec::new(),
+            data: vec![val],
+        }
+    }
+
+    fn from_vec(dims: Vec<DimId>, shape: Vec<usize>, data: Vec<FgVal>) -> Self {
+        Self { dims, shape, data }
+    }
+
+    fn is_scalar(&self) -> bool {
+        self.dims.is_empty() && self.data.len() == 1
+    }
+
+    fn as_scalar(&self) -> Result<&FgVal, String> {
+        if self.data.len() == 1 {
+            Ok(&self.data[0])
+        } else {
+            Err(format!(
+                "expected scalar tensor, got shape {:?}",
+                self.shape
+            ))
+        }
+    }
+}
+
+/// Build a PPL-agnostic [`ModelGraph`] for `plan` bound to `data`, returning `None` if
+/// `plan` is not in unconstrained coordinates, has Pass 3/4 runtime eliminations, or fails
+/// structural lifting.
+#[allow(clippy::too_many_lines)]
+pub(crate) fn build_native_model_graph(
+    plan: &CompiledPlan,
+    data: &BoundData,
+    source_ppl: &str,
+    source_density: Option<CompiledDensity>,
+    expected_dim: usize,
+) -> Option<ModelGraph> {
+    if plan.coordinates != CoordinateSpace::Unconstrained || expected_dim == 0 {
+        return None;
+    }
+    if !plan.hmm_marginals.is_empty()
+        || !plan.eliminations.is_empty()
+        || !plan.mv_eliminations.is_empty()
+        || !plan.nc_mv_eliminations.is_empty()
+    {
+        return None;
+    }
+
+    let density = &plan.post_constrained;
+    if density.state_vars.is_empty()
+        || density
+            .state_vars
+            .iter()
+            .any(|v| matches!(v.ty.support, Support::Finite(_)))
+    {
+        return None;
+    }
+
+    let dim_sizes = resolve_all_dims(&plan.model, data).ok()?;
+    let data_vars = load_data_tensors(density, &dim_sizes, data).ok()?;
+    let bijector_map: BTreeMap<VarId, &BijectorKind> = plan
+        .bijectors
+        .iter()
+        .map(|bt| (bt.var, &bt.bijector))
+        .collect();
+
+    // Try Pass 0 leading affine peel (`u = A @ z + b`) when `z` is the sole unconstrained
+    // continuous vector state variable.
+    let peeled_match = detect_leading_affine_peel(density, &dim_sizes, &data_vars, &bijector_map);
+
+    let mut fg = FactorGraph::new();
+    let mut ctx = FgLowerCtx {
+        density,
+        model: &plan.model,
+        dim_sizes: &dim_sizes,
+        vars: data_vars,
+        plate_indices: BTreeMap::new(),
+        unit_u_tensors: BTreeMap::new(),
+        has_log_sum_exp: false,
+        fg: &mut fg,
+        factor_counter: 0,
+    };
+
+    let (affine_peel, peeled_var_id) = if let Some((peel, u_var_id)) = peeled_match {
+        let d = peel.dim;
+        if d != expected_dim {
+            return None;
+        }
+        ctx.fg
+            .add_block(&peel.peeled_var, VarType::Continuous, &[d], false)
+            .ok()?;
+        (Some(peel), Some(u_var_id))
+    } else {
+        // Unpeeled model: register each surviving state var as a continuous block of length
+        // `u_len` and lower its Pass 6 bijector + log-Jacobian into unconstrained coordinates.
+        let mut u_offset = 0usize;
+        let mut var_layouts: Vec<(usize, usize, Vec<usize>)> =
+            Vec::with_capacity(density.state_vars.len());
+        for v in &density.state_vars {
+            let shape: Vec<usize> = v.ty.dims.iter().map(|d| dim_sizes[d]).collect();
+            let c_len: usize = shape
+                .iter()
+                .product::<usize>()
+                .max(usize::from(shape.is_empty()));
+            let bij = bijector_map.get(&v.id).copied();
+            let u_len = unconstrained_len_for_var(v, bij, c_len, &dim_sizes).ok()?;
+            let blk_shape: Vec<usize> = if u_len == 1 && v.ty.dims.is_empty() {
+                Vec::new()
+            } else {
+                vec![u_len]
+            };
+            ctx.fg
+                .add_block(
+                    &v.name,
+                    VarType::Continuous,
+                    &blk_shape,
+                    !v.ty.dims.is_empty(),
+                )
+                .ok()?;
+            var_layouts.push((u_offset, u_len, shape));
+            u_offset += u_len;
+        }
+        if u_offset != expected_dim {
+            return None;
+        }
+        let topo_state = topo_sort_state_vars(density).ok()?;
+        for idx in topo_state {
+            let v = &density.state_vars[idx];
+            let (u_off, u_len, ref shape) = var_layouts[idx];
+            let bij = bijector_map.get(&v.id).copied();
+            ctx.lower_state_var(v, u_off, u_len, shape, bij).ok()?;
+        }
+        (None, None)
+    };
+
+    // Lower deterministic variables in topological order (binding `peeled_var_id` to
+    // `[Slot(0), ..., Slot(dim - 1)]` directly when peeled).
+    let det_order = topo_sort_deterministic_vars(density).ok()?;
+    for idx in det_order {
+        let dv = &density.deterministic_vars[idx];
+        if peeled_var_id == Some(dv.id) {
+            let shape: Vec<usize> = dv.ty.dims.iter().map(|d| dim_sizes[d]).collect();
+            let slots: Vec<FgVal> = (0..expected_dim)
+                .map(|i| FgVal::Pure(Expr::slot(i)))
+                .collect();
+            ctx.vars
+                .insert(dv.id, FgTensor::from_vec(dv.ty.dims.clone(), shape, slots));
+            continue;
+        }
+        let init = dv.init?;
+        let t = ctx.lower_expr(init).ok()?;
+        ctx.vars.insert(dv.id, t);
+    }
+
+    // Lower every factor into `FactorGraph`.
+    for f in &density.factors {
+        ctx.lower_factor(f).ok()?;
+    }
+
+    let has_log_sum_exp = ctx.has_log_sum_exp;
+    if fg.dim() != expected_dim {
+        return None;
+    }
+
+    let peeled_source_density = if let Some(u_var_id) = peeled_var_id {
+        lower_post_constrained_peeled(plan, data, &BTreeSet::new(), u_var_id, expected_dim).ok()
+    } else {
+        None
+    };
+
+    let mg = ModelGraph::from_lifted_factor_graph(
+        source_ppl,
+        fg,
+        affine_peel,
+        has_log_sum_exp,
+        source_density,
+        peeled_source_density,
+    );
+    (mg.dim == expected_dim).then_some(mg)
+}
+
+/// Detect Pass 0 leading affine reparameterization `u = A @ z + b` on `density`.
+fn detect_leading_affine_peel(
+    density: &Density<numenomics_model::Constrained>,
+    dim_sizes: &BTreeMap<DimId, usize>,
+    data_vars: &BTreeMap<VarId, FgTensor>,
+    bijector_map: &BTreeMap<VarId, &BijectorKind>,
+) -> Option<(AffinePeel, VarId)> {
+    if density.state_vars.len() != 1 {
+        return None;
+    }
+    let z_var = &density.state_vars[0];
+    if !matches!(z_var.ty.support, Support::Real) || z_var.ty.dims.len() != 1 {
+        return None;
+    }
+    if let Some(bij) = bijector_map.get(&z_var.id)
+        && !matches!(bij, BijectorKind::Identity)
+    {
+        return None;
+    }
+    let d = *dim_sizes.get(&z_var.ty.dims[0])?;
+    if d < 2 {
+        return None;
+    }
+
+    // Look for a deterministic vector `u` of shape `[d]` matching `A @ z (+|- b)`.
+    for dv in &density.deterministic_vars {
+        let Some(init) = dv.init else {
+            continue;
+        };
+        if dv.ty.dims.len() != 1 || dim_sizes.get(&dv.ty.dims[0]).copied() != Some(d) {
+            continue;
+        }
+        let Some((matrix_a, shift_b)) =
+            match_affine_init(density, init, z_var.id, d, dim_sizes, data_vars)
+        else {
+            continue;
+        };
+        // Verify nothing else in `density` reads `z_var.id` directly.
+        if other_code_reads_var(density, z_var.id, dv.id) {
+            continue;
+        }
+        if let Some(peel) = AffinePeel::new(matrix_a, shift_b, d, &dv.name) {
+            return Some((peel, dv.id));
+        }
+    }
+    None
+}
+
+/// Match `A @ z`, `A @ z + b`, `b + A @ z`, or `A @ z - b` where `A` is a constant `d x d`
+/// row-major matrix and `b` is a constant `d`-vector (or scalar broadcast to `d`).
+fn match_affine_init(
+    density: &Density<numenomics_model::Constrained>,
+    expr: ExprId,
+    z_var: VarId,
+    d: usize,
+    dim_sizes: &BTreeMap<DimId, usize>,
+    data_vars: &BTreeMap<VarId, FgTensor>,
+) -> Option<(Vec<f64>, Vec<f64>)> {
+    let node = density.exprs.get(expr)?;
+    match &node.kind {
+        ExprKind::Contract { inputs, output } => {
+            let a = match_const_matvec(density, inputs, output, z_var, d, dim_sizes, data_vars)?;
+            Some((a, vec![0.0; d]))
+        }
+        ExprKind::Map {
+            op: MapOp::Add,
+            args,
+        } if args.len() == 2 => {
+            if let Some(a) = match_contract_expr(density, args[0], z_var, d, dim_sizes, data_vars)
+                && let Some(b) = eval_const_vec(density, args[1], d, dim_sizes, data_vars)
+            {
+                return Some((a, b));
+            }
+            if let Some(a) = match_contract_expr(density, args[1], z_var, d, dim_sizes, data_vars)
+                && let Some(b) = eval_const_vec(density, args[0], d, dim_sizes, data_vars)
+            {
+                return Some((a, b));
+            }
+            None
+        }
+        ExprKind::Map {
+            op: MapOp::Sub,
+            args,
+        } if args.len() == 2 => {
+            let a = match_contract_expr(density, args[0], z_var, d, dim_sizes, data_vars)?;
+            let mut b = eval_const_vec(density, args[1], d, dim_sizes, data_vars)?;
+            for x in &mut b {
+                *x = -*x;
+            }
+            Some((a, b))
+        }
+        _ => None,
+    }
+}
+
+fn match_contract_expr(
+    density: &Density<numenomics_model::Constrained>,
+    expr: ExprId,
+    z_var: VarId,
+    d: usize,
+    dim_sizes: &BTreeMap<DimId, usize>,
+    data_vars: &BTreeMap<VarId, FgTensor>,
+) -> Option<Vec<f64>> {
+    let ExprKind::Contract { inputs, output } = &density.exprs.get(expr)?.kind else {
+        return None;
+    };
+    match_const_matvec(density, inputs, output, z_var, d, dim_sizes, data_vars)
+}
+
+fn match_const_matvec(
+    density: &Density<numenomics_model::Constrained>,
+    inputs: &[(ExprId, Vec<u8>)],
+    output: &[u8],
+    z_var: VarId,
+    d: usize,
+    dim_sizes: &BTreeMap<DimId, usize>,
+    data_vars: &BTreeMap<VarId, FgTensor>,
+) -> Option<Vec<f64>> {
+    if inputs.len() != 2 || output.len() != 1 {
+        return None;
+    }
+    let (a_expr, la) = &inputs[0];
+    let (z_expr, lb) = &inputs[1];
+    if la.len() != 2 || lb.len() != 1 || la[1] != lb[0] || la[0] != output[0] {
+        return None;
+    }
+    let is_z = matches!(
+        density.exprs.get(*z_expr).map(|n| &n.kind),
+        Some(ExprKind::Atom {
+            atom: Atom::Ref(vid),
+            ..
+        }) if *vid == z_var
+    );
+    if !is_z {
+        return None;
+    }
+    eval_const_matrix(density, *a_expr, d, dim_sizes, data_vars)
+}
+
+fn eval_const_matrix(
+    density: &Density<numenomics_model::Constrained>,
+    expr: ExprId,
+    d: usize,
+    dim_sizes: &BTreeMap<DimId, usize>,
+    data_vars: &BTreeMap<VarId, FgTensor>,
+) -> Option<Vec<f64>> {
+    let (shape, vals) = eval_const_tensor(density, expr, dim_sizes, data_vars)?;
+    if shape != [d, d] || vals.len() != d * d || vals.iter().any(|x| !x.is_finite()) {
+        return None;
+    }
+    Some(vals)
+}
+
+fn eval_const_vec(
+    density: &Density<numenomics_model::Constrained>,
+    expr: ExprId,
+    d: usize,
+    dim_sizes: &BTreeMap<DimId, usize>,
+    data_vars: &BTreeMap<VarId, FgTensor>,
+) -> Option<Vec<f64>> {
+    let (shape, vals) = eval_const_tensor(density, expr, dim_sizes, data_vars)?;
+    if vals.iter().any(|x| !x.is_finite()) {
+        return None;
+    }
+    if shape == [d] && vals.len() == d {
+        Some(vals)
+    } else if shape.is_empty() && vals.len() == 1 {
+        Some(vec![vals[0]; d])
+    } else {
+        None
+    }
+}
+
+fn eval_const_tensor(
+    density: &Density<numenomics_model::Constrained>,
+    expr: ExprId,
+    dim_sizes: &BTreeMap<DimId, usize>,
+    data_vars: &BTreeMap<VarId, FgTensor>,
+) -> Option<(Vec<usize>, Vec<f64>)> {
+    let node = density.exprs.get(expr)?;
+    match &node.kind {
+        ExprKind::Atom {
+            atom: Atom::Ref(vid),
+            ..
+        } => {
+            let t = data_vars.get(vid)?;
+            let mut vals = Vec::with_capacity(t.data.len());
+            for v in &t.data {
+                vals.push(v.as_const()?);
+            }
+            Some((t.shape.clone(), vals))
+        }
+        ExprKind::Atom {
+            atom: Atom::Const(lit),
+            ..
+        } => Some((Vec::new(), vec![lit_to_f64(lit)])),
+        ExprKind::Atom {
+            atom: Atom::Fill { value },
+            dims,
+        } => {
+            let mut shape = Vec::with_capacity(dims.len());
+            for d in dims {
+                shape.push(*dim_sizes.get(d)?);
+            }
+            let len: usize = shape
+                .iter()
+                .product::<usize>()
+                .max(usize::from(shape.is_empty()));
+            Some((shape, vec![lit_to_f64(value); len]))
+        }
+        ExprKind::Map {
+            op: MapOp::Neg,
+            args,
+        } if args.len() == 1 => {
+            let (shape, mut vals) = eval_const_tensor(density, args[0], dim_sizes, data_vars)?;
+            for v in &mut vals {
+                *v = -*v;
+            }
+            Some((shape, vals))
+        }
+        _ => None,
+    }
+}
+
+fn other_code_reads_var(
+    density: &Density<numenomics_model::Constrained>,
+    z_var: VarId,
+    allowed_det: VarId,
+) -> bool {
+    for sv in &density.state_vars {
+        for b in sv.ty.support.bound_exprs() {
+            if expr_references_var(density, b, z_var) {
+                return true;
+            }
+        }
+    }
+    for dv in &density.deterministic_vars {
+        if dv.id == allowed_det {
+            continue;
+        }
+        if let Some(init) = dv.init
+            && expr_references_var(density, init, z_var)
+        {
+            return true;
+        }
+    }
+    for f in &density.factors {
+        match &f.kind {
+            FactorKind::Dist { value, args, .. } => {
+                if expr_references_var(density, *value, z_var)
+                    || args.iter().any(|&a| expr_references_var(density, a, z_var))
+                {
+                    return true;
+                }
+            }
+            FactorKind::Potential { expr, .. } => {
+                if expr_references_var(density, *expr, z_var) {
+                    return true;
+                }
+            }
+            FactorKind::LogQuad {
+                block,
+                precision,
+                linear,
+                constant,
+            } => {
+                if block.contains(&z_var)
+                    || expr_references_var(density, *linear, z_var)
+                    || expr_references_var(density, *constant, z_var)
+                {
+                    return true;
+                }
+                let mut exprs = Vec::new();
+                precision.collect_exprs(&mut exprs);
+                if exprs
+                    .iter()
+                    .any(|&e| expr_references_var(density, e, z_var))
+                {
+                    return true;
+                }
+            }
+            FactorKind::Table { .. } => return true,
+        }
+        if let Some(m) = &f.modifier {
+            for e in modifier_exprs(m) {
+                if expr_references_var(density, e, z_var) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn modifier_exprs(m: &DistModifier) -> Vec<ExprId> {
+    let mut out = Vec::new();
+    match m {
+        DistModifier::Trunc(b) | DistModifier::Cens(b) => {
+            if let Some(l) = b.lo {
+                out.push(l);
+            }
+            if let Some(u) = b.hi {
+                out.push(u);
+            }
+        }
+        DistModifier::Mi { is_missing } => out.push(*is_missing),
+        DistModifier::Weight(w) => out.push(*w),
+        DistModifier::Chain(items) => {
+            for item in items {
+                out.extend(modifier_exprs(item));
+            }
+        }
+    }
+    out
+}
+
+fn expr_references_var(
+    density: &Density<numenomics_model::Constrained>,
+    root: ExprId,
+    target: VarId,
+) -> bool {
+    let mut stack = vec![root];
+    let mut visited = BTreeSet::new();
+    while let Some(eid) = stack.pop() {
+        if !visited.insert(eid) {
+            continue;
+        }
+        let Some(node) = density.exprs.get(eid) else {
+            continue;
+        };
+        match &node.kind {
+            ExprKind::Atom {
+                atom: Atom::Ref(vid),
+                ..
+            } => {
+                if *vid == target {
+                    return true;
+                }
+            }
+            ExprKind::Atom { .. } => {}
+            ExprKind::Map { args, .. } | ExprKind::Call { args, .. } => {
+                stack.extend(args.iter().copied());
+            }
+            ExprKind::Reduce { arg, .. } => stack.push(*arg),
+            ExprKind::Gather { source, index, .. } => {
+                stack.push(*source);
+                stack.push(*index);
+            }
+            ExprKind::Contract { inputs, .. } => {
+                stack.extend(inputs.iter().map(|(e, _)| *e));
+            }
+            ExprKind::Scan { init, body, .. } => {
+                stack.push(*init);
+                stack.push(*body);
+            }
+            ExprKind::LinOp(lo) => lo.collect_exprs(&mut stack),
+        }
+    }
+    false
+}
+
+struct FgLowerCtx<'a> {
+    density: &'a Density<numenomics_model::Constrained>,
+    model: &'a Model,
+    dim_sizes: &'a BTreeMap<DimId, usize>,
+    vars: BTreeMap<VarId, FgTensor>,
+    plate_indices: BTreeMap<DimId, usize>,
+    unit_u_tensors: BTreeMap<VarId, FgTensor>,
+    has_log_sum_exp: bool,
+    fg: &'a mut FactorGraph,
+    factor_counter: usize,
+}
+
+impl FgLowerCtx<'_> {
+    fn next_label(&mut self, prefix: &str) -> String {
+        let id = self.factor_counter;
+        self.factor_counter += 1;
+        format!("{prefix}_{id}")
+    }
+
+    fn emit_opaque_deps(&mut self, name: &str, deps: &BTreeSet<usize>) -> Result<(), String> {
+        if deps.is_empty() {
+            return Ok(());
+        }
+        let args: Vec<Expr> = deps.iter().map(|&s| Expr::slot(s)).collect();
+        let label = self.next_label("opaque");
+        self.fg
+            .add_factor(
+                label,
+                IrFactorKind::OpaqueLeaf(OpaqueLeafSpec {
+                    name: name.to_owned(),
+                    handle: None,
+                }),
+                &args,
+            )
+            .map_err(|e| format!("opaque factor `{name}`: {e}"))?;
+        Ok(())
+    }
+
+    fn emit_expr_factor(&mut self, label_prefix: &str, val: &FgVal) -> Result<(), String> {
+        match val {
+            FgVal::Pure(e) => {
+                if e.as_const() == Some(0.0) {
+                    return Ok(());
+                }
+                let label = self.next_label(label_prefix);
+                self.fg
+                    .add_factor(label, IrFactorKind::Expression, std::slice::from_ref(e))
+                    .map_err(|err| format!("add expression factor: {err}"))?;
+                Ok(())
+            }
+            FgVal::Opaque(deps) => self.emit_opaque_deps(label_prefix, deps),
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn lower_state_var(
+        &mut self,
+        v: &VarDecl,
+        u_offset: usize,
+        u_len: usize,
+        shape: &[usize],
+        bij: Option<&BijectorKind>,
+    ) -> Result<(), String> {
+        let c_len: usize = shape
+            .iter()
+            .product::<usize>()
+            .max(usize::from(shape.is_empty()));
+        let mut jac_terms: Vec<FgVal> = Vec::new();
+        let data: Vec<FgVal> = match bij {
+            None | Some(BijectorKind::Identity) => (u_offset..u_offset + u_len)
+                .map(|i| FgVal::Pure(Expr::slot(i)))
+                .collect(),
+            Some(BijectorKind::LowerExp { lower }) => {
+                let lo_t = self.lower_expr(*lower)?;
+                let mut out = Vec::with_capacity(c_len);
+                for k in 0..c_len {
+                    let u = Expr::slot(u_offset + k);
+                    let lo = bcast_elem(&lo_t, k)?;
+                    out.push(fg_bin(lo, FgVal::Pure(u.clone().exp()), |a, b| a + b));
+                    jac_terms.push(FgVal::Pure(u));
+                }
+                out
+            }
+            Some(BijectorKind::UpperNegExp { upper }) => {
+                let hi_t = self.lower_expr(*upper)?;
+                let mut out = Vec::with_capacity(c_len);
+                for k in 0..c_len {
+                    let u = Expr::slot(u_offset + k);
+                    let hi = bcast_elem(&hi_t, k)?;
+                    out.push(fg_bin(hi, FgVal::Pure(u.clone().exp()), |a, b| a - b));
+                    jac_terms.push(FgVal::Pure(u));
+                }
+                out
+            }
+            Some(BijectorKind::IntervalLogit { lower, upper }) => {
+                let lo_t = self.lower_expr(*lower)?;
+                let hi_t = self.lower_expr(*upper)?;
+                let is_pure_unit = lo_t.is_scalar()
+                    && hi_t.is_scalar()
+                    && lo_t.data[0].as_const() == Some(0.0)
+                    && hi_t.data[0].as_const() == Some(1.0);
+                if is_pure_unit {
+                    let u_data: Vec<FgVal> = (u_offset..u_offset + c_len)
+                        .map(|i| FgVal::Pure(Expr::slot(i)))
+                        .collect();
+                    self.unit_u_tensors.insert(
+                        v.id,
+                        FgTensor::from_vec(v.ty.dims.clone(), shape.to_vec(), u_data),
+                    );
+                }
+                let mut out = Vec::with_capacity(c_len);
+                for k in 0..c_len {
+                    let u = Expr::slot(u_offset + k);
+                    let lo = bcast_elem(&lo_t, k)?;
+                    let hi = bcast_elem(&hi_t, k)?;
+                    let sig = FgVal::Pure(u.clone().sigmoid());
+                    let x = if is_pure_unit {
+                        sig
+                    } else {
+                        let w = fg_bin(hi, lo.clone(), |a, b| a - b);
+                        jac_terms.push(fg_un(w.clone(), Expr::ln));
+                        fg_bin(lo, fg_bin(w, sig, |a, b| a * b), |a, b| a + b)
+                    };
+                    jac_terms.push(FgVal::Pure(-(-u.clone()).softplus() - u.softplus()));
+                    out.push(x);
+                }
+                out
+            }
+            Some(BijectorKind::OrderedExp { dim }) => {
+                let k_dim = self.dim_sizes[dim];
+                if k_dim == 0 || !c_len.is_multiple_of(k_dim) {
+                    return Err(format!("OrderedExp `{}` shape mismatch", v.name));
+                }
+                let rows = c_len / k_dim;
+                let mut out = Vec::with_capacity(c_len);
+                #[allow(clippy::cast_precision_loss)]
+                let inv_k = 1.0 / k_dim as f64;
+                for r in 0..rows {
+                    let base = u_offset + r * k_dim;
+                    let u0 = Expr::slot(base);
+                    let mut cum = Vec::with_capacity(k_dim);
+                    cum.push(Expr::c(0.0));
+                    let mut prev = Expr::c(0.0);
+                    for j in 1..k_dim {
+                        let u = Expr::slot(base + j);
+                        let gap = u.clone().softplus();
+                        prev = prev + gap;
+                        cum.push(prev.clone());
+                        jac_terms.push(FgVal::Pure(-(-u).softplus()));
+                    }
+                    let mean_c = Expr::c(inv_k) * sum_pure_exprs(cum.clone());
+                    let shift = u0 - mean_c;
+                    for c in cum {
+                        out.push(FgVal::Pure(shift.clone() + c));
+                    }
+                }
+                out
+            }
+            Some(BijectorKind::Simplex { dim }) => {
+                let k_dim = self.dim_sizes[dim];
+                let rows = c_len / k_dim;
+                let u_row = k_dim.saturating_sub(1);
+                let mut out = Vec::with_capacity(c_len);
+                for r in 0..rows {
+                    let u_base = u_offset + r * u_row;
+                    let mut rem = Expr::c(1.0);
+                    for j in 0..u_row {
+                        #[allow(clippy::cast_precision_loss)]
+                        let offset = ((k_dim - 1 - j) as f64).ln();
+                        let u = Expr::slot(u_base + j);
+                        let logit = u - Expr::c(offset);
+                        let z = logit.clone().sigmoid();
+                        let omz = (-logit.clone()).sigmoid();
+                        out.push(FgVal::Pure(rem.clone() * z));
+                        if j > 0 {
+                            jac_terms.push(FgVal::Pure(rem.clone().ln()));
+                        }
+                        jac_terms
+                            .push(FgVal::Pure(-(-logit.clone()).softplus() - logit.softplus()));
+                        rem = rem * omz;
+                    }
+                    out.push(FgVal::Pure(rem));
+                }
+                out
+            }
+            Some(BijectorKind::ZeroSum { dim }) => {
+                let k_dim = self.dim_sizes[dim];
+                let z_u_len = k_dim.saturating_sub(1);
+                let mut out = vec![Expr::c(0.0); k_dim];
+                for j in 0..z_u_len {
+                    #[allow(clippy::cast_precision_loss)]
+                    let jf = (j + 1) as f64;
+                    let u = Expr::slot(u_offset + j);
+                    let pos = 1.0 / (jf * (jf + 1.0)).sqrt();
+                    let neg = -jf * pos;
+                    for slot in out.iter_mut().take(j + 1) {
+                        *slot = slot.clone() + Expr::c(pos) * u.clone();
+                    }
+                    out[j + 1] = out[j + 1].clone() + Expr::c(neg) * u;
+                }
+                out.into_iter().map(FgVal::Pure).collect()
+            }
+            Some(BijectorKind::CholCorr { dim }) => {
+                let n = self.dim_sizes[dim];
+                let mut mat = vec![Expr::c(0.0); n * n];
+                let mut u_idx = u_offset;
+                for i in 0..n {
+                    let mut half_log_scale = Expr::c(0.0);
+                    for j in 0..i {
+                        let u = Expr::slot(u_idx);
+                        u_idx += 1;
+                        let two_u = Expr::c(2.0) * u;
+                        let z = Expr::c(2.0) * two_u.clone().sigmoid() - Expr::c(1.0);
+                        let half_l =
+                            Expr::c(LN_2) + Expr::c(0.5) * two_u.clone() - two_u.softplus();
+                        mat[i * n + j] = z * half_log_scale.clone().exp();
+                        jac_terms.push(FgVal::Pure(Expr::c(2.0) * half_l.clone()));
+                        if j > 0 {
+                            jac_terms.push(FgVal::Pure(half_log_scale.clone()));
+                        }
+                        half_log_scale = half_log_scale + half_l;
+                    }
+                    mat[i * n + i] = half_log_scale.exp();
+                }
+                mat.into_iter().map(FgVal::Pure).collect()
+            }
+            Some(_) => {
+                let deps: BTreeSet<usize> = (u_offset..u_offset + u_len).collect();
+                jac_terms.push(FgVal::Opaque(deps.clone()));
+                vec![FgVal::Opaque(deps); c_len]
+            }
+        };
+
+        if !jac_terms.is_empty() {
+            let lj = sum_fg_vals(jac_terms);
+            self.emit_expr_factor("jac", &lj)?;
+        }
+        self.vars.insert(
+            v.id,
+            FgTensor::from_vec(v.ty.dims.clone(), shape.to_vec(), data),
+        );
+        Ok(())
+    }
+
+    fn lower_expr(&mut self, id: ExprId) -> Result<FgTensor, String> {
+        let node = self
+            .density
+            .exprs
+            .get(id)
+            .ok_or_else(|| format!("missing ExprId {id:?}"))?;
+        match &node.kind {
+            ExprKind::Atom { atom, dims } => match atom {
+                Atom::Const(lit) => Ok(FgTensor::scalar(FgVal::Pure(Expr::c(lit_to_f64(lit))))),
+                Atom::PlateIndex(d) => {
+                    let idx = *self
+                        .plate_indices
+                        .get(d)
+                        .ok_or_else(|| format!("unbound plate index {d:?}"))?;
+                    #[allow(clippy::cast_precision_loss)]
+                    Ok(FgTensor::scalar(FgVal::Pure(Expr::c(idx as f64))))
+                }
+                Atom::Fill { value } => {
+                    let shape: Vec<usize> = dims.iter().map(|d| self.dim_sizes[d]).collect();
+                    let len: usize = shape
+                        .iter()
+                        .product::<usize>()
+                        .max(usize::from(shape.is_empty()));
+                    let c = FgVal::Pure(Expr::c(lit_to_f64(value)));
+                    Ok(FgTensor::from_vec(dims.clone(), shape, vec![c; len]))
+                }
+                Atom::Ref(vid) => self
+                    .vars
+                    .get(vid)
+                    .cloned()
+                    .ok_or_else(|| format!("unresolved var {vid:?}")),
+            },
+            ExprKind::Map { op, args } => self.lower_map(*op, args),
+            ExprKind::Reduce { op, arg, dims } => self.lower_reduce(*op, *arg, dims),
+            ExprKind::Gather {
+                source,
+                dim,
+                axis,
+                index,
+            } => {
+                let src = self.lower_expr(*source)?;
+                let idx_t = self.lower_expr(*index)?;
+                gather_tensor(&src, *dim, *axis, &idx_t)
+            }
+            ExprKind::Contract { inputs, output } => self.lower_contract(inputs, output),
+            ExprKind::Scan {
+                seq_dim,
+                init,
+                carry_var,
+                body,
+                output,
+            } => self.lower_scan(*seq_dim, *init, *carry_var, *body, *output),
+            ExprKind::Call { kernel, args } => self.lower_call(kernel.0.as_str(), args),
+            ExprKind::LinOp(lo) => {
+                let mut exprs = Vec::new();
+                lo.collect_exprs(&mut exprs);
+                let mut deps = BTreeSet::new();
+                for e in exprs {
+                    if let Ok(t) = self.lower_expr(e) {
+                        for v in &t.data {
+                            v.collect_slots(&mut deps);
+                        }
+                    }
+                }
+                Ok(FgTensor::scalar(FgVal::Opaque(deps)))
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn lower_map(&mut self, op: MapOp, args: &[ExprId]) -> Result<FgTensor, String> {
+        if op == MapOp::Select {
+            return self.lower_select(args);
+        }
+        if op == MapOp::LogMix {
+            self.has_log_sum_exp = true;
+            return self.lower_log_mix(args);
+        }
+        if let MapOp::Expand(dim) = op {
+            let src = self.lower_expr(args[0])?;
+            let sz = self.dim_sizes[&dim];
+            let mut dims = src.dims.clone();
+            dims.push(dim);
+            let mut shape = src.shape.clone();
+            shape.push(sz);
+            let mut data = Vec::with_capacity(src.data.len() * sz);
+            for e in &src.data {
+                for _ in 0..sz {
+                    data.push(e.clone());
+                }
+            }
+            return Ok(FgTensor::from_vec(dims, shape, data));
+        }
+
+        let mut evaluated = Vec::with_capacity(args.len());
+        for &a in args {
+            evaluated.push(self.lower_expr(a)?);
+        }
+        let (out_dims, out_shape) = broadcast_shape(&evaluated);
+        let total: usize = out_shape
+            .iter()
+            .product::<usize>()
+            .max(usize::from(out_shape.is_empty()));
+        let mut out_data = Vec::with_capacity(total);
+
+        for flat in 0..total {
+            let elems: Vec<FgVal> = evaluated
+                .iter()
+                .map(|t| index_broadcast(t, &out_dims, &out_shape, flat))
+                .collect::<Result<_, _>>()?;
+            let val = match op {
+                MapOp::Neg => fg_un(elems[0].clone(), |x| -x),
+                MapOp::Exp => fg_un(elems[0].clone(), Expr::exp),
+                MapOp::Log => fg_un(elems[0].clone(), Expr::ln),
+                MapOp::Log1p => fg_un(elems[0].clone(), |x| x.apply(UnOp::Ln1p)),
+                MapOp::Sqrt => fg_un(elems[0].clone(), Expr::sqrt),
+                MapOp::Abs => fg_un(elems[0].clone(), Expr::abs),
+                MapOp::Tanh => fg_un(elems[0].clone(), |x| {
+                    Expr::c(2.0) * (Expr::c(2.0) * x).sigmoid() - Expr::c(1.0)
+                }),
+                MapOp::Sigmoid => fg_un(elems[0].clone(), Expr::sigmoid),
+                MapOp::Softplus | MapOp::Log1pExp => fg_un(elems[0].clone(), Expr::softplus),
+                MapOp::Logit => fg_un(elems[0].clone(), |x| {
+                    x.clone().ln() - (-x).apply(UnOp::Ln1p)
+                }),
+                MapOp::Sin => fg_un(elems[0].clone(), |x| x.apply(UnOp::Sin)),
+                MapOp::Cos => fg_un(elems[0].clone(), |x| x.apply(UnOp::Cos)),
+                MapOp::Atan => fg_un(elems[0].clone(), |x| x.apply(UnOp::Atan)),
+                MapOp::TanHalfInv => {
+                    fg_un(elems[0].clone(), |x| Expr::c(2.0) * x.apply(UnOp::Atan))
+                }
+                MapOp::Square => fg_un(elems[0].clone(), Expr::square),
+                MapOp::Inv => fg_un(elems[0].clone(), Expr::recip),
+                MapOp::Relu => fg_un(elems[0].clone(), |x| x.fmax(Expr::c(0.0))),
+                MapOp::Expm1 => fg_un(elems[0].clone(), |x| x.apply(UnOp::Expm1)),
+                MapOp::Lgamma => fg_un(elems[0].clone(), |x| x.apply(UnOp::Lgamma)),
+                MapOp::NormalCdf => fg_un(elems[0].clone(), |x| x.normal_lcdf().exp()),
+                MapOp::PhiApprox => fg_un(elems[0].clone(), |x| {
+                    (Expr::c(0.07056) * x.clone().powi(3) + Expr::c(1.5976) * x).sigmoid()
+                }),
+                MapOp::CloglogInv => fg_un(elems[0].clone(), |x| -(-x.exp()).apply(UnOp::Expm1)),
+                MapOp::Add => fg_bin(elems[0].clone(), elems[1].clone(), |a, b| a + b),
+                MapOp::Sub => fg_bin(elems[0].clone(), elems[1].clone(), |a, b| a - b),
+                MapOp::Mul => fg_bin(elems[0].clone(), elems[1].clone(), |a, b| {
+                    if expr_eq_bounded(&a, &b, 64) {
+                        a.square()
+                    } else {
+                        a * b
+                    }
+                }),
+                MapOp::Div => fg_bin(elems[0].clone(), elems[1].clone(), |a, b| a / b),
+                MapOp::Pow => fg_bin(elems[0].clone(), elems[1].clone(), |a, b| {
+                    if let (Some(av), Some(bv)) = (a.as_const(), b.as_const()) {
+                        Expr::c(av.powf(bv))
+                    } else if let Some(p) = b.as_const() {
+                        let r = p.round();
+                        if p.is_finite() && (r - p).abs() == 0.0 && r.abs() <= 16.0 {
+                            #[allow(clippy::cast_possible_truncation)]
+                            a.powi(r as i32)
+                        } else if (p - 0.5).abs() == 0.0 {
+                            a.sqrt()
+                        } else {
+                            (b * a.ln()).exp()
+                        }
+                    } else {
+                        (b * a.ln()).exp()
+                    }
+                }),
+                MapOp::LogDiffExp => fg_bin(elems[0].clone(), elems[1].clone(), Expr::log_diff_exp),
+                MapOp::Not => {
+                    if let Some(c) = elems[0].as_const() {
+                        FgVal::Pure(Expr::c(if c == 0.0 { 1.0 } else { 0.0 }))
+                    } else {
+                        opaque_of(&elems)
+                    }
+                }
+                MapOp::Lt
+                | MapOp::Le
+                | MapOp::Gt
+                | MapOp::Ge
+                | MapOp::Eq
+                | MapOp::Ne
+                | MapOp::And
+                | MapOp::Or => {
+                    if let (Some(a), Some(b)) = (elems[0].as_const(), elems[1].as_const()) {
+                        let res = match op {
+                            MapOp::Lt => a < b,
+                            MapOp::Le => a <= b,
+                            MapOp::Gt => a > b,
+                            MapOp::Ge => a >= b,
+                            MapOp::Eq => (a - b).abs() == 0.0,
+                            MapOp::Ne => (a - b).abs() != 0.0,
+                            MapOp::And => a != 0.0 && b != 0.0,
+                            MapOp::Or => a != 0.0 || b != 0.0,
+                            _ => unreachable!(),
+                        };
+                        FgVal::Pure(Expr::c(if res { 1.0 } else { 0.0 }))
+                    } else {
+                        opaque_of(&elems)
+                    }
+                }
+                _ => opaque_of(&elems),
+            };
+            out_data.push(val);
+        }
+        Ok(FgTensor::from_vec(out_dims, out_shape, out_data))
+    }
+
+    fn lower_select(&mut self, args: &[ExprId]) -> Result<FgTensor, String> {
+        if args.len() != 3 {
+            return Err("select expects 3 arguments".into());
+        }
+        // 1. Static/data condition: evaluate only the taken branch.
+        if let Ok(cond_t) = self.lower_expr(args[0])
+            && cond_t.is_scalar()
+            && let Some(cv) = cond_t.data[0].as_const()
+        {
+            return if cv == 0.0 {
+                self.lower_expr(args[2])
+            } else {
+                self.lower_expr(args[1])
+            };
+        }
+
+        // 2. Dynamic comparison: recognize smooth `min` / `max` idioms (including 3-way `lse3`)
+        //    so Horseshoe regularized scales and HMM log-sum-exp stay 100% white-box.
+        let then_t = self.lower_expr(args[1])?;
+        let else_t = self.lower_expr(args[2])?;
+        if let Some(ExprKind::Map { op, args: cmp_args }) =
+            self.density.exprs.get(args[0]).map(|n| &n.kind)
+            && cmp_args.len() == 2
+            && then_t.is_scalar()
+            && else_t.is_scalar()
+            && let (Ok(lhs_t), Ok(rhs_t)) =
+                (self.lower_expr(cmp_args[0]), self.lower_expr(cmp_args[1]))
+            && lhs_t.is_scalar()
+            && rhs_t.is_scalar()
+            && let (FgVal::Pure(lhs), FgVal::Pure(rhs), FgVal::Pure(te), FgVal::Pure(ee)) = (
+                &lhs_t.data[0],
+                &rhs_t.data[0],
+                &then_t.data[0],
+                &else_t.data[0],
+            )
+            && let Some(minmax) = match_select_minmax(*op, lhs, rhs, te, ee)
+        {
+            return Ok(FgTensor::scalar(FgVal::Pure(minmax)));
+        }
+
+        // 3. Conservative opaque fallback preserving exact slot dependencies.
+        let mut deps = BTreeSet::new();
+        if let Ok(cond_t) = self.lower_expr(args[0]) {
+            for v in &cond_t.data {
+                v.collect_slots(&mut deps);
+            }
+        }
+        for v in then_t.data.iter().chain(&else_t.data) {
+            v.collect_slots(&mut deps);
+        }
+        let n = then_t.data.len();
+        Ok(FgTensor::from_vec(
+            then_t.dims,
+            then_t.shape,
+            vec![FgVal::Opaque(deps); n],
+        ))
+    }
+
+    fn lower_log_mix(&mut self, args: &[ExprId]) -> Result<FgTensor, String> {
+        if args.len() != 3 {
+            return Err("log_mix expects 3 arguments".into());
+        }
+        let lp1_t = self.lower_expr(args[1])?;
+        let lp2_t = self.lower_expr(args[2])?;
+        let unit_u = if let Some(ExprKind::Atom {
+            atom: Atom::Ref(vid),
+            ..
+        }) = self.density.exprs.get(args[0]).map(|n| &n.kind)
+        {
+            self.unit_u_tensors
+                .get(vid)
+                .and_then(|t| (t.data.len() == 1).then(|| t.data[0].clone()))
+        } else {
+            None
+        };
+        let (ln_p, ln_1mp) = if let Some(FgVal::Pure(u)) = unit_u {
+            (
+                FgTensor::scalar(FgVal::Pure(-(-u.clone()).softplus())),
+                FgTensor::scalar(FgVal::Pure(-u.softplus())),
+            )
+        } else {
+            let p_t = self.lower_expr(args[0])?;
+            let lp_data: Vec<FgVal> = p_t
+                .data
+                .iter()
+                .map(|p| fg_un(p.clone(), Expr::ln))
+                .collect();
+            let l1mp_data: Vec<FgVal> = p_t
+                .data
+                .iter()
+                .map(|p| fg_un(p.clone(), |x| (-x).apply(UnOp::Ln1p)))
+                .collect();
+            (
+                FgTensor::from_vec(p_t.dims.clone(), p_t.shape.clone(), lp_data),
+                FgTensor::from_vec(p_t.dims, p_t.shape, l1mp_data),
+            )
+        };
+        let tensors = [ln_p, ln_1mp, lp1_t, lp2_t];
+        let (out_dims, out_shape) = broadcast_shape(&tensors);
+        let total: usize = out_shape
+            .iter()
+            .product::<usize>()
+            .max(usize::from(out_shape.is_empty()));
+        let mut out_data = Vec::with_capacity(total);
+        for flat in 0..total {
+            let a = fg_bin(
+                index_broadcast(&tensors[0], &out_dims, &out_shape, flat)?,
+                index_broadcast(&tensors[2], &out_dims, &out_shape, flat)?,
+                |x, y| x + y,
+            );
+            let b = fg_bin(
+                index_broadcast(&tensors[1], &out_dims, &out_shape, flat)?,
+                index_broadcast(&tensors[3], &out_dims, &out_shape, flat)?,
+                |x, y| x + y,
+            );
+            out_data.push(fg_bin(a, b, Expr::log_add_exp));
+        }
+        Ok(FgTensor::from_vec(out_dims, out_shape, out_data))
+    }
+
+    fn lower_reduce(
+        &mut self,
+        op: ReduceOp,
+        arg: ExprId,
+        reduce_dims: &[DimId],
+    ) -> Result<FgTensor, String> {
+        if op == ReduceOp::LogSumExp {
+            self.has_log_sum_exp = true;
+        }
+        let src = self.lower_expr(arg)?;
+        let red_set: BTreeSet<DimId> = reduce_dims.iter().copied().collect();
+        let mut kept_axes = Vec::new();
+        let mut out_dims = Vec::new();
+        let mut out_shape = Vec::new();
+        let mut red_count = 1usize;
+        for (ax, (&d, &s)) in src.dims.iter().zip(&src.shape).enumerate() {
+            if red_set.contains(&d) {
+                red_count *= s;
+            } else {
+                kept_axes.push(ax);
+                out_dims.push(d);
+                out_shape.push(s);
+            }
+        }
+        let out_total: usize = out_shape
+            .iter()
+            .product::<usize>()
+            .max(usize::from(out_shape.is_empty()));
+        let mut buckets: Vec<Vec<FgVal>> = vec![Vec::with_capacity(red_count); out_total];
+        let src_strides = row_major_strides(&src.shape);
+        let out_strides = row_major_strides(&out_shape);
+        for (flat, val) in src.data.into_iter().enumerate() {
+            let mut out_flat = 0usize;
+            for (out_ax, &src_ax) in kept_axes.iter().enumerate() {
+                let coord = (flat / src_strides[src_ax]) % src.shape[src_ax];
+                out_flat += coord * out_strides[out_ax];
+            }
+            buckets[out_flat].push(val);
+        }
+        let mut out_data = Vec::with_capacity(out_total);
+        for vals in buckets {
+            if vals.is_empty() {
+                return Err("cannot reduce empty tensor".into());
+            }
+            let reduced = match op {
+                ReduceOp::Sum => sum_fg_vals(vals),
+                ReduceOp::Mean => {
+                    #[allow(clippy::cast_precision_loss)]
+                    let inv_n = 1.0 / vals.len() as f64;
+                    fg_un(sum_fg_vals(vals), move |x| x * Expr::c(inv_n))
+                }
+                ReduceOp::Prod => vals
+                    .into_iter()
+                    .reduce(|a, b| fg_bin(a, b, |x, y| x * y))
+                    .expect("non-empty"),
+                ReduceOp::LogSumExp => vals
+                    .into_iter()
+                    .reduce(|a, b| fg_bin(a, b, Expr::log_add_exp))
+                    .expect("non-empty"),
+                ReduceOp::Max => vals
+                    .into_iter()
+                    .reduce(|a, b| fg_bin(a, b, Expr::fmax))
+                    .expect("non-empty"),
+                ReduceOp::Min => vals
+                    .into_iter()
+                    .reduce(|a, b| fg_bin(a, b, Expr::fmin))
+                    .expect("non-empty"),
+            };
+            out_data.push(reduced);
+        }
+        Ok(FgTensor::from_vec(out_dims, out_shape, out_data))
+    }
+
+    fn lower_contract(
+        &mut self,
+        inputs: &[(ExprId, Vec<u8>)],
+        output_labels: &[u8],
+    ) -> Result<FgTensor, String> {
+        let mut tensors = Vec::with_capacity(inputs.len());
+        for &(eid, _) in inputs {
+            tensors.push(self.lower_expr(eid)?);
+        }
+
+        let mut label_dim: BTreeMap<u8, (DimId, usize)> = BTreeMap::new();
+        for (t, (_, labels)) in tensors.iter().zip(inputs) {
+            if t.dims.len() != labels.len() {
+                return Err("Contract rank mismatch".into());
+            }
+            for ((&d, &s), &lbl) in t.dims.iter().zip(&t.shape).zip(labels) {
+                label_dim.entry(lbl).or_insert((d, s));
+            }
+        }
+        let out_dims: Vec<DimId> = output_labels.iter().map(|l| label_dim[l].0).collect();
+        let out_shape: Vec<usize> = output_labels.iter().map(|l| label_dim[l].1).collect();
+        let out_set: BTreeSet<u8> = output_labels.iter().copied().collect();
+        let sum_labels: Vec<u8> = label_dim
+            .keys()
+            .copied()
+            .filter(|l| !out_set.contains(l))
+            .collect();
+        let sum_shape: Vec<usize> = sum_labels.iter().map(|l| label_dim[l].1).collect();
+        let out_total: usize = out_shape
+            .iter()
+            .product::<usize>()
+            .max(usize::from(out_shape.is_empty()));
+        let sum_total: usize = sum_shape
+            .iter()
+            .product::<usize>()
+            .max(usize::from(sum_shape.is_empty()));
+
+        let out_strides = row_major_strides(&out_shape);
+        let sum_strides = row_major_strides(&sum_shape);
+        let t_strides: Vec<Vec<usize>> = tensors
+            .iter()
+            .map(|t| row_major_strides(&t.shape))
+            .collect();
+
+        let mut coords: BTreeMap<u8, usize> = BTreeMap::new();
+        let mut out_data = Vec::with_capacity(out_total);
+        for of in 0..out_total {
+            for (ax, &lbl) in output_labels.iter().enumerate() {
+                coords.insert(lbl, (of / out_strides[ax]) % out_shape[ax]);
+            }
+            let mut terms = Vec::new();
+            for sf in 0..sum_total {
+                for (ax, &lbl) in sum_labels.iter().enumerate() {
+                    coords.insert(lbl, (sf / sum_strides[ax]) % sum_shape[ax]);
+                }
+                let mut prod: Option<FgVal> = None;
+                let mut zero = false;
+                for ((t, (_, labels)), strides) in tensors.iter().zip(inputs).zip(&t_strides) {
+                    let mut idx = 0usize;
+                    for (ax, &lbl) in labels.iter().enumerate() {
+                        idx += coords[&lbl] * strides[ax];
+                    }
+                    let val = t.data[idx].clone();
+                    if val.as_const() == Some(0.0) {
+                        zero = true;
+                        break;
+                    }
+                    prod = Some(match prod {
+                        None => val,
+                        Some(p) => fg_bin(p, val, |a, b| a * b),
+                    });
+                }
+                if !zero && let Some(p) = prod {
+                    terms.push(p);
+                }
+            }
+            out_data.push(if terms.is_empty() {
+                FgVal::Pure(Expr::c(0.0))
+            } else {
+                sum_fg_vals(terms)
+            });
+        }
+        Ok(FgTensor::from_vec(out_dims, out_shape, out_data))
+    }
+
+    fn lower_scan(
+        &mut self,
+        seq_dim: DimId,
+        init: ExprId,
+        carry_var: VarId,
+        body: ExprId,
+        output: ScanOutput,
+    ) -> Result<FgTensor, String> {
+        let len = self.dim_sizes[&seq_dim];
+        let mut carry = self.lower_expr(init)?;
+        let stateful_long = len > 8 && expr_references_var(self.density, body, carry_var);
+        if stateful_long {
+            carry = collapse_tensor_to_opaque(&carry);
+        }
+        let prev_plate = self.plate_indices.get(&seq_dim).copied();
+        let prev_carry = self.vars.get(&carry_var).cloned();
+        let mut all_steps = if output == ScanOutput::All {
+            Vec::with_capacity(len * carry.data.len())
+        } else {
+            Vec::new()
+        };
+        for step in 0..len {
+            self.plate_indices.insert(seq_dim, step);
+            self.vars.insert(carry_var, carry);
+            carry = self.lower_expr(body)?;
+            if stateful_long {
+                carry = collapse_tensor_to_opaque(&carry);
+            }
+            if output == ScanOutput::All {
+                all_steps.extend(carry.data.iter().cloned());
+            }
+        }
+        if let Some(p) = prev_plate {
+            self.plate_indices.insert(seq_dim, p);
+        } else {
+            self.plate_indices.remove(&seq_dim);
+        }
+        if let Some(c) = prev_carry {
+            self.vars.insert(carry_var, c);
+        } else {
+            self.vars.remove(&carry_var);
+        }
+        match output {
+            ScanOutput::Final => Ok(carry),
+            ScanOutput::All => {
+                let mut dims = vec![seq_dim];
+                dims.extend(carry.dims);
+                let mut shape = vec![len];
+                shape.extend(carry.shape);
+                Ok(FgTensor::from_vec(dims, shape, all_steps))
+            }
+        }
+    }
+
+    fn lower_call(&mut self, kernel: &str, args: &[ExprId]) -> Result<FgTensor, String> {
+        if kernel == VEC_LIKE_KERNEL {
+            let mut vals = Vec::with_capacity(args.len());
+            for &a in args {
+                let t = self.lower_expr(a)?;
+                vals.push(t.as_scalar()?.clone());
+            }
+            let n = vals.len();
+            let dim = self
+                .model
+                .dims
+                .iter()
+                .find(|d| self.dim_sizes[&d.id] == n)
+                .map_or(DimId(u32::MAX), |d| d.id);
+            return Ok(FgTensor::from_vec(vec![dim], vec![n], vals));
+        }
+        if matches!(
+            DensityKernel::from_name(kernel),
+            Some(DensityKernel::NormalLpdf)
+        ) && args.len() == 3
+        {
+            let x_t = self.lower_expr(args[0])?;
+            let mu_t = self.lower_expr(args[1])?;
+            let sd_t = self.lower_expr(args[2])?;
+            let n = x_t.data.len().max(mu_t.data.len()).max(sd_t.data.len());
+            let mut terms = Vec::with_capacity(n);
+            for i in 0..n {
+                let x = if x_t.data.len() == 1 {
+                    &x_t.data[0]
+                } else {
+                    &x_t.data[i]
+                };
+                let mu = if mu_t.data.len() == 1 {
+                    &mu_t.data[0]
+                } else {
+                    &mu_t.data[i]
+                };
+                let sd = if sd_t.data.len() == 1 {
+                    &sd_t.data[0]
+                } else {
+                    &sd_t.data[i]
+                };
+                let val = match (x, mu, sd) {
+                    (FgVal::Pure(xe), FgVal::Pure(me), FgVal::Pure(se)) => {
+                        let z = (xe.clone() - me.clone()) / se.clone();
+                        FgVal::Pure(
+                            Expr::c(-numenomics_core::special::HALF_LN_2PI)
+                                - se.clone().ln()
+                                - Expr::c(0.5) * z.square(),
+                        )
+                    }
+                    _ => opaque_of(&[x.clone(), mu.clone(), sd.clone()]),
+                };
+                terms.push(val);
+            }
+            return Ok(FgTensor::scalar(sum_fg_vals(terms)));
+        }
+        // Any other kernel call (e.g. mv_normal_lpdf, ode_rk45_*): collect exact slot deps.
+        let mut deps = BTreeSet::new();
+        for &a in args {
+            if let Ok(t) = self.lower_expr(a) {
+                for v in &t.data {
+                    v.collect_slots(&mut deps);
+                }
+            }
+        }
+        Ok(FgTensor::scalar(FgVal::Opaque(deps)))
+    }
+
+    fn lower_factor(&mut self, f: &Factor) -> Result<(), String> {
+        let mut plate_lens = Vec::with_capacity(f.plates.len());
+        for &p in &f.plates {
+            plate_lens.push(self.dim_sizes[&p]);
+        }
+        if plate_lens.contains(&0) {
+            return Ok(());
+        }
+        let total: usize = if plate_lens.is_empty() {
+            1
+        } else {
+            plate_lens.iter().product()
+        };
+        let strides = row_major_strides(&plate_lens);
+        let saved: Vec<(DimId, Option<usize>)> = f
+            .plates
+            .iter()
+            .map(|&p| (p, self.plate_indices.get(&p).copied()))
+            .collect();
+
+        for flat in 0..total {
+            for (ax, &p) in f.plates.iter().enumerate() {
+                let idx = (flat / strides[ax]) % plate_lens[ax];
+                self.plate_indices.insert(p, idx);
+            }
+            match &f.kind {
+                FactorKind::Dist {
+                    family,
+                    value,
+                    args,
+                    ..
+                } => self.lower_dist_factor(*family, *value, args, f.modifier.as_ref())?,
+                FactorKind::Potential { expr, .. } => {
+                    self.lower_potential_expr(*expr)?;
+                }
+                FactorKind::LogQuad { .. } | FactorKind::Table { .. } => {
+                    return Err("unsupported surviving LogQuad/Table factor".into());
+                }
+            }
+        }
+
+        for (p, prev) in saved {
+            if let Some(v) = prev {
+                self.plate_indices.insert(p, v);
+            } else {
+                self.plate_indices.remove(&p);
+            }
+        }
+        Ok(())
+    }
+
+    /// Recursively splits additive `Potential` expressions so every `normal_lpdf(x, mu, sig)`
+    /// term (including those inside static `select(is_obs[i] == 1, normal_lpdf(...), 0.0)`)
+    /// becomes a native [`IrFactorKind::Normal`] factor in `FactorGraph`.
+    fn lower_potential_expr(&mut self, expr: ExprId) -> Result<(), String> {
+        let Some(node) = self.density.exprs.get(expr) else {
+            return Err(format!("missing ExprId {expr:?}"));
+        };
+        match &node.kind {
+            ExprKind::Map {
+                op: MapOp::Add,
+                args,
+            } if args.len() == 2 => {
+                self.lower_potential_expr(args[0])?;
+                self.lower_potential_expr(args[1])?;
+                return Ok(());
+            }
+            ExprKind::Map {
+                op: MapOp::Select,
+                args,
+            } if args.len() == 3 => {
+                if let Ok(cond_t) = self.lower_expr(args[0])
+                    && cond_t.is_scalar()
+                    && let Some(cv) = cond_t.data[0].as_const()
+                {
+                    let branch = if cv == 0.0 { args[2] } else { args[1] };
+                    return self.lower_potential_expr(branch);
+                }
+            }
+            ExprKind::Call { kernel, args }
+                if matches!(
+                    DensityKernel::from_name(kernel.0.as_str()),
+                    Some(DensityKernel::NormalLpdf)
+                ) && args.len() == 3 =>
+            {
+                let x_t = self.lower_expr(args[0])?;
+                let mu_t = self.lower_expr(args[1])?;
+                let sd_t = self.lower_expr(args[2])?;
+                let n = x_t.data.len().max(mu_t.data.len()).max(sd_t.data.len());
+                for i in 0..n {
+                    let x = if x_t.data.len() == 1 {
+                        &x_t.data[0]
+                    } else {
+                        &x_t.data[i]
+                    };
+                    let mu = if mu_t.data.len() == 1 {
+                        &mu_t.data[0]
+                    } else {
+                        &mu_t.data[i]
+                    };
+                    let sd = if sd_t.data.len() == 1 {
+                        &sd_t.data[0]
+                    } else {
+                        &sd_t.data[i]
+                    };
+                    if let (FgVal::Pure(xe), FgVal::Pure(me), FgVal::Pure(se)) = (x, mu, sd) {
+                        let label = self.next_label("normal");
+                        self.fg
+                            .add_factor(
+                                label,
+                                IrFactorKind::Normal,
+                                &[xe.clone(), me.clone(), se.clone()],
+                            )
+                            .map_err(|e| format!("add Normal factor: {e}"))?;
+                    } else {
+                        let mut deps = BTreeSet::new();
+                        x.collect_slots(&mut deps);
+                        mu.collect_slots(&mut deps);
+                        sd.collect_slots(&mut deps);
+                        self.emit_opaque_deps("normal_lpdf", &deps)?;
+                    }
+                }
+                return Ok(());
+            }
+            _ => {}
+        }
+
+        let t = self.lower_expr(expr)?;
+        for v in &t.data {
+            self.emit_expr_factor("potential", v)?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn lower_dist_factor(
+        &mut self,
+        family: DistFamily,
+        value_expr: ExprId,
+        arg_exprs: &[ExprId],
+        modifier: Option<&DistModifier>,
+    ) -> Result<(), String> {
+        if let Some(is_missing) = modifier.and_then(DistModifier::missing_indicator) {
+            let m = self.lower_expr(is_missing)?;
+            if m.is_scalar()
+                && let Some(mv) = m.data[0].as_const()
+                && mv != 0.0
+            {
+                return Ok(());
+            }
+        }
+        let val_t = self.lower_expr(value_expr)?;
+        let mut args_t = Vec::with_capacity(arg_exprs.len());
+        for &a in arg_exprs {
+            args_t.push(self.lower_expr(a)?);
+        }
+
+        if modifier.is_some() {
+            let mut deps = BTreeSet::new();
+            for v in &val_t.data {
+                v.collect_slots(&mut deps);
+            }
+            for t in &args_t {
+                for v in &t.data {
+                    v.collect_slots(&mut deps);
+                }
+            }
+            if let Some(m) = modifier {
+                for e in modifier_exprs(m) {
+                    if let Ok(mt) = self.lower_expr(e) {
+                        for v in &mt.data {
+                            v.collect_slots(&mut deps);
+                        }
+                    }
+                }
+            }
+            return self.emit_opaque_deps(family.as_str(), &deps);
+        }
+
+        match family {
+            DistFamily::Normal if args_t.len() == 2 => {
+                let all = [val_t, args_t.remove(0), args_t.remove(0)];
+                let (dims, shape) = broadcast_shape(&all);
+                let total: usize = shape
+                    .iter()
+                    .product::<usize>()
+                    .max(usize::from(shape.is_empty()));
+                for flat in 0..total {
+                    let x = index_broadcast(&all[0], &dims, &shape, flat)?;
+                    let mu = index_broadcast(&all[1], &dims, &shape, flat)?;
+                    let sig = index_broadcast(&all[2], &dims, &shape, flat)?;
+                    match (x, mu, sig) {
+                        (FgVal::Pure(xe), FgVal::Pure(me), FgVal::Pure(se)) => {
+                            let label = self.next_label("normal");
+                            self.fg
+                                .add_factor(label, IrFactorKind::Normal, &[xe, me, se])
+                                .map_err(|e| format!("add Normal factor: {e}"))?;
+                        }
+                        (x, mu, sig) => {
+                            let mut deps = BTreeSet::new();
+                            x.collect_slots(&mut deps);
+                            mu.collect_slots(&mut deps);
+                            sig.collect_slots(&mut deps);
+                            self.emit_opaque_deps("normal", &deps)?;
+                        }
+                    }
+                }
+                Ok(())
+            }
+            DistFamily::BernoulliLogit if args_t.len() == 1 => {
+                let all = [val_t, args_t.remove(0)];
+                let (dims, shape) = broadcast_shape(&all);
+                let total: usize = shape
+                    .iter()
+                    .product::<usize>()
+                    .max(usize::from(shape.is_empty()));
+                for flat in 0..total {
+                    let y = index_broadcast(&all[0], &dims, &shape, flat)?;
+                    let eta = index_broadcast(&all[1], &dims, &shape, flat)?;
+                    if let (Some(yv), FgVal::Pure(ee)) = (y.as_const(), &eta) {
+                        let yi = (yv - 1.0).abs() == 0.0;
+                        let label = self.next_label("bern_logit");
+                        self.fg
+                            .add_factor(
+                                label,
+                                IrFactorKind::BernoulliLogit { y: yi },
+                                std::slice::from_ref(ee),
+                            )
+                            .map_err(|e| format!("add BernoulliLogit factor: {e}"))?;
+                    } else {
+                        let lp = fg_bin(
+                            fg_bin(y, eta.clone(), |a, b| a * b),
+                            fg_un(eta, Expr::softplus),
+                            |a, b| a - b,
+                        );
+                        self.emit_expr_factor("bern_logit", &lp)?;
+                    }
+                }
+                Ok(())
+            }
+            DistFamily::HalfNormal if args_t.len() == 1 => {
+                let all = [val_t, args_t.remove(0)];
+                let (dims, shape) = broadcast_shape(&all);
+                let total: usize = shape
+                    .iter()
+                    .product::<usize>()
+                    .max(usize::from(shape.is_empty()));
+                for flat in 0..total {
+                    let x = index_broadcast(&all[0], &dims, &shape, flat)?;
+                    let sig = index_broadcast(&all[1], &dims, &shape, flat)?;
+                    let lp = fg_bin(x, sig, |xe, se| {
+                        let z = xe / se.clone();
+                        Expr::c(LN_2 - numenomics_core::special::HALF_LN_2PI)
+                            - se.ln()
+                            - Expr::c(0.5) * z.square()
+                    });
+                    self.emit_expr_factor("half_normal", &lp)?;
+                }
+                Ok(())
+            }
+            DistFamily::Exponential if args_t.len() == 1 => {
+                let all = [val_t, args_t.remove(0)];
+                let (dims, shape) = broadcast_shape(&all);
+                let total: usize = shape
+                    .iter()
+                    .product::<usize>()
+                    .max(usize::from(shape.is_empty()));
+                for flat in 0..total {
+                    let x = index_broadcast(&all[0], &dims, &shape, flat)?;
+                    let rate = index_broadcast(&all[1], &dims, &shape, flat)?;
+                    match (x, rate) {
+                        (FgVal::Pure(xe), FgVal::Pure(re)) => {
+                            let label = self.next_label("exp");
+                            self.fg
+                                .add_factor(label, IrFactorKind::Exponential, &[xe, re])
+                                .map_err(|e| format!("add Exponential factor: {e}"))?;
+                        }
+                        (x, rate) => {
+                            let mut deps = BTreeSet::new();
+                            x.collect_slots(&mut deps);
+                            rate.collect_slots(&mut deps);
+                            self.emit_opaque_deps("exponential", &deps)?;
+                        }
+                    }
+                }
+                Ok(())
+            }
+            DistFamily::Cauchy if args_t.len() == 2 => {
+                let all = [val_t, args_t.remove(0), args_t.remove(0)];
+                let (dims, shape) = broadcast_shape(&all);
+                let total: usize = shape
+                    .iter()
+                    .product::<usize>()
+                    .max(usize::from(shape.is_empty()));
+                for flat in 0..total {
+                    let x = index_broadcast(&all[0], &dims, &shape, flat)?;
+                    let mu = index_broadcast(&all[1], &dims, &shape, flat)?;
+                    let sig = index_broadcast(&all[2], &dims, &shape, flat)?;
+                    match (x, mu, sig) {
+                        (FgVal::Pure(xe), FgVal::Pure(me), FgVal::Pure(se)) => {
+                            let label = self.next_label("cauchy");
+                            self.fg
+                                .add_factor(label, IrFactorKind::Cauchy, &[xe, me, se])
+                                .map_err(|e| format!("add Cauchy factor: {e}"))?;
+                        }
+                        (x, mu, sig) => {
+                            let mut deps = BTreeSet::new();
+                            x.collect_slots(&mut deps);
+                            mu.collect_slots(&mut deps);
+                            sig.collect_slots(&mut deps);
+                            self.emit_opaque_deps("cauchy", &deps)?;
+                        }
+                    }
+                }
+                Ok(())
+            }
+            DistFamily::StudentT if args_t.len() == 3 => {
+                let all = [val_t, args_t.remove(0), args_t.remove(0), args_t.remove(0)];
+                let (dims, shape) = broadcast_shape(&all);
+                let total: usize = shape
+                    .iter()
+                    .product::<usize>()
+                    .max(usize::from(shape.is_empty()));
+                for flat in 0..total {
+                    let x = index_broadcast(&all[0], &dims, &shape, flat)?;
+                    let nu = index_broadcast(&all[1], &dims, &shape, flat)?;
+                    let mu = index_broadcast(&all[2], &dims, &shape, flat)?;
+                    let sig = index_broadcast(&all[3], &dims, &shape, flat)?;
+                    match (x, nu, mu, sig) {
+                        (FgVal::Pure(xe), FgVal::Pure(ne), FgVal::Pure(me), FgVal::Pure(se)) => {
+                            let label = self.next_label("student_t");
+                            self.fg
+                                .add_factor(label, IrFactorKind::StudentT, &[xe, ne, me, se])
+                                .map_err(|e| format!("add StudentT factor: {e}"))?;
+                        }
+                        (x, nu, mu, sig) => {
+                            let mut deps = BTreeSet::new();
+                            x.collect_slots(&mut deps);
+                            nu.collect_slots(&mut deps);
+                            mu.collect_slots(&mut deps);
+                            sig.collect_slots(&mut deps);
+                            self.emit_opaque_deps("student_t", &deps)?;
+                        }
+                    }
+                }
+                Ok(())
+            }
+            _ => {
+                let mut deps = BTreeSet::new();
+                for v in &val_t.data {
+                    v.collect_slots(&mut deps);
+                }
+                for t in &args_t {
+                    for v in &t.data {
+                        v.collect_slots(&mut deps);
+                    }
+                }
+                self.emit_opaque_deps(family.as_str(), &deps)
+            }
+        }
+    }
+}
+
+/// Recognize smooth `min` / `max` patterns inside dynamic `select(lhs cmp rhs, te, ee)`,
+/// including 3-way `select(a > b, max(a, c), max(b, c))` -> `max(max(a, b), c)`.
+fn match_select_minmax(op: MapOp, lhs: &Expr, rhs: &Expr, te: &Expr, ee: &Expr) -> Option<Expr> {
+    match op {
+        MapOp::Lt | MapOp::Le => {
+            if expr_eq_bounded(te, lhs, 64) && expr_eq_bounded(ee, rhs, 64) {
+                return Some(lhs.clone().fmin(rhs.clone()));
+            }
+            if expr_eq_bounded(te, rhs, 64) && expr_eq_bounded(ee, lhs, 64) {
+                return Some(lhs.clone().fmax(rhs.clone()));
+            }
+            if let (
+                Expr::Bin(numenomics_ir::graph::BinOp::Min, ta, tb),
+                Expr::Bin(numenomics_ir::graph::BinOp::Min, ea, eb),
+            ) = (te, ee)
+                && let Some(shared) = shared_other(lhs, rhs, ta, tb, ea, eb)
+            {
+                return Some(lhs.clone().fmin(rhs.clone()).fmin(shared));
+            }
+            None
+        }
+        MapOp::Gt | MapOp::Ge => {
+            if expr_eq_bounded(te, lhs, 64) && expr_eq_bounded(ee, rhs, 64) {
+                return Some(lhs.clone().fmax(rhs.clone()));
+            }
+            if expr_eq_bounded(te, rhs, 64) && expr_eq_bounded(ee, lhs, 64) {
+                return Some(lhs.clone().fmin(rhs.clone()));
+            }
+            if let (
+                Expr::Bin(numenomics_ir::graph::BinOp::Max, ta, tb),
+                Expr::Bin(numenomics_ir::graph::BinOp::Max, ea, eb),
+            ) = (te, ee)
+                && let Some(shared) = shared_other(lhs, rhs, ta, tb, ea, eb)
+            {
+                return Some(lhs.clone().fmax(rhs.clone()).fmax(shared));
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn shared_other(
+    lhs: &Expr,
+    rhs: &Expr,
+    ta: &Expr,
+    tb: &Expr,
+    ea: &Expr,
+    eb: &Expr,
+) -> Option<Expr> {
+    let t_other = if expr_eq_bounded(ta, lhs, 64) {
+        tb
+    } else if expr_eq_bounded(tb, lhs, 64) {
+        ta
+    } else {
+        return None;
+    };
+    let e_other = if expr_eq_bounded(ea, rhs, 64) {
+        eb
+    } else if expr_eq_bounded(eb, rhs, 64) {
+        ea
+    } else {
+        return None;
+    };
+    expr_eq_bounded(t_other, e_other, 64).then(|| t_other.clone())
+}
+
+/// Structural equality on [`Expr`] bounded by `max_nodes` comparisons so shared DAGs
+/// can never trigger exponential recursion.
+fn expr_eq_bounded(a: &Expr, b: &Expr, max_nodes: usize) -> bool {
+    fn go(a: &Expr, b: &Expr, budget: &mut usize) -> bool {
+        if *budget == 0 {
+            return false;
+        }
+        *budget -= 1;
+        if std::ptr::eq(a, b) {
+            return true;
+        }
+        match (a, b) {
+            (Expr::Const(x), Expr::Const(y)) => x.to_bits() == y.to_bits(),
+            (Expr::Slot(x), Expr::Slot(y)) => x == y,
+            (Expr::Hole, Expr::Hole) => true,
+            (Expr::Un(op1, x1), Expr::Un(op2, x2)) => op1 == op2 && go(x1, x2, budget),
+            (Expr::Bin(op1, l1, r1), Expr::Bin(op2, l2, r2)) => {
+                op1 == op2 && go(l1, l2, budget) && go(r1, r2, budget)
+            }
+            _ => false,
+        }
+    }
+    let mut budget = max_nodes;
+    go(a, b, &mut budget)
+}
+
+fn collapse_tensor_to_opaque(t: &FgTensor) -> FgTensor {
+    let data = t
+        .data
+        .iter()
+        .map(|v| {
+            let mut deps = BTreeSet::new();
+            v.collect_slots(&mut deps);
+            FgVal::Opaque(deps)
+        })
+        .collect();
+    FgTensor::from_vec(t.dims.clone(), t.shape.clone(), data)
+}
+
+fn fg_un(v: FgVal, f: impl FnOnce(Expr) -> Expr) -> FgVal {
+    match v {
+        FgVal::Pure(e) => FgVal::Pure(f(e)),
+        FgVal::Opaque(deps) => FgVal::Opaque(deps),
+    }
+}
+
+fn fg_bin(a: FgVal, b: FgVal, f: impl FnOnce(Expr, Expr) -> Expr) -> FgVal {
+    match (a, b) {
+        (FgVal::Pure(ea), FgVal::Pure(eb)) => FgVal::Pure(f(ea, eb)),
+        (a, b) => opaque_of(&[a, b]),
+    }
+}
+
+fn opaque_of(vals: &[FgVal]) -> FgVal {
+    let mut deps = BTreeSet::new();
+    for v in vals {
+        v.collect_slots(&mut deps);
+    }
+    FgVal::Opaque(deps)
+}
+
+fn sum_pure_exprs(mut items: Vec<Expr>) -> Expr {
+    if items.is_empty() {
+        return Expr::c(0.0);
+    }
+    while items.len() > 1 {
+        let mut next = Vec::with_capacity(items.len().div_ceil(2));
+        let mut iter = items.into_iter();
+        while let Some(a) = iter.next() {
+            if let Some(b) = iter.next() {
+                next.push(a + b);
+            } else {
+                next.push(a);
+            }
+        }
+        items = next;
+    }
+    items.pop().expect("non-empty")
+}
+
+fn sum_fg_vals(vals: Vec<FgVal>) -> FgVal {
+    if vals.iter().all(|v| matches!(v, FgVal::Pure(_))) {
+        let pure: Vec<Expr> = vals
+            .into_iter()
+            .filter_map(|v| match v {
+                FgVal::Pure(e) if e.as_const() != Some(0.0) => Some(e),
+                _ => None,
+            })
+            .collect();
+        FgVal::Pure(sum_pure_exprs(pure))
+    } else {
+        opaque_of(&vals)
+    }
+}
+
+fn collect_expr_slots(root: &Expr, out: &mut BTreeSet<usize>) {
+    let mut stack = vec![root];
+    let mut seen: BTreeSet<*const Expr> = BTreeSet::new();
+    while let Some(e) = stack.pop() {
+        if !seen.insert(std::ptr::from_ref(e)) {
+            continue;
+        }
+        match e {
+            Expr::Slot(s) => {
+                out.insert(*s);
+            }
+            Expr::Const(_) | Expr::Hole => {}
+            Expr::Un(_, a) => stack.push(a),
+            Expr::Bin(_, a, b) => {
+                stack.push(a);
+                stack.push(b);
+            }
+        }
+    }
+}
+
+fn resolve_all_dims(model: &Model, data: &BoundData) -> Result<BTreeMap<DimId, usize>, String> {
+    let mut out = BTreeMap::new();
+    for d in &model.dims {
+        let sz = resolve_dim_len_checked(model, d.id, &data.dim_sizes)?;
+        out.insert(d.id, sz);
+    }
+    Ok(out)
+}
+
+fn load_data_tensors(
+    density: &Density<numenomics_model::Constrained>,
+    dim_sizes: &BTreeMap<DimId, usize>,
+    data: &BoundData,
+) -> Result<BTreeMap<VarId, FgTensor>, String> {
+    let mut vars = BTreeMap::new();
+    for dv in &density.data_vars {
+        let shape: Vec<usize> = dv.ty.dims.iter().map(|d| dim_sizes[d]).collect();
+        let expected_len: usize = shape
+            .iter()
+            .product::<usize>()
+            .max(usize::from(shape.is_empty()));
+        match dv.ty.dtype {
+            Dtype::Index(_) | Dtype::Int | Dtype::Bool => {
+                let raw = data
+                    .ints
+                    .get(&dv.name)
+                    .ok_or_else(|| format!("missing int data `{}`", dv.name))?;
+                if raw.len() != expected_len {
+                    return Err(format!("int data `{}` len mismatch", dv.name));
+                }
+                #[allow(clippy::cast_precision_loss)]
+                let exprs: Vec<FgVal> = raw
+                    .iter()
+                    .map(|&v| FgVal::Pure(Expr::c(v as f64)))
+                    .collect();
+                vars.insert(dv.id, FgTensor::from_vec(dv.ty.dims.clone(), shape, exprs));
+            }
+            Dtype::Real => {
+                let raw = if let Some(rv) = data.reals.get(&dv.name) {
+                    rv.clone()
+                } else if let Some(iv) = data.ints.get(&dv.name) {
+                    #[allow(clippy::cast_precision_loss)]
+                    iv.iter().map(|&v| v as f64).collect()
+                } else {
+                    return Err(format!("missing real data `{}`", dv.name));
+                };
+                if raw.len() != expected_len {
+                    return Err(format!("real data `{}` len mismatch", dv.name));
+                }
+                let exprs: Vec<FgVal> = raw.into_iter().map(|v| FgVal::Pure(Expr::c(v))).collect();
+                vars.insert(dv.id, FgTensor::from_vec(dv.ty.dims.clone(), shape, exprs));
+            }
+        }
+    }
+    Ok(vars)
+}
+
+fn unconstrained_len_for_var(
+    v: &VarDecl,
+    bij: Option<&BijectorKind>,
+    c_len: usize,
+    dim_sizes: &BTreeMap<DimId, usize>,
+) -> Result<usize, String> {
+    match bij {
+        None
+        | Some(
+            BijectorKind::Identity
+            | BijectorKind::LowerExp { .. }
+            | BijectorKind::UpperNegExp { .. }
+            | BijectorKind::IntervalLogit { .. }
+            | BijectorKind::OrderedExp { .. },
+        ) => Ok(c_len),
+        Some(BijectorKind::Simplex { dim }) => {
+            let k = dim_sizes[dim];
+            if k == 0 || c_len == 0 || !c_len.is_multiple_of(k) {
+                return Err(format!("Simplex `{}` invalid len", v.name));
+            }
+            Ok((c_len / k) * k.saturating_sub(1))
+        }
+        Some(BijectorKind::ZeroSum { dim }) => {
+            let k = dim_sizes[dim];
+            if k == 0 || c_len != k {
+                return Err(format!("ZeroSum `{}` invalid len", v.name));
+            }
+            Ok(k.saturating_sub(1))
+        }
+        Some(BijectorKind::CholCorr { dim }) => {
+            let k = dim_sizes[dim];
+            if k == 0 || c_len != k * k {
+                return Err(format!("CholCorr `{}` invalid len", v.name));
+            }
+            Ok(k * k.saturating_sub(1) / 2)
+        }
+        Some(other) => Err(format!("unsupported bijector {other:?} on `{}`", v.name)),
+    }
+}
+
+fn topo_sort_state_vars(
+    density: &Density<numenomics_model::Constrained>,
+) -> Result<Vec<usize>, String> {
+    fn dfs(
+        u: usize,
+        deps: &[Vec<usize>],
+        state: &mut [u8],
+        order: &mut Vec<usize>,
+    ) -> Result<(), String> {
+        state[u] = 1;
+        for &d in &deps[u] {
+            match state[d] {
+                1 => return Err("cyclic support bound dependency".into()),
+                0 => dfs(d, deps, state, order)?,
+                _ => {}
+            }
+        }
+        state[u] = 2;
+        order.push(u);
+        Ok(())
+    }
+    let n = density.state_vars.len();
+    let id_to_idx: BTreeMap<VarId, usize> = density
+        .state_vars
+        .iter()
+        .enumerate()
+        .map(|(i, v)| (v.id, i))
+        .collect();
+    let mut deps = vec![Vec::new(); n];
+    for (i, v) in density.state_vars.iter().enumerate() {
+        let mut refs = Vec::new();
+        for b in v.ty.support.bound_exprs() {
+            collect_direct_vars(density, b, &mut refs);
+        }
+        for r in refs {
+            if let Some(&dep_idx) = id_to_idx.get(&r)
+                && dep_idx != i
+                && !deps[i].contains(&dep_idx)
+            {
+                deps[i].push(dep_idx);
+            }
+        }
+    }
+    let mut state = vec![0u8; n];
+    let mut order = Vec::with_capacity(n);
+    for i in 0..n {
+        if state[i] == 0 {
+            dfs(i, &deps, &mut state, &mut order)?;
+        }
+    }
+    Ok(order)
+}
+
+fn topo_sort_deterministic_vars(
+    density: &Density<numenomics_model::Constrained>,
+) -> Result<Vec<usize>, String> {
+    fn dfs(
+        u: usize,
+        deps: &[Vec<usize>],
+        state: &mut [u8],
+        order: &mut Vec<usize>,
+    ) -> Result<(), String> {
+        state[u] = 1;
+        for &d in &deps[u] {
+            match state[d] {
+                1 => return Err("cyclic deterministic variable dependency".into()),
+                0 => dfs(d, deps, state, order)?,
+                _ => {}
+            }
+        }
+        state[u] = 2;
+        order.push(u);
+        Ok(())
+    }
+    let n = density.deterministic_vars.len();
+    let id_to_idx: BTreeMap<VarId, usize> = density
+        .deterministic_vars
+        .iter()
+        .enumerate()
+        .map(|(i, v)| (v.id, i))
+        .collect();
+    let mut deps = vec![Vec::new(); n];
+    for (i, dv) in density.deterministic_vars.iter().enumerate() {
+        let mut refs = Vec::new();
+        if let Some(init) = dv.init {
+            collect_direct_vars(density, init, &mut refs);
+        }
+        for r in refs {
+            if let Some(&dep_idx) = id_to_idx.get(&r)
+                && !deps[i].contains(&dep_idx)
+            {
+                deps[i].push(dep_idx);
+            }
+        }
+    }
+    let mut state = vec![0u8; n];
+    let mut order = Vec::with_capacity(n);
+    for i in 0..n {
+        if state[i] == 0 {
+            dfs(i, &deps, &mut state, &mut order)?;
+        }
+    }
+    Ok(order)
+}
+
+fn collect_direct_vars(
+    density: &Density<numenomics_model::Constrained>,
+    expr: ExprId,
+    out: &mut Vec<VarId>,
+) {
+    let Some(node) = density.exprs.get(expr) else {
+        return;
+    };
+    match &node.kind {
+        ExprKind::Atom {
+            atom: Atom::Ref(vid),
+            ..
+        } => out.push(*vid),
+        ExprKind::Atom { .. } => {}
+        ExprKind::Map { args, .. } | ExprKind::Call { args, .. } => {
+            for &a in args {
+                collect_direct_vars(density, a, out);
+            }
+        }
+        ExprKind::Reduce { arg, .. } => collect_direct_vars(density, *arg, out),
+        ExprKind::Gather { source, index, .. } => {
+            collect_direct_vars(density, *source, out);
+            collect_direct_vars(density, *index, out);
+        }
+        ExprKind::Contract { inputs, .. } => {
+            for &(e, _) in inputs {
+                collect_direct_vars(density, e, out);
+            }
+        }
+        ExprKind::Scan { init, body, .. } => {
+            collect_direct_vars(density, *init, out);
+            collect_direct_vars(density, *body, out);
+        }
+        ExprKind::LinOp(lo) => {
+            let mut exprs = Vec::new();
+            lo.collect_exprs(&mut exprs);
+            for e in exprs {
+                collect_direct_vars(density, e, out);
+            }
+        }
+    }
+}
+
+fn bcast_elem(t: &FgTensor, idx: usize) -> Result<FgVal, String> {
+    if t.data.len() == 1 {
+        Ok(t.data[0].clone())
+    } else if idx < t.data.len() {
+        Ok(t.data[idx].clone())
+    } else {
+        Err(format!(
+            "broadcast index {idx} out of range for len {}",
+            t.data.len()
+        ))
+    }
+}
+
+fn broadcast_shape(tensors: &[FgTensor]) -> (Vec<DimId>, Vec<usize>) {
+    let mut dims = Vec::new();
+    let mut shape = Vec::new();
+    for t in tensors {
+        for (&d, &s) in t.dims.iter().zip(&t.shape) {
+            if !dims.contains(&d) {
+                dims.push(d);
+                shape.push(s);
+            }
+        }
+    }
+    (dims, shape)
+}
+
+fn row_major_strides(shape: &[usize]) -> Vec<usize> {
+    let mut strides = vec![1usize; shape.len()];
+    for i in (0..shape.len().saturating_sub(1)).rev() {
+        strides[i] = strides[i + 1] * shape[i + 1];
+    }
+    strides
+}
+
+fn index_broadcast(
+    t: &FgTensor,
+    out_dims: &[DimId],
+    out_shape: &[usize],
+    flat: usize,
+) -> Result<FgVal, String> {
+    if t.dims.is_empty() {
+        return Ok(t.data[0].clone());
+    }
+    if t.dims == out_dims && t.shape == out_shape {
+        return Ok(t.data[flat].clone());
+    }
+    let out_strides = row_major_strides(out_shape);
+    let t_strides = row_major_strides(&t.shape);
+    let mut t_flat = 0usize;
+    for (ax, &td) in t.dims.iter().enumerate() {
+        let out_ax = out_dims
+            .iter()
+            .position(|&od| od == td)
+            .ok_or_else(|| format!("broadcast dim {td:?} not in output dims"))?;
+        let coord = (flat / out_strides[out_ax]) % out_shape[out_ax];
+        t_flat += coord * t_strides[ax];
+    }
+    Ok(t.data[t_flat].clone())
+}
+
+fn gather_tensor(
+    src: &FgTensor,
+    dim: DimId,
+    axis_occ: usize,
+    idx_t: &FgTensor,
+) -> Result<FgTensor, String> {
+    let src_axis = src
+        .dims
+        .iter()
+        .enumerate()
+        .filter(|(_, d)| **d == dim)
+        .nth(axis_occ)
+        .map(|(i, _)| i)
+        .ok_or_else(|| format!("Gather dim {dim:?} occ {axis_occ} not found"))?;
+    let axis_len = src.shape[src_axis];
+
+    let mut out_dims = Vec::with_capacity(src.dims.len() - 1 + idx_t.dims.len());
+    let mut out_shape = Vec::with_capacity(src.shape.len() - 1 + idx_t.shape.len());
+    for (ax, (&d, &s)) in src.dims.iter().zip(&src.shape).enumerate() {
+        if ax == src_axis {
+            out_dims.extend_from_slice(&idx_t.dims);
+            out_shape.extend_from_slice(&idx_t.shape);
+        } else {
+            out_dims.push(d);
+            out_shape.push(s);
+        }
+    }
+    let out_total: usize = out_shape
+        .iter()
+        .product::<usize>()
+        .max(usize::from(out_shape.is_empty()));
+    let out_strides = row_major_strides(&out_shape);
+    let src_strides = row_major_strides(&src.shape);
+    let idx_strides = row_major_strides(&idx_t.shape);
+    let idx_rank = idx_t.shape.len();
+
+    let mut out_data = Vec::with_capacity(out_total);
+    for of in 0..out_total {
+        let mut idx_flat = 0usize;
+        for ia in 0..idx_rank {
+            let coord = (of / out_strides[src_axis + ia]) % out_shape[src_axis + ia];
+            idx_flat += coord * idx_strides[ia];
+        }
+        let raw_idx = idx_t.data[idx_flat]
+            .as_const()
+            .ok_or_else(|| "dynamic gather index is unsupported".to_owned())?;
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let gathered_i = raw_idx.round() as isize;
+        #[allow(clippy::cast_possible_wrap)]
+        if gathered_i < 0 || gathered_i >= axis_len as isize {
+            return Err(format!(
+                "Gather index {gathered_i} out of bounds {axis_len}"
+            ));
+        }
+        #[allow(clippy::cast_sign_loss)]
+        let gathered_u = gathered_i as usize;
+        let mut s_flat = gathered_u * src_strides[src_axis];
+        for (ax, &s_stride) in src_strides.iter().enumerate() {
+            if ax == src_axis {
+                continue;
+            }
+            let out_ax = if ax < src_axis { ax } else { ax - 1 + idx_rank };
+            let coord = (of / out_strides[out_ax]) % out_shape[out_ax];
+            s_flat += coord * s_stride;
+        }
+        out_data.push(src.data[s_flat].clone());
+    }
+    Ok(FgTensor::from_vec(out_dims, out_shape, out_data))
+}
+
+fn lit_to_f64(lit: &Literal) -> f64 {
+    match lit {
+        Literal::Real(x) => *x,
+        #[allow(clippy::cast_precision_loss)]
+        Literal::Int(i) => *i as f64,
+        Literal::Bool(b) => {
+            if *b {
+                1.0
+            } else {
+                0.0
+            }
+        }
+    }
+}

@@ -10,8 +10,11 @@
 //! [`CompiledDensity`]: crate::CompiledDensity
 
 mod hmm;
+mod hvp;
 mod plate_batch;
 mod predictors;
+
+pub(crate) use hvp::HvpScratch;
 
 use core::sync::atomic::{AtomicU64, Ordering};
 use std::collections::{BTreeMap, HashMap};
