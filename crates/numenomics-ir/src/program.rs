@@ -1712,6 +1712,12 @@ impl ProgramBuilder {
                 self.collect_assert_pos_finite(id, &mut harvested_seen, &mut harvested_witnesses);
                 continue;
             }
+            // Keep `2 * sigmoid(2 * x) - 1` intact so `lay_out` fuses it into exact `Op::Tanh`
+            // instead of splitting `-1` into `row.c` (which cancels small `|x|` like `1e-308` to 0).
+            if self.match_tanh(id).is_some() {
+                row.terms.push((id, k));
+                continue;
+            }
             let mut add = |id: u32, k: f64| *work.entry(id).or_default() += k;
             match self.node(id) {
                 TNode::Const(x) => row.c += k * x,

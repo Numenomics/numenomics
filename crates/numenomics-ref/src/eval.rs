@@ -1634,12 +1634,23 @@ impl<'a> EvalContext<'a> {
                 output,
             } => {
                 let saved_slices = std::mem::take(&mut self.slice_coords);
+                let target_step = if output == ScanOutput::All {
+                    saved_slices.get(&seq_dim).copied()
+                } else {
+                    None
+                };
                 let res = (|| {
                     let len = self.dim_sizes[&seq_dim];
                     let mut carry = self.eval_expr_inner(init, custom_kernel.as_deref_mut())?;
+                    // Causal prefix optimization: when `ScanOutput::All` is sliced at `seq_dim = k`
+                    // (and `seq_dim` is not repeated in `carry.dims`), step `k` only depends on
+                    // steps `0..=k` and must not fault on unused later steps `k + 1..len`.
+                    let causal_stop =
+                        target_step.filter(|&t| t < len && !carry.dims.contains(&seq_dim));
+                    let run_len = causal_stop.map_or(len, |t| t + 1);
                     let prev_plate = self.plate_indices.get(&seq_dim).copied();
                     let prev_carry = self.vars.get(&carry_var).cloned();
-                    let mut all_steps = if output == ScanOutput::All {
+                    let mut all_steps = if output == ScanOutput::All && causal_stop.is_none() {
                         Vec::with_capacity(len * carry.data.len())
                     } else {
                         Vec::new()
@@ -1647,11 +1658,11 @@ impl<'a> EvalContext<'a> {
                     // Execute the scan loop in a fallible closure so `carry_var` and
                     // `plate_indices[seq_dim]` are restored on every exit path, including faults.
                     let loop_res: Result<Tensor, Outcome> = (|| {
-                        for t in 0..len {
+                        for t in 0..run_len {
                             self.plate_indices.insert(seq_dim, t);
                             self.vars.insert(carry_var, carry);
                             carry = self.eval_expr_inner(body, custom_kernel.as_deref_mut())?;
-                            if output == ScanOutput::All {
+                            if output == ScanOutput::All && causal_stop.is_none() {
                                 all_steps.extend_from_slice(&carry.data);
                             }
                         }
@@ -1668,22 +1679,37 @@ impl<'a> EvalContext<'a> {
                         self.plate_indices.remove(&seq_dim);
                     }
                     let carry = loop_res?;
-                    if output == ScanOutput::All {
+                    if causal_stop.is_some() {
+                        Ok((carry, true))
+                    } else if output == ScanOutput::All {
                         let mut out_dims = vec![seq_dim];
                         out_dims.extend_from_slice(&carry.dims);
                         let mut out_shape = vec![len];
                         out_shape.extend_from_slice(&carry.shape);
-                        Ok(Tensor {
-                            dims: out_dims,
-                            shape: out_shape,
-                            data: all_steps,
-                        })
+                        Ok((
+                            Tensor {
+                                dims: out_dims,
+                                shape: out_shape,
+                                data: all_steps,
+                            },
+                            false,
+                        ))
                     } else {
-                        Ok(carry)
+                        Ok((carry, false))
                     }
                 })();
                 self.slice_coords = saved_slices;
-                Ok(slice_tensor(&res?, &self.slice_coords))
+                let (tensor, already_sliced_seq) = res?;
+                if already_sliced_seq {
+                    let prev = self.slice_coords.remove(&seq_dim);
+                    let out = slice_tensor(&tensor, &self.slice_coords);
+                    if let Some(v) = prev {
+                        self.slice_coords.insert(seq_dim, v);
+                    }
+                    Ok(out)
+                } else {
+                    Ok(slice_tensor(&tensor, &self.slice_coords))
+                }
             }
             ExprKind::Call { kernel, args } => {
                 let saved_slices = std::mem::take(&mut self.slice_coords);
@@ -2084,6 +2110,122 @@ impl<'a> EvalContext<'a> {
     }
 
     #[allow(clippy::too_many_lines)]
+    fn eval_short_circuit_bool(
+        &mut self,
+        op: MapOp,
+        args: &[ExprId],
+        site: SourceSpan,
+        mut custom_kernel: Option<&mut KernelHook<'_>>,
+    ) -> Result<Tensor, Outcome> {
+        let short_val = op == MapOp::Or;
+        let lhs = self.eval_expr_inner(args[0], custom_kernel.as_deref_mut())?;
+        let mut lhs_bools = Vec::with_capacity(lhs.data.len());
+        let (mut any_short, mut any_eval_rhs) = (false, false);
+        for &s in &lhs.data {
+            let b = s.as_bool(site)?;
+            if b == short_val {
+                any_short = true;
+            } else {
+                any_eval_rhs = true;
+            }
+            lhs_bools.push(b);
+        }
+
+        // Uniform short-circuit (scalar or vector): never evaluate RHS, preserve combined dims.
+        if !any_eval_rhs {
+            let (rhs_dims, rhs_shape) = self.infer_sliced_dims_shape(args[1], site)?;
+            let (out_dims, out_shape) =
+                combine_broadcast_dims(&lhs.dims, &lhs.shape, &rhs_dims, &rhs_shape, site)?;
+            return lhs.broadcast_to(&out_dims, &out_shape, site);
+        }
+
+        // Uniform pass-through (scalar or vector): evaluate RHS once and broadcast with LHS dims.
+        if !any_short {
+            let rhs = self.eval_expr_inner(args[1], custom_kernel)?;
+            for &s in &rhs.data {
+                let _ = s.as_bool(site)?;
+            }
+            let (out_dims, out_shape) =
+                combine_broadcast_dims(&lhs.dims, &lhs.shape, &rhs.dims, &rhs.shape, site)?;
+            return rhs.broadcast_to(&out_dims, &out_shape, site);
+        }
+
+        // Mixed vector LHS: slice per lane along distinct LHS dims so short-circuited lanes
+        // never evaluate RHS.
+        let distinct_lhs = {
+            let unique: std::collections::BTreeSet<DimId> = lhs.dims.iter().copied().collect();
+            unique.len() == lhs.dims.len()
+        };
+        if !distinct_lhs {
+            let rhs = self.eval_expr_inner(args[1], custom_kernel)?;
+            return Tensor::zip_map(&lhs, &rhs, site, |a, b| eval_binary_scalar(op, a, b, site));
+        }
+
+        let (rhs_dims, rhs_shape) = self.infer_sliced_dims_shape(args[1], site)?;
+        let (out_dims, out_shape) =
+            combine_broadcast_dims(&lhs.dims, &lhs.shape, &rhs_dims, &rhs_shape, site)?;
+        let lhs_pos = axis_positions(&lhs.dims, &out_dims, site)?;
+        let (mut rem_axes, mut rem_dims, mut rem_shape) = (Vec::new(), Vec::new(), Vec::new());
+        for (ax, (&d, &len)) in out_dims.iter().zip(&out_shape).enumerate() {
+            if !lhs_pos.contains(&ax) {
+                rem_axes.push(ax);
+                rem_dims.push(d);
+                rem_shape.push(len);
+            }
+        }
+        let out_total: usize = out_shape
+            .iter()
+            .product::<usize>()
+            .max(usize::from(out_shape.is_empty()));
+        let mut out_data = vec![Scalar::Bool(short_val); out_total];
+        let lhs_strides = compute_strides(&lhs.shape);
+        let out_strides = compute_strides(&out_shape);
+        let rem_strides = compute_strides(&rem_shape);
+
+        for (l_flat, &lb) in lhs_bools.iter().enumerate() {
+            if lb == short_val {
+                continue;
+            }
+            let l_coords = unflatten(l_flat, &lhs_strides, &lhs.shape);
+            let mut prev = Vec::with_capacity(lhs.dims.len());
+            for (&d, &coord) in lhs.dims.iter().zip(&l_coords) {
+                prev.push((d, self.slice_coords.insert(d, coord)));
+            }
+            let lane_res = self.eval_expr_inner(args[1], custom_kernel.as_deref_mut());
+            for (d, old) in prev {
+                if let Some(v) = old {
+                    self.slice_coords.insert(d, v);
+                } else {
+                    self.slice_coords.remove(&d);
+                }
+            }
+            let lane_raw = lane_res?;
+            for &s in &lane_raw.data {
+                let _ = s.as_bool(site)?;
+            }
+            let lane_t = lane_raw.broadcast_to(&rem_dims, &rem_shape, site)?;
+            let base_off: usize = lhs_pos
+                .iter()
+                .zip(&l_coords)
+                .map(|(&ax, &coord)| coord * out_strides[ax])
+                .sum();
+            for (r_flat, &val) in lane_t.data.iter().enumerate() {
+                let r_coords = unflatten(r_flat, &rem_strides, &rem_shape);
+                let mut out_flat = base_off;
+                for (&ax, &rc) in rem_axes.iter().zip(&r_coords) {
+                    out_flat += rc * out_strides[ax];
+                }
+                out_data[out_flat] = val;
+            }
+        }
+        Ok(Tensor {
+            dims: out_dims,
+            shape: out_shape,
+            data: out_data,
+        })
+    }
+
+    #[allow(clippy::too_many_lines)]
     fn eval_map(
         &mut self,
         op: MapOp,
@@ -2106,6 +2248,11 @@ impl<'a> EvalContext<'a> {
         // Still broadcast the taken branch to the combined static layout of both branches.
         if op == MapOp::Select {
             return self.eval_select(args, site, custom_kernel);
+        }
+
+        // Short-circuit logical `&&` and `||` (scalar and per-lane vector, preserving full dims).
+        if matches!(op, MapOp::And | MapOp::Or) {
+            return self.eval_short_circuit_bool(op, args, site, custom_kernel);
         }
 
         if op == MapOp::LogMix {

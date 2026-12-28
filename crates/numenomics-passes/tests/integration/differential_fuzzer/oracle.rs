@@ -1,6 +1,8 @@
 //! Deterministic `SplitMix64` RNG and universal differential oracles for Layer 1 fuzzing.
 
-use numenomics_model::{Model, Outcome, Posterior, check_model};
+use numenomics_model::{
+    Atom, ExprId, ExprKind, Literal, Model, Outcome, Posterior, Support, VarKind, check_model,
+};
 use numenomics_passes::{
     BoundData, CompileOptions, ReducedPosterior, ReducedScratch, compile_black_box, compile_plan,
 };
@@ -439,8 +441,136 @@ pub(crate) fn verify_model_all_oracles(
         (Err(e), Ok(_)) => {
             panic!("[seed={seed:#x}] {label}: opt bound ok but raw failed to bind: {e}");
         }
-        (Err(_), Err(_)) => {}
+        (Err(e_raw), Err(e_opt)) => {
+            // If `check_model` succeeded and `RefInterpreter` evaluates the model to a finite
+            // log-density on any interior parameter point, BOTH compiled plans failing to bind
+            // is a real lowering regression — never silently swallow it!
+            let interp = RefInterpreter::new(model);
+            for probe_seed in [0.42_f64, -0.42_f64, 1.25_f64] {
+                let probe = build_finite_probe_params(model, bound, probe_seed);
+                let ref_out = interp.eval_log_density(data_env, &probe);
+                assert!(
+                    !matches!(ref_out, Outcome::Finite(_)),
+                    "[seed={seed:#x}] {label}: RefInterpreter succeeded ({ref_out:?}) at probe={probe_seed} \
+                     but BOTH compiled plans failed to bind!\n  raw: {e_raw}\n  opt: {e_opt}"
+                );
+            }
+        }
     }
 
     OracleSummary { passed_check: true }
+}
+
+fn const_bound_value(model: &Model, expr: ExprId) -> Option<f64> {
+    match model.exprs.get(expr).map(|n| &n.kind)? {
+        ExprKind::Atom {
+            atom: Atom::Const(Literal::Real(v)),
+            ..
+        } => Some(*v),
+        ExprKind::Atom {
+            atom: Atom::Const(Literal::Int(i)),
+            ..
+        } =>
+        {
+            #[allow(clippy::cast_precision_loss)]
+            Some(*i as f64)
+        }
+        _ => None,
+    }
+}
+
+fn build_finite_probe_params(model: &Model, bound: &BoundData, real_val: f64) -> ParamEnv {
+    let dim_sizes: BTreeMap<_, _> = model
+        .dims
+        .iter()
+        .filter_map(|d| bound.dim_sizes.get(&d.name).map(|&sz| (d.id, sz)))
+        .collect();
+    let mut reals = BTreeMap::new();
+    let mut discrete = BTreeMap::new();
+    for v in &model.vars {
+        if v.kind != VarKind::Param {
+            continue;
+        }
+        let shape: Vec<usize> =
+            v.ty.dims
+                .iter()
+                .map(|d| dim_sizes.get(d).copied().unwrap_or(1))
+                .collect();
+        let len: usize = shape
+            .iter()
+            .product::<usize>()
+            .max(usize::from(shape.is_empty()));
+        match v.ty.support {
+            Support::Finite(_) => {
+                discrete.insert(v.name.clone(), vec![0_usize; len]);
+            }
+            Support::Real => {
+                let vals: Vec<f64> = (0..len)
+                    .map(|i| real_val + 0.03 * f64::from(u32::try_from(i).unwrap_or(0)))
+                    .collect();
+                reals.insert(v.name.clone(), vals);
+            }
+            Support::Lower(lo) => {
+                let base = const_bound_value(model, lo).unwrap_or(0.0);
+                let shift = real_val.abs().max(0.25);
+                let vals: Vec<f64> = (0..len)
+                    .map(|i| base + shift + 0.03 * f64::from(u32::try_from(i).unwrap_or(0)))
+                    .collect();
+                reals.insert(v.name.clone(), vals);
+            }
+            Support::Upper(hi) => {
+                let base = const_bound_value(model, hi).unwrap_or(0.0);
+                let shift = real_val.abs().max(0.25);
+                let vals: Vec<f64> = (0..len)
+                    .map(|i| base - shift - 0.03 * f64::from(u32::try_from(i).unwrap_or(0)))
+                    .collect();
+                reals.insert(v.name.clone(), vals);
+            }
+            Support::Interval(lo, hi) => {
+                let a = const_bound_value(model, lo).unwrap_or(0.0);
+                let b = const_bound_value(model, hi).unwrap_or(a + 1.0);
+                let frac = if real_val >= 0.0 { 0.6 } else { 0.4 };
+                let mid = a + frac * (b - a);
+                reals.insert(v.name.clone(), vec![mid; len]);
+            }
+            Support::Ordered(d) => {
+                let k = dim_sizes.get(&d).copied().unwrap_or(1).max(1);
+                let rows = len / k;
+                let mut vals = Vec::with_capacity(len);
+                for _ in 0..rows {
+                    for j in 0..k {
+                        vals.push(real_val + 0.2 * f64::from(u32::try_from(j).unwrap_or(0)));
+                    }
+                }
+                reals.insert(v.name.clone(), vals);
+            }
+            Support::Simplex(d) => {
+                let k = dim_sizes.get(&d).copied().unwrap_or(1).max(1);
+                #[allow(clippy::cast_precision_loss)]
+                let p = 1.0 / (k as f64);
+                reals.insert(v.name.clone(), vec![p; len]);
+            }
+            Support::ZeroSum(_) => {
+                reals.insert(v.name.clone(), vec![0.0; len]);
+            }
+            Support::UnitVector(d) => {
+                let k = dim_sizes.get(&d).copied().unwrap_or(1).max(1);
+                let rows = len / k;
+                let mut vals = vec![0.0; len];
+                for r in 0..rows {
+                    vals[r * k] = 1.0;
+                }
+                reals.insert(v.name.clone(), vals);
+            }
+            Support::CholCorr(d) | Support::Spd(d) => {
+                let n = dim_sizes.get(&d).copied().unwrap_or(1).max(1);
+                let mut vals = vec![0.0; n * n];
+                for i in 0..n {
+                    vals[i * n + i] = 1.0;
+                }
+                reals.insert(v.name.clone(), vals);
+            }
+        }
+    }
+    ParamEnv { reals, discrete }
 }

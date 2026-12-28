@@ -643,7 +643,7 @@ fn gen_shared_dag_plate_scan(rng: &mut SplitMix64, idx: usize) -> GeneratedModel
     // Inner scan over `scan_dim` (same-dim OR distinct-dim) reusing `shared_expr`!
     let carry = b.m.add_var(
         "carry",
-        VarKind::Deterministic,
+        VarKind::Local,
         Ty {
             dtype: Dtype::Real,
             dims: Vec::new(),
@@ -1279,7 +1279,7 @@ fn gen_dynamic_logic_vec_select_and_contract(rng: &mut SplitMix64, idx: usize) -
             let rx = b.vref(x);
             let carry = b.m.add_var(
                 "vcarry",
-                VarKind::Deterministic,
+                VarKind::Local,
                 Ty {
                     dtype: Dtype::Real,
                     dims: vec![b.a],

@@ -287,6 +287,10 @@ impl CompiledDensity {
     /// Panics if `theta.len() != dim()`.
     #[must_use]
     pub fn log_density(&self, theta: &[f64], scratch: &mut DensityScratch) -> f64 {
+        assert_eq!(theta.len(), self.dim);
+        if !simd::all_finite(theta) {
+            return f64::NEG_INFINITY;
+        }
         let lj = self.forward::<false>(theta, scratch);
         finite_or_rejected(self.objective::<false>(lj, scratch))
     }
@@ -302,7 +306,12 @@ impl CompiledDensity {
         grad: &mut [f64],
         scratch: &mut DensityScratch,
     ) -> f64 {
+        assert_eq!(theta.len(), self.dim);
         assert_eq!(grad.len(), self.dim);
+        if !simd::all_finite(theta) {
+            grad.fill(0.0);
+            return f64::NEG_INFINITY;
+        }
         let lj = self.forward::<true>(theta, scratch);
         self.program.clear_adjoints(&mut scratch.program);
         let value = finite_or_rejected(self.objective::<true>(lj, scratch));

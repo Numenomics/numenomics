@@ -296,3 +296,368 @@ model vec_select_sc[A, B](M: real[A, B], yb: real[B]) {
         assert!((hlp - lp).abs() < 1e-10 * (1.0 + lp.abs()));
     }
 }
+
+#[test]
+fn regression_p1_1_boolean_short_circuit_parity_scalar_and_vector() {
+    // Regression for P1 #1: `RefInterpreter` previously evaluated `MapOp::And` / `MapOp::Or`
+    // eagerly, faulting on `(x > 0) && (log(x) > 0)` at `x = -1` while compiled evaluation
+    // short-circuited cleanly. Covers `&&`, `||`, `!`, and mixed-sign vector conditions.
+    let src = r"
+model bool_sc_parity[A] {
+    x: real ~ normal(0, 2)
+    xa: real[A] ~ normal(0, 2)
+    s_and = select((x > 0.0) && (log(x) > -10.0), log(x), -x)
+    s_or = select((x < 0.0) || (log(x) > -10.0), x, -x)
+    s_not = select(!((x > 0.0) && (log(x) > -10.0)), -x, log(x))
+    v_and = select((xa > 0.0) && (log(xa) > -10.0), log(xa), -xa)
+    v_or = select((xa < 0.0) || (log(xa) > -10.0), xa, -xa)
+    potential(x, xa) += -0.05 * (s_and + s_or + s_not + sum(v_and) + sum(v_or))
+}
+";
+    let reg = ModuleRegistry::new();
+    let model = compile_source(src, &reg, Some("bool_sc_parity")).expect("compile");
+    let plan = compile_plan(&model, CompileOptions::default()).expect("plan");
+    let bound = BoundData::new().with_dim("A", 3);
+    let data_env = DataEnv::new().with_dim("A", 3);
+    let post = ReducedPosterior::bind(plan, &bound).expect("bind");
+
+    let mut ev = post.evaluator();
+    let mut rsc = ReducedScratch::default();
+    let v = [0.25_f64; 4];
+    for q in [
+        [-1.0, 0.5, -1.0, 1.5],
+        [-1.0, -0.5, -1.0, -1.5],
+        [1.5, 0.5, 1.0, 1.5],
+    ] {
+        let mut grad = [0.0; 4];
+        let Outcome::Finite(lp) = ev.value_grad(&q, &mut grad) else {
+            panic!("expected finite compiled lp at q={q:?}");
+        };
+        let draw = post.reconstruct(&q, 0).expect("reconstruct");
+        let Outcome::Finite(ref_lp) = RefInterpreter::new(&model).eval_log_density(
+            &data_env,
+            &ParamEnv {
+                reals: draw.values,
+                discrete: BTreeMap::new(),
+            },
+        ) else {
+            panic!("expected finite ref_lp at q={q:?}");
+        };
+        assert!(
+            (lp - ref_lp).abs() < 1e-10 * (1.0 + ref_lp.abs()),
+            "q={q:?}: compiled={lp} vs ref={ref_lp}"
+        );
+        let mut hvp = [0.0; 4];
+        let Some(Outcome::Finite(hlp)) = post.eval_hvp(&q, &v, &mut hvp, &mut rsc) else {
+            panic!("expected exact HVP at q={q:?}");
+        };
+        assert!((hlp - lp).abs() < 1e-10 * (1.0 + lp.abs()));
+    }
+}
+
+#[test]
+fn regression_p1_2_boolean_desugaring_preserves_dims() {
+    // Regression for P1 #2: `false && (x > 0)` previously folded to scalar `false` and dropped
+    // `x`'s vector dimension; `[N] && [N, B]` also must retain `[N, B]`.
+    let src = r"
+model bool_dim_preserve[N, B] {
+    x: real[N] ~ normal(0, 2)
+    w: real[N, B] ~ normal(0, 2)
+    c1 = sum(select(false && (x > 0.0), 1.0, 2.0))
+    c2 = sum(select(true || (x > 0.0), 1.0, 2.0))
+    c3 = sum(select((x > 0.0) && (w > 0.0), w + x, -w))
+    c4 = sum(select((x < 0.0) || (w > 0.0), w + 1.0, x - 1.0))
+    potential(x, w) += -0.05 * (c1 + c2 + c3 + c4)
+}
+";
+    let reg = ModuleRegistry::new();
+    let model = compile_source(src, &reg, Some("bool_dim_preserve")).expect("compile");
+    let plan = compile_plan(&model, CompileOptions::default()).expect("plan");
+    let bound = BoundData::new().with_dim("N", 3).with_dim("B", 2);
+    let data_env = DataEnv::new().with_dim("N", 3).with_dim("B", 2);
+    let post = ReducedPosterior::bind(plan, &bound).expect("bind");
+
+    let q = [0.5, -0.7, 1.1, 0.2, -0.4, 0.8, -0.3, 0.6, -0.9];
+    let mut ev = post.evaluator();
+    let mut grad = [0.0; 9];
+    let Outcome::Finite(lp) = ev.value_grad(&q, &mut grad) else {
+        panic!("expected finite compiled lp");
+    };
+    let draw = post.reconstruct(&q, 0).expect("reconstruct");
+    let Outcome::Finite(ref_lp) = RefInterpreter::new(&model).eval_log_density(
+        &data_env,
+        &ParamEnv {
+            reals: draw.values,
+            discrete: BTreeMap::new(),
+        },
+    ) else {
+        panic!("expected finite ref_lp");
+    };
+    assert!(
+        (lp - ref_lp).abs() < 1e-10 * (1.0 + ref_lp.abs()),
+        "compiled={lp} vs ref={ref_lp}"
+    );
+}
+
+#[test]
+fn regression_p1_3_scan_all_lane_isolation_causal_prefix() {
+    // Regression for P1 #3: selecting `scan_all` with `p + log(x[t])` only on positive prefix
+    // lane `t = 0` (`x = [0.5, -1.0]`) previously faulted in `RefInterpreter` on unused `t = 1`.
+    let src = r"
+model scan_lane_isolation[seq T] {
+    x: real[T] ~ normal(0, 2)
+    out = select(x > 0.0, scan_all t in T init 0.0 with |p| { p + log(x[t]) }, -x)
+    potential(x) += -0.1 * sum(out)
+}
+";
+    let reg = ModuleRegistry::new();
+    let model = compile_source(src, &reg, Some("scan_lane_isolation")).expect("compile");
+    let plan = compile_plan(&model, CompileOptions::default()).expect("plan");
+    let bound = BoundData::new().with_dim("T", 2);
+    let data_env = DataEnv::new().with_dim("T", 2);
+    let post = ReducedPosterior::bind(plan, &bound).expect("bind");
+
+    let q = [0.5, -1.0];
+    let mut ev = post.evaluator();
+    let mut grad = [0.0; 2];
+    let Outcome::Finite(lp) = ev.value_grad(&q, &mut grad) else {
+        panic!("expected finite compiled lp at q={q:?}");
+    };
+    let draw = post.reconstruct(&q, 0).expect("reconstruct");
+    let Outcome::Finite(ref_lp) = RefInterpreter::new(&model).eval_log_density(
+        &data_env,
+        &ParamEnv {
+            reals: draw.values,
+            discrete: BTreeMap::new(),
+        },
+    ) else {
+        panic!("expected finite ref_lp at q={q:?}");
+    };
+    assert!(
+        (lp - ref_lp).abs() < 1e-10 * (1.0 + ref_lp.abs()),
+        "compiled={lp} vs ref={ref_lp}"
+    );
+    let mut hvp = [0.0; 2];
+    let mut rsc = ReducedScratch::default();
+    let Some(Outcome::Finite(hlp)) = post.eval_hvp(&q, &[0.5, 0.5], &mut hvp, &mut rsc) else {
+        panic!("expected exact HVP");
+    };
+    assert!((hlp - lp).abs() < 1e-10 * (1.0 + lp.abs()));
+}
+
+#[test]
+fn guard_p1_4a_alternating_and_or_depth16_linear_branches() {
+    // Guard for P1 #4a: alternating `&&`/`||` chain of depth 16 previously produced 2,583
+    // (Fibonacci) branches due to duplicating `then`/`else` branches. With linear boolean
+    // slot lowering, depth 16 emits <= 32 branches (right-assoc: 18; left-assoc: <= 35).
+    let build_chain = |right_assoc: bool, depth: usize| -> String {
+        let mut cond = if right_assoc {
+            format!("(x > -{depth}.5)")
+        } else {
+            "(x > -0.5)".to_string()
+        };
+        for i in 1..=depth {
+            let op = if i % 2 == 1 { "&&" } else { "||" };
+            if right_assoc {
+                let k = depth - i;
+                cond = format!("((x > -{k}.5) {op} {cond})");
+            } else {
+                cond = format!("({cond} {op} (x > -{i}.5))");
+            }
+        }
+        format!(
+            "model alt_bool {{\n    x: real ~ normal(0, 2)\n    potential(x) += -0.1 * select({cond}, x + 1.0, -x - 1.0)\n}}\n"
+        )
+    };
+
+    let reg = ModuleRegistry::new();
+    for (right_assoc, max_branches) in [(true, 32_usize), (false, 36_usize)] {
+        let src = build_chain(right_assoc, 16);
+        let model = compile_source(&src, &reg, Some("alt_bool")).expect("compile");
+        let plan = compile_plan(&model, CompileOptions::default()).expect("plan");
+        let post = ReducedPosterior::bind(plan, &BoundData::new()).expect("bind");
+        let cd = post.direct_compiled_density().expect("cd");
+        let summary = cd.cond_branch_summary();
+        let total_branches = summary.scalar_count + summary.batch_count;
+        assert!(
+            total_branches <= max_branches,
+            "right_assoc={right_assoc}: expected O(D) linear branches (<= {max_branches}), got {total_branches} ({summary:?})"
+        );
+
+        let mut ev = post.evaluator();
+        for x in [-20.0_f64, -5.0, 0.25] {
+            let mut grad = [0.0];
+            let Outcome::Finite(lp) = ev.value_grad(&[x], &mut grad) else {
+                panic!("expected finite lp at x={x}");
+            };
+            let mut reals = BTreeMap::new();
+            reals.insert("x".to_string(), vec![x]);
+            let Outcome::Finite(ref_lp) = RefInterpreter::new(&model).eval_log_density(
+                &DataEnv::new(),
+                &ParamEnv {
+                    reals,
+                    discrete: BTreeMap::new(),
+                },
+            ) else {
+                panic!("expected finite ref_lp at x={x}");
+            };
+            assert!(
+                (lp - ref_lp).abs() < 1e-10 * (1.0 + ref_lp.abs()),
+                "right_assoc={right_assoc} x={x}: lp={lp} vs ref={ref_lp}"
+            );
+        }
+    }
+}
+
+#[test]
+fn guard_p1_4b_vector_select_1024_sum_and_expand_linear_ops_and_o1_captures() {
+    // Guard for P1 #4b: at `N = 1,024`, both `select(x > 0, sum(x) + x, -x)` and
+    // `select(x > 0, expand(1.0, N), -x)` previously caused quadratic `O(N^2)` ops (~1M)
+    // and `N`-element captures. Both must compile to 1 fused `CondBranchBatch` with
+    // `max_captured <= 2` and linear `O(N)` ops!
+    let n = 1024_usize;
+    let cases = [
+        (
+            "vec_select_sum_1024",
+            r"
+model vec_select_sum_1024[N] {
+    x: real[N] ~ normal(0, 2)
+    potential(x) += -0.01 * sum(select(x > 0.0, sum(x) + x, -x))
+}
+",
+        ),
+        (
+            "vec_select_expand_1024",
+            r"
+model vec_select_expand_1024[N] {
+    x: real[N] ~ normal(0, 2)
+    potential(x) += -0.01 * sum(select(x > 0.0, expand(1.0, N), -x))
+}
+",
+        ),
+    ];
+
+    let reg = ModuleRegistry::new();
+    let q: Vec<f64> = (0..n)
+        .map(|i| {
+            let v = 0.25 + 0.001 * f64::from(u32::try_from(i).unwrap_or(0));
+            if i % 2 == 0 { v } else { -v }
+        })
+        .collect();
+    for (name, src) in cases {
+        let model = compile_source(src, &reg, Some(name)).expect("compile");
+        let plan = compile_plan(&model, CompileOptions::default()).expect("plan");
+        let bound = BoundData::new().with_dim("N", n);
+        let post = ReducedPosterior::bind(plan, &bound).expect("bind");
+        let cd = post.direct_compiled_density().expect("cd");
+        let summary = cd.cond_branch_summary();
+        let total_ops = cd.stats().operations + summary.total_branch_operations;
+
+        assert_eq!(
+            summary.batch_count, 1,
+            "{name}: expected 1 fused CondBranchBatch, got {summary:?}"
+        );
+        assert_eq!(
+            summary.max_batch_lanes, n,
+            "{name}: expected {n} fused lanes, got {summary:?}"
+        );
+        assert_eq!(
+            summary.scalar_count, 0,
+            "{name}: expected 0 unfused scalar branches, got {summary:?}"
+        );
+        assert!(
+            summary.max_captured <= 2,
+            "{name}: expected O(1) captures (<= 2), got {}",
+            summary.max_captured
+        );
+        assert!(
+            total_ops < 10 * n,
+            "{name}: expected O(N) ops (< {}), got {total_ops}",
+            10 * n
+        );
+
+        let mut ev = post.evaluator();
+        let mut grad = vec![0.0; n];
+        let Outcome::Finite(lp) = ev.value_grad(&q, &mut grad) else {
+            panic!("{name}: expected finite compiled lp");
+        };
+        let mut reals = BTreeMap::new();
+        reals.insert("x".to_string(), q.clone());
+        let data_env = DataEnv::new().with_dim("N", n);
+        let Outcome::Finite(ref_lp) = RefInterpreter::new(&model).eval_log_density(
+            &data_env,
+            &ParamEnv {
+                reals,
+                discrete: BTreeMap::new(),
+            },
+        ) else {
+            panic!("{name}: expected finite ref_lp");
+        };
+        assert!(
+            (lp - ref_lp).abs() < 1e-8 * (1.0 + ref_lp.abs()),
+            "{name}: compiled={lp} vs ref={ref_lp}"
+        );
+    }
+}
+
+#[test]
+fn regression_cond_branch_rejects_nonfinite_comparison_operands() {
+    // Regression: `CondBranch` / `CondBranchBatch` / HVP previously only checked `is_nan()`
+    // instead of `!is_finite()` on comparison operands, letting `log(0.0) = -inf` pass through
+    // `log(x) > -10.0` as `false` instead of rejecting like `RefInterpreter`.
+    let src = r"
+model nonfinite_cmp_cond {
+    x: real ~ normal(0, 2)
+    s = select((x < 0.0) || (log(x) > -10.0), x, -x)
+    potential(x) += -0.1 * s
+}
+";
+    let reg = ModuleRegistry::new();
+    let model = compile_source(src, &reg, Some("nonfinite_cmp_cond")).expect("compile");
+    let plan = compile_plan(&model, CompileOptions::default()).expect("plan");
+    let post = ReducedPosterior::bind(plan, &BoundData::new()).expect("bind");
+    let cd = post.direct_compiled_density().expect("cd");
+    let mut sc = numenomics_ir::DensityScratch::default();
+    let mut rsc = ReducedScratch::default();
+    let mut ev = post.evaluator();
+
+    // At x = 0.0: `x < 0` is false -> evaluates `log(0.0) > -10.0` -> must reject everywhere!
+    let mut grad = [0.0];
+    assert!(!matches!(
+        ev.value_grad(&[0.0], &mut grad),
+        Outcome::Finite(_)
+    ));
+    assert_eq!(cd.log_density(&[0.0], &mut sc), f64::NEG_INFINITY);
+    let mut hvp = [0.0];
+    assert!(!matches!(
+        post.eval_hvp(&[0.0], &[1.0], &mut hvp, &mut rsc),
+        Some(Outcome::Finite(_))
+    ));
+    let mut reals = BTreeMap::new();
+    reals.insert("x".to_string(), vec![0.0]);
+    let ref_out = RefInterpreter::new(&model).eval_log_density(
+        &DataEnv::new(),
+        &ParamEnv {
+            reals,
+            discrete: BTreeMap::new(),
+        },
+    );
+    assert!(!matches!(ref_out, Outcome::Finite(_)));
+
+    // At x = -1.0: `x < 0` is true -> short-circuits `log(-1.0)` -> must be finite and agree!
+    let Outcome::Finite(lp) = ev.value_grad(&[-1.0], &mut grad) else {
+        panic!("expected finite lp at x=-1.0");
+    };
+    let mut reals_neg = BTreeMap::new();
+    reals_neg.insert("x".to_string(), vec![-1.0]);
+    let Outcome::Finite(ref_lp) = RefInterpreter::new(&model).eval_log_density(
+        &DataEnv::new(),
+        &ParamEnv {
+            reals: reals_neg,
+            discrete: BTreeMap::new(),
+        },
+    ) else {
+        panic!("expected finite ref_lp at x=-1.0");
+    };
+    assert!((lp - ref_lp).abs() < 1e-10 * (1.0 + ref_lp.abs()));
+}

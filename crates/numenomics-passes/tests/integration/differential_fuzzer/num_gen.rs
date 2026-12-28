@@ -433,7 +433,7 @@ fn gen_num_fp_stabilize_and_nested_select(rng: &mut SplitMix64) -> GeneratedNum 
 
 fn gen_num_adversarial_select_and_supports(rng: &mut SplitMix64) -> GeneratedNum {
     let (_, _, _, _, bound, data_env) = base_data(rng);
-    let mode = rng.gen_range(4);
+    let mode = rng.gen_range(7);
     let (source, tag) = match mode {
         // Dynamic Param-stage boolean logic (`&&`, `||`, `!`) inside `select` with untaken log(-x)
         0 => {
@@ -475,6 +475,46 @@ fn gen_num_adversarial_select_and_supports(rng: &mut SplitMix64) -> GeneratedNum
 "
             .to_string();
             (src, "dynamic_vec_select_AB_untaken_log")
+        }
+        // Short-circuit `&&`/`||` with untaken `log(x)`, `false && (x > 0)`, and `[A] && [A, B]`
+        3 => {
+            let src = r"model fuzz_model[A, B] {
+    x: real ~ normal(0, 2)
+    xa: real[A] ~ normal(0, 2)
+    wab: real[A, B] ~ normal(0, 2)
+    s1 = select((x > 0.0) && (log(x) > -10.0), log(x), -x)
+    s2 = select((x < 0.0) || (log(x) > -10.0), x, -x)
+    v1 = sum(select(false && (xa > 0.0), 1.0, 2.0))
+    v2 = sum(select((xa > 0.0) && (log(xa) > -10.0), log(xa), -xa))
+    v3 = sum(select((xa > 0.0) && (wab > 0.0), wab + xa, -wab))
+    potential(x, xa, wab) += -0.05 * (s1 + s2 + v1 + v2 + v3)
+}
+"
+            .to_string();
+            (src, "short_circuit_bool_and_dim_preserve")
+        }
+        // Causal `scan_all` under vector `select`
+        4 => {
+            let src = r"model fuzz_model[seq T] {
+    x: real[T] ~ normal(0, 2)
+    out = select(x > 0.0, scan_all t in T init 0.0 with |p| { p + log(x[t]) }, -x)
+    potential(x) += -0.05 * sum(out)
+}
+"
+            .to_string();
+            (src, "causal_scan_all_vector_select")
+        }
+        // Vector `select` with lane-invariant `sum(xa)` and `expand(1.0, A)`
+        5 => {
+            let src = r"model fuzz_model[A] {
+    xa: real[A] ~ normal(0, 2)
+    z1 = select(xa > 0.0, sum(xa) + xa, -xa)
+    z2 = select(xa > 0.0, expand(1.0, A), -xa)
+    potential(xa) += -0.05 * (sum(z1) + sum(z2))
+}
+"
+            .to_string();
+            (src, "vec_select_hoist_sum_and_expand")
         }
         // Parameter-dependent `lower` and `interval` bounds in `.num`
         _ => {
