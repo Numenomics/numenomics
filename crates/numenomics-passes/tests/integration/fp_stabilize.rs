@@ -1795,8 +1795,8 @@ model transposed_else[I, J](b: real[I, J]) {
         "vectorized select must reject transposed else layout [J, I] vs cond [I, J]"
     );
 
-    // Scalar `then` with vector condition `[I]` produces a malformed tensor in RefInterpreter
-    // and must be rejected by `lower_select`.
+    // Scalar `then` with vector condition `[I]` now broadcasts cleanly in both `RefInterpreter`
+    // and `lower_select` and must match exactly.
     let scalar_then = compile(
         r"
 model scalar_then[I]() {
@@ -1808,10 +1808,22 @@ model scalar_then[I]() {
     let scalar_then_plan = compile_plan(&scalar_then, CompileOptions::default()).expect("compile");
     let mut scalar_then_bound = BoundData::new();
     scalar_then_bound.dim_sizes.insert("I".to_owned(), 3);
-    assert!(
-        ReducedPosterior::bind(scalar_then_plan, &scalar_then_bound).is_err(),
-        "vectorized select must reject scalar `then` with non-scalar condition"
-    );
+    let scalar_then_post =
+        ReducedPosterior::bind(scalar_then_plan, &scalar_then_bound).expect("bind scalar_then");
+    let mut ev = scalar_then_post.evaluator();
+    let q = [-0.5, 0.25, 1.2];
+    let mut g = [0.0; 3];
+    let Outcome::Finite(lp_c) = ev.value_grad(&q, &mut g) else {
+        panic!("expected finite lp for scalar_then");
+    };
+    let ref_data = DataEnv::new().with_dim("I", 3);
+    let ref_params = ParamEnv::new().with_reals("a", q.to_vec());
+    let Outcome::Finite(lp_r) =
+        RefInterpreter::new(&scalar_then).eval_log_density(&ref_data, &ref_params)
+    else {
+        panic!("expected finite ref lp for scalar_then");
+    };
+    assert!((lp_c - lp_r).abs() < 1e-12, "lp_c={lp_c} lp_r={lp_r}");
 
     // Scalar condition with transposed branches `[I, J]` vs `[J, I]` is rejected by Pass 0
     // AND refused at bind on unchecked IR.

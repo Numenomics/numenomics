@@ -17,7 +17,10 @@ pub mod rewrite;
 pub mod span;
 pub mod types;
 
-pub use check::{CheckError, CheckErrorKind, CheckedModel, check_model};
+pub use check::{
+    CheckError, CheckErrorKind, CheckedModel, check_model, combine_dims_nary, combine_dims_strict,
+    infer_expr_dims, is_subsequence,
+};
 pub use expr::{
     Atom, DensityKernel, ExprKind, ExprNode, ExprStore, GpKernel, LinOp, Literal, MapOp,
     ODE_BDF_TWO_POOL, ODE_BDF_USER_PREFIX, ODE_RK45_LOTKA_VOLTERRA, ODE_RK45_ONE_COMP_MM,

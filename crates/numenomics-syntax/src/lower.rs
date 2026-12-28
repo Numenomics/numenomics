@@ -2228,13 +2228,33 @@ impl<'a> Lowerer<'a> {
             let cond = self.lower_expr(&args[0], scope)?;
             let then_e = self.lower_expr(&args[1], scope)?;
             let else_e = self.lower_expr(&args[2], scope)?;
-            let ty = Ty {
-                dtype: then_e.ty.dtype,
-                dims: if then_e.ty.dims.is_empty() {
+            let dims = numenomics_model::combine_dims_nary(&[
+                &cond.ty.dims,
+                &then_e.ty.dims,
+                &else_e.ty.dims,
+            ])
+            .unwrap_or_else(|_| {
+                if then_e.ty.dims.is_empty() {
                     else_e.ty.dims.clone()
                 } else {
                     then_e.ty.dims.clone()
-                },
+                }
+            });
+            let dtype = if then_e.ty.dtype == else_e.ty.dtype
+                || then_e.ty.dtype == Dtype::Bool
+                || else_e.ty.dtype == Dtype::Bool
+            {
+                then_e.ty.dtype
+            } else if matches!(then_e.ty.dtype, Dtype::Int | Dtype::Index(_))
+                && matches!(else_e.ty.dtype, Dtype::Int | Dtype::Index(_))
+            {
+                Dtype::Int
+            } else {
+                Dtype::Real
+            };
+            let ty = Ty {
+                dtype,
+                dims,
                 support: then_e.ty.support.clone(),
                 stage: cond.ty.stage.join(then_e.ty.stage).join(else_e.ty.stage),
             };

@@ -1,7 +1,7 @@
 //! Simple, self-contained named-dimension tensor representation for the Reference Interpreter.
 
-use numenomics_model::{DimId, FaultKind, Outcome, ReduceOp, SourceSpan};
-use std::collections::{BTreeMap, BTreeSet};
+use numenomics_model::{DimId, FaultKind, Outcome, ReduceOp, SourceSpan, combine_dims_nary};
+use std::collections::BTreeMap;
 
 /// Scalar runtime value in the Reference Interpreter.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -143,6 +143,57 @@ impl Tensor {
     #[must_use]
     pub fn strides(&self) -> Vec<usize> {
         compute_strides(&self.shape)
+    }
+
+    /// Broadcasts `self` to `(out_dims, out_shape)` under strict order-preserving `DimId`
+    /// subsequence alignment.
+    ///
+    /// # Errors
+    /// Returns [`Outcome::Fault`] if `self.dims` is not compatible with `(out_dims, out_shape)`.
+    pub fn broadcast_to(
+        &self,
+        out_dims: &[DimId],
+        out_shape: &[usize],
+        site: SourceSpan,
+    ) -> Result<Self, Outcome> {
+        if self.dims == out_dims {
+            if self.shape != out_shape {
+                return Err(Outcome::Fault {
+                    site,
+                    kind: FaultKind::DimensionMismatch,
+                    message: format!("shape mismatch {:?} vs {out_shape:?}", self.shape),
+                });
+            }
+            return Ok(self.clone());
+        }
+        let total: usize = out_shape
+            .iter()
+            .product::<usize>()
+            .max(usize::from(out_shape.is_empty()));
+        if self.is_scalar() {
+            return Ok(Self {
+                dims: out_dims.to_vec(),
+                shape: out_shape.to_vec(),
+                data: vec![self.data[0]; total],
+            });
+        }
+        let axis_map = axis_positions(&self.dims, out_dims, site)?;
+        let out_strides = compute_strides(out_shape);
+        let src_strides = self.strides();
+        let mut out_data = Vec::with_capacity(total);
+        for flat in 0..total {
+            let coords = unflatten(flat, &out_strides, out_shape);
+            let mut src_flat = 0;
+            for (si, &out_ax) in axis_map.iter().enumerate() {
+                src_flat += coords[out_ax] * src_strides[si];
+            }
+            out_data.push(self.data[src_flat]);
+        }
+        Ok(Self {
+            dims: out_dims.to_vec(),
+            shape: out_shape.to_vec(),
+            data: out_data,
+        })
     }
 
     /// Explicitly broadcasts `self` along a new dimension `dim` of size `len`.
@@ -584,103 +635,92 @@ pub(crate) fn combine_broadcast_dims(
     rhs_shape: &[usize],
     site: SourceSpan,
 ) -> Result<(Vec<DimId>, Vec<usize>), Outcome> {
-    if lhs_dims == rhs_dims {
-        if lhs_shape != rhs_shape {
-            return Err(Outcome::Fault {
-                site,
-                kind: FaultKind::DimensionMismatch,
-                message: format!("shape mismatch {lhs_shape:?} vs {rhs_shape:?}"),
-            });
-        }
-        return Ok((lhs_dims.to_vec(), lhs_shape.to_vec()));
-    }
-    if lhs_dims.is_empty() {
-        return Ok((rhs_dims.to_vec(), rhs_shape.to_vec()));
-    }
-    if rhs_dims.is_empty() {
-        return Ok((lhs_dims.to_vec(), lhs_shape.to_vec()));
-    }
-    if !has_distinct_dims(lhs_dims) || !has_distinct_dims(rhs_dims) {
-        return Err(Outcome::Fault {
-            site,
-            kind: FaultKind::DimensionMismatch,
-            message: format!(
-                "cannot broadcast repeated-axis dims {lhs_dims:?} and {rhs_dims:?} in elementwise map"
-            ),
-        });
-    }
-    if lhs_dims.len() == rhs_dims.len() {
-        return Err(Outcome::Fault {
-            site,
-            kind: FaultKind::DimensionMismatch,
-            message: format!(
-                "transposed or incompatible dims {lhs_dims:?} and {rhs_dims:?} in elementwise map"
-            ),
-        });
-    }
-    if is_subsequence(rhs_dims, lhs_dims) {
-        check_shared_dim_sizes(rhs_dims, rhs_shape, lhs_dims, lhs_shape, site)?;
-        Ok((lhs_dims.to_vec(), lhs_shape.to_vec()))
-    } else if is_subsequence(lhs_dims, rhs_dims) {
-        check_shared_dim_sizes(lhs_dims, lhs_shape, rhs_dims, rhs_shape, site)?;
-        Ok((rhs_dims.to_vec(), rhs_shape.to_vec()))
-    } else {
-        Err(Outcome::Fault {
-            site,
-            kind: FaultKind::DimensionMismatch,
-            message: format!(
-                "incompatible or transposed subset dims {lhs_dims:?} and {rhs_dims:?} in elementwise map"
-            ),
-        })
-    }
+    combine_broadcast_dims_nary(&[(lhs_dims, lhs_shape), (rhs_dims, rhs_shape)], site)
 }
 
-fn has_distinct_dims(dims: &[DimId]) -> bool {
-    let mut seen = BTreeSet::new();
-    dims.iter().all(|&d| seen.insert(d))
-}
-
-fn is_subsequence(sub: &[DimId], sup: &[DimId]) -> bool {
-    let mut sup_iter = sup.iter();
-    sub.iter().all(|d| sup_iter.any(|x| x == d))
-}
-
-fn check_shared_dim_sizes(
-    narrow_dims: &[DimId],
-    narrow_shape: &[usize],
-    wide_dims: &[DimId],
-    wide_shape: &[usize],
+/// Combines one or more tensor layouts under strict order-preserving `DimId` subsequence
+/// broadcasting (matching Pass 0 `combine_dims_nary`).
+///
+/// # Errors
+/// Returns [`Outcome::Fault`] on shape mismatch, repeated-axis broadcast, transposed axes,
+/// out-of-order subsets, or disjoint dims.
+pub(crate) fn combine_broadcast_dims_nary(
+    layouts: &[(&[DimId], &[usize])],
     site: SourceSpan,
-) -> Result<(), Outcome> {
-    for (&sd, &ss) in narrow_dims.iter().zip(narrow_shape) {
-        if let Some(pos) = wide_dims.iter().position(|&d| d == sd)
-            && wide_shape[pos] != ss
-        {
-            return Err(Outcome::Fault {
-                site,
-                kind: FaultKind::DimensionMismatch,
-                message: format!(
-                    "mismatched size for dim {sd:?} ({ss} vs {}) in elementwise map",
-                    wide_shape[pos]
-                ),
-            });
+) -> Result<(Vec<DimId>, Vec<usize>), Outcome> {
+    let dim_lists: Vec<&[DimId]> = layouts.iter().map(|(d, _)| *d).collect();
+    let out_dims = combine_dims_nary(&dim_lists).map_err(|message| Outcome::Fault {
+        site,
+        kind: FaultKind::DimensionMismatch,
+        message,
+    })?;
+    if out_dims.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let out_shape = layouts
+        .iter()
+        .find(|(d, _)| *d == out_dims.as_slice())
+        .map(|(_, s)| s.to_vec())
+        .ok_or_else(|| Outcome::Fault {
+            site,
+            kind: FaultKind::DimensionMismatch,
+            message: format!("missing shape for broadcast dims {out_dims:?}"),
+        })?;
+    for &(dims, shape) in layouts {
+        if dims == out_dims.as_slice() {
+            if shape != out_shape.as_slice() {
+                return Err(Outcome::Fault {
+                    site,
+                    kind: FaultKind::DimensionMismatch,
+                    message: format!("shape mismatch {out_shape:?} vs {shape:?}"),
+                });
+            }
+            continue;
+        }
+        let positions = axis_positions(dims, &out_dims, site)?;
+        for (&ss, &pos) in shape.iter().zip(&positions) {
+            if out_shape[pos] != ss {
+                return Err(Outcome::Fault {
+                    site,
+                    kind: FaultKind::DimensionMismatch,
+                    message: format!(
+                        "mismatched size for dim {:?} ({ss} vs {}) in elementwise map",
+                        out_dims[pos], out_shape[pos]
+                    ),
+                });
+            }
         }
     }
-    Ok(())
+    Ok((out_dims, out_shape))
 }
 
-fn axis_positions(sub: &[DimId], sup: &[DimId], site: SourceSpan) -> Result<Vec<usize>, Outcome> {
+/// Maps each axis in `sub` to its corresponding axis in `sup` in strict forward order
+/// (handling repeated axes identically when `sub == sup` and advancing past each matched axis).
+///
+/// # Errors
+/// Returns [`Outcome::Fault`] if `sub` is not an order-preserving subsequence of `sup`.
+pub(crate) fn axis_positions(
+    sub: &[DimId],
+    sup: &[DimId],
+    site: SourceSpan,
+) -> Result<Vec<usize>, Outcome> {
+    if sub == sup {
+        return Ok((0..sub.len()).collect());
+    }
     let mut map = Vec::with_capacity(sub.len());
+    let mut start = 0usize;
     for &d in sub {
-        let pos = sup
+        let rel = sup[start..]
             .iter()
             .position(|&x| x == d)
             .ok_or_else(|| Outcome::Fault {
                 site,
                 kind: FaultKind::DimensionMismatch,
-                message: format!("dim {d:?} not found in target dims {sup:?}"),
+                message: format!("dim {d:?} not found in order in target dims {sup:?}"),
             })?;
+        let pos = start + rel;
         map.push(pos);
+        start = pos + 1;
     }
     Ok(map)
 }

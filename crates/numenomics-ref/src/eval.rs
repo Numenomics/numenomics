@@ -11,13 +11,14 @@ use crate::math::{
     scalar_dist_trunc_logp, sigmoid, softplus, std_normal_lcdf, tan_half_inv,
 };
 use crate::tensor::{
-    Scalar, Tensor, combine_broadcast_dims, compute_strides, eval_contract, unflatten,
+    Scalar, Tensor, axis_positions, combine_broadcast_dims, combine_broadcast_dims_nary,
+    compute_strides, eval_contract, unflatten,
 };
 use numenomics_model::{
     Atom, DensityKernel, DimId, DistFamily, DistModifier, Dtype, Evaluator, ExprId, ExprKind,
     FactorKind, FaultKind, GpKernel, Layout, LinOp, Literal, MapOp, Model, Outcome, PotentialRole,
     ScanOutput, Size, SourceSpan, Support, VEC_LIKE_KERNEL, VarId, VarKind, VarLayout,
-    is_ode_kernel, parse_user_ode_kernel,
+    infer_expr_dims, is_ode_kernel, parse_user_ode_kernel,
 };
 use std::collections::BTreeMap;
 
@@ -1875,29 +1876,54 @@ impl<'a> EvalContext<'a> {
             });
         }
         // Guarded Select: ONLY evaluate the taken branch when condition is scalar! (RFC §8 Rule 2)
+        // Still broadcast the taken branch to the combined static layout of both branches.
         if op == MapOp::Select {
             let cond = self.eval_expr_inner(args[0], custom_kernel.as_deref_mut())?;
             if cond.is_scalar() {
-                return if cond.to_scalar(site)?.as_bool(site)? {
-                    self.eval_expr_inner(args[1], custom_kernel)
+                let take_then = cond.to_scalar(site)?.as_bool(site)?;
+                let (taken_id, untaken_id) = if take_then {
+                    (args[1], args[2])
                 } else {
-                    self.eval_expr_inner(args[2], custom_kernel)
+                    (args[2], args[1])
                 };
+                let taken = self.eval_expr_inner(taken_id, custom_kernel)?;
+                let untaken_dims = infer_expr_dims(&self.model.exprs, untaken_id, &|vid| {
+                    self.vars
+                        .get(&vid)
+                        .map(|t| t.dims.clone())
+                        .or_else(|| self.model.var(vid).map(|v| v.ty.dims.clone()))
+                })
+                .map_err(|message| Outcome::Fault {
+                    site,
+                    kind: FaultKind::DimensionMismatch,
+                    message,
+                })?;
+                let untaken_shape = untaken_dims
+                    .iter()
+                    .map(|d| {
+                        self.dim_sizes
+                            .get(d)
+                            .copied()
+                            .ok_or_else(|| Outcome::Fault {
+                                site,
+                                kind: FaultKind::MissingBinding,
+                                message: format!("unbound dim {d:?} in select branch"),
+                            })
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                let (out_dims, out_shape) = combine_broadcast_dims(
+                    &taken.dims,
+                    &taken.shape,
+                    &untaken_dims,
+                    &untaken_shape,
+                    site,
+                )?;
+                return taken.broadcast_to(&out_dims, &out_shape, site);
             }
             let then_t = self.eval_expr_inner(args[1], custom_kernel.as_deref_mut())?;
             let else_t = self.eval_expr_inner(args[2], custom_kernel)?;
-            let mut out = Vec::with_capacity(cond.data.len());
-            for (i, &c) in cond.data.iter().enumerate() {
-                if c.as_bool(site)? {
-                    out.push(then_t.data[if then_t.is_scalar() { 0 } else { i }]);
-                } else {
-                    out.push(else_t.data[if else_t.is_scalar() { 0 } else { i }]);
-                }
-            }
-            return Ok(Tensor {
-                dims: then_t.dims,
-                shape: then_t.shape,
-                data: out,
+            return eval_ternary_map(&cond, &then_t, &else_t, site, |c, t, e| {
+                if c.as_bool(site)? { Ok(t) } else { Ok(e) }
             });
         }
 
@@ -2357,16 +2383,21 @@ where
         });
     }
     // General strict order-preserving subsequence broadcast across 3 operands (matches Pass 0).
-    let (dims_ab, shape_ab) = combine_broadcast_dims(&a.dims, &a.shape, &b.dims, &b.shape, site)?;
-    let (out_dims, out_shape) =
-        combine_broadcast_dims(&dims_ab, &shape_ab, &c.dims, &c.shape, site)?;
+    let (out_dims, out_shape) = combine_broadcast_dims_nary(
+        &[
+            (&a.dims, &a.shape),
+            (&b.dims, &b.shape),
+            (&c.dims, &c.shape),
+        ],
+        site,
+    )?;
     let out_strides = compute_strides(&out_shape);
     let a_strides = a.strides();
     let b_strides = b.strides();
     let c_strides = c.strides();
-    let a_map = ternary_axis_map(&a.dims, &out_dims, site)?;
-    let b_map = ternary_axis_map(&b.dims, &out_dims, site)?;
-    let c_map = ternary_axis_map(&c.dims, &out_dims, site)?;
+    let a_map = axis_positions(&a.dims, &out_dims, site)?;
+    let b_map = axis_positions(&b.dims, &out_dims, site)?;
+    let c_map = axis_positions(&c.dims, &out_dims, site)?;
     let total: usize = out_shape.iter().product();
     let mut out_data = Vec::with_capacity(total);
     for flat in 0..total {
@@ -2381,22 +2412,6 @@ where
         shape: out_shape,
         data: out_data,
     })
-}
-
-fn ternary_axis_map(sub: &[DimId], sup: &[DimId], site: SourceSpan) -> Result<Vec<usize>, Outcome> {
-    let mut map = Vec::with_capacity(sub.len());
-    for &d in sub {
-        let pos = sup
-            .iter()
-            .position(|&x| x == d)
-            .ok_or_else(|| Outcome::Fault {
-                site,
-                kind: FaultKind::DimensionMismatch,
-                message: format!("dim {d:?} not found in target dims {sup:?}"),
-            })?;
-        map.push(pos);
-    }
-    Ok(map)
 }
 
 fn broadcast_flat(coords: &[usize], axis_map: &[usize], strides: &[usize]) -> usize {

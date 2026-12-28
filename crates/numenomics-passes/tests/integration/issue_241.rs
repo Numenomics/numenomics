@@ -2066,3 +2066,173 @@ model valid_bool_bridge {
         1e-6,
     );
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn astra_283_p1_select_broadcast_det_annotations_and_repeated_axis_log_mix() {
+    let reg = ModuleRegistry::new();
+
+    // P1-1a: `select(cond[B], u[A,B], v[A])` with A=2, B=3, cond=[true, false, false]
+    // broadcasts all 3 operands to [A, B] without panicking in RefInterpreter or failing in lowering.
+    let select_3way_src = r"
+model select_3way[A, B](cond: bool[B], u: real[A, B], v: real[A]) {
+    x ~ normal(0, 1)
+    s = select(cond, u + x, v - x)
+    potential(x) += normal_lpdf(s, u, 1.0)
+}
+";
+    let u_vals = vec![0.2, -0.4, 0.7, 1.1, -0.3, 0.5];
+    let v_vals = vec![0.6, -0.8];
+    let bound_3way = BoundData::new()
+        .with_dim("A", 2)
+        .with_dim("B", 3)
+        .with_ints("cond", vec![1, 0, 0])
+        .with_reals("u", u_vals.clone())
+        .with_reals("v", v_vals.clone());
+    let data_3way = DataEnv::new()
+        .with_dim("A", 2)
+        .with_dim("B", 3)
+        .with_bools("cond", &[true, false, false])
+        .with_reals("u", u_vals.clone())
+        .with_reals("v", v_vals);
+    assert_parity_and_fd(
+        select_3way_src,
+        "select_3way",
+        &bound_3way,
+        &data_3way,
+        &[vec![0.25], vec![-0.75]],
+        1e-12,
+        1e-6,
+    );
+
+    // P1-1b: scalar condition `select(2 < 1, u[A,B], x)` must broadcast selected scalar `x`
+    // to `[A, B]` (A=2, B=3 => 6 elements, so normal_lpdf(..., 0, 1) + prior at x=0.25 has grad -1.75).
+    let scalar_cond_bcast_src = r"
+model scalar_cond_bcast[A, B](u: real[A, B]) {
+    x ~ normal(0, 1)
+    potential(x) += normal_lpdf(select(2 < 1, u, x), 0, 1)
+}
+";
+    let bound_sc = BoundData::new()
+        .with_dim("A", 2)
+        .with_dim("B", 3)
+        .with_reals("u", u_vals.clone());
+    let data_sc = DataEnv::new()
+        .with_dim("A", 2)
+        .with_dim("B", 3)
+        .with_reals("u", u_vals.clone());
+    assert_parity_and_fd(
+        scalar_cond_bcast_src,
+        "scalar_cond_bcast",
+        &bound_sc,
+        &data_sc,
+        &[vec![0.25], vec![-0.5]],
+        1e-12,
+        1e-6,
+    );
+    let sc_model =
+        compile_source(scalar_cond_bcast_src, &reg, Some("scalar_cond_bcast")).expect("compile");
+    let sc_post = ReducedPosterior::bind(
+        compile_plan(&sc_model, CompileOptions::default()).expect("plan"),
+        &bound_sc,
+    )
+    .expect("bind");
+    let mut sc_ev = sc_post.evaluator();
+    let mut sc_grad = [0.0];
+    let Outcome::Finite(_) = sc_ev.value_grad(&[0.25], &mut sc_grad) else {
+        panic!("expected finite lp for scalar_cond_bcast");
+    };
+    assert!(
+        (sc_grad[0] - (-1.75)).abs() < 1e-12,
+        "expected grad -1.75 (6 broadcast copies + prior), got {}",
+        sc_grad[0]
+    );
+
+    // Dynamic scalar condition broadcasting scalar branch to [A, B]:
+    let dyn_scalar_cond_src = r"
+model dyn_scalar_cond[A, B](u: real[A, B]) {
+    x ~ normal(0, 1)
+    potential(x) += normal_lpdf(select(x > 0, u, x), 0, 1)
+}
+";
+    assert_parity_and_fd(
+        dyn_scalar_cond_src,
+        "dyn_scalar_cond",
+        &bound_sc,
+        &data_sc,
+        &[vec![-0.25], vec![0.4]],
+        1e-12,
+        1e-6,
+    );
+
+    // P1-2a: Explicit deterministic dtype annotation `z: real = 1 < 2` must be rejected by Pass 0.
+    let det_bool_to_real_src = r"
+model det_bool_to_real {
+    x ~ normal(0, 1)
+    z: real = 1 < 2
+    potential(x) += log_add_exp(z, x)
+}
+";
+    let err = compile_source(det_bool_to_real_src, &reg, Some("det_bool_to_real"))
+        .expect_err("z: real = 1 < 2 must be rejected by Pass 0")
+        .to_string();
+    assert!(
+        err.contains("TypeMismatch"),
+        "expected TypeMismatch for z: real = 1 < 2, got: {err}"
+    );
+
+    let det_real_to_bool_src = r"
+model det_real_to_bool {
+    x ~ normal(0, 1)
+    b: bool = x
+    potential(x) += select(b, x, -x)
+}
+";
+    let err = compile_source(det_real_to_bool_src, &reg, Some("det_real_to_bool"))
+        .expect_err("b: bool = x must be rejected by Pass 0")
+        .to_string();
+    assert!(
+        err.contains("TypeMismatch"),
+        "expected TypeMismatch for b: bool = x, got: {err}"
+    );
+
+    // P1-2b: Explicit deterministic transposed annotation `z: real[B, A] = u` (u: real[A, B])
+    // must be rejected by Pass 0.
+    let det_transpose_src = r"
+model det_transpose[A, B](u: real[A, B]) {
+    x ~ normal(0, 1)
+    z: real[B, A] = u
+    potential(x) += sum(z) + x
+}
+";
+    let err = compile_source(det_transpose_src, &reg, Some("det_transpose"))
+        .expect_err("z: real[B, A] = u must be rejected by Pass 0")
+        .to_string();
+    assert!(
+        err.contains("DimMismatch") && err.contains("transposed"),
+        "expected DimMismatch/transposed for z: real[B, A] = u, got: {err}"
+    );
+
+    // P1-3: Repeated-axis `log_mix` with `m[A, A] = [0, 2, 3, 1]` at x=0.25 must match exactly
+    // between RefInterpreter and CompiledDensity (never aliasing both A axes to axis 0).
+    let repeated_log_mix_src = r"
+model repeated_log_mix[A](m: real[A, A]) {
+    x ~ normal(0, 1)
+    potential(x) += sum(log_mix(0.5, m + x, 0.0))
+}
+";
+    let m_vals = vec![0.0, 2.0, 3.0, 1.0];
+    let bound_m = BoundData::new()
+        .with_dim("A", 2)
+        .with_reals("m", m_vals.clone());
+    let data_m = DataEnv::new().with_dim("A", 2).with_reals("m", m_vals);
+    assert_parity_and_fd(
+        repeated_log_mix_src,
+        "repeated_log_mix",
+        &bound_m,
+        &data_m,
+        &[vec![0.25], vec![-0.6]],
+        1e-12,
+        1e-6,
+    );
+}

@@ -1624,20 +1624,79 @@ impl<'a> LowerCtx<'a> {
         Ok(SymTensor::from_vec(out_dims, out_shape, out_data))
     }
 
+    fn var_static_dims(&self, vid: VarId) -> Option<Vec<DimId>> {
+        if let Some(t) = self.vars.get(&vid) {
+            return Some(t.dims.clone());
+        }
+        self.density
+            .state_vars
+            .iter()
+            .chain(&self.density.data_vars)
+            .chain(&self.density.deterministic_vars)
+            .find(|v| v.id == vid)
+            .map(|v| v.ty.dims.clone())
+    }
+
+    #[allow(clippy::too_many_lines)]
     fn lower_select(&mut self, args: &[ExprId]) -> Result<SymTensor, String> {
         if args.len() != 3 {
             return Err("select expects 3 arguments".into());
         }
-        // Fast path: static/data condition (e.g. `t == 0` in Scan or `resp[i] == 1`).
+        // Fast path: static/data condition (scalar `t == 0` in Scan or vector `cond: bool[B]`).
         if let Ok(cond_t) = self.lower_expr(args[0])
-            && cond_t.is_scalar()
-            && let Some(cv) = cond_t.data[0].as_const()
+            && cond_t.data.iter().all(|e| e.as_const().is_some())
         {
-            return if cv == 0.0 {
-                self.lower_expr(args[2])
-            } else {
-                self.lower_expr(args[1])
-            };
+            if cond_t.is_scalar() {
+                let cv = cond_t.data[0].as_const().unwrap_or(0.0);
+                let (taken_id, untaken_id) = if cv == 0.0 {
+                    (args[2], args[1])
+                } else {
+                    (args[1], args[2])
+                };
+                let taken_t = self.lower_expr(taken_id)?;
+                let untaken_dims =
+                    numenomics_model::infer_expr_dims(&self.density.exprs, untaken_id, &|vid| {
+                        self.var_static_dims(vid)
+                    })?;
+                let untaken_shape = untaken_dims
+                    .iter()
+                    .map(|d| {
+                        self.dim_sizes
+                            .get(d)
+                            .copied()
+                            .ok_or_else(|| format!("unbound dim {d:?} in select branch"))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                let (out_dims, out_shape) = broadcast_dims_nary(&[
+                    (&taken_t.dims, &taken_t.shape),
+                    (&untaken_dims, &untaken_shape),
+                ])?;
+                return broadcast_sym_tensor(&taken_t, &out_dims, &out_shape);
+            }
+            let then_t = self.lower_expr(args[1])?;
+            let else_t = self.lower_expr(args[2])?;
+            let (out_dims, out_shape) = broadcast_dims_nary(&[
+                (&cond_t.dims, &cond_t.shape),
+                (&then_t.dims, &then_t.shape),
+                (&else_t.dims, &else_t.shape),
+            ])?;
+            let total: usize = out_shape
+                .iter()
+                .product::<usize>()
+                .max(usize::from(out_shape.is_empty()));
+            let mut out_data = Vec::with_capacity(total);
+            for flat in 0..total {
+                let cv = index_broadcast(&cond_t, &out_dims, &out_shape, flat)?
+                    .as_const()
+                    .unwrap_or(0.0);
+                let elem = if cv == 0.0 {
+                    index_broadcast(&else_t, &out_dims, &out_shape, flat)?
+                } else {
+                    index_broadcast(&then_t, &out_dims, &out_shape, flat)?
+                };
+                out_data.push(elem);
+            }
+            return Ok(SymTensor::from_vec(out_dims, out_shape, out_data));
         }
 
         // Dynamic comparison condition -> `ArrayMap::CondBranch` (only active branch runs!).
@@ -1663,48 +1722,39 @@ impl<'a> LowerCtx<'a> {
         let then_t = self.lower_expr(args[1])?;
         let else_t = self.lower_expr(args[2])?;
         if lhs_t.is_scalar() && rhs_t.is_scalar() {
-            if then_t.dims != else_t.dims || then_t.shape != else_t.shape {
-                return Err("select branch dims/shapes do not match".into());
-            }
+            let (out_dims, out_shape) = broadcast_dims_nary(&[
+                (&then_t.dims, &then_t.shape),
+                (&else_t.dims, &else_t.shape),
+            ])?;
+            let then_b = broadcast_sym_tensor(&then_t, &out_dims, &out_shape)?;
+            let else_b = broadcast_sym_tensor(&else_t, &out_dims, &out_shape)?;
             let lhs = lhs_t.as_scalar()?.clone();
             let rhs = rhs_t.as_scalar()?.clone();
-            let (captured, remapped) = capture_expr_slots(&[&then_t.data, &else_t.data]);
+            let (captured, remapped) = capture_expr_slots(&[&then_b.data, &else_b.data]);
             let out =
                 self.builder
                     .cond_branch(cmp, lhs, rhs, &captured, &remapped[0], &remapped[1])?;
-            return Ok(SymTensor::from_vec(then_t.dims, then_t.shape, out));
+            return Ok(SymTensor::from_vec(out_dims, out_shape, out));
         }
 
-        // Vectorized elementwise `Select`: mirror `RefInterpreter` (`Tensor::zip_map` for
-        // `lhs cmp rhs`, then flat elementwise select preserving `then_t.dims`). Refuse any
-        // layout that `RefInterpreter` would fault on, panic on, or evaluate with misaligned axes.
+        // Vectorized elementwise `Select` matching Pass 0 and `RefInterpreter`: broadcast
+        // `(cond, then, else)` symmetrically under order-preserving subsequence alignment.
         let (cond_dims, cond_shape) = zip_map_shape(&lhs_t, &rhs_t)?;
-        if then_t.dims != cond_dims || then_t.shape != cond_shape {
-            return Err(format!(
-                "vectorized select `then` layout {:?}/{:?} must match condition {:?}/{:?}",
-                then_t.dims, then_t.shape, cond_dims, cond_shape
-            ));
-        }
-        if !else_t.is_scalar() && (else_t.dims != cond_dims || else_t.shape != cond_shape) {
-            return Err(format!(
-                "vectorized select `else` layout {:?}/{:?} must be scalar or match condition {:?}/{:?}",
-                else_t.dims, else_t.shape, cond_dims, cond_shape
-            ));
-        }
-        let total: usize = cond_shape
+        let (out_dims, out_shape) = broadcast_dims_nary(&[
+            (&cond_dims, &cond_shape),
+            (&then_t.dims, &then_t.shape),
+            (&else_t.dims, &else_t.shape),
+        ])?;
+        let total: usize = out_shape
             .iter()
             .product::<usize>()
-            .max(usize::from(cond_shape.is_empty()));
+            .max(usize::from(out_shape.is_empty()));
         let mut out_data = Vec::with_capacity(total);
         for flat in 0..total {
-            let lhs_e = index_broadcast(&lhs_t, &cond_dims, &cond_shape, flat)?;
-            let rhs_e = index_broadcast(&rhs_t, &cond_dims, &cond_shape, flat)?;
-            let then_e = then_t.data[flat].clone();
-            let else_e = if else_t.is_scalar() {
-                else_t.data[0].clone()
-            } else {
-                else_t.data[flat].clone()
-            };
+            let lhs_e = index_broadcast(&lhs_t, &out_dims, &out_shape, flat)?;
+            let rhs_e = index_broadcast(&rhs_t, &out_dims, &out_shape, flat)?;
+            let then_e = index_broadcast(&then_t, &out_dims, &out_shape, flat)?;
+            let else_e = index_broadcast(&else_t, &out_dims, &out_shape, flat)?;
             let (captured, remapped) = capture_expr_slots(&[&[then_e], &[else_e]]);
             let mut out = self.builder.cond_branch(
                 cmp,
@@ -1719,7 +1769,7 @@ impl<'a> LowerCtx<'a> {
                     .ok_or_else(|| "cond_branch returned empty output".to_owned())?,
             );
         }
-        Ok(SymTensor::from_vec(cond_dims, cond_shape, out_data))
+        Ok(SymTensor::from_vec(out_dims, out_shape, out_data))
     }
 
     fn lower_log_mix(&mut self, args: &[ExprId]) -> Result<SymTensor, String> {
@@ -4941,140 +4991,81 @@ fn squared_dist(data: &[Expr], feat_dim: usize, i: usize, j: usize) -> Expr {
     )
 }
 
-fn is_subsequence(sub: &[DimId], sup: &[DimId]) -> bool {
-    let mut sup_iter = sup.iter();
-    sub.iter().all(|d| sup_iter.any(|x| x == d))
-}
-
-fn has_distinct_dims(dims: &[DimId]) -> bool {
-    let mut seen = BTreeSet::new();
-    dims.iter().all(|&d| seen.insert(d))
-}
-
-/// Strict binary broadcast layout matching Pass 0 and `numenomics-ref`'s `Tensor::zip_map`
-/// (exact dim-list match, scalar broadcast, or strict order-preserving subsequence broadcast).
+/// Strict binary broadcast layout matching Pass 0 and `numenomics-ref`'s `Tensor::zip_map`.
 fn zip_map_shape(lhs: &SymTensor, rhs: &SymTensor) -> Result<(Vec<DimId>, Vec<usize>), String> {
-    if lhs.dims == rhs.dims {
-        if lhs.shape != rhs.shape {
-            return Err(format!(
-                "vectorized select comparison shape mismatch {:?} vs {:?}",
-                lhs.shape, rhs.shape
-            ));
-        }
-        return Ok((lhs.dims.clone(), lhs.shape.clone()));
+    broadcast_dims_nary(&[(&lhs.dims, &lhs.shape), (&rhs.dims, &rhs.shape)])
+}
+
+fn broadcast_dims_nary(
+    layouts: &[(&[DimId], &[usize])],
+) -> Result<(Vec<DimId>, Vec<usize>), String> {
+    let dim_lists: Vec<&[DimId]> = layouts.iter().map(|(d, _)| *d).collect();
+    let out_dims = numenomics_model::combine_dims_nary(&dim_lists)?;
+    if out_dims.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
     }
-    if lhs.is_scalar() {
-        return Ok((rhs.dims.clone(), rhs.shape.clone()));
-    }
-    if rhs.is_scalar() {
-        return Ok((lhs.dims.clone(), lhs.shape.clone()));
-    }
-    if !has_distinct_dims(&lhs.dims) || !has_distinct_dims(&rhs.dims) {
-        return Err(format!(
-            "repeated dims in vectorized select comparison broadcast {:?} vs {:?}",
-            lhs.dims, rhs.dims
-        ));
-    }
-    if lhs.dims.len() == rhs.dims.len() {
-        return Err(format!(
-            "transposed or incompatible dims {:?} and {:?} in vectorized select comparison",
-            lhs.dims, rhs.dims
-        ));
-    }
-    let check_subseq = |sub: &SymTensor, sup: &SymTensor| -> Result<bool, String> {
-        if !is_subsequence(&sub.dims, &sup.dims) {
-            return Ok(false);
-        }
-        for (&sd, &ss) in sub.dims.iter().zip(&sub.shape) {
-            let Some(pos) = sup.dims.iter().position(|&d| d == sd) else {
-                return Ok(false);
-            };
-            if sup.shape[pos] != ss {
+    let out_shape = layouts
+        .iter()
+        .find(|(d, _)| *d == out_dims.as_slice())
+        .map(|(_, s)| s.to_vec())
+        .ok_or_else(|| format!("missing shape for broadcast dims {out_dims:?}"))?;
+    for &(dims, shape) in layouts {
+        if dims == out_dims.as_slice() {
+            if shape != out_shape.as_slice() {
                 return Err(format!(
-                    "mismatched size for dim {sd:?} in vectorized select comparison ({ss} vs {})",
-                    sup.shape[pos]
+                    "broadcast shape mismatch {out_shape:?} vs {shape:?} for dims {out_dims:?}"
                 ));
             }
+            continue;
         }
-        Ok(true)
-    };
-    if check_subseq(rhs, lhs)? {
-        Ok((lhs.dims.clone(), lhs.shape.clone()))
-    } else if check_subseq(lhs, rhs)? {
-        Ok((rhs.dims.clone(), rhs.shape.clone()))
-    } else {
-        Err(format!(
-            "incompatible or transposed subset dims {:?} and {:?} in vectorized select comparison",
-            lhs.dims, rhs.dims
-        ))
+        let mut cursor = 0usize;
+        for (&sd, &ss) in dims.iter().zip(shape) {
+            let rel = out_dims[cursor..]
+                .iter()
+                .position(|&d| d == sd)
+                .ok_or_else(|| format!("broadcast dim {sd:?} missing from {out_dims:?}"))?;
+            let pos = cursor + rel;
+            if out_shape[pos] != ss {
+                return Err(format!(
+                    "mismatched size for dim {sd:?} ({ss} vs {}) in broadcast",
+                    out_shape[pos]
+                ));
+            }
+            cursor = pos + 1;
+        }
     }
+    Ok((out_dims, out_shape))
 }
 
 fn broadcast_shape(tensors: &[SymTensor]) -> Result<(Vec<DimId>, Vec<usize>), String> {
-    let mut dims: Vec<DimId> = Vec::new();
-    let mut shape: Vec<usize> = Vec::new();
-    for t in tensors {
-        if t.dims.is_empty() {
-            continue;
-        }
-        if dims.is_empty() {
-            dims.clone_from(&t.dims);
-            shape.clone_from(&t.shape);
-            continue;
-        }
-        if dims == t.dims {
-            if shape != t.shape {
-                return Err(format!(
-                    "broadcast shape mismatch {:?} vs {:?} for dims {dims:?}",
-                    shape, t.shape
-                ));
-            }
-            continue;
-        }
-        if !has_distinct_dims(&dims) || !has_distinct_dims(&t.dims) {
-            return Err(format!(
-                "cannot broadcast repeated-axis dims {dims:?} with {:?}",
-                t.dims
-            ));
-        }
-        if dims.len() == t.dims.len() {
-            return Err(format!(
-                "transposed or incompatible dims {dims:?} and {:?} cannot be implicitly zipped",
-                t.dims
-            ));
-        }
-        if is_subsequence(&dims, &t.dims) {
-            for (&sd, &ss) in dims.iter().zip(&shape) {
-                if let Some(pos) = t.dims.iter().position(|&d| d == sd)
-                    && t.shape[pos] != ss
-                {
-                    return Err(format!(
-                        "mismatched size for dim {sd:?} ({ss} vs {}) in broadcast",
-                        t.shape[pos]
-                    ));
-                }
-            }
-            dims.clone_from(&t.dims);
-            shape.clone_from(&t.shape);
-        } else if is_subsequence(&t.dims, &dims) {
-            for (&sd, &ss) in t.dims.iter().zip(&t.shape) {
-                if let Some(pos) = dims.iter().position(|&d| d == sd)
-                    && shape[pos] != ss
-                {
-                    return Err(format!(
-                        "mismatched size for dim {sd:?} ({ss} vs {}) in broadcast",
-                        shape[pos]
-                    ));
-                }
-            }
-        } else {
-            return Err(format!(
-                "incompatible or transposed subset dims {dims:?} and {:?} in broadcast",
-                t.dims
-            ));
-        }
+    let layouts: Vec<(&[DimId], &[usize])> = tensors
+        .iter()
+        .map(|t| (t.dims.as_slice(), t.shape.as_slice()))
+        .collect();
+    broadcast_dims_nary(&layouts)
+}
+
+fn broadcast_sym_tensor(
+    t: &SymTensor,
+    out_dims: &[DimId],
+    out_shape: &[usize],
+) -> Result<SymTensor, String> {
+    if t.dims == out_dims && t.shape == out_shape {
+        return Ok(t.clone());
     }
-    Ok((dims, shape))
+    let total: usize = out_shape
+        .iter()
+        .product::<usize>()
+        .max(usize::from(out_shape.is_empty()));
+    let mut out_data = Vec::with_capacity(total);
+    for flat in 0..total {
+        out_data.push(index_broadcast(t, out_dims, out_shape, flat)?);
+    }
+    Ok(SymTensor::from_vec(
+        out_dims.to_vec(),
+        out_shape.to_vec(),
+        out_data,
+    ))
 }
 
 fn index_broadcast(
@@ -5092,11 +5083,14 @@ fn index_broadcast(
     let out_strides = row_major_strides(out_shape);
     let t_strides = row_major_strides(&t.shape);
     let mut t_flat = 0usize;
+    let mut cursor = 0usize;
     for (t_ax, &td) in t.dims.iter().enumerate() {
-        let out_ax = out_dims
+        let rel = out_dims[cursor..]
             .iter()
             .position(|&od| od == td)
             .ok_or_else(|| format!("broadcast dim {td:?} missing from output"))?;
+        let out_ax = cursor + rel;
+        cursor = out_ax + 1;
         let coord = (flat / out_strides[out_ax]) % out_shape[out_ax];
         t_flat += coord * t_strides[t_ax];
     }
