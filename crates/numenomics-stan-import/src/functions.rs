@@ -90,10 +90,8 @@ pub(crate) fn call(name: &str, args: Vec<Expr>, need: Need) -> Res<Expr> {
             Expr::map("log_mix", vec![p, a, b])
         }
         "log_sum_exp" if args.len() == 2 => {
-            // a + log(1 + exp(b - a))
             let [a, b] = take(name, args)?;
-            let diff = Expr::bin(BinOp::Sub, b, a.clone())?;
-            Expr::bin(BinOp::Add, a, Expr::map1("log1p_exp", diff))
+            Expr::map("log_add_exp", vec![a, b])
         }
         "sum" | "prod" | "mean" | "max" | "min" | "log_sum_exp" => {
             let [x] = take(name, args)?;

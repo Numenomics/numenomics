@@ -361,7 +361,11 @@ model lv_builtin[seq Time, seq State = 2, seq Param = 4](
         RefInterpreter::new(&builtin_lv).eval_log_density(&lv_data, &lv_params),
         "lv_builtin",
     );
-    assert_close(lp_user, lp_builtin, 1e-10, "LV user vs built-in logp");
+    // Built-in `ode_rk45_lotka_volterra` uses the Boost/Stan coupled-sensitivity controller
+    // (`solve_dopri5_boost`) to match CompiledDensity/Stan step-for-step, whereas user symbolic
+    // `ode_rk45` uses the scale-aware controller (`solve_dopri5`); at default `rtol = 1e-10` over
+    // `t = 0..12` the two independent RK45 controllers agree to ~1e-8.
+    assert_close(lp_user, lp_builtin, 1e-7, "LV user vs built-in logp");
 
     let traj_user = &RefInterpreter::new(&user_lv)
         .eval_emits(&lv_data, &lv_params)
@@ -370,7 +374,7 @@ model lv_builtin[seq Time, seq State = 2, seq Param = 4](
         .eval_emits(&lv_data, &lv_params)
         .expect("builtin lv emits")["traj"];
     for (i, (&u, &b)) in traj_user.iter().zip(traj_builtin).enumerate() {
-        assert_close(u, b, 1e-10, &format!("LV user vs built-in traj[{i}]"));
+        assert_close(u, b, 1e-7, &format!("LV user vs built-in traj[{i}]"));
     }
 
     // Stiff 2-pool ODE (`k1 / k2 = 1000`): user symbolic `ode_bdf` vs exact matrix exponential
@@ -577,4 +581,58 @@ model commented_model[Obs](
     let m_plain = compile_source(uncommented, &reg, Some("commented_model")).expect("plain");
     assert_eq!(m_orig.content_hash(), m_fmt.content_hash());
     assert_eq!(m_orig.content_hash(), m_plain.content_hash());
+}
+
+#[test]
+fn user_ode_rk45_fast_log_decay_uses_scale_aware_initial_step() {
+    // Regression: `y' = -10 * y * log(y)` with `y0 = 4` has initial slope `-55.45`;
+    // a fixed `h0 = 0.1` step overshoots to `y < 0` on stage 2 and hits `log` DomainError,
+    // whereas scale-aware DOPRI5 succeeds and matches exact `y(t) = exp(ln(4) * exp(-10 t))`.
+    let reg = ModuleRegistry::new();
+    let src = r"
+model fast_log_decay[seq Time, seq State = 1](
+    y_init: real[State],
+    t0: real,
+    ts: real[Time],
+    y: real[Time, State]
+) {
+    sigma: positive ~ exponential(1.0)
+    sol = ode_rk45(y_init, t0, ts) with |t, state| { vec_like(state, -10.0 * state[0] * log(state[0])) }
+    plate i in Time {
+        plate s in State {
+            observe y[i, s] ~ normal(sol[i, s], sigma)
+        }
+    }
+    emit traj = sol
+}
+";
+    let model = check_roundtrip_and_compile(src, &reg, Some("fast_log_decay"));
+    let ts = vec![0.05, 0.1, 0.25, 0.5, 1.0];
+    let data = DataEnv {
+        dim_sizes: BTreeMap::from([("Time".into(), ts.len())]),
+        reals: BTreeMap::from([
+            ("y_init".into(), vec![4.0]),
+            ("t0".into(), vec![0.0]),
+            ("ts".into(), ts.clone()),
+            ("y".into(), vec![1.5; ts.len()]),
+        ]),
+        ints: BTreeMap::new(),
+    };
+    let params = ParamEnv {
+        reals: BTreeMap::from([("sigma".into(), vec![0.2])]),
+        discrete: BTreeMap::new(),
+    };
+    let interp = RefInterpreter::new(&model);
+    let lp = expect_finite(interp.eval_log_density(&data, &params), "fast_log_decay");
+    assert!(lp.is_finite());
+    let traj = &interp.eval_emits(&data, &params).expect("emits")["traj"];
+    for (i, (&got, &t)) in traj.iter().zip(&ts).enumerate() {
+        let exact = (4.0_f64.ln() * (-10.0 * t).exp()).exp();
+        assert_close(
+            got,
+            exact,
+            1e-8,
+            &format!("fast_log_decay traj[{i}] at t={t}"),
+        );
+    }
 }

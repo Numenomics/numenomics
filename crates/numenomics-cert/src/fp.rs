@@ -365,6 +365,7 @@ fn is_real_expr(d: &Density<Constrained>, expr: ExprId) -> bool {
     is_real_expr_depth(d, expr, &shadowed, d.exprs.len() + 1)
 }
 
+#[allow(clippy::too_many_lines)]
 fn is_real_expr_depth(
     d: &Density<Constrained>,
     expr: ExprId,
@@ -436,6 +437,7 @@ fn is_real_expr_depth(
             | MapOp::CauchitInv
             | MapOp::CloglogInv
             | MapOp::TanHalfInv
+            | MapOp::LogAddExp
             | MapOp::LogDiffExp
             | MapOp::LogMix => true,
             MapOp::Neg | MapOp::Abs | MapOp::Square | MapOp::Relu | MapOp::Expand(_) => {

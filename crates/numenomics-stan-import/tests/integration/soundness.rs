@@ -2106,3 +2106,36 @@ model {
     });
     assert_same_density(&imported, &DataEnv::new(), &points);
 }
+
+#[test]
+fn two_arg_log_sum_exp_emits_log_add_exp_and_matches_stan() {
+    let stan = r"
+parameters {
+  real a;
+  real b;
+}
+model {
+  a ~ std_normal();
+  b ~ std_normal();
+  target += log_sum_exp(a, b);
+}
+";
+    let imported = import(stan);
+    assert!(
+        imported.num_source.contains("log_add_exp("),
+        "expected 2-arg Stan log_sum_exp(a, b) to emit log_add_exp(a, b), got:\n{}",
+        imported.num_source
+    );
+    let points = [(0.3_f64, -1.2_f64), (1000.0, 1000.0), (-1000.0, -1000.0)].map(|(a, b)| {
+        let m = a.max(b);
+        let lae = m + (-(a - b).abs()).exp().ln_1p();
+        let lp = std_normal(a) + std_normal(b) + lae;
+        (
+            ParamEnv::new()
+                .with_reals("a", vec![a])
+                .with_reals("b", vec![b]),
+            lp,
+        )
+    });
+    assert_same_density(&imported, &DataEnv::new(), &points);
+}

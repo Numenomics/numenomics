@@ -153,6 +153,8 @@ pub enum MapOp {
     CloglogInv,
     /// Inverse tangent-half circular link `2 * atan(x)`.
     TanHalfInv,
+    /// Numerically stable `ln(exp(a) + exp(b))`.
+    LogAddExp,
     /// Numerically stable `ln(exp(a) - exp(b))` for `a >= b`.
     LogDiffExp,
     /// Numerically stable `ln(p * exp(lp1) + (1 - p) * exp(lp2))`.
@@ -205,6 +207,7 @@ impl MapOp {
             | Self::Ne
             | Self::And
             | Self::Or
+            | Self::LogAddExp
             | Self::LogDiffExp => 2,
             Self::Select | Self::LogMix => 3,
         }
@@ -260,6 +263,7 @@ impl MapOp {
             Self::TanHalfInv => 41,
             Self::LogDiffExp => 42,
             Self::LogMix => 43,
+            Self::LogAddExp => 44,
         };
         enc.write_tag(tag);
     }
