@@ -943,6 +943,9 @@ impl FgLowerCtx<'_> {
         }
         if let MapOp::Expand(dim) = op {
             let src = self.lower_expr(args[0])?;
+            if src.dims.contains(&dim) {
+                return Ok(src);
+            }
             let sz = self.dim_sizes[&dim];
             let mut dims = src.dims.clone();
             dims.push(dim);
@@ -976,17 +979,44 @@ impl FgLowerCtx<'_> {
             let val = match op {
                 MapOp::Neg => fg_un(elems[0].clone(), |x| -x),
                 MapOp::Exp => fg_un(elems[0].clone(), Expr::exp),
-                MapOp::Log => fg_un(elems[0].clone(), Expr::ln),
-                MapOp::Log1p => fg_un(elems[0].clone(), |x| x.apply(UnOp::Ln1p)),
+                MapOp::Log => fg_un(elems[0].clone(), |x| {
+                    if x.as_const().is_some_and(|c| c > 0.0 && c.is_finite()) {
+                        x.ln()
+                    } else {
+                        x.clone().apply(UnOp::AssertPosFinite) + x.ln()
+                    }
+                }),
+                MapOp::Log1p => fg_un(elems[0].clone(), |x| {
+                    if x.as_const().is_some_and(|c| c > -1.0 && c.is_finite()) {
+                        x.apply(UnOp::Ln1p)
+                    } else {
+                        (Expr::c(1.0) + x.clone()).apply(UnOp::AssertPosFinite)
+                            + x.apply(UnOp::Ln1p)
+                    }
+                }),
                 MapOp::Sqrt => fg_un(elems[0].clone(), Expr::sqrt),
                 MapOp::Abs => fg_un(elems[0].clone(), Expr::abs),
                 MapOp::Tanh => fg_un(elems[0].clone(), |x| {
-                    Expr::c(2.0) * (Expr::c(2.0) * x).sigmoid() - Expr::c(1.0)
+                    let x_fin = if x.as_const().is_some_and(f64::is_finite) {
+                        x
+                    } else {
+                        assert_finite_expr(x.clone()) + x
+                    };
+                    Expr::c(2.0) * (Expr::c(2.0) * x_fin).sigmoid() - Expr::c(1.0)
                 }),
                 MapOp::Sigmoid => fg_un(elems[0].clone(), Expr::sigmoid),
                 MapOp::Softplus | MapOp::Log1pExp => fg_un(elems[0].clone(), Expr::softplus),
                 MapOp::Logit => fg_un(elems[0].clone(), |x| {
-                    x.clone().ln() - (-x).apply(UnOp::Ln1p)
+                    if x.as_const()
+                        .is_some_and(|c| c > 0.0 && c < 1.0 && c.is_finite())
+                    {
+                        x.clone().ln() - (-x).apply(UnOp::Ln1p)
+                    } else {
+                        x.clone().apply(UnOp::AssertPosFinite)
+                            + (Expr::c(1.0) - x.clone()).apply(UnOp::AssertPosFinite)
+                            + x.clone().ln()
+                            - (-x).apply(UnOp::Ln1p)
+                    }
                 }),
                 MapOp::Sin => fg_un(elems[0].clone(), |x| x.apply(UnOp::Sin)),
                 MapOp::Cos => fg_un(elems[0].clone(), |x| x.apply(UnOp::Cos)),
@@ -995,10 +1025,24 @@ impl FgLowerCtx<'_> {
                     fg_un(elems[0].clone(), |x| Expr::c(2.0) * x.apply(UnOp::Atan))
                 }
                 MapOp::Square => fg_un(elems[0].clone(), Expr::square),
-                MapOp::Inv => fg_un(elems[0].clone(), Expr::recip),
+                MapOp::Inv => fg_un(elems[0].clone(), |x| {
+                    if let Some(c) = x.as_const() {
+                        let r = 1.0 / c;
+                        if c != 0.0 && c.is_finite() && r.is_finite() {
+                            Expr::c(r)
+                        } else {
+                            Expr::c(f64::NAN)
+                        }
+                    } else {
+                        let q = x.clone().recip();
+                        x.abs().apply(UnOp::AssertPosFinite) + assert_finite_expr(q.clone()) + q
+                    }
+                }),
                 MapOp::Relu => fg_un(elems[0].clone(), |x| x.fmax(Expr::c(0.0))),
                 MapOp::Expm1 => fg_un(elems[0].clone(), |x| x.apply(UnOp::Expm1)),
-                MapOp::Lgamma => fg_un(elems[0].clone(), |x| x.apply(UnOp::Lgamma)),
+                MapOp::Lgamma => fg_un(elems[0].clone(), |x| {
+                    x.clone().apply(UnOp::AssertPosFinite) + x.apply(UnOp::Lgamma)
+                }),
                 MapOp::NormalCdf => fg_un(elems[0].clone(), |x| x.normal_lcdf().exp()),
                 MapOp::PhiApprox => fg_un(elems[0].clone(), |x| {
                     (Expr::c(0.07056) * x.clone().powi(3) + Expr::c(1.5976) * x).sigmoid()
@@ -1013,7 +1057,24 @@ impl FgLowerCtx<'_> {
                         a * b
                     }
                 }),
-                MapOp::Div => fg_bin(elems[0].clone(), elems[1].clone(), |a, b| a / b),
+                MapOp::Div => fg_bin(elems[0].clone(), elems[1].clone(), |a, b| {
+                    if let (Some(ca), Some(cb)) = (a.as_const(), b.as_const()) {
+                        let q = ca / cb;
+                        if ca.is_finite() && cb != 0.0 && cb.is_finite() && q.is_finite() {
+                            Expr::c(q)
+                        } else {
+                            Expr::c(f64::NAN)
+                        }
+                    } else {
+                        let q = a / b.clone();
+                        let guard = if b.as_const().is_some_and(|c| c != 0.0 && c.is_finite()) {
+                            assert_finite_expr(q.clone())
+                        } else {
+                            b.abs().apply(UnOp::AssertPosFinite) + assert_finite_expr(q.clone())
+                        };
+                        guard + q
+                    }
+                }),
                 MapOp::Pow => fg_bin(elems[0].clone(), elems[1].clone(), |a, b| {
                     if let (Some(av), Some(bv)) = (a.as_const(), b.as_const()) {
                         Expr::c(av.powf(bv))
@@ -1274,19 +1335,26 @@ impl FgLowerCtx<'_> {
             self.has_log_sum_exp = true;
         }
         let src = self.lower_expr(arg)?;
-        let red_set: BTreeSet<DimId> = reduce_dims.iter().copied().collect();
+        let mut red_remaining: Vec<DimId> = reduce_dims.to_vec();
         let mut kept_axes = Vec::new();
         let mut out_dims = Vec::new();
         let mut out_shape = Vec::new();
         let mut red_count = 1usize;
         for (ax, (&d, &s)) in src.dims.iter().zip(&src.shape).enumerate() {
-            if red_set.contains(&d) {
+            if let Some(pos) = red_remaining.iter().position(|&rd| rd == d) {
+                red_remaining.remove(pos);
                 red_count *= s;
             } else {
                 kept_axes.push(ax);
                 out_dims.push(d);
                 out_shape.push(s);
             }
+        }
+        if !red_remaining.is_empty() {
+            return Err(format!(
+                "cannot reduce dims {red_remaining:?} missing from {:?}",
+                src.dims
+            ));
         }
         let out_total: usize = out_shape
             .iter()
@@ -2004,6 +2072,10 @@ fn collapse_tensor_to_opaque(t: &FgTensor) -> FgTensor {
         })
         .collect();
     FgTensor::from_vec(t.dims.clone(), t.shape.clone(), data)
+}
+
+fn assert_finite_expr(e: Expr) -> Expr {
+    (e.abs() + Expr::c(1.0)).apply(UnOp::AssertPosFinite)
 }
 
 fn fg_un(v: FgVal, f: impl FnOnce(Expr) -> Expr) -> FgVal {

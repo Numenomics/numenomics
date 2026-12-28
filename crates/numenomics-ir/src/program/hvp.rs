@@ -96,10 +96,16 @@ impl Program {
                         let ia = index_pos(a, k);
                         let va = sc.vals[ia];
                         let da = sc.d_vals[ia];
-                        let vi = apply_un(*op, &va);
-                        let (d1, _) = un_derivs_1_2(*op, va, vi);
-                        sc.vals[out_s + k] = vi;
-                        sc.d_vals[out_s + k] = if da == 0.0 { 0.0 } else { d1 * da };
+                        if *op == UnOp::AssertPosFinite {
+                            let ok = va > 0.0 && va.is_finite();
+                            sc.vals[out_s + k] = if ok { 0.0 } else { f64::NAN };
+                            sc.d_vals[out_s + k] = if ok && !da.is_nan() { 0.0 } else { f64::NAN };
+                        } else {
+                            let vi = apply_un(*op, &va);
+                            let (d1, _) = un_derivs_1_2(*op, va, vi);
+                            sc.vals[out_s + k] = vi;
+                            sc.d_vals[out_s + k] = if da == 0.0 { 0.0 } else { d1 * da };
+                        }
                     }
                 }
                 Op::Tanh(a) => {
@@ -141,10 +147,16 @@ impl Program {
                         let (va, da) = (sc.vals[ia], sc.d_vals[ia]);
                         match s.op {
                             OpKind::Un(op) => {
-                                let vi = apply_un(op, &va);
-                                let (d1, _) = un_derivs_1_2(op, va, vi);
-                                sc.vals[at] = vi;
-                                sc.d_vals[at] = if da == 0.0 { 0.0 } else { d1 * da };
+                                if op == UnOp::AssertPosFinite {
+                                    let ok = va > 0.0 && va.is_finite();
+                                    sc.vals[at] = if ok { 0.0 } else { f64::NAN };
+                                    sc.d_vals[at] = if ok && !da.is_nan() { 0.0 } else { f64::NAN };
+                                } else {
+                                    let vi = apply_un(op, &va);
+                                    let (d1, _) = un_derivs_1_2(op, va, vi);
+                                    sc.vals[at] = vi;
+                                    sc.d_vals[at] = if da == 0.0 { 0.0 } else { d1 * da };
+                                }
                             }
                             OpKind::Tanh => {
                                 let t = va.tanh();
@@ -265,6 +277,12 @@ impl Program {
                         }
                         let ia = index_pos(a, k);
                         let (va, da) = (sc.vals[ia], sc.d_vals[ia]);
+                        if *op == UnOp::AssertPosFinite {
+                            if !(va > 0.0 && va.is_finite()) || da.is_nan() {
+                                sc.d_adj[ia] = f64::NAN;
+                            }
+                            continue;
+                        }
                         let vi = sc.vals[out_s + k];
                         let (d1, d2) = un_derivs_1_2(*op, va, vi);
                         if g == 0.0 {
@@ -338,6 +356,12 @@ impl Program {
                         let (va, da) = (sc.vals[ia], sc.d_vals[ia]);
                         match s.op {
                             OpKind::Un(op) => {
+                                if op == UnOp::AssertPosFinite {
+                                    if !(va > 0.0 && va.is_finite()) || da.is_nan() {
+                                        sc.d_adj[ia] = f64::NAN;
+                                    }
+                                    continue;
+                                }
                                 let (d1, d2) = un_derivs_1_2(op, va, sc.vals[at]);
                                 if g == 0.0 {
                                     sc.d_adj[ia] += dg * d1;
@@ -671,9 +695,11 @@ fn bin_derivs_1_2(op: BinOp, a: f64, b: f64) -> (f64, f64, f64, f64, f64) {
         BinOp::Mul => (b, a, 0.0, 1.0, 0.0),
         BinOp::Div => {
             let inv = b.recip();
-            let q = a * inv;
+            let q = a / b;
+            let fb = -(q / b);
             let inv2 = inv * inv;
-            (inv, -q * inv, 0.0, -inv2, 2.0 * q * inv2)
+            let fbb = -2.0 * (fb / b);
+            (inv, fb, 0.0, -inv2, fbb)
         }
         BinOp::LogAddExp => {
             let (pa, pb) = bin_derivatives(BinOp::LogAddExp, a, b);
@@ -1275,3 +1301,6 @@ fn array_map_vjp_pair_hvp(
         _ => unreachable!("unsupported pair ArrayMap passed supports_hvp check"),
     }
 }
+
+#[cfg(test)]
+mod ieee754_matrix;

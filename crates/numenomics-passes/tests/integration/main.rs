@@ -1,9 +1,11 @@
 //! Consolidated integration test suite (single binary to eliminate redundant
 //! LLVM codegen, linking, and target/ disk bloat across test targets).
 
+mod differential_fuzzer;
 mod fp_stabilize;
 mod golden_corpus;
 mod hmm_marginal;
+mod ieee754_ref_matrix;
 mod issue_216;
 mod issue_241;
 mod pass4_multi_obs_masked;

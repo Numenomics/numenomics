@@ -30,12 +30,23 @@ pub fn log_sum_exp(xs: &[f64]) -> f64 {
     if xs.is_empty() {
         return f64::NEG_INFINITY;
     }
-    let m = xs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let (mut max_idx, mut m) = (0, xs[0]);
+    for (i, &x) in xs.iter().enumerate().skip(1) {
+        if x > m || x.is_nan() {
+            max_idx = i;
+            m = x;
+        }
+    }
     if !m.is_finite() {
         return m;
     }
-    let s: f64 = xs.iter().map(|&x| (x - m).exp()).sum();
-    m + s.ln()
+    let mut s_rest = 0.0;
+    for (i, &x) in xs.iter().enumerate() {
+        if i != max_idx {
+            s_rest += (x - m).exp();
+        }
+    }
+    m + s_rest.ln_1p()
 }
 
 /// Numerically stable `log(1 + exp(x))`.
@@ -74,6 +85,9 @@ pub fn lgamma(z: f64) -> f64 {
         9.984_369_578_019_571_6e-6,
         1.505_632_735_149_311_6e-7,
     ];
+    if (z - 1.0).abs() == 0.0 || (z - 2.0).abs() == 0.0 {
+        return 0.0;
+    }
     if z < 0.5 {
         // Reflection formula: Γ(z)Γ(1-z) = π / sin(πz)
         let sin_val = (PI * z).sin();

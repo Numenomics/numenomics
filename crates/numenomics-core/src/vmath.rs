@@ -2376,6 +2376,9 @@ pub fn sum_product(x: &[f64], k: Operand) -> f64 {
 }
 
 #[cfg(test)]
+mod ieee754_matrix;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

@@ -190,6 +190,22 @@ pub struct CompiledDensityStats {
     pub reduced_rows: usize,
 }
 
+/// Summary of conditional-branch compilation (`CondBranch` / `CondBranchBatch`) inside a
+/// [`CompiledDensity`], including capture counts and sub-program operation counts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CondBranchSummary {
+    /// Number of fused `CondBranchBatch` operations.
+    pub batch_count: usize,
+    /// Maximum lane count across all `CondBranchBatch` operations.
+    pub max_batch_lanes: usize,
+    /// Number of unfused scalar `CondBranch` operations.
+    pub scalar_count: usize,
+    /// Maximum number of captured values across all `CondBranch` and `CondBranchBatch` ops.
+    pub max_captured: usize,
+    /// Total scalar operations inside all `then` and `else` branch sub-programs.
+    pub total_branch_operations: usize,
+}
+
 /// Reusable buffers of [`CompiledDensity`]; one per thread. A buffer fits any density.
 #[derive(Clone, Debug, Default)]
 pub struct DensityScratch {
@@ -253,12 +269,28 @@ impl CompiledDensity {
         self.stats
     }
 
+    /// Total value slots in the compiled straight-line program.
+    #[must_use]
+    pub const fn program_n_vals(&self) -> usize {
+        self.program.n_vals()
+    }
+
+    /// Summary of conditional branch fusion, captures, and branch sub-program sizes.
+    #[must_use]
+    pub fn cond_branch_summary(&self) -> CondBranchSummary {
+        self.program.cond_branch_summary()
+    }
+
     /// Log-density at `theta`; `-inf` outside the support or where it is not finite.
     ///
     /// # Panics
     /// Panics if `theta.len() != dim()`.
     #[must_use]
     pub fn log_density(&self, theta: &[f64], scratch: &mut DensityScratch) -> f64 {
+        assert_eq!(theta.len(), self.dim);
+        if !simd::all_finite(theta) {
+            return f64::NEG_INFINITY;
+        }
         let lj = self.forward::<false>(theta, scratch);
         finite_or_rejected(self.objective::<false>(lj, scratch))
     }
@@ -274,7 +306,12 @@ impl CompiledDensity {
         grad: &mut [f64],
         scratch: &mut DensityScratch,
     ) -> f64 {
+        assert_eq!(theta.len(), self.dim);
         assert_eq!(grad.len(), self.dim);
+        if !simd::all_finite(theta) {
+            grad.fill(0.0);
+            return f64::NEG_INFINITY;
+        }
         let lj = self.forward::<true>(theta, scratch);
         self.program.clear_adjoints(&mut scratch.program);
         let value = finite_or_rejected(self.objective::<true>(lj, scratch));

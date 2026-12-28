@@ -1036,6 +1036,12 @@ struct LowerCtx<'a> {
     /// so branches capture only the single element slot instead of the entire array `x`.
     expr_overrides: BTreeMap<ExprId, SymTensor>,
     plate_indices: BTreeMap<DimId, usize>,
+    /// Active per-lane coordinate slices during vectorized `select` / `&&` / `||` lowering
+    /// (supports repeated axes like `[N, N]` by storing coordinates in axis order).
+    slice_dims: BTreeMap<DimId, Vec<usize>>,
+    /// Number of occurrences per dimension already pre-sliced out of captured tensors in this
+    /// isolated branch context.
+    presliced_dims: BTreeMap<DimId, usize>,
     /// Maps `var_id` -> unconstrained `Expr::slot(u)` tensor for `IntervalLogit(0, 1)` vars
     /// carrying the exact `(dims, shape)` of `vars[var_id]`, so `Beta`, `LogMix`, and `1 - a`
     /// dependent bounds stay finite at extreme `u` and match `val_t` stride-for-stride.
@@ -1148,6 +1154,8 @@ impl<'a> LowerCtx<'a> {
             vars,
             expr_overrides: BTreeMap::new(),
             plate_indices: BTreeMap::new(),
+            slice_dims: BTreeMap::new(),
+            presliced_dims: BTreeMap::new(),
             unit_u_tensors: BTreeMap::new(),
             positive_data_vars,
             unconstrained,
@@ -1478,7 +1486,7 @@ impl<'a> LowerCtx<'a> {
     #[allow(clippy::too_many_lines)]
     fn lower_expr(&mut self, id: ExprId) -> Result<SymTensor, String> {
         if let Some(pre) = self.expr_overrides.get(&id) {
-            return Ok(pre.clone());
+            return Ok(slice_sym_tensor(pre, &self.slice_dims));
         }
         let node = self
             .density
@@ -1497,38 +1505,117 @@ impl<'a> LowerCtx<'a> {
                     Ok(SymTensor::scalar(Expr::c(idx as f64)))
                 }
                 Atom::Fill { value } => {
-                    let shape: Vec<usize> = dims.iter().map(|d| self.dim_sizes[d]).collect();
+                    let out_dims = filter_sliced_dims(dims, &self.slice_dims, &self.presliced_dims);
+                    let shape: Vec<usize> = out_dims.iter().map(|d| self.dim_sizes[d]).collect();
                     let len: usize = shape
                         .iter()
                         .product::<usize>()
                         .max(usize::from(shape.is_empty()));
                     let c = Expr::c(lit_to_f64(value));
-                    Ok(SymTensor::from_vec(dims.clone(), shape, vec![c; len]))
+                    Ok(SymTensor::from_vec(out_dims, shape, vec![c; len]))
                 }
-                Atom::Ref(vid) => self
-                    .vars
-                    .get(vid)
-                    .cloned()
-                    .ok_or_else(|| format!("unresolved variable reference {vid:?}")),
+                Atom::Ref(vid) => {
+                    let t = self
+                        .vars
+                        .get(vid)
+                        .ok_or_else(|| format!("unresolved variable reference {vid:?}"))?;
+                    Ok(slice_sym_tensor(t, &self.slice_dims))
+                }
             },
-            ExprKind::Map { op, args } => self.lower_map(*op, args),
-            ExprKind::Reduce { op, arg, dims } => self.lower_reduce(*op, *arg, dims),
+            ExprKind::Map { op, args } => {
+                if matches!(
+                    op,
+                    MapOp::Not
+                        | MapOp::And
+                        | MapOp::Or
+                        | MapOp::Lt
+                        | MapOp::Le
+                        | MapOp::Gt
+                        | MapOp::Ge
+                        | MapOp::Eq
+                        | MapOp::Ne
+                ) {
+                    self.lower_bool_map(*op, args)
+                } else {
+                    self.lower_map(*op, args)
+                }
+            }
+            ExprKind::Reduce { op, arg, dims } => {
+                let saved: Vec<(DimId, Vec<usize>)> = dims
+                    .iter()
+                    .filter_map(|d| self.slice_dims.remove(d).map(|c| (*d, c)))
+                    .collect();
+                let res = self.lower_reduce(*op, *arg, dims);
+                for (d, c) in saved {
+                    self.slice_dims.insert(d, c);
+                }
+                Ok(slice_sym_tensor(&res?, &self.slice_dims))
+            }
             ExprKind::Gather {
                 source,
                 dim,
                 axis,
                 index,
-            } => self.lower_gather(*source, *dim, *axis, *index),
-            ExprKind::Contract { inputs, output } => self.lower_contract(inputs, output),
-            ExprKind::LinOp(lo) => self.lower_linop(lo),
+            } => {
+                if self.slice_dims.is_empty() {
+                    self.lower_gather(*source, *dim, *axis, *index)
+                } else {
+                    let saved = self.slice_dims.remove(dim);
+                    let src_res = self.lower_expr(*source);
+                    if let Some(c) = saved {
+                        self.slice_dims.insert(*dim, c);
+                    }
+                    let src = src_res?;
+                    let idx_t = self.lower_expr(*index)?;
+                    let gathered = gather_tensor(&src, *dim, *axis, &idx_t)?;
+                    Ok(slice_sym_tensor(&gathered, &self.slice_dims))
+                }
+            }
+            ExprKind::Contract { inputs, output } => {
+                let saved = std::mem::take(&mut self.slice_dims);
+                let res = self.lower_contract(inputs, output);
+                self.slice_dims = saved;
+                Ok(slice_sym_tensor(&res?, &self.slice_dims))
+            }
+            ExprKind::LinOp(lo) => {
+                let saved = std::mem::take(&mut self.slice_dims);
+                let res = self.lower_linop(lo);
+                self.slice_dims = saved;
+                Ok(slice_sym_tensor(&res?, &self.slice_dims))
+            }
             ExprKind::Scan {
                 seq_dim,
                 init,
                 carry_var,
                 body,
                 output,
-            } => self.lower_scan(*seq_dim, *init, *carry_var, *body, *output),
-            ExprKind::Call { kernel, args } => self.lower_call(kernel.0.as_str(), args),
+            } => {
+                let saved = std::mem::take(&mut self.slice_dims);
+                let target_step = if *output == ScanOutput::All {
+                    saved.get(seq_dim).and_then(|v| v.first().copied())
+                } else {
+                    None
+                };
+                let res = self.lower_scan(*seq_dim, *init, *carry_var, *body, *output, target_step);
+                self.slice_dims = saved;
+                let (tensor, already_sliced_seq) = res?;
+                if already_sliced_seq {
+                    let popped = pop_front_slice_dim(&mut self.slice_dims, *seq_dim);
+                    let out = slice_sym_tensor(&tensor, &self.slice_dims);
+                    if let Some(v) = popped {
+                        push_front_slice_dim(&mut self.slice_dims, *seq_dim, v);
+                    }
+                    Ok(out)
+                } else {
+                    Ok(slice_sym_tensor(&tensor, &self.slice_dims))
+                }
+            }
+            ExprKind::Call { kernel, args } => {
+                let saved = std::mem::take(&mut self.slice_dims);
+                let res = self.lower_call(kernel.0.as_str(), args);
+                self.slice_dims = saved;
+                Ok(slice_sym_tensor(&res?, &self.slice_dims))
+            }
         }
     }
 
@@ -1542,6 +1629,14 @@ impl<'a> LowerCtx<'a> {
         }
         if let MapOp::Expand(dim) = op {
             let src = self.lower_expr(args[0])?;
+            // `expand(x, dim)` is idempotent (matches `check.rs` and `RefInterpreter`):
+            // if `dim` is already present in `src` (or currently sliced/pre-sliced), it is a no-op.
+            if src.dims.contains(&dim)
+                || self.slice_dims.contains_key(&dim)
+                || self.presliced_dims.contains_key(&dim)
+            {
+                return Ok(src);
+            }
             let sz = self.dim_sizes[&dim];
             let mut dims = src.dims.clone();
             dims.push(dim);
@@ -1577,17 +1672,50 @@ impl<'a> LowerCtx<'a> {
             let e = match op {
                 MapOp::Neg => -elems[0].clone(),
                 MapOp::Exp => elems[0].clone().exp(),
-                MapOp::Log => elems[0].clone().ln(),
-                MapOp::Log1p => elems[0].clone().apply(UnOp::Ln1p),
+                MapOp::Log => {
+                    let x = elems[0].clone();
+                    if x.as_const().is_some_and(|c| c > 0.0 && c.is_finite()) {
+                        x.ln()
+                    } else {
+                        x.clone().apply(UnOp::AssertPosFinite) + x.ln()
+                    }
+                }
+                MapOp::Log1p => {
+                    let x = elems[0].clone();
+                    if x.as_const().is_some_and(|c| c > -1.0 && c.is_finite()) {
+                        x.apply(UnOp::Ln1p)
+                    } else {
+                        (Expr::c(1.0) + x.clone()).apply(UnOp::AssertPosFinite)
+                            + x.apply(UnOp::Ln1p)
+                    }
+                }
                 MapOp::Sqrt => elems[0].clone().sqrt(),
                 MapOp::Abs => elems[0].clone().abs(),
                 MapOp::Tanh => {
-                    let two_x = Expr::c(2.0) * elems[0].clone();
+                    let x = elems[0].clone();
+                    let x_fin = if x.as_const().is_some_and(f64::is_finite) {
+                        x
+                    } else {
+                        self.builder.bind(&(assert_finite_expr(x.clone()) + x))?
+                    };
+                    let two_x = Expr::c(2.0) * x_fin;
                     Expr::c(2.0) * two_x.sigmoid() - Expr::c(1.0)
                 }
                 MapOp::Sigmoid => elems[0].clone().sigmoid(),
                 MapOp::Softplus | MapOp::Log1pExp => elems[0].clone().softplus(),
-                MapOp::Logit => elems[0].clone().ln() - (-elems[0].clone()).apply(UnOp::Ln1p),
+                MapOp::Logit => {
+                    let x = elems[0].clone();
+                    if x.as_const()
+                        .is_some_and(|c| c > 0.0 && c < 1.0 && c.is_finite())
+                    {
+                        x.clone().ln() - (-x).apply(UnOp::Ln1p)
+                    } else {
+                        x.clone().apply(UnOp::AssertPosFinite)
+                            + (Expr::c(1.0) - x.clone()).apply(UnOp::AssertPosFinite)
+                            + x.clone().ln()
+                            - (-x).apply(UnOp::Ln1p)
+                    }
+                }
                 MapOp::Sin => elems[0].clone().apply(UnOp::Sin),
                 MapOp::Cos => elems[0].clone().apply(UnOp::Cos),
                 MapOp::Atan => elems[0].clone().apply(UnOp::Atan),
@@ -1601,10 +1729,26 @@ impl<'a> LowerCtx<'a> {
                 }
                 MapOp::TanHalfInv => Expr::c(2.0) * elems[0].clone().apply(UnOp::Atan),
                 MapOp::Square => elems[0].clone().square(),
-                MapOp::Inv => elems[0].clone().recip(),
+                MapOp::Inv => {
+                    let x = elems[0].clone();
+                    if let Some(c) = x.as_const() {
+                        let r = 1.0 / c;
+                        if c != 0.0 && c.is_finite() && r.is_finite() {
+                            Expr::c(r)
+                        } else {
+                            Expr::c(f64::NAN)
+                        }
+                    } else {
+                        let q = self.builder.bind(&x.clone().recip())?;
+                        x.abs().apply(UnOp::AssertPosFinite) + assert_finite_expr(q.clone()) + q
+                    }
+                }
                 MapOp::Relu => elems[0].clone().fmax(Expr::c(0.0)),
                 MapOp::Expm1 => elems[0].clone().apply(UnOp::Expm1),
-                MapOp::Lgamma => elems[0].clone().apply(UnOp::Lgamma),
+                MapOp::Lgamma => {
+                    let x = elems[0].clone();
+                    x.clone().apply(UnOp::AssertPosFinite) + x.apply(UnOp::Lgamma)
+                }
                 MapOp::NormalCdf => elems[0].clone().normal_lcdf().exp(),
                 MapOp::PhiApprox => {
                     let x = elems[0].clone();
@@ -1615,7 +1759,26 @@ impl<'a> LowerCtx<'a> {
                 MapOp::Add => elems[0].clone() + elems[1].clone(),
                 MapOp::Sub => elems[0].clone() - elems[1].clone(),
                 MapOp::Mul => elems[0].clone() * elems[1].clone(),
-                MapOp::Div => elems[0].clone() / elems[1].clone(),
+                MapOp::Div => {
+                    let a = elems[0].clone();
+                    let b = elems[1].clone();
+                    if let (Some(ca), Some(cb)) = (a.as_const(), b.as_const()) {
+                        let q = ca / cb;
+                        if ca.is_finite() && cb != 0.0 && cb.is_finite() && q.is_finite() {
+                            Expr::c(q)
+                        } else {
+                            Expr::c(f64::NAN)
+                        }
+                    } else {
+                        let q = self.builder.bind(&(a / b.clone()))?;
+                        let guard = if b.as_const().is_some_and(|c| c != 0.0 && c.is_finite()) {
+                            assert_finite_expr(q.clone())
+                        } else {
+                            b.abs().apply(UnOp::AssertPosFinite) + assert_finite_expr(q.clone())
+                        };
+                        guard + q
+                    }
+                }
                 MapOp::Pow => {
                     if let (Some(b), Some(p)) = (elems[0].as_const(), elems[1].as_const()) {
                         Expr::c(b.powf(p))
@@ -1641,39 +1804,6 @@ impl<'a> LowerCtx<'a> {
                 }
                 MapOp::LogAddExp => elems[0].clone().log_add_exp(elems[1].clone()),
                 MapOp::LogDiffExp => elems[0].clone().log_diff_exp(elems[1].clone()),
-                MapOp::Not => {
-                    let c = elems[0]
-                        .as_const()
-                        .ok_or_else(|| "dynamic boolean `Not` is not differentiable".to_owned())?;
-                    Expr::c(if c == 0.0 { 1.0 } else { 0.0 })
-                }
-                MapOp::Lt
-                | MapOp::Le
-                | MapOp::Gt
-                | MapOp::Ge
-                | MapOp::Eq
-                | MapOp::Ne
-                | MapOp::And
-                | MapOp::Or => {
-                    let a = elems[0].as_const().ok_or_else(|| {
-                        format!("comparison {op:?} outside `select` must be constant")
-                    })?;
-                    let b = elems[1].as_const().ok_or_else(|| {
-                        format!("comparison {op:?} outside `select` must be constant")
-                    })?;
-                    let res = match op {
-                        MapOp::Lt => a < b,
-                        MapOp::Le => a <= b,
-                        MapOp::Gt => a > b,
-                        MapOp::Ge => a >= b,
-                        MapOp::Eq => (a - b).abs() == 0.0,
-                        MapOp::Ne => (a - b).abs() != 0.0,
-                        MapOp::And => a != 0.0 && b != 0.0,
-                        MapOp::Or => a != 0.0 || b != 0.0,
-                        _ => unreachable!(),
-                    };
-                    Expr::c(if res { 1.0 } else { 0.0 })
-                }
                 other => {
                     return Err(format!(
                         "MapOp::{other:?} is not yet supported in CompiledDensity lowering"
@@ -2002,18 +2132,19 @@ impl<'a> LowerCtx<'a> {
         }
     }
 
-    /// Builds a pair of branch-isolated child contexts over compact captured parent slots so
-    /// operations bound inside either branch (`log`, `div`, `log_add_exp`, etc.) are emitted
-    /// solely into that branch's `CondBranch` sub-program and never execute unconditionally in
-    /// the parent program.
+    /// Builds branch-isolated child contexts collecting captures across `exprs` and
+    /// optionally pre-slicing captured tensors along `lane_slice` when no expression
+    /// reduces/gathers/scans over those dims (preserving `O(1)` captures and `CondBranchBatch`
+    /// fusion across vectorized lanes).
     #[allow(clippy::too_many_lines)]
-    fn isolated_branch_ctxs(
+    fn isolated_branch_ctxs_for(
         &self,
-        then_expr: ExprId,
-        else_expr: ExprId,
+        exprs: &[ExprId],
+        lane_slice: &BTreeMap<DimId, Vec<usize>>,
     ) -> (Vec<Expr>, Self, Self) {
-        let has_user_ode = expr_contains_user_ode(self.density, then_expr, &self.vars)
-            || expr_contains_user_ode(self.density, else_expr, &self.vars);
+        let has_user_ode = exprs
+            .iter()
+            .any(|&e| expr_contains_user_ode(self.density, e, &self.vars));
         let mut scope_vars = BTreeSet::new();
         let mut raw_overrides = BTreeMap::new();
         if has_user_ode {
@@ -2022,68 +2153,95 @@ impl<'a> LowerCtx<'a> {
             let mut shadowed_dims = BTreeSet::new();
             let mut shadowed_vars = BTreeSet::new();
             let mut visited_exprs = BTreeSet::new();
-            self.collect_branch_captures(
-                then_expr,
-                &mut shadowed_dims,
-                &mut shadowed_vars,
-                &mut visited_exprs,
-                &mut scope_vars,
-                &mut raw_overrides,
-            );
-            self.collect_branch_captures(
-                else_expr,
-                &mut shadowed_dims,
-                &mut shadowed_vars,
-                &mut visited_exprs,
-                &mut scope_vars,
-                &mut raw_overrides,
-            );
+            for &e in exprs {
+                self.collect_branch_captures(
+                    e,
+                    &mut shadowed_dims,
+                    &mut shadowed_vars,
+                    &mut visited_exprs,
+                    &mut scope_vars,
+                    &mut raw_overrides,
+                );
+            }
         }
+
+        let mut combined_slice = self.slice_dims.clone();
+        for (&d, coords) in lane_slice {
+            combined_slice.entry(d).or_default().extend(coords);
+        }
+        let can_preslice = !lane_slice.is_empty()
+            && !exprs
+                .iter()
+                .any(|&e| expr_uses_full_dims(self.density, e, lane_slice, &self.expr_overrides));
 
         let mut seen: BTreeMap<usize, usize> = BTreeMap::new();
         let mut captured: Vec<Expr> = Vec::new();
-        for t in raw_overrides.values() {
-            for e in &t.data {
+        let mut sliced_overrides = BTreeMap::new();
+        for (eid, t) in raw_overrides {
+            let st = if can_preslice {
+                slice_sym_tensor(&t, lane_slice)
+            } else {
+                t
+            };
+            for e in &st.data {
                 collect_expr_slots(e, &mut seen, &mut captured);
             }
+            sliced_overrides.insert(eid, st);
         }
+        let mut sliced_vars = BTreeMap::new();
+        let mut sliced_unit_u = BTreeMap::new();
         for &vid in &scope_vars {
             if let Some(t) = self.vars.get(&vid) {
-                for e in &t.data {
+                let st = if can_preslice {
+                    slice_sym_tensor(t, lane_slice)
+                } else {
+                    t.clone()
+                };
+                for e in &st.data {
                     collect_expr_slots(e, &mut seen, &mut captured);
                 }
+                sliced_vars.insert(vid, st);
             }
             if let Some(ut) = self.unit_u_tensors.get(&vid) {
-                for e in &ut.data {
+                let st = if can_preslice {
+                    slice_sym_tensor(ut, lane_slice)
+                } else {
+                    ut.clone()
+                };
+                for e in &st.data {
                     collect_expr_slots(e, &mut seen, &mut captured);
                 }
+                sliced_unit_u.insert(vid, st);
             }
         }
 
         let mut remapped_overrides = BTreeMap::new();
-        for (eid, t) in raw_overrides {
+        for (eid, t) in sliced_overrides {
             let data = t.data.iter().map(|e| remap_expr_slots(e, &seen)).collect();
             remapped_overrides.insert(eid, SymTensor::from_vec(t.dims, t.shape, data));
         }
         let mut remapped_vars = BTreeMap::new();
+        for (vid, t) in sliced_vars {
+            let data = t.data.iter().map(|e| remap_expr_slots(e, &seen)).collect();
+            remapped_vars.insert(vid, SymTensor::from_vec(t.dims, t.shape, data));
+        }
         let mut remapped_unit_u = BTreeMap::new();
-        for &vid in &scope_vars {
-            if let Some(t) = self.vars.get(&vid) {
-                let data = t.data.iter().map(|e| remap_expr_slots(e, &seen)).collect();
-                remapped_vars.insert(
-                    vid,
-                    SymTensor::from_vec(t.dims.clone(), t.shape.clone(), data),
-                );
-            }
-            if let Some(ut) = self.unit_u_tensors.get(&vid) {
-                let data = ut.data.iter().map(|e| remap_expr_slots(e, &seen)).collect();
-                remapped_unit_u.insert(
-                    vid,
-                    SymTensor::from_vec(ut.dims.clone(), ut.shape.clone(), data),
-                );
-            }
+        for (vid, ut) in sliced_unit_u {
+            let data = ut.data.iter().map(|e| remap_expr_slots(e, &seen)).collect();
+            remapped_unit_u.insert(vid, SymTensor::from_vec(ut.dims, ut.shape, data));
         }
 
+        let child_slice = if can_preslice {
+            self.slice_dims.clone()
+        } else {
+            combined_slice
+        };
+        let mut child_presliced = self.presliced_dims.clone();
+        if can_preslice {
+            for (&d, coords) in lane_slice {
+                *child_presliced.entry(d).or_insert(0) += coords.len();
+            }
+        }
         let n_cap = captured.len();
         let then_ctx = Self {
             density: self.density,
@@ -2093,6 +2251,8 @@ impl<'a> LowerCtx<'a> {
             vars: remapped_vars.clone(),
             expr_overrides: remapped_overrides.clone(),
             plate_indices: self.plate_indices.clone(),
+            slice_dims: child_slice.clone(),
+            presliced_dims: child_presliced.clone(),
             unit_u_tensors: remapped_unit_u.clone(),
             positive_data_vars: self.positive_data_vars.clone(),
             unconstrained: self.unconstrained,
@@ -2106,6 +2266,8 @@ impl<'a> LowerCtx<'a> {
             vars: remapped_vars,
             expr_overrides: remapped_overrides,
             plate_indices: self.plate_indices.clone(),
+            slice_dims: child_slice,
+            presliced_dims: child_presliced,
             unit_u_tensors: remapped_unit_u,
             positive_data_vars: self.positive_data_vars.clone(),
             unconstrained: self.unconstrained,
@@ -2114,32 +2276,32 @@ impl<'a> LowerCtx<'a> {
         (captured, then_ctx, else_ctx)
     }
 
-    fn lower_branch_or_oob_nan(
-        &self,
+    fn infer_sliced_dims_shape(&self, expr_id: ExprId) -> Result<(Vec<DimId>, Vec<usize>), String> {
+        let raw_dims = numenomics_model::infer_expr_dims(&self.density.exprs, expr_id, &|vid| {
+            self.var_static_dims(vid)
+        })?;
+        let dims = filter_sliced_dims(&raw_dims, &self.slice_dims, &self.presliced_dims);
+        let shape = dims
+            .iter()
+            .map(|d| {
+                self.dim_sizes
+                    .get(d)
+                    .copied()
+                    .ok_or_else(|| format!("unbound dim {d:?} in select branch"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok((dims, shape))
+    }
+
+    fn lower_expr_or_oob(
         branch_ctx: &mut Self,
-        branch_id: ExprId,
+        expr_id: ExprId,
         n_cap: usize,
     ) -> Result<SymTensor, String> {
-        match branch_ctx.lower_expr(branch_id) {
+        match branch_ctx.lower_expr(expr_id) {
             Ok(t) => Ok(t),
             Err(err) if is_gather_oob_error(&err) => {
-                // Static out-of-bounds gather inside a dynamic `select` branch: emit a `NaN`
-                // sub-program of the branch's static shape so an untaken OOB branch never fails
-                // bind, while taking it at runtime yields `NaN` -> `OutsideSupport` (matching
-                // `RefInterpreter`).
-                let dims =
-                    numenomics_model::infer_expr_dims(&self.density.exprs, branch_id, &|vid| {
-                        self.var_static_dims(vid)
-                    })?;
-                let shape = dims
-                    .iter()
-                    .map(|d| {
-                        self.dim_sizes
-                            .get(d)
-                            .copied()
-                            .ok_or_else(|| format!("unbound dim {d:?} in select branch"))
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
+                let (dims, shape) = branch_ctx.infer_sliced_dims_shape(expr_id)?;
                 let total: usize = shape
                     .iter()
                     .product::<usize>()
@@ -2155,104 +2317,497 @@ impl<'a> LowerCtx<'a> {
         }
     }
 
+    /// Recognizes a direct (or negated) comparison `a <op> b` that is dynamic, returning
+    /// `(cmp, lhs_tensor, rhs_tensor)` so `select` and `&&`/`||` can branch directly on
+    /// `(lhs, rhs)` without allocating an intermediate `{0, 1}` boolean slot.
+    fn try_direct_dynamic_cmp(
+        &mut self,
+        expr_id: ExprId,
+    ) -> Result<Option<(BranchCmp, SymTensor, SymTensor)>, String> {
+        if self.expr_overrides.contains_key(&expr_id) {
+            return Ok(None);
+        }
+        let Some(node) = self.density.exprs.get(expr_id) else {
+            return Ok(None);
+        };
+        let (cmp, lhs_id, rhs_id) = match &node.kind {
+            ExprKind::Map { op, args } if args.len() == 2 => {
+                let Some(cmp) = map_op_to_branch_cmp(*op) else {
+                    return Ok(None);
+                };
+                (cmp, args[0], args[1])
+            }
+            ExprKind::Map {
+                op: MapOp::Not,
+                args,
+            } if args.len() == 1 && !self.expr_overrides.contains_key(&args[0]) => {
+                let Some(ExprKind::Map {
+                    op: inner_op,
+                    args: inner_args,
+                }) = self.density.exprs.get(args[0]).map(|n| &n.kind)
+                else {
+                    return Ok(None);
+                };
+                let Some(inner_cmp) = map_op_to_branch_cmp(*inner_op) else {
+                    return Ok(None);
+                };
+                if inner_args.len() != 2 {
+                    return Ok(None);
+                }
+                (invert_branch_cmp(inner_cmp), inner_args[0], inner_args[1])
+            }
+            _ => return Ok(None),
+        };
+        let lhs_raw = self.lower_expr(lhs_id)?;
+        let rhs_raw = self.lower_expr(rhs_id)?;
+        if lhs_raw.data.iter().all(|e| e.as_const().is_some())
+            && rhs_raw.data.iter().all(|e| e.as_const().is_some())
+        {
+            return Ok(None);
+        }
+        let lhs_t = self.guard_cmp_tensor_finite(lhs_id, lhs_raw)?;
+        let rhs_t = self.guard_cmp_tensor_finite(rhs_id, rhs_raw)?;
+        Ok(Some((cmp, lhs_t, rhs_t)))
+    }
+
+    /// Converts non-finite (`±inf`) comparison operands from potentially overflowing/faulting
+    /// user expressions (e.g. `log(0.0) = -inf`, `1/0 = +inf`) into `NaN` so user-level
+    /// comparisons match `RefInterpreter` instead of treating `-inf > -10` as `false`.
+    fn guard_cmp_tensor_finite(
+        &mut self,
+        expr_id: ExprId,
+        mut t: SymTensor,
+    ) -> Result<SymTensor, String> {
+        if expr_is_always_finite_cmp_operand(self.density, expr_id) {
+            return Ok(t);
+        }
+        for e in &mut t.data {
+            if let Some(c) = e.as_const() {
+                if !c.is_finite() {
+                    *e = Expr::c(f64::NAN);
+                }
+            } else {
+                let bound = self.builder.bind(e)?;
+                *e = assert_finite_expr(bound.clone()) + bound;
+            }
+        }
+        Ok(t)
+    }
+
+    fn lower_bool_map(&mut self, op: MapOp, args: &[ExprId]) -> Result<SymTensor, String> {
+        match op {
+            MapOp::Not => {
+                if args.len() != 1 {
+                    return Err("`Not` expects 1 argument".into());
+                }
+                let inner = self.lower_expr(args[0])?;
+                let mut data = Vec::with_capacity(inner.data.len());
+                for e in inner.data {
+                    if let Some(c) = e.as_const() {
+                        data.push(Expr::c(if c.is_nan() {
+                            f64::NAN
+                        } else if c == 0.0 {
+                            1.0
+                        } else {
+                            0.0
+                        }));
+                    } else {
+                        data.push(self.builder.bind(&(Expr::c(1.0) - e))?);
+                    }
+                }
+                Ok(SymTensor::from_vec(inner.dims, inner.shape, data))
+            }
+            MapOp::And | MapOp::Or => {
+                if args.len() != 2 {
+                    return Err(format!("`{op:?}` expects 2 arguments"));
+                }
+                self.lower_short_circuit_bool(op, args[0], args[1])
+            }
+            _ => {
+                let cmp = map_op_to_branch_cmp(op)
+                    .ok_or_else(|| format!("unsupported boolean MapOp {op:?}"))?;
+                if args.len() != 2 {
+                    return Err(format!("comparison `{op:?}` expects 2 arguments"));
+                }
+                let lhs_raw = self.lower_expr(args[0])?;
+                let rhs_raw = self.lower_expr(args[1])?;
+                let lhs = self.guard_cmp_tensor_finite(args[0], lhs_raw)?;
+                let rhs = self.guard_cmp_tensor_finite(args[1], rhs_raw)?;
+                let (out_dims, out_shape) = zip_map_shape(&lhs, &rhs)?;
+                let total: usize = out_shape
+                    .iter()
+                    .product::<usize>()
+                    .max(usize::from(out_shape.is_empty()));
+                let mut out_data = Vec::with_capacity(total);
+                for flat in 0..total {
+                    let le = index_broadcast(&lhs, &out_dims, &out_shape, flat)?;
+                    let re = index_broadcast(&rhs, &out_dims, &out_shape, flat)?;
+                    if let (Some(a), Some(b)) = (le.as_const(), re.as_const()) {
+                        let v = if !a.is_finite() || !b.is_finite() {
+                            f64::NAN
+                        } else if eval_const_cmp(cmp, a, b) {
+                            1.0
+                        } else {
+                            0.0
+                        };
+                        out_data.push(Expr::c(v));
+                    } else {
+                        let mut out = self.builder.cond_branch(
+                            cmp,
+                            le,
+                            re,
+                            &[],
+                            &[Expr::c(1.0)],
+                            &[Expr::c(0.0)],
+                        )?;
+                        out_data.push(
+                            out.pop()
+                                .ok_or_else(|| "cond_branch returned empty output".to_owned())?,
+                        );
+                    }
+                }
+                Ok(SymTensor::from_vec(out_dims, out_shape, out_data))
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn lower_short_circuit_bool(
+        &mut self,
+        op: MapOp,
+        lhs_id: ExprId,
+        rhs_id: ExprId,
+    ) -> Result<SymTensor, String> {
+        let short_val = if op == MapOp::Or { 1.0 } else { 0.0 };
+        let (rhs_dims, rhs_shape) = self.infer_sliced_dims_shape(rhs_id)?;
+
+        // Fast path: fuse direct dynamic comparison `a <op> b` on LHS into 1 `CondBranch`
+        // (eliminating the extra comparison branch so depth-D chains emit O(D) branches).
+        if let Some((cmp, lhs_a, lhs_b)) = self.try_direct_dynamic_cmp(lhs_id)? {
+            let (cond_dims, cond_shape) = zip_map_shape(&lhs_a, &lhs_b)?;
+            let (out_dims, out_shape) =
+                broadcast_dims_nary(&[(&cond_dims, &cond_shape), (&rhs_dims, &rhs_shape)])?;
+            if cond_dims.is_empty() {
+                return self.lower_scalar_short_circuit_bool(
+                    op,
+                    cmp,
+                    lhs_a.as_scalar()?.clone(),
+                    lhs_b.as_scalar()?.clone(),
+                    rhs_id,
+                    out_dims,
+                    out_shape,
+                );
+            }
+            return self.lower_dynamic_vector_bool_isolated(
+                op,
+                cmp,
+                &lhs_a,
+                &lhs_b,
+                &cond_dims,
+                &cond_shape,
+                rhs_id,
+                out_dims,
+                out_shape,
+            );
+        }
+
+        let lhs = self.lower_expr(lhs_id)?;
+        let (out_dims, out_shape) =
+            broadcast_dims_nary(&[(&lhs.dims, &lhs.shape), (&rhs_dims, &rhs_shape)])?;
+        let out_total: usize = out_shape
+            .iter()
+            .product::<usize>()
+            .max(usize::from(out_shape.is_empty()));
+
+        if lhs.data.iter().all(|e| e.as_const().is_some()) {
+            let (mut any_short, mut any_eval, mut any_nan) = (false, false, false);
+            for e in &lhs.data {
+                let c = e.as_const().unwrap_or(0.0);
+                if c.is_nan() {
+                    any_nan = true;
+                } else if (c != 0.0) == (op == MapOp::Or) {
+                    any_short = true;
+                } else {
+                    any_eval = true;
+                }
+            }
+            if !any_nan && !any_eval {
+                // Uniform short-circuit (e.g. `false && (x > 0)`): preserve full combined dims!
+                return Ok(SymTensor::from_vec(
+                    out_dims,
+                    out_shape,
+                    vec![Expr::c(short_val); out_total],
+                ));
+            }
+            if !any_nan && !any_short {
+                let rhs = self.lower_expr(rhs_id)?;
+                return broadcast_sym_tensor(&rhs, &out_dims, &out_shape);
+            }
+            if !lhs.is_scalar() {
+                return self.lower_static_mixed_vector_bool(op, &lhs, rhs_id, out_dims, out_shape);
+            }
+            if any_nan {
+                return Ok(SymTensor::from_vec(
+                    out_dims,
+                    out_shape,
+                    vec![Expr::c(f64::NAN); out_total],
+                ));
+            }
+        }
+
+        if lhs.is_scalar() {
+            return self.lower_scalar_short_circuit_bool(
+                op,
+                BranchCmp::Gt,
+                lhs.as_scalar()?.clone(),
+                Expr::c(0.5),
+                rhs_id,
+                out_dims,
+                out_shape,
+            );
+        }
+
+        let half = SymTensor::scalar(Expr::c(0.5));
+        self.lower_dynamic_vector_bool_isolated(
+            op,
+            BranchCmp::Gt,
+            &lhs,
+            &half,
+            &lhs.dims,
+            &lhs.shape,
+            rhs_id,
+            out_dims,
+            out_shape,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lower_scalar_short_circuit_bool(
+        &mut self,
+        op: MapOp,
+        cmp: BranchCmp,
+        lhs_e: Expr,
+        rhs_cmp_e: Expr,
+        rhs_id: ExprId,
+        out_dims: Vec<DimId>,
+        out_shape: Vec<usize>,
+    ) -> Result<SymTensor, String> {
+        let short_val = if op == MapOp::Or { 1.0 } else { 0.0 };
+        let out_total: usize = out_shape
+            .iter()
+            .product::<usize>()
+            .max(usize::from(out_shape.is_empty()));
+        let empty = BTreeMap::new();
+        let (captured, mut rhs_ctx, short_ctx) = self.isolated_branch_ctxs_for(&[rhs_id], &empty);
+        let n_cap = captured.len();
+        let rhs_t = Self::lower_expr_or_oob(&mut rhs_ctx, rhs_id, n_cap)?;
+        let rhs_b = broadcast_sym_tensor(&rhs_t, &out_dims, &out_shape)?;
+        let rhs_map = rhs_ctx.builder.finish_vector_map(&rhs_b.data)?;
+        let short_map = short_ctx
+            .builder
+            .finish_vector_map(&vec![Expr::c(short_val); out_total])?;
+        let (then_map, else_map) = if op == MapOp::And {
+            (rhs_map, short_map)
+        } else {
+            (short_map, rhs_map)
+        };
+        let out = self
+            .builder
+            .cond_branch_maps(cmp, lhs_e, rhs_cmp_e, &captured, then_map, else_map)?;
+        Ok(SymTensor::from_vec(out_dims, out_shape, out))
+    }
+
+    fn lower_static_mixed_vector_bool(
+        &mut self,
+        op: MapOp,
+        lhs: &SymTensor,
+        rhs_id: ExprId,
+        out_dims: Vec<DimId>,
+        out_shape: Vec<usize>,
+    ) -> Result<SymTensor, String> {
+        let short_val = if op == MapOp::Or { 1.0 } else { 0.0 };
+        let lhs_pos = sym_axis_positions(&lhs.dims, &out_dims)?;
+        let (rem_axes, rem_dims, rem_shape) = remaining_axes(&out_dims, &out_shape, &lhs_pos);
+        let out_total: usize = out_shape
+            .iter()
+            .product::<usize>()
+            .max(usize::from(out_shape.is_empty()));
+        let mut out_data = vec![Expr::c(short_val); out_total];
+        let lhs_strides = row_major_strides(&lhs.shape);
+        let out_strides = row_major_strides(&out_shape);
+        let rem_strides = row_major_strides(&rem_shape);
+        let rem_total: usize = rem_shape
+            .iter()
+            .product::<usize>()
+            .max(usize::from(rem_shape.is_empty()));
+
+        for (l_flat, le) in lhs.data.iter().enumerate() {
+            let c = le.as_const().unwrap_or(0.0);
+            let l_coords = unflatten_coords(l_flat, &lhs_strides, &lhs.shape);
+            let base_off: usize = lhs_pos
+                .iter()
+                .zip(&l_coords)
+                .map(|(&ax, &coord)| coord * out_strides[ax])
+                .sum();
+            if c.is_nan() {
+                scatter_lane(
+                    &mut out_data,
+                    base_off,
+                    &rem_axes,
+                    &rem_strides,
+                    &rem_shape,
+                    &out_strides,
+                    vec![Expr::c(f64::NAN); rem_total],
+                );
+                continue;
+            }
+            if (c != 0.0) == (op == MapOp::Or) {
+                continue;
+            }
+            push_slice_dims(&mut self.slice_dims, &lhs.dims, &l_coords);
+            let lane_res = self.lower_expr(rhs_id);
+            pop_slice_dims(&mut self.slice_dims, &lhs.dims);
+            let lane_t = broadcast_sym_tensor(&lane_res?, &rem_dims, &rem_shape)?;
+            scatter_lane(
+                &mut out_data,
+                base_off,
+                &rem_axes,
+                &rem_strides,
+                &rem_shape,
+                &out_strides,
+                lane_t.data,
+            );
+        }
+        Ok(SymTensor::from_vec(out_dims, out_shape, out_data))
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn lower_dynamic_vector_bool_isolated(
+        &mut self,
+        op: MapOp,
+        cmp: BranchCmp,
+        lhs_a: &SymTensor,
+        lhs_b: &SymTensor,
+        cond_dims: &[DimId],
+        cond_shape: &[usize],
+        rhs_id: ExprId,
+        out_dims: Vec<DimId>,
+        out_shape: Vec<usize>,
+    ) -> Result<SymTensor, String> {
+        let short_val = if op == MapOp::Or { 1.0 } else { 0.0 };
+        let cond_pos = sym_axis_positions(cond_dims, &out_dims)?;
+        let (rem_axes, rem_dims, rem_shape) = remaining_axes(&out_dims, &out_shape, &cond_pos);
+        let cond_total: usize = cond_shape
+            .iter()
+            .product::<usize>()
+            .max(usize::from(cond_shape.is_empty()));
+        let out_total: usize = out_shape
+            .iter()
+            .product::<usize>()
+            .max(usize::from(out_shape.is_empty()));
+        let rem_total: usize = rem_shape
+            .iter()
+            .product::<usize>()
+            .max(usize::from(rem_shape.is_empty()));
+        let mut out_data = vec![Expr::c(short_val); out_total];
+        let cond_strides = row_major_strides(cond_shape);
+        let out_strides = row_major_strides(&out_shape);
+        let rem_strides = row_major_strides(&rem_shape);
+
+        let hoisted = self.hoist_safe_lane_invariant_reduces(&[rhs_id], cond_dims)?;
+        let loop_res: Result<(), String> = (|| {
+            for c_flat in 0..cond_total {
+                let c_coords = unflatten_coords(c_flat, &cond_strides, cond_shape);
+                let mut lane_slice: BTreeMap<DimId, Vec<usize>> = BTreeMap::new();
+                push_slice_dims(&mut lane_slice, cond_dims, &c_coords);
+                let (captured, mut rhs_ctx, short_ctx) =
+                    self.isolated_branch_ctxs_for(&[rhs_id], &lane_slice);
+                let n_cap = captured.len();
+                let rhs_t = Self::lower_expr_or_oob(&mut rhs_ctx, rhs_id, n_cap)?;
+                let rhs_b = broadcast_sym_tensor(&rhs_t, &rem_dims, &rem_shape)?;
+                let rhs_map = rhs_ctx.builder.finish_vector_map(&rhs_b.data)?;
+                let short_map = short_ctx
+                    .builder
+                    .finish_vector_map(&vec![Expr::c(short_val); rem_total])?;
+                let (then_map, else_map) = if op == MapOp::And {
+                    (rhs_map, short_map)
+                } else {
+                    (short_map, rhs_map)
+                };
+                let le = index_broadcast(lhs_a, cond_dims, cond_shape, c_flat)?;
+                let re = index_broadcast(lhs_b, cond_dims, cond_shape, c_flat)?;
+                let lane_out = self
+                    .builder
+                    .cond_branch_maps(cmp, le, re, &captured, then_map, else_map)?;
+                let base_off: usize = cond_pos
+                    .iter()
+                    .zip(&c_coords)
+                    .map(|(&ax, &coord)| coord * out_strides[ax])
+                    .sum();
+                scatter_lane(
+                    &mut out_data,
+                    base_off,
+                    &rem_axes,
+                    &rem_strides,
+                    &rem_shape,
+                    &out_strides,
+                    lane_out,
+                );
+            }
+            Ok(())
+        })();
+        self.restore_overrides(hoisted);
+        loop_res?;
+        Ok(SymTensor::from_vec(out_dims, out_shape, out_data))
+    }
+
     #[allow(clippy::too_many_lines)]
     fn lower_select(&mut self, args: &[ExprId]) -> Result<SymTensor, String> {
         if args.len() != 3 {
             return Err("select expects 3 arguments".into());
         }
-        // Fast path: static/data condition (scalar `t == 0` in Scan or vector `cond: bool[B]`).
-        if let Ok(cond_t) = self.lower_expr(args[0])
-            && cond_t.data.iter().all(|e| e.as_const().is_some())
-        {
-            if cond_t.is_scalar() {
-                let cv = cond_t.data[0].as_const().unwrap_or(0.0);
-                let (taken_id, untaken_id) = if cv == 0.0 {
-                    (args[2], args[1])
-                } else {
-                    (args[1], args[2])
-                };
-                let taken_t = self.lower_expr(taken_id)?;
-                let untaken_dims =
-                    numenomics_model::infer_expr_dims(&self.density.exprs, untaken_id, &|vid| {
-                        self.var_static_dims(vid)
-                    })?;
-                let untaken_shape = untaken_dims
-                    .iter()
-                    .map(|d| {
-                        self.dim_sizes
-                            .get(d)
-                            .copied()
-                            .ok_or_else(|| format!("unbound dim {d:?} in select branch"))
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
-                let (out_dims, out_shape) = broadcast_dims_nary(&[
-                    (&taken_t.dims, &taken_t.shape),
-                    (&untaken_dims, &untaken_shape),
-                ])?;
-                return broadcast_sym_tensor(&taken_t, &out_dims, &out_shape);
-            }
-            let then_t = self.lower_expr(args[1])?;
-            let else_t = self.lower_expr(args[2])?;
-            let (out_dims, out_shape) = broadcast_dims_nary(&[
-                (&cond_t.dims, &cond_t.shape),
-                (&then_t.dims, &then_t.shape),
-                (&else_t.dims, &else_t.shape),
-            ])?;
-            let total: usize = out_shape
-                .iter()
-                .product::<usize>()
-                .max(usize::from(out_shape.is_empty()));
-            let mut out_data = Vec::with_capacity(total);
-            for flat in 0..total {
-                let cv = index_broadcast(&cond_t, &out_dims, &out_shape, flat)?
-                    .as_const()
-                    .unwrap_or(0.0);
-                let elem = if cv == 0.0 {
-                    index_broadcast(&else_t, &out_dims, &out_shape, flat)?
-                } else {
-                    index_broadcast(&then_t, &out_dims, &out_shape, flat)?
-                };
-                out_data.push(elem);
-            }
-            return Ok(SymTensor::from_vec(out_dims, out_shape, out_data));
+        let (cond_id, then_id, else_id) = (args[0], args[1], args[2]);
+
+        // Direct dynamic comparison fast path: emit a single `CondBranch` (or fused
+        // `CondBranchBatch`) directly on `(lhs, rhs)` without an intermediate `{0, 1}` slot.
+        if let Some((cmp, lhs_t, rhs_t)) = self.try_direct_dynamic_cmp(cond_id)? {
+            return self.lower_dynamic_select_with_cmp(cmp, &lhs_t, &rhs_t, then_id, else_id);
         }
 
-        // Dynamic comparison condition -> `ArrayMap::CondBranch` (only active branch runs!).
-        let Some(ExprKind::Map { op, args: cmp_args }) =
-            self.density.exprs.get(args[0]).map(|n| &n.kind)
-        else {
-            return Err("dynamic select condition must be a comparison expression".into());
-        };
-        let cmp = match op {
-            MapOp::Lt => BranchCmp::Lt,
-            MapOp::Le => BranchCmp::Le,
-            MapOp::Gt => BranchCmp::Gt,
-            MapOp::Ge => BranchCmp::Ge,
-            MapOp::Eq => BranchCmp::Eq,
-            MapOp::Ne => BranchCmp::Ne,
-            _ => return Err(format!("unsupported dynamic select condition {op:?}")),
-        };
-        if cmp_args.len() != 2 {
-            return Err("dynamic select comparison expects 2 arguments".into());
+        // General path: evaluate boolean condition linearly (`O(D)` branches for nested
+        // `&&`/`||`/`!`, preserving full combined dims on static short-circuiting).
+        let cond_t = self.lower_expr(cond_id)?;
+        if cond_t.data.iter().all(|e| e.as_const().is_some()) {
+            return self.lower_static_select(&cond_t, then_id, else_id);
         }
-        let lhs_t = self.lower_expr(cmp_args[0])?;
-        let rhs_t = self.lower_expr(cmp_args[1])?;
+        let half = SymTensor::scalar(Expr::c(0.5));
+        self.lower_dynamic_select_with_cmp(BranchCmp::Gt, &cond_t, &half, then_id, else_id)
+    }
+
+    fn lower_dynamic_select_with_cmp(
+        &mut self,
+        cmp: BranchCmp,
+        lhs_t: &SymTensor,
+        rhs_t: &SymTensor,
+        then_id: ExprId,
+        else_id: ExprId,
+    ) -> Result<SymTensor, String> {
+        let all_exprs = [then_id, else_id];
         if lhs_t.is_scalar() && rhs_t.is_scalar() {
-            // Isolate both branches in dedicated sub-builders so NO operations from the untaken
-            // branch (e.g. `log(-x * u)` or `u / (x - 0.25)`) bind into the parent program.
+            let empty = BTreeMap::new();
             let (captured, mut then_ctx, mut else_ctx) =
-                self.isolated_branch_ctxs(args[1], args[2]);
+                self.isolated_branch_ctxs_for(&all_exprs, &empty);
             let n_cap = captured.len();
-            let then_t = self.lower_branch_or_oob_nan(&mut then_ctx, args[1], n_cap)?;
-            let else_t = self.lower_branch_or_oob_nan(&mut else_ctx, args[2], n_cap)?;
+            let then_t = Self::lower_expr_or_oob(&mut then_ctx, then_id, n_cap)?;
+            let else_t = Self::lower_expr_or_oob(&mut else_ctx, else_id, n_cap)?;
             let (out_dims, out_shape) = broadcast_dims_nary(&[
                 (&then_t.dims, &then_t.shape),
                 (&else_t.dims, &else_t.shape),
             ])?;
-            let then_b = broadcast_sym_tensor(&then_t, &out_dims, &out_shape)?;
-            let else_b = broadcast_sym_tensor(&else_t, &out_dims, &out_shape)?;
-            let then_map = then_ctx.builder.finish_vector_map(&then_b.data)?;
-            let else_map = else_ctx.builder.finish_vector_map(&else_b.data)?;
+            let then_b_t = broadcast_sym_tensor(&then_t, &out_dims, &out_shape)?;
+            let else_b_t = broadcast_sym_tensor(&else_t, &out_dims, &out_shape)?;
+            let then_map = then_ctx.builder.finish_vector_map(&then_b_t.data)?;
+            let else_map = else_ctx.builder.finish_vector_map(&else_b_t.data)?;
             let lhs = lhs_t.as_scalar()?.clone();
             let rhs = rhs_t.as_scalar()?.clone();
             let out = self
@@ -2260,41 +2815,270 @@ impl<'a> LowerCtx<'a> {
                 .cond_branch_maps(cmp, lhs, rhs, &captured, then_map, else_map)?;
             return Ok(SymTensor::from_vec(out_dims, out_shape, out));
         }
-        let then_t = self.lower_expr(args[1])?;
-        let else_t = self.lower_expr(args[2])?;
 
-        // Vectorized elementwise `Select` matching Pass 0 and `RefInterpreter`: broadcast
-        // `(cond, then, else)` symmetrically under order-preserving subsequence alignment.
-        let (cond_dims, cond_shape) = zip_map_shape(&lhs_t, &rhs_t)?;
-        let (out_dims, out_shape) = broadcast_dims_nary(&[
-            (&cond_dims, &cond_shape),
-            (&then_t.dims, &then_t.shape),
-            (&else_t.dims, &else_t.shape),
-        ])?;
-        let total: usize = out_shape
+        let (cond_dims, cond_shape) = zip_map_shape(lhs_t, rhs_t)?;
+        self.lower_dynamic_vector_select_isolated(
+            cmp,
+            lhs_t,
+            rhs_t,
+            &cond_dims,
+            &cond_shape,
+            then_id,
+            else_id,
+        )
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn lower_static_select(
+        &mut self,
+        cond_t: &SymTensor,
+        then_id: ExprId,
+        else_id: ExprId,
+    ) -> Result<SymTensor, String> {
+        let (mut any_true, mut any_false, mut any_nan) = (false, false, false);
+        for e in &cond_t.data {
+            let cv = e.as_const().unwrap_or(0.0);
+            if cv.is_nan() {
+                any_nan = true;
+            } else if cv != 0.0 {
+                any_true = true;
+            } else {
+                any_false = true;
+            }
+        }
+        if !any_nan && (!any_false || !any_true) {
+            let (taken_id, untaken_id) = if any_true {
+                (then_id, else_id)
+            } else {
+                (else_id, then_id)
+            };
+            let taken_t = self.lower_expr(taken_id)?;
+            let (untaken_dims, untaken_shape) = self.infer_sliced_dims_shape(untaken_id)?;
+            let (out_dims, out_shape) = broadcast_dims_nary(&[
+                (&cond_t.dims, &cond_t.shape),
+                (&taken_t.dims, &taken_t.shape),
+                (&untaken_dims, &untaken_shape),
+            ])?;
+            return broadcast_sym_tensor(&taken_t, &out_dims, &out_shape);
+        }
+        if any_nan && cond_t.is_scalar() {
+            let (td, ts) = self.infer_sliced_dims_shape(then_id)?;
+            let (ed, es) = self.infer_sliced_dims_shape(else_id)?;
+            let (out_dims, out_shape) = broadcast_dims_nary(&[(&td, &ts), (&ed, &es)])?;
+            let total: usize = out_shape
+                .iter()
+                .product::<usize>()
+                .max(usize::from(out_shape.is_empty()));
+            return Ok(SymTensor::from_vec(
+                out_dims,
+                out_shape,
+                vec![Expr::c(f64::NAN); total],
+            ));
+        }
+        self.lower_static_mixed_vector_select(cond_t, then_id, else_id)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn lower_static_mixed_vector_select(
+        &mut self,
+        cond_t: &SymTensor,
+        then_id: ExprId,
+        else_id: ExprId,
+    ) -> Result<SymTensor, String> {
+        let (td, ts) = self.infer_sliced_dims_shape(then_id)?;
+        let (ed, es) = self.infer_sliced_dims_shape(else_id)?;
+        let (out_dims, out_shape) =
+            broadcast_dims_nary(&[(&cond_t.dims, &cond_t.shape), (&td, &ts), (&ed, &es)])?;
+        let cond_pos = sym_axis_positions(&cond_t.dims, &out_dims)?;
+        let (rem_axes, rem_dims, rem_shape) = remaining_axes(&out_dims, &out_shape, &cond_pos);
+        let out_total: usize = out_shape
             .iter()
             .product::<usize>()
             .max(usize::from(out_shape.is_empty()));
-        let mut out_data = Vec::with_capacity(total);
-        for flat in 0..total {
-            let lhs_e = index_broadcast(&lhs_t, &out_dims, &out_shape, flat)?;
-            let rhs_e = index_broadcast(&rhs_t, &out_dims, &out_shape, flat)?;
-            let then_e = index_broadcast(&then_t, &out_dims, &out_shape, flat)?;
-            let else_e = index_broadcast(&else_t, &out_dims, &out_shape, flat)?;
-            let (captured, remapped) = capture_expr_slots(&[&[then_e], &[else_e]]);
-            let mut out = self.builder.cond_branch(
-                cmp,
-                lhs_e,
-                rhs_e,
-                &captured,
-                &remapped[0],
-                &remapped[1],
-            )?;
-            out_data.push(
-                out.pop()
-                    .ok_or_else(|| "cond_branch returned empty output".to_owned())?,
+        let rem_total: usize = rem_shape
+            .iter()
+            .product::<usize>()
+            .max(usize::from(rem_shape.is_empty()));
+        let mut out_data = vec![Expr::c(0.0); out_total];
+        let cond_strides = row_major_strides(&cond_t.shape);
+        let out_strides = row_major_strides(&out_shape);
+        let rem_strides = row_major_strides(&rem_shape);
+
+        for (c_flat, ce) in cond_t.data.iter().enumerate() {
+            let cv = ce.as_const().unwrap_or(0.0);
+            let c_coords = unflatten_coords(c_flat, &cond_strides, &cond_t.shape);
+            let base_off: usize = cond_pos
+                .iter()
+                .zip(&c_coords)
+                .map(|(&ax, &coord)| coord * out_strides[ax])
+                .sum();
+            if cv.is_nan() {
+                scatter_lane(
+                    &mut out_data,
+                    base_off,
+                    &rem_axes,
+                    &rem_strides,
+                    &rem_shape,
+                    &out_strides,
+                    vec![Expr::c(f64::NAN); rem_total],
+                );
+                continue;
+            }
+            let take_then = cv != 0.0;
+            push_slice_dims(&mut self.slice_dims, &cond_t.dims, &c_coords);
+            let lane_res = self.lower_expr(if take_then { then_id } else { else_id });
+            pop_slice_dims(&mut self.slice_dims, &cond_t.dims);
+            let lane_t = broadcast_sym_tensor(&lane_res?, &rem_dims, &rem_shape)?;
+            scatter_lane(
+                &mut out_data,
+                base_off,
+                &rem_axes,
+                &rem_strides,
+                &rem_shape,
+                &out_strides,
+                lane_t.data,
             );
         }
+        Ok(SymTensor::from_vec(out_dims, out_shape, out_data))
+    }
+
+    /// Hoists domain-safe `Reduce` (`Sum`/`LogSumExp`) sub-expressions that reduce any axis
+    /// in `cond_dims` once into the parent builder and binds them in `self.expr_overrides`,
+    /// avoiding quadratic `O(N^2)` re-lowering and full-array captures inside vector `select`.
+    fn hoist_safe_lane_invariant_reduces(
+        &mut self,
+        roots: &[ExprId],
+        cond_dims: &[DimId],
+    ) -> Result<Vec<(ExprId, Option<SymTensor>)>, String> {
+        let mut to_hoist = Vec::new();
+        let mut seen = BTreeSet::new();
+        let mut stack: Vec<ExprId> = roots.to_vec();
+        while let Some(id) = stack.pop() {
+            if !seen.insert(id) || self.expr_overrides.contains_key(&id) {
+                continue;
+            }
+            let Some(node) = self.density.exprs.get(id) else {
+                continue;
+            };
+            match &node.kind {
+                ExprKind::Reduce { op, arg, dims } => {
+                    if matches!(op, ReduceOp::Sum | ReduceOp::LogSumExp)
+                        && dims.iter().any(|d| cond_dims.contains(d))
+                        && expr_is_domain_safe(self.density, id)
+                    {
+                        to_hoist.push(id);
+                    } else if !dims.iter().any(|d| cond_dims.contains(d)) {
+                        stack.push(*arg);
+                    }
+                }
+                ExprKind::Map { op, args } => {
+                    if matches!(op, MapOp::Select | MapOp::And | MapOp::Or) {
+                        if let Some(&first) = args.first() {
+                            stack.push(first);
+                        }
+                    } else {
+                        stack.extend(args.iter().copied());
+                    }
+                }
+                ExprKind::Atom { .. }
+                | ExprKind::Gather { .. }
+                | ExprKind::Contract { .. }
+                | ExprKind::LinOp(_)
+                | ExprKind::Scan { .. }
+                | ExprKind::Call { .. } => {}
+            }
+        }
+        let mut saved = Vec::with_capacity(to_hoist.len());
+        for rid in to_hoist {
+            let mut t = self.lower_expr(rid)?;
+            for e in &mut t.data {
+                *e = self.builder.bind(e)?;
+            }
+            saved.push((rid, self.expr_overrides.insert(rid, t)));
+        }
+        Ok(saved)
+    }
+
+    fn restore_overrides(&mut self, saved: Vec<(ExprId, Option<SymTensor>)>) {
+        for (eid, prev) in saved.into_iter().rev() {
+            if let Some(old) = prev {
+                self.expr_overrides.insert(eid, old);
+            } else {
+                self.expr_overrides.remove(&eid);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn lower_dynamic_vector_select_isolated(
+        &mut self,
+        cmp: BranchCmp,
+        lhs_t: &SymTensor,
+        rhs_t: &SymTensor,
+        cond_dims: &[DimId],
+        cond_shape: &[usize],
+        then_id: ExprId,
+        else_id: ExprId,
+    ) -> Result<SymTensor, String> {
+        let (td, ts) = self.infer_sliced_dims_shape(then_id)?;
+        let (ed, es) = self.infer_sliced_dims_shape(else_id)?;
+        let (out_dims, out_shape) =
+            broadcast_dims_nary(&[(cond_dims, cond_shape), (&td, &ts), (&ed, &es)])?;
+        let cond_pos = sym_axis_positions(cond_dims, &out_dims)?;
+        let (rem_axes, rem_dims, rem_shape) = remaining_axes(&out_dims, &out_shape, &cond_pos);
+        let cond_total: usize = cond_shape
+            .iter()
+            .product::<usize>()
+            .max(usize::from(cond_shape.is_empty()));
+        let out_total: usize = out_shape
+            .iter()
+            .product::<usize>()
+            .max(usize::from(out_shape.is_empty()));
+        let mut out_data = vec![Expr::c(0.0); out_total];
+        let cond_strides = row_major_strides(cond_shape);
+        let out_strides = row_major_strides(&out_shape);
+        let rem_strides = row_major_strides(&rem_shape);
+
+        let all_exprs = [then_id, else_id];
+        let hoisted = self.hoist_safe_lane_invariant_reduces(&all_exprs, cond_dims)?;
+        let loop_res: Result<(), String> = (|| {
+            for c_flat in 0..cond_total {
+                let c_coords = unflatten_coords(c_flat, &cond_strides, cond_shape);
+                let mut lane_slice: BTreeMap<DimId, Vec<usize>> = BTreeMap::new();
+                push_slice_dims(&mut lane_slice, cond_dims, &c_coords);
+                let (captured, mut then_ctx, mut else_ctx) =
+                    self.isolated_branch_ctxs_for(&all_exprs, &lane_slice);
+                let n_cap = captured.len();
+                let then_t = Self::lower_expr_or_oob(&mut then_ctx, then_id, n_cap)?;
+                let else_t = Self::lower_expr_or_oob(&mut else_ctx, else_id, n_cap)?;
+                let then_b_t = broadcast_sym_tensor(&then_t, &rem_dims, &rem_shape)?;
+                let else_b_t = broadcast_sym_tensor(&else_t, &rem_dims, &rem_shape)?;
+                let then_map = then_ctx.builder.finish_vector_map(&then_b_t.data)?;
+                let else_map = else_ctx.builder.finish_vector_map(&else_b_t.data)?;
+                let lhs_e = index_broadcast(lhs_t, cond_dims, cond_shape, c_flat)?;
+                let rhs_e = index_broadcast(rhs_t, cond_dims, cond_shape, c_flat)?;
+                let lane_out = self
+                    .builder
+                    .cond_branch_maps(cmp, lhs_e, rhs_e, &captured, then_map, else_map)?;
+                let base_off: usize = cond_pos
+                    .iter()
+                    .zip(&c_coords)
+                    .map(|(&ax, &coord)| coord * out_strides[ax])
+                    .sum();
+                scatter_lane(
+                    &mut out_data,
+                    base_off,
+                    &rem_axes,
+                    &rem_strides,
+                    &rem_shape,
+                    &out_strides,
+                    lane_out,
+                );
+            }
+            Ok(())
+        })();
+        self.restore_overrides(hoisted);
+        loop_res?;
         Ok(SymTensor::from_vec(out_dims, out_shape, out_data))
     }
 
@@ -2362,19 +3146,26 @@ impl<'a> LowerCtx<'a> {
         reduce_dims: &[DimId],
     ) -> Result<SymTensor, String> {
         let src = self.lower_expr(arg)?;
-        let red_set: BTreeSet<DimId> = reduce_dims.iter().copied().collect();
+        let mut red_remaining: Vec<DimId> = reduce_dims.to_vec();
         let mut kept_axes = Vec::new();
         let mut out_dims = Vec::new();
         let mut out_shape = Vec::new();
         let mut red_count = 1usize;
         for (ax, (&d, &s)) in src.dims.iter().zip(&src.shape).enumerate() {
-            if red_set.contains(&d) {
+            if let Some(pos) = red_remaining.iter().position(|&rd| rd == d) {
+                red_remaining.remove(pos);
                 red_count *= s;
             } else {
                 kept_axes.push(ax);
                 out_dims.push(d);
                 out_shape.push(s);
             }
+        }
+        if !red_remaining.is_empty() {
+            return Err(format!(
+                "cannot reduce dims {red_remaining:?} missing from {:?}",
+                src.dims
+            ));
         }
         let out_total: usize = out_shape
             .iter()
@@ -2846,22 +3637,28 @@ impl<'a> LowerCtx<'a> {
         carry_var: VarId,
         body: ExprId,
         output: ScanOutput,
-    ) -> Result<SymTensor, String> {
+        target_step: Option<usize>,
+    ) -> Result<(SymTensor, bool), String> {
         let len = self.dim_sizes[&seq_dim];
         let mut carry = self.lower_expr(init)?;
+        // Causal prefix optimization: when `ScanOutput::All` is sliced at `seq_dim = k`,
+        // axis 0 is always `seq_dim` so step `k` only depends on steps `0..=k` and must not
+        // fault on unused later steps `k + 1..len`.
+        let causal_stop = target_step.filter(|&t| t < len);
+        let run_len = causal_stop.map_or(len, |t| t + 1);
         let prev_plate = self.plate_indices.get(&seq_dim).copied();
         let prev_carry = self.vars.get(&carry_var).cloned();
         // Temporarily clear outer gather overrides while `seq_dim` / `carry_var` are rebound so
         // a shared `ExprId` (e.g. `x[i]`) cannot leak the outer plate's scalar override into the
         // scan body.
         let saved_overrides = std::mem::take(&mut self.expr_overrides);
-        let mut all_steps = if output == ScanOutput::All {
+        let mut all_steps = if output == ScanOutput::All && causal_stop.is_none() {
             Vec::with_capacity(len * carry.data.len())
         } else {
             Vec::new()
         };
         let mut loop_res: Result<(), String> = Ok(());
-        for t in 0..len {
+        for t in 0..run_len {
             self.plate_indices.insert(seq_dim, t);
             self.vars.insert(carry_var, carry);
             match self.lower_expr(body) {
@@ -2879,7 +3676,7 @@ impl<'a> LowerCtx<'a> {
                     if loop_res.is_err() {
                         break;
                     }
-                    if output == ScanOutput::All {
+                    if output == ScanOutput::All && causal_stop.is_none() {
                         all_steps.extend_from_slice(&carry.data);
                     }
                 }
@@ -2902,14 +3699,16 @@ impl<'a> LowerCtx<'a> {
             self.plate_indices.remove(&seq_dim);
         }
         loop_res?;
-        if output == ScanOutput::All {
+        if causal_stop.is_some() {
+            Ok((carry, true))
+        } else if output == ScanOutput::All {
             let mut dims = vec![seq_dim];
             dims.extend_from_slice(&carry.dims);
             let mut shape = vec![len];
             shape.extend_from_slice(&carry.shape);
-            Ok(SymTensor::from_vec(dims, shape, all_steps))
+            Ok((SymTensor::from_vec(dims, shape, all_steps), false))
         } else {
-            Ok(carry)
+            Ok((carry, false))
         }
     }
 
@@ -6144,4 +6943,389 @@ impl LowerCtx<'_> {
         }
         Ok(out)
     }
+}
+
+const fn map_op_to_branch_cmp(op: MapOp) -> Option<BranchCmp> {
+    match op {
+        MapOp::Lt => Some(BranchCmp::Lt),
+        MapOp::Le => Some(BranchCmp::Le),
+        MapOp::Gt => Some(BranchCmp::Gt),
+        MapOp::Ge => Some(BranchCmp::Ge),
+        MapOp::Eq => Some(BranchCmp::Eq),
+        MapOp::Ne => Some(BranchCmp::Ne),
+        _ => None,
+    }
+}
+
+const fn invert_branch_cmp(cmp: BranchCmp) -> BranchCmp {
+    match cmp {
+        BranchCmp::Lt => BranchCmp::Ge,
+        BranchCmp::Le => BranchCmp::Gt,
+        BranchCmp::Gt => BranchCmp::Le,
+        BranchCmp::Ge => BranchCmp::Lt,
+        BranchCmp::Eq => BranchCmp::Ne,
+        BranchCmp::Ne => BranchCmp::Eq,
+    }
+}
+
+fn eval_const_cmp(cmp: BranchCmp, a: f64, b: f64) -> bool {
+    match cmp {
+        BranchCmp::Lt => a < b,
+        BranchCmp::Le => a <= b,
+        BranchCmp::Gt => a > b,
+        BranchCmp::Ge => a >= b,
+        BranchCmp::Eq => (a - b).abs() == 0.0,
+        BranchCmp::Ne => (a - b).abs() != 0.0,
+    }
+}
+
+fn remaining_axes(
+    out_dims: &[DimId],
+    out_shape: &[usize],
+    fixed_pos: &[usize],
+) -> (Vec<usize>, Vec<DimId>, Vec<usize>) {
+    let (mut rem_axes, mut rem_dims, mut rem_shape) = (Vec::new(), Vec::new(), Vec::new());
+    for (ax, (&d, &len)) in out_dims.iter().zip(out_shape).enumerate() {
+        if !fixed_pos.contains(&ax) {
+            rem_axes.push(ax);
+            rem_dims.push(d);
+            rem_shape.push(len);
+        }
+    }
+    (rem_axes, rem_dims, rem_shape)
+}
+
+fn scatter_lane(
+    out_data: &mut [Expr],
+    base_off: usize,
+    rem_axes: &[usize],
+    rem_strides: &[usize],
+    rem_shape: &[usize],
+    out_strides: &[usize],
+    lane_vals: Vec<Expr>,
+) {
+    for (r_flat, val) in lane_vals.into_iter().enumerate() {
+        let r_coords = unflatten_coords(r_flat, rem_strides, rem_shape);
+        let mut out_flat = base_off;
+        for (&ax, &rc) in rem_axes.iter().zip(&r_coords) {
+            out_flat += rc * out_strides[ax];
+        }
+        out_data[out_flat] = val;
+    }
+}
+
+/// Evaluates to `0.0` (with zero 1st/2nd derivatives) for every finite `f64` (including
+/// `±f64::MAX`, since `f64::MAX + 1.0 == f64::MAX`), and `NaN` for `±inf` or `NaN`.
+fn assert_finite_expr(e: Expr) -> Expr {
+    (e.abs() + Expr::c(1.0)).apply(UnOp::AssertPosFinite)
+}
+
+/// Returns `true` iff `root` is trivially guaranteed finite on finite parameter inputs (ONLY
+/// finite literals, plate indices, validated `state_vars`/`data_vars`, `Gather` of trivially
+/// finite arrays, and sign/abs/relu/expand — never arithmetic ops like `Add`/`Sub`/`Sum` that
+/// can overflow to `±inf`), so user-level comparisons need no extra `|v| < +inf` guard.
+fn expr_is_always_finite_cmp_operand(
+    density: &Density<numenomics_model::Constrained>,
+    root: ExprId,
+) -> bool {
+    let mut seen = BTreeSet::new();
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        let Some(node) = density.exprs.get(id) else {
+            return false;
+        };
+        match &node.kind {
+            ExprKind::Atom { atom, .. } => match atom {
+                Atom::Const(lit) | Atom::Fill { value: lit } => {
+                    if !lit_to_f64(lit).is_finite() {
+                        return false;
+                    }
+                }
+                Atom::PlateIndex(_) => {}
+                Atom::Ref(vid) => {
+                    if let Some(dv) = density.deterministic_vars.iter().find(|v| v.id == *vid) {
+                        if let Some(init) = dv.init {
+                            stack.push(init);
+                        } else {
+                            return false;
+                        }
+                    } else if !density
+                        .state_vars
+                        .iter()
+                        .chain(&density.data_vars)
+                        .any(|v| v.id == *vid)
+                    {
+                        return false;
+                    }
+                }
+            },
+            ExprKind::Gather { source, .. } => stack.push(*source),
+            ExprKind::Map { op, args } => {
+                if !matches!(op, MapOp::Neg | MapOp::Abs | MapOp::Relu | MapOp::Expand(_)) {
+                    return false;
+                }
+                stack.extend(args.iter().copied());
+            }
+            ExprKind::Reduce { .. }
+            | ExprKind::Contract { .. }
+            | ExprKind::LinOp(_)
+            | ExprKind::Scan { .. }
+            | ExprKind::Call { .. } => return false,
+        }
+    }
+    true
+}
+
+/// Returns `true` iff evaluating `root` on any finite parameter inputs cannot produce a
+/// domain fault or overflow (`NaN` / `±inf`), making it safe to hoist out of conditional
+/// vector `select` branches.
+fn expr_is_domain_safe(density: &Density<numenomics_model::Constrained>, root: ExprId) -> bool {
+    let mut seen = BTreeSet::new();
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        let Some(node) = density.exprs.get(id) else {
+            return false;
+        };
+        match &node.kind {
+            ExprKind::Atom { atom, .. } => match atom {
+                Atom::Const(lit) | Atom::Fill { value: lit } => {
+                    if !lit_to_f64(lit).is_finite() {
+                        return false;
+                    }
+                }
+                Atom::PlateIndex(_) => {}
+                Atom::Ref(vid) => {
+                    if let Some(dv) = density.deterministic_vars.iter().find(|v| v.id == *vid) {
+                        if let Some(init) = dv.init {
+                            stack.push(init);
+                        } else {
+                            return false;
+                        }
+                    } else if !density
+                        .state_vars
+                        .iter()
+                        .chain(&density.data_vars)
+                        .any(|v| v.id == *vid)
+                    {
+                        return false;
+                    }
+                }
+            },
+            ExprKind::Reduce { op, arg, .. } => {
+                if !matches!(op, ReduceOp::Sum | ReduceOp::LogSumExp) {
+                    return false;
+                }
+                stack.push(*arg);
+            }
+            ExprKind::Map { op, args } => {
+                if !matches!(
+                    op,
+                    MapOp::Neg
+                        | MapOp::Add
+                        | MapOp::Sub
+                        | MapOp::Abs
+                        | MapOp::Tanh
+                        | MapOp::Sigmoid
+                        | MapOp::Softplus
+                        | MapOp::Log1pExp
+                        | MapOp::Sin
+                        | MapOp::Cos
+                        | MapOp::Atan
+                        | MapOp::Relu
+                        | MapOp::NormalCdf
+                        | MapOp::PhiApprox
+                        | MapOp::LogAddExp
+                        | MapOp::Expand(_)
+                ) {
+                    return false;
+                }
+                stack.extend(args.iter().copied());
+            }
+            ExprKind::Gather { .. }
+            | ExprKind::Contract { .. }
+            | ExprKind::LinOp(_)
+            | ExprKind::Scan { .. }
+            | ExprKind::Call { .. } => return false,
+        }
+    }
+    true
+}
+
+fn push_slice_dims(slice: &mut BTreeMap<DimId, Vec<usize>>, dims: &[DimId], coords: &[usize]) {
+    for (&d, &coord) in dims.iter().zip(coords) {
+        slice.entry(d).or_default().push(coord);
+    }
+}
+
+fn pop_slice_dims(slice: &mut BTreeMap<DimId, Vec<usize>>, dims: &[DimId]) {
+    for &d in dims.iter().rev() {
+        if let Some(v) = slice.get_mut(&d) {
+            v.pop();
+            if v.is_empty() {
+                slice.remove(&d);
+            }
+        }
+    }
+}
+
+fn pop_front_slice_dim(slice: &mut BTreeMap<DimId, Vec<usize>>, dim: DimId) -> Option<usize> {
+    let v = slice.get_mut(&dim)?;
+    let first = v.remove(0);
+    if v.is_empty() {
+        slice.remove(&dim);
+    }
+    Some(first)
+}
+
+fn push_front_slice_dim(slice: &mut BTreeMap<DimId, Vec<usize>>, dim: DimId, coord: usize) {
+    slice.entry(dim).or_default().insert(0, coord);
+}
+
+fn filter_sliced_dims(
+    raw_dims: &[DimId],
+    slice: &BTreeMap<DimId, Vec<usize>>,
+    presliced: &BTreeMap<DimId, usize>,
+) -> Vec<DimId> {
+    if slice.is_empty() && presliced.is_empty() {
+        return raw_dims.to_vec();
+    }
+    let mut occ: BTreeMap<DimId, usize> = BTreeMap::new();
+    raw_dims
+        .iter()
+        .copied()
+        .filter(|&d| {
+            let cur = *occ.entry(d).or_insert(0);
+            *occ.entry(d).or_insert(0) += 1;
+            let n_sliced =
+                slice.get(&d).map_or(0, Vec::len) + presliced.get(&d).copied().unwrap_or(0);
+            cur >= n_sliced
+        })
+        .collect()
+}
+
+/// Slices a `SymTensor` positionally along dimensions fixed in `slice` (supporting repeated
+/// axes like `[N, N]` by consuming coordinates left-to-right per `DimId`).
+fn slice_sym_tensor(t: &SymTensor, slice: &BTreeMap<DimId, Vec<usize>>) -> SymTensor {
+    if slice.is_empty() || t.dims.is_empty() {
+        return t.clone();
+    }
+    let mut kept_axes = Vec::new();
+    let mut fixed_axes = Vec::new();
+    let mut out_dims = Vec::new();
+    let mut out_shape = Vec::new();
+    let mut occ: BTreeMap<DimId, usize> = BTreeMap::new();
+    for (ax, (&d, &len)) in t.dims.iter().zip(&t.shape).enumerate() {
+        let cur = *occ.entry(d).or_insert(0);
+        *occ.entry(d).or_insert(0) += 1;
+        if let Some(coords) = slice.get(&d)
+            && cur < coords.len()
+        {
+            fixed_axes.push((ax, coords[cur]));
+        } else {
+            kept_axes.push(ax);
+            out_dims.push(d);
+            out_shape.push(len);
+        }
+    }
+    if fixed_axes.is_empty() {
+        return t.clone();
+    }
+    let src_strides = row_major_strides(&t.shape);
+    let base_off: usize = fixed_axes
+        .iter()
+        .map(|&(ax, coord)| coord * src_strides[ax])
+        .sum();
+    let out_total: usize = out_shape
+        .iter()
+        .product::<usize>()
+        .max(usize::from(out_shape.is_empty()));
+    let out_strides = row_major_strides(&out_shape);
+    let mut data = Vec::with_capacity(out_total);
+    for flat in 0..out_total {
+        let coords = unflatten_coords(flat, &out_strides, &out_shape);
+        let mut src_flat = base_off;
+        for (&ax, &c) in kept_axes.iter().zip(&coords) {
+            src_flat += c * src_strides[ax];
+        }
+        data.push(t.data[src_flat].clone());
+    }
+    SymTensor::from_vec(out_dims, out_shape, data)
+}
+
+/// Returns `true` if `expr` contains a non-pointwise op (`Reduce`, `Gather`, `Scan`,
+/// `Contract`, `LinOp`, `Call`) that may require full unsliced axes from `slice`.
+fn expr_uses_full_dims(
+    density: &Density<numenomics_model::Constrained>,
+    root: ExprId,
+    slice: &BTreeMap<DimId, Vec<usize>>,
+    overrides: &BTreeMap<ExprId, SymTensor>,
+) -> bool {
+    let mut seen = BTreeSet::new();
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id) || overrides.contains_key(&id) {
+            continue;
+        }
+        let Some(node) = density.exprs.get(id) else {
+            continue;
+        };
+        match &node.kind {
+            ExprKind::Atom { .. } => {}
+            ExprKind::Map { args, .. } => {
+                stack.extend(args.iter().copied());
+            }
+            ExprKind::Reduce { dims, arg, .. } => {
+                if dims.iter().any(|d| slice.contains_key(d)) {
+                    return true;
+                }
+                stack.push(*arg);
+            }
+            ExprKind::Gather {
+                dim, source, index, ..
+            } => {
+                if slice.contains_key(dim) {
+                    return true;
+                }
+                stack.push(*source);
+                stack.push(*index);
+            }
+            ExprKind::Contract { .. }
+            | ExprKind::LinOp(_)
+            | ExprKind::Scan { .. }
+            | ExprKind::Call { .. } => return true,
+        }
+    }
+    false
+}
+
+fn unflatten_coords(flat: usize, strides: &[usize], shape: &[usize]) -> Vec<usize> {
+    let mut coords = Vec::with_capacity(shape.len());
+    for (&s, &len) in strides.iter().zip(shape) {
+        coords.push(if len == 0 { 0 } else { (flat / s) % len });
+    }
+    coords
+}
+
+fn sym_axis_positions(sub: &[DimId], sup: &[DimId]) -> Result<Vec<usize>, String> {
+    if sub == sup {
+        return Ok((0..sub.len()).collect());
+    }
+    let mut map = Vec::with_capacity(sub.len());
+    let mut start = 0usize;
+    for &d in sub {
+        let rel = sup[start..]
+            .iter()
+            .position(|&x| x == d)
+            .ok_or_else(|| format!("dim {d:?} not found in order in target dims {sup:?}"))?;
+        let pos = start + rel;
+        map.push(pos);
+        start = pos + 1;
+    }
+    Ok(map)
 }

@@ -438,6 +438,9 @@ pub fn lgamma(x: f64) -> f64 {
     if x.is_infinite() || (x <= 0.0 && x.fract() == 0.0) {
         return f64::INFINITY;
     }
+    if (x - 1.0).abs() == 0.0 || (x - 2.0).abs() == 0.0 {
+        return 0.0;
+    }
     if x.abs() < 1e-17 {
         // `Gamma(x) = 1 / x - gamma + O(x)`.
         return -x.abs().ln();
