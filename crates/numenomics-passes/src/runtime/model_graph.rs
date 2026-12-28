@@ -997,7 +997,12 @@ impl FgLowerCtx<'_> {
                 MapOp::Sqrt => fg_un(elems[0].clone(), Expr::sqrt),
                 MapOp::Abs => fg_un(elems[0].clone(), Expr::abs),
                 MapOp::Tanh => fg_un(elems[0].clone(), |x| {
-                    Expr::c(2.0) * (Expr::c(2.0) * x).sigmoid() - Expr::c(1.0)
+                    let x_fin = if x.as_const().is_some_and(f64::is_finite) {
+                        x
+                    } else {
+                        assert_finite_expr(x.clone()) + x
+                    };
+                    Expr::c(2.0) * (Expr::c(2.0) * x_fin).sigmoid() - Expr::c(1.0)
                 }),
                 MapOp::Sigmoid => fg_un(elems[0].clone(), Expr::sigmoid),
                 MapOp::Softplus | MapOp::Log1pExp => fg_un(elems[0].clone(), Expr::softplus),
@@ -1021,10 +1026,16 @@ impl FgLowerCtx<'_> {
                 }
                 MapOp::Square => fg_un(elems[0].clone(), Expr::square),
                 MapOp::Inv => fg_un(elems[0].clone(), |x| {
-                    if x.as_const().is_some_and(|c| c != 0.0 && c.is_finite()) {
-                        x.recip()
+                    if let Some(c) = x.as_const() {
+                        let r = 1.0 / c;
+                        if c != 0.0 && c.is_finite() && r.is_finite() {
+                            Expr::c(r)
+                        } else {
+                            Expr::c(f64::NAN)
+                        }
                     } else {
-                        x.clone().abs().apply(UnOp::AssertPosFinite) + x.recip()
+                        let q = x.clone().recip();
+                        x.abs().apply(UnOp::AssertPosFinite) + assert_finite_expr(q.clone()) + q
                     }
                 }),
                 MapOp::Relu => fg_un(elems[0].clone(), |x| x.fmax(Expr::c(0.0))),
@@ -1047,10 +1058,21 @@ impl FgLowerCtx<'_> {
                     }
                 }),
                 MapOp::Div => fg_bin(elems[0].clone(), elems[1].clone(), |a, b| {
-                    if b.as_const().is_some_and(|c| c != 0.0 && c.is_finite()) {
-                        a / b
+                    if let (Some(ca), Some(cb)) = (a.as_const(), b.as_const()) {
+                        let q = ca / cb;
+                        if ca.is_finite() && cb != 0.0 && cb.is_finite() && q.is_finite() {
+                            Expr::c(q)
+                        } else {
+                            Expr::c(f64::NAN)
+                        }
                     } else {
-                        b.clone().abs().apply(UnOp::AssertPosFinite) + a / b
+                        let q = a / b.clone();
+                        let guard = if b.as_const().is_some_and(|c| c != 0.0 && c.is_finite()) {
+                            assert_finite_expr(q.clone())
+                        } else {
+                            b.abs().apply(UnOp::AssertPosFinite) + assert_finite_expr(q.clone())
+                        };
+                        guard + q
                     }
                 }),
                 MapOp::Pow => fg_bin(elems[0].clone(), elems[1].clone(), |a, b| {
@@ -2050,6 +2072,10 @@ fn collapse_tensor_to_opaque(t: &FgTensor) -> FgTensor {
         })
         .collect();
     FgTensor::from_vec(t.dims.clone(), t.shape.clone(), data)
+}
+
+fn assert_finite_expr(e: Expr) -> Expr {
+    (e.abs() + Expr::c(1.0)).apply(UnOp::AssertPosFinite)
 }
 
 fn fg_un(v: FgVal, f: impl FnOnce(Expr) -> Expr) -> FgVal {

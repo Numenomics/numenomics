@@ -9,7 +9,7 @@
 
 use numenomics_model::{Outcome, Posterior};
 use numenomics_passes::{
-    BoundData, CompileOptions, ReducedPosterior, ReducedScratch, compile_plan,
+    BoundData, CompileOptions, ReducedPosterior, ReducedScratch, compile_black_box, compile_plan,
 };
 use numenomics_ref::{DataEnv, ParamEnv, RefInterpreter};
 use numenomics_syntax::{ModuleRegistry, compile_source};
@@ -851,5 +851,132 @@ model idempotent_expand[N] {
     // Also verify ModelGraph lifting handles idempotent `expand(x, N)` cleanly.
     if let Some(mg) = post.build_model_graph(&bound, "test") {
         assert_eq!(mg.dim, 3);
+    }
+}
+
+fn assert_overflow_tanh_case(name: &str, src: &str, x_bad: f64, x_ok: f64) {
+    let reg = ModuleRegistry::new();
+    let bound = BoundData::new();
+    let data_env = DataEnv::new();
+    let mut sc = numenomics_ir::DensityScratch::default();
+    let mut rsc = ReducedScratch::default();
+
+    let model = compile_source(src, &reg, Some(name)).expect("compile");
+    let post_raw =
+        ReducedPosterior::bind(compile_black_box(&model).expect("raw"), &bound).expect("bind raw");
+    let post_opt = ReducedPosterior::bind(
+        compile_plan(&model, CompileOptions::default()).expect("opt"),
+        &bound,
+    )
+    .expect("bind opt");
+    let mg = post_opt
+        .build_model_graph(&bound, name)
+        .expect("model_graph");
+    let cd_mg = numenomics_ir::CompiledDensity::compile(&mg.graph).expect("compile mg");
+
+    let mut reals_bad = BTreeMap::new();
+    reals_bad.insert("x".to_string(), vec![x_bad]);
+    assert!(
+        !matches!(
+            RefInterpreter::new(&model).eval_log_density(
+                &data_env,
+                &ParamEnv {
+                    reals: reals_bad,
+                    discrete: BTreeMap::new(),
+                },
+            ),
+            Outcome::Finite(_)
+        ),
+        "{name}: expected RefInterpreter fault at x={x_bad:e}"
+    );
+    for (tag, post) in [("raw", &post_raw), ("opt", &post_opt)] {
+        let mut ev = post.evaluator();
+        let mut grad = [0.0];
+        assert!(
+            !matches!(ev.value_grad(&[x_bad], &mut grad), Outcome::Finite(_)),
+            "{name} ({tag}): expected non-finite value_grad at x={x_bad:e}"
+        );
+        let cd = post.direct_compiled_density().expect("direct cd");
+        assert_eq!(cd.log_density(&[x_bad], &mut sc), f64::NEG_INFINITY);
+        let mut hvp = [0.0];
+        assert!(!matches!(
+            post.eval_hvp(&[x_bad], &[1.0], &mut hvp, &mut rsc),
+            Some(Outcome::Finite(_))
+        ));
+    }
+    let (mut g_mg, mut h_mg) = ([0.0], [0.0]);
+    assert_eq!(cd_mg.log_density(&[x_bad], &mut sc), f64::NEG_INFINITY);
+    assert_eq!(
+        cd_mg.log_density_grad(&[x_bad], &mut g_mg, &mut sc),
+        f64::NEG_INFINITY
+    );
+    assert_eq!(
+        cd_mg.log_density_hvp(&[x_bad], &[1.0], &mut h_mg, &mut sc),
+        Some(f64::NEG_INFINITY)
+    );
+
+    let mut reals_ok = BTreeMap::new();
+    reals_ok.insert("x".to_string(), vec![x_ok]);
+    let Outcome::Finite(ref_lp) = RefInterpreter::new(&model).eval_log_density(
+        &data_env,
+        &ParamEnv {
+            reals: reals_ok,
+            discrete: BTreeMap::new(),
+        },
+    ) else {
+        panic!("{name}: expected finite ref_lp at x={x_ok:e}");
+    };
+    let mut ev_opt = post_opt.evaluator();
+    let mut grad = [0.0];
+    let Outcome::Finite(opt_lp) = ev_opt.value_grad(&[x_ok], &mut grad) else {
+        panic!("{name}: expected finite opt_lp at x={x_ok:e}");
+    };
+    let mg_lp = cd_mg.log_density(&[x_ok], &mut sc);
+    assert!((opt_lp - ref_lp).abs() < 1e-10 * (1.0 + ref_lp.abs()));
+    assert!((mg_lp - ref_lp).abs() < 1e-10 * (1.0 + ref_lp.abs()));
+}
+
+#[test]
+fn regression_overflowing_div_inv_mul_masked_by_tanh_parity() {
+    // Regression: overflowing `Div` (`1e308 / -0.5`), `Inv` (`inv(-1e-310)`), and `Mul`
+    // (`-2.0 * 1e308`) previously produced `-inf` that `tanh` masked into finite `-1.0` in
+    // unoptimized, optimized, and `ModelGraph` evaluation while `RefInterpreter` faulted.
+    let cases = [
+        (
+            "tanh_div_overflow",
+            r"
+model tanh_div_overflow {
+    x: real ~ normal(0, 2)
+    potential(x) += -0.1 * tanh(1e308 / x)
+}
+",
+            -0.5_f64,
+            1.5_f64,
+        ),
+        (
+            "tanh_inv_overflow",
+            r"
+model tanh_inv_overflow {
+    x: real ~ normal(0, 2)
+    potential(x) += -0.1 * tanh(inv(x))
+}
+",
+            -1e-310_f64,
+            0.5_f64,
+        ),
+        (
+            "tanh_mul_overflow",
+            r"
+model tanh_mul_overflow {
+    x: real ~ normal(0, 2)
+    potential(x) += -0.1 * tanh(x * 1e308)
+}
+",
+            -2.0_f64,
+            1e-308_f64,
+        ),
+    ];
+    for (name, src, x_bad, x_ok) in cases {
+        assert_overflow_tanh_case(name, src, x_bad, x_ok);
     }
 }

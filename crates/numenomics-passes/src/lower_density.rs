@@ -1692,7 +1692,13 @@ impl<'a> LowerCtx<'a> {
                 MapOp::Sqrt => elems[0].clone().sqrt(),
                 MapOp::Abs => elems[0].clone().abs(),
                 MapOp::Tanh => {
-                    let two_x = Expr::c(2.0) * elems[0].clone();
+                    let x = elems[0].clone();
+                    let x_fin = if x.as_const().is_some_and(f64::is_finite) {
+                        x
+                    } else {
+                        self.builder.bind(&(assert_finite_expr(x.clone()) + x))?
+                    };
+                    let two_x = Expr::c(2.0) * x_fin;
                     Expr::c(2.0) * two_x.sigmoid() - Expr::c(1.0)
                 }
                 MapOp::Sigmoid => elems[0].clone().sigmoid(),
@@ -1725,10 +1731,16 @@ impl<'a> LowerCtx<'a> {
                 MapOp::Square => elems[0].clone().square(),
                 MapOp::Inv => {
                     let x = elems[0].clone();
-                    if x.as_const().is_some_and(|c| c != 0.0 && c.is_finite()) {
-                        x.recip()
+                    if let Some(c) = x.as_const() {
+                        let r = 1.0 / c;
+                        if c != 0.0 && c.is_finite() && r.is_finite() {
+                            Expr::c(r)
+                        } else {
+                            Expr::c(f64::NAN)
+                        }
                     } else {
-                        x.clone().abs().apply(UnOp::AssertPosFinite) + x.recip()
+                        let q = self.builder.bind(&x.clone().recip())?;
+                        x.abs().apply(UnOp::AssertPosFinite) + assert_finite_expr(q.clone()) + q
                     }
                 }
                 MapOp::Relu => elems[0].clone().fmax(Expr::c(0.0)),
@@ -1750,10 +1762,21 @@ impl<'a> LowerCtx<'a> {
                 MapOp::Div => {
                     let a = elems[0].clone();
                     let b = elems[1].clone();
-                    if b.as_const().is_some_and(|c| c != 0.0 && c.is_finite()) {
-                        a / b
+                    if let (Some(ca), Some(cb)) = (a.as_const(), b.as_const()) {
+                        let q = ca / cb;
+                        if ca.is_finite() && cb != 0.0 && cb.is_finite() && q.is_finite() {
+                            Expr::c(q)
+                        } else {
+                            Expr::c(f64::NAN)
+                        }
                     } else {
-                        b.clone().abs().apply(UnOp::AssertPosFinite) + a / b
+                        let q = self.builder.bind(&(a / b.clone()))?;
+                        let guard = if b.as_const().is_some_and(|c| c != 0.0 && c.is_finite()) {
+                            assert_finite_expr(q.clone())
+                        } else {
+                            b.abs().apply(UnOp::AssertPosFinite) + assert_finite_expr(q.clone())
+                        };
+                        guard + q
                     }
                 }
                 MapOp::Pow => {
@@ -2365,13 +2388,7 @@ impl<'a> LowerCtx<'a> {
                 }
             } else {
                 let bound = self.builder.bind(e)?;
-                *e = self.cond_or(
-                    BranchCmp::Lt,
-                    bound.clone().abs(),
-                    Expr::c(f64::INFINITY),
-                    bound,
-                    Expr::c(f64::NAN),
-                )?;
+                *e = assert_finite_expr(bound.clone()) + bound;
             }
         }
         Ok(t)
@@ -6995,6 +7012,12 @@ fn scatter_lane(
         }
         out_data[out_flat] = val;
     }
+}
+
+/// Evaluates to `0.0` (with zero 1st/2nd derivatives) for every finite `f64` (including
+/// `±f64::MAX`, since `f64::MAX + 1.0 == f64::MAX`), and `NaN` for `±inf` or `NaN`.
+fn assert_finite_expr(e: Expr) -> Expr {
+    (e.abs() + Expr::c(1.0)).apply(UnOp::AssertPosFinite)
 }
 
 /// Returns `true` iff `root` is trivially guaranteed finite on finite parameter inputs (ONLY
