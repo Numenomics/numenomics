@@ -2235,4 +2235,94 @@ model repeated_log_mix[A](m: real[A, A]) {
         1e-12,
         1e-6,
     );
+
+    // P1-4 (Astra follow-up): Dynamic scalar `select` with non-scalar output MUST short-circuit
+    // the untaken branch so intermediate ops (`log(-x * u)` or `u / (x - 0.25)`) never execute
+    // unconditionally in the parent program.
+    let u_seq = vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+    let bound_u = BoundData::new()
+        .with_dim("A", 2)
+        .with_dim("B", 3)
+        .with_reals("u", u_seq.clone());
+    let data_u = DataEnv::new()
+        .with_dim("A", 2)
+        .with_dim("B", 3)
+        .with_reals("u", u_seq);
+
+    let short_circuit_log_src = r"
+model short_circuit_log[A, B](u: real[A, B]) {
+    x ~ normal(0, 1)
+    potential(x) += normal_lpdf(
+        select(x > 0, x, log_add_exp(log(-x * u), 0.0)), 0, 1)
+}
+";
+    assert_parity_and_fd(
+        short_circuit_log_src,
+        "short_circuit_log",
+        &bound_u,
+        &data_u,
+        &[vec![0.25], vec![-0.25]],
+        1e-12,
+        1e-6,
+    );
+    let log_model =
+        compile_source(short_circuit_log_src, &reg, Some("short_circuit_log")).expect("compile");
+    let log_post = ReducedPosterior::bind(
+        compile_plan(&log_model, CompileOptions::default()).expect("plan"),
+        &bound_u,
+    )
+    .expect("bind");
+    let mut log_ev = log_post.evaluator();
+    let mut log_grad = [0.0];
+    let Outcome::Finite(log_lp) = log_ev.value_grad(&[0.25], &mut log_grad) else {
+        panic!("expected finite lp at x=0.25 when untaken branch has log(-x * u)");
+    };
+    let expected_lp = 7.0 * (-0.5 * 0.25_f64.powi(2) - 0.5 * (2.0 * std::f64::consts::PI).ln());
+    assert!(
+        (log_lp - expected_lp).abs() < 1e-12,
+        "log_lp={log_lp} expected={expected_lp}"
+    );
+    assert!(
+        (log_grad[0] - (-1.75)).abs() < 1e-12,
+        "expected grad -1.75, got {}",
+        log_grad[0]
+    );
+
+    let short_circuit_div_src = r"
+model short_circuit_div[A, B](u: real[A, B]) {
+    x ~ normal(0, 1)
+    potential(x) += normal_lpdf(
+        select(x > 0, x, u / (x - 0.25)), 0, 1)
+}
+";
+    assert_parity_and_fd(
+        short_circuit_div_src,
+        "short_circuit_div",
+        &bound_u,
+        &data_u,
+        &[vec![0.25], vec![-0.5]],
+        1e-12,
+        1e-6,
+    );
+    let div_model =
+        compile_source(short_circuit_div_src, &reg, Some("short_circuit_div")).expect("compile");
+    let div_post = ReducedPosterior::bind(
+        compile_plan(&div_model, CompileOptions::default()).expect("plan"),
+        &bound_u,
+    )
+    .expect("bind");
+    let mut div_ev = div_post.evaluator();
+    let mut div_grad = [0.0];
+    let Outcome::Finite(div_lp) = div_ev.value_grad(&[0.25], &mut div_grad) else {
+        panic!("expected finite lp at x=0.25 when untaken branch has u / (x - 0.25)");
+    };
+    assert!(
+        (div_lp - expected_lp).abs() < 1e-12,
+        "div_lp={div_lp} expected={expected_lp}"
+    );
+    assert!(
+        (div_grad[0] - (-1.75)).abs() < 1e-12,
+        "expected grad -1.75, got {}",
+        div_grad[0]
+    );
 }

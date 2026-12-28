@@ -959,6 +959,57 @@ fn collect_vars_in_expr(
     }
 }
 
+fn expr_contains_user_ode(density: &Density<numenomics_model::Constrained>, expr: ExprId) -> bool {
+    let mut stack = vec![expr];
+    let mut visited = BTreeSet::new();
+    while let Some(id) = stack.pop() {
+        if !visited.insert(id) {
+            continue;
+        }
+        let Some(node) = density.exprs.get(id) else {
+            continue;
+        };
+        match &node.kind {
+            ExprKind::Call { kernel, args } => {
+                if numenomics_model::parse_user_ode_kernel(&kernel.0).is_some() {
+                    return true;
+                }
+                stack.extend(args.iter().copied());
+            }
+            ExprKind::Atom {
+                atom: Atom::Ref(vid),
+                ..
+            } => {
+                if let Some(dv) = density.deterministic_vars.iter().find(|v| v.id == *vid)
+                    && let Some(init) = dv.init
+                {
+                    stack.push(init);
+                }
+            }
+            ExprKind::Atom { .. } => {}
+            ExprKind::Map { args, .. } => stack.extend(args.iter().copied()),
+            ExprKind::Reduce { arg, .. } => stack.push(*arg),
+            ExprKind::Gather { source, index, .. } => {
+                stack.push(*source);
+                stack.push(*index);
+            }
+            ExprKind::Contract { inputs, .. } => {
+                stack.extend(inputs.iter().map(|&(e, _)| e));
+            }
+            ExprKind::Scan { init, body, .. } => {
+                stack.push(*init);
+                stack.push(*body);
+            }
+            ExprKind::LinOp(lo) => {
+                let mut exprs = Vec::new();
+                lo.collect_exprs(&mut exprs);
+                stack.extend(exprs);
+            }
+        }
+    }
+    false
+}
+
 fn collect_vars_in_linop(
     density: &Density<numenomics_model::Constrained>,
     lo: &LinOp,
@@ -1637,6 +1688,88 @@ impl<'a> LowerCtx<'a> {
             .map(|v| v.ty.dims.clone())
     }
 
+    /// Builds a pair of branch-isolated child contexts over compact captured parent slots so
+    /// operations bound inside either branch (`log`, `div`, `log_add_exp`, etc.) are emitted
+    /// solely into that branch's `CondBranch` sub-program and never execute unconditionally in
+    /// the parent program.
+    fn isolated_branch_ctxs(
+        &self,
+        then_expr: ExprId,
+        else_expr: ExprId,
+    ) -> (Vec<Expr>, Self, Self) {
+        let mut var_ids = Vec::new();
+        collect_vars_in_expr(self.density, then_expr, &mut var_ids);
+        collect_vars_in_expr(self.density, else_expr, &mut var_ids);
+        let has_user_ode = expr_contains_user_ode(self.density, then_expr)
+            || expr_contains_user_ode(self.density, else_expr);
+        let scope_vars: BTreeSet<VarId> = if has_user_ode {
+            self.vars.keys().copied().collect()
+        } else {
+            var_ids.into_iter().collect()
+        };
+
+        let mut seen: BTreeMap<usize, usize> = BTreeMap::new();
+        let mut captured: Vec<Expr> = Vec::new();
+        for &vid in &scope_vars {
+            if let Some(t) = self.vars.get(&vid) {
+                for e in &t.data {
+                    collect_expr_slots(e, &mut seen, &mut captured);
+                }
+            }
+            if let Some(ut) = self.unit_u_tensors.get(&vid) {
+                for e in &ut.data {
+                    collect_expr_slots(e, &mut seen, &mut captured);
+                }
+            }
+        }
+
+        let mut remapped_vars = BTreeMap::new();
+        let mut remapped_unit_u = BTreeMap::new();
+        for &vid in &scope_vars {
+            if let Some(t) = self.vars.get(&vid) {
+                let data = t.data.iter().map(|e| remap_expr_slots(e, &seen)).collect();
+                remapped_vars.insert(
+                    vid,
+                    SymTensor::from_vec(t.dims.clone(), t.shape.clone(), data),
+                );
+            }
+            if let Some(ut) = self.unit_u_tensors.get(&vid) {
+                let data = ut.data.iter().map(|e| remap_expr_slots(e, &seen)).collect();
+                remapped_unit_u.insert(
+                    vid,
+                    SymTensor::from_vec(ut.dims.clone(), ut.shape.clone(), data),
+                );
+            }
+        }
+
+        let n_cap = captured.len();
+        let then_ctx = Self {
+            density: self.density,
+            model: self.model,
+            dim_sizes: self.dim_sizes,
+            builder: NativeDensityBuilder::over_reals(n_cap),
+            vars: remapped_vars.clone(),
+            plate_indices: self.plate_indices.clone(),
+            unit_u_tensors: remapped_unit_u.clone(),
+            positive_data_vars: self.positive_data_vars.clone(),
+            unconstrained: self.unconstrained,
+            always_outside_support: false,
+        };
+        let else_ctx = Self {
+            density: self.density,
+            model: self.model,
+            dim_sizes: self.dim_sizes,
+            builder: NativeDensityBuilder::over_reals(n_cap),
+            vars: remapped_vars,
+            plate_indices: self.plate_indices.clone(),
+            unit_u_tensors: remapped_unit_u,
+            positive_data_vars: self.positive_data_vars.clone(),
+            unconstrained: self.unconstrained,
+            always_outside_support: false,
+        };
+        (captured, then_ctx, else_ctx)
+    }
+
     #[allow(clippy::too_many_lines)]
     fn lower_select(&mut self, args: &[ExprId]) -> Result<SymTensor, String> {
         if args.len() != 3 {
@@ -1719,23 +1852,30 @@ impl<'a> LowerCtx<'a> {
         }
         let lhs_t = self.lower_expr(cmp_args[0])?;
         let rhs_t = self.lower_expr(cmp_args[1])?;
-        let then_t = self.lower_expr(args[1])?;
-        let else_t = self.lower_expr(args[2])?;
         if lhs_t.is_scalar() && rhs_t.is_scalar() {
+            // Isolate both branches in dedicated sub-builders so NO operations from the untaken
+            // branch (e.g. `log(-x * u)` or `u / (x - 0.25)`) bind into the parent program.
+            let (captured, mut then_ctx, mut else_ctx) =
+                self.isolated_branch_ctxs(args[1], args[2]);
+            let then_t = then_ctx.lower_expr(args[1])?;
+            let else_t = else_ctx.lower_expr(args[2])?;
             let (out_dims, out_shape) = broadcast_dims_nary(&[
                 (&then_t.dims, &then_t.shape),
                 (&else_t.dims, &else_t.shape),
             ])?;
             let then_b = broadcast_sym_tensor(&then_t, &out_dims, &out_shape)?;
             let else_b = broadcast_sym_tensor(&else_t, &out_dims, &out_shape)?;
+            let then_map = then_ctx.builder.finish_vector_map(&then_b.data)?;
+            let else_map = else_ctx.builder.finish_vector_map(&else_b.data)?;
             let lhs = lhs_t.as_scalar()?.clone();
             let rhs = rhs_t.as_scalar()?.clone();
-            let (captured, remapped) = capture_expr_slots(&[&then_b.data, &else_b.data]);
-            let out =
-                self.builder
-                    .cond_branch(cmp, lhs, rhs, &captured, &remapped[0], &remapped[1])?;
+            let out = self
+                .builder
+                .cond_branch_maps(cmp, lhs, rhs, &captured, then_map, else_map)?;
             return Ok(SymTensor::from_vec(out_dims, out_shape, out));
         }
+        let then_t = self.lower_expr(args[1])?;
+        let else_t = self.lower_expr(args[2])?;
 
         // Vectorized elementwise `Select` matching Pass 0 and `RefInterpreter`: broadcast
         // `(cond, then, else)` symmetrically under order-preserving subsequence alignment.

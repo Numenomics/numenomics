@@ -319,6 +319,52 @@ impl NativeDensityBuilder {
         self.inner.call(ArrayMap::CondBranch(Box::new(br)), &args)
     }
 
+    /// Conditional branch over two pre-compiled branch sub-programs (`then_map`, `else_map`),
+    /// executing only the active sub-program in forward and reverse mode.
+    ///
+    /// Both maps must have `dim == captured.len()` and identical output lengths.
+    ///
+    /// # Errors
+    /// Returns an error string if input/output dimensions mismatch or lowering fails.
+    pub fn cond_branch_maps(
+        &mut self,
+        cmp: BranchCmp,
+        lhs: Expr,
+        rhs: Expr,
+        captured: &[Expr],
+        then_map: CompiledVectorMap,
+        else_map: CompiledVectorMap,
+    ) -> Result<Vec<Expr>, String> {
+        let n_cap = captured.len();
+        if then_map.dim != n_cap || else_map.dim != n_cap {
+            return Err(format!(
+                "cond_branch_maps input dim mismatch: captured={n_cap}, then={}, else={}",
+                then_map.dim, else_map.dim
+            ));
+        }
+        if then_map.outputs.len() != else_map.outputs.len() {
+            return Err(format!(
+                "cond_branch_maps output len mismatch: then={} vs else={}",
+                then_map.outputs.len(),
+                else_map.outputs.len()
+            ));
+        }
+        let br = CondBranch {
+            cmp: cmp.into(),
+            n_captured: n_cap,
+            n_out: then_map.outputs.len(),
+            then_prog: then_map.program,
+            then_out: then_map.outputs,
+            else_prog: else_map.program,
+            else_out: else_map.outputs,
+        };
+        let mut args = Vec::with_capacity(2 + n_cap);
+        args.push(lhs);
+        args.push(rhs);
+        args.extend_from_slice(captured);
+        self.inner.call(ArrayMap::CondBranch(Box::new(br)), &args)
+    }
+
     /// Non-stiff Dormand-Prince RK45 initial-value ODE solver with forward sensitivities,
     /// matching Stan's `integrate_ode_rk45` / Boost.Odeint step-for-step.
     ///
