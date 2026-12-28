@@ -26,6 +26,34 @@ use crate::model_graph::CompiledScalarExpr;
 
 /// Shortest stretch of contiguous or repeated operands that is run as its own batch.
 const MIN_STRETCH: usize = 16;
+
+/// Batched `softplus` + `sigmoid` derivative that preserves subnormal outputs below
+/// `vmath::EXP_MIN` (`-708`), matching `special::softplus_and_sigmoid` and `RefInterpreter`.
+#[inline]
+pub(super) fn softplus_with_subnormal_tail(a: &[f64], out: &mut [f64], sig: &mut [f64]) {
+    vmath::softplus(a, out, sig);
+    for ((&xi, oi), si) in a.iter().zip(out.iter_mut()).zip(sig.iter_mut()) {
+        if xi < -700.0 {
+            let (v, d) = numenomics_core::special::softplus_and_sigmoid(xi);
+            *oi = v;
+            *si = d;
+        }
+    }
+}
+
+/// Batched `sigmoid` + derivative that preserves subnormal outputs below `vmath::EXP_MIN`
+/// (`-708`), matching `special::sigmoid` and `RefInterpreter`.
+#[inline]
+pub(super) fn sigmoid_with_subnormal_tail(a: &[f64], out: &mut [f64], deriv: &mut [f64]) {
+    vmath::sigmoid(a, out, deriv);
+    for ((&xi, oi), di) in a.iter().zip(out.iter_mut()).zip(deriv.iter_mut()) {
+        if xi < -700.0 {
+            let e = xi.exp();
+            *oi = e;
+            *di = e;
+        }
+    }
+}
 /// Groups of fewer equal operations are not worth a batch.
 const MIN_BATCH: usize = 4;
 
@@ -431,31 +459,14 @@ impl Program {
                         UnOp::Exp => vmath::exp(a, out),
                         UnOp::Ln => vmath::ln(a, out),
                         UnOp::Softplus => {
-                            let sig = &mut aux[batch.aux..batch.aux + n];
-                            vmath::softplus(a, out, sig);
-                            // Preserve subnormal values and derivatives below `vmath::EXP_MIN`
-                            // (`-708`), matching `special::softplus_and_sigmoid` and `RefInterpreter`.
-                            for ((&xi, oi), si) in a.iter().zip(out.iter_mut()).zip(sig.iter_mut())
-                            {
-                                if xi < -700.0 {
-                                    let (v, d) = numenomics_core::special::softplus_and_sigmoid(xi);
-                                    *oi = v;
-                                    *si = d;
-                                }
-                            }
+                            softplus_with_subnormal_tail(
+                                a,
+                                out,
+                                &mut aux[batch.aux..batch.aux + n],
+                            );
                         }
                         UnOp::Sigmoid => {
-                            let deriv = &mut aux[batch.aux..batch.aux + n];
-                            vmath::sigmoid(a, out, deriv);
-                            for ((&xi, oi), di) in
-                                a.iter().zip(out.iter_mut()).zip(deriv.iter_mut())
-                            {
-                                if xi < -700.0 {
-                                    let e = xi.exp();
-                                    *oi = e;
-                                    *di = e;
-                                }
-                            }
+                            sigmoid_with_subnormal_tail(a, out, &mut aux[batch.aux..batch.aux + n]);
                         }
                         UnOp::Neg => vmath::zip_with_inlined(|x, _| -x, x, none, out),
                         UnOp::Abs => vmath::zip_with_inlined(|x, _| x.abs(), x, none, out),
@@ -959,6 +970,13 @@ impl Program {
                             OpKind::Tanh => {
                                 let t = vals[at];
                                 adj[s.a as usize] += g * t.mul_add(-t, 1.0);
+                            }
+                            OpKind::Bin(BinOp::Div) => {
+                                // Scale `g` by `1 / b` before multiplying by `vals[at] = a / b`
+                                // so tiny denominators (e.g. `1e-155`) never overflow `(a / b) / b`.
+                                let t = g / vals[s.b as usize];
+                                adj[s.a as usize] += t;
+                                adj[s.b as usize] -= t * vals[at];
                             }
                             OpKind::Bin(op) => {
                                 let (da, db) = bin_derivatives(op, a, vals[s.b as usize]);

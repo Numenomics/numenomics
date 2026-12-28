@@ -14,7 +14,10 @@ use std::collections::{BTreeMap, HashMap};
 
 use numenomics_core::vmath::{self, Operand};
 
-use super::{Batch, Index, Op, OpKind, Program, ProgramBuilder, node_id};
+use super::{
+    Batch, Index, Op, OpKind, Program, ProgramBuilder, node_id, sigmoid_with_subnormal_tail,
+    softplus_with_subnormal_tail,
+};
 use crate::array_map::{ArrayMap, CondBranch};
 use crate::graph::expr::{apply_bin, apply_un, bin_derivatives, un_derivative};
 use crate::graph::{BinOp, TNode, UnOp};
@@ -294,18 +297,18 @@ impl Program {
                     UnOp::Erf => vmath::erf(a, out),
                     UnOp::Softplus => {
                         if let Some(d) = aux_out {
-                            vmath::softplus(a, out, d);
+                            softplus_with_subnormal_tail(a, out, d);
                         } else {
                             tb.resize(k, 0.0);
-                            vmath::softplus(a, out, tb);
+                            softplus_with_subnormal_tail(a, out, tb);
                         }
                     }
                     UnOp::Sigmoid => {
                         if let Some(d) = aux_out {
-                            vmath::sigmoid(a, out, d);
+                            sigmoid_with_subnormal_tail(a, out, d);
                         } else {
                             tb.resize(k, 0.0);
-                            vmath::sigmoid(a, out, tb);
+                            sigmoid_with_subnormal_tail(a, out, tb);
                         }
                     }
                     UnOp::Neg => vmath::zip_with_inlined(|v, _| -v, x, none, out),

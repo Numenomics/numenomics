@@ -396,7 +396,12 @@ fn herbie_audited_kernels_extremes() {
             4.0 * EPS * want.abs().max(1.0),
         );
     }
-    assert_eq!(log_softplus(730.0), 730.0_f64.ln());
+    check_same(
+        "log_softplus",
+        &[730.0],
+        log_softplus(730.0),
+        730.0_f64.ln(),
+    );
     assert_eq!(log_softplus(-INF), -INF);
     assert_eq!(log_softplus(INF), INF);
     assert!(log_softplus(NAN).is_nan());
