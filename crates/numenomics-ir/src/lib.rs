@@ -52,7 +52,9 @@ mod sparse_rows;
 pub mod stan_mir;
 pub mod wiener;
 
-pub use compiled_density::{CompiledDensity, CompiledDensityStats, DensityScratch};
+pub use compiled_density::{
+    CompiledDensity, CompiledDensityStats, CondBranchSummary, DensityScratch,
+};
 pub use density_builder::{BranchCmp, CompiledVectorMap, NativeDensityBuilder, packed_lower_idx};
 pub use error::{IrError, IrResult};
 pub use funnel_map::{FunnelMap, FunnelMapScratch};

@@ -408,6 +408,8 @@ pub struct EvalContext<'a> {
     dim_sizes: BTreeMap<DimId, usize>,
     vars: BTreeMap<VarId, Tensor>,
     plate_indices: BTreeMap<DimId, usize>,
+    /// Active per-lane coordinate slices during vectorized `select` short-circuit evaluation.
+    slice_coords: BTreeMap<DimId, usize>,
 }
 
 impl<'a> EvalContext<'a> {
@@ -424,6 +426,7 @@ impl<'a> EvalContext<'a> {
             dim_sizes,
             vars,
             plate_indices: BTreeMap::new(),
+            slice_coords: BTreeMap::new(),
         }
     }
 
@@ -664,6 +667,7 @@ impl<'a> EvalContext<'a> {
             dim_sizes,
             vars,
             plate_indices: BTreeMap::new(),
+            slice_coords: BTreeMap::new(),
         })
     }
 
@@ -1533,22 +1537,33 @@ impl<'a> EvalContext<'a> {
             ExprKind::Atom { atom, dims } => match atom {
                 Atom::Const(lit) => Ok(Tensor::scalar(literal_to_scalar(lit))),
                 Atom::Fill { value } => {
-                    let shape: Vec<usize> = dims.iter().map(|d| self.dim_sizes[d]).collect();
+                    let out_dims: Vec<DimId> = dims
+                        .iter()
+                        .copied()
+                        .filter(|d| {
+                            !(self.slice_coords.contains_key(d)
+                                && dims.iter().filter(|&&x| x == *d).count() == 1)
+                        })
+                        .collect();
+                    let shape: Vec<usize> = out_dims.iter().map(|d| self.dim_sizes[d]).collect();
                     let n: usize = shape
                         .iter()
                         .product::<usize>()
                         .max(usize::from(shape.is_empty()));
                     Ok(Tensor {
-                        dims,
+                        dims: out_dims,
                         shape,
                         data: vec![literal_to_scalar(value); n],
                     })
                 }
-                Atom::Ref(vid) => self.vars.get(&vid).cloned().ok_or_else(|| Outcome::Fault {
-                    site,
-                    kind: FaultKind::MissingBinding,
-                    message: format!("unbound variable {vid:?}"),
-                }),
+                Atom::Ref(vid) => {
+                    let t = self.vars.get(&vid).ok_or_else(|| Outcome::Fault {
+                        site,
+                        kind: FaultKind::MissingBinding,
+                        message: format!("unbound variable {vid:?}"),
+                    })?;
+                    Ok(slice_tensor(t, &self.slice_coords))
+                }
                 Atom::PlateIndex(dim) => {
                     let idx = *self.plate_indices.get(&dim).ok_or_else(|| Outcome::Fault {
                         site,
@@ -1561,8 +1576,16 @@ impl<'a> EvalContext<'a> {
             },
             ExprKind::Map { op, args } => self.eval_map(op, &args, site, custom_kernel),
             ExprKind::Reduce { op, arg, dims } => {
-                let t = self.eval_expr_inner(arg, custom_kernel)?;
-                t.reduce(op, &dims, site)
+                let saved: Vec<(DimId, usize)> = dims
+                    .iter()
+                    .filter_map(|d| self.slice_coords.remove(d).map(|c| (*d, c)))
+                    .collect();
+                let res = self.eval_expr_inner(arg, custom_kernel);
+                for (d, c) in saved {
+                    self.slice_coords.insert(d, c);
+                }
+                let reduced = res?.reduce(op, &dims, site)?;
+                Ok(slice_tensor(&reduced, &self.slice_coords))
             }
             ExprKind::Gather {
                 source,
@@ -1570,22 +1593,39 @@ impl<'a> EvalContext<'a> {
                 axis,
                 index,
             } => {
-                let src = self.eval_expr_inner(source, custom_kernel.as_deref_mut())?;
+                let saved = self.slice_coords.remove(&dim);
+                let src_res = self.eval_expr_inner(source, custom_kernel.as_deref_mut());
+                if let Some(c) = saved {
+                    self.slice_coords.insert(dim, c);
+                }
+                let src = src_res?;
                 let idx = self.eval_expr_inner(index, custom_kernel)?;
-                src.gather(dim, axis, &idx, site)
+                let gathered = src.gather(dim, axis, &idx, site)?;
+                Ok(slice_tensor(&gathered, &self.slice_coords))
             }
             ExprKind::Contract { inputs, output } => {
-                let mut evaluated = Vec::with_capacity(inputs.len());
-                for (eid, labels) in &inputs {
-                    evaluated.push((
-                        self.eval_expr_inner(*eid, custom_kernel.as_deref_mut())?,
-                        labels.as_slice(),
-                    ));
-                }
-                let refs: Vec<(&Tensor, &[u8])> = evaluated.iter().map(|(t, l)| (t, *l)).collect();
-                eval_contract(&refs, &output, site)
+                let saved = std::mem::take(&mut self.slice_coords);
+                let res = (|| {
+                    let mut evaluated = Vec::with_capacity(inputs.len());
+                    for (eid, labels) in &inputs {
+                        evaluated.push((
+                            self.eval_expr_inner(*eid, custom_kernel.as_deref_mut())?,
+                            labels.as_slice(),
+                        ));
+                    }
+                    let refs: Vec<(&Tensor, &[u8])> =
+                        evaluated.iter().map(|(t, l)| (t, *l)).collect();
+                    eval_contract(&refs, &output, site)
+                })();
+                self.slice_coords = saved;
+                Ok(slice_tensor(&res?, &self.slice_coords))
             }
-            ExprKind::LinOp(op) => self.materialize_linop(&op, site, custom_kernel),
+            ExprKind::LinOp(op) => {
+                let saved = std::mem::take(&mut self.slice_coords);
+                let res = self.materialize_linop(&op, site, custom_kernel);
+                self.slice_coords = saved;
+                Ok(slice_tensor(&res?, &self.slice_coords))
+            }
             ExprKind::Scan {
                 seq_dim,
                 init,
@@ -1593,127 +1633,143 @@ impl<'a> EvalContext<'a> {
                 body,
                 output,
             } => {
-                let len = self.dim_sizes[&seq_dim];
-                let mut carry = self.eval_expr_inner(init, custom_kernel.as_deref_mut())?;
-                let prev_plate = self.plate_indices.get(&seq_dim).copied();
-                let prev_carry = self.vars.get(&carry_var).cloned();
-                let mut all_steps = if output == ScanOutput::All {
-                    Vec::with_capacity(len * carry.data.len())
-                } else {
-                    Vec::new()
-                };
-                // Execute the scan loop in a fallible closure so `carry_var` and
-                // `plate_indices[seq_dim]` are restored on every exit path, including faults.
-                let loop_res: Result<Tensor, Outcome> = (|| {
-                    for t in 0..len {
-                        self.plate_indices.insert(seq_dim, t);
-                        self.vars.insert(carry_var, carry);
-                        carry = self.eval_expr_inner(body, custom_kernel.as_deref_mut())?;
-                        if output == ScanOutput::All {
-                            all_steps.extend_from_slice(&carry.data);
+                let saved_slices = std::mem::take(&mut self.slice_coords);
+                let res = (|| {
+                    let len = self.dim_sizes[&seq_dim];
+                    let mut carry = self.eval_expr_inner(init, custom_kernel.as_deref_mut())?;
+                    let prev_plate = self.plate_indices.get(&seq_dim).copied();
+                    let prev_carry = self.vars.get(&carry_var).cloned();
+                    let mut all_steps = if output == ScanOutput::All {
+                        Vec::with_capacity(len * carry.data.len())
+                    } else {
+                        Vec::new()
+                    };
+                    // Execute the scan loop in a fallible closure so `carry_var` and
+                    // `plate_indices[seq_dim]` are restored on every exit path, including faults.
+                    let loop_res: Result<Tensor, Outcome> = (|| {
+                        for t in 0..len {
+                            self.plate_indices.insert(seq_dim, t);
+                            self.vars.insert(carry_var, carry);
+                            carry = self.eval_expr_inner(body, custom_kernel.as_deref_mut())?;
+                            if output == ScanOutput::All {
+                                all_steps.extend_from_slice(&carry.data);
+                            }
                         }
+                        Ok(carry)
+                    })();
+                    if let Some(old_carry) = prev_carry {
+                        self.vars.insert(carry_var, old_carry);
+                    } else {
+                        self.vars.remove(&carry_var);
                     }
-                    Ok(carry)
+                    if let Some(old) = prev_plate {
+                        self.plate_indices.insert(seq_dim, old);
+                    } else {
+                        self.plate_indices.remove(&seq_dim);
+                    }
+                    let carry = loop_res?;
+                    if output == ScanOutput::All {
+                        let mut out_dims = vec![seq_dim];
+                        out_dims.extend_from_slice(&carry.dims);
+                        let mut out_shape = vec![len];
+                        out_shape.extend_from_slice(&carry.shape);
+                        Ok(Tensor {
+                            dims: out_dims,
+                            shape: out_shape,
+                            data: all_steps,
+                        })
+                    } else {
+                        Ok(carry)
+                    }
                 })();
-                if let Some(old_carry) = prev_carry {
-                    self.vars.insert(carry_var, old_carry);
-                } else {
-                    self.vars.remove(&carry_var);
-                }
-                if let Some(old) = prev_plate {
-                    self.plate_indices.insert(seq_dim, old);
-                } else {
-                    self.plate_indices.remove(&seq_dim);
-                }
-                let carry = loop_res?;
-                if output == ScanOutput::All {
-                    let mut out_dims = vec![seq_dim];
-                    out_dims.extend_from_slice(&carry.dims);
-                    let mut out_shape = vec![len];
-                    out_shape.extend_from_slice(&carry.shape);
-                    Ok(Tensor {
-                        dims: out_dims,
-                        shape: out_shape,
-                        data: all_steps,
-                    })
-                } else {
-                    Ok(carry)
-                }
+                self.slice_coords = saved_slices;
+                Ok(slice_tensor(&res?, &self.slice_coords))
             }
             ExprKind::Call { kernel, args } => {
-                if is_ode_kernel(&kernel.0) {
-                    let active = [
-                        args.first()
-                            .is_some_and(|&a| self.expr_depends_on_param(a, 0)),
-                        args.get(3)
-                            .is_some_and(|&a| self.expr_depends_on_param(a, 0)),
-                    ];
-                    let mut evaluated = Vec::with_capacity(args.len());
-                    for a in args {
-                        evaluated.push(self.eval_expr_inner(a, custom_kernel.as_deref_mut())?);
-                    }
-                    crate::ode::eval_ode_kernel_with_active(&kernel.0, &evaluated, active, site)
-                } else if let Some((stiff, ode_id)) = parse_user_ode_kernel(&kernel.0) {
-                    self.eval_user_ode(&kernel.0, stiff, ode_id, &args, site)
-                } else if kernel.0 == VEC_LIKE_KERNEL {
-                    if args.len() < 2 {
-                        return Err(Outcome::Fault {
-                            site,
-                            kind: FaultKind::DimensionMismatch,
-                            message: format!(
-                                "`{VEC_LIKE_KERNEL}` expects template vector and at least 1 element"
-                            ),
-                        });
-                    }
-                    let tmpl = self.eval_expr_inner(args[0], custom_kernel.as_deref_mut())?;
-                    if tmpl.dims.len() != 1 {
-                        return Err(Outcome::Fault {
-                            site,
-                            kind: FaultKind::DimensionMismatch,
-                            message: format!(
-                                "`{VEC_LIKE_KERNEL}` template must be 1D, got shape {:?}",
-                                tmpl.shape
-                            ),
-                        });
-                    }
-                    let expected_len = tmpl.shape[0];
-                    if args.len() - 1 != expected_len {
-                        return Err(Outcome::Fault {
-                            site,
-                            kind: FaultKind::DimensionMismatch,
-                            message: format!(
-                                "`{VEC_LIKE_KERNEL}` expected {expected_len} element(s), got {}",
-                                args.len() - 1
-                            ),
-                        });
-                    }
-                    let mut data = Vec::with_capacity(expected_len);
-                    for &a in &args[1..] {
-                        let s = self
-                            .eval_expr_inner(a, custom_kernel.as_deref_mut())?
-                            .to_scalar(site)?;
-                        data.push(Scalar::Real(s.as_f64(site)?));
-                    }
-                    Ok(Tensor {
-                        dims: tmpl.dims,
-                        shape: tmpl.shape,
-                        data,
-                    })
-                } else if let Some(density) = DensityKernel::from_name(&kernel.0) {
-                    let mut evaluated = Vec::with_capacity(args.len());
-                    for a in args {
-                        evaluated.push(self.eval_expr_inner(a, custom_kernel.as_deref_mut())?);
-                    }
-                    eval_density_kernel(density, &evaluated, site)
-                } else if custom_kernel.is_some() {
-                    let mut evaluated = Vec::with_capacity(args.len());
-                    for a in args {
-                        evaluated.push(self.eval_expr_inner(a, custom_kernel.as_deref_mut())?);
-                    }
-                    if let Some(res) = custom_kernel
-                        .and_then(|hook| hook(id, &kernel.0, &evaluated, &self.plate_indices, site))
-                    {
-                        res
+                let saved_slices = std::mem::take(&mut self.slice_coords);
+                let res = (|| {
+                    if is_ode_kernel(&kernel.0) {
+                        let active = [
+                            args.first()
+                                .is_some_and(|&a| self.expr_depends_on_param(a, 0)),
+                            args.get(3)
+                                .is_some_and(|&a| self.expr_depends_on_param(a, 0)),
+                        ];
+                        let mut evaluated = Vec::with_capacity(args.len());
+                        for a in args {
+                            evaluated.push(self.eval_expr_inner(a, custom_kernel.as_deref_mut())?);
+                        }
+                        crate::ode::eval_ode_kernel_with_active(&kernel.0, &evaluated, active, site)
+                    } else if let Some((stiff, ode_id)) = parse_user_ode_kernel(&kernel.0) {
+                        self.eval_user_ode(&kernel.0, stiff, ode_id, &args, site)
+                    } else if kernel.0 == VEC_LIKE_KERNEL {
+                        if args.len() < 2 {
+                            return Err(Outcome::Fault {
+                                site,
+                                kind: FaultKind::DimensionMismatch,
+                                message: format!(
+                                    "`{VEC_LIKE_KERNEL}` expects template vector and at least 1 element"
+                                ),
+                            });
+                        }
+                        let tmpl = self.eval_expr_inner(args[0], custom_kernel.as_deref_mut())?;
+                        if tmpl.dims.len() != 1 {
+                            return Err(Outcome::Fault {
+                                site,
+                                kind: FaultKind::DimensionMismatch,
+                                message: format!(
+                                    "`{VEC_LIKE_KERNEL}` template must be 1D, got shape {:?}",
+                                    tmpl.shape
+                                ),
+                            });
+                        }
+                        let expected_len = tmpl.shape[0];
+                        if args.len() - 1 != expected_len {
+                            return Err(Outcome::Fault {
+                                site,
+                                kind: FaultKind::DimensionMismatch,
+                                message: format!(
+                                    "`{VEC_LIKE_KERNEL}` expected {expected_len} element(s), got {}",
+                                    args.len() - 1
+                                ),
+                            });
+                        }
+                        let mut data = Vec::with_capacity(expected_len);
+                        for &a in &args[1..] {
+                            let s = self
+                                .eval_expr_inner(a, custom_kernel.as_deref_mut())?
+                                .to_scalar(site)?;
+                            data.push(Scalar::Real(s.as_f64(site)?));
+                        }
+                        Ok(Tensor {
+                            dims: tmpl.dims,
+                            shape: tmpl.shape,
+                            data,
+                        })
+                    } else if let Some(density) = DensityKernel::from_name(&kernel.0) {
+                        let mut evaluated = Vec::with_capacity(args.len());
+                        for a in args {
+                            evaluated.push(self.eval_expr_inner(a, custom_kernel.as_deref_mut())?);
+                        }
+                        eval_density_kernel(density, &evaluated, site)
+                    } else if custom_kernel.is_some() {
+                        let mut evaluated = Vec::with_capacity(args.len());
+                        for a in args {
+                            evaluated.push(self.eval_expr_inner(a, custom_kernel.as_deref_mut())?);
+                        }
+                        if let Some(res) = custom_kernel.and_then(|hook| {
+                            hook(id, &kernel.0, &evaluated, &self.plate_indices, site)
+                        }) {
+                            res
+                        } else {
+                            Err(Outcome::Fault {
+                                site,
+                                kind: FaultKind::UnsupportedOperation,
+                                message: format!(
+                                    "unregistered kernel call `{kernel}` in reference interpreter"
+                                ),
+                            })
+                        }
                     } else {
                         Err(Outcome::Fault {
                             site,
@@ -1723,15 +1779,9 @@ impl<'a> EvalContext<'a> {
                             ),
                         })
                     }
-                } else {
-                    Err(Outcome::Fault {
-                        site,
-                        kind: FaultKind::UnsupportedOperation,
-                        message: format!(
-                            "unregistered kernel call `{kernel}` in reference interpreter"
-                        ),
-                    })
-                }
+                })();
+                self.slice_coords = saved_slices;
+                Ok(slice_tensor(&res?, &self.slice_coords))
             }
         }
     }
@@ -1856,6 +1906,183 @@ impl<'a> EvalContext<'a> {
         ))
     }
 
+    fn infer_sliced_dims_shape(
+        &self,
+        expr_id: ExprId,
+        site: SourceSpan,
+    ) -> Result<(Vec<DimId>, Vec<usize>), Outcome> {
+        let raw_dims = infer_expr_dims(&self.model.exprs, expr_id, &|vid| {
+            self.vars
+                .get(&vid)
+                .map(|t| t.dims.clone())
+                .or_else(|| self.model.var(vid).map(|v| v.ty.dims.clone()))
+        })
+        .map_err(|message| Outcome::Fault {
+            site,
+            kind: FaultKind::DimensionMismatch,
+            message,
+        })?;
+        let dims: Vec<DimId> = raw_dims
+            .iter()
+            .copied()
+            .filter(|d| {
+                !(self.slice_coords.contains_key(d)
+                    && raw_dims.iter().filter(|&&x| x == *d).count() == 1)
+            })
+            .collect();
+        let shape = dims
+            .iter()
+            .map(|d| {
+                self.dim_sizes
+                    .get(d)
+                    .copied()
+                    .ok_or_else(|| Outcome::Fault {
+                        site,
+                        kind: FaultKind::MissingBinding,
+                        message: format!("unbound dim {d:?} in select branch"),
+                    })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok((dims, shape))
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn eval_select(
+        &mut self,
+        args: &[ExprId],
+        site: SourceSpan,
+        mut custom_kernel: Option<&mut KernelHook<'_>>,
+    ) -> Result<Tensor, Outcome> {
+        let cond = self.eval_expr_inner(args[0], custom_kernel.as_deref_mut())?;
+        if cond.is_scalar() {
+            let take_then = cond.to_scalar(site)?.as_bool(site)?;
+            let (taken_id, untaken_id) = if take_then {
+                (args[1], args[2])
+            } else {
+                (args[2], args[1])
+            };
+            let taken = self.eval_expr_inner(taken_id, custom_kernel)?;
+            let (untaken_dims, untaken_shape) = self.infer_sliced_dims_shape(untaken_id, site)?;
+            let (out_dims, out_shape) = combine_broadcast_dims(
+                &taken.dims,
+                &taken.shape,
+                &untaken_dims,
+                &untaken_shape,
+                site,
+            )?;
+            return taken.broadcast_to(&out_dims, &out_shape, site);
+        }
+
+        let mut cond_bools = Vec::with_capacity(cond.data.len());
+        let (mut any_true, mut any_false) = (false, false);
+        for &c in &cond.data {
+            let b = c.as_bool(site)?;
+            any_true |= b;
+            any_false |= !b;
+            cond_bools.push(b);
+        }
+
+        // Uniform vector condition: never evaluate the untaken branch (RFC §8 Rule 2).
+        if !any_false || !any_true {
+            let (taken_id, untaken_id) = if any_true {
+                (args[1], args[2])
+            } else {
+                (args[2], args[1])
+            };
+            let taken = self.eval_expr_inner(taken_id, custom_kernel)?;
+            let (untaken_dims, untaken_shape) = self.infer_sliced_dims_shape(untaken_id, site)?;
+            let (out_dims, out_shape) = combine_broadcast_dims_nary(
+                &[
+                    (&cond.dims, &cond.shape),
+                    (&taken.dims, &taken.shape),
+                    (&untaken_dims, &untaken_shape),
+                ],
+                site,
+            )?;
+            return taken.broadcast_to(&out_dims, &out_shape, site);
+        }
+
+        // Mixed vector condition: evaluate each lane's taken branch under coordinate slicing
+        // so untaken lane faults never fire (when `cond.dims` has distinct axes).
+        let distinct_cond = {
+            let unique: std::collections::BTreeSet<DimId> = cond.dims.iter().copied().collect();
+            unique.len() == cond.dims.len()
+        };
+        if !distinct_cond {
+            let then_t = self.eval_expr_inner(args[1], custom_kernel.as_deref_mut())?;
+            let else_t = self.eval_expr_inner(args[2], custom_kernel)?;
+            return eval_ternary_map(&cond, &then_t, &else_t, site, |c, t, e| {
+                if c.as_bool(site)? { Ok(t) } else { Ok(e) }
+            });
+        }
+
+        let (then_dims, then_shape) = self.infer_sliced_dims_shape(args[1], site)?;
+        let (else_dims, else_shape) = self.infer_sliced_dims_shape(args[2], site)?;
+        let (out_dims, out_shape) = combine_broadcast_dims_nary(
+            &[
+                (&cond.dims, &cond.shape),
+                (&then_dims, &then_shape),
+                (&else_dims, &else_shape),
+            ],
+            site,
+        )?;
+        let cond_pos = axis_positions(&cond.dims, &out_dims, site)?;
+        let mut rem_axes = Vec::new();
+        let mut rem_dims = Vec::new();
+        let mut rem_shape = Vec::new();
+        for (ax, (&d, &len)) in out_dims.iter().zip(&out_shape).enumerate() {
+            if !cond_pos.contains(&ax) {
+                rem_axes.push(ax);
+                rem_dims.push(d);
+                rem_shape.push(len);
+            }
+        }
+        let out_total: usize = out_shape
+            .iter()
+            .product::<usize>()
+            .max(usize::from(out_shape.is_empty()));
+        let mut out_data = vec![Scalar::Real(0.0); out_total];
+        let cond_strides = compute_strides(&cond.shape);
+        let out_strides = compute_strides(&out_shape);
+        let rem_strides = compute_strides(&rem_shape);
+
+        for (c_flat, &take_then) in cond_bools.iter().enumerate() {
+            let c_coords = unflatten(c_flat, &cond_strides, &cond.shape);
+            let mut prev = Vec::with_capacity(cond.dims.len());
+            for (&d, &coord) in cond.dims.iter().zip(&c_coords) {
+                prev.push((d, self.slice_coords.insert(d, coord)));
+            }
+            let taken_id = if take_then { args[1] } else { args[2] };
+            let lane_res = self.eval_expr_inner(taken_id, custom_kernel.as_deref_mut());
+            for (d, old) in prev {
+                if let Some(v) = old {
+                    self.slice_coords.insert(d, v);
+                } else {
+                    self.slice_coords.remove(&d);
+                }
+            }
+            let lane_t = lane_res?.broadcast_to(&rem_dims, &rem_shape, site)?;
+            let base_off: usize = cond_pos
+                .iter()
+                .zip(&c_coords)
+                .map(|(&ax, &coord)| coord * out_strides[ax])
+                .sum();
+            for (r_flat, &val) in lane_t.data.iter().enumerate() {
+                let r_coords = unflatten(r_flat, &rem_strides, &rem_shape);
+                let mut out_flat = base_off;
+                for (&ax, &rc) in rem_axes.iter().zip(&r_coords) {
+                    out_flat += rc * out_strides[ax];
+                }
+                out_data[out_flat] = val;
+            }
+        }
+        Ok(Tensor {
+            dims: out_dims,
+            shape: out_shape,
+            data: out_data,
+        })
+    }
+
     #[allow(clippy::too_many_lines)]
     fn eval_map(
         &mut self,
@@ -1878,53 +2105,7 @@ impl<'a> EvalContext<'a> {
         // Guarded Select: ONLY evaluate the taken branch when condition is scalar! (RFC §8 Rule 2)
         // Still broadcast the taken branch to the combined static layout of both branches.
         if op == MapOp::Select {
-            let cond = self.eval_expr_inner(args[0], custom_kernel.as_deref_mut())?;
-            if cond.is_scalar() {
-                let take_then = cond.to_scalar(site)?.as_bool(site)?;
-                let (taken_id, untaken_id) = if take_then {
-                    (args[1], args[2])
-                } else {
-                    (args[2], args[1])
-                };
-                let taken = self.eval_expr_inner(taken_id, custom_kernel)?;
-                let untaken_dims = infer_expr_dims(&self.model.exprs, untaken_id, &|vid| {
-                    self.vars
-                        .get(&vid)
-                        .map(|t| t.dims.clone())
-                        .or_else(|| self.model.var(vid).map(|v| v.ty.dims.clone()))
-                })
-                .map_err(|message| Outcome::Fault {
-                    site,
-                    kind: FaultKind::DimensionMismatch,
-                    message,
-                })?;
-                let untaken_shape = untaken_dims
-                    .iter()
-                    .map(|d| {
-                        self.dim_sizes
-                            .get(d)
-                            .copied()
-                            .ok_or_else(|| Outcome::Fault {
-                                site,
-                                kind: FaultKind::MissingBinding,
-                                message: format!("unbound dim {d:?} in select branch"),
-                            })
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
-                let (out_dims, out_shape) = combine_broadcast_dims(
-                    &taken.dims,
-                    &taken.shape,
-                    &untaken_dims,
-                    &untaken_shape,
-                    site,
-                )?;
-                return taken.broadcast_to(&out_dims, &out_shape, site);
-            }
-            let then_t = self.eval_expr_inner(args[1], custom_kernel.as_deref_mut())?;
-            let else_t = self.eval_expr_inner(args[2], custom_kernel)?;
-            return eval_ternary_map(&cond, &then_t, &else_t, site, |c, t, e| {
-                if c.as_bool(site)? { Ok(t) } else { Ok(e) }
-            });
+            return self.eval_select(args, site, custom_kernel);
         }
 
         if op == MapOp::LogMix {
@@ -1940,7 +2121,7 @@ impl<'a> EvalContext<'a> {
         if let MapOp::Expand(dim) = op {
             let inner = self.eval_expr_inner(args[0], custom_kernel)?;
             let len = self.dim_sizes[&dim];
-            return Ok(inner.expand(dim, len));
+            return Ok(slice_tensor(&inner.expand(dim, len), &self.slice_coords));
         }
 
         if op.arity() == 1 {
@@ -2649,5 +2830,54 @@ fn eval_density_kernel(
     match outcome {
         Outcome::Finite(v) => Ok(Tensor::scalar(Scalar::Real(v))),
         other => Err(other),
+    }
+}
+
+/// Slices a tensor along any uniquely-occurring dimension fixed in `slice`.
+fn slice_tensor(t: &Tensor, slice: &BTreeMap<DimId, usize>) -> Tensor {
+    if slice.is_empty() || t.dims.is_empty() {
+        return t.clone();
+    }
+    let mut kept_axes = Vec::new();
+    let mut fixed_axes = Vec::new();
+    let mut out_dims = Vec::new();
+    let mut out_shape = Vec::new();
+    for (ax, (&d, &len)) in t.dims.iter().zip(&t.shape).enumerate() {
+        if let Some(&coord) = slice.get(&d)
+            && t.dims.iter().filter(|&&x| x == d).count() == 1
+        {
+            fixed_axes.push((ax, coord));
+        } else {
+            kept_axes.push(ax);
+            out_dims.push(d);
+            out_shape.push(len);
+        }
+    }
+    if fixed_axes.is_empty() {
+        return t.clone();
+    }
+    let src_strides = t.strides();
+    let base_off: usize = fixed_axes
+        .iter()
+        .map(|&(ax, coord)| coord * src_strides[ax])
+        .sum();
+    let out_total: usize = out_shape
+        .iter()
+        .product::<usize>()
+        .max(usize::from(out_shape.is_empty()));
+    let out_strides = compute_strides(&out_shape);
+    let mut data = Vec::with_capacity(out_total);
+    for flat in 0..out_total {
+        let coords = unflatten(flat, &out_strides, &out_shape);
+        let mut src_flat = base_off;
+        for (&ax, &c) in kept_axes.iter().zip(&coords) {
+            src_flat += c * src_strides[ax];
+        }
+        data.push(t.data[src_flat]);
+    }
+    Tensor {
+        dims: out_dims,
+        shape: out_shape,
+        data,
     }
 }

@@ -671,9 +671,11 @@ fn bin_derivs_1_2(op: BinOp, a: f64, b: f64) -> (f64, f64, f64, f64, f64) {
         BinOp::Mul => (b, a, 0.0, 1.0, 0.0),
         BinOp::Div => {
             let inv = b.recip();
-            let q = a * inv;
+            let q = a / b;
+            let fb = -(q / b);
             let inv2 = inv * inv;
-            (inv, -q * inv, 0.0, -inv2, 2.0 * q * inv2)
+            let fbb = -2.0 * (fb / b);
+            (inv, fb, 0.0, -inv2, fbb)
         }
         BinOp::LogAddExp => {
             let (pa, pb) = bin_derivatives(BinOp::LogAddExp, a, b);
@@ -1275,3 +1277,6 @@ fn array_map_vjp_pair_hvp(
         _ => unreachable!("unsupported pair ArrayMap passed supports_hvp check"),
     }
 }
+
+#[cfg(test)]
+mod ieee754_matrix;

@@ -998,7 +998,9 @@ impl FgLowerCtx<'_> {
                 MapOp::Inv => fg_un(elems[0].clone(), Expr::recip),
                 MapOp::Relu => fg_un(elems[0].clone(), |x| x.fmax(Expr::c(0.0))),
                 MapOp::Expm1 => fg_un(elems[0].clone(), |x| x.apply(UnOp::Expm1)),
-                MapOp::Lgamma => fg_un(elems[0].clone(), |x| x.apply(UnOp::Lgamma)),
+                MapOp::Lgamma => fg_un(elems[0].clone(), |x| {
+                    x.clone().apply(UnOp::AssertPosFinite) + x.apply(UnOp::Lgamma)
+                }),
                 MapOp::NormalCdf => fg_un(elems[0].clone(), |x| x.normal_lcdf().exp()),
                 MapOp::PhiApprox => fg_un(elems[0].clone(), |x| {
                     (Expr::c(0.07056) * x.clone().powi(3) + Expr::c(1.5976) * x).sigmoid()
@@ -1274,19 +1276,26 @@ impl FgLowerCtx<'_> {
             self.has_log_sum_exp = true;
         }
         let src = self.lower_expr(arg)?;
-        let red_set: BTreeSet<DimId> = reduce_dims.iter().copied().collect();
+        let mut red_remaining: Vec<DimId> = reduce_dims.to_vec();
         let mut kept_axes = Vec::new();
         let mut out_dims = Vec::new();
         let mut out_shape = Vec::new();
         let mut red_count = 1usize;
         for (ax, (&d, &s)) in src.dims.iter().zip(&src.shape).enumerate() {
-            if red_set.contains(&d) {
+            if let Some(pos) = red_remaining.iter().position(|&rd| rd == d) {
+                red_remaining.remove(pos);
                 red_count *= s;
             } else {
                 kept_axes.push(ax);
                 out_dims.push(d);
                 out_shape.push(s);
             }
+        }
+        if !red_remaining.is_empty() {
+            return Err(format!(
+                "cannot reduce dims {red_remaining:?} missing from {:?}",
+                src.dims
+            ));
         }
         let out_total: usize = out_shape
             .iter()

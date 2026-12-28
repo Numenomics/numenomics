@@ -369,6 +369,52 @@ impl Program {
         self.batches.iter().map(|b| b.n).sum()
     }
 
+    /// Recursive summary of conditional branches, fusion, captures, and branch-program ops.
+    pub(crate) fn cond_branch_summary(&self) -> crate::compiled_density::CondBranchSummary {
+        let mut out = crate::compiled_density::CondBranchSummary::default();
+        self.accum_cond_branch_summary(&mut out);
+        out
+    }
+
+    fn accum_cond_branch_summary(&self, out: &mut crate::compiled_density::CondBranchSummary) {
+        for b in &self.batches {
+            match &b.op {
+                Op::CondBranchBatch {
+                    branch, n_lanes, ..
+                } => {
+                    out.batch_count += 1;
+                    out.max_batch_lanes = out.max_batch_lanes.max(*n_lanes);
+                    out.max_captured = out.max_captured.max(branch.n_captured);
+                    out.total_branch_operations +=
+                        branch.then_prog.operations() + branch.else_prog.operations();
+                    branch.then_prog.accum_cond_branch_summary(out);
+                    branch.else_prog.accum_cond_branch_summary(out);
+                }
+                Op::Map(m, _) | Op::Map2(m, _, _) => match &**m {
+                    ArrayMap::CondBranch(br) => {
+                        out.scalar_count += 1;
+                        out.max_captured = out.max_captured.max(br.n_captured);
+                        out.total_branch_operations +=
+                            br.then_prog.operations() + br.else_prog.operations();
+                        br.then_prog.accum_cond_branch_summary(out);
+                        br.else_prog.accum_cond_branch_summary(out);
+                    }
+                    ArrayMap::CondBranchBatch { branch, n_lanes } => {
+                        out.batch_count += 1;
+                        out.max_batch_lanes = out.max_batch_lanes.max(*n_lanes);
+                        out.max_captured = out.max_captured.max(branch.n_captured);
+                        out.total_branch_operations +=
+                            branch.then_prog.operations() + branch.else_prog.operations();
+                        branch.then_prog.accum_cond_branch_summary(out);
+                        branch.else_prog.accum_cond_branch_summary(out);
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn has_map(&self, pred: impl Fn(&ArrayMap) -> bool) -> bool {
         self.batches.iter().any(|b| match &b.op {
