@@ -10,7 +10,9 @@ use crate::math::{
     ordered_sratio_logp, phi_approx, scalar_dist_cens_logp, scalar_dist_logp,
     scalar_dist_trunc_logp, sigmoid, softplus, std_normal_lcdf, tan_half_inv,
 };
-use crate::tensor::{Scalar, Tensor, compute_strides, eval_contract, unflatten};
+use crate::tensor::{
+    Scalar, Tensor, combine_broadcast_dims, compute_strides, eval_contract, unflatten,
+};
 use numenomics_model::{
     Atom, DensityKernel, DimId, DistFamily, DistModifier, Dtype, Evaluator, ExprId, ExprKind,
     FactorKind, FaultKind, GpKernel, Layout, LinOp, Literal, MapOp, Model, Outcome, PotentialRole,
@@ -2354,27 +2356,10 @@ where
             data: out,
         });
     }
-    // General strict subset broadcast across 3 operands.
-    let mut out_dims = a.dims.clone();
-    let mut out_shape = a.shape.clone();
-    for other in [b, c] {
-        if other.dims.is_empty() {
-            continue;
-        }
-        if out_dims.is_empty() || out_dims.iter().all(|d| other.dims.contains(d)) {
-            out_dims.clone_from(&other.dims);
-            out_shape.clone_from(&other.shape);
-        } else if !other.dims.iter().all(|d| out_dims.contains(d)) {
-            return Err(Outcome::Fault {
-                site,
-                kind: FaultKind::DimensionMismatch,
-                message: format!(
-                    "incompatible dims {:?}, {:?}, {:?} in ternary map",
-                    a.dims, b.dims, c.dims
-                ),
-            });
-        }
-    }
+    // General strict order-preserving subsequence broadcast across 3 operands (matches Pass 0).
+    let (dims_ab, shape_ab) = combine_broadcast_dims(&a.dims, &a.shape, &b.dims, &b.shape, site)?;
+    let (out_dims, out_shape) =
+        combine_broadcast_dims(&dims_ab, &shape_ab, &c.dims, &c.shape, site)?;
     let out_strides = compute_strides(&out_shape);
     let a_strides = a.strides();
     let b_strides = b.strides();
@@ -2440,6 +2425,16 @@ fn eval_binary_scalar(
             MapOp::Le => return Ok(Scalar::Bool(ia <= ib)),
             MapOp::Gt => return Ok(Scalar::Bool(ia > ib)),
             MapOp::Ge => return Ok(Scalar::Bool(ia >= ib)),
+            _ => {}
+        }
+    }
+
+    if let (Scalar::Bool(ba), Scalar::Bool(bb)) = (a, b) {
+        match op {
+            MapOp::And => return Ok(Scalar::Bool(ba && bb)),
+            MapOp::Or => return Ok(Scalar::Bool(ba || bb)),
+            MapOp::Eq => return Ok(Scalar::Bool(ba == bb)),
+            MapOp::Ne => return Ok(Scalar::Bool(ba != bb)),
             _ => {}
         }
     }
@@ -2536,6 +2531,25 @@ fn eval_density_kernel(
     }
     let outcome = match density {
         DensityKernel::NormalLpdf => {
+            let mut common_dims: Option<&[DimId]> = None;
+            for arg in args {
+                if !arg.dims.is_empty() {
+                    if let Some(prev) = common_dims {
+                        if prev != arg.dims.as_slice() {
+                            return Err(Outcome::Fault {
+                                site,
+                                kind: FaultKind::DimensionMismatch,
+                                message: format!(
+                                    "normal_lpdf argument dims {:?} do not match {:?}",
+                                    arg.dims, prev
+                                ),
+                            });
+                        }
+                    } else {
+                        common_dims = Some(&arg.dims);
+                    }
+                }
+            }
             let xs = args[0].to_f64_vec(site)?;
             let mus = args[1].to_f64_vec(site)?;
             let sds = args[2].to_f64_vec(site)?;

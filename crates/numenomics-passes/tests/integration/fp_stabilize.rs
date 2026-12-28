@@ -785,21 +785,17 @@ fn rejects_a_certificate_for_something_else() {
 
 #[test]
 fn refuses_misaligned_tensor_log_add_exp_and_repeated_axis_log_mix() {
-    // Finding 2a: a[I, J] and b[J, I] have opposite axis orders, so `Select` branches
-    // would have mismatched flat layouts. Must NOT fire `LogAddExpSelect`.
-    let misaligned = compile(
-        r"
+    // Finding 2a: a[I, J] and b[J, I] have opposite axis orders, so Pass 0 rejects the
+    // transposed broadcast up front AND `stabilize_fp_expressions` still refuses unchecked IR.
+    let misaligned_src = r"
 model misaligned[I, J](a: real[I, J], b: real[J, I]) {
     x ~ normal(0, 1)
     potential(x) += sum(log(exp(a) + exp(b)))
 }
-",
-    );
+";
     assert!(
-        stabilize_fp_expressions(&misaligned.to_constrained_density())
-            .expect("ok")
-            .is_none(),
-        "LogAddExpSelect must refuse misaligned tensor axes [I, J] vs [J, I]"
+        compile_source(misaligned_src, &ModuleRegistry::new(), None).is_err(),
+        "Pass 0 must reject transposed tensor axes [I, J] vs [J, I]"
     );
 
     // Same axis order [I, J] vs [I, J] IS safe and fires cleanly.
@@ -816,6 +812,22 @@ model aligned[I, J](a: real[I, J], b: real[I, J]) {
             .expect("certified")
             .is_some(),
         "LogAddExpSelect should still fire on identically aligned tensors [I, J]"
+    );
+
+    // Defense-in-depth: even if Pass 0 is bypassed with transposed dims `[J, I]` on `b`,
+    // `stabilize_fp_expressions` refuses to fire `LogAddExpSelect`.
+    let mut unchecked_misaligned = aligned;
+    let b_var = unchecked_misaligned
+        .vars
+        .iter_mut()
+        .find(|v| v.name == "b")
+        .expect("b");
+    b_var.ty.dims.reverse();
+    assert!(
+        stabilize_fp_expressions(&unchecked_misaligned.to_constrained_density())
+            .expect("ok")
+            .is_none(),
+        "LogAddExpSelect must refuse misaligned tensor axes [I, J] vs [J, I]"
     );
 
     // Finding 2b: repeated axes [N, N] with scalar p mishandles axis mapping in RefInterpreter.
@@ -955,16 +967,34 @@ fn rejects_cyclic_or_forward_referencing_post_arena_suffix() {
 
 #[test]
 fn refuses_broadcast_transposed_and_unary_repeated_axis_layouts() {
-    // Re-check Finding 1a: `v[J] + a[I, J]` broadcasts to `[I, J]` (mirroring `Tensor::zip_map`),
-    // which does NOT match `b[J, I]`. Must NOT fire `LogAddExpSelect`.
-    let broadcast_transposed = compile(
-        r"
+    // Re-check Finding 1a: `v[J] + a[I, J]` broadcasts to `[I, J]`, which does NOT match `b[J, I]`.
+    // Pass 0 now rejects this up front; also verify defense-in-depth on unchecked IR.
+    let broadcast_transposed_src = r"
 model broadcast_transposed[I, J](v: real[J], a: real[I, J], b: real[J, I]) {
+    x ~ normal(0, 1)
+    potential(x) += sum(log(exp(v + a) + exp(b)))
+}
+";
+    assert!(
+        compile_source(broadcast_transposed_src, &ModuleRegistry::new(), None).is_err(),
+        "Pass 0 must reject transposed v[J] + a[I, J] combined with b[J, I]"
+    );
+    let mut broadcast_transposed = compile(
+        r"
+model broadcast_transposed[I, J](v: real[J], a: real[I, J], b: real[I, J]) {
     x ~ normal(0, 1)
     potential(x) += sum(log(exp(v + a) + exp(b)))
 }
 ",
     );
+    broadcast_transposed
+        .vars
+        .iter_mut()
+        .find(|v| v.name == "b")
+        .expect("b")
+        .ty
+        .dims
+        .reverse();
     assert!(
         stabilize_fp_expressions(&broadcast_transposed.to_constrained_density())
             .expect("ok")
@@ -989,15 +1019,34 @@ model unary_repeated[N](a: real[N, N], b: real[N, N]) {
         "LogMix must preserve [N, N] through unary Neg and refuse repeated axes"
     );
 
-    // Re-check Finding 1c: scalar-condition `select(c, a[I, J], b[J, I])` has dynamic layout.
-    let select_dynamic = compile(
-        r"
+    // Re-check Finding 1c: scalar-condition `select(c, a[I, J], b[J, I])` is rejected by Pass 0
+    // AND refused by `stabilize_fp_expressions` on unchecked IR.
+    let select_dynamic_src = r"
 model select_dynamic[I, J](c: bool, a: real[I, J], b: real[J, I]) {
+    x ~ normal(0, 1)
+    potential(x) += sum(log(exp(select(c, a, b)) + exp(a)))
+}
+";
+    assert!(
+        compile_source(select_dynamic_src, &ModuleRegistry::new(), None).is_err(),
+        "Pass 0 must reject transposed select branches [I, J] vs [J, I]"
+    );
+    let mut select_dynamic = compile(
+        r"
+model select_dynamic[I, J](c: bool, a: real[I, J], b: real[I, J]) {
     x ~ normal(0, 1)
     potential(x) += sum(log(exp(select(c, a, b)) + exp(a)))
 }
 ",
     );
+    select_dynamic
+        .vars
+        .iter_mut()
+        .find(|v| v.name == "b")
+        .expect("b")
+        .ty
+        .dims
+        .reverse();
     assert!(
         stabilize_fp_expressions(&select_dynamic.to_constrained_density())
             .expect("ok")
@@ -1708,16 +1757,35 @@ model vec_log_add_exp[N]() {
 
 #[test]
 fn lower_select_rejects_misaligned_and_scalar_then_tensor_layouts() {
-    // Transposed `else` branch `[J, I]` vs condition `[I, J]` must be rejected at bind.
+    // Transposed `else` branch `[J, I]` vs condition `[I, J]` is rejected by Pass 0 up front
+    // AND refused at bind on unchecked IR.
+    let transposed_else_src = r"
+model transposed_else[I, J](b: real[J, I]) {
+    a: real[I, J] ~ normal(0, 1)
+    potential(a) += sum(select(a > 0, a, b))
+}
+";
+    assert!(
+        compile_source(transposed_else_src, &ModuleRegistry::new(), None).is_err(),
+        "Pass 0 must reject transposed else layout [J, I] vs cond [I, J]"
+    );
     let transposed_else = compile(
         r"
-model transposed_else[I, J](b: real[J, I]) {
+model transposed_else[I, J](b: real[I, J]) {
     a: real[I, J] ~ normal(0, 1)
     potential(a) += sum(select(a > 0, a, b))
 }
 ",
     );
-    let plan = compile_plan(&transposed_else, CompileOptions::default()).expect("compile");
+    let mut plan = compile_plan(&transposed_else, CompileOptions::default()).expect("compile");
+    plan.post_constrained
+        .data_vars
+        .iter_mut()
+        .find(|v| v.name == "b")
+        .expect("b")
+        .ty
+        .dims
+        .reverse();
     let mut bound = BoundData::new();
     bound.dim_sizes.insert("I".to_owned(), 2);
     bound.dim_sizes.insert("J".to_owned(), 2);
@@ -1745,18 +1813,39 @@ model scalar_then[I]() {
         "vectorized select must reject scalar `then` with non-scalar condition"
     );
 
-    // Scalar condition with transposed branches `[I, J]` vs `[J, I]` must be rejected.
+    // Scalar condition with transposed branches `[I, J]` vs `[J, I]` is rejected by Pass 0
+    // AND refused at bind on unchecked IR.
+    let scalar_cond_transposed_src = r"
+model scalar_cond_transposed[I, J](b: real[J, I]) {
+    s ~ normal(0, 1)
+    a: real[I, J] ~ normal(0, 1)
+    potential(s, a) += sum(select(s > 0, a, b))
+}
+";
+    assert!(
+        compile_source(scalar_cond_transposed_src, &ModuleRegistry::new(), None).is_err(),
+        "Pass 0 must reject scalar select with transposed branch layouts [I, J] vs [J, I]"
+    );
     let scalar_cond_transposed = compile(
         r"
-model scalar_cond_transposed[I, J](b: real[J, I]) {
+model scalar_cond_transposed[I, J](b: real[I, J]) {
     s ~ normal(0, 1)
     a: real[I, J] ~ normal(0, 1)
     potential(s, a) += sum(select(s > 0, a, b))
 }
 ",
     );
-    let scalar_cond_plan =
+    let mut scalar_cond_plan =
         compile_plan(&scalar_cond_transposed, CompileOptions::default()).expect("compile");
+    scalar_cond_plan
+        .post_constrained
+        .data_vars
+        .iter_mut()
+        .find(|v| v.name == "b")
+        .expect("b")
+        .ty
+        .dims
+        .reverse();
     assert!(
         ReducedPosterior::bind(scalar_cond_plan, &bound).is_err(),
         "scalar select must reject transposed branch layouts [I, J] vs [J, I]"

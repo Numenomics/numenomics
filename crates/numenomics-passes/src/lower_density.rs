@@ -1499,8 +1499,8 @@ impl<'a> LowerCtx<'a> {
             evaluated.push(self.lower_expr(a)?);
         }
 
-        // Broadcast across scalar/matching-shape tensors.
-        let (out_dims, out_shape) = broadcast_shape(&evaluated);
+        // Broadcast across scalar/matching-shape/order-preserving subsequence tensors.
+        let (out_dims, out_shape) = broadcast_shape(&evaluated)?;
         let total: usize = out_shape
             .iter()
             .product::<usize>()
@@ -1763,7 +1763,7 @@ impl<'a> LowerCtx<'a> {
             )
         };
         let tensors = [ln_p, ln_1mp, lp1_t, lp2_t];
-        let (out_dims, out_shape) = broadcast_shape(&tensors);
+        let (out_dims, out_shape) = broadcast_shape(&tensors)?;
         let total: usize = out_shape
             .iter()
             .product::<usize>()
@@ -2347,6 +2347,21 @@ impl<'a> LowerCtx<'a> {
         let x_t = self.lower_expr(args[0])?;
         let mu_t = self.lower_expr(args[1])?;
         let sd_t = self.lower_expr(args[2])?;
+        let mut common_dims: Option<&[DimId]> = None;
+        for t in [&x_t, &mu_t, &sd_t] {
+            if !t.dims.is_empty() {
+                if let Some(prev) = common_dims {
+                    if prev != t.dims.as_slice() {
+                        return Err(format!(
+                            "normal_lpdf argument dims {:?} do not match {:?}",
+                            t.dims, prev
+                        ));
+                    }
+                } else {
+                    common_dims = Some(&t.dims);
+                }
+            }
+        }
         if x_t.data.is_empty() || mu_t.data.is_empty() || sd_t.data.is_empty() {
             return Err("normal_lpdf arguments must be non-empty".to_owned());
         }
@@ -3059,7 +3074,7 @@ impl<'a> LowerCtx<'a> {
             match family {
                 DistFamily::Normal => {
                     let all = [val_t, args_t.remove(0), args_t.remove(0)];
-                    let (dims, shape) = broadcast_shape(&all);
+                    let (dims, shape) = broadcast_shape(&all)?;
                     let total: usize = shape
                         .iter()
                         .product::<usize>()
@@ -3112,7 +3127,7 @@ impl<'a> LowerCtx<'a> {
                 }
                 DistFamily::BernoulliLogit => {
                     let all = [val_t, args_t.remove(0)];
-                    let (dims, shape) = broadcast_shape(&all);
+                    let (dims, shape) = broadcast_shape(&all)?;
                     let total: usize = shape
                         .iter()
                         .product::<usize>()
@@ -3654,7 +3669,7 @@ impl<'a> LowerCtx<'a> {
         let mut all = Vec::with_capacity(1 + args_t.len());
         all.push(val_t);
         all.extend(args_t);
-        let (dims, shape) = broadcast_shape(&all);
+        let (dims, shape) = broadcast_shape(&all)?;
         let total: usize = if shape.is_empty() {
             1
         } else {
@@ -4926,8 +4941,18 @@ fn squared_dist(data: &[Expr], feat_dim: usize, i: usize, j: usize) -> Expr {
     )
 }
 
-/// Strict binary broadcast layout matching `numenomics-ref`'s `Tensor::zip_map`
-/// (exact dim-list match, scalar broadcast, or strict distinct-dim subset broadcast).
+fn is_subsequence(sub: &[DimId], sup: &[DimId]) -> bool {
+    let mut sup_iter = sup.iter();
+    sub.iter().all(|d| sup_iter.any(|x| x == d))
+}
+
+fn has_distinct_dims(dims: &[DimId]) -> bool {
+    let mut seen = BTreeSet::new();
+    dims.iter().all(|&d| seen.insert(d))
+}
+
+/// Strict binary broadcast layout matching Pass 0 and `numenomics-ref`'s `Tensor::zip_map`
+/// (exact dim-list match, scalar broadcast, or strict order-preserving subsequence broadcast).
 fn zip_map_shape(lhs: &SymTensor, rhs: &SymTensor) -> Result<(Vec<DimId>, Vec<usize>), String> {
     if lhs.dims == rhs.dims {
         if lhs.shape != rhs.shape {
@@ -4944,17 +4969,22 @@ fn zip_map_shape(lhs: &SymTensor, rhs: &SymTensor) -> Result<(Vec<DimId>, Vec<us
     if rhs.is_scalar() {
         return Ok((lhs.dims.clone(), lhs.shape.clone()));
     }
-    let has_distinct = |dims: &[DimId]| {
-        let mut seen = BTreeSet::new();
-        dims.iter().all(|&d| seen.insert(d))
-    };
-    if !has_distinct(&lhs.dims) || !has_distinct(&rhs.dims) {
+    if !has_distinct_dims(&lhs.dims) || !has_distinct_dims(&rhs.dims) {
         return Err(format!(
             "repeated dims in vectorized select comparison broadcast {:?} vs {:?}",
             lhs.dims, rhs.dims
         ));
     }
-    let check_subset = |sub: &SymTensor, sup: &SymTensor| -> Result<bool, String> {
+    if lhs.dims.len() == rhs.dims.len() {
+        return Err(format!(
+            "transposed or incompatible dims {:?} and {:?} in vectorized select comparison",
+            lhs.dims, rhs.dims
+        ));
+    }
+    let check_subseq = |sub: &SymTensor, sup: &SymTensor| -> Result<bool, String> {
+        if !is_subsequence(&sub.dims, &sup.dims) {
+            return Ok(false);
+        }
         for (&sd, &ss) in sub.dims.iter().zip(&sub.shape) {
             let Some(pos) = sup.dims.iter().position(|&d| d == sd) else {
                 return Ok(false);
@@ -4968,19 +4998,19 @@ fn zip_map_shape(lhs: &SymTensor, rhs: &SymTensor) -> Result<(Vec<DimId>, Vec<us
         }
         Ok(true)
     };
-    if check_subset(rhs, lhs)? {
+    if check_subseq(rhs, lhs)? {
         Ok((lhs.dims.clone(), lhs.shape.clone()))
-    } else if check_subset(lhs, rhs)? {
+    } else if check_subseq(lhs, rhs)? {
         Ok((rhs.dims.clone(), rhs.shape.clone()))
     } else {
         Err(format!(
-            "incompatible dims {:?} and {:?} in vectorized select comparison",
+            "incompatible or transposed subset dims {:?} and {:?} in vectorized select comparison",
             lhs.dims, rhs.dims
         ))
     }
 }
 
-fn broadcast_shape(tensors: &[SymTensor]) -> (Vec<DimId>, Vec<usize>) {
+fn broadcast_shape(tensors: &[SymTensor]) -> Result<(Vec<DimId>, Vec<usize>), String> {
     let mut dims: Vec<DimId> = Vec::new();
     let mut shape: Vec<usize> = Vec::new();
     for t in tensors {
@@ -4990,17 +5020,61 @@ fn broadcast_shape(tensors: &[SymTensor]) -> (Vec<DimId>, Vec<usize>) {
         if dims.is_empty() {
             dims.clone_from(&t.dims);
             shape.clone_from(&t.shape);
-        } else if dims != t.dims {
-            // Allow subset broadcasting by named DimId (appending any missing DimIds).
-            for (&d, &s) in t.dims.iter().zip(&t.shape) {
-                if !dims.contains(&d) {
-                    dims.push(d);
-                    shape.push(s);
+            continue;
+        }
+        if dims == t.dims {
+            if shape != t.shape {
+                return Err(format!(
+                    "broadcast shape mismatch {:?} vs {:?} for dims {dims:?}",
+                    shape, t.shape
+                ));
+            }
+            continue;
+        }
+        if !has_distinct_dims(&dims) || !has_distinct_dims(&t.dims) {
+            return Err(format!(
+                "cannot broadcast repeated-axis dims {dims:?} with {:?}",
+                t.dims
+            ));
+        }
+        if dims.len() == t.dims.len() {
+            return Err(format!(
+                "transposed or incompatible dims {dims:?} and {:?} cannot be implicitly zipped",
+                t.dims
+            ));
+        }
+        if is_subsequence(&dims, &t.dims) {
+            for (&sd, &ss) in dims.iter().zip(&shape) {
+                if let Some(pos) = t.dims.iter().position(|&d| d == sd)
+                    && t.shape[pos] != ss
+                {
+                    return Err(format!(
+                        "mismatched size for dim {sd:?} ({ss} vs {}) in broadcast",
+                        t.shape[pos]
+                    ));
                 }
             }
+            dims.clone_from(&t.dims);
+            shape.clone_from(&t.shape);
+        } else if is_subsequence(&t.dims, &dims) {
+            for (&sd, &ss) in t.dims.iter().zip(&t.shape) {
+                if let Some(pos) = dims.iter().position(|&d| d == sd)
+                    && shape[pos] != ss
+                {
+                    return Err(format!(
+                        "mismatched size for dim {sd:?} ({ss} vs {}) in broadcast",
+                        shape[pos]
+                    ));
+                }
+            }
+        } else {
+            return Err(format!(
+                "incompatible or transposed subset dims {dims:?} and {:?} in broadcast",
+                t.dims
+            ));
         }
     }
-    (dims, shape)
+    Ok((dims, shape))
 }
 
 fn index_broadcast(

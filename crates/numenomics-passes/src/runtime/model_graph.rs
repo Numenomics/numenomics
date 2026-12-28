@@ -961,7 +961,7 @@ impl FgLowerCtx<'_> {
         for &a in args {
             evaluated.push(self.lower_expr(a)?);
         }
-        let (out_dims, out_shape) = broadcast_shape(&evaluated);
+        let (out_dims, out_shape) = broadcast_shape(&evaluated)?;
         let total: usize = out_shape
             .iter()
             .product::<usize>()
@@ -1166,7 +1166,7 @@ impl FgLowerCtx<'_> {
             )
         };
         let tensors = [ln_p, ln_1mp, lp1_t, lp2_t];
-        let (out_dims, out_shape) = broadcast_shape(&tensors);
+        let (out_dims, out_shape) = broadcast_shape(&tensors)?;
         let total: usize = out_shape
             .iter()
             .product::<usize>()
@@ -1643,7 +1643,7 @@ impl FgLowerCtx<'_> {
         match family {
             DistFamily::Normal if args_t.len() == 2 => {
                 let all = [val_t, args_t.remove(0), args_t.remove(0)];
-                let (dims, shape) = broadcast_shape(&all);
+                let (dims, shape) = broadcast_shape(&all)?;
                 let total: usize = shape
                     .iter()
                     .product::<usize>()
@@ -1672,7 +1672,7 @@ impl FgLowerCtx<'_> {
             }
             DistFamily::BernoulliLogit if args_t.len() == 1 => {
                 let all = [val_t, args_t.remove(0)];
-                let (dims, shape) = broadcast_shape(&all);
+                let (dims, shape) = broadcast_shape(&all)?;
                 let total: usize = shape
                     .iter()
                     .product::<usize>()
@@ -1703,7 +1703,7 @@ impl FgLowerCtx<'_> {
             }
             DistFamily::HalfNormal if args_t.len() == 1 => {
                 let all = [val_t, args_t.remove(0)];
-                let (dims, shape) = broadcast_shape(&all);
+                let (dims, shape) = broadcast_shape(&all)?;
                 let total: usize = shape
                     .iter()
                     .product::<usize>()
@@ -1723,7 +1723,7 @@ impl FgLowerCtx<'_> {
             }
             DistFamily::Exponential if args_t.len() == 1 => {
                 let all = [val_t, args_t.remove(0)];
-                let (dims, shape) = broadcast_shape(&all);
+                let (dims, shape) = broadcast_shape(&all)?;
                 let total: usize = shape
                     .iter()
                     .product::<usize>()
@@ -1750,7 +1750,7 @@ impl FgLowerCtx<'_> {
             }
             DistFamily::Cauchy if args_t.len() == 2 => {
                 let all = [val_t, args_t.remove(0), args_t.remove(0)];
-                let (dims, shape) = broadcast_shape(&all);
+                let (dims, shape) = broadcast_shape(&all)?;
                 let total: usize = shape
                     .iter()
                     .product::<usize>()
@@ -1779,7 +1779,7 @@ impl FgLowerCtx<'_> {
             }
             DistFamily::StudentT if args_t.len() == 3 => {
                 let all = [val_t, args_t.remove(0), args_t.remove(0), args_t.remove(0)];
-                let (dims, shape) = broadcast_shape(&all);
+                let (dims, shape) = broadcast_shape(&all)?;
                 let total: usize = shape
                     .iter()
                     .product::<usize>()
@@ -2265,18 +2265,79 @@ fn bcast_elem(t: &FgTensor, idx: usize) -> Result<FgVal, String> {
     }
 }
 
-fn broadcast_shape(tensors: &[FgTensor]) -> (Vec<DimId>, Vec<usize>) {
-    let mut dims = Vec::new();
-    let mut shape = Vec::new();
+fn broadcast_shape(tensors: &[FgTensor]) -> Result<(Vec<DimId>, Vec<usize>), String> {
+    let has_distinct = |dims: &[DimId]| {
+        let mut seen = BTreeSet::new();
+        dims.iter().all(|&d| seen.insert(d))
+    };
+    let is_subseq = |sub: &[DimId], sup: &[DimId]| {
+        let mut sup_iter = sup.iter();
+        sub.iter().all(|d| sup_iter.any(|x| x == d))
+    };
+    let mut dims: Vec<DimId> = Vec::new();
+    let mut shape: Vec<usize> = Vec::new();
     for t in tensors {
-        for (&d, &s) in t.dims.iter().zip(&t.shape) {
-            if !dims.contains(&d) {
-                dims.push(d);
-                shape.push(s);
+        if t.dims.is_empty() {
+            continue;
+        }
+        if dims.is_empty() {
+            dims.clone_from(&t.dims);
+            shape.clone_from(&t.shape);
+            continue;
+        }
+        if dims == t.dims {
+            if shape != t.shape {
+                return Err(format!(
+                    "broadcast shape mismatch {:?} vs {:?} for dims {dims:?}",
+                    shape, t.shape
+                ));
             }
+            continue;
+        }
+        if !has_distinct(&dims) || !has_distinct(&t.dims) {
+            return Err(format!(
+                "cannot broadcast repeated-axis dims {dims:?} with {:?}",
+                t.dims
+            ));
+        }
+        if dims.len() == t.dims.len() {
+            return Err(format!(
+                "transposed or incompatible dims {dims:?} and {:?} cannot be implicitly zipped",
+                t.dims
+            ));
+        }
+        if is_subseq(&dims, &t.dims) {
+            for (&sd, &ss) in dims.iter().zip(&shape) {
+                if let Some(pos) = t.dims.iter().position(|&d| d == sd)
+                    && t.shape[pos] != ss
+                {
+                    return Err(format!(
+                        "mismatched size for dim {sd:?} ({ss} vs {}) in broadcast",
+                        t.shape[pos]
+                    ));
+                }
+            }
+            dims.clone_from(&t.dims);
+            shape.clone_from(&t.shape);
+        } else if is_subseq(&t.dims, &dims) {
+            for (&sd, &ss) in t.dims.iter().zip(&t.shape) {
+                if let Some(pos) = dims.iter().position(|&d| d == sd)
+                    && shape[pos] != ss
+                {
+                    return Err(format!(
+                        "mismatched size for dim {sd:?} ({ss} vs {}) in broadcast",
+                        shape[pos]
+                    ));
+                }
+            }
+        } else {
+            return Err(format!(
+                "incompatible or transposed subset dims {dims:?} and {:?} in broadcast",
+                t.dims
+            ));
         }
     }
-    (dims, shape)
+    Ok((dims, shape))
 }
 
 fn row_major_strides(shape: &[usize]) -> Vec<usize> {

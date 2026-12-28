@@ -1935,3 +1935,134 @@ model lotka_volterra[N, seq S = 2, seq P = 4](
         );
     }
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn pass0_rejects_transposed_dims_and_bool_numeric_mapops_and_preserves_subseq_parity() {
+    let reg = ModuleRegistry::new();
+
+    // P1-1 counterexample 1: `normal_lpdf(log_add_exp(u + x, v), v, 1)` with u[A,B] and v[B,A].
+    let transpose_lae_src = r"
+model transpose_lae[A, B](u: real[A, B], v: real[B, A]) {
+    x ~ normal(0, 1)
+    potential(x) += normal_lpdf(log_add_exp(u + x, v), v, 1)
+}
+";
+    let err = compile_source(transpose_lae_src, &reg, Some("transpose_lae"))
+        .expect_err("transposed log_add_exp(u + x, v) must be rejected by Pass 0")
+        .to_string();
+    assert!(
+        err.contains("DimMismatch") && err.contains("transposed"),
+        "expected DimMismatch/transposed diagnostic, got: {err}"
+    );
+
+    // P1-1 counterexample 2: `u + v` with u[A,B] and v[B,A].
+    let transpose_add_src = r"
+model transpose_add[A, B](u: real[A, B], v: real[B, A]) {
+    x ~ normal(0, 1)
+    potential(x) += sum(u + v) + x
+}
+";
+    let err = compile_source(transpose_add_src, &reg, Some("transpose_add"))
+        .expect_err("transposed u + v must be rejected by Pass 0")
+        .to_string();
+    assert!(
+        err.contains("DimMismatch") && err.contains("transposed"),
+        "expected DimMismatch/transposed diagnostic, got: {err}"
+    );
+
+    // P1-1 counterexample 3: out-of-order subset [B, A] vs [A, B, C].
+    let transpose_sub_src = r"
+model transpose_sub[A, B, C](u: real[B, A], w: real[A, B, C]) {
+    x ~ normal(0, 1)
+    potential(x) += sum(u + w) + x
+}
+";
+    let err = compile_source(transpose_sub_src, &reg, Some("transpose_sub"))
+        .expect_err("out-of-order subset [B, A] + [A, B, C] must be rejected by Pass 0")
+        .to_string();
+    assert!(
+        err.contains("DimMismatch") && err.contains("transposed"),
+        "expected DimMismatch/transposed diagnostic, got: {err}"
+    );
+
+    // P1-1 positive parity: order-preserving subset broadcasts (including shorter-operand-first
+    // `[B]` + `[A, B]` passed into `normal_lpdf(..., b, 1.0)`) must match RefInterpreter & FD!
+    let subseq_src = r"
+model subseq_broadcast[A, B](a: real[A], b: real[B], m: real[A, B]) {
+    x ~ normal(0, 1)
+    p: unit ~ beta(2, 2)
+    z1 = log_add_exp(b + x, m)
+    z2 = log_add_exp(m + x, a)
+    z3 = log_mix(p, b, m + x)
+    potential(x, p) += normal_lpdf(z1, m, 1.0) + normal_lpdf(z2, m, 1.0) + sum(z3)
+}
+";
+    let a_vals = vec![0.3, -0.4];
+    let b_vals = vec![0.2, 1.1, -0.7];
+    let m_vals = vec![0.5, -0.2, 0.9, -1.1, 0.4, 0.6];
+    let bound = BoundData::new()
+        .with_dim("A", 2)
+        .with_dim("B", 3)
+        .with_reals("a", a_vals.clone())
+        .with_reals("b", b_vals.clone())
+        .with_reals("m", m_vals.clone());
+    let data = DataEnv::new()
+        .with_dim("A", 2)
+        .with_dim("B", 3)
+        .with_reals("a", a_vals)
+        .with_reals("b", b_vals)
+        .with_reals("m", m_vals);
+    assert_parity_and_fd(
+        subseq_src,
+        "subseq_broadcast",
+        &bound,
+        &data,
+        &[vec![0.25, 0.1], vec![-0.8, -0.6]],
+        1e-12,
+        1e-6,
+    );
+
+    // P1-2 counterexample: `log_add_exp(1 < 2, x)` and `(1 < 2) + x` rejected cleanly by Pass 0.
+    for (name, expr) in [
+        ("bool_lae", "log_add_exp(1 < 2, x)"),
+        ("bool_add", "(1 < 2) + x"),
+        ("bool_exp", "exp(1 < 2) + x"),
+    ] {
+        let src = format!(
+            r"
+model {name} {{
+    x ~ normal(0, 1)
+    potential(x) += {expr}
+}}
+"
+        );
+        let err = compile_source(&src, &reg, Some(name))
+            .expect_err("Bool operand in numeric MapOp must be rejected by Pass 0")
+            .to_string();
+        assert!(
+            err.contains("TypeMismatch"),
+            "{name}: expected TypeMismatch diagnostic, got: {err}"
+        );
+    }
+
+    // P1-2 positive: `select(1 < 2, 1.0, 0.0)` and logical ops (`&&`, `||`, `!`) continue to work
+    // and match RefInterpreter.
+    let valid_bool_src = r"
+model valid_bool_bridge {
+    x ~ normal(0, 1)
+    s = select((1 < 2) && !(3 < 2), 1.0, 0.0)
+    t = select((1 < 2) || (3 < 2), x, -x)
+    potential(x) += log_add_exp(s, t)
+}
+";
+    assert_parity_and_fd(
+        valid_bool_src,
+        "valid_bool_bridge",
+        &BoundData::new(),
+        &DataEnv::new(),
+        &[vec![0.35], vec![-1.2]],
+        1e-12,
+        1e-6,
+    );
+}

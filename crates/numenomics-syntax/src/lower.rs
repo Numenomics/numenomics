@@ -1893,7 +1893,9 @@ impl<'a> Lowerer<'a> {
             rhs.ty.dims.clone()
         } else if rhs.ty.dims.is_empty() || lhs.ty.dims == rhs.ty.dims {
             lhs.ty.dims.clone()
-        } else if lhs.ty.dims.iter().all(|d| rhs.ty.dims.contains(d)) {
+        } else if lhs.ty.dims.len() < rhs.ty.dims.len()
+            && is_dim_subsequence(&lhs.ty.dims, &rhs.ty.dims)
+        {
             rhs.ty.dims.clone()
         } else {
             // Preserve lhs dims; Pass 0 `check_model` will catch any illegal broadcast cleanly.
@@ -2946,7 +2948,11 @@ impl<'a> Lowerer<'a> {
         for a in args {
             let lowered = self.lower_expr(a, scope)?;
             stage = stage.join(lowered.ty.stage);
-            if out_dims.is_empty() && !lowered.ty.dims.is_empty() {
+            if !lowered.ty.dims.is_empty()
+                && (out_dims.is_empty()
+                    || (out_dims.len() < lowered.ty.dims.len()
+                        && is_dim_subsequence(&out_dims, &lowered.ty.dims)))
+            {
                 out_dims.clone_from(&lowered.ty.dims);
             }
             arg_ids.push(lowered.id);
@@ -3069,4 +3075,9 @@ fn select_gather_dim(
         }
         _ => Ok((src_dims[0], 0)),
     }
+}
+
+fn is_dim_subsequence(sub: &[DimId], sup: &[DimId]) -> bool {
+    let mut sup_iter = sup.iter();
+    sub.iter().all(|d| sup_iter.any(|x| x == d))
 }

@@ -1,7 +1,7 @@
 //! Simple, self-contained named-dimension tensor representation for the Reference Interpreter.
 
 use numenomics_model::{DimId, FaultKind, Outcome, ReduceOp, SourceSpan};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Scalar runtime value in the Reference Interpreter.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -312,21 +312,9 @@ impl Tensor {
             });
         }
 
-        // Strict DimId-identity subset broadcast (never implicit outer product)
-        let (out_dims, out_shape) = if rhs.dims.iter().all(|d| lhs.dims.contains(d)) {
-            (lhs.dims.clone(), lhs.shape.clone())
-        } else if lhs.dims.iter().all(|d| rhs.dims.contains(d)) {
-            (rhs.dims.clone(), rhs.shape.clone())
-        } else {
-            return Err(Outcome::Fault {
-                site,
-                kind: FaultKind::DimensionMismatch,
-                message: format!(
-                    "incompatible dims {:?} and {:?} in elementwise map",
-                    lhs.dims, rhs.dims
-                ),
-            });
-        };
+        // Strict order-preserving DimId-identity subsequence broadcast (matches Pass 0).
+        let (out_dims, out_shape) =
+            combine_broadcast_dims(&lhs.dims, &lhs.shape, &rhs.dims, &rhs.shape, site)?;
 
         let out_strides = compute_strides(&out_shape);
         let lhs_strides = lhs.strides();
@@ -581,6 +569,104 @@ fn reduce_slice(op: ReduceOp, vals: &[f64], site: SourceSpan) -> Result<f64, Out
         });
     }
     Ok(res)
+}
+
+/// Combines two tensor dimension layouts under strict order-preserving `DimId` subsequence
+/// broadcasting (matching Pass 0 `combine_dims_strict`).
+///
+/// # Errors
+/// Returns [`Outcome::Fault`] on shape mismatch, repeated-axis broadcast, transposed axes,
+/// out-of-order subsets, or disjoint dims.
+pub(crate) fn combine_broadcast_dims(
+    lhs_dims: &[DimId],
+    lhs_shape: &[usize],
+    rhs_dims: &[DimId],
+    rhs_shape: &[usize],
+    site: SourceSpan,
+) -> Result<(Vec<DimId>, Vec<usize>), Outcome> {
+    if lhs_dims == rhs_dims {
+        if lhs_shape != rhs_shape {
+            return Err(Outcome::Fault {
+                site,
+                kind: FaultKind::DimensionMismatch,
+                message: format!("shape mismatch {lhs_shape:?} vs {rhs_shape:?}"),
+            });
+        }
+        return Ok((lhs_dims.to_vec(), lhs_shape.to_vec()));
+    }
+    if lhs_dims.is_empty() {
+        return Ok((rhs_dims.to_vec(), rhs_shape.to_vec()));
+    }
+    if rhs_dims.is_empty() {
+        return Ok((lhs_dims.to_vec(), lhs_shape.to_vec()));
+    }
+    if !has_distinct_dims(lhs_dims) || !has_distinct_dims(rhs_dims) {
+        return Err(Outcome::Fault {
+            site,
+            kind: FaultKind::DimensionMismatch,
+            message: format!(
+                "cannot broadcast repeated-axis dims {lhs_dims:?} and {rhs_dims:?} in elementwise map"
+            ),
+        });
+    }
+    if lhs_dims.len() == rhs_dims.len() {
+        return Err(Outcome::Fault {
+            site,
+            kind: FaultKind::DimensionMismatch,
+            message: format!(
+                "transposed or incompatible dims {lhs_dims:?} and {rhs_dims:?} in elementwise map"
+            ),
+        });
+    }
+    if is_subsequence(rhs_dims, lhs_dims) {
+        check_shared_dim_sizes(rhs_dims, rhs_shape, lhs_dims, lhs_shape, site)?;
+        Ok((lhs_dims.to_vec(), lhs_shape.to_vec()))
+    } else if is_subsequence(lhs_dims, rhs_dims) {
+        check_shared_dim_sizes(lhs_dims, lhs_shape, rhs_dims, rhs_shape, site)?;
+        Ok((rhs_dims.to_vec(), rhs_shape.to_vec()))
+    } else {
+        Err(Outcome::Fault {
+            site,
+            kind: FaultKind::DimensionMismatch,
+            message: format!(
+                "incompatible or transposed subset dims {lhs_dims:?} and {rhs_dims:?} in elementwise map"
+            ),
+        })
+    }
+}
+
+fn has_distinct_dims(dims: &[DimId]) -> bool {
+    let mut seen = BTreeSet::new();
+    dims.iter().all(|&d| seen.insert(d))
+}
+
+fn is_subsequence(sub: &[DimId], sup: &[DimId]) -> bool {
+    let mut sup_iter = sup.iter();
+    sub.iter().all(|d| sup_iter.any(|x| x == d))
+}
+
+fn check_shared_dim_sizes(
+    narrow_dims: &[DimId],
+    narrow_shape: &[usize],
+    wide_dims: &[DimId],
+    wide_shape: &[usize],
+    site: SourceSpan,
+) -> Result<(), Outcome> {
+    for (&sd, &ss) in narrow_dims.iter().zip(narrow_shape) {
+        if let Some(pos) = wide_dims.iter().position(|&d| d == sd)
+            && wide_shape[pos] != ss
+        {
+            return Err(Outcome::Fault {
+                site,
+                kind: FaultKind::DimensionMismatch,
+                message: format!(
+                    "mismatched size for dim {sd:?} ({ss} vs {}) in elementwise map",
+                    wide_shape[pos]
+                ),
+            });
+        }
+    }
+    Ok(())
 }
 
 fn axis_positions(sub: &[DimId], sup: &[DimId], site: SourceSpan) -> Result<Vec<usize>, Outcome> {

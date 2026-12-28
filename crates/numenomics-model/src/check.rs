@@ -1485,7 +1485,8 @@ impl<'a> Checker<'a> {
         }
 
         // Strict DimId-identity broadcasting (RFC §8 Rule 4):
-        // Never allow implicit outer products across disjoint non-empty DimId sets!
+        // Never allow implicit outer products across disjoint non-empty DimId sets,
+        // nor implicit zipping of transposed axes!
         let mut out_dims = arg_tys[0].dims.clone();
         for t in arg_tys.iter().skip(1) {
             match combine_dims_strict(&out_dims, &t.dims) {
@@ -1495,6 +1496,101 @@ impl<'a> Checker<'a> {
                     span,
                     format!("MapOp {op:?}: {msg}"),
                 ),
+            }
+        }
+
+        // Validate operand dtypes exhaustively across every MapOp variant.
+        let is_numeric = |d: Dtype| matches!(d, Dtype::Real | Dtype::Int | Dtype::Index(_));
+        match op {
+            MapOp::Not | MapOp::And | MapOp::Or => {
+                for (i, t) in arg_tys.iter().enumerate() {
+                    if t.dtype != Dtype::Bool {
+                        self.err(
+                            CheckErrorKind::TypeMismatch,
+                            span,
+                            format!(
+                                "logical MapOp {op:?} argument {i} must be Bool, got {:?}",
+                                t.dtype
+                            ),
+                        );
+                    }
+                }
+            }
+            MapOp::Eq | MapOp::Ne => {
+                let lhs_bool = arg_tys[0].dtype == Dtype::Bool;
+                let rhs_bool = arg_tys[1].dtype == Dtype::Bool;
+                if lhs_bool != rhs_bool {
+                    self.err(
+                        CheckErrorKind::TypeMismatch,
+                        span,
+                        format!(
+                            "equality MapOp {op:?} cannot compare {:?} with {:?}",
+                            arg_tys[0].dtype, arg_tys[1].dtype
+                        ),
+                    );
+                }
+            }
+            MapOp::Lt | MapOp::Le | MapOp::Gt | MapOp::Ge => {
+                for (i, t) in arg_tys.iter().enumerate() {
+                    if !is_numeric(t.dtype) {
+                        self.err(
+                            CheckErrorKind::TypeMismatch,
+                            span,
+                            format!(
+                                "ordered comparison MapOp {op:?} argument {i} must be numeric, got {:?}",
+                                t.dtype
+                            ),
+                        );
+                    }
+                }
+            }
+            MapOp::Expand(_) | MapOp::Select => unreachable!(),
+            MapOp::Neg
+            | MapOp::Exp
+            | MapOp::Log
+            | MapOp::Log1p
+            | MapOp::Sqrt
+            | MapOp::Abs
+            | MapOp::Tanh
+            | MapOp::Sigmoid
+            | MapOp::Softplus
+            | MapOp::Logit
+            | MapOp::Sin
+            | MapOp::Cos
+            | MapOp::Square
+            | MapOp::Inv
+            | MapOp::Relu
+            | MapOp::Add
+            | MapOp::Sub
+            | MapOp::Mul
+            | MapOp::Div
+            | MapOp::Pow
+            | MapOp::Atan
+            | MapOp::Expm1
+            | MapOp::Lgamma
+            | MapOp::Log1pExp
+            | MapOp::NormalCdf
+            | MapOp::PhiApprox
+            | MapOp::Erfcx
+            | MapOp::LogBesselI0
+            | MapOp::CauchitInv
+            | MapOp::CloglogInv
+            | MapOp::TanHalfInv
+            | MapOp::LogAddExp
+            | MapOp::LogDiffExp
+            | MapOp::LogMix => {
+                for (i, t) in arg_tys.iter().enumerate() {
+                    if !is_numeric(t.dtype) {
+                        self.err(
+                            CheckErrorKind::TypeMismatch,
+                            span,
+                            format!(
+                                "numeric MapOp {op:?} argument {i} must be numeric (use `select` to convert Bool), got {:?}",
+                                t.dtype
+                            ),
+                        );
+                    }
+                }
             }
         }
 
@@ -2205,6 +2301,16 @@ impl<'a> Checker<'a> {
                 format!("select condition must be Bool, got {:?}", cond_ty.dtype),
             );
         }
+        if (then_ty.dtype == Dtype::Bool) != (else_ty.dtype == Dtype::Bool) {
+            self.err(
+                CheckErrorKind::TypeMismatch,
+                span,
+                format!(
+                    "select branches must both be Bool or both be numeric, got {:?} and {:?}",
+                    then_ty.dtype, else_ty.dtype
+                ),
+            );
+        }
         let out_dims = match combine_dims_strict(&then_ty.dims, &else_ty.dims) {
             Ok(d) => d,
             Err(msg) => {
@@ -2216,18 +2322,38 @@ impl<'a> Checker<'a> {
                 then_ty.dims.clone()
             }
         };
-        if !cond_ty.dims.is_empty() && !dims_subset(&cond_ty.dims, &out_dims) {
-            self.err(
-                CheckErrorKind::DimMismatch,
-                span,
-                format!(
-                    "select condition dims {:?} incompatible with branch dims {out_dims:?}",
-                    cond_ty.dims
+        if !cond_ty.dims.is_empty() {
+            match combine_dims_strict(&cond_ty.dims, &out_dims) {
+                Ok(combined) if combined == out_dims => {}
+                Ok(_) => self.err(
+                    CheckErrorKind::DimMismatch,
+                    span,
+                    format!(
+                        "select condition dims {:?} incompatible with branch dims {out_dims:?}",
+                        cond_ty.dims
+                    ),
                 ),
-            );
+                Err(msg) => self.err(
+                    CheckErrorKind::DimMismatch,
+                    span,
+                    format!("select condition dims: {msg}"),
+                ),
+            }
         }
+        let dtype = if then_ty.dtype == else_ty.dtype
+            || then_ty.dtype == Dtype::Bool
+            || else_ty.dtype == Dtype::Bool
+        {
+            then_ty.dtype
+        } else if matches!(then_ty.dtype, Dtype::Int | Dtype::Index(_))
+            && matches!(else_ty.dtype, Dtype::Int | Dtype::Index(_))
+        {
+            Dtype::Int
+        } else {
+            Dtype::Real
+        };
         Ty {
-            dtype: then_ty.dtype,
+            dtype,
             dims: out_dims,
             support: Support::Real,
             stage,
@@ -3014,15 +3140,19 @@ fn dims_equal(a: &[DimId], b: &[DimId]) -> bool {
     set_a.len() == a.len() && set_a == set_b
 }
 
-/// Returns `true` if every `DimId` in `sub` appears in `sup`.
-fn dims_subset(sub: &[DimId], sup: &[DimId]) -> bool {
-    sub.iter().all(|d| sup.contains(d))
+/// Returns `true` if every `DimId` in `sub` appears in `sup` in the same relative order.
+fn is_subsequence(sub: &[DimId], sup: &[DimId]) -> bool {
+    let mut sup_iter = sup.iter();
+    sub.iter().all(|d| sup_iter.any(|x| x == d))
 }
 
 /// Strict `DimId`-identity broadcasting (RFC §8 Rule 4):
 /// - Identical dims -> keep
-/// - One operand's dim set is a subset of the other's (including scalars `[]`) -> take the superset
-/// - Disjoint / non-subset non-empty dims (e.g., `[A]` + `[B]` where `A != B`) -> REJECT!
+/// - Scalar `[]` with any dims -> take the non-scalar dims
+/// - One operand's dim list is a strict order-preserving subsequence of the other's
+///   (with distinct axes) -> take the superset
+/// - Transposed equal-length dims (e.g., `[A, B]` vs `[B, A]`), out-of-order subsets
+///   (e.g., `[B, A]` vs `[A, B, C]`), or disjoint non-empty dims -> REJECT!
 fn combine_dims_strict(a: &[DimId], b: &[DimId]) -> Result<Vec<DimId>, String> {
     if a == b {
         return Ok(a.to_vec());
@@ -3041,11 +3171,26 @@ fn combine_dims_strict(a: &[DimId], b: &[DimId]) -> Result<Vec<DimId>, String> {
             "cannot broadcast repeated-axis dims {a:?} with {b:?}; use explicit expand or contract"
         ));
     }
-    if set_a.is_subset(&set_b) {
+    if a.len() == b.len() {
+        if set_a == set_b {
+            return Err(format!(
+                "transposed dims {a:?} and {b:?} cannot be implicitly zipped; align axes explicitly before combining"
+            ));
+        }
+        return Err(format!(
+            "forbidden implicit outer broadcast between distinct dims {a:?} and {b:?} (broadcasting is strictly by DimId identity; use `plate` or `expand`)"
+        ));
+    }
+    if is_subsequence(a, b) {
         return Ok(b.to_vec());
     }
-    if set_b.is_subset(&set_a) {
+    if is_subsequence(b, a) {
         return Ok(a.to_vec());
+    }
+    if set_a.is_subset(&set_b) || set_b.is_subset(&set_a) {
+        return Err(format!(
+            "transposed subset dims {a:?} and {b:?} cannot be implicitly broadcast; shared axes must appear in the same relative order"
+        ));
     }
     Err(format!(
         "forbidden implicit outer broadcast between distinct dims {a:?} and {b:?} (broadcasting is strictly by DimId identity; use `plate` or `expand`)"
@@ -3854,5 +3999,267 @@ mod tests {
                 .any(|m| m.contains("source dims [P]") && m.contains("dim `Comp`")),
             "expected human-readable dim names in missing-dim error: {gather_errs:?}"
         );
+    }
+
+    #[test]
+    fn combine_dims_strict_rejects_transposed_and_out_of_order_subsets() {
+        let a = DimId(0);
+        let b = DimId(1);
+        let c = DimId(2);
+
+        // Transposed equal-length dims must be rejected.
+        let err = combine_dims_strict(&[a, b], &[b, a]).expect_err("transposed [A,B] vs [B,A]");
+        assert!(
+            err.contains("transposed"),
+            "expected transposed error, got: {err}"
+        );
+
+        // Out-of-order proper subsets must be rejected in both argument orders.
+        let err_sub1 =
+            combine_dims_strict(&[b, a], &[a, b, c]).expect_err("out-of-order subset [B,A]");
+        assert!(
+            err_sub1.contains("transposed subset"),
+            "expected transposed subset error, got: {err_sub1}"
+        );
+        let err_sub2 =
+            combine_dims_strict(&[a, b, c], &[b, a]).expect_err("out-of-order subset [A,B,C]");
+        assert!(
+            err_sub2.contains("transposed subset"),
+            "expected transposed subset error, got: {err_sub2}"
+        );
+
+        // Order-preserving subsequences are accepted in either operand order and preserve superset order.
+        assert_eq!(combine_dims_strict(&[a], &[a, b]).unwrap(), vec![a, b]);
+        assert_eq!(combine_dims_strict(&[b], &[a, b]).unwrap(), vec![a, b]);
+        assert_eq!(combine_dims_strict(&[a, b], &[b]).unwrap(), vec![a, b]);
+        assert_eq!(
+            combine_dims_strict(&[a, c], &[a, b, c]).unwrap(),
+            vec![a, b, c]
+        );
+        assert_eq!(
+            combine_dims_strict(&[a, b, c], &[a, c]).unwrap(),
+            vec![a, b, c]
+        );
+
+        // Disjoint and repeated-axis mismatches remain rejected.
+        assert!(combine_dims_strict(&[a], &[b]).is_err());
+        assert!(combine_dims_strict(&[a, a], &[a]).is_err());
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn pass0_rejects_bool_operands_in_numeric_and_ordered_map_ops() {
+        let mut m = Model::new("bool_mapop_reject", None, SourceSpan::SYNTHETIC);
+        let x = m.add_var(
+            "x",
+            VarKind::Param,
+            Ty::scalar_real(Stage::Param),
+            None,
+            SourceSpan::SYNTHETIC,
+        );
+        let x_ref = m.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Ref(x),
+                dims: Vec::new(),
+            },
+            SourceSpan::SYNTHETIC,
+        );
+        let one = m.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Const(Literal::Int(1)),
+                dims: Vec::new(),
+            },
+            SourceSpan::SYNTHETIC,
+        );
+        let two = m.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Const(Literal::Int(2)),
+                dims: Vec::new(),
+            },
+            SourceSpan::SYNTHETIC,
+        );
+        let cond = m.exprs.push(
+            ExprKind::Map {
+                op: MapOp::Lt,
+                args: vec![one, two],
+            },
+            SourceSpan::SYNTHETIC,
+        );
+
+        // Every numeric MapOp must reject Bool operands.
+        let bad_cases = [
+            m.exprs.push(
+                ExprKind::Map {
+                    op: MapOp::LogAddExp,
+                    args: vec![cond, x_ref],
+                },
+                SourceSpan::SYNTHETIC,
+            ),
+            m.exprs.push(
+                ExprKind::Map {
+                    op: MapOp::Add,
+                    args: vec![cond, x_ref],
+                },
+                SourceSpan::SYNTHETIC,
+            ),
+            m.exprs.push(
+                ExprKind::Map {
+                    op: MapOp::Exp,
+                    args: vec![cond],
+                },
+                SourceSpan::SYNTHETIC,
+            ),
+            m.exprs.push(
+                ExprKind::Map {
+                    op: MapOp::Lt,
+                    args: vec![cond, x_ref],
+                },
+                SourceSpan::SYNTHETIC,
+            ),
+            m.exprs.push(
+                ExprKind::Map {
+                    op: MapOp::Eq,
+                    args: vec![cond, x_ref],
+                },
+                SourceSpan::SYNTHETIC,
+            ),
+            m.exprs.push(
+                ExprKind::Map {
+                    op: MapOp::And,
+                    args: vec![cond, x_ref],
+                },
+                SourceSpan::SYNTHETIC,
+            ),
+            m.exprs.push(
+                ExprKind::Map {
+                    op: MapOp::Not,
+                    args: vec![x_ref],
+                },
+                SourceSpan::SYNTHETIC,
+            ),
+            m.exprs.push(
+                ExprKind::Map {
+                    op: MapOp::Select,
+                    args: vec![cond, cond, x_ref],
+                },
+                SourceSpan::SYNTHETIC,
+            ),
+        ];
+
+        for expr in bad_cases {
+            m.add_factor(
+                Vec::new(),
+                FactorKind::Potential {
+                    expr,
+                    scope: vec![x],
+                    role: PotentialRole::Raw,
+                },
+                SourceSpan::SYNTHETIC,
+            );
+        }
+
+        let errs = check_model(&m).expect_err("expected TypeMismatch errors for Bool operands");
+        let type_errs: Vec<&str> = errs
+            .iter()
+            .filter(|e| e.kind == CheckErrorKind::TypeMismatch)
+            .map(|e| e.message.as_str())
+            .collect();
+        assert_eq!(
+            type_errs.len(),
+            bad_cases.len(),
+            "expected one TypeMismatch per invalid op, got: {type_errs:?}"
+        );
+    }
+
+    #[test]
+    fn pass0_accepts_select_and_logical_bool_ops() {
+        let mut m = Model::new("bool_valid_ops", None, SourceSpan::SYNTHETIC);
+        let x = m.add_var(
+            "x",
+            VarKind::Param,
+            Ty::scalar_real(Stage::Param),
+            None,
+            SourceSpan::SYNTHETIC,
+        );
+        let x_ref = m.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Ref(x),
+                dims: Vec::new(),
+            },
+            SourceSpan::SYNTHETIC,
+        );
+        let one = m.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Const(Literal::Real(1.0)),
+                dims: Vec::new(),
+            },
+            SourceSpan::SYNTHETIC,
+        );
+        let two = m.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Const(Literal::Real(2.0)),
+                dims: Vec::new(),
+            },
+            SourceSpan::SYNTHETIC,
+        );
+        let c1 = m.exprs.push(
+            ExprKind::Map {
+                op: MapOp::Lt,
+                args: vec![one, two],
+            },
+            SourceSpan::SYNTHETIC,
+        );
+        let c2 = m.exprs.push(
+            ExprKind::Map {
+                op: MapOp::Not,
+                args: vec![c1],
+            },
+            SourceSpan::SYNTHETIC,
+        );
+        let c3 = m.exprs.push(
+            ExprKind::Map {
+                op: MapOp::Or,
+                args: vec![c1, c2],
+            },
+            SourceSpan::SYNTHETIC,
+        );
+        let c4 = m.exprs.push(
+            ExprKind::Map {
+                op: MapOp::Eq,
+                args: vec![c1, c3],
+            },
+            SourceSpan::SYNTHETIC,
+        );
+        let c5 = m.exprs.push(
+            ExprKind::Map {
+                op: MapOp::And,
+                args: vec![c3, c4],
+            },
+            SourceSpan::SYNTHETIC,
+        );
+        let sel = m.exprs.push(
+            ExprKind::Map {
+                op: MapOp::Select,
+                args: vec![c5, one, x_ref],
+            },
+            SourceSpan::SYNTHETIC,
+        );
+        let pot = m.exprs.push(
+            ExprKind::Map {
+                op: MapOp::LogAddExp,
+                args: vec![sel, x_ref],
+            },
+            SourceSpan::SYNTHETIC,
+        );
+        m.add_factor(
+            Vec::new(),
+            FactorKind::Potential {
+                expr: pot,
+                scope: vec![x],
+                role: PotentialRole::Raw,
+            },
+            SourceSpan::SYNTHETIC,
+        );
+        check_model(&m).expect("valid Bool logical/equality ops and select bridge must pass");
     }
 }
