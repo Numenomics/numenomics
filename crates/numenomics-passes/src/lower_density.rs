@@ -4935,8 +4935,9 @@ fn capture_expr_slots(groups: &[&[Expr]]) -> (Vec<Expr>, Vec<Vec<Expr>>) {
     (captured, remapped)
 }
 
+#[allow(clippy::too_many_lines)]
 fn collect_mi_guarded_data_vars(model: &Model) -> BTreeSet<VarId> {
-    fn collect_val_var(model: &Model, expr: ExprId, out: &mut BTreeSet<VarId>) {
+    fn collect_all_expr_vars(model: &Model, expr: ExprId, out: &mut BTreeSet<VarId>) {
         let Some(node) = model.exprs.get(expr) else {
             return;
         };
@@ -4945,30 +4946,150 @@ fn collect_mi_guarded_data_vars(model: &Model) -> BTreeSet<VarId> {
                 atom: Atom::Ref(vid),
                 ..
             } => {
-                if model
-                    .vars
-                    .iter()
-                    .any(|v| v.id == *vid && v.kind == VarKind::Data)
-                {
-                    out.insert(*vid);
+                out.insert(*vid);
+            }
+            ExprKind::Atom { .. } => {}
+            ExprKind::Map { args, .. } | ExprKind::Call { args, .. } => {
+                for &a in args {
+                    collect_all_expr_vars(model, a, out);
                 }
             }
-            ExprKind::Gather { source, .. } => collect_val_var(model, *source, out),
-            _ => {}
+            ExprKind::Reduce { arg, .. } => collect_all_expr_vars(model, *arg, out),
+            ExprKind::Gather { source, index, .. } => {
+                collect_all_expr_vars(model, *source, out);
+                collect_all_expr_vars(model, *index, out);
+            }
+            ExprKind::Contract { inputs, .. } => {
+                for &(e, _) in inputs {
+                    collect_all_expr_vars(model, e, out);
+                }
+            }
+            ExprKind::LinOp(linop) => {
+                let mut es = Vec::new();
+                linop.collect_exprs(&mut es);
+                for e in es {
+                    collect_all_expr_vars(model, e, out);
+                }
+            }
+            ExprKind::Scan { init, body, .. } => {
+                collect_all_expr_vars(model, *init, out);
+                collect_all_expr_vars(model, *body, out);
+            }
         }
     }
-    let mut out = BTreeSet::new();
+
+    fn extract_guarded_lhs_var(
+        model: &Model,
+        expr: ExprId,
+        unguarded: &mut BTreeSet<VarId>,
+    ) -> Option<VarId> {
+        let node = model.exprs.get(expr)?;
+        match &node.kind {
+            ExprKind::Atom {
+                atom: Atom::Ref(vid),
+                ..
+            } => model
+                .vars
+                .iter()
+                .any(|v| v.id == *vid && v.kind == VarKind::Data)
+                .then_some(*vid),
+            ExprKind::Gather { source, index, .. } => {
+                collect_all_expr_vars(model, *index, unguarded);
+                extract_guarded_lhs_var(model, *source, unguarded)
+            }
+            _ => {
+                collect_all_expr_vars(model, expr, unguarded);
+                None
+            }
+        }
+    }
+
+    let mut guarded_candidates = BTreeSet::new();
+    let mut unguarded_uses = BTreeSet::new();
+
+    for v in &model.vars {
+        if let Some(init) = v.init {
+            collect_all_expr_vars(model, init, &mut unguarded_uses);
+        }
+        for bound in v.ty.support.bound_exprs() {
+            collect_all_expr_vars(model, bound, &mut unguarded_uses);
+        }
+    }
+    for emit in &model.emits {
+        collect_all_expr_vars(model, emit.expr, &mut unguarded_uses);
+    }
     for f in &model.factors {
-        if f.modifier
+        if let Some(modifier) = &f.modifier {
+            for e in modifier.exprs() {
+                collect_all_expr_vars(model, e, &mut unguarded_uses);
+            }
+        }
+        let has_mi = f
+            .modifier
             .as_ref()
             .and_then(DistModifier::missing_indicator)
-            .is_some()
-            && let FactorKind::Dist { value, .. } = &f.kind
-        {
-            collect_val_var(model, *value, &mut out);
+            .is_some();
+        match &f.kind {
+            FactorKind::Dist { value, args, .. } => {
+                if has_mi {
+                    if let Some(vid) = extract_guarded_lhs_var(model, *value, &mut unguarded_uses) {
+                        guarded_candidates.insert(vid);
+                    }
+                } else {
+                    collect_all_expr_vars(model, *value, &mut unguarded_uses);
+                }
+                for &a in args {
+                    collect_all_expr_vars(model, a, &mut unguarded_uses);
+                }
+            }
+            FactorKind::LogQuad {
+                block,
+                precision,
+                linear,
+                constant,
+            } => {
+                unguarded_uses.extend(block.iter().copied());
+                let mut es = Vec::new();
+                precision.collect_exprs(&mut es);
+                for e in es {
+                    collect_all_expr_vars(model, e, &mut unguarded_uses);
+                }
+                collect_all_expr_vars(model, *linear, &mut unguarded_uses);
+                collect_all_expr_vars(model, *constant, &mut unguarded_uses);
+            }
+            FactorKind::Table {
+                finite_vars,
+                logits,
+            } => {
+                unguarded_uses.extend(finite_vars.iter().copied());
+                collect_all_expr_vars(model, *logits, &mut unguarded_uses);
+            }
+            FactorKind::Potential { expr, scope, role } => {
+                unguarded_uses.extend(scope.iter().copied());
+                collect_all_expr_vars(model, *expr, &mut unguarded_uses);
+                match role {
+                    numenomics_model::PotentialRole::FlatPrior { target }
+                    | numenomics_model::PotentialRole::Prior { target } => {
+                        unguarded_uses.insert(*target);
+                    }
+                    numenomics_model::PotentialRole::Observed { is_missing, value } => {
+                        if let Some(m) = is_missing {
+                            collect_all_expr_vars(model, *m, &mut unguarded_uses);
+                        }
+                        if let Some(v) = value {
+                            collect_all_expr_vars(model, *v, &mut unguarded_uses);
+                        }
+                    }
+                    numenomics_model::PotentialRole::Raw => {}
+                }
+            }
         }
     }
-    out
+
+    guarded_candidates
+        .into_iter()
+        .filter(|vid| !unguarded_uses.contains(vid))
+        .collect()
 }
 
 struct MultiObsTermExprs {
@@ -5027,10 +5148,14 @@ impl LowerCtx<'_> {
                 }
             };
             let obs_count = group_idx.len();
-            let y_raw = data
-                .reals
-                .get(&obs.obs_var_name)
-                .ok_or_else(|| format!("missing observed data `{}`", obs.obs_var_name))?;
+            let y_raw: Vec<f64> = if let Some(rv) = data.reals.get(&obs.obs_var_name) {
+                rv.clone()
+            } else if let Some(iv) = data.ints.get(&obs.obs_var_name) {
+                #[allow(clippy::cast_precision_loss)]
+                iv.iter().map(|&v| v as f64).collect()
+            } else {
+                return Err(format!("missing observed data `{}`", obs.obs_var_name));
+            };
             if y_raw.len() != obs_count {
                 return Err(format!(
                     "observed `{}` len {} != plate dim `{}` len {obs_count}",

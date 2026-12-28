@@ -762,6 +762,17 @@ fn format_var_hover(
                 );
             }
             let _ = write!(out, "\n- Exact conditional reconstruction enabled");
+        } else if let Some(elim) = plan
+            .multi_obs_eliminations
+            .iter()
+            .find(|e| e.eliminated_var == var.id)
+        {
+            let short_hash = &elim.certificate.digest.to_hex()[..6];
+            let _ = write!(
+                out,
+                "\n\n⚡ Automatically eliminated by Pass 4 (LogQuad MultiObs({}), Proved@{short_hash})\n- Exact conditional reconstruction enabled",
+                elim.obs_factors.len()
+            );
         } else if let Some(bij) = plan.bijectors.iter().find(|b| b.var == var.id) {
             let _ = write!(
                 out,

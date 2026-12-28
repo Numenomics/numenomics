@@ -444,3 +444,211 @@ fn coordinated_wrapper_and_witness_tampering_rejected_by_bind_and_checker() {
         "expected InvalidObsFactor for parameter-dependent mask, got {err:?}"
     );
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn duplicate_factor_id_in_pre_or_post_is_rejected_by_checker_check_model_and_bind() {
+    let src = r"
+model dup_fid[N](
+    y1: real[N],
+    ms: bool[N],
+    y2: real[N],
+    w: real[N]
+) {
+    mu ~ normal(0.0, 3.0)
+    tau: positive ~ half_normal(2.0)
+    al ~ normal(0.0, 3.0)
+    be ~ normal(0.0, 2.0)
+    plate i in N {
+        x[i] ~ normal(mu, tau)
+        observe y1[i] ~ normal(x[i], 1.0) | mi(ms[i])
+        observe y2[i] ~ normal(al + be * x[i], 1.0)
+        observe w[i] ~ normal(al, 1.0)
+    }
+}
+";
+    let reg = ModuleRegistry::new();
+    let model = compile_source(src, &reg, None).expect("compile");
+    let plan = compile_plan(&model, CompileOptions::default()).expect("plan");
+    assert_eq!(plan.multi_obs_eliminations.len(), 1);
+    let elim = &plan.multi_obs_eliminations[0];
+    let CertWitness::LogQuadMultiObsBlockDiag(orig_w) = &elim.certificate.witness else {
+        panic!("expected LogQuadMultiObsBlockDiag witness");
+    };
+    let y1_fid = orig_w.obs_factors[0].factor_id;
+    let w_var = model.var_by_name("w").expect("w").id;
+    let w_fid = model
+        .factors
+        .iter()
+        .find(|f| match &f.kind {
+            FactorKind::Dist { value, .. } => matches!(
+                model.exprs.get(*value).map(|n| &n.kind),
+                Some(ExprKind::Gather { source, .. })
+                    if matches!(
+                        model.exprs.get(*source).map(|n| &n.kind),
+                        Some(ExprKind::Atom { atom: Atom::Ref(vid), .. }) if *vid == w_var
+                    )
+            ),
+            _ => false,
+        })
+        .expect("w factor")
+        .id;
+    assert_ne!(w_fid, y1_fid);
+
+    // 1. Pass 0 `check_model` must reject duplicate FactorId in `model.factors`.
+    let mut bad_model = model.clone();
+    for f in &mut bad_model.factors {
+        if f.id == w_fid {
+            f.id = y1_fid;
+        }
+    }
+    let check_errs = numenomics_model::check_model(&bad_model)
+        .expect_err("check_model must reject duplicate FactorId");
+    assert!(
+        check_errs
+            .iter()
+            .any(|e| e.message.contains("duplicate factor id")),
+        "expected duplicate factor id check error, got {check_errs:?}"
+    );
+
+    // 2. Forging duplicate FactorId in `pre.factors` so surviving `w` collides with eliminated `y1`
+    //    and silently drops `w` in `post.factors` must be rejected by `verify_certificate`,
+    //    `replay_certificates`, and `ReducedPosterior::bind`.
+    let mut forged_pre = plan.pre_density.clone();
+    for f in &mut forged_pre.factors {
+        if f.id == w_fid {
+            f.id = y1_fid;
+        }
+    }
+    let mut forged_post = elim.rewrite.post.clone();
+    forged_post.factors.retain(|f| f.id != w_fid);
+
+    let forged_cert = RewriteCertificate::seal(
+        RULE_LOGQUAD_MULTI_OBS_BLOCK_DIAG,
+        THEOREM_LOGQUAD_MULTI_OBS_BLOCK_DIAG,
+        forged_pre.model_hash,
+        forged_pre.content_hash(),
+        forged_post.content_hash(),
+        CertWitness::LogQuadMultiObsBlockDiag(orig_w.clone()),
+    );
+    let err = verify_certificate(&forged_pre, &forged_post, &forged_cert)
+        .expect_err("verify_certificate must reject duplicate FactorId in pre.factors");
+    assert!(
+        matches!(err, CertError::InvalidPostFactors(ref m) if m.contains("duplicate factor id")),
+        "expected duplicate factor id error, got {err:?}"
+    );
+
+    let mut forged_plan = plan.clone();
+    forged_plan.pre_density = forged_pre;
+    forged_plan.post_constrained = forged_post.clone();
+    forged_plan.multi_obs_eliminations[0].rewrite.post = forged_post;
+    forged_plan.multi_obs_eliminations[0].certificate = forged_cert;
+    assert!(
+        forged_plan.replay_certificates().is_err(),
+        "replay_certificates must reject duplicate FactorId"
+    );
+    let data = BoundData::new()
+        .with_dim("N", 3)
+        .with_reals("y1", vec![1.0, f64::NAN, 2.0])
+        .with_ints("ms", vec![0, 1, 0])
+        .with_reals("y2", vec![0.5, 0.2, 1.1])
+        .with_reals("w", vec![0.3, -0.1, 0.4]);
+    assert!(
+        ReducedPosterior::bind(forged_plan, &data).is_err(),
+        "ReducedPosterior::bind must reject duplicate FactorId"
+    );
+
+    // 3. Duplicate FactorId in `post.factors` must also be rejected by `verify_certificate`.
+    let mut dup_post = elim.rewrite.post.clone();
+    let dup_factor = dup_post.factors[0].clone();
+    dup_post.factors.push(dup_factor);
+    let dup_post_cert = RewriteCertificate::seal(
+        RULE_LOGQUAD_MULTI_OBS_BLOCK_DIAG,
+        THEOREM_LOGQUAD_MULTI_OBS_BLOCK_DIAG,
+        plan.pre_density.model_hash,
+        plan.pre_density.content_hash(),
+        dup_post.content_hash(),
+        CertWitness::LogQuadMultiObsBlockDiag(orig_w.clone()),
+    );
+    let err = verify_certificate(&plan.pre_density, &dup_post, &dup_post_cert)
+        .expect_err("verify_certificate must reject duplicate FactorId in post.factors");
+    assert!(
+        matches!(err, CertError::InvalidPostFactors(ref m) if m.contains("duplicate factor id")),
+        "expected duplicate factor id error in post, got {err:?}"
+    );
+}
+
+#[test]
+fn mi_column_also_used_as_predictor_rejects_nan_at_bind() {
+    let reg = ModuleRegistry::new();
+    let data = BoundData::new()
+        .with_dim("N", 3)
+        .with_reals("xm", vec![1.0, f64::NAN, 2.0])
+        .with_ints("ms", vec![0, 1, 0])
+        .with_reals("y", vec![0.5, 0.2, 1.0]);
+
+    // Counterexample A: `xm` is `| mi`-guarded on one observation AND used in `select(xm[i] > 0.0, ...)`
+    // in a separate observation factor. Must fail bind with non-finite error!
+    let src_a = r"
+model mi_pred_a[N](xm: real[N], ms: bool[N], y: real[N]) {
+    mu ~ normal(0.0, 3.0)
+    tau: positive ~ half_normal(2.0)
+    b ~ normal(0.0, 2.0)
+    plate i in N {
+        x[i] ~ normal(mu, tau)
+        observe xm[i] ~ normal(x[i], 1.0) | mi(ms[i])
+        observe y[i] ~ normal(b * select(xm[i] > 0.0, 1.0, 0.0), 1.0)
+    }
+}
+";
+    let model_a = compile_source(src_a, &reg, None).expect("compile src_a");
+    let plan_a = compile_plan(&model_a, CompileOptions::default()).expect("plan src_a");
+    let err_a = ReducedPosterior::bind(plan_a, &data)
+        .expect_err("NaN in `xm` also used as predictor must fail bind");
+    assert!(
+        err_a.contains("non-finite"),
+        "expected non-finite error for src_a, got: {err_a}"
+    );
+
+    // Counterexample B: `xm` is `| mi`-guarded AND used inside the affine offset of a second
+    // multi-obs factor on `x`. Must fail bind with non-finite error!
+    let src_b = r"
+model mi_pred_b[N](xm: real[N], ms: bool[N], y: real[N]) {
+    mu ~ normal(0.0, 3.0)
+    tau: positive ~ half_normal(2.0)
+    b ~ normal(0.0, 2.0)
+    plate i in N {
+        x[i] ~ normal(mu, tau)
+        observe xm[i] ~ normal(x[i], 1.0) | mi(ms[i])
+        observe y[i] ~ normal(x[i] + b * select(xm[i] > 0.0, 1.0, 0.0), 1.0)
+    }
+}
+";
+    let model_b = compile_source(src_b, &reg, None).expect("compile src_b");
+    let plan_b = compile_plan(&model_b, CompileOptions::default()).expect("plan src_b");
+    assert_eq!(plan_b.multi_obs_eliminations.len(), 1);
+    let err_b = ReducedPosterior::bind(plan_b, &data)
+        .expect_err("NaN in `xm` also used in affine offset must fail bind");
+    assert!(
+        err_b.contains("non-finite"),
+        "expected non-finite error for src_b, got: {err_b}"
+    );
+
+    // P3-1: Integer-encoded observed data in `BoundData::ints` is accepted for `real[N]` observations.
+    let int_obs_model =
+        compile_source(EXPOSURE_MEASUREMENT_ERROR_SRC, &reg, None).expect("compile");
+    let int_obs_plan = compile_plan(&int_obs_model, CompileOptions::default()).expect("plan");
+    let int_obs_data = BoundData::new()
+        .with_dim("N", 3)
+        .with_reals("x_meas", vec![1.0, f64::NAN, 2.0])
+        .with_reals("se", vec![0.3, 0.4, 0.5])
+        .with_ints("x_missing", vec![0, 1, 0])
+        .with_ints("y", vec![1, 2, 3]);
+    let post = ReducedPosterior::bind(int_obs_plan, &int_obs_data)
+        .expect("int-encoded real observation data must bind cleanly");
+    let mut g = [0.0; 5];
+    assert!(matches!(
+        post.evaluator().value_grad(&[0.1, -0.2, 0.3, 0.5, -0.1], &mut g),
+        Outcome::Finite(v) if v.is_finite()
+    ));
+}

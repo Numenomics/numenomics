@@ -144,6 +144,24 @@ pub fn verify_certificate(
     if !pre.jacobians.is_empty() || !post.jacobians.is_empty() {
         return Err(CertError::UnexpectedJacobians);
     }
+    let mut pre_fids = BTreeSet::new();
+    for f in &pre.factors {
+        if !pre_fids.insert(f.id) {
+            return Err(CertError::InvalidPostFactors(format!(
+                "duplicate factor id {:?} in pre.factors",
+                f.id
+            )));
+        }
+    }
+    let mut post_fids = BTreeSet::new();
+    for f in &post.factors {
+        if !post_fids.insert(f.id) {
+            return Err(CertError::InvalidPostFactors(format!(
+                "duplicate factor id {:?} in post.factors",
+                f.id
+            )));
+        }
+    }
 
     match &cert.witness {
         CertWitness::LogQuadBlockDiag(w) => {
