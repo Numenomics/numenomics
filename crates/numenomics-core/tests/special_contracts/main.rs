@@ -10,9 +10,9 @@
 mod reference;
 
 use numenomics_core::special::{
-    beta_inc, digamma, erf, erfc, gamma_p, gamma_q, lgamma, ln_gamma_q, log_add_exp, log_diff_exp,
-    log_sigmoid, log_sum_exp, normal_cdf, normal_lccdf, normal_lcdf, normal_quantile, polygamma,
-    sigmoid, softplus, softplus_and_sigmoid,
+    beta_inc, cauchit_inv, digamma, erf, erfc, gamma_p, gamma_q, lgamma, ln_gamma_q, log_add_exp,
+    log_diff_exp, log_sigmoid, log_softplus, log_sum_exp, log1p_sq, log1p_sq_div, normal_cdf,
+    normal_lccdf, normal_lcdf, normal_quantile, polygamma, sigmoid, softplus, softplus_and_sigmoid,
 };
 
 const EPS: f64 = f64::EPSILON;
@@ -365,4 +365,70 @@ fn incomplete_beta_function() {
     ] {
         assert!(beta_inc(a, b, x, 1.0 - x).is_nan(), "{a} {b} {x}");
     }
+}
+
+#[test]
+fn herbie_audited_kernels_extremes() {
+    // `cauchit_inv`: negative-tail cancellation-free identity down to `-1e200`.
+    let inv_pi = core::f64::consts::FRAC_1_PI;
+    for x in [-1e10_f64, -1e14, -1e16, -1e200] {
+        let got = cauchit_inv(x);
+        let want = (-1.0 / x) * inv_pi;
+        check("cauchit_inv", &[x], got, want, 4.0 * EPS * want);
+        assert!(got > 0.0 && got < 0.5, "cauchit_inv({x}) = {got}");
+    }
+    assert_eq!(cauchit_inv(-INF), 0.0);
+    assert_eq!(cauchit_inv(0.0), 0.5);
+    assert_eq!(cauchit_inv(INF), 1.0);
+    assert!(cauchit_inv(NAN).is_nan());
+
+    // `log_softplus`: finite and exact across subnormal and extreme negative tails.
+    for x in [-1e100_f64, -730.0, -40.0, -37.5] {
+        assert_eq!(log_softplus(x), x, "log_softplus({x})");
+    }
+    for x in [-36.5_f64, -1.0, 0.0, 1.0, 36.5] {
+        let want = softplus(x).ln();
+        check(
+            "log_softplus",
+            &[x],
+            log_softplus(x),
+            want,
+            4.0 * EPS * want.abs().max(1.0),
+        );
+    }
+    assert_eq!(log_softplus(730.0), 730.0_f64.ln());
+    assert_eq!(log_softplus(-INF), -INF);
+    assert_eq!(log_softplus(INF), INF);
+    assert!(log_softplus(NAN).is_nan());
+
+    // `log1p_sq` and `log1p_sq_div`: overflow-free for `|z| > 1.34e154`.
+    for z in [-1e300_f64, -1e200, -1e155, 1e155, 1e200, 1e300] {
+        let want = 2.0 * z.abs().ln();
+        check("log1p_sq", &[z], log1p_sq(z), want, 4.0 * EPS * want);
+    }
+    for (z, nu) in [
+        (1e200_f64, 1.0_f64),
+        (-1e200, 3.0),
+        (1e200, 1e250),
+        (1e100, 1e-100),
+        (1e-10, 0.05),
+    ] {
+        let got = log1p_sq_div(z, nu);
+        assert!(
+            got.is_finite() && got >= 0.0,
+            "log1p_sq_div({z}, {nu}) = {got}"
+        );
+    }
+    let want_200_250 = 2.0 * 1e200_f64.ln() - 1e250_f64.ln();
+    check(
+        "log1p_sq_div",
+        &[1e200, 1e250],
+        log1p_sq_div(1e200, 1e250),
+        want_200_250,
+        4.0 * EPS * want_200_250,
+    );
+    assert!(log1p_sq(NAN).is_nan());
+    assert!(log1p_sq_div(1.0, 0.0).is_nan());
+    assert!(log1p_sq_div(1.0, -1.0).is_nan());
+    assert!(log1p_sq_div(NAN, 1.0).is_nan());
 }

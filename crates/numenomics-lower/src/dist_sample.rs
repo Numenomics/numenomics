@@ -3,7 +3,7 @@
 
 use crate::effects::outcome_to_string;
 use numenomics_core::rng::Substream;
-use numenomics_core::special::{HALF_LN_2PI, lgamma};
+use numenomics_core::special::{HALF_LN_2PI, lgamma, log_diff_exp};
 use numenomics_model::{DistFamily, SourceSpan};
 use numenomics_ref::math::{cholesky_lower, log_sum_exp, sigmoid};
 use numenomics_ref::tensor::Tensor;
@@ -99,9 +99,8 @@ pub(crate) fn sample_dist(
         }
         DistFamily::Kumaraswamy => {
             let (a, b) = (positive(0, "first shape")?, positive(1, "second shape")?);
-            let one_minus_u = (1.0 - rng.uniform_f64_half_open()).clamp(1e-15, 1.0 - 1e-15);
-            let inner = -(one_minus_u.ln() / b).exp_m1();
-            vec![(inner.ln() / a).exp()]
+            let u = rng.uniform_f64();
+            vec![kumaraswamy_icdf(u, a, b)]
         }
         DistFamily::Uniform => {
             let (lo, hi) = (finite(0, "lower bound")?, finite(1, "upper bound")?);
@@ -254,6 +253,20 @@ fn sample_student_t(nu: f64, rng: &mut Substream) -> f64 {
 fn sample_cauchy(rng: &mut Substream) -> f64 {
     let u = rng.uniform_f64_half_open().clamp(1e-12, 1.0 - 1e-12);
     (PI * (u - 0.5)).tan()
+}
+
+/// Numerically stable inverse CDF `(1 - (1 - u)^(1/b))^(1/a)` for `Kumaraswamy(a, b)`.
+///
+/// Uses `exp(log_diff_exp(0, ln_1p(-u) / b) / a)` (pudding `kumaraswamy_icdf_logDiffExp`),
+/// keeping full precision across both Mächler branches, then clamps strictly inside the open
+/// support `(0, 1)` (`[f64::MIN_POSITIVE, 1.0_f64.next_down()]`) so extreme shape parameters
+/// (e.g. `a = 2, b = 0.05`) never round to exact `0.0` or `1.0`.
+fn kumaraswamy_icdf(u: f64, a: f64, b: f64) -> f64 {
+    let t = (-u).ln_1p() / b;
+    let log_inner = log_diff_exp(0.0, t);
+    (log_inner / a)
+        .exp()
+        .clamp(f64::MIN_POSITIVE, 1.0_f64.next_down())
 }
 
 fn sample_binomial(trials: f64, p: f64, rng: &mut Substream) -> f64 {
@@ -727,6 +740,53 @@ mod tests {
             (F::MvNormalChol, vec![1e200, 1e185, 0.0, 1e200]),
         ] {
             assert!(sample(family, &matrix).is_ok(), "{family:?} {matrix:?}");
+        }
+    }
+
+    #[test]
+    fn kumaraswamy_small_b_draws_stay_strictly_inside_open_unit_interval() {
+        let mut rng = Substream::new(270, PhaseDomain::Production, 0, 0);
+        let args = [
+            Tensor::scalar(Scalar::Real(2.0)),
+            Tensor::scalar(Scalar::Real(0.05)),
+        ];
+        for i in 0..10_000 {
+            let draw = sample_dist(
+                DistFamily::Kumaraswamy,
+                &args,
+                None,
+                &mut rng,
+                SourceSpan::SYNTHETIC,
+            )
+            .expect("kumaraswamy draw");
+            let x = draw[0];
+            assert!(
+                x.is_finite() && x > 0.0 && x < 1.0,
+                "draw {i}: Kumaraswamy(2, 0.05) escaped open (0, 1): {x:?}"
+            );
+            // Every draw must also evaluate to a finite log-density in `numenomics-ref`.
+            let lp = numenomics_ref::math::scalar_dist_logp(
+                DistFamily::Kumaraswamy,
+                x,
+                &[2.0, 0.05],
+                SourceSpan::SYNTHETIC,
+            );
+            assert!(
+                matches!(lp, numenomics_model::Outcome::Finite(_)),
+                "draw {i} (x={x:?}) failed kumaraswamy_lpdf: {lp:?}"
+            );
+        }
+        // Direct icdf accuracy near u -> 0 (where 1 - u loses precision if not using ln_1p).
+        let x_tiny = kumaraswamy_icdf(1e-15, 0.1, 0.1);
+        let want = 1e-140_f64;
+        assert!(
+            ((x_tiny - want) / want).abs() < 1e-12,
+            "kumaraswamy_icdf(1e-15, 0.1, 0.1) = {x_tiny:e}, want {want:e}"
+        );
+        // Extreme upper tail for small b must stay strictly below 1.0.
+        for u in [0.85, 0.9, 0.99, 1.0 - 1e-15] {
+            let x = kumaraswamy_icdf(u, 2.0, 0.05);
+            assert!(x > 0.0 && x < 1.0, "u={u}: got {x:?}");
         }
     }
 }

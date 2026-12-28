@@ -431,10 +431,31 @@ impl Program {
                         UnOp::Exp => vmath::exp(a, out),
                         UnOp::Ln => vmath::ln(a, out),
                         UnOp::Softplus => {
-                            vmath::softplus(a, out, &mut aux[batch.aux..batch.aux + n]);
+                            let sig = &mut aux[batch.aux..batch.aux + n];
+                            vmath::softplus(a, out, sig);
+                            // Preserve subnormal values and derivatives below `vmath::EXP_MIN`
+                            // (`-708`), matching `special::softplus_and_sigmoid` and `RefInterpreter`.
+                            for ((&xi, oi), si) in a.iter().zip(out.iter_mut()).zip(sig.iter_mut())
+                            {
+                                if xi < -700.0 {
+                                    let (v, d) = numenomics_core::special::softplus_and_sigmoid(xi);
+                                    *oi = v;
+                                    *si = d;
+                                }
+                            }
                         }
                         UnOp::Sigmoid => {
-                            vmath::sigmoid(a, out, &mut aux[batch.aux..batch.aux + n]);
+                            let deriv = &mut aux[batch.aux..batch.aux + n];
+                            vmath::sigmoid(a, out, deriv);
+                            for ((&xi, oi), di) in
+                                a.iter().zip(out.iter_mut()).zip(deriv.iter_mut())
+                            {
+                                if xi < -700.0 {
+                                    let e = xi.exp();
+                                    *oi = e;
+                                    *di = e;
+                                }
+                            }
                         }
                         UnOp::Neg => vmath::zip_with_inlined(|x, _| -x, x, none, out),
                         UnOp::Abs => vmath::zip_with_inlined(|x, _| x.abs(), x, none, out),
@@ -1264,10 +1285,13 @@ impl ProgramBuilder {
             (UnOp::PowI(1), _) => a,
             (UnOp::PowI(2), _) => self.un(UnOp::Square, a),
             (UnOp::PowI(-1), _) => self.un(UnOp::Recip, a),
-            // `ln sigmoid(x) = x - softplus(x)` shares its kernel with softplus.
+            // `ln sigmoid(x) = -softplus(-x)` (pudding `log_sigmoid_eq_sub_softplus`) avoids
+            // catastrophic cancellation in `x - softplus(x)` for `x > 0` while sharing the
+            // batched `UnOp::Softplus` kernel.
             (UnOp::LogSigmoid, _) => {
-                let s = self.tape.push_un(UnOp::Softplus, a);
-                self.tape.push_bin(BinOp::Sub, a, s)
+                let neg_a = self.un(UnOp::Neg, a);
+                let s = self.tape.push_un(UnOp::Softplus, neg_a);
+                self.un(UnOp::Neg, s)
             }
             _ => self.tape.push_un(op, a),
         }
@@ -2902,6 +2926,46 @@ mod tests {
                 (g - f).abs() <= 1e-8 * f.abs().max(1.0),
                 "specialized unary reverse vs finite diff[{i}]: {g} vs {f}"
             );
+        }
+    }
+
+    #[test]
+    fn log_sigmoid_and_softplus_preserve_extreme_tails_and_gradients() {
+        // Test batched `UnOp::Softplus`, `UnOp::Sigmoid`, and `UnOp::LogSigmoid` across
+        // extreme positive cancellation (`+40`, `+730`) and negative subnormal (`-730`) tails.
+        let xs = [-730.0_f64, -715.0, -40.0, 0.0, 40.0, 730.0];
+        let n = xs.len();
+
+        let mut b_sp = ProgramBuilder::new(n, Vec::new());
+        let roots_sp: Vec<u32> = (0..n)
+            .map(|i| b_sp.expr(&Expr::Slot(i).softplus()).unwrap())
+            .collect();
+        let (_, vals_sp, grads_sp) = run(&b_sp, &roots_sp, &xs);
+        for (i, &x) in xs.iter().enumerate() {
+            let (want_v, want_g) = numenomics_core::special::softplus_and_sigmoid(x);
+            assert_eq!(vals_sp[i], want_v, "softplus value at x={x}");
+            assert_eq!(grads_sp[i], want_g, "softplus grad at x={x}");
+            if x < -700.0 {
+                assert!(vals_sp[i] > 0.0 && grads_sp[i] > 0.0);
+            }
+        }
+
+        let mut b_ls = ProgramBuilder::new(n, Vec::new());
+        let roots_ls: Vec<u32> = (0..n)
+            .map(|i| b_ls.expr(&Expr::Slot(i).log_sigmoid()).unwrap())
+            .collect();
+        let (_, vals_ls, grads_ls) = run(&b_ls, &roots_ls, &xs);
+        for (i, &x) in xs.iter().enumerate() {
+            let want_v = numenomics_core::special::log_sigmoid(x);
+            let want_g = numenomics_core::special::sigmoid(-x);
+            assert_eq!(vals_ls[i], want_v, "log_sigmoid value at x={x}");
+            assert_eq!(grads_ls[i], want_g, "log_sigmoid grad at x={x}");
+            if x >= 40.0 {
+                assert!(
+                    vals_ls[i] < 0.0 && grads_ls[i] > 0.0,
+                    "x={x}: cancelled to 0"
+                );
+            }
         }
     }
 }

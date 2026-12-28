@@ -3697,6 +3697,27 @@ impl<'a> LowerCtx<'a> {
         Ok(lp)
     }
 
+    /// Overflow-free `ln(1 + z^2)` (pudding `cauchy_log1p_large_z_recip`).
+    fn lower_log1p_sq(&mut self, z: Expr) -> Result<Expr, String> {
+        let az = z.clone().abs();
+        let inv = az.clone().recip();
+        let large = Expr::c(2.0) * az.clone().ln() + inv.square().apply(UnOp::Ln1p);
+        let small = z.square().apply(UnOp::Ln1p);
+        self.cond_or(BranchCmp::Gt, az, Expr::c(1e50), large, small)
+    }
+
+    /// Overflow-free `ln(1 + z^2 / nu)` for `nu > 0` (pudding `studentT_log1p_large_z_sqrt`).
+    fn lower_log1p_sq_div(&mut self, z: Expr, nu: Expr) -> Result<Expr, String> {
+        let az = z.clone().abs();
+        let s = nu.clone().sqrt();
+        let thresh = Expr::c(1e50) * s.clone();
+        let t = s.clone() * az.clone().recip();
+        let large = Expr::c(2.0) * az.clone().ln() - nu.ln() + t.square().apply(UnOp::Ln1p);
+        let r = z / s;
+        let small = r.square().apply(UnOp::Ln1p);
+        self.cond_or(BranchCmp::Gt, az, thresh, large, small)
+    }
+
     #[allow(clippy::too_many_lines)]
     fn lower_scalar_dist_expr(
         &mut self,
@@ -3706,6 +3727,43 @@ impl<'a> LowerCtx<'a> {
         unit_u: Option<Expr>,
     ) -> Result<Expr, String> {
         match family {
+            DistFamily::Cauchy => {
+                let z = (x - args[0].clone()) / args[1].clone();
+                let tail = self.lower_log1p_sq(z)?;
+                Ok(Expr::c(-LN_PI) - args[1].clone().ln() - tail)
+            }
+            DistFamily::HalfCauchy => {
+                let z = x / args[0].clone();
+                let tail = self.lower_log1p_sq(z)?;
+                Ok(Expr::c(LN_2 - LN_PI) - args[0].clone().ln() - tail)
+            }
+            DistFamily::StudentT => {
+                let (nu, mu, s) = (args[0].clone(), args[1].clone(), args[2].clone());
+                let half_p1 = Expr::c(0.5) * (nu.clone() + Expr::c(1.0));
+                let half_nu = Expr::c(0.5) * nu.clone();
+                let z = (x - mu) / s.clone();
+                let tail = self.lower_log1p_sq_div(z, nu.clone())?;
+                Ok(half_p1.clone().apply(UnOp::Lgamma)
+                    - half_nu.apply(UnOp::Lgamma)
+                    - Expr::c(0.5 * LN_PI)
+                    - Expr::c(0.5) * nu.ln()
+                    - s.ln()
+                    - half_p1 * tail)
+            }
+            DistFamily::HalfStudentT => {
+                let (nu, s) = (args[0].clone(), args[1].clone());
+                let half_p1 = Expr::c(0.5) * (nu.clone() + Expr::c(1.0));
+                let half_nu = Expr::c(0.5) * nu.clone();
+                let z = x / s.clone();
+                let tail = self.lower_log1p_sq_div(z, nu.clone())?;
+                Ok(
+                    Expr::c(LN_2 - 0.5 * LN_PI) + half_p1.clone().apply(UnOp::Lgamma)
+                        - half_nu.apply(UnOp::Lgamma)
+                        - Expr::c(0.5) * nu.ln()
+                        - s.ln()
+                        - half_p1 * tail,
+                )
+            }
             DistFamily::ExGaussian => {
                 let (mu, sigma, beta) = (args[0].clone(), args[1].clone(), args[2].clone());
                 let safe_sigma = self.cond_or(
