@@ -57,8 +57,12 @@ const SCAN_CALLS: usize = 8;
 const SCAN_STEP: f64 = 0.01;
 /// A certification value mismatch below this multiple of its erratic part may be rounding.
 const NOISE_FACTOR: f64 = 10.0;
-/// Gradient rounding in units of `u (1 + ln M) M` that a certification probe may show.
-const GRAD_ROUNDING_FACTOR: f64 = 8.0;
+/// Per-coordinate gradient rounding in units of `u (1 + ln max(1, |g_i|)) |g_i|` that an
+/// unresolved certification probe may show.
+const GRAD_ROUNDING_FACTOR: f64 = 16.0;
+/// Maximum `f64` value rounding (in units of `u * |lp|`, i.e. 32 ULPs) at an arbitration stencil
+/// point before treating an `|olp - clp| > LP_TOL` discrepancy as a concrete LP contradiction.
+const LP_STENCIL_ROUNDING_FACTOR: f64 = 64.0;
 /// Machine unit roundoff `u = 2^-53` for IEEE-754 `f64`.
 const UNIT_ROUNDOFF: f64 = 0.5 * f64::EPSILON;
 
@@ -297,10 +301,11 @@ impl<'a> CompiledTarget<'a> {
         let mut confirmed = 0;
         for (x, pair) in &mut probes {
             pair.compiled_lp += offset;
-            match self.confirm(x, pair, None) {
+            match self.confirm_detailed(x, pair, None) {
                 Ok(()) => confirmed += 1,
-                Err(_) if self.rounding_explains(x, pair) => {}
-                Err(e) => return Err(e),
+                Err(ConfirmErr::UnresolvedGradient(_)) if pair.gradient_below_resolution() => {}
+                Err(ConfirmErr::Contradiction(_)) if self.rounding_explains(x, pair) => {}
+                Err(err) => return Err(err.into_message()),
             }
         }
         if confirmed < MIN_PROBES {
@@ -441,19 +446,29 @@ impl<'a> CompiledTarget<'a> {
         pair: &Pair,
         geom: Option<&AuditGeometry<'_>>,
     ) -> Result<(), String> {
-        let mismatch = |what: &str, diff: f64| {
-            Err(format!(
+        self.confirm_detailed(x, pair, geom)
+            .map_err(ConfirmErr::into_message)
+    }
+
+    fn confirm_detailed(
+        &mut self,
+        x: &[f64],
+        pair: &Pair,
+        geom: Option<&AuditGeometry<'_>>,
+    ) -> Result<(), ConfirmErr> {
+        let contradiction = |what: &str, diff: f64| {
+            Err(ConfirmErr::Contradiction(format!(
                 "{what} differs by {diff:e} from the oracle's, at log-density {}",
                 pair.oracle_lp
-            ))
+            )))
         };
         if !pair.same_value() {
-            return mismatch("log-density", pair.lp_diff());
+            return contradiction("log-density", pair.lp_diff());
         }
         if !pair.oracle_grad.iter().all(|g| g.is_finite())
             || !pair.compiled_grad.iter().all(|g| g.is_finite())
         {
-            return mismatch("gradient", max_abs(pair.grad_diffs()));
+            return contradiction("gradient", max_abs(pair.grad_diffs()));
         }
         let e: Vec<f64> = pair.grad_diffs().collect();
         let grad_diff = max_abs(e.iter().copied());
@@ -469,12 +484,22 @@ impl<'a> CompiledTarget<'a> {
             return if !unresolved && within(shift, LP_TOL) {
                 Ok(())
             } else {
-                mismatch("gradient", grad_diff)
+                contradiction("gradient", grad_diff)
             };
         }
 
         let delta_abs = pair.lp_diff().abs();
         let b_ref = probe_ref_sd() * scaled_norm(&e);
+        let map_arb = |err: ArbitrationErr| {
+            let msg = format!(
+                "gradient differs by {grad_diff:e} from the oracle's, at log-density {}",
+                pair.oracle_lp
+            );
+            match err {
+                ArbitrationErr::Contradiction => ConfirmErr::Contradiction(msg),
+                ArbitrationErr::Unresolved => ConfirmErr::UnresolvedGradient(msg),
+            }
+        };
         if let Some(geom) = geom {
             // Fast O(d) bounding-box screen before scanning all draws.
             let b_box = geom.box_bound(x, &e);
@@ -485,24 +510,16 @@ impl<'a> CompiledTarget<'a> {
             if within(delta_abs + b_x.max(b_ref), LP_TOL) {
                 return Ok(());
             }
-            return self.arbitrate_gradient(x, pair, &e, extrema).map_err(|()| {
-                format!(
-                    "gradient differs by {grad_diff:e} from the oracle's, at log-density {}",
-                    pair.oracle_lp
-                )
-            });
+            return self
+                .arbitrate_gradient(x, pair, &e, extrema)
+                .map_err(map_arb);
         }
 
         if within(delta_abs + b_ref, LP_TOL) {
             return Ok(());
         }
         self.arbitrate_gradient(x, pair, &e, [None, None])
-            .map_err(|()| {
-                format!(
-                    "gradient differs by {grad_diff:e} from the oracle's, at log-density {}",
-                    pair.oracle_lp
-                )
-            })
+            .map_err(map_arb)
     }
 
     /// Resolve a gradient disagreement using at most `SCAN_CALLS` (8) paired oracle evaluations:
@@ -517,9 +534,9 @@ impl<'a> CompiledTarget<'a> {
         pair: &Pair,
         e: &[f64],
         extrema: [Option<&[f64]>; 2],
-    ) -> Result<(), ()> {
+    ) -> Result<(), ArbitrationErr> {
         let Some((_norm, v)) = scaled_unit_direction(e) else {
-            return Err(());
+            return Err(ArbitrationErr::Contradiction);
         };
         let claimed_c_v: f64 = pair
             .compiled_grad
@@ -534,7 +551,7 @@ impl<'a> CompiledTarget<'a> {
             .map(|(&g, &vi)| g * vi)
             .sum();
         if !claimed_c_v.is_finite() || !claimed_o_v.is_finite() {
-            return Err(());
+            return Err(ArbitrationErr::Contradiction);
         }
 
         // Direct posterior-scale value checks at the extremizing observed draws.
@@ -547,7 +564,7 @@ impl<'a> CompiledTarget<'a> {
         for y in &distinct_extrema {
             let (olp, clp) = self.evaluate_values(y);
             if !within((olp - clp).abs(), LP_TOL) {
-                return Err(());
+                return Err(ArbitrationErr::Contradiction);
             }
         }
 
@@ -564,8 +581,23 @@ impl<'a> CompiledTarget<'a> {
         let eta_delta = eta_c + eta_o;
         let h = (6912.0 * eta).powf(0.2).min(1.0);
         if !(h > 0.0 && h.is_finite()) {
-            return Err(());
+            return Err(ArbitrationErr::Contradiction);
         }
+
+        let stencil_value_err = |olp: f64, clp: f64| -> ArbitrationErr {
+            let lp_mag = olp.abs().max(clp.abs());
+            if olp.is_finite()
+                && clp.is_finite()
+                && within(
+                    (olp - clp).abs(),
+                    LP_STENCIL_ROUNDING_FACTOR * UNIT_ROUNDOFF * lp_mag,
+                )
+            {
+                ArbitrationErr::Unresolved
+            } else {
+                ArbitrationErr::Contradiction
+            }
+        };
 
         // If no distinct extremizing draws were checked, spend the remaining 2 calls on an outer
         // symmetric value check at `min(1, 2h)` so certification / singleton audits also test
@@ -578,12 +610,15 @@ impl<'a> CompiledTarget<'a> {
                     .zip(&w)
                     .map(|(&xi, &wi)| xi + sign * outer * wi)
                     .collect();
-                if y == x || !y.iter().all(|v| v.is_finite()) {
-                    return Err(());
+                if !y.iter().all(|v| v.is_finite()) {
+                    return Err(ArbitrationErr::Contradiction);
+                }
+                if y == x {
+                    return Err(ArbitrationErr::Unresolved);
                 }
                 let (olp, clp) = self.evaluate_values(&y);
                 if !within((olp - clp).abs(), LP_TOL) {
-                    return Err(());
+                    return Err(stencil_value_err(olp, clp));
                 }
             }
         }
@@ -597,19 +632,21 @@ impl<'a> CompiledTarget<'a> {
         for (k, &r) in radii.iter().enumerate() {
             let y_plus: Vec<f64> = x.iter().zip(&w).map(|(&xi, &wi)| xi + r * wi).collect();
             let y_minus: Vec<f64> = x.iter().zip(&w).map(|(&xi, &wi)| xi - r * wi).collect();
-            if y_plus == x
-                || y_minus == x
-                || !y_plus.iter().all(|v| v.is_finite())
-                || !y_minus.iter().all(|v| v.is_finite())
-            {
-                return Err(());
+            if !y_plus.iter().all(|v| v.is_finite()) || !y_minus.iter().all(|v| v.is_finite()) {
+                return Err(ArbitrationErr::Contradiction);
+            }
+            if y_plus == x || y_minus == x {
+                return Err(ArbitrationErr::Unresolved);
             }
             let (olp_p, clp_p) = self.evaluate_values(&y_plus);
             let (olp_m, clp_m) = self.evaluate_values(&y_minus);
             let dp = olp_p - clp_p;
             let dm = olp_m - clp_m;
-            if !within(dp.abs(), LP_TOL) || !within(dm.abs(), LP_TOL) {
-                return Err(());
+            if !within(dp.abs(), LP_TOL) {
+                return Err(stencil_value_err(olp_p, clp_p));
+            }
+            if !within(dm.abs(), LP_TOL) {
+                return Err(stencil_value_err(olp_m, clp_m));
             }
             d_c[k] = (clp_p - clp_m) / (2.0 * r);
             d_delta[k] = (dp - dm) / (2.0 * r);
@@ -647,14 +684,28 @@ impl<'a> CompiledTarget<'a> {
             }
             return Ok(());
         }
-        Err(())
+        // Only mark unresolved when every value check agreed within `LP_TOL` and finite
+        // differences did NOT cleanly separate a delta or compiled-force contradiction beyond
+        // their own numerical uncertainty bars (allowing `LP_STENCIL_ROUNDING_FACTOR` ULPs of
+        // multi-term summation rounding in `lp` when `|lp|` is huge).
+        let u_d_contra = u_d + 3.0 * LP_STENCIL_ROUNDING_FACTOR * eta_delta / (0.5 * h);
+        let u_c_contra = u_c + 3.0 * LP_STENCIL_ROUNDING_FACTOR * eta_c / (0.5 * h);
+        let delta_contradicted = !r_d_fine.is_finite()
+            || !u_d_contra.is_finite()
+            || r_d_fine.abs() > rem_budget + u_d_contra;
+        let force_contradicted = !r_c_fine.is_finite()
+            || !u_c_contra.is_finite()
+            || (r_c_fine - claimed_c).abs() > LP_TOL + u_c_contra;
+        if delta_contradicted || force_contradicted {
+            Err(ArbitrationErr::Contradiction)
+        } else {
+            Err(ArbitrationErr::Unresolved)
+        }
     }
 
     /// Whether the unconfirmed certification probe `x` says nothing about the lift. A wrong lift
-    /// differs from the oracle by a smooth function, rounding by erratic amounts. When log-density
-    /// values agree within `LP_TOL`, a gradient difference below the `f64` rounding resolution of
-    /// densities/gradients of magnitude `M` is likewise inconclusive (never counted as confirmed,
-    /// and never excused during [`Self::audit`]).
+    /// differs from the oracle by a smooth function, rounding by erratic amounts. A failed
+    /// compiled-force check or observed LP contradiction is never excused as oracle noise.
     fn rounding_explains(&mut self, x: &[f64], pair: &Pair) -> bool {
         if !pair.oracle_lp.is_finite() && !pair.compiled_lp.is_finite() {
             return true;
@@ -666,7 +717,7 @@ impl<'a> CompiledTarget<'a> {
             let erratic = self.value_noise_scan(x, pair);
             return within(pair.lp_diff().abs(), NOISE_FACTOR * erratic);
         }
-        pair.gradient_below_resolution()
+        false
     }
 
     /// Whether the oracle, which rejects `x`, does so for lack of precision: walking from the
@@ -717,6 +768,30 @@ impl<'a> CompiledTarget<'a> {
     }
 }
 
+/// Outcome of [`CompiledTarget::arbitrate_gradient`] when arbitration fails.
+enum ArbitrationErr {
+    /// A concrete value or force discrepancy was observed beyond numerical uncertainty.
+    Contradiction,
+    /// All evaluated values agreed within `LP_TOL`, but finite-difference roundoff exceeded budget.
+    Unresolved,
+}
+
+/// Outcome of [`CompiledTarget::confirm_detailed`] when a point is not confirmed.
+enum ConfirmErr {
+    /// A concrete discrepancy was observed; never excuse via per-coordinate gradient rounding.
+    Contradiction(String),
+    /// Value matched everywhere evaluated, and gradient arbitration was numerically unresolved.
+    UnresolvedGradient(String),
+}
+
+impl ConfirmErr {
+    fn into_message(self) -> String {
+        match self {
+            Self::Contradiction(msg) | Self::UnresolvedGradient(msg) => msg,
+        }
+    }
+}
+
 /// Both evaluations at one point.
 struct Pair {
     oracle_lp: f64,
@@ -734,18 +809,32 @@ impl Pair {
         within(self.lp_diff().abs(), LP_TOL)
     }
 
-    /// Whether the gradients differ by no more than `f64` rounding of densities this large.
+    /// Whether every coordinate's gradient discrepancy is explained by its own `f64` rounding
+    /// (`<= GRAD_ROUNDING_FACTOR * u * (1 + ln max(1, |g_i|)) * |g_i|`) up to a residual vector
+    /// whose reference-scale linearized log-density shift still fits inside `LP_TOL`.
+    ///
+    /// Strictly per-coordinate: a huge gradient on coordinate `j` never masks a discrepancy on
+    /// a smaller coordinate `i`.
     fn gradient_below_resolution(&self) -> bool {
-        let m = [
-            max_abs(self.oracle_grad.iter().copied()),
-            max_abs(self.compiled_grad.iter().copied()),
-            self.oracle_lp.abs(),
-            self.compiled_lp.abs(),
-        ]
-        .into_iter()
-        .fold(1.0, f64::max);
-        let unit = UNIT_ROUNDOFF * (1.0 + m.ln()) * m;
-        within(max_abs(self.grad_diffs()), GRAD_ROUNDING_FACTOR * unit)
+        if !self.same_value() {
+            return false;
+        }
+        let mut residual = Vec::with_capacity(self.oracle_grad.len());
+        for (&go, &gc) in self.oracle_grad.iter().zip(&self.compiled_grad) {
+            if !go.is_finite() || !gc.is_finite() {
+                return false;
+            }
+            let mag = go.abs().max(gc.abs());
+            let ulp_bound = GRAD_ROUNDING_FACTOR * UNIT_ROUNDOFF * (1.0 + mag.max(1.0).ln()) * mag;
+            if !ulp_bound.is_finite() {
+                return false;
+            }
+            residual.push(((go - gc).abs() - ulp_bound).max(0.0));
+        }
+        within(
+            self.lp_diff().abs() + probe_ref_sd() * scaled_norm(&residual),
+            LP_TOL,
+        )
     }
 
     fn grad_diffs(&self) -> impl Iterator<Item = f64> {
@@ -1927,25 +2016,24 @@ mod tests {
         }
 
         // Direct unit check at the exact BYM2 failure point (`lp = -1.14e11`, `g = -1.36e12`):
-        // 1-ULP (`2^-12 = 2.44140625e-4`) is excused as inconclusive; `1e-10` relative error and
-        // a genuine `1e-2` bug at `|lp| = |g| = 1.14e11` are cleanly rejected.
+        // 1-ULP (`2^-12 = 2.44140625e-4`) is below per-coordinate resolution; `1e-10` relative
+        // error, a genuine `1e-2` bug at `|lp| = |g| = 1.14e11`, and a `0.01` small-coordinate
+        // error masked by a `1e12` sibling coordinate are all cleanly rejected.
         let exact_oracle = ExtremePerturbOracle {
             g: g.clone(),
             grad_err_fn: |_, _| 0.0,
         };
-        let mut compiled_direct = CompiledTarget::new(&exact_oracle, density.clone());
-        let x_hi = [2.6, 0.0];
         let mut pair_ulp = Pair {
             oracle_lp: -114_063_987_410.014_8,
             compiled_lp: -114_063_987_410.014_8,
             oracle_grad: vec![-1.357_25e12, 0.0],
             compiled_grad: vec![-1.357_25e12 + 2.441_406_25e-4, 0.0],
         };
-        assert!(compiled_direct.rounding_explains(&x_hi, &pair_ulp));
+        assert!(pair_ulp.gradient_below_resolution());
 
         // 1e-10 relative gradient error at |g| = 1.357e12 (~135.7) MUST be rejected.
         pair_ulp.compiled_grad[0] = pair_ulp.oracle_grad[0] * (1.0 + 1e-10);
-        assert!(!compiled_direct.rounding_explains(&x_hi, &pair_ulp));
+        assert!(!pair_ulp.gradient_below_resolution());
 
         // Genuine 1e-2 gradient bug at |lp| = |g| = 1.14e11 MUST be rejected.
         let pair_bug = Pair {
@@ -1954,7 +2042,28 @@ mod tests {
             oracle_grad: vec![-114_063_987_410.0, 0.0],
             compiled_grad: vec![-114_063_987_410.0 + 1e-2, 0.0],
         };
-        assert!(!compiled_direct.rounding_explains(&x_hi, &pair_bug));
+        assert!(!pair_bug.gradient_below_resolution());
+
+        // Huge coordinate MUST NOT mask a 0.01 error on a small sibling coordinate.
+        let pair_mixed = Pair {
+            oracle_lp: -1e11,
+            compiled_lp: -1e11,
+            oracle_grad: vec![1e12, 1.0],
+            compiled_grad: vec![1e12, 1.01],
+        };
+        assert!(!pair_mixed.gradient_below_resolution());
+        for bad_val in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            for idx in [0, 1] {
+                let mut p = Pair {
+                    oracle_lp: -1e11,
+                    compiled_lp: -1e11,
+                    oracle_grad: vec![f64::MAX, 1.0],
+                    compiled_grad: vec![f64::MAX, 1.01],
+                };
+                p.compiled_grad[idx] = bad_val;
+                assert!(!p.gradient_below_resolution());
+            }
+        }
 
         // End-to-end `certify()` with a seed that hits `|lp| >= 1e10` on a `scale = 2.0` probe:
         // find a deterministic seed where the extreme probe is hit so we actually exercise it.
@@ -1977,8 +2086,9 @@ mod tests {
             .expect("deterministic seed hitting |lp| in [1e10, 1e14]");
 
         // 4-ULP perturbation on the extreme probe (`> LP_TOL` so `confirm()` cannot pass it)
-        // certifies cleanly because `rounding_explains()` marks that probe inconclusive while the
-        // `>= MIN_PROBES` moderate probes strictly confirm.
+        // certifies cleanly because `confirm_detailed()` reports `UnresolvedGradient` and
+        // `gradient_below_resolution()` marks that probe inconclusive while `>= MIN_PROBES`
+        // moderate probes strictly confirm.
         let ulp_oracle = ExtremePerturbOracle {
             g: g.clone(),
             grad_err_fn: |_lp, g0| 4.0 * f64::EPSILON * g0.abs().max(1.0),
@@ -2004,5 +2114,135 @@ mod tests {
             compiled_audit.audit(&extreme_draw, false).is_err(),
             "audit() must stay strict and never excuse gradient mismatches"
         );
+    }
+
+    #[test]
+    fn mixed_scale_small_coord_error_and_observed_lp_contradiction_are_rejected() {
+        // Adversarial mixed-scale regression:
+        // - `real = false` (seed 648): huge `|g[0]| ~ 5e11` alongside a genuine `0.01` gradient
+        //   error on small `|g[1]| ~ 1.0`. Must be rejected by per-coordinate ULP bounds.
+        // - `real = true` (seed 1293): missing density term `-0.01 * gate * x[1]` whose outer
+        //   value check observes an LP contradiction (`~0.0099 > LP_TOL`). Must be rejected
+        //   immediately and never excused as unresolved gradient rounding.
+        let mut g = FactorGraph::new();
+        let x = g.add_block("x", VarType::Continuous, &[2], false).unwrap();
+        g.add_factor(
+            "x0",
+            FactorKind::Normal,
+            &[g.var(x, 0), Expr::c(0.0), Expr::c(1.0)],
+        )
+        .unwrap();
+        g.add_factor(
+            "x1",
+            FactorKind::Normal,
+            &[g.var(x, 1), Expr::c(1.01), Expr::c(1.0)],
+        )
+        .unwrap();
+        let t = g.var(x, 0).abs() - Expr::c(0.5);
+        let hinge = (t.clone() + t.abs()) * Expr::c(500_000.0);
+        g.add_factor(
+            "steep",
+            FactorKind::Normal,
+            &[hinge, Expr::c(0.0), Expr::c(1.0)],
+        )
+        .unwrap();
+        let density = CompiledDensity::compile(&g).unwrap();
+
+        struct MixedScaleOracle {
+            density: CompiledDensity,
+            missing_density_term: bool,
+        }
+        impl Target for MixedScaleOracle {
+            fn dim(&self) -> usize {
+                2
+            }
+            fn log_density(&self, x: &[f64]) -> f64 {
+                self.log_density_grad(x, &mut [0.0; 2])
+            }
+            fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
+                let lp = self
+                    .density
+                    .log_density_grad(x, grad, &mut DensityScratch::default());
+                let t = ((x[0].abs() - 0.5) * 2.0).clamp(0.0, 1.0);
+                let gate = t * t * (3.0 - 2.0 * t);
+                grad[1] -= 0.01 * gate;
+                if !self.missing_density_term {
+                    return lp;
+                }
+                grad[0] -= 0.01 * x[1] * 12.0 * t * (1.0 - t) * x[0].signum();
+                lp - 0.01 * gate * x[1]
+            }
+        }
+
+        for (missing_density_term, seed) in [(false, 648_u64), (true, 1293_u64)] {
+            let oracle = MixedScaleOracle {
+                density: density.clone(),
+                missing_density_term,
+            };
+            let mut compiled = CompiledTarget::new(&oracle, density.clone());
+            let err = compiled.certify(seed).expect_err(&format!(
+                "mixed-scale bug (missing_density_term={missing_density_term}, seed={seed}) must fail certification"
+            ));
+            assert!(
+                err.contains("gradient differs") || err.contains("log-density differs"),
+                "unexpected rejection reason: {err}"
+            );
+        }
+
+        // Also verify that even if a probe's per-coordinate gradient diff WOULD pass
+        // `gradient_below_resolution()`, an observed outer/stencil LP contradiction still
+        // produces `ConfirmErr::Contradiction` and is never excused.
+        let mut big_g = FactorGraph::new();
+        let bx = big_g
+            .add_block("x", VarType::Continuous, &[2], false)
+            .unwrap();
+        big_g
+            .add_factor(
+                "x0",
+                FactorKind::Normal,
+                &[big_g.var(bx, 0), Expr::c(0.0), Expr::c(1.0)],
+            )
+            .unwrap();
+        let scale = (big_g.var(bx, 0) * Expr::c(-5.0)).exp();
+        big_g
+            .add_factor(
+                "steep",
+                FactorKind::Normal,
+                &[big_g.var(bx, 1), Expr::c(1.0), scale],
+            )
+            .unwrap();
+        let big_density = CompiledDensity::compile(&big_g).unwrap();
+        struct OuterContradictionOracle(CompiledDensity);
+        impl Target for OuterContradictionOracle {
+            fn dim(&self) -> usize {
+                2
+            }
+            fn log_density(&self, x: &[f64]) -> f64 {
+                let lp = self.0.log_density(x, &mut DensityScratch::default());
+                // Exact at `x = [2.65, 0.0]`, but shifted by `0.01` everywhere else along `x[0]`.
+                if (x[0] - 2.65).abs() > 0.0 {
+                    lp + 0.01
+                } else {
+                    lp
+                }
+            }
+            fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
+                let lp = self
+                    .0
+                    .log_density_grad(x, grad, &mut DensityScratch::default());
+                grad[0] += 4.0 * f64::EPSILON * grad[0].abs();
+                lp
+            }
+        }
+        let contra_oracle = OuterContradictionOracle(big_density.clone());
+        let mut contra_target = CompiledTarget::new(&contra_oracle, big_density);
+        let x_pt = [2.65, 0.0];
+        let pair = contra_target.evaluate(&x_pt);
+        assert!(pair.gradient_below_resolution());
+        assert!(matches!(
+            contra_target.confirm_detailed(&x_pt, &pair, None),
+            Err(ConfirmErr::Contradiction(_))
+        ));
+        assert!(!contra_target.rounding_explains(&x_pt, &pair));
     }
 }
