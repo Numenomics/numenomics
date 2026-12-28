@@ -920,46 +920,60 @@ fn collect_vars_in_expr(
     expr: ExprId,
     out: &mut Vec<VarId>,
 ) {
-    let Some(node) = density.exprs.get(expr) else {
-        return;
-    };
-    match &node.kind {
-        ExprKind::Atom {
-            atom: Atom::Ref(vid),
-            ..
-        } => {
-            out.push(*vid);
-            if let Some(dv) = density.deterministic_vars.iter().find(|v| v.id == *vid)
-                && let Some(init) = dv.init
-            {
-                collect_vars_in_expr(density, init, out);
+    let mut visited_exprs = BTreeSet::new();
+    let mut visited_vars = BTreeSet::new();
+    let mut stack = vec![expr];
+    while let Some(id) = stack.pop() {
+        if !visited_exprs.insert(id) {
+            continue;
+        }
+        let Some(node) = density.exprs.get(id) else {
+            continue;
+        };
+        match &node.kind {
+            ExprKind::Atom {
+                atom: Atom::Ref(vid),
+                ..
+            } => {
+                if visited_vars.insert(*vid) {
+                    out.push(*vid);
+                    if let Some(dv) = density.deterministic_vars.iter().find(|v| v.id == *vid)
+                        && let Some(init) = dv.init
+                    {
+                        stack.push(init);
+                    }
+                }
+            }
+            ExprKind::Atom { .. } => {}
+            ExprKind::Map { args, .. } | ExprKind::Call { args, .. } => {
+                stack.extend(args.iter().copied());
+            }
+            ExprKind::Reduce { arg, .. } => stack.push(*arg),
+            ExprKind::Gather { source, index, .. } => {
+                stack.push(*source);
+                stack.push(*index);
+            }
+            ExprKind::Contract { inputs, .. } => {
+                stack.extend(inputs.iter().map(|&(e, _)| e));
+            }
+            ExprKind::Scan { init, body, .. } => {
+                stack.push(*init);
+                stack.push(*body);
+            }
+            ExprKind::LinOp(lo) => {
+                let mut exprs = Vec::new();
+                lo.collect_exprs(&mut exprs);
+                stack.extend(exprs);
             }
         }
-        ExprKind::Atom { .. } => {}
-        ExprKind::Map { args, .. } | ExprKind::Call { args, .. } => {
-            for &a in args {
-                collect_vars_in_expr(density, a, out);
-            }
-        }
-        ExprKind::Reduce { arg, .. } => collect_vars_in_expr(density, *arg, out),
-        ExprKind::Gather { source, index, .. } => {
-            collect_vars_in_expr(density, *source, out);
-            collect_vars_in_expr(density, *index, out);
-        }
-        ExprKind::Contract { inputs, .. } => {
-            for &(e, _) in inputs {
-                collect_vars_in_expr(density, e, out);
-            }
-        }
-        ExprKind::Scan { init, body, .. } => {
-            collect_vars_in_expr(density, *init, out);
-            collect_vars_in_expr(density, *body, out);
-        }
-        ExprKind::LinOp(lo) => collect_vars_in_linop(density, lo, out),
     }
 }
 
-fn expr_contains_user_ode(density: &Density<numenomics_model::Constrained>, expr: ExprId) -> bool {
+fn expr_contains_user_ode(
+    density: &Density<numenomics_model::Constrained>,
+    expr: ExprId,
+    lowered_vars: &BTreeMap<VarId, SymTensor>,
+) -> bool {
     let mut stack = vec![expr];
     let mut visited = BTreeSet::new();
     while let Some(id) = stack.pop() {
@@ -980,7 +994,9 @@ fn expr_contains_user_ode(density: &Density<numenomics_model::Constrained>, expr
                 atom: Atom::Ref(vid),
                 ..
             } => {
-                if let Some(dv) = density.deterministic_vars.iter().find(|v| v.id == *vid)
+                // Already lowered into `self.vars` in parent scope: do not re-traverse its DAG.
+                if !lowered_vars.contains_key(vid)
+                    && let Some(dv) = density.deterministic_vars.iter().find(|v| v.id == *vid)
                     && let Some(init) = dv.init
                 {
                     stack.push(init);
@@ -1010,24 +1026,15 @@ fn expr_contains_user_ode(density: &Density<numenomics_model::Constrained>, expr
     false
 }
 
-fn collect_vars_in_linop(
-    density: &Density<numenomics_model::Constrained>,
-    lo: &LinOp,
-    out: &mut Vec<VarId>,
-) {
-    let mut exprs = Vec::new();
-    lo.collect_exprs(&mut exprs);
-    for e in exprs {
-        collect_vars_in_expr(density, e, out);
-    }
-}
-
 struct LowerCtx<'a> {
     density: &'a Density<numenomics_model::Constrained>,
     model: &'a Model,
     dim_sizes: &'a BTreeMap<DimId, usize>,
     builder: NativeDensityBuilder,
     vars: BTreeMap<VarId, SymTensor>,
+    /// Pre-captured static/plate-indexed subexpressions (e.g. `x[i]` inside a `CondBranch`)
+    /// so branches capture only the single element slot instead of the entire array `x`.
+    expr_overrides: BTreeMap<ExprId, SymTensor>,
     plate_indices: BTreeMap<DimId, usize>,
     /// Maps `var_id` -> unconstrained `Expr::slot(u)` tensor for `IntervalLogit(0, 1)` vars
     /// carrying the exact `(dims, shape)` of `vars[var_id]`, so `Beta`, `LogMix`, and `1 - a`
@@ -1139,6 +1146,7 @@ impl<'a> LowerCtx<'a> {
             dim_sizes,
             builder: NativeDensityBuilder::over_reals(total_u_dim),
             vars,
+            expr_overrides: BTreeMap::new(),
             plate_indices: BTreeMap::new(),
             unit_u_tensors: BTreeMap::new(),
             positive_data_vars,
@@ -1469,6 +1477,9 @@ impl<'a> LowerCtx<'a> {
 
     #[allow(clippy::too_many_lines)]
     fn lower_expr(&mut self, id: ExprId) -> Result<SymTensor, String> {
+        if let Some(pre) = self.expr_overrides.get(&id) {
+            return Ok(pre.clone());
+        }
         let node = self
             .density
             .exprs
@@ -1688,28 +1699,348 @@ impl<'a> LowerCtx<'a> {
             .map(|v| v.ty.dims.clone())
     }
 
+    /// Evaluates a constant/plate-indexed integer index expression without touching `self.builder`.
+    fn try_eval_static_index(
+        &self,
+        id: ExprId,
+        shadowed_dims: &BTreeSet<DimId>,
+        shadowed_vars: &BTreeSet<VarId>,
+    ) -> Option<SymTensor> {
+        if let Some(pre) = self.expr_overrides.get(&id) {
+            return pre
+                .data
+                .iter()
+                .all(|e| e.as_const().is_some())
+                .then(|| pre.clone());
+        }
+        let node = self.density.exprs.get(id)?;
+        match &node.kind {
+            ExprKind::Atom { atom, dims } => match atom {
+                Atom::Const(lit) => Some(SymTensor::scalar(Expr::c(lit_to_f64(lit)))),
+                Atom::PlateIndex(d) => {
+                    if shadowed_dims.contains(d) {
+                        return None;
+                    }
+                    let idx = *self.plate_indices.get(d)?;
+                    #[allow(clippy::cast_precision_loss)]
+                    Some(SymTensor::scalar(Expr::c(idx as f64)))
+                }
+                Atom::Fill { value } => {
+                    let shape: Vec<usize> = dims
+                        .iter()
+                        .map(|d| self.dim_sizes.get(d).copied())
+                        .collect::<Option<_>>()?;
+                    let len: usize = shape
+                        .iter()
+                        .product::<usize>()
+                        .max(usize::from(shape.is_empty()));
+                    let c = Expr::c(lit_to_f64(value));
+                    Some(SymTensor::from_vec(dims.clone(), shape, vec![c; len]))
+                }
+                Atom::Ref(vid) => {
+                    if shadowed_vars.contains(vid) {
+                        return None;
+                    }
+                    let t = self.vars.get(vid)?;
+                    t.data
+                        .iter()
+                        .all(|e| e.as_const().is_some())
+                        .then(|| t.clone())
+                }
+            },
+            ExprKind::Gather {
+                source,
+                dim,
+                axis,
+                index,
+            } => {
+                let t = self.try_eval_static_gather(
+                    *source,
+                    *dim,
+                    *axis,
+                    *index,
+                    shadowed_dims,
+                    shadowed_vars,
+                )?;
+                t.data.iter().all(|e| e.as_const().is_some()).then_some(t)
+            }
+            ExprKind::Map { op, args } => {
+                let mut evaled = Vec::with_capacity(args.len());
+                for &a in args {
+                    evaled.push(self.try_eval_static_index(a, shadowed_dims, shadowed_vars)?);
+                }
+                let (out_dims, out_shape) = broadcast_shape(&evaled).ok()?;
+                let total: usize = out_shape
+                    .iter()
+                    .product::<usize>()
+                    .max(usize::from(out_shape.is_empty()));
+                let mut out_data = Vec::with_capacity(total);
+                for flat in 0..total {
+                    let mut vals = Vec::with_capacity(evaled.len());
+                    for t in &evaled {
+                        let c = index_broadcast(t, &out_dims, &out_shape, flat)
+                            .ok()?
+                            .as_const()?;
+                        vals.push(c);
+                    }
+                    let v = match op {
+                        MapOp::Neg => -vals[0],
+                        MapOp::Add => vals[0] + vals[1],
+                        MapOp::Sub => vals[0] - vals[1],
+                        MapOp::Mul => vals[0] * vals[1],
+                        _ => return None,
+                    };
+                    out_data.push(Expr::c(v));
+                }
+                Some(SymTensor::from_vec(out_dims, out_shape, out_data))
+            }
+            _ => None,
+        }
+    }
+
+    /// Resolves a `Gather` chain rooted at a parent variable (`x[i]`, `u[i, j]`, `alpha[g[i]]`)
+    /// directly against `&self.vars` in `O(output_size)` without cloning the parent array.
+    fn try_eval_static_gather(
+        &self,
+        source: ExprId,
+        dim: DimId,
+        axis_occ: usize,
+        index: ExprId,
+        shadowed_dims: &BTreeSet<DimId>,
+        shadowed_vars: &BTreeSet<VarId>,
+    ) -> Option<SymTensor> {
+        let idx_t = self.try_eval_static_index(index, shadowed_dims, shadowed_vars)?;
+        if let Some(pre) = self.expr_overrides.get(&source) {
+            return gather_tensor(pre, dim, axis_occ, &idx_t).ok();
+        }
+        match &self.density.exprs.get(source)?.kind {
+            ExprKind::Atom {
+                atom: Atom::Ref(vid),
+                ..
+            } => {
+                if shadowed_vars.contains(vid) {
+                    return None;
+                }
+                let src = self.vars.get(vid)?;
+                gather_tensor(src, dim, axis_occ, &idx_t).ok()
+            }
+            ExprKind::Gather {
+                source: inner_src,
+                dim: inner_dim,
+                axis: inner_axis,
+                index: inner_idx,
+            } => {
+                let src = self.try_eval_static_gather(
+                    *inner_src,
+                    *inner_dim,
+                    *inner_axis,
+                    *inner_idx,
+                    shadowed_dims,
+                    shadowed_vars,
+                )?;
+                gather_tensor(&src, dim, axis_occ, &idx_t).ok()
+            }
+            _ => None,
+        }
+    }
+
+    /// Walks a branch expression DAG in `O(|branch AST|)` time (memoized by `ExprId`, never
+    /// expanding deterministic variables already lowered in `self.vars`), collecting only:
+    /// - single-element (or narrow slice) static/plate-indexed gathers into `raw_overrides`
+    /// - remaining whole-variable references into `scope_vars`.
+    #[allow(clippy::too_many_lines)]
+    fn collect_branch_captures(
+        &self,
+        expr: ExprId,
+        shadowed_dims: &mut BTreeSet<DimId>,
+        shadowed_vars: &mut BTreeSet<VarId>,
+        visited_exprs: &mut BTreeSet<ExprId>,
+        scope_vars: &mut BTreeSet<VarId>,
+        raw_overrides: &mut BTreeMap<ExprId, SymTensor>,
+    ) {
+        if shadowed_dims.is_empty() && shadowed_vars.is_empty() && !visited_exprs.insert(expr) {
+            return;
+        }
+        if let Some(pre) = self.expr_overrides.get(&expr) {
+            raw_overrides.entry(expr).or_insert_with(|| pre.clone());
+            return;
+        }
+        let Some(node) = self.density.exprs.get(expr) else {
+            return;
+        };
+        match &node.kind {
+            ExprKind::Atom {
+                atom: Atom::Ref(vid),
+                ..
+            } => {
+                if !shadowed_vars.contains(vid) {
+                    scope_vars.insert(*vid);
+                }
+            }
+            ExprKind::Atom { .. } => {}
+            ExprKind::Gather {
+                source,
+                dim,
+                axis,
+                index,
+            } => {
+                if shadowed_dims.is_empty()
+                    && shadowed_vars.is_empty()
+                    && let Some(gathered) = self.try_eval_static_gather(
+                        *source,
+                        *dim,
+                        *axis,
+                        *index,
+                        shadowed_dims,
+                        shadowed_vars,
+                    )
+                {
+                    raw_overrides.insert(expr, gathered);
+                    return;
+                }
+                self.collect_branch_captures(
+                    *source,
+                    shadowed_dims,
+                    shadowed_vars,
+                    visited_exprs,
+                    scope_vars,
+                    raw_overrides,
+                );
+                self.collect_branch_captures(
+                    *index,
+                    shadowed_dims,
+                    shadowed_vars,
+                    visited_exprs,
+                    scope_vars,
+                    raw_overrides,
+                );
+            }
+            ExprKind::Map { args, .. } | ExprKind::Call { args, .. } => {
+                for &a in args {
+                    self.collect_branch_captures(
+                        a,
+                        shadowed_dims,
+                        shadowed_vars,
+                        visited_exprs,
+                        scope_vars,
+                        raw_overrides,
+                    );
+                }
+            }
+            ExprKind::Reduce { arg, .. } => self.collect_branch_captures(
+                *arg,
+                shadowed_dims,
+                shadowed_vars,
+                visited_exprs,
+                scope_vars,
+                raw_overrides,
+            ),
+            ExprKind::Contract { inputs, .. } => {
+                for &(e, _) in inputs {
+                    self.collect_branch_captures(
+                        e,
+                        shadowed_dims,
+                        shadowed_vars,
+                        visited_exprs,
+                        scope_vars,
+                        raw_overrides,
+                    );
+                }
+            }
+            ExprKind::Scan {
+                seq_dim,
+                init,
+                carry_var,
+                body,
+                ..
+            } => {
+                self.collect_branch_captures(
+                    *init,
+                    shadowed_dims,
+                    shadowed_vars,
+                    visited_exprs,
+                    scope_vars,
+                    raw_overrides,
+                );
+                let inserted_dim = shadowed_dims.insert(*seq_dim);
+                let inserted_var = shadowed_vars.insert(*carry_var);
+                self.collect_branch_captures(
+                    *body,
+                    shadowed_dims,
+                    shadowed_vars,
+                    visited_exprs,
+                    scope_vars,
+                    raw_overrides,
+                );
+                if inserted_dim {
+                    shadowed_dims.remove(seq_dim);
+                }
+                if inserted_var {
+                    shadowed_vars.remove(carry_var);
+                }
+            }
+            ExprKind::LinOp(lo) => {
+                let mut exprs = Vec::new();
+                lo.collect_exprs(&mut exprs);
+                for e in exprs {
+                    self.collect_branch_captures(
+                        e,
+                        shadowed_dims,
+                        shadowed_vars,
+                        visited_exprs,
+                        scope_vars,
+                        raw_overrides,
+                    );
+                }
+            }
+        }
+    }
+
     /// Builds a pair of branch-isolated child contexts over compact captured parent slots so
     /// operations bound inside either branch (`log`, `div`, `log_add_exp`, etc.) are emitted
     /// solely into that branch's `CondBranch` sub-program and never execute unconditionally in
     /// the parent program.
+    #[allow(clippy::too_many_lines)]
     fn isolated_branch_ctxs(
         &self,
         then_expr: ExprId,
         else_expr: ExprId,
     ) -> (Vec<Expr>, Self, Self) {
-        let mut var_ids = Vec::new();
-        collect_vars_in_expr(self.density, then_expr, &mut var_ids);
-        collect_vars_in_expr(self.density, else_expr, &mut var_ids);
-        let has_user_ode = expr_contains_user_ode(self.density, then_expr)
-            || expr_contains_user_ode(self.density, else_expr);
-        let scope_vars: BTreeSet<VarId> = if has_user_ode {
-            self.vars.keys().copied().collect()
+        let has_user_ode = expr_contains_user_ode(self.density, then_expr, &self.vars)
+            || expr_contains_user_ode(self.density, else_expr, &self.vars);
+        let mut scope_vars = BTreeSet::new();
+        let mut raw_overrides = BTreeMap::new();
+        if has_user_ode {
+            scope_vars.extend(self.vars.keys().copied());
         } else {
-            var_ids.into_iter().collect()
-        };
+            let mut shadowed_dims = BTreeSet::new();
+            let mut shadowed_vars = BTreeSet::new();
+            let mut visited_exprs = BTreeSet::new();
+            self.collect_branch_captures(
+                then_expr,
+                &mut shadowed_dims,
+                &mut shadowed_vars,
+                &mut visited_exprs,
+                &mut scope_vars,
+                &mut raw_overrides,
+            );
+            self.collect_branch_captures(
+                else_expr,
+                &mut shadowed_dims,
+                &mut shadowed_vars,
+                &mut visited_exprs,
+                &mut scope_vars,
+                &mut raw_overrides,
+            );
+        }
 
         let mut seen: BTreeMap<usize, usize> = BTreeMap::new();
         let mut captured: Vec<Expr> = Vec::new();
+        for t in raw_overrides.values() {
+            for e in &t.data {
+                collect_expr_slots(e, &mut seen, &mut captured);
+            }
+        }
         for &vid in &scope_vars {
             if let Some(t) = self.vars.get(&vid) {
                 for e in &t.data {
@@ -1723,6 +2054,11 @@ impl<'a> LowerCtx<'a> {
             }
         }
 
+        let mut remapped_overrides = BTreeMap::new();
+        for (eid, t) in raw_overrides {
+            let data = t.data.iter().map(|e| remap_expr_slots(e, &seen)).collect();
+            remapped_overrides.insert(eid, SymTensor::from_vec(t.dims, t.shape, data));
+        }
         let mut remapped_vars = BTreeMap::new();
         let mut remapped_unit_u = BTreeMap::new();
         for &vid in &scope_vars {
@@ -1749,6 +2085,7 @@ impl<'a> LowerCtx<'a> {
             dim_sizes: self.dim_sizes,
             builder: NativeDensityBuilder::over_reals(n_cap),
             vars: remapped_vars.clone(),
+            expr_overrides: remapped_overrides.clone(),
             plate_indices: self.plate_indices.clone(),
             unit_u_tensors: remapped_unit_u.clone(),
             positive_data_vars: self.positive_data_vars.clone(),
@@ -1761,6 +2098,7 @@ impl<'a> LowerCtx<'a> {
             dim_sizes: self.dim_sizes,
             builder: NativeDensityBuilder::over_reals(n_cap),
             vars: remapped_vars,
+            expr_overrides: remapped_overrides,
             plate_indices: self.plate_indices.clone(),
             unit_u_tensors: remapped_unit_u,
             positive_data_vars: self.positive_data_vars.clone(),
@@ -2069,6 +2407,21 @@ impl<'a> LowerCtx<'a> {
         axis_occ: usize,
         index: ExprId,
     ) -> Result<SymTensor, String> {
+        // Borrow `self.vars[vid]` directly when gathering from a variable ref so plate loops
+        // `x[i]` stay `O(1)` instead of cloning the whole `N`-element tensor per iteration.
+        if !self.expr_overrides.contains_key(&source)
+            && let Some(ExprKind::Atom {
+                atom: Atom::Ref(vid),
+                ..
+            }) = self.density.exprs.get(source).map(|n| &n.kind)
+        {
+            let idx_t = self.lower_expr(index)?;
+            let src = self
+                .vars
+                .get(vid)
+                .ok_or_else(|| format!("unresolved variable reference {vid:?}"))?;
+            return gather_tensor(src, dim, axis_occ, &idx_t);
+        }
         let src = self.lower_expr(source)?;
         let idx_t = self.lower_expr(index)?;
         gather_tensor(&src, dim, axis_occ, &idx_t)

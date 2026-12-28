@@ -2326,3 +2326,122 @@ model short_circuit_div[A, B](u: real[A, B]) {
         div_grad[0]
     );
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn astra_283_select_capture_avoids_exponential_dag_and_quadratic_plate_blowup() {
+    use std::fmt::Write as _;
+    use std::time::Instant;
+
+    let reg = ModuleRegistry::new();
+
+    // 1. 30-step shared deterministic DAG (`d_i = log_add_exp(d_{i-1}, d_{i-1})`) feeding a
+    //    dynamic `select`: must bind cleanly in O(depth) time (not 2^30 exponential!).
+    let mut dag_src = String::from("model dag_select_30 {\n    x ~ normal(0, 1)\n    d0 = x\n");
+    for i in 1..=30 {
+        let prev = i - 1;
+        let _ = writeln!(dag_src, "    d{i} = log_add_exp(d{prev}, d{prev})");
+    }
+    dag_src.push_str("    potential(x) += select(x > 0, d30, -d30)\n}\n");
+
+    let t0 = Instant::now();
+    let dag_model = compile_source(&dag_src, &reg, Some("dag_select_30")).expect("compile dag");
+    let dag_plan = compile_plan(&dag_model, CompileOptions::default()).expect("plan dag");
+    let dag_post = ReducedPosterior::bind(dag_plan, &BoundData::new()).expect("bind dag");
+    let bind_elapsed = t0.elapsed();
+    assert!(
+        bind_elapsed.as_millis() < 2_000,
+        "30-step shared deterministic DAG select took too long to bind: {bind_elapsed:?}"
+    );
+    // d30 = x + 30 * ln(2); potential = x + 30*ln(2) for x > 0 and -(x + 30*ln(2)) for x <= 0.
+    let mut dag_ev = dag_post.evaluator();
+    for x in [0.5_f64, -0.5_f64] {
+        let mut g = [0.0];
+        let Outcome::Finite(lp) = dag_ev.value_grad(&[x], &mut g) else {
+            panic!("expected finite lp for dag_select_30 at x={x}");
+        };
+        let d30 = x + 30.0 * std::f64::consts::LN_2;
+        let prior = -0.5 * x * x - 0.5 * (2.0 * std::f64::consts::PI).ln();
+        let want_lp = prior + if x > 0.0 { d30 } else { -d30 };
+        let want_g = -x + if x > 0.0 { 1.0 } else { -1.0 };
+        assert!(
+            (lp - want_lp).abs() < 1e-11,
+            "x={x}: lp={lp} want={want_lp}"
+        );
+        assert!(
+            (g[0] - want_g).abs() < 1e-11,
+            "x={x}: g={} want={want_g}",
+            g[0]
+        );
+    }
+
+    // 2. 1,024-element plate `select(x[i] > 0, x[i], -x[i])`: each `CondBranch` must capture
+    //    only O(1) slot (`n_captured: 1`), fusing cleanly into `CondBranchBatch` with sub-ms grad!
+    let plate_src = r"
+model plate_select_1024[N]() {
+    x: real[N] ~ normal(0, 1)
+    plate i in N {
+        potential(x) += select(x[i] > 0, x[i], -x[i])
+    }
+}
+";
+    let n = 1024usize;
+    let bound_plate = BoundData::new().with_dim("N", n);
+    let t_plate = Instant::now();
+    let plate_model =
+        compile_source(plate_src, &reg, Some("plate_select_1024")).expect("compile plate");
+    let plate_plan = compile_plan(&plate_model, CompileOptions::default()).expect("plan plate");
+    let plate_post = ReducedPosterior::bind(plate_plan, &bound_plate).expect("bind plate");
+    let plate_bind_elapsed = t_plate.elapsed();
+    assert!(
+        plate_bind_elapsed.as_millis() < 2_000,
+        "1024-element plate select bind was quadratic: {plate_bind_elapsed:?}"
+    );
+    let dbg_str = format!("{plate_post:?}");
+    assert!(
+        dbg_str.contains("n_captured: 1"),
+        "expected O(1) captured slot per CondBranch (n_captured: 1), got: {}",
+        &dbg_str[..dbg_str.len().min(600)]
+    );
+    assert!(
+        !dbg_str.contains("n_captured: 1024"),
+        "CondBranch must NOT capture all 1024 elements of `x`"
+    );
+
+    let mut plate_ev = plate_post.evaluator();
+    let q: Vec<f64> = (0..n)
+        .map(|i| if i % 2 == 0 { 0.35 } else { -0.45 })
+        .collect();
+    let mut grad = vec![0.0; n];
+    let Outcome::Finite(lp) = plate_ev.value_grad(&q, &mut grad) else {
+        panic!("expected finite lp for plate_select_1024");
+    };
+    let half_ln_2pi = 0.5 * (2.0 * std::f64::consts::PI).ln();
+    let want_lp: f64 = q
+        .iter()
+        .map(|&xi| -0.5 * xi * xi - half_ln_2pi + xi.abs())
+        .sum();
+    assert!((lp - want_lp).abs() < 1e-10, "lp={lp} want={want_lp}");
+    for (i, (&xi, &gi)) in q.iter().zip(&grad).enumerate() {
+        let want_g = -xi + if xi > 0.0 { 1.0 } else { -1.0 };
+        assert!(
+            (gi - want_g).abs() < 1e-12,
+            "coord {i}: grad={gi} want={want_g}"
+        );
+    }
+
+    // Warm up and verify 1,024-element gradient evaluation stays fast (sub-ms per eval, not 3.5 ms!).
+    for _ in 0..5 {
+        let _ = plate_ev.value_grad(&q, &mut grad);
+    }
+    let iters = 50u32;
+    let t_eval = Instant::now();
+    for _ in 0..iters {
+        let _ = plate_ev.value_grad(&q, &mut grad);
+    }
+    let avg_us = t_eval.elapsed().as_micros() / u128::from(iters);
+    assert!(
+        avg_us < 500,
+        "1024-element plate select value_grad too slow ({avg_us} us/eval; expected << 500 us)"
+    );
+}
