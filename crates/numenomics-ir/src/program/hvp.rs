@@ -99,7 +99,7 @@ impl Program {
                         let vi = apply_un(*op, &va);
                         let (d1, _) = un_derivs_1_2(*op, va, vi);
                         sc.vals[out_s + k] = vi;
-                        sc.d_vals[out_s + k] = if da == 0.0 { 0.0 } else { d1 * da };
+                        sc.d_vals[out_s + k] = if da == 0.0 || d1 == 0.0 { 0.0 } else { d1 * da };
                     }
                 }
                 Op::Tanh(a) => {
@@ -126,10 +126,10 @@ impl Program {
                         let (p_a, p_b) = bin_derivatives(*op, va, vb);
                         sc.vals[out_s + k] = vi;
                         let mut dv = 0.0;
-                        if da != 0.0 {
+                        if da != 0.0 && p_a != 0.0 {
                             dv += p_a * da;
                         }
-                        if db != 0.0 {
+                        if db != 0.0 && p_b != 0.0 {
                             dv += p_b * db;
                         }
                         sc.d_vals[out_s + k] = dv;
@@ -144,7 +144,7 @@ impl Program {
                                 let vi = apply_un(op, &va);
                                 let (d1, _) = un_derivs_1_2(op, va, vi);
                                 sc.vals[at] = vi;
-                                sc.d_vals[at] = if da == 0.0 { 0.0 } else { d1 * da };
+                                sc.d_vals[at] = if da == 0.0 || d1 == 0.0 { 0.0 } else { d1 * da };
                             }
                             OpKind::Tanh => {
                                 let t = va.tanh();
@@ -162,10 +162,10 @@ impl Program {
                                 let (p_a, p_b) = bin_derivatives(op, va, vb);
                                 sc.vals[at] = vi;
                                 let mut dv = 0.0;
-                                if da != 0.0 {
+                                if da != 0.0 && p_a != 0.0 {
                                     dv += p_a * da;
                                 }
-                                if db != 0.0 {
+                                if db != 0.0 && p_b != 0.0 {
                                     dv += p_b * db;
                                 }
                                 sc.d_vals[at] = dv;
@@ -268,11 +268,20 @@ impl Program {
                         let vi = sc.vals[out_s + k];
                         let (d1, d2) = un_derivs_1_2(*op, va, vi);
                         if g == 0.0 {
-                            sc.d_adj[ia] += dg * d1;
+                            if dg != 0.0 && d1 != 0.0 {
+                                sc.d_adj[ia] += dg * d1;
+                            }
                         } else {
-                            sc.adj[ia] += g * d1;
-                            let second = if da == 0.0 { 0.0 } else { g * d2 * da };
-                            sc.d_adj[ia] += dg * d1 + second;
+                            if d1 != 0.0 {
+                                sc.adj[ia] += g * d1;
+                            }
+                            let first = if dg == 0.0 || d1 == 0.0 { 0.0 } else { dg * d1 };
+                            let second = if da == 0.0 || d2 == 0.0 {
+                                0.0
+                            } else {
+                                g * d2 * da
+                            };
+                            sc.d_adj[ia] += first + second;
                         }
                     }
                 }
@@ -313,17 +322,41 @@ impl Program {
                         let (vb, db) = (sc.vals[ib], sc.d_vals[ib]);
                         let (fa, fb, faa, fab, fbb) = bin_derivs_1_2(*op, va, vb);
                         if g == 0.0 {
-                            sc.d_adj[ia] += dg * fa;
-                            sc.d_adj[ib] += dg * fb;
+                            if dg != 0.0 && fa != 0.0 {
+                                sc.d_adj[ia] += dg * fa;
+                            }
+                            if dg != 0.0 && fb != 0.0 {
+                                sc.d_adj[ib] += dg * fb;
+                            }
                         } else {
-                            sc.adj[ia] += g * fa;
-                            sc.adj[ib] += g * fb;
-                            let d_fa = (if da == 0.0 { 0.0 } else { faa * da })
-                                + (if db == 0.0 { 0.0 } else { fab * db });
-                            let d_fb = (if da == 0.0 { 0.0 } else { fab * da })
-                                + (if db == 0.0 { 0.0 } else { fbb * db });
-                            sc.d_adj[ia] += dg * fa + g * d_fa;
-                            sc.d_adj[ib] += dg * fb + g * d_fb;
+                            if fa != 0.0 {
+                                sc.adj[ia] += g * fa;
+                            }
+                            if fb != 0.0 {
+                                sc.adj[ib] += g * fb;
+                            }
+                            let d_fa = (if da == 0.0 || faa == 0.0 {
+                                0.0
+                            } else {
+                                faa * da
+                            }) + (if db == 0.0 || fab == 0.0 {
+                                0.0
+                            } else {
+                                fab * db
+                            });
+                            let d_fb = (if da == 0.0 || fab == 0.0 {
+                                0.0
+                            } else {
+                                fab * da
+                            }) + (if db == 0.0 || fbb == 0.0 {
+                                0.0
+                            } else {
+                                fbb * db
+                            });
+                            let first_a = if dg == 0.0 || fa == 0.0 { 0.0 } else { dg * fa };
+                            let first_b = if dg == 0.0 || fb == 0.0 { 0.0 } else { dg * fb };
+                            sc.d_adj[ia] += first_a + g * d_fa;
+                            sc.d_adj[ib] += first_b + g * d_fb;
                         }
                     }
                 }
@@ -340,11 +373,20 @@ impl Program {
                             OpKind::Un(op) => {
                                 let (d1, d2) = un_derivs_1_2(op, va, sc.vals[at]);
                                 if g == 0.0 {
-                                    sc.d_adj[ia] += dg * d1;
+                                    if dg != 0.0 && d1 != 0.0 {
+                                        sc.d_adj[ia] += dg * d1;
+                                    }
                                 } else {
-                                    sc.adj[ia] += g * d1;
-                                    let second = if da == 0.0 { 0.0 } else { g * d2 * da };
-                                    sc.d_adj[ia] += dg * d1 + second;
+                                    if d1 != 0.0 {
+                                        sc.adj[ia] += g * d1;
+                                    }
+                                    let first = if dg == 0.0 || d1 == 0.0 { 0.0 } else { dg * d1 };
+                                    let second = if da == 0.0 || d2 == 0.0 {
+                                        0.0
+                                    } else {
+                                        g * d2 * da
+                                    };
+                                    sc.d_adj[ia] += first + second;
                                 }
                             }
                             OpKind::Tanh => {
@@ -367,17 +409,43 @@ impl Program {
                                 let (vb, db) = (sc.vals[ib], sc.d_vals[ib]);
                                 let (fa, fb, faa, fab, fbb) = bin_derivs_1_2(op, va, vb);
                                 if g == 0.0 {
-                                    sc.d_adj[ia] += dg * fa;
-                                    sc.d_adj[ib] += dg * fb;
+                                    if dg != 0.0 && fa != 0.0 {
+                                        sc.d_adj[ia] += dg * fa;
+                                    }
+                                    if dg != 0.0 && fb != 0.0 {
+                                        sc.d_adj[ib] += dg * fb;
+                                    }
                                 } else {
-                                    sc.adj[ia] += g * fa;
-                                    sc.adj[ib] += g * fb;
-                                    let d_fa = (if da == 0.0 { 0.0 } else { faa * da })
-                                        + (if db == 0.0 { 0.0 } else { fab * db });
-                                    let d_fb = (if da == 0.0 { 0.0 } else { fab * da })
-                                        + (if db == 0.0 { 0.0 } else { fbb * db });
-                                    sc.d_adj[ia] += dg * fa + g * d_fa;
-                                    sc.d_adj[ib] += dg * fb + g * d_fb;
+                                    if fa != 0.0 {
+                                        sc.adj[ia] += g * fa;
+                                    }
+                                    if fb != 0.0 {
+                                        sc.adj[ib] += g * fb;
+                                    }
+                                    let d_fa = (if da == 0.0 || faa == 0.0 {
+                                        0.0
+                                    } else {
+                                        faa * da
+                                    }) + (if db == 0.0 || fab == 0.0 {
+                                        0.0
+                                    } else {
+                                        fab * db
+                                    });
+                                    let d_fb = (if da == 0.0 || fab == 0.0 {
+                                        0.0
+                                    } else {
+                                        fab * da
+                                    }) + (if db == 0.0 || fbb == 0.0 {
+                                        0.0
+                                    } else {
+                                        fbb * db
+                                    });
+                                    let first_a =
+                                        if dg == 0.0 || fa == 0.0 { 0.0 } else { dg * fa };
+                                    let first_b =
+                                        if dg == 0.0 || fb == 0.0 { 0.0 } else { dg * fb };
+                                    sc.d_adj[ia] += first_a + g * d_fa;
+                                    sc.d_adj[ib] += first_b + g * d_fb;
                                 }
                             }
                         }

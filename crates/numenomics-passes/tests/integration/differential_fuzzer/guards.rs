@@ -980,3 +980,77 @@ model tanh_mul_overflow {
         assert_overflow_tanh_case(name, src, x_bad, x_ok);
     }
 }
+
+#[test]
+fn regression_p2_hvp_zero_weighted_inv_and_div_at_tiny_x() {
+    // Regression for P2 (`hvp.rs:346`): at `x = 1e-308` with direction `1`, `inv(x)` and
+    // `1.0 / x` have finite primal `1e308` but infinite tangent `d_a = -inf`. `AssertPosFinite`
+    // (and zero-derivative ops) must not evaluate `0.0 * (-inf) = NaN` in forward or reverse HVP.
+    let cases = [
+        (
+            "zero_inv_hvp",
+            r"
+model zero_inv_hvp {
+    x: real ~ normal(0, 2)
+    potential(x) += 0.0 * inv(x)
+}
+",
+        ),
+        (
+            "zero_div_hvp",
+            r"
+model zero_div_hvp {
+    x: real ~ normal(0, 2)
+    potential(x) += 0.0 * (1.0 / x)
+}
+",
+        ),
+    ];
+
+    let reg = ModuleRegistry::new();
+    let bound = BoundData::new();
+    let mut sc = numenomics_ir::DensityScratch::default();
+    let mut rsc = ReducedScratch::default();
+
+    for (name, src) in cases {
+        let model = compile_source(src, &reg, Some(name)).expect("compile");
+        let post_raw = ReducedPosterior::bind(compile_black_box(&model).expect("raw"), &bound)
+            .expect("bind raw");
+        let post_opt = ReducedPosterior::bind(
+            compile_plan(&model, CompileOptions::default()).expect("opt"),
+            &bound,
+        )
+        .expect("bind opt");
+        let mg = post_opt
+            .build_model_graph(&bound, name)
+            .expect("model_graph");
+        let cd_mg = numenomics_ir::CompiledDensity::compile(&mg.graph).expect("compile mg");
+
+        for (tag, post) in [("raw", &post_raw), ("opt", &post_opt)] {
+            let mut hvp = [0.0];
+            let Some(Outcome::Finite(hlp)) = post.eval_hvp(&[1e-308], &[1.0], &mut hvp, &mut rsc)
+            else {
+                panic!("{name} ({tag}): expected exact HVP at x=1e-308");
+            };
+            assert!(hlp.is_finite(), "{name} ({tag}): non-finite lp {hlp}");
+            assert!(
+                (hvp[0] - (-0.25)).abs() < 1e-12,
+                "{name} ({tag}): expected hvp=-0.25, got {}",
+                hvp[0]
+            );
+        }
+        let mut h_mg = [0.0];
+        let Some(mg_lp) = cd_mg.log_density_hvp(&[1e-308], &[1.0], &mut h_mg, &mut sc) else {
+            panic!("{name} (ModelGraph): expected exact HVP at x=1e-308");
+        };
+        assert!(
+            mg_lp.is_finite(),
+            "{name} (ModelGraph): non-finite lp {mg_lp}"
+        );
+        assert!(
+            (h_mg[0] - (-0.25)).abs() < 1e-12,
+            "{name} (ModelGraph): expected hvp=-0.25, got {}",
+            h_mg[0]
+        );
+    }
+}
