@@ -1537,4 +1537,81 @@ mod tests {
             assert!(d > 0.0, "x={x}: derivative underflowed to zero");
         }
     }
+
+    #[test]
+    fn log_add_exp_vmath_matches_scalar_ir_on_all_edge_cases() {
+        let pairs = [
+            (f64::INFINITY, f64::INFINITY),
+            (f64::NEG_INFINITY, f64::NEG_INFINITY),
+            (f64::INFINITY, f64::NEG_INFINITY),
+            (f64::NEG_INFINITY, f64::INFINITY),
+            (f64::INFINITY, 0.0),
+            (0.0, f64::INFINITY),
+            (f64::NEG_INFINITY, 0.0),
+            (0.0, f64::NEG_INFINITY),
+            (f64::NAN, 0.0),
+            (0.0, f64::NAN),
+            (f64::NAN, f64::INFINITY),
+            (f64::INFINITY, f64::NAN),
+            (f64::NAN, f64::NEG_INFINITY),
+            (f64::NEG_INFINITY, f64::NAN),
+            (f64::NAN, f64::NAN),
+            (1000.0, 1000.0),
+            (-1000.0, -1000.0),
+            (1000.0, 999.0),
+            (-1000.0, -1001.0),
+        ];
+        let a: Vec<f64> = pairs.iter().map(|p| p.0).collect();
+        let b: Vec<f64> = pairs.iter().map(|p| p.1).collect();
+        let (mut out, mut da, mut db) = (
+            vec![0.0; pairs.len()],
+            vec![0.0; pairs.len()],
+            vec![0.0; pairs.len()],
+        );
+        numenomics_core::vmath::log_add_exp(&a, &b, &mut out, &mut da, &mut db);
+
+        for (i, &(ai, bi)) in pairs.iter().enumerate() {
+            let scalar_v = apply_bin(BinOp::LogAddExp, ai, bi);
+            let (scalar_da, scalar_db) = bin_derivatives(BinOp::LogAddExp, ai, bi);
+
+            if scalar_v.is_nan() {
+                assert!(out[i].is_nan(), "({ai}, {bi}): vmath={} scalar=NaN", out[i]);
+            } else if scalar_v.is_infinite() {
+                assert_eq!(out[i], scalar_v, "({ai}, {bi}) value");
+            } else {
+                assert!(
+                    (out[i] - scalar_v).abs() <= 2e-15 * scalar_v.abs().max(1.0),
+                    "({ai}, {bi}): vmath={} scalar={scalar_v}",
+                    out[i]
+                );
+            }
+
+            if scalar_da.is_nan() {
+                assert!(
+                    da[i].is_nan(),
+                    "({ai}, {bi}): vmath da={} scalar=NaN",
+                    da[i]
+                );
+            } else {
+                assert!(
+                    (da[i] - scalar_da).abs() <= 2e-15,
+                    "({ai}, {bi}): vmath da={} scalar={scalar_da}",
+                    da[i]
+                );
+            }
+            if scalar_db.is_nan() {
+                assert!(
+                    db[i].is_nan(),
+                    "({ai}, {bi}): vmath db={} scalar=NaN",
+                    db[i]
+                );
+            } else {
+                assert!(
+                    (db[i] - scalar_db).abs() <= 2e-15,
+                    "({ai}, {bi}): vmath db={} scalar={scalar_db}",
+                    db[i]
+                );
+            }
+        }
+    }
 }

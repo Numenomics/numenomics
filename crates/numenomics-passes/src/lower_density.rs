@@ -920,55 +920,110 @@ fn collect_vars_in_expr(
     expr: ExprId,
     out: &mut Vec<VarId>,
 ) {
-    let Some(node) = density.exprs.get(expr) else {
-        return;
-    };
-    match &node.kind {
-        ExprKind::Atom {
-            atom: Atom::Ref(vid),
-            ..
-        } => {
-            out.push(*vid);
-            if let Some(dv) = density.deterministic_vars.iter().find(|v| v.id == *vid)
-                && let Some(init) = dv.init
-            {
-                collect_vars_in_expr(density, init, out);
+    let mut visited_exprs = BTreeSet::new();
+    let mut visited_vars = BTreeSet::new();
+    let mut stack = vec![expr];
+    while let Some(id) = stack.pop() {
+        if !visited_exprs.insert(id) {
+            continue;
+        }
+        let Some(node) = density.exprs.get(id) else {
+            continue;
+        };
+        match &node.kind {
+            ExprKind::Atom {
+                atom: Atom::Ref(vid),
+                ..
+            } => {
+                if visited_vars.insert(*vid) {
+                    out.push(*vid);
+                    if let Some(dv) = density.deterministic_vars.iter().find(|v| v.id == *vid)
+                        && let Some(init) = dv.init
+                    {
+                        stack.push(init);
+                    }
+                }
+            }
+            ExprKind::Atom { .. } => {}
+            ExprKind::Map { args, .. } | ExprKind::Call { args, .. } => {
+                stack.extend(args.iter().copied());
+            }
+            ExprKind::Reduce { arg, .. } => stack.push(*arg),
+            ExprKind::Gather { source, index, .. } => {
+                stack.push(*source);
+                stack.push(*index);
+            }
+            ExprKind::Contract { inputs, .. } => {
+                stack.extend(inputs.iter().map(|&(e, _)| e));
+            }
+            ExprKind::Scan { init, body, .. } => {
+                stack.push(*init);
+                stack.push(*body);
+            }
+            ExprKind::LinOp(lo) => {
+                let mut exprs = Vec::new();
+                lo.collect_exprs(&mut exprs);
+                stack.extend(exprs);
             }
         }
-        ExprKind::Atom { .. } => {}
-        ExprKind::Map { args, .. } | ExprKind::Call { args, .. } => {
-            for &a in args {
-                collect_vars_in_expr(density, a, out);
-            }
-        }
-        ExprKind::Reduce { arg, .. } => collect_vars_in_expr(density, *arg, out),
-        ExprKind::Gather { source, index, .. } => {
-            collect_vars_in_expr(density, *source, out);
-            collect_vars_in_expr(density, *index, out);
-        }
-        ExprKind::Contract { inputs, .. } => {
-            for &(e, _) in inputs {
-                collect_vars_in_expr(density, e, out);
-            }
-        }
-        ExprKind::Scan { init, body, .. } => {
-            collect_vars_in_expr(density, *init, out);
-            collect_vars_in_expr(density, *body, out);
-        }
-        ExprKind::LinOp(lo) => collect_vars_in_linop(density, lo, out),
     }
 }
 
-fn collect_vars_in_linop(
+fn expr_contains_user_ode(
     density: &Density<numenomics_model::Constrained>,
-    lo: &LinOp,
-    out: &mut Vec<VarId>,
-) {
-    let mut exprs = Vec::new();
-    lo.collect_exprs(&mut exprs);
-    for e in exprs {
-        collect_vars_in_expr(density, e, out);
+    expr: ExprId,
+    lowered_vars: &BTreeMap<VarId, SymTensor>,
+) -> bool {
+    let mut stack = vec![expr];
+    let mut visited = BTreeSet::new();
+    while let Some(id) = stack.pop() {
+        if !visited.insert(id) {
+            continue;
+        }
+        let Some(node) = density.exprs.get(id) else {
+            continue;
+        };
+        match &node.kind {
+            ExprKind::Call { kernel, args } => {
+                if numenomics_model::parse_user_ode_kernel(&kernel.0).is_some() {
+                    return true;
+                }
+                stack.extend(args.iter().copied());
+            }
+            ExprKind::Atom {
+                atom: Atom::Ref(vid),
+                ..
+            } => {
+                // Already lowered into `self.vars` in parent scope: do not re-traverse its DAG.
+                if !lowered_vars.contains_key(vid)
+                    && let Some(dv) = density.deterministic_vars.iter().find(|v| v.id == *vid)
+                    && let Some(init) = dv.init
+                {
+                    stack.push(init);
+                }
+            }
+            ExprKind::Atom { .. } => {}
+            ExprKind::Map { args, .. } => stack.extend(args.iter().copied()),
+            ExprKind::Reduce { arg, .. } => stack.push(*arg),
+            ExprKind::Gather { source, index, .. } => {
+                stack.push(*source);
+                stack.push(*index);
+            }
+            ExprKind::Contract { inputs, .. } => {
+                stack.extend(inputs.iter().map(|&(e, _)| e));
+            }
+            ExprKind::Scan { init, body, .. } => {
+                stack.push(*init);
+                stack.push(*body);
+            }
+            ExprKind::LinOp(lo) => {
+                let mut exprs = Vec::new();
+                lo.collect_exprs(&mut exprs);
+                stack.extend(exprs);
+            }
+        }
     }
+    false
 }
 
 struct LowerCtx<'a> {
@@ -977,6 +1032,9 @@ struct LowerCtx<'a> {
     dim_sizes: &'a BTreeMap<DimId, usize>,
     builder: NativeDensityBuilder,
     vars: BTreeMap<VarId, SymTensor>,
+    /// Pre-captured static/plate-indexed subexpressions (e.g. `x[i]` inside a `CondBranch`)
+    /// so branches capture only the single element slot instead of the entire array `x`.
+    expr_overrides: BTreeMap<ExprId, SymTensor>,
     plate_indices: BTreeMap<DimId, usize>,
     /// Maps `var_id` -> unconstrained `Expr::slot(u)` tensor for `IntervalLogit(0, 1)` vars
     /// carrying the exact `(dims, shape)` of `vars[var_id]`, so `Beta`, `LogMix`, and `1 - a`
@@ -1088,6 +1146,7 @@ impl<'a> LowerCtx<'a> {
             dim_sizes,
             builder: NativeDensityBuilder::over_reals(total_u_dim),
             vars,
+            expr_overrides: BTreeMap::new(),
             plate_indices: BTreeMap::new(),
             unit_u_tensors: BTreeMap::new(),
             positive_data_vars,
@@ -1418,6 +1477,9 @@ impl<'a> LowerCtx<'a> {
 
     #[allow(clippy::too_many_lines)]
     fn lower_expr(&mut self, id: ExprId) -> Result<SymTensor, String> {
+        if let Some(pre) = self.expr_overrides.get(&id) {
+            return Ok(pre.clone());
+        }
         let node = self
             .density
             .exprs
@@ -1499,8 +1561,8 @@ impl<'a> LowerCtx<'a> {
             evaluated.push(self.lower_expr(a)?);
         }
 
-        // Broadcast across scalar/matching-shape tensors.
-        let (out_dims, out_shape) = broadcast_shape(&evaluated);
+        // Broadcast across scalar/matching-shape/order-preserving subsequence tensors.
+        let (out_dims, out_shape) = broadcast_shape(&evaluated)?;
         let total: usize = out_shape
             .iter()
             .product::<usize>()
@@ -1624,20 +1686,535 @@ impl<'a> LowerCtx<'a> {
         Ok(SymTensor::from_vec(out_dims, out_shape, out_data))
     }
 
+    fn var_static_dims(&self, vid: VarId) -> Option<Vec<DimId>> {
+        if let Some(t) = self.vars.get(&vid) {
+            return Some(t.dims.clone());
+        }
+        self.density
+            .state_vars
+            .iter()
+            .chain(&self.density.data_vars)
+            .chain(&self.density.deterministic_vars)
+            .find(|v| v.id == vid)
+            .map(|v| v.ty.dims.clone())
+    }
+
+    /// Evaluates a constant/plate-indexed integer index expression without touching `self.builder`.
+    fn try_eval_static_index(
+        &self,
+        id: ExprId,
+        shadowed_dims: &BTreeSet<DimId>,
+        shadowed_vars: &BTreeSet<VarId>,
+    ) -> Option<SymTensor> {
+        if let Some(pre) = self.expr_overrides.get(&id) {
+            return pre
+                .data
+                .iter()
+                .all(|e| e.as_const().is_some())
+                .then(|| pre.clone());
+        }
+        let node = self.density.exprs.get(id)?;
+        match &node.kind {
+            ExprKind::Atom { atom, dims } => match atom {
+                Atom::Const(lit) => Some(SymTensor::scalar(Expr::c(lit_to_f64(lit)))),
+                Atom::PlateIndex(d) => {
+                    if shadowed_dims.contains(d) {
+                        return None;
+                    }
+                    let idx = *self.plate_indices.get(d)?;
+                    #[allow(clippy::cast_precision_loss)]
+                    Some(SymTensor::scalar(Expr::c(idx as f64)))
+                }
+                Atom::Fill { value } => {
+                    let shape: Vec<usize> = dims
+                        .iter()
+                        .map(|d| self.dim_sizes.get(d).copied())
+                        .collect::<Option<_>>()?;
+                    let len: usize = shape
+                        .iter()
+                        .product::<usize>()
+                        .max(usize::from(shape.is_empty()));
+                    let c = Expr::c(lit_to_f64(value));
+                    Some(SymTensor::from_vec(dims.clone(), shape, vec![c; len]))
+                }
+                Atom::Ref(vid) => {
+                    if shadowed_vars.contains(vid) {
+                        return None;
+                    }
+                    let t = self.vars.get(vid)?;
+                    t.data
+                        .iter()
+                        .all(|e| e.as_const().is_some())
+                        .then(|| t.clone())
+                }
+            },
+            ExprKind::Gather {
+                source,
+                dim,
+                axis,
+                index,
+            } => {
+                let t = self.try_eval_static_gather(
+                    *source,
+                    *dim,
+                    *axis,
+                    *index,
+                    shadowed_dims,
+                    shadowed_vars,
+                )?;
+                t.data.iter().all(|e| e.as_const().is_some()).then_some(t)
+            }
+            ExprKind::Map { op, args } => {
+                let mut evaled = Vec::with_capacity(args.len());
+                for &a in args {
+                    evaled.push(self.try_eval_static_index(a, shadowed_dims, shadowed_vars)?);
+                }
+                let (out_dims, out_shape) = broadcast_shape(&evaled).ok()?;
+                let total: usize = out_shape
+                    .iter()
+                    .product::<usize>()
+                    .max(usize::from(out_shape.is_empty()));
+                let mut out_data = Vec::with_capacity(total);
+                for flat in 0..total {
+                    let mut vals = Vec::with_capacity(evaled.len());
+                    for t in &evaled {
+                        let c = index_broadcast(t, &out_dims, &out_shape, flat)
+                            .ok()?
+                            .as_const()?;
+                        vals.push(c);
+                    }
+                    let v = match op {
+                        MapOp::Neg => -vals[0],
+                        MapOp::Add => vals[0] + vals[1],
+                        MapOp::Sub => vals[0] - vals[1],
+                        MapOp::Mul => vals[0] * vals[1],
+                        _ => return None,
+                    };
+                    out_data.push(Expr::c(v));
+                }
+                Some(SymTensor::from_vec(out_dims, out_shape, out_data))
+            }
+            _ => None,
+        }
+    }
+
+    /// Resolves a `Gather` chain rooted at a parent variable (`x[i]`, `u[i, j]`, `alpha[g[i]]`)
+    /// directly against `&self.vars` in `O(output_size)` without cloning the parent array.
+    fn try_eval_static_gather(
+        &self,
+        source: ExprId,
+        dim: DimId,
+        axis_occ: usize,
+        index: ExprId,
+        shadowed_dims: &BTreeSet<DimId>,
+        shadowed_vars: &BTreeSet<VarId>,
+    ) -> Option<SymTensor> {
+        let idx_t = self.try_eval_static_index(index, shadowed_dims, shadowed_vars)?;
+        if let Some(pre) = self.expr_overrides.get(&source) {
+            return gather_tensor(pre, dim, axis_occ, &idx_t).ok();
+        }
+        match &self.density.exprs.get(source)?.kind {
+            ExprKind::Atom {
+                atom: Atom::Ref(vid),
+                ..
+            } => {
+                if shadowed_vars.contains(vid) {
+                    return None;
+                }
+                let src = self.vars.get(vid)?;
+                gather_tensor(src, dim, axis_occ, &idx_t).ok()
+            }
+            ExprKind::Gather {
+                source: inner_src,
+                dim: inner_dim,
+                axis: inner_axis,
+                index: inner_idx,
+            } => {
+                let src = self.try_eval_static_gather(
+                    *inner_src,
+                    *inner_dim,
+                    *inner_axis,
+                    *inner_idx,
+                    shadowed_dims,
+                    shadowed_vars,
+                )?;
+                gather_tensor(&src, dim, axis_occ, &idx_t).ok()
+            }
+            _ => None,
+        }
+    }
+
+    /// Walks a branch expression DAG in `O(|branch AST|)` time (memoized by `ExprId`, never
+    /// expanding deterministic variables already lowered in `self.vars`), collecting only:
+    /// - single-element (or narrow slice) static/plate-indexed gathers into `raw_overrides`
+    /// - remaining whole-variable references into `scope_vars`.
+    #[allow(clippy::too_many_lines)]
+    fn collect_branch_captures(
+        &self,
+        expr: ExprId,
+        shadowed_dims: &mut BTreeSet<DimId>,
+        shadowed_vars: &mut BTreeSet<VarId>,
+        visited_exprs: &mut BTreeSet<ExprId>,
+        scope_vars: &mut BTreeSet<VarId>,
+        raw_overrides: &mut BTreeMap<ExprId, SymTensor>,
+    ) {
+        if !visited_exprs.insert(expr) {
+            return;
+        }
+        if shadowed_dims.is_empty()
+            && shadowed_vars.is_empty()
+            && let Some(pre) = self.expr_overrides.get(&expr)
+        {
+            raw_overrides.entry(expr).or_insert_with(|| pre.clone());
+            return;
+        }
+        let Some(node) = self.density.exprs.get(expr) else {
+            return;
+        };
+        match &node.kind {
+            ExprKind::Atom {
+                atom: Atom::Ref(vid),
+                ..
+            } => {
+                if !shadowed_vars.contains(vid) {
+                    scope_vars.insert(*vid);
+                }
+            }
+            ExprKind::Atom { .. } => {}
+            ExprKind::Gather {
+                source,
+                dim,
+                axis,
+                index,
+            } => {
+                if shadowed_dims.is_empty()
+                    && shadowed_vars.is_empty()
+                    && let Some(gathered) = self.try_eval_static_gather(
+                        *source,
+                        *dim,
+                        *axis,
+                        *index,
+                        shadowed_dims,
+                        shadowed_vars,
+                    )
+                {
+                    raw_overrides.insert(expr, gathered);
+                    return;
+                }
+                self.collect_branch_captures(
+                    *source,
+                    shadowed_dims,
+                    shadowed_vars,
+                    visited_exprs,
+                    scope_vars,
+                    raw_overrides,
+                );
+                self.collect_branch_captures(
+                    *index,
+                    shadowed_dims,
+                    shadowed_vars,
+                    visited_exprs,
+                    scope_vars,
+                    raw_overrides,
+                );
+            }
+            ExprKind::Map { args, .. } | ExprKind::Call { args, .. } => {
+                for &a in args {
+                    self.collect_branch_captures(
+                        a,
+                        shadowed_dims,
+                        shadowed_vars,
+                        visited_exprs,
+                        scope_vars,
+                        raw_overrides,
+                    );
+                }
+            }
+            ExprKind::Reduce { arg, .. } => self.collect_branch_captures(
+                *arg,
+                shadowed_dims,
+                shadowed_vars,
+                visited_exprs,
+                scope_vars,
+                raw_overrides,
+            ),
+            ExprKind::Contract { inputs, .. } => {
+                for &(e, _) in inputs {
+                    self.collect_branch_captures(
+                        e,
+                        shadowed_dims,
+                        shadowed_vars,
+                        visited_exprs,
+                        scope_vars,
+                        raw_overrides,
+                    );
+                }
+            }
+            ExprKind::Scan {
+                seq_dim,
+                init,
+                carry_var,
+                body,
+                ..
+            } => {
+                self.collect_branch_captures(
+                    *init,
+                    shadowed_dims,
+                    shadowed_vars,
+                    visited_exprs,
+                    scope_vars,
+                    raw_overrides,
+                );
+                let inserted_dim = shadowed_dims.insert(*seq_dim);
+                let inserted_var = shadowed_vars.insert(*carry_var);
+                // Use a fresh visited set for the shadowed scan body so shared ExprIds
+                // captured as outer overrides still have their base arrays added to `scope_vars`.
+                let mut body_visited = BTreeSet::new();
+                self.collect_branch_captures(
+                    *body,
+                    shadowed_dims,
+                    shadowed_vars,
+                    &mut body_visited,
+                    scope_vars,
+                    raw_overrides,
+                );
+                if inserted_dim {
+                    shadowed_dims.remove(seq_dim);
+                }
+                if inserted_var {
+                    shadowed_vars.remove(carry_var);
+                }
+            }
+            ExprKind::LinOp(lo) => {
+                let mut exprs = Vec::new();
+                lo.collect_exprs(&mut exprs);
+                for e in exprs {
+                    self.collect_branch_captures(
+                        e,
+                        shadowed_dims,
+                        shadowed_vars,
+                        visited_exprs,
+                        scope_vars,
+                        raw_overrides,
+                    );
+                }
+            }
+        }
+    }
+
+    /// Builds a pair of branch-isolated child contexts over compact captured parent slots so
+    /// operations bound inside either branch (`log`, `div`, `log_add_exp`, etc.) are emitted
+    /// solely into that branch's `CondBranch` sub-program and never execute unconditionally in
+    /// the parent program.
+    #[allow(clippy::too_many_lines)]
+    fn isolated_branch_ctxs(
+        &self,
+        then_expr: ExprId,
+        else_expr: ExprId,
+    ) -> (Vec<Expr>, Self, Self) {
+        let has_user_ode = expr_contains_user_ode(self.density, then_expr, &self.vars)
+            || expr_contains_user_ode(self.density, else_expr, &self.vars);
+        let mut scope_vars = BTreeSet::new();
+        let mut raw_overrides = BTreeMap::new();
+        if has_user_ode {
+            scope_vars.extend(self.vars.keys().copied());
+        } else {
+            let mut shadowed_dims = BTreeSet::new();
+            let mut shadowed_vars = BTreeSet::new();
+            let mut visited_exprs = BTreeSet::new();
+            self.collect_branch_captures(
+                then_expr,
+                &mut shadowed_dims,
+                &mut shadowed_vars,
+                &mut visited_exprs,
+                &mut scope_vars,
+                &mut raw_overrides,
+            );
+            self.collect_branch_captures(
+                else_expr,
+                &mut shadowed_dims,
+                &mut shadowed_vars,
+                &mut visited_exprs,
+                &mut scope_vars,
+                &mut raw_overrides,
+            );
+        }
+
+        let mut seen: BTreeMap<usize, usize> = BTreeMap::new();
+        let mut captured: Vec<Expr> = Vec::new();
+        for t in raw_overrides.values() {
+            for e in &t.data {
+                collect_expr_slots(e, &mut seen, &mut captured);
+            }
+        }
+        for &vid in &scope_vars {
+            if let Some(t) = self.vars.get(&vid) {
+                for e in &t.data {
+                    collect_expr_slots(e, &mut seen, &mut captured);
+                }
+            }
+            if let Some(ut) = self.unit_u_tensors.get(&vid) {
+                for e in &ut.data {
+                    collect_expr_slots(e, &mut seen, &mut captured);
+                }
+            }
+        }
+
+        let mut remapped_overrides = BTreeMap::new();
+        for (eid, t) in raw_overrides {
+            let data = t.data.iter().map(|e| remap_expr_slots(e, &seen)).collect();
+            remapped_overrides.insert(eid, SymTensor::from_vec(t.dims, t.shape, data));
+        }
+        let mut remapped_vars = BTreeMap::new();
+        let mut remapped_unit_u = BTreeMap::new();
+        for &vid in &scope_vars {
+            if let Some(t) = self.vars.get(&vid) {
+                let data = t.data.iter().map(|e| remap_expr_slots(e, &seen)).collect();
+                remapped_vars.insert(
+                    vid,
+                    SymTensor::from_vec(t.dims.clone(), t.shape.clone(), data),
+                );
+            }
+            if let Some(ut) = self.unit_u_tensors.get(&vid) {
+                let data = ut.data.iter().map(|e| remap_expr_slots(e, &seen)).collect();
+                remapped_unit_u.insert(
+                    vid,
+                    SymTensor::from_vec(ut.dims.clone(), ut.shape.clone(), data),
+                );
+            }
+        }
+
+        let n_cap = captured.len();
+        let then_ctx = Self {
+            density: self.density,
+            model: self.model,
+            dim_sizes: self.dim_sizes,
+            builder: NativeDensityBuilder::over_reals(n_cap),
+            vars: remapped_vars.clone(),
+            expr_overrides: remapped_overrides.clone(),
+            plate_indices: self.plate_indices.clone(),
+            unit_u_tensors: remapped_unit_u.clone(),
+            positive_data_vars: self.positive_data_vars.clone(),
+            unconstrained: self.unconstrained,
+            always_outside_support: false,
+        };
+        let else_ctx = Self {
+            density: self.density,
+            model: self.model,
+            dim_sizes: self.dim_sizes,
+            builder: NativeDensityBuilder::over_reals(n_cap),
+            vars: remapped_vars,
+            expr_overrides: remapped_overrides,
+            plate_indices: self.plate_indices.clone(),
+            unit_u_tensors: remapped_unit_u,
+            positive_data_vars: self.positive_data_vars.clone(),
+            unconstrained: self.unconstrained,
+            always_outside_support: false,
+        };
+        (captured, then_ctx, else_ctx)
+    }
+
+    fn lower_branch_or_oob_nan(
+        &self,
+        branch_ctx: &mut Self,
+        branch_id: ExprId,
+        n_cap: usize,
+    ) -> Result<SymTensor, String> {
+        match branch_ctx.lower_expr(branch_id) {
+            Ok(t) => Ok(t),
+            Err(err) if is_gather_oob_error(&err) => {
+                // Static out-of-bounds gather inside a dynamic `select` branch: emit a `NaN`
+                // sub-program of the branch's static shape so an untaken OOB branch never fails
+                // bind, while taking it at runtime yields `NaN` -> `OutsideSupport` (matching
+                // `RefInterpreter`).
+                let dims =
+                    numenomics_model::infer_expr_dims(&self.density.exprs, branch_id, &|vid| {
+                        self.var_static_dims(vid)
+                    })?;
+                let shape = dims
+                    .iter()
+                    .map(|d| {
+                        self.dim_sizes
+                            .get(d)
+                            .copied()
+                            .ok_or_else(|| format!("unbound dim {d:?} in select branch"))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                let total: usize = shape
+                    .iter()
+                    .product::<usize>()
+                    .max(usize::from(shape.is_empty()));
+                branch_ctx.builder = NativeDensityBuilder::over_reals(n_cap);
+                Ok(SymTensor::from_vec(
+                    dims,
+                    shape,
+                    vec![Expr::c(f64::NAN); total],
+                ))
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
     fn lower_select(&mut self, args: &[ExprId]) -> Result<SymTensor, String> {
         if args.len() != 3 {
             return Err("select expects 3 arguments".into());
         }
-        // Fast path: static/data condition (e.g. `t == 0` in Scan or `resp[i] == 1`).
+        // Fast path: static/data condition (scalar `t == 0` in Scan or vector `cond: bool[B]`).
         if let Ok(cond_t) = self.lower_expr(args[0])
-            && cond_t.is_scalar()
-            && let Some(cv) = cond_t.data[0].as_const()
+            && cond_t.data.iter().all(|e| e.as_const().is_some())
         {
-            return if cv == 0.0 {
-                self.lower_expr(args[2])
-            } else {
-                self.lower_expr(args[1])
-            };
+            if cond_t.is_scalar() {
+                let cv = cond_t.data[0].as_const().unwrap_or(0.0);
+                let (taken_id, untaken_id) = if cv == 0.0 {
+                    (args[2], args[1])
+                } else {
+                    (args[1], args[2])
+                };
+                let taken_t = self.lower_expr(taken_id)?;
+                let untaken_dims =
+                    numenomics_model::infer_expr_dims(&self.density.exprs, untaken_id, &|vid| {
+                        self.var_static_dims(vid)
+                    })?;
+                let untaken_shape = untaken_dims
+                    .iter()
+                    .map(|d| {
+                        self.dim_sizes
+                            .get(d)
+                            .copied()
+                            .ok_or_else(|| format!("unbound dim {d:?} in select branch"))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                let (out_dims, out_shape) = broadcast_dims_nary(&[
+                    (&taken_t.dims, &taken_t.shape),
+                    (&untaken_dims, &untaken_shape),
+                ])?;
+                return broadcast_sym_tensor(&taken_t, &out_dims, &out_shape);
+            }
+            let then_t = self.lower_expr(args[1])?;
+            let else_t = self.lower_expr(args[2])?;
+            let (out_dims, out_shape) = broadcast_dims_nary(&[
+                (&cond_t.dims, &cond_t.shape),
+                (&then_t.dims, &then_t.shape),
+                (&else_t.dims, &else_t.shape),
+            ])?;
+            let total: usize = out_shape
+                .iter()
+                .product::<usize>()
+                .max(usize::from(out_shape.is_empty()));
+            let mut out_data = Vec::with_capacity(total);
+            for flat in 0..total {
+                let cv = index_broadcast(&cond_t, &out_dims, &out_shape, flat)?
+                    .as_const()
+                    .unwrap_or(0.0);
+                let elem = if cv == 0.0 {
+                    index_broadcast(&else_t, &out_dims, &out_shape, flat)?
+                } else {
+                    index_broadcast(&then_t, &out_dims, &out_shape, flat)?
+                };
+                out_data.push(elem);
+            }
+            return Ok(SymTensor::from_vec(out_dims, out_shape, out_data));
         }
 
         // Dynamic comparison condition -> `ArrayMap::CondBranch` (only active branch runs!).
@@ -1660,51 +2237,50 @@ impl<'a> LowerCtx<'a> {
         }
         let lhs_t = self.lower_expr(cmp_args[0])?;
         let rhs_t = self.lower_expr(cmp_args[1])?;
-        let then_t = self.lower_expr(args[1])?;
-        let else_t = self.lower_expr(args[2])?;
         if lhs_t.is_scalar() && rhs_t.is_scalar() {
-            if then_t.dims != else_t.dims || then_t.shape != else_t.shape {
-                return Err("select branch dims/shapes do not match".into());
-            }
+            // Isolate both branches in dedicated sub-builders so NO operations from the untaken
+            // branch (e.g. `log(-x * u)` or `u / (x - 0.25)`) bind into the parent program.
+            let (captured, mut then_ctx, mut else_ctx) =
+                self.isolated_branch_ctxs(args[1], args[2]);
+            let n_cap = captured.len();
+            let then_t = self.lower_branch_or_oob_nan(&mut then_ctx, args[1], n_cap)?;
+            let else_t = self.lower_branch_or_oob_nan(&mut else_ctx, args[2], n_cap)?;
+            let (out_dims, out_shape) = broadcast_dims_nary(&[
+                (&then_t.dims, &then_t.shape),
+                (&else_t.dims, &else_t.shape),
+            ])?;
+            let then_b = broadcast_sym_tensor(&then_t, &out_dims, &out_shape)?;
+            let else_b = broadcast_sym_tensor(&else_t, &out_dims, &out_shape)?;
+            let then_map = then_ctx.builder.finish_vector_map(&then_b.data)?;
+            let else_map = else_ctx.builder.finish_vector_map(&else_b.data)?;
             let lhs = lhs_t.as_scalar()?.clone();
             let rhs = rhs_t.as_scalar()?.clone();
-            let (captured, remapped) = capture_expr_slots(&[&then_t.data, &else_t.data]);
-            let out =
-                self.builder
-                    .cond_branch(cmp, lhs, rhs, &captured, &remapped[0], &remapped[1])?;
-            return Ok(SymTensor::from_vec(then_t.dims, then_t.shape, out));
+            let out = self
+                .builder
+                .cond_branch_maps(cmp, lhs, rhs, &captured, then_map, else_map)?;
+            return Ok(SymTensor::from_vec(out_dims, out_shape, out));
         }
+        let then_t = self.lower_expr(args[1])?;
+        let else_t = self.lower_expr(args[2])?;
 
-        // Vectorized elementwise `Select`: mirror `RefInterpreter` (`Tensor::zip_map` for
-        // `lhs cmp rhs`, then flat elementwise select preserving `then_t.dims`). Refuse any
-        // layout that `RefInterpreter` would fault on, panic on, or evaluate with misaligned axes.
+        // Vectorized elementwise `Select` matching Pass 0 and `RefInterpreter`: broadcast
+        // `(cond, then, else)` symmetrically under order-preserving subsequence alignment.
         let (cond_dims, cond_shape) = zip_map_shape(&lhs_t, &rhs_t)?;
-        if then_t.dims != cond_dims || then_t.shape != cond_shape {
-            return Err(format!(
-                "vectorized select `then` layout {:?}/{:?} must match condition {:?}/{:?}",
-                then_t.dims, then_t.shape, cond_dims, cond_shape
-            ));
-        }
-        if !else_t.is_scalar() && (else_t.dims != cond_dims || else_t.shape != cond_shape) {
-            return Err(format!(
-                "vectorized select `else` layout {:?}/{:?} must be scalar or match condition {:?}/{:?}",
-                else_t.dims, else_t.shape, cond_dims, cond_shape
-            ));
-        }
-        let total: usize = cond_shape
+        let (out_dims, out_shape) = broadcast_dims_nary(&[
+            (&cond_dims, &cond_shape),
+            (&then_t.dims, &then_t.shape),
+            (&else_t.dims, &else_t.shape),
+        ])?;
+        let total: usize = out_shape
             .iter()
             .product::<usize>()
-            .max(usize::from(cond_shape.is_empty()));
+            .max(usize::from(out_shape.is_empty()));
         let mut out_data = Vec::with_capacity(total);
         for flat in 0..total {
-            let lhs_e = index_broadcast(&lhs_t, &cond_dims, &cond_shape, flat)?;
-            let rhs_e = index_broadcast(&rhs_t, &cond_dims, &cond_shape, flat)?;
-            let then_e = then_t.data[flat].clone();
-            let else_e = if else_t.is_scalar() {
-                else_t.data[0].clone()
-            } else {
-                else_t.data[flat].clone()
-            };
+            let lhs_e = index_broadcast(&lhs_t, &out_dims, &out_shape, flat)?;
+            let rhs_e = index_broadcast(&rhs_t, &out_dims, &out_shape, flat)?;
+            let then_e = index_broadcast(&then_t, &out_dims, &out_shape, flat)?;
+            let else_e = index_broadcast(&else_t, &out_dims, &out_shape, flat)?;
             let (captured, remapped) = capture_expr_slots(&[&[then_e], &[else_e]]);
             let mut out = self.builder.cond_branch(
                 cmp,
@@ -1719,7 +2295,7 @@ impl<'a> LowerCtx<'a> {
                     .ok_or_else(|| "cond_branch returned empty output".to_owned())?,
             );
         }
-        Ok(SymTensor::from_vec(cond_dims, cond_shape, out_data))
+        Ok(SymTensor::from_vec(out_dims, out_shape, out_data))
     }
 
     fn lower_log_mix(&mut self, args: &[ExprId]) -> Result<SymTensor, String> {
@@ -1763,7 +2339,7 @@ impl<'a> LowerCtx<'a> {
             )
         };
         let tensors = [ln_p, ln_1mp, lp1_t, lp2_t];
-        let (out_dims, out_shape) = broadcast_shape(&tensors);
+        let (out_dims, out_shape) = broadcast_shape(&tensors)?;
         let total: usize = out_shape
             .iter()
             .product::<usize>()
@@ -1879,6 +2455,21 @@ impl<'a> LowerCtx<'a> {
         axis_occ: usize,
         index: ExprId,
     ) -> Result<SymTensor, String> {
+        // Borrow `self.vars[vid]` directly when gathering from a variable ref so plate loops
+        // `x[i]` stay `O(1)` instead of cloning the whole `N`-element tensor per iteration.
+        if !self.expr_overrides.contains_key(&source)
+            && let Some(ExprKind::Atom {
+                atom: Atom::Ref(vid),
+                ..
+            }) = self.density.exprs.get(source).map(|n| &n.kind)
+        {
+            let idx_t = self.lower_expr(index)?;
+            let src = self
+                .vars
+                .get(vid)
+                .ok_or_else(|| format!("unresolved variable reference {vid:?}"))?;
+            return gather_tensor(src, dim, axis_occ, &idx_t);
+        }
         let src = self.lower_expr(source)?;
         let idx_t = self.lower_expr(index)?;
         gather_tensor(&src, dim, axis_occ, &idx_t)
@@ -2260,22 +2851,46 @@ impl<'a> LowerCtx<'a> {
         let mut carry = self.lower_expr(init)?;
         let prev_plate = self.plate_indices.get(&seq_dim).copied();
         let prev_carry = self.vars.get(&carry_var).cloned();
+        // Temporarily clear outer gather overrides while `seq_dim` / `carry_var` are rebound so
+        // a shared `ExprId` (e.g. `x[i]`) cannot leak the outer plate's scalar override into the
+        // scan body.
+        let saved_overrides = std::mem::take(&mut self.expr_overrides);
         let mut all_steps = if output == ScanOutput::All {
             Vec::with_capacity(len * carry.data.len())
         } else {
             Vec::new()
         };
+        let mut loop_res: Result<(), String> = Ok(());
         for t in 0..len {
             self.plate_indices.insert(seq_dim, t);
             self.vars.insert(carry_var, carry);
-            carry = self.lower_expr(body)?;
-            for e in &mut carry.data {
-                *e = self.builder.bind(e)?;
-            }
-            if output == ScanOutput::All {
-                all_steps.extend_from_slice(&carry.data);
+            match self.lower_expr(body) {
+                Ok(mut next_carry) => {
+                    for e in &mut next_carry.data {
+                        match self.builder.bind(e) {
+                            Ok(bound) => *e = bound,
+                            Err(err) => {
+                                loop_res = Err(err);
+                                break;
+                            }
+                        }
+                    }
+                    carry = next_carry;
+                    if loop_res.is_err() {
+                        break;
+                    }
+                    if output == ScanOutput::All {
+                        all_steps.extend_from_slice(&carry.data);
+                    }
+                }
+                Err(err) => {
+                    carry = SymTensor::scalar(Expr::c(0.0));
+                    loop_res = Err(err);
+                    break;
+                }
             }
         }
+        self.expr_overrides = saved_overrides;
         if let Some(old) = prev_carry {
             self.vars.insert(carry_var, old);
         } else {
@@ -2286,6 +2901,7 @@ impl<'a> LowerCtx<'a> {
         } else {
             self.plate_indices.remove(&seq_dim);
         }
+        loop_res?;
         if output == ScanOutput::All {
             let mut dims = vec![seq_dim];
             dims.extend_from_slice(&carry.dims);
@@ -2347,6 +2963,21 @@ impl<'a> LowerCtx<'a> {
         let x_t = self.lower_expr(args[0])?;
         let mu_t = self.lower_expr(args[1])?;
         let sd_t = self.lower_expr(args[2])?;
+        let mut common_dims: Option<&[DimId]> = None;
+        for t in [&x_t, &mu_t, &sd_t] {
+            if !t.dims.is_empty() {
+                if let Some(prev) = common_dims {
+                    if prev != t.dims.as_slice() {
+                        return Err(format!(
+                            "normal_lpdf argument dims {:?} do not match {:?}",
+                            t.dims, prev
+                        ));
+                    }
+                } else {
+                    common_dims = Some(&t.dims);
+                }
+            }
+        }
         if x_t.data.is_empty() || mu_t.data.is_empty() || sd_t.data.is_empty() {
             return Err("normal_lpdf arguments must be non-empty".to_owned());
         }
@@ -3059,7 +3690,7 @@ impl<'a> LowerCtx<'a> {
             match family {
                 DistFamily::Normal => {
                     let all = [val_t, args_t.remove(0), args_t.remove(0)];
-                    let (dims, shape) = broadcast_shape(&all);
+                    let (dims, shape) = broadcast_shape(&all)?;
                     let total: usize = shape
                         .iter()
                         .product::<usize>()
@@ -3112,7 +3743,7 @@ impl<'a> LowerCtx<'a> {
                 }
                 DistFamily::BernoulliLogit => {
                     let all = [val_t, args_t.remove(0)];
-                    let (dims, shape) = broadcast_shape(&all);
+                    let (dims, shape) = broadcast_shape(&all)?;
                     let total: usize = shape
                         .iter()
                         .product::<usize>()
@@ -3654,7 +4285,7 @@ impl<'a> LowerCtx<'a> {
         let mut all = Vec::with_capacity(1 + args_t.len());
         all.push(val_t);
         all.extend(args_t);
-        let (dims, shape) = broadcast_shape(&all);
+        let (dims, shape) = broadcast_shape(&all)?;
         let total: usize = if shape.is_empty() {
             1
         } else {
@@ -4821,6 +5452,10 @@ fn scalar_dist_lccdf(family: DistFamily, x: Expr, args: &[Expr]) -> Result<Expr,
     }
 }
 
+fn is_gather_oob_error(err: &str) -> bool {
+    err.starts_with("gather index ") && err.contains(" out of bounds for axis len ")
+}
+
 fn gather_tensor(
     src: &SymTensor,
     dim: DimId,
@@ -4926,81 +5561,81 @@ fn squared_dist(data: &[Expr], feat_dim: usize, i: usize, j: usize) -> Expr {
     )
 }
 
-/// Strict binary broadcast layout matching `numenomics-ref`'s `Tensor::zip_map`
-/// (exact dim-list match, scalar broadcast, or strict distinct-dim subset broadcast).
+/// Strict binary broadcast layout matching Pass 0 and `numenomics-ref`'s `Tensor::zip_map`.
 fn zip_map_shape(lhs: &SymTensor, rhs: &SymTensor) -> Result<(Vec<DimId>, Vec<usize>), String> {
-    if lhs.dims == rhs.dims {
-        if lhs.shape != rhs.shape {
-            return Err(format!(
-                "vectorized select comparison shape mismatch {:?} vs {:?}",
-                lhs.shape, rhs.shape
-            ));
-        }
-        return Ok((lhs.dims.clone(), lhs.shape.clone()));
-    }
-    if lhs.is_scalar() {
-        return Ok((rhs.dims.clone(), rhs.shape.clone()));
-    }
-    if rhs.is_scalar() {
-        return Ok((lhs.dims.clone(), lhs.shape.clone()));
-    }
-    let has_distinct = |dims: &[DimId]| {
-        let mut seen = BTreeSet::new();
-        dims.iter().all(|&d| seen.insert(d))
-    };
-    if !has_distinct(&lhs.dims) || !has_distinct(&rhs.dims) {
-        return Err(format!(
-            "repeated dims in vectorized select comparison broadcast {:?} vs {:?}",
-            lhs.dims, rhs.dims
-        ));
-    }
-    let check_subset = |sub: &SymTensor, sup: &SymTensor| -> Result<bool, String> {
-        for (&sd, &ss) in sub.dims.iter().zip(&sub.shape) {
-            let Some(pos) = sup.dims.iter().position(|&d| d == sd) else {
-                return Ok(false);
-            };
-            if sup.shape[pos] != ss {
-                return Err(format!(
-                    "mismatched size for dim {sd:?} in vectorized select comparison ({ss} vs {})",
-                    sup.shape[pos]
-                ));
-            }
-        }
-        Ok(true)
-    };
-    if check_subset(rhs, lhs)? {
-        Ok((lhs.dims.clone(), lhs.shape.clone()))
-    } else if check_subset(lhs, rhs)? {
-        Ok((rhs.dims.clone(), rhs.shape.clone()))
-    } else {
-        Err(format!(
-            "incompatible dims {:?} and {:?} in vectorized select comparison",
-            lhs.dims, rhs.dims
-        ))
-    }
+    broadcast_dims_nary(&[(&lhs.dims, &lhs.shape), (&rhs.dims, &rhs.shape)])
 }
 
-fn broadcast_shape(tensors: &[SymTensor]) -> (Vec<DimId>, Vec<usize>) {
-    let mut dims: Vec<DimId> = Vec::new();
-    let mut shape: Vec<usize> = Vec::new();
-    for t in tensors {
-        if t.dims.is_empty() {
+fn broadcast_dims_nary(
+    layouts: &[(&[DimId], &[usize])],
+) -> Result<(Vec<DimId>, Vec<usize>), String> {
+    let dim_lists: Vec<&[DimId]> = layouts.iter().map(|(d, _)| *d).collect();
+    let out_dims = numenomics_model::combine_dims_nary(&dim_lists)?;
+    if out_dims.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let out_shape = layouts
+        .iter()
+        .find(|(d, _)| *d == out_dims.as_slice())
+        .map(|(_, s)| s.to_vec())
+        .ok_or_else(|| format!("missing shape for broadcast dims {out_dims:?}"))?;
+    for &(dims, shape) in layouts {
+        if dims == out_dims.as_slice() {
+            if shape != out_shape.as_slice() {
+                return Err(format!(
+                    "broadcast shape mismatch {out_shape:?} vs {shape:?} for dims {out_dims:?}"
+                ));
+            }
             continue;
         }
-        if dims.is_empty() {
-            dims.clone_from(&t.dims);
-            shape.clone_from(&t.shape);
-        } else if dims != t.dims {
-            // Allow subset broadcasting by named DimId (appending any missing DimIds).
-            for (&d, &s) in t.dims.iter().zip(&t.shape) {
-                if !dims.contains(&d) {
-                    dims.push(d);
-                    shape.push(s);
-                }
+        let mut cursor = 0usize;
+        for (&sd, &ss) in dims.iter().zip(shape) {
+            let rel = out_dims[cursor..]
+                .iter()
+                .position(|&d| d == sd)
+                .ok_or_else(|| format!("broadcast dim {sd:?} missing from {out_dims:?}"))?;
+            let pos = cursor + rel;
+            if out_shape[pos] != ss {
+                return Err(format!(
+                    "mismatched size for dim {sd:?} ({ss} vs {}) in broadcast",
+                    out_shape[pos]
+                ));
             }
+            cursor = pos + 1;
         }
     }
-    (dims, shape)
+    Ok((out_dims, out_shape))
+}
+
+fn broadcast_shape(tensors: &[SymTensor]) -> Result<(Vec<DimId>, Vec<usize>), String> {
+    let layouts: Vec<(&[DimId], &[usize])> = tensors
+        .iter()
+        .map(|t| (t.dims.as_slice(), t.shape.as_slice()))
+        .collect();
+    broadcast_dims_nary(&layouts)
+}
+
+fn broadcast_sym_tensor(
+    t: &SymTensor,
+    out_dims: &[DimId],
+    out_shape: &[usize],
+) -> Result<SymTensor, String> {
+    if t.dims == out_dims && t.shape == out_shape {
+        return Ok(t.clone());
+    }
+    let total: usize = out_shape
+        .iter()
+        .product::<usize>()
+        .max(usize::from(out_shape.is_empty()));
+    let mut out_data = Vec::with_capacity(total);
+    for flat in 0..total {
+        out_data.push(index_broadcast(t, out_dims, out_shape, flat)?);
+    }
+    Ok(SymTensor::from_vec(
+        out_dims.to_vec(),
+        out_shape.to_vec(),
+        out_data,
+    ))
 }
 
 fn index_broadcast(
@@ -5018,11 +5653,14 @@ fn index_broadcast(
     let out_strides = row_major_strides(out_shape);
     let t_strides = row_major_strides(&t.shape);
     let mut t_flat = 0usize;
+    let mut cursor = 0usize;
     for (t_ax, &td) in t.dims.iter().enumerate() {
-        let out_ax = out_dims
+        let rel = out_dims[cursor..]
             .iter()
             .position(|&od| od == td)
             .ok_or_else(|| format!("broadcast dim {td:?} missing from output"))?;
+        let out_ax = cursor + rel;
+        cursor = out_ax + 1;
         let coord = (flat / out_strides[out_ax]) % out_shape[out_ax];
         t_flat += coord * t_strides[t_ax];
     }

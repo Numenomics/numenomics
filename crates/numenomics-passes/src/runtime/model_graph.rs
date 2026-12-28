@@ -961,7 +961,7 @@ impl FgLowerCtx<'_> {
         for &a in args {
             evaluated.push(self.lower_expr(a)?);
         }
-        let (out_dims, out_shape) = broadcast_shape(&evaluated);
+        let (out_dims, out_shape) = broadcast_shape(&evaluated)?;
         let total: usize = out_shape
             .iter()
             .product::<usize>()
@@ -1072,20 +1072,80 @@ impl FgLowerCtx<'_> {
         Ok(FgTensor::from_vec(out_dims, out_shape, out_data))
     }
 
+    fn var_static_dims(&self, vid: VarId) -> Option<Vec<DimId>> {
+        if let Some(t) = self.vars.get(&vid) {
+            return Some(t.dims.clone());
+        }
+        self.density
+            .state_vars
+            .iter()
+            .chain(&self.density.data_vars)
+            .chain(&self.density.deterministic_vars)
+            .find(|v| v.id == vid)
+            .map(|v| v.ty.dims.clone())
+    }
+
+    #[allow(clippy::too_many_lines)]
     fn lower_select(&mut self, args: &[ExprId]) -> Result<FgTensor, String> {
         if args.len() != 3 {
             return Err("select expects 3 arguments".into());
         }
-        // 1. Static/data condition: evaluate only the taken branch.
+        // 1. Static/data condition: evaluate only the taken branch for scalar conditions,
+        //    still broadcasting to the full combined branch shape.
         if let Ok(cond_t) = self.lower_expr(args[0])
-            && cond_t.is_scalar()
-            && let Some(cv) = cond_t.data[0].as_const()
+            && cond_t.data.iter().all(|e| e.as_const().is_some())
         {
-            return if cv == 0.0 {
-                self.lower_expr(args[2])
-            } else {
-                self.lower_expr(args[1])
-            };
+            if cond_t.is_scalar() {
+                let cv = cond_t.data[0].as_const().unwrap_or(0.0);
+                let (taken_id, untaken_id) = if cv == 0.0 {
+                    (args[2], args[1])
+                } else {
+                    (args[1], args[2])
+                };
+                let taken_t = self.lower_expr(taken_id)?;
+                let untaken_dims =
+                    numenomics_model::infer_expr_dims(&self.density.exprs, untaken_id, &|vid| {
+                        self.var_static_dims(vid)
+                    })?;
+                let untaken_shape = untaken_dims
+                    .iter()
+                    .map(|d| {
+                        self.dim_sizes
+                            .get(d)
+                            .copied()
+                            .ok_or_else(|| format!("unbound dim {d:?} in select branch"))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                let (out_dims, out_shape) = broadcast_dims_nary(&[
+                    (&taken_t.dims, &taken_t.shape),
+                    (&untaken_dims, &untaken_shape),
+                ])?;
+                return broadcast_fg_tensor(&taken_t, &out_dims, &out_shape);
+            }
+            let then_t = self.lower_expr(args[1])?;
+            let else_t = self.lower_expr(args[2])?;
+            let (out_dims, out_shape) = broadcast_dims_nary(&[
+                (&cond_t.dims, &cond_t.shape),
+                (&then_t.dims, &then_t.shape),
+                (&else_t.dims, &else_t.shape),
+            ])?;
+            let total: usize = out_shape
+                .iter()
+                .product::<usize>()
+                .max(usize::from(out_shape.is_empty()));
+            let mut out_data = Vec::with_capacity(total);
+            for flat in 0..total {
+                let cv = index_broadcast(&cond_t, &out_dims, &out_shape, flat)?
+                    .as_const()
+                    .unwrap_or(0.0);
+                let elem = if cv == 0.0 {
+                    index_broadcast(&else_t, &out_dims, &out_shape, flat)?
+                } else {
+                    index_broadcast(&then_t, &out_dims, &out_shape, flat)?
+                };
+                out_data.push(elem);
+            }
+            return Ok(FgTensor::from_vec(out_dims, out_shape, out_data));
         }
 
         // 2. Dynamic comparison: recognize smooth `min` / `max` idioms (including 3-way `lse3`)
@@ -1112,16 +1172,32 @@ impl FgLowerCtx<'_> {
             return Ok(FgTensor::scalar(FgVal::Pure(minmax)));
         }
 
-        // 3. Conservative opaque fallback preserving exact slot dependencies.
+        // 3. Conservative opaque fallback preserving exact slot dependencies and broadcast layout.
         let mut deps = BTreeSet::new();
         self.collect_expr_deps_or_all(args[0], &mut deps);
         for v in then_t.data.iter().chain(&else_t.data) {
             v.collect_slots(&mut deps);
         }
-        let n = then_t.data.len();
+        let cond_dims = numenomics_model::infer_expr_dims(&self.density.exprs, args[0], &|vid| {
+            self.var_static_dims(vid)
+        })
+        .unwrap_or_default();
+        let cond_shape = cond_dims
+            .iter()
+            .map(|d| self.dim_sizes.get(d).copied().unwrap_or(1))
+            .collect::<Vec<_>>();
+        let (out_dims, out_shape) = broadcast_dims_nary(&[
+            (&cond_dims, &cond_shape),
+            (&then_t.dims, &then_t.shape),
+            (&else_t.dims, &else_t.shape),
+        ])?;
+        let n: usize = out_shape
+            .iter()
+            .product::<usize>()
+            .max(usize::from(out_shape.is_empty()));
         Ok(FgTensor::from_vec(
-            then_t.dims,
-            then_t.shape,
+            out_dims,
+            out_shape,
             vec![FgVal::Opaque(deps); n],
         ))
     }
@@ -1166,7 +1242,7 @@ impl FgLowerCtx<'_> {
             )
         };
         let tensors = [ln_p, ln_1mp, lp1_t, lp2_t];
-        let (out_dims, out_shape) = broadcast_shape(&tensors);
+        let (out_dims, out_shape) = broadcast_shape(&tensors)?;
         let total: usize = out_shape
             .iter()
             .product::<usize>()
@@ -1643,7 +1719,7 @@ impl FgLowerCtx<'_> {
         match family {
             DistFamily::Normal if args_t.len() == 2 => {
                 let all = [val_t, args_t.remove(0), args_t.remove(0)];
-                let (dims, shape) = broadcast_shape(&all);
+                let (dims, shape) = broadcast_shape(&all)?;
                 let total: usize = shape
                     .iter()
                     .product::<usize>()
@@ -1672,7 +1748,7 @@ impl FgLowerCtx<'_> {
             }
             DistFamily::BernoulliLogit if args_t.len() == 1 => {
                 let all = [val_t, args_t.remove(0)];
-                let (dims, shape) = broadcast_shape(&all);
+                let (dims, shape) = broadcast_shape(&all)?;
                 let total: usize = shape
                     .iter()
                     .product::<usize>()
@@ -1703,7 +1779,7 @@ impl FgLowerCtx<'_> {
             }
             DistFamily::HalfNormal if args_t.len() == 1 => {
                 let all = [val_t, args_t.remove(0)];
-                let (dims, shape) = broadcast_shape(&all);
+                let (dims, shape) = broadcast_shape(&all)?;
                 let total: usize = shape
                     .iter()
                     .product::<usize>()
@@ -1723,7 +1799,7 @@ impl FgLowerCtx<'_> {
             }
             DistFamily::Exponential if args_t.len() == 1 => {
                 let all = [val_t, args_t.remove(0)];
-                let (dims, shape) = broadcast_shape(&all);
+                let (dims, shape) = broadcast_shape(&all)?;
                 let total: usize = shape
                     .iter()
                     .product::<usize>()
@@ -1750,7 +1826,7 @@ impl FgLowerCtx<'_> {
             }
             DistFamily::Cauchy if args_t.len() == 2 => {
                 let all = [val_t, args_t.remove(0), args_t.remove(0)];
-                let (dims, shape) = broadcast_shape(&all);
+                let (dims, shape) = broadcast_shape(&all)?;
                 let total: usize = shape
                     .iter()
                     .product::<usize>()
@@ -1779,7 +1855,7 @@ impl FgLowerCtx<'_> {
             }
             DistFamily::StudentT if args_t.len() == 3 => {
                 let all = [val_t, args_t.remove(0), args_t.remove(0), args_t.remove(0)];
-                let (dims, shape) = broadcast_shape(&all);
+                let (dims, shape) = broadcast_shape(&all)?;
                 let total: usize = shape
                     .iter()
                     .product::<usize>()
@@ -2265,18 +2341,76 @@ fn bcast_elem(t: &FgTensor, idx: usize) -> Result<FgVal, String> {
     }
 }
 
-fn broadcast_shape(tensors: &[FgTensor]) -> (Vec<DimId>, Vec<usize>) {
-    let mut dims = Vec::new();
-    let mut shape = Vec::new();
-    for t in tensors {
-        for (&d, &s) in t.dims.iter().zip(&t.shape) {
-            if !dims.contains(&d) {
-                dims.push(d);
-                shape.push(s);
+fn broadcast_dims_nary(
+    layouts: &[(&[DimId], &[usize])],
+) -> Result<(Vec<DimId>, Vec<usize>), String> {
+    let dim_lists: Vec<&[DimId]> = layouts.iter().map(|(d, _)| *d).collect();
+    let out_dims = numenomics_model::combine_dims_nary(&dim_lists)?;
+    if out_dims.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let out_shape = layouts
+        .iter()
+        .find(|(d, _)| *d == out_dims.as_slice())
+        .map(|(_, s)| s.to_vec())
+        .ok_or_else(|| format!("missing shape for broadcast dims {out_dims:?}"))?;
+    for &(dims, shape) in layouts {
+        if dims == out_dims.as_slice() {
+            if shape != out_shape.as_slice() {
+                return Err(format!(
+                    "broadcast shape mismatch {out_shape:?} vs {shape:?} for dims {out_dims:?}"
+                ));
             }
+            continue;
+        }
+        let mut cursor = 0usize;
+        for (&sd, &ss) in dims.iter().zip(shape) {
+            let rel = out_dims[cursor..]
+                .iter()
+                .position(|&d| d == sd)
+                .ok_or_else(|| format!("broadcast dim {sd:?} missing from {out_dims:?}"))?;
+            let pos = cursor + rel;
+            if out_shape[pos] != ss {
+                return Err(format!(
+                    "mismatched size for dim {sd:?} ({ss} vs {}) in broadcast",
+                    out_shape[pos]
+                ));
+            }
+            cursor = pos + 1;
         }
     }
-    (dims, shape)
+    Ok((out_dims, out_shape))
+}
+
+fn broadcast_shape(tensors: &[FgTensor]) -> Result<(Vec<DimId>, Vec<usize>), String> {
+    let layouts: Vec<(&[DimId], &[usize])> = tensors
+        .iter()
+        .map(|t| (t.dims.as_slice(), t.shape.as_slice()))
+        .collect();
+    broadcast_dims_nary(&layouts)
+}
+
+fn broadcast_fg_tensor(
+    t: &FgTensor,
+    out_dims: &[DimId],
+    out_shape: &[usize],
+) -> Result<FgTensor, String> {
+    if t.dims == out_dims && t.shape == out_shape {
+        return Ok(t.clone());
+    }
+    let total: usize = out_shape
+        .iter()
+        .product::<usize>()
+        .max(usize::from(out_shape.is_empty()));
+    let mut out_data = Vec::with_capacity(total);
+    for flat in 0..total {
+        out_data.push(index_broadcast(t, out_dims, out_shape, flat)?);
+    }
+    Ok(FgTensor::from_vec(
+        out_dims.to_vec(),
+        out_shape.to_vec(),
+        out_data,
+    ))
 }
 
 fn row_major_strides(shape: &[usize]) -> Vec<usize> {
@@ -2302,11 +2436,14 @@ fn index_broadcast(
     let out_strides = row_major_strides(out_shape);
     let t_strides = row_major_strides(&t.shape);
     let mut t_flat = 0usize;
+    let mut cursor = 0usize;
     for (ax, &td) in t.dims.iter().enumerate() {
-        let out_ax = out_dims
+        let rel = out_dims[cursor..]
             .iter()
             .position(|&od| od == td)
             .ok_or_else(|| format!("broadcast dim {td:?} not in output dims"))?;
+        let out_ax = cursor + rel;
+        cursor = out_ax + 1;
         let coord = (flat / out_strides[out_ax]) % out_shape[out_ax];
         t_flat += coord * t_strides[ax];
     }

@@ -601,14 +601,25 @@ fn log_add_exp_loop<const FMA: bool>(
     db: &mut [f64],
 ) {
     for ((((o, da), db), &ai), &bi) in out.iter_mut().zip(da).zip(db).zip(a).zip(b) {
-        let a_wins = ai >= bi;
+        let a_wins = ai > bi;
         let hi = if a_wins { ai } else { bi };
         let lo = if a_wins { bi } else { ai };
         let gap = exp_one::<FMA>(lo - hi);
-        // Covers `lo = hi = -inf`, where the gap itself is undefined.
-        let e = if lo == f64::NEG_INFINITY { 0.0 } else { gap };
+        // Covers `lo = hi = -inf`, where `lo - hi` is NaN; preserve NaN when `hi` is NaN.
+        let e = if lo == f64::NEG_INFINITY && !hi.is_nan() {
+            0.0
+        } else {
+            gap
+        };
         let inv = 1.0 / (1.0 + e);
-        *o = hi + ln_1p_unit::<FMA>(e);
+        let sum = hi + ln_1p_unit::<FMA>(e);
+        // Covers `lo = hi = +inf`, where `lo - hi` is NaN while `log_add_exp(+inf, +inf) = +inf`
+        // (and its partials `da, db` remain NaN, matching scalar IR).
+        *o = if hi == f64::INFINITY && lo == f64::INFINITY {
+            f64::INFINITY
+        } else {
+            sum
+        };
         *da = if a_wins { inv } else { e * inv };
         *db = if a_wins { e * inv } else { inv };
     }
@@ -2650,10 +2661,67 @@ mod tests {
             assert!((da[i] + db[i] - 1.0).abs() < 1e-15);
         }
         let inf = f64::NEG_INFINITY;
-        let (mut v, mut da, mut db) = ([0.0; 3], [0.0; 3], [0.0; 3]);
-        log_add_exp(&[inf, 2.0, inf], &[3.0, inf, inf], &mut v, &mut da, &mut db);
-        assert_eq!((v[0], v[1], v[2]), (3.0, 2.0, inf));
-        assert_eq!((da[0], db[0], da[1], db[1]), (0.0, 1.0, 1.0, 0.0));
+        let pinf = f64::INFINITY;
+        let nan = f64::NAN;
+        let cases: &[(f64, f64, f64, f64, f64)] = &[
+            (pinf, pinf, pinf, nan, nan),
+            (inf, inf, inf, 0.0, 1.0),
+            (pinf, inf, pinf, 1.0, 0.0),
+            (inf, pinf, pinf, 0.0, 1.0),
+            (pinf, 0.0, pinf, 1.0, 0.0),
+            (0.0, pinf, pinf, 0.0, 1.0),
+            (inf, 3.0, 3.0, 0.0, 1.0),
+            (2.0, inf, 2.0, 1.0, 0.0),
+            (nan, 0.0, nan, nan, nan),
+            (0.0, nan, nan, nan, nan),
+            (nan, pinf, nan, nan, nan),
+            (pinf, nan, nan, nan, nan),
+            (nan, inf, nan, nan, nan),
+            (inf, nan, nan, nan, nan),
+            (nan, nan, nan, nan, nan),
+            (1000.0, 1000.0, 1000.0 + core::f64::consts::LN_2, 0.5, 0.5),
+            (
+                -1000.0,
+                -1000.0,
+                -1000.0 + core::f64::consts::LN_2,
+                0.5,
+                0.5,
+            ),
+        ];
+        let av: Vec<f64> = cases.iter().map(|c| c.0).collect();
+        let bv: Vec<f64> = cases.iter().map(|c| c.1).collect();
+        let (mut ov, mut dav, mut dbv) = (
+            vec![0.0; cases.len()],
+            vec![0.0; cases.len()],
+            vec![0.0; cases.len()],
+        );
+        log_add_exp(&av, &bv, &mut ov, &mut dav, &mut dbv);
+        for (i, &(ai, bi, want_v, want_da, want_db)) in cases.iter().enumerate() {
+            let sp = crate::special::log_add_exp(ai, bi);
+            if want_v.is_nan() {
+                assert!(ov[i].is_nan(), "case {i} ({ai}, {bi}): got {}", ov[i]);
+                assert!(sp.is_nan(), "case {i} ({ai}, {bi}): special got {sp}");
+            } else if want_v.is_infinite() {
+                assert_eq!(ov[i], want_v, "case {i} ({ai}, {bi})");
+                assert_eq!(sp, want_v, "case {i} ({ai}, {bi})");
+            } else {
+                assert!(
+                    (ov[i] - want_v).abs() <= 2e-15 * want_v.abs().max(1.0),
+                    "case {i} ({ai}, {bi}): got {}, want {want_v}",
+                    ov[i]
+                );
+            }
+            if want_da.is_nan() {
+                assert!(dav[i].is_nan(), "case {i} ({ai}, {bi}): da={}", dav[i]);
+            } else {
+                assert_eq!(dav[i], want_da, "case {i} ({ai}, {bi}) da");
+            }
+            if want_db.is_nan() {
+                assert!(dbv[i].is_nan(), "case {i} ({ai}, {bi}): db={}", dbv[i]);
+            } else {
+                assert_eq!(dbv[i], want_db, "case {i} ({ai}, {bi}) db");
+            }
+        }
     }
 
     /// Reference `erfc` via series (< 1.5) and Lentz CF (>= 1.5) for independent accuracy check.

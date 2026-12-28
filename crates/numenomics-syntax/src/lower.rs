@@ -1893,7 +1893,9 @@ impl<'a> Lowerer<'a> {
             rhs.ty.dims.clone()
         } else if rhs.ty.dims.is_empty() || lhs.ty.dims == rhs.ty.dims {
             lhs.ty.dims.clone()
-        } else if lhs.ty.dims.iter().all(|d| rhs.ty.dims.contains(d)) {
+        } else if lhs.ty.dims.len() < rhs.ty.dims.len()
+            && is_dim_subsequence(&lhs.ty.dims, &rhs.ty.dims)
+        {
             rhs.ty.dims.clone()
         } else {
             // Preserve lhs dims; Pass 0 `check_model` will catch any illegal broadcast cleanly.
@@ -2226,13 +2228,33 @@ impl<'a> Lowerer<'a> {
             let cond = self.lower_expr(&args[0], scope)?;
             let then_e = self.lower_expr(&args[1], scope)?;
             let else_e = self.lower_expr(&args[2], scope)?;
-            let ty = Ty {
-                dtype: then_e.ty.dtype,
-                dims: if then_e.ty.dims.is_empty() {
+            let dims = numenomics_model::combine_dims_nary(&[
+                &cond.ty.dims,
+                &then_e.ty.dims,
+                &else_e.ty.dims,
+            ])
+            .unwrap_or_else(|_| {
+                if then_e.ty.dims.is_empty() {
                     else_e.ty.dims.clone()
                 } else {
                     then_e.ty.dims.clone()
-                },
+                }
+            });
+            let dtype = if then_e.ty.dtype == else_e.ty.dtype
+                || then_e.ty.dtype == Dtype::Bool
+                || else_e.ty.dtype == Dtype::Bool
+            {
+                then_e.ty.dtype
+            } else if matches!(then_e.ty.dtype, Dtype::Int | Dtype::Index(_))
+                && matches!(else_e.ty.dtype, Dtype::Int | Dtype::Index(_))
+            {
+                Dtype::Int
+            } else {
+                Dtype::Real
+            };
+            let ty = Ty {
+                dtype,
+                dims,
                 support: then_e.ty.support.clone(),
                 stage: cond.ty.stage.join(then_e.ty.stage).join(else_e.ty.stage),
             };
@@ -2946,7 +2968,11 @@ impl<'a> Lowerer<'a> {
         for a in args {
             let lowered = self.lower_expr(a, scope)?;
             stage = stage.join(lowered.ty.stage);
-            if out_dims.is_empty() && !lowered.ty.dims.is_empty() {
+            if !lowered.ty.dims.is_empty()
+                && (out_dims.is_empty()
+                    || (out_dims.len() < lowered.ty.dims.len()
+                        && is_dim_subsequence(&out_dims, &lowered.ty.dims)))
+            {
                 out_dims.clone_from(&lowered.ty.dims);
             }
             arg_ids.push(lowered.id);
@@ -3069,4 +3095,9 @@ fn select_gather_dim(
         }
         _ => Ok((src_dims[0], 0)),
     }
+}
+
+fn is_dim_subsequence(sub: &[DimId], sup: &[DimId]) -> bool {
+    let mut sup_iter = sup.iter();
+    sub.iter().all(|d| sup_iter.any(|x| x == d))
 }

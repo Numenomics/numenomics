@@ -1935,3 +1935,749 @@ model lotka_volterra[N, seq S = 2, seq P = 4](
         );
     }
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn pass0_rejects_transposed_dims_and_bool_numeric_mapops_and_preserves_subseq_parity() {
+    let reg = ModuleRegistry::new();
+
+    // P1-1 counterexample 1: `normal_lpdf(log_add_exp(u + x, v), v, 1)` with u[A,B] and v[B,A].
+    let transpose_lae_src = r"
+model transpose_lae[A, B](u: real[A, B], v: real[B, A]) {
+    x ~ normal(0, 1)
+    potential(x) += normal_lpdf(log_add_exp(u + x, v), v, 1)
+}
+";
+    let err = compile_source(transpose_lae_src, &reg, Some("transpose_lae"))
+        .expect_err("transposed log_add_exp(u + x, v) must be rejected by Pass 0")
+        .to_string();
+    assert!(
+        err.contains("DimMismatch") && err.contains("transposed"),
+        "expected DimMismatch/transposed diagnostic, got: {err}"
+    );
+
+    // P1-1 counterexample 2: `u + v` with u[A,B] and v[B,A].
+    let transpose_add_src = r"
+model transpose_add[A, B](u: real[A, B], v: real[B, A]) {
+    x ~ normal(0, 1)
+    potential(x) += sum(u + v) + x
+}
+";
+    let err = compile_source(transpose_add_src, &reg, Some("transpose_add"))
+        .expect_err("transposed u + v must be rejected by Pass 0")
+        .to_string();
+    assert!(
+        err.contains("DimMismatch") && err.contains("transposed"),
+        "expected DimMismatch/transposed diagnostic, got: {err}"
+    );
+
+    // P1-1 counterexample 3: out-of-order subset [B, A] vs [A, B, C].
+    let transpose_sub_src = r"
+model transpose_sub[A, B, C](u: real[B, A], w: real[A, B, C]) {
+    x ~ normal(0, 1)
+    potential(x) += sum(u + w) + x
+}
+";
+    let err = compile_source(transpose_sub_src, &reg, Some("transpose_sub"))
+        .expect_err("out-of-order subset [B, A] + [A, B, C] must be rejected by Pass 0")
+        .to_string();
+    assert!(
+        err.contains("DimMismatch") && err.contains("transposed"),
+        "expected DimMismatch/transposed diagnostic, got: {err}"
+    );
+
+    // P1-1 positive parity: order-preserving subset broadcasts (including shorter-operand-first
+    // `[B]` + `[A, B]` passed into `normal_lpdf(..., b, 1.0)`) must match RefInterpreter & FD!
+    let subseq_src = r"
+model subseq_broadcast[A, B](a: real[A], b: real[B], m: real[A, B]) {
+    x ~ normal(0, 1)
+    p: unit ~ beta(2, 2)
+    z1 = log_add_exp(b + x, m)
+    z2 = log_add_exp(m + x, a)
+    z3 = log_mix(p, b, m + x)
+    potential(x, p) += normal_lpdf(z1, m, 1.0) + normal_lpdf(z2, m, 1.0) + sum(z3)
+}
+";
+    let a_vals = vec![0.3, -0.4];
+    let b_vals = vec![0.2, 1.1, -0.7];
+    let m_vals = vec![0.5, -0.2, 0.9, -1.1, 0.4, 0.6];
+    let bound = BoundData::new()
+        .with_dim("A", 2)
+        .with_dim("B", 3)
+        .with_reals("a", a_vals.clone())
+        .with_reals("b", b_vals.clone())
+        .with_reals("m", m_vals.clone());
+    let data = DataEnv::new()
+        .with_dim("A", 2)
+        .with_dim("B", 3)
+        .with_reals("a", a_vals)
+        .with_reals("b", b_vals)
+        .with_reals("m", m_vals);
+    assert_parity_and_fd(
+        subseq_src,
+        "subseq_broadcast",
+        &bound,
+        &data,
+        &[vec![0.25, 0.1], vec![-0.8, -0.6]],
+        1e-12,
+        1e-6,
+    );
+
+    // P1-2 counterexample: `log_add_exp(1 < 2, x)` and `(1 < 2) + x` rejected cleanly by Pass 0.
+    for (name, expr) in [
+        ("bool_lae", "log_add_exp(1 < 2, x)"),
+        ("bool_add", "(1 < 2) + x"),
+        ("bool_exp", "exp(1 < 2) + x"),
+    ] {
+        let src = format!(
+            r"
+model {name} {{
+    x ~ normal(0, 1)
+    potential(x) += {expr}
+}}
+"
+        );
+        let err = compile_source(&src, &reg, Some(name))
+            .expect_err("Bool operand in numeric MapOp must be rejected by Pass 0")
+            .to_string();
+        assert!(
+            err.contains("TypeMismatch"),
+            "{name}: expected TypeMismatch diagnostic, got: {err}"
+        );
+    }
+
+    // P1-2 positive: `select(1 < 2, 1.0, 0.0)` and logical ops (`&&`, `||`, `!`) continue to work
+    // and match RefInterpreter.
+    let valid_bool_src = r"
+model valid_bool_bridge {
+    x ~ normal(0, 1)
+    s = select((1 < 2) && !(3 < 2), 1.0, 0.0)
+    t = select((1 < 2) || (3 < 2), x, -x)
+    potential(x) += log_add_exp(s, t)
+}
+";
+    assert_parity_and_fd(
+        valid_bool_src,
+        "valid_bool_bridge",
+        &BoundData::new(),
+        &DataEnv::new(),
+        &[vec![0.35], vec![-1.2]],
+        1e-12,
+        1e-6,
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn astra_283_p1_select_broadcast_det_annotations_and_repeated_axis_log_mix() {
+    let reg = ModuleRegistry::new();
+
+    // P1-1a: `select(cond[B], u[A,B], v[A])` with A=2, B=3, cond=[true, false, false]
+    // broadcasts all 3 operands to [A, B] without panicking in RefInterpreter or failing in lowering.
+    let select_3way_src = r"
+model select_3way[A, B](cond: bool[B], u: real[A, B], v: real[A]) {
+    x ~ normal(0, 1)
+    s = select(cond, u + x, v - x)
+    potential(x) += normal_lpdf(s, u, 1.0)
+}
+";
+    let u_vals = vec![0.2, -0.4, 0.7, 1.1, -0.3, 0.5];
+    let v_vals = vec![0.6, -0.8];
+    let bound_3way = BoundData::new()
+        .with_dim("A", 2)
+        .with_dim("B", 3)
+        .with_ints("cond", vec![1, 0, 0])
+        .with_reals("u", u_vals.clone())
+        .with_reals("v", v_vals.clone());
+    let data_3way = DataEnv::new()
+        .with_dim("A", 2)
+        .with_dim("B", 3)
+        .with_bools("cond", &[true, false, false])
+        .with_reals("u", u_vals.clone())
+        .with_reals("v", v_vals);
+    assert_parity_and_fd(
+        select_3way_src,
+        "select_3way",
+        &bound_3way,
+        &data_3way,
+        &[vec![0.25], vec![-0.75]],
+        1e-12,
+        1e-6,
+    );
+
+    // P1-1b: scalar condition `select(2 < 1, u[A,B], x)` must broadcast selected scalar `x`
+    // to `[A, B]` (A=2, B=3 => 6 elements, so normal_lpdf(..., 0, 1) + prior at x=0.25 has grad -1.75).
+    let scalar_cond_bcast_src = r"
+model scalar_cond_bcast[A, B](u: real[A, B]) {
+    x ~ normal(0, 1)
+    potential(x) += normal_lpdf(select(2 < 1, u, x), 0, 1)
+}
+";
+    let bound_sc = BoundData::new()
+        .with_dim("A", 2)
+        .with_dim("B", 3)
+        .with_reals("u", u_vals.clone());
+    let data_sc = DataEnv::new()
+        .with_dim("A", 2)
+        .with_dim("B", 3)
+        .with_reals("u", u_vals.clone());
+    assert_parity_and_fd(
+        scalar_cond_bcast_src,
+        "scalar_cond_bcast",
+        &bound_sc,
+        &data_sc,
+        &[vec![0.25], vec![-0.5]],
+        1e-12,
+        1e-6,
+    );
+    let sc_model =
+        compile_source(scalar_cond_bcast_src, &reg, Some("scalar_cond_bcast")).expect("compile");
+    let sc_post = ReducedPosterior::bind(
+        compile_plan(&sc_model, CompileOptions::default()).expect("plan"),
+        &bound_sc,
+    )
+    .expect("bind");
+    let mut sc_ev = sc_post.evaluator();
+    let mut sc_grad = [0.0];
+    let Outcome::Finite(_) = sc_ev.value_grad(&[0.25], &mut sc_grad) else {
+        panic!("expected finite lp for scalar_cond_bcast");
+    };
+    assert!(
+        (sc_grad[0] - (-1.75)).abs() < 1e-12,
+        "expected grad -1.75 (6 broadcast copies + prior), got {}",
+        sc_grad[0]
+    );
+
+    // Dynamic scalar condition broadcasting scalar branch to [A, B]:
+    let dyn_scalar_cond_src = r"
+model dyn_scalar_cond[A, B](u: real[A, B]) {
+    x ~ normal(0, 1)
+    potential(x) += normal_lpdf(select(x > 0, u, x), 0, 1)
+}
+";
+    assert_parity_and_fd(
+        dyn_scalar_cond_src,
+        "dyn_scalar_cond",
+        &bound_sc,
+        &data_sc,
+        &[vec![-0.25], vec![0.4]],
+        1e-12,
+        1e-6,
+    );
+
+    // P1-2a: Explicit deterministic dtype annotation `z: real = 1 < 2` must be rejected by Pass 0.
+    let det_bool_to_real_src = r"
+model det_bool_to_real {
+    x ~ normal(0, 1)
+    z: real = 1 < 2
+    potential(x) += log_add_exp(z, x)
+}
+";
+    let err = compile_source(det_bool_to_real_src, &reg, Some("det_bool_to_real"))
+        .expect_err("z: real = 1 < 2 must be rejected by Pass 0")
+        .to_string();
+    assert!(
+        err.contains("TypeMismatch"),
+        "expected TypeMismatch for z: real = 1 < 2, got: {err}"
+    );
+
+    let det_real_to_bool_src = r"
+model det_real_to_bool {
+    x ~ normal(0, 1)
+    b: bool = x
+    potential(x) += select(b, x, -x)
+}
+";
+    let err = compile_source(det_real_to_bool_src, &reg, Some("det_real_to_bool"))
+        .expect_err("b: bool = x must be rejected by Pass 0")
+        .to_string();
+    assert!(
+        err.contains("TypeMismatch"),
+        "expected TypeMismatch for b: bool = x, got: {err}"
+    );
+
+    // P1-2b: Explicit deterministic transposed annotation `z: real[B, A] = u` (u: real[A, B])
+    // must be rejected by Pass 0.
+    let det_transpose_src = r"
+model det_transpose[A, B](u: real[A, B]) {
+    x ~ normal(0, 1)
+    z: real[B, A] = u
+    potential(x) += sum(z) + x
+}
+";
+    let err = compile_source(det_transpose_src, &reg, Some("det_transpose"))
+        .expect_err("z: real[B, A] = u must be rejected by Pass 0")
+        .to_string();
+    assert!(
+        err.contains("DimMismatch") && err.contains("transposed"),
+        "expected DimMismatch/transposed for z: real[B, A] = u, got: {err}"
+    );
+
+    // P1-3: Repeated-axis `log_mix` with `m[A, A] = [0, 2, 3, 1]` at x=0.25 must match exactly
+    // between RefInterpreter and CompiledDensity (never aliasing both A axes to axis 0).
+    let repeated_log_mix_src = r"
+model repeated_log_mix[A](m: real[A, A]) {
+    x ~ normal(0, 1)
+    potential(x) += sum(log_mix(0.5, m + x, 0.0))
+}
+";
+    let m_vals = vec![0.0, 2.0, 3.0, 1.0];
+    let bound_m = BoundData::new()
+        .with_dim("A", 2)
+        .with_reals("m", m_vals.clone());
+    let data_m = DataEnv::new().with_dim("A", 2).with_reals("m", m_vals);
+    assert_parity_and_fd(
+        repeated_log_mix_src,
+        "repeated_log_mix",
+        &bound_m,
+        &data_m,
+        &[vec![0.25], vec![-0.6]],
+        1e-12,
+        1e-6,
+    );
+
+    // P1-4 (Astra follow-up): Dynamic scalar `select` with non-scalar output MUST short-circuit
+    // the untaken branch so intermediate ops (`log(-x * u)` or `u / (x - 0.25)`) never execute
+    // unconditionally in the parent program.
+    let u_seq = vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+    let bound_u = BoundData::new()
+        .with_dim("A", 2)
+        .with_dim("B", 3)
+        .with_reals("u", u_seq.clone());
+    let data_u = DataEnv::new()
+        .with_dim("A", 2)
+        .with_dim("B", 3)
+        .with_reals("u", u_seq);
+
+    let short_circuit_log_src = r"
+model short_circuit_log[A, B](u: real[A, B]) {
+    x ~ normal(0, 1)
+    potential(x) += normal_lpdf(
+        select(x > 0, x, log_add_exp(log(-x * u), 0.0)), 0, 1)
+}
+";
+    assert_parity_and_fd(
+        short_circuit_log_src,
+        "short_circuit_log",
+        &bound_u,
+        &data_u,
+        &[vec![0.25], vec![-0.25]],
+        1e-12,
+        1e-6,
+    );
+    let log_model =
+        compile_source(short_circuit_log_src, &reg, Some("short_circuit_log")).expect("compile");
+    let log_post = ReducedPosterior::bind(
+        compile_plan(&log_model, CompileOptions::default()).expect("plan"),
+        &bound_u,
+    )
+    .expect("bind");
+    let mut log_ev = log_post.evaluator();
+    let mut log_grad = [0.0];
+    let Outcome::Finite(log_lp) = log_ev.value_grad(&[0.25], &mut log_grad) else {
+        panic!("expected finite lp at x=0.25 when untaken branch has log(-x * u)");
+    };
+    let expected_lp = 7.0 * (-0.5 * 0.25_f64.powi(2) - 0.5 * (2.0 * std::f64::consts::PI).ln());
+    assert!(
+        (log_lp - expected_lp).abs() < 1e-12,
+        "log_lp={log_lp} expected={expected_lp}"
+    );
+    assert!(
+        (log_grad[0] - (-1.75)).abs() < 1e-12,
+        "expected grad -1.75, got {}",
+        log_grad[0]
+    );
+
+    let short_circuit_div_src = r"
+model short_circuit_div[A, B](u: real[A, B]) {
+    x ~ normal(0, 1)
+    potential(x) += normal_lpdf(
+        select(x > 0, x, u / (x - 0.25)), 0, 1)
+}
+";
+    assert_parity_and_fd(
+        short_circuit_div_src,
+        "short_circuit_div",
+        &bound_u,
+        &data_u,
+        &[vec![0.25], vec![-0.5]],
+        1e-12,
+        1e-6,
+    );
+    let div_model =
+        compile_source(short_circuit_div_src, &reg, Some("short_circuit_div")).expect("compile");
+    let div_post = ReducedPosterior::bind(
+        compile_plan(&div_model, CompileOptions::default()).expect("plan"),
+        &bound_u,
+    )
+    .expect("bind");
+    let mut div_ev = div_post.evaluator();
+    let mut div_grad = [0.0];
+    let Outcome::Finite(div_lp) = div_ev.value_grad(&[0.25], &mut div_grad) else {
+        panic!("expected finite lp at x=0.25 when untaken branch has u / (x - 0.25)");
+    };
+    assert!(
+        (div_lp - expected_lp).abs() < 1e-12,
+        "div_lp={div_lp} expected={expected_lp}"
+    );
+    assert!(
+        (div_grad[0] - (-1.75)).abs() < 1e-12,
+        "expected grad -1.75, got {}",
+        div_grad[0]
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn astra_283_select_capture_avoids_exponential_dag_and_quadratic_plate_blowup() {
+    use std::fmt::Write as _;
+    use std::time::Instant;
+
+    let reg = ModuleRegistry::new();
+
+    // 1. 30-step shared deterministic DAG (`d_i = log_add_exp(d_{i-1}, d_{i-1})`) feeding a
+    //    dynamic `select`: must bind cleanly in O(depth) time (not 2^30 exponential!).
+    let mut dag_src = String::from("model dag_select_30 {\n    x ~ normal(0, 1)\n    d0 = x\n");
+    for i in 1..=30 {
+        let prev = i - 1;
+        let _ = writeln!(dag_src, "    d{i} = log_add_exp(d{prev}, d{prev})");
+    }
+    dag_src.push_str("    potential(x) += select(x > 0, d30, -d30)\n}\n");
+
+    let t0 = Instant::now();
+    let dag_model = compile_source(&dag_src, &reg, Some("dag_select_30")).expect("compile dag");
+    let dag_plan = compile_plan(&dag_model, CompileOptions::default()).expect("plan dag");
+    let dag_post = ReducedPosterior::bind(dag_plan, &BoundData::new()).expect("bind dag");
+    let bind_elapsed = t0.elapsed();
+    assert!(
+        bind_elapsed.as_millis() < 2_000,
+        "30-step shared deterministic DAG select took too long to bind: {bind_elapsed:?}"
+    );
+    // d30 = x + 30 * ln(2); potential = x + 30*ln(2) for x > 0 and -(x + 30*ln(2)) for x <= 0.
+    let mut dag_ev = dag_post.evaluator();
+    for x in [0.5_f64, -0.5_f64] {
+        let mut g = [0.0];
+        let Outcome::Finite(lp) = dag_ev.value_grad(&[x], &mut g) else {
+            panic!("expected finite lp for dag_select_30 at x={x}");
+        };
+        let d30 = x + 30.0 * std::f64::consts::LN_2;
+        let prior = -0.5 * x * x - 0.5 * (2.0 * std::f64::consts::PI).ln();
+        let want_lp = prior + if x > 0.0 { d30 } else { -d30 };
+        let want_g = -x + if x > 0.0 { 1.0 } else { -1.0 };
+        assert!(
+            (lp - want_lp).abs() < 1e-11,
+            "x={x}: lp={lp} want={want_lp}"
+        );
+        assert!(
+            (g[0] - want_g).abs() < 1e-11,
+            "x={x}: g={} want={want_g}",
+            g[0]
+        );
+    }
+
+    // 2. 1,024-element plate `select(x[i] > 0, x[i], -x[i])`: each `CondBranch` must capture
+    //    only O(1) slot (`n_captured: 1`), fusing cleanly into `CondBranchBatch` with sub-ms grad!
+    let plate_src = r"
+model plate_select_1024[N]() {
+    x: real[N] ~ normal(0, 1)
+    plate i in N {
+        potential(x) += select(x[i] > 0, x[i], -x[i])
+    }
+}
+";
+    let n = 1024usize;
+    let bound_plate = BoundData::new().with_dim("N", n);
+    let t_plate = Instant::now();
+    let plate_model =
+        compile_source(plate_src, &reg, Some("plate_select_1024")).expect("compile plate");
+    let plate_plan = compile_plan(&plate_model, CompileOptions::default()).expect("plan plate");
+    let plate_post = ReducedPosterior::bind(plate_plan, &bound_plate).expect("bind plate");
+    let plate_bind_elapsed = t_plate.elapsed();
+    assert!(
+        plate_bind_elapsed.as_millis() < 2_000,
+        "1024-element plate select bind was quadratic: {plate_bind_elapsed:?}"
+    );
+    let dbg_str = format!("{plate_post:?}");
+    assert!(
+        dbg_str.contains("n_captured: 1"),
+        "expected O(1) captured slot per CondBranch (n_captured: 1), got: {}",
+        &dbg_str[..dbg_str.len().min(600)]
+    );
+    assert!(
+        !dbg_str.contains("n_captured: 1024"),
+        "CondBranch must NOT capture all 1024 elements of `x`"
+    );
+
+    let mut plate_ev = plate_post.evaluator();
+    let q: Vec<f64> = (0..n)
+        .map(|i| if i % 2 == 0 { 0.35 } else { -0.45 })
+        .collect();
+    let mut grad = vec![0.0; n];
+    let Outcome::Finite(lp) = plate_ev.value_grad(&q, &mut grad) else {
+        panic!("expected finite lp for plate_select_1024");
+    };
+    let half_ln_2pi = 0.5 * (2.0 * std::f64::consts::PI).ln();
+    let want_lp: f64 = q
+        .iter()
+        .map(|&xi| -0.5 * xi * xi - half_ln_2pi + xi.abs())
+        .sum();
+    assert!((lp - want_lp).abs() < 1e-10, "lp={lp} want={want_lp}");
+    for (i, (&xi, &gi)) in q.iter().zip(&grad).enumerate() {
+        let want_g = -xi + if xi > 0.0 { 1.0 } else { -1.0 };
+        assert!(
+            (gi - want_g).abs() < 1e-12,
+            "coord {i}: grad={gi} want={want_g}"
+        );
+    }
+
+    // Warm up and verify 1,024-element gradient evaluation stays fast (sub-ms per eval, not 3.5 ms!).
+    for _ in 0..5 {
+        let _ = plate_ev.value_grad(&q, &mut grad);
+    }
+    let iters = 50u32;
+    let t_eval = Instant::now();
+    for _ in 0..iters {
+        let _ = plate_ev.value_grad(&q, &mut grad);
+    }
+    let avg_us = t_eval.elapsed().as_micros() / u128::from(iters);
+    assert!(
+        avg_us < 500,
+        "1024-element plate select value_grad too slow ({avg_us} us/eval; expected << 500 us)"
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn astra_283_shared_gather_in_same_dim_scan_and_untaken_oob_gather_select() {
+    use numenomics_model::{Dtype, MapOp, PotentialRole, ScanOutput};
+
+    // 1. Direct `Model`-API DAG sharing the exact same `ExprId` for `x[i]` across an outer plate
+    //    (dim `D`) and an inner `Scan` that rebinds the same `seq_dim = D` inside a dynamic `select`.
+    //    Outer gather overrides must NEVER leak into the scan body.
+    let mut m = Model::new("shared_gather_scan", None, SourceSpan::SYNTHETIC);
+    let dim_d = m.add_dim("D", Size::Static(3), DimKind::Seq, SourceSpan::SYNTHETIC);
+    let x_var = m.add_var(
+        "x",
+        VarKind::Param,
+        Ty {
+            dtype: Dtype::Real,
+            dims: vec![dim_d],
+            support: Support::Real,
+            stage: Stage::Param,
+        },
+        None,
+        SourceSpan::SYNTHETIC,
+    );
+    let prev_var = m.add_var(
+        "prev",
+        VarKind::Local,
+        Ty::scalar_real(Stage::Param),
+        None,
+        SourceSpan::SYNTHETIC,
+    );
+    let x_ref = m.exprs.push(
+        ExprKind::Atom {
+            atom: Atom::Ref(x_var),
+            dims: Vec::new(),
+        },
+        SourceSpan::SYNTHETIC,
+    );
+    let d_idx = m.exprs.push(
+        ExprKind::Atom {
+            atom: Atom::PlateIndex(dim_d),
+            dims: Vec::new(),
+        },
+        SourceSpan::SYNTHETIC,
+    );
+    // Single shared `ExprId` for `x[i]` used both outside and inside the same-dim `Scan`!
+    let x_i = m.exprs.push(
+        ExprKind::Gather {
+            source: x_ref,
+            dim: dim_d,
+            axis: 0,
+            index: d_idx,
+        },
+        SourceSpan::SYNTHETIC,
+    );
+    let zero = m.exprs.push(
+        ExprKind::Atom {
+            atom: Atom::Const(Literal::Real(0.0)),
+            dims: Vec::new(),
+        },
+        SourceSpan::SYNTHETIC,
+    );
+    let one = m.exprs.push(
+        ExprKind::Atom {
+            atom: Atom::Const(Literal::Real(1.0)),
+            dims: Vec::new(),
+        },
+        SourceSpan::SYNTHETIC,
+    );
+    // Standard normal prior on x[i] under plate D.
+    m.add_factor(
+        vec![dim_d],
+        FactorKind::Dist {
+            family: DistFamily::Normal,
+            value: x_i,
+            args: vec![zero, one],
+            role: FactorRole::Latent,
+        },
+        SourceSpan::SYNTHETIC,
+    );
+    let prev_ref = m.exprs.push(
+        ExprKind::Atom {
+            atom: Atom::Ref(prev_var),
+            dims: Vec::new(),
+        },
+        SourceSpan::SYNTHETIC,
+    );
+    let scan_body = m.exprs.push(
+        ExprKind::Map {
+            op: MapOp::Add,
+            args: vec![prev_ref, x_i],
+        },
+        SourceSpan::SYNTHETIC,
+    );
+    let scan_sum = m.exprs.push(
+        ExprKind::Scan {
+            seq_dim: dim_d,
+            init: zero,
+            carry_var: prev_var,
+            body: scan_body,
+            output: ScanOutput::Final,
+        },
+        SourceSpan::SYNTHETIC,
+    );
+    // Uses `x_i` both outside `scan_sum` (entering `expr_overrides`) AND inside `scan_sum`!
+    let then_expr = m.exprs.push(
+        ExprKind::Map {
+            op: MapOp::Add,
+            args: vec![x_i, scan_sum],
+        },
+        SourceSpan::SYNTHETIC,
+    );
+    let else_expr = m.exprs.push(
+        ExprKind::Map {
+            op: MapOp::Neg,
+            args: vec![x_i],
+        },
+        SourceSpan::SYNTHETIC,
+    );
+    let cond = m.exprs.push(
+        ExprKind::Map {
+            op: MapOp::Gt,
+            args: vec![x_i, zero],
+        },
+        SourceSpan::SYNTHETIC,
+    );
+    let sel = m.exprs.push(
+        ExprKind::Map {
+            op: MapOp::Select,
+            args: vec![cond, then_expr, else_expr],
+        },
+        SourceSpan::SYNTHETIC,
+    );
+    m.add_factor(
+        vec![dim_d],
+        FactorKind::Potential {
+            expr: sel,
+            scope: vec![x_var],
+            role: PotentialRole::Raw,
+        },
+        SourceSpan::SYNTHETIC,
+    );
+    check_model(&m).expect("shared gather + same-dim scan model must pass Pass 0");
+
+    let plan = compile_plan(&m, CompileOptions::default()).expect("plan shared gather scan");
+    let post = ReducedPosterior::bind(plan, &BoundData::new()).expect("bind shared gather scan");
+    let mut ev = post.evaluator();
+    let q = [0.5_f64, -0.3, 0.8];
+    let mut g = [0.0; 3];
+    let Outcome::Finite(lp_c) = ev.value_grad(&q, &mut g) else {
+        panic!("expected finite compiled lp for shared_gather_scan");
+    };
+    let ref_params = ParamEnv::new().with_reals("x", q.to_vec());
+    let Outcome::Finite(lp_r) =
+        RefInterpreter::new(&m).eval_log_density(&DataEnv::new(), &ref_params)
+    else {
+        panic!("expected finite ref lp for shared_gather_scan");
+    };
+    assert!(
+        (lp_c - lp_r).abs() < 1e-12,
+        "shared_gather_scan lp mismatch: compiled={lp_c} ref={lp_r}"
+    );
+    let fd = fd_grad(&post, &q, 1e-6);
+    for i in 0..3 {
+        assert!(
+            (g[i] - fd[i]).abs() < 1e-6,
+            "shared_gather_scan grad[{i}] mismatch: ad={} fd={}",
+            g[i],
+            fd[i]
+        );
+    }
+
+    // 2. Untaken out-of-bounds gather inside dynamic `select`: `select(x[0] > 0, x[0], x[3])`
+    //    with `N = 3`:
+    //    - at `x[0] = 0.5 > 0`: finite, exact parity with RefInterpreter & FD!
+    //    - at `x[0] = -0.5 <= 0`: `OutsideSupport` in CompiledDensity and Fault in RefInterpreter!
+    let reg = ModuleRegistry::new();
+    let oob_src = r"
+model oob_dynamic_select[seq N]() {
+    x: real[N] ~ normal(0, 1)
+    potential(x) += select(x[0] > 0, x[0], x[3])
+}
+";
+    let oob_model = compile_source(oob_src, &reg, Some("oob_dynamic_select")).expect("compile oob");
+    let oob_plan = compile_plan(&oob_model, CompileOptions::default()).expect("plan oob");
+    let oob_bound = BoundData::new().with_dim("N", 3);
+    let oob_data = DataEnv::new().with_dim("N", 3);
+    let oob_post = ReducedPosterior::bind(oob_plan, &oob_bound)
+        .expect("untaken OOB gather inside dynamic select must not fail bind");
+    let mut oob_ev = oob_post.evaluator();
+
+    // Case A: x[0] = 0.5 > 0 (OOB branch NOT taken) -> finite with exact RefInterpreter & FD parity.
+    let q_pos = [0.5_f64, 0.1, -0.2];
+    let mut g_pos = [0.0; 3];
+    let Outcome::Finite(lp_pos_c) = oob_ev.value_grad(&q_pos, &mut g_pos) else {
+        panic!("expected finite lp when OOB branch is untaken (x[0] = 0.5)");
+    };
+    let Outcome::Finite(lp_pos_r) = RefInterpreter::new(&oob_model)
+        .eval_log_density(&oob_data, &ParamEnv::new().with_reals("x", q_pos.to_vec()))
+    else {
+        panic!("expected finite ref lp when OOB branch is untaken");
+    };
+    assert!(
+        (lp_pos_c - lp_pos_r).abs() < 1e-12,
+        "oob_select x[0]=0.5 mismatch: compiled={lp_pos_c} ref={lp_pos_r}"
+    );
+    let fd_pos = fd_grad(&oob_post, &q_pos, 1e-6);
+    for i in 0..3 {
+        assert!(
+            (g_pos[i] - fd_pos[i]).abs() < 1e-6,
+            "oob_select grad[{i}] mismatch: ad={} fd={}",
+            g_pos[i],
+            fd_pos[i]
+        );
+    }
+
+    // Case B: x[0] = -0.5 <= 0 (OOB branch IS taken) -> OutsideSupport / non-finite in both!
+    let q_neg = [-0.5_f64, 0.1, -0.2];
+    let mut g_neg = [0.0; 3];
+    let out_neg_c = oob_ev.value_grad(&q_neg, &mut g_neg);
+    let out_neg_r = RefInterpreter::new(&oob_model)
+        .eval_log_density(&oob_data, &ParamEnv::new().with_reals("x", q_neg.to_vec()));
+    assert!(
+        matches!(out_neg_c, Outcome::OutsideSupport),
+        "expected OutsideSupport when OOB branch is taken, got {out_neg_c:?}"
+    );
+    assert!(
+        matches!(
+            out_neg_r,
+            Outcome::Fault {
+                kind: numenomics_model::FaultKind::IndexOutOfBounds,
+                ..
+            }
+        ),
+        "expected RefInterpreter IndexOutOfBounds when OOB branch is taken, got {out_neg_r:?}"
+    );
+}
