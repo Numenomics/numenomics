@@ -58,7 +58,8 @@ pub use plan::{
     compile_black_box, compile_plan,
 };
 pub use runtime::{
-    BoundData, FlatReconstructPlan, FlatUncSource, PASS5_AUX_FACT_PREFIX, ReconstructScratch,
-    ReducedEvaluator, ReducedPosterior, ReducedScratch, hmm_pointwise_deletion_log_lik,
-    pass5_auxiliary_names, reconstruction_seed,
+    BoundData, FlatReconstructPlan, FlatUncSource, PASS5_AUX_FACT_PREFIX, Pass4CollapsedCore1D,
+    Pass4CollapsedGroup, Pass4CollapsedMu, Pass4ScalePrior1D, ReconstructScratch, ReducedEvaluator,
+    ReducedPosterior, ReducedScratch, hmm_pointwise_deletion_log_lik, pass5_auxiliary_names,
+    reconstruction_seed,
 };

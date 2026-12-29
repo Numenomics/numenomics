@@ -68,8 +68,11 @@ pub mod target;
 pub mod tce;
 
 pub use cascade::engine::{
-    CascadeConfig, CascadeDiagnostics, CascadeKernel, CascadeOutput, FisherDampingConfig,
-    OutputContract, WarmupDisagreementConfig, run_cascade, run_cascade_with_model,
+    CascadeConfig, CascadeDiagnostics, CascadeKernel, CascadeOutput, CertifiedLogZEnclosure,
+    CollapsedCoreSampleOutput, CollapsedNormalGroup, CollapsedNormalHierarchy,
+    DEFAULT_SQUEEZE_BINS, FisherDampingConfig, GaussianLocationPrior, OutputContract,
+    PiecewiseSqueezeEnvelope, RawSqueezeBin, ScalePrior1D, SqueezeError, SqueezeTelemetry,
+    WarmupDisagreementConfig, run_cascade, run_cascade_with_model,
 };
 pub use error::VNextError;
 pub use target::{FnTarget, GraphTarget, MixedTarget, Target};

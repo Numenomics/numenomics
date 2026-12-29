@@ -21,7 +21,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use numenomics_cascade::cascade::engine::{
-    CascadeConfig, CascadeDiagnostics, OutputContract, run_cascade_with_model,
+    CascadeConfig, CascadeDiagnostics, CascadeKernel, CollapsedNormalGroup,
+    CollapsedNormalHierarchy, DEFAULT_SQUEEZE_BINS, GaussianLocationPrior, OutputContract,
+    ScalePrior1D, run_cascade_with_model,
 };
 use numenomics_cascade::target::Target;
 use numenomics_core::oracle::NormalizationProvenance;
@@ -32,7 +34,8 @@ use numenomics_model::{
 };
 use numenomics_passes::{
     BoundData, CompileOptions, CompiledPlan, FlatReconstructPlan, FlatUncSource,
-    ReconstructScratch, ReducedPosterior, ReducedScratch, compile_black_box, compile_plan,
+    Pass4CollapsedCore1D, Pass4ScalePrior1D, ReconstructScratch, ReducedPosterior, ReducedScratch,
+    compile_black_box, compile_plan,
 };
 use numenomics_stan_import::{import_stan, sanitize_model_name};
 use numenomics_syntax::{ModuleRegistry, compile_source};
@@ -119,8 +122,16 @@ pub struct BenchOutput {
     /// Total production divergences.
     pub n_divergences: u64,
     /// Audited absolute log-evidence `log Z` (only populated when provenance is `Exact` and
-    /// requested or obtained analytically in 0-D).
+    /// requested or obtained analytically in 0-D / 1-D collapsed-core squeeze rejection).
     pub log_z: Option<f64>,
+    /// Certified zero-slack lower bound `log Z_lb <= log Z_full` (when obtained via 1D
+    /// collapsed-core outward-rounded enclosure under `NormalizationProvenance::Exact`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_z_lb: Option<f64>,
+    /// Certified zero-slack upper bound `log Z_full <= log Z_ub` (when obtained via 1D
+    /// collapsed-core outward-rounded enclosure under `NormalizationProvenance::Exact`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_z_ub: Option<f64>,
     /// Constrained posterior draws `[C*N][constrained_dim]` in `param_names` order.
     pub draws_constrained: Vec<Vec<f64>>,
     /// Unconstrained posterior draws `[C*N][unc_dim]` in original continuous parameter order.
@@ -1613,7 +1624,7 @@ impl NativeCascadeSession {
     ///
     /// # Errors
     /// Returns an error string if reconstruction or thread-pool creation fails.
-    #[allow(clippy::too_many_lines)]
+    #[allow(clippy::too_many_lines, clippy::similar_names)]
     pub fn run(&self, cfg: &NativeRunConfig) -> Result<NativeRunResult, String> {
         let n_chains = cfg.n_chains.max(1);
         let draws_per_chain = cfg.draws_per_chain.max(2);
@@ -1636,6 +1647,24 @@ impl NativeCascadeSession {
                 &engine_name,
                 &model_hash,
             );
+        }
+
+        // Structurally general 1D collapsed-core exact TV=0 squeeze rejection + certified
+        // `[log Z_lb, log Z_ub]` enclosure (Pass 4 collapsed 1D scale core or 2D with
+        // 1D Gaussian-conjugate global location `mu`).
+        if let Some((spec, hierarchy, probe_evals)) = self.prepare_verified_collapsed_core_1d(cfg)
+            && let Ok(res) = self.run_exact_collapsed_core_1d(
+                &spec,
+                &hierarchy,
+                probe_evals,
+                cfg,
+                n_chains,
+                draws_per_chain,
+                &engine_name,
+                &model_hash,
+            )
+        {
+            return Ok(res);
         }
 
         let target =
@@ -1714,9 +1743,19 @@ impl NativeCascadeSession {
             .diagnostics
             .kernel
             .map_or_else(|| "Abstained".to_owned(), |k| format!("{k:?}"));
-        let (log_z, log_z_se) = match &out.integral_estimate {
-            Some(ie) if ie.is_absolute_evidence => (ie.absolute_log_z_hat, Some(ie.log_z_mcse)),
-            _ => (None, None),
+        let (log_z, log_z_lb, log_z_ub, log_z_se) = match &out.integral_estimate {
+            Some(ie) if ie.is_absolute_evidence => (
+                ie.absolute_log_z_hat,
+                ie.log_z_lb,
+                ie.log_z_ub,
+                Some(ie.log_z_mcse),
+            ),
+            _ => (
+                None,
+                out.diagnostics.log_z_lb,
+                out.diagnostics.log_z_ub,
+                None,
+            ),
         };
         let wall_time_s = t_infer.elapsed().as_secs_f64();
 
@@ -1736,6 +1775,8 @@ impl NativeCascadeSession {
             n_evals: out.diagnostics.total_evals,
             n_divergences: out.diagnostics.n_divergent,
             log_z,
+            log_z_lb,
+            log_z_ub,
             draws_constrained,
             draws_unconstrained,
             regime: self.regime.as_str().to_owned(),
@@ -1767,6 +1808,8 @@ impl NativeCascadeSession {
                 compile_s: bench.compile_s,
                 reconstruct_s: bench.reconstruct_s,
                 log_z: bench.log_z,
+                log_z_lb: bench.log_z_lb,
+                log_z_ub: bench.log_z_ub,
                 log_z_se: bench.log_z_se,
             },
             &evals_source,
@@ -1792,7 +1835,7 @@ impl NativeCascadeSession {
     ///
     /// # Errors
     /// Returns an error string if reconstruction or thread-pool creation fails.
-    #[allow(clippy::too_many_lines)]
+    #[allow(clippy::too_many_lines, clippy::similar_names)]
     pub fn run_flat(&self, cfg: &NativeRunConfig) -> Result<NativeFlatRunResult, String> {
         let n_chains = cfg.n_chains.max(1);
         let draws_per_chain = cfg.draws_per_chain.max(2);
@@ -1802,6 +1845,20 @@ impl NativeCascadeSession {
 
         if reduced_dim == 0 {
             return self.run_exact_zero_dim_flat(cfg, n_chains, draws_per_chain, &model_hash);
+        }
+
+        if let Some((spec, hierarchy, probe_evals)) = self.prepare_verified_collapsed_core_1d(cfg)
+            && let Ok(res) = self.run_exact_collapsed_core_1d_flat(
+                &spec,
+                &hierarchy,
+                probe_evals,
+                cfg,
+                n_chains,
+                draws_per_chain,
+                &model_hash,
+            )
+        {
+            return Ok(res);
         }
 
         let target =
@@ -1862,9 +1919,19 @@ impl NativeCascadeSession {
         };
 
         let n_faults = target.faults();
-        let (log_z, log_z_se) = match &out.integral_estimate {
-            Some(ie) if ie.is_absolute_evidence => (ie.absolute_log_z_hat, Some(ie.log_z_mcse)),
-            _ => (None, None),
+        let (log_z, log_z_lb, log_z_ub, log_z_se) = match &out.integral_estimate {
+            Some(ie) if ie.is_absolute_evidence => (
+                ie.absolute_log_z_hat,
+                ie.log_z_lb,
+                ie.log_z_ub,
+                Some(ie.log_z_mcse),
+            ),
+            _ => (
+                None,
+                out.diagnostics.log_z_lb,
+                out.diagnostics.log_z_ub,
+                None,
+            ),
         };
         let wall_time_s = t_infer.elapsed().as_secs_f64();
         let ret_chains = if abstained { 0 } else { out.n_chains() };
@@ -1886,6 +1953,8 @@ impl NativeCascadeSession {
                 compile_s: self.compile_s,
                 reconstruct_s,
                 log_z,
+                log_z_lb,
+                log_z_ub,
                 log_z_se,
             },
             evals_source,
@@ -2148,6 +2217,8 @@ impl NativeCascadeSession {
             n_evals: 1,
             n_divergences: 0,
             log_z,
+            log_z_lb: log_z,
+            log_z_ub: log_z,
             draws_constrained,
             draws_unconstrained,
             regime: self.regime.as_str().to_owned(),
@@ -2179,6 +2250,8 @@ impl NativeCascadeSession {
                 compile_s: bench.compile_s,
                 reconstruct_s: bench.reconstruct_s,
                 log_z: bench.log_z,
+                log_z_lb: bench.log_z_lb,
+                log_z_ub: bench.log_z_ub,
                 log_z_se: bench.log_z_se,
             },
             &evals_source,
@@ -2274,6 +2347,8 @@ impl NativeCascadeSession {
                 compile_s: self.compile_s,
                 reconstruct_s,
                 log_z,
+                log_z_lb: log_z,
+                log_z_ub: log_z,
                 log_z_se,
             },
             evals_source,
@@ -2288,6 +2363,411 @@ impl NativeCascadeSession {
             log_weights: None,
             abstained,
             abstain_reason,
+            worker_diagnostics,
+            wall_time_s,
+            reconstruct_s,
+        })
+    }
+
+    /// Structurally detects and verifies a Pass-4 1D collapsed-core hierarchical normal
+    /// posterior against [`ReducedPosterior::eval_value`] at 4 deterministic probe points
+    /// (zero-offset exact Bayes identity check; fails closed cleanly on any discrepancy).
+    fn prepare_verified_collapsed_core_1d(
+        &self,
+        cfg: &NativeRunConfig,
+    ) -> Option<(Pass4CollapsedCore1D, CollapsedNormalHierarchy, u64)> {
+        if let Some(k) = cfg.force_kernel
+            && k != CascadeKernel::SqueezeRejection1D
+        {
+            return None;
+        }
+        let spec = self.posterior.extract_collapsed_core_1d()?;
+        let mu_prior = spec.mu.map(|m| GaussianLocationPrior {
+            mean: m.mean,
+            sd: m.sd,
+        });
+        let tau_prior = match spec.tau_prior {
+            Pass4ScalePrior1D::HalfCauchy { scale } => ScalePrior1D::HalfCauchy { scale },
+            Pass4ScalePrior1D::HalfNormal { scale } => ScalePrior1D::HalfNormal { scale },
+            Pass4ScalePrior1D::HalfStudentT { df, scale } => {
+                ScalePrior1D::HalfStudentT { df, scale }
+            }
+            Pass4ScalePrior1D::Exponential { rate } => ScalePrior1D::Exponential { rate },
+        };
+        let groups: Vec<CollapsedNormalGroup> = spec
+            .groups
+            .iter()
+            .map(|g| CollapsedNormalGroup {
+                y_bar: g.y_bar,
+                obs_weight: g.obs_weight,
+                count: g.count,
+                scatter: g.scatter,
+                log_scale_sum: g.log_scale_sum,
+                exact_single_sigma: g.exact_single_sigma,
+            })
+            .collect();
+        let hierarchy =
+            CollapsedNormalHierarchy::new(mu_prior, spec.fixed_mu, tau_prior, &groups).ok()?;
+
+        // Zero-offset exact Bayes-identity certification at 4 deterministic probes.
+        let mut scratch = ReducedScratch::default();
+        let mut q = vec![0.0_f64; spec.reduced_dim];
+        let probes: [(f64, f64); 4] = [(0.0, -1.5), (1.25, 0.0), (-0.75, 1.0), (0.5, 2.0)];
+        for &(mu_z, log_tau) in &probes {
+            let mu_val = spec.mu.map(|m| {
+                let v = m.mean + mu_z * m.sd;
+                q[m.u_idx] = v;
+                v
+            });
+            q[spec.tau_u_idx] = log_tau;
+            let Outcome::Finite(actual) = self.posterior.eval_value(&q, &mut scratch) else {
+                return None;
+            };
+            let expected = hierarchy.expected_unconstrained_logp(mu_val, log_tau);
+            if !actual.is_finite()
+                || !expected.is_finite()
+                || (actual - expected).abs() > 1e-11 * (1.0 + actual.abs())
+            {
+                return None;
+            }
+        }
+        Some((spec, hierarchy, probes.len() as u64))
+    }
+
+    #[allow(
+        clippy::too_many_lines,
+        clippy::too_many_arguments,
+        clippy::similar_names
+    )]
+    fn run_exact_collapsed_core_1d(
+        &self,
+        spec: &Pass4CollapsedCore1D,
+        hierarchy: &CollapsedNormalHierarchy,
+        probe_evals: u64,
+        cfg: &NativeRunConfig,
+        n_chains: usize,
+        draws_per_chain: usize,
+        engine_name: &str,
+        model_hash: &str,
+    ) -> Result<NativeRunResult, String> {
+        let plan = self.posterior.plan();
+        let threads_allow_par = !matches!(cfg.threads, Some(0 | 1));
+        let parallel_chains = cfg.parallel_chains.unwrap_or(threads_allow_par);
+        let t_infer = Instant::now();
+
+        let run_body = || -> Result<_, String> {
+            let sample_out = hierarchy
+                .sample_exact(
+                    DEFAULT_SQUEEZE_BINS,
+                    n_chains,
+                    draws_per_chain,
+                    cfg.seed,
+                    parallel_chains,
+                )
+                .map_err(|e| e.to_string())?;
+            let mut red_chains = Vec::with_capacity(n_chains);
+            for ch in &sample_out.draws {
+                let mut r_ch = Vec::with_capacity(ch.len());
+                for &(mu_opt, log_tau) in ch {
+                    let mut q = vec![0.0_f64; spec.reduced_dim];
+                    if let (Some(m), Some(mu_val)) = (spec.mu, mu_opt) {
+                        q[m.u_idx] = mu_val;
+                    }
+                    q[spec.tau_u_idx] = log_tau;
+                    r_ch.push(q);
+                }
+                red_chains.push(r_ch);
+            }
+            let t_recon = Instant::now();
+            let (chains_constrained, draws_constrained, draws_unconstrained) =
+                self.reconstruct_chains_full(&red_chains, cfg.seed, parallel_chains)?;
+            let reconstruct_s = t_recon.elapsed().as_secs_f64();
+            Ok((
+                sample_out,
+                chains_constrained,
+                draws_constrained,
+                draws_unconstrained,
+                reconstruct_s,
+            ))
+        };
+
+        let (sample_out, chains_constrained, draws_constrained, draws_unconstrained, reconstruct_s) =
+            if parallel_chains
+                && let Some(k) = cfg.threads
+                && k > 1
+            {
+                let pool = rayon::ThreadPoolBuilder::new()
+                    .num_threads(k)
+                    .build()
+                    .map_err(|e| format!("build rayon thread pool ({k}): {e}"))?;
+                pool.install(run_body)?
+            } else {
+                run_body()?
+            };
+
+        let wall_time_s = t_infer.elapsed().as_secs_f64();
+        let enc = sample_out.enclosure;
+        let tel = sample_out.telemetry;
+        let total_evals = probe_evals.saturating_add(tel.n_full_evals);
+        let (log_z, log_z_lb, log_z_ub, log_z_se) = match &self.provenance {
+            NormalizationProvenance::Exact => (
+                enc.log_z_point,
+                Some(enc.log_z_lb),
+                Some(enc.log_z_ub),
+                Some(0.0),
+            ),
+            _ => (None, None, None, None),
+        };
+        let evals_source = "exact_1d_squeeze_rejection".to_owned();
+        let output_contract =
+            if cfg.with_evidence && self.provenance == NormalizationProvenance::Exact {
+                OutputContract::IntegralEstimate
+            } else {
+                OutputContract::IndependentBatch
+            };
+        let diag = CascadeDiagnostics {
+            cascade_version: "0.9.0-squeeze-1d".to_owned(),
+            output_contract,
+            dim: spec.reduced_dim,
+            kernel: Some(CascadeKernel::SqueezeRejection1D),
+            whitebox_active: true,
+            squeeze_rejection_active: true,
+            squeeze_bins: enc.n_bins,
+            squeeze_accept_rate: Some(tel.squeeze_accept_rate),
+            log_z_lb,
+            log_z_ub,
+            n_divergent: 0,
+            sampling_evals: tel.n_full_evals,
+            total_evals,
+            max_evals: cfg.max_evals as u64,
+            sampling_seconds: (wall_time_s - reconstruct_s).max(0.0),
+            total_seconds: wall_time_s,
+            n_chains: chains_constrained.len(),
+            draws_per_chain: chains_constrained.first().map_or(0, Vec::len),
+            requested_draws_per_chain: draws_per_chain,
+            notes: vec![format!(
+                "Lean-backed 1D collapsed-core exact TV=0 squeeze rejection active: bins={} squeeze_acc={:.4} trials={} full_evals={} logZ_enclosure=[{:.6}, {:.6}] width={:.3e}",
+                enc.n_bins,
+                tel.squeeze_accept_rate,
+                tel.n_trials,
+                tel.n_full_evals,
+                enc.log_z_lb,
+                enc.log_z_ub,
+                enc.width,
+            )],
+            ..CascadeDiagnostics::default()
+        };
+
+        let bench = BenchOutput {
+            engine: engine_name.to_owned(),
+            seed: cfg.seed,
+            unc_dim: self.unc_dim,
+            constrained_dim: self.param_names.len(),
+            param_names: self.param_names.clone(),
+            mir_level: Some(format!("NumPassStack(O{})", plan.optimize)),
+            route: "SqueezeRejection1D".to_owned(),
+            completed: true,
+            wall_time_s,
+            n_evals: total_evals,
+            n_divergences: 0,
+            log_z,
+            log_z_lb,
+            log_z_ub,
+            draws_constrained,
+            draws_unconstrained,
+            regime: self.regime.as_str().to_owned(),
+            optimize_level: plan.optimize,
+            reduced_dim: spec.reduced_dim,
+            passes_fired: self.passes_fired.clone(),
+            certificates_verified: self.certificates_verified,
+            model_hash: model_hash.to_owned(),
+            n_faults: 0,
+            n_chains: chains_constrained.len(),
+            n_draws: chains_constrained.first().map_or(0, Vec::len),
+            compile_s: self.compile_s,
+            reconstruct_s,
+            log_z_se,
+            evals_source: evals_source.clone(),
+        };
+
+        let worker_diagnostics = self.build_worker_diagnostics(
+            &diag,
+            &WorkerDiagMeta {
+                regime: &bench.regime,
+                optimize_level: bench.optimize_level,
+                reduced_dim: bench.reduced_dim,
+                constrained_dim: bench.constrained_dim,
+                passes_fired: &bench.passes_fired,
+                certificates_verified: bench.certificates_verified,
+                model_hash: &bench.model_hash,
+                n_faults: bench.n_faults,
+                compile_s: bench.compile_s,
+                reconstruct_s: bench.reconstruct_s,
+                log_z: bench.log_z,
+                log_z_lb: bench.log_z_lb,
+                log_z_ub: bench.log_z_ub,
+                log_z_se: bench.log_z_se,
+            },
+            &evals_source,
+            None,
+        )?;
+
+        Ok(NativeRunResult {
+            bench,
+            chains_constrained,
+            log_weights: None,
+            abstained: false,
+            abstain_reason: None,
+            worker_diagnostics,
+        })
+    }
+
+    #[allow(
+        clippy::too_many_lines,
+        clippy::too_many_arguments,
+        clippy::similar_names
+    )]
+    fn run_exact_collapsed_core_1d_flat(
+        &self,
+        spec: &Pass4CollapsedCore1D,
+        hierarchy: &CollapsedNormalHierarchy,
+        probe_evals: u64,
+        cfg: &NativeRunConfig,
+        n_chains: usize,
+        draws_per_chain: usize,
+        model_hash: &str,
+    ) -> Result<NativeFlatRunResult, String> {
+        let plan = self.posterior.plan();
+        let threads_allow_par = !matches!(cfg.threads, Some(0 | 1));
+        let parallel_chains = cfg.parallel_chains.unwrap_or(threads_allow_par);
+        let t_infer = Instant::now();
+
+        let run_body = || -> Result<_, String> {
+            let sample_out = hierarchy
+                .sample_exact(
+                    DEFAULT_SQUEEZE_BINS,
+                    n_chains,
+                    draws_per_chain,
+                    cfg.seed,
+                    parallel_chains,
+                )
+                .map_err(|e| e.to_string())?;
+            let mut red_chains = Vec::with_capacity(n_chains);
+            for ch in &sample_out.draws {
+                let mut r_ch = Vec::with_capacity(ch.len());
+                for &(mu_opt, log_tau) in ch {
+                    let mut q = vec![0.0_f64; spec.reduced_dim];
+                    if let (Some(m), Some(mu_val)) = (spec.mu, mu_opt) {
+                        q[m.u_idx] = mu_val;
+                    }
+                    q[spec.tau_u_idx] = log_tau;
+                    r_ch.push(q);
+                }
+                red_chains.push(r_ch);
+            }
+            let t_recon = Instant::now();
+            let flat_draws =
+                self.reconstruct_chains_flat(&red_chains, cfg.seed, parallel_chains)?;
+            let reconstruct_s = t_recon.elapsed().as_secs_f64();
+            Ok((sample_out, flat_draws, reconstruct_s))
+        };
+
+        let (sample_out, flat_draws, reconstruct_s) = if parallel_chains
+            && let Some(k) = cfg.threads
+            && k > 1
+        {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(k)
+                .build()
+                .map_err(|e| format!("build rayon thread pool ({k}): {e}"))?;
+            pool.install(run_body)?
+        } else {
+            run_body()?
+        };
+
+        let wall_time_s = t_infer.elapsed().as_secs_f64();
+        let enc = sample_out.enclosure;
+        let tel = sample_out.telemetry;
+        let total_evals = probe_evals.saturating_add(tel.n_full_evals);
+        let (log_z, log_z_lb, log_z_ub, log_z_se) = match &self.provenance {
+            NormalizationProvenance::Exact => (
+                enc.log_z_point,
+                Some(enc.log_z_lb),
+                Some(enc.log_z_ub),
+                Some(0.0),
+            ),
+            _ => (None, None, None, None),
+        };
+        let evals_source = "exact_1d_squeeze_rejection";
+        let output_contract =
+            if cfg.with_evidence && self.provenance == NormalizationProvenance::Exact {
+                OutputContract::IntegralEstimate
+            } else {
+                OutputContract::IndependentBatch
+            };
+        let diag = CascadeDiagnostics {
+            cascade_version: "0.9.0-squeeze-1d".to_owned(),
+            output_contract,
+            dim: spec.reduced_dim,
+            kernel: Some(CascadeKernel::SqueezeRejection1D),
+            whitebox_active: true,
+            squeeze_rejection_active: true,
+            squeeze_bins: enc.n_bins,
+            squeeze_accept_rate: Some(tel.squeeze_accept_rate),
+            log_z_lb,
+            log_z_ub,
+            n_divergent: 0,
+            sampling_evals: tel.n_full_evals,
+            total_evals,
+            max_evals: cfg.max_evals as u64,
+            sampling_seconds: (wall_time_s - reconstruct_s).max(0.0),
+            total_seconds: wall_time_s,
+            n_chains,
+            draws_per_chain,
+            requested_draws_per_chain: draws_per_chain,
+            notes: vec![format!(
+                "Lean-backed 1D collapsed-core exact TV=0 squeeze rejection active: bins={} squeeze_acc={:.4} trials={} full_evals={} logZ_enclosure=[{:.6}, {:.6}] width={:.3e}",
+                enc.n_bins,
+                tel.squeeze_accept_rate,
+                tel.n_trials,
+                tel.n_full_evals,
+                enc.log_z_lb,
+                enc.log_z_ub,
+                enc.width,
+            )],
+            ..CascadeDiagnostics::default()
+        };
+
+        let worker_diagnostics = self.build_worker_diagnostics(
+            &diag,
+            &WorkerDiagMeta {
+                regime: self.regime.as_str(),
+                optimize_level: plan.optimize,
+                reduced_dim: spec.reduced_dim,
+                constrained_dim: self.param_names.len(),
+                passes_fired: &self.passes_fired,
+                certificates_verified: self.certificates_verified,
+                model_hash,
+                n_faults: 0,
+                compile_s: self.compile_s,
+                reconstruct_s,
+                log_z,
+                log_z_lb,
+                log_z_ub,
+                log_z_se,
+            },
+            evals_source,
+            None,
+        )?;
+
+        Ok(NativeFlatRunResult {
+            n_chains,
+            draws_per_chain,
+            constrained_dim: self.param_names.len(),
+            flat_draws,
+            log_weights: None,
+            abstained: false,
+            abstain_reason: None,
             worker_diagnostics,
             wall_time_s,
             reconstruct_s,
@@ -2354,6 +2834,12 @@ impl NativeCascadeSession {
         );
         if let Some(lz) = meta.log_z {
             obj.insert("log_z".to_owned(), Value::from(lz));
+        }
+        if let Some(lb) = meta.log_z_lb {
+            obj.insert("log_z_lb".to_owned(), Value::from(lb));
+        }
+        if let Some(ub) = meta.log_z_ub {
+            obj.insert("log_z_ub".to_owned(), Value::from(ub));
         }
         if let Some(se) = meta.log_z_se {
             obj.insert("log_z_se".to_owned(), Value::from(se));
@@ -2456,6 +2942,8 @@ struct WorkerDiagMeta<'a> {
     compile_s: f64,
     reconstruct_s: f64,
     log_z: Option<f64>,
+    log_z_lb: Option<f64>,
+    log_z_ub: Option<f64>,
     log_z_se: Option<f64>,
 }
 

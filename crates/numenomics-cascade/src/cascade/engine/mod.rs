@@ -48,6 +48,7 @@ pub mod neck_pencil;
 mod pair_search;
 pub mod schur;
 pub mod scout;
+pub mod squeeze_rejection;
 pub mod subspace_funnel;
 pub mod sv_transport;
 pub mod trace;
@@ -108,6 +109,11 @@ pub use scout::{
     DEAD_TRAP_ELBO_GAP_NATS, DiscoveredBasin, ScoutConfig, ScoutConfig as V06ScoutConfig,
     ScoutReport,
 };
+pub use squeeze_rejection::{
+    CertifiedLogZEnclosure, CollapsedCoreSampleOutput, CollapsedNormalGroup,
+    CollapsedNormalHierarchy, DEFAULT_SQUEEZE_BINS, GaussianLocationPrior,
+    PiecewiseSqueezeEnvelope, RawSqueezeBin, ScalePrior1D, SqueezeError, SqueezeTelemetry,
+};
 pub use subspace_funnel::{FunnelBlock, SubspaceFunnel};
 pub use sv_transport::SvTridiagPulledTarget;
 pub use trace::{Trace, TraceSink};
@@ -147,6 +153,10 @@ pub enum CascadeKernel {
     /// Frozen conservative Student-`t` mixture Independence-MH with periodic pi-invariant
     /// local rescue steps for certified elliptical heavy-tailed targets.
     FrozenStudentImh,
+    /// Lean-backed 1D collapsed-core exact `TV = 0` piecewise squeeze rejection with
+    /// certified zero-slack `[log Z_lb, log Z_ub]` evidence enclosures
+    /// (`Cascade.Transforms.SqueezeRejection`, `CollapsedCore`, `CollapsedCoreEvidence`).
+    SqueezeRejection1D,
 }
 
 /// Backwards-compatible alias for [`CascadeKernel`].
@@ -317,6 +327,23 @@ pub struct CascadeDiagnostics {
     /// (whether active or declined by the `> 0.25` fallback gate).
     #[serde(default)]
     pub whitebox_bym2_pilot_log_sigma_sd: Option<f64>,
+    /// True if Lean-backed 1D collapsed-core exact `TV = 0` squeeze rejection activated.
+    #[serde(default)]
+    pub squeeze_rejection_active: bool,
+    /// Number of disjoint bins used by 1D squeeze rejection (`0` when inactive).
+    #[serde(default)]
+    pub squeeze_bins: usize,
+    /// Fast squeeze acceptance rate (`n_squeeze_accepts / n_trials`) when active.
+    #[serde(default)]
+    pub squeeze_accept_rate: Option<f64>,
+    /// Certified zero-slack lower bound `log Z_lb <= log Z_full` (populated when exact
+    /// normalization provenance holds and 1D squeeze rejection certified the evidence).
+    #[serde(default)]
+    pub log_z_lb: Option<f64>,
+    /// Certified zero-slack upper bound `log Z_full <= log Z_ub` (populated when exact
+    /// normalization provenance holds and 1D squeeze rejection certified the evidence).
+    #[serde(default)]
+    pub log_z_ub: Option<f64>,
     /// Number of coordinates eliminated by Pass 2 certified Schur collapse.
     pub whitebox_schur_eliminated: usize,
     /// Number of CPR HVP colors used by active Schur collapse (`0` if inactive).
@@ -1456,7 +1483,7 @@ fn run_cascade_core_mut_impl<T: Target + Sync>(
         Some(CascadeKernel::FrozenStudentImh) if frozen_imh_plan.is_some() => {
             CascadeKernel::FrozenStudentImh
         }
-        Some(CascadeKernel::FrozenStudentImh) => {
+        Some(CascadeKernel::FrozenStudentImh | CascadeKernel::SqueezeRejection1D) => {
             if clean_equal_mass_multimodal {
                 CascadeKernel::MultiChartBridge
             } else {
@@ -1568,7 +1595,9 @@ fn run_cascade_core_mut_impl<T: Target + Sync>(
                 force_kernel: Some(match selected {
                     CascadeKernel::RowMhmc => PlanCascadeKernel::RowMhmc,
                     CascadeKernel::MultiChartBridge => PlanCascadeKernel::MultiChartBridge,
-                    CascadeKernel::AdaptiveWalnuts | CascadeKernel::FrozenStudentImh => {
+                    CascadeKernel::AdaptiveWalnuts
+                    | CascadeKernel::FrozenStudentImh
+                    | CascadeKernel::SqueezeRejection1D => {
                         unreachable!()
                     }
                 }),
@@ -3099,17 +3128,9 @@ fn try_run_stage0_gaussian_collapse(
             false,
         );
     }
-    if cfg.output_contract != OutputContract::IndependentBatch {
-        return decline(
-            0,
-            format!(
-                "Stage-0 declined: output_contract {:?} != IndependentBatch",
-                cfg.output_contract
-            ),
-            false,
-        );
-    }
-    if let Some(kernel) = cfg.force_kernel {
+    if let Some(kernel) = cfg.force_kernel
+        && kernel != CascadeKernel::SqueezeRejection1D
+    {
         return decline(
             0,
             format!("Stage-0 declined: force_kernel {kernel:?} is set"),
@@ -3255,25 +3276,23 @@ fn try_run_stage0_gaussian_collapse(
         );
     }
 
-    // Require at least one GaussianMarginal block and confirm every eliminated GaussianMarginal
-    // uses a pre-hoisted fast path (prevents naive-collapse wall-clock regressions).
+    // Require at least one GaussianMarginal block. Confirm every eliminated GaussianMarginal
+    // uses a pre-hoisted fast path BEFORE falling back to iterative Stage-0 WALNUTS (prevents
+    // naive-collapse wall-clock regressions); 1D collapsed-core exact squeeze rejection only
+    // invokes conditional back-sampling once per accepted draw and does not need a tight-loop
+    // NUTS fast path.
     let mut n_gauss_blocks = 0usize;
     let mut fast_path_tags: Vec<&'static str> = Vec::new();
+    let mut unhoisted_block: Option<(usize, usize)> = None;
     for f in red.factors() {
         if let FactorKind::GaussianMarginal(spec) = &f.kind {
             n_gauss_blocks += 1;
-            let Some(kind) = planner::gaussian::fast_path_kind(spec) else {
-                return decline(
-                    0,
-                    format!(
-                        "Stage-0 declined: GaussianMarginal block #{n_gauss_blocks} (dim={full_dim}->{red_dim}, elim={elim_dim}, block_dim={}) has no pre-hoisted fast path",
-                        spec.dim
-                    ),
-                    false,
-                );
-            };
-            if !fast_path_tags.contains(&kind) {
-                fast_path_tags.push(kind);
+            if let Some(kind) = planner::gaussian::fast_path_kind(spec) {
+                if !fast_path_tags.contains(&kind) {
+                    fast_path_tags.push(kind);
+                }
+            } else if unhoisted_block.is_none() {
+                unhoisted_block = Some((n_gauss_blocks, spec.dim));
             }
         }
     }
@@ -3282,6 +3301,22 @@ fn try_run_stage0_gaussian_collapse(
             0,
             format!(
                 "Stage-0 declined: planner emitted 0 GaussianMarginal blocks (dim={full_dim}->{red_dim}, elim={elim_dim})"
+            ),
+            false,
+        );
+    }
+    let stage0_collapsed_core = if red_dim == 1 || red_dim == 2 {
+        squeeze_rejection::extract_collapsed_core_from_factor_graph(&mg.graph, red)
+    } else {
+        None
+    };
+    if stage0_collapsed_core.is_none()
+        && let Some((blk_num, blk_dim)) = unhoisted_block
+    {
+        return decline(
+            0,
+            format!(
+                "Stage-0 declined: GaussianMarginal block #{blk_num} (dim={full_dim}->{red_dim}, elim={elim_dim}, block_dim={blk_dim}) has no pre-hoisted fast path"
             ),
             false,
         );
@@ -3467,18 +3502,215 @@ fn try_run_stage0_gaussian_collapse(
         requested_draws_per_chain: n_req,
         ..CascadeDiagnostics::default()
     };
-    diag.notes.push(format!(
-        "Stage-0 exact GaussianMarginal collapse active: dim={}->{} elim={} blocks={} fast_paths={}",
-        full_dim,
-        red_dim,
-        elim_dim,
-        n_gauss_blocks,
-        fast_path_tags.join(",")
-    ));
 
-    let reduced_target = Stage0ReducedTarget { graph: red };
-    let (red_chains, log_weights, abstain_reason, mut diag) =
-        run_cascade_core(&reduced_target, cfg, &budget, None, clock, diag);
+    // Lean-backed 1D collapsed-core exact `TV = 0` squeeze rejection (`SqueezeRejection.lean`,
+    // `CollapsedCore.lean`, `CollapsedCoreEvidence.lean`): triggers purely structurally when
+    // Stage-0 collapses `mg.graph` to `red_dim == 1` (`log_tau`) or `red_dim == 2` (`mu, log_tau`)
+    // and the exact 4-point zero-offset marginal/Bayes identity holds against `plan.reduced()`.
+    let mut stage0_squeeze_enclosure: Option<(CertifiedLogZEnclosure, f64, bool)> = None;
+    let (red_chains, log_weights, abstain_reason, mut diag) = if let Some(core) =
+        stage0_collapsed_core.as_ref()
+        && budget.remaining() >= 4
+    {
+        let probes: [(f64, f64); 4] = [(0.0, -1.5), (1.25, 0.0), (-0.75, 1.0), (0.5, 2.0)];
+        let mut probe_ok = true;
+        let mut q_probe = vec![0.0_f64; red_dim];
+        for &(mu_z, lt) in &probes {
+            budget.add(1);
+            let mu_val = core.mu_red_idx.map(|(mu_idx, m0, s_mu)| {
+                let v = m0 + mu_z * s_mu;
+                q_probe[mu_idx] = v;
+                v
+            });
+            q_probe[core.tau_red_idx] = lt;
+            let Ok(actual) = red.eval_log_density(&q_probe) else {
+                probe_ok = false;
+                break;
+            };
+            let expected =
+                core.hierarchy.expected_unconstrained_logp(mu_val, lt) + core.graph_log_offset;
+            if !actual.is_finite()
+                || !expected.is_finite()
+                || (actual - expected).abs() > 1e-11 * (1.0 + actual.abs())
+            {
+                probe_ok = false;
+                break;
+            }
+        }
+        if probe_ok {
+            let n_chains_req = cfg.n_chains.max(1);
+            let sample_res: Result<
+                (Vec<Vec<Vec<f64>>>, CertifiedLogZEnclosure, SqueezeTelemetry),
+                SqueezeError,
+            > = if let Some((mu_idx, _, _)) = core.mu_red_idx {
+                core.hierarchy
+                    .sample_exact(
+                        DEFAULT_SQUEEZE_BINS,
+                        n_chains_req,
+                        n_req,
+                        cfg.seed,
+                        cfg.parallel_chains,
+                    )
+                    .map(|so| {
+                        let r_chains = so
+                            .draws
+                            .into_iter()
+                            .map(|ch| {
+                                ch.into_iter()
+                                    .map(|(mu_opt, lt)| {
+                                        let mut q = vec![0.0_f64; red_dim];
+                                        q[mu_idx] = mu_opt.unwrap_or(0.0);
+                                        q[core.tau_red_idx] = lt;
+                                        q
+                                    })
+                                    .collect()
+                            })
+                            .collect();
+                        (r_chains, so.enclosure, so.telemetry)
+                    })
+            } else {
+                core.hierarchy
+                    .build_adaptive_envelope(DEFAULT_SQUEEZE_BINS)
+                    .and_then(|env| {
+                        let (u_chains, tel) = env.sample_chains(
+                            &|u| core.hierarchy.ell(u),
+                            n_chains_req,
+                            n_req,
+                            cfg.seed,
+                            cfg.parallel_chains,
+                        )?;
+                        let s = core.hierarchy.tangent_scale();
+                        let mut r_chains = Vec::with_capacity(n_chains_req);
+                        for ch in u_chains {
+                            let mut r_ch = Vec::with_capacity(ch.len());
+                            for u in ch {
+                                let lt = (s * u.tan()).ln();
+                                if !lt.is_finite() {
+                                    return Err(SqueezeError::NonFiniteTarget { x: u, value: lt });
+                                }
+                                r_ch.push(vec![lt]);
+                            }
+                            r_chains.push(r_ch);
+                        }
+                        Ok((r_chains, env.enclosure(), tel))
+                    })
+            };
+            match sample_res {
+                Ok((r_chains, enc, tel)) => {
+                    budget.add(tel.n_full_evals);
+                    let exact_norm = compiled.normalization() == NormalizationProvenance::Exact;
+                    diag.kernel = Some(CascadeKernel::SqueezeRejection1D);
+                    diag.squeeze_rejection_active = true;
+                    diag.squeeze_bins = enc.n_bins;
+                    diag.squeeze_accept_rate = Some(tel.squeeze_accept_rate);
+                    if exact_norm {
+                        let off = core.graph_log_offset;
+                        diag.log_z_lb = Some(if off == 0.0 {
+                            enc.log_z_lb
+                        } else {
+                            (enc.log_z_lb + off).next_down()
+                        });
+                        diag.log_z_ub = Some(if off == 0.0 {
+                            enc.log_z_ub
+                        } else {
+                            (enc.log_z_ub + off).next_up()
+                        });
+                    }
+                    diag.n_divergent = 0;
+                    diag.sampling_evals = tel.n_full_evals;
+                    diag.total_evals = budget.used();
+                    diag.notes.push(format!(
+                        "Stage-0 1D collapsed-core exact TV=0 squeeze rejection active: dim={}->{}->1 elim={} bins={} squeeze_acc={:.4} full_evals={} logZ_enclosure=[{:.6}, {:.6}]",
+                        full_dim,
+                        red_dim,
+                        elim_dim,
+                        enc.n_bins,
+                        tel.squeeze_accept_rate,
+                        tel.n_full_evals,
+                        enc.log_z_lb + core.graph_log_offset,
+                        enc.log_z_ub + core.graph_log_offset,
+                    ));
+                    stage0_squeeze_enclosure = Some((enc, core.graph_log_offset, exact_norm));
+                    (r_chains, None, None, diag)
+                }
+                Err(err) => {
+                    if cfg.output_contract != OutputContract::IndependentBatch
+                        || cfg.force_kernel == Some(CascadeKernel::SqueezeRejection1D)
+                        || unhoisted_block.is_some()
+                    {
+                        return decline(
+                            budget.used(),
+                            format!("Stage-0 1D squeeze rejection failed closed: {err}"),
+                            false,
+                        );
+                    }
+                    diag.notes.push(format!(
+                        "Stage-0 1D squeeze rejection declined ({err}); falling back to Stage-0 core"
+                    ));
+                    diag.notes.push(format!(
+                        "Stage-0 exact GaussianMarginal collapse active: dim={}->{} elim={} blocks={} fast_paths={}",
+                        full_dim,
+                        red_dim,
+                        elim_dim,
+                        n_gauss_blocks,
+                        fast_path_tags.join(",")
+                    ));
+                    let reduced_target = Stage0ReducedTarget { graph: red };
+                    run_cascade_core(&reduced_target, cfg, &budget, None, clock, diag)
+                }
+            }
+        } else {
+            if cfg.output_contract != OutputContract::IndependentBatch
+                || cfg.force_kernel == Some(CascadeKernel::SqueezeRejection1D)
+                || unhoisted_block.is_some()
+            {
+                return decline(
+                    budget.used(),
+                    "Stage-0 declined: 1D collapsed-core Bayes-identity probe mismatch".to_owned(),
+                    false,
+                );
+            }
+            diag.notes.push(format!(
+                "Stage-0 exact GaussianMarginal collapse active: dim={}->{} elim={} blocks={} fast_paths={}",
+                full_dim,
+                red_dim,
+                elim_dim,
+                n_gauss_blocks,
+                fast_path_tags.join(",")
+            ));
+            let reduced_target = Stage0ReducedTarget { graph: red };
+            run_cascade_core(&reduced_target, cfg, &budget, None, clock, diag)
+        }
+    } else {
+        if cfg.output_contract != OutputContract::IndependentBatch {
+            return decline(
+                budget.used(),
+                format!(
+                    "Stage-0 declined: output_contract {:?} != IndependentBatch",
+                    cfg.output_contract
+                ),
+                false,
+            );
+        }
+        if cfg.force_kernel == Some(CascadeKernel::SqueezeRejection1D) {
+            return decline(
+                budget.used(),
+                "Stage-0 declined: force_kernel SqueezeRejection1D not structurally applicable"
+                    .to_owned(),
+                false,
+            );
+        }
+        diag.notes.push(format!(
+            "Stage-0 exact GaussianMarginal collapse active: dim={}->{} elim={} blocks={} fast_paths={}",
+            full_dim,
+            red_dim,
+            elim_dim,
+            n_gauss_blocks,
+            fast_path_tags.join(",")
+        ));
+        let reduced_target = Stage0ReducedTarget { graph: red };
+        run_cascade_core(&reduced_target, cfg, &budget, None, clock, diag)
+    };
     let spent_so_far = budget.used().max(diag.total_evals);
     if abstain_reason.is_some() || red_chains.is_empty() || red_chains.iter().any(|ch| ch.len() < 2)
     {
@@ -3581,10 +3813,67 @@ fn try_run_stage0_gaussian_collapse(
     diag.n_chains = full_chains.len();
     diag.draws_per_chain = full_chains.first().map_or(0, Vec::len);
 
+    let integral_estimate = if cfg.output_contract == OutputContract::IntegralEstimate
+        && let Some((enc, graph_log_offset, exact_norm)) = stage0_squeeze_enclosure
+    {
+        let total_n = full_chains.iter().map(Vec::len).sum::<usize>();
+        let nf = total_n.max(1) as f64;
+        let mut mean_estimate = vec![0.0_f64; full_dim];
+        let mut second_moment_estimate = vec![0.0_f64; full_dim];
+        for ch in &full_chains {
+            for draw in ch {
+                for j in 0..full_dim {
+                    mean_estimate[j] += draw[j];
+                    second_moment_estimate[j] += draw[j] * draw[j];
+                }
+            }
+        }
+        let mut mean_mcse = vec![0.0_f64; full_dim];
+        for j in 0..full_dim {
+            mean_estimate[j] /= nf;
+            second_moment_estimate[j] /= nf;
+            let var = (second_moment_estimate[j] - mean_estimate[j] * mean_estimate[j]).max(0.0);
+            mean_mcse[j] = (var / nf).sqrt();
+        }
+        let log_z_lb = if graph_log_offset == 0.0 {
+            enc.log_z_lb
+        } else {
+            (enc.log_z_lb + graph_log_offset).next_down()
+        };
+        let log_z_ub = if graph_log_offset == 0.0 {
+            enc.log_z_ub
+        } else {
+            (enc.log_z_ub + graph_log_offset).next_up()
+        };
+        let log_z_hat = enc
+            .log_z_point
+            .map_or(0.5 * (log_z_lb + log_z_ub), |p| p + graph_log_offset);
+        Some(IntegralEstimateSummary {
+            normalization_provenance: compiled.normalization(),
+            is_absolute_evidence: exact_norm,
+            absolute_log_z_hat: exact_norm.then_some(log_z_hat),
+            log_z_lb: exact_norm.then_some(log_z_lb),
+            log_z_ub: exact_norm.then_some(log_z_ub),
+            log_z_hat,
+            log_z_mcse: 0.0,
+            mean_estimate,
+            mean_mcse,
+            second_moment_estimate,
+            kish_ess: nf,
+            psis_khat: 0.0,
+            defensive_alpha: 0.0,
+            n_replicates: full_chains.len(),
+            points_per_replicate: full_chains.first().map_or(0, Vec::len),
+            total_evals: spent_so_far,
+        })
+    } else {
+        None
+    };
+
     Stage0Outcome::Completed(Box::new(CascadeOutput {
         chains: full_chains,
         log_weights,
-        integral_estimate: None,
+        integral_estimate,
         abstained: false,
         abstain_reason: None,
         diagnostics: diag,

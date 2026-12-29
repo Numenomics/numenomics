@@ -28,6 +28,9 @@ pub(super) struct CenteredStats {
     scatter: f64,
     /// Log-scale sum `D = ∑ ln s_i`.
     log_scale: f64,
+    /// Exact observation scale `s_0` when `count == 1` (`0.0` otherwise), preserving bit-exact
+    /// `sigma_g` without an `exp(ln(sigma))` round-trip for 1-observation groups.
+    single_sd: f64,
 }
 
 /// Marginal log-density of one group and its partials.
@@ -55,6 +58,9 @@ impl CenteredStats {
         }
         if self.count == 0 {
             self.anchor = y;
+            self.single_sd = sd;
+        } else {
+            self.single_sd = 0.0;
         }
         let delta = (y - self.anchor) - self.offset;
         let frac = w / weight;
@@ -80,6 +86,30 @@ impl CenteredStats {
     #[allow(clippy::cast_precision_loss)]
     const fn n(&self) -> f64 {
         self.count as f64
+    }
+
+    pub(super) const fn count(&self) -> usize {
+        self.count
+    }
+
+    pub(super) const fn weight(&self) -> f64 {
+        self.weight
+    }
+
+    pub(super) fn y_bar(&self) -> f64 {
+        self.anchor + self.offset
+    }
+
+    pub(super) const fn scatter(&self) -> f64 {
+        self.scatter
+    }
+
+    pub(super) const fn log_scale(&self) -> f64 {
+        self.log_scale
+    }
+
+    pub(super) fn exact_single_sd(&self) -> Option<f64> {
+        (self.count == 1 && self.scatter == 0.0 && self.single_sd > 0.0).then_some(self.single_sd)
     }
 
     /// `∑ ln normal(y_i | mu, sigma s_i)` and its partials in `mu` and `sigma`.

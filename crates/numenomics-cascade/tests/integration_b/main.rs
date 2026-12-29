@@ -5,6 +5,7 @@ mod fisher_spectral_damping;
 mod heavy_tail_ablation;
 mod schur_sparse_takahashi;
 mod scout_mode_loss;
+mod squeeze_rejection_1d;
 mod track1b_sampling_parity;
 mod warmup_divergence_guards;
 mod win24_v08_envelope_and_sym_metric;
