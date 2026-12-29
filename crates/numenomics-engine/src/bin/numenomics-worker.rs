@@ -1632,6 +1632,11 @@ fn run_bridgestan_mode(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                 "NUMENOMICS_V06_GROUP_WHITENING",
                 default_cfg.enable_group_whitening,
             ),
+            enable_sv_transport: env_bool_alias(
+                "NUMENOMICS_CASCADE_SV_TRANSPORT",
+                "NUMENOMICS_V06_SV_TRANSPORT",
+                default_cfg.enable_sv_transport,
+            ),
             enable_whitebox_schur: env_bool_alias(
                 "NUMENOMICS_CASCADE_SCHUR",
                 "NUMENOMICS_V06_SCHUR",

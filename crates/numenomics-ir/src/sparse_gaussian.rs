@@ -166,7 +166,8 @@ pub fn takahashi_selected_inverse(
 }
 
 /// Reusable scratch buffers for [`SparseGaussianPlan`] factorization, selected inverse,
-/// `log_marginal`, and `log_marginal_vjp` (zero per-call heap allocations once warm).
+/// `log_marginal`, `log_marginal_vjp`, `transport`, and `transport_vjp` (zero per-call heap
+/// allocations once warm).
 #[derive(Clone, Debug, Default)]
 pub struct SparseGaussianWorkspace {
     /// Lower-triangular simplicial Cholesky values `L` (`len >= l_nnz`).
@@ -175,6 +176,10 @@ pub struct SparseGaussianWorkspace {
     pub z_vals: Vec<f64>,
     /// Conditional mode / solution `w* = H^{-1} h` (`len >= dim`).
     pub w_star: Vec<f64>,
+    /// Reusable vector scratch (`len >= dim`) for triangular transport forward/VJP solves.
+    pub rhs: Vec<f64>,
+    /// Reusable lower-CSC adjoint scratch (`len >= l_nnz`) for reverse-mode Cholesky VJP.
+    pub l_adj: Vec<f64>,
 }
 
 impl SparseGaussianWorkspace {
@@ -185,20 +190,29 @@ impl SparseGaussianWorkspace {
             l_vals: vec![0.0; plan.l_nnz()],
             z_vals: vec![0.0; plan.l_nnz()],
             w_star: vec![0.0; plan.dim()],
+            rhs: vec![0.0; plan.dim()],
+            l_adj: vec![0.0; plan.l_nnz()],
         }
     }
 
     /// Ensure buffers are at least large enough for `plan`.
     pub fn ensure_for(&mut self, plan: &SparseGaussianPlan) {
         let l_nnz = plan.l_nnz();
+        let dim = plan.dim();
         if self.l_vals.len() < l_nnz {
             self.l_vals.resize(l_nnz, 0.0);
         }
         if self.z_vals.len() < l_nnz {
             self.z_vals.resize(l_nnz, 0.0);
         }
-        if self.w_star.len() < plan.dim() {
-            self.w_star.resize(plan.dim(), 0.0);
+        if self.w_star.len() < dim {
+            self.w_star.resize(dim, 0.0);
+        }
+        if self.rhs.len() < dim {
+            self.rhs.resize(dim, 0.0);
+        }
+        if self.l_adj.len() < l_nnz {
+            self.l_adj.resize(l_nnz, 0.0);
         }
     }
 }
@@ -387,6 +401,31 @@ impl SparseGaussianPlan {
             a_to_l_pos,
             a_is_offdiag,
         })
+    }
+
+    /// Construct the exact zero-fill tridiagonal (`bandwidth = 1`) [`SparseGaussianPlan`]
+    /// for a chain of length `dim >= 1`.
+    ///
+    /// Lower-triangular CSC entries are stored in column order: for `j < dim - 1`, slot `2*j`
+    /// is diagonal `(j, j)` and slot `2*j + 1` is subdiagonal `(j + 1, j)`; for `j = dim - 1`,
+    /// slot `2*(dim - 1)` is diagonal `(dim - 1, dim - 1)`.
+    #[must_use]
+    pub fn tridiagonal(dim: usize) -> Option<Self> {
+        if dim == 0 {
+            return None;
+        }
+        let mut pairs = Vec::with_capacity(2 * dim - 1);
+        for i in 0..dim {
+            pairs.push((i, i));
+            if i + 1 < dim {
+                pairs.push((i + 1, i));
+            }
+        }
+        let plan = Self::try_new(dim, &pairs)?;
+        if !plan.is_banded(1) || plan.l_nnz() != plan.a_nnz() {
+            return None;
+        }
+        Some(plan)
     }
 
     /// Matrix dimension `b`.
@@ -728,6 +767,712 @@ impl SparseGaussianPlan {
             None
         }
     }
+
+    /// Exact reverse-mode VJP of simplicial Cholesky `A = L L^T` in place on `s_buf[..l_nnz]`.
+    ///
+    /// On entry, `s_buf[..l_nnz]` holds the upstream adjoints `∂f/∂L` on `L`'s lower-CSC pattern.
+    /// On return, `s_buf[..l_nnz]` is overwritten with intermediate adjoints and `d_a_lower_out[k]`
+    /// is incremented by `∂f/∂a_lower[k]` for each stored lower-triangular input entry `k`
+    /// (treating each off-diagonal `a_lower[k]` as symmetric across `(r, c)` and `(c, r)`).
+    ///
+    /// Zero heap allocations; returns `false` if buffers are undersized or any pivot / value is
+    /// non-positive or non-finite.
+    #[must_use]
+    pub fn factor_llt_vjp_in_place(
+        &self,
+        l_vals: &[f64],
+        s_buf: &mut [f64],
+        d_a_lower_out: &mut [f64],
+    ) -> bool {
+        let a_nnz = self.a_nnz();
+        let l_nnz = self.l_nnz();
+        if l_vals.len() < l_nnz || s_buf.len() < l_nnz || d_a_lower_out.len() < a_nnz {
+            return false;
+        }
+        if !simd::all_finite(&l_vals[..l_nnz]) || !simd::all_finite(&s_buf[..l_nnz]) {
+            return false;
+        }
+        let l_nnz_u32 = u32::try_from(l_nnz).ok();
+        let s = &mut s_buf[..l_nnz];
+
+        for k in (0..self.dim).rev() {
+            let k_start = self.l_col_ptr[k];
+            let k_end = self.l_col_ptr[k + 1];
+            if let Some(nnz32) = l_nnz_u32 {
+                let (Ok(s32), Ok(e32)) = (u32::try_from(k_start), u32::try_from(k_end)) else {
+                    return false;
+                };
+                if v09_csc_col_span_valid(s32, e32, nnz32) != 1 {
+                    return false;
+                }
+            } else if k_start >= k_end || k_end > l_nnz {
+                return false;
+            }
+            let l_kk = l_vals[k_start];
+            if !(l_kk > 0.0) || !l_kk.is_finite() {
+                return false;
+            }
+
+            // Reverse of trailing rank-1 update: `a_next[ptr] = a_cur[ptr] - l[pb] * l[pa]`.
+            for pa in (k_start + 1)..k_end {
+                let col_j = self.l_row_idx[pa];
+                let l_jk = l_vals[pa];
+                let mut ptr = self.l_col_ptr[col_j];
+                let c_end = self.l_col_ptr[col_j + 1];
+                for pb in pa..k_end {
+                    let r_b = self.l_row_idx[pb];
+                    while ptr < c_end && self.l_row_idx[ptr] < r_b {
+                        ptr += 1;
+                    }
+                    if ptr >= c_end || self.l_row_idx[ptr] != r_b {
+                        return false;
+                    }
+                    let g = s[ptr];
+                    if pb == pa {
+                        s[pa] -= 2.0 * g * l_jk;
+                    } else {
+                        s[pb] -= g * l_jk;
+                        s[pa] -= g * l_vals[pb];
+                    }
+                    ptr += 1;
+                }
+            }
+
+            // Reverse of off-diagonal scaling `l[p] = a_cur[p] / l_kk` and pivot `sqrt`.
+            let inv_l_kk = l_kk.recip();
+            let mut s_diag = s[k_start];
+            for p in (k_start + 1)..k_end {
+                let sp = s[p];
+                s_diag -= sp * l_vals[p] * inv_l_kk;
+                s[p] = sp * inv_l_kk;
+            }
+            s[k_start] = 0.5 * s_diag * inv_l_kk;
+        }
+
+        for k in 0..a_nnz {
+            d_a_lower_out[k] += s[self.a_to_l_pos[k]];
+        }
+        simd::all_finite(&d_a_lower_out[..a_nnz])
+    }
+
+    /// Exact reverse-mode VJP of [`Self::factor_llt_into`], copying `d_l_vals[..l_nnz]` into
+    /// scratch `s_buf[..l_nnz]` and accumulating into `d_a_lower_out[..a_nnz]`.
+    #[must_use]
+    pub fn factor_llt_vjp_into(
+        &self,
+        l_vals: &[f64],
+        d_l_vals: &[f64],
+        s_buf: &mut [f64],
+        d_a_lower_out: &mut [f64],
+    ) -> bool {
+        let l_nnz = self.l_nnz();
+        if d_l_vals.len() < l_nnz || s_buf.len() < l_nnz {
+            return false;
+        }
+        s_buf[..l_nnz].copy_from_slice(&d_l_vals[..l_nnz]);
+        self.factor_llt_vjp_in_place(l_vals, s_buf, d_a_lower_out)
+    }
+
+    /// Exact sparse triangular transport from a pre-factored lower-triangular CSC factor `L`:
+    ///
+    /// `x = L^{-T} (v + u)`, with exact log-Jacobian `log |det dx/du| = -∑_{i=0}^{n-1} ln(L_{ii})`
+    /// (formally proved in `Cascade.Transforms.SparseGaussian.map_backSolve_joint`).
+    ///
+    /// Returns `None` (fail-closed) if any buffer is undersized, any input/output is non-finite,
+    /// any CSC span fails `v09_csc_col_span_valid`, or any diagonal `L_{ii} <= 0`.
+    #[must_use]
+    pub fn transport_from_l(
+        &self,
+        l_vals: &[f64],
+        v: &[f64],
+        u: &[f64],
+        x_out: &mut [f64],
+    ) -> Option<f64> {
+        let l_nnz = self.l_nnz();
+        if l_vals.len() < l_nnz
+            || v.len() < self.dim
+            || u.len() < self.dim
+            || x_out.len() < self.dim
+        {
+            return None;
+        }
+        if !simd::all_finite(&l_vals[..l_nnz])
+            || !simd::all_finite(&v[..self.dim])
+            || !simd::all_finite(&u[..self.dim])
+        {
+            return None;
+        }
+        let l_nnz_u32 = u32::try_from(l_nnz).ok();
+        let mut sum_log_diag = 0.0_f64;
+        for j in 0..self.dim {
+            let start = self.l_col_ptr[j];
+            let end = self.l_col_ptr[j + 1];
+            if let Some(nnz32) = l_nnz_u32 {
+                let (Ok(s32), Ok(e32)) = (u32::try_from(start), u32::try_from(end)) else {
+                    return None;
+                };
+                if v09_csc_col_span_valid(s32, e32, nnz32) != 1 {
+                    return None;
+                }
+            } else if start >= end || end > l_nnz {
+                return None;
+            }
+            let l_jj = l_vals[start];
+            if !(l_jj > 0.0) || !l_jj.is_finite() {
+                return None;
+            }
+            sum_log_diag += l_jj.ln();
+            x_out[j] = v[j] + u[j];
+        }
+        if !self.solve_lower_transpose_in_place(l_vals, x_out) {
+            return None;
+        }
+        let log_jac = -sum_log_diag;
+        if log_jac.is_finite() {
+            Some(log_jac)
+        } else {
+            None
+        }
+    }
+
+    /// Exact inverse of [`Self::transport_from_l`]: given `(L, v, x)`, computes
+    /// `u = L^T x - v` into `u_out[..dim]` and returns the forward log-Jacobian
+    /// `-∑_{i=0}^{n-1} ln(L_{ii})`.
+    #[must_use]
+    pub fn inverse_transport_from_l(
+        &self,
+        l_vals: &[f64],
+        v: &[f64],
+        x: &[f64],
+        u_out: &mut [f64],
+    ) -> Option<f64> {
+        let l_nnz = self.l_nnz();
+        if l_vals.len() < l_nnz
+            || v.len() < self.dim
+            || x.len() < self.dim
+            || u_out.len() < self.dim
+        {
+            return None;
+        }
+        if !simd::all_finite(&l_vals[..l_nnz])
+            || !simd::all_finite(&v[..self.dim])
+            || !simd::all_finite(&x[..self.dim])
+        {
+            return None;
+        }
+        let mut sum_log_diag = 0.0_f64;
+        for j in 0..self.dim {
+            let start = self.l_col_ptr[j];
+            let end = self.l_col_ptr[j + 1];
+            let l_jj = l_vals[start];
+            if !(l_jj > 0.0) || !l_jj.is_finite() {
+                return None;
+            }
+            sum_log_diag += l_jj.ln();
+            let mut acc = 0.0_f64;
+            for p in start..end {
+                acc += l_vals[p] * x[self.l_row_idx[p]];
+            }
+            let uj = acc - v[j];
+            if !uj.is_finite() {
+                return None;
+            }
+            u_out[j] = uj;
+        }
+        let log_jac = -sum_log_diag;
+        if log_jac.is_finite() {
+            Some(log_jac)
+        } else {
+            None
+        }
+    }
+
+    /// Zero-allocation forward pass of [`Self::transport`] writing `L` into `l_vals_out[..l_nnz]`
+    /// and `x = L^{-T} (v + u)` into `x_out[..dim]`, returning exact log-Jacobian
+    /// `-∑_{i=0}^{n-1} ln(L_{ii})`.
+    #[must_use]
+    pub fn transport_forward_into_slices(
+        &self,
+        a_lower_vals: &[f64],
+        v: &[f64],
+        u: &[f64],
+        l_vals_out: &mut [f64],
+        x_out: &mut [f64],
+    ) -> Option<f64> {
+        if v.len() < self.dim
+            || u.len() < self.dim
+            || x_out.len() < self.dim
+            || !simd::all_finite(&v[..self.dim])
+            || !simd::all_finite(&u[..self.dim])
+        {
+            return None;
+        }
+        let log_det = self.factor_llt_into(a_lower_vals, l_vals_out)?;
+        for i in 0..self.dim {
+            x_out[i] = v[i] + u[i];
+        }
+        if !self.solve_lower_transpose_in_place(l_vals_out, x_out) {
+            return None;
+        }
+        let log_jac = -0.5 * log_det;
+        if log_jac.is_finite() {
+            Some(log_jac)
+        } else {
+            None
+        }
+    }
+
+    /// Factor `Q = L L^T` into `ws.l_vals`, solve `x = L^{-T} (v + u)` into `x_out[..dim]`, and
+    /// return exact log-Jacobian `-∑_{i=0}^{n-1} ln(L_{ii})`.
+    #[must_use]
+    pub fn transport(
+        &self,
+        a_lower_vals: &[f64],
+        v: &[f64],
+        u: &[f64],
+        ws: &mut SparseGaussianWorkspace,
+        x_out: &mut [f64],
+    ) -> Option<f64> {
+        ws.ensure_for(self);
+        self.transport_forward_into_slices(a_lower_vals, v, u, &mut ws.l_vals, x_out)
+    }
+
+    /// Exact reverse-mode VJP of [`Self::transport_from_l`] with respect to `(l_vals, v, u)`.
+    ///
+    /// Given cached primal factor `l_vals`, primal output `x = L^{-T}(v + u)`, and upstream
+    /// adjoints `(g_x, g_log_jac)`, accumulates:
+    /// - `w = L^{-1} g_x` (stored in `w_buf[..dim]`, zero heap allocations)
+    /// - `d_v_out[j] += w[j]`
+    /// - `d_u_out[j] += w[j]`
+    /// - `d_l_out[p] += -w[j] * x[row_idx[p]]` (plus `-g_log_jac / L_{jj}` on diagonals `row == j`)
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn transport_from_l_vjp(
+        &self,
+        l_vals: &[f64],
+        x: &[f64],
+        g_x: &[f64],
+        g_log_jac: f64,
+        w_buf: &mut [f64],
+        d_l_out: &mut [f64],
+        d_v_out: &mut [f64],
+        d_u_out: &mut [f64],
+    ) -> bool {
+        let l_nnz = self.l_nnz();
+        if !g_log_jac.is_finite()
+            || l_vals.len() < l_nnz
+            || x.len() < self.dim
+            || g_x.len() < self.dim
+            || w_buf.len() < self.dim
+            || d_l_out.len() < l_nnz
+            || d_v_out.len() < self.dim
+            || d_u_out.len() < self.dim
+        {
+            return false;
+        }
+        if !simd::all_finite(&l_vals[..l_nnz])
+            || !simd::all_finite(&x[..self.dim])
+            || !simd::all_finite(&g_x[..self.dim])
+        {
+            return false;
+        }
+
+        w_buf[..self.dim].copy_from_slice(&g_x[..self.dim]);
+        if !self.solve_lower_in_place(l_vals, w_buf) {
+            return false;
+        }
+
+        for j in 0..self.dim {
+            let w_j = w_buf[j];
+            d_v_out[j] += w_j;
+            d_u_out[j] += w_j;
+
+            let start = self.l_col_ptr[j];
+            let end = self.l_col_ptr[j + 1];
+            let l_jj = l_vals[start];
+            if !(l_jj > 0.0) || !l_jj.is_finite() {
+                return false;
+            }
+            d_l_out[start] += -w_j * x[j] - g_log_jac / l_jj;
+            for p in (start + 1)..end {
+                let row = self.l_row_idx[p];
+                d_l_out[p] += -w_j * x[row];
+            }
+        }
+
+        simd::all_finite(&d_l_out[..l_nnz])
+            && simd::all_finite(&d_v_out[..self.dim])
+            && simd::all_finite(&d_u_out[..self.dim])
+    }
+
+    /// Zero-allocation reverse-mode VJP of [`Self::transport`] from cached `(l_vals, x)`
+    /// back through sparse Cholesky into `(d_a_lower_out, d_v_out, d_u_out)`.
+    ///
+    /// Uses `s_buf[..l_nnz]` and `w_buf[..dim]` as caller-owned scratch.
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn transport_vjp_from_l_into_slices(
+        &self,
+        l_vals: &[f64],
+        x: &[f64],
+        g_x: &[f64],
+        g_log_jac: f64,
+        s_buf: &mut [f64],
+        w_buf: &mut [f64],
+        d_a_lower_out: &mut [f64],
+        d_v_out: &mut [f64],
+        d_u_out: &mut [f64],
+    ) -> bool {
+        let l_nnz = self.l_nnz();
+        if s_buf.len() < l_nnz {
+            return false;
+        }
+        s_buf[..l_nnz].fill(0.0);
+        if !self.transport_from_l_vjp(l_vals, x, g_x, g_log_jac, w_buf, s_buf, d_v_out, d_u_out) {
+            return false;
+        }
+        self.factor_llt_vjp_in_place(l_vals, s_buf, d_a_lower_out)
+    }
+
+    /// Evaluate [`Self::transport`] and accumulate its exact reverse-mode VJP with respect to
+    /// `(a_lower_vals, v, u)` into `(d_a_lower_out, d_v_out, d_u_out)`.
+    ///
+    /// Populates `ws.l_vals` and `x_out[..dim]`, returning exact `log_jac = -∑ ln(L_{ii})`.
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn transport_vjp(
+        &self,
+        a_lower_vals: &[f64],
+        v: &[f64],
+        u: &[f64],
+        g_x: &[f64],
+        g_log_jac: f64,
+        ws: &mut SparseGaussianWorkspace,
+        x_out: &mut [f64],
+        d_a_lower_out: &mut [f64],
+        d_v_out: &mut [f64],
+        d_u_out: &mut [f64],
+    ) -> Option<f64> {
+        let log_jac = self.transport(a_lower_vals, v, u, ws, x_out)?;
+        if !self.transport_vjp_from_l_into_slices(
+            &ws.l_vals,
+            x_out,
+            g_x,
+            g_log_jac,
+            &mut ws.l_adj,
+            &mut ws.rhs,
+            d_a_lower_out,
+            d_v_out,
+            d_u_out,
+        ) {
+            return None;
+        }
+        Some(log_jac)
+    }
+}
+
+/// Populate the lower-triangular CSC entries of the stationary stochastic-volatility precision
+/// matrix `Q(φ, σ) = B_φ^T B_φ + σ^2 diag(D)` (proved strictly SPD for `|φ| < 1`, `D >= 0` in
+/// `Cascade.Transforms.SparseGaussian.svPrecision_posDef`).
+///
+/// Never forms `σ^{-2}`: as `σ → 0` (including `σ = e^{-40}`), `σ^2 D → 0` smoothly and `Q`
+/// remains strictly positive definite (`Q → B_φ^T B_φ ≻ 0`).
+///
+/// Returns `false` (fail-closed) if `plan` is not a valid tridiagonal plan, `|φ| >= 1`, `σ < 0`,
+/// any `obs_prec[i] < 0`, or any input is non-finite.
+#[must_use]
+pub fn sv_precision_fill(
+    plan: &SparseGaussianPlan,
+    phi: f64,
+    sigma: f64,
+    obs_prec: &[f64],
+    a_lower_out: &mut [f64],
+) -> bool {
+    let dim = plan.dim();
+    if dim == 0
+        || obs_prec.len() != dim
+        || a_lower_out.len() < plan.a_nnz()
+        || !plan.is_banded(1)
+        || plan.a_nnz() != 2 * dim - 1
+    {
+        return false;
+    }
+    if !phi.is_finite() || !(phi.abs() < 1.0) || !sigma.is_finite() || sigma < 0.0 {
+        return false;
+    }
+    if obs_prec.iter().any(|&d| !d.is_finite() || d < 0.0) {
+        return false;
+    }
+    let sigma2 = sigma * sigma;
+    if !sigma2.is_finite() {
+        return false;
+    }
+
+    if dim == 1 {
+        let diag = (1.0 - phi) * (1.0 + phi) + sigma2 * obs_prec[0];
+        if !(diag > 0.0) || !diag.is_finite() {
+            return false;
+        }
+        a_lower_out[plan.a_col_ptr()[0]] = diag;
+        return true;
+    }
+
+    let phi2 = phi * phi;
+    for col in 0..dim {
+        let start = plan.a_col_ptr()[col];
+        let end = plan.a_col_ptr()[col + 1];
+        let expected_len = if col + 1 < dim { 2 } else { 1 };
+        if end - start != expected_len || plan.a_row_idx()[start] != col {
+            return false;
+        }
+        let base_diag = if col == 0 || col + 1 == dim {
+            1.0
+        } else {
+            1.0 + phi2
+        };
+        let diag = base_diag + sigma2 * obs_prec[col];
+        if !(diag > 0.0) || !diag.is_finite() {
+            return false;
+        }
+        a_lower_out[start] = diag;
+        if col + 1 < dim {
+            if plan.a_row_idx()[start + 1] != col + 1 {
+                return false;
+            }
+            a_lower_out[start + 1] = -phi;
+        }
+    }
+    true
+}
+
+/// Exact reverse-mode VJP of [`sv_precision_fill`] returning `(d_phi, d_sigma)` given upstream
+/// adjoints `d_a_lower[..a_nnz]` with respect to the stored lower-triangular CSC entries of `Q`.
+///
+/// Completely smooth and finite down to `σ = e^{-40}` (never divides by `σ`).
+#[must_use]
+pub fn sv_precision_vjp(
+    plan: &SparseGaussianPlan,
+    phi: f64,
+    sigma: f64,
+    obs_prec: &[f64],
+    d_a_lower: &[f64],
+) -> Option<(f64, f64)> {
+    let dim = plan.dim();
+    if dim == 0
+        || obs_prec.len() != dim
+        || d_a_lower.len() < plan.a_nnz()
+        || !plan.is_banded(1)
+        || plan.a_nnz() != 2 * dim - 1
+    {
+        return None;
+    }
+    if !phi.is_finite()
+        || !(phi.abs() < 1.0)
+        || !sigma.is_finite()
+        || sigma < 0.0
+        || !simd::all_finite(&d_a_lower[..plan.a_nnz()])
+    {
+        return None;
+    }
+
+    if dim == 1 {
+        let g0 = d_a_lower[plan.a_col_ptr()[0]];
+        let d_phi = -2.0 * phi * g0;
+        let d_sigma = 2.0 * sigma * obs_prec[0] * g0;
+        return (d_phi.is_finite() && d_sigma.is_finite()).then_some((d_phi, d_sigma));
+    }
+
+    let mut d_phi = 0.0_f64;
+    let mut d_sigma_sum = 0.0_f64;
+    for col in 0..dim {
+        let start = plan.a_col_ptr()[col];
+        let g_diag = d_a_lower[start];
+        if col > 0 && col + 1 < dim {
+            d_phi += 2.0 * phi * g_diag;
+        }
+        d_sigma_sum += obs_prec[col] * g_diag;
+        if col + 1 < dim {
+            d_phi -= d_a_lower[start + 1];
+        }
+    }
+    let d_sigma = 2.0 * sigma * d_sigma_sum;
+    (d_phi.is_finite() && d_sigma.is_finite()).then_some((d_phi, d_sigma))
+}
+
+/// Apply the lower-bidiagonal stationary AR(1) innovations operator `y = B_φ x`:
+/// - `y[0] = sqrt(1 - φ^2) * x[0]`
+/// - `y[t] = x[t] - φ * x[t - 1]` for `t >= 1`
+///
+/// Returns `Some(log det B_φ) = Some(0.5 * ln(1 - φ^2))`, or `None` if `|φ| >= 1` or non-finite.
+#[must_use]
+pub fn sv_apply_innovations(phi: f64, x: &[f64], out: &mut [f64]) -> Option<f64> {
+    let n = x.len();
+    if n == 0 || out.len() < n || !phi.is_finite() || !(phi.abs() < 1.0) || !simd::all_finite(x) {
+        return None;
+    }
+    let one_minus_phi2 = (1.0 - phi) * (1.0 + phi);
+    let s0 = one_minus_phi2.sqrt();
+    if !(s0 > 0.0) || !s0.is_finite() {
+        return None;
+    }
+    out[0] = s0 * x[0];
+    for t in 1..n {
+        out[t] = x[t] - phi * x[t - 1];
+    }
+    let log_det = s0.ln();
+    (log_det.is_finite() && simd::all_finite(&out[..n])).then_some(log_det)
+}
+
+/// Exact inverse of [`sv_apply_innovations`]: solve `B_φ x = y` for `x` in `O(n)` time,
+/// returning `Some(log det B_φ) = Some(0.5 * ln(1 - φ^2))`.
+#[must_use]
+pub fn sv_solve_innovations(phi: f64, y: &[f64], x_out: &mut [f64]) -> Option<f64> {
+    let n = y.len();
+    if n == 0 || x_out.len() < n || !phi.is_finite() || !(phi.abs() < 1.0) || !simd::all_finite(y) {
+        return None;
+    }
+    let one_minus_phi2 = (1.0 - phi) * (1.0 + phi);
+    let s0 = one_minus_phi2.sqrt();
+    if !(s0 > 0.0) || !s0.is_finite() {
+        return None;
+    }
+    x_out[0] = y[0] / s0;
+    for t in 1..n {
+        x_out[t] = y[t] + phi * x_out[t - 1];
+    }
+    let log_det = s0.ln();
+    (log_det.is_finite() && simd::all_finite(&x_out[..n])).then_some(log_det)
+}
+
+/// Exact reverse-mode VJP of [`sv_apply_innovations`] with respect to `(phi, x)`.
+///
+/// Accumulates `g_x_out[..n]` and returns `Some(d_phi)` given upstream adjoints `(g_y, g_log_det)`.
+#[must_use]
+pub fn sv_apply_innovations_vjp(
+    phi: f64,
+    x: &[f64],
+    g_y: &[f64],
+    g_log_det: f64,
+    g_x_out: &mut [f64],
+) -> Option<f64> {
+    let n = x.len();
+    if n == 0
+        || g_y.len() < n
+        || g_x_out.len() < n
+        || !phi.is_finite()
+        || !(phi.abs() < 1.0)
+        || !g_log_det.is_finite()
+        || !simd::all_finite(x)
+        || !simd::all_finite(&g_y[..n])
+    {
+        return None;
+    }
+    let one_minus_phi2 = (1.0 - phi) * (1.0 + phi);
+    let s0 = one_minus_phi2.sqrt();
+    if !(s0 > 0.0) || !s0.is_finite() {
+        return None;
+    }
+    g_x_out[0] += s0 * g_y[0];
+    let mut d_phi = -(phi / s0) * g_y[0] * x[0] - (phi / one_minus_phi2) * g_log_det;
+    for t in 1..n {
+        let g = g_y[t];
+        g_x_out[t] += g;
+        g_x_out[t - 1] -= phi * g;
+        d_phi -= g * x[t - 1];
+    }
+    (d_phi.is_finite() && simd::all_finite(&g_x_out[..n])).then_some(d_phi)
+}
+
+/// Fit a frozen Stage-0 second-order Laplace observation quadratic `(D, b)` for stochastic
+/// volatility observations `y[t] ~ normal(0, exp(0.5 * h[t]))` (`T >= 4`), using zero target
+/// evaluations.
+///
+/// Around a smooth MAP trajectory `h_hat` solved via damped tridiagonal Newton under a mild
+/// stationary AR(1) prior (`phi_0 = 0.90`, `sigma_0 = 0.30`, `mu_0 = mean(ln(max(y^2, 1e-8))) +
+/// 1.2703628454614782`), expands `log p(y_t | h_t) = -0.5 * h_t - 0.5 * y_t^2 * exp(-h_t)` as:
+/// - `D_t = 0.5 * y_t^2 * exp(-h_hat_t) >= 0` (exact local curvature, clamped to `[0, 20]`)
+/// - `b_t = D_t * (h_hat_t + 1.0) - 0.5` (exact local linear term so `b_t - D_t * h_hat_t = g_t`)
+///
+/// Any finite `(D, b)` with `D >= 0` defines an exact, globally invertible `SparseGaussian`
+/// diffeomorphism (`svPrecision_posDef` + `map_backSolve_joint`); this Laplace choice places
+/// the transport mode and local curvature right on the SV posterior ridge before warmup starts.
+#[must_use]
+pub fn fit_sv_laplace_obs_quadratic(y: &[f64]) -> Option<(Vec<f64>, Vec<f64>)> {
+    let t_len = y.len();
+    if t_len < 4 || !simd::all_finite(y) {
+        return None;
+    }
+    let plan = SparseGaussianPlan::tridiagonal(t_len)?;
+    let mut ws = SparseGaussianWorkspace::for_plan(&plan);
+
+    // E[ln(Z^2)] = -gamma - ln(2) ≈ -1.2703628454614782 for Z ~ N(0, 1).
+    const NEG_E_LOG_CHI2_1: f64 = 1.270_362_845_461_478_2;
+    let mut mu0_sum = 0.0_f64;
+    for &yt in y {
+        let y2 = (yt * yt).max(1e-8);
+        mu0_sum += y2.ln() + NEG_E_LOG_CHI2_1;
+    }
+    let mu0 = (mu0_sum / (t_len as f64)).clamp(-20.0, 20.0);
+    let phi0 = 0.90_f64;
+    let sigma0 = 0.30_f64;
+    let sigma0_sq = sigma0 * sigma0;
+
+    let mut h_hat = vec![mu0; t_len];
+    let mut d_vec = vec![0.5_f64; t_len];
+    let mut b_vec = vec![0.0_f64; t_len];
+    let mut q_vals = vec![0.0_f64; plan.a_nnz()];
+    let mut rhs = vec![0.0_f64; t_len];
+    let mut delta = vec![0.0_f64; t_len];
+
+    for iter in 0..12usize {
+        for t in 0..t_len {
+            let y2 = y[t] * y[t];
+            let d_raw = 0.5 * y2 * (-h_hat[t]).exp();
+            let d_t = if d_raw.is_finite() && d_raw >= 0.0 {
+                d_raw.min(20.0)
+            } else {
+                0.5
+            };
+            d_vec[t] = d_t;
+            b_vec[t] = d_t * (h_hat[t] + 1.0) - 0.5;
+            rhs[t] = b_vec[t] - d_t * mu0;
+        }
+        if !sv_precision_fill(&plan, phi0, sigma0, &d_vec, &mut q_vals) {
+            return None;
+        }
+        plan.factor_llt_into(&q_vals, &mut ws.l_vals)?;
+        if !plan.solve_spd_into(&ws.l_vals, &rhs, &mut delta) {
+            return None;
+        }
+        let step_size = if iter < 3 { 0.5 } else { 1.0 };
+        let mut max_step = 0.0_f64;
+        for t in 0..t_len {
+            let target_h = (mu0 + sigma0_sq * delta[t]).clamp(-25.0, 25.0);
+            let next_h = h_hat[t] + step_size * (target_h - h_hat[t]);
+            max_step = max_step.max((next_h - h_hat[t]).abs());
+            h_hat[t] = next_h;
+        }
+        if iter >= 4 && max_step < 1e-8 {
+            break;
+        }
+    }
+
+    // Final exact Laplace expansion at the converged `h_hat`.
+    for t in 0..t_len {
+        let y2 = y[t] * y[t];
+        let d_raw = 0.5 * y2 * (-h_hat[t]).exp();
+        let d_t = if d_raw.is_finite() && d_raw >= 0.0 {
+            d_raw.min(20.0)
+        } else {
+            0.5
+        };
+        d_vec[t] = d_t;
+        b_vec[t] = d_t * (h_hat[t] + 1.0) - 0.5;
+    }
+    if !simd::all_finite(&d_vec) || !simd::all_finite(&b_vec) {
+        return None;
+    }
+    Some((d_vec, b_vec))
 }
 
 /// Decoded CPR entry mapping an original `(row, col)` entry straight to its permuted
@@ -1557,4 +2302,429 @@ fn miri_log_marginal_vjp_fd_parity() {
                 .is_none()
         );
     }
+}
+
+#[cfg(test)]
+/// 6th-order Richardson-extrapolated central finite difference (truncation `O(h^6)`).
+fn richardson_fd4(mut f: impl FnMut(f64) -> f64, x0: f64, h: f64) -> f64 {
+    let fd4 = |step: f64, f: &mut dyn FnMut(f64) -> f64| {
+        let fm2 = f(x0 - 2.0 * step);
+        let fm1 = f(x0 - step);
+        let fp1 = f(x0 + step);
+        let fp2 = f(x0 + 2.0 * step);
+        (fm2 - 8.0 * fm1 + 8.0 * fp1 - fp2) / (12.0 * step)
+    };
+    let coarse = fd4(h, &mut f);
+    let fine = fd4(0.5 * h, &mut f);
+    (16.0 * fine - coarse) / 15.0
+}
+
+#[cfg(test)]
+#[test]
+fn miri_transport_roundtrip_and_jacobian_topologies() {
+    use crate::linalg::{chol_log_det, cholesky_in_place};
+    // Verify `x = L^{-T} (v + u)`, exact inverse `u = L^T x - v`, and `log_jac == -sum ln L_ii`
+    // across tridiagonal, arrowhead, and 2x3 grid topologies (with fill-in).
+    let cases: Vec<(&str, usize, Vec<(usize, usize)>)> = vec![
+        (
+            "tridiagonal",
+            5,
+            (0..5)
+                .map(|i| (i, i))
+                .chain((0..4).map(|i| (i + 1, i)))
+                .collect(),
+        ),
+        (
+            "arrowhead",
+            5,
+            (0..5)
+                .map(|i| (i, i))
+                .chain((0..4).map(|i| (4, i)))
+                .collect(),
+        ),
+        (
+            "grid_2x3",
+            6,
+            (0..6)
+                .map(|i| (i, i))
+                .chain([(0, 1), (1, 2), (3, 4), (4, 5), (0, 3), (1, 4), (2, 5)])
+                .collect(),
+        ),
+    ];
+
+    for (name, b, pairs) in cases {
+        let plan = SparseGaussianPlan::try_new(b, &pairs).expect("valid plan");
+        let mut a_vals = vec![0.0; plan.a_nnz()];
+        for col in 0..b {
+            for p in plan.a_col_ptr()[col]..plan.a_col_ptr()[col + 1] {
+                let row = plan.a_row_idx()[p];
+                a_vals[p] = if row == col {
+                    4.8 + 0.3 * (row as f64)
+                } else {
+                    -0.38 + 0.02 * ((row + col) as f64)
+                };
+            }
+        }
+        let v: Vec<f64> = (0..b).map(|i| 0.3 * (i as f64) - 0.5).collect();
+        let u: Vec<f64> = (0..b).map(|i| -0.4 * (i as f64) + 0.7).collect();
+
+        let mut ws = SparseGaussianWorkspace::for_plan(&plan);
+        let mut x = vec![0.0; b];
+        let log_jac = plan
+            .transport(&a_vals, &v, &u, &mut ws, &mut x)
+            .expect("transport ok");
+
+        let mut dense_l = dense_from_lower_csc(&plan, &a_vals);
+        cholesky_in_place(&mut dense_l, b).expect("dense SPD");
+        let expected_lj = -0.5 * chol_log_det(&dense_l, b);
+        assert!(
+            (log_jac - expected_lj).abs() < 1e-13,
+            "{name}: log_jac {log_jac} vs {expected_lj}"
+        );
+
+        // Exact inverse roundtrip: `L^T x - v == u`.
+        let mut u_rt = vec![0.0; b];
+        let inv_lj = plan
+            .inverse_transport_from_l(&ws.l_vals, &v, &x, &mut u_rt)
+            .expect("inverse ok");
+        assert!((inv_lj - log_jac).abs() < 1e-14);
+        for i in 0..b {
+            assert!(
+                (u_rt[i] - u[i]).abs() < 1e-13,
+                "{name}: u_rt[{i}]={} vs u[{i}]={}",
+                u_rt[i],
+                u[i]
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn miri_transport_vjp_fd_parity_and_tiny_sigma() {
+    // 1. General sparse topology (2x3 grid with fill-in): exact < 1e-12 VJP w.r.t. (L, v, u)
+    //    AND w.r.t. (Q_lower, v, u) via sparse Cholesky reverse-mode VJP.
+    let b = 6usize;
+    let pairs: Vec<(usize, usize)> = (0..b)
+        .map(|i| (i, i))
+        .chain([(0, 1), (1, 2), (3, 4), (4, 5), (0, 3), (1, 4), (2, 5)])
+        .collect();
+    let plan = SparseGaussianPlan::try_new(b, &pairs).expect("grid plan");
+    let mut a_vals = vec![0.0; plan.a_nnz()];
+    for col in 0..b {
+        for p in plan.a_col_ptr()[col]..plan.a_col_ptr()[col + 1] {
+            let row = plan.a_row_idx()[p];
+            a_vals[p] = if row == col {
+                5.4 + 0.25 * (row as f64)
+            } else {
+                -0.35 + 0.02 * ((row + col) as f64)
+            };
+        }
+    }
+    let v = vec![0.3, -0.6, 0.9, -0.2, 0.5, -0.4];
+    let u = vec![-0.7, 0.4, -0.1, 0.8, -0.5, 0.6];
+    let g_x = vec![1.2, -0.8, 0.5, 0.9, -1.1, 0.3];
+    let g_lj = 1.7_f64;
+
+    let mut ws = SparseGaussianWorkspace::for_plan(&plan);
+    let mut x = vec![0.0; b];
+    let mut d_a = vec![0.0; plan.a_nnz()];
+    let mut d_v = vec![0.0; b];
+    let mut d_u = vec![0.0; b];
+    let lj = plan
+        .transport_vjp(
+            &a_vals, &v, &u, &g_x, g_lj, &mut ws, &mut x, &mut d_a, &mut d_v, &mut d_u,
+        )
+        .expect("transport_vjp ok");
+    assert!(lj.is_finite());
+
+    let scalar_obj = |a: &[f64], vv: &[f64], uu: &[f64]| -> f64 {
+        let mut w_local = SparseGaussianWorkspace::for_plan(&plan);
+        let mut x_local = vec![0.0; b];
+        let j = plan
+            .transport(a, vv, uu, &mut w_local, &mut x_local)
+            .expect("fd eval");
+        let dot: f64 = g_x.iter().zip(&x_local).map(|(g, xi)| g * xi).sum();
+        dot + g_lj * j
+    };
+
+    let h = 5e-3;
+    for p in 0..plan.a_nnz() {
+        let fd = richardson_fd4(
+            |val| {
+                let mut a_tmp = a_vals.clone();
+                a_tmp[p] = val;
+                scalar_obj(&a_tmp, &v, &u)
+            },
+            a_vals[p],
+            h,
+        );
+        assert!(
+            (d_a[p] - fd).abs() < 1e-12 * (1.0 + fd.abs()),
+            "grid d_a[{p}]: got={} fd={} diff={:.3e}",
+            d_a[p],
+            fd,
+            (d_a[p] - fd).abs()
+        );
+    }
+    for i in 0..b {
+        let fd_v = richardson_fd4(
+            |val| {
+                let mut v_tmp = v.clone();
+                v_tmp[i] = val;
+                scalar_obj(&a_vals, &v_tmp, &u)
+            },
+            v[i],
+            h,
+        );
+        assert!(
+            (d_v[i] - fd_v).abs() < 1e-12 * (1.0 + fd_v.abs()),
+            "grid d_v[{i}]: got={} fd={}",
+            d_v[i],
+            fd_v
+        );
+        let fd_u = richardson_fd4(
+            |val| {
+                let mut u_tmp = u.clone();
+                u_tmp[i] = val;
+                scalar_obj(&a_vals, &v, &u_tmp)
+            },
+            u[i],
+            h,
+        );
+        assert!(
+            (d_u[i] - fd_u).abs() < 1e-12 * (1.0 + fd_u.abs()),
+            "grid d_u[{i}]: got={} fd={}",
+            d_u[i],
+            fd_u
+        );
+    }
+
+    // Also verify `transport_from_l_vjp` directly w.r.t. `l_vals`.
+    let l_base = ws.l_vals.clone();
+    let mut w_buf = vec![0.0; b];
+    let mut d_l = vec![0.0; plan.l_nnz()];
+    let mut d_v2 = vec![0.0; b];
+    let mut d_u2 = vec![0.0; b];
+    assert!(plan.transport_from_l_vjp(
+        &l_base, &x, &g_x, g_lj, &mut w_buf, &mut d_l, &mut d_v2, &mut d_u2
+    ));
+    for p in 0..plan.l_nnz() {
+        let fd = richardson_fd4(
+            |val| {
+                let mut l_tmp = l_base.clone();
+                l_tmp[p] = val;
+                let mut x_tmp = vec![0.0; b];
+                let j = plan
+                    .transport_from_l(&l_tmp, &v, &u, &mut x_tmp)
+                    .expect("fd l");
+                g_x.iter().zip(&x_tmp).map(|(g, xi)| g * xi).sum::<f64>() + g_lj * j
+            },
+            l_base[p],
+            h,
+        );
+        assert!(
+            (d_l[p] - fd).abs() < 1e-12 * (1.0 + fd.abs()),
+            "grid d_l[{p}]: got={} fd={} diff={:.3e}",
+            d_l[p],
+            fd,
+            (d_l[p] - fd).abs()
+        );
+    }
+
+    // 2. SV tridiagonal precision `Q(phi, sigma) = B_phi^T B_phi + sigma^2 D` + innovations
+    //    `h_std = B_phi L^{-T}(v + u)`, verified at normal sigma AND extreme `sigma = exp(-40)`.
+    let t_len = 8usize;
+    let tri = SparseGaussianPlan::tridiagonal(t_len).expect("tridiag plan");
+    let obs_prec = vec![0.5, 0.0, 1.2, 0.3, 0.8, 0.0, 2.1, 0.4];
+    let v_sv: Vec<f64> = (0..t_len).map(|i| 0.15 * (i as f64) - 0.4).collect();
+    let u_sv: Vec<f64> = (0..t_len).map(|i| -0.25 * (i as f64) + 0.5).collect();
+    let g_hstd: Vec<f64> = (0..t_len).map(|i| 0.4 - 0.1 * (i as f64)).collect();
+    let g_lj_sv = 1.3_f64;
+
+    for &sigma in &[0.35_f64, 1e-6_f64, (-40.0_f64).exp()] {
+        let phi = 0.85_f64;
+        let eval_sv = |phi_in: f64, sigma_in: f64| -> (Vec<f64>, f64) {
+            let mut q_vals = vec![0.0; tri.a_nnz()];
+            assert!(sv_precision_fill(
+                &tri,
+                phi_in,
+                sigma_in,
+                &obs_prec,
+                &mut q_vals
+            ));
+            let mut w = SparseGaussianWorkspace::for_plan(&tri);
+            let mut x_tmp = vec![0.0; t_len];
+            let lj_q = tri
+                .transport(&q_vals, &v_sv, &u_sv, &mut w, &mut x_tmp)
+                .expect("sv transport finite");
+            let mut h_std = vec![0.0; t_len];
+            let lj_b = sv_apply_innovations(phi_in, &x_tmp, &mut h_std).expect("sv innovations");
+            let total_lj = lj_b + lj_q;
+            assert!(total_lj.is_finite());
+            assert!(h_std.iter().all(|v| v.is_finite()));
+            (h_std, total_lj)
+        };
+
+        // Forward + exact VJP w.r.t. (phi, sigma).
+        let mut q_vals = vec![0.0; tri.a_nnz()];
+        assert!(sv_precision_fill(&tri, phi, sigma, &obs_prec, &mut q_vals));
+        let mut w_sv = SparseGaussianWorkspace::for_plan(&tri);
+        let mut x_sv = vec![0.0; t_len];
+        let lj_q = tri
+            .transport(&q_vals, &v_sv, &u_sv, &mut w_sv, &mut x_sv)
+            .expect("sv transport");
+        let mut h_std = vec![0.0; t_len];
+        let lj_b = sv_apply_innovations(phi, &x_sv, &mut h_std).expect("sv innovations");
+        assert!((lj_b + lj_q).is_finite());
+
+        // At sigma = exp(-40), Q == B_phi^T B_phi so total_lj == 0 and B_phi L^{-T} is orthogonal!
+        if sigma < 1e-15 {
+            assert!(
+                (lj_b + lj_q).abs() < 1e-14,
+                "tiny-sigma log_jac={}",
+                lj_b + lj_q
+            );
+            // Check exact orthogonality: ||B_phi L^{-T} u|| == ||u|| when v = 0.
+            let zeros = vec![0.0; t_len];
+            let mut x0 = vec![0.0; t_len];
+            let mut y0 = vec![0.0; t_len];
+            let _ = tri
+                .transport(&q_vals, &zeros, &u_sv, &mut w_sv, &mut x0)
+                .unwrap();
+            let _ = sv_apply_innovations(phi, &x0, &mut y0).unwrap();
+            let norm_u: f64 = u_sv.iter().map(|z| z * z).sum();
+            let norm_y: f64 = y0.iter().map(|z| z * z).sum();
+            assert!((norm_u - norm_y).abs() < 1e-13);
+            // Restore ws.l_vals for VJP test.
+            let _ = tri
+                .transport(&q_vals, &v_sv, &u_sv, &mut w_sv, &mut x_sv)
+                .unwrap();
+        }
+
+        // Exact inverse roundtrip through innovations + transport.
+        let mut x_rt = vec![0.0; t_len];
+        let _ = sv_solve_innovations(phi, &h_std, &mut x_rt).expect("inv innovations");
+        let mut u_rt = vec![0.0; t_len];
+        let _ = tri
+            .inverse_transport_from_l(&w_sv.l_vals, &v_sv, &x_rt, &mut u_rt)
+            .expect("inv transport");
+        for i in 0..t_len {
+            assert!((u_rt[i] - u_sv[i]).abs() < 1e-12);
+        }
+
+        // Backprop from (h_std, lj_b + lj_q) -> (phi, sigma).
+        let mut g_x_sv = vec![0.0; t_len];
+        let d_phi_b = sv_apply_innovations_vjp(phi, &x_sv, &g_hstd, g_lj_sv, &mut g_x_sv)
+            .expect("innovations vjp");
+        let mut d_q = vec![0.0; tri.a_nnz()];
+        let mut d_v_sv = vec![0.0; t_len];
+        let mut d_u_sv = vec![0.0; t_len];
+        assert!(tri.transport_vjp_from_l_into_slices(
+            &w_sv.l_vals,
+            &x_sv,
+            &g_x_sv,
+            g_lj_sv,
+            &mut w_sv.l_adj,
+            &mut w_sv.rhs,
+            &mut d_q,
+            &mut d_v_sv,
+            &mut d_u_sv,
+        ));
+        let (d_phi_q, d_sigma) =
+            sv_precision_vjp(&tri, phi, sigma, &obs_prec, &d_q).expect("sv_precision_vjp");
+        let d_phi = d_phi_b + d_phi_q;
+        assert!(d_phi.is_finite() && d_sigma.is_finite());
+
+        let sv_obj = |p: f64, s: f64| -> f64 {
+            let (hs, lj_tot) = eval_sv(p, s);
+            g_hstd.iter().zip(&hs).map(|(g, hi)| g * hi).sum::<f64>() + g_lj_sv * lj_tot
+        };
+        let fd_phi = richardson_fd4(|p| sv_obj(p, sigma), phi, 1.2e-3);
+        assert!(
+            (d_phi - fd_phi).abs() < 1e-12 * (1.0 + fd_phi.abs()),
+            "sv(sigma={sigma:.3e}) d_phi={d_phi} fd={fd_phi} diff={:.3e}",
+            (d_phi - fd_phi).abs()
+        );
+        if sigma >= 1e-2 {
+            let fd_sigma = richardson_fd4(|s| sv_obj(phi, s), sigma, 5e-3);
+            assert!(
+                (d_sigma - fd_sigma).abs() < 1e-12 * (1.0 + fd_sigma.abs()),
+                "sv(sigma={sigma:.3e}) d_sigma={d_sigma} fd={fd_sigma} diff={:.3e}",
+                (d_sigma - fd_sigma).abs()
+            );
+        } else {
+            // At tiny sigma = exp(-40), d_sigma = O(sigma) must stay finite and tiny.
+            assert!(d_sigma.abs() < 1e-4);
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn miri_transport_negative_controls_fail_closed() {
+    let tri = SparseGaussianPlan::tridiagonal(4).expect("tridiag");
+    let mut ws = SparseGaussianWorkspace::for_plan(&tri);
+    let v = [0.1, -0.2, 0.3, -0.4];
+    let u = [0.5, 0.2, -0.1, 0.3];
+    let mut x = [0.0; 4];
+    let mut q = vec![0.0; tri.a_nnz()];
+
+    // |phi| >= 1, NaN phi, negative sigma, negative obs_prec all fail closed.
+    assert!(!sv_precision_fill(&tri, 1.0, 0.2, &[0.5; 4], &mut q));
+    assert!(!sv_precision_fill(&tri, -1.0, 0.2, &[0.5; 4], &mut q));
+    assert!(!sv_precision_fill(&tri, 1.05, 0.2, &[0.5; 4], &mut q));
+    assert!(!sv_precision_fill(&tri, f64::NAN, 0.2, &[0.5; 4], &mut q));
+    assert!(!sv_precision_fill(&tri, 0.5, -0.1, &[0.5; 4], &mut q));
+    assert!(!sv_precision_fill(
+        &tri,
+        0.5,
+        f64::INFINITY,
+        &[0.5; 4],
+        &mut q
+    ));
+    assert!(!sv_precision_fill(
+        &tri,
+        0.5,
+        0.2,
+        &[0.5, -0.01, 0.5, 0.5],
+        &mut q
+    ));
+    assert!(!sv_precision_fill(
+        &tri,
+        0.5,
+        0.2,
+        &[0.5, f64::NAN, 0.5, 0.5],
+        &mut q
+    ));
+    assert!(sv_apply_innovations(1.0, &u, &mut x).is_none());
+    assert!(sv_apply_innovations(-1.0, &u, &mut x).is_none());
+
+    // Non-SPD matrix (negative pivot or indefinite off-diagonal) fails closed.
+    assert!(sv_precision_fill(&tri, 0.5, 0.2, &[0.5; 4], &mut q));
+    let mut bad_q = q.clone();
+    bad_q[tri.find_a_slot(1, 0).unwrap()] = 10.0; // makes matrix indefinite
+    assert!(tri.transport(&bad_q, &v, &u, &mut ws, &mut x).is_none());
+
+    let mut nan_q = q.clone();
+    nan_q[0] = f64::NAN;
+    assert!(tri.transport(&nan_q, &v, &u, &mut ws, &mut x).is_none());
+
+    // Non-positive diagonal in L fails closed in transport_from_l.
+    let _ = tri.transport(&q, &v, &u, &mut ws, &mut x).unwrap();
+    let mut bad_l = ws.l_vals.clone();
+    bad_l[tri.l_col_ptr()[2]] = 0.0;
+    assert!(tri.transport_from_l(&bad_l, &v, &u, &mut x).is_none());
+    bad_l[tri.l_col_ptr()[2]] = -1.0;
+    assert!(tri.transport_from_l(&bad_l, &v, &u, &mut x).is_none());
+
+    // Non-finite v or u fails closed.
+    assert!(
+        tri.transport(&q, &[0.0, f64::NAN, 0.0, 0.0], &u, &mut ws, &mut x)
+            .is_none()
+    );
+    assert!(
+        tri.transport(&q, &v, &[0.0, f64::INFINITY, 0.0, 0.0], &mut ws, &mut x)
+            .is_none()
+    );
 }

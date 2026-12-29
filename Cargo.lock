@@ -795,6 +795,7 @@ version = "0.8.0"
 dependencies = [
  "faer",
  "numenomics-algo",
+ "numenomics-cert",
  "numenomics-core",
  "numenomics-diag",
  "numenomics-ir",
@@ -810,6 +811,7 @@ dependencies = [
 name = "numenomics-cert"
 version = "0.8.0"
 dependencies = [
+ "numenomics-kernels",
  "numenomics-model",
  "serde",
  "thiserror 2.0.24",

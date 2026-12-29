@@ -467,6 +467,49 @@ pub struct UncollapsedGpSpec {
     pub requires_affine_peel: bool,
 }
 
+/// Parameterization of an AR(1) stochastic-volatility latent chain in unconstrained coordinates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SvLatentParam {
+    /// Non-centered innovation coordinates `h_std[0..T] ~ N(0, I_T)` where
+    /// `h = mu * 1 + sigma * B_phi^{-1} h_std`.
+    ///
+    /// Transport map: `h_std(theta, u) = B_phi * L(theta)^{-T} (v(theta) + u)` with exact
+    /// log-Jacobian `0.5 * ln(1 - phi^2) - sum_i ln(L_{ii}(theta))`.
+    NonCenteredInnovations,
+    /// Centered log-volatility coordinates `h[0..T]` where
+    /// `h[0] ~ N(mu, sigma / sqrt(1 - phi^2))`, `h[t] ~ N(mu + phi * (h[t-1] - mu), sigma)`.
+    ///
+    /// Transport map: `h(theta, u) = mu * 1 + sigma * L(theta)^{-T} (v(theta) + u)` with exact
+    /// log-Jacobian `T * ln(sigma) - sum_i ln(L_{ii}(theta))`.
+    CenteredVolatility,
+}
+
+/// Structural specification for Stage-0 / Layer-2 tridiagonal sparse-Gaussian transport of
+/// an AR(1) stochastic-volatility latent chain (`Cascade.Transforms.SparseGaussian`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SvTridiagTransportSpec {
+    /// Sequence length `T >= 4` (`latent_coords.len() == n_steps`).
+    pub n_steps: usize,
+    /// Unconstrained coordinate indices of the latent chain (`h_std[0..T]` or `h[0..T]`).
+    pub latent_coords: Vec<usize>,
+    /// Smooth expression for AR(1) mean `mu(theta)` (must be independent of `latent_coords`).
+    pub mu_expr: CompiledScalarExpr,
+    /// Smooth expression for stationary persistence `phi(theta) in (-1, 1)` (independent of
+    /// `latent_coords`).
+    pub phi_expr: CompiledScalarExpr,
+    /// Smooth expression for innovation scale `sigma(theta) > 0` (independent of `latent_coords`).
+    pub sigma_expr: CompiledScalarExpr,
+    /// Frozen non-negative observation precision diagonal `D[0..T]` (`D_t >= 0`).
+    pub obs_prec: Vec<f64>,
+    /// Frozen observation linear term `b[0..T]` (quadratic approx `b_t h_t - 0.5 D_t h_t^2`).
+    pub obs_linear: Vec<f64>,
+    /// Whether `latent_coords` represent `h_std` (non-centered) or `h` (centered).
+    pub parameterization: SvLatentParam,
+    /// `true` iff coordinates and expressions are bound to the post-affine-peel frame.
+    #[serde(default)]
+    pub requires_affine_peel: bool,
+}
+
 /// Provenance of the compiled density available to audit a [`ModelGraph`] against an oracle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DensityAuditProvenance {
@@ -513,6 +556,10 @@ pub struct ModelGraph {
     /// Candidate exact uncollapsed-GP marginal collapse specification, if recognized.
     #[serde(default)]
     pub uncollapsed_gp: Option<UncollapsedGpSpec>,
+    /// Candidate tridiagonal sparse-Gaussian transport for AR(1) stochastic-volatility latents,
+    /// if recognized.
+    #[serde(default)]
+    pub sv_tridiag_transport: Option<SvTridiagTransportSpec>,
     /// `true` if `log_sum_exp` or `log_mix` appeared in the model body.
     pub has_log_sum_exp: bool,
     /// Number of hoistable `LinearGaussian` linear predictors in the graph.
@@ -567,6 +614,9 @@ impl ModelGraph {
             }
             for wb in &mut mg.woodbury_blocks {
                 wb.requires_affine_peel = true;
+            }
+            if let Some(sv) = &mut mg.sv_tridiag_transport {
+                sv.requires_affine_peel = true;
             }
         }
         mg.has_log_sum_exp = lifted.report.has_log_sum_exp;
@@ -631,6 +681,9 @@ impl ModelGraph {
             for wb in &mut mg.woodbury_blocks {
                 wb.requires_affine_peel = true;
             }
+            if let Some(sv) = &mut mg.sv_tridiag_transport {
+                sv.requires_affine_peel = true;
+            }
         }
         mg.has_log_sum_exp = has_log_sum_exp;
         if has_peel {
@@ -692,6 +745,7 @@ impl ModelGraph {
             schur_blocks,
             woodbury_blocks,
             uncollapsed_gp: None,
+            sv_tridiag_transport: None,
             has_log_sum_exp: false,
             hoisted_linear_predictors,
             graph,
@@ -723,7 +777,32 @@ impl ModelGraph {
         stripped.schur_blocks.clear();
         stripped.woodbury_blocks.clear();
         stripped.uncollapsed_gp = None;
+        stripped.sv_tridiag_transport = None;
         stripped
+    }
+
+    /// Return a clone retaining ONLY a certified global diffeomorphism transport
+    /// ([`Self::sv_tridiag_transport`], with all graph-derived collapse/peel/funnel certificates
+    /// stripped).
+    ///
+    /// Safe under `require_certified_lift` when `graph` contains opaque leaves because the
+    /// transport is a pure change of variables around the exact oracle target rather than a
+    /// replacement density.
+    #[must_use]
+    pub fn sv_transport_only_clone(&self) -> Option<Self> {
+        let sv = self.sv_tridiag_transport.as_ref()?;
+        if sv.requires_affine_peel || self.requires_affine_peel {
+            return None;
+        }
+        let mut stripped = self.clone();
+        stripped.affine_peel = None;
+        stripped.requires_affine_peel = false;
+        stripped.funnel_edges.clear();
+        stripped.schur_blocks.clear();
+        stripped.woodbury_blocks.clear();
+        stripped.uncollapsed_gp = None;
+        stripped.sv_tridiag_transport = Some(sv.clone());
+        Some(stripped)
     }
 
     /// Audit provenance of the compiled density returned by [`Self::compile_density`]

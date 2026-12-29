@@ -3392,4 +3392,110 @@ model ode_mv_guard[seq N = 4, seq S = 2, seq P = 4](
             stan_out.diagnostics.notes
         );
     }
+
+    #[test]
+    fn stochastic_volatility_native_and_ported_activate_sv_tridiag_transport() {
+        let num_src = r"
+model stochastic_volatility[seq T](y: real[T]) {
+    mu ~ normal(0, 2)
+    phi_unit: unit ~ beta(18, 2)
+    sigma: positive ~ exponential(2)
+    h_std: real[T] ~ normal(0, 1)
+    phi = 2 * phi_unit - 1
+    h0 = mu + h_std[0] * sigma / sqrt(4 * phi_unit * (1 - phi_unit))
+    h = scan_all t in T init h0 with |prev| {
+        select(t == 0, h0, mu + phi * (prev - mu) + h_std[t] * sigma)
+    }
+    plate t in T {
+        observe y[t] ~ normal(0, exp(0.5 * h[t]))
+    }
+}
+";
+        let stan_src = r"
+data {
+  int<lower=2> T;
+  vector[T] y;
+}
+parameters {
+  real mu;
+  real<lower=0, upper=1> phi_unit;
+  real<lower=0> sigma;
+  vector[T] h_std;
+}
+transformed parameters {
+  real phi = 2 * phi_unit - 1;
+  vector[T] h;
+  h[1] = mu + h_std[1] * sigma / sqrt(4 * phi_unit * (1 - phi_unit));
+  for (t in 2:T) {
+    h[t] = mu + phi * (h[t - 1] - mu) + h_std[t] * sigma;
+  }
+}
+model {
+  mu ~ normal(0, 2);
+  phi_unit ~ beta(18, 2);
+  sigma ~ exponential(2);
+  h_std ~ std_normal();
+  y ~ normal(0, exp(0.5 * h));
+}
+";
+        let data_val: Value = serde_json::from_str(
+            r#"{"T":16,"y":[0.42,-0.88,-0.13,0.59,0.25,-0.02,0.14,-0.84,2.14,-3.96,-0.52,0.75,0.88,0.38,-0.18,0.31]}"#,
+        )
+        .expect("parse data json");
+        let run_cfg = NativeRunConfig {
+            seed: 0,
+            n_chains: 2,
+            draws_per_chain: 100,
+            parallel_chains: Some(false),
+            ..NativeRunConfig::default()
+        };
+
+        let native = NativeCascadeSession::open_num_source(
+            num_src,
+            None,
+            &data_val,
+            CascadeRegime::FullNative,
+        )
+        .expect("open native SV");
+        let mg_native = native.model_graph().expect("native SV ModelGraph");
+        assert!(
+            mg_native.sv_tridiag_transport.is_some(),
+            "native SV must detect sv_tridiag_transport"
+        );
+        let res_native = native.run(&run_cfg).expect("native SV run");
+        assert!(res_native.bench.completed);
+        assert_eq!(res_native.bench.n_divergences, 0);
+        assert_eq!(
+            res_native
+                .worker_diagnostics
+                .get("whitebox_sv_transport_active"),
+            Some(&Value::Bool(true)),
+            "expected whitebox_sv_transport_active in native run: {}",
+            res_native.worker_diagnostics
+        );
+
+        let ported = NativeCascadeSession::open_stan_import_source(
+            stan_src,
+            "stochastic_volatility",
+            &data_val,
+            &[],
+        )
+        .expect("open ported SV");
+        let mg_ported = ported.model_graph().expect("ported SV ModelGraph");
+        assert!(
+            mg_ported.sv_tridiag_transport.is_some(),
+            "ported SV must detect sv_tridiag_transport"
+        );
+        let res_ported = ported.run(&run_cfg).expect("ported SV run");
+        assert!(res_ported.bench.completed);
+        assert_eq!(res_ported.bench.n_divergences, 0);
+        assert_eq!(
+            res_ported
+                .worker_diagnostics
+                .get("whitebox_sv_transport_active"),
+            Some(&Value::Bool(true)),
+            "expected whitebox_sv_transport_active in ported run: {}",
+            res_ported.worker_diagnostics
+        );
+    }
 }

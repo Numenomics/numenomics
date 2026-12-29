@@ -24,6 +24,7 @@ parallel = ["dep:rayon", "numenomics-algo/parallel", "numenomics-sbi/parallel"]
 
 [dependencies]
 faer.workspace = true
+numenomics-cert = { version = "0.8.0", path = "../numenomics-cert" }
 numenomics-core = { version = "0.8.0", path = "../numenomics-core" }
 numenomics-diag = { version = "0.8.0", path = "../numenomics-diag" }
 numenomics-kernels = { version = "0.8.0", path = "../numenomics-kernels" }

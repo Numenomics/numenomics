@@ -6,6 +6,7 @@
 //! arguments fills its output with NaN, which makes the density reject the point.
 
 use core::cell::RefCell;
+use std::sync::Arc;
 
 use numenomics_core::dense::{gemm_add, symmetric_eigen, transpose};
 use numenomics_core::hmm::Bundle;
@@ -15,6 +16,7 @@ use numenomics_core::{simd, vmath};
 use crate::fused_mlp::FusedDenseMlp;
 use crate::ode::Rk45;
 use crate::program::{Program, ProgramScratch};
+use crate::sparse_gaussian::SparseGaussianPlan;
 use crate::sparse_rows::SparseRows;
 
 /// Minimum matrix dimension from which `ArrayMap::Cholesky` uses blocked `faer` LLT + VJP.
@@ -220,12 +222,15 @@ pub(crate) enum ArrayMap {
     SparseRows(Box<SparseRows>),
     /// Log-likelihoods of a [`Bundle`] of hidden Markov chains.
     Hmm(Bundle),
+    /// Exact sparse Gaussian triangular transport `(Q_lower, v, u) -> (x, log_jac)` where
+    /// `Q = L L^T`, `x = L^{-T}(v + u)`, and `log_jac = -sum_i ln(L_{ii})`.
+    GaussTransport(Arc<SparseGaussianPlan>),
     /// States at the output times, by time, of an initial value problem.
     Rk45(Box<Rk45>),
 }
 
 impl ArrayMap {
-    pub(crate) const fn n_in(&self) -> usize {
+    pub(crate) fn n_in(&self) -> usize {
         match self {
             Self::Cholesky { n } | Self::Eigen { n } | Self::LowerSelfTranspose { n } => {
                 packed(*n, 0)
@@ -243,11 +248,12 @@ impl ArrayMap {
             Self::FusedDenseMlp(mlp) => mlp.n_in(),
             Self::SparseRows(rows) => rows.n_in(),
             Self::Hmm(chains) => chains.n_in(),
+            Self::GaussTransport(plan) => plan.a_nnz() + 2 * plan.dim(),
             Self::Rk45(ode) => ode.n_in(),
         }
     }
 
-    pub(crate) const fn n_out(&self) -> usize {
+    pub(crate) fn n_out(&self) -> usize {
         match self {
             Self::Cholesky { n } | Self::LowerSelfTranspose { n } => packed(*n, 0),
             Self::SolveLower { n } | Self::Recurrence { n } | Self::HypotBatch { n } => *n,
@@ -261,13 +267,14 @@ impl ArrayMap {
             Self::LogSumExpRows { rows, .. } => *rows,
             Self::SparseRows(rows) => rows.n_out(),
             Self::Hmm(chains) => chains.lanes(),
+            Self::GaussTransport(plan) => plan.dim() + 1,
             Self::Rk45(ode) => ode.n_out(),
         }
     }
 
     /// Length of the buffer that carries intermediate results from [`Self::forward`] to
     /// [`Self::vjp`].
-    pub(crate) const fn n_work(&self) -> usize {
+    pub(crate) fn n_work(&self) -> usize {
         match self {
             #[cfg(feature = "faer")]
             Self::Cholesky { n } if *n >= CHOLESKY_FAER_MIN_DIM => 3 * *n * *n,
@@ -291,6 +298,7 @@ impl ArrayMap {
             Self::LogSumExpRows { rows, cols, .. } if *cols >= 2 => *rows * *cols,
             Self::FusedDenseMlp(mlp) => mlp.n_work(),
             Self::Hmm(chains) => chains.n_work(),
+            Self::GaussTransport(plan) => 2 * plan.l_nnz() + plan.dim(),
             Self::Rk45(ode) => ode.n_work(),
             _ => 0,
         }
@@ -496,6 +504,23 @@ impl ArrayMap {
                 chains.forward(x, out, work);
                 true
             }
+            Self::GaussTransport(plan) => {
+                let a_nnz = plan.a_nnz();
+                let dim = plan.dim();
+                let l_nnz = plan.l_nnz();
+                let (a_lower, vu) = x.split_at(a_nnz);
+                let (v, u) = vu.split_at(dim);
+                let (x_out, lj_out) = out.split_at_mut(dim);
+                if let Some(log_jac) =
+                    plan.transport_forward_into_slices(a_lower, v, u, &mut work[..l_nnz], x_out)
+                {
+                    lj_out[0] = log_jac;
+                    true
+                } else {
+                    work[..l_nnz].fill(f64::NAN);
+                    false
+                }
+            }
             Self::Rk45(ode) => ode.solve(x, out, work),
             Self::SolveLower { .. }
             | Self::HypotBatch { .. }
@@ -618,6 +643,22 @@ impl ArrayMap {
             Self::FusedDenseMlp(_) => FusedDenseMlp::vjp(work, g_out, g_in),
             Self::SparseRows(rows) => rows.vjp(g_out, g_in),
             Self::Hmm(chains) => chains.vjp(x, work, g_out, g_in),
+            Self::GaussTransport(plan) => {
+                let a_nnz = plan.a_nnz();
+                let dim = plan.dim();
+                let l_nnz = plan.l_nnz();
+                let (l_vals, rest_work) = work.split_at_mut(l_nnz);
+                let (s_buf, w_buf) = rest_work.split_at_mut(l_nnz);
+                let (x_primal, _) = out.split_at(dim);
+                let (g_x, g_lj) = g_out.split_at(dim);
+                let (g_a, g_vu) = g_in.split_at_mut(a_nnz);
+                let (g_v, g_u) = g_vu.split_at_mut(dim);
+                if !plan.transport_vjp_from_l_into_slices(
+                    l_vals, x_primal, g_x, g_lj[0], s_buf, w_buf, g_a, g_v, g_u,
+                ) {
+                    g_in.fill(f64::NAN);
+                }
+            }
             Self::Rk45(ode) => ode.vjp(work, g_out, g_in),
             Self::SolveLower { .. }
             | Self::HypotBatch { .. }
@@ -1387,6 +1428,24 @@ mod tests {
             (ArrayMap::ConstMatMul { m: x, c: 4 }, normals(12, 8)),
             (ArrayMap::Recurrence { n: 9 }, normals(11, 7)),
             (ArrayMap::SparseRows(Box::new(sparse)), normals(5, 12)),
+            (
+                {
+                    let plan = Arc::new(SparseGaussianPlan::tridiagonal(6).unwrap());
+                    ArrayMap::GaussTransport(plan)
+                },
+                {
+                    let plan = SparseGaussianPlan::tridiagonal(6).unwrap();
+                    let mut q = vec![0.0; plan.a_nnz()];
+                    assert!(crate::sparse_gaussian::sv_precision_fill(
+                        &plan,
+                        0.85,
+                        0.3,
+                        &[0.5, 0.2, 0.8, 0.0, 1.1, 0.4],
+                        &mut q,
+                    ));
+                    [q, normals(6, 21), normals(6, 22)].concat()
+                },
+            ),
         ] {
             check_vjp(&map, &x, &normals(map.n_out(), 6), 1e-7);
         }

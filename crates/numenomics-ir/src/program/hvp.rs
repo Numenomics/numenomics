@@ -529,6 +529,7 @@ fn array_map_supports_hvp(map: &ArrayMap) -> bool {
         | ArrayMap::Eigen { .. }
         | ArrayMap::FusedDenseMlp(_)
         | ArrayMap::Hmm(_)
+        | ArrayMap::GaussTransport(_)
         | ArrayMap::Rk45(_) => false,
     }
 }
