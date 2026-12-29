@@ -723,6 +723,12 @@ impl Emitter {
                 accumulator.line = *line;
                 Ok(())
             }
+            StanStmt::IndexPlusEq {
+                target,
+                indices,
+                value,
+                line,
+            } => self.index_plus_eq(target, indices, value, *line),
             StanStmt::Sample {
                 target,
                 dist,
@@ -803,6 +809,7 @@ impl Emitter {
             )
             .map_err(at);
         }
+        check_index_plus_eq_loop_reads(body)?;
         let plate = Plate {
             var: var.to_owned(),
             dim: self.scope.dims.resolve(end).map_err(at)?,
@@ -1198,13 +1205,20 @@ impl Emitter {
             None
         };
         let is_ssa_reassign = writes.accumulated == 0
+            && writes.index_accumulated == 0
             && writes.assigned >= 1
             && !has_unsupported_writes(name, rest)
             && all_writes_are_straight_line_whole(name, rest);
+        let is_index_accum = decl.init.is_some()
+            && writes.assigned == 0
+            && writes.accumulated == 0
+            && writes.index_accumulated >= 1
+            && !has_unsupported_writes(name, rest);
         if writes.total() + usize::from(decl.init.is_some()) > 1
             && !is_recurrence
             && static_build_len.is_none()
             && !is_ssa_reassign
+            && !is_index_accum
         {
             // The construct around the writes explains more than their number.
             for stmt in rest {
@@ -1231,7 +1245,7 @@ impl Emitter {
         match ty {
             Ok(ty) => {
                 let depth = self.loops.len();
-                if is_ssa_reassign {
+                if is_ssa_reassign || is_index_accum {
                     self.locals_meta.insert(
                         name.clone(),
                         LocalMeta {
@@ -1522,6 +1536,116 @@ impl Emitter {
         match result {
             Ok((value, range)) => {
                 self.bind(target, value, range, line);
+                Ok(())
+            }
+            Err(err) => self.refuse_name(target, err),
+        }
+    }
+
+    /// Lowers `lps[k] += expr;` inside a full loop over an initialized container
+    /// (e.g. `vector[K] lps = log_w; for (k in 1:K) lps[k] += ...; target += log_sum_exp(lps);`).
+    fn index_plus_eq(
+        &mut self,
+        target: &str,
+        indices: &[StanIndex],
+        value: &StanExpr,
+        line: usize,
+    ) -> Res<()> {
+        let at = |r: Refusal| r.at(line);
+        if matches!(self.scope.names.get(target), Some(Name::Refused(_))) {
+            return Ok(());
+        }
+        let res: Res<(Expr, Range)> = (|| {
+            if expr_mentions_ident(value, target) {
+                return refuse(
+                    format!("self-referential indexed += on {target}"),
+                    "the right-hand side of `lps[k] += ...` cannot read `lps`",
+                )
+                .map_err(at);
+            }
+            let Some(Name::Value(prev)) = self.scope.names.get(target).cloned() else {
+                return refuse(
+                    format!("indexed += on {target}"),
+                    "initialize the container before updating every element once in a full loop",
+                )
+                .map_err(at);
+            };
+            let Some(meta) = self.locals_meta.get(target).cloned() else {
+                return refuse(
+                    format!("indexed += on {target}"),
+                    "initialize the local container before updating its elements in a loop",
+                )
+                .map_err(at);
+            };
+            let mut vars = Vec::with_capacity(indices.len());
+            for index in indices {
+                let plate = match index {
+                    StanIndex::At(idx) => match self.scope.expr(idx, line)?.node {
+                        Node::Plate(p) => Some(p),
+                        _ => None,
+                    },
+                    StanIndex::All | StanIndex::Range { .. } => None,
+                };
+                vars.push(plate);
+            }
+            let vars: Option<Vec<Plate>> = vars.into_iter().collect();
+            let enclosing: BTreeSet<&Plate> =
+                self.loops[meta.depth..].iter().map(|f| &f.plate).collect();
+            let covers_loops = |vars: &Vec<Plate>| {
+                !vars.is_empty()
+                    && vars.len() == enclosing.len()
+                    && vars.iter().collect::<BTreeSet<_>>() == enclosing
+            };
+            let Some(vars) = vars.filter(covers_loops) else {
+                return refuse(
+                    format!("partial or unlooped indexed += on {target}"),
+                    "update every element once in a `for` loop over the container's full size",
+                )
+                .map_err(at);
+            };
+            let dims = meta.ty.dims();
+            if vars.len() > dims.len() || vars.iter().zip(&dims).any(|(v, d)| v.dim != *d) {
+                return refuse(
+                    "loop over a different size",
+                    "the loop must run over the size the variable is declared with",
+                )
+                .map_err(at);
+            }
+            let mut elem_ty = meta.ty.clone();
+            for _ in &vars {
+                elem_ty = elem_ty.first_removed();
+            }
+            let prev_base = match prev.node {
+                Node::Local { def, .. } => *def,
+                _ => prev,
+            };
+            let prev_elem = prev_base.at_plates(&vars).map_err(at)?;
+            let rhs = self.scope.expr(value, line)?;
+            let sum = Expr::bin(BinOp::Add, prev_elem, rhs).map_err(at)?;
+            let body = assign(&elem_ty, sum).map_err(at)?;
+            let mut unique = Vec::with_capacity(vars.len());
+            let mut renames = Vec::with_capacity(vars.len());
+            for plate in vars {
+                let mut fresh = self.new_frame(plate.clone());
+                let _ = write!(fresh.plate.var, "#{}", fresh.id);
+                renames.push((plate, Expr::plate(&fresh.plate)));
+                unique.push(fresh.plate);
+            }
+            let comp = Expr::new(
+                Node::Comp {
+                    vars: unique,
+                    body: Box::new(body.replace_plates(&renames).map_err(at)?),
+                },
+                meta.ty.clone(),
+            );
+            let range = self.enforced_range(&meta.decl, &comp)?;
+            Ok((comp, range))
+        })();
+        match res {
+            Ok((comp, range)) => {
+                // Previous value was consumed elementwise by the update.
+                self.partial.retain(|(n, _)| n != target);
+                self.bind(target, comp, range, line);
                 Ok(())
             }
             Err(err) => self.refuse_name(target, err),
@@ -2076,9 +2200,11 @@ impl Emitter {
             _ => raw_dist,
         };
         let Some(mut family) = dists::family(dist) else {
-            if dist == "multi_student_t" && matches!(role, Role::Sample(None) | Role::Target(_)) {
+            if matches!(dist, "multi_student_t" | "multi_student_t_cholesky")
+                && matches!(role, Role::Sample(None) | Role::Target(_))
+            {
                 return self
-                    .multi_student_t_factor(target, args, role, line)
+                    .multi_student_t_factor(dist, target, args, role, line)
                     .map(|l| vec![l]);
             }
             return refuse(
@@ -2428,10 +2554,11 @@ impl Emitter {
         self.observe(target, density, new, line).map(|l| vec![l])
     }
 
-    /// Lowers `multi_student_t` (both `y ~ multi_student_t(nu, mu, Sigma)` and
-    /// `target += multi_student_t_lpdf(y | nu, mu, Sigma)`) to `potential(...) += mv_student_t_lpdf(...)`.
+    /// Lowers `multi_student_t` / `multi_student_t_cholesky` (both `y ~ ...` and
+    /// `target += ..._lpdf(y | nu, mu, Sigma/L)`) to `potential(...) += ...`.
     fn multi_student_t_factor(
         &mut self,
+        dist: &str,
         target: &StanExpr,
         args: Vec<Expr>,
         role: Role<'_>,
@@ -2440,7 +2567,7 @@ impl Emitter {
         let at = |r: Refusal| r.at(line);
         if args.len() != 3 {
             return refuse(
-                format!("multi_student_t with {} argument(s)", args.len()),
+                format!("{dist} with {} argument(s)", args.len()),
                 "expected 3",
             )
             .map_err(at);
@@ -2452,14 +2579,14 @@ impl Emitter {
                 .any(|a| a.any(&|n| matches!(n, Node::Slice { .. })))
         {
             return refuse(
-                "index range in multi_student_t",
-                "use static or declared slice dimensions with `multi_student_t`",
+                format!("index range in {dist}"),
+                format!("use static or declared slice dimensions with `{dist}`"),
             )
             .map_err(at);
         }
         let Some(batch) = target.ty.rank().checked_sub(1) else {
             return refuse(
-                "scalar outcome of multi_student_t",
+                format!("scalar outcome of {dist}"),
                 "this distribution needs a vector outcome",
             )
             .map_err(at);
@@ -2477,7 +2604,7 @@ impl Emitter {
                 arg.at_plates(&batch_plates).map_err(at)?
             } else {
                 return refuse(
-                    format!("shape of argument {} of multi_student_t", index + 1),
+                    format!("shape of argument {} of {dist}", index + 1),
                     "arguments must match the outcome batch shape",
                 )
                 .map_err(at);
@@ -2485,8 +2612,8 @@ impl Emitter {
             drawn.push(arg.lift_comps().map_err(at)?);
         }
         let target = target.lift_comps().map_err(at)?;
-        let mut lp_expr = crate::functions::lpdf("multi_student_t", target, drawn, self.scope.need)
-            .map_err(at)?;
+        let mut lp_expr =
+            crate::functions::lpdf(dist, target, drawn, self.scope.need).map_err(at)?;
         if let Role::Target(Some(w)) = role {
             lp_expr = Expr::bin(BinOp::Mul, w, lp_expr).map_err(at)?;
         }
@@ -3493,7 +3620,11 @@ fn all_writes_are_straight_line_whole(name: &str, stmts: &[StanStmt]) -> bool {
                     return false;
                 }
             }
-            StanStmt::VarPlusEq { name: target, .. } if target == name => return false,
+            StanStmt::VarPlusEq { name: target, .. } | StanStmt::IndexPlusEq { target, .. }
+                if target == name =>
+            {
+                return false;
+            }
             StanStmt::For { body, .. } | StanStmt::Unsupported { body, .. }
                 if Writes::of(name, body).total() > 0 =>
             {
@@ -3564,6 +3695,237 @@ fn expr_mentions_ident(expr: &StanExpr, name: &str) -> bool {
                 || expr_mentions_ident(otherwise, name)
         }
     }
+}
+
+/// Refuses any loop that updates an outer container `target[k] += ...` while also
+/// reading `target` anywhere in the loop body (before or after the update, directly
+/// or through locals/other assignments) except as `target[k]` with the exact same
+/// loop-variable indices.
+fn check_index_plus_eq_loop_reads(body: &[StanStmt]) -> Res<()> {
+    let mut local_decls = BTreeSet::new();
+    for_each_decl(body, &mut |d| {
+        local_decls.insert(d.name.clone());
+    });
+    let mut updates: Vec<(&str, &[StanIndex], usize)> = Vec::new();
+    collect_index_plus_eqs(body, &local_decls, &mut updates);
+    for (target, indices, line) in updates {
+        let Some(expected_vars) = plain_ident_indices(indices) else {
+            return refuse(
+                format!("partial or unlooped indexed += on {target}"),
+                "update every element once in a `for` loop over the container's full size",
+            )
+            .map_err(|r| r.at(line));
+        };
+        if let Some(bad_line) = stmts_have_disallowed_read(body, target, &expected_vars) {
+            return refuse(
+                format!("reading {target} in a loop that updates {target} with +="),
+                "do not read other elements or the whole container inside a loop that updates it with `+=`; read it after the loop finishes",
+            )
+            .map_err(|r| r.at(bad_line));
+        }
+    }
+    Ok(())
+}
+
+fn collect_index_plus_eqs<'a>(
+    stmts: &'a [StanStmt],
+    local_decls: &BTreeSet<String>,
+    out: &mut Vec<(&'a str, &'a [StanIndex], usize)>,
+) {
+    for stmt in stmts {
+        match stmt {
+            StanStmt::IndexPlusEq {
+                target,
+                indices,
+                line,
+                ..
+            } if !local_decls.contains(target) => {
+                out.push((target.as_str(), indices.as_slice(), *line));
+            }
+            StanStmt::For { body, .. } | StanStmt::Unsupported { body, .. } => {
+                collect_index_plus_eqs(body, local_decls, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn plain_ident_indices(indices: &[StanIndex]) -> Option<Vec<&str>> {
+    if indices.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(indices.len());
+    for idx in indices {
+        match idx {
+            StanIndex::At(e) => match strip_parens(e) {
+                StanExpr::Ident(name) => out.push(name.as_str()),
+                _ => return None,
+            },
+            StanIndex::All | StanIndex::Range { .. } => return None,
+        }
+    }
+    Some(out)
+}
+
+fn indices_have_disallowed_read(
+    indices: &[StanIndex],
+    target: &str,
+    expected_vars: &[&str],
+) -> bool {
+    indices.iter().any(|idx| match idx {
+        StanIndex::At(e) => expr_has_disallowed_read(e, target, expected_vars),
+        StanIndex::Range { start, end } => {
+            start
+                .as_ref()
+                .is_some_and(|e| expr_has_disallowed_read(e, target, expected_vars))
+                || end
+                    .as_ref()
+                    .is_some_and(|e| expr_has_disallowed_read(e, target, expected_vars))
+        }
+        StanIndex::All => false,
+    })
+}
+
+fn expr_has_disallowed_read(expr: &StanExpr, target: &str, expected_vars: &[&str]) -> bool {
+    match expr {
+        StanExpr::Ident(id) => id == target,
+        StanExpr::Num(_) => false,
+        StanExpr::Unary { expr, .. } | StanExpr::Paren(expr) | StanExpr::Transpose(expr) => {
+            expr_has_disallowed_read(expr, target, expected_vars)
+        }
+        StanExpr::Binary { lhs, rhs, .. } => {
+            expr_has_disallowed_read(lhs, target, expected_vars)
+                || expr_has_disallowed_read(rhs, target, expected_vars)
+        }
+        StanExpr::Call { args, .. } | StanExpr::Literal { elements: args, .. } => args
+            .iter()
+            .any(|a| expr_has_disallowed_read(a, target, expected_vars)),
+        StanExpr::DistCall { value, args, .. } => {
+            expr_has_disallowed_read(value, target, expected_vars)
+                || args
+                    .iter()
+                    .any(|a| expr_has_disallowed_read(a, target, expected_vars))
+        }
+        StanExpr::Index { base, indices } => {
+            if matches!(strip_parens(base), StanExpr::Ident(id) if id == target) {
+                plain_ident_indices(indices).as_deref() != Some(expected_vars)
+            } else {
+                expr_has_disallowed_read(base, target, expected_vars)
+                    || indices_have_disallowed_read(indices, target, expected_vars)
+            }
+        }
+        StanExpr::Ternary {
+            cond,
+            then,
+            otherwise,
+        } => {
+            expr_has_disallowed_read(cond, target, expected_vars)
+                || expr_has_disallowed_read(then, target, expected_vars)
+                || expr_has_disallowed_read(otherwise, target, expected_vars)
+        }
+    }
+}
+
+fn stmts_have_disallowed_read(
+    stmts: &[StanStmt],
+    target: &str,
+    expected_vars: &[&str],
+) -> Option<usize> {
+    for stmt in stmts {
+        match stmt {
+            StanStmt::Decl(decl) => {
+                if decl
+                    .init
+                    .as_ref()
+                    .is_some_and(|e| expr_has_disallowed_read(e, target, expected_vars))
+                    || decl
+                        .ty
+                        .all_dims()
+                        .into_iter()
+                        .any(|e| expr_has_disallowed_read(e, target, expected_vars))
+                    || [&decl.ty.constraint.lower, &decl.ty.constraint.upper]
+                        .into_iter()
+                        .flatten()
+                        .any(|e| expr_has_disallowed_read(e, target, expected_vars))
+                {
+                    return Some(decl.line);
+                }
+            }
+            StanStmt::Assign {
+                indices,
+                value,
+                line,
+                ..
+            } => {
+                if indices_have_disallowed_read(indices, target, expected_vars)
+                    || expr_has_disallowed_read(value, target, expected_vars)
+                {
+                    return Some(*line);
+                }
+            }
+            StanStmt::Sample {
+                target: sample_target,
+                args,
+                trunc,
+                line,
+                ..
+            } => {
+                if expr_has_disallowed_read(sample_target, target, expected_vars)
+                    || args
+                        .iter()
+                        .any(|a| expr_has_disallowed_read(a, target, expected_vars))
+                    || trunc.as_ref().is_some_and(|t| {
+                        [&t.lower, &t.upper]
+                            .into_iter()
+                            .flatten()
+                            .any(|e| expr_has_disallowed_read(e, target, expected_vars))
+                    })
+                {
+                    return Some(*line);
+                }
+            }
+            StanStmt::TargetPlusEq { expr, line } | StanStmt::VarPlusEq { expr, line, .. } => {
+                if expr_has_disallowed_read(expr, target, expected_vars) {
+                    return Some(*line);
+                }
+            }
+            StanStmt::IndexPlusEq {
+                target: upd,
+                indices,
+                value,
+                line,
+            } => {
+                if expr_has_disallowed_read(value, target, expected_vars)
+                    || (upd != target
+                        && indices_have_disallowed_read(indices, target, expected_vars))
+                {
+                    return Some(*line);
+                }
+            }
+            StanStmt::For {
+                start,
+                end,
+                body,
+                line,
+                ..
+            } => {
+                if expr_has_disallowed_read(start, target, expected_vars)
+                    || expr_has_disallowed_read(end, target, expected_vars)
+                {
+                    return Some(*line);
+                }
+                if let Some(bad) = stmts_have_disallowed_read(body, target, expected_vars) {
+                    return Some(bad);
+                }
+            }
+            StanStmt::Unsupported { body, .. } => {
+                if let Some(bad) = stmts_have_disallowed_read(body, target, expected_vars) {
+                    return Some(bad);
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Checks whether all assignments to `name` in `stmts` write distinct 1-based literal
@@ -3852,6 +4214,7 @@ fn split_weight(expr: &StanExpr) -> Option<WeightedDensity<'_>> {
 struct Writes {
     assigned: usize,
     accumulated: usize,
+    index_accumulated: usize,
 }
 
 impl Writes {
@@ -3862,7 +4225,7 @@ impl Writes {
     }
 
     const fn total(&self) -> usize {
-        self.assigned + self.accumulated
+        self.assigned + self.accumulated + self.index_accumulated
     }
 
     fn count(&mut self, name: &str, stmts: &[StanStmt]) {
@@ -3882,6 +4245,9 @@ impl Writes {
                 }
                 StanStmt::VarPlusEq { name: target, .. } if target == name => {
                     self.accumulated += 1;
+                }
+                StanStmt::IndexPlusEq { target, .. } if target == name => {
+                    self.index_accumulated += 1;
                 }
                 StanStmt::For { body, .. } | StanStmt::Unsupported { body, .. } => {
                     self.count(name, body);

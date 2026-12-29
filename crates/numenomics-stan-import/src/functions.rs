@@ -23,6 +23,12 @@ pub(crate) fn call(name: &str, args: Vec<Expr>, need: Need) -> Res<Expr> {
         return covariance(name, kernel, args, need);
     }
     match name {
+        "fabs" => {
+            let [x] = take(name, args)?;
+            let mut out = Expr::map1("abs", x);
+            out.ty.scalar = Scalar::Real;
+            Ok(out)
+        }
         "log1m" => {
             let [x] = take(name, args)?;
             Ok(Expr::map1("log1p", Expr::neg(x)))
@@ -73,7 +79,9 @@ pub(crate) fn call(name: &str, args: Vec<Expr>, need: Need) -> Res<Expr> {
             }
             let op = if name == "fmin" { BinOp::Lt } else { BinOp::Gt };
             let first = Expr::bin(op, a.clone(), b.clone())?;
-            Expr::map("select", vec![first, a, b])
+            let mut out = Expr::map("select", vec![first, a, b])?;
+            out.ty.scalar = Scalar::Real;
+            Ok(out)
         }
         "log_diff_exp" => {
             let [a, b] = take(name, args)?;
@@ -124,24 +132,29 @@ pub(crate) fn call(name: &str, args: Vec<Expr>, need: Need) -> Res<Expr> {
             if let Node::VecLit(elems) = &x.node
                 && elems.iter().all(|e| e.ty.is_scalar())
             {
+                let scalar = x.ty.scalar;
                 let elems = elems.clone();
                 match name {
                     "sum" => {
                         let mut iter = elems.into_iter();
                         let first = iter.next().expect("non-empty literal");
-                        return iter.try_fold(first, |acc, e| Expr::bin(BinOp::Add, acc, e));
+                        let total = iter.try_fold(first, |acc, e| Expr::bin(BinOp::Add, acc, e))?;
+                        return total.promote_scalar(scalar);
                     }
                     "prod" => {
                         let mut iter = elems.into_iter();
                         let first = iter.next().expect("non-empty literal");
-                        return iter.try_fold(first, |acc, e| Expr::bin(BinOp::Mul, acc, e));
+                        let product =
+                            iter.try_fold(first, |acc, e| Expr::bin(BinOp::Mul, acc, e))?;
+                        return product.promote_scalar(scalar);
                     }
                     "mean" => {
-                        let n = i64::try_from(elems.len()).expect("literal length fits i64");
+                        #[allow(clippy::cast_precision_loss)]
+                        let n = elems.len() as f64;
                         let mut iter = elems.into_iter();
                         let first = iter.next().expect("non-empty literal");
                         let total = iter.try_fold(first, |acc, e| Expr::bin(BinOp::Add, acc, e))?;
-                        return Expr::bin(BinOp::Div, total, Expr::int(n));
+                        return Expr::bin(BinOp::Div, total, Expr::real(n));
                     }
                     _ => {}
                 }
@@ -279,7 +292,7 @@ fn pointwise(name: &str) -> Option<&'static str> {
         "log" => "log",
         "log1p" => "log1p",
         "sqrt" => "sqrt",
-        "abs" | "fabs" => "abs",
+        "abs" => "abs",
         "tanh" => "tanh",
         "sin" => "sin",
         "cos" => "cos",
@@ -420,6 +433,10 @@ pub(crate) fn lpdf(dist: &str, mut x: Expr, args: Vec<Expr>, need: Need) -> Res<
         "multi_student_t" => {
             let [nu, mu, cov] = take(&name, args)?;
             return mv_student_t_lpdf(&name, x, nu, mu, cov, need);
+        }
+        "multi_student_t_cholesky" => {
+            let [nu, mu, factor] = take(&name, args)?;
+            return mv_student_t_chol_lpdf(&name, x, nu, mu, factor, need);
         }
         _ => {}
     }
@@ -743,10 +760,124 @@ fn mv_student_t_lpdf(name: &str, x: Expr, nu: Expr, mu: Expr, cov: Expr, need: N
     if !cov.is_symmetric() {
         return refuse(format!("covariance of {name}"), NOT_SYMMETRIC);
     }
+    if let Node::MatMul { lhs, rhs, .. } = &cov.node
+        && let Node::Transpose(inner) = &rhs.node
+        && inner == lhs
+        && lhs.ty.tri == Tri::Cholesky
+    {
+        return mv_student_t_chol_lpdf(name, x, nu, mu, (**lhs).clone(), need);
+    }
     Ok(Expr::new(
         Node::Call("mv_student_t_lpdf", vec![x, nu, mu, cov]),
         Ty::scalar(Scalar::Real),
     ))
+}
+
+fn mv_student_t_chol_lpdf(
+    name: &str,
+    x: Expr,
+    nu: Expr,
+    mu: Expr,
+    factor: Expr,
+    need: Need,
+) -> Res<Expr> {
+    if !nu.ty.is_scalar() || !nu.is_valid_scale(need) {
+        return refuse(
+            format!("{name} with a possibly invalid degrees of freedom"),
+            "Stan rejects `nu <= 0`; declare it with `<lower=0>`",
+        );
+    }
+    check_mv_dims(name, &x, &mu, &factor)?;
+    if let Node::Cholesky(cov) = factor.node {
+        return mv_student_t_lpdf(name, x, nu, mu, *cov, need);
+    }
+    if factor.depends_on_param() && factor.ty.tri != Tri::Cholesky {
+        return refuse(
+            format!("factor of {name}"),
+            "Stan rejects a factor with entries above the diagonal or a diagonal that is not positive; use a Cholesky factor parameter, `cholesky_decompose`, or one of them scaled by `<lower=0>` values",
+        );
+    }
+    // Exact identity via `mv_normal_chol_lpdf`:
+    //   lp_y = mv_normal_chol_lpdf(x, mu, L)        = -(D/2) log(2*pi) - log|L| - q/2
+    //   lp_0 = mv_normal_chol_lpdf(0, 0, L)         = -(D/2) log(2*pi) - log|L|
+    //   q    = max(0, -2 * (lp_y - lp_0))           = (x - mu)' (L L')^{-1} (x - mu)
+    //   log p(x | nu, mu, L) = lgamma((nu+D)/2) - lgamma(nu/2)
+    //                          + (D/2) log(2 / nu) + lp_0
+    //                          - ((nu+D)/2) log1p(q / nu).
+    let dim = x.ty.dims()[0].clone();
+    let d_real = Expr::bin(BinOp::Mul, Expr::real(1.0), Expr::dim_size(dim.clone()))?;
+    let zeros = Expr::fill(Expr::real(0.0), Ty::vector(dim));
+    let lp_y = Expr::new(
+        Node::Call("mv_normal_chol_lpdf", vec![x, mu, factor.clone()]),
+        Ty::scalar(Scalar::Real),
+    );
+    let lp_0 = Expr::new(
+        Node::Call("mv_normal_chol_lpdf", vec![zeros.clone(), zeros, factor]),
+        Ty::scalar(Scalar::Real),
+    );
+    let q_raw = Expr::bin(
+        BinOp::Mul,
+        Expr::real(-2.0),
+        Expr::bin(BinOp::Sub, lp_y, lp_0.clone())?,
+    )?;
+    let q_pos = Expr::bin(BinOp::Gt, q_raw.clone(), Expr::real(0.0))?;
+    let q = Expr::map("select", vec![q_pos, q_raw, Expr::real(0.0)])?;
+    let half = Expr::real(0.5);
+    let half_nu = Expr::bin(BinOp::Mul, half.clone(), nu.clone())?;
+    let half_nu_p_d = Expr::bin(
+        BinOp::Mul,
+        half.clone(),
+        Expr::bin(BinOp::Add, nu.clone(), d_real.clone())?,
+    )?;
+    let half_d = Expr::bin(BinOp::Mul, half, d_real)?;
+    let gamma_diff = Expr::bin(
+        BinOp::Sub,
+        Expr::map1("lgamma", half_nu_p_d.clone()),
+        Expr::map1("lgamma", half_nu),
+    )?;
+    let scale_term = Expr::bin(
+        BinOp::Mul,
+        half_d,
+        Expr::map1("log", Expr::bin(BinOp::Div, Expr::real(2.0), nu.clone())?),
+    )?;
+    let head = Expr::bin(
+        BinOp::Add,
+        Expr::bin(BinOp::Add, gamma_diff, scale_term)?,
+        lp_0,
+    )?;
+    let quad_term = Expr::bin(
+        BinOp::Mul,
+        half_nu_p_d,
+        Expr::map1("log1p", Expr::bin(BinOp::Div, q, nu)?),
+    )?;
+    Expr::bin(BinOp::Sub, head, quad_term)
+}
+
+/// Peels additive terms around a single `mv_normal_lpdf` / `mv_student_t_lpdf` call,
+/// unwrapping `Node::Local` bindings so loop-local component expressions fuse cleanly.
+fn peel_mv_density_term(expr: &Expr) -> Option<(Option<Expr>, &Expr)> {
+    match &expr.node {
+        Node::Local { def, .. } => peel_mv_density_term(def),
+        Node::Call("mv_normal_lpdf" | "mv_student_t_lpdf", _) => Some((None, expr)),
+        Node::Bin(BinOp::Add, lhs, rhs) => {
+            if let Some((w_r, call)) = peel_mv_density_term(rhs) {
+                let w = match w_r {
+                    Some(w) => Expr::bin(BinOp::Add, (**lhs).clone(), w).ok()?,
+                    None => (**lhs).clone(),
+                };
+                return Some((Some(w), call));
+            }
+            if let Some((w_l, call)) = peel_mv_density_term(lhs) {
+                let w = match w_l {
+                    Some(w) => Expr::bin(BinOp::Add, w, (**rhs).clone()).ok()?,
+                    None => (**rhs).clone(),
+                };
+                return Some((Some(w), call));
+            }
+            None
+        }
+        _ => None,
+    }
 }
 
 /// Recognizes `log_sum_exp(lps)` built in a 1D loop `for (k in 1:K) lps[k] = log_w[k] + mv_*_lpdf(...)`
@@ -758,19 +889,7 @@ fn try_mv_mixture(x: &Expr) -> Option<Expr> {
     let [plate] = vars.as_slice() else {
         return None;
     };
-    let (log_w_elem, density_call) = match &body.node {
-        Node::Bin(BinOp::Add, lhs, rhs) => match (&lhs.node, &rhs.node) {
-            (_, Node::Call("mv_normal_lpdf" | "mv_student_t_lpdf", _)) => {
-                (Some((**lhs).clone()), rhs.as_ref())
-            }
-            (Node::Call("mv_normal_lpdf" | "mv_student_t_lpdf", _), _) => {
-                (Some((**rhs).clone()), lhs.as_ref())
-            }
-            _ => return None,
-        },
-        Node::Call("mv_normal_lpdf" | "mv_student_t_lpdf", _) => (None, body.as_ref()),
-        _ => return None,
-    };
+    let (log_w_elem, density_call) = peel_mv_density_term(body)?;
     let log_w = match log_w_elem {
         Some(w) if w.mentions(&plate.var) => w.lift_over(plate).ok()?,
         Some(w) if w.ty.is_scalar() => Expr::fill(w, Ty::vector(plate.dim.clone())),

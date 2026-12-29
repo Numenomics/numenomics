@@ -363,11 +363,12 @@ impl Parser {
 
     fn try_parse_pure_fn(&mut self) -> Option<StanFnDef> {
         let fn_line = self.peek().line;
-        if matches!(&self.peek().kind, TokenKind::Ident(s) if s == "void") {
+        let ret_ty = if matches!(&self.peek().kind, TokenKind::Ident(s) if s == "void") {
             self.advance();
+            None
         } else {
-            self.parse_fn_param_type()?;
-        }
+            Some(self.parse_fn_param_type()?)
+        };
         let (name, _) = self.expect_ident("function name").ok()?;
         self.expect(&TokenKind::LParen, "`(`").ok()?;
         let mut params = Vec::new();
@@ -414,7 +415,11 @@ impl Parser {
                 if decl.ty.is_constrained() {
                     return None;
                 }
-                locals.push((decl.name, init));
+                let local_ty = StanFnParam {
+                    base: decl.ty.base,
+                    array_rank: decl.ty.array_dims.len(),
+                };
+                locals.push((decl.name, Some(local_ty), init));
             } else if let TokenKind::Ident(lhs) = self.peek().kind.clone()
                 && self.peek_at(1).kind == TokenKind::Eq
             {
@@ -422,7 +427,7 @@ impl Parser {
                 self.advance();
                 let rhs = self.parse_expr(0).ok()?;
                 self.expect(&TokenKind::Semi, "`;`").ok()?;
-                locals.push((lhs, rhs));
+                locals.push((lhs, None, rhs));
             } else {
                 return None;
             }
@@ -430,6 +435,7 @@ impl Parser {
         self.expect(&TokenKind::RBrace, "`}`").ok()?;
         Some(StanFnDef {
             name,
+            ret_ty,
             params,
             locals,
             ret: ret?,
@@ -759,14 +765,29 @@ impl Parser {
                 self.advance();
                 let expr = self.parse_expr(0)?;
                 self.expect(&TokenKind::Semi, "`;`")?;
-                if let StanExpr::Ident(name) = lhs {
-                    Ok(StanStmt::VarPlusEq { name, expr, line })
-                } else {
-                    Err(StanImportError::Unsupported {
+                match lhs {
+                    StanExpr::Ident(name) => Ok(StanStmt::VarPlusEq { name, expr, line }),
+                    StanExpr::Index { base, indices } => {
+                        if let StanExpr::Ident(target) = *base {
+                            Ok(StanStmt::IndexPlusEq {
+                                target,
+                                indices,
+                                value: expr,
+                                line,
+                            })
+                        } else {
+                            Err(StanImportError::Unsupported {
+                                line,
+                                construct: "+=".into(),
+                                hint: "only `target +=`, scalar accumulator `lprior +=`, and loop-indexed `lps[k] +=` statements are supported".into(),
+                            })
+                        }
+                    }
+                    _ => Err(StanImportError::Unsupported {
                         line,
                         construct: "+=".into(),
-                        hint: "only `target +=` and scalar accumulator `lprior +=` statements are supported".into(),
-                    })
+                        hint: "only `target +=`, scalar accumulator `lprior +=`, and loop-indexed `lps[k] +=` statements are supported".into(),
+                    }),
                 }
             }
             TokenKind::CompoundAssign(op) => Err(StanImportError::Unsupported {

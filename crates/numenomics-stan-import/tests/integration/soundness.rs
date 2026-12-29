@@ -316,12 +316,15 @@ fn multiply_lower_tri_needs_a_lower_triangle() {
 
 #[test]
 fn integer_division_is_always_refused() {
+    // Runtime integer division (cannot be represented without a truncating int-div op in `.num`)
+    // and integer division by zero must always be refused.
     for quotient in [
-        "3 / 2",
-        "abs(3) / 2",
-        "abs(-3) / abs(2)",
+        "1 / 0",
+        "-3 / 0",
+        "1 %/% 0",
         "abs(n) / 2",
         "n / 2",
+        "n %/% 2",
         "g[1] / 2",
         "sum(g) / 2",
         "max(g) / 2",
@@ -331,7 +334,6 @@ fn integer_division_is_always_refused() {
         "(n * 3 - 1) / 2",
         "(-n) / 2",
         "(n > 1) / 2",
-        "N3 / 2",
         "abs(g)[2] / 2",
         "rows(X) / 2",
     ] {
@@ -343,13 +345,31 @@ fn integer_division_is_always_refused() {
             "integer division",
         );
     }
+    // Compile-time integer quotients evaluate with exact Stan truncating-toward-zero semantics
+    // (never silently emitting real division like `0.5` or floor like `-2`).
     for (quotient, value) in [
+        ("1 / 2", 0.0),
+        ("3 / 2", 1.0),
+        ("-3 / 2", -1.0),
+        ("3 / -2", -1.0),
+        ("-3 / -2", 1.0),
+        ("-1 / 2", 0.0),
+        ("1 %/% 2", 0.0),
+        ("(-3) %/% 2", -1.0),
+        ("3 %/% (-2)", -1.0),
+        ("(-3) %/% (-2)", 1.0),
+        ("abs(3) / 2", 1.0),
+        ("abs(-3) / abs(2)", 1.0),
+        ("N3 / 2", 1.0),
+        ("(-N3) / 2", -1.0),
         ("3.0 / 2", 1.5),
         ("abs(-3.0) / 2", 1.5),
+        ("fabs(-3) / 2", 1.5),
         ("square(3) / 2", 4.5),
     ] {
         let imported = import(&format!(
-            "parameters {{ real x; }} model {{ x ~ std_normal(); target += x * ({quotient}); }}"
+            "transformed data {{ int N3 = 3; }}
+             parameters {{ real x; }} model {{ x ~ std_normal(); target += x * ({quotient}); }}"
         ));
         assert_density_of_x(&imported, &[0.0, 1.0], |x| std_normal(x) + value * x);
     }

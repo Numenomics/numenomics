@@ -119,9 +119,12 @@ indexed *structurally*: `X * beta` → `X[i] @ beta`, `alpha[g]` → `alpha[g[i]
 
 ## 5. Matrix algebra
 
-- `*` is `@` or elementwise, decided by type. `/` between two integers truncates
-  in Stan and is `Unsupported`. `abs`, `sum`, `max`, `min`, `prod`, `size`, `?:`
-  and comparisons keep the integer type.
+- `*` is `@` or elementwise, decided by type. `/` and `%/%` between two integers
+  truncate toward zero in Stan (`1 / 2 == 0`, `-3 / 2 == -1`): compile-time
+  integer constants evaluate exactly, while division by zero, overflow, and
+  runtime integer quotients are `Unsupported`. `abs`, `sum`, `max`, `min`,
+  `prod`, `size`, `?:` and comparisons keep the integer type; `fabs` and `mean`
+  return `real`, and bracketed `[...]` literals are `real`.
 - A comparison used as a number is `select(cond, 1, 0)`.
 - `rows` and `cols` follow the Stan shape: a vector has 1 column, a row vector
   has 1 row, and `to_vector` of an R × C matrix has R · C rows. The argument of
@@ -174,8 +177,8 @@ The right-hand side splits at `+` and `-` when a term is a density call.
 | `d_lccdf(y \| ...)` / `d_lcdf(y \| ...)` | `observe y ~ d(...) \| cens(y, _)` / `cens(_, y)` |
 | free of parameters | dropped as a constant, with a warning |
 | any other expression | `potential(vars) += expr`, plated if it is a vector |
-| normalized `d_lpdf(y \| ...)` inside an expression | exact closed-form `.num` expression for scalar `normal`, `std_normal`, `cauchy`, `double_exponential`, `exponential`, `lognormal`, `student_t`, `gamma`, `inv_gamma`, `beta`, and built-in `.num` density kernels `mv_normal_lpdf`, `mv_normal_chol_lpdf`, `mv_student_t_lpdf` for single-event multivariate forms, with domain/symmetry/Cholesky proofs preserved; `*_lupdf` and unproven domains remain `Unsupported` |
-| `target += log_sum_exp(lps)` over a loop-built vector | `mv_normal_mix_lpdf` / `mv_student_t_mix_lpdf` for shared-covariance Gaussian/Student-t mixtures, or `log_sum_exp(scan_all ...)` for general scalar component loops |
+| normalized `d_lpdf(y \| ...)` inside an expression | exact closed-form `.num` expression for scalar `normal`, `std_normal`, `cauchy`, `double_exponential`, `exponential`, `lognormal`, `student_t`, `gamma`, `inv_gamma`, `beta`, and `multi_student_t_cholesky_lpdf` (via `mv_normal_chol_lpdf`), plus built-in `.num` density kernels `mv_normal_lpdf`, `mv_normal_chol_lpdf`, `mv_student_t_lpdf` for single-event multivariate forms, with domain/symmetry/Cholesky proofs preserved; `*_lupdf` and unproven domains remain `Unsupported` |
+| `target += log_sum_exp(lps)` over a loop-built vector | `mv_normal_mix_lpdf` / `mv_student_t_mix_lpdf` for shared-covariance Gaussian/Student-t mixtures (including `vector[K] lps = log_w; for (k in 1:K) lps[k] += ...;`), or `log_sum_exp(scan_all ...)` / vectorized `log_sum_exp(...)` for general scalar component loops |
 
 Weights in data need a declaration that says so: `vector<lower=0>[N] w`.
 
