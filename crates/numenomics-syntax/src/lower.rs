@@ -7,9 +7,9 @@ use crate::ast::{
 use numenomics_model::{
     Atom, Bounds, DensityKernel, DimId, DimKind, DistFamily, DistModifier, Dtype, ExprId, ExprKind,
     FactorKind, FactorRole, GpKernel, IndexMap, KernelId, LinOp, Literal, MapOp, Model,
-    ODE_BDF_USER_PREFIX, ODE_RK45_LOTKA_VOLTERRA, ODE_RK45_USER_PREFIX, PotentialRole, ReduceOp,
-    ScanOutput, Size, SourceSpan, Stage, Support, Ty, VEC_LIKE_KERNEL, VarId, VarKind,
-    is_ode_kernel, parse_user_ode_kernel,
+    ODE_BDF_USER_PREFIX, ODE_RK45_USER_PREFIX, PotentialRole, ReduceOp, ScanOutput, Size,
+    SourceSpan, Stage, Support, Ty, VEC_LIKE_KERNEL, VarId, VarKind, is_ode_kernel,
+    is_rk45_ode_kernel, parse_user_ode_kernel,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use thiserror::Error;
@@ -2380,7 +2380,7 @@ impl<'a> Lowerer<'a> {
 
         // Registered ODE solver kernels: `(y0: real[State], t0: real, ts: real[Time], theta: real[Param][, rtol, atol, max_steps]) -> real[Time, State]`
         if is_ode_kernel(name) {
-            let accepts_tol = name == ODE_RK45_LOTKA_VOLTERRA;
+            let accepts_tol = is_rk45_ode_kernel(name);
             if args.len() != 4 && !(accepts_tol && args.len() == 7) {
                 return Err(LowerError {
                     span,

@@ -8,8 +8,8 @@
 //! - Rejects cyclic `Support` bound dependencies and stage violations (`Static < Data < Param < Draw`).
 
 use crate::expr::{
-    Atom, DensityKernel, ExprKind, ExprStore, LinOp, Literal, MapOp, ODE_RK45_LOTKA_VOLTERRA,
-    ScanOutput, VEC_LIKE_KERNEL, is_ode_kernel, parse_user_ode_kernel,
+    Atom, DensityKernel, ExprKind, ExprStore, LinOp, Literal, MapOp, ScanOutput, VEC_LIKE_KERNEL,
+    is_ode_kernel, is_rk45_ode_kernel, parse_user_ode_kernel,
 };
 use crate::factor::{DistFamily, DistModifier, Factor, FactorKind, FactorRole, PotentialRole};
 use crate::model::{Model, VarKind};
@@ -2106,7 +2106,7 @@ impl<'a> Checker<'a> {
         stage: Stage,
         span: SourceSpan,
     ) -> Ty {
-        let accepts_tol = kernel == ODE_RK45_LOTKA_VOLTERRA;
+        let accepts_tol = is_rk45_ode_kernel(kernel);
         if arg_tys.len() != 4 && !(accepts_tol && arg_tys.len() == 7) {
             self.err(
                 CheckErrorKind::TypeMismatch,

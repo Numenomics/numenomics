@@ -3934,10 +3934,11 @@ impl<'a> LowerCtx<'a> {
         if kernel == ODE_RK45_LOTKA_VOLTERRA {
             return self.lower_ode_rk45_lotka_volterra(args);
         }
-        if kernel == ODE_RK45_SIR || kernel == ODE_RK45_ONE_COMP_MM {
-            return Err(format!(
-                "ODE kernel `{kernel}` not yet lowered to CompiledDensity (only Lotka-Volterra is wired)"
-            ));
+        if kernel == ODE_RK45_SIR {
+            return self.lower_ode_rk45_sir(args);
+        }
+        if kernel == ODE_RK45_ONE_COMP_MM {
+            return self.lower_ode_rk45_one_comp_mm(args);
         }
         Err(format!(
             "unsupported kernel call `{kernel}` in CompiledDensity lowering"
@@ -4704,16 +4705,30 @@ impl<'a> LowerCtx<'a> {
         ))
     }
 
-    /// Lowers `ode_rk45_lotka_volterra(y0, t0, ts, theta[, rtol, atol, max_steps])`.
-    ///
-    /// When the 4-argument form omits `(rtol, atol, max_steps)`, uses the explicit canonical
-    /// contract [`ODE_RK45_DEFAULT_RTOL`], [`ODE_RK45_DEFAULT_ATOL`], and
-    /// [`ODE_RK45_DEFAULT_MAX_STEPS`] shared with `numenomics-ref`.
-    #[allow(clippy::too_many_lines)]
-    fn lower_ode_rk45_lotka_volterra(&mut self, args: &[ExprId]) -> Result<SymTensor, String> {
+    /// Parses `(y0, t0, ts, theta[, rtol, atol, max_steps])` shared by built-in explicit RK45
+    /// ODE kernels (`ode_rk45_lotka_volterra`, `ode_rk45_sir`, `ode_rk45_one_comp_mm`).
+    #[allow(clippy::type_complexity)]
+    fn parse_builtin_rk45_args(
+        &mut self,
+        kernel: &str,
+        args: &[ExprId],
+    ) -> Result<
+        (
+            SymTensor,
+            SymTensor,
+            DimId,
+            DimId,
+            f64,
+            Vec<f64>,
+            f64,
+            f64,
+            usize,
+        ),
+        String,
+    > {
         if args.len() != 4 && args.len() != 7 {
             return Err(format!(
-                "{ODE_RK45_LOTKA_VOLTERRA} expects 4 or 7 args (y0, t0, ts, theta[, rtol, atol, max_steps]), got {}",
+                "{kernel} expects 4 or 7 args (y0, t0, ts, theta[, rtol, atol, max_steps]), got {}",
                 args.len()
             ));
         }
@@ -4721,21 +4736,37 @@ impl<'a> LowerCtx<'a> {
         let init_time_t = self.lower_expr(args[1])?;
         let grid_times_t = self.lower_expr(args[2])?;
         let params_t = self.lower_expr(args[3])?;
+        if y0_t.dims.len() != 1 || grid_times_t.dims.len() != 1 || params_t.dims.len() != 1 {
+            return Err(format!(
+                "{kernel} expects 1D y0, ts, and theta tensors, got {:?}, {:?}, {:?}",
+                y0_t.shape, grid_times_t.shape, params_t.shape
+            ));
+        }
+        let tol_args = (args.len() == 7).then(|| &args[4..7]);
+        let (t0, ts, rtol, atol, max_steps) =
+            self.parse_ode_time_grid_and_tolerances(kernel, &init_time_t, &grid_times_t, tol_args)?;
+        let time_dim = grid_times_t.dims[0];
+        let state_dim = y0_t.dims[0];
+        Ok((
+            y0_t, params_t, time_dim, state_dim, t0, ts, rtol, atol, max_steps,
+        ))
+    }
+
+    /// Lowers `ode_rk45_lotka_volterra(y0, t0, ts, theta[, rtol, atol, max_steps])`.
+    ///
+    /// When the 4-argument form omits `(rtol, atol, max_steps)`, uses the explicit canonical
+    /// contract [`ODE_RK45_DEFAULT_RTOL`], [`ODE_RK45_DEFAULT_ATOL`], and
+    /// [`ODE_RK45_DEFAULT_MAX_STEPS`] shared with `numenomics-ref`.
+    #[allow(clippy::too_many_lines)]
+    fn lower_ode_rk45_lotka_volterra(&mut self, args: &[ExprId]) -> Result<SymTensor, String> {
+        let (y0_t, params_t, time_dim, state_dim, t0, ts, rtol, atol, max_steps) =
+            self.parse_builtin_rk45_args(ODE_RK45_LOTKA_VOLTERRA, args)?;
         if y0_t.data.len() != 2 || params_t.data.len() != 4 {
             return Err(format!(
                 "{ODE_RK45_LOTKA_VOLTERRA} expects y0 len 2 and theta len 4"
             ));
         }
-        let tol_args = (args.len() == 7).then(|| &args[4..7]);
-        let (t0, ts, rtol, atol, max_steps) = self.parse_ode_time_grid_and_tolerances(
-            ODE_RK45_LOTKA_VOLTERRA,
-            &init_time_t,
-            &grid_times_t,
-            tol_args,
-        )?;
         let n_times = ts.len();
-        let time_dim = grid_times_t.dims[0];
-        let state_dim = y0_t.dims[0];
         // Slots: 0 = t, 1 = u, 2 = v, 3 = alpha, 4 = beta, 5 = gamma, 6 = delta.
         let u = Expr::slot(1);
         let v = Expr::slot(2);
@@ -4770,6 +4801,130 @@ impl<'a> LowerCtx<'a> {
         Ok(SymTensor::from_vec(
             vec![time_dim, state_dim],
             vec![n_times, 2],
+            out,
+        ))
+    }
+
+    /// Lowers `ode_rk45_sir(y0, t0, ts, theta[, rtol, atol, max_steps])`.
+    ///
+    /// - `y0 = [S, I, R]` (len 3), `theta = [beta, gamma, N]` (len 3).
+    /// - Enforces `N > 0` via branchless [`UnOp::AssertPosFinite`] so `N <= 0` produces
+    ///   non-finite `k1` and clean `OutsideSupport` with zeroed gradient.
+    fn lower_ode_rk45_sir(&mut self, args: &[ExprId]) -> Result<SymTensor, String> {
+        let (y0_t, params_t, time_dim, state_dim, t0, ts, rtol, atol, max_steps) =
+            self.parse_builtin_rk45_args(ODE_RK45_SIR, args)?;
+        if y0_t.data.len() != 3 || params_t.data.len() != 3 {
+            return Err(format!(
+                "{ODE_RK45_SIR} expects y0 len 3 and theta len 3, got ({}, {})",
+                y0_t.data.len(),
+                params_t.data.len()
+            ));
+        }
+        let n_times = ts.len();
+        let active = [
+            y0_t.data.iter().any(|e| e.as_const().is_none()),
+            params_t.data.iter().any(|e| e.as_const().is_none()),
+        ];
+        // Slots: 0 = t, 1 = S, 2 = I, 3 = R, 4 = beta, 5 = gamma, 6 = N.
+        let rhs_builder = NativeDensityBuilder::over_reals(1 + 3 + 3);
+        let s = Expr::slot(1);
+        let i = Expr::slot(2);
+        let beta = Expr::slot(4);
+        let gamma = Expr::slot(5);
+        let pop = Expr::slot(6);
+        let pop_guard = pop.clone().apply(UnOp::AssertPosFinite);
+        let infection = beta * s * i.clone() / pop;
+        let recovery = gamma * i;
+        let ds = pop_guard.clone() - infection.clone();
+        let di = pop_guard.clone() + infection - recovery.clone();
+        let dr = pop_guard + recovery;
+        let compiled_rhs = rhs_builder.finish_ode_rhs(3, 3, active, &[ds, di, dr])?;
+        let out = self.builder.rk45_compiled(
+            t0,
+            ts,
+            rtol,
+            atol,
+            max_steps,
+            &y0_t.data,
+            &params_t.data,
+            compiled_rhs,
+        )?;
+        Ok(SymTensor::from_vec(
+            vec![time_dim, state_dim],
+            vec![n_times, 3],
+            out,
+        ))
+    }
+
+    /// Lowers `ode_rk45_one_comp_mm(y0, t0, ts, theta[, rtol, atol, max_steps])`.
+    ///
+    /// Supports both variants matching `numenomics-ref`:
+    /// - 2-state autonomous: `y0 = [D, C]` (len 2), `theta = [k_a, K_m, V_m]` (len 3):
+    ///   `dD/dt = -k_a * D`, `dC/dt = k_a * D - V_m * C / (K_m + C)`.
+    /// - 1-state non-autonomous: `y0 = [C]` (len 1), `theta = [k_a, K_m, V_m, D0]` (len 4):
+    ///   `dC/dt = k_a * D0 * exp(-k_a * (t - t0)) - V_m * C / (K_m + C)`.
+    ///
+    /// Enforces `K_m + C > 0` via branchless [`UnOp::AssertPosFinite`] so violations at `t0`
+    /// return `OutsideSupport` (zeroed gradient) and intermediate-stage overshoots trigger
+    /// RK45 step-size reduction.
+    fn lower_ode_rk45_one_comp_mm(&mut self, args: &[ExprId]) -> Result<SymTensor, String> {
+        let (y0_t, params_t, time_dim, state_dim, t0, ts, rtol, atol, max_steps) =
+            self.parse_builtin_rk45_args(ODE_RK45_ONE_COMP_MM, args)?;
+        let n_states = y0_t.data.len();
+        let n_params = params_t.data.len();
+        let n_times = ts.len();
+        let active = [
+            y0_t.data.iter().any(|e| e.as_const().is_none()),
+            params_t.data.iter().any(|e| e.as_const().is_none()),
+        ];
+        let rhs_builder = NativeDensityBuilder::over_reals(1 + n_states + n_params);
+        let compiled_rhs = match (n_states, n_params) {
+            (2, 3) => {
+                // Slots: 0 = t, 1 = D, 2 = C, 3 = k_a, 4 = K_m, 5 = V_m.
+                let depot = Expr::slot(1);
+                let conc = Expr::slot(2);
+                let k_a = Expr::slot(3);
+                let k_m = Expr::slot(4);
+                let v_m = Expr::slot(5);
+                let denom = k_m + conc.clone();
+                let denom_guard = denom.clone().apply(UnOp::AssertPosFinite);
+                let dd = denom_guard.clone() - k_a.clone() * depot.clone();
+                let dc = denom_guard + k_a * depot - v_m * conc / denom;
+                rhs_builder.finish_ode_rhs(2, 3, active, &[dd, dc])?
+            }
+            (1, 4) => {
+                // Slots: 0 = t, 1 = C, 2 = k_a, 3 = K_m, 4 = V_m, 5 = D0.
+                let t = Expr::slot(0);
+                let conc = Expr::slot(1);
+                let k_a = Expr::slot(2);
+                let k_m = Expr::slot(3);
+                let v_m = Expr::slot(4);
+                let d0 = Expr::slot(5);
+                let denom = k_m + conc.clone();
+                let denom_guard = denom.clone().apply(UnOp::AssertPosFinite);
+                let absorption = k_a.clone() * d0 * (-(k_a * (t - Expr::c(t0)))).exp();
+                let dc = denom_guard + absorption - v_m * conc / denom;
+                rhs_builder.finish_ode_rhs(1, 4, active, &[dc])?
+            }
+            (ny, nt) => {
+                return Err(format!(
+                    "{ODE_RK45_ONE_COMP_MM} expects (y0 len 2, theta len 3) or (y0 len 1, theta len 4), got ({ny}, {nt})"
+                ));
+            }
+        };
+        let out = self.builder.rk45_compiled(
+            t0,
+            ts,
+            rtol,
+            atol,
+            max_steps,
+            &y0_t.data,
+            &params_t.data,
+            compiled_rhs,
+        )?;
+        Ok(SymTensor::from_vec(
+            vec![time_dim, state_dim],
+            vec![n_times, n_states],
             out,
         ))
     }

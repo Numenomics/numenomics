@@ -1,6 +1,7 @@
 //! Consolidated integration test suite (single binary to eliminate redundant
 //! LLVM codegen, linking, and target/ disk bloat across test targets).
 
+mod builtin_ode_rk45;
 mod dense_gp;
 mod differential_fuzzer;
 mod fp_stabilize;

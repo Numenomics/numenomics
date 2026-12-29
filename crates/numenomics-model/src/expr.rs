@@ -866,6 +866,17 @@ pub fn is_ode_kernel(name: &str) -> bool {
     )
 }
 
+/// Returns `true` if `name` is one of the registered explicit RK4(5) ODE kernels accepting
+/// optional `(rtol, atol, max_steps)` tolerance arguments in the 7-argument form
+/// `(y0, t0, ts, theta, rtol, atol, max_steps)`.
+#[must_use]
+pub fn is_rk45_ode_kernel(name: &str) -> bool {
+    matches!(
+        name,
+        ODE_RK45_LOTKA_VOLTERRA | ODE_RK45_SIR | ODE_RK45_ONE_COMP_MM
+    )
+}
+
 /// Parses a user-defined symbolic ODE kernel name (`"ode_rk45.user:<id>"` or `"ode_bdf.user:<id>"`),
 /// returning `(stiff, id)`.
 #[must_use]

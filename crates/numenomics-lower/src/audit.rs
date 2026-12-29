@@ -194,6 +194,8 @@ fn factor_ode_rtol(model: &Model, bound: &BoundData) -> Option<f64> {
                 let explicit_rtol = if parse_user_ode_kernel(&kernel.0).is_some() && args.len() == 6
                 {
                     resolve_const_or_data_f64(model, bound, args[3])
+                } else if is_ode_kernel(&kernel.0) && args.len() == 7 {
+                    resolve_const_or_data_f64(model, bound, args[4])
                 } else {
                     None
                 };
@@ -2038,5 +2040,201 @@ model lv_loose[seq N, seq S = 2, seq P = 4](
             "lockstep LV audit failed: max_diff={}, tol={}",
             lv_report.max_diff, lv_report.tolerance
         );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn audit_builtin_ode_rk45_sir_and_one_comp_mm_density_and_grad_parity() {
+        // 1. Golden corpus `sir_model` (0-parameter) + parameterized `ode_rk45_sir` (4-arg & 7-arg)
+        let sir_golden_src = r"
+model sir_model[seq Time, seq State = 3, seq Param = 3](
+    y_init: real[State],
+    t0: real,
+    ts: real[Time],
+    theta: real[Param],
+    cases: int[Time]
+) {
+    sol = ode_rk45_sir(y_init, t0, ts, theta)
+    plate t in Time {
+        observe cases[t] ~ poisson(sol[t, 1])
+    }
+}
+";
+        let sir_golden_bound = BoundData::new()
+            .with_dim("Time", 4)
+            .with_reals("y_init", vec![762.0, 1.0, 0.0])
+            .with_reals("t0", vec![0.0])
+            .with_reals("ts", vec![1.0, 2.0, 3.0, 4.0])
+            .with_reals("theta", vec![2.0, 0.5, 763.0])
+            .with_ints("cases", vec![3, 8, 15, 30]);
+        let sir_golden_report = compile_and_audit(sir_golden_src, &sir_golden_bound);
+        assert!(
+            sir_golden_report.passed && sir_golden_report.grad_passed,
+            "golden sir_model audit failed: max_diff={}, tol={}",
+            sir_golden_report.max_diff,
+            sir_golden_report.tolerance
+        );
+
+        let sir_param_src = r"
+model sir_param[seq Time, seq State = 3, seq Param = 3](
+    y_init: real[State],
+    t0: real,
+    ts: real[Time],
+    cases: int[Time]
+) {
+    theta: positive[Param] ~ log_normal(0.5, 0.5)
+    sol = ode_rk45_sir(y_init, t0, ts, theta)
+    plate t in Time {
+        observe cases[t] ~ poisson(sol[t, 1])
+    }
+}
+";
+        let sir_param_bound = BoundData::new()
+            .with_dim("Time", 4)
+            .with_reals("y_init", vec![762.0, 1.0, 0.0])
+            .with_reals("t0", vec![0.0])
+            .with_reals("ts", vec![0.5, 1.0, 2.0, 3.0])
+            .with_ints("cases", vec![3, 8, 15, 30]);
+        let sir_param_report = compile_and_audit(sir_param_src, &sir_param_bound);
+        assert!(
+            sir_param_report.passed && sir_param_report.grad_passed,
+            "parameterized SIR audit failed: max_diff={}, tol={}, grad_max_diff={}, grad_tol={}",
+            sir_param_report.max_diff,
+            sir_param_report.tolerance,
+            sir_param_report.grad_max_diff,
+            sir_param_report.grad_tolerance
+        );
+        assert_eq!(sir_param_report.grad_coords_checked, 3);
+
+        // 7-arg SIR explicit rtol must be read by `factor_ode_rtol`.
+        let sir_7arg_src = r"
+model sir_7arg[seq Time, seq State = 3, seq Param = 3](
+    y_init: real[State],
+    t0: real,
+    ts: real[Time],
+    cases: int[Time]
+) {
+    theta: positive[Param] ~ log_normal(0.5, 0.5)
+    sol = ode_rk45_sir(y_init, t0, ts, theta, 1e-11, 1e-13, 200000)
+    plate t in Time {
+        observe cases[t] ~ poisson(sol[t, 1])
+    }
+}
+";
+        let sir_7arg_model =
+            compile_source(sir_7arg_src, &ModuleRegistry::new(), None).expect("compile sir_7arg");
+        assert_eq!(
+            factor_ode_rtol(&sir_7arg_model, &sir_param_bound),
+            Some(1e-11)
+        );
+        let sir_7arg_report = compile_and_audit(sir_7arg_src, &sir_param_bound);
+        assert!(
+            sir_7arg_report.passed && sir_7arg_report.grad_passed,
+            "7-arg SIR audit failed: max_diff={}, tol={}, grad_max_diff={}, grad_tol={}",
+            sir_7arg_report.max_diff,
+            sir_7arg_report.tolerance,
+            sir_7arg_report.grad_max_diff,
+            sir_7arg_report.grad_tolerance
+        );
+
+        // 2. Golden corpus `pk_one_comp_mm` + parameterized 2-state & 1-state `ode_rk45_one_comp_mm`
+        let mm_golden_src = r"
+model pk_one_comp_mm[seq Time, seq State = 2, seq Param = 3](
+    y_init: real[State],
+    t0: real,
+    ts: real[Time],
+    theta: real[Param],
+    obs: real[Time]
+) {
+    sigma: positive ~ exponential(1.0)
+    sol = ode_rk45_one_comp_mm(y_init, t0, ts, theta)
+    plate t in Time {
+        observe obs[t] ~ log_normal(log(sol[t, 1]), sigma)
+    }
+}
+";
+        let mm_golden_bound = BoundData::new()
+            .with_dim("Time", 3)
+            .with_reals("y_init", vec![30.0, 0.0])
+            .with_reals("t0", vec![0.0])
+            .with_reals("ts", vec![0.5, 1.0, 2.0])
+            .with_reals("theta", vec![1.2, 5.0, 2.5])
+            .with_reals("obs", vec![10.0, 15.0, 18.0]);
+        let mm_golden_report = compile_and_audit(mm_golden_src, &mm_golden_bound);
+        assert!(
+            mm_golden_report.passed && mm_golden_report.grad_passed,
+            "golden pk_one_comp_mm audit failed: max_diff={}, tol={}, grad_max_diff={}, grad_tol={}",
+            mm_golden_report.max_diff,
+            mm_golden_report.tolerance,
+            mm_golden_report.grad_max_diff,
+            mm_golden_report.grad_tolerance
+        );
+
+        let mm_2d_param_src = r"
+model mm_2d_param[seq Time, seq State = 2, seq Param = 3](
+    y_init: real[State],
+    t0: real,
+    ts: real[Time],
+    obs: real[Time]
+) {
+    theta: positive[Param] ~ log_normal(0.5, 0.5)
+    sigma: positive ~ exponential(1.0)
+    sol = ode_rk45_one_comp_mm(y_init, t0, ts, theta, 1e-11, 1e-13, 200000)
+    plate t in Time {
+        observe obs[t] ~ log_normal(log(sol[t, 1]), sigma)
+    }
+}
+";
+        let mm_2d_bound = BoundData::new()
+            .with_dim("Time", 3)
+            .with_reals("y_init", vec![30.0, 0.0])
+            .with_reals("t0", vec![0.0])
+            .with_reals("ts", vec![0.5, 1.0, 2.0])
+            .with_reals("obs", vec![10.0, 15.0, 18.0]);
+        let mm_2d_model =
+            compile_source(mm_2d_param_src, &ModuleRegistry::new(), None).expect("compile mm_2d");
+        assert_eq!(factor_ode_rtol(&mm_2d_model, &mm_2d_bound), Some(1e-11));
+        let mm_2d_report = compile_and_audit(mm_2d_param_src, &mm_2d_bound);
+        assert!(
+            mm_2d_report.passed && mm_2d_report.grad_passed,
+            "2-state MM audit failed: max_diff={}, tol={}, grad_max_diff={}, grad_tol={}",
+            mm_2d_report.max_diff,
+            mm_2d_report.tolerance,
+            mm_2d_report.grad_max_diff,
+            mm_2d_report.grad_tolerance
+        );
+        assert_eq!(mm_2d_report.grad_coords_checked, 4);
+
+        let mm_1d_param_src = r"
+model mm_1d_param[seq Time, seq State = 1, seq Param = 4](
+    y_init: real[State],
+    t0: real,
+    ts: real[Time],
+    obs: real[Time]
+) {
+    theta: positive[Param] ~ log_normal(0.5, 0.5)
+    sigma: positive ~ exponential(1.0)
+    sol = ode_rk45_one_comp_mm(y_init, t0, ts, theta)
+    plate t in Time {
+        observe obs[t] ~ log_normal(log(sol[t, 0]), sigma)
+    }
+}
+";
+        let mm_1d_bound = BoundData::new()
+            .with_dim("Time", 3)
+            .with_reals("y_init", vec![0.5])
+            .with_reals("t0", vec![0.25])
+            .with_reals("ts", vec![0.75, 1.25, 2.25])
+            .with_reals("obs", vec![1.0, 1.5, 1.8]);
+        let mm_1d_report = compile_and_audit(mm_1d_param_src, &mm_1d_bound);
+        assert!(
+            mm_1d_report.passed && mm_1d_report.grad_passed,
+            "1-state MM audit failed: max_diff={}, tol={}, grad_max_diff={}, grad_tol={}",
+            mm_1d_report.max_diff,
+            mm_1d_report.tolerance,
+            mm_1d_report.grad_max_diff,
+            mm_1d_report.grad_tolerance
+        );
+        assert_eq!(mm_1d_report.grad_coords_checked, 5);
     }
 }
