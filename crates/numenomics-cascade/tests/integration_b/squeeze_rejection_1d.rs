@@ -1107,3 +1107,173 @@ fn extreme_multi_obs_n20000_y1e6_outward_group_stats_and_budget_respected() {
         out_b.telemetry.n_full_evals
     );
 }
+
+#[test]
+fn stage0_peeled_nonzero_log_det_exact_log_z_enclosure() {
+    use numenomics_cascade::target::Target;
+    use numenomics_ir::AffinePeel;
+
+    // Affine-peeled oracle in z-space: u = A z + b with A = scale * I_10 (|det A| = scale^10 != 1).
+    // oracle(z) = graph(scale * z + b) + extra_const.
+    // Exact integral: ∫ exp(oracle(z)) dz = exp(extra_const - log|det A|) * ∫ exp(graph(u)) du.
+    struct PeeledGraphTarget {
+        graph: FactorGraph,
+        scale: f64,
+        shift_b: Vec<f64>,
+        extra_const: f64,
+    }
+    impl Target for PeeledGraphTarget {
+        fn dim(&self) -> usize {
+            self.graph.dim()
+        }
+        fn log_density(&self, z: &[f64]) -> f64 {
+            let u: Vec<f64> = z
+                .iter()
+                .zip(&self.shift_b)
+                .map(|(&zi, &bi)| self.scale * zi + bi)
+                .collect();
+            self.graph.eval_log_density(&u).unwrap() + self.extra_const
+        }
+        fn log_density_grad(&self, z: &[f64], grad: &mut [f64]) -> f64 {
+            let u: Vec<f64> = z
+                .iter()
+                .zip(&self.shift_b)
+                .map(|(&zi, &bi)| self.scale * zi + bi)
+                .collect();
+            let lp = self.graph.eval_log_density_grad(&u, grad).unwrap();
+            for g in grad.iter_mut() {
+                *g *= self.scale;
+            }
+            lp + self.extra_const
+        }
+        fn normalization(&self) -> NormalizationProvenance {
+            NormalizationProvenance::Exact
+        }
+    }
+
+    let build_graph = || {
+        let mut g = FactorGraph::new();
+        let mu = g.add_block("mu", VarType::Continuous, &[], false).unwrap();
+        let tau = g
+            .add_block(
+                "tau",
+                VarType::Constrained(SupportConstraint::LowerBound(0.0)),
+                &[],
+                false,
+            )
+            .unwrap();
+        let theta = g
+            .add_block("theta", VarType::Continuous, &[8], true)
+            .unwrap();
+        g.add_factor(
+            "mu_prior",
+            FactorKind::Normal,
+            &[g.var(mu, 0), Expr::c(0.0), Expr::c(5.0)],
+        )
+        .unwrap();
+        g.add_factor(
+            "tau_prior",
+            FactorKind::Cauchy,
+            &[g.var(tau, 0), Expr::c(0.0), Expr::c(5.0)],
+        )
+        .unwrap();
+        g.add_factor("tau_half_norm", FactorKind::Expression, &[Expr::c(LN_2)])
+            .unwrap();
+        for j in 0..8 {
+            g.add_factor(
+                format!("th[{j}]"),
+                FactorKind::Normal,
+                &[g.var(theta, j), g.var(mu, 0), g.var(tau, 0)],
+            )
+            .unwrap();
+            g.add_factor(
+                format!("y[{j}]"),
+                FactorKind::Normal,
+                &[
+                    Expr::c(EIGHT_SCHOOLS_Y[j]),
+                    g.var(theta, j),
+                    Expr::c(EIGHT_SCHOOLS_SIGMA[j]),
+                ],
+            )
+            .unwrap();
+        }
+        g
+    };
+
+    // Test A = 2*I, A = 0.5*I, and A = 1.001*I under both:
+    // (a) Jacobian-preserving oracle (`extra_const = log|det A| + c`, so log Z = ref + c), and
+    // (b) bare `graph(A z + b)` (`extra_const = 0`, so log Z = ref - log|det A|).
+    let d = 10usize;
+    let shift_b: Vec<f64> = (0..d).map(|i| 0.1 * (i as f64) - 0.3).collect();
+    for &(scale, add_jac, c_shift) in &[
+        (2.0_f64, true, 0.0_f64),
+        (0.5_f64, true, 0.0_f64),
+        (1.001_f64, true, 2.5_f64),
+        (2.0_f64, false, 0.0_f64),
+        (0.5_f64, false, 0.0_f64),
+    ] {
+        let g = build_graph();
+        let mut mat_a = vec![0.0_f64; d * d];
+        for i in 0..d {
+            mat_a[i * d + i] = scale;
+        }
+        let peel = AffinePeel::new(mat_a, shift_b.clone(), d, "u").expect("valid peel");
+        let log_abs_det = peel.log_abs_det_a;
+        let extra_const = if add_jac {
+            log_abs_det + c_shift
+        } else {
+            c_shift
+        };
+        let expected_log_z = if add_jac {
+            EIGHT_SCHOOLS_LOG_Z_REF + c_shift
+        } else {
+            EIGHT_SCHOOLS_LOG_Z_REF - log_abs_det + c_shift
+        };
+
+        let mut mg = ModelGraph::from_factor_graph("test_peeled", g.clone());
+        mg.affine_peel = Some(peel);
+        mg.requires_affine_peel = true;
+
+        let target = PeeledGraphTarget {
+            graph: g,
+            scale,
+            shift_b: shift_b.clone(),
+            extra_const,
+        };
+        let cfg = CascadeConfig {
+            n_chains: 2,
+            draws_per_chain: 200,
+            seed: 31,
+            output_contract: OutputContract::IntegralEstimate,
+            ..CascadeConfig::default()
+        };
+        let out = run_cascade_with_model(&target, Some(&mg), &cfg);
+        assert!(
+            !out.abstained,
+            "peeled scale={scale} add_jac={add_jac} abstained: {:?}",
+            out.abstain_reason
+        );
+        assert!(
+            out.diagnostics.whitebox_affine_peeled,
+            "peeled scale={scale}: expected whitebox_affine_peeled=true"
+        );
+        assert_eq!(
+            out.diagnostics.kernel,
+            Some(CascadeKernel::SqueezeRejection1D),
+            "peeled scale={scale}: notes={:?}",
+            out.diagnostics.notes
+        );
+        let ie = out.integral_estimate.expect("IntegralEstimateSummary");
+        let lz = ie.absolute_log_z_hat.expect("absolute_log_z_hat");
+        let lb = ie.log_z_lb.expect("log_z_lb");
+        let ub = ie.log_z_ub.expect("log_z_ub");
+        assert!(
+            (lz - expected_log_z).abs() <= 1e-11,
+            "peeled scale={scale} add_jac={add_jac}: log_z={lz:.15} vs expected={expected_log_z:.15}"
+        );
+        assert!(
+            lb <= expected_log_z && expected_log_z <= ub,
+            "peeled scale={scale} add_jac={add_jac}: expected {expected_log_z:.15} outside [{lb:.15}, {ub:.15}]"
+        );
+    }
+}

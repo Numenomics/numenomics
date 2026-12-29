@@ -23,7 +23,7 @@ use std::time::Instant;
 use numenomics_cascade::cascade::engine::{
     CascadeConfig, CascadeDiagnostics, CascadeKernel, CollapsedNormalGroup,
     CollapsedNormalHierarchy, DEFAULT_SQUEEZE_BINS, GaussianLocationPrior, GroupSuffBounds,
-    OutputContract, ScalePrior1D, run_cascade_with_model,
+    OutputContract, ScalePrior1D, SqueezeError, run_cascade_with_model,
 };
 use numenomics_cascade::target::Target;
 use numenomics_core::oracle::NormalizationProvenance;
@@ -1653,6 +1653,7 @@ impl NativeCascadeSession {
         // `[log Z_lb, log Z_ub]` enclosure (Pass 4 collapsed 1D scale core or 2D with
         // 1D Gaussian-conjugate global location `mu`).
         let mut squeeze_fallback_note: Option<String> = None;
+        let mut squeeze_spent_evals: u64 = 0;
         if let Some((spec, hierarchy, probe_evals)) = self.prepare_verified_collapsed_core_1d(cfg) {
             match self.run_exact_collapsed_core_1d(
                 &spec,
@@ -1665,7 +1666,10 @@ impl NativeCascadeSession {
                 &model_hash,
             )? {
                 CollapsedCore1DAttempt::Completed(res) => return Ok(*res),
-                CollapsedCore1DAttempt::Fallback(note) => squeeze_fallback_note = Some(note),
+                CollapsedCore1DAttempt::Fallback { note, spent_evals } => {
+                    squeeze_fallback_note = Some(note);
+                    squeeze_spent_evals = spent_evals;
+                }
             }
         }
 
@@ -1684,8 +1688,15 @@ impl NativeCascadeSession {
             .model_graph
             .as_ref()
             .filter(|mg| mg.dim == target.dim());
+        let fallback_max_evals = if cfg.max_evals == 0 {
+            0
+        } else {
+            cfg.max_evals
+                .saturating_sub(usize::try_from(squeeze_spent_evals).unwrap_or(usize::MAX))
+                .max(1)
+        };
         let cascade_cfg = CascadeConfig {
-            max_evals: cfg.max_evals,
+            max_evals: fallback_max_evals,
             max_seconds: cfg
                 .max_seconds
                 .and_then(|s| (s > 0.0 && s.is_finite()).then_some((s * 0.96).max(0.05))),
@@ -1741,6 +1752,13 @@ impl NativeCascadeSession {
         };
         if let Some(note) = squeeze_fallback_note {
             out.diagnostics.notes.push(note);
+        }
+        if squeeze_spent_evals > 0 {
+            out.diagnostics.total_evals = out
+                .diagnostics
+                .total_evals
+                .saturating_add(squeeze_spent_evals);
+            out.diagnostics.max_evals = cfg.max_evals as u64;
         }
 
         let n_faults = target.faults();
@@ -1853,6 +1871,7 @@ impl NativeCascadeSession {
         }
 
         let mut squeeze_fallback_note: Option<String> = None;
+        let mut squeeze_spent_evals: u64 = 0;
         if let Some((spec, hierarchy, probe_evals)) = self.prepare_verified_collapsed_core_1d(cfg) {
             match self.run_exact_collapsed_core_1d_flat(
                 &spec,
@@ -1864,7 +1883,10 @@ impl NativeCascadeSession {
                 &model_hash,
             )? {
                 CollapsedCore1DAttempt::Completed(res) => return Ok(*res),
-                CollapsedCore1DAttempt::Fallback(note) => squeeze_fallback_note = Some(note),
+                CollapsedCore1DAttempt::Fallback { note, spent_evals } => {
+                    squeeze_fallback_note = Some(note);
+                    squeeze_spent_evals = spent_evals;
+                }
             }
         }
 
@@ -1883,8 +1905,15 @@ impl NativeCascadeSession {
             .model_graph
             .as_ref()
             .filter(|mg| mg.dim == target.dim());
+        let fallback_max_evals = if cfg.max_evals == 0 {
+            0
+        } else {
+            cfg.max_evals
+                .saturating_sub(usize::try_from(squeeze_spent_evals).unwrap_or(usize::MAX))
+                .max(1)
+        };
         let cascade_cfg = CascadeConfig {
-            max_evals: cfg.max_evals,
+            max_evals: fallback_max_evals,
             max_seconds: cfg
                 .max_seconds
                 .and_then(|s| (s > 0.0 && s.is_finite()).then_some((s * 0.96).max(0.05))),
@@ -1926,6 +1955,13 @@ impl NativeCascadeSession {
         };
         if let Some(note) = squeeze_fallback_note {
             out.diagnostics.notes.push(note);
+        }
+        if squeeze_spent_evals > 0 {
+            out.diagnostics.total_evals = out
+                .diagnostics
+                .total_evals
+                .saturating_add(squeeze_spent_evals);
+            out.diagnostics.max_evals = cfg.max_evals as u64;
         }
 
         let n_faults = target.faults();
@@ -2193,6 +2229,9 @@ impl NativeCascadeSession {
         };
         let reconstruct_s = t_recon.elapsed().as_secs_f64();
         let wall_time_s = t_infer.elapsed().as_secs_f64();
+        // Zero Monte Carlo SE for exact 0-D analytic evaluation (asserted by
+        // `zero_dim_exact_elimination_returns_analytic_log_z_and_draws`); `log_z_lb`/`log_z_ub`
+        // stay `None` because 0-D does not compute outward-rounded interval bounds.
         let (log_z, log_z_se) = match (logp, &self.provenance) {
             (Some(v), NormalizationProvenance::Exact) => (Some(v), Some(0.0)),
             _ => (None, None),
@@ -2322,6 +2361,9 @@ impl NativeCascadeSession {
         };
         let reconstruct_s = t_recon.elapsed().as_secs_f64();
         let wall_time_s = t_infer.elapsed().as_secs_f64();
+        // Zero Monte Carlo SE for exact 0-D analytic evaluation (asserted by
+        // `zero_dim_exact_elimination_returns_analytic_log_z_and_draws`); `log_z_lb`/`log_z_ub`
+        // stay `None` because 0-D does not compute outward-rounded interval bounds.
         let (log_z, log_z_se) = match (logp, &self.provenance) {
             (Some(v), NormalizationProvenance::Exact) => (Some(v), Some(0.0)),
             _ => (None, None),
@@ -2494,9 +2536,16 @@ impl NativeCascadeSession {
             ) {
                 Ok(out) => out,
                 Err(err) => {
-                    return Ok(CollapsedCore1DAttempt::Fallback(format!(
-                        "1D collapsed-core squeeze rejection failed closed and fell back to Cascade: {err}"
-                    )));
+                    let extra_spent = match &err {
+                        SqueezeError::BudgetExceeded { used_evals, .. } => *used_evals,
+                        _ => (DEFAULT_SQUEEZE_BINS as u64).saturating_add(90),
+                    };
+                    return Ok(CollapsedCore1DAttempt::Fallback {
+                        note: format!(
+                            "1D collapsed-core squeeze rejection failed closed and fell back to Cascade: {err}"
+                        ),
+                        spent_evals: probe_evals.saturating_add(extra_spent),
+                    });
                 }
             };
             let mut red_chains = Vec::with_capacity(n_chains);
@@ -2541,8 +2590,8 @@ impl NativeCascadeSession {
         let (sample_out, chains_constrained, draws_constrained, draws_unconstrained, reconstruct_s) =
             match attempt {
                 CollapsedCore1DAttempt::Completed(data) => *data,
-                CollapsedCore1DAttempt::Fallback(note) => {
-                    return Ok(CollapsedCore1DAttempt::Fallback(note));
+                CollapsedCore1DAttempt::Fallback { note, spent_evals } => {
+                    return Ok(CollapsedCore1DAttempt::Fallback { note, spent_evals });
                 }
             };
 
@@ -2714,9 +2763,16 @@ impl NativeCascadeSession {
             ) {
                 Ok(out) => out,
                 Err(err) => {
-                    return Ok(CollapsedCore1DAttempt::Fallback(format!(
-                        "1D collapsed-core squeeze rejection failed closed and fell back to Cascade: {err}"
-                    )));
+                    let extra_spent = match &err {
+                        SqueezeError::BudgetExceeded { used_evals, .. } => *used_evals,
+                        _ => (DEFAULT_SQUEEZE_BINS as u64).saturating_add(90),
+                    };
+                    return Ok(CollapsedCore1DAttempt::Fallback {
+                        note: format!(
+                            "1D collapsed-core squeeze rejection failed closed and fell back to Cascade: {err}"
+                        ),
+                        spent_evals: probe_evals.saturating_add(extra_spent),
+                    });
                 }
             };
             let mut red_chains = Vec::with_capacity(n_chains);
@@ -2758,8 +2814,8 @@ impl NativeCascadeSession {
 
         let (sample_out, flat_draws, reconstruct_s) = match attempt {
             CollapsedCore1DAttempt::Completed(data) => *data,
-            CollapsedCore1DAttempt::Fallback(note) => {
-                return Ok(CollapsedCore1DAttempt::Fallback(note));
+            CollapsedCore1DAttempt::Fallback { note, spent_evals } => {
+                return Ok(CollapsedCore1DAttempt::Fallback { note, spent_evals });
             }
         };
 
@@ -3028,7 +3084,7 @@ impl NativeCascadeSession {
 
 enum CollapsedCore1DAttempt<T> {
     Completed(Box<T>),
-    Fallback(String),
+    Fallback { note: String, spent_evals: u64 },
 }
 
 struct WorkerDiagMeta<'a> {

@@ -3587,7 +3587,7 @@ fn try_run_stage0_gaussian_collapse(
                 {
                     Err(SqueezeError::BudgetExceeded {
                         max_evals: rem,
-                        used_evals: min_setup,
+                        used_evals: 0,
                     })
                 } else {
                     core.hierarchy
@@ -3604,14 +3604,24 @@ fn try_run_stage0_gaussian_collapse(
                                 Some(rem) => Some(rem - setup_evals),
                                 None => None,
                             };
-                            let (u_chains, tel) = env.sample_chains_budgeted(
-                                &|u| core.hierarchy.ell(u),
-                                n_chains_req,
-                                n_req,
-                                cfg.seed,
-                                cfg.parallel_chains,
-                                rem_sample,
-                            )?;
+                            let (u_chains, tel) = env
+                                .sample_chains_budgeted(
+                                    &|u| core.hierarchy.ell(u),
+                                    n_chains_req,
+                                    n_req,
+                                    cfg.seed,
+                                    cfg.parallel_chains,
+                                    rem_sample,
+                                )
+                                .map_err(|e| match e {
+                                    SqueezeError::BudgetExceeded { used_evals, .. } => {
+                                        SqueezeError::BudgetExceeded {
+                                            max_evals: remaining_cap.unwrap_or(0),
+                                            used_evals: setup_evals.saturating_add(used_evals),
+                                        }
+                                    }
+                                    other => other,
+                                })?;
                             let s = core.hierarchy.tangent_scale();
                             let mut r_chains = Vec::with_capacity(n_chains_req);
                             for ch in u_chains {
@@ -3637,21 +3647,20 @@ fn try_run_stage0_gaussian_collapse(
                     budget.add(tel.setup_evals.saturating_add(tel.n_full_evals));
                     let exact_norm = compiled.normalization() == NormalizationProvenance::Exact;
                     // Account for both `graph_log_offset` (e.g. untruncated Cauchy on Positive)
-                    // and `compiled.offset()` (constant shift `oracle - graph`) plus affine-peel
-                    // Jacobian `- peel.log_abs_det_a` with outward FP64 rounding.
+                    // and `compiled.offset()` (constant shift `oracle_u - graph_u`). Note that
+                    // when affine peeling is active, `CompiledTarget` ALREADY evaluates the
+                    // oracle in `u`-space as `lp_z - log|det A|` (`compiled_target.rs:405,433`),
+                    // so `compiled.offset()` and the parity-probe differences `lp_c - lp_g`
+                    // already carry `-log|det A|`: do NOT subtract `peel.log_abs_det_a` again.
                     let c_off = compiled.offset();
-                    let peel_adj = peel_for_unmap.map_or(0.0, |p| p.log_abs_det_a);
                     let shifted_evidence = if c_off.is_finite()
-                        && peel_adj.is_finite()
                         && oracle_diff_min.is_finite()
                         && oracle_diff_max.is_finite()
                     {
                         let raw_dn = oracle_diff_min.min(c_off);
                         let raw_up = oracle_diff_max.max(c_off);
-                        let zero_shift = core.graph_log_offset == 0.0
-                            && peel_adj == 0.0
-                            && raw_dn == 0.0
-                            && raw_up == 0.0;
+                        let zero_shift =
+                            core.graph_log_offset == 0.0 && raw_dn == 0.0 && raw_up == 0.0;
                         let (lb, ub, hat) = if zero_shift {
                             let hat = enc
                                 .log_z_point
@@ -3659,14 +3668,14 @@ fn try_run_stage0_gaussian_collapse(
                             (enc.log_z_lb, enc.log_z_ub, hat)
                         } else {
                             let off_dn = numenomics_ir::interval::next_down_n(
-                                (core.graph_log_offset + raw_dn) - peel_adj,
+                                core.graph_log_offset + raw_dn,
                                 8,
                             );
                             let off_up = numenomics_ir::interval::next_up_n(
-                                (core.graph_log_offset + raw_up) - peel_adj,
+                                core.graph_log_offset + raw_up,
                                 8,
                             );
-                            let off_mid = (core.graph_log_offset + c_off) - peel_adj;
+                            let off_mid = core.graph_log_offset + c_off;
                             let lb = (enc.log_z_lb + off_dn).next_down();
                             let ub = (enc.log_z_ub + off_up).next_up();
                             let hat = enc
@@ -3720,6 +3729,9 @@ fn try_run_stage0_gaussian_collapse(
                     (r_chains, None, None, diag)
                 }
                 Err(err) => {
+                    if let SqueezeError::BudgetExceeded { used_evals, .. } = err {
+                        budget.add(used_evals);
+                    }
                     if cfg.output_contract != OutputContract::IndependentBatch
                         || cfg.force_kernel == Some(CascadeKernel::SqueezeRejection1D)
                         || unhoisted_block.is_some()

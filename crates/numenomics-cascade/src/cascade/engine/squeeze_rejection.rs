@@ -369,6 +369,10 @@ struct ValidatedBin {
 
 /// Lean-certified zero-slack log-evidence enclosure `[log_z_lb, log_z_ub]`
 /// (`Cascade.Transforms.CollapsedCoreEvidence`).
+///
+/// The real-valued Lean 4 proofs establish exact enclosure soundness over ℝ; IEEE-754 FP64
+/// directed rounding and `libm` ULP slack assumptions (`TRANSCENDENTAL_ULPS`, `SPECIAL_ULPS`)
+/// lie outside the formal real-arithmetic proofs.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CertifiedLogZEnclosure {
     /// Certified outward-rounded lower bound `log Z_lb <= log Z_full` (zero slack).
@@ -2354,12 +2358,12 @@ impl CollapsedNormalHierarchy {
         max_evals: Option<u64>,
     ) -> Result<CollapsedCoreSampleOutput, SqueezeError> {
         if let Some(cap) = max_evals {
-            // Cheap pre-check so tiny budgets decline before building a large adaptive envelope.
+            // Cheap pre-check so tiny budgets decline before spending any envelope evaluations.
             let min_setup = (n_bins as u64).saturating_add(90);
             if cap < min_setup {
                 return Err(SqueezeError::BudgetExceeded {
                     max_evals: cap,
-                    used_evals: min_setup,
+                    used_evals: 0,
                 });
             }
         }
@@ -2377,14 +2381,22 @@ impl CollapsedNormalHierarchy {
             }
             None => None,
         };
-        let (u_chains, telemetry) = env.sample_chains_budgeted(
-            &|u| self.ell(u),
-            n_chains,
-            draws_per_chain,
-            seed,
-            parallel,
-            remaining,
-        )?;
+        let (u_chains, telemetry) = env
+            .sample_chains_budgeted(
+                &|u| self.ell(u),
+                n_chains,
+                draws_per_chain,
+                seed,
+                parallel,
+                remaining,
+            )
+            .map_err(|e| match e {
+                SqueezeError::BudgetExceeded { used_evals, .. } => SqueezeError::BudgetExceeded {
+                    max_evals: max_evals.unwrap_or(0),
+                    used_evals: setup_evals.saturating_add(used_evals),
+                },
+                other => other,
+            })?;
 
         let backsample_chain = |ci: usize| -> Result<Vec<(Option<f64>, f64)>, SqueezeError> {
             let ch = &u_chains[ci];
