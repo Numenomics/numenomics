@@ -1026,3 +1026,72 @@ fn exc01_ord02_kernel_domain_boundary_and_determinism_contracts() {
     assert_eq!(heavy_tail::imh_admit(10, 9, 1, 500, 0), 0);
     assert_eq!(heavy_tail::imh_admit(5, 10, 1, 1001, 0), 0);
 }
+
+#[test]
+fn v09_sparse_gaussian_kernel_contracts() {
+    use numenomics_kernels::v09_sparse_gaussian::{
+        v09_arrowhead_blocks_disjoint, v09_banded_lower_slot_valid, v09_csc_col_span_valid,
+        v09_etree_parent_acyclic, v09_takahashi_offdiag_valid,
+    };
+
+    // 1. Elimination-tree parent acyclicity (`parent == dim` encodes root).
+    assert_eq!(v09_etree_parent_acyclic(0, 0, 0), 0);
+    assert_eq!(v09_etree_parent_acyclic(0, 0, 4), 0); // self-loop rejected
+    assert_eq!(v09_etree_parent_acyclic(2, 1, 4), 0); // back-edge rejected
+    assert_eq!(v09_etree_parent_acyclic(2, 5, 4), 0); // parent > dim rejected
+    assert_eq!(v09_etree_parent_acyclic(4, 4, 4), 0); // col == dim rejected
+    assert_eq!(v09_etree_parent_acyclic(0, 1, 4), 1);
+    assert_eq!(v09_etree_parent_acyclic(3, 4, 4), 1); // root sentinel
+    assert_eq!(
+        v09_etree_parent_acyclic(u32::MAX - 1, u32::MAX, u32::MAX),
+        1
+    );
+    assert_eq!(v09_etree_parent_acyclic(u32::MAX, u32::MAX, u32::MAX), 0);
+
+    // 2. CSC/CSR column-pointer span monotonicity & non-empty diagonal pivot.
+    assert_eq!(v09_csc_col_span_valid(0, 0, 0), 0);
+    assert_eq!(v09_csc_col_span_valid(3, 3, 10), 0); // empty column rejected
+    assert_eq!(v09_csc_col_span_valid(5, 4, 10), 0); // non-monotone rejected
+    assert_eq!(v09_csc_col_span_valid(0, 11, 10), 0); // out-of-bounds rejected
+    assert_eq!(v09_csc_col_span_valid(0, 1, 10), 1);
+    assert_eq!(v09_csc_col_span_valid(9, 10, 10), 1);
+    assert_eq!(v09_csc_col_span_valid(u32::MAX - 1, u32::MAX, u32::MAX), 1);
+    assert_eq!(v09_csc_col_span_valid(u32::MAX, u32::MAX, u32::MAX), 0);
+
+    // 3. Arrowhead leaf/hub partition & disjointness.
+    assert_eq!(v09_arrowhead_blocks_disjoint(0, 4, 4, 64), 0);
+    assert_eq!(v09_arrowhead_blocks_disjoint(4, 0, 4, 64), 0);
+    assert_eq!(v09_arrowhead_blocks_disjoint(10, 65, 75, 64), 0);
+    assert_eq!(v09_arrowhead_blocks_disjoint(10, 5, 16, 64), 0);
+    assert_eq!(v09_arrowhead_blocks_disjoint(10, 5, 15, 64), 1);
+    assert_eq!(
+        v09_arrowhead_blocks_disjoint(u32::MAX - 4, 4, u32::MAX, 64),
+        1
+    );
+    assert_eq!(v09_arrowhead_blocks_disjoint(u32::MAX, 1, u32::MAX, 64), 0);
+
+    // 4. Lower-triangular banded / tridiagonal slot validator (overflow-free).
+    assert_eq!(v09_banded_lower_slot_valid(0, 0, 0, 1), 0);
+    assert_eq!(v09_banded_lower_slot_valid(0, 1, 4, 1), 0); // upper triangle rejected
+    assert_eq!(v09_banded_lower_slot_valid(2, 0, 4, 1), 0); // outside tridiagonal band
+    assert_eq!(v09_banded_lower_slot_valid(4, 3, 4, 1), 0); // row == dim
+    assert_eq!(v09_banded_lower_slot_valid(0, 0, 4, 0), 1); // diagonal band=0
+    assert_eq!(v09_banded_lower_slot_valid(1, 0, 4, 0), 0);
+    assert_eq!(v09_banded_lower_slot_valid(1, 0, 4, 1), 1); // tridiagonal subdiag
+    assert_eq!(
+        v09_banded_lower_slot_valid(u32::MAX - 1, u32::MAX - 2, u32::MAX, u32::MAX),
+        1
+    );
+
+    // 5. Takahashi reverse-order selected-inverse off-diagonal dependency & bounds.
+    assert_eq!(v09_takahashi_offdiag_valid(2, 2, 5, 3, 5, 10), 0); // diagonal k==j rejected
+    assert_eq!(v09_takahashi_offdiag_valid(3, 2, 5, 3, 5, 10), 0); // reverse order violated
+    assert_eq!(v09_takahashi_offdiag_valid(2, 5, 5, 3, 5, 10), 0); // k == dim rejected
+    assert_eq!(v09_takahashi_offdiag_valid(2, 4, 5, 5, 5, 10), 0); // slot == col_end rejected
+    assert_eq!(v09_takahashi_offdiag_valid(2, 4, 5, 4, 11, 10), 0); // col_end > nnz rejected
+    assert_eq!(v09_takahashi_offdiag_valid(2, 4, 5, 4, 5, 10), 1);
+    assert_eq!(
+        v09_takahashi_offdiag_valid(0, u32::MAX - 1, u32::MAX, u32::MAX - 1, u32::MAX, u32::MAX),
+        1
+    );
+}

@@ -23,18 +23,11 @@ use faer::linalg::matmul::triangular::{self as faer_tri_matmul, BlockStructure};
 use faer::linalg::triangular_solve::{
     solve_lower_triangular_in_place, solve_upper_triangular_in_place,
 };
-use faer::reborrow::ReborrowMut;
-use faer::sparse::linalg::SupernodalThreshold;
-use faer::sparse::linalg::cholesky::{
-    CholeskySymbolicParams, SymbolicCholesky, SymbolicCholeskyRaw, SymmetricOrdering,
-    factorize_symbolic_cholesky, simplicial,
-};
-use faer::sparse::linalg::triangular_solve as sparse_tri_solve;
-use faer::sparse::{Pair, SparseColMatRef, SymbolicSparseColMat};
-use faer::{Accum, Conj, MatMut, MatRef, Par, Side, Spec};
+use faer::{Accum, MatMut, MatRef, Par, Spec};
 use numenomics_core::oracle::NormalizationProvenance;
 use numenomics_core::rng::Substream;
 use numenomics_core::simd;
+use numenomics_ir::sparse_gaussian::SparseSchurPlan;
 use numenomics_ir::{
     CompiledScalarExpr, ExprBatch, ExprBatchScratch, SymbolicSparsePrec, TapeScratch,
     WoodburyLinearBlock,
@@ -51,10 +44,6 @@ use numenomics_core::special::HALF_LN_2PI;
 
 /// Maximum elimination block dimension accepted by [`SchurCollapseSpec::new`].
 pub const MAX_SCHUR_BLOCK_DIM: u32 = 4096;
-
-/// Minimum elimination block dimension at which sparse AMD simplicial LLT + Takahashi selected
-/// inverse is considered (below this, dense LLT + inverse is sub-microsecond).
-const SPARSE_SCHUR_MIN_DIM: usize = 16;
 
 /// Maximum tolerable relative rounding error `eps * max(|g0|, |g1|) / H_{ii}` when recovering
 /// conditional precisions via exact unit-step gradient secants. This is a screening threshold
@@ -276,85 +265,6 @@ fn dense_cond_well_conditioned(
     h_inv_inf * dh_inf <= MAX_SECANT_REL_ROUND_ERR
 }
 
-/// Exact Takahashi selected inverse on the lower-triangular simplicial CSC sparsity pattern of `L`
-/// (`H_perm = L L^T`, `Z = H_perm^{-1}`, proved in `TakahashiSelectedInverse.lean`).
-///
-/// Computes `Z(row_idx[p], j)` for every nonzero `p` in `L` in reverse column order `j = b-1..0`,
-/// using symmetry `Z(k, i) = Z(i, k)` and Cholesky chordality with zero heap allocations.
-fn takahashi_selected_inverse(
-    b: usize,
-    col_ptr: &[usize],
-    row_idx: &[usize],
-    l_vals: &[f64],
-    z_vals: &mut [f64],
-) -> bool {
-    let l_nnz = col_ptr[b];
-    if l_vals.len() < l_nnz || z_vals.len() < l_nnz {
-        return false;
-    }
-    for j in (0..b).rev() {
-        let start = col_ptr[j];
-        let end = col_ptr[j + 1];
-        if start >= end || row_idx[start] != j {
-            return false;
-        }
-        let l_jj = l_vals[start];
-        if !(l_jj > 0.0) || !l_jj.is_finite() {
-            return false;
-        }
-        let inv_l_jj = l_jj.recip();
-        let off_start = start + 1;
-        let m = end - off_start;
-        if m == 0 {
-            let z_jj = inv_l_jj * inv_l_jj;
-            if !z_jj.is_finite() || !(z_jj > 0.0) {
-                return false;
-            }
-            z_vals[start] = z_jj;
-            continue;
-        }
-        z_vals[off_start..end].fill(0.0);
-        for a in 0..m {
-            let pa = off_start + a;
-            let col_k = row_idx[pa];
-            let l_a = l_vals[pa];
-            let c_start = col_ptr[col_k];
-            let c_end = col_ptr[col_k + 1];
-            let mut sum_a = z_vals[c_start] * l_a;
-            let mut ptr = c_start + 1;
-            for pb in (pa + 1)..end {
-                let r_b = row_idx[pb];
-                while ptr < c_end && row_idx[ptr] < r_b {
-                    ptr += 1;
-                }
-                if ptr >= c_end || row_idx[ptr] != r_b {
-                    return false;
-                }
-                let z_kb = z_vals[ptr];
-                sum_a += z_kb * l_vals[pb];
-                z_vals[pb] += z_kb * l_a;
-                ptr += 1;
-            }
-            z_vals[pa] += sum_a;
-        }
-        let mut diag_dot = 0.0;
-        for p in off_start..end {
-            let z_pj = -inv_l_jj * z_vals[p];
-            if !z_pj.is_finite() {
-                return false;
-            }
-            z_vals[p] = z_pj;
-            diag_dot += l_vals[p] * z_pj;
-        }
-        let z_jj = inv_l_jj * (inv_l_jj - diag_dot);
-        if !z_jj.is_finite() || !(z_jj > 0.0) {
-            return false;
-        }
-        z_vals[start] = z_jj;
-    }
-    true
-}
-
 /// Sound conditioning check for sparse SPD precision matrices using the exact Takahashi selected
 /// inverse diagonal: for any SPD `H` and symmetric `ΔH`,
 /// `||H^{-1}||_2 * ||ΔH||_2 <= tr(H^{-1}) * ||ΔH||_inf <= MAX_SECANT_REL_ROUND_ERR`.
@@ -365,224 +275,18 @@ fn sparse_cond_well_conditioned(
     row_delta: &[f64],
     dh_row_sums: &mut [f64],
 ) -> bool {
-    let b = plan.b;
-    let l_nnz = plan.l_nnz();
-    if z_vals.len() < l_nnz || row_delta.len() < b || dh_row_sums.len() < b {
+    let b = plan.dim();
+    if row_delta.len() < b || dh_row_sums.len() < b {
         return false;
     }
-    let mut trace_inv = 0.0_f64;
-    for &l_diag in &plan.diag_l_slot {
-        let z_rr = z_vals[l_diag];
-        if !z_rr.is_finite() || !(z_rr > 0.0) {
-            return false;
-        }
-        trace_inv += z_rr;
-    }
+    let Some(trace_inv) = plan.trace_inverse(z_vals) else {
+        return false;
+    };
     let dh_inf = support_delta_inf_norm(b, support_pairs, row_delta, dh_row_sums);
-    if !trace_inv.is_finite() || !dh_inf.is_finite() {
+    if !dh_inf.is_finite() {
         return false;
     }
     trace_inv * dh_inf <= MAX_SECANT_REL_ROUND_ERR
-}
-
-/// Decoded CPR entry mapping an original `(row, col)` entry straight to its permuted
-/// upper-triangular CSC slot `a_slot`.
-#[derive(Clone, Copy, Debug)]
-struct SparseColorEntry {
-    row: usize,
-    col: usize,
-    a_slot: usize,
-}
-
-/// Cached AMD ordering, permuted upper-triangular CSC pattern, and simplicial symbolic Cholesky
-/// plan for sparse conditionally Gaussian precision blocks.
-#[derive(Debug)]
-struct SparseSchurPlan {
-    b: usize,
-    /// Forward AMD permutation (`old = perm_fwd[new]`).
-    perm_fwd: Vec<usize>,
-    /// Sorted permuted upper-triangular CSC symbolic structure of `P H P^T`.
-    a_perm_sym: SymbolicSparseColMat<usize>,
-    /// Cached simplicial symbolic Cholesky factorization of `P H P^T = L L^T`.
-    symbolic: SymbolicCholesky<usize>,
-    /// Per-color decoding entries scattering directly into `a_perm_vals`.
-    color_entries: Vec<Vec<SparseColorEntry>>,
-    /// Maps each entry `k` in `a_perm_vals` to its position in `L`/`Z`'s lower-triangular CSC.
-    a_to_l_pos: Vec<usize>,
-    /// Trace weight per entry `k` in `a_perm_vals` (`1.0` on diagonal, `2.0` off-diagonal).
-    a_trace_weight: Vec<f64>,
-    /// Maps original row `r` to diagonal `(r, r)` slot in `a_perm_vals`.
-    diag_a_slot: Vec<usize>,
-    /// Maps original row `r` to diagonal `(perm_inv[r], perm_inv[r])` slot in `L`/`Z`.
-    diag_l_slot: Vec<usize>,
-}
-
-impl SparseSchurPlan {
-    fn try_new(
-        b: usize,
-        sym_pairs: &[(usize, usize)],
-        color_support_pairs: &[Vec<(usize, usize)>],
-    ) -> Option<Self> {
-        if b < SPARSE_SCHUR_MIN_DIM {
-            return None;
-        }
-        let tri_cap = b.checked_mul(b + 1)? / 2;
-        let mut upper_orig = Vec::new();
-        for &(r, c) in sym_pairs {
-            if r <= c {
-                upper_orig.push(Pair::new(r, c));
-            }
-        }
-        if upper_orig.len().saturating_mul(2) > tri_cap {
-            return None;
-        }
-        let (sym_orig_upper, _) =
-            SymbolicSparseColMat::<usize>::try_new_from_indices(b, b, &upper_orig).ok()?;
-        let params = CholeskySymbolicParams {
-            supernodal_flop_ratio_threshold: SupernodalThreshold::FORCE_SIMPLICIAL,
-            ..CholeskySymbolicParams::default()
-        };
-        let symbolic = factorize_symbolic_cholesky(
-            sym_orig_upper.as_ref(),
-            Side::Upper,
-            SymmetricOrdering::Amd,
-            params,
-        )
-        .ok()?;
-        let SymbolicCholeskyRaw::Simplicial(simplicial) = symbolic.raw() else {
-            return None;
-        };
-        let l_col_ptr = simplicial.col_ptr();
-        let l_row_idx = simplicial.row_idx();
-        let l_nnz = simplicial.len_val();
-
-        // Require genuinely sparse fill-in and low Takahashi work relative to dense O(b^3).
-        let mut takahashi_work: u128 = 0;
-        for j in 0..b {
-            let len = (l_col_ptr[j + 1] - l_col_ptr[j]) as u128;
-            takahashi_work = takahashi_work.saturating_add(len * len);
-        }
-        let b128 = b as u128;
-        let dense_cube = b128 * b128 * b128;
-        if l_nnz.saturating_mul(2) > tri_cap || takahashi_work.saturating_mul(4) > dense_cube {
-            return None;
-        }
-
-        let (perm_fwd, perm_inv) = if let Some(p) = symbolic.perm() {
-            let (fwd, inv) = p.arrays();
-            (fwd.to_vec(), inv.to_vec())
-        } else {
-            ((0..b).collect(), (0..b).collect())
-        };
-
-        // Build sorted permuted upper-triangular CSC of `A_perm = P H P^T`.
-        let mut perm_upper: Vec<(usize, usize)> = Vec::with_capacity(upper_orig.len());
-        for pair in &upper_orig {
-            let pr = perm_inv[pair.row];
-            let pc = perm_inv[pair.col];
-            let (ur, uc) = if pr <= pc { (pr, pc) } else { (pc, pr) };
-            perm_upper.push((uc, ur));
-        }
-        perm_upper.sort_unstable();
-        perm_upper.dedup();
-
-        let a_nnz = perm_upper.len();
-        let mut a_col_ptr = vec![0usize; b + 1];
-        let mut a_row_idx = Vec::with_capacity(a_nnz);
-        for &(uc, ur) in &perm_upper {
-            a_col_ptr[uc + 1] += 1;
-            a_row_idx.push(ur);
-        }
-        for c in 0..b {
-            a_col_ptr[c + 1] += a_col_ptr[c];
-        }
-        let a_perm_sym = SymbolicSparseColMat::<usize>::new_checked(
-            b,
-            b,
-            a_col_ptr.clone(),
-            None,
-            a_row_idx.clone(),
-        );
-
-        let find_a_slot = |ur: usize, uc: usize| -> Option<usize> {
-            let start = a_col_ptr[uc];
-            let end = a_col_ptr[uc + 1];
-            let off = a_row_idx[start..end].binary_search(&ur).ok()?;
-            Some(start + off)
-        };
-
-        let mut color_entries = Vec::with_capacity(color_support_pairs.len());
-        for pairs in color_support_pairs {
-            let mut entries = Vec::with_capacity(pairs.len());
-            for &(row, col) in pairs {
-                let pr = perm_inv[row];
-                let pc = perm_inv[col];
-                let (ur, uc) = if pr <= pc { (pr, pc) } else { (pc, pr) };
-                let a_slot = find_a_slot(ur, uc)?;
-                entries.push(SparseColorEntry { row, col, a_slot });
-            }
-            // Populate diagonal slots before off-diagonal slots within each color so both
-            // `diag[row]` and `diag[col]` are ready when the second mirror of `(row, col)` arrives.
-            entries.sort_by_key(|e| e.row != e.col);
-            color_entries.push(entries);
-        }
-
-        // Map every upper entry `(ur, uc)` of `A_perm` (`ur <= uc`) to `(uc, ur)` in lower CSC `L`.
-        let mut a_to_l_pos = Vec::with_capacity(a_nnz);
-        let mut a_trace_weight = Vec::with_capacity(a_nnz);
-        for uc in 0..b {
-            for &ur in &a_row_idx[a_col_ptr[uc]..a_col_ptr[uc + 1]] {
-                let l_start = l_col_ptr[ur];
-                let l_end = l_col_ptr[ur + 1];
-                let off = l_row_idx[l_start..l_end].binary_search(&uc).ok()?;
-                a_to_l_pos.push(l_start + off);
-                a_trace_weight.push(if ur == uc { 1.0 } else { 2.0 });
-            }
-        }
-
-        let mut diag_a_slot = Vec::with_capacity(b);
-        let mut diag_l_slot = Vec::with_capacity(b);
-        for &pr in &perm_inv {
-            diag_a_slot.push(find_a_slot(pr, pr)?);
-            let l_start = l_col_ptr[pr];
-            if l_start >= l_col_ptr[pr + 1] || l_row_idx[l_start] != pr {
-                return None;
-            }
-            diag_l_slot.push(l_start);
-        }
-
-        Some(Self {
-            b,
-            perm_fwd,
-            a_perm_sym,
-            symbolic,
-            color_entries,
-            a_to_l_pos,
-            a_trace_weight,
-            diag_a_slot,
-            diag_l_slot,
-        })
-    }
-
-    #[inline]
-    fn simplicial(&self) -> &simplicial::SymbolicSimplicialCholesky<usize> {
-        match self.symbolic.raw() {
-            SymbolicCholeskyRaw::Simplicial(s) => s,
-            SymbolicCholeskyRaw::Supernodal(_) => {
-                unreachable!("SparseSchurPlan enforces FORCE_SIMPLICIAL")
-            }
-        }
-    }
-
-    #[inline]
-    fn a_nnz(&self) -> usize {
-        self.a_to_l_pos.len()
-    }
-
-    #[inline]
-    fn l_nnz(&self) -> usize {
-        self.symbolic.len_val()
-    }
 }
 
 /// Verified specification for conditional-Gaussian Schur collapse.
@@ -1803,7 +1507,7 @@ impl SchurScratch {
         n_groups: usize,
         hub_dim: usize,
         need_dense: bool,
-        sparse_dims: Option<(usize, usize)>,
+        sparse_dims: Option<(usize, usize, StackReq)>,
     ) {
         if self.x0.len() < d {
             self.x0.resize(d, 0.0);
@@ -1843,7 +1547,7 @@ impl SchurScratch {
         if need_dense && self.h_mat.len() < b * b {
             self.h_mat.resize(b * b, 0.0);
         }
-        if let Some((a_nnz, l_nnz)) = sparse_dims {
+        if let Some((a_nnz, l_nnz, req)) = sparse_dims {
             if self.x_pert.len() < d {
                 self.x_pert.resize(d, 0.0);
                 self.g_tmp.resize(d, 0.0);
@@ -1864,7 +1568,6 @@ impl SchurScratch {
                 self.sparse_l.resize(l_nnz, 0.0);
                 self.sparse_z.resize(l_nnz, 0.0);
             }
-            let req = simplicial::factorize_simplicial_numeric_llt_scratch::<usize, f64>(b);
             self.ensure_faer_req(req);
         }
     }
@@ -2215,7 +1918,7 @@ impl<'a, T: Target + ?Sized> SchurCollapsedTarget<'a, T> {
             self.spec
                 .sparse_plan
                 .as_ref()
-                .map(|p| (p.a_nnz(), p.l_nnz()))
+                .map(|p| (p.a_nnz(), p.l_nnz(), p.factor_scratch_req()))
         } else {
             None
         };
@@ -2447,7 +2150,7 @@ impl<'a, T: Target + ?Sized> SchurCollapsedTarget<'a, T> {
             if !lp1.is_finite() {
                 return false;
             }
-            for &entry in &plan.color_entries[color] {
+            for &entry in &plan.color_entries()[color] {
                 let row = entry.row;
                 let col = entry.col;
                 let g0_r = g_w0[row];
@@ -2467,9 +2170,9 @@ impl<'a, T: Target + ?Sized> SchurCollapsedTarget<'a, T> {
                     if prev.is_nan() {
                         a_perm_vals[entry.a_slot] = val;
                     } else {
-                        let diag_scale = a_perm_vals[plan.diag_a_slot[row]]
+                        let diag_scale = a_perm_vals[plan.diag_a_slot()[row]]
                             .abs()
-                            .max(a_perm_vals[plan.diag_a_slot[col]].abs());
+                            .max(a_perm_vals[plan.diag_a_slot()[col]].abs());
                         let round_scale = row_max_g_scale[row].max(row_max_g_scale[col]);
                         if !diag_scale.is_finite()
                             || !recovered_pair_consistent(prev, val, diag_scale, round_scale)
@@ -2485,7 +2188,7 @@ impl<'a, T: Target + ?Sized> SchurCollapsedTarget<'a, T> {
             return false;
         }
         for r in 0..b {
-            let h_diag = a_perm_vals[plan.diag_a_slot[r]];
+            let h_diag = a_perm_vals[plan.diag_a_slot()[r]];
             if !h_diag.is_finite()
                 || !(h_diag > 0.0)
                 || (row_max_g_scale[r] > 0.0
@@ -2524,7 +2227,7 @@ impl<'a, T: Target + ?Sized> SchurCollapsedTarget<'a, T> {
             if !lp.is_finite() {
                 return false;
             }
-            for &entry in &plan.color_entries[color] {
+            for &entry in &plan.color_entries()[color] {
                 let val = -hvp_out[self.spec.elim_coords[entry.row]];
                 if !val.is_finite() {
                     return false;
@@ -2536,9 +2239,9 @@ impl<'a, T: Target + ?Sized> SchurCollapsedTarget<'a, T> {
                     if prev.is_nan() {
                         a_perm_vals[entry.a_slot] = val;
                     } else {
-                        let diag_scale = a_perm_vals[plan.diag_a_slot[entry.row]]
+                        let diag_scale = a_perm_vals[plan.diag_a_slot()[entry.row]]
                             .abs()
-                            .max(a_perm_vals[plan.diag_a_slot[entry.col]].abs());
+                            .max(a_perm_vals[plan.diag_a_slot()[entry.col]].abs());
                         if !diag_scale.is_finite()
                             || !recovered_pair_consistent(prev, val, diag_scale, 0.0)
                         {
@@ -2559,49 +2262,16 @@ impl<'a, T: Target + ?Sized> SchurCollapsedTarget<'a, T> {
         plan: &SparseSchurPlan,
         sc: &mut SchurScratch,
     ) -> Option<(f64, f64)> {
-        let b = plan.b;
+        let b = plan.dim();
         let a_nnz = plan.a_nnz();
         let l_nnz = plan.l_nnz();
         let h_max = inf_norm(&sc.sparse_a[..a_nnz]);
-        let a_ref =
-            SparseColMatRef::<'_, usize, f64>::new(plan.a_perm_sym.as_ref(), &sc.sparse_a[..a_nnz]);
-        let sym_simp = plan.simplicial();
-        if simplicial::factorize_simplicial_numeric_llt::<usize, f64>(
+        let log_det_h = plan.factor_and_selected_inverse(
+            &sc.sparse_a[..a_nnz],
             &mut sc.sparse_l[..l_nnz],
-            a_ref,
-            LltRegularization::default(),
-            sym_simp,
-            MemStack::new(&mut sc.faer_mem),
-        )
-        .is_err()
-        {
-            return None;
-        }
-
-        let col_ptr = sym_simp.col_ptr();
-        let row_idx = sym_simp.row_idx();
-        let mut log_det_h = 0.0_f64;
-        for j in 0..b {
-            let l_jj = sc.sparse_l[col_ptr[j]];
-            if !(l_jj > 0.0) || !l_jj.is_finite() {
-                return None;
-            }
-            log_det_h += l_jj.ln();
-        }
-        log_det_h *= 2.0;
-        if !log_det_h.is_finite() {
-            return None;
-        }
-
-        if !takahashi_selected_inverse(
-            b,
-            col_ptr,
-            row_idx,
-            &sc.sparse_l[..l_nnz],
             &mut sc.sparse_z[..l_nnz],
-        ) {
-            return None;
-        }
+            MemStack::new(&mut sc.faer_mem),
+        )?;
         if !sparse_cond_well_conditioned(
             plan,
             &sc.sparse_z[..l_nnz],
@@ -2611,30 +2281,12 @@ impl<'a, T: Target + ?Sized> SchurCollapsedTarget<'a, T> {
         ) {
             return None;
         }
-
-        // Solve `H w* = g_w0` via `P H P^T (P w*) = P g_w0` (`L L^T y = P g_w0`, `w* = P^T y`).
-        for (new_i, &old_i) in plan.perm_fwd.iter().enumerate() {
-            sc.perm_rhs[new_i] = sc.g_w0[old_i];
-        }
-        let l_mat =
-            SparseColMatRef::<'_, usize, f64>::new(sym_simp.factor(), &sc.sparse_l[..l_nnz]);
-        let mut y_mat = MatMut::from_column_major_slice_mut(&mut sc.perm_rhs[..b], b, 1);
-        sparse_tri_solve::solve_lower_triangular_in_place(
-            l_mat,
-            Conj::No,
-            y_mat.rb_mut(),
-            Par::Seq,
-        );
-        sparse_tri_solve::solve_lower_triangular_transpose_in_place(
-            l_mat,
-            Conj::No,
-            y_mat.rb_mut(),
-            Par::Seq,
-        );
-        for (new_i, &old_i) in plan.perm_fwd.iter().enumerate() {
-            sc.w_star[old_i] = sc.perm_rhs[new_i];
-        }
-        if !simd::all_finite(&sc.w_star[..b]) {
+        if !plan.solve_permuted(
+            &sc.sparse_l[..l_nnz],
+            &sc.g_w0[..b],
+            &mut sc.perm_rhs[..b],
+            &mut sc.w_star[..b],
+        ) {
             return None;
         }
         Some((h_max, log_det_h))
@@ -2788,7 +2440,7 @@ impl<'a, T: Target + ?Sized> SchurCollapsedTarget<'a, T> {
                         if ok {
                             for r in 0..b {
                                 sc.row_delta[r] =
-                                    f64::EPSILON * sc.sparse_a[plan.diag_a_slot[r]].abs();
+                                    f64::EPSILON * sc.sparse_a[plan.diag_a_slot()[r]].abs();
                             }
                         }
                         ok
@@ -3228,7 +2880,8 @@ impl<'a, T: Target + ?Sized> SchurCollapsedTarget<'a, T> {
                     );
                     if ok {
                         for r in 0..b {
-                            sc.row_delta[r] = f64::EPSILON * sc.sparse_a[plan.diag_a_slot[r]].abs();
+                            sc.row_delta[r] =
+                                f64::EPSILON * sc.sparse_a[plan.diag_a_slot()[r]].abs();
                         }
                     }
                     ok
@@ -3409,13 +3062,13 @@ impl<'a, T: Target + ?Sized> SchurCollapsedTarget<'a, T> {
                         sc.x_pert[full_idx] = uj;
 
                         // Exact support-restricted trace using Takahashi selected inverse `sc.sparse_z`.
-                        let mut tr = 0.0;
                         let inv_2eps = 0.5 / eps;
-                        for k in 0..a_nnz {
-                            let z_val = sc.sparse_z[plan.a_to_l_pos[k]];
-                            let dh = (sc.sparse_a_plus[k] - sc.sparse_a_minus[k]) * inv_2eps;
-                            tr += plan.a_trace_weight[k] * z_val * dh;
-                        }
+                        let tr = plan.selected_trace_central_diff(
+                            &sc.sparse_z[..l_nnz],
+                            &sc.sparse_a_plus[..a_nnz],
+                            &sc.sparse_a_minus[..a_nnz],
+                            inv_2eps,
+                        );
                         sc.g_u[j] -= 0.5 * tr;
                     }
                 }
@@ -3508,34 +3161,7 @@ impl<'a, T: Target + ?Sized> SchurCollapsedTarget<'a, T> {
             }
             PrecisionFactor::Dense(l) => linalg::chol_inverse(&l, b),
             PrecisionFactor::Sparse(l_vals) => {
-                let plan = self.spec.sparse_plan.as_ref()?;
-                let sym_simp = plan.simplicial();
-                let mut inv_perm = vec![0.0; b * b];
-                for i in 0..b {
-                    inv_perm[i * b + i] = 1.0;
-                }
-                let l_mat = SparseColMatRef::<'_, usize, f64>::new(sym_simp.factor(), &l_vals);
-                let mut rhs_mat = MatMut::from_column_major_slice_mut(&mut inv_perm, b, b);
-                sparse_tri_solve::solve_lower_triangular_in_place(
-                    l_mat,
-                    Conj::No,
-                    rhs_mat.rb_mut(),
-                    Par::Seq,
-                );
-                sparse_tri_solve::solve_lower_triangular_transpose_in_place(
-                    l_mat,
-                    Conj::No,
-                    rhs_mat.rb_mut(),
-                    Par::Seq,
-                );
-                let mut cov = vec![0.0; b * b];
-                for (new_c, &old_c) in plan.perm_fwd.iter().enumerate() {
-                    let base = new_c * b;
-                    for (new_r, &old_r) in plan.perm_fwd.iter().enumerate() {
-                        cov[old_r * b + old_c] = inv_perm[base + new_r];
-                    }
-                }
-                cov
+                self.spec.sparse_plan.as_ref()?.full_covariance(&l_vals)
             }
             PrecisionFactor::Arrowhead {
                 leaf_scale,
@@ -3632,25 +3258,11 @@ impl<'a, T: Target + ?Sized> SchurCollapsedTarget<'a, T> {
                 linalg::solve_upper_t(l, b, &mut delta);
                 delta
             }
-            PrecisionFactor::Sparse(l_vals) => {
-                let Some(plan) = self.spec.sparse_plan.as_ref() else {
-                    return vec![f64::NAN; b];
-                };
-                let sym_simp = plan.simplicial();
-                let mut y: Vec<f64> = plan.perm_fwd.iter().map(|&old| xi[old]).collect();
-                let l_mat = SparseColMatRef::<'_, usize, f64>::new(sym_simp.factor(), l_vals);
-                sparse_tri_solve::solve_lower_triangular_transpose_in_place(
-                    l_mat,
-                    Conj::No,
-                    MatMut::from_column_major_slice_mut(&mut y, b, 1),
-                    Par::Seq,
-                );
-                let mut delta = vec![0.0; b];
-                for (new_i, &old_i) in plan.perm_fwd.iter().enumerate() {
-                    delta[old_i] = y[new_i];
-                }
-                delta
-            }
+            PrecisionFactor::Sparse(l_vals) => self
+                .spec
+                .sparse_plan
+                .as_ref()
+                .map_or_else(|| vec![f64::NAN; b], |plan| plan.apply_sqrt_cov(l_vals, xi)),
             PrecisionFactor::Arrowhead {
                 leaf_scale,
                 inv_tilde_d,

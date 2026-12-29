@@ -48,6 +48,7 @@ mod program;
 pub mod quadrature;
 pub mod scalar;
 pub mod schema;
+pub mod sparse_gaussian;
 mod sparse_rows;
 pub mod stan_mir;
 pub mod wiener;
