@@ -18,7 +18,7 @@ use numenomics_syntax::{
     LowerError, ModuleRegistry, ParseError, format_source, lower_file, parse_file,
 };
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::io::{self, BufRead, BufWriter, Write};
 
@@ -63,6 +63,17 @@ impl LspServer {
     #[must_use]
     pub const fn should_exit(&self) -> bool {
         self.exit_requested
+    }
+
+    /// Returns the LSP-mandated process exit code (`0` when `shutdown` preceded `exit`
+    /// or no `exit` notification was received; `1` when `exit` arrived without `shutdown`).
+    #[must_use]
+    pub const fn exit_code(&self) -> u8 {
+        if self.exit_requested && !self.shutdown_requested {
+            1
+        } else {
+            0
+        }
     }
 
     /// Returns the currently tracked source text for `uri`, if open.
@@ -234,9 +245,15 @@ impl LspServer {
         let Some((ident, dotted)) = ident_at_cursor(text, line, character) else {
             return jsonrpc_result(id, Value::Null);
         };
+        let cursor_offset = lsp_pos_to_byte_offset(text, line, character);
 
-        let Some(markdown) = build_hover_markdown(&mut self.plans, text, &ident, dotted.as_deref())
-        else {
+        let Some(markdown) = build_hover_markdown(
+            &mut self.plans,
+            text,
+            cursor_offset,
+            &ident,
+            dotted.as_deref(),
+        ) else {
             return jsonrpc_result(id, Value::Null);
         };
 
@@ -289,11 +306,20 @@ pub fn byte_offset_to_lsp_pos(text: &str, offset: u32) -> (u32, u32) {
 /// # Errors
 /// Returns [`io::Error`] on unexpected stdio read/write failures.
 pub fn serve_stdio() -> io::Result<()> {
+    serve_stdio_exit_code().map(|_| ())
+}
+
+/// Runs the LSP server over standard input and output and returns the LSP-mandated
+/// exit code (`0` on normal shutdown/EOF, `1` if `exit` arrived without `shutdown`).
+///
+/// # Errors
+/// Returns [`io::Error`] on unexpected stdio read/write failures.
+pub fn serve_stdio_exit_code() -> io::Result<u8> {
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut reader = stdin.lock();
     let mut writer = BufWriter::new(stdout.lock());
-    serve_io(&mut reader, &mut writer)
+    serve_io_with_exit_code(&mut reader, &mut writer)
 }
 
 /// Runs the LSP framing loop over arbitrary buffered reader/writer streams.
@@ -306,6 +332,19 @@ pub fn serve_stdio() -> io::Result<()> {
 /// # Errors
 /// Returns [`io::Error`] on underlying transport read/write failures.
 pub fn serve_io<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> io::Result<()> {
+    serve_io_with_exit_code(reader, writer).map(|_| ())
+}
+
+/// Runs the LSP framing loop over arbitrary buffered reader/writer streams and returns
+/// the LSP-mandated process exit code (`0` after `shutdown` + `exit` or clean EOF,
+/// `1` if `exit` was received without a preceding `shutdown` request).
+///
+/// # Errors
+/// Returns [`io::Error`] on underlying transport read/write failures.
+pub fn serve_io_with_exit_code<R: BufRead, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+) -> io::Result<u8> {
     let mut server = LspServer::new();
 
     loop {
@@ -332,7 +371,7 @@ pub fn serve_io<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> io::Res
         }
     }
 
-    Ok(())
+    Ok(server.exit_code())
 }
 
 enum LspFrameOutcome {
@@ -500,17 +539,42 @@ fn collect_diagnostics(text: &str) -> Vec<Value> {
         Err(err) => return vec![parse_error_diagnostic(text, &err)],
     };
     let registry = ModuleRegistry::new();
-    let model = match lower_file(&ast, &registry, None) {
-        Ok(model) => model,
-        Err(err) => return vec![lower_error_diagnostic(text, &err)],
-    };
-    match check_model(&model) {
-        Ok(_) => Vec::new(),
-        Err(errs) => errs
-            .iter()
-            .map(|err| check_error_diagnostic(text, err))
-            .collect(),
+    if ast.models.is_empty() {
+        return match lower_file(&ast, &registry, None) {
+            Ok(_) => Vec::new(),
+            Err(err) => vec![lower_error_diagnostic(text, &err)],
+        };
     }
+
+    let mut seen_models = BTreeSet::new();
+    let mut dup_diags = Vec::new();
+    for model_def in &ast.models {
+        if !seen_models.insert(model_def.name.as_str()) {
+            dup_diags.push(json!({
+                "range": span_to_lsp_range(text, model_def.span),
+                "severity": SEVERITY_ERROR,
+                "code": "N21",
+                "source": LSP_SOURCE,
+                "message": format!("duplicate model definition `{}`", model_def.name),
+            }));
+        }
+    }
+    if !dup_diags.is_empty() {
+        return dup_diags;
+    }
+
+    let mut all_diags = Vec::new();
+    for model_def in &ast.models {
+        match lower_file(&ast, &registry, Some(&model_def.name)) {
+            Ok(model) => {
+                if let Err(errs) = check_model(&model) {
+                    all_diags.extend(errs.iter().map(|err| check_error_diagnostic(text, err)));
+                }
+            }
+            Err(err) => all_diags.push(lower_error_diagnostic(text, &err)),
+        }
+    }
+    all_diags
 }
 
 fn parse_error_diagnostic(text: &str, err: &ParseError) -> Value {
@@ -660,12 +724,20 @@ fn ident_at_cursor(text: &str, line: u32, character: u32) -> Option<(String, Opt
 fn build_hover_markdown(
     plans: &mut PlanCache,
     text: &str,
+    cursor_offset: usize,
     ident: &str,
     dotted: Option<&str>,
 ) -> Option<String> {
     let ast = parse_file(text, FileId(0)).ok()?;
     let registry = ModuleRegistry::new();
-    let model = lower_file(&ast, &registry, None).ok()?;
+    let enclosing_model = ast
+        .models
+        .iter()
+        .find(|m| {
+            (m.span.start as usize) <= cursor_offset && cursor_offset <= (m.span.end as usize)
+        })
+        .map(|m| m.name.as_str());
+    let model = lower_file(&ast, &registry, enclosing_model).ok()?;
 
     if let Some(dim) = model.dim_by_name(ident) {
         return Some(format_dim_hover(
@@ -744,7 +816,14 @@ fn format_var_hover(
     );
 
     if let Some(plan) = plan {
-        if let Some(elim) = plan
+        if let Some(hmm) = plan.hmm_marginals.iter().find(|h| h.discrete_var == var.id) {
+            let short_hash = &hmm.certificate.digest.to_hex()[..6];
+            let _ = write!(
+                out,
+                "\n\n⚡ Automatically eliminated by Pass 3 (HMM Forward, Proved@{short_hash})\n- Sequence dim: `{}` over discrete states `{}`\n- Exact FFBS conditional reconstruction enabled",
+                hmm.time_dim_name, hmm.state_dim_name
+            );
+        } else if let Some(elim) = plan
             .eliminations
             .iter()
             .find(|e| e.eliminated_var == var.id)
@@ -762,6 +841,16 @@ fn format_var_hover(
                 );
             }
             let _ = write!(out, "\n- Exact conditional reconstruction enabled");
+        } else if let Some(elim) = plan
+            .mv_eliminations
+            .iter()
+            .find(|e| e.eliminated_var == var.id)
+        {
+            let short_hash = &elim.certificate.digest.to_hex()[..6];
+            let _ = write!(
+                out,
+                "\n\n⚡ Automatically eliminated by Pass 4 (LogQuad / BlockDiagMv, Proved@{short_hash})\n- Exact conditional reconstruction enabled"
+            );
         } else if let Some(elim) = plan
             .multi_obs_eliminations
             .iter()

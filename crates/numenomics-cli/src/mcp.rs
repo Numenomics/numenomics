@@ -499,17 +499,48 @@ fn write_fit_artifact(fit_path: &str, num_fit: &NumFit) -> Result<usize, String>
 pub fn serve_mcp_stdio() -> Result<(), String> {
     let stdin = io::stdin();
     let stdout = io::stdout();
+    let mut reader = stdin.lock();
     let mut out = io::BufWriter::new(stdout.lock());
-    let mut server = McpServer::new();
+    serve_mcp_io(&mut reader, &mut out)
+}
 
-    for line_res in stdin.lock().lines() {
-        let line = line_res.map_err(|e| format!("failed reading stdin: {e}"))?;
-        if line.trim().is_empty() {
+/// Runs the line-delimited JSON-RPC 2.0 MCP server over arbitrary buffered streams.
+///
+/// Invalid UTF-8 input lines return JSON-RPC `-32700` Parse Error and keep the session
+/// alive rather than aborting the server process.
+///
+/// # Errors
+/// Returns an error string on underlying I/O read/write/flush failures.
+pub fn serve_mcp_io<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> Result<(), String> {
+    let mut server = McpServer::new();
+    let mut buf = Vec::new();
+
+    loop {
+        buf.clear();
+        let n = reader
+            .read_until(b'\n', &mut buf)
+            .map_err(|e| format!("failed reading stdin: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        while buf.last().is_some_and(|&b| b == b'\n' || b == b'\r') {
+            buf.pop();
+        }
+        if buf.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
-        if let Some(resp) = server.handle_request(&line) {
-            writeln!(out, "{resp}").map_err(|e| format!("failed writing stdout: {e}"))?;
-            out.flush()
+        let resp = match std::str::from_utf8(&buf) {
+            Ok(line) => server.handle_request(line),
+            Err(e) => serialize_response(&jsonrpc_error(
+                Value::Null,
+                -32700,
+                &format!("parse error: invalid UTF-8: {e}"),
+            )),
+        };
+        if let Some(resp) = resp {
+            writeln!(writer, "{resp}").map_err(|e| format!("failed writing stdout: {e}"))?;
+            writer
+                .flush()
                 .map_err(|e| format!("failed flushing stdout: {e}"))?;
         }
     }
@@ -1916,7 +1947,7 @@ fn tool_num_sbc(args: &Value) -> (Value, bool) {
                     "quantities": quantities,
                     "next": next,
                 }),
-                !report.passed,
+                false,
             )
         }
         Err(msg) => (error_doc(&msg), true),

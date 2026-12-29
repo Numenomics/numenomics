@@ -806,24 +806,81 @@ class _PyMcTranslator:
         self, arr: Any, dims: tuple[str, ...], *, is_int: bool = False, hint: str = "const"
     ) -> PyMcExpr:
         """Lift a constant array into a `.num` data variable and record its values."""
-        key = (tuple(arr.shape), str(arr.dtype), arr.tobytes(), dims, is_int)
+        raw_bytes = (
+            arr.tobytes()
+            if callable(getattr(arr, "tobytes", None))
+            else repr(arr.tolist()).encode()
+        )
+        key = (tuple(arr.shape), str(getattr(arr, "dtype", "")), raw_bytes, dims, is_int)
         cached = self._lifted_const_cache.get(key)
         if cached is not None:
             return PyMcExpr("ref", name=cached)
+        clean_hint = re.sub(r"[^A-Za-z0-9_]", "_", hint).strip("_") or "const"
+        if clean_hint[0].isdigit():
+            clean_hint = f"v_{clean_hint}"
         self._lifted_const_counter += 1
-        raw = f"{hint}_{self._lifted_const_counter}"
+        raw = f"{clean_hint}_{self._lifted_const_counter}"
         while raw in self.dims or raw in self.used_num_names:
             self._lifted_const_counter += 1
-            raw = f"{hint}_{self._lifted_const_counter}"
+            raw = f"{clean_hint}_{self._lifted_const_counter}"
         name = self._num_ident(raw)
         self._lifted_const_cache[key] = name
         self._lifted_const_arrays[name] = arr
         self.dims[name] = dims
         self.data_types[name] = Int if is_int else Real
-        self.extracted_data[name] = (
-            arr.astype("int64").tolist() if is_int else arr.astype("float64").tolist()
-        )
+        if callable(getattr(arr, "astype", None)):
+            self.extracted_data[name] = (
+                arr.astype("int64").tolist() if is_int else arr.astype("float64").tolist()
+            )
+        else:
+            self.extracted_data[name] = arr.tolist()
         return PyMcExpr("ref", name=name)
+
+    def _try_lift_tensor_constant(self, node: Any) -> PyMcExpr | None:
+        """Auto-lift a non-uniform PyTensor `TensorConstant` array when its dims are unambiguous.
+
+        Enables Bambi multi-predictor (`y ~ x + z`) and varying-slope (`y ~ x + (1 + x | g)`)
+        graphs that embed raw constant predictor vectors/matrices without `pm.Data(..., dims=...)`.
+        Uniform constant arrays are left to `_constant_value` so scalar broadcasting and
+        fail-closed constant-vector checks remain unchanged.
+        """
+        cdata = _constant_data(node)
+        if cdata is None or getattr(cdata, "ndim", 0) < 1:
+            return None
+        flat = cdata.reshape(-1).tolist()
+        if not flat or all(v == flat[0] for v in flat[1:]):
+            return None
+        shape = tuple(int(s) for s in cdata.shape)
+        non_unit = tuple(s for s in shape if s != 1)
+        if not non_unit:
+            return None
+
+        target_dims: tuple[str, ...] | None = None
+        if len(non_unit) == 1:
+            size = non_unit[0]
+            matches = [d for d in self._current_target_dims if self._coord_size(d) == size]
+            if len(matches) == 1:
+                target_dims = (matches[0],)
+            elif not self._current_target_dims:
+                coord_matches = [d for d in self.coords if self._coord_size(d) == size]
+                if len(coord_matches) == 1:
+                    target_dims = (coord_matches[0],)
+        elif (
+            len(non_unit) == len(self._current_target_dims)
+            and tuple(self._coord_size(d) for d in self._current_target_dims) == non_unit
+        ):
+            target_dims = self._current_target_dims
+
+        if target_dims is None:
+            return None
+
+        lifted_arr = cdata if shape == non_unit else cdata.reshape(non_unit)
+        dtype_obj = getattr(cdata, "dtype", None)
+        kind = getattr(dtype_obj, "kind", "")
+        is_int = kind in ("i", "u") or (not kind and all(isinstance(v, int) and not isinstance(v, bool) for v in flat))
+        raw_name = getattr(node, "name", None)
+        hint = raw_name if isinstance(raw_name, str) and raw_name else "const"
+        return self._lift_const_data(lifted_arr, target_dims, is_int=is_int, hint=hint)
 
     # ---------------------------------------------------------------- driver
 
@@ -1148,6 +1205,9 @@ class _PyMcTranslator:
             if node.op in ("data", "rv", "deterministic", "ref"):
                 return self._ref(str(node.name))
             return self._normalize_op(node)
+        lifted = self._try_lift_tensor_constant(node)
+        if lifted is not None:
+            return lifted
         value = _constant_value(node)
         if value is not None:
             return value
@@ -1335,6 +1395,9 @@ class _PyMcTranslator:
             self._vector_dim(arg, "the argument of `diag`")
             return _call("diag", arg)
         if cls == "dot":
+            bambi_dot = self._try_bambi_design_dot(var, set())
+            if bambi_dot is not None:
+                return bambi_dot
             return self._normalize_product(var, set())
         if cls == "sum":
             return self._in_dtype(var, self._normalize_sum(op, inputs[0]))
@@ -1410,12 +1473,14 @@ class _PyMcTranslator:
         return ref
 
     def _try_bambi_design_dot(self, dot_var: Any, removed: set[int]) -> Any | None:
-        """Recognize Bambi's `Squeeze{axis=1}(Dot(X_const_(N,P), ExpandDims{axis=1}(v_(P,))))`."""
-        if removed != {-1}:
+        """Recognize Bambi's `Dot(X_const_(N,P), v)` (with or without `ExpandDims`/`Squeeze`)."""
+        if removed not in ({-1}, set()):
             return None
         lhs, rhs = dot_var.owner.inputs
         x_const = _constant_data(lhs)
         if x_const is None or getattr(x_const, "ndim", 0) != 2:
+            return None
+        if removed == set() and getattr(rhs, "ndim", 0) != 1:
             return None
         n_rows, n_cols = int(x_const.shape[0]), int(x_const.shape[1])
         obs_dim = next(
@@ -1426,13 +1491,16 @@ class _PyMcTranslator:
             return None
         # Unwrap outer ExpandDims{axis=1} on rhs
         rhs_inner = _strip_new_axes(rhs)
-        # Collect 1D pieces (either a single scalar/1D var or `Join(axis=0, ...)`)
+        # Collect 1D pieces (either a single scalar/1D var, `Join(axis=0, ...)`, or `MakeVector(...)`)
         join_inputs = _apply_of(rhs_inner, "Join")
+        make_vec_inputs = _apply_of(rhs_inner, "MakeVector")
         if join_inputs is not None:
             axis_val = _constant_data(join_inputs[0])
             if axis_val is None or int(axis_val) != 0:
                 return None
             raw_pieces = join_inputs[1:]
+        elif make_vec_inputs is not None:
+            raw_pieces = make_vec_inputs
         else:
             raw_pieces = [rhs_inner]
 

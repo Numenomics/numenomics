@@ -304,5 +304,352 @@ model weighted_reg[Obs](
         self.assertEqual(Normal(0, 1).weight(Expr("w")).render(), "normal(0, 1) | weight(w)")
 
 
+class _FakeDtype:
+    def __init__(self, name: str, kind: str) -> None:
+        self._name = name
+        self.kind = kind
+
+    def __str__(self) -> str:
+        return self._name
+
+
+class _FakeArray:
+    """Minimal NumPy-like array supporting shape/ndim/dtype/tolist/reshape/indexing."""
+
+    def __init__(self, values: list[object], shape: tuple[int, ...], kind: str = "f") -> None:
+        self._values = values
+        self.shape = shape
+        self.ndim = len(shape)
+        self.dtype = _FakeDtype("int64" if kind == "i" else "float64", kind)
+
+    def tolist(self) -> list[object]:
+        return self._values
+
+    def _flat(self, obj: object = None) -> list[object]:
+        cur = self._values if obj is None else obj
+        if isinstance(cur, list):
+            out: list[object] = []
+            for item in cur:
+                out.extend(self._flat(item))
+            return out
+        return [cur]
+
+    def reshape(self, *shape: object) -> "_FakeArray":
+        if len(shape) == 1 and isinstance(shape[0], tuple):
+            target = shape[0]
+        else:
+            target = tuple(int(s) for s in shape)  # type: ignore[arg-type]
+        flat = self._flat()
+        if target == (-1,) or len(target) == 1:
+            return _FakeArray(list(flat), (len(flat),), self.dtype.kind)
+        if len(target) == 2:
+            rows, cols = int(target[0]), int(target[1])
+            grid = [flat[r * cols : (r + 1) * cols] for r in range(rows)]
+            return _FakeArray(grid, (rows, cols), self.dtype.kind)
+        raise NotImplementedError(target)
+
+    def __getitem__(self, idx: object) -> "_FakeArray":
+        if isinstance(idx, tuple) and len(idx) == 2 and idx[0] == slice(None):
+            col_spec = idx[1]
+            if isinstance(col_spec, int):
+                col = [row[col_spec] for row in self._values]  # type: ignore[index]
+                return _FakeArray(col, (len(col),), self.dtype.kind)
+            if isinstance(col_spec, slice):
+                sub = [row[col_spec] for row in self._values]  # type: ignore[index]
+                ncols = len(sub[0]) if sub else 0
+                return _FakeArray(sub, (len(sub), ncols), self.dtype.kind)
+        raise NotImplementedError(idx)
+
+
+class _FakeType:
+    def __init__(self, shape: tuple[int, ...], dtype: str = "float64") -> None:
+        self.shape = shape
+        self.dtype = dtype
+
+
+class _FakeTensor:
+    def __init__(
+        self,
+        shape: tuple[int, ...],
+        *,
+        dtype: str = "float64",
+        name: str | None = None,
+        owner: object = None,
+        data: _FakeArray | None = None,
+    ) -> None:
+        self.type = _FakeType(shape, dtype)
+        self.ndim = len(shape)
+        self.dtype = dtype
+        self.name = name
+        self.owner = owner
+        if data is not None:
+            self.data = data
+
+
+class _FakeApply:
+    def __init__(self, op: object, inputs: list[object]) -> None:
+        self.op = op
+        self.inputs = inputs
+
+
+class _FakeScalarOp:
+    pass
+
+
+class Add(_FakeScalarOp):
+    pass
+
+
+class Mul(_FakeScalarOp):
+    pass
+
+
+class Elemwise:
+    def __init__(self, scalar_op: object) -> None:
+        self.scalar_op = scalar_op
+
+
+class DimShuffle:
+    def __init__(self, new_order: tuple[object, ...]) -> None:
+        self.new_order = new_order
+
+
+class Dot:
+    pass
+
+
+class MakeVector:
+    pass
+
+
+class AdvancedSubtensor:
+    def __init__(self, idx_list: tuple[object, ...]) -> None:
+        self.idx_list = idx_list
+
+
+class NormalRV:
+    name = "normal"
+
+
+class HalfNormalRV:
+    name = "halfnormal"
+
+
+class _FakePyMcModel:
+    def __init__(
+        self,
+        *,
+        name: str,
+        coords: dict[str, object],
+        named_vars_to_dims: dict[str, tuple[str, ...]],
+        free_RVs: list[_FakeTensor],
+        observed_RVs: list[_FakeTensor],
+        deterministics: list[_FakeTensor],
+        rvs_to_values: dict[object, object],
+    ) -> None:
+        self.name = name
+        self.coords = coords
+        self.named_vars_to_dims = named_vars_to_dims
+        self.data_vars: list[object] = []
+        self.free_RVs = free_RVs
+        self.observed_RVs = observed_RVs
+        self.deterministics = deterministics
+        self.potentials: list[object] = []
+        self.rvs_to_values = rvs_to_values
+        self.rvs_to_transforms: dict[object, object] = {}
+
+
+def _const_tensor(
+    values: list[object], shape: tuple[int, ...], *, kind: str = "f", name: str | None = None
+) -> _FakeTensor:
+    arr = _FakeArray(values, shape, kind=kind)
+    return _FakeTensor(shape, dtype=str(arr.dtype), name=name, data=arr)
+
+
+def _normal_rv(name: str, mu: object, sigma: object, shape: tuple[int, ...] = ()) -> _FakeTensor:
+    return _FakeTensor(
+        shape,
+        name=name,
+        owner=_FakeApply(NormalRV(), [None, None, mu, sigma]),
+    )
+
+
+def _halfnormal_rv(name: str, sigma: object, shape: tuple[int, ...] = ()) -> _FakeTensor:
+    return _FakeTensor(
+        shape,
+        name=name,
+        owner=_FakeApply(HalfNormalRV(), [None, None, 0.0, sigma]),
+    )
+
+
+class TestBambiTensorConstantAutoLift(unittest.TestCase):
+    def test_multi_predictor_elementwise_and_makevector_dot(self) -> None:
+        # 1. Elementwise unnamed TensorConstants for `y ~ x + z`
+        intercept = _normal_rv("Intercept", 0.0, 5.0)
+        beta_x = _normal_rv("x", 0.0, 2.5)
+        beta_z = _normal_rv("z", 0.0, 2.5)
+        sigma = _halfnormal_rv("sigma", 1.0)
+
+        x_const = _const_tensor([-1.0, 0.0, 1.0, 2.0], (4,))
+        z_const = _const_tensor([0.5, -0.5, 1.5, -1.5], (4,))
+        y_const = _const_tensor([1.0, 1.5, 2.0, 2.5], (4,))
+
+        term_x = _FakeTensor((4,), owner=_FakeApply(Elemwise(Mul()), [x_const, beta_x]))
+        term_z = _FakeTensor((4,), owner=_FakeApply(Elemwise(Mul()), [z_const, beta_z]))
+        mu = _FakeTensor(
+            (4,),
+            name="mu",
+            owner=_FakeApply(Elemwise(Add()), [intercept, term_x, term_z]),
+        )
+        y_rv = _normal_rv("y", mu, sigma, shape=(4,))
+
+        pm_model = _FakePyMcModel(
+            name="bambi_multi_pred",
+            coords={"__obs__": range(4)},
+            named_vars_to_dims={"mu": ("__obs__",), "y": ("__obs__",)},
+            free_RVs=[intercept, beta_x, beta_z, sigma],
+            observed_RVs=[y_rv],
+            deterministics=[mu],
+            rvs_to_values={y_rv: y_const},
+        )
+        builder = from_pymc(pm_model, name="bambi_multi_pred")
+        num_src = export_num(builder)
+        self.assertIn("const_1: real[__obs__]", num_src)
+        self.assertIn("const_2: real[__obs__]", num_src)
+        self.assertEqual(builder.extracted_data["const_1"], [-1.0, 0.0, 1.0, 2.0])
+        self.assertEqual(builder.extracted_data["const_2"], [0.5, -0.5, 1.5, -1.5])
+        self.assertEqual(builder.extracted_data["y"], [1.0, 1.5, 2.0, 2.5])
+
+        # 2. Bare `Dot(X_const_(N, 2), MakeVector(x, z))` without outer Squeeze
+        x_mat = _const_tensor([[-1.0, 0.5], [0.0, -0.5], [1.0, 1.5], [2.0, -1.5]], (4, 2))
+        stacked = _FakeTensor((2,), owner=_FakeApply(MakeVector(), [beta_x, beta_z]))
+        dot_term = _FakeTensor((4,), owner=_FakeApply(Dot(), [x_mat, stacked]))
+        mu_dot = _FakeTensor(
+            (4,),
+            name="mu",
+            owner=_FakeApply(Elemwise(Add()), [intercept, dot_term]),
+        )
+        y_dot_rv = _normal_rv("y", mu_dot, sigma, shape=(4,))
+        pm_dot_model = _FakePyMcModel(
+            name="bambi_multi_dot",
+            coords={"__obs__": range(4)},
+            named_vars_to_dims={"mu": ("__obs__",), "y": ("__obs__",)},
+            free_RVs=[intercept, beta_x, beta_z, sigma],
+            observed_RVs=[y_dot_rv],
+            deterministics=[mu_dot],
+            rvs_to_values={y_dot_rv: y_const},
+        )
+        dot_builder = from_pymc(pm_dot_model, name="bambi_multi_dot")
+        dot_src = export_num(dot_builder)
+        self.assertIn("X_1: real[__obs__]", dot_src)
+        self.assertIn("X_2: real[__obs__]", dot_src)
+        self.assertEqual(dot_builder.extracted_data["X_1"], [-1.0, 0.0, 1.0, 2.0])
+        self.assertEqual(dot_builder.extracted_data["X_2"], [0.5, -0.5, 1.5, -1.5])
+
+    def test_varying_slopes_bambi_tensor_constant(self) -> None:
+        # Varying-slope graph: `y ~ x + (1 + x | g)` with unnamed 1D & (N, 1) TensorConstants
+        intercept = _normal_rv("Intercept", 0.0, 5.0)
+        beta_x = _normal_rv("x", 0.0, 2.5)
+        sigma = _halfnormal_rv("sigma", 1.0)
+        u_int_sigma = _halfnormal_rv("1|g_sigma", 1.0)
+        u_int_off = _normal_rv("1|g_offset", 0.0, 1.0, shape=(2,))
+        u_slp_sigma = _halfnormal_rv("x|g_sigma", 1.0)
+        u_slp_off = _normal_rv("x|g_offset", 0.0, 1.0, shape=(2,))
+
+        u_int = _FakeTensor(
+            (2,),
+            name="1|g",
+            owner=_FakeApply(Elemwise(Mul()), [u_int_off, u_int_sigma]),
+        )
+        u_slp = _FakeTensor(
+            (2,),
+            name="x|g",
+            owner=_FakeApply(Elemwise(Mul()), [u_slp_off, u_slp_sigma]),
+        )
+
+        group_idx = _const_tensor([0, 1, 0, 1], (4,), kind="i")
+        x_const_1d = _const_tensor([-1.0, 0.2, 1.1, 2.3], (4,))
+        # Also test a (N, 1) column-vector TensorConstant squeezed to (N,)
+        x_const_col = _const_tensor([[-1.0], [0.2], [1.1], [2.3]], (4, 1))
+        x_const_squeezed = _FakeTensor(
+            (4,), owner=_FakeApply(DimShuffle((0,)), [x_const_col])
+        )
+        y_const = _const_tensor([0.5, 1.2, 2.1, 3.0], (4,))
+
+        u_int_obs = _FakeTensor(
+            (4,), owner=_FakeApply(AdvancedSubtensor((0,)), [u_int, group_idx])
+        )
+        u_slp_obs = _FakeTensor(
+            (4,), owner=_FakeApply(AdvancedSubtensor((0,)), [u_slp, group_idx])
+        )
+        fixed_x = _FakeTensor((4,), owner=_FakeApply(Elemwise(Mul()), [x_const_1d, beta_x]))
+        vary_x = _FakeTensor(
+            (4,), owner=_FakeApply(Elemwise(Mul()), [u_slp_obs, x_const_squeezed])
+        )
+        mu = _FakeTensor(
+            (4,),
+            name="mu",
+            owner=_FakeApply(Elemwise(Add()), [intercept, fixed_x, u_int_obs, vary_x]),
+        )
+        y_rv = _normal_rv("y", mu, sigma, shape=(4,))
+
+        pm_model = _FakePyMcModel(
+            name="bambi_varying_slopes",
+            coords={"__obs__": range(4), "g__factor_group": ["a", "b"]},
+            named_vars_to_dims={
+                "1|g_offset": ("g__factor_group",),
+                "x|g_offset": ("g__factor_group",),
+                "1|g": ("g__factor_group",),
+                "x|g": ("g__factor_group",),
+                "mu": ("__obs__",),
+                "y": ("__obs__",),
+            },
+            free_RVs=[
+                intercept,
+                beta_x,
+                sigma,
+                u_int_sigma,
+                u_int_off,
+                u_slp_sigma,
+                u_slp_off,
+            ],
+            observed_RVs=[y_rv],
+            deterministics=[u_int, u_slp, mu],
+            rvs_to_values={y_rv: y_const},
+        )
+        builder = from_pymc(pm_model, name="bambi_varying_slopes")
+        num_src = export_num(builder)
+        self.assertIn("v_1_g_offset", num_src)
+        self.assertIn("x_g_offset", num_src)
+        self.assertIn("idx_2: index[g__factor_group][__obs__]", num_src)
+        # Deduplicated constant array: both (4,) and (4, 1) share the same lifted data var!
+        self.assertIn("const_1: real[__obs__]", num_src)
+        self.assertEqual(builder.extracted_data["const_1"], [-1.0, 0.2, 1.1, 2.3])
+        self.assertEqual(builder.extracted_data["idx_2"], [0, 1, 0, 1])
+
+    def test_mismatched_shape_tensor_constant_still_fails_closed(self) -> None:
+        # Shape (3,) does not match __obs__ (size 4), so it must still raise NotImplementedError.
+        intercept = _normal_rv("Intercept", 0.0, 5.0)
+        sigma = _halfnormal_rv("sigma", 1.0)
+        bad_const = _const_tensor([1.0, 2.0, 3.0], (3,))
+        mu = _FakeTensor(
+            (4,),
+            name="mu",
+            owner=_FakeApply(Elemwise(Add()), [intercept, bad_const]),
+        )
+        y_rv = _normal_rv("y", mu, sigma, shape=(4,))
+        pm_model = _FakePyMcModel(
+            name="bad_const_shape",
+            coords={"__obs__": range(4)},
+            named_vars_to_dims={"mu": ("__obs__",), "y": ("__obs__",)},
+            free_RVs=[intercept, sigma],
+            observed_RVs=[y_rv],
+            deterministics=[mu],
+            rvs_to_values={y_rv: _const_tensor([1.0, 2.0, 3.0, 4.0], (4,))},
+        )
+        with self.assertRaisesRegex(NotImplementedError, "constant array of shape"):
+            from_pymc(pm_model, name="bad_const_shape")
+
+
 if __name__ == "__main__":
     unittest.main()

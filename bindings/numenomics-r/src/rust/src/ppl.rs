@@ -12,10 +12,11 @@ use numenomics_cert::{
 };
 use numenomics_lower::{
     LooResult, NumFit, PosteriorSbcConfig, PredictData, PredictKind, SampleConfig, SbcConfig,
-    SbcMode, audit_plan, compute_loo, loo_compare, power_scale_sensitivity, predict_with_kind,
-    replay_plan_certificates, run_posterior_sbc, run_sbc, sample_posterior, stacking_weights,
+    SbcMode, audit_plan, compute_loo, loo_compare, parse_bound_data_str, power_scale_sensitivity,
+    predict_with_kind, replay_plan_certificates, run_posterior_sbc, run_sbc, sample_posterior,
+    stacking_weights,
 };
-use numenomics_model::{DecisionStatus, DimId, Dtype, Model, Size, VarDecl, VarKind};
+use numenomics_model::{DecisionStatus, DimId, Model, Size, VarDecl, VarKind};
 use numenomics_passes::{BoundData, CompileOptions, ReducedPosterior, compile_plan};
 use numenomics_stan_import::import_stan as stan_import_to_num;
 use numenomics_syntax::{CompileError, ModuleRegistry, compile_source, format_source};
@@ -37,92 +38,7 @@ fn validate_seed(seed: f64) -> extendr_api::Result<u64> {
 }
 
 fn ppl_parse_bound_data(data_json: &str, model: &Model) -> std::result::Result<BoundData, String> {
-    let val: Value =
-        serde_json::from_str(data_json).map_err(|e| format!("invalid data JSON: {e}"))?;
-    let obj = val
-        .as_object()
-        .ok_or_else(|| "JSON data root must be an object".to_owned())?;
-    let mut bound = BoundData::new();
-    if let Some(dims_val) = obj.get("dims") {
-        let dims_obj = dims_val
-            .as_object()
-            .ok_or_else(|| "JSON field `dims` must be an object".to_owned())?;
-        for (k, v) in dims_obj {
-            let n = v
-                .as_u64()
-                .ok_or_else(|| format!("expected non-negative integer for `dims.{k}`"))?;
-            let size =
-                usize::try_from(n).map_err(|_| format!("integer overflow for `dims.{k}`"))?;
-            bound.dim_sizes.insert(k.clone(), size);
-        }
-    }
-    for (key, item) in obj {
-        if key == "dims" {
-            continue;
-        }
-        let is_int = model
-            .var_by_name(key)
-            .is_some_and(|v| matches!(v.ty.dtype, Dtype::Int | Dtype::Index(_)));
-        let is_dyn_dim = model.dims.iter().any(|d| match &d.size {
-            Size::Dynamic(dn) => dn == key || d.name == *key,
-            Size::Static(_) => false,
-        });
-        match item {
-            Value::Array(arr) => {
-                if is_int {
-                    let mut ints = Vec::with_capacity(arr.len());
-                    for (i, e) in arr.iter().enumerate() {
-                        ints.push(
-                            e.as_i64()
-                                .ok_or_else(|| format!("expected integer for `{key}[{i}]`"))?,
-                        );
-                    }
-                    bound.ints.insert(key.clone(), ints);
-                } else {
-                    let mut reals = Vec::with_capacity(arr.len());
-                    for (i, e) in arr.iter().enumerate() {
-                        let f = e
-                            .as_f64()
-                            .ok_or_else(|| format!("expected number for `{key}[{i}]`"))?;
-                        if !f.is_finite() {
-                            return Err(format!("non-finite number for `{key}[{i}]`"));
-                        }
-                        reals.push(f);
-                    }
-                    bound.reals.insert(key.clone(), reals);
-                }
-            }
-            Value::Number(_) => {
-                if is_dyn_dim && model.var_by_name(key).is_none() {
-                    let n = item
-                        .as_u64()
-                        .ok_or_else(|| format!("expected non-negative integer for `{key}`"))?;
-                    let size =
-                        usize::try_from(n).map_err(|_| format!("integer overflow for `{key}`"))?;
-                    bound.dim_sizes.insert(key.clone(), size);
-                } else if is_int {
-                    let v = item
-                        .as_i64()
-                        .ok_or_else(|| format!("expected integer for `{key}`"))?;
-                    bound.ints.insert(key.clone(), vec![v]);
-                } else {
-                    let f = item
-                        .as_f64()
-                        .ok_or_else(|| format!("expected number for `{key}`"))?;
-                    if !f.is_finite() {
-                        return Err(format!("non-finite number for `{key}`"));
-                    }
-                    bound.reals.insert(key.clone(), vec![f]);
-                }
-            }
-            other => {
-                return Err(format!(
-                    "unsupported JSON value for `{key}`: expected number or array, got {other}"
-                ));
-            }
-        }
-    }
-    Ok(bound)
+    parse_bound_data_str(data_json, model)
 }
 
 fn ppl_count_state_coords(
@@ -710,4 +626,59 @@ extendr_module! {
     fn numenomics_ppl_loo;
     fn numenomics_ppl_loo_compare;
     fn numenomics_ppl_priorsense;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn r_bound_data_parses_2d_json_matrix_and_audits_and_samples() {
+        let src = r"model linreg_mat[Obs, K](X: real[Obs, K], y: real[Obs]) {
+    beta: real[K] ~ normal(0, 5)
+    sigma: positive ~ exponential(1)
+    mu = X @ beta
+    plate i in Obs {
+        observe y[i] ~ normal(mu[i], sigma)
+    }
+}
+";
+        let model = compile_source(src, &ModuleRegistry::new(), None).expect("compile model");
+        // Matches `jsonlite::toJSON(..., matrix = "rowmajor")` for an R 3x2 `matrix()`.
+        let data_json =
+            r#"{"dims":{"Obs":3,"K":2},"X":[[1.0,2.0],[3.0,4.0],[5.0,6.0]],"y":[1.5,3.5,5.5]}"#;
+        let bound = ppl_parse_bound_data(data_json, &model).expect("2D JSON matrix must parse");
+        assert_eq!(
+            bound.reals.get("X").map(Vec::as_slice),
+            Some(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0][..])
+        );
+        assert_eq!(bound.dim_sizes.get("Obs"), Some(&3));
+        assert_eq!(bound.dim_sizes.get("K"), Some(&2));
+
+        let plan = compile_plan(&model, CompileOptions::default()).expect("compile plan");
+        let audit = audit_plan(&plan, &bound).expect("audit with 2D matrix");
+        assert!(audit.passed, "audit must pass: {audit:?}");
+
+        let post = ReducedPosterior::bind(plan, &bound).expect("bind posterior");
+        let cfg = SampleConfig {
+            n_chains: 2,
+            n_warmup: 20,
+            n_draws: 20,
+            seed: 42,
+        };
+        let out = sample_posterior(&post, &cfg, &model.name).expect("sample with 2D matrix");
+        assert_eq!(out.total_draws, 40);
+
+        // Ragged 2D array must still fail closed.
+        let ragged = r#"{"dims":{"Obs":2,"K":2},"X":[[1.0,2.0],[3.0]],"y":[1.0,2.0]}"#;
+        let err = ppl_parse_bound_data(ragged, &model).expect_err("ragged 2D matrix must fail");
+        assert!(err.contains("ragged") || err.contains("shape"), "{err}");
+
+        // Transposed / wrong-shape 2D matrix must fail closed.
+        let wrong_shape =
+            r#"{"dims":{"Obs":3,"K":2},"X":[[1.0,2.0,3.0],[4.0,5.0,6.0]],"y":[1.0,2.0,3.0]}"#;
+        let err =
+            ppl_parse_bound_data(wrong_shape, &model).expect_err("wrong-shape 2D matrix must fail");
+        assert!(err.contains("shape"), "{err}");
+    }
 }

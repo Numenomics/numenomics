@@ -143,6 +143,16 @@ pub fn lower_file(
     registry: &ModuleRegistry,
     entry_model: Option<&str>,
 ) -> Result<Model, LowerError> {
+    let mut seen_models = BTreeSet::new();
+    for m in &file.models {
+        if !seen_models.insert(m.name.as_str()) {
+            return Err(LowerError {
+                span: m.span,
+                message: format!("duplicate model definition `{}`", m.name),
+            });
+        }
+    }
+
     let target = match entry_model {
         Some(name) => file
             .models
@@ -833,8 +843,21 @@ impl<'a> Lowerer<'a> {
             value_expr = self.gather_expr(&value_expr, d, 0, &p_idx, target.span);
         }
 
-        // Lift any remaining non-event extra_dims into implicit plates (e.g. `w1: real[In, H] ~ normal(0, 1)`)
-        let event_rank = builtin_family.map_or(0, DistFamily::event_rank);
+        // Lift any remaining non-event extra_dims into implicit plates (e.g. `w1: real[In, H] ~ normal(0, 1)`).
+        // For custom `dist` definitions that index, reduce, or contract their value binder
+        // (such as Spatial ICAR `phi: real[Region] ~ icar_prior(tau, node1, node2)`), pass the
+        // full unlifted tensor value instead of gathering it down to a scalar.
+        let event_rank = if let Some(family) = builtin_family {
+            family.event_rank()
+        } else if let Some((_, dist_def, _)) = custom_dist {
+            if dist_body_uses_tensor_value(&dist_def.body, &dist_def.value_var) {
+                value_expr.ty.dims.len()
+            } else {
+                support_event_rank(&value_expr.ty.support)
+            }
+        } else {
+            0
+        };
         let extra_plate_count = value_expr.ty.dims.len().saturating_sub(event_rank);
         let implicit_plate_dims: Vec<DimId> = value_expr.ty.dims[..extra_plate_count].to_vec();
         for d in implicit_plate_dims {
@@ -3134,4 +3157,132 @@ fn select_gather_dim(
 fn is_dim_subsequence(sub: &[DimId], sup: &[DimId]) -> bool {
     let mut sup_iter = sup.iter();
     sub.iter().all(|d| sup_iter.any(|x| x == d))
+}
+
+const fn support_event_rank(support: &Support) -> usize {
+    match support {
+        Support::Ordered(_)
+        | Support::Simplex(_)
+        | Support::ZeroSum(_)
+        | Support::UnitVector(_) => 1,
+        Support::CholCorr(_) | Support::Spd(_) => 2,
+        _ => 0,
+    }
+}
+
+fn dist_body_uses_tensor_value(body: &[FnStmt], value_var: &str) -> bool {
+    let mut tensor_names = BTreeSet::new();
+    tensor_names.insert(value_var);
+    for stmt in body {
+        match stmt {
+            FnStmt::Bind { name, value, .. } => {
+                if expr_consumes_tensor(value, &tensor_names) {
+                    return true;
+                }
+                if expr_references_any(value, &tensor_names) {
+                    tensor_names.insert(name.as_str());
+                } else {
+                    tensor_names.remove(name.as_str());
+                }
+            }
+            FnStmt::Return { value, .. } | FnStmt::Expr { value, .. } => {
+                if expr_consumes_tensor(value, &tensor_names) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn expr_consumes_tensor(expr: &Expr, tensor_names: &BTreeSet<&str>) -> bool {
+    match &expr.kind {
+        AstExprKind::Float(_)
+        | AstExprKind::Int(_)
+        | AstExprKind::Bool(_)
+        | AstExprKind::Ident(_)
+        | AstExprKind::Path(_) => false,
+        AstExprKind::Unary { expr, .. } | AstExprKind::Paren(expr) => {
+            expr_consumes_tensor(expr, tensor_names)
+        }
+        AstExprKind::Binary { op, lhs, rhs } => {
+            (*op == BinOp::MatMul
+                && (expr_references_any(lhs, tensor_names)
+                    || expr_references_any(rhs, tensor_names)))
+                || expr_consumes_tensor(lhs, tensor_names)
+                || expr_consumes_tensor(rhs, tensor_names)
+        }
+        AstExprKind::Index { base, indices } => {
+            expr_references_any(base, tensor_names)
+                || expr_consumes_tensor(base, tensor_names)
+                || indices
+                    .iter()
+                    .any(|i| expr_consumes_tensor(i, tensor_names))
+        }
+        AstExprKind::Call { callee, args, .. } => {
+            let is_tensor_op = callee.len() == 1
+                && matches!(
+                    callee[0].as_str(),
+                    "sum"
+                        | "prod"
+                        | "mean"
+                        | "max"
+                        | "min"
+                        | "log_sum_exp"
+                        | "dot"
+                        | "softmax"
+                        | "diag"
+                        | "dense"
+                        | "quad_form"
+                        | "log_det"
+                        | "trace"
+                        | "cholesky"
+                        | "solve"
+                        | "inv"
+                );
+            (is_tensor_op && args.iter().any(|a| expr_references_any(a, tensor_names)))
+                || args.iter().any(|a| expr_consumes_tensor(a, tensor_names))
+        }
+        AstExprKind::Scan { init, body, .. } => {
+            expr_consumes_tensor(init, tensor_names) || expr_consumes_tensor(body, tensor_names)
+        }
+        AstExprKind::UserOde {
+            y0, t0, ts, rhs, ..
+        } => {
+            expr_consumes_tensor(y0, tensor_names)
+                || expr_consumes_tensor(t0, tensor_names)
+                || expr_consumes_tensor(ts, tensor_names)
+                || expr_consumes_tensor(rhs, tensor_names)
+        }
+    }
+}
+
+fn expr_references_any(expr: &Expr, names: &BTreeSet<&str>) -> bool {
+    match &expr.kind {
+        AstExprKind::Float(_) | AstExprKind::Int(_) | AstExprKind::Bool(_) => false,
+        AstExprKind::Ident(id) => names.contains(id.as_str()),
+        AstExprKind::Path(segs) => segs.first().is_some_and(|s| names.contains(s.as_str())),
+        AstExprKind::Unary { expr, .. } | AstExprKind::Paren(expr) => {
+            expr_references_any(expr, names)
+        }
+        AstExprKind::Binary { lhs, rhs, .. } => {
+            expr_references_any(lhs, names) || expr_references_any(rhs, names)
+        }
+        AstExprKind::Index { base, indices } => {
+            expr_references_any(base, names)
+                || indices.iter().any(|i| expr_references_any(i, names))
+        }
+        AstExprKind::Call { args, .. } => args.iter().any(|a| expr_references_any(a, names)),
+        AstExprKind::Scan { init, body, .. } => {
+            expr_references_any(init, names) || expr_references_any(body, names)
+        }
+        AstExprKind::UserOde {
+            y0, t0, ts, rhs, ..
+        } => {
+            expr_references_any(y0, names)
+                || expr_references_any(t0, names)
+                || expr_references_any(ts, names)
+                || expr_references_any(rhs, names)
+        }
+    }
 }

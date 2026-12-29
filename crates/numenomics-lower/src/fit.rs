@@ -1282,23 +1282,40 @@ fn resolve_predict_dims(
     let mut extra_unseen = 0usize;
     for dim in &model.dims {
         let seen = seen_dim_sizes[&dim.id];
+        let needed = min_needed_by_dim.get(&dim.id).copied().unwrap_or(0);
         let eff = match &dim.size {
-            Size::Static(n) => *n,
+            Size::Static(n) => {
+                if needed > *n {
+                    return Err(format!(
+                        "index {} out of bounds for static dimension `{}` (size {n})",
+                        needed - 1,
+                        dim.name
+                    ));
+                }
+                *n
+            }
             Size::Dynamic(name) => {
                 let explicit = newdata
                     .dims
                     .get(name)
                     .or_else(|| newdata.dims.get(&dim.name))
                     .copied();
-                let needed = min_needed_by_dim.get(&dim.id).copied().unwrap_or(0);
                 if let Some(n) = explicit {
+                    if needed > n {
+                        return Err(format!(
+                            "index {} out of bounds for dimension `{}` (declared size `dims.{}` = {n} in newdata)",
+                            needed - 1,
+                            dim.name,
+                            dim.name
+                        ));
+                    }
                     if n > seen && !newdata.allow_new_levels && indexed_dims.contains(&dim.id) {
                         return Err(format!(
                             "dimension `{}` expanded from {seen} to {n}; {ALLOW_NEW_LEVELS_HINT}",
                             dim.name
                         ));
                     }
-                    n.max(needed)
+                    n
                 } else if indexed_dims.contains(&dim.id) {
                     seen.max(needed)
                 } else if let Some(&inf) = inferred_by_dim.get(&dim.id) {
