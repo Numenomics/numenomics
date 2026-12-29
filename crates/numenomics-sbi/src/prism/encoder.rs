@@ -40,7 +40,12 @@ const SUMMARY_CLIP: f64 = 20.0;
 /// Random-feature bank width for `ExchangeableSet`.
 const SET_RF_DIM: usize = 32;
 /// Maximum raw dense dimension before applying high-D compression.
-const DENSE_COMPRESS_THRESHOLD: usize = 16;
+pub(crate) const DENSE_COMPRESS_THRESHOLD: usize = 16;
+/// Maximum number of screened discrete pairwise interaction products `z_a * z_b` kept by the
+/// discrete interaction candidate encoder.
+const MAX_DISCRETE_INTERACTION_PAIRS: usize = 8;
+/// Maximum number of active discrete columns screened exhaustively for pairwise interactions.
+const MAX_DISCRETE_SCREEN_COLS: usize = 128;
 /// Harmonic DFT frequencies extracted per sequence channel.
 const SEQ_DFT_FREQS: [usize; 8] = [1, 2, 3, 4, 6, 8, 12, 16];
 
@@ -170,6 +175,10 @@ pub struct PrismEncoder {
     /// Dense primary coordinate indices `0..dim` used to form pairwise cross-products `z_a * z_b`.
     #[serde(default)]
     dense_interaction_cols: Vec<usize>,
+    /// Explicit screened dense coordinate pairs `(a, b)` used to form pairwise cross-products
+    /// `z_a * z_b` (used by the discrete pairwise-interaction candidate encoder).
+    #[serde(default)]
+    dense_explicit_pairs: Vec<(usize, usize)>,
     /// Whether v2 dense feature layout is active (`false` on deserialized v1 artifacts).
     #[serde(default)]
     dense_v2: bool,
@@ -731,6 +740,187 @@ fn fit_cv_ridge_filtered(
     }
 }
 
+/// Screen train-only centered discrete pairwise products `z_a * z_b` directly against
+/// standardized posterior-moment targets of `train_u`, returning up to `max_pairs` non-collinear
+/// pairs `(a, b)` (`a < b`) that clear the multiple-testing threshold.
+#[allow(clippy::too_many_lines)]
+fn screen_discrete_pairwise_interactions(
+    train_y: &[f64],
+    n_train: usize,
+    d_y: usize,
+    stats: &ColumnStats,
+    train_u: &[f64],
+    d_theta: usize,
+    max_pairs: usize,
+) -> Vec<(usize, usize)> {
+    if n_train < 16 || d_y < 2 || max_pairs == 0 {
+        return Vec::new();
+    }
+
+    let inv_n = 1.0 / (n_train as f64);
+    let mut z_cols = vec![vec![0.0; n_train]; d_y];
+    let mut z_vars = vec![0.0; d_y];
+    let mut active_cols = Vec::with_capacity(d_y);
+    for j in 0..d_y {
+        let mean_j = stats.mean[j];
+        let std_j = stats.std[j];
+        let mut sum = 0.0;
+        for i in 0..n_train {
+            let z = smooth_linear_damp((train_y[i * d_y + j] - mean_j) / std_j);
+            z_cols[j][i] = z;
+            sum += z;
+        }
+        let zm = sum * inv_n;
+        let var: f64 = z_cols[j].iter().map(|&v| (v - zm) * (v - zm)).sum();
+        z_vars[j] = var;
+        if var > 1e-12 {
+            active_cols.push(j);
+        }
+    }
+    if active_cols.len() < 2 {
+        return Vec::new();
+    }
+    if active_cols.len() > MAX_DISCRETE_SCREEN_COLS {
+        active_cols.sort_by(|&a, &b| z_vars[b].total_cmp(&z_vars[a]).then_with(|| a.cmp(&b)));
+        active_cols.truncate(MAX_DISCRETE_SCREEN_COLS);
+        active_cols.sort_unstable();
+    }
+
+    let (raw_targets, t_dim) = build_moment_targets(train_u, n_train, d_theta, d_theta <= 4, false);
+    let mut t_cols: Vec<Vec<f64>> = Vec::with_capacity(t_dim);
+    for c in 0..t_dim {
+        let mut mean_c = 0.0;
+        for i in 0..n_train {
+            mean_c += raw_targets[i * t_dim + c];
+        }
+        mean_c *= inv_n;
+        let mut col = vec![0.0; n_train];
+        let mut norm_sq = 0.0;
+        for i in 0..n_train {
+            let v = raw_targets[i * t_dim + c] - mean_c;
+            col[i] = v;
+            norm_sq += v * v;
+        }
+        if norm_sq > 1e-12 {
+            let inv_norm = 1.0 / norm_sq.sqrt();
+            for v in &mut col {
+                *v *= inv_norm;
+            }
+            t_cols.push(col);
+        }
+    }
+    if t_cols.is_empty() {
+        return Vec::new();
+    }
+
+    let m_active = active_cols.len();
+    let n_pairs_total = m_active * (m_active - 1) / 2;
+    let n_tests = (n_pairs_total * t_cols.len()).max(2) as f64;
+    let f_crit = 2.0 * (n_tests.ln() + 2.5);
+    let df = (n_train.saturating_sub(2)).max(1) as f64;
+    let r2_thresh = (f_crit / (f_crit + df)).max(0.01);
+
+    let mut prod = vec![0.0; n_train];
+    let mut scored: Vec<(usize, usize, f64)> = Vec::new();
+    for ia in 0..m_active {
+        let a = active_cols[ia];
+        let za = &z_cols[a];
+        for ib in (ia + 1)..m_active {
+            let b = active_cols[ib];
+            let zb = &z_cols[b];
+            let mut sum_p = 0.0;
+            for i in 0..n_train {
+                let p = smooth_linear_damp(za[i] * zb[i]);
+                prod[i] = p;
+                sum_p += p;
+            }
+            let mean_p = sum_p * inv_n;
+            let mut var_p = 0.0;
+            for i in 0..n_train {
+                let d = prod[i] - mean_p;
+                prod[i] = d;
+                var_p += d * d;
+            }
+            if var_p <= 1e-12 {
+                continue;
+            }
+            let inv_norm_p = 1.0 / var_p.sqrt();
+            for v in &mut prod {
+                *v *= inv_norm_p;
+            }
+            let mut best_r2 = 0.0_f64;
+            for tc in &t_cols {
+                let mut dot = 0.0;
+                for i in 0..n_train {
+                    dot += prod[i] * tc[i];
+                }
+                let r2 = (dot * dot).clamp(0.0, 1.0);
+                if r2 > best_r2 {
+                    best_r2 = r2;
+                }
+            }
+            if best_r2 >= r2_thresh {
+                scored.push((a, b, best_r2));
+            }
+        }
+    }
+
+    if scored.is_empty() {
+        return Vec::new();
+    }
+
+    // Strict total order: quantized R^2 descending, tie-breaking deterministically by `(a, b)`.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let score_key = |r2: f64| -> u64 { (r2.clamp(0.0, 1.0) * 1e9).round() as u64 };
+    scored.sort_by(|&(a1, b1, r1), &(a2, b2, r2)| {
+        score_key(r2)
+            .cmp(&score_key(r1))
+            .then_with(|| a1.cmp(&a2))
+            .then_with(|| b1.cmp(&b2))
+    });
+
+    // Retain up to `max_pairs` non-collinear pairs (`|corr| <= 0.99` on train split).
+    let mut selected: Vec<(usize, usize)> = Vec::with_capacity(max_pairs);
+    let mut kept_vecs: Vec<Vec<f64>> = Vec::with_capacity(max_pairs);
+    for (a, b, _) in scored {
+        if selected.len() >= max_pairs {
+            break;
+        }
+        let za = &z_cols[a];
+        let zb = &z_cols[b];
+        let mut p_vec = vec![0.0; n_train];
+        let mut sum_p = 0.0;
+        for i in 0..n_train {
+            let p = smooth_linear_damp(za[i] * zb[i]);
+            p_vec[i] = p;
+            sum_p += p;
+        }
+        let mean_p = sum_p * inv_n;
+        let mut var_p = 0.0;
+        for v in &mut p_vec {
+            *v -= mean_p;
+            var_p += *v * *v;
+        }
+        if var_p <= 1e-12 {
+            continue;
+        }
+        let inv_norm_p = 1.0 / var_p.sqrt();
+        for v in &mut p_vec {
+            *v *= inv_norm_p;
+        }
+        let collinear = kept_vecs.iter().any(|prev| {
+            let dot: f64 = prev.iter().zip(&p_vec).map(|(x, y)| x * y).sum();
+            dot.abs() > 0.99
+        });
+        if !collinear {
+            selected.push((a, b));
+            kept_vecs.push(p_vec);
+        }
+    }
+
+    selected
+}
+
 impl PrismEncoder {
     /// Fit a [`PrismEncoder`] for [`ObservationSchema::DenseVector`] strictly on train split,
     /// returning both the fitted encoder and the standardized (cross-fitted out-of-fold when ridge
@@ -778,6 +968,7 @@ impl PrismEncoder {
             elem_std: stats.std,
             col_is_discrete: stats.is_discrete,
             dense_interaction_cols: Vec::new(),
+            dense_explicit_pairs: Vec::new(),
             dense_v2: true,
             set_v2: false,
             seq_v2: false,
@@ -924,6 +1115,152 @@ impl PrismEncoder {
             .map(|(enc, _)| enc)
     }
 
+    /// Fit a separate train-only pairwise-interaction candidate [`PrismEncoder`] for all-discrete
+    /// dense observations.
+    ///
+    /// Unlike [`Self::fit_dense_with_train_summaries`], which leaves all-discrete high-dimensional
+    /// linear ridge compression untouched, this candidate screens centered pairwise products
+    /// `z_a * z_b` directly against standardized posterior-moment targets of `train_u` (so pure
+    /// XOR / interaction-only signals with zero marginal covariance are detected), retains at most
+    /// `k <= 8` non-collinear screened interaction pairs, and fits CV ridge over `[z, screened_pairs]`.
+    ///
+    /// Returns `Ok(None)` when the training data is not all-discrete, has fewer than 2 coordinates
+    /// or 16 rows, or no pairwise product clears the train-only multiple-testing screening threshold.
+    ///
+    /// # Errors
+    /// Returns [`SbiError`] if dimensions are invalid or mismatch.
+    #[allow(clippy::too_many_lines)]
+    pub fn fit_dense_discrete_interaction_with_train_summaries(
+        train_y: &[f64],
+        n_train: usize,
+        d_y: usize,
+        train_u: &[f64],
+        d_theta: usize,
+    ) -> Result<Option<(Self, Vec<f64>)>, SbiError> {
+        let schema = ObservationSchema::DenseVector { dim: d_y };
+        schema.validate()?;
+        if n_train < 2 {
+            return Err(SbiError::InsufficientData {
+                detail: format!("PrismEncoder requires n_train >= 2, got {n_train}"),
+            });
+        }
+        if train_y.len() != n_train * d_y {
+            return Err(SbiError::DimensionMismatch {
+                expected: n_train * d_y,
+                actual: train_y.len(),
+            });
+        }
+        if train_u.len() != n_train * d_theta {
+            return Err(SbiError::DimensionMismatch {
+                expected: n_train * d_theta,
+                actual: train_u.len(),
+            });
+        }
+
+        let stats = compute_column_stats(train_y, n_train, d_y);
+        let all_discrete = stats.is_discrete.iter().all(|&d| d);
+        if !all_discrete || d_y < 2 || n_train < 16 {
+            return Ok(None);
+        }
+
+        let selected_pairs = screen_discrete_pairwise_interactions(
+            train_y,
+            n_train,
+            d_y,
+            &stats,
+            train_u,
+            d_theta,
+            MAX_DISCRETE_INTERACTION_PAIRS,
+        );
+        if selected_pairs.is_empty() {
+            return Ok(None);
+        }
+
+        let n_pairs = selected_pairs.len();
+        let mut enc = Self {
+            schema,
+            elem_med: stats.med,
+            elem_scale: stats.rob_scale,
+            elem_mean: stats.mean,
+            elem_std: stats.std,
+            col_is_discrete: stats.is_discrete,
+            dense_interaction_cols: Vec::new(),
+            dense_explicit_pairs: selected_pairs,
+            dense_v2: true,
+            set_v2: false,
+            seq_v2: false,
+            seq_grid_len: 0,
+            direct_linear_prefix: 0,
+            set_rf: None,
+            ridge: None,
+            kept_raw_indices: Vec::new(),
+            out_mean: Vec::new(),
+            out_sd: Vec::new(),
+        };
+
+        let raw_dim = enc.dense_raw_dim();
+        debug_assert_eq!(raw_dim, d_y + n_pairs);
+        let mut raw_feats = vec![0.0; n_train * raw_dim];
+        for i in 0..n_train {
+            enc.extract_dense_raw(
+                &train_y[i * d_y..(i + 1) * d_y],
+                &mut raw_feats[i * raw_dim..(i + 1) * raw_dim],
+            );
+        }
+
+        let (targets, t_dim) = build_moment_targets(train_u, n_train, d_theta, d_theta <= 10, true);
+        let fit = fit_cv_ridge_filtered(
+            &raw_feats, n_train, raw_dim, &targets, t_dim, d_theta, 0.005, 0.02,
+        );
+        let kept: Vec<usize> = if d_y > DENSE_COMPRESS_THRESHOLD {
+            // Retain strictly the k <= 8 screened pairwise interaction features alongside the CV
+            // ridge projections, avoiding raw-bit dimensional blow-up.
+            (d_y..d_y + n_pairs).collect()
+        } else {
+            enc.direct_linear_prefix = d_y;
+            (0..d_y + n_pairs).collect()
+        };
+        enc.ridge = Some(fit.projector);
+        enc.kept_raw_indices = kept;
+
+        let s_dim = enc.raw_output_dim();
+        let mut s_all = vec![0.0; n_train * s_dim];
+        let n_keep = enc.kept_raw_indices.len();
+        let ridge_dim = enc.ridge.as_ref().map_or(0, |r| r.out_dim);
+        for i in 0..n_train {
+            let raw_row = &raw_feats[i * raw_dim..(i + 1) * raw_dim];
+            let s_row = &mut s_all[i * s_dim..(i + 1) * s_dim];
+            for (k, &idx) in enc.kept_raw_indices.iter().enumerate() {
+                s_row[k] = raw_row[idx];
+            }
+            s_row[n_keep..n_keep + ridge_dim]
+                .copy_from_slice(&fit.oof_preds[i * ridge_dim..(i + 1) * ridge_dim]);
+        }
+        enc.fit_output_standardizer_weighted(&s_all, n_train, s_dim, n_keep, &fit.kept_col_r2);
+        for i in 0..n_train {
+            enc.standardize_output(&mut s_all[i * s_dim..(i + 1) * s_dim]);
+        }
+        Ok(Some((enc, s_all)))
+    }
+
+    /// Fit a separate train-only pairwise-interaction candidate [`PrismEncoder`] for all-discrete
+    /// dense observations.
+    ///
+    /// # Errors
+    /// Returns [`SbiError`] if dimensions are invalid or mismatch.
+    pub fn fit_dense_discrete_interaction(
+        train_y: &[f64],
+        n_train: usize,
+        d_y: usize,
+        train_u: &[f64],
+        d_theta: usize,
+    ) -> Result<Option<Self>, SbiError> {
+        Self::fit_dense_discrete_interaction_with_train_summaries(
+            train_y, n_train, d_y, train_u, d_theta,
+        )
+        .map(|opt| opt.map(|(enc, _)| enc))
+    }
+
     /// Fit a [`PrismEncoder`] for [`ObservationSchema::ExchangeableSet`] or
     /// [`ObservationSchema::Sequence1D`] on CSR-packed ragged observations (`offsets.len() == n_train + 1`),
     /// returning both the fitted encoder and the standardized (cross-fitted out-of-fold when ridge
@@ -996,6 +1333,7 @@ impl PrismEncoder {
             elem_std: stats.std,
             col_is_discrete: stats.is_discrete,
             dense_interaction_cols: Vec::new(),
+            dense_explicit_pairs: Vec::new(),
             dense_v2: false,
             set_v2: matches!(schema, ObservationSchema::ExchangeableSet { .. }),
             seq_v2: matches!(schema, ObservationSchema::Sequence1D { .. }),
@@ -1119,6 +1457,34 @@ impl PrismEncoder {
         self.direct_linear_prefix
     }
 
+    /// Whether every observation coordinate detected on the train split has discrete support.
+    #[must_use]
+    pub fn is_all_discrete(&self) -> bool {
+        !self.col_is_discrete.is_empty() && self.col_is_discrete.iter().all(|&d| d)
+    }
+
+    /// Whether this encoder is in the high-dimensional all-discrete dense compression regime
+    /// (`DenseVector { dim }` with `dim > 16` and every coordinate discrete).
+    #[must_use]
+    pub fn is_all_discrete_compressed(&self) -> bool {
+        matches!(
+            self.schema,
+            ObservationSchema::DenseVector { dim } if dim > DENSE_COMPRESS_THRESHOLD
+        ) && self.is_all_discrete()
+    }
+
+    /// Explicit screened pairwise interaction coordinate pairs `(a, b)` retained by this encoder.
+    #[must_use]
+    pub fn dense_explicit_pairs(&self) -> &[(usize, usize)] {
+        &self.dense_explicit_pairs
+    }
+
+    /// Indices of raw features retained directly alongside any CV-ridge projections.
+    #[must_use]
+    pub fn kept_raw_indices(&self) -> &[usize] {
+        &self.kept_raw_indices
+    }
+
     fn raw_output_dim(&self) -> usize {
         self.kept_raw_indices.len() + self.ridge.as_ref().map_or(0, |r| r.out_dim)
     }
@@ -1191,7 +1557,7 @@ impl PrismEncoder {
         }
         let n_cont = self.col_is_discrete.iter().filter(|&&d| !d).count();
         let m_int = self.dense_interaction_cols.len();
-        let n_pairs = m_int * (m_int.saturating_sub(1)) / 2;
+        let n_pairs = m_int * (m_int.saturating_sub(1)) / 2 + self.dense_explicit_pairs.len();
         dim + 2 * n_cont + n_pairs
     }
 
@@ -1236,6 +1602,13 @@ impl PrismEncoder {
                 out[pos] = smooth_linear_damp(za * zb);
                 pos += 1;
             }
+        }
+        for &(a, b) in &self.dense_explicit_pairs {
+            debug_assert!(a < dim && b < dim);
+            let za = out[a];
+            let zb = out[b];
+            out[pos] = smooth_linear_damp(za * zb);
+            pos += 1;
         }
         debug_assert_eq!(pos, out.len());
     }

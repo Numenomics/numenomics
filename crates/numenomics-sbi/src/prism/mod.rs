@@ -1306,4 +1306,425 @@ mod tests {
             );
         }
     }
+
+    fn build_parity_mask_rows(n_rows: usize, d_y: usize) -> (Vec<f64>, Vec<f64>) {
+        // First `d_y` positive integer masks excluding 3 (Issue #72 reproduction design).
+        let mut masks = Vec::with_capacity(d_y);
+        let mut m = 1_usize;
+        while masks.len() < d_y {
+            if m != 3 {
+                masks.push(m);
+            }
+            m += 1;
+        }
+        let mut ys = Vec::with_capacity(n_rows * d_y);
+        let mut labels = Vec::with_capacity(n_rows);
+        for i in 0..n_rows {
+            let mut b0 = 0.0;
+            let mut b1 = 0.0;
+            for (j, &mask) in masks.iter().enumerate() {
+                let bit = f64::from((i & mask).count_ones() % 2);
+                if j == 0 {
+                    b0 = bit;
+                } else if j == 1 {
+                    b1 = bit;
+                }
+                ys.push(bit);
+            }
+            labels.push(if (b0 - b1).abs() < 0.5 { 1.0 } else { -1.0 });
+        }
+        (ys, labels)
+    }
+
+    fn count_opposite_label_collisions(
+        enc: &PrismEncoder,
+        ys: &[f64],
+        labels: &[f64],
+        d_y: usize,
+    ) -> usize {
+        let n = labels.len();
+        let mut summaries = Vec::with_capacity(n);
+        for i in 0..n {
+            summaries.push(
+                enc.encode_dense(&ys[i * d_y..(i + 1) * d_y])
+                    .expect("encode row"),
+            );
+        }
+        let mut collisions = 0_usize;
+        for i in 0..n {
+            let collides = (0..n).any(|j| {
+                (labels[i] - labels[j]).abs() > 0.5
+                    && summaries[i]
+                        .iter()
+                        .zip(&summaries[j])
+                        .all(|(a, b)| (a - b).abs() < 1e-9)
+            });
+            if collides {
+                collisions += 1;
+            }
+        }
+        collisions
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn discrete_interaction_17bit_and_24bit_parity_recovers_signal_and_eliminates_collisions() {
+        // 1. Exact Issue #72 17-bit & 24-bit mask encoder reproduction:
+        //    Baseline linear-ridge encoder stays untouched (kept = []), while the discrete
+        //    pairwise-interaction candidate screens z_a * z_b directly against train_u,
+        //    recovers (0, 1) with k <= 8, and yields 0 opposite-label summary collisions.
+        for d_y in [17_usize, 24] {
+            let (train_y, train_u) = build_parity_mask_rows(320, d_y);
+            let base_enc =
+                PrismEncoder::fit_dense(&train_y, 320, d_y, &train_u, 1).expect("fit baseline enc");
+            assert!(
+                base_enc.kept_raw_indices().is_empty(),
+                "baseline all_discrete high-D encoder must remain untouched (kept empty)"
+            );
+            assert_eq!(base_enc.dense_explicit_pairs(), []);
+
+            let int_enc =
+                PrismEncoder::fit_dense_discrete_interaction(&train_y, 320, d_y, &train_u, 1)
+                    .expect("fit interaction enc")
+                    .expect("interaction encoder must detect pure XOR signal");
+            assert!(
+                !int_enc.dense_explicit_pairs().is_empty()
+                    && int_enc.dense_explicit_pairs().len() <= 8,
+                "expected 1..=8 screened pairs for d_y={d_y}, got {:?}",
+                int_enc.dense_explicit_pairs()
+            );
+            assert!(
+                int_enc.dense_explicit_pairs().contains(&(0, 1)),
+                "expected canonical pair (0, 1) for d_y={d_y}, got {:?}",
+                int_enc.dense_explicit_pairs()
+            );
+            assert_eq!(
+                int_enc.kept_raw_indices().len(),
+                int_enc.dense_explicit_pairs().len()
+            );
+
+            // Evaluate on all 32 distinct rows of the mask design.
+            let (distinct_y, distinct_labels) = build_parity_mask_rows(32, d_y);
+            let base_collisions =
+                count_opposite_label_collisions(&base_enc, &distinct_y, &distinct_labels, d_y);
+            let int_collisions =
+                count_opposite_label_collisions(&int_enc, &distinct_y, &distinct_labels, d_y);
+            assert!(
+                base_collisions > 0,
+                "baseline encoder expected opposite-label collisions on mask repro d_y={d_y}"
+            );
+            assert_eq!(
+                int_collisions, 0,
+                "interaction encoder must eliminate opposite-label collisions for d_y={d_y}"
+            );
+
+            // JSON serialization round-trip preserves explicit pairs and exact encodings.
+            let json = serde_json::to_string(&int_enc).expect("serialize interaction enc");
+            let rt: PrismEncoder = serde_json::from_str(&json).expect("deserialize enc");
+            assert_eq!(rt, int_enc);
+            let s0 = int_enc.encode_dense(&distinct_y[..d_y]).expect("s0");
+            let s0_rt = rt.encode_dense(&distinct_y[..d_y]).expect("s0_rt");
+            assert_eq!(s0, s0_rt);
+        }
+
+        // 2. End-to-end Prism::fit_dense on 17-bit and 24-bit parity across three designs:
+        //    - Walsh mask design (same-distribution held-out test set)
+        //    - Balanced 4-row-block design (zero empirical marginal covariance on every bit,
+        //      evaluated on fresh i.i.d. random test observations)
+        //    - Pure i.i.d. random parity (evaluated on fresh i.i.d. random test observations)
+        let cfg = PrismConfig {
+            max_epochs: Some(18),
+            hidden_dim: Some(24),
+            batch_size: 32,
+            mdn_components: 3,
+            flow_blocks: 2,
+            cm_charts: 2,
+            cm_residual_blocks: 1,
+            seed: 7201,
+            ..PrismConfig::default()
+        };
+        let sigma = 0.45;
+        for d_y in [17_usize, 24] {
+            for mode in 0_u64..3 {
+                let n_total = 320;
+                let mut rng =
+                    Substream::new(7200 + (d_y as u64) * 10 + mode, PhaseDomain::Pilot, 72, 0);
+                let (train_y, train_theta) = match mode {
+                    0 => {
+                        // Walsh mask design (Issue #72 repro).
+                        let (ys, labels) = build_parity_mask_rows(n_total, d_y);
+                        let ths: Vec<f64> = labels
+                            .iter()
+                            .map(|&lbl| lbl + sigma * rng.normal_f64())
+                            .collect();
+                        (ys, ths)
+                    }
+                    1 => {
+                        // Balanced non-aliased 4-row-block design: each quartet shares identical
+                        // nuisance bits y_2..y_{d_y-1} across all 4 (y_0, y_1) combinations so
+                        // every single coordinate has exact 0 empirical correlation with label.
+                        let mut ys = Vec::with_capacity(n_total * d_y);
+                        let mut ths = Vec::with_capacity(n_total);
+                        let combos = [(0.0_f64, 0.0_f64), (0.0, 1.0), (1.0, 0.0), (1.0, 1.0)];
+                        for _ in 0..(n_total / 4) {
+                            let nuisance: Vec<f64> = (2..d_y)
+                                .map(|_| if rng.uniform_f64() < 0.5 { 1.0 } else { 0.0 })
+                                .collect();
+                            for &(b0, b1) in &combos {
+                                ys.push(b0);
+                                ys.push(b1);
+                                ys.extend_from_slice(&nuisance);
+                                let lbl = if (b0 - b1).abs() < 0.5 { 1.0 } else { -1.0 };
+                                ths.push(lbl + sigma * rng.normal_f64());
+                            }
+                        }
+                        (ys, ths)
+                    }
+                    _ => {
+                        // Pure i.i.d. random parity.
+                        let mut ys = Vec::with_capacity(n_total * d_y);
+                        let mut ths = Vec::with_capacity(n_total);
+                        for _ in 0..n_total {
+                            let b0: f64 = if rng.uniform_f64() < 0.5 { 1.0 } else { 0.0 };
+                            let b1: f64 = if rng.uniform_f64() < 0.5 { 1.0 } else { 0.0 };
+                            ys.push(b0);
+                            ys.push(b1);
+                            for _ in 2..d_y {
+                                ys.push(if rng.uniform_f64() < 0.5 { 1.0 } else { 0.0 });
+                            }
+                            let lbl = if (b0 - b1).abs() < 0.5 { 1.0 } else { -1.0 };
+                            ths.push(lbl + sigma * rng.normal_f64());
+                        }
+                        (ys, ths)
+                    }
+                };
+
+                let art = Prism::fit_dense(&train_y, n_total, d_y, &train_theta, 1, None, &cfg)
+                    .expect("fit parity prism");
+                assert!(
+                    !art.encoder().dense_explicit_pairs().is_empty()
+                        && art.encoder().dense_explicit_pairs().len() <= 8,
+                    "d_y={d_y} mode={mode}: expected interaction encoder to win selection gate, got pairs={:?}",
+                    art.encoder().dense_explicit_pairs()
+                );
+                if mode != 0 {
+                    assert!(
+                        art.encoder().dense_explicit_pairs().contains(&(0, 1)),
+                        "d_y={d_y} mode={mode}: expected unique pair (0, 1), got {:?}",
+                        art.encoder().dense_explicit_pairs()
+                    );
+                }
+
+                // Evaluate held-out log score and sign accuracy on 128 fresh independent test draws.
+                let n_test = 128;
+                let (mask_test_y, mask_test_lbl) = build_parity_mask_rows(n_test, d_y);
+                let mut test_lp_sum = 0.0;
+                let mut sign_hits = 0_usize;
+                let mut srng = Substream::new(
+                    7299,
+                    PhaseDomain::Production,
+                    u32::try_from(d_y).unwrap_or(0),
+                    0,
+                );
+                for t in 0..n_test {
+                    let (y_test, lbl): (Vec<f64>, f64) = if mode == 0 {
+                        (
+                            mask_test_y[t * d_y..(t + 1) * d_y].to_vec(),
+                            mask_test_lbl[t],
+                        )
+                    } else {
+                        let yt: Vec<f64> = (0..d_y)
+                            .map(|_| if rng.uniform_f64() < 0.5 { 1.0 } else { 0.0 })
+                            .collect();
+                        let l = if (yt[0] - yt[1]).abs() < 0.5 {
+                            1.0
+                        } else {
+                            -1.0
+                        };
+                        (yt, l)
+                    };
+                    let th_test = lbl + sigma * rng.normal_f64();
+                    let cond = art.condition_dense(&y_test).expect("cond test");
+                    let lp = cond.log_prob(&[th_test]).expect("lp test");
+                    assert!(lp.is_finite());
+                    test_lp_sum += lp;
+                    let (draws, _) = cond.sample(16, &mut srng).expect("sample test");
+                    let mean_th: f64 = draws.iter().map(|d| d[0]).sum::<f64>() / 16.0;
+                    if mean_th.signum() == lbl.signum() {
+                        sign_hits += 1;
+                    }
+                }
+                let mean_test_lp = test_lp_sum / (n_test as f64);
+                // Marginal prior log score for 0.5*N(-1, 0.45^2)+0.5*N(+1, 0.45^2) is ~ -1.32 nats;
+                // exact conditional N(+-1, 0.45^2) is ~ -0.62 nats.
+                assert!(
+                    mean_test_lp > -0.95,
+                    "d_y={d_y} mode={mode}: expected strong held-out log score > -0.95, got {mean_test_lp:.3}"
+                );
+                assert!(
+                    sign_hits >= 115,
+                    "d_y={d_y} mode={mode}: expected >=115/128 sign hits, got {sign_hits}/128"
+                );
+            }
+        }
+
+        // 3. Non-leading interaction pair (7, 19) + second pair (3, 14) in d_y = 24.
+        let n_multi = 360;
+        let d_y = 24;
+        let mut rng = Substream::new(7277, PhaseDomain::Pilot, 72, 1);
+        let mut ys = Vec::with_capacity(n_multi * d_y);
+        let mut us = Vec::with_capacity(n_multi * 2);
+        for _ in 0..n_multi {
+            let mut row = [0.0; 24];
+            for v in &mut row {
+                *v = if rng.uniform_f64() < 0.5 { 1.0 } else { 0.0 };
+            }
+            let x1 = (2.0 * row[7] - 1.0) * (2.0 * row[19] - 1.0);
+            let x2 = (2.0 * row[3] - 1.0) * (2.0 * row[14] - 1.0);
+            us.push(x1 + 0.35 * rng.normal_f64());
+            us.push(x2 + 0.35 * rng.normal_f64());
+            ys.extend_from_slice(&row);
+        }
+        let multi_enc = PrismEncoder::fit_dense_discrete_interaction(&ys, n_multi, d_y, &us, 2)
+            .expect("fit multi pair")
+            .expect("must detect non-leading pairs");
+        assert!(multi_enc.dense_explicit_pairs().contains(&(7, 19)));
+        assert!(multi_enc.dense_explicit_pairs().contains(&(3, 14)));
+        assert!(multi_enc.dense_explicit_pairs().len() <= 8);
+    }
+
+    #[test]
+    fn discrete_bernoulli_glm_raw_control_zero_regression() {
+        // Additive/linear discrete control (bernoulli_glm_raw): d_y = 64 binary trials, d_theta = 4.
+        let n_total = 256;
+        let d_y = 64;
+        let d_theta = 4;
+        let mut rng = Substream::new(7202, PhaseDomain::Pilot, 73, 0);
+        let mut design = vec![0.0; d_y * d_theta];
+        for v in &mut design {
+            *v = 0.65 * rng.normal_f64();
+        }
+        let sample_glm = |n: usize, r: &mut Substream| -> (Vec<f64>, Vec<f64>) {
+            let mut ys = Vec::with_capacity(n * d_y);
+            let mut ths = Vec::with_capacity(n * d_theta);
+            for _ in 0..n {
+                let mut th = [0.0; 4];
+                for v in &mut th {
+                    *v = r.normal_f64();
+                }
+                ths.extend_from_slice(&th);
+                for j in 0..d_y {
+                    let mut eta = 0.0;
+                    for k in 0..d_theta {
+                        eta += design[j * d_theta + k] * th[k];
+                    }
+                    let p = 1.0 / (1.0 + (-eta).exp());
+                    ys.push(if r.uniform_f64() < p { 1.0 } else { 0.0 });
+                }
+            }
+            (ys, ths)
+        };
+        let (train_y, train_th) = sample_glm(n_total, &mut rng);
+        let (test_y, test_th) = sample_glm(96, &mut rng);
+
+        let cfg = PrismConfig {
+            max_epochs: Some(16),
+            hidden_dim: Some(24),
+            batch_size: 32,
+            mdn_components: 3,
+            flow_blocks: 2,
+            cm_charts: 2,
+            cm_residual_blocks: 1,
+            seed: 7202,
+            ..PrismConfig::default()
+        };
+        let art = Prism::fit_dense(&train_y, n_total, d_y, &train_th, d_theta, None, &cfg)
+            .expect("fit bernoulli_glm_raw");
+
+        // Zero regression: baseline linear-ridge encoder must remain selected.
+        assert!(
+            art.encoder().dense_explicit_pairs().is_empty(),
+            "bernoulli_glm_raw linear control must keep untouched baseline encoder, got pairs={:?}",
+            art.encoder().dense_explicit_pairs()
+        );
+        assert_eq!(art.encoder().kept_raw_indices(), [0_usize; 0]);
+
+        let mut lp_sum = 0.0;
+        for i in 0..96 {
+            let cond = art
+                .condition_dense(&test_y[i * d_y..(i + 1) * d_y])
+                .expect("cond glm");
+            let lp = cond
+                .log_prob(&test_th[i * d_theta..(i + 1) * d_theta])
+                .expect("lp glm");
+            assert!(lp.is_finite());
+            lp_sum += lp;
+        }
+        let mean_lp = lp_sum / 96.0;
+        // Standard normal 4D prior entropy is -4 * 0.5 * ln(2*pi*e) = -5.676 nats;
+        // informative Bernoulli GLM must decisively beat the prior.
+        assert!(
+            mean_lp > -4.6,
+            "bernoulli_glm_raw held-out log score regressed: {mean_lp:.3}"
+        );
+    }
+
+    #[test]
+    fn discrete_noise_only_control_positive_margin_gate_blocks_overfitting() {
+        // Pure noise-only discrete control across d_y = 17 and d_y = 24 and multiple seeds:
+        // positive-margin gate must reject spurious interactions and keep baseline untouched.
+        for (d_y, seed) in [
+            (17_usize, 7301_u64),
+            (24_usize, 7302_u64),
+            (24_usize, 7303_u64),
+        ] {
+            let n_total = 256;
+            let mut rng = Substream::new(seed, PhaseDomain::Pilot, 74, 0);
+            let mut train_y = Vec::with_capacity(n_total * d_y);
+            let mut train_th = Vec::with_capacity(n_total);
+            for _ in 0..n_total {
+                train_th.push(rng.normal_f64());
+                for _ in 0..d_y {
+                    train_y.push(if rng.uniform_f64() < 0.5 { 1.0 } else { 0.0 });
+                }
+            }
+            let cfg = PrismConfig {
+                max_epochs: Some(14),
+                hidden_dim: Some(20),
+                batch_size: 32,
+                mdn_components: 3,
+                flow_blocks: 2,
+                cm_charts: 2,
+                cm_residual_blocks: 1,
+                seed,
+                ..PrismConfig::default()
+            };
+            let art = Prism::fit_dense(&train_y, n_total, d_y, &train_th, 1, None, &cfg)
+                .expect("fit noise-only discrete prism");
+            assert!(
+                art.encoder().dense_explicit_pairs().is_empty(),
+                "noise-only discrete control (d_y={d_y}, seed={seed}) overfit pairs={:?}",
+                art.encoder().dense_explicit_pairs()
+            );
+
+            // Held-out log score on fresh N(0, 1) draws stays close to standard normal (-1.419 nats).
+            let mut lp_sum = 0.0;
+            for _ in 0..64 {
+                let y_t: Vec<f64> = (0..d_y)
+                    .map(|_| if rng.uniform_f64() < 0.5 { 1.0 } else { 0.0 })
+                    .collect();
+                let th_t = rng.normal_f64();
+                lp_sum += art
+                    .condition_dense(&y_t)
+                    .expect("cond noise")
+                    .log_prob(&[th_t])
+                    .expect("lp noise");
+            }
+            let mean_lp = lp_sum / 64.0;
+            assert!(
+                mean_lp > -1.75,
+                "noise-only control (d_y={d_y}, seed={seed}) overfit held-out log score: {mean_lp:.3}"
+            );
+        }
+    }
 }
