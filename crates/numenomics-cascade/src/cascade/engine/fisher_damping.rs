@@ -150,7 +150,7 @@ pub struct WarmupDisagreementConfig {
 impl Default for WarmupDisagreementConfig {
     fn default() -> Self {
         Self {
-            enabled: true,
+            enabled: false,
             rhat_max: DEFAULT_DISAGREE_RHAT_MAX,
             scale_ratio_max: DEFAULT_DISAGREE_SCALE_RATIO_MAX,
             max_extra_windows: 2,
@@ -160,6 +160,19 @@ impl Default for WarmupDisagreementConfig {
 }
 
 impl WarmupDisagreementConfig {
+    /// Opt-in capped warmup disagreement guard using the Lean default thresholds
+    /// (`rhat > 1.03 || scale_ratio > 1.5`, at most `2` extra windows of `120` steps).
+    #[must_use]
+    pub const fn enabled() -> Self {
+        Self {
+            enabled: true,
+            rhat_max: DEFAULT_DISAGREE_RHAT_MAX,
+            scale_ratio_max: DEFAULT_DISAGREE_SCALE_RATIO_MAX,
+            max_extra_windows: 2,
+            extra_window_steps: 120,
+        }
+    }
+
     /// Disabled warmup disagreement guard (zero extra windows).
     #[must_use]
     pub const fn disabled() -> Self {
@@ -184,11 +197,12 @@ pub struct ShrunkFisher {
     pub n_samples: usize,
     /// Ledoit-Wolf shrinkage intensity `alpha in (0, 1]`.
     pub alpha: f64,
-    /// Shrinkage target diagonal scale `tau > 0` (`trace(F) / d` whenever `trace(F) > 0`).
+    /// Shrinkage target diagonal scale `tau > 0` (`trace(F) / d` for [`ledoit_wolf_shrunk_fisher`],
+    /// or `1.0` for [`ledoit_wolf_shrunk_fisher_to_identity`]).
     pub tau: f64,
     /// Exact trace of the unshrunk empirical Fisher matrix `F`.
     pub raw_trace: f64,
-    /// Exact trace of the shrunk Fisher matrix `F_alpha` (equals `raw_trace` when `raw_trace > 0`).
+    /// Exact trace of the shrunk Fisher matrix `F_alpha` (equals `raw_trace` when `tau = tr(F) / d`).
     pub shrunk_trace: f64,
 }
 
@@ -333,9 +347,20 @@ pub fn empirical_fisher(grads: &[Vec<f64>], dim: usize) -> (Vec<f64>, usize) {
 /// - Strict SPD with floor `α τ ‖x‖₂² ≤ xᵀ F_α x` when `F` is PSD, `α ∈ (0, 1]`, `τ > 0`
 ///   (`shrunkFisher_posDef`, `shrunkFisher_quad_lower`),
 /// - Exact trace preservation `tr(F_α) = tr(F)` when `τ = tr(F) / d` (`shrunkFisher_trace_preserved`).
+///
+/// # Panics
+/// Panics if `f.len() != dim * dim`, `alpha` is not finite in `(0, 1]`, or `tau` is not finite `> 0`.
 #[must_use]
 pub fn shrunk_fisher(f: &[f64], dim: usize, alpha: f64, tau: f64) -> Vec<f64> {
     assert_eq!(f.len(), dim * dim, "shrunk_fisher matrix size mismatch");
+    assert!(
+        alpha.is_finite() && alpha > 0.0 && alpha <= 1.0,
+        "shrunk_fisher requires finite alpha in (0, 1], got {alpha}"
+    );
+    assert!(
+        tau.is_finite() && tau > 0.0,
+        "shrunk_fisher requires finite tau > 0, got {tau}"
+    );
     let keep = 1.0 - alpha;
     let diag_shift = alpha * tau;
     let mut out = vec![0.0_f64; dim * dim];
@@ -356,9 +381,9 @@ pub fn shrunk_fisher(f: &[f64], dim: usize, alpha: f64, tau: f64) -> Vec<f64> {
 /// - Selects shrinkage intensity `α ∈ [min_alpha, 1.0]` using the sample-variance-to-target
 ///   Ledoit-Wolf ratio `φ̂ / γ̂` on outer products `g_k g_kᵀ`, clamped strictly into
 ///   `[min_alpha.clamp(1e-6, 1.0), 1.0]` so `α ∈ (0, 1]` always holds.
-/// - Sets `τ = tr(F) / d` whenever `tr(F) > 0` (preserving `tr(F_α) = tr(F)` identically!),
-///   falling back to `fallback_tau > 0` only when all gradients are zero (`tr(F) == 0`) so
-///   the returned matrix is still strictly SPD.
+/// - Sets `τ = tr(F) / d` whenever `tr(F) > 0` (preserving `tr(F_α) = tr(F)` identically,
+///   `shrunkFisher_trace_preserved`), falling back to `fallback_tau > 0` only when all
+///   gradients are zero (`tr(F) == 0`) so the returned matrix is still strictly SPD.
 #[must_use]
 pub fn ledoit_wolf_shrunk_fisher(
     grads: &[Vec<f64>],
@@ -435,26 +460,100 @@ pub fn ledoit_wolf_shrunk_fisher(
     }
 }
 
+/// Compute the Ledoit-Wolf optimally shrunk empirical matrix toward unit identity `I` (`τ = 1.0`).
+///
+/// Used in `D`-whitened coordinates ([`fit_whitened_fisher_damped_metric`]) where `τ = 1.0`
+/// prevents a dominant wide direction (`tr(F) / d ≫ 1` on strongly correlated targets) from
+/// burying narrow eigenvalues, while preserving strict SPD (`shrunkFisher_posDef` with `τ = 1 > 0`,
+/// quadratic-form floor `α ‖x‖₂² ≤ xᵀ F_α x`). Note that exact trace preservation holds only
+/// for `τ = tr(F) / d` ([`ledoit_wolf_shrunk_fisher`]).
+#[must_use]
+pub fn ledoit_wolf_shrunk_fisher_to_identity(
+    grads: &[Vec<f64>],
+    dim: usize,
+    min_alpha: f64,
+) -> ShrunkFisher {
+    let alpha_floor = if min_alpha.is_finite() {
+        min_alpha.clamp(1e-6, 1.0)
+    } else {
+        DEFAULT_MIN_SHRINKAGE_ALPHA
+    };
+    if dim == 0 {
+        return ShrunkFisher {
+            matrix: Vec::new(),
+            dim: 0,
+            n_samples: 0,
+            alpha: 1.0,
+            tau: 1.0,
+            raw_trace: 0.0,
+            shrunk_trace: 0.0,
+        };
+    }
+
+    let (f, m) = empirical_fisher(grads, dim);
+    let raw_trace: f64 = (0..dim).map(|i| f[i * dim + i]).sum();
+    let d_f = dim as f64;
+
+    let alpha = if m <= 1 || !raw_trace.is_finite() || raw_trace <= 0.0 {
+        1.0
+    } else {
+        let m_f = m as f64;
+        let norm_f_sq: f64 = f.iter().map(|&v| v * v).sum();
+        let mut sum_norm4 = 0.0_f64;
+        for g in grads {
+            if g.len() == dim && simd::all_finite(g) {
+                let n2 = simd::dot(g, g);
+                sum_norm4 += n2 * n2;
+            }
+        }
+        // Exact Ledoit-Wolf identities for target `I` (`τ = 1.0`):
+        //   ∑_k ‖g_k g_kᵀ - F‖_F² = ∑_k ‖g_k‖₂⁴ - m ‖F‖_F²
+        //   ‖F - I‖_F²            = ‖F‖_F² - 2 tr(F) + d
+        let phi_hat = ((sum_norm4 / m_f) - norm_f_sq).max(0.0) / m_f;
+        let gamma_hat = (norm_f_sq - 2.0 * raw_trace + d_f).max(0.0);
+        if !phi_hat.is_finite() || !gamma_hat.is_finite() || gamma_hat <= 1e-30 * norm_f_sq.max(1.0)
+        {
+            1.0
+        } else {
+            (phi_hat / gamma_hat).clamp(alpha_floor, 1.0)
+        }
+    };
+
+    let matrix = shrunk_fisher(&f, dim, alpha, 1.0);
+    let shrunk_trace: f64 = (0..dim).map(|i| matrix[i * dim + i]).sum();
+
+    ShrunkFisher {
+        matrix,
+        dim,
+        n_samples: m,
+        alpha,
+        tau: 1.0,
+        raw_trace,
+        shrunk_trace,
+    }
+}
+
 /// Clipped power-law eigenvalue damping map `φ(λ) = max(lo, min(hi, max(λ, 0)^γ))`
 /// (`clampEigen` in Lean).
 ///
 /// For `0 < lo <= hi` and `γ >= 0`:
 /// - `lo <= clamp_eigen(lo, hi, γ, λ) <= hi` (`clampEigen_bounds`),
 /// - strictly positive (`clampEigen_pos`),
-/// - monotone in `λ` (`clampEigen_mono`),
+/// - monotone in `λ` (`clampEigen_mono`, including `clamp_eigen(..., +∞) == hi`),
 /// - `clamp_eigen(lo, hi, γ, 1.0) == 1.0` whenever `lo <= 1.0 <= hi` (`clampEigen_one`).
 #[inline]
 #[must_use]
 pub fn clamp_eigen(lo: f64, hi: f64, gamma: f64, lam: f64) -> f64 {
-    let base = if lam.is_finite() && lam > 0.0 {
-        lam
-    } else {
-        0.0
-    };
-    let powered = base.powf(gamma);
+    if lam.is_nan() || lam <= 0.0 {
+        return lo;
+    }
+    if lam.is_infinite() {
+        return hi;
+    }
+    let powered = lam.powf(gamma);
     if powered.is_finite() {
         powered.min(hi).max(lo)
-    } else if base > 1.0 {
+    } else if lam > 1.0 {
         hi
     } else {
         lo
@@ -856,18 +955,23 @@ pub fn promote_metric_with_fisher_damping(
 /// dense Fisher metric from paired warmup `(positions, grads)` and diagonal inverse-mass
 /// scales `inv_mass_diag` (`D`).
 ///
-/// Works in `D`-whitened coordinates (`u_k = D^{-1/2}(q_k - q̄)`, `v_k = D^{1/2} g_k`) so
-/// Ledoit-Wolf shrinkage toward `(tr / d) I` is strictly equivariant under arbitrary
-/// diagonal coordinate rescaling:
-/// 1. Shrinks whitened position covariance `C_u = shrunkFisher(α_u, τ_u, (1/m) ∑ u_k u_kᵀ)`
-///    (strictly SPD, exact trace preserved) and sets base precision `B_u = C_u⁻¹ = L_u L_uᵀ`.
-/// 2. Shrinks whitened empirical Fisher `F_v = shrunkFisher(α_v, τ_v, (1/m) ∑ v_k v_kᵀ)`
-///    (strictly SPD, exact trace preserved).
+/// Works in `D`-whitened coordinates (`u_k = D^{-1/2}(q_k - q̄)`, `v_k = D^{1/2}(g_k - ḡ)`)
+/// using unit identity target `τ = 1.0` ([`ledoit_wolf_shrunk_fisher_to_identity`]), which is
+/// strictly equivariant under arbitrary diagonal coordinate rescaling and prevents a wide
+/// correlated direction (`tr / d ≫ 1`) from burying narrow eigenvalues:
+/// 1. Shrinks whitened position covariance `C_u = shrunkFisher(α_u, 1.0, (1/m) ∑ u_k u_kᵀ)`
+///    (strictly SPD via `shrunkFisher_posDef` with `τ = 1 > 0`) and sets base precision
+///    `B_u = C_u⁻¹ = L_u L_uᵀ`.
+/// 2. Shrinks whitened empirical Fisher `F_v = shrunkFisher(α_v, 1.0, (1/m) ∑ v_k v_kᵀ)`
+///    (strictly SPD via `shrunkFisher_posDef` with `τ = 1 > 0`).
 /// 3. Applies [`generalized_damped_metric`] to `(L_u, F_v)` with `(lo, hi, γ)` (`γ = 0.5`
 ///    recovers the exact Riemannian geometric mean `C_u # F_v⁻¹` inside `[lo, hi]` without
 ///    double-counting `F_v`, while clamping generalized Fisher excursions into `[lo, hi]`).
 /// 4. Pulls back `M⁻¹ = D^{1/2} M_{u,full}⁻¹ D^{1/2}` (preserving exact primal and inverse
 ///    Rayleigh sandwiches relative to `B = D^{-1/2} B_u D^{-1/2}` and `Σ_base = D^{1/2} C_u D^{1/2}`).
+///
+/// Note: exact trace preservation (`shrunkFisher_trace_preserved`) applies specifically to
+/// `τ = tr(F) / d` ([`ledoit_wolf_shrunk_fisher`]); this whitened path uses `τ = 1.0`.
 ///
 /// Returns `None` when disabled, invalid config, dimension outside `2..=max_dense_dim.min(MAX_DENSE_SPD_DIM)`,
 /// or insufficient finite paired samples (`n < (3 * dim).max(48)`).
@@ -972,11 +1076,11 @@ pub fn fit_whitened_fisher_damped_metric(
         v_samples.push(v);
     }
 
-    // Pure Ledoit-Wolf shrinkage automatically adapts `alpha`: large on near-isotropic
-    // noise-dominated spectra and small on genuinely anisotropic / ill-conditioned spectra
-    // so small eigenvalues are never washed out by `alpha * (trace / d)`.
-    let shrunk_u = ledoit_wolf_shrunk_fisher(&u_samples, dim, cfg.min_alpha, cfg.fallback_tau);
-    let shrunk_v = ledoit_wolf_shrunk_fisher(&v_samples, dim, cfg.min_alpha, cfg.fallback_tau);
+    // Shrink toward unit identity `τ = 1.0` in `D`-whitened space (`shrunkFisher_posDef`
+    // holds for every `τ > 0`): prevents `tr/d ≫ 1` on strongly correlated targets from
+    // inflating the narrow eigenvalue, while retaining exact primal/inverse Rayleigh sandwiches.
+    let shrunk_u = ledoit_wolf_shrunk_fisher_to_identity(&u_samples, dim, cfg.min_alpha);
+    let shrunk_v = ledoit_wolf_shrunk_fisher_to_identity(&v_samples, dim, cfg.min_alpha);
     if !shrunk_u.raw_trace.is_finite()
         || shrunk_u.raw_trace <= 0.0
         || !shrunk_v.raw_trace.is_finite()
@@ -1773,5 +1877,56 @@ mod tests {
             let rel = (q1 - q2).abs() / q1.abs().max(1e-15);
             assert!(rel < 1e-9, "scale equivariance violated: q1={q1}, q2={q2}");
         }
+    }
+
+    #[test]
+    fn clamp_eigen_infinity_and_identity_shrinkage_invariants() {
+        // Monotonicity at +inf / -inf / NaN:
+        assert_eq!(clamp_eigen(0.25, 4.0, 0.5, f64::INFINITY), 4.0);
+        assert_eq!(clamp_eigen(0.25, 4.0, 0.5, f64::NEG_INFINITY), 0.25);
+        assert_eq!(clamp_eigen(0.25, 4.0, 0.5, f64::NAN), 0.25);
+        assert_eq!(clamp_eigen(0.25, 4.0, 0.5, 1.0), 1.0);
+
+        // `ledoit_wolf_shrunk_fisher_to_identity` keeps tau == 1.0, strictly SPD,
+        // and does not bury narrow eigenvalues when tr(F)/d >> 1.
+        let mut rng = sampling::stream(908, PhaseDomain::Pilot, 5, StreamTag::Proposal, 6);
+        let grads: Vec<Vec<f64>> = (0..128)
+            .map(|_| {
+                let z = 100.0 * rng.normal_f64();
+                let eps = 0.01 * rng.normal_f64();
+                vec![z + eps, z - eps]
+            })
+            .collect();
+        let id_res = ledoit_wolf_shrunk_fisher_to_identity(&grads, 2, 1e-4);
+        assert_eq!(id_res.tau, 1.0);
+        assert!(id_res.alpha > 0.0 && id_res.alpha <= 1.0);
+        assert_spd(&id_res.matrix, 2, 1e-12);
+        let eigs = linalg::sym_eigvals(&id_res.matrix, 2);
+        let min_eig = eigs.iter().copied().fold(f64::INFINITY, f64::min);
+        // Under `tau = tr/d` (~10000), `alpha * tau` would inflate min_eig to O(100);
+        // under `tau = 1.0`, min_eig stays tiny (~alpha * 1.0 + 1e-4).
+        assert!(
+            min_eig < 0.05,
+            "tau=1.0 must not bury narrow eigenvalue: min_eig={min_eig}, alpha={}",
+            id_res.alpha
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "shrunk_fisher requires finite alpha in (0, 1]")]
+    fn shrunk_fisher_rejects_zero_alpha() {
+        let _ = shrunk_fisher(&[1.0, 0.0, 0.0, 1.0], 2, 0.0, 1.0);
+    }
+
+    #[test]
+    #[should_panic(expected = "shrunk_fisher requires finite alpha in (0, 1]")]
+    fn shrunk_fisher_rejects_alpha_above_one() {
+        let _ = shrunk_fisher(&[1.0, 0.0, 0.0, 1.0], 2, 1.1, 1.0);
+    }
+
+    #[test]
+    #[should_panic(expected = "shrunk_fisher requires finite alpha in (0, 1]")]
+    fn shrunk_fisher_rejects_nan_alpha() {
+        let _ = shrunk_fisher(&[1.0, 0.0, 0.0, 1.0], 2, f64::NAN, 1.0);
     }
 }

@@ -376,6 +376,95 @@ pub(super) fn clamp_relative_scales(scales: &[f64]) -> Vec<f64> {
         .collect()
 }
 
+/// Fit the Fisher geometric-mean metric from pre-collected `(pos, grad)` histories:
+/// - respects divergence-triggered `max_rank_override` (defers to `BdLr`) and
+///   `corr_thresh_override` (requires `n >= (6 * d).max(64)` and strengthens shrinkage floor
+///   `min_alpha >= 0.10` when dense Fisher damping runs under high warmup divergences),
+/// - otherwise promotes via scale-equivariant Ledoit-Wolf (`τ = 1.0`) shrunk empirical Fisher
+///   and generalized-eigenvalue spectral damping ([`fit_whitened_fisher_damped_metric`]) when
+///   `allow_dense && fisher_damping.enabled`,
+/// - falls back seamlessly to [`fit_structured_metric`] (Dense / PlateShared / BdLr).
+#[allow(clippy::too_many_arguments)]
+fn fit_metric_from_pooled_histories(
+    pos: &[Vec<f64>],
+    grad: &[Vec<f64>],
+    diag: &[f64],
+    allow_dense: bool,
+    max_dense_dim: usize,
+    corr_thresh_override: Option<f64>,
+    max_rank_override: Option<usize>,
+    plate_blocks: Option<&[Vec<usize>]>,
+    fisher_damping: &FisherDampingConfig,
+) -> (LowRankDiagMetric, Option<f64>) {
+    let dim = diag.len();
+    let allow_damped_dense = allow_dense
+        && fisher_damping.enabled
+        && max_rank_override.is_none()
+        && (corr_thresh_override.is_none() || pos.len() >= (6 * dim).max(64));
+    if allow_damped_dense {
+        let mut eff_cfg = *fisher_damping;
+        if corr_thresh_override.is_some() {
+            eff_cfg.min_alpha = eff_cfg.min_alpha.max(0.10);
+        }
+        if let Some(promoted) =
+            fit_whitened_fisher_damped_metric(pos, grad, diag, &eff_cfg, max_dense_dim)
+        {
+            return (promoted.metric, Some(promoted.shrinkage_alpha));
+        }
+    }
+    let base = fit_structured_metric(
+        pos,
+        grad,
+        diag,
+        allow_dense,
+        max_dense_dim,
+        corr_thresh_override,
+        max_rank_override,
+        plate_blocks,
+    );
+    (base, None)
+}
+
+/// Merge newly collected extra-window `(new_pos, new_grad)` into an existing pooled
+/// `(pooled_pos, pooled_grad)` history up to `cap`, preserving all recent draws while
+/// evenly striding older draws so sample size never shrinks across extra windows.
+fn merge_pooled_histories(
+    pooled_pos: &mut Vec<Vec<f64>>,
+    pooled_grad: &mut Vec<Vec<f64>>,
+    new_pos: Vec<Vec<f64>>,
+    new_grad: Vec<Vec<f64>>,
+    cap: usize,
+) {
+    let n_new = new_pos.len().min(new_grad.len());
+    if n_new == 0 {
+        return;
+    }
+    let total = pooled_pos.len() + n_new;
+    if total <= cap {
+        pooled_pos.extend(new_pos.into_iter().take(n_new));
+        pooled_grad.extend(new_grad.into_iter().take(n_new));
+        return;
+    }
+    let keep_old = cap.saturating_sub(n_new);
+    if keep_old == 0 {
+        *pooled_pos = new_pos.into_iter().take(cap).collect();
+        *pooled_grad = new_grad.into_iter().take(cap).collect();
+        return;
+    }
+    let old_len = pooled_pos.len();
+    let mut kept_pos = Vec::with_capacity(cap);
+    let mut kept_grad = Vec::with_capacity(cap);
+    for k in 0..keep_old {
+        let idx = (k * old_len) / keep_old;
+        kept_pos.push(pooled_pos[idx].clone());
+        kept_grad.push(pooled_grad[idx].clone());
+    }
+    kept_pos.extend(new_pos.into_iter().take(n_new));
+    kept_grad.extend(new_grad.into_iter().take(n_new));
+    *pooled_pos = kept_pos;
+    *pooled_grad = kept_grad;
+}
+
 /// Fit the Fisher geometric-mean metric (no `d > 64` diagonal cliff!):
 /// - `d <= max_dense_dim` (default `100`, capped at `MAX_DENSE_SPD_DIM`) AND `n >= (6 * d).max(64)` ->
 ///   regularized Dense Fisher SPD (`d / n <= 0.167` keeps off-diagonals clean and well-conditioned),
@@ -383,8 +472,9 @@ pub(super) fn clamp_relative_scales(scales: &[f64]) -> Vec<f64> {
 ///   `D^{1/2} (I_K ⊗ B) D^{1/2}` (accepted only if finite & SPD),
 /// - otherwise -> balanced high-rank `BdLr` (`fit_block_diag_low_rank_with_budget`,
 ///   `max_rank = 36` for `d <= 100`, `48` for `d > 100`, 50/50 stiff/wide split),
-/// - optionally promoted via certified Ledoit-Wolf shrunk empirical Fisher + generalized-eigenvalue
-///   spectral damping ([`promote_metric_with_fisher_damping`]) when `allow_dense && !diag_only`.
+/// - optionally promoted via certified Ledoit-Wolf (`τ = 1.0`) shrunk empirical Fisher +
+///   generalized-eigenvalue spectral damping ([`fit_whitened_fisher_damped_metric`]) when
+///   `allow_dense && !diag_only`.
 #[allow(clippy::too_many_arguments)]
 fn fit_cascade_metric_with_damping(
     states: &[PooledChainState],
@@ -408,14 +498,7 @@ fn fit_cascade_metric_with_damping(
     if diag_only {
         return (LowRankDiagMetric::diagonal(&diag), None);
     }
-    if allow_dense
-        && fisher_damping.enabled
-        && let Some(promoted) =
-            fit_whitened_fisher_damped_metric(&pos, &grad, &diag, fisher_damping, max_dense_dim)
-    {
-        return (promoted.metric, Some(promoted.shrinkage_alpha));
-    }
-    let base = fit_structured_metric(
+    fit_metric_from_pooled_histories(
         &pos,
         &grad,
         &diag,
@@ -424,8 +507,8 @@ fn fit_cascade_metric_with_damping(
         corr_thresh_override,
         max_rank_override,
         plate_blocks,
-    );
-    (base, None)
+        fisher_damping,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2415,8 +2498,8 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
     let mut fisher_damping_active = false;
     let mut fisher_shrinkage_alpha = 0.0_f64;
     let mut warmup_extra_windows = 0_usize;
-    let mut warmup_freeze_rhat = 0.0_f64;
-    let mut warmup_freeze_scale_ratio = 0.0_f64;
+    let mut warmup_freeze_rhat: Option<f64> = None;
+    let mut warmup_freeze_scale_ratio: Option<f64> = None;
 
     if budget.is_aborted() {
         return aborted_output(diag);
@@ -3476,36 +3559,24 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
                 None
             };
             let max_rank_override = high_d_stiff_funnel.then_some(36);
+            let hist_cap = if d > 100 { 2048 } else { 1024 };
             let (mut final_metric, s2_alpha) = if let Some((ref r_pos, ref r_grad)) =
                 np_refined_histories
                 && r_pos.len() >= 8
             {
                 let neutral = vec![1.0_f64; d];
                 let diag_new = fit_fisher_diagonal_from_history(r_pos, r_grad, &neutral);
-                if cfg.allow_dense_metric
-                    && cfg.fisher_damping.enabled
-                    && let Some(promoted) = fit_whitened_fisher_damped_metric(
-                        r_pos,
-                        r_grad,
-                        &diag_new,
-                        &cfg.fisher_damping,
-                        cfg.max_dense_dim,
-                    )
-                {
-                    (promoted.metric, Some(promoted.shrinkage_alpha))
-                } else {
-                    let base_m = fit_structured_metric(
-                        r_pos,
-                        r_grad,
-                        &diag_new,
-                        cfg.allow_dense_metric,
-                        cfg.max_dense_dim,
-                        corr_override,
-                        max_rank_override,
-                        plate_blocks,
-                    );
-                    (base_m, None)
-                }
+                fit_metric_from_pooled_histories(
+                    r_pos,
+                    r_grad,
+                    &diag_new,
+                    cfg.allow_dense_metric,
+                    cfg.max_dense_dim,
+                    corr_override,
+                    max_rank_override,
+                    plate_blocks,
+                    &cfg.fisher_damping,
+                )
             } else {
                 fit_cascade_metric_with_damping(
                     &states,
@@ -3542,6 +3613,22 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
             };
             let mut dis_metrics =
                 measure_warmup_disagreement(&states, s2_dis_sym, scale.max(scale.recip()));
+            let guard_cfg = &cfg.warmup_disagreement_guard;
+            // Snapshot Stage-2 histories ONLY when the opt-in disagreement guard is enabled,
+            // so extra windows pool Stage-2 + extra draws rather than discarding Stage-2 data.
+            let (mut guard_pooled_pos, mut guard_pooled_grad) =
+                if guard_cfg.enabled && guard_cfg.max_extra_windows > 0 && c >= 2 {
+                    if let Some((ref r_pos, ref r_grad)) = np_refined_histories
+                        && r_pos.len() >= 8
+                    {
+                        (r_pos.clone(), r_grad.clone())
+                    } else {
+                        collect_pooled_histories(&states, hist_cap)
+                    }
+                } else {
+                    (Vec::new(), Vec::new())
+                };
+            let mut best_metric_samples = guard_pooled_pos.len();
             let struct_changed = np_refined_histories.is_some()
                 || old_dense != final_metric.has_dense()
                 || old_plate != final_metric.has_plate()
@@ -3584,11 +3671,10 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
                 }
             }
 
-            // Capped warmup disagreement guard (`Cascade.Metrics.FisherDamping.runWarmup`):
+            // Capped opt-in warmup disagreement guard (`Cascade.Metrics.FisherDamping.runWarmup`):
             // when `rhat > rhat_max || scale_ratio > scale_ratio_max`, run at most
-            // `max_extra_windows` bounded adaptation windows, refitting & spectral-damping
-            // the metric before permanently freezing it for Stage 3 and production draws.
-            let guard_cfg = &cfg.warmup_disagreement_guard;
+            // `max_extra_windows` bounded adaptation windows, pooling Stage 2 + extra draws
+            // and never downgrading an incumbent dense/plate metric before permanent freeze.
             if guard_cfg.enabled && guard_cfg.max_extra_windows > 0 && c >= 2 {
                 let extra_steps = guard_cfg.extra_window_steps.max(32);
                 let min_extra_evals = (c as u64) * 32;
@@ -3656,16 +3742,35 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
                         })
                     });
 
+                    // Pool Stage-2 and extra-window draws so refitting never loses sample count.
+                    let (ex_pos, ex_grad) = collect_pooled_histories(&states, hist_cap);
+                    merge_pooled_histories(
+                        &mut guard_pooled_pos,
+                        &mut guard_pooled_grad,
+                        ex_pos,
+                        ex_grad,
+                        hist_cap,
+                    );
+
                     let ex_old_ld = metric.log_det_inv_mass();
                     let ex_old_dense = metric.has_dense();
                     let ex_old_plate = metric.has_plate();
                     let ex_old_rank = metric.rank();
-                    let (mut next_metric, next_alpha) = fit_cascade_metric_with_damping(
-                        &states,
-                        &metric,
+                    let pooled_diag = if guard_pooled_pos.len() >= 8 {
+                        fit_fisher_diagonal_from_history(
+                            &guard_pooled_pos,
+                            &guard_pooled_grad,
+                            metric.inv_mass_diag(),
+                        )
+                    } else {
+                        pooled_fisher_diag_with_incumbent(&states, d, Some(metric.inv_mass_diag()))
+                    };
+                    let (mut next_metric, next_alpha) = fit_metric_from_pooled_histories(
+                        &guard_pooled_pos,
+                        &guard_pooled_grad,
+                        &pooled_diag,
                         cfg.allow_dense_metric,
                         cfg.max_dense_dim,
-                        false,
                         corr_override,
                         max_rank_override,
                         plate_blocks,
@@ -3683,54 +3788,62 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
                             plate_blocks,
                         );
                     }
-                    let ex_scale = metric_scale_ratio(ex_old_ld, next_metric.log_det_inv_mass(), d);
-                    let ex_shift = ex_scale.max(ex_scale.recip());
-                    dis_metrics = measure_warmup_disagreement(&states, s2_dis_sym, ex_shift);
-                    let ex_struct_changed = ex_old_dense != next_metric.has_dense()
-                        || ex_old_plate != next_metric.has_plate()
-                        || (ex_old_rank == 0) != (next_metric.rank() == 0)
-                        || !(0.35..=3.0).contains(&ex_scale);
-                    metric = next_metric;
-                    if let Some(alpha) = next_alpha {
-                        fisher_damping_active = true;
-                        fisher_shrinkage_alpha = alpha;
+
+                    // Never downgrade an incumbent dense/plate metric or replace a metric
+                    // fitted on strictly more draws (e.g. under a short capped extra window).
+                    let would_downgrade = (ex_old_dense && !next_metric.has_dense())
+                        || (ex_old_plate && !next_metric.has_plate() && !next_metric.has_dense())
+                        || guard_pooled_pos.len() < best_metric_samples;
+                    if would_downgrade {
+                        dis_metrics = measure_warmup_disagreement(&states, s2_dis_sym, 1.0);
+                        for st in &mut states {
+                            st.reset_adapter_after_reparam();
+                            st.clear_late_divergences();
+                        }
                     } else {
-                        fisher_damping_active = false;
-                        fisher_shrinkage_alpha = 0.0;
+                        let ex_scale =
+                            metric_scale_ratio(ex_old_ld, next_metric.log_det_inv_mass(), d);
+                        let ex_shift = ex_scale.max(ex_scale.recip());
+                        dis_metrics = measure_warmup_disagreement(&states, s2_dis_sym, ex_shift);
+                        let ex_struct_changed = ex_old_dense != next_metric.has_dense()
+                            || ex_old_plate != next_metric.has_plate()
+                            || (ex_old_rank == 0) != (next_metric.rank() == 0)
+                            || !(0.35..=3.0).contains(&ex_scale);
+                        metric = next_metric;
+                        best_metric_samples = guard_pooled_pos.len();
+                        if let Some(alpha) = next_alpha {
+                            fisher_damping_active = true;
+                            fisher_shrinkage_alpha = alpha;
+                        } else {
+                            fisher_damping_active = false;
+                            fisher_shrinkage_alpha = 0.0;
+                        }
+                        for st in &mut states {
+                            st.reset_adapter_after_reparam();
+                            st.clear_late_divergences();
+                        }
+                        refresh_steps_across_chains(
+                            &*target,
+                            cond_gaussian.as_ref(),
+                            &funnels,
+                            &mut states,
+                            &metric,
+                            ex_scale,
+                            ex_struct_changed,
+                            warm_seed,
+                            40 + warmup_extra_windows as u64,
+                            &base_cfg,
+                            budget,
+                            warm_stop,
+                            warm_deadline,
+                            parallel,
+                        );
                     }
-                    for st in &mut states {
-                        st.reset_adapter_after_reparam();
-                        st.clear_late_divergences();
-                    }
-                    refresh_steps_across_chains(
-                        &*target,
-                        cond_gaussian.as_ref(),
-                        &funnels,
-                        &mut states,
-                        &metric,
-                        ex_scale,
-                        ex_struct_changed,
-                        warm_seed,
-                        40 + warmup_extra_windows as u64,
-                        &base_cfg,
-                        budget,
-                        warm_stop,
-                        warm_deadline,
-                        parallel,
-                    );
                 }
             }
             if let Some(dm) = dis_metrics {
-                warmup_freeze_rhat = if dm.max_rhat.is_finite() {
-                    dm.max_rhat
-                } else {
-                    0.0
-                };
-                warmup_freeze_scale_ratio = if dm.scale_ratio.is_finite() {
-                    dm.scale_ratio
-                } else {
-                    0.0
-                };
+                warmup_freeze_rhat = Some(dm.max_rhat);
+                warmup_freeze_scale_ratio = Some(dm.scale_ratio);
             }
         }
     }
@@ -3744,10 +3857,13 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
     trace::event(cfg.trace.as_ref(), "warmup_disagreement_guard", || {
         let fdiag = frozen_metric.inv_mass_diag();
         serde_json::json!({
+            "enabled": cfg.warmup_disagreement_guard.enabled,
             "extra_windows": warmup_extra_windows,
             "max_extra_windows": cfg.warmup_disagreement_guard.max_extra_windows,
             "freeze_rhat": warmup_freeze_rhat,
+            "freeze_rhat_finite": warmup_freeze_rhat.map(f64::is_finite),
             "freeze_scale_ratio": warmup_freeze_scale_ratio,
+            "freeze_scale_ratio_finite": warmup_freeze_scale_ratio.map(f64::is_finite),
             "fisher_damping_active": fisher_damping_active,
             "fisher_shrinkage_alpha": fisher_shrinkage_alpha,
             "frozen_metric_log_det": frozen_metric.log_det_inv_mass(),

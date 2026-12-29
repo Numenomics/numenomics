@@ -770,7 +770,7 @@ fn non_collapsible_logistic_and_funnel_bypass_stage0_cleanly() {
     let target = FactorGraphTarget { graph };
     let cfg = V06RunConfig {
         n_chains: 4,
-        draws_per_chain: 80,
+        draws_per_chain: 120,
         seed: 7,
         parallel_chains: true,
         ..V06RunConfig::default()

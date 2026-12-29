@@ -371,12 +371,14 @@ pub struct CascadeDiagnostics {
     /// (`0` when chains agreed cleanly after base warmup).
     #[serde(default)]
     pub warmup_extra_windows: usize,
-    /// Final cross-chain worst split-`R̂` observed at metric freeze (`0.0` when unavailable).
+    /// Final cross-chain worst split-`R̂` observed at metric freeze (`None` when unavailable;
+    /// `Some(f64::INFINITY)` if a chain had non-finite diagnostics).
     #[serde(default)]
-    pub warmup_freeze_rhat: f64,
-    /// Final cross-chain scale ratio observed at metric freeze (`0.0` when unavailable).
+    pub warmup_freeze_rhat: Option<f64>,
+    /// Final cross-chain scale ratio observed at metric freeze (`None` when unavailable;
+    /// `Some(f64::INFINITY)` if a chain had non-finite diagnostics).
     #[serde(default)]
-    pub warmup_freeze_scale_ratio: f64,
+    pub warmup_freeze_scale_ratio: Option<f64>,
     /// Whether WALNUTS micro-stepping is enabled in production.
     pub walnuts_active: bool,
     /// Bounded WALNUTS halving cap `k_max` (`<= 5`).
