@@ -66,19 +66,28 @@ impl CompiledVectorMap {
         self.outputs.len()
     }
 
+    /// Evaluate the vector map at `inputs`, writing results into `out`, reusing `scratch`
+    /// to avoid per-call heap allocations.
+    ///
+    /// # Panics
+    /// Panics if `inputs.len() != self.dim()` or `out.len() != self.out_dim()`.
+    pub fn eval_with_scratch(&self, inputs: &[f64], out: &mut [f64], scratch: &mut ProgramScratch) {
+        assert_eq!(inputs.len(), self.dim);
+        assert_eq!(out.len(), self.outputs.len());
+        self.program
+            .forward_mode::<false>(scratch, |slots| slots.copy_from_slice(inputs));
+        for (dst, &pos) in out.iter_mut().zip(&self.outputs) {
+            *dst = scratch.vals[pos as usize];
+        }
+    }
+
     /// Evaluate the vector map at `inputs`, writing results into `out`.
     ///
     /// # Panics
     /// Panics if `inputs.len() != self.dim()` or `out.len() != self.out_dim()`.
     pub fn eval(&self, inputs: &[f64], out: &mut [f64]) {
-        assert_eq!(inputs.len(), self.dim);
-        assert_eq!(out.len(), self.outputs.len());
         let mut scratch = ProgramScratch::default();
-        self.program
-            .forward_mode::<false>(&mut scratch, |slots| slots.copy_from_slice(inputs));
-        for (dst, &pos) in out.iter_mut().zip(&self.outputs) {
-            *dst = scratch.vals[pos as usize];
-        }
+        self.eval_with_scratch(inputs, out, &mut scratch);
     }
 }
 
@@ -474,4 +483,57 @@ fn compile_subprogram(n_slots: usize, outputs: &[Expr]) -> Result<(Program, Vec<
     let (prog, pos) = pb.finish(&roots);
     let out_pos: Vec<u32> = roots.iter().map(|&r| pos[r as usize]).collect();
     Ok((prog, out_pos))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compiled_vector_map_eval_with_scratch_is_bit_identical_across_reuses() {
+        let b1 = NativeDensityBuilder::over_reals(3);
+        let x0 = Expr::slot(0);
+        let x1 = Expr::slot(1);
+        let x2 = Expr::slot(2);
+        let map1 = b1
+            .finish_vector_map(&[
+                x0.clone() + x1.clone().exp() * Expr::c(2.5),
+                (x2.clone() - x0.clone()) * (x1.clone() + Expr::c(1.25)),
+                x0.clone() * x2.clone() + Expr::c(-0.75),
+            ])
+            .expect("compile map1");
+
+        let b2 = NativeDensityBuilder::over_reals(2);
+        let y0 = Expr::slot(0);
+        let y1 = Expr::slot(1);
+        let map2 = b2
+            .finish_vector_map(&[
+                y0.clone().exp() + Expr::c(3.0),
+                y0.clone() * y1.clone() - Expr::c(4.5),
+            ])
+            .expect("compile map2");
+
+        let mut scratch = ProgramScratch::default();
+        for step in 0..8 {
+            let s = f64::from(step) * 0.17 - 0.5;
+            let in1 = [s, -0.3 * s + 0.2, 0.8 * s - 0.1];
+            let mut ref1 = [0.0; 3];
+            let mut fast1 = [0.0; 3];
+            map1.eval(&in1, &mut ref1);
+            map1.eval_with_scratch(&in1, &mut fast1, &mut scratch);
+            for (r, f) in ref1.iter().zip(&fast1) {
+                assert_eq!(r.to_bits(), f.to_bits(), "map1 mismatch at step {step}");
+            }
+
+            // Reusing the same ProgramScratch on a different CompiledVectorMap must rebind constants.
+            let in2 = [s * 0.5, -s + 0.4];
+            let mut ref2 = [0.0; 2];
+            let mut fast2 = [0.0; 2];
+            map2.eval(&in2, &mut ref2);
+            map2.eval_with_scratch(&in2, &mut fast2, &mut scratch);
+            for (r, f) in ref2.iter().zip(&fast2) {
+                assert_eq!(r.to_bits(), f.to_bits(), "map2 mismatch at step {step}");
+            }
+        }
+    }
 }

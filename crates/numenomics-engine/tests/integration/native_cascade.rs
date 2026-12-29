@@ -699,3 +699,208 @@ fn bool_mask_json_binding_rejects_invalid_values() {
         );
     }
 }
+
+#[test]
+#[allow(clippy::too_many_lines, clippy::cast_precision_loss)]
+fn flat_reconstruct_and_parallel_chains_are_bit_identical_to_legacy_reconstruct() {
+    use numenomics_model::Posterior;
+    use numenomics_passes::{FlatUncSource, ReconstructScratch};
+
+    // Exercise 4 distinct model shapes:
+    // 1. Pass 4 1D collapsed (`eight_schools_centered`)
+    // 2. Pass 4 1D non-centered + deterministic `emit` (`eight_schools_noncentered`)
+    // 3. Pass 4 multi-obs masked (`masked_obs`)
+    // 4. Native model with unused deterministic variables (verifies emit filtering)
+    const UNUSED_DET_MODEL: &str = r"
+model unused_det_test[J](y: real[J], sigma: positive[J]) {
+    mu ~ normal(0.0, 5.0)
+    tau: positive ~ half_cauchy(5.0)
+    unused_det = exp(mu) + tau * tau
+    plate g in J {
+        theta[g] ~ normal(mu, tau)
+        observe y[g] ~ normal(theta[g], sigma[g])
+    }
+}
+";
+
+    let masked_data = json!({
+        "G": 2,
+        "N": 4,
+        "g": [0, 0, 1, 1],
+        "is_missing": [0, 1, 0, 0],
+        "y": [1.0, 999.0, 2.0, 2.5]
+    });
+
+    let cases: [(&str, serde_json::Value, CascadeRegime); 5] = [
+        (
+            EIGHT_SCHOOLS_CENTERED_NUM,
+            eight_schools_data(),
+            CascadeRegime::FullNative,
+        ),
+        (
+            EIGHT_SCHOOLS_NONCENTERED_NUM,
+            eight_schools_data(),
+            CascadeRegime::FullNative,
+        ),
+        (
+            EIGHT_SCHOOLS_NONCENTERED_NUM,
+            eight_schools_data(),
+            CascadeRegime::BlackBox,
+        ),
+        (MASKED_OBS_SRC, masked_data, CascadeRegime::FullNative),
+        (
+            UNUSED_DET_MODEL,
+            eight_schools_data(),
+            CascadeRegime::FullNative,
+        ),
+    ];
+
+    for (case_idx, (src, data, regime)) in cases.iter().enumerate() {
+        let sess = NativeCascadeSession::open_num_source(src, None, data, *regime)
+            .unwrap_or_else(|e| panic!("case {case_idx} open failed: {e}"));
+
+        // 1. Direct `reconstruct_flat_into` vs legacy `Posterior::reconstruct` bit-for-bit parity.
+        let posterior = sess.posterior();
+        let mut slot_pairs: Vec<(String, usize)> = Vec::new();
+        for name in sess.param_names() {
+            if let Some((base, idx_str)) = name.split_once('.') {
+                let idx = idx_str.parse::<usize>().expect("1-based index") - 1;
+                slot_pairs.push((base.to_owned(), idx));
+            } else {
+                slot_pairs.push((name.clone(), 0));
+            }
+        }
+        let slot_refs: Vec<(&str, usize)> =
+            slot_pairs.iter().map(|(n, i)| (n.as_str(), *i)).collect();
+        let plan = posterior
+            .compile_flat_reconstruct_plan(&slot_refs, &[] as &[FlatUncSource])
+            .unwrap_or_else(|e| panic!("case {case_idx} compile flat plan: {e}"));
+        let mut scratch = ReconstructScratch::default();
+        let rdim = sess.reduced_dim();
+        let cdim = sess.constrained_dim();
+        for probe in 0..8usize {
+            let q: Vec<f64> = (0..rdim)
+                .map(|j| ((probe * 7 + j * 3) as f64) * 0.13 - 0.4)
+                .collect();
+            let seed = 1000 + (case_idx as u64) * 100 + probe as u64;
+            let legacy = posterior
+                .reconstruct(&q, seed)
+                .unwrap_or_else(|e| panic!("case {case_idx} legacy reconstruct: {e}"));
+            let mut flat_row = vec![0.0_f64; cdim];
+            posterior
+                .reconstruct_flat_into(&q, seed, &plan, &mut scratch, &mut flat_row)
+                .unwrap_or_else(|e| panic!("case {case_idx} flat reconstruct: {e}"));
+            for (col, (var_name, idx)) in slot_pairs.iter().enumerate() {
+                let expected = legacy.values[var_name][*idx];
+                assert_eq!(
+                    flat_row[col].to_bits(),
+                    expected.to_bits(),
+                    "case {case_idx} probe {probe} col {col} ({var_name}[{idx}]): flat={} vs legacy={}",
+                    flat_row[col],
+                    expected
+                );
+            }
+        }
+
+        // 2. Single-chain & multi-chain `run()` vs `run_flat()`, serial (`threads=1`) vs parallel (`threads=4`).
+        for (n_chains, draws_per_chain) in [(1usize, 300usize), (4usize, 60usize)] {
+            let cfg_ser = NativeRunConfig {
+                seed: 23,
+                max_evals: 12_000,
+                n_chains,
+                draws_per_chain,
+                threads: Some(1),
+                parallel_chains: Some(false),
+                ..NativeRunConfig::default()
+            };
+            let cfg_par = NativeRunConfig {
+                threads: Some(4),
+                parallel_chains: Some(true),
+                ..cfg_ser.clone()
+            };
+            let full_ser = sess.run(&cfg_ser).expect("run serial");
+            let flat_ser = sess.run_flat(&cfg_ser).expect("run_flat serial");
+            let flat_par = sess.run_flat(&cfg_par).expect("run_flat parallel");
+
+            assert_eq!(full_ser.abstained, flat_ser.abstained);
+            assert_eq!(flat_ser.abstained, flat_par.abstained);
+            if !full_ser.abstained {
+                let expected_flat: Vec<f64> = full_ser
+                    .chains_constrained
+                    .iter()
+                    .flatten()
+                    .flatten()
+                    .copied()
+                    .collect();
+                assert_eq!(expected_flat.len(), flat_ser.flat_draws.len());
+                assert_eq!(flat_ser.flat_draws.len(), flat_par.flat_draws.len());
+                for (i, ((&a, &b), &c)) in expected_flat
+                    .iter()
+                    .zip(&flat_ser.flat_draws)
+                    .zip(&flat_par.flat_draws)
+                    .enumerate()
+                {
+                    assert_eq!(
+                        a.to_bits(),
+                        b.to_bits(),
+                        "case {case_idx} C={n_chains} run vs run_flat mismatch at {i}: {a} vs {b}"
+                    );
+                    assert_eq!(
+                        b.to_bits(),
+                        c.to_bits(),
+                        "case {case_idx} C={n_chains} serial vs parallel mismatch at {i}: {b} vs {c}"
+                    );
+                }
+            }
+        }
+    }
+
+    // 3. 0-D exact elimination `run()` vs `run_flat()` bit-identity.
+    let zero_data = json!({
+        "J": 4,
+        "y": [1.0, -2.0, 0.5, 3.0],
+        "sigma": [1.0, 1.5, 0.5, 2.0]
+    });
+    let zero_sess = NativeCascadeSession::open_num_source(
+        EXACT_ZERO_DIM_NUM,
+        None,
+        &zero_data,
+        CascadeRegime::FullNative,
+    )
+    .expect("open 0d");
+    let zero_ser = zero_sess
+        .run(&NativeRunConfig {
+            seed: 99,
+            n_chains: 4,
+            draws_per_chain: 40,
+            threads: Some(1),
+            parallel_chains: Some(false),
+            ..NativeRunConfig::default()
+        })
+        .expect("0d run");
+    let zero_flat_par = zero_sess
+        .run_flat(&NativeRunConfig {
+            seed: 99,
+            n_chains: 4,
+            draws_per_chain: 40,
+            threads: Some(4),
+            parallel_chains: Some(true),
+            ..NativeRunConfig::default()
+        })
+        .expect("0d run_flat par");
+    let zero_expected: Vec<f64> = zero_ser
+        .chains_constrained
+        .iter()
+        .flatten()
+        .flatten()
+        .copied()
+        .collect();
+    assert_eq!(zero_expected.len(), zero_flat_par.flat_draws.len());
+    for (i, (&a, &b)) in zero_expected
+        .iter()
+        .zip(&zero_flat_par.flat_draws)
+        .enumerate()
+    {
+        assert_eq!(a.to_bits(), b.to_bits(), "0-D mismatch at {i}: {a} vs {b}");
+    }
+}

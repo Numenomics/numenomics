@@ -217,7 +217,6 @@ fn recv_frame(stream: &mut UnixStream) -> Result<(u8, Vec<u8>), WireError> {
     Ok((tag, payload))
 }
 
-#[cfg(unix)]
 fn extend_bytes_from_f64_slice(dst: &mut Vec<u8>, xs: &[f64]) {
     #[cfg(target_endian = "little")]
     {
@@ -262,7 +261,7 @@ fn copy_f64_slice_from_bytes(bytes: &[u8], out: &mut [f64]) {
     }
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, test))]
 fn bytes_from_f64_slice(xs: &[f64]) -> Vec<u8> {
     let mut out = Vec::with_capacity(xs.len() * 8);
     extend_bytes_from_f64_slice(&mut out, xs);
@@ -774,7 +773,7 @@ fn encode_approx_v1_flat(
             i * (n_total - 1) / (n - 1)
         };
         let start = row * dim;
-        payload.extend_from_slice(&bytes_from_f64_slice(&flat[start..start + dim]));
+        extend_bytes_from_f64_slice(&mut payload, &flat[start..start + dim]);
     }
     Ok(payload)
 }
@@ -799,19 +798,6 @@ fn encode_v2_parts(
     if draws.len() != expected {
         return Err(format!("flat draw length {} != {}", draws.len(), expected));
     }
-    let mut flags = APPROX_V2_FLAG_HAS_DIAGNOSTICS_JSON;
-    if log_weights.is_some() {
-        flags |= APPROX_V2_FLAG_HAS_LOG_WEIGHTS;
-    }
-    let diag_json = serde_json::to_string(diagnostics).map_err(|e| e.to_string())?;
-    let mut payload = Vec::new();
-    payload.extend_from_slice(&n_chains_u32.to_le_bytes());
-    payload.extend_from_slice(&draws_per_chain_u32.to_le_bytes());
-    payload.extend_from_slice(&(dim as u32).to_le_bytes());
-    payload.extend_from_slice(&flags.to_le_bytes());
-    for v in draws {
-        payload.extend_from_slice(&v.to_le_bytes());
-    }
     if let Some(lw) = log_weights {
         let expected_lw = n_chains * draws_per_chain;
         if lw.len() != expected_lw {
@@ -821,9 +807,22 @@ fn encode_v2_parts(
                 expected_lw
             ));
         }
-        for v in lw {
-            payload.extend_from_slice(&v.to_le_bytes());
-        }
+    }
+    let mut flags = APPROX_V2_FLAG_HAS_DIAGNOSTICS_JSON;
+    if log_weights.is_some() {
+        flags |= APPROX_V2_FLAG_HAS_LOG_WEIGHTS;
+    }
+    let diag_json = serde_json::to_string(diagnostics).map_err(|e| e.to_string())?;
+    let lw_bytes = log_weights.map_or(0, |lw| lw.len() * 8);
+    let capacity = 16 + draws.len() * 8 + lw_bytes + 4 + diag_json.len();
+    let mut payload = Vec::with_capacity(capacity);
+    payload.extend_from_slice(&n_chains_u32.to_le_bytes());
+    payload.extend_from_slice(&draws_per_chain_u32.to_le_bytes());
+    payload.extend_from_slice(&(dim as u32).to_le_bytes());
+    payload.extend_from_slice(&flags.to_le_bytes());
+    extend_bytes_from_f64_slice(&mut payload, draws);
+    if let Some(lw) = log_weights {
+        extend_bytes_from_f64_slice(&mut payload, lw);
     }
     payload.extend_from_slice(&(diag_json.len() as u32).to_le_bytes());
     payload.extend_from_slice(diag_json.as_bytes());
@@ -845,7 +844,7 @@ fn encode_v2_non_abstain(out: &CascadeRunOutput, dim: usize) -> Result<Vec<u8>, 
 fn encode_v2_abstain(reason: &str, diagnostics: &impl serde::Serialize) -> Result<Vec<u8>, String> {
     let diag_json = serde_json::to_string(diagnostics).map_err(|e| e.to_string())?;
     let flags = APPROX_V2_FLAG_ABSTAIN | APPROX_V2_FLAG_HAS_DIAGNOSTICS_JSON;
-    let mut payload = Vec::new();
+    let mut payload = Vec::with_capacity(16 + 4 + reason.len() + 4 + diag_json.len());
     payload.extend_from_slice(&0u32.to_le_bytes());
     payload.extend_from_slice(&0u32.to_le_bytes());
     payload.extend_from_slice(&0u32.to_le_bytes());
@@ -857,10 +856,10 @@ fn encode_v2_abstain(reason: &str, diagnostics: &impl serde::Serialize) -> Resul
     Ok(payload)
 }
 fn usage() -> String {
-    "usage: numenomics-worker --broker-fd <fd> --dim <dim> [--arm <arm>] [--config <path.json>] [--scalar-gradients] [--threads <k>]\n\
-     | numenomics-worker <fd> <dim> [--scalar-gradients] [--arm <arm>] [--config <path.json>] [--threads <k>]\n\
-     | numenomics-worker --bridgestan-so <path.so> [--data <data.json>] --max-draws <N> --max-evals <B> [--max-seconds <S>] [--seed <u64>] [--n-chains <C>] [--threads <k>] [--config <path.json>] [--trace <dir>] --out <out_v2.bin>\n\
-     | numenomics-worker (--num-model <path.num> | --stan-import <path.stan>) [--regime native|ported|blackbox] [--data <data.json>] [--rebase-1based a,b] [--with-evidence] --max-draws <N> --max-evals <B> [--max-seconds <S>] [--seed <u64>] [--n-chains <C>] [--threads <k>] [--config <path.json>] --out <out_v2.bin>"
+    "usage: numenomics-worker --broker-fd <fd> --dim <dim> [--arm <arm>] [--config <path.json>] [--scalar-gradients] [--threads <k>] [--cpu-affinity <cpus>]\n\
+     | numenomics-worker <fd> <dim> [--scalar-gradients] [--arm <arm>] [--config <path.json>] [--threads <k>] [--cpu-affinity <cpus>]\n\
+     | numenomics-worker --bridgestan-so <path.so> [--data <data.json>] --max-draws <N> --max-evals <B> [--max-seconds <S>] [--seed <u64>] [--n-chains <C>] [--threads <k>] [--cpu-affinity <cpus>] [--config <path.json>] [--trace <dir>] --out <out_v2.bin>\n\
+     | numenomics-worker (--num-model <path.num> | --stan-import <path.stan>) [--regime native|ported|blackbox] [--data <data.json>] [--rebase-1based a,b] [--with-evidence] --max-draws <N> --max-evals <B> [--max-seconds <S>] [--seed <u64>] [--n-chains <C>] [--threads <k>] [--cpu-affinity <cpus>] [--config <path.json>] --out <out_v2.bin>"
         .to_string()
 }
 
@@ -886,6 +885,7 @@ struct Args {
     config: Option<PathBuf>,
     scalar_gradients: bool,
     threads: Option<usize>,
+    cpu_affinity: Option<Vec<usize>>,
 
     bridgestan_so: Option<PathBuf>,
     num_model: Option<PathBuf>,
@@ -946,6 +946,11 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
                     argv.get(i).ok_or("--threads needs value")?,
                     "threads",
                 )?);
+            }
+            "--cpu-affinity" => {
+                i += 1;
+                let raw = argv.get(i).ok_or("--cpu-affinity needs value")?;
+                out.cpu_affinity = Some(parse_cpu_affinity(raw)?);
             }
             "--bridgestan-so" => {
                 i += 1;
@@ -1069,6 +1074,61 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
     }
 
     Ok(out)
+}
+
+fn parse_cpu_affinity(raw: &str) -> Result<Vec<usize>, String> {
+    let mut cpus = Vec::new();
+    for part in raw.split(',') {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let cpu = trimmed
+            .parse::<usize>()
+            .map_err(|_| format!("invalid cpu id in --cpu-affinity: {trimmed}"))?;
+        cpus.push(cpu);
+    }
+    if cpus.is_empty() {
+        return Err("--cpu-affinity requires at least one CPU id".to_string());
+    }
+    Ok(cpus)
+}
+
+#[cfg(target_os = "linux")]
+fn apply_cpu_affinity(cpus: &[usize]) -> Result<(), String> {
+    if cpus.is_empty() {
+        return Ok(());
+    }
+    let max_cpus = std::mem::size_of::<libc::cpu_set_t>() * 8;
+    // SAFETY: `libc::cpu_set_t` is a POD C bitset struct immediately initialized via `CPU_ZERO`.
+    let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+    // SAFETY: `set` is a valid aligned `libc::cpu_set_t` on the stack.
+    unsafe { libc::CPU_ZERO(&mut set) };
+    for &cpu in cpus {
+        if cpu >= max_cpus {
+            return Err(format!(
+                "cpu id {cpu} exceeds cpu_set_t capacity ({max_cpus})"
+            ));
+        }
+        // SAFETY: `cpu < max_cpus` was checked above and `set` is valid.
+        unsafe { libc::CPU_SET(cpu, &mut set) };
+    }
+    // SAFETY: pid 0 targets the calling thread/process; `set` has exact size `sizeof(cpu_set_t)`.
+    let rc = unsafe {
+        libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &raw const set)
+    };
+    if rc != 0 {
+        return Err(format!(
+            "sched_setaffinity failed: {}",
+            io::Error::last_os_error()
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn apply_cpu_affinity(_cpus: &[usize]) -> Result<(), String> {
+    Ok(())
 }
 
 fn load_config(path: &Option<PathBuf>) -> Result<WorkerConfig, String> {
@@ -1716,30 +1776,19 @@ fn run_native_mode(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         force_kernel: None,
     };
 
-    let res = session.run(&run_cfg).map_err(io::Error::other)?;
-    let payload = if res.abstained
-        || res.chains_constrained.is_empty()
-        || res.chains_constrained[0].len() < 2
-    {
+    let res = session.run_flat(&run_cfg).map_err(io::Error::other)?;
+    let payload = if res.abstained || res.n_chains == 0 || res.draws_per_chain < 2 {
         let reason = res
             .abstain_reason
             .clone()
             .unwrap_or_else(|| "cascade abstained".to_string());
         encode_v2_abstain(&reason, &res.worker_diagnostics).map_err(io::Error::other)?
     } else {
-        let dim = session.constrained_dim();
-        let flat: Vec<f64> = res
-            .chains_constrained
-            .iter()
-            .flatten()
-            .flatten()
-            .copied()
-            .collect();
         encode_v2_parts(
-            res.chains_constrained.len(),
-            res.chains_constrained[0].len(),
-            dim,
-            &flat,
+            res.n_chains,
+            res.draws_per_chain,
+            res.constrained_dim,
+            &res.flat_draws,
             res.log_weights.as_deref(),
             &res.worker_diagnostics,
         )
@@ -1762,6 +1811,13 @@ fn main() {
         }
     };
 
+    if let Some(cpus) = &args.cpu_affinity
+        && let Err(e) = apply_cpu_affinity(cpus)
+    {
+        eprintln!("numenomics-worker: {e}");
+        process::exit(1);
+    }
+
     let res: Result<(), Box<dyn std::error::Error>> =
         if args.num_model.is_some() || args.stan_import.is_some() {
             run_native_mode(args)
@@ -1781,7 +1837,109 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{ParallelChainPolicy, resolve_bool_alias};
+    use super::{
+        APPROX_V2_FLAG_HAS_DIAGNOSTICS_JSON, APPROX_V2_FLAG_HAS_LOG_WEIGHTS, ParallelChainPolicy,
+        apply_cpu_affinity, encode_v2_parts, parse_args, parse_cpu_affinity, resolve_bool_alias,
+    };
+
+    fn reference_encode_v2_parts(
+        n_chains: usize,
+        draws_per_chain: usize,
+        dim: usize,
+        draws: &[f64],
+        log_weights: Option<&[f64]>,
+        diagnostics: &impl serde::Serialize,
+    ) -> Vec<u8> {
+        let mut flags = APPROX_V2_FLAG_HAS_DIAGNOSTICS_JSON;
+        if log_weights.is_some() {
+            flags |= APPROX_V2_FLAG_HAS_LOG_WEIGHTS;
+        }
+        let diag_json = serde_json::to_string(diagnostics).unwrap();
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&(n_chains as u32).to_le_bytes());
+        payload.extend_from_slice(&(draws_per_chain as u32).to_le_bytes());
+        payload.extend_from_slice(&(dim as u32).to_le_bytes());
+        payload.extend_from_slice(&flags.to_le_bytes());
+        for v in draws {
+            payload.extend_from_slice(&v.to_le_bytes());
+        }
+        if let Some(lw) = log_weights {
+            for v in lw {
+                payload.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        payload.extend_from_slice(&(diag_json.len() as u32).to_le_bytes());
+        payload.extend_from_slice(diag_json.as_bytes());
+        payload
+    }
+
+    #[test]
+    fn encode_v2_parts_is_byte_identical_and_preallocated() {
+        let n_chains = 4;
+        let draws_per_chain = 7;
+        let dim = 5;
+        let draws: Vec<f64> = (0..n_chains * draws_per_chain * dim)
+            .map(|i| (i as f64) * 0.375 - 12.25)
+            .collect();
+        let log_weights: Vec<f64> = (0..n_chains * draws_per_chain)
+            .map(|i| -(i as f64) * 0.125)
+            .collect();
+        let diag = serde_json::json!({ "ok": true, "n_chains": n_chains });
+
+        for lw in [None, Some(log_weights.as_slice())] {
+            let actual =
+                encode_v2_parts(n_chains, draws_per_chain, dim, &draws, lw, &diag).unwrap();
+            let expected =
+                reference_encode_v2_parts(n_chains, draws_per_chain, dim, &draws, lw, &diag);
+            assert_eq!(actual, expected);
+            assert_eq!(actual.capacity(), actual.len());
+        }
+    }
+
+    #[test]
+    fn cpu_affinity_flag_parses_and_validates() {
+        assert_eq!(parse_cpu_affinity("0").unwrap(), vec![0]);
+        assert_eq!(parse_cpu_affinity("0, 2,4, 7").unwrap(), vec![0, 2, 4, 7]);
+        assert!(parse_cpu_affinity("").is_err());
+        assert!(parse_cpu_affinity(" , ").is_err());
+        assert!(parse_cpu_affinity("0,abc").is_err());
+
+        let argv: Vec<String> = vec![
+            "--cpu-affinity".to_string(),
+            "0,1".to_string(),
+            "--threads".to_string(),
+            "2".to_string(),
+        ];
+        let parsed = parse_args(&argv).unwrap();
+        assert_eq!(parsed.cpu_affinity, Some(vec![0, 1]));
+        assert_eq!(parsed.threads, Some(2));
+
+        // Pinning to CPU 0 (or no-op off Linux) should succeed on standard test hosts;
+        // on Linux containers where CPU 0 might be masked out, query the current affinity mask.
+        #[cfg(target_os = "linux")]
+        {
+            // SAFETY: `cpu_set_t` is a POD bitset initialized by `CPU_ZERO`.
+            let mut cur: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+            // SAFETY: pid 0 queries the calling thread's current affinity mask.
+            let rc = unsafe {
+                libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &raw mut cur)
+            };
+            assert_eq!(rc, 0);
+            let max_cpus = std::mem::size_of::<libc::cpu_set_t>() * 8;
+            let allowed: Vec<usize> = (0..max_cpus)
+                .filter(|&c| {
+                    // SAFETY: `c < max_cpus` and `cur` is initialized.
+                    unsafe { libc::CPU_ISSET(c, &cur) }
+                })
+                .collect();
+            assert_ne!(allowed.len(), 0);
+            apply_cpu_affinity(&allowed).expect("re-applying current affinity must succeed");
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            apply_cpu_affinity(&[0, 1]).expect("no-op off Linux");
+        }
+    }
 
     #[test]
     fn parallel_policy_matches_affinity_and_gates() {

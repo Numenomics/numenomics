@@ -53,7 +53,7 @@ impl HmmSigmaRef {
 #[derive(Debug, Clone)]
 pub(super) struct HmmBlock {
     pub(super) discrete_name: String,
-    time_len: usize,
+    pub(super) time_len: usize,
     state_count: usize,
     pi_offset: usize,
     trans_offset: usize,
@@ -396,16 +396,34 @@ pub(super) fn ffbs_sample(
     theta: &[f64],
     rng: &mut Substream,
 ) -> Result<Vec<usize>, String> {
+    let mut alpha_buf = Vec::new();
+    let mut scratch = Vec::new();
+    let mut path = Vec::new();
+    ffbs_sample_with_scratch(hmm, theta, rng, &mut alpha_buf, &mut scratch, &mut path)?;
+    Ok(path)
+}
+
+pub(super) fn ffbs_sample_with_scratch(
+    hmm: &HmmBlock,
+    theta: &[f64],
+    rng: &mut Substream,
+    alpha_buf: &mut Vec<f64>,
+    scratch: &mut Vec<f64>,
+    path: &mut Vec<usize>,
+) -> Result<(), String> {
     let time_len = hmm.time_len;
     let states = hmm.state_count;
+    path.clear();
     if time_len == 0 {
-        return Ok(Vec::new());
+        return Ok(());
     }
     let (log_pi, log_trans) = validate_hmm_params(hmm, theta)
         .ok_or_else(|| "HMM parameters lie outside support during FFBS".to_owned())?;
 
-    let mut alpha_buf = vec![f64::NEG_INFINITY; time_len * states];
-    let mut scratch = vec![0.0_f64; states];
+    alpha_buf.clear();
+    alpha_buf.resize(time_len * states, f64::NEG_INFINITY);
+    scratch.clear();
+    scratch.resize(states, 0.0_f64);
 
     for state_idx in 0..states {
         let mu = theta[hmm.mu_offset + state_idx];
@@ -423,7 +441,7 @@ pub(super) fn ffbs_sample(
                 scratch[prev_s] =
                     alpha_buf[prev_off + prev_s] + log_trans[prev_s * states + next_s];
             }
-            let lse = log_sum_exp(&scratch);
+            let lse = log_sum_exp(scratch);
             let mu = theta[hmm.mu_offset + next_s];
             let sd = hmm.sigma.eval(theta, next_s);
             let z = (obs_val - mu) / sd;
@@ -431,7 +449,7 @@ pub(super) fn ffbs_sample(
         }
     }
 
-    let mut path = vec![0usize; time_len];
+    path.resize(time_len, 0);
     let last_off = (time_len - 1) * states;
     path[time_len - 1] = sample_categorical_log_probs(&alpha_buf[last_off..last_off + states], rng);
 
@@ -442,10 +460,10 @@ pub(super) fn ffbs_sample(
             scratch[prev_s] =
                 alpha_buf[curr_off + prev_s] + log_trans[prev_s * states + next_state];
         }
-        path[step] = sample_categorical_log_probs(&scratch, rng);
+        path[step] = sample_categorical_log_probs(scratch, rng);
     }
 
-    Ok(path)
+    Ok(())
 }
 
 /// Exact single-sweep `O(T * S^2)` marginalized leave-one-out deletion log-likelihoods

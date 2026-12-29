@@ -855,6 +855,7 @@ dependencies = [
 name = "numenomics-engine"
 version = "0.8.0"
 dependencies = [
+ "libc",
  "numenomics-algo",
  "numenomics-cascade",
  "numenomics-cert",
