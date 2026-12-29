@@ -80,7 +80,18 @@ Stan is 1-based and `.num` is 0-based.
 - The same array, or a loop variable, used as a *number* is emitted as `g + 1`.
 - An index that depends on parameters (`A[x > 0 ? 1 : 3]`) is `Unsupported`, also
   inside `rows(...)`: Stan rejects the draws for which it is out of bounds.
-- `x[, j]` is supported if `.num` can select that axis. Ranges are `Unsupported`.
+- `x[, j]` is supported if `.num` can select that axis.
+- 1D and multi-dimensional slices (`x[a:b]`, `x[:b]`, `x[a:]`, `x[:]`) are
+  supported: slices whose length matches a static constant or an already
+  declared dimension lower to indexed comprehensions over that dimension, and
+  other slices lower to masked `select(...)` plates/reductions over the
+  original axis dimension without introducing unbound derived dimensions.
+- Affine integer indices over a loop variable (`2 * k - 1`, `2 * k`, `t + c`)
+  are supported on `seq` dimensions (checking the lower bound against loop
+  guards).
+- Vector/row-vector/array literals (`[a, b, c]`, `[a, b, c]'`, `{a, b, c}`,
+  `[row_vec]'`) lower via `vec_like(zeros(DimK), ...)` / `expand(..., Dim1)` or
+  unroll directly in index-array subsets (`theta[{1, 3}]`) and reductions.
 
 ## 4. Vectorized statements
 
@@ -163,7 +174,8 @@ The right-hand side splits at `+` and `-` when a term is a density call.
 | `d_lccdf(y \| ...)` / `d_lcdf(y \| ...)` | `observe y ~ d(...) \| cens(y, _)` / `cens(_, y)` |
 | free of parameters | dropped as a constant, with a warning |
 | any other expression | `potential(vars) += expr`, plated if it is a vector |
-| scalar normalized `d_lpdf(y \| ...)` inside an expression | exact closed-form `.num` expression for `normal`, `std_normal`, `cauchy`, `double_exponential`, `exponential`, `lognormal` when all arguments are scalar and domain bounds are proven by `range.rs` (including outcome support even for fixed/data inputs: `y >= 0` for `exponential_lpdf` and `y > 0` for `lognormal_lpdf`, since Stan returns `LOG_ZERO` rather than rejecting the draw inside expressions such as `log_mix`); `*_lupdf`, vector reductions, and other families remain `Unsupported` |
+| normalized `d_lpdf(y \| ...)` inside an expression | exact closed-form `.num` expression for scalar `normal`, `std_normal`, `cauchy`, `double_exponential`, `exponential`, `lognormal`, `student_t`, `gamma`, `inv_gamma`, `beta`, and built-in `.num` density kernels `mv_normal_lpdf`, `mv_normal_chol_lpdf`, `mv_student_t_lpdf` for single-event multivariate forms, with domain/symmetry/Cholesky proofs preserved; `*_lupdf` and unproven domains remain `Unsupported` |
+| `target += log_sum_exp(lps)` over a loop-built vector | `mv_normal_mix_lpdf` / `mv_student_t_mix_lpdf` for shared-covariance Gaussian/Student-t mixtures, or `log_sum_exp(scan_all ...)` for general scalar component loops |
 
 Weights in data need a declaration that says so: `vector<lower=0>[N] w`.
 
@@ -175,14 +187,32 @@ twice, or if one of its terms never reaches `target`.
 ## 7. Parameters without a prior
 
 Stan's implicit prior is uniform over the constrained space. With two finite
-bounds that are free of parameters it is `uniform(a, b)`, and on a simplex it is
-`dirichlet(ones(K))`. Every other case is `Unsupported`.
+parameter-free bounds it is `uniform(a, b)`, and on a simplex it is
+`dirichlet(ones(K))`. Every other parameter without an explicit prior
+(unbounded, half-bounded, ordered, Cholesky, or parameter-dependent bounds) is
+emitted with `.num`'s improper `flat()` prior (with a warning).
 
-## 8. Loop-assigned containers and locals
+Sampling statements on transformed expressions (`sum(phi) ~ normal(...)`,
+`exp(a) ~ normal(...)`) or selected elements of a parameter (`mu[1] ~ ...`,
+`theta[{1, 3}] ~ ...`) lower to `potential(...) += ...` using the exact
+normalized `lpdf` (without Jacobian adjustment, matching Stan), with the
+underlying parameter declared via `~ flat()` if it has no whole prior.
+
+## 8. Loop-assigned containers, SSA locals, and `functions {}`
 
 `for (n in 1:N) p[n] = f(n);` becomes the binding `p = f(...)` when `f` can be
-written over whole vectors. If not, `f(n)` is inlined where `p[n]` is used.
-Loop-local variables become bindings inside the plate.
+written over whole vectors, `scan_all` for general scalar loop bodies, or is
+inlined where `p[n]` is used. Loop-local variables become bindings inside the
+plate. Straight-line whole-variable local reassignment (`u = A * z + b; u = Q * u + c;`)
+is lowered via SSA versioning (while still refusing overwritten unread partial
+definitions), and self-additive updates (`lp = lp + ...`) are lowered as
+accumulators. Static-sized last-axis element builds (`xi[i, 1] = ...; xi[i, 2] = ...;`)
+lower to `vec_like`.
+
+Straight-line pure functions in `functions {}` (no control flow, no `target +=`,
+no `_lp`/`_lpdf`/`_lpmf`/`_rng` suffix) are supported for inline calls and as
+ODE RHS definitions in `integrate_ode_rk45(...)`, which lowers to `.num`'s
+`ode_rk45(y0, t0, ts) with |t, y| { ... }`.
 
 A first-order 1D recurrence written as `x[1] = init;` followed by
 `for (t in 2:T) { ... x[t] = step(t, x[t - 1]); }` (optionally with non-recursive
@@ -222,7 +252,8 @@ omitted with a warning that names it.
 
 ## 10. Always `Unsupported`
 
-`if`, `while`, `print`, `reject`, calls to user-defined functions outside
-`generated quantities`, element-wise bounds, a second sampling statement for one parameter,
-a sampling statement on a transformed parameter, reassignment, `append_row` and
-other functions with no `.num` form, and names that are `.num` keywords.
+`if`, `while`, `print`, `reject`, calls to impure/control-flow user-defined
+functions outside `generated quantities`, element-wise bounds, a second whole
+sampling statement for one parameter, loop-carried non-additive reassignment,
+`append_row` and other functions with no `.num` form, and names that are `.num`
+keywords.

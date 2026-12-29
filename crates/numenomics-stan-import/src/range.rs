@@ -76,7 +76,7 @@ impl Range {
     }
 
     /// Whether every value here is above every value of `other`.
-    fn is_above(self, other: Self) -> bool {
+    pub(crate) fn is_above(self, other: Self) -> bool {
         self.add(other.neg()).is_positive()
     }
 
@@ -317,19 +317,43 @@ impl Expr {
             }
             Node::Reduce("max" | "min" | "mean", a)
             | Node::Fill(a, _)
+            | Node::Expand(a, _)
             | Node::Index { base: a, .. }
+            | Node::Slice { base: a, .. }
             | Node::Transpose(a)
             | Node::Flat(a)
             | Node::Local { def: a, .. }
             | Node::Comp { body: a, .. } => a.range(),
-            Node::Scan { init, step, .. } => init.range().join(step.range()),
+            Node::VecLit(elems) => elems
+                .iter()
+                .map(Self::range)
+                .reduce(Range::join)
+                .unwrap_or(Range::ALL),
+            Node::Scan {
+                init,
+                step,
+                select_init,
+                ..
+            } => {
+                if *select_init {
+                    init.range().join(step.range())
+                } else {
+                    step.range()
+                }
+            }
+            Node::Call("vec_like", args) => args
+                .get(1..)
+                .and_then(|elems| elems.iter().map(Self::range).reduce(Range::join))
+                .unwrap_or(Range::ALL),
             Node::Reduce(..)
             | Node::Whole(..)
             | Node::MatMul { .. }
+            | Node::Call(..)
             | Node::Kernel(..)
             | Node::Diag(..)
             | Node::Dense(_)
-            | Node::Cholesky(_) => Range::ALL,
+            | Node::Cholesky(_)
+            | Node::UserOde { .. } => Range::ALL,
         }
     }
 
@@ -395,6 +419,14 @@ impl Expr {
             }
             // Stan rejects a matrix that is not positive definite.
             Node::Cholesky(_) => false,
+            Node::Call(
+                "mv_normal_lpdf"
+                | "mv_normal_chol_lpdf"
+                | "mv_student_t_lpdf"
+                | "mv_normal_mix_lpdf"
+                | "mv_student_t_mix_lpdf",
+                args,
+            ) => need != Need::Always || !args.iter().any(Self::depends_on_param),
             Node::Kernel(_, args) => args[1..].iter().all(|a| a.is_valid_scale(need)),
             _ => true,
         };

@@ -1,12 +1,15 @@
 //! Migration conformance tests for Stan/`brms` and `PyMC` → canonical `ModelGraph` v2 IR & `.num`.
 
+use crate::common::{assert_same_density, import, log_density, refused};
 use numenomics_model::Evidence;
 use numenomics_passes::{CompileOptions, compile_plan, verify_certificate};
+use numenomics_ref::{DataEnv, ParamEnv, RefInterpreter};
 use numenomics_stan_import::{
     StanImportError, import_stan, sanitize_model_name, sanitize_module_path,
 };
 use numenomics_syntax::{ModuleRegistry, compile_source, format_source};
 use std::collections::BTreeMap;
+use std::f64::consts::PI;
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -828,4 +831,751 @@ model {
     let exp_1d = import_stan(exp_1d_stan, "exp", None).expect("1-dim exp.stan must import cleanly");
     assert_eq!(exp_1d.model.name, "m_exp");
     compile_plan(&exp_1d.model, CompileOptions::default()).expect("compile 1-dim exp.stan");
+}
+
+// ---- Issue #201 + Opus B.4: slices, vector literals, mv_*_lpdf, log_sum_exp,
+// ---- ~ on transformed/indexed params, SSA reassignment, functions{}/ODE -----
+
+fn normal_lpdf_ref(y: f64, mu: f64, sigma: f64) -> f64 {
+    -0.5 * ((y - mu) / sigma).powi(2) - sigma.ln() - 0.5 * (2.0 * PI).ln()
+}
+
+fn lgamma_ref(x: f64) -> f64 {
+    // Lanczos approximation (g = 7, n = 9) accurate to ~1e-15 for positive x.
+    const P: [f64; 9] = [
+        0.999_999_999_999_809_9,
+        676.520_368_121_885_1,
+        -1_259.139_216_722_402_8,
+        771.323_428_777_653_1,
+        -176.615_029_162_140_6,
+        12.507_343_278_686_905,
+        -0.138_571_095_265_720_12,
+        9.984_369_578_019_572e-6,
+        1.505_632_735_149_311_6e-7,
+    ];
+    let z = x - 1.0;
+    let mut sum = P[0];
+    for (idx, &c) in P.iter().enumerate().skip(1) {
+        sum += c / (z + f64::from(u32::try_from(idx).expect("small idx")));
+    }
+    let t = z + 7.5;
+    0.5 * (2.0 * PI).ln() + (z + 0.5) * t.ln() - t + sum.ln()
+}
+
+fn mv_normal_lpdf_2d(x: [f64; 2], mu: [f64; 2], cov: [[f64; 2]; 2]) -> f64 {
+    let det = cov[0][0] * cov[1][1] - cov[0][1] * cov[1][0];
+    let dx0 = x[0] - mu[0];
+    let dx1 = x[1] - mu[1];
+    let quad = (cov[1][1] * dx0 * dx0 - 2.0 * cov[0][1] * dx0 * dx1 + cov[0][0] * dx1 * dx1) / det;
+    -(2.0 * PI).ln() - 0.5 * det.ln() - 0.5 * quad
+}
+
+fn mv_student_t_lpdf_2d(x: [f64; 2], nu: f64, mu: [f64; 2], cov: [[f64; 2]; 2]) -> f64 {
+    let det = cov[0][0] * cov[1][1] - cov[0][1] * cov[1][0];
+    let dx0 = x[0] - mu[0];
+    let dx1 = x[1] - mu[1];
+    let quad = (cov[1][1] * dx0 * dx0 - 2.0 * cov[0][1] * dx0 * dx1 + cov[0][0] * dx1 * dx1) / det;
+    lgamma_ref(f64::midpoint(nu, 2.0))
+        - lgamma_ref(0.5 * nu)
+        - (nu * PI).ln()
+        - 0.5 * det.ln()
+        - f64::midpoint(nu, 2.0) * (quad / nu).ln_1p()
+}
+
+fn log_sum_exp_ref(vals: &[f64]) -> f64 {
+    let m = vals.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    m + vals.iter().map(|&v| (v - m).exp()).sum::<f64>().ln()
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn stan_slices_1d_open_ended_and_multidim_match_stan_density() {
+    // 1. Exact Neal's funnel with `u[2:D]` masked slice + `flat()` prior on `z`.
+    let funnel = r"
+data {
+  int<lower=1> D;
+  matrix[D, D] A;
+  vector[D] b;
+  real log_abs_det_A;
+  real<lower=0> v_sd;
+}
+parameters {
+  vector[D] z;
+}
+model {
+  vector[D] u = A * z + b;
+  target += normal_lpdf(u[1] | 0, v_sd) + normal_lpdf(u[2:D] | 0, exp(0.5 * u[1])) + log_abs_det_A;
+}
+";
+    let imp_funnel = import(funnel);
+    let a = [1.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 0.5];
+    let b = [0.2, -0.3, 0.4];
+    let data = DataEnv::new()
+        .with_dim("D", 3)
+        .with_reals("A", a.to_vec())
+        .with_reals("b", b.to_vec())
+        .with_real("log_abs_det_A", 0.0)
+        .with_real("v_sd", 3.0);
+    let pts = [[0.5, -0.4, 1.2], [-1.1, 0.8, -0.7]].map(|z: [f64; 3]| {
+        let u = [z[0] + 0.2, 2.0 * z[1] - 0.3, 0.5 * z[2] + 0.4];
+        let sd = (0.5 * u[0]).exp();
+        let lp = normal_lpdf_ref(u[0], 0.0, 3.0)
+            + normal_lpdf_ref(u[1], 0.0, sd)
+            + normal_lpdf_ref(u[2], 0.0, sd);
+        (ParamEnv::new().with_reals("z", z.to_vec()), lp)
+    });
+    assert_same_density(&imp_funnel, &data, &pts);
+
+    // 2. Open-ended `x[:b]`, `x[a:]`, `x[:]`, static `x[a:b]`, shifted `y[2:N] ~ normal(y[1:(N-1)], s)`,
+    //    multi-dim `M[1:2, 2:3]`, and slice reductions `sum(x[2:])`.
+    let slices = r"
+data {
+  int<lower=3> N;
+  vector[N] y;
+  matrix[3, 4] M;
+}
+parameters {
+  real mu;
+  real<lower=0> sigma;
+}
+model {
+  mu ~ normal(0, 5);
+  sigma ~ exponential(1);
+  y[:2] ~ normal(mu, sigma);
+  y[2:] ~ normal(y[:(N - 1)], sigma);
+  M[1:2, 2:3] ~ normal(mu, sigma);
+  target += sum(y[2:]) * mu;
+}
+";
+    let imp_slices = import(slices);
+    let ys = [0.5, 1.2, -0.4, 2.0];
+    let m_mat = [
+        [1.0, 2.0, 3.0, 4.0],
+        [5.0, 6.0, 7.0, 8.0],
+        [9.0, 10.0, 11.0, 12.0],
+    ];
+    let data_s = DataEnv::new()
+        .with_dim("N", 4)
+        .with_reals("y", ys.to_vec())
+        .with_reals("M", m_mat.concat());
+    let pts_s = [(0.3_f64, 1.2_f64), (-0.8, 0.6)].map(|(mu, sig)| {
+        let mut lp = normal_lpdf_ref(mu, 0.0, 5.0) - sig;
+        // y[:2]
+        lp += normal_lpdf_ref(ys[0], mu, sig) + normal_lpdf_ref(ys[1], mu, sig);
+        // y[2:] ~ normal(y[:N-1], sigma)
+        for i in 1..4 {
+            lp += normal_lpdf_ref(ys[i], ys[i - 1], sig);
+        }
+        // M[1:2, 2:3] (0-based rows 0..2, cols 1..3)
+        for row in &m_mat[0..2] {
+            for &val in &row[1..3] {
+                lp += normal_lpdf_ref(val, mu, sig);
+            }
+        }
+        // sum(y[2:]) * mu
+        lp += (ys[1] + ys[2] + ys[3]) * mu;
+        (
+            ParamEnv::new().with_real("mu", mu).with_real("sigma", sig),
+            lp,
+        )
+    });
+    assert_same_density(&imp_slices, &data_s, &pts_s);
+
+    // 3. Slice matching an existing derived dim (`vector[D - 2] s_rest` + `w[3:D]`).
+    let banana = r"
+data {
+  int<lower=3> D;
+  vector<lower=0>[D - 2] s_rest;
+}
+parameters {
+  vector[D] w;
+}
+model {
+  target += normal_lpdf(w[1] | 0, 1) + normal_lpdf(w[2] | square(w[1]), 0.5)
+            + normal_lpdf(w[3:D] | 0, s_rest);
+}
+";
+    let imp_banana = import(banana);
+    let s_rest = [0.7, 1.3];
+    let data_b = DataEnv::new()
+        .with_dim("D", 4)
+        .with_dim("D_minus_2", 2)
+        .with_reals("s_rest", s_rest.to_vec());
+    let pts_b = [[0.4, -0.2, 1.1, -0.5], [-0.9, 0.7, -0.3, 0.8]].map(|w: [f64; 4]| {
+        let lp = normal_lpdf_ref(w[0], 0.0, 1.0)
+            + normal_lpdf_ref(w[1], w[0] * w[0], 0.5)
+            + normal_lpdf_ref(w[2], 0.0, s_rest[0])
+            + normal_lpdf_ref(w[3], 0.0, s_rest[1]);
+        (ParamEnv::new().with_reals("w", w.to_vec()), lp)
+    });
+    assert_same_density(&imp_banana, &data_b, &pts_b);
+
+    // 4. Soundness refusals: empty slice and parameter-dependent slice bounds.
+    refused(
+        "data { vector[4] y; } parameters { real a; }
+         model { a ~ std_normal(); y[3:2] ~ normal(a, 1); }",
+    );
+    refused(
+        "data { vector[4] y; } parameters { real a; }
+         model { a ~ std_normal(); y[1:(a > 0 ? 2 : 3)] ~ normal(a, 1); }",
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn stan_vector_literals_and_static_element_builds_match_stan_density() {
+    // 1. Vector/row-vector literals `[a, b, c]'`, `[a, b, c]`, `{1, 3}` index literals,
+    //    and 1-row matrix transpose `[x_vec']'`.
+    let stan = r"
+data {
+  int<lower=1> N;
+  vector[N] x_vec;
+  vector[N] y;
+}
+transformed data {
+  matrix[N, 1] X = [x_vec']';
+}
+parameters {
+  array[4] real<lower=0> theta;
+  vector[1] beta;
+}
+model {
+  theta[{1, 3}] ~ normal(1, 0.5);
+  theta[{2, 4}] ~ normal(0.05, 0.05);
+  beta ~ normal(0, 2);
+  vector[2] pair = [theta[1], theta[2]]';
+  y ~ normal(X * beta + sum([theta[3], theta[4]]) + dot_product(pair, [0.5, 1.5]'), 1);
+}
+";
+    let imported = import(stan);
+    let xv = [1.0, -2.0, 0.5];
+    let yv = [2.0, -1.0, 3.0];
+    let data = DataEnv::new()
+        .with_dim("N", 3)
+        .with_reals("x_vec", xv.to_vec())
+        .with_reals("y", yv.to_vec());
+    let pts = [
+        ([0.9, 0.06, 1.2, 0.04], [0.7]),
+        ([1.4, 0.03, 0.7, 0.08], [-0.5]),
+    ]
+    .map(|(th, beta)| {
+        let mut lp = normal_lpdf_ref(th[0], 1.0, 0.5)
+            + normal_lpdf_ref(th[2], 1.0, 0.5)
+            + normal_lpdf_ref(th[1], 0.05, 0.05)
+            + normal_lpdf_ref(th[3], 0.05, 0.05)
+            + normal_lpdf_ref(beta[0], 0.0, 2.0);
+        let shift = th[2] + th[3] + 0.5 * th[0] + 1.5 * th[1];
+        for i in 0..3 {
+            lp += normal_lpdf_ref(yv[i], xv[i] * beta[0] + shift, 1.0);
+        }
+        (
+            ParamEnv::new()
+                .with_reals("theta", th.to_vec())
+                .with_reals("beta", beta.to_vec()),
+            lp,
+        )
+    });
+    assert_same_density(&imported, &data, &pts);
+
+    // 2. Static element-by-element vector build (`hier_2pl` pattern: `xi[i, 1] = ...; xi[i, 2] = ...;`).
+    let hier = r"
+data {
+  int<lower=1> I;
+}
+parameters {
+  vector[I] xi1;
+  vector[I] xi2;
+  vector[2] mu;
+  vector<lower=0>[2] tau;
+  cholesky_factor_corr[2] L_Omega;
+}
+transformed parameters {
+  array[I] vector[2] xi;
+  for (i in 1:I) {
+    xi[i, 1] = xi1[i];
+    xi[i, 2] = xi2[i];
+  }
+}
+model {
+  matrix[2, 2] L_Sigma = diag_pre_multiply(tau, L_Omega);
+  for (i in 1:I) {
+    target += multi_normal_cholesky_lpdf(xi[i] | mu, L_Sigma);
+  }
+  L_Omega ~ lkj_corr_cholesky(4);
+  mu[1] ~ normal(0, 1);
+  mu[2] ~ normal(0, 5);
+  tau[1] ~ exponential(0.1);
+  tau[2] ~ exponential(0.1);
+}
+";
+    let imp_hier = import(hier);
+    assert!(imp_hier.num_source.contains("vec_like(zeros(Dim2)"));
+    assert!(imp_hier.num_source.contains("mv_normal_chol_lpdf("));
+    let data_h = DataEnv::new().with_dim("I", 2);
+    let pts_h = [
+        ([0.2, -0.5], [1.0, 0.3], [0.1, -0.2], [1.2, 0.8], 0.3_f64),
+        ([-0.4, 0.9], [-0.3, 0.6], [-0.5, 0.4], [0.7, 1.5], -0.4_f64),
+    ]
+    .map(|(x1, x2, mu, tau, rho)| {
+        let l22 = (1.0 - rho * rho).sqrt();
+        // lkj_corr_cholesky(4) for K=2: (2*4 - 2) * log(l22) = 6 * log(l22)
+        let mut lp = 6.0 * l22.ln()
+            + normal_lpdf_ref(mu[0], 0.0, 1.0)
+            + normal_lpdf_ref(mu[1], 0.0, 5.0)
+            + (0.1_f64.ln() - 0.1 * tau[0])
+            + (0.1_f64.ln() - 0.1 * tau[1]);
+        let l = [[tau[0], 0.0], [tau[1] * rho, tau[1] * l22]];
+        let cov = [
+            [l[0][0] * l[0][0], l[0][0] * l[1][0]],
+            [l[1][0] * l[0][0], l[1][0] * l[1][0] + l[1][1] * l[1][1]],
+        ];
+        for i in 0..2 {
+            lp += mv_normal_lpdf_2d([x1[i], x2[i]], mu, cov);
+        }
+        (
+            ParamEnv::new()
+                .with_reals("xi1", x1.to_vec())
+                .with_reals("xi2", x2.to_vec())
+                .with_reals("mu", mu.to_vec())
+                .with_reals("tau", tau.to_vec())
+                .with_reals("L_Omega", vec![1.0, 0.0, rho, l22]),
+            lp,
+        )
+    });
+    assert_same_density(&imp_hier, &data_h, &pts_h);
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn stan_multivariate_lpdf_and_log_sum_exp_mixtures_match_stan_density() {
+    let cov = [[1.5, 0.4], [0.4, 0.8]];
+    let mu_mix = [[-1.2, 0.5], [1.4, -0.7], [0.1, 1.1]];
+    let log_w = [0.2_f64.ln(), 0.5_f64.ln(), 0.3_f64.ln()];
+
+    // 1. Gaussian mixture (`multi_normal_lpdf` in expression + `target += log_sum_exp(lps)`).
+    let gauss_mix = r"
+data {
+  int<lower=1> D;
+  int<lower=1> K;
+  array[K] vector[D] mu;
+  vector[K] log_w;
+  cov_matrix[D] Sigma;
+}
+parameters {
+  vector[D] z;
+}
+model {
+  vector[K] lps;
+  for (k in 1:K) {
+    lps[k] = log_w[k] + multi_normal_lpdf(z | mu[k], Sigma);
+  }
+  target += log_sum_exp(lps);
+}
+";
+    let imp_gm = import(gauss_mix);
+    assert!(imp_gm.num_source.contains("mv_normal_mix_lpdf("));
+    let data_gm = DataEnv::new()
+        .with_dim("D", 2)
+        .with_dim("K", 3)
+        .with_reals("mu", mu_mix.concat())
+        .with_reals("log_w", log_w.to_vec())
+        .with_reals("Sigma", cov.concat());
+    let pts_gm = [[0.2, -0.3], [-1.0, 0.9]].map(|z| {
+        let terms: Vec<f64> = (0..3)
+            .map(|k| log_w[k] + mv_normal_lpdf_2d(z, mu_mix[k], cov))
+            .collect();
+        (
+            ParamEnv::new().with_reals("z", z.to_vec()),
+            log_sum_exp_ref(&terms),
+        )
+    });
+    assert_same_density(&imp_gm, &data_gm, &pts_gm);
+
+    // 2. Multivariate Student-t (`target += multi_student_t_lpdf` AND `~ multi_student_t`).
+    let mvt = r"
+data {
+  int<lower=1> D;
+  real<lower=0> nu;
+  vector[D] mu;
+  cov_matrix[D] Sigma;
+}
+parameters {
+  vector[D] z;
+}
+model {
+  z ~ multi_student_t(nu, mu, Sigma);
+}
+";
+    let imp_mvt = import(mvt);
+    assert!(imp_mvt.num_source.contains("mv_student_t_lpdf("));
+    let nu = 4.5_f64;
+    let mu0 = [0.3, -0.6];
+    let data_mvt = DataEnv::new()
+        .with_dim("D", 2)
+        .with_real("nu", nu)
+        .with_reals("mu", mu0.to_vec())
+        .with_reals("Sigma", cov.concat());
+    let pts_mvt = [[0.5, 0.2], [-1.3, 0.8]].map(|z| {
+        (
+            ParamEnv::new().with_reals("z", z.to_vec()),
+            mv_student_t_lpdf_2d(z, nu, mu0, cov),
+        )
+    });
+    assert_same_density(&imp_mvt, &data_mvt, &pts_mvt);
+
+    // 3. Multivariate Student-t mixture (`student_t_mix_10d` pattern).
+    let t_mix = r"
+data {
+  int<lower=1> D;
+  int<lower=1> K;
+  array[K] vector[D] mu;
+  vector[K] log_w;
+  real<lower=0> nu;
+  cov_matrix[D] Sigma;
+}
+parameters {
+  vector[D] z;
+}
+model {
+  vector[K] lps;
+  for (k in 1:K) {
+    lps[k] = log_w[k] + multi_student_t_lpdf(z | nu, mu[k], Sigma);
+  }
+  target += log_sum_exp(lps);
+}
+";
+    let imported_tmix = import(t_mix);
+    assert!(imported_tmix.num_source.contains("mv_student_t_mix_lpdf("));
+    let tmix_data = data_gm.clone().with_real("nu", nu);
+    let tmix_pts = [[0.2, -0.3], [-1.0, 0.9]].map(|z| {
+        let terms: Vec<f64> = (0..3)
+            .map(|k| log_w[k] + mv_student_t_lpdf_2d(z, nu, mu_mix[k], cov))
+            .collect();
+        (
+            ParamEnv::new().with_reals("z", z.to_vec()),
+            log_sum_exp_ref(&terms),
+        )
+    });
+    assert_same_density(&imported_tmix, &tmix_data, &tmix_pts);
+
+    // 4. General loop-built `log_sum_exp(lps)` (`val_logistic_tail_bimodal` pattern via `scan_all`).
+    let logistic_mix = r"
+data {
+  int<lower=1> D;
+  int<lower=1> K;
+  matrix[K, D] mu;
+  vector[K] log_w;
+  vector<lower=0>[D] s;
+}
+parameters {
+  vector[D] w;
+}
+model {
+  vector[K] lps;
+  for (k in 1:K) {
+    vector[D] t = (w - mu[k]') ./ s;
+    lps[k] = log_w[k] + sum(-t - 2 * log1p_exp(-t));
+  }
+  target += log_sum_exp(lps);
+}
+";
+    let imported_logistic = import(logistic_mix);
+    assert!(imported_logistic.num_source.contains("scan_all"));
+    let s_vec = [0.8, 1.4];
+    let logistic_data = DataEnv::new()
+        .with_dim("D", 2)
+        .with_dim("K", 3)
+        .with_reals("mu", mu_mix.concat())
+        .with_reals("log_w", log_w.to_vec())
+        .with_reals("s", s_vec.to_vec());
+    let logistic_pts = [[0.2, -0.3], [-1.1, 0.7]].map(|w| {
+        let terms: Vec<f64> = (0..3)
+            .map(|k| {
+                let mut acc = log_w[k];
+                for j in 0..2 {
+                    let t = (w[j] - mu_mix[k][j]) / s_vec[j];
+                    acc += -t - 2.0 * (-t).exp().ln_1p();
+                }
+                acc
+            })
+            .collect();
+        (
+            ParamEnv::new().with_reals("w", w.to_vec()),
+            log_sum_exp_ref(&terms),
+        )
+    });
+    assert_same_density(&imported_logistic, &logistic_data, &logistic_pts);
+
+    // 5. Soundness refusal: unbounded `nu` in `multi_student_t_lpdf`.
+    refused(
+        "data { cov_matrix[2] S; vector[2] mu; } parameters { real nu; vector[2] z; }
+         model { target += multi_student_t_lpdf(z | nu, mu, S); }",
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn stan_transformed_param_sampling_flat_priors_and_ssa_reassignment_match_stan() {
+    // 1. `~` on transformed parameter (`sum(phi) ~ normal(...)`, `exp(a) ~ normal(...)`) + `flat()`.
+    let bym = r"
+data {
+  int<lower=1> N;
+}
+parameters {
+  vector[N] phi;
+  real a;
+}
+model {
+  a ~ normal(0, 1);
+  exp(a) ~ normal(1, 0.5);
+  sum(phi) ~ normal(0, 0.01 * N);
+  target += -0.5 * dot_self(phi);
+}
+";
+    let imp_bym = import(bym);
+    assert!(imp_bym.num_source.contains("phi: real[N] ~ flat()"));
+    let data = DataEnv::new().with_dim("N", 3);
+    let pts = [([0.2, -0.1, 0.3], 0.4_f64), ([-0.5, 0.8, -0.2], -0.3)].map(|(phi, a)| {
+        let s: f64 = phi.iter().sum();
+        let dot: f64 = phi.iter().map(|v| v * v).sum();
+        let lp = normal_lpdf_ref(a, 0.0, 1.0)
+            + normal_lpdf_ref(a.exp(), 1.0, 0.5)
+            + normal_lpdf_ref(s, 0.0, 0.03)
+            - 0.5 * dot;
+        (
+            ParamEnv::new()
+                .with_reals("phi", phi.to_vec())
+                .with_real("a", a),
+            lp,
+        )
+    });
+    assert_same_density(&imp_bym, &data, &pts);
+
+    // 2. Straight-line SSA local reassignment (`peel_reassign_three` pattern).
+    let reassign = r"
+data {
+  int<lower=2> d;
+  matrix[d, d] A;
+  matrix[d, d] Q;
+  vector[d] b;
+  vector[d] c;
+}
+parameters {
+  vector[d] z;
+}
+model {
+  vector[d] u = A * z + b;
+  u = Q * u + c;
+  u = A * u + c;
+  target += normal_lpdf(u[1] | 0, 3) + normal_lpdf(u[2:d] | 0, exp(u[1] / 2)) + 1.5;
+}
+";
+    let imp_r = import(reassign);
+    let a_m = [[1.0, 0.2], [0.0, 0.8]];
+    let q_m = [[0.6, -0.8], [0.8, 0.6]];
+    let bv = [0.1, -0.2];
+    let cv = [0.3, 0.4];
+    let data_r = DataEnv::new()
+        .with_dim("d", 2)
+        .with_reals("A", a_m.concat())
+        .with_reals("Q", q_m.concat())
+        .with_reals("b", bv.to_vec())
+        .with_reals("c", cv.to_vec());
+    let mv2 = |m: [[f64; 2]; 2], v: [f64; 2], s: [f64; 2]| {
+        [
+            m[0][0] * v[0] + m[0][1] * v[1] + s[0],
+            m[1][0] * v[0] + m[1][1] * v[1] + s[1],
+        ]
+    };
+    let pts_r = [[0.5, -0.3], [-0.7, 0.9]].map(|z| {
+        let u1 = mv2(a_m, z, bv);
+        let u2 = mv2(q_m, u1, cv);
+        let u3 = mv2(a_m, u2, cv);
+        let lp = normal_lpdf_ref(u3[0], 0.0, 3.0)
+            + normal_lpdf_ref(u3[1], 0.0, (0.5 * u3[0]).exp())
+            + 1.5;
+        (ParamEnv::new().with_reals("z", z.to_vec()), lp)
+    });
+    assert_same_density(&imp_r, &data_r, &pts_r);
+
+    // 3. Loop additive accumulator (`lp = lp + ...` inside `for`).
+    let accum = r"
+data {
+  int<lower=1> T;
+  vector[T] y;
+}
+parameters {
+  real a;
+  real log_s;
+}
+model {
+  real lp = 0;
+  for (t in 1:T) {
+    lp = lp + normal_lpdf(y[t] | a * t, exp(log_s));
+  }
+  target += lp;
+}
+";
+    let imp_acc = import(accum);
+    let ys = [0.5, 1.3, -0.2];
+    let data_acc = DataEnv::new().with_dim("T", 3).with_reals("y", ys.to_vec());
+    let pts_acc = [(0.4_f64, -0.2_f64), (-0.3, 0.5)].map(|(a, ls)| {
+        let s = ls.exp();
+        let lp: f64 = ys
+            .iter()
+            .enumerate()
+            .map(|(i, &y)| {
+                normal_lpdf_ref(y, a * f64::from(u32::try_from(i + 1).expect("small")), s)
+            })
+            .sum();
+        (ParamEnv::new().with_real("a", a).with_real("log_s", ls), lp)
+    });
+    assert_same_density(&imp_acc, &data_acc, &pts_acc);
+
+    // 4. Soundness refusal: overwriting an unread partial definition (`log(x)`) MUST be refused!
+    refused(
+        "parameters { real x; } model { x ~ std_normal(); real a = log(x); a = 1; target += a; }",
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn stan_functions_integrate_ode_rk45_and_int_div_issue_201() {
+    // 1. Full Lotka-Volterra ODE model imported via `functions {}` + `integrate_ode_rk45`,
+    //    verified for exact log-density parity against native `ode_rk45_lotka_volterra` `.num`!
+    let lv_stan = r"
+functions {
+  array[] real dz_dt(real t, array[] real z, array[] real theta,
+                     array[] real x_r, array[] int x_i) {
+    real u = z[1];
+    real v = z[2];
+    real alpha = theta[1];
+    real beta = theta[2];
+    real gamma = theta[3];
+    real delta = theta[4];
+    real du_dt = (alpha - beta * v) * u;
+    real dv_dt = (-gamma + delta * u) * v;
+    return {du_dt, dv_dt};
+  }
+}
+data {
+  int<lower=0> N;
+  array[N] real ts;
+  array[2] real y_init;
+  array[N, 2] real<lower=0> y;
+}
+parameters {
+  array[4] real<lower=0> theta;
+  array[2] real<lower=0> z_init;
+  array[2] real<lower=0> sigma;
+}
+transformed parameters {
+  array[N, 2] real z = integrate_ode_rk45(dz_dt, z_init, 0, ts, theta,
+                                          rep_array(0.0, 0), rep_array(0, 0), 1e-5, 1e-3, 5e2);
+}
+model {
+  theta[{1, 3}] ~ normal(1, 0.5);
+  theta[{2, 4}] ~ normal(0.05, 0.05);
+  sigma ~ lognormal(-1, 1);
+  z_init ~ lognormal(log(10), 1);
+  for (k in 1:2) {
+    y_init[k] ~ lognormal(log(z_init[k]), sigma[k]);
+    y[:, k] ~ lognormal(log(z[:, k]), sigma[k]);
+  }
+}
+";
+    let lv_native_num = r"
+model lotka_volterra[N, seq S = 2, seq P = 4](
+    ts: real[N],
+    y_init: positive[S],
+    y: positive[N, S]
+) {
+    theta: positive[P] ~ flat()
+    z_init: positive[S] ~ log_normal(log(10), 1)
+    sigma: positive[S] ~ log_normal(-1, 1)
+    potential(theta) += normal_lpdf(theta[0], 1, 0.5)
+        + normal_lpdf(theta[2], 1, 0.5)
+        + normal_lpdf(theta[1], 0.05, 0.05)
+        + normal_lpdf(theta[3], 0.05, 0.05)
+    z = ode_rk45_lotka_volterra(z_init, 0.0, ts, theta)
+    plate k in S {
+        observe y_init[k] ~ log_normal(log(z_init[k]), sigma[k])
+        plate n in N {
+            observe y[n, k] ~ log_normal(log(z[n, k]), sigma[k])
+        }
+    }
+}
+";
+    let imp_lv = import(lv_stan);
+    assert!(imp_lv.num_source.contains("ode_rk45(z_init, 0, ts) with |"));
+    let native_lv = compile_source(
+        lv_native_num,
+        &ModuleRegistry::new(),
+        Some("lotka_volterra"),
+    )
+    .expect("compile native LV");
+
+    let data_lv = DataEnv::new()
+        .with_dim("N", 3)
+        .with_reals("ts", vec![1.0, 2.0, 3.0])
+        .with_reals("y_init", vec![30.0, 4.0])
+        .with_reals("y", vec![47.2, 6.1, 70.2, 9.8, 77.4, 35.2]);
+    let pts_lv = [
+        ([0.55, 0.028, 0.84, 0.026], [33.0, 5.5], [0.25, 0.25]),
+        ([0.62, 0.032, 0.78, 0.022], [28.0, 4.5], [0.35, 0.30]),
+    ];
+    let mut diffs = Vec::new();
+    for (theta, z_init, sigma) in pts_lv {
+        let params = ParamEnv::new()
+            .with_reals("theta", theta.to_vec())
+            .with_reals("z_init", z_init.to_vec())
+            .with_reals("sigma", sigma.to_vec());
+        let got_density = log_density(&imp_lv, &data_lv, &params);
+        let ref_density = match RefInterpreter::new(&native_lv).eval_log_density(&data_lv, &params)
+        {
+            numenomics_model::Outcome::Finite(v) => v,
+            other => panic!("native LV eval failed: {other:?}"),
+        };
+        diffs.push(got_density - ref_density);
+    }
+    for d in &diffs {
+        assert!(
+            d.abs() < 1e-6,
+            "Lotka-Volterra imported vs native log-density mismatch: diffs={diffs:?}\n{}",
+            imp_lv.num_source
+        );
+    }
+
+    // 2. Pure helper function in `functions {}` inlines cleanly; impure/recursive refused.
+    let helper_stan = r"
+functions {
+  real sq_shift(real x) {
+    real y = x + 1.5;
+    return square(y);
+  }
+}
+parameters {
+  real a;
+}
+model {
+  a ~ std_normal();
+  target += -0.5 * sq_shift(a);
+}
+";
+    let imp_h = import(helper_stan);
+    let pts_h = [0.2_f64, -1.1].map(|a| {
+        let lp = normal_lpdf_ref(a, 0.0, 1.0) - 0.5 * (a + 1.5).powi(2);
+        (ParamEnv::new().with_real("a", a), lp)
+    });
+    assert_same_density(&imp_h, &DataEnv::new(), &pts_h);
+
+    // 3. Stan integer division (`int / int` and `%/%`) remains soundly refused (#201).
+    refused(
+        "data { int a; int b; } parameters { real x; }
+         model { x ~ normal(a / b, 1); }",
+    );
+    refused(
+        "data { int a; int b; } parameters { real x; }
+         model { x ~ normal(a %/% b, 1); }",
+    );
 }
