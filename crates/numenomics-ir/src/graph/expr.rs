@@ -798,37 +798,72 @@ impl LocalTape {
     /// Compile an expression tree/DAG, avoiding heap scratch on small unshared trees
     /// while memoizing shared `Un`/`Bin` nodes iteratively on deep or shared DAGs.
     pub fn push_expr(&mut self, e: &Expr) -> u32 {
-        fn push_small(tape: &mut LocalTape, e: &Expr, depth: u8) -> Option<u32> {
-            match e {
-                Expr::Const(x) => Some(tape.push(TNode::Const(*x))),
-                Expr::Slot(s) => Some(tape.push(TNode::Slot(*s))),
-                Expr::Hole => Some(tape.push(TNode::Hole)),
-                Expr::Un(op, a) => {
-                    if depth == 0 || Arc::strong_count(a) > 1 {
-                        return None;
-                    }
-                    let aid = push_small(tape, a, depth - 1)?;
-                    Some(tape.push(TNode::Un(*op, aid)))
-                }
-                Expr::Bin(op, a, b) => {
-                    if depth == 0 || Arc::strong_count(a) > 1 || Arc::strong_count(b) > 1 {
-                        return None;
-                    }
-                    let aid = push_small(tape, a, depth - 1)?;
-                    let bid = push_small(tape, b, depth - 1)?;
-                    Some(tape.push(TNode::Bin(*op, aid, bid)))
-                }
-            }
-        }
-        if let Some(id) = push_small(self, e, 32) {
+        if let Some(id) = Self::push_small(self, e, 32) {
             return id;
         }
+        let mut memo: HashMap<*const Expr, u32, NodeHash> = HashMap::default();
+        self.push_expr_memo(e, &mut memo)
+    }
+
+    /// Compile a slice of expressions sharing one DAG memoization table across all entries.
+    ///
+    /// Avoids `O(K * |DAG|)` rescans when a multi-argument factor (e.g. `Categorical` or
+    /// `Multinomial` over a large `simplex[K]`) passes `K` expressions that share a common
+    /// sub-DAG such as `log_sum_exp(logits)`.
+    pub fn push_exprs(&mut self, exprs: &[Expr]) -> Vec<u32> {
+        if exprs.len() <= 1 {
+            return exprs.iter().map(|e| self.push_expr(e)).collect();
+        }
+        let mut roots = Vec::with_capacity(exprs.len());
+        let mut memo: Option<HashMap<*const Expr, u32, NodeHash>> = None;
+        for e in exprs {
+            if let Some(ref mut m) = memo {
+                roots.push(self.push_expr_memo(e, m));
+            } else if let Some(id) = Self::push_small(self, e, 32) {
+                roots.push(id);
+            } else {
+                let mut m = HashMap::default();
+                let id = self.push_expr_memo(e, &mut m);
+                roots.push(id);
+                memo = Some(m);
+            }
+        }
+        roots
+    }
+
+    fn push_small(tape: &mut Self, e: &Expr, depth: u8) -> Option<u32> {
+        match e {
+            Expr::Const(x) => Some(tape.push(TNode::Const(*x))),
+            Expr::Slot(s) => Some(tape.push(TNode::Slot(*s))),
+            Expr::Hole => Some(tape.push(TNode::Hole)),
+            Expr::Un(op, a) => {
+                if depth == 0 || Arc::strong_count(a) > 1 {
+                    return None;
+                }
+                let aid = Self::push_small(tape, a, depth - 1)?;
+                Some(tape.push(TNode::Un(*op, aid)))
+            }
+            Expr::Bin(op, a, b) => {
+                if depth == 0 || Arc::strong_count(a) > 1 || Arc::strong_count(b) > 1 {
+                    return None;
+                }
+                let aid = Self::push_small(tape, a, depth - 1)?;
+                let bid = Self::push_small(tape, b, depth - 1)?;
+                Some(tape.push(TNode::Bin(*op, aid, bid)))
+            }
+        }
+    }
+
+    fn push_expr_memo(&mut self, e: &Expr, memo: &mut HashMap<*const Expr, u32, NodeHash>) -> u32 {
         enum Frame<'a> {
             Enter(&'a Expr),
             ExitUn(&'a Expr, UnOp, &'a Expr),
             ExitBin(&'a Expr, BinOp, &'a Expr, &'a Expr),
         }
-        let mut memo: HashMap<*const Expr, u32, NodeHash> = HashMap::default();
+        let root_key = std::ptr::from_ref(e);
+        if let Some(&id) = memo.get(&root_key) {
+            return id;
+        }
         let mut stack = vec![Frame::Enter(e)];
         while let Some(frame) = stack.pop() {
             match frame {
@@ -874,7 +909,7 @@ impl LocalTape {
                 }
             }
         }
-        memo[&std::ptr::from_ref(e)]
+        memo[&root_key]
     }
 
     /// Append a binary node.

@@ -1015,12 +1015,31 @@ fn stage0_structural_discovery_r2d2m2_51_to_9_and_exact_graph_parity() {
         );
     }
 
-    // Reduced marginal graph evaluates cleanly and matches finite differences.
+    // Reduced marginal graph evaluates cleanly and matches central finite differences.
     let red_th: Vec<f64> = (0..9).map(|i| 0.12 * f64::from(i + 1).cos()).collect();
     let mut red_grad = vec![0.0; 9];
     let red_lp = red.eval_log_density_grad(&red_th, &mut red_grad).unwrap();
     assert!(red_lp.is_finite());
     assert!(red_grad.iter().all(|g| g.is_finite()));
+    let h_fd = 1e-6_f64;
+    let mut red_x = red_th.clone();
+    let mut red_fd = vec![0.0; 9];
+    for i in 0..9 {
+        let base = red_th[i];
+        red_x[i] = base + h_fd;
+        let fp = red.eval_log_density(&red_x).unwrap();
+        red_x[i] = base - h_fd;
+        let fm = red.eval_log_density(&red_x).unwrap();
+        red_x[i] = base;
+        red_fd[i] = (fp - fm) / (2.0 * h_fd);
+    }
+    let red_scale = red_fd.iter().fold(1.0_f64, |m, v| m.max(v.abs()));
+    for (i, (&g, &w)) in red_grad.iter().zip(&red_fd).enumerate() {
+        assert!(
+            (g - w).abs() <= 1e-5 * red_scale,
+            "r2d2m2 reduced grad[{i}] mismatch: got={g} vs fd={w}"
+        );
+    }
 }
 
 #[test]
@@ -1232,4 +1251,102 @@ fn stage0_structural_discovery_mv_regression_lkj_99_to_12_and_exact_parity() {
         .unwrap()
         .compile_density();
     assert!(bad_lkj.is_err(), "expected error for LKJ eta <= 0");
+}
+
+#[test]
+fn large_simplex_k1000_linear_lift_and_exact_parity() {
+    use numenomics_ir::lift_stan_mir;
+
+    let simplex_dir_dot_mir = r"
+((functions_block ())
+ (input_vars
+  ((K <opaque> SInt)
+   (weights <opaque> (SVector AoS (Var K)))
+   (alpha <opaque> (SVector AoS (Var K)))))
+ (prepare_data
+  ((Decl (decl_adtype DataOnly) (decl_id K) (decl_type (Sized SInt)) (initialize Default))
+   (Decl (decl_adtype DataOnly) (decl_id weights) (decl_type (Sized (SVector AoS (Var K)))) (initialize Default))
+   (Decl (decl_adtype DataOnly) (decl_id alpha) (decl_type (Sized (SVector AoS (Var K)))) (initialize Default))))
+ (log_prob
+  ((Decl (decl_adtype AutoDiffable) (decl_id phi) (decl_type (Sized (SVector AoS (Var K)))) (initialize Default))
+   (TargetPE (FunApp (StanLib dirichlet_lpdf (FnLpdf true) AoS) ((Var phi) (Var alpha))))
+   (TargetPE (FunApp (StanLib dot_product FnPlain AoS) ((Var weights) (Var phi))))))
+ (output_vars
+  ((phi <opaque>
+    ((out_unconstrained_st (SVector AoS (FunApp (StanLib Minus__ FnPlain AoS) ((Var K) (Lit Int 1)))))
+     (out_constrained_st (SVector AoS (Var K)))
+     (out_block Parameters) (out_trans Simplex))))))
+";
+    let simplex_vecnorm_mir = r"
+((functions_block ())
+ (input_vars
+  ((K <opaque> SInt)
+   (y <opaque> (SVector AoS (Var K)))))
+ (prepare_data
+  ((Decl (decl_adtype DataOnly) (decl_id K) (decl_type (Sized SInt)) (initialize Default))
+   (Decl (decl_adtype DataOnly) (decl_id y) (decl_type (Sized (SVector AoS (Var K)))) (initialize Default))))
+ (log_prob
+  ((Decl (decl_adtype AutoDiffable) (decl_id phi) (decl_type (Sized (SVector AoS (Var K)))) (initialize Default))
+   (TargetPE (FunApp (StanLib normal_lupdf (FnLpdf true) AoS) ((Var y) (Var phi) (Lit Real 1.0))))))
+ (output_vars
+  ((phi <opaque>
+    ((out_unconstrained_st (SVector AoS (FunApp (StanLib Minus__ FnPlain AoS) ((Var K) (Lit Int 1)))))
+     (out_constrained_st (SVector AoS (Var K)))
+     (out_block Parameters) (out_trans Simplex))))))
+";
+    let simplex_mult_mir = r"
+((functions_block ())
+ (input_vars
+  ((K <opaque> SInt)
+   (y <opaque> (SArray SInt (Var K)))))
+ (prepare_data
+  ((Decl (decl_adtype DataOnly) (decl_id K) (decl_type (Sized SInt)) (initialize Default))
+   (Decl (decl_adtype DataOnly) (decl_id y) (decl_type (Sized (SArray SInt (Var K)))) (initialize Default))))
+ (log_prob
+  ((Decl (decl_adtype AutoDiffable) (decl_id phi) (decl_type (Sized (SVector AoS (Var K)))) (initialize Default))
+   (TargetPE (FunApp (StanLib multinomial_lupmf (FnLpdf true) AoS) ((Var y) (Var phi))))))
+ (output_vars
+  ((phi <opaque>
+    ((out_unconstrained_st (SVector AoS (FunApp (StanLib Minus__ FnPlain AoS) ((Var K) (Lit Int 1)))))
+     (out_constrained_st (SVector AoS (Var K)))
+     (out_block Parameters) (out_trans Simplex))))))
+";
+
+    // Also test K=64 (at the structural cap) so both inlined structural mode (K <= 64)
+    // and large capped mode (K = 1000) verify exact < 1e-12 density + gradient parity.
+    for k in [64usize, 1000] {
+        let alpha: Vec<f64> = (0..k).map(|i| 0.5 + 0.1 * (i % 5) as f64).collect();
+        let weights: Vec<f64> = (0..k).map(|i| ((i + 1) as f64 * 0.7).sin()).collect();
+        let y_int: Vec<usize> = (0..k).map(|i| (i % 3) + 1).collect();
+        let data = serde_json::json!({ "K": k, "alpha": alpha, "weights": weights, "y": weights })
+            .to_string();
+        let data_int = serde_json::json!({ "K": k, "y": y_int }).to_string();
+
+        let lifted_vec = lift_stan_mir(simplex_vecnorm_mir, None, &data).unwrap();
+        assert_eq!(lifted_vec.graph.dim(), k - 1);
+        let lifted_mult = lift_stan_mir(simplex_mult_mir, None, &data_int).unwrap();
+        assert_eq!(lifted_mult.graph.dim(), k - 1);
+
+        let mg = ModelGraph::from_stan_mir(simplex_dir_dot_mir, None, &data).unwrap();
+        assert_eq!(mg.dim, k - 1);
+        let cd = mg.compile_density().unwrap();
+        let y_unc: Vec<f64> = (0..k - 1)
+            .map(|i| 0.15 * ((i + 1) as f64 * 0.37).sin())
+            .collect();
+        let mut grad = vec![0.0; k - 1];
+        let mut sc = DensityScratch::default();
+        let lp = cd.log_density_grad(&y_unc, &mut grad, &mut sc);
+        let (ref_lp, ref_grad) = ref_simplex_dirichlet_weighted(&y_unc, &alpha, &weights);
+        assert!(
+            (lp - ref_lp).abs() <= 1e-12 * (1.0 + ref_lp.abs()),
+            "K={k} lp mismatch: got={lp} vs ref={ref_lp}"
+        );
+        let top = ref_grad.iter().fold(1.0_f64, |m, g| m.max(g.abs()));
+        for (i, (&g, &rg)) in grad.iter().zip(&ref_grad).enumerate() {
+            assert!(
+                (g - rg).abs() <= 1e-12 * top,
+                "K={k} grad[{i}] mismatch: got={g} vs ref={rg}"
+            );
+        }
+    }
 }
