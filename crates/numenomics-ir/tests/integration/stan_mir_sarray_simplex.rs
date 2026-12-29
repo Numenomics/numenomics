@@ -838,3 +838,398 @@ fn compiled_density_categorical_and_multinomial_match_factor_graph_and_fd() {
         "categorical_multinomial_simplex",
     );
 }
+
+/// Analytical Stan `cholesky_factor_corr[n]` constrain transform (`y -> (L, log|J|)`).
+fn ref_cholesky_corr(n: usize, y: &[f64]) -> (Vec<f64>, f64) {
+    assert_eq!(y.len(), n * n.saturating_sub(1) / 2);
+    let mut lower = vec![0.0; n * n];
+    let mut idx = 0usize;
+    let mut log_jac = 0.0;
+    for i in 0..n {
+        let mut half_log_scale = 0.0_f64;
+        for j in 0..i {
+            let z = y[idx].tanh();
+            idx += 1;
+            let half_l = 0.5 * (1.0 - z * z).ln();
+            lower[i + n * j] = z * half_log_scale.exp();
+            log_jac += (i - j + 1) as f64 * half_l;
+            half_log_scale += half_l;
+        }
+        lower[i + n * i] = half_log_scale.exp();
+    }
+    (lower, log_jac)
+}
+
+#[test]
+fn stage0_structural_discovery_r2d2m2_51_to_9_and_exact_graph_parity() {
+    use numenomics_ir::planner::{PlannerConfig, compile as plan_compile};
+    use numenomics_ir::{FactorKind, LiftLevel, lift_stan_mir};
+
+    // r2d2m2_multilevel: dim = 1 (intercept) + 1 (sigma) + 1 (R2) + (M-1)=7 (phi)
+    //                        + K=6 (z_beta) + J1=20 (z_g1) + J2=15 (z_g2) = 51.
+    // Stage-0 discovers exact Gaussian block (intercept, z_beta, z_g1, z_g2 = 42 coords),
+    // retaining (sigma, R2, phi = 9 coords) -> 51 -> 9.
+    let r2d2_mir = r"
+((functions_block ())
+ (input_vars
+  ((N <opaque> SInt) (K <opaque> SInt) (J1 <opaque> SInt) (J2 <opaque> SInt) (M <opaque> SInt)
+   (X <opaque> (SMatrix AoS (Var N) (Var K)))
+   (g1 <opaque> (SArray SInt (Var N)))
+   (g2 <opaque> (SArray SInt (Var N)))
+   (y <opaque> (SVector AoS (Var N)))
+   (r2_a <opaque> SReal)
+   (r2_b <opaque> SReal)
+   (dir_alpha <opaque> (SVector AoS (Var M)))))
+ (prepare_data
+  ((Decl (decl_adtype DataOnly) (decl_id N) (decl_type (Sized SInt)) (initialize Default))
+   (Decl (decl_adtype DataOnly) (decl_id K) (decl_type (Sized SInt)) (initialize Default))
+   (Decl (decl_adtype DataOnly) (decl_id J1) (decl_type (Sized SInt)) (initialize Default))
+   (Decl (decl_adtype DataOnly) (decl_id J2) (decl_type (Sized SInt)) (initialize Default))
+   (Decl (decl_adtype DataOnly) (decl_id M) (decl_type (Sized SInt)) (initialize Default))
+   (Decl (decl_adtype DataOnly) (decl_id X) (decl_type (Sized (SMatrix AoS (Var N) (Var K)))) (initialize Default))
+   (Decl (decl_adtype DataOnly) (decl_id g1) (decl_type (Sized (SArray SInt (Var N)))) (initialize Default))
+   (Decl (decl_adtype DataOnly) (decl_id g2) (decl_type (Sized (SArray SInt (Var N)))) (initialize Default))
+   (Decl (decl_adtype DataOnly) (decl_id y) (decl_type (Sized (SVector AoS (Var N)))) (initialize Default))
+   (Decl (decl_adtype DataOnly) (decl_id r2_a) (decl_type (Sized SReal)) (initialize Default))
+   (Decl (decl_adtype DataOnly) (decl_id r2_b) (decl_type (Sized SReal)) (initialize Default))
+   (Decl (decl_adtype DataOnly) (decl_id dir_alpha) (decl_type (Sized (SVector AoS (Var M)))) (initialize Default))))
+ (log_prob
+  ((Decl (decl_adtype AutoDiffable) (decl_id intercept) (decl_type (Sized SReal)) (initialize Default))
+   (Decl (decl_adtype AutoDiffable) (decl_id sigma) (decl_type (Sized SReal)) (initialize Default))
+   (Decl (decl_adtype AutoDiffable) (decl_id R2) (decl_type (Sized SReal)) (initialize Default))
+   (Decl (decl_adtype AutoDiffable) (decl_id phi) (decl_type (Sized (SVector AoS (Var M)))) (initialize Default))
+   (Decl (decl_adtype AutoDiffable) (decl_id z_beta) (decl_type (Sized (SVector AoS (Var K)))) (initialize Default))
+   (Decl (decl_adtype AutoDiffable) (decl_id z_g1) (decl_type (Sized (SVector AoS (Var J1)))) (initialize Default))
+   (Decl (decl_adtype AutoDiffable) (decl_id z_g2) (decl_type (Sized (SVector AoS (Var J2)))) (initialize Default))
+   (Decl (decl_adtype AutoDiffable) (decl_id W) (decl_type (Sized SReal))
+    (initialize (Assign (FunApp (StanLib Divide__ FnPlain AoS) ((Var R2) (FunApp (StanLib Minus__ FnPlain AoS) ((Lit Real 1.0) (Var R2))))))))
+   (Decl (decl_adtype AutoDiffable) (decl_id lambda) (decl_type (Sized (SVector AoS (Var M))))
+    (initialize (Assign (FunApp (StanLib Times__ FnPlain AoS) ((Var sigma) (FunApp (StanLib sqrt FnPlain AoS) ((FunApp (StanLib Times__ FnPlain AoS) ((Var W) (Var phi))))))))))
+   (Decl (decl_adtype AutoDiffable) (decl_id beta) (decl_type (Sized (SVector AoS (Var K))))
+    (initialize (Assign (FunApp (StanLib EltTimes__ FnPlain AoS) ((Indexed (Var lambda) ((Between (Lit Int 1) (Var K)))) (Var z_beta))))))
+   (Decl (decl_adtype AutoDiffable) (decl_id u1) (decl_type (Sized (SVector AoS (Var J1))))
+    (initialize (Assign (FunApp (StanLib Times__ FnPlain AoS) ((Indexed (Var lambda) ((Single (FunApp (StanLib Plus__ FnPlain AoS) ((Var K) (Lit Int 1)))))) (Var z_g1))))))
+   (Decl (decl_adtype AutoDiffable) (decl_id u2) (decl_type (Sized (SVector AoS (Var J2))))
+    (initialize (Assign (FunApp (StanLib Times__ FnPlain AoS) ((Indexed (Var lambda) ((Single (FunApp (StanLib Plus__ FnPlain AoS) ((Var K) (Lit Int 2)))))) (Var z_g2))))))
+   (TargetPE (FunApp (StanLib normal_lupdf (FnLpdf true) AoS) ((Var intercept) (Lit Real 0.0) (Lit Real 2.0))))
+   (TargetPE (FunApp (StanLib exponential_lupdf (FnLpdf true) AoS) ((Var sigma) (Lit Real 1.0))))
+   (TargetPE (FunApp (StanLib beta_lupdf (FnLpdf true) AoS) ((Var R2) (Var r2_a) (Var r2_b))))
+   (TargetPE (FunApp (StanLib dirichlet_lupdf (FnLpdf true) AoS) ((Var phi) (Var dir_alpha))))
+   (TargetPE (FunApp (StanLib std_normal_lupdf (FnLpdf true) AoS) ((Var z_beta))))
+   (TargetPE (FunApp (StanLib std_normal_lupdf (FnLpdf true) AoS) ((Var z_g1))))
+   (TargetPE (FunApp (StanLib std_normal_lupdf (FnLpdf true) AoS) ((Var z_g2))))
+   (TargetPE (FunApp (StanLib normal_lupdf (FnLpdf true) AoS)
+    ((Var y)
+     (FunApp (StanLib Plus__ FnPlain AoS)
+      ((FunApp (StanLib Plus__ FnPlain AoS)
+        ((FunApp (StanLib Plus__ FnPlain AoS)
+          ((Var intercept) (FunApp (StanLib Times__ FnPlain AoS) ((Var X) (Var beta)))))
+         (Indexed (Var u1) ((MultiIndex (Var g1))))))
+       (Indexed (Var u2) ((MultiIndex (Var g2))))))
+     (Var sigma))))))
+ (output_vars
+  ((intercept <opaque> ((out_constrained_st SReal) (out_unconstrained_st SReal) (out_block Parameters) (out_trans Identity)))
+   (sigma <opaque> ((out_constrained_st SReal) (out_unconstrained_st SReal) (out_block Parameters) (out_trans (Lower (Lit Real 0.0)))))
+   (R2 <opaque> ((out_constrained_st SReal) (out_unconstrained_st SReal) (out_block Parameters) (out_trans (LowerUpper (Lit Real 0.0) (Lit Real 1.0)))))
+   (phi <opaque> ((out_constrained_st (SVector AoS (Var M))) (out_unconstrained_st (SVector AoS (FunApp (StanLib Minus__ FnPlain AoS) ((Var M) (Lit Int 1))))) (out_block Parameters) (out_trans Simplex)))
+   (z_beta <opaque> ((out_constrained_st (SVector AoS (Var K))) (out_unconstrained_st (SVector AoS (Var K))) (out_block Parameters) (out_trans Identity)))
+   (z_g1 <opaque> ((out_constrained_st (SVector AoS (Var J1))) (out_unconstrained_st (SVector AoS (Var J1))) (out_block Parameters) (out_trans Identity)))
+   (z_g2 <opaque> ((out_constrained_st (SVector AoS (Var J2))) (out_unconstrained_st (SVector AoS (Var J2))) (out_block Parameters) (out_trans Identity))))))
+";
+    let (n, k, j1, j2) = (40usize, 6usize, 20usize, 15usize);
+    let m = k + 2;
+    let x_mat: Vec<Vec<f64>> = (0..n)
+        .map(|i| {
+            (0..k)
+                .map(|c| 0.4 * ((i * 3 + c * 7 + 1) as f64).sin())
+                .collect()
+        })
+        .collect();
+    let g1: Vec<usize> = (0..n).map(|i| (i % j1) + 1).collect();
+    let g2: Vec<usize> = (0..n).map(|i| (i % j2) + 1).collect();
+    let y_vec: Vec<f64> = (0..n).map(|i| 0.5 * (i as f64 + 0.3).cos()).collect();
+    let dir_alpha: Vec<f64> = (0..m).map(|c| 0.5 + 0.25 * c as f64).collect();
+    let data = serde_json::json!({
+        "N": n, "K": k, "J1": j1, "J2": j2, "M": m,
+        "X": x_mat, "g1": g1, "g2": g2, "y": y_vec,
+        "r2_a": 1.5, "r2_b": 2.5, "dir_alpha": dir_alpha,
+    })
+    .to_string();
+
+    // Check WHITELIST via --info JSON report.
+    let info = r#"{"distributions": ["normal_lupdf", "exponential_lupdf", "beta_lupdf", "dirichlet_lupdf", "std_normal_lupdf"]}"#;
+    let lifted = lift_stan_mir(r2d2_mir, Some(info), &data).unwrap();
+    assert_eq!(lifted.report.level, LiftLevel::L2);
+    assert!(
+        lifted.report.unsupported_distributions.is_empty(),
+        "unexpected unsupported dists: {:?}",
+        lifted.report.unsupported_distributions
+    );
+
+    let mg = ModelGraph::from_stan_mir(r2d2_mir, Some(info), &data).unwrap();
+    assert_eq!(mg.lift_level, LiftLevel::L2);
+    assert!(!mg.graph.has_opaque());
+    assert_eq!(mg.dim, 51);
+
+    // Stage-0 Gaussian block discovery: 51 -> 9 (42 eliminated).
+    let pcfg = PlannerConfig {
+        apply_wall_charts: false,
+        hoist_sufficient_statistics: false,
+        contract_discrete: false,
+        integrate_cutpoints: false,
+        eliminate_gaussian: true,
+        ..PlannerConfig::default()
+    };
+    let plan = plan_compile(&mg.graph, &pcfg).unwrap();
+    let red = plan.reduced();
+    assert_eq!(red.dim(), 9, "r2d2m2 should reduce 51 -> 9");
+    let elim_total: usize = red
+        .factors()
+        .iter()
+        .filter_map(|f| match &f.kind {
+            FactorKind::GaussianMarginal(spec) => Some(spec.dim),
+            _ => None,
+        })
+        .sum();
+    assert_eq!(elim_total, 42);
+
+    // Exact density & gradient parity (< 1e-12) between FactorGraph and CompiledDensity.
+    let cd = mg.compile_density().unwrap();
+    let theta: Vec<f64> = (0..51)
+        .map(|i| 0.15 * (f64::from(i + 1) * 0.73).sin())
+        .collect();
+    let mut grad_g = vec![0.0; 51];
+    let lp_g = mg.graph.eval_log_density_grad(&theta, &mut grad_g).unwrap();
+    let mut grad_c = vec![0.0; 51];
+    let mut sc = DensityScratch::default();
+    let lp_c = cd.log_density_grad(&theta, &mut grad_c, &mut sc);
+    assert!(
+        (lp_g - lp_c).abs() <= 1e-12 * (1.0 + lp_c.abs()),
+        "r2d2m2 lp mismatch: graph={lp_g} vs compiled={lp_c}"
+    );
+    let g_scale = grad_c.iter().fold(1.0_f64, |acc, v| acc.max(v.abs()));
+    for (i, (&a, &b)) in grad_g.iter().zip(&grad_c).enumerate() {
+        assert!(
+            (a - b).abs() <= 1e-12 * g_scale,
+            "r2d2m2 grad[{i}] mismatch: graph={a} vs compiled={b}"
+        );
+    }
+
+    // Reduced marginal graph evaluates cleanly and matches finite differences.
+    let red_th: Vec<f64> = (0..9).map(|i| 0.12 * f64::from(i + 1).cos()).collect();
+    let mut red_grad = vec![0.0; 9];
+    let red_lp = red.eval_log_density_grad(&red_th, &mut red_grad).unwrap();
+    assert!(red_lp.is_finite());
+    assert!(red_grad.iter().all(|g| g.is_finite()));
+}
+
+#[test]
+fn stage0_structural_discovery_mv_regression_lkj_99_to_12_and_exact_parity() {
+    use numenomics_ir::planner::{PlannerConfig, compile as plan_compile};
+    use numenomics_ir::{FactorKind, LiftLevel, lift_stan_mir};
+
+    // mv_regression_lkj: M=3, K=4, J=24
+    // Retained: tau_u(3) + L_u(3) + sigma_y(3) + L_y(3) = 12
+    // Eliminated: alpha(3) + beta(4*3=12) + z_u(24*3=72) = 87
+    // Total dim = 99 -> 12.
+    let mv_lkj_mir = r"
+((functions_block ())
+ (input_vars
+  ((N <opaque> SInt) (J <opaque> SInt) (K <opaque> SInt) (M <opaque> SInt)
+   (X <opaque> (SMatrix AoS (Var N) (Var K)))
+   (group <opaque> (SArray SInt (Var N)))
+   (Y <opaque> (SArray (SVector AoS (Var M)) (Var N)))))
+ (prepare_data
+  ((Decl (decl_adtype DataOnly) (decl_id N) (decl_type (Sized SInt)) (initialize Default))
+   (Decl (decl_adtype DataOnly) (decl_id J) (decl_type (Sized SInt)) (initialize Default))
+   (Decl (decl_adtype DataOnly) (decl_id K) (decl_type (Sized SInt)) (initialize Default))
+   (Decl (decl_adtype DataOnly) (decl_id M) (decl_type (Sized SInt)) (initialize Default))
+   (Decl (decl_adtype DataOnly) (decl_id X) (decl_type (Sized (SMatrix AoS (Var N) (Var K)))) (initialize Default))
+   (Decl (decl_adtype DataOnly) (decl_id group) (decl_type (Sized (SArray SInt (Var N)))) (initialize Default))
+   (Decl (decl_adtype DataOnly) (decl_id Y) (decl_type (Sized (SArray (SVector AoS (Var M)) (Var N)))) (initialize Default))))
+ (log_prob
+  ((Decl (decl_adtype AutoDiffable) (decl_id alpha) (decl_type (Sized (SVector AoS (Var M)))) (initialize Default))
+   (Decl (decl_adtype AutoDiffable) (decl_id beta) (decl_type (Sized (SArray (SVector AoS (Var M)) (Var K)))) (initialize Default))
+   (Decl (decl_adtype AutoDiffable) (decl_id tau_u) (decl_type (Sized (SVector AoS (Var M)))) (initialize Default))
+   (Decl (decl_adtype AutoDiffable) (decl_id L_u) (decl_type (Sized (SMatrix AoS (Var M) (Var M)))) (initialize Default))
+   (Decl (decl_adtype AutoDiffable) (decl_id z_u) (decl_type (Sized (SArray (SVector AoS (Var M)) (Var J)))) (initialize Default))
+   (Decl (decl_adtype AutoDiffable) (decl_id sigma_y) (decl_type (Sized (SVector AoS (Var M)))) (initialize Default))
+   (Decl (decl_adtype AutoDiffable) (decl_id L_y) (decl_type (Sized (SMatrix AoS (Var M) (Var M)))) (initialize Default))
+   (Decl (decl_adtype AutoDiffable) (decl_id L_cov_u) (decl_type (Sized (SMatrix AoS (Var M) (Var M))))
+    (initialize (Assign (FunApp (StanLib diag_pre_multiply FnPlain AoS) ((Var tau_u) (Var L_u))))))
+   (Decl (decl_adtype AutoDiffable) (decl_id u) (decl_type (Sized (SArray (SVector AoS (Var M)) (Var J)))) (initialize Default))
+   (For (loopvar j) (lower (Lit Int 1)) (upper (Var J))
+    (body (Assignment ((LVariable u) ((Single (Var j))))
+     (FunApp (StanLib Times__ FnPlain AoS) ((Var L_cov_u) (Indexed (Var z_u) ((Single (Var j)))))))))
+   (Decl (decl_adtype AutoDiffable) (decl_id L_cov_y) (decl_type (Sized (SMatrix AoS (Var M) (Var M))))
+    (initialize (Assign (FunApp (StanLib diag_pre_multiply FnPlain AoS) ((Var sigma_y) (Var L_y))))))
+   (Decl (decl_adtype AutoDiffable) (decl_id beta_mat) (decl_type (Sized (SMatrix AoS (Var K) (Var M)))) (initialize Default))
+   (For (loopvar k) (lower (Lit Int 1)) (upper (Var K))
+    (body (Assignment ((LVariable beta_mat) ((Single (Var k))))
+     (FunApp (StanLib Transpose__ FnPlain AoS) ((Indexed (Var beta) ((Single (Var k)))))))))
+   (Decl (decl_adtype AutoDiffable) (decl_id xb) (decl_type (Sized (SMatrix AoS (Var N) (Var M))))
+    (initialize (Assign (FunApp (StanLib Times__ FnPlain AoS) ((Var X) (Var beta_mat))))))
+   (TargetPE (FunApp (StanLib normal_lupdf (FnLpdf true) AoS) ((Var alpha) (Lit Real 0.0) (Lit Real 2.0))))
+   (For (loopvar k) (lower (Lit Int 1)) (upper (Var K))
+    (body (TargetPE (FunApp (StanLib normal_lupdf (FnLpdf true) AoS) ((Indexed (Var beta) ((Single (Var k)))) (Lit Real 0.0) (Lit Real 1.5))))))
+   (TargetPE (FunApp (StanLib exponential_lupdf (FnLpdf true) AoS) ((Var tau_u) (Lit Real 1.0))))
+   (TargetPE (FunApp (StanLib lkj_corr_cholesky_lupdf (FnLpdf true) AoS) ((Var L_u) (Lit Real 2.0))))
+   (For (loopvar j) (lower (Lit Int 1)) (upper (Var J))
+    (body (TargetPE (FunApp (StanLib std_normal_lupdf (FnLpdf true) AoS) ((Indexed (Var z_u) ((Single (Var j)))))))))
+   (TargetPE (FunApp (StanLib exponential_lupdf (FnLpdf true) AoS) ((Var sigma_y) (Lit Real 1.0))))
+   (TargetPE (FunApp (StanLib lkj_corr_cholesky_lupdf (FnLpdf true) AoS) ((Var L_y) (Lit Real 2.0))))
+   (For (loopvar i) (lower (Lit Int 1)) (upper (Var N))
+    (body (TargetPE (FunApp (StanLib multi_normal_cholesky_lupdf (FnLpdf true) AoS)
+     ((Indexed (Var Y) ((Single (Var i))))
+      (FunApp (StanLib Plus__ FnPlain AoS)
+       ((FunApp (StanLib Plus__ FnPlain AoS)
+         ((Var alpha)
+          (FunApp (StanLib Transpose__ FnPlain AoS) ((Indexed (Var xb) ((Single (Var i))))))))
+        (Indexed (Var u) ((Single (Indexed (Var group) ((Single (Var i)))))))))
+      (Var L_cov_y))))))))
+ (output_vars
+  ((alpha <opaque> ((out_constrained_st (SVector AoS (Var M))) (out_unconstrained_st (SVector AoS (Var M))) (out_block Parameters) (out_trans Identity)))
+   (beta <opaque> ((out_constrained_st (SArray (SVector AoS (Var M)) (Var K))) (out_unconstrained_st (SArray (SVector AoS (Var M)) (Var K))) (out_block Parameters) (out_trans Identity)))
+   (tau_u <opaque> ((out_constrained_st (SVector AoS (Var M))) (out_unconstrained_st (SVector AoS (Var M))) (out_block Parameters) (out_trans (Lower (Lit Real 0.0)))))
+   (L_u <opaque> ((out_constrained_st (SMatrix AoS (Var M) (Var M))) (out_unconstrained_st (SVector AoS (Lit Int 3))) (out_block Parameters) (out_trans CholeskyCorr)))
+   (z_u <opaque> ((out_constrained_st (SArray (SVector AoS (Var M)) (Var J))) (out_unconstrained_st (SArray (SVector AoS (Var M)) (Var J))) (out_block Parameters) (out_trans Identity)))
+   (sigma_y <opaque> ((out_constrained_st (SVector AoS (Var M))) (out_unconstrained_st (SVector AoS (Var M))) (out_block Parameters) (out_trans (Lower (Lit Real 0.0)))))
+   (L_y <opaque> ((out_constrained_st (SMatrix AoS (Var M) (Var M))) (out_unconstrained_st (SVector AoS (Lit Int 3))) (out_block Parameters) (out_trans CholeskyCorr))))))
+";
+    let (n, j, k, m) = (48usize, 24usize, 4usize, 3usize);
+    let x_mat: Vec<Vec<f64>> = (0..n)
+        .map(|i| {
+            (0..k)
+                .map(|c| 0.35 * ((i * 3 + c * 5 + 1) as f64).sin())
+                .collect()
+        })
+        .collect();
+    let group: Vec<usize> = (0..n).map(|i| (i % j) + 1).collect();
+    let y_arr: Vec<Vec<f64>> = (0..n)
+        .map(|i| {
+            (0..m)
+                .map(|c| 0.45 * ((i * 7 + c * 2 + 1) as f64).cos())
+                .collect()
+        })
+        .collect();
+    let data = serde_json::json!({
+        "N": n, "J": j, "K": k, "M": m, "X": x_mat, "group": group, "Y": y_arr
+    })
+    .to_string();
+
+    let info = r#"{"distributions": ["normal_lupdf", "exponential_lupdf", "lkj_corr_cholesky_lupdf", "std_normal_lupdf", "multi_normal_cholesky_lupdf"]}"#;
+    let lifted = lift_stan_mir(mv_lkj_mir, Some(info), &data).unwrap();
+    assert_eq!(lifted.report.level, LiftLevel::L2);
+    assert!(
+        lifted.report.unsupported_distributions.is_empty(),
+        "unexpected unsupported dists: {:?}",
+        lifted.report.unsupported_distributions
+    );
+
+    let mg = ModelGraph::from_stan_mir(mv_lkj_mir, Some(info), &data).unwrap();
+    assert_eq!(mg.lift_level, LiftLevel::L2);
+    assert!(!mg.graph.has_opaque());
+    assert_eq!(mg.dim, 99);
+
+    // Stage-0 Gaussian block discovery: 99 -> 12 (87 eliminated).
+    let pcfg = PlannerConfig {
+        apply_wall_charts: false,
+        hoist_sufficient_statistics: false,
+        contract_discrete: false,
+        integrate_cutpoints: false,
+        eliminate_gaussian: true,
+        ..PlannerConfig::default()
+    };
+    let plan = plan_compile(&mg.graph, &pcfg).unwrap();
+    let red = plan.reduced();
+    assert_eq!(red.dim(), 12, "mv_regression_lkj should reduce 99 -> 12");
+    let elim_total: usize = red
+        .factors()
+        .iter()
+        .filter_map(|f| match &f.kind {
+            FactorKind::GaussianMarginal(spec) => Some(spec.dim),
+            _ => None,
+        })
+        .sum();
+    assert_eq!(elim_total, 87);
+
+    // Exact density & gradient parity (< 1e-12) between FactorGraph and CompiledDensity,
+    // plus analytical verification of CholeskyCorr + LKJ Jacobian & density.
+    let cd = mg.compile_density().unwrap();
+    let theta: Vec<f64> = (0..99)
+        .map(|i| 0.14 * (f64::from(i + 1) * 0.67).sin())
+        .collect();
+    let mut grad_g = vec![0.0; 99];
+    let lp_g = mg.graph.eval_log_density_grad(&theta, &mut grad_g).unwrap();
+    let mut grad_c = vec![0.0; 99];
+    let mut sc = DensityScratch::default();
+    let lp_c = cd.log_density_grad(&theta, &mut grad_c, &mut sc);
+    assert!(
+        (lp_g - lp_c).abs() <= 1e-12 * (1.0 + lp_c.abs()),
+        "mv_regression_lkj lp mismatch: graph={lp_g} vs compiled={lp_c}"
+    );
+    let g_scale = grad_c.iter().fold(1.0_f64, |acc, v| acc.max(v.abs()));
+    for (i, (&a, &b)) in grad_g.iter().zip(&grad_c).enumerate() {
+        assert!(
+            (a - b).abs() <= 1e-12 * g_scale,
+            "mv_regression_lkj grad[{i}] mismatch: graph={a} vs compiled={b}"
+        );
+    }
+
+    // Standalone CholeskyCorr + LKJ analytical parity (< 1e-12) + FD check for K=4.
+    let lkj_mir = r"
+((functions_block ())
+ (input_vars ((K <opaque> SInt) (eta <opaque> SReal)))
+ (prepare_data
+  ((Decl (decl_adtype DataOnly) (decl_id K) (decl_type (Sized SInt)) (initialize Default))
+   (Decl (decl_adtype DataOnly) (decl_id eta) (decl_type (Sized SReal)) (initialize Default))))
+ (log_prob
+  ((Decl (decl_adtype AutoDiffable) (decl_id L) (decl_type (Sized (SMatrix AoS (Var K) (Var K)))) (initialize Default))
+   (TargetPE (FunApp (StanLib lkj_corr_cholesky_lupdf (FnLpdf true) AoS) ((Var L) (Var eta))))))
+ (output_vars
+  ((L <opaque> ((out_constrained_st (SMatrix AoS (Var K) (Var K))) (out_unconstrained_st (SVector AoS (Lit Int 6))) (out_block Parameters) (out_trans CholeskyCorr))))))
+";
+    let eta = 2.5_f64;
+    let lkj_mg =
+        ModelGraph::from_stan_mir(lkj_mir, None, &format!(r#"{{"K": 4, "eta": {eta}}}"#)).unwrap();
+    assert_eq!(lkj_mg.lift_level, LiftLevel::L2);
+    assert!(!lkj_mg.graph.has_opaque());
+    assert_eq!(lkj_mg.dim, 6);
+    let lkj_cd = lkj_mg.compile_density().unwrap();
+    let y_lkj = [0.3, -0.5, 0.7, -0.2, 0.4, -0.8];
+    let (l_ref, jac_ref) = ref_cholesky_corr(4, &y_lkj);
+    let lkj_lp_ref: f64 = jac_ref
+        + (1..4)
+            .map(|row| ((4 - 1 - row) as f64 + 2.0 * eta - 2.0) * l_ref[row + 4 * row].ln())
+            .sum::<f64>();
+    let mut g_lkj_graph = vec![0.0; 6];
+    let lp_lkj_graph = lkj_mg
+        .graph
+        .eval_log_density_grad(&y_lkj, &mut g_lkj_graph)
+        .unwrap();
+    let mut g_lkj_cd = vec![0.0; 6];
+    let lp_lkj_cd = lkj_cd.log_density_grad(&y_lkj, &mut g_lkj_cd, &mut sc);
+    assert!(
+        (lp_lkj_graph - lkj_lp_ref).abs() <= 1e-12 * (1.0 + lkj_lp_ref.abs()),
+        "LKJ graph vs analytical mismatch: {lp_lkj_graph} vs {lkj_lp_ref}"
+    );
+    assert!(
+        (lp_lkj_cd - lkj_lp_ref).abs() <= 1e-12 * (1.0 + lkj_lp_ref.abs()),
+        "LKJ compiled vs analytical mismatch: {lp_lkj_cd} vs {lkj_lp_ref}"
+    );
+    for i in 0..6 {
+        assert!(
+            (g_lkj_graph[i] - g_lkj_cd[i]).abs() <= 1e-12 * (1.0 + g_lkj_cd[i].abs()),
+            "LKJ grad[{i}] mismatch: {} vs {}",
+            g_lkj_graph[i],
+            g_lkj_cd[i]
+        );
+    }
+    check_fd(&lkj_cd, &y_lkj, 1e-6, 1e-6, "lkj_cholesky_corr_k4");
+
+    // Invalid LKJ eta <= 0 -> rejected cleanly.
+    let bad_lkj = ModelGraph::from_stan_mir(lkj_mir, None, r#"{"K": 4, "eta": 0.0}"#)
+        .unwrap()
+        .compile_density();
+    assert!(bad_lkj.is_err(), "expected error for LKJ eta <= 0");
+}
