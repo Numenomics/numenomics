@@ -23,6 +23,11 @@ This document defines two contracts for the Numenomics Julia PPL bindings:
 | `numenomics_ppl_sample` | `numenomics_lower::sample_posterior` + `NumFit::from_sample_result` | Certify and sample via Cascade/NUTS, returning a `numfit/v1` JSON artifact. |
 | `numenomics_ppl_import_stan` | `numenomics_stan_import::import_stan` | Translate supported Stan/`brms` `.stan` models into canonical `.num`. |
 | `numenomics_ppl_log_density` | `numenomics_ref::RefInterpreter::eval_log_density` | Evaluate exact joint constrained log-density `log p(θ, y)` for live parity verification. |
+| `numenomics_ppl_loo` | `numenomics_lower::compute_loo` | Compute Hurwitz-Zeta debiased PSIS-LOO-CV and WAIC diagnostics from a `numfit/v1` artifact. |
+| `numenomics_ppl_loo_compare` | `numenomics_lower::loo_compare` + `numenomics_lower::stacking_weights` | Rank models by paired `elpd_diff` and compute Yao et al. (2018) Bayesian stacking weights. |
+| `numenomics_ppl_priorsense` | `numenomics_lower::power_scale_sensitivity` | Compute Kallioinen et al. (2024) power-scaling prior and likelihood sensitivity diagnostics. |
+| `numenomics_ppl_predict` | `numenomics_lower::predict_with_kind` | Evaluate out-of-sample `linpred`, `epred`, and `predict` draws from a `numfit/v1` artifact. |
+| `numenomics_ppl_sbc` | `numenomics_lower::run_sbc` / `numenomics_lower::run_posterior_sbc` | Run Prior, Primed-Prior, and data-conditioned Posterior Simulation-Based Calibration. |
 | `numenomics_ppl_string_free` | `CString::from_raw` | Free any `char *` allocated by `numenomics_ppl_*`. |
 
 ### 2. Memory Safety, Ownership & Panic Boundaries

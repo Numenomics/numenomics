@@ -18,11 +18,12 @@ use numenomics_cert::{
     RULE_NON_CENTER,
 };
 use numenomics_lower::{
-    NumFit, SampleConfig, audit_plan, replay_plan_certificates, sample_posterior,
+    LooResult, NumFit, PosteriorSbcConfig, PredictData, PredictKind, SampleConfig, SbcConfig,
+    SbcMode, audit_plan, compute_loo, loo_compare, parse_bound_data_str, parse_named_loos_str,
+    power_scale_sensitivity, predict_with_kind, replay_plan_certificates, run_posterior_sbc,
+    run_sbc, sample_posterior, stacking_weights,
 };
-use numenomics_model::{
-    DecisionStatus, DimId, Dtype, Model, Outcome, Size, Support, VarDecl, VarKind,
-};
+use numenomics_model::{DecisionStatus, DimId, Model, Outcome, Size, Support, VarDecl, VarKind};
 use numenomics_passes::{BoundData, CompileOptions, ReducedPosterior, compile_plan};
 use numenomics_ref::{DataEnv, ParamEnv, RefInterpreter};
 use numenomics_stan_import::import_stan;
@@ -170,85 +171,47 @@ fn parse_bound_data(data_json: &str, model: &Model) -> Result<BoundData, String>
     if trimmed.is_empty() {
         return Ok(BoundData::new());
     }
+    parse_bound_data_str(trimmed, model)
+}
+
+fn parse_primed_bounds(json: &str) -> Result<BTreeMap<String, (f64, f64)>, String> {
+    let mut bounds = BTreeMap::new();
+    let trimmed = json.trim();
+    if trimmed.is_empty() || trimmed == "null" {
+        return Ok(bounds);
+    }
     let val: Value =
-        serde_json::from_str(trimmed).map_err(|e| format!("invalid data JSON: {e}"))?;
-    let obj = val
-        .as_object()
-        .ok_or_else(|| "JSON data root must be an object".to_owned())?;
-    let mut bound = BoundData::new();
-
-    if let Some(dims_val) = obj.get("dims") {
-        let dims_obj = dims_val
-            .as_object()
-            .ok_or_else(|| "JSON field `dims` must be an object".to_owned())?;
-        for (k, v) in dims_obj {
-            let n = v
-                .as_u64()
-                .ok_or_else(|| format!("expected non-negative integer for `dims.{k}`"))?;
-            let size =
-                usize::try_from(n).map_err(|_| format!("integer overflow for `dims.{k}`"))?;
-            bound.dim_sizes.insert(k.clone(), size);
-        }
+        serde_json::from_str(trimmed).map_err(|e| format!("invalid primed_bounds JSON: {e}"))?;
+    if val.is_null() {
+        return Ok(bounds);
     }
-
-    for (key, item) in obj {
-        if key == "dims" {
-            continue;
+    let obj = val.as_object().ok_or_else(|| {
+        "primed_bounds JSON must be an object mapping param -> [lo, hi]".to_owned()
+    })?;
+    for (param, entry) in obj {
+        let arr = entry
+            .as_array()
+            .ok_or_else(|| format!("primed_bounds.{param} must be a 2-element array [lo, hi]"))?;
+        if arr.len() != 2 {
+            return Err(format!(
+                "primed_bounds.{param} must have exactly 2 elements [lo, hi], got {}",
+                arr.len()
+            ));
         }
-        let is_int_or_bool = model
-            .var_by_name(key)
-            .is_some_and(|v| matches!(v.ty.dtype, Dtype::Int | Dtype::Bool | Dtype::Index(_)));
-        let is_dyn_dim = model.dims.iter().any(|d| match &d.size {
-            Size::Dynamic(dn) => dn == key || d.name == *key,
-            Size::Static(_) => false,
-        });
-
-        match item {
-            Value::Array(_) => {
-                if is_int_or_bool {
-                    let mut ints = Vec::new();
-                    flatten_json_ints(item, key, &mut ints)?;
-                    bound.ints.insert(key.clone(), ints);
-                } else {
-                    let mut reals = Vec::new();
-                    flatten_json_reals(item, key, &mut reals)?;
-                    bound.reals.insert(key.clone(), reals);
-                }
-            }
-            Value::Number(_) => {
-                if is_dyn_dim && model.var_by_name(key).is_none() {
-                    let n = item
-                        .as_u64()
-                        .ok_or_else(|| format!("expected non-negative integer for `{key}`"))?;
-                    let size =
-                        usize::try_from(n).map_err(|_| format!("integer overflow for `{key}`"))?;
-                    bound.dim_sizes.insert(key.clone(), size);
-                } else if is_int_or_bool {
-                    let v = item
-                        .as_i64()
-                        .ok_or_else(|| format!("expected integer for `{key}`"))?;
-                    bound.ints.insert(key.clone(), vec![v]);
-                } else {
-                    let f = item
-                        .as_f64()
-                        .ok_or_else(|| format!("expected number for `{key}`"))?;
-                    if !f.is_finite() {
-                        return Err(format!("non-finite number for `{key}`"));
-                    }
-                    bound.reals.insert(key.clone(), vec![f]);
-                }
-            }
-            Value::Bool(b) => {
-                bound.ints.insert(key.clone(), vec![i64::from(*b)]);
-            }
-            other => {
-                return Err(format!(
-                    "unsupported JSON value for `{key}`: expected number, bool, or array, got {other}"
-                ));
-            }
+        let lo = arr[0]
+            .as_f64()
+            .ok_or_else(|| format!("primed_bounds.{param}[0] must be a finite number"))?;
+        let hi = arr[1]
+            .as_f64()
+            .ok_or_else(|| format!("primed_bounds.{param}[1] must be a finite number"))?;
+        if !(lo.is_finite() && hi.is_finite() && lo < hi) {
+            return Err(format!(
+                "primed_bounds.{param} must be finite with lo < hi, got [{lo}, {hi}]"
+            ));
         }
+        bounds.insert(param.clone(), (lo, hi));
     }
-    Ok(bound)
+    Ok(bounds)
 }
 
 fn parse_param_env(params_json: &str, model: &Model) -> Result<ParamEnv, String> {
@@ -972,5 +935,469 @@ pub unsafe extern "C" fn numenomics_ppl_log_density(
             NUMENOMICS_ERR_PANIC,
             "panic in numenomics_ppl_log_density",
         )
+    })
+}
+
+/// Compute PSIS-LOO-CV and WAIC diagnostics from a serialized `numfit/v1` artifact and data JSON
+/// via `numenomics_lower::compute_loo`.
+///
+/// # Safety
+/// - `fit_json` must be a valid non-null NUL-terminated UTF-8 JSON string (`numfit/v1`).
+/// - `data_json` must be null or a valid NUL-terminated UTF-8 JSON string.
+/// - `out_json` must be a valid non-null writable pointer.
+/// - `out_err` must be null or a valid writable pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn numenomics_ppl_loo(
+    fit_json: *const c_char,
+    data_json: *const c_char,
+    out_json: *mut *mut c_char,
+    out_err: *mut *mut NumenomicsError,
+) -> c_int {
+    clear_out_err(out_err);
+    clear_out_json(out_json);
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        if out_json.is_null() {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_NULL_POINTER,
+                "required `out_json` pointer is null in numenomics_ppl_loo",
+            );
+        }
+        // SAFETY: Caller passes valid NUL-terminated C strings per header contract.
+        let fit_str = match unsafe { read_required_str(fit_json, "fit_json") } {
+            Ok(s) => s,
+            Err((code, msg)) => return write_error(out_err, code, msg),
+        };
+        // SAFETY: `data_json` is nullable or valid NUL-terminated UTF-8.
+        let data_str = match unsafe { read_optional_str(data_json, "data_json") } {
+            Ok(s) => s.unwrap_or("{}"),
+            Err((code, msg)) => return write_error(out_err, code, msg),
+        };
+
+        let fit = match NumFit::from_json_str(fit_str) {
+            Ok(f) => f,
+            Err(e) => return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, e),
+        };
+        let m = match compile_source(
+            &fit.num_source,
+            &ModuleRegistry::new(),
+            Some(&fit.model_name),
+        ) {
+            Ok(m) => m,
+            Err(e) => return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, e.to_string()),
+        };
+        let bound = match parse_bound_data(data_str, &m) {
+            Ok(b) => b,
+            Err(e) => return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, e),
+        };
+        let loo = match compute_loo(&fit, &bound) {
+            Ok(r) => r,
+            Err(e) => return write_error(out_err, NUMENOMICS_ERR_ORACLE_EVAL, e),
+        };
+        match serde_json::to_string(&loo) {
+            Ok(s) => write_raw_json_string(s, out_json, out_err),
+            Err(e) => write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, e.to_string()),
+        }
+    }));
+    res.unwrap_or_else(|_| {
+        write_error(out_err, NUMENOMICS_ERR_PANIC, "panic in numenomics_ppl_loo")
+    })
+}
+
+/// Compare multiple PSIS-LOO results and compute Yao et al. (2018) Bayesian stacking weights
+/// via `numenomics_lower::loo_compare` and `numenomics_lower::stacking_weights`.
+///
+/// # Safety
+/// - `named_loos_json` must be a valid non-null NUL-terminated UTF-8 JSON string (either a JSON
+///   object `{"m1": {...}, ...}` or an array `[{"name": "m1", "loo": {...}}, ...]`).
+/// - `out_json` must be a valid non-null writable pointer.
+/// - `out_err` must be null or a valid writable pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn numenomics_ppl_loo_compare(
+    named_loos_json: *const c_char,
+    out_json: *mut *mut c_char,
+    out_err: *mut *mut NumenomicsError,
+) -> c_int {
+    clear_out_err(out_err);
+    clear_out_json(out_json);
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        if out_json.is_null() {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_NULL_POINTER,
+                "required `out_json` pointer is null in numenomics_ppl_loo_compare",
+            );
+        }
+        // SAFETY: Caller passes a valid NUL-terminated C string per header contract.
+        let loos_str = match unsafe { read_required_str(named_loos_json, "named_loos_json") } {
+            Ok(s) => s,
+            Err((code, msg)) => return write_error(out_err, code, msg),
+        };
+
+        let named = match parse_named_loos_str(loos_str) {
+            Ok(n) => n,
+            Err(e) => return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, e),
+        };
+        let compare_refs: Vec<(&str, &LooResult)> = named
+            .iter()
+            .map(|(name, res)| (name.as_str(), res))
+            .collect();
+        let loo_refs: Vec<&LooResult> = named.iter().map(|(_, res)| res).collect();
+        let comparison = match loo_compare(&compare_refs) {
+            Ok(c) => c,
+            Err(e) => return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, e),
+        };
+        let weights = match stacking_weights(&loo_refs) {
+            Ok(w) => w,
+            Err(e) => return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, e),
+        };
+        let weight_map: BTreeMap<String, f64> = named
+            .iter()
+            .zip(weights)
+            .map(|((name, _), w)| (name.clone(), w))
+            .collect();
+        let doc = json!({
+            "comparison": comparison,
+            "stacking_weights": weight_map,
+        });
+        match serde_json::to_string(&doc) {
+            Ok(s) => write_raw_json_string(s, out_json, out_err),
+            Err(e) => write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, e.to_string()),
+        }
+    }));
+    res.unwrap_or_else(|_| {
+        write_error(
+            out_err,
+            NUMENOMICS_ERR_PANIC,
+            "panic in numenomics_ppl_loo_compare",
+        )
+    })
+}
+
+/// Compute Kallioinen et al. (2024) `priorsense` power-scaling prior/likelihood sensitivity
+/// diagnostics via `numenomics_lower::power_scale_sensitivity`.
+///
+/// # Safety
+/// - `fit_json` must be a valid non-null NUL-terminated UTF-8 JSON string (`numfit/v1`).
+/// - `data_json` must be null or a valid NUL-terminated UTF-8 JSON string.
+/// - `out_json` must be a valid non-null writable pointer.
+/// - `out_err` must be null or a valid writable pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn numenomics_ppl_priorsense(
+    fit_json: *const c_char,
+    data_json: *const c_char,
+    alpha: f64,
+    out_json: *mut *mut c_char,
+    out_err: *mut *mut NumenomicsError,
+) -> c_int {
+    clear_out_err(out_err);
+    clear_out_json(out_json);
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        if out_json.is_null() {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_NULL_POINTER,
+                "required `out_json` pointer is null in numenomics_ppl_priorsense",
+            );
+        }
+        if !alpha.is_finite() || alpha <= 1.0 {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_INVALID_ARG,
+                format!("power-scaling exponent `alpha` must be finite and > 1.0, got {alpha}"),
+            );
+        }
+        // SAFETY: Caller passes valid NUL-terminated C strings per header contract.
+        let fit_str = match unsafe { read_required_str(fit_json, "fit_json") } {
+            Ok(s) => s,
+            Err((code, msg)) => return write_error(out_err, code, msg),
+        };
+        // SAFETY: `data_json` is nullable or valid NUL-terminated UTF-8.
+        let data_str = match unsafe { read_optional_str(data_json, "data_json") } {
+            Ok(s) => s.unwrap_or("{}"),
+            Err((code, msg)) => return write_error(out_err, code, msg),
+        };
+
+        let fit = match NumFit::from_json_str(fit_str) {
+            Ok(f) => f,
+            Err(e) => return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, e),
+        };
+        let m = match compile_source(
+            &fit.num_source,
+            &ModuleRegistry::new(),
+            Some(&fit.model_name),
+        ) {
+            Ok(m) => m,
+            Err(e) => return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, e.to_string()),
+        };
+        let bound = match parse_bound_data(data_str, &m) {
+            Ok(b) => b,
+            Err(e) => return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, e),
+        };
+        let ps = match power_scale_sensitivity(&fit, &bound, alpha) {
+            Ok(r) => r,
+            Err(e) => return write_error(out_err, NUMENOMICS_ERR_ORACLE_EVAL, e),
+        };
+        match serde_json::to_string(&ps) {
+            Ok(s) => write_raw_json_string(s, out_json, out_err),
+            Err(e) => write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, e.to_string()),
+        }
+    }));
+    res.unwrap_or_else(|_| {
+        write_error(
+            out_err,
+            NUMENOMICS_ERR_PANIC,
+            "panic in numenomics_ppl_priorsense",
+        )
+    })
+}
+
+/// Evaluate out-of-sample posterior predictions (`linpred`, `epred`, or `predict`) from a
+/// serialized `numfit/v1` artifact via `numenomics_lower::predict_with_kind`.
+///
+/// # Safety
+/// - `fit_json` must be a valid non-null NUL-terminated UTF-8 JSON string (`numfit/v1`).
+/// - `newdata_json` and `kind` must be null or valid NUL-terminated UTF-8 C strings.
+/// - `out_json` must be a valid non-null writable pointer.
+/// - `out_err` must be null or a valid writable pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn numenomics_ppl_predict(
+    fit_json: *const c_char,
+    newdata_json: *const c_char,
+    allow_new_levels: c_int,
+    seed: u64,
+    kind: *const c_char,
+    out_json: *mut *mut c_char,
+    out_err: *mut *mut NumenomicsError,
+) -> c_int {
+    clear_out_err(out_err);
+    clear_out_json(out_json);
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        if out_json.is_null() {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_NULL_POINTER,
+                "required `out_json` pointer is null in numenomics_ppl_predict",
+            );
+        }
+        // SAFETY: Caller passes valid NUL-terminated C strings per header contract.
+        let fit_str = match unsafe { read_required_str(fit_json, "fit_json") } {
+            Ok(s) => s,
+            Err((code, msg)) => return write_error(out_err, code, msg),
+        };
+        // SAFETY: `newdata_json` is nullable or valid NUL-terminated UTF-8.
+        let newdata_raw = match unsafe { read_optional_str(newdata_json, "newdata_json") } {
+            Ok(s) => s.unwrap_or("{}"),
+            Err((code, msg)) => return write_error(out_err, code, msg),
+        };
+        // SAFETY: `kind` is nullable or valid NUL-terminated UTF-8.
+        let kind_str = match unsafe { read_optional_str(kind, "kind") } {
+            Ok(s) => s.unwrap_or("predict"),
+            Err((code, msg)) => return write_error(out_err, code, msg),
+        };
+
+        let pred_kind = match PredictKind::parse(kind_str) {
+            Ok(k) => k,
+            Err(e) => return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, e),
+        };
+        let fit = match NumFit::from_json_str(fit_str) {
+            Ok(f) => f,
+            Err(e) => return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, e),
+        };
+        let m = match compile_source(
+            &fit.num_source,
+            &ModuleRegistry::new(),
+            Some(&fit.model_name),
+        ) {
+            Ok(m) => m,
+            Err(e) => return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, e.to_string()),
+        };
+        let newdata_str = if newdata_raw.trim().is_empty() {
+            "{}"
+        } else {
+            newdata_raw
+        };
+        let mut newdata = match PredictData::from_json_str(newdata_str, &m) {
+            Ok(d) => d,
+            Err(e) => return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, e),
+        };
+        newdata.allow_new_levels = allow_new_levels != 0;
+        let pred = match predict_with_kind(&fit, &newdata, pred_kind, seed) {
+            Ok(p) => p,
+            Err(e) => return write_error(out_err, NUMENOMICS_ERR_ORACLE_EVAL, e),
+        };
+        match serde_json::to_string(&pred) {
+            Ok(s) => write_raw_json_string(s, out_json, out_err),
+            Err(e) => write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, e.to_string()),
+        }
+    }));
+    res.unwrap_or_else(|_| {
+        write_error(
+            out_err,
+            NUMENOMICS_ERR_PANIC,
+            "panic in numenomics_ppl_predict",
+        )
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_ppl_sbc_impl(
+    src: &str,
+    data_str: &str,
+    model: Option<&str>,
+    sims: usize,
+    chains: usize,
+    warmup: usize,
+    draws: usize,
+    seed: u64,
+    primed_raw: Option<&str>,
+    mode_str: &str,
+) -> Result<String, (c_int, String)> {
+    let sbc_mode = if mode_str.eq_ignore_ascii_case("prior") {
+        SbcMode::Prior
+    } else if mode_str.eq_ignore_ascii_case("posterior") {
+        SbcMode::Posterior
+    } else {
+        return Err((
+            NUMENOMICS_ERR_INVALID_ARG,
+            format!("invalid SBC mode `{mode_str}`; expected \"prior\" or \"posterior\""),
+        ));
+    };
+
+    let m = compile_source(src, &ModuleRegistry::new(), model)
+        .map_err(|e| (NUMENOMICS_ERR_INVALID_ARG, e.to_string()))?;
+    let bound = parse_bound_data(data_str, &m).map_err(|e| (NUMENOMICS_ERR_INVALID_ARG, e))?;
+    let primed_bounds = match primed_raw {
+        Some(raw) => parse_primed_bounds(raw).map_err(|e| (NUMENOMICS_ERR_INVALID_ARG, e))?,
+        None => BTreeMap::new(),
+    };
+    let sample = SampleConfig {
+        n_chains: chains,
+        n_warmup: warmup,
+        n_draws: draws,
+        seed,
+    };
+    let report = match sbc_mode {
+        SbcMode::Prior => {
+            let cfg = SbcConfig {
+                n_sims: sims,
+                sample,
+                primed_bounds,
+                ..SbcConfig::default()
+            };
+            run_sbc(&m, &bound, &cfg).map_err(|e| (NUMENOMICS_ERR_ORACLE_EVAL, e))?
+        }
+        SbcMode::Posterior => {
+            if !primed_bounds.is_empty() {
+                return Err((
+                    NUMENOMICS_ERR_INVALID_ARG,
+                    "primed_bounds is only supported in prior SBC mode (mode = \"prior\")"
+                        .to_owned(),
+                ));
+            }
+            let post_cfg = PosteriorSbcConfig {
+                n_sims: sims,
+                baseline_sample: sample.clone(),
+                refit_sample: sample,
+                ..PosteriorSbcConfig::default()
+            };
+            run_posterior_sbc(&m, &bound, &post_cfg).map_err(|e| (NUMENOMICS_ERR_ORACLE_EVAL, e))?
+        }
+    };
+    serde_json::to_string(&report).map_err(|e| (NUMENOMICS_ERR_INVALID_ARG, e.to_string()))
+}
+
+/// Run Simulation-Based Calibration (Talts / Säilynoja / Modrák + Primed-Prior & Posterior SBC)
+/// via `numenomics_lower::run_sbc` and `numenomics_lower::run_posterior_sbc`.
+///
+/// # Safety
+/// - `source` must be a valid non-null NUL-terminated UTF-8 `.num` source string.
+/// - `data_json`, `model_name`, `primed_bounds_json`, and `mode` must be null or valid
+///   NUL-terminated UTF-8 C strings.
+/// - `out_json` must be a valid non-null writable pointer.
+/// - `out_err` must be null or a valid writable pointer.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn numenomics_ppl_sbc(
+    source: *const c_char,
+    data_json: *const c_char,
+    model_name: *const c_char,
+    sims: usize,
+    chains: usize,
+    warmup: usize,
+    draws: usize,
+    seed: u64,
+    primed_bounds_json: *const c_char,
+    mode: *const c_char,
+    out_json: *mut *mut c_char,
+    out_err: *mut *mut NumenomicsError,
+) -> c_int {
+    clear_out_err(out_err);
+    clear_out_json(out_json);
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        if out_json.is_null() {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_NULL_POINTER,
+                "required `out_json` pointer is null in numenomics_ppl_sbc",
+            );
+        }
+        if sims == 0 {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_INVALID_ARG,
+                "`sims` must be >= 1 in numenomics_ppl_sbc",
+            );
+        }
+        if chains == 0 {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_INVALID_ARG,
+                "`chains` must be >= 1 in numenomics_ppl_sbc",
+            );
+        }
+        if draws == 0 {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_INVALID_ARG,
+                "`draws` must be >= 1 in numenomics_ppl_sbc",
+            );
+        }
+        // SAFETY: Caller passes valid NUL-terminated C strings per header contract.
+        let src = match unsafe { read_required_str(source, "source") } {
+            Ok(s) => s,
+            Err((code, msg)) => return write_error(out_err, code, msg),
+        };
+        // SAFETY: `data_json` is nullable or valid NUL-terminated UTF-8.
+        let data_str = match unsafe { read_optional_str(data_json, "data_json") } {
+            Ok(s) => s.unwrap_or("{}"),
+            Err((code, msg)) => return write_error(out_err, code, msg),
+        };
+        // SAFETY: `model_name` is nullable or valid NUL-terminated UTF-8.
+        let model = match unsafe { read_optional_str(model_name, "model_name") } {
+            Ok(m) => m,
+            Err((code, msg)) => return write_error(out_err, code, msg),
+        };
+        // SAFETY: `primed_bounds_json` is nullable or valid NUL-terminated UTF-8.
+        let primed_raw =
+            match unsafe { read_optional_str(primed_bounds_json, "primed_bounds_json") } {
+                Ok(p) => p,
+                Err((code, msg)) => return write_error(out_err, code, msg),
+            };
+        // SAFETY: `mode` is nullable or valid NUL-terminated UTF-8.
+        let mode_str = match unsafe { read_optional_str(mode, "mode") } {
+            Ok(s) => s.unwrap_or("prior"),
+            Err((code, msg)) => return write_error(out_err, code, msg),
+        };
+
+        match run_ppl_sbc_impl(
+            src, data_str, model, sims, chains, warmup, draws, seed, primed_raw, mode_str,
+        ) {
+            Ok(s) => write_raw_json_string(s, out_json, out_err),
+            Err((code, msg)) => write_error(out_err, code, msg),
+        }
+    }));
+    res.unwrap_or_else(|_| {
+        write_error(out_err, NUMENOMICS_ERR_PANIC, "panic in numenomics_ppl_sbc")
     })
 }

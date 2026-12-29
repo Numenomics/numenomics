@@ -190,6 +190,8 @@ function _ppl_normalize_value(v)
         return Dict{String, Any}(String(k) => _ppl_normalize_value(val) for (k, val) in v)
     elseif v isa NamedTuple
         return Dict{String, Any}(String(k) => _ppl_normalize_value(getfield(v, k)) for k in keys(v))
+    elseif v isa Tuple
+        return Any[_ppl_normalize_value(x) for x in v]
     elseif v isa LinearAlgebra.Cholesky
         # Extract lower triangular factor in row-major order
         L = Matrix{Float64}(v.L)
@@ -257,6 +259,8 @@ end
 function _parse_numfit(json_str::String)::NumFit
     obj = JSON3.read(json_str)
     schema_version = String(obj[:schema_version])
+    schema_version == "numfit/v1" ||
+        error("unsupported NumFit schema_version $(repr(schema_version)) (expected \"numfit/v1\")")
     model_name = String(obj[:model_name])
     model_hash = String(obj[:model_hash])
     num_source = String(obj[:num_source])
@@ -662,4 +666,377 @@ Evaluate the exact joint constrained log-density of a lowered [`TuringLoweringRe
 """
 function log_density_num(lowered::TuringLoweringResult, params)::Float64
     return log_density_num(lowered.num_source, lowered.data, params; model = lowered.model_name)
+end
+
+# ============================================================================
+# NumFit Persistence, Post-Fit Workflow Diagnostics, Prediction & SBC
+# ============================================================================
+
+"""
+    save_numfit(fit::NumFit, path::AbstractString) -> String
+
+Persist a [`NumFit`](@ref) (`numfit/v1` JSON artifact) to `path` and return `String(path)`.
+"""
+function save_numfit(fit::NumFit, path::AbstractString)::String
+    dest = String(path)
+    write(dest, fit.raw_json)
+    return dest
+end
+
+"""
+    load_numfit(path::AbstractString) -> NumFit
+
+Load and validate a persisted `numfit/v1` JSON artifact from `path`.
+"""
+function load_numfit(path::AbstractString)::NumFit
+    return _parse_numfit(read(String(path), String))
+end
+
+function _ppl_normalize_loo_value(v)
+    if v isa AbstractDict
+        return Dict{String, Any}(String(k) => _ppl_normalize_loo_value(val) for (k, val) in v)
+    elseif v isa NamedTuple
+        return Dict{String, Any}(String(k) => _ppl_normalize_loo_value(getfield(v, k)) for k in keys(v))
+    elseif v isa AbstractArray
+        return Any[_ppl_normalize_loo_value(x) for x in v]
+    elseif v isa Tuple
+        return Any[_ppl_normalize_loo_value(x) for x in v]
+    elseif v isa AbstractFloat && !isfinite(v)
+        return nothing
+    else
+        return v
+    end
+end
+
+function _ppl_encode_named_loos(named_loos)::String
+    if named_loos isa AbstractString
+        return String(named_loos)
+    elseif named_loos isa AbstractDict
+        return JSON3.write(Dict{String, Any}(String(k) => _ppl_normalize_loo_value(v) for (k, v) in named_loos))
+    elseif named_loos isa NamedTuple
+        return JSON3.write(Dict{String, Any}(String(k) => _ppl_normalize_loo_value(getfield(named_loos, k)) for k in keys(named_loos)))
+    elseif named_loos isa AbstractVector{<:Pair}
+        entries = [
+            Dict{String, Any}("name" => String(first(p)), "loo" => _ppl_normalize_loo_value(last(p)))
+            for p in named_loos
+        ]
+        return JSON3.write(entries)
+    elseif named_loos isa AbstractVector
+        return JSON3.write([_ppl_normalize_loo_value(x) for x in named_loos])
+    else
+        error(
+            "expected Dict, NamedTuple, Vector of Pair, Vector of Dict, or JSON string for named_loos; " *
+            "got $(typeof(named_loos))",
+        )
+    end
+end
+
+"""
+    loo_num(fit::NumFit, data=nothing) -> Dict{String, Any}
+
+Compute Hurwitz-Zeta debiased PSIS-LOO-CV and WAIC diagnostics for a [`NumFit`](@ref)
+artifact against `data`.
+"""
+function loo_num(fit::NumFit, data = nothing)::Dict{String, Any}
+    data_str = _ppl_encode_json(data)
+    out_ref = Ref{Ptr{Cchar}}(C_NULL)
+    err_ref = Ref{Ptr{Cvoid}}(C_NULL)
+    status = ccall(
+        _dlsym(:numenomics_ppl_loo),
+        Cint,
+        (Cstring, Cstring, Ref{Ptr{Cchar}}, Ref{Ptr{Cvoid}}),
+        fit.raw_json,
+        data_str,
+        out_ref,
+        err_ref,
+    )
+    _check_status(status, err_ref)
+    return _json_to_plain(JSON3.read(_ppl_take_json_string(out_ref)))
+end
+
+"""
+    loo_compare_num(named_loos) -> Dict{String, Any}
+
+Compare multiple [`loo_num`](@ref) results and compute Yao et al. (2018) Bayesian
+stacking weights.
+
+`named_loos` may be a `Dict` (`Dict("m1" => loo1, "m2" => loo2)`), a `NamedTuple`,
+a `Vector` of `Pair`s (`["m1" => loo1, "m2" => loo2]`), a `Vector` of
+`Dict("name" => ..., "loo" => ...)` entries, or a pre-encoded JSON string.
+
+Returns a `Dict{String, Any}` with `"comparison"` (ranked per-model rows) and
+`"stacking_weights"` (model name to simplex weight mapping).
+"""
+function loo_compare_num(named_loos)::Dict{String, Any}
+    payload = _ppl_encode_named_loos(named_loos)
+    out_ref = Ref{Ptr{Cchar}}(C_NULL)
+    err_ref = Ref{Ptr{Cvoid}}(C_NULL)
+    status = ccall(
+        _dlsym(:numenomics_ppl_loo_compare),
+        Cint,
+        (Cstring, Ref{Ptr{Cchar}}, Ref{Ptr{Cvoid}}),
+        payload,
+        out_ref,
+        err_ref,
+    )
+    _check_status(status, err_ref)
+    return _json_to_plain(JSON3.read(_ppl_take_json_string(out_ref)))
+end
+
+"""
+    priorsense_num(fit::NumFit, data=nothing; alpha=1.05) -> Dict{String, Any}
+
+Compute Kallioinen et al. (2024) power-scaling prior and likelihood sensitivity
+diagnostics for `fit` against `data` with exponent `alpha > 1.0`.
+"""
+function priorsense_num(
+    fit::NumFit,
+    data = nothing;
+    alpha::Real = 1.05,
+)::Dict{String, Any}
+    data_str = _ppl_encode_json(data)
+    out_ref = Ref{Ptr{Cchar}}(C_NULL)
+    err_ref = Ref{Ptr{Cvoid}}(C_NULL)
+    status = ccall(
+        _dlsym(:numenomics_ppl_priorsense),
+        Cint,
+        (Cstring, Cstring, Cdouble, Ref{Ptr{Cchar}}, Ref{Ptr{Cvoid}}),
+        fit.raw_json,
+        data_str,
+        Float64(alpha),
+        out_ref,
+        err_ref,
+    )
+    _check_status(status, err_ref)
+    return _json_to_plain(JSON3.read(_ppl_take_json_string(out_ref)))
+end
+
+"""
+    predict_num(fit::NumFit, newdata=nothing; allow_new_levels=true, seed=42, kind="predict") -> Dict{String, Any}
+
+Evaluate out-of-sample posterior predictions for `fit` on `newdata` at the requested
+scale `kind` (`"linpred"`, `"epred"`, or `"predict"`).
+
+When `allow_new_levels=true`, fresh random-effect draws are generated for unseen
+`Set`-dim group levels; when `false`, unseen group levels raise an error.
+"""
+function predict_num(
+    fit::NumFit,
+    newdata = nothing;
+    allow_new_levels::Bool = true,
+    seed::Integer = 42,
+    kind::AbstractString = "predict",
+)::Dict{String, Any}
+    newdata_str = _ppl_encode_json(newdata)
+    kind_str = String(kind)
+    out_ref = Ref{Ptr{Cchar}}(C_NULL)
+    err_ref = Ref{Ptr{Cvoid}}(C_NULL)
+    status = ccall(
+        _dlsym(:numenomics_ppl_predict),
+        Cint,
+        (Cstring, Cstring, Cint, UInt64, Cstring, Ref{Ptr{Cchar}}, Ref{Ptr{Cvoid}}),
+        fit.raw_json,
+        newdata_str,
+        Cint(allow_new_levels ? 1 : 0),
+        UInt64(seed),
+        kind_str,
+        out_ref,
+        err_ref,
+    )
+    _check_status(status, err_ref)
+    return _json_to_plain(JSON3.read(_ppl_take_json_string(out_ref)))
+end
+
+"""
+    posterior_linpred(fit::NumFit, newdata=nothing; allow_new_levels=true, seed=42) -> Dict{String, Any}
+
+Evaluate posterior linear-predictor draws on the link scale (`kind="linpred"`).
+"""
+function posterior_linpred(
+    fit::NumFit,
+    newdata = nothing;
+    allow_new_levels::Bool = true,
+    seed::Integer = 42,
+)::Dict{String, Any}
+    return predict_num(fit, newdata; allow_new_levels = allow_new_levels, seed = seed, kind = "linpred")
+end
+
+"""
+    posterior_epred(fit::NumFit, newdata=nothing; allow_new_levels=true, seed=42) -> Dict{String, Any}
+
+Evaluate expected posterior predictive draws on the response scale (`kind="epred"`).
+"""
+function posterior_epred(
+    fit::NumFit,
+    newdata = nothing;
+    allow_new_levels::Bool = true,
+    seed::Integer = 42,
+)::Dict{String, Any}
+    return predict_num(fit, newdata; allow_new_levels = allow_new_levels, seed = seed, kind = "epred")
+end
+
+"""
+    posterior_predict(fit::NumFit, newdata=nothing; allow_new_levels=true, seed=42) -> Dict{String, Any}
+
+Evaluate posterior predictive draws including observation noise (`kind="predict"`).
+"""
+function posterior_predict(
+    fit::NumFit,
+    newdata = nothing;
+    allow_new_levels::Bool = true,
+    seed::Integer = 42,
+)::Dict{String, Any}
+    return predict_num(fit, newdata; allow_new_levels = allow_new_levels, seed = seed, kind = "predict")
+end
+
+"""
+    sbc_num(source::AbstractString, data=nothing; model=nothing, sims=24, chains=2, warmup=80, draws=80, seed=42, primed_bounds=nothing, mode="prior") -> Dict{String, Any}
+
+Run Simulation-Based Calibration (Talts / Säilynoja / Modrák + Primed-Prior &
+Posterior SBC) over a `.num` model.
+
+- `mode`: `"prior"` (default) or data-conditioned `"posterior"` (Säilynoja et al. 2025).
+- `primed_bounds`: optional `Dict` or `NamedTuple` mapping parameter names to
+  2-element finite bounds `(lo, hi)` / `[lo, hi]` with `lo < hi` (supported in `"prior"` mode).
+"""
+function sbc_num(
+    source::AbstractString,
+    data = nothing;
+    model::Union{Nothing, AbstractString} = nothing,
+    sims::Integer = 24,
+    chains::Integer = 2,
+    warmup::Integer = 80,
+    draws::Integer = 80,
+    seed::Integer = 42,
+    primed_bounds = nothing,
+    mode::AbstractString = "prior",
+)::Dict{String, Any}
+    src = String(source)
+    data_str = _ppl_encode_json(data)
+    m_arg = _opt_cstr(model)
+    pb_arg = primed_bounds === nothing ? C_NULL : _ppl_encode_json(primed_bounds)
+    mode_str = String(mode)
+    out_ref = Ref{Ptr{Cchar}}(C_NULL)
+    err_ref = Ref{Ptr{Cvoid}}(C_NULL)
+    status = if m_arg === C_NULL && pb_arg === C_NULL
+        ccall(
+            _dlsym(:numenomics_ppl_sbc),
+            Cint,
+            (Cstring, Cstring, Ptr{Cchar}, Csize_t, Csize_t, Csize_t, Csize_t, UInt64, Ptr{Cchar}, Cstring, Ref{Ptr{Cchar}}, Ref{Ptr{Cvoid}}),
+            src,
+            data_str,
+            C_NULL,
+            Csize_t(sims),
+            Csize_t(chains),
+            Csize_t(warmup),
+            Csize_t(draws),
+            UInt64(seed),
+            C_NULL,
+            mode_str,
+            out_ref,
+            err_ref,
+        )
+    elseif m_arg === C_NULL
+        ccall(
+            _dlsym(:numenomics_ppl_sbc),
+            Cint,
+            (Cstring, Cstring, Ptr{Cchar}, Csize_t, Csize_t, Csize_t, Csize_t, UInt64, Cstring, Cstring, Ref{Ptr{Cchar}}, Ref{Ptr{Cvoid}}),
+            src,
+            data_str,
+            C_NULL,
+            Csize_t(sims),
+            Csize_t(chains),
+            Csize_t(warmup),
+            Csize_t(draws),
+            UInt64(seed),
+            pb_arg,
+            mode_str,
+            out_ref,
+            err_ref,
+        )
+    elseif pb_arg === C_NULL
+        ccall(
+            _dlsym(:numenomics_ppl_sbc),
+            Cint,
+            (Cstring, Cstring, Cstring, Csize_t, Csize_t, Csize_t, Csize_t, UInt64, Ptr{Cchar}, Cstring, Ref{Ptr{Cchar}}, Ref{Ptr{Cvoid}}),
+            src,
+            data_str,
+            m_arg,
+            Csize_t(sims),
+            Csize_t(chains),
+            Csize_t(warmup),
+            Csize_t(draws),
+            UInt64(seed),
+            C_NULL,
+            mode_str,
+            out_ref,
+            err_ref,
+        )
+    else
+        ccall(
+            _dlsym(:numenomics_ppl_sbc),
+            Cint,
+            (Cstring, Cstring, Cstring, Csize_t, Csize_t, Csize_t, Csize_t, UInt64, Cstring, Cstring, Ref{Ptr{Cchar}}, Ref{Ptr{Cvoid}}),
+            src,
+            data_str,
+            m_arg,
+            Csize_t(sims),
+            Csize_t(chains),
+            Csize_t(warmup),
+            Csize_t(draws),
+            UInt64(seed),
+            pb_arg,
+            mode_str,
+            out_ref,
+            err_ref,
+        )
+    end
+    _check_status(status, err_ref)
+    return _json_to_plain(JSON3.read(_ppl_take_json_string(out_ref)))
+end
+
+"""
+    sbc_num(lowered::TuringLoweringResult; kwargs...) -> Dict{String, Any}
+
+Convenience overload running SBC on a lowered [`TuringLoweringResult`](@ref) produced by [`from_turing`](@ref).
+"""
+function sbc_num(lowered::TuringLoweringResult; kwargs...)::Dict{String, Any}
+    return sbc_num(lowered.num_source, lowered.data; model = lowered.model_name, kwargs...)
+end
+
+"""
+    posterior_sbc(source::AbstractString, data=nothing; model=nothing, sims=24, chains=2, warmup=80, draws=80, seed=42) -> Dict{String, Any}
+
+Run data-conditioned Posterior SBC (Säilynoja, Bürkner, Vehtari 2025) over a `.num` model.
+"""
+function posterior_sbc(
+    source::AbstractString,
+    data = nothing;
+    model::Union{Nothing, AbstractString} = nothing,
+    sims::Integer = 24,
+    chains::Integer = 2,
+    warmup::Integer = 80,
+    draws::Integer = 80,
+    seed::Integer = 42,
+)::Dict{String, Any}
+    return sbc_num(
+        source,
+        data;
+        model = model,
+        sims = sims,
+        chains = chains,
+        warmup = warmup,
+        draws = draws,
+        seed = seed,
+        mode = "posterior",
+    )
+end
+
+"""
+    posterior_sbc(lowered::TuringLoweringResult; kwargs...) -> Dict{String, Any}
+
+Convenience overload running data-conditioned Posterior SBC on a lowered [`TuringLoweringResult`](@ref).
+"""
+function posterior_sbc(lowered::TuringLoweringResult; kwargs...)::Dict{String, Any}
+    return posterior_sbc(lowered.num_source, lowered.data; model = lowered.model_name, kwargs...)
 end
