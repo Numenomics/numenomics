@@ -406,7 +406,7 @@ fn assert_stage0_model_parity(name: &str, graph: &FactorGraph, expected_fp: &str
     };
     let cfg_stage0 = V06RunConfig {
         n_chains: 4,
-        draws_per_chain: 80,
+        draws_per_chain: 200,
         seed: 42,
         parallel_chains: true,
         ..V06RunConfig::default()

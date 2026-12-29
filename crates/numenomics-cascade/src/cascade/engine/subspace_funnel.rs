@@ -1775,19 +1775,26 @@ impl PairsContext {
             simd::axpy(col_slice_mut(j_mat.as_mut(), j), cj, &r_hat);
         }
 
-        // Solve normal equations `(J^T J) step = -J^T residual`.
+        // Solve least squares `min ||J step + residual||_2`: fast Cholesky-Gram when
+        // well-conditioned, with automatic Householder QR fallback so ill-conditioned draws
+        // (`kappa(J) ~ 1e10`) never square `kappa` into a numerically singular `J^T J`.
         let gram_mat = gram_ata_seq(j_mat.as_ref());
-        let mut gram = vec![0.0_f64; q * q];
-        for i in 0..q {
+        let step = if let Some(l) = chol_lower_faer(gram_mat.as_ref(), CHOL_GRAM_MIN_COND_RATIO) {
+            let mut rhs = Mat::<f64>::zeros(q, 1);
             for j in 0..q {
-                gram[i * q + j] = gram_mat[(i, j)];
+                rhs[(j, 0)] = -simd::dot(col_slice(j_mat.as_ref(), j), &residual);
             }
-        }
-        let mut step: Vec<f64> = (0..q)
-            .map(|j| -simd::dot(col_slice(j_mat.as_ref(), j), &residual))
-            .collect();
-        numenomics_ir::linalg::cholesky_f64(&mut gram, q).ok()?;
-        linalg::chol_solve_in_place(&gram, q, &mut step);
+            solve_lower_mat_seq(l.as_ref(), rhs.as_mut());
+            let r = l.as_ref().transpose();
+            let y_vec: Vec<f64> = (0..q).map(|j| rhs[(j, 0)]).collect();
+            solve_upper_vec(r, &y_vec)
+        } else {
+            let om = qr_ortho_faer(j_mat.as_ref())?;
+            let along: Vec<f64> = (0..q)
+                .map(|j| -simd::dot(col_slice(om.q.as_ref(), j), &residual))
+                .collect();
+            solve_upper_vec(om.r.as_ref(), &along)
+        };
         step.iter().all(|v| v.is_finite()).then_some(step)
     }
 }
@@ -2153,8 +2160,6 @@ fn spread_reduction_robust(y: &[f64], phi: &[f64]) -> f64 {
 /// Regression `y ~ slopes . x + intercept` (OLS and BLAS-3 Huber IRLS for heavy-tailed drivers).
 struct Regression {
     ortho: OrthoMat,
-    /// Design matrix `[1, x]` (`n x p`, column-major).
-    x_mat: Mat<f64>,
 }
 
 impl Regression {
@@ -2167,30 +2172,26 @@ impl Regression {
             col_slice_mut(x_mat.as_mut(), j + 1).copy_from_slice(&col[..n]);
         }
         let ortho = orthonormal_mat(x_mat.as_ref())?;
-        Some(Self { ortho, x_mat })
+        Some(Self { ortho })
     }
 
-    fn fit(&self, y: &[f64]) -> (Vec<f64>, f64) {
-        let p = self.x_mat.ncols();
-        let along: Vec<f64> = (0..p)
-            .map(|j| simd::dot(col_slice(self.ortho.q.as_ref(), j), y))
-            .collect();
-        let mut slopes = solve_upper_vec(self.ortho.r.as_ref(), &along);
-        let intercept = slopes.remove(0);
-        (slopes, intercept)
-    }
-
-    /// Huber IRLS (`c = 1.345 * 1.4826 * MAD`) initialized from OLS, using `faer` `Par::Seq`
-    /// BLAS-3 GEMM for the weighted normal equations. Resilient to heavy-tailed Cauchy/Student-t
-    /// driver outliers while remaining 95% efficient on Gaussian draws.
+    /// Huber IRLS (`c = 1.345 * 1.4826 * MAD`) initialized from OLS, solved in the precomputed
+    /// orthonormal `Q` basis (`gamma = R beta`, `X beta = Q gamma`, so `kappa(Q) = 1.0` regardless
+    /// of `kappa(X)`). Recovers `beta = R^{-1} gamma` once at convergence with zero
+    /// condition-number squaring. Resilient to heavy-tailed Cauchy/Student-t driver outliers while
+    /// remaining 95% efficient on Gaussian draws.
     fn fit_huber(&self, y: &[f64]) -> (Vec<f64>, f64) {
         const MAX_ITERS: usize = 15;
-        let (ols_slopes, ols_int) = self.fit(y);
-        let (n, p) = (self.x_mat.nrows(), self.x_mat.ncols());
-        let mut beta = Vec::with_capacity(p);
-        beta.push(ols_int);
-        beta.extend_from_slice(&ols_slopes);
-        if !beta.iter().all(|v| v.is_finite()) || n <= p + 2 {
+        let (n, p) = (self.ortho.q.nrows(), self.ortho.q.ncols());
+        let mut gamma: Vec<f64> = (0..p)
+            .map(|j| simd::dot(col_slice(self.ortho.q.as_ref(), j), y))
+            .collect();
+        let (ols_slopes, ols_int) = {
+            let mut s = solve_upper_vec(self.ortho.r.as_ref(), &gamma);
+            let intercept = s.remove(0);
+            (s, intercept)
+        };
+        if !gamma.iter().all(|v| v.is_finite()) || n <= p + 2 {
             return (ols_slopes, ols_int);
         }
 
@@ -2200,14 +2201,13 @@ impl Regression {
         let mut weights = vec![1.0_f64; n];
         let mut sqrt_w = vec![1.0_f64; n];
         let mut wy = vec![0.0_f64; n];
-        let mut xw = Mat::<f64>::zeros(n, p);
-        let mut gram = vec![0.0_f64; p * p];
-        let mut rhs = vec![0.0_f64; p];
+        let mut swy = vec![0.0_f64; n];
+        let mut qw = Mat::<f64>::zeros(n, p);
 
         for iter in 0..MAX_ITERS {
             pred.fill(0.0);
-            for (j, &bj) in beta.iter().enumerate() {
-                simd::axpy(&mut pred, bj, col_slice(self.x_mat.as_ref(), j));
+            for (j, &gj) in gamma.iter().enumerate() {
+                simd::axpy(&mut pred, gj, col_slice(self.ortho.q.as_ref(), j));
             }
             for i in 0..n {
                 let r = y[i] - pred[i];
@@ -2233,42 +2233,52 @@ impl Regression {
                 weights[i] = nw;
                 sqrt_w[i] = nw.sqrt();
                 wy[i] = nw * y[i];
+                swy[i] = sqrt_w[i] * y[i];
             }
             // If all residuals are within the Huber cutoff on iter 0, OLS is the exact fixed point.
             if iter == 0 && !any_downweighted {
                 break;
             }
             for j in 0..p {
-                let src = col_slice(self.x_mat.as_ref(), j);
-                let dst = col_slice_mut(xw.as_mut(), j);
+                let src = col_slice(self.ortho.q.as_ref(), j);
+                let dst = col_slice_mut(qw.as_mut(), j);
                 for i in 0..n {
                     dst[i] = sqrt_w[i] * src[i];
                 }
-                rhs[j] = simd::dot(src, &wy);
             }
-            let gram_mat = gram_ata_seq(xw.as_ref());
-            for i in 0..p {
-                for j in 0..p {
-                    gram[i * p + j] = gram_mat[(i, j)];
-                }
-            }
-            if numenomics_ir::linalg::cholesky_f64(&mut gram, p).is_err() {
+            let gram_mat = gram_ata_seq(qw.as_ref());
+            let next_gamma =
+                if let Some(l) = chol_lower_faer(gram_mat.as_ref(), CHOL_GRAM_MIN_COND_RATIO) {
+                    let mut rhs = Mat::<f64>::zeros(p, 1);
+                    for j in 0..p {
+                        rhs[(j, 0)] = simd::dot(col_slice(self.ortho.q.as_ref(), j), &wy);
+                    }
+                    solve_lower_mat_seq(l.as_ref(), rhs.as_mut());
+                    let r = l.as_ref().transpose();
+                    let y_vec: Vec<f64> = (0..p).map(|j| rhs[(j, 0)]).collect();
+                    solve_upper_vec(r, &y_vec)
+                } else if let Some(om) = qr_ortho_faer(qw.as_ref()) {
+                    let along: Vec<f64> = (0..p)
+                        .map(|j| simd::dot(col_slice(om.q.as_ref(), j), &swy))
+                        .collect();
+                    solve_upper_vec(om.r.as_ref(), &along)
+                } else {
+                    break;
+                };
+            if !next_gamma.iter().all(|v| v.is_finite()) {
                 break;
             }
-            linalg::chol_solve_in_place(&gram, p, &mut rhs);
-            if !rhs.iter().all(|v| v.is_finite()) {
-                break;
-            }
-            let step = rhs
+            let step = next_gamma
                 .iter()
-                .zip(&beta)
+                .zip(&gamma)
                 .map(|(a, b)| (a - b).abs())
                 .fold(0.0_f64, f64::max);
-            beta.copy_from_slice(&rhs);
+            gamma.copy_from_slice(&next_gamma);
             if changed < 1e-3 && step < 1e-4 {
                 break;
             }
         }
+        let mut beta = solve_upper_vec(self.ortho.r.as_ref(), &gamma);
         let intercept = beta.remove(0);
         if intercept.is_finite() && beta.iter().all(|v| v.is_finite()) {
             (beta, intercept)

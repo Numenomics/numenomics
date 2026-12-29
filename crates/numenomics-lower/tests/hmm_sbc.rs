@@ -501,7 +501,9 @@ model ordered_pin1[State, Obs](state_idx: index[State][Obs], y: real[Obs]) {
         primed_bounds: BTreeMap::new(),
         include_joint_log_lik: true,
         max_tracked_params: 8,
-        log_gamma_threshold: -6.0,
+        // Each of the 4 tracked quantities of a calibrated model scores below -6.0 with ~5%
+        // probability (~19% family-wise), matching `sbc_certified_passes.rs` / `posterior_sbc.rs`.
+        log_gamma_threshold: -7.5,
     };
     let report = run_sbc(&model, &bound, &cfg).expect("run ordered_pin1 Prior SBC");
     assert_eq!(report.n_failed_sims, 0, "{}", report.to_text());

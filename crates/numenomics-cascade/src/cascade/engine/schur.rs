@@ -6020,14 +6020,22 @@ mod tests {
             (lp_wb - lp_ref).abs()
         );
 
-        // Exact gradient matches central finite differences to < 1e-8.
-        let eps = 1e-5;
+        // Exact gradient matches 4th-order central finite differences to < 1e-8.
+        // (A 2-point stencil at `1e-5` on `|lp| ~ 1e3` has ~1e-8 baseline truncation +
+        // cancellation error, which crosses `1e-8` across x86_64/ARM64 FMA rounding.)
+        let h = 1e-4;
         for j in 0..c {
-            let mut up = u;
-            let mut um = u;
-            up[j] += eps;
-            um[j] -= eps;
-            let fd = (wb.log_density(&up) - wb.log_density(&um)) / (2.0 * eps);
+            let mut up1 = u;
+            let mut um1 = u;
+            let mut up2 = u;
+            let mut um2 = u;
+            up1[j] += h;
+            um1[j] -= h;
+            up2[j] += 2.0 * h;
+            um2[j] -= 2.0 * h;
+            let fd = (8.0 * (wb.log_density(&up1) - wb.log_density(&um1))
+                - (wb.log_density(&up2) - wb.log_density(&um2)))
+                / (12.0 * h);
             assert!(
                 (grad[j] - fd).abs() < 1e-8,
                 "grad[{j}]={} fd={fd} diff={}",

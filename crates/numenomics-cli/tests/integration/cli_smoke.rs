@@ -48,7 +48,11 @@ impl TempDir {
     }
 
     fn write(&self, name: &str, contents: &str) -> PathBuf {
-        let file = self.path.join(name);
+        // Join each `/`-separated segment individually so Windows gets native `\` separators
+        // matching `fs::read_dir` output.
+        let file = name
+            .split('/')
+            .fold(self.path.clone(), |acc, seg| acc.join(seg));
         if let Some(parent) = file.parent() {
             fs::create_dir_all(parent).expect("create parent dirs");
         }

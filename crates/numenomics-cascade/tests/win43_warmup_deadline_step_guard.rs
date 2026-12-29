@@ -3,8 +3,7 @@
 
 #![allow(clippy::cast_precision_loss, clippy::many_single_char_names)]
 
-use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use numenomics_algo::nuts::{
     LowRankDiagMetric, NutsConfig, PooledChainState, adjust_step_size_after_metric_update,
@@ -57,7 +56,14 @@ impl Target for AnisoAr1 {
     }
     fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
         if self.sleep_us > 0 {
-            thread::sleep(Duration::from_micros(self.sleep_us));
+            // Busy-wait rather than `thread::sleep`: on Windows the default 64 Hz timer tick
+            // rounds `sleep(50 µs)` up to ~15.6 ms (312x longer), and macOS VMs coalesce short
+            // sleeps by 5-20x, starving the wall-clock sampling budget.
+            let target_dur = Duration::from_micros(self.sleep_us);
+            let start = Instant::now();
+            while start.elapsed() < target_dur {
+                std::hint::spin_loop();
+            }
         }
         let inv = 1.0 / (1.0 - self.rho * self.rho);
         grad.fill(0.0);
@@ -243,10 +249,10 @@ fn tight_eval_and_deadline_budgets_preserve_step_size_and_mixing() {
     // 2. Tight `warm_deadline` expiring during Stage 0/1 warmup.
     let slow = AnisoAr1::new(10, 0.03, 2.0, 0.6, 50);
     let clock = Stopwatch::start();
-    let dl = clock.deadline(Some(0.60));
+    let dl = clock.deadline(Some(1.50));
     let wdl = clock.deadline(Some(0.08));
     let tcfg = CascadeConfig {
-        max_seconds: Some(0.60),
+        max_seconds: Some(1.50),
         n_chains: 2,
         draws_per_chain: 60,
         warmup_frac: 0.15,

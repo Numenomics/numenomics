@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// to directly.
 pub(crate) fn write_atomic(path: &Path, temp_prefix: &str, bytes: &[u8]) -> io::Result<()> {
     let target = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    #[cfg(not(windows))]
     let permissions = match OpenOptions::new().write(true).open(&target) {
         Ok(mut existing) => {
             let meta = existing.metadata()?;
@@ -26,7 +27,94 @@ pub(crate) fn write_atomic(path: &Path, temp_prefix: &str, bytes: &[u8]) -> io::
         Err(e) if e.kind() == ErrorKind::NotFound => None,
         Err(e) => return Err(e),
     };
+    #[cfg(windows)]
+    let permissions = match probe_windows_target(&target)? {
+        WindowsTarget::Missing => None,
+        WindowsTarget::Regular(perms) => Some(perms),
+        WindowsTarget::Direct => {
+            let mut existing = OpenOptions::new().write(true).open(&target)?;
+            return existing.write_all(bytes);
+        }
+    };
     replace(&target, permissions, temp_prefix, bytes)
+}
+
+#[cfg(windows)]
+enum WindowsTarget {
+    Missing,
+    Regular(Permissions),
+    Direct,
+}
+
+#[cfg(windows)]
+fn is_transient_windows_lock(err: &io::Error) -> bool {
+    const ERROR_ACCESS_DENIED: i32 = 5;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    matches!(
+        err.raw_os_error(),
+        Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION)
+    )
+}
+
+#[cfg(windows)]
+fn probe_windows_target(target: &Path) -> io::Result<WindowsTarget> {
+    // Avoid opening an extra write handle on a regular file before `fs::rename`, which on
+    // Windows NTFS races with concurrent readers/renamers and yields `ERROR_ACCESS_DENIED`.
+    for attempt in 0..30_u32 {
+        match fs::metadata(target) {
+            Ok(meta) => {
+                if meta.is_dir() || meta.permissions().readonly() {
+                    return Err(io::Error::new(
+                        ErrorKind::PermissionDenied,
+                        "target is a directory or read-only",
+                    ));
+                }
+                if !meta.is_file() {
+                    return Ok(WindowsTarget::Direct);
+                }
+                return Ok(WindowsTarget::Regular(meta.permissions()));
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(WindowsTarget::Missing),
+            Err(e) if is_transient_windows_lock(&e) && attempt + 1 < 30 => {
+                std::thread::sleep(std::time::Duration::from_millis(u64::from(
+                    (attempt + 1).min(10),
+                )));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    unreachable!()
+}
+
+fn rename_replacing(temp: &Path, target: &Path) -> io::Result<()> {
+    #[cfg(not(windows))]
+    {
+        fs::rename(temp, target)
+    }
+    #[cfg(windows)]
+    {
+        // On Windows, `MoveFileExW` / `SetFileInformationByHandle` transiently fails with
+        // `ERROR_ACCESS_DENIED` (5) or `ERROR_SHARING_VIOLATION` (32) while another thread or
+        // process holds an open handle on `target`. Fail fast if `target` is a directory or
+        // read-only; otherwise retry with short bounded backoff.
+        for attempt in 0..30_u32 {
+            match fs::rename(temp, target) {
+                Ok(()) => return Ok(()),
+                Err(e) if is_transient_windows_lock(&e) && attempt + 1 < 30 => {
+                    if let Ok(meta) = fs::metadata(target)
+                        && (meta.is_dir() || meta.permissions().readonly())
+                    {
+                        return Err(e);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(u64::from(
+                        (attempt + 1).min(10),
+                    )));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        unreachable!()
+    }
 }
 
 fn replace(
@@ -45,7 +133,7 @@ fn replace(
         }
         file.sync_all()?;
         drop(file);
-        fs::rename(&temp, target)
+        rename_replacing(&temp, target)
     })();
     if written.is_err() {
         let _ = fs::remove_file(&temp);
@@ -115,6 +203,28 @@ mod tests {
         fs::remove_dir_all(&root).expect("clean up");
     }
 
+    fn read_under_race(path: &Path) -> io::Result<Vec<u8>> {
+        #[cfg(not(windows))]
+        {
+            fs::read(path)
+        }
+        #[cfg(windows)]
+        {
+            for attempt in 0..30_u32 {
+                match fs::read(path) {
+                    Ok(bytes) => return Ok(bytes),
+                    Err(e) if is_transient_windows_lock(&e) && attempt + 1 < 30 => {
+                        std::thread::sleep(std::time::Duration::from_millis(u64::from(
+                            (attempt + 1).min(10),
+                        )));
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            unreachable!()
+        }
+    }
+
     #[test]
     fn concurrent_writers_never_mix_their_bytes() {
         let root = temp_dir("race");
@@ -125,7 +235,7 @@ mod tests {
                 scope.spawn(move || {
                     for _ in 0..8 {
                         write_atomic(path, "out", &[byte; 4096]).expect("write");
-                        let seen = fs::read(path).expect("read");
+                        let seen = read_under_race(path).expect("read");
                         assert_eq!(seen.len(), 4096);
                         assert!(seen.iter().all(|&b| b == seen[0]));
                     }
