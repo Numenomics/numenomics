@@ -13,13 +13,18 @@ homepage.workspace = true
 documentation.workspace = true
 readme.workspace = true
 
+[features]
+default = ["parallel", "faer"]
+parallel = ["numenomics-algo/parallel"]
+faer = ["numenomics-passes/faer"]
+
 [dependencies]
-numenomics-algo = { version = "0.8.0", path = "../numenomics-algo" }
+numenomics-algo = { version = "0.8.0", path = "../numenomics-algo", default-features = false }
 numenomics-cert = { version = "0.8.0", path = "../numenomics-cert" }
 numenomics-core = { version = "0.8.0", path = "../numenomics-core" }
 numenomics-diag = { version = "0.8.0", path = "../numenomics-diag" }
 numenomics-model = { version = "0.8.0", path = "../numenomics-model" }
-numenomics-passes = { version = "0.8.0", path = "../numenomics-passes" }
+numenomics-passes = { version = "0.8.0", path = "../numenomics-passes", default-features = false }
 numenomics-ref = { version = "0.8.0", path = "../numenomics-ref" }
 numenomics-syntax = { version = "0.8.0", path = "../numenomics-syntax" }
 serde.workspace = true
