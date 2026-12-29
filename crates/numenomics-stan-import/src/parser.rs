@@ -248,16 +248,24 @@ impl Parser {
             // Fallback: skip one function declaration or definition and record its name.
             self.pos = saved;
             let mut found_name: Option<String> = None;
+            let mut paren_depth = 0usize;
             while !matches!(
                 self.peek().kind,
                 TokenKind::LBrace | TokenKind::Semi | TokenKind::RBrace | TokenKind::Eof
             ) {
-                if let TokenKind::Ident(name) = &self.peek().kind
-                    && self.peek_at(1).kind == TokenKind::LParen
-                    && found_name.is_none()
-                {
-                    program.functions.insert(name.clone());
-                    found_name = Some(name.clone());
+                match &self.peek().kind {
+                    TokenKind::LParen => paren_depth += 1,
+                    TokenKind::RParen => paren_depth = paren_depth.saturating_sub(1),
+                    TokenKind::Ident(name)
+                        if paren_depth == 0
+                            && name != "tuple"
+                            && self.peek_at(1).kind == TokenKind::LParen
+                            && found_name.is_none() =>
+                    {
+                        program.functions.insert(name.clone());
+                        found_name = Some(name.clone());
+                    }
+                    _ => {}
                 }
                 self.advance();
             }

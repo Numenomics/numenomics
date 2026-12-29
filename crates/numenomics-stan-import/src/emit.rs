@@ -2296,7 +2296,8 @@ impl Emitter {
             let arg = if !arg_slices.is_empty()
                 && let Some(cond) = &slice_cond
             {
-                Expr::map("select", vec![cond.clone(), arg, Expr::real(0.0)]).map_err(at)?
+                let dummy = safe_sliced_dist_arg(family, index, raw_dist, &arg).map_err(at)?;
+                Expr::map("select", vec![cond.clone(), arg, dummy]).map_err(at)?
             } else {
                 arg
             };
@@ -2418,7 +2419,8 @@ impl Emitter {
                 Expr::map("select", vec![cond.clone(), active_w, Expr::real(0.0)]).map_err(at)?,
             );
             let safe_target =
-                safe_sliced_observe_value(target, density.family, cond).map_err(at)?;
+                safe_sliced_observe_value(target, density.family, &density.args, cond)
+                    .map_err(at)?;
             return self
                 .observe(safe_target, density, new, line)
                 .map(|l| vec![l]);
@@ -3260,9 +3262,103 @@ fn index_sliced_arg(
     Ok(cur)
 }
 
+/// Returns a domain-valid dummy value for a masked-out sliced distribution argument.
+///
+/// Outside a slice mask, `.num` still evaluates the distribution kernel before multiplying
+/// its log-density by `0.0`, so any parameter position with restricted support (positive
+/// scales/rates/shapes, unit-interval probabilities, non-negative trial counts) must receive
+/// an in-support dummy rather than `0.0`. Families with coupled or non-scalar argument
+/// constraints are refused cleanly.
+fn safe_sliced_dist_arg(
+    family: DistFamily,
+    index: usize,
+    raw_dist: &str,
+    arg: &Expr,
+) -> Result<Expr, Refusal> {
+    if !arg.ty.is_scalar() {
+        return refuse(
+            format!("sliced vector/matrix argument {} of {raw_dist}", index + 1),
+            "write an explicit loop or pass the sliced subset as its own data array",
+        );
+    }
+    let dummy = match (family, index) {
+        // Unconstrained location, logit, log-rate, or skewness arguments.
+        (
+            DistFamily::Normal
+            | DistFamily::Cauchy
+            | DistFamily::Laplace
+            | DistFamily::LogNormal
+            | DistFamily::VonMises
+            | DistFamily::BernoulliLogit
+            | DistFamily::PoissonLog
+            | DistFamily::NegBinomial2Log
+            | DistFamily::OrderedLogistic
+            | DistFamily::OrderedProbit,
+            0,
+        )
+        | (DistFamily::StudentT | DistFamily::BinomialLogit, 1)
+        | (DistFamily::SkewNormal, 0 | 2) => Expr::real(0.0),
+        // Strictly positive scale, rate, shape, degrees-of-freedom, concentration, or dispersion.
+        (
+            DistFamily::Normal
+            | DistFamily::Cauchy
+            | DistFamily::Laplace
+            | DistFamily::LogNormal
+            | DistFamily::SkewNormal
+            | DistFamily::VonMises
+            | DistFamily::NegBinomial2Log,
+            1,
+        )
+        | (DistFamily::StudentT, 0 | 2)
+        | (DistFamily::Exponential | DistFamily::Poisson | DistFamily::LkjCorrChol, 0)
+        | (
+            DistFamily::Gamma
+            | DistFamily::InvGamma
+            | DistFamily::Beta
+            | DistFamily::Weibull
+            | DistFamily::Frechet
+            | DistFamily::ScaledInvChiSquare
+            | DistFamily::NegBinomial2,
+            0 | 1,
+        )
+        | (DistFamily::BetaBinomial, 1 | 2) => Expr::real(1.0),
+        // Open unit-interval probability `(0, 1)`.
+        (DistFamily::Bernoulli, 0) | (DistFamily::Binomial, 1) => Expr::real(0.5),
+        // Non-negative integer trial count `n >= 0` (compatible with `x = 0` dummy).
+        (DistFamily::Binomial | DistFamily::BinomialLogit | DistFamily::BetaBinomial, 0) => {
+            if arg.ty.scalar == Scalar::Int {
+                Expr::int(1)
+            } else {
+                Expr::real(1.0)
+            }
+        }
+        _ => {
+            return refuse(
+                format!("sliced argument {} of {raw_dist}", index + 1),
+                "write an explicit loop or pass the sliced subset as its own data array",
+            );
+        }
+    };
+    Ok(dummy)
+}
+
 /// Guards masked-out observed data values against domain faults for restricted-support families.
-fn safe_sliced_observe_value(value: Expr, family: DistFamily, cond: Expr) -> Result<Expr, Refusal> {
+fn safe_sliced_observe_value(
+    value: Expr,
+    family: DistFamily,
+    args: &[Expr],
+    cond: Expr,
+) -> Result<Expr, Refusal> {
     let safe_dummy = match family {
+        DistFamily::Normal
+        | DistFamily::Cauchy
+        | DistFamily::Laplace
+        | DistFamily::StudentT
+        | DistFamily::SkewNormal
+        | DistFamily::VonMises
+        | DistFamily::MvNormal
+        | DistFamily::MvNormalChol
+        | DistFamily::MvNormalPrec => return Ok(value),
         DistFamily::Beta => Expr::real(0.5),
         DistFamily::LogNormal
         | DistFamily::Exponential
@@ -3273,11 +3369,39 @@ fn safe_sliced_observe_value(value: Expr, family: DistFamily, cond: Expr) -> Res
         | DistFamily::ScaledInvChiSquare => Expr::real(1.0),
         DistFamily::Bernoulli
         | DistFamily::BernoulliLogit
+        | DistFamily::Binomial
+        | DistFamily::BinomialLogit
+        | DistFamily::BetaBinomial
         | DistFamily::Poisson
         | DistFamily::PoissonLog
         | DistFamily::NegBinomial2
         | DistFamily::NegBinomial2Log => Expr::int(0),
-        _ => return Ok(value),
+        DistFamily::Uniform => {
+            if args.len() != 2 || args[0].depends_on_param() || args[1].depends_on_param() {
+                return refuse(
+                    "sliced uniform observation with parameter bounds",
+                    "cannot guard masked-out observations against parameter-dependent uniform bounds; pass the sliced subset as its own data array",
+                );
+            }
+            let span = Expr::bin(BinOp::Sub, args[1].clone(), args[0].clone())?;
+            let half = Expr::bin(BinOp::Mul, Expr::real(0.5), span)?;
+            Expr::bin(BinOp::Add, args[0].clone(), half)?
+        }
+        DistFamily::Wiener => {
+            if args.len() != 4 || args[1].depends_on_param() {
+                return refuse(
+                    "sliced wiener observation with parameter non-decision time",
+                    "cannot guard masked-out observations against a parameter-dependent Wiener non-decision time; pass the sliced subset as its own data array",
+                );
+            }
+            Expr::bin(BinOp::Add, args[1].clone(), Expr::real(1.0))?
+        }
+        _ => {
+            return refuse(
+                format!("sliced outcome of {}", family.as_str()),
+                "pass the sliced subset as its own data array",
+            );
+        }
     };
     Expr::map("select", vec![cond, value, safe_dummy])
 }

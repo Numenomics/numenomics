@@ -1735,3 +1735,163 @@ model {
         ],
     );
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn review_295_sliced_arg_support_safe_dummies_uniform_and_tuple_fns() {
+    let poisson_lpmf = |k: u32, rate: f64| -> f64 {
+        let kf = f64::from(k);
+        let log_fact: f64 = (1..=k).map(|i| f64::from(i).ln()).sum();
+        kf * rate.ln() - rate - log_fact
+    };
+    let exp_lpdf = |x: f64, rate: f64| -> f64 { rate.ln() - rate * x };
+
+    // 1. Sliced positive scale parameter: `y[1:K] ~ normal(0, s[1:K])` must use a positive
+    // dummy (`1.0`, not `0.0`) outside the mask so evaluation is finite and exact.
+    let sliced_scale = import(
+        "data { int<lower=1> N; int<lower=1> K; vector[N] y; }
+         parameters { vector<lower=0>[N] s; }
+         model { s ~ exponential(1); y[1:K] ~ normal(0, s[1:K]); }",
+    );
+    let ys = [0.5, -1.2, 99.0, -50.0];
+    let data_scale = DataEnv::new()
+        .with_dim("N", 4)
+        .with_ints("K", vec![2])
+        .with_reals("y", ys.to_vec());
+    let pts_scale = [[0.8, 1.5, 2.0, 0.4], [1.2, 0.7, 0.5, 3.0]].map(|s: [f64; 4]| {
+        let mut lp: f64 = s.iter().map(|&v| exp_lpdf(v, 1.0)).sum();
+        lp += normal_lpdf_ref(ys[0], 0.0, s[0]) + normal_lpdf_ref(ys[1], 0.0, s[1]);
+        (ParamEnv::new().with_reals("s", s.to_vec()), lp)
+    });
+    assert_same_density(&sliced_scale, &data_scale, &pts_scale);
+
+    // 2. Shifted location + sliced data scale with out-of-slice `se[1] = 0.0`:
+    // `y[2:N] ~ normal(mu[1:(N - 1)], se[2:N])` must not trip `OutsideSupport` on `se[1]`.
+    let shifted_se = import(
+        "data { int<lower=2> N; vector[N] y; vector[N] se; }
+         parameters { vector[N] mu; }
+         model { mu ~ std_normal(); y[2:N] ~ normal(mu[1:(N - 1)], se[2:N]); }",
+    );
+    let ys_sh = [-999.0, 1.0, -0.5, 2.2];
+    let se_sh = [0.0, 0.5, 1.2, 0.8];
+    let data_sh = DataEnv::new()
+        .with_dim("N", 4)
+        .with_reals("y", ys_sh.to_vec())
+        .with_reals("se", se_sh.to_vec());
+    let pts_sh = [[0.2, -0.4, 1.1, 0.7], [-0.5, 0.9, -0.3, 1.5]].map(|mu: [f64; 4]| {
+        let mut lp: f64 = mu.iter().map(|&m| normal_lpdf_ref(m, 0.0, 1.0)).sum();
+        for i in 1..4 {
+            lp += normal_lpdf_ref(ys_sh[i], mu[i - 1], se_sh[i]);
+        }
+        (ParamEnv::new().with_reals("mu", mu.to_vec()), lp)
+    });
+    assert_same_density(&shifted_se, &data_sh, &pts_sh);
+
+    // 3. Sliced positive rate parameter: `y[1:K] ~ poisson(r[1:K])` with out-of-slice
+    // negative sentinel `y[K+1..N] = -1` must guard both `y` and `r` cleanly.
+    let sliced_pois = import(
+        "data { int<lower=1> N; int<lower=1> K; array[N] int y; }
+         parameters { vector<lower=0>[N] r; }
+         model { r ~ exponential(1); y[1:K] ~ poisson(r[1:K]); }",
+    );
+    let y_pois = [2i64, 5, -1, -7];
+    let data_pois = DataEnv::new()
+        .with_dim("N", 4)
+        .with_ints("K", vec![2])
+        .with_ints("y", y_pois.to_vec());
+    let pts_pois = [[1.5, 4.0, 0.3, 2.0], [3.2, 2.5, 1.1, 0.9]].map(|r: [f64; 4]| {
+        let mut lp: f64 = r.iter().map(|&v| exp_lpdf(v, 1.0)).sum();
+        lp += poisson_lpmf(2, r[0]) + poisson_lpmf(5, r[1]);
+        (ParamEnv::new().with_reals("r", r.to_vec()), lp)
+    });
+    assert_same_density(&sliced_pois, &data_pois, &pts_pois);
+
+    // 4. Sliced unit-interval probability parameter: `y[1:K] ~ bernoulli(p[1:K])`
+    // must use `0.5` (not `0.0`) outside the mask.
+    let sliced_bern = import(
+        "data { int<lower=1> N; int<lower=1> K; array[N] int y; }
+         parameters { vector<lower=0, upper=1>[N] p; }
+         model { p ~ beta(2, 2); y[1:K] ~ bernoulli(p[1:K]); }",
+    );
+    let y_bern = [1i64, 0, -1, 9];
+    let data_bern = DataEnv::new()
+        .with_dim("N", 4)
+        .with_ints("K", vec![2])
+        .with_ints("y", y_bern.to_vec());
+    let beta22_lpdf = |x: f64| -> f64 { 6.0_f64.ln() + x.ln() + (1.0 - x).ln() };
+    let pts_bern = [[0.25, 0.75, 0.4, 0.6], [0.8, 0.3, 0.5, 0.2]].map(|p: [f64; 4]| {
+        let mut lp: f64 = p.iter().map(|&v| beta22_lpdf(v)).sum();
+        lp += p[0].ln() + (1.0 - p[1]).ln();
+        (ParamEnv::new().with_reals("p", p.to_vec()), lp)
+    });
+    assert_same_density(&sliced_bern, &data_bern, &pts_bern);
+
+    // 5. Sliced uniform observations:
+    // (a) Data bounds with out-of-slice values outside `[lo, hi]` guard safely via midpoint.
+    let sliced_unif_data = import(
+        "data { int<lower=1> N; int<lower=1> K; real lo; real hi; vector[N] y; }
+         parameters { real a; }
+         model { a ~ std_normal(); y[1:K] ~ uniform(lo, hi); }",
+    );
+    let data_unif = DataEnv::new()
+        .with_dim("N", 4)
+        .with_ints("K", vec![2])
+        .with_reals("lo", vec![10.0])
+        .with_reals("hi", vec![14.0])
+        .with_reals("y", vec![11.0, 13.5, -50.0, 999.0]);
+    let pts_unif = [0.2, -1.1].map(|a| {
+        let lp = normal_lpdf_ref(a, 0.0, 1.0) - 2.0 * (4.0_f64).ln();
+        (ParamEnv::new().with_real("a", a), lp)
+    });
+    assert_same_density(&sliced_unif_data, &data_unif, &pts_unif);
+
+    // (b) Parameter-dependent uniform bounds or sliced uniform bounds MUST fail closed
+    // rather than evaluating masked-out observations to `-inf`.
+    refused(
+        "data { int<lower=1> N; int<lower=1> K; vector[N] y; }
+         parameters { real<lower=0> u; }
+         model { u ~ exponential(1); y[1:K] ~ uniform(0, u); }",
+    );
+    refused(
+        "data { int<lower=1> N; int<lower=1> K; vector[N] y; vector[N] lo; vector[N] hi; }
+         parameters { real a; }
+         model { a ~ std_normal(); y[1:K] ~ uniform(lo[1:K], hi[1:K]); }",
+    );
+
+    // 6. `tuple(...)`-returning functions in `functions {}` must record their real function name
+    // (never `"tuple"`), and must not interfere with pure functions in the same block.
+    let (construct, ..) = refused(
+        "functions {
+           tuple(real, real) pair_fn(real x) { return (x, x); }
+           tuple(int, real) other_fn(int k) { return (k, 1.0); }
+         }
+         parameters { real a; }
+         model { a ~ std_normal(); target += pair_fn(a); }",
+    );
+    assert!(
+        construct.contains("pair_fn") && !construct.contains("tuple"),
+        "expected refusal naming `pair_fn`, got `{construct}`"
+    );
+    let with_tuple_sibling = import(
+        "functions {
+           tuple(real, real) pair_fn(real x) { return (x, x); }
+           real add_one(real x) { return x + 1; }
+         }
+         parameters { real a; }
+         model { a ~ std_normal(); target += add_one(a); }",
+    );
+    assert_same_density(
+        &with_tuple_sibling,
+        &DataEnv::new(),
+        &[
+            (
+                ParamEnv::new().with_real("a", 0.4),
+                normal_lpdf_ref(0.4, 0.0, 1.0) + 1.4,
+            ),
+            (
+                ParamEnv::new().with_real("a", -0.8),
+                normal_lpdf_ref(-0.8, 0.0, 1.0) + 0.2,
+            ),
+        ],
+    );
+}
