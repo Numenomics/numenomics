@@ -32,13 +32,15 @@ use numenomics_lower::{
     sample_posterior, stacking_weights, try_count_reduced_coords, try_count_state_coords,
     with_charts,
 };
-use numenomics_model::{DecisionStatus, Model, VarKind};
+use numenomics_model::{DecisionStatus, FileId, Model, VarKind, check_model};
 use numenomics_passes::{
     BoundData, CompileOptions, CompiledPlan, PlanCache, ReducedPosterior, compile_plan,
 };
 use numenomics_ref::DataEnv;
 use numenomics_stan_import::import_stan;
-use numenomics_syntax::{ModuleRegistry, compile_source, format_source};
+use numenomics_syntax::{
+    CompileError, ModuleRegistry, compile_source, format_source, lower_file, parse_file,
+};
 use sbc_cache::{SbcCache, SbcRun};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -321,11 +323,44 @@ pub fn run_cli(args: &[String]) -> Result<String, String> {
 /// Returns a human-readable (or JSON, for `check --json` / `fmt --json`) error string on
 /// argument, I/O, parse, check, certificate, audit, or sampling failures.
 pub fn run_cli_with_stdin(args: &[String], stdin_text: Option<&str>) -> Result<String, String> {
-    let mut out = execute(parse_command(args)?, stdin_text)?;
-    if !out.is_empty() && !out.ends_with('\n') {
-        out.push('\n');
+    let wants_json_errors = cli_wants_json_errors(args);
+    match parse_command(args).and_then(|cmd| execute(cmd, stdin_text)) {
+        Ok(mut out) => {
+            if !out.is_empty() && !out.ends_with('\n') {
+                out.push('\n');
+            }
+            Ok(out)
+        }
+        Err(err) => {
+            if wants_json_errors {
+                Err(format_cli_json_error(&err))
+            } else {
+                Err(err)
+            }
+        }
     }
-    Ok(out)
+}
+
+fn cli_wants_json_errors(args: &[String]) -> bool {
+    let Some(first) = args.first() else {
+        return false;
+    };
+    if matches!(first.as_str(), "mcp" | "help" | "--help" | "-h") {
+        return false;
+    }
+    args.iter().any(|a| a == "--json") && !args.iter().any(|a| a == "--help" || a == "-h")
+}
+
+fn format_cli_json_error(err: &str) -> String {
+    let trimmed = err.trim();
+    if trimmed.starts_with('{') && serde_json::from_str::<Value>(trimmed).is_ok() {
+        return err.to_owned();
+    }
+    let doc = json!({
+        "ok": false,
+        "error": err,
+    });
+    serde_json::to_string_pretty(&doc).unwrap_or_else(|_| err.to_owned())
 }
 
 fn execute(command: Command, stdin_text: Option<&str>) -> Result<String, String> {
@@ -462,57 +497,171 @@ pub(crate) fn compile_text(
 // Subcommand Implementations
 // ============================================================================
 
+fn check_all_models_in_source(
+    src: &str,
+    entry_model: Option<&str>,
+) -> Result<Vec<Model>, Vec<CompileError>> {
+    let reg = ModuleRegistry::new();
+    if entry_model.is_some() {
+        return compile_source(src, &reg, entry_model)
+            .map(|m| vec![m])
+            .map_err(|e| vec![e]);
+    }
+    let ast = parse_file(src, FileId(0)).map_err(|e| vec![CompileError::Parse(e)])?;
+    if ast.models.len() <= 1 {
+        return compile_source(src, &reg, None)
+            .map(|m| vec![m])
+            .map_err(|e| vec![e]);
+    }
+    let mut seen_names = BTreeSet::new();
+    for m_def in &ast.models {
+        if !seen_names.insert(m_def.name.as_str()) {
+            return Err(vec![CompileError::Lower(numenomics_syntax::LowerError {
+                span: m_def.span,
+                message: format!("duplicate model definition `{}`", m_def.name),
+            })]);
+        }
+    }
+    let mut models = Vec::with_capacity(ast.models.len());
+    let mut errors = Vec::new();
+    for m_def in &ast.models {
+        match lower_file(&ast, &reg, Some(&m_def.name)) {
+            Ok(model) => match check_model(&model) {
+                Ok(_) => models.push(model),
+                Err(errs) => errors.push(CompileError::Check(errs)),
+            },
+            Err(err) => errors.push(CompileError::Lower(err)),
+        }
+    }
+    if errors.is_empty() {
+        Ok(models)
+    } else {
+        Err(errors)
+    }
+}
+
+fn model_check_summary_json(model: &Model) -> Value {
+    let hash = model.content_hash().to_hex();
+    let param_count = model
+        .vars
+        .iter()
+        .filter(|v| v.kind == VarKind::Param)
+        .count();
+    let data_count = model
+        .vars
+        .iter()
+        .filter(|v| v.kind == VarKind::Data)
+        .count();
+    let det_count = model
+        .vars
+        .iter()
+        .filter(|v| v.kind == VarKind::Deterministic)
+        .count();
+    let dim_names: Vec<&str> = model.dims.iter().map(|d| d.name.as_str()).collect();
+    json!({
+        "ok": true,
+        "model": model.name,
+        "module": model.module,
+        "hash": hash,
+        "model_hash": hash,
+        "dims": dim_names,
+        "data_vars": data_count,
+        "params": param_count,
+        "deterministics": det_count,
+        "factors": model.factors.len(),
+        "emits": model.emits.len(),
+    })
+}
+
 pub(crate) fn check_source_json(
     src: &str,
     entry_model: Option<&str>,
     file_label: Option<&str>,
 ) -> (bool, Value) {
-    match compile_source(src, &ModuleRegistry::new(), entry_model) {
-        Ok(model) => {
-            let hash = model.content_hash().to_hex();
-            let param_count = model
-                .vars
-                .iter()
-                .filter(|v| v.kind == VarKind::Param)
-                .count();
-            let data_count = model
-                .vars
-                .iter()
-                .filter(|v| v.kind == VarKind::Data)
-                .count();
-            let det_count = model
-                .vars
-                .iter()
-                .filter(|v| v.kind == VarKind::Deterministic)
-                .count();
-            let dim_names: Vec<&str> = model.dims.iter().map(|d| d.name.as_str()).collect();
-
-            let mut doc = json!({
-                "ok": true,
-                "model": model.name,
-                "module": model.module,
-                "hash": hash,
-                "model_hash": hash,
-                "dims": dim_names,
-                "data_vars": data_count,
-                "params": param_count,
-                "deterministics": det_count,
-                "factors": model.factors.len(),
-                "emits": model.emits.len(),
-            });
+    match check_all_models_in_source(src, entry_model) {
+        Ok(models) => {
+            let summaries: Vec<Value> = models.iter().map(model_check_summary_json).collect();
+            let mut doc = summaries
+                .last()
+                .cloned()
+                .unwrap_or_else(|| json!({ "ok": true }));
+            if summaries.len() > 1
+                && let Some(obj) = doc.as_object_mut()
+            {
+                obj.insert("models".to_owned(), Value::Array(summaries));
+            }
             if let (Some(label), Some(obj)) = (file_label, doc.as_object_mut()) {
                 obj.insert("file".to_owned(), Value::String(label.to_owned()));
             }
             (true, doc)
         }
-        Err(err) => {
-            let mut doc = diagnostic::to_json(src, &err);
+        Err(errs) => {
+            let mut combined_diags = Vec::new();
+            let mut stage = "check".to_owned();
+            for (idx, err) in errs.iter().enumerate() {
+                let single = diagnostic::to_json(src, err);
+                if idx == 0
+                    && let Some(s) = single.get("stage").and_then(Value::as_str)
+                {
+                    s.clone_into(&mut stage);
+                }
+                if let Some(arr) = single.get("diagnostics").and_then(Value::as_array) {
+                    combined_diags.extend(arr.iter().cloned());
+                }
+            }
+            let mut doc = json!({
+                "ok": false,
+                "stage": stage,
+                "diagnostics": combined_diags,
+            });
             if let Some(label) = file_label {
                 doc["file"] = Value::String(label.to_owned());
             }
             (false, doc)
         }
     }
+}
+
+fn format_model_check_text(model: &Model, out: &mut String) {
+    let hash = model.content_hash().to_hex();
+    let param_count = model
+        .vars
+        .iter()
+        .filter(|v| v.kind == VarKind::Param)
+        .count();
+    let data_count = model
+        .vars
+        .iter()
+        .filter(|v| v.kind == VarKind::Data)
+        .count();
+    let det_count = model
+        .vars
+        .iter()
+        .filter(|v| v.kind == VarKind::Deterministic)
+        .count();
+    let dim_names: Vec<&str> = model.dims.iter().map(|d| d.name.as_str()).collect();
+
+    let _ = writeln!(out, "OK: {}", model.name);
+    if let Some(module) = &model.module {
+        let _ = writeln!(out, "  module: {module}");
+    }
+    let _ = writeln!(out, "  hash:   {hash}");
+    let _ = writeln!(
+        out,
+        "  dims:   {} [{}]",
+        model.dims.len(),
+        dim_names.join(", ")
+    );
+    let _ = writeln!(
+        out,
+        "  vars:   {param_count} param, {data_count} data, {det_count} deterministic"
+    );
+    let _ = writeln!(
+        out,
+        "  graph:  {} factors, {} emits",
+        model.factors.len(),
+        model.emits.len()
+    );
 }
 
 fn cmd_check(args: &CheckArgs) -> Result<String, String> {
@@ -525,55 +674,22 @@ fn cmd_check(args: &CheckArgs) -> Result<String, String> {
         return if ok { Ok(text) } else { Err(text) };
     }
 
-    match compile_source(&src, &ModuleRegistry::new(), args.model.as_deref()) {
-        Ok(model) => {
-            let hash = model.content_hash().to_hex();
-            let param_count = model
-                .vars
-                .iter()
-                .filter(|v| v.kind == VarKind::Param)
-                .count();
-            let data_count = model
-                .vars
-                .iter()
-                .filter(|v| v.kind == VarKind::Data)
-                .count();
-            let det_count = model
-                .vars
-                .iter()
-                .filter(|v| v.kind == VarKind::Deterministic)
-                .count();
-            let dim_names: Vec<&str> = model.dims.iter().map(|d| d.name.as_str()).collect();
-
+    match check_all_models_in_source(&src, args.model.as_deref()) {
+        Ok(models) => {
             let mut out = String::new();
-            let _ = writeln!(out, "OK: {}", model.name);
-            if let Some(module) = &model.module {
-                let _ = writeln!(out, "  module: {module}");
+            for model in &models {
+                format_model_check_text(model, &mut out);
             }
-            let _ = writeln!(out, "  hash:   {hash}");
-            let _ = writeln!(
-                out,
-                "  dims:   {} [{}]",
-                model.dims.len(),
-                dim_names.join(", ")
-            );
-            let _ = writeln!(
-                out,
-                "  vars:   {param_count} param, {data_count} data, {det_count} deterministic"
-            );
-            let _ = writeln!(
-                out,
-                "  graph:  {} factors, {} emits",
-                model.factors.len(),
-                model.emits.len()
-            );
             Ok(out)
         }
-        Err(err) => Err(diagnostic::render(
-            &args.file.display().to_string(),
-            &src,
-            &err,
-        )),
+        Err(errs) => {
+            let label = args.file.display().to_string();
+            let rendered: Vec<String> = errs
+                .iter()
+                .map(|err| diagnostic::render(&label, &src, err))
+                .collect();
+            Err(rendered.join("\n"))
+        }
     }
 }
 
@@ -1297,6 +1413,7 @@ pub(crate) fn sample_model_json_with_fit(
         "model_hash": model_hash_hex,
         "reduced_dim": output.reduced_dim,
         "full_dim": output.full_dim,
+        "certificates_verified": certs_verified,
         "n_chains": config.n_chains,
         "total_draws": output.total_draws,
         "divergences": output.divergences,
@@ -1590,6 +1707,12 @@ fn resolve_compare_labels(
 pub(crate) fn format_loo_compare(
     named_loos: &[(String, LooResult)],
 ) -> Result<(Value, String), String> {
+    if named_loos.len() < 2 {
+        return Err(format!(
+            "loo-compare requires at least 2 models to compare, got {}",
+            named_loos.len()
+        ));
+    }
     let mut seen = BTreeSet::new();
     for (name, _) in named_loos {
         if !seen.insert(name.as_str()) {
@@ -2530,9 +2653,9 @@ fn parse_loo_compare(args: &[String]) -> Result<LooCompareArgs, String> {
                     .to_owned(),
             );
         }
-    } else if inputs.is_empty() {
+    } else if inputs.len() < 2 {
         return Err(
-            "missing <fit1.numfit> <fit2.numfit> [...] (or `--loos <loos.json>`) for `loo-compare`"
+            "loo-compare requires at least 2 <fit.numfit> or <loo.json> inputs (or `--loos <loos.json>` with >= 2 models)"
                 .to_owned(),
         );
     }

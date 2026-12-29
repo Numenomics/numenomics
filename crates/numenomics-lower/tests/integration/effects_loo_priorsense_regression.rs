@@ -1412,3 +1412,191 @@ model simple[N](y: real[N]) {
         "expected actionable insufficient-baseline error, got: {err}"
     );
 }
+
+#[test]
+fn spatial_icar_custom_dist_with_indexed_adjacency_supports_audit_sample_loo_and_priorsense() {
+    // Regression (#253 item 2): Spatial ICAR written with a custom `dist` indexing into
+    // `phi` via adjacency data arrays (`node1`/`node2`) must lower without spurious scalar
+    // plate lifting, pass audit against RefInterpreter, sample, and run LOO + priorsense.
+    let icar_src = r"dist icar_prior(tau: positive, node1: index[Region][Edge], node2: index[Region][Edge]) |phi| {
+    diff = phi[node1] - phi[node2]
+    return 0.5 * (sum(ones(Region)) - 1.0) * log(tau) - 0.5 * tau * sum(diff * diff)
+}
+
+model spatial_icar[Region, Edge](
+    node1: index[Region][Edge],
+    node2: index[Region][Edge],
+    y: real[Region],
+) {
+    tau: positive ~ gamma(2.0, 2.0)
+    phi: zero_sum[Region] ~ icar_prior(tau, node1, node2)
+    plate i in Region {
+        observe y[i] ~ normal(phi[i], 1.0)
+    }
+}
+";
+    // 4-node path graph: 0-1, 1-2, 2-3
+    let bound = BoundData::new()
+        .with_dim("Region", 4)
+        .with_dim("Edge", 3)
+        .with_indices("node1", &[0, 1, 2])
+        .with_indices("node2", &[1, 2, 3])
+        .with_reals("y", vec![-1.2, -0.3, 0.4, 1.1]);
+
+    let model =
+        compile_source(icar_src, &ModuleRegistry::new(), Some("spatial_icar")).expect("compile");
+    let plan = compile_plan(&model, CompileOptions::default()).expect("compile plan");
+    let audit = numenomics_lower::audit_plan(&plan, &bound).expect("audit ICAR plan");
+    assert!(audit.passed, "ICAR audit must pass: {audit:?}");
+
+    let cfg = SampleConfig {
+        n_chains: 2,
+        n_warmup: 50,
+        n_draws: 60,
+        seed: 253,
+    };
+    let fit = fit_model(icar_src, "spatial_icar", &bound, &cfg);
+
+    let loo = compute_loo(&fit, &bound).expect("ICAR LOO must succeed");
+    assert_eq!(loo.n_obs, 4);
+    assert!(
+        loo.elpd_loo.is_finite(),
+        "non-finite ICAR elpd_loo: {loo:?}"
+    );
+    assert!(loo.p_loo.is_finite(), "non-finite ICAR p_loo: {loo:?}");
+
+    let sens = power_scale_sensitivity(&fit, &bound, DEFAULT_POWER_SCALE_ALPHA)
+        .expect("ICAR priorsense must succeed");
+    assert!(
+        !sens.params.is_empty(),
+        "ICAR priorsense must report parameter sensitivities"
+    );
+    assert!(
+        sens.params
+            .iter()
+            .all(|p| p.prior_sensitivity.is_finite() && p.lik_sensitivity.is_finite()),
+        "ICAR priorsense sensitivities must be finite: {:?}",
+        sens.params
+    );
+
+    // Also verify plain `real[Region]` (non-zero_sum) custom dist with untyped params.
+    let icar_untyped_src = r"dist icar_soft(tau, node1, node2) |phi| {
+    return -0.5 * tau * sum((phi[node1] - phi[node2])^2) - 0.5 * sum(phi * phi)
+}
+
+model spatial_icar_soft[Region, Edge](
+    node1: index[Region][Edge],
+    node2: index[Region][Edge],
+    y: real[Region],
+) {
+    tau: positive ~ gamma(2.0, 2.0)
+    phi: real[Region] ~ icar_soft(tau, node1, node2)
+    plate i in Region {
+        observe y[i] ~ normal(phi[i], 1.0)
+    }
+}
+";
+    let soft_fit = fit_model(icar_untyped_src, "spatial_icar_soft", &bound, &cfg);
+    let soft_loo = compute_loo(&soft_fit, &bound).expect("untyped real[Region] ICAR LOO");
+    assert_eq!(soft_loo.n_obs, 4);
+    assert!(soft_loo.elpd_loo.is_finite());
+}
+
+#[test]
+fn predict_allow_new_levels_enforces_explicit_newdata_dim_upper_bound() {
+    // Regression (#253 item 5): `predict --allow-new-levels` must NOT ignore an explicit
+    // `dims.<Group>` upper bound in `--newdata` (e.g. index 5 when `dims.School = 3`).
+    let src = r"model schools[School, Obs](school: index[School][Obs], y: real[Obs]) {
+    mu ~ normal(0, 5)
+    tau: positive ~ half_normal(2)
+    plate g in School {
+        alpha[g] ~ normal(mu, tau)
+    }
+    plate i in Obs {
+        observe y[i] ~ normal(alpha[school[i]], 1.0)
+    }
+}
+";
+    let train = BoundData::new()
+        .with_dim("School", 3)
+        .with_dim("Obs", 6)
+        .with_indices("school", &[0, 0, 1, 1, 2, 2])
+        .with_reals("y", vec![-0.5, -0.3, 0.1, 0.2, 0.8, 1.0]);
+    let cfg = SampleConfig {
+        n_chains: 2,
+        n_warmup: 40,
+        n_draws: 40,
+        seed: 254,
+    };
+    let fit = fit_model(src, "schools", &train, &cfg);
+
+    // Explicit `dims.School = 3` with index `5` MUST fail even with `allow_new_levels = true`.
+    let bad_newdata = PredictData::new()
+        .with_dim("School", 3)
+        .with_dim("Obs", 2)
+        .with_indices("school", &[0, 5])
+        .with_allow_new_levels(true);
+    let err = numenomics_lower::predict_with_kind(
+        &fit,
+        &bad_newdata,
+        numenomics_lower::PredictKind::Predict,
+        1,
+    )
+    .expect_err("index 5 must be rejected when dims.School = 3");
+    assert!(
+        err.contains("out of bounds") && err.contains("School") && err.contains('5'),
+        "expected out-of-bounds error mentioning School and index 5, got: {err}"
+    );
+
+    // Explicit `dims.School = 6` with index `5` and `allow_new_levels = true` MUST succeed.
+    let ok_explicit = PredictData::new()
+        .with_dim("School", 6)
+        .with_dim("Obs", 2)
+        .with_indices("school", &[0, 5])
+        .with_allow_new_levels(true);
+    let pred_explicit = numenomics_lower::predict_with_kind(
+        &fit,
+        &ok_explicit,
+        numenomics_lower::PredictKind::Predict,
+        1,
+    )
+    .expect("index 5 with explicit dims.School = 6 and allow_new_levels must succeed");
+    assert_eq!(pred_explicit.n_obs, 2);
+
+    // Omitting `dims.School` with index `5` and `allow_new_levels = true` MUST still expand.
+    let ok_inferred = PredictData::new()
+        .with_dim("Obs", 2)
+        .with_indices("school", &[0, 5])
+        .with_allow_new_levels(true);
+    let pred_inferred = numenomics_lower::predict_with_kind(
+        &fit,
+        &ok_inferred,
+        numenomics_lower::PredictKind::Predict,
+        1,
+    )
+    .expect("index 5 with omitted dims.School and allow_new_levels must succeed");
+    assert_eq!(pred_inferred.n_obs, 2);
+}
+
+#[test]
+fn custom_dist_elementwise_inv_on_positive_vector_compiles_and_passes_audit() {
+    let src = r"dist inv_gamma_like(a: positive, b: positive) |x| {
+    return -(a + 1.0) * log(x) - b * inv(x)
+}
+
+model inv_plated[K](y: real[K]) {
+    v: positive[K] ~ inv_gamma_like(2.0, 1.0)
+    plate i in K {
+        observe y[i] ~ normal(0.0, v[i])
+    }
+}
+";
+    let model = compile_source(src, &ModuleRegistry::new(), Some("inv_plated"))
+        .expect("custom dist with elementwise inv(x) on positive[K] must compile");
+    let plan = compile_plan(&model, CompileOptions::default()).expect("compile plan");
+    let bound = BoundData::new()
+        .with_dim("K", 3)
+        .with_reals("y", vec![-0.4, 0.2, 0.7]);
+    let audit = numenomics_lower::audit_plan(&plan, &bound).expect("audit inv_plated plan");
+    assert!(audit.passed, "inv_plated audit must pass: {audit:?}");
+}

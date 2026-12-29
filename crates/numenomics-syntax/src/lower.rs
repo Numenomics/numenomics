@@ -143,6 +143,16 @@ pub fn lower_file(
     registry: &ModuleRegistry,
     entry_model: Option<&str>,
 ) -> Result<Model, LowerError> {
+    let mut seen_models = BTreeSet::new();
+    for m in &file.models {
+        if !seen_models.insert(m.name.as_str()) {
+            return Err(LowerError {
+                span: m.span,
+                message: format!("duplicate model definition `{}`", m.name),
+            });
+        }
+    }
+
     let target = match entry_model {
         Some(name) => file
             .models
@@ -833,8 +843,22 @@ impl<'a> Lowerer<'a> {
             value_expr = self.gather_expr(&value_expr, d, 0, &p_idx, target.span);
         }
 
-        // Lift any remaining non-event extra_dims into implicit plates (e.g. `w1: real[In, H] ~ normal(0, 1)`)
-        let event_rank = builtin_family.map_or(0, DistFamily::event_rank);
+        // Lift any remaining non-event extra_dims into implicit plates (e.g. `w1: real[In, H] ~ normal(0, 1)`).
+        // For custom `dist` definitions that index, reduce, or contract their value binder
+        // (directly or via helper `fn`s, such as Spatial ICAR `phi: real[Region] ~ icar_prior(tau, node1, node2)`),
+        // pass the full unlifted tensor value instead of gathering it down to a scalar.
+        // Elementwise custom `dist`s keep `event_rank = 0` so `ordered[K]`/`simplex[K]` still lift cleanly.
+        let event_rank = if let Some(family) = builtin_family {
+            family.event_rank()
+        } else if let Some((_, dist_def, dist_file)) = custom_dist {
+            if self.dist_uses_tensor_value(dist_def, dist_file) {
+                value_expr.ty.dims.len()
+            } else {
+                0
+            }
+        } else {
+            0
+        };
         let extra_plate_count = value_expr.ty.dims.len().saturating_sub(event_rank);
         let implicit_plate_dims: Vec<DimId> = value_expr.ty.dims[..extra_plate_count].to_vec();
         for d in implicit_plate_dims {
@@ -2532,14 +2556,22 @@ impl<'a> Lowerer<'a> {
     }
 
     fn resolve_fn(&self, callee: &[String]) -> Option<(String, &'a FnDef, &'a SourceFile)> {
+        self.resolve_fn_in_file(self.current_file, callee)
+    }
+
+    fn resolve_fn_in_file(
+        &self,
+        file: &'a SourceFile,
+        callee: &[String],
+    ) -> Option<(String, &'a FnDef, &'a SourceFile)> {
         match callee {
             [name] => {
-                if let Some(f) = self.current_file.functions.iter().find(|f| f.name == *name) {
-                    let mod_key = self.current_file.module.as_ref().map_or_else(
-                        || format!("<file:{}>", self.current_file.span.file_id.0),
+                if let Some(f) = file.functions.iter().find(|f| f.name == *name) {
+                    let mod_key = file.module.as_ref().map_or_else(
+                        || format!("<file:{}>", file.span.file_id.0),
                         crate::ast::ModulePath::joined,
                     );
-                    return Some((format!("fn:{mod_key}::{name}"), f, self.current_file));
+                    return Some((format!("fn:{mod_key}::{name}"), f, file));
                 }
                 if let Some(f) = self.root_file.functions.iter().find(|f| f.name == *name) {
                     let mod_key = self.root_file.module.as_ref().map_or_else(
@@ -2552,19 +2584,155 @@ impl<'a> Lowerer<'a> {
             }
             [prefix @ .., name] => {
                 let mod_key = prefix.join(".");
-                let file = self
+                let target_file = self
                     .imported_modules
                     .get(&mod_key)
                     .copied()
                     .or_else(|| self.registry.get(&mod_key))?;
-                let f = file.functions.iter().find(|f| f.name == *name)?;
-                let canon_mod = file
+                let f = target_file.functions.iter().find(|f| f.name == *name)?;
+                let canon_mod = target_file
                     .module
                     .as_ref()
                     .map_or(mod_key, crate::ast::ModulePath::joined);
-                Some((format!("fn:{canon_mod}::{name}"), f, file))
+                Some((format!("fn:{canon_mod}::{name}"), f, target_file))
             }
             [] => None,
+        }
+    }
+
+    fn dist_uses_tensor_value(&self, dist_def: &'a DistDef, dist_file: &'a SourceFile) -> bool {
+        let mut initial = BTreeSet::new();
+        initial.insert(dist_def.value_var.as_str());
+        let mut visited_fns = BTreeSet::new();
+        self.fn_body_uses_tensor_value(&dist_def.body, dist_file, &initial, &mut visited_fns)
+    }
+
+    fn fn_body_uses_tensor_value(
+        &self,
+        body: &'a [FnStmt],
+        file: &'a SourceFile,
+        initial_tensors: &BTreeSet<&'a str>,
+        visited_fns: &mut BTreeSet<(String, Vec<bool>)>,
+    ) -> bool {
+        let mut tensor_names = initial_tensors.clone();
+        for stmt in body {
+            match stmt {
+                FnStmt::Bind { name, value, .. } => {
+                    if self.expr_consumes_tensor(value, file, &tensor_names, visited_fns) {
+                        return true;
+                    }
+                    if expr_references_any(value, &tensor_names) {
+                        tensor_names.insert(name.as_str());
+                    } else {
+                        tensor_names.remove(name.as_str());
+                    }
+                }
+                FnStmt::Return { value, .. } | FnStmt::Expr { value, .. } => {
+                    if self.expr_consumes_tensor(value, file, &tensor_names, visited_fns) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn expr_consumes_tensor(
+        &self,
+        expr: &'a Expr,
+        file: &'a SourceFile,
+        tensor_names: &BTreeSet<&'a str>,
+        visited_fns: &mut BTreeSet<(String, Vec<bool>)>,
+    ) -> bool {
+        match &expr.kind {
+            AstExprKind::Float(_)
+            | AstExprKind::Int(_)
+            | AstExprKind::Bool(_)
+            | AstExprKind::Ident(_)
+            | AstExprKind::Path(_) => false,
+            AstExprKind::Unary { expr, .. } | AstExprKind::Paren(expr) => {
+                self.expr_consumes_tensor(expr, file, tensor_names, visited_fns)
+            }
+            AstExprKind::Binary { op, lhs, rhs } => {
+                (*op == BinOp::MatMul
+                    && (expr_references_any(lhs, tensor_names)
+                        || expr_references_any(rhs, tensor_names)))
+                    || self.expr_consumes_tensor(lhs, file, tensor_names, visited_fns)
+                    || self.expr_consumes_tensor(rhs, file, tensor_names, visited_fns)
+            }
+            AstExprKind::Index { base, indices } => {
+                expr_references_any(base, tensor_names)
+                    || self.expr_consumes_tensor(base, file, tensor_names, visited_fns)
+                    || indices
+                        .iter()
+                        .any(|i| self.expr_consumes_tensor(i, file, tensor_names, visited_fns))
+            }
+            AstExprKind::Call { callee, args, .. } => {
+                let is_tensor_op = callee.len() == 1
+                    && matches!(
+                        callee[0].as_str(),
+                        "sum"
+                            | "prod"
+                            | "mean"
+                            | "max"
+                            | "min"
+                            | "log_sum_exp"
+                            | "dot"
+                            | "softmax"
+                            | "diag"
+                            | "dense"
+                            | "quad_form"
+                            | "log_det"
+                            | "trace"
+                            | "cholesky"
+                            | "solve"
+                    );
+                if is_tensor_op && args.iter().any(|a| expr_references_any(a, tensor_names)) {
+                    return true;
+                }
+                if args
+                    .iter()
+                    .any(|a| self.expr_consumes_tensor(a, file, tensor_names, visited_fns))
+                {
+                    return true;
+                }
+                if let Some((fn_key, fn_def, fn_file)) = self.resolve_fn_in_file(file, callee) {
+                    let arg_mask: Vec<bool> = args
+                        .iter()
+                        .map(|a| expr_references_any(a, tensor_names))
+                        .collect();
+                    if arg_mask.iter().any(|&b| b) && visited_fns.insert((fn_key, arg_mask.clone()))
+                    {
+                        let mut callee_tensors = BTreeSet::new();
+                        for (param, &is_tensor) in fn_def.params.iter().zip(&arg_mask) {
+                            if is_tensor {
+                                callee_tensors.insert(param.name.as_str());
+                            }
+                        }
+                        if self.fn_body_uses_tensor_value(
+                            &fn_def.body,
+                            fn_file,
+                            &callee_tensors,
+                            visited_fns,
+                        ) {
+                            return true;
+                        }
+                    }
+                }
+                false
+            }
+            AstExprKind::Scan { init, body, .. } => {
+                self.expr_consumes_tensor(init, file, tensor_names, visited_fns)
+                    || self.expr_consumes_tensor(body, file, tensor_names, visited_fns)
+            }
+            AstExprKind::UserOde {
+                y0, t0, ts, rhs, ..
+            } => {
+                self.expr_consumes_tensor(y0, file, tensor_names, visited_fns)
+                    || self.expr_consumes_tensor(t0, file, tensor_names, visited_fns)
+                    || self.expr_consumes_tensor(ts, file, tensor_names, visited_fns)
+                    || self.expr_consumes_tensor(rhs, file, tensor_names, visited_fns)
+            }
         }
     }
 
@@ -3134,4 +3302,34 @@ fn select_gather_dim(
 fn is_dim_subsequence(sub: &[DimId], sup: &[DimId]) -> bool {
     let mut sup_iter = sup.iter();
     sub.iter().all(|d| sup_iter.any(|x| x == d))
+}
+
+fn expr_references_any(expr: &Expr, names: &BTreeSet<&str>) -> bool {
+    match &expr.kind {
+        AstExprKind::Float(_) | AstExprKind::Int(_) | AstExprKind::Bool(_) => false,
+        AstExprKind::Ident(id) => names.contains(id.as_str()),
+        AstExprKind::Path(segs) => segs.first().is_some_and(|s| names.contains(s.as_str())),
+        AstExprKind::Unary { expr, .. } | AstExprKind::Paren(expr) => {
+            expr_references_any(expr, names)
+        }
+        AstExprKind::Binary { lhs, rhs, .. } => {
+            expr_references_any(lhs, names) || expr_references_any(rhs, names)
+        }
+        AstExprKind::Index { base, indices } => {
+            expr_references_any(base, names)
+                || indices.iter().any(|i| expr_references_any(i, names))
+        }
+        AstExprKind::Call { args, .. } => args.iter().any(|a| expr_references_any(a, names)),
+        AstExprKind::Scan { init, body, .. } => {
+            expr_references_any(init, names) || expr_references_any(body, names)
+        }
+        AstExprKind::UserOde {
+            y0, t0, ts, rhs, ..
+        } => {
+            expr_references_any(y0, names)
+                || expr_references_any(t0, names)
+                || expr_references_any(ts, names)
+                || expr_references_any(rhs, names)
+        }
+    }
 }

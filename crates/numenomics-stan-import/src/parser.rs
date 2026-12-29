@@ -125,7 +125,9 @@ impl Parser {
 
     fn parse_program(&mut self) -> Result<StanProgram, StanImportError> {
         let mut program = StanProgram::default();
+        let mut saw_block = false;
         while self.peek().kind != TokenKind::Eof {
+            saw_block = true;
             let (kw, line) = self.expect_ident("Stan block keyword")?;
             match kw.as_str() {
                 "functions" => self.parse_functions(&mut program, line)?,
@@ -199,6 +201,12 @@ impl Parser {
                     });
                 }
             }
+        }
+        if !saw_block {
+            return Err(StanImportError::Parse {
+                line: 1,
+                message: "empty Stan program: expected at least one Stan block (`data`, `parameters`, `transformed parameters`, `model`, or `generated quantities`)".into(),
+            });
         }
         Ok(program)
     }

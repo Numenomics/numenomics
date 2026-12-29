@@ -461,3 +461,14 @@ test_that("model() lowers Rosetta Stone unplated array parameters and typed dim 
     expect_false(check_num(bad_idx)$ok)
   })
 })
+
+test_that("R matrix() data serializes as row-major 2D JSON arrays for PPL backends", {
+  mat <- matrix(c(1, 3, 5, 2, 4, 6), nrow = 3L, ncol = 2L)
+  payload <- numenomics:::.num_data_to_json(list(
+    dims = list(Obs = 3L, K = 2L),
+    X = mat,
+    y = c(1.5, 3.5, 5.5)
+  ))
+  parsed <- jsonlite::fromJSON(payload, simplifyVector = FALSE)
+  expect_equal(parsed$X, list(list(1, 2), list(3, 4), list(5, 6)))
+})

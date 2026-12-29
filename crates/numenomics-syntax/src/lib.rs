@@ -1207,4 +1207,123 @@ model m(y: real) {
         let model = compile_source(src, &ModuleRegistry::new(), None).expect("compile");
         assert_eq!(model.factors.len(), 2);
     }
+
+    #[test]
+    fn custom_dist_elementwise_on_ordered_and_simplex_and_helper_fn_parity() {
+        let reg = ModuleRegistry::new();
+
+        // 1. Elementwise custom `dist` on `ordered[K]` and `simplex[K]` must keep compiling
+        //    with implicit plate lifting over `K` (no N16 PlateMismatch regression).
+        let ordered_simplex_src = r"
+dist my_normal(mu: real, sigma: positive) |x| {
+    return -0.5 * ((x - mu) / sigma)^2 - log(sigma)
+}
+
+model elemwise_constrained[K](y: real[K]) {
+    mu: ordered[K] ~ my_normal(0, 5)
+    p: simplex[K] ~ my_normal(0.5, 1.0)
+    plate i in K {
+        observe y[i] ~ normal(mu[i] + p[i], 1.0)
+    }
+}
+";
+        let m = compile_source(ordered_simplex_src, &reg, Some("elemwise_constrained"))
+            .expect("elementwise custom dist on ordered/simplex must compile cleanly");
+        assert_eq!(m.name, "elemwise_constrained");
+
+        // 2. Helper `fn` containing `sum(v) * sum(v)` called from custom `dist` must lower
+        //    identically to inline `sum(v) * sum(v)` (unplated tensor value, identical IR hash).
+        let inline_src = r"
+dist pen_sum() |v| {
+    return -0.5 * sum(v) * sum(v)
+}
+
+model pen_m[K](y: real[K]) {
+    theta: real[K] ~ pen_sum()
+    plate i in K {
+        observe y[i] ~ normal(theta[i], 1.0)
+    }
+}
+";
+        let helper_src = r"
+fn sum_sq_pen(v) {
+    return -0.5 * sum(v) * sum(v)
+}
+
+dist pen_sum() |v| {
+    return sum_sq_pen(v)
+}
+
+model pen_m[K](y: real[K]) {
+    theta: real[K] ~ pen_sum()
+    plate i in K {
+        observe y[i] ~ normal(theta[i], 1.0)
+    }
+}
+";
+        let m_inline = compile_source(inline_src, &reg, Some("pen_m"))
+            .expect("inline sum(v)*sum(v) custom dist");
+        let m_helper = compile_source(helper_src, &reg, Some("pen_m"))
+            .expect("helper fn sum(v)*sum(v) custom dist");
+        assert_eq!(
+            m_inline.factors[0].plates, m_helper.factors[0].plates,
+            "helper fn and inline custom dist must have identical plate structure"
+        );
+        assert!(
+            m_helper.factors[0].plates.is_empty(),
+            "tensor-reducing custom dist via helper fn must not be implicitly plated"
+        );
+        assert_eq!(
+            m_inline.content_hash(),
+            m_helper.content_hash(),
+            "helper fn and inline custom dist must lower to identical canonical IR"
+        );
+
+        // 3. Purely scalar helper `fn` inside custom `dist` still gets implicit plate lifting.
+        let scalar_helper_src = r"
+fn sq(x) {
+    return x * x
+}
+
+dist sq_norm(mu) |x| {
+    return -0.5 * sq(x - mu)
+}
+
+model scalar_helper_m[K](y: real[K]) {
+    mu: ordered[K] ~ sq_norm(0)
+    plate i in K {
+        observe y[i] ~ normal(mu[i], 1.0)
+    }
+}
+";
+        let m_scalar = compile_source(scalar_helper_src, &reg, Some("scalar_helper_m"))
+            .expect("scalar helper fn in custom dist must still lift implicitly");
+        assert_eq!(
+            m_scalar.factors[0].plates.len(),
+            1,
+            "scalar custom dist via helper fn must be implicitly plated over K"
+        );
+
+        // 4. Elementwise `inv(x)` in a custom `dist` is scalar MapOp::Inv, NOT a tensor op,
+        //    so `v: positive[K] ~ inv_dist(...)` must implicitly plate over K cleanly.
+        let inv_src = r"
+dist inv_gamma_like(a: positive, b: positive) |x| {
+    return -(a + 1.0) * log(x) - b * inv(x)
+}
+
+model inv_plated[K](y: real[K]) {
+    v: positive[K] ~ inv_gamma_like(2.0, 1.0)
+    plate i in K {
+        observe y[i] ~ normal(0.0, v[i])
+    }
+}
+";
+        let m_inv = compile_source(inv_src, &reg, Some("inv_plated"))
+            .expect("custom dist using elementwise inv(x) on positive[K] must compile");
+        assert_eq!(
+            m_inv.factors[0].plates.len(),
+            1,
+            "elementwise inv(x) custom dist must be implicitly plated over K"
+        );
+    }
 }

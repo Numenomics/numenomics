@@ -2,7 +2,7 @@
 
 use numenomics_lsp::{
     LspServer, MAX_LSP_MESSAGE_BYTES, byte_offset_to_lsp_pos, read_lsp_frame, serve_io,
-    write_lsp_frame,
+    serve_io_with_exit_code, write_lsp_frame,
 };
 use numenomics_syntax::format_source;
 use serde_json::{Value, json};
@@ -461,5 +461,279 @@ fn lsp_recovers_from_malformed_json_and_rejects_oversized_content_length_issue_2
     assert!(
         diags.iter().any(|d| d["code"] == "N01"),
         "expected N01 diagnostic on 5000 nested parens, got: {diags:?}"
+    );
+}
+
+#[test]
+fn multi_model_diagnostics_duplicate_names_and_earlier_hover() {
+    // 1. Multi-model file where the EARLIER model has an error must NOT be silently ignored.
+    let multi_err = r"model first_bad[N](y: real[N]) {
+    mu ~ normal(unknown_var, 1)
+    plate i in N {
+        observe y[i] ~ normal(mu, 1)
+    }
+}
+
+model second_ok[N](y: real[N]) {
+    mu ~ normal(0, 1)
+    plate i in N {
+        observe y[i] ~ normal(mu, 1)
+    }
+}
+";
+    let mut server = LspServer::new();
+    let replies = server.handle_message(&json!({
+        "jsonrpc": "2.0",
+        "method": "textDocument/didOpen",
+        "params": {
+            "textDocument": {
+                "uri": "file:///models/multi_err.num",
+                "languageId": "num",
+                "version": 1,
+                "text": multi_err,
+            }
+        }
+    }));
+    let diags = find_diagnostics(&replies);
+    assert!(
+        diags.iter().any(|d| d["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("unknown_var"))),
+        "expected diagnostic for earlier model in multi-model file, got: {diags:?}"
+    );
+
+    // 2. Duplicate model names must produce an N21 diagnostic.
+    let dup_models = r"model dup[N](y: real[N]) {
+    mu ~ normal(0, 1)
+    plate i in N { observe y[i] ~ normal(mu, 1) }
+}
+
+model dup[N](y: real[N]) {
+    mu ~ normal(0, 2)
+    plate i in N { observe y[i] ~ normal(mu, 1) }
+}
+";
+    let dup_replies = server.handle_message(&json!({
+        "jsonrpc": "2.0",
+        "method": "textDocument/didOpen",
+        "params": {
+            "textDocument": {
+                "uri": "file:///models/dup.num",
+                "languageId": "num",
+                "version": 1,
+                "text": dup_models,
+            }
+        }
+    }));
+    let dup_diags = find_diagnostics(&dup_replies);
+    assert!(
+        dup_diags.iter().any(|d| d["code"] == "N21"
+            && d["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("duplicate model definition"))),
+        "expected N21 duplicate model diagnostic, got: {dup_diags:?}"
+    );
+
+    // 3. Hover inside an earlier model in a multi-model file resolves symbols from that model.
+    let multi_ok = r"model earlier[N](y: real[N]) {
+    alpha_only_first ~ normal(0, 1)
+    plate i in N { observe y[i] ~ normal(alpha_only_first, 1) }
+}
+
+model later[N](y: real[N]) {
+    beta_only_second ~ normal(0, 1)
+    plate i in N { observe y[i] ~ normal(beta_only_second, 1) }
+}
+";
+    server.handle_message(&json!({
+        "jsonrpc": "2.0",
+        "method": "textDocument/didOpen",
+        "params": {
+            "textDocument": {
+                "uri": "file:///models/multi_ok.num",
+                "languageId": "num",
+                "version": 1,
+                "text": multi_ok,
+            }
+        }
+    }));
+    let hover_earlier = server.handle_message(&json!({
+        "jsonrpc": "2.0",
+        "id": 91,
+        "method": "textDocument/hover",
+        "params": {
+            "textDocument": { "uri": "file:///models/multi_ok.num" },
+            "position": { "line": 1, "character": 6 }
+        }
+    }));
+    let hover_earlier_md = hover_earlier[0]["result"]["contents"]["value"]
+        .as_str()
+        .expect("hover on earlier model symbol must return markdown");
+    assert!(
+        hover_earlier_md.contains("alpha_only_first"),
+        "unexpected earlier-model hover: {hover_earlier_md}"
+    );
+}
+
+#[test]
+fn hmm_pass3_hover_exit_codes_and_cli_flags() {
+    let mut server = LspServer::new();
+
+    // 1. HMM `finite[State]` hover includes Pass 3 elimination status.
+    let hmm_src = r"model hmm[seq Time, State](y: real[Time]) {
+    pi: simplex[State] ~ dirichlet(ones(State))
+    plate s in State {
+        trans[s]: simplex[State] ~ dirichlet(ones(State))
+        mu[s] ~ normal(0, 5)
+    }
+    sigma: positive ~ half_normal(2)
+    plate t in Time {
+        z[t]: finite[State] ~ categorical(select(t == 0, pi, trans[z[t - 1]]))
+        observe y[t] ~ normal(mu[z[t]], sigma)
+    }
+}
+";
+    server.handle_message(&json!({
+        "jsonrpc": "2.0",
+        "method": "textDocument/didOpen",
+        "params": {
+            "textDocument": {
+                "uri": "file:///models/hmm.num",
+                "languageId": "num",
+                "version": 1,
+                "text": hmm_src,
+            }
+        }
+    }));
+    let hmm_hover = server.handle_message(&json!({
+        "jsonrpc": "2.0",
+        "id": 92,
+        "method": "textDocument/hover",
+        "params": {
+            "textDocument": { "uri": "file:///models/hmm.num" },
+            "position": { "line": 8, "character": 8 }
+        }
+    }));
+    let hmm_md = hmm_hover[0]["result"]["contents"]["value"]
+        .as_str()
+        .expect("hover on HMM z must return markdown");
+    assert!(
+        hmm_md.contains("Pass 3") && hmm_md.contains("HMM") && hmm_md.contains("FFBS"),
+        "expected Pass 3 HMM elimination status in hover, got: {hmm_md}"
+    );
+
+    // 5. `exit` without `shutdown` returns exit code 1; `shutdown` then `exit` returns 0.
+    let mut exit_only = Vec::new();
+    write_lsp_frame(
+        &mut exit_only,
+        &json!({ "jsonrpc": "2.0", "method": "exit", "params": null }),
+    )
+    .unwrap();
+    let mut out = Vec::new();
+    let code_no_shutdown =
+        serve_io_with_exit_code(&mut Cursor::new(exit_only), &mut out).expect("serve_io");
+    assert_eq!(
+        code_no_shutdown, 1,
+        "exit without shutdown must return rc=1"
+    );
+
+    let mut clean_shutdown = Vec::new();
+    write_lsp_frame(
+        &mut clean_shutdown,
+        &json!({ "jsonrpc": "2.0", "id": 1, "method": "shutdown", "params": null }),
+    )
+    .unwrap();
+    write_lsp_frame(
+        &mut clean_shutdown,
+        &json!({ "jsonrpc": "2.0", "method": "exit", "params": null }),
+    )
+    .unwrap();
+    let mut out2 = Vec::new();
+    let code_clean =
+        serve_io_with_exit_code(&mut Cursor::new(clean_shutdown), &mut out2).expect("serve_io");
+    assert_eq!(code_clean, 0, "shutdown followed by exit must return rc=0");
+
+    // 6. Binary `--help` and `--version` exit 0 without blocking on stdin.
+    let bin = env!("CARGO_BIN_EXE_numenomics-lsp");
+    let help_out = std::process::Command::new(bin)
+        .arg("--help")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("run numenomics-lsp --help");
+    assert!(help_out.status.success(), "--help must succeed");
+    assert!(
+        String::from_utf8_lossy(&help_out.stdout).contains("numenomics-lsp"),
+        "unexpected --help output"
+    );
+    let ver_out = std::process::Command::new(bin)
+        .arg("--version")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("run numenomics-lsp --version");
+    assert!(ver_out.status.success(), "--version must succeed");
+    assert!(
+        String::from_utf8_lossy(&ver_out.stdout).contains(env!("CARGO_PKG_VERSION")),
+        "unexpected --version output"
+    );
+}
+
+#[test]
+fn lsp_cli_flags_accept_stdio_and_client_process_id() {
+    use std::io::Write as _;
+
+    // Standard LSP client flags (`--stdio`, `--clientProcessId <pid>`, `--clientProcessId=<pid>`)
+    // start the stdio server normally, while unknown flags fail cleanly.
+    let bin = env!("CARGO_BIN_EXE_numenomics-lsp");
+    let mut shutdown_exit_payload = Vec::new();
+    write_lsp_frame(
+        &mut shutdown_exit_payload,
+        &json!({ "jsonrpc": "2.0", "id": 1, "method": "shutdown", "params": null }),
+    )
+    .unwrap();
+    write_lsp_frame(
+        &mut shutdown_exit_payload,
+        &json!({ "jsonrpc": "2.0", "method": "exit", "params": null }),
+    )
+    .unwrap();
+
+    for cli_args in [
+        &["--stdio"][..],
+        &["--stdio", "--clientProcessId", "12345"][..],
+        &["--stdio", "--clientProcessId=12345"][..],
+    ] {
+        let mut child = std::process::Command::new(bin)
+            .args(cli_args)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn numenomics-lsp");
+        child
+            .stdin
+            .as_mut()
+            .expect("stdin")
+            .write_all(&shutdown_exit_payload)
+            .expect("write LSP frames");
+        let output = child.wait_with_output().expect("wait on numenomics-lsp");
+        assert!(
+            output.status.success(),
+            "numenomics-lsp {cli_args:?} must exit 0 on shutdown+exit, stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let mut reader = Cursor::new(output.stdout);
+        let reply = read_lsp_frame(&mut reader)
+            .expect("parse LSP reply")
+            .expect("shutdown reply present");
+        assert_eq!(reply["id"], 1);
+    }
+
+    let bad_flag = std::process::Command::new(bin)
+        .arg("--bogus-flag")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("run numenomics-lsp --bogus-flag");
+    assert!(
+        !bad_flag.status.success(),
+        "unknown flag must still exit non-zero"
     );
 }

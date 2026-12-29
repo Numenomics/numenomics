@@ -166,6 +166,37 @@ class TestBambiLiveSmoke(unittest.TestCase):
             aud = builder.audit(builder.extracted_data)
             self.assertTrue(aud["passed"], aud)
 
+    def test_bambi_hierarchical_varying_slopes(self) -> None:
+        builder, src = self.assert_bambi_parity(
+            "y ~ x + (1 + x|g)",
+            "gaussian",
+            [
+                {
+                    "Intercept": 1.0,
+                    "x": 0.3,
+                    "sigma": 0.7,
+                    "1|g_sigma": 0.5,
+                    "1|g_offset": [0.2, -0.4, 0.1, 0.3],
+                    "x|g_sigma": 0.4,
+                    "x|g_offset": [-0.2, 0.3, -0.1, 0.4],
+                },
+                {
+                    "Intercept": 1.8,
+                    "x": -0.5,
+                    "sigma": 1.2,
+                    "1|g_sigma": 1.1,
+                    "1|g_offset": [-0.3, 0.6, -0.1, 0.5],
+                    "x|g_sigma": 0.8,
+                    "x|g_offset": [0.4, -0.5, 0.2, -0.3],
+                },
+            ],
+        )
+        self.assertIn("v_1_g_sigma", src)
+        self.assertIn("x_g_sigma", src)
+        if hasattr(numenomics, "ppl_audit"):
+            aud = builder.audit(builder.extracted_data)
+            self.assertTrue(aud["passed"], aud)
+
 
 if __name__ == "__main__":
     unittest.main()

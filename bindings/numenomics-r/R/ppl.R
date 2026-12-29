@@ -587,7 +587,7 @@ export_num <- function(m) {
 }
 
 .num_to_json <- function(x) {
-  jsonlite::toJSON(x, auto_unbox = TRUE, digits = NA, null = "null")
+  jsonlite::toJSON(x, auto_unbox = TRUE, digits = NA, null = "null", matrix = "rowmajor")
 }
 
 # Data, `dims` and bounds are JSON objects for both backends, also when they are empty.
