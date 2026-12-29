@@ -12,4 +12,5 @@ mod posterior_sbc;
 mod prior_sbc;
 mod sampling_and_effects;
 mod sbc_certified_passes;
+mod seq_posterior_sbc;
 mod v080_rc_blockers;

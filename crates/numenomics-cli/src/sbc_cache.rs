@@ -7,7 +7,7 @@
 use crate::atomic_write::write_atomic;
 use numenomics_lower::{
     PosteriorSbcConfig, RNG_ABI_VERSION, SAMPLER_ABI_VERSION, SBC_ABI_VERSION, SampleConfig,
-    SbcConfig, SbcMode, SbcQuantityResult, SbcReport, run_posterior_sbc, run_sbc,
+    SbcConfig, SbcMode, SbcQuantityResult, SbcReport, SeqSbcPolicy, run_posterior_sbc, run_sbc,
 };
 use numenomics_model::{CanonicalEncoder, ContentHash, Model};
 use numenomics_passes::{BoundData, COMPILER_ABI_VERSION};
@@ -57,6 +57,7 @@ impl SbcRun {
                 include_joint_log_lik: cfg.include_joint_log_lik,
                 max_tracked_params: cfg.max_tracked_params,
                 log_gamma_threshold: cfg.log_gamma_threshold,
+                seq_policy: None,
             })),
         }
     }
@@ -111,6 +112,7 @@ impl SbcRun {
                 include_joint_log_lik,
                 max_tracked_params,
                 log_gamma_threshold,
+                seq_policy,
             }) => {
                 enc.write_str("posterior");
                 enc.write_usize(*n_sims);
@@ -120,6 +122,17 @@ impl SbcRun {
                 enc.write_bool(*include_joint_log_lik);
                 enc.write_usize(*max_tracked_params);
                 enc.write_u64(log_gamma_threshold.to_bits());
+                match seq_policy {
+                    None => enc.write_tag(0),
+                    Some(SeqSbcPolicy::IndependentSequence) => enc.write_tag(1),
+                    Some(SeqSbcPolicy::PrefixContinuation { horizon }) => {
+                        enc.write_tag(2);
+                        enc.write_bool(horizon.is_some());
+                        if let Some(h) = horizon {
+                            enc.write_usize(*h);
+                        }
+                    }
+                }
             }
         }
         // The vectorized maths kernels round differently from the scalar ones.
@@ -599,6 +612,13 @@ mod tests {
             posterior(|c| c.include_joint_log_lik = false),
             posterior(|c| c.max_tracked_params += 1),
             posterior(|c| c.log_gamma_threshold = c.log_gamma_threshold.next_up()),
+            posterior(|c| c.seq_policy = Some(SeqSbcPolicy::IndependentSequence)),
+            posterior(|c| {
+                c.seq_policy = Some(SeqSbcPolicy::PrefixContinuation { horizon: None });
+            }),
+            posterior(|c| {
+                c.seq_policy = Some(SeqSbcPolicy::PrefixContinuation { horizon: Some(4) });
+            }),
         ]);
     }
 

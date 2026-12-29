@@ -30,6 +30,18 @@ pub struct PriorPredictiveSample {
     pub y_sim: BTreeMap<String, Vec<f64>>,
 }
 
+/// Fixed leading prefix along one or more extended `Seq` dimensions for
+/// [`PriorPredictive::sample_continuation`].
+#[derive(Debug, Clone)]
+pub(crate) struct ContinuationPrefix {
+    /// Original (prefix) length `T` of each extended `Seq` dimension.
+    /// The `DataEnv` passed to `sample_continuation` supplies the extended length `T + H`.
+    pub(crate) prefix_dim_lens: BTreeMap<DimId, usize>,
+    /// Fixed prefix values (in row-major order of the original prefix shape) for local
+    /// sequence latents and observed sequence targets.
+    pub(crate) prefix_values: BTreeMap<VarId, Vec<f64>>,
+}
+
 /// Attempts of a rejection step before the target region counts as unreachable.
 pub(crate) const MAX_PRIOR_ATTEMPTS: usize = 4_096;
 
@@ -65,6 +77,27 @@ impl PriorPredictive {
         data: &DataEnv,
         seed: u64,
     ) -> Result<(PriorPredictiveSample, usize), String> {
+        Self::sample_counted_with_prefix(model, data, None, seed)
+    }
+
+    /// Forward-simulates the suffix `t >= T` of one or more extended `Seq` dimensions,
+    /// keeping the leading prefix `0..T` of local latents and observed targets fixed to
+    /// `prefix`.
+    pub(crate) fn sample_continuation(
+        model: &Model,
+        data: &DataEnv,
+        prefix: &ContinuationPrefix,
+        seed: u64,
+    ) -> Result<PriorPredictiveSample, String> {
+        Self::sample_counted_with_prefix(model, data, Some(prefix), seed).map(|(draw, _)| draw)
+    }
+
+    fn sample_counted_with_prefix(
+        model: &Model,
+        data: &DataEnv,
+        prefix: Option<&ContinuationPrefix>,
+        seed: u64,
+    ) -> Result<(PriorPredictiveSample, usize), String> {
         for factor in &model.factors {
             match &factor.kind {
                 FactorKind::Dist { .. } => {}
@@ -93,7 +126,7 @@ impl PriorPredictive {
         }
         for attempt in 0..MAX_PRIOR_ATTEMPTS {
             let mut rng = Substream::new(seed, PhaseDomain::Production, 0, attempt as u64);
-            if let Some(draw) = Self::attempt(model, data, &mut rng)? {
+            if let Some(draw) = Self::attempt(model, data, prefix, &mut rng)? {
                 return Ok((draw, attempt + 1));
             }
         }
@@ -107,6 +140,7 @@ impl PriorPredictive {
     fn attempt(
         model: &Model,
         data: &DataEnv,
+        prefix: Option<&ContinuationPrefix>,
         rng: &mut Substream,
     ) -> Result<Option<PriorPredictiveSample>, String> {
         let dim_sizes = resolve_dim_sizes(model, data).map_err(outcome_to_string)?;
@@ -137,7 +171,7 @@ impl PriorPredictive {
         for var in &model.vars {
             if var.kind == VarKind::Param || observed_target_ids.contains(&var.id) {
                 let len = var_len(&env, var);
-                let undrawn = if var.kind == VarKind::Param {
+                let undrawn = if var.kind == VarKind::Param || prefix.is_some() {
                     f64::NAN
                 } else {
                     0.0
@@ -147,10 +181,36 @@ impl PriorPredictive {
             }
         }
 
+        if let Some(pref) = prefix {
+            seed_continuation_prefix(model, pref, &mut env, &mut values, &mut drawn)?;
+        }
+
         // First populate any deterministic variables that only depend on data.
         try_eval_deterministics(model, &mut env);
 
-        for factor in &model.factors {
+        let mut factor_idx = 0usize;
+        while factor_idx < model.factors.len() {
+            if let Some(pref) = prefix
+                && let Some(group_end) = lockstep_group_end(model, factor_idx, pref)
+            {
+                let group = &model.factors[factor_idx..group_end];
+                if !run_lockstep_continuation_group(
+                    model,
+                    group,
+                    &mut env,
+                    &mut values,
+                    &mut drawn,
+                    &mut unchecked,
+                    rng,
+                )? {
+                    return Ok(None);
+                }
+                factor_idx = group_end;
+                continue;
+            }
+
+            let factor = &model.factors[factor_idx];
+            factor_idx += 1;
             let FactorKind::Dist {
                 family,
                 value,
@@ -195,6 +255,22 @@ impl PriorPredictive {
                     env.plate_indices_mut().insert(dim, coord);
                 }
 
+                let target = Target::resolve(model, *value, &mut env)?;
+                let indices = target.indices();
+                if prefix.is_some() {
+                    let seen = &drawn[&var.id];
+                    let all_drawn = indices.iter().all(|&i| seen[i]);
+                    if all_drawn {
+                        continue;
+                    }
+                    if indices.iter().any(|&i| seen[i]) {
+                        return Err(format!(
+                            "continuation event for `{}` straddles the observed prefix boundary",
+                            var.name
+                        ));
+                    }
+                }
+
                 // Refresh deterministics that may depend on previously sampled latents.
                 try_eval_deterministics(model, &mut env);
 
@@ -203,7 +279,6 @@ impl PriorPredictive {
                     arg_tensors.push(env.eval_expr(aid).map_err(outcome_to_string)?);
                 }
 
-                let target = Target::resolve(model, *value, &mut env)?;
                 if latent {
                     check_prior_event(var, *family, &target)?;
                 }
@@ -222,7 +297,6 @@ impl PriorPredictive {
                     )
                 })?;
 
-                let indices = target.indices();
                 if indices.len() != sampled.len() {
                     return Err(format!(
                         "`{}` draws {} values for the {} elements of its target in `{}`",
@@ -258,7 +332,8 @@ impl PriorPredictive {
             }
             let complete = drawn[&var.id].iter().all(|&d| d);
             if let Some(buf) = values.get_mut(&var.id) {
-                if let Support::Ordered(dim) = var.ty.support
+                if prefix.is_none()
+                    && let Support::Ordered(dim) = var.ty.support
                     && complete
                     && is_exchangeable(model, factor, dim)
                 {
@@ -282,6 +357,15 @@ impl PriorPredictive {
             if var.kind == VarKind::Param && drawn[&var.id].iter().any(|&d| !d) {
                 return Err(format!(
                     "parameter `{}` has no prior to simulate from",
+                    var.name
+                ));
+            }
+            if prefix.is_some()
+                && observed_target_ids.contains(&var.id)
+                && drawn[&var.id].iter().any(|&d| !d)
+            {
+                return Err(format!(
+                    "observed target `{}` has undrawn continuation entries",
                     var.name
                 ));
             }
@@ -313,6 +397,235 @@ impl PriorPredictive {
 
         Ok(Some(PriorPredictiveSample { params, y_sim }))
     }
+}
+
+/// Copies fixed prefix entries into the extended `values`/`drawn` buffers and binds them
+/// into `env` so `t = T` transitions read the exact posterior terminal state / observed lag.
+fn seed_continuation_prefix(
+    model: &Model,
+    prefix: &ContinuationPrefix,
+    env: &mut EffectEnv<'_>,
+    values: &mut BTreeMap<VarId, Vec<f64>>,
+    drawn: &mut BTreeMap<VarId, Vec<bool>>,
+) -> Result<(), String> {
+    for (&var_id, pref_vals) in &prefix.prefix_values {
+        let Some(var) = model.var(var_id) else {
+            return Err(format!("unknown continuation prefix variable {var_id:?}"));
+        };
+        if !values.contains_key(&var_id) {
+            continue;
+        }
+        let full_shape = var_shape(&var.ty.dims, env.dim_sizes());
+        let old_shape: Vec<usize> = var
+            .ty
+            .dims
+            .iter()
+            .map(|d| {
+                prefix
+                    .prefix_dim_lens
+                    .get(d)
+                    .copied()
+                    .unwrap_or_else(|| env.dim_sizes()[d])
+            })
+            .collect();
+        let old_len = shape_len(&old_shape);
+        if pref_vals.len() != old_len {
+            return Err(format!(
+                "continuation prefix for `{}` has {} elements, expected {old_len} for shape {old_shape:?}",
+                var.name,
+                pref_vals.len()
+            ));
+        }
+        let old_strides = compute_strides(&old_shape);
+        let full_strides = compute_strides(&full_shape);
+        let buf = values.get_mut(&var_id).expect("var present in values");
+        let seen = drawn.get_mut(&var_id).expect("var present in drawn");
+        for (old_flat, &val) in pref_vals.iter().enumerate() {
+            let coords = unflatten(old_flat, &old_strides, &old_shape);
+            let new_flat: usize = coords.iter().zip(&full_strides).map(|(&c, &s)| c * s).sum();
+            buf[new_flat] = val;
+            seen[new_flat] = true;
+        }
+        env.bind(var, buf, &[]);
+    }
+    Ok(())
+}
+
+/// Detects consecutive factors sharing the same `Seq`-continued plates where an earlier
+/// factor reads the target of a later factor (e.g. latent state depending on `y[t - 1]`).
+fn lockstep_group_end(model: &Model, start: usize, prefix: &ContinuationPrefix) -> Option<usize> {
+    let first = model.factors.get(start)?;
+    if first.plates.is_empty()
+        || !first
+            .plates
+            .iter()
+            .any(|d| prefix.prefix_dim_lens.contains_key(d))
+    {
+        return None;
+    }
+    let mut end = start + 1;
+    while end < model.factors.len() && model.factors[end].plates == first.plates {
+        end += 1;
+    }
+    if end - start < 2 {
+        return None;
+    }
+    let group = &model.factors[start..end];
+    let mut targets = Vec::with_capacity(group.len());
+    for factor in group {
+        let FactorKind::Dist { value, .. } = &factor.kind else {
+            return None;
+        };
+        targets.push(root_var_id(model, *value)?);
+    }
+    let has_back_dep = group.iter().enumerate().any(|(i, factor)| {
+        let FactorKind::Dist { args, .. } = &factor.kind else {
+            return false;
+        };
+        let inputs = distribution_inputs(factor, args);
+        targets[i + 1..]
+            .iter()
+            .any(|&later_var| any_reachable(model, &inputs, |k| is_ref_to(k, |v| v == later_var)))
+    });
+    has_back_dep.then_some(end)
+}
+
+/// Runs a lockstep group of `Seq`-plated factors step-by-step in `flat` order so feedback
+/// like `z[t] <- y[t - 1]` and `y[t] <- z[t]` sees each newly simulated step immediately.
+#[allow(clippy::too_many_lines)]
+fn run_lockstep_continuation_group(
+    model: &Model,
+    group: &[Factor],
+    env: &mut EffectEnv<'_>,
+    values: &mut BTreeMap<VarId, Vec<f64>>,
+    drawn: &mut BTreeMap<VarId, Vec<bool>>,
+    unchecked: &mut Vec<VarId>,
+    rng: &mut Substream,
+) -> Result<bool, String> {
+    let plates = &group[0].plates;
+    let plate_shape: Vec<usize> = plates.iter().map(|d| env.dim_sizes()[d]).collect();
+    let total = shape_len(&plate_shape);
+    let strides = compute_strides(&plate_shape);
+
+    let mut meta = Vec::with_capacity(group.len());
+    for factor in group {
+        let FactorKind::Dist {
+            family,
+            value,
+            args,
+            role,
+        } = &factor.kind
+        else {
+            return Err("lockstep continuation only supports Dist factors".to_owned());
+        };
+        let var = root_var_id(model, *value)
+            .and_then(|vid| model.var(vid))
+            .filter(|var| values.contains_key(&var.id))
+            .ok_or_else(|| {
+                format!(
+                    "the target of `{}` is not a parameter or data variable",
+                    family.as_str()
+                )
+            })?;
+        let reads_target =
+            |roots: &[ExprId]| any_reachable(model, roots, |k| is_ref_to(k, |v| v == var.id));
+        let dependents: Vec<VarId> = (model.vars.iter())
+            .filter(|v| v.kind == VarKind::Deterministic)
+            .filter(|v| v.init.is_some_and(|init| reads_target(&[init])))
+            .map(|v| v.id)
+            .collect();
+        meta.push((
+            factor,
+            *family,
+            *value,
+            args.as_slice(),
+            *role == FactorRole::Latent,
+            var,
+            dependents,
+        ));
+    }
+
+    for flat in 0..total {
+        let coords = unflatten(flat, &strides, &plate_shape);
+        env.plate_indices_mut().clear();
+        for (&dim, &coord) in plates.iter().zip(&coords) {
+            env.plate_indices_mut().insert(dim, coord);
+        }
+        for &(factor, family, value, args, latent, var, ref dependents) in &meta {
+            let target = Target::resolve(model, value, env)?;
+            let indices = target.indices();
+            let all_drawn = indices.iter().all(|&i| drawn[&var.id][i]);
+            if all_drawn {
+                continue;
+            }
+            if indices.iter().any(|&i| drawn[&var.id][i]) {
+                return Err(format!(
+                    "continuation event for `{}` straddles the observed prefix boundary",
+                    var.name
+                ));
+            }
+            try_eval_deterministics(model, env);
+            let mut arg_tensors = Vec::with_capacity(args.len());
+            for &aid in args {
+                arg_tensors.push(env.eval_expr(aid).map_err(outcome_to_string)?);
+            }
+            if latent {
+                check_prior_event(var, family, &target)?;
+            }
+            let sampled = sample_modified(
+                family,
+                &arg_tensors,
+                &target.event_shape(),
+                factor,
+                env,
+                rng,
+            )
+            .map_err(|e| {
+                format!(
+                    "PriorPredictive sampling failed for {}: {e}",
+                    family.as_str()
+                )
+            })?;
+            if indices.len() != sampled.len() {
+                return Err(format!(
+                    "`{}` draws {} values for the {} elements of its target in `{}`",
+                    family.as_str(),
+                    sampled.len(),
+                    indices.len(),
+                    var.name
+                ));
+            }
+            let buf = values.entry(var.id).or_default();
+            let seen = drawn.entry(var.id).or_default();
+            for (index, v) in indices.into_iter().zip(sampled) {
+                if std::mem::replace(&mut seen[index], true) {
+                    return Err(format!(
+                        "`{}[{index}]` is the target of more than one `~` or `observe`; the \
+                         product of their densities cannot be simulated",
+                        var.name
+                    ));
+                }
+                buf[index] = v;
+            }
+            env.bind(var, buf, dependents);
+        }
+    }
+    env.plate_indices_mut().clear();
+
+    for &(_, _, _, _, latent, var, ref dependents) in &meta {
+        let complete = drawn[&var.id].iter().all(|&d| d);
+        if let Some(buf) = values.get(&var.id) {
+            env.bind(var, buf, dependents);
+            if latent && complete {
+                match check_support(env, var, buf) {
+                    Ok(()) => {}
+                    Err(Outcome::OutsideSupport) => return Ok(false),
+                    Err(_) => unchecked.push(var.id),
+                }
+            }
+        }
+    }
+    Ok(true)
 }
 
 /// Draws one event of `factor`, honouring `| trunc(lo, hi)` by rejection.

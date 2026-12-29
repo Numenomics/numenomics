@@ -523,18 +523,50 @@ fn sample_poisson(rate: f64, rng: &mut Substream) -> Result<f64, String> {
     }
 }
 
+/// Zero-cancellation Poisson deviance `k * ln(k / rate) + rate - k` (Loader 2000 `bd0`).
+///
+/// When `|k - rate| < 0.1 * (k + rate)`, direct evaluation cancels leading digits as
+/// `k -> rate` (especially at `rate >= 1e6`). Expanding in `v = (k - rate) / (k + rate)`
+/// gives `D_0(k, rate) = (k - rate) * v + 2 * k * sum_{j >= 1} v^{2j + 1} / (2j + 1)`,
+/// converging in a handful of terms with full 53-bit precision up to `2^53`.
+fn poisson_deviance(count: f64, rate: f64) -> f64 {
+    let diff = count - rate;
+    let sum = count + rate;
+    if diff.abs() < 0.1 * sum {
+        let v = diff / sum;
+        let v2 = v * v;
+        let mut s = diff * v;
+        let mut ej = 2.0 * count * v;
+        let mut denom = 1.0;
+        loop {
+            ej *= v2;
+            denom += 2.0;
+            let next = s + ej / denom;
+            if next.to_bits() == s.to_bits() {
+                return s;
+            }
+            s = next;
+        }
+    }
+    count * (count / rate).ln() + rate - count
+}
+
 /// `ln Poisson(count | rate)`.
 ///
-/// For large counts `count ln(rate) - rate - ln(count!)` loses all digits to cancellation, so
-/// it is taken as `-rate h(d) - ln(2 pi count) / 2 - 1/(12 count) + ...` with
-/// `d = (count - rate) / rate` and `h(d) = (1 + d) ln(1 + d) - d` (Loader 2000).
+/// For large counts `count ln(rate) - rate - ln(count!)` loses digits to cancellation, so it
+/// uses Loader's (2000) saddlepoint decomposition
+/// `-D_0(count, rate) - ln(2 pi count) / 2 - 1/(12 count) + 1/(360 count^3) - 1/(1260 count^5)`.
 fn poisson_ln_pmf(count: f64, rate: f64) -> f64 {
+    if rate == 0.0 {
+        return if count == 0.0 { 0.0 } else { f64::NEG_INFINITY };
+    }
     if count < 1e4 {
         return count * rate.ln() - rate - lgamma(count + 1.0);
     }
-    let d = (count - rate) / rate;
-    -rate * ((1.0 + d) * d.ln_1p() - d) - HALF_LN_2PI - 0.5 * count.ln() - 1.0 / (12.0 * count)
-        + 1.0 / (360.0 * count.powi(3))
+    let inv = 1.0 / count;
+    let inv2 = inv * inv;
+    let stirling_err = inv * (1.0 / 12.0 - inv2 * (1.0 / 360.0 - inv2 / 1260.0));
+    -poisson_deviance(count, rate) - HALF_LN_2PI - 0.5 * count.ln() - stirling_err
 }
 
 /// Gamma-Poisson mixture sampler for `NegBinomial2(mu, phi)`.
@@ -624,6 +656,139 @@ mod tests {
         let mean = z.iter().sum::<f64>() / f64::from(n);
         let var = z.iter().map(|x| x * x).sum::<f64>() / f64::from(n);
         assert!(mean.abs() < 0.2 && (var - 1.0).abs() < 0.3, "{mean} {var}");
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "too many draws")]
+    fn poisson_moments_skewness_tails_and_gof_across_rate_grid() {
+        // Zero rate always yields exact 0.0 (both +0.0 and -0.0).
+        for zero in [0.0_f64, -0.0_f64] {
+            let mut rng = Substream::new(187, PhaseDomain::Production, 0, 0);
+            for _ in 0..100 {
+                assert_eq!(sample_poisson(zero, &mut rng), Ok(0.0));
+            }
+        }
+
+        // Exact moments (mean = lambda, variance = lambda, skewness = 1 / sqrt(lambda))
+        // plus integer-valuedness and non-negativity across small, boundary, and huge rates.
+        let n = 100_000_u32;
+        for (idx, &rate) in [0.01_f64, 1.0, 5.0, 10.0, 30.0, 100.0, 1e4, 1e6]
+            .iter()
+            .enumerate()
+        {
+            let mut rng = Substream::new(18_700 + idx as u64, PhaseDomain::Production, 0, 0);
+            let mut sum_d = 0.0_f64;
+            let mut sum_d2 = 0.0_f64;
+            let mut sum_d3 = 0.0_f64;
+            let mut tail_hi = 0_u32;
+            let mut tail_lo = 0_u32;
+            let sd = rate.sqrt();
+            for _ in 0..n {
+                let k = sample_poisson(rate, &mut rng).expect("valid rate");
+                assert!(k >= 0.0 && k.fract() == 0.0, "non-integer count {k}");
+                let d = k - rate;
+                sum_d += d;
+                sum_d2 += d * d;
+                sum_d3 += d * d * d;
+                if d > 2.0 * sd {
+                    tail_hi += 1;
+                }
+                if d < -2.0 * sd {
+                    tail_lo += 1;
+                }
+            }
+            let nf = f64::from(n);
+            let mean_err = sum_d / nf;
+            let sample_var = (sum_d2 - sum_d * sum_d / nf) / (nf - 1.0);
+            let m3 = sum_d3 / nf - 3.0 * mean_err * (sum_d2 / nf) + 2.0 * mean_err.powi(3);
+            let skew = m3 / sample_var.powf(1.5);
+            let expected_skew = 1.0 / sd;
+
+            // Mean within 4.5 SE (`sqrt(rate / n)`).
+            let mean_se = sd / nf.sqrt();
+            assert!(
+                mean_err.abs() < 4.5 * mean_se,
+                "rate {rate}: mean_err={mean_err}, se={mean_se}"
+            );
+            // Variance within 5 SE (`sqrt((2*rate^2 + rate) / n)`).
+            let var_se = ((2.0 * rate * rate + rate) / nf).sqrt();
+            assert!(
+                (sample_var - rate).abs() < 5.0 * var_se,
+                "rate {rate}: var={sample_var}, expected={rate}, se={var_se}"
+            );
+            // Skewness tolerance scales with 1/sqrt(n) and excess kurtosis for tiny lambda.
+            let skew_tol = if rate < 0.1 {
+                1.5
+            } else {
+                (6.0 + 12.0 / rate).sqrt() * 5.0 / nf.sqrt()
+            };
+            assert!(
+                (skew - expected_skew).abs() < skew_tol,
+                "rate {rate}: skew={skew}, expected={expected_skew}, tol={skew_tol}"
+            );
+
+            // Chi-squared goodness-of-fit for small/medium rates; 2-sigma tail checks for huge rates.
+            if rate <= 1e4 {
+                let z = chi_square_z(rate, 100_000);
+                assert!(z.abs() < 4.5, "rate {rate}: chi-square z = {z}");
+            } else {
+                // At lambda = 1e6, P((K - lambda)/sqrt(lambda) > 2) and < -2 are ~0.02275 +/- 0.0005.
+                let p_hi = f64::from(tail_hi) / nf;
+                let p_lo = f64::from(tail_lo) / nf;
+                assert!(
+                    (p_hi - 0.02275).abs() < 0.003 && (p_lo - 0.02275).abs() < 0.003,
+                    "rate {rate}: tails p_hi={p_hi}, p_lo={p_lo}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn poisson_determinism_and_invalid_rate_rejection() {
+        for rate in [0.5_f64, 10.0, 1e6] {
+            let mut rng_a = Substream::new(999, PhaseDomain::Production, 0, 0);
+            let mut rng_b = Substream::new(999, PhaseDomain::Production, 0, 0);
+            let mut rng_c = Substream::new(1000, PhaseDomain::Production, 0, 0);
+            let seq_a: Vec<f64> = (0..16)
+                .map(|_| sample_poisson(rate, &mut rng_a).expect("valid"))
+                .collect();
+            let seq_b: Vec<f64> = (0..16)
+                .map(|_| sample_poisson(rate, &mut rng_b).expect("valid"))
+                .collect();
+            let seq_c: Vec<f64> = (0..16)
+                .map(|_| sample_poisson(rate, &mut rng_c).expect("valid"))
+                .collect();
+            assert_eq!(seq_a, seq_b, "Philox determinism failed at rate {rate}");
+            assert_ne!(seq_a, seq_c, "distinct seeds collided at rate {rate}");
+        }
+
+        let mut rng = Substream::new(7, PhaseDomain::Production, 0, 0);
+        for bad in [
+            f64::NAN,
+            -1e-12,
+            -1.0,
+            f64::NEG_INFINITY,
+            f64::INFINITY,
+            MAX_COUNT + 2.0,
+        ] {
+            assert!(
+                sample_poisson(bad, &mut rng).is_err(),
+                "must reject invalid Poisson rate {bad:?}"
+            );
+        }
+
+        // Zero-cancellation deviance accuracy at huge lambda near 1-sigma from mode.
+        let rate = 1e15_f64;
+        let delta = 31_622_776.0_f64; // ~sqrt(1e15)
+        let k = rate + delta;
+        let dev = poisson_deviance(k, rate);
+        // Exact Taylor: delta^2 / (2*rate) - delta^3 / (6*rate^2) + delta^4 / (12*rate^3)
+        let d = delta / rate;
+        let expected_dev = rate * d * d * (0.5 - d * (1.0 / 6.0 - d / 12.0));
+        assert!(
+            (dev - expected_dev).abs() < 1e-12,
+            "poisson_deviance({k}, {rate}) = {dev}, expected {expected_dev}"
+        );
     }
 
     #[test]

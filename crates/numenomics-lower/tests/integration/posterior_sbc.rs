@@ -108,6 +108,7 @@ fn posterior_sbc_cfg(base_seed: u64, refit_seed: u64) -> PosteriorSbcConfig {
         max_tracked_params: 12,
         // About 1.5% of calibrated quantities score below this (simulated null, 200 ranks).
         log_gamma_threshold: -7.5,
+        seq_policy: None,
     }
 }
 
